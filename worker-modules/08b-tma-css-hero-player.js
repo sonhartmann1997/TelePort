@@ -995,7 +995,7 @@
         overflow: hidden;
         text-overflow: ellipsis;
       }
-      @media (max-width: 760px), (max-width: 960px) and (max-height: 500px) {
+      @media (max-width: 960px) {
         header {
           --top-bar-h: 42px;
           padding: calc(6px + var(--tg-safe-top, 0px)) calc(8px + var(--tg-safe-right, 0px)) 6px calc(8px + var(--tg-safe-left, 0px));
@@ -3451,7 +3451,7 @@
         cursor: pointer;
         transition: opacity 0.18s ease;
       }
-      @media (max-width: 760px), (max-width: 960px) and (max-height: 500px) {
+      @media (max-width: 960px) {
         .detail-hero-stage {
           min-height: 100vh;
           min-height: 100dvh;

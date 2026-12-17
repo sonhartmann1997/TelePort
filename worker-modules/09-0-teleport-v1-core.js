@@ -389,6 +389,7 @@ async function tpV1VerifyTelegramInitData(initDataRaw, botToken, maxAgeSec = 864
       telegramId: tgIdStr,
       username: String(user.username || ""),
       firstName: String(user.first_name || ""),
+      startParam: String(params.get("start_param") || "").trim(),
       authDateSec,
     };
   } catch {
@@ -1075,8 +1076,98 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
   const pathname = url.pathname;
   const method = request.method.toUpperCase();
 
-  // Webhook Pass-Through: never pre-buffer or parse POST / or POST /webhook before secret verification
+  // Webhook V1.5 Airlock & Bot-Loop-Breaker (strict Webhook-Clone-Guard: NEVER consume original body before fallthrough!)
   if (method === "POST" && (pathname === "/" || pathname === "/webhook" || pathname === "/webhook/")) {
+    const expectedHookSecret = tpV1GetWebhookSecret(env);
+    const providedHookSecret = String(request.headers.get("X-Telegram-Bot-Api-Secret-Token") || "").trim();
+    if (!expectedHookSecret || !providedHookSecret || !tpV1TimingSafeEqualStr(providedHookSecret, expectedHookSecret)) {
+      return null;
+    }
+    const clonedWebhookReq = request.clone();
+    const parsedWebhook = await tpV1ReadJsonBodyLimited(clonedWebhookReq, 65536);
+    const upd = parsedWebhook.ok ? parsedWebhook.body : null;
+    if (upd && typeof upd === "object") {
+      // Hard Bot-Loop-Breaker + TPMESH1. Verification (CONTRACT §7.3)
+      if (upd.message?.from?.is_bot === true) {
+        const msgTxt = String(upd.message.text || upd.message.caption || "").trim();
+        if (!msgTxt.startsWith("TPMESH1.")) {
+          return new Response("OK", { status: 200 });
+        }
+        const meshDb = await tpV1GetReadyDb(env);
+        const meshRes = meshDb
+          ? await tpV15VerifyTpMeshEnvelope(msgTxt, env, meshDb).catch(() => ({ ok: false }))
+          : { ok: false };
+        if (meshRes.ok) {
+          let ingestRes = { ingested: false, reason: "NO_DOCUMENT" };
+          if (upd.message.document && upd.message.document.file_id && meshDb) {
+            ingestRes = await tpV15IngestTpMeshDocument(env, meshDb, upd.message.document, meshRes).catch((e) => ({
+              ingested: false,
+              reason: String(e?.message || "INGEST_ERR").slice(0, 120),
+            }));
+          }
+          return tpV1JsonResponse(
+            request,
+            url,
+            env,
+            {
+              ok: true,
+              mesh_accepted: true,
+              mesh_ingested: Boolean(ingestRes.ingested),
+              ingest_reason: String(ingestRes.reason || "OK"),
+              applied: Number(ingestRes.applied || 0),
+              max_revision: Number(ingestRes.max_revision || 0),
+              seq: meshRes.seq,
+            },
+            200
+          );
+        }
+        // Silently drop invalid/replayed bot messages with 200 OK to guarantee 0 ping-pong loops
+        return new Response("OK", { status: 200 });
+      }
+      // V2 (5.1) Weg B: 1-Klick Bot-Chat /start inv_<token> (niemals botinvite/sendWidget!)
+      if (!upd.message?.from?.is_bot && upd.message?.from?.id && typeof upd.message?.text === "string") {
+        const startMatch = upd.message.text.trim().match(/^\/start(?:@\w+)?\s+(inv_[A-Za-z0-9_-]{32})\b/);
+        if (startMatch) {
+          const hookDb = await tpV1GetReadyDb(env);
+          const tgUid = String(upd.message.from.id);
+          const redeemRes = hookDb
+            ? await tpV2RedeemInviteToken(hookDb, env, startMatch[1], tgUid).catch(() => ({ ok: false }))
+            : { ok: false };
+          const botToken = String(env?.BOT_TOKEN || env?.TELEGRAM_BOT_TOKEN || "").trim();
+          const chatId = upd.message?.chat?.id ?? upd.message.from.id;
+          if (botToken && chatId) {
+            const appOrigin = String(env?.WEBAPP_URL || env?.WEBHOOK_URL || url.origin).trim().replace(/\/+$/, "");
+            const payload = redeemRes.ok
+              ? {
+                  chat_id: chatId,
+                  text: "✅ Einladung angenommen! Tippe unten auf „TelePort öffnen“, um die Mini-App zu starten.",
+                  reply_markup: {
+                    inline_keyboard: [[{ text: "🎬 TelePort öffnen", web_app: { url: appOrigin } }]],
+                  },
+                }
+              : {
+                  chat_id: chatId,
+                  text: "⚠️ Dieser Einladungslink ist ungültig, widerrufen oder bereits aufgebraucht.",
+                };
+            try {
+              await fetch(`https://api.telegram.org/bot${botToken}/sendMessage`, {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify(payload),
+              });
+            } catch {}
+          }
+          return tpV1JsonResponse(request, url, env, { ok: true, invite_redeemed: Boolean(redeemRes.ok) }, 200);
+        }
+      }
+      // 2-Bot-Airlock channel_post capture (CONTRACT §7.4): seal metadata in RAM via X25519 before D1
+      if (upd.channel_post && upd.channel_post.chat && upd.channel_post.message_id) {
+        const airlockHandled = await tpV15MaybeCaptureAirlockPost(upd.channel_post, env);
+        if (airlockHandled) {
+          return tpV1JsonResponse(request, url, env, { ok: true, airlock_queued: true }, 200);
+        }
+      }
+    }
     return null;
   }
 
@@ -1090,6 +1181,10 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
     pathname === "/api/catalog/sync" ||
     pathname === "/api/sources/sync" ||
     pathname === "/api/tma/vault/config" ||
+    pathname === "/api/curators/self/envelope" ||
+    pathname === "/api/v1/curators/self/envelope" ||
+    pathname === "/api/community/proposals" ||
+    pathname === "/api/v1/community/proposals" ||
     pathname === "/api/devices/self/delivery-target" ||
     pathname === "/api/user/state" ||
     pathname === "/api/user/progress" ||
@@ -1356,6 +1451,11 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
           .bind(userHash, now)
           .run();
       } catch {}
+    }
+
+    // V2 (5.1) Weg A: 1-Klick Mini-App startapp=inv_<token> (HMAC-SHA256-geprüft durch Telegram initData)
+    if (verifiedTg?.startParam && verifiedTg.startParam.startsWith("inv_")) {
+      await tpV2RedeemInviteToken(rawDb, env, verifiedTg.startParam, verifiedTelegramId).catch(() => null);
     }
 
     if (typeof countD1Subrequest === "function") countD1Subrequest();
@@ -2957,9 +3057,9 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
       const stmts = [
         rawDb
           .prepare(
-            "INSERT INTO allowed_users (user_hash, role, status, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?4) ON CONFLICT(user_hash) DO UPDATE SET role = excluded.role, status = excluded.status, updated_at = excluded.updated_at"
+            "INSERT INTO allowed_users (user_hash, role, status, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5) ON CONFLICT(user_hash) DO UPDATE SET role = excluded.role, status = excluded.status, updated_at = excluded.updated_at"
           )
-          .bind(userHash, role, status, now),
+          .bind(userHash, role, status, now, now),
       ];
       if (status === "revoked") {
         stmts.push(
@@ -3043,9 +3143,9 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
         stmts.push(
           rawDb
             .prepare(
-              "INSERT INTO key_envelopes (user_hash, device_id, key_version, status, wrapped_app_key_b64u, updated_at, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6) ON CONFLICT(user_hash, device_id, key_version) DO UPDATE SET status = excluded.status, wrapped_app_key_b64u = excluded.wrapped_app_key_b64u, updated_at = excluded.updated_at"
+              "INSERT INTO key_envelopes (user_hash, device_id, key_version, status, wrapped_app_key_b64u, updated_at, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) ON CONFLICT(user_hash, device_id, key_version) DO UPDATE SET status = excluded.status, wrapped_app_key_b64u = excluded.wrapped_app_key_b64u, updated_at = excluded.updated_at"
             )
-            .bind(uh, did, kv, st, wrapped, now)
+            .bind(uh, did, kv, st, wrapped, now, now)
         );
       }
       if (stmts.length === 0) {
@@ -3124,9 +3224,9 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
           stmts.push(
             rawDb
               .prepare(
-                "INSERT INTO key_envelopes (user_hash, device_id, key_version, status, wrapped_app_key_b64u, updated_at, created_at) VALUES (?1, ?2, ?3, 'staged', ?4, ?5, ?5) ON CONFLICT(user_hash, device_id, key_version) DO UPDATE SET status = 'staged', wrapped_app_key_b64u = excluded.wrapped_app_key_b64u, updated_at = excluded.updated_at"
+                "INSERT INTO key_envelopes (user_hash, device_id, key_version, status, wrapped_app_key_b64u, updated_at, created_at) VALUES (?1, ?2, ?3, 'staged', ?4, ?5, ?6) ON CONFLICT(user_hash, device_id, key_version) DO UPDATE SET status = 'staged', wrapped_app_key_b64u = excluded.wrapped_app_key_b64u, updated_at = excluded.updated_at"
               )
-              .bind(uh, did, targetKeyVersion, wrapped, now)
+              .bind(uh, did, targetKeyVersion, wrapped, now, now)
           );
         }
         if (stmts.length === 0) {
@@ -3231,6 +3331,675 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
         { ok: false, error: "UNKNOWN_ROTATION_PHASE" },
         400
       );
+    }
+
+    // V1.5: Paced Airlock & Self-Heal Replication Step (POST /api/v1/admin/replication/step)
+    if (method === "POST" && pathname === "/api/v1/admin/replication/step") {
+      const bypassPacing = Boolean(body?.force);
+      const stepRes = await tpV15RunAirlockReplicationStep(rawDb, env, { bypassPacing });
+      if (!stepRes.processed && stepRes.reason === "QUEUE_EMPTY") {
+        const healRes = await tpV15RunSelfHealReplicationStep(rawDb, env, { bypassPacing });
+        return tpV1JsonResponse(request, url, env, { ok: true, phase: "self_heal", ...healRes }, 200);
+      }
+      return tpV1JsonResponse(request, url, env, { ok: true, phase: "airlock", ...stepRes }, 200);
+    }
+
+    // V1.5 (4.5): Self-Heal Replication Jobs Queue (GET /api/v1/admin/replication/jobs & POST /api/v1/admin/replication/heal)
+    if (method === "GET" && pathname === "/api/v1/admin/replication/jobs") {
+      const stFilter = String(url.searchParams.get("status") || "all").trim();
+      if (typeof countD1Subrequest === "function") countD1Subrequest();
+      const jRes =
+        stFilter === "all"
+          ? await rawDb
+              .prepare(
+                "SELECT job_id, source_channel_id, source_msg_id, target_channel_id, media_id, status, fail_count, last_error, created_at, updated_at FROM replication_jobs ORDER BY created_at DESC LIMIT 100"
+              )
+              .all()
+          : await rawDb
+              .prepare(
+                "SELECT job_id, source_channel_id, source_msg_id, target_channel_id, media_id, status, fail_count, last_error, created_at, updated_at FROM replication_jobs WHERE status = ?1 ORDER BY created_at ASC LIMIT 100"
+              )
+              .bind(stFilter)
+              .all();
+      return tpV1JsonResponse(request, url, env, {
+        ok: true,
+        jobs: jRes?.results || [],
+      });
+    }
+
+    if (method === "POST" && pathname === "/api/v1/admin/replication/heal") {
+      const srcCh = tpV1NormalizeStorageChannelId(body?.source_channel_id || "");
+      const dstCh = tpV1NormalizeStorageChannelId(body?.target_channel_id || "");
+      const srcMsgId = Math.floor(Number(body?.source_msg_id || 0) || 0);
+      const mediaId = String(body?.media_id || "").trim();
+      if (!/^-100\d+$/.test(srcCh) || !/^-100\d+$/.test(dstCh) || srcCh === dstCh || srcMsgId <= 0) {
+        return tpV1JsonResponse(request, url, env, { ok: false, error: "INVALID_REPLICATION_CHANNELS_OR_MSG" }, 400);
+      }
+      if (mediaId && !tpV1IsValidSafeId(mediaId)) {
+        return tpV1JsonResponse(request, url, env, { ok: false, error: "INVALID_MEDIA_ID" }, 400);
+      }
+      const jobId = `heal_${tpV1BytesToHex(crypto.getRandomValues(new Uint8Array(10)))}`;
+      const now = Date.now();
+      await d1BatchChunked(rawDb, [
+        rawDb
+          .prepare(
+            "INSERT INTO replication_jobs (job_id, source_channel_id, source_msg_id, target_channel_id, media_id, status, fail_count, last_error, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, 'pending', 0, '', ?6, ?7)"
+          )
+          .bind(jobId, srcCh, srcMsgId, dstCh, mediaId, now, now),
+      ]);
+      return tpV1JsonResponse(request, url, env, {
+        ok: true,
+        job_id: jobId,
+        status: "pending",
+      });
+    }
+
+    // V1.5 (4.5): Federated TPMESH1. Broadcast (1:1 sendDocument >= 3 KB / sendMessage + Bot-to-Bot Hint)
+    if (method === "POST" && pathname === "/api/v1/admin/mesh/broadcast") {
+      const botToken = String(env?.BOT_TOKEN || env?.TELEGRAM_BOT_TOKEN || "").trim();
+      if (!botToken) {
+        return tpV1JsonResponse(request, url, env, { ok: false, error: "BOT_TOKEN_MISSING" }, 503);
+      }
+      const seq = Number(body?.seq || 0);
+      const tsSec = Number(body?.ts_sec || 0);
+      const nonce = String(body?.nonce || "").trim();
+      const shaHex = String(body?.sha256_hex || "").trim().toLowerCase();
+      const sigB64u = String(body?.ed25519_sig_b64u || "").trim();
+      const deltaB64u = String(body?.delta_b64u || "").trim();
+      if (
+        !Number.isInteger(seq) ||
+        seq <= 0 ||
+        !Number.isInteger(tsSec) ||
+        !/^[A-Za-z0-9_-]{8,64}$/.test(nonce) ||
+        !/^[0-9a-f]{64}$/.test(shaHex) ||
+        !/^[A-Za-z0-9_-]{86}$/.test(sigB64u)
+      ) {
+        return tpV1JsonResponse(request, url, env, { ok: false, error: "INVALID_TPMESH_PAYLOAD" }, 400);
+      }
+      const deltaBytes = deltaB64u ? tpV1B64uToBytes(deltaB64u) : new Uint8Array(0);
+      if (deltaBytes.byteLength > 131072) {
+        return tpV1JsonResponse(request, url, env, { ok: false, error: "TPMESH_DELTA_TOO_LARGE", max_bytes: 131072 }, 413);
+      }
+      if (deltaBytes.byteLength > 0) {
+        const computedHex = tpV1BytesToHex(new Uint8Array(await crypto.subtle.digest("SHA-256", deltaBytes)));
+        if (!tpV1TimingSafeEqualStr(computedHex, shaHex)) {
+          return tpV1JsonResponse(request, url, env, { ok: false, error: "TPMESH_SHA256_MISMATCH" }, 400);
+        }
+      }
+      const envelopeHeader = `TPMESH1.${seq}.${tsSec}.${nonce}.${shaHex}.${sigB64u}`;
+      const requestedPeers = Array.isArray(body?.peer_bot_usernames)
+        ? body.peer_bot_usernames.map((u) => tpV1NormalizeBotUsername(u)).filter(Boolean).slice(0, 10)
+        : [];
+      const requestedChannels = Array.isArray(body?.mesh_channel_ids)
+        ? body.mesh_channel_ids.map((c) => tpV1NormalizeStorageChannelId(c)).filter((c) => /^-100\d+$/.test(c)).slice(0, 15)
+        : [];
+
+      const targets = [];
+      for (const u of requestedPeers) {
+        targets.push({ type: "bot", chat_id: `@${u}` });
+      }
+      if (requestedPeers.length === 0 && requestedChannels.length === 0) {
+        if (typeof countD1Subrequest === "function") countD1Subrequest();
+        const peerRes = await rawDb
+          .prepare("SELECT bot_username FROM delivery_bots WHERE mode = 'federated_peer' AND is_active = 1 LIMIT 10")
+          .all()
+          .catch(() => ({ results: [] }));
+        for (const r of peerRes?.results || []) {
+          const u = tpV1NormalizeBotUsername(r.bot_username || "");
+          if (u) targets.push({ type: "bot", chat_id: `@${u}` });
+        }
+      }
+      for (const ch of requestedChannels) {
+        targets.push({ type: "mesh_channel", chat_id: ch });
+      }
+      const cappedTargets = targets.slice(0, 15);
+      const useDocument = deltaBytes.byteLength >= 3000;
+      const results = [];
+      const hints = [];
+
+      for (const tgt of cappedTargets) {
+        try {
+          let resp;
+          if (useDocument) {
+            const fd = new FormData();
+            fd.append("chat_id", tgt.chat_id);
+            fd.append("caption", envelopeHeader);
+            fd.append("document", new Blob([deltaBytes], { type: "application/octet-stream" }), `tpmesh_${seq}.bin`);
+            resp = await fetch(`https://api.telegram.org/bot${botToken}/sendDocument`, {
+              method: "POST",
+              body: fd,
+            });
+          } else {
+            resp = await fetch(`https://api.telegram.org/bot${botToken}/sendMessage`, {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                chat_id: tgt.chat_id,
+                text: envelopeHeader,
+                disable_notification: true,
+              }),
+            });
+          }
+          const data = await resp.json().catch(() => null);
+          const desc = String(data?.description || "");
+          if (resp.ok && data?.ok) {
+            results.push({ target: tgt.chat_id, ok: true, method: useDocument ? "sendDocument" : "sendMessage", message_id: data?.result?.message_id || null });
+          } else {
+            let hint = "";
+            if (desc.includes("USER_BOT_TO_BOT_DISABLED")) {
+              hint = "Bitte in @BotFather 'Bot-to-Bot Communication' für beide Bots aktivieren";
+              if (!hints.includes(hint)) hints.push(hint);
+            }
+            results.push({ target: tgt.chat_id, ok: false, method: useDocument ? "sendDocument" : "sendMessage", error: desc || `HTTP_${resp.status}`, ...(hint ? { hint } : {}) });
+          }
+        } catch (e) {
+          results.push({ target: tgt.chat_id, ok: false, error: String(e?.message || "SEND_FAILED").slice(0, 120) });
+        }
+      }
+      return tpV1JsonResponse(request, url, env, {
+        ok: true,
+        transport: useDocument ? "sendDocument" : "sendMessage",
+        sent_count: results.filter((r) => r.ok).length,
+        total_targets: cappedTargets.length,
+        hints,
+        results,
+      });
+    }
+
+    // V1.5: Read Sealed Airlock Queue for Local Admin Decryption (GET /api/v1/admin/airlock/queue)
+    if (method === "GET" && pathname === "/api/v1/admin/airlock/queue") {
+      const stFilter = String(url.searchParams.get("status") || "ready_for_match").trim();
+      const limit = Math.max(1, Math.min(100, Number(url.searchParams.get("limit") || 50) || 50));
+      if (typeof countD1Subrequest === "function") countD1Subrequest();
+      const qRes =
+        stFilter === "all"
+          ? await rawDb
+              .prepare(
+                "SELECT id, airlock_chat_id, airlock_msg_id, msg_kind, sealed_meta_b64u, status, target_replicas, replicated_refs_json, fail_count, last_error, created_at, updated_at FROM community_ingest_queue ORDER BY airlock_msg_id ASC LIMIT ?1"
+              )
+              .bind(limit)
+              .all()
+          : await rawDb
+              .prepare(
+                "SELECT id, airlock_chat_id, airlock_msg_id, msg_kind, sealed_meta_b64u, status, target_replicas, replicated_refs_json, fail_count, last_error, created_at, updated_at FROM community_ingest_queue WHERE status = ?1 ORDER BY airlock_msg_id ASC LIMIT ?2"
+              )
+              .bind(stFilter, limit)
+              .all();
+      return tpV1JsonResponse(request, url, env, {
+        ok: true,
+        items: qRes?.results || [],
+      });
+    }
+
+    // V1.5: Acknowledge Matched Airlock Queue Items (POST /api/v1/admin/airlock/ack)
+    if (method === "POST" && pathname === "/api/v1/admin/airlock/ack") {
+      const ids = Array.isArray(body?.ids)
+        ? body.ids.map((x) => String(x || "").trim()).filter((x) => tpV1IsValidSafeId(x))
+        : [];
+      if (ids.length === 0) {
+        return tpV1JsonResponse(request, url, env, { ok: false, error: "IDS_REQUIRED" }, 400);
+      }
+      const now = Date.now();
+      const stmts = ids.slice(0, 50).map((id) =>
+        rawDb
+          .prepare("UPDATE community_ingest_queue SET status = 'matched', updated_at = ?1 WHERE id = ?2")
+          .bind(now, id)
+      );
+      await d1BatchChunked(rawDb, stmts);
+      return tpV1JsonResponse(request, url, env, { ok: true, acked_count: stmts.length });
+    }
+
+    // V1.5: Delivery-Bot Pool Management with Hard 5-Bot-Per-Channel Cap & Smart Round-Robin (CONTRACT §7.3)
+    if (method === "GET" && pathname === "/api/v1/admin/delivery-bots") {
+      const pickChannel = tpV1NormalizeStorageChannelId(url.searchParams.get("pick_channel") || "");
+      const excludeBot = tpV1NormalizeBotUsername(url.searchParams.get("exclude_bot") || "");
+      if (pickChannel) {
+        const selectedBot = await tpV15SelectHealthyDeliveryBot(rawDb, pickChannel, excludeBot);
+        return tpV1JsonResponse(request, url, env, {
+          ok: true,
+          pick_channel: pickChannel,
+          selected_bot: selectedBot,
+        });
+      }
+      if (typeof countD1Subrequest === "function") countD1Subrequest();
+      const rows = await rawDb
+        .prepare(
+          "SELECT bot_id, bot_username, zone, mode, peer_origin, accessible_channels_json, is_active, health_status, flood_until, fail_count, last_used_at, created_at, updated_at FROM delivery_bots ORDER BY zone ASC, bot_id ASC"
+        )
+        .all();
+      return tpV1JsonResponse(request, url, env, {
+        ok: true,
+        max_bots_per_storage_channel: TP_V15_MAX_BOTS_PER_STORAGE_CHANNEL,
+        bots: rows?.results || [],
+      });
+    }
+
+    if (method === "POST" && pathname === "/api/v1/admin/delivery-bots") {
+      const botId = String(body?.bot_id || "").trim();
+      const botUsername = tpV1NormalizeBotUsername(body?.bot_username || "");
+      const zone = String(body?.zone || "eu-central").trim() || "eu-central";
+      const mode = ["delivery", "transfer", "federated_peer"].includes(String(body?.mode || "delivery"))
+        ? String(body?.mode || "delivery")
+        : "delivery";
+      const peerOrigin = String(body?.peer_origin || "").trim().slice(0, 256);
+      const floodUntil = Math.max(0, Math.floor(Number(body?.flood_until || 0) || 0));
+      const rawToken = String(body?.raw_token || "").trim();
+      const isActive = body?.is_active === false || body?.is_active === 0 ? 0 : 1;
+      const rawChs = Array.isArray(body?.accessible_channels) ? body.accessible_channels : [];
+      const channels = Array.from(
+        new Set(rawChs.map((c) => tpV1NormalizeStorageChannelId(c)).filter(Boolean))
+      );
+      if (!botId || !tpV1IsValidSafeId(botId)) {
+        return tpV1JsonResponse(request, url, env, { ok: false, error: "INVALID_BOT_ID" }, 400);
+      }
+      let encryptedTokenB64u = "";
+      if (rawToken) {
+        encryptedTokenB64u = await tpV15EncryptBotTokenAtRest(env, botId, rawToken);
+      }
+      // Enforce MAX_BOTS_PER_STORAGE_CHANNEL = 5 to prevent Telegram BOTS_TOO_MUCH (20-bot group cap)
+      if (isActive === 1 && channels.length > 0) {
+        if (typeof countD1Subrequest === "function") countD1Subrequest();
+        const existingBots = await rawDb
+          .prepare("SELECT bot_id, accessible_channels_json FROM delivery_bots WHERE is_active = 1 AND bot_id != ?1")
+          .bind(botId)
+          .all();
+        const chCount = new Map();
+        for (const row of existingBots?.results || []) {
+          try {
+            const arr = JSON.parse(String(row.accessible_channels_json || "[]"));
+            if (Array.isArray(arr)) {
+              for (const c of arr) {
+                const nc = tpV1NormalizeStorageChannelId(c);
+                if (nc) chCount.set(nc, (chCount.get(nc) || 0) + 1);
+              }
+            }
+          } catch {}
+        }
+        for (const ch of channels) {
+          if ((chCount.get(ch) || 0) >= TP_V15_MAX_BOTS_PER_STORAGE_CHANNEL) {
+            return tpV1JsonResponse(
+              request,
+              url,
+              env,
+              {
+                ok: false,
+                error: "MAX_BOTS_PER_STORAGE_CHANNEL_EXCEEDED",
+                channel_id: ch,
+                limit: TP_V15_MAX_BOTS_PER_STORAGE_CHANNEL,
+              },
+              409
+            );
+          }
+        }
+      }
+      const now = Date.now();
+      await d1BatchChunked(rawDb, [
+        rawDb
+          .prepare(
+            "INSERT INTO delivery_bots (bot_id, bot_username, zone, mode, encrypted_token_b64u, peer_origin, accessible_channels_json, is_active, health_status, flood_until, fail_count, last_used_at, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'healthy', ?9, 0, 0, ?10, ?11) ON CONFLICT(bot_id) DO UPDATE SET bot_username = excluded.bot_username, zone = excluded.zone, mode = excluded.mode, encrypted_token_b64u = CASE WHEN excluded.encrypted_token_b64u != '' THEN excluded.encrypted_token_b64u ELSE delivery_bots.encrypted_token_b64u END, peer_origin = excluded.peer_origin, accessible_channels_json = excluded.accessible_channels_json, is_active = excluded.is_active, flood_until = excluded.flood_until, updated_at = excluded.updated_at"
+          )
+          .bind(botId, botUsername, zone, mode, encryptedTokenB64u, peerOrigin, JSON.stringify(channels), isActive, floodUntil, now, now),
+      ]);
+      return tpV1JsonResponse(request, url, env, {
+        ok: true,
+        bot_id: botId,
+        zone,
+        mode,
+        accessible_channels: channels,
+        is_active: isActive === 1,
+        flood_until: floodUntil,
+      });
+    }
+
+    // V1.5 (4.4): Curator Key Envelopes (Admin grant to admin/trusted devices)
+    if (method === "POST" && pathname === "/api/v1/admin/curators/grant") {
+      const targetUserHash = String(body?.user_hash || "").trim();
+      const targetDeviceId = String(body?.device_id || "").trim();
+      const wrappedPriv = String(body?.wrapped_ingest_priv_b64u || "").trim();
+      if (!targetUserHash || !tpV1IsValidSafeId(targetDeviceId)) {
+        return tpV1JsonResponse(request, url, env, { ok: false, error: "INVALID_CURATOR_TARGET" }, 400);
+      }
+      if (
+        typeof tpV14IsValidWrapEnvelope02B64u !== "function" ||
+        !tpV14IsValidWrapEnvelope02B64u(wrappedPriv, [32])
+      ) {
+        return tpV1JsonResponse(request, url, env, { ok: false, error: "INVALID_CURATOR_WRAP_ENVELOPE" }, 400);
+      }
+      const now = Date.now();
+      await d1BatchChunked(rawDb, [
+        rawDb
+          .prepare(
+            "INSERT INTO curator_key_envelopes (user_hash, device_id, wrapped_ingest_priv_b64u, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5) ON CONFLICT(user_hash, device_id) DO UPDATE SET wrapped_ingest_priv_b64u = excluded.wrapped_ingest_priv_b64u, updated_at = excluded.updated_at"
+          )
+          .bind(targetUserHash, targetDeviceId, wrappedPriv, now, now),
+      ]);
+      return tpV1JsonResponse(request, url, env, {
+        ok: true,
+        user_hash: targetUserHash,
+        device_id: targetDeviceId,
+      });
+    }
+
+    // V1.5 (4.4): Mirror Proposals Review Queue
+    if (method === "GET" && pathname === "/api/v1/admin/proposals") {
+      const st = String(url.searchParams.get("status") || "pending").trim();
+      if (typeof countD1Subrequest === "function") countD1Subrequest();
+      const qRes =
+        st === "all"
+          ? await rawDb
+              .prepare(
+                "SELECT proposal_id, submitter_user_hash, submitter_device_id, submitter_role, kind, media_id, season, episode, encrypted_proposal_b64u, device_sig_b64u, status, created_at, updated_at FROM mirror_proposals ORDER BY created_at DESC LIMIT 100"
+              )
+              .all()
+          : await rawDb
+              .prepare(
+                "SELECT proposal_id, submitter_user_hash, submitter_device_id, submitter_role, kind, media_id, season, episode, encrypted_proposal_b64u, device_sig_b64u, status, created_at, updated_at FROM mirror_proposals WHERE status = ?1 ORDER BY created_at ASC LIMIT 100"
+              )
+              .bind(st)
+              .all();
+      return tpV1JsonResponse(request, url, env, {
+        ok: true,
+        proposals: qRes?.results || [],
+      });
+    }
+
+    if (method === "POST" && pathname === "/api/v1/admin/proposals/review") {
+      const proposalId = String(body?.proposal_id || "").trim();
+      const decision = String(body?.status || body?.decision || "").trim().toLowerCase();
+      if (!proposalId || !tpV1IsValidSafeId(proposalId)) {
+        return tpV1JsonResponse(request, url, env, { ok: false, error: "INVALID_PROPOSAL_ID" }, 400);
+      }
+      if (decision !== "approved" && decision !== "rejected") {
+        return tpV1JsonResponse(request, url, env, { ok: false, error: "INVALID_PROPOSAL_DECISION" }, 400);
+      }
+      const now = Date.now();
+      await d1BatchChunked(rawDb, [
+        rawDb
+          .prepare("UPDATE mirror_proposals SET status = ?1, updated_at = ?2 WHERE proposal_id = ?3")
+          .bind(decision, now, proposalId),
+      ]);
+      return tpV1JsonResponse(request, url, env, {
+        ok: true,
+        proposal_id: proposalId,
+        status: decision,
+      });
+    }
+
+    // V1.5 (4.2): Bot API 10.5 Full Lockdown + Mini-App Origin Sync + TP1. Hydra Description (POST /api/v1/admin/bot/auto-setup)
+    if (method === "POST" && pathname === "/api/v1/admin/bot/auto-setup") {
+      const botToken = String(env?.BOT_TOKEN || env?.TELEGRAM_BOT_TOKEN || "").trim();
+      if (!botToken) {
+        return tpV1JsonResponse(request, url, env, { ok: false, error: "BOT_TOKEN_MISSING" }, 503);
+      }
+      const description = String(body?.description || "").trim();
+      const rawOrigin = String(body?.primary_origin || (Array.isArray(body?.origins) ? body.origins[0] : "") || "").trim().replace(/\/+$/, "");
+      if (description && description.length > 500) {
+        return tpV1JsonResponse(
+          request,
+          url,
+          env,
+          { ok: false, error: "DESCRIPTION_TOO_LONG", max_chars: 500, length: description.length },
+          400
+        );
+      }
+      if (description && !/TP1\.\d+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]{86}/.test(description)) {
+        return tpV1JsonResponse(
+          request,
+          url,
+          env,
+          { ok: false, error: "INVALID_TP1_DESCRIPTION_FORMAT" },
+          400
+        );
+      }
+      let safePrimaryOrigin = "";
+      if (rawOrigin) {
+        try {
+          const parsedO = new URL(rawOrigin);
+          const h = parsedO.hostname.toLowerCase();
+          if (
+            parsedO.protocol !== "https:" ||
+            parsedO.username ||
+            parsedO.password ||
+            !h ||
+            h === "localhost" ||
+            h.endsWith(".local") ||
+            h.endsWith(".localhost") ||
+            /^(127\.|10\.|192\.168\.|169\.254\.|0\.|172\.(1[6-9]|2\d|3[01])\.)/.test(h)
+          ) {
+            return tpV1JsonResponse(request, url, env, { ok: false, error: "INVALID_PRIMARY_ORIGIN" }, 400);
+          }
+          safePrimaryOrigin = parsedO.origin;
+        } catch {
+          return tpV1JsonResponse(request, url, env, { ok: false, error: "INVALID_PRIMARY_ORIGIN" }, 400);
+        }
+      }
+
+      const callTgBot = async (tgMethod, payload) => {
+        const res = await fetch(`https://api.telegram.org/bot${botToken}/${tgMethod}`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload || {}),
+        });
+        const json = await res.json().catch(() => null);
+        return { ok: Boolean(res.ok && json?.ok), status: res.status, result: json?.result ?? null, description: json?.description ?? "" };
+      };
+
+      const meRes = await callTgBot("getMe", {});
+      // Bot API 10.5 full lockdown against external misuse (CONTRACT §7.1 / 4.2)
+      const settingsRes = await callTgBot("setMySettings", {
+        can_join_groups: false,
+        can_read_all_group_messages: false,
+        supports_inline_queries: false,
+        can_connect_to_business: false,
+        can_manage_bots: false,
+        supports_guest_queries: false,
+        supports_join_request_queries: false,
+        has_topics_enabled: false,
+      });
+
+      const menuRes = safePrimaryOrigin
+        ? await callTgBot("setChatMenuButton", {
+            menu_button: {
+              type: "web_app",
+              text: "TelePort",
+              web_app: { url: `${safePrimaryOrigin}/app` },
+            },
+          })
+        : { ok: true, skipped: true };
+
+      const descRes = description
+        ? await callTgBot("setMyDescription", {
+            description,
+            language_code: "",
+          })
+        : { ok: true, skipped: true };
+
+      return tpV1JsonResponse(request, url, env, {
+        ok: Boolean(meRes.ok && (!description || descRes.ok) && (!safePrimaryOrigin || menuRes.ok)),
+        bot_username: String(meRes.result?.username || ""),
+        active_usernames: Array.isArray(meRes.result?.active_usernames) ? meRes.result.active_usernames : [],
+        set_my_settings: settingsRes,
+        set_chat_menu_button: menuRes,
+        set_my_description: descRes,
+      });
+    }
+
+    // V1.5 (4.3): Cursor-Paginated D1 Backup Vault & 1-Click Standby Restore
+    const TP_V15_VAULT_EXPORT_TABLES = {
+      system_meta: ["id", "schema_version", "db_epoch_id", "current_key_version", "min_write_key_version", "catalog_revision_id", "min_supported_app_version", "client_api_version", "ingest_pub_key", "beacon_chat_id", "last_cleanup_at", "updated_at"],
+      allowed_users: ["user_hash", "role", "status", "created_at", "updated_at"],
+      user_devices: ["user_hash", "device_id", "platform", "device_name", "device_pubkey_b64u", "enc_pub_key", "enc_key_sig_b64u", "wrapped_user_key_b64u", "delivery_tg_hash", "revoked_at", "last_seen_at", "created_at"],
+      key_envelopes: ["user_hash", "device_id", "key_version", "status", "wrapped_app_key_b64u", "updated_at", "created_at"],
+      storage_channels: ["channel_id", "role", "zone", "account_slot", "dc_id", "is_active", "health_status", "fail_count", "created_at"],
+      media_catalog: ["media_id", "tmdb_id", "media_type", "revision_id", "key_version", "is_deleted", "deleted_at", "encrypted_meta_b64u", "updated_at"],
+      media_sources: ["media_id", "tmdb_id", "season", "episode", "revision_id", "key_version", "is_deleted", "deleted_at", "encrypted_sources_b64u", "updated_at"],
+      watch_progress: ["user_hash", "profile_id", "media_id", "season", "episode", "revision_id", "key_version", "encrypted_state_b64u", "updated_at"],
+      watchlist: ["user_hash", "profile_id", "media_id", "revision_id", "key_version", "is_deleted", "encrypted_item_b64u", "updated_at"],
+      user_state_revisions: ["user_hash", "profile_id", "head_revision_id", "updated_at"],
+      active_stream_chunks: ["source_id", "chunk_index", "channel_id", "bot_api_message_id", "tdlib_message_id", "byte_offset", "byte_size", "sha256", "created_at"],
+      community_ingest_queue: ["id", "airlock_chat_id", "airlock_msg_id", "msg_kind", "sealed_meta_b64u", "status", "target_replicas", "replicated_refs_json", "fail_count", "last_error", "created_at", "updated_at"],
+      delivery_bots: ["bot_id", "bot_username", "zone", "mode", "encrypted_token_b64u", "peer_origin", "accessible_channels_json", "is_active", "health_status", "flood_until", "fail_count", "last_used_at", "created_at", "updated_at"],
+      curator_key_envelopes: ["user_hash", "device_id", "wrapped_ingest_priv_b64u", "created_at", "updated_at"],
+      mirror_proposals: ["proposal_id", "submitter_user_hash", "submitter_device_id", "submitter_role", "kind", "media_id", "season", "episode", "encrypted_proposal_b64u", "device_sig_b64u", "status", "created_at", "updated_at"],
+      replication_jobs: ["job_id", "source_channel_id", "source_msg_id", "target_channel_id", "media_id", "status", "fail_count", "last_error", "created_at", "updated_at"],
+      invite_tokens: ["token_hash", "label", "max_uses", "used_count", "is_revoked", "expires_at", "created_at"],
+    };
+
+    // V2 (5.1): Hardened 1-Click Invite Links (inv_<32> = 36 chars, SHA-256 only in D1)
+    if (method === "GET" && pathname === "/api/v1/admin/invites") {
+      if (typeof countD1Subrequest === "function") countD1Subrequest();
+      const invRes = await rawDb
+        .prepare(
+          "SELECT token_hash, label, max_uses, used_count, is_revoked, expires_at, created_at FROM invite_tokens ORDER BY created_at DESC LIMIT 100"
+        )
+        .all();
+      return tpV1JsonResponse(request, url, env, { ok: true, invites: invRes?.results || [] });
+    }
+
+    if (method === "POST" && pathname === "/api/v1/admin/invites/create") {
+      const label = String(body?.label || "").trim().slice(0, 80);
+      const maxUses = Math.max(1, Math.min(10, Math.floor(Number(body?.max_uses || 1) || 1)));
+      const expiresHours = Math.max(1, Math.min(720, Math.floor(Number(body?.expires_in_hours || 72) || 72)));
+      const botUser = tpV1NormalizeBotUsername(
+        body?.bot_username || env?.BOT_USERNAME || env?.TELEGRAM_BOT_USERNAME || ""
+      );
+      const rawRand = crypto.getRandomValues(new Uint8Array(24));
+      const tokenSuffix = tpV1BytesToB64u(rawRand);
+      const token = `inv_${tokenSuffix}`;
+      const tokenHash = await tpV1Sha256Hex(token);
+      const now = Date.now();
+      const expiresAt = now + expiresHours * 3600 * 1000;
+      await d1BatchChunked(rawDb, [
+        rawDb
+          .prepare(
+            "INSERT INTO invite_tokens (token_hash, label, max_uses, used_count, is_revoked, expires_at, created_at) VALUES (?1, ?2, ?3, 0, 0, ?4, ?5)"
+          )
+          .bind(tokenHash, label, maxUses, expiresAt, now),
+      ]);
+      const miniAppLink = botUser ? `https://t.me/${botUser}?startapp=${token}` : "";
+      const botChatLink = botUser ? `https://t.me/${botUser}?start=${token}` : "";
+      return tpV1JsonResponse(request, url, env, {
+        ok: true,
+        token,
+        token_hash: tokenHash,
+        label,
+        max_uses: maxUses,
+        expires_at: expiresAt,
+        mini_app_link: miniAppLink,
+        bot_chat_link: botChatLink,
+      });
+    }
+
+    if (method === "POST" && pathname === "/api/v1/admin/invites/revoke") {
+      const tokenHash = String(body?.token_hash || "").trim().toLowerCase();
+      if (!/^[0-9a-f]{64}$/.test(tokenHash)) {
+        return tpV1JsonResponse(request, url, env, { ok: false, error: "INVALID_TOKEN_HASH" }, 400);
+      }
+      await d1BatchChunked(rawDb, [
+        rawDb.prepare("UPDATE invite_tokens SET is_revoked = 1 WHERE token_hash = ?1").bind(tokenHash),
+      ]);
+      return tpV1JsonResponse(request, url, env, { ok: true, token_hash: tokenHash, is_revoked: 1 });
+    }
+
+    if (method === "GET" && pathname === "/api/v1/admin/vault/export-page") {
+      const table = String(url.searchParams.get("table") || "").trim();
+      const allowedCols = Object.prototype.hasOwnProperty.call(TP_V15_VAULT_EXPORT_TABLES, table)
+        ? TP_V15_VAULT_EXPORT_TABLES[table]
+        : null;
+      if (!allowedCols) {
+        return tpV1JsonResponse(request, url, env, { ok: false, error: "INVALID_VAULT_TABLE" }, 400);
+      }
+      const cursor = Math.max(0, Math.floor(Number(url.searchParams.get("cursor") || 0) || 0));
+      const limit = Math.max(1, Math.min(400, Math.floor(Number(url.searchParams.get("limit") || 400) || 400)));
+      if (typeof countD1Subrequest === "function") countD1Subrequest();
+      const qRes = await rawDb
+        .prepare(`SELECT rowid AS _rowid, ${allowedCols.join(", ")} FROM ${table} WHERE rowid > ?1 ORDER BY rowid ASC LIMIT ?2`)
+        .bind(cursor, limit)
+        .all();
+      const rows = Array.isArray(qRes?.results) ? qRes.results : [];
+      const nextCursor = rows.length > 0 ? Number(rows[rows.length - 1]._rowid || cursor) : cursor;
+      return tpV1JsonResponse(request, url, env, {
+        ok: true,
+        table,
+        rows,
+        next_cursor: nextCursor,
+        has_more: rows.length === limit,
+      });
+    }
+
+    if (method === "POST" && pathname === "/api/v1/admin/vault/restore-batch") {
+      if (rawBodyBuf.byteLength > 131072) {
+        return tpV1JsonResponse(
+          request,
+          url,
+          env,
+          { ok: false, error: "VAULT_RESTORE_BATCH_TOO_LARGE", max_bytes: 131072 },
+          413
+        );
+      }
+      const table = String(body?.table || "").trim();
+      const allowedCols = Object.prototype.hasOwnProperty.call(TP_V15_VAULT_EXPORT_TABLES, table)
+        ? TP_V15_VAULT_EXPORT_TABLES[table]
+        : null;
+      if (!allowedCols) {
+        return tpV1JsonResponse(request, url, env, { ok: false, error: "INVALID_VAULT_TABLE" }, 400);
+      }
+      const rows = Array.isArray(body?.rows) ? body.rows : null;
+      if (!rows || rows.length === 0 || rows.length > 400) {
+        return tpV1JsonResponse(request, url, env, { ok: false, error: "INVALID_VAULT_RESTORE_ROWS" }, 400);
+      }
+      const allowedSet = new Set(allowedCols);
+      const isUserStateProtected = table === "watch_progress" || table === "watchlist";
+      const stmts = [];
+      for (const rawRow of rows) {
+        if (!rawRow || typeof rawRow !== "object") continue;
+        const rowObj = { ...rawRow };
+        if (table === "system_meta" && body?.rotate_epoch === true) {
+          rowObj.db_epoch_id = `ep_${new Date().toISOString().slice(0, 10).replace(/-/g, "_")}_${tpV1BytesToHex(crypto.getRandomValues(new Uint8Array(4)))}`;
+        }
+        const cols = Object.keys(rowObj).filter((k) => k !== "_rowid" && allowedSet.has(k) && rowObj[k] !== undefined);
+        if (cols.length === 0) continue;
+        const placeholders = cols.map((_, idx) => `?${idx + 1}`).join(", ");
+        const values = cols.map((c) => rowObj[c]);
+        const sql = isUserStateProtected
+          ? `INSERT INTO ${table} (${cols.join(", ")}) VALUES (${placeholders}) ON CONFLICT DO NOTHING`
+          : `INSERT OR REPLACE INTO ${table} (${cols.join(", ")}) VALUES (${placeholders})`;
+        stmts.push(rawDb.prepare(sql).bind(...values));
+      }
+      if (stmts.length === 0) {
+        return tpV1JsonResponse(request, url, env, { ok: false, error: "NO_VALID_COLUMNS_IN_ROWS" }, 400);
+      }
+      await d1BatchChunked(rawDb, stmts);
+      if (table === "system_meta" || table === "media_catalog") {
+        tpV1InvalidateCatalogHeadCache();
+      }
+      return tpV1JsonResponse(request, url, env, {
+        ok: true,
+        table,
+        protected_mode: isUserStateProtected ? "ON CONFLICT DO NOTHING" : "INSERT OR REPLACE",
+        restored_count: stmts.length,
+      });
+    }
+
+    if (method === "POST" && pathname === "/api/v1/admin/beacon-config") {
+      const rawBeacon = String(body?.beacon_chat_id ?? "").trim();
+      let cleanBeacon = "";
+      if (rawBeacon !== "") {
+        cleanBeacon = tpV1NormalizeStorageChannelId(rawBeacon);
+        if (!cleanBeacon) {
+          return tpV1JsonResponse(request, url, env, { ok: false, error: "INVALID_BEACON_CHAT_ID" }, 400);
+        }
+      }
+      const now = Date.now();
+      await d1BatchChunked(rawDb, [
+        rawDb
+          .prepare("UPDATE system_meta SET beacon_chat_id = ?1, updated_at = ?2 WHERE id = 1")
+          .bind(cleanBeacon, now),
+      ]);
+      return tpV1JsonResponse(request, url, env, {
+        ok: true,
+        beacon_chat_id: cleanBeacon,
+      });
     }
   }
 
@@ -3672,6 +4441,134 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
       client_api_version: Number(meta?.client_api_version || 1),
       min_supported_app_version: String(meta?.min_supported_app_version || "1.0.0"),
       current_key_version: Number(meta?.current_key_version || caller.current_key_version || 1),
+    });
+  }
+
+  // 12b. V1.5 (4.4): Self-Service Curator Envelope Fetch (admin & trusted devices only)
+  if (
+    method === "GET" &&
+    (pathname === "/api/curators/self/envelope" || pathname === "/api/v1/curators/self/envelope")
+  ) {
+    if (!tpV1HasAnyAuthHeader(request)) {
+      return tpV1JsonResponse(request, url, env, { ok: false, error: "UNAUTHORIZED" }, 401);
+    }
+    const rawDb = await tpV1GetReadyDb(env);
+    if (!rawDb) {
+      return tpV1JsonResponse(request, url, env, { ok: false, error: "D1_UNAVAILABLE" }, 503);
+    }
+    const caller = await tpV1ResolveAuthenticatedCaller(request, env, rawDb);
+    if (!caller) {
+      return tpV1JsonResponse(request, url, env, { ok: false, error: "UNAUTHORIZED" }, 401);
+    }
+    if (caller.role !== "admin" && caller.role !== "trusted") {
+      return tpV1JsonResponse(request, url, env, { ok: false, error: "CURATOR_ROLE_REQUIRED" }, 403);
+    }
+    if (!caller.device_id) {
+      return tpV1JsonResponse(request, url, env, { ok: false, error: "DEVICE_ID_REQUIRED" }, 400);
+    }
+    if (typeof countD1Subrequest === "function") countD1Subrequest();
+    const envRow = await rawDb
+      .prepare(
+        "SELECT wrapped_ingest_priv_b64u, updated_at FROM curator_key_envelopes WHERE user_hash = ?1 AND device_id = ?2 LIMIT 1"
+      )
+      .bind(caller.user_hash, caller.device_id)
+      .first()
+      .catch(() => null);
+    if (!envRow?.wrapped_ingest_priv_b64u) {
+      return tpV1JsonResponse(request, url, env, { ok: false, error: "CURATOR_ENVELOPE_NOT_FOUND" }, 404);
+    }
+    return tpV1JsonResponse(request, url, env, {
+      ok: true,
+      user_hash: caller.user_hash,
+      device_id: caller.device_id,
+      wrapped_ingest_priv_b64u: String(envRow.wrapped_ingest_priv_b64u),
+      updated_at: Number(envRow.updated_at || 0),
+    });
+  }
+
+  // 12c. V1.5 (4.4): Community Mirror & Airlock Match Proposal Submission (device Ed25519-signed)
+  if (
+    method === "POST" &&
+    (pathname === "/api/community/proposals" || pathname === "/api/v1/community/proposals")
+  ) {
+    if (!tpV1HasAnyAuthHeader(request)) {
+      return tpV1JsonResponse(request, url, env, { ok: false, error: "UNAUTHORIZED" }, 401);
+    }
+    const parsed = await tpV1ReadJsonBodyLimited(request, 65536);
+    if (!parsed.ok) {
+      return tpV1JsonResponse(request, url, env, { ok: false, error: parsed.error }, parsed.status);
+    }
+    const body = parsed.body;
+    const rawDb = await tpV1GetReadyDb(env);
+    if (!rawDb) {
+      return tpV1JsonResponse(request, url, env, { ok: false, error: "D1_UNAVAILABLE" }, 503);
+    }
+    const caller = await tpV1ResolveAuthenticatedCaller(request, env, rawDb, body);
+    if (!caller || caller.shadow_quarantine) {
+      return tpV1JsonResponse(request, url, env, { ok: false, error: "UNAUTHORIZED" }, 401);
+    }
+    if (!caller.device_id) {
+      return tpV1JsonResponse(request, url, env, { ok: false, error: "DEVICE_ID_REQUIRED" }, 400);
+    }
+    const kind = String(body?.kind || "").trim();
+    const mediaId = String(body?.media_id || "").trim();
+    const season = Math.max(0, Math.floor(Number(body?.season || 0) || 0));
+    const episode = Math.max(0, Math.floor(Number(body?.episode || 0) || 0));
+    const encProp = String(body?.encrypted_proposal_b64u || "").trim();
+    const devSig = String(body?.device_sig_b64u || "").trim();
+    if (kind !== "airlock_match" && kind !== "crypted_mirror") {
+      return tpV1JsonResponse(request, url, env, { ok: false, error: "INVALID_PROPOSAL_KIND" }, 400);
+    }
+    const encValid =
+      typeof tpV14IsValidGcmEnvelopeB64u === "function"
+        ? tpV14IsValidGcmEnvelopeB64u(encProp, 1024, false)
+        : tpV1IsValidGcmEnvelopeB64u(encProp);
+    if (!tpV1IsValidSafeId(mediaId) || !encValid) {
+      return tpV1JsonResponse(request, url, env, { ok: false, error: "INVALID_PROPOSAL_PAYLOAD" }, 400);
+    }
+    if (typeof countD1Subrequest === "function") countD1Subrequest();
+    const devRow = await rawDb
+      .prepare(
+        "SELECT device_pubkey_b64u FROM user_devices WHERE user_hash = ?1 AND device_id = ?2 AND revoked_at IS NULL LIMIT 1"
+      )
+      .bind(caller.user_hash, caller.device_id)
+      .first()
+      .catch(() => null);
+    if (!devRow?.device_pubkey_b64u) {
+      return tpV1JsonResponse(request, url, env, { ok: false, error: "DEVICE_NOT_FOUND" }, 401);
+    }
+    const encHashHex = await tpV1Sha256Hex(encProp);
+    const sigMsg = `TP_PROPOSAL:${kind}:${mediaId}:${season}:${episode}:${encHashHex}`;
+    const sigOk = await tpV1VerifyEd25519B64u(String(devRow.device_pubkey_b64u), sigMsg, devSig);
+    if (!sigOk) {
+      return tpV1JsonResponse(request, url, env, { ok: false, error: "INVALID_DEVICE_SIGNATURE" }, 401);
+    }
+    const proposalId = `prop_${tpV1BytesToHex(crypto.getRandomValues(new Uint8Array(10)))}`;
+    const now = Date.now();
+    await d1BatchChunked(rawDb, [
+      rawDb
+        .prepare(
+          "INSERT INTO mirror_proposals (proposal_id, submitter_user_hash, submitter_device_id, submitter_role, kind, media_id, season, episode, encrypted_proposal_b64u, device_sig_b64u, status, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 'pending', ?11, ?12)"
+        )
+        .bind(
+          proposalId,
+          caller.user_hash,
+          caller.device_id,
+          caller.role,
+          kind,
+          mediaId,
+          season,
+          episode,
+          encProp,
+          devSig,
+          now,
+          now
+        ),
+    ]);
+    return tpV1JsonResponse(request, url, env, {
+      ok: true,
+      proposal_id: proposalId,
+      status: "pending",
     });
   }
 
@@ -4468,17 +5365,609 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
 }
 
 const TP_V1_CLEANUP_INTERVAL_MS = 24 * 60 * 60 * 1000;
+const TP_V15_MAX_BOTS_PER_STORAGE_CHANNEL = 5;
+const TP_V15_REPLICATION_MIN_PACE_MS = 3500;
 let tpV1LastCleanupAtMs = 0;
+let tpV15LastReplicationAtMs = 0;
+
+/**
+ * V1.5 Zero-Knowledge X25519 Sealed-Box (CONTRACT §7.4):
+ * Seals metadata in RAM with ephemeral X25519 + HKDF-SHA256 + AES-256-GCM against INGEST_X25519_PUBLIC_KEY.
+ * Wire format: Base64URL(0x02 || eph_pub (32B) || iv (12B) || ciphertext || tag (16B)).
+ */
+async function tpV15SealAirlockPayload(ingestPubKeyB64u, payloadObj, airlockChatId, airlockMsgId) {
+  if (!tpV1IsValidX25519PubKeyB64u(ingestPubKeyB64u)) {
+    throw new Error("INVALID_INGEST_X25519_PUBLIC_KEY");
+  }
+  const peerPubBytes = tpV1B64uToBytes(ingestPubKeyB64u);
+  const peerPubKey = await crypto.subtle.importKey(
+    "raw",
+    peerPubBytes,
+    { name: "X25519" },
+    false,
+    []
+  );
+  const ephKp = await crypto.subtle.generateKey({ name: "X25519" }, true, ["deriveBits"]);
+  const ephPubRaw = new Uint8Array(await crypto.subtle.exportKey("raw", ephKp.publicKey));
+  const sharedBits = new Uint8Array(
+    await crypto.subtle.deriveBits({ name: "X25519", public: peerPubKey }, ephKp.privateKey, 256)
+  );
+  const hkdfKey = await crypto.subtle.importKey("raw", sharedBits, "HKDF", false, ["deriveKey"]);
+  sharedBits.fill(0);
+  const aesKey = await crypto.subtle.deriveKey(
+    {
+      name: "HKDF",
+      hash: "SHA-256",
+      salt: ephPubRaw,
+      info: tpV1Utf8Bytes("v1.5|airlock|seal"),
+    },
+    hkdfKey,
+    { name: "AES-GCM", length: 256 },
+    false,
+    ["encrypt"]
+  );
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const aad = tpV1Utf8Bytes(`v1.5|airlock|${String(airlockChatId)}|${String(airlockMsgId)}`);
+  const plaintext = tpV1Utf8Bytes(JSON.stringify(payloadObj));
+  const ctBuf = new Uint8Array(
+    await crypto.subtle.encrypt({ name: "AES-GCM", iv, additionalData: aad }, aesKey, plaintext)
+  );
+  plaintext.fill(0);
+  const out = new Uint8Array(1 + 32 + 12 + ctBuf.byteLength);
+  out[0] = 0x02;
+  out.set(ephPubRaw, 1);
+  out.set(iv, 33);
+  out.set(ctBuf, 45);
+  return tpV1BytesToB64u(out);
+}
+
+async function tpV15MaybeCaptureAirlockPost(channelPost, env) {
+  const rawChatId = tpV1NormalizeStorageChannelId(channelPost?.chat?.id);
+  const msgId = Number(channelPost?.message_id || 0);
+  if (!rawChatId || !Number.isInteger(msgId) || msgId <= 0) return false;
+
+  const rawDb = await tpV1GetReadyDb(env);
+  if (!rawDb) return false;
+
+  if (typeof countD1Subrequest === "function") countD1Subrequest();
+  const chRow = await rawDb
+    .prepare("SELECT channel_id FROM storage_channels WHERE channel_id = ?1 AND role = 'airlock' AND is_active = 1 LIMIT 1")
+    .bind(rawChatId)
+    .first()
+    .catch(() => null);
+  if (!chRow) return false;
+
+  let ingestPubKey = String(env?.INGEST_X25519_PUBLIC_KEY || "").trim();
+  if (!ingestPubKey) {
+    if (typeof countD1Subrequest === "function") countD1Subrequest();
+    const meta = await rawDb
+      .prepare("SELECT ingest_pub_key FROM system_meta WHERE id = 1")
+      .first()
+      .catch(() => null);
+    ingestPubKey = String(meta?.ingest_pub_key || "").trim();
+  }
+  if (!tpV1IsValidX25519PubKeyB64u(ingestPubKey)) {
+    return false;
+  }
+
+  const doc = channelPost.document || null;
+  const vid = channelPost.video || null;
+  const fileObj = vid || doc || null;
+  const fileName = String(fileObj?.file_name || "").trim();
+  const isSubtitle = Boolean(doc && /\.(srt|vtt|ass|ssa)$/i.test(fileName));
+  const msgKind = isSubtitle ? "subtitle" : fileObj ? "media" : "context";
+
+  const metaPayload = {
+    msg_kind: msgKind,
+    chat_id: rawChatId,
+    message_id: msgId,
+    file_name: fileName,
+    text_or_caption: String(channelPost.caption || channelPost.text || ""),
+    entities: Array.isArray(channelPost.caption_entities || channelPost.entities)
+      ? channelPost.caption_entities || channelPost.entities
+      : [],
+    width: Number(vid?.width || 0),
+    height: Number(vid?.height || 0),
+    duration: Number(vid?.duration || 0),
+    mime_type: String(fileObj?.mime_type || ""),
+    file_size: Number(fileObj?.file_size || 0),
+    file_unique_id: String(fileObj?.file_unique_id || ""),
+    has_photo: Array.isArray(channelPost.photo) && channelPost.photo.length > 0,
+  };
+
+  const sealedB64u = await tpV15SealAirlockPayload(ingestPubKey, metaPayload, rawChatId, msgId);
+  const now = Date.now();
+  const rowId = `air_${tpV1BytesToHex(crypto.getRandomValues(new Uint8Array(10)))}`;
+  const initialStatus = msgKind === "media" ? "pending_clone" : "ready_for_match";
+
+  await d1BatchChunked(rawDb, [
+    rawDb
+      .prepare(
+        "INSERT INTO community_ingest_queue (id, airlock_chat_id, airlock_msg_id, msg_kind, sealed_meta_b64u, status, target_replicas, replicated_refs_json, fail_count, last_error, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 3, '[]', 0, '', ?7, ?8) ON CONFLICT(airlock_chat_id, airlock_msg_id) DO UPDATE SET sealed_meta_b64u = excluded.sealed_meta_b64u, updated_at = excluded.updated_at"
+      )
+      .bind(rowId, rawChatId, msgId, msgKind, sealedB64u, initialStatus, now, now),
+  ]);
+  return true;
+}
+
+/**
+ * V1.5 Paced Airlock Replicator (CONTRACT §7.4):
+ * - 0 sleep/setTimeout loops! Processes at most 1 pending_clone item per call (>= 3.5s pacing).
+ * - Clones via Telegram copyMessage (caption: "", independent copy without forward header) into active storage channels.
+ * - Deletes intermediate airlock message via deleteMessage and marks status = 'ready_for_match'.
+ */
+async function tpV15RunAirlockReplicationStep(rawDb, env, options = {}) {
+  const now = Date.now();
+  if (!options?.bypassPacing && tpV15LastReplicationAtMs > 0 && now - tpV15LastReplicationAtMs < TP_V15_REPLICATION_MIN_PACE_MS) {
+    return { processed: false, reason: "PACING_COOLDOWN" };
+  }
+  if (typeof countD1Subrequest === "function") countD1Subrequest();
+  const item = await rawDb
+    .prepare(
+      "SELECT id, airlock_chat_id, airlock_msg_id, target_replicas, fail_count FROM community_ingest_queue WHERE status = 'pending_clone' ORDER BY created_at ASC LIMIT 1"
+    )
+    .first()
+    .catch(() => null);
+  if (!item) {
+    return { processed: false, reason: "QUEUE_EMPTY" };
+  }
+
+  const botToken = String(env?.BOT_TOKEN || env?.TELEGRAM_BOT_TOKEN || "").trim();
+  if (!botToken) {
+    return { processed: false, reason: "BOT_TOKEN_MISSING", item_id: item.id };
+  }
+
+  const targetCount = Math.max(1, Math.min(3, Number(item.target_replicas || 3)));
+  if (typeof countD1Subrequest === "function") countD1Subrequest();
+  const chRes = await rawDb
+    .prepare(
+      "SELECT channel_id FROM storage_channels WHERE role = 'storage' AND is_active = 1 AND health_status = 'healthy' ORDER BY fail_count ASC, created_at ASC LIMIT ?1"
+    )
+    .bind(targetCount)
+    .all()
+    .catch(() => ({ results: [] }));
+  const targetChannels = (chRes?.results || [])
+    .map((r) => tpV1NormalizeStorageChannelId(r.channel_id))
+    .filter(Boolean);
+  if (targetChannels.length === 0) {
+    return { processed: false, reason: "NO_ACTIVE_STORAGE_CHANNELS", item_id: item.id };
+  }
+
+  tpV15LastReplicationAtMs = now;
+  const replicas = [];
+  let lastErr = "";
+  for (const destCh of targetChannels) {
+    try {
+      const resp = await fetch(`https://api.telegram.org/bot${botToken}/copyMessage`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          chat_id: destCh,
+          from_chat_id: item.airlock_chat_id,
+          message_id: Number(item.airlock_msg_id),
+          caption: "",
+        }),
+      });
+      const data = await resp.json().catch(() => null);
+      if (resp.ok && data?.ok && data?.result?.message_id) {
+        replicas.push({
+          channel_id: destCh,
+          bot_api_msg_id: Number(data.result.message_id),
+          tg_uri: `tg://${destCh}/${Number(data.result.message_id)}`,
+        });
+      } else {
+        lastErr = String(data?.description || `HTTP_${resp.status}`).slice(0, 160);
+      }
+    } catch (e) {
+      lastErr = String(e?.message || e || "COPY_FAILED").slice(0, 160);
+    }
+  }
+
+  if (replicas.length > 0) {
+    // Best-effort delete of intermediate airlock message so airlock stays clean
+    try {
+      await fetch(`https://api.telegram.org/bot${botToken}/deleteMessage`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          chat_id: item.airlock_chat_id,
+          message_id: Number(item.airlock_msg_id),
+        }),
+      });
+    } catch {}
+    await d1BatchChunked(rawDb, [
+      rawDb
+        .prepare(
+          "UPDATE community_ingest_queue SET status = 'ready_for_match', replicated_refs_json = ?1, last_error = '', updated_at = ?2 WHERE id = ?3"
+        )
+        .bind(JSON.stringify(replicas), Date.now(), item.id),
+    ]);
+    return { processed: true, item_id: item.id, status: "ready_for_match", replicas };
+  }
+
+  const nextFails = Number(item.fail_count || 0) + 1;
+  const nextStatus = nextFails >= 5 ? "failed" : "pending_clone";
+  await d1BatchChunked(rawDb, [
+    rawDb
+      .prepare(
+        "UPDATE community_ingest_queue SET status = ?1, fail_count = ?2, last_error = ?3, updated_at = ?4 WHERE id = ?5"
+      )
+      .bind(nextStatus, nextFails, lastErr, Date.now(), item.id),
+  ]);
+  return { processed: false, item_id: item.id, status: nextStatus, fail_count: nextFails, error: lastErr };
+}
+
+async function tpV15EncryptBotTokenAtRest(env, botId, rawToken) {
+  const ikm = tpV1Utf8Bytes(tpV1GetUserIdPepper(env));
+  const salt = crypto.getRandomValues(new Uint8Array(16));
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const hkdfKey = await crypto.subtle.importKey("raw", ikm, "HKDF", false, ["deriveKey"]);
+  const aesKey = await crypto.subtle.deriveKey(
+    { name: "HKDF", hash: "SHA-256", salt, info: tpV1Utf8Bytes("v1.5|bot-token|" + botId) },
+    hkdfKey,
+    { name: "AES-GCM", length: 256 },
+    false,
+    ["encrypt"]
+  );
+  const ctBuf = new Uint8Array(
+    await crypto.subtle.encrypt(
+      { name: "AES-GCM", iv, additionalData: tpV1Utf8Bytes("v1.5|bot-token|" + botId) },
+      aesKey,
+      tpV1Utf8Bytes(rawToken)
+    )
+  );
+  const out = new Uint8Array(1 + 16 + 12 + ctBuf.byteLength);
+  out[0] = 0x02;
+  out.set(salt, 1);
+  out.set(iv, 17);
+  out.set(ctBuf, 29);
+  return tpV1BytesToB64u(out);
+}
+
+/**
+ * V1.5 (4.4) Federated Bot-to-Bot Mesh Envelope Verifier (CONTRACT §7.3):
+ * Format: "TPMESH1.<seq>.<ts_sec>.<nonce>.<sha256_hex>.<ed25519_sig_b64u>"
+ * Checks timestamp skew (±120s), verifies Ed25519 against ADMIN_ED25519_PUBLIC_KEY,
+ * and consumes nonce atomically in admin_nonces to prevent replay loops.
+ */
+async function tpV15VerifyTpMeshEnvelope(rawText, env, rawDb) {
+  const parts = String(rawText || "").trim().split(/\s+/)[0].split(".");
+  if (parts.length !== 6 || parts[0] !== "TPMESH1") {
+    return { ok: false, error: "INVALID_TPMESH_FORMAT" };
+  }
+  const seq = Number(parts[1]);
+  const tsSec = Number(parts[2]);
+  const nonce = String(parts[3] || "").trim();
+  const shaHex = String(parts[4] || "").trim().toLowerCase();
+  const sigB64u = String(parts[5] || "").trim();
+  if (!Number.isInteger(seq) || seq <= 0 || !Number.isInteger(tsSec)) {
+    return { ok: false, error: "INVALID_TPMESH_NUMBERS" };
+  }
+  if (!/^[A-Za-z0-9_-]{8,64}$/.test(nonce) || !/^[0-9a-f]{64}$/.test(shaHex)) {
+    return { ok: false, error: "INVALID_TPMESH_NONCE_OR_HASH" };
+  }
+  const nowSec = Math.floor(Date.now() / 1000);
+  if (Math.abs(nowSec - tsSec) > 120) {
+    return { ok: false, error: "TPMESH_TIMESTAMP_EXPIRED" };
+  }
+  const adminPub = tpV1NormalizeAdminPubKeyB64u(
+    env?.ADMIN_ED25519_PUBLIC_KEY || env?.TELEPORT_ADMIN_PUBKEY || ""
+  );
+  if (!adminPub) return { ok: false, error: "ADMIN_PUBLIC_KEY_MISSING" };
+
+  const signingInput = `TPMESH1.${seq}.${tsSec}.${nonce}.${shaHex}`;
+  const sigValid = await tpV1VerifyEd25519B64u(adminPub, signingInput, sigB64u);
+  if (!sigValid) {
+    return { ok: false, error: "TPMESH_SIGNATURE_INVALID" };
+  }
+  const nonceKey = `mesh_${nonce}`;
+  const nowMs = Date.now();
+  try {
+    if (typeof countD1Subrequest === "function") countD1Subrequest();
+    await rawDb
+      .prepare(
+        "INSERT INTO admin_nonces (nonce, admin_user_hash, expires_at, created_at) VALUES (?1, 'tpmesh', ?2, ?3)"
+      )
+      .bind(nonceKey, nowMs + 180000, nowMs)
+      .run();
+  } catch {
+    return { ok: false, error: "TPMESH_NONCE_REPLAYED" };
+  }
+  return { ok: true, seq, ts_sec: tsSec, sha256: shaHex };
+}
+
+/**
+ * V1.5 (4.4) Smart Round-Robin Delivery-Bot Selector with 429 flood_until bypass.
+ */
+async function tpV15SelectHealthyDeliveryBot(rawDb, channelId, excludeBotUsername = "") {
+  const normCh = tpV1NormalizeStorageChannelId(channelId);
+  const excl = tpV1NormalizeBotUsername(excludeBotUsername);
+  const now = Date.now();
+  if (typeof countD1Subrequest === "function") countD1Subrequest();
+  const res = await rawDb
+    .prepare(
+      "SELECT bot_id, bot_username, zone, mode, peer_origin, accessible_channels_json, flood_until, last_used_at FROM delivery_bots WHERE is_active = 1 AND health_status = 'healthy' AND flood_until < ?1 ORDER BY last_used_at ASC, fail_count ASC LIMIT 20"
+    )
+    .bind(now)
+    .all()
+    .catch(() => ({ results: [] }));
+  for (const row of res?.results || []) {
+    const uname = tpV1NormalizeBotUsername(row.bot_username || "");
+    if (excl && uname === excl) continue;
+    let allowed = true;
+    if (normCh) {
+      try {
+        const arr = JSON.parse(String(row.accessible_channels_json || "[]"));
+        if (Array.isArray(arr) && arr.length > 0) {
+          allowed = arr.some((c) => tpV1NormalizeStorageChannelId(c) === normCh);
+        }
+      } catch {}
+    }
+    if (!allowed) continue;
+    try {
+      await d1BatchChunked(rawDb, [
+        rawDb
+          .prepare("UPDATE delivery_bots SET last_used_at = ?1, updated_at = ?2 WHERE bot_id = ?3")
+          .bind(now, now, row.bot_id),
+      ]);
+    } catch {}
+    return {
+      bot_id: String(row.bot_id),
+      bot_username: uname,
+      zone: String(row.zone || "eu-central"),
+      mode: String(row.mode || "delivery"),
+      peer_origin: String(row.peer_origin || ""),
+    };
+  }
+  return null;
+}
+
+async function tpV15IngestTpMeshDocument(env, rawDb, docObj, meshMeta) {
+  const fileId = String(docObj?.file_id || "").trim();
+  const declaredSize = Number(docObj?.file_size || 0);
+  if (!fileId || (declaredSize > 0 && declaredSize > 131072)) {
+    return { ingested: false, reason: "INVALID_DOCUMENT_SIZE_OR_ID" };
+  }
+  const botToken = String(env?.BOT_TOKEN || env?.TELEGRAM_BOT_TOKEN || "").trim();
+  if (!botToken) {
+    return { ingested: false, reason: "BOT_TOKEN_MISSING" };
+  }
+  const gfRes = await fetch(
+    `https://api.telegram.org/bot${botToken}/getFile?file_id=${encodeURIComponent(fileId)}`,
+    { method: "GET" }
+  );
+  const gfData = await gfRes.json().catch(() => null);
+  const filePath = String(gfData?.result?.file_path || "").trim();
+  if (!gfRes.ok || !gfData?.ok || !filePath) {
+    return { ingested: false, reason: "GET_FILE_FAILED" };
+  }
+  const dlRes = await fetch(`https://api.telegram.org/file/bot${botToken}/${filePath}`, {
+    method: "GET",
+  });
+  if (!dlRes.ok) {
+    return { ingested: false, reason: `DOWNLOAD_HTTP_${dlRes.status}` };
+  }
+  const rawBytes = new Uint8Array(await dlRes.arrayBuffer());
+  if (rawBytes.byteLength === 0 || rawBytes.byteLength > 131072) {
+    return { ingested: false, reason: "PAYLOAD_SIZE_OUT_OF_RANGE" };
+  }
+  const actualShaHex = tpV1BytesToHex(
+    new Uint8Array(await crypto.subtle.digest("SHA-256", rawBytes))
+  );
+  if (!tpV1TimingSafeEqualStr(actualShaHex, String(meshMeta?.sha256 || "").toLowerCase())) {
+    return { ingested: false, reason: "SHA256_MISMATCH" };
+  }
+
+  let parsed = null;
+  try {
+    parsed = JSON.parse(new TextDecoder().decode(rawBytes));
+  } catch {
+    return { ingested: false, reason: "INVALID_JSON_PAYLOAD" };
+  }
+  if (!parsed || typeof parsed !== "object") {
+    return { ingested: false, reason: "INVALID_PAYLOAD_OBJECT" };
+  }
+
+  const now = Date.now();
+  const stmts = [];
+  let maxRev = Math.max(0, Math.floor(Number(parsed.head_revision || 0) || 0));
+
+  const catRows = Array.isArray(parsed.catalog_rows) ? parsed.catalog_rows.slice(0, 200) : [];
+  for (const row of catRows) {
+    const mediaId = String(row?.media_id || "").trim();
+    const tmdbId = Math.floor(Number(row?.tmdb_id || 0) || 0);
+    const mediaType = String(row?.media_type || "").trim();
+    const revId = Math.floor(Number(row?.revision_id || 0) || 0);
+    const keyVer = Math.floor(Number(row?.key_version || 1) || 1);
+    const isDel = Number(row?.is_deleted ? 1 : 0);
+    const delAt = Math.floor(Number(row?.deleted_at || 0) || 0);
+    const encMeta = String(row?.encrypted_meta_b64u || "").trim();
+    const updAt = Math.floor(Number(row?.updated_at || now) || now);
+    if (!tpV1IsValidSafeId(mediaId) || tmdbId <= 0 || (mediaType !== "movie" && mediaType !== "tv") || revId <= 0) {
+      continue;
+    }
+    if (!isDel && (typeof tpV14IsValidGcmEnvelopeB64u !== "function" || !tpV14IsValidGcmEnvelopeB64u(encMeta, 1024, false))) {
+      continue;
+    }
+    if (revId > maxRev) maxRev = revId;
+    stmts.push(
+      rawDb
+        .prepare(
+          "INSERT INTO media_catalog (media_id, tmdb_id, media_type, revision_id, key_version, is_deleted, deleted_at, encrypted_meta_b64u, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9) ON CONFLICT(media_id) DO UPDATE SET tmdb_id = excluded.tmdb_id, media_type = excluded.media_type, revision_id = excluded.revision_id, key_version = excluded.key_version, is_deleted = excluded.is_deleted, deleted_at = excluded.deleted_at, encrypted_meta_b64u = excluded.encrypted_meta_b64u, updated_at = excluded.updated_at WHERE excluded.revision_id >= media_catalog.revision_id"
+        )
+        .bind(mediaId, tmdbId, mediaType, revId, keyVer, isDel, delAt, encMeta, updAt)
+    );
+  }
+
+  const srcRows = Array.isArray(parsed.sources_rows) ? parsed.sources_rows.slice(0, 400) : [];
+  for (const row of srcRows) {
+    const mediaId = String(row?.media_id || "").trim();
+    const tmdbId = Math.floor(Number(row?.tmdb_id || 0) || 0);
+    const season = Math.max(0, Math.floor(Number(row?.season || 0) || 0));
+    const episode = Math.max(0, Math.floor(Number(row?.episode || 0) || 0));
+    const revId = Math.floor(Number(row?.revision_id || 0) || 0);
+    const keyVer = Math.floor(Number(row?.key_version || 1) || 1);
+    const isDel = Number(row?.is_deleted ? 1 : 0);
+    const delAt = Math.floor(Number(row?.deleted_at || 0) || 0);
+    const encSources = String(row?.encrypted_sources_b64u || "").trim();
+    const updAt = Math.floor(Number(row?.updated_at || now) || now);
+    if (!tpV1IsValidSafeId(mediaId) || tmdbId <= 0 || revId <= 0) {
+      continue;
+    }
+    if (!isDel && (typeof tpV14IsValidGcmEnvelopeB64u !== "function" || !tpV14IsValidGcmEnvelopeB64u(encSources, 1024, false))) {
+      continue;
+    }
+    if (revId > maxRev) maxRev = revId;
+    stmts.push(
+      rawDb
+        .prepare(
+          "INSERT INTO media_sources (media_id, tmdb_id, season, episode, revision_id, key_version, is_deleted, deleted_at, encrypted_sources_b64u, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10) ON CONFLICT(media_id, season, episode) DO UPDATE SET tmdb_id = excluded.tmdb_id, revision_id = excluded.revision_id, key_version = excluded.key_version, is_deleted = excluded.is_deleted, deleted_at = excluded.deleted_at, encrypted_sources_b64u = excluded.encrypted_sources_b64u, updated_at = excluded.updated_at WHERE excluded.revision_id >= media_sources.revision_id"
+        )
+        .bind(mediaId, tmdbId, season, episode, revId, keyVer, isDel, delAt, encSources, updAt)
+    );
+  }
+
+  if (maxRev > 0) {
+    stmts.push(
+      rawDb
+        .prepare("UPDATE system_meta SET catalog_revision_id = MAX(catalog_revision_id, ?1), updated_at = ?2 WHERE id = 1")
+        .bind(maxRev, now)
+    );
+  }
+
+  if (stmts.length > 0) {
+    await d1BatchChunked(rawDb, stmts);
+  }
+  return { ingested: true, reason: "OK", applied: stmts.length, max_revision: maxRev };
+}
+
+async function tpV15RunSelfHealReplicationStep(rawDb, env, options = {}) {
+  const now = Date.now();
+  if (!options?.bypassPacing && tpV15LastReplicationAtMs > 0 && now - tpV15LastReplicationAtMs < TP_V15_REPLICATION_MIN_PACE_MS) {
+    return { processed: false, reason: "PACING_COOLDOWN" };
+  }
+  if (typeof countD1Subrequest === "function") countD1Subrequest();
+  const job = await rawDb
+    .prepare(
+      "SELECT job_id, source_channel_id, source_msg_id, target_channel_id, media_id, fail_count FROM replication_jobs WHERE status = 'pending' ORDER BY created_at ASC LIMIT 1"
+    )
+    .first()
+    .catch(() => null);
+  if (!job) {
+    return { processed: false, reason: "NO_PENDING_REPLICATION_JOBS" };
+  }
+
+  const botToken = String(env?.BOT_TOKEN || env?.TELEGRAM_BOT_TOKEN || "").trim();
+  if (!botToken) {
+    return { processed: false, reason: "BOT_TOKEN_MISSING", job_id: job.job_id };
+  }
+
+  tpV15LastReplicationAtMs = now;
+  let lastErr = "";
+  let newMsgId = 0;
+  try {
+    const resp = await fetch(`https://api.telegram.org/bot${botToken}/copyMessage`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        chat_id: job.target_channel_id,
+        from_chat_id: job.source_channel_id,
+        message_id: Number(job.source_msg_id),
+        caption: "",
+      }),
+    });
+    const data = await resp.json().catch(() => null);
+    if (resp.ok && data?.ok && data?.result?.message_id) {
+      newMsgId = Number(data.result.message_id);
+    } else {
+      lastErr = String(data?.description || `HTTP_${resp.status}`).slice(0, 160);
+    }
+  } catch (e) {
+    lastErr = String(e?.message || "COPY_FAILED").slice(0, 160);
+  }
+
+  if (newMsgId > 0) {
+    await d1BatchChunked(rawDb, [
+      rawDb
+        .prepare("UPDATE replication_jobs SET status = 'done', last_error = '', updated_at = ?1 WHERE job_id = ?2")
+        .bind(Date.now(), job.job_id),
+    ]);
+    return {
+      processed: true,
+      job_id: job.job_id,
+      status: "done",
+      target_channel_id: job.target_channel_id,
+      replicated_msg_id: newMsgId,
+    };
+  }
+
+  const nextFails = Number(job.fail_count || 0) + 1;
+  const nextStatus = nextFails >= 5 ? "failed" : "pending";
+  await d1BatchChunked(rawDb, [
+    rawDb
+      .prepare("UPDATE replication_jobs SET status = ?1, fail_count = ?2, last_error = ?3, updated_at = ?4 WHERE job_id = ?5")
+      .bind(nextStatus, nextFails, lastErr, Date.now(), job.job_id),
+  ]);
+  return {
+    processed: false,
+    job_id: job.job_id,
+    status: nextStatus,
+    fail_count: nextFails,
+    error: lastErr,
+  };
+}
+
+async function tpV2RedeemInviteToken(rawDb, env, rawParam, tgUserId) {
+  const token = String(rawParam || "").trim();
+  if (!/^inv_[A-Za-z0-9_-]{32}$/.test(token)) {
+    return { ok: false, reason: "INVALID_INVITE_FORMAT" };
+  }
+  const cleanTgId = String(tgUserId || "").trim();
+  if (!/^\d{1,20}$/.test(cleanTgId)) {
+    return { ok: false, reason: "INVALID_TG_ID" };
+  }
+  const tokenHash = await tpV1Sha256Hex(token);
+  const now = Date.now();
+  if (typeof countD1Subrequest === "function") countD1Subrequest();
+  const updRes = await rawDb
+    .prepare(
+      "UPDATE invite_tokens SET used_count = used_count + 1 WHERE token_hash = ?1 AND is_revoked = 0 AND expires_at > ?2 AND used_count < max_uses"
+    )
+    .bind(tokenHash, now)
+    .run();
+  if (Number(updRes?.meta?.changes || 0) !== 1) {
+    return { ok: false, reason: "INVITE_EXHAUSTED_OR_REVOKED" };
+  }
+  const userHash = await tpV1ComputeUserHash(env, cleanTgId);
+  await d1BatchChunked(rawDb, [
+    rawDb
+      .prepare(
+        "INSERT INTO allowed_users (user_hash, role, status, created_at, updated_at) VALUES (?1, 'member', 'active', ?2, ?2) ON CONFLICT(user_hash) DO NOTHING"
+      )
+      .bind(userHash, now),
+  ]);
+  return { ok: true, user_hash: userHash, token_hash: tokenHash };
+}
 
 async function runTeleportV1ScheduledTick(event, env, ctx) {
   void event;
   void ctx;
+  const rawDb = await tpV1GetReadyDb(env);
+  if (!rawDb) return;
+
+  // 1. V1.5 Paced Airlock + Self-Heal Replication (at most 1 step per cron tick, 0 sleep, fast exit when empty)
+  try {
+    const airlockRes = await tpV15RunAirlockReplicationStep(rawDb, env);
+    if (!airlockRes?.processed && airlockRes?.reason === "QUEUE_EMPTY") {
+      await tpV15RunSelfHealReplicationStep(rawDb, env);
+    }
+  } catch {}
+
+  // 2. Daily D1 hygiene cleanup (24h throttled)
   const now = Date.now();
   if (tpV1LastCleanupAtMs > 0 && now - tpV1LastCleanupAtMs < TP_V1_CLEANUP_INTERVAL_MS) {
     return;
   }
-  const rawDb = await tpV1GetReadyDb(env);
-  if (!rawDb) return;
   try {
     if (typeof countD1Subrequest === "function") countD1Subrequest();
     const meta = await rawDb

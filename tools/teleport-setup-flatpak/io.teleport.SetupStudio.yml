@@ -1,0 +1,25 @@
+app-id: io.teleport.SetupStudio
+runtime: org.gnome.Platform
+runtime-version: '50'
+sdk: org.gnome.Sdk
+command: teleport-setup-studio
+finish-args:
+  - --share=ipc
+  - --share=network
+  - --device=dri
+  - --socket=wayland
+  - --socket=fallback-x11
+  - --filesystem=home
+  - --filesystem=/tmp
+  - --talk-name=org.freedesktop.Flatpak
+modules:
+  - name: teleport-setup-studio
+    buildsystem: simple
+    build-commands:
+      - install -Dm755 app/teleport_setup_studio.py /app/bin/teleport-setup-studio
+      - install -Dm644 io.teleport.SetupStudio.desktop /app/share/applications/io.teleport.SetupStudio.desktop
+      - install -Dm644 io.teleport.SetupStudio.svg /app/share/icons/hicolor/scalable/apps/io.teleport.SetupStudio.svg
+      - install -Dm644 io.teleport.SetupStudio.metainfo.xml /app/share/metainfo/io.teleport.SetupStudio.metainfo.xml
+    sources:
+      - type: dir
+        path: .

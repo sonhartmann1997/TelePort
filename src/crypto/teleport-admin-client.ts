@@ -1,14 +1,20 @@
+import { ed25519 } from '@noble/curves/ed25519';
 import {
   ADMIN_PBKDF2_ITERATIONS,
   base64UrlToBytes,
   bytesToBase64Url,
+  bytesToUtf8,
   decryptAdminPrivateKeyWithPassphrase,
   deriveEd25519PublicKey,
   encryptAdminPrivateKeyWithPassphrase,
   generateEd25519Keypair,
+  hkdfSha256Bytes,
   randomBytes,
   signCanonicalAdminRequest,
+  toExactArrayBuffer,
+  utf8ToBytes,
   verifyDeviceEncKeyBind,
+  verifyEd25519Strict,
 } from './teleport-crypto';
 import {
   assertRawKeyBytes32,
@@ -1332,6 +1338,202 @@ export class TelePortAdminClient {
     } finally {
       newLiveAppKeyBytes.fill(0);
     }
+  }
+}
+
+// ============================================================================
+// V1.5 Hydra Failover Anchor (CONTRACT.md §7.1 — Encrypt-then-Sign TP1., <= 500 chars)
+// ============================================================================
+
+export const HYDRA_DESCRIPTION_PREFIX = 'Private Utility Bot • Ref: ';
+export const HYDRA_DESCRIPTION_MAX_CHARS = 500;
+const TP1_REGEX = /TP1\.(\d+)\.([A-Za-z0-9_-]+)\.([A-Za-z0-9_-]{86})/;
+
+export interface HydraFailoverPayload {
+  seq: number;
+  o: string[];
+  ts: number;
+}
+
+export interface BuiltHydraFailoverAnchor {
+  keyVersion: number;
+  seq: number;
+  origins: string[];
+  ts: number;
+  token: string;
+  fullDescription: string;
+}
+
+function validateSafeHttpsOrigin(raw: string): string {
+  const clean = String(raw || '').trim().replace(/\/+$/, '');
+  let parsed: URL;
+  try {
+    parsed = new URL(clean);
+  } catch {
+    throw new Error(`INVALID_HYDRA_ORIGIN: ${raw}`);
+  }
+  if (parsed.protocol !== 'https:' || parsed.username || parsed.password) {
+    throw new Error(`HYDRA_ORIGIN_MUST_BE_HTTPS: ${raw}`);
+  }
+  const host = parsed.hostname.toLowerCase();
+  if (
+    !host ||
+    host === 'localhost' ||
+    host.endsWith('.local') ||
+    host.endsWith('.localhost') ||
+    /^(127\.|10\.|192\.168\.|169\.254\.|0\.|172\.(1[6-9]|2\d|3[01])\.)/.test(host)
+  ) {
+    throw new Error(`HYDRA_ORIGIN_PRIVATE_FORBIDDEN: ${raw}`);
+  }
+  return parsed.origin;
+}
+
+export async function buildHydraFailoverAnchorTp1(params: {
+  keyVersion: number;
+  seq: number;
+  origins: string[];
+  liveAppKey32: Uint8Array;
+  adminPrivKey32: Uint8Array;
+  tsSec?: number;
+}): Promise<BuiltHydraFailoverAnchor> {
+  const kv = Math.floor(params.keyVersion);
+  const seq = Math.floor(params.seq);
+  if (!Number.isInteger(kv) || kv <= 0) throw new Error('INVALID_KEY_VERSION');
+  if (!Number.isInteger(seq) || seq <= 0) throw new Error('INVALID_FAILOVER_SEQ');
+  assertRawKeyBytes32(params.liveAppKey32, 'liveAppKey32');
+  assertRawKeyBytes32(params.adminPrivKey32, 'adminPrivKey32');
+
+  const origins = Array.from(new Set((params.origins || []).map(validateSafeHttpsOrigin)));
+  if (origins.length === 0) throw new Error('HYDRA_ORIGINS_EMPTY');
+
+  const ts = Number.isInteger(params.tsSec) && (params.tsSec as number) > 0
+    ? (params.tsSec as number)
+    : Math.floor(Date.now() / 1000);
+  const infoStr = `v1.5|failover|${kv}`;
+  const salt = randomBytes(16);
+  const iv = randomBytes(12);
+  const aesKeyBytes = await hkdfSha256Bytes(params.liveAppKey32, salt, utf8ToBytes(infoStr), 32);
+
+  try {
+    const aesKey = await crypto.subtle.importKey(
+      'raw',
+      toExactArrayBuffer(aesKeyBytes),
+      { name: 'AES-GCM' },
+      false,
+      ['encrypt']
+    );
+    const plainBytes = utf8ToBytes(JSON.stringify({ seq, o: origins, ts }));
+    const ctBuf = new Uint8Array(
+      await crypto.subtle.encrypt(
+        {
+          name: 'AES-GCM',
+          iv: toExactArrayBuffer(iv),
+          additionalData: toExactArrayBuffer(utf8ToBytes(infoStr)),
+        },
+        aesKey,
+        toExactArrayBuffer(plainBytes)
+      )
+    );
+    plainBytes.fill(0);
+
+    const packed = new Uint8Array(16 + 12 + ctBuf.byteLength);
+    packed.set(salt, 0);
+    packed.set(iv, 16);
+    packed.set(ctBuf, 28);
+    const payloadB64u = bytesToBase64Url(packed);
+
+    // Encrypt-then-Sign: sign "TP1.<kv>.<payload_b64u>" with Admin Ed25519 private key
+    const signingInput = `TP1.${kv}.${payloadB64u}`;
+    const sigBytes = ed25519.sign(utf8ToBytes(signingInput), params.adminPrivKey32);
+    const sigB64u = bytesToBase64Url(sigBytes);
+    const token = `${signingInput}.${sigB64u}`;
+    const fullDescription = `${HYDRA_DESCRIPTION_PREFIX}${token}`;
+    if (fullDescription.length > HYDRA_DESCRIPTION_MAX_CHARS) {
+      throw new Error(
+        `HYDRA_DESCRIPTION_TOO_LONG: ${fullDescription.length} > ${HYDRA_DESCRIPTION_MAX_CHARS} chars (reduce origins count)`
+      );
+    }
+
+    return { keyVersion: kv, seq, origins, ts, token, fullDescription };
+  } finally {
+    aesKeyBytes.fill(0);
+  }
+}
+
+export async function verifyAndDecryptHydraFailoverAnchorTp1(params: {
+  descriptionText: string;
+  adminPubKeyB64u: string;
+  getLiveAppKeyByVersion: (keyVersion: number) => Uint8Array | null;
+  lastSeenSeq?: number;
+}): Promise<{ keyVersion: number; seq: number; origins: string[]; ts: number }> {
+  const match = TP1_REGEX.exec(String(params.descriptionText || ''));
+  if (!match) throw new Error('HYDRA_TP1_ANCHOR_NOT_FOUND');
+
+  const kv = Number(match[1]);
+  const payloadB64u = match[2];
+  const sigB64u = match[3];
+  if (!Number.isInteger(kv) || kv <= 0) throw new Error('INVALID_KEY_VERSION');
+
+  // STRICT Verify-before-Decrypt: verify Ed25519 signature BEFORE touching AES-GCM!
+  const signingInput = `TP1.${kv}.${payloadB64u}`;
+  const sigValid = verifyEd25519Strict(
+    base64UrlToBytes(params.adminPubKeyB64u),
+    utf8ToBytes(signingInput),
+    base64UrlToBytes(sigB64u)
+  );
+  if (!sigValid) {
+    throw new Error('HYDRA_TP1_SIGNATURE_INVALID');
+  }
+
+  const liveAppKey = params.getLiveAppKeyByVersion(kv);
+  if (!liveAppKey) throw new Error(`HYDRA_LIVE_APP_KEY_MISSING:v${kv}`);
+  assertRawKeyBytes32(liveAppKey, 'liveAppKey');
+
+  const packed = base64UrlToBytes(payloadB64u);
+  if (packed.byteLength < 16 + 12 + 16 + 2) {
+    throw new Error('HYDRA_TP1_PAYLOAD_TOO_SHORT');
+  }
+  const salt = packed.slice(0, 16);
+  const iv = packed.slice(16, 28);
+  const ct = packed.slice(28);
+  const infoStr = `v1.5|failover|${kv}`;
+  const aesKeyBytes = await hkdfSha256Bytes(liveAppKey, salt, utf8ToBytes(infoStr), 32);
+
+  try {
+    const aesKey = await crypto.subtle.importKey(
+      'raw',
+      toExactArrayBuffer(aesKeyBytes),
+      { name: 'AES-GCM' },
+      false,
+      ['decrypt']
+    );
+    const plainBuf = new Uint8Array(
+      await crypto.subtle.decrypt(
+        {
+          name: 'AES-GCM',
+          iv: toExactArrayBuffer(iv),
+          additionalData: toExactArrayBuffer(utf8ToBytes(infoStr)),
+        },
+        aesKey,
+        toExactArrayBuffer(ct)
+      )
+    );
+    const parsed = JSON.parse(bytesToUtf8(plainBuf)) as Partial<HydraFailoverPayload>;
+    plainBuf.fill(0);
+
+    const seq = Number(parsed.seq ?? 0);
+    const ts = Number(parsed.ts ?? 0);
+    if (!Number.isInteger(seq) || seq <= 0) throw new Error('HYDRA_TP1_INVALID_SEQ');
+    if (typeof params.lastSeenSeq === 'number' && seq <= params.lastSeenSeq) {
+      throw new Error(`HYDRA_TP1_ROLLBACK_REJECTED: seq=${seq} <= lastSeenSeq=${params.lastSeenSeq}`);
+    }
+    if (!Array.isArray(parsed.o) || parsed.o.length === 0) {
+      throw new Error('HYDRA_TP1_INVALID_ORIGINS');
+    }
+    const origins = Array.from(new Set(parsed.o.map((x) => validateSafeHttpsOrigin(String(x)))));
+    return { keyVersion: kv, seq, origins, ts };
+  } finally {
+    aesKeyBytes.fill(0);
   }
 }
 

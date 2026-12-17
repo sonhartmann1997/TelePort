@@ -61,6 +61,7 @@ import androidx.media3.ui.CaptionStyleCompat
 import androidx.media3.ui.SubtitleView
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.File
 import java.util.Locale
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
@@ -501,9 +502,23 @@ class PlayerActivity : Activity() {
         outState.putBoolean("saved_play_when_ready", shouldPlayWhenReady)
     }
 
+    private fun setPlayerActiveLock(active: Boolean) {
+        try {
+            val lockFile = File(applicationContext.noBackupFilesDir, AccountKeepAliveWorker.PLAYER_LOCK_FILENAME)
+            if (active) {
+                lockFile.parentFile?.mkdirs()
+                lockFile.writeText(System.currentTimeMillis().toString(), Charsets.UTF_8)
+            } else {
+                lockFile.delete()
+            }
+        } catch (_e: Exception) {
+        }
+    }
+
     override fun onStart() {
         super.onStart()
         activityStarted = true
+        setPlayerActiveLock(true)
         if (isFinishing || !payloadLoadedFromBridge || selectedSource == null) return
         startPlaybackSessionIfReady()
     }
@@ -569,6 +584,7 @@ class PlayerActivity : Activity() {
 
         // 4. Release MediaSession and free the hardware video decoder slot immediately in onStop()!
         releaseMediaSessionAndPlayerInOnStop()
+        setPlayerActiveLock(false)
 
         super.onStop()
     }
@@ -582,6 +598,7 @@ class PlayerActivity : Activity() {
 
     override fun onDestroy() {
         // Safety guard in case onDestroy() is reached without a paired onStart()/onStop()
+        setPlayerActiveLock(false)
         unbindPayloadBridgeSafely()
         releaseMediaSessionAndPlayerInOnStop()
         if (!progressIoExecutor.isShutdown) {

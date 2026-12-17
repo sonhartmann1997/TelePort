@@ -1,0 +1,12 @@
+#!/usr/bin/env xdg-open
+[Desktop Entry]
+Type=Application
+Name=TelePort Setup Studio
+GenericName=Zero-Knowledge Setup & D1 Import
+Comment=Lokale 0x02-Verschlüsselung, Key-Generierung & Cloudflare-D1-Bulk-Import für TelePort V1.4
+Exec=teleport-setup-studio
+Icon=io.teleport.SetupStudio
+Terminal=false
+Categories=Utility;System;Security;
+Keywords=TelePort;Cloudflare;D1;Encryption;Backup;Setup;
+StartupNotify=true

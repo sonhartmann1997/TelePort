@@ -19,5 +19,11 @@ android-app/app/build/
 android-app/local.properties
 *.jks
 *.keystore
+*.tpvault.enc
+*.tpdb.bin
+catalog.ndjson
+.wrangler/
+__pycache__/
+*.pyc
 TelePort-Universal.apk
 .aistudio/

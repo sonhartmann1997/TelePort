@@ -3486,6 +3486,7 @@
       .search-bar {
         flex: 1 1 180px;
         min-width: 96px;
+        overflow: hidden;
         height: var(--top-bar-h, 38px);
         min-height: var(--top-bar-h, 38px);
         max-height: var(--top-bar-h, 38px);
@@ -4679,8 +4680,8 @@
         box-shadow: 0 0 0 2px #38bdf8;
       }
       .search-input-wrap {
-        flex: 1;
-        min-width: 64px;
+        flex: 1 1 0%;
+        min-width: 0;
         height: 100%;
         position: relative;
         display: flex;

@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.teleport.SetupStudio</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>MIT</project_license>
+  <name>TelePort Setup Studio</name>
+  <summary>Lokales Zero-Knowledge Setup, Key-Generator, 0x02-Bulk-Import &amp; D1-Backup für TelePort V1.4</summary>
+  <description>
+    <p>
+      TelePort Setup Studio ist die lokale Fedora-Desktop-Oberfläche für das Initial-Setup,
+      die Zero-Knowledge-Schlüsselgenerierung (0600-Tresor), die lokale 0x02-GCM-Verschlüsselung
+      großer Datenbanken sowie den geschützten Cloudflare-D1-Bulk-Upload mit Pflicht-Backup-Gate.
+    </p>
+  </description>
+  <launchable type="desktop-id">io.teleport.SetupStudio.desktop</launchable>
+  <releases>
+    <release version="1.4.0" date="2026-12-16"/>
+  </releases>
+</component>

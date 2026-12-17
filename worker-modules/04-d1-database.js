@@ -3,7 +3,7 @@
 const s=Number,_=String,$=Boolean,I=Array.isArray,A=Date.now,c=memoryFallback,M=ensureD1Schema,O=trackStat,K=getRawD1Binding,j=countD1Subrequest,ee=scoreTelegramFileIdValidity,Xe=normalizeExportFileIdChannel,Ie=extractExportMessageIdFromFileId,Ue=extractEpisodeVersionLabel,Nt=buildEpisodeVersionsArray,ge=enrichStreamFileRowMeta,re=normalizeCompareString,Le=formatUserRowForClient,De=setCachedTmdb,Be=getCachedTmdb,Fe=getEntityFromD1,xe=saveEntityToD1,yt=deleteEntityFromD1,Lt=getMovieFromD1,Rt=saveMovieToD1,At=getSeriesFromD1,lt=saveSeriesToD1,bs=getSeasonFromD1,Ns=saveSeasonToD1,ct=getEpisodeFilesFromD1,It=getMovieFilesFromD1,St=parseAndNormalizeTelegramChannelInput,ut=releaseExpiredChannelIngestLocksInD1;
 const d1SchemaPromiseByDb=new WeakMap;let Ee=null,ke=0,Re=0;
 const pt="20261201_v8",D1_MOVIE_TTL_MS=720*60*60*1e3,D1_SEARCH_TTL_MS=10080*60*1e3,Ne=D1_MOVIE_TTL_MS,et=D1_SEARCH_TTL_MS;
-const TELEPORT_V1_SCHEMA_VERSION=1,TELEPORT_V1_SCHEMA_CHECKSUM="v1_7_2026_teleport_contract_16_tables";
+const TELEPORT_V1_SCHEMA_VERSION=1,TELEPORT_V1_SCHEMA_CHECKSUM="v1_11_2026_teleport_v20_invites_22_tables";
 const TELEPORT_V1_DDL_STATEMENTS=[
   "PRAGMA foreign_keys = ON",
   "CREATE TABLE IF NOT EXISTS schema_migrations (version INTEGER PRIMARY KEY,name TEXT NOT NULL,applied_at INTEGER NOT NULL,checksum_sha256 TEXT NOT NULL)",
@@ -22,6 +22,17 @@ const TELEPORT_V1_DDL_STATEMENTS=[
   "CREATE TABLE IF NOT EXISTS admin_nonces (nonce TEXT PRIMARY KEY,admin_user_hash TEXT NOT NULL,expires_at INTEGER NOT NULL,created_at INTEGER NOT NULL)",
   "CREATE TABLE IF NOT EXISTS active_stream_chunks (source_id TEXT NOT NULL,chunk_index INTEGER NOT NULL,channel_id TEXT NOT NULL,bot_api_message_id INTEGER NOT NULL,tdlib_message_id INTEGER NOT NULL,byte_offset INTEGER NOT NULL,byte_size INTEGER NOT NULL,sha256 TEXT NOT NULL,created_at INTEGER NOT NULL,PRIMARY KEY (source_id,chunk_index))",
   "CREATE TABLE IF NOT EXISTS active_delivery_chunks (user_hash TEXT NOT NULL,device_id TEXT NOT NULL,target_chat_hash TEXT NOT NULL,source_id TEXT NOT NULL,chunk_index INTEGER NOT NULL,correlation_tag TEXT NOT NULL,bot_username TEXT NOT NULL DEFAULT '',source_channel_id TEXT NOT NULL DEFAULT '',source_msg_id INTEGER NOT NULL DEFAULT 0,delivered_bot_msg_id INTEGER NOT NULL,last_used_at INTEGER NOT NULL,created_at INTEGER NOT NULL,PRIMARY KEY (user_hash,device_id,source_id,chunk_index),FOREIGN KEY (user_hash) REFERENCES allowed_users(user_hash) ON DELETE CASCADE)",
+  "CREATE TABLE IF NOT EXISTS community_ingest_queue (id TEXT PRIMARY KEY,airlock_chat_id TEXT NOT NULL,airlock_msg_id INTEGER NOT NULL,msg_kind TEXT NOT NULL DEFAULT 'media' CHECK (msg_kind IN ('media','context','subtitle')),sealed_meta_b64u TEXT NOT NULL,status TEXT NOT NULL DEFAULT 'pending_clone' CHECK (status IN ('pending_clone','ready_for_match','matched','failed')),target_replicas INTEGER NOT NULL DEFAULT 3,replicated_refs_json TEXT NOT NULL DEFAULT '[]',fail_count INTEGER NOT NULL DEFAULT 0,last_error TEXT NOT NULL DEFAULT '',created_at INTEGER NOT NULL,updated_at INTEGER NOT NULL,UNIQUE (airlock_chat_id,airlock_msg_id))",
+  "CREATE TABLE IF NOT EXISTS delivery_bots (bot_id TEXT PRIMARY KEY,bot_username TEXT NOT NULL DEFAULT '',zone TEXT NOT NULL DEFAULT 'eu-central',mode TEXT NOT NULL DEFAULT 'delivery' CHECK (mode IN ('delivery','transfer','federated_peer')),encrypted_token_b64u TEXT NOT NULL DEFAULT '',peer_origin TEXT NOT NULL DEFAULT '',accessible_channels_json TEXT NOT NULL DEFAULT '[]',is_active INTEGER NOT NULL DEFAULT 1 CHECK (is_active IN (0,1)),health_status TEXT NOT NULL DEFAULT 'healthy',flood_until INTEGER NOT NULL DEFAULT 0,fail_count INTEGER NOT NULL DEFAULT 0,last_used_at INTEGER NOT NULL DEFAULT 0,created_at INTEGER NOT NULL,updated_at INTEGER NOT NULL)",
+  "CREATE TABLE IF NOT EXISTS curator_key_envelopes (user_hash TEXT NOT NULL,device_id TEXT NOT NULL,wrapped_ingest_priv_b64u TEXT NOT NULL,created_at INTEGER NOT NULL,updated_at INTEGER NOT NULL,PRIMARY KEY (user_hash,device_id),FOREIGN KEY (user_hash) REFERENCES allowed_users(user_hash) ON DELETE CASCADE)",
+  "CREATE TABLE IF NOT EXISTS mirror_proposals (proposal_id TEXT PRIMARY KEY,submitter_user_hash TEXT NOT NULL,submitter_device_id TEXT NOT NULL,submitter_role TEXT NOT NULL,kind TEXT NOT NULL CHECK (kind IN ('airlock_match','crypted_mirror')),media_id TEXT NOT NULL,season INTEGER NOT NULL DEFAULT 0,episode INTEGER NOT NULL DEFAULT 0,encrypted_proposal_b64u TEXT NOT NULL,device_sig_b64u TEXT NOT NULL,status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','approved','rejected')),created_at INTEGER NOT NULL,updated_at INTEGER NOT NULL)",
+  "CREATE TABLE IF NOT EXISTS replication_jobs (job_id TEXT PRIMARY KEY,source_channel_id TEXT NOT NULL,source_msg_id INTEGER NOT NULL,target_channel_id TEXT NOT NULL,media_id TEXT NOT NULL DEFAULT '',status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','done','failed')),fail_count INTEGER NOT NULL DEFAULT 0,last_error TEXT NOT NULL DEFAULT '',created_at INTEGER NOT NULL,updated_at INTEGER NOT NULL)",
+  "CREATE TABLE IF NOT EXISTS invite_tokens (token_hash TEXT PRIMARY KEY,label TEXT NOT NULL DEFAULT '',max_uses INTEGER NOT NULL DEFAULT 1 CHECK (max_uses BETWEEN 1 AND 10),used_count INTEGER NOT NULL DEFAULT 0,is_revoked INTEGER NOT NULL DEFAULT 0 CHECK (is_revoked IN (0,1)),expires_at INTEGER NOT NULL,created_at INTEGER NOT NULL)",
+  "CREATE INDEX IF NOT EXISTS idx_community_ingest_status ON community_ingest_queue (status, created_at ASC)",
+  "CREATE INDEX IF NOT EXISTS idx_delivery_bots_zone ON delivery_bots (zone, is_active, mode)",
+  "CREATE INDEX IF NOT EXISTS idx_mirror_proposals_status ON mirror_proposals (status, created_at ASC)",
+  "CREATE INDEX IF NOT EXISTS idx_replication_jobs_status ON replication_jobs (status, created_at ASC)",
+  "CREATE INDEX IF NOT EXISTS idx_invite_tokens_exp ON invite_tokens (is_revoked, expires_at)",
   "CREATE INDEX IF NOT EXISTS idx_media_catalog_revision ON media_catalog (revision_id,media_id,tmdb_id,media_type,key_version,is_deleted)",
   "CREATE INDEX IF NOT EXISTS idx_media_catalog_tmdb ON media_catalog (tmdb_id,media_type,media_id,revision_id,key_version)",
   "CREATE INDEX IF NOT EXISTS idx_media_sources_tmdb ON media_sources (tmdb_id,season,episode,media_id,revision_id,key_version)",
@@ -218,7 +229,10 @@ async function ensureTeleportV1Schema(env){
     ["active_delivery_chunks","source_msg_id","ALTER TABLE active_delivery_chunks ADD COLUMN source_msg_id INTEGER NOT NULL DEFAULT 0"],
     ["active_delivery_chunks","delivered_bot_msg_id","ALTER TABLE active_delivery_chunks ADD COLUMN delivered_bot_msg_id INTEGER NOT NULL DEFAULT 0"],
     ["active_delivery_chunks","last_used_at","ALTER TABLE active_delivery_chunks ADD COLUMN last_used_at INTEGER NOT NULL DEFAULT 0"],
-    ["active_delivery_chunks","created_at","ALTER TABLE active_delivery_chunks ADD COLUMN created_at INTEGER NOT NULL DEFAULT 0"]
+    ["active_delivery_chunks","created_at","ALTER TABLE active_delivery_chunks ADD COLUMN created_at INTEGER NOT NULL DEFAULT 0"],
+    ["delivery_bots","encrypted_token_b64u","ALTER TABLE delivery_bots ADD COLUMN encrypted_token_b64u TEXT NOT NULL DEFAULT ''"],
+    ["delivery_bots","peer_origin","ALTER TABLE delivery_bots ADD COLUMN peer_origin TEXT NOT NULL DEFAULT ''"],
+    ["delivery_bots","flood_until","ALTER TABLE delivery_bots ADD COLUMN flood_until INTEGER NOT NULL DEFAULT 0"]
   ];
   const uniqueAlterTables=[...new Set(alterColumns.map(x=>x[0]))];
   const inspectStmts=[

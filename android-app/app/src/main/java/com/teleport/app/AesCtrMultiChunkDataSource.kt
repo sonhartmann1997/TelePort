@@ -161,6 +161,29 @@ class AesCtrMultiChunkDataSource(
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
         private val TG_URI_REGEX = Regex("^tg://(-?\\d+)/(\\d+)$")
 
+        fun buildRequestChunkPayloadJson(
+            sourceId: String,
+            chunkIndex: Int,
+            sourceChatId: String,
+            sourceMessageId: Long,
+            targetChatId: String,
+            forceRedeliver: Boolean = false,
+            excludeBotUsername: String? = null
+        ): JSONObject = JSONObject().apply {
+            put("source_id", sourceId)
+            put("chunk_index", chunkIndex)
+            put("source_chat_id", sourceChatId)
+            put("source_message_id", sourceMessageId)
+            put("target_chat_id", targetChatId)
+            if (forceRedeliver) {
+                put("force_redeliver", true)
+            }
+            val cleanExclude = excludeBotUsername.orEmpty().trim().removePrefix("@")
+            if (cleanExclude.isNotEmpty()) {
+                put("exclude_bot_username", cleanExclude)
+            }
+        }
+
         /**
          * Computes the `limit` passed to `TdApi.DownloadFile(fileId, priority, offset = localAlignedOffset, limit = ...)`:
          * - Always starts at the exact chunk-relative `localAlignedOffset` (never Byte 0 when seeking to EOF!).
@@ -661,6 +684,9 @@ class AesCtrMultiChunkDataSource(
     private var boundDeliveryBotUsername: String = tdLibManager.getCachedBotUsername()
 
     @Volatile
+    private var lastActiveBotUsername: String? = tdLibManager.getCachedBotUsername().trim().ifEmpty { null }
+
+    @Volatile
     private var boundDeliveryBotChatId: Long = tdLibManager.getCachedBotChatId()
 
     private fun invalidateCachedChunkHandlesOnBotSwitch(
@@ -1144,16 +1170,8 @@ class AesCtrMultiChunkDataSource(
     ) {
         checkNotInterrupted()
 
-        // If switching away from a previously active chunk, cancel its download first
-        if (activeChunkIndex != -1 && activeChunkIndex != targetChunkIndex) {
-            chunkHandles[activeChunkIndex]?.let { prevHandle ->
-                prevHandle.closeChannelQuietly()
-                if (prevHandle.isDownloadActive) {
-                    prevHandle.isDownloadActive = false
-                    cancelTdDownloadBlocking(prevHandle.tdFile.id)
-                }
-            }
-        }
+        // If switching away from a previously active chunk, cancel its download & any pending lookaheads first
+        cancelAllOtherActiveDownloads(exceptChunkIndex = targetChunkIndex)
 
         activeChunkIndex = targetChunkIndex
         val handle = ensureChunkResolvedAndRegistered(targetChunkIndex)
@@ -1492,11 +1510,19 @@ class AesCtrMultiChunkDataSource(
                             slidingWindowBytes = slidingWindowBytes
                         )
                         try {
-                            renewExpiredFileReferenceAndRestartDownload(
-                                handle = handle,
-                                localAlignedOffset = alignedOffset,
-                                windowLimit = effectiveLimit
-                            )
+                            if (stallRetryCount >= 2 && !lastActiveBotUsername.isNullOrBlank()) {
+                                redeliverChunkHandleAndRestartDownload(
+                                    handle = handle,
+                                    localAlignedOffset = alignedOffset,
+                                    excludeBotUsername = lastActiveBotUsername
+                                )
+                            } else {
+                                renewExpiredFileReferenceAndRestartDownload(
+                                    handle = handle,
+                                    localAlignedOffset = alignedOffset,
+                                    windowLimit = effectiveLimit
+                                )
+                            }
                         } catch (interrupted: InterruptedIOException) {
                             throw interrupted
                         } catch (_renewErr: Exception) {
@@ -1505,7 +1531,11 @@ class AesCtrMultiChunkDataSource(
                                 continue
                             }
                             try {
-                                redeliverChunkHandleAndRestartDownload(handle, alignedOffset)
+                                redeliverChunkHandleAndRestartDownload(
+                                    handle = handle,
+                                    localAlignedOffset = alignedOffset,
+                                    excludeBotUsername = lastActiveBotUsername
+                                )
                             } catch (interrupted: InterruptedIOException) {
                                 throw interrupted
                             } catch (botNotStarted: BotChatNotStartedException) {
@@ -1634,12 +1664,34 @@ class AesCtrMultiChunkDataSource(
         return channel
     }
 
+    private fun cancelAllOtherActiveDownloads(exceptChunkIndex: Int) {
+        for ((idx, job) in prefetchJobs) {
+            if (idx != exceptChunkIndex) {
+                job.cancel()
+                prefetchJobs.remove(idx, job)
+            }
+        }
+        for ((idx, otherHandle) in chunkHandles) {
+            if (idx == exceptChunkIndex) continue
+            otherHandle.closeChannelQuietly()
+            if (otherHandle.isDownloadActive || otherHandle.tdFile.local?.isDownloadingActive == true) {
+                otherHandle.isDownloadActive = false
+                cancelTdDownloadBlocking(otherHandle.tdFile.id)
+            }
+        }
+    }
+
     private fun redeliverChunkHandleAndRestartDownload(
         handle: ActiveChunkHandle,
-        localAlignedOffset: Long
+        localAlignedOffset: Long,
+        excludeBotUsername: String? = null
     ) {
         checkNotInterrupted()
-        val reResolved = resolveChunkViaBridgeOrDirectFallback(handle.spec, forceRedeliver = true)
+        val reResolved = resolveChunkViaBridgeOrDirectFallback(
+            spec = handle.spec,
+            forceRedeliver = true,
+            excludeBotUsername = excludeBotUsername
+        )
         handle.closeChannelQuietly()
         handle.unregisterListener?.invoke()
         handle.resolved = reResolved
@@ -1801,13 +1853,19 @@ class AesCtrMultiChunkDataSource(
     @Throws(IOException::class)
     private fun resolveChunkViaBridgeOrDirectFallback(
         spec: StreamChunkSpec,
-        forceRedeliver: Boolean = false
+        forceRedeliver: Boolean = false,
+        excludeBotUsername: String? = null
     ): TdLibManager.ResolvedChunkMessage {
         checkNotInterrupted()
         var workerBridgeError: Throwable? = null
 
         try {
-            val ticket = requestChunkFromWorkerBridge(selectedSource, spec, forceRedeliver = forceRedeliver)
+            val ticket = requestChunkFromWorkerBridge(
+                source = selectedSource,
+                chunk = spec,
+                forceRedeliver = forceRedeliver,
+                excludeBotUsername = excludeBotUsername
+            )
             return try {
                 runBlockingInterruptibly {
                     tdLibManager.resolveChunkByTag(
@@ -1824,7 +1882,8 @@ class AesCtrMultiChunkDataSource(
                     val redeliveredTicket = requestChunkFromWorkerBridge(
                         source = selectedSource,
                         chunk = spec,
-                        forceRedeliver = true
+                        forceRedeliver = true,
+                        excludeBotUsername = excludeBotUsername
                     )
                     runBlockingInterruptibly {
                         tdLibManager.resolveChunkByTag(
@@ -1896,7 +1955,8 @@ class AesCtrMultiChunkDataSource(
     private fun requestChunkFromWorkerBridge(
         source: StreamSourceManifest,
         chunk: StreamChunkSpec,
-        forceRedeliver: Boolean = false
+        forceRedeliver: Boolean = false,
+        excludeBotUsername: String? = null
     ): ChunkDeliveryTicket {
         customChunkRequester?.let { requester ->
             return requester.requestChunk(source, chunk)
@@ -1907,18 +1967,19 @@ class AesCtrMultiChunkDataSource(
         }
         val targetChatId = targetTgUserId.toString()
 
-        val payloadJson = JSONObject().apply {
-            put("source_id", source.sourceId)
-            put("chunk_index", chunk.index)
-            put("source_chat_id", chunk.sourceChatId.toString())
-            put("source_message_id", chunk.botApiMessageId)
-            put("target_chat_id", targetChatId)
-            if (forceRedeliver) {
-                put("force_redeliver", true)
-            }
-        }
+        var activeExcludeBot = excludeBotUsername?.trim()?.removePrefix("@")?.ifEmpty { null }
+        var effectiveForceRedeliver = forceRedeliver
 
         fun sendRequestChunk(): TeleportAuthClient.ApiResponse {
+            val payloadJson = buildRequestChunkPayloadJson(
+                sourceId = source.sourceId,
+                chunkIndex = chunk.index,
+                sourceChatId = chunk.sourceChatId.toString(),
+                sourceMessageId = chunk.botApiMessageId,
+                targetChatId = targetChatId,
+                forceRedeliver = effectiveForceRedeliver,
+                excludeBotUsername = activeExcludeBot
+            )
             return runBlockingInterruptibly {
                 authClient.executeAuthenticatedRequestWithAutoRetry(
                     method = "POST",
@@ -1970,8 +2031,11 @@ class AesCtrMultiChunkDataSource(
             }
 
             // Respect Worker 429 RATE_LIMITED pacing (e.g. Chunk 0 + Chunk N-1 startup burst) interruptibly
+            // and automatically fail over to another healthy pool bot via exclude_bot_username.
             if ((response.statusCode == 429 || errorCode == "RATE_LIMITED") && rateLimitRetries < maxRateLimitRetries) {
                 rateLimitRetries++
+                activeExcludeBot = activeExcludeBot ?: lastActiveBotUsername
+                effectiveForceRedeliver = true
                 val rawRetryMs = parsedJson?.optLong("retry_after_ms", 1250L) ?: 1250L
                 val waitMs = rawRetryMs.coerceIn(300L, 10_000L) + 50L
                 runBlockingInterruptibly {
@@ -2031,6 +2095,7 @@ class AesCtrMultiChunkDataSource(
             json.optString("bot_username", "").trim().ifEmpty { null }
         }
         if (!botUsername.isNullOrBlank()) {
+            lastActiveBotUsername = botUsername.trim().removePrefix("@").ifEmpty { null }
             tdLibManager.notifyActiveBotUsername(botUsername)
             invalidateCachedChunkHandlesOnBotSwitch(botUsername, tdLibManager.getCachedBotChatId())
         }

@@ -17,15 +17,25 @@
   },
   "vars": {
     "WEBHOOK_URL": "https://teleport.sonhartmann-1997.workers.dev/",
+    "WEBAPP_URL": "https://teleport.sonhartmann-1997.workers.dev",
+    "ALLOWED_ORIGINS": "https://teleport.sonhartmann-1997.workers.dev",
+    "ENVIRONMENT": "production",
+    "PAIRING_POW_DIFFICULTY": "16",
     "APK_VERSION": "1.0.0",
-    "APK_GITHUB_REPO": "",
-    "APK_DOWNLOAD_URL": ""
+    "APK_GITHUB_REPO": "sonhartmann1997/TelePort",
+    "APK_DOWNLOAD_URL": "https://github.com/sonhartmann1997/TelePort/releases/latest/download/TelePort-Universal.apk"
   },
+  "kv_namespaces": [
+    {
+      "binding": "MOVIE_SAVED",
+      "id": "4f1b41070e5345eda20607727ced9f98"
+    }
+  ],
   "d1_databases": [
     {
       "binding": "DB",
       "database_name": "teleport-db",
-      "database_id": "5a29a16f-663f-4392-85b8-461a15753829"
+      "database_id": "c13ff381-6e47-4cdf-b9d1-ed9cbb4bf76d"
     }
   ],
   "assets": {

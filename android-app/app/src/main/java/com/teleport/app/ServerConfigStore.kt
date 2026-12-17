@@ -14,12 +14,33 @@ import java.text.SimpleDateFormat
 import java.util.Locale
 import java.util.TimeZone
 import java.util.concurrent.TimeUnit
+import java.util.zip.Inflater
+import javax.crypto.Cipher
+import javax.crypto.spec.GCMParameterSpec
+import javax.crypto.spec.SecretKeySpec
+
+data class HydraFailoverAnchor(
+    val keyVersion: Int,
+    val seq: Long,
+    val origins: List<String>,
+    val tsSec: Long
+)
+
+data class EmergencyCatalogSnapshot(
+    val keyVersion: Int,
+    val catalogRevisionId: Long,
+    val payloadJson: String
+)
 
 object ServerConfigStore {
     private const val PREFS_NAME = "teleport_native_prefs"
     private const val KEY_ACTIVE_URL = "active_server_url"
     private const val KEY_RECENT_URLS = "recent_server_urls"
+    private const val KEY_HYDRA_ORIGINS = "hydra_failover_origins"
+    private const val KEY_LAST_FAILOVER_SEQ = "hydra_last_failover_seq"
+    private const val KEY_BEACON_CHAT_ID = "beacon_chat_id"
     private const val MAX_RECENT = 5
+    private val TP1_ANCHOR_REGEX = Regex("TP1\\.(\\d+)\\.([A-Za-z0-9_-]+)\\.([A-Za-z0-9_-]{86})")
 
     private val RFC1918_172_REGEX = Regex("^172\\.(1[6-9]|2\\d|3[0-1])\\..*")
     private val CGNAT_100_REGEX = Regex("^100\\.(6[4-9]|[7-9]\\d|1[01]\\d|12[0-7])\\..*")
@@ -293,5 +314,229 @@ object ServerConfigStore {
             }
         }
         return Pair(false, lastErr)
+    }
+
+    fun saveHydraOrigins(context: Context, origins: List<String>, seq: Long) {
+        val cleanOrigins = origins.mapNotNull { extractOrigin(normalizeAndValidateHttpsUrl(it)) }.distinct()
+        if (cleanOrigins.isEmpty()) return
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val prevSeq = prefs.getLong(KEY_LAST_FAILOVER_SEQ, 0L)
+        if (seq <= 0L || seq < prevSeq) return
+        prefs.edit()
+            .putString(KEY_HYDRA_ORIGINS, cleanOrigins.joinToString("\n"))
+            .putLong(KEY_LAST_FAILOVER_SEQ, seq)
+            .apply()
+    }
+
+    fun getHydraOrigins(context: Context): List<String> {
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val raw = prefs.getString(KEY_HYDRA_ORIGINS, "") ?: ""
+        return raw.split("\n")
+            .mapNotNull { extractOrigin(normalizeAndValidateHttpsUrl(it)) }
+            .distinct()
+    }
+
+    fun getLastFailoverSeq(context: Context): Long {
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        return prefs.getLong(KEY_LAST_FAILOVER_SEQ, 0L)
+    }
+
+    fun resolveHealthyFailoverOrigin(context: Context, failedOrigin: String? = null): String? {
+        val candidates = getHydraOrigins(context)
+            .filter { cand -> failedOrigin == null || !cand.equals(failedOrigin.trimEnd('/'), ignoreCase = true) }
+        if (candidates.isEmpty()) return null
+        val client = OkHttpClient.Builder()
+            .dns(TeleportAuthClient.PublicOnlyDns)
+            .connectTimeout(1500, TimeUnit.MILLISECONDS)
+            .readTimeout(1500, TimeUnit.MILLISECONDS)
+            .writeTimeout(1500, TimeUnit.MILLISECONDS)
+            .followRedirects(false)
+            .followSslRedirects(false)
+            .build()
+        for (origin in candidates) {
+            try {
+                val req = Request.Builder()
+                    .url("$origin/health")
+                    .get()
+                    .header("Accept", "application/json")
+                    .header("Referrer-Policy", "no-referrer")
+                    .build()
+                client.newCall(req).execute().use { resp ->
+                    if (resp.isSuccessful) {
+                        saveActiveUrl(context, origin)
+                        return origin
+                    }
+                }
+            } catch (_e: Exception) {
+                // Try next standby origin
+            }
+        }
+        return null
+    }
+
+    fun verifyAndDecryptTp1FailoverAnchor(
+        descriptionText: String,
+        adminPubKey32: ByteArray,
+        resolveLiveAppKey: (Int) -> ByteArray?,
+        lastSeenSeq: Long = 0L
+    ): HydraFailoverAnchor {
+        val match = TP1_ANCHOR_REGEX.find(descriptionText)
+            ?: throw SecurityException("HYDRA_TP1_ANCHOR_NOT_FOUND")
+        val kv = match.groupValues[1].toIntOrNull()
+            ?: throw SecurityException("INVALID_KEY_VERSION")
+        if (kv <= 0) throw SecurityException("INVALID_KEY_VERSION")
+        val payloadB64u = match.groupValues[2]
+        val sigB64u = match.groupValues[3]
+
+        // STRICT Verify-before-Decrypt: verify Ed25519 signature BEFORE decrypting AES-GCM!
+        val signingInput = "TP1.$kv.$payloadB64u".toByteArray(Charsets.UTF_8)
+        val sigBytes = TeleportCryptoV2.decodeBase64Url(sigB64u)
+        if (!TeleportCrypto.verifyEd25519(adminPubKey32, signingInput, sigBytes)) {
+            throw SecurityException("HYDRA_TP1_SIGNATURE_INVALID")
+        }
+
+        val liveAppKey = resolveLiveAppKey(kv)
+            ?: throw SecurityException("HYDRA_LIVE_APP_KEY_MISSING:v$kv")
+        val packed = TeleportCryptoV2.decodeBase64Url(payloadB64u)
+        if (packed.size < 16 + 12 + 16 + 2) {
+            throw SecurityException("HYDRA_TP1_PAYLOAD_TOO_SHORT")
+        }
+        val salt = packed.copyOfRange(0, 16)
+        val iv = packed.copyOfRange(16, 28)
+        val ct = packed.copyOfRange(28, packed.size)
+        val infoBytes = "v1.5|failover|$kv".toByteArray(Charsets.UTF_8)
+        val aesKeyBytes = TeleportCrypto.hkdfSha256(liveAppKey, salt, infoBytes, 32)
+        var plainBytes: ByteArray? = null
+        try {
+            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+            cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(aesKeyBytes, "AES"), GCMParameterSpec(128, iv))
+            cipher.updateAAD(infoBytes)
+            plainBytes = cipher.doFinal(ct)
+            val json = org.json.JSONObject(String(plainBytes, Charsets.UTF_8))
+            val seq = json.optLong("seq", 0L)
+            val ts = json.optLong("ts", 0L)
+            if (seq <= 0L) throw SecurityException("HYDRA_TP1_INVALID_SEQ")
+            if (seq <= lastSeenSeq) {
+                throw SecurityException("HYDRA_TP1_ROLLBACK_REJECTED: seq=$seq <= lastSeenSeq=$lastSeenSeq")
+            }
+            val arr = json.optJSONArray("o") ?: throw SecurityException("HYDRA_TP1_INVALID_ORIGINS")
+            val validOrigins = ArrayList<String>(arr.length())
+            for (i in 0 until arr.length()) {
+                val clean = extractOrigin(normalizeAndValidateHttpsUrl(arr.optString(i, "")))
+                if (clean != null && !validOrigins.contains(clean)) {
+                    validOrigins.add(clean)
+                }
+            }
+            if (validOrigins.isEmpty()) throw SecurityException("HYDRA_TP1_INVALID_ORIGINS")
+            return HydraFailoverAnchor(keyVersion = kv, seq = seq, origins = validOrigins, tsSec = ts)
+        } finally {
+            aesKeyBytes.fill(0)
+            plainBytes?.fill(0)
+        }
+    }
+
+    fun saveBeaconChatId(context: Context, chatId: String?) {
+        val clean = (chatId ?: "").trim()
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        if (clean.matches(Regex("^-100\\d{5,20}$"))) {
+            prefs.edit().putString(KEY_BEACON_CHAT_ID, clean).apply()
+        } else if (clean.isEmpty()) {
+            prefs.edit().remove(KEY_BEACON_CHAT_ID).apply()
+        }
+    }
+
+    fun getBeaconChatId(context: Context): String? {
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val saved = (prefs.getString(KEY_BEACON_CHAT_ID, "") ?: "").trim()
+        return if (saved.matches(Regex("^-100\\d{5,20}$"))) saved else null
+    }
+
+    private fun readUInt32Be(buf: ByteArray, off: Int): Long {
+        return ((buf[off].toLong() and 0xFF) shl 24) or
+            ((buf[off + 1].toLong() and 0xFF) shl 16) or
+            ((buf[off + 2].toLong() and 0xFF) shl 8) or
+            (buf[off + 3].toLong() and 0xFF)
+    }
+
+    private fun readUInt64Be(buf: ByteArray, off: Int): Long {
+        var acc = 0L
+        for (i in 0 until 8) {
+            acc = (acc shl 8) or (buf[off + i].toLong() and 0xFF)
+        }
+        return acc
+    }
+
+    fun verifyAndDecryptEmergencyCatalogSnapshot(
+        snapshotBytes: ByteArray,
+        adminPubKey32: ByteArray,
+        resolveLiveAppKey: (Int) -> ByteArray?,
+        minCatalogRevisionId: Long = 0L
+    ): EmergencyCatalogSnapshot {
+        val headerLen = 49
+        val sigLen = 64
+        if (snapshotBytes.size < headerLen + 16 + sigLen) {
+            throw SecurityException("TPDB_SNAPSHOT_TOO_SHORT")
+        }
+        if (snapshotBytes[0] != 0x54.toByte() ||
+            snapshotBytes[1] != 0x50.toByte() ||
+            snapshotBytes[2] != 0x44.toByte() ||
+            snapshotBytes[3] != 0x42.toByte() ||
+            snapshotBytes[4] != 0x01.toByte()
+        ) {
+            throw SecurityException("TPDB_INVALID_HEADER")
+        }
+        val unsignedLen = snapshotBytes.size - sigLen
+        val unsignedBytes = snapshotBytes.copyOfRange(0, unsignedLen)
+        val sigBytes = snapshotBytes.copyOfRange(unsignedLen, snapshotBytes.size)
+        if (!TeleportCrypto.verifyEd25519(adminPubKey32, unsignedBytes, sigBytes)) {
+            throw SecurityException("TPDB_SIGNATURE_INVALID")
+        }
+        val kv = readUInt32Be(snapshotBytes, 5).toInt()
+        val rev = readUInt64Be(snapshotBytes, 9)
+        val salt = snapshotBytes.copyOfRange(17, 33)
+        val iv = snapshotBytes.copyOfRange(33, 45)
+        val ctLen = readUInt32Be(snapshotBytes, 45).toInt()
+        if (kv <= 0 || ctLen <= 16 || headerLen + ctLen != unsignedLen) {
+            throw SecurityException("TPDB_LENGTH_MISMATCH")
+        }
+        if (rev <= minCatalogRevisionId) {
+            throw SecurityException("TPDB_ROLLBACK_REJECTED: rev=$rev <= min=$minCatalogRevisionId")
+        }
+        val liveAppKey = resolveLiveAppKey(kv)
+            ?: throw SecurityException("TPDB_LIVE_APP_KEY_MISSING:v$kv")
+        val infoBytes = "v1.5|emergency-db|$kv".toByteArray(Charsets.UTF_8)
+        val aadBytes = "v1.5|emergency-db|$kv|$rev".toByteArray(Charsets.UTF_8)
+        val aesKeyBytes = TeleportCrypto.hkdfSha256(liveAppKey, salt, infoBytes, 32)
+        var compressed: ByteArray? = null
+        var plainBytes: ByteArray? = null
+        val inflater = Inflater(true)
+        try {
+            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+            cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(aesKeyBytes, "AES"), GCMParameterSpec(128, iv))
+            cipher.updateAAD(aadBytes)
+            compressed = cipher.doFinal(snapshotBytes.copyOfRange(headerLen, unsignedLen))
+            inflater.setInput(compressed)
+            val baos = java.io.ByteArrayOutputStream()
+            val chunk = ByteArray(8192)
+            while (!inflater.finished()) {
+                val n = inflater.inflate(chunk)
+                if (n == 0) {
+                    if (inflater.needsInput() || inflater.needsDictionary()) break
+                } else {
+                    baos.write(chunk, 0, n)
+                }
+            }
+            plainBytes = baos.toByteArray()
+            return EmergencyCatalogSnapshot(
+                keyVersion = kv,
+                catalogRevisionId = rev,
+                payloadJson = String(plainBytes, Charsets.UTF_8)
+            )
+        } finally {
+            inflater.end()
+            aesKeyBytes.fill(0)
+            compressed?.fill(0)
+            plainBytes?.fill(0)
+        }
     }
 }

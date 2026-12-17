@@ -1,0 +1,788 @@
+/**
+ * TelePort V1.4-Final — Paket 4 Bulk Import & D1 Upload Runner Self-Test Suite.
+ *
+ * Verifies:
+ * 1. Streaming input adapters: NDJSON, JSON-Array, CSV, and SQLite (node:sqlite cursor).
+ * 2. Zero-Knowledge & Key hygiene: rejects CLI --app-key, zeroizes key buffer, 0 secrets/plaintext in .sql.
+ * 3. Dry-run mode: validates & estimates chunks without writing files.
+ * 4. Strict ID allowlisting & --map-invalid-ids deterministic mapping + collision detection.
+ * 5. Chunking (<= maxRows, <= maxBytes), NO BEGIN/COMMIT, idempotent ON CONFLICT DO UPDATE.
+ * 6. Full local Roundtrip against node:sqlite + real TelePort Worker Delta-Sync
+ *    (GET /api/v1/catalog/sync & GET /api/v1/catalog/sources) + decryptGcmV2Envelope AAD check.
+ * 7. Upload runner (scripts/upload-d1-bulk.ts): mandatory remote backup gate, preflight check,
+ *    chunk SHA-256 verification, checkpoint resume after failure, and post-import count check.
+ */
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import vm from 'node:vm';
+import { webcrypto } from 'node:crypto';
+import { DatabaseSync } from 'node:sqlite';
+import { AsyncLocalStorage } from 'node:async_hooks';
+import {
+  BUCKET_SIZE_CATALOG,
+  bytesToBase64Url,
+  decryptGcmV2Envelope,
+} from '../src/crypto/teleport-crypto-v2';
+import { buildCatalogAadV2, buildSourcesAadV2 } from '../src/crypto/teleport-crypto';
+import { assembleWorkerFromModules } from '../scripts/build-worker.mjs';
+import {
+  parseBulkImportCliArgs,
+  runBulkCatalogImport,
+} from '../scripts/import-catalog-bulk';
+import {
+  type CommandExecResult,
+  runUploadD1Bulk,
+} from '../scripts/upload-d1-bulk';
+import {
+  exportEncryptedVaultBackup,
+  generateInitialVault,
+  restoreEncryptedVaultBackup,
+} from '../scripts/setup-keygen';
+
+function makeDeterministicKey32(seed: number): Uint8Array {
+  const out = new Uint8Array(32);
+  for (let i = 0; i < 32; i++) {
+    out[i] = ((i * 17 + seed * 13 + 5) & 0xff) || 1;
+  }
+  return out;
+}
+
+async function hmacSha256Bytes(key: string, msg: string): Promise<Uint8Array> {
+  const cryptoKey = await webcrypto.subtle.importKey(
+    'raw',
+    new TextEncoder().encode(key),
+    { name: 'HMAC', hash: 'SHA-256' },
+    false,
+    ['sign']
+  );
+  return new Uint8Array(await webcrypto.subtle.sign('HMAC', cryptoKey, new TextEncoder().encode(msg)));
+}
+
+class SqliteD1Adapter {
+  db: DatabaseSync;
+  constructor(db: DatabaseSync) {
+    this.db = db;
+  }
+  prepare(sql: string) {
+    const db = this.db;
+    const makeBound = (params: unknown[]) => ({
+      sql,
+      params,
+      bind(...nextParams: unknown[]) {
+        return makeBound(nextParams);
+      },
+      async first() {
+        const row = db.prepare(sql).get(...(params as any[]));
+        return row === undefined ? null : row;
+      },
+      async all() {
+        const results = db.prepare(sql).all(...(params as any[]));
+        return { success: true, results, meta: { changes: 0 } };
+      },
+      async run() {
+        const info = db.prepare(sql).run(...(params as any[]));
+        return { success: true, results: [], meta: { changes: Number(info.changes || 0) } };
+      },
+    });
+    return makeBound([]);
+  }
+  async batch(stmts: Array<{ sql: string; params: unknown[] }>) {
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const out: Array<{ success: boolean; results: unknown[]; meta: { changes: number } }> = [];
+      for (const s of stmts) {
+        const trimmed = s.sql.trim().toUpperCase();
+        const compiled = this.db.prepare(s.sql);
+        if (trimmed.startsWith('SELECT') || trimmed.startsWith('PRAGMA')) {
+          out.push({ success: true, results: compiled.all(...(s.params as any[])), meta: { changes: 0 } });
+        } else {
+          const info = compiled.run(...(s.params as any[]));
+          out.push({ success: true, results: [], meta: { changes: Number(info.changes || 0) } });
+        }
+      }
+      this.db.exec('COMMIT');
+      return out;
+    } catch (err) {
+      try {
+        this.db.exec('ROLLBACK');
+      } catch {}
+      throw err;
+    }
+  }
+}
+
+function loadRealWorker() {
+  const assembled = assembleWorkerFromModules();
+  if (!assembled) throw new Error('assembleWorkerFromModules returned null');
+  const transformed = assembled
+    .replace(/import\s+\{\s*AsyncLocalStorage\s*\}\s+from\s+["']node:async_hooks["'];?/g, '')
+    .replace(/export\s+default\s+/, 'globalThis.__TP_WORKER_DEFAULT__ = ')
+    .replace(/export\s*\{[\s\S]*?\}\s*;?/g, '');
+
+  const mockCache = new Map<string, Response>();
+  const sandbox: Record<string, any> = {
+    console,
+    crypto: webcrypto,
+    TextEncoder,
+    TextDecoder,
+    URL,
+    URLSearchParams,
+    Headers,
+    Request,
+    Response,
+    AbortController,
+    AbortSignal,
+    ReadableStream,
+    WritableStream,
+    TransformStream,
+    CompressionStream,
+    DecompressionStream,
+    Blob,
+    File,
+    FormData,
+    atob,
+    btoa,
+    setTimeout,
+    clearTimeout,
+    setInterval,
+    clearInterval,
+    structuredClone,
+    AsyncLocalStorage,
+    fetch: async () => new Response(JSON.stringify({ ok: true }), { status: 200 }),
+    caches: {
+      default: {
+        async match(req: Request | string) {
+          const k = typeof req === 'string' ? req : req.url;
+          const hit = mockCache.get(k);
+          return hit ? hit.clone() : undefined;
+        },
+        async put(req: Request | string, res: Response) {
+          const k = typeof req === 'string' ? req : req.url;
+          mockCache.set(k, res.clone());
+        },
+        async delete(req: Request | string) {
+          const k = typeof req === 'string' ? req : req.url;
+          return mockCache.delete(k);
+        },
+      },
+    },
+  };
+  sandbox.globalThis = sandbox;
+  sandbox.self = sandbox;
+  const ctx = vm.createContext(sandbox);
+  vm.runInContext(transformed, ctx, { filename: 'worker-bulk-test.js' });
+  return {
+    fetch: sandbox.__TP_WORKER_DEFAULT__.fetch as (req: Request, env: any, ctx: any) => Promise<Response>,
+    ensureSchema: sandbox.ensureTeleportV1Schema as (env: any) => Promise<boolean>,
+  };
+}
+
+async function main() {
+  const tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), 'tp-bulk-import-test-'));
+  const appKey = makeDeterministicKey32(7);
+  const appKeyB64u = bytesToBase64Url(appKey);
+
+  try {
+    // ========================================================================
+    // 1. CLI Security Guard: --app-key CLI argument MUST be rejected
+    // ========================================================================
+    assert.throws(
+      () =>
+        parseBulkImportCliArgs(
+          ['--input', '/tmp/a.ndjson', '--key-version', '2', '--start-revision', '10', '--app-key', appKeyB64u],
+          process.cwd()
+        ),
+      /SECURITY_ERROR.*CLI argument is forbidden/
+    );
+    assert.throws(
+      () =>
+        parseBulkImportCliArgs(
+          ['--input', '/tmp/a.ndjson', '--key-version', '2', '--start-revision', '10', `--key=${appKeyB64u}`],
+          process.cwd()
+        ),
+      /SECURITY_ERROR.*CLI argument is forbidden/
+    );
+    console.log('[PASS] 1. CLI --app-key / --key rejection (ps aux leak guard)');
+
+    // ========================================================================
+    // 2. NDJSON Streaming + Dry-Run + Real Chunk Export + SQLite + Real Worker Roundtrip
+    // ========================================================================
+    const ndjsonPath = path.join(tmpBase, 'catalog.ndjson');
+    const ndjsonLines = [
+      JSON.stringify({
+        media_id: 'm_603',
+        tmdb_id: 603,
+        media_type: 'movie',
+        meta: { title: 'The Matrix', year: 1999, genres: ['Action', 'Sci-Fi'] },
+        sources: {
+          schema_version: 2,
+          tmdb_id: 603,
+          season: 0,
+          episode: 0,
+          sources: [
+            {
+              source_id: 'src_matrix_2160p_01',
+              resolution: '2160p',
+              codec: 'hevc',
+              stream_enc: 'aes-256-ctr-v2',
+              real_total_size: 471230412,
+              extents: [{ slab_id: '000102030405060708090a0b0c0d0e0f', slot_start: 0, slot_count: 192 }],
+            },
+          ],
+        },
+      }),
+      JSON.stringify({
+        media_id: 'tv_1396',
+        tmdb_id: 1396,
+        media_type: 'tv',
+        meta: { title: 'Breaking Bad', year: 2008, genres: ['Drama', 'Crime'] },
+      }),
+      JSON.stringify({
+        kind: 'sources',
+        media_id: 'tv_1396',
+        tmdb_id: 1396,
+        media_type: 'tv',
+        season: 1,
+        episode: 1,
+        sources_payload: {
+          schema_version: 2,
+          tmdb_id: 1396,
+          season: 1,
+          episode: 1,
+          sources: [
+            {
+              source_id: 'src_bb_s01e01_1080p',
+              resolution: '1080p',
+              codec: 'h264',
+              stream_enc: null,
+              chunks: [{ index: 0, byte_offset: 0, byte_size: 209715200 }],
+            },
+          ],
+        },
+      }),
+      JSON.stringify({
+        media_id: 'm_155',
+        tmdb_id: 155,
+        media_type: 'movie',
+        meta: { title: "The Dark Knight's O'Brien Quote Test", year: 2008 },
+      }),
+    ];
+    fs.writeFileSync(ndjsonPath, `${ndjsonLines.join('\n')}\n`, 'utf8');
+
+    // 2a. Dry-run MUST NOT write any .sql or manifest files
+    const dryOutDir = path.join(tmpBase, 'dry-out');
+    const dryRes = await runBulkCatalogImport({
+      inputPath: ndjsonPath,
+      format: 'auto',
+      outDir: dryOutDir,
+      keyVersion: 2,
+      startRevision: 101,
+      dryRun: true,
+      mapInvalidIds: false,
+      maxRowsPerChunk: 2,
+      maxChunkBytes: 9_500_000,
+    });
+    assert.equal(dryRes.dryRun, true);
+    assert.equal(dryRes.manifestPath, null);
+    assert.equal(fs.existsSync(dryOutDir), false, 'Dry-run must not create output directory');
+    assert.equal(dryRes.manifest.catalogRows, 3);
+    assert.equal(dryRes.manifest.sourcesRows, 2);
+    assert.equal(dryRes.manifest.startRevision, 101);
+    assert.equal(dryRes.manifest.endRevision, 105);
+    assert.equal(dryRes.manifest.chunkCount, 3); // 5 data rows + 1 system_meta = 6 statements / 2 per chunk = 3 chunks
+
+    // 2b. Real encrypted export (via protected key file)
+    const keyFile = path.join(tmpBase, 'app.key');
+    fs.writeFileSync(keyFile, `${appKeyB64u}\n`, { mode: 0o600 });
+    const outDir = path.join(tmpBase, 'chunks');
+    const exportRes = await runBulkCatalogImport({
+      inputPath: ndjsonPath,
+      format: 'ndjson',
+      outDir,
+      keyVersion: 2,
+      startRevision: 101,
+      dryRun: false,
+      mapInvalidIds: false,
+      maxRowsPerChunk: 2,
+      maxChunkBytes: 9_500_000,
+      appKeyFile: keyFile,
+      repoRoot: process.cwd(),
+    });
+
+    assert.equal(exportRes.manifest.catalogRows, 3);
+    assert.equal(exportRes.manifest.sourcesRows, 2);
+    assert.equal(exportRes.manifest.startRevision, 101);
+    assert.equal(exportRes.manifest.endRevision, 105);
+    assert.equal(exportRes.manifest.chunkCount, 3);
+    assert.equal(exportRes.manifest.chunks[2].includesSystemMetaUpdate, true);
+
+    // Verify zero plaintext titles, zero appKey, and zero BEGIN/COMMIT in all .sql chunks
+    for (const chunkEntry of exportRes.manifest.chunks) {
+      const sqlText = fs.readFileSync(path.join(outDir, chunkEntry.file), 'utf8');
+      assert.ok(!/\b(BEGIN|COMMIT|ROLLBACK)\b/i.test(sqlText), `Forbidden transaction in ${chunkEntry.file}`);
+      assert.ok(!sqlText.includes('The Matrix'), 'Plaintext title must never appear in SQL');
+      assert.ok(!sqlText.includes('Breaking Bad'), 'Plaintext title must never appear in SQL');
+      assert.ok(!sqlText.includes(appKeyB64u), 'App key must never appear in SQL');
+    }
+
+    // 2c. Execute all generated .sql chunks TWICE against in-memory node:sqlite with REAL TelePort D1 schema
+    const sqlite = new DatabaseSync(':memory:');
+    const d1 = new SqliteD1Adapter(sqlite);
+    const { fetch: workerFetch, ensureSchema } = loadRealWorker();
+    const USER_ID_PEPPER = 'test-pepper-bulk-import-0123456789';
+    const SESSION_SECRET = 'test-session-bulk-import-0123456789';
+    const env: Record<string, any> = {
+      DB: d1,
+      USER_ID_PEPPER,
+      USER_HASH_PEPPER: USER_ID_PEPPER,
+      SESSION_HMAC_SECRET: SESSION_SECRET,
+      ADMIN_ED25519_PUBLIC_KEY: 'A'.repeat(43),
+    };
+    await ensureSchema(env);
+    const migrationSql = fs.readFileSync(
+      path.resolve(process.cwd(), 'migrations/0002_schema_v2_slabs_pq.sql'),
+      'utf8'
+    );
+    sqlite.exec(migrationSql);
+    sqlite.prepare('UPDATE system_meta SET current_key_version = 2, min_write_key_version = 2 WHERE id = 1').run();
+
+    for (let pass = 1; pass <= 2; pass++) {
+      for (const chunkEntry of exportRes.manifest.chunks) {
+        const sqlText = fs.readFileSync(path.join(outDir, chunkEntry.file), 'utf8');
+        sqlite.exec(sqlText);
+      }
+    }
+
+    // Verify exact row counts & system_meta head revision after idempotent double-execution
+    const metaRow = sqlite.prepare('SELECT catalog_revision_id FROM system_meta WHERE id = 1').get() as {
+      catalog_revision_id: number;
+    };
+    assert.equal(Number(metaRow.catalog_revision_id), 105);
+
+    const catRows = sqlite
+      .prepare('SELECT media_id, tmdb_id, media_type, revision_id, key_version, encrypted_meta_b64u FROM media_catalog ORDER BY revision_id ASC')
+      .all() as Array<{
+      media_id: string;
+      tmdb_id: number;
+      media_type: string;
+      revision_id: number;
+      key_version: number;
+      encrypted_meta_b64u: string;
+    }>;
+    assert.equal(catRows.length, 3);
+
+    // Decrypt every catalog row via teleport-crypto-v2.ts with canonical v2 AAD
+    const decryptedTitles: Record<string, string> = {};
+    for (const r of catRows) {
+      const aad = buildCatalogAadV2(r.media_id, r.key_version, r.revision_id);
+      const plainJson = await decryptGcmV2Envelope(r.encrypted_meta_b64u, appKey, aad, BUCKET_SIZE_CATALOG);
+      const parsed = JSON.parse(plainJson) as { title: string };
+      decryptedTitles[r.media_id] = parsed.title;
+
+      // Negative AAD check: wrong revision_id MUST fail decryption
+      const wrongAad = buildCatalogAadV2(r.media_id, r.key_version, r.revision_id + 1);
+      await assert.rejects(() => decryptGcmV2Envelope(r.encrypted_meta_b64u, appKey, wrongAad, BUCKET_SIZE_CATALOG));
+    }
+    assert.equal(decryptedTitles['m_603'], 'The Matrix');
+    assert.equal(decryptedTitles['tv_1396'], 'Breaking Bad');
+    assert.equal(decryptedTitles['m_155'], "The Dark Knight's O'Brien Quote Test");
+
+    // 2d. Verify real TelePort Worker Delta-Sync endpoint delivers all bulk-imported records!
+    const now = Date.now();
+    const userHash = bytesToBase64Url(await hmacSha256Bytes(USER_ID_PEPPER, '888000111'));
+    const deviceId = 'dev_bulk_sync_01';
+    sqlite
+      .prepare(
+        `INSERT INTO allowed_users (user_hash, role, status, started_bots_mask, created_at, updated_at)
+         VALUES (?, 'member', 'active', 1, ?, ?)`
+      )
+      .run(userHash, now, now);
+    sqlite
+      .prepare(
+        `INSERT INTO user_devices (user_hash, device_id, platform, device_name, device_pubkey_b64u, enc_pub_key, enc_key_sig_b64u, wrapped_user_key_b64u, delivery_tg_hash, revoked_at, last_seen_at, created_at)
+         VALUES (?, ?, 'android_tv', 'Fire TV', ?, ?, 'sig', 'wuk', '', NULL, ?, ?)`
+      )
+      .run(userHash, deviceId, 'B'.repeat(43), 'C'.repeat(43), now, now);
+
+    const payloadB64 = bytesToBase64Url(
+      new TextEncoder().encode(JSON.stringify({ uh: userHash, did: deviceId, exp: now + 3_600_000 }))
+    );
+    const sigB64 = bytesToBase64Url(await hmacSha256Bytes(SESSION_SECRET, `tp1s.${payloadB64}`));
+    const sessionToken = `tp1s.${payloadB64}.${sigB64}`;
+
+    const syncRes = await workerFetch(
+      new Request('https://teleport.example.com/api/v1/catalog/sync?since_revision=0&limit=50', {
+        method: 'GET',
+        headers: { Authorization: `Bearer ${sessionToken}`, 'X-Device-Id': deviceId },
+      }),
+      env,
+      { waitUntil() {} }
+    );
+    assert.equal(syncRes.status, 200);
+    const syncJson = (await syncRes.json()) as {
+      ok: boolean;
+      catalog_head_rev: number;
+      items: Array<{ media_id: string; revision_id: number; key_version: number; encrypted_meta_b64u: string }>;
+    };
+    assert.equal(syncJson.ok, true);
+    assert.equal(syncJson.catalog_head_rev, 105);
+    assert.equal(syncJson.items.length, 3);
+    for (const item of syncJson.items) {
+      const aad = buildCatalogAadV2(item.media_id, item.key_version, item.revision_id);
+      const plain = JSON.parse(await decryptGcmV2Envelope(item.encrypted_meta_b64u, appKey, aad, BUCKET_SIZE_CATALOG));
+      assert.equal(plain.title, decryptedTitles[item.media_id]);
+    }
+
+    // Verify lazy sources endpoint returns bulk-imported episode sources
+    const srcRes = await workerFetch(
+      new Request('https://teleport.example.com/api/v1/media/tv_1396/sources?season=1&episode=1', {
+        method: 'GET',
+        headers: { Authorization: `Bearer ${sessionToken}`, 'X-Device-Id': deviceId },
+      }),
+      env,
+      { waitUntil() {} }
+    );
+    assert.equal(srcRes.status, 200);
+    const srcJson = (await srcRes.json()) as {
+      ok: boolean;
+      sources: Array<{ media_id: string; season: number; episode: number; revision_id: number; key_version: number; encrypted_sources_b64u: string }>;
+    };
+    assert.equal(srcJson.ok, true);
+    assert.equal(srcJson.sources.length, 1);
+    const epRow = srcJson.sources[0];
+    const epAad = buildSourcesAadV2(epRow.media_id, epRow.season, epRow.episode, epRow.key_version, epRow.revision_id);
+    const epPlain = JSON.parse(await decryptGcmV2Envelope(epRow.encrypted_sources_b64u, appKey, epAad, BUCKET_SIZE_CATALOG));
+    assert.equal(epPlain.sources[0].source_id, 'src_bb_s01e01_1080p');
+    sqlite.close();
+    console.log('[PASS] 2. NDJSON dry-run, 0x02 encryption, idempotent SQLite import & real Worker Delta-Sync roundtrip');
+
+    // ========================================================================
+    // 3. Streaming JSON-Array, CSV, and SQLite Input Adapters
+    // ========================================================================
+    // 3a. JSON-Array (streaming)
+    const jsonArrayPath = path.join(tmpBase, 'input.json');
+    fs.writeFileSync(
+      jsonArrayPath,
+      JSON.stringify(
+        [
+          { media_id: 'm_10', tmdb_id: 10, media_type: 'movie', meta: { title: 'Array {Brace} "Quoted" Film' } },
+          { media_id: 'm_11', tmdb_id: 11, media_type: 'movie', meta: { title: 'Second Film' } },
+        ],
+        null,
+        2
+      ),
+      'utf8'
+    );
+    const jsonArrOut = path.join(tmpBase, 'out-json-arr');
+    const jsonArrRes = await runBulkCatalogImport({
+      inputPath: jsonArrayPath,
+      format: 'auto',
+      outDir: jsonArrOut,
+      keyVersion: 1,
+      startRevision: 1,
+      dryRun: false,
+      mapInvalidIds: false,
+      maxRowsPerChunk: 500,
+      maxChunkBytes: 9_500_000,
+      appKeyBytes: appKey,
+    });
+    assert.equal(jsonArrRes.manifest.catalogRows, 2);
+
+    // 3b. CSV (quoted commas + escaped double quotes)
+    const csvPath = path.join(tmpBase, 'input.csv');
+    fs.writeFileSync(
+      csvPath,
+      'media_id,tmdb_id,media_type,title,year\n' +
+        'm_20,20,movie,"Hello, ""World""",2024\n' +
+        'tv_21,21,tv,Series Alpha,2025\n',
+      'utf8'
+    );
+    const csvOut = path.join(tmpBase, 'out-csv');
+    const csvRes = await runBulkCatalogImport({
+      inputPath: csvPath,
+      format: 'csv',
+      outDir: csvOut,
+      keyVersion: 1,
+      startRevision: 50,
+      dryRun: false,
+      mapInvalidIds: false,
+      maxRowsPerChunk: 500,
+      maxChunkBytes: 9_500_000,
+      appKeyBytes: appKey,
+    });
+    assert.equal(csvRes.manifest.catalogRows, 2);
+    assert.equal(csvRes.manifest.endRevision, 51);
+
+    // 3c. SQLite input adapter (cursor-based node:sqlite over legacy movies table)
+    const srcSqlitePath = path.join(tmpBase, 'legacy-plaintext.db');
+    const srcDb = new DatabaseSync(srcSqlitePath);
+    srcDb.exec(
+      'CREATE TABLE movies (tmdb_id INTEGER PRIMARY KEY, title TEXT NOT NULL, release_year INTEGER, overview TEXT, details_json TEXT NOT NULL, updated_at INTEGER NOT NULL);'
+    );
+    srcDb
+      .prepare('INSERT INTO movies (tmdb_id, title, release_year, overview, details_json, updated_at) VALUES (?, ?, ?, ?, ?, ?)')
+      .run(550, 'Fight Club', 1999, 'Classic', JSON.stringify({ title: 'Fight Club', year: 1999 }), 1700000000000);
+    srcDb.close();
+
+    const sqliteOut = path.join(tmpBase, 'out-sqlite');
+    const sqliteRes = await runBulkCatalogImport({
+      inputPath: srcSqlitePath,
+      format: 'sqlite',
+      outDir: sqliteOut,
+      keyVersion: 1,
+      startRevision: 200,
+      dryRun: false,
+      mapInvalidIds: false,
+      maxRowsPerChunk: 500,
+      maxChunkBytes: 9_500_000,
+      appKeyBytes: appKey,
+    });
+    assert.equal(sqliteRes.manifest.catalogRows, 1);
+    assert.equal(sqliteRes.manifest.endRevision, 200);
+    console.log('[PASS] 3. Streaming JSON-Array, CSV, and SQLite (node:sqlite) adapters');
+
+    // ========================================================================
+    // 4. ID Validation, --map-invalid-ids & Collision Detection
+    // ========================================================================
+    const badIdPath = path.join(tmpBase, 'bad-ids.ndjson');
+    fs.writeFileSync(
+      badIdPath,
+      [
+        JSON.stringify({ media_id: 's_1396', tmdb_id: 1396, media_type: 'tv', meta: { title: 'Legacy S' } }),
+        JSON.stringify({ media_id: 'bad|id:with:pipe', tmdb_id: 999, media_type: 'movie', meta: { title: 'Pipe ID' } }),
+      ].join('\n') + '\n',
+      'utf8'
+    );
+
+    // Strict mode MUST abort
+    await assert.rejects(
+      () =>
+        runBulkCatalogImport({
+          inputPath: badIdPath,
+          format: 'ndjson',
+          outDir: path.join(tmpBase, 'bad-strict-out'),
+          keyVersion: 1,
+          startRevision: 1,
+          dryRun: true,
+          mapInvalidIds: false,
+          maxRowsPerChunk: 500,
+          maxChunkBytes: 9_500_000,
+        }),
+      /LEGACY_SERIES_ID_FORBIDDEN/
+    );
+
+    // --map-invalid-ids deterministically maps & writes mapping log outside repo
+    const mapLogPath = path.join(tmpBase, 'id-map.ndjson');
+    const mappedRes = await runBulkCatalogImport({
+      inputPath: badIdPath,
+      format: 'ndjson',
+      outDir: path.join(tmpBase, 'bad-mapped-out'),
+      keyVersion: 1,
+      startRevision: 1,
+      dryRun: false,
+      mapInvalidIds: true,
+      idMapOutPath: mapLogPath,
+      maxRowsPerChunk: 500,
+      maxChunkBytes: 9_500_000,
+      appKeyBytes: appKey,
+      repoRoot: process.cwd(),
+    });
+    assert.equal(mappedRes.manifest.mappedIdsCount, 2);
+    assert.equal(mappedRes.idMapOutPath, mapLogPath);
+    const mapLogLines = fs.readFileSync(mapLogPath, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+    assert.equal(mapLogLines[0].original, 's_1396');
+    assert.equal(mapLogLines[0].mapped, 'tv_1396');
+    assert.match(mapLogLines[1].mapped, /^m_map_[0-9a-f]{16}$/);
+
+    // Collision detection: s_1396 + tv_1396 in same import MUST abort
+    const collisionPath = path.join(tmpBase, 'collision.ndjson');
+    fs.writeFileSync(
+      collisionPath,
+      [
+        JSON.stringify({ media_id: 'tv_1396', tmdb_id: 1396, media_type: 'tv', meta: { title: 'Canonical' } }),
+        JSON.stringify({ media_id: 's_1396', tmdb_id: 1396, media_type: 'tv', meta: { title: 'Legacy Collide' } }),
+      ].join('\n') + '\n',
+      'utf8'
+    );
+    await assert.rejects(
+      () =>
+        runBulkCatalogImport({
+          inputPath: collisionPath,
+          format: 'ndjson',
+          outDir: path.join(tmpBase, 'collision-out'),
+          keyVersion: 1,
+          startRevision: 1,
+          dryRun: true,
+          mapInvalidIds: true,
+          maxRowsPerChunk: 500,
+          maxChunkBytes: 9_500_000,
+        }),
+      /ID_MAPPING_COLLISION/
+    );
+    console.log('[PASS] 4. Strict ID allowlist, --map-invalid-ids & collision detection');
+
+    // ========================================================================
+    // 5. Upload Runner (Backup Gate + Preflight + Resume + Post-Verify)
+    // ========================================================================
+    const backupDir = path.join(tmpBase, 'backups');
+    const checkpointPath = path.join(tmpBase, 'upload-checkpoint.json');
+    const calls: string[] = [];
+    let failChunk2Once = true;
+
+    const mockExec = (_cmd: string, args: string[]): CommandExecResult => {
+      calls.push(args.join(' '));
+      if (args.includes('d1') && args.includes('export')) {
+        const outArg = args.find((a) => a.startsWith('--output='))!;
+        const outFile = outArg.slice('--output='.length);
+        fs.writeFileSync(outFile, '-- backup dump\nSELECT 1;\n', 'utf8');
+        return { status: 0, stdout: 'Exported', stderr: '' };
+      }
+      if (args.includes('--command')) {
+        const cmdSql = args[args.indexOf('--command') + 1];
+        if (cmdSql.includes('min_write_key_version')) {
+          return {
+            status: 0,
+            stdout: JSON.stringify([{ results: [{ catalog_revision_id: 50, current_key_version: 2, min_write_key_version: 2 }] }]),
+            stderr: '',
+          };
+        }
+        return {
+          status: 0,
+          stdout: JSON.stringify([{ results: [{ catalog_count: 3, sources_count: 2, catalog_revision_id: 105 }] }]),
+          stderr: '',
+        };
+      }
+      if (args.some((a) => a.endsWith('0002.sql')) && failChunk2Once) {
+        failChunk2Once = false;
+        return { status: 1, stdout: '', stderr: 'Simulated transient network timeout' };
+      }
+      return { status: 0, stdout: 'Executed', stderr: '' };
+    };
+
+    // First run: backup succeeds, chunk 0001 succeeds, chunk 0002 fails -> checkpoint saved!
+    assert.throws(
+      () =>
+        runUploadD1Bulk({
+          dbName: 'teleport-db',
+          chunksDir: outDir,
+          backupDir,
+          checkpointPath,
+          execCommand: mockExec,
+          nowMs: 1700000001000,
+        }),
+      /CHUNK_UPLOAD_FAILED \(0002\.sql/
+    );
+    assert.ok(calls.some((c) => c.includes('wrangler d1 export teleport-db --remote')), 'Backup gate must run first');
+
+    // Second run (resume): skips backup & 0001.sql, applies 0002.sql & 0003.sql, runs post-import verify!
+    const callsBeforeResume = calls.length;
+    const resumeRes = runUploadD1Bulk({
+      dbName: 'teleport-db',
+      chunksDir: outDir,
+      backupDir,
+      checkpointPath,
+      execCommand: mockExec,
+      nowMs: 1700000002000,
+    });
+    assert.deepEqual(resumeRes.skippedChunks, ['0001.sql']);
+    assert.deepEqual(resumeRes.appliedChunks, ['0002.sql', '0003.sql']);
+    assert.equal(resumeRes.verification?.verified, true);
+    assert.equal(resumeRes.verification?.remoteCatalogRevisionId, 105);
+    const resumeCalls = calls.slice(callsBeforeResume);
+    assert.ok(!resumeCalls.some((c) => c.includes('d1 export')), 'Resumed run must reuse existing verified backup');
+    console.log('[PASS] 5. Upload Runner (mandatory backup gate, preflight, checkpoint resume & post-import verify)');
+
+    // ========================================================================
+    // 6. Local Delta-Update Diffing (--state-file) & Encrypted Vault Backup/Restore
+    // ========================================================================
+    const stateFile = path.join(tmpBase, 'import-state.json');
+    const deltaInput1 = path.join(tmpBase, 'delta1.ndjson');
+    fs.writeFileSync(
+      deltaInput1,
+      [
+        JSON.stringify({ media_id: 'm_301', tmdb_id: 301, media_type: 'movie', meta: { title: 'Unchanged Movie', year: 2020 } }),
+        JSON.stringify({ media_id: 'm_302', tmdb_id: 302, media_type: 'movie', meta: { title: 'Old Title', year: 2021 } }),
+      ].join('\n') + '\n',
+      'utf8'
+    );
+    const deltaRes1 = await runBulkCatalogImport({
+      inputPath: deltaInput1,
+      format: 'ndjson',
+      outDir: path.join(tmpBase, 'delta-out-1'),
+      keyVersion: 1,
+      startRevision: 1,
+      dryRun: false,
+      mapInvalidIds: false,
+      maxRowsPerChunk: 500,
+      maxChunkBytes: 9_500_000,
+      stateFilePath: stateFile,
+      appKeyBytes: appKey,
+      repoRoot: process.cwd(),
+    });
+    assert.equal(deltaRes1.manifest.catalogRows, 2);
+    assert.equal(deltaRes1.manifest.skippedUnchangedRows, 0);
+
+    // Second run: m_301 unchanged (skipped!), m_302 modified, m_303 new -> ONLY 2 rows exported!
+    const deltaInput2 = path.join(tmpBase, 'delta2.ndjson');
+    fs.writeFileSync(
+      deltaInput2,
+      [
+        JSON.stringify({ media_id: 'm_301', tmdb_id: 301, media_type: 'movie', meta: { year: 2020, title: 'Unchanged Movie' } }),
+        JSON.stringify({ media_id: 'm_302', tmdb_id: 302, media_type: 'movie', meta: { title: 'Updated Title', year: 2021 } }),
+        JSON.stringify({ media_id: 'm_303', tmdb_id: 303, media_type: 'movie', meta: { title: 'Brand New Movie', year: 2026 } }),
+      ].join('\n') + '\n',
+      'utf8'
+    );
+    const deltaRes2 = await runBulkCatalogImport({
+      inputPath: deltaInput2,
+      format: 'ndjson',
+      outDir: path.join(tmpBase, 'delta-out-2'),
+      keyVersion: 1,
+      startRevision: 3,
+      dryRun: false,
+      mapInvalidIds: false,
+      maxRowsPerChunk: 500,
+      maxChunkBytes: 9_500_000,
+      stateFilePath: stateFile,
+      appKeyBytes: appKey,
+      repoRoot: process.cwd(),
+    });
+    assert.equal(deltaRes2.manifest.skippedUnchangedRows, 1, 'Unchanged row m_301 must be skipped (even with reordered JSON keys)');
+    assert.equal(deltaRes2.manifest.catalogRows, 2, 'Only modified m_302 and new m_303 should be exported');
+    assert.equal(deltaRes2.manifest.endRevision, 4);
+
+    // Encrypted Vault Backup & Restore roundtrip (scrypt + AES-256-GCM)
+    const vaultSrcDir = path.join(tmpBase, 'vault-src');
+    const vaultRestoredDir = path.join(tmpBase, 'vault-restored');
+    const vaultBkpFile = path.join(tmpBase, 'keys-backup.tpvault.enc');
+    const genVault = await generateInitialVault(vaultSrcDir, true);
+    const expBkp = exportEncryptedVaultBackup(vaultSrcDir, vaultBkpFile, 'Strong-Test-Passphrase-2026!');
+    assert.ok(expBkp.fileCount >= 5);
+    assert.throws(
+      () => restoreEncryptedVaultBackup(vaultBkpFile, vaultRestoredDir, 'Wrong-Passphrase-999!', true),
+      /VAULT_BACKUP_DECRYPT_FAILED/
+    );
+    const restRes = restoreEncryptedVaultBackup(vaultBkpFile, vaultRestoredDir, 'Strong-Test-Passphrase-2026!', true);
+    assert.equal(restRes.restoredCount, expBkp.fileCount);
+    assert.equal(
+      fs.readFileSync(path.join(vaultRestoredDir, 'admin_ed25519_public.key'), 'utf8').trim(),
+      genVault.adminPublicKeyB64u
+    );
+    assert.equal(
+      fs.readFileSync(path.join(vaultRestoredDir, 'live_app_key.key'), 'utf8'),
+      fs.readFileSync(genVault.files.liveAppKeyFile, 'utf8')
+    );
+    console.log('[PASS] 6. Local Delta-Update Diffing (--state-file) & Encrypted Vault Backup/Restore (scrypt + AES-256-GCM)');
+
+    console.log('\nALL PAKET 4 BULK IMPORT & D1 UPLOAD TESTS PASSED');
+  } finally {
+    fs.rmSync(tmpBase, { recursive: true, force: true });
+  }
+}
+
+main().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});

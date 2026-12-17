@@ -697,6 +697,7 @@ async function tpV14VerifyTelegramInitDataStrict(initDataRaw, authBotToken) {
   let hashHex = "";
   let authDateRaw = "";
   let userRaw = "";
+  let startParamRaw = "";
 
   for (const seg of rawSegments) {
     if (!seg) return { ok: false, error: "INVALID_TELEGRAM_INIT_DATA" };
@@ -720,6 +721,7 @@ async function tpV14VerifyTelegramInitDataStrict(initDataRaw, authBotToken) {
     }
     if (decodedKey === "auth_date") authDateRaw = decodedVal.trim();
     if (decodedKey === "user") userRaw = decodedVal;
+    if (decodedKey === "start_param") startParamRaw = decodedVal.trim();
     kvPairs.push(`${decodedKey}=${decodedVal}`);
   }
 
@@ -765,6 +767,7 @@ async function tpV14VerifyTelegramInitDataStrict(initDataRaw, authBotToken) {
       telegramId: tgIdStr,
       username: String(userObj.username || ""),
       firstName: String(userObj.first_name || ""),
+      startParam: startParamRaw,
       authDateSec,
     };
   } catch {
@@ -1911,10 +1914,23 @@ async function tpV14HandleRequestSlab(request, url, env, ctx, preParsedBody = nu
   }
   let startedBotsMask = tpV14ParseBigIntMask(rawStartedBotsMask, 1n);
 
+  const excludeBotNorm = tpV1NormalizeBotUsername(body?.exclude_bot_username || "");
   const botPool = tpV14ResolveDeliveryBotPool(env);
-  const startedCandidates = botPool.filter(
+  const startedCandidatesRaw = botPool.filter(
     (b) => (startedBotsMask & (1n << BigInt(b.slot))) !== 0n
   );
+  // Failover ordering: move excluded bot to the back so healthy pool bots try first
+  const startedCandidates =
+    excludeBotNorm && startedCandidatesRaw.length > 1
+      ? [
+          ...startedCandidatesRaw.filter(
+            (b) => tpV1NormalizeBotUsername(b.username || "") !== excludeBotNorm
+          ),
+          ...startedCandidatesRaw.filter(
+            (b) => tpV1NormalizeBotUsername(b.username || "") === excludeBotNorm
+          ),
+        ]
+      : startedCandidatesRaw;
   if (startedBotsMask === 0n || startedCandidates.length === 0) {
     return tpV1JsonResponse(
       request,
@@ -1959,6 +1975,7 @@ async function tpV14HandleRequestSlab(request, url, env, ctx, preParsedBody = nu
 
   if (
     !forceRefresh &&
+    !(excludeBotNorm && prevBotNorm === excludeBotNorm) &&
     existingRow &&
     prevDeliveredMsgId > 0 &&
     prevTargetChatHash === targetChatHash &&
@@ -2362,6 +2379,7 @@ async function tpV14HandleTmaAuth(request, url, env) {
   // Strictly Auth-Bot token only (never pool delivery bots)
   const authBotToken = tpV14GetAuthBotToken(env);
   let verifiedTelegramId = "";
+  let verifiedStartParam = "";
 
   if (initDataRaw) {
     // Verify initData strictly BEFORE any D1 read/write
@@ -2376,6 +2394,7 @@ async function tpV14HandleTmaAuth(request, url, env) {
       );
     }
     verifiedTelegramId = check.telegramId;
+    verifiedStartParam = String(check.startParam || "").trim();
   } else if (typeof verifyTmaSessionToken === "function") {
     const authHdr = String(request.headers.get("Authorization") || "").trim();
     const bearerTok = authHdr.toLowerCase().startsWith("bearer ") ? authHdr.slice(7).trim() : "";
@@ -2468,6 +2487,11 @@ async function tpV14HandleTmaAuth(request, url, env) {
         .bind(userHash, now)
         .run();
     } catch {}
+  }
+
+  // V2 (5.1) Weg A: 1-Klick Mini-App startapp=inv_<token> (HMAC-SHA256-geprüft durch Telegram initData)
+  if (verifiedStartParam && verifiedStartParam.startsWith("inv_") && typeof tpV2RedeemInviteToken === "function") {
+    await tpV2RedeemInviteToken(rawDb, env, verifiedStartParam, verifiedTelegramId).catch(() => null);
   }
 
   if (typeof countD1Subrequest === "function") countD1Subrequest();

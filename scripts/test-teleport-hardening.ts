@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import vm from 'node:vm';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createRequire } from 'node:module';
 import { webcrypto } from 'node:crypto';
 import {
@@ -3922,7 +3922,7 @@ async function testRound24DeepHardening(): Promise<void> {
 }
 
 async function testRound25DeepHardening(): Promise<void> {
-  const rootDir = path.resolve(path.dirname(new URL(import.meta.url).pathname), '..');
+  const rootDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
   // 1. Dynamic WebCrypto behavioral & caller-buffer immutability checks
   {
@@ -4112,7 +4112,7 @@ async function testRound25DeepHardening(): Promise<void> {
 }
 
 async function testRound26DeepHardening(): Promise<void> {
-  const rootDir = path.resolve(path.dirname(new URL(import.meta.url).pathname), '..');
+  const rootDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
   // 1. Dynamic Service Worker hardening checks (origin guard, streamId validation, 4096-chunk cap, tight CTR slice)
   {

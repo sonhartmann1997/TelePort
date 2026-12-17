@@ -660,3 +660,38 @@ Access-Control-Expose-Headers: Date, Retry-After, ETag
 1. **`POST /webhook`:** Cloudflare WAF lässt nur Telegram-Subnets (`149.154.160.0/20`, `91.108.4.0/22`) durch + erste Zeile im Worker prüft `X-Telegram-Bot-Api-Secret-Token` per `timingSafeEqual` (sonst `404` ohne JSON-Parsing).
 2. **Rocket Loader & Bot Fight Mode:** Strikte `Off`-Regel bzw. WAF-Skip für `/webhook` und `/api/*`.
 3. **CI- & Dependency-Lock:** `gradle/verification-metadata.xml` (`SHA-256` für alle JARs/`.aar`/`.so`), JitPack per `exclusiveContent` auf `com.github.TeamNewPipe` + Commit-SHA, `package.json` ohne `^`/`~` + `npm ci --ignore-scripts`, GitHub Actions auf 40-stellige Commit-SHAs (`permissions: {}`, 0 Secrets in `ci-quality-gate.yml`), `apkanalyzer`-Manifest-Gate (`debuggable=false`, `allowBackup=false`, `usesCleartextTraffic=false`, Permission-/Export-Allowlist) & Offline-Ed25519-Update-Manifest + `GET_SIGNING_CERTIFICATES`-Check im Updater.
+
+---
+
+## 7. V1.5-Erweiterung: Hydra-Ring, Bot-Mesh, Notfall-DB & Zero-Knowledge-Airlock
+
+> **Sicherheits-Invariante:** Deaktivierte Telegram-Features (`sendWidget` / Bot-API-10.4-HTML-Widgets und `t.me/botinvite/`) sind **strikt verboten**. Alle V1.5-Erweiterungen sind 100 % rückwärtskompatibel zu V1.4-Final und bewahren Zero-Knowledge (0 Klartext-Dateinamen, 0 Klartext-Telegram-IDs in D1).
+
+### 7.1 Encrypt-then-Sign Multi-Worker-Hydra-Ring (`TP1.`)
+- Gespeichert über `setMyDescription` mit `language_code: ""` (hartes Telegram-Limit **512 Zeichen**, Validator `length <= 500`, kein 256-B-Padding!):
+  - Klartext: `{"seq":<int>,"o":["https://primary.workers.dev","https://standby.workers.dev"],"ts":<unix_s>}`
+  - Schlüsselableitung: `HKDF-SHA256(ikm = Live-App-Key[key_version], salt = 16B_random, info = UTF8("v1.5|failover|" + key_version), len = 32)` → `AES-256-GCM` (12-B-IV, AAD = `"v1.5|failover|" + key_version`) → `payload_b64u` (`salt || iv || ct || tag`).
+  - **Encrypt-then-Sign:** Signiere `"TP1." + key_version + "." + payload_b64u` mit `ADMIN_ED25519_PRIVATE_KEY` → `sig_b64u`.
+  - Gesamtformat: `Private Utility Bot • Ref: TP1.<key_version>.<payload_b64u>.<sig_b64u>`.
+  - **Mini-App-Origin-Sync (Bot API 10.0+):** Jeder Worker-Wechsel aktualisiert zusätzlich `setChatMenuButton` (`web_app.url = activeOrigin + "/app"`).
+
+### 7.2 D1-Backup-Tresor & Serverlose Notfall-DB auf Telegram (`catalog.tpdb.bin` + `Saved Messages`)
+- **`.tpvault`-Backup:** 1-Klick-D1-Restore (<3 ms Worker-CPU/Seite, neue `db_epoch_id`, `watch_progress`/`watchlist` per `ON CONFLICT DO NOTHING` geschützt) + lokales Shamir Secret Sharing (`GF(256)`, `2-aus-3` / `3-aus-5`).
+- **Notfall-Katalog (`catalog.tpdb.bin`):** `AES-256-GCM`-verschlüsselter (`Live-App-Key`) und **Ed25519-signierter** Snapshot im reinen Index-/Beacon-Kanal; Clients prüfen zuerst `ADMIN_ED25519_PUBLIC_KEY` + monotone `catalog_revision_id`.
+- **Nutzer-Fortschritt offline:** Optionaler E2E-verschlüsselter Spiegel (`User-Private-Key`) in Telegram `Saved Messages` (`me`) via TDLib/MTProto.
+
+### 7.3 Föderiertes Bot-to-Bot-Mesh (`TPMESH1.`) & 20-Bot-Deckel
+- **Zonen-Sharding gegen `BOTS_TOO_MUCH` (Telegram 20-Bot-Limit/Gruppe):**
+  - Pro `storage_channel` maximal **5 Delivery-Bots** (`MAX_BOTS_PER_STORAGE_CHANNEL = 5`); weitere Bots starten neue Zonen-Zellen (`zone = 'cell-2'`, …).
+  - Für `federated_peer`-Gossip primär **1:1 Direct Bot-to-Bot** (`<= 10` Peers pro Hop, `ttl = 1`); bei optionalem `mesh_sync`-Kanal hart `MAX_BOTS_PER_SYNC_CHANNEL = 15`.
+- **Signatur-vor-Download:** Deltas `< 3 KB` per `sendMessage`; `3 KB .. 128 KB` per `sendDocument` (`tpmesh_<seq>.bin`) mit `caption = "TPMESH1.<seq>.<ts>.<nonce>.<sha256_hex>.<ed25519_sig>"`. Empfänger prüft **zuerst** die Ed25519-Signatur in `caption` vor `getFile`.
+- **Bot-Loop-Breaker:** Nachrichten mit `from.is_bot === true` ohne gültiges `TPMESH1.`-Präfix + frische Nonce + gültige Admin-Signatur werden stumm mit `200 OK` verworfen.
+
+### 7.4 Zero-Knowledge Community-Airlock (X25519-Sealed-Box) & Gepacete Cron-Replikation
+- **2-Bot-Airlock (`role = 'airlock'`):** Eingehende `channel_post`-Events in registrierten Airlock-Kanälen werden über `request.clone().json()` abgefangen und **sofort im RAM asymmetrisch versiegelt** (Ephemeral-X25519 + `HKDF-SHA256(info = "v1.5|airlock|seal")` + `AES-256-GCM`, AAD = `UTF8("v1.5|airlock|" + airlock_chat_id + "|" + airlock_msg_id)`) gegen `INGEST_X25519_PUBLIC_KEY` (`32-B Raw Base64URL`).
+- **Wire-Format `sealed_meta_b64u`:** `Base64URL(0x02 || eph_x25519_pub (32 B) || iv (12 B) || ciphertext || gcm_tag (16 B))`. Der Worker kennt niemals `INGEST_X25519_PRIVATE_KEY` → D1 enthält **0 Klartext-Dateinamen**.
+- **Gepacete Cron-Replikation (`runTeleportV1ScheduledTick` im bestehenden `*/2 * * * *`-Cron & `POST /api/v1/admin/replication/step`):**
+  - **0 `sleep`/`setTimeout`-Schleifen!** Verarbeitet exakt **1 `pending_clone`-Eintrag pro Aufruf** (≥3,5 s Takt über `last_replicated_at`), klont die Datei per `copyMessage` (`caption: ""`, eigenständige Kopie ohne Forward-Header!) in bis zu `target_replicas = 3` aktive `storage`-Kanäle, löscht die Airlock-Nachricht per `deleteMessage` und setzt `status = 'ready_for_match'`.
+- **D1-Tabellen (V1.5):**
+  - `community_ingest_queue (id, airlock_chat_id, airlock_msg_id, msg_kind, sealed_meta_b64u, status, target_replicas, replicated_refs_json, fail_count, last_error, created_at, updated_at)`
+  - `delivery_bots (bot_id, bot_username, zone, mode, accessible_channels_json, is_active, health_status, fail_count, last_used_at, created_at, updated_at)`

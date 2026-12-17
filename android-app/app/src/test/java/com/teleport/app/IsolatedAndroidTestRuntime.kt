@@ -166,7 +166,7 @@ object IsolatedAndroidTestRuntime {
         private val originalBuildTimestampMs: Long = BuildConfig.BUILD_TIMESTAMP_MS
 
         override fun loadClass(name: String, resolve: Boolean): Class<*> {
-            synchronized(getClassLoadingLock(name)) {
+            synchronized(this) {
                 findLoadedClass(name)?.let { loaded ->
                     if (resolve) resolveClass(loaded)
                     return loaded

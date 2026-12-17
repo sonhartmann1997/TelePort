@@ -367,6 +367,7 @@ class TdLibManager private constructor(
 
     // Persisted FLOOD_WAIT map: methodKey -> unblockEpochMs
     private val floodWaitMap = ConcurrentHashMap<String, Long>()
+    private val startedBotChatIds = ConcurrentHashMap<String, Long>()
 
     init {
         loadPersistedFloodWaits()
@@ -1329,6 +1330,41 @@ class TdLibManager private constructor(
         }
 
         return@withLock resolvedChat.id
+    }
+
+    /**
+     * Stage 2 (4.4): Resolves & sends `TdApi.SendBotStartMessage` once per pool/friend bot username
+     * (cached in `startedBotChatIds` so repeat requests make zero redundant TDLib calls).
+     */
+    suspend fun ensurePoolBotStarted(botUsername: String, startParam: String = ""): Long? {
+        val clean = normalizeBotUsername(botUsername)
+        if (clean.isEmpty()) return null
+        startedBotChatIds[clean]?.let { cached ->
+            if (cached != 0L) return cached
+        }
+        return try {
+            val chat = executeTdFunction<TdApi.Chat>(
+                TdApi.SearchPublicChat(clean),
+                methodKey = "searchPublicChat"
+            )
+            val botUserId = (chat.type as? TdApi.ChatTypePrivate)?.userId ?: 0L
+            if (chat.id != 0L && botUserId != 0L) {
+                try {
+                    executeTdFunction<TdApi.Message>(
+                        TdApi.SendBotStartMessage(botUserId, chat.id, startParam),
+                        methodKey = "sendBotStartMessage"
+                    )
+                } catch (_e: Exception) {
+                    // Bot already started or non-fatal
+                }
+                startedBotChatIds[clean] = chat.id
+                chat.id
+            } else {
+                null
+            }
+        } catch (_e: Exception) {
+            null
+        }
     }
 
     // =========================================================================

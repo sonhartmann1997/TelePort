@@ -5103,8 +5103,7 @@
 
       function isCompactMobileSearchViewportClient() {
         const w = window.innerWidth || 1024;
-        const h = window.innerHeight || 768;
-        return w <= 760 || (w <= 960 && h <= 500);
+        return w <= 960;
       }
 
       function selectGenreFromSearchOverlay(genreVal) {

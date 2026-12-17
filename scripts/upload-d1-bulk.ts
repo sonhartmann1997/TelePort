@@ -1,0 +1,415 @@
+#!/usr/bin/env node
+import { spawnSync } from 'node:child_process';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import type { BulkImportManifest } from './import-catalog-bulk';
+
+/**
+ * TelePort V1.4-Final — Cloudflare D1 Bulk Chunk Upload Runner (§4.4).
+ *
+ * Guarantees:
+ * 1. Mandatory Pre-Flight Backup Gate: runs `npx wrangler d1 export <DB_NAME> --remote --output=<backup.sql>`
+ *    before the first remote chunk and verifies the backup file is non-empty.
+ * 2. Pre-Flight Safety Check: verifies `startRevision > remote.catalog_revision_id` and
+ *    `keyVersion >= remote.min_write_key_version` (unless `--skip-preflight`).
+ * 3. Integrity & No-Transaction Gate: re-verifies SHA-256 of every `.sql` chunk against
+ *    `manifest.json` and rejects any `BEGIN`/`COMMIT` statements.
+ * 4. Resume-Capable Checkpointing: atomically persists `upload-checkpoint.json` after each chunk.
+ * 5. Post-Import Verification: queries remote `COUNT(*)` on `media_catalog` & `media_sources`
+ *    plus `system_meta.catalog_revision_id` to confirm complete application.
+ */
+
+export interface CommandExecResult {
+  status: number;
+  stdout: string;
+  stderr: string;
+}
+
+export type CommandExecutor = (cmd: string, args: string[], cwd: string) => CommandExecResult;
+
+export interface UploadProgressEvent {
+  phase: 'preflight' | 'backup' | 'chunk' | 'verify' | 'done';
+  current: number;
+  total: number;
+  percent: number;
+  message: string;
+}
+
+export interface UploadD1BulkOptions {
+  dbName: string;
+  chunksDir: string;
+  backupDir?: string;
+  checkpointPath?: string;
+  dryRun?: boolean;
+  skipPreflight?: boolean;
+  cwd?: string;
+  nowMs?: number;
+  execCommand?: CommandExecutor;
+  onProgress?: (event: UploadProgressEvent) => void;
+}
+
+export interface UploadCheckpoint {
+  dbName: string;
+  manifestStartRevision: number;
+  manifestEndRevision: number;
+  manifestKeyVersion: number;
+  backupFile: string;
+  backupCreatedAtMs: number;
+  completedChunks: string[];
+  updatedAtMs: number;
+}
+
+export interface PostImportVerification {
+  remoteCatalogCount: number;
+  remoteSourcesCount: number;
+  remoteCatalogRevisionId: number;
+  expectedMinCatalogRows: number;
+  expectedMinSourcesRows: number;
+  expectedMinRevisionId: number;
+  verified: boolean;
+}
+
+export interface UploadD1BulkResult {
+  dryRun: boolean;
+  dbName: string;
+  backupFile: string;
+  appliedChunks: string[];
+  skippedChunks: string[];
+  totalChunks: number;
+  checkpointPath: string;
+  verification: PostImportVerification | null;
+}
+
+const DB_NAME_RE = /^[a-zA-Z0-9_-]{1,64}$/;
+
+function defaultExecCommand(cmd: string, args: string[], cwd: string): CommandExecResult {
+  const res = spawnSync(cmd, args, {
+    cwd,
+    encoding: 'utf8',
+    maxBuffer: 32 * 1024 * 1024,
+  });
+  return {
+    status: res.status ?? 1,
+    stdout: res.stdout ?? '',
+    stderr: res.stderr ?? (res.error ? String(res.error) : ''),
+  };
+}
+
+function atomicWriteJson(filePath: string, data: unknown): void {
+  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  const tmpPath = `${filePath}.tmp`;
+  fs.writeFileSync(tmpPath, `${JSON.stringify(data, null, 2)}\n`, 'utf8');
+  fs.renameSync(tmpPath, filePath);
+}
+
+function extractFirstRowFromWranglerJson(stdout: string): Record<string, unknown> {
+  const trimmed = stdout.trim();
+  const parsed = JSON.parse(trimmed) as unknown;
+  if (Array.isArray(parsed) && parsed.length > 0) {
+    const first = parsed[0] as { results?: Array<Record<string, unknown>> };
+    if (first && Array.isArray(first.results) && first.results.length > 0) {
+      return first.results[0];
+    }
+  }
+  if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+    const obj = parsed as { results?: Array<Record<string, unknown>> };
+    if (Array.isArray(obj.results) && obj.results.length > 0) {
+      return obj.results[0];
+    }
+  }
+  throw new Error(`WRANGLER_JSON_NO_ROWS: Unexpected response: ${trimmed.slice(0, 200)}`);
+}
+
+function queryRemoteJsonRow(
+  exec: CommandExecutor,
+  dbName: string,
+  sql: string,
+  cwd: string
+): Record<string, unknown> {
+  const res = exec('npx', ['-y', 'wrangler', 'd1', 'execute', dbName, '--remote', '--json', '--command', sql], cwd);
+  if (res.status !== 0) {
+    throw new Error(`WRANGLER_QUERY_FAILED (exit ${res.status}): ${res.stderr || res.stdout}`);
+  }
+  return extractFirstRowFromWranglerJson(res.stdout);
+}
+
+export function runUploadD1Bulk(opts: UploadD1BulkOptions): UploadD1BulkResult {
+  if (!DB_NAME_RE.test(opts.dbName)) {
+    throw new Error(`INVALID_DB_NAME: '${opts.dbName}' must match ^[a-zA-Z0-9_-]{1,64}$`);
+  }
+
+  const chunksDir = path.resolve(opts.chunksDir);
+  const manifestPath = path.join(chunksDir, 'manifest.json');
+  if (!fs.existsSync(manifestPath)) {
+    throw new Error(`MANIFEST_NOT_FOUND: ${manifestPath}`);
+  }
+
+  const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8')) as BulkImportManifest;
+  if (!Array.isArray(manifest.chunks) || manifest.chunks.length === 0) {
+    throw new Error('MANIFEST_EMPTY: manifest.json contains 0 SQL chunks');
+  }
+
+  // Verify every chunk file exists, matches its SHA-256, and contains NO transaction statements
+  for (const entry of manifest.chunks) {
+    const chunkPath = path.join(chunksDir, entry.file);
+    if (!fs.existsSync(chunkPath)) {
+      throw new Error(`CHUNK_FILE_MISSING: ${chunkPath}`);
+    }
+    const content = fs.readFileSync(chunkPath, 'utf8');
+    const actualSha = crypto.createHash('sha256').update(content, 'utf8').digest('hex');
+    if (actualSha !== entry.sha256) {
+      throw new Error(`CHUNK_SHA256_MISMATCH (${entry.file}): expected ${entry.sha256}, got ${actualSha}`);
+    }
+    if (/^\s*(BEGIN|COMMIT|ROLLBACK)\b/im.test(content)) {
+      throw new Error(`CHUNK_CONTAINS_FORBIDDEN_TRANSACTION (${entry.file})`);
+    }
+  }
+
+  const checkpointPath = path.resolve(opts.checkpointPath ?? path.join(chunksDir, 'upload-checkpoint.json'));
+  const backupDir = path.resolve(opts.backupDir ?? path.join(path.dirname(chunksDir), 'backups'));
+  const cwd = path.resolve(opts.cwd ?? process.cwd());
+  const nowMs = opts.nowMs ?? Date.now();
+  const exec = opts.execCommand ?? defaultExecCommand;
+  const dryRun = Boolean(opts.dryRun);
+
+  let checkpoint: UploadCheckpoint | null = null;
+  if (fs.existsSync(checkpointPath)) {
+    const loaded = JSON.parse(fs.readFileSync(checkpointPath, 'utf8')) as UploadCheckpoint;
+    if (
+      loaded.dbName !== opts.dbName ||
+      loaded.manifestStartRevision !== manifest.startRevision ||
+      loaded.manifestEndRevision !== manifest.endRevision ||
+      loaded.manifestKeyVersion !== manifest.keyVersion
+    ) {
+      throw new Error(
+        `CHECKPOINT_MISMATCH: Existing checkpoint (${checkpointPath}) belongs to a different db/revision/key_version run.`
+      );
+    }
+    checkpoint = loaded;
+  }
+
+  const completedSet = new Set<string>(checkpoint?.completedChunks ?? []);
+  const pendingChunks = manifest.chunks.filter((c) => !completedSet.has(c.file));
+  const skippedChunks = manifest.chunks.filter((c) => completedSet.has(c.file)).map((c) => c.file);
+
+  let backupFile = checkpoint?.backupFile ?? path.join(backupDir, `${opts.dbName}-backup-${nowMs}.sql`);
+
+  if (dryRun) {
+    return {
+      dryRun: true,
+      dbName: opts.dbName,
+      backupFile,
+      appliedChunks: pendingChunks.map((c) => c.file),
+      skippedChunks,
+      totalChunks: manifest.chunks.length,
+      checkpointPath,
+      verification: null,
+    };
+  }
+
+  const emit = (
+    phase: UploadProgressEvent['phase'],
+    current: number,
+    total: number,
+    percent: number,
+    message: string
+  ) => {
+    if (opts.onProgress) {
+      opts.onProgress({ phase, current, total, percent, message });
+    }
+  };
+
+  // 1. Pre-Flight Check on remote system_meta (only before first chunk if not skipped)
+  if (!opts.skipPreflight && completedSet.size === 0) {
+    emit('preflight', 0, manifest.chunks.length, 5, `Pre-Flight Check auf '${opts.dbName}'...`);
+    const meta = queryRemoteJsonRow(
+      exec,
+      opts.dbName,
+      'SELECT catalog_revision_id, current_key_version, min_write_key_version FROM system_meta WHERE id = 1',
+      cwd
+    );
+    const remoteRev = Number(meta.catalog_revision_id ?? 0);
+    const remoteMinWriteKv = Number(meta.min_write_key_version ?? 1);
+    if (manifest.startRevision <= remoteRev) {
+      throw new Error(
+        `PREFLIGHT_REVISION_CONFLICT: startRevision (${manifest.startRevision}) must be > remote catalog_revision_id (${remoteRev})`
+      );
+    }
+    if (manifest.keyVersion < remoteMinWriteKv) {
+      throw new Error(
+        `PREFLIGHT_KEY_VERSION_STALE: keyVersion (${manifest.keyVersion}) < remote min_write_key_version (${remoteMinWriteKv})`
+      );
+    }
+  }
+
+  // 2. Mandatory Pre-Flight Remote Backup Gate before chunk 1
+  if (!checkpoint || !checkpoint.backupFile || !fs.existsSync(checkpoint.backupFile)) {
+    emit('backup', 0, manifest.chunks.length, 10, `Backup-Gate: Exportiere '${opts.dbName}' vor Upload...`);
+    fs.mkdirSync(backupDir, { recursive: true });
+    backupFile = path.join(backupDir, `${opts.dbName}-backup-${nowMs}.sql`);
+    const backupRes = exec('npx', ['-y', 'wrangler', 'd1', 'export', opts.dbName, '--remote', `--output=${backupFile}`], cwd);
+    if (backupRes.status !== 0) {
+      throw new Error(`BACKUP_GATE_FAILED (exit ${backupRes.status}): ${backupRes.stderr || backupRes.stdout}`);
+    }
+    if (!fs.existsSync(backupFile) || fs.statSync(backupFile).size === 0) {
+      throw new Error(`BACKUP_GATE_EMPTY_FILE: ${backupFile}`);
+    }
+    checkpoint = {
+      dbName: opts.dbName,
+      manifestStartRevision: manifest.startRevision,
+      manifestEndRevision: manifest.endRevision,
+      manifestKeyVersion: manifest.keyVersion,
+      backupFile,
+      backupCreatedAtMs: nowMs,
+      completedChunks: [...completedSet],
+      updatedAtMs: nowMs,
+    };
+    atomicWriteJson(checkpointPath, checkpoint);
+  }
+
+  // 3. Apply pending chunks sequentially with atomic checkpointing
+  const appliedChunks: string[] = [];
+  const totalChunks = manifest.chunks.length;
+  for (const entry of pendingChunks) {
+    const doneBefore = completedSet.size;
+    const pctStart = Math.min(90, 15 + Math.round((doneBefore / totalChunks) * 75));
+    emit(
+      'chunk',
+      doneBefore + 1,
+      totalChunks,
+      pctStart,
+      `Lade Chunk ${doneBefore + 1}/${totalChunks} (${entry.file}, ${entry.statements} Statements)...`
+    );
+    const chunkPath = path.join(chunksDir, entry.file);
+    const res = exec('npx', ['-y', 'wrangler', 'd1', 'execute', opts.dbName, '--remote', `--file=${chunkPath}`], cwd);
+    if (res.status !== 0) {
+      throw new Error(
+        `CHUNK_UPLOAD_FAILED (${entry.file}, exit ${res.status}): ${res.stderr || res.stdout}`
+      );
+    }
+    completedSet.add(entry.file);
+    appliedChunks.push(entry.file);
+    checkpoint = {
+      ...checkpoint,
+      completedChunks: [...completedSet],
+      updatedAtMs: Date.now(),
+    };
+    atomicWriteJson(checkpointPath, checkpoint);
+    const pctDone = Math.min(92, 15 + Math.round((completedSet.size / totalChunks) * 75));
+    emit('chunk', completedSet.size, totalChunks, pctDone, `Chunk ${entry.file} fertig (${completedSet.size}/${totalChunks})`);
+  }
+
+  // 4. Post-Import Row Count & Head Revision Verification
+  emit('verify', totalChunks, totalChunks, 95, `Post-Import-Verifikation auf '${opts.dbName}'...`);
+  const verifyRow = queryRemoteJsonRow(
+    exec,
+    opts.dbName,
+    'SELECT (SELECT COUNT(*) FROM media_catalog) AS catalog_count, (SELECT COUNT(*) FROM media_sources) AS sources_count, (SELECT catalog_revision_id FROM system_meta WHERE id = 1) AS catalog_revision_id',
+    cwd
+  );
+  const remoteCatalogCount = Number(verifyRow.catalog_count ?? 0);
+  const remoteSourcesCount = Number(verifyRow.sources_count ?? 0);
+  const remoteCatalogRevisionId = Number(verifyRow.catalog_revision_id ?? 0);
+
+  const verified =
+    remoteCatalogCount >= manifest.catalogRows &&
+    remoteSourcesCount >= manifest.sourcesRows &&
+    remoteCatalogRevisionId >= manifest.endRevision;
+
+  if (!verified) {
+    throw new Error(
+      `POST_IMPORT_VERIFICATION_FAILED: remote=(catalog:${remoteCatalogCount}, sources:${remoteSourcesCount}, rev:${remoteCatalogRevisionId}) vs expected>=(catalog:${manifest.catalogRows}, sources:${manifest.sourcesRows}, rev:${manifest.endRevision})`
+    );
+  }
+  emit('done', totalChunks, totalChunks, 100, `Upload abgeschlossen (${remoteCatalogCount} Katalog, ${remoteSourcesCount} Quellen, Rev ${remoteCatalogRevisionId})`);
+
+  return {
+    dryRun: false,
+    dbName: opts.dbName,
+    backupFile,
+    appliedChunks,
+    skippedChunks,
+    totalChunks: manifest.chunks.length,
+    checkpointPath,
+    verification: {
+      remoteCatalogCount,
+      remoteSourcesCount,
+      remoteCatalogRevisionId,
+      expectedMinCatalogRows: manifest.catalogRows,
+      expectedMinSourcesRows: manifest.sourcesRows,
+      expectedMinRevisionId: manifest.endRevision,
+      verified,
+    },
+  };
+}
+
+function parseUploadCliArgs(argv: string[]): UploadD1BulkOptions {
+  let dbName = '';
+  let chunksDir = '/tmp/teleport-import/chunks';
+  let backupDir: string | undefined;
+  let checkpointPath: string | undefined;
+  let dryRun = false;
+  let skipPreflight = false;
+
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    if (arg === '--db') {
+      dbName = argv[++i] ?? '';
+    } else if (arg === '--chunks-dir') {
+      chunksDir = argv[++i] ?? '';
+    } else if (arg === '--backup-dir') {
+      backupDir = argv[++i] ?? '';
+    } else if (arg === '--checkpoint') {
+      checkpointPath = argv[++i] ?? '';
+    } else if (arg === '--dry-run') {
+      dryRun = true;
+    } else if (arg === '--skip-preflight') {
+      skipPreflight = true;
+    } else if (arg === '--help' || arg === '-h') {
+      console.log(
+        [
+          'TelePort V1.4-Final — Cloudflare D1 Bulk Upload Runner (Backup Gate + Resume + Verify)',
+          '',
+          'Usage:',
+          '  npx tsx scripts/upload-d1-bulk.ts --db <DB_NAME> --chunks-dir <dir> [options]',
+          '',
+          'Options:',
+          '  --db <name>              Cloudflare D1 database name (e.g. teleport-db)',
+          '  --chunks-dir <dir>       Directory containing manifest.json & 0001.sql..',
+          '  --backup-dir <dir>       Directory for mandatory pre-flight D1 export backup',
+          '  --checkpoint <path>      Resume checkpoint JSON file path',
+          '  --dry-run                Verify chunks/SHA-256 and print plan without running wrangler',
+          '  --skip-preflight         Skip remote system_meta pre-flight check',
+        ].join('\n')
+      );
+      process.exit(0);
+    } else {
+      throw new Error(`UNKNOWN_ARGUMENT: ${arg}`);
+    }
+  }
+
+  if (!dbName) {
+    throw new Error('MISSING_ARGUMENT: --db <DB_NAME> is required');
+  }
+
+  return { dbName, chunksDir, backupDir, checkpointPath, dryRun, skipPreflight };
+}
+
+const isDirectExecution =
+  process.argv[1] !== undefined && path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
+
+if (isDirectExecution) {
+  try {
+    const opts = parseUploadCliArgs(process.argv.slice(2));
+    opts.onProgress = (ev) => {
+      process.stdout.write(`PROGRESS_JSON:${JSON.stringify(ev)}\n`);
+    };
+    const result = runUploadD1Bulk(opts);
+    console.log(JSON.stringify({ ok: true, ...result }, null, 2));
+  } catch (err) {
+    console.error(`[upload-d1-bulk] ERROR: ${err instanceof Error ? err.message : String(err)}`);
+    process.exit(1);
+  }
+}

@@ -105,6 +105,50 @@ class TdLibSinglePassUploader(
         }
 
         /**
+         * Hard size + constant-time SHA-256 verification before Swarm community re-seeding
+         * so poisoned or truncated local cache chunks can never enter backup channels.
+         */
+        fun verifyCachedChunkBeforeReseed(
+            file: File,
+            expectedSizeBytes: Long,
+            expectedSha256Hex: String
+        ): Boolean {
+            if (expectedSizeBytes <= 0L || !file.isFile || file.length() != expectedSizeBytes) {
+                return false
+            }
+            val cleanHex = expectedSha256Hex.trim().lowercase(Locale.US)
+            if (!Regex("^[0-9a-f]{64}$").matches(cleanHex)) {
+                return false
+            }
+            val digest = MessageDigest.getInstance("SHA-256")
+            val buffer = ByteArray(65536)
+            FileInputStream(file).use { fis ->
+                while (true) {
+                    val read = fis.read(buffer)
+                    if (read <= 0) break
+                    digest.update(buffer, 0, read)
+                }
+            }
+            val actualBytes = digest.digest()
+            val expectedBytes = ByteArray(32) { i ->
+                cleanHex.substring(i * 2, i * 2 + 2).toInt(16).toByte()
+            }
+            return MessageDigest.isEqual(actualBytes, expectedBytes)
+        }
+
+        /**
+         * Generates fresh `(stream_key_32, stream_iv_16)` with `[8B random || 8B 0x00]`
+         * for independent secondary-zone encryption (100% distinct Telegram file hash).
+         */
+        fun generateFreshZoneStreamEncryption(): Pair<ByteArray, ByteArray> {
+            val streamKey = TeleportCrypto.randomBytes(32)
+            val streamIv = ByteArray(16)
+            val nonce8 = TeleportCrypto.randomBytes(8)
+            System.arraycopy(nonce8, 0, streamIv, 0, 8)
+            return streamKey to streamIv
+        }
+
+        /**
          * Verifies that a persisted resume checkpoint matches the exact source `(sourceSize, first64KbSha256)`.
          * Prevents AES-256-CTR `(stream_key, stream_iv)` nonce reuse if a file was replaced or modified in place.
          */

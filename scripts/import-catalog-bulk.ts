@@ -1,0 +1,1359 @@
+#!/usr/bin/env node
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import readline from 'node:readline';
+import { fileURLToPath } from 'node:url';
+import {
+  BUCKET_SIZE_CATALOG,
+  assertRawKeyBytes32,
+  assertValidContractId,
+  base64UrlToBytes,
+  encryptGcmV2Envelope,
+  hexToBytes,
+} from '../src/crypto/teleport-crypto-v2';
+import { buildCatalogAadV2, buildSourcesAadV2 } from '../src/crypto/teleport-crypto';
+
+/**
+ * TelePort V1.4-Final — Local Zero-Knowledge 0x02 Encryption & D1 Bulk SQL Exporter.
+ *
+ * Security & Contract Invariants (docs/CONTRACT.md §0, §1.2, §4.1–4.3):
+ * - Zero-Knowledge: Plaintext metadata & `app_key` never leave the local machine.
+ * - No custom crypto: Exclusively delegates to `src/crypto/teleport-crypto-v2.ts`
+ *   and `src/crypto/teleport-crypto.ts` (0x02 GCM envelope, 1024-B bucket, canonical v2 AAD).
+ * - Key hygiene: `app_key` is accepted ONLY via `TELEPORT_APP_KEY` env, `--app-key-file`,
+ *   or `--app-key-stdin` (NEVER as a CLI argument) and zeroized in `finally`.
+ * - Streaming input: NDJSON, JSON-Array, CSV, and SQLite (`node:sqlite` cursor) without
+ *   loading multi-100-MB inputs into RAM.
+ * - D1 compatibility: No `BEGIN TRANSACTION`/`COMMIT` (forbidden by `wrangler d1 execute --remote`),
+ *   <= 500 statements and <= 10 MB per chunk, idempotent `ON CONFLICT DO UPDATE`, monotonic
+ *   `revision_id`, and final `system_meta.catalog_revision_id` update in the last chunk.
+ */
+
+export type InputFormat = 'auto' | 'ndjson' | 'json-array' | 'csv' | 'sqlite';
+
+export interface BulkImportOptions {
+  inputPath: string;
+  format: InputFormat;
+  outDir: string;
+  keyVersion: number;
+  startRevision: number;
+  dryRun: boolean;
+  mapInvalidIds: boolean;
+  idMapOutPath?: string;
+  maxRowsPerChunk: number;
+  maxChunkBytes: number;
+  sqliteTable?: string;
+  nowMs?: number;
+  /** Programmatic injection for tests/callers (buffer is zeroized in finally). */
+  appKeyBytes?: Uint8Array;
+  appKeyFile?: string;
+  appKeyStdin?: boolean;
+  /** Optional local state file (outside repo) for delta-only updates (skips unchanged rows). */
+  stateFilePath?: string;
+  /** Optional deferred output path for updated delta state (promoted only after remote upload succeeds). */
+  pendingStateOutPath?: string;
+  /** Optional repo root guard to prevent accidental writes into git tree. */
+  repoRoot?: string;
+  allowRepoOut?: boolean;
+}
+
+export interface ChunkManifestEntry {
+  file: string;
+  sha256: string;
+  bytes: number;
+  statements: number;
+  catalogRows: number;
+  sourcesRows: number;
+  includesSystemMetaUpdate: boolean;
+}
+
+export interface BulkImportManifest {
+  schemaVersion: 2;
+  envelopeVersion: '0x02';
+  bucketSize: number;
+  keyVersion: number;
+  startRevision: number;
+  endRevision: number;
+  totalInputRecords: number;
+  catalogRows: number;
+  sourcesRows: number;
+  skippedUnchangedRows: number;
+  mappedIdsCount: number;
+  chunkCount: number;
+  createdAtMs: number;
+  chunks: ChunkManifestEntry[];
+}
+
+export interface BulkImportResult {
+  dryRun: boolean;
+  outDir: string;
+  manifestPath: string | null;
+  idMapOutPath: string | null;
+  manifest: BulkImportManifest;
+}
+
+interface NormalizedCatalogRow {
+  mediaId: string;
+  tmdbId: number;
+  mediaType: 'movie' | 'tv';
+  isDeleted: 0 | 1;
+  deletedAt: number;
+  updatedAt: number;
+  meta: Record<string, unknown>;
+}
+
+interface NormalizedSourcesRow {
+  mediaId: string;
+  tmdbId: number;
+  season: number;
+  episode: number;
+  isDeleted: 0 | 1;
+  deletedAt: number;
+  updatedAt: number;
+  sourcesPayload: Record<string, unknown>;
+}
+
+interface NormalizedBatchItem {
+  catalog?: NormalizedCatalogRow;
+  sources: NormalizedSourcesRow[];
+}
+
+const CONTRACT_ID_RE = /^[a-zA-Z0-9_-]{1,64}$/;
+const B64U_STRICT_RE = /^[A-Za-z0-9_-]+$/;
+const LEGACY_SERIES_ID_RE = /^s_([0-9]+)$/;
+const DEFAULT_OUT_DIR = '/tmp/teleport-import/chunks';
+const DEFAULT_ID_MAP_OUT = '/tmp/teleport-import/id-mapping.ndjson';
+const HARD_MAX_ROWS_PER_CHUNK = 500;
+const HARD_MAX_CHUNK_BYTES = 10_000_000; // 10 MB hard ceiling for D1 remote file upload
+const DEFAULT_MAX_CHUNK_BYTES = 9_500_000;
+
+// ============================================================================
+// 1. Key Parsing & Zeroization (§4.1)
+// ============================================================================
+
+export function parseAppKeyMaterial(rawText: string): Uint8Array {
+  const trimmed = rawText.trim();
+  if (!trimmed) {
+    throw new Error('APP_KEY_EMPTY: Provide 32-byte app_key as 43-char Base64URL or 64-char hex');
+  }
+  let bytes: Uint8Array;
+  if (/^[0-9a-fA-F]{64}$/.test(trimmed)) {
+    bytes = hexToBytes(trimmed);
+  } else if (/^[A-Za-z0-9_-]{43}$/.test(trimmed)) {
+    bytes = base64UrlToBytes(trimmed);
+  } else {
+    throw new Error(
+      'APP_KEY_INVALID_FORMAT: Expected 32 raw bytes as 43-char unpadded Base64URL or 64-char hex'
+    );
+  }
+  assertRawKeyBytes32(bytes, 'app_key');
+  return bytes;
+}
+
+async function readSingleLineFromStdin(): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const chunks: Buffer[] = [];
+    process.stdin.on('data', (chunk: Buffer | string) => {
+      chunks.push(typeof chunk === 'string' ? Buffer.from(chunk, 'utf8') : chunk);
+    });
+    process.stdin.on('end', () => {
+      const full = Buffer.concat(chunks);
+      const line = full.toString('utf8').split(/\r?\n/)[0] ?? '';
+      full.fill(0);
+      resolve(line);
+    });
+    process.stdin.on('error', reject);
+  });
+}
+
+async function resolveAppKeyBytes(opts: BulkImportOptions): Promise<Uint8Array> {
+  if (opts.appKeyBytes) {
+    const copy = new Uint8Array(opts.appKeyBytes);
+    assertRawKeyBytes32(copy, 'app_key');
+    return copy;
+  }
+  if (opts.appKeyFile) {
+    const resolved = path.resolve(opts.appKeyFile);
+    const stat = fs.statSync(resolved);
+    if (!stat.isFile()) {
+      throw new Error(`APP_KEY_FILE_NOT_A_FILE: ${resolved}`);
+    }
+    const raw = fs.readFileSync(resolved, 'utf8');
+    return parseAppKeyMaterial(raw);
+  }
+  if (opts.appKeyStdin) {
+    const raw = await readSingleLineFromStdin();
+    return parseAppKeyMaterial(raw);
+  }
+  const envVal = process.env.TELEPORT_APP_KEY;
+  if (envVal && envVal.trim().length > 0) {
+    return parseAppKeyMaterial(envVal);
+  }
+  throw new Error(
+    'APP_KEY_MISSING: Provide app_key via TELEPORT_APP_KEY env var, --app-key-file <path>, or --app-key-stdin (CLI --app-key is forbidden).'
+  );
+}
+
+// ============================================================================
+// 2. Strict SQLite Escaping & Safety (§4.4)
+// ============================================================================
+
+export function sqlQuoteString(value: string): string {
+  if (value.includes('\0')) {
+    throw new Error('SQL_NUL_BYTE_FORBIDDEN');
+  }
+  return `'${value.replace(/'/g, "''")}'`;
+}
+
+export function sqlSafeInt(value: number, label: string): string {
+  if (!Number.isSafeInteger(value)) {
+    throw new Error(`SQL_UNSAFE_INT:${label}:${String(value)}`);
+  }
+  return String(value);
+}
+
+export function sqlSafeB64u(value: string, label: string): string {
+  if (!value || !B64U_STRICT_RE.test(value)) {
+    throw new Error(`SQL_INVALID_B64U:${label}`);
+  }
+  return sqlQuoteString(value);
+}
+
+function buildCatalogUpsertSql(row: NormalizedCatalogRow, revisionId: number, keyVersion: number, encryptedMetaB64u: string): string {
+  assertValidContractId(row.mediaId, 'media_id');
+  if (row.mediaType !== 'movie' && row.mediaType !== 'tv') {
+    throw new Error(`INVALID_MEDIA_TYPE:${String(row.mediaType)}`);
+  }
+  return (
+    `INSERT INTO media_catalog (media_id, tmdb_id, media_type, revision_id, key_version, is_deleted, deleted_at, encrypted_meta_b64u, updated_at) ` +
+    `VALUES (${sqlQuoteString(row.mediaId)}, ${sqlSafeInt(row.tmdbId, 'tmdb_id')}, ${sqlQuoteString(row.mediaType)}, ` +
+    `${sqlSafeInt(revisionId, 'revision_id')}, ${sqlSafeInt(keyVersion, 'key_version')}, ` +
+    `${sqlSafeInt(row.isDeleted, 'is_deleted')}, ${sqlSafeInt(row.deletedAt, 'deleted_at')}, ` +
+    `${sqlSafeB64u(encryptedMetaB64u, 'encrypted_meta_b64u')}, ${sqlSafeInt(row.updatedAt, 'updated_at')}) ` +
+    `ON CONFLICT(media_id) DO UPDATE SET ` +
+    `tmdb_id = excluded.tmdb_id, media_type = excluded.media_type, revision_id = excluded.revision_id, ` +
+    `key_version = excluded.key_version, is_deleted = excluded.is_deleted, deleted_at = excluded.deleted_at, ` +
+    `encrypted_meta_b64u = excluded.encrypted_meta_b64u, updated_at = excluded.updated_at;`
+  );
+}
+
+function buildSourcesUpsertSql(row: NormalizedSourcesRow, revisionId: number, keyVersion: number, encryptedSourcesB64u: string): string {
+  assertValidContractId(row.mediaId, 'media_id');
+  return (
+    `INSERT INTO media_sources (media_id, tmdb_id, season, episode, revision_id, key_version, is_deleted, deleted_at, encrypted_sources_b64u, updated_at) ` +
+    `VALUES (${sqlQuoteString(row.mediaId)}, ${sqlSafeInt(row.tmdbId, 'tmdb_id')}, ` +
+    `${sqlSafeInt(row.season, 'season')}, ${sqlSafeInt(row.episode, 'episode')}, ` +
+    `${sqlSafeInt(revisionId, 'revision_id')}, ${sqlSafeInt(keyVersion, 'key_version')}, ` +
+    `${sqlSafeInt(row.isDeleted, 'is_deleted')}, ${sqlSafeInt(row.deletedAt, 'deleted_at')}, ` +
+    `${sqlSafeB64u(encryptedSourcesB64u, 'encrypted_sources_b64u')}, ${sqlSafeInt(row.updatedAt, 'updated_at')}) ` +
+    `ON CONFLICT(media_id, season, episode) DO UPDATE SET ` +
+    `tmdb_id = excluded.tmdb_id, revision_id = excluded.revision_id, key_version = excluded.key_version, ` +
+    `is_deleted = excluded.is_deleted, deleted_at = excluded.deleted_at, ` +
+    `encrypted_sources_b64u = excluded.encrypted_sources_b64u, updated_at = excluded.updated_at;`
+  );
+}
+
+function buildSystemMetaUpdateSql(headRevisionId: number, updatedAtMs: number): string {
+  return (
+    `UPDATE system_meta SET catalog_revision_id = MAX(catalog_revision_id, ${sqlSafeInt(headRevisionId, 'catalog_revision_id')}), ` +
+    `updated_at = ${sqlSafeInt(updatedAtMs, 'updated_at')} WHERE id = 1;`
+  );
+}
+
+// ============================================================================
+// 3. ID Validation & Deterministic Collision-Checked Sanitizing (§4.2)
+// ============================================================================
+
+class MediaIdSanitizer {
+  private readonly forward = new Map<string, string>();
+  private readonly reverse = new Map<string, string>();
+  private readonly mappedEntries: Array<{ original: string; mapped: string; reason: string }> = [];
+
+  constructor(private readonly mapInvalidIds: boolean) {}
+
+  resolve(rawMediaId: string, mediaType: 'movie' | 'tv'): string {
+    const trimmed = String(rawMediaId ?? '').trim();
+    if (!trimmed) {
+      throw new Error('INVALID_MEDIA_ID: empty media_id');
+    }
+
+    const legacySeriesMatch = LEGACY_SERIES_ID_RE.exec(trimmed);
+    const isValidSyntax = CONTRACT_ID_RE.test(trimmed);
+
+    if (isValidSyntax && !legacySeriesMatch) {
+      this.registerNoCollision(trimmed, trimmed);
+      return trimmed;
+    }
+
+    if (!this.mapInvalidIds) {
+      if (legacySeriesMatch) {
+        throw new Error(
+          `LEGACY_SERIES_ID_FORBIDDEN: '${trimmed}' violates CONTRACT.md §0.2 (use canonical 'tv_${legacySeriesMatch[1]}' or pass --map-invalid-ids)`
+        );
+      }
+      throw new Error(
+        `INVALID_MEDIA_ID: '${trimmed}' does not match ^[a-zA-Z0-9_-]{1,64}$ (pass --map-invalid-ids to deterministically map)`
+      );
+    }
+
+    const existing = this.forward.get(trimmed);
+    if (existing) {
+      return existing;
+    }
+
+    let mapped: string;
+    let reason: string;
+    if (legacySeriesMatch) {
+      mapped = `tv_${legacySeriesMatch[1]}`;
+      reason = 'legacy_s_prefix_to_tv';
+    } else {
+      const prefix = mediaType === 'tv' ? 'tv' : 'm';
+      const digest = crypto.createHash('sha256').update(`tp-id-map:v1:${trimmed}`).digest('hex').slice(0, 16);
+      mapped = `${prefix}_map_${digest}`;
+      reason = 'invalid_chars_or_length_sha256';
+    }
+
+    assertValidContractId(mapped, 'mapped_media_id');
+    this.registerNoCollision(trimmed, mapped);
+    this.mappedEntries.push({ original: trimmed, mapped, reason });
+    return mapped;
+  }
+
+  private registerNoCollision(original: string, canonical: string): void {
+    const prevOwner = this.reverse.get(canonical);
+    if (prevOwner !== undefined && prevOwner !== original) {
+      throw new Error(
+        `ID_MAPPING_COLLISION: '${original}' and '${prevOwner}' both map to '${canonical}'`
+      );
+    }
+    this.forward.set(original, canonical);
+    this.reverse.set(canonical, original);
+  }
+
+  getMappedCount(): number {
+    return this.mappedEntries.length;
+  }
+
+  writeMappingFile(filePath: string): void {
+    fs.mkdirSync(path.dirname(filePath), { recursive: true });
+    const lines = this.mappedEntries.map((entry) => JSON.stringify(entry)).join('\n');
+    fs.writeFileSync(filePath, lines.length > 0 ? `${lines}\n` : '', 'utf8');
+  }
+}
+
+function validateSourceNestedIds(sourcesPayload: Record<string, unknown>, contextLabel: string): void {
+  const arr = sourcesPayload.sources;
+  if (!Array.isArray(arr)) return;
+  for (let i = 0; i < arr.length; i++) {
+    const src = arr[i];
+    if (!src || typeof src !== 'object') continue;
+    const rec = src as Record<string, unknown>;
+    if (rec.source_id !== undefined && rec.source_id !== null && String(rec.source_id).trim() !== '') {
+      assertValidContractId(String(rec.source_id).trim(), `${contextLabel}.sources[${i}].source_id`);
+    }
+    if (Array.isArray(rec.extents)) {
+      for (let j = 0; j < rec.extents.length; j++) {
+        const ext = rec.extents[j] as Record<string, unknown> | null;
+        if (ext && ext.slab_id !== undefined && ext.slab_id !== null && String(ext.slab_id).trim() !== '') {
+          assertValidContractId(String(ext.slab_id).trim(), `${contextLabel}.sources[${i}].extents[${j}].slab_id`);
+        }
+      }
+    }
+  }
+}
+
+// ============================================================================
+// 4. Record Normalization (Flexible Input -> Strict D1 Contract Rows)
+// ============================================================================
+
+function parseNonNegSafeInt(raw: unknown, fallback: number, label: string): number {
+  if (raw === undefined || raw === null || raw === '') return fallback;
+  const n = typeof raw === 'number' ? raw : Number(String(raw).trim());
+  if (!Number.isSafeInteger(n) || n < 0) {
+    throw new Error(`INVALID_INT:${label}:${String(raw)}`);
+  }
+  return n;
+}
+
+function normalizeMediaType(raw: unknown, mediaIdHint?: string): 'movie' | 'tv' {
+  const s = String(raw ?? '').trim().toLowerCase();
+  if (s === 'movie' || s === 'm' || s === 'film') return 'movie';
+  if (s === 'tv' || s === 'series' || s === 's' || s === 'show') return 'tv';
+  if (mediaIdHint) {
+    if (mediaIdHint.startsWith('tv_') || mediaIdHint.startsWith('s_')) return 'tv';
+    if (mediaIdHint.startsWith('m_')) return 'movie';
+  }
+  throw new Error(`INVALID_MEDIA_TYPE: '${String(raw ?? '')}' (expected 'movie' or 'tv')`);
+}
+
+function parseJsonObjectMaybe(raw: unknown, label: string): Record<string, unknown> | null {
+  if (raw === undefined || raw === null || raw === '') return null;
+  if (typeof raw === 'object' && !Array.isArray(raw)) {
+    return raw as Record<string, unknown>;
+  }
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    if (!trimmed) return null;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(trimmed);
+    } catch (err) {
+      throw new Error(`INVALID_JSON:${label}:${err instanceof Error ? err.message : String(err)}`);
+    }
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw new Error(`INVALID_JSON_OBJECT:${label}: expected JSON object`);
+    }
+    return parsed as Record<string, unknown>;
+  }
+  throw new Error(`INVALID_OBJECT:${label}`);
+}
+
+function normalizeRecord(
+  raw: Record<string, unknown>,
+  sanitizer: MediaIdSanitizer,
+  nowMs: number,
+  recordIndex: number
+): NormalizedBatchItem {
+  const kind = String(raw.kind ?? raw.record_type ?? '').trim().toLowerCase();
+  const tmdbId = parseNonNegSafeInt(raw.tmdb_id ?? raw.tmdbId, -1, `record[${recordIndex}].tmdb_id`);
+  if (tmdbId < 0) {
+    throw new Error(`MISSING_REQUIRED_FIELD: record[${recordIndex}].tmdb_id`);
+  }
+
+  const rawMediaIdInput = String(raw.media_id ?? raw.mediaId ?? '').trim();
+  const mediaType = normalizeMediaType(raw.media_type ?? raw.mediaType ?? raw.type, rawMediaIdInput);
+  const effectiveRawMediaId = rawMediaIdInput || (mediaType === 'tv' ? `tv_${tmdbId}` : `m_${tmdbId}`);
+  const mediaId = sanitizer.resolve(effectiveRawMediaId, mediaType);
+
+  const isDeletedNum = parseNonNegSafeInt(raw.is_deleted ?? raw.isDeleted, 0, `record[${recordIndex}].is_deleted`);
+  const isDeleted: 0 | 1 = isDeletedNum === 1 ? 1 : 0;
+  const deletedAt = isDeleted === 1 ? parseNonNegSafeInt(raw.deleted_at ?? raw.deletedAt, nowMs, `record[${recordIndex}].deleted_at`) : 0;
+  const updatedAt = parseNonNegSafeInt(raw.updated_at ?? raw.updatedAt, nowMs, `record[${recordIndex}].updated_at`);
+
+  const sourcesOut: NormalizedSourcesRow[] = [];
+
+  // Source-only record
+  if (kind === 'source' || kind === 'sources' || kind === 'media_sources') {
+    const season = parseNonNegSafeInt(raw.season, 0, `record[${recordIndex}].season`);
+    const episode = parseNonNegSafeInt(raw.episode, 0, `record[${recordIndex}].episode`);
+    const payload =
+      parseJsonObjectMaybe(raw.sources_payload ?? raw.sources_json ?? raw.payload ?? raw.sources, `record[${recordIndex}].sources`) ??
+      (Array.isArray(raw.sources)
+        ? { schema_version: 2, tmdb_id: tmdbId, season, episode, sources: raw.sources }
+        : null);
+    if (!payload) {
+      throw new Error(`MISSING_REQUIRED_FIELD: record[${recordIndex}].sources`);
+    }
+    validateSourceNestedIds(payload, `record[${recordIndex}]`);
+    sourcesOut.push({
+      mediaId,
+      tmdbId,
+      season,
+      episode,
+      isDeleted,
+      deletedAt,
+      updatedAt,
+      sourcesPayload: payload,
+    });
+    return { sources: sourcesOut };
+  }
+
+  // Catalog record (optionally carrying embedded sources/episodes)
+  let metaObj = parseJsonObjectMaybe(raw.meta ?? raw.meta_json ?? raw.details_json, `record[${recordIndex}].meta`);
+  if (!metaObj) {
+    // Support flat records (e.g., CSV rows with title, year, overview, genres, poster_path, etc.)
+    const title = String(raw.title ?? '').trim();
+    if (!title && isDeleted === 0) {
+      throw new Error(`MISSING_REQUIRED_FIELD: record[${recordIndex}].meta or title`);
+    }
+    const flatMeta: Record<string, unknown> = {
+      media_id: mediaId,
+      tmdb_id: tmdbId,
+      media_type: mediaType,
+      title,
+    };
+    const optionalFlatKeys = [
+      'original_title',
+      'year',
+      'release_year',
+      'release_date',
+      'overview',
+      'poster_path',
+      'backdrop_path',
+      'genres',
+      'vote_average',
+      'fsk',
+      'runtime',
+      'languages',
+    ];
+    for (const key of optionalFlatKeys) {
+      if (raw[key] !== undefined && raw[key] !== null && raw[key] !== '') {
+        flatMeta[key] = raw[key];
+      }
+    }
+    metaObj = flatMeta;
+  }
+
+  const catalog: NormalizedCatalogRow = {
+    mediaId,
+    tmdbId,
+    mediaType,
+    isDeleted,
+    deletedAt,
+    updatedAt,
+    meta: metaObj,
+  };
+
+  // Optional embedded sources_json / sources / episodes_sources on the same record
+  const rawSourcesField = raw.sources_payload ?? raw.sources_json ?? raw.sources;
+  if (rawSourcesField !== undefined && rawSourcesField !== null && rawSourcesField !== '') {
+    if (Array.isArray(rawSourcesField)) {
+      const season = parseNonNegSafeInt(raw.season, 0, `record[${recordIndex}].season`);
+      const episode = parseNonNegSafeInt(raw.episode, 0, `record[${recordIndex}].episode`);
+      const payload: Record<string, unknown> = {
+        schema_version: 2,
+        tmdb_id: tmdbId,
+        season,
+        episode,
+        sources: rawSourcesField,
+      };
+      validateSourceNestedIds(payload, `record[${recordIndex}]`);
+      sourcesOut.push({
+        mediaId,
+        tmdbId,
+        season,
+        episode,
+        isDeleted,
+        deletedAt,
+        updatedAt,
+        sourcesPayload: payload,
+      });
+    } else {
+      const parsedPayload = parseJsonObjectMaybe(rawSourcesField, `record[${recordIndex}].sources`);
+      if (parsedPayload) {
+        const season = parseNonNegSafeInt(parsedPayload.season ?? raw.season, 0, `record[${recordIndex}].season`);
+        const episode = parseNonNegSafeInt(parsedPayload.episode ?? raw.episode, 0, `record[${recordIndex}].episode`);
+        validateSourceNestedIds(parsedPayload, `record[${recordIndex}]`);
+        sourcesOut.push({
+          mediaId,
+          tmdbId,
+          season,
+          episode,
+          isDeleted,
+          deletedAt,
+          updatedAt,
+          sourcesPayload: parsedPayload,
+        });
+      }
+    }
+  }
+
+  return { catalog, sources: sourcesOut };
+}
+
+// ============================================================================
+// 5. Streaming Input Adapters (NDJSON, JSON-Array, CSV, SQLite) (§4.2)
+// ============================================================================
+
+export function detectInputFormat(inputPath: string, explicit: InputFormat): Exclude<InputFormat, 'auto'> {
+  if (explicit !== 'auto') return explicit;
+  const ext = path.extname(inputPath).toLowerCase();
+  if (ext === '.ndjson' || ext === '.jsonl') return 'ndjson';
+  if (ext === '.json') return 'json-array';
+  if (ext === '.csv') return 'csv';
+  if (ext === '.db' || ext === '.sqlite' || ext === '.sqlite3') return 'sqlite';
+  throw new Error(`UNKNOWN_INPUT_FORMAT: Cannot auto-detect format for '${inputPath}'; pass --format ndjson|json-array|csv|sqlite`);
+}
+
+async function* streamNdjsonRecords(filePath: string): AsyncGenerator<Record<string, unknown>> {
+  const stream = fs.createReadStream(filePath, { encoding: 'utf8', highWaterMark: 64 * 1024 });
+  const rl = readline.createInterface({ input: stream, crlfDelay: Infinity });
+  let lineNo = 0;
+  try {
+    for await (const line of rl) {
+      lineNo++;
+      const trimmed = line.trim();
+      if (!trimmed) continue;
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(trimmed);
+      } catch (err) {
+        throw new Error(`NDJSON_PARSE_ERROR at line ${lineNo}: ${err instanceof Error ? err.message : String(err)}`);
+      }
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        throw new Error(`NDJSON_NOT_OBJECT at line ${lineNo}`);
+      }
+      yield parsed as Record<string, unknown>;
+    }
+  } finally {
+    rl.close();
+    stream.destroy();
+  }
+}
+
+/**
+ * True streaming top-level JSON array parser (`[ {...}, {...} ]`) over `fs.createReadStream`.
+ * Never loads the full file into memory.
+ */
+async function* streamJsonArrayRecords(filePath: string): AsyncGenerator<Record<string, unknown>> {
+  const stream = fs.createReadStream(filePath, { encoding: 'utf8', highWaterMark: 64 * 1024 });
+  let startedArray = false;
+  let finishedArray = false;
+  let inString = false;
+  let escaped = false;
+  let depth = 0;
+  let currentElem = '';
+  let elemIndex = 0;
+
+  try {
+    for await (const rawChunk of stream) {
+      const chunk = typeof rawChunk === 'string' ? rawChunk : rawChunk.toString('utf8');
+      for (let i = 0; i < chunk.length; i++) {
+        const ch = chunk[i];
+
+        if (!startedArray) {
+          if (ch === '\uFEFF' || ch === ' ' || ch === '\t' || ch === '\r' || ch === '\n') continue;
+          if (ch !== '[') {
+            throw new Error(`JSON_ARRAY_EXPECTED_OPEN_BRACKET: got '${ch}'`);
+          }
+          startedArray = true;
+          continue;
+        }
+
+        if (finishedArray) {
+          if (ch === ' ' || ch === '\t' || ch === '\r' || ch === '\n') continue;
+          throw new Error(`JSON_ARRAY_TRAILING_CONTENT: unexpected '${ch}' after ']'`);
+        }
+
+        if (depth === 0) {
+          if (ch === ' ' || ch === '\t' || ch === '\r' || ch === '\n' || ch === ',') continue;
+          if (ch === ']') {
+            finishedArray = true;
+            continue;
+          }
+          if (ch !== '{') {
+            throw new Error(`JSON_ARRAY_ELEMENT_NOT_OBJECT at index ${elemIndex}: got '${ch}'`);
+          }
+          depth = 1;
+          currentElem = '{';
+          inString = false;
+          escaped = false;
+          continue;
+        }
+
+        currentElem += ch;
+        if (inString) {
+          if (escaped) {
+            escaped = false;
+          } else if (ch === '\\') {
+            escaped = true;
+          } else if (ch === '"') {
+            inString = false;
+          }
+        } else {
+          if (ch === '"') {
+            inString = true;
+          } else if (ch === '{') {
+            depth++;
+          } else if (ch === '}') {
+            depth--;
+            if (depth === 0) {
+              let parsed: unknown;
+              try {
+                parsed = JSON.parse(currentElem);
+              } catch (err) {
+                throw new Error(
+                  `JSON_ARRAY_PARSE_ERROR at index ${elemIndex}: ${err instanceof Error ? err.message : String(err)}`
+                );
+              }
+              currentElem = '';
+              elemIndex++;
+              if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+                throw new Error(`JSON_ARRAY_ELEMENT_NOT_OBJECT at index ${elemIndex - 1}`);
+              }
+              yield parsed as Record<string, unknown>;
+            }
+          }
+        }
+      }
+    }
+    if (!startedArray || !finishedArray || depth !== 0) {
+      throw new Error('JSON_ARRAY_UNEXPECTED_EOF');
+    }
+  } finally {
+    stream.destroy();
+  }
+}
+
+/**
+ * RFC-4180 streaming CSV parser over `fs.createReadStream` (supports quoted fields,
+ * escaped `""`, and embedded newlines without reading the whole file into memory).
+ */
+async function* streamCsvRecords(filePath: string): AsyncGenerator<Record<string, unknown>> {
+  const stream = fs.createReadStream(filePath, { encoding: 'utf8', highWaterMark: 64 * 1024 });
+  let headers: string[] | null = null;
+  let row: string[] = [];
+  let field = '';
+  let inQuotes = false;
+  let pendingQuote = false;
+  let isFirstChar = true;
+
+  const flushRow = (): Record<string, unknown> | null => {
+    row.push(field);
+    field = '';
+    const nonEmpty = row.some((cell) => cell.trim() !== '');
+    if (!nonEmpty) {
+      row = [];
+      return null;
+    }
+    if (!headers) {
+      headers = row.map((h) => h.trim());
+      row = [];
+      return null;
+    }
+    const obj: Record<string, unknown> = {};
+    for (let c = 0; c < headers.length; c++) {
+      const key = headers[c];
+      if (!key) continue;
+      obj[key] = c < row.length ? row[c] : '';
+    }
+    row = [];
+    return obj;
+  };
+
+  try {
+    for await (const rawChunk of stream) {
+      const chunk = typeof rawChunk === 'string' ? rawChunk : rawChunk.toString('utf8');
+      for (let i = 0; i < chunk.length; i++) {
+        let ch = chunk[i];
+        if (isFirstChar) {
+          isFirstChar = false;
+          if (ch === '\uFEFF') continue;
+        }
+
+        if (pendingQuote) {
+          pendingQuote = false;
+          if (ch === '"') {
+            field += '"';
+            continue;
+          }
+          inQuotes = false;
+          // fall through to process `ch` outside quotes
+        }
+
+        if (inQuotes) {
+          if (ch === '"') {
+            pendingQuote = true;
+          } else {
+            field += ch;
+          }
+          continue;
+        }
+
+        if (ch === '"' && field.length === 0) {
+          inQuotes = true;
+        } else if (ch === ',') {
+          row.push(field);
+          field = '';
+        } else if (ch === '\r') {
+          // ignore CR; LF handles row break
+        } else if (ch === '\n') {
+          const rec = flushRow();
+          if (rec) yield rec;
+        } else {
+          field += ch;
+        }
+      }
+    }
+
+    if (pendingQuote) {
+      inQuotes = false;
+    }
+    if (inQuotes) {
+      throw new Error('CSV_UNTERMINATED_QUOTE');
+    }
+    if (field.length > 0 || row.length > 0) {
+      const rec = flushRow();
+      if (rec) yield rec;
+    }
+  } finally {
+    stream.destroy();
+  }
+}
+
+/**
+ * Cursor-based SQLite streaming adapter via Node built-in `node:sqlite`.
+ * Supports:
+ * - Explicit `--sqlite-table <table>`
+ * - Standard plaintext tables `media_catalog` + `media_sources`
+ * - Legacy D1 dump tables `movies` + `series`
+ */
+async function* streamSqliteRecords(filePath: string, explicitTable?: string): AsyncGenerator<Record<string, unknown>> {
+  const { DatabaseSync } = await import('node:sqlite');
+  const db = new DatabaseSync(filePath, { open: true, readOnly: true });
+  try {
+    const tables = (
+      db.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all() as Array<{ name: string }>
+    ).map((r) => String(r.name));
+    const tableSet = new Set(tables);
+
+    if (explicitTable) {
+      if (!/^[a-zA-Z0-9_]+$/.test(explicitTable) || !tableSet.has(explicitTable)) {
+        throw new Error(`SQLITE_TABLE_NOT_FOUND: '${explicitTable}'`);
+      }
+      const stmt = db.prepare(`SELECT * FROM "${explicitTable}"`);
+      for (const row of stmt.iterate() as Iterable<Record<string, unknown>>) {
+        yield { ...row };
+      }
+      return;
+    }
+
+    let yieldedAnyTable = false;
+    if (tableSet.has('media_catalog')) {
+      yieldedAnyTable = true;
+      for (const row of db.prepare('SELECT * FROM media_catalog').iterate() as Iterable<Record<string, unknown>>) {
+        yield { kind: 'catalog', ...row };
+      }
+    }
+    if (tableSet.has('media_sources')) {
+      yieldedAnyTable = true;
+      for (const row of db.prepare('SELECT * FROM media_sources').iterate() as Iterable<Record<string, unknown>>) {
+        yield { kind: 'sources', ...row };
+      }
+    }
+    if (tableSet.has('movies')) {
+      yieldedAnyTable = true;
+      for (const row of db.prepare('SELECT * FROM movies').iterate() as Iterable<Record<string, unknown>>) {
+        yield {
+          kind: 'catalog',
+          media_id: `m_${row.tmdb_id}`,
+          tmdb_id: row.tmdb_id,
+          media_type: 'movie',
+          meta_json: row.details_json ?? undefined,
+          title: row.title,
+          release_year: row.release_year,
+          overview: row.overview,
+          updated_at: row.updated_at,
+        };
+      }
+    }
+    if (tableSet.has('series')) {
+      yieldedAnyTable = true;
+      for (const row of db.prepare('SELECT * FROM series').iterate() as Iterable<Record<string, unknown>>) {
+        yield {
+          kind: 'catalog',
+          media_id: `tv_${row.tmdb_id}`,
+          tmdb_id: row.tmdb_id,
+          media_type: 'tv',
+          meta_json: row.details_json ?? undefined,
+          title: row.title,
+          release_year: row.release_year,
+          overview: row.overview,
+          updated_at: row.updated_at,
+        };
+      }
+    }
+
+    if (!yieldedAnyTable) {
+      throw new Error(
+        `SQLITE_NO_RECOGNIZED_TABLES: Found [${tables.join(', ')}]. Expected media_catalog/media_sources or movies/series, or pass --sqlite-table <table>.`
+      );
+    }
+  } finally {
+    db.close();
+  }
+}
+
+function streamInputRecords(
+  inputPath: string,
+  format: Exclude<InputFormat, 'auto'>,
+  sqliteTable?: string
+): AsyncGenerator<Record<string, unknown>> {
+  switch (format) {
+    case 'ndjson':
+      return streamNdjsonRecords(inputPath);
+    case 'json-array':
+      return streamJsonArrayRecords(inputPath);
+    case 'csv':
+      return streamCsvRecords(inputPath);
+    case 'sqlite':
+      return streamSqliteRecords(inputPath, sqliteTable);
+  }
+}
+
+// ============================================================================
+// 6. Chunked SQL Writer (No BEGIN/COMMIT, <= 500 rows, <= 10 MB) (§4.4)
+// ============================================================================
+
+class SqlChunkWriter {
+  private chunkIndex = 0;
+  private buffer: string[] = [];
+  private bufferBytes = 0;
+  private chunkCatalogRows = 0;
+  private chunkSourcesRows = 0;
+  readonly entries: ChunkManifestEntry[] = [];
+
+  constructor(
+    private readonly outDir: string,
+    private readonly dryRun: boolean,
+    private readonly maxRowsPerChunk: number,
+    private readonly maxChunkBytes: number
+  ) {
+    if (!this.dryRun) {
+      fs.mkdirSync(this.outDir, { recursive: true });
+    }
+  }
+
+  addStatement(sql: string, kind: 'catalog' | 'sources' | 'meta'): void {
+    // Hard safety guard: never allow transaction statements in remote D1 chunk files
+    if (/^\s*(BEGIN|COMMIT|ROLLBACK)\b/i.test(sql)) {
+      throw new Error('D1_TRANSACTION_STATEMENT_FORBIDDEN');
+    }
+    const line = `${sql}\n`;
+    const lineBytes = Buffer.byteLength(line, 'utf8');
+    if (lineBytes > this.maxChunkBytes) {
+      throw new Error(`SINGLE_STATEMENT_EXCEEDS_CHUNK_LIMIT: ${lineBytes} > ${this.maxChunkBytes}`);
+    }
+
+    const wouldExceedRows = this.buffer.length + 1 > this.maxRowsPerChunk;
+    const wouldExceedBytes = this.bufferBytes + lineBytes > this.maxChunkBytes;
+    if (this.buffer.length > 0 && (wouldExceedRows || wouldExceedBytes)) {
+      this.flush(false);
+    }
+
+    this.buffer.push(line);
+    this.bufferBytes += lineBytes;
+    if (kind === 'catalog') this.chunkCatalogRows++;
+    if (kind === 'sources') this.chunkSourcesRows++;
+  }
+
+  finalizeWithSystemMeta(metaSql: string): void {
+    this.addStatement(metaSql, 'meta');
+    this.flush(true);
+  }
+
+  private flush(includesSystemMetaUpdate: boolean): void {
+    if (this.buffer.length === 0) return;
+    this.chunkIndex++;
+    const fileName = `${String(this.chunkIndex).padStart(4, '0')}.sql`;
+    const content = this.buffer.join('');
+    const bytes = Buffer.byteLength(content, 'utf8');
+    const sha256 = crypto.createHash('sha256').update(content, 'utf8').digest('hex');
+
+    if (!this.dryRun) {
+      fs.writeFileSync(path.join(this.outDir, fileName), content, 'utf8');
+    }
+
+    this.entries.push({
+      file: fileName,
+      sha256,
+      bytes,
+      statements: this.buffer.length,
+      catalogRows: this.chunkCatalogRows,
+      sourcesRows: this.chunkSourcesRows,
+      includesSystemMetaUpdate,
+    });
+
+    this.buffer = [];
+    this.bufferBytes = 0;
+    this.chunkCatalogRows = 0;
+    this.chunkSourcesRows = 0;
+  }
+}
+
+// ============================================================================
+// 7. Main Pipeline Function
+// ============================================================================
+
+function assertPathOutsideRepo(targetPath: string, repoRoot: string | undefined, label: string, allowRepoOut: boolean): void {
+  if (!repoRoot || allowRepoOut) return;
+  const resolvedTarget = path.resolve(targetPath);
+  const resolvedRepo = path.resolve(repoRoot);
+  const rel = path.relative(resolvedRepo, resolvedTarget);
+  if (rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel))) {
+    throw new Error(
+      `OUTPUT_INSIDE_REPO_FORBIDDEN (${label}): '${resolvedTarget}' is inside repo '${resolvedRepo}'. Use an external path like /tmp/teleport-import/ (or pass --allow-repo-out).`
+    );
+  }
+}
+
+function stableStringify(val: unknown): string {
+  if (val === null || typeof val !== 'object') return JSON.stringify(val);
+  if (Array.isArray(val)) return `[${val.map((v) => stableStringify(v)).join(',')}]`;
+  const obj = val as Record<string, unknown>;
+  const keys = Object.keys(obj).sort();
+  return `{${keys.map((k) => `${JSON.stringify(k)}:${stableStringify(obj[k])}`).join(',')}}`;
+}
+
+function computeLocalDeltaHash(parts: unknown): string {
+  return crypto.createHash('sha256').update(stableStringify(parts), 'utf8').digest('hex');
+}
+
+interface LocalDeltaState {
+  version: 1;
+  updatedAtMs: number;
+  entries: Record<string, string>;
+}
+
+function loadLocalDeltaState(stateFilePath: string): LocalDeltaState {
+  if (!fs.existsSync(stateFilePath)) {
+    return { version: 1, updatedAtMs: 0, entries: {} };
+  }
+  const parsed = JSON.parse(fs.readFileSync(stateFilePath, 'utf8')) as Partial<LocalDeltaState>;
+  return {
+    version: 1,
+    updatedAtMs: Number(parsed.updatedAtMs ?? 0),
+    entries: parsed.entries && typeof parsed.entries === 'object' ? { ...parsed.entries } : {},
+  };
+}
+
+function saveLocalDeltaState(stateFilePath: string, state: LocalDeltaState): void {
+  fs.mkdirSync(path.dirname(stateFilePath), { recursive: true, mode: 0o700 });
+  const tmpPath = `${stateFilePath}.tmp`;
+  fs.writeFileSync(tmpPath, `${JSON.stringify(state, null, 2)}\n`, { encoding: 'utf8', mode: 0o600 });
+  fs.renameSync(tmpPath, stateFilePath);
+}
+
+export async function runBulkCatalogImport(opts: BulkImportOptions): Promise<BulkImportResult> {
+  if (!Number.isSafeInteger(opts.keyVersion) || opts.keyVersion < 1) {
+    throw new Error(`INVALID_KEY_VERSION: expected integer >= 1, got ${String(opts.keyVersion)}`);
+  }
+  if (!Number.isSafeInteger(opts.startRevision) || opts.startRevision < 1) {
+    throw new Error(`INVALID_START_REVISION: expected integer >= 1, got ${String(opts.startRevision)}`);
+  }
+  if (
+    !Number.isSafeInteger(opts.maxRowsPerChunk) ||
+    opts.maxRowsPerChunk < 1 ||
+    opts.maxRowsPerChunk > HARD_MAX_ROWS_PER_CHUNK
+  ) {
+    throw new Error(`INVALID_MAX_ROWS_PER_CHUNK: must be 1..${HARD_MAX_ROWS_PER_CHUNK}`);
+  }
+  if (
+    !Number.isSafeInteger(opts.maxChunkBytes) ||
+    opts.maxChunkBytes < 1024 ||
+    opts.maxChunkBytes > HARD_MAX_CHUNK_BYTES
+  ) {
+    throw new Error(`INVALID_MAX_CHUNK_BYTES: must be 1024..${HARD_MAX_CHUNK_BYTES}`);
+  }
+
+  const inputPath = path.resolve(opts.inputPath);
+  if (!fs.existsSync(inputPath)) {
+    throw new Error(`INPUT_FILE_NOT_FOUND: ${inputPath}`);
+  }
+
+  const resolvedFormat = detectInputFormat(inputPath, opts.format);
+  const outDir = path.resolve(opts.outDir || DEFAULT_OUT_DIR);
+  const idMapOutPath = opts.mapInvalidIds ? path.resolve(opts.idMapOutPath || DEFAULT_ID_MAP_OUT) : null;
+  const stateFilePath = opts.stateFilePath ? path.resolve(opts.stateFilePath) : null;
+  const pendingStateOutPath = opts.pendingStateOutPath ? path.resolve(opts.pendingStateOutPath) : null;
+
+  if (!opts.dryRun) {
+    assertPathOutsideRepo(outDir, opts.repoRoot, 'outDir', Boolean(opts.allowRepoOut));
+    if (idMapOutPath) {
+      assertPathOutsideRepo(idMapOutPath, opts.repoRoot, 'idMapOutPath', Boolean(opts.allowRepoOut));
+    }
+    if (stateFilePath) {
+      assertPathOutsideRepo(stateFilePath, opts.repoRoot, 'stateFilePath', Boolean(opts.allowRepoOut));
+    }
+    if (pendingStateOutPath) {
+      assertPathOutsideRepo(pendingStateOutPath, opts.repoRoot, 'pendingStateOutPath', Boolean(opts.allowRepoOut));
+    }
+    // Clean stale SQL chunks and upload-checkpoint.json from any prior run in outDir
+    if (fs.existsSync(outDir)) {
+      for (const existing of fs.readdirSync(outDir)) {
+        if (/^\d{4}\.sql$/.test(existing) || existing === 'upload-checkpoint.json' || existing === 'manifest.json') {
+          fs.unlinkSync(path.join(outDir, existing));
+        }
+      }
+    }
+  }
+
+  // In dry-run mode we don't even require app_key if not provided, unless caller supplied one
+  let appKey: Uint8Array | null = null;
+  if (!opts.dryRun || opts.appKeyBytes || opts.appKeyFile || opts.appKeyStdin || process.env.TELEPORT_APP_KEY) {
+    appKey = await resolveAppKeyBytes(opts);
+  }
+
+  const sanitizer = new MediaIdSanitizer(opts.mapInvalidIds);
+  const writer = new SqlChunkWriter(outDir, opts.dryRun, opts.maxRowsPerChunk, opts.maxChunkBytes);
+  const nowMs = opts.nowMs ?? Date.now();
+  const deltaState = stateFilePath ? loadLocalDeltaState(stateFilePath) : null;
+
+  let totalInputRecords = 0;
+  let catalogRows = 0;
+  let sourcesRows = 0;
+  let skippedUnchangedRows = 0;
+  let nextRevision = opts.startRevision;
+
+  try {
+    for await (const rawRecord of streamInputRecords(inputPath, resolvedFormat, opts.sqliteTable)) {
+      const normalized = normalizeRecord(rawRecord, sanitizer, nowMs, totalInputRecords);
+      totalInputRecords++;
+
+      if (normalized.catalog) {
+        const stateKey = `cat:${normalized.catalog.mediaId}`;
+        const rowHash = deltaState
+          ? computeLocalDeltaHash({
+              kv: opts.keyVersion,
+              tmdbId: normalized.catalog.tmdbId,
+              mediaType: normalized.catalog.mediaType,
+              isDeleted: normalized.catalog.isDeleted,
+              meta: normalized.catalog.meta,
+            })
+          : '';
+        if (deltaState && deltaState.entries[stateKey] === rowHash) {
+          skippedUnchangedRows++;
+        } else {
+          const rev = nextRevision++;
+          const aad = buildCatalogAadV2(normalized.catalog.mediaId, opts.keyVersion, rev);
+          const encMeta = opts.dryRun
+            ? 'A'.repeat(1420) // deterministic 1-KiB-bucket envelope size estimate for dry-run chunk estimation
+            : await encryptGcmV2Envelope(
+                JSON.stringify(normalized.catalog.meta),
+                appKey!,
+                aad,
+                BUCKET_SIZE_CATALOG
+              );
+          const sql = buildCatalogUpsertSql(normalized.catalog, rev, opts.keyVersion, encMeta);
+          writer.addStatement(sql, 'catalog');
+          catalogRows++;
+          if (deltaState) deltaState.entries[stateKey] = rowHash;
+        }
+      }
+
+      for (const srcRow of normalized.sources) {
+        const stateKey = `src:${srcRow.mediaId}:${srcRow.season}:${srcRow.episode}`;
+        const rowHash = deltaState
+          ? computeLocalDeltaHash({
+              kv: opts.keyVersion,
+              tmdbId: srcRow.tmdbId,
+              season: srcRow.season,
+              episode: srcRow.episode,
+              isDeleted: srcRow.isDeleted,
+              payload: srcRow.sourcesPayload,
+            })
+          : '';
+        if (deltaState && deltaState.entries[stateKey] === rowHash) {
+          skippedUnchangedRows++;
+        } else {
+          const rev = nextRevision++;
+          const aad = buildSourcesAadV2(srcRow.mediaId, srcRow.season, srcRow.episode, opts.keyVersion, rev);
+          const encSources = opts.dryRun
+            ? 'A'.repeat(1420)
+            : await encryptGcmV2Envelope(
+                JSON.stringify(srcRow.sourcesPayload),
+                appKey!,
+                aad,
+                BUCKET_SIZE_CATALOG
+              );
+          const sql = buildSourcesUpsertSql(srcRow, rev, opts.keyVersion, encSources);
+          writer.addStatement(sql, 'sources');
+          sourcesRows++;
+          if (deltaState) deltaState.entries[stateKey] = rowHash;
+        }
+      }
+    }
+
+    const totalEmittedRows = catalogRows + sourcesRows;
+    const endRevision = totalEmittedRows > 0 ? nextRevision - 1 : opts.startRevision - 1;
+    if (totalEmittedRows > 0) {
+      writer.finalizeWithSystemMeta(buildSystemMetaUpdateSql(endRevision, nowMs));
+    }
+
+    const manifest: BulkImportManifest = {
+      schemaVersion: 2,
+      envelopeVersion: '0x02',
+      bucketSize: BUCKET_SIZE_CATALOG,
+      keyVersion: opts.keyVersion,
+      startRevision: opts.startRevision,
+      endRevision,
+      totalInputRecords,
+      catalogRows,
+      sourcesRows,
+      skippedUnchangedRows,
+      mappedIdsCount: sanitizer.getMappedCount(),
+      chunkCount: writer.entries.length,
+      createdAtMs: nowMs,
+      chunks: writer.entries,
+    };
+
+    let manifestPath: string | null = null;
+    if (!opts.dryRun) {
+      manifestPath = path.join(outDir, 'manifest.json');
+      fs.writeFileSync(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`, 'utf8');
+      if (idMapOutPath && sanitizer.getMappedCount() > 0) {
+        sanitizer.writeMappingFile(idMapOutPath);
+      }
+      if (stateFilePath && deltaState) {
+        deltaState.updatedAtMs = nowMs;
+        saveLocalDeltaState(pendingStateOutPath || stateFilePath, deltaState);
+      }
+    }
+
+    return {
+      dryRun: opts.dryRun,
+      outDir,
+      manifestPath,
+      idMapOutPath: !opts.dryRun && idMapOutPath && sanitizer.getMappedCount() > 0 ? idMapOutPath : null,
+      manifest,
+    };
+  } finally {
+    if (appKey) {
+      appKey.fill(0);
+    }
+  }
+}
+
+// ============================================================================
+// 8. CLI Entrypoint (Rejects --app-key CLI Args!)
+// ============================================================================
+
+export function parseBulkImportCliArgs(argv: string[], repoRoot: string): BulkImportOptions {
+  let inputPath = '';
+  let format: InputFormat = 'auto';
+  let outDir = DEFAULT_OUT_DIR;
+  let keyVersion = NaN;
+  let startRevision = NaN;
+  let dryRun = false;
+  let mapInvalidIds = false;
+  let idMapOutPath: string | undefined;
+  let maxRowsPerChunk = HARD_MAX_ROWS_PER_CHUNK;
+  let maxChunkBytes = DEFAULT_MAX_CHUNK_BYTES;
+  let sqliteTable: string | undefined;
+  let stateFilePath: string | undefined;
+  let pendingStateOutPath: string | undefined;
+  let appKeyFile: string | undefined;
+  let appKeyStdin = false;
+  let allowRepoOut = false;
+
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    if (arg === '--app-key' || arg.startsWith('--app-key=') || arg === '--key' || arg.startsWith('--key=')) {
+      throw new Error(
+        'SECURITY_ERROR: Passing app_key as a CLI argument is forbidden (ps aux leak). Use TELEPORT_APP_KEY env var, --app-key-file <path>, or --app-key-stdin.'
+      );
+    }
+    if (arg === '--input' || arg === '-i') {
+      inputPath = argv[++i] ?? '';
+    } else if (arg === '--format') {
+      format = (argv[++i] ?? 'auto') as InputFormat;
+    } else if (arg === '--out-dir' || arg === '-o') {
+      outDir = argv[++i] ?? '';
+    } else if (arg === '--key-version') {
+      keyVersion = Number(argv[++i]);
+    } else if (arg === '--start-revision') {
+      startRevision = Number(argv[++i]);
+    } else if (arg === '--dry-run') {
+      dryRun = true;
+    } else if (arg === '--map-invalid-ids') {
+      mapInvalidIds = true;
+    } else if (arg === '--id-map-out') {
+      idMapOutPath = argv[++i] ?? '';
+    } else if (arg === '--max-rows') {
+      maxRowsPerChunk = Number(argv[++i]);
+    } else if (arg === '--max-bytes') {
+      maxChunkBytes = Number(argv[++i]);
+    } else if (arg === '--sqlite-table') {
+      sqliteTable = argv[++i] ?? '';
+    } else if (arg === '--state-file') {
+      stateFilePath = argv[++i] ?? '';
+    } else if (arg === '--pending-state-out') {
+      pendingStateOutPath = argv[++i] ?? '';
+    } else if (arg === '--app-key-file') {
+      appKeyFile = argv[++i] ?? '';
+    } else if (arg === '--app-key-stdin') {
+      appKeyStdin = true;
+    } else if (arg === '--allow-repo-out') {
+      allowRepoOut = true;
+    } else if (arg === '--help' || arg === '-h') {
+      console.log(
+        [
+          'TelePort V1.4-Final — Local Zero-Knowledge 0x02 Bulk Encryptor & D1 SQL Exporter',
+          '',
+          'Usage:',
+          '  TELEPORT_APP_KEY=<b64u|hex> npx tsx scripts/import-catalog-bulk.ts \\',
+          '    --input <file.ndjson|file.json|file.csv|file.db> \\',
+          '    --key-version <int> --start-revision <int> [options]',
+          '',
+          'Options:',
+          '  --format auto|ndjson|json-array|csv|sqlite   Input adapter (default: auto)',
+          '  --out-dir <dir>                              Chunk output dir outside repo (default: /tmp/teleport-import/chunks)',
+          '  --dry-run                                    Validate only; write 0 .sql files',
+          '  --map-invalid-ids                            Deterministically map invalid legacy IDs (default: strict abort)',
+          '  --id-map-out <path>                          ID mapping log outside repo (default: /tmp/teleport-import/id-mapping.ndjson)',
+          '  --max-rows <1..500>                          Max SQL statements per chunk (default: 500)',
+          '  --max-bytes <1024..10000000>                 Max bytes per chunk (default: 9500000)',
+          '  --sqlite-table <name>                        Specific SQLite table to stream',
+          '  --app-key-file <path>                        Read 32-byte app_key from protected local file',
+          '  --app-key-stdin                              Read 32-byte app_key from stdin',
+        ].join('\n')
+      );
+      process.exit(0);
+    } else {
+      throw new Error(`UNKNOWN_ARGUMENT: ${arg}`);
+    }
+  }
+
+  if (!inputPath) {
+    throw new Error('MISSING_ARGUMENT: --input <path> is required');
+  }
+
+  return {
+    inputPath,
+    format,
+    outDir,
+    keyVersion,
+    startRevision,
+    dryRun,
+    mapInvalidIds,
+    idMapOutPath,
+    maxRowsPerChunk,
+    maxChunkBytes,
+    sqliteTable,
+    stateFilePath,
+    pendingStateOutPath,
+    appKeyFile,
+    appKeyStdin,
+    repoRoot,
+    allowRepoOut,
+  };
+}
+
+const isDirectExecution =
+  process.argv[1] !== undefined && path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
+
+if (isDirectExecution) {
+  const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+  (async () => {
+    const opts = parseBulkImportCliArgs(process.argv.slice(2), repoRoot);
+    const result = await runBulkCatalogImport(opts);
+    console.log(
+      JSON.stringify(
+        {
+          ok: true,
+          dryRun: result.dryRun,
+          outDir: result.outDir,
+          manifestPath: result.manifestPath,
+          idMapOutPath: result.idMapOutPath,
+          summary: {
+            keyVersion: result.manifest.keyVersion,
+            startRevision: result.manifest.startRevision,
+            endRevision: result.manifest.endRevision,
+            totalInputRecords: result.manifest.totalInputRecords,
+            catalogRows: result.manifest.catalogRows,
+            sourcesRows: result.manifest.sourcesRows,
+            skippedUnchangedRows: result.manifest.skippedUnchangedRows,
+            mappedIdsCount: result.manifest.mappedIdsCount,
+            chunkCount: result.manifest.chunkCount,
+          },
+        },
+        null,
+        2
+      )
+    );
+  })().catch((err) => {
+    console.error(`[import-catalog-bulk] ERROR: ${err instanceof Error ? err.message : String(err)}`);
+    process.exit(1);
+  });
+}

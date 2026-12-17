@@ -541,6 +541,12 @@ class MainActivity : Activity() {
         }
 
         val savedUrl = ServerConfigStore.getActiveUrl(this)
+        activityScope.launch(Dispatchers.IO) {
+            try {
+                AccountKeepAliveWorker.schedulePeriodicKeepAlive(applicationContext)
+            } catch (_e: Exception) {
+            }
+        }
         if (savedUrl != null) {
             configuredServerOrigin = ServerConfigStore.extractOrigin(savedUrl)
             // Guided 0-Typing TV Wizard: If on TV/first start with known URL but no keyring yet,
@@ -3938,6 +3944,42 @@ class MainActivity : Activity() {
             val parsedHost = try { (Uri.parse(target).host ?: "").lowercase() } catch (_e: Exception) { "" }
             val isTg = target.startsWith("tg://", ignoreCase = true) || parsedHost == "t.me" || parsedHost.endsWith(".t.me")
             mainHandler.post { openSafeExternalIntent(target, isTelegram = isTg, isOtpAuth = isOtpAuth) }
+        }
+
+        @JavascriptInterface
+        fun getKeepAliveSlotsJson(): String {
+            if (!isTrustedBridgeOrigin()) return "[]"
+            return try {
+                AccountKeepAliveWorker.listSlotsJsonString(applicationContext)
+            } catch (_e: Exception) {
+                "[]"
+            }
+        }
+
+        @JavascriptInterface
+        fun addKeepAliveSlot(slotId: String?, label: String?): Boolean {
+            if (!isTrustedBridgeOrigin()) return false
+            val id = (slotId ?: "").trim()
+            if (id.isEmpty()) return false
+            return try {
+                AccountKeepAliveWorker.addSlot(applicationContext, id, label ?: id)
+                true
+            } catch (_e: Exception) {
+                false
+            }
+        }
+
+        @JavascriptInterface
+        fun removeKeepAliveSlot(slotId: String?): Boolean {
+            if (!isTrustedBridgeOrigin()) return false
+            val id = (slotId ?: "").trim()
+            if (id.isEmpty()) return false
+            return try {
+                AccountKeepAliveWorker.removeSlot(applicationContext, id)
+                true
+            } catch (_e: Exception) {
+                false
+            }
         }
     }
 }

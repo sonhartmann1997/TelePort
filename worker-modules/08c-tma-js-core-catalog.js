@@ -2775,19 +2775,6 @@
           } catch (_e) {
             trailerPreviewEnabled = false;
           }
-        } else if (document.head && !document.getElementById("tpDisplayFontLink")) {
-          try {
-            const pc = document.createElement("link");
-            pc.rel = "preconnect";
-            pc.href = "https://fonts.gstatic.com";
-            pc.crossOrigin = "anonymous";
-            document.head.appendChild(pc);
-            const fl = document.createElement("link");
-            fl.id = "tpDisplayFontLink";
-            fl.rel = "stylesheet";
-            fl.href = "https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@500;600;700;800&display=swap";
-            document.head.appendChild(fl);
-          } catch (_e) {}
         }
         if (isApkUa) {
           document.body.setAttribute("data-apk", "1");
