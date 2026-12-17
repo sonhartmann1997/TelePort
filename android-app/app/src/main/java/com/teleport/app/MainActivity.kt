@@ -2130,9 +2130,20 @@ class MainActivity : Activity() {
             dialog.dismiss()
             openNativeOfflineAndLanDialog()
         }
+        val cinemaCard = createActionCardButton(
+            emoji = "🎛️",
+            title = "Wohnzimmer-Kino & Bild/Ton-Luxus",
+            subtitle = "Nachtmodus (Dialog-Boost), 24p Auto-Frame-Rate, Bluetooth-Sync & Binge-Autoplay",
+            badgeText = if (BluetoothAudioDelayProcessor.loadNightModeEnabled(this)) "Nacht AN" else "Kino",
+            primary = false
+        ) {
+            dialog.dismiss()
+            openNativeCinemaSettingsDialog()
+        }
         container.addView(profilesCard, cardLp(0))
         container.addView(uploaderCard, cardLp(dp(8)))
         container.addView(offlineLanCard, cardLp(dp(8)))
+        container.addView(cinemaCard, cardLp(dp(8)))
 
         secHeader("2. Gerät verknüpfen & Telegram")
         val sasPairCard = createActionCardButton(
@@ -2212,6 +2223,97 @@ class MainActivity : Activity() {
         dialog.window?.setBackgroundDrawableResource(android.R.color.transparent)
         dialog.show()
         profilesCard.requestFocus()
+    }
+
+    private fun openNativeCinemaSettingsDialog() {
+        val dialog = AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert).create()
+        val scroll = ScrollView(this).apply { isFillViewport = true }
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#0F172A"))
+                cornerRadius = dp(16).toFloat()
+                setStroke(dp(1), Color.parseColor("#38BDF8"))
+            }
+            setPadding(dp(18), dp(16), dp(18), dp(16))
+        }
+        scroll.addView(container)
+        val btnLp = { topGap: Int ->
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = topGap }
+        }
+
+        val titleView = TextView(this).apply {
+            text = "Wohnzimmer-Kino (Stufe 1.1)"
+            setTextColor(Color.WHITE)
+            textSize = 19f
+            typeface = Typeface.DEFAULT_BOLD
+        }
+        val infoView = TextView(this).apply {
+            text = "Alle Optionen werden sofort gespeichert und beim nächsten Filmstart automatisch angewendet (100 % RAM-schonend für 1-GB Fire TV Sticks)."
+            setTextColor(Color.parseColor("#94A3B8"))
+            textSize = 12.5f
+            setPadding(0, dp(4), 0, dp(10))
+        }
+        container.addView(titleView)
+        container.addView(infoView)
+
+        var nightBtnRef: Button? = null
+        var afrBtnRef: Button? = null
+        var bingeBtnRef: Button? = null
+        fun syncLabels() {
+            val night = BluetoothAudioDelayProcessor.loadNightModeEnabled(this)
+            val afr = BluetoothAudioDelayProcessor.loadAfr24pEnabled(this)
+            val binge = BluetoothAudioDelayProcessor.loadBingePreloadEnabled(this)
+            nightBtnRef?.text = "🌙 Nachtmodus / Dialog-Boost (5.1 → TV): ${if (night) "AKTIV ✓" else "AUS"}"
+            afrBtnRef?.text = "🎞️ 24p Auto-Frame-Rate-Matching (AFR): ${if (afr) "AKTIV ✓" else "AUS"}"
+            bingeBtnRef?.text = "⏭️ Binge-Autoplay (Nächste Folge in 10 s): ${if (binge) "AKTIV ✓" else "AUS"}"
+        }
+
+        val nightBtn = createCinemaButton("🌙 Nachtmodus / Dialog-Boost", primary = true) {
+            val next = !BluetoothAudioDelayProcessor.loadNightModeEnabled(this)
+            BluetoothAudioDelayProcessor.saveNightModeEnabled(this, next)
+            syncLabels()
+        }
+        nightBtnRef = nightBtn
+
+        val afrBtn = createCinemaButton("🎞️ 24p Auto-Frame-Rate", primary = false) {
+            val next = !BluetoothAudioDelayProcessor.loadAfr24pEnabled(this)
+            BluetoothAudioDelayProcessor.saveAfr24pEnabled(this, next)
+            syncLabels()
+        }
+        afrBtnRef = afrBtn
+
+        val bingeBtn = createCinemaButton("⏭️ Binge-Autoplay", primary = false) {
+            val next = !BluetoothAudioDelayProcessor.loadBingePreloadEnabled(this)
+            BluetoothAudioDelayProcessor.saveBingePreloadEnabled(this, next)
+            syncLabels()
+        }
+        bingeBtnRef = bingeBtn
+
+        val offsetInfo = TextView(this).apply {
+            val aMs = BluetoothAudioDelayProcessor.loadAudioOffsetMs(this@MainActivity)
+            val sMs = BluetoothAudioDelayProcessor.loadSubtitleOffsetMs(this@MainActivity)
+            text = "Aktueller Sync: Bluetooth-Audio ${if (aMs >= 0) "+$aMs" else "$aMs"} ms · Untertitel ${if (sMs >= 0) "+$sMs" else "$sMs"} ms\n(Feinjustierung jederzeit live im Player über «Tonspur / Untertitel / Sync»)"
+            setTextColor(Color.parseColor("#CBD5E1"))
+            textSize = 12f
+            setPadding(0, dp(10), 0, dp(4))
+        }
+
+        val closeBtn = createCinemaButton("Schließen", primary = false) { dialog.dismiss() }
+        container.addView(nightBtn, btnLp(0))
+        container.addView(afrBtn, btnLp(dp(8)))
+        container.addView(bingeBtn, btnLp(dp(8)))
+        container.addView(offsetInfo)
+        container.addView(closeBtn, btnLp(dp(12)))
+
+        syncLabels()
+        dialog.setView(scroll)
+        dialog.window?.setBackgroundDrawableResource(android.R.color.transparent)
+        dialog.show()
+        nightBtn.requestFocus()
     }
 
     private fun openNativeProfilesAndFskDialog() {

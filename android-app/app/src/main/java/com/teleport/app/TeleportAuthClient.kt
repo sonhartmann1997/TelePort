@@ -103,13 +103,16 @@ class TeleportAuthClient(
             val embeddedKeyStore = KeyStore.getInstance(KeyStore.getDefaultType()).apply {
                 load(null, null)
             }
-            context.resources.openRawResource(R.raw.isrg_root_x1).use { stream ->
-                val cert = cf.generateCertificate(stream) as X509Certificate
-                embeddedKeyStore.setCertificateEntry("isrg_root_x1", cert)
-            }
-            context.resources.openRawResource(R.raw.gts_root_r1).use { stream ->
-                val cert = cf.generateCertificate(stream) as X509Certificate
-                embeddedKeyStore.setCertificateEntry("gts_root_r1", cert)
+            listOf(
+                "isrg_root_x1" to R.raw.isrg_root_x1,
+                "isrg_root_x2" to R.raw.isrg_root_x2,
+                "gts_root_r1" to R.raw.gts_root_r1,
+                "gts_root_r4" to R.raw.gts_root_r4
+            ).forEach { (alias, resId) ->
+                context.resources.openRawResource(resId).use { stream ->
+                    val cert = cf.generateCertificate(stream) as X509Certificate
+                    embeddedKeyStore.setCertificateEntry(alias, cert)
+                }
             }
 
             // Merge system roots + embedded roots into a unified KeyStore so intermediary chains

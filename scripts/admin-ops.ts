@@ -10,6 +10,7 @@ import {
   base64UrlToBytes,
   bytesToBase64Url,
   bytesToHex,
+  decryptGcmV2Envelope,
   deriveDevicePsk,
   wrapKeyEnvelopeV2,
 } from '../src/crypto/teleport-crypto-v2';
@@ -105,6 +106,9 @@ async function main() {
   let userHashArg = '';
   let role = 'member';
   let status = 'active';
+  let statusExplicit = false;
+  let wishId = '';
+  let passId = '';
   let botId = '';
   let botUsername = '';
   let botMode = 'delivery';
@@ -133,7 +137,11 @@ async function main() {
     else if (a === '--tg-id') tgId = args[++i] ?? '';
     else if (a === '--user-hash') userHashArg = args[++i] ?? '';
     else if (a === '--role') role = args[++i] ?? 'member';
-    else if (a === '--status') status = args[++i] ?? 'active';
+    else if (a === '--status') {
+      status = args[++i] ?? 'active';
+      statusExplicit = true;
+    } else if (a === '--wish-id') wishId = args[++i] ?? '';
+    else if (a === '--pass-id') passId = args[++i] ?? '';
     else if (a === '--bot-id') botId = args[++i] ?? '';
     else if (a === '--bot-username') botUsername = args[++i] ?? '';
     else if (a === '--mode') botMode = args[++i] ?? 'delivery';
@@ -770,8 +778,102 @@ async function main() {
       return;
     }
 
+    if (sub === 'list-wishes') {
+      const wishFilter = statusExplicit ? status : 'all';
+      const query =
+        wishFilter === 'open' || wishFilter === 'fulfilled' || wishFilter === 'dismissed'
+          ? `?status=${encodeURIComponent(wishFilter)}`
+          : '';
+      const res = await signedAdminFetch({
+        workerUrl,
+        method: 'GET',
+        apiPath: `/api/v1/admin/wishes${query}`,
+        adminPrivKey32: adminPriv,
+      });
+      const rawWishes = Array.isArray(res.data.wishes) ? (res.data.wishes as Array<Record<string, unknown>>) : [];
+      const liveKeyPath = path.join(vaultDir, 'live_app_key.key');
+      const liveKey32 = fs.existsSync(liveKeyPath) ? readLocalKey32(liveKeyPath, 'live_app_key') : null;
+      let enrichedWishes: Array<Record<string, unknown>> = [];
+      try {
+        enrichedWishes = await Promise.all(
+          rawWishes.map(async (row) => {
+            const wId = String(row.wish_id ?? '');
+            const keyVer = Number(row.key_version ?? 1) || 1;
+            const envB64u = String(row.encrypted_wish_b64u ?? '');
+            if (!liveKey32) {
+              return { ...row, decrypted: null, decrypt_error: 'LIVE_APP_KEY_NOT_FOUND' };
+            }
+            if (!wId || !envB64u) {
+              return { ...row, decrypted: null, decrypt_error: 'MISSING_WISH_PAYLOAD' };
+            }
+            try {
+              const aad = `v2|media_wishes|${wId}|${keyVer}`;
+              const plain = await decryptGcmV2Envelope(envB64u, liveKey32, aad, 1024);
+              let parsed: unknown = plain;
+              try {
+                parsed = JSON.parse(plain);
+              } catch {
+                // Keep plain UTF-8 string fallback if payload is non-JSON text
+              }
+              return { ...row, decrypted: parsed };
+            } catch (err) {
+              return {
+                ...row,
+                decrypted: null,
+                decrypt_error: err instanceof Error ? err.message : String(err),
+              };
+            }
+          })
+        );
+      } finally {
+        liveKey32?.fill(0);
+      }
+      console.log(JSON.stringify({ ok: true, wishes: enrichedWishes }, null, 2));
+      return;
+    }
+
+    if (sub === 'set-wish-status') {
+      if (!wishId) throw new Error('MISSING_WISH_ID: Pass --wish-id <wish_id>');
+      if (status !== 'open' && status !== 'fulfilled' && status !== 'dismissed') {
+        throw new Error('INVALID_WISH_STATUS: Pass --status open|fulfilled|dismissed');
+      }
+      const res = await signedAdminFetch({
+        workerUrl,
+        method: 'POST',
+        apiPath: '/api/v1/admin/wishes/status',
+        body: { wish_id: wishId, status },
+        adminPrivKey32: adminPriv,
+      });
+      console.log(JSON.stringify(res.data, null, 2));
+      return;
+    }
+
+    if (sub === 'list-guest-passes') {
+      const res = await signedAdminFetch({
+        workerUrl,
+        method: 'GET',
+        apiPath: '/api/v1/admin/guest-passes',
+        adminPrivKey32: adminPriv,
+      });
+      console.log(JSON.stringify(res.data, null, 2));
+      return;
+    }
+
+    if (sub === 'revoke-guest-pass') {
+      if (!passId) throw new Error('MISSING_PASS_ID: Pass --pass-id <pass_id>');
+      const res = await signedAdminFetch({
+        workerUrl,
+        method: 'POST',
+        apiPath: '/api/v1/admin/guest-passes/revoke',
+        body: { pass_id: passId },
+        adminPrivKey32: adminPriv,
+      });
+      console.log(JSON.stringify(res.data, null, 2));
+      return;
+    }
+
     console.error(
-      'Usage: npx tsx scripts/admin-ops.ts <list-devices|upsert-user|grant-all-devices|rotate-key-version|set-webhook|bot-auto-setup|list-delivery-bots|upsert-delivery-bot|delete-delivery-bot|airlock-queue|list-proposals|review-proposal|replication-jobs|replication-step|set-beacon-config|vault-export|vault-restore|shamir-split|shamir-recover|build-emergency-db|list-invites|create-invite|revoke-invite> ...'
+      'Usage: npx tsx scripts/admin-ops.ts <list-devices|upsert-user|grant-all-devices|rotate-key-version|set-webhook|bot-auto-setup|list-delivery-bots|upsert-delivery-bot|delete-delivery-bot|airlock-queue|list-proposals|review-proposal|replication-jobs|replication-step|set-beacon-config|vault-export|vault-restore|shamir-split|shamir-recover|build-emergency-db|list-invites|create-invite|revoke-invite|list-wishes|set-wish-status|list-guest-passes|revoke-guest-pass> ...'
     );
     process.exit(1);
   } finally {

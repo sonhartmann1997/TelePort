@@ -348,8 +348,20 @@ object TeleportImageCache {
      * 1. Zero `Referer` header is ever leaked to `image.tmdb.org`.
      * 2. Posters are cached on disk via the shared bounded OkHttp/Coil cache and remain available offline!
      */
+    fun optimizeTmdbUrlForLowRam(urlString: String, isLowRamOrTv: Boolean): String {
+        if (!isLowRamOrTv || !isAllowedTmdbImageUrl(urlString)) return urlString
+        return urlString
+            .replace("/t/p/original/", "/t/p/w780/", ignoreCase = true)
+            .replace("/t/p/w1280/", "/t/p/w780/", ignoreCase = true)
+            .replace("/t/p/w500/", "/t/p/w342/", ignoreCase = true)
+    }
+
     @OptIn(ExperimentalCoilApi::class)
-    fun interceptTmdbPosterForWebView(context: Context, urlString: String): WebResourceResponse? {
+    fun interceptTmdbPosterForWebView(context: Context, rawUrlString: String): WebResourceResponse? {
+        if (!isAllowedTmdbImageUrl(rawUrlString)) {
+            return null
+        }
+        val urlString = optimizeTmdbUrlForLowRam(rawUrlString, isLowRamOrTvDevice(context))
         if (!isAllowedTmdbImageUrl(urlString)) {
             return null
         }

@@ -18,6 +18,8 @@ import android.graphics.drawable.GradientDrawable
 import android.media.AudioDeviceInfo
 import android.media.AudioManager
 import android.media.MediaCodecList
+import android.media.audiofx.DynamicsProcessing
+import android.media.audiofx.LoudnessEnhancer
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -29,6 +31,7 @@ import android.util.TypedValue
 import android.view.Display
 import android.view.Gravity
 import android.view.KeyEvent
+import android.view.Surface
 import android.view.SurfaceView
 import android.view.View
 import android.view.ViewGroup
@@ -273,6 +276,40 @@ class PlayerActivity : Activity() {
     private var waitingForNetworkReconnect: Boolean = false
     private var unregisterNetworkRestoredListener: (() -> Unit)? = null
 
+    // Stufe 1.1 Wohnzimmer-Luxus: Nachtmodus (Dialog-Boost), 24p AFR & Binge-Preload
+    private var nightModeEnabled: Boolean = false
+    private var afr24pEnabled: Boolean = false
+    private var bingePreloadEnabled: Boolean = true
+    private var activeAudioSessionId: Int = 0
+    private var loudnessEnhancer: LoudnessEnhancer? = null
+    private var dynamicsProcessing: Any? = null
+    private var lastAppliedFrameRateHz: Float = 0f
+    private var nextEpisodeLookupDone: Boolean = false
+    private var bingeDismissedForEpisode: Boolean = false
+    @Volatile
+    private var preparedNextEpisodePayloadJson: String? = null
+    @Volatile
+    private var preparedNextEpisodeLabel: String = ""
+    private var bingeCountdownSec: Int = BluetoothAudioDelayProcessor.BINGE_COUNTDOWN_SECONDS
+    private var bingeCountdownActive: Boolean = false
+    private lateinit var bingeBannerContainer: LinearLayout
+    private lateinit var bingeBannerTitle: TextView
+    private lateinit var bingePlayNowBtn: Button
+    private val bingeCountdownRunnable = object : Runnable {
+        override fun run() {
+            if (isFinishing || isDestroyed || !bingeCountdownActive || bingeDismissedForEpisode) return
+            if (bingeCountdownSec <= 0) {
+                startPreparedNextEpisode()
+                return
+            }
+            if (::bingeBannerTitle.isInitialized) {
+                bingeBannerTitle.text = "⏭️ $preparedNextEpisodeLabel startet in ${bingeCountdownSec} s"
+            }
+            bingeCountdownSec--
+            mainHandler.postDelayed(this, 1_000L)
+        }
+    }
+
     private val mainHandler = Handler(Looper.getMainLooper())
     private val progressIoExecutor: ExecutorService = Executors.newSingleThreadExecutor { runnable ->
         Thread(runnable, "tp-player-progress-io").apply { isDaemon = true }
@@ -295,7 +332,7 @@ class PlayerActivity : Activity() {
     // Periodic 5-second local progress tracker + HUD clock updater
     private val periodicProgressTickRunnable = object : Runnable {
         override fun run() {
-            val player = exoPlayer
+        val player = exoPlayer
             if (player != null) {
                 if (!isScrubbingDebounceActive) {
                     currentPositionMs = player.currentPosition.coerceAtLeast(0L)
@@ -309,6 +346,7 @@ class PlayerActivity : Activity() {
                 // Capture position on mainHandler, execute SQLCipher write on dedicated single-thread IO executor
                 if (player.playbackState == Player.STATE_READY && player.playWhenReady) {
                     saveProgressLocallyAsync()
+                    checkAndTriggerBingePreloadIfReady()
                 }
             }
             mainHandler.postDelayed(this, PROGRESS_LOCAL_SAVE_INTERVAL_MS)
@@ -317,7 +355,7 @@ class PlayerActivity : Activity() {
 
     private val hudUpdateRunnable = object : Runnable {
         override fun run() {
-            val player = exoPlayer
+        val player = exoPlayer
             if (player != null && hudContainer.visibility == View.VISIBLE) {
                 if (!isScrubbingDebounceActive) {
                     currentPositionMs = player.currentPosition.coerceAtLeast(0L)
@@ -496,6 +534,9 @@ class PlayerActivity : Activity() {
         configureFullscreenWindow()
         audioDelayProcessor = BluetoothAudioDelayProcessor(BluetoothAudioDelayProcessor.loadAudioOffsetMs(this))
         subtitleOffsetMs = BluetoothAudioDelayProcessor.loadSubtitleOffsetMs(this)
+        nightModeEnabled = BluetoothAudioDelayProcessor.loadNightModeEnabled(this)
+        afr24pEnabled = BluetoothAudioDelayProcessor.loadAfr24pEnabled(this)
+        bingePreloadEnabled = BluetoothAudioDelayProcessor.loadBingePreloadEnabled(this)
         hdrCodecReport = inspectDisplayHdrAndCodecCapabilities()
         buildSurfaceAndOverlayUi()
         registerHardwarePauseReceiver()
@@ -984,6 +1025,10 @@ class PlayerActivity : Activity() {
             mediaSession = null
         }
 
+        mainHandler.removeCallbacks(bingeCountdownRunnable)
+        bingeCountdownActive = false
+        releaseNightModeAudioEffect()
+        resetSurfaceFrameRateIfApplied()
         val player = exoPlayer
         if (player != null) {
             exoPlayer = null
@@ -1069,8 +1114,16 @@ class PlayerActivity : Activity() {
             subtitleView.setCues(cueGroup.cues)
         }
 
+        override fun onAudioSessionIdChanged(audioSessionId: Int) {
+            activeAudioSessionId = audioSessionId
+            if (nightModeEnabled) {
+                applyNightModeAudioEffect(audioSessionId)
+            }
+        }
+
         override fun onTracksChanged(tracks: Tracks) {
             ensureGermanAudioAndForcedSubtitlesSelected(tracks)
+            maybeApply24pAfrFromTracks(tracks)
             updateTitleAndBadgesUi()
         }
 
@@ -1863,6 +1916,50 @@ class PlayerActivity : Activity() {
         trackOverlayContainer.addView(scrollView)
         rootLayout.addView(trackOverlayContainer)
 
+        // Dezentes Binge-Preload Banner unten rechts („Nächste Folge in 10 s“)
+        bingeBannerContainer = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = View.GONE
+            background = GradientDrawable().apply {
+                setColor(Color.argb(235, 15, 23, 42))
+                cornerRadius = dp(12).toFloat()
+                setStroke(dp(2), Color.parseColor("#38BDF8"))
+            }
+            setPadding(dp(16), dp(12), dp(16), dp(12))
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.BOTTOM or Gravity.END
+            ).apply {
+                rightMargin = dp(28)
+                bottomMargin = dp(86)
+            }
+        }
+        bingeBannerTitle = TextView(this).apply {
+            text = "⏭️ Nächste Folge in 10 s"
+            setTextColor(Color.WHITE)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+            typeface = Typeface.DEFAULT_BOLD
+            setPadding(0, 0, 0, dp(8))
+        }
+        val bingeBtnRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        bingePlayNowBtn = createDpadFocusableButton("▶ Jetzt abspielen") {
+            startPreparedNextEpisode()
+        }
+        val bingeDismissBtn = createDpadFocusableButton("Abbrechen") {
+            dismissBingeBanner()
+        }.apply {
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { leftMargin = dp(8) }
+        }
+        bingeBtnRow.addView(bingePlayNowBtn)
+        bingeBtnRow.addView(bingeDismissBtn)
+        bingeBannerContainer.addView(bingeBannerTitle)
+        bingeBannerContainer.addView(bingeBtnRow)
+        rootLayout.addView(bingeBannerContainer)
+
         setContentView(rootLayout)
     }
 
@@ -2182,6 +2279,65 @@ class PlayerActivity : Activity() {
         }
         trackListLinear.addView(subStepRow)
 
+        // 4. Stufe 1.1 Wohnzimmer-Luxus (Nachtmodus / Dialog-Boost, 24p AFR, Binge-Preload)
+        val luxuryHeader = TextView(this).apply {
+            text = "Wohnzimmer-Kino (Stufe 1.1)"
+            setTextColor(Color.parseColor("#38BDF8"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+            setPadding(0, dp(10), 0, dp(6))
+        }
+        trackListLinear.addView(luxuryHeader)
+
+        val btnFullLp = {
+            LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = dp(8) }
+        }
+        var nightBtnRef: Button? = null
+        val nightBtn = createDpadFocusableButton(
+            if (nightModeEnabled) "🌙 Nachtmodus / Dialog-Boost: AN ✓" else "🌙 Nachtmodus / Dialog-Boost: AUS"
+        ) {
+            nightModeEnabled = !nightModeEnabled
+            BluetoothAudioDelayProcessor.saveNightModeEnabled(this, nightModeEnabled)
+            if (nightModeEnabled) {
+                applyNightModeAudioEffect(activeAudioSessionId)
+            } else {
+                releaseNightModeAudioEffect()
+            }
+            nightBtnRef?.text = if (nightModeEnabled) "🌙 Nachtmodus / Dialog-Boost: AN ✓" else "🌙 Nachtmodus / Dialog-Boost: AUS"
+        }
+        nightBtnRef = nightBtn
+        trackListLinear.addView(nightBtn, btnFullLp())
+
+        var afrBtnRef: Button? = null
+        val afrBtn = createDpadFocusableButton(
+            if (afr24pEnabled) "🎞️ 24p Auto-Frame-Rate (AFR): AN ✓" else "🎞️ 24p Auto-Frame-Rate (AFR): AUS"
+        ) {
+            afr24pEnabled = !afr24pEnabled
+            BluetoothAudioDelayProcessor.saveAfr24pEnabled(this, afr24pEnabled)
+            if (afr24pEnabled) {
+                exoPlayer?.currentTracks?.let { maybeApply24pAfrFromTracks(it) }
+            } else {
+                resetSurfaceFrameRateIfApplied()
+            }
+            afrBtnRef?.text = if (afr24pEnabled) "🎞️ 24p Auto-Frame-Rate (AFR): AN ✓" else "🎞️ 24p Auto-Frame-Rate (AFR): AUS"
+        }
+        afrBtnRef = afrBtn
+        trackListLinear.addView(afrBtn, btnFullLp())
+
+        var bingeBtnRef: Button? = null
+        val bingeBtn = createDpadFocusableButton(
+            if (bingePreloadEnabled) "⏭️ Binge-Autoplay (Nächste Folge): AN ✓" else "⏭️ Binge-Autoplay (Nächste Folge): AUS"
+        ) {
+            bingePreloadEnabled = !bingePreloadEnabled
+            BluetoothAudioDelayProcessor.saveBingePreloadEnabled(this, bingePreloadEnabled)
+            if (!bingePreloadEnabled) dismissBingeBanner()
+            bingeBtnRef?.text = if (bingePreloadEnabled) "⏭️ Binge-Autoplay (Nächste Folge): AN ✓" else "⏭️ Binge-Autoplay (Nächste Folge): AUS"
+        }
+        bingeBtnRef = bingeBtn
+        trackListLinear.addView(bingeBtn, btnFullLp())
+
         val closeBtn = createDpadFocusableButton("Schließen (Zurück)") {
             closeTrackSelectionOverlay()
         }.apply {
@@ -2272,6 +2428,190 @@ class PlayerActivity : Activity() {
                 }
             }
         } catch (_e: Exception) {
+        }
+    }
+
+    private fun applyNightModeAudioEffect(audioSessionId: Int) {
+        if (!nightModeEnabled || audioSessionId <= 0) return
+        releaseNightModeAudioEffect()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            val appliedDp = runCatching {
+                val cfg = DynamicsProcessing.Config.Builder(
+                    DynamicsProcessing.VARIANT_FAVOR_FREQUENCY_RESOLUTION,
+                    2,
+                    false, 0,
+                    true, 3,
+                    false, 0,
+                    true
+                ).build()
+                val dp = DynamicsProcessing(0, audioSessionId, cfg)
+                dp.enabled = true
+                dynamicsProcessing = dp
+                true
+            }.getOrDefault(false)
+            if (appliedDp) return
+        }
+        runCatching {
+            val le = LoudnessEnhancer(audioSessionId)
+            le.setTargetGain(450) // +4.5 dB sanfter Dialog-Boost für 5.1->Stereo Downmix
+            le.enabled = true
+            loudnessEnhancer = le
+        }
+    }
+
+    private fun releaseNightModeAudioEffect() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            (dynamicsProcessing as? DynamicsProcessing)?.let { dp ->
+                runCatching {
+                    dp.enabled = false
+                    dp.release()
+                }
+            }
+        }
+        dynamicsProcessing = null
+        loudnessEnhancer?.let { le ->
+            runCatching {
+                le.enabled = false
+                le.release()
+            }
+        }
+        loudnessEnhancer = null
+    }
+
+    private fun maybeApply24pAfrFromTracks(tracks: Tracks) {
+        if (!afr24pEnabled || Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return
+        val videoFormat = tracks.groups
+            .firstOrNull { it.type == C.TRACK_TYPE_VIDEO && it.isSelected }
+            ?.let { grp -> (0 until grp.length).firstOrNull { grp.isTrackSelected(it) }?.let { grp.getTrackFormat(it) } }
+            ?: return
+        val fps = videoFormat.frameRate
+        if (fps <= 0f || !BluetoothAudioDelayProcessor.isCinema24pFrameRate(fps)) return
+        if (kotlin.math.abs(lastAppliedFrameRateHz - fps) < 0.05f) return
+        runCatching {
+            val surface = videoSurfaceView.holder?.surface ?: return
+            if (!surface.isValid) return
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                surface.setFrameRate(
+                    fps,
+                    Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE,
+                    Surface.CHANGE_FRAME_RATE_ONLY_IF_SEAMLESS
+                )
+            } else {
+                @Suppress("DEPRECATION")
+                surface.setFrameRate(fps, Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE)
+            }
+            lastAppliedFrameRateHz = fps
+        }
+    }
+
+    private fun resetSurfaceFrameRateIfApplied() {
+        if (lastAppliedFrameRateHz <= 0f || Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return
+        runCatching {
+            val surface = videoSurfaceView.holder?.surface
+            if (surface != null && surface.isValid) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    surface.setFrameRate(
+                        0f,
+                        Surface.FRAME_RATE_COMPATIBILITY_DEFAULT,
+                        Surface.CHANGE_FRAME_RATE_ONLY_IF_SEAMLESS
+                    )
+                } else {
+                    @Suppress("DEPRECATION")
+                    surface.setFrameRate(0f, Surface.FRAME_RATE_COMPATIBILITY_DEFAULT)
+                }
+            }
+        }
+        lastAppliedFrameRateHz = 0f
+    }
+
+    private fun checkAndTriggerBingePreloadIfReady() {
+        val isEpisode = seasonNumber > 0 && episodeNumber > 0 && mediaId.isNotEmpty()
+        if (!isEpisode || !bingePreloadEnabled) return
+        val dur = currentDurationMs
+        val pos = currentPositionMs
+        if (dur >= 60_000L && pos.toDouble() / dur.toDouble() >= 0.85 && !nextEpisodeLookupDone && !progressIoExecutor.isShutdown) {
+            nextEpisodeLookupDone = true
+            val targetEp = episodeNumber + 1
+            val targetSeason = seasonNumber
+            val mId = mediaId
+            val pId = profileId
+            val mTitle = mediaTitle
+            progressIoExecutor.execute {
+                try {
+                    val nextJsonStr = catalogDb.getMediaSourcesJson(mId, targetSeason, targetEp)
+                    val nextObj = JSONObject(nextJsonStr)
+                    if (nextObj.optBoolean("ok", false)) {
+                        val nextSources = nextObj.optJSONArray("sources")
+                        if (nextSources != null && nextSources.length() > 0) {
+                            val nextPayload = JSONObject().apply {
+                                put("schema_version", nextObj.optInt("schema_version", 1))
+                                put("media_id", mId)
+                                put("profile_id", pId)
+                                put("season", targetSeason)
+                                put("episode", targetEp)
+                                put("title", mTitle)
+                                put("resume_position_sec", 0)
+                                put("start_from_beginning", true)
+                                put("sources", nextSources)
+                            }.toString()
+                            preparedNextEpisodeLabel = String.format(Locale.US, "S%02dE%02d", targetSeason, targetEp)
+                            preparedNextEpisodePayloadJson = nextPayload
+                        }
+                    }
+                } catch (_e: Exception) {
+                }
+            }
+        }
+
+        val hasNext = !preparedNextEpisodePayloadJson.isNullOrBlank()
+        if (!bingeCountdownActive && BluetoothAudioDelayProcessor.shouldTriggerBingePrompt(
+                positionMs = pos,
+                durationMs = dur,
+                isEpisode = true,
+                hasNextEpisode = hasNext,
+                bingeEnabled = bingePreloadEnabled,
+                dismissed = bingeDismissedForEpisode
+            )
+        ) {
+            bingeCountdownActive = true
+            bingeCountdownSec = BluetoothAudioDelayProcessor.BINGE_COUNTDOWN_SECONDS
+            if (::bingeBannerContainer.isInitialized) {
+                bingeBannerContainer.visibility = View.VISIBLE
+                bingePlayNowBtn.requestFocus()
+            }
+            mainHandler.removeCallbacks(bingeCountdownRunnable)
+            mainHandler.post(bingeCountdownRunnable)
+        }
+    }
+
+    private fun dismissBingeBanner() {
+        bingeDismissedForEpisode = true
+        bingeCountdownActive = false
+        mainHandler.removeCallbacks(bingeCountdownRunnable)
+        if (::bingeBannerContainer.isInitialized) {
+            bingeBannerContainer.visibility = View.GONE
+        }
+    }
+
+    private fun startPreparedNextEpisode() {
+        val nextPayload = preparedNextEpisodePayloadJson ?: return
+        mainHandler.removeCallbacks(bingeCountdownRunnable)
+        bingeCountdownActive = false
+        if (::bingeBannerContainer.isInitialized) {
+            bingeBannerContainer.visibility = View.GONE
+        }
+        persistProgressAndDispatchWorkManager(awaitFlush = false)
+        releaseMediaSessionAndPlayerInOnStop()
+        nextEpisodeLookupDone = false
+        bingeDismissedForEpisode = false
+        preparedNextEpisodePayloadJson = null
+        val parsed = parsePlayPayloadJson(nextPayload)
+        if (parsed != null) {
+            currentPositionMs = 0L
+            shouldPlayWhenReady = true
+            initializeExoPlayerAndMediaSession()
+        } else {
+            finish()
         }
     }
 

@@ -202,7 +202,20 @@ async function runTests() {
   assert.equal(listRes.status, 200);
   assert.equal(listJson.wishes.length, 5);
 
-  // 4. Admin marks wish #1 fulfilled -> opens slots back to 4, so 6th wish now succeeds
+  // 4. Admin lists wishes & marks wish #1 fulfilled -> opens slots back to 4, so 6th wish now succeeds
+  const adminListHeaders = await signAdminHeaders('GET', '/api/v1/admin/wishes?status=open', '', adminKp.privateKey);
+  const adminListRes = await worker.fetch(
+    new Request('https://tp.example/api/v1/admin/wishes?status=open', {
+      method: 'GET',
+      headers: adminListHeaders,
+    }),
+    env,
+    { waitUntil() {} }
+  );
+  const adminListJson = (await adminListRes.json()) as any;
+  assert.equal(adminListRes.status, 200);
+  assert.equal(adminListJson.wishes.length, 5);
+
   const adminBody = JSON.stringify({ wish_id: firstWishId, status: 'fulfilled' });
   const adminHeaders = await signAdminHeaders('POST', '/api/v1/admin/wishes/status', adminBody, adminKp.privateKey);
   const fulfillRes = await worker.fetch(

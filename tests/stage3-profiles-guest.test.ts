@@ -304,7 +304,50 @@ async function runTests() {
   );
   assert.equal(afterRevokeState.status, 401);
 
-  console.log('ALL_STAGE3_PROFILES_GUEST_TESTS_PASSED (7/7)');
+  // 8. Admin lists all guest passes & revokes another guest pass via X-Admin-Sig
+  const signAdm = async (m: string, p: string, b: string) => {
+    const ts = String(Date.now());
+    const nonce = bytesToBase64Url(webcrypto.getRandomValues(new Uint8Array(16)));
+    const hBuf = await webcrypto.subtle.digest('SHA-256', new TextEncoder().encode(b));
+    const hHex = Buffer.from(hBuf).toString('hex');
+    const sig = await webcrypto.subtle.sign('Ed25519', adminKp.privateKey, new TextEncoder().encode([m, p, hHex, ts, nonce].join('\n')));
+    return {
+      'Content-Type': 'application/json',
+      'X-Admin-Timestamp': ts,
+      'X-Admin-Nonce': nonce,
+      'X-Admin-Sig': bytesToBase64Url(new Uint8Array(sig)),
+    };
+  };
+  const gp2Res = await worker.fetch(
+    new Request('https://tp.example/api/user/guest-pass/create', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${ownerToken}` },
+      body: JSON.stringify({ duration_hours: 24, label: 'Admin Revoke Test', wrapped_readonly_app_key_b64u: wrappedReadonlyAppKey }),
+    }),
+    env,
+    { waitUntil() {} }
+  );
+  const gp2Json = (await gp2Res.json()) as any;
+  assert.equal(gp2Res.status, 200);
+  const admListHdrs = await signAdm('GET', '/api/v1/admin/guest-passes', '');
+  const admListRes = await worker.fetch(
+    new Request('https://tp.example/api/v1/admin/guest-passes', { method: 'GET', headers: admListHdrs }),
+    env,
+    { waitUntil() {} }
+  );
+  const admListJson = (await admListRes.json()) as any;
+  assert.equal(admListRes.status, 200);
+  assert.ok(admListJson.guest_passes.length >= 2);
+  const admRevBody = JSON.stringify({ pass_id: gp2Json.pass_id });
+  const admRevHdrs = await signAdm('POST', '/api/v1/admin/guest-passes/revoke', admRevBody);
+  const admRevRes = await worker.fetch(
+    new Request('https://tp.example/api/v1/admin/guest-passes/revoke', { method: 'POST', headers: admRevHdrs, body: admRevBody }),
+    env,
+    { waitUntil() {} }
+  );
+  assert.equal(admRevRes.status, 200);
+
+  console.log('ALL_STAGE3_PROFILES_GUEST_TESTS_PASSED (8/8)');
 }
 
 runTests().catch((err) => {

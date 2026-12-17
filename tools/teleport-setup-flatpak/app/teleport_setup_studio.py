@@ -1275,6 +1275,15 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
         b5.connect("clicked", self._on_bot_auto_setup)
         r5.add_suffix(b5)
         grp_act.add(r5)
+
+        r6 = Adw.ActionRow(
+            title="F. Live-Smoke-Test ausführen (Stufe 1–2)",
+            subtitle="Prüft /health, /sw.js, Sicherheits-Header &amp; Bot-Webhook direkt live auf dem Worker",
+        )
+        b6 = Gtk.Button(label="Smoke-Test", valign=Gtk.Align.CENTER)
+        b6.connect("clicked", self._on_run_smoke_test)
+        r6.add_suffix(b6)
+        grp_act.add(r6)
         body.append(grp_act)
 
     # -------------------------------------------------------------------------
@@ -1674,6 +1683,48 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
         grp_mesh_heal.add(self.adm_proposals_exp)
         body.append(grp_mesh_heal)
 
+        grp_wishes = Adw.PreferencesGroup(
+            title="Wunsch-Board (E2E-verschlüsselt, lokal entschlüsselt)",
+            description="Lädt Filmwünsche deiner Nutzer vom Server und entschlüsselt sie strikt lokal mit deinem live_app_key.key.",
+        )
+        r_wish_act = Adw.ActionRow(
+            title="Offene &amp; bearbeitete Filmwünsche laden",
+            subtitle="Zero-Knowledge: Der Server sieht nur verschlüsselte 1024-B-Envelopes",
+        )
+        b_wish_load = Gtk.Button(label="Wünsche laden", valign=Gtk.Align.CENTER)
+        b_wish_load.connect("clicked", self._on_admin_list_wishes)
+        r_wish_act.add_suffix(b_wish_load)
+        grp_wishes.add(r_wish_act)
+
+        self._adm_wish_rows: List[Gtk.Widget] = []
+        self.adm_wishes_list_exp = Adw.ExpanderRow(
+            title="Geladene Filmwünsche",
+            subtitle="Noch nicht geladen — klicke oben auf „Wünsche laden“",
+        )
+        grp_wishes.add(self.adm_wishes_list_exp)
+        body.append(grp_wishes)
+
+        grp_guest = Adw.PreferencesGroup(
+            title="Gastpässe (24h / 7 Tage, widerrufbar)",
+            description="Zeigt alle aktiven, abgelaufenen und widerrufenen Read-Only-Gastpässe deiner Nutzer und erlaubt sofortigen Admin-Widerruf.",
+        )
+        r_gp_act = Adw.ActionRow(
+            title="Gastpässe aus der Cloud laden",
+            subtitle="Gastpässe sind strikt schreibgeschützt (keine Downloads/Wünsche) und jederzeit sperrbar",
+        )
+        b_gp_load = Gtk.Button(label="Gastpässe laden", valign=Gtk.Align.CENTER)
+        b_gp_load.connect("clicked", self._on_admin_list_guest_passes)
+        r_gp_act.add_suffix(b_gp_load)
+        grp_guest.add(r_gp_act)
+
+        self._adm_guest_pass_rows: List[Gtk.Widget] = []
+        self.adm_guest_passes_list_exp = Adw.ExpanderRow(
+            title="Aktive &amp; vergangene Gastpässe",
+            subtitle="Noch nicht geladen — klicke oben auf „Gastpässe laden“",
+        )
+        grp_guest.add(self.adm_guest_passes_list_exp)
+        body.append(grp_guest)
+
     # -------------------------------------------------------------------------
     # STEP 6: Notfall, Sicherungen & Diagnose
     # -------------------------------------------------------------------------
@@ -1902,6 +1953,11 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
         lan_box.append(self.lan_toggle_btn)
         self.lan_beam_status_row.add_suffix(lan_box)
         grp_lan.add(self.lan_beam_status_row)
+        r_lan_tv = Adw.ActionRow(
+            title="Empfang auf Fire TV &amp; Android TV (Stufe 5.5)",
+            subtitle="Öffne in der TV/Handy-App: ☰ Menü → 📦 Offline-Koffer &amp; Heim-WLAN-Beam → Empfänger-Modus und gib dort oben angezeigte IP:Port ein.",
+        )
+        grp_lan.add(r_lan_tv)
         body.append(grp_lan)
 
     # -------------------------------------------------------------------------
@@ -3913,6 +3969,217 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
 
         self._run_background("Einladungslink widerrufen", task)
 
+    def _on_run_smoke_test(self, _btn: Gtk.Button) -> None:
+        repo_dir = self.repo_dir_row.get_text().strip()
+        vault_dir = self.vault_dir_row.get_text().strip()
+        worker_url = self.worker_url_row.get_text().strip().rstrip("/")
+        if not worker_url.startswith("https://"):
+            self.show_toast("Bitte zuerst in Schritt 2 eine gültige https:// Server-Adresse eintragen.")
+            return
+        self.log_toggle_btn.set_active(True)
+        secrets_file = Path(vault_dir) / "cloudflare-worker-secrets.json"
+        health_secret = ""
+        try:
+            if secrets_file.is_file():
+                health_secret = str(json.loads(secrets_file.read_text(encoding="utf-8")).get("HEALTH_SECRET", "")).strip()
+        except Exception:
+            pass
+
+        def task() -> Tuple[bool, str]:
+            extra_env = {"HEALTH_SECRET": health_secret} if health_secret else None
+            rc, out = self._exec_sync_host(
+                ["node", "scripts/smoke-test-live.mjs", worker_url],
+                repo_dir,
+                extra_env,
+            )
+            pass_cnt = len(re.findall(r"^PASS:", out, flags=re.MULTILINE))
+            fail_cnt = len(re.findall(r"^FAIL:", out, flags=re.MULTILINE))
+            if rc == 0:
+                return True, f"Live-Smoke-Test bestanden ({pass_cnt} Checks OK)!"
+            return False, f"Live-Smoke-Test fehlgeschlagen ({pass_cnt} PASS, {fail_cnt} FAIL)."
+
+        self._run_background("Live-Smoke-Test", task)
+
+    def _render_loaded_wishes_ui(self, wishes: List[dict]) -> bool:
+        for old in self._adm_wish_rows:
+            self.adm_wishes_list_exp.remove(old)
+        self._adm_wish_rows.clear()
+        self.adm_wishes_list_exp.set_subtitle(
+            GLib.markup_escape_text(f"{len(wishes)} Filmwunsch/Wünsche geladen (lokal entschlüsselt)")
+        )
+        if not wishes:
+            r_empty = Adw.ActionRow(title="Keine Filmwünsche vorhanden", subtitle="Nutzer können Wünsche über das ❤️ Wunsch-Board in der App absenden.")
+            self.adm_wishes_list_exp.add_row(r_empty)
+            self._adm_wish_rows.append(r_empty)
+        else:
+            for w in wishes[:40]:
+                wid = str(w.get("wish_id") or "")
+                st = str(w.get("status") or "open")
+                badge = "🟡 Offen" if st == "open" else ("✅ Erfüllt" if st == "fulfilled" else "🚫 Abgelehnt")
+                dec = w.get("decrypted")
+                if isinstance(dec, dict):
+                    title_txt = str(dec.get("title") or dec.get("query") or dec.get("name") or wid)
+                    note_txt = str(dec.get("note") or dec.get("year") or "").strip()
+                elif isinstance(dec, str) and dec.strip():
+                    title_txt = dec.strip()[:80]
+                    note_txt = ""
+                else:
+                    err_txt = str(w.get("decrypt_error") or "Schlüssel-Version prüfen")
+                    title_txt = f"Verschlüsselt ({wid})"
+                    note_txt = f"Lokal nicht entschlüsselt: {err_txt}"
+                sub_parts = [p for p in [note_txt, f"ID: {wid}", f"Key v{w.get('key_version', 1)}"] if p]
+                row = Adw.ActionRow(
+                    title=GLib.markup_escape_text(f"{badge} · {title_txt}"),
+                    subtitle=GLib.markup_escape_text(" · ".join(sub_parts)),
+                )
+                act_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4, valign=Gtk.Align.CENTER)
+                if st != "fulfilled":
+                    b_ok = Gtk.Button(label="Erfüllt")
+                    b_ok.add_css_class("suggested-action")
+                    b_ok.connect("clicked", lambda _b, x=wid: self._on_admin_set_wish_status(x, "fulfilled"))
+                    act_box.append(b_ok)
+                if st != "dismissed":
+                    b_no = Gtk.Button(label="Ablehnen")
+                    b_no.add_css_class("destructive-action")
+                    b_no.connect("clicked", lambda _b, x=wid: self._on_admin_set_wish_status(x, "dismissed"))
+                    act_box.append(b_no)
+                if st != "open":
+                    b_re = Gtk.Button(label="Öffnen")
+                    b_re.connect("clicked", lambda _b, x=wid: self._on_admin_set_wish_status(x, "open"))
+                    act_box.append(b_re)
+                row.add_suffix(act_box)
+                self.adm_wishes_list_exp.add_row(row)
+                self._adm_wish_rows.append(row)
+        self.adm_wishes_list_exp.set_expanded(True)
+        return False
+
+    def _on_admin_list_wishes(self, _btn: Optional[Gtk.Button] = None) -> None:
+        repo_dir = self.repo_dir_row.get_text().strip()
+        vault_dir = self.vault_dir_row.get_text().strip()
+        worker_url = self.worker_url_row.get_text().strip()
+
+        def task() -> Tuple[bool, str]:
+            rc, out = self._exec_sync_host(
+                ["npx", "tsx", "scripts/admin-ops.ts", "list-wishes", "--worker-url", worker_url, "--vault-dir", vault_dir],
+                repo_dir,
+            )
+            if rc != 0:
+                return False, "Wunsch-Board konnte nicht geladen werden."
+            wishes = json.loads(out[out.find("{") :]).get("wishes") or []
+            GLib.idle_add(self._render_loaded_wishes_ui, wishes)
+            return True, f"{len(wishes)} Filmwunsch/Wünsche geladen!"
+
+        self._run_background("Wunsch-Board laden", task)
+
+    def _on_admin_set_wish_status(self, wish_id: str, new_status: str) -> None:
+        repo_dir = self.repo_dir_row.get_text().strip()
+        vault_dir = self.vault_dir_row.get_text().strip()
+        worker_url = self.worker_url_row.get_text().strip()
+
+        def task() -> Tuple[bool, str]:
+            rc, _ = self._exec_sync_host(
+                ["npx", "tsx", "scripts/admin-ops.ts", "set-wish-status", "--worker-url", worker_url, "--vault-dir", vault_dir, "--wish-id", wish_id, "--status", new_status],
+                repo_dir,
+            )
+            if rc != 0:
+                return False, "Wunsch-Status konnte nicht aktualisiert werden."
+            rc2, out2 = self._exec_sync_host(
+                ["npx", "tsx", "scripts/admin-ops.ts", "list-wishes", "--worker-url", worker_url, "--vault-dir", vault_dir],
+                repo_dir,
+            )
+            if rc2 == 0:
+                try:
+                    GLib.idle_add(self._render_loaded_wishes_ui, json.loads(out2[out2.find("{") :]).get("wishes") or [])
+                except Exception:
+                    pass
+            return True, f"Wunsch {wish_id} → {new_status}"
+
+        self._run_background("Wunsch-Status ändern", task)
+
+    def _render_loaded_guest_passes_ui(self, passes: List[dict]) -> bool:
+        for old in self._adm_guest_pass_rows:
+            self.adm_guest_passes_list_exp.remove(old)
+        self._adm_guest_pass_rows.clear()
+        self.adm_guest_passes_list_exp.set_subtitle(
+            GLib.markup_escape_text(f"{len(passes)} Gastpass/Pässe in der Datenbank")
+        )
+        if not passes:
+            r_empty = Adw.ActionRow(title="Keine Gastpässe vorhanden", subtitle="Nutzer können zeitlich begrenzte 24h-/7d-Gastpässe direkt in der App teilen.")
+            self.adm_guest_passes_list_exp.add_row(r_empty)
+            self._adm_guest_pass_rows.append(r_empty)
+        else:
+            now_ms = int(time.time() * 1000)
+            for gp in passes[:40]:
+                pid = str(gp.get("pass_id") or "")
+                lbl = str(gp.get("label") or "").strip() or "Gast-Zugang"
+                rev = int(gp.get("is_revoked") or 0) == 1
+                exp = int(gp.get("expires_at") or 0)
+                if rev:
+                    st = "🚫 Widerrufen"
+                elif exp > 0 and exp <= now_ms:
+                    st = "⏰ Abgelaufen"
+                else:
+                    rem_h = max(1, int((exp - now_ms) // 3600000)) if exp > now_ms else 0
+                    st = f"🟢 Aktiv (~{rem_h}h)"
+                dev = str(gp.get("device_id") or "")
+                sub_txt = f"ID: {pid}" + (f" · Gerät: {dev[:12]}…" if dev else " · noch nicht eingelöst")
+                row = Adw.ActionRow(
+                    title=GLib.markup_escape_text(f"{st} · {lbl}"),
+                    subtitle=GLib.markup_escape_text(sub_txt),
+                )
+                if not rev:
+                    b_rev = Gtk.Button(label="Widerrufen", valign=Gtk.Align.CENTER)
+                    b_rev.add_css_class("destructive-action")
+                    b_rev.connect("clicked", lambda _b, x=pid: self._on_admin_revoke_guest_pass(x))
+                    row.add_suffix(b_rev)
+                self.adm_guest_passes_list_exp.add_row(row)
+                self._adm_guest_pass_rows.append(row)
+        self.adm_guest_passes_list_exp.set_expanded(True)
+        return False
+
+    def _on_admin_list_guest_passes(self, _btn: Optional[Gtk.Button] = None) -> None:
+        repo_dir = self.repo_dir_row.get_text().strip()
+        vault_dir = self.vault_dir_row.get_text().strip()
+        worker_url = self.worker_url_row.get_text().strip()
+
+        def task() -> Tuple[bool, str]:
+            rc, out = self._exec_sync_host(
+                ["npx", "tsx", "scripts/admin-ops.ts", "list-guest-passes", "--worker-url", worker_url, "--vault-dir", vault_dir],
+                repo_dir,
+            )
+            if rc != 0:
+                return False, "Gastpässe konnten nicht geladen werden."
+            passes = json.loads(out[out.find("{") :]).get("guest_passes") or []
+            GLib.idle_add(self._render_loaded_guest_passes_ui, passes)
+            return True, f"{len(passes)} Gastpass/Pässe geladen!"
+
+        self._run_background("Gastpässe laden", task)
+
+    def _on_admin_revoke_guest_pass(self, pass_id: str) -> None:
+        repo_dir = self.repo_dir_row.get_text().strip()
+        vault_dir = self.vault_dir_row.get_text().strip()
+        worker_url = self.worker_url_row.get_text().strip()
+
+        def task() -> Tuple[bool, str]:
+            rc, _ = self._exec_sync_host(
+                ["npx", "tsx", "scripts/admin-ops.ts", "revoke-guest-pass", "--worker-url", worker_url, "--vault-dir", vault_dir, "--pass-id", pass_id],
+                repo_dir,
+            )
+            if rc != 0:
+                return False, "Gastpass-Widerruf fehlgeschlagen."
+            rc2, out2 = self._exec_sync_host(
+                ["npx", "tsx", "scripts/admin-ops.ts", "list-guest-passes", "--worker-url", worker_url, "--vault-dir", vault_dir],
+                repo_dir,
+            )
+            if rc2 == 0:
+                try:
+                    GLib.idle_add(self._render_loaded_guest_passes_ui, json.loads(out2[out2.find("{") :]).get("guest_passes") or [])
+                except Exception:
+                    pass
+            return True, f"Gastpass {pass_id} widerrufen!"
+
+        self._run_background("Gastpass widerrufen", task)
+
     def _on_window_close_cleanup(self, _win: Adw.ApplicationWindow) -> bool:
         self._stop_lan_beam_internal()
         return False
@@ -3939,7 +4206,7 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
         self.offline_space_row.set_subtitle(
             GLib.markup_escape_text(f"{len(src_dirs)} Titel ({used_mb:.1f} MB verschlüsselt) · {free_gb:.1f} GB frei · {brake_txt}")
         )
-        self.overview_antiban_row.set_subtitle("✅ Aktiv — 429-Auto-Pause (+20%), ≥3,5s Takt, Loop-Breaker & Invite-RL")
+        self.overview_antiban_row.set_subtitle("✅ Aktiv — 429-Auto-Pause (+20%), ≥3,5s Takt, Loop-Breaker &amp; Invite-RL")
         lan_txt = f" · 📡 LAN {self._lan_bound_endpoint}" if self._lan_bound_endpoint else ""
         self.overview_offline_row.set_subtitle(
             GLib.markup_escape_text(f"🧳 {len(src_dirs)} Titel ({used_mb:.1f} MB) · {free_gb:.1f} GB frei{lan_txt}")

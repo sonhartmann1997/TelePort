@@ -31,9 +31,14 @@ class BluetoothAudioDelayProcessor(
         const val SUB_STEP_MS = 100
 
         const val MAX_RING_BUFFER_BYTES = 256 * 1024 // 256 KiB cap for 1-GB Fire TV RAM safety
+        const val BINGE_PRELOAD_RATIO_THRESHOLD = 0.93
+        const val BINGE_COUNTDOWN_SECONDS = 10
         private const val PREFS_NAME = "teleport_player_cinema_v1"
         private const val KEY_AUDIO_OFFSET_MS = "audio_offset_ms"
         private const val KEY_SUB_OFFSET_MS = "sub_offset_ms"
+        private const val KEY_NIGHT_MODE_ENABLED = "night_mode_enabled"
+        private const val KEY_AFR_24P_ENABLED = "afr_24p_enabled"
+        private const val KEY_BINGE_PRELOAD_ENABLED = "binge_preload_enabled"
 
         fun clampAudioOffsetMs(rawMs: Int): Int {
             val snapped = (Math.round(rawMs / AUDIO_STEP_MS.toFloat()) * AUDIO_STEP_MS)
@@ -79,6 +84,60 @@ class BluetoothAudioDelayProcessor(
                 .putInt(KEY_SUB_OFFSET_MS, clamped)
                 .apply()
             return clamped
+        }
+
+        fun loadNightModeEnabled(context: Context): Boolean {
+            return context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .getBoolean(KEY_NIGHT_MODE_ENABLED, false)
+        }
+
+        fun saveNightModeEnabled(context: Context, enabled: Boolean) {
+            context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .edit()
+                .putBoolean(KEY_NIGHT_MODE_ENABLED, enabled)
+                .apply()
+        }
+
+        fun loadAfr24pEnabled(context: Context): Boolean {
+            return context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .getBoolean(KEY_AFR_24P_ENABLED, false)
+        }
+
+        fun saveAfr24pEnabled(context: Context, enabled: Boolean) {
+            context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .edit()
+                .putBoolean(KEY_AFR_24P_ENABLED, enabled)
+                .apply()
+        }
+
+        fun loadBingePreloadEnabled(context: Context): Boolean {
+            return context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .getBoolean(KEY_BINGE_PRELOAD_ENABLED, true)
+        }
+
+        fun saveBingePreloadEnabled(context: Context, enabled: Boolean) {
+            context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .edit()
+                .putBoolean(KEY_BINGE_PRELOAD_ENABLED, enabled)
+                .apply()
+        }
+
+        fun isCinema24pFrameRate(fps: Float): Boolean {
+            return fps in 23.5f..24.5f
+        }
+
+        fun shouldTriggerBingePrompt(
+            positionMs: Long,
+            durationMs: Long,
+            isEpisode: Boolean,
+            hasNextEpisode: Boolean,
+            bingeEnabled: Boolean,
+            dismissed: Boolean
+        ): Boolean {
+            if (!isEpisode || !hasNextEpisode || !bingeEnabled || dismissed) return false
+            if (durationMs < 60_000L || positionMs <= 0L) return false
+            val progressRatio = positionMs.toDouble() / durationMs.toDouble()
+            return progressRatio >= BINGE_PRELOAD_RATIO_THRESHOLD
         }
     }
 
