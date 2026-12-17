@@ -2509,8 +2509,71 @@ class MainActivity : Activity() {
             }
         }
         toggleLanBtnRef = toggleLanBtn
+
+        container.addView(
+            TextView(this).apply {
+                text = "Empfänger-Modus (z. B. Fire TV Stick im selben Heim-WLAN)"
+                setTextColor(Color.parseColor("#38BDF8"))
+                textSize = 14f
+                typeface = Typeface.DEFAULT_BOLD
+                setPadding(0, dp(14), 0, dp(4))
+            }
+        )
+        val savedPeer = LanDirectP2pClient.getPeerConfig(this)
+        val peerIpInput = EditText(this).apply {
+            hint = "Sender Heim-IP (z. B. 192.168.178.42)"
+            setText(savedPeer?.host.orEmpty())
+            setTextColor(Color.WHITE)
+            setHintTextColor(Color.parseColor("#64748B"))
+            textSize = 14f
+            isSingleLine = true
+            background = createFocusCardDrawable("#060A14", "#334155")
+            setPadding(dp(12), dp(9), dp(12), dp(9))
+        }
+        val peerPortInput = EditText(this).apply {
+            hint = "Sender Port (z. B. 41234)"
+            setText(savedPeer?.port?.takeIf { it > 0 }?.toString().orEmpty())
+            setTextColor(Color.WHITE)
+            setHintTextColor(Color.parseColor("#64748B"))
+            textSize = 14f
+            isSingleLine = true
+            inputType = InputType.TYPE_CLASS_NUMBER
+            background = createFocusCardDrawable("#060A14", "#334155")
+            setPadding(dp(12), dp(9), dp(12), dp(9))
+        }
+        val connectPeerBtn = createCinemaButton("🔗 Heim-WLAN-Beam testen & aktivieren", primary = false) {
+            val h = peerIpInput.text?.toString()?.trim().orEmpty()
+            val p = peerPortInput.text?.toString()?.trim()?.toIntOrNull() ?: 0
+            if (!LanDirectP2pServer.isPrivateRfc1918Ipv4(h) || p !in 1..65535) {
+                Toast.makeText(this, "Bitte gültige private IP (192.168.x.x / 10.x.x.x) und Port eingeben.", Toast.LENGTH_LONG).show()
+                return@createCinemaButton
+            }
+            activityScope.launch {
+                val reachable = withContext(Dispatchers.IO) {
+                    LanDirectP2pClient.probePeerReachable(h, p)
+                }
+                if (isFinishing || isDestroyed) return@launch
+                LanDirectP2pClient.savePeerConfig(this@MainActivity, h, p, enabled = true)
+                Toast.makeText(
+                    this@MainActivity,
+                    if (reachable) "Verbunden & aktiv ($h:$p) ✓" else "Gespeichert ($h:$p) — Sender gerade nicht erreichbar (Fallback auf Telegram aktiv).",
+                    Toast.LENGTH_LONG
+                ).show()
+                refreshOfflineLanUi()
+            }
+        }
+        val disablePeerBtn = createCinemaButton("Empfänger-LAN-Beam ausschalten", primary = false) {
+            LanDirectP2pClient.setPeerEnabled(this, false)
+            Toast.makeText(this, "Empfänger-LAN-Beam deaktiviert.", Toast.LENGTH_SHORT).show()
+            refreshOfflineLanUi()
+        }
+
         val closeBtn = createCinemaButton("Schließen", primary = false) { dialog.dismiss() }
         container.addView(toggleLanBtn, btnLp(dp(4)))
+        container.addView(peerIpInput, btnLp(dp(4)))
+        container.addView(peerPortInput, btnLp(dp(6)))
+        container.addView(connectPeerBtn, btnLp(dp(8)))
+        container.addView(disablePeerBtn, btnLp(dp(6)))
         container.addView(closeBtn, btnLp(dp(12)))
 
         dialog.setView(scroll)

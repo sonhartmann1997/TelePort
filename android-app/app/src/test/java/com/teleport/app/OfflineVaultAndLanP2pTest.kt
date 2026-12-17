@@ -98,4 +98,61 @@ class OfflineVaultAndLanP2pTest {
         )
         assertNull(LanDirectP2pServer.verifyLanRequestHeader(unknownHdr, allowedDevices, seenNonces, nowSec))
     }
+
+    @Test
+    fun lanDirectP2pServerAndClient_endToEndSocketTransferAndAuthReject() {
+        val dir = createTempDirectory("tp_lan_e2e_test_").toFile()
+        val server = LanDirectP2pServer()
+        try {
+            val devPriv = TeleportCrypto.randomBytes(32)
+            val pubBytes = TeleportCryptoV2.deriveEd25519PublicKeyRaw(devPriv)
+            val pubB64u = TeleportCryptoV2.encodeBase64Url(pubBytes)
+
+            val chunkFile = OfflineVaultManager.resolveEncryptedChunkFile(dir, "src_lan_movie", 0)
+            chunkFile.parentFile?.mkdirs()
+            val fullPayload = ByteArray(16384) { ((it * 7) and 0xFF).toByte() }
+            chunkFile.writeBytes(fullPayload)
+
+            val bound = server.start(
+                noBackupFilesDir = dir,
+                allowedDevicePubKeysB64u = mapOf("dev_firetv_1" to pubB64u),
+                bindHostOverride = "127.0.0.1"
+            )
+            assertNotNull(bound)
+            val (host, port) = bound!!
+
+            assertTrue(LanDirectP2pClient.probePeerReachable(host, port, allowLoopbackForTest = true))
+            val slice = LanDirectP2pClient.fetchEncryptedChunkRange(
+                host = host,
+                port = port,
+                sourceId = "src_lan_movie",
+                chunkIndex = 0,
+                offset = 1024L,
+                length = 4096L,
+                deviceId = "dev_firetv_1",
+                devicePrivSeed32 = devPriv,
+                allowLoopbackForTest = true
+            )
+            assertNotNull(slice)
+            assertEquals(4096, slice!!.size)
+            assertTrue(slice.contentEquals(fullPayload.copyOfRange(1024, 5120)))
+
+            // Unlisted device must receive null (socket closed immediately)
+            val strangerSlice = LanDirectP2pClient.fetchEncryptedChunkRange(
+                host = host,
+                port = port,
+                sourceId = "src_lan_movie",
+                chunkIndex = 0,
+                offset = 0L,
+                length = 512L,
+                deviceId = "stranger_dev",
+                devicePrivSeed32 = devPriv,
+                allowLoopbackForTest = true
+            )
+            assertNull(strangerSlice)
+        } finally {
+            server.stop()
+            dir.deleteRecursively()
+        }
+    }
 }

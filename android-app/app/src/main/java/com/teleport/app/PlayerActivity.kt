@@ -3,11 +3,15 @@ package com.teleport.app
 import android.app.Activity
 import android.app.ActivityManager
 import android.app.AlertDialog
+import android.content.BroadcastReceiver
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.ServiceConnection
 import android.content.res.Configuration
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
@@ -33,6 +37,7 @@ import android.view.WindowInsetsController
 import android.view.WindowManager
 import android.widget.Button
 import android.widget.FrameLayout
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.ScrollView
@@ -52,6 +57,8 @@ import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.audio.AudioSink
+import androidx.media3.exoplayer.audio.DefaultAudioSink
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
 import androidx.media3.extractor.DefaultExtractorsFactory
@@ -213,6 +220,29 @@ class PlayerActivity : Activity() {
     private var isScrubbingDebounceActive: Boolean = false
     private var scrubbedTargetPositionMs: Long = 0L
     private var consecutiveScrubSteps: Int = 0
+
+    // Prompt 1 Punkt 10 & Step 5.5 Kino-Feinschliff (Bluetooth Audio Delay, Sub Offset, RGB_565 Trickplay, TV-Off Pause)
+    private lateinit var audioDelayProcessor: BluetoothAudioDelayProcessor
+    private var subtitleOffsetMs: Int = 0
+    private var trickplaySpriteUri: String? = null
+    @Volatile
+    private var trickplaySpriteBitmap: Bitmap? = null
+    private lateinit var trickplayPreviewImage: ImageView
+    private var hardwarePauseReceiverRegistered: Boolean = false
+    private val hardwarePauseReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            val action = intent?.action ?: return
+            val shouldPause = when (action) {
+                Intent.ACTION_SCREEN_OFF -> true
+                AudioManager.ACTION_HDMI_AUDIO_PLUG -> intent.getIntExtra("state", 1) == 0
+                else -> false
+            }
+            if (shouldPause) {
+                exoPlayer?.pause()
+                saveProgressLocallyAsync()
+            }
+        }
+    }
 
     // Media3 Player, TrackSelector & HDMI-CEC MediaSession
     private var exoPlayer: ExoPlayer? = null
@@ -464,8 +494,11 @@ class PlayerActivity : Activity() {
         catalogDb = app.catalogDb
 
         configureFullscreenWindow()
+        audioDelayProcessor = BluetoothAudioDelayProcessor(BluetoothAudioDelayProcessor.loadAudioOffsetMs(this))
+        subtitleOffsetMs = BluetoothAudioDelayProcessor.loadSubtitleOffsetMs(this)
         hdrCodecReport = inspectDisplayHdrAndCodecCapabilities()
         buildSurfaceAndOverlayUi()
+        registerHardwarePauseReceiver()
 
         if (savedInstanceState != null) {
             savedInstancePositionOverrideMs = savedInstanceState.getLong("saved_position_ms", 0L)
@@ -596,8 +629,35 @@ class PlayerActivity : Activity() {
         updateScreenSaverProtectionFlag()
     }
 
+    private fun registerHardwarePauseReceiver() {
+        if (hardwarePauseReceiverRegistered) return
+        val filter = IntentFilter().apply {
+            addAction(Intent.ACTION_SCREEN_OFF)
+            addAction(AudioManager.ACTION_HDMI_AUDIO_PLUG)
+        }
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                registerReceiver(hardwarePauseReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
+            } else {
+                @Suppress("DEPRECATION")
+                registerReceiver(hardwarePauseReceiver, filter)
+            }
+            hardwarePauseReceiverRegistered = true
+        } catch (_e: Exception) {
+        }
+    }
+
     override fun onDestroy() {
         // Safety guard in case onDestroy() is reached without a paired onStart()/onStop()
+        if (hardwarePauseReceiverRegistered) {
+            try {
+                unregisterReceiver(hardwarePauseReceiver)
+            } catch (_e: Exception) {
+            }
+            hardwarePauseReceiverRegistered = false
+        }
+        trickplaySpriteBitmap?.recycle()
+        trickplaySpriteBitmap = null
         setPlayerActiveLock(false)
         unbindPayloadBridgeSafely()
         releaseMediaSessionAndPlayerInOnStop()
@@ -667,6 +727,11 @@ class PlayerActivity : Activity() {
             preferredSourceId = root.optString("preferred_source_id", "").trim().ifEmpty {
                 root.optJSONObject("source")?.optString("source_id", "")?.trim()?.ifEmpty { null }
             }
+            val rawTrickplay = root.optString("trickplay_sprite_uri", "").trim().ifEmpty {
+                root.optJSONObject("source")?.optString("trickplay_sprite_uri", "")?.trim().orEmpty()
+            }
+            trickplaySpriteUri = if (rawTrickplay.startsWith("https://", ignoreCase = true)) rawTrickplay else null
+            preloadOptionalRgb565TrickplayBitmap(trickplaySpriteUri)
 
             val parsedSources = ArrayList<PlayableSourceCandidate>()
             val sourcesArr = root.optJSONArray("sources")
@@ -785,7 +850,19 @@ class PlayerActivity : Activity() {
         // 2. Mandatory DefaultRenderersFactory with EXTENSION_RENDERER_MODE_ON & Decoder Fallback (Rule 1)
         //    Media3 1.9.4's default AudioSink automatically manages HDMI passthrough via AudioCapabilitiesReceiver
         //    with automatic Jellyfin FFmpeg PCM fallback (Rule 3)
-        val renderersFactory = DefaultRenderersFactory(this)
+        val renderersFactory = object : DefaultRenderersFactory(this) {
+            override fun buildAudioSink(
+                context: Context,
+                enableFloatOutput: Boolean,
+                enableAudioTrackPlaybackParams: Boolean
+            ): AudioSink {
+                return DefaultAudioSink.Builder(context)
+                    .setEnableFloatOutput(enableFloatOutput)
+                    .setEnableAudioTrackPlaybackParams(enableAudioTrackPlaybackParams)
+                    .setAudioProcessors(arrayOf(audioDelayProcessor))
+                    .build()
+            }
+        }
             .setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_ON)
             .setEnableDecoderFallback(true)
 
@@ -1692,6 +1769,15 @@ class PlayerActivity : Activity() {
         }
         hudContainer.addView(badgeTextView)
 
+        trickplayPreviewImage = ImageView(this).apply {
+            visibility = View.GONE
+            scaleType = ImageView.ScaleType.CENTER_CROP
+            layoutParams = LinearLayout.LayoutParams(dp(160), dp(90)).apply {
+                bottomMargin = dp(8)
+            }
+        }
+        hudContainer.addView(trickplayPreviewImage)
+
         seekProgressBar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
             max = 1000
             progress = 0
@@ -1717,7 +1803,7 @@ class PlayerActivity : Activity() {
         }
         controlsRow.addView(playPauseButton)
 
-        audioSubTrackButton = createDpadFocusableButton("Tonspur / Untertitel (DE)") {
+        audioSubTrackButton = createDpadFocusableButton("Tonspur / Untertitel / Sync") {
             openTrackSelectionOverlay()
         }.apply {
             val lp = LinearLayout.LayoutParams(
@@ -1880,6 +1966,16 @@ class PlayerActivity : Activity() {
         val prefix = if (isScrubbingDebounceActive) "⏩ " else ""
         timeTextView.text = "$prefix${formatTimeMs(displayedPosMs)} / ${formatTimeMs(durMs)}"
 
+        if (::trickplayPreviewImage.isInitialized) {
+            val bmp = trickplaySpriteBitmap
+            if (isScrubbingDebounceActive && bmp != null && !bmp.isRecycled) {
+                trickplayPreviewImage.setImageBitmap(bmp)
+                trickplayPreviewImage.visibility = View.VISIBLE
+            } else {
+                trickplayPreviewImage.visibility = View.GONE
+            }
+        }
+
         if (durMs > 0L) {
             val permille = ((displayedPosMs * 1000L) / durMs).coerceIn(0L, 1000L).toInt()
             seekProgressBar.progress = permille
@@ -2024,6 +2120,68 @@ class PlayerActivity : Activity() {
             }
         }
 
+        // 3. Kino-Sync (Bluetooth Audio Delay ±500 ms & Subtitle Offset ±5.0 s, Step 5.5)
+        val syncHeader = TextView(this).apply {
+            text = "Kino-Sync (Bluetooth-Audio ±500 ms & Untertitel ±5,0 s)"
+            setTextColor(Color.parseColor("#38BDF8"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+            setPadding(0, dp(12), 0, dp(6))
+        }
+        val syncStatusView = TextView(this).apply {
+            setTextColor(Color.WHITE)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
+            setPadding(0, 0, 0, dp(6))
+        }
+        fun refreshSyncLabel() {
+            val aMs = audioDelayProcessor.getOffsetMs()
+            val sMs = subtitleOffsetMs
+            syncStatusView.text = "Bluetooth-Audio-Offset: ${if (aMs >= 0) "+$aMs" else "$aMs"} ms · Untertitel-Offset: ${if (sMs >= 0) "+$sMs" else "$sMs"} ms"
+        }
+        refreshSyncLabel()
+        trackListLinear.addView(syncHeader)
+        trackListLinear.addView(syncStatusView)
+
+        val audioStepRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        val stepLp = {
+            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                rightMargin = dp(6)
+                bottomMargin = dp(8)
+            }
+        }
+        listOf(
+            "Audio -25ms" to -25,
+            "Audio 0" to Int.MIN_VALUE,
+            "Audio +25ms" to 25
+        ).forEach { (lbl, delta) ->
+            audioStepRow.addView(
+                createDpadFocusableButton(lbl) {
+                    val next = if (delta == Int.MIN_VALUE) 0 else audioDelayProcessor.getOffsetMs() + delta
+                    val saved = BluetoothAudioDelayProcessor.saveAudioOffsetMs(this, next)
+                    audioDelayProcessor.setOffsetMs(saved)
+                    refreshSyncLabel()
+                },
+                stepLp()
+            )
+        }
+        trackListLinear.addView(audioStepRow)
+
+        val subStepRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        listOf(
+            "Sub -0.1s" to -100,
+            "Sub 0" to Int.MIN_VALUE,
+            "Sub +0.1s" to 100
+        ).forEach { (lbl, delta) ->
+            subStepRow.addView(
+                createDpadFocusableButton(lbl) {
+                    val next = if (delta == Int.MIN_VALUE) 0 else subtitleOffsetMs + delta
+                    subtitleOffsetMs = BluetoothAudioDelayProcessor.saveSubtitleOffsetMs(this, next)
+                    refreshSyncLabel()
+                },
+                stepLp()
+            )
+        }
+        trackListLinear.addView(subStepRow)
+
         val closeBtn = createDpadFocusableButton("Schließen (Zurück)") {
             closeTrackSelectionOverlay()
         }.apply {
@@ -2080,6 +2238,40 @@ class PlayerActivity : Activity() {
             String.format(Locale.US, "%d:%02d:%02d", hours, minutes, seconds)
         } else {
             String.format(Locale.US, "%02d:%02d", minutes, seconds)
+        }
+    }
+
+    private fun preloadOptionalRgb565TrickplayBitmap(spriteUri: String?) {
+        val old = trickplaySpriteBitmap
+        trickplaySpriteBitmap = null
+        if (old != null && !old.isRecycled) {
+            try { old.recycle() } catch (_e: Exception) {}
+        }
+        val cleanUrl = spriteUri?.trim().orEmpty()
+        if (!cleanUrl.startsWith("https://", ignoreCase = true) || progressIoExecutor.isShutdown) return
+        try {
+            progressIoExecutor.execute {
+                try {
+                    val req = okhttp3.Request.Builder().url(cleanUrl).get().build()
+                    authClient.httpClient.newCall(req).execute().use { resp ->
+                        if (!resp.isSuccessful) return@execute
+                        val bytes = resp.body?.bytes() ?: return@execute
+                        if (bytes.size > 2 * 1024 * 1024) return@execute
+                        val opts = BitmapFactory.Options().apply {
+                            inPreferredConfig = Bitmap.Config.RGB_565
+                            inSampleSize = 2
+                        }
+                        val decoded = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
+                        if (decoded != null && !isFinishing && !isDestroyed) {
+                            trickplaySpriteBitmap = decoded
+                        } else {
+                            decoded?.recycle()
+                        }
+                    }
+                } catch (_e: Exception) {
+                }
+            }
+        } catch (_e: Exception) {
         }
     }
 

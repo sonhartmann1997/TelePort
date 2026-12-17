@@ -3,7 +3,7 @@
 const s=Number,_=String,$=Boolean,I=Array.isArray,A=Date.now,c=memoryFallback,M=ensureD1Schema,O=trackStat,K=getRawD1Binding,j=countD1Subrequest,ee=scoreTelegramFileIdValidity,Xe=normalizeExportFileIdChannel,Ie=extractExportMessageIdFromFileId,Ue=extractEpisodeVersionLabel,Nt=buildEpisodeVersionsArray,ge=enrichStreamFileRowMeta,re=normalizeCompareString,Le=formatUserRowForClient,De=setCachedTmdb,Be=getCachedTmdb,Fe=getEntityFromD1,xe=saveEntityToD1,yt=deleteEntityFromD1,Lt=getMovieFromD1,Rt=saveMovieToD1,At=getSeriesFromD1,lt=saveSeriesToD1,bs=getSeasonFromD1,Ns=saveSeasonToD1,ct=getEpisodeFilesFromD1,It=getMovieFilesFromD1,St=parseAndNormalizeTelegramChannelInput,ut=releaseExpiredChannelIngestLocksInD1;
 const d1SchemaPromiseByDb=new WeakMap;let Ee=null,ke=0,Re=0;
 const pt="20261201_v8",D1_MOVIE_TTL_MS=720*60*60*1e3,D1_SEARCH_TTL_MS=10080*60*1e3,Ne=D1_MOVIE_TTL_MS,et=D1_SEARCH_TTL_MS;
-const TELEPORT_V1_SCHEMA_VERSION=1,TELEPORT_V1_SCHEMA_CHECKSUM="v1_12_2026_teleport_v20_profiles_guest_24_tables";
+const TELEPORT_V1_SCHEMA_VERSION=1,TELEPORT_V1_SCHEMA_CHECKSUM="v1_13_2026_teleport_v20_wishes_25_tables";
 const TELEPORT_V1_DDL_STATEMENTS=[
   "PRAGMA foreign_keys = ON",
   "CREATE TABLE IF NOT EXISTS schema_migrations (version INTEGER PRIMARY KEY,name TEXT NOT NULL,applied_at INTEGER NOT NULL,checksum_sha256 TEXT NOT NULL)",
@@ -30,7 +30,9 @@ const TELEPORT_V1_DDL_STATEMENTS=[
   "CREATE TABLE IF NOT EXISTS invite_tokens (token_hash TEXT PRIMARY KEY,label TEXT NOT NULL DEFAULT '',max_uses INTEGER NOT NULL DEFAULT 1 CHECK (max_uses BETWEEN 1 AND 10),used_count INTEGER NOT NULL DEFAULT 0,is_revoked INTEGER NOT NULL DEFAULT 0 CHECK (is_revoked IN (0,1)),expires_at INTEGER NOT NULL,created_at INTEGER NOT NULL)",
   "CREATE TABLE IF NOT EXISTS user_profiles (user_hash TEXT NOT NULL,profile_id TEXT NOT NULL,key_version INTEGER NOT NULL,is_deleted INTEGER NOT NULL DEFAULT 0 CHECK (is_deleted IN (0,1)),encrypted_profile_b64u TEXT NOT NULL,updated_at INTEGER NOT NULL,PRIMARY KEY (user_hash,profile_id),FOREIGN KEY (user_hash) REFERENCES allowed_users(user_hash) ON DELETE CASCADE)",
   "CREATE TABLE IF NOT EXISTS guest_passes (pass_id TEXT PRIMARY KEY,owner_user_hash TEXT NOT NULL,token_hash TEXT NOT NULL UNIQUE,device_id TEXT NOT NULL DEFAULT '',label TEXT NOT NULL DEFAULT '',wrapped_readonly_app_key_b64u TEXT NOT NULL,is_revoked INTEGER NOT NULL DEFAULT 0 CHECK (is_revoked IN (0,1)),expires_at INTEGER NOT NULL,created_at INTEGER NOT NULL,FOREIGN KEY (owner_user_hash) REFERENCES allowed_users(user_hash) ON DELETE CASCADE)",
+  "CREATE TABLE IF NOT EXISTS media_wishes (wish_id TEXT PRIMARY KEY,user_hash TEXT NOT NULL,key_version INTEGER NOT NULL,status TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open','fulfilled','dismissed')),encrypted_wish_b64u TEXT NOT NULL,created_at INTEGER NOT NULL,updated_at INTEGER NOT NULL,FOREIGN KEY (user_hash) REFERENCES allowed_users(user_hash) ON DELETE CASCADE)",
   "CREATE INDEX IF NOT EXISTS idx_guest_passes_owner ON guest_passes (owner_user_hash,is_revoked,expires_at DESC)",
+  "CREATE INDEX IF NOT EXISTS idx_media_wishes_user_created ON media_wishes (user_hash,created_at DESC)",
   "CREATE INDEX IF NOT EXISTS idx_community_ingest_status ON community_ingest_queue (status, created_at ASC)",
   "CREATE INDEX IF NOT EXISTS idx_delivery_bots_zone ON delivery_bots (zone, is_active, mode)",
   "CREATE INDEX IF NOT EXISTS idx_mirror_proposals_status ON mirror_proposals (status, created_at ASC)",

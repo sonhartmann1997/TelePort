@@ -1244,6 +1244,7 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
     pathname === "/api/user/guest-pass" ||
     pathname === "/api/user/guest-pass/create" ||
     pathname === "/api/user/guest-pass/revoke" ||
+    pathname === "/api/wishes" ||
     pathname === "/api/stream/request-chunk" ||
     pathname === "/api/stream/request-slab" ||
     isLazySourcesRoute ||
@@ -3908,6 +3909,7 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
       watchlist: ["user_hash", "profile_id", "media_id", "revision_id", "key_version", "is_deleted", "encrypted_item_b64u", "updated_at"],
       user_profiles: ["user_hash", "profile_id", "key_version", "is_deleted", "encrypted_profile_b64u", "updated_at"],
       guest_passes: ["pass_id", "owner_user_hash", "token_hash", "device_id", "label", "wrapped_readonly_app_key_b64u", "is_revoked", "expires_at", "created_at"],
+      media_wishes: ["wish_id", "user_hash", "key_version", "status", "encrypted_wish_b64u", "created_at", "updated_at"],
       user_state_revisions: ["user_hash", "profile_id", "head_revision_id", "updated_at"],
       active_stream_chunks: ["source_id", "chunk_index", "channel_id", "bot_api_message_id", "tdlib_message_id", "byte_offset", "byte_size", "sha256", "created_at"],
       community_ingest_queue: ["id", "airlock_chat_id", "airlock_msg_id", "msg_kind", "sealed_meta_b64u", "status", "target_replicas", "replicated_refs_json", "fail_count", "last_error", "created_at", "updated_at"],
@@ -3972,6 +3974,25 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
         rawDb.prepare("UPDATE invite_tokens SET is_revoked = 1 WHERE token_hash = ?1").bind(tokenHash),
       ]);
       return tpV1JsonResponse(request, url, env, { ok: true, token_hash: tokenHash, is_revoked: 1 });
+    }
+
+    if (method === "POST" && pathname === "/api/v1/admin/wishes/status") {
+      const wishId = String(body?.wish_id || "").trim();
+      const status = String(body?.status || "").trim();
+      if (!tpV1IsValidSafeId(wishId) || (status !== "open" && status !== "fulfilled" && status !== "dismissed")) {
+        return tpV1JsonResponse(request, url, env, { ok: false, error: "INVALID_WISH_STATUS" }, 400);
+      }
+      const updRes = await d1BatchChunked(rawDb, [
+        rawDb
+          .prepare("UPDATE media_wishes SET status = ?1, updated_at = ?2 WHERE wish_id = ?3")
+          .bind(status, Date.now(), wishId),
+      ]);
+      return tpV1JsonResponse(request, url, env, {
+        ok: true,
+        wish_id: wishId,
+        status,
+        updated: Number(updRes?.[0]?.meta?.changes ?? 0) > 0,
+      });
     }
 
     if (method === "GET" && pathname === "/api/v1/admin/vault/export-page") {
@@ -5846,6 +5867,109 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
       200,
       { "Cache-Control": "private, no-store" }
     );
+  }
+
+  // 14b. Zero-Knowledge E2E Community Media Wishes Board (5.5)
+  if (
+    (method === "GET" || method === "POST") &&
+    (pathname === "/api/wishes" || pathname === "/api/v1/wishes")
+  ) {
+    if (!tpV1HasAnyAuthHeader(request)) {
+      return tpV1JsonResponse(request, url, env, { ok: false, error: "UNAUTHORIZED" }, 401);
+    }
+    const rawDb = await tpV1GetReadyDb(env);
+    if (!rawDb) {
+      return tpV1JsonResponse(request, url, env, { ok: false, error: "D1_UNAVAILABLE" }, 503);
+    }
+    if (method === "GET") {
+      const caller = await tpV1ResolveAuthenticatedCaller(request, env, rawDb);
+      if (!caller) {
+        return tpV1JsonResponse(request, url, env, { ok: false, error: "UNAUTHORIZED" }, 401);
+      }
+      const filterStatus = String(url.searchParams.get("status") || "open").trim();
+      if (typeof countD1Subrequest === "function") countD1Subrequest();
+      const wishesRes =
+        filterStatus === "all"
+          ? await rawDb
+              .prepare(
+                "SELECT wish_id, user_hash, key_version, status, encrypted_wish_b64u, created_at, updated_at FROM media_wishes ORDER BY created_at DESC LIMIT 100"
+              )
+              .all()
+          : await rawDb
+              .prepare(
+                "SELECT wish_id, user_hash, key_version, status, encrypted_wish_b64u, created_at, updated_at FROM media_wishes WHERE status = ?1 ORDER BY created_at DESC LIMIT 100"
+              )
+              .bind(filterStatus === "fulfilled" || filterStatus === "dismissed" ? filterStatus : "open")
+              .all();
+      return tpV1JsonResponse(
+        request,
+        url,
+        env,
+        { ok: true, wishes: Array.isArray(wishesRes?.results) ? wishesRes.results : [] },
+        200,
+        { "Cache-Control": "private, no-store" }
+      );
+    }
+
+    const parsedBody = await tpV1ReadJsonBodyLimited(request);
+    if (!parsedBody.ok) {
+      return tpV1JsonResponse(
+        request,
+        url,
+        env,
+        { ok: false, error: parsedBody.error, max_bytes: parsedBody.maxBytes },
+        parsedBody.status
+      );
+    }
+    const body = parsedBody.body;
+    const caller = await tpV1ResolveAuthenticatedCaller(request, env, rawDb, body);
+    if (!caller) {
+      return tpV1JsonResponse(request, url, env, { ok: false, error: "UNAUTHORIZED" }, 401);
+    }
+    if (caller.is_guest) {
+      return tpV1JsonResponse(request, url, env, { ok: false, error: "GUEST_WRITE_FORBIDDEN" }, 403);
+    }
+    if (caller.shadow_quarantine || caller.status === "shadow_quarantine") {
+      return tpV1JsonResponse(request, url, env, { ok: false, error: "SHADOW_QUARANTINE" }, 403);
+    }
+    const encryptedWish = String(body?.encrypted_wish_b64u || "").trim();
+    const keyVersion = Number(body?.key_version ?? caller.current_key_version ?? 1);
+    if (
+      !Number.isInteger(keyVersion) ||
+      keyVersion < 1 ||
+      typeof tpV14IsValidGcmEnvelopeB64u !== "function" ||
+      !tpV14IsValidGcmEnvelopeB64u(encryptedWish, 1024, false)
+    ) {
+      return tpV1JsonResponse(request, url, env, { ok: false, error: "INVALID_ENCRYPTED_WISH" }, 400);
+    }
+    const now = Date.now();
+    const sevenDaysAgo = now - 7 * 24 * 3600 * 1000;
+    const rawWishId = String(body?.wish_id || "").trim();
+    const wishId = rawWishId && tpV1IsValidSafeId(rawWishId) ? rawWishId : `w_${tpV1RandomHex(12)}`;
+
+    const insRes = await tpV1RunD1BatchWithRetry(rawDb, [
+      rawDb
+        .prepare(
+          "INSERT INTO media_wishes (wish_id, user_hash, key_version, status, encrypted_wish_b64u, created_at, updated_at) SELECT ?1, ?2, ?3, 'open', ?4, ?5, ?5 WHERE (SELECT COUNT(1) FROM media_wishes WHERE user_hash = ?2 AND status = 'open' AND created_at >= ?6) < 5"
+        )
+        .bind(wishId, caller.user_hash, keyVersion, encryptedWish, now, sevenDaysAgo),
+    ]);
+    if (Number(insRes?.[0]?.meta?.changes ?? 0) !== 1) {
+      return tpV1JsonResponse(
+        request,
+        url,
+        env,
+        { ok: false, error: "WISH_WEEKLY_LIMIT_REACHED", max_open_wishes_per_week: 5 },
+        429
+      );
+    }
+    return tpV1JsonResponse(request, url, env, {
+      ok: true,
+      wish_id: wishId,
+      status: "open",
+      key_version: keyVersion,
+      created_at: now,
+    });
   }
 
   // 15. Hardened Bot-Chat-Bridge (POST /api/stream/request-chunk & /api/v1/stream/request-chunk)

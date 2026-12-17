@@ -201,12 +201,17 @@ class LanDirectP2pServer {
     @Synchronized
     fun start(
         noBackupFilesDir: File,
-        allowedDevicePubKeysB64u: Map<String, String>
+        allowedDevicePubKeysB64u: Map<String, String>,
+        bindHostOverride: String? = null
     ): Pair<String, Int>? {
         if (running.get() && boundHost != null && boundPort > 0) {
             return boundHost!! to boundPort
         }
-        val lanIp = findLocalLanIpv4() ?: return null
+        val lanIp = if (bindHostOverride == "127.0.0.1") {
+            "127.0.0.1"
+        } else {
+            findLocalLanIpv4() ?: return null
+        }
         val sock = ServerSocket(0, 16, InetAddress.getByName(lanIp))
         serverSocket = sock
         boundHost = lanIp

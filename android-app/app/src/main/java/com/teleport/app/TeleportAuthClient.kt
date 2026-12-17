@@ -312,6 +312,8 @@ class TeleportAuthClient(
 
     private val appContext = context.applicationContext
     val httpClient: OkHttpClient = buildOkHttpClient(appContext)
+
+    fun getAppContext(): Context = appContext
     private val serverTimeOffsetMs = AtomicLong(globalServerTimeOffsetMs.get())
     private val hasSyncedClock = AtomicBoolean(globalHasSyncedClock.get())
 

@@ -951,17 +951,26 @@ class AesCtrMultiChunkDataSource(
             val remainingInChunk = chunkSpec.size - localOffset
             val bytesToReadFromChunk = minOf(maxToRead.toLong(), remainingInChunk).toInt()
 
-            val handle = ensureChunkResolvedAndRegistered(chunkSpec.index)
-
-            // Trigger 80% lookahead prefetch for Chunk k+1 as soon as read progress in Chunk k reaches 80%
-            maybeTrigger80PercentLookahead(chunkSpec, localOffset + bytesToReadFromChunk.toLong(), handle)
-
-            // Read raw bytes from TDLib sparse file strictly after verifying [downloadOffset, downloadOffset + downloadedPrefixSize)
-            val rawBytesRead = readVerifiedSparseFileBytes(
-                handle = handle,
+            var rawBytesRead = tryReadOfflineOrLanChunkBytes(
+                chunkSpec = chunkSpec,
                 localOffset = localOffset,
                 maxByteCount = bytesToReadFromChunk
             )
+            var handle: ActiveChunkHandle? = null
+            if (rawBytesRead <= 0) {
+                val tdHandle = ensureChunkResolvedAndRegistered(chunkSpec.index)
+                handle = tdHandle
+
+                // Trigger 80% lookahead prefetch for Chunk k+1 as soon as read progress in Chunk k reaches 80%
+                maybeTrigger80PercentLookahead(chunkSpec, localOffset + bytesToReadFromChunk.toLong(), tdHandle)
+
+                // Read raw bytes from TDLib sparse file strictly after verifying [downloadOffset, downloadOffset + downloadedPrefixSize)
+                rawBytesRead = readVerifiedSparseFileBytes(
+                    handle = tdHandle,
+                    localOffset = localOffset,
+                    maxByteCount = bytesToReadFromChunk
+                )
+            }
             if (rawBytesRead <= 0) {
                 return C.RESULT_END_OF_INPUT
             }
@@ -987,14 +996,16 @@ class AesCtrMultiChunkDataSource(
             }
 
             // Populate 64 KB Final-Chunk Tail-Cache in RAM when reading the end of the final chunk
-            maybePopulateFinalChunkTailCache(
-                handle = handle,
-                chunkSpec = chunkSpec,
-                readGlobalStart = currentGlobalPosition,
-                decryptedBuffer = buffer,
-                decryptedOffset = offset,
-                decryptedLength = rawBytesRead
-            )
+            if (handle != null) {
+                maybePopulateFinalChunkTailCache(
+                    handle = handle,
+                    chunkSpec = chunkSpec,
+                    readGlobalStart = currentGlobalPosition,
+                    decryptedBuffer = buffer,
+                    decryptedOffset = offset,
+                    decryptedLength = rawBytesRead
+                )
+            }
 
             currentGlobalPosition += rawBytesRead.toLong()
             bytesRemaining -= rawBytesRead.toLong()
@@ -1191,12 +1202,77 @@ class AesCtrMultiChunkDataSource(
         return effectiveLocalOffset - (effectiveLocalOffset % TeleportCrypto.CTR_BLOCK_BYTES)
     }
 
+    private fun canServeChunkWithoutTdlib(chunkSpec: StreamChunkSpec): Boolean {
+        val ctx = runCatching { authClient.getAppContext() }.getOrNull() ?: return false
+        if (findVerifiedOfflineChunkFile(ctx.noBackupFilesDir, selectedSource.sourceId, chunkSpec) != null) {
+            return true
+        }
+        val lanPeer = runCatching { LanDirectP2pClient.getPeerConfig(ctx) }.getOrNull()
+        return lanPeer != null && lanPeer.enabled &&
+            LanDirectP2pClient.probePeerReachable(lanPeer.host, lanPeer.port, timeoutMs = 450)
+    }
+
+    private fun tryReadOfflineOrLanChunkBytes(
+        chunkSpec: StreamChunkSpec,
+        localOffset: Long,
+        maxByteCount: Int
+    ): Int {
+        val ctx = runCatching { authClient.getAppContext() }.getOrNull() ?: return -1
+        // Stage 1: Verified local Offline Vault chunk
+        val vaultRead = LanDirectP2pClient.tryReadVerifiedOfflineVaultSlice(
+            noBackupFilesDir = ctx.noBackupFilesDir,
+            spec = chunkSpec,
+            sourceId = selectedSource.sourceId,
+            localOffset = localOffset,
+            maxBytes = maxByteCount,
+            dest = ioScratchArray
+        )
+        if (vaultRead > 0) return vaultRead
+
+        // Stage 2: Authenticated Household LAN Beam peer (TPLAN1, RFC1918 only)
+        val lanPeer = runCatching { LanDirectP2pClient.getPeerConfig(ctx) }.getOrNull()
+        if (lanPeer != null && lanPeer.enabled) {
+            val bytes = runCatching {
+                val id = authClient.keystoreVault.getOrCreateDeviceIdentity()
+                try {
+                    LanDirectP2pClient.fetchEncryptedChunkRange(
+                        host = lanPeer.host,
+                        port = lanPeer.port,
+                        sourceId = selectedSource.sourceId,
+                        chunkIndex = chunkSpec.index,
+                        offset = localOffset,
+                        length = maxByteCount.toLong(),
+                        deviceId = id.deviceId,
+                        devicePrivSeed32 = id.ed25519PrivateKey
+                    )
+                } finally {
+                    id.zeroizeSensitiveCopies()
+                }
+            }.getOrNull()
+            if (bytes != null && bytes.isNotEmpty()) {
+                val copyLen = minOf(bytes.size, ioScratchArray.size, maxByteCount)
+                System.arraycopy(bytes, 0, ioScratchArray, 0, copyLen)
+                return copyLen
+            }
+        }
+        return -1
+    }
+
     private fun prepareChunkAndSlidingWindowForSeek(
         targetChunkIndex: Int,
         localOffsetInChunk: Long,
         globalPosition: Long
     ) {
         checkNotInterrupted()
+
+        if (canServeChunkWithoutTdlib(selectedSource.chunks[targetChunkIndex])) {
+            cancelAllOtherActiveDownloads(exceptChunkIndex = targetChunkIndex)
+            activeChunkIndex = targetChunkIndex
+            if (selectedSource.isAes256Ctr) {
+                ensureCtrCipherAlignedAt(globalPosition, forceReinit = true)
+            }
+            return
+        }
 
         // If switching away from a previously active chunk, cancel its download & any pending lookaheads first
         cancelAllOtherActiveDownloads(exceptChunkIndex = targetChunkIndex)
@@ -1270,6 +1346,14 @@ class AesCtrMultiChunkDataSource(
      */
     private fun transitionToNextChunkSeamless(nextChunkIndex: Int) {
         checkNotInterrupted()
+        val nextSpec = selectedSource.chunks[nextChunkIndex]
+        if (canServeChunkWithoutTdlib(nextSpec)) {
+            activeChunkIndex = nextChunkIndex
+            if (selectedSource.isAes256Ctr) {
+                ensureCtrCipherAlignedAt(nextSpec.offset, forceReinit = true)
+            }
+            return
+        }
         val previousChunkIndex = activeChunkIndex
         if (previousChunkIndex != -1 && previousChunkIndex != nextChunkIndex) {
             chunkHandles[previousChunkIndex]?.let { prevHandle ->
