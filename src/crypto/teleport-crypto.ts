@@ -56,6 +56,18 @@ export function toExactArrayBuffer(bytes: Uint8Array): ArrayBuffer {
   return bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer;
 }
 
+async function withExactSecretBuffer<T>(
+  bytes: Uint8Array,
+  fn: (buf: ArrayBuffer) => Promise<T>
+): Promise<T> {
+  const buf = toExactArrayBuffer(bytes);
+  try {
+    return await fn(buf);
+  } finally {
+    new Uint8Array(buf).fill(0);
+  }
+}
+
 export function randomBytes(length: number): Uint8Array {
   const out = new Uint8Array(length);
   crypto.getRandomValues(out);
@@ -105,9 +117,12 @@ export function base64UrlToBytes(b64u: string): Uint8Array {
 }
 
 function normalizeKeyBytes(key: Uint8Array | string, expectedLength?: number, label = 'key'): Uint8Array {
-  const bytes = typeof key === 'string' ? base64UrlToBytes(key) : key;
+  const isString = typeof key === 'string';
+  const bytes = isString ? base64UrlToBytes(key) : key;
   if (expectedLength !== undefined && bytes.byteLength !== expectedLength) {
-    throw new Error(`Invalid ${label} length: expected ${expectedLength} bytes, got ${bytes.byteLength}`);
+    const actualLen = bytes.byteLength;
+    if (isString) bytes.fill(0);
+    throw new Error(`Invalid ${label} length: expected ${expectedLength} bytes, got ${actualLen}`);
   }
   return bytes;
 }
@@ -404,12 +419,8 @@ export async function hkdfSha256Bytes(
   info: Uint8Array,
   byteLength: number
 ): Promise<Uint8Array> {
-  const baseKey = await crypto.subtle.importKey(
-    'raw',
-    toExactArrayBuffer(ikm),
-    'HKDF',
-    false,
-    ['deriveBits']
+  const baseKey = await withExactSecretBuffer(ikm, (ikmBuf) =>
+    crypto.subtle.importKey('raw', ikmBuf, 'HKDF', false, ['deriveBits'])
   );
   const bits = await crypto.subtle.deriveBits(
     {
@@ -430,12 +441,8 @@ async function deriveHkdfAesGcmKey(
   info: Uint8Array,
   usages: KeyUsage[]
 ): Promise<CryptoKey> {
-  const baseKey = await crypto.subtle.importKey(
-    'raw',
-    toExactArrayBuffer(ikm),
-    'HKDF',
-    false,
-    ['deriveKey']
+  const baseKey = await withExactSecretBuffer(ikm, (ikmBuf) =>
+    crypto.subtle.importKey('raw', ikmBuf, 'HKDF', false, ['deriveKey'])
   );
   return crypto.subtle.deriveKey(
     {
@@ -496,13 +503,14 @@ export async function encryptGcmEnvelope(
   plaintext: Uint8Array | string,
   aad: string
 ): Promise<string> {
-  const keyBytes = normalizeKeyBytes(masterKey, 32, 'MasterKey');
   const shouldZeroKeyCopy = typeof masterKey === 'string';
   const shouldZeroPlainCopy = typeof plaintext === 'string';
+  let keyBytes: Uint8Array | null = null;
   let plainBytes: Uint8Array | null = null;
   let deflated: Uint8Array | null = null;
   let padded: Uint8Array | null = null;
   try {
+    keyBytes = normalizeKeyBytes(masterKey, 32, 'MasterKey');
     plainBytes = typeof plaintext === 'string' ? utf8ToBytes(plaintext) : plaintext;
     const aadBytes = utf8ToBytes(aad);
 
@@ -513,15 +521,17 @@ export async function encryptGcmEnvelope(
     const iv = randomBytes(12); // Mandatory fresh 12-byte random IV per write
     const subKey = await deriveHkdfAesGcmKey(keyBytes, salt, aadBytes, ['encrypt']);
 
-    const cipherBuf = await crypto.subtle.encrypt(
-      {
-        name: 'AES-GCM',
-        iv: toExactArrayBuffer(iv),
-        additionalData: toExactArrayBuffer(aadBytes),
-        tagLength: 128,
-      },
-      subKey,
-      toExactArrayBuffer(padded)
+    const cipherBuf = await withExactSecretBuffer(padded, (paddedBuf) =>
+      crypto.subtle.encrypt(
+        {
+          name: 'AES-GCM',
+          iv: toExactArrayBuffer(iv),
+          additionalData: toExactArrayBuffer(aadBytes),
+          tagLength: 128,
+        },
+        subKey,
+        paddedBuf
+      )
     );
     const cipherBytes = new Uint8Array(cipherBuf);
 
@@ -536,7 +546,7 @@ export async function encryptGcmEnvelope(
     if (shouldZeroPlainCopy && plainBytes) plainBytes.fill(0);
     if (deflated) deflated.fill(0);
     if (padded) padded.fill(0);
-    if (shouldZeroKeyCopy) keyBytes.fill(0);
+    if (shouldZeroKeyCopy && keyBytes) keyBytes.fill(0);
   }
 }
 
@@ -552,10 +562,11 @@ export async function decryptGcmEnvelope(
   maxInflateBytes: number = INFLATE_MAX_CATALOG_BYTES
 ): Promise<Uint8Array> {
   const cap = assertValidMaxInflateBytes(maxInflateBytes);
-  const keyBytes = normalizeKeyBytes(masterKey, 32, 'MasterKey');
   const shouldZeroKeyCopy = typeof masterKey === 'string';
+  let keyBytes: Uint8Array | null = null;
   let padded: Uint8Array | null = null;
   try {
+    keyBytes = normalizeKeyBytes(masterKey, 32, 'MasterKey');
     const envelope = base64UrlToBytes(envelopeB64u);
 
     if (envelope.byteLength < 1 + 16 + 12 + 16 + GCM_BLOCK_PAD_MULTIPLE) {
@@ -587,7 +598,7 @@ export async function decryptGcmEnvelope(
     return await inflateRaw(deflated, cap);
   } finally {
     if (padded) padded.fill(0);
-    if (shouldZeroKeyCopy) keyBytes.fill(0);
+    if (shouldZeroKeyCopy && keyBytes) keyBytes.fill(0);
   }
 }
 
@@ -633,13 +644,14 @@ export async function encryptGcmV2(
   aadV2: string,
   bucketSize: number
 ): Promise<string> {
-  const keyBytes = normalizeKeyBytes(masterKey, 32, 'MasterKey');
   const shouldZeroKeyCopy = typeof masterKey === 'string';
-  const plaintextStr = typeof plaintext === 'string' ? plaintext : bytesToUtf8(plaintext);
+  let keyBytes: Uint8Array | null = null;
   try {
+    keyBytes = normalizeKeyBytes(masterKey, 32, 'MasterKey');
+    const plaintextStr = typeof plaintext === 'string' ? plaintext : bytesToUtf8(plaintext);
     return await encryptGcmV2Envelope(plaintextStr, keyBytes, aadV2, bucketSize);
   } finally {
-    if (shouldZeroKeyCopy) keyBytes.fill(0);
+    if (shouldZeroKeyCopy && keyBytes) keyBytes.fill(0);
   }
 }
 
@@ -670,9 +682,10 @@ export async function decryptGcmEnvelopeAuto(params: {
   }
   const version = raw[0];
   if (version === ENVELOPE_VERSION_V2) {
-    const keyBytes = normalizeKeyBytes(params.masterKey, 32, 'MasterKey');
     const shouldZeroKeyCopy = typeof params.masterKey === 'string';
+    let keyBytes: Uint8Array | null = null;
     try {
+      keyBytes = normalizeKeyBytes(params.masterKey, 32, 'MasterKey');
       const plainStr = await decryptGcmV2Envelope(
         params.envelopeB64u,
         keyBytes,
@@ -682,7 +695,7 @@ export async function decryptGcmEnvelopeAuto(params: {
       );
       return utf8ToBytes(plainStr);
     } finally {
-      if (shouldZeroKeyCopy) keyBytes.fill(0);
+      if (shouldZeroKeyCopy && keyBytes) keyBytes.fill(0);
     }
   }
   if (version === TELEPORT_ENVELOPE_VERSION) {
@@ -793,22 +806,19 @@ export async function xcryptCtrChunkAtOffset(
     return new Uint8Array(0);
   }
 
-  const keyBytes = normalizeKeyBytes(streamKey, 32, 'stream_key');
   const shouldZeroKeyCopy = typeof streamKey === 'string';
+  let keyBytes: Uint8Array | null = null;
   let alignedInputCopy: Uint8Array | null = null;
   let processedBytesToZero: Uint8Array | null = null;
   try {
+    keyBytes = normalizeKeyBytes(streamKey, 32, 'stream_key');
     const offsetBig = BigInt(globalOffset);
     const intraBlockSkip = Number(offsetBig % 16n);
     const alignedOffset = globalOffset - intraBlockSkip;
     const counterBlock = computeCtrCounterBlock(streamIv, alignedOffset);
 
-    const cryptoKey = await crypto.subtle.importKey(
-      'raw',
-      toExactArrayBuffer(keyBytes),
-      { name: 'AES-CTR' },
-      false,
-      ['encrypt']
+    const cryptoKey = await withExactSecretBuffer(keyBytes, (keyBuf) =>
+      crypto.subtle.importKey('raw', keyBuf, { name: 'AES-CTR' }, false, ['encrypt'])
     );
 
     const alignedInput =
@@ -840,7 +850,7 @@ export async function xcryptCtrChunkAtOffset(
   } finally {
     if (alignedInputCopy) alignedInputCopy.fill(0);
     if (processedBytesToZero) processedBytesToZero.fill(0);
-    if (shouldZeroKeyCopy) keyBytes.fill(0);
+    if (shouldZeroKeyCopy && keyBytes) keyBytes.fill(0);
   }
 }
 
@@ -860,13 +870,18 @@ export interface KeypairResult {
  */
 export function generateEd25519Keypair(): KeypairResult {
   const privateKeyBytes = randomBytes(32);
-  const publicKeyBytes = ed25519.getPublicKey(privateKeyBytes);
-  return {
-    privateKeyBytes,
-    publicKeyBytes,
-    privateKeyB64u: bytesToBase64Url(privateKeyBytes),
-    publicKeyB64u: bytesToBase64Url(publicKeyBytes),
-  };
+  try {
+    const publicKeyBytes = ed25519.getPublicKey(privateKeyBytes);
+    return {
+      privateKeyBytes,
+      publicKeyBytes,
+      privateKeyB64u: bytesToBase64Url(privateKeyBytes),
+      publicKeyB64u: bytesToBase64Url(publicKeyBytes),
+    };
+  } catch (err) {
+    privateKeyBytes.fill(0);
+    throw err;
+  }
 }
 
 /**
@@ -874,32 +889,39 @@ export function generateEd25519Keypair(): KeypairResult {
  */
 export function generateX25519Keypair(): KeypairResult {
   const privateKeyBytes = randomBytes(32);
-  const publicKeyBytes = x25519.getPublicKey(privateKeyBytes);
-  return {
-    privateKeyBytes,
-    publicKeyBytes,
-    privateKeyB64u: bytesToBase64Url(privateKeyBytes),
-    publicKeyB64u: bytesToBase64Url(publicKeyBytes),
-  };
+  try {
+    const publicKeyBytes = x25519.getPublicKey(privateKeyBytes);
+    return {
+      privateKeyBytes,
+      publicKeyBytes,
+      privateKeyB64u: bytesToBase64Url(privateKeyBytes),
+      publicKeyB64u: bytesToBase64Url(publicKeyBytes),
+    };
+  } catch (err) {
+    privateKeyBytes.fill(0);
+    throw err;
+  }
 }
 
 export function deriveEd25519PublicKey(privateKey: Uint8Array | string): Uint8Array {
-  const privBytes = normalizeKeyBytes(privateKey, 32, 'Ed25519 private key');
   const shouldZeroPrivCopy = typeof privateKey === 'string';
+  let privBytes: Uint8Array | null = null;
   try {
+    privBytes = normalizeKeyBytes(privateKey, 32, 'Ed25519 private key');
     return ed25519.getPublicKey(privBytes);
   } finally {
-    if (shouldZeroPrivCopy) privBytes.fill(0);
+    if (shouldZeroPrivCopy && privBytes) privBytes.fill(0);
   }
 }
 
 export function deriveX25519PublicKey(privateKey: Uint8Array | string): Uint8Array {
-  const privBytes = normalizeKeyBytes(privateKey, 32, 'X25519 private key');
   const shouldZeroPrivCopy = typeof privateKey === 'string';
+  let privBytes: Uint8Array | null = null;
   try {
+    privBytes = normalizeKeyBytes(privateKey, 32, 'X25519 private key');
     return x25519.getPublicKey(privBytes);
   } finally {
-    if (shouldZeroPrivCopy) privBytes.fill(0);
+    if (shouldZeroPrivCopy && privBytes) privBytes.fill(0);
   }
 }
 
@@ -907,14 +929,15 @@ export function ed25519Sign(
   privateKey: Uint8Array | string,
   message: Uint8Array | string
 ): string {
-  const privBytes = normalizeKeyBytes(privateKey, 32, 'Ed25519 private key');
   const shouldZeroPrivCopy = typeof privateKey === 'string';
+  let privBytes: Uint8Array | null = null;
   try {
+    privBytes = normalizeKeyBytes(privateKey, 32, 'Ed25519 private key');
     const msgBytes = typeof message === 'string' ? utf8ToBytes(message) : message;
     const sigBytes = ed25519.sign(msgBytes, privBytes);
     return bytesToBase64Url(sigBytes);
   } finally {
-    if (shouldZeroPrivCopy) privBytes.fill(0);
+    if (shouldZeroPrivCopy && privBytes) privBytes.fill(0);
   }
 }
 
@@ -1106,13 +1129,15 @@ export async function wrapKeyForDeviceX25519(params: {
   deviceId: string;
   keySlot: string | number;
 }): Promise<string> {
-  const keyToWrapBytes = normalizeKeyBytes(params.rawKeyToWrap, 32, 'rawKeyToWrap');
-  const recipientPubBytes = normalizeKeyBytes(params.recipientEncPubKey, 32, 'recipientEncPubKey');
   const shouldZeroKeyCopy = typeof params.rawKeyToWrap === 'string';
-
-  const ephPriv = randomBytes(32);
+  let keyToWrapBytes: Uint8Array | null = null;
+  let ephPriv: Uint8Array | null = null;
   let sharedSecret: Uint8Array | null = null;
   try {
+    keyToWrapBytes = normalizeKeyBytes(params.rawKeyToWrap, 32, 'rawKeyToWrap');
+    const recipientPubBytes = normalizeKeyBytes(params.recipientEncPubKey, 32, 'recipientEncPubKey');
+    ephPriv = randomBytes(32);
+
     const ephPub = x25519.getPublicKey(ephPriv);
     sharedSecret = x25519.getSharedSecret(ephPriv, recipientPubBytes);
     if (timingSafeEqualBytes(sharedSecret, ZERO_32)) {
@@ -1124,15 +1149,17 @@ export async function wrapKeyForDeviceX25519(params: {
     const infoBytes = utf8ToBytes(buildX25519WrapInfo(params.userHash, params.deviceId, params.keySlot));
 
     const wrapKey = await deriveHkdfAesGcmKey(sharedSecret, hkdfSalt, infoBytes, ['encrypt']);
-    const cipherBuf = await crypto.subtle.encrypt(
-      {
-        name: 'AES-GCM',
-        iv: toExactArrayBuffer(gcmNonce),
-        additionalData: toExactArrayBuffer(infoBytes),
-        tagLength: 128,
-      },
-      wrapKey,
-      toExactArrayBuffer(keyToWrapBytes)
+    const cipherBuf = await withExactSecretBuffer(keyToWrapBytes, (keyToWrapBuf) =>
+      crypto.subtle.encrypt(
+        {
+          name: 'AES-GCM',
+          iv: toExactArrayBuffer(gcmNonce),
+          additionalData: toExactArrayBuffer(infoBytes),
+          tagLength: 128,
+        },
+        wrapKey,
+        keyToWrapBuf
+      )
     );
     const cipherBytes = new Uint8Array(cipherBuf);
 
@@ -1145,9 +1172,9 @@ export async function wrapKeyForDeviceX25519(params: {
 
     return bytesToBase64Url(envelope);
   } finally {
-    ephPriv.fill(0);
+    if (ephPriv) ephPriv.fill(0);
     if (sharedSecret) sharedSecret.fill(0);
-    if (shouldZeroKeyCopy) keyToWrapBytes.fill(0);
+    if (shouldZeroKeyCopy && keyToWrapBytes) keyToWrapBytes.fill(0);
   }
 }
 
@@ -1171,10 +1198,11 @@ export async function unwrapKeyForDeviceX25519(params: {
   const gcmNonce = envelope.subarray(49, 61);
   const cipherWithTag = envelope.subarray(61);
 
-  const recipientPrivBytes = normalizeKeyBytes(params.recipientEncPrivKey, 32, 'recipientEncPrivKey');
   const shouldZeroPrivCopy = typeof params.recipientEncPrivKey === 'string';
+  let recipientPrivBytes: Uint8Array | null = null;
   let sharedSecret: Uint8Array | null = null;
   try {
+    recipientPrivBytes = normalizeKeyBytes(params.recipientEncPrivKey, 32, 'recipientEncPrivKey');
     sharedSecret = x25519.getSharedSecret(recipientPrivBytes, ephPub);
     if (timingSafeEqualBytes(sharedSecret, ZERO_32)) {
       throw new Error("X25519 all-zero shared secret rejected");
@@ -1200,7 +1228,7 @@ export async function unwrapKeyForDeviceX25519(params: {
     return plain;
   } finally {
     if (sharedSecret) sharedSecret.fill(0);
-    if (shouldZeroPrivCopy) recipientPrivBytes.fill(0);
+    if (shouldZeroPrivCopy && recipientPrivBytes) recipientPrivBytes.fill(0);
   }
 }
 
@@ -1225,9 +1253,10 @@ export async function unwrapKeyForDeviceX25519Auto(params: {
     if (!params.activePsk || params.activePsk.byteLength !== 32) {
       throw new Error('0x02 key envelope requires a 32-byte activePsk (device_psk or pair_psk)');
     }
-    const recipientPrivBytes = normalizeKeyBytes(params.recipientEncPrivKey, 32, 'recipientEncPrivKey');
     const shouldZeroPrivCopy = typeof params.recipientEncPrivKey === 'string';
+    let recipientPrivBytes: Uint8Array | null = null;
     try {
+      recipientPrivBytes = normalizeKeyBytes(params.recipientEncPrivKey, 32, 'recipientEncPrivKey');
       const plaintext = await unwrapKeyEnvelopeV2({
         envelopeB64u: params.wrappedKeyB64u,
         recipientEncPriv32: recipientPrivBytes,
@@ -1239,7 +1268,7 @@ export async function unwrapKeyForDeviceX25519Auto(params: {
       });
       return { version: 2, plaintext };
     } finally {
-      if (shouldZeroPrivCopy) recipientPrivBytes.fill(0);
+      if (shouldZeroPrivCopy && recipientPrivBytes) recipientPrivBytes.fill(0);
     }
   }
   if (version === TELEPORT_ENVELOPE_VERSION) {
@@ -1288,15 +1317,18 @@ export async function derivePairingSasCodeV2(params: {
   deviceEncPubB64u: string;
   phoneEncPubB64u: string;
 }): Promise<string> {
-  const myPrivBytes = normalizeKeyBytes(params.myEncPrivKey, 32, 'myEncPrivKey');
-  const peerPubBytes = normalizeKeyBytes(params.peerEncPubKey, 32, 'peerEncPubKey');
-  const pairPskBytes = normalizeKeyBytes(params.pairPsk, 32, 'pairPsk');
   const shouldZeroPrivCopy = typeof params.myEncPrivKey === 'string';
   const shouldZeroPskCopy = typeof params.pairPsk === 'string';
+  let myPrivBytes: Uint8Array | null = null;
+  let pairPskBytes: Uint8Array | null = null;
   let shared: Uint8Array | null = null;
   let ikm: Uint8Array | null = null;
   let hkdfBytes: Uint8Array | null = null;
   try {
+    myPrivBytes = normalizeKeyBytes(params.myEncPrivKey, 32, 'myEncPrivKey');
+    const peerPubBytes = normalizeKeyBytes(params.peerEncPubKey, 32, 'peerEncPubKey');
+    pairPskBytes = normalizeKeyBytes(params.pairPsk, 32, 'pairPsk');
+
     shared = x25519.getSharedSecret(myPrivBytes, peerPubBytes);
     if (timingSafeEqualBytes(shared, ZERO_32)) {
       throw new Error("X25519 all-zero shared secret rejected");
@@ -1318,8 +1350,8 @@ export async function derivePairingSasCodeV2(params: {
     if (hkdfBytes) hkdfBytes.fill(0);
     if (ikm) ikm.fill(0);
     if (shared) shared.fill(0);
-    if (shouldZeroPskCopy) pairPskBytes.fill(0);
-    if (shouldZeroPrivCopy) myPrivBytes.fill(0);
+    if (shouldZeroPskCopy && pairPskBytes) pairPskBytes.fill(0);
+    if (shouldZeroPrivCopy && myPrivBytes) myPrivBytes.fill(0);
   }
 }
 
@@ -1338,12 +1370,14 @@ export async function derivePairingSasCode(params: {
   deviceEncPubB64u: string;
   phoneEncPubB64u: string;
 }): Promise<string> {
-  const myPrivBytes = normalizeKeyBytes(params.myEncPrivKey, 32, 'myEncPrivKey');
-  const peerPubBytes = normalizeKeyBytes(params.peerEncPubKey, 32, 'peerEncPubKey');
   const shouldZeroPrivCopy = typeof params.myEncPrivKey === 'string';
+  let myPrivBytes: Uint8Array | null = null;
   let ikm: Uint8Array | null = null;
   let hkdfBytes: Uint8Array | null = null;
   try {
+    myPrivBytes = normalizeKeyBytes(params.myEncPrivKey, 32, 'myEncPrivKey');
+    const peerPubBytes = normalizeKeyBytes(params.peerEncPubKey, 32, 'peerEncPubKey');
+
     ikm = x25519.getSharedSecret(myPrivBytes, peerPubBytes);
     if (timingSafeEqualBytes(ikm, ZERO_32)) {
       throw new Error("X25519 all-zero shared secret rejected");
@@ -1361,7 +1395,7 @@ export async function derivePairingSasCode(params: {
   } finally {
     if (hkdfBytes) hkdfBytes.fill(0);
     if (ikm) ikm.fill(0);
-    if (shouldZeroPrivCopy) myPrivBytes.fill(0);
+    if (shouldZeroPrivCopy && myPrivBytes) myPrivBytes.fill(0);
   }
 }
 
@@ -1382,12 +1416,8 @@ async function derivePbkdf2AesGcmKey(
   }
   const passBytes = utf8ToBytes(passphrase);
   try {
-    const baseKey = await crypto.subtle.importKey(
-      'raw',
-      toExactArrayBuffer(passBytes),
-      'PBKDF2',
-      false,
-      ['deriveKey']
+    const baseKey = await withExactSecretBuffer(passBytes, (passBuf) =>
+      crypto.subtle.importKey('raw', passBuf, 'PBKDF2', false, ['deriveKey'])
     );
     return await crypto.subtle.deriveKey(
       {
@@ -1416,22 +1446,25 @@ export async function encryptAdminPrivateKeyWithPassphrase(
   passphrase: string,
   iterations: number = ADMIN_PBKDF2_ITERATIONS
 ): Promise<string> {
-  const privBytes = normalizeKeyBytes(adminEd25519PrivateKey, 32, 'Admin Ed25519 private key');
   const shouldZeroPrivCopy = typeof adminEd25519PrivateKey === 'string';
+  let privBytes: Uint8Array | null = null;
   try {
+    privBytes = normalizeKeyBytes(adminEd25519PrivateKey, 32, 'Admin Ed25519 private key');
     const salt = randomBytes(16);
     const iv = randomBytes(12);
     const aesKey = await derivePbkdf2AesGcmKey(passphrase, salt, iterations, ['encrypt']);
 
-    const cipherBuf = await crypto.subtle.encrypt(
-      {
-        name: 'AES-GCM',
-        iv: toExactArrayBuffer(iv),
-        additionalData: toExactArrayBuffer(ADMIN_KEY_WRAP_AAD),
-        tagLength: 128,
-      },
-      aesKey,
-      toExactArrayBuffer(privBytes)
+    const cipherBuf = await withExactSecretBuffer(privBytes, (privBuf) =>
+      crypto.subtle.encrypt(
+        {
+          name: 'AES-GCM',
+          iv: toExactArrayBuffer(iv),
+          additionalData: toExactArrayBuffer(ADMIN_KEY_WRAP_AAD),
+          tagLength: 128,
+        },
+        aesKey,
+        privBuf
+      )
     );
     const cipherBytes = new Uint8Array(cipherBuf);
 
@@ -1443,7 +1476,7 @@ export async function encryptAdminPrivateKeyWithPassphrase(
 
     return bytesToBase64Url(envelope);
   } finally {
-    if (shouldZeroPrivCopy) privBytes.fill(0);
+    if (shouldZeroPrivCopy && privBytes) privBytes.fill(0);
   }
 }
 

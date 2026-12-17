@@ -314,14 +314,22 @@ object TeleportCryptoV2 {
         return mac.doFinal()
     }
 
+    private class ZeroingByteArrayOutputStream : ByteArrayOutputStream() {
+        fun wipe() {
+            Arrays.fill(buf, 0.toByte())
+            count = 0
+        }
+    }
+
     fun hkdfSha256(ikm: ByteArray, salt: ByteArray, info: ByteArray, length: Int): ByteArray {
         require(ikm.isNotEmpty()) { "Invalid HKDF IKM: must be non-empty" }
         require(length in 1..(255 * 32)) { "Invalid HKDF length: $length" }
         val effectiveSalt = if (salt.isEmpty()) ByteArray(32) else salt
         val prk = hmacSha256(effectiveSalt, ikm)
         var prev = ByteArray(0)
+        val out = ByteArray(length)
+        var succeeded = false
         try {
-            val out = ByteArray(length)
             var offset = 0
             var counter = 1
             while (offset < length) {
@@ -333,10 +341,14 @@ object TeleportCryptoV2 {
                 prev = block
                 counter++
             }
+            succeeded = true
             return out
         } finally {
             Arrays.fill(prev, 0.toByte())
             Arrays.fill(prk, 0.toByte())
+            if (!succeeded) {
+                Arrays.fill(out, 0.toByte())
+            }
         }
     }
 
@@ -389,14 +401,24 @@ object TeleportCryptoV2 {
             SecretKeySpec(key32, "AES"),
             IvParameterSpec(seek.counterBlock)
         )
-        if (seek.intraBlockSkip > 0) {
-            val skipBuf = ByteArray(seek.intraBlockSkip)
-            cipher.update(skipBuf)
-        }
+        var skipKeystream: ByteArray? = null
         val out = ByteArray(data.size)
-        val produced = cipher.doFinal(data, 0, data.size, out, 0)
-        check(produced == data.size) { "Unexpected CTR output size: $produced != ${data.size}" }
-        return out
+        var succeeded = false
+        try {
+            if (seek.intraBlockSkip > 0) {
+                val skipBuf = ByteArray(seek.intraBlockSkip)
+                skipKeystream = cipher.update(skipBuf)
+            }
+            val produced = cipher.doFinal(data, 0, data.size, out, 0)
+            check(produced == data.size) { "Unexpected CTR output size: $produced != ${data.size}" }
+            succeeded = true
+            return out
+        } finally {
+            skipKeystream?.let { Arrays.fill(it, 0.toByte()) }
+            if (!succeeded) {
+                Arrays.fill(out, 0.toByte())
+            }
+        }
     }
 
     class MediaCtrV2Material(
@@ -410,28 +432,47 @@ object TeleportCryptoV2 {
         require(mediaMasterKey32.size == RAW_KEY_BYTES) { "Invalid media_master_key length" }
         require(sourceSalt16.size == 16) { "Invalid source_salt length" }
 
-        val encKey = hkdfSha256(
-            ikm = mediaMasterKey32,
-            salt = sourceSalt16,
-            info = "teleport:v1:media-ctr:key".toByteArray(Charsets.UTF_8),
-            length = 32
-        )
-        val nonce8 = hkdfSha256(
-            ikm = mediaMasterKey32,
-            salt = sourceSalt16,
-            info = "teleport:v1:media-ctr:nonce".toByteArray(Charsets.UTF_8),
-            length = 8
-        )
-        val streamIv = ByteArray(16)
-        System.arraycopy(nonce8, 0, streamIv, 0, 8)
+        var encKey: ByteArray? = null
+        var nonce8: ByteArray? = null
+        var streamIv: ByteArray? = null
+        var kcvFull: ByteArray? = null
+        var succeeded = false
+        try {
+            val derivedEncKey = hkdfSha256(
+                ikm = mediaMasterKey32,
+                salt = sourceSalt16,
+                info = "teleport:v1:media-ctr:key".toByteArray(Charsets.UTF_8),
+                length = 32
+            )
+            encKey = derivedEncKey
+            val derivedNonce8 = hkdfSha256(
+                ikm = mediaMasterKey32,
+                salt = sourceSalt16,
+                info = "teleport:v1:media-ctr:nonce".toByteArray(Charsets.UTF_8),
+                length = 8
+            )
+            nonce8 = derivedNonce8
+            val builtStreamIv = ByteArray(16)
+            System.arraycopy(derivedNonce8, 0, builtStreamIv, 0, 8)
+            streamIv = builtStreamIv
 
-        val kcvFull = hmacSha256(
-            key = mediaMasterKey32,
-            "teleport:v1:kcv:".toByteArray(Charsets.UTF_8),
-            sourceSalt16
-        )
-        val kcv = kcvFull.copyOfRange(0, 16)
-        return MediaCtrV2Material(encKey, nonce8, streamIv, kcv)
+            val fullMac = hmacSha256(
+                key = mediaMasterKey32,
+                "teleport:v1:kcv:".toByteArray(Charsets.UTF_8),
+                sourceSalt16
+            )
+            kcvFull = fullMac
+            val kcv = fullMac.copyOfRange(0, 16)
+            succeeded = true
+            return MediaCtrV2Material(derivedEncKey, derivedNonce8, builtStreamIv, kcv)
+        } finally {
+            kcvFull?.let { Arrays.fill(it, 0.toByte()) }
+            if (!succeeded) {
+                encKey?.let { Arrays.fill(it, 0.toByte()) }
+                nonce8?.let { Arrays.fill(it, 0.toByte()) }
+                streamIv?.let { Arrays.fill(it, 0.toByte()) }
+            }
+        }
     }
 
     fun verifyKeyCheckValue(
@@ -447,7 +488,13 @@ object TeleportCryptoV2 {
             "teleport:v1:kcv:".toByteArray(Charsets.UTF_8),
             sourceSalt16
         )
-        return constantTimeEquals(kcvFull.copyOfRange(0, 16), expectedKcv16)
+        val kcvPrefix = kcvFull.copyOfRange(0, 16)
+        return try {
+            constantTimeEquals(kcvPrefix, expectedKcv16)
+        } finally {
+            Arrays.fill(kcvFull, 0.toByte())
+            Arrays.fill(kcvPrefix, 0.toByte())
+        }
     }
 
     // =========================================================================
@@ -690,25 +737,31 @@ object TeleportCryptoV2 {
             "Invalid bucketSize: $bucketSize"
         }
         val deflater = Deflater(Deflater.DEFAULT_COMPRESSION, true)
+        val baos = ZeroingByteArrayOutputStream()
+        val buf = ByteArray(4096)
         val deflated = try {
             deflater.setInput(plaintextUtf8)
             deflater.finish()
-            val baos = ByteArrayOutputStream()
-            val buf = ByteArray(4096)
             while (!deflater.finished()) {
                 val n = deflater.deflate(buf)
                 if (n > 0) baos.write(buf, 0, n)
             }
             baos.toByteArray()
         } finally {
+            Arrays.fill(buf, 0.toByte())
+            baos.wipe()
             deflater.end()
         }
-        val rawLen = 4 + deflated.size
-        val paddedLen = maxOf(bucketSize, ((rawLen + bucketSize - 1) / bucketSize) * bucketSize)
-        val out = ByteArray(paddedLen) // zero-filled
-        ByteBuffer.wrap(out).order(ByteOrder.BIG_ENDIAN).putInt(0, deflated.size)
-        System.arraycopy(deflated, 0, out, 4, deflated.size)
-        return out
+        return try {
+            val rawLen = 4 + deflated.size
+            val paddedLen = maxOf(bucketSize, ((rawLen + bucketSize - 1) / bucketSize) * bucketSize)
+            val out = ByteArray(paddedLen) // zero-filled
+            ByteBuffer.wrap(out).order(ByteOrder.BIG_ENDIAN).putInt(0, deflated.size)
+            System.arraycopy(deflated, 0, out, 4, deflated.size)
+            out
+        } finally {
+            Arrays.fill(deflated, 0.toByte())
+        }
     }
 
     fun unpackBucketPaddedDeflate(
@@ -741,10 +794,10 @@ object TeleportCryptoV2 {
             throw SecurityException("GCM_V2_INCOMPLETE_DEFLATE")
         }
         val inflater = Inflater(true)
+        val baos = ZeroingByteArrayOutputStream()
+        val buf = ByteArray(4096)
         return try {
             inflater.setInput(padded, 4, deflateLen)
-            val baos = ByteArrayOutputStream()
-            val buf = ByteArray(4096)
             var total = 0
             var dummyFed = false
             while (!inflater.finished()) {
@@ -784,6 +837,8 @@ object TeleportCryptoV2 {
             }
             baos.toByteArray()
         } finally {
+            Arrays.fill(buf, 0.toByte())
+            baos.wipe()
             inflater.end()
         }
     }
@@ -797,8 +852,11 @@ object TeleportCryptoV2 {
         nonce12: ByteArray = ByteArray(GCM_NONCE_BYTES).also { secureRandom.nextBytes(it) }
     ): String {
         val mat = deriveGcmV2KeyMaterial(masterKey32, salt16, aadUtf8)
+        var plainBytes: ByteArray? = null
+        var padded: ByteArray? = null
         try {
-            val padded = packBucketPaddedDeflate(plaintextUtf8.toByteArray(Charsets.UTF_8), bucketSize)
+            plainBytes = plaintextUtf8.toByteArray(Charsets.UTF_8)
+            padded = packBucketPaddedDeflate(plainBytes, bucketSize)
             val ctWithTag = encryptGcmV2Raw(mat.subkey, nonce12, aadUtf8, padded)
             val env = ByteArray(1 + GCM_SALT_BYTES + GCM_NONCE_BYTES + GCM_KCOMMIT_BYTES + ctWithTag.size)
             env[0] = ENVELOPE_VERSION_V2
@@ -809,6 +867,8 @@ object TeleportCryptoV2 {
             return encodeBase64Url(env)
         } finally {
             Arrays.fill(mat.subkey, 0.toByte())
+            plainBytes?.let { Arrays.fill(it, 0.toByte()) }
+            padded?.let { Arrays.fill(it, 0.toByte()) }
         }
     }
 
@@ -844,15 +904,19 @@ object TeleportCryptoV2 {
         val ctWithTag = raw.copyOfRange(45, raw.size)
 
         val mat = deriveGcmV2KeyMaterial(masterKey32, salt16, aadUtf8)
+        var padded: ByteArray? = null
+        var inflated: ByteArray? = null
         try {
             if (!constantTimeEquals(envKcommit, mat.kcommit)) {
                 throw SecurityException("GCM_V2_KCOMMIT_MISMATCH")
             }
-            val padded = decryptGcmV2Raw(mat.subkey, nonce12, aadUtf8, ctWithTag)
-            val inflated = unpackBucketPaddedDeflate(padded, bucketSize, maxInflateBytes)
+            padded = decryptGcmV2Raw(mat.subkey, nonce12, aadUtf8, ctWithTag)
+            inflated = unpackBucketPaddedDeflate(padded, bucketSize, maxInflateBytes)
             return decodeUtf8Strict(inflated)
         } finally {
             Arrays.fill(mat.subkey, 0.toByte())
+            padded?.let { Arrays.fill(it, 0.toByte()) }
+            inflated?.let { Arrays.fill(it, 0.toByte()) }
         }
     }
 
@@ -1003,8 +1067,8 @@ object TeleportCryptoV2 {
                 Arrays.fill(actualEphPriv, 0.toByte())
             }
         }
-        val ephPubB64u = encodeBase64Url(ephPub32)
         val mat = try {
+            val ephPubB64u = encodeBase64Url(ephPub32)
             deriveX25519DualWrapMaterial(
                 x25519Shared32 = shared,
                 activePsk32 = activePsk32,

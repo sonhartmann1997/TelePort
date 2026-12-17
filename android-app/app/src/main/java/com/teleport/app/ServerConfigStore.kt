@@ -401,19 +401,22 @@ object ServerConfigStore {
 
         val liveAppKey = resolveLiveAppKey(kv)
             ?: throw SecurityException("HYDRA_LIVE_APP_KEY_MISSING:v$kv")
-        val packed = TeleportCryptoV2.decodeBase64Url(payloadB64u)
-        if (packed.size < 16 + 12 + 16 + 2) {
-            throw SecurityException("HYDRA_TP1_PAYLOAD_TOO_SHORT")
-        }
-        val salt = packed.copyOfRange(0, 16)
-        val iv = packed.copyOfRange(16, 28)
-        val ct = packed.copyOfRange(28, packed.size)
-        val infoBytes = "v1.5|failover|$kv".toByteArray(Charsets.UTF_8)
-        val aesKeyBytes = TeleportCrypto.hkdfSha256(liveAppKey, salt, infoBytes, 32)
+        var aesKeyBytes: ByteArray? = null
         var plainBytes: ByteArray? = null
         try {
+            val packed = TeleportCryptoV2.decodeBase64Url(payloadB64u)
+            if (packed.size < 16 + 12 + 16 + 2) {
+                throw SecurityException("HYDRA_TP1_PAYLOAD_TOO_SHORT")
+            }
+            val salt = packed.copyOfRange(0, 16)
+            val iv = packed.copyOfRange(16, 28)
+            val ct = packed.copyOfRange(28, packed.size)
+            val infoBytes = "v1.5|failover|$kv".toByteArray(Charsets.UTF_8)
+            val derivedAesKey = TeleportCrypto.hkdfSha256(liveAppKey, salt, infoBytes, 32)
+            aesKeyBytes = derivedAesKey
+
             val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-            cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(aesKeyBytes, "AES"), GCMParameterSpec(128, iv))
+            cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(derivedAesKey, "AES"), GCMParameterSpec(128, iv))
             cipher.updateAAD(infoBytes)
             plainBytes = cipher.doFinal(ct)
             val json = org.json.JSONObject(String(plainBytes, Charsets.UTF_8))
@@ -434,7 +437,8 @@ object ServerConfigStore {
             if (validOrigins.isEmpty()) throw SecurityException("HYDRA_TP1_INVALID_ORIGINS")
             return HydraFailoverAnchor(keyVersion = kv, seq = seq, origins = validOrigins, tsSec = ts)
         } finally {
-            aesKeyBytes.fill(0)
+            liveAppKey.fill(0)
+            aesKeyBytes?.fill(0)
             plainBytes?.fill(0)
         }
     }
@@ -508,27 +512,39 @@ object ServerConfigStore {
         }
         val liveAppKey = resolveLiveAppKey(kv)
             ?: throw SecurityException("TPDB_LIVE_APP_KEY_MISSING:v$kv")
-        val infoBytes = "v1.5|emergency-db|$kv".toByteArray(Charsets.UTF_8)
-        val aadBytes = "v1.5|emergency-db|$kv|$rev".toByteArray(Charsets.UTF_8)
-        val aesKeyBytes = TeleportCrypto.hkdfSha256(liveAppKey, salt, infoBytes, 32)
+        val maxInflateBytes = 4 * 1024 * 1024 // 4 MiB safety cap (CONTRACT.md catalog deflate bound)
+        var aesKeyBytes: ByteArray? = null
         var compressed: ByteArray? = null
         var plainBytes: ByteArray? = null
+        val chunk = ByteArray(8192)
         val inflater = Inflater(true)
         try {
+            val infoBytes = "v1.5|emergency-db|$kv".toByteArray(Charsets.UTF_8)
+            val aadBytes = "v1.5|emergency-db|$kv|$rev".toByteArray(Charsets.UTF_8)
+            val derivedAesKey = TeleportCrypto.hkdfSha256(liveAppKey, salt, infoBytes, 32)
+            aesKeyBytes = derivedAesKey
+
             val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-            cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(aesKeyBytes, "AES"), GCMParameterSpec(128, iv))
+            cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(derivedAesKey, "AES"), GCMParameterSpec(128, iv))
             cipher.updateAAD(aadBytes)
             compressed = cipher.doFinal(snapshotBytes.copyOfRange(headerLen, unsignedLen))
             inflater.setInput(compressed)
             val baos = java.io.ByteArrayOutputStream()
-            val chunk = ByteArray(8192)
+            var totalInflated = 0
             while (!inflater.finished()) {
                 val n = inflater.inflate(chunk)
                 if (n == 0) {
                     if (inflater.needsInput() || inflater.needsDictionary()) break
                 } else {
+                    totalInflated += n
+                    if (totalInflated > maxInflateBytes) {
+                        throw SecurityException("TPDB_INFLATE_LIMIT_EXCEEDED")
+                    }
                     baos.write(chunk, 0, n)
                 }
+            }
+            if (!inflater.finished()) {
+                throw SecurityException("TPDB_INCOMPLETE_DEFLATE")
             }
             plainBytes = baos.toByteArray()
             return EmergencyCatalogSnapshot(
@@ -538,9 +554,11 @@ object ServerConfigStore {
             )
         } finally {
             inflater.end()
-            aesKeyBytes.fill(0)
+            liveAppKey.fill(0)
+            aesKeyBytes?.fill(0)
             compressed?.fill(0)
             plainBytes?.fill(0)
+            chunk.fill(0)
         }
     }
 }

@@ -746,7 +746,9 @@ class TeleportOfflineShellManager(
     if (!window.TelePortNative || typeof window.TelePortNative.getNativeAuthStatus !== 'function') return;
     try {
       var st = JSON.parse(window.TelePortNative.getNativeAuthStatus());
-      var pairedText = st.paired ? ('🟢 Schlüssel bereit (' + (st.catalog_count || 0) + ' Titel · v' + st.current_key_version + ')') : '🔴 Schlüssel fehlt';
+      var pairedText = st.clock_not_synced
+        ? '⏳ Warte auf Zeitsynchronisation (NTP)…'
+        : (st.paired ? ('🟢 Schlüssel bereit (' + (st.catalog_count || 0) + ' Titel · v' + st.current_key_version + ')') : '🔴 Schlüssel fehlt');
       var tdText = st.tdlib_authorized ? '🟢 Telegram verbunden' : '🔴 Telegram-Login nötig';
       document.getElementById('statusText').textContent =
         '🟠 Offline-Modus · ' + tdText + ' · ' + pairedText;

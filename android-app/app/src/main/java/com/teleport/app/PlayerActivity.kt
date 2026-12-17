@@ -662,6 +662,9 @@ class PlayerActivity : Activity() {
                                             season = parsedResume.season,
                                             episode = parsedResume.episode
                                         )
+                                    } catch (_clockErr: TeleportKeystoreVault.Companion.ClockNotSyncedException) {
+                                        // Do not poison cachedUserHash while Fire TV clock awaits NTP sync
+                                        0
                                     } catch (_e: Exception) {
                                         0
                                     }
@@ -762,7 +765,7 @@ class PlayerActivity : Activity() {
             savedInstancePlayWhenReadyOverride = savedInstanceState.getBoolean("saved_play_when_ready", true)
         }
 
-        playbackSessionToken = intent?.getStringExtra(MainActivity.EXTRA_PLAYBACK_SESSION_TOKEN)
+        playbackSessionToken = intent?.getStringExtra(MainActivity.EXTRA_PLAYBACK_SESSION_HANDLE)
         val token = playbackSessionToken?.trim().orEmpty()
         if (token.isEmpty()) {
             finish()
@@ -1630,6 +1633,9 @@ class PlayerActivity : Activity() {
                 )
             }
             savedRow
+        } catch (_clockErr: TeleportKeystoreVault.Companion.ClockNotSyncedException) {
+            // Skip DB write while clock is pre-NTP; avoids misattributing progress to local_unpaired
+            null
         } catch (_e: Exception) {
             null
         }

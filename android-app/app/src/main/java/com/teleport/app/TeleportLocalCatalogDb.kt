@@ -49,7 +49,7 @@ class TeleportLocalCatalogDb(
         private const val MAX_RETRY_ATTEMPTS = 4
         private const val BASE_BACKOFF_MS = 1200L
         private const val MAX_BACKOFF_MS = 30_000L
-        private const val META_KEY_LEGACY_SOURCES_CLEANED = "legacy_plaintext_sources_cleaned"
+        private const val META_FLAG_LEGACY_SOURCES_CLEANED = "legacy_plaintext_sources_cleaned"
         private val jitterRandom = SecureRandom()
 
         fun computeSyncProgressPercent(
@@ -258,7 +258,7 @@ class TeleportLocalCatalogDb(
             )
             val alreadyCleaned = db.query(
                 "SELECT meta_value FROM local_db_meta WHERE meta_key = ? LIMIT 1",
-                arrayOf(META_KEY_LEGACY_SOURCES_CLEANED)
+                arrayOf(META_FLAG_LEGACY_SOURCES_CLEANED)
             ).use { cursor ->
                 cursor.moveToFirst() && cursor.getString(0) == "1"
             }
@@ -277,7 +277,7 @@ class TeleportLocalCatalogDb(
             }
 
             val cv = ContentValues().apply {
-                put("meta_key", META_KEY_LEGACY_SOURCES_CLEANED)
+                put("meta_key", META_FLAG_LEGACY_SOURCES_CLEANED)
                 put("meta_value", "1")
             }
             db.insert("local_db_meta", SQLiteDatabase.CONFLICT_REPLACE, cv)
@@ -1203,6 +1203,7 @@ class TeleportLocalCatalogDb(
     ): BatchApplyOutcome {
         return synchronized(dbLock) {
         val liveAppKeys = keystoreVault.getAllLiveAppKeys()
+        try {
         var upserted = 0
         var deleted = 0
         var sourcesUpserted = 0
@@ -1445,6 +1446,8 @@ class TeleportLocalCatalogDb(
             )
         } finally {
             db.endTransaction()
+        }
+        } finally {
             liveAppKeys.values.forEach { java.util.Arrays.fill(it, 0.toByte()) }
         }
         }

@@ -67,7 +67,7 @@ class AccountKeepAliveWorker(
         const val PLAYER_LOCK_FILENAME = "player_active.lock"
         private const val KEY_SLOTS_JSON = "slots_json"
         private const val KEY_DB_KEY_PREFIX = "enc_db_key_"
-        private const val KEYSTORE_ALIAS = "teleport_v15_keepalive_db_v1"
+        private const val VAULT_STORE_ALIAS = "teleport_v15_keepalive_db_v1"
         private const val ANDROID_KEYSTORE = "AndroidKeyStore"
         private const val PLAYER_LOCK_STALE_MS = 15L * 60L * 1000L
         private val SLOT_ID_REGEX = Regex("^[a-zA-Z0-9_-]{1,32}$")
@@ -217,17 +217,17 @@ class AccountKeepAliveWorker(
         }
 
         private fun getOrCreateSlotDbKey(context: Context, slotId: String): ByteArray {
-            require(System.currentTimeMillis() >= BuildConfig.BUILD_TIMESTAMP_MS) {
-                "ClockNotSyncedException: refusing Keystore access before BUILD_TIMESTAMP_MS"
-            }
+            TelePortApplication.from(context)
+                .keystoreVault
+                .ensureClockValidForExternalKeystore()
             val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             val ks = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
-            var secretKey = (ks.getEntry(KEYSTORE_ALIAS, null) as? KeyStore.SecretKeyEntry)?.secretKey
+            var secretKey = (ks.getEntry(VAULT_STORE_ALIAS, null) as? KeyStore.SecretKeyEntry)?.secretKey
             if (secretKey == null) {
                 val gen = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, ANDROID_KEYSTORE)
                 gen.init(
                     KeyGenParameterSpec.Builder(
-                        KEYSTORE_ALIAS,
+                        VAULT_STORE_ALIAS,
                         KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT
                     )
                         .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
@@ -248,18 +248,24 @@ class AccountKeepAliveWorker(
                     dec.init(Cipher.DECRYPT_MODE, secretKey, GCMParameterSpec(128, iv))
                     val raw = dec.doFinal(ct)
                     if (raw.size == 32) return raw
+                    raw.fill(0)
                 }
             }
 
             val newKey = TeleportCrypto.randomBytes(32)
-            val enc = Cipher.getInstance("AES/GCM/NoPadding")
-            enc.init(Cipher.ENCRYPT_MODE, secretKey)
-            val ct = enc.doFinal(newKey)
-            val combined = ByteArray(12 + ct.size)
-            System.arraycopy(enc.iv, 0, combined, 0, 12)
-            System.arraycopy(ct, 0, combined, 12, ct.size)
-            prefs.edit().putString(KEY_DB_KEY_PREFIX + slotId, TeleportCrypto.encodeBase64Url(combined)).apply()
-            return newKey
+            try {
+                val enc = Cipher.getInstance("AES/GCM/NoPadding")
+                enc.init(Cipher.ENCRYPT_MODE, secretKey)
+                val ct = enc.doFinal(newKey)
+                val combined = ByteArray(12 + ct.size)
+                System.arraycopy(enc.iv, 0, combined, 0, 12)
+                System.arraycopy(ct, 0, combined, 12, ct.size)
+                prefs.edit().putString(KEY_DB_KEY_PREFIX + slotId, TeleportCrypto.encodeBase64Url(combined)).apply()
+                return newKey
+            } catch (err: Throwable) {
+                newKey.fill(0)
+                throw err
+            }
         }
     }
 
@@ -272,10 +278,13 @@ class AccountKeepAliveWorker(
             return@withContext Result.success()
         }
 
-        val creds = TelePortApplication.from(applicationContext)
-            .keystoreVault
-            .resolveEffectiveTdLibCredentials()
-            ?: return@withContext Result.retry()
+        val creds = try {
+            TelePortApplication.from(applicationContext)
+                .keystoreVault
+                .resolveEffectiveTdLibCredentials()
+        } catch (_clockErr: TeleportKeystoreVault.Companion.ClockNotSyncedException) {
+            return@withContext Result.retry()
+        } ?: return@withContext Result.retry()
 
         val fmt = SimpleDateFormat("dd.MM.yyyy HH:mm", Locale.GERMANY)
         for ((index, slot) in slots.withIndex()) {
@@ -289,6 +298,8 @@ class AccountKeepAliveWorker(
             }
             val wokenOk = try {
                 wakeSingleSlotSequentially(slot.slotId, slotDir, creds.apiId, creds.apiHash)
+            } catch (_clockErr: TeleportKeystoreVault.Companion.ClockNotSyncedException) {
+                return@withContext Result.retry()
             } catch (_e: Exception) {
                 false
             }
@@ -332,50 +343,50 @@ class AccountKeepAliveWorker(
         val dbDir = File(slotDir, "db").apply { mkdirs() }
         val filesDir = File(slotDir, "files").apply { mkdirs() }
         val encKey = getOrCreateSlotDbKey(applicationContext, slotId)
-        val readyDeferred = CompletableDeferred<Boolean>()
-        val closedDeferred = CompletableDeferred<Boolean>()
-        var clientRef: Client? = null
+        return try {
+            val readyDeferred = CompletableDeferred<Boolean>()
+            val closedDeferred = CompletableDeferred<Boolean>()
+            var clientRef: Client? = null
 
-        val updatesHandler = Client.ResultHandler { obj ->
-            if (obj is TdApi.UpdateAuthorizationState) {
-                when (obj.authorizationState) {
-                    is TdApi.AuthorizationStateWaitTdlibParameters -> {
-                        val params = TdApi.SetTdlibParameters().apply {
-                            useTestDc = false
-                            databaseDirectory = dbDir.absolutePath
-                            filesDirectory = filesDir.absolutePath
-                            databaseEncryptionKey = encKey
-                            useFileDatabase = false
-                            useChatInfoDatabase = false
-                            useMessageDatabase = false
-                            useSecretChats = false
-                            this.apiId = apiId
-                            this.apiHash = apiHash
-                            systemLanguageCode = Locale.getDefault().language.ifEmpty { "de" }
-                            deviceModel = (Build.MODEL ?: "").ifEmpty { "TelePort KeepAlive" }
-                            systemVersion = (Build.VERSION.RELEASE ?: "").ifEmpty { Build.VERSION.SDK_INT.toString() }
-                            applicationVersion = BuildConfig.VERSION_NAME
+            val updatesHandler = Client.ResultHandler { obj ->
+                if (obj is TdApi.UpdateAuthorizationState) {
+                    when (obj.authorizationState) {
+                        is TdApi.AuthorizationStateWaitTdlibParameters -> {
+                            val params = TdApi.SetTdlibParameters().apply {
+                                useTestDc = false
+                                databaseDirectory = dbDir.absolutePath
+                                filesDirectory = filesDir.absolutePath
+                                databaseEncryptionKey = encKey
+                                useFileDatabase = false
+                                useChatInfoDatabase = false
+                                useMessageDatabase = false
+                                useSecretChats = false
+                                this.apiId = apiId
+                                this.apiHash = apiHash
+                                systemLanguageCode = Locale.getDefault().language.ifEmpty { "de" }
+                                deviceModel = (Build.MODEL ?: "").ifEmpty { "TelePort KeepAlive" }
+                                systemVersion = (Build.VERSION.RELEASE ?: "").ifEmpty { Build.VERSION.SDK_INT.toString() }
+                                applicationVersion = BuildConfig.VERSION_NAME
+                            }
+                            clientRef?.send(params, {}, {})
                         }
-                        clientRef?.send(params, {}, {})
-                    }
 
-                    is TdApi.AuthorizationStateReady -> {
-                        if (!readyDeferred.isCompleted) readyDeferred.complete(true)
-                    }
+                        is TdApi.AuthorizationStateReady -> {
+                            if (!readyDeferred.isCompleted) readyDeferred.complete(true)
+                        }
 
-                    is TdApi.AuthorizationStateWaitPhoneNumber -> {
-                        if (!readyDeferred.isCompleted) readyDeferred.complete(false)
-                    }
+                        is TdApi.AuthorizationStateWaitPhoneNumber -> {
+                            if (!readyDeferred.isCompleted) readyDeferred.complete(false)
+                        }
 
-                    is TdApi.AuthorizationStateClosed -> {
-                        if (!closedDeferred.isCompleted) closedDeferred.complete(true)
+                        is TdApi.AuthorizationStateClosed -> {
+                            if (!closedDeferred.isCompleted) closedDeferred.complete(true)
+                        }
                     }
                 }
             }
-        }
-        val errHandler = Client.ExceptionHandler { }
+            val errHandler = Client.ExceptionHandler { }
 
-        return try {
             val client = Client.create(updatesHandler, errHandler, errHandler)
             clientRef = client
             val isReady = withTimeoutOrNull(10_000L) { readyDeferred.await() } ?: false

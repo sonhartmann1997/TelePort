@@ -29,10 +29,10 @@ object HouseholdProfileStore {
 
     private const val PREFS_NAME = "teleport_household_profiles_v1"
     private const val KEY_PROFILES_JSON = "profiles_json"
-    private const val KEY_ACTIVE_PROFILE_ID = "active_profile_id"
+    private const val PREF_ACTIVE_PROFILE_ID = "active_profile_id"
     private const val KEY_GUEST_EXPIRES_AT = "guest_expires_at"
     private const val KEY_GUEST_LABEL = "guest_label"
-    private const val KEY_PIN_UNLOCKED_UNTIL_MS = "pin_unlocked_until_ms"
+    private const val PREF_PIN_UNLOCKED_UNTIL_MS = "pin_unlocked_until_ms"
 
     private val SAFE_ID_REGEX = Regex("^[a-zA-Z0-9_-]{1,64}$")
     private val PIN_REGEX = Regex("^\\d{4}$")
@@ -274,11 +274,11 @@ object HouseholdProfileStore {
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         val guestExp = prefs.getLong(KEY_GUEST_EXPIRES_AT, 0L)
         val list = listProfiles(context)
-        val activeId = prefs.getString(KEY_ACTIVE_PROFILE_ID, DEFAULT_PROFILE_ID) ?: DEFAULT_PROFILE_ID
+        val activeId = prefs.getString(PREF_ACTIVE_PROFILE_ID, DEFAULT_PROFILE_ID) ?: DEFAULT_PROFILE_ID
         if (activeId == GUEST_PROFILE_ID && guestExp > 0L && System.currentTimeMillis() > guestExp) {
             // Guest pass expired automatically -> revert cleanly to default profile
             prefs.edit()
-                .putString(KEY_ACTIVE_PROFILE_ID, DEFAULT_PROFILE_ID)
+                .putString(PREF_ACTIVE_PROFILE_ID, DEFAULT_PROFILE_ID)
                 .remove(KEY_GUEST_EXPIRES_AT)
                 .remove(KEY_GUEST_LABEL)
                 .apply()
@@ -293,8 +293,8 @@ object HouseholdProfileStore {
         val target = list.firstOrNull { it.id == safeId } ?: return null
         context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .edit()
-            .putString(KEY_ACTIVE_PROFILE_ID, target.id)
-            .remove(KEY_PIN_UNLOCKED_UNTIL_MS)
+            .putString(PREF_ACTIVE_PROFILE_ID, target.id)
+            .remove(PREF_PIN_UNLOCKED_UNTIL_MS)
             .apply()
         return target
     }
@@ -357,7 +357,7 @@ object HouseholdProfileStore {
             // Unlock FSK override for 30 minutes
             context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
                 .edit()
-                .putLong(KEY_PIN_UNLOCKED_UNTIL_MS, now + 30L * 60L * 1000L)
+                .putLong(PREF_PIN_UNLOCKED_UNTIL_MS, now + 30L * 60L * 1000L)
                 .apply()
         }
         return res
@@ -367,7 +367,7 @@ object HouseholdProfileStore {
         val active = getActiveProfile(context)
         if (!active.hasPin) return false
         val until = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            .getLong(KEY_PIN_UNLOCKED_UNTIL_MS, 0L)
+            .getLong(PREF_PIN_UNLOCKED_UNTIL_MS, 0L)
         return until > System.currentTimeMillis()
     }
 
@@ -382,7 +382,7 @@ object HouseholdProfileStore {
         )
         context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .edit()
-            .putString(KEY_ACTIVE_PROFILE_ID, GUEST_PROFILE_ID)
+            .putString(PREF_ACTIVE_PROFILE_ID, GUEST_PROFILE_ID)
             .putLong(KEY_GUEST_EXPIRES_AT, expiresAtMs)
             .putString(KEY_GUEST_LABEL, label.trim())
             .apply()
@@ -399,8 +399,8 @@ object HouseholdProfileStore {
         val current = listProfiles(context).filterNot { it.id == safeId }
         saveProfiles(context, current.ifEmpty { defaultSeedProfiles() })
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        if (prefs.getString(KEY_ACTIVE_PROFILE_ID, DEFAULT_PROFILE_ID) == safeId) {
-            prefs.edit().putString(KEY_ACTIVE_PROFILE_ID, DEFAULT_PROFILE_ID).apply()
+        if (prefs.getString(PREF_ACTIVE_PROFILE_ID, DEFAULT_PROFILE_ID) == safeId) {
+            prefs.edit().putString(PREF_ACTIVE_PROFILE_ID, DEFAULT_PROFILE_ID).apply()
         }
         return true
     }

@@ -59,6 +59,18 @@ export function toArrayBuffer(bytes: Uint8Array): ArrayBuffer {
   return bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer;
 }
 
+async function withExactSecretBuffer<T>(
+  bytes: Uint8Array,
+  fn: (buf: ArrayBuffer) => Promise<T>
+): Promise<T> {
+  const buf = toArrayBuffer(bytes);
+  try {
+    return await fn(buf);
+  } finally {
+    new Uint8Array(buf).fill(0);
+  }
+}
+
 export function bytesToHex(bytes: Uint8Array): string {
   let out = '';
   for (let i = 0; i < bytes.length; i++) {
@@ -176,12 +188,8 @@ export async function sha256(data: Uint8Array): Promise<Uint8Array> {
 }
 
 export async function hmacSha256(key: Uint8Array, data: Uint8Array): Promise<Uint8Array> {
-  const cryptoKey = await crypto.subtle.importKey(
-    'raw',
-    toArrayBuffer(key),
-    { name: 'HMAC', hash: 'SHA-256' },
-    false,
-    ['sign']
+  const cryptoKey = await withExactSecretBuffer(key, (keyBuf) =>
+    crypto.subtle.importKey('raw', keyBuf, { name: 'HMAC', hash: 'SHA-256' }, false, ['sign'])
   );
   const mac = await crypto.subtle.sign('HMAC', cryptoKey, toArrayBuffer(data));
   return new Uint8Array(mac);
@@ -199,7 +207,9 @@ export async function hkdfSha256(
   if (!Number.isInteger(lengthBytes) || lengthBytes < 1 || lengthBytes > 255 * 32) {
     throw new Error(`Invalid HKDF length: ${lengthBytes}`);
   }
-  const baseKey = await crypto.subtle.importKey('raw', toArrayBuffer(ikm), 'HKDF', false, ['deriveBits']);
+  const baseKey = await withExactSecretBuffer(ikm, (ikmBuf) =>
+    crypto.subtle.importKey('raw', ikmBuf, 'HKDF', false, ['deriveBits'])
+  );
   const bits = await crypto.subtle.deriveBits(
     {
       name: 'HKDF',
@@ -264,20 +274,41 @@ export async function xcryptCtrAtOffset(
     throw new Error('CTR range exceeds 64-bit signed offset limit');
   }
   if (data.byteLength === 0) return new Uint8Array(0);
-  const cryptoKey = await crypto.subtle.importKey('raw', toArrayBuffer(key32), { name: 'AES-CTR' }, false, ['encrypt']);
 
-  const paddedInput = new Uint8Array(intraBlockSkip + data.byteLength);
-  paddedInput.set(data, intraBlockSkip);
+  let paddedInput: Uint8Array | null = null;
+  let encryptedToZero: Uint8Array | null = null;
+  try {
+    const cryptoKey = await withExactSecretBuffer(key32, (keyBuf) =>
+      crypto.subtle.importKey('raw', keyBuf, { name: 'AES-CTR' }, false, ['encrypt'])
+    );
 
-  // Contract §3.1: WebCrypto length: 128 matches full 128-bit BE Conscrypt AES/CTR/NoPadding
-  const encrypted = new Uint8Array(
-    await crypto.subtle.encrypt(
-      { name: 'AES-CTR', counter: toArrayBuffer(counterBlock), length: 128 },
-      cryptoKey,
-      toArrayBuffer(paddedInput)
-    )
-  );
-  return encrypted.slice(intraBlockSkip);
+    const inputBytes =
+      intraBlockSkip === 0
+        ? data
+        : (() => {
+            const buf = new Uint8Array(intraBlockSkip + data.byteLength);
+            buf.set(data, intraBlockSkip);
+            paddedInput = buf;
+            return buf;
+          })();
+
+    // Contract §3.1: WebCrypto length: 128 matches full 128-bit BE Conscrypt AES/CTR/NoPadding
+    const encrypted = new Uint8Array(
+      await crypto.subtle.encrypt(
+        { name: 'AES-CTR', counter: toArrayBuffer(counterBlock), length: 128 },
+        cryptoKey,
+        toArrayBuffer(inputBytes)
+      )
+    );
+    if (intraBlockSkip === 0) {
+      return encrypted;
+    }
+    encryptedToZero = encrypted;
+    return encrypted.slice(intraBlockSkip);
+  } finally {
+    if (paddedInput) paddedInput.fill(0);
+    if (encryptedToZero) encryptedToZero.fill(0);
+  }
 }
 
 export interface MediaCtrV2Material {
@@ -295,15 +326,30 @@ export async function deriveMediaCtrV2Material(
   if (sourceSalt16.byteLength !== 16) {
     throw new Error(`Invalid source_salt length: expected 16, got ${sourceSalt16.byteLength}`);
   }
-  const encKey = await hkdfSha256(mediaMasterKey32, sourceSalt16, utf8ToBytes('teleport:v1:media-ctr:key'), 32);
-  const nonce8 = await hkdfSha256(mediaMasterKey32, sourceSalt16, utf8ToBytes('teleport:v1:media-ctr:nonce'), 8);
-  const streamIv = new Uint8Array(16);
-  streamIv.set(nonce8, 0);
+  let encKey: Uint8Array | null = null;
+  let nonce8: Uint8Array | null = null;
+  let streamIv: Uint8Array | null = null;
+  let kcvFull: Uint8Array | null = null;
+  let succeeded = false;
+  try {
+    encKey = await hkdfSha256(mediaMasterKey32, sourceSalt16, utf8ToBytes('teleport:v1:media-ctr:key'), 32);
+    nonce8 = await hkdfSha256(mediaMasterKey32, sourceSalt16, utf8ToBytes('teleport:v1:media-ctr:nonce'), 8);
+    streamIv = new Uint8Array(16);
+    streamIv.set(nonce8, 0);
 
-  const kcvFull = await hmacSha256(mediaMasterKey32, concatBytes(utf8ToBytes('teleport:v1:kcv:'), sourceSalt16));
-  const keyCheckValue = kcvFull.slice(0, 16);
+    kcvFull = await hmacSha256(mediaMasterKey32, concatBytes(utf8ToBytes('teleport:v1:kcv:'), sourceSalt16));
+    const keyCheckValue = kcvFull.slice(0, 16);
+    succeeded = true;
 
-  return { encKey, nonce8, streamIv, keyCheckValue };
+    return { encKey, nonce8, streamIv, keyCheckValue };
+  } finally {
+    if (kcvFull) kcvFull.fill(0);
+    if (!succeeded) {
+      if (encKey) encKey.fill(0);
+      if (nonce8) nonce8.fill(0);
+      if (streamIv) streamIv.fill(0);
+    }
+  }
 }
 
 export async function verifyKeyCheckValue(
@@ -317,7 +363,11 @@ export async function verifyKeyCheckValue(
   }
   if (expectedKcv16.byteLength !== 16) return false;
   const kcvFull = await hmacSha256(mediaMasterKey32, concatBytes(utf8ToBytes('teleport:v1:kcv:'), sourceSalt16));
-  return timingSafeEqualBytes(kcvFull.subarray(0, 16), expectedKcv16);
+  try {
+    return timingSafeEqualBytes(kcvFull.subarray(0, 16), expectedKcv16);
+  } finally {
+    kcvFull.fill(0);
+  }
 }
 
 // ============================================================================
@@ -545,10 +595,14 @@ export async function deriveGcmV2KeyMaterial(
     throw new Error(`Invalid salt length: expected ${GCM_SALT_BYTES}, got ${salt16.byteLength}`);
   }
   const okm = await hkdfSha256(masterKey32, salt16, utf8ToBytes(aadUtf8), 48);
-  return {
-    subkey: okm.slice(0, 32),
-    kcommit: okm.slice(32, 48),
-  };
+  try {
+    return {
+      subkey: okm.slice(0, 32),
+      kcommit: okm.slice(32, 48),
+    };
+  } finally {
+    okm.fill(0);
+  }
 }
 
 export async function encryptGcmV2Raw(
@@ -561,16 +615,20 @@ export async function encryptGcmV2Raw(
   if (nonce12.byteLength !== GCM_NONCE_BYTES) {
     throw new Error(`Invalid GCM nonce length: expected ${GCM_NONCE_BYTES}, got ${nonce12.byteLength}`);
   }
-  const key = await crypto.subtle.importKey('raw', toArrayBuffer(subkey32), { name: 'AES-GCM' }, false, ['encrypt']);
-  const ct = await crypto.subtle.encrypt(
-    {
-      name: 'AES-GCM',
-      iv: toArrayBuffer(nonce12),
-      additionalData: toArrayBuffer(utf8ToBytes(aadUtf8)),
-      tagLength: GCM_TAG_BITS,
-    },
-    key,
-    toArrayBuffer(plaintext)
+  const key = await withExactSecretBuffer(subkey32, (subkeyBuf) =>
+    crypto.subtle.importKey('raw', subkeyBuf, { name: 'AES-GCM' }, false, ['encrypt'])
+  );
+  const ct = await withExactSecretBuffer(plaintext, (plainBuf) =>
+    crypto.subtle.encrypt(
+      {
+        name: 'AES-GCM',
+        iv: toArrayBuffer(nonce12),
+        additionalData: toArrayBuffer(utf8ToBytes(aadUtf8)),
+        tagLength: GCM_TAG_BITS,
+      },
+      key,
+      plainBuf
+    )
   );
   return new Uint8Array(ct);
 }
@@ -588,7 +646,9 @@ export async function decryptGcmV2Raw(
   if (ciphertextWithTag.byteLength < GCM_TAG_BYTES) {
     throw new Error('GCM_V2_CIPHERTEXT_TOO_SHORT');
   }
-  const key = await crypto.subtle.importKey('raw', toArrayBuffer(subkey32), { name: 'AES-GCM' }, false, ['decrypt']);
+  const key = await withExactSecretBuffer(subkey32, (subkeyBuf) =>
+    crypto.subtle.importKey('raw', subkeyBuf, { name: 'AES-GCM' }, false, ['decrypt'])
+  );
   const pt = await crypto.subtle.decrypt(
     {
       name: 'AES-GCM',
@@ -607,13 +667,17 @@ export function packBucketPaddedDeflate(plaintextUtf8: Uint8Array, bucketSize: n
     throw new Error(`Invalid bucketSize: ${bucketSize} (expected 1024 or 4096)`);
   }
   const deflated = deflateSync(plaintextUtf8);
-  const rawLen = 4 + deflated.byteLength;
-  const paddedLen = Math.max(bucketSize, Math.ceil(rawLen / bucketSize) * bucketSize);
-  const out = new Uint8Array(paddedLen); // zero-filled
-  const view = new DataView(out.buffer);
-  view.setUint32(0, deflated.byteLength, false);
-  out.set(deflated, 4);
-  return out;
+  try {
+    const rawLen = 4 + deflated.byteLength;
+    const paddedLen = Math.max(bucketSize, Math.ceil(rawLen / bucketSize) * bucketSize);
+    const out = new Uint8Array(paddedLen); // zero-filled
+    const view = new DataView(out.buffer);
+    view.setUint32(0, deflated.byteLength, false);
+    out.set(deflated, 4);
+    return out;
+  } finally {
+    deflated.fill(0);
+  }
 }
 
 export function unpackBucketPaddedDeflate(
@@ -650,40 +714,47 @@ export function unpackBucketPaddedDeflate(
   }
   const chunks: Uint8Array[] = [];
   let total = 0;
-  const inflater = new Inflate((chunk) => {
-    if (!chunk || chunk.byteLength === 0) return;
-    total += chunk.byteLength;
-    if (total > maxInflateBytes) {
-      throw new Error(`GCM_V2_INFLATE_LIMIT_EXCEEDED:${maxInflateBytes}`);
-    }
-    chunks.push(chunk);
-  });
-  // 256-byte input slices cap RFC-1951 ~1032:1 zip-bomb peak expansion per fflate push() to <= ~256 KiB before ondata aborts
-  const sliceSize = 256;
   try {
-    for (let pos = 0; pos < deflated.byteLength; pos += sliceSize) {
-      const end = Math.min(pos + sliceSize, deflated.byteLength);
-      inflater.push(deflated.subarray(pos, end), end >= deflated.byteLength);
+    const inflater = new Inflate((chunk) => {
+      if (!chunk || chunk.byteLength === 0) return;
+      total += chunk.byteLength;
+      if (total > maxInflateBytes) {
+        chunk.fill(0);
+        throw new Error(`GCM_V2_INFLATE_LIMIT_EXCEEDED:${maxInflateBytes}`);
+      }
+      chunks.push(chunk);
+    });
+    // 256-byte input slices cap RFC-1951 ~1032:1 zip-bomb peak expansion per fflate push() to <= ~256 KiB before ondata aborts
+    const sliceSize = 256;
+    try {
+      for (let pos = 0; pos < deflated.byteLength; pos += sliceSize) {
+        const end = Math.min(pos + sliceSize, deflated.byteLength);
+        inflater.push(deflated.subarray(pos, end), end >= deflated.byteLength);
+      }
+    } catch (err) {
+      if (err instanceof Error && err.message.startsWith('GCM_V2_INFLATE_LIMIT_EXCEEDED:')) {
+        throw err;
+      }
+      throw new Error('GCM_V2_DEFLATE_CORRUPT');
     }
-  } catch (err) {
-    if (err instanceof Error && err.message.startsWith('GCM_V2_INFLATE_LIMIT_EXCEEDED:')) {
-      throw err;
+    // Fail-closed: reject incomplete deflate streams and post-EOF trailing garbage bytes inside deflateLen
+    const internalInf = inflater as unknown as { s?: { f?: number; p?: number }; p?: Uint8Array };
+    if (!internalInf.s || !internalInf.p) {
+      throw new Error('GCM_V2_INFLATE_STATE_UNAVAILABLE');
     }
-    throw new Error('GCM_V2_DEFLATE_CORRUPT');
+    if (internalInf.s.f !== 1) {
+      throw new Error('GCM_V2_INCOMPLETE_DEFLATE');
+    }
+    const trailingBytes = internalInf.p.byteLength - ((internalInf.s.p ?? 0) > 0 ? 1 : 0);
+    if (trailingBytes !== 0) {
+      throw new Error('GCM_V2_TRAILING_DEFLATE_BYTES');
+    }
+    return concatBytes(...chunks);
+  } finally {
+    for (const c of chunks) {
+      c.fill(0);
+    }
   }
-  // Fail-closed: reject incomplete deflate streams and post-EOF trailing garbage bytes inside deflateLen
-  const internalInf = inflater as unknown as { s?: { f?: number; p?: number }; p?: Uint8Array };
-  if (!internalInf.s || !internalInf.p) {
-    throw new Error('GCM_V2_INFLATE_STATE_UNAVAILABLE');
-  }
-  if (internalInf.s.f !== 1) {
-    throw new Error('GCM_V2_INCOMPLETE_DEFLATE');
-  }
-  const trailingBytes = internalInf.p.byteLength - ((internalInf.s.p ?? 0) > 0 ? 1 : 0);
-  if (trailingBytes !== 0) {
-    throw new Error('GCM_V2_TRAILING_DEFLATE_BYTES');
-  }
-  return concatBytes(...chunks);
 }
 
 export async function encryptGcmV2Envelope(
@@ -695,17 +766,29 @@ export async function encryptGcmV2Envelope(
 ): Promise<string> {
   const salt16 = deterministic?.salt16 ?? crypto.getRandomValues(new Uint8Array(GCM_SALT_BYTES));
   const nonce12 = deterministic?.nonce12 ?? crypto.getRandomValues(new Uint8Array(GCM_NONCE_BYTES));
-  const { subkey, kcommit } = await deriveGcmV2KeyMaterial(masterKey32, salt16, aadUtf8);
-  const padded = packBucketPaddedDeflate(utf8ToBytes(plaintextUtf8), bucketSize);
-  const ctWithTag = await encryptGcmV2Raw(subkey, nonce12, aadUtf8, padded);
+  let subkey: Uint8Array | null = null;
+  let plainBytes: Uint8Array | null = null;
+  let padded: Uint8Array | null = null;
+  try {
+    const derived = await deriveGcmV2KeyMaterial(masterKey32, salt16, aadUtf8);
+    subkey = derived.subkey;
+    const { kcommit } = derived;
+    plainBytes = utf8ToBytes(plaintextUtf8);
+    padded = packBucketPaddedDeflate(plainBytes, bucketSize);
+    const ctWithTag = await encryptGcmV2Raw(subkey, nonce12, aadUtf8, padded);
 
-  const envelope = new Uint8Array(1 + GCM_SALT_BYTES + GCM_NONCE_BYTES + GCM_KCOMMIT_BYTES + ctWithTag.byteLength);
-  envelope[0] = ENVELOPE_VERSION_V2;
-  envelope.set(salt16, 1);
-  envelope.set(nonce12, 17);
-  envelope.set(kcommit, 29);
-  envelope.set(ctWithTag, 45);
-  return bytesToBase64Url(envelope);
+    const envelope = new Uint8Array(1 + GCM_SALT_BYTES + GCM_NONCE_BYTES + GCM_KCOMMIT_BYTES + ctWithTag.byteLength);
+    envelope[0] = ENVELOPE_VERSION_V2;
+    envelope.set(salt16, 1);
+    envelope.set(nonce12, 17);
+    envelope.set(kcommit, 29);
+    envelope.set(ctWithTag, 45);
+    return bytesToBase64Url(envelope);
+  } finally {
+    if (subkey) subkey.fill(0);
+    if (plainBytes) plainBytes.fill(0);
+    if (padded) padded.fill(0);
+  }
 }
 
 export async function decryptGcmV2Envelope(
@@ -739,14 +822,25 @@ export async function decryptGcmV2Envelope(
   const envKcommit = raw.subarray(29, 45);
   const ctWithTag = raw.subarray(45);
 
-  const { subkey, kcommit } = await deriveGcmV2KeyMaterial(masterKey32, salt16, aadUtf8);
-  // Contract §4.2: Verify kcommit in constant-time BEFORE decrypting!
-  if (!timingSafeEqualBytes(envKcommit, kcommit)) {
-    throw new Error('GCM_V2_KCOMMIT_MISMATCH');
+  let subkey: Uint8Array | null = null;
+  let padded: Uint8Array | null = null;
+  let inflated: Uint8Array | null = null;
+  try {
+    const derived = await deriveGcmV2KeyMaterial(masterKey32, salt16, aadUtf8);
+    subkey = derived.subkey;
+    const { kcommit } = derived;
+    // Contract §4.2: Verify kcommit in constant-time BEFORE decrypting!
+    if (!timingSafeEqualBytes(envKcommit, kcommit)) {
+      throw new Error('GCM_V2_KCOMMIT_MISMATCH');
+    }
+    padded = await decryptGcmV2Raw(subkey, nonce12, aadUtf8, ctWithTag);
+    inflated = unpackBucketPaddedDeflate(padded, bucketSize, maxInflateBytes);
+    return bytesToUtf8(inflated);
+  } finally {
+    if (subkey) subkey.fill(0);
+    if (padded) padded.fill(0);
+    if (inflated) inflated.fill(0);
   }
-  const padded = await decryptGcmV2Raw(subkey, nonce12, aadUtf8, ctWithTag);
-  const inflated = unpackBucketPaddedDeflate(padded, bucketSize, maxInflateBytes);
-  return bytesToUtf8(inflated);
 }
 
 // ============================================================================
@@ -861,13 +955,19 @@ export async function deriveX25519DualWrapMaterial(params: {
   decodeX25519PublicKey32(params.recipientEncPubB64u, 'recipient_enc_pub_b64u');
 
   const ikm = concatBytes(params.x25519Shared32, params.activePsk32);
-  const infoUtf8 = `tp-v2-wrap|${params.userHash}|${params.deviceId}|${params.keySlot}|${params.ephPubB64u}|${params.recipientEncPubB64u}`;
-  const okm = await hkdfSha256(ikm, params.hkdfSalt16, utf8ToBytes(infoUtf8), 48);
-  return {
-    infoUtf8,
-    wrapKey: okm.slice(0, 32),
-    kcommit: okm.slice(32, 48),
-  };
+  let okm: Uint8Array | null = null;
+  try {
+    const infoUtf8 = `tp-v2-wrap|${params.userHash}|${params.deviceId}|${params.keySlot}|${params.ephPubB64u}|${params.recipientEncPubB64u}`;
+    okm = await hkdfSha256(ikm, params.hkdfSalt16, utf8ToBytes(infoUtf8), 48);
+    return {
+      infoUtf8,
+      wrapKey: okm.slice(0, 32),
+      kcommit: okm.slice(32, 48),
+    };
+  } finally {
+    ikm.fill(0);
+    if (okm) okm.fill(0);
+  }
 }
 
 export async function wrapKeyEnvelopeV2(params: {
@@ -887,33 +987,44 @@ export async function wrapKeyEnvelopeV2(params: {
     throw new Error('WRAP_V2_EMPTY_PLAINTEXT');
   }
   const recipientPub32 = decodeX25519PublicKey32(params.recipientEncPubB64u, 'recipient_enc_pub_b64u');
+  const isLocalEphPriv = !params.deterministic?.ephPriv32;
   const ephPriv32 = params.deterministic?.ephPriv32 ?? x25519.utils.randomPrivateKey();
-  const ephPub32 = deriveX25519PublicKeyRaw(ephPriv32);
-  const ephPubB64u = bytesToBase64Url(ephPub32);
-  const hkdfSalt16 = params.deterministic?.hkdfSalt16 ?? crypto.getRandomValues(new Uint8Array(GCM_SALT_BYTES));
-  const gcmNonce12 = params.deterministic?.gcmNonce12 ?? crypto.getRandomValues(new Uint8Array(GCM_NONCE_BYTES));
+  let shared: Uint8Array | null = null;
+  let wrapKey: Uint8Array | null = null;
+  try {
+    const ephPub32 = deriveX25519PublicKeyRaw(ephPriv32);
+    const ephPubB64u = bytesToBase64Url(ephPub32);
+    const hkdfSalt16 = params.deterministic?.hkdfSalt16 ?? crypto.getRandomValues(new Uint8Array(GCM_SALT_BYTES));
+    const gcmNonce12 = params.deterministic?.gcmNonce12 ?? crypto.getRandomValues(new Uint8Array(GCM_NONCE_BYTES));
 
-  const shared = computeX25519SharedSecretStrict(ephPriv32, recipientPub32);
-  const { infoUtf8, wrapKey, kcommit } = await deriveX25519DualWrapMaterial({
-    x25519Shared32: shared,
-    activePsk32: params.activePsk32,
-    hkdfSalt16,
-    userHash: params.userHash,
-    deviceId: params.deviceId,
-    keySlot: params.keySlot,
-    ephPubB64u,
-    recipientEncPubB64u: params.recipientEncPubB64u,
-  });
+    shared = computeX25519SharedSecretStrict(ephPriv32, recipientPub32);
+    const derived = await deriveX25519DualWrapMaterial({
+      x25519Shared32: shared,
+      activePsk32: params.activePsk32,
+      hkdfSalt16,
+      userHash: params.userHash,
+      deviceId: params.deviceId,
+      keySlot: params.keySlot,
+      ephPubB64u,
+      recipientEncPubB64u: params.recipientEncPubB64u,
+    });
+    wrapKey = derived.wrapKey;
+    const { infoUtf8, kcommit } = derived;
 
-  const ctWithTag = await encryptGcmV2Raw(wrapKey, gcmNonce12, infoUtf8, params.plaintextKeyBytes);
-  const envelope = new Uint8Array(1 + 32 + GCM_SALT_BYTES + GCM_NONCE_BYTES + GCM_KCOMMIT_BYTES + ctWithTag.byteLength);
-  envelope[0] = ENVELOPE_VERSION_V2;
-  envelope.set(ephPub32, 1);
-  envelope.set(hkdfSalt16, 33);
-  envelope.set(gcmNonce12, 49);
-  envelope.set(kcommit, 61);
-  envelope.set(ctWithTag, 77);
-  return bytesToBase64Url(envelope);
+    const ctWithTag = await encryptGcmV2Raw(wrapKey, gcmNonce12, infoUtf8, params.plaintextKeyBytes);
+    const envelope = new Uint8Array(1 + 32 + GCM_SALT_BYTES + GCM_NONCE_BYTES + GCM_KCOMMIT_BYTES + ctWithTag.byteLength);
+    envelope[0] = ENVELOPE_VERSION_V2;
+    envelope.set(ephPub32, 1);
+    envelope.set(hkdfSalt16, 33);
+    envelope.set(gcmNonce12, 49);
+    envelope.set(kcommit, 61);
+    envelope.set(ctWithTag, 77);
+    return bytesToBase64Url(envelope);
+  } finally {
+    if (isLocalEphPriv) ephPriv32.fill(0);
+    if (shared) shared.fill(0);
+    if (wrapKey) wrapKey.fill(0);
+  }
 }
 
 export async function unwrapKeyEnvelopeV2(params: {
@@ -952,23 +1063,32 @@ export async function unwrapKeyEnvelopeV2(params: {
   const ctWithTag = raw.subarray(77);
 
   const recipientPub32 = deriveX25519PublicKeyRaw(params.recipientEncPriv32);
-  const shared = computeX25519SharedSecretStrict(params.recipientEncPriv32, ephPub32);
+  let shared: Uint8Array | null = null;
+  let wrapKey: Uint8Array | null = null;
+  try {
+    shared = computeX25519SharedSecretStrict(params.recipientEncPriv32, ephPub32);
 
-  const { infoUtf8, wrapKey, kcommit } = await deriveX25519DualWrapMaterial({
-    x25519Shared32: shared,
-    activePsk32: params.activePsk32,
-    hkdfSalt16,
-    userHash: params.userHash,
-    deviceId: params.deviceId,
-    keySlot: params.keySlot,
-    ephPubB64u: bytesToBase64Url(ephPub32),
-    recipientEncPubB64u: bytesToBase64Url(recipientPub32),
-  });
+    const derived = await deriveX25519DualWrapMaterial({
+      x25519Shared32: shared,
+      activePsk32: params.activePsk32,
+      hkdfSalt16,
+      userHash: params.userHash,
+      deviceId: params.deviceId,
+      keySlot: params.keySlot,
+      ephPubB64u: bytesToBase64Url(ephPub32),
+      recipientEncPubB64u: bytesToBase64Url(recipientPub32),
+    });
+    wrapKey = derived.wrapKey;
+    const { infoUtf8, kcommit } = derived;
 
-  if (!timingSafeEqualBytes(envKcommit, kcommit)) {
-    throw new Error('WRAP_V2_KCOMMIT_MISMATCH');
+    if (!timingSafeEqualBytes(envKcommit, kcommit)) {
+      throw new Error('WRAP_V2_KCOMMIT_MISMATCH');
+    }
+    return await decryptGcmV2Raw(wrapKey, gcmNonce12, infoUtf8, ctWithTag);
+  } finally {
+    if (shared) shared.fill(0);
+    if (wrapKey) wrapKey.fill(0);
   }
-  return decryptGcmV2Raw(wrapKey, gcmNonce12, infoUtf8, ctWithTag);
 }
 
 const ED25519_SMALL_ORDER_POINTS: Uint8Array[] = [

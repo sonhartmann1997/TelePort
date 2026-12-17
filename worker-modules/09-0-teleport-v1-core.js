@@ -538,7 +538,7 @@ async function tpV1ReadJsonBodyLimited(request, maxBytes = TP_V1_MAX_JSON_BODY_B
       body: parsed && typeof parsed === "object" ? parsed : {},
     };
   } catch {
-    return { ok: true, status: 200, error: "", maxBytes, body: {} };
+    return { ok: false, status: 400, error: "INVALID_JSON", maxBytes, body: {} };
   }
 }
 
@@ -570,6 +570,21 @@ function tpV1IsD1DailyWriteLimitError(err) {
   );
 }
 
+function tpV1IsD1UniqueConstraintError(err) {
+  const msg = String(err?.message || err?.cause?.message || err || "");
+  return /UNIQUE constraint failed/i.test(msg);
+}
+
+function tpV1IsD1TransientOrStorageError(err) {
+  if (err?.tpD1Unavailable === true || err?.code === "D1_UNAVAILABLE") {
+    return true;
+  }
+  const msg = String(err?.message || err?.cause?.message || err || "");
+  return /D1_ERROR|D1_TYPE_ERROR|SQLITE_|database is locked|no such table|no such column|disk I\/O|overloaded|D1 unavailable/i.test(
+    msg
+  );
+}
+
 function tpV1D1DailyWriteLimitResponse(request, url, env) {
   return tpV1JsonResponse(
     request,
@@ -585,6 +600,20 @@ function tpV1D1DailyWriteLimitResponse(request, url, env) {
   );
 }
 
+function tpV1D1UnavailableResponse(request, url, env) {
+  return tpV1JsonResponse(
+    request,
+    url,
+    env,
+    {
+      ok: false,
+      error: "D1_UNAVAILABLE",
+    },
+    503,
+    { "Retry-After": "5" }
+  );
+}
+
 async function tpV1GetReadyDb(env) {
   const rawDb =
     typeof getRawD1Binding === "function"
@@ -592,11 +621,7 @@ async function tpV1GetReadyDb(env) {
       : env?.DB || env?.MOVIE_DB || null;
   if (!rawDb) return null;
   if (typeof ensureTeleportV1Schema === "function") {
-    try {
-      await ensureTeleportV1Schema(env);
-    } catch (err) {
-      if (tpV1IsD1DailyWriteLimitError(err)) throw err;
-    }
+    await ensureTeleportV1Schema(env);
   }
   return rawDb;
 }
@@ -1017,28 +1042,48 @@ async function tpV1LookupIdempotentResponse(rawDb, cacheScopeKey) {
   const ramHit = tpV1GetIdempotentResponse(cacheScopeKey);
   if (ramHit) return ramHit;
   if (!rawDb) return null;
+  let row = null;
   try {
     if (typeof countD1Subrequest === "function") countD1Subrequest();
-    const row = await rawDb
+    row = await rawDb
       .prepare(
         "SELECT status_code, response_json, expires_at FROM user_state_idempotency WHERE idem_key = ?1 AND expires_at > ?2"
       )
       .bind(cacheScopeKey, Date.now())
       .first();
-    if (!row || !row.response_json) return null;
+  } catch (err) {
+    if (tpV1IsD1DailyWriteLimitError(err) || tpV1IsD1TransientOrStorageError(err)) {
+      throw err;
+    }
+    console.error(
+      "[tpV1LookupIdempotentResponse] unexpected D1 error:",
+      String(err?.message || err || "")
+    );
+    const unavailable = new Error(
+      `D1_UNAVAILABLE: ${String(err?.message || err || "idempotency_lookup_failed")}`
+    );
+    unavailable.tpD1Unavailable = true;
+    throw unavailable;
+  }
+  if (!row || !row.response_json) return null;
+  try {
     const parsed = JSON.parse(String(row.response_json));
     const status = Number(row.status_code || 200);
     tpV1SetIdempotentResponse(cacheScopeKey, status, parsed);
     return { status, payload: parsed, expiresAt: Number(row.expires_at || Date.now() + TP_V1_IDEMPOTENCY_TTL_MS) };
-  } catch {
+  } catch (err) {
+    console.warn(
+      "[tpV1LookupIdempotentResponse] corrupted response_json:",
+      String(err?.message || err || "")
+    );
     return null;
   }
 }
 
 async function tpV1PersistIdempotentResponse(rawDb, cacheScopeKey, status, payload) {
-  if (!cacheScopeKey) return;
+  if (!cacheScopeKey) return false;
   tpV1SetIdempotentResponse(cacheScopeKey, status, payload);
-  if (!rawDb) return;
+  if (!rawDb) return false;
   const now = Date.now();
   const expiresAt = now + TP_V1_IDEMPOTENCY_TTL_MS;
   const jsonStr = JSON.stringify(payload);
@@ -1050,7 +1095,14 @@ async function tpV1PersistIdempotentResponse(rawDb, cacheScopeKey, status, paylo
         )
         .bind(cacheScopeKey, status, jsonStr, expiresAt, now),
     ]);
-  } catch {}
+    return true;
+  } catch (err) {
+    const reason = tpV1IsD1DailyWriteLimitError(err)
+      ? "D1_DAILY_WRITE_LIMIT_EXCEEDED"
+      : String(err?.message || err || "");
+    console.warn("[tpV1PersistIdempotentResponse] non-fatal D1 persist failed:", reason);
+    return false;
+  }
 }
 
 async function tpV1RunD1BatchWithRetry(rawDb, stmts) {
@@ -1134,7 +1186,10 @@ async function tpV1VerifyAdminEd25519Gate(request, url, env, rawDb, rawBodyBytes
         detail: TP_V1_D1_WRITE_LIMIT_DETAIL,
       };
     }
-    return { ok: false, status: 409, error: "ADMIN_NONCE_REPLAYED" };
+    if (tpV1IsD1UniqueConstraintError(err)) {
+      return { ok: false, status: 409, error: "ADMIN_NONCE_REPLAYED" };
+    }
+    return { ok: false, status: 503, error: "D1_UNAVAILABLE" };
   }
   return { ok: true };
 }
@@ -1157,6 +1212,9 @@ async function handleTeleportV1CoreRequest(request, url, env, ctx) {
     }
     if (tpV1IsD1DailyWriteLimitError(err)) {
       return tpV1D1DailyWriteLimitResponse(request, url, env);
+    }
+    if (tpV1IsD1TransientOrStorageError(err)) {
+      return tpV1D1UnavailableResponse(request, url, env);
     }
     throw err;
   }
@@ -1185,21 +1243,12 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
         }
         const meshDb = await tpV1GetReadyDb(env);
         const meshRes = meshDb
-          ? await tpV15VerifyTpMeshEnvelope(msgTxt, env, meshDb).catch((err) => {
-              if (tpV1IsD1DailyWriteLimitError(err)) throw err;
-              return { ok: false };
-            })
+          ? await tpV15VerifyTpMeshEnvelope(msgTxt, env, meshDb)
           : { ok: false };
         if (meshRes.ok) {
           let ingestRes = { ingested: false, reason: "NO_DOCUMENT" };
           if (upd.message.document && upd.message.document.file_id && meshDb) {
-            ingestRes = await tpV15IngestTpMeshDocument(env, meshDb, upd.message.document, meshRes).catch((e) => {
-              if (tpV1IsD1DailyWriteLimitError(e)) throw e;
-              return {
-                ingested: false,
-                reason: String(e?.message || "INGEST_ERR").slice(0, 120),
-              };
-            });
+            ingestRes = await tpV15IngestTpMeshDocument(env, meshDb, upd.message.document, meshRes);
           }
           return tpV1JsonResponse(
             request,
@@ -1231,10 +1280,7 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
           const hookDb = await tpV1GetReadyDb(env);
           const tgUid = String(upd.message.from.id);
           const redeemRes = hookDb
-            ? await tpV2RedeemInviteToken(hookDb, env, startMatch[1], tgUid).catch((err) => {
-                if (tpV1IsD1DailyWriteLimitError(err)) throw err;
-                return { ok: false };
-              })
+            ? await tpV2RedeemInviteToken(hookDb, env, startMatch[1], tgUid)
             : { ok: false };
           const botToken = String(env?.BOT_TOKEN || env?.TELEGRAM_BOT_TOKEN || "").trim();
           const chatId = upd.message?.chat?.id ?? upd.message.from.id;
@@ -1253,12 +1299,21 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
                   text: "⚠️ Dieser Einladungslink ist ungültig, widerrufen oder bereits aufgebraucht.",
                 };
             try {
-              await fetch(`https://api.telegram.org/bot${botToken}/sendMessage`, {
+              const sendRes = await fetch(`https://api.telegram.org/bot${botToken}/sendMessage`, {
                 method: "POST",
                 headers: { "Content-Type": "application/json" },
+                signal: tpV1TimeoutSignal(6000),
                 body: JSON.stringify(payload),
               });
-            } catch {}
+              if (!sendRes.ok) {
+                console.warn("[tpV2WebhookInvite] Telegram sendMessage non-OK:", sendRes.status);
+              }
+            } catch (err) {
+              console.warn(
+                "[tpV2WebhookInvite] Telegram sendMessage failed:",
+                tpV1RedactBotToken(err?.message || String(err), botToken)
+              );
+            }
           }
           return tpV1JsonResponse(request, url, env, { ok: true, invite_redeemed: Boolean(redeemRes.ok) }, 200);
         }
@@ -1504,13 +1559,16 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
         if (tpV1IsD1DailyWriteLimitError(err)) {
           return tpV1D1DailyWriteLimitResponse(request, url, env);
         }
-        return tpV1JsonResponse(
-          request,
-          url,
-          env,
-          { ok: false, error: "TMA_INIT_DATA_REPLAYED" },
-          409
-        );
+        if (tpV1IsD1UniqueConstraintError(err)) {
+          return tpV1JsonResponse(
+            request,
+            url,
+            env,
+            { ok: false, error: "TMA_INIT_DATA_REPLAYED" },
+            409
+          );
+        }
+        return tpV1D1UnavailableResponse(request, url, env);
       }
     }
     let verifiedTelegramId = verifiedTg ? String(verifiedTg.telegramId) : "";
@@ -1555,10 +1613,7 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
           );
     // V2 (5.1) Weg A: 1-Klick Mini-App startapp=inv_<token> (HMAC-SHA256-geprüft durch Telegram initData)
     if (verifiedTg?.startParam && verifiedTg.startParam.startsWith("inv_")) {
-      await tpV2RedeemInviteToken(rawDb, env, verifiedTg.startParam, verifiedTelegramId).catch((err) => {
-        if (tpV1IsD1DailyWriteLimitError(err)) throw err;
-        return null;
-      });
+      await tpV2RedeemInviteToken(rawDb, env, verifiedTg.startParam, verifiedTelegramId);
     }
 
     const fetchAuthSummaryRow = async () => {
@@ -1585,6 +1640,7 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
         if (tpV1IsD1DailyWriteLimitError(err)) {
           return tpV1D1DailyWriteLimitResponse(request, url, env);
         }
+        return tpV1D1UnavailableResponse(request, url, env);
       }
       row = await fetchAuthSummaryRow();
     }
@@ -2529,8 +2585,20 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
 
     let wrappedAppKeys = {};
     try {
-      wrappedAppKeys = JSON.parse(session.wrapped_app_keys_b64u || "{}");
-    } catch {}
+      const parsedKeys = JSON.parse(session.wrapped_app_keys_b64u || "{}");
+      if (!parsedKeys || typeof parsedKeys !== "object" || Array.isArray(parsedKeys)) {
+        throw new Error("INVALID_WRAPPED_APP_KEYS");
+      }
+      wrappedAppKeys = parsedKeys;
+    } catch {
+      return tpV1JsonResponse(
+        request,
+        url,
+        env,
+        { ok: false, error: "PAIRING_DATA_CORRUPTED" },
+        500
+      );
+    }
     const expiresAt = now + TP_V1_SESSION_TTL_MS;
     const sessionToken = await tpV1SignToken(env, "tp1s", {
       uh: session.user_hash,
@@ -2719,13 +2787,16 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
       if (tpV1IsD1DailyWriteLimitError(err)) {
         return tpV1D1DailyWriteLimitResponse(request, url, env);
       }
-      return tpV1JsonResponse(
-        request,
-        url,
-        env,
-        { ok: false, error: "CHALLENGE_REPLAY_DETECTED" },
-        409
-      );
+      if (tpV1IsD1UniqueConstraintError(err)) {
+        return tpV1JsonResponse(
+          request,
+          url,
+          env,
+          { ok: false, error: "CHALLENGE_REPLAY_DETECTED" },
+          409
+        );
+      }
+      return tpV1D1UnavailableResponse(request, url, env);
     }
 
     const prevLastSeenAt = Number(row.last_seen_at || 0);
@@ -3579,8 +3650,7 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
         if (typeof countD1Subrequest === "function") countD1Subrequest();
         const peerRes = await rawDb
           .prepare("SELECT bot_username FROM delivery_bots WHERE mode = 'federated_peer' AND is_active = 1 LIMIT 10")
-          .all()
-          .catch(() => ({ results: [] }));
+          .all();
         for (const r of peerRes?.results || []) {
           const u = tpV1NormalizeBotUsername(r.bot_username || "");
           if (u) targets.push({ type: "bot", chat_id: `@${u}` });
@@ -3765,8 +3835,19 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
                 const nc = tpV1NormalizeStorageChannelId(c);
                 if (nc) chCount.set(nc, (chCount.get(nc) || 0) + 1);
               }
+            } else {
+              console.warn(
+                "[admin/delivery-bots] non-array accessible_channels_json for bot:",
+                String(row.bot_id || "")
+              );
             }
-          } catch {}
+          } catch (err) {
+            console.warn(
+              "[admin/delivery-bots] malformed accessible_channels_json for bot:",
+              String(row.bot_id || ""),
+              String(err?.message || err || "")
+            );
+          }
         }
         for (const ch of channels) {
           if ((chCount.get(ch) || 0) >= TP_V15_MAX_BOTS_PER_STORAGE_CHANNEL) {
@@ -4628,13 +4709,20 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
       return tpV1JsonResponse(request, url, env, { ok: false, error: "DEVICE_ID_REQUIRED" }, 400);
     }
     if (typeof countD1Subrequest === "function") countD1Subrequest();
-    const envRow = await rawDb
-      .prepare(
-        "SELECT wrapped_ingest_priv_b64u, updated_at FROM curator_key_envelopes WHERE user_hash = ?1 AND device_id = ?2 LIMIT 1"
-      )
-      .bind(caller.user_hash, caller.device_id)
-      .first()
-      .catch(() => null);
+    let envRow;
+    try {
+      envRow = await rawDb
+        .prepare(
+          "SELECT wrapped_ingest_priv_b64u, updated_at FROM curator_key_envelopes WHERE user_hash = ?1 AND device_id = ?2 LIMIT 1"
+        )
+        .bind(caller.user_hash, caller.device_id)
+        .first();
+    } catch (err) {
+      if (tpV1IsD1DailyWriteLimitError(err)) {
+        return tpV1D1DailyWriteLimitResponse(request, url, env);
+      }
+      return tpV1D1UnavailableResponse(request, url, env);
+    }
     if (!envRow?.wrapped_ingest_priv_b64u) {
       return tpV1JsonResponse(request, url, env, { ok: false, error: "CURATOR_ENVELOPE_NOT_FOUND" }, 404);
     }
@@ -4688,13 +4776,20 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
       return tpV1JsonResponse(request, url, env, { ok: false, error: "INVALID_PROPOSAL_PAYLOAD" }, 400);
     }
     if (typeof countD1Subrequest === "function") countD1Subrequest();
-    const devRow = await rawDb
-      .prepare(
-        "SELECT device_pubkey_b64u FROM user_devices WHERE user_hash = ?1 AND device_id = ?2 AND revoked_at IS NULL LIMIT 1"
-      )
-      .bind(caller.user_hash, caller.device_id)
-      .first()
-      .catch(() => null);
+    let devRow;
+    try {
+      devRow = await rawDb
+        .prepare(
+          "SELECT device_pubkey_b64u FROM user_devices WHERE user_hash = ?1 AND device_id = ?2 AND revoked_at IS NULL LIMIT 1"
+        )
+        .bind(caller.user_hash, caller.device_id)
+        .first();
+    } catch (err) {
+      if (tpV1IsD1DailyWriteLimitError(err)) {
+        return tpV1D1DailyWriteLimitResponse(request, url, env);
+      }
+      return tpV1D1UnavailableResponse(request, url, env);
+    }
     if (!devRow?.device_pubkey_b64u) {
       return tpV1JsonResponse(request, url, env, { ok: false, error: "DEVICE_NOT_FOUND" }, 401);
     }
@@ -5569,15 +5664,24 @@ async function tpV15HandleTelegramFloodWait(resp, data, rawDb = null, botTarget 
     tpV15ReplicationFloodUntilMs = untilMs;
   }
   const cleanUser = tpV1NormalizeBotUsername(botTarget);
+  let floodPersisted = false;
   if (rawDb && cleanUser) {
     try {
+      if (typeof countD1Subrequest === "function") countD1Subrequest();
       await rawDb
         .prepare("UPDATE delivery_bots SET flood_until = ?1, updated_at = ?2 WHERE lower(bot_username) = ?3")
         .bind(untilMs, Date.now(), cleanUser)
         .run();
-    } catch {}
+      floodPersisted = true;
+    } catch (err) {
+      console.warn(
+        "[tpV15HandleTelegramFloodWait] failed to persist flood_until in D1:",
+        cleanUser,
+        String(err?.message || err || "")
+      );
+    }
   }
-  return { isFlood: true, retryAfterMs: cooldownMs };
+  return { isFlood: true, retryAfterMs: cooldownMs, floodPersisted };
 }
 
 /**
@@ -5643,8 +5747,7 @@ async function tpV15MaybeCaptureAirlockPost(channelPost, env) {
   const chRow = await rawDb
     .prepare("SELECT channel_id FROM storage_channels WHERE channel_id = ?1 AND role = 'airlock' AND is_active = 1 LIMIT 1")
     .bind(rawChatId)
-    .first()
-    .catch(() => null);
+    .first();
   if (!chRow) return false;
 
   let ingestPubKey = String(env?.INGEST_X25519_PUBLIC_KEY || "").trim();
@@ -5652,8 +5755,7 @@ async function tpV15MaybeCaptureAirlockPost(channelPost, env) {
     if (typeof countD1Subrequest === "function") countD1Subrequest();
     const meta = await rawDb
       .prepare("SELECT ingest_pub_key FROM system_meta WHERE id = 1")
-      .first()
-      .catch(() => null);
+      .first();
     ingestPubKey = String(meta?.ingest_pub_key || "").trim();
   }
   if (!tpV1IsValidX25519PubKeyB64u(ingestPubKey)) {
@@ -5723,8 +5825,7 @@ async function tpV15RunAirlockReplicationStep(rawDb, env, options = {}) {
     .prepare(
       "SELECT id, airlock_chat_id, airlock_msg_id, target_replicas, fail_count FROM community_ingest_queue WHERE status = 'pending_clone' ORDER BY created_at ASC LIMIT 1"
     )
-    .first()
-    .catch(() => null);
+    .first();
   if (!item) {
     return { processed: false, reason: "QUEUE_EMPTY" };
   }
@@ -5741,8 +5842,7 @@ async function tpV15RunAirlockReplicationStep(rawDb, env, options = {}) {
       "SELECT channel_id FROM storage_channels WHERE role = 'storage' AND is_active = 1 AND health_status = 'healthy' ORDER BY fail_count ASC, created_at ASC LIMIT ?1"
     )
     .bind(targetCount)
-    .all()
-    .catch(() => ({ results: [] }));
+    .all();
   const targetChannels = (chRes?.results || [])
     .map((r) => tpV1NormalizeStorageChannelId(r.channel_id))
     .filter(Boolean);
@@ -5759,6 +5859,7 @@ async function tpV15RunAirlockReplicationStep(rawDb, env, options = {}) {
       const resp = await fetch(`https://api.telegram.org/bot${botToken}/copyMessage`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
+        signal: tpV1TimeoutSignal(12000),
         body: JSON.stringify({
           chat_id: destCh,
           from_chat_id: item.airlock_chat_id,
@@ -5780,10 +5881,16 @@ async function tpV15RunAirlockReplicationStep(rawDb, env, options = {}) {
           tg_uri: `tg://${destCh}/${Number(data.result.message_id)}`,
         });
       } else {
-        lastErr = String(data?.description || `HTTP_${resp.status}`).slice(0, 160);
+        lastErr = tpV1RedactBotToken(
+          String(data?.description || `HTTP_${resp.status}`),
+          botToken
+        ).slice(0, 160);
       }
     } catch (e) {
-      lastErr = String(e?.message || e || "COPY_FAILED").slice(0, 160);
+      lastErr = tpV1RedactBotToken(
+        String(e?.message || e || "COPY_FAILED"),
+        botToken
+      ).slice(0, 160);
     }
   }
 
@@ -5799,15 +5906,24 @@ async function tpV15RunAirlockReplicationStep(rawDb, env, options = {}) {
   if (replicas.length > 0) {
     // Best-effort delete of intermediate airlock message so airlock stays clean
     try {
-      await fetch(`https://api.telegram.org/bot${botToken}/deleteMessage`, {
+      const delRes = await fetch(`https://api.telegram.org/bot${botToken}/deleteMessage`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
+        signal: tpV1TimeoutSignal(6000),
         body: JSON.stringify({
           chat_id: item.airlock_chat_id,
           message_id: Number(item.airlock_msg_id),
         }),
       });
-    } catch {}
+      if (!delRes.ok) {
+        console.warn("[tpV15Airlock] Best-effort deleteMessage non-OK:", delRes.status);
+      }
+    } catch (delErr) {
+      console.warn(
+        "[tpV15Airlock] Best-effort deleteMessage failed:",
+        tpV1RedactBotToken(delErr?.message || String(delErr), botToken)
+      );
+    }
     await d1BatchChunked(rawDb, [
       rawDb
         .prepare(
@@ -5905,7 +6021,10 @@ async function tpV15VerifyTpMeshEnvelope(rawText, env, rawDb) {
       .run();
   } catch (err) {
     if (tpV1IsD1DailyWriteLimitError(err)) throw err;
-    return { ok: false, error: "TPMESH_NONCE_REPLAYED" };
+    if (tpV1IsD1UniqueConstraintError(err)) {
+      return { ok: false, error: "TPMESH_NONCE_REPLAYED" };
+    }
+    throw err;
   }
   return { ok: true, seq, ts_sec: tsSec, sha256: shaHex };
 }
@@ -5923,8 +6042,7 @@ async function tpV15SelectHealthyDeliveryBot(rawDb, channelId, excludeBotUsernam
       "SELECT bot_id, bot_username, zone, mode, peer_origin, accessible_channels_json, flood_until, last_used_at FROM delivery_bots WHERE is_active = 1 AND health_status = 'healthy' AND flood_until < ?1 ORDER BY last_used_at ASC, fail_count ASC LIMIT 20"
     )
     .bind(now)
-    .all()
-    .catch(() => ({ results: [] }));
+    .all();
   for (const row of res?.results || []) {
     const uname = tpV1NormalizeBotUsername(row.bot_username || "");
     if (excl && uname === excl) continue;
@@ -5932,10 +6050,23 @@ async function tpV15SelectHealthyDeliveryBot(rawDb, channelId, excludeBotUsernam
     if (normCh) {
       try {
         const arr = JSON.parse(String(row.accessible_channels_json || "[]"));
-        if (Array.isArray(arr) && arr.length > 0) {
+        if (!Array.isArray(arr)) {
+          console.warn(
+            "[tpV15SelectHealthyDeliveryBot] non-array accessible_channels_json for bot:",
+            String(row.bot_id || "")
+          );
+          allowed = false;
+        } else if (arr.length > 0) {
           allowed = arr.some((c) => tpV1NormalizeStorageChannelId(c) === normCh);
         }
-      } catch {}
+      } catch (err) {
+        console.warn(
+          "[tpV15SelectHealthyDeliveryBot] malformed accessible_channels_json for bot:",
+          String(row.bot_id || ""),
+          String(err?.message || err || "")
+        );
+        allowed = false;
+      }
     }
     if (!allowed) continue;
     if (now - Number(row.last_used_at || 0) > TP_V1_LAST_USED_THROTTLE_MS) {
@@ -5947,7 +6078,13 @@ async function tpV15SelectHealthyDeliveryBot(rawDb, channelId, excludeBotUsernam
             )
             .bind(now, now, row.bot_id, now - TP_V1_LAST_USED_THROTTLE_MS),
         ]);
-      } catch {}
+      } catch (err) {
+        console.warn(
+          "[tpV15SelectHealthyDeliveryBot] non-fatal last_used_at update failed:",
+          String(row.bot_id || ""),
+          String(err?.message || err || "")
+        );
+      }
     }
     return {
       bot_id: String(row.bot_id),
@@ -6096,8 +6233,7 @@ async function tpV15RunSelfHealReplicationStep(rawDb, env, options = {}) {
     .prepare(
       "SELECT job_id, source_channel_id, source_msg_id, target_channel_id, media_id, fail_count FROM replication_jobs WHERE status = 'pending' ORDER BY created_at ASC LIMIT 1"
     )
-    .first()
-    .catch(() => null);
+    .first();
   if (!job) {
     return { processed: false, reason: "NO_PENDING_REPLICATION_JOBS" };
   }
@@ -6115,6 +6251,7 @@ async function tpV15RunSelfHealReplicationStep(rawDb, env, options = {}) {
     const resp = await fetch(`https://api.telegram.org/bot${botToken}/copyMessage`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
+      signal: tpV1TimeoutSignal(12000),
       body: JSON.stringify({
         chat_id: job.target_channel_id,
         from_chat_id: job.source_channel_id,
@@ -6130,10 +6267,16 @@ async function tpV15RunSelfHealReplicationStep(rawDb, env, options = {}) {
     } else if (resp.ok && data?.ok && data?.result?.message_id) {
       newMsgId = Number(data.result.message_id);
     } else {
-      lastErr = String(data?.description || `HTTP_${resp.status}`).slice(0, 160);
+      lastErr = tpV1RedactBotToken(
+        String(data?.description || `HTTP_${resp.status}`),
+        botToken
+      ).slice(0, 160);
     }
   } catch (e) {
-    lastErr = String(e?.message || "COPY_FAILED").slice(0, 160);
+    lastErr = tpV1RedactBotToken(
+      String(e?.message || "COPY_FAILED"),
+      botToken
+    ).slice(0, 160);
   }
 
   if (hitFloodWait) {
@@ -6213,7 +6356,8 @@ async function runTeleportV1ScheduledTick(event, env, ctx) {
   let rawDb = null;
   try {
     rawDb = await tpV1GetReadyDb(env);
-  } catch {
+  } catch (err) {
+    console.warn("[tpV1Scheduled] DB unavailable during scheduled tick:", err?.message || err);
     return;
   }
   if (!rawDb) return;
@@ -6224,7 +6368,15 @@ async function runTeleportV1ScheduledTick(event, env, ctx) {
     if (!airlockRes?.processed && airlockRes?.reason === "QUEUE_EMPTY") {
       await tpV15RunSelfHealReplicationStep(rawDb, env);
     }
-  } catch {}
+  } catch (err) {
+    console.warn(
+      "[tpV1Scheduled] Replication step failed:",
+      tpV1RedactBotToken(
+        err?.message || String(err),
+        String(env?.BOT_TOKEN || env?.TELEGRAM_BOT_TOKEN || "")
+      )
+    );
+  }
 
   // 2. Daily D1 hygiene cleanup (strictly 0 D1 writes outside 03:00-03:09 UTC window or when no expired rows exist)
   const now = Number(event?.scheduledTime) > 0 ? Number(event.scheduledTime) : Date.now();
@@ -6249,7 +6401,8 @@ async function runTeleportV1ScheduledTick(event, env, ctx) {
       )
       .bind(now - 60000, now, now - TP_V1_DELIVERY_TTL_MS)
       .first();
-  } catch {
+  } catch (err) {
+    console.warn("[tpV1Scheduled] Daily cleanup probe failed:", err?.message || err);
     return;
   }
   if (!probe) return;
@@ -6309,5 +6462,7 @@ async function runTeleportV1ScheduledTick(event, env, ctx) {
   try {
     await d1BatchChunked(rawDb, cleanupStmts);
     tpV1LastCleanupAtByDb.set(rawDb, now);
-  } catch {}
+  } catch (err) {
+    console.warn("[tpV1Scheduled] Daily cleanup batch failed:", err?.message || err);
+  }
 }

@@ -79,7 +79,7 @@ class TdLibSinglePassUploader(
         private const val MAX_INTER_PART_JITTER_MS = 850L
 
         private const val ANDROID_KEYSTORE = "AndroidKeyStore"
-        private const val CHECKPOINT_KEYSTORE_ALIAS = "teleport_v1_upload_checkpoint_aes256gcm"
+        private const val CHECKPOINT_VAULT_ALIAS = "teleport_v1_upload_checkpoint_aes256gcm"
         private const val CHECKPOINT_MAGIC_V1: Byte = 0x01
         private const val CHECKPOINT_DIR_NAME = "upload_checkpoints_v1"
         private const val STAGING_SUBDIR_NAME = "upload_staging"
@@ -141,11 +141,24 @@ class TdLibSinglePassUploader(
          * for independent secondary-zone encryption (100% distinct Telegram file hash).
          */
         fun generateFreshZoneStreamEncryption(): Pair<ByteArray, ByteArray> {
-            val streamKey = TeleportCrypto.randomBytes(32)
-            val streamIv = ByteArray(16)
-            val nonce8 = TeleportCrypto.randomBytes(8)
-            System.arraycopy(nonce8, 0, streamIv, 0, 8)
-            return streamKey to streamIv
+            var streamKey: ByteArray? = null
+            var nonce8: ByteArray? = null
+            var completed = false
+            try {
+                val key = TeleportCrypto.randomBytes(32)
+                streamKey = key
+                val streamIv = ByteArray(16)
+                val n8 = TeleportCrypto.randomBytes(8)
+                nonce8 = n8
+                System.arraycopy(n8, 0, streamIv, 0, 8)
+                completed = true
+                return key to streamIv
+            } finally {
+                nonce8?.let { Arrays.fill(it, 0.toByte()) }
+                if (!completed) {
+                    streamKey?.let { Arrays.fill(it, 0.toByte()) }
+                }
+            }
         }
 
         /**
@@ -795,13 +808,15 @@ class TdLibSinglePassUploader(
             val salt = envelope.copyOfRange(1, 1 + ADMIN_SALT_BYTES)
             val iv = envelope.copyOfRange(1 + ADMIN_SALT_BYTES, headerLen)
             val cipherWithTag = envelope.copyOfRange(headerLen, envelope.size)
-            val wrapKey = derivePassphraseWrapKey(passphrase, salt, iterations)
 
+            var wrapKey: ByteArray? = null
             var decryptedPriv32: ByteArray? = null
             var handedOff = false
             try {
+                val derivedWrapKey = derivePassphraseWrapKey(passphrase, salt, iterations)
+                wrapKey = derivedWrapKey
                 val cipher = newSoftwareAesGcmCipher()
-                cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(wrapKey, "AES"), GCMParameterSpec(128, iv))
+                cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(derivedWrapKey, "AES"), GCMParameterSpec(128, iv))
                 cipher.updateAAD(ADMIN_VAULT_AAD)
                 val decrypted = cipher.doFinal(cipherWithTag)
                 decryptedPriv32 = decrypted
@@ -821,7 +836,7 @@ class TdLibSinglePassUploader(
                 if (!handedOff) {
                     decryptedPriv32?.let { Arrays.fill(it, 0.toByte()) }
                 }
-                Arrays.fill(wrapKey, 0.toByte())
+                wrapKey?.let { Arrays.fill(it, 0.toByte()) }
             }
         }
 
@@ -884,38 +899,53 @@ class TdLibSinglePassUploader(
             iterations: Int
         ): ByteArray {
             require(iterations > 0) { "PBKDF2 iterations must be positive" }
-            val bb = Charsets.UTF_8.encode(CharBuffer.wrap(passphrase))
-            val passwordBytes = ByteArray(bb.remaining())
-            bb.get(passwordBytes)
-            if (bb.hasArray()) {
-                Arrays.fill(bb.array(), 0.toByte())
-            }
-            val saltBlock = ByteArray(salt.size + 4)
-            System.arraycopy(salt, 0, saltBlock, 0, salt.size)
-            saltBlock[salt.size + 3] = 1.toByte() // RFC 2898 block index 1 (32-byte DK = 1 SHA-256 block)
+            var passwordBytes: ByteArray? = null
+            var saltBlock: ByteArray? = null
             var u: ByteArray? = null
+            var out: ByteArray? = null
+            var completed = false
             try {
+                val bb = Charsets.UTF_8.encode(CharBuffer.wrap(passphrase))
+                try {
+                    val pw = ByteArray(bb.remaining())
+                    passwordBytes = pw
+                    bb.get(pw)
+                } finally {
+                    if (bb.hasArray()) {
+                        Arrays.fill(bb.array(), 0.toByte())
+                    }
+                }
+                val sb = ByteArray(salt.size + 4)
+                saltBlock = sb
+                System.arraycopy(salt, 0, sb, 0, salt.size)
+                sb[salt.size + 3] = 1.toByte() // RFC 2898 block index 1 (32-byte DK = 1 SHA-256 block)
+
                 val prov = TeleportCryptoV2.resolveSymmetricProvider()
                 val mac = if (prov != null) Mac.getInstance("HmacSHA256", prov) else Mac.getInstance("HmacSHA256")
                 check(mac.provider.name != "BC") { "Forbidden BouncyCastle provider for HmacSHA256" }
-                mac.init(SecretKeySpec(passwordBytes, "HmacSHA256"))
-                var prev = mac.doFinal(saltBlock)
+                mac.init(SecretKeySpec(passwordBytes!!, "HmacSHA256"))
+                var prev = mac.doFinal(sb)
                 u = prev
-                val out = prev.copyOf()
+                val acc = prev.copyOf()
+                out = acc
                 for (iter in 2..iterations) {
                     val next = mac.doFinal(prev)
                     Arrays.fill(prev, 0.toByte())
                     prev = next
                     u = next
-                    for (j in out.indices) {
-                        out[j] = (out[j].toInt() xor next[j].toInt()).toByte()
+                    for (j in acc.indices) {
+                        acc[j] = (acc[j].toInt() xor next[j].toInt()).toByte()
                     }
                 }
-                return out
+                completed = true
+                return acc
             } finally {
                 u?.let { Arrays.fill(it, 0.toByte()) }
-                Arrays.fill(passwordBytes, 0.toByte())
-                Arrays.fill(saltBlock, 0.toByte())
+                if (!completed) {
+                    out?.let { Arrays.fill(it, 0.toByte()) }
+                }
+                passwordBytes?.let { Arrays.fill(it, 0.toByte()) }
+                saltBlock?.let { Arrays.fill(it, 0.toByte()) }
             }
         }
 
@@ -970,13 +1000,13 @@ class TdLibSinglePassUploader(
     private fun getOrCreateCheckpointSecretKey(): SecretKey {
         keystoreVault.ensureClockValidForExternalKeystore()
         val ks = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
-        val existing = ks.getEntry(CHECKPOINT_KEYSTORE_ALIAS, null) as? KeyStore.SecretKeyEntry
+        val existing = ks.getEntry(CHECKPOINT_VAULT_ALIAS, null) as? KeyStore.SecretKeyEntry
         if (existing != null) {
             return existing.secretKey
         }
         val keyGen = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, ANDROID_KEYSTORE)
         val spec = KeyGenParameterSpec.Builder(
-            CHECKPOINT_KEYSTORE_ALIAS,
+            CHECKPOINT_VAULT_ALIAS,
             KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT
         )
             .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
@@ -1817,14 +1847,15 @@ class TdLibSinglePassUploader(
         confirmedChunks: List<UploadedChunkRecord>,
         clientBaseRevisionId: Long
     ): UploadCommitResult = withContext(Dispatchers.IO) {
-        var activeKeyVersion = max(1, keystoreVault.getCurrentKeyVersion())
-        var activeLiveAppKey = keystoreVault.getLiveAppKey(activeKeyVersion)
-            ?: throw IllegalStateException(
-                "Kein Live-App-Key für key_version=$activeKeyVersion im lokalen Keystore-Tresor verfügbar."
-            )
         val localDb = TelePortApplication.from(appContext).catalogDb
+        var activeKeyVersion = max(1, keystoreVault.getCurrentKeyVersion())
+        var activeLiveAppKey: ByteArray? = null
 
         try {
+            activeLiveAppKey = keystoreVault.getLiveAppKey(activeKeyVersion)
+                ?: throw IllegalStateException(
+                    "Kein Live-App-Key für key_version=$activeKeyVersion im lokalen Keystore-Tresor verfügbar."
+                )
             // 1. Build canonical encrypted_sources_b64u JSON (CONTRACT.md §2)
             //    Merge remote/local existing media_sources AND checkpoint's existingUnencryptedSourcesJson
             //    so existing qualities and `stream_enc: null` fallbacks are always preserved!
@@ -2156,7 +2187,7 @@ class TdLibSinglePassUploader(
 
             var rawBodyBytes = buildEncryptedBatchBodyBytes(
                 kv = activeKeyVersion,
-                appKey = activeLiveAppKey,
+                appKey = activeLiveAppKey!!,
                 baseRevId = activeClientBaseRevisionId
             )
 
@@ -2238,12 +2269,16 @@ class TdLibSinglePassUploader(
                         val refreshedKv = max(1, keystoreVault.getCurrentKeyVersion())
                         val refreshedKey = keystoreVault.getLiveAppKey(refreshedKv)
                         if (refreshedKey != null) {
-                            Arrays.fill(activeLiveAppKey, 0.toByte())
+                            activeLiveAppKey?.let { prev ->
+                                if (prev !== refreshedKey) {
+                                    Arrays.fill(prev, 0.toByte())
+                                }
+                            }
                             activeKeyVersion = refreshedKv
                             activeLiveAppKey = refreshedKey
                             rawBodyBytes = buildEncryptedBatchBodyBytes(
                                 kv = activeKeyVersion,
-                                appKey = activeLiveAppKey,
+                                appKey = refreshedKey,
                                 baseRevId = activeClientBaseRevisionId
                             )
                             continue
@@ -2255,7 +2290,7 @@ class TdLibSinglePassUploader(
                             activeClientBaseRevisionId = serverRevId
                             rawBodyBytes = buildEncryptedBatchBodyBytes(
                                 kv = activeKeyVersion,
-                                appKey = activeLiveAppKey,
+                                appKey = activeLiveAppKey!!,
                                 baseRevId = activeClientBaseRevisionId
                             )
                             continue
@@ -2289,7 +2324,7 @@ class TdLibSinglePassUploader(
                 keyVersionUsed = activeKeyVersion
             )
         } finally {
-            Arrays.fill(activeLiveAppKey, 0.toByte())
+            activeLiveAppKey?.let { Arrays.fill(it, 0.toByte()) }
         }
     }
 
@@ -2354,10 +2389,15 @@ class TdLibSinglePassUploader(
 
         // Generate fresh 32B stream_key and 16B stream_iv = [8B SecureRandom || 8B 0x00] (CONTRACT.md §2 & §3.1)
         val freshKeyIv = TeleportCrypto.generateStreamKeyIv()
-        val freshStreamKeyB64u = freshKeyIv.streamKeyB64u
-        val freshStreamIvB64u = freshKeyIv.streamIvB64u
-        Arrays.fill(freshKeyIv.streamKey, 0.toByte())
-        Arrays.fill(freshKeyIv.streamIv, 0.toByte())
+        val freshStreamKeyB64u: String
+        val freshStreamIvB64u: String
+        try {
+            freshStreamKeyB64u = freshKeyIv.streamKeyB64u
+            freshStreamIvB64u = freshKeyIv.streamIvB64u
+        } finally {
+            Arrays.fill(freshKeyIv.streamKey, 0.toByte())
+            Arrays.fill(freshKeyIv.streamIv, 0.toByte())
+        }
         val generatedSourceId = "src_" + UUID.randomUUID().toString().replace("-", "").uppercase(Locale.ROOT).take(26)
 
         val initialCheckpoint = UploadResumeCheckpoint(

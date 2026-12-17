@@ -40,7 +40,7 @@ class TeleportKeystoreVault(context: Context) {
 
     companion object {
         private const val ANDROID_KEYSTORE = "AndroidKeyStore"
-        private const val MASTER_KEY_ALIAS = "teleport_v1_hardware_master_aes256gcm"
+        private const val MASTER_VAULT_ALIAS = "teleport_v1_hardware_master_aes256gcm"
         private const val VAULT_FILE_NAME = "teleport_v1_keystore_vault.bin"
         private const val VAULT_TMP_FILE_NAME = "teleport_v1_keystore_vault.bin.tmp"
         private const val VAULT_VERSION: Byte = 0x01
@@ -275,6 +275,11 @@ class TeleportKeystoreVault(context: Context) {
     }
 
     /**
+     * Non-blocking check whether the device clock (or server-time offset) is already >= BUILD_TIMESTAMP_MS.
+     */
+    fun isClockSyncedForKeystore(): Boolean = isClockValidForKeystore()
+
+    /**
      * Public Pre-NTP Guard (`docs/CONTRACT.md` §6.1) for callers that access `AndroidKeyStore`
      * directly (e.g. `TdLibManager`, `TdLibSinglePassUploader`, `AccountKeepAliveWorker`).
      */
@@ -348,13 +353,13 @@ class TeleportKeystoreVault(context: Context) {
     private fun getOrCreateHardwareMasterKey(): SecretKey {
         ensureClockValidBeforeKeystore()
         val keyStore = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
-        val existing = keyStore.getEntry(MASTER_KEY_ALIAS, null) as? KeyStore.SecretKeyEntry
+        val existing = keyStore.getEntry(MASTER_VAULT_ALIAS, null) as? KeyStore.SecretKeyEntry
         if (existing != null) {
             return existing.secretKey
         }
         val keyGenerator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, ANDROID_KEYSTORE)
         val spec = KeyGenParameterSpec.Builder(
-            MASTER_KEY_ALIAS,
+            MASTER_VAULT_ALIAS,
             KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT
         )
             .setBlockModes(KeyProperties.BLOCK_MODE_GCM)

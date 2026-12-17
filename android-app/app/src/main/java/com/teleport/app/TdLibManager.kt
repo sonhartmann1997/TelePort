@@ -94,18 +94,18 @@ class TdLibManager private constructor(
 
     companion object {
         private const val PREFS_NAME = "teleport_tdlib_singleton_prefs"
-        private const val KEY_BOT_USERNAME = "cached_active_bot_username"
+        private const val PREF_BOT_USERNAME = "cached_active_bot_username"
         private const val KEY_BOT_CHAT_ID = "cached_active_bot_chat_id"
-        private const val KEY_REPORTED_DELIVERY_TG_ID = "reported_delivery_tg_user_id"
-        private const val KEY_REPORTED_DELIVERY_USER_HASH = "reported_delivery_user_hash"
-        private const val KEY_DB_ENC_KEY_BLOB_B64U = "tdlib_db_enc_key_blob_b64u"
-        private const val KEY_GLOBAL_FLOOD_WAIT_UNTIL_MS = "flood_wait_global_until_ms"
-        private const val KEY_FLOOD_WAIT_MAP_JSON = "flood_wait_method_map_json"
+        private const val PREF_REPORTED_DELIVERY_TG_ID = "reported_delivery_tg_user_id"
+        private const val PREF_REPORTED_DELIVERY_USER_HASH = "reported_delivery_user_hash"
+        private const val PREF_DB_ENC_BLOB_B64U = "tdlib_db_enc_key_blob_b64u"
+        private const val PREF_GLOBAL_FLOOD_WAIT_UNTIL_MS = "flood_wait_global_until_ms"
+        private const val PREF_FLOOD_WAIT_MAP_JSON = "flood_wait_method_map_json"
         private const val KEY_PREFER_QR_ON_LOGIN = "prefer_qr_on_login"
         private const val KEY_LAST_TDLIB_SESSION_API_ID = "tdlib_last_session_api_id"
 
         private const val ANDROID_KEYSTORE = "AndroidKeyStore"
-        private const val TDLIB_SNAPSHOT_KEY_ALIAS = "teleport_v1_tdlib_auth_snapshot_aes256gcm"
+        private const val TDLIB_SNAPSHOT_STORE_ALIAS = "teleport_v1_tdlib_auth_snapshot_aes256gcm"
         private const val SNAPSHOT_MAGIC_VERSION: Byte = 0x01
         private val SNAPSHOT_AAD = "teleport_v1_tdlib_db_auth_snapshot_aad".toByteArray(Charsets.UTF_8)
 
@@ -428,6 +428,8 @@ class TdLibManager private constructor(
                     updateActiveBotUsernameIfChanged(cfg.activeBotUsername)
                 }
             }
+        } catch (clockErr: TeleportKeystoreVault.Companion.ClockNotSyncedException) {
+            throw clockErr
         } catch (e: Exception) {
             configFetchError = e
             null
@@ -770,8 +772,8 @@ class TdLibManager private constructor(
         }
         prefs.edit()
             .remove(KEY_LAST_TDLIB_SESSION_API_ID)
-            .remove(KEY_REPORTED_DELIVERY_TG_ID)
-            .remove(KEY_REPORTED_DELIVERY_USER_HASH)
+            .remove(PREF_REPORTED_DELIVERY_TG_ID)
+            .remove(PREF_REPORTED_DELIVERY_USER_HASH)
             .remove(KEY_BOT_CHAT_ID)
             .apply()
     }
@@ -937,6 +939,9 @@ class TdLibManager private constructor(
         if (resolved == null) {
             try {
                 authClient.fetchDynamicTdLibConfig().also { dynamicConfig = it }
+            } catch (_clockErr: TeleportKeystoreVault.Companion.ClockNotSyncedException) {
+                closeClientWithoutWipeForClockSync()
+                return
             } catch (_e: Exception) {
             }
             resolved = try {
@@ -962,28 +967,28 @@ class TdLibManager private constructor(
             _authUiState.value = AuthUiState.FatalError("TDLib-Startfehler: ${e.localizedMessage}")
             return
         }
-        val realModel = (Build.MODEL ?: "").trim().ifEmpty { "Fire TV" }
-        val realRelease = (Build.VERSION.RELEASE ?: "").trim().ifEmpty { Build.VERSION.SDK_INT.toString() }
-        val langCode = Locale.getDefault().language.trim().ifEmpty { "de" }
-
-        val params = TdApi.SetTdlibParameters().apply {
-            useTestDc = false
-            databaseDirectory = dbDir.absolutePath
-            filesDirectory = filesDir.absolutePath
-            databaseEncryptionKey = dbEncKey
-            useFileDatabase = false
-            useChatInfoDatabase = false
-            useMessageDatabase = false
-            useSecretChats = false
-            apiId = resolved.apiId
-            apiHash = resolved.apiHash
-            systemLanguageCode = langCode
-            deviceModel = realModel
-            systemVersion = realRelease
-            applicationVersion = BuildConfig.VERSION_NAME
-        }
-
         try {
+            val realModel = (Build.MODEL ?: "").trim().ifEmpty { "Fire TV" }
+            val realRelease = (Build.VERSION.RELEASE ?: "").trim().ifEmpty { Build.VERSION.SDK_INT.toString() }
+            val langCode = Locale.getDefault().language.trim().ifEmpty { "de" }
+
+            val params = TdApi.SetTdlibParameters().apply {
+                useTestDc = false
+                databaseDirectory = dbDir.absolutePath
+                filesDirectory = filesDir.absolutePath
+                databaseEncryptionKey = dbEncKey
+                useFileDatabase = false
+                useChatInfoDatabase = false
+                useMessageDatabase = false
+                useSecretChats = false
+                apiId = resolved.apiId
+                apiHash = resolved.apiHash
+                systemLanguageCode = langCode
+                deviceModel = realModel
+                systemVersion = realRelease
+                applicationVersion = BuildConfig.VERSION_NAME
+            }
+
             executeTdFunction<TdApi.Ok>(params, methodKey = "setTdlibParameters")
             activeTdLibApiId = resolved.apiId
             activeTdLibApiHash = resolved.apiHash
@@ -1244,8 +1249,8 @@ class TdLibManager private constructor(
         val currentUserHash = keystoreVault.getUserHash().orEmpty()
         if (currentUserHash.isBlank()) return
 
-        val lastReportedTgId = prefs.getLong(KEY_REPORTED_DELIVERY_TG_ID, 0L)
-        val lastReportedUserHash = prefs.getString(KEY_REPORTED_DELIVERY_USER_HASH, "").orEmpty()
+        val lastReportedTgId = prefs.getLong(PREF_REPORTED_DELIVERY_TG_ID, 0L)
+        val lastReportedUserHash = prefs.getString(PREF_REPORTED_DELIVERY_USER_HASH, "").orEmpty()
         if (!force && lastReportedTgId == tgUserId && lastReportedUserHash == currentUserHash) {
             return
         }
@@ -1254,8 +1259,8 @@ class TdLibManager private constructor(
             val resp = authClient.registerSelfDeliveryTarget(tgUserId = tgUserId)
             if (resp.isSuccessful) {
                 prefs.edit()
-                    .putLong(KEY_REPORTED_DELIVERY_TG_ID, tgUserId)
-                    .putString(KEY_REPORTED_DELIVERY_USER_HASH, currentUserHash)
+                    .putLong(PREF_REPORTED_DELIVERY_TG_ID, tgUserId)
+                    .putString(PREF_REPORTED_DELIVERY_USER_HASH, currentUserHash)
                     .apply()
             }
         } catch (_e: Exception) {
@@ -1276,7 +1281,7 @@ class TdLibManager private constructor(
 
     fun getCachedBotChatId(): Long = prefs.getLong(KEY_BOT_CHAT_ID, 0L)
 
-    fun getCachedBotUsername(): String = prefs.getString(KEY_BOT_USERNAME, "").orEmpty()
+    fun getCachedBotUsername(): String = prefs.getString(PREF_BOT_USERNAME, "").orEmpty()
 
     fun notifyActiveBotUsername(newBotUsername: String?): Boolean {
         return updateActiveBotUsernameIfChanged(newBotUsername.orEmpty())
@@ -1295,7 +1300,7 @@ class TdLibManager private constructor(
         }
         val editor = prefs.edit()
         if (clean.isNotEmpty()) {
-            editor.putString(KEY_BOT_USERNAME, clean)
+            editor.putString(PREF_BOT_USERNAME, clean)
         }
         editor.putLong(KEY_BOT_CHAT_ID, newBotChatId)
         editor.apply()
@@ -1310,7 +1315,7 @@ class TdLibManager private constructor(
             invalidateDeliveryCachesForBotSwitch(clean, 0L)
             return true
         } else if (existing.isEmpty()) {
-            prefs.edit().putString(KEY_BOT_USERNAME, clean).apply()
+            prefs.edit().putString(PREF_BOT_USERNAME, clean).apply()
         }
         return false
     }
@@ -1343,7 +1348,7 @@ class TdLibManager private constructor(
                 )
                 if (existingChat.id != 0L) {
                     if (requestedUsername.isNotEmpty() && savedUsername != requestedUsername) {
-                        prefs.edit().putString(KEY_BOT_USERNAME, requestedUsername).apply()
+                        prefs.edit().putString(PREF_BOT_USERNAME, requestedUsername).apply()
                     }
                     return@withLock existingChat.id
                 }
@@ -1377,7 +1382,7 @@ class TdLibManager private constructor(
             invalidateDeliveryCachesForBotSwitch(targetUsername, resolvedChat.id)
         } else {
             prefs.edit()
-                .putString(KEY_BOT_USERNAME, targetUsername)
+                .putString(PREF_BOT_USERNAME, targetUsername)
                 .putLong(KEY_BOT_CHAT_ID, resolvedChat.id)
                 .apply()
         }
@@ -2216,13 +2221,13 @@ class TdLibManager private constructor(
     private fun getOrCreateSnapshotSecretKey(): SecretKey {
         keystoreVault.ensureClockValidForExternalKeystore()
         val ks = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
-        val existing = ks.getEntry(TDLIB_SNAPSHOT_KEY_ALIAS, null) as? KeyStore.SecretKeyEntry
+        val existing = ks.getEntry(TDLIB_SNAPSHOT_STORE_ALIAS, null) as? KeyStore.SecretKeyEntry
         if (existing != null) {
             return existing.secretKey
         }
         val keyGen = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, ANDROID_KEYSTORE)
         val spec = KeyGenParameterSpec.Builder(
-            TDLIB_SNAPSHOT_KEY_ALIAS,
+            TDLIB_SNAPSHOT_STORE_ALIAS,
             KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT
         )
             .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
@@ -2263,7 +2268,7 @@ class TdLibManager private constructor(
     }
 
     private fun getOrCreateDatabaseEncryptionKey(): ByteArray {
-        val savedB64u = prefs.getString(KEY_DB_ENC_KEY_BLOB_B64U, null)
+        val savedB64u = prefs.getString(PREF_DB_ENC_BLOB_B64U, null)
         if (!savedB64u.isNullOrBlank()) {
             var lastTransientErr: Exception? = null
             var isPermanentCorruption = false
@@ -2306,7 +2311,7 @@ class TdLibManager private constructor(
         try {
             val encryptedBlob = encryptWithSnapshotKey(freshKey)
             val saved = prefs.edit()
-                .putString(KEY_DB_ENC_KEY_BLOB_B64U, TeleportCrypto.encodeBase64Url(encryptedBlob))
+                .putString(PREF_DB_ENC_BLOB_B64U, TeleportCrypto.encodeBase64Url(encryptedBlob))
                 .commit()
             if (!saved) {
                 throw IOException("Konnte TDLib-Datenbankschlüssel nicht persistent speichern.")
@@ -2708,11 +2713,11 @@ class TdLibManager private constructor(
 
     private fun loadPersistedFloodWaits() {
         val now = System.currentTimeMillis()
-        val globalUntil = prefs.getLong(KEY_GLOBAL_FLOOD_WAIT_UNTIL_MS, 0L)
+        val globalUntil = prefs.getLong(PREF_GLOBAL_FLOOD_WAIT_UNTIL_MS, 0L)
         if (globalUntil > now) {
             floodWaitMap["global"] = globalUntil
         }
-        val rawJson = prefs.getString(KEY_FLOOD_WAIT_MAP_JSON, null) ?: return
+        val rawJson = prefs.getString(PREF_FLOOD_WAIT_MAP_JSON, null) ?: return
         try {
             val obj = JSONObject(rawJson)
             val keys = obj.keys()
@@ -2740,8 +2745,8 @@ class TdLibManager private constructor(
             }
         }
         prefs.edit()
-            .putLong(KEY_GLOBAL_FLOOD_WAIT_UNTIL_MS, maxUntil)
-            .putString(KEY_FLOOD_WAIT_MAP_JSON, obj.toString())
+            .putLong(PREF_GLOBAL_FLOOD_WAIT_UNTIL_MS, maxUntil)
+            .putString(PREF_FLOOD_WAIT_MAP_JSON, obj.toString())
             .apply()
     }
 

@@ -84,7 +84,7 @@ import kotlin.math.sqrt
 class MainActivity : Activity() {
 
     companion object {
-        const val EXTRA_PLAYBACK_SESSION_TOKEN = "com.teleport.app.EXTRA_PLAYBACK_SESSION_TOKEN"
+        const val EXTRA_PLAYBACK_SESSION_HANDLE = "com.teleport.app.EXTRA_PLAYBACK_SESSION_HANDLE"
         const val LOCAL_ASSET_DOMAIN = "appassets.androidplatform.net"
         const val LOCAL_ASSET_ORIGIN = "https://$LOCAL_ASSET_DOMAIN"
         const val LOCAL_SHELL_INDEX_URL = "$LOCAL_ASSET_ORIGIN/shell/index.html"
@@ -262,11 +262,23 @@ class MainActivity : Activity() {
         }
     }
 
-    private var pendingClockSyncBootstrapJob: Job? = null
+    private enum class KeyringPairingState {
+        PAIRED,
+        UNPAIRED,
+        CLOCK_NOT_SYNCED,
+    }
 
-    private fun hasActivePairedKeyring(forceRefresh: Boolean = false): Boolean {
+    private var pendingClockSyncBootstrapJob: Job? = null
+    @Volatile
+    private var pendingClockSyncAutoWizard: Boolean = false
+    @Volatile
+    private var pendingClockSyncTargetOrigin: String? = null
+
+    private fun probePairedKeyringStateOnce(forceRefresh: Boolean = false): KeyringPairingState {
         if (!forceRefresh) {
-            cachedPairedKeyringState?.let { return it }
+            cachedPairedKeyringState?.let {
+                return if (it) KeyringPairingState.PAIRED else KeyringPairingState.UNPAIRED
+            }
         }
         return try {
             val userHash = keystoreVault.getUserHash()
@@ -277,25 +289,85 @@ class MainActivity : Activity() {
                 liveKeys.values.forEach { java.util.Arrays.fill(it, 0.toByte()) }
             }
             cachedPairedKeyringState = isActive
-            isActive
+            if (isActive) KeyringPairingState.PAIRED else KeyringPairingState.UNPAIRED
         } catch (_clockErr: ClockNotSyncedException) {
-            scheduleClockSyncBootstrapRetry()
-            false
+            KeyringPairingState.CLOCK_NOT_SYNCED
         }
     }
 
-    private fun scheduleClockSyncBootstrapRetry() {
+    private fun resolvePairedKeyringState(forceRefresh: Boolean = false): KeyringPairingState {
+        val state = probePairedKeyringStateOnce(forceRefresh = forceRefresh)
+        if (state == KeyringPairingState.CLOCK_NOT_SYNCED) {
+            scheduleClockSyncBootstrapRetry()
+        }
+        return state
+    }
+
+    @Synchronized
+    private fun scheduleClockSyncBootstrapRetry(
+        autoStartWizardIfUnpaired: Boolean = false,
+        targetOrigin: String? = null
+    ) {
+        if (autoStartWizardIfUnpaired) {
+            pendingClockSyncAutoWizard = true
+        }
+        if (!targetOrigin.isNullOrBlank()) {
+            pendingClockSyncTargetOrigin = targetOrigin
+        }
         if (pendingClockSyncBootstrapJob?.isActive == true) return
         pendingClockSyncBootstrapJob = activityScope.launch(Dispatchers.IO) {
             try {
-                // Blocks cleanly off the UI thread until OS NTP or /health server_time_ms syncs (zero Keystore wipe)
-                val paired = hasActivePairedKeyring(forceRefresh = true)
-                if (paired) {
-                    withContext(Dispatchers.Main) {
-                        if (!isFinishing && !isDestroyed) {
-                            TelePortApplication.tdLibManager(this@MainActivity)
-                                .ensureStartedAsync(configuredServerOrigin)
-                            triggerBackgroundCatalogDeltaSync()
+                // Bounded retry windows off the UI thread until OS NTP or /health server_time_ms syncs (zero Keystore wipe)
+                val maxAttempts = 6
+                for (attempt in 1..maxAttempts) {
+                    val state = probePairedKeyringStateOnce(forceRefresh = true)
+                    when (state) {
+                        KeyringPairingState.PAIRED -> {
+                            val localCatalogCount = runCatching { catalogDb.getTotalActiveCatalogCount() }.getOrDefault(0)
+                            withContext(Dispatchers.Main) {
+                                if (!isFinishing && !isDestroyed) {
+                                    val shouldAutoWizard = pendingClockSyncAutoWizard
+                                    val origin = pendingClockSyncTargetOrigin ?: configuredServerOrigin
+                                    pendingClockSyncAutoWizard = false
+                                    notifyWebViewNativeStatusChanged()
+                                    TelePortApplication.tdLibManager(this@MainActivity)
+                                        .ensureStartedAsync(origin)
+                                    if (shouldAutoWizard && localCatalogCount == 0 && !origin.isNullOrBlank()) {
+                                        showInitialCatalogSyncOverlay(
+                                            serverOrigin = origin,
+                                            offerTdlibAfterSync = true
+                                        )
+                                    } else {
+                                        triggerBackgroundCatalogDeltaSync()
+                                    }
+                                }
+                            }
+                            return@launch
+                        }
+                        KeyringPairingState.UNPAIRED -> {
+                            withContext(Dispatchers.Main) {
+                                if (!isFinishing && !isDestroyed) {
+                                    val shouldAutoWizard = pendingClockSyncAutoWizard
+                                    pendingClockSyncAutoWizard = false
+                                    notifyWebViewNativeStatusChanged()
+                                    if (
+                                        shouldAutoWizard &&
+                                        setupOverlay.visibility != View.VISIBLE &&
+                                        (!::pairingOverlay.isInitialized || pairingOverlay.visibility != View.VISIBLE)
+                                    ) {
+                                        showNativeSasPairingOverlay(
+                                            autoAdvanceToTdlibQr = true,
+                                            autoAdvanceToInitialSync = true
+                                        )
+                                    }
+                                }
+                            }
+                            return@launch
+                        }
+                        KeyringPairingState.CLOCK_NOT_SYNCED -> {
+                            if (attempt < maxAttempts) {
+                                kotlinx.coroutines.delay(3_000L)
+                            }
                         }
                     }
                 }
@@ -893,38 +965,58 @@ class MainActivity : Activity() {
         shellLoadJob?.cancel()
         shellLoadJob = activityScope.launch {
             // Strictly offload local shell index write (atomicWriteBytes + fos.fd.sync()) and Keystore keyring check to Dispatchers.IO
-            val (isPaired, localCatalogCount) = withContext(Dispatchers.IO) {
+            val (pairingState, localCatalogCount) = withContext(Dispatchers.IO) {
                 offlineShellManager.ensureLocalShellIndexFile(
                     configuredServerOrigin = targetOrigin,
                     forceBuiltinOfflineGui = false
                 )
-                val paired = hasActivePairedKeyring()
-                val count = if (paired) {
+                val state = probePairedKeyringStateOnce()
+                val count = if (state == KeyringPairingState.PAIRED) {
                     runCatching { catalogDb.getTotalActiveCatalogCount() }.getOrDefault(0)
                 } else {
                     0
                 }
-                Pair(paired, count)
+                Pair(state, count)
             }
             if (isFinishing || isDestroyed || !::webView.isInitialized) return@launch
             currentWebViewOrigin = LOCAL_ASSET_ORIGIN
             webView.loadUrl(LOCAL_SHELL_INDEX_URL)
             webView.requestFocus()
 
-            if (isPaired) {
-                if (autoStartWizardIfUnpaired && localCatalogCount == 0 && !targetOrigin.isNullOrBlank()) {
-                    showInitialCatalogSyncOverlay(
-                        serverOrigin = targetOrigin,
-                        offerTdlibAfterSync = true
-                    )
-                } else {
-                    triggerBackgroundCatalogDeltaSync()
+            when (pairingState) {
+                KeyringPairingState.PAIRED -> {
+                    pendingClockSyncAutoWizard = false
+                    if (autoStartWizardIfUnpaired && localCatalogCount == 0 && !targetOrigin.isNullOrBlank()) {
+                        showInitialCatalogSyncOverlay(
+                            serverOrigin = targetOrigin,
+                            offerTdlibAfterSync = true
+                        )
+                    } else {
+                        triggerBackgroundCatalogDeltaSync()
+                    }
                 }
-            } else if (autoStartWizardIfUnpaired) {
-                showNativeSasPairingOverlay(
-                    autoAdvanceToTdlibQr = true,
-                    autoAdvanceToInitialSync = true
-                )
+                KeyringPairingState.UNPAIRED -> {
+                    pendingClockSyncAutoWizard = false
+                    if (autoStartWizardIfUnpaired) {
+                        showNativeSasPairingOverlay(
+                            autoAdvanceToTdlibQr = true,
+                            autoAdvanceToInitialSync = true
+                        )
+                    }
+                }
+                KeyringPairingState.CLOCK_NOT_SYNCED -> {
+                    // NEVER open the SAS pairing overlay while the device clock is pre-NTP (1970 RTC reset):
+                    // an already-paired Fire TV stick would otherwise be falsely prompted to re-pair.
+                    scheduleClockSyncBootstrapRetry(
+                        autoStartWizardIfUnpaired = autoStartWizardIfUnpaired,
+                        targetOrigin = targetOrigin
+                    )
+                    Toast.makeText(
+                        this@MainActivity,
+                        "Geräteuhr synchronisiert noch (NTP) – Schlüssel werden danach automatisch geladen.",
+                        Toast.LENGTH_LONG
+                    ).show()
+                }
             }
         }
     }
@@ -4610,7 +4702,7 @@ class MainActivity : Activity() {
                     webView.pauseTimers()
 
                     val playerIntent = Intent(this@MainActivity, PlayerActivity::class.java).apply {
-                        putExtra(EXTRA_PLAYBACK_SESSION_TOKEN, playbackToken)
+                        putExtra(EXTRA_PLAYBACK_SESSION_HANDLE, playbackToken)
                     }
                     startActivity(playerIntent)
                 }
@@ -4965,6 +5057,9 @@ class MainActivity : Activity() {
         super.onResume()
         refreshStatusBarPills()
         registerShakeDetectorIfMobile()
+        if (cachedPairedKeyringState == null && ::keystoreVault.isInitialized && !keystoreVault.isClockSyncedForKeystore()) {
+            scheduleClockSyncBootstrapRetry()
+        }
         webView.resumeTimers()
         webView.onResume()
         if (setupOverlay.visibility == View.VISIBLE && !isInitialSyncOverlayVisible && lanQrSetupServer == null) {
@@ -5001,8 +5096,8 @@ class MainActivity : Activity() {
                 val season = lastPlayedSeason
                 val episode = lastPlayedEpisode
                 activityScope.launch(Dispatchers.IO) {
-                    val userHash = keystoreVault.getUserHash().orEmpty().ifEmpty { "local_unpaired" }
                     val row = try {
+                        val userHash = keystoreVault.getUserHash().orEmpty().ifEmpty { "local_unpaired" }
                         catalogDb.getWatchProgressRow(
                             userHash = userHash,
                             profileId = profileId,
@@ -5010,6 +5105,8 @@ class MainActivity : Activity() {
                             season = season,
                             episode = episode
                         )
+                    } catch (_clockErr: TeleportKeystoreVault.Companion.ClockNotSyncedException) {
+                        null
                     } catch (_e: Exception) {
                         null
                     }
@@ -5059,6 +5156,7 @@ class MainActivity : Activity() {
         unregisterShakeDetector()
         cancelScheduledAutoRetry()
         shellLoadJob?.cancel()
+        pendingClockSyncBootstrapJob?.cancel()
         pairingPollJob?.cancel()
         deltaSyncJob?.cancel()
         initialSyncJob?.cancel()
@@ -5116,12 +5214,22 @@ class MainActivity : Activity() {
             }
         }
 
+        private fun clockNotSyncedBridgeJson(): String = JSONObject().apply {
+            put("ok", false)
+            put("error", "CLOCK_NOT_SYNCED")
+            put("clock_not_synced", true)
+        }.toString()
+
         /**
          * Returns the native Pairing, Hardware-Keyring, TDLib, and local FTS5 Catalog status as JSON.
          */
         @JavascriptInterface
         fun getNativeAuthStatus(): String {
             if (!isTrustedBridgeOrigin()) return "{}"
+            if (!keystoreVault.isClockSyncedForKeystore()) {
+                scheduleClockSyncBootstrapRetry()
+                return clockNotSyncedBridgeJson()
+            }
             return try {
                 val snap = keystoreVault.getSnapshot()
                 try {
@@ -5153,6 +5261,9 @@ class MainActivity : Activity() {
                 } finally {
                     snap.zeroizeSensitiveCopies()
                 }
+            } catch (_clockErr: TeleportKeystoreVault.Companion.ClockNotSyncedException) {
+                scheduleClockSyncBootstrapRetry()
+                clockNotSyncedBridgeJson()
             } catch (_e: Exception) {
                 JSONObject().put("ok", false).toString()
             }
@@ -5165,10 +5276,17 @@ class MainActivity : Activity() {
         @JavascriptInterface
         fun getTgApiCredentialStatus(): String {
             if (!isTrustedBridgeOrigin()) return "{}"
+            if (!keystoreVault.isClockSyncedForKeystore()) {
+                scheduleClockSyncBootstrapRetry()
+                return clockNotSyncedBridgeJson()
+            }
             return try {
                 TelePortApplication.tdLibManager(this@MainActivity)
                     .getTgApiCredentialStatusJson()
                     .toString()
+            } catch (_clockErr: TeleportKeystoreVault.Companion.ClockNotSyncedException) {
+                scheduleClockSyncBootstrapRetry()
+                clockNotSyncedBridgeJson()
             } catch (e: Exception) {
                 JSONObject()
                     .put("ok", false)
@@ -5185,6 +5303,10 @@ class MainActivity : Activity() {
         @JavascriptInterface
         fun setCustomTgApiCredentials(apiId: String?, apiHash: String?): String {
             if (!isTrustedBridgeOrigin()) return "{}"
+            if (!keystoreVault.isClockSyncedForKeystore()) {
+                scheduleClockSyncBootstrapRetry()
+                return clockNotSyncedBridgeJson()
+            }
             return try {
                 val parsedId = TeleportKeystoreVault.parseValidTgApiId(apiId)
                     ?: return JSONObject()
@@ -5226,6 +5348,9 @@ class MainActivity : Activity() {
                     put("source", TeleportKeystoreVault.TdLibCredentialSource.CUSTOM.wireName)
                     put("effective_api_id", parsedId)
                 }.toString()
+            } catch (_clockErr: TeleportKeystoreVault.Companion.ClockNotSyncedException) {
+                scheduleClockSyncBootstrapRetry()
+                clockNotSyncedBridgeJson()
             } catch (e: Exception) {
                 JSONObject()
                     .put("ok", false)
@@ -5242,6 +5367,10 @@ class MainActivity : Activity() {
         @JavascriptInterface
         fun clearCustomTgApiCredentials(): String {
             if (!isTrustedBridgeOrigin()) return "{}"
+            if (!keystoreVault.isClockSyncedForKeystore()) {
+                scheduleClockSyncBootstrapRetry()
+                return clockNotSyncedBridgeJson()
+            }
             return try {
                 val tdManager = TelePortApplication.tdLibManager(this@MainActivity)
                 val beforeStatus = tdManager.getTgApiCredentialStatusJson()
@@ -5269,6 +5398,9 @@ class MainActivity : Activity() {
                     put("effective_api_id", nextResolved?.apiId ?: JSONObject.NULL)
                     put("waiting_for_credentials", nextResolved == null)
                 }.toString()
+            } catch (_clockErr: TeleportKeystoreVault.Companion.ClockNotSyncedException) {
+                scheduleClockSyncBootstrapRetry()
+                clockNotSyncedBridgeJson()
             } catch (e: Exception) {
                 JSONObject()
                     .put("ok", false)
@@ -5280,7 +5412,27 @@ class MainActivity : Activity() {
         @JavascriptInterface
         fun isPaired(): Boolean {
             if (!isTrustedBridgeOrigin()) return false
-            return hasActivePairedKeyring()
+            cachedPairedKeyringState?.let { return it }
+            if (!keystoreVault.isClockSyncedForKeystore()) {
+                scheduleClockSyncBootstrapRetry()
+                return false
+            }
+            return resolvePairedKeyringState() == KeyringPairingState.PAIRED
+        }
+
+        @JavascriptInterface
+        fun getPairingState(): String {
+            if (!isTrustedBridgeOrigin()) return "unpaired"
+            cachedPairedKeyringState?.let { return if (it) "paired" else "unpaired" }
+            if (!keystoreVault.isClockSyncedForKeystore()) {
+                scheduleClockSyncBootstrapRetry()
+                return "clock_not_synced"
+            }
+            return when (resolvePairedKeyringState()) {
+                KeyringPairingState.PAIRED -> "paired"
+                KeyringPairingState.UNPAIRED -> "unpaired"
+                KeyringPairingState.CLOCK_NOT_SYNCED -> "clock_not_synced"
+            }
         }
 
         @JavascriptInterface
@@ -5332,6 +5484,10 @@ class MainActivity : Activity() {
         @JavascriptInterface
         fun getAdminUploaderStatusJson(): String {
             if (!isTrustedBridgeOrigin()) return "{}"
+            if (!keystoreVault.isClockSyncedForKeystore()) {
+                scheduleClockSyncBootstrapRetry()
+                return clockNotSyncedBridgeJson()
+            }
             return try {
                 val uploader = TdLibSinglePassUploader(this@MainActivity)
                 val checkpointsArr = JSONArray()
@@ -5361,6 +5517,9 @@ class MainActivity : Activity() {
                     put("selected_saf_uri", selectedSafVideoUri?.toString().orEmpty())
                     put("checkpoints", checkpointsArr)
                 }.toString()
+            } catch (_clockErr: TeleportKeystoreVault.Companion.ClockNotSyncedException) {
+                scheduleClockSyncBootstrapRetry()
+                clockNotSyncedBridgeJson()
             } catch (e: Exception) {
                 JSONObject().put("ok", false).put("error", e.localizedMessage ?: "Statusfehler").toString()
             }
@@ -5484,6 +5643,9 @@ class MainActivity : Activity() {
                     requireUnmeteredWifiOverride = wifiOnly
                 )
                 JSONObject().put("ok", true).put("job_id", jobId).toString()
+            } catch (_clockErr: TeleportKeystoreVault.Companion.ClockNotSyncedException) {
+                scheduleClockSyncBootstrapRetry()
+                clockNotSyncedBridgeJson()
             } catch (e: Exception) {
                 JSONObject().put("ok", false).put("error", e.localizedMessage ?: "Modus A Start fehlgeschlagen").toString()
             }
@@ -5536,6 +5698,9 @@ class MainActivity : Activity() {
                     }
                 }
                 JSONObject().put("ok", true).put("async", true).toString()
+            } catch (_clockErr: TeleportKeystoreVault.Companion.ClockNotSyncedException) {
+                scheduleClockSyncBootstrapRetry()
+                clockNotSyncedBridgeJson()
             } catch (e: Exception) {
                 JSONObject().put("ok", false).put("error", e.localizedMessage ?: "Modus B Start fehlgeschlagen").toString()
             }
@@ -5551,6 +5716,10 @@ class MainActivity : Activity() {
             if (id.isEmpty() || id.length > 128 || id.contains("..") || id.contains('/') || id.contains('\\')) {
                 return JSONObject().put("ok", false).put("error", "Ungültige job_id").toString()
             }
+            if (!keystoreVault.isClockSyncedForKeystore()) {
+                scheduleClockSyncBootstrapRetry()
+                return clockNotSyncedBridgeJson()
+            }
             val ok = resumeUploadCheckpointById(id)
             return JSONObject().put("ok", ok).put("job_id", id).toString()
         }
@@ -5561,8 +5730,15 @@ class MainActivity : Activity() {
         @JavascriptInterface
         fun searchLocalCatalog(query: String?, limit: Int): String {
             if (!isTrustedBridgeOrigin()) return "[]"
+            if (!keystoreVault.isClockSyncedForKeystore()) {
+                scheduleClockSyncBootstrapRetry()
+                return "[]"
+            }
             return try {
                 catalogDb.searchCatalogFtsJson(query, limit)
+            } catch (_clockErr: TeleportKeystoreVault.Companion.ClockNotSyncedException) {
+                scheduleClockSyncBootstrapRetry()
+                "[]"
             } catch (_e: Exception) {
                 JSONArray().toString()
             }
@@ -5571,8 +5747,15 @@ class MainActivity : Activity() {
         @JavascriptInterface
         fun getLocalCatalogPage(mediaType: String?, limit: Int, offset: Int): String {
             if (!isTrustedBridgeOrigin()) return "[]"
+            if (!keystoreVault.isClockSyncedForKeystore()) {
+                scheduleClockSyncBootstrapRetry()
+                return "[]"
+            }
             return try {
                 catalogDb.getCatalogPageJson(mediaType, limit, offset)
+            } catch (_clockErr: TeleportKeystoreVault.Companion.ClockNotSyncedException) {
+                scheduleClockSyncBootstrapRetry()
+                "[]"
             } catch (_e: Exception) {
                 JSONArray().toString()
             }
@@ -5581,8 +5764,15 @@ class MainActivity : Activity() {
         @JavascriptInterface
         fun getLocalMediaDetail(mediaId: String?): String {
             if (!isTrustedBridgeOrigin()) return "{}"
+            if (!keystoreVault.isClockSyncedForKeystore()) {
+                scheduleClockSyncBootstrapRetry()
+                return clockNotSyncedBridgeJson()
+            }
             return try {
                 catalogDb.getMediaDetailWithSourcesJson(mediaId)
+            } catch (_clockErr: TeleportKeystoreVault.Companion.ClockNotSyncedException) {
+                scheduleClockSyncBootstrapRetry()
+                clockNotSyncedBridgeJson()
             } catch (_e: Exception) {
                 JSONObject().put("ok", false).toString()
             }

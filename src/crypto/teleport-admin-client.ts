@@ -7,7 +7,6 @@ import {
   decryptAdminPrivateKeyWithPassphrase,
   deriveEd25519PublicKey,
   encryptAdminPrivateKeyWithPassphrase,
-  generateEd25519Keypair,
   hkdfSha256Bytes,
   randomBytes,
   signCanonicalAdminRequest,
@@ -26,7 +25,7 @@ import type { TelePortClientKeyring } from './teleport-keyring';
 
 export const ADMIN_IDB_NAME = 'teleport_v1_admin_db';
 export const ADMIN_IDB_STORE = 'admin_kv';
-export const ADMIN_ENCRYPTED_KEY_SLOT = 'admin_ed25519_encrypted_priv_v1';
+export const ADMIN_ENCRYPTED_VAULT_SLOT = 'admin_ed25519_encrypted_priv_v1';
 export const ADMIN_TOFU_DIRECTORY_SLOT = 'admin_tofu_device_pins_v1';
 export const ADMIN_ENVELOPE_BATCH_SIZE = 32; // CONTRACT.md §1.1 #5 / §5.3 #7: strictly 25–40 items per call
 export const ADMIN_WORKER_IDLE_TIMEOUT_MS = 10 * 60 * 1000; // CONTRACT.md §6.2 #3: terminate() after 10 min idle
@@ -669,7 +668,7 @@ export class TelePortAdminClient {
   }
 
   public async hasEncryptedAdminKeyInIdb(): Promise<boolean> {
-    const raw = await adminIdbGet(ADMIN_ENCRYPTED_KEY_SLOT);
+    const raw = await adminIdbGet(ADMIN_ENCRYPTED_VAULT_SLOT);
     return Boolean(raw && raw.length > 40);
   }
 
@@ -699,11 +698,12 @@ export class TelePortAdminClient {
         privBytes = base64UrlToBytes(cleanInput);
       }
       if (privBytes.byteLength !== 32) {
-        throw new Error(`Admin Ed25519 Private Key muss exakt 32 Bytes lang sein (erhalten: ${privBytes.byteLength}).`);
+        const actualLen = privBytes.byteLength;
+        privBytes.fill(0);
+        throw new Error(`Admin Ed25519 Private Key muss exakt 32 Bytes lang sein (erhalten: ${actualLen}).`);
       }
     } else {
-      const kp = generateEd25519Keypair();
-      privBytes = kp.privateKeyBytes;
+      privBytes = randomBytes(32);
     }
 
     try {
@@ -716,7 +716,7 @@ export class TelePortAdminClient {
         ADMIN_PBKDF2_ITERATIONS
       );
 
-      await adminIdbSet(ADMIN_ENCRYPTED_KEY_SLOT, encryptedEnvelopeB64u);
+      await adminIdbSet(ADMIN_ENCRYPTED_VAULT_SLOT, encryptedEnvelopeB64u);
       await this.activateAdminKeyInIsolatedRuntime(privBytes, pubB64u);
 
       return {
@@ -730,7 +730,7 @@ export class TelePortAdminClient {
   }
 
   public async unlockAdminEd25519KeyFromIdb(passphrase: string): Promise<string> {
-    const encryptedEnvelopeB64u = await adminIdbGet(ADMIN_ENCRYPTED_KEY_SLOT);
+    const encryptedEnvelopeB64u = await adminIdbGet(ADMIN_ENCRYPTED_VAULT_SLOT);
     if (!encryptedEnvelopeB64u) {
       throw new Error('Kein verschlüsselter Admin-Ed25519-Schlüssel in IndexedDB gefunden.');
     }
@@ -763,7 +763,7 @@ export class TelePortAdminClient {
 
   public async clearEncryptedAdminKeyFromIdb(): Promise<void> {
     this.lockAdminKeyRam();
-    await adminIdbRemove(ADMIN_ENCRYPTED_KEY_SLOT);
+    await adminIdbRemove(ADMIN_ENCRYPTED_VAULT_SLOT);
   }
 
   // --------------------------------------------------------------------------
@@ -1414,6 +1414,7 @@ export async function buildHydraFailoverAnchorTp1(params: {
   const iv = randomBytes(12);
   const aesKeyBytes = await hkdfSha256Bytes(params.liveAppKey32, salt, utf8ToBytes(infoStr), 32);
 
+  let plainBytes: Uint8Array | null = null;
   try {
     const aesKey = await crypto.subtle.importKey(
       'raw',
@@ -1422,7 +1423,7 @@ export async function buildHydraFailoverAnchorTp1(params: {
       false,
       ['encrypt']
     );
-    const plainBytes = utf8ToBytes(JSON.stringify({ seq, o: origins, ts }));
+    plainBytes = utf8ToBytes(JSON.stringify({ seq, o: origins, ts }));
     const ctBuf = new Uint8Array(
       await crypto.subtle.encrypt(
         {
@@ -1434,7 +1435,6 @@ export async function buildHydraFailoverAnchorTp1(params: {
         toExactArrayBuffer(plainBytes)
       )
     );
-    plainBytes.fill(0);
 
     const packed = new Uint8Array(16 + 12 + ctBuf.byteLength);
     packed.set(salt, 0);
@@ -1456,6 +1456,7 @@ export async function buildHydraFailoverAnchorTp1(params: {
 
     return { keyVersion: kv, seq, origins, ts, token, fullDescription };
   } finally {
+    if (plainBytes) plainBytes.fill(0);
     aesKeyBytes.fill(0);
   }
 }
@@ -1499,6 +1500,7 @@ export async function verifyAndDecryptHydraFailoverAnchorTp1(params: {
   const infoStr = `v1.5|failover|${kv}`;
   const aesKeyBytes = await hkdfSha256Bytes(liveAppKey, salt, utf8ToBytes(infoStr), 32);
 
+  let plainBuf: Uint8Array | null = null;
   try {
     const aesKey = await crypto.subtle.importKey(
       'raw',
@@ -1507,7 +1509,7 @@ export async function verifyAndDecryptHydraFailoverAnchorTp1(params: {
       false,
       ['decrypt']
     );
-    const plainBuf = new Uint8Array(
+    plainBuf = new Uint8Array(
       await crypto.subtle.decrypt(
         {
           name: 'AES-GCM',
@@ -1519,7 +1521,6 @@ export async function verifyAndDecryptHydraFailoverAnchorTp1(params: {
       )
     );
     const parsed = JSON.parse(bytesToUtf8(plainBuf)) as Partial<HydraFailoverPayload>;
-    plainBuf.fill(0);
 
     const seq = Number(parsed.seq ?? 0);
     const ts = Number(parsed.ts ?? 0);
@@ -1533,6 +1534,7 @@ export async function verifyAndDecryptHydraFailoverAnchorTp1(params: {
     const origins = Array.from(new Set(parsed.o.map((x) => validateSafeHttpsOrigin(String(x)))));
     return { keyVersion: kv, seq, origins, ts };
   } finally {
+    if (plainBuf) plainBuf.fill(0);
     aesKeyBytes.fill(0);
   }
 }

@@ -534,10 +534,23 @@ async function tpV14IsDeviceRevoked(rawDb, deviceId) {
       if (typeof tpV1IsD1DailyWriteLimitError === "function" && tpV1IsD1DailyWriteLimitError(err)) {
         throw err;
       }
-      const msg = String(err?.message || err || "");
-      if (/no such table/i.test(msg)) return false;
-      // Fail closed on unexpected D1 error without caching transient fault
-      return true;
+      const msg = String(err?.message || err?.cause?.message || err || "");
+      if (/no such table/i.test(msg)) {
+        // Invalidate cached additive-schema promise so the next request can recreate missing tables,
+        // while failing closed with 503 D1_UNAVAILABLE instead of failing open or fabricating revocation.
+        tpV14AdditiveSchemaPromiseByDb.delete(rawDb);
+        throw err;
+      }
+      // Fail closed with 503 D1_UNAVAILABLE without caching transient faults, fabricating 403/409/401,
+      // or destructively expiring approved pairing_sessions.
+      if (typeof tpV1IsD1TransientOrStorageError === "function" && tpV1IsD1TransientOrStorageError(err)) {
+        throw err;
+      }
+      const wrapped = new Error(`D1 unavailable during device_revocations check: ${msg}`);
+      wrapped.code = "D1_UNAVAILABLE";
+      wrapped.tpD1Unavailable = true;
+      wrapped.cause = err;
+      throw wrapped;
     } finally {
       tpV14RevocationInflight.delete(devId);
     }
@@ -592,6 +605,10 @@ async function tpV14AfterApkVerifySuccess(rawDb, userHash, deviceId) {
     if (typeof tpV1IsD1DailyWriteLimitError === "function" && tpV1IsD1DailyWriteLimitError(err)) {
       throw err;
     }
+    console.warn(
+      "[tpV14AfterApkVerifySuccess] Failed to scrub pairing_sessions after APK verify:",
+      err?.message || err
+    );
   }
 }
 
@@ -873,8 +890,19 @@ async function tpV14ResolveBotUsernameForPoolEntry(env, botEntry) {
         .trim()
         .replace(/^@/, "");
       if (uname) return uname;
+    } else {
+      console.warn(
+        "[tpV14Delivery] Telegram getMe returned non-OK for delivery bot slot:",
+        botEntry.slot,
+        res.status
+      );
     }
-  } catch {}
+  } catch (err) {
+    console.warn(
+      "[tpV14Delivery] Failed to resolve delivery bot username via getMe:",
+      tpV1RedactBotToken(err?.message || String(err), botEntry.token)
+    );
+  }
   return `delivery_bot_${botEntry.slot}`;
 }
 
@@ -2014,7 +2042,12 @@ async function tpV14HandleRequestSlab(request, url, env, ctx, preParsedBody = nu
               .bind(now, caller.user_hash, deviceId, slabId, now - TP_V14_LAST_USED_THROTTLE_MS)
               .run();
           }
-        } catch {}
+        } catch (err) {
+          console.warn(
+            "[tpV14Delivery] Failed to touch active_delivery_chunks.last_used_at:",
+            err?.message || err
+          );
+        }
       })();
       if (ctx && typeof ctx.waitUntil === "function") {
         ctx.waitUntil(touchLastUsedPromise);
@@ -2073,6 +2106,7 @@ async function tpV14HandleRequestSlab(request, url, env, ctx, preParsedBody = nu
     let chosenBotUsername = "";
     let lastFloodRetrySec = 0;
     let missingAdminBotCount = 0;
+    let upstreamErrorCount = 0;
 
     for (const candidate of startedCandidates) {
       const candidateUsername = await tpV14ResolveBotUsernameForPoolEntry(env, candidate);
@@ -2092,11 +2126,13 @@ async function tpV14HandleRequestSlab(request, url, env, ctx, preParsedBody = nu
           }),
         });
         tgJson = await tgRes.json().catch(() => null);
-      } catch {
-        return {
-          status: 502,
-          payload: { ok: false, error: "TELEGRAM_UPSTREAM_UNREACHABLE" },
-        };
+      } catch (fetchErr) {
+        upstreamErrorCount += 1;
+        console.warn(
+          "[tpV14Delivery] Telegram copyMessage upstream error (failing over):",
+          tpV1RedactBotToken(fetchErr?.message || String(fetchErr), candidate.token)
+        );
+        continue;
       }
 
       if (tgRes.ok && tgJson?.ok && Number(tgJson?.result?.message_id || 0) > 0) {
@@ -2125,7 +2161,12 @@ async function tpV14HandleRequestSlab(request, url, env, ctx, preParsedBody = nu
               )
               .bind(floodUntilMs, Date.now(), candidateUsername.toLowerCase())
               .run();
-          } catch {}
+          } catch (d1Err) {
+            if (typeof tpV1IsD1DailyWriteLimitError === "function" && tpV1IsD1DailyWriteLimitError(d1Err)) {
+              throw d1Err;
+            }
+            console.warn("[tpV14Delivery] Failed to persist delivery_bots.flood_until:", d1Err?.message || d1Err);
+          }
         }
         continue;
       }
@@ -2165,7 +2206,12 @@ async function tpV14HandleRequestSlab(request, url, env, ctx, preParsedBody = nu
               )
               .bind(Date.now(), candidateUsername.toLowerCase())
               .run();
-          } catch {}
+          } catch (d1Err) {
+            if (typeof tpV1IsD1DailyWriteLimitError === "function" && tpV1IsD1DailyWriteLimitError(d1Err)) {
+              throw d1Err;
+            }
+            console.warn("[tpV14Delivery] Failed to persist delivery_bots.health_status:", d1Err?.message || d1Err);
+          }
         }
         continue;
       }
@@ -2187,7 +2233,12 @@ async function tpV14HandleRequestSlab(request, url, env, ctx, preParsedBody = nu
             )
             .bind(startedBotsMask.toString(), Date.now(), caller.user_hash)
             .run();
-        } catch {}
+        } catch (d1Err) {
+          if (typeof tpV1IsD1DailyWriteLimitError === "function" && tpV1IsD1DailyWriteLimitError(d1Err)) {
+            throw d1Err;
+          }
+          console.warn("[tpV14Delivery] Failed to persist allowed_users.started_bots_mask:", d1Err?.message || d1Err);
+        }
         continue;
       }
 
@@ -2232,6 +2283,12 @@ async function tpV14HandleRequestSlab(request, url, env, ctx, preParsedBody = nu
             slab_id: slabId,
             detail: "Kein Liefer-Bot hat Admin-Rechte im Speicher-Kanal.",
           },
+        };
+      }
+      if (upstreamErrorCount > 0) {
+        return {
+          status: 502,
+          payload: { ok: false, error: "TELEGRAM_UPSTREAM_UNREACHABLE" },
         };
       }
       return {
@@ -2368,17 +2425,32 @@ async function tpV14HandleRequestSlab(request, url, env, ctx, preParsedBody = nu
         msgIdsToDelete.delete(deliveredBotMsgId);
 
         if (msgIdsToDelete.size > 0) {
-          await fetch(`https://api.telegram.org/bot${chosenBot.token}/deleteMessages`, {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            signal: tpV1TimeoutSignal(6000),
-            body: JSON.stringify({
-              chat_id: targetChatId,
-              message_ids: Array.from(msgIdsToDelete),
-            }),
-          }).catch(() => {});
+          try {
+            const delRes = await fetch(`https://api.telegram.org/bot${chosenBot.token}/deleteMessages`, {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              signal: tpV1TimeoutSignal(6000),
+              body: JSON.stringify({
+                chat_id: targetChatId,
+                message_ids: Array.from(msgIdsToDelete),
+              }),
+            });
+            if (!delRes.ok) {
+              console.warn("[tpV14Delivery] Best-effort deleteMessages non-OK:", delRes.status);
+            }
+          } catch (delErr) {
+            console.warn(
+              "[tpV14Delivery] Best-effort deleteMessages failed:",
+              tpV1RedactBotToken(delErr?.message || String(delErr), chosenBot.token)
+            );
+          }
         }
-      } catch {}
+      } catch (err) {
+        console.warn(
+          "[tpV14Delivery] Best-effort LRU cleanup failed:",
+          tpV1RedactBotToken(err?.message || String(err), chosenBot.token)
+        );
+      }
     })();
 
     if (ctx && typeof ctx.waitUntil === "function") {
@@ -2526,12 +2598,27 @@ async function tpV14HandleTmaAuth(request, url, env) {
       if (typeof tpV1IsD1DailyWriteLimitError === "function" && tpV1IsD1DailyWriteLimitError(err)) {
         return tpV1D1DailyWriteLimitResponse(request, url, env);
       }
+      const errMsg = String(err?.message || err?.cause?.message || err || "");
+      if (
+        typeof tpV1IsD1UniqueConstraintError === "function"
+          ? tpV1IsD1UniqueConstraintError(err)
+          : /UNIQUE constraint failed/i.test(errMsg)
+      ) {
+        return tpV1JsonResponse(
+          request,
+          url,
+          env,
+          { ok: false, error: "TMA_INIT_DATA_REPLAYED" },
+          409
+        );
+      }
       return tpV1JsonResponse(
         request,
         url,
         env,
-        { ok: false, error: "TMA_INIT_DATA_REPLAYED" },
-        409
+        { ok: false, error: "D1_UNAVAILABLE" },
+        503,
+        { "Retry-After": "5" }
       );
     }
   }
@@ -2565,12 +2652,7 @@ async function tpV14HandleTmaAuth(request, url, env) {
         );
   // V2 (5.1) Weg A: 1-Klick Mini-App startapp=inv_<token> (HMAC-SHA256-geprüft durch Telegram initData)
   if (verifiedStartParam && verifiedStartParam.startsWith("inv_") && typeof tpV2RedeemInviteToken === "function") {
-    await tpV2RedeemInviteToken(rawDb, env, verifiedStartParam, verifiedTelegramId).catch((err) => {
-      if (typeof tpV1IsD1DailyWriteLimitError === "function" && tpV1IsD1DailyWriteLimitError(err)) {
-        throw err;
-      }
-      return null;
-    });
+    await tpV2RedeemInviteToken(rawDb, env, verifiedStartParam, verifiedTelegramId);
   }
 
   const fetchAuthSummaryRow = async () => {
@@ -2597,6 +2679,14 @@ async function tpV14HandleTmaAuth(request, url, env) {
       if (typeof tpV1IsD1DailyWriteLimitError === "function" && tpV1IsD1DailyWriteLimitError(err)) {
         return tpV1D1DailyWriteLimitResponse(request, url, env);
       }
+      return tpV1JsonResponse(
+        request,
+        url,
+        env,
+        { ok: false, error: "D1_UNAVAILABLE" },
+        503,
+        { "Retry-After": "5" }
+      );
     }
     row = await fetchAuthSummaryRow();
   }
@@ -3540,8 +3630,20 @@ async function tpV14HandlePairingPoll(request, url, env) {
 
   let wrappedAppKeys = {};
   try {
-    wrappedAppKeys = JSON.parse(session.wrapped_app_keys_b64u || "{}");
-  } catch {}
+    const parsedKeys = JSON.parse(session.wrapped_app_keys_b64u || "{}");
+    if (!parsedKeys || typeof parsedKeys !== "object" || Array.isArray(parsedKeys)) {
+      throw new Error("INVALID_WRAPPED_APP_KEYS");
+    }
+    wrappedAppKeys = parsedKeys;
+  } catch {
+    return tpV1JsonResponse(
+      request,
+      url,
+      env,
+      { ok: false, error: "PAIRING_DATA_CORRUPTED" },
+      500
+    );
+  }
 
   // CONTRACT.md §5.3 #4 & #5:
   // - NO session_token returned here (TV authenticates via /api/v1/auth/apk/verify)

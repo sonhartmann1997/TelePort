@@ -838,16 +838,20 @@ class TeleportAuthClient(
         require(pairingCode.isNotEmpty() && pairPskB64u.isNotEmpty() && expectedDeviceId.isNotEmpty() && expectedFpHex.length == 32) {
             "Unvollständige Pairing-Parameter im QR-#fragment."
         }
-        val pairPsk32 = TeleportCrypto.decodeBase64Url(pairPskB64u)
-        require(pairPsk32.size == TeleportCrypto.KEY_BYTES_256) { "pair_psk muss exakt 32 Bytes lang sein." }
-
-        val origin = resolveOriginOrThrow(serverUrl)
-        val identity = keystoreVault.getOrCreateDeviceIdentity()
+        var pairPsk32: ByteArray? = null
+        var identity: TeleportKeystoreVault.DeviceIdentity? = null
         try {
+            val decodedPairPsk = TeleportCrypto.decodeBase64Url(pairPskB64u)
+            pairPsk32 = decodedPairPsk
+            require(decodedPairPsk.size == TeleportCrypto.KEY_BYTES_256) { "pair_psk muss exakt 32 Bytes lang sein." }
+
+            val origin = resolveOriginOrThrow(serverUrl)
+            val resolvedIdentity = keystoreVault.getOrCreateDeviceIdentity()
+            identity = resolvedIdentity
             val reqJson = JSONObject().apply {
                 put("pairing_code", pairingCode)
-                put("phone_device_id", identity.deviceId)
-                put("phone_enc_pub_key", identity.deviceEncPubKeyB64u)
+                put("phone_device_id", resolvedIdentity.deviceId)
+                put("phone_enc_pub_key", resolvedIdentity.deviceEncPubKeyB64u)
             }
             val resp = executeAuthenticatedRequestWithAutoRetry(
                 method = "POST",
@@ -886,12 +890,12 @@ class TeleportAuthClient(
             }
 
             val sasCode = TeleportCrypto.computeSasCodeV2(
-                myEncPrivateKey32 = identity.x25519PrivateKey,
+                myEncPrivateKey32 = resolvedIdentity.x25519PrivateKey,
                 peerEncPublicKey32 = targetXPub32,
-                pairPsk32 = pairPsk32,
+                pairPsk32 = decodedPairPsk,
                 pairingCode = pairingCode,
                 deviceEncPubB64u = targetEncPubB64u,
-                phoneEncPubB64u = identity.deviceEncPubKeyB64u
+                phoneEncPubB64u = resolvedIdentity.deviceEncPubKeyB64u
             )
             PairingLookupResult(
                 pairingCode = pairingCode,
@@ -904,8 +908,8 @@ class TeleportAuthClient(
                 expiresAt = json.optLong("expires_at", 0L)
             )
         } finally {
-            Arrays.fill(pairPsk32, 0.toByte())
-            zeroizeIdentityKeys(identity)
+            pairPsk32?.let { Arrays.fill(it, 0.toByte()) }
+            identity?.let { zeroizeIdentityKeys(it) }
         }
     }
 
@@ -921,55 +925,68 @@ class TeleportAuthClient(
         pairPskB64u: String,
         serverUrl: String? = null
     ): ApiResponse = withContext(Dispatchers.IO) {
-        val origin = resolveOriginOrThrow(serverUrl)
-        val identity = keystoreVault.getOrCreateDeviceIdentity()
-        val userHash = keystoreVault.getUserHash()
-            ?: throw IllegalStateException("Handy ist nicht angemeldet (user_hash fehlt).")
-        val userPrivateKey = keystoreVault.getUserPrivateKey()
-            ?: throw IllegalStateException("User-Private-Key fehlt im Tresor.")
-        val userPsk = keystoreVault.getUserPsk()
-            ?: throw SecurityException("USER_PSK_REQUIRED_FOR_PRIMARY_PAIRING_COMMIT")
-        val liveAppKeys = keystoreVault.getAllLiveAppKeys()
-        val pairPsk32 = TeleportCrypto.decodeBase64Url(pairPskB64u.trim())
+        var identity: TeleportKeystoreVault.DeviceIdentity? = null
+        var userPrivateKey: ByteArray? = null
+        var userPsk: ByteArray? = null
+        var liveAppKeys: Map<Int, ByteArray>? = null
+        var pairPsk32: ByteArray? = null
         var tvDevicePsk: ByteArray? = null
         var leafPayload: ByteArray? = null
         try {
-            require(pairPsk32.size == TeleportCrypto.KEY_BYTES_256) { "pair_psk must be 32 bytes" }
-            require(liveAppKeys.isNotEmpty()) { "Keine Live-App-Keys im Tresor vorhanden." }
+            val origin = resolveOriginOrThrow(serverUrl)
+            val resolvedIdentity = keystoreVault.getOrCreateDeviceIdentity()
+            identity = resolvedIdentity
+            val userHash = keystoreVault.getUserHash()
+                ?: throw IllegalStateException("Handy ist nicht angemeldet (user_hash fehlt).")
+            val resolvedUserPrivateKey = keystoreVault.getUserPrivateKey()
+                ?: throw IllegalStateException("User-Private-Key fehlt im Tresor.")
+            userPrivateKey = resolvedUserPrivateKey
+            val resolvedUserPsk = keystoreVault.getUserPsk()
+                ?: throw SecurityException("USER_PSK_REQUIRED_FOR_PRIMARY_PAIRING_COMMIT")
+            userPsk = resolvedUserPsk
+            val resolvedLiveAppKeys = keystoreVault.getAllLiveAppKeys()
+            liveAppKeys = resolvedLiveAppKeys
+            val decodedPairPsk = TeleportCrypto.decodeBase64Url(pairPskB64u.trim())
+            pairPsk32 = decodedPairPsk
 
-            tvDevicePsk = TeleportCryptoV2.deriveDevicePsk(userPsk, userHash, target.deviceId)
-            leafPayload = TeleportCryptoV2.encodeWrappedUserKeyPayload(
+            require(decodedPairPsk.size == TeleportCrypto.KEY_BYTES_256) { "pair_psk must be 32 bytes" }
+            require(resolvedLiveAppKeys.isNotEmpty()) { "Keine Live-App-Keys im Tresor vorhanden." }
+
+            val derivedTvDevicePsk = TeleportCryptoV2.deriveDevicePsk(resolvedUserPsk, userHash, target.deviceId)
+            tvDevicePsk = derivedTvDevicePsk
+            val encodedLeafPayload = TeleportCryptoV2.encodeWrappedUserKeyPayload(
                 TeleportCryptoV2.WrappedUserKeyPayload(
                     isPrimary = false,
-                    userPrivateKey32 = userPrivateKey,
-                    devicePsk32 = tvDevicePsk,
+                    userPrivateKey32 = resolvedUserPrivateKey,
+                    devicePsk32 = derivedTvDevicePsk,
                     userPsk32 = null
                 )
             )
+            leafPayload = encodedLeafPayload
             val pairingWrappedUserKeyB64u = TeleportCryptoV2.wrapKeyEnvelopeV2(
-                plaintextKeyBytes = leafPayload,
+                plaintextKeyBytes = encodedLeafPayload,
                 recipientEncPubB64u = target.deviceEncPubKeyB64u,
-                activePsk32 = pairPsk32,
+                activePsk32 = decodedPairPsk,
                 userHash = userHash,
                 deviceId = target.deviceId,
                 keySlot = "pair-user"
             )
             val wrappedUserKeyB64u = TeleportCryptoV2.wrapKeyEnvelopeV2(
-                plaintextKeyBytes = leafPayload,
+                plaintextKeyBytes = encodedLeafPayload,
                 recipientEncPubB64u = target.deviceEncPubKeyB64u,
-                activePsk32 = tvDevicePsk,
+                activePsk32 = derivedTvDevicePsk,
                 userHash = userHash,
                 deviceId = target.deviceId,
                 keySlot = TeleportCrypto.KEY_SLOT_USER
             )
             val wrappedAppKeysObj = JSONObject()
-            for ((kv, appKey32) in liveAppKeys) {
+            for ((kv, appKey32) in resolvedLiveAppKeys) {
                 wrappedAppKeysObj.put(
                     kv.toString(),
                     TeleportCryptoV2.wrapKeyEnvelopeV2(
                         plaintextKeyBytes = appKey32,
                         recipientEncPubB64u = target.deviceEncPubKeyB64u,
-                        activePsk32 = tvDevicePsk,
+                        activePsk32 = derivedTvDevicePsk,
                         userHash = userHash,
                         deviceId = target.deviceId,
                         keySlot = kv.toString()
@@ -979,13 +996,13 @@ class TeleportAuthClient(
 
             val commitMsg = "TP_PAIR_COMMIT:${target.pairingCode}:${target.deviceId}:${target.devicePubkeyB64u}:${target.deviceEncPubKeyB64u}:$userHash"
             val phoneCommitSigB64u = TeleportCrypto.signEd25519B64u(
-                privateKey32 = identity.ed25519PrivateKey,
+                privateKey32 = resolvedIdentity.ed25519PrivateKey,
                 message = commitMsg.toByteArray(Charsets.UTF_8)
             )
 
             val payload = JSONObject().apply {
                 put("pairing_code", target.pairingCode)
-                put("phone_device_id", identity.deviceId)
+                put("phone_device_id", resolvedIdentity.deviceId)
                 put("phone_commit_sig_b64u", phoneCommitSigB64u)
                 put("pairing_wrapped_user_key_b64u", pairingWrappedUserKeyB64u)
                 put("wrapped_user_key_b64u", wrappedUserKeyB64u)
@@ -1002,13 +1019,13 @@ class TeleportAuthClient(
             }
             resp
         } finally {
-            Arrays.fill(pairPsk32, 0.toByte())
-            Arrays.fill(userPrivateKey, 0.toByte())
-            Arrays.fill(userPsk, 0.toByte())
+            pairPsk32?.let { Arrays.fill(it, 0.toByte()) }
+            userPrivateKey?.let { Arrays.fill(it, 0.toByte()) }
+            userPsk?.let { Arrays.fill(it, 0.toByte()) }
             tvDevicePsk?.let { Arrays.fill(it, 0.toByte()) }
             leafPayload?.let { Arrays.fill(it, 0.toByte()) }
-            liveAppKeys.values.forEach { Arrays.fill(it, 0.toByte()) }
-            zeroizeIdentityKeys(identity)
+            liveAppKeys?.values?.forEach { Arrays.fill(it, 0.toByte()) }
+            identity?.let { zeroizeIdentityKeys(it) }
         }
     }
 
@@ -1306,6 +1323,8 @@ class TeleportAuthClient(
                 payload = null,
                 serverUrl = serverUrl
             )
+        } catch (clockErr: TeleportKeystoreVault.Companion.ClockNotSyncedException) {
+            throw clockErr
         } catch (e: IOException) {
             return@withContext buildOfflineFallbackTdLibConfig() ?: throw e
         }

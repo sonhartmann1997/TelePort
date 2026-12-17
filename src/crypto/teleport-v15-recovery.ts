@@ -60,6 +60,18 @@ export interface ParsedShamirShare {
   yBytes: Uint8Array;
 }
 
+async function withZeroedSecretBuffer<T>(
+  bytes: Uint8Array,
+  fn: (buf: ArrayBuffer) => Promise<T>
+): Promise<T> {
+  const buf = toExactArrayBuffer(bytes);
+  try {
+    return await fn(buf);
+  } finally {
+    new Uint8Array(buf).fill(0);
+  }
+}
+
 export function parseShamirShareCard(card: string): ParsedShamirShare {
   const parts = String(card || '').trim().split('.');
   if (parts.length !== 6 || parts[0] !== 'TPSHAMIR1') {
@@ -69,7 +81,6 @@ export function parseShamirShareCard(card: string): ParsedShamirShare {
   const threshold = Number(parts[2]);
   const total = Number(parts[3]);
   const sha8 = parts[4].toLowerCase();
-  const yBytes = base64UrlToBytes(parts[5]);
   if (!Number.isInteger(x) || x < 1 || x > 255) throw new Error('INVALID_SHAMIR_X');
   if (!Number.isInteger(threshold) || threshold < 2 || threshold > 16) {
     throw new Error('INVALID_SHAMIR_THRESHOLD');
@@ -78,6 +89,7 @@ export function parseShamirShareCard(card: string): ParsedShamirShare {
     throw new Error('INVALID_SHAMIR_TOTAL');
   }
   if (!/^[0-9a-f]{8}$/.test(sha8)) throw new Error('INVALID_SHAMIR_CHECKSUM');
+  const yBytes = base64UrlToBytes(parts[5]);
   if (yBytes.byteLength === 0) throw new Error('EMPTY_SHAMIR_PAYLOAD');
   return { x, threshold, total, sha8, yBytes };
 }
@@ -106,17 +118,20 @@ export async function splitSecretShamirGf256(
   try {
     for (let x = 1; x <= n; x++) {
       const y = new Uint8Array(len);
-      for (let idx = 0; idx < len; idx++) {
-        // Evaluate polynomial a_0 + a_1*x + ... + a_{k-1}*x^{k-1} in GF(256) via Horner's method
-        let acc = 0;
-        for (let c = k - 2; c >= 0; c--) {
-          acc = gfAdd(gfMul(acc, x), coeffs[idx * (k - 1) + c]);
+      try {
+        for (let idx = 0; idx < len; idx++) {
+          // Evaluate polynomial a_0 + a_1*x + ... + a_{k-1}*x^{k-1} in GF(256) via Horner's method
+          let acc = 0;
+          for (let c = k - 2; c >= 0; c--) {
+            acc = gfAdd(gfMul(acc, x), coeffs[idx * (k - 1) + c]);
+          }
+          acc = gfAdd(gfMul(acc, x), secretBytes[idx]);
+          y[idx] = acc;
         }
-        acc = gfAdd(gfMul(acc, x), secretBytes[idx]);
-        y[idx] = acc;
+        out.push(`TPSHAMIR1.${x}.${k}.${n}.${sha8}.${bytesToBase64Url(y)}`);
+      } finally {
+        y.fill(0);
       }
-      out.push(`TPSHAMIR1.${x}.${k}.${n}.${sha8}.${bytesToBase64Url(y)}`);
-      y.fill(0);
     }
     return out;
   } finally {
@@ -131,58 +146,72 @@ export async function combineSecretShamirGf256(shareStrings: string[]): Promise<
   if (!Array.isArray(shareStrings) || shareStrings.length === 0) {
     throw new Error('NO_SHAMIR_SHARES_PROVIDED');
   }
-  const parsed = shareStrings.map(parseShamirShareCard);
-  const first = parsed[0];
-  const seenX = new Set<number>();
-  const len = first.yBytes.byteLength;
-
-  for (const s of parsed) {
-    if (s.threshold !== first.threshold || s.total !== first.total || s.sha8 !== first.sha8) {
-      throw new Error('SHAMIR_METADATA_MISMATCH');
+  const parsed: ReturnType<typeof parseShamirShareCard>[] = [];
+  let secret: Uint8Array | null = null;
+  let lagrangeAtZero: Uint8Array | null = null;
+  let succeeded = false;
+  try {
+    for (const shareStr of shareStrings) {
+      parsed.push(parseShamirShareCard(shareStr));
     }
-    if (s.yBytes.byteLength !== len) {
-      throw new Error('SHAMIR_LENGTH_MISMATCH');
+    const first = parsed[0];
+    const seenX = new Set<number>();
+    const len = first.yBytes.byteLength;
+
+    for (const s of parsed) {
+      if (s.threshold !== first.threshold || s.total !== first.total || s.sha8 !== first.sha8) {
+        throw new Error('SHAMIR_METADATA_MISMATCH');
+      }
+      if (s.yBytes.byteLength !== len) {
+        throw new Error('SHAMIR_LENGTH_MISMATCH');
+      }
+      if (seenX.has(s.x)) {
+        throw new Error(`DUPLICATE_SHAMIR_X:${s.x}`);
+      }
+      seenX.add(s.x);
     }
-    if (seenX.has(s.x)) {
-      throw new Error(`DUPLICATE_SHAMIR_X:${s.x}`);
+
+    if (parsed.length < first.threshold) {
+      throw new Error(`SHAMIR_BELOW_THRESHOLD:${parsed.length}<${first.threshold}`);
     }
-    seenX.add(s.x);
-  }
 
-  if (parsed.length < first.threshold) {
-    throw new Error(`SHAMIR_BELOW_THRESHOLD:${parsed.length}<${first.threshold}`);
-  }
+    const used = parsed.slice(0, first.threshold);
+    secret = new Uint8Array(len);
+    lagrangeAtZero = new Uint8Array(used.length);
 
-  const used = parsed.slice(0, first.threshold);
-  const secret = new Uint8Array(len);
-  const lagrangeAtZero = new Uint8Array(used.length);
-
-  for (let i = 0; i < used.length; i++) {
-    let num = 1;
-    let den = 1;
-    for (let j = 0; j < used.length; j++) {
-      if (i === j) continue;
-      // In GF(256), subtraction equals XOR (0 ^ x_j == x_j)
-      num = gfMul(num, used[j].x);
-      den = gfMul(den, gfAdd(used[j].x, used[i].x));
-    }
-    lagrangeAtZero[i] = gfDiv(num, den);
-  }
-
-  for (let idx = 0; idx < len; idx++) {
-    let val = 0;
     for (let i = 0; i < used.length; i++) {
-      val = gfAdd(val, gfMul(used[i].yBytes[idx], lagrangeAtZero[i]));
+      let num = 1;
+      let den = 1;
+      for (let j = 0; j < used.length; j++) {
+        if (i === j) continue;
+        // In GF(256), subtraction equals XOR (0 ^ x_j == x_j)
+        num = gfMul(num, used[j].x);
+        den = gfMul(den, gfAdd(used[j].x, used[i].x));
+      }
+      lagrangeAtZero[i] = gfDiv(num, den);
     }
-    secret[idx] = val;
-  }
 
-  const actualSha8 = (await sha256Hex(secret)).slice(0, 8);
-  if (actualSha8 !== first.sha8) {
-    secret.fill(0);
-    throw new Error('SHAMIR_CHECKSUM_MISMATCH');
+    for (let idx = 0; idx < len; idx++) {
+      let val = 0;
+      for (let i = 0; i < used.length; i++) {
+        val = gfAdd(val, gfMul(used[i].yBytes[idx], lagrangeAtZero[i]));
+      }
+      secret[idx] = val;
+    }
+
+    const actualSha8 = (await sha256Hex(secret)).slice(0, 8);
+    if (actualSha8 !== first.sha8) {
+      throw new Error('SHAMIR_CHECKSUM_MISMATCH');
+    }
+    succeeded = true;
+    return secret;
+  } finally {
+    if (lagrangeAtZero) lagrangeAtZero.fill(0);
+    if (!succeeded && secret) secret.fill(0);
+    for (const s of parsed) {
+      s.yBytes.fill(0);
+    }
   }
-  return secret;
 }
 
 // ============================================================================
@@ -222,39 +251,42 @@ export async function buildSignedEmergencyCatalogSnapshot(params: {
   assertRawKeyBytes32(params.adminPrivKey32, 'adminPrivKey32');
 
   const exportedAtMs = Number.isFinite(params.exportedAtMs) ? Number(params.exportedAtMs) : Date.now();
-  const compressed = deflateRawSync(
-    utf8ToBytes(
+  let plainBytes: Uint8Array | null = null;
+  let compressed: Uint8Array | null = null;
+  let aesKeyBytes: Uint8Array | null = null;
+
+  try {
+    plainBytes = utf8ToBytes(
       JSON.stringify({
         catalog: Array.isArray(params.catalogRows) ? params.catalogRows : [],
         sources: Array.isArray(params.sourcesRows) ? params.sourcesRows : [],
         exportedAtMs,
       })
-    )
-  );
+    );
+    compressed = deflateRawSync(plainBytes);
+    plainBytes.fill(0);
+    plainBytes = null;
 
-  const salt = randomBytes(16);
-  const iv = randomBytes(12);
-  const infoStr = `v1.5|emergency-db|${kv}`;
-  const aadStr = `v1.5|emergency-db|${kv}|${rev}`;
-  const aesKeyBytes = await hkdfSha256Bytes(params.liveAppKey32, salt, utf8ToBytes(infoStr), 32);
+    const salt = randomBytes(16);
+    const iv = randomBytes(12);
+    const infoStr = `v1.5|emergency-db|${kv}`;
+    const aadStr = `v1.5|emergency-db|${kv}|${rev}`;
+    aesKeyBytes = await hkdfSha256Bytes(params.liveAppKey32, salt, utf8ToBytes(infoStr), 32);
 
-  try {
-    const aesKey = await crypto.subtle.importKey(
-      'raw',
-      toExactArrayBuffer(aesKeyBytes),
-      { name: 'AES-GCM' },
-      false,
-      ['encrypt']
+    const aesKey = await withZeroedSecretBuffer(aesKeyBytes, (keyBuf) =>
+      crypto.subtle.importKey('raw', keyBuf, { name: 'AES-GCM' }, false, ['encrypt'])
     );
     const ctBuf = new Uint8Array(
-      await crypto.subtle.encrypt(
-        {
-          name: 'AES-GCM',
-          iv: toExactArrayBuffer(iv),
-          additionalData: toExactArrayBuffer(utf8ToBytes(aadStr)),
-        },
-        aesKey,
-        toExactArrayBuffer(compressed)
+      await withZeroedSecretBuffer(compressed, (compBuf) =>
+        crypto.subtle.encrypt(
+          {
+            name: 'AES-GCM',
+            iv: toExactArrayBuffer(iv),
+            additionalData: toExactArrayBuffer(utf8ToBytes(aadStr)),
+          },
+          aesKey,
+          compBuf
+        )
       )
     );
 
@@ -277,7 +309,9 @@ export async function buildSignedEmergencyCatalogSnapshot(params: {
     out.set(sigBytes, unsignedLen);
     return out;
   } finally {
-    aesKeyBytes.fill(0);
+    if (plainBytes) plainBytes.fill(0);
+    if (compressed) compressed.fill(0);
+    if (aesKeyBytes) aesKeyBytes.fill(0);
   }
 }
 
@@ -335,17 +369,16 @@ export async function verifyAndDecryptEmergencyCatalogSnapshot(params: {
 
   const infoStr = `v1.5|emergency-db|${kv}`;
   const aadStr = `v1.5|emergency-db|${kv}|${rev}`;
-  const aesKeyBytes = await hkdfSha256Bytes(liveAppKey, salt, utf8ToBytes(infoStr), 32);
 
+  let aesKeyBytes: Uint8Array | null = null;
+  let compressedBuf: Uint8Array | null = null;
+  let plainBytes: Uint8Array | null = null;
   try {
-    const aesKey = await crypto.subtle.importKey(
-      'raw',
-      toExactArrayBuffer(aesKeyBytes),
-      { name: 'AES-GCM' },
-      false,
-      ['decrypt']
+    aesKeyBytes = await hkdfSha256Bytes(liveAppKey, salt, utf8ToBytes(infoStr), 32);
+    const aesKey = await withZeroedSecretBuffer(aesKeyBytes, (keyBuf) =>
+      crypto.subtle.importKey('raw', keyBuf, { name: 'AES-GCM' }, false, ['decrypt'])
     );
-    const compressedBuf = new Uint8Array(
+    compressedBuf = new Uint8Array(
       await crypto.subtle.decrypt(
         {
           name: 'AES-GCM',
@@ -356,9 +389,8 @@ export async function verifyAndDecryptEmergencyCatalogSnapshot(params: {
         toExactArrayBuffer(bytes.subarray(TPDB_HEADER_LEN, unsignedLen))
       )
     );
-    const plainBytes = inflateRawSync(compressedBuf);
+    plainBytes = inflateRawSync(compressedBuf);
     const parsed = JSON.parse(bytesToUtf8(plainBytes)) as Partial<EmergencyCatalogSnapshotPayload>;
-    plainBytes.fill(0);
 
     return {
       keyVersion: kv,
@@ -368,6 +400,8 @@ export async function verifyAndDecryptEmergencyCatalogSnapshot(params: {
       exportedAtMs: Number(parsed.exportedAtMs ?? 0),
     };
   } finally {
-    aesKeyBytes.fill(0);
+    if (compressedBuf) compressedBuf.fill(0);
+    if (plainBytes) plainBytes.fill(0);
+    if (aesKeyBytes) aesKeyBytes.fill(0);
   }
 }

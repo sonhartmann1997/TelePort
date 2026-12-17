@@ -1324,6 +1324,130 @@ async function testPhase1AuthAndSessionHardening(): Promise<void> {
       assert.equal(goodPoll.json.session_token, undefined, 'V1.4 pairing/poll must never return session_token');
       assert.ok(typeof goodPoll.json.pairing_wrapped_user_key_b64u === 'string');
 
+      // Transient D1 error in tpV14IsDeviceRevoked must fail closed with 503 D1_UNAVAILABLE (Retry-After: 5),
+      // NEVER fabricate 403/401, NEVER cache the transient fault, and NEVER wipe approved pairing_sessions!
+      const baseDb = baseEnv.DB as {
+        prepare(sql: string): unknown;
+        batch(stmts: unknown[]): Promise<unknown>;
+      };
+      const makeRevocationFaultDb = (errMsg: string) => ({
+        prepare(sql: string) {
+          if (/FROM\s+device_revocations/i.test(sql)) {
+            const failingStmt = {
+              bind() {
+                return failingStmt;
+              },
+              async first() {
+                throw new Error(errMsg);
+              },
+              async all() {
+                throw new Error(errMsg);
+              },
+              async run() {
+                throw new Error(errMsg);
+              },
+            };
+            return failingStmt;
+          }
+          return baseDb.prepare(sql);
+        },
+        batch(stmts: unknown[]) {
+          return baseDb.batch(stmts);
+        },
+      });
+      const faultTvDevId = 'tv_p1_d1fault';
+      const faultCode = 'D1FAULT1';
+      sqlite
+        .prepare(
+          `INSERT INTO pairing_sessions (pairing_code, device_id, platform, device_name, device_pubkey_b64u, device_enc_pub_key, phone_enc_pub_key, user_hash, wrapped_app_keys_b64u, wrapped_user_key_b64u, status, attempts, expires_at, created_at)
+           VALUES (?, ?, 'android_tv', 'Fault TV', ?, ?, ?, ?, ?, ?, 'approved', 0, ?, ?)`
+        )
+        .run(
+          faultCode,
+          faultTvDevId,
+          tvKp.publicKeyB64u,
+          tvEncPub,
+          '',
+          uhPair,
+          JSON.stringify(pairEnvs1.wrapped_app_keys_b64u),
+          pairEnvs1.pairing_wrapped_user_key_b64u,
+          Date.now() + 120000,
+          Date.now()
+        );
+      const faultDbGeneric = makeRevocationFaultDb('network timeout during revocation lookup');
+      const faultTs = Date.now();
+      const faultPoll = await call('POST', '/api/v1/pairing/poll', {
+        ip: '198.51.100.76',
+        envOverride: { DB: faultDbGeneric, MOVIE_DB: faultDbGeneric },
+        body: {
+          pairing_code: faultCode,
+          device_id: faultTvDevId,
+          timestamp: faultTs,
+          device_poll_sig_b64u: await tvKp.sign(`TP_PAIR_POLL:${faultCode}:${faultTvDevId}:${faultTs}`),
+        },
+      });
+      assert.equal(
+        faultPoll.status,
+        503,
+        `Transient D1 error during pairing/poll revocation check must return 503 (got ${faultPoll.status} ${JSON.stringify(faultPoll.json)})`
+      );
+      assert.equal(faultPoll.json.error, 'D1_UNAVAILABLE');
+      assert.equal(faultPoll.headers.get('Retry-After'), '5');
+      const intactSession = sqlite
+        .prepare('SELECT status, wrapped_app_keys_b64u FROM pairing_sessions WHERE pairing_code = ?')
+        .get(faultCode) as { status: string; wrapped_app_keys_b64u: string };
+      assert.equal(
+        intactSession.status,
+        'approved',
+        'Transient D1 error in pairing/poll must NOT destructively expire approved pairing_sessions'
+      );
+      assert.ok(intactSession.wrapped_app_keys_b64u.length > 2);
+
+      // Next poll after D1 recovers must return 200 OK (proves transient fault was NOT cached)
+      const recoverTs = Date.now();
+      const recoveredPoll = await call('POST', '/api/v1/pairing/poll', {
+        ip: '198.51.100.76',
+        body: {
+          pairing_code: faultCode,
+          device_id: faultTvDevId,
+          timestamp: recoverTs,
+          device_poll_sig_b64u: await tvKp.sign(`TP_PAIR_POLL:${faultCode}:${faultTvDevId}:${recoverTs}`),
+        },
+      });
+      assert.equal(
+        recoveredPoll.status,
+        200,
+        `pairing/poll must recover after transient D1 error clears (got ${recoveredPoll.status} ${JSON.stringify(recoveredPoll.json)})`
+      );
+      assert.equal(recoveredPoll.json.status, 'approved');
+
+      // Authenticated endpoint with uncached device_id must return 503 D1_UNAVAILABLE (not 401/403) when revocation lookup fails
+      const faultSyncDevId = 'dev_d1fault_sync';
+      sqlite
+        .prepare(
+          `INSERT INTO user_devices (user_hash, device_id, platform, device_name, device_pubkey_b64u, enc_pub_key, enc_key_sig_b64u, wrapped_user_key_b64u, delivery_tg_hash, revoked_at, last_seen_at, created_at)
+           VALUES (?, ?, 'web', 'Fault Sync', 'pk', 'ek', 'sig', 'wuk', '', NULL, ?, ?)`
+        )
+        .run(uhPair, faultSyncDevId, Date.now(), Date.now());
+      const faultSyncToken = await signV1Session(SESSION_SECRET, {
+        uh: uhPair,
+        did: faultSyncDevId,
+        exp: Date.now() + 3600_000,
+      });
+      const faultDbSqlite = makeRevocationFaultDb('D1_ERROR: database is locked');
+      const faultSync = await call('GET', '/api/v1/sources/sync', {
+        ip: '198.51.100.76',
+        headers: { Authorization: `Bearer ${faultSyncToken}` },
+        envOverride: { DB: faultDbSqlite, MOVIE_DB: faultDbSqlite },
+      });
+      assert.equal(
+        faultSync.status,
+        503,
+        `Transient D1 error in tpV1ResolveAuthenticatedCaller revocation check must return 503 (got ${faultSync.status} ${JSON.stringify(faultSync.json)})`
+      );
+      assert.equal(faultSync.json.error, 'D1_UNAVAILABLE');
+      assert.equal(faultSync.headers.get('Retry-After'), '5');
+
       // Start a second approved pairing session, then revoke user via admin/users -> pairing_sessions must be atomically wiped!
       const tvKp2 = await genEd25519();
       const tvDevId2 = 'tv_p1_revoked_user';
@@ -2760,6 +2884,206 @@ async function testPhase3WorkerD1OccAndBotBridgeHardening(): Promise<void> {
       'd1EncryptAtRestText must fail closed when encryption fails with configured secrets'
     );
   }
+
+  // 9. Item 5 [MITTEL]: 09-0-teleport-v1-core.js bare-catch hardening
+  {
+    const coreSrc = fs.readFileSync(path.resolve(process.cwd(), 'worker-modules/09-0-teleport-v1-core.js'), 'utf8');
+    assert.ok(
+      coreSrc.includes('[tpV1LookupIdempotentResponse] unexpected D1 error:') &&
+        coreSrc.includes('[tpV1LookupIdempotentResponse] corrupted response_json:') &&
+        coreSrc.includes('[tpV1PersistIdempotentResponse] non-fatal D1 persist failed:') &&
+        coreSrc.includes('[tpV15HandleTelegramFloodWait] failed to persist flood_until in D1:') &&
+        coreSrc.includes('[tpV15SelectHealthyDeliveryBot] malformed accessible_channels_json for bot:') &&
+        coreSrc.includes('[tpV15SelectHealthyDeliveryBot] non-fatal last_used_at update failed:') &&
+        coreSrc.includes('[admin/delivery-bots] malformed accessible_channels_json for bot:'),
+      '09-0-teleport-v1-core.js must explicitly handle and log all Item 5 catch blocks'
+    );
+
+    // 9a. Transient D1 error in tpV1LookupIdempotentResponse -> 503 D1_UNAVAILABLE (Retry-After: 5), NEVER 409/200
+    const idemLockDb = {
+      prepare(sql: string) {
+        if (/FROM\s+user_state_idempotency/i.test(sql)) {
+          const stmt = {
+            bind() {
+              return stmt;
+            },
+            async first() {
+              throw new Error('D1_ERROR: database is locked');
+            },
+            async all() {
+              throw new Error('D1_ERROR: database is locked');
+            },
+            async run() {
+              throw new Error('D1_ERROR: database is locked');
+            },
+          };
+          return stmt;
+        }
+        return fakeD1.prepare(sql);
+      },
+      batch(stmts: any[]) {
+        return fakeD1.batch(stmts);
+      },
+    };
+    const idemFaultRes = await callW('POST', '/api/user/progress', {
+      ip: '198.51.100.91',
+      headers: {
+        Authorization: `Bearer ${activeTok}`,
+        'X-Idempotency-Key': 'idem-item5-d1-lock',
+      },
+      envOverride: { ...env, DB: idemLockDb },
+      body: {
+        media_id: 'm_55001',
+        profile_id: 'default',
+        season: 0,
+        episode: 0,
+        key_version: 1,
+        base_revision_id: 0,
+        encrypted_state_b64u: validUserStateEnv,
+      },
+    });
+    assert.equal(
+      idemFaultRes.status,
+      503,
+      `Transient D1 error in tpV1LookupIdempotentResponse must return 503 (got ${idemFaultRes.status} ${JSON.stringify(idemFaultRes.json)})`
+    );
+    assert.equal(idemFaultRes.json.error, 'D1_UNAVAILABLE');
+    assert.equal(idemFaultRes.headers.get('Retry-After'), '5');
+
+    // 9b. Corrupted response_json in user_state_idempotency -> logs warning, does NOT wedge write (200 OK)
+    const corruptIdemKey = 'idem-item5-corrupt-json';
+    sqlite
+      .prepare(
+        `INSERT INTO user_state_idempotency (idem_key, status_code, response_json, expires_at, created_at)
+         VALUES (?, 200, ?, ?, ?)`
+      )
+      .run(`${activeUh}:progress:${corruptIdemKey}`, '{broken_json', Date.now() + 600_000, Date.now());
+    const warns: string[] = [];
+    const origWarn = console.warn;
+    console.warn = (...args: unknown[]) => {
+      warns.push(args.map((a) => String(a)).join(' '));
+    };
+    try {
+      const corruptRes = await callW('POST', '/api/user/progress', {
+        ip: '198.51.100.92',
+        headers: {
+          Authorization: `Bearer ${activeTok}`,
+          'X-Idempotency-Key': corruptIdemKey,
+        },
+        body: {
+          media_id: 'm_55002',
+          profile_id: 'default',
+          season: 0,
+          episode: 0,
+          key_version: 1,
+          base_revision_id: 0,
+          encrypted_state_b64u: validUserStateEnv,
+        },
+      });
+      assert.equal(corruptRes.status, 200, 'Corrupted idempotency row must not permanently block user progress write');
+      assert.ok(
+        warns.some((w) => w.includes('[tpV1LookupIdempotentResponse] corrupted response_json:')),
+        'Corrupted idempotency response_json must log a warning'
+      );
+
+      // 9c. Non-fatal D1 write failure in tpV1PersistIdempotentResponse after committed watch_progress -> still 200 OK + warning
+      const persistFailDb = {
+        prepare(sql: string) {
+          const inner = fakeD1.prepare(sql);
+          return {
+            bind(...params: any[]) {
+              const bound = inner.bind(...params);
+              return { ...bound, _sql: sql };
+            },
+          };
+        },
+        async batch(stmts: any[]) {
+          if (stmts.some((s) => /INSERT INTO user_state_idempotency/i.test(String(s?._sql || '')))) {
+            throw new Error('D1_DAILY_WRITE_LIMIT_EXCEEDED');
+          }
+          return fakeD1.batch(stmts);
+        },
+      };
+      const persistFailRes = await callW('POST', '/api/user/progress', {
+        ip: '198.51.100.93',
+        headers: {
+          Authorization: `Bearer ${activeTok}`,
+          'X-Idempotency-Key': 'idem-item5-persist-fail',
+        },
+        envOverride: { ...env, DB: persistFailDb },
+        body: {
+          media_id: 'm_55003',
+          profile_id: 'default',
+          season: 0,
+          episode: 0,
+          key_version: 1,
+          base_revision_id: 0,
+          encrypted_state_b64u: validUserStateEnv,
+        },
+      });
+      assert.equal(
+        persistFailRes.status,
+        200,
+        'Non-fatal idempotency persist failure after committed primary write must still return 200'
+      );
+      assert.ok(
+        warns.some((w) => w.includes('[tpV1PersistIdempotentResponse] non-fatal D1 persist failed:') && w.includes('D1_DAILY_WRITE_LIMIT_EXCEEDED')),
+        'Non-fatal idempotency persist failure must log D1_DAILY_WRITE_LIMIT_EXCEEDED warning'
+      );
+
+      // 9d. tpV15SelectHealthyDeliveryBot must fail CLOSED on malformed JSON and non-array accessible_channels_json
+      const nowBot = Date.now();
+      sqlite
+        .prepare(
+          `INSERT INTO delivery_bots (bot_id, bot_username, zone, mode, encrypted_token_b64u, peer_origin, accessible_channels_json, is_active, health_status, flood_until, fail_count, last_used_at, created_at, updated_at)
+           VALUES (?, ?, 'eu-central', 'delivery', '', '', ?, 1, 'healthy', 0, 0, ?, ?, ?)`
+        )
+        .run('bot_item5_corrupt', 'bot_item5_corrupt_u', '{broken_json', 1, nowBot, nowBot);
+      sqlite
+        .prepare(
+          `INSERT INTO delivery_bots (bot_id, bot_username, zone, mode, encrypted_token_b64u, peer_origin, accessible_channels_json, is_active, health_status, flood_until, fail_count, last_used_at, created_at, updated_at)
+           VALUES (?, ?, 'eu-central', 'delivery', '', '', ?, 1, 'healthy', 0, 0, ?, ?, ?)`
+        )
+        .run('bot_item5_nonarray', 'bot_item5_nonarray_u', JSON.stringify({ ch: ALLOWED_STORAGE_CH }), 2, nowBot, nowBot);
+      sqlite
+        .prepare(
+          `INSERT INTO delivery_bots (bot_id, bot_username, zone, mode, encrypted_token_b64u, peer_origin, accessible_channels_json, is_active, health_status, flood_until, fail_count, last_used_at, created_at, updated_at)
+           VALUES (?, ?, 'eu-central', 'delivery', '', '', ?, 1, 'healthy', 0, 0, ?, ?, ?)`
+        )
+        .run('bot_item5_valid', 'bot_item5_valid_u', JSON.stringify([ALLOWED_STORAGE_CH]), 3, nowBot, nowBot);
+
+      const pickPath = `/api/v1/admin/delivery-bots?pick_channel=${encodeURIComponent(ALLOWED_STORAGE_CH)}`;
+      const signedPick = await cryptoMod.signCanonicalAdminRequest(adminKp.privateKeyBytes, {
+        method: 'GET',
+        pathnameWithSearch: pickPath,
+        rawBody: '',
+      });
+      const pickRes = await callW('GET', pickPath, {
+        ip: '198.51.100.94',
+        headers: {
+          'X-Admin-Timestamp': String(signedPick.timestamp),
+          'X-Admin-Nonce': signedPick.nonce,
+          'X-Admin-Signature': signedPick.signatureB64u,
+        },
+      });
+      assert.equal(pickRes.status, 200, `delivery-bots pick_channel failed: ${JSON.stringify(pickRes.json)}`);
+      assert.equal(
+        pickRes.json?.selected_bot?.bot_id,
+        'bot_item5_valid',
+        'tpV15SelectHealthyDeliveryBot must fail closed on malformed and non-array accessible_channels_json and select only bot_item5_valid'
+      );
+      assert.ok(
+        warns.some((w) => w.includes('[tpV15SelectHealthyDeliveryBot] malformed accessible_channels_json') && w.includes('bot_item5_corrupt')),
+        'Malformed accessible_channels_json must log a warning'
+      );
+      assert.ok(
+        warns.some((w) => w.includes('[tpV15SelectHealthyDeliveryBot] non-array accessible_channels_json') && w.includes('bot_item5_nonarray')),
+        'Non-array accessible_channels_json must log a warning'
+      );
+    } finally {
+      console.warn = origWarn;
+    }
+  }
 }
 
 async function testPhase4WebTmaSwAndStudioUiHardening(): Promise<void> {
@@ -3064,6 +3388,18 @@ async function testPhase5AndroidFireTvTdlibAndMedia3Hardening(): Promise<void> {
   assert.ok(
     mainAct.includes('if (parsedUri == null || (scheme != "https" && scheme != "tg" && scheme != "otpauth"))'),
     'openSafeExternalIntent must enforce URI scheme allowlist directly'
+  );
+  assert.ok(
+    mainAct.includes('private enum class KeyringPairingState') &&
+      mainAct.includes('CLOCK_NOT_SYNCED') &&
+      mainAct.includes('KeyringPairingState.CLOCK_NOT_SYNCED ->') &&
+      mainAct.includes('liveKeys.values.forEach { java.util.Arrays.fill(it, 0.toByte()) }'),
+    'MainActivity must use tri-state KeyringPairingState (PAIRED/UNPAIRED/CLOCK_NOT_SYNCED) and zeroize liveKeys'
+  );
+  assert.ok(
+    mainAct.includes('fun getPairingState(): String') &&
+      mainAct.includes('if (!keystoreVault.isClockSyncedForKeystore())'),
+    'MainActivity JS bridge must expose tri-state getPairingState() and avoid blocking JavaBridge when clock is unsynced'
   );
 
   // 2. LanQrSetupServer: private RFC1918 bind only (no public IPv4 fallback) + security headers
@@ -3595,6 +3931,107 @@ async function testRound23DeepHardening(): Promise<void> {
       await kr.clearUserSession();
       assert.ok(liveKeyBuf.every((b) => b === 0), 'clearUserSession must zeroize liveAppKeys buffer in RAM');
       assert.ok(userKeyBuf.every((b) => b === 0), 'clearUserSession must zeroize userPrivateKey buffer in RAM');
+
+      // 1e. pollNewDevicePairing must deterministically zeroize pendingPairPsk and roll back partial keys/meta on every approved error path
+      const devKeys = await kr.ensureDeviceKeypair();
+      const pollTargetUh = 'uh_' + 'c'.repeat(61);
+      const runPollWithResponse = async (respObj: Record<string, unknown>, pairPskBuf: Uint8Array) => {
+        (kr as any).pendingPairPsk = pairPskBuf;
+        (kr as any).activeTvPairingState = {
+          pairing_code: 'ZERO1234',
+          qr_url: 'tp-pair:#c=ZERO1234',
+          expires_at: Date.now() + 120_000,
+          ttl_seconds: 120,
+          device_id: devKeys.device_id,
+          status: 'pending',
+        };
+        globalThis.fetch = (async () =>
+          new Response(JSON.stringify(respObj), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          })) as any;
+        return kr.pollNewDevicePairing('ZERO1234');
+      };
+
+      // Case A: PAIRING_DEVICE_MISMATCH -> throws, zeroes pendingPairPsk, does NOT set status='approved'
+      const pskMismatch = new Uint8Array(32).fill(0xaa);
+      await assert.rejects(
+        () =>
+          runPollWithResponse(
+            { ok: true, status: 'approved', device_id: 'dev_foreign_attacker', user_hash: pollTargetUh },
+            pskMismatch
+          ),
+        /PAIRING_DEVICE_MISMATCH|Sicherheitsalarm/i
+      );
+      assert.ok(pskMismatch.every((b) => b === 0), 'PAIRING_DEVICE_MISMATCH must zeroize pendingPairPsk in-place');
+      assert.equal((kr as any).pendingPairPsk, null);
+      assert.notEqual((kr as any).activeTvPairingState?.status, 'approved');
+
+      // Case B: KeyVersionRollbackError -> throws, zeroes pendingPairPsk, restores meta.user_hash & highest_seen_key_version
+      (kr as any).meta.user_hash = pollTargetUh;
+      (kr as any).meta.highest_seen_key_version = 5;
+      const pskRollback = new Uint8Array(32).fill(0xbb);
+      await assert.rejects(
+        () =>
+          runPollWithResponse(
+            { ok: true, status: 'approved', device_id: devKeys.device_id, user_hash: pollTargetUh, current_key_version: 2 },
+            pskRollback
+          ),
+        /Rollback|KeyVersionRollbackError|key_version/i
+      );
+      assert.ok(pskRollback.every((b) => b === 0), 'KeyVersionRollbackError must zeroize pendingPairPsk in-place');
+      assert.equal((kr as any).pendingPairPsk, null);
+      assert.equal((kr as any).meta.highest_seen_key_version, 5);
+
+      // Case C: PAIRING_ENVELOPE_UNWRAP_FAILED with partial unwrap (valid user key envelope, invalid app keys)
+      const pskPartial = new Uint8Array(32).fill(0xcc);
+      const fakeUserPriv = new Uint8Array(32).fill(0x41);
+      const fakeDevPsk = new Uint8Array(32).fill(0x42);
+      const leafPlain = encodeWrappedUserKeyPayload({
+        kind: 'leaf',
+        userPrivateKey32: fakeUserPriv,
+        devicePsk32: fakeDevPsk,
+      });
+      const validPairingUserEnv = await wrapKeyEnvelopeV2({
+        plaintextKeyBytes: leafPlain,
+        recipientEncPubB64u: devKeys.x25519_pub_b64u,
+        activePsk32: pskPartial,
+        userHash: 'uh_' + 'd'.repeat(61),
+        deviceId: devKeys.device_id,
+        keySlot: 'pair-user',
+      });
+      leafPlain.fill(0);
+      (kr as any).meta.user_hash = pollTargetUh;
+      (kr as any).meta.highest_seen_key_version = 3;
+      await assert.rejects(
+        () =>
+          runPollWithResponse(
+            {
+              ok: true,
+              status: 'approved',
+              device_id: devKeys.device_id,
+              user_hash: 'uh_' + 'd'.repeat(61),
+              current_key_version: 1,
+              pairing_wrapped_user_key_b64u: validPairingUserEnv,
+              wrapped_app_keys_b64u: { '1': 'corrupted_not_valid_envelope' },
+            },
+            pskPartial
+          ),
+        /Schlüssel-Umschläge|PAIRING_ENVELOPE_UNWRAP_FAILED/i
+      );
+      assert.ok(pskPartial.every((b) => b === 0), 'PAIRING_ENVELOPE_UNWRAP_FAILED must zeroize pendingPairPsk in-place');
+      assert.equal((kr as any).pendingPairPsk, null);
+      assert.equal(kr.hasUserPrivateKey(), false, 'Partial unwrap failure must zeroize/clear userPrivateKey');
+      assert.equal((kr as any).devicePsk, null, 'Partial unwrap failure must zeroize/clear devicePsk');
+      assert.equal((kr as any).meta.user_hash, pollTargetUh, 'Partial unwrap failure must restore previous meta.user_hash');
+      assert.equal((kr as any).meta.highest_seen_key_version, 3, 'Partial unwrap failure must restore previous highest_seen_key_version');
+
+      // Case D: { ok: true, status: 'expired' } -> zeroes pendingPairPsk
+      const pskExpired = new Uint8Array(32).fill(0xdd);
+      const expiredState = await runPollWithResponse({ ok: true, status: 'expired' }, pskExpired);
+      assert.equal(expiredState.status, 'expired');
+      assert.ok(pskExpired.every((b) => b === 0), 'ok:true expired status must zeroize pendingPairPsk in-place');
+      assert.equal((kr as any).pendingPairPsk, null);
     } finally {
       globalThis.fetch = prevFetch;
       if (prevWindow === undefined) delete (globalThis as any).window;
@@ -4042,7 +4479,8 @@ async function testRound25DeepHardening(): Promise<void> {
       'clearUserSession must clear legacy tp1s session token from localStorage'
     );
     assert.ok(
-      keyringTs.includes('ed.privateKeyBytes.fill(0);\n      x.privateKeyBytes.fill(0);'),
+      keyringTs.includes('edPriv?.fill(0);\n        xPriv?.fill(0);') ||
+        keyringTs.includes('edPriv.fill(0);\n        xPriv.fill(0);'),
       'ensureDeviceKeypair must zeroize transient Ed25519/X25519 privateKeyBytes'
     );
   }
@@ -4583,6 +5021,1274 @@ async function testRound27TmaIosErrorAndSecurityHardening(): Promise<void> {
   );
 }
 
+async function testItem4TmaApiErrorPropagationHardening(): Promise<void> {
+  const rootDir = path.resolve(process.cwd());
+  const mod09 = fs.readFileSync(path.join(rootDir, 'worker-modules', '09-tma-api-worker-export.js'), 'utf8');
+
+  // 1. Static invariants for all Item 4 hardened catch sites in 09-tma-api-worker-export.js
+  assert.ok(
+    mod09.includes('[Webhook Error]:') &&
+      mod09.includes('bot[REDACTED]') &&
+      mod09.includes('[episode-story]:') &&
+      mod09.includes('[tv-pair/start D1]:') &&
+      mod09.includes('[pre-seed version D1]:') &&
+      mod09.includes('[detail episode_files D1]:') &&
+      mod09.includes('[custom-bot/verify]:'),
+    '09-tma-api-worker-export.js must log & handle all Item 4 catch sites explicitly'
+  );
+  assert.ok(
+    !/d1DecryptAtRest(?:Json|Text)\([^;{}]+\)\s*\}?\s*catch\s*\{\s*(?:return\s+null)?\s*\}/.test(mod09),
+    '09-tma-api-worker-export.js must have ZERO bare catch{} blocks swallowing d1DecryptAtRest* errors (SERVER_MISCONFIGURED_PEPPER must propagate)'
+  );
+  assert.ok(
+    mod09.includes('/UNIQUE constraint failed|PRIMARY KEY/i.test(g)'),
+    'tv-pair/start D1 INSERT loop must retry ONLY on UNIQUE/PRIMARY KEY collisions'
+  );
+  assert.ok(
+    mod09.includes('y=f,C=f?"Webhook-Registrierung konnte nicht in D1 gespeichert werden."') &&
+      mod09.includes('y?503:502,y?{...n,[qe]:"5"}:n'),
+    'custom-bot/verify must return 503 (Retry-After: 5) on D1 failure and 502 on Telegram setWebhook failure'
+  );
+
+  // 2. Runtime tests against assembled worker module
+  const assembled = assembleWorkerFromModules();
+  assert.ok(typeof assembled === 'string' && assembled.length > 10000, 'assembleWorkerFromModules() must return worker source');
+  const tmpPath = path.join(os.tmpdir(), `tp-item4-audit-${process.pid}-${Date.now()}.mjs`);
+  fs.writeFileSync(tmpPath, assembled, 'utf8');
+  let mod: {
+    default: {
+      fetch(
+        request: Request,
+        env: Record<string, unknown>,
+        ctx: { waitUntil(p: Promise<unknown>): void; passThroughOnException(): void }
+      ): Promise<Response>;
+    };
+    handleTeleportV1WebhookGate: (
+      req: Request,
+      url: URL,
+      env: Record<string, unknown>,
+      ctx: { waitUntil(p: Promise<unknown>): void },
+      handler: (update: Record<string, unknown>) => Promise<void>
+    ) => Promise<Response>;
+  };
+  try {
+    mod = (await import(pathToFileURL(tmpPath).href)) as typeof mod;
+  } finally {
+    try { fs.unlinkSync(tmpPath); } catch {}
+  }
+
+  const noopCtx = { waitUntil(_p: Promise<unknown>) {}, passThroughOnException() {} };
+  const secret = 'wh_item4_secret_test_value_12345';
+  const baseEnv: Record<string, unknown> = {
+    TELEGRAM_WEBHOOK_SECRET: secret,
+    USER_ID_PEPPER: 'item4-pepper-secret-0123456789abcdef',
+    SESSION_HMAC_SECRET: 'item4-session-secret-0123456789abcdef',
+  };
+
+  // 2a. Webhook gate: D1 transient error -> 503 D1_UNAVAILABLE (so Telegram retries)
+  const whReqD1 = new Request('https://example.test/webhook', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'X-Telegram-Bot-Api-Secret-Token': secret,
+    },
+    body: JSON.stringify({ update_id: 940001, message: { text: '/start' } }),
+  });
+  const whResD1 = await mod.handleTeleportV1WebhookGate(
+    whReqD1,
+    new URL(whReqD1.url),
+    baseEnv,
+    noopCtx,
+    async () => {
+      throw new Error('D1_ERROR: database is locked');
+    }
+  );
+  assert.equal(whResD1.status, 503, 'Webhook gate must return 503 on transient D1 error');
+  assert.equal((await whResD1.json() as { error?: string }).error, 'D1_UNAVAILABLE');
+
+  // 2b. Webhook gate: SERVER_MISCONFIGURED_PEPPER -> 500
+  const whReqPepper = new Request('https://example.test/webhook', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'X-Telegram-Bot-Api-Secret-Token': secret,
+    },
+    body: JSON.stringify({ update_id: 940002, message: { text: '/start' } }),
+  });
+  const whResPepper = await mod.handleTeleportV1WebhookGate(
+    whReqPepper,
+    new URL(whReqPepper.url),
+    baseEnv,
+    noopCtx,
+    async () => {
+      throw new Error('SERVER_MISCONFIGURED_PEPPER');
+    }
+  );
+  assert.equal(whResPepper.status, 500, 'Webhook gate must return 500 on SERVER_MISCONFIGURED_PEPPER');
+  assert.equal((await whResPepper.json() as { error?: string }).error, 'SERVER_MISCONFIGURED_PEPPER');
+
+  // 2c. Webhook gate: non-transient bug containing bot token -> 200 & redacted log
+  const loggedErrors: string[] = [];
+  const origConsoleError = console.error;
+  console.error = (...args: unknown[]) => {
+    loggedErrors.push(args.map((a) => String(a)).join(' '));
+  };
+  try {
+    const whReqBug = new Request('https://example.test/webhook', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Telegram-Bot-Api-Secret-Token': secret,
+      },
+      body: JSON.stringify({ update_id: 940003, message: { text: '/start' } }),
+    });
+    const whResBug = await mod.handleTeleportV1WebhookGate(
+      whReqBug,
+      new URL(whReqBug.url),
+      baseEnv,
+      noopCtx,
+      async () => {
+        throw new Error('upstream fetch failed for https://api.telegram.org/bot12345678:AABBCCDD_SECRET_TOKEN_999/sendMessage');
+      }
+    );
+    assert.equal(whResBug.status, 200, 'Webhook gate must still ACK 200 for non-transient handler bugs');
+  } finally {
+    console.error = origConsoleError;
+  }
+  assert.ok(
+    loggedErrors.some((line) => line.includes('[Webhook Error]:') && line.includes('bot[REDACTED]')),
+    'Webhook error log must redact bot tokens'
+  );
+  assert.ok(
+    loggedErrors.every((line) => !line.includes('AABBCCDD_SECRET_TOKEN_999')),
+    'Webhook error log must NEVER leak raw Telegram bot token'
+  );
+
+  // 2d. /api/tma/auth/tv-pair/start: non-UNIQUE D1 error breaks immediately after 1 attempt with 503 + Retry-After: 5
+  let lockInsertCalls = 0;
+  const makeTvPairDb = (mode: 'locked' | 'unique_then_ok') => ({
+    prepare(sql: string) {
+      const stmt = {
+        bind() {
+          return stmt;
+        },
+        async first() {
+          return null;
+        },
+        async all() {
+          return { results: [] };
+        },
+        async run() {
+          if (/INSERT INTO tma_tv_login_pairs/i.test(sql)) {
+            lockInsertCalls++;
+            if (mode === 'locked') {
+              throw new Error('D1_ERROR: database is locked');
+            }
+            if (mode === 'unique_then_ok' && lockInsertCalls === 1) {
+              throw new Error('UNIQUE constraint failed: tma_tv_login_pairs.code');
+            }
+          }
+          return { success: true, meta: { changes: 1 } };
+        },
+      };
+      return stmt;
+    },
+    async batch(stmts: Array<{ run?: () => Promise<unknown> }>) {
+      const out = [];
+      for (const s of stmts) out.push(s.run ? await s.run() : { success: true });
+      return out;
+    },
+  });
+
+  const tvFailReq = new Request('https://example.test/api/tma/auth/tv-pair/start', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'CF-Connecting-IP': '203.0.113.41',
+      'User-Agent': 'TelePortAPK/1.4',
+    },
+    body: '{}',
+  });
+  const tvFailRes = await mod.default.fetch(
+    tvFailReq,
+    { ...baseEnv, DB: makeTvPairDb('locked'), MOVIE_DB: makeTvPairDb('locked') },
+    noopCtx
+  );
+  assert.equal(tvFailRes.status, 503, 'tv-pair/start must return 503 on D1 lock');
+  assert.equal(tvFailRes.headers.get('Retry-After'), '5');
+  assert.equal(lockInsertCalls, 1, 'tv-pair/start must break immediately on non-UNIQUE D1 errors instead of retrying 4 times');
+
+  // 2e. /api/tma/auth/tv-pair/start: UNIQUE collision retries and succeeds on 2nd attempt
+  lockInsertCalls = 0;
+  const tvRetryReq = new Request('https://example.test/api/tma/auth/tv-pair/start', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'CF-Connecting-IP': '203.0.113.42',
+      'User-Agent': 'TelePortAPK/1.4',
+    },
+    body: '{}',
+  });
+  const tvRetryRes = await mod.default.fetch(
+    tvRetryReq,
+    { ...baseEnv, DB: makeTvPairDb('unique_then_ok'), MOVIE_DB: makeTvPairDb('unique_then_ok') },
+    noopCtx
+  );
+  assert.equal(tvRetryRes.status, 200, 'tv-pair/start must retry on UNIQUE collision and succeed');
+  assert.equal(lockInsertCalls, 2, 'tv-pair/start must execute exactly 2 INSERT attempts after 1 UNIQUE collision');
+}
+
+async function testItem6TeleportCryptoZeroingHygiene(): Promise<void> {
+  const cryptoMod = await import('../src/crypto/teleport-crypto');
+  const rootDir = process.cwd();
+  const src = fs.readFileSync(path.join(rootDir, 'src/crypto/teleport-crypto.ts'), 'utf8');
+
+  // Helper to spy on Uint8Array.prototype.fill(0) and snapshot pre-zero buffer contents
+  const captureZeroedBuffers = async (fn: () => Promise<void>): Promise<Uint8Array[]> => {
+    const snapshots: Uint8Array[] = [];
+    const origFill = Uint8Array.prototype.fill;
+    Uint8Array.prototype.fill = function (this: Uint8Array, value: number, start?: number, end?: number) {
+      if (value === 0 && start === undefined && end === undefined && this.byteLength > 0) {
+        snapshots.push(new Uint8Array(this));
+      }
+      return origFill.call(this, value, start, end);
+    };
+    try {
+      await fn();
+    } finally {
+      Uint8Array.prototype.fill = origFill;
+    }
+    return snapshots;
+  };
+  const containsExactBytes = (snaps: Uint8Array[], needle: Uint8Array): boolean =>
+    snaps.some(
+      (s) => s.byteLength === needle.byteLength && s.every((b, idx) => b === needle[idx])
+    );
+
+  // Deterministic 32-byte test keys (not production secrets)
+  const rawSecret = new Uint8Array(32).map((_, i) => (0xa1 + i) & 0xff);
+  const rawSecretB64u = cryptoMod.bytesToBase64Url(rawSecret);
+  const myPriv = new Uint8Array(32).map((_, i) => (0x51 + i) & 0xff);
+  const myPrivB64u = cryptoMod.bytesToBase64Url(myPriv);
+  const pairPsk = new Uint8Array(32).map((_, i) => (0x71 + i) & 0xff);
+  const pairPskB64u = cryptoMod.bytesToBase64Url(pairPsk);
+  const peerKp = cryptoMod.generateX25519Keypair();
+  const badPubB64u = cryptoMod.bytesToBase64Url(new Uint8Array(44).fill(0x30)); // 44B SPKI DER style
+
+  // 1a. wrapKeyForDeviceX25519: invalid recipientEncPubKey MUST still zero decoded rawKeyToWrap copy
+  {
+    const zeroed = await captureZeroedBuffers(async () => {
+      await assert.rejects(
+        () =>
+          cryptoMod.wrapKeyForDeviceX25519({
+            rawKeyToWrap: rawSecretB64u,
+            recipientEncPubKey: badPubB64u,
+            userHash: 'u_test_item6',
+            deviceId: 'dev_test_item6',
+            keySlot: '1',
+          }),
+        /Invalid recipientEncPubKey length/
+      );
+    });
+    assert.ok(
+      containsExactBytes(zeroed, rawSecret),
+      'wrapKeyForDeviceX25519 must zero decoded rawKeyToWrap string copy when recipientEncPubKey fails validation'
+    );
+  }
+
+  // 1b. derivePairingSasCodeV2: invalid peerEncPubKey MUST still zero decoded myEncPrivKey copy
+  {
+    const zeroed = await captureZeroedBuffers(async () => {
+      await assert.rejects(
+        () =>
+          cryptoMod.derivePairingSasCodeV2({
+            myEncPrivKey: myPrivB64u,
+            peerEncPubKey: badPubB64u,
+            pairPsk: pairPskB64u,
+            pairingCode: 'ABCD2345',
+            deviceEncPubB64u: peerKp.publicKeyB64u,
+            phoneEncPubB64u: peerKp.publicKeyB64u,
+          }),
+        /Invalid peerEncPubKey length/
+      );
+    });
+    assert.ok(
+      containsExactBytes(zeroed, myPriv),
+      'derivePairingSasCodeV2 must zero decoded myEncPrivKey string copy when peerEncPubKey fails validation'
+    );
+  }
+
+  // 1c. derivePairingSasCodeV2: invalid pairPsk MUST still zero decoded myEncPrivKey copy
+  {
+    const zeroed = await captureZeroedBuffers(async () => {
+      await assert.rejects(
+        () =>
+          cryptoMod.derivePairingSasCodeV2({
+            myEncPrivKey: myPrivB64u,
+            peerEncPubKey: peerKp.publicKeyB64u,
+            pairPsk: cryptoMod.bytesToBase64Url(new Uint8Array(16).fill(0xee)),
+            pairingCode: 'ABCD2345',
+            deviceEncPubB64u: peerKp.publicKeyB64u,
+            phoneEncPubB64u: peerKp.publicKeyB64u,
+          }),
+        /Invalid pairPsk length/
+      );
+    });
+    assert.ok(
+      containsExactBytes(zeroed, myPriv),
+      'derivePairingSasCodeV2 must zero decoded myEncPrivKey string copy when pairPsk fails validation'
+    );
+  }
+
+  // 1d. derivePairingSasCode (legacy v1): invalid peerEncPubKey MUST still zero decoded myEncPrivKey copy
+  {
+    const zeroed = await captureZeroedBuffers(async () => {
+      await assert.rejects(
+        () =>
+          cryptoMod.derivePairingSasCode({
+            myEncPrivKey: myPrivB64u,
+            peerEncPubKey: badPubB64u,
+            pairingCode: 'ABCD2345',
+            deviceEncPubB64u: peerKp.publicKeyB64u,
+            phoneEncPubB64u: peerKp.publicKeyB64u,
+          }),
+        /Invalid peerEncPubKey length/
+      );
+    });
+    assert.ok(
+      containsExactBytes(zeroed, myPriv),
+      'derivePairingSasCode must zero decoded myEncPrivKey string copy when peerEncPubKey fails validation'
+    );
+  }
+
+  // 1e. encryptGcmV2: error during plaintext conversion MUST still zero decoded masterKey string copy
+  {
+    const zeroed = await captureZeroedBuffers(async () => {
+      await assert.rejects(
+        () =>
+          cryptoMod.encryptGcmV2(
+            rawSecretB64u,
+            ({ bad: true } as unknown) as Uint8Array,
+            cryptoMod.buildCatalogAadV2('m_1234', 1, 1),
+            cryptoMod.BUCKET_SIZE_CATALOG
+          ),
+        TypeError
+      );
+    });
+    assert.ok(
+      containsExactBytes(zeroed, rawSecret),
+      'encryptGcmV2 must zero decoded masterKey string copy if plaintext UTF-8 conversion throws'
+    );
+  }
+
+  // 1f. Caller-owned Uint8Array inputs must NOT be zeroed, while temporary WebCrypto ArrayBuffer copies ARE zeroed
+  {
+    const callerKey = new Uint8Array(rawSecret);
+    const callerPriv = new Uint8Array(myPriv);
+    const callerPsk = new Uint8Array(pairPsk);
+    const zeroed = await captureZeroedBuffers(async () => {
+      const wrapped = await cryptoMod.wrapKeyForDeviceX25519({
+        rawKeyToWrap: callerKey,
+        recipientEncPubKey: peerKp.publicKeyBytes,
+        userHash: 'u_test_item6',
+        deviceId: 'dev_test_item6',
+        keySlot: '1',
+      });
+      const unwrapped = await cryptoMod.unwrapKeyForDeviceX25519({
+        wrappedKeyB64u: wrapped,
+        recipientEncPrivKey: peerKp.privateKeyBytes,
+        userHash: 'u_test_item6',
+        deviceId: 'dev_test_item6',
+        keySlot: '1',
+      });
+      assert.deepEqual(unwrapped, callerKey, 'X25519 wrap/unwrap roundtrip must remain bit-identical');
+      unwrapped.fill(0);
+
+      const sasV2 = await cryptoMod.derivePairingSasCodeV2({
+        myEncPrivKey: callerPriv,
+        peerEncPubKey: peerKp.publicKeyBytes,
+        pairPsk: callerPsk,
+        pairingCode: 'ABCD2345',
+        deviceEncPubB64u: peerKp.publicKeyB64u,
+        phoneEncPubB64u: peerKp.publicKeyB64u,
+      });
+      assert.equal(sasV2.length, 5);
+
+      const encAdmin = await cryptoMod.encryptAdminPrivateKeyWithPassphrase(
+        callerPriv,
+        'item6-test-passphrase',
+        1000
+      );
+      const decAdmin = await cryptoMod.decryptAdminPrivateKeyWithPassphrase(
+        encAdmin,
+        'item6-test-passphrase',
+        1000
+      );
+      assert.deepEqual(decAdmin, callerPriv, 'Admin PBKDF2 wrap/unwrap roundtrip must remain bit-identical');
+      decAdmin.fill(0);
+    });
+    assert.deepEqual(callerKey, rawSecret, 'Caller-owned Uint8Array rawKeyToWrap must remain intact');
+    assert.deepEqual(callerPriv, myPriv, 'Caller-owned Uint8Array myEncPrivKey must remain intact');
+    assert.deepEqual(callerPsk, pairPsk, 'Caller-owned Uint8Array pairPsk must remain intact');
+    assert.ok(
+      containsExactBytes(zeroed, rawSecret),
+      'Temporary WebCrypto ArrayBuffer copy of rawKeyToWrap must be zeroed via withExactSecretBuffer'
+    );
+    assert.ok(
+      containsExactBytes(zeroed, myPriv),
+      'Temporary WebCrypto ArrayBuffer copy of admin private key must be zeroed via withExactSecretBuffer'
+    );
+    peerKp.privateKeyBytes.fill(0);
+  }
+
+  // 2. Static invariant: no pre-try normalizeKeyBytes/randomBytes before first try in hardened crypto functions
+  assert.ok(src.includes('async function withExactSecretBuffer<T>('), 'teleport-crypto.ts must define withExactSecretBuffer');
+  const checkedFns = [
+    'export async function encryptGcmEnvelope(',
+    'export async function decryptGcmEnvelope(',
+    'export async function encryptGcmV2(',
+    'export async function xcryptCtrChunkAtOffset(',
+    'export function deriveEd25519PublicKey(',
+    'export function deriveX25519PublicKey(',
+    'export function ed25519Sign(',
+    'export async function wrapKeyForDeviceX25519(',
+    'export async function unwrapKeyForDeviceX25519(',
+    'export async function derivePairingSasCodeV2(',
+    'export async function derivePairingSasCode(',
+    'export async function encryptAdminPrivateKeyWithPassphrase(',
+  ];
+  for (const sig of checkedFns) {
+    const start = src.indexOf(sig);
+    assert.ok(start >= 0, `Expected function signature not found: ${sig}`);
+    const tryIdx = src.indexOf('try {', start);
+    assert.ok(tryIdx > start, `Expected try block in ${sig}`);
+    const preTry = src.slice(start, tryIdx);
+    assert.ok(
+      !preTry.includes('normalizeKeyBytes(') && !preTry.includes('randomBytes('),
+      `Function ${sig} must not allocate/normalize secret keys before try {`
+    );
+  }
+}
+
+async function testItem7CryptoV2AndRecoveryZeroingHygiene(): Promise<void> {
+  const v2 = await import('../src/crypto/teleport-crypto-v2');
+  const rec = await import('../src/crypto/teleport-v15-recovery');
+  const cryptoMod = await import('../src/crypto/teleport-crypto');
+  const rootDir = process.cwd();
+
+  const captureZeroedBuffers = async (fn: () => Promise<void>): Promise<Uint8Array[]> => {
+    const snapshots: Uint8Array[] = [];
+    const origFill = Uint8Array.prototype.fill;
+    Uint8Array.prototype.fill = function (this: Uint8Array, value: number, start?: number, end?: number) {
+      if (value === 0 && start === undefined && end === undefined && this.byteLength > 0) {
+        snapshots.push(new Uint8Array(this));
+      }
+      return origFill.call(this, value, start, end);
+    };
+    try {
+      await fn();
+    } finally {
+      Uint8Array.prototype.fill = origFill;
+    }
+    return snapshots;
+  };
+  const containsExactBytes = (snaps: Uint8Array[], needle: Uint8Array): boolean =>
+    snaps.some(
+      (s) => s.byteLength === needle.byteLength && s.every((b, idx) => b === needle[idx])
+    );
+
+  // 1a. xcryptCtrAtOffset (unaligned): roundtrip bit-identical + temp key32, paddedInput, and pre-slice encrypted buffers zeroed
+  {
+    const key32 = new Uint8Array(32).map((_, i) => (0x31 + i) & 0xff);
+    const iv16 = new Uint8Array(16).map((_, i) => (0x10 + i) & 0xff);
+    const plain = v2.utf8ToBytes('teleport-item7-ctr-unaligned-payload');
+    let cipher: Uint8Array = new Uint8Array(0);
+    const zeroed = await captureZeroedBuffers(async () => {
+      cipher = await v2.xcryptCtrAtOffset(key32, iv16, 7n, plain);
+      const dec = await v2.xcryptCtrAtOffset(key32, iv16, 7n, cipher);
+      assert.deepEqual(dec, plain, 'xcryptCtrAtOffset unaligned roundtrip must match');
+      dec.fill(0);
+    });
+    assert.ok(containsExactBytes(zeroed, key32), 'xcryptCtrAtOffset must zero temporary key32 ArrayBuffer copy');
+    assert.ok(
+      zeroed.some((s) => s.byteLength === 7 + plain.byteLength && s[7] === plain[0]),
+      'xcryptCtrAtOffset must zero unaligned paddedInput buffer in finally'
+    );
+    assert.ok(
+      zeroed.some((s) => s.byteLength === 7 + cipher.byteLength && s[7] === cipher[0]),
+      'xcryptCtrAtOffset must zero pre-slice encrypted output buffer in finally'
+    );
+  }
+
+  // 1b. deriveMediaCtrV2Material & verifyKeyCheckValue: kcvFull zeroed on success; encKey/nonce8/streamIv zeroed on error
+  {
+    const mediaKey = new Uint8Array(32).map((_, i) => (0x61 + i) & 0xff);
+    const salt16 = new Uint8Array(16).map((_, i) => (0x21 + i) & 0xff);
+    let expectedKcv = new Uint8Array(0);
+    const zeroedOk = await captureZeroedBuffers(async () => {
+      const mat = await v2.deriveMediaCtrV2Material(mediaKey, salt16);
+      expectedKcv = new Uint8Array(mat.keyCheckValue);
+      assert.equal(mat.encKey.byteLength, 32);
+      assert.equal(mat.nonce8.byteLength, 8);
+      assert.equal(mat.streamIv.byteLength, 16);
+      assert.equal(await v2.verifyKeyCheckValue(mediaKey, salt16, mat.keyCheckValue), true);
+      assert.equal(await v2.verifyKeyCheckValue(mediaKey, salt16, new Uint8Array(16)), false);
+      mat.encKey.fill(0);
+      mat.nonce8.fill(0);
+      mat.streamIv.fill(0);
+    });
+    // Both deriveMediaCtrV2Material and verifyKeyCheckValue zero the 32-byte kcvFull whose prefix equals expectedKcv
+    const kcvFullZeros = zeroedOk.filter(
+      (s) => s.byteLength === 32 && expectedKcv.every((b, idx) => s[idx] === b)
+    );
+    assert.ok(kcvFullZeros.length >= 3, `Expected >= 3 zeroed 32B kcvFull buffers, got ${kcvFullZeros.length}`);
+
+    // Inject HMAC failure after HKDF encKey & nonce8 succeed -> encKey, nonce8, streamIv must be zeroed!
+    const origSign = crypto.subtle.sign.bind(crypto.subtle);
+    const expectedEncKey = await v2.hkdfSha256(mediaKey, salt16, v2.utf8ToBytes('teleport:v1:media-ctr:key'), 32);
+    const zeroedFail = await captureZeroedBuffers(async () => {
+      (crypto.subtle as any).sign = async () => {
+        throw new Error('INJECTED_HMAC_FAILURE');
+      };
+      try {
+        await assert.rejects(
+          () => v2.deriveMediaCtrV2Material(mediaKey, salt16),
+          /INJECTED_HMAC_FAILURE/
+        );
+      } finally {
+        (crypto.subtle as any).sign = origSign;
+      }
+    });
+    assert.ok(
+      containsExactBytes(zeroedFail, expectedEncKey),
+      'deriveMediaCtrV2Material must zero derived encKey in finally if HMAC step fails'
+    );
+    expectedEncKey.fill(0);
+  }
+
+  // 1c. packBucketPaddedDeflate & unpackBucketPaddedDeflate: intermediate deflated + inflate chunks zeroed
+  {
+    const plain = v2.utf8ToBytes(JSON.stringify({ secret_title: 'TelePort Item 7 Test', items: [1, 2, 3, 4, 5] }));
+    let padded: Uint8Array = new Uint8Array(0);
+    const zeroedPack = await captureZeroedBuffers(async () => {
+      padded = v2.packBucketPaddedDeflate(plain, v2.BUCKET_SIZE_CATALOG);
+    });
+    const deflateLen = new DataView(padded.buffer).getUint32(0, false);
+    const deflatedSlice = padded.slice(4, 4 + deflateLen);
+    assert.ok(
+      containsExactBytes(zeroedPack, deflatedSlice),
+      'packBucketPaddedDeflate must zero intermediate deflated buffer in finally'
+    );
+
+    const zeroedUnpack = await captureZeroedBuffers(async () => {
+      const unpacked = v2.unpackBucketPaddedDeflate(padded, v2.BUCKET_SIZE_CATALOG, 64 * 1024);
+      assert.deepEqual(unpacked, plain);
+      unpacked.fill(0);
+    });
+    assert.ok(
+      zeroedUnpack.some((s) => s.byteLength > 0 && s[0] === plain[0]),
+      'unpackBucketPaddedDeflate must zero intermediate inflated plaintext chunks in finally'
+    );
+    padded.fill(0);
+  }
+
+  // 2. teleport-v15-recovery.ts: Shamir combineSecretShamirGf256 zeroes secret on digest error + lagrangeAtZero always
+  {
+    const secret = new Uint8Array(32).map((_, i) => (0x91 + i) & 0xff);
+    const shares = await rec.splitSecretShamirGf256(secret, 3, 2);
+
+    // Normal combine succeeds and zeroes lagrangeAtZero & share yBytes
+    const zeroedOk = await captureZeroedBuffers(async () => {
+      const recovered = await rec.combineSecretShamirGf256([shares[0], shares[2]]);
+      assert.deepEqual(recovered, secret);
+      recovered.fill(0);
+    });
+    assert.ok(
+      zeroedOk.some((s) => s.byteLength === 2),
+      'combineSecretShamirGf256 must zero 2-byte lagrangeAtZero buffer in finally'
+    );
+
+    // Inject crypto.subtle.digest error during checksum verification -> reconstructed secret MUST be zeroed in finally!
+    const origDigest = crypto.subtle.digest.bind(crypto.subtle);
+    const zeroedDigestErr = await captureZeroedBuffers(async () => {
+      (crypto.subtle as any).digest = async () => {
+        throw new Error('INJECTED_DIGEST_ERROR');
+      };
+      try {
+        await assert.rejects(
+          () => rec.combineSecretShamirGf256([shares[0], shares[1]]),
+          /INJECTED_DIGEST_ERROR/
+        );
+      } finally {
+        (crypto.subtle as any).digest = origDigest;
+      }
+    });
+    assert.ok(
+      containsExactBytes(zeroedDigestErr, secret),
+      'combineSecretShamirGf256 must zero reconstructed secret in finally when sha256Hex throws'
+    );
+
+    // Emergency catalog snapshot build + verify roundtrip + temp ArrayBuffer zeroing
+    const liveAppKey = new Uint8Array(32).map((_, i) => (0x41 + i) & 0xff);
+    const adminKp = cryptoMod.generateEd25519Keypair();
+    const snap = await rec.buildSignedEmergencyCatalogSnapshot({
+      catalogRevisionId: 42,
+      keyVersion: 1,
+      catalogRows: [{ media_id: 'm_100' }],
+      sourcesRows: [],
+      liveAppKey32: liveAppKey,
+      adminPrivKey32: adminKp.privateKeyBytes,
+      exportedAtMs: 1700000000000,
+    });
+    const verified = await rec.verifyAndDecryptEmergencyCatalogSnapshot({
+      snapshotBytes: snap,
+      adminPubKeyB64u: adminKp.publicKeyB64u,
+      getLiveAppKeyByVersion: (kv) => (kv === 1 ? liveAppKey : null),
+      minCatalogRevisionId: 41,
+    });
+    assert.equal(verified.catalogRevisionId, 42);
+    assert.equal(verified.catalog.length, 1);
+    adminKp.privateKeyBytes.fill(0);
+  }
+
+  // 3. Static checks for Kotlin TeleportCryptoV2.kt zeroing hygiene
+  const ktV2 = fs.readFileSync(
+    path.join(rootDir, 'android-app/app/src/main/java/com/teleport/app/TeleportCryptoV2.kt'),
+    'utf8'
+  );
+  assert.ok(
+    ktV2.includes('private class ZeroingByteArrayOutputStream : ByteArrayOutputStream()'),
+    'TeleportCryptoV2.kt must define ZeroingByteArrayOutputStream to wipe internal buf'
+  );
+  assert.ok(
+    ktV2.includes('baos.wipe()') && ktV2.includes('Arrays.fill(deflated, 0.toByte())'),
+    'TeleportCryptoV2.kt pack/unpackBucketPaddedDeflate must wipe baos, buf, and deflated in finally'
+  );
+  assert.ok(
+    ktV2.includes('skipKeystream?.let { Arrays.fill(it, 0.toByte()) }'),
+    'TeleportCryptoV2.kt xcryptCtrAtOffset must zero discarded CTR skip keystream bytes'
+  );
+}
+
+function testItem8AndroidPreNtpCascadeAndBridgeHardening(): void {
+  const rootDir = process.cwd();
+  const ktDir = path.join(rootDir, 'android-app/app/src/main/java/com/teleport/app');
+  const authKt = fs.readFileSync(path.join(ktDir, 'TeleportAuthClient.kt'), 'utf8');
+  const tdKt = fs.readFileSync(path.join(ktDir, 'TdLibManager.kt'), 'utf8');
+  const mainKt = fs.readFileSync(path.join(ktDir, 'MainActivity.kt'), 'utf8');
+
+  // 1. TeleportAuthClient.fetchDynamicTdLibConfig must rethrow ClockNotSyncedException BEFORE catch (e: IOException)
+  {
+    const fnStart = authKt.indexOf('suspend fun fetchDynamicTdLibConfig(');
+    assert.ok(fnStart >= 0, 'fetchDynamicTdLibConfig not found');
+    const fnSlice = authKt.slice(fnStart, fnStart + 1800);
+    const clockCatchIdx = fnSlice.indexOf('catch (clockErr: TeleportKeystoreVault.Companion.ClockNotSyncedException)');
+    const ioCatchIdx = fnSlice.indexOf('catch (e: IOException)');
+    assert.ok(
+      clockCatchIdx >= 0 && ioCatchIdx > clockCatchIdx,
+      'fetchDynamicTdLibConfig must catch and rethrow ClockNotSyncedException before catch (e: IOException)'
+    );
+    assert.ok(
+      fnSlice.slice(clockCatchIdx, ioCatchIdx).includes('throw clockErr'),
+      'fetchDynamicTdLibConfig must immediately rethrow clockErr without calling buildOfflineFallbackTdLibConfig()'
+    );
+  }
+
+  // 2. TdLibManager.ensureStarted & sendFireTvTdlibParameters must NOT swallow ClockNotSyncedException into generic Exception catches
+  {
+    const ensureFetchIdx = tdKt.indexOf('authClient.fetchDynamicTdLibConfig(serverUrl)');
+    assert.ok(ensureFetchIdx >= 0, 'TdLibManager.ensureStarted fetchDynamicTdLibConfig call not found');
+    const ensureSlice = tdKt.slice(ensureFetchIdx, ensureFetchIdx + 500);
+    const clockIdx = ensureSlice.indexOf('catch (clockErr: TeleportKeystoreVault.Companion.ClockNotSyncedException)');
+    const genIdx = ensureSlice.indexOf('catch (e: Exception)');
+    assert.ok(
+      clockIdx >= 0 && genIdx > clockIdx && ensureSlice.slice(clockIdx, genIdx).includes('throw clockErr'),
+      'TdLibManager.ensureStarted must rethrow ClockNotSyncedException before catch (e: Exception)'
+    );
+
+    const paramsStart = tdKt.indexOf('private suspend fun sendFireTvTdlibParameters()');
+    assert.ok(paramsStart >= 0, 'sendFireTvTdlibParameters not found');
+    const paramsSlice = tdKt.slice(paramsStart, paramsStart + 900);
+    const fetchIdx = paramsSlice.indexOf('authClient.fetchDynamicTdLibConfig()');
+    assert.ok(fetchIdx >= 0);
+    const afterFetch = paramsSlice.slice(fetchIdx, fetchIdx + 350);
+    const cIdx = afterFetch.indexOf('catch (_clockErr: TeleportKeystoreVault.Companion.ClockNotSyncedException)');
+    const eIdx = afterFetch.indexOf('catch (_e: Exception)');
+    assert.ok(
+      cIdx >= 0 && eIdx > cIdx && afterFetch.slice(cIdx, eIdx).includes('closeClientWithoutWipeForClockSync()'),
+      'sendFireTvTdlibParameters must abort via closeClientWithoutWipeForClockSync() when fetchDynamicTdLibConfig throws ClockNotSyncedException'
+    );
+  }
+
+  // 3. MainActivity TelePortNativeBridge: synchronized scheduler + non-blocking Pre-NTP fast-path + structured CLOCK_NOT_SYNCED JSON
+  {
+    assert.ok(
+      mainKt.includes('@Synchronized\n    private fun scheduleClockSyncBootstrapRetry('),
+      'scheduleClockSyncBootstrapRetry must be @Synchronized for concurrent JavaBridge/Main calls'
+    );
+    const bridgeStart = mainKt.indexOf('inner class TelePortNativeBridge');
+    assert.ok(bridgeStart >= 0, 'TelePortNativeBridge not found');
+    const bridgeSrc = mainKt.slice(bridgeStart);
+    assert.ok(
+      bridgeSrc.includes('private fun clockNotSyncedBridgeJson(): String'),
+      'TelePortNativeBridge must define clockNotSyncedBridgeJson()'
+    );
+    const jsonBridgeMethods = [
+      'fun getNativeAuthStatus(): String',
+      'fun getTgApiCredentialStatus(): String',
+      'fun setCustomTgApiCredentials(',
+      'fun clearCustomTgApiCredentials(): String',
+      'fun getAdminUploaderStatusJson(): String',
+      'fun resumeUploadCheckpoint(',
+      'fun getLocalMediaDetail(',
+    ];
+    for (const sig of jsonBridgeMethods) {
+      const idx = bridgeSrc.indexOf(sig);
+      assert.ok(idx >= 0, `Bridge method not found: ${sig}`);
+      const snippet = bridgeSrc.slice(idx, idx + 560);
+      assert.ok(
+        snippet.includes('if (!keystoreVault.isClockSyncedForKeystore())') &&
+          snippet.includes('return clockNotSyncedBridgeJson()'),
+        `Bridge method ${sig} must fast-path Pre-NTP with clockNotSyncedBridgeJson()`
+      );
+    }
+    for (const arrSig of ['fun searchLocalCatalog(', 'fun getLocalCatalogPage(']) {
+      const idx = bridgeSrc.indexOf(arrSig);
+      assert.ok(idx >= 0, `Bridge method not found: ${arrSig}`);
+      const snippet = bridgeSrc.slice(idx, idx + 320);
+      assert.ok(
+        snippet.includes('if (!keystoreVault.isClockSyncedForKeystore())') &&
+          snippet.includes('return "[]"'),
+        `Bridge method ${arrSig} must fast-path Pre-NTP without blocking JavaBridge`
+      );
+    }
+  }
+}
+
+async function testItem9WorkerBotFailoverAndBestEffortLogging(): Promise<void> {
+  const rootDir = path.resolve(process.cwd());
+  const guards091 = fs.readFileSync(path.join(rootDir, 'worker-modules', '09-1-teleport-v14-guards.js'), 'utf8');
+  const core090 = fs.readFileSync(path.join(rootDir, 'worker-modules', '09-0-teleport-v1-core.js'), 'utf8');
+
+  // 1. Static invariants: no silent catch {} in Item 9 targets & token redaction present
+  assert.ok(
+    guards091.includes('[tpV14AfterApkVerifySuccess] Failed to scrub pairing_sessions after APK verify:') &&
+      guards091.includes('[tpV14Delivery] Failed to resolve delivery bot username via getMe:') &&
+      guards091.includes('[tpV14Delivery] Failed to touch active_delivery_chunks.last_used_at:') &&
+      guards091.includes('[tpV14Delivery] Telegram copyMessage upstream error (failing over):') &&
+      guards091.includes('if (upstreamErrorCount > 0)') &&
+      guards091.includes('[tpV14Delivery] Best-effort deleteMessages failed:') &&
+      guards091.includes('[tpV14Delivery] Best-effort LRU cleanup failed:'),
+    '09-1-teleport-v14-guards.js must harden failover and log all Item 9 best-effort catch blocks with token redaction'
+  );
+  assert.ok(
+    core090.includes('[tpV2WebhookInvite] Telegram sendMessage failed:') &&
+      core090.includes('[tpV15Airlock] Best-effort deleteMessage failed:') &&
+      core090.includes('[tpV1Scheduled] DB unavailable during scheduled tick:') &&
+      core090.includes('[tpV1Scheduled] Replication step failed:') &&
+      core090.includes('[tpV1Scheduled] Daily cleanup probe failed:') &&
+      core090.includes('[tpV1Scheduled] Daily cleanup batch failed:'),
+    '09-0-teleport-v1-core.js must log all Item 9 webhook/airlock/scheduled catch blocks'
+  );
+
+  // Verify lastErr in airlock + self-heal replication is always redacted before D1 persistence
+  const airlockStart = core090.indexOf('async function tpV15RunAirlockReplicationStep(');
+  const airlockEnd = core090.indexOf('async function tpV15EncryptBotTokenAtRest(', airlockStart);
+  assert.ok(airlockStart > 0 && airlockEnd > airlockStart, 'tpV15RunAirlockReplicationStep must exist');
+  const airlockBody = core090.slice(airlockStart, airlockEnd);
+  assert.ok(
+    airlockBody.includes('signal: tpV1TimeoutSignal(12000)') &&
+      airlockBody.includes('lastErr = tpV1RedactBotToken(') &&
+      !airlockBody.includes('} catch {}'),
+    'tpV15RunAirlockReplicationStep must redact bot tokens in lastErr, set fetch timeout, and avoid bare catch {}'
+  );
+
+  const selfHealStart = core090.indexOf('async function tpV15RunSelfHealReplicationStep(');
+  const selfHealEnd = core090.indexOf('async function tpV2RedeemInviteToken(', selfHealStart);
+  assert.ok(selfHealStart > 0 && selfHealEnd > selfHealStart, 'tpV15RunSelfHealReplicationStep must exist');
+  const selfHealBody = core090.slice(selfHealStart, selfHealEnd);
+  assert.ok(
+    selfHealBody.includes('signal: tpV1TimeoutSignal(12000)') &&
+      selfHealBody.includes('lastErr = tpV1RedactBotToken('),
+    'tpV15RunSelfHealReplicationStep must redact bot tokens in lastErr and set fetch timeout'
+  );
+
+  // 2. Runtime tests against assembled worker module
+  const assembled =
+    assembleWorkerFromModules() +
+    '\nexport { tpV1SignToken, tpV1ComputeUserHash, tpV14HandleRequestSlab, tpV14AfterApkVerifySuccess, tpV15RunSelfHealReplicationStep, runTeleportV1ScheduledTick };\n';
+  const tmpPath = path.join(os.tmpdir(), `tp-item9-audit-${process.pid}-${Date.now()}.mjs`);
+  fs.writeFileSync(tmpPath, assembled, 'utf8');
+
+  let mod: {
+    tpV1SignToken: (env: Record<string, unknown>, prefix: string, payload: Record<string, unknown>) => Promise<string>;
+    tpV1ComputeUserHash: (env: Record<string, unknown>, tgId: string) => Promise<string>;
+    tpV14HandleRequestSlab: (
+      req: Request,
+      url: URL,
+      env: Record<string, unknown>,
+      ctx: { waitUntil(p: Promise<unknown>): void },
+      preParsedBody?: Record<string, unknown> | null
+    ) => Promise<Response>;
+    tpV14AfterApkVerifySuccess: (rawDb: unknown, userHash: string, deviceId: string) => Promise<void>;
+    tpV15RunSelfHealReplicationStep: (
+      rawDb: unknown,
+      env: Record<string, unknown>,
+      options?: Record<string, unknown>
+    ) => Promise<Record<string, unknown>>;
+    runTeleportV1ScheduledTick: (
+      event: Record<string, unknown>,
+      env: Record<string, unknown>,
+      ctx: { waitUntil(p: Promise<unknown>): void }
+    ) => Promise<void>;
+  };
+  try {
+    mod = (await import(pathToFileURL(tmpPath).href)) as typeof mod;
+  } finally {
+    try { fs.unlinkSync(tmpPath); } catch {}
+  }
+
+  const bot0Secret = '111111111:Item9SecretBotZeroTokenABCDEFGHIJ';
+  const bot1Secret = '222222222:Item9SecretBotOneTokenKLMNOPQRSTU';
+  const replSecret = '333333333:Item9SecretReplTokenVWXYZ01234567';
+  const testTgUid = '987654321';
+  const testDeviceId = 'dev_item9_tv_01';
+  const testSlabId = 'a'.repeat(32);
+  const testSlabRoot = 'b'.repeat(64);
+
+  const baseEnv: Record<string, unknown> = {
+    USER_ID_PEPPER: 'item9-pepper-secret-0123456789abcdef',
+    SESSION_HMAC_SECRET: 'item9-session-secret-0123456789abcdef',
+    BOT_TOKEN: bot0Secret,
+    BOT_USERNAME: 'delivery_zero',
+    DELIVERY_BOT_TOKEN_1: bot1Secret,
+    DELIVERY_BOT_USERNAME_1: 'delivery_one',
+  };
+  const userHash = await mod.tpV1ComputeUserHash(baseEnv, testTgUid);
+  const sessionToken = await mod.tpV1SignToken(baseEnv, 'tp1s', {
+    uh: userHash,
+    did: testDeviceId,
+    exp: Date.now() + 60_000,
+  });
+
+  const makeSlabMockDb = (startedBotsMask: number, capturedLastErrs: string[] = []) => {
+    const prepare = (sql: string) => {
+      let boundArgs: unknown[] = [];
+      const stmt = {
+        bind(...args: unknown[]) {
+          boundArgs = args;
+          return stmt;
+        },
+        async first() {
+          if (sql.includes('FROM allowed_users u')) {
+            return {
+              user_hash: userHash,
+              role: 'member',
+              status: 'active',
+              started_bots_mask: startedBotsMask,
+              matched_device_id: testDeviceId,
+              delivery_tg_hash: userHash,
+              device_last_seen_at: Date.now(),
+              device_revoked_at: null,
+              current_key_version: 1,
+              min_write_key_version: 1,
+              db_epoch_id: 'epoch_1',
+              catalog_revision_id: 1,
+            };
+          }
+          if (sql.includes('FROM device_revocations')) return null;
+          if (sql.includes('FROM slabs s JOIN storage_channels')) {
+            return {
+              slab_id: testSlabId,
+              channel_id: '-1001234567890',
+              bot_api_message_id: 42,
+              slab_root_hex: testSlabRoot,
+              key_version: 1,
+            };
+          }
+          if (sql.includes('FROM active_delivery_chunks')) return null;
+          if (sql.includes('FROM replication_jobs')) {
+            return {
+              job_id: 'repl_item9_1',
+              source_channel_id: '-1001234567890',
+              source_msg_id: 42,
+              target_channel_id: '-1001234567891',
+              media_id: 'm_100',
+              fail_count: 0,
+            };
+          }
+          return null;
+        },
+        async all() {
+          if (sql.includes('FROM sqlite_master')) {
+            return {
+              results: [
+                { name: 'active_delivery_chunks', sql: 'CREATE TABLE active_delivery_chunks (slab_id TEXT, PRIMARY KEY(user_hash, device_id, slab_id))' },
+                { name: 'slabs', sql: 'CREATE TABLE slabs (slab_id TEXT PRIMARY KEY)' },
+                { name: 'storage_channels', sql: 'CREATE TABLE storage_channels (channel_id TEXT PRIMARY KEY)' },
+                { name: 'device_revocations', sql: 'CREATE TABLE device_revocations (device_id TEXT PRIMARY KEY)' },
+                { name: 'allowed_users', sql: 'CREATE TABLE allowed_users (user_hash TEXT PRIMARY KEY, started_bots_mask INTEGER)' },
+                { name: 'user_devices', sql: 'CREATE TABLE user_devices (device_id TEXT PRIMARY KEY, delivery_tg_hash TEXT)' },
+                { name: 'system_meta', sql: 'CREATE TABLE system_meta (id INTEGER PRIMARY KEY)' },
+              ],
+            };
+          }
+          if (sql.includes('PRAGMA table_info')) {
+            return { results: [{ name: 'slab_id' }, { name: 'started_bots_mask' }, { name: 'delivery_tg_hash' }] };
+          }
+          return { results: [] };
+        },
+        async run() {
+          if (sql.includes('UPDATE replication_jobs')) {
+            capturedLastErrs.push(String(boundArgs[2] ?? ''));
+          }
+          return { success: true, meta: { changes: 1 } };
+        },
+      };
+      return stmt;
+    };
+    return {
+      prepare,
+      async batch(stmts: Array<{ run?: () => Promise<unknown>; all?: () => Promise<unknown> }>) {
+        const out = [];
+        for (const s of stmts) {
+          if (typeof s.run === 'function') out.push(await s.run());
+          else if (typeof s.all === 'function') out.push(await s.all());
+          else out.push({ results: [] });
+        }
+        return out;
+      },
+    };
+  };
+
+  const origFetch = globalThis.fetch;
+  const origWarn = console.warn;
+  const warnLogs: string[] = [];
+  console.warn = (...args: unknown[]) => {
+    warnLogs.push(args.map((a) => String(a)).join(' '));
+  };
+
+  try {
+    // 2a. Multi-bot failover: Bot 0 throws network error with token in message -> Bot 1 delivers 200 OK
+    warnLogs.length = 0;
+    const calledBots: string[] = [];
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const u = String(input);
+      if (u.includes(bot0Secret)) {
+        calledBots.push('bot0');
+        throw new TypeError(`fetch failed for https://api.telegram.org/bot${bot0Secret}/copyMessage`);
+      }
+      if (u.includes(bot1Secret) && u.includes('/copyMessage')) {
+        calledBots.push('bot1');
+        return new Response(JSON.stringify({ ok: true, result: { message_id: 9002 } }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      return new Response(JSON.stringify({ ok: true, result: {} }), { status: 200 });
+    }) as typeof fetch;
+
+    const env2a = { ...baseEnv, DB: makeSlabMockDb(3) };
+    const req2a = new Request('https://example.test/api/v1/stream/request-slab', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${sessionToken}`,
+        'X-Device-Id': testDeviceId,
+      },
+      body: JSON.stringify({ slab_id: testSlabId, target_chat_id: testTgUid }),
+    });
+    const waitPromises: Promise<unknown>[] = [];
+    const res2a = await mod.tpV14HandleRequestSlab(req2a, new URL(req2a.url), env2a, {
+      waitUntil(p: Promise<unknown>) {
+        waitPromises.push(p);
+      },
+    });
+    await Promise.allSettled(waitPromises);
+    const json2a = (await res2a.json()) as Record<string, unknown>;
+    assert.strictEqual(res2a.status, 200, `Bot failover should succeed with 200 OK, got ${res2a.status}: ${JSON.stringify(json2a)}`);
+    assert.deepStrictEqual(calledBots, ['bot0', 'bot1'], 'executeSlabDelivery must fail over from bot0 to bot1 on fetch throw');
+    assert.strictEqual(json2a.bot_slot, 1, 'Delivered bot_slot must be failover bot 1');
+    assert.strictEqual(json2a.bot_username, 'delivery_one', 'Delivered bot_username must be delivery_one');
+    assert.ok(
+      warnLogs.some((l) => l.includes('[tpV14Delivery] Telegram copyMessage upstream error (failing over):') && l.includes('<REDACTED>')),
+      'Upstream failover warning must be logged with redacted bot token'
+    );
+    assert.ok(
+      !warnLogs.some((l) => l.includes(bot0Secret)),
+      'Failover warning log must NEVER leak bot0 raw token'
+    );
+
+    // 2b. Bot 0 returns 403 (unstarted) + Bot 1 throws network error -> 502 TELEGRAM_UPSTREAM_UNREACHABLE (NOT 403)
+    warnLogs.length = 0;
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const u = String(input);
+      if (u.includes(bot0Secret)) {
+        return new Response(
+          JSON.stringify({ ok: false, error_code: 403, description: 'Forbidden: bot was blocked by the user' }),
+          { status: 403, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      throw new TypeError(`network reset https://api.telegram.org/bot${bot1Secret}/copyMessage`);
+    }) as typeof fetch;
+
+    const env2b = { ...baseEnv, DB: makeSlabMockDb(3) };
+    const req2b = new Request('https://example.test/api/v1/stream/request-slab', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${sessionToken}`,
+        'X-Device-Id': testDeviceId,
+      },
+      body: JSON.stringify({ slab_id: testSlabId, target_chat_id: testTgUid, force_refresh: true }),
+    });
+    const res2b = await mod.tpV14HandleRequestSlab(req2b, new URL(req2b.url), env2b, {
+      waitUntil() {},
+    });
+    const json2b = (await res2b.json()) as Record<string, unknown>;
+    assert.strictEqual(res2b.status, 502, `403 + upstream error must return 502, got ${res2b.status}`);
+    assert.strictEqual(json2b.error, 'TELEGRAM_UPSTREAM_UNREACHABLE', 'Error must be TELEGRAM_UPSTREAM_UNREACHABLE instead of misleading 403');
+    assert.ok(!warnLogs.some((l) => l.includes(bot1Secret)), 'Failover warning must NEVER leak bot1 raw token');
+
+    // 2c. tpV14AfterApkVerifySuccess: transient D1 error logs warning & resolves; daily write limit rethrows
+    warnLogs.length = 0;
+    const transientErrDb = {
+      prepare: () => ({ bind: () => ({}) }),
+      batch: async () => {
+        throw new Error('D1_TRANSIENT_BUSY');
+      },
+    };
+    await mod.tpV14AfterApkVerifySuccess(transientErrDb, userHash, testDeviceId);
+    assert.ok(
+      warnLogs.some((l) => l.includes('[tpV14AfterApkVerifySuccess] Failed to scrub pairing_sessions after APK verify:')),
+      'tpV14AfterApkVerifySuccess must warn on non-daily-limit D1 error'
+    );
+
+    const quotaErrDb = {
+      prepare: () => ({ bind: () => ({}) }),
+      batch: async () => {
+        throw new Error('D1_ERROR: exceeded daily write limit');
+      },
+    };
+    let quotaThrew = false;
+    try {
+      await mod.tpV14AfterApkVerifySuccess(quotaErrDb, userHash, testDeviceId);
+    } catch {
+      quotaThrew = true;
+    }
+    assert.ok(quotaThrew, 'tpV14AfterApkVerifySuccess must rethrow D1 daily write limit errors');
+
+    // 2d. tpV15RunSelfHealReplicationStep: fetch error containing bot token is redacted before D1 last_error
+    const capturedLastErrs: string[] = [];
+    globalThis.fetch = (async () => {
+      throw new TypeError(`connect ECONNRESET https://api.telegram.org/bot${replSecret}/copyMessage`);
+    }) as typeof fetch;
+    const replRes = await mod.tpV15RunSelfHealReplicationStep(
+      makeSlabMockDb(1, capturedLastErrs),
+      { ...baseEnv, BOT_TOKEN: replSecret },
+      { bypassPacing: true }
+    );
+    assert.strictEqual(replRes.processed, false, 'Replication step should mark failure when fetch throws');
+    assert.ok(
+      String(replRes.error || '').includes('<REDACTED>') && !String(replRes.error || '').includes(replSecret),
+      'Replication step return error must redact bot token'
+    );
+    assert.ok(
+      capturedLastErrs.length === 1 &&
+        capturedLastErrs[0].includes('<REDACTED>') &&
+        !capturedLastErrs[0].includes(replSecret),
+      'Replication step D1 last_error must redact bot token before persistence'
+    );
+
+    // 2e. runTeleportV1ScheduledTick: logs warning on cleanup probe error instead of silent catch {}
+    warnLogs.length = 0;
+    const baseScheduledDb = makeSlabMockDb(1);
+    const failingCleanupDb = {
+      prepare: (sql: string) => {
+        if (sql.includes('SELECT (SELECT last_cleanup_at')) {
+          return {
+            bind: () => ({
+              first: async () => {
+                throw new Error('D1_CLEANUP_PROBE_FAIL');
+              },
+            }),
+          };
+        }
+        return baseScheduledDb.prepare(sql);
+      },
+      batch: baseScheduledDb.batch,
+    };
+    await mod.runTeleportV1ScheduledTick(
+      { scheduledTime: Date.UTC(2026, 0, 1, 3, 5, 0), forceCleanup: true },
+      { ...baseEnv, DB: failingCleanupDb },
+      { waitUntil() {} }
+    );
+    assert.ok(
+      warnLogs.some((l) => l.includes('[tpV1Scheduled] Daily cleanup probe failed:')),
+      `runTeleportV1ScheduledTick must log warning when daily cleanup probe fails (got: ${JSON.stringify(warnLogs)})`
+    );
+  } finally {
+    globalThis.fetch = origFetch;
+    console.warn = origWarn;
+  }
+}
+
+async function testItem10PreTryKeyWindowHardening(): Promise<void> {
+  const rootDir = path.resolve(process.cwd());
+  const keyringSrc = fs.readFileSync(path.join(rootDir, 'src', 'crypto', 'teleport-keyring.ts'), 'utf8');
+  const uploaderSrc = fs.readFileSync(
+    path.join(
+      rootDir,
+      'android-app',
+      'app',
+      'src',
+      'main',
+      'java',
+      'com',
+      'teleport',
+      'app',
+      'TdLibSinglePassUploader.kt'
+    ),
+    'utf8'
+  );
+
+  // 1. Static invariants on src/crypto/teleport-keyring.ts
+  assert.ok(
+    keyringSrc.includes('async function withExactSecretBuffer<T>(') &&
+      keyringSrc.includes('withExactSecretBuffer(passBytes, (passBuf) =>') &&
+      keyringSrc.includes('withExactSecretBuffer(plainBytes, (plainBuf) =>'),
+    'teleport-keyring.ts must zero transient ArrayBuffer copies via withExactSecretBuffer in recovery crypto'
+  );
+
+  const setKeyStart = keyringSrc.indexOf('public setMonotonicLiveAppKey(');
+  const setKeyEnd = keyringSrc.indexOf('public verifyAndUpdateMonotonicKeyVersion(', setKeyStart);
+  assert.ok(setKeyStart > 0 && setKeyEnd > setKeyStart, 'setMonotonicLiveAppKey must exist');
+  const setKeyBody = keyringSrc.slice(setKeyStart, setKeyEnd);
+  assert.ok(
+    setKeyBody.includes('const isStringInput = typeof keyBytes === \'string\';') &&
+      setKeyBody.includes('if (isStringInput && !transferred)') &&
+      setKeyBody.includes('bytes?.fill(0);'),
+    'setMonotonicLiveAppKey must zero decoded string key bytes in finally on invalid length or error'
+  );
+
+  const genDevStart = keyringSrc.indexOf('let edPriv: Uint8Array | null = null;');
+  assert.ok(genDevStart > 0, 'teleport-keyring.ts must declare edPriv as null before try');
+  assert.ok(
+    keyringSrc.includes('let primaryUserPayload: Uint8Array | null = null;') &&
+      keyringSrc.includes('primaryUserPayload?.fill(0);') &&
+      keyringSrc.includes('let phoneEphPrivBytes: Uint8Array | null = null;') &&
+      keyringSrc.includes('phoneEphPrivBytes?.fill(0);'),
+    'teleport-keyring.ts must keep primaryUserPayload and phoneEphPrivBytes inside try/finally'
+  );
+
+  const unwrapAppStart = keyringSrc.indexOf('const unwrapAppEntry = async (');
+  const unwrapAppEnd = keyringSrc.indexOf('if (Array.isArray(envelopes))', unwrapAppStart);
+  assert.ok(unwrapAppStart > 0 && unwrapAppEnd > unwrapAppStart, 'unwrapAppEntry must exist');
+  const unwrapAppBody = keyringSrc.slice(unwrapAppStart, unwrapAppEnd);
+  assert.ok(
+    unwrapAppBody.includes('let transferred = false;') &&
+      unwrapAppBody.includes('if (!transferred)') &&
+      unwrapAppBody.includes('unwrapped.plaintext.fill(0);'),
+    'unwrapAppEntry must zero unwrapped.plaintext in finally if setMonotonicLiveAppKey throws'
+  );
+
+  // 2. Runtime verification on TeleportKeyringManager + recovery bundle round-trip
+  const keyringMod = await import(pathToFileURL(path.join(rootDir, 'src', 'crypto', 'teleport-keyring.ts')).href);
+  const km = new keyringMod.TelePortClientKeyring();
+  let invalidLenThrew = false;
+  try {
+    km.setMonotonicLiveAppKey(1, 'AQIDBA'); // 4 bytes != 32
+  } catch (err: unknown) {
+    invalidLenThrew = String((err as Error)?.message || '').includes('Ungültige Live-App-Key-Länge');
+  }
+  assert.ok(invalidLenThrew, 'setMonotonicLiveAppKey must reject invalid-length Base64URL key strings');
+  assert.strictEqual(km.getHighestSeenKeyVersion(), 0, 'Rejected key must not advance highest_seen_key_version');
+
+  const testRecoveryPayload = {
+    schema: 'teleport-v1-recovery' as const,
+    created_at: Date.now(),
+    user_hash: 'u_item10_test',
+    user_private_key_b64u: 'A'.repeat(43),
+    live_app_keys: { '1': 'B'.repeat(43) },
+    highest_seen_key_version: 1,
+    pinned_admin_ed25519_pubkey: 'C'.repeat(43),
+  };
+  const encryptedRecovery = await keyringMod.encryptRecoveryBundleWithPassphrase(
+    testRecoveryPayload,
+    'Item10-Strong-Recovery-Passphrase!'
+  );
+  assert.ok(encryptedRecovery.startsWith('TPR1-'), 'Encrypted recovery bundle must have TPR1- prefix');
+  const decryptedRecovery = await keyringMod.decryptRecoveryBundleWithPassphrase(
+    encryptedRecovery,
+    'Item10-Strong-Recovery-Passphrase!'
+  );
+  assert.strictEqual(decryptedRecovery.user_hash, 'u_item10_test', 'Recovery bundle round-trip must succeed');
+
+  // 3. Static invariants on TdLibSinglePassUploader.kt
+  const pbkdf2Start = uploaderSrc.indexOf('private fun pbkdf2HmacSha256Fallback32(');
+  const pbkdf2End = uploaderSrc.indexOf('private fun derivePassphraseWrapKey(', pbkdf2Start);
+  assert.ok(pbkdf2Start > 0 && pbkdf2End > pbkdf2Start, 'pbkdf2HmacSha256Fallback32 must exist');
+  const pbkdf2Body = uploaderSrc.slice(pbkdf2Start, pbkdf2End);
+  assert.ok(
+    pbkdf2Body.includes('var passwordBytes: ByteArray? = null') &&
+      pbkdf2Body.includes('var saltBlock: ByteArray? = null') &&
+      pbkdf2Body.includes('var out: ByteArray? = null') &&
+      pbkdf2Body.includes('var completed = false') &&
+      pbkdf2Body.includes('if (!completed)') &&
+      pbkdf2Body.includes('out?.let { Arrays.fill(it, 0.toByte()) }'),
+    'pbkdf2HmacSha256Fallback32 must close pre-try windows and zero partial out buffer on exception'
+  );
+
+  const commitStart = uploaderSrc.indexOf('private suspend fun commitEncryptedCatalogAndSourcesToAdminBatch(');
+  const commitEnd = uploaderSrc.indexOf('fun prepareAndSaveInitialCheckpoint(', commitStart);
+  assert.ok(commitStart > 0 && commitEnd > commitStart, 'commitEncryptedCatalogAndSourcesToAdminBatch must exist');
+  const commitBody = uploaderSrc.slice(commitStart, commitEnd);
+  const catalogDbIdx = commitBody.indexOf('val localDb = TelePortApplication.from(appContext).catalogDb');
+  const tryIdx = commitBody.indexOf('try {');
+  const fetchLiveKeyIdx = commitBody.indexOf('activeLiveAppKey = keystoreVault.getLiveAppKey(activeKeyVersion)');
+  assert.ok(
+    catalogDbIdx > 0 && tryIdx > catalogDbIdx && fetchLiveKeyIdx > tryIdx,
+    'commitEncryptedCatalogAndSourcesToAdminBatch must resolve catalogDb before try and fetch activeLiveAppKey inside try'
+  );
+  assert.ok(
+    commitBody.includes('if (prev !== refreshedKey)') &&
+      commitBody.includes('activeLiveAppKey?.let { Arrays.fill(it, 0.toByte()) }'),
+    'commitEncryptedCatalogAndSourcesToAdminBatch must guard key swap and zero activeLiveAppKey in finally'
+  );
+
+  const unlockStart = uploaderSrc.indexOf('val cipherWithTag = envelope.copyOfRange(headerLen, envelope.size)');
+  const unlockEnd = uploaderSrc.indexOf('fun signAdminRequest(', unlockStart);
+  assert.ok(unlockStart > 0 && unlockEnd > unlockStart, 'unlockFromDisk body must exist');
+  const unlockBody = uploaderSrc.slice(unlockStart, unlockEnd);
+  assert.ok(
+    unlockBody.includes('var wrapKey: ByteArray? = null') &&
+      unlockBody.indexOf('derivePassphraseWrapKey(') > unlockBody.indexOf('try {') &&
+      unlockBody.includes('wrapKey?.let { Arrays.fill(it, 0.toByte()) }'),
+    'unlockFromDisk must derive wrapKey inside try and zero it in finally'
+  );
+
+  const genZoneStart = uploaderSrc.indexOf('fun generateFreshZoneStreamEncryption(');
+  const genZoneEnd = uploaderSrc.indexOf('fun isCheckpointCompatibleWithSource(', genZoneStart);
+  assert.ok(genZoneStart > 0 && genZoneEnd > genZoneStart, 'generateFreshZoneStreamEncryption must exist');
+  const genZoneBody = uploaderSrc.slice(genZoneStart, genZoneEnd);
+  assert.ok(
+    genZoneBody.includes('nonce8?.let { Arrays.fill(it, 0.toByte()) }') &&
+      genZoneBody.includes('if (!completed)') &&
+      genZoneBody.includes('streamKey?.let { Arrays.fill(it, 0.toByte()) }'),
+    'generateFreshZoneStreamEncryption must zero temporary nonce8 and zero streamKey on failure'
+  );
+
+  const freshKeyIdx = uploaderSrc.indexOf('val freshKeyIv = TeleportCrypto.generateStreamKeyIv()');
+  assert.ok(freshKeyIdx > 0, 'loadOrInitializeCheckpoint must generate freshKeyIv');
+  const freshKeySnippet = uploaderSrc.slice(freshKeyIdx, freshKeyIdx + 420);
+  assert.ok(
+    freshKeySnippet.includes('try {') &&
+      freshKeySnippet.includes('finally {') &&
+      freshKeySnippet.includes('Arrays.fill(freshKeyIv.streamKey, 0.toByte())'),
+    'loadOrInitializeCheckpoint must zero freshKeyIv inside finally'
+  );
+}
+
 async function main(): Promise<void> {
   await testCrossChunkAes256CtrTs();
   await testServiceWorkerCrossChunkAndSafari206Probe();
@@ -4604,6 +6310,12 @@ async function main(): Promise<void> {
   await testRound25DeepHardening();
   await testRound26DeepHardening();
   await testRound27TmaIosErrorAndSecurityHardening();
+  await testItem4TmaApiErrorPropagationHardening();
+  await testItem6TeleportCryptoZeroingHygiene();
+  await testItem7CryptoV2AndRecoveryZeroingHygiene();
+  testItem8AndroidPreNtpCascadeAndBridgeHardening();
+  await testItem9WorkerBotFailoverAndBestEffortLogging();
+  await testItem10PreTryKeyWindowHardening();
   console.log('ALL TELEPORT HARDENING TS TESTS PASSED');
 }
 

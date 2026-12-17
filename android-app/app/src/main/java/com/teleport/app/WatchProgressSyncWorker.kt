@@ -112,10 +112,12 @@ class WatchProgressSyncWorker(
             return@withContext Result.success()
         }
 
-        val userHash = keystoreVault.getUserHash()?.trim().orEmpty()
-        val userPrivateKey = keystoreVault.getUserPrivateKey()
+        var userPrivateKey: ByteArray? = null
         try {
-            if (userHash.isEmpty() || userPrivateKey == null) {
+            val userHash = keystoreVault.getUserHash()?.trim().orEmpty()
+            val resolvedUserKey = keystoreVault.getUserPrivateKey()
+            userPrivateKey = resolvedUserKey
+            if (userHash.isEmpty() || resolvedUserKey == null) {
                 // Device not paired with a User-Private-Key yet; keep local SQLite progress
                 return@withContext Result.success()
             }
@@ -134,7 +136,7 @@ class WatchProgressSyncWorker(
                 catalogDb = catalogDb,
                 serverOrigin = serverOrigin,
                 userHash = userHash,
-                userPrivateKey = userPrivateKey,
+                userPrivateKey = resolvedUserKey,
                 initialRow = currentRow
             )
             when (outcome) {
@@ -142,6 +144,8 @@ class WatchProgressSyncWorker(
                 SyncOutcome.RETRY -> if (runAttemptCount < 5) Result.retry() else Result.failure()
                 SyncOutcome.PERMANENT_FAILURE -> Result.failure()
             }
+        } catch (_clockErr: TeleportKeystoreVault.Companion.ClockNotSyncedException) {
+            Result.retry()
         } catch (_e: Exception) {
             if (runAttemptCount < 5) Result.retry() else Result.failure()
         } finally {
