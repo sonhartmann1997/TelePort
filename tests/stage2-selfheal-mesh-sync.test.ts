@@ -158,6 +158,7 @@ async function runTests() {
   // Mock Telegram API calls
   const originalFetch = globalThis.fetch;
   let sendDocumentCalled = false;
+  const sendDocumentTargets: string[] = [];
   let copyMessageCalls: Array<Record<string, unknown>> = [];
   let serveTamperedFile = false;
 
@@ -168,6 +169,13 @@ async function runTests() {
       const bodyStr = init?.body && typeof (init.body as FormData).get === 'function'
         ? String((init.body as FormData).get('chat_id') || '')
         : '';
+      sendDocumentTargets.push(bodyStr);
+      if (bodyStr === '@flood_peer_a') {
+        return new Response(
+          JSON.stringify({ ok: false, error_code: 429, description: 'Too Many Requests: retry after 12', parameters: { retry_after: 12 } }),
+          { status: 429, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
       if (bodyStr === '@locked_friend_bot') {
         return new Response(
           JSON.stringify({ ok: false, error_code: 400, description: 'Bad Request: USER_BOT_TO_BOT_DISABLED' }),
@@ -376,6 +384,43 @@ async function runTests() {
     assert.equal(expJson.rows[0].job_id, healJson.job_id);
     assert.equal(expJson.rows[0].status, 'done');
     console.log('[PASS] 4. Vault export-page for replication_jobs verified');
+
+    // 5. Anti-Ban FloodWait guard: 429 on 1st peer aborts immediately before 2nd peer
+    sendDocumentTargets.length = 0;
+    const floodNonce = bytesToBase64Url(webcrypto.getRandomValues(new Uint8Array(12)));
+    const floodSigningInput = `TPMESH1.${meshSeq + 1}.${Math.floor(Date.now() / 1000)}.${floodNonce}.${deltaShaHex}`;
+    const floodSigB64u = bytesToBase64Url(
+      new Uint8Array(await webcrypto.subtle.sign('Ed25519', adminKp.privateKey, new TextEncoder().encode(floodSigningInput)))
+    );
+    const floodBody = JSON.stringify({
+      seq: meshSeq + 1,
+      ts_sec: Math.floor(Date.now() / 1000),
+      nonce: floodNonce,
+      sha256_hex: deltaShaHex,
+      ed25519_sig_b64u: floodSigB64u,
+      delta_b64u: bytesToBase64Url(deltaJsonBytes),
+      peer_bot_usernames: ['flood_peer_a', 'never_called_peer_b'],
+    });
+    const floodH = await signAdminHeaders('POST', '/api/v1/admin/mesh/broadcast', floodBody, adminKp.privateKey);
+    const floodRes = await worker.fetch(
+      new Request('https://teleport.example.test/api/v1/admin/mesh/broadcast', {
+        method: 'POST',
+        headers: floodH,
+        body: floodBody,
+      }),
+      env,
+      ctx
+    );
+    assert.equal(floodRes.status, 200);
+    const floodJson = (await floodRes.json()) as {
+      ok: boolean;
+      flood_wait_triggered: boolean;
+      retry_after_ms: number;
+    };
+    assert.equal(floodJson.flood_wait_triggered, true);
+    assert.ok(floodJson.retry_after_ms >= 14000);
+    assert.deepEqual(sendDocumentTargets, ['@flood_peer_a']);
+    console.log('[PASS] 5. Anti-Ban Telegram 429 FloodWait immediate abort + cooldown verified');
     console.log('\nALL STAGE 2 (4.5) SELF-HEAL & MESH SYNC TESTS PASSED');
   } finally {
     globalThis.fetch = originalFetch;

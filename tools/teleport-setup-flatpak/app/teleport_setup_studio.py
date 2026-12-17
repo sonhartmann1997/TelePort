@@ -14,9 +14,12 @@ Kein Fachjargon, maximaler Auto-Fill, 1-Klick-Abläufe:
 import base64
 import hashlib
 import hmac
+import ipaddress
 import json
 import os
 import re
+import shutil
+import socket
 import subprocess
 import sys
 import threading
@@ -42,6 +45,8 @@ CONFIG_FILE = CONFIG_DIR / "config.json"
 DEFAULT_VAULT_DIR = HOME / ".local" / "share" / "teleport-setup" / "vault"
 DEFAULT_BACKUP_DIR = HOME / ".local" / "share" / "teleport-setup" / "backups"
 DEFAULT_STATE_FILE = HOME / ".local" / "share" / "teleport-setup" / "import-state.json"
+DEFAULT_OFFLINE_VAULT_DIR = HOME / ".local" / "share" / "teleport-setup" / "offline_vault"
+OFFLINE_MIN_FREE_BYTES = 1024 * 1024 * 1024
 STUDIO_LOG_FILE = HOME / ".local" / "share" / "teleport-setup" / "studio.log"
 DEFAULT_CHUNKS_DIR = Path("/tmp/teleport-import/chunks")
 LOCAL_GH_BIN = str(HOME / ".local" / "bin" / "gh")
@@ -436,6 +441,31 @@ def gh_binary() -> str:
     return LOCAL_GH_BIN if os.path.isfile(LOCAL_GH_BIN) else "gh"
 
 
+def find_local_lan_ipv4() -> Optional[str]:
+    """Detects a private RFC1918 LAN IPv4 address without opening any external socket."""
+    try:
+        out = subprocess.check_output(["ip", "-4", "-o", "addr", "show", "scope", "global"], text=True, timeout=2)
+        for line in out.splitlines():
+            m = re.search(r"\binet\s+(\d+\.\d+\.\d+\.\d+)/", line)
+            if not m:
+                continue
+            cand = m.group(1)
+            ip_obj = ipaddress.ip_address(cand)
+            if ip_obj.is_private and not ip_obj.is_loopback and not ip_obj.is_link_local:
+                return cand
+    except Exception:
+        pass
+    try:
+        for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+            cand = info[4][0]
+            ip_obj = ipaddress.ip_address(cand)
+            if ip_obj.is_private and not ip_obj.is_loopback and not ip_obj.is_link_local:
+                return cand
+    except Exception:
+        pass
+    return None
+
+
 STEPS = [
     ("start", "Start &amp; Übersicht", "go-home-symbolic"),
     ("keys", "1. Schlüssel &amp; Backup", "dialog-password-symbolic"),
@@ -444,6 +474,7 @@ STEPS = [
     ("import", "4. Filme hochladen", "document-send-symbolic"),
     ("admin", "5. Admin-Verwaltung", "system-users-symbolic"),
     ("recovery", "6. Notfall &amp; Sicherung", "drive-harddisk-symbolic"),
+    ("offline", "7. Offline-Koffer &amp; LAN", "network-workgroup-symbolic"),
 ]
 
 
@@ -456,6 +487,11 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
         self._has_exact_progress = False
         self._proj_info: Dict[str, str] = {}
         self._sidebar_rows: Dict[str, Adw.ActionRow] = {}
+        self._lan_server_socket: Optional[socket.socket] = None
+        self._lan_stop_event = threading.Event()
+        self._lan_bound_endpoint: str = ""
+        self._lan_allowed_keys: Dict[str, str] = {}
+        self.connect("close-request", self._on_window_close_cleanup)
 
         root_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
         self.set_content(root_box)
@@ -513,6 +549,7 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
         self._build_step_import()
         self._build_step_admin()
         self._build_step_recovery()
+        self._build_step_offline_central()
 
         content_toolbar.set_content(self.stack)
         self.split_view.set_content(Adw.NavigationPage.new(content_toolbar, "Assistent"))
@@ -859,6 +896,8 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
         self.overview_bot_row = self._add_nav_overview_row(grp_check, "3. Telegram-Bot &amp; API-Zugangsdaten", "cloudflare")
         self.overview_db_row = self._add_nav_overview_row(grp_check, "4. Cloud-Datenbank &amp; KV-Speicher", "cloudflare")
         self.overview_delta_row = self._add_nav_overview_row(grp_check, "5. Hochgeladene Filme &amp; Serien", "import")
+        self.overview_antiban_row = self._add_nav_overview_row(grp_check, "6. Telegram Anti-Ban &amp; FloodWait-Schutz", "offline")
+        self.overview_offline_row = self._add_nav_overview_row(grp_check, "7. Offline-Koffer &amp; Heim-WLAN-Beam", "offline")
         body.append(grp_check)
 
         grp_adv = Adw.PreferencesGroup()
@@ -1774,6 +1813,98 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
         body.append(grp_vault_db)
 
     # -------------------------------------------------------------------------
+    # STEP 7: Lokale Zentrale — Anti-Ban, Offline-Koffer & Heim-WLAN-Beam
+    # -------------------------------------------------------------------------
+
+    def _build_step_offline_central(self) -> None:
+        _, body = self._make_step_page("offline", None)
+
+        grp_guard = Adw.PreferencesGroup(
+            title="1. Telegram Anti-Ban &amp; FloodWait-Schutzschild",
+            description="Sichert deine Telegram-Accounts &amp; Bots automatisch gegen Spam-Sperren und Rate-Limits ab — ganz ohne Eingriff.",
+        )
+        for g_title, g_sub in (
+            ("⏳ Automatische 429 FloodWait-Pause (+20% Puffer + 2s)", "Sobald Telegram retry_after meldet, stoppt der Worker sofort alle Transfers &amp; hält die exakte Cooldown-Zeit ein."),
+            ("⏱️ Pacing &amp; Anti-Loop-Breaker", "Cron-Replikator sendet max. 1 Element alle ≥3,5 s (0 Schlaf-Schleifen). Bot-Loop-Breaker &amp; Invite-Rate-Limit verhindern Ping-Pong &amp; Spam."),
+            ("🧢 Harte Kanal- &amp; Bot-Deckel", "Max. 5 Pool-Bots pro Speicher-Kanal &amp; max. 15 Mesh-Ziele pro Hop schützen vor Telegrams BOTS_TOO_MUCH-Sperre."),
+        ):
+            grp_guard.add(Adw.ActionRow(title=g_title, subtitle=g_sub))
+
+        r_ab_live = Adw.ActionRow(
+            title="Live-Schutzstatus &amp; Bot-Cooldowns prüfen",
+            subtitle="Prüft alle Delivery-/Mesh-Bots auf aktive 429-Pausen und testet deinen Server",
+        )
+        self.ab_live_status_row = r_ab_live
+        b_ab = Gtk.Button(label="Live prüfen", valign=Gtk.Align.CENTER)
+        b_ab.add_css_class("suggested-action")
+        b_ab.connect("clicked", self._on_check_antiban_status)
+        r_ab_live.add_suffix(b_ab)
+        grp_guard.add(r_ab_live)
+        body.append(grp_guard)
+
+        grp_vault = Adw.PreferencesGroup(
+            title="2. Verschlüsselter Offline-Koffer (100 % AES-256-CTR)",
+            description="Alle lokal gecachten Filme bleiben verschlüsselte .bin-Dateien in ~/.local/share/teleport-setup/offline_vault/ — mit 1-GB-StatFs-Notbremse.",
+        )
+        self.offline_space_row = Adw.ActionRow(
+            title="Speicherplatz &amp; 1-GB-Notbremse",
+            subtitle="Wird berechnet…",
+        )
+        grp_vault.add(self.offline_space_row)
+
+        self.offline_disk_bar = Gtk.LevelBar(min_value=0.0, max_value=1.0, value=0.0)
+        self.offline_disk_bar.set_margin_start(12)
+        self.offline_disk_bar.set_margin_end(12)
+        self.offline_disk_bar.set_margin_top(6)
+        self.offline_disk_bar.set_margin_bottom(6)
+        grp_vault.add(self.offline_disk_bar)
+
+        r_ov_act = Adw.ActionRow(title="Koffer-Aktionen", subtitle="Prüft SHA-256-Prüfsummen aller lokalen Chunks oder öffnet den Tresor-Ordner")
+        ov_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6, valign=Gtk.Align.CENTER)
+        b_ov_ref = Gtk.Button(label="Aktualisieren")
+        b_ov_ref.connect("clicked", self._on_refresh_offline_vault)
+        b_ov_sha = Gtk.Button(label="SHA-256 prüfen")
+        b_ov_sha.add_css_class("suggested-action")
+        b_ov_sha.connect("clicked", self._on_verify_offline_vault_sha256)
+        b_ov_open = Gtk.Button(label="Ordner öffnen")
+        b_ov_open.connect("clicked", self._on_open_offline_vault_dir)
+        ov_box.append(b_ov_ref)
+        ov_box.append(b_ov_sha)
+        ov_box.append(b_ov_open)
+        r_ov_act.add_suffix(ov_box)
+        grp_vault.add(r_ov_act)
+
+        self._offline_vault_rows: List[Gtk.Widget] = []
+        self.offline_vault_list_exp = Adw.ExpanderRow(
+            title="Verschlüsselte Titel im Offline-Koffer",
+            subtitle="Klicke auf „Aktualisieren“, um gespeicherte Filme &amp; Chunks anzuzeigen",
+        )
+        grp_vault.add(self.offline_vault_list_exp)
+        body.append(grp_vault)
+
+        grp_lan = Adw.PreferencesGroup(
+            title="3. Heim-WLAN-Beam (PC → Fire TV / Android, 0 Telegram-Traffic!)",
+            description="Bindet einen verschlüsselten Raw-TCP-Socket (TPLAN1) strikt nur auf dein privates Heim-WLAN. Erlaubt ausschließlich deine gepairten Geräte (Ed25519 +/-30s).",
+        )
+        self.lan_beam_status_row = Adw.ActionRow(
+            title="Heim-WLAN-Beam Status",
+            subtitle="⚪ Gestoppt — drücke „Beam starten“, um lokale verschlüsselte Chunks im WLAN bereitzustellen",
+        )
+        lan_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6, valign=Gtk.Align.CENTER)
+        self.lan_copy_btn = Gtk.Button(icon_name="edit-copy-symbolic")
+        self.lan_copy_btn.add_css_class("flat")
+        self.lan_copy_btn.set_sensitive(False)
+        self.lan_copy_btn.connect("clicked", self._on_copy_lan_beam_addr)
+        self.lan_toggle_btn = Gtk.Button(label="Beam starten")
+        self.lan_toggle_btn.add_css_class("suggested-action")
+        self.lan_toggle_btn.connect("clicked", self._on_toggle_lan_beam)
+        lan_box.append(self.lan_copy_btn)
+        lan_box.append(self.lan_toggle_btn)
+        self.lan_beam_status_row.add_suffix(lan_box)
+        grp_lan.add(self.lan_beam_status_row)
+        body.append(grp_lan)
+
+    # -------------------------------------------------------------------------
     # Auto-Fill & Plain-Language Status Refresh
     # -------------------------------------------------------------------------
 
@@ -1861,6 +1992,7 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
         self._sidebar_rows["cloudflare"].set_subtitle("✅ Verbunden" if proj["db_name"] else "⚪ Einrichten")
         self._sidebar_rows["github"].set_subtitle("✅ Verknüpft" if self.github_repo_row.get_text().strip() else "Optional")
         self._sidebar_rows["import"].set_subtitle("✅ Synchron" if has_delta else "⚪ Bereit")
+        self._refresh_offline_vault_summary_only()
 
     def _on_import_input_changed(self, val: str) -> None:
         self.cfg["import_input_file"] = val
@@ -3780,6 +3912,356 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
             return True, "Einladungslink widerrufen!"
 
         self._run_background("Einladungslink widerrufen", task)
+
+    def _on_window_close_cleanup(self, _win: Adw.ApplicationWindow) -> bool:
+        self._stop_lan_beam_internal()
+        return False
+
+    def _refresh_offline_vault_summary_only(self) -> None:
+        DEFAULT_OFFLINE_VAULT_DIR.mkdir(parents=True, exist_ok=True)
+        try:
+            os.chmod(DEFAULT_OFFLINE_VAULT_DIR, 0o700)
+        except Exception:
+            pass
+        usage = shutil.disk_usage(str(DEFAULT_OFFLINE_VAULT_DIR))
+        free_gb = usage.free / (1024.0 ** 3)
+        used_ratio = min(1.0, max(0.0, usage.used / float(usage.total or 1)))
+        self.offline_disk_bar.set_value(used_ratio)
+
+        src_dirs = [p for p in DEFAULT_OFFLINE_VAULT_DIR.iterdir() if p.is_dir() and re.match(r"^[a-zA-Z0-9_-]{1,64}$", p.name)]
+        total_bytes = 0
+        for sd in src_dirs:
+            for f in sd.glob("chunk_*.bin"):
+                total_bytes += f.stat().st_size
+        used_mb = total_bytes / (1024.0 * 1024.0)
+        brake_ok = usage.free >= OFFLINE_MIN_FREE_BYTES
+        brake_txt = "✅ 1-GB-Notbremse OK" if brake_ok else "🛑 Weniger als 1 GB frei (Downloads gesperrt!)"
+        self.offline_space_row.set_subtitle(
+            GLib.markup_escape_text(f"{len(src_dirs)} Titel ({used_mb:.1f} MB verschlüsselt) · {free_gb:.1f} GB frei · {brake_txt}")
+        )
+        self.overview_antiban_row.set_subtitle("✅ Aktiv — 429-Auto-Pause (+20%), ≥3,5s Takt, Loop-Breaker & Invite-RL")
+        lan_txt = f" · 📡 LAN {self._lan_bound_endpoint}" if self._lan_bound_endpoint else ""
+        self.overview_offline_row.set_subtitle(
+            GLib.markup_escape_text(f"🧳 {len(src_dirs)} Titel ({used_mb:.1f} MB) · {free_gb:.1f} GB frei{lan_txt}")
+        )
+        self._sidebar_rows["offline"].set_subtitle("📡 LAN aktiv" if self._lan_bound_endpoint else f"🧳 {len(src_dirs)} Titel")
+
+    def _on_check_antiban_status(self, _btn: Gtk.Button) -> None:
+        repo_dir = self.repo_dir_row.get_text().strip()
+        vault_dir = self.vault_dir_row.get_text().strip()
+        worker_url = self.worker_url_row.get_text().strip()
+        if not worker_url.startswith("https://"):
+            self.show_toast("Bitte erst eine gültige Server-Adresse eintragen.")
+            return
+
+        def task() -> Tuple[bool, str]:
+            rc, out = self._exec_sync_host(
+                ["npx", "tsx", "scripts/admin-ops.ts", "list-delivery-bots", "--worker-url", worker_url, "--vault-dir", vault_dir],
+                repo_dir,
+            )
+            if rc != 0:
+                return False, "Bot-Status konnte nicht abgerufen werden."
+            bots = json.loads(out[out.find("{") :]).get("bots") or []
+            now_ms = int(time.time() * 1000)
+            paused = [b for b in bots if int(b.get("flood_until") or 0) > now_ms]
+            msg = (
+                f"⚠️ {len(paused)} von {len(bots)} Bots aktuell in automatischer 429-Schutzpause"
+                if paused
+                else f"✅ Alle {len(bots)} Pool-Bots frei (0 aktive 429-Pausen, Anti-Ban aktiv)"
+            )
+            GLib.idle_add(self.ab_live_status_row.set_subtitle, GLib.markup_escape_text(msg))
+            return True, msg
+
+        self._run_background("Anti-Ban & FloodWait-Check", task)
+
+    def _render_offline_vault_list(self) -> bool:
+        self._refresh_offline_vault_summary_only()
+        for old in self._offline_vault_rows:
+            self.offline_vault_list_exp.remove(old)
+        self._offline_vault_rows.clear()
+        src_dirs = sorted(
+            [p for p in DEFAULT_OFFLINE_VAULT_DIR.iterdir() if p.is_dir() and re.match(r"^[a-zA-Z0-9_-]{1,64}$", p.name)],
+            key=lambda p: p.name,
+        )
+        self.offline_vault_list_exp.set_subtitle(
+            GLib.markup_escape_text(f"{len(src_dirs)} verschlüsselte(r) Titel im lokalen Koffer")
+        )
+        if not src_dirs:
+            r_empty = Adw.ActionRow(
+                title="Noch keine Offline-Titel auf diesem PC",
+                subtitle="Lege verschlüsselte .bin-Chunks unter ~/.local/share/teleport-setup/offline_vault/<sourceId>/ ab.",
+            )
+            self.offline_vault_list_exp.add_row(r_empty)
+            self._offline_vault_rows.append(r_empty)
+        else:
+            for sd in src_dirs:
+                chunks = sorted(sd.glob("chunk_*.bin"))
+                sz_mb = sum(c.stat().st_size for c in chunks) / (1024.0 * 1024.0)
+                has_manifest = (sd / "manifest.json").is_file()
+                row = Adw.ActionRow(
+                    title=GLib.markup_escape_text(f"🔒 {sd.name}"),
+                    subtitle=GLib.markup_escape_text(
+                        f"{len(chunks)} verschlüsselte(r) Chunk(s) · {sz_mb:.1f} MB · Manifest: {'✅' if has_manifest else 'fehlt'}"
+                    ),
+                )
+                b_del = Gtk.Button(icon_name="user-trash-symbolic", valign=Gtk.Align.CENTER)
+                b_del.add_css_class("flat")
+                b_del.connect("clicked", lambda _b, sid=sd.name: self._on_delete_offline_source(sid))
+                row.add_suffix(b_del)
+                self.offline_vault_list_exp.add_row(row)
+                self._offline_vault_rows.append(row)
+        self.offline_vault_list_exp.set_expanded(True)
+        return False
+
+    def _on_refresh_offline_vault(self, _btn: Optional[Gtk.Button] = None) -> None:
+        self._render_offline_vault_list()
+        self.show_toast("Offline-Koffer aktualisiert.")
+
+    def _on_open_offline_vault_dir(self, _btn: Gtk.Button) -> None:
+        DEFAULT_OFFLINE_VAULT_DIR.mkdir(parents=True, exist_ok=True)
+        try:
+            subprocess.Popen(["xdg-open", str(DEFAULT_OFFLINE_VAULT_DIR)])
+        except Exception as exc:
+            self.show_toast(f"Ordner konnte nicht geöffnet werden: {exc}")
+
+    def _on_delete_offline_source(self, source_id: str) -> None:
+        if not re.match(r"^[a-zA-Z0-9_-]{1,64}$", source_id):
+            return
+        target = DEFAULT_OFFLINE_VAULT_DIR / source_id
+
+        def _do_del() -> None:
+            try:
+                if target.exists():
+                    shutil.rmtree(target)
+                self._render_offline_vault_list()
+                self.show_toast(f"Offline-Titel „{source_id}“ gelöscht.")
+            except Exception as exc:
+                self.show_toast(f"Löschen fehlgeschlagen: {exc}")
+
+        self._confirm_action(
+            f"Offline-Titel „{source_id}“ wirklich löschen?",
+            "Alle lokal zwischengespeicherten verschlüsselten Chunks dieses Titels werden entfernt.",
+            "Ja, löschen",
+            _do_del,
+        )
+
+    def _on_verify_offline_vault_sha256(self, _btn: Gtk.Button) -> None:
+        def task() -> Tuple[bool, str]:
+            DEFAULT_OFFLINE_VAULT_DIR.mkdir(parents=True, exist_ok=True)
+            checked = 0
+            failed = 0
+            no_manifest = 0
+            for sd in DEFAULT_OFFLINE_VAULT_DIR.iterdir():
+                if not sd.is_dir() or not re.match(r"^[a-zA-Z0-9_-]{1,64}$", sd.name):
+                    continue
+                mf_file = sd / "manifest.json"
+                if not mf_file.is_file():
+                    no_manifest += 1
+                    continue
+                try:
+                    mf = json.loads(mf_file.read_text(encoding="utf-8"))
+                    chunks = mf.get("chunks") if isinstance(mf, dict) else []
+                    for ch in chunks or []:
+                        idx = int(ch.get("index", -1))
+                        exp_sha = str(ch.get("sha256") or "").strip().lower()
+                        cfile = sd / f"chunk_{idx}.bin"
+                        if idx < 0 or not exp_sha or not cfile.is_file():
+                            continue
+                        h = hashlib.sha256()
+                        with open(cfile, "rb") as fh:
+                            while True:
+                                buf = fh.read(65536)
+                                if not buf:
+                                    break
+                                h.update(buf)
+                        checked += 1
+                        if not hmac.compare_digest(h.hexdigest().lower(), exp_sha):
+                            failed += 1
+                            cfile.unlink(missing_ok=True)
+                            self.append_log(f"⚠️ Korrupter Offline-Chunk entfernt: {sd.name}/chunk_{idx}.bin")
+                except Exception as exc:
+                    self.append_log(f"Manifest-Fehler ({sd.name}): {exc}")
+                    failed += 1
+            GLib.idle_add(self._render_offline_vault_list)
+            if failed > 0:
+                return False, f"{failed} beschädigte(r) Chunk(s) erkannt & gelöscht ({checked} geprüft)."
+            return True, f"SHA-256 OK: {checked} Chunk(s) intakt (Titel ohne Manifest: {no_manifest})."
+
+        self._run_background("Offline-Koffer SHA-256 prüfen", task)
+
+    def _stop_lan_beam_internal(self) -> None:
+        self._lan_stop_event.set()
+        sock = self._lan_server_socket
+        self._lan_server_socket = None
+        self._lan_bound_endpoint = ""
+        if sock is not None:
+            try:
+                sock.close()
+            except Exception:
+                pass
+
+    def _on_copy_lan_beam_addr(self, _btn: Gtk.Button) -> None:
+        if self._lan_bound_endpoint:
+            self._copy_text_to_clipboard(self._lan_bound_endpoint, "Heim-WLAN-Beam-Adresse kopiert!")
+
+    def _on_toggle_lan_beam(self, _btn: Gtk.Button) -> None:
+        if self._lan_server_socket is not None:
+            self._stop_lan_beam_internal()
+            self.lan_toggle_btn.set_label("Beam starten")
+            self.lan_copy_btn.set_sensitive(False)
+            self.lan_beam_status_row.set_subtitle("⚪ Gestoppt")
+            self._refresh_offline_vault_summary_only()
+            self.show_toast("Heim-WLAN-Beam gestoppt.")
+            return
+
+        repo_dir = self.repo_dir_row.get_text().strip()
+        vault_dir = self.vault_dir_row.get_text().strip()
+        worker_url = self.worker_url_row.get_text().strip()
+
+        def task() -> Tuple[bool, str]:
+            lan_ip = find_local_lan_ipv4()
+            if not lan_ip:
+                return False, "Keine private RFC1918 Heim-WLAN-IP (192.168.*/10.*) gefunden."
+            if not worker_url.startswith("https://"):
+                return False, "Bitte erst Server-Adresse (https://…) konfigurieren."
+            rc, out = self._exec_sync_host(
+                ["npx", "tsx", "scripts/admin-ops.ts", "list-devices", "--worker-url", worker_url, "--vault-dir", vault_dir],
+                repo_dir,
+            )
+            if rc != 0:
+                return False, "Konnte erlaubte Geräte-Schlüssel nicht laden."
+            devs = json.loads(out[out.find("{") :]).get("devices") or []
+            allowed_keys = {
+                str(d.get("device_id") or "").strip(): str(d.get("device_pubkey_b64u") or "").strip()
+                for d in devs
+                if d.get("device_id") and d.get("device_pubkey_b64u")
+            }
+            if not allowed_keys:
+                return False, "Noch keine gepairten Geräte mit Ed25519-Key — erst Gerät koppeln!"
+
+            self._lan_allowed_keys = allowed_keys
+            self._lan_stop_event.clear()
+            srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            srv.settimeout(1.0)
+            srv.bind((lan_ip, 0))
+            srv.listen(16)
+            self._lan_server_socket = srv
+            port = srv.getsockname()[1]
+            self._lan_bound_endpoint = f"{lan_ip}:{port}"
+            seen_nonces: Dict[str, int] = {}
+            nonce_lock = threading.Lock()
+
+            def _serve_loop() -> None:
+                while not self._lan_stop_event.is_set():
+                    try:
+                        conn, _addr = srv.accept()
+                    except socket.timeout:
+                        continue
+                    except Exception:
+                        break
+                    threading.Thread(
+                        target=self._handle_lan_beam_client,
+                        args=(conn, repo_dir, allowed_keys, seen_nonces, nonce_lock),
+                        daemon=True,
+                    ).start()
+
+            threading.Thread(target=_serve_loop, daemon=True).start()
+
+            def _ui_up() -> bool:
+                self.lan_toggle_btn.set_label("Stoppen")
+                self.lan_copy_btn.set_sensitive(True)
+                self.lan_beam_status_row.set_subtitle(
+                    GLib.markup_escape_text(f"🟢 Aktiv auf {self._lan_bound_endpoint} ({len(allowed_keys)} Gerät(e) autorisiert, TPLAN1)")
+                )
+                self._refresh_offline_vault_summary_only()
+                return False
+
+            GLib.idle_add(_ui_up)
+            return True, f"Heim-WLAN-Beam aktiv auf {self._lan_bound_endpoint}!"
+
+        self._run_background("Heim-WLAN-Beam starten", task)
+
+    def _handle_lan_beam_client(
+        self,
+        conn: socket.socket,
+        repo_dir: str,
+        allowed_keys: Dict[str, str],
+        seen_nonces: Dict[str, int],
+        nonce_lock: threading.Lock,
+    ) -> None:
+        try:
+            conn.settimeout(5.0)
+            line_bytes = b""
+            while len(line_bytes) < 512:
+                ch = conn.recv(1)
+                if not ch or ch == b"\n":
+                    break
+                line_bytes += ch
+            parts = line_bytes.decode("utf-8", "strict").strip().split(":")
+            if len(parts) != 9 or parts[0] != "TPLAN1":
+                return
+            src_id, idx_s, off_s, len_s, dev_id, ts_s, nonce, sig_b64u = parts[1:]
+            if not re.match(r"^[a-zA-Z0-9_-]{1,64}$", src_id) or not re.match(r"^[a-zA-Z0-9_-]{1,64}$", dev_id):
+                return
+            if not re.match(r"^[a-zA-Z0-9_-]{8,64}$", nonce) or not re.match(r"^[A-Za-z0-9_-]{86}$", sig_b64u):
+                return
+            pub_b64u = allowed_keys.get(dev_id)
+            if not pub_b64u:
+                return
+            cidx, offset, req_len, ts_sec = int(idx_s), int(off_s), int(len_s), int(ts_s)
+            now_sec = int(time.time())
+            if cidx < 0 or offset < 0 or not (1 <= req_len <= 8 * 1024 * 1024) or abs(now_sec - ts_sec) > 30:
+                return
+
+            signing_input = f"TPLAN1:{src_id}:{cidx}:{offset}:{req_len}:{dev_id}:{ts_sec}:{nonce}"
+            # Verify raw 32-byte Ed25519 signature cleanly via Node's native WebCrypto/node:crypto
+            verify_js = (
+                "const c=require('node:crypto');"
+                "const p=Buffer.from(process.argv[1],'base64url');"
+                "const spki=Buffer.concat([Buffer.from('302a300506032b6570032100','hex'),p]);"
+                "const k=c.createPublicKey({key:spki,format:'der',type:'spki'});"
+                "const ok=c.verify(null,Buffer.from(process.argv[2],'utf8'),k,Buffer.from(process.argv[3],'base64url'));"
+                "process.exit(ok?0:1);"
+            )
+            cmd = build_host_command(["node", "-e", verify_js, pub_b64u, signing_input, sig_b64u], repo_dir)
+            vr = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=3)
+            if vr.returncode != 0:
+                return
+
+            with nonce_lock:
+                cutoff = now_sec - 60
+                for k in [k for k, v in seen_nonces.items() if v < cutoff]:
+                    del seen_nonces[k]
+                nk = f"{dev_id}:{nonce}"
+                if nk in seen_nonces:
+                    return
+                seen_nonces[nk] = ts_sec
+
+            chunk_file = DEFAULT_OFFLINE_VAULT_DIR / src_id / f"chunk_{cidx}.bin"
+            if not chunk_file.is_file():
+                return
+            fsize = chunk_file.stat().st_size
+            if offset >= fsize:
+                return
+            to_send = min(req_len, fsize - offset)
+            conn.sendall(f"OK {to_send}\n".encode("utf-8"))
+            with open(chunk_file, "rb") as fh:
+                fh.seek(offset)
+                rem = to_send
+                while rem > 0:
+                    buf = fh.read(min(65536, rem))
+                    if not buf:
+                        break
+                    conn.sendall(buf)
+                    rem -= len(buf)
+        except Exception:
+            pass
+        finally:
+            try:
+                conn.close()
+            except Exception:
+                pass
 
 
 class TelePortSetupApplication(Adw.Application):

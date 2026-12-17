@@ -161,6 +161,34 @@ class AesCtrMultiChunkDataSource(
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
         private val TG_URI_REGEX = Regex("^tg://(-?\\d+)/(\\d+)$")
 
+        fun findVerifiedOfflineChunkFile(
+            noBackupFilesDir: File?,
+            sourceId: String,
+            spec: StreamChunkSpec
+        ): File? {
+            if (noBackupFilesDir == null) return null
+            val candidate = try {
+                OfflineVaultManager.resolveEncryptedChunkFile(
+                    noBackupFilesDir = noBackupFilesDir,
+                    sourceId = sourceId,
+                    chunkIndex = spec.index
+                )
+            } catch (_e: Exception) {
+                return null
+            }
+            if (!candidate.isFile || candidate.length() != spec.size) return null
+            val expectedSha = spec.sha256
+            if (!expectedSha.isNullOrBlank()) {
+                val ok = OfflineVaultManager.verifyEncryptedChunkSha256(
+                    file = candidate,
+                    expectedSha256Hex = expectedSha,
+                    deleteOnMismatch = true
+                )
+                if (!ok) return null
+            }
+            return candidate
+        }
+
         fun buildRequestChunkPayloadJson(
             sourceId: String,
             chunkIndex: Int,

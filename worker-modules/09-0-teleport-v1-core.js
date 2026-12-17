@@ -1128,6 +1128,10 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
       if (!upd.message?.from?.is_bot && upd.message?.from?.id && typeof upd.message?.text === "string") {
         const startMatch = upd.message.text.trim().match(/^\/start(?:@\w+)?\s+(inv_[A-Za-z0-9_-]{32})\b/);
         if (startMatch) {
+          const invRl = tpV1CheckIpRateLimit(request, "webhook_invite", 15, 60000);
+          if (!invRl.ok) {
+            return new Response("OK", { status: 200 });
+          }
           const hookDb = await tpV1GetReadyDb(env);
           const tgUid = String(upd.message.from.id);
           const redeemRes = hookDb
@@ -3456,8 +3460,15 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
       const useDocument = deltaBytes.byteLength >= 3000;
       const results = [];
       const hints = [];
+      let floodWaitTriggered = false;
+      let floodRetryAfterMs = 0;
 
       for (const tgt of cappedTargets) {
+        if (Date.now() < tpV15ReplicationFloodUntilMs) {
+          floodWaitTriggered = true;
+          floodRetryAfterMs = Math.max(floodRetryAfterMs, tpV15ReplicationFloodUntilMs - Date.now());
+          break;
+        }
         try {
           let resp;
           if (useDocument) {
@@ -3481,6 +3492,13 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
             });
           }
           const data = await resp.json().catch(() => null);
+          const floodRes = await tpV15HandleTelegramFloodWait(resp, data, rawDb, tgt.chat_id);
+          if (floodRes.isFlood) {
+            floodWaitTriggered = true;
+            floodRetryAfterMs = floodRes.retryAfterMs;
+            results.push({ target: tgt.chat_id, ok: false, error: "FLOOD_WAIT", retry_after_ms: floodRes.retryAfterMs });
+            break;
+          }
           const desc = String(data?.description || "");
           if (resp.ok && data?.ok) {
             results.push({ target: tgt.chat_id, ok: true, method: useDocument ? "sendDocument" : "sendMessage", message_id: data?.result?.message_id || null });
@@ -3501,6 +3519,8 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
         transport: useDocument ? "sendDocument" : "sendMessage",
         sent_count: results.filter((r) => r.ok).length,
         total_targets: cappedTargets.length,
+        flood_wait_triggered: floodWaitTriggered,
+        ...(floodWaitTriggered ? { retry_after_ms: floodRetryAfterMs } : {}),
         hints,
         results,
       });
@@ -5369,6 +5389,28 @@ const TP_V15_MAX_BOTS_PER_STORAGE_CHANNEL = 5;
 const TP_V15_REPLICATION_MIN_PACE_MS = 3500;
 let tpV1LastCleanupAtMs = 0;
 let tpV15LastReplicationAtMs = 0;
+let tpV15ReplicationFloodUntilMs = 0;
+
+async function tpV15HandleTelegramFloodWait(resp, data, rawDb = null, botTarget = "") {
+  const is429 = resp?.status === 429 || Number(data?.error_code || 0) === 429;
+  if (!is429) return { isFlood: false, retryAfterMs: 0 };
+  const retrySec = Math.max(2, Number(data?.parameters?.retry_after || 5) || 5);
+  const cooldownMs = Math.ceil(retrySec * 1200) + 2000;
+  const untilMs = Date.now() + cooldownMs;
+  if (untilMs > tpV15ReplicationFloodUntilMs) {
+    tpV15ReplicationFloodUntilMs = untilMs;
+  }
+  const cleanUser = tpV1NormalizeBotUsername(botTarget);
+  if (rawDb && cleanUser) {
+    try {
+      await rawDb
+        .prepare("UPDATE delivery_bots SET flood_until = ?1, updated_at = ?2 WHERE lower(bot_username) = ?3")
+        .bind(untilMs, Date.now(), cleanUser)
+        .run();
+    } catch {}
+  }
+  return { isFlood: true, retryAfterMs: cooldownMs };
+}
 
 /**
  * V1.5 Zero-Knowledge X25519 Sealed-Box (CONTRACT §7.4):
@@ -5498,6 +5540,13 @@ async function tpV15MaybeCaptureAirlockPost(channelPost, env) {
  */
 async function tpV15RunAirlockReplicationStep(rawDb, env, options = {}) {
   const now = Date.now();
+  if (now < tpV15ReplicationFloodUntilMs) {
+    return {
+      processed: false,
+      reason: "TELEGRAM_FLOOD_WAIT_ACTIVE",
+      retry_after_ms: tpV15ReplicationFloodUntilMs - now,
+    };
+  }
   if (!options?.bypassPacing && tpV15LastReplicationAtMs > 0 && now - tpV15LastReplicationAtMs < TP_V15_REPLICATION_MIN_PACE_MS) {
     return { processed: false, reason: "PACING_COOLDOWN" };
   }
@@ -5536,6 +5585,7 @@ async function tpV15RunAirlockReplicationStep(rawDb, env, options = {}) {
   tpV15LastReplicationAtMs = now;
   const replicas = [];
   let lastErr = "";
+  let hitFloodWait = false;
   for (const destCh of targetChannels) {
     try {
       const resp = await fetch(`https://api.telegram.org/bot${botToken}/copyMessage`, {
@@ -5549,6 +5599,12 @@ async function tpV15RunAirlockReplicationStep(rawDb, env, options = {}) {
         }),
       });
       const data = await resp.json().catch(() => null);
+      const floodRes = await tpV15HandleTelegramFloodWait(resp, data);
+      if (floodRes.isFlood) {
+        hitFloodWait = true;
+        lastErr = `FLOOD_WAIT (${Math.ceil(floodRes.retryAfterMs / 1000)}s)`;
+        break;
+      }
       if (resp.ok && data?.ok && data?.result?.message_id) {
         replicas.push({
           channel_id: destCh,
@@ -5561,6 +5617,15 @@ async function tpV15RunAirlockReplicationStep(rawDb, env, options = {}) {
     } catch (e) {
       lastErr = String(e?.message || e || "COPY_FAILED").slice(0, 160);
     }
+  }
+
+  if (hitFloodWait && replicas.length === 0) {
+    return {
+      processed: false,
+      item_id: item.id,
+      reason: "TELEGRAM_FLOOD_WAIT_ACTIVE",
+      retry_after_ms: Math.max(0, tpV15ReplicationFloodUntilMs - Date.now()),
+    };
   }
 
   if (replicas.length > 0) {
@@ -5843,6 +5908,13 @@ async function tpV15IngestTpMeshDocument(env, rawDb, docObj, meshMeta) {
 
 async function tpV15RunSelfHealReplicationStep(rawDb, env, options = {}) {
   const now = Date.now();
+  if (now < tpV15ReplicationFloodUntilMs) {
+    return {
+      processed: false,
+      reason: "TELEGRAM_FLOOD_WAIT_ACTIVE",
+      retry_after_ms: tpV15ReplicationFloodUntilMs - now,
+    };
+  }
   if (!options?.bypassPacing && tpV15LastReplicationAtMs > 0 && now - tpV15LastReplicationAtMs < TP_V15_REPLICATION_MIN_PACE_MS) {
     return { processed: false, reason: "PACING_COOLDOWN" };
   }
@@ -5865,6 +5937,7 @@ async function tpV15RunSelfHealReplicationStep(rawDb, env, options = {}) {
   tpV15LastReplicationAtMs = now;
   let lastErr = "";
   let newMsgId = 0;
+  let hitFloodWait = false;
   try {
     const resp = await fetch(`https://api.telegram.org/bot${botToken}/copyMessage`, {
       method: "POST",
@@ -5877,13 +5950,26 @@ async function tpV15RunSelfHealReplicationStep(rawDb, env, options = {}) {
       }),
     });
     const data = await resp.json().catch(() => null);
-    if (resp.ok && data?.ok && data?.result?.message_id) {
+    const floodRes = await tpV15HandleTelegramFloodWait(resp, data);
+    if (floodRes.isFlood) {
+      hitFloodWait = true;
+      lastErr = `FLOOD_WAIT (${Math.ceil(floodRes.retryAfterMs / 1000)}s)`;
+    } else if (resp.ok && data?.ok && data?.result?.message_id) {
       newMsgId = Number(data.result.message_id);
     } else {
       lastErr = String(data?.description || `HTTP_${resp.status}`).slice(0, 160);
     }
   } catch (e) {
     lastErr = String(e?.message || "COPY_FAILED").slice(0, 160);
+  }
+
+  if (hitFloodWait) {
+    return {
+      processed: false,
+      job_id: job.job_id,
+      reason: "TELEGRAM_FLOOD_WAIT_ACTIVE",
+      retry_after_ms: Math.max(0, tpV15ReplicationFloodUntilMs - Date.now()),
+    };
   }
 
   if (newMsgId > 0) {
