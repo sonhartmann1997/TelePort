@@ -81,9 +81,6 @@ class TelePortApplication : Application() {
             val activeServer = ServerConfigStore.getActiveUrl(applicationContext)
             val hasOnlineServer = !activeServer.isNullOrBlank() &&
                 !ServerConfigStore.isOfflineOrigin(activeServer)
-            val hasPairedUser = !keystoreVault.getUserHash().isNullOrBlank()
-            val hasEffectiveTdLibCreds = keystoreVault.resolveEffectiveTdLibCredentials() != null
-            val shouldStartTdLib = (!activeServer.isNullOrBlank() && hasPairedUser) || hasEffectiveTdLibCreds
 
             if (hasOnlineServer) {
                 try {
@@ -92,6 +89,18 @@ class TelePortApplication : Application() {
                     // Best-effort clock sync; offline cold-start fallback handles unreachable servers cleanly.
                 }
             }
+
+            val shouldStartTdLib = try {
+                val hasPairedUser = !keystoreVault.getUserHash().isNullOrBlank()
+                val hasEffectiveTdLibCreds = keystoreVault.resolveEffectiveTdLibCredentials() != null
+                (!activeServer.isNullOrBlank() && hasPairedUser) || hasEffectiveTdLibCreds
+            } catch (_clockErr: TeleportKeystoreVault.Companion.ClockNotSyncedException) {
+                // Pre-NTP RTC reset (e.g. Fire TV power loss): defer Keystore/TDLib startup until clock syncs.
+                false
+            } catch (_e: Exception) {
+                false
+            }
+
             if (shouldStartTdLib) {
                 tdLibManager.ensureStartedAsync(serverUrl = activeServer)
             }

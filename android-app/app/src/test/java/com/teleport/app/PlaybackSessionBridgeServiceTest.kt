@@ -14,6 +14,8 @@ import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executor
+import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -350,6 +352,68 @@ class PlaybackSessionBridgeServiceTest {
         } finally {
             fx.setNextPipeStreams(null, null)
             IsolatedAndroidTestRuntime.invokeUnwrapping(data, recycle)
+            IsolatedAndroidTestRuntime.invokeUnwrapping(reply, recycle)
+        }
+    }
+
+    @Test
+    fun testWritePayloadOverPipeRejectsExecutorClosesBothFdsAndZeroizesPayload() {
+        val fx = newFixture()
+        val payloadBytes = "{\"media_id\":\"m_999\",\"secret\":\"must_zeroize_on_reject\"}".toByteArray(Charsets.UTF_8)
+        assertTrue(payloadBytes.any { it != 0.toByte() })
+
+        val readStreamClosed = AtomicBoolean(false)
+        val writeStreamClosed = AtomicBoolean(false)
+        val trackingIn = object : InputStream() {
+            override fun read(): Int = -1
+            override fun close() {
+                readStreamClosed.set(true)
+            }
+        }
+        val trackingOut = object : OutputStream() {
+            override fun write(b: Int) {}
+            override fun close() {
+                writeStreamClosed.set(true)
+            }
+        }
+
+        fx.setNextPipeStreams(trackingIn, trackingOut)
+        val reply = fx.obtainParcel()
+        val recycle = IsolatedAndroidTestRuntime.findMethod(fx.parcelClass, "recycle", 0)
+        val writePayloadMethod = IsolatedAndroidTestRuntime.findMethod(
+            fx.companion.javaClass,
+            "writePayloadOverPipe",
+            3
+        )
+        val rejectingExecutor = Executor {
+            throw RejectedExecutionException("pipe writer pool saturated")
+        }
+
+        try {
+            try {
+                IsolatedAndroidTestRuntime.invokeUnwrapping(
+                    fx.companion,
+                    writePayloadMethod,
+                    payloadBytes,
+                    reply,
+                    rejectingExecutor
+                )
+                fail("Expected RejectedExecutionException when executor rejects pipe writer task")
+            } catch (t: Throwable) {
+                assertTrue(
+                    "Expected RejectedExecutionException, got ${t.javaClass.name}",
+                    t is RejectedExecutionException
+                )
+            }
+
+            assertTrue("readFd must be closed in finally when executor fails", readStreamClosed.get())
+            assertTrue("writeFd must be closed in finally when executor fails", writeStreamClosed.get())
+            assertTrue(
+                "payloadBytes must be zeroized in finally when executor rejects task",
+                payloadBytes.all { it == 0.toByte() }
+            )
+        } finally {
+            fx.setNextPipeStreams(null, null)
             IsolatedAndroidTestRuntime.invokeUnwrapping(reply, recycle)
         }
     }

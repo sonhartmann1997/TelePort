@@ -335,17 +335,100 @@ function putBlockCache(key: string, data: Uint8Array): void {
 }
 
 // ============================================================================
-// 1. VORAB-FORMAT-CHECK (`HTMLVideoElement.prototype.canPlayType`)
+// 1. VORAB-FORMAT-CHECK (`HTMLVideoElement.prototype.canPlayType`) & WORKER-FEHLER
 // ============================================================================
+export type TelePortKnownWorkerErrorCode =
+  | "D1_DAILY_WRITE_LIMIT_EXCEEDED"
+  | "PROTECT_CONTENT_ENABLED"
+  | "BOT_MISSING_CHANNEL_ADMIN"
+  | "BOT_CHAT_NOT_STARTED";
+
+const TELEPORT_MKV_DTS_IOS_NOTICE =
+  "Dieses MKV-/DTS-Video kann im iOS-/Web-Browser nicht nativ dekodiert werden. Für MKV/DTS bitte die Android/Fire-TV-App nutzen oder MP4/H.264-Quelle wählen.";
+
+const TELEPORT_UNSUPPORTED_WEB_FORMAT_NOTICE =
+  "Dieses Video-/Audio-Format (z. B. MKV, HEVC/H.265 oder Dolby AC3/DTS) kann im Browser nicht nativ dekodiert werden. Für MKV/DTS bitte die Android/Fire-TV-App nutzen oder MP4/H.264-Quelle wählen.";
+
+export function isIosSafariOrTmaBrowser(): boolean {
+  try {
+    if (typeof window !== "undefined") {
+      const tgPlat = String((window as any).Telegram?.WebApp?.platform || "").toLowerCase();
+      if (tgPlat === "ios") return true;
+    }
+    if (typeof navigator !== "undefined") {
+      const ua = String(navigator.userAgent || "");
+      if (/iP(?:hone|ad|od)/i.test(ua)) return true;
+      if (navigator.platform === "MacIntel" && Number(navigator.maxTouchPoints || 0) > 1) return true;
+    }
+  } catch (_e) {}
+  return false;
+}
+
+export function extractKnownWorkerErrorCode(
+  respOrErr: any
+): TelePortKnownWorkerErrorCode | "" {
+  const candidates = [
+    respOrErr?.errorCode,
+    respOrErr?.code,
+    respOrErr?.error,
+    respOrErr?.rawError,
+    respOrErr?.message,
+    typeof respOrErr === "string" ? respOrErr : ""
+  ];
+  for (const raw of candidates) {
+    const upper = String(raw || "").trim().toUpperCase();
+    if (!upper) continue;
+    if (upper.includes("D1_DAILY_WRITE_LIMIT_EXCEEDED")) return "D1_DAILY_WRITE_LIMIT_EXCEEDED";
+    if (upper.includes("PROTECT_CONTENT_ENABLED")) return "PROTECT_CONTENT_ENABLED";
+    if (upper.includes("BOT_MISSING_CHANNEL_ADMIN")) return "BOT_MISSING_CHANNEL_ADMIN";
+    if (upper.includes("BOT_CHAT_NOT_STARTED")) return "BOT_CHAT_NOT_STARTED";
+  }
+  return "";
+}
+
+export function formatTelePortWorkerErrorMessage(
+  codeOrResp: any,
+  fallbackDetail?: string,
+  extra?: { botUsername?: string }
+): string {
+  const knownCode = extractKnownWorkerErrorCode(codeOrResp);
+  const cleanBotUser = String(
+    extra?.botUsername ||
+      (codeOrResp && typeof codeOrResp === "object" ? codeOrResp.bot_username : "") ||
+      ""
+  )
+    .replace(/^@+/, "")
+    .replace(/[^A-Za-z0-9_]/g, "")
+    .trim();
+
+  switch (knownCode) {
+    case "D1_DAILY_WRITE_LIMIT_EXCEEDED":
+      return "Das tägliche Datenbank-Schreiblimit (Cloudflare D1 Free Tier) wurde erreicht. Der Zähler wird um 00:00 UTC (01:00 MEZ) automatisch zurückgesetzt – Lesezugriffe bleiben verfügbar, bitte Schreibvorgänge oder neue Lieferungen danach erneut versuchen.";
+    case "PROTECT_CONTENT_ENABLED":
+      return "Im Telegram-Speicherkanal ist „Inhalt schützen“ (protect_content) aktiviert, sodass der Bot den Stream nicht kopieren darf. Bitte im Kanal unter „Kanal verwalten → Kanaltyp“ den Inhaltsschutz deaktivieren.";
+    case "BOT_MISSING_CHANNEL_ADMIN":
+      return "Dem Liefer-Bot fehlen Administrator-Rechte im Telegram-Speicherkanal. Bitte den Bot im Speicherkanal als Admin hinzufügen (ohne Recht zum Löschen von Nachrichten) und erneut versuchen.";
+    case "BOT_CHAT_NOT_STARTED":
+      return cleanBotUser
+        ? `Der Bot-Chat mit @${cleanBotUser} wurde noch nicht gestartet. Bitte öffne @${cleanBotUser} in Telegram, tippe einmalig auf „Starten“ (/start) und starte die Wiedergabe erneut.`
+        : "Der TelePort-Bot-Chat wurde noch nicht gestartet. Bitte öffne den Bot in Telegram, tippe einmalig auf „Starten“ (/start) und starte die Wiedergabe erneut.";
+    default: {
+      const detailStr = String(
+        fallbackDetail ||
+          (codeOrResp && typeof codeOrResp === "object" ? codeOrResp.detail || codeOrResp.error || codeOrResp.message : "") ||
+          (typeof codeOrResp === "string" ? codeOrResp : "")
+      ).trim();
+      return detailStr || "Unbekannter Server-Fehler. Bitte kurz warten und erneut versuchen.";
+    }
+  }
+}
+
 export function checkBrowserCanPlaySource(source: Partial<TelePortStreamSource> | null | undefined): {
   playable: boolean;
   reason?: string;
   notice?: string;
 } {
-  const REQUIRED_APK_NOTICE =
-    "Dieses Audio-/Video-Format (MKV / HEVC / Dolby AC3 / DTS) wird vom Browser nicht direkt unterstützt. Bitte öffne den Titel in der TelePort Android- oder Fire-TV-App.";
-
-  if (!source || typeof document === "undefined") {
+  if (!source) {
     return { playable: true };
   }
 
@@ -354,6 +437,29 @@ export function checkBrowserCanPlaySource(source: Partial<TelePortStreamSource> 
   const extraHint = String((source as any)?.filename || (source as any)?.label || "").trim().toLowerCase();
   const combinedCodecHint = `${rawMime.toLowerCase()} ${rawCodec} ${extraHint}`;
   const lowerMime = rawMime.toLowerCase();
+  const techMaskLo = Number((source as any)?.tech_mask_lo || 0);
+  const hasDtsBit = Number.isFinite(techMaskLo) && (techMaskLo & 32) !== 0;
+  const isIosBrowser = isIosSafariOrTmaBrowser();
+
+  const hasMkv =
+    lowerMime.includes("video/x-matroska") ||
+    lowerMime.includes("application/x-matroska") ||
+    /\bmkv\b|\.mkv\b/.test(combinedCodecHint);
+
+  const hasDts = hasDtsBit || /\bdts(?:c|e|h|l|-hd|-ma)?\b/i.test(combinedCodecHint);
+
+  // iOS Safari / Telegram iOS WKWebView unterstützt MKV und DTS niemals nativ
+  if (isIosBrowser && (hasMkv || hasDts)) {
+    return {
+      playable: false,
+      reason: hasMkv ? "mkv" : "dts",
+      notice: TELEPORT_MKV_DTS_IOS_NOTICE
+    };
+  }
+
+  if (typeof document === "undefined") {
+    return { playable: true };
+  }
 
   const probeVideo = document.createElement("video");
   const canPlay = (mimeStr: string): string => {
@@ -364,23 +470,17 @@ export function checkBrowserCanPlaySource(source: Partial<TelePortStreamSource> 
     }
   };
 
-  // Prüfe auf MKV-Container oder explizite AC-3 / E-AC-3 / DTS / HEVC Codecs
-  const hasMkv =
-    lowerMime.includes("video/x-matroska") ||
-    lowerMime.includes("application/x-matroska") ||
-    /\bmkv\b|\.mkv\b/.test(combinedCodecHint);
   if (hasMkv) {
     const mkvSupport = canPlay(rawMime || 'video/x-matroska; codecs="avc1.42E01E, mp4a.40.2"');
     if (!mkvSupport) {
-      return { playable: false, reason: "mkv", notice: REQUIRED_APK_NOTICE };
+      return { playable: false, reason: "mkv", notice: TELEPORT_MKV_DTS_IOS_NOTICE };
     }
   }
 
-  const hasDts = /\bdts(?:c|e|h|l|-hd|-ma)?\b/i.test(combinedCodecHint);
   if (hasDts) {
     const dtsSupport = canPlay('video/mp4; codecs="dts"') || canPlay('video/mp4; codecs="mp4a.a9"');
     if (!dtsSupport) {
-      return { playable: false, reason: "dts", notice: REQUIRED_APK_NOTICE };
+      return { playable: false, reason: "dts", notice: TELEPORT_MKV_DTS_IOS_NOTICE };
     }
   }
 
@@ -388,7 +488,7 @@ export function checkBrowserCanPlaySource(source: Partial<TelePortStreamSource> 
   if (hasEc3) {
     const ec3Support = canPlay('video/mp4; codecs="ec-3"');
     if (!ec3Support) {
-      return { playable: false, reason: "ec-3", notice: REQUIRED_APK_NOTICE };
+      return { playable: false, reason: "ec-3", notice: TELEPORT_UNSUPPORTED_WEB_FORMAT_NOTICE };
     }
   }
 
@@ -397,7 +497,7 @@ export function checkBrowserCanPlaySource(source: Partial<TelePortStreamSource> 
   if (hasAc3) {
     const ac3Support = canPlay('video/mp4; codecs="ac-3"');
     if (!ac3Support) {
-      return { playable: false, reason: "ac-3", notice: REQUIRED_APK_NOTICE };
+      return { playable: false, reason: "ac-3", notice: TELEPORT_UNSUPPORTED_WEB_FORMAT_NOTICE };
     }
   }
 
@@ -409,14 +509,14 @@ export function checkBrowserCanPlaySource(source: Partial<TelePortStreamSource> 
         : 'video/mp4; codecs="hev1.1.6.L93.B0, mp4a.40.2"';
     const hevcAlt = 'video/mp4; codecs="hvc1.1.6.L93.B0, mp4a.40.2"';
     if (!canPlay(hevcMimeToTest) && !canPlay(hevcAlt)) {
-      return { playable: false, reason: "hevc", notice: REQUIRED_APK_NOTICE };
+      return { playable: false, reason: "hevc", notice: TELEPORT_UNSUPPORTED_WEB_FORMAT_NOTICE };
     }
   }
 
   if (rawMime && lowerMime !== "application/octet-stream") {
     const directRes = canPlay(rawMime);
     if (!directRes) {
-      return { playable: false, reason: "mime", notice: REQUIRED_APK_NOTICE };
+      return { playable: false, reason: "mime", notice: TELEPORT_UNSUPPORTED_WEB_FORMAT_NOTICE };
     }
   }
 
@@ -788,7 +888,10 @@ export async function saveEmergencyVaultProfileEncrypted(cfg: TelePortVaultConfi
     for (let i = 0; i < combined.length; i++) bin += String.fromCharCode(combined[i]);
     const b64 = btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
     const storedValue = resolved.mode === "idb_non_extractable" ? `idb1:${b64}` : b64;
-    localStorage.setItem(EMERGENCY_PROFILE_STORAGE_KEY, storedValue);
+    try {
+      localStorage.setItem(EMERGENCY_PROFILE_STORAGE_KEY, storedValue);
+    } catch (_lsErr) {}
+    await tgDeviceStorageSet(EMERGENCY_PROFILE_STORAGE_KEY, storedValue);
     if (resolved.mode === "idb_non_extractable") {
       cleanupLegacyEmergencySeedIfSafe();
     }
@@ -797,7 +900,13 @@ export async function saveEmergencyVaultProfileEncrypted(cfg: TelePortVaultConfi
 
 export async function loadEmergencyVaultProfileDecrypted(): Promise<TelePortVaultConfig | null> {
   try {
-    const rawStored = localStorage.getItem(EMERGENCY_PROFILE_STORAGE_KEY);
+    let rawStored: string | null = null;
+    try {
+      rawStored = localStorage.getItem(EMERGENCY_PROFILE_STORAGE_KEY);
+    } catch (_lsErr) {}
+    if (!rawStored) {
+      rawStored = await tgDeviceStorageGet(EMERGENCY_PROFILE_STORAGE_KEY);
+    }
     if (!rawStored) return null;
     const isIdbTagged = rawStored.startsWith("idb1:");
     const rawB64 = isIdbTagged ? rawStored.slice(5) : rawStored;
@@ -1154,6 +1263,16 @@ async function fetchWorkerJsonWithAuth(
             _httpStatus: 429
           };
         }
+        const knownCode = extractKnownWorkerErrorCode(apiErr);
+        if (knownCode) {
+          return {
+            ok: false,
+            error: knownCode,
+            errorCode: knownCode,
+            detail: String(apiErr?.detail || apiErr?.message || ""),
+            _httpStatus: Number(apiErr?.httpStatus || 503)
+          };
+        }
         throw apiErr;
       }
     }
@@ -1229,17 +1348,33 @@ function isTgBotApi90SecureStorageAvailable(): boolean {
   }
 }
 
+const TG_STORAGE_CALLBACK_TIMEOUT_MS = 2500;
+
+function runTgStorageOpWithTimeout<T>(executor: (done: (val: T) => void) => void, fallback: T): Promise<T> {
+  return new Promise<T>((resolve) => {
+    let settled = false;
+    const finish = (val: T) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(val);
+    };
+    const timer = setTimeout(() => finish(fallback), TG_STORAGE_CALLBACK_TIMEOUT_MS);
+    try {
+      executor(finish);
+    } catch (_e) {
+      finish(fallback);
+    }
+  });
+}
+
 async function tgSecureStorageSet(key: string, value: string): Promise<boolean> {
   if (!isTgBotApi90SecureStorageAvailable()) return false;
   try {
     const ss = (window as any).Telegram.WebApp.SecureStorage;
-    return await new Promise<boolean>((resolve) => {
-      try {
-        ss.setItem(key, value, (err: any) => resolve(!err));
-      } catch (_e) {
-        resolve(false);
-      }
-    });
+    return await runTgStorageOpWithTimeout<boolean>((done) => {
+      ss.setItem(key, value, (err: any) => done(!err));
+    }, false);
   } catch (_e) {
     return false;
   }
@@ -1249,30 +1384,18 @@ async function tgSecureStorageGet(key: string): Promise<string | null> {
   if (!isTgBotApi90SecureStorageAvailable()) return null;
   try {
     const ss = (window as any).Telegram.WebApp.SecureStorage;
-    const direct = await new Promise<string | null>((resolve) => {
-      try {
-        ss.getItem(key, (err: any, res: any) => resolve(err || !res ? null : String(res)));
-      } catch (_e) {
-        resolve(null);
-      }
-    });
+    const direct = await runTgStorageOpWithTimeout<string | null>((done) => {
+      ss.getItem(key, (err: any, res: any) => done(err || !res ? null : String(res)));
+    }, null);
     if (direct) return direct;
     if (typeof ss.restoreItem === "function") {
-      const restored = await new Promise<boolean>((resolve) => {
-        try {
-          ss.restoreItem(key, (err: any, ok: any) => resolve(!err && Boolean(ok)));
-        } catch (_e) {
-          resolve(false);
-        }
-      });
+      const restored = await runTgStorageOpWithTimeout<boolean>((done) => {
+        ss.restoreItem(key, (err: any, ok: any) => done(!err && Boolean(ok)));
+      }, false);
       if (restored) {
-        return await new Promise<string | null>((resolve) => {
-          try {
-            ss.getItem(key, (err: any, res: any) => resolve(err || !res ? null : String(res)));
-          } catch (_e) {
-            resolve(null);
-          }
-        });
+        return await runTgStorageOpWithTimeout<string | null>((done) => {
+          ss.getItem(key, (err: any, res: any) => done(err || !res ? null : String(res)));
+        }, null);
       }
     }
   } catch (_e) {}
@@ -1283,13 +1406,57 @@ async function tgSecureStorageRemove(key: string): Promise<void> {
   if (!isTgBotApi90SecureStorageAvailable()) return;
   try {
     const ss = (window as any).Telegram.WebApp.SecureStorage;
-    await new Promise<void>((resolve) => {
-      try {
-        ss.removeItem(key, () => resolve());
-      } catch (_e) {
-        resolve();
-      }
-    });
+    await runTgStorageOpWithTimeout<void>((done) => {
+      ss.removeItem(key, () => done(undefined));
+    }, undefined);
+  } catch (_e) {}
+}
+
+function isTgBotApi90DeviceStorageAvailable(): boolean {
+  try {
+    if (typeof window === "undefined") return false;
+    const tg = (window as any).Telegram?.WebApp;
+    if (!tg || !tg.DeviceStorage) return false;
+    if (typeof tg.isVersionAtLeast === "function") {
+      return Boolean(tg.isVersionAtLeast("9.0"));
+    }
+    return typeof tg.DeviceStorage.getItem === "function" && typeof tg.DeviceStorage.setItem === "function";
+  } catch (_e) {
+    return false;
+  }
+}
+
+async function tgDeviceStorageSet(key: string, value: string): Promise<boolean> {
+  if (!isTgBotApi90DeviceStorageAvailable()) return false;
+  try {
+    const ds = (window as any).Telegram.WebApp.DeviceStorage;
+    return await runTgStorageOpWithTimeout<boolean>((done) => {
+      ds.setItem(key, value, (err: any) => done(!err));
+    }, false);
+  } catch (_e) {
+    return false;
+  }
+}
+
+async function tgDeviceStorageGet(key: string): Promise<string | null> {
+  if (!isTgBotApi90DeviceStorageAvailable()) return null;
+  try {
+    const ds = (window as any).Telegram.WebApp.DeviceStorage;
+    return await runTgStorageOpWithTimeout<string | null>((done) => {
+      ds.getItem(key, (err: any, res: any) => done(err || !res ? null : String(res)));
+    }, null);
+  } catch (_e) {
+    return null;
+  }
+}
+
+async function tgDeviceStorageRemove(key: string): Promise<void> {
+  if (!isTgBotApi90DeviceStorageAvailable()) return;
+  try {
+    const ds = (window as any).Telegram.WebApp.DeviceStorage;
+    await runTgStorageOpWithTimeout<void>((done) => {
+      ds.removeItem(key, () => done(undefined));
+    }, undefined);
   } catch (_e) {}
 }
 
@@ -1452,12 +1619,17 @@ async function persistEncryptedCustomTgApiCredentials(
 
   const ts = Number(updatedAt || 0) || Date.now();
   const storedInSecureStorage = await tgSecureStorageSet(CUSTOM_TG_API_SECURE_STORAGE_KEY, cipherB64u);
+  // iOS/TMA-Fallback: Falls SecureStorage (Keychain/Biometrie) fehlschlägt oder nicht verfügbar ist,
+  // AES-256-GCM-Ciphertext (niemals Klartext!) in Bot API 9.0 DeviceStorage ablegen (überlebt iOS 7-Tage-ITP-Eviction).
+  const storedInDeviceStorage = storedInSecureStorage
+    ? false
+    : await tgDeviceStorageSet(CUSTOM_TG_API_SECURE_STORAGE_KEY, cipherB64u);
 
   if (
     (options?.expectedMutationGen !== undefined && _customTgApiMutationGen !== options.expectedMutationGen) ||
     (options?.onlyIfLegacyUnchanged && !isLegacyRecordStillPresent())
   ) {
-    // Niemals SecureStorage pauschal löschen, da ein konkurrierendes setCustomTgApiCredentials dort bereits neu geschrieben haben kann
+    // Niemals SecureStorage/DeviceStorage pauschal löschen, da ein konkurrierendes setCustomTgApiCredentials dort bereits neu geschrieben haben kann
     return { ok: false, aborted: true };
   }
 
@@ -1472,16 +1644,26 @@ async function persistEncryptedCustomTgApiCredentials(
   };
   if (storedInSecureStorage) {
     record.secure_storage = true;
+    await tgDeviceStorageRemove(CUSTOM_TG_API_SECURE_STORAGE_KEY);
+  } else if (storedInDeviceStorage) {
+    record.device_storage = true;
   } else {
     record.encrypted_api_hash_b64u = cipherB64u;
   }
 
+  const serializedRecord = JSON.stringify(record);
+  let lsSaved = false;
   try {
-    localStorage.setItem(CUSTOM_TG_API_CREDENTIALS_STORAGE_KEY, JSON.stringify(record));
+    localStorage.setItem(CUSTOM_TG_API_CREDENTIALS_STORAGE_KEY, serializedRecord);
+    lsSaved = true;
     if (keyMode === "idb_non_extractable") {
       cleanupLegacyEmergencySeedIfSafe();
     }
-  } catch (_e) {
+  } catch (_e) {}
+
+  // Unkritische Metainfo (enthält keinen Klartext-api_hash) zusätzlich in DeviceStorage spiegeln (iOS-ITP-Schutz)
+  const dsMetaSaved = await tgDeviceStorageSet(CUSTOM_TG_API_CREDENTIALS_STORAGE_KEY, serializedRecord);
+  if (!lsSaved && !dsMetaSaved) {
     return { ok: false, error: "Lokaler Browser-Speicher ist nicht verfügbar." };
   }
 
@@ -1490,7 +1672,7 @@ async function persistEncryptedCustomTgApiCredentials(
     custom_tg_api_hash: apiHash,
     updated_at: ts
   };
-  _cachedCustomTgApiCipherKey = `${storedInSecureStorage ? "sec" : "ls"}:${cipherB64u}`;
+  _cachedCustomTgApiCipherKey = `${storedInSecureStorage ? "sec" : storedInDeviceStorage ? "dev" : "ls"}:${cipherB64u}`;
   return { ok: true };
 }
 
@@ -1517,10 +1699,11 @@ export function getCustomTgApiCredentialMetadata(options?: {
     const parsed = JSON.parse(raw);
     if (!parsed || typeof parsed !== "object") return null;
 
-    // 1. Neues verschlüsseltes Format (v2): nur unkritische Metainfo + Ciphertext-Envelope / SecureStorage-Verweis
+    // 1. Neues verschlüsseltes Format (v2): nur unkritische Metainfo + Ciphertext-Envelope / SecureStorage-/DeviceStorage-Verweis
     const hasEncryptedBacking = Boolean(
       (typeof parsed.encrypted_api_hash_b64u === "string" && parsed.encrypted_api_hash_b64u.trim().length > 16) ||
-        parsed.secure_storage === true
+        parsed.secure_storage === true ||
+        parsed.device_storage === true
     );
     const rawIdStr = String(parsed.custom_tg_api_id ?? "").trim();
     if (parsed.v === 2 && parsed.has_custom === true && hasEncryptedBacking && TG_API_ID_REGEX.test(rawIdStr)) {
@@ -1562,7 +1745,13 @@ export function getCustomTgApiCredentialMetadata(options?: {
 
 export async function getCustomTgApiCredentials(): Promise<CustomTgApiCredentials | null> {
   try {
-    const raw = localStorage.getItem(CUSTOM_TG_API_CREDENTIALS_STORAGE_KEY);
+    let raw: string | null = null;
+    try {
+      raw = localStorage.getItem(CUSTOM_TG_API_CREDENTIALS_STORAGE_KEY);
+    } catch (_lsErr) {}
+    if (!raw) {
+      raw = await tgDeviceStorageGet(CUSTOM_TG_API_CREDENTIALS_STORAGE_KEY);
+    }
     if (!raw) {
       _cachedCustomTgApiCreds = null;
       _cachedCustomTgApiCipherKey = "";
@@ -1588,7 +1777,7 @@ export async function getCustomTgApiCredentials(): Promise<CustomTgApiCredential
       };
     }
 
-    // 2. Verschlüsseltes v2-Envelope (AES-256-GCM über lokalen Geräteschlüssel / Telegram SecureStorage)
+    // 2. Verschlüsseltes v2-Envelope (AES-256-GCM über lokalen Geräteschlüssel / Telegram SecureStorage + DeviceStorage-Fallback)
     const rawIdStr = String(parsed.custom_tg_api_id ?? "").trim();
     if (parsed.v !== 2 || parsed.has_custom !== true || !TG_API_ID_REGEX.test(rawIdStr)) {
       _cachedCustomTgApiCreds = null;
@@ -1611,6 +1800,10 @@ export async function getCustomTgApiCredentials(): Promise<CustomTgApiCredential
     if (parsed.secure_storage === true) {
       cipherB64u = (await tgSecureStorageGet(CUSTOM_TG_API_SECURE_STORAGE_KEY)) || "";
       if (cipherB64u) backingPrefix = "sec";
+    }
+    if (!cipherB64u && parsed.device_storage === true) {
+      cipherB64u = (await tgDeviceStorageGet(CUSTOM_TG_API_SECURE_STORAGE_KEY)) || "";
+      if (cipherB64u) backingPrefix = "dev";
     }
     if (!cipherB64u && typeof parsed.encrypted_api_hash_b64u === "string") {
       cipherB64u = parsed.encrypted_api_hash_b64u.trim();
@@ -1835,6 +2028,8 @@ export async function clearCustomTgApiCredentials(): Promise<{
     localStorage.removeItem(CUSTOM_TG_API_CREDENTIALS_STORAGE_KEY);
   } catch (_e) {}
   await tgSecureStorageRemove(CUSTOM_TG_API_SECURE_STORAGE_KEY);
+  await tgDeviceStorageRemove(CUSTOM_TG_API_SECURE_STORAGE_KEY);
+  await tgDeviceStorageRemove(CUSTOM_TG_API_CREDENTIALS_STORAGE_KEY);
 
   const nextServerApiId = _serverVaultConfigSnapshot.tg_api_configured
     ? Number(_serverVaultConfigSnapshot.api_id || 0)
@@ -3521,7 +3716,13 @@ async function requestWorkerChunkDeliveryWithRetry(bodyPayload: Record<string, a
       } catch (_syncErr) {}
     }
 
-    if (lastResponse?.error === "BOT_CHAT_NOT_STARTED") {
+    const knownRespCode = extractKnownWorkerErrorCode(lastResponse);
+    if (
+      knownRespCode === "BOT_CHAT_NOT_STARTED" ||
+      knownRespCode === "D1_DAILY_WRITE_LIMIT_EXCEEDED" ||
+      knownRespCode === "PROTECT_CONTENT_ENABLED" ||
+      knownRespCode === "BOT_MISSING_CHANNEL_ADMIN"
+    ) {
       return lastResponse;
     }
 
@@ -3611,8 +3812,10 @@ export async function ensureChunkMessageResolved(
       opts?.forceRedeliver ? { ...baseBodyPayload, force_redeliver: true } : baseBodyPayload
     );
 
+    const workerKnownCode = extractKnownWorkerErrorCode(workerResponse);
+
     // 403 Forbidden: Bot-Chat wurde noch nicht mit /start geöffnet -> alten Bot-Cache invalidieren & 1-Klick-Dialog für neuen Bot anzeigen!
-    if (workerResponse?.error === "BOT_CHAT_NOT_STARTED" || workerResponse?._httpStatus === 403) {
+    if (workerKnownCode === "BOT_CHAT_NOT_STARTED" || workerResponse?._httpStatus === 403) {
       const botUser = String(workerResponse?.bot_username || config.active_bot_username || "")
         .replace(/^@/, "")
         .trim();
@@ -3622,15 +3825,13 @@ export async function ensureChunkMessageResolved(
           _vaultConfig.active_bot_username = botUser;
         }
       }
-      if (workerResponse?.error === "BOT_CHAT_NOT_STARTED") {
+      if (workerKnownCode === "BOT_CHAT_NOT_STARTED") {
         const safeStartUrl = sanitizeTelegramBotStartUrl(workerResponse.bot_start_url, botUser);
         if (!opts?.isPreload && !opts?.suppressBotNotStartedDialog) {
           showBotChatNotStartedDialog(safeStartUrl, botUser);
         }
         const botStartErr: any = new Error(
-          botUser
-            ? `Bot-Chat mit @${botUser} noch nicht gestartet. Bitte öffne @${botUser} in Telegram und tippe einmalig auf /start.`
-            : "Bot-Chat noch nicht gestartet. Bitte öffne den TelePort-Bot in Telegram und tippe einmalig auf /start."
+          formatTelePortWorkerErrorMessage("BOT_CHAT_NOT_STARTED", workerResponse?.detail, { botUsername: botUser })
         );
         botStartErr.code = "BOT_CHAT_NOT_STARTED";
         botStartErr.bot_start_url = safeStartUrl;
@@ -3639,7 +3840,15 @@ export async function ensureChunkMessageResolved(
       }
     }
 
-    // 0-Worker-Direkt-Fallback, falls Worker offline / nicht erreichbar (oder 5xx/404) ist und Kanal -100... lesbar ist
+    // 409 PROTECT_CONTENT_ENABLED & 503 D1_DAILY_WRITE_LIMIT_EXCEEDED: sofort mit klarem deutschen Handlungs-Hinweis abbrechen!
+    if (workerKnownCode === "PROTECT_CONTENT_ENABLED" || workerKnownCode === "D1_DAILY_WRITE_LIMIT_EXCEEDED") {
+      const typedErr: any = new Error(formatTelePortWorkerErrorMessage(workerResponse, workerResponse?.detail));
+      typedErr.code = workerKnownCode;
+      typedErr.httpStatus = Number(workerResponse?._httpStatus || (workerKnownCode === "PROTECT_CONTENT_ENABLED" ? 409 : 503));
+      throw typedErr;
+    }
+
+    // 0-Worker-Direkt-Fallback, falls Worker offline / nicht erreichbar (oder 5xx/404, inkl. BOT_MISSING_CHANNEL_ADMIN) ist und Kanal -100... lesbar ist
     const workerHttpStatus = Number(workerResponse?._httpStatus || 0);
     const shouldTryDirectFallback =
       !workerResponse || workerHttpStatus === 0 || workerHttpStatus >= 500 || workerHttpStatus === 404;
@@ -3670,10 +3879,22 @@ export async function ensureChunkMessageResolved(
     }
 
     if (!workerResponse || !workerResponse.ok || !workerResponse.correlation_tag) {
+      if (workerKnownCode === "BOT_MISSING_CHANNEL_ADMIN") {
+        const adminErr: any = new Error(formatTelePortWorkerErrorMessage("BOT_MISSING_CHANNEL_ADMIN", workerResponse?.detail));
+        adminErr.code = "BOT_MISSING_CHANNEL_ADMIN";
+        adminErr.httpStatus = Number(workerResponse?._httpStatus || 502);
+        throw adminErr;
+      }
       if (!workerResponse && lastDirectErr) {
         throw lastDirectErr;
       }
       if (workerResponse && workerResponse.error) {
+        const knownFromResp = extractKnownWorkerErrorCode(workerResponse);
+        if (knownFromResp) {
+          const typedErr: any = new Error(formatTelePortWorkerErrorMessage(workerResponse, workerResponse.detail));
+          typedErr.code = knownFromResp;
+          throw typedErr;
+        }
         const statusPrefix = workerHttpStatus > 0 ? `HTTP ${workerHttpStatus}: ` : "";
         throw new Error(`${statusPrefix}${String(workerResponse.error)}`);
       }
@@ -3769,7 +3990,8 @@ export async function ensureChunkMessageResolved(
         ...baseBodyPayload,
         force_redeliver: true
       });
-      if (redelivered?.error === "BOT_CHAT_NOT_STARTED") {
+      const redeliverKnownCode = extractKnownWorkerErrorCode(redelivered);
+      if (redeliverKnownCode === "BOT_CHAT_NOT_STARTED") {
         const botUser = String(redelivered.bot_username || config.active_bot_username || "")
           .replace(/^@/, "")
           .trim();
@@ -3784,14 +4006,21 @@ export async function ensureChunkMessageResolved(
           showBotChatNotStartedDialog(safeStartUrl, botUser);
         }
         const botStartErr: any = new Error(
-          botUser
-            ? `Bot-Chat mit @${botUser} noch nicht gestartet. Bitte öffne @${botUser} in Telegram und tippe einmalig auf /start.`
-            : "Bot-Chat noch nicht gestartet. Bitte öffne den TelePort-Bot in Telegram und tippe einmalig auf /start."
+          formatTelePortWorkerErrorMessage("BOT_CHAT_NOT_STARTED", redelivered?.detail, { botUsername: botUser })
         );
         botStartErr.code = "BOT_CHAT_NOT_STARTED";
         botStartErr.bot_start_url = safeStartUrl;
         botStartErr.bot_username = botUser;
         throw botStartErr;
+      }
+      if (
+        redeliverKnownCode === "D1_DAILY_WRITE_LIMIT_EXCEEDED" ||
+        redeliverKnownCode === "PROTECT_CONTENT_ENABLED" ||
+        redeliverKnownCode === "BOT_MISSING_CHANNEL_ADMIN"
+      ) {
+        const typedErr: any = new Error(formatTelePortWorkerErrorMessage(redelivered, redelivered?.detail));
+        typedErr.code = redeliverKnownCode;
+        throw typedErr;
       }
       if (redelivered && redelivered.ok && redelivered.correlation_tag) {
         workerResponse = redelivered;
@@ -6225,9 +6454,7 @@ export async function playWebStream(payload: {
 
   if (playableCandidates.length === 0) {
     const firstCheck = checkBrowserCanPlaySource(orderedCandidates[0] || rawSource);
-    const notice =
-      firstCheck.notice ||
-      "Dieses Audio-/Video-Format (MKV / HEVC / Dolby AC3 / DTS) wird vom Browser nicht direkt unterstützt. Bitte öffne den Titel in der TelePort Android- oder Fire-TV-App.";
+    const notice = firstCheck.notice || TELEPORT_UNSUPPORTED_WEB_FORMAT_NOTICE;
     showTelePortBanner(notice, "warn");
     return { ok: false, error: notice };
   }
@@ -6335,16 +6562,17 @@ export async function playWebStream(payload: {
           throw candErr;
         }
         await cleanupOwnRegistrationIfStillOwned();
+        const knownCandCode = extractKnownWorkerErrorCode(candErr);
         // Bei 403 BOT_CHAT_NOT_STARTED hilft kein Quellen-Failover (alle Quellen nutzen denselben Bot-Chat) -> Dialog mit Auto-Fortsetzung!
-        if (candErr?.code === "BOT_CHAT_NOT_STARTED") {
+        if (knownCandCode === "BOT_CHAT_NOT_STARTED") {
           showBotChatNotStartedDialog(
             String(candErr.bot_start_url || ""),
             String(candErr.bot_username || ""),
             () => {
               void playWebStream(payload).catch((retryErr: any) => {
-                if (retryErr?.code !== "BOT_CHAT_NOT_STARTED") {
+                if (extractKnownWorkerErrorCode(retryErr) !== "BOT_CHAT_NOT_STARTED") {
                   showTelePortBanner(
-                    String(retryErr?.message || "Stream konnte nach Bot-Start nicht fortgesetzt werden."),
+                    formatTelePortWorkerErrorMessage(retryErr, "Stream konnte nach Bot-Start nicht fortgesetzt werden."),
                     "error"
                   );
                 }
@@ -6352,6 +6580,18 @@ export async function playWebStream(payload: {
             }
           );
           throw candErr;
+        }
+        // Bei globalen Worker-/Kanal-Konfigurationsfehlern (D1-Limit, protect_content, fehlende Bot-Adminrechte) sofort mit klarem Hinweis abbrechen!
+        if (
+          knownCandCode === "D1_DAILY_WRITE_LIMIT_EXCEEDED" ||
+          knownCandCode === "PROTECT_CONTENT_ENABLED" ||
+          knownCandCode === "BOT_MISSING_CHANNEL_ADMIN"
+        ) {
+          const friendlyMsg = formatTelePortWorkerErrorMessage(candErr);
+          showTelePortBanner(friendlyMsg, "error");
+          const fatalErr: any = new Error(friendlyMsg);
+          fatalErr.code = knownCandCode;
+          throw fatalErr;
         }
         const hasNext = idx + 1 < playableCandidates.length;
         if (hasNext) {
@@ -6429,12 +6669,12 @@ function openInAppWebStreamPlayerOverlay(payload: {
     "div",
     {
       style:
-        "display:flex;justify-content:space-between;align-items:center;gap:12px;padding:12px 18px;background:linear-gradient(180deg,rgba(2,6,23,0.92),transparent);color:#f8fafc;z-index:2",
+        "display:flex;justify-content:space-between;align-items:center;gap:10px;padding:calc(12px + var(--tg-safe-top, env(safe-area-inset-top, 0px))) calc(14px + var(--tg-safe-right, env(safe-area-inset-right, 0px))) 12px calc(14px + var(--tg-safe-left, env(safe-area-inset-left, 0px)));background:linear-gradient(180deg,rgba(2,6,23,0.92),transparent);color:#f8fafc;z-index:2;flex-shrink:0",
     },
     [
       createVaultDomEl("div", { style: "min-width:0;flex:1;display:flex;align-items:center;gap:8px" }, [
         createVaultDomEl("span", {
-          style: "font-size:14.5px;font-weight:800;overflow:hidden;text-overflow:ellipsis;white-space:nowrap",
+          style: "font-size:14px;font-weight:800;overflow:hidden;text-overflow:ellipsis;white-space:nowrap",
           text: `🎬 ${headerTitle}`,
         }),
         createVaultDomEl("span", {
@@ -6462,8 +6702,9 @@ function openInAppWebStreamPlayerOverlay(payload: {
     controls: true,
     autoplay: true,
     playsinline: true,
+    "webkit-playsinline": "true",
     preload: "auto",
-    style: "width:100%;height:100%;max-height:calc(100vh - 56px);background:#000;outline:none",
+    style: "width:100%;height:100%;max-height:100%;background:#000;outline:none",
     src: streamUrl,
   });
 
@@ -6471,7 +6712,7 @@ function openInAppWebStreamPlayerOverlay(payload: {
     "div",
     {
       style:
-        "position:relative;flex:1;min-height:0;width:100%;display:flex;align-items:center;justify-content:center;background:#000",
+        "position:relative;flex:1;min-height:0;width:100%;display:flex;align-items:center;justify-content:center;background:#000;padding-bottom:var(--tg-safe-bottom, env(safe-area-inset-bottom, 0px));box-sizing:border-box",
     },
     [
       playerVideo,
@@ -6799,7 +7040,7 @@ function openInAppWebStreamPlayerOverlay(payload: {
 
     const reason =
       mediaErrCode === 3 || mediaErrCode === 4
-        ? "Video-Format oder Stream-Quelle konnte vom Browser nicht dekodiert werden. Bei MKV/HEVC/AC3 nutze bitte die TelePort Android- oder Fire-TV-App."
+        ? "Video-Format oder Stream-Quelle konnte vom Browser nicht nativ dekodiert werden. Für MKV/DTS bitte die Android/Fire-TV-App nutzen oder MP4/H.264-Quelle wählen."
         : "Stream-Wiedergabe wurde unterbrochen (Netzwerk/Service-Worker-Fehler oder fehlender Chunk).";
     showTelePortBanner(reason, "error");
   };
@@ -6931,6 +7172,9 @@ function openInAppWebStreamPlayerOverlay(payload: {
 // Global exportieren für IIFE (`window.TelePortVault`)
 const TelePortVaultApi = {
   checkBrowserCanPlaySource,
+  isIosSafariOrTmaBrowser,
+  extractKnownWorkerErrorCode,
+  formatTelePortWorkerErrorMessage,
   acquireSingleTabStreamLock,
   releaseSingleTabStreamLock,
   fetchTelePortVaultConfig,

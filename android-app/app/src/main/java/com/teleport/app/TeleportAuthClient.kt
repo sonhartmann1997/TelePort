@@ -261,6 +261,38 @@ class TeleportAuthClient(
         fun getGlobalServerTimeOffsetMs(): Long = globalServerTimeOffsetMs.get()
 
         fun hasGlobalSyncedClock(): Boolean = globalHasSyncedClock.get()
+
+        internal fun buildWorkerApiException(resp: ApiResponse): TeleportWorkerApiException {
+            val code = TeleportErrorTranslator.extractErrorCode(resp.bodyText, resp.json)
+            val botUser = TeleportErrorTranslator.extractBotUsername(resp.bodyText, resp.json)
+            val retryAfterMs = resp.json?.optLong("retry_after_ms", 0L)?.takeIf { it > 0L }
+            return TeleportWorkerApiException(
+                statusCode = resp.statusCode,
+                errorCode = code,
+                rawBody = resp.bodyText,
+                botUsername = botUser,
+                retryAfterMs = retryAfterMs
+            )
+        }
+
+        /**
+         * Runs a PoW-protected Worker request and automatically performs 1x silent PoW refresh
+         * + retry whenever the Worker responds with `POW_EXPIRED`.
+         */
+        internal suspend fun executeWithSilentPowRetry(
+            fetchAndSolvePow: suspend () -> Pair<String, String>,
+            submitWithPow: suspend (powChallenge: String, powNonce: String) -> ApiResponse
+        ): ApiResponse {
+            val (firstChallenge, firstNonce) = fetchAndSolvePow()
+            val firstResp = submitWithPow(firstChallenge, firstNonce)
+            if (!firstResp.isSuccessful &&
+                TeleportErrorTranslator.isPowExpired(firstResp.statusCode, firstResp.bodyText, firstResp.json)
+            ) {
+                val (freshChallenge, freshNonce) = fetchAndSolvePow()
+                return submitWithPow(freshChallenge, freshNonce)
+            }
+            return firstResp
+        }
     }
 
     data class PairingStartResponse(
@@ -452,12 +484,28 @@ class TeleportAuthClient(
         throw IOException("PoW-Challenge konnte nicht innerhalb des Limits gelöst werden.")
     }
 
+    private suspend fun fetchAndSolvePairingPow(origin: String): Pair<String, String> {
+        val powResp = executeRawRequest(
+            method = "GET",
+            url = "$origin/api/v1/pairing/pow",
+            payload = null,
+            bearerToken = null
+        )
+        if (!powResp.isSuccessful || powResp.json == null) {
+            throw buildWorkerApiException(powResp)
+        }
+        val powChallenge = powResp.json.getString("pow_challenge").trim()
+        val powDifficulty = powResp.json.optInt("difficulty", 12)
+        val powNonce = solvePairingPow(powChallenge, powDifficulty)
+        return Pair(powChallenge, powNonce)
+    }
+
     /**
      * Step 1 of V1.4-Final 2-Step-SAS-Pairing:
-     * 1. `GET /api/v1/pairing/pow` + solves SHA-256 PoW.
-     * 2. Generates fresh 32B `pair_psk` and persists atomically in `TeleportKeystoreVault` BEFORE `/start`.
-     * 3. Calls `POST /api/v1/pairing/start` with `pow_challenge` + `pow_nonce`.
-     * 4. Returns QR URI with `pair_psk` & QR fingerprint strictly inside `#fragment` (never query string).
+     * 1. Generates fresh 32B `pair_psk` and persists atomically in `TeleportKeystoreVault` BEFORE `/start`.
+     * 2. Fetches `GET /api/v1/pairing/pow`, solves SHA-256 PoW, and calls `POST /api/v1/pairing/start`.
+     *    On `POW_EXPIRED`, automatically fetches a fresh PoW once silently and retries `/start`.
+     * 3. Returns QR URI with `pair_psk` & QR fingerprint strictly inside `#fragment` (never query string).
      */
     suspend fun startPairing(
         deviceName: String = defaultDeviceName(),
@@ -468,21 +516,7 @@ class TeleportAuthClient(
         val identity = keystoreVault.getOrCreateDeviceIdentity()
         var pairPsk: ByteArray? = null
         try {
-            // 1. Fetch & solve short-lived HMAC PoW challenge (`GET /api/v1/pairing/pow`)
-            val powResp = executeRawRequest(
-                method = "GET",
-                url = "$origin/api/v1/pairing/pow",
-                payload = null,
-                bearerToken = null
-            )
-            if (!powResp.isSuccessful || powResp.json == null) {
-                throw IOException("Pairing-PoW fehlgeschlagen (HTTP ${powResp.statusCode}): ${powResp.bodyText}")
-            }
-            val powChallenge = powResp.json.getString("pow_challenge").trim()
-            val powDifficulty = powResp.json.optInt("difficulty", 12)
-            val powNonce = solvePairingPow(powChallenge, powDifficulty)
-
-            // 2. Generate fresh 32-byte pair_psk and persist locally BEFORE /pairing/start
+            // 1. Generate fresh 32-byte pair_psk and persist locally BEFORE /pairing/start
             pairPsk = TeleportCrypto.randomBytes(TeleportCrypto.KEY_BYTES_256)
             keystoreVault.savePendingPairPsk(pairPsk)
 
@@ -491,27 +525,40 @@ class TeleportAuthClient(
                 deviceId = identity.deviceId,
                 encPubKeyB64u = identity.deviceEncPubKeyB64u
             )
+            val resolvedDeviceName = deviceName.trim().ifEmpty { defaultDeviceName() }
+            val platformVal = contractPlatformValue()
 
-            val reqJson = JSONObject().apply {
-                put("device_id", identity.deviceId)
-                put("platform", contractPlatformValue())
-                put("device_name", deviceName.trim().ifEmpty { defaultDeviceName() })
-                put("device_pubkey_b64u", identity.devicePubkeyB64u)
-                put("device_enc_pub_key", identity.deviceEncPubKeyB64u)
-                put("enc_key_sig_b64u", encKeySigB64u)
-                put("pow_challenge", powChallenge)
-                put("pow_nonce", powNonce)
+            // 2. Fetch/solve PoW and submit /pairing/start with automatic 1x silent retry on POW_EXPIRED
+            val resp = try {
+                executeWithSilentPowRetry(
+                    fetchAndSolvePow = { fetchAndSolvePairingPow(origin) },
+                    submitWithPow = { powChallenge, powNonce ->
+                        val reqJson = JSONObject().apply {
+                            put("device_id", identity.deviceId)
+                            put("platform", platformVal)
+                            put("device_name", resolvedDeviceName)
+                            put("device_pubkey_b64u", identity.devicePubkeyB64u)
+                            put("device_enc_pub_key", identity.deviceEncPubKeyB64u)
+                            put("enc_key_sig_b64u", encKeySigB64u)
+                            put("pow_challenge", powChallenge)
+                            put("pow_nonce", powNonce)
+                        }
+                        executeJsonPostWithClockRetry(
+                            url = "$origin/api/v1/pairing/start",
+                            payload = reqJson,
+                            bearerToken = null,
+                            serverUrl = serverUrl
+                        )
+                    }
+                )
+            } catch (err: Exception) {
+                keystoreVault.clearPendingPairPsk()
+                throw err
             }
 
-            val resp = executeJsonPostWithClockRetry(
-                url = "$origin/api/v1/pairing/start",
-                payload = reqJson,
-                bearerToken = null,
-                serverUrl = serverUrl
-            )
             if (!resp.isSuccessful || resp.json == null) {
                 keystoreVault.clearPendingPairPsk()
-                throw IOException("Pairing-Start fehlgeschlagen (HTTP ${resp.statusCode}): ${resp.bodyText}")
+                throw buildWorkerApiException(resp)
             }
             val pairingCode = resp.json.getString("pairing_code").trim().uppercase()
             val expiresAt = resp.json.optLong("expires_at", adjustedCurrentTimeMillis() + 120_000L)
@@ -579,7 +626,7 @@ class TeleportAuthClient(
                 return@withContext PairingPollState.Expired
             }
             if (!resp.isSuccessful || resp.json == null) {
-                throw IOException("Pairing-Poll fehlgeschlagen (HTTP ${resp.statusCode}): ${resp.bodyText}")
+                throw buildWorkerApiException(resp)
             }
 
             val json = resp.json
@@ -809,7 +856,7 @@ class TeleportAuthClient(
                 serverUrl = serverUrl
             )
             if (!resp.isSuccessful || resp.json == null) {
-                throw IOException("Pairing-Lookup fehlgeschlagen (HTTP ${resp.statusCode}): ${resp.bodyText}")
+                throw buildWorkerApiException(resp)
             }
             val json = resp.json
             val targetDeviceId = json.getString("device_id").trim()
@@ -951,7 +998,7 @@ class TeleportAuthClient(
                 serverUrl = serverUrl
             )
             if (!resp.isSuccessful) {
-                throw IOException("Pairing-Commit fehlgeschlagen (HTTP ${resp.statusCode}): ${resp.bodyText}")
+                throw buildWorkerApiException(resp)
             }
             resp
         } finally {
@@ -1081,7 +1128,7 @@ class TeleportAuthClient(
                 throw HttpUnauthorizedException("HTTP 401 bei /api/v1/auth/apk/challenge")
             }
             if (!challengeResp.isSuccessful || challengeResp.json == null) {
-                throw IOException("Challenge-Anfrage fehlgeschlagen (HTTP ${challengeResp.statusCode}): ${challengeResp.bodyText}")
+                throw buildWorkerApiException(challengeResp)
             }
 
             val challengeToken = challengeResp.json.getString("challenge_token").trim()
@@ -1106,7 +1153,7 @@ class TeleportAuthClient(
                 throw HttpUnauthorizedException("HTTP 401 bei /api/v1/auth/apk/verify")
             }
             if (!verifyResp.isSuccessful || verifyResp.json == null) {
-                throw IOException("Challenge-Verify fehlgeschlagen (HTTP ${verifyResp.statusCode}): ${verifyResp.bodyText}")
+                throw buildWorkerApiException(verifyResp)
             }
 
             val vJson = verifyResp.json
@@ -1325,8 +1372,10 @@ class TeleportAuthClient(
         // Offline / non-2xx fallback: use encrypted vault credentials (custom > previously fetched server)
         buildOfflineFallbackTdLibConfig()?.let { return@withContext it }
 
-        throw IOException("GET /api/tma/vault/config fehlgeschlagen (HTTP ${resp.statusCode}): ${resp.bodyText}")
+        throw buildWorkerApiException(resp)
     }
+
+    fun getCachedBotUsername(): String? = readCachedBotUsernameOrNull()
 
     private fun readCachedBotUsernameOrNull(): String? {
         return try {

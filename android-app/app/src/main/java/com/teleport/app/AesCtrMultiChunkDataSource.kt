@@ -161,6 +161,14 @@ class AesCtrMultiChunkDataSource(
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
         private val TG_URI_REGEX = Regex("^tg://(-?\\d+)/(\\d+)$")
 
+        internal fun isFileReferenceExpiredErrorMessage(message: String?): Boolean {
+            val upper = message?.uppercase(Locale.ROOT).orEmpty()
+            return upper.contains("FILE_REFERENCE") ||
+                upper.contains("FILE REFERENCE") ||
+                upper.contains("FILE_ID_INVALID") ||
+                (upper.contains("FILE") && upper.contains("EXPIRED"))
+        }
+
         fun findVerifiedOfflineChunkFile(
             noBackupFilesDir: File?,
             sourceId: String,
@@ -1105,7 +1113,12 @@ class AesCtrMultiChunkDataSource(
                 job.cancel()
             }
             prefetchJobs.clear()
-            detachAndCloseHandlesCollectingActiveFileIds()
+            detachAndCloseHandlesCollectingActiveFileIds().also {
+                chunkHandles.clear()
+                synchronized(chunkCacheOrderLock) {
+                    localCachedChunkIndices.clear()
+                }
+            }
         } catch (_e: Exception) {
             emptyList()
         } finally {
@@ -1443,7 +1456,8 @@ class AesCtrMultiChunkDataSource(
             throw interrupted
         } catch (rpcErr: TdLibManager.TdLibRpcException) {
             if (isFileReferenceExpiredError(rpcErr)) {
-                // Silent FILE_REFERENCE_EXPIRED renewal via GetMessage(chatId, localMsgId)
+                // Silent FILE_REFERENCE_EXPIRED renewal via GetMessage(chatId, localMsgId);
+                // if the local Bot-DM message was deleted (404 MESSAGE_NOT_FOUND), fall back to force_redeliver!
                 try {
                     renewExpiredFileReferenceAndRestartDownload(
                         handle = handle,
@@ -1451,9 +1465,34 @@ class AesCtrMultiChunkDataSource(
                         windowLimit = effectiveLimit,
                         priority = priority
                     )
+                } catch (interrupted: InterruptedIOException) {
+                    handle.isDownloadActive = false
+                    throw interrupted
                 } catch (renewErr: Throwable) {
                     handle.isDownloadActive = false
-                    throw renewErr
+                    if (tdLibManager.isOfflineOrReconnecting()) {
+                        throw NetworkOfflineException(
+                            "Netzwerkverbindung unterbrochen bei File-Reference-Erneuerung.",
+                            renewErr
+                        )
+                    }
+                    try {
+                        redeliverChunkHandleAndRestartDownload(
+                            handle = handle,
+                            localAlignedOffset = clampedOffset,
+                            excludeBotUsername = lastActiveBotUsername
+                        )
+                    } catch (interrupted: InterruptedIOException) {
+                        throw interrupted
+                    } catch (botNotStarted: BotChatNotStartedException) {
+                        throw botNotStarted
+                    } catch (missingErr: ChunkSourceMissingException) {
+                        throw missingErr
+                    } catch (offlineErr: NetworkOfflineException) {
+                        throw offlineErr
+                    } catch (_redeliverErr: Throwable) {
+                        throw renewErr
+                    }
                 }
             } else {
                 handle.isDownloadActive = false
@@ -1465,12 +1504,8 @@ class AesCtrMultiChunkDataSource(
         }
     }
 
-    private fun isFileReferenceExpiredError(err: Throwable): Boolean {
-        val msg = err.message?.uppercase(Locale.ROOT).orEmpty()
-        return msg.contains("FILE_REFERENCE_EXPIRED") ||
-            msg.contains("FILE_REFERENCE_INVALID") ||
-            msg.contains("FILE_REFERENCE_")
-    }
+    private fun isFileReferenceExpiredError(err: Throwable): Boolean =
+        isFileReferenceExpiredErrorMessage(err.message)
 
     /**
      * Silently renews an expired `file_reference` via `GetMessage(chatId, localMsgId)`,

@@ -9,6 +9,7 @@ import android.content.ComponentCallbacks2
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.content.res.ColorStateList
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
@@ -74,7 +75,9 @@ import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayInputStream
+import java.text.NumberFormat
 import java.util.Arrays
+import java.util.Locale
 import com.teleport.app.TeleportKeystoreVault.Companion.ClockNotSyncedException
 import kotlin.math.sqrt
 
@@ -86,9 +89,9 @@ class MainActivity : Activity() {
         const val LOCAL_ASSET_ORIGIN = "https://$LOCAL_ASSET_DOMAIN"
         const val LOCAL_SHELL_INDEX_URL = "$LOCAL_ASSET_ORIGIN/shell/index.html"
         private const val PREFS_TDLIB_STATE = "teleport_native_tdlib_state"
-        private const val KEY_TDLIB_AUTHORIZED = "tdlib_is_authorized"
-        private const val KEY_TDLIB_QR_LINK = "tdlib_pending_qr_link"
-        private const val KEY_NOTIF_PERM_REQUESTED = "post_notifications_requested_once"
+        private const val PREF_TDLIB_AUTHORIZED = "tdlib_is_authorized"
+        private const val PREF_TDLIB_QR_LINK = "tdlib_pending_qr_link"
+        private const val PREF_NOTIF_PERM_REQUESTED = "post_notifications_requested_once"
         private const val REQUEST_CODE_SAF_VIDEO_PICK = 9401
         private const val REQUEST_CODE_POST_NOTIFICATIONS = 9402
     }
@@ -110,6 +113,8 @@ class MainActivity : Activity() {
     private lateinit var errorMessageText: TextView
     private lateinit var errorRetryHintText: TextView
     private lateinit var errorRetryBtn: Button
+    private lateinit var errorBotStartBtn: Button
+    private var errorBotStartUsername: String? = null
 
     private lateinit var keystoreVault: TeleportKeystoreVault
     private lateinit var authClient: TeleportAuthClient
@@ -121,6 +126,9 @@ class MainActivity : Activity() {
     private var shellLoadJob: Job? = null
     private var pairingPollJob: Job? = null
     private var deltaSyncJob: Job? = null
+    private var initialSyncJob: Job? = null
+    private var initialSyncActive: Boolean = false
+    private var isInitialSyncOverlayVisible: Boolean = false
     @Volatile
     private var cachedPairedKeyringState: Boolean? = null
     private var activeTdLibLoginDialog: TdLibLoginDialog? = null
@@ -285,6 +293,8 @@ class MainActivity : Activity() {
                 if (paired) {
                     withContext(Dispatchers.Main) {
                         if (!isFinishing && !isDestroyed) {
+                            TelePortApplication.tdLibManager(this@MainActivity)
+                                .ensureStartedAsync(configuredServerOrigin)
                             triggerBackgroundCatalogDeltaSync()
                         }
                     }
@@ -303,7 +313,7 @@ class MainActivity : Activity() {
     private fun setTdlibNativeAuthorized(authorized: Boolean) {
         getSharedPreferences(PREFS_TDLIB_STATE, Context.MODE_PRIVATE)
             .edit()
-            .putBoolean(KEY_TDLIB_AUTHORIZED, authorized)
+            .putBoolean(PREF_TDLIB_AUTHORIZED, authorized)
             .apply()
     }
 
@@ -429,8 +439,8 @@ class MainActivity : Activity() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             try {
                 window.setHideOverlayWindows(true)
-            } catch (_e: SecurityException) {
-                // Fallback on OEM ROMs that restrict HIDE_OVERLAY_WINDOWS
+            } catch (_e: Throwable) {
+                // Fallback on OEM ROMs (e.g. Xiaomi HyperOS / Android 12-15) that restrict or reject HIDE_OVERLAY_WINDOWS
             }
         }
         platformName = ServerConfigStore.detectDevicePlatform(this)
@@ -586,10 +596,12 @@ class MainActivity : Activity() {
         }
         if (savedUrl != null) {
             configuredServerOrigin = ServerConfigStore.extractOrigin(savedUrl)
-            // Guided 0-Typing TV Wizard: If on TV/first start with known URL but no keyring yet,
-            // open the 2-Step SAS Pairing overlay automatically after loading the shell!
-            // Both Keystore keyring check (cached) and ensureLocalShellIndexFile() run on Dispatchers.IO.
-            loadTelePortUrl(savedUrl, autoStartWizardIfUnpaired = isTvPlatform())
+            // Guided 3-Step First-Start Card (Smartphone & TV): If server URL is already saved
+            // but device has no keyring yet, automatically resume at Step 2 (QR/Code Pairing).
+            loadTelePortUrl(
+                savedUrl,
+                autoStartWizardIfUnpaired = !ServerConfigStore.isOfflineOrigin(savedUrl)
+            )
         } else {
             showServerSetupScreen(canCancel = false)
         }
@@ -825,6 +837,7 @@ class MainActivity : Activity() {
     private fun updateKeepScreenOnFlag() {
         val shouldKeepOn = (customVideoView != null) ||
             jsKeepScreenOnRequested ||
+            initialSyncActive ||
             (::pairingOverlay.isInitialized && pairingOverlay.visibility == View.VISIBLE)
         if (shouldKeepOn) {
             window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
@@ -862,6 +875,10 @@ class MainActivity : Activity() {
 
     private fun loadTelePortUrl(httpsUrl: String, autoStartWizardIfUnpaired: Boolean = false) {
         stopLanQrSetupServer()
+        initialSyncJob?.cancel()
+        initialSyncJob = null
+        initialSyncActive = false
+        isInitialSyncOverlayVisible = false
         autoRetryAttemptCount = 0
         lastErrorAllowAutoRetry = false
         cancelScheduledAutoRetry()
@@ -870,16 +887,24 @@ class MainActivity : Activity() {
         setupOverlay.visibility = View.GONE
         errorOverlay.visibility = View.GONE
         webView.visibility = View.VISIBLE
+        updateStatusBarVisibility()
+        updateKeepScreenOnFlag()
 
         shellLoadJob?.cancel()
         shellLoadJob = activityScope.launch {
             // Strictly offload local shell index write (atomicWriteBytes + fos.fd.sync()) and Keystore keyring check to Dispatchers.IO
-            val isPaired = withContext(Dispatchers.IO) {
+            val (isPaired, localCatalogCount) = withContext(Dispatchers.IO) {
                 offlineShellManager.ensureLocalShellIndexFile(
                     configuredServerOrigin = targetOrigin,
                     forceBuiltinOfflineGui = false
                 )
-                hasActivePairedKeyring()
+                val paired = hasActivePairedKeyring()
+                val count = if (paired) {
+                    runCatching { catalogDb.getTotalActiveCatalogCount() }.getOrDefault(0)
+                } else {
+                    0
+                }
+                Pair(paired, count)
             }
             if (isFinishing || isDestroyed || !::webView.isInitialized) return@launch
             currentWebViewOrigin = LOCAL_ASSET_ORIGIN
@@ -887,9 +912,19 @@ class MainActivity : Activity() {
             webView.requestFocus()
 
             if (isPaired) {
-                triggerBackgroundCatalogDeltaSync()
+                if (autoStartWizardIfUnpaired && localCatalogCount == 0 && !targetOrigin.isNullOrBlank()) {
+                    showInitialCatalogSyncOverlay(
+                        serverOrigin = targetOrigin,
+                        offerTdlibAfterSync = true
+                    )
+                } else {
+                    triggerBackgroundCatalogDeltaSync()
+                }
             } else if (autoStartWizardIfUnpaired) {
-                showNativeSasPairingOverlay(autoAdvanceToTdlibQr = true)
+                showNativeSasPairingOverlay(
+                    autoAdvanceToTdlibQr = true,
+                    autoAdvanceToInitialSync = true
+                )
             }
         }
     }
@@ -900,6 +935,10 @@ class MainActivity : Activity() {
      */
     private fun loadLocalOfflineShellGui(forceBuiltinOfflineGui: Boolean = false) {
         stopLanQrSetupServer()
+        initialSyncJob?.cancel()
+        initialSyncJob = null
+        initialSyncActive = false
+        isInitialSyncOverlayVisible = false
         cancelScheduledAutoRetry()
         if (configuredServerOrigin == null) {
             configuredServerOrigin = ServerConfigStore.extractOrigin(ServerConfigStore.getActiveUrl(this))
@@ -909,6 +948,8 @@ class MainActivity : Activity() {
         setupOverlay.visibility = View.GONE
         errorOverlay.visibility = View.GONE
         webView.visibility = View.VISIBLE
+        updateStatusBarVisibility()
+        updateKeepScreenOnFlag()
 
         shellLoadJob?.cancel()
         shellLoadJob = activityScope.launch {
@@ -925,22 +966,243 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun triggerBackgroundCatalogDeltaSync() {
+    private fun openTelegramBotStartAction(botUsername: String? = null) {
+        val url = TeleportErrorTranslator.buildTelegramBotStartUrl(
+            botUsername ?: authClient.getCachedBotUsername()
+        )
+        openSafeExternalIntent(url, isTelegram = true)
+    }
+
+    private fun formatCountDe(value: Int): String {
+        return NumberFormat.getIntegerInstance(Locale.GERMANY).format(value.coerceAtLeast(0))
+    }
+
+    private fun showSyncErrorFeedbackDialog(translated: TeleportErrorTranslator.TranslatedError) {
+        if (isFinishing || isDestroyed) return
+        val dialog = AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert).create()
+        val scroll = ScrollView(this).apply { isFillViewport = true }
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#0F172A"))
+                cornerRadius = dp(16).toFloat()
+                setStroke(dp(2), Color.parseColor("#F59E0B"))
+            }
+            setPadding(dp(20), dp(18), dp(20), dp(18))
+        }
+        scroll.addView(container)
+
+        val btnLp = { topGap: Int ->
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = topGap }
+        }
+
+        val titleView = TextView(this).apply {
+            text = "Hinweis beim Katalog-Abgleich"
+            setTextColor(Color.WHITE)
+            textSize = 18.5f
+            typeface = Typeface.DEFAULT_BOLD
+        }
+        val msgView = TextView(this).apply {
+            text = translated.userMessage
+            setTextColor(Color.parseColor("#E2E8F0"))
+            textSize = 14.5f
+            setPadding(0, dp(10), 0, dp(14))
+        }
+        container.addView(titleView)
+        container.addView(msgView)
+
+        var primaryFocusView: View? = null
+        if (translated.showOpenBotStartButton) {
+            val botBtn = createCinemaButton(TeleportErrorTranslator.LABEL_OPEN_BOT_START_BUTTON, primary = true) {
+                dialog.dismiss()
+                openTelegramBotStartAction(translated.botUsername)
+            }
+            container.addView(botBtn, btnLp(0))
+            primaryFocusView = botBtn
+        }
+        if (translated.showOfflineFallbackHint) {
+            val offlineBtn = createCinemaButton("Lokale Offline-GUI öffnen", primary = primaryFocusView == null) {
+                dialog.dismiss()
+                loadLocalOfflineShellGui(forceBuiltinOfflineGui = false)
+            }
+            container.addView(offlineBtn, btnLp(if (primaryFocusView == null) 0 else dp(8)))
+            if (primaryFocusView == null) primaryFocusView = offlineBtn
+        }
+        val retryBtn = createCinemaButton("Sync erneut versuchen", primary = primaryFocusView == null) {
+            dialog.dismiss()
+            triggerBackgroundCatalogDeltaSync(showFeedbackOnError = true)
+        }
+        container.addView(retryBtn, btnLp(if (primaryFocusView == null) 0 else dp(8)))
+        if (primaryFocusView == null) primaryFocusView = retryBtn
+
+        val closeBtn = createCinemaButton("Schließen", primary = false) {
+            dialog.dismiss()
+        }
+        container.addView(closeBtn, btnLp(dp(8)))
+
+        dialog.setView(scroll)
+        dialog.show()
+        configureResponsiveDialogWindow(dialog)
+        primaryFocusView?.requestFocus()
+    }
+
+    private fun triggerBackgroundCatalogDeltaSync(showFeedbackOnError: Boolean = false) {
         if (deltaSyncJob?.isActive == true) return
         deltaSyncJob = activityScope.launch {
             try {
-                val res = catalogDb.runDeltaSync(serverUrl = configuredServerOrigin)
-                if (res.status == "synced") {
-                    evaluateJsOnTrustedOrigin(
-                        "if(typeof window.__tpOnCatalogSynced==='function'){window.__tpOnCatalogSynced(${res.totalCatalogCount});}"
+                var lastRes: TeleportLocalCatalogDb.DeltaSyncResult? = null
+                var loops = 0
+                while (isActive && loops < 20) {
+                    loops++
+                    val res = catalogDb.runDeltaSync(
+                        serverUrl = configuredServerOrigin,
+                        batchLimit = 200,
+                        maxPages = 200
                     )
+                    lastRes = res
+                    if (res.status == "synced") {
+                        evaluateJsOnTrustedOrigin(
+                            "if(typeof window.__tpOnCatalogSynced==='function'){window.__tpOnCatalogSynced(${res.totalCatalogCount});}"
+                        )
+                    }
+                    if (res.status == "synced" && res.hasMore) {
+                        continue
+                    }
+                    break
                 }
-            } catch (_e: Exception) {}
+                val finalRes = lastRes ?: return@launch
+                if (showFeedbackOnError && finalRes.status == "error") {
+                    val translated = TeleportErrorTranslator.translateApiError(
+                        statusCode = finalRes.httpStatusCode,
+                        errorCode = finalRes.errorCode,
+                        rawBody = finalRes.errorMessage,
+                        botUsername = finalRes.botUsername ?: authClient.getCachedBotUsername()
+                    )
+                    showSyncErrorFeedbackDialog(translated)
+                } else if (showFeedbackOnError && finalRes.status == "up_to_date_304") {
+                    Toast.makeText(
+                        this@MainActivity,
+                        "Katalog ist aktuell (${formatCountDe(finalRes.totalCatalogCount)} Titel).",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                } else if (showFeedbackOnError && finalRes.status == "synced") {
+                    Toast.makeText(
+                        this@MainActivity,
+                        "Katalog synchronisiert (${formatCountDe(finalRes.totalCatalogCount)} Titel).",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                }
+            } catch (e: Exception) {
+                if (showFeedbackOnError && !isFinishing && !isDestroyed) {
+                    val translated = TeleportErrorTranslator.translateThrowable(e, authClient.getCachedBotUsername())
+                    showSyncErrorFeedbackDialog(translated)
+                }
+            }
         }
     }
 
+    /**
+     * Builds the clear 3-step onboarding card header for first start without Server/Pairing:
+     * 1. Server-URL prüfen -> 2. QR/Code koppeln -> 3. Erster Katalog-Sync
+     */
+    private fun buildOnboardingThreeStepHeader(activeStep: Int): LinearLayout {
+        val isTv = ServerConfigStore.isTvPlatform(platformName)
+        val wrapper = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#060A14"))
+                cornerRadius = dp(12).toFloat()
+                setStroke(dp(1), Color.parseColor("#1E293B"))
+            }
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                bottomMargin = dp(14)
+            }
+        }
+
+        val steps = listOf(
+            Triple(1, "Server-URL", "1. Server-URL prüfen"),
+            Triple(2, "QR/Code", "2. QR/Code koppeln"),
+            Triple(3, "Katalog-Sync", "3. Erster Katalog-Sync")
+        )
+
+        val pillsRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+        }
+
+        val barRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                dp(4)
+            ).apply {
+                topMargin = dp(8)
+            }
+        }
+
+        steps.forEachIndexed { idx, (stepNum, shortLabel, fullLabel) ->
+            val isCompleted = stepNum < activeStep
+            val isCurrent = stepNum == activeStep
+            val prefix = when {
+                isCompleted -> "✓ "
+                isCurrent -> "● "
+                else -> ""
+            }
+            val labelText = if (isTv) "$prefix$fullLabel" else "$prefix$stepNum. $shortLabel"
+            val stepView = TextView(this).apply {
+                text = labelText
+                gravity = Gravity.CENTER
+                textSize = if (isTv) 12.5f else 11.5f
+                typeface = if (isCurrent || isCompleted) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
+                setTextColor(
+                    when {
+                        isCompleted -> Color.parseColor("#34D399")
+                        isCurrent -> Color.parseColor("#38BDF8")
+                        else -> Color.parseColor("#64748B")
+                    }
+                )
+                setPadding(dp(4), dp(2), dp(4), dp(2))
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            }
+            pillsRow.addView(stepView)
+
+            val seg = View(this).apply {
+                background = GradientDrawable().apply {
+                    cornerRadius = dp(2).toFloat()
+                    setColor(
+                        when {
+                            isCompleted -> Color.parseColor("#10B981")
+                            isCurrent -> Color.parseColor("#38BDF8")
+                            else -> Color.parseColor("#1E293B")
+                        }
+                    )
+                }
+                layoutParams = LinearLayout.LayoutParams(0, dp(4), 1f).apply {
+                    if (idx > 0) leftMargin = dp(6)
+                }
+            }
+            barRow.addView(seg)
+        }
+
+        wrapper.addView(pillsRow)
+        wrapper.addView(barRow)
+        return wrapper
+    }
+
     // =========================================================================
-    // Geführter 0-Tippen-TV-Assistent: Schritt 2 (2-Schritt-SAS-Pairing) & Schritt 3 (TDLib-QR-Login)
+    // Geführter 3-Schritt-Start-Assistent:
+    // Schritt 1 (Server-URL) -> Schritt 2 (QR/Code-Pairing) -> Schritt 3 (Erster Katalog-Sync mit Prozentbalken)
     // =========================================================================
 
     private fun hidePairingOverlay() {
@@ -952,18 +1214,22 @@ class MainActivity : Activity() {
         }
         updateSensitiveOverlayFlagSecure()
         updateKeepScreenOnFlag()
+        updateStatusBarVisibility()
         if (::webView.isInitialized && setupOverlay.visibility != View.VISIBLE) {
             webView.requestFocus()
         }
     }
 
     /**
-     * Step 2 of the 3-Step 0-Typing TV Wizard:
+     * Step 2 of the 3-Step First-Start Card:
      * Native 2-Step-SAS-Pairing Overlay (`POST /api/v1/pairing/start` -> `/api/v1/pairing/poll`).
-     * Shows a large QR code `<origin>/app?pair=<CODE>` + 5-character SAS comparison code,
-     * enables `FLAG_SECURE` while visible, and automatically advances to Step 3 (TDLib QR Login) on approval.
+     * Shows a large QR code + pairing code + 5-character SAS comparison code, enables `FLAG_SECURE`
+     * while visible, translates Worker/network errors cleanly, and advances to Step 3 (Initial Catalog Sync).
      */
-    private fun showNativeSasPairingOverlay(autoAdvanceToTdlibQr: Boolean = true) {
+    private fun showNativeSasPairingOverlay(
+        autoAdvanceToTdlibQr: Boolean = true,
+        autoAdvanceToInitialSync: Boolean = true
+    ) {
         val origin = configuredServerOrigin
             ?: ServerConfigStore.extractOrigin(ServerConfigStore.getActiveUrl(this))
         if (origin.isNullOrBlank() || origin == TeleportOfflineShellManager.DEFAULT_OFFLINE_HTTPS_ORIGIN) {
@@ -973,16 +1239,18 @@ class MainActivity : Activity() {
         configuredServerOrigin = origin
 
         pairingPollJob?.cancel()
+        setupOverlay.visibility = View.GONE
         pairingOverlay.removeAllViews()
         pairingOverlay.visibility = View.VISIBLE
         updateSensitiveOverlayFlagSecure()
         updateKeepScreenOnFlag()
+        updateStatusBarVisibility()
 
         val isTv = ServerConfigStore.isTvPlatform(platformName)
         val outer = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER
-            setPadding(dp(24), dp(24), dp(24), dp(24))
+            setPadding(dp(if (isTv) 24 else 16), dp(20), dp(if (isTv) 24 else 16), dp(24))
             layoutParams = ViewGroup.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
@@ -996,31 +1264,27 @@ class MainActivity : Activity() {
                 cornerRadius = dp(18).toFloat()
                 setStroke(dp(2), Color.parseColor("#38BDF8"))
             }
-            setPadding(dp(24), dp(22), dp(24), dp(22))
+            setPadding(dp(if (isTv) 24 else 18), dp(20), dp(if (isTv) 24 else 18), dp(20))
             layoutParams = LinearLayout.LayoutParams(
                 if (isTv) dp(760) else LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
             )
         }
 
-        val stepBadge = TextView(this).apply {
-            text = "SCHRITT 2 / 3 · ZERO-KNOWLEDGE 2-SCHRITT-SAS-PAIRING"
-            setTextColor(Color.parseColor("#38BDF8"))
-            textSize = 12.5f
-            typeface = Typeface.DEFAULT_BOLD
-        }
+        val threeStepHeader = buildOnboardingThreeStepHeader(activeStep = 2)
+
         val titleView = TextView(this).apply {
-            text = "Gerät per Handy-Kamera koppeln (0 Tippen)"
+            text = "Schritt 2: Gerät per QR-Code oder Code koppeln"
             setTextColor(Color.WHITE)
-            textSize = 23f
+            textSize = if (isTv) 22f else 20f
             typeface = Typeface.DEFAULT_BOLD
-            setPadding(0, dp(4), 0, dp(6))
+            setPadding(0, dp(2), 0, dp(6))
         }
         val descView = TextView(this).apply {
-            text = "Scanne den QR-Code mit deinem bereits angemeldeten Smartphone. Vergleiche anschließend den 5-stelligen SAS-Sicherheitscode auf beiden Bildschirmen."
+            text = "Scanne den QR-Code mit deinem bereits angemeldeten Smartphone (oder gib den Code dort ein) und vergleiche den 5-stelligen SAS-Sicherheitscode."
             setTextColor(Color.parseColor("#CBD5E1"))
             textSize = 14f
-            setPadding(0, 0, 0, dp(16))
+            setPadding(0, 0, 0, dp(14))
         }
 
         val contentRow = LinearLayout(this).apply {
@@ -1031,13 +1295,15 @@ class MainActivity : Activity() {
                 cornerRadius = dp(14).toFloat()
                 setStroke(dp(1), Color.parseColor("#1E3A8A"))
             }
-            setPadding(dp(18), dp(18), dp(18), dp(18))
+            setPadding(dp(16), dp(16), dp(16), dp(16))
         }
 
         val qrImageView = ImageView(this).apply {
             setBackgroundColor(Color.WHITE)
             setPadding(dp(8), dp(8), dp(8), dp(8))
-            layoutParams = LinearLayout.LayoutParams(dp(196), dp(196))
+            layoutParams = LinearLayout.LayoutParams(dp(196), dp(196)).apply {
+                if (!isTv) gravity = Gravity.CENTER_HORIZONTAL
+            }
         }
 
         val rightCol = LinearLayout(this).apply {
@@ -1066,7 +1332,7 @@ class MainActivity : Activity() {
         val sasBadgeView = TextView(this).apply {
             text = "— — — — —"
             setTextColor(Color.parseColor("#34D399"))
-            textSize = 30f
+            textSize = 28f
             typeface = Typeface.MONOSPACE
             background = GradientDrawable().apply {
                 setColor(Color.parseColor("#052E16"))
@@ -1077,7 +1343,7 @@ class MainActivity : Activity() {
         }
 
         val statusHintView = TextView(this).apply {
-            text = "Verbinde mit $origin/api/v1/pairing/start …"
+            text = "Verbinde mit $origin …"
             setTextColor(Color.parseColor("#38BDF8"))
             textSize = 13.5f
             setPadding(0, dp(10), 0, 0)
@@ -1091,42 +1357,75 @@ class MainActivity : Activity() {
         contentRow.addView(qrImageView)
         contentRow.addView(rightCol)
 
+        var pairingErrorBotUsername: String? = null
+        val pairingBotStartBtn = createCinemaButton(
+            TeleportErrorTranslator.LABEL_OPEN_BOT_START_BUTTON,
+            primary = true
+        ) {
+            openTelegramBotStartAction(pairingErrorBotUsername)
+        }.apply {
+            visibility = View.GONE
+        }
+
+        val pairingOfflineBtn = createCinemaButton(
+            "Lokale Offline-GUI öffnen",
+            primary = false
+        ) {
+            hidePairingOverlay()
+            loadLocalOfflineShellGui(forceBuiltinOfflineGui = false)
+        }.apply {
+            visibility = View.GONE
+        }
+
         val btnRow = LinearLayout(this).apply {
             orientation = if (isTv) LinearLayout.HORIZONTAL else LinearLayout.VERTICAL
             gravity = Gravity.START
-            setPadding(0, dp(18), 0, 0)
+            setPadding(0, dp(16), 0, 0)
         }
 
         val refreshCodeBtn = createCinemaButton("Neuen QR-Code erzeugen", primary = true) {
-            showNativeSasPairingOverlay(autoAdvanceToTdlibQr = autoAdvanceToTdlibQr)
+            showNativeSasPairingOverlay(
+                autoAdvanceToTdlibQr = autoAdvanceToTdlibQr,
+                autoAdvanceToInitialSync = autoAdvanceToInitialSync
+            )
+        }
+        val backToStep1Btn = createCinemaButton("← Schritt 1: Server-URL", primary = false) {
+            hidePairingOverlay()
+            showServerSetupScreen(canCancel = configuredServerOrigin != null)
         }
         val skipOrCloseBtn = createCinemaButton("Später / Schließen", primary = false) {
             hidePairingOverlay()
         }
 
-        if (isTv) {
-            btnRow.addView(refreshCodeBtn)
-            btnRow.addView(spaceView(dp(12)))
-            btnRow.addView(skipOrCloseBtn)
-        } else {
-            val mobileBtnLp = { topGap: Int ->
-                LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.MATCH_PARENT,
-                    LinearLayout.LayoutParams.WRAP_CONTENT
-                ).apply { topMargin = topGap }
-            }
-            btnRow.addView(refreshCodeBtn, mobileBtnLp(0))
-            btnRow.addView(skipOrCloseBtn, mobileBtnLp(dp(10)))
+        val fullWidthLp = { topGap: Int ->
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = topGap }
         }
 
-        card.addView(stepBadge)
+        if (isTv) {
+            btnRow.addView(refreshCodeBtn)
+            btnRow.addView(spaceView(dp(10)))
+            btnRow.addView(backToStep1Btn)
+            btnRow.addView(spaceView(dp(10)))
+            btnRow.addView(skipOrCloseBtn)
+        } else {
+            btnRow.addView(refreshCodeBtn, fullWidthLp(0))
+            btnRow.addView(backToStep1Btn, fullWidthLp(dp(10)))
+            btnRow.addView(skipOrCloseBtn, fullWidthLp(dp(10)))
+        }
+
+        card.addView(threeStepHeader)
         card.addView(titleView)
         card.addView(descView)
         card.addView(contentRow)
+        card.addView(pairingBotStartBtn, fullWidthLp(dp(12)))
+        card.addView(pairingOfflineBtn, fullWidthLp(dp(8)))
         card.addView(btnRow)
         outer.addView(card)
         pairingOverlay.addView(outer)
-        skipOrCloseBtn.requestFocus()
+        refreshCodeBtn.requestFocus()
 
         pairingPollJob = activityScope.launch {
             try {
@@ -1139,6 +1438,7 @@ class MainActivity : Activity() {
                     qrImageView.setImageBitmap(qrBmp)
                 }
                 pairingCodeView.text = "Pairing-Code: ${startResp.pairingCode}"
+                statusHintView.setTextColor(Color.parseColor("#38BDF8"))
                 statusHintView.text = "1. Scanne den QR-Code mit deinem Handy …"
 
                 while (isActive) {
@@ -1161,34 +1461,420 @@ class MainActivity : Activity() {
                             statusHintView.text = "Schlüsselbund (Key v${pollState.currentKeyVersion}) entschlüsselt & im Hardware-KeyStore gesichert!"
                             Toast.makeText(
                                 this@MainActivity,
-                                "TV-Kopplung erfolgreich! Starte Katalog-Sync …",
+                                "Kopplung erfolgreich! Starte Schritt 3: Erster Katalog-Sync …",
                                 Toast.LENGTH_SHORT
                             ).show()
-                            triggerBackgroundCatalogDeltaSync()
                             evaluateJsOnTrustedOrigin(
                                 "if(typeof window.__tpOnNativePaired==='function'){window.__tpOnNativePaired();}"
                             )
-                            delay(650L)
-                            if (autoAdvanceToTdlibQr && !isTdlibNativeAuthorized()) {
-                                showNativeTdlibQrOverlay()
+                            delay(450L)
+                            if (autoAdvanceToInitialSync) {
+                                showInitialCatalogSyncOverlay(
+                                    serverOrigin = origin,
+                                    offerTdlibAfterSync = autoAdvanceToTdlibQr
+                                )
                             } else {
-                                hidePairingOverlay()
-                                reloadOrLoadActiveUrl()
+                                triggerBackgroundCatalogDeltaSync()
+                                if (autoAdvanceToTdlibQr && !isTdlibNativeAuthorized()) {
+                                    showNativeTdlibQrOverlay()
+                                } else {
+                                    hidePairingOverlay()
+                                    reloadOrLoadActiveUrl()
+                                }
                             }
                             break
                         }
                         is TeleportAuthClient.PairingPollState.Expired -> {
                             statusHintView.setTextColor(Color.parseColor("#F87171"))
-                            statusHintView.text = "Pairing-Code abgelaufen. Wähle „Neuen QR-Code erzeugen“."
+                            statusHintView.text = "Der Pairing-Code ist abgelaufen. Wähle „Neuen QR-Code erzeugen“."
                             refreshCodeBtn.requestFocus()
                             break
                         }
                     }
                 }
             } catch (e: Exception) {
+                val translated = TeleportErrorTranslator.translateThrowable(
+                    throwable = e,
+                    fallbackBotUsername = authClient.getCachedBotUsername()
+                )
+                pairingErrorBotUsername = translated.botUsername
                 statusHintView.setTextColor(Color.parseColor("#F87171"))
-                statusHintView.text = "Pairing-Fehler: ${e.localizedMessage ?: "Verbindung fehlgeschlagen"}"
-                refreshCodeBtn.requestFocus()
+                statusHintView.text = translated.userMessage
+                pairingBotStartBtn.visibility = if (translated.showOpenBotStartButton) View.VISIBLE else View.GONE
+                pairingOfflineBtn.visibility = if (translated.showOfflineFallbackHint) View.VISIBLE else View.GONE
+                if (translated.showOpenBotStartButton) {
+                    pairingBotStartBtn.requestFocus()
+                } else {
+                    refreshCodeBtn.requestFocus()
+                }
+            }
+        }
+    }
+
+    /**
+     * Step 3 of the 3-Step First-Start Card:
+     * Initial Catalog Sync with live percentage ProgressBar & formatted title counters
+     * designed for large catalogs (32,000+ titles), with translated German errors & Touch/D-Pad controls.
+     */
+    private fun showInitialCatalogSyncOverlay(
+        serverOrigin: String,
+        offerTdlibAfterSync: Boolean = true
+    ) {
+        hidePairingOverlay()
+        stopLanQrSetupServer()
+        cancelScheduledAutoRetry()
+        initialSyncJob?.cancel()
+        initialSyncJob = null
+        initialSyncActive = true
+        isInitialSyncOverlayVisible = true
+        setupQrHostRef = null
+        setupUrlReceivedHandler = null
+        errorOverlay.visibility = View.GONE
+        setupOverlay.removeAllViews()
+        setupOverlay.visibility = View.VISIBLE
+        updateKeepScreenOnFlag()
+        updateStatusBarVisibility()
+
+        val isTv = ServerConfigStore.isTvPlatform(platformName)
+        val outer = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+            setPadding(dp(if (isTv) 24 else 16), dp(24), dp(if (isTv) 24 else 16), dp(32))
+            layoutParams = ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+        }
+
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#0F172A"))
+                cornerRadius = dp(18).toFloat()
+                setStroke(dp(2), Color.parseColor("#38BDF8"))
+            }
+            setPadding(dp(if (isTv) 24 else 18), dp(20), dp(if (isTv) 24 else 18), dp(20))
+            layoutParams = LinearLayout.LayoutParams(
+                if (isTv) dp(720) else LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+        }
+
+        val threeStepHeader = buildOnboardingThreeStepHeader(activeStep = 3)
+
+        val titleView = TextView(this).apply {
+            text = "Schritt 3: Erster Katalog-Sync"
+            setTextColor(Color.WHITE)
+            textSize = if (isTv) 22f else 20f
+            typeface = Typeface.DEFAULT_BOLD
+        }
+        val subtitleView = TextView(this).apply {
+            text = "Deine verschlüsselte Mediathek wird seitenweise geladen und lokal im SQLCipher-Tresor indiziert. Auch große Kataloge (32.000+ Titel) bleiben dabei flüssig und jederzeit fortsetzbar."
+            setTextColor(Color.parseColor("#CBD5E1"))
+            textSize = 13.5f
+            setPadding(0, dp(6), 0, dp(16))
+        }
+
+        val progressCard = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#060A14"))
+                cornerRadius = dp(14).toFloat()
+                setStroke(dp(1), Color.parseColor("#1E3A8A"))
+            }
+            setPadding(dp(16), dp(16), dp(16), dp(16))
+        }
+
+        val percentHeaderRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val phaseLabelView = TextView(this).apply {
+            text = "Verbinde mit Server …"
+            setTextColor(Color.parseColor("#38BDF8"))
+            textSize = 14.5f
+            typeface = Typeface.DEFAULT_BOLD
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        val percentBadgeView = TextView(this).apply {
+            text = "0 %"
+            setTextColor(Color.WHITE)
+            textSize = 20f
+            typeface = Typeface.MONOSPACE
+        }
+        percentHeaderRow.addView(phaseLabelView)
+        percentHeaderRow.addView(percentBadgeView)
+
+        val syncProgressBar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
+            max = 100
+            progress = 0
+            isIndeterminate = true
+            progressTintList = ColorStateList.valueOf(Color.parseColor("#38BDF8"))
+            indeterminateTintList = ColorStateList.valueOf(Color.parseColor("#38BDF8"))
+            progressBackgroundTintList = ColorStateList.valueOf(Color.parseColor("#1E293B"))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                dp(16)
+            ).apply {
+                topMargin = dp(10)
+                bottomMargin = dp(10)
+            }
+        }
+
+        val counterDetailView = TextView(this).apply {
+            text = "Starte ersten Delta-Sync …"
+            setTextColor(Color.parseColor("#94A3B8"))
+            textSize = 13f
+        }
+
+        progressCard.addView(percentHeaderRow)
+        progressCard.addView(syncProgressBar)
+        progressCard.addView(counterDetailView)
+
+        val errorBannerView = TextView(this).apply {
+            visibility = View.GONE
+            setTextColor(Color.parseColor("#FCA5A5"))
+            textSize = 13.5f
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#2A1215"))
+                cornerRadius = dp(10).toFloat()
+                setStroke(dp(1), Color.parseColor("#EF4444"))
+            }
+            setPadding(dp(14), dp(10), dp(14), dp(10))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                topMargin = dp(12)
+            }
+        }
+
+        var syncErrorBotUsername: String? = null
+        val botStartBtn = createCinemaButton(
+            TeleportErrorTranslator.LABEL_OPEN_BOT_START_BUTTON,
+            primary = true
+        ) {
+            openTelegramBotStartAction(syncErrorBotUsername)
+        }.apply {
+            visibility = View.GONE
+        }
+
+        val fullWidthLp = { topGap: Int ->
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = topGap }
+        }
+
+        lateinit var openLibraryBtn: Button
+        lateinit var retrySyncBtn: Button
+        lateinit var tdlibOptionalBtn: Button
+        lateinit var backgroundContinueBtn: Button
+
+        fun closeStep3AndOpenLibrary(continueInBackground: Boolean) {
+            initialSyncActive = false
+            isInitialSyncOverlayVisible = false
+            initialSyncJob?.cancel()
+            initialSyncJob = null
+            if (continueInBackground) {
+                triggerBackgroundCatalogDeltaSync(showFeedbackOnError = false)
+            }
+            setupOverlay.removeAllViews()
+            setupOverlay.visibility = View.GONE
+            updateKeepScreenOnFlag()
+            updateStatusBarVisibility()
+            reloadOrLoadActiveUrl()
+        }
+
+        openLibraryBtn = createCinemaButton("Mediathek öffnen", primary = true) {
+            closeStep3AndOpenLibrary(continueInBackground = false)
+        }.apply {
+            visibility = View.GONE
+        }
+
+        retrySyncBtn = createCinemaButton("Erneut versuchen", primary = true) {
+            showInitialCatalogSyncOverlay(
+                serverOrigin = serverOrigin,
+                offerTdlibAfterSync = offerTdlibAfterSync
+            )
+        }.apply {
+            visibility = View.GONE
+        }
+
+        tdlibOptionalBtn = createCinemaButton("Optional: Telegram Direct-Stream (TDLib) einrichten", primary = false) {
+            initialSyncActive = false
+            isInitialSyncOverlayVisible = false
+            initialSyncJob?.cancel()
+            initialSyncJob = null
+            setupOverlay.removeAllViews()
+            setupOverlay.visibility = View.GONE
+            updateKeepScreenOnFlag()
+            updateStatusBarVisibility()
+            showNativeTdlibQrOverlay()
+        }.apply {
+            visibility = View.GONE
+        }
+
+        backgroundContinueBtn = createCinemaButton("Im Hintergrund weiter & Mediathek öffnen", primary = false) {
+            closeStep3AndOpenLibrary(continueInBackground = true)
+        }
+
+        card.addView(threeStepHeader)
+        card.addView(titleView)
+        card.addView(subtitleView)
+        card.addView(progressCard)
+        card.addView(errorBannerView)
+        card.addView(botStartBtn, fullWidthLp(dp(12)))
+        card.addView(openLibraryBtn, fullWidthLp(dp(14)))
+        card.addView(retrySyncBtn, fullWidthLp(dp(12)))
+        card.addView(tdlibOptionalBtn, fullWidthLp(dp(8)))
+        card.addView(backgroundContinueBtn, fullWidthLp(dp(10)))
+        outer.addView(card)
+        setupOverlay.addView(outer)
+        backgroundContinueBtn.requestFocus()
+
+        initialSyncJob = activityScope.launch {
+            var pagesBeforeRun = 0
+            var lastKnownTotal: Int? = null
+            try {
+                while (isActive) {
+                    var pagesInThisBatch = 0
+                    val res = catalogDb.runDeltaSync(
+                        serverUrl = serverOrigin,
+                        batchLimit = 200,
+                        maxPages = 500,
+                        onProgress = { upd ->
+                            pagesInThisBatch = upd.pageNumber
+                            if (upd.estimatedTotalItems != null && upd.estimatedTotalItems > 0) {
+                                lastKnownTotal = upd.estimatedTotalItems
+                            }
+                            val totalPageNum = pagesBeforeRun + upd.pageNumber
+                            mainHandler.post {
+                                if (isFinishing || isDestroyed || !initialSyncActive) return@post
+                                val pct = upd.percent
+                                if (pct != null) {
+                                    syncProgressBar.isIndeterminate = false
+                                    syncProgressBar.progress = pct.coerceIn(0, 100)
+                                    percentBadgeView.text = "$pct %"
+                                } else {
+                                    syncProgressBar.isIndeterminate = true
+                                    percentBadgeView.text = "…"
+                                }
+                                phaseLabelView.setTextColor(Color.parseColor("#38BDF8"))
+                                phaseLabelView.text = if (upd.hasMore) {
+                                    "Synchronisiere Katalog …"
+                                } else {
+                                    "Schließe Indexierung ab …"
+                                }
+                                val syncedFmt = formatCountDe(upd.syncedItemsCount)
+                                val estTotal = lastKnownTotal
+                                counterDetailView.text = if (estTotal != null && estTotal > 0) {
+                                    "$syncedFmt / ${formatCountDe(estTotal)} Titel lokal gesichert · Seite $totalPageNum"
+                                } else {
+                                    "$syncedFmt Titel lokal gesichert · Seite $totalPageNum"
+                                }
+                            }
+                        }
+                    )
+                    pagesBeforeRun += pagesInThisBatch
+
+                    if (res.status == "synced" && res.hasMore) {
+                        evaluateJsOnTrustedOrigin(
+                            "if(typeof window.__tpOnCatalogSynced==='function'){window.__tpOnCatalogSynced(${res.totalCatalogCount});}"
+                        )
+                        continue
+                    }
+
+                    initialSyncActive = false
+                    updateKeepScreenOnFlag()
+
+                    when (res.status) {
+                        "synced", "up_to_date_304" -> {
+                            syncProgressBar.isIndeterminate = false
+                            syncProgressBar.progress = 100
+                            percentBadgeView.text = "100 %"
+                            phaseLabelView.setTextColor(Color.parseColor("#34D399"))
+                            phaseLabelView.text = "✓ Erster Katalog-Sync abgeschlossen"
+                            counterDetailView.text = "${formatCountDe(res.totalCatalogCount)} Titel lokal verschlüsselt bereit."
+                            errorBannerView.visibility = View.GONE
+                            botStartBtn.visibility = View.GONE
+                            retrySyncBtn.visibility = View.GONE
+                            backgroundContinueBtn.visibility = View.GONE
+                            openLibraryBtn.visibility = View.VISIBLE
+                            if (offerTdlibAfterSync && !isTdlibNativeAuthorized()) {
+                                tdlibOptionalBtn.visibility = View.VISIBLE
+                            }
+                            evaluateJsOnTrustedOrigin(
+                                "if(typeof window.__tpOnCatalogSynced==='function'){window.__tpOnCatalogSynced(${res.totalCatalogCount});}"
+                            )
+                            openLibraryBtn.requestFocus()
+                        }
+                        "paused_low_storage" -> {
+                            syncProgressBar.isIndeterminate = false
+                            phaseLabelView.setTextColor(Color.parseColor("#FBBF24"))
+                            phaseLabelView.text = "Sync pausiert (Speicherplatz)"
+                            errorBannerView.text = res.errorMessage
+                                ?: "Weniger als 300 MB freier Speicher — Katalog-Sync wurde pausiert."
+                            errorBannerView.visibility = View.VISIBLE
+                            retrySyncBtn.visibility = View.VISIBLE
+                            backgroundContinueBtn.text = "Mediathek mit bisherigem Stand öffnen"
+                            retrySyncBtn.requestFocus()
+                        }
+                        else -> {
+                            syncProgressBar.isIndeterminate = false
+                            val translated = TeleportErrorTranslator.translateApiError(
+                                statusCode = res.httpStatusCode,
+                                errorCode = res.errorCode,
+                                rawBody = res.errorMessage,
+                                botUsername = res.botUsername ?: authClient.getCachedBotUsername()
+                            )
+                            syncErrorBotUsername = translated.botUsername
+                            phaseLabelView.setTextColor(Color.parseColor("#F87171"))
+                            phaseLabelView.text = "Sync unterbrochen"
+                            errorBannerView.text = translated.userMessage
+                            errorBannerView.visibility = View.VISIBLE
+                            botStartBtn.visibility = if (translated.showOpenBotStartButton) View.VISIBLE else View.GONE
+                            retrySyncBtn.visibility = View.VISIBLE
+                            backgroundContinueBtn.text = if (translated.showOfflineFallbackHint) {
+                                "Mediathek offline öffnen"
+                            } else {
+                                "Mediathek mit bisherigem Stand öffnen"
+                            }
+                            if (translated.showOpenBotStartButton) {
+                                botStartBtn.requestFocus()
+                            } else {
+                                retrySyncBtn.requestFocus()
+                            }
+                        }
+                    }
+                    break
+                }
+            } catch (e: Exception) {
+                if (!isActive || isFinishing || isDestroyed) return@launch
+                initialSyncActive = false
+                updateKeepScreenOnFlag()
+                syncProgressBar.isIndeterminate = false
+                val translated = TeleportErrorTranslator.translateThrowable(
+                    throwable = e,
+                    fallbackBotUsername = authClient.getCachedBotUsername()
+                )
+                syncErrorBotUsername = translated.botUsername
+                phaseLabelView.setTextColor(Color.parseColor("#F87171"))
+                phaseLabelView.text = "Sync fehlgeschlagen"
+                errorBannerView.text = translated.userMessage
+                errorBannerView.visibility = View.VISIBLE
+                botStartBtn.visibility = if (translated.showOpenBotStartButton) View.VISIBLE else View.GONE
+                retrySyncBtn.visibility = View.VISIBLE
+                backgroundContinueBtn.text = if (translated.showOfflineFallbackHint) {
+                    "Mediathek offline öffnen"
+                } else {
+                    "Mediathek öffnen"
+                }
+                if (translated.showOpenBotStartButton) {
+                    botStartBtn.requestFocus()
+                } else {
+                    retrySyncBtn.requestFocus()
+                }
             }
         }
     }
@@ -1355,13 +2041,28 @@ class MainActivity : Activity() {
         mainHandler.postDelayed(task, delayMs)
     }
 
-    private fun showErrorOverlay(message: String, allowAutoRetry: Boolean = false) {
+    private fun showErrorOverlay(
+        message: String,
+        allowAutoRetry: Boolean = false,
+        botUsername: String? = null
+    ) {
         mainHandler.post {
             if (isFinishing || isDestroyed) return@post
+            val translated = TeleportErrorTranslator.translateMessage(
+                rawMessage = message,
+                fallbackBotUsername = botUsername ?: authClient.getCachedBotUsername()
+            )
             lastErrorAllowAutoRetry = allowAutoRetry
-            errorMessageText.text = message
+            errorMessageText.text = translated.userMessage
+            errorBotStartUsername = translated.botUsername
+            errorBotStartBtn.visibility = if (translated.showOpenBotStartButton) View.VISIBLE else View.GONE
             errorOverlay.visibility = View.VISIBLE
-            errorRetryBtn.requestFocus()
+            updateStatusBarVisibility()
+            if (translated.showOpenBotStartButton) {
+                errorBotStartBtn.requestFocus()
+            } else {
+                errorRetryBtn.requestFocus()
+            }
             if (allowAutoRetry) {
                 scheduleAutoRetryIfEligible()
             } else {
@@ -1404,6 +2105,14 @@ class MainActivity : Activity() {
             setPadding(0, 0, 0, dp(16))
             visibility = View.GONE
         }
+        errorBotStartBtn = createCinemaButton(
+            TeleportErrorTranslator.LABEL_OPEN_BOT_START_BUTTON,
+            primary = true
+        ) {
+            openTelegramBotStartAction(errorBotStartUsername)
+        }.apply {
+            visibility = View.GONE
+        }
         val isTv = ServerConfigStore.isTvPlatform(platformName)
         val btnRow = LinearLayout(this).apply {
             orientation = if (isTv) LinearLayout.HORIZONTAL else LinearLayout.VERTICAL
@@ -1417,16 +2126,19 @@ class MainActivity : Activity() {
             autoRetryAttemptCount = 0
             cancelScheduledAutoRetry()
             errorOverlay.visibility = View.GONE
+            updateStatusBarVisibility()
             reloadOrLoadActiveUrl()
         }
         val offlineGuiBtn = createCinemaButton("Lokale Offline-GUI öffnen", primary = false) {
             cancelScheduledAutoRetry()
             errorOverlay.visibility = View.GONE
+            updateStatusBarVisibility()
             loadLocalOfflineShellGui(forceBuiltinOfflineGui = false)
         }
         val changeUrlBtn = createCinemaButton("Server-URL ändern", primary = false) {
             cancelScheduledAutoRetry()
             errorOverlay.visibility = View.GONE
+            updateStatusBarVisibility()
             showServerSetupScreen(canCancel = configuredServerOrigin != null)
         }
         val clearCacheBtn = createCinemaButton("Cache leeren", primary = false) {
@@ -1436,6 +2148,7 @@ class MainActivity : Activity() {
             TeleportImageCache.clearAllCaches(this)
             Toast.makeText(this, "WebView- & Poster-Cache geleert", Toast.LENGTH_SHORT).show()
             errorOverlay.visibility = View.GONE
+            updateStatusBarVisibility()
             reloadOrLoadActiveUrl()
         }
         if (isTv) {
@@ -1462,20 +2175,33 @@ class MainActivity : Activity() {
         box.addView(title)
         box.addView(errorMessageText)
         box.addView(errorRetryHintText)
+        box.addView(
+            errorBotStartBtn,
+            LinearLayout.LayoutParams(
+                if (isTv) LinearLayout.LayoutParams.WRAP_CONTENT else LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = dp(10) }
+        )
         box.addView(btnRow)
         return box
     }
 
     private fun showServerSetupScreen(canCancel: Boolean) {
         stopLanQrSetupServer()
+        initialSyncJob?.cancel()
+        initialSyncJob = null
+        initialSyncActive = false
+        isInitialSyncOverlayVisible = false
         cancelScheduledAutoRetry()
         errorOverlay.visibility = View.GONE
         setupOverlay.removeAllViews()
+        updateKeepScreenOnFlag()
 
+        val isTvSetup = ServerConfigStore.isTvPlatform(platformName)
         val outer = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_HORIZONTAL
-            setPadding(dp(24), dp(28), dp(24), dp(36))
+            setPadding(dp(if (isTvSetup) 24 else 16), dp(22), dp(if (isTvSetup) 24 else 16), dp(36))
             layoutParams = ViewGroup.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
@@ -1489,17 +2215,19 @@ class MainActivity : Activity() {
                 cornerRadius = dp(18).toFloat()
                 setStroke(dp(1), Color.parseColor("#38BDF8"))
             }
-            setPadding(dp(22), dp(22), dp(22), dp(22))
+            setPadding(dp(if (isTvSetup) 22 else 18), dp(20), dp(if (isTvSetup) 22 else 18), dp(20))
             layoutParams = LinearLayout.LayoutParams(
-                if (ServerConfigStore.isTvPlatform(platformName)) dp(700) else LinearLayout.LayoutParams.MATCH_PARENT,
+                if (isTvSetup) dp(720) else LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
             )
         }
 
+        val threeStepHeader = buildOnboardingThreeStepHeader(activeStep = 1)
+
         val heading = TextView(this).apply {
-            text = "TelePort verbinden (Schritt 1 / 3)"
+            text = "Willkommen bei TelePort · Schritt 1: Server-URL prüfen"
             setTextColor(Color.WHITE)
-            textSize = 24f
+            textSize = if (isTvSetup) 22f else 20f
             typeface = Typeface.DEFAULT_BOLD
         }
         val sub = TextView(this).apply {
@@ -1508,10 +2236,10 @@ class MainActivity : Activity() {
                 "AndroidTV" -> "Android TV"
                 else -> "Android Smartphone"
             }
-            text = "$devLabel · v${BuildConfig.VERSION_NAME} · Sende die Server-URL per QR-Code vom Handy (0 Tippen auf der Fernbedienung!) oder starte direkt im lokalen Offline-Modus."
+            text = "$devLabel · v${BuildConfig.VERSION_NAME} · In 3 Schritten startklar: 1. Server-URL prüfen → 2. QR/Code koppeln → 3. Erster Katalog-Sync. Auf TV kannst du die URL per Handy-QR ohne Tippen senden."
             setTextColor(Color.parseColor("#94A3B8"))
-            textSize = 14f
-            setPadding(0, dp(6), 0, dp(16))
+            textSize = 13.5f
+            setPadding(0, dp(6), 0, dp(14))
         }
 
         val urlInput = EditText(this).apply {
@@ -1523,12 +2251,11 @@ class MainActivity : Activity() {
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
             imeOptions = EditorInfo.IME_ACTION_DONE
             setSingleLine(true)
+            isFocusable = true
+            isFocusableInTouchMode = true
+            minimumHeight = dp(48)
             setPadding(dp(14), dp(12), dp(14), dp(12))
-            background = GradientDrawable().apply {
-                setColor(Color.parseColor("#060A14"))
-                cornerRadius = dp(10).toFloat()
-                setStroke(dp(1), Color.parseColor("#475569"))
-            }
+            background = createFocusCardDrawable("#060A14", "#475569", cornerDp = 10)
         }
 
         val feedbackText = TextView(this).apply {
@@ -1538,18 +2265,30 @@ class MainActivity : Activity() {
             setPadding(0, dp(8), 0, dp(10))
         }
 
+        var setupErrorBotUsername: String? = null
+        val setupBotStartBtn = createCinemaButton(
+            TeleportErrorTranslator.LABEL_OPEN_BOT_START_BUTTON,
+            primary = true
+        ) {
+            openTelegramBotStartAction(setupErrorBotUsername)
+        }.apply {
+            visibility = View.GONE
+        }
+
         lateinit var connectBtn: Button
         fun triggerConnect(rawUrl: String, @Suppress("UNUSED_PARAMETER") receivedFromPhoneQr: Boolean = false) {
             if (!connectBtn.isEnabled) return
             val normalized = ServerConfigStore.normalizeAndValidateHttpsUrl(rawUrl)
             if (normalized == null) {
+                setupBotStartBtn.visibility = View.GONE
                 feedbackText.setTextColor(Color.parseColor("#F87171"))
                 feedbackText.text = "Bitte eine gültige HTTPS-URL eingeben (z. B. https://dein-worker.workers.dev)."
                 return
             }
             connectBtn.isEnabled = false
+            setupBotStartBtn.visibility = View.GONE
             feedbackText.setTextColor(Color.parseColor("#38BDF8"))
-            feedbackText.text = "Prüfe GET /health & Clock-Offset auf $normalized …"
+            feedbackText.text = "Prüfe Erreichbarkeit (GET /health) & Uhrzeit auf $normalized …"
             Thread {
                 val (ok, msg) = ServerConfigStore.testServerReachability(normalized, this@MainActivity)
                 val previousOrigin = ServerConfigStore.extractOrigin(
@@ -1574,11 +2313,20 @@ class MainActivity : Activity() {
                     if (ok) {
                         ServerConfigStore.saveActiveUrl(this@MainActivity, normalized)
                         configuredServerOrigin = nextOrigin
-                        Toast.makeText(this@MainActivity, "Verbunden!", Toast.LENGTH_SHORT).show()
+                        Toast.makeText(this@MainActivity, "Server geprüft ✓ — weiter zu Schritt 2 …", Toast.LENGTH_SHORT).show()
                         loadTelePortUrl(normalized, autoStartWizardIfUnpaired = true)
                     } else {
+                        val translated = TeleportErrorTranslator.translateMessage(
+                            rawMessage = msg,
+                            fallbackBotUsername = authClient.getCachedBotUsername()
+                        )
+                        setupErrorBotUsername = translated.botUsername
                         feedbackText.setTextColor(Color.parseColor("#F87171"))
-                        feedbackText.text = "Verbindung fehlgeschlagen: $msg"
+                        feedbackText.text = translated.userMessage
+                        setupBotStartBtn.visibility = if (translated.showOpenBotStartButton) View.VISIBLE else View.GONE
+                        if (translated.showOpenBotStartButton) {
+                            setupBotStartBtn.requestFocus()
+                        }
                     }
                 }
             }.start()
@@ -1597,7 +2345,7 @@ class MainActivity : Activity() {
             }
         }
 
-        connectBtn = createCinemaButton("Verbinden & Speichern", primary = true) {
+        connectBtn = createCinemaButton("Server prüfen & weiter (Schritt 2)", primary = true) {
             triggerConnect(urlInput.text.toString(), receivedFromPhoneQr = false)
         }
 
@@ -1605,7 +2353,6 @@ class MainActivity : Activity() {
             loadLocalOfflineShellGui(forceBuiltinOfflineGui = false)
         }
 
-        val isTvSetup = ServerConfigStore.isTvPlatform(platformName)
         val actionRow = LinearLayout(this).apply {
             orientation = if (isTvSetup) LinearLayout.HORIZONTAL else LinearLayout.VERTICAL
             gravity = Gravity.START
@@ -1614,6 +2361,7 @@ class MainActivity : Activity() {
             createCinemaButton("Abbrechen", primary = false) {
                 stopLanQrSetupServer()
                 setupOverlay.visibility = View.GONE
+                updateStatusBarVisibility()
                 webView.requestFocus()
             }
         } else {
@@ -1641,10 +2389,18 @@ class MainActivity : Activity() {
             }
         }
 
+        card.addView(threeStepHeader)
         card.addView(heading)
         card.addView(sub)
         card.addView(urlInput)
         card.addView(feedbackText)
+        card.addView(
+            setupBotStartBtn,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = dp(10) }
+        )
         card.addView(actionRow)
 
         // Letzte Server-URLs (1-Klick-Wechsel)
@@ -1678,7 +2434,7 @@ class MainActivity : Activity() {
                 urlInput.setText(receivedUrl)
                 Toast.makeText(
                     this@MainActivity,
-                    "Server-URL vom Handy empfangen! Starte 2-Schritt-SAS-Pairing …",
+                    "Server-URL vom Handy empfangen! Starte Schritt 2 (QR/Code-Kopplung) …",
                     Toast.LENGTH_SHORT
                 ).show()
                 triggerConnect(receivedUrl, receivedFromPhoneQr = true)
@@ -1699,7 +2455,8 @@ class MainActivity : Activity() {
         outer.addView(card)
         setupOverlay.addView(outer)
         setupOverlay.visibility = View.VISIBLE
-        if (ServerConfigStore.isTvPlatform(platformName)) {
+        updateStatusBarVisibility()
+        if (isTvSetup) {
             connectBtn.requestFocus()
         } else {
             urlInput.requestFocus()
@@ -2190,7 +2947,7 @@ class MainActivity : Activity() {
             primary = false
         ) {
             dialog.dismiss()
-            triggerBackgroundCatalogDeltaSync()
+            triggerBackgroundCatalogDeltaSync(showFeedbackOnError = true)
             reloadOrLoadActiveUrl()
         }
         val offlineGuiCard = createActionCardButton(
@@ -2224,8 +2981,8 @@ class MainActivity : Activity() {
         container.addView(closeBtn, cardLp(dp(14)))
 
         dialog.setView(scroll)
-        dialog.window?.setBackgroundDrawableResource(android.R.color.transparent)
         dialog.show()
+        configureResponsiveDialogWindow(dialog)
         profilesCard.requestFocus()
     }
 
@@ -2315,8 +3072,8 @@ class MainActivity : Activity() {
 
         syncLabels()
         dialog.setView(scroll)
-        dialog.window?.setBackgroundDrawableResource(android.R.color.transparent)
         dialog.show()
+        configureResponsiveDialogWindow(dialog)
         nightBtn.requestFocus()
     }
 
@@ -2395,6 +3152,10 @@ class MainActivity : Activity() {
                     hint = "4-stellige FSK-PIN eingeben zum Entsperren"
                     setTextColor(Color.WHITE)
                     setHintTextColor(Color.parseColor("#64748B"))
+                    isSingleLine = true
+                    isFocusable = true
+                    isFocusableInTouchMode = true
+                    minimumHeight = dp(48)
                     inputType = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_VARIATION_PASSWORD
                     background = createFocusCardDrawable("#060A14", "#334155")
                     setPadding(dp(12), dp(10), dp(12), dp(10))
@@ -2439,6 +3200,9 @@ class MainActivity : Activity() {
                 setHintTextColor(Color.parseColor("#64748B"))
                 textSize = 14f
                 isSingleLine = true
+                isFocusable = true
+                isFocusableInTouchMode = true
+                minimumHeight = dp(48)
                 inputType = when {
                     num && pass -> InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_VARIATION_PASSWORD
                     num -> InputType.TYPE_CLASS_NUMBER
@@ -2510,8 +3274,9 @@ class MainActivity : Activity() {
 
         dialog.setView(scroll)
         dialog.window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
-        dialog.window?.setBackgroundDrawableResource(android.R.color.transparent)
         dialog.show()
+        configureResponsiveDialogWindow(dialog)
+        (listContainer.getChildAt(0) ?: closeBtn).requestFocus()
     }
 
     private fun openNativeOfflineAndLanDialog() {
@@ -2633,6 +3398,9 @@ class MainActivity : Activity() {
             setHintTextColor(Color.parseColor("#64748B"))
             textSize = 14f
             isSingleLine = true
+            isFocusable = true
+            isFocusableInTouchMode = true
+            minimumHeight = dp(48)
             background = createFocusCardDrawable("#060A14", "#334155")
             setPadding(dp(12), dp(9), dp(12), dp(9))
         }
@@ -2643,6 +3411,9 @@ class MainActivity : Activity() {
             setHintTextColor(Color.parseColor("#64748B"))
             textSize = 14f
             isSingleLine = true
+            isFocusable = true
+            isFocusableInTouchMode = true
+            minimumHeight = dp(48)
             inputType = InputType.TYPE_CLASS_NUMBER
             background = createFocusCardDrawable("#060A14", "#334155")
             setPadding(dp(12), dp(9), dp(12), dp(9))
@@ -2683,8 +3454,8 @@ class MainActivity : Activity() {
         container.addView(closeBtn, btnLp(dp(12)))
 
         dialog.setView(scroll)
-        dialog.window?.setBackgroundDrawableResource(android.R.color.transparent)
         dialog.show()
+        configureResponsiveDialogWindow(dialog)
         refreshOfflineLanUi()
         toggleLanBtn.requestFocus()
     }
@@ -2697,7 +3468,7 @@ class MainActivity : Activity() {
      * 4. Configure Wi-Fi requirement (`NetworkType.UNMETERED`) & Upload rate-limiter (`KB/s`) and inspect/resume open checkpoints.
      */
     private fun openNativeAdminUploaderAndVaultDialog() {
-        val dialog = AlertDialog.Builder(this).create()
+        val dialog = AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert).create()
         val scroll = ScrollView(this).apply {
             isFillViewport = true
         }
@@ -2739,16 +3510,13 @@ class MainActivity : Activity() {
                 isSingleLine = true
                 isFocusable = true
                 isFocusableInTouchMode = true
+                minimumHeight = dp(48)
                 inputType = when {
                     isPassword -> InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
                     isNumeric -> InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_SIGNED
                     else -> InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
                 }
-                background = GradientDrawable().apply {
-                    setColor(Color.parseColor("#060A14"))
-                    cornerRadius = dp(10).toFloat()
-                    setStroke(dp(1), Color.parseColor("#334155"))
-                }
+                background = createFocusCardDrawable("#060A14", "#334155", cornerDp = 10)
                 setPadding(dp(14), dp(10), dp(14), dp(10))
             }
         }
@@ -2933,6 +3701,9 @@ class MainActivity : Activity() {
                     if (kbpsVal > 0) "Tempo-Limit: $lbl ($kbpsVal KB/s)" else "Tempo-Limit: Unbegrenzt",
                     Toast.LENGTH_SHORT
                 ).show()
+            }.apply {
+                setPadding(dp(6), dp(10), dp(6), dp(10))
+                textSize = 13f
             }
             presetRow.addView(pBtn, presetLp())
         }
@@ -3204,8 +3975,8 @@ class MainActivity : Activity() {
             uploadDialogProgressText = null
         }
         dialog.window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
-        dialog.window?.setBackgroundDrawableResource(android.R.color.transparent)
         dialog.show()
+        configureResponsiveDialogWindow(dialog)
         reloadCheckpointsInPlace()
         unlockOrInitVaultBtn.requestFocus()
     }
@@ -3673,8 +4444,8 @@ class MainActivity : Activity() {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return
         if (checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED) return
         val prefs = getSharedPreferences(PREFS_TDLIB_STATE, Context.MODE_PRIVATE)
-        if (prefs.getBoolean(KEY_NOTIF_PERM_REQUESTED, false)) return
-        prefs.edit().putBoolean(KEY_NOTIF_PERM_REQUESTED, true).apply()
+        if (prefs.getBoolean(PREF_NOTIF_PERM_REQUESTED, false)) return
+        prefs.edit().putBoolean(PREF_NOTIF_PERM_REQUESTED, true).apply()
         mainHandler.post {
             if (isFinishing || isDestroyed) return@post
             try {
@@ -3689,7 +4460,11 @@ class MainActivity : Activity() {
 
     private fun resumeUploadCheckpointById(jobId: String): Boolean {
         val uploader = TdLibSinglePassUploader(this)
-        val cp = uploader.loadEncryptedCheckpoint(jobId) ?: return false
+        val cp = try {
+            uploader.loadEncryptedCheckpoint(jobId)
+        } catch (_clockErr: ClockNotSyncedException) {
+            return false
+        } ?: return false
         val wifiOnly = TdLibUploadWorker.isWifiOnlyRequired(this)
         val resumedSpec = cp.toUploadJobSpec(
             rateLimitOverrideKbps = TdLibUploadWorker.getUploadRateLimitKbps(this)
@@ -3955,6 +4730,18 @@ class MainActivity : Activity() {
         }.toString()
     }
 
+    private fun configureResponsiveDialogWindow(dialog: AlertDialog) {
+        val win = dialog.window ?: return
+        win.setBackgroundDrawableResource(android.R.color.transparent)
+        val screenW = resources.displayMetrics.widthPixels
+        val targetW = if (isTvPlatform()) {
+            minOf(dp(660), (screenW * 0.92f).toInt())
+        } else {
+            (screenW * 0.96f).toInt()
+        }
+        win.setLayout(targetW.coerceAtLeast(dp(280)), ViewGroup.LayoutParams.WRAP_CONTENT)
+    }
+
     private fun createCinemaButton(label: String, primary: Boolean, onClick: () -> Unit): Button {
         val normalBg = GradientDrawable().apply {
             setColor(if (primary) Color.parseColor("#0284C7") else Color.parseColor("#1E293B"))
@@ -3978,8 +4765,10 @@ class MainActivity : Activity() {
             textSize = 14.5f
             typeface = Typeface.DEFAULT_BOLD
             background = selector
+            minimumHeight = dp(48)
             setPadding(dp(16), dp(10), dp(16), dp(10))
             isFocusable = true
+            isFocusableInTouchMode = false
             setOnClickListener { onClick() }
         }
     }
@@ -4099,9 +4888,23 @@ class MainActivity : Activity() {
             return
         }
         if (setupOverlay.visibility == View.VISIBLE) {
+            if (isInitialSyncOverlayVisible) {
+                isInitialSyncOverlayVisible = false
+                initialSyncActive = false
+                initialSyncJob?.cancel()
+                initialSyncJob = null
+                setupOverlay.removeAllViews()
+                setupOverlay.visibility = View.GONE
+                updateKeepScreenOnFlag()
+                updateStatusBarVisibility()
+                triggerBackgroundCatalogDeltaSync(showFeedbackOnError = false)
+                webView.requestFocus()
+                return
+            }
             if (configuredServerOrigin != null) {
                 stopLanQrSetupServer()
                 setupOverlay.visibility = View.GONE
+                updateStatusBarVisibility()
                 webView.requestFocus()
                 return
             }
@@ -4164,7 +4967,7 @@ class MainActivity : Activity() {
         registerShakeDetectorIfMobile()
         webView.resumeTimers()
         webView.onResume()
-        if (setupOverlay.visibility == View.VISIBLE && lanQrSetupServer == null) {
+        if (setupOverlay.visibility == View.VISIBLE && !isInitialSyncOverlayVisible && lanQrSetupServer == null) {
             // Eingetippte URL im Eingabefeld behalten und nur den LAN-QR-Server lokal neu binden
             if (setupQrHostRef != null && setupUrlReceivedHandler != null) {
                 refreshLanQrSetupSectionInPlace()
@@ -4258,6 +5061,9 @@ class MainActivity : Activity() {
         shellLoadJob?.cancel()
         pairingPollJob?.cancel()
         deltaSyncJob?.cancel()
+        initialSyncJob?.cancel()
+        initialSyncActive = false
+        isInitialSyncOverlayVisible = false
         activeTdLibLoginDialog?.dismiss()
         activeTdLibLoginDialog = null
         activityScope.cancel()

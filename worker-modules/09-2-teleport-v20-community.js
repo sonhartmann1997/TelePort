@@ -469,14 +469,8 @@ async function handleTeleportV20CommunityRequest(request, url, env, _ctx, method
         401
       );
     }
-    const bindRes = await tpV1RunD1BatchWithRetry(rawDb, [
-      rawDb
-        .prepare(
-          "UPDATE guest_passes SET device_id = ?1 WHERE pass_id = ?2 AND is_revoked = 0 AND expires_at > ?3 AND (device_id = '' OR device_id = ?1)"
-        )
-        .bind(deviceId, String(gpRow.pass_id), now),
-    ]);
-    if (Number(bindRes?.[0]?.meta?.changes ?? 0) !== 1) {
+    const boundDeviceId = String(gpRow.device_id || "").trim();
+    if (boundDeviceId && boundDeviceId !== deviceId) {
       return tpV1JsonResponse(
         request,
         url,
@@ -484,6 +478,24 @@ async function handleTeleportV20CommunityRequest(request, url, env, _ctx, method
         { ok: false, error: "GUEST_PASS_BOUND_OTHER_DEVICE" },
         409
       );
+    }
+    if (!boundDeviceId) {
+      const bindRes = await tpV1RunD1BatchWithRetry(rawDb, [
+        rawDb
+          .prepare(
+            "UPDATE guest_passes SET device_id = ?1 WHERE pass_id = ?2 AND is_revoked = 0 AND expires_at > ?3 AND device_id = ''"
+          )
+          .bind(deviceId, String(gpRow.pass_id), now),
+      ]);
+      if (Number(bindRes?.[0]?.meta?.changes ?? 0) !== 1) {
+        return tpV1JsonResponse(
+          request,
+          url,
+          env,
+          { ok: false, error: "GUEST_PASS_BOUND_OTHER_DEVICE" },
+          409
+        );
+      }
     }
     const sessionToken = await tpV1SignToken(env, "tp1s", {
       uh: String(gpRow.owner_user_hash),

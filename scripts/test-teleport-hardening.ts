@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import vm from 'node:vm';
+import zlib from 'node:zlib';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createRequire } from 'node:module';
 import { webcrypto } from 'node:crypto';
@@ -28,7 +29,7 @@ import {
 } from '../src/crypto/teleport-crypto-v2';
 // eslint-disable-next-line @typescript-eslint/ban-ts-comment
 // @ts-ignore - ESM build script
-import { assembleWorkerFromModules } from './build-worker.mjs';
+import { assembleWorkerFromModules, extractStaticTmaAssets } from './build-worker.mjs';
 
 const CHUNK_200MB = 200 * 1024 * 1024; // 209_715_200 bytes
 
@@ -3163,18 +3164,23 @@ async function testPhase5AndroidFireTvTdlibAndMedia3Hardening(): Promise<void> {
   const playerAct = readKt('PlayerActivity.kt');
   const playerOnDestroyStart = playerAct.indexOf('override fun onDestroy()');
   const playerOnDestroyEnd =
-    playerOnDestroyStart >= 0 ? playerAct.indexOf('super.onDestroy()', playerOnDestroyStart) : -1;
+    playerOnDestroyStart >= 0 ? playerAct.indexOf('\n    // =', playerOnDestroyStart) : -1;
   const playerOnDestroyBody =
     playerOnDestroyStart >= 0 && playerOnDestroyEnd > playerOnDestroyStart
       ? playerAct.slice(playerOnDestroyStart, playerOnDestroyEnd)
       : '';
+  const zeroizeHelperStart = playerAct.indexOf('fun zeroizeCandidates(');
+  const zeroizeHelperBody =
+    zeroizeHelperStart >= 0 ? playerAct.slice(zeroizeHelperStart, zeroizeHelperStart + 700) : '';
+  const cleanupTarget =
+    playerOnDestroyBody.includes('zeroizeCandidates(sourcesList)') ? zeroizeHelperBody : playerOnDestroyBody;
   assert.ok(
-    /is\s+PlayableSourceCandidate\.SlabV2\s*->[\s\S]*?src\.manifest\.close\(\)/.test(playerOnDestroyBody) &&
+    /is\s+PlayableSourceCandidate\.SlabV2\s*->[\s\S]*?src\.manifest\.close\(\)/.test(cleanupTarget) &&
       /is\s+PlayableSourceCandidate\.LegacyV1\s*->[\s\S]*?src\.manifest\.streamKey\?\.let\s*\{[^}]*Arrays\.fill\([^)]*,\s*0\.toByte\(\)\)[^}]*\}/.test(
-        playerOnDestroyBody
+        cleanupTarget
       ) &&
       /is\s+PlayableSourceCandidate\.LegacyV1\s*->[\s\S]*?src\.manifest\.streamIv\?\.let\s*\{[^}]*Arrays\.fill\([^)]*,\s*0\.toByte\(\)\)[^}]*\}/.test(
-        playerOnDestroyBody
+        cleanupTarget
       ),
     'PlayerActivity.onDestroy() must close SlabV2 manifests and zero LegacyV1 streamKey/streamIv across sourcesList'
   );
@@ -4304,6 +4310,279 @@ async function testRound26DeepHardening(): Promise<void> {
   }
 }
 
+async function testRound27TmaIosErrorAndSecurityHardening(): Promise<void> {
+  const rootDir = process.cwd();
+  const { translateDeviceErrorToGerman } = await import('../src/crypto/teleport-keyring');
+  const vault = await import('../src/mtproto/tma-vault');
+
+  // 1. All 4 new Worker error codes yield actionable German hints in keyring + tma-vault + 08e
+  const requiredErrorCodes = [
+    'D1_DAILY_WRITE_LIMIT_EXCEEDED',
+    'PROTECT_CONTENT_ENABLED',
+    'BOT_MISSING_CHANNEL_ADMIN',
+    'BOT_CHAT_NOT_STARTED',
+  ] as const;
+
+  for (const code of requiredErrorCodes) {
+    assert.equal(
+      vault.extractKnownWorkerErrorCode({ error: code }),
+      code,
+      `extractKnownWorkerErrorCode must detect ${code} from object`
+    );
+    assert.equal(
+      vault.extractKnownWorkerErrorCode(new Error(`Worker Fehler: ${code}`)),
+      code,
+      `extractKnownWorkerErrorCode must detect ${code} from Error`
+    );
+    const vaultMsg = vault.formatTelePortWorkerErrorMessage({ error: code });
+    const keyringMsg = translateDeviceErrorToGerman(code);
+    assert.ok(
+      vaultMsg.length >= 35 && !vaultMsg.startsWith(code),
+      `tma-vault must translate ${code} into actionable German hint (got: ${vaultMsg})`
+    );
+    assert.ok(
+      keyringMsg.length >= 35 && !keyringMsg.startsWith(code),
+      `teleport-keyring must translate ${code} into actionable German hint (got: ${keyringMsg})`
+    );
+  }
+
+  const mod08e = fs.readFileSync(path.join(rootDir, 'worker-modules/08e-tma-js-detail-trailer.js'), 'utf8');
+  for (const code of requiredErrorCodes) {
+    assert.ok(mod08e.includes(code), `08e-tma-js-detail-trailer.js must explicitly handle ${code}`);
+  }
+  assert.ok(
+    mod08e.includes('preKnownWorkerErrCode') &&
+      mod08e.includes('formatTelePortWorkerErrorClient') &&
+      mod08e.indexOf('preKnownWorkerErrCode') < mod08e.indexOf('const isHtmlError'),
+    '08e apiFetchJson must intercept known Worker error codes before generic 5xx/HTML fallback'
+  );
+
+  // 2. iOS Safari/TMA: SecureStorage failure -> DeviceStorage encrypted fallback + ITP eviction recovery + clean wipe
+  const prevLocalStorage = (globalThis as any).localStorage;
+  const prevWindow = (globalThis as any).window;
+  const prevNavigator = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+  const lsMap = new Map<string, string>();
+  const devStore = new Map<string, string>();
+
+  (globalThis as any).localStorage = {
+    getItem: (k: string) => (lsMap.has(k) ? lsMap.get(k)! : null),
+    setItem: (k: string, v: string) => {
+      lsMap.set(k, String(v));
+    },
+    removeItem: (k: string) => {
+      lsMap.delete(k);
+    },
+    clear: () => lsMap.clear(),
+  };
+  if (!globalThis.crypto) {
+    (globalThis as any).crypto = webcrypto;
+  }
+
+  try {
+    (globalThis as any).window = {
+      dispatchEvent: () => true,
+      Telegram: {
+        WebApp: {
+          platform: 'ios',
+          isVersionAtLeast: (v: string) => v === '9.0',
+          SecureStorage: {
+            setItem: (_k: string, _val: string, cb: (err: any) => void) => cb(new Error('SecureStorage unavailable')),
+            getItem: (_k: string, cb: (err: any, res?: string) => void) => cb(new Error('SecureStorage unavailable')),
+            removeItem: (_k: string, cb: () => void) => cb(),
+          },
+          DeviceStorage: {
+            setItem: (k: string, val: string, cb: (err: any) => void) => {
+              devStore.set(k, val);
+              cb(null);
+            },
+            getItem: (k: string, cb: (err: any, res?: string) => void) => {
+              cb(null, devStore.get(k));
+            },
+            removeItem: (k: string, cb: () => void) => {
+              devStore.delete(k);
+              cb();
+            },
+          },
+        },
+      },
+    };
+
+    const apiId = 29876543;
+    const apiHash = 'fedcba9876543210fedcba9876543210';
+    await vault.clearCustomTgApiCredentials();
+    const saveRes = await vault.setCustomTgApiCredentials(apiId, apiHash);
+    assert.equal(saveRes.ok, true, 'DeviceStorage fallback save must succeed');
+
+    const lsRaw = lsMap.get('tp_v1_custom_tg_api_credentials_v1') || '';
+    const dsCipher = devStore.get('tp_v1_custom_tg_api_hash_enc_v2') || '';
+    const dsMeta = devStore.get('tp_v1_custom_tg_api_credentials_v1') || '';
+    assert.ok(dsMeta.length > 20, 'Safe v2 metadata must be mirrored to DeviceStorage under tp_v1_custom_tg_api_credentials_v1');
+    assert.ok(!lsRaw.includes(apiHash), 'Plaintext api_hash must NEVER appear in localStorage');
+    assert.ok(!dsCipher.includes(apiHash) && !dsMeta.includes(apiHash), 'Plaintext api_hash must NEVER appear in DeviceStorage');
+    const parsedLs = JSON.parse(lsRaw);
+    const parsedDsMeta = JSON.parse(dsMeta);
+    assert.equal(parsedLs.device_storage, true, 'Metadata record must flag device_storage fallback');
+    assert.equal(parsedDsMeta.device_storage, true, 'Mirrored DeviceStorage metadata must flag device_storage fallback');
+    assert.equal(parsedLs.encrypted_api_hash_b64u, undefined, 'Ciphertext must stay out of localStorage when stored in DeviceStorage');
+    assert.equal(parsedDsMeta.encrypted_api_hash_b64u, undefined, 'Ciphertext must not be duplicated into metadata record');
+    assert.ok(dsCipher.length > 24, 'Encrypted api_hash ciphertext must be stored in DeviceStorage');
+
+    const decNormal = await vault.getCustomTgApiCredentials();
+    assert.equal(decNormal?.custom_tg_api_id, apiId);
+    assert.equal(decNormal?.custom_tg_api_hash, apiHash);
+
+    // Force RAM cache invalidation via temporary empty read, then restore ONLY DeviceStorage (simulating evicted localStorage metadata)
+    const savedDsMeta = dsMeta;
+    const savedDsCipher = dsCipher;
+    lsMap.delete('tp_v1_custom_tg_api_credentials_v1');
+    devStore.clear();
+    assert.equal(await vault.getCustomTgApiCredentials(), null, 'Empty storages must clear RAM cache');
+    devStore.set('tp_v1_custom_tg_api_credentials_v1', savedDsMeta);
+    devStore.set('tp_v1_custom_tg_api_hash_enc_v2', savedDsCipher);
+    const decAfterMetaEvict = await vault.getCustomTgApiCredentials();
+    assert.equal(decAfterMetaEvict?.custom_tg_api_id, apiId, 'Metadata must recover from DeviceStorage after localStorage eviction without RAM cache');
+    assert.equal(decAfterMetaEvict?.custom_tg_api_hash, apiHash, 'api_hash must decrypt from DeviceStorage after localStorage eviction without RAM cache');
+
+    // Upgrading to SecureStorage must wipe stale DeviceStorage ciphertext
+    const secStoreUpgrade = new Map<string, string>();
+    (globalThis as any).window.Telegram.WebApp.SecureStorage = {
+      setItem: (k: string, val: string, cb: (err: any) => void) => {
+        secStoreUpgrade.set(k, val);
+        cb(null);
+      },
+      getItem: (k: string, cb: (err: any, res?: string) => void) => cb(null, secStoreUpgrade.get(k)),
+      removeItem: (k: string, cb: () => void) => {
+        secStoreUpgrade.delete(k);
+        cb();
+      },
+    };
+    const upgradedRes = await vault.setCustomTgApiCredentials(apiId, apiHash);
+    assert.equal(upgradedRes.ok, true);
+    assert.equal(
+      devStore.get('tp_v1_custom_tg_api_hash_enc_v2'),
+      undefined,
+      'Upgrading to SecureStorage must remove stale DeviceStorage ciphertext'
+    );
+
+    await vault.clearCustomTgApiCredentials();
+    assert.equal(secStoreUpgrade.get('tp_v1_custom_tg_api_hash_enc_v2'), undefined, 'clearCustomTgApiCredentials must wipe SecureStorage ciphertext');
+    assert.equal(devStore.get('tp_v1_custom_tg_api_hash_enc_v2'), undefined, 'clearCustomTgApiCredentials must wipe DeviceStorage ciphertext');
+    assert.equal(devStore.get('tp_v1_custom_tg_api_credentials_v1'), undefined, 'clearCustomTgApiCredentials must wipe DeviceStorage metadata');
+
+    // 3. iOS Safari/TMA MKV/DTS detection & required German message
+    assert.equal(vault.isIosSafariOrTmaBrowser(), true, 'Must detect Telegram.WebApp.platform=ios');
+    const requiredIosPhrase = 'Für MKV/DTS bitte die Android/Fire-TV-App nutzen oder MP4/H.264-Quelle wählen';
+
+    const iosMkvCheck = vault.checkBrowserCanPlaySource({
+      source_id: 'src_ios_mkv',
+      orig_mime_type: 'video/x-matroska',
+      codec: 'h264',
+    });
+    assert.equal(iosMkvCheck.playable, false, 'iOS Safari/TMA must block MKV playback cleanly');
+    assert.equal(iosMkvCheck.reason, 'mkv', 'iOS MKV check must report mkv reason');
+    assert.ok(
+      String(iosMkvCheck.notice || '').includes(requiredIosPhrase),
+      `iOS MKV notice must include required German hint (got: ${iosMkvCheck.notice})`
+    );
+
+    const iosDtsMaskCheck = vault.checkBrowserCanPlaySource({
+      source_id: 'src_ios_dts',
+      orig_mime_type: 'video/mp4',
+      codec: 'h264',
+      tech_mask_lo: 32, // Bit 5 = HAS_DTS
+    } as any);
+    assert.equal(iosDtsMaskCheck.playable, false, 'iOS Safari/TMA must block DTS (tech_mask_lo bit 5) cleanly');
+    assert.equal(iosDtsMaskCheck.reason, 'dts', 'iOS DTS check must report dts reason');
+    assert.ok(
+      String(iosDtsMaskCheck.notice || '').includes(requiredIosPhrase),
+      `iOS DTS notice must include required German hint (got: ${iosDtsMaskCheck.notice})`
+    );
+  } finally {
+    if (prevLocalStorage === undefined) delete (globalThis as any).localStorage;
+    else (globalThis as any).localStorage = prevLocalStorage;
+    if (prevWindow === undefined) delete (globalThis as any).window;
+    else (globalThis as any).window = prevWindow;
+    if (prevNavigator) Object.defineProperty(globalThis, 'navigator', prevNavigator);
+  }
+
+  // 4. Hard Security Rules: Zero forbidden DOM sinks, zero unescaped ${...} outside hardened bootstrap, strict CSP, Safe-Area Insets
+  const workerModulesDir = path.join(rootDir, 'worker-modules');
+  const tmaModuleFiles = fs
+    .readdirSync(workerModulesDir)
+    .filter((f) => /^08.*\.js$/i.test(f))
+    .sort();
+  assert.ok(tmaModuleFiles.length >= 10, 'Expected modular 08*.js TMA files');
+
+  const forbiddenDomSinkRe = /\.(?:innerHTML|outerHTML|insertAdjacentHTML)\b|\bdocument\.write\s*\(/;
+  const stripJsComments = (src: string) =>
+    src
+      .replace(/\/\*[\s\S]*?\*\//g, '')
+      .split(/\r?\n/)
+      .map((line) => line.replace(/^\s*\/\/.*$/, ''))
+      .join('\n');
+
+  for (const file of tmaModuleFiles) {
+    const raw = fs.readFileSync(path.join(workerModulesDir, file), 'utf8');
+    const noComments = stripJsComments(raw);
+    assert.ok(
+      !forbiddenDomSinkRe.test(noComments),
+      `${file} must contain ZERO .innerHTML/.outerHTML/.insertAdjacentHTML/document.write calls`
+    );
+
+    // Check unescaped ${...} inside HTML template literal (starting at `<!DOCTYPE html>` in 08a)
+    const lines = raw.split(/\r?\n/);
+    const startLineIdx =
+      file === '08a-tma-auth-shell.js'
+        ? Math.max(0, lines.findIndex((l) => l.includes('<!DOCTYPE html>')))
+        : 0;
+    for (let i = startLineIdx; i < lines.length; i++) {
+      const line = lines[i];
+      if (!/(?<!\\)(?:\\\\)*\$\{/.test(line)) continue;
+      if (file === '08c-tma-js-core-catalog.js' && i <= 14) {
+        assert.ok(
+          line.includes('replace(/</g'),
+          `08c bootstrap interpolation on line ${i + 1} must escape "<" against </script> breakout`
+        );
+        continue;
+      }
+      assert.fail(`Unexpected unescaped \${...} in ${file}:${i + 1}: ${line.trim()}`);
+    }
+  }
+
+  const vaultTsRaw = fs.readFileSync(path.join(rootDir, 'src/mtproto/tma-vault.ts'), 'utf8');
+  assert.ok(
+    !forbiddenDomSinkRe.test(stripJsComments(vaultTsRaw)),
+    'src/mtproto/tma-vault.ts must contain ZERO .innerHTML/.outerHTML/.insertAdjacentHTML/document.write calls'
+  );
+
+  const mod08a = fs.readFileSync(path.join(workerModulesDir, '08a-tma-auth-shell.js'), 'utf8');
+  const mod08b = fs.readFileSync(path.join(workerModulesDir, '08b-tma-css-hero-player.js'), 'utf8');
+  const mod08c = fs.readFileSync(path.join(workerModulesDir, '08c-tma-js-core-catalog.js'), 'utf8');
+  const mod08f = fs.readFileSync(path.join(workerModulesDir, '08f-tma-js-detail-modal-streams.js'), 'utf8');
+  const mod09 = fs.readFileSync(path.join(workerModulesDir, '09-tma-api-worker-export.js'), 'utf8');
+
+  assert.ok(mod08a.includes('viewport-fit=cover') && mod08a.includes('env(safe-area-inset-top, 0px)'), '08a must set viewport-fit=cover and safe-area-inset defaults');
+  assert.ok(mod08b.includes('@media (max-width: 390px)') && mod08b.includes('var(--tg-safe-bottom'), '08b must include narrow iPhone responsive rules and safe-area insets');
+  assert.ok(mod08c.includes('isTgBotApi90DeviceStorageAvailableClient') && mod08c.includes('env(safe-area-inset-bottom, 0px)'), '08c must include DeviceStorage fallback and preserve iOS safe-area insets');
+  assert.ok(mod08f.includes('Für MKV/DTS bitte die Android/Fire-TV-App nutzen oder MP4/H.264-Quelle wählen'), '08f must include exact German iOS MKV/DTS notice');
+  assert.ok(
+    mod09.includes("object-src 'none'") &&
+      mod09.includes("base-uri 'self'") &&
+      mod09.includes("frame-ancestors 'self' https://web.telegram.org https://*.telegram.org"),
+    '09-tma-api-worker-export.js must enforce strict CSP headers'
+  );
+
+  // 5. Slim assembled worker.js gzipped size must stay strictly < 1 MiB (Cloudflare Free Tier limit)
+  const assembled = assembleWorkerFromModules();
+  assert.ok(assembled && assembled.length > 1000, 'assembleWorkerFromModules must succeed');
+  const { slimWorkerCode } = await extractStaticTmaAssets(assembled, { minify: true });
+  const gzippedBytes = zlib.gzipSync(Buffer.from(slimWorkerCode, 'utf8'), { level: 9 }).byteLength;
+  assert.ok(
+    gzippedBytes < 1024 * 1024,
+    `Slim worker.js gzip size must remain strictly < 1 MiB (got ${gzippedBytes} bytes)`
+  );
+}
+
 async function main(): Promise<void> {
   await testCrossChunkAes256CtrTs();
   await testServiceWorkerCrossChunkAndSafari206Probe();
@@ -4324,6 +4603,7 @@ async function main(): Promise<void> {
   await testRound24DeepHardening();
   await testRound25DeepHardening();
   await testRound26DeepHardening();
+  await testRound27TmaIosErrorAndSecurityHardening();
   console.log('ALL TELEPORT HARDENING TS TESTS PASSED');
 }
 

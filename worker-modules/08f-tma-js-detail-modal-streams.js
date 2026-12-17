@@ -3583,9 +3583,21 @@
         return score;
       }
 
+      function isIosSafariOrTmaBrowserClient() {
+        try {
+          const tgPlat = String((window.Telegram && window.Telegram.WebApp && window.Telegram.WebApp.platform) || "").toLowerCase();
+          if (tgPlat === "ios") return true;
+          const ua = String((typeof navigator !== "undefined" && navigator.userAgent) || "");
+          if (/iP(?:hone|ad|od)/i.test(ua)) return true;
+          if (typeof navigator !== "undefined" && navigator.platform === "MacIntel" && Number(navigator.maxTouchPoints || 0) > 1) return true;
+        } catch (_e) {}
+        return false;
+      }
+
       function checkTelePortBrowserCanPlaySourceClient(source) {
-        const apkNotice = "Dieses Video-/Audio-Format (z. B. MKV, HEVC/H.265 oder Dolby AC3/DTS) wird im Web-Player nicht unterstützt. Bitte nutze für die direkte Wiedergabe die TelePort Android- oder Fire-TV-App.";
-        if (!source || typeof document === "undefined") return { playable: true };
+        const mkvDtsNotice = "Dieses MKV-/DTS-Video kann im iOS-/Web-Browser nicht nativ dekodiert werden. Für MKV/DTS bitte die Android/Fire-TV-App nutzen oder MP4/H.264-Quelle wählen.";
+        const apkNotice = "Dieses Video-/Audio-Format (z. B. MKV, HEVC/H.265 oder Dolby AC3/DTS) kann im Browser nicht nativ dekodiert werden. Für MKV/DTS bitte die Android/Fire-TV-App nutzen oder MP4/H.264-Quelle wählen.";
+        if (!source) return { playable: true };
         if (window.TelePortVault && typeof window.TelePortVault.checkBrowserCanPlaySource === "function") {
           return window.TelePortVault.checkBrowserCanPlaySource(source);
         }
@@ -3593,18 +3605,26 @@
         const rawCodec = String(source.codec || "").trim().toLowerCase();
         const rawHint = (rawMime + " " + rawCodec + " " + String(source.label || source.filename || "")).toLowerCase();
         const lowerMime = rawMime.toLowerCase();
+        const techMaskLo = Number(source.tech_mask_lo || 0);
+        const hasDtsBit = Number.isFinite(techMaskLo) && (techMaskLo & 32) !== 0;
+        const hasMkv = lowerMime.includes("matroska") || /\\bmkv\\b|\\.mkv\\b/.test(rawHint);
+        const hasDts = hasDtsBit || /\\bdts(?:c|e|h|l|-hd|-ma)?\\b/i.test(rawHint);
+        if (isIosSafariOrTmaBrowserClient() && (hasMkv || hasDts)) {
+          return { playable: false, reason: hasMkv ? "mkv" : "dts", notice: mkvDtsNotice };
+        }
+        if (typeof document === "undefined") return { playable: true };
         const probeEl = document.createElement("video");
         const canPlay = (m) => {
           try { return HTMLVideoElement.prototype.canPlayType.call(probeEl, m) || ""; } catch (_e) { return ""; }
         };
-        if (lowerMime.includes("matroska") || /\\bmkv\\b/.test(rawHint)) {
+        if (hasMkv) {
           if (!canPlay(rawMime || 'video/x-matroska; codecs="avc1.42E01E, mp4a.40.2"')) {
-            return { playable: false, reason: "mkv", notice: apkNotice };
+            return { playable: false, reason: "mkv", notice: mkvDtsNotice };
           }
         }
-        if (/\\bdts(?:c|e|h|l|-hd|-ma)?\\b/i.test(rawHint)) {
+        if (hasDts) {
           if (!canPlay('video/mp4; codecs="dts"') && !canPlay('video/mp4; codecs="mp4a.a9"')) {
-            return { playable: false, reason: "dts", notice: apkNotice };
+            return { playable: false, reason: "dts", notice: mkvDtsNotice };
           }
         }
         if (/\\bec-3\\b|\\beac3\\b|\\bdolby\\s*digital\\s*plus\\b/i.test(rawHint)) {
@@ -3632,7 +3652,7 @@
       window.checkTelePortBrowserCanPlaySourceClient = checkTelePortBrowserCanPlaySourceClient;
 
       function showTelePortWebCodecNoticeClient(noticeText, mediaTitle) {
-        const cleanMsg = String(noticeText || "Dieses Video-/Audio-Format (z. B. MKV, HEVC/H.265 oder Dolby AC3/DTS) wird im Web-Player nicht unterstützt. Bitte nutze die TelePort Android- oder Fire-TV-App.");
+        const cleanMsg = String(noticeText || "Dieses Video-/Audio-Format kann im Browser nicht nativ dekodiert werden. Für MKV/DTS bitte die Android/Fire-TV-App nutzen oder MP4/H.264-Quelle wählen.");
         showHudToast("⚠️ " + cleanMsg);
         if (typeof document === "undefined") return;
         const existing = document.getElementById("tpWebCodecHintOverlay");
@@ -3794,7 +3814,7 @@
             }
           }
           if (!fmtCheck.playable) {
-            const msg = fmtCheck.notice || "Dieses Video-/Audio-Format (z. B. MKV, HEVC/H.265 oder Dolby AC3/DTS) wird im Web-Player nicht unterstützt. Bitte nutze die TelePort Android- oder Fire-TV-App.";
+            const msg = fmtCheck.notice || "Dieses Video-/Audio-Format kann im Browser nicht nativ dekodiert werden. Für MKV/DTS bitte die Android/Fire-TV-App nutzen oder MP4/H.264-Quelle wählen.";
             showTelePortWebCodecNoticeClient(msg, titleStr);
             return true;
           }
@@ -3855,10 +3875,15 @@
           try {
             const playRes = await window.TelePortVault.playWebStream(playPayload);
             if (playRes && playRes.ok === false && playRes.error && !String(playRes.error).includes("ersetzt")) {
-              showHudToast("⚠️ " + String(playRes.error));
+              const formattedPlayResErr = typeof window.formatTelePortWorkerErrorClient === "function"
+                ? window.formatTelePortWorkerErrorClient(playRes, String(playRes.error))
+                : String(playRes.error);
+              showHudToast("⚠️ " + formattedPlayResErr);
             }
           } catch (playErr) {
-            const errMsg = String(playErr?.message || playErr || "Web-Stream konnte nicht gestartet werden.");
+            const errMsg = typeof window.formatTelePortWorkerErrorClient === "function"
+              ? window.formatTelePortWorkerErrorClient(playErr, String(playErr?.message || playErr || "Web-Stream konnte nicht gestartet werden."))
+              : String(playErr?.message || playErr || "Web-Stream konnte nicht gestartet werden.");
             if (!/abgebrochen/i.test(errMsg)) {
               showHudToast("⚠️ " + errMsg);
             }
@@ -3970,7 +3995,9 @@
             }
             if (isExplicitTpV1) {
               const v1ErrMsg = (v1Res && v1Res.error)
-                ? String(v1Res.error)
+                ? (typeof window.formatTelePortWorkerErrorClient === "function"
+                    ? window.formatTelePortWorkerErrorClient(v1Res, String(v1Res.error))
+                    : String(v1Res.error))
                 : "TelePort-Stream-Quelle konnte nicht geladen werden (Katalog-Schlüssel fehlt oder Server nicht erreichbar).";
               showHudToast("⚠️ " + v1ErrMsg);
               return;
@@ -4117,12 +4144,20 @@
               loadSeason(metaObj.seriesId, resolvedSeason, false, false);
             }
           } else {
-            showHudToast("⚠️ " + (r?.error || "Datei konnte nicht gesendet werden."));
+            const formattedSendErr = typeof window.formatTelePortWorkerErrorClient === "function"
+              ? window.formatTelePortWorkerErrorClient(r, r?.error || "Datei konnte nicht gesendet werden.")
+              : (r?.error || "Datei konnte nicht gesendet werden.");
+            showHudToast("⚠️ " + formattedSendErr);
           }
         } catch (err) {
           const st = Number(err?.httpStatus || 0);
           const waitSec = err?.retryAfterMs ? Math.max(1, Math.ceil(Number(err.retryAfterMs) / 1000)) : 0;
-          if (st === 429 || st === 503 || err?.isRateLimitOrHtml) {
+          const knownErrCode = typeof window.extractKnownWorkerErrorCodeClient === "function"
+            ? window.extractKnownWorkerErrorCodeClient(err)
+            : "";
+          if (knownErrCode) {
+            showHudToast("⚠️ " + window.formatTelePortWorkerErrorClient(err));
+          } else if (st === 429 || st === 503 || err?.isRateLimitOrHtml) {
             showHudToast("⏳ Server kurzzeitig überlastet" + (waitSec ? (" – bitte in ~" + waitSec + "s erneut versuchen.") : " – bitte kurz warten und erneut versuchen."));
           } else {
             showHudToast("⚠️ Versand fehlgeschlagen: " + String(err?.message || "Verbindungsfehler zum Server."));

@@ -968,6 +968,7 @@ class TdLibSinglePassUploader(
         }
 
     private fun getOrCreateCheckpointSecretKey(): SecretKey {
+        keystoreVault.ensureClockValidForExternalKeystore()
         val ks = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
         val existing = ks.getEntry(CHECKPOINT_KEYSTORE_ALIAS, null) as? KeyStore.SecretKeyEntry
         if (existing != null) {
@@ -1064,6 +1065,8 @@ class TdLibSinglePassUploader(
             } finally {
                 Arrays.fill(plainBytes, 0.toByte())
             }
+        } catch (e: TeleportKeystoreVault.Companion.ClockNotSyncedException) {
+            throw e
         } catch (_e: Exception) {
             null
         }

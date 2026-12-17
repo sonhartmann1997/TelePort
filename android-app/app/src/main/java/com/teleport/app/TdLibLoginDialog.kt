@@ -343,6 +343,7 @@ class TdLibLoginDialog(
             isSingleLine = true
             isFocusable = true
             isFocusableInTouchMode = true
+            minimumHeight = dp(48)
             background = createFocusableInputStateDrawable()
             setPadding(dp(16), dp(12), dp(16), dp(12))
             layoutParams = LinearLayout.LayoutParams(
@@ -921,7 +922,8 @@ class TdLibLoginDialog(
 
             is TdLibManager.AuthUiState.FatalError -> {
                 subtitleText.text = "TDLib-Verbindungsstatus"
-                showErrorBannerIfPresent(state.message)
+                val translated = TeleportErrorTranslator.translateMessage(state.message)
+                showErrorBannerIfPresent(translated.userMessage)
                 qrSectionContainer.visibility = View.GONE
                 inputSectionContainer.visibility = View.GONE
                 apiCredentialsSectionContainer.visibility = View.GONE
@@ -947,6 +949,7 @@ class TdLibLoginDialog(
             isAllCaps = false
             isFocusable = true
             isFocusableInTouchMode = false
+            minimumHeight = dp(48)
             setTextColor(Color.WHITE)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
             typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)

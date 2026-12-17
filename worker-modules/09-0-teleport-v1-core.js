@@ -558,6 +558,33 @@ function tpV1GenerateRandomB64u(byteLen = 16) {
   return tpV1BytesToB64u(rand);
 }
 
+const TP_V1_LAST_SEEN_THROTTLE_MS = 15 * 60 * 1000;
+const TP_V1_LAST_USED_THROTTLE_MS = 5 * 60 * 1000;
+const TP_V1_D1_WRITE_LIMIT_DETAIL =
+  "Cloudflare D1 Free-Tier Tages-Schreiblimit erreicht (Reset um 00:00 UTC / 01:00 MEZ).";
+
+function tpV1IsD1DailyWriteLimitError(err) {
+  const msg = String(err?.message || err?.cause?.message || err || "");
+  return /free tier daily row write limit|daily.*row.*write.*limit|daily.*write.*limit|D1_DAILY_WRITE_LIMIT_EXCEEDED/i.test(
+    msg
+  );
+}
+
+function tpV1D1DailyWriteLimitResponse(request, url, env) {
+  return tpV1JsonResponse(
+    request,
+    url,
+    env,
+    {
+      ok: false,
+      error: "D1_DAILY_WRITE_LIMIT_EXCEEDED",
+      detail: TP_V1_D1_WRITE_LIMIT_DETAIL,
+    },
+    503,
+    { "Retry-After": "300" }
+  );
+}
+
 async function tpV1GetReadyDb(env) {
   const rawDb =
     typeof getRawD1Binding === "function"
@@ -567,7 +594,9 @@ async function tpV1GetReadyDb(env) {
   if (typeof ensureTeleportV1Schema === "function") {
     try {
       await ensureTeleportV1Schema(env);
-    } catch {}
+    } catch (err) {
+      if (tpV1IsD1DailyWriteLimitError(err)) throw err;
+    }
   }
   return rawDb;
 }
@@ -613,8 +642,8 @@ async function tpV1ResolveAuthenticatedCaller(request, env, rawDb, bodyObj = nul
       const effectiveDeviceId = String(tok.did || reqDeviceId || "").trim();
       const row = await tpV1QueryAuthRowWithBotsMaskFallback(
         rawDb,
-        "SELECT u.user_hash, u.role, u.status, u.started_bots_mask, d.device_id AS matched_device_id, d.delivery_tg_hash, d.revoked_at AS device_revoked_at, m.current_key_version, m.min_write_key_version, m.db_epoch_id, m.catalog_revision_id FROM allowed_users u LEFT JOIN user_devices d ON d.user_hash = u.user_hash AND d.device_id = ?2 LEFT JOIN system_meta m ON m.id = 1 WHERE u.user_hash = ?1",
-        "SELECT u.user_hash, u.role, u.status, d.device_id AS matched_device_id, d.delivery_tg_hash, d.revoked_at AS device_revoked_at, m.current_key_version, m.min_write_key_version, m.db_epoch_id, m.catalog_revision_id FROM allowed_users u LEFT JOIN user_devices d ON d.user_hash = u.user_hash AND d.device_id = ?2 LEFT JOIN system_meta m ON m.id = 1 WHERE u.user_hash = ?1",
+        "SELECT u.user_hash, u.role, u.status, u.started_bots_mask, d.device_id AS matched_device_id, d.delivery_tg_hash, d.last_seen_at AS device_last_seen_at, d.revoked_at AS device_revoked_at, m.current_key_version, m.min_write_key_version, m.db_epoch_id, m.catalog_revision_id FROM allowed_users u LEFT JOIN user_devices d ON d.user_hash = u.user_hash AND d.device_id = ?2 LEFT JOIN system_meta m ON m.id = 1 WHERE u.user_hash = ?1",
+        "SELECT u.user_hash, u.role, u.status, d.device_id AS matched_device_id, d.delivery_tg_hash, d.last_seen_at AS device_last_seen_at, d.revoked_at AS device_revoked_at, m.current_key_version, m.min_write_key_version, m.db_epoch_id, m.catalog_revision_id FROM allowed_users u LEFT JOIN user_devices d ON d.user_hash = u.user_hash AND d.device_id = ?2 LEFT JOIN system_meta m ON m.id = 1 WHERE u.user_hash = ?1",
         [String(tok.uh), effectiveDeviceId]
       );
       const isTmaBootToken = Boolean(tok.tma);
@@ -687,6 +716,8 @@ async function tpV1ResolveAuthenticatedCaller(request, env, rawDb, bodyObj = nul
           status: String(row.status),
           shadow_quarantine: row.status === "shadow_quarantine",
           device_id: effectiveDeviceId,
+          device_matched: Boolean(row.matched_device_id && row.device_revoked_at === null),
+          device_last_seen_at: Number(row.device_last_seen_at || 0),
           delivery_tg_hash: effectiveDeviceId ? String(row.delivery_tg_hash ?? "") : undefined,
           started_bots_mask:
             row.started_bots_mask !== undefined && row.started_bots_mask !== null
@@ -728,8 +759,8 @@ async function tpV1ResolveAuthenticatedCaller(request, env, rawDb, bodyObj = nul
       const userHash = await tpV1ComputeUserHash(env, verifiedTg.telegramId);
       const row = await tpV1QueryAuthRowWithBotsMaskFallback(
         rawDb,
-        "SELECT u.user_hash, u.role, u.status, u.started_bots_mask, d.delivery_tg_hash, m.current_key_version, m.min_write_key_version, m.db_epoch_id, m.catalog_revision_id FROM allowed_users u LEFT JOIN user_devices d ON d.user_hash = u.user_hash AND d.device_id = ?2 AND d.revoked_at IS NULL LEFT JOIN system_meta m ON m.id = 1 WHERE u.user_hash = ?1",
-        "SELECT u.user_hash, u.role, u.status, d.delivery_tg_hash, m.current_key_version, m.min_write_key_version, m.db_epoch_id, m.catalog_revision_id FROM allowed_users u LEFT JOIN user_devices d ON d.user_hash = u.user_hash AND d.device_id = ?2 AND d.revoked_at IS NULL LEFT JOIN system_meta m ON m.id = 1 WHERE u.user_hash = ?1",
+        "SELECT u.user_hash, u.role, u.status, u.started_bots_mask, d.device_id AS matched_device_id, d.delivery_tg_hash, d.last_seen_at AS device_last_seen_at, m.current_key_version, m.min_write_key_version, m.db_epoch_id, m.catalog_revision_id FROM allowed_users u LEFT JOIN user_devices d ON d.user_hash = u.user_hash AND d.device_id = ?2 AND d.revoked_at IS NULL LEFT JOIN system_meta m ON m.id = 1 WHERE u.user_hash = ?1",
+        "SELECT u.user_hash, u.role, u.status, d.device_id AS matched_device_id, d.delivery_tg_hash, d.last_seen_at AS device_last_seen_at, m.current_key_version, m.min_write_key_version, m.db_epoch_id, m.catalog_revision_id FROM allowed_users u LEFT JOIN user_devices d ON d.user_hash = u.user_hash AND d.device_id = ?2 AND d.revoked_at IS NULL LEFT JOIN system_meta m ON m.id = 1 WHERE u.user_hash = ?1",
         [userHash, reqDeviceId]
       );
       if (row && (row.status === "active" || row.status === "shadow_quarantine")) {
@@ -739,6 +770,8 @@ async function tpV1ResolveAuthenticatedCaller(request, env, rawDb, bodyObj = nul
           status: String(row.status),
           shadow_quarantine: row.status === "shadow_quarantine",
           device_id: reqDeviceId,
+          device_matched: Boolean(row.matched_device_id),
+          device_last_seen_at: Number(row.device_last_seen_at || 0),
           delivery_tg_hash: reqDeviceId ? String(row.delivery_tg_hash ?? "") : undefined,
           started_bots_mask:
             row.started_bots_mask !== undefined && row.started_bots_mask !== null
@@ -1092,7 +1125,15 @@ async function tpV1VerifyAdminEd25519Gate(request, url, env, rawDb, rawBodyBytes
       )
       .bind(namespacedNonce, now + 300000, now)
       .run();
-  } catch {
+  } catch (err) {
+    if (tpV1IsD1DailyWriteLimitError(err)) {
+      return {
+        ok: false,
+        status: 503,
+        error: "D1_DAILY_WRITE_LIMIT_EXCEEDED",
+        detail: TP_V1_D1_WRITE_LIMIT_DETAIL,
+      };
+    }
     return { ok: false, status: 409, error: "ADMIN_NONCE_REPLAYED" };
   }
   return { ok: true };
@@ -1113,6 +1154,9 @@ async function handleTeleportV1CoreRequest(request, url, env, ctx) {
         { ok: false, error: "SERVER_MISCONFIGURED_PEPPER" },
         500
       );
+    }
+    if (tpV1IsD1DailyWriteLimitError(err)) {
+      return tpV1D1DailyWriteLimitResponse(request, url, env);
     }
     throw err;
   }
@@ -1141,15 +1185,21 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
         }
         const meshDb = await tpV1GetReadyDb(env);
         const meshRes = meshDb
-          ? await tpV15VerifyTpMeshEnvelope(msgTxt, env, meshDb).catch(() => ({ ok: false }))
+          ? await tpV15VerifyTpMeshEnvelope(msgTxt, env, meshDb).catch((err) => {
+              if (tpV1IsD1DailyWriteLimitError(err)) throw err;
+              return { ok: false };
+            })
           : { ok: false };
         if (meshRes.ok) {
           let ingestRes = { ingested: false, reason: "NO_DOCUMENT" };
           if (upd.message.document && upd.message.document.file_id && meshDb) {
-            ingestRes = await tpV15IngestTpMeshDocument(env, meshDb, upd.message.document, meshRes).catch((e) => ({
-              ingested: false,
-              reason: String(e?.message || "INGEST_ERR").slice(0, 120),
-            }));
+            ingestRes = await tpV15IngestTpMeshDocument(env, meshDb, upd.message.document, meshRes).catch((e) => {
+              if (tpV1IsD1DailyWriteLimitError(e)) throw e;
+              return {
+                ingested: false,
+                reason: String(e?.message || "INGEST_ERR").slice(0, 120),
+              };
+            });
           }
           return tpV1JsonResponse(
             request,
@@ -1181,7 +1231,10 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
           const hookDb = await tpV1GetReadyDb(env);
           const tgUid = String(upd.message.from.id);
           const redeemRes = hookDb
-            ? await tpV2RedeemInviteToken(hookDb, env, startMatch[1], tgUid).catch(() => ({ ok: false }))
+            ? await tpV2RedeemInviteToken(hookDb, env, startMatch[1], tgUid).catch((err) => {
+                if (tpV1IsD1DailyWriteLimitError(err)) throw err;
+                return { ok: false };
+              })
             : { ok: false };
           const botToken = String(env?.BOT_TOKEN || env?.TELEGRAM_BOT_TOKEN || "").trim();
           const chatId = upd.message?.chat?.id ?? upd.message.from.id;
@@ -1447,7 +1500,10 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
           )
           .bind(tmaReplayNonce, tmaNow + 360000, tmaNow)
           .run();
-      } catch {
+      } catch (err) {
+        if (tpV1IsD1DailyWriteLimitError(err)) {
+          return tpV1D1DailyWriteLimitResponse(request, url, env);
+        }
         return tpV1JsonResponse(
           request,
           url,
@@ -1497,7 +1553,26 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
               .map((s) => s.trim())
               .filter(Boolean)
           );
-    if (adminIdSet.has(String(verifiedTelegramId))) {
+    // V2 (5.1) Weg A: 1-Klick Mini-App startapp=inv_<token> (HMAC-SHA256-geprüft durch Telegram initData)
+    if (verifiedTg?.startParam && verifiedTg.startParam.startsWith("inv_")) {
+      await tpV2RedeemInviteToken(rawDb, env, verifiedTg.startParam, verifiedTelegramId).catch((err) => {
+        if (tpV1IsD1DailyWriteLimitError(err)) throw err;
+        return null;
+      });
+    }
+
+    const fetchAuthSummaryRow = async () => {
+      if (typeof countD1Subrequest === "function") countD1Subrequest();
+      return await rawDb
+        .prepare(
+          "SELECT u.user_hash, u.role, u.status, m.db_epoch_id, m.current_key_version, m.min_write_key_version, (SELECT COUNT(1) FROM user_devices d WHERE d.user_hash = u.user_hash AND d.revoked_at IS NULL) AS active_device_count, (SELECT COUNT(1) FROM key_envelopes k WHERE k.user_hash = u.user_hash AND k.key_version = COALESCE(m.current_key_version, 1) AND k.status = 'active') AS active_key_count, (SELECT COUNT(1) FROM key_envelopes) AS total_key_envelopes FROM allowed_users u LEFT JOIN system_meta m ON m.id = 1 WHERE u.user_hash = ?1"
+        )
+        .bind(userHash)
+        .first();
+    };
+
+    let row = await fetchAuthSummaryRow();
+    if (!row && adminIdSet.has(String(verifiedTelegramId))) {
       try {
         if (typeof countD1Subrequest === "function") countD1Subrequest();
         await rawDb
@@ -1506,21 +1581,13 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
           )
           .bind(userHash, now)
           .run();
-      } catch {}
+      } catch (err) {
+        if (tpV1IsD1DailyWriteLimitError(err)) {
+          return tpV1D1DailyWriteLimitResponse(request, url, env);
+        }
+      }
+      row = await fetchAuthSummaryRow();
     }
-
-    // V2 (5.1) Weg A: 1-Klick Mini-App startapp=inv_<token> (HMAC-SHA256-geprüft durch Telegram initData)
-    if (verifiedTg?.startParam && verifiedTg.startParam.startsWith("inv_")) {
-      await tpV2RedeemInviteToken(rawDb, env, verifiedTg.startParam, verifiedTelegramId).catch(() => null);
-    }
-
-    if (typeof countD1Subrequest === "function") countD1Subrequest();
-    const row = await rawDb
-      .prepare(
-        "SELECT u.user_hash, u.role, u.status, m.db_epoch_id, m.current_key_version, m.min_write_key_version, (SELECT COUNT(1) FROM user_devices d WHERE d.user_hash = u.user_hash AND d.revoked_at IS NULL) AS active_device_count, (SELECT COUNT(1) FROM key_envelopes k WHERE k.user_hash = u.user_hash AND k.key_version = COALESCE(m.current_key_version, 1) AND k.status = 'active') AS active_key_count, (SELECT COUNT(1) FROM key_envelopes) AS total_key_envelopes FROM allowed_users u LEFT JOIN system_meta m ON m.id = 1 WHERE u.user_hash = ?1"
-      )
-      .bind(userHash)
-      .first();
 
     if (!row || row.status !== "active") {
       return tpV1JsonResponse(
@@ -2599,7 +2666,7 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
     if (typeof countD1Subrequest === "function") countD1Subrequest();
     const row = await rawDb
       .prepare(
-        "SELECT u.user_hash, u.role, u.status, d.device_id, d.platform, d.device_pubkey_b64u, d.wrapped_user_key_b64u, d.revoked_at, k.wrapped_app_key_b64u, m.db_epoch_id, m.current_key_version, m.min_write_key_version FROM allowed_users u JOIN user_devices d ON d.user_hash = u.user_hash AND d.device_id = ?2 LEFT JOIN system_meta m ON m.id = 1 LEFT JOIN key_envelopes k ON k.user_hash = u.user_hash AND k.device_id = d.device_id AND k.key_version = m.current_key_version AND k.status = 'active' WHERE u.user_hash = ?1"
+        "SELECT u.user_hash, u.role, u.status, d.device_id, d.platform, d.device_pubkey_b64u, d.wrapped_user_key_b64u, d.revoked_at, d.last_seen_at, EXISTS(SELECT 1 FROM pairing_sessions p WHERE p.user_hash = u.user_hash AND p.device_id = d.device_id AND p.status = 'approved') AS has_approved_pairing, k.wrapped_app_key_b64u, m.db_epoch_id, m.current_key_version, m.min_write_key_version FROM allowed_users u JOIN user_devices d ON d.user_hash = u.user_hash AND d.device_id = ?2 LEFT JOIN system_meta m ON m.id = 1 LEFT JOIN key_envelopes k ON k.user_hash = u.user_hash AND k.device_id = d.device_id AND k.key_version = m.current_key_version AND k.status = 'active' WHERE u.user_hash = ?1"
       )
       .bind(String(ticket.uh), String(ticket.did))
       .first();
@@ -2648,7 +2715,10 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
         )
         .bind(`apk_${ticket.jti}`, String(ticket.uh), Number(ticket.exp) + 60000, now)
         .run();
-    } catch {
+    } catch (err) {
+      if (tpV1IsD1DailyWriteLimitError(err)) {
+        return tpV1D1DailyWriteLimitResponse(request, url, env);
+      }
       return tpV1JsonResponse(
         request,
         url,
@@ -2658,13 +2728,21 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
       );
     }
 
-    if (typeof countD1Subrequest === "function") countD1Subrequest();
-    await rawDb
-      .prepare("UPDATE user_devices SET last_seen_at = ?1 WHERE user_hash = ?2 AND device_id = ?3")
-      .bind(now, String(ticket.uh), String(ticket.did))
-      .run();
+    const prevLastSeenAt = Number(row.last_seen_at || 0);
+    if (now - prevLastSeenAt > TP_V1_LAST_SEEN_THROTTLE_MS) {
+      if (typeof countD1Subrequest === "function") countD1Subrequest();
+      await rawDb
+        .prepare(
+          "UPDATE user_devices SET last_seen_at = ?1 WHERE user_hash = ?2 AND device_id = ?3 AND COALESCE(last_seen_at, 0) < ?4"
+        )
+        .bind(now, String(ticket.uh), String(ticket.did), now - TP_V1_LAST_SEEN_THROTTLE_MS)
+        .run();
+    }
 
-    if (typeof tpV14AfterApkVerifySuccess === "function") {
+    if (
+      Number(row.has_approved_pairing || 0) === 1 &&
+      typeof tpV14AfterApkVerifySuccess === "function"
+    ) {
       await tpV14AfterApkVerifySuccess(rawDb, String(ticket.uh), String(ticket.did));
     }
 
@@ -2985,6 +3063,9 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
     }
     const gate = await tpV1VerifyAdminEd25519Gate(request, url, env, rawDb, rawBodyBuf);
     if (!gate.ok) {
+      if (gate.status === 503 && gate.error === "D1_DAILY_WRITE_LIMIT_EXCEEDED") {
+        return tpV1D1DailyWriteLimitResponse(request, url, env);
+      }
       return tpV1JsonResponse(
         request,
         url,
@@ -4729,22 +4810,31 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
     // Zero-Knowledge: compute HMAC-SHA256(USER_ID_PEPPER, String(delivery_tg_id)) in RAM & discard plaintext
     const deliveryTgHash = await tpV1ComputeUserHash(env, deliveryTgIdRaw);
     const now = Date.now();
-    if (typeof countD1Subrequest === "function") countD1Subrequest();
-    const updRes = await rawDb
-      .prepare(
-        "UPDATE user_devices SET delivery_tg_hash = ?1, last_seen_at = ?2 WHERE user_hash = ?3 AND device_id = ?4 AND revoked_at IS NULL"
-      )
-      .bind(deliveryTgHash, now, caller.user_hash, deviceId)
-      .run();
+    const sameDeviceAndTarget =
+      Boolean(caller.device_matched) &&
+      String(caller.device_id || "") === deviceId &&
+      tpV1TimingSafeEqualStr(String(caller.delivery_tg_hash || ""), deliveryTgHash);
+    if (
+      !sameDeviceAndTarget ||
+      now - Number(caller.device_last_seen_at || 0) > TP_V1_LAST_SEEN_THROTTLE_MS
+    ) {
+      if (typeof countD1Subrequest === "function") countD1Subrequest();
+      const updRes = await rawDb
+        .prepare(
+          "UPDATE user_devices SET delivery_tg_hash = ?1, last_seen_at = ?2 WHERE user_hash = ?3 AND device_id = ?4 AND revoked_at IS NULL"
+        )
+        .bind(deliveryTgHash, now, caller.user_hash, deviceId)
+        .run();
 
-    if (Number(updRes?.meta?.changes ?? 1) === 0) {
-      return tpV1JsonResponse(
-        request,
-        url,
-        env,
-        { ok: false, error: "ACTIVE_DEVICE_NOT_FOUND" },
-        404
-      );
+      if (Number(updRes?.meta?.changes ?? 1) === 0) {
+        return tpV1JsonResponse(
+          request,
+          url,
+          env,
+          { ok: false, error: "ACTIVE_DEVICE_NOT_FOUND" },
+          404
+        );
+      }
     }
 
     return tpV1JsonResponse(request, url, env, {
@@ -5462,10 +5552,10 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
   return null;
 }
 
-const TP_V1_CLEANUP_INTERVAL_MS = 24 * 60 * 60 * 1000;
+const TP_V1_CLEANUP_INTERVAL_MS = 23 * 60 * 60 * 1000; // 23h cooldown inside 03:00-03:09 UTC window (prevents 24h jitter drift)
 const TP_V15_MAX_BOTS_PER_STORAGE_CHANNEL = 5;
 const TP_V15_REPLICATION_MIN_PACE_MS = 3500;
-let tpV1LastCleanupAtMs = 0;
+const tpV1LastCleanupAtByDb = new WeakMap();
 let tpV15LastReplicationAtMs = 0;
 let tpV15ReplicationFloodUntilMs = 0;
 
@@ -5813,7 +5903,8 @@ async function tpV15VerifyTpMeshEnvelope(rawText, env, rawDb) {
       )
       .bind(nonceKey, nowMs + 180000, nowMs)
       .run();
-  } catch {
+  } catch (err) {
+    if (tpV1IsD1DailyWriteLimitError(err)) throw err;
     return { ok: false, error: "TPMESH_NONCE_REPLAYED" };
   }
   return { ok: true, seq, ts_sec: tsSec, sha256: shaHex };
@@ -5847,13 +5938,17 @@ async function tpV15SelectHealthyDeliveryBot(rawDb, channelId, excludeBotUsernam
       } catch {}
     }
     if (!allowed) continue;
-    try {
-      await d1BatchChunked(rawDb, [
-        rawDb
-          .prepare("UPDATE delivery_bots SET last_used_at = ?1, updated_at = ?2 WHERE bot_id = ?3")
-          .bind(now, now, row.bot_id),
-      ]);
-    } catch {}
+    if (now - Number(row.last_used_at || 0) > TP_V1_LAST_USED_THROTTLE_MS) {
+      try {
+        await d1BatchChunked(rawDb, [
+          rawDb
+            .prepare(
+              "UPDATE delivery_bots SET last_used_at = ?1, updated_at = ?2 WHERE bot_id = ?3 AND COALESCE(last_used_at, 0) < ?4"
+            )
+            .bind(now, now, row.bot_id, now - TP_V1_LAST_USED_THROTTLE_MS),
+        ]);
+      } catch {}
+    }
     return {
       bot_id: String(row.bot_id),
       bot_username: uname,
@@ -6114,12 +6209,16 @@ async function tpV2RedeemInviteToken(rawDb, env, rawParam, tgUserId) {
 }
 
 async function runTeleportV1ScheduledTick(event, env, ctx) {
-  void event;
   void ctx;
-  const rawDb = await tpV1GetReadyDb(env);
+  let rawDb = null;
+  try {
+    rawDb = await tpV1GetReadyDb(env);
+  } catch {
+    return;
+  }
   if (!rawDb) return;
 
-  // 1. V1.5 Paced Airlock + Self-Heal Replication (at most 1 step per cron tick, 0 sleep, fast exit when empty)
+  // 1. V1.5 Paced Airlock + Self-Heal Replication (at most 1 step per cron tick, 0 sleep, fast exit with 0 writes when empty)
   try {
     const airlockRes = await tpV15RunAirlockReplicationStep(rawDb, env);
     if (!airlockRes?.processed && airlockRes?.reason === "QUEUE_EMPTY") {
@@ -6127,40 +6226,88 @@ async function runTeleportV1ScheduledTick(event, env, ctx) {
     }
   } catch {}
 
-  // 2. Daily D1 hygiene cleanup (24h throttled)
-  const now = Date.now();
-  if (tpV1LastCleanupAtMs > 0 && now - tpV1LastCleanupAtMs < TP_V1_CLEANUP_INTERVAL_MS) {
+  // 2. Daily D1 hygiene cleanup (strictly 0 D1 writes outside 03:00-03:09 UTC window or when no expired rows exist)
+  const now = Number(event?.scheduledTime) > 0 ? Number(event.scheduledTime) : Date.now();
+  const forceCleanup = Boolean(event?.forceCleanup);
+  const tickDate = new Date(now);
+  const isDailyCleanupWindow =
+    forceCleanup || (tickDate.getUTCHours() === 3 && tickDate.getUTCMinutes() < 10);
+  if (!isDailyCleanupWindow) {
     return;
   }
+  const cachedLastCleanupAt = Number(tpV1LastCleanupAtByDb.get(rawDb) || 0);
+  if (!forceCleanup && cachedLastCleanupAt > 0 && now - cachedLastCleanupAt < TP_V1_CLEANUP_INTERVAL_MS) {
+    return;
+  }
+
+  let probe = null;
   try {
     if (typeof countD1Subrequest === "function") countD1Subrequest();
-    const meta = await rawDb
-      .prepare("SELECT last_cleanup_at FROM system_meta WHERE id = 1")
+    probe = await rawDb
+      .prepare(
+        "SELECT (SELECT last_cleanup_at FROM system_meta WHERE id = 1) AS last_cleanup_at, EXISTS(SELECT 1 FROM pairing_sessions WHERE expires_at < ?1) AS has_pairing, EXISTS(SELECT 1 FROM admin_nonces WHERE expires_at < ?2) AS has_nonces, EXISTS(SELECT 1 FROM user_state_idempotency WHERE expires_at < ?2) AS has_idem, EXISTS(SELECT 1 FROM active_delivery_chunks WHERE last_used_at < ?3) AS has_delivery"
+      )
+      .bind(now - 60000, now, now - TP_V1_DELIVERY_TTL_MS)
       .first();
-    const persistedLast = Number(meta?.last_cleanup_at || 0);
-    if (persistedLast > 0 && now - persistedLast < TP_V1_CLEANUP_INTERVAL_MS) {
-      tpV1LastCleanupAtMs = persistedLast;
-      return;
-    }
-  } catch {}
+  } catch {
+    return;
+  }
+  if (!probe) return;
+
+  const persistedLast = Number(probe.last_cleanup_at || 0);
+  if (!forceCleanup && persistedLast > 0 && now - persistedLast < TP_V1_CLEANUP_INTERVAL_MS) {
+    tpV1LastCleanupAtByDb.set(rawDb, persistedLast);
+    return;
+  }
+
+  const cleanupStmts = [];
+  if (Number(probe.has_pairing || 0) === 1) {
+    cleanupStmts.push(
+      rawDb
+        .prepare(
+          "DELETE FROM pairing_sessions WHERE expires_at < ?1 AND rowid IN (SELECT rowid FROM pairing_sessions WHERE expires_at < ?1 LIMIT 1000)"
+        )
+        .bind(now - 60000)
+    );
+  }
+  if (Number(probe.has_nonces || 0) === 1) {
+    cleanupStmts.push(
+      rawDb
+        .prepare(
+          "DELETE FROM admin_nonces WHERE expires_at < ?1 AND rowid IN (SELECT rowid FROM admin_nonces WHERE expires_at < ?1 LIMIT 1000)"
+        )
+        .bind(now)
+    );
+  }
+  if (Number(probe.has_idem || 0) === 1) {
+    cleanupStmts.push(
+      rawDb
+        .prepare(
+          "DELETE FROM user_state_idempotency WHERE expires_at < ?1 AND rowid IN (SELECT rowid FROM user_state_idempotency WHERE expires_at < ?1 LIMIT 1000)"
+        )
+        .bind(now)
+    );
+  }
+  if (Number(probe.has_delivery || 0) === 1) {
+    cleanupStmts.push(
+      rawDb
+        .prepare(
+          "DELETE FROM active_delivery_chunks WHERE last_used_at < ?1 AND rowid IN (SELECT rowid FROM active_delivery_chunks WHERE last_used_at < ?1 LIMIT 1000)"
+        )
+        .bind(now - TP_V1_DELIVERY_TTL_MS)
+    );
+  }
+
+  if (cleanupStmts.length === 0) {
+    tpV1LastCleanupAtByDb.set(rawDb, now);
+    return;
+  }
+
+  cleanupStmts.push(
+    rawDb.prepare("UPDATE system_meta SET last_cleanup_at = ?1 WHERE id = 1").bind(now)
+  );
   try {
-    await d1BatchChunked(rawDb, [
-      rawDb
-        .prepare("DELETE FROM pairing_sessions WHERE expires_at < ?1")
-        .bind(now - 60000),
-      rawDb
-        .prepare("DELETE FROM admin_nonces WHERE expires_at < ?1")
-        .bind(now),
-      rawDb
-        .prepare("DELETE FROM user_state_idempotency WHERE expires_at < ?1")
-        .bind(now),
-      rawDb
-        .prepare("DELETE FROM active_delivery_chunks WHERE last_used_at < ?1")
-        .bind(now - TP_V1_DELIVERY_TTL_MS),
-      rawDb
-        .prepare("UPDATE system_meta SET last_cleanup_at = ?1 WHERE id = 1")
-        .bind(now),
-    ]);
-    tpV1LastCleanupAtMs = now;
+    await d1BatchChunked(rawDb, cleanupStmts);
+    tpV1LastCleanupAtByDb.set(rawDb, now);
   } catch {}
 }

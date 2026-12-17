@@ -34,11 +34,11 @@ data class EmergencyCatalogSnapshot(
 
 object ServerConfigStore {
     private const val PREFS_NAME = "teleport_native_prefs"
-    private const val KEY_ACTIVE_URL = "active_server_url"
-    private const val KEY_RECENT_URLS = "recent_server_urls"
-    private const val KEY_HYDRA_ORIGINS = "hydra_failover_origins"
-    private const val KEY_LAST_FAILOVER_SEQ = "hydra_last_failover_seq"
-    private const val KEY_BEACON_CHAT_ID = "beacon_chat_id"
+    private const val PREF_ACTIVE_URL = "active_server_url"
+    private const val PREF_RECENT_URLS = "recent_server_urls"
+    private const val PREF_HYDRA_ORIGINS = "hydra_failover_origins"
+    private const val PREF_LAST_FAILOVER_SEQ = "hydra_last_failover_seq"
+    private const val PREF_BEACON_CHAT_ID = "beacon_chat_id"
     private const val MAX_RECENT = 5
     private val TP1_ANCHOR_REGEX = Regex("TP1\\.(\\d+)\\.([A-Za-z0-9_-]+)\\.([A-Za-z0-9_-]{86})")
 
@@ -168,7 +168,7 @@ object ServerConfigStore {
 
     fun getActiveUrl(context: Context): String? {
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        val saved = prefs.getString(KEY_ACTIVE_URL, null)
+        val saved = prefs.getString(PREF_ACTIVE_URL, null)
         return normalizeAndValidateHttpsUrl(saved)
     }
 
@@ -180,15 +180,15 @@ object ServerConfigStore {
         recents.add(0, valid)
         val trimmedRecents = recents.take(MAX_RECENT)
         prefs.edit()
-            .putString(KEY_ACTIVE_URL, valid)
-            .putString(KEY_RECENT_URLS, trimmedRecents.joinToString("\n"))
+            .putString(PREF_ACTIVE_URL, valid)
+            .putString(PREF_RECENT_URLS, trimmedRecents.joinToString("\n"))
             .apply()
         return valid
     }
 
     fun getRecentUrls(context: Context): List<String> {
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        val raw = prefs.getString(KEY_RECENT_URLS, "") ?: ""
+        val raw = prefs.getString(PREF_RECENT_URLS, "") ?: ""
         return raw.split("\n")
             .mapNotNull { normalizeAndValidateHttpsUrl(it) }
             .distinct()
@@ -307,6 +307,10 @@ object ServerConfigStore {
                         }
                         return Pair(true, "Verbindung erfolgreich (HTTP $code)")
                     }
+                    val detectedErrCode = TeleportErrorTranslator.extractErrorCode(bodyPreview)
+                    if (detectedErrCode != null) {
+                        return Pair(false, "HTTP $code: $bodyPreview")
+                    }
                     lastErr = "Server antwortete mit HTTP $code."
                 }
             } catch (e: Exception) {
@@ -320,17 +324,17 @@ object ServerConfigStore {
         val cleanOrigins = origins.mapNotNull { extractOrigin(normalizeAndValidateHttpsUrl(it)) }.distinct()
         if (cleanOrigins.isEmpty()) return
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        val prevSeq = prefs.getLong(KEY_LAST_FAILOVER_SEQ, 0L)
+        val prevSeq = prefs.getLong(PREF_LAST_FAILOVER_SEQ, 0L)
         if (seq <= 0L || seq < prevSeq) return
         prefs.edit()
-            .putString(KEY_HYDRA_ORIGINS, cleanOrigins.joinToString("\n"))
-            .putLong(KEY_LAST_FAILOVER_SEQ, seq)
+            .putString(PREF_HYDRA_ORIGINS, cleanOrigins.joinToString("\n"))
+            .putLong(PREF_LAST_FAILOVER_SEQ, seq)
             .apply()
     }
 
     fun getHydraOrigins(context: Context): List<String> {
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        val raw = prefs.getString(KEY_HYDRA_ORIGINS, "") ?: ""
+        val raw = prefs.getString(PREF_HYDRA_ORIGINS, "") ?: ""
         return raw.split("\n")
             .mapNotNull { extractOrigin(normalizeAndValidateHttpsUrl(it)) }
             .distinct()
@@ -338,7 +342,7 @@ object ServerConfigStore {
 
     fun getLastFailoverSeq(context: Context): Long {
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        return prefs.getLong(KEY_LAST_FAILOVER_SEQ, 0L)
+        return prefs.getLong(PREF_LAST_FAILOVER_SEQ, 0L)
     }
 
     fun resolveHealthyFailoverOrigin(context: Context, failedOrigin: String? = null): String? {
@@ -439,15 +443,15 @@ object ServerConfigStore {
         val clean = (chatId ?: "").trim()
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         if (clean.matches(Regex("^-100\\d{5,20}$"))) {
-            prefs.edit().putString(KEY_BEACON_CHAT_ID, clean).apply()
+            prefs.edit().putString(PREF_BEACON_CHAT_ID, clean).apply()
         } else if (clean.isEmpty()) {
-            prefs.edit().remove(KEY_BEACON_CHAT_ID).apply()
+            prefs.edit().remove(PREF_BEACON_CHAT_ID).apply()
         }
     }
 
     fun getBeaconChatId(context: Context): String? {
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        val saved = (prefs.getString(KEY_BEACON_CHAT_ID, "") ?: "").trim()
+        val saved = (prefs.getString(PREF_BEACON_CHAT_ID, "") ?: "").trim()
         return if (saved.matches(Regex("^-100\\d{5,20}$"))) saved else null
     }
 

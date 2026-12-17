@@ -143,9 +143,16 @@ class PlaybackSessionBridgeService : Service() {
             }
         }
 
+        private class ZeroizingByteArrayOutputStream(initialCapacity: Int = 8 * 1024) : ByteArrayOutputStream(initialCapacity) {
+            fun zeroize() {
+                Arrays.fill(buf, 0.toByte())
+                count = 0
+            }
+        }
+
         @Throws(IOException::class)
         private fun readBoundedPipeBytes(pfd: ParcelFileDescriptor): ByteArray {
-            val out = ByteArrayOutputStream()
+            val out = ZeroizingByteArrayOutputStream()
             val buf = ByteArray(8 * 1024)
             var total = 0
             try {
@@ -163,6 +170,50 @@ class PlaybackSessionBridgeService : Service() {
                 return out.toByteArray()
             } finally {
                 Arrays.fill(buf, 0.toByte())
+                out.zeroize()
+            }
+        }
+
+        internal fun writePayloadOverPipe(
+            payloadBytes: ByteArray,
+            replyParcel: Parcel,
+            executor: java.util.concurrent.Executor = pipeWriterExecutor
+        ) {
+            var readFd: ParcelFileDescriptor? = null
+            var writeFd: ParcelFileDescriptor? = null
+            var writerDispatched = false
+            try {
+                val pipe = ParcelFileDescriptor.createPipe()
+                readFd = pipe[0]
+                writeFd = pipe[1]
+                val targetWriteFd = writeFd
+                executor.execute {
+                    try {
+                        ParcelFileDescriptor.AutoCloseOutputStream(targetWriteFd).use { os ->
+                            os.write(payloadBytes)
+                            os.flush()
+                        }
+                    } catch (_e: Exception) {
+                        try {
+                            targetWriteFd.close()
+                        } catch (_ce: Exception) {}
+                    } finally {
+                        Arrays.fill(payloadBytes, 0.toByte())
+                    }
+                }
+                writerDispatched = true
+                replyParcel.writeInt(1)
+                readFd.writeToParcel(replyParcel, ParcelFileDescriptor.PARCELABLE_WRITE_RETURN_VALUE)
+            } finally {
+                try {
+                    readFd?.close()
+                } catch (_e: Exception) {}
+                if (!writerDispatched) {
+                    try {
+                        writeFd?.close()
+                    } catch (_e: Exception) {}
+                    Arrays.fill(payloadBytes, 0.toByte())
+                }
             }
         }
     }
@@ -190,34 +241,11 @@ class PlaybackSessionBridgeService : Service() {
                     val payloadBytes = consumePlaybackPayloadBytes(token)
                     replyParcel.writeNoException()
                     if (payloadBytes == null || payloadBytes.isEmpty()) {
+                        if (payloadBytes != null) Arrays.fill(payloadBytes, 0.toByte())
                         replyParcel.writeInt(0)
                         return true
                     }
-                    val pipe = ParcelFileDescriptor.createPipe()
-                    val readFd = pipe[0]
-                    val writeFd = pipe[1]
-                    pipeWriterExecutor.execute {
-                        try {
-                            ParcelFileDescriptor.AutoCloseOutputStream(writeFd).use { os ->
-                                os.write(payloadBytes)
-                                os.flush()
-                            }
-                        } catch (_e: Exception) {
-                            try {
-                                writeFd.close()
-                            } catch (_ce: Exception) {}
-                        } finally {
-                            Arrays.fill(payloadBytes, 0.toByte())
-                        }
-                    }
-                    try {
-                        replyParcel.writeInt(1)
-                        readFd.writeToParcel(replyParcel, ParcelFileDescriptor.PARCELABLE_WRITE_RETURN_VALUE)
-                    } finally {
-                        try {
-                            readFd.close()
-                        } catch (_e: Exception) {}
-                    }
+                    writePayloadOverPipe(payloadBytes, replyParcel)
                     true
                 }
 

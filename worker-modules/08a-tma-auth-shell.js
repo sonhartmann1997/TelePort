@@ -889,10 +889,10 @@
         --ctrl-h: calc(36px * var(--scale-menu));
         --sticky-header-height: calc(54px * var(--scale-menu));
         --sticky-header-offset: calc(var(--sticky-header-height) + 20px);
-        --tg-safe-top: 0px;
-        --tg-safe-bottom: 0px;
-        --tg-safe-left: 0px;
-        --tg-safe-right: 0px;
+        --tg-safe-top: env(safe-area-inset-top, 0px);
+        --tg-safe-bottom: env(safe-area-inset-bottom, 0px);
+        --tg-safe-left: env(safe-area-inset-left, 0px);
+        --tg-safe-right: env(safe-area-inset-right, 0px);
       }
       /* Goldener Schnitt (1 : 1.618 -> 61.8% : 38.2%) Grid-Architektur */
       .golden-grid {

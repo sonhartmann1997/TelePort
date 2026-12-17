@@ -6,12 +6,14 @@ import org.conscrypt.Conscrypt
 import org.junit.AfterClass
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.BeforeClass
 import org.junit.Test
 import java.io.ByteArrayOutputStream
+import java.io.EOFException
 import java.io.File
 import java.io.RandomAccessFile
 import java.nio.ByteBuffer
@@ -574,5 +576,161 @@ class SlabDataSourceTest {
                 assertEquals(2, reader.keySpecAllocationCountForTest)
             }
         }
+    }
+
+    @Test
+    fun testPass1FailureInvalidatesCachedSlotAndPreventsStaleCiphertextLeak() {
+        // Build a truncated copy of slab1: full 8-KiB header + full slot 0 + only 256 KiB of slot 1
+        // so Pass-1 for slot 1 mutates verifiedSlotBuffer1MiB and then throws EOFException!
+        val truncatedSlab1 = File(tempDir, "slab1_truncated_slot1.bin")
+        val truncatedLen = TeleportCryptoV2.SLAB_HEADER_SIZE +
+            TeleportCryptoV2.SLAB_SLOT_SIZE +
+            SlabDataSource.IO_BUFFER_256_KIB
+        RandomAccessFile(slab1File, "r").use { src ->
+            RandomAccessFile(truncatedSlab1, "rw").use { dst ->
+                dst.setLength(0L)
+                val buf = ByteArray(64 * 1024)
+                var remaining = truncatedLen
+                while (remaining > 0) {
+                    val n = src.read(buf, 0, minOf(buf.size, remaining))
+                    assertTrue(n > 0)
+                    dst.write(buf, 0, n)
+                    remaining -= n
+                }
+            }
+        }
+
+        var useTruncated = false
+        val switchingTransport = object : SlabDataSource.SlabTransport {
+            private val handles = mutableMapOf<String, SlabDataSource.ResolvedSlabHandle>()
+            override fun resolveSlab(slabId: String, forceRefresh: Boolean): SlabDataSource.ResolvedSlabHandle {
+                val target = if (slabId == slab1IdHex) slab1File else slab2File
+                return handles.getOrPut(slabId) {
+                    SlabDataSource.ResolvedSlabHandle(slabId, 301, 1L, 1L, target.absolutePath)
+                }
+            }
+
+            override fun ensureRangeDownloaded(
+                handle: SlabDataSource.ResolvedSlabHandle,
+                physicalOffset: Long,
+                length: Long,
+                priority: Int
+            ): File {
+                return if (handle.slabId == slab1IdHex && useTruncated) {
+                    truncatedSlab1
+                } else if (handle.slabId == slab1IdHex) {
+                    slab1File
+                } else {
+                    slab2File
+                }
+            }
+
+            override fun cancelDownload(fileId: Int) {}
+            override fun deleteLocalFile(fileId: Int) {}
+        }
+
+        buildValidManifest().use { manifest ->
+            SlabDataSource.SlabVerifyDecryptReader(manifest, switchingTransport).use { reader ->
+                // 1. Prime cache with verified plaintext of slot 0
+                reader.openRange(0L, 64L)
+                val slot0Initial = ByteArray(64)
+                assertEquals(64, reader.readBytes(slot0Initial, 0, 64))
+                assertArrayEquals(expectedPlaintext.copyOfRange(0, 64), slot0Initial)
+
+                // 2. Trigger Pass-1 EOFException mid-read on slot 1 (after first 256 KiB mutated buffer)
+                useTruncated = true
+                reader.openRange(TeleportCryptoV2.SLAB_SLOT_SIZE.toLong(), 64L)
+                try {
+                    reader.readBytes(ByteArray(64), 0, 64)
+                    fail("Expected EOFException while reading truncated slot 1")
+                } catch (_expected: EOFException) {
+                    // Expected
+                }
+
+                // 3. Seek back to slot 0 with valid file restored: MUST re-verify & return exact slot-0 plaintext,
+                //    NEVER serving unverified/zeroized bytes from the aborted slot-1 read!
+                useTruncated = false
+                reader.openRange(0L, 64L)
+                val slot0AfterAbort = ByteArray(64)
+                assertEquals(64, reader.readBytes(slot0AfterAbort, 0, 64))
+                assertArrayEquals(expectedPlaintext.copyOfRange(0, 64), slot0AfterAbort)
+            }
+        }
+    }
+
+    @Test
+    fun testFileNotFoundCacheEvictionRetriesOnceAndRecovers() {
+        val evictedGhostFile = File(tempDir, "nonexistent_evicted_slab1.bin")
+        assertFalse(evictedGhostFile.exists())
+
+        var headerEvictRemaining = 1
+        var slotEvictRemaining = 1
+        val downloadCalls = mutableListOf<RecordedDownloadCall>()
+
+        val evictingTransport = object : SlabDataSource.SlabTransport {
+            override fun resolveSlab(slabId: String, forceRefresh: Boolean): SlabDataSource.ResolvedSlabHandle {
+                val target = if (slabId == slab1IdHex) slab1File else slab2File
+                return SlabDataSource.ResolvedSlabHandle(slabId, 401, 1L, 1L, target.absolutePath)
+            }
+
+            override fun ensureRangeDownloaded(
+                handle: SlabDataSource.ResolvedSlabHandle,
+                physicalOffset: Long,
+                length: Long,
+                priority: Int
+            ): File {
+                downloadCalls.add(RecordedDownloadCall(handle.slabId, physicalOffset, length, priority))
+                if (handle.slabId == slab1IdHex && physicalOffset == 0L && headerEvictRemaining > 0) {
+                    headerEvictRemaining--
+                    return evictedGhostFile
+                }
+                if (handle.slabId == slab1IdHex && physicalOffset > 0L && slotEvictRemaining > 0) {
+                    slotEvictRemaining--
+                    return evictedGhostFile
+                }
+                return if (handle.slabId == slab1IdHex) slab1File else slab2File
+            }
+
+            override fun cancelDownload(fileId: Int) {}
+            override fun deleteLocalFile(fileId: Int) {}
+        }
+
+        buildValidManifest().use { manifest ->
+            SlabDataSource.SlabVerifyDecryptReader(manifest, evictingTransport).use { reader ->
+                reader.openRange(0L, 128L)
+                val actual = ByteArray(128)
+                assertEquals(128, reader.readBytes(actual, 0, 128))
+                assertArrayEquals(expectedPlaintext.copyOfRange(0, 128), actual)
+                // 2 header calls (evicted + retry) + 2 slot calls (evicted + retry)
+                assertEquals(4, downloadCalls.size)
+            }
+        }
+    }
+
+    @Test
+    fun testResolvedSlabHandleMutableIdsAndFileReferenceMatcher() {
+        val handle = SlabDataSource.ResolvedSlabHandle(
+            slabId = slab1IdHex,
+            fileId = 10,
+            chatId = 100L,
+            localMsgId = 200L,
+            localPath = "/tmp/old.bin"
+        )
+        handle.fileId = 42
+        handle.chatId = 101L
+        handle.localMsgId = 202L
+        handle.localPath = "/tmp/new.bin"
+        assertEquals(42, handle.fileId)
+        assertEquals(101L, handle.chatId)
+        assertEquals(202L, handle.localMsgId)
+        assertEquals("/tmp/new.bin", handle.localPath)
+
+        assertTrue(SlabDataSource.isFileReferenceExpiredErrorMessage("400: FILE_REFERENCE_EXPIRED"))
+        assertTrue(SlabDataSource.isFileReferenceExpiredErrorMessage("File reference expired"))
+        assertTrue(SlabDataSource.isFileReferenceExpiredErrorMessage("FILE_ID_INVALID"))
+        assertTrue(SlabDataSource.isFileReferenceExpiredErrorMessage("Remote file expired"))
+        assertFalse(SlabDataSource.isFileReferenceExpiredErrorMessage("SESSION_EXPIRED"))
+        assertFalse(SlabDataSource.isFileReferenceExpiredErrorMessage("TIMEOUT"))
+        assertFalse(SlabDataSource.isFileReferenceExpiredErrorMessage(null))
     }
 }

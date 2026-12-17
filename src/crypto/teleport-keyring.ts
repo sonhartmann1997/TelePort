@@ -577,6 +577,18 @@ export async function decryptRecoveryBundleWithPassphrase(
 export function translateDeviceErrorToGerman(errorCodeOrMessage: string): string {
   const code = String(errorCodeOrMessage || '').trim();
   const upper = code.toUpperCase();
+  if (upper.includes('D1_DAILY_WRITE_LIMIT_EXCEEDED')) {
+    return 'Tages-Schreiblimit der Datenbank (Cloudflare D1 Free Tier) erreicht. Der Zähler wird um 00:00 UTC (01:00 MEZ) automatisch zurückgesetzt – Lesezugriffe funktionieren weiter, Schreibvorgänge bitte später erneut versuchen.';
+  }
+  if (upper.includes('PROTECT_CONTENT_ENABLED')) {
+    return 'Im Telegram-Speicherkanal ist „Inhalt schützen“ (protect_content) aktiviert. Bitte deaktiviere diese Option in den Kanaleinstellungen („Kanal verwalten → Kanaltyp“), damit der Bot Streams zustellen darf.';
+  }
+  if (upper.includes('BOT_MISSING_CHANNEL_ADMIN')) {
+    return 'Dem Liefer-Bot fehlen Administrator-Rechte im Telegram-Speicherkanal. Bitte füge den Bot dort als Admin hinzu (ohne Recht zum Löschen von Nachrichten) und versuche es erneut.';
+  }
+  if (upper.includes('BOT_CHAT_NOT_STARTED')) {
+    return 'Der TelePort-Bot-Chat wurde noch nicht gestartet. Bitte öffne den Bot in Telegram, tippe einmalig auf „Starten“ (/start) und versuche es erneut.';
+  }
   if (upper.includes('MAX_DEVICES_REACHED') || upper.includes('DEVICE_LIMIT')) {
     return 'Maximale Geräteanzahl (4 Geräte) erreicht. Bitte entferne zuerst ein altes Gerät unter „Meine Geräte“.';
   }

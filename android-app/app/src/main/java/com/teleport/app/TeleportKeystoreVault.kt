@@ -275,6 +275,15 @@ class TeleportKeystoreVault(context: Context) {
     }
 
     /**
+     * Public Pre-NTP Guard (`docs/CONTRACT.md` §6.1) for callers that access `AndroidKeyStore`
+     * directly (e.g. `TdLibManager`, `TdLibSinglePassUploader`, `AccountKeepAliveWorker`).
+     */
+    @Throws(ClockNotSyncedException::class)
+    fun ensureClockValidForExternalKeystore(maxWaitMs: Long = PRE_NTP_WAIT_TIMEOUT_MS) {
+        ensureClockValidBeforeKeystore(maxWaitMs)
+    }
+
+    /**
      * Pre-NTP Guard (`docs/CONTRACT.md` §6.1):
      * Fire TV sticks without RTC battery boot at 1970-01-01 after power loss. Before accessing
      * AndroidKeyStore (which could otherwise fail or trigger an erroneous vault wipe), wait for
@@ -442,7 +451,12 @@ class TeleportKeystoreVault(context: Context) {
                 return existing.copyOf()
             }
             val freshKey = TeleportCrypto.randomBytes(TeleportCrypto.KEY_BYTES_256)
-            persistSnapshotLocked(current.copy(localDbKey = freshKey))
+            try {
+                persistSnapshotLocked(current.copy(localDbKey = freshKey))
+            } catch (err: Throwable) {
+                Arrays.fill(freshKey, 0.toByte())
+                throw err
+            }
             freshKey.copyOf()
         }
     }
@@ -926,15 +940,7 @@ class TeleportKeystoreVault(context: Context) {
     fun clearSessionAndKeys(preserveDeviceIdentity: Boolean = true) {
         synchronized(lock) {
             if (!preserveDeviceIdentity) {
-                cachedSnapshot?.let { old ->
-                    Arrays.fill(old.ed25519PrivateKey, 0.toByte())
-                    Arrays.fill(old.x25519PrivateKey, 0.toByte())
-                    old.liveAppKeys.values.forEach { Arrays.fill(it, 0.toByte()) }
-                    old.userPrivateKey?.let { Arrays.fill(it, 0.toByte()) }
-                    old.devicePsk?.let { Arrays.fill(it, 0.toByte()) }
-                    old.userPsk?.let { Arrays.fill(it, 0.toByte()) }
-                    old.pendingPairPsk?.let { Arrays.fill(it, 0.toByte()) }
-                }
+                cachedSnapshot?.zeroizeSensitiveCopies()
                 vaultFile().delete()
                 vaultTmpFile().delete()
                 cachedSnapshot = null
@@ -963,7 +969,8 @@ class TeleportKeystoreVault(context: Context) {
                 dbEpochId = null,
                 devicePsk = null,
                 userPsk = null,
-                pendingPairPsk = null
+                pendingPairPsk = null,
+                localDbKey = current.localDbKey
             )
             persistSnapshotLocked(cleared)
             current.liveAppKeys.values.forEach { Arrays.fill(it, 0.toByte()) }

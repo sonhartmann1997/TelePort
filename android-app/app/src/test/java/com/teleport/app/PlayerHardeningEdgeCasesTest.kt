@@ -1,0 +1,204 @@
+package com.teleport.app
+
+import android.content.Intent
+import android.media.AudioManager
+import androidx.media3.common.util.UnstableApi
+import org.junit.Assert.assertArrayEquals
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.io.ByteArrayInputStream
+import java.io.InputStream
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+
+/**
+ * Pure-JVM unit tests covering real-device OEM, playback resilience, and 1-GB Fire TV RAM guards:
+ * 1. AudioEffect (`DynamicsProcessing` / `LoudnessEnhancer`) guaranteed `release()` on init or disable throw.
+ * 2. Hardware pause receiver (`AUDIO_BECOMING_NOISY`, `ACTION_SCREEN_OFF`, sticky `ACTION_HDMI_AUDIO_PLUG`).
+ * 3. Hard-capped 2-MiB streaming reader for Trickplay sprites (no unbounded RAM allocation).
+ * 4. `FILE_REFERENCE_EXPIRED` error matching across both `SlabDataSource` and `AesCtrMultiChunkDataSource`.
+ */
+@UnstableApi
+class PlayerHardeningEdgeCasesTest {
+
+    @Test
+    fun audioEffectActivation_releasesNativeHandleWhenConfigureOrEnableThrows() {
+        val released = AtomicBoolean(false)
+        val resultOnIllegalState = PlayerActivity.safeActivateAudioEffect(
+            create = { "fake_dynamics_processing" },
+            configureAndEnable = { throw IllegalStateException("HyperOS DSP busy") },
+            release = { released.set(true) }
+        )
+        assertNull("Failed activation must return null", resultOnIllegalState)
+        assertTrue("Native AudioEffect MUST be released when configure/enable throws IllegalStateException", released.get())
+
+        val releasedOnSec = AtomicBoolean(false)
+        val resultOnSecurity = PlayerActivity.safeActivateAudioEffect(
+            create = { "fake_loudness_enhancer" },
+            configureAndEnable = { throw SecurityException("OEM audiofx denied") },
+            release = { releasedOnSec.set(true) }
+        )
+        assertNull(resultOnSecurity)
+        assertTrue("Native AudioEffect MUST be released on SecurityException", releasedOnSec.get())
+
+        val releasedOnSuccess = AtomicBoolean(false)
+        val active = PlayerActivity.safeActivateAudioEffect(
+            create = { "fake_ok_effect" },
+            configureAndEnable = { /* ok */ },
+            release = { releasedOnSuccess.set(true) }
+        )
+        assertEquals("fake_ok_effect", active)
+        assertFalse("Successful activation must not release the active AudioEffect", releasedOnSuccess.get())
+    }
+
+    @Test
+    fun audioEffectRelease_invokesReleaseEvenWhenDisableThrowsIllegalStateException() {
+        val released = AtomicBoolean(false)
+        PlayerActivity.safeReleaseAudioEffect(
+            effect = "fake_audio_effect",
+            disable = { throw IllegalStateException("AudioEffect already detached by OEM") },
+            release = { released.set(true) }
+        )
+        assertTrue("release() MUST still run in finally even when enabled=false throws", released.get())
+
+        // Null-safe no-op
+        val nullReleased = AtomicBoolean(false)
+        PlayerActivity.safeReleaseAudioEffect<String>(
+            effect = null,
+            disable = { throw AssertionError("Should not disable null") },
+            release = { nullReleased.set(true) }
+        )
+        assertFalse(nullReleased.get())
+    }
+
+    @Test
+    fun hardwarePauseBroadcast_handlesBluetoothNoisyAndIgnoresInitialStickyHdmi() {
+        assertTrue(
+            "Bluetooth disconnect (AUDIO_BECOMING_NOISY) must pause playback",
+            PlayerActivity.shouldPauseForHardwareBroadcast(
+                action = AudioManager.ACTION_AUDIO_BECOMING_NOISY,
+                hdmiPlugStateExtra = 1,
+                isInitialStickyBroadcast = false
+            )
+        )
+        assertTrue(
+            "Screen off must pause playback",
+            PlayerActivity.shouldPauseForHardwareBroadcast(
+                action = Intent.ACTION_SCREEN_OFF,
+                hdmiPlugStateExtra = 1,
+                isInitialStickyBroadcast = false
+            )
+        )
+        assertFalse(
+            "Initial sticky ACTION_HDMI_AUDIO_PLUG(state=0) at startup must NOT pause playback",
+            PlayerActivity.shouldPauseForHardwareBroadcast(
+                action = AudioManager.ACTION_HDMI_AUDIO_PLUG,
+                hdmiPlugStateExtra = 0,
+                isInitialStickyBroadcast = true
+            )
+        )
+        assertTrue(
+            "Live (non-sticky) ACTION_HDMI_AUDIO_PLUG(state=0) must pause playback",
+            PlayerActivity.shouldPauseForHardwareBroadcast(
+                action = AudioManager.ACTION_HDMI_AUDIO_PLUG,
+                hdmiPlugStateExtra = 0,
+                isInitialStickyBroadcast = false
+            )
+        )
+        assertFalse(
+            "HDMI plugged in (state=1) must not pause playback",
+            PlayerActivity.shouldPauseForHardwareBroadcast(
+                action = AudioManager.ACTION_HDMI_AUDIO_PLUG,
+                hdmiPlugStateExtra = 1,
+                isInitialStickyBroadcast = false
+            )
+        )
+        assertFalse(
+            PlayerActivity.shouldPauseForHardwareBroadcast(
+                action = null,
+                hdmiPlugStateExtra = 0,
+                isInitialStickyBroadcast = false
+            )
+        )
+    }
+
+    @Test
+    fun boundedTrickplayReader_enforcesHard2MiBLimitWithoutUnboundedReads() {
+        // 1. Rejects immediately via declared Content-Length without reading a single byte
+        val bytesReadOnDeclaredReject = AtomicInteger(0)
+        val neverReadStream = object : InputStream() {
+            override fun read(): Int {
+                bytesReadOnDeclaredReject.incrementAndGet()
+                return 0x42
+            }
+        }
+        val rejectedByHeader = PlayerActivity.readBoundedStreamBytes(
+            input = neverReadStream,
+            maxBytes = PlayerActivity.TRICKPLAY_MAX_BYTES,
+            declaredContentLength = PlayerActivity.TRICKPLAY_MAX_BYTES.toLong() + 1L
+        )
+        assertNull(rejectedByHeader)
+        assertEquals(0, bytesReadOnDeclaredReject.get())
+
+        // 2. Rejects chunked/unknown-length oversized stream without buffering unbounded RAM
+        val bytesReadTotal = AtomicInteger(0)
+        val infiniteStream = object : InputStream() {
+            override fun read(): Int {
+                bytesReadTotal.incrementAndGet()
+                return 0x55
+            }
+
+            override fun read(b: ByteArray, off: Int, len: Int): Int {
+                b.fill(0x55.toByte(), off, off + len)
+                bytesReadTotal.addAndGet(len)
+                return len
+            }
+        }
+        val rejectedOversized = PlayerActivity.readBoundedStreamBytes(
+            input = infiniteStream,
+            maxBytes = 64 * 1024,
+            declaredContentLength = -1L
+        )
+        assertNull("Oversized stream must return null", rejectedOversized)
+        assertTrue(
+            "Reader must stop immediately upon crossing cap (read=${bytesReadTotal.get()})",
+            bytesReadTotal.get() <= 64 * 1024 + 16 * 1024
+        )
+
+        // 3. Exact boundary succeeds and preserves bytes
+        val validPayload = ByteArray(12_345) { (it and 0xFF).toByte() }
+        val readOk = PlayerActivity.readBoundedStreamBytes(
+            input = ByteArrayInputStream(validPayload),
+            maxBytes = 12_345,
+            declaredContentLength = 12_345L
+        )
+        assertNotNull(readOk)
+        assertArrayEquals(validPayload, readOk)
+    }
+
+    @Test
+    fun fileReferenceExpiredMatchers_detectAllTelegramVariantsAcrossBothDataSources() {
+        val positiveCases = listOf(
+            "400: FILE_REFERENCE_EXPIRED",
+            "FILE_REFERENCE_INVALID",
+            "FILE_REFERENCE_EMPTY",
+            "400: File reference expired",
+            "FILE_ID_INVALID",
+            "Remote file expired"
+        )
+        for (msg in positiveCases) {
+            assertTrue("AesCtr matcher should match: $msg", AesCtrMultiChunkDataSource.isFileReferenceExpiredErrorMessage(msg))
+            assertTrue("Slab matcher should match: $msg", SlabDataSource.isFileReferenceExpiredErrorMessage(msg))
+        }
+
+        val negativeCases = listOf(null, "", "AUTH_KEY_UNREGISTERED", "TOKEN_EXPIRED", "NETWORK_TIMEOUT")
+        for (msg in negativeCases) {
+            assertFalse("AesCtr matcher should not match: $msg", AesCtrMultiChunkDataSource.isFileReferenceExpiredErrorMessage(msg))
+            assertFalse("Slab matcher should not match: $msg", SlabDataSource.isFileReferenceExpiredErrorMessage(msg))
+        }
+    }
+}

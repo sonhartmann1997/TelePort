@@ -1231,6 +1231,54 @@
         }
       }
 
+      function extractKnownWorkerErrorCodeClient(respOrErr) {
+        const candidates = [
+          respOrErr && respOrErr.errorCode,
+          respOrErr && respOrErr.code,
+          respOrErr && respOrErr.rawError,
+          respOrErr && respOrErr.error,
+          respOrErr && respOrErr.message,
+          typeof respOrErr === "string" ? respOrErr : ""
+        ];
+        for (let i = 0; i < candidates.length; i++) {
+          const upper = String(candidates[i] || "").trim().toUpperCase();
+          if (!upper) continue;
+          if (upper.includes("D1_DAILY_WRITE_LIMIT_EXCEEDED")) return "D1_DAILY_WRITE_LIMIT_EXCEEDED";
+          if (upper.includes("PROTECT_CONTENT_ENABLED")) return "PROTECT_CONTENT_ENABLED";
+          if (upper.includes("BOT_MISSING_CHANNEL_ADMIN")) return "BOT_MISSING_CHANNEL_ADMIN";
+          if (upper.includes("BOT_CHAT_NOT_STARTED")) return "BOT_CHAT_NOT_STARTED";
+        }
+        return "";
+      }
+
+      function formatTelePortWorkerErrorClient(codeOrObj, fallbackDetail) {
+        const knownCode = extractKnownWorkerErrorCodeClient(codeOrObj);
+        const rawBotUser = (codeOrObj && typeof codeOrObj === "object" && codeOrObj.bot_username) ? String(codeOrObj.bot_username) : "";
+        const cleanBotUser = rawBotUser.replace(/^@+/, "").replace(/[^A-Za-z0-9_]/g, "").trim();
+        if (knownCode === "D1_DAILY_WRITE_LIMIT_EXCEEDED") {
+          return "Das tägliche Datenbank-Schreiblimit (Cloudflare D1 Free Tier) wurde erreicht. Der Zähler wird um 00:00 UTC (01:00 MEZ) automatisch zurückgesetzt – Lesezugriffe bleiben verfügbar, bitte Schreibvorgänge danach erneut versuchen.";
+        }
+        if (knownCode === "PROTECT_CONTENT_ENABLED") {
+          return "Im Telegram-Speicherkanal ist „Inhalt schützen“ (protect_content) aktiviert, sodass der Bot den Stream nicht kopieren darf. Bitte im Kanal unter „Kanal verwalten → Kanaltyp“ den Inhaltsschutz deaktivieren.";
+        }
+        if (knownCode === "BOT_MISSING_CHANNEL_ADMIN") {
+          return "Dem Liefer-Bot fehlen Administrator-Rechte im Telegram-Speicherkanal. Bitte den Bot im Speicherkanal als Admin hinzufügen (ohne Recht zum Löschen von Nachrichten) und erneut versuchen.";
+        }
+        if (knownCode === "BOT_CHAT_NOT_STARTED") {
+          return cleanBotUser
+            ? ("Der Bot-Chat mit @" + cleanBotUser + " wurde noch nicht gestartet. Bitte öffne @" + cleanBotUser + " in Telegram, tippe einmalig auf „Starten“ (/start) und versuche es erneut.")
+            : "Der TelePort-Bot-Chat wurde noch nicht gestartet. Bitte öffne den Bot in Telegram, tippe einmalig auf „Starten“ (/start) und versuche es erneut.";
+        }
+        const rawFallback = String(
+          fallbackDetail ||
+          (codeOrObj && typeof codeOrObj === "object" ? (codeOrObj.userMessage || codeOrObj.detail || codeOrObj.error || codeOrObj.message) : "") ||
+          (typeof codeOrObj === "string" ? codeOrObj : "")
+        ).trim();
+        return rawFallback || "Unbekannter Server-Fehler. Bitte kurz warten und erneut versuchen.";
+      }
+      window.extractKnownWorkerErrorCodeClient = extractKnownWorkerErrorCodeClient;
+      window.formatTelePortWorkerErrorClient = formatTelePortWorkerErrorClient;
+
       async function apiFetchJson(url, opts = {}) {
         const method = String(opts.method || "GET").toUpperCase();
         const urlStr = String(url || "");
@@ -1398,6 +1446,29 @@
                 const text = await res.text();
                 const wallElapsed = Date.now() - reqStartMs;
                 const trimmed = String(text || "").trim();
+                let preParsedJson = null;
+                let preKnownWorkerErrCode = "";
+                if (trimmed.startsWith("{")) {
+                  try {
+                    const candidateJson = JSON.parse(trimmed);
+                    if (candidateJson && typeof candidateJson === "object") {
+                      preParsedJson = candidateJson;
+                      preKnownWorkerErrCode = extractKnownWorkerErrorCodeClient(candidateJson);
+                    }
+                  } catch (_preJsonErr) {}
+                }
+                if (preParsedJson && preKnownWorkerErrCode && !res.ok) {
+                  const friendlyMsg = formatTelePortWorkerErrorClient(preParsedJson, preParsedJson.detail);
+                  return {
+                    ...preParsedJson,
+                    ok: false,
+                    errorCode: preKnownWorkerErrCode,
+                    rawError: String(preParsedJson.error || preKnownWorkerErrCode),
+                    error: friendlyMsg,
+                    userMessage: friendlyMsg,
+                    _httpStatus: res.status
+                  };
+                }
                 const isHtmlError =
                   trimmed.startsWith("<!DOCTYPE") ||
                   trimmed.startsWith("<html") ||
@@ -1516,9 +1587,19 @@
                   return authResult;
                 }
                 try {
-                  const parsed = JSON.parse(text);
+                  const parsed = preParsedJson || JSON.parse(text);
                   if (parsed && typeof parsed === "object") {
                     parsed._httpStatus = res.status;
+                    if (parsed.ok === false || !res.ok) {
+                      const knownParsedCode = extractKnownWorkerErrorCodeClient(parsed);
+                      if (knownParsedCode) {
+                        const friendlyParsedMsg = formatTelePortWorkerErrorClient(parsed, parsed.detail);
+                        parsed.errorCode = knownParsedCode;
+                        parsed.rawError = String(parsed.error || knownParsedCode);
+                        parsed.error = friendlyParsedMsg;
+                        parsed.userMessage = friendlyParsedMsg;
+                      }
+                    }
                   }
                   if (res.ok) {
                     const cState = getClientWorkerCircuitState();

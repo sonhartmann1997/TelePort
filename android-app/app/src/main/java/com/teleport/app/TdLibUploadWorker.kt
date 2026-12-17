@@ -366,10 +366,13 @@ class TdLibUploadWorker(
         }
 
         val uploader = TdLibSinglePassUploader(applicationContext)
-        val checkpoint = uploader.loadEncryptedCheckpoint(jobId)
-            ?: return Result.failure(
-                Data.Builder().putString("error", "Verschlüsselter Upload-Checkpoint für Job '$jobId' nicht gefunden.").build()
-            )
+        val checkpoint = try {
+            uploader.loadEncryptedCheckpoint(jobId)
+        } catch (_clockErr: TeleportKeystoreVault.Companion.ClockNotSyncedException) {
+            return Result.retry()
+        } ?: return Result.failure(
+            Data.Builder().putString("error", "Verschlüsselter Upload-Checkpoint für Job '$jobId' nicht gefunden.").build()
+        )
 
         val initialRate = if (checkpoint.maxRateKbps > 0) {
             checkpoint.maxRateKbps
@@ -488,7 +491,9 @@ class TdLibUploadWorker(
                 e is java.io.FileNotFoundException ||
                 e is IllegalArgumentException ||
                 e is IllegalStateException
-            if (isPermanentError) {
+            if (e is TeleportKeystoreVault.Companion.ClockNotSyncedException) {
+                Result.retry()
+            } else if (isPermanentError) {
                 Result.failure(
                     Data.Builder()
                         .putString("error", e.localizedMessage ?: "Permanenter TDLib-Upload-Fehler")
@@ -496,7 +501,11 @@ class TdLibUploadWorker(
                 )
             } else {
                 // If at least one part was already confirmed in noBackupFilesDir checkpoint, retry up to 8 attempts
-                val existingCp = uploader.loadEncryptedCheckpoint(spec.jobId)
+                val existingCp = try {
+                    uploader.loadEncryptedCheckpoint(spec.jobId)
+                } catch (_clockErr: TeleportKeystoreVault.Companion.ClockNotSyncedException) {
+                    return Result.retry()
+                }
                 if (existingCp != null && existingCp.confirmedChunks.isNotEmpty() && runAttemptCount < 8) {
                     Result.retry()
                 } else {
@@ -543,14 +552,23 @@ class TeleportUploadForegroundService : Service() {
             progressPercent = 0
         )
 
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            startForeground(
-                TdLibUploadWorker.NOTIFICATION_ID_BASE,
-                notification,
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
-            )
-        } else {
-            startForeground(TdLibUploadWorker.NOTIFICATION_ID_BASE, notification)
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                startForeground(
+                    TdLibUploadWorker.NOTIFICATION_ID_BASE,
+                    notification,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+                )
+            } else {
+                startForeground(TdLibUploadWorker.NOTIFICATION_ID_BASE, notification)
+            }
+        } catch (_e: Exception) {
+            // Android 12-15 / HyperOS may reject FGS promotion (ForegroundServiceStartNotAllowedException / SecurityException / IllegalStateException)
+            try {
+                stopSelf(startId)
+            } catch (_se: Exception) {
+            }
+            return START_NOT_STICKY
         }
 
         val jobId = intent?.getStringExtra(TdLibUploadWorker.KEY_JOB_ID)?.trim().orEmpty()

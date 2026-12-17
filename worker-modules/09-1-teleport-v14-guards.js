@@ -14,6 +14,7 @@ const TP_V14_PAIRING_POW_DEFAULT_DIFFICULTY = 12;
 const TP_V14_PAIRING_POLL_SKEW_MS = 60 * 1000;
 const TP_V14_INITDATA_MAX_AGE_SEC = 300;
 const TP_V14_MAX_CAS_WRITE_STMTS = 49; // <=49 guarded writes + 1 final UPDATE system_meta = <=50 (D1 MAX_BATCH)
+const TP_V14_LAST_USED_THROTTLE_MS = 5 * 60 * 1000;
 
 // RFC 8032 Ed25519 group order L = 2^252 + 27742317777372353535851937790883648493
 const TP_V14_ED25519_L =
@@ -530,6 +531,9 @@ async function tpV14IsDeviceRevoked(rawDb, deviceId) {
       });
       return revoked;
     } catch (err) {
+      if (typeof tpV1IsD1DailyWriteLimitError === "function" && tpV1IsD1DailyWriteLimitError(err)) {
+        throw err;
+      }
       const msg = String(err?.message || err || "");
       if (/no such table/i.test(msg)) return false;
       // Fail closed on unexpected D1 error without caching transient fault
@@ -584,7 +588,11 @@ async function tpV14AfterApkVerifySuccess(rawDb, userHash, deviceId) {
         )
         .bind(String(userHash), String(deviceId)),
     ]);
-  } catch {}
+  } catch (err) {
+    if (typeof tpV1IsD1DailyWriteLimitError === "function" && tpV1IsD1DailyWriteLimitError(err)) {
+      throw err;
+    }
+  }
 }
 
 // ============================================================================
@@ -960,6 +968,9 @@ async function tpV14HandleAdminBatchCas(request, url, env) {
   // Verify X-Admin-Sig (incl. Origin: null block, ±60s window, adm:<nonce> replay)
   const adminGate = await tpV1VerifyAdminEd25519Gate(request, url, env, rawDb, rawBodyBytes);
   if (!adminGate.ok) {
+    if (adminGate.status === 503 && adminGate.error === "D1_DAILY_WRITE_LIMIT_EXCEEDED") {
+      return tpV1D1DailyWriteLimitResponse(request, url, env);
+    }
     return tpV1JsonResponse(
       request,
       url,
@@ -1983,30 +1994,33 @@ async function tpV14HandleRequestSlab(request, url, env, ctx, preParsedBody = nu
     (prevBotNorm === primaryBotNorm || startedBotNames.has(prevBotNorm)) &&
     now - Number(existingRow.created_at || existingRow.last_used_at || 0) < TP_V1_DELIVERY_TTL_MS
   ) {
-    const touchLastUsedPromise = (async () => {
-      try {
-        if (typeof countD1Subrequest === "function") countD1Subrequest();
-        if (schemaCaps.hasSlabDeliveryPk) {
-          await rawDb
-            .prepare(
-              "UPDATE active_delivery_chunks SET last_used_at = ?1 WHERE user_hash = ?2 AND device_id = ?3 AND slab_id = ?4"
-            )
-            .bind(now, caller.user_hash, deviceId, slabId)
-            .run();
-        } else {
-          await rawDb
-            .prepare(
-              "UPDATE active_delivery_chunks SET last_used_at = ?1 WHERE user_hash = ?2 AND device_id = ?3 AND source_id = ?4 AND chunk_index = 0"
-            )
-            .bind(now, caller.user_hash, deviceId, slabId)
-            .run();
-        }
-      } catch {}
-    })();
-    if (ctx && typeof ctx.waitUntil === "function") {
-      ctx.waitUntil(touchLastUsedPromise);
-    } else {
-      await touchLastUsedPromise;
+    const prevLastUsedAt = Number(existingRow.last_used_at || 0);
+    if (now - prevLastUsedAt > TP_V14_LAST_USED_THROTTLE_MS) {
+      const touchLastUsedPromise = (async () => {
+        try {
+          if (typeof countD1Subrequest === "function") countD1Subrequest();
+          if (schemaCaps.hasSlabDeliveryPk) {
+            await rawDb
+              .prepare(
+                "UPDATE active_delivery_chunks SET last_used_at = ?1 WHERE user_hash = ?2 AND device_id = ?3 AND slab_id = ?4 AND COALESCE(last_used_at, 0) < ?5"
+              )
+              .bind(now, caller.user_hash, deviceId, slabId, now - TP_V14_LAST_USED_THROTTLE_MS)
+              .run();
+          } else {
+            await rawDb
+              .prepare(
+                "UPDATE active_delivery_chunks SET last_used_at = ?1 WHERE user_hash = ?2 AND device_id = ?3 AND source_id = ?4 AND chunk_index = 0 AND COALESCE(last_used_at, 0) < ?5"
+              )
+              .bind(now, caller.user_hash, deviceId, slabId, now - TP_V14_LAST_USED_THROTTLE_MS)
+              .run();
+          }
+        } catch {}
+      })();
+      if (ctx && typeof ctx.waitUntil === "function") {
+        ctx.waitUntil(touchLastUsedPromise);
+      } else {
+        await touchLastUsedPromise;
+      }
     }
     const matchedBot = startedCandidates.find(
       (b) =>
@@ -2508,7 +2522,10 @@ async function tpV14HandleTmaAuth(request, url, env) {
         )
         .bind(tmaReplayNonce, now + 360000, now)
         .run();
-    } catch {
+    } catch (err) {
+      if (typeof tpV1IsD1DailyWriteLimitError === "function" && tpV1IsD1DailyWriteLimitError(err)) {
+        return tpV1D1DailyWriteLimitResponse(request, url, env);
+      }
       return tpV1JsonResponse(
         request,
         url,
@@ -2546,7 +2563,28 @@ async function tpV14HandleTmaAuth(request, url, env) {
             .map((s) => s.trim())
             .filter(Boolean)
         );
-  if (adminIdSet.has(String(verifiedTelegramId))) {
+  // V2 (5.1) Weg A: 1-Klick Mini-App startapp=inv_<token> (HMAC-SHA256-geprüft durch Telegram initData)
+  if (verifiedStartParam && verifiedStartParam.startsWith("inv_") && typeof tpV2RedeemInviteToken === "function") {
+    await tpV2RedeemInviteToken(rawDb, env, verifiedStartParam, verifiedTelegramId).catch((err) => {
+      if (typeof tpV1IsD1DailyWriteLimitError === "function" && tpV1IsD1DailyWriteLimitError(err)) {
+        throw err;
+      }
+      return null;
+    });
+  }
+
+  const fetchAuthSummaryRow = async () => {
+    if (typeof countD1Subrequest === "function") countD1Subrequest();
+    return await rawDb
+      .prepare(
+        "SELECT u.user_hash, u.role, u.status, m.db_epoch_id, m.current_key_version, m.min_write_key_version, (SELECT COUNT(1) FROM user_devices d WHERE d.user_hash = u.user_hash AND d.revoked_at IS NULL) AS active_device_count, (SELECT COUNT(1) FROM key_envelopes k WHERE k.user_hash = u.user_hash AND k.key_version = COALESCE(m.current_key_version, 1) AND k.status = 'active') AS active_key_count, (SELECT COUNT(1) FROM key_envelopes) AS total_key_envelopes FROM allowed_users u LEFT JOIN system_meta m ON m.id = 1 WHERE u.user_hash = ?1"
+      )
+      .bind(userHash)
+      .first();
+  };
+
+  let row = await fetchAuthSummaryRow();
+  if (!row && adminIdSet.has(String(verifiedTelegramId))) {
     try {
       if (typeof countD1Subrequest === "function") countD1Subrequest();
       await rawDb
@@ -2555,21 +2593,13 @@ async function tpV14HandleTmaAuth(request, url, env) {
         )
         .bind(userHash, now)
         .run();
-    } catch {}
+    } catch (err) {
+      if (typeof tpV1IsD1DailyWriteLimitError === "function" && tpV1IsD1DailyWriteLimitError(err)) {
+        return tpV1D1DailyWriteLimitResponse(request, url, env);
+      }
+    }
+    row = await fetchAuthSummaryRow();
   }
-
-  // V2 (5.1) Weg A: 1-Klick Mini-App startapp=inv_<token> (HMAC-SHA256-geprüft durch Telegram initData)
-  if (verifiedStartParam && verifiedStartParam.startsWith("inv_") && typeof tpV2RedeemInviteToken === "function") {
-    await tpV2RedeemInviteToken(rawDb, env, verifiedStartParam, verifiedTelegramId).catch(() => null);
-  }
-
-  if (typeof countD1Subrequest === "function") countD1Subrequest();
-  const row = await rawDb
-    .prepare(
-      "SELECT u.user_hash, u.role, u.status, m.db_epoch_id, m.current_key_version, m.min_write_key_version, (SELECT COUNT(1) FROM user_devices d WHERE d.user_hash = u.user_hash AND d.revoked_at IS NULL) AS active_device_count, (SELECT COUNT(1) FROM key_envelopes k WHERE k.user_hash = u.user_hash AND k.key_version = COALESCE(m.current_key_version, 1) AND k.status = 'active') AS active_key_count, (SELECT COUNT(1) FROM key_envelopes) AS total_key_envelopes FROM allowed_users u LEFT JOIN system_meta m ON m.id = 1 WHERE u.user_hash = ?1"
-    )
-    .bind(userHash)
-    .first();
 
   if (!row || row.status !== "active") {
     return tpV1JsonResponse(
@@ -2786,18 +2816,12 @@ async function tpV14HandlePairingStart(request, url, env) {
         409
       );
     }
-    if (/free tier daily row write limit|daily.*write.*limit/i.test(errMsg)) {
-      return tpV1JsonResponse(
-        request,
-        url,
-        env,
-        {
-          ok: false,
-          error: "D1_DAILY_WRITE_LIMIT_EXCEEDED",
-          detail: "Cloudflare D1 Free-Tier Tages-Schreiblimit erreicht (Reset um 00:00 UTC / 01:00 MEZ).",
-        },
-        503
-      );
+    if (
+      typeof tpV1IsD1DailyWriteLimitError === "function"
+        ? tpV1IsD1DailyWriteLimitError(err)
+        : /free tier daily row write limit|daily.*write.*limit/i.test(errMsg)
+    ) {
+      return tpV1D1DailyWriteLimitResponse(request, url, env);
     }
     return tpV1JsonResponse(
       request,

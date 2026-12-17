@@ -482,6 +482,25 @@ class TdLibManager private constructor(
             if (_authUiState.value !is AuthUiState.Closed) {
                 _authUiState.value = AuthUiState.Closed
             }
+            clearTransientRuntimeStateForHandover()
+        }
+    }
+
+    private fun clearTransientRuntimeStateForHandover() {
+        fileStateById.clear()
+        chunkRingBuffer.clear()
+        synchronized(ringBufferLruLock) {
+            ringBufferOrder.clear()
+        }
+        for ((tag, waiter) in pendingTagWaiters.entries.toList()) {
+            if (pendingTagWaiters.remove(tag, waiter)) {
+                waiter.cancel()
+            }
+        }
+        for ((oldId, waiter) in pendingMessageSendWaiters.entries.toList()) {
+            if (pendingMessageSendWaiters.remove(oldId, waiter)) {
+                waiter.cancel()
+            }
         }
     }
 
@@ -909,13 +928,23 @@ class TdLibManager private constructor(
      * - dynamic `apiId` & `apiHash` from `GET /api/tma/vault/config`
      */
     private suspend fun sendFireTvTdlibParameters() {
-        var resolved = keystoreVault.resolveEffectiveTdLibCredentials()
+        var resolved = try {
+            keystoreVault.resolveEffectiveTdLibCredentials()
+        } catch (_clockErr: TeleportKeystoreVault.Companion.ClockNotSyncedException) {
+            closeClientWithoutWipeForClockSync()
+            return
+        }
         if (resolved == null) {
             try {
                 authClient.fetchDynamicTdLibConfig().also { dynamicConfig = it }
             } catch (_e: Exception) {
             }
-            resolved = keystoreVault.resolveEffectiveTdLibCredentials()
+            resolved = try {
+                keystoreVault.resolveEffectiveTdLibCredentials()
+            } catch (_clockErr: TeleportKeystoreVault.Companion.ClockNotSyncedException) {
+                closeClientWithoutWipeForClockSync()
+                return
+            }
         }
         if (resolved == null) {
             _authUiState.value = AuthUiState.WaitingForApiCredentials()
@@ -924,7 +953,15 @@ class TdLibManager private constructor(
 
         val dbDir = tdlibDatabaseDirectory
         val filesDir = tdlibFilesDirectory
-        val dbEncKey = getOrCreateDatabaseEncryptionKey()
+        val dbEncKey = try {
+            getOrCreateDatabaseEncryptionKey()
+        } catch (_clockErr: TeleportKeystoreVault.Companion.ClockNotSyncedException) {
+            closeClientWithoutWipeForClockSync()
+            return
+        } catch (e: Exception) {
+            _authUiState.value = AuthUiState.FatalError("TDLib-Startfehler: ${e.localizedMessage}")
+            return
+        }
         val realModel = (Build.MODEL ?: "").trim().ifEmpty { "Fire TV" }
         val realRelease = (Build.VERSION.RELEASE ?: "").trim().ifEmpty { Build.VERSION.SDK_INT.toString() }
         val langCode = Locale.getDefault().language.trim().ifEmpty { "de" }
@@ -979,7 +1016,23 @@ class TdLibManager private constructor(
             }
         } catch (e: Exception) {
             _authUiState.value = AuthUiState.FatalError("TDLib-Startfehler: ${e.localizedMessage}")
+        } finally {
+            java.util.Arrays.fill(dbEncKey, 0.toByte())
         }
+    }
+
+    private suspend fun closeClientWithoutWipeForClockSync() {
+        val currentClient = tdClient
+        tdClient = null
+        if (currentClient != null) {
+            try {
+                withTimeoutOrNull(2_000L) {
+                    sendOnClientSuspend(currentClient, TdApi.Close())
+                }
+            } catch (_e: Exception) {
+            }
+        }
+        _authUiState.value = AuthUiState.Uninitialized
     }
 
     // =========================================================================
@@ -2161,6 +2214,7 @@ class TdLibManager private constructor(
     // =========================================================================
 
     private fun getOrCreateSnapshotSecretKey(): SecretKey {
+        keystoreVault.ensureClockValidForExternalKeystore()
         val ks = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
         val existing = ks.getEntry(TDLIB_SNAPSHOT_KEY_ALIAS, null) as? KeyStore.SecretKeyEntry
         if (existing != null) {
@@ -2219,8 +2273,12 @@ class TdLibManager private constructor(
                     if (decrypted.size == 32) {
                         return decrypted
                     }
+                    java.util.Arrays.fill(decrypted, 0.toByte())
                     isPermanentCorruption = true
                     break
+                } catch (e: TeleportKeystoreVault.Companion.ClockNotSyncedException) {
+                    // Never treat Pre-NTP clock errors as permanent corruption or overwrite existing DB key!
+                    throw e
                 } catch (e: Exception) {
                     val permanent = e is AEADBadTagException ||
                         e is KeyPermanentlyInvalidatedException ||
@@ -2253,6 +2311,9 @@ class TdLibManager private constructor(
             if (!saved) {
                 throw IOException("Konnte TDLib-Datenbankschlüssel nicht persistent speichern.")
             }
+        } catch (e: TeleportKeystoreVault.Companion.ClockNotSyncedException) {
+            java.util.Arrays.fill(freshKey, 0.toByte())
+            throw e
         } catch (e: Exception) {
             java.util.Arrays.fill(freshKey, 0.toByte())
             throw IllegalStateException("TDLib-Datenbankschlüssel konnte nicht sicher im AndroidKeyStore verschlüsselt/gespeichert werden.", e)
@@ -2360,6 +2421,11 @@ class TdLibManager private constructor(
         val snapshotBytes = if (authSnapshotFile.exists() && authSnapshotFile.length() in 1L..maxEncryptedSnapshotBytes) {
             try {
                 decryptWithSnapshotKey(authSnapshotFile.readBytes())
+            } catch (_clockErr: TeleportKeystoreVault.Companion.ClockNotSyncedException) {
+                // Never wipe tdlib_db when Keystore snapshot decryption only failed due to Pre-NTP clock reset!
+                recoveryAttemptCount.decrementAndGet()
+                _authUiState.value = AuthUiState.Uninitialized
+                return@withLock
             } catch (_e: Exception) {
                 null
             }
@@ -2455,18 +2521,25 @@ class TdLibManager private constructor(
     // 11. NetworkCallback (`SetNetworkType` + OkHttp Pool Eviction) & `FLOOD_WAIT` (+20%)
     // =========================================================================
 
+    private fun safeNetworkHandle(network: Network): Long {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            network.networkHandle
+        } else {
+            network.hashCode().toLong()
+        }
+    }
+
     fun registerNetworkCallback() {
         if (!networkCallbackRegistered.compareAndSet(false, true)) return
-        val cm = appContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
+        val cm = appContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: run {
+            networkCallbackRegistered.set(false)
+            return
+        }
         isDefaultNetworkOnline.set(resolveTdNetworkType() !is TdApi.NetworkTypeNone)
         try {
             val callback = object : ConnectivityManager.NetworkCallback() {
                 override fun onAvailable(network: Network) {
-                    val handle = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
-                        network.networkHandle
-                    } else {
-                        network.hashCode().toLong()
-                    }
+                    val handle = safeNetworkHandle(network)
                     val wasOffline = !isDefaultNetworkOnline.getAndSet(true)
                     val prevHandle = lastActiveNetworkHandle.getAndSet(handle)
                     if (wasOffline || (prevHandle != 0L && prevHandle != handle)) {
@@ -2476,14 +2549,37 @@ class TdLibManager private constructor(
                         } catch (_e: Exception) {
                         }
                     }
-                    applyCurrentNetworkTypeToTdLib()
-                    if (wasOffline || (prevHandle != 0L && prevHandle != handle)) {
+                    val netCaps = try {
+                        cm.getNetworkCapabilities(network)
+                    } catch (_e: Exception) {
+                        null
+                    }
+                    if (netCaps != null) {
+                        applyCurrentNetworkTypeToTdLib(netCaps)
+                    } else {
+                        // Android 11-15 / HyperOS may fire onAvailable() before capabilities are populated;
+                        // avoid falsely reverting isDefaultNetworkOnline to false until onCapabilitiesChanged arrives.
+                        val fallbackNetType = resolveTdNetworkType(null)
+                        applyExplicitNetworkTypeToTdLib(
+                            if (fallbackNetType is TdApi.NetworkTypeNone) TdApi.NetworkTypeOther() else fallbackNetType
+                        )
+                    }
+                    if (isDefaultNetworkOnline.get() && (wasOffline || (prevHandle != 0L && prevHandle != handle))) {
                         notifyNetworkRestoredListeners()
                     }
                 }
 
                 override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) {
+                    val netHandle = safeNetworkHandle(network)
+                    val activeHandle = lastActiveNetworkHandle.get()
+                    if (activeHandle != 0L && activeHandle != netHandle) {
+                        // Ignore stale capability updates from a superseded network during Wi-Fi/cellular handoff
+                        return
+                    }
                     val hasInternet = networkCapabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                    if (activeHandle == 0L && hasInternet) {
+                        lastActiveNetworkHandle.compareAndSet(0L, netHandle)
+                    }
                     val wasOffline = !isDefaultNetworkOnline.getAndSet(hasInternet)
                     applyCurrentNetworkTypeToTdLib(networkCapabilities)
                     if (wasOffline && hasInternet) {
@@ -2492,11 +2588,7 @@ class TdLibManager private constructor(
                 }
 
                 override fun onLost(network: Network) {
-                    val lostHandle = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
-                        network.networkHandle
-                    } else {
-                        network.hashCode().toLong()
-                    }
+                    val lostHandle = safeNetworkHandle(network)
                     val activeHandle = lastActiveNetworkHandle.get()
                     if (activeHandle != 0L && activeHandle != lostHandle) {
                         // A newer default network has already taken over via onAvailable(); do not tear it down!
@@ -2509,11 +2601,7 @@ class TdLibManager private constructor(
                         null
                     }
                     if (replacementNet != null) {
-                        val replacementHandle = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
-                            replacementNet.networkHandle
-                        } else {
-                            replacementNet.hashCode().toLong()
-                        }
+                        val replacementHandle = safeNetworkHandle(replacementNet)
                         val replacementCaps = try {
                             cm.getNetworkCapabilities(replacementNet)
                         } catch (_e: Exception) {
@@ -2524,7 +2612,12 @@ class TdLibManager private constructor(
                         ) {
                             lastActiveNetworkHandle.set(replacementHandle)
                             isDefaultNetworkOnline.set(true)
+                            try {
+                                authClient.httpClient.connectionPool.evictAll()
+                            } catch (_e: Exception) {
+                            }
                             applyCurrentNetworkTypeToTdLib(replacementCaps)
+                            notifyNetworkRestoredListeners()
                             return
                         }
                     }

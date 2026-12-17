@@ -1,15 +1,15 @@
     <script>
       window.__TMA_BOOTSTRAP__ = {
-        workerOrigin: ${JSON.stringify(workerOrigin)},
-        GENRE_EMOJIS: ${JSON.stringify(GENRE_EMOJIS)},
-        MOVIE_GENRES: ${JSON.stringify(MOVIE_GENRES)},
-        SERIES_GENRES: ${JSON.stringify(SERIES_GENRES)},
-        PLATFORM_OPTIONS: ${JSON.stringify(PLATFORM_OPTIONS)},
-        STUDIO_OPTIONS: ${JSON.stringify(STUDIO_OPTIONS)},
-        ERA_OPTIONS: ${JSON.stringify(ERA_OPTIONS)},
-        FSK_OPTIONS: ${JSON.stringify(FSK_OPTIONS)},
-        FEATURED_COLLECTIONS: ${JSON.stringify(FEATURED_COLLECTIONS)},
-        CINEMATIC_UNIVERSES: ${JSON.stringify(CINEMATIC_UNIVERSES)}
+        workerOrigin: ${JSON.stringify(workerOrigin).replace(/</g, String.fromCharCode(92) + "u003c")},
+        GENRE_EMOJIS: ${JSON.stringify(GENRE_EMOJIS).replace(/</g, String.fromCharCode(92) + "u003c")},
+        MOVIE_GENRES: ${JSON.stringify(MOVIE_GENRES).replace(/</g, String.fromCharCode(92) + "u003c")},
+        SERIES_GENRES: ${JSON.stringify(SERIES_GENRES).replace(/</g, String.fromCharCode(92) + "u003c")},
+        PLATFORM_OPTIONS: ${JSON.stringify(PLATFORM_OPTIONS).replace(/</g, String.fromCharCode(92) + "u003c")},
+        STUDIO_OPTIONS: ${JSON.stringify(STUDIO_OPTIONS).replace(/</g, String.fromCharCode(92) + "u003c")},
+        ERA_OPTIONS: ${JSON.stringify(ERA_OPTIONS).replace(/</g, String.fromCharCode(92) + "u003c")},
+        FSK_OPTIONS: ${JSON.stringify(FSK_OPTIONS).replace(/</g, String.fromCharCode(92) + "u003c")},
+        FEATURED_COLLECTIONS: ${JSON.stringify(FEATURED_COLLECTIONS).replace(/</g, String.fromCharCode(92) + "u003c")},
+        CINEMATIC_UNIVERSES: ${JSON.stringify(CINEMATIC_UNIVERSES).replace(/</g, String.fromCharCode(92) + "u003c")}
       };
     </script>
     <!-- @TMA_STATIC_JS_START -->
@@ -335,21 +335,30 @@
           const plat = String((liveTg && liveTg.platform) || "").toLowerCase();
           const isMobileLike = plat === "ios" || plat === "android" || (typeof window !== "undefined" && window.innerWidth <= 760);
 
-          let topCssValue = "0px";
+          let topCssValue = "env(safe-area-inset-top, 0px)";
           if (isFs) {
             if (mergedTop >= 24) {
-              topCssValue = mergedTop + "px";
+              topCssValue = "max(env(safe-area-inset-top, 0px), " + mergedTop + "px)";
             } else {
               topCssValue = isMobileLike ? "calc(env(safe-area-inset-top, 0px) + 52px)" : "44px";
             }
-          } else if (isTma && (Number(csa.top || 0) > 0 || cssCsaTop > 0)) {
-            topCssValue = mergedTop + "px";
+          } else if (isTma && (Number(csa.top || 0) > 0 || cssCsaTop > 0 || mergedTop > 0)) {
+            topCssValue = "max(env(safe-area-inset-top, 0px), " + mergedTop + "px)";
           }
 
           root.style.setProperty("--tg-safe-top", topCssValue);
-          root.style.setProperty("--tg-safe-bottom", (isTma ? mergedBottom : 0) + "px");
-          root.style.setProperty("--tg-safe-left", (isTma ? mergedLeft : 0) + "px");
-          root.style.setProperty("--tg-safe-right", (isTma ? mergedRight : 0) + "px");
+          root.style.setProperty(
+            "--tg-safe-bottom",
+            isTma && mergedBottom > 0 ? ("max(env(safe-area-inset-bottom, 0px), " + mergedBottom + "px)") : "env(safe-area-inset-bottom, 0px)"
+          );
+          root.style.setProperty(
+            "--tg-safe-left",
+            isTma && mergedLeft > 0 ? ("max(env(safe-area-inset-left, 0px), " + mergedLeft + "px)") : "env(safe-area-inset-left, 0px)"
+          );
+          root.style.setProperty(
+            "--tg-safe-right",
+            isTma && mergedRight > 0 ? ("max(env(safe-area-inset-right, 0px), " + mergedRight + "px)") : "env(safe-area-inset-right, 0px)"
+          );
 
           if (document.body) {
             document.body.classList.toggle("tg-miniapp-active", isTma);
@@ -4348,17 +4357,31 @@
         }
       }
 
+      function runTgStorageOpWithTimeoutClient(executor, fallback) {
+        return new Promise((resolve) => {
+          let settled = false;
+          const finish = function(val) {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            resolve(val);
+          };
+          const timer = setTimeout(function() { finish(fallback); }, 2500);
+          try {
+            executor(finish);
+          } catch (_e) {
+            finish(fallback);
+          }
+        });
+      }
+
       async function tgSecureStorageSetClient(key, value) {
         if (!isTgBotApi90SecureStorageAvailableClient()) return false;
         try {
           const ss = window.Telegram.WebApp.SecureStorage;
-          return await new Promise((resolve) => {
-            try {
-              ss.setItem(key, value, function(err) { resolve(!err); });
-            } catch (_e) {
-              resolve(false);
-            }
-          });
+          return await runTgStorageOpWithTimeoutClient(function(done) {
+            ss.setItem(key, value, function(err) { done(!err); });
+          }, false);
         } catch (_e) {
           return false;
         }
@@ -4368,16 +4391,12 @@
         if (!isTgBotApi90SecureStorageAvailableClient()) return "";
         try {
           const ss = window.Telegram.WebApp.SecureStorage;
-          return await new Promise((resolve) => {
-            try {
-              ss.getItem(key, function(err, val) {
-                if (err || typeof val !== "string") resolve("");
-                else resolve(val);
-              });
-            } catch (_e) {
-              resolve("");
-            }
-          });
+          return await runTgStorageOpWithTimeoutClient(function(done) {
+            ss.getItem(key, function(err, val) {
+              if (err || typeof val !== "string") done("");
+              else done(val);
+            });
+          }, "");
         } catch (_e) {
           return "";
         }
@@ -4387,13 +4406,59 @@
         if (!isTgBotApi90SecureStorageAvailableClient()) return;
         try {
           const ss = window.Telegram.WebApp.SecureStorage;
-          await new Promise((resolve) => {
-            try {
-              ss.removeItem(key, function() { resolve(); });
-            } catch (_e) {
-              resolve();
-            }
-          });
+          await runTgStorageOpWithTimeoutClient(function(done) {
+            ss.removeItem(key, function() { done(); });
+          }, undefined);
+        } catch (_e) {}
+      }
+
+      function isTgBotApi90DeviceStorageAvailableClient() {
+        try {
+          const liveTg = (window.Telegram && window.Telegram.WebApp) ? window.Telegram.WebApp : null;
+          if (!liveTg || !liveTg.DeviceStorage) return false;
+          if (typeof liveTg.isVersionAtLeast === "function") {
+            return Boolean(liveTg.isVersionAtLeast("9.0"));
+          }
+          return typeof liveTg.DeviceStorage.getItem === "function" && typeof liveTg.DeviceStorage.setItem === "function";
+        } catch (_e) {
+          return false;
+        }
+      }
+
+      async function tgDeviceStorageSetClient(key, value) {
+        if (!isTgBotApi90DeviceStorageAvailableClient()) return false;
+        try {
+          const ds = window.Telegram.WebApp.DeviceStorage;
+          return await runTgStorageOpWithTimeoutClient(function(done) {
+            ds.setItem(key, value, function(err) { done(!err); });
+          }, false);
+        } catch (_e) {
+          return false;
+        }
+      }
+
+      async function tgDeviceStorageGetClient(key) {
+        if (!isTgBotApi90DeviceStorageAvailableClient()) return "";
+        try {
+          const ds = window.Telegram.WebApp.DeviceStorage;
+          return await runTgStorageOpWithTimeoutClient(function(done) {
+            ds.getItem(key, function(err, val) {
+              if (err || typeof val !== "string") done("");
+              else done(val);
+            });
+          }, "");
+        } catch (_e) {
+          return "";
+        }
+      }
+
+      async function tgDeviceStorageRemoveClient(key) {
+        if (!isTgBotApi90DeviceStorageAvailableClient()) return;
+        try {
+          const ds = window.Telegram.WebApp.DeviceStorage;
+          await runTgStorageOpWithTimeoutClient(function(done) {
+            ds.removeItem(key, function() { done(); });
+          }, undefined);
         } catch (_e) {}
       }
 
@@ -4545,6 +4610,9 @@
         }
         const ts = Number(updatedAt || 0) || Date.now();
         const storedInSecureStorage = await tgSecureStorageSetClient(TP_CUSTOM_TG_API_SECURE_STORAGE_KEY, cipherB64u);
+        const storedInDeviceStorage = storedInSecureStorage
+          ? false
+          : await tgDeviceStorageSetClient(TP_CUSTOM_TG_API_SECURE_STORAGE_KEY, cipherB64u);
         if (
           (opts && opts.expectedMutationGen !== undefined && _tpCustomTgApiMutationGen !== opts.expectedMutationGen) ||
           (opts && opts.onlyIfLegacyUnchanged && !isLegacyRecordStillPresent())
@@ -4562,10 +4630,17 @@
         };
         if (storedInSecureStorage) {
           record.secure_storage = true;
+          await tgDeviceStorageRemoveClient(TP_CUSTOM_TG_API_SECURE_STORAGE_KEY);
+        } else if (storedInDeviceStorage) {
+          record.device_storage = true;
         } else {
           record.encrypted_api_hash_b64u = cipherB64u;
         }
-        localStorage.setItem(TP_CUSTOM_TG_API_STORAGE_KEY, JSON.stringify(record));
+        const serializedRec = JSON.stringify(record);
+        try {
+          localStorage.setItem(TP_CUSTOM_TG_API_STORAGE_KEY, serializedRec);
+        } catch (_lsErr) {}
+        await tgDeviceStorageSetClient(TP_CUSTOM_TG_API_STORAGE_KEY, serializedRec);
         if (keyMode === "idb_non_extractable") {
           cleanupLegacyVaultSeedIfSafeClient();
         }
@@ -4592,10 +4667,11 @@
           const parsed = JSON.parse(raw);
           if (!parsed || typeof parsed !== "object") return null;
 
-          // 1. Neues verschlüsseltes v2-Format: nur unkritische Metainfo + Ciphertext-Envelope / SecureStorage-Verweis
+          // 1. Neues verschlüsseltes v2-Format: nur unkritische Metainfo + Ciphertext-Envelope / SecureStorage-/DeviceStorage-Verweis
           const hasEncryptedBacking = Boolean(
             (typeof parsed.encrypted_api_hash_b64u === "string" && parsed.encrypted_api_hash_b64u.trim().length > 16) ||
-            parsed.secure_storage === true
+            parsed.secure_storage === true ||
+            parsed.device_storage === true
           );
           const idStr = String(parsed.custom_tg_api_id == null ? "" : parsed.custom_tg_api_id).trim();
           if (parsed.v === 2 && parsed.has_custom === true && hasEncryptedBacking && /^\\d{4,12}$/.test(idStr)) {
@@ -4970,6 +5046,8 @@
             const prevCustom = readLocalCustomTgApiCredsClient(true);
             localStorage.removeItem(TP_CUSTOM_TG_API_STORAGE_KEY);
             await tgSecureStorageRemoveClient(TP_CUSTOM_TG_API_SECURE_STORAGE_KEY);
+            await tgDeviceStorageRemoveClient(TP_CUSTOM_TG_API_SECURE_STORAGE_KEY);
+            await tgDeviceStorageRemoveClient(TP_CUSTOM_TG_API_STORAGE_KEY);
             const serverId = (window._tpServerTgApiConfigState && window._tpServerTgApiConfigState.server_api_id) || 0;
             if (prevCustom && prevCustom.custom_tg_api_id !== serverId) {
               await clearLocalMtprotoIndexedDbFallbackClient();
@@ -5287,7 +5365,8 @@
             if (parsed && typeof parsed === "object" && parsed.v === 2 && parsed.has_custom === true) {
               const hasBacking = Boolean(
                 (typeof parsed.encrypted_key_b64u === "string" && parsed.encrypted_key_b64u.trim().length > 16) ||
-                parsed.secure_storage === true
+                parsed.secure_storage === true ||
+                parsed.device_storage === true
               );
               if (hasBacking) {
                 return {
@@ -5296,6 +5375,7 @@
                   key_type: parsed.key_type === "v4" ? "v4" : "v3",
                   key_mode: String(parsed.key_mode || "idb_non_extractable"),
                   secure_storage: Boolean(parsed.secure_storage),
+                  device_storage: Boolean(parsed.device_storage),
                   encrypted_key_b64u: typeof parsed.encrypted_key_b64u === "string" ? parsed.encrypted_key_b64u : "",
                   updated_at: Number(parsed.updated_at || 0) || 0
                 };
@@ -5380,12 +5460,35 @@
         if (_tpLocalTmdbDecryptPromise) return _tpLocalTmdbDecryptPromise;
         _tpLocalTmdbDecryptPromise = (async () => {
           try {
-            const meta = readLocalTmdbKeyMetaClient();
+            let meta = readLocalTmdbKeyMetaClient();
+            if (!meta) {
+              const dsRawMeta = await tgDeviceStorageGetClient(TP_CUSTOM_TMDB_API_STORAGE_KEY);
+              if (dsRawMeta) {
+                try {
+                  const dsParsed = JSON.parse(dsRawMeta);
+                  if (dsParsed && typeof dsParsed === "object" && dsParsed.v === 2 && dsParsed.has_custom === true) {
+                    meta = {
+                      has_custom: true,
+                      masked_key: String(dsParsed.masked_key || "").trim(),
+                      key_type: dsParsed.key_type === "v4" ? "v4" : "v3",
+                      key_mode: String(dsParsed.key_mode || "idb_non_extractable"),
+                      secure_storage: Boolean(dsParsed.secure_storage),
+                      device_storage: Boolean(dsParsed.device_storage),
+                      encrypted_key_b64u: typeof dsParsed.encrypted_key_b64u === "string" ? dsParsed.encrypted_key_b64u : "",
+                      updated_at: Number(dsParsed.updated_at || 0) || 0
+                    };
+                  }
+                } catch (_dsErr) {}
+              }
+            }
             if (_tpCachedCustomTmdbKeyPlain) return _tpCachedCustomTmdbKeyPlain;
             if (!meta || !meta.has_custom) return "";
             let cipherB64u = meta.encrypted_key_b64u || "";
             if (!cipherB64u && meta.secure_storage) {
               cipherB64u = await tgSecureStorageGetClient(TP_CUSTOM_TMDB_API_SECURE_STORAGE_KEY);
+            }
+            if (!cipherB64u && meta.device_storage) {
+              cipherB64u = await tgDeviceStorageGetClient(TP_CUSTOM_TMDB_API_SECURE_STORAGE_KEY);
             }
             if (!cipherB64u) return "";
             const decrypted = await decryptLocalTmdbKeyEnvelopeClient(cipherB64u, meta.key_mode);
@@ -5431,6 +5534,9 @@
           throw new Error("Sichere Verschlüsselung (HTTPS / WebCrypto) erforderlich, um den TMDB-Key lokal zu speichern.");
         }
         const storedInSecureStorage = await tgSecureStorageSetClient(TP_CUSTOM_TMDB_API_SECURE_STORAGE_KEY, enc.cipherB64u);
+        const storedInDeviceStorage = storedInSecureStorage
+          ? false
+          : await tgDeviceStorageSetClient(TP_CUSTOM_TMDB_API_SECURE_STORAGE_KEY, enc.cipherB64u);
         const record = {
           v: 2,
           has_custom: true,
@@ -5442,10 +5548,17 @@
         };
         if (storedInSecureStorage) {
           record.secure_storage = true;
+          await tgDeviceStorageRemoveClient(TP_CUSTOM_TMDB_API_SECURE_STORAGE_KEY);
+        } else if (storedInDeviceStorage) {
+          record.device_storage = true;
         } else {
           record.encrypted_key_b64u = enc.cipherB64u;
         }
-        localStorage.setItem(TP_CUSTOM_TMDB_API_STORAGE_KEY, JSON.stringify(record));
+        const serializedTmdbRec = JSON.stringify(record);
+        try {
+          localStorage.setItem(TP_CUSTOM_TMDB_API_STORAGE_KEY, serializedTmdbRec);
+        } catch (_lsErr) {}
+        await tgDeviceStorageSetClient(TP_CUSTOM_TMDB_API_STORAGE_KEY, serializedTmdbRec);
         try { localStorage.removeItem(TP_LEGACY_ADMIN_TMDB_KEY_STORAGE); } catch (_e) {}
         _tpCachedCustomTmdbKeyPlain = v.clean;
         clearLocalTmdbRespCacheClient();
@@ -5471,6 +5584,8 @@
         try { localStorage.removeItem(TP_LEGACY_ADMIN_TMDB_KEY_STORAGE); } catch (_e) {}
         try { localStorage.removeItem(TP_LOCAL_TMDB_PREFER_DIRECT_KEY); } catch (_e) {}
         await tgSecureStorageRemoveClient(TP_CUSTOM_TMDB_API_SECURE_STORAGE_KEY);
+        await tgDeviceStorageRemoveClient(TP_CUSTOM_TMDB_API_SECURE_STORAGE_KEY);
+        await tgDeviceStorageRemoveClient(TP_CUSTOM_TMDB_API_STORAGE_KEY);
         if (!(opts && opts.silent)) {
           rerenderMountedLocalTmdbCardsClient();
           if (typeof refreshTeleportStatusAmpelBannerClient === "function") {

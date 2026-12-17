@@ -1,0 +1,457 @@
+package com.teleport.app
+
+import org.json.JSONObject
+import java.io.IOException
+import java.net.ConnectException
+import java.net.SocketTimeoutException
+import java.net.UnknownHostException
+import javax.net.ssl.SSLException
+import javax.net.ssl.SSLHandshakeException
+
+/**
+ * Structured HTTP/Worker API exception carrying parsed Worker error codes (e.g.
+ * `D1_DAILY_WRITE_LIMIT_EXCEEDED`, `POW_EXPIRED`, `BOT_CHAT_NOT_STARTED`,
+ * `PROTECT_CONTENT_ENABLED`, `BOT_MISSING_CHANNEL_ADMIN`) and optional `bot_username`.
+ * Subclasses `IOException` so existing network error handlers stay 100% compatible.
+ */
+class TeleportWorkerApiException(
+    val statusCode: Int,
+    val errorCode: String?,
+    val rawBody: String = "",
+    val botUsername: String? = null,
+    val retryAfterMs: Long? = null,
+    detailMessage: String? = null
+) : IOException(
+    detailMessage ?: TeleportErrorTranslator.translateApiError(
+        statusCode = statusCode,
+        errorCode = errorCode,
+        rawBody = rawBody,
+        botUsername = botUsername
+    ).userMessage
+)
+
+/**
+ * Central German error translator for Cloudflare Worker & network errors across
+ * Pairing, Catalog-Sync, Delivery, and Setup UIs (Smartphone Touch & Fire TV D-Pad).
+ */
+object TeleportErrorTranslator {
+
+    const val CODE_D1_DAILY_WRITE_LIMIT_EXCEEDED = "D1_DAILY_WRITE_LIMIT_EXCEEDED"
+    const val CODE_POW_EXPIRED = "POW_EXPIRED"
+    const val CODE_BOT_CHAT_NOT_STARTED = "BOT_CHAT_NOT_STARTED"
+    const val CODE_PROTECT_CONTENT_ENABLED = "PROTECT_CONTENT_ENABLED"
+    const val CODE_BOT_MISSING_CHANNEL_ADMIN = "BOT_MISSING_CHANNEL_ADMIN"
+
+    const val MSG_D1_DAILY_WRITE_LIMIT_EXCEEDED =
+        "Cloudflare-Tageslimit erreicht (Reset um 01:00 Uhr MEZ). Bereits geladene Filme bleiben offline nutzbar."
+    const val MSG_PROTECT_CONTENT_ENABLED =
+        "Im Telegram-Speicherkanal ist ‚Inhalte schützen‘ aktiv — bitte dort ausschalten."
+    const val MSG_BOT_MISSING_CHANNEL_ADMIN =
+        "Liefer-Bot hat keine Admin-Rechte im Speicherkanal."
+    const val MSG_BOT_CHAT_NOT_STARTED =
+        "Der TelePort-Bot wurde in Telegram noch nicht gestartet. Bitte einmalig auf „Bot in Telegram öffnen (/start)“ tippen."
+    const val LABEL_OPEN_BOT_START_BUTTON = "Bot in Telegram öffnen (/start)"
+
+    private val KNOWN_WORKER_CODES = listOf(
+        CODE_D1_DAILY_WRITE_LIMIT_EXCEEDED,
+        CODE_POW_EXPIRED,
+        CODE_BOT_CHAT_NOT_STARTED,
+        CODE_PROTECT_CONTENT_ENABLED,
+        CODE_BOT_MISSING_CHANNEL_ADMIN,
+        "RATE_LIMITED",
+        "TOO_MANY_REQUESTS",
+        "KEY_VERSION_STALE",
+        "VERSION_CONFLICT",
+        "CHUNK_SOURCE_MISSING",
+        "DEVICE_REVOKED",
+        "USER_REVOKED",
+        "INVALID_POW",
+        "POW_REQUIRED",
+        "PAIRING_EXPIRED",
+        "PAIRING_NOT_FOUND",
+        "UNAUTHORIZED",
+        "TELEGRAM_COPY_FAILED"
+    )
+
+    private val BOT_USERNAME_REGEX = Regex("^[A-Za-z0-9_]{3,64}$")
+    private val ERROR_FIELD_REGEX = Regex("\"error\"\\s*:\\s*\"([A-Z0-9_]+)\"")
+    private val BOT_FIELD_REGEX = Regex("\"(?:active_)?bot_username\"\\s*:\\s*\"@?([A-Za-z0-9_]{3,64})\"")
+    private val HTTP_STATUS_REGEX = Regex("HTTP\\s+(\\d{3})")
+
+    data class TranslatedError(
+        val errorCode: String?,
+        val userMessage: String,
+        val shouldSilentRetryPow: Boolean = false,
+        val showOpenBotStartButton: Boolean = false,
+        val botUsername: String? = null,
+        val showOfflineFallbackHint: Boolean = false
+    ) {
+        fun telegramBotStartUrl(fallbackBotUsername: String? = null): String {
+            return buildTelegramBotStartUrl(botUsername ?: fallbackBotUsername)
+        }
+    }
+
+    fun normalizeBotUsername(raw: String?): String? {
+        val cleaned = raw?.trim()?.removePrefix("@")?.trim().orEmpty()
+        return if (cleaned.isNotEmpty() && BOT_USERNAME_REGEX.matches(cleaned)) cleaned else null
+    }
+
+    fun buildTelegramBotStartUrl(botUsername: String?): String {
+        val clean = normalizeBotUsername(botUsername)
+        return if (clean != null) {
+            "https://t.me/$clean?start=teleport"
+        } else {
+            "https://t.me/"
+        }
+    }
+
+    fun extractErrorCode(rawText: String?, json: JSONObject? = null): String? {
+        if (json != null) {
+            try {
+                val fromJson = json.optString("error", "").trim().uppercase()
+                if (fromJson.isNotEmpty()) return fromJson
+            } catch (_e: Exception) {
+                // Fall through to rawText / regex extraction on JVM stubs
+            }
+        }
+
+        val text = rawText?.trim().orEmpty()
+        if (text.isEmpty()) return null
+
+        val jsonStart = text.indexOf('{')
+        if (jsonStart >= 0) {
+            val candidate = text.substring(jsonStart)
+            try {
+                val parsed = JSONObject(candidate)
+                val err = parsed.optString("error", "").trim().uppercase()
+                if (err.isNotEmpty()) return err
+            } catch (_e: Exception) {
+                // Fall through to regex extraction
+            }
+        }
+
+        ERROR_FIELD_REGEX.find(text)?.groupValues?.getOrNull(1)?.uppercase()?.let { return it }
+
+        val upper = text.uppercase()
+        for (known in KNOWN_WORKER_CODES) {
+            if (upper.contains(known)) {
+                return known
+            }
+        }
+        return null
+    }
+
+    fun extractBotUsername(rawText: String?, json: JSONObject? = null): String? {
+        if (json != null) {
+            try {
+                normalizeBotUsername(json.optString("bot_username", ""))?.let { return it }
+                normalizeBotUsername(json.optString("active_bot_username", ""))?.let { return it }
+            } catch (_e: Exception) {
+                // Fall through to rawText / regex extraction on JVM stubs
+            }
+        }
+        val text = rawText?.trim().orEmpty()
+        if (text.isEmpty()) return null
+        val jsonStart = text.indexOf('{')
+        if (jsonStart >= 0) {
+            try {
+                val parsed = JSONObject(text.substring(jsonStart))
+                normalizeBotUsername(parsed.optString("bot_username", ""))?.let { return it }
+                normalizeBotUsername(parsed.optString("active_bot_username", ""))?.let { return it }
+            } catch (_e: Exception) {
+            }
+        }
+        BOT_FIELD_REGEX.find(text)?.groupValues?.getOrNull(1)?.let {
+            return normalizeBotUsername(it)
+        }
+        return null
+    }
+
+    fun extractHttpStatusCode(rawText: String?): Int {
+        val text = rawText.orEmpty()
+        return HTTP_STATUS_REGEX.find(text)?.groupValues?.getOrNull(1)?.toIntOrNull() ?: 0
+    }
+
+    fun isPowExpired(statusCode: Int, rawBody: String?, json: JSONObject? = null): Boolean {
+        val code = extractErrorCode(rawBody, json)
+        return code == CODE_POW_EXPIRED || (statusCode == 403 && rawBody.orEmpty().contains(CODE_POW_EXPIRED, ignoreCase = true))
+    }
+
+    fun translateApiError(
+        statusCode: Int = 0,
+        errorCode: String? = null,
+        rawBody: String? = null,
+        json: JSONObject? = null,
+        botUsername: String? = null
+    ): TranslatedError {
+        val resolvedCode = errorCode?.trim()?.uppercase()?.ifEmpty { null }
+            ?: extractErrorCode(rawBody, json)
+        val resolvedBot = normalizeBotUsername(botUsername)
+            ?: extractBotUsername(rawBody, json)
+        val effectiveStatus = if (statusCode > 0) statusCode else extractHttpStatusCode(rawBody)
+
+        return when (resolvedCode) {
+            CODE_D1_DAILY_WRITE_LIMIT_EXCEEDED -> TranslatedError(
+                errorCode = CODE_D1_DAILY_WRITE_LIMIT_EXCEEDED,
+                userMessage = MSG_D1_DAILY_WRITE_LIMIT_EXCEEDED,
+                showOfflineFallbackHint = true
+            )
+            CODE_POW_EXPIRED -> TranslatedError(
+                errorCode = CODE_POW_EXPIRED,
+                userMessage = "Sicherheits-Prüfung abgelaufen. Bitte noch einmal kurz versuchen.",
+                shouldSilentRetryPow = true
+            )
+            CODE_BOT_CHAT_NOT_STARTED -> TranslatedError(
+                errorCode = CODE_BOT_CHAT_NOT_STARTED,
+                userMessage = if (resolvedBot != null) {
+                    "Der TelePort-Bot (@$resolvedBot) wurde in Telegram noch nicht gestartet. Bitte einmalig auf „$LABEL_OPEN_BOT_START_BUTTON“ tippen."
+                } else {
+                    MSG_BOT_CHAT_NOT_STARTED
+                },
+                showOpenBotStartButton = true,
+                botUsername = resolvedBot
+            )
+            CODE_PROTECT_CONTENT_ENABLED -> TranslatedError(
+                errorCode = CODE_PROTECT_CONTENT_ENABLED,
+                userMessage = MSG_PROTECT_CONTENT_ENABLED
+            )
+            CODE_BOT_MISSING_CHANNEL_ADMIN -> TranslatedError(
+                errorCode = CODE_BOT_MISSING_CHANNEL_ADMIN,
+                userMessage = MSG_BOT_MISSING_CHANNEL_ADMIN
+            )
+            "RATE_LIMITED", "TOO_MANY_REQUESTS" -> TranslatedError(
+                errorCode = resolvedCode,
+                userMessage = "Zu viele Anfragen in kurzer Zeit — bitte kurz warten und erneut versuchen."
+            )
+            "KEY_VERSION_STALE" -> TranslatedError(
+                errorCode = resolvedCode,
+                userMessage = "Der Katalog-Schlüssel wurde aktualisiert. Schlüsselbund wird neu geladen — bitte kurz erneut versuchen."
+            )
+            "VERSION_CONFLICT" -> TranslatedError(
+                errorCode = resolvedCode,
+                userMessage = "Der Katalog-Stand hat sich gerade geändert. Bitte Sync erneut starten."
+            )
+            "CHUNK_SOURCE_MISSING" -> TranslatedError(
+                errorCode = resolvedCode,
+                userMessage = "Die Mediendatei im Telegram-Speicherkanal wurde nicht gefunden."
+            )
+            "DEVICE_REVOKED", "USER_REVOKED" -> TranslatedError(
+                errorCode = resolvedCode,
+                userMessage = "Dieses Gerät wurde gesperrt oder widerrufen. Bitte über dein Hauptgerät neu koppeln."
+            )
+            "INVALID_POW", "POW_REQUIRED" -> TranslatedError(
+                errorCode = resolvedCode,
+                userMessage = "Sicherheits-Prüfung (PoW) fehlgeschlagen. Bitte einen neuen QR-Code erzeugen."
+            )
+            "PAIRING_EXPIRED", "PAIRING_NOT_FOUND" -> TranslatedError(
+                errorCode = resolvedCode,
+                userMessage = "Der Pairing-Code ist abgelaufen. Bitte einen neuen QR-Code erzeugen."
+            )
+            "UNAUTHORIZED" -> TranslatedError(
+                errorCode = resolvedCode,
+                userMessage = "Anmeldung abgelaufen oder Geräteuhr weicht ab. Bitte erneut versuchen oder Gerät neu koppeln."
+            )
+            "TELEGRAM_COPY_FAILED" -> TranslatedError(
+                errorCode = resolvedCode,
+                userMessage = "Telegram konnte die Datei gerade nicht weiterleiten. Bitte kurz warten und erneut versuchen."
+            )
+            else -> translateByStatusOrFallback(effectiveStatus, rawBody, resolvedBot)
+        }
+    }
+
+    fun translateThrowable(
+        throwable: Throwable?,
+        fallbackBotUsername: String? = null
+    ): TranslatedError {
+        if (throwable == null) {
+            return TranslatedError(
+                errorCode = null,
+                userMessage = "Unbekannter Verbindungsfehler. Bitte erneut versuchen."
+            )
+        }
+        val unwrapped = unwrapRelevantCause(throwable)
+        if (unwrapped is TeleportWorkerApiException) {
+            val base = translateApiError(
+                statusCode = unwrapped.statusCode,
+                errorCode = unwrapped.errorCode,
+                rawBody = unwrapped.rawBody,
+                botUsername = unwrapped.botUsername ?: fallbackBotUsername
+            )
+            return if (base.botUsername == null && fallbackBotUsername != null) {
+                base.copy(botUsername = normalizeBotUsername(fallbackBotUsername))
+            } else {
+                base
+            }
+        }
+
+        if (unwrapped is TeleportKeystoreVault.Companion.ClockNotSyncedException) {
+            return TranslatedError(
+                errorCode = "CLOCK_NOT_SYNCED",
+                userMessage = "Geräteuhr ist noch nicht synchronisiert (NTP). Bitte kurz warten und erneut versuchen."
+            )
+        }
+        if (unwrapped is TeleportLocalCatalogDb.InsufficientStorageException) {
+            return TranslatedError(
+                errorCode = "LOW_STORAGE",
+                userMessage = "Weniger als 300 MB freier Speicher — Katalog-Sync wurde zum Schutz pausiert."
+            )
+        }
+
+        val rawMsg = unwrapped.localizedMessage ?: unwrapped.message ?: throwable.localizedMessage.orEmpty()
+        val parsedCode = extractErrorCode(rawMsg, null)
+        if (parsedCode != null) {
+            return translateApiError(
+                statusCode = extractHttpStatusCode(rawMsg),
+                errorCode = parsedCode,
+                rawBody = rawMsg,
+                botUsername = extractBotUsername(rawMsg, null) ?: fallbackBotUsername
+            )
+        }
+
+        return when (unwrapped) {
+            is SSLHandshakeException, is SSLException -> TranslatedError(
+                errorCode = "TLS_ERROR",
+                userMessage = "Sichere HTTPS-Verbindung fehlgeschlagen (TLS-Zertifikat oder falsche Systemuhr). Bitte Uhrzeit & Server-URL prüfen."
+            )
+            is UnknownHostException -> TranslatedError(
+                errorCode = "NETWORK_OFFLINE",
+                userMessage = "Server nicht erreichbar (DNS/WLAN prüfen). Bereits geladene Filme bleiben offline nutzbar.",
+                showOfflineFallbackHint = true
+            )
+            is SocketTimeoutException -> TranslatedError(
+                errorCode = "NETWORK_TIMEOUT",
+                userMessage = "Zeitüberschreitung beim Verbinden mit dem Server. Bitte Netzwerk prüfen und erneut versuchen.",
+                showOfflineFallbackHint = true
+            )
+            is ConnectException -> TranslatedError(
+                errorCode = "NETWORK_CONNECT_FAILED",
+                userMessage = "Verbindung zum Server abgelehnt. Bitte Server-URL und Internetverbindung prüfen.",
+                showOfflineFallbackHint = true
+            )
+            is SecurityException -> TranslatedError(
+                errorCode = "SECURITY_ERROR",
+                userMessage = "Sicherheitsprüfung fehlgeschlagen (${rawMsg.take(120).ifBlank { "Signatur oder Schlüssel ungültig" }})."
+            )
+            else -> translateByStatusOrFallback(
+                statusCode = extractHttpStatusCode(rawMsg),
+                rawBody = rawMsg,
+                botUsername = fallbackBotUsername
+            )
+        }
+    }
+
+    fun translateMessage(
+        rawMessage: String?,
+        statusCode: Int = 0,
+        fallbackBotUsername: String? = null
+    ): TranslatedError {
+        val raw = rawMessage?.trim().orEmpty()
+        val code = extractErrorCode(raw, null)
+        val bot = extractBotUsername(raw, null) ?: fallbackBotUsername
+        val httpCode = if (statusCode > 0) statusCode else extractHttpStatusCode(raw)
+        if (code != null) {
+            return translateApiError(
+                statusCode = httpCode,
+                errorCode = code,
+                rawBody = raw,
+                botUsername = bot
+            )
+        }
+        val lower = raw.lowercase()
+        return when {
+            lower.contains("unable to resolve host") || lower.contains("unknownhost") || lower.contains("no address associated") ->
+                TranslatedError(
+                    errorCode = "NETWORK_OFFLINE",
+                    userMessage = "Server nicht erreichbar (DNS/WLAN prüfen). Bereits geladene Filme bleiben offline nutzbar.",
+                    showOfflineFallbackHint = true
+                )
+            lower.contains("timeout") || lower.contains("timed out") ->
+                TranslatedError(
+                    errorCode = "NETWORK_TIMEOUT",
+                    userMessage = "Zeitüberschreitung beim Verbinden mit dem Server. Bitte kurz warten und erneut versuchen.",
+                    showOfflineFallbackHint = true
+                )
+            lower.contains("ssl") || lower.contains("certpath") || lower.contains("handshake") || lower.contains("x509") ->
+                TranslatedError(
+                    errorCode = "TLS_ERROR",
+                    userMessage = "Sichere HTTPS-Verbindung fehlgeschlagen (TLS-Zertifikat oder Systemuhr prüfen)."
+                )
+            else -> translateByStatusOrFallback(httpCode, raw, bot)
+        }
+    }
+
+    private fun unwrapRelevantCause(throwable: Throwable): Throwable {
+        var cur: Throwable = throwable
+        var depth = 0
+        while (depth < 6) {
+            if (cur is TeleportWorkerApiException ||
+                cur is TeleportKeystoreVault.Companion.ClockNotSyncedException ||
+                cur is TeleportLocalCatalogDb.InsufficientStorageException ||
+                cur is SSLHandshakeException ||
+                cur is SSLException ||
+                cur is UnknownHostException ||
+                cur is SocketTimeoutException ||
+                cur is ConnectException
+            ) {
+                return cur
+            }
+            val next = cur.cause ?: break
+            if (next === cur) break
+            cur = next
+            depth++
+        }
+        return throwable
+    }
+
+    private fun translateByStatusOrFallback(
+        statusCode: Int,
+        rawBody: String?,
+        botUsername: String?
+    ): TranslatedError {
+        return when (statusCode) {
+            401 -> TranslatedError(
+                errorCode = "HTTP_401",
+                userMessage = "Anmeldung abgelaufen oder Geräteuhr weicht ab. Bitte erneut versuchen."
+            )
+            403 -> TranslatedError(
+                errorCode = "HTTP_403",
+                userMessage = "Zugriff vom Server abgelehnt (HTTP 403). Bitte Kopplung oder Rechte prüfen."
+            )
+            404 -> TranslatedError(
+                errorCode = "HTTP_404",
+                userMessage = "Server-Endpunkt nicht gefunden (HTTP 404). Bitte die Server-URL prüfen."
+            )
+            409 -> TranslatedError(
+                errorCode = "HTTP_409",
+                userMessage = "Konflikt bei den Serverdaten (HTTP 409). Bitte kurz erneut versuchen."
+            )
+            410 -> TranslatedError(
+                errorCode = "HTTP_410",
+                userMessage = "Eintrag oder Pairing-Code ist abgelaufen (HTTP 410)."
+            )
+            429 -> TranslatedError(
+                errorCode = "RATE_LIMITED",
+                userMessage = "Zu viele Anfragen (HTTP 429) — bitte kurz warten und erneut versuchen."
+            )
+            in 500..599 -> TranslatedError(
+                errorCode = "HTTP_$statusCode",
+                userMessage = "Server vorübergehend nicht erreichbar (HTTP $statusCode). Bereits geladene Filme bleiben offline nutzbar.",
+                showOfflineFallbackHint = true
+            )
+            else -> {
+                val cleaned = rawBody?.trim().orEmpty()
+                val looksLikeRawJson = cleaned.contains("{\"") || cleaned.contains("\"ok\":false")
+                val safeMsg = if (cleaned.isEmpty() || looksLikeRawJson) {
+                    "Verbindung zum Server fehlgeschlagen. Bitte Netzwerk prüfen und erneut versuchen."
+                } else {
+                    cleaned.take(200)
+                }
+                TranslatedError(
+                    errorCode = null,
+                    userMessage = safeMsg,
+                    botUsername = normalizeBotUsername(botUsername)
+                )
+            }
+        }
+    }
+}

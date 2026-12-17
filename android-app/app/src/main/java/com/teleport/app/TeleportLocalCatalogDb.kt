@@ -52,6 +52,25 @@ class TeleportLocalCatalogDb(
         private const val META_KEY_LEGACY_SOURCES_CLEANED = "legacy_plaintext_sources_cleaned"
         private val jitterRandom = SecureRandom()
 
+        fun computeSyncProgressPercent(
+            syncedItemsCount: Int,
+            estimatedTotalItems: Int?,
+            currentRevisionId: Long,
+            serverHeadRevisionId: Long,
+            hasMore: Boolean
+        ): Int? {
+            if (!hasMore) return 100
+            if (estimatedTotalItems != null && estimatedTotalItems > 0) {
+                val pct = ((syncedItemsCount.coerceAtLeast(0).toLong() * 100L) / estimatedTotalItems.toLong()).toInt()
+                return pct.coerceIn(0, 99)
+            }
+            if (serverHeadRevisionId > 0L) {
+                val pct = ((currentRevisionId.coerceAtLeast(0L) * 100L) / serverHeadRevisionId).toInt()
+                return pct.coerceIn(0, 99)
+            }
+            return null
+        }
+
         @Volatile
         private var sqlCipherNativeLoaded = false
 
@@ -81,6 +100,16 @@ class TeleportLocalCatalogDb(
         val updatedAt: Long
     )
 
+    data class SyncProgressUpdate(
+        val syncedItemsCount: Int,
+        val estimatedTotalItems: Int?,
+        val percent: Int?,
+        val pageNumber: Int,
+        val currentRevisionId: Long,
+        val serverHeadRevisionId: Long,
+        val hasMore: Boolean
+    )
+
     data class DeltaSyncResult(
         val status: String, // "up_to_date_304", "synced", "paused_low_storage", "unpaired", "error"
         val itemsUpserted: Int,
@@ -90,7 +119,11 @@ class TeleportLocalCatalogDb(
         val dbEpochId: String,
         val cursor: CompositeCursor,
         val totalCatalogCount: Int,
-        val errorMessage: String? = null
+        val errorMessage: String? = null,
+        val hasMore: Boolean = false,
+        val httpStatusCode: Int = 0,
+        val errorCode: String? = null,
+        val botUsername: String? = null
     )
 
     class InsufficientStorageException(val availableBytes: Long) :
@@ -159,9 +192,7 @@ class TeleportLocalCatalogDb(
         }
     }
 
-    private val readableDatabase: SupportSQLiteDatabase
-        get() = getOrCreateOpenHelper().readableDatabase
-
+    // Always open via writableDatabase so SQLCipher can run onCreate/onUpgrade/WAL setup on first open.
     private val writableDatabase: SupportSQLiteDatabase
         get() = getOrCreateOpenHelper().writableDatabase
 
@@ -562,14 +593,23 @@ class TeleportLocalCatalogDb(
      */
     suspend fun runDeltaSync(
         serverUrl: String? = null,
-        batchLimit: Int = DEFAULT_SYNC_BATCH_LIMIT
+        batchLimit: Int = DEFAULT_SYNC_BATCH_LIMIT,
+        maxPages: Int = MAX_SYNC_PAGES_PER_RUN,
+        onProgress: ((SyncProgressUpdate) -> Unit)? = null
     ): DeltaSyncResult = deltaSyncMutex.withLock {
-        runDeltaSyncLocked(serverUrl = serverUrl, batchLimit = batchLimit)
+        runDeltaSyncLocked(
+            serverUrl = serverUrl,
+            batchLimit = batchLimit,
+            maxPages = maxPages.coerceIn(1, 2000),
+            onProgress = onProgress
+        )
     }
 
     private suspend fun runDeltaSyncLocked(
         serverUrl: String? = null,
-        batchLimit: Int = DEFAULT_SYNC_BATCH_LIMIT
+        batchLimit: Int = DEFAULT_SYNC_BATCH_LIMIT,
+        maxPages: Int = MAX_SYNC_PAGES_PER_RUN,
+        onProgress: ((SyncProgressUpdate) -> Unit)? = null
     ): DeltaSyncResult = withContext(Dispatchers.IO) {
         val userHash = keystoreVault.getUserHash()
         if (userHash.isNullOrBlank() || !keystoreVault.hasAnyLiveAppKey()) {
@@ -618,7 +658,11 @@ class TeleportLocalCatalogDb(
                 errorMessage = "Keine gültige Server-Origin konfiguriert."
             )
 
-        authClient.syncServerClockOffset(serverUrl = origin, force = false)
+        try {
+            authClient.syncServerClockOffset(serverUrl = origin, force = false)
+        } catch (_e: Exception) {
+            // Non-fatal: individual sync requests handle network/API errors cleanly
+        }
 
         var meta = getSyncMeta()
         var cursorRev = meta.lastRevisionId
@@ -631,8 +675,9 @@ class TeleportLocalCatalogDb(
         var epochResetOccurred = false
         var envelopeRefreshAttempted = false
         var pageCount = 0
+        var lastHasMore = false
 
-        while (pageCount < MAX_SYNC_PAGES_PER_RUN) {
+        while (pageCount < maxPages) {
             pageCount++
 
             // Enforce StatFs emergency brake before each page batch
@@ -648,7 +693,8 @@ class TeleportLocalCatalogDb(
                     dbEpochId = getSyncMeta().dbEpochId,
                     cursor = CompositeCursor(cursorRev, cursorMediaId),
                     totalCatalogCount = getTotalActiveCatalogCount(),
-                    errorMessage = lowStorage.message
+                    errorMessage = lowStorage.message,
+                    hasMore = true
                 )
             }
 
@@ -686,6 +732,18 @@ class TeleportLocalCatalogDb(
                         continue
                     }
                 }
+                val currentTotal = getTotalActiveCatalogCount()
+                onProgress?.invoke(
+                    SyncProgressUpdate(
+                        syncedItemsCount = currentTotal,
+                        estimatedTotalItems = currentTotal,
+                        percent = 100,
+                        pageNumber = pageCount,
+                        currentRevisionId = cursorRev,
+                        serverHeadRevisionId = cursorRev,
+                        hasMore = false
+                    )
+                )
                 return@withContext DeltaSyncResult(
                     status = "up_to_date_304",
                     itemsUpserted = totalUpserted,
@@ -694,11 +752,20 @@ class TeleportLocalCatalogDb(
                     epochResetTriggered = epochResetOccurred,
                     dbEpochId = getSyncMeta().dbEpochId,
                     cursor = CompositeCursor(cursorRev, cursorMediaId),
-                    totalCatalogCount = getTotalActiveCatalogCount()
+                    totalCatalogCount = currentTotal,
+                    hasMore = false,
+                    httpStatusCode = 304
                 )
             }
 
             if (pageResp.statusCode !in 200..299 || pageResp.json == null) {
+                val translated = TeleportErrorTranslator.translateApiError(
+                    statusCode = pageResp.statusCode,
+                    errorCode = pageResp.errorCode,
+                    rawBody = pageResp.bodyText,
+                    json = pageResp.json,
+                    botUsername = pageResp.botUsername ?: authClient.getCachedBotUsername()
+                )
                 return@withContext DeltaSyncResult(
                     status = "error",
                     itemsUpserted = totalUpserted,
@@ -708,7 +775,11 @@ class TeleportLocalCatalogDb(
                     dbEpochId = getSyncMeta().dbEpochId,
                     cursor = CompositeCursor(cursorRev, cursorMediaId),
                     totalCatalogCount = getTotalActiveCatalogCount(),
-                    errorMessage = "Delta-Sync HTTP ${pageResp.statusCode}: ${pageResp.bodyText.take(180)}"
+                    errorMessage = translated.userMessage,
+                    hasMore = true,
+                    httpStatusCode = pageResp.statusCode,
+                    errorCode = translated.errorCode,
+                    botUsername = translated.botUsername
                 )
             }
 
@@ -755,7 +826,8 @@ class TeleportLocalCatalogDb(
                         dbEpochId = serverEpochId.ifEmpty { meta.dbEpochId },
                         cursor = CompositeCursor(cursorRev, cursorMediaId),
                         totalCatalogCount = getTotalActiveCatalogCount(),
-                        errorMessage = lowStorage.message
+                        errorMessage = lowStorage.message,
+                        hasMore = true
                     )
                 }
             }
@@ -797,6 +869,12 @@ class TeleportLocalCatalogDb(
             val serverCatalogHeadRev = bodyJson.optLong("catalog_head_rev", 0L).takeIf { it > 0L }
                 ?: bodyJson.optLong("head_rev", 0L).takeIf { it > 0L }
                 ?: 0L
+            val estimatedTotalItems = listOf(
+                bodyJson.optInt("total_count", 0),
+                bodyJson.optInt("total_items", 0),
+                bodyJson.optInt("merkle_item_count", 0),
+                bodyJson.optInt("catalog_count", 0)
+            ).firstOrNull { it > 0 }
 
             val batchOutcome = applySyncBatchTransaction(
                 itemsArr = itemsArr,
@@ -829,14 +907,36 @@ class TeleportLocalCatalogDb(
                     dbEpochId = heldMeta.dbEpochId,
                     cursor = CompositeCursor(heldMeta.lastRevisionId, heldMeta.lastMediaId),
                     totalCatalogCount = getTotalActiveCatalogCount(),
-                    errorMessage = "Warte auf neuen Katalog-Schlüssel (key_version) – Cursor pausiert vor unentschlüsselbarer Zeile."
+                    errorMessage = "Warte auf neuen Katalog-Schlüssel (key_version) – Cursor pausiert vor unentschlüsselbarer Zeile.",
+                    hasMore = true,
+                    errorCode = "KEY_VERSION_STALE"
                 )
             }
             if (batchOutcome.savedEtag.isNotBlank()) {
                 currentEtag = batchOutcome.savedEtag
             }
 
-            if (!hasMore || (itemsArr.length() == 0 && sourcesArr.length() == 0)) {
+            lastHasMore = hasMore && (itemsArr.length() > 0 || sourcesArr.length() > 0)
+            val syncedNow = getTotalActiveCatalogCount()
+            onProgress?.invoke(
+                SyncProgressUpdate(
+                    syncedItemsCount = syncedNow,
+                    estimatedTotalItems = estimatedTotalItems,
+                    percent = computeSyncProgressPercent(
+                        syncedItemsCount = syncedNow,
+                        estimatedTotalItems = estimatedTotalItems,
+                        currentRevisionId = cursorRev,
+                        serverHeadRevisionId = serverCatalogHeadRev,
+                        hasMore = lastHasMore
+                    ),
+                    pageNumber = pageCount,
+                    currentRevisionId = cursorRev,
+                    serverHeadRevisionId = serverCatalogHeadRev,
+                    hasMore = lastHasMore
+                )
+            )
+
+            if (!lastHasMore) {
                 break
             }
         }
@@ -850,7 +950,9 @@ class TeleportLocalCatalogDb(
             epochResetTriggered = epochResetOccurred,
             dbEpochId = finalMeta.dbEpochId,
             cursor = CompositeCursor(finalMeta.lastRevisionId, finalMeta.lastMediaId),
-            totalCatalogCount = getTotalActiveCatalogCount()
+            totalCatalogCount = getTotalActiveCatalogCount(),
+            hasMore = lastHasMore,
+            httpStatusCode = 200
         )
     }
 
@@ -860,8 +962,22 @@ class TeleportLocalCatalogDb(
         val json: JSONObject?,
         val etag: String?,
         val retryAfterMs: Long?,
-        val dbEpochHeader: String? = null
+        val dbEpochHeader: String? = null,
+        val errorCode: String? = null,
+        val botUsername: String? = null
     )
+
+    private fun isNonRetryableWorkerErrorCode(code: String?): Boolean {
+        return when (code?.trim()?.uppercase()) {
+            TeleportErrorTranslator.CODE_D1_DAILY_WRITE_LIMIT_EXCEEDED,
+            TeleportErrorTranslator.CODE_BOT_CHAT_NOT_STARTED,
+            TeleportErrorTranslator.CODE_PROTECT_CONTENT_ENABLED,
+            TeleportErrorTranslator.CODE_BOT_MISSING_CHANNEL_ADMIN,
+            "DEVICE_REVOKED",
+            "USER_REVOKED" -> true
+            else -> false
+        }
+    }
 
     private suspend fun fetchSyncPageWithExponentialBackoff(
         url: String,
@@ -897,22 +1013,51 @@ class TeleportLocalCatalogDb(
                     lastResp = resp
                 }
 
+                val currentResp = lastResp ?: resp
+                val parsedCode = currentResp.errorCode
+                    ?: TeleportErrorTranslator.extractErrorCode(currentResp.bodyText, currentResp.json)
+                if (isNonRetryableWorkerErrorCode(parsedCode)) {
+                    return currentResp.copy(errorCode = parsedCode)
+                }
+
                 // Non-retryable client errors (except 408 / 429)
-                if (resp.statusCode in 400..499 && resp.statusCode != 408 && resp.statusCode != 429) {
-                    return resp
+                if (currentResp.statusCode in 400..499 && currentResp.statusCode != 408 && currentResp.statusCode != 429) {
+                    return currentResp
                 }
 
                 if (attempt < MAX_RETRY_ATTEMPTS) {
-                    val backoffMs = computeBackoffWithJitterMs(attempt, resp.retryAfterMs)
+                    val backoffMs = computeBackoffWithJitterMs(attempt, currentResp.retryAfterMs)
+                    delay(backoffMs)
+                }
+            } catch (apiEx: TeleportWorkerApiException) {
+                lastResp = SyncHttpPageResponse(
+                    statusCode = apiEx.statusCode,
+                    bodyText = apiEx.rawBody.ifBlank { apiEx.message.orEmpty() },
+                    json = null,
+                    etag = null,
+                    retryAfterMs = apiEx.retryAfterMs,
+                    errorCode = apiEx.errorCode,
+                    botUsername = apiEx.botUsername
+                )
+                if (isNonRetryableWorkerErrorCode(apiEx.errorCode) ||
+                    (apiEx.statusCode in 400..499 && apiEx.statusCode != 408 && apiEx.statusCode != 429)
+                ) {
+                    return lastResp
+                }
+                if (attempt < MAX_RETRY_ATTEMPTS) {
+                    val backoffMs = computeBackoffWithJitterMs(attempt, apiEx.retryAfterMs)
                     delay(backoffMs)
                 }
             } catch (ioe: IOException) {
+                val translated = TeleportErrorTranslator.translateThrowable(ioe, authClient.getCachedBotUsername())
                 lastResp = SyncHttpPageResponse(
                     statusCode = 0,
-                    bodyText = ioe.localizedMessage ?: "Netzwerkfehler",
+                    bodyText = translated.userMessage,
                     json = null,
                     etag = null,
-                    retryAfterMs = null
+                    retryAfterMs = null,
+                    errorCode = translated.errorCode,
+                    botUsername = translated.botUsername
                 )
                 if (attempt < MAX_RETRY_ATTEMPTS) {
                     val backoffMs = computeBackoffWithJitterMs(attempt, null)
@@ -1447,7 +1592,7 @@ class TeleportLocalCatalogDb(
             return getCatalogPageJson(mediaType = null, limit = safeLimit, offset = 0)
         }
 
-        val db = readableDatabase
+        val db = writableDatabase
         val results = JSONArray()
         val seenMediaIds = HashSet<String>()
         val yearMatch = Regex("""\b(19\d{2}|20\d{2}|21\d{2})\b""").find(trimmedQuery)
@@ -1577,7 +1722,7 @@ class TeleportLocalCatalogDb(
         val safeLimit = limit.coerceIn(1, 250)
         val safeOffset = offset.coerceAtLeast(0)
         val cleanType = mediaType?.trim()?.lowercase()?.takeIf { it == "movie" || it == "tv" }
-        val db = readableDatabase
+        val db = writableDatabase
         val results = JSONArray()
 
         val (sql, args) = if (cleanType != null) {
@@ -1650,7 +1795,7 @@ class TeleportLocalCatalogDb(
         return synchronized(dbLock) {
         val cleanId = (mediaId ?: "").trim()
         if (cleanId.isEmpty()) return JSONObject().put("ok", false).toString()
-        val db = readableDatabase
+        val db = writableDatabase
         var itemObj: JSONObject? = null
 
         val sql = """
@@ -1750,7 +1895,7 @@ class TeleportLocalCatalogDb(
         if (cleanId.isEmpty()) {
             return JSONObject().put("ok", false).put("sources", JSONArray()).toString()
         }
-        val db = readableDatabase
+        val db = writableDatabase
         val liveAppKeys = keystoreVault.getAllLiveAppKeys()
         var sourcesArr = JSONArray()
         var schemaVersion = 1
@@ -1860,7 +2005,7 @@ class TeleportLocalCatalogDb(
         return synchronized(dbLock) {
             val cleanId = (mediaId ?: "").trim()
             if (cleanId.isEmpty()) return null
-            val db = readableDatabase
+            val db = writableDatabase
             db.query(
                 "SELECT decrypted_meta_json FROM media_catalog WHERE media_id = ? AND is_deleted = 0 LIMIT 1",
                 arrayOf(cleanId)
@@ -1882,7 +2027,7 @@ class TeleportLocalCatalogDb(
 
     fun getTotalActiveCatalogCount(): Int {
         return synchronized(dbLock) {
-            val db = readableDatabase
+            val db = writableDatabase
             db.query("SELECT COUNT(*) FROM media_catalog WHERE is_deleted = 0").use { cursor ->
                 if (cursor.moveToFirst()) {
                     return cursor.getInt(0)
@@ -1997,7 +2142,7 @@ class TeleportLocalCatalogDb(
         season: Int,
         episode: Int
     ): WatchProgressRow? {
-        readableDatabase.query(
+        writableDatabase.query(
             """
             SELECT user_hash, profile_id, media_id, season, episode,
                    revision_id, key_version, encrypted_state_b64u,
@@ -2205,7 +2350,7 @@ class TeleportLocalCatalogDb(
         return synchronized(dbLock) {
             val cleanUserHash = userHash.trim().ifEmpty { "local_unpaired" }
             val cleanProfileId = profileId.trim().ifEmpty { "default" }
-            readableDatabase.query(
+            writableDatabase.query(
                 """
                 SELECT position_sec, duration_sec FROM watch_progress
                 WHERE user_hash = ? AND profile_id = ? AND media_id = ? AND season = ? AND episode = ?

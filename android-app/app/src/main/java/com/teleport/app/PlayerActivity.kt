@@ -32,6 +32,7 @@ import android.view.Display
 import android.view.Gravity
 import android.view.KeyEvent
 import android.view.Surface
+import android.view.SurfaceHolder
 import android.view.SurfaceView
 import android.view.View
 import android.view.ViewGroup
@@ -71,7 +72,9 @@ import androidx.media3.ui.CaptionStyleCompat
 import androidx.media3.ui.SubtitleView
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.InputStream
 import java.util.Locale
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
@@ -127,9 +130,175 @@ class PlayerActivity : Activity() {
         const val PROGRESS_LOCAL_SAVE_INTERVAL_MS: Long = 5_000L
         const val PROGRESS_FLUSH_TIMEOUT_MS: Long = 1_500L
         const val HUD_AUTO_HIDE_MS: Long = 4_500L
+        const val TRICKPLAY_MAX_BYTES: Int = 2 * 1024 * 1024 // 2 MiB hard ceiling on 1-GB Fire TV sticks
+        private const val CONFIG_HANDOVER_TTL_MS: Long = 10_000L
 
         private val PREFERRED_GERMAN_LANGUAGES = arrayOf("de", "deu", "ger")
+
+        // Strictly process-local (:player RAM only, never savedInstanceState/Disk) handover across OEM Activity recreation
+        private val configHandoverLock = Any()
+        private var retainedConfigHandover: RetainedConfigHandover? = null
+
+        internal fun zeroizeCandidates(candidates: List<PlayableSourceCandidate>) {
+            for (src in candidates) {
+                when (src) {
+                    is PlayableSourceCandidate.SlabV2 -> {
+                        try {
+                            src.manifest.close()
+                        } catch (_e: Exception) {}
+                    }
+                    is PlayableSourceCandidate.LegacyV1 -> {
+                        src.manifest.streamKey?.let { java.util.Arrays.fill(it, 0.toByte()) }
+                        src.manifest.streamIv?.let { java.util.Arrays.fill(it, 0.toByte()) }
+                    }
+                }
+            }
+        }
+
+        private fun storeConfigHandover(handover: RetainedConfigHandover) {
+            val replaced: RetainedConfigHandover?
+            synchronized(configHandoverLock) {
+                replaced = retainedConfigHandover
+                retainedConfigHandover = handover
+            }
+            if (replaced != null) {
+                zeroizeCandidates(replaced.sourcesList)
+            }
+        }
+
+        private fun consumeConfigHandover(token: String, nowMs: Long = System.currentTimeMillis()): RetainedConfigHandover? {
+            val expired: RetainedConfigHandover?
+            val matched: RetainedConfigHandover?
+            synchronized(configHandoverLock) {
+                val cur = retainedConfigHandover
+                if (cur == null) {
+                    return null
+                }
+                if (nowMs - cur.createdAtMs > CONFIG_HANDOVER_TTL_MS) {
+                    retainedConfigHandover = null
+                    expired = cur
+                    matched = null
+                } else if (cur.token == token) {
+                    retainedConfigHandover = null
+                    expired = null
+                    matched = cur
+                } else {
+                    expired = null
+                    matched = null
+                }
+            }
+            if (expired != null) {
+                zeroizeCandidates(expired.sourcesList)
+            }
+            return matched
+        }
+
+        /**
+         * Pure-JVM helper guaranteeing native AudioEffect release when configuration/enable throws
+         * (`IllegalStateException` / `SecurityException` on Xiaomi HyperOS, Fire OS 6/7, or passthrough switches).
+         */
+        internal fun <T : Any> safeActivateAudioEffect(
+            create: () -> T,
+            configureAndEnable: (T) -> Unit,
+            release: (T) -> Unit
+        ): T? {
+            var effect: T? = null
+            return try {
+                val created = create()
+                effect = created
+                configureAndEnable(created)
+                created
+            } catch (_t: Throwable) {
+                effect?.let { created ->
+                    try {
+                        release(created)
+                    } catch (_ignored: Throwable) {}
+                }
+                null
+            }
+        }
+
+        /**
+         * Pure-JVM helper guaranteeing `release()` runs even if `setEnabled(false)` throws `IllegalStateException`.
+         */
+        internal fun <T : Any> safeReleaseAudioEffect(
+            effect: T?,
+            disable: (T) -> Unit,
+            release: (T) -> Unit
+        ) {
+            if (effect == null) return
+            try {
+                disable(effect)
+            } catch (_ignored: Throwable) {
+            } finally {
+                try {
+                    release(effect)
+                } catch (_ignored: Throwable) {}
+            }
+        }
+
+        /**
+         * Pure-JVM decision helper for hardware pause broadcasts:
+         * - Pauses on `ACTION_SCREEN_OFF` and `ACTION_AUDIO_BECOMING_NOISY` (Bluetooth disconnect).
+         * - Pauses on `ACTION_HDMI_AUDIO_PLUG` with `state == 0` ONLY when NOT an initial sticky broadcast
+         *   (prevents false pause at startup on phones/non-HDMI devices).
+         */
+        internal fun shouldPauseForHardwareBroadcast(
+            action: String?,
+            hdmiPlugStateExtra: Int,
+            isInitialStickyBroadcast: Boolean
+        ): Boolean {
+            return when (action) {
+                Intent.ACTION_SCREEN_OFF -> true
+                AudioManager.ACTION_AUDIO_BECOMING_NOISY -> true
+                AudioManager.ACTION_HDMI_AUDIO_PLUG -> !isInitialStickyBroadcast && hdmiPlugStateExtra == 0
+                else -> false
+            }
+        }
+
+        /**
+         * Hard-capped streaming reader (<= 2 MiB) so malicious or oversized Trickplay sprites
+         * never allocate unbounded RAM on 1-GB Fire TV sticks.
+         */
+        internal fun readBoundedStreamBytes(
+            input: InputStream,
+            maxBytes: Int = TRICKPLAY_MAX_BYTES,
+            declaredContentLength: Long = -1L
+        ): ByteArray? {
+            if (declaredContentLength > maxBytes.toLong()) return null
+            val out = ByteArrayOutputStream(minOf(maxBytes, 64 * 1024))
+            val buf = ByteArray(16 * 1024)
+            var total = 0
+            while (true) {
+                val n = input.read(buf)
+                if (n < 0) break
+                total += n
+                if (total > maxBytes) return null
+                out.write(buf, 0, n)
+            }
+            return out.toByteArray()
+        }
     }
+
+    private class RetainedConfigHandover(
+        val token: String,
+        val createdAtMs: Long,
+        val mediaId: String,
+        val profileId: String,
+        val seasonNumber: Int,
+        val episodeNumber: Int,
+        val mediaTitle: String,
+        val episodeTitle: String,
+        val preferredSourceId: String?,
+        val trickplaySpriteUri: String?,
+        val sourcesList: List<PlayableSourceCandidate>,
+        val selectedSource: PlayableSourceCandidate?,
+        val failedSourceIds: Set<String>,
+        val currentPositionMs: Long,
+        val currentDurationMs: Long,
+        val shouldPlayWhenReady: Boolean,
+        val lastSyncedPositionSec: Int
+    )
 
     data class DisplayHdrCodecReport(
         val supportsDolbyVision: Boolean,
@@ -145,7 +314,7 @@ class PlayerActivity : Activity() {
             get() = supportsDolbyVision || supportsHdr10 || supportsHdr10Plus || supportsHlg
     }
 
-    private sealed class PlayableSourceCandidate {
+    internal sealed class PlayableSourceCandidate {
         abstract val sourceId: String
         abstract val resolution: String
         abstract val hdr: String
@@ -214,6 +383,8 @@ class PlayerActivity : Activity() {
     private var shouldPlayWhenReady: Boolean = true
     private var lastSyncedPositionSec: Int = -1
     private var activityStarted: Boolean = false
+    @Volatile
+    private var activityDestroyed: Boolean = false
     private var isBoundToPayloadBridge: Boolean = false
     private var payloadLoadedFromBridge: Boolean = false
     private var savedInstancePositionOverrideMs: Long? = null
@@ -235,12 +406,10 @@ class PlayerActivity : Activity() {
     private val hardwarePauseReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             val action = intent?.action ?: return
-            val shouldPause = when (action) {
-                Intent.ACTION_SCREEN_OFF -> true
-                AudioManager.ACTION_HDMI_AUDIO_PLUG -> intent.getIntExtra("state", 1) == 0
-                else -> false
-            }
-            if (shouldPause) {
+            val hdmiState = intent.getIntExtra("state", 1)
+            if (shouldPauseForHardwareBroadcast(action, hdmiState, isInitialStickyBroadcast)) {
+                shouldPlayWhenReady = false
+                savedInstancePlayWhenReadyOverride = false
                 exoPlayer?.pause()
                 saveProgressLocallyAsync()
             }
@@ -396,6 +565,7 @@ class PlayerActivity : Activity() {
     // =========================================================================
 
     private var playbackSessionToken: String? = null
+    private var recreatedAfterProcessKill: Boolean = false
 
     private val payloadBridgeConnection = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName?, service: IBinder?) {
@@ -409,8 +579,10 @@ class PlayerActivity : Activity() {
             Thread({
                 var payloadBytes: ByteArray? = null
                 try {
+                    if (activityDestroyed) return@Thread
                     payloadBytes = PlaybackSessionBridgeService.fetchPayloadViaPipe(service, token)
                     val rawPayload = payloadBytes?.toString(Charsets.UTF_8)?.trim().orEmpty()
+                    if (activityDestroyed) return@Thread
                     val tdlibReady = if (rawPayload.isNotEmpty()) {
                         kotlinx.coroutines.runBlocking {
                             tdLibManager.ensureStartedAndAwaitReady(
@@ -421,6 +593,15 @@ class PlayerActivity : Activity() {
                     } else {
                         false
                     }
+                    if (activityDestroyed) {
+                        // Activity finished while TDLib was booting: immediately release exclusive tdlib_db lock
+                        try {
+                            kotlinx.coroutines.runBlocking {
+                                tdLibManager.suspendForProcessHandover(timeoutMs = 3_500L)
+                            }
+                        } catch (_e: Exception) {}
+                        return@Thread
+                    }
                     mainHandler.post {
                         unbindPayloadBridgeSafely()
                         if (isFinishing || isDestroyed) return@post
@@ -430,12 +611,16 @@ class PlayerActivity : Activity() {
                             null
                         }
                         if (parsedResume == null) {
+                            setPlayerActiveLock(false)
                             Toast.makeText(
                                 this@PlayerActivity,
-                                if (!tdlibReady && rawPayload.isNotEmpty()) {
-                                    "TDLib konnte im isolierten Player-Prozess nicht gestartet werden."
-                                } else {
-                                    "Ungültiges oder abgelaufenes Stream-Manifest für PlayerActivity."
+                                when {
+                                    !tdlibReady && rawPayload.isNotEmpty() ->
+                                        "TDLib konnte im isolierten Player-Prozess nicht gestartet werden."
+                                    recreatedAfterProcessKill ->
+                                        "Wiedergabe wurde vom System beendet – bitte erneut starten."
+                                    else ->
+                                        "Ungültiges oder abgelaufenes Stream-Manifest für PlayerActivity."
                                 },
                                 Toast.LENGTH_LONG
                             ).show()
@@ -495,6 +680,7 @@ class PlayerActivity : Activity() {
                     mainHandler.post {
                         unbindPayloadBridgeSafely()
                         if (!isFinishing && !isDestroyed) {
+                            setPlayerActiveLock(false)
                             Toast.makeText(
                                 this@PlayerActivity,
                                 "Sichere Schlüsselübergabe zum Player fehlgeschlagen.",
@@ -511,6 +697,36 @@ class PlayerActivity : Activity() {
 
         override fun onServiceDisconnected(name: ComponentName?) {
             isBoundToPayloadBridge = false
+        }
+
+        override fun onBindingDied(name: ComponentName?) {
+            mainHandler.post {
+                unbindPayloadBridgeSafely()
+                if (!payloadLoadedFromBridge && !isFinishing && !isDestroyed) {
+                    setPlayerActiveLock(false)
+                    Toast.makeText(
+                        this@PlayerActivity,
+                        "Wiedergabe-Service wurde vom System beendet – bitte erneut starten.",
+                        Toast.LENGTH_LONG
+                    ).show()
+                    finish()
+                }
+            }
+        }
+
+        override fun onNullBinding(name: ComponentName?) {
+            mainHandler.post {
+                unbindPayloadBridgeSafely()
+                if (!payloadLoadedFromBridge && !isFinishing && !isDestroyed) {
+                    setPlayerActiveLock(false)
+                    Toast.makeText(
+                        this@PlayerActivity,
+                        "IPC-Verbindung zum Playback-Service abgelehnt.",
+                        Toast.LENGTH_LONG
+                    ).show()
+                    finish()
+                }
+            }
         }
     }
 
@@ -553,6 +769,36 @@ class PlayerActivity : Activity() {
             return
         }
 
+        // In-process handover across OEM Activity recreation (e.g., HyperOS multi-window/DPI change)
+        val handover = consumeConfigHandover(token)
+        if (handover != null) {
+            mediaId = handover.mediaId
+            profileId = handover.profileId
+            seasonNumber = handover.seasonNumber
+            episodeNumber = handover.episodeNumber
+            mediaTitle = handover.mediaTitle
+            episodeTitle = handover.episodeTitle
+            preferredSourceId = handover.preferredSourceId
+            trickplaySpriteUri = handover.trickplaySpriteUri
+            sourcesList = handover.sourcesList
+            selectedSource = handover.selectedSource
+            failedSourceIds.clear()
+            failedSourceIds.addAll(handover.failedSourceIds)
+            currentPositionMs = savedInstancePositionOverrideMs ?: handover.currentPositionMs
+            currentDurationMs = handover.currentDurationMs
+            shouldPlayWhenReady = savedInstancePlayWhenReadyOverride ?: handover.shouldPlayWhenReady
+            lastSyncedPositionSec = handover.lastSyncedPositionSec
+            payloadLoadedFromBridge = true
+            updateTitleAndBadgesUi()
+            preloadOptionalRgb565TrickplayBitmap(trickplaySpriteUri)
+            return
+        }
+
+        if (savedInstanceState != null) {
+            // Process was killed by the OEM while in background: one-time pipe token is no longer valid
+            recreatedAfterProcessKill = true
+        }
+
         // Bind to the non-exported main-process Bound Service to fetch the one-time payload over an anonymous pipe
         val bridgeIntent = Intent(this, PlaybackSessionBridgeService::class.java)
         val bound = try {
@@ -561,6 +807,7 @@ class PlayerActivity : Activity() {
             false
         }
         if (!bound) {
+            setPlayerActiveLock(false)
             Toast.makeText(this, "IPC-Verbindung zum Playback-Service fehlgeschlagen.", Toast.LENGTH_LONG).show()
             finish()
             return
@@ -675,6 +922,7 @@ class PlayerActivity : Activity() {
         val filter = IntentFilter().apply {
             addAction(Intent.ACTION_SCREEN_OFF)
             addAction(AudioManager.ACTION_HDMI_AUDIO_PLUG)
+            addAction(AudioManager.ACTION_AUDIO_BECOMING_NOISY)
         }
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -689,6 +937,7 @@ class PlayerActivity : Activity() {
     }
 
     override fun onDestroy() {
+        activityDestroyed = true
         // Safety guard in case onDestroy() is reached without a paired onStart()/onStop()
         if (hardwarePauseReceiverRegistered) {
             try {
@@ -697,9 +946,16 @@ class PlayerActivity : Activity() {
             }
             hardwarePauseReceiverRegistered = false
         }
-        trickplaySpriteBitmap?.recycle()
-        trickplaySpriteBitmap = null
-        setPlayerActiveLock(false)
+        if (::trickplayPreviewImage.isInitialized) {
+            trickplayPreviewImage.setImageDrawable(null)
+            trickplayPreviewImage.visibility = View.GONE
+        }
+        trickplaySpriteBitmap?.let { bmp ->
+            trickplaySpriteBitmap = null
+            if (!bmp.isRecycled) {
+                try { bmp.recycle() } catch (_e: Exception) {}
+            }
+        }
         unbindPayloadBridgeSafely()
         releaseMediaSessionAndPlayerInOnStop()
         if (!progressIoExecutor.isShutdown) {
@@ -710,19 +966,38 @@ class PlayerActivity : Activity() {
                 Thread.currentThread().interrupt()
             }
         }
-        for (src in sourcesList) {
-            when (src) {
-                is PlayableSourceCandidate.SlabV2 -> {
-                    try {
-                        src.manifest.close()
-                    } catch (_e: Exception) {}
-                }
-                is PlayableSourceCandidate.LegacyV1 -> {
-                    src.manifest.streamKey?.let { java.util.Arrays.fill(it, 0.toByte()) }
-                    src.manifest.streamIv?.let { java.util.Arrays.fill(it, 0.toByte()) }
-                }
-            }
+        val token = playbackSessionToken?.trim().orEmpty()
+        val keepForConfigChange = isChangingConfigurations && payloadLoadedFromBridge && token.isNotEmpty() && sourcesList.isNotEmpty()
+        if (keepForConfigChange) {
+            storeConfigHandover(
+                RetainedConfigHandover(
+                    token = token,
+                    createdAtMs = System.currentTimeMillis(),
+                    mediaId = mediaId,
+                    profileId = profileId,
+                    seasonNumber = seasonNumber,
+                    episodeNumber = episodeNumber,
+                    mediaTitle = mediaTitle,
+                    episodeTitle = episodeTitle,
+                    preferredSourceId = preferredSourceId,
+                    trickplaySpriteUri = trickplaySpriteUri,
+                    sourcesList = sourcesList,
+                    selectedSource = selectedSource,
+                    failedSourceIds = failedSourceIds.toSet(),
+                    currentPositionMs = currentPositionMs,
+                    currentDurationMs = currentDurationMs,
+                    shouldPlayWhenReady = shouldPlayWhenReady,
+                    lastSyncedPositionSec = lastSyncedPositionSec
+                )
+            )
+            sourcesList = emptyList()
+            selectedSource = null
+            super.onDestroy()
+            return
         }
+
+        setPlayerActiveLock(false)
+        zeroizeCandidates(sourcesList)
         sourcesList = emptyList()
         selectedSource = null
         // Release `:player`'s exclusive TDLib lock on `noBackupFilesDir/tdlib_db` before returning to main process
@@ -977,28 +1252,45 @@ class PlayerActivity : Activity() {
             .setSeekForwardIncrementMs(SEEK_STEP_MS)
             .build()
 
-        // Attach true SurfaceView (hardware overlay plane for 4K/HDR)
-        player.setVideoSurfaceView(videoSurfaceView)
-        player.addListener(playerEventListener)
+        try {
+            // Attach true SurfaceView (hardware overlay plane for 4K/HDR)
+            player.setVideoSurfaceView(videoSurfaceView)
+            player.addListener(playerEventListener)
 
-        // 6. Build MediaItem passing source.origMimeType explicitly to setMimeType(...) (Rule 1)
-        // Keep system-wide MediaSession metadata strictly neutral (never leak real movie/episode titles to Lockscreen/AVRCP/Launcher!)
-        val normalizedMimeType = source.origMimeType.substringBefore(';').trim().ifBlank { "video/mp4" }
-        val mediaItem = MediaItem.Builder()
-            .setMediaId("teleport_media_stream")
-            .setUri(streamUri)
-            .setMimeType(normalizedMimeType)
-            .setMediaMetadata(
-                MediaMetadata.Builder()
-                    .setTitle("TelePort")
-                    .build()
-            )
-            .build()
+            // 6. Build MediaItem passing source.origMimeType explicitly to setMimeType(...) (Rule 1)
+            // Keep system-wide MediaSession metadata strictly neutral (never leak real movie/episode titles to Lockscreen/AVRCP/Launcher!)
+            val normalizedMimeType = source.origMimeType.substringBefore(';').trim().ifBlank { "video/mp4" }
+            val mediaItem = MediaItem.Builder()
+                .setMediaId("teleport_media_stream")
+                .setUri(streamUri)
+                .setMimeType(normalizedMimeType)
+                .setMediaMetadata(
+                    MediaMetadata.Builder()
+                        .setTitle("TelePort")
+                        .build()
+                )
+                .build()
 
-        player.setMediaItem(mediaItem, currentPositionMs.coerceAtLeast(0L))
-        player.playWhenReady = shouldPlayWhenReady
-        player.prepare()
-        exoPlayer = player
+            player.setMediaItem(mediaItem, currentPositionMs.coerceAtLeast(0L))
+            player.playWhenReady = shouldPlayWhenReady
+            player.prepare()
+            exoPlayer = player
+        } catch (t: Throwable) {
+            try { player.removeListener(playerEventListener) } catch (_e: Exception) {}
+            try {
+                if (::videoSurfaceView.isInitialized) {
+                    player.clearVideoSurfaceView(videoSurfaceView)
+                }
+            } catch (_e: Exception) {}
+            try { player.clearVideoSurface() } catch (_e: Exception) {}
+            try { player.release() } catch (_e: Exception) {}
+            try { activeSlabDataSourceFactory?.releaseAll() } catch (_e: Exception) {}
+            try { activeLegacyDataSourceFactory?.releaseAll() } catch (_e: Exception) {}
+            activeSlabDataSourceFactory = null
+            activeLegacyDataSourceFactory = null
+            trackSelector = null
+            throw t
+        }
 
         // 7. Initialize Media3 MediaSession for Fire TV HDMI-CEC remotes & Bluetooth headset media keys (Rule 4)
         try {
@@ -1027,6 +1319,7 @@ class PlayerActivity : Activity() {
 
         mainHandler.removeCallbacks(bingeCountdownRunnable)
         bingeCountdownActive = false
+        activeAudioSessionId = 0
         releaseNightModeAudioEffect()
         resetSurfaceFrameRateIfApplied()
         val player = exoPlayer
@@ -1035,9 +1328,14 @@ class PlayerActivity : Activity() {
             try {
                 player.removeListener(playerEventListener)
             } catch (_e: Exception) {}
-            try {
-                player.clearVideoSurface(videoSurfaceView.holder.surface)
-            } catch (_e: Exception) {}
+            if (::videoSurfaceView.isInitialized) {
+                try {
+                    player.clearVideoSurfaceView(videoSurfaceView)
+                } catch (_e: Exception) {}
+                try {
+                    player.clearVideoSurface(videoSurfaceView.holder.surface)
+                } catch (_e: Exception) {}
+            }
             try {
                 player.clearVideoSurface()
             } catch (_e: Exception) {}
@@ -1693,35 +1991,47 @@ class PlayerActivity : Activity() {
 
     @Suppress("DEPRECATION")
     private fun configureFullscreenWindow() {
-        window.addFlags(
-            WindowManager.LayoutParams.FLAG_FULLSCREEN or
-                WindowManager.LayoutParams.FLAG_SECURE
-        )
+        try {
+            window.addFlags(
+                WindowManager.LayoutParams.FLAG_FULLSCREEN or
+                    WindowManager.LayoutParams.FLAG_SECURE
+            )
+        } catch (_e: Exception) {
+        }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             try {
                 window.setHideOverlayWindows(true)
-            } catch (_e: SecurityException) {
-                // Fallback on OEM ROMs that restrict HIDE_OVERLAY_WINDOWS
+            } catch (_e: Throwable) {
+                // Fallback on OEM ROMs (e.g. Xiaomi HyperOS / Android 12-15) that restrict or reject HIDE_OVERLAY_WINDOWS
             }
         }
-        window.statusBarColor = Color.BLACK
-        window.navigationBarColor = Color.BLACK
+        try {
+            window.statusBarColor = Color.BLACK
+            window.navigationBarColor = Color.BLACK
+        } catch (_e: Exception) {
+        }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            window.setDecorFitsSystemWindows(false)
-            window.insetsController?.let { controller ->
-                controller.hide(WindowInsets.Type.statusBars() or WindowInsets.Type.navigationBars())
-                controller.systemBarsBehavior =
-                    WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+            try {
+                window.setDecorFitsSystemWindows(false)
+                window.insetsController?.let { controller ->
+                    controller.hide(WindowInsets.Type.statusBars() or WindowInsets.Type.navigationBars())
+                    controller.systemBarsBehavior =
+                        WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                }
+            } catch (_e: Exception) {
             }
         } else {
-            window.decorView.systemUiVisibility = (
-                View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
-                    or View.SYSTEM_UI_FLAG_FULLSCREEN
-                    or View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
-                    or View.SYSTEM_UI_FLAG_LAYOUT_STABLE
-                    or View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
-                    or View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
-                )
+            try {
+                window.decorView.systemUiVisibility = (
+                    View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
+                        or View.SYSTEM_UI_FLAG_FULLSCREEN
+                        or View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
+                        or View.SYSTEM_UI_FLAG_LAYOUT_STABLE
+                        or View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
+                        or View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
+                    )
+            } catch (_e: Exception) {
+            }
         }
     }
 
@@ -1761,6 +2071,20 @@ class PlayerActivity : Activity() {
             )
             keepScreenOn = false // strictly controlled via window FLAG_KEEP_SCREEN_ON
         }
+        videoSurfaceView.holder.addCallback(object : SurfaceHolder.Callback {
+            override fun surfaceCreated(holder: SurfaceHolder) {
+                if (afr24pEnabled) {
+                    exoPlayer?.currentTracks?.let { maybeApply24pAfrFromTracks(it) }
+                }
+            }
+
+            override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) = Unit
+
+            override fun surfaceDestroyed(holder: SurfaceHolder) {
+                // Surface is gone -> reset AFR tracking so a newly created Surface gets re-configured cleanly
+                lastAppliedFrameRateHz = 0f
+            }
+        })
         aspectRatioFrameLayout.addView(videoSurfaceView)
         rootLayout.addView(aspectRatioFrameLayout)
 
@@ -2402,6 +2726,10 @@ class PlayerActivity : Activity() {
     }
 
     private fun preloadOptionalRgb565TrickplayBitmap(spriteUri: String?) {
+        if (::trickplayPreviewImage.isInitialized) {
+            trickplayPreviewImage.setImageDrawable(null)
+            trickplayPreviewImage.visibility = View.GONE
+        }
         val old = trickplaySpriteBitmap
         trickplaySpriteBitmap = null
         if (old != null && !old.isRecycled) {
@@ -2415,17 +2743,34 @@ class PlayerActivity : Activity() {
                     val req = okhttp3.Request.Builder().url(cleanUrl).get().build()
                     authClient.httpClient.newCall(req).execute().use { resp ->
                         if (!resp.isSuccessful) return@execute
-                        val bytes = resp.body?.bytes() ?: return@execute
-                        if (bytes.size > 2 * 1024 * 1024) return@execute
+                        val body = resp.body ?: return@execute
+                        val bytes = body.byteStream().use { stream ->
+                            readBoundedStreamBytes(
+                                input = stream,
+                                maxBytes = TRICKPLAY_MAX_BYTES,
+                                declaredContentLength = body.contentLength()
+                            )
+                        } ?: return@execute
                         val opts = BitmapFactory.Options().apply {
                             inPreferredConfig = Bitmap.Config.RGB_565
                             inSampleSize = 2
                         }
-                        val decoded = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
-                        if (decoded != null && !isFinishing && !isDestroyed) {
+                        val decoded = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts) ?: return@execute
+                        mainHandler.post {
+                            if (isFinishing || isDestroyed || activityDestroyed) {
+                                if (!decoded.isRecycled) {
+                                    try { decoded.recycle() } catch (_e: Exception) {}
+                                }
+                                return@post
+                            }
+                            if (::trickplayPreviewImage.isInitialized) {
+                                trickplayPreviewImage.setImageDrawable(null)
+                            }
+                            val prev = trickplaySpriteBitmap
                             trickplaySpriteBitmap = decoded
-                        } else {
-                            decoded?.recycle()
+                            if (prev != null && prev !== decoded && !prev.isRecycled) {
+                                try { prev.recycle() } catch (_e: Exception) {}
+                            }
                         }
                     }
                 } catch (_e: Exception) {
@@ -2436,54 +2781,60 @@ class PlayerActivity : Activity() {
     }
 
     private fun applyNightModeAudioEffect(audioSessionId: Int) {
-        if (!nightModeEnabled || audioSessionId <= 0) return
         releaseNightModeAudioEffect()
+        if (!nightModeEnabled || audioSessionId <= 0) return
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-            val appliedDp = runCatching {
-                val cfg = DynamicsProcessing.Config.Builder(
-                    DynamicsProcessing.VARIANT_FAVOR_FREQUENCY_RESOLUTION,
-                    2,
-                    false, 0,
-                    true, 3,
-                    false, 0,
-                    true
-                ).build()
-                val dp = DynamicsProcessing(0, audioSessionId, cfg)
-                dp.enabled = true
+            val dp = safeActivateAudioEffect(
+                create = {
+                    val cfg = DynamicsProcessing.Config.Builder(
+                        DynamicsProcessing.VARIANT_FAVOR_FREQUENCY_RESOLUTION,
+                        2,
+                        false, 0,
+                        true, 3,
+                        false, 0,
+                        true
+                    ).build()
+                    DynamicsProcessing(0, audioSessionId, cfg)
+                },
+                configureAndEnable = { it.enabled = true },
+                release = { it.release() }
+            )
+            if (dp != null) {
                 dynamicsProcessing = dp
-                true
-            }.getOrDefault(false)
-            if (appliedDp) return
+                return
+            }
         }
-        runCatching {
-            val le = LoudnessEnhancer(audioSessionId)
-            le.setTargetGain(450) // +4.5 dB sanfter Dialog-Boost für 5.1->Stereo Downmix
-            le.enabled = true
-            loudnessEnhancer = le
-        }
+        loudnessEnhancer = safeActivateAudioEffect(
+            create = { LoudnessEnhancer(audioSessionId) },
+            configureAndEnable = { le ->
+                le.setTargetGain(450) // +4.5 dB sanfter Dialog-Boost für 5.1->Stereo Downmix
+                le.enabled = true
+            },
+            release = { it.release() }
+        )
     }
 
     private fun releaseNightModeAudioEffect() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-            (dynamicsProcessing as? DynamicsProcessing)?.let { dp ->
-                runCatching {
-                    dp.enabled = false
-                    dp.release()
-                }
-            }
-        }
+        val dpRef = dynamicsProcessing
         dynamicsProcessing = null
-        loudnessEnhancer?.let { le ->
-            runCatching {
-                le.enabled = false
-                le.release()
-            }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            safeReleaseAudioEffect(
+                effect = dpRef as? DynamicsProcessing,
+                disable = { it.enabled = false },
+                release = { it.release() }
+            )
         }
+        val leRef = loudnessEnhancer
         loudnessEnhancer = null
+        safeReleaseAudioEffect(
+            effect = leRef,
+            disable = { it.enabled = false },
+            release = { it.release() }
+        )
     }
 
     private fun maybeApply24pAfrFromTracks(tracks: Tracks) {
-        if (!afr24pEnabled || Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return
+        if (!afr24pEnabled || Build.VERSION.SDK_INT < Build.VERSION_CODES.R || !::videoSurfaceView.isInitialized) return
         val videoFormat = tracks.groups
             .firstOrNull { it.type == C.TRACK_TYPE_VIDEO && it.isSelected }
             ?.let { grp -> (0 until grp.length).firstOrNull { grp.isTrackSelected(it) }?.let { grp.getTrackFormat(it) } }
@@ -2509,7 +2860,10 @@ class PlayerActivity : Activity() {
     }
 
     private fun resetSurfaceFrameRateIfApplied() {
-        if (lastAppliedFrameRateHz <= 0f || Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return
+        if (lastAppliedFrameRateHz <= 0f || Build.VERSION.SDK_INT < Build.VERSION_CODES.R || !::videoSurfaceView.isInitialized) {
+            lastAppliedFrameRateHz = 0f
+            return
+        }
         runCatching {
             val surface = videoSurfaceView.holder?.surface
             if (surface != null && surface.isValid) {
@@ -2606,6 +2960,9 @@ class PlayerActivity : Activity() {
         }
         persistProgressAndDispatchWorkManager(awaitFlush = false)
         releaseMediaSessionAndPlayerInOnStop()
+        zeroizeCandidates(sourcesList)
+        sourcesList = emptyList()
+        selectedSource = null
         nextEpisodeLookupDone = false
         bingeDismissedForEpisode = false
         preparedNextEpisodePayloadJson = null

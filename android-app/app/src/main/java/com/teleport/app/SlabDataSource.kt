@@ -107,8 +107,17 @@ class SlabDataSource(
         const val LOW_STORAGE_TWO_SLABS_THRESHOLD_BYTES: Long = 768L * 1024L * 1024L
         const val CRITICAL_STORAGE_ONE_SLAB_THRESHOLD_BYTES: Long = 384L * 1024L * 1024L
         const val STALL_WATCHDOG_TIMEOUT_MS: Long = 6_000L
+        const val MAX_OFFLINE_WAIT_MS: Long = 45_000L
         const val UPDATE_WAIT_POLL_SLICE_MS: Long = 250L
         const val MAX_STALL_RETRIES_PER_WAIT: Int = 5
+
+        internal fun isFileReferenceExpiredErrorMessage(message: String?): Boolean {
+            val upper = (message ?: "").uppercase(Locale.ROOT)
+            return upper.contains("FILE_REFERENCE") ||
+                upper.contains("FILE REFERENCE") ||
+                upper.contains("FILE_ID_INVALID") ||
+                (upper.contains("FILE") && upper.contains("EXPIRED"))
+        }
 
         private val SLOT_HASH_PREFIX_BYTES = "teleport:v1:slot:".toByteArray(Charsets.UTF_8)
         private val ZERO_BLOCK = ByteArray(16384) // Immutable 16-KiB zero block for fast bulk zeroing
@@ -463,9 +472,9 @@ class SlabDataSource(
      */
     class ResolvedSlabHandle(
         val slabId: String,
-        val fileId: Int,
-        val chatId: Long,
-        val localMsgId: Long,
+        @Volatile var fileId: Int,
+        @Volatile var chatId: Long,
+        @Volatile var localMsgId: Long,
         @Volatile var localPath: String,
         @Volatile var expectedSize: Long = SLAB_TOTAL_SIZE_LONG
     )
@@ -559,6 +568,16 @@ class SlabDataSource(
         private val statesBySlabId = ConcurrentHashMap<String, ActiveTdState>()
         private val cleanupScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
         private val released = AtomicBoolean(false)
+        private val unregisterNetworkRestoredListener: () -> Unit =
+            tdLibManager.registerNetworkRestoredListener {
+                val now = System.currentTimeMillis()
+                for (st in statesBySlabId.values) {
+                    synchronized(st.monitor) {
+                        st.lastProgressAtMs = now
+                        st.monitor.notifyAll()
+                    }
+                }
+            }
 
         override fun isOfflineOrReconnecting(): Boolean = tdLibManager.isOfflineOrReconnecting()
 
@@ -576,7 +595,25 @@ class SlabDataSource(
                 }
             }
 
-            val ticket = requestSlabFromWorker(slabId, forceRefresh = forceRefresh)
+            val ticket = try {
+                requestSlabFromWorker(slabId, forceRefresh = forceRefresh)
+            } catch (interrupted: InterruptedIOException) {
+                throw interrupted
+            } catch (offline: NetworkOfflineException) {
+                throw offline
+            } catch (botErr: BotChatNotStartedException) {
+                throw botErr
+            } catch (missingErr: ChunkSourceMissingException) {
+                throw missingErr
+            } catch (err: IOException) {
+                if (tdLibManager.isOfflineOrReconnecting()) {
+                    throw NetworkOfflineException(
+                        "Netzwerkverbindung unterbrochen beim Anfordern von Slab '$slabId'.",
+                        err
+                    )
+                }
+                throw err
+            }
             val resolved = try {
                 runBlockingInterruptibly {
                     tdLibManager.resolveChunkByTag(
@@ -588,6 +625,12 @@ class SlabDataSource(
             } catch (interrupted: InterruptedIOException) {
                 throw interrupted
             } catch (err: Throwable) {
+                if (tdLibManager.isOfflineOrReconnecting()) {
+                    throw NetworkOfflineException(
+                        "Netzwerkverbindung unterbrochen beim Auflösen von Slab '$slabId'.",
+                        err
+                    )
+                }
                 if (!forceRefresh && ticket.reused) {
                     // Self-heal if Worker returned cached reused=true but local message was evicted -> 1x force_refresh=true
                     val freshTicket = requestSlabFromWorker(slabId, forceRefresh = true)
@@ -615,7 +658,11 @@ class SlabDataSource(
             state.unregisterListener = tdLibManager.registerFileProgressListener(resolved.file.id) { updated ->
                 state.onFileUpdate(updated)
             }
-            statesBySlabId[slabId] = state
+            statesBySlabId.put(slabId, state)?.let { superseded ->
+                superseded.unregisterListener?.invoke()
+                superseded.unregisterListener = null
+                synchronized(superseded.monitor) { superseded.monitor.notifyAll() }
+            }
             return handle
         }
 
@@ -640,9 +687,10 @@ class SlabDataSource(
                 if (f.exists()) return f
             }
 
-            startOrSlideTdDownload(state, physicalOffset, length, priority)
+            state = startOrSlideTdDownload(state, physicalOffset, length, priority)
 
             var stallRetries = 0
+            var offlineWaitStartedAtMs = 0L
             while (true) {
                 checkNotInterrupted()
 
@@ -662,19 +710,30 @@ class SlabDataSource(
                 }
 
                 val now = System.currentTimeMillis()
-                val stalledMs = now - state.lastProgressAtMs
-                if (stalledMs >= STALL_WATCHDOG_TIMEOUT_MS) {
-                    if (tdLibManager.isOfflineOrReconnecting()) {
-                        throw NetworkOfflineException("Netzwerkverbindung unterbrochen beim Laden von Slab ${handle.slabId}.")
+                if (tdLibManager.isOfflineOrReconnecting()) {
+                    if (offlineWaitStartedAtMs == 0L) {
+                        offlineWaitStartedAtMs = now
                     }
-                    stallRetries++
-                    if (stallRetries > MAX_STALL_RETRIES_PER_WAIT) {
-                        throw IOException(
-                            "TDLib Download-Stall für Slab ${handle.slabId} bei Offset=$physicalOffset (len=$length)."
+                    // Während kurzem WLAN-Wechsel / Reconnect weder Stall-Retries verbrennen noch sofort abbrechen
+                    state.lastProgressAtMs = now
+                    if (now - offlineWaitStartedAtMs >= MAX_OFFLINE_WAIT_MS) {
+                        throw NetworkOfflineException(
+                            "Netzwerkverbindung unterbrochen beim Laden von Slab ${handle.slabId} (Timeout nach ${MAX_OFFLINE_WAIT_MS / 1000L}s)."
                         )
                     }
-                    state = retryAfterStallOrExpiredRef(state, physicalOffset, length, priority)
-                    continue
+                } else {
+                    offlineWaitStartedAtMs = 0L
+                    val stalledMs = now - state.lastProgressAtMs
+                    if (stalledMs >= STALL_WATCHDOG_TIMEOUT_MS) {
+                        stallRetries++
+                        if (stallRetries > MAX_STALL_RETRIES_PER_WAIT) {
+                            throw IOException(
+                                "TDLib Download-Stall für Slab ${handle.slabId} bei Offset=$physicalOffset (len=$length)."
+                            )
+                        }
+                        state = retryAfterStallOrExpiredRef(state, physicalOffset, length, priority)
+                        continue
+                    }
                 }
 
                 synchronized(state.monitor) {
@@ -707,7 +766,7 @@ class SlabDataSource(
             offset: Long,
             limit: Long,
             priority: Int
-        ) {
+        ): ActiveTdState {
             val needCancel = state.isDownloading &&
                 (state.activeOffset != offset || state.activeLimit < limit)
             if (needCancel) {
@@ -730,6 +789,7 @@ class SlabDataSource(
                     )
                 }
                 state.onFileUpdate(started)
+                return state
             } catch (interrupted: InterruptedIOException) {
                 state.isDownloading = false
                 throw interrupted
@@ -741,20 +801,51 @@ class SlabDataSource(
                     refreshedState.activeLimit = limit
                     refreshedState.isDownloading = true
                     refreshedState.lastProgressAtMs = System.currentTimeMillis()
-                    val started = runBlockingInterruptibly {
-                        tdLibManager.downloadFileRange(
-                            fileId = refreshedState.tdFile.id,
-                            priority = priority,
-                            offset = offset,
-                            limit = limit,
-                            synchronous = false
+                    try {
+                        val started = runBlockingInterruptibly {
+                            tdLibManager.downloadFileRange(
+                                fileId = refreshedState.tdFile.id,
+                                priority = priority,
+                                offset = offset,
+                                limit = limit,
+                                synchronous = false
+                            )
+                        }
+                        refreshedState.onFileUpdate(started)
+                        return refreshedState
+                    } catch (retryInterrupted: InterruptedIOException) {
+                        refreshedState.isDownloading = false
+                        throw retryInterrupted
+                    } catch (retryErr: Throwable) {
+                        refreshedState.isDownloading = false
+                        if (tdLibManager.isOfflineOrReconnecting()) {
+                            throw NetworkOfflineException(
+                                "Netzwerkverbindung unterbrochen nach File-Reference-Refresh für Slab ${refreshedState.handle.slabId}.",
+                                retryErr
+                            )
+                        }
+                        throw IOException(
+                            "TDLib DownloadFile nach File-Reference-Refresh fehlgeschlagen für Slab ${refreshedState.handle.slabId}: ${retryErr.message}",
+                            retryErr
                         )
                     }
-                    refreshedState.onFileUpdate(started)
-                    return
+                }
+                if (tdLibManager.isOfflineOrReconnecting()) {
+                    throw NetworkOfflineException(
+                        "Netzwerkverbindung unterbrochen beim Start von Slab ${state.handle.slabId}.",
+                        err
+                    )
                 }
                 throw IOException("TDLib DownloadFile fehlgeschlagen für Slab ${state.handle.slabId}: ${err.message}", err)
             }
+        }
+
+        private fun syncHandleFrom(target: ResolvedSlabHandle, source: ResolvedSlabHandle) {
+            target.fileId = source.fileId
+            target.chatId = source.chatId
+            target.localMsgId = source.localMsgId
+            target.localPath = source.localPath
+            target.expectedSize = source.expectedSize
         }
 
         /**
@@ -769,6 +860,7 @@ class SlabDataSource(
                 }
                 state.unregisterListener?.invoke()
                 state.tdFile = freshFile
+                state.handle.fileId = freshFile.id
                 state.handle.localPath = freshFile.local?.path?.trim().orEmpty()
                 state.unregisterListener = tdLibManager.registerFileProgressListener(freshFile.id) { updated ->
                     state.onFileUpdate(updated)
@@ -778,7 +870,8 @@ class SlabDataSource(
                 throw interrupted
             } catch (_err: Throwable) {
                 // Local message missing (404) or unrecoverable -> force_refresh: true via Worker!
-                resolveSlab(state.handle.slabId, forceRefresh = true)
+                val freshHandle = resolveSlab(state.handle.slabId, forceRefresh = true)
+                syncHandleFrom(state.handle, freshHandle)
                 statesBySlabId[state.handle.slabId]
                     ?: throw IOException("Re-Delivery mit force_refresh=true fehlgeschlagen für Slab ${state.handle.slabId}")
             }
@@ -793,8 +886,7 @@ class SlabDataSource(
             cancelDownload(state.tdFile.id)
             deleteLocalFile(state.tdFile.id)
             val refreshed = healExpiredFileReference(state)
-            startOrSlideTdDownload(refreshed, offset, limit, priority)
-            return refreshed
+            return startOrSlideTdDownload(refreshed, offset, limit, priority)
         }
 
         private fun retryAfterStallOrExpiredRef(
@@ -805,9 +897,17 @@ class SlabDataSource(
         ): ActiveTdState {
             cancelDownload(state.tdFile.id)
             state.isDownloading = false
+            val oldFileId = state.tdFile.id
             val refreshed = try {
                 val freshFile = runBlockingInterruptibly {
                     tdLibManager.refreshExpiredFileReference(state.handle.chatId, state.handle.localMsgId)
+                }
+                state.handle.fileId = freshFile.id
+                if (freshFile.id != oldFileId) {
+                    state.unregisterListener?.invoke()
+                    state.unregisterListener = tdLibManager.registerFileProgressListener(freshFile.id) { updated ->
+                        state.onFileUpdate(updated)
+                    }
                 }
                 state.onFileUpdate(freshFile)
                 state
@@ -815,22 +915,18 @@ class SlabDataSource(
                 throw interrupted
             } catch (err: Throwable) {
                 if (TdLibManager.isMessageNotFoundError(err)) {
-                    resolveSlab(state.handle.slabId, forceRefresh = true)
+                    val freshHandle = resolveSlab(state.handle.slabId, forceRefresh = true)
+                    syncHandleFrom(state.handle, freshHandle)
                     statesBySlabId[state.handle.slabId] ?: state
                 } else {
                     state
                 }
             }
-            startOrSlideTdDownload(refreshed, offset, limit, priority)
-            return refreshed
+            return startOrSlideTdDownload(refreshed, offset, limit, priority)
         }
 
-        private fun isFileReferenceExpiredError(err: Throwable?): Boolean {
-            val upper = (err?.message ?: "").uppercase(Locale.ROOT)
-            return upper.contains("FILE_REFERENCE") ||
-                upper.contains("FILE REFERENCE") ||
-                upper.contains("EXPIRED")
-        }
+        private fun isFileReferenceExpiredError(err: Throwable?): Boolean =
+            isFileReferenceExpiredErrorMessage(err?.message)
 
         @Throws(IOException::class)
         private fun requestSlabFromWorker(
@@ -951,6 +1047,10 @@ class SlabDataSource(
 
         override fun release() {
             if (!released.compareAndSet(false, true)) return
+            try {
+                unregisterNetworkRestoredListener()
+            } catch (_e: Exception) {
+            }
             val snapshot = statesBySlabId.values.toList()
             statesBySlabId.clear()
             for (st in snapshot) {
@@ -1249,18 +1349,31 @@ class SlabDataSource(
                 evictExcessSlabsIfNeeded(protectedSlabId = extent.slabId)
             }
 
-            val localFile = transport.ensureRangeDownloaded(
-                handle = session.handle,
-                physicalOffset = 0L,
-                length = SLAB_HEADER_SIZE_LONG,
-                priority = TDLIB_DOWNLOAD_PRIORITY
-            )
-            val channel = ensureOpenFileChannel(session, localFile)
-
             val headerBytes = ByteArray(TeleportCryptoV2.SLAB_HEADER_SIZE)
-            readExactIntoIoBuffer(channel, 0L, TeleportCryptoV2.SLAB_HEADER_SIZE)
-            ioBuffer256KiB.flip()
-            ioBuffer256KiB.get(headerBytes)
+            var headerReadAttempt = 0
+            try {
+                while (true) {
+                    val localFile = transport.ensureRangeDownloaded(
+                        handle = session.handle,
+                        physicalOffset = 0L,
+                        length = SLAB_HEADER_SIZE_LONG,
+                        priority = TDLIB_DOWNLOAD_PRIORITY
+                    )
+                    try {
+                        val channel = ensureOpenFileChannel(session, localFile)
+                        readExactIntoIoBuffer(channel, 0L, TeleportCryptoV2.SLAB_HEADER_SIZE)
+                        ioBuffer256KiB.flip()
+                        ioBuffer256KiB.get(headerBytes)
+                        break
+                    } catch (fnf: FileNotFoundException) {
+                        session.closeChannelQuietly()
+                        zeroizeDirectBuffer(ioBuffer256KiB)
+                        if (headerReadAttempt++ >= 1) throw fnf
+                    }
+                }
+            } finally {
+                zeroizeDirectBuffer(ioBuffer256KiB)
+            }
 
             val verifiedHashes = try {
                 TeleportCryptoV2.verifySlabHeader8KiB(
@@ -1306,72 +1419,94 @@ class SlabDataSource(
 
             // 1. Round TDLib download to 4-MiB range grid (s & ~3)
             val gridRange = computeAligned4MiBDownloadRange(physicalSlotIndex)
-            val localFile = transport.ensureRangeDownloaded(
-                handle = session.handle,
-                physicalOffset = gridRange.physicalOffset,
-                length = gridRange.limitBytes,
-                priority = TDLIB_DOWNLOAD_PRIORITY
-            )
-            val channel = ensureOpenFileChannel(session, localFile)
 
-            // 2. Pass 1 (Verify — 4 × 256 KiB via reused direct ByteBuffer, ZERO mmap, TOCTOU-free)
-            val slotPhysicalStart = SLAB_HEADER_SIZE_LONG + physicalSlotIndex.toLong() * SLAB_SLOT_SIZE_LONG
-            slotSha256.reset()
-            slotSha256.update(SLOT_HASH_PREFIX_BYTES)
-            slotSha256.update(session.slabIdBytes)
-            slotSha256.update(((physicalSlotIndex ushr 8) and 0xFF).toByte())
-            slotSha256.update((physicalSlotIndex and 0xFF).toByte())
+            // Invalidate previous slot coordinates BEFORE mutating verifiedSlotBuffer1MiB so any
+            // exception during Pass 1/Pass 2 can NEVER leave stale metadata pointing at unverified ciphertext.
+            invalidateCachedSlot()
 
-            verifiedSlotBuffer1MiB.clear()
-            var subOffset = 0
-            while (subOffset < TeleportCryptoV2.SLAB_SLOT_SIZE) {
-                checkNotInterrupted()
-                val sliceLen = minOf(IO_BUFFER_256_KIB, TeleportCryptoV2.SLAB_SLOT_SIZE - subOffset)
-                readExactIntoIoBuffer(channel, slotPhysicalStart + subOffset.toLong(), sliceLen)
-                ioBuffer256KiB.flip()
-                // Hash directly from off-heap 256-KiB ByteBuffer (0 heap copies)
-                slotSha256.update(ioBuffer256KiB.duplicate())
-                // Store exact hashed ciphertext bytes in off-heap 1-MiB buffer
-                verifiedSlotBuffer1MiB.put(ioBuffer256KiB)
-                subOffset += sliceLen
-            }
+            try {
+                // 2. Pass 1 (Verify — 4 × 256 KiB via reused direct ByteBuffer, ZERO mmap, TOCTOU-free)
+                val slotPhysicalStart = SLAB_HEADER_SIZE_LONG + physicalSlotIndex.toLong() * SLAB_SLOT_SIZE_LONG
+                var slotReadAttempt = 0
+                while (true) {
+                    val localFile = transport.ensureRangeDownloaded(
+                        handle = session.handle,
+                        physicalOffset = gridRange.physicalOffset,
+                        length = gridRange.limitBytes,
+                        priority = TDLIB_DOWNLOAD_PRIORITY
+                    )
+                    try {
+                        val channel = ensureOpenFileChannel(session, localFile)
+                        slotSha256.reset()
+                        slotSha256.update(SLOT_HASH_PREFIX_BYTES)
+                        slotSha256.update(session.slabIdBytes)
+                        slotSha256.update(((physicalSlotIndex ushr 8) and 0xFF).toByte())
+                        slotSha256.update((physicalSlotIndex and 0xFF).toByte())
 
-            val computedSlotHash = slotSha256.digest()
-            if (!TeleportCryptoV2.constantTimeEquals(computedSlotHash, expectedSlotHash)) {
+                        verifiedSlotBuffer1MiB.clear()
+                        var subOffset = 0
+                        while (subOffset < TeleportCryptoV2.SLAB_SLOT_SIZE) {
+                            checkNotInterrupted()
+                            val sliceLen = minOf(IO_BUFFER_256_KIB, TeleportCryptoV2.SLAB_SLOT_SIZE - subOffset)
+                            readExactIntoIoBuffer(channel, slotPhysicalStart + subOffset.toLong(), sliceLen)
+                            ioBuffer256KiB.flip()
+                            // Hash directly from off-heap 256-KiB ByteBuffer (0 heap copies)
+                            slotSha256.update(ioBuffer256KiB.duplicate())
+                            // Store exact hashed ciphertext bytes in off-heap 1-MiB buffer
+                            verifiedSlotBuffer1MiB.put(ioBuffer256KiB)
+                            subOffset += sliceLen
+                        }
+                        break
+                    } catch (fnf: FileNotFoundException) {
+                        session.closeChannelQuietly()
+                        zeroizeDirectBuffer(ioBuffer256KiB)
+                        zeroizeDirectBuffer(verifiedSlotBuffer1MiB)
+                        if (slotReadAttempt++ >= 1) throw fnf
+                    }
+                }
+
+                val computedSlotHash = slotSha256.digest()
+                if (!TeleportCryptoV2.constantTimeEquals(computedSlotHash, expectedSlotHash)) {
+                    zeroizeDirectBuffer(ioBuffer256KiB)
+                    zeroizeDirectBuffer(verifiedSlotBuffer1MiB)
+                    invalidateCachedSlot()
+                    evictCorruptSlab(extent.slabId)
+                    throw SlabIntegrityException(
+                        slabId = extent.slabId,
+                        reasonCode = "SLAB_SLOT_HASH_MISMATCH",
+                        message = "1-MiB Slot-Hash-Mismatch bei physicalSlot=$physicalSlotIndex (Verify-before-Decrypt abgebrochen)."
+                    )
+                }
+
+                // 3. Pass 2 (Direct In-Place Slice Decrypt on verifiedSlotBuffer1MiB, capped at real_total_size)
+                val slotLogicalStart = extent.logicalStartOffset +
+                    (physicalSlotIndex - extent.slotStart).toLong() * SLAB_SLOT_SIZE_LONG
+                val validBytesInSlot = minOf(
+                    SLAB_SLOT_SIZE_LONG,
+                    maxOf(0L, source.realTotalSize - slotLogicalStart)
+                ).toInt()
+
+                if (validBytesInSlot > 0) {
+                    initAesCtrCipherForSlot(extent.extentIndex, slotLogicalStart)
+                    decryptVerifiedSlot(extent.extentIndex, slotLogicalStart, validBytesInSlot)
+                }
+
+                // Zeroize any trailing CTR-padding bytes past real_total_size in the final slot + Pass-1 IO buffer
+                if (validBytesInSlot < TeleportCryptoV2.SLAB_SLOT_SIZE) {
+                    zeroizeDirectBufferRange(verifiedSlotBuffer1MiB, validBytesInSlot, TeleportCryptoV2.SLAB_SLOT_SIZE)
+                }
+                zeroizeDirectBuffer(ioBuffer256KiB)
+
+                cachedSlotSlabId = extent.slabId
+                cachedSlotPhysicalIndex = physicalSlotIndex
+                cachedSlotLogicalStart = slotLogicalStart
+                cachedSlotValidLength = validBytesInSlot
+            } catch (t: Throwable) {
+                invalidateCachedSlot()
                 zeroizeDirectBuffer(ioBuffer256KiB)
                 zeroizeDirectBuffer(verifiedSlotBuffer1MiB)
-                invalidateCachedSlot()
-                evictCorruptSlab(extent.slabId)
-                throw SlabIntegrityException(
-                    slabId = extent.slabId,
-                    reasonCode = "SLAB_SLOT_HASH_MISMATCH",
-                    message = "1-MiB Slot-Hash-Mismatch bei physicalSlot=$physicalSlotIndex (Verify-before-Decrypt abgebrochen)."
-                )
+                throw t
             }
-
-            // 3. Pass 2 (Direct In-Place Slice Decrypt on verifiedSlotBuffer1MiB, capped at real_total_size)
-            val slotLogicalStart = extent.logicalStartOffset +
-                (physicalSlotIndex - extent.slotStart).toLong() * SLAB_SLOT_SIZE_LONG
-            val validBytesInSlot = minOf(
-                SLAB_SLOT_SIZE_LONG,
-                maxOf(0L, source.realTotalSize - slotLogicalStart)
-            ).toInt()
-
-            if (validBytesInSlot > 0) {
-                initAesCtrCipherForSlot(extent.extentIndex, slotLogicalStart)
-                decryptVerifiedSlot(extent.extentIndex, slotLogicalStart, validBytesInSlot)
-            }
-
-            // Zeroize any trailing CTR-padding bytes past real_total_size in the final slot + Pass-1 IO buffer
-            if (validBytesInSlot < TeleportCryptoV2.SLAB_SLOT_SIZE) {
-                zeroizeDirectBufferRange(verifiedSlotBuffer1MiB, validBytesInSlot, TeleportCryptoV2.SLAB_SLOT_SIZE)
-            }
-            zeroizeDirectBuffer(ioBuffer256KiB)
-
-            cachedSlotSlabId = extent.slabId
-            cachedSlotPhysicalIndex = physicalSlotIndex
-            cachedSlotLogicalStart = slotLogicalStart
-            cachedSlotValidLength = validBytesInSlot
         }
 
         private fun ensureExtentKeyMaterial(extentIndex: Int) {
