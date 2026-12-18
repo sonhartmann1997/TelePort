@@ -2517,9 +2517,9 @@ export class TelePortClientKeyring {
 
       let reg_mac_b64u = '';
       const pinnedAdminPub = String(this.meta.pinned_admin_ed25519_pubkey || '').trim();
-      if (effectiveUserPsk && pinnedAdminPub && /^[A-Za-z0-9_-]{43}$/.test(pinnedAdminPub)) {
+      if (existingUserPsk && pinnedAdminPub && /^[A-Za-z0-9_-]{43}$/.test(pinnedAdminPub)) {
         reg_mac_b64u = await computeInviteRegMacB64u({
-          userPsk32: effectiveUserPsk,
+          userPsk32: existingUserPsk,
           deviceId: dev.device_id,
           devicePubKeyB64u: dev.ed25519_pub_b64u,
           deviceEncPubKeyB64u: dev.x25519_pub_b64u,
