@@ -5718,6 +5718,32 @@
           '</div>';
         }
 
+          bodyHtml += '<div class="panel-box" style="border-color:rgba(239,68,68,0.42);background:rgba(239,68,68,0.06)">' +
+            '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:6px">' +
+              '<div class="ui-inline" style="font-size:13px;font-weight:800;color:#fca5a5">' + uiIcoClient("shield", "ui-ico-sm") + 'Session &amp; Gerät komplett zurücksetzen</div>' +
+              '<span style="font-size:10.5px;font-weight:800;padding:2px 8px;border-radius:999px;background:rgba(239,68,68,0.18);color:#fca5a5;border:1px solid rgba(239,68,68,0.45)">WARNSTUFE</span>' +
+            '</div>' +
+            '<p style="font-size:11.5px;color:var(--muted);line-height:1.45;margin:0 0 10px 0">' +
+              'Löscht auf <b>diesem Gerät</b> deinen Login, den lokalen Schlüsselbund (inkl. gepinntem Admin-Key / TOFU-Alarm) sowie alle zwischengespeicherten Katalog-Daten. Hilfreich bei Schlüssel-Wechsel oder Login-Problemen.' +
+            '</p>' +
+            '<div id="tpFullResetStep1">' +
+              '<button type="button" class="btn danger" onclick="toggleAccountFullResetWarningClient(true)">' + uiIcoClient("logout", "ui-ico-sm") + 'Session &amp; lokale Daten zurücksetzen…</button>' +
+            '</div>' +
+            '<div id="tpFullResetStep2" style="display:none;margin-top:8px;padding:10px;border-radius:8px;background:rgba(127,29,29,0.32);border:1px solid rgba(248,113,113,0.6)">' +
+              '<div style="font-size:12.5px;font-weight:800;color:#fecaca;margin-bottom:6px">⚠️ Achtung — Unwiderruflicher lokaler Reset:</div>' +
+              '<ul style="margin:0 0 10px 18px;padding:0;font-size:11.5px;color:#fee2e2;line-height:1.5">' +
+                '<li>Meldet dich sofort ab und löscht alle Session-Tokens (<code>localStorage</code> / <code>sessionStorage</code>).</li>' +
+                '<li>Entfernt lokale Schlüssel, Geräte-ID &amp; TOFU-Pin (<code>IndexedDB</code> / Telegram <code>SecureStorage</code>).</li>' +
+                '<li>Leert den lokalen Katalog- &amp; App-Cache — dein Konto &amp; deine Cloud-Datenbank bleiben auf dem Server erhalten.</li>' +
+              '</ul>' +
+              '<div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">' +
+                '<button type="button" id="tpFullResetConfirmBtn" class="btn danger" style="font-weight:800" onclick="executeFullLocalSessionResetClient()">🗑️ Ja, wirklich alles lokal zurücksetzen</button>' +
+                '<button type="button" class="btn" onclick="toggleAccountFullResetWarningClient(false)">Abbrechen</button>' +
+              '</div>' +
+              '<div id="tpFullResetFeedback" style="font-size:11.5px;color:#fde68a;margin-top:8px"></div>' +
+            '</div>' +
+          '</div>';
+
         tpMountSafeTemplateClient(m, '<div class="tp-overlay-backdrop" style="z-index:250" role="dialog" aria-modal="true" aria-label="Konto und Anmeldung" onclick="if(event.target===this)closeAccountModalClient(true)">' +
           '<div class="tp-overlay-card is-wide">' +
             '<div class="tp-overlay-header">' +
@@ -9366,6 +9392,108 @@
         closeAccountModalClient(false);
         goHome();
       }
+
+      function toggleAccountFullResetWarningClient(show) {
+        const s1 = document.getElementById("tpFullResetStep1");
+        const s2 = document.getElementById("tpFullResetStep2");
+        const fb = document.getElementById("tpFullResetFeedback");
+        if (fb) fb.textContent = "";
+        if (s1) s1.style.display = show ? "none" : "";
+        if (s2) s2.style.display = show ? "" : "none";
+        if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
+          try { invalidateSpatialVisibleFocusablesCache(); } catch (_e) {}
+        }
+      }
+
+      async function executeFullLocalSessionResetClient() {
+        const btn = document.getElementById("tpFullResetConfirmBtn");
+        const fb = document.getElementById("tpFullResetFeedback");
+        if (btn) btn.disabled = true;
+        if (fb) fb.textContent = "⏳ Lösche Session, Schlüsselbund & lokalen Cache…";
+        try {
+          if (typeof window.unregisterTvPresenceBeforeLogoutClient === "function") {
+            try { window.unregisterTvPresenceBeforeLogoutClient(); } catch (_e) {}
+          }
+          try {
+            if (window.TelePortKeyring && typeof window.TelePortKeyring.clearAllLocalData === "function") {
+              await window.TelePortKeyring.clearAllLocalData();
+            } else if (window.TelePortKeyring && typeof window.TelePortKeyring.clearUserSession === "function") {
+              await window.TelePortKeyring.clearUserSession();
+            }
+          } catch (_e) {}
+          try {
+            if (window.TelePortCatalog && typeof window.TelePortCatalog.clearUserSessionState === "function") {
+              await window.TelePortCatalog.clearUserSessionState();
+            }
+          } catch (_e) {}
+          try {
+            const tgWebApp = window.Telegram && window.Telegram.WebApp;
+            if (tgWebApp && tgWebApp.SecureStorage && typeof tgWebApp.SecureStorage.clear === "function") {
+              await new Promise((resolve) => {
+                try { tgWebApp.SecureStorage.clear(() => resolve()); } catch (_e) { resolve(); }
+                setTimeout(resolve, 400);
+              });
+            }
+            if (tgWebApp && tgWebApp.DeviceStorage && typeof tgWebApp.DeviceStorage.clear === "function") {
+              await new Promise((resolve) => {
+                try { tgWebApp.DeviceStorage.clear(() => resolve()); } catch (_e) { resolve(); }
+                setTimeout(resolve, 400);
+              });
+            }
+          } catch (_e) {}
+          try { localStorage.clear(); } catch (_e) {}
+          try { sessionStorage.clear(); } catch (_e) {}
+          try {
+            const dbNames = new Set([
+              "teleport_keyring_v1",
+              "teleport_catalog_v1",
+              "teleport_vault_v1",
+              "tma_vault_db",
+              "TelePortKeyringDB",
+              "TelePortCatalogDB"
+            ]);
+            if (window.indexedDB && typeof window.indexedDB.databases === "function") {
+              const listed = await window.indexedDB.databases();
+              if (Array.isArray(listed)) {
+                for (const info of listed) {
+                  if (info && info.name) dbNames.add(String(info.name));
+                }
+              }
+            }
+            const deletions = Array.from(dbNames).map((name) => new Promise((resolve) => {
+              try {
+                const req = window.indexedDB.deleteDatabase(name);
+                req.onsuccess = () => resolve();
+                req.onerror = () => resolve();
+                req.onblocked = () => resolve();
+                setTimeout(resolve, 600);
+              } catch (_e) {
+                resolve();
+              }
+            }));
+            await Promise.all(deletions);
+          } catch (_e) {}
+          try {
+            if (window.caches && typeof window.caches.keys === "function") {
+              const keys = await window.caches.keys();
+              await Promise.all(keys.map((k) => window.caches.delete(k).catch(() => false)));
+            }
+          } catch (_e) {}
+          if (fb) fb.textContent = "✅ Alles lokal zurückgesetzt — lade TelePort sauber neu…";
+          setTimeout(() => {
+            try {
+              window.location.replace(window.location.origin + "/");
+            } catch (_e) {
+              window.location.href = "/";
+            }
+          }, 250);
+        } catch (err) {
+          if (btn) btn.disabled = false;
+          if (fb) fb.textContent = "❌ Fehler beim Zurücksetzen: " + String(err && err.message ? err.message : err);
+        }
+      }
+      window.toggleAccountFullResetWarningClient = toggleAccountFullResetWarningClient;
+      window.executeFullLocalSessionResetClient = executeFullLocalSessionResetClient;
 
       function esc(str) {
         return String(str || "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;");
