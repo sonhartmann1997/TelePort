@@ -355,6 +355,7 @@ const VAULT_BACKUP_FILES = [
   'admin_ed25519_public.key',
   'live_app_key.key',
   'user_psk.key',
+  'user-psks.json',
   'cloudflare-worker-secrets.json',
   'admin-contacts.json',
   'teleport-release.jks',

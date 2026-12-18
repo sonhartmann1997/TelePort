@@ -4,30 +4,42 @@ import {
   BUCKET_SIZE_CATALOG,
   BUCKET_SIZE_USER_STATE,
   ENVELOPE_VERSION_V2,
+  computeInviteRegMacB64u,
+  decodeInviteBundleTpKey1,
   decodeWrappedUserKeyPayload,
   decryptGcmV2Envelope,
   deriveDevicePsk,
   ed25519VerifyRaw,
+  encodeInviteBundleTpKey1,
   encodeWrappedUserKeyPayload,
   encryptGcmV2Envelope,
   timingSafeEqualBytes,
   unwrapKeyEnvelopeV2,
+  verifyDeviceEncKeyBindSig,
+  verifyInviteRegMacB64u,
   wrapKeyEnvelopeV2,
+  type TpKey1InviteBundle,
 } from './teleport-crypto-v2';
 
 export {
   BUCKET_SIZE_CATALOG,
   BUCKET_SIZE_USER_STATE,
   ENVELOPE_VERSION_V2,
+  computeInviteRegMacB64u,
+  decodeInviteBundleTpKey1,
   decodeWrappedUserKeyPayload,
   decryptGcmV2Envelope,
   deriveDevicePsk,
+  encodeInviteBundleTpKey1,
   encodeWrappedUserKeyPayload,
   encryptGcmV2Envelope,
   timingSafeEqualBytes,
   unwrapKeyEnvelopeV2,
+  verifyDeviceEncKeyBindSig,
+  verifyInviteRegMacB64u,
   wrapKeyEnvelopeV2,
 };
+export type { TpKey1InviteBundle };
 
 export const TELEPORT_ENVELOPE_VERSION = 0x01;
 export const GCM_BLOCK_PAD_MULTIPLE = 256;

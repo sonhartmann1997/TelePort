@@ -937,6 +937,35 @@ object TeleportCryptoV2 {
         )
     }
 
+    /**
+     * Contract §5.2 #6 Invite Registration MAC:
+     * `HMAC-SHA256(user_psk, UTF8("tp-v2-invite-mac|" || device_id || "|" || device_pubkey_b64u || "|" || device_enc_pub_key || "|" || ADMIN_ED25519_PUBLIC_KEY))`
+     * encoded as 43-char unpadded Base64URL. Uses Android Conscrypt HmacSHA256 (never "BC").
+     */
+    fun computeInviteRegMacB64u(
+        userPsk32: ByteArray,
+        deviceId: String,
+        deviceEd25519PubB64u: String,
+        deviceX25519PubB64u: String,
+        adminEd25519PubB64u: String
+    ): String {
+        require(userPsk32.size == RAW_KEY_BYTES) { "Invalid user_psk length" }
+        require(!constantTimeEquals(userPsk32, ZERO_32)) { "All-zero user_psk rejected" }
+        requireValidContractId(deviceId, "device_id")
+        decodeEd25519PublicKey32(deviceEd25519PubB64u, "device_pubkey_b64u")
+        decodeX25519PublicKey32(deviceX25519PubB64u, "enc_pub_key")
+        decodeEd25519PublicKey32(adminEd25519PubB64u, "admin_ed25519_pubkey")
+        require(deviceEd25519PubB64u != deviceX25519PubB64u) { "KEY_SEPARATION_VIOLATION" }
+        val msg = "tp-v2-invite-mac|$deviceId|$deviceEd25519PubB64u|$deviceX25519PubB64u|$adminEd25519PubB64u"
+            .toByteArray(Charsets.UTF_8)
+        val mac = hmacSha256(userPsk32, msg)
+        return try {
+            encodeBase64Url(mac)
+        } finally {
+            Arrays.fill(mac, 0.toByte())
+        }
+    }
+
     private val X25519_LOW_ORDER_CANONICAL_POINTS: List<ByteArray> = listOf(
         hexToBytes("0000000000000000000000000000000000000000000000000000000000000000"),
         hexToBytes("0100000000000000000000000000000000000000000000000000000000000000"),

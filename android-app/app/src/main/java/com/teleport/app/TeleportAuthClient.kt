@@ -806,20 +806,23 @@ class TeleportAuthClient(
         }
     }
 
-    /**
-     * Phone/Primary side V1.4 Step 1 (`POST /api/v1/pairing/lookup`):
-     * Parses QR `#fragment` (`#c=<code >&p=<pair_psk>&d=<device_id>&h=<fp_hex>`), strictly rejects `?p=` in query,
-     * sends `phone_device_id` + `phone_enc_pub_key`, verifies `TP_ENC_BIND` & QR fingerprint `h`, and computes V2 SAS.
-     */
-    suspend fun lookupPairingSessionFromQr(
-        qrUriString: String,
-        serverUrl: String? = null
-    ): PairingLookupResult = withContext(Dispatchers.IO) {
-        val parsedUri = Uri.parse(qrUriString.trim())
+    private fun normalizePairingQrUriForParse(qrUriString: String): Uri {
+        val trimmed = qrUriString.trim()
+        require(trimmed.isNotEmpty()) { "Kopplungs-Link ist leer." }
+        val normalized = if (!trimmed.contains("://") && !trimmed.startsWith("#") && trimmed.contains("c=") && trimmed.contains("p=") && !trimmed.contains("?")) {
+            "#$trimmed"
+        } else {
+            trimmed
+        }
+        val parsedUri = Uri.parse(normalized)
         // Contract §5.3 #2: pair_psk must NEVER be accepted via query parameter
         if (!parsedUri.getQueryParameter("p").isNullOrBlank()) {
             throw SecurityException("PAIR_PSK_FORBIDDEN_IN_QUERY")
         }
+        return parsedUri
+    }
+
+    private fun parsePairingFragmentParams(parsedUri: Uri): Map<String, String> {
         val fragment = parsedUri.fragment?.trim().orEmpty()
         require(fragment.isNotEmpty()) { "QR-URI enthält kein #fragment mit Pairing-Parametern." }
         val fragParams = mutableMapOf<String, String>()
@@ -831,6 +834,45 @@ class TeleportAuthClient(
                 fragParams[k] = v
             }
         }
+        return fragParams
+    }
+
+    /**
+     * Extracts and validates the 32-byte `pair_psk` strictly from the `#fragment` (`p=`)
+     * into an off-heap zeroizable `SecretBytes` handle. Rejects `?p=` query parameters.
+     */
+    fun extractPairPskSecretFromQrUri(qrUriString: String): TeleportCryptoV2.SecretBytes {
+        val parsedUri = normalizePairingQrUriForParse(qrUriString)
+        val fragParams = parsePairingFragmentParams(parsedUri)
+        val pairPskB64u = fragParams["p"].orEmpty().trim()
+        require(pairPskB64u.isNotEmpty()) {
+            "Fehlender pair_psk im #fragment. Bitte den vollständigen Kopplungs-Link vom 2. Gerät einfügen."
+        }
+        val decoded = TeleportCrypto.decodeBase64Url(pairPskB64u)
+        if (decoded.size != TeleportCrypto.KEY_BYTES_256) {
+            Arrays.fill(decoded, 0.toByte())
+            throw IllegalArgumentException("pair_psk muss exakt 32 Bytes lang sein.")
+        }
+        var nonZero = 0
+        for (b in decoded) nonZero = nonZero or (b.toInt() and 0xFF)
+        if (nonZero == 0) {
+            Arrays.fill(decoded, 0.toByte())
+            throw SecurityException("ALL_ZERO_PAIR_PSK_REJECTED")
+        }
+        return TeleportCryptoV2.SecretBytes.takeAndZeroize(decoded)
+    }
+
+    /**
+     * Phone/Primary side V1.4 Step 1 (`POST /api/v1/pairing/lookup`):
+     * Parses QR `#fragment` (`#c=<code >&p=<pair_psk>&d=<device_id>&h=<fp_hex>`), strictly rejects `?p=` in query,
+     * sends `phone_device_id` + `phone_enc_pub_key`, verifies `TP_ENC_BIND` & QR fingerprint `h`, and computes V2 SAS.
+     */
+    suspend fun lookupPairingSessionFromQr(
+        qrUriString: String,
+        serverUrl: String? = null
+    ): PairingLookupResult = withContext(Dispatchers.IO) {
+        val parsedUri = normalizePairingQrUriForParse(qrUriString)
+        val fragParams = parsePairingFragmentParams(parsedUri)
         val pairingCode = fragParams["c"].orEmpty().trim().uppercase()
         val pairPskB64u = fragParams["p"].orEmpty().trim()
         val expectedDeviceId = fragParams["d"].orEmpty().trim()
@@ -914,6 +956,26 @@ class TeleportAuthClient(
     }
 
     /**
+     * Phone/Primary side V1.4 Step 2 (`POST /api/v1/pairing/commit`) accepting off-heap `SecretBytes`.
+     */
+    suspend fun commitPairingSessionFromPhone(
+        target: PairingLookupResult,
+        pairPsk: TeleportCryptoV2.SecretBytes,
+        serverUrl: String? = null
+    ): ApiResponse = withContext(Dispatchers.IO) {
+        val copiedPairPsk = pairPsk.copyOut()
+        try {
+            commitPairingSessionFromPhoneBytes(
+                target = target,
+                decodedPairPsk = copiedPairPsk,
+                serverUrl = serverUrl
+            )
+        } finally {
+            Arrays.fill(copiedPairPsk, 0.toByte())
+        }
+    }
+
+    /**
      * Phone/Primary side V1.4 Step 2 (`POST /api/v1/pairing/commit`):
      * Derives `tv_device_psk = HKDF(user_psk, "tp-v2-device-psk", user_hash || "|" || tv_device_id, 32)`,
      * wraps 65B leaf payload (NO `user_psk`) into `0x02` envelopes (`pairing_wrapped_user_key_b64u` under `pair_psk`,
@@ -925,14 +987,35 @@ class TeleportAuthClient(
         pairPskB64u: String,
         serverUrl: String? = null
     ): ApiResponse = withContext(Dispatchers.IO) {
+        val decodedPairPsk = TeleportCrypto.decodeBase64Url(pairPskB64u.trim())
+        try {
+            commitPairingSessionFromPhoneBytes(
+                target = target,
+                decodedPairPsk = decodedPairPsk,
+                serverUrl = serverUrl
+            )
+        } finally {
+            Arrays.fill(decodedPairPsk, 0.toByte())
+        }
+    }
+
+    private suspend fun commitPairingSessionFromPhoneBytes(
+        target: PairingLookupResult,
+        decodedPairPsk: ByteArray,
+        serverUrl: String? = null
+    ): ApiResponse {
         var identity: TeleportKeystoreVault.DeviceIdentity? = null
         var userPrivateKey: ByteArray? = null
         var userPsk: ByteArray? = null
         var liveAppKeys: Map<Int, ByteArray>? = null
-        var pairPsk32: ByteArray? = null
         var tvDevicePsk: ByteArray? = null
         var leafPayload: ByteArray? = null
         try {
+            if (contractPlatformValue() == "android_tv") {
+                throw SecurityException("LEAF_DEVICE_CANNOT_APPROVE_PAIRING")
+            }
+            require(decodedPairPsk.size == TeleportCrypto.KEY_BYTES_256) { "pair_psk must be 32 bytes" }
+
             val origin = resolveOriginOrThrow(serverUrl)
             val resolvedIdentity = keystoreVault.getOrCreateDeviceIdentity()
             identity = resolvedIdentity
@@ -944,13 +1027,21 @@ class TeleportAuthClient(
             val resolvedUserPsk = keystoreVault.getUserPsk()
                 ?: throw SecurityException("USER_PSK_REQUIRED_FOR_PRIMARY_PAIRING_COMMIT")
             userPsk = resolvedUserPsk
-            val resolvedLiveAppKeys = keystoreVault.getAllLiveAppKeys()
-            liveAppKeys = resolvedLiveAppKeys
-            val decodedPairPsk = TeleportCrypto.decodeBase64Url(pairPskB64u.trim())
-            pairPsk32 = decodedPairPsk
 
-            require(decodedPairPsk.size == TeleportCrypto.KEY_BYTES_256) { "pair_psk must be 32 bytes" }
-            require(resolvedLiveAppKeys.isNotEmpty()) { "Keine Live-App-Keys im Tresor vorhanden." }
+            var resolvedLiveAppKeys = keystoreVault.getAllLiveAppKeys()
+            if (resolvedLiveAppKeys.isEmpty()) {
+                try {
+                    val refreshed = refreshStaleKeyEnvelopes(serverUrl = origin)
+                    refreshed.values.forEach { Arrays.fill(it, 0.toByte()) }
+                } catch (_e: Exception) {
+                    // Best-effort refresh before failing
+                }
+                resolvedLiveAppKeys = keystoreVault.getAllLiveAppKeys()
+            }
+            liveAppKeys = resolvedLiveAppKeys
+            require(resolvedLiveAppKeys.isNotEmpty()) {
+                "Keine Live-App-Keys im Tresor vorhanden. Bitte zuerst Schlüssel vom Admin freigeben lassen."
+            }
 
             val derivedTvDevicePsk = TeleportCryptoV2.deriveDevicePsk(resolvedUserPsk, userHash, target.deviceId)
             tvDevicePsk = derivedTvDevicePsk
@@ -1017,15 +1108,263 @@ class TeleportAuthClient(
             if (!resp.isSuccessful) {
                 throw buildWorkerApiException(resp)
             }
-            resp
+            return resp
         } finally {
-            pairPsk32?.let { Arrays.fill(it, 0.toByte()) }
             userPrivateKey?.let { Arrays.fill(it, 0.toByte()) }
             userPsk?.let { Arrays.fill(it, 0.toByte()) }
             tvDevicePsk?.let { Arrays.fill(it, 0.toByte()) }
             leafPayload?.let { Arrays.fill(it, 0.toByte()) }
             liveAppKeys?.values?.forEach { Arrays.fill(it, 0.toByte()) }
             identity?.let { zeroizeIdentityKeys(it) }
+        }
+    }
+
+    /**
+     * Off-heap secret container for a parsed out-of-band `TPKEY1:...` invite bundle.
+     * Non-data class to prevent accidental key leakage via `toString()`.
+     */
+    class DecodedInviteBundleTpKey1(
+        private val userPskSecret: TeleportCryptoV2.SecretBytes,
+        val adminPubKeyB64u: String,
+        val inviteToken: String?,
+        val workerOrigin: String?
+    ) : AutoCloseable {
+        fun copyUserPskBytes(): ByteArray = userPskSecret.copyOut()
+        override fun close() = userPskSecret.close()
+        override fun toString(): String = "DecodedInviteBundleTpKey1[REDACTED]"
+    }
+
+    class InviteImportResult(
+        val ok: Boolean,
+        val bootstrapped: Boolean,
+        val hasLiveAppKey: Boolean,
+        val adminPubKeyB64u: String,
+        val workerOrigin: String?,
+        val message: String
+    )
+
+    fun parseInviteBundleTpKey1(rawInput: String): DecodedInviteBundleTpKey1 {
+        var clean = rawInput.trim()
+        require(clean.isNotEmpty() && clean.length <= 4096) { "Ungültiger Einladungs-Code (TPKEY1)." }
+
+        val hashIdx = clean.indexOf('#')
+        if (hashIdx >= 0 && clean.substring(hashIdx).contains("tp_invite=")) {
+            val frag = clean.substring(hashIdx + 1)
+            val parsedUri = Uri.parse("https://localhost/?$frag")
+            val fromFrag = parsedUri.getQueryParameter("tp_invite")?.trim().orEmpty()
+            if (fromFrag.isNotEmpty()) {
+                clean = fromFrag
+            }
+        } else if (clean.startsWith("#TPKEY1:")) {
+            clean = clean.substring(1)
+        }
+
+        require(clean.startsWith("TPKEY1:")) { "Einladungs-Code muss mit 'TPKEY1:' beginnen." }
+        val payloadB64u = clean.substring("TPKEY1:".length).trim()
+        require(payloadB64u.isNotEmpty() && payloadB64u.length <= 2048) { "Ungültige TPKEY1-Nutzdatenlänge." }
+
+        val rawJsonBytes = TeleportCryptoV2.decodeBase64Url(payloadB64u)
+        val obj = try {
+            JSONObject(String(rawJsonBytes, Charsets.UTF_8))
+        } finally {
+            Arrays.fill(rawJsonBytes, 0.toByte())
+        }
+
+        require(obj.optInt("v", 0) == 1) { "Nicht unterstützte TPKEY1-Version." }
+        val pskB64u = obj.optString("p", "").trim()
+        val adminPubB64u = obj.optString("a", "").trim()
+        TeleportCryptoV2.decodeEd25519PublicKey32(adminPubB64u, "admin_ed25519_pubkey")
+
+        val pskBytes = TeleportCryptoV2.decodeBase64Url(pskB64u)
+        if (pskBytes.size != TeleportCrypto.KEY_BYTES_256) {
+            Arrays.fill(pskBytes, 0.toByte())
+            throw IllegalArgumentException("Ungültige user_psk-Länge im TPKEY1-Code.")
+        }
+        var allZero = 0
+        for (b in pskBytes) allZero = allZero or (b.toInt() and 0xFF)
+        if (allZero == 0) {
+            Arrays.fill(pskBytes, 0.toByte())
+            throw SecurityException("ALL_ZERO_USER_PSK_REJECTED")
+        }
+
+        val secretPsk = TeleportCryptoV2.SecretBytes.takeAndZeroize(pskBytes)
+        val rawToken = obj.optString("t", "").trim().ifBlank { null }
+        val safeToken = rawToken?.takeIf { Regex("\\A[a-zA-Z0-9_-]{1,64}\\z").matches(it) }
+        val rawOrigin = obj.optString("o", "").trim().ifBlank { null }
+        val safeOrigin = rawOrigin?.let { candidate ->
+            try {
+                val u = Uri.parse(candidate)
+                val scheme = u.scheme?.lowercase().orEmpty()
+                val host = u.host?.lowercase().orEmpty()
+                val isHttps = scheme == "https" && host.isNotEmpty()
+                val isLoopback = scheme == "http" && (host == "127.0.0.1" || host == "localhost")
+                if (isHttps || isLoopback) {
+                    val portSuffix = if (u.port > 0) ":${u.port}" else ""
+                    "$scheme://$host$portSuffix"
+                } else {
+                    null
+                }
+            } catch (_e: Exception) {
+                null
+            }
+        }
+        return DecodedInviteBundleTpKey1(
+            userPskSecret = secretPsk,
+            adminPubKeyB64u = adminPubB64u,
+            inviteToken = safeToken,
+            workerOrigin = safeOrigin
+        )
+    }
+
+    /**
+     * Android Primary-device (Phone/Tablet) TPKEY1 out-of-band invite onboarding.
+     * Strictly forbidden on Fire TV / Leaf (`0x01`) devices per CONTRACT.md §5.2.
+     */
+    suspend fun importInviteBundleAndBootstrap(
+        rawInput: String,
+        serverUrl: String? = null
+    ): InviteImportResult = withContext(Dispatchers.IO) {
+        if (contractPlatformValue() == "android_tv") {
+            throw SecurityException(
+                "Fire TV / Android TV ist ein Leaf-Gerät (0x01) und darf keinen user_psk speichern. Bitte kopple den Fernseher per QR-/SAS-Code über dein Smartphone."
+            )
+        }
+        var identity: TeleportKeystoreVault.DeviceIdentity? = null
+        var userPsk: ByteArray? = null
+        var devicePsk: ByteArray? = null
+        var userPrivKey: ByteArray? = null
+        var primaryPayload: ByteArray? = null
+        parseInviteBundleTpKey1(rawInput).use { bundle ->
+            try {
+                val prevTofu = keystoreVault.getTofuConfig()
+                keystoreVault.pinOrVerifyTofuVaultConfig(
+                    adminEd25519PubkeyB64u = bundle.adminPubKeyB64u,
+                    beaconChatId = prevTofu?.beaconChatId.orEmpty(),
+                    apiId = prevTofu?.apiId,
+                    apiHash = prevTofu?.apiHash
+                )
+                val resolvedIdentity = keystoreVault.getOrCreateDeviceIdentity()
+                identity = resolvedIdentity
+                val resolvedUserPsk = bundle.copyUserPskBytes()
+                userPsk = resolvedUserPsk
+
+                val existingUserHash = keystoreVault.getUserHash()
+                if (!existingUserHash.isNullOrBlank()) {
+                    devicePsk = TeleportCryptoV2.deriveDevicePsk(
+                        resolvedUserPsk,
+                        existingUserHash,
+                        resolvedIdentity.deviceId
+                    )
+                }
+
+                keystoreVault.saveLiveAppKeys(
+                    newAppKeys = emptyMap(),
+                    devicePsk = devicePsk,
+                    userPsk = resolvedUserPsk
+                )
+
+                var bootstrapped = false
+                val effectiveOrigin = serverUrl?.trim()?.ifBlank { null } ?: bundle.workerOrigin
+                val hasSession = !keystoreVault.getSessionToken().isNullOrBlank()
+                if (!existingUserHash.isNullOrBlank() && hasSession && !keystoreVault.hasAnyLiveAppKey() && !effectiveOrigin.isNullOrBlank()) {
+                    val origin = resolveOriginOrThrow(effectiveOrigin)
+                    val effectiveDevPsk = devicePsk ?: TeleportCryptoV2.deriveDevicePsk(
+                        resolvedUserPsk,
+                        existingUserHash,
+                        resolvedIdentity.deviceId
+                    ).also { devicePsk = it }
+
+                    val resolvedUserKey = keystoreVault.getUserPrivateKey() ?: ByteArray(32).also {
+                        java.security.SecureRandom().nextBytes(it)
+                    }
+                    userPrivKey = resolvedUserKey
+
+                    val encodedPrimary = TeleportCryptoV2.encodeWrappedUserKeyPayload(
+                        TeleportCryptoV2.WrappedUserKeyPayload(
+                            isPrimary = true,
+                            userPrivateKey32 = resolvedUserKey,
+                            devicePsk32 = effectiveDevPsk,
+                            userPsk32 = resolvedUserPsk
+                        )
+                    )
+                    primaryPayload = encodedPrimary
+                    val wrappedUserKeyB64u = TeleportCryptoV2.wrapKeyEnvelopeV2(
+                        plaintextKeyBytes = encodedPrimary,
+                        recipientEncPubB64u = resolvedIdentity.deviceEncPubKeyB64u,
+                        activePsk32 = effectiveDevPsk,
+                        userHash = existingUserHash,
+                        deviceId = resolvedIdentity.deviceId,
+                        keySlot = TeleportCrypto.KEY_SLOT_USER
+                    )
+                    val encKeySigB64u = TeleportCrypto.signDeviceEncKeyBinding(
+                        ed25519PrivateKey32 = resolvedIdentity.ed25519PrivateKey,
+                        deviceId = resolvedIdentity.deviceId,
+                        encPubKeyB64u = resolvedIdentity.deviceEncPubKeyB64u
+                    )
+                    val regMacB64u = TeleportCryptoV2.computeInviteRegMacB64u(
+                        userPsk32 = resolvedUserPsk,
+                        deviceId = resolvedIdentity.deviceId,
+                        deviceEd25519PubB64u = resolvedIdentity.devicePubkeyB64u,
+                        deviceX25519PubB64u = resolvedIdentity.deviceEncPubKeyB64u,
+                        adminEd25519PubB64u = bundle.adminPubKeyB64u
+                    )
+
+                    val body = JSONObject().apply {
+                        put("device_id", resolvedIdentity.deviceId)
+                        put("platform", contractPlatformValue())
+                        put("device_name", defaultDeviceName())
+                        put("device_pubkey_b64u", resolvedIdentity.devicePubkeyB64u)
+                        put("enc_pub_key", resolvedIdentity.deviceEncPubKeyB64u)
+                        put("enc_key_sig_b64u", encKeySigB64u)
+                        put("reg_mac_b64u", regMacB64u)
+                        put("wrapped_user_key_b64u", wrappedUserKeyB64u)
+                        put("wrapped_app_key_b64u", "")
+                        put("key_version", maxOf(1, keystoreVault.getHighestSeenKeyVersion()))
+                    }
+                    val resp = executeAuthenticatedRequestWithAutoRetry(
+                        method = "POST",
+                        url = "$origin/api/v1/auth/bootstrap-device",
+                        payload = body,
+                        serverUrl = origin
+                    )
+                    if (resp.isSuccessful) {
+                        bootstrapped = true
+                        keystoreVault.saveLiveAppKeys(
+                            newAppKeys = emptyMap(),
+                            unwrappedUserPrivateKey = resolvedUserKey,
+                            devicePsk = effectiveDevPsk,
+                            userPsk = resolvedUserPsk
+                        )
+                    }
+                    try {
+                        val refreshed = refreshStaleKeyEnvelopes(serverUrl = origin)
+                        refreshed.values.forEach { Arrays.fill(it, 0.toByte()) }
+                    } catch (_e: Exception) {
+                        // Envelope may not be granted yet by admin
+                    }
+                }
+
+                val hasKeyNow = keystoreVault.hasAnyLiveAppKey()
+                val msg = when {
+                    hasKeyNow -> "Einladungs-Schlüssel aktiv & Film-Schlüssel entschlüsselt!"
+                    bootstrapped -> "Einladungs-Schlüssel gespeichert & Gerät kryptografisch verifiziert. Warte auf Freigabe im Setup Studio."
+                    else -> "Einladungs-Schlüssel sicher im Hardware-Tresor gespeichert."
+                }
+                InviteImportResult(
+                    ok = true,
+                    bootstrapped = bootstrapped,
+                    hasLiveAppKey = hasKeyNow,
+                    adminPubKeyB64u = bundle.adminPubKeyB64u,
+                    workerOrigin = bundle.workerOrigin,
+                    message = msg
+                )
+            } finally {
+                userPsk?.let { Arrays.fill(it, 0.toByte()) }
+                devicePsk?.let { Arrays.fill(it, 0.toByte()) }
+                userPrivKey?.let { Arrays.fill(it, 0.toByte()) }
+                primaryPayload?.let { Arrays.fill(it, 0.toByte()) }
+                identity?.let { zeroizeIdentityKeys(it) }
+            }
         }
     }
 

@@ -118,6 +118,17 @@ function tpV14IsValidRawX25519PubKeyB64u(rawKey) {
   }
 }
 
+function tpV14IsValidRegMacB64u(rawMac) {
+  const s = String(rawMac ?? "").trim();
+  if (!TP_V14_RAW32_B64U_RE.test(s)) return false;
+  try {
+    const bytes = tpV1B64uToBytes(s);
+    return bytes.byteLength === 32 && tpV1BytesToB64u(bytes) === s;
+  } catch {
+    return false;
+  }
+}
+
 async function tpV14VerifyEd25519StrictB64u(pubKeyB64u, messageBytesOrStr, sigB64u) {
   if (!tpV14IsValidRawEd25519PubKeyB64u(pubKeyB64u)) return false;
   const sigStr = String(sigB64u ?? "").trim();
@@ -250,6 +261,7 @@ async function tpV14EnsureAdditiveSchema(rawDb) {
     const inspectTables = [
       "active_delivery_chunks",
       "allowed_users",
+      "user_devices",
       "pairing_sessions",
       "system_meta",
       "storage_channels",
@@ -402,6 +414,11 @@ async function tpV14EnsureAdditiveSchema(rawDb) {
         "pairing_sessions",
         "phone_commit_sig_b64u",
         "ALTER TABLE pairing_sessions ADD COLUMN phone_commit_sig_b64u TEXT NOT NULL DEFAULT ''",
+      ],
+      [
+        "user_devices",
+        "reg_mac_b64u",
+        "ALTER TABLE user_devices ADD COLUMN reg_mac_b64u TEXT NOT NULL DEFAULT ''",
       ],
       [
         "pairing_sessions",

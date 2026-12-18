@@ -168,6 +168,346 @@ def save_admin_contact_0600(vault_dir: str, tg_id: str, label: str = "") -> Opti
         return None
 
 
+def extract_json_object_from_output(out: str) -> dict:
+    """Safely extracts the last valid JSON object printed by a CLI tool (ignoring npx/npm preamble lines)."""
+    text = (out or "").strip()
+    if not text:
+        raise ValueError("Empty CLI output")
+    try:
+        obj = json.loads(text)
+        if isinstance(obj, dict):
+            return obj
+    except Exception:
+        pass
+    dec = json.JSONDecoder()
+    last_obj: Optional[dict] = None
+    idx = 0
+    n = len(text)
+    while idx < n:
+        pos = text.find("{", idx)
+        if pos < 0:
+            break
+        try:
+            cand, end_pos = dec.raw_decode(text, pos)
+            if isinstance(cand, dict):
+                last_obj = cand
+            idx = max(pos + 1, end_pos)
+        except Exception:
+            idx = pos + 1
+    if last_obj is not None:
+        return last_obj
+    raise ValueError("No valid JSON object found in CLI output")
+
+
+# --- Minimal Pure-Python QR Code Encoder (ISO/IEC 18004 Byte Mode, ECC-L, V1..V14) ---
+# Zero external dependencies so QR rendering works inside the GNOME Flatpak sandbox.
+_QR_EC_L_PARAMS: Dict[int, Tuple[int, int, int, int, int, int]] = {
+    # version: (total_data_cw, ec_cw_per_block, g1_blocks, g1_data_cw, g2_blocks, g2_data_cw)
+    1: (19, 7, 1, 19, 0, 0),
+    2: (34, 10, 1, 34, 0, 0),
+    3: (55, 15, 1, 55, 0, 0),
+    4: (80, 20, 1, 80, 0, 0),
+    5: (108, 26, 1, 108, 0, 0),
+    6: (136, 18, 2, 68, 0, 0),
+    7: (156, 20, 2, 78, 0, 0),
+    8: (194, 24, 2, 97, 0, 0),
+    9: (232, 30, 2, 116, 0, 0),
+    10: (274, 18, 2, 68, 2, 69),
+    11: (324, 20, 4, 81, 0, 0),
+    12: (370, 24, 2, 92, 2, 93),
+    13: (428, 26, 4, 107, 0, 0),
+    14: (461, 30, 3, 115, 1, 116),
+}
+
+_QR_ALIGN_CENTERS: Dict[int, List[int]] = {
+    1: [],
+    2: [6, 18],
+    3: [6, 22],
+    4: [6, 26],
+    5: [6, 30],
+    6: [6, 34],
+    7: [6, 22, 38],
+    8: [6, 24, 42],
+    9: [6, 26, 46],
+    10: [6, 28, 50],
+    11: [6, 30, 54],
+    12: [6, 32, 58],
+    13: [6, 34, 62],
+    14: [6, 26, 46, 66],
+}
+
+
+def _qr_gf_mul(x: int, y: int) -> int:
+    z = 0
+    for i in range(7, -1, -1):
+        z = (z << 1) ^ ((z >> 7) * 0x11D)
+        if (y >> i) & 1:
+            z ^= x
+    return z
+
+
+def _qr_rs_gen_poly(degree: int) -> List[int]:
+    poly = [1]
+    root = 1
+    for _ in range(degree):
+        nxt = [0] * (len(poly) + 1)
+        for j, coef in enumerate(poly):
+            nxt[j] ^= coef
+            nxt[j + 1] ^= _qr_gf_mul(coef, root)
+        poly = nxt
+        root = _qr_gf_mul(root, 2)
+    return poly[1:]  # Drop leading x^degree term (=1)
+
+
+def _qr_rs_remainder(data: List[int], gen: List[int]) -> List[int]:
+    rem = [0] * len(gen)
+    for b in data:
+        factor = b ^ rem[0]
+        rem = rem[1:] + [0]
+        for i, g in enumerate(gen):
+            rem[i] ^= _qr_gf_mul(g, factor)
+    return rem
+
+
+def encode_qr_matrix(text: str) -> List[List[bool]]:
+    """Encodes UTF-8 text into a boolean QR matrix (ECC-L, Byte mode, V1..V14)."""
+    payload = text.encode("utf-8")
+    n_bytes = len(payload)
+    version = 0
+    for v in range(1, 15):
+        cap_cw = _QR_EC_L_PARAMS[v][0]
+        count_bits = 8 if v <= 9 else 16
+        needed_bits = 4 + count_bits + n_bytes * 8
+        if needed_bits <= cap_cw * 8:
+            version = v
+            break
+    if version == 0:
+        raise ValueError(f"QR payload too large ({n_bytes} bytes)")
+
+    total_data_cw, ec_cw, g1_cnt, g1_cw, g2_cnt, g2_cw = _QR_EC_L_PARAMS[version]
+    count_bits = 8 if version <= 9 else 16
+    bits: List[int] = []
+
+    def _push_bits(val: int, length: int) -> None:
+        for shift in range(length - 1, -1, -1):
+            bits.append((val >> shift) & 1)
+
+    _push_bits(0b0100, 4)  # Byte mode
+    _push_bits(n_bytes, count_bits)
+    for b in payload:
+        _push_bits(b, 8)
+    cap_bits = total_data_cw * 8
+    _push_bits(0, min(4, cap_bits - len(bits)))
+    while len(bits) % 8 != 0:
+        bits.append(0)
+    data_cw: List[int] = []
+    for i in range(0, len(bits), 8):
+        v_byte = 0
+        for b in bits[i : i + 8]:
+            v_byte = (v_byte << 1) | b
+        data_cw.append(v_byte)
+    pad_bytes = (0xEC, 0x11)
+    pad_i = 0
+    while len(data_cw) < total_data_cw:
+        data_cw.append(pad_bytes[pad_i & 1])
+        pad_i += 1
+
+    gen = _qr_rs_gen_poly(ec_cw)
+    blocks_data: List[List[int]] = []
+    blocks_ec: List[List[int]] = []
+    off = 0
+    for cnt, b_len in ((g1_cnt, g1_cw), (g2_cnt, g2_cw)):
+        for _ in range(cnt):
+            blk = data_cw[off : off + b_len]
+            off += b_len
+            blocks_data.append(blk)
+            blocks_ec.append(_qr_rs_remainder(blk, gen))
+
+    interleaved: List[int] = []
+    max_d = max(len(b) for b in blocks_data)
+    for i in range(max_d):
+        for blk in blocks_data:
+            if i < len(blk):
+                interleaved.append(blk[i])
+    for i in range(ec_cw):
+        for ec in blocks_ec:
+            interleaved.append(ec[i])
+
+    size = version * 4 + 17
+    mat = [[False] * size for _ in range(size)]
+    func = [[False] * size for _ in range(size)]
+
+    def _set_func(r: int, c: int, val: bool) -> None:
+        mat[r][c] = val
+        func[r][c] = True
+
+    def _draw_finder(tr: int, tc: int) -> None:
+        for dr in range(-1, 8):
+            for dc in range(-1, 8):
+                r, c = tr + dr, tc + dc
+                if 0 <= r < size and 0 <= c < size:
+                    in_outer = 0 <= dr <= 6 and 0 <= dc <= 6
+                    on_border = dr in (0, 6) or dc in (0, 6)
+                    in_center = 2 <= dr <= 4 and 2 <= dc <= 4
+                    _set_func(r, c, in_outer and (on_border or in_center))
+
+    _draw_finder(0, 0)
+    _draw_finder(0, size - 7)
+    _draw_finder(size - 7, 0)
+
+    for i in range(8, size - 8):
+        _set_func(6, i, (i % 2) == 0)
+        _set_func(i, 6, (i % 2) == 0)
+
+    centers = _QR_ALIGN_CENTERS[version]
+    for r0 in centers:
+        for c0 in centers:
+            if (
+                (r0 == centers[0] and c0 == centers[0])
+                or (r0 == centers[0] and c0 == centers[-1])
+                or (r0 == centers[-1] and c0 == centers[0])
+            ):
+                continue
+            for dr in range(-2, 3):
+                for dc in range(-2, 3):
+                    _set_func(r0 + dr, c0 + dc, max(abs(dr), abs(dc)) != 1)
+
+    # Reserve format info & dark module
+    for i in range(9):
+        if i != 6:
+            func[8][i] = True
+            func[i][8] = True
+    for i in range(8):
+        func[8][size - 1 - i] = True
+        func[size - 1 - i][8] = True
+    _set_func(size - 8, 8, True)
+
+    # Version info for v >= 7 (18-bit Golay)
+    if version >= 7:
+        v_rem = version
+        for _ in range(12):
+            v_rem = (v_rem << 1) ^ ((v_rem >> 11) * 0x1F25)
+        v_bits = (version << 12) | v_rem
+        for i in range(18):
+            bit = bool((v_bits >> i) & 1)
+            a = size - 11 + (i % 3)
+            b = i // 3
+            _set_func(a, b, bit)
+            _set_func(b, a, bit)
+
+    # Place data bits (zigzag upwards/downwards)
+    stream_bits: List[bool] = []
+    for cw in interleaved:
+        for shift in range(7, -1, -1):
+            stream_bits.append(bool((cw >> shift) & 1))
+    bit_idx = 0
+    col = size - 1
+    upward = True
+    while col > 0:
+        if col == 6:
+            col -= 1
+        rows_iter = range(size - 1, -1, -1) if upward else range(size)
+        for r in rows_iter:
+            for dc in (0, -1):
+                c = col + dc
+                if not func[r][c]:
+                    val = stream_bits[bit_idx] if bit_idx < len(stream_bits) else False
+                    mat[r][c] = val
+                    bit_idx += 1
+        col -= 2
+        upward = not upward
+
+    def _mask_cond(mid: int, r: int, c: int) -> bool:
+        if mid == 0:
+            return (r + c) % 2 == 0
+        if mid == 1:
+            return r % 2 == 0
+        if mid == 2:
+            return c % 3 == 0
+        if mid == 3:
+            return (r + c) % 3 == 0
+        if mid == 4:
+            return ((r // 2) + (c // 3)) % 2 == 0
+        if mid == 5:
+            return ((r * c) % 2) + ((r * c) % 3) == 0
+        if mid == 6:
+            return (((r * c) % 2) + ((r * c) % 3)) % 2 == 0
+        return (((r + c) % 2) + ((r * c) % 3)) % 2 == 0
+
+    def _apply_format_bits(grid: List[List[bool]], mid: int) -> None:
+        # Format info for ECC-L (01) + 3-bit mask_id
+        fmt_data = (0b01 << 3) | mid
+        f_rem = fmt_data
+        for _ in range(10):
+            f_rem = (f_rem << 1) ^ ((f_rem >> 9) * 0x537)
+        fmt_bits = ((fmt_data << 10) | f_rem) ^ 0x5412
+        for i in range(6):
+            grid[8][i] = bool((fmt_bits >> (14 - i)) & 1)
+        grid[8][7] = bool((fmt_bits >> 8) & 1)
+        grid[8][8] = bool((fmt_bits >> 7) & 1)
+        grid[7][8] = bool((fmt_bits >> 6) & 1)
+        for i in range(6):
+            grid[5 - i][8] = bool((fmt_bits >> (5 - i)) & 1)
+        for i in range(8):
+            grid[8][size - 1 - i] = bool((fmt_bits >> i) & 1)
+        for i in range(7):
+            grid[size - 1 - i][8] = bool((fmt_bits >> (14 - i)) & 1)
+
+    def _penalty(grid: List[List[bool]]) -> int:
+        score = 0
+        dark = 0
+        for r in range(size):
+            run_c = 1
+            for c in range(size):
+                if grid[r][c]:
+                    dark += 1
+                if c > 0:
+                    if grid[r][c] == grid[r][c - 1]:
+                        run_c += 1
+                    else:
+                        if run_c >= 5:
+                            score += 3 + (run_c - 5)
+                        run_c = 1
+            if run_c >= 5:
+                score += 3 + (run_c - 5)
+        for c in range(size):
+            run_r = 1
+            for r in range(1, size):
+                if grid[r][c] == grid[r - 1][c]:
+                    run_r += 1
+                else:
+                    if run_r >= 5:
+                        score += 3 + (run_r - 5)
+                    run_r = 1
+            if run_r >= 5:
+                score += 3 + (run_r - 5)
+        for r in range(size - 1):
+            for c in range(size - 1):
+                v0 = grid[r][c]
+                if v0 == grid[r][c + 1] == grid[r + 1][c] == grid[r + 1][c + 1]:
+                    score += 3
+        pct = (dark * 100) // (size * size)
+        score += (abs(pct - 50) // 5) * 10
+        return score
+
+    best_mat: Optional[List[List[bool]]] = None
+    best_score = 10**9
+    for mid in range(8):
+        cand = [
+            [
+                (not mat[r][c]) if (not func[r][c] and _mask_cond(mid, r, c)) else mat[r][c]
+                for c in range(size)
+            ]
+            for r in range(size)
+        ]
+        _apply_format_bits(cand, mid)
+        sc = _penalty(cand)
+        if sc < best_score:
+            best_score = sc
+            best_mat = cand
+    return best_mat if best_mat is not None else mat
+
+
 def detect_default_repo_dir() -> str:
     candidates = [
         HOME / "Dokumente" / "Teleport vault" / "TelePort-main",
@@ -1536,8 +1876,50 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
         r_inv_act.add_suffix(inv_box)
         grp_invites.add(r_inv_act)
 
-        self.inv_last_mini_row = Adw.ActionRow(title="Letzter Mini-App-Link (?startapp=)", subtitle="Noch kein Link erstellt")
-        self.inv_last_bot_row = Adw.ActionRow(title="Letzter Bot-Chat-Link (?start=)", subtitle="Noch kein Link erstellt")
+        self.inv_last_pwa_row = Adw.ActionRow(
+            title="1-Klick-PWA-Link (für Browser — 0 Tippen, #fragment bleibt lokal)",
+            subtitle="Noch kein Link erstellt",
+        )
+        self._last_inv_pwa_link = ""
+        b_cp_pwa = Gtk.Button(icon_name="edit-copy-symbolic", valign=Gtk.Align.CENTER)
+        b_cp_pwa.add_css_class("flat")
+        b_cp_pwa.set_tooltip_text("1-Klick-PWA-Link kopieren")
+        b_cp_pwa.connect("clicked", lambda _b: self._copy_text_to_clipboard(self._last_inv_pwa_link, "PWA-Einladungslink kopiert!") if self._last_inv_pwa_link else self.show_toast("Bitte zuerst eine Einladung erstellen."))
+        self.inv_last_pwa_row.add_suffix(b_cp_pwa)
+
+        self.inv_last_tpkey_row = Adw.ActionRow(
+            title="Persönlicher Sicherheits-Code (TPKEY1 — für TMA / Android / QR)",
+            subtitle="Noch kein Code erstellt (berührt niemals Cloudflare oder Telegram)",
+        )
+        self._last_inv_tpkey = ""
+        tpk_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4, valign=Gtk.Align.CENTER)
+        b_show_inv_qr = Gtk.Button(label="QR-Code")
+        b_show_inv_qr.add_css_class("suggested-action")
+        b_show_inv_qr.connect("clicked", self._on_show_last_invite_qr_dialog)
+        b_cp_tpk = Gtk.Button(icon_name="edit-copy-symbolic")
+        b_cp_tpk.add_css_class("flat")
+        b_cp_tpk.set_tooltip_text("TPKEY1-Sicherheits-Code kopieren")
+        b_cp_tpk.connect("clicked", lambda _b: self._copy_text_to_clipboard(self._last_inv_tpkey, "Sicherheits-Code (TPKEY1) kopiert!") if self._last_inv_tpkey else self.show_toast("Bitte zuerst eine Einladung erstellen."))
+        tpk_box.append(b_show_inv_qr)
+        tpk_box.append(b_cp_tpk)
+        self.inv_last_tpkey_row.add_suffix(tpk_box)
+
+        self.inv_last_mini_row = Adw.ActionRow(title="Telegram Mini-App-Link (?startapp=)", subtitle="Noch kein Link erstellt")
+        self._last_inv_mini_link = ""
+        b_cp_mini = Gtk.Button(icon_name="edit-copy-symbolic", valign=Gtk.Align.CENTER)
+        b_cp_mini.add_css_class("flat")
+        b_cp_mini.connect("clicked", lambda _b: self._copy_text_to_clipboard(self._last_inv_mini_link, "Telegram Mini-App-Link kopiert!") if self._last_inv_mini_link else None)
+        self.inv_last_mini_row.add_suffix(b_cp_mini)
+
+        self.inv_last_bot_row = Adw.ActionRow(title="Telegram Bot-Chat-Link (?start=)", subtitle="Noch kein Link erstellt")
+        self._last_inv_bot_link = ""
+        b_cp_bot = Gtk.Button(icon_name="edit-copy-symbolic", valign=Gtk.Align.CENTER)
+        b_cp_bot.add_css_class("flat")
+        b_cp_bot.connect("clicked", lambda _b: self._copy_text_to_clipboard(self._last_inv_bot_link, "Bot-Chat-Link kopiert!") if self._last_inv_bot_link else None)
+        self.inv_last_bot_row.add_suffix(b_cp_bot)
+
+        grp_invites.add(self.inv_last_pwa_row)
+        grp_invites.add(self.inv_last_tpkey_row)
         grp_invites.add(self.inv_last_mini_row)
         grp_invites.add(self.inv_last_bot_row)
 
@@ -1551,32 +1933,39 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
 
         grp_dev = Adw.PreferencesGroup(
             title="Geräte, Schlüssel-Verteilung &amp; Key-Rotation",
-            description="Zeigt verbundene Geräte an, verteilt deinen lokalen Film-Schlüssel an alle aktiven Geräte oder rotiert auf eine neue Schlüssel-Version.",
+            description="Liest ALLE Nutzer (aktiv, gesperrt, Quarantäne) und deren Geräte aus, prüft Signaturen &amp; PSKs und verteilt den Film-Schlüssel pro Nutzer.",
         )
         self.adm_devices_row = Adw.ActionRow(
-            title="1. Verbundene Nutzer &amp; Geräte anzeigen",
-            subtitle="Zeigt alle aktiven Nutzer, ihre Geräte und den Schlüssel-Status direkt unten als Liste an",
+            title="1. Alle Nutzer &amp; Geräte auslesen",
+            subtitle="Lädt alle Nutzer-Status, prüft TP_ENC_BIND &amp; ordnet eingelöste Einladungen (reg_mac) automatisch zu",
         )
-        b_list = Gtk.Button(label="Liste laden", valign=Gtk.Align.CENTER)
+        dev_top_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6, valign=Gtk.Align.CENTER)
+        b_self_qr = Gtk.Button(label="Mein Admin-QR")
+        b_self_qr.set_tooltip_text("Zeigt deinen eigenen Admin-Sicherheits-Code (TPKEY1) & QR-Code zum Koppeln deines eigenen Handys")
+        b_self_qr.connect("clicked", self._on_admin_show_self_psk)
+        b_list = Gtk.Button(label="Liste laden")
+        b_list.add_css_class("suggested-action")
         b_list.connect("clicked", self._on_admin_list_devices)
-        self.adm_devices_row.add_suffix(b_list)
+        dev_top_box.append(b_self_qr)
+        dev_top_box.append(b_list)
+        self.adm_devices_row.add_suffix(dev_top_box)
         grp_dev.add(self.adm_devices_row)
 
         self._adm_user_rows: List[Gtk.Widget] = []
         self.adm_users_list_exp = Adw.ExpanderRow(
-            title="Geladene Nutzer &amp; Geräte",
+            title="Geladene Nutzer &amp; Geräte (alle Status)",
             subtitle="Noch nicht geladen — klicke oben auf „Liste laden“",
         )
         grp_dev.add(self.adm_users_list_exp)
 
-        r_grant = Adw.ActionRow(title="2. Film-Schlüssel an alle Geräte senden", subtitle="Verteilt deinen lokalen Live-App-Key verschlüsselt an alle aktiven Geräte")
+        r_grant = Adw.ActionRow(title="2. Film-Schlüssel an alle verifizierten Geräte senden", subtitle="Verteilt deinen lokalen Live-App-Key mit individuellem user_psk → device_psk (0x02) an alle aktiven Geräte")
         b_grant = Gtk.Button(label="Schlüssel verteilen", valign=Gtk.Align.CENTER)
         b_grant.add_css_class("suggested-action")
         b_grant.connect("clicked", self._on_admin_grant_all)
         r_grant.add_suffix(b_grant)
         grp_dev.add(r_grant)
 
-        r_rot = Adw.ActionRow(title="3. Neuen Schlüssel rotieren (2-Phasen)", subtitle="Erstellt eine neue Schlüssel-Version und aktiviert sie atomar für alle Geräte")
+        r_rot = Adw.ActionRow(title="3. Neuen Schlüssel rotieren (2-Phasen)", subtitle="Prüft alle aktiven Geräte auf gültige Signaturen/PSKs, erstellt neue Key-Version und schaltet atomar um")
         b_rot = Gtk.Button(label="Key rotieren", valign=Gtk.Align.CENTER)
         b_rot.add_css_class("destructive-action")
         b_rot.connect("clicked", self._on_admin_rotate_key)
@@ -2876,6 +3265,226 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
 
         self._run_background("Datenbank-Überblick laden", task)
 
+    def _present_tpkey_qr_dialog(
+        self,
+        heading: str,
+        tpkey_code: str,
+        pwa_link: str = "",
+        mini_link: str = "",
+        bot_link: str = "",
+        rotate_callback: Optional[Callable[[], None]] = None,
+    ) -> None:
+        """Shows a native Libadwaita modal with a crisp locally-rendered QR code + 1-click copy buttons."""
+        dlg = Adw.Dialog(title=heading)
+        dlg.set_content_width(470)
+        dlg.set_content_height(600)
+
+        tv = Adw.ToolbarView()
+        hb = Adw.HeaderBar()
+        tv.add_top_bar(hb)
+
+        sc = Gtk.ScrolledWindow()
+        sc.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        box.set_margin_top(14)
+        box.set_margin_bottom(16)
+        box.set_margin_start(16)
+        box.set_margin_end(16)
+
+        info_lbl = Gtk.Label(
+            label="Dieser Sicherheits-Code enthält den persönlichen user_psk und bleibt strikt offline (niemals in Cloudflare D1 oder ?startapp=). Scanne den QR-Code auf dem Handy oder teile den 1-Klick-PWA-Link / Code über Signal oder WhatsApp.",
+            wrap=True,
+            xalign=0.0,
+        )
+        info_lbl.add_css_class("dim-label")
+        box.append(info_lbl)
+
+        # Render QR code locally via Cairo
+        qr_payload = tpkey_code
+        try:
+            qr_mat = encode_qr_matrix(qr_payload)
+            qr_area = Gtk.DrawingArea()
+            qr_area.set_content_width(260)
+            qr_area.set_content_height(260)
+            qr_area.set_halign(Gtk.Align.CENTER)
+
+            def _draw_qr(_area: Gtk.DrawingArea, cr, width: int, height: int) -> None:
+                n = len(qr_mat)
+                quiet = 4
+                side = min(width, height)
+                mod = side / float(n + quiet * 2)
+                ox = (width - side) / 2.0
+                oy = (height - side) / 2.0
+                cr.set_source_rgb(1.0, 1.0, 1.0)
+                cr.rectangle(ox, oy, side, side)
+                cr.fill()
+                cr.set_source_rgb(0.05, 0.05, 0.08)
+                for r_i, row_bits in enumerate(qr_mat):
+                    for c_i, dark in enumerate(row_bits):
+                        if dark:
+                            cr.rectangle(ox + (c_i + quiet) * mod, oy + (r_i + quiet) * mod, mod + 0.35, mod + 0.35)
+                cr.fill()
+
+            qr_area.set_draw_func(_draw_qr)
+            box.append(qr_area)
+        except Exception as exc:
+            err_lbl = Gtk.Label(label=f"QR-Rendering übersprungen: {exc}", wrap=True)
+            err_lbl.add_css_class("dim-label")
+            box.append(err_lbl)
+
+        grp = Adw.PreferencesGroup()
+        if pwa_link:
+            r_pwa = Adw.ActionRow(
+                title="1-Klick-PWA-Link (Browser — 0 Tippen)",
+                subtitle=GLib.markup_escape_text(f"{pwa_link[:54]}…"),
+            )
+            b_pwa = Gtk.Button(label="Kopieren", valign=Gtk.Align.CENTER)
+            b_pwa.add_css_class("suggested-action")
+            b_pwa.connect("clicked", lambda _b: self._copy_text_to_clipboard(pwa_link, "1-Klick-PWA-Link kopiert!"))
+            r_pwa.add_suffix(b_pwa)
+            grp.add(r_pwa)
+
+        r_code = Adw.ActionRow(
+            title="Sicherheits-Code (TPKEY1 — TMA &amp; Android)",
+            subtitle=GLib.markup_escape_text(f"{tpkey_code[:46]}…"),
+        )
+        b_code = Gtk.Button(label="Kopieren", valign=Gtk.Align.CENTER)
+        b_code.connect("clicked", lambda _b: self._copy_text_to_clipboard(tpkey_code, "Sicherheits-Code (TPKEY1) kopiert!"))
+        r_code.add_suffix(b_code)
+        grp.add(r_code)
+
+        if mini_link:
+            r_mini = Adw.ActionRow(
+                title="Telegram Mini-App-Link (?startapp=)",
+                subtitle=GLib.markup_escape_text(mini_link),
+            )
+            b_mini = Gtk.Button(label="Kopieren", valign=Gtk.Align.CENTER)
+            b_mini.connect("clicked", lambda _b: self._copy_text_to_clipboard(mini_link, "Telegram Mini-App-Link kopiert!"))
+            r_mini.add_suffix(b_mini)
+            grp.add(r_mini)
+
+        if bot_link:
+            r_bot = Adw.ActionRow(
+                title="Telegram Bot-Chat-Link (?start=)",
+                subtitle=GLib.markup_escape_text(bot_link),
+            )
+            b_bot = Gtk.Button(label="Kopieren", valign=Gtk.Align.CENTER)
+            b_bot.connect("clicked", lambda _b: self._copy_text_to_clipboard(bot_link, "Bot-Chat-Link kopiert!"))
+            r_bot.add_suffix(b_bot)
+            grp.add(r_bot)
+
+        box.append(grp)
+
+        if rotate_callback is not None:
+            b_rot_psk = Gtk.Button(label="Neuen user_psk erzeugen (für Neukopplung)")
+            b_rot_psk.add_css_class("destructive-action")
+
+            def _do_rot(_b: Gtk.Button) -> None:
+                dlg.close()
+                rotate_callback()
+
+            b_rot_psk.connect("clicked", _do_rot)
+            box.append(b_rot_psk)
+
+        sc.set_child(box)
+        tv.set_content(sc)
+        dlg.set_child(tv)
+        dlg.present(self)
+
+    def _on_show_last_invite_qr_dialog(self, _btn: Gtk.Button) -> None:
+        if not self._last_inv_tpkey:
+            self.show_toast("Bitte zuerst oben eine Einladung erstellen.")
+            return
+        self._present_tpkey_qr_dialog(
+            "Einladung teilen (QR & Sicherheits-Code)",
+            self._last_inv_tpkey,
+            pwa_link=self._last_inv_pwa_link,
+            mini_link=self._last_inv_mini_link,
+            bot_link=self._last_inv_bot_link,
+        )
+
+    def _on_admin_show_self_psk(self, _btn: Gtk.Button) -> None:
+        repo_dir = self.repo_dir_row.get_text().strip()
+        vault_dir = self.vault_dir_row.get_text().strip()
+        worker_url = self.worker_url_row.get_text().strip()
+        raw_admins = [x.strip() for x in self.admin_ids_row.get_text().strip().split(",") if x.strip()]
+        first_admin = raw_admins[0] if raw_admins else ""
+
+        def task() -> Tuple[bool, str]:
+            argv = [
+                "npx", "tsx", "scripts/admin-ops.ts", "get-user-psk-code",
+                "--vault-dir", vault_dir, "--admin-self", "--label", "Du (Admin)",
+            ]
+            if worker_url:
+                argv.extend(["--worker-url", worker_url])
+            if first_admin:
+                argv.extend(["--tg-id", first_admin])
+            rc, out = self._exec_sync_host(argv, repo_dir)
+            if rc != 0:
+                return False, "Admin-Code konnte nicht erzeugt werden."
+            data = extract_json_object_from_output(out)
+            code = str(data.get("tpkey_code") or "")
+            pwa = str(data.get("pwa_invite_link") or "")
+            GLib.idle_add(
+                self._present_tpkey_qr_dialog,
+                "Dein Admin-Sicherheits-Code (TPKEY1)",
+                code,
+                pwa,
+                "",
+                "",
+                None,
+            )
+            return True, "Admin-Sicherheits-Code geladen!"
+
+        self._run_background("Admin-Sicherheits-Code laden", task)
+
+    def _on_admin_show_user_psk(self, user_hash: str, label: str, rotate: bool = False) -> None:
+        repo_dir = self.repo_dir_row.get_text().strip()
+        vault_dir = self.vault_dir_row.get_text().strip()
+        worker_url = self.worker_url_row.get_text().strip()
+
+        def _exec_fetch() -> None:
+            def task() -> Tuple[bool, str]:
+                argv = [
+                    "npx", "tsx", "scripts/admin-ops.ts", "get-user-psk-code",
+                    "--vault-dir", vault_dir, "--user-hash", user_hash,
+                ]
+                if worker_url:
+                    argv.extend(["--worker-url", worker_url])
+                if label:
+                    argv.extend(["--label", label])
+                if rotate:
+                    argv.append("--rotate")
+                rc, out = self._exec_sync_host(argv, repo_dir)
+                if rc != 0:
+                    return False, "Nutzer-Sicherheits-Code konnte nicht geladen werden."
+                data = extract_json_object_from_output(out)
+                code = str(data.get("tpkey_code") or "")
+                pwa = str(data.get("pwa_invite_link") or "")
+                title = f"Sicherheits-Code für {label or user_hash[:12]}"
+                GLib.idle_add(
+                    self._present_tpkey_qr_dialog,
+                    title,
+                    code,
+                    pwa,
+                    "",
+                    "",
+                    lambda uh=user_hash, lb=label: self._on_admin_show_user_psk(uh, lb, rotate=True),
+                )
+                return True, "Sicherheits-Code bereit!"
+
+            self._run_background("Nutzer-Sicherheits-Code laden", task)
+
+        if rotate:
+            self._confirm_action(
+                "Neuen user_psk für diesen Nutzer erzeugen?",
+                "Der Nutzer muss sein Erstgerät danach mit dem neuen Sicherheits-Code neu koppeln (bisherige Alt-Geräte erst widerrufen).",
+                "Ja, neuen PSK erzeugen",
+                _exec_fetch,
+            )
+        else:
+            _exec_fetch()
+
     def _render_loaded_users_ui(self, parsed: dict) -> bool:
         for old in self._adm_user_rows:
             self.adm_users_list_exp.remove(old)
@@ -2884,19 +3493,30 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
         users = parsed.get("users") or []
         devs = parsed.get("devices") or []
         kv = parsed.get("current_key_version", 1)
+        newly_bound = parsed.get("newly_bound_users") or []
         with_key = sum(1 for d in devs if d.get("has_current_key_envelope"))
+        ready_cnt = sum(1 for d in devs if d.get("ready_for_key_grant"))
+        active_users = sum(1 for u in users if u.get("status") == "active")
+        blocked_users = len(users) - active_users
 
+        bound_hint = f" · 🎉 {len(newly_bound)} Einladung(en) neu zugeordnet!" if newly_bound else ""
         self.adm_devices_row.set_subtitle(
-            GLib.markup_escape_text(f"✅ {len(users)} aktive Nutzer, {len(devs)} Geräte ({with_key}/{len(devs)} mit Key v{kv})")
+            GLib.markup_escape_text(
+                f"✅ {active_users} aktiv, {blocked_users} gesperrt/Quarantäne · {len(devs)} aktive Geräte ({ready_cnt} PSK-bereit, {with_key} mit Key v{kv}){bound_hint}"
+            )
         )
         self.adm_users_list_exp.set_subtitle(
-            GLib.markup_escape_text(f"{len(users)} Nutzer · {len(devs)} Geräte · Schlüssel-Version v{kv}")
+            GLib.markup_escape_text(f"{len(users)} Nutzer gesamt · {len(devs)} aktive Geräte · Schlüssel v{kv}")
         )
 
         role_badge = {"admin": "👑 Admin", "trusted": "⭐ Vertrauenswürdig", "member": "👤 Mitglied"}
-        plat_badge = {"web": "🌐 Web/PWA", "android_tv": "📺 Android TV", "android_mobile": "📱 Android Handy"}
+        plat_badge = {"web": "🌐 Web/PWA", "android_tv": "📺 Fire TV / ATV", "android_mobile": "📱 Android Handy"}
+        status_badge = {
+            "active": "🟢 Aktiv",
+            "revoked": "🚫 Gesperrt",
+            "shadow_quarantine": "🕶️ Quarantäne",
+        }
 
-        # Build local Zero-Knowledge lookup map (admin-contacts.json + ADMIN_IDS from Step 2)
         vault_dir = self.vault_dir_row.get_text().strip()
         contacts = load_admin_contacts_0600(vault_dir)
         raw_admin_ids = self.admin_ids_row.get_text().strip()
@@ -2907,59 +3527,141 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
                     contacts[auh] = {"tg_id": aid, "label": "Du (Admin)"}
 
         if not users:
-            empty_row = Adw.ActionRow(title="Keine Nutzer gefunden", subtitle="Lege oben über eine Telegram-ID den ersten Nutzer an.")
+            empty_row = Adw.ActionRow(
+                title="Keine Nutzer gefunden",
+                subtitle="Erstelle oben eine 1-Klick-Einladung oder trage eine Telegram-ID ein.",
+            )
             self.adm_users_list_exp.add_row(empty_row)
             self._adm_user_rows.append(empty_row)
         else:
             for u in users:
                 uh = str(u.get("user_hash") or "")
-                role_lbl = role_badge.get(str(u.get("role") or "member"), str(u.get("role") or "member"))
-                st_lbl = "✅ Aktiv" if u.get("status") == "active" else f"🚫 {u.get('status')}"
-                contact = contacts.get(uh)
-                if contact and contact.get("tg_id"):
-                    c_lbl = contact.get("label") or ""
-                    who_txt = f"{c_lbl} (TG-ID: {contact['tg_id']})" if c_lbl else f"TG-ID: {contact['tg_id']}"
+                u_role = str(u.get("role") or "member")
+                u_status = str(u.get("status") or "active")
+                role_lbl = role_badge.get(u_role, u_role)
+                st_lbl = status_badge.get(u_status, f"🚫 {u_status}")
+                contact = contacts.get(uh) or {}
+                local_lbl = str(u.get("local_label") or contact.get("label") or "").strip()
+                tg_id_str = str(contact.get("tg_id") or "").strip()
+                if local_lbl and tg_id_str:
+                    who_txt = f"{local_lbl} (TG-ID: {tg_id_str})"
+                elif local_lbl:
+                    who_txt = f"{local_lbl} ({uh[:10]}…)"
+                elif tg_id_str:
+                    who_txt = f"TG-ID: {tg_id_str}"
                 else:
-                    who_txt = f"Hash: {uh[:12]}… (nur anonym auf Server — lege ID lokal ab für Klartext)"
+                    who_txt = f"Hash: {uh[:14]}…"
+
+                has_psk = bool(u.get("has_user_psk"))
+                psk_ver = bool(u.get("psk_verified"))
+                if psk_ver:
+                    psk_txt = "🔐 PSK per MAC verifiziert"
+                elif has_psk:
+                    psk_txt = "🔐 PSK lokal hinterlegt"
+                else:
+                    psk_txt = "⚠️ Kein user_psk im Tresor — erst Code/QR senden"
+
                 u_devs = u.get("devices") or []
-                if u_devs:
-                    dev_parts = []
-                    for d in u_devs:
-                        p_lbl = plat_badge.get(str(d.get("platform") or ""), str(d.get("platform") or "Gerät"))
-                        d_name = str(d.get("device_name") or d.get("device_id") or "")
-                        k_ok = f"🔑 Key v{kv}" if d.get("has_current_key_envelope") else "⚠️ Schlüssel fehlt!"
-                        seen_ms = int(d.get("last_seen_at") or 0)
-                        seen_str = time.strftime("%d.%m. %H:%M", time.localtime(seen_ms / 1000)) if seen_ms > 0 else "—"
-                        dev_parts.append(f"{p_lbl} ({d_name}) · {k_ok} · aktiv: {seen_str}")
-                    sub = " | ".join(dev_parts)
-                else:
-                    sub = "Noch kein Gerät gekoppelt"
-                row = Adw.ActionRow(
-                    title=GLib.markup_escape_text(f"{role_lbl} · {who_txt} · {st_lbl}"),
-                    subtitle=GLib.markup_escape_text(sub),
+                active_u_devs = [d for d in u_devs if not d.get("is_revoked")]
+                rev_u_devs = [d for d in u_devs if d.get("is_revoked")]
+                u_sub = f"{st_lbl} · {psk_txt} · {len(active_u_devs)} aktiv / {len(rev_u_devs)} widerrufen"
+
+                u_row = Adw.ActionRow(
+                    title=GLib.markup_escape_text(f"{role_lbl} · {who_txt}"),
+                    subtitle=GLib.markup_escape_text(u_sub),
                 )
                 btn_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4, valign=Gtk.Align.CENTER)
-                if contact and contact.get("tg_id"):
-                    btn_sel = Gtk.Button(label="Wählen")
-                    btn_sel.add_css_class("flat")
-                    btn_sel.set_tooltip_text("Telegram-ID &amp; Spitznamen oben ins Formular übernehmen")
-                    btn_sel.connect(
+
+                if u_status == "active" and active_u_devs:
+                    b_grant_u = Gtk.Button(label="Schlüssel")
+                    b_grant_u.add_css_class("suggested-action")
+                    b_grant_u.set_tooltip_text("Film-Schlüssel gezielt an alle verifizierten Geräte dieses Nutzers senden")
+                    b_grant_u.connect("clicked", lambda _b, h=uh, w=who_txt: self._on_admin_grant_user(h, w))
+                    btn_box.append(b_grant_u)
+
+                b_qr_u = Gtk.Button(label="Code/QR")
+                b_qr_u.add_css_class("flat")
+                b_qr_u.set_tooltip_text("Persönlichen TPKEY1-Code & QR-Code für diesen Nutzer anzeigen oder erneuern")
+                b_qr_u.connect("clicked", lambda _b, h=uh, lb=local_lbl or who_txt: self._on_admin_show_user_psk(h, lb))
+                btn_box.append(b_qr_u)
+
+                if u_status == "active":
+                    b_ban = Gtk.Button(label="Sperren")
+                    b_ban.add_css_class("destructive-action")
+                    b_ban.set_tooltip_text("Nutzer sofort sperren, alle Geräte widerrufen & Schlüsselhüllen löschen")
+                    b_ban.connect("clicked", lambda _b, h=uh, r=u_role, w=who_txt: self._on_admin_toggle_user_status(h, r, "revoked", w))
+                    btn_box.append(b_ban)
+                else:
+                    b_unban = Gtk.Button(label="Entsperren")
+                    b_unban.add_css_class("suggested-action")
+                    b_unban.set_tooltip_text("Nutzer wieder aktivieren (Status = active)")
+                    b_unban.connect("clicked", lambda _b, h=uh, r=u_role, w=who_txt: self._on_admin_toggle_user_status(h, r, "active", w))
+                    btn_box.append(b_unban)
+
+                if tg_id_str:
+                    b_sel = Gtk.Button(icon_name="document-edit-symbolic")
+                    b_sel.add_css_class("flat")
+                    b_sel.set_tooltip_text("Telegram-ID & Spitznamen oben ins Formular übernehmen")
+                    b_sel.connect(
                         "clicked",
-                        lambda _b, tid=contact["tg_id"], lbl=contact.get("label", ""): (
+                        lambda _b, tid=tg_id_str, lbl=local_lbl: (
                             self.adm_tg_id_row.set_text(tid),
                             self.adm_tg_label_row.set_text(lbl),
                             self.show_toast(f"Nutzer {tid} ins Formular übernommen."),
                         ),
                     )
-                    btn_box.append(btn_sel)
-                btn_cp = Gtk.Button(icon_name="edit-copy-symbolic")
-                btn_cp.add_css_class("flat")
-                btn_cp.set_tooltip_text(f"Vollständigen user_hash kopieren ({uh})")
-                btn_cp.connect("clicked", lambda _b, h=uh: self._copy_text_to_clipboard(h, "user_hash kopiert."))
-                btn_box.append(btn_cp)
-                row.add_suffix(btn_box)
-                self.adm_users_list_exp.add_row(row)
-                self._adm_user_rows.append(row)
+                    btn_box.append(b_sel)
+
+                b_cp = Gtk.Button(icon_name="edit-copy-symbolic")
+                b_cp.add_css_class("flat")
+                b_cp.set_tooltip_text(f"Vollständigen user_hash kopieren ({uh})")
+                b_cp.connect("clicked", lambda _b, h=uh: self._copy_text_to_clipboard(h, "user_hash kopiert."))
+                btn_box.append(b_cp)
+
+                u_row.add_suffix(btn_box)
+                self.adm_users_list_exp.add_row(u_row)
+                self._adm_user_rows.append(u_row)
+
+                # Per-device sub-rows with verification status & individual revoke button
+                for d in u_devs:
+                    did = str(d.get("device_id") or "")
+                    p_lbl = plat_badge.get(str(d.get("platform") or ""), str(d.get("platform") or "Gerät"))
+                    d_name = str(d.get("device_name") or did)
+                    is_rev = bool(d.get("is_revoked"))
+                    seen_ms = int(d.get("last_seen_at") or 0)
+                    seen_str = time.strftime("%d.%m. %H:%M", time.localtime(seen_ms / 1000)) if seen_ms > 0 else "—"
+                    if is_rev:
+                        state_txt = "🚫 Widerrufen"
+                    else:
+                        k_txt = f"🔑 Key v{kv}" if d.get("has_current_key_envelope") else "⚠️ Schlüssel fehlt"
+                        issue = str(d.get("verification_issue") or "")
+                        if not issue:
+                            v_txt = "✓ Verifiziert" if d.get("reg_mac_verified") else "✓ Sig OK"
+                        elif issue == "MISSING_USER_PSK":
+                            v_txt = "⚠️ PSK fehlt — neu koppeln"
+                        elif issue == "REG_MAC_MISMATCH":
+                            v_txt = "⚠️ Falscher PSK — widerrufen & neu koppeln"
+                        elif issue == "INVALID_TP_ENC_BIND_SIG":
+                            v_txt = "🚨 Ungültige Gerätesignatur!"
+                        else:
+                            v_txt = f"⚠️ {issue}"
+                        state_txt = f"{k_txt} · {v_txt}"
+
+                    d_row = Adw.ActionRow(
+                        title=GLib.markup_escape_text(f"   ↳ {p_lbl}: {d_name}"),
+                        subtitle=GLib.markup_escape_text(f"ID: {did} · {state_txt} · aktiv: {seen_str}"),
+                    )
+                    if not is_rev:
+                        b_rev_dev = Gtk.Button(label="Widerrufen", valign=Gtk.Align.CENTER)
+                        b_rev_dev.add_css_class("flat")
+                        b_rev_dev.set_tooltip_text("Nur dieses einzelne Gerät dauerhaft widerrufen & seine Schlüsselhüllen löschen")
+                        b_rev_dev.connect(
+                            "clicked",
+                            lambda _b, h=uh, dev_id=did, dn=d_name: self._on_admin_revoke_single_device(h, dev_id, dn),
+                        )
+                        d_row.add_suffix(b_rev_dev)
+                    self.adm_users_list_exp.add_row(d_row)
+                    self._adm_user_rows.append(d_row)
 
         self.adm_users_list_exp.set_expanded(True)
         return False
@@ -2970,26 +3672,116 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
             d.get_clipboard().set(text)
             self.show_toast(toast_msg)
 
-    def _on_admin_list_devices(self, _btn: Gtk.Button) -> None:
+    def _reload_devices_sync_and_render(self, repo_dir: str, worker_url: str, vault_dir: str) -> Optional[dict]:
+        rc, out = self._exec_sync_host(
+            ["npx", "tsx", "scripts/admin-ops.ts", "list-devices", "--worker-url", worker_url, "--vault-dir", vault_dir],
+            repo_dir,
+        )
+        if rc != 0:
+            return None
+        parsed = extract_json_object_from_output(out)
+        GLib.idle_add(self._render_loaded_users_ui, parsed)
+        return parsed
+
+    def _on_admin_list_devices(self, _btn: Optional[Gtk.Button] = None) -> None:
+        repo_dir = self.repo_dir_row.get_text().strip()
+        vault_dir = self.vault_dir_row.get_text().strip()
+        worker_url = self.worker_url_row.get_text().strip()
+
+        def task() -> Tuple[bool, str]:
+            parsed = self._reload_devices_sync_and_render(repo_dir, worker_url, vault_dir)
+            if parsed is None:
+                return False, "Abfrage fehlgeschlagen."
+            newly = len(parsed.get("newly_bound_users") or [])
+            extra = f" ({newly} Einladung(en) automatisch verifiziert!)" if newly else ""
+            return True, f"{len(parsed.get('users') or [])} Nutzer & {len(parsed.get('devices') or [])} aktive Geräte geladen!{extra}"
+
+        self._run_background("Alle Nutzer & Geräte laden", task)
+
+    def _on_admin_toggle_user_status(self, user_hash: str, role: str, target_status: str, who_txt: str) -> None:
+        repo_dir = self.repo_dir_row.get_text().strip()
+        vault_dir = self.vault_dir_row.get_text().strip()
+        worker_url = self.worker_url_row.get_text().strip()
+
+        def _do() -> None:
+            def task() -> Tuple[bool, str]:
+                rc, _ = self._exec_sync_host(
+                    [
+                        "npx", "tsx", "scripts/admin-ops.ts", "upsert-user",
+                        "--worker-url", worker_url, "--vault-dir", vault_dir,
+                        "--user-hash", user_hash, "--role", role, "--status", target_status,
+                    ],
+                    repo_dir,
+                )
+                if rc != 0:
+                    return False, "Status-Änderung fehlgeschlagen."
+                self._reload_devices_sync_and_render(repo_dir, worker_url, vault_dir)
+                return True, f"{who_txt} ist jetzt {target_status}!"
+
+            self._run_background(f"Nutzerstatus auf {target_status} setzen", task)
+
+        if target_status == "revoked":
+            self._confirm_action(
+                f"{who_txt} wirklich sofort sperren?",
+                "Alle Geräte dieses Nutzers werden widerrufen und seine Schlüssel-Hüllen auf dem Server gelöscht.",
+                "Ja, sofort sperren",
+                _do,
+            )
+        else:
+            _do()
+
+    def _on_admin_revoke_single_device(self, user_hash: str, device_id: str, device_name: str) -> None:
+        repo_dir = self.repo_dir_row.get_text().strip()
+        vault_dir = self.vault_dir_row.get_text().strip()
+        worker_url = self.worker_url_row.get_text().strip()
+
+        def _do() -> None:
+            def task() -> Tuple[bool, str]:
+                rc, _ = self._exec_sync_host(
+                    [
+                        "npx", "tsx", "scripts/admin-ops.ts", "revoke-device",
+                        "--worker-url", worker_url, "--vault-dir", vault_dir,
+                        "--user-hash", user_hash, "--device-id", device_id,
+                    ],
+                    repo_dir,
+                )
+                if rc != 0:
+                    return False, "Geräte-Widerruf fehlgeschlagen."
+                self._reload_devices_sync_and_render(repo_dir, worker_url, vault_dir)
+                return True, f"Gerät „{device_name}“ dauerhaft widerrufen!"
+
+            self._run_background(f"Gerät {device_name} widerrufen", task)
+
+        self._confirm_action(
+            f"Gerät „{device_name}“ wirklich widerrufen?",
+            f"Das Gerät ({device_id}) wird sofort gesperrt und aus der Schlüsselverteilung entfernt. Der Nutzer selbst bleibt aktiv und kann ein neues Gerät koppeln.",
+            "Ja, Gerät widerrufen",
+            _do,
+        )
+
+    def _on_admin_grant_user(self, user_hash: str, who_txt: str) -> None:
+        self.log_toggle_btn.set_active(True)
         repo_dir = self.repo_dir_row.get_text().strip()
         vault_dir = self.vault_dir_row.get_text().strip()
         worker_url = self.worker_url_row.get_text().strip()
 
         def task() -> Tuple[bool, str]:
             rc, out = self._exec_sync_host(
-                ["npx", "tsx", "scripts/admin-ops.ts", "list-devices", "--worker-url", worker_url, "--vault-dir", vault_dir],
+                [
+                    "npx", "tsx", "scripts/admin-ops.ts", "grant-all-devices",
+                    "--worker-url", worker_url, "--vault-dir", vault_dir,
+                    "--user-hash", user_hash,
+                ],
                 repo_dir,
             )
+            self._reload_devices_sync_and_render(repo_dir, worker_url, vault_dir)
             if rc != 0:
-                return False, "Abfrage fehlgeschlagen."
-            try:
-                parsed = json.loads(out[out.find("{") :])
-                GLib.idle_add(self._render_loaded_users_ui, parsed)
-                return True, f"{len(parsed.get('users') or [])} Nutzer & {len(parsed.get('devices') or [])} Geräte geladen!"
-            except Exception:
-                return True, "Geräte-Liste geladen (siehe Details unten)."
+                return False, f"Schlüssel für {who_txt} konnte nicht verteilt werden (siehe Details)."
+            data = extract_json_object_from_output(out)
+            granted = int(data.get("granted_devices") or 0)
+            return True, f"Film-Schlüssel an {granted} Gerät(e) von {who_txt} verteilt!"
 
-        self._run_background("Nutzer & Geräte laden", task)
+        self._run_background(f"Schlüssel an {who_txt} senden", task)
 
     def _on_admin_upsert_user(self, _btn: Gtk.Button) -> None:
         tg_id = self.adm_tg_id_row.get_text().strip()
@@ -3005,16 +3797,40 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
         s_idx = self.adm_status_row.get_selected()
         role = self.adm_role_codes[r_idx] if 0 <= r_idx < len(self.adm_role_codes) else "member"
         status = self.adm_status_codes[s_idx] if 0 <= s_idx < len(self.adm_status_codes) else "active"
-        self._run_background(
-            f"Nutzer {tg_id} ({role}/{status}) speichern",
-            lambda: (
-                lambda r: (r[0] == 0, f"Nutzer {tg_id} als {role} ({status}) gespeichert!" if r[0] == 0 else "Speichern fehlgeschlagen.")
-            )(self._exec_sync_host([
+
+        def task() -> Tuple[bool, str]:
+            argv = [
                 "npx", "tsx", "scripts/admin-ops.ts", "upsert-user",
                 "--worker-url", worker_url, "--vault-dir", vault_dir,
                 "--tg-id", tg_id, "--role", role, "--status", status,
-            ], repo_dir)),
-        )
+            ]
+            if label:
+                argv.extend(["--label", label])
+            if status == "active":
+                argv.append("--ensure-psk")
+            rc, out = self._exec_sync_host(argv, repo_dir)
+            if rc != 0:
+                return False, "Speichern fehlgeschlagen."
+            self._reload_devices_sync_and_render(repo_dir, worker_url, vault_dir)
+            try:
+                data = extract_json_object_from_output(out)
+                code = str(data.get("tpkey_code") or "")
+                pwa = str(data.get("pwa_invite_link") or "")
+                if code:
+                    GLib.idle_add(
+                        self._present_tpkey_qr_dialog,
+                        f"Sicherheits-Code für {label or tg_id}",
+                        code,
+                        pwa,
+                        "",
+                        "",
+                        None,
+                    )
+            except Exception:
+                pass
+            return True, f"Nutzer {tg_id} als {role} ({status}) gespeichert!"
+
+        self._run_background(f"Nutzer {tg_id} ({role}/{status}) speichern", task)
 
     def _on_admin_revoke_user_quick(self, _btn: Gtk.Button) -> None:
         tg_id = self.adm_tg_id_row.get_text().strip()
@@ -3026,16 +3842,21 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
         worker_url = self.worker_url_row.get_text().strip()
 
         def _do_revoke() -> None:
-            self._run_background(
-                f"Nutzer {tg_id} sofort sperren",
-                lambda: (
-                    lambda r: (r[0] == 0, f"Nutzer {tg_id} gesperrt & alle Geräte widerrufen!" if r[0] == 0 else "Sperren fehlgeschlagen.")
-                )(self._exec_sync_host([
-                    "npx", "tsx", "scripts/admin-ops.ts", "upsert-user",
-                    "--worker-url", worker_url, "--vault-dir", vault_dir,
-                    "--tg-id", tg_id, "--role", "member", "--status", "revoked",
-                ], repo_dir)),
-            )
+            def task() -> Tuple[bool, str]:
+                rc, _ = self._exec_sync_host(
+                    [
+                        "npx", "tsx", "scripts/admin-ops.ts", "upsert-user",
+                        "--worker-url", worker_url, "--vault-dir", vault_dir,
+                        "--tg-id", tg_id, "--role", "member", "--status", "revoked",
+                    ],
+                    repo_dir,
+                )
+                if rc != 0:
+                    return False, "Sperren fehlgeschlagen."
+                self._reload_devices_sync_and_render(repo_dir, worker_url, vault_dir)
+                return True, f"Nutzer {tg_id} gesperrt & alle Geräte widerrufen!"
+
+            self._run_background(f"Nutzer {tg_id} sofort sperren", task)
 
         self._confirm_action(
             f"Nutzer {tg_id} wirklich sofort sperren?",
@@ -3049,12 +3870,34 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
         repo_dir = self.repo_dir_row.get_text().strip()
         vault_dir = self.vault_dir_row.get_text().strip()
         worker_url = self.worker_url_row.get_text().strip()
-        self._run_background(
-            "Film-Schlüssel an alle Geräte verteilen",
-            lambda: (
-                lambda r: (r[0] == 0, "Live-App-Key an alle aktiven Geräte verteilt!" if r[0] == 0 else "Verteilung fehlgeschlagen.")
-            )(self._exec_sync_host(["npx", "tsx", "scripts/admin-ops.ts", "grant-all-devices", "--worker-url", worker_url, "--vault-dir", vault_dir], repo_dir)),
-        )
+
+        def task() -> Tuple[bool, str]:
+            rc, out = self._exec_sync_host(
+                ["npx", "tsx", "scripts/admin-ops.ts", "grant-all-devices", "--worker-url", worker_url, "--vault-dir", vault_dir],
+                repo_dir,
+            )
+            self._reload_devices_sync_and_render(repo_dir, worker_url, vault_dir)
+            if rc != 0:
+                try:
+                    data = extract_json_object_from_output(out)
+                    return False, str(data.get("message") or "Verteilung fehlgeschlagen (PSK/Signatur fehlt).")
+                except Exception:
+                    return False, "Verteilung fehlgeschlagen (siehe Details)."
+            try:
+                data = extract_json_object_from_output(out)
+                granted = int(data.get("granted_devices") or 0)
+                skipped = (
+                    len(data.get("skipped_missing_psk") or [])
+                    + len(data.get("skipped_invalid_sig") or [])
+                    + len(data.get("skipped_mac_mismatch") or [])
+                )
+                if skipped > 0:
+                    return True, f"Key an {granted} Gerät(e) verteilt ({skipped} übersprungen — siehe Liste/Details)."
+                return True, f"Live-App-Key an {granted} verifizierte(s) Gerät(e) verteilt!"
+            except Exception:
+                return True, "Live-App-Key an alle verifizierten Geräte verteilt!"
+
+        self._run_background("Film-Schlüssel an alle verifizierten Geräte verteilen", task)
 
     def _on_admin_rotate_key(self, _btn: Gtk.Button) -> None:
         repo_dir = self.repo_dir_row.get_text().strip()
@@ -3063,16 +3906,22 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
 
         def _do_rotate() -> None:
             self.log_toggle_btn.set_active(True)
-            self._run_background(
-                "2-Phasen-Key-Rotation durchführen",
-                lambda: (
-                    lambda r: (r[0] == 0, "Neuer Schlüssel aktiv! Denk an ein neues Tresor-Backup in Schritt 1." if r[0] == 0 else "Rotation fehlgeschlagen.")
-                )(self._exec_sync_host(["npx", "tsx", "scripts/admin-ops.ts", "rotate-key-version", "--worker-url", worker_url, "--vault-dir", vault_dir], repo_dir)),
-            )
+
+            def task() -> Tuple[bool, str]:
+                rc, _ = self._exec_sync_host(
+                    ["npx", "tsx", "scripts/admin-ops.ts", "rotate-key-version", "--worker-url", worker_url, "--vault-dir", vault_dir],
+                    repo_dir,
+                )
+                self._reload_devices_sync_and_render(repo_dir, worker_url, vault_dir)
+                if rc != 0:
+                    return False, "Rotation abgebrochen — prüfe unbestätigte Alt-Geräte in den Details."
+                return True, "Neuer Schlüssel aktiv! Denk an ein neues Tresor-Backup in Schritt 1."
+
+            self._run_background("2-Phasen-Key-Rotation durchführen", task)
 
         self._confirm_action(
             "Neuen Film-Schlüssel rotieren?",
-            "Es wird eine neue Schlüssel-Version erzeugt und atomar an alle aktiven Geräte verteilt. Der alte Schlüssel bleibt als .bak gesichert. Erstelle danach unbedingt ein neues Backup in Schritt 1!",
+            "Es wird eine neue Schlüssel-Version erzeugt und atomar an alle verifizierten aktiven Geräte verteilt. Der alte Schlüssel bleibt als .bak gesichert. Erstelle danach unbedingt ein neues Backup in Schritt 1!",
             "Ja, Schlüssel rotieren",
             _do_rotate,
         )
@@ -3917,11 +4766,26 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
         mini = str(data.get("mini_app_link") or "")
         botl = str(data.get("bot_chat_link") or "")
         tok = str(data.get("token") or "")
+        tpkey = str(data.get("tpkey_code") or "")
+        pwa = str(data.get("pwa_invite_link") or "")
+        lbl = str(data.get("label") or "").strip()
+
+        self._last_inv_mini_link = mini or tok
+        self._last_inv_bot_link = botl or (f"/start {tok}" if tok else "")
+        self._last_inv_tpkey = tpkey
+        self._last_inv_pwa_link = pwa
+
+        self.inv_last_pwa_row.set_subtitle(GLib.markup_escape_text(f"{pwa[:62]}…" if len(pwa) > 62 else (pwa or "Nicht verfügbar")))
+        self.inv_last_tpkey_row.set_subtitle(GLib.markup_escape_text(f"{tpkey[:52]}…" if len(tpkey) > 52 else (tpkey or "Nicht verfügbar")))
         self.inv_last_mini_row.set_subtitle(GLib.markup_escape_text(mini or f"Token: {tok} (Bot-Name in Schritt 2 eintragen für vollen t.me-Link)"))
         self.inv_last_bot_row.set_subtitle(GLib.markup_escape_text(botl or f"/start {tok}"))
-        copy_target = mini or tok
+
+        copy_target = pwa or tpkey or mini or tok
         if copy_target:
-            self._copy_text_to_clipboard(copy_target, "1-Klick-Einladungslink in die Zwischenablage kopiert!")
+            self._copy_text_to_clipboard(copy_target, "Einladungslink + Sicherheits-Code erstellt & kopiert!")
+        if tpkey:
+            title = f"Einladung für {lbl}" if lbl else "Neue Einladung (QR & Sicherheits-Code)"
+            self._present_tpkey_qr_dialog(title, tpkey, pwa_link=pwa, mini_link=mini, bot_link=botl)
         return False
 
     def _on_admin_list_invites(self, _btn: Optional[Gtk.Button] = None) -> None:
@@ -3936,7 +4800,7 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
             )
             if rc != 0:
                 return False, "Einladungsliste konnte nicht geladen werden."
-            invites = json.loads(out[out.find("{") :]).get("invites") or []
+            invites = extract_json_object_from_output(out).get("invites") or []
             GLib.idle_add(self._render_loaded_invites_ui, invites)
             return True, f"{len(invites)} Einladungslink(s) geladen!"
 
@@ -3962,7 +4826,7 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
             rc, out = self._exec_sync_host(argv, repo_dir)
             if rc != 0:
                 return False, "Einladungslink konnte nicht erstellt werden."
-            created = json.loads(out[out.find("{") :])
+            created = extract_json_object_from_output(out)
             GLib.idle_add(self._show_created_invite_links, created)
             rc2, out2 = self._exec_sync_host(
                 ["npx", "tsx", "scripts/admin-ops.ts", "list-invites", "--worker-url", worker_url, "--vault-dir", vault_dir],
@@ -3970,12 +4834,12 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
             )
             if rc2 == 0:
                 try:
-                    GLib.idle_add(self._render_loaded_invites_ui, json.loads(out2[out2.find("{") :]).get("invites") or [])
+                    GLib.idle_add(self._render_loaded_invites_ui, extract_json_object_from_output(out2).get("invites") or [])
                 except Exception:
                     pass
-            return True, "1-Klick-Einladungslink erstellt & kopiert!"
+            return True, "1-Klick-Einladung + QR-Code erstellt!"
 
-        self._run_background("1-Klick-Einladungslink erstellen", task)
+        self._run_background("1-Klick-Einladung + Sicherheits-Code erstellen", task)
 
     def _on_admin_revoke_invite(self, token_hash: str) -> None:
         repo_dir = self.repo_dir_row.get_text().strip()
@@ -3995,7 +4859,7 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
             )
             if rc2 == 0:
                 try:
-                    GLib.idle_add(self._render_loaded_invites_ui, json.loads(out2[out2.find("{") :]).get("invites") or [])
+                    GLib.idle_add(self._render_loaded_invites_ui, extract_json_object_from_output(out2).get("invites") or [])
                 except Exception:
                     pass
             return True, "Einladungslink widerrufen!"

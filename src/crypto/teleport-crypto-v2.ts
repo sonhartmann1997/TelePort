@@ -1229,3 +1229,204 @@ export function decodeWrappedUserKeyPayload(raw: Uint8Array): WrappedUserKeyPayl
   }
   throw new Error('WRAPPED_USER_KEY_PAYLOAD_INVALID');
 }
+
+// ============================================================================
+// 6. Invite Registration MAC (CONTRACT.md §5.2 #6) & TPKEY1 Onboarding Bundle
+// ============================================================================
+
+export async function computeInviteRegMacB64u(params: {
+  userPsk32: Uint8Array;
+  deviceId: string;
+  devicePubKeyB64u: string;
+  deviceEncPubKeyB64u: string;
+  adminEd25519PubKeyB64u: string;
+}): Promise<string> {
+  assertRawKeyBytes32(params.userPsk32, 'user_psk');
+  assertValidContractId(params.deviceId, 'device_id');
+  decodeEd25519PublicKey32(params.devicePubKeyB64u, 'device_pubkey_b64u');
+  decodeX25519PublicKey32(params.deviceEncPubKeyB64u, 'device_enc_pub_key');
+  decodeEd25519PublicKey32(params.adminEd25519PubKeyB64u, 'admin_ed25519_public_key');
+  const msg = utf8ToBytes(
+    `tp-v2-invite-mac|${params.deviceId}|${params.devicePubKeyB64u}|${params.deviceEncPubKeyB64u}|${params.adminEd25519PubKeyB64u}`
+  );
+  const mac = await hmacSha256(params.userPsk32, msg);
+  return bytesToBase64Url(mac);
+}
+
+export async function verifyInviteRegMacB64u(params: {
+  regMacB64u: string;
+  userPsk32: Uint8Array;
+  deviceId: string;
+  devicePubKeyB64u: string;
+  deviceEncPubKeyB64u: string;
+  adminEd25519PubKeyB64u: string;
+}): Promise<boolean> {
+  const clean = String(params.regMacB64u ?? '').trim();
+  if (!/^[A-Za-z0-9_-]{43}$/.test(clean)) return false;
+  try {
+    const provided = base64UrlToBytes(clean);
+    if (provided.byteLength !== 32 || bytesToBase64Url(provided) !== clean) return false;
+    const expectedB64u = await computeInviteRegMacB64u({
+      userPsk32: params.userPsk32,
+      deviceId: params.deviceId,
+      devicePubKeyB64u: params.devicePubKeyB64u,
+      deviceEncPubKeyB64u: params.deviceEncPubKeyB64u,
+      adminEd25519PubKeyB64u: params.adminEd25519PubKeyB64u,
+    });
+    const expected = base64UrlToBytes(expectedB64u);
+    return timingSafeEqualBytes(provided, expected);
+  } catch {
+    return false;
+  }
+}
+
+export function verifyDeviceEncKeyBindSig(params: {
+  deviceId: string;
+  devicePubKeyB64u: string;
+  deviceEncPubKeyB64u: string;
+  encKeySigB64u: string;
+}): boolean {
+  try {
+    assertValidContractId(params.deviceId, 'device_id');
+    const devPub = String(params.devicePubKeyB64u ?? '').trim();
+    const encPub = String(params.deviceEncPubKeyB64u ?? '').trim();
+    const sigStr = String(params.encKeySigB64u ?? '').trim();
+    if (!devPub || !encPub || devPub === encPub || !/^[A-Za-z0-9_-]{86}$/.test(sigStr)) {
+      return false;
+    }
+    decodeEd25519PublicKey32(devPub, 'device_pubkey_b64u');
+    decodeX25519PublicKey32(encPub, 'device_enc_pub_key');
+    const sigBytes = base64UrlToBytes(sigStr);
+    if (sigBytes.byteLength !== 64 || bytesToBase64Url(sigBytes) !== sigStr) {
+      return false;
+    }
+    const bindMsg = utf8ToBytes(`TP_ENC_BIND:${params.deviceId}:${encPub}`);
+    return ed25519VerifyRaw(devPub, sigBytes, bindMsg);
+  } catch {
+    return false;
+  }
+}
+
+export interface TpKey1InviteBundle {
+  userPsk32: Uint8Array;
+  userPskB64u: string;
+  adminPubKeyB64u: string;
+  inviteToken?: string;
+  workerOrigin?: string;
+}
+
+/**
+ * Encodes an out-of-band onboarding bundle (`TPKEY1:<base64url>`) for QR, copy-paste,
+ * or PWA `#tp_invite=` fragment (NEVER sent to D1, Telegram, or `?startapp=`).
+ */
+export function encodeInviteBundleTpKey1(params: {
+  userPsk32: Uint8Array;
+  adminPubKeyB64u: string;
+  inviteToken?: string;
+  workerOrigin?: string;
+}): string {
+  assertRawKeyBytes32(params.userPsk32, 'user_psk');
+  const adminPub = String(params.adminPubKeyB64u ?? '').trim();
+  decodeEd25519PublicKey32(adminPub, 'admin_ed25519_public_key');
+  const payload: Record<string, unknown> = {
+    v: 1,
+    p: bytesToBase64Url(params.userPsk32),
+    a: adminPub,
+  };
+  const tok = String(params.inviteToken ?? '').trim();
+  if (tok) {
+    if (!/^inv_[A-Za-z0-9_-]{32}$/.test(tok)) {
+      throw new Error('INVALID_INVITE_TOKEN_FORMAT');
+    }
+    payload.t = tok;
+  }
+  const orig = String(params.workerOrigin ?? '').trim().replace(/\/+$/, '');
+  if (orig) {
+    const parsed = new URL(orig);
+    if (parsed.protocol !== 'https:') {
+      throw new Error('INVALID_WORKER_ORIGIN_PROTOCOL');
+    }
+    payload.o = parsed.origin;
+  }
+  return `TPKEY1:${bytesToBase64Url(utf8ToBytes(JSON.stringify(payload)))}`;
+}
+
+/**
+ * Decodes either a raw `TPKEY1:<b64u>` code or a full PWA `#tp_invite=TPKEY1:...` link.
+ */
+export function decodeInviteBundleTpKey1(rawInput: string): TpKey1InviteBundle {
+  let clean = String(rawInput ?? '').trim();
+  if (!clean) {
+    throw new Error('TPKEY1_EMPTY');
+  }
+  // Extract from full URL fragment (`#tp_invite=TPKEY1:...`) if pasted as a link
+  const hashIdx = clean.indexOf('#');
+  if (hashIdx >= 0 && clean.slice(hashIdx).includes('tp_invite=')) {
+    const fragParams = new URLSearchParams(clean.slice(hashIdx + 1));
+    const fromFrag = String(fragParams.get('tp_invite') || '').trim();
+    if (fromFrag) clean = fromFrag;
+  }
+  // Allow line breaks / spaces introduced by messaging apps
+  const match = clean.match(/TPKEY1:([A-Za-z0-9_-]+)/);
+  if (!match) {
+    throw new Error('TPKEY1_PREFIX_MISSING');
+  }
+  const jsonBytes = base64UrlToBytes(match[1]);
+  let parsed: {
+    v?: unknown;
+    p?: unknown;
+    a?: unknown;
+    t?: unknown;
+    o?: unknown;
+  };
+  try {
+    parsed = JSON.parse(bytesToUtf8(jsonBytes)) as {
+      v?: unknown;
+      p?: unknown;
+      a?: unknown;
+      t?: unknown;
+      o?: unknown;
+    };
+  } finally {
+    jsonBytes.fill(0);
+  }
+  if (!parsed || parsed.v !== 1 || typeof parsed.p !== 'string' || typeof parsed.a !== 'string') {
+    throw new Error('TPKEY1_SCHEMA_INVALID');
+  }
+  const userPskB64u = parsed.p.trim();
+  const userPsk32 = base64UrlToBytes(userPskB64u);
+  assertRawKeyBytes32(userPsk32, 'user_psk');
+  let allZero = 0;
+  for (let i = 0; i < userPsk32.byteLength; i++) allZero |= userPsk32[i];
+  if (allZero === 0) {
+    userPsk32.fill(0);
+    throw new Error('TPKEY1_ALL_ZERO_PSK_REJECTED');
+  }
+  const adminPubKeyB64u = parsed.a.trim();
+  decodeEd25519PublicKey32(adminPubKeyB64u, 'admin_ed25519_public_key');
+
+  let inviteToken: string | undefined;
+  if (typeof parsed.t === 'string' && parsed.t.trim()) {
+    const t = parsed.t.trim();
+    if (!/^inv_[A-Za-z0-9_-]{32}$/.test(t)) {
+      throw new Error('TPKEY1_INVALID_INVITE_TOKEN');
+    }
+    inviteToken = t;
+  }
+  let workerOrigin: string | undefined;
+  if (typeof parsed.o === 'string' && parsed.o.trim()) {
+    const u = new URL(parsed.o.trim());
+    if (u.protocol !== 'https:') {
+      throw new Error('TPKEY1_INVALID_ORIGIN');
+    }
+    workerOrigin = u.origin;
+  }
+  return {
+    userPsk32,
+    userPskB64u,
+    adminPubKeyB64u,
+    inviteToken,
+    workerOrigin,
+  };
+}
+

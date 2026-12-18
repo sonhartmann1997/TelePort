@@ -1521,7 +1521,11 @@ class MainActivity : Activity() {
             btnRow.addView(spaceView(dp(10)))
             btnRow.addView(skipOrCloseBtn)
         } else {
+            val inviteCodeBtn = createCinemaButton("Einladungs-Code (TPKEY1) eingeben", primary = false) {
+                showNativeInviteCodeDialog(preferredOrigin = origin)
+            }
             btnRow.addView(refreshCodeBtn, fullWidthLp(0))
+            btnRow.addView(inviteCodeBtn, fullWidthLp(dp(10)))
             btnRow.addView(backToStep1Btn, fullWidthLp(dp(10)))
             btnRow.addView(skipOrCloseBtn, fullWidthLp(dp(10)))
         }
@@ -1617,6 +1621,229 @@ class MainActivity : Activity() {
                 } else {
                     refreshCodeBtn.requestFocus()
                 }
+            }
+        }
+    }
+
+    /**
+     * Android Mobile only (`!isTvPlatform()`): FLAG_SECURE dialog to paste a `TPKEY1:...`
+     * invite code or `#tp_invite=TPKEY1:...` PWA link. Strictly disabled on Fire TV Leaf devices.
+     */
+    private fun showNativeInviteCodeDialog(preferredOrigin: String? = null) {
+        if (isTvPlatform()) {
+            Toast.makeText(
+                this,
+                "Fire TV nutzt QR-/SAS-Kopplung über dein Smartphone (kein TPKEY1 auf TV).",
+                Toast.LENGTH_LONG
+            ).show()
+            return
+        }
+        val input = EditText(this).apply {
+            hint = "TPKEY1:... Code oder Einladungs-Link"
+            inputType = android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD
+            setSingleLine(false)
+            maxLines = 4
+            setPadding(dp(16), dp(12), dp(16), dp(12))
+        }
+        val dialog = AlertDialog.Builder(this)
+            .setTitle("Einladungs-Schlüssel (TPKEY1)")
+            .setMessage("Füge den vom Admin erhaltenen TPKEY1-Code oder Link ein. Der Schlüssel bleibt ausschließlich im lokalen Hardware-Tresor.")
+            .setView(input)
+            .setPositiveButton("Prüfen & Speichern") { _, _ ->
+                val rawCode = input.text?.toString()?.trim().orEmpty()
+                input.text?.clear()
+                if (rawCode.isBlank()) {
+                    Toast.makeText(this, "Bitte einen gültigen TPKEY1-Code einfügen.", Toast.LENGTH_SHORT).show()
+                    return@setPositiveButton
+                }
+                activityScope.launch {
+                    try {
+                        val res = authClient.importInviteBundleAndBootstrap(
+                            rawInput = rawCode,
+                            serverUrl = preferredOrigin ?: configuredServerOrigin
+                        )
+                        if (configuredServerOrigin.isNullOrBlank() && !res.workerOrigin.isNullOrBlank()) {
+                            val saved = ServerConfigStore.saveActiveUrl(this@MainActivity, res.workerOrigin)
+                            if (!saved.isNullOrBlank()) {
+                                configuredServerOrigin = ServerConfigStore.extractOrigin(saved)
+                            }
+                        }
+                        Toast.makeText(this@MainActivity, res.message, Toast.LENGTH_LONG).show()
+                        if (res.hasLiveAppKey) {
+                            cachedPairedKeyringState = true
+                            hidePairingOverlay()
+                            reloadOrLoadActiveUrl()
+                        }
+                    } catch (err: Exception) {
+                        Toast.makeText(
+                            this@MainActivity,
+                            err.message ?: "Einladungs-Code ungültig.",
+                            Toast.LENGTH_LONG
+                        ).show()
+                    }
+                }
+            }
+            .setNegativeButton("Abbrechen", null)
+            .create()
+        dialog.window?.addFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE)
+        dialog.show()
+    }
+
+    /**
+     * Android Mobile only (`!isTvPlatform()`): FLAG_SECURE 2-step dialog to approve a 2nd device
+     * (e.g. Fire TV or 2nd browser/PWA) by pasting its full V1.4 `#c=...&p=...&d=...&h=...` link,
+     * verifying `TP_ENC_BIND` + 5-char SAS code, and transmitting `0x02` Leaf envelopes.
+     */
+    private fun showNativeApprovePairingDialog(preferredOrigin: String? = null) {
+        if (isTvPlatform()) {
+            Toast.makeText(
+                this,
+                "Fire TV ist ein Leaf-Gerät (0x01) und kann keine weiteren Geräte freigeben.",
+                Toast.LENGTH_LONG
+            ).show()
+            return
+        }
+        val origin = preferredOrigin?.trim()?.ifBlank { null }
+            ?: configuredServerOrigin
+            ?: ServerConfigStore.extractOrigin(ServerConfigStore.getActiveUrl(this))
+        if (origin.isNullOrBlank() || origin == TeleportOfflineShellManager.DEFAULT_OFFLINE_HTTPS_ORIGIN) {
+            Toast.makeText(this, "Bitte zuerst eine gültige Server-URL verbinden.", Toast.LENGTH_LONG).show()
+            return
+        }
+        val hasPrimaryUserPsk = try {
+            val psk = keystoreVault.getUserPsk()
+            if (psk != null) {
+                Arrays.fill(psk, 0.toByte())
+                true
+            } else {
+                false
+            }
+        } catch (_e: Exception) {
+            false
+        }
+        if (!hasPrimaryUserPsk) {
+            Toast.makeText(
+                this,
+                "Dieses Handy hat noch keinen Einladungs-Schlüssel (TPKEY1). Bitte zuerst TPKEY1 importieren.",
+                Toast.LENGTH_LONG
+            ).show()
+            return
+        }
+
+        val input = EditText(this).apply {
+            hint = "https://…#c=K7M9P2X4&p=… (Kopplungs-Link vom 2. Gerät)"
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+            setSingleLine(false)
+            maxLines = 4
+            setPadding(dp(16), dp(12), dp(16), dp(12))
+        }
+        val dialog = AlertDialog.Builder(this)
+            .setTitle("TV / 2. Gerät freigeben (V1.4)")
+            .setMessage("Füge den vollständigen Kopplungs-Link (#c=…&p=…) vom 2. Gerät ein. Dein Handy prüft zuerst die Ed25519-Gerätesignatur (TP_ENC_BIND) und zeigt den 5-stelligen SAS-Code.")
+            .setView(input)
+            .setPositiveButton("Link prüfen & SAS anzeigen") { _, _ ->
+                val rawLink = input.text?.toString()?.trim().orEmpty()
+                input.text?.clear()
+                if (rawLink.isBlank()) {
+                    Toast.makeText(this, "Bitte den vollständigen Kopplungs-Link einfügen.", Toast.LENGTH_SHORT).show()
+                    return@setPositiveButton
+                }
+                val pairPskSecret = try {
+                    authClient.extractPairPskSecretFromQrUri(rawLink)
+                } catch (err: Exception) {
+                    Toast.makeText(
+                        this,
+                        err.message ?: "Kopplungs-Link ungültig (pair_psk im #fragment fehlt).",
+                        Toast.LENGTH_LONG
+                    ).show()
+                    return@setPositiveButton
+                }
+                val secretClosed = java.util.concurrent.atomic.AtomicBoolean(false)
+                val closeSecretOnce = {
+                    if (secretClosed.compareAndSet(false, true)) {
+                        pairPskSecret.close()
+                    }
+                }
+                activityScope.launch {
+                    try {
+                        val lookup = authClient.lookupPairingSessionFromQr(
+                            qrUriString = rawLink,
+                            serverUrl = origin
+                        )
+                        if (isFinishing || isDestroyed) {
+                            closeSecretOnce()
+                            return@launch
+                        }
+                        val spacedSas = lookup.sasCode.toCharArray().joinToString(" ")
+                        val commitStarted = java.util.concurrent.atomic.AtomicBoolean(false)
+                        val sasDialog = AlertDialog.Builder(this@MainActivity)
+                            .setTitle("SAS-Code vergleichen")
+                            .setMessage(
+                                "Ed25519-Signatur verifiziert:\n" +
+                                    "Gerät: ${lookup.deviceName} (${lookup.platform})\n" +
+                                    "ID: ${lookup.deviceId}\n\n" +
+                                    "5-stelliger SAS-Sicherheitscode:\n$spacedSas\n\n" +
+                                    "Stimmt dieser Code exakt mit deinem 2. Gerät überein?"
+                            )
+                            .setPositiveButton("Ja, Schlüssel übertragen") { _, _ ->
+                                commitStarted.set(true)
+                                activityScope.launch {
+                                    try {
+                                        authClient.commitPairingSessionFromPhone(
+                                            target = lookup,
+                                            pairPsk = pairPskSecret,
+                                            serverUrl = origin
+                                        )
+                                        Toast.makeText(
+                                            this@MainActivity,
+                                            "Gerät „${lookup.deviceName}“ erfolgreich gekoppelt & 0x02-Schlüssel übertragen!",
+                                            Toast.LENGTH_LONG
+                                        ).show()
+                                    } catch (commitErr: Exception) {
+                                        Toast.makeText(
+                                            this@MainActivity,
+                                            commitErr.message ?: "Schlüsselübertragung fehlgeschlagen.",
+                                            Toast.LENGTH_LONG
+                                        ).show()
+                                    } finally {
+                                        closeSecretOnce()
+                                    }
+                                }
+                            }
+                            .setNegativeButton("Abbrechen") { _, _ ->
+                                closeSecretOnce()
+                            }
+                            .setOnDismissListener {
+                                if (!commitStarted.get()) {
+                                    closeSecretOnce()
+                                }
+                            }
+                            .create()
+                        sasDialog.window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+                        sasDialog.show()
+                    } catch (err: Exception) {
+                        closeSecretOnce()
+                        Toast.makeText(
+                            this@MainActivity,
+                            err.message ?: "Kopplungs-Link konnte nicht geprüft werden.",
+                            Toast.LENGTH_LONG
+                        ).show()
+                    }
+                }
+            }
+            .setNeutralButton("Aus Zwischenablage", null)
+            .setNegativeButton("Abbrechen", null)
+            .create()
+        dialog.window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        dialog.show()
+        dialog.getButton(AlertDialog.BUTTON_NEUTRAL)?.setOnClickListener {
+            val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? android.content.ClipboardManager
+            val clipText = cm?.primaryClip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.coerceToText(this)?.toString()?.trim().orEmpty()
+            if (clipText.isNotEmpty()) {
+                input.setText(clipText)
+                input.setSelection(clipText.length)
+            } else {
+                Toast.makeText(this, "Zwischenablage ist leer.", Toast.LENGTH_SHORT).show()
             }
         }
     }
@@ -2534,6 +2761,17 @@ class MainActivity : Activity() {
                 ).apply { topMargin = topGap }
             }
             actionRow.addView(connectBtn, mobileBtnLp(0))
+            val hasLocalKey = cachedPairedKeyringState || try {
+                keystoreVault.hasAnyLiveAppKey()
+            } catch (_e: Exception) {
+                false
+            }
+            if (hasLocalKey) {
+                val approveSecondDeviceBtn = createCinemaButton("TV / 2. Gerät freigeben (V1.4)", primary = false) {
+                    showNativeApprovePairingDialog(preferredOrigin = configuredServerOrigin)
+                }
+                actionRow.addView(approveSecondDeviceBtn, mobileBtnLp(dp(10)))
+            }
             actionRow.addView(offlineModeBtn, mobileBtnLp(dp(10)))
             if (cancelSetupBtn != null) {
                 actionRow.addView(cancelSetupBtn, mobileBtnLp(dp(10)))
@@ -5549,6 +5787,30 @@ class MainActivity : Activity() {
             mainHandler.post {
                 if (isFinishing || isDestroyed) return@post
                 showNativeSasPairingOverlay(autoAdvanceToTdlibQr = true)
+            }
+        }
+
+        /**
+         * Opens the Android Mobile TPKEY1 invite code dialog (`FLAG_SECURE` protected, blocked on TV).
+         */
+        @JavascriptInterface
+        fun openNativeInviteCodeDialog() {
+            if (!isTrustedBridgeOrigin() || isTvPlatform()) return
+            mainHandler.post {
+                if (isFinishing || isDestroyed) return@post
+                showNativeInviteCodeDialog(preferredOrigin = configuredServerOrigin)
+            }
+        }
+
+        /**
+         * Opens the Android Mobile 2nd-device pairing approval dialog (`FLAG_SECURE` protected, blocked on TV).
+         */
+        @JavascriptInterface
+        fun openNativeApprovePairingDialog() {
+            if (!isTrustedBridgeOrigin() || isTvPlatform()) return
+            mainHandler.post {
+                if (isFinishing || isDestroyed) return@post
+                showNativeApprovePairingDialog(preferredOrigin = configuredServerOrigin)
             }
         }
 

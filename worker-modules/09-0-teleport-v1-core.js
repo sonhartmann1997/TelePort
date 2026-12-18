@@ -1622,9 +1622,16 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
               .map((s) => s.trim())
               .filter(Boolean)
           );
-    // V2 (5.1) Weg A: 1-Klick Mini-App startapp=inv_<token> (HMAC-SHA256-geprüft durch Telegram initData)
-    if (verifiedTg?.startParam && verifiedTg.startParam.startsWith("inv_")) {
-      await tpV2RedeemInviteToken(rawDb, env, verifiedTg.startParam, verifiedTelegramId);
+    // V2 (5.1) Weg A: 1-Klick Mini-App startapp=inv_<token> oder PWA #tp_invite (nach kryptografischer Telegram-ID-Prüfung)
+    const candidateInviteToken =
+      verifiedTg?.startParam && verifiedTg.startParam.startsWith("inv_")
+        ? verifiedTg.startParam
+        : typeof body?.invite_token === "string" &&
+            /^inv_[A-Za-z0-9_-]{32}$/.test(body.invite_token.trim())
+          ? body.invite_token.trim()
+          : "";
+    if (candidateInviteToken) {
+      await tpV2RedeemInviteToken(rawDb, env, candidateInviteToken, verifiedTelegramId);
     }
 
     const requestedDeviceId = String(
@@ -1752,6 +1759,7 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
     const encKeySig = String(body?.enc_key_sig_b64u || "").trim();
     const wrappedUserKey = String(body?.wrapped_user_key_b64u || "").trim();
     const wrappedAppKey = String(body?.wrapped_app_key_b64u || "").trim();
+    const regMac = String(body?.reg_mac_b64u || "").trim();
 
     if (!deviceId || !devicePubKey || !encPubKey || !encKeySig || !wrappedUserKey) {
       return tpV1JsonResponse(
@@ -1759,6 +1767,20 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
         url,
         env,
         { ok: false, error: "BOOTSTRAP_FIELDS_MISSING" },
+        400
+      );
+    }
+    if (
+      regMac &&
+      (typeof tpV14IsValidRegMacB64u === "function"
+        ? !tpV14IsValidRegMacB64u(regMac)
+        : !/^[A-Za-z0-9_-]{43}$/.test(regMac))
+    ) {
+      return tpV1JsonResponse(
+        request,
+        url,
+        env,
+        { ok: false, error: "INVALID_REG_MAC" },
         400
       );
     }
@@ -1845,6 +1867,9 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
       );
     }
 
+    if (typeof tpV14EnsureAdditiveSchema === "function") {
+      await tpV14EnsureAdditiveSchema(rawDb);
+    }
     const now = Date.now();
     const thirtyDaysAgo = now - TP_V1_THIRTY_DAYS_MS;
     const isAdminFlag = caller.role === "admin" ? 1 : 0;
@@ -1853,7 +1878,7 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
     // und verhindert die Wiederbelebung bereits widerrufener device_ids (Löschen aus der Churn-Historie).
     const upsertBootstrapDevStmt = rawDb
       .prepare(
-        "INSERT INTO user_devices (user_hash, device_id, platform, device_name, device_pubkey_b64u, enc_pub_key, enc_key_sig_b64u, wrapped_user_key_b64u, revoked_at, last_seen_at, created_at) SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, NULL, ?9, ?9 WHERE ((SELECT COUNT(1) FROM user_devices WHERE user_hash = ?1 AND revoked_at IS NULL) = 0 OR (?10 = 1 AND (SELECT COUNT(1) FROM key_envelopes) = 0)) AND (SELECT COUNT(1) FROM user_devices WHERE user_hash = ?1 AND revoked_at IS NOT NULL AND revoked_at > ?11) < ?12 AND NOT EXISTS (SELECT 1 FROM user_devices WHERE user_hash = ?1 AND device_id = ?2 AND revoked_at IS NOT NULL) ON CONFLICT(user_hash, device_id) DO UPDATE SET platform = excluded.platform, device_name = excluded.device_name, device_pubkey_b64u = excluded.device_pubkey_b64u, enc_pub_key = excluded.enc_pub_key, enc_key_sig_b64u = excluded.enc_key_sig_b64u, wrapped_user_key_b64u = excluded.wrapped_user_key_b64u, last_seen_at = excluded.last_seen_at WHERE user_devices.revoked_at IS NULL"
+        "INSERT INTO user_devices (user_hash, device_id, platform, device_name, device_pubkey_b64u, enc_pub_key, enc_key_sig_b64u, reg_mac_b64u, wrapped_user_key_b64u, revoked_at, last_seen_at, created_at) SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, NULL, ?10, ?10 WHERE ((SELECT COUNT(1) FROM user_devices WHERE user_hash = ?1 AND revoked_at IS NULL) = 0 OR (?11 = 1 AND (SELECT COUNT(1) FROM key_envelopes) = 0) OR (?8 != '' AND EXISTS (SELECT 1 FROM user_devices WHERE user_hash = ?1 AND device_id = ?2 AND device_pubkey_b64u = ?5 AND enc_pub_key = ?6 AND revoked_at IS NULL) AND (SELECT COUNT(1) FROM key_envelopes WHERE user_hash = ?1 AND device_id = ?2 AND status = 'active') = 0)) AND (SELECT COUNT(1) FROM user_devices WHERE user_hash = ?1 AND revoked_at IS NOT NULL AND revoked_at > ?12) < ?13 AND NOT EXISTS (SELECT 1 FROM user_devices WHERE user_hash = ?1 AND device_id = ?2 AND revoked_at IS NOT NULL) ON CONFLICT(user_hash, device_id) DO UPDATE SET platform = excluded.platform, device_name = excluded.device_name, device_pubkey_b64u = excluded.device_pubkey_b64u, enc_pub_key = excluded.enc_pub_key, enc_key_sig_b64u = excluded.enc_key_sig_b64u, reg_mac_b64u = CASE WHEN excluded.reg_mac_b64u != '' THEN excluded.reg_mac_b64u ELSE user_devices.reg_mac_b64u END, wrapped_user_key_b64u = excluded.wrapped_user_key_b64u, last_seen_at = excluded.last_seen_at WHERE user_devices.revoked_at IS NULL"
       )
       .bind(
         caller.user_hash,
@@ -1863,6 +1888,7 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
         devicePubKey,
         encPubKey,
         encKeySig,
+        regMac,
         wrappedUserKey,
         now,
         isAdminFlag,
@@ -3202,6 +3228,12 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
     }
 
     if (method === "GET" && pathname === "/api/v1/admin/devices-directory") {
+      if (typeof tpV14EnsureAdditiveSchema === "function") {
+        await tpV14EnsureAdditiveSchema(rawDb);
+      }
+      const includeAllParam = String(url.searchParams.get("include_all") || "").trim().toLowerCase();
+      const includeAll = includeAllParam === "1" || includeAllParam === "true";
+
       if (typeof countD1Subrequest === "function") countD1Subrequest();
       const meta = await rawDb
         .prepare("SELECT current_key_version, min_write_key_version, db_epoch_id FROM system_meta WHERE id = 1")
@@ -3209,12 +3241,10 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
       const currentKeyVer = Number(meta?.current_key_version || 1);
 
       if (typeof countD1Subrequest === "function") countD1Subrequest();
-      const rowsRes = await rawDb
-        .prepare(
-          "SELECT u.user_hash, u.role, u.status, d.device_id, d.platform, d.device_name, d.device_pubkey_b64u, d.enc_pub_key, d.enc_key_sig_b64u, d.last_seen_at, d.created_at, (SELECT COUNT(1) FROM key_envelopes k WHERE k.user_hash = u.user_hash AND (k.device_id = d.device_id OR k.device_id = '*') AND k.key_version = ?1 AND k.status = 'active') AS has_current_key FROM allowed_users u LEFT JOIN user_devices d ON d.user_hash = u.user_hash AND d.revoked_at IS NULL WHERE u.status = 'active' ORDER BY u.created_at ASC"
-        )
-        .bind(currentKeyVer)
-        .all();
+      const dirSql = includeAll
+        ? "SELECT u.user_hash, u.role, u.status, d.device_id, d.platform, d.device_name, d.device_pubkey_b64u, d.enc_pub_key, d.enc_key_sig_b64u, d.reg_mac_b64u, d.revoked_at, d.last_seen_at, d.created_at, (SELECT COUNT(1) FROM key_envelopes k WHERE k.user_hash = u.user_hash AND (k.device_id = d.device_id OR k.device_id = '*') AND k.key_version = ?1 AND k.status = 'active') AS has_current_key FROM allowed_users u LEFT JOIN user_devices d ON d.user_hash = u.user_hash ORDER BY u.created_at ASC, (d.revoked_at IS NOT NULL) ASC, d.last_seen_at DESC"
+        : "SELECT u.user_hash, u.role, u.status, d.device_id, d.platform, d.device_name, d.device_pubkey_b64u, d.enc_pub_key, d.enc_key_sig_b64u, d.reg_mac_b64u, d.revoked_at, d.last_seen_at, d.created_at, (SELECT COUNT(1) FROM key_envelopes k WHERE k.user_hash = u.user_hash AND (k.device_id = d.device_id OR k.device_id = '*') AND k.key_version = ?1 AND k.status = 'active') AS has_current_key FROM allowed_users u LEFT JOIN user_devices d ON d.user_hash = u.user_hash AND d.revoked_at IS NULL WHERE u.status = 'active' ORDER BY u.created_at ASC";
+      const rowsRes = await rawDb.prepare(dirSql).bind(currentKeyVer).all();
 
       const usersMap = new Map();
       const flatDevices = [];
@@ -3228,7 +3258,9 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
           });
         }
         if (r.device_id) {
-          const missingCurrentKey = Number(r.has_current_key || 0) === 0;
+          const revokedAt = r.revoked_at != null ? Number(r.revoked_at) : null;
+          const isRevoked = revokedAt !== null && revokedAt > 0;
+          const missingCurrentKey = !isRevoked && Number(r.has_current_key || 0) === 0;
           const devObj = {
             device_id: r.device_id,
             platform: r.platform,
@@ -3236,23 +3268,30 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
             device_pubkey_b64u: r.device_pubkey_b64u,
             enc_pub_key: r.enc_pub_key || "",
             enc_key_sig_b64u: r.enc_key_sig_b64u || "",
+            reg_mac_b64u: r.reg_mac_b64u || "",
+            revoked_at: revokedAt,
+            is_revoked: isRevoked,
             last_seen_at: Number(r.last_seen_at || 0),
             created_at: Number(r.created_at || r.last_seen_at || 0),
             missing_current_key: missingCurrentKey,
-            has_current_key_envelope: !missingCurrentKey,
+            has_current_key_envelope: !isRevoked && !missingCurrentKey,
           };
           usersMap.get(r.user_hash).devices.push(devObj);
-          flatDevices.push({
-            user_hash: r.user_hash,
-            role: r.role,
-            status: r.status,
-            ...devObj,
-          });
+          // flatDevices always holds exclusively active, non-revoked devices of active users for safe key granting/rotation
+          if (r.status === "active" && !isRevoked) {
+            flatDevices.push({
+              user_hash: r.user_hash,
+              role: r.role,
+              status: r.status,
+              ...devObj,
+            });
+          }
         }
       }
 
       return tpV1JsonResponse(request, url, env, {
         ok: true,
+        include_all: includeAll,
         current_key_version: currentKeyVer,
         min_write_key_version: Number(meta?.min_write_key_version || 1),
         db_epoch_id: meta?.db_epoch_id || "",
@@ -3316,6 +3355,50 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
         user_hash: userHash,
         role,
         status,
+      });
+    }
+
+    if (method === "POST" && pathname === "/api/v1/admin/devices/revoke") {
+      let userHash = String(body?.user_hash || "").trim();
+      const rawTgUserId = String(body?.tg_user_id ?? body?.telegram_id ?? "").trim();
+      if (!userHash && rawTgUserId) {
+        userHash = await tpV1ComputeUserHash(env, rawTgUserId);
+      }
+      const deviceId = String(body?.device_id || "").trim();
+      if (!userHash || !deviceId || !tpV1IsValidSafeId(deviceId) || deviceId === "*") {
+        return tpV1JsonResponse(
+          request,
+          url,
+          env,
+          { ok: false, error: "USER_HASH_AND_VALID_DEVICE_ID_REQUIRED" },
+          400
+        );
+      }
+      const now = Date.now();
+      const stmts = [
+        rawDb
+          .prepare(
+            "UPDATE user_devices SET revoked_at = ?1 WHERE user_hash = ?2 AND device_id = ?3 AND revoked_at IS NULL"
+          )
+          .bind(now, userHash, deviceId),
+        rawDb
+          .prepare("DELETE FROM key_envelopes WHERE user_hash = ?1 AND device_id = ?2")
+          .bind(userHash, deviceId),
+        rawDb
+          .prepare(
+            "UPDATE pairing_sessions SET status = 'expired', wrapped_app_keys_b64u = '', wrapped_user_key_b64u = '' WHERE user_hash = ?1 AND device_id = ?2 AND status != 'expired'"
+          )
+          .bind(userHash, deviceId),
+      ];
+      await d1BatchChunked(rawDb, stmts);
+      if (typeof tpV14RecordDeviceRevocation === "function") {
+        await tpV14RecordDeviceRevocation(rawDb, userHash, deviceId, now);
+      }
+      return tpV1JsonResponse(request, url, env, {
+        ok: true,
+        user_hash: userHash,
+        device_id: deviceId,
+        revoked_at: now,
       });
     }
 
@@ -4085,7 +4168,7 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
     const TP_V15_VAULT_EXPORT_TABLES = {
       system_meta: ["id", "schema_version", "db_epoch_id", "current_key_version", "min_write_key_version", "catalog_revision_id", "min_supported_app_version", "client_api_version", "ingest_pub_key", "beacon_chat_id", "last_cleanup_at", "updated_at"],
       allowed_users: ["user_hash", "role", "status", "created_at", "updated_at"],
-      user_devices: ["user_hash", "device_id", "platform", "device_name", "device_pubkey_b64u", "enc_pub_key", "enc_key_sig_b64u", "wrapped_user_key_b64u", "delivery_tg_hash", "revoked_at", "last_seen_at", "created_at"],
+      user_devices: ["user_hash", "device_id", "platform", "device_name", "device_pubkey_b64u", "enc_pub_key", "enc_key_sig_b64u", "reg_mac_b64u", "wrapped_user_key_b64u", "delivery_tg_hash", "revoked_at", "last_seen_at", "created_at"],
       key_envelopes: ["user_hash", "device_id", "key_version", "status", "wrapped_app_key_b64u", "updated_at", "created_at"],
       storage_channels: ["channel_id", "role", "zone", "account_slot", "dc_id", "is_active", "health_status", "fail_count", "created_at"],
       media_catalog: ["media_id", "tmdb_id", "media_type", "revision_id", "key_version", "is_deleted", "deleted_at", "encrypted_meta_b64u", "updated_at"],

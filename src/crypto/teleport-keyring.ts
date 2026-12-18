@@ -19,7 +19,9 @@ import {
   buildWatchlistAadV2,
   bytesToBase64Url,
   bytesToUtf8,
+  computeInviteRegMacB64u,
   computePairingQrFingerprintHex,
+  decodeInviteBundleTpKey1,
   decodeWrappedUserKeyPayload,
   decryptGcmEnvelope,
   decryptGcmJson,
@@ -897,6 +899,31 @@ export class TelePortClientKeyring {
   private refreshEnvelopesInFlight: Promise<boolean> | null = null;
   private initDataExchanged = false;
   private deviceRegisteredOnServer: boolean | null = null;
+  private inviteBundleJustImported = false;
+  private pendingInviteToken = '';
+
+  private readPendingInviteToken(): string {
+    if (this.pendingInviteToken) return this.pendingInviteToken;
+    try {
+      if (typeof sessionStorage !== 'undefined') {
+        const stored = String(sessionStorage.getItem('tp_v1_pending_invite_token') || '').trim();
+        if (/^inv_[A-Za-z0-9_-]{32}$/.test(stored)) {
+          this.pendingInviteToken = stored;
+          return stored;
+        }
+      }
+    } catch (_se) {}
+    return '';
+  }
+
+  private clearPendingInviteToken(): void {
+    this.pendingInviteToken = '';
+    try {
+      if (typeof sessionStorage !== 'undefined') {
+        sessionStorage.removeItem('tp_v1_pending_invite_token');
+      }
+    } catch (_se) {}
+  }
 
   public async init(): Promise<void> {
     if (this.initialized) return;
@@ -945,9 +972,14 @@ export class TelePortClientKeyring {
     return loggedIn && this.liveAppKeys.size === 0;
   }
 
+  public hasUserPsk(): boolean {
+    return Boolean(this.userPsk && this.userPsk.byteLength === 32);
+  }
+
   public getDeviceOnboardingState(): {
     loggedIn: boolean;
     hasFilmKey: boolean;
+    hasUserPsk: boolean;
     deviceRegisteredOnServer: boolean | null;
     awaitingFilmKey: boolean;
     deviceId: string;
@@ -960,6 +992,7 @@ export class TelePortClientKeyring {
     return {
       loggedIn,
       hasFilmKey,
+      hasUserPsk: this.hasUserPsk(),
       deviceRegisteredOnServer: this.deviceRegisteredOnServer,
       awaitingFilmKey: loggedIn && !hasFilmKey,
       deviceId: this.deviceKeys?.device_id || '',
@@ -967,6 +1000,165 @@ export class TelePortClientKeyring {
       role: this.meta.role,
       highestSeenKeyVersion: this.meta.highest_seen_key_version,
     };
+  }
+
+  /**
+   * Imports an out-of-band `TPKEY1:...` invite bundle (or full PWA `#tp_invite=TPKEY1:...` URL),
+   * stores `user_psk` in local hardware/IndexedDB secure storage (never in D1/Telegram/?startapp=),
+   * pins the Admin Ed25519 public key via TOFU, and if already authenticated without an active film key,
+   * immediately binds `reg_mac_b64u` via `/api/v1/auth/bootstrap-device` and refreshes envelopes.
+   */
+  public async importInviteBundleTpKey1(
+    rawInput: string,
+    opts: { autoBootstrap?: boolean } = {}
+  ): Promise<{
+    ok: boolean;
+    adminPubKeyB64u: string;
+    inviteToken?: string;
+    workerOrigin?: string;
+    bootstrapped: boolean;
+    hasLiveAppKey: boolean;
+    message: string;
+  }> {
+    await this.init();
+    const dev = await this.ensureDeviceKeypair();
+    if (dev.platform === 'android_tv') {
+      throw new TeleportSecurityError(
+        'LEAF_NO_USER_PSK',
+        'TV-Geräte (Leaf 0x01) dürfen keinen user_psk speichern. Bitte kopple den Fernseher per QR-/SAS-Code über dein Smartphone.'
+      );
+    }
+
+    const parsed = decodeInviteBundleTpKey1(rawInput);
+    let committedUserPsk = false;
+    try {
+      this.pinAdminEd25519PubKeyTofu(parsed.adminPubKeyB64u);
+
+      const prevUserPsk = this.userPsk;
+      this.userPsk = parsed.userPsk32;
+      committedUserPsk = true;
+      if (prevUserPsk && prevUserPsk !== this.userPsk) {
+        prevUserPsk.fill(0);
+      }
+      this.inviteBundleJustImported = true;
+      if (parsed.inviteToken) {
+        this.pendingInviteToken = parsed.inviteToken;
+        try {
+          if (typeof sessionStorage !== 'undefined') {
+            sessionStorage.setItem('tp_v1_pending_invite_token', parsed.inviteToken);
+          }
+        } catch (_se) {}
+      }
+
+      if (this.meta.user_hash) {
+        const nextDevPsk = await deriveDevicePsk(this.userPsk, this.meta.user_hash, dev.device_id);
+        const prevDevPsk = this.devicePsk;
+        this.devicePsk = nextDevPsk;
+        if (prevDevPsk && prevDevPsk !== nextDevPsk) {
+          prevDevPsk.fill(0);
+        }
+      }
+
+      await this.persistToHardwareStorage();
+    } finally {
+      if (!committedUserPsk) {
+        parsed.userPsk32.fill(0);
+      }
+    }
+
+    let bootstrapped = false;
+    const isLoggedIn = Boolean(this.sessionToken || this.meta.user_hash);
+    if (opts.autoBootstrap !== false && isLoggedIn && this.meta.user_hash && !this.hasLiveAppKey()) {
+      bootstrapped = await this.runTag0DeviceBootstrap({
+        userHash: this.meta.user_hash,
+        role: this.meta.role,
+        hasExistingKeyVersion1: this.liveAppKeys.has(1),
+      }).catch((err) => {
+        if (isTeleportSecurityError(err)) throw err;
+        return false;
+      });
+      await this.refreshSelfEnvelopes().catch((err) => {
+        if (isTeleportSecurityError(err)) throw err;
+        return false;
+      });
+      if (bootstrapped) {
+        this.inviteBundleJustImported = false;
+      }
+    }
+
+    const hasKeyNow = this.hasLiveAppKey();
+    const message = hasKeyNow
+      ? 'Einladungs-Schlüssel aktiv und Film-Schlüssel erfolgreich entschlüsselt!'
+      : bootstrapped
+        ? 'Einladungs-Schlüssel gespeichert und Gerät kryptografisch verifiziert. Warte auf Freigabe im Setup Studio.'
+        : isLoggedIn
+          ? 'Einladungs-Schlüssel lokal gespeichert. Prüfe auf freigegebene Schlüssel…'
+          : 'Einladungs-Schlüssel sicher im lokalen Tresor gespeichert. Melde dich jetzt kurz an, um dein Gerät zu verknüpfen.';
+
+    return {
+      ok: true,
+      adminPubKeyB64u: parsed.adminPubKeyB64u,
+      inviteToken: parsed.inviteToken,
+      workerOrigin: parsed.workerOrigin,
+      bootstrapped,
+      hasLiveAppKey: hasKeyNow,
+      message,
+    };
+  }
+
+  /**
+   * Consumes `#tp_invite=TPKEY1:...` (or raw `#TPKEY1:...`) from `window.location.hash`
+   * and immediately scrubs the fragment via `history.replaceState` so `user_psk` never
+   * remains in browser history or address bar.
+   */
+  public async consumeInviteFromUrlFragment(): Promise<{
+    found: boolean;
+    imported: boolean;
+    inviteToken?: string;
+    error?: string;
+  }> {
+    if (typeof window === 'undefined' || !window.location) {
+      return { found: false, imported: false };
+    }
+    const rawHash = String(window.location.hash || '').trim();
+    if (!rawHash) {
+      return { found: false, imported: false };
+    }
+    const stripped = rawHash.replace(/^#/, '');
+    let candidate = '';
+    if (stripped.startsWith('TPKEY1:')) {
+      candidate = stripped;
+    } else if (stripped.includes('tp_invite=')) {
+      const fragParams = new URLSearchParams(stripped);
+      candidate = String(fragParams.get('tp_invite') || '').trim();
+    }
+    if (!candidate) {
+      return { found: false, imported: false };
+    }
+
+    try {
+      window.history.replaceState(
+        window.history.state,
+        '',
+        window.location.pathname + window.location.search
+      );
+    } catch (_he) {}
+
+    try {
+      const imported = await this.importInviteBundleTpKey1(candidate, { autoBootstrap: false });
+      return {
+        found: true,
+        imported: true,
+        inviteToken: imported.inviteToken,
+      };
+    } catch (err) {
+      if (isTeleportSecurityError(err)) throw err;
+      return {
+        found: true,
+        imported: false,
+        error: err instanceof Error ? err.message : String(err),
+      };
+    }
   }
 
   public setSessionToken(token: string): void {
@@ -1826,6 +2018,10 @@ export class TelePortClientKeyring {
       };
     }
     await this.init();
+    await this.consumeInviteFromUrlFragment().catch((err) => {
+      if (isTeleportSecurityError(err)) throw err;
+      return { found: false, imported: false };
+    });
     await this.syncClockOffsetOnce();
     const dev = await this.ensureDeviceKeypair();
     const tgInitData = getTelegramWebApp()?.initData || '';
@@ -1976,6 +2172,7 @@ export class TelePortClientKeyring {
     bootstrapped_tag0?: boolean;
   }> {
     const deviceKeys = dev || (await this.ensureDeviceKeypair());
+    const inviteTok = this.readPendingInviteToken();
     const res = await fetch('/api/auth/tma-session', {
       method: 'POST',
       headers: {
@@ -1989,6 +2186,7 @@ export class TelePortClientKeyring {
         device_id: deviceKeys.device_id,
         platform: deviceKeys.platform,
         device_name: deviceKeys.device_name,
+        ...(inviteTok ? { invite_token: inviteTok } : {}),
       }),
     });
 
@@ -2011,6 +2209,7 @@ export class TelePortClientKeyring {
     if (!res.ok || !data || !data.ok) {
       return { ok: false, mode: 'tma' };
     }
+    this.clearPendingInviteToken();
 
     const token = data.session_token || data.sessionToken || '';
     if (token) {
@@ -2049,10 +2248,26 @@ export class TelePortClientKeyring {
         role: this.meta.role,
         hasExistingKeyVersion1: Boolean(data.has_key_version_1 || this.liveAppKeys.has(1)),
       });
+      if (bootstrappedTag0) {
+        this.inviteBundleJustImported = false;
+      }
     } else {
       await this.refreshSelfEnvelopes().catch((err) => {
         if (isTeleportSecurityError(err)) throw err;
       });
+      if (this.inviteBundleJustImported && this.userPsk && !this.hasLiveAppKey() && this.meta.user_hash) {
+        bootstrappedTag0 = await this.runTag0DeviceBootstrap({
+          userHash: this.meta.user_hash,
+          role: this.meta.role,
+          hasExistingKeyVersion1: Boolean(data.has_key_version_1 || this.liveAppKeys.has(1)),
+        }).catch((err) => {
+          if (isTeleportSecurityError(err)) throw err;
+          return false;
+        });
+        if (bootstrappedTag0) {
+          this.inviteBundleJustImported = false;
+        }
+      }
     }
 
     this.initDataExchanged = true;
@@ -2087,6 +2302,7 @@ export class TelePortClientKeyring {
     await this.init();
     await this.syncClockOffsetOnce();
     const deviceKeys = dev || (await this.ensureDeviceKeypair());
+    const inviteTok = this.readPendingInviteToken();
     const res = await fetch('/api/auth/tma-session', {
       method: 'POST',
       headers: {
@@ -2099,6 +2315,7 @@ export class TelePortClientKeyring {
         device_id: deviceKeys.device_id,
         platform: deviceKeys.platform,
         device_name: deviceKeys.device_name,
+        ...(inviteTok ? { invite_token: inviteTok } : {}),
       }),
     });
 
@@ -2121,6 +2338,7 @@ export class TelePortClientKeyring {
     if (!res.ok || !data || !data.ok) {
       return { ok: false, mode: 'tma' };
     }
+    this.clearPendingInviteToken();
 
     const token = data.session_token || data.sessionToken || '';
     if (token) {
@@ -2159,10 +2377,26 @@ export class TelePortClientKeyring {
         role: this.meta.role,
         hasExistingKeyVersion1: Boolean(data.has_key_version_1 || this.liveAppKeys.has(1)),
       });
+      if (bootstrappedTag0) {
+        this.inviteBundleJustImported = false;
+      }
     } else if (this.deviceRegisteredOnServer !== false || this.hasUserPrivateKey() || this.liveAppKeys.size > 0) {
       await this.refreshSelfEnvelopes().catch((err) => {
         if (isTeleportSecurityError(err)) throw err;
       });
+      if (this.inviteBundleJustImported && this.userPsk && !this.hasLiveAppKey() && this.meta.user_hash) {
+        bootstrappedTag0 = await this.runTag0DeviceBootstrap({
+          userHash: this.meta.user_hash,
+          role: this.meta.role,
+          hasExistingKeyVersion1: Boolean(data.has_key_version_1 || this.liveAppKeys.has(1)),
+        }).catch((err) => {
+          if (isTeleportSecurityError(err)) throw err;
+          return false;
+        });
+        if (bootstrappedTag0) {
+          this.inviteBundleJustImported = false;
+        }
+      }
     }
 
     // Nur bei bereits registriertem Gerät die Ed25519-Challenge ausführen (verhindert 403 DEVICE_OR_USER_REVOKED bei neuen Browsern)
@@ -2281,6 +2515,18 @@ export class TelePortClientKeyring {
         }
       }
 
+      let reg_mac_b64u = '';
+      const pinnedAdminPub = String(this.meta.pinned_admin_ed25519_pubkey || '').trim();
+      if (effectiveUserPsk && pinnedAdminPub && /^[A-Za-z0-9_-]{43}$/.test(pinnedAdminPub)) {
+        reg_mac_b64u = await computeInviteRegMacB64u({
+          userPsk32: effectiveUserPsk,
+          deviceId: dev.device_id,
+          devicePubKeyB64u: dev.ed25519_pub_b64u,
+          deviceEncPubKeyB64u: dev.x25519_pub_b64u,
+          adminEd25519PubKeyB64u: pinnedAdminPub,
+        });
+      }
+
       const res = await this.fetchWithKeyringAuth('/api/v1/auth/bootstrap-device', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -2291,6 +2537,7 @@ export class TelePortClientKeyring {
           device_pubkey_b64u: dev.ed25519_pub_b64u,
           enc_pub_key: dev.x25519_pub_b64u,
           enc_key_sig_b64u: dev.enc_key_sig_b64u,
+          reg_mac_b64u: reg_mac_b64u || undefined,
           wrapped_user_key_b64u,
           wrapped_app_key_b64u: wrapped_app_key_v1_b64u || '',
           wrapped_app_keys,
@@ -3105,17 +3352,21 @@ export class TelePortClientKeyring {
     try {
       phoneEphPrivBytes = randomBytes(32);
       const phoneEphPubB64u = bytesToBase64Url(deriveX25519PublicKey(phoneEphPrivBytes));
-      if (parsed.pair_psk_b64u) {
-        const candidate = base64UrlToBytes(parsed.pair_psk_b64u);
-        if (candidate.byteLength !== 32) {
-          candidate.fill(0);
-          throw new TeleportSecurityError(
-            'INVALID_PAIR_PSK',
-            'Ungültiger pair_psk im QR-Fragment (erwartet 32 Bytes).'
-          );
-        }
-        parsedPairPsk = candidate;
+      if (!parsed.pair_psk_b64u) {
+        throw new TeleportSecurityError(
+          'MISSING_PAIR_PSK',
+          'Fehlender pair_psk im Kopplungs-Link (#fragment). Bitte den QR-Code scannen oder den vollständigen Kopplungs-Link vom 2. Gerät einfügen (nicht nur den 8-stelligen Code).'
+        );
       }
+      const candidate = base64UrlToBytes(parsed.pair_psk_b64u);
+      if (candidate.byteLength !== 32) {
+        candidate.fill(0);
+        throw new TeleportSecurityError(
+          'INVALID_PAIR_PSK',
+          'Ungültiger pair_psk im QR-Fragment (erwartet 32 Bytes).'
+        );
+      }
+      parsedPairPsk = candidate;
 
       const res = await this.fetchWithKeyringAuth('/api/v1/pairing/lookup', {
         method: 'POST',

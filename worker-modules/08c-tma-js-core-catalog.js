@@ -2406,18 +2406,57 @@
       }
       window.toggleDeviceOnboardingImportClient = toggleDeviceOnboardingImportClient;
 
-      async function submitDeviceOnboardingManualKeyClient(ev) {
+      async function submitDeviceOnboardingManualKeyClient(ev, directRawValue) {
         if (ev && typeof ev.preventDefault === "function") ev.preventDefault();
         if (_tpDeviceOnboardingState.importBusy) return;
         const keyInp = document.getElementById("tpOnboardManualKeyInp");
         const verInp = document.getElementById("tpOnboardManualKeyVerInp");
-        const rawKey = String(keyInp?.value || "").trim();
+        const rawKey = String(directRawValue !== undefined ? directRawValue : (keyInp?.value || "")).trim();
         const verRaw = String(verInp?.value || "1").trim();
         if (keyInp) keyInp.value = "";
         if (!rawKey) {
           _tpDeviceOnboardingState.importKind = "err";
-          _tpDeviceOnboardingState.importMsg = "Bitte gib deinen 256-Bit Film-Schlüssel ein (43 Base64URL-Zeichen oder 64 Hex-Zeichen).";
+          _tpDeviceOnboardingState.importMsg = "Bitte gib deinen Einladungs-Code (TPKEY1:…) oder 256-Bit Film-Schlüssel ein.";
           refreshTeleportStatusAmpelBannerClient();
+          return;
+        }
+        const isTpKeyInvite = rawKey.startsWith("TPKEY1:") || rawKey.includes("tp_invite=");
+        if (isTpKeyInvite) {
+          if (!window.TelePortKeyring || typeof window.TelePortKeyring.importInviteBundleTpKey1 !== "function") {
+            _tpDeviceOnboardingState.importKind = "err";
+            _tpDeviceOnboardingState.importMsg = "Einladungs-Schlüssel-Import ist in diesem Browser-Modus gerade nicht verfügbar.";
+            refreshTeleportStatusAmpelBannerClient();
+            return;
+          }
+          _tpDeviceOnboardingState.importBusy = true;
+          _tpDeviceOnboardingState.importKind = "info";
+          _tpDeviceOnboardingState.importMsg = "Prüfe Einladungs-Schlüssel (TPKEY1) & verifiziere Gerät kryptografisch…";
+          refreshTeleportStatusAmpelBannerClient();
+          try {
+            const invRes = await window.TelePortKeyring.importInviteBundleTpKey1(rawKey, { autoBootstrap: true });
+            _tpDeviceOnboardingState.importBusy = false;
+            _tpDeviceOnboardingState.importKind = "ok";
+            _tpDeviceOnboardingState.importMsg = invRes.message || "Einladungs-Schlüssel gespeichert.";
+            if (invRes.hasLiveAppKey) {
+              stopDeviceOnboardingTimersClient();
+              _tpDeviceOnboardingState.importOpen = false;
+              showHudToast("✅ Einladungs-Schlüssel aktiv & Mediathek entschlüsselt!");
+            } else {
+              _tpDeviceOnboardingState.waitAutoEnabled = true;
+              _tpDeviceOnboardingState.waitMsg = "Gerät verifiziert (reg_mac) – warte auf „Schlüssel verteilen“ im Setup Studio…";
+              syncDeviceOnboardingAutoCheckClient();
+              showHudToast("✅ Einladungs-Schlüssel gespeichert & Gerät verifiziert!");
+            }
+            if (typeof window.syncTvReceiverLifecycleClient === "function") {
+              try { window.syncTvReceiverLifecycleClient(); } catch (_se) {}
+            }
+            refreshTeleportStatusAmpelBannerClient();
+          } catch (err) {
+            _tpDeviceOnboardingState.importBusy = false;
+            _tpDeviceOnboardingState.importKind = "err";
+            _tpDeviceOnboardingState.importMsg = String(err?.message || "Ungültiger Einladungs-Code (TPKEY1).");
+            refreshTeleportStatusAmpelBannerClient();
+          }
           return;
         }
         if (!/^[1-9]\\d{0,5}$/.test(verRaw)) {
@@ -2455,11 +2494,31 @@
           const rawMsg = String(err?.message || "");
           _tpDeviceOnboardingState.importMsg = rawMsg && !/[A-Z0-9_]{6,}/.test(rawMsg)
             ? rawMsg
-            : "Der eingegebene Schlüssel konnte nicht gelesen werden. Bitte prüfe, ob alle 43 Base64URL- oder 64 Hex-Zeichen vollständig kopiert wurden.";
+            : "Der eingegebene Schlüssel konnte nicht gelesen werden. Bitte prüfe, ob der TPKEY1-Code oder die 43 Base64URL-/64 Hex-Zeichen vollständig kopiert wurden.";
           refreshTeleportStatusAmpelBannerClient();
         }
       }
       window.submitDeviceOnboardingManualKeyClient = submitDeviceOnboardingManualKeyClient;
+
+      function scanDeviceOnboardingInviteQrClient() {
+        const tgApp = window.Telegram && window.Telegram.WebApp ? window.Telegram.WebApp : null;
+        if (tgApp && typeof tgApp.showScanQrPopup === "function") {
+          tgApp.showScanQrPopup({ text: "Scanne den Einladungs-QR-Code (TPKEY1) vom Admin" }, (scannedText) => {
+            if (scannedText) {
+              try { tgApp.closeScanQrPopup(); } catch (_e) {}
+              _tpDeviceOnboardingState.importOpen = true;
+              submitDeviceOnboardingManualKeyClient(null, scannedText);
+              return true;
+            }
+            return false;
+          });
+        } else {
+          _tpDeviceOnboardingState.importOpen = true;
+          refreshTeleportStatusAmpelBannerClient();
+          showHudToast("ℹ️ Kamera-QR-Scanner nur in der Telegram Mobile App – bitte TPKEY1-Code oder Link einfügen.");
+        }
+      }
+      window.scanDeviceOnboardingInviteQrClient = scanDeviceOnboardingInviteQrClient;
 
       async function checkDeviceOnboardingAdminGrantClient(opts) {
         const silent = Boolean(opts && opts.silent);
@@ -2567,14 +2626,16 @@
           pairPanelHtml = '<div class="tp-onboard-panel"><div class="tp-onboard-status-note is-err">' + esc(ob.pairingError) + '</div></div>';
         }
 
+        const hasTgQrScanner = Boolean(window.Telegram && window.Telegram.WebApp && typeof window.Telegram.WebApp.showScanQrPopup === "function");
         const importPanelHtml = ob.importOpen
           ? ('<form class="tp-onboard-panel" onsubmit="submitDeviceOnboardingManualKeyClient(event)">' +
               '<div class="tp-onboard-input-row">' +
-                '<input id="tpOnboardManualKeyInp" class="tp-onboard-input" type="password" autocomplete="off" spellcheck="false" placeholder="256-Bit Film-Schlüssel (43 Base64URL oder 64 Hex)" aria-label="256-Bit Film-Schlüssel" />' +
-                '<input id="tpOnboardManualKeyVerInp" class="tp-onboard-input" style="width:62px;flex-shrink:0;text-align:center" type="number" min="1" step="1" value="1" title="Schlüssel-Version" aria-label="Schlüssel-Version" />' +
+                '<input id="tpOnboardManualKeyInp" class="tp-onboard-input" type="password" autocomplete="off" spellcheck="false" placeholder="TPKEY1:… Einladungs-Code/Link oder 256-Bit Film-Schlüssel" aria-label="Einladungs-Code oder Film-Schlüssel" />' +
+                '<input id="tpOnboardManualKeyVerInp" class="tp-onboard-input" style="width:62px;flex-shrink:0;text-align:center" type="number" min="1" step="1" value="1" title="Schlüssel-Version (nur für rohen Film-Schlüssel)" aria-label="Schlüssel-Version" />' +
               '</div>' +
               '<div class="tp-onboard-actions">' +
-                '<button type="submit" class="btn green ui-inline" style="padding:6px 11px;font-size:12px"' + (ob.importBusy ? ' disabled' : '') + '>' + (ob.importBusy ? 'Speichere…' : 'Lokal speichern &amp; Filme laden') + '</button>' +
+                '<button type="submit" class="btn green ui-inline" style="padding:6px 11px;font-size:12px"' + (ob.importBusy ? ' disabled' : '') + '>' + (ob.importBusy ? 'Speichere…' : 'Code prüfen &amp; speichern') + '</button>' +
+                (hasTgQrScanner ? '<button type="button" class="btn blue ui-inline" style="padding:6px 10px;font-size:12px" onclick="scanDeviceOnboardingInviteQrClient()">QR scannen</button>' : '') +
                 '<button type="button" class="btn ui-inline" style="padding:6px 10px;font-size:12px" onclick="toggleDeviceOnboardingImportClient()">Schließen</button>' +
               '</div>' +
               (ob.importMsg ? ('<div class="tp-onboard-status-note ' + (ob.importKind === 'ok' ? 'is-ok' : (ob.importKind === 'err' ? 'is-err' : '')) + '">' + esc(ob.importMsg) + '</div>') : '') +
@@ -2618,16 +2679,17 @@
                 '<div class="tp-onboard-step-head">' +
                   '<span class="tp-onboard-step-num">2</span>' +
                   '<div>' +
-                    '<div class="tp-onboard-step-title">Schlüssel direkt lokal importieren</div>' +
-                    '<div class="tp-onboard-step-tag">Admin-Schnellweg</div>' +
+                    '<div class="tp-onboard-step-title">Schlüssel direkt lokal importieren (TPKEY1 / Film-Schlüssel)</div>' +
+                    '<div class="tp-onboard-step-tag">Ersteinrichtung · QR / Code</div>' +
                   '</div>' +
                 '</div>' +
-                '<div class="tp-onboard-step-desc" style="margin-top:7px">Falls du deinen 256-Bit Film-Schlüssel bereits vorliegen hast, kannst du ihn hier direkt im Browser speichern. Der Katalog startet danach sofort automatisch.</div>' +
+                '<div class="tp-onboard-step-desc" style="margin-top:7px">Füge den vom Admin erhaltenen <b>TPKEY1-Code</b> (oder QR-Code) ein, um dieses Gerät quantensicher zu verifizieren – oder importiere direkt einen 256-Bit Film-Schlüssel.</div>' +
                 importPanelHtml +
               '</div>' +
               (!ob.importOpen ? (
                 '<div class="tp-onboard-actions">' +
-                  '<button type="button" class="btn amber ui-inline" style="padding:7px 12px;font-size:12px" onclick="toggleDeviceOnboardingImportClient()">' + uiIcoClient("key", "ui-ico-xs") + '<span>Schlüssel eingeben</span></button>' +
+                  '<button type="button" class="btn amber ui-inline" style="padding:7px 12px;font-size:12px" onclick="toggleDeviceOnboardingImportClient()">' + uiIcoClient("key", "ui-ico-xs") + '<span>Code / Schlüssel eingeben</span></button>' +
+                  (hasTgQrScanner ? '<button type="button" class="btn blue ui-inline" style="padding:7px 11px;font-size:12px" onclick="scanDeviceOnboardingInviteQrClient()"><span>QR scannen</span></button>' : '') +
                 '</div>'
               ) : '') +
             '</div>' +

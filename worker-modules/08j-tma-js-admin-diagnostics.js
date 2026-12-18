@@ -7862,7 +7862,7 @@
         const inp = document.getElementById("tpV1PhonePairCodeInp");
         const rawVal = overrideInput || String(inp?.value || "").trim();
         if (!rawVal) {
-          showHudToast("⚠️ Bitte 8-stelligen Code eingeben oder QR-Code scannen.");
+          showHudToast("⚠️ Bitte vollständigen Kopplungs-Link (#c=…&p=…) einfügen oder QR-Code scannen.");
           return;
         }
         _tpV1ActionInFlight = true;
@@ -7889,16 +7889,28 @@
 
       function scanTpV1QrWithTelegramClient() {
         if (tg && typeof tg.showScanQrPopup === "function") {
-          tg.showScanQrPopup({ text: "Scanne den QR-Code auf deinem Fernseher" }, (scannedText) => {
+          tg.showScanQrPopup({ text: "Scanne TV-Kopplungs-QR oder Einladungs-QR (TPKEY1)" }, (scannedText) => {
             if (scannedText) {
               try { tg.closeScanQrPopup(); } catch (_e) {}
-              runTpV1PhoneLookupClient(scannedText);
+              const cleanScan = String(scannedText || "").trim();
+              if ((cleanScan.startsWith("TPKEY1:") || cleanScan.includes("tp_invite=")) && window.TelePortKeyring && typeof window.TelePortKeyring.importInviteBundleTpKey1 === "function") {
+                window.TelePortKeyring.importInviteBundleTpKey1(cleanScan, { autoBootstrap: true }).then((invRes) => {
+                  showHudToast("✅ " + (invRes.message || "Einladungs-Schlüssel gespeichert."));
+                  if (typeof refreshTeleportStatusAmpelBannerClient === "function") {
+                    try { refreshTeleportStatusAmpelBannerClient(); } catch (_re) {}
+                  }
+                }).catch((err) => {
+                  showHudToast("⛔ " + (err?.message || "Ungültiger Einladungs-QR."));
+                });
+                return true;
+              }
+              runTpV1PhoneLookupClient(cleanScan);
               return true;
             }
             return false;
           });
         } else {
-          showHudToast("ℹ️ QR-Scanner nur in der Telegram Mobile App verfügbar – bitte 8-stelligen Code eingeben.");
+          showHudToast("ℹ️ QR-Scanner nur in der Telegram Mobile App verfügbar – bitte vollständigen Kopplungs-Link vom 2. Gerät einfügen.");
         }
       }
 
@@ -8204,20 +8216,26 @@
             ) : tab === "pair_phone" ? (
               '<div style="display:flex;flex-direction:column;gap:12px">' +
                 '<div class="tp-overlay-guide" style="margin-bottom:0">' +
-                  '<b>1-Scan-Freigabe ohne Tippen:</b> Scanne den QR-Code auf deinem Fernseher oder gib den 8-stelligen Code ein. Dein Handy prüft zuerst die kryptografische Gerätesignatur (<code>TP_ENC_BIND</code>) und zeigt den <b>5-stelligen SAS-Vergleichscode</b>.' +
+                  '<b>Sichere 2-Geräte-Freigabe (V1.4):</b> Scanne den QR-Code auf deinem 2. Gerät (in Telegram) oder klicke dort auf <b>Link kopieren</b> und füge den vollständigen Kopplungs-Link (<code>#c=…&amp;p=…</code>) hier ein. Danach vergleichst du den <b>5-stelligen SAS-Code</b>.' +
                 '</div>' +
+                (window.TelePortNative && typeof window.TelePortNative.openNativeApprovePairingDialog === "function" && !(document.body && document.body.getAttribute("data-device") === "tv") ? (
+                  '<div class="tp-keyring-section is-emerald" style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap">' +
+                    '<div style="font-size:12px;color:var(--text);line-height:1.4;flex:1;min-width:190px"><b>Android-Tresor erkannt:</b> Schlüssel liegen sicher im nativen Hardware-KeyStore. Gib deinen Fire TV oder ein 2. Gerät direkt nativ frei.</div>' +
+                    '<button type="button" class="btn green" onclick="window.TelePortNative.openNativeApprovePairingDialog()">' + uiIcoClient("tv", "ui-ico-xs") + '<span>Nativ über Tresor freigeben</span></button>' +
+                  '</div>'
+                ) : '') +
                 '<div class="tp-keyring-section is-sky">' +
-                  '<label class="tp-overlay-label" for="tpV1PhonePairCodeInp">8-stelliger TV-Kopplungscode</label>' +
+                  '<label class="tp-overlay-label" for="tpV1PhonePairCodeInp">Kopplungs-Link (#c=…&amp;p=…) vom 2. Gerät</label>' +
                   '<div style="display:flex;gap:8px;flex-wrap:wrap">' +
-                    '<input id="tpV1PhonePairCodeInp" class="tma-input" placeholder="z. B. K7M9P2X4" maxlength="64" onkeydown="if(!event.isComposing&&event.keyCode!==229&&event.key===\\'Enter\\'){event.preventDefault();event.stopPropagation();runTpV1PhoneLookupClient();}" style="flex:1;min-width:170px;padding:9px 12px;font-family:monospace;font-size:14px;text-transform:uppercase;letter-spacing:1px" />' +
-                    '<button type="button" class="btn blue" onclick="runTpV1PhoneLookupClient()">' + uiIcoClient("search", "ui-ico-xs") + '<span>Code prüfen</span></button>' +
+                    '<input id="tpV1PhonePairCodeInp" class="tma-input" type="text" autocomplete="off" spellcheck="false" placeholder="https://…#c=K7M9P2X4&amp;p=… (Link vom 2. Gerät einfügen)" maxlength="1024" onkeydown="if(!event.isComposing&&event.keyCode!==229&&event.key===\\'Enter\\'){event.preventDefault();event.stopPropagation();runTpV1PhoneLookupClient();}" style="flex:1;min-width:190px;padding:9px 12px;font-family:monospace;font-size:12.5px" />' +
+                    '<button type="button" class="btn blue" onclick="runTpV1PhoneLookupClient()">' + uiIcoClient("search", "ui-ico-xs") + '<span>Link prüfen</span></button>' +
                     '<button type="button" class="btn green" onclick="scanTpV1QrWithTelegramClient()">' + uiIcoClient("phone", "ui-ico-xs") + '<span>QR scannen</span></button>' +
                   '</div>' +
                 '</div>' +
                 (lk ? (
                   '<div class="tp-keyring-sas-card">' +
                     '<div class="ui-inline" style="font-size:13px;font-weight:800;color:#34d399">' + uiIcoClient("check", "ui-ico-sm") + '<span>Ed25519-Gerätesignatur verifiziert: ' + esc(lk.device_name) + '</span></div>' +
-                    '<div style="font-size:12.5px;color:var(--text);font-weight:700;text-align:center">Stimmt dieser 5-stellige Sicherheitscode mit deinem Fernseher überein?</div>' +
+                    '<div style="font-size:12.5px;color:var(--text);font-weight:700;text-align:center">Stimmt dieser 5-stellige Sicherheitscode mit deinem 2. Gerät überein?</div>' +
                     '<div class="tp-v1-sas-code-box">' + esc(lk.sas_code) + '</div>' +
                     '<div class="tp-overlay-actions" style="justify-content:center;margin-top:4px">' +
                       '<button type="button" class="btn green" style="padding:9px 16px;font-size:13px" onclick="confirmTpV1SasAndCommitClient()">' + uiIcoClient("check", "ui-ico-sm") + '<span>Ja, Schlüssel übertragen</span></button>' +
@@ -8232,11 +8250,14 @@
                   '<div class="tp-keyring-empty">Erzeuge 8-stelligen Kopplungscode…</div>'
                 ) : (
                   '<div class="tp-keyring-section is-sky" style="text-align:center">' +
-                    '<div style="font-size:12.5px;color:var(--muted);line-height:1.45">Öffne auf deinem Smartphone <b>Keyring → TV freigeben</b> und gib diesen 8-stelligen Code ein oder öffne den Kopplungs-Link:</div>' +
+                    '<div style="font-size:12.5px;color:var(--muted);line-height:1.45">Öffne auf deinem Hauptgerät <b>Keyring → TV freigeben</b>, scanne diesen QR-Code oder füge den vollständigen Kopplungs-Link unten ein:</div>' +
+                    (tvSt.qr_url && typeof window.generateLocalQrSvgClient === "function" && (tvSt.status === "pending" || tvSt.status === "sas_ready") ? (
+                      '<div style="display:flex;justify-content:center;margin:8px 0"><div class="tp-onboard-qr-box">' + window.generateLocalQrSvgClient(tvSt.qr_url) + '</div></div>'
+                    ) : '') +
                     '<div class="tp-v1-sas-code-box">' + esc(tvSt.pairing_code) + '</div>' +
                     '<div class="tp-keyring-url-row">' +
                       '<span class="tp-keyring-url-text">' + esc(tvSt.qr_url) + '</span>' +
-                      '<button type="button" class="btn" style="padding:5px 10px;font-size:11.5px;flex-shrink:0" onclick="copyTpV1ActivePairingLinkClient()">Kopieren</button>' +
+                      '<button type="button" class="btn" style="padding:5px 10px;font-size:11.5px;flex-shrink:0" onclick="copyTpV1ActivePairingLinkClient()">Link kopieren</button>' +
                     '</div>' +
                     (tvSt.status === "sas_ready" && tvSt.sas_code ? (
                       '<div class="tp-keyring-sas-card is-amber" style="margin-top:4px">' +
@@ -8553,7 +8574,18 @@
       async function initAuthSession() {
         let bgAuthMePromise = null;
         if (typeof window !== "undefined" && window.TelePortKeyring) {
-          window.TelePortKeyring.bootstrapAndAuthenticate().then((_tpBoot) => {
+          const inviteFragTask = typeof window.TelePortKeyring.consumeInviteFromUrlFragment === "function"
+            ? window.TelePortKeyring.consumeInviteFromUrlFragment().then((fragRes) => {
+                if (fragRes && fragRes.imported) {
+                  showHudToast("✅ Einladungs-Schlüssel sicher im Tresor gespeichert!");
+                } else if (fragRes && fragRes.found && fragRes.error) {
+                  showHudToast("⚠️ Einladungs-Link ungültig: " + fragRes.error);
+                }
+              }).catch((err) => {
+                showHudToast("⛔ " + (err?.message || "Einladungs-Schlüssel abgelehnt."));
+              })
+            : Promise.resolve();
+          inviteFragTask.then(() => window.TelePortKeyring.bootstrapAndAuthenticate()).then((_tpBoot) => {
             if (typeof refreshTeleportStatusAmpelBannerClient === "function") {
               try { refreshTeleportStatusAmpelBannerClient(); } catch (_re) {}
             }
