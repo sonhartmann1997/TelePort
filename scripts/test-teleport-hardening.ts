@@ -27,6 +27,8 @@ import {
   encodeWrappedUserKeyPayload,
   wrapKeyEnvelopeV2,
 } from '../src/crypto/teleport-crypto-v2';
+import { TelePortCatalogSyncEngine } from '../src/catalog/teleport-catalog-sync';
+import { TelePortKeyring } from '../src/crypto/teleport-keyring';
 // eslint-disable-next-line @typescript-eslint/ban-ts-comment
 // @ts-ignore - ESM build script
 import { assembleWorkerFromModules, extractStaticTmaAssets } from './build-worker.mjs';
@@ -7099,6 +7101,136 @@ async function testItem16CalmStartupAndSettingsAmpelUx(): Promise<void> {
   }
 }
 
+async function testItem17ZeroLeakLocalCatalogSearchAndFts5Hardening(): Promise<void> {
+  const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+  const mod08c = fs.readFileSync(path.join(repoRoot, 'worker-modules/08c-tma-js-core-catalog.js'), 'utf8');
+  const mod08d = fs.readFileSync(path.join(repoRoot, 'worker-modules/08d-tma-js-hero-cinema-player.js'), 'utf8');
+  const mod08e = fs.readFileSync(path.join(repoRoot, 'worker-modules/08e-tma-js-detail-trailer.js'), 'utf8');
+  const localCatalogKt = fs.readFileSync(
+    path.join(repoRoot, 'android-app/app/src/main/java/com/teleport/app/TeleportLocalCatalogDb.kt'),
+    'utf8',
+  );
+  const mainActivityKt = fs.readFileSync(
+    path.join(repoRoot, 'android-app/app/src/main/java/com/teleport/app/MainActivity.kt'),
+    'utf8',
+  );
+
+  // 1. 32.757-Titel-Suche im Memory-Index (Titel, Originaltitel, Jahr, Genre, Typ, Umlaute, 40-Karten-Pagination)
+  const syncInst = new TelePortCatalogSyncEngine(TelePortKeyring);
+  const mapRef = (syncInst as unknown as { catalogMap: Map<string, Record<string, unknown>> }).catalogMap;
+  for (let i = 1; i <= 32757; i++) {
+    const isSeries = i % 5 === 0;
+    const yr = 1980 + (i % 46);
+    const genre = i % 7 === 0 ? 'Abenteuer' : (i % 3 === 0 ? 'Komödie' : 'Drama');
+    const title = i === 12345
+      ? 'Die Rückkehr der Gefährten'
+      : (i === 23456 ? 'Schatten über Berlin' : `Katalogtitel ${i}`);
+    const origTitle = i === 12345
+      ? 'Return of the Companions'
+      : (i === 23456 ? 'Shadows over Berlin' : `Original Title ${i}`);
+    const yearStr = String(yr);
+    const mediaType = isSeries ? 'tv' : 'movie';
+    const mediaId = `${mediaType === 'tv' ? 'tv' : 'm'}_${i}`;
+    mapRef.set(mediaId, {
+      media_id: mediaId,
+      tmdb_id: i,
+      media_type: mediaType,
+      revision_id: i,
+      key_version: 1,
+      is_deleted: 0,
+      updated_at: 1700000000 + i,
+      meta: {
+        title,
+        original_title: origTitle,
+        year: yr,
+        genres: [genre],
+      },
+      search_text: `${title} ${origTitle} ${yearStr} ${genre} ${isSeries ? 'serie serien tv show' : 'film filme movie spielfilm'}`.toLowerCase(),
+      search_text_ascii: `${title} ${origTitle} ${yearStr} ${genre} ${isSeries ? 'serie serien tv show' : 'film filme movie spielfilm'}`
+        .normalize('NFKD')
+        .replace(/[\u0300-\u036f]/g, '')
+        .toLowerCase(),
+      title_norm: title.normalize('NFKD').replace(/[\u0300-\u036f]/g, '').toLowerCase(),
+      orig_title_norm: origTitle.normalize('NFKD').replace(/[\u0300-\u036f]/g, '').toLowerCase(),
+      genres_norm: genre.normalize('NFKD').replace(/[\u0300-\u036f]/g, '').toLowerCase(),
+      year_str: yearStr,
+    });
+  }
+  assert.equal(syncInst.getLocalCatalogTotalCount(), 32757, 'Local catalog must report all 32,757 titles');
+
+  const t0 = performance.now();
+  const byTitleUmlaut = syncInst.searchLocalCatalog('Rueckkehr Gefaehrten');
+  const byOrigTitle = syncInst.searchLocalCatalog('Shadows over Berlin');
+  const byGenreAndYear = syncInst.searchLocalCatalog('Abenteuer 2024', { limit: 40, offset: 0 });
+  const byTypeAndPage2 = syncInst.searchLocalCatalog('Serie', { limit: 40, offset: 40 });
+  const elapsedMs = performance.now() - t0;
+
+  assert.equal(byTitleUmlaut.length, 1, 'German digraph Umlaut search must match Rückkehr / Gefährten');
+  assert.equal(byTitleUmlaut[0].tmdb_id, 12345);
+  assert.equal(byOrigTitle.length, 1, 'Original title search must match Shadows over Berlin');
+  assert.equal(byOrigTitle[0].tmdb_id, 23456);
+  assert.ok(byGenreAndYear.length > 0 && byGenreAndYear.length <= 40, 'Genre+Year search must be paginated to <= 40 items');
+  assert.ok(
+    byGenreAndYear.every((e) => Number(e.meta?.year) === 2024),
+    'Genre+Year search must match year 2024',
+  );
+  assert.equal(byTypeAndPage2.length, 40, 'Paged type search must return exact 40-item chunk');
+  assert.ok(
+    byTypeAndPage2.every((e) => e.media_type === 'tv'),
+    'Typ search ("Serie") must match tv entries',
+  );
+  assert.ok(elapsedMs < 3500, `4 local searches across 32,757 titles should complete quickly (took ${elapsedMs.toFixed(1)}ms)`);
+
+  // 2. Zero-Leak, 150ms Debounce, 40-Card Chunking, 0-Treffer Wunsch-Board CTA & No innerHTML in 08c/08d/08e
+  assert.ok(mod08c.includes('const TP_LOCAL_SEARCH_DEBOUNCE_MS = 150;'), '08c must define 150ms local search debounce');
+  assert.ok(mod08c.includes('const TP_CATALOG_RENDER_CHUNK_SIZE = 40;'), '08c must cap render chunks at 40 cards');
+  assert.ok(mod08c.includes('function isStrictLocalCatalogSearchActiveClient()'), '08c must expose strict Zero-Leak search gate');
+  assert.ok(
+    mod08c.includes('Diesen Film aufs ❤️ Wunsch-Board setzen'),
+    '08c must render 1-click empty-search wish-board button label',
+  );
+  assert.ok(
+    mod08c.includes('"v2|media_wishes|" + wishId + "|" + keyVersion') && mod08c.includes('/api/wishes'),
+    '08c wish-board CTA must E2E-encrypt with v2|media_wishes|<wish_id>|<key_version> and POST to /api/wishes',
+  );
+
+  assert.ok(mod08d.includes('hasStrictLocalCatalogFocus'), '08d onSearchInputFocus must enforce Zero-Leak local catalog gate');
+  assert.ok(mod08d.includes('hasStrictLocalCatalogLive'), '08d onSearchInputLive must enforce Zero-Leak local catalog gate');
+  assert.ok(mod08d.includes('TP_LOCAL_SEARCH_DEBOUNCE_MS'), '08d onSearchInputLive must use 150ms local debounce');
+
+  assert.ok(mod08e.includes('hasStrictLocalCatalogSearch'), '08e runSearch must enforce Zero-Leak local catalog gate');
+  assert.ok(mod08e.includes('hasStrictLocalCatalogMore'), '08e loadMoreResults must enforce Zero-Leak local catalog gate');
+  assert.ok(mod08e.includes('const TELEPORT_V1_PAGE_SIZE = 40;'), '08e must use 40-item local catalog page size');
+  assert.ok(mod08e.includes('buildEmptySearchWishBoardBtnHtmlClient'), '08e empty search view must mount wish-board CTA');
+  assert.ok(mod08e.includes('appendNextRenderChunk'), '08e renderDiscover must chunk DOM appends at <= 40 cards per frame');
+
+  for (const [label, src] of [
+    ['08c', mod08c],
+    ['08d', mod08d],
+    ['08e', mod08e],
+  ] as const) {
+    assert.ok(
+      !src.includes('.innerHTML') && !src.includes('.outerHTML') && !src.includes('.insertAdjacentHTML'),
+      `${label} must not use innerHTML/outerHTML/insertAdjacentHTML`,
+    );
+  }
+
+  // 3. Android SQLCipher FTS5 + Bridge Hardening
+  assert.ok(localCatalogKt.includes('const val DEFAULT_SEARCH_PAGE_SIZE = 40'), 'TeleportLocalCatalogDb must default to 40-item search chunks');
+  assert.ok(localCatalogKt.includes('idx_local_media_catalog_year_type'), 'TeleportLocalCatalogDb must create composite year+type index');
+  assert.ok(localCatalogKt.includes('bm25(media_catalog_fts, 0.0, 10.0, 8.0, 1.0, 4.0, 2.0)'), 'TeleportLocalCatalogDb must rank FTS5 hits via BM25');
+  assert.ok(localCatalogKt.includes('OR genres_text LIKE ?'), 'TeleportLocalCatalogDb LIKE fallback must include genres_text');
+  assert.ok(localCatalogKt.includes('mediaType: String? = null') && localCatalogKt.includes('genreFilter: String? = null'), 'TeleportLocalCatalogDb must support mediaType & genreFilter');
+  assert.ok(mainActivityKt.includes('fun searchLocalCatalogFiltered('), 'MainActivity must expose paginated filtered FTS5 search bridge');
+  assert.ok(mainActivityKt.includes('fun submitEncryptedWish('), 'MainActivity must expose native E2E-encrypted wish bridge');
+  assert.ok(
+    mainActivityKt.includes('aadUtf8 = "v2|media_wishes|$wishId|$keyVersion"') &&
+      mainActivityKt.includes('bucketSize = TeleportCryptoV2.BUCKET_SIZE_CATALOG'),
+    'MainActivity submitEncryptedWish must match V1.4-Final GCM v2 wish AAD & 1-KiB bucket',
+  );
+  console.log('✓ Item 17: Zero-Leak local search (32,757 titles), 150ms debounce, 40-card chunking, E2E wish CTA & Android FTS5 verified');
+}
+
 async function main(): Promise<void> {
   await testCrossChunkAes256CtrTs();
   await testServiceWorkerCrossChunkAndSafari206Probe();
@@ -7132,6 +7264,7 @@ async function main(): Promise<void> {
   await testItem14VipStreamsZeroKnowledgeAndFallbackHardening();
   await testItem15UnpairedBrowserOnboardingAndCallSuppression();
   await testItem16CalmStartupAndSettingsAmpelUx();
+  await testItem17ZeroLeakLocalCatalogSearchAndFts5Hardening();
   console.log('ALL TELEPORT HARDENING TS TESTS PASSED');
 }
 

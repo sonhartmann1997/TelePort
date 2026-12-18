@@ -7668,6 +7668,9 @@
         if (resolvedTab !== "pair_tv" && window.TelePortKeyring && typeof window.TelePortKeyring.stopNewDevicePairingPoll === "function") {
           window.TelePortKeyring.stopNewDevicePairingPoll();
         }
+        if (resolvedTab !== "recovery") {
+          _tpV1ModalState.exportedRecoveryCode = "";
+        }
         _tpV1ModalState.tab = resolvedTab;
         _tpV1ModalState.statusMsg = "";
         renderTeleportV1KeyringModalDom({ focusKey: "tab:" + _tpV1ModalState.tab });
@@ -7726,8 +7729,9 @@
         const str = String(rawText || "").trim();
         if (!str) return;
         const execCopyFallback = () => {
+          let ta = null;
           try {
-            const ta = document.createElement("textarea");
+            ta = document.createElement("textarea");
             ta.value = str;
             ta.setAttribute("readonly", "readonly");
             ta.style.cssText = "position:fixed;left:-9999px;top:0;opacity:0";
@@ -7735,12 +7739,17 @@
             ta.select();
             ta.setSelectionRange(0, str.length);
             const ok = Boolean(document.execCommand && document.execCommand("copy"));
-            ta.remove();
             if (ok) {
               showHudToast("✅ " + toastLabel + " in die Zwischenablage kopiert.");
               return true;
             }
-          } catch (_e) {}
+          } catch (_e) {
+          } finally {
+            if (ta) {
+              ta.value = "";
+              ta.remove();
+            }
+          }
           showHudToast("⚠️ Zwischenablage blockiert – bitte manuell markieren & kopieren.");
           return false;
         };
@@ -7754,6 +7763,15 @@
           }
         } catch (_e) {}
         execCopyFallback();
+      }
+
+      function copyTpV1ActivePairingLinkClient() {
+        const qrUrl = String(_tpV1ModalState.tvPairingState?.qr_url || "").trim();
+        if (!qrUrl) {
+          showHudToast("⚠️ Kein aktiver Kopplungs-Link vorhanden.");
+          return;
+        }
+        copyTpV1TextClient(qrUrl, "Kopplungs-Link");
       }
 
       async function refreshTpV1MyDevicesClient() {
@@ -7910,20 +7928,46 @@
         const passInp = document.getElementById("tpV1RecoveryPassInp");
         const cloudChk = document.getElementById("tpV1RecoveryCloudSyncChk");
         const pass = String(passInp?.value || "");
-        const saveCloud = Boolean(cloudChk?.checked);
+        const saveCloud = Boolean(cloudChk?.checked && !cloudChk?.disabled);
+        if (pass.trim().length < 10) {
+          if (passInp) passInp.value = "";
+          showHudToast("⚠️ Backup-Passwort muss mindestens 10 Zeichen lang sein.");
+          if (_tpV1ModalOpen && _tpV1ModalState.tab === "recovery") {
+            _tpV1ModalState.statusMsg = "⚠️ Backup-Passwort muss mindestens 10 Zeichen lang sein.";
+            renderTeleportV1KeyringModalDom();
+          }
+          return;
+        }
+        if (saveCloud && !(tg && tg.CloudStorage)) {
+          if (passInp) passInp.value = "";
+          showHudToast("⚠️ Telegram CloudStorage ist in diesem Browser nicht verfügbar.");
+          return;
+        }
         _tpV1ActionInFlight = true;
         try {
-          setBusyState(true, "🔐 Verschlüssele Schlüssel-Backup (PBKDF2 600.000 Iter. + AES-256-GCM)...");
+          setBusyState(true, "🔐 Verschlüssele Schlüssel-Backup (PBKDF2 600.000 Iter. + AES-256-GCM 0x02)...");
           const code = await window.TelePortKeyring.exportEncryptedRecoveryCode(pass, saveCloud);
           if (!_tpV1ModalOpen) return;
+          const hasFilmKey = typeof window.TelePortKeyring.hasLiveAppKey === "function"
+            ? window.TelePortKeyring.hasLiveAppKey()
+            : true;
           _tpV1ModalState.exportedRecoveryCode = code;
-          _tpV1ModalState.statusMsg = "✅ Recovery-Code erfolgreich erzeugt" + (saveCloud ? " & verschlüsselt in CloudStorage hinterlegt!" : "!");
+          _tpV1ModalState.statusMsg =
+            "✅ Recovery-Code (0x02) erfolgreich erzeugt" +
+            (saveCloud ? " & verschlüsselt in CloudStorage hinterlegt" : " (Offline inkl. 2-Stufen-PQ-Schutz)") +
+            (hasFilmKey ? "!" : " – Hinweis: enthält aktuell noch keinen Live-App-Key.");
           if (_tpV1ModalState.tab === "recovery") {
             renderTeleportV1KeyringModalDom();
           }
         } catch (err) {
-          showHudToast("⛔ " + (err?.message || "Export fehlgeschlagen."));
+          const msg = err?.message || "Export fehlgeschlagen.";
+          showHudToast("⛔ " + msg);
+          if (_tpV1ModalOpen && _tpV1ModalState.tab === "recovery") {
+            _tpV1ModalState.statusMsg = "⛔ " + msg;
+            renderTeleportV1KeyringModalDom();
+          }
         } finally {
+          if (passInp) passInp.value = "";
           setBusyState(false);
           _tpV1ActionInFlight = false;
         }
@@ -7935,6 +7979,11 @@
         const passInp = document.getElementById("tpV1RecoveryImportPassInp");
         const code = String(codeInp?.value || "").trim();
         const pass = String(passInp?.value || "");
+        if (!code || !pass.trim()) {
+          if (passInp) passInp.value = "";
+          showHudToast("⚠️ Bitte Recovery-Code und Backup-Passwort eingeben.");
+          return;
+        }
         _tpV1ActionInFlight = true;
         try {
           setBusyState(true, "🔓 Entschlüssele & importiere Recovery-Backup in Hardware-SecureStorage...");
@@ -7946,13 +7995,26 @@
             refreshTeleportStatusAmpelBannerClient();
           }
           if (_tpV1ModalOpen) {
-            _tpV1ModalState.statusMsg = "✅ Schlüssel-Backup erfolgreich importiert (Key-Version v" + payload.highest_seen_key_version + ") – Katalog-Synchronisierung gestartet!";
+            const importedKeysCount = payload?.live_app_keys && typeof payload.live_app_keys === "object"
+              ? Object.keys(payload.live_app_keys).length
+              : 0;
+            _tpV1ModalState.statusMsg =
+              "✅ Schlüssel-Backup erfolgreich importiert (" +
+              importedKeysCount +
+              " Live-App-Key(s), Key-Version v" +
+              Number(payload.highest_seen_key_version || 1) +
+              ") – Katalog-Synchronisierung gestartet!";
             if (_tpV1ModalState.tab === "recovery") {
               renderTeleportV1KeyringModalDom();
             }
           }
         } catch (err) {
-          showHudToast("⛔ " + (err?.message || "Import fehlgeschlagen."));
+          const msg = err?.message || "Import fehlgeschlagen.";
+          showHudToast("⛔ " + msg);
+          if (_tpV1ModalOpen && _tpV1ModalState.tab === "recovery") {
+            _tpV1ModalState.statusMsg = "⛔ " + msg;
+            renderTeleportV1KeyringModalDom();
+          }
         } finally {
           if (passInp) passInp.value = "";
           setBusyState(false);
@@ -7965,18 +8027,40 @@
         const keyInp = document.getElementById("tpV1ManualLiveKeyInp");
         const verInp = document.getElementById("tpV1ManualLiveKeyVerInp");
         const rawKey = String(keyInp?.value || "").trim();
-        const kv = Math.max(1, Number(verInp?.value || 1) || 1);
+        const verRaw = String(verInp?.value || "1").trim();
+        if (!rawKey) {
+          if (keyInp) keyInp.value = "";
+          showHudToast("⚠️ Bitte einen gültigen 256-Bit Live-App-Key (43 Base64URL- oder 64 Hex-Zeichen) eingeben.");
+          return;
+        }
+        if (!/^[1-9]\\d{0,5}$/.test(verRaw)) {
+          if (keyInp) keyInp.value = "";
+          showHudToast("⚠️ Ungültige Key-Version (nur ganze Zahlen >= 1 erlaubt).");
+          return;
+        }
+        const kv = Number(verRaw);
+        if (typeof window.TelePortKeyring.importManualLiveAppKey !== "function") {
+          if (keyInp) keyInp.value = "";
+          showHudToast("⛔ Lokaler Live-App-Key-Import ist in dieser Client-Version nicht verfügbar.");
+          return;
+        }
+        const currentHighest = typeof window.TelePortKeyring.getHighestSeenKeyVersion === "function"
+          ? Number(window.TelePortKeyring.getHighestSeenKeyVersion() || 0)
+          : 0;
+        if (kv > Math.max(1, currentHighest) + 1 && typeof showCustomConfirm === "function") {
+          const confirmedJump = await showCustomConfirm(
+            "Du importierst Key-Version v" + kv + " (lokal bekannt: v" + Math.max(1, currentHighest) + "). Eine zu hohe Versionsnummer blockiert Syncs mit älteren Server-Versionen (Anti-Rollback). Wirklich als v" + kv + " speichern?",
+            "⚠️ Key-Version bestätigen"
+          );
+          if (!confirmedJump) {
+            if (keyInp) keyInp.value = "";
+            return;
+          }
+        }
         _tpV1ActionInFlight = true;
         try {
           setBusyState(true, "🔑 Speichere Live-App-Key lokal & starte Katalog-Synchronisierung…");
-          let res;
-          if (typeof window.TelePortKeyring.importManualLiveAppKey === "function") {
-            res = await window.TelePortKeyring.importManualLiveAppKey(rawKey, kv);
-          } else {
-            window.TelePortKeyring.setMonotonicLiveAppKey(kv, rawKey);
-            await window.TelePortKeyring.persistToHardwareStorage();
-            res = { keyVersion: kv, highestKeyVersion: kv };
-          }
+          const res = await window.TelePortKeyring.importManualLiveAppKey(rawKey, kv);
           if (keyInp) keyInp.value = "";
           showHudToast("🔑 Live-App-Key v" + res.keyVersion + " lokal gespeichert – Katalog wird entschlüsselt…");
           if (typeof refreshTeleportStatusAmpelBannerClient === "function") {
@@ -7989,7 +8073,12 @@
             }
           }
         } catch (err) {
-          showHudToast("⛔ " + (err?.message || "Live-App-Key konnte nicht importiert werden."));
+          const msg = err?.message || "Live-App-Key konnte nicht importiert werden.";
+          showHudToast("⛔ " + msg);
+          if (_tpV1ModalOpen && _tpV1ModalState.tab === "recovery") {
+            _tpV1ModalState.statusMsg = "⛔ " + msg;
+            renderTeleportV1KeyringModalDom();
+          }
         } finally {
           if (keyInp) keyInp.value = "";
           setBusyState(false);
@@ -8031,6 +8120,12 @@
 
         const kr = window.TelePortKeyring;
         const hasHwSec = typeof window.isBotApi90SecureStorageAvailable === "function" && window.isBotApi90SecureStorageAvailable();
+        const hasCloudStorage = Boolean(tg && tg.CloudStorage);
+        const isNativeBridge = Boolean(
+          window.TelePortCatalog &&
+          typeof window.TelePortCatalog.isNativeBridgeActive === "function" &&
+          window.TelePortCatalog.isNativeBridgeActive()
+        );
         const meta = kr ? kr.getMeta() : { highest_seen_key_version: 0, pinned_admin_ed25519_pubkey: "" };
         const tab = _tpV1ModalState.tab;
         const tvSt = _tpV1ModalState.tvPairingState;
@@ -8141,7 +8236,7 @@
                     '<div class="tp-v1-sas-code-box">' + esc(tvSt.pairing_code) + '</div>' +
                     '<div class="tp-keyring-url-row">' +
                       '<span class="tp-keyring-url-text">' + esc(tvSt.qr_url) + '</span>' +
-                      '<button type="button" class="btn" style="padding:5px 10px;font-size:11.5px;flex-shrink:0" onclick="copyTpV1TextClient(\\'' + escJs(tvSt.qr_url) + '\\',\\'Kopplungs-Link\\')">Kopieren</button>' +
+                      '<button type="button" class="btn" style="padding:5px 10px;font-size:11.5px;flex-shrink:0" onclick="copyTpV1ActivePairingLinkClient()">Kopieren</button>' +
                     '</div>' +
                     (tvSt.status === "sas_ready" && tvSt.sas_code ? (
                       '<div class="tp-keyring-sas-card is-amber" style="margin-top:4px">' +
@@ -8160,13 +8255,13 @@
             ) : (
               '<div style="display:flex;flex-direction:column;gap:12px">' +
                 '<div class="tp-overlay-guide" style="margin-bottom:0">' +
-                  '<b>Ende-zu-Ende-verschlüsseltes Schlüssel-Backup:</b> Sichert deine <code>Live-App-Keys</code>, deinen <code>User-Private-Key</code>, den gepinnten Admin-Key sowie <code>beacon_chat_id</code> &amp; eigene API-Daten mit <code>PBKDF2</code> (600.000 Iter.) + <code>AES-256-GCM</code> für einen 0-Worker-Kaltstart.' +
+                  '<b>Ende-zu-Ende-verschlüsseltes Schlüssel-Backup (0x02):</b> Sichert deine <code>Live-App-Keys</code>, deinen <code>User-Private-Key</code>, den gepinnten Admin-Key sowie <code>beacon_chat_id</code> &amp; eigene API-Daten mit <code>PBKDF2</code> (600.000 Iter.) + <code>HKDF/kcommit</code> + <code>AES-256-GCM</code> (1-KiB-Padding) für einen 0-Worker-Kaltstart.' +
                 '</div>' +
                 '<div class="tp-keyring-section is-sky">' +
                   '<div class="tp-keyring-section-title" style="color:#38bdf8">' + uiIcoClient("save", "ui-ico-xs") + '<span>Recovery-Code exportieren</span></div>' +
-                  '<input id="tpV1RecoveryPassInp" class="tma-input" type="password" placeholder="Backup-Passwort wählen (mind. 6 Zeichen)..." onkeydown="if(!event.isComposing&&event.keyCode!==229&&event.key===\\'Enter\\'){event.preventDefault();event.stopPropagation();exportTpV1RecoveryCodeClient();}" style="padding:8px 10px;font-size:12.5px" />' +
-                  '<label style="display:flex;align-items:center;gap:7px;font-size:12px;color:var(--text);cursor:pointer">' +
-                    '<input id="tpV1RecoveryCloudSyncChk" type="checkbox" /> <span>Zusätzlich verschlüsselt in Telegram CloudStorage sichern</span>' +
+                  '<input id="tpV1RecoveryPassInp" class="tma-input" type="password" autocomplete="new-password" spellcheck="false" placeholder="Backup-Passwort wählen (mind. 10 Zeichen)..." onkeydown="if(!event.isComposing&&event.keyCode!==229&&event.key===\\'Enter\\'){event.preventDefault();event.stopPropagation();exportTpV1RecoveryCodeClient();}" style="padding:8px 10px;font-size:12.5px" />' +
+                  '<label style="display:flex;align-items:center;gap:7px;font-size:12px;color:' + (hasCloudStorage ? 'var(--text)' : 'var(--muted)') + ';cursor:' + (hasCloudStorage ? 'pointer' : 'not-allowed') + '">' +
+                    '<input id="tpV1RecoveryCloudSyncChk" type="checkbox" ' + (hasCloudStorage ? '' : 'disabled') + ' /> <span>' + (hasCloudStorage ? 'Zusätzlich verschlüsselt in Telegram CloudStorage sichern (ohne user_psk)' : 'Telegram CloudStorage nur innerhalb der Telegram-App verfügbar') + '</span>' +
                   '</label>' +
                   '<div class="tp-overlay-actions" style="justify-content:flex-start;margin-top:2px">' +
                     '<button type="button" class="btn green" onclick="exportTpV1RecoveryCodeClient()">' + uiIcoClient("lock", "ui-ico-xs") + '<span>Recovery-Code erzeugen</span></button>' +
@@ -8175,13 +8270,13 @@
                     ) : '') +
                   '</div>' +
                   (_tpV1ModalState.exportedRecoveryCode ? (
-                    '<textarea id="tpV1ExportedRecoveryOut" readonly class="tma-input" style="width:100%;height:74px;font-family:monospace;font-size:11px;padding:8px" onclick="this.select()">' + esc(_tpV1ModalState.exportedRecoveryCode) + '</textarea>'
+                    '<textarea id="tpV1ExportedRecoveryOut" readonly autocomplete="off" spellcheck="false" class="tma-input" style="width:100%;height:74px;font-family:monospace;font-size:11px;padding:8px" onclick="this.select()">' + esc(_tpV1ModalState.exportedRecoveryCode) + '</textarea>'
                   ) : '') +
                 '</div>' +
                 '<div class="tp-keyring-section is-emerald">' +
                   '<div class="tp-keyring-section-title" style="color:#34d399">' + uiIcoClient("key", "ui-ico-xs") + '<span>Recovery-Code importieren (0-Worker-Kaltstart)</span></div>' +
-                  '<textarea id="tpV1RecoveryImportCodeInp" class="tma-input" placeholder="TPR1-..." style="width:100%;height:64px;font-family:monospace;font-size:11px;padding:8px"></textarea>' +
-                  '<input id="tpV1RecoveryImportPassInp" class="tma-input" type="password" placeholder="Backup-Passwort zum Entschlüsseln..." onkeydown="if(!event.isComposing&&event.keyCode!==229&&event.key===\\'Enter\\'){event.preventDefault();event.stopPropagation();importTpV1RecoveryCodeClient();}" style="padding:8px 10px;font-size:12.5px" />' +
+                  '<textarea id="tpV1RecoveryImportCodeInp" autocomplete="off" spellcheck="false" class="tma-input" placeholder="TPR1-..." style="width:100%;height:64px;font-family:monospace;font-size:11px;padding:8px"></textarea>' +
+                  '<input id="tpV1RecoveryImportPassInp" class="tma-input" type="password" autocomplete="off" spellcheck="false" placeholder="Backup-Passwort zum Entschlüsseln..." onkeydown="if(!event.isComposing&&event.keyCode!==229&&event.key===\\'Enter\\'){event.preventDefault();event.stopPropagation();importTpV1RecoveryCodeClient();}" style="padding:8px 10px;font-size:12.5px" />' +
                   '<div class="tp-overlay-actions" style="justify-content:flex-start;margin-top:2px">' +
                     '<button type="button" class="btn blue" onclick="importTpV1RecoveryCodeClient()">' + uiIcoClient("unlock", "ui-ico-xs") + '<span>Schlüssel-Backup importieren</span></button>' +
                   '</div>' +
@@ -8190,9 +8285,9 @@
                   '<div class="tp-keyring-section-title" style="color:#38bdf8">' + uiIcoClient("lock", "ui-ico-xs") + '<span>Live-App-Key direkt importieren (Zero-Knowledge)</span></div>' +
                   '<div style="display:flex;gap:8px;flex-wrap:wrap">' +
                     '<input id="tpV1ManualLiveKeyInp" class="tma-input" type="password" autocomplete="off" spellcheck="false" placeholder="256-Bit Live-App-Key (43 Base64URL- oder 64 Hex-Zeichen)..." onkeydown="if(!event.isComposing&&event.keyCode!==229&&event.key===\\'Enter\\'){event.preventDefault();event.stopPropagation();importTpV1ManualLiveAppKeyClient();}" style="flex:1;min-width:200px;font-family:monospace;font-size:11.5px;padding:8px 10px" />' +
-                    '<input id="tpV1ManualLiveKeyVerInp" class="tma-input" type="number" min="1" step="1" value="' + Number(meta.highest_seen_key_version || 1) + '" title="Key-Version" style="width:76px;font-size:12px;padding:8px 10px" />' +
+                    '<input id="tpV1ManualLiveKeyVerInp" class="tma-input" type="number" min="1" max="1000" step="1" value="' + Number(meta.highest_seen_key_version || 1) + '" title="Key-Version" style="width:76px;font-size:12px;padding:8px 10px" />' +
                   '</div>' +
-                  '<div style="font-size:11px;color:var(--muted)">Bleibt ausschließlich im lokalen Browser-Tresor und startet bei leerem Katalog sofort den vollständigen Neu-Sync.</div>' +
+                  '<div style="font-size:11px;color:var(--muted)">Bleibt ausschließlich im lokalen Browser-Tresor (0 Netzwerk-Transfer) und startet sofort den Katalog-Sync.' + (isNativeBridge ? ' Hinweis: In der Android-APK verwaltet der native Hardware-Keystore die Film-Schlüssel getrennt von der WebView.' : '') + '</div>' +
                   '<div class="tp-overlay-actions" style="justify-content:flex-start;margin-top:2px">' +
                     '<button type="button" class="btn green" onclick="importTpV1ManualLiveAppKeyClient()">' + uiIcoClient("key", "ui-ico-xs") + '<span>Live-App-Key speichern &amp; Katalog laden</span></button>' +
                   '</div>' +
@@ -8242,6 +8337,7 @@
         window.switchTpV1KeyringTabClient = switchTpV1KeyringTabClient;
         window.closeTeleportV1KeyringModalClient = closeTeleportV1KeyringModalClient;
         window.copyTpV1TextClient = copyTpV1TextClient;
+        window.copyTpV1ActivePairingLinkClient = copyTpV1ActivePairingLinkClient;
         window.refreshTpV1MyDevicesClient = refreshTpV1MyDevicesClient;
         window.removeTpV1DeviceClient = removeTpV1DeviceClient;
         window.startTpV1TvPairingModeClient = startTpV1TvPairingModeClient;

@@ -103,6 +103,14 @@ export interface TelePortNativeBridgeApi {
   getLocalMediaDetail?: (mediaId: string) => string;
   getLocalMediaSources?: (mediaId: string, season: number, episode: number) => string;
   searchLocalCatalog?: (query: string, limit: number) => string;
+  searchLocalCatalogFiltered?: (
+    query: string,
+    mediaType: string,
+    genre: string,
+    limit: number,
+    offset: number
+  ) => string;
+  submitEncryptedWish?: (title: string, mediaType: string) => string;
   triggerCatalogDeltaSync?: () => void;
   clearWebViewUiCache?: () => boolean;
   openNativeSasPairingOverlay?: () => void;
@@ -278,6 +286,10 @@ export interface DecryptedCatalogEntry {
   quality_badges: CatalogQualityBadges;
   search_norm: string;
   search_de_norm: string;
+  title_norm?: string;
+  orig_title_norm?: string;
+  genres_norm?: string;
+  year_str?: string;
 }
 
 export interface CatalogQualityBadges {
@@ -1395,7 +1407,7 @@ export class TelePortCatalogSyncEngine {
       backdrop_path: backdropRaw || undefined,
       vote_average: Number(rawMeta.vote_average ?? rawRow.rating ?? 0) || undefined,
     };
-    const searchFields = this.buildSearchableStrings(meta);
+    const searchFields = this.buildSearchableStrings(meta, mediaType);
     return {
       media_id: mediaId,
       tmdb_id: Number.isFinite(tmdbId) ? tmdbId : 0,
@@ -1407,6 +1419,10 @@ export class TelePortCatalogSyncEngine {
       quality_badges: extractQualityBadgesFromCatalogMeta(meta),
       search_norm: searchFields.norm,
       search_de_norm: searchFields.deNorm,
+      title_norm: searchFields.titleNorm,
+      orig_title_norm: searchFields.origTitleNorm,
+      genres_norm: searchFields.genresNorm,
+      year_str: searchFields.yearStr,
     };
   }
 
@@ -1548,11 +1564,15 @@ export class TelePortCatalogSyncEngine {
     this.catalogMap.clear();
     for (const row of catalogRows) {
       if (!row || !row.media_id) continue;
-      if (!row.search_norm || !row.quality_badges) {
-        row.quality_badges = extractQualityBadgesFromCatalogMeta(row.meta);
-        const searchFields = this.buildSearchableStrings(row.meta);
+      if (!row.search_norm || !row.quality_badges || row.title_norm === undefined) {
+        row.quality_badges = row.quality_badges || extractQualityBadgesFromCatalogMeta(row.meta);
+        const searchFields = this.buildSearchableStrings(row.meta, row.media_type);
         row.search_norm = searchFields.norm;
         row.search_de_norm = searchFields.deNorm;
+        row.title_norm = searchFields.titleNorm;
+        row.orig_title_norm = searchFields.origTitleNorm;
+        row.genres_norm = searchFields.genresNorm;
+        row.year_str = searchFields.yearStr;
       }
       this.catalogMap.set(row.media_id, row);
     }
@@ -1723,13 +1743,24 @@ export class TelePortCatalogSyncEngine {
     });
   }
 
-  private buildSearchableStrings(meta: CatalogMetaPayload): {
+  private buildSearchableStrings(
+    meta: CatalogMetaPayload,
+    mediaType?: MediaType
+  ): {
     norm: string;
     deNorm: string;
+    titleNorm: string;
+    origTitleNorm: string;
+    genresNorm: string;
+    yearStr: string;
   } {
     const parts: string[] = [];
-    if (meta.title) parts.push(String(meta.title));
-    if (meta.original_title) parts.push(String(meta.original_title));
+    const titleStr = String(meta.title || (meta as Record<string, unknown>).name || '').trim();
+    const origTitleStr = String(
+      meta.original_title || (meta as Record<string, unknown>).original_name || ''
+    ).trim();
+    if (titleStr) parts.push(titleStr);
+    if (origTitleStr) parts.push(origTitleStr);
     if (Array.isArray(meta.alt_titles)) parts.push(...meta.alt_titles.map(String));
     const rawMeta = meta as Record<string, unknown>;
     const resolvedYear = String(
@@ -1738,20 +1769,35 @@ export class TelePortCatalogSyncEngine {
         String(rawMeta.release_date || rawMeta.first_air_date || '').slice(0, 4) ||
         ''
     ).trim();
-    if (resolvedYear && /^\d{4}$/.test(resolvedYear)) {
-      parts.push(resolvedYear);
-    } else if (meta.year) {
-      parts.push(String(meta.year));
+    const yearStr = /^\d{4}$/.test(resolvedYear)
+      ? resolvedYear
+      : meta.year
+        ? String(meta.year).trim()
+        : '';
+    if (yearStr) {
+      parts.push(yearStr);
     }
+    let genresRaw = '';
     if (typeof meta.genres === 'string') {
-      parts.push(meta.genres);
+      genresRaw = meta.genres;
     } else if (Array.isArray(meta.genres)) {
-      parts.push(meta.genres.map(String).join(' '));
+      genresRaw = meta.genres
+        .map((g) => (g && typeof g === 'object' ? String((g as Record<string, unknown>).name || '') : String(g || '')))
+        .filter(Boolean)
+        .join(' ');
     }
+    if (genresRaw) parts.push(genresRaw);
+    const resolvedMediaType =
+      mediaType || (String(rawMeta.media_type || '').toLowerCase() === 'tv' ? 'tv' : 'movie');
+    parts.push(resolvedMediaType === 'tv' ? 'serie serien tv show' : 'film filme movie spielfilm');
     const joined = parts.join(' ');
     return {
       norm: normalizeSearchText(joined),
       deNorm: normalizeGermanTranslit(joined),
+      titleNorm: normalizeSearchText(titleStr),
+      origTitleNorm: normalizeSearchText(origTitleStr),
+      genresNorm: normalizeSearchText(genresRaw),
+      yearStr,
     };
   }
 
@@ -1833,7 +1879,7 @@ export class TelePortCatalogSyncEngine {
    * (manual import, recovery backup, key-envelope unwrap, pairing, or bootstrap).
    * If local decrypted catalog is empty or incomplete, resets cursor_rev to 0 and syncs immediately.
    */
-  public async handleLiveAppKeyAvailable(_info?: {
+  public async handleLiveAppKeyAvailable(info?: {
     keyVersions: number[];
     highestKeyVersion: number;
     source: string;
@@ -1852,7 +1898,9 @@ export class TelePortCatalogSyncEngine {
       }
       const isIncomplete = Boolean(await this.getMetaValue<boolean>('catalog_sync_incomplete', false));
       const savedCursorRev = Number(await this.getMetaValue<number>('catalog_cursor_rev', 0));
-      const needsResync = this.catalogMap.size === 0 || isIncomplete;
+      const isExplicitKeyImport =
+        info?.source === 'manual_import' || info?.source === 'recovery_import';
+      const needsResync = this.catalogMap.size === 0 || isIncomplete || isExplicitKeyImport;
       if (!needsResync) {
         return null;
       }
@@ -2252,11 +2300,12 @@ export class TelePortCatalogSyncEngine {
                 maxInflateBytes: INFLATE_MAX_CATALOG_BYTES,
               });
               const quality_badges = extractQualityBadgesFromCatalogMeta(meta);
-              const searchable = this.buildSearchableStrings(meta);
+              const resolvedRowType: MediaType = row.media_type === 'tv' ? 'tv' : 'movie';
+              const searchable = this.buildSearchableStrings(meta, resolvedRowType);
               const entry: DecryptedCatalogEntry = {
                 media_id: mediaId,
                 tmdb_id: Number(row.tmdb_id || 0),
-                media_type: row.media_type === 'tv' ? 'tv' : 'movie',
+                media_type: resolvedRowType,
                 revision_id: revId,
                 key_version: kv,
                 updated_at: Number(row.updated_at || Date.now()),
@@ -2264,6 +2313,10 @@ export class TelePortCatalogSyncEngine {
                 quality_badges,
                 search_norm: searchable.norm,
                 search_de_norm: searchable.deNorm,
+                title_norm: searchable.titleNorm,
+                orig_title_norm: searchable.origTitleNorm,
+                genres_norm: searchable.genresNorm,
+                year_str: searchable.yearStr,
               };
               upserts.push(entry);
               this.catalogMap.set(mediaId, entry);
@@ -2494,14 +2547,71 @@ export class TelePortCatalogSyncEngine {
   // 2. 0-Request Local Search (NFKD Diacritics / Umlaut Folding)
   // --------------------------------------------------------------------------
 
+  public getLocalCatalogTotalCount(): number {
+    const mapCount = this.catalogMap.size;
+    const nativeStatus = this.getNativeConnectionStatus();
+    const nativeCount = Number(nativeStatus?.catalog_count || 0);
+    return Math.max(mapCount, Number.isFinite(nativeCount) && nativeCount > 0 ? nativeCount : 0);
+  }
+
   public searchLocalCatalog(
     query: string,
     opts: LocalSearchOptions = {}
   ): DecryptedCatalogEntry[] {
     const mediaTypeFilter = opts.mediaType || 'all';
     const genreFilterNorm = opts.genre ? normalizeSearchText(opts.genre) : '';
-    const limit = Math.max(1, Math.min(10000, Number(opts.limit || 60)));
+    const limit = Math.max(1, Math.min(10000, Number(opts.limit || 40)));
     const offset = Math.max(0, Number(opts.offset || 0));
+
+    // On Android/Fire TV WebView, prefer native SQLCipher FTS5 directly whenever the local SQLCipher DB
+    // holds titles beyond the bounded WebView RAM subset (e.g. 32.757 titles on 1-GB Fire TV sticks).
+    const bridge = this.getNativeBridge();
+    if (bridge && (typeof bridge.searchLocalCatalogFiltered === 'function' || typeof bridge.searchLocalCatalog === 'function')) {
+      const nativeStatus = this.getNativeConnectionStatus();
+      const nativeCount = Number(nativeStatus?.catalog_count || 0);
+      const shouldUseNativeFts =
+        (this.catalogMap.size === 0 && nativeCount > 0) ||
+        nativeCount > this.catalogMap.size;
+      if (shouldUseNativeFts && String(query || '').trim().length > 0) {
+        try {
+          const nativeMediaType = mediaTypeFilter === 'all' ? '' : mediaTypeFilter;
+          const rawJson =
+            typeof bridge.searchLocalCatalogFiltered === 'function'
+              ? bridge.searchLocalCatalogFiltered(
+                  String(query || '').trim(),
+                  nativeMediaType,
+                  opts.genre ? String(opts.genre).trim() : '',
+                  Math.min(200, limit),
+                  offset
+                )
+              : bridge.searchLocalCatalog!(
+                  String(query || '').trim(),
+                  Math.min(200, offset + limit)
+                );
+          const parsed = JSON.parse(rawJson || '[]');
+          if (Array.isArray(parsed)) {
+            const mapped: DecryptedCatalogEntry[] = [];
+            for (const row of parsed) {
+              if (!row || typeof row !== 'object') continue;
+              const entry = this.convertNativeRowToCatalogEntry(row as Record<string, unknown>);
+              if (!entry) continue;
+              if (mediaTypeFilter !== 'all' && entry.media_type !== mediaTypeFilter) continue;
+              if (genreFilterNorm) {
+                const gNorm = entry.genres_norm ?? normalizeSearchText(
+                  Array.isArray(entry.meta.genres) ? entry.meta.genres.join(' ') : String(entry.meta.genres || '')
+                );
+                if (!gNorm.includes(genreFilterNorm)) continue;
+              }
+              mapped.push(entry);
+            }
+            if (typeof bridge.searchLocalCatalogFiltered === 'function') {
+              return mapped.slice(0, limit);
+            }
+            return mapped.slice(offset, offset + limit);
+          }
+        } catch (_nativeSearchErr) {}
+      }
+    }
 
     const qNorm = normalizeSearchText(query);
     const qDeNorm = normalizeGermanTranslit(query);
@@ -2514,13 +2624,26 @@ export class TelePortCatalogSyncEngine {
       if (mediaTypeFilter !== 'all' && entry.media_type !== mediaTypeFilter) {
         continue;
       }
-      if (genreFilterNorm) {
-        const gRaw = Array.isArray(entry.meta.genres)
-          ? entry.meta.genres.join(' ')
-          : String(entry.meta.genres || '');
-        if (!normalizeSearchText(gRaw).includes(genreFilterNorm)) {
-          continue;
-        }
+
+      // Lazily populate pre-normalized fields once per entry (avoids 65k+ NFKD allocations on 32k+ catalogs)
+      if (
+        entry.title_norm === undefined ||
+        entry.genres_norm === undefined ||
+        entry.year_str === undefined ||
+        !entry.search_norm ||
+        !entry.search_de_norm
+      ) {
+        const rebuilt = this.buildSearchableStrings(entry.meta, entry.media_type);
+        entry.title_norm = rebuilt.titleNorm;
+        entry.orig_title_norm = rebuilt.origTitleNorm;
+        entry.genres_norm = rebuilt.genresNorm;
+        entry.year_str = rebuilt.yearStr;
+        if (!entry.search_norm) entry.search_norm = rebuilt.norm;
+        if (!entry.search_de_norm) entry.search_de_norm = rebuilt.deNorm;
+      }
+
+      if (genreFilterNorm && !entry.genres_norm.includes(genreFilterNorm)) {
+        continue;
       }
 
       if (qTokens.length === 0) {
@@ -2528,27 +2651,33 @@ export class TelePortCatalogSyncEngine {
         continue;
       }
 
-      const rawMeta = entry.meta as Record<string, unknown>;
-      const yearStr = String(
-        entry.meta.year ||
-          rawMeta.release_year ||
-          String(rawMeta.release_date || rawMeta.first_air_date || '').slice(0, 4) ||
-          ''
-      ).trim();
-      const origTitleNorm = normalizeSearchText(entry.meta.original_title || '');
-      const titleNorm = normalizeSearchText(entry.meta.title || '');
-      const combinedSearchNorm = yearStr && !entry.search_norm.includes(yearStr)
-        ? `${entry.search_norm} ${yearStr}`
-        : entry.search_norm;
-      const combinedSearchDeNorm = yearStr && !entry.search_de_norm.includes(yearStr)
-        ? `${entry.search_de_norm} ${yearStr}`
-        : entry.search_de_norm;
+      const yearStr = entry.year_str || '';
+      const titleNorm = entry.title_norm || '';
+      const origTitleNorm = entry.orig_title_norm || '';
+      const typeToken = entry.media_type === 'tv' ? ' serie serien tv show' : ' film filme movie spielfilm';
+      const searchBase = entry.search_norm || '';
+      const searchDeBase = entry.search_de_norm || '';
 
-      const matchesNfkd = qTokens.every((t) => combinedSearchNorm.includes(t));
-      const matchesDe =
-        !matchesNfkd &&
-        qDeTokens.length > 0 &&
-        qDeTokens.every((t) => combinedSearchDeNorm.includes(t));
+      let matchesNfkd = true;
+      for (let i = 0; i < qTokens.length; i++) {
+        const t = qTokens[i];
+        if (!searchBase.includes(t) && !(yearStr && yearStr === t) && !typeToken.includes(t)) {
+          matchesNfkd = false;
+          break;
+        }
+      }
+
+      let matchesDe = false;
+      if (!matchesNfkd && qDeTokens.length > 0) {
+        matchesDe = true;
+        for (let i = 0; i < qDeTokens.length; i++) {
+          const t = qDeTokens[i];
+          if (!searchDeBase.includes(t) && !(yearStr && yearStr === t) && !typeToken.includes(t)) {
+            matchesDe = false;
+            break;
+          }
+        }
+      }
 
       if (!matchesNfkd && !matchesDe) continue;
 
@@ -2557,7 +2686,8 @@ export class TelePortCatalogSyncEngine {
       else if (titleNorm.startsWith(qNorm) || (origTitleNorm && origTitleNorm.startsWith(qNorm))) score += 500;
       else if (titleNorm.includes(qNorm) || (origTitleNorm && origTitleNorm.includes(qNorm))) score += 250;
       else if (yearStr && yearStr === qNorm) score += 200;
-      else if (combinedSearchNorm.includes(qNorm)) score += 120;
+      else if (entry.genres_norm && entry.genres_norm.includes(qNorm)) score += 160;
+      else if (searchBase.includes(qNorm)) score += 120;
       else if (matchesDe) score += 80;
       score += Math.min(10, Number(entry.meta.vote_average || 0));
 

@@ -5702,6 +5702,33 @@
         const val = normalizeSearchQueryTextClient(inp ? inp.value : "");
         const box = document.getElementById("searchAutocompleteBox");
         if (val && val.length >= 2 && box && !box.classList.contains("open")) {
+          const hasStrictLocalCatalogFocus = Boolean(
+            typeof isStrictLocalCatalogSearchActiveClient === "function"
+              ? isStrictLocalCatalogSearchActiveClient()
+              : (typeof getLocalTeleportCatalogCountClient === "function" && getLocalTeleportCatalogCountClient() > 0)
+          );
+          if (hasStrictLocalCatalogFocus) {
+            const localChunkSize = (typeof TP_CATALOG_RENDER_CHUNK_SIZE === "number" && TP_CATALOG_RENDER_CHUNK_SIZE > 0) ? TP_CATALOG_RENDER_CHUNK_SIZE : 40;
+            const localPageFocus = typeof window.getPaginatedTelePortV1SearchPageClient === "function"
+              ? window.getPaginatedTelePortV1SearchPageClient(val, state.searchScope || "all", state.sort || "default", Boolean(state.bypassFilters), 1, localChunkSize)
+              : { items: [], totalResults: 0, totalPages: 1, hasMore: false };
+            const strictLocalFocusRes = {
+              ok: true,
+              items: Array.isArray(localPageFocus.items) ? localPageFocus.items : [],
+              collections: [],
+              universes: [],
+              persons: [],
+              studios: [],
+              totalPages: Math.max(1, Number(localPageFocus.totalPages) || 1),
+              totalResults: Number(localPageFocus.totalResults) || 0,
+              hasMore: Boolean(localPageFocus.hasMore),
+              _alreadyStrictLocalV1: true
+            };
+            if (strictLocalFocusRes.items.length > 0) {
+              renderAutocompleteSuggestions(val, strictLocalFocusRes);
+            }
+            return;
+          }
           const isOfflineLiveFocus = Boolean(
             state._v1OnlyDiscoverMode ||
             (typeof isLocalZeroWorkerEnvironment === "function" && isLocalZeroWorkerEnvironment()) ||
@@ -6873,8 +6900,9 @@
           const tc = (it.typeCode === "s" || it.media_type === "tv" || it.media_type === "s") ? "s" : "m";
           return enrichFn ? enrichFn(it, tc) : it;
         });
+        const localLiveChunkSize = (typeof TP_CATALOG_RENDER_CHUNK_SIZE === "number" && TP_CATALOG_RENDER_CHUNK_SIZE > 0) ? TP_CATALOG_RENDER_CHUNK_SIZE : 40;
         const v1Hits = typeof window.getMatchingTelePortV1SearchItemsClient === "function"
-          ? window.getMatchingTelePortV1SearchItemsClient(q, state.searchScope || "all", state.sort || "default", Boolean(state.bypassFilters), 1)
+          ? window.getMatchingTelePortV1SearchItemsClient(q, state.searchScope || "all", state.sort || "default", Boolean(state.bypassFilters), 1, localLiveChunkSize)
           : [];
         if (!Array.isArray(v1Hits) || v1Hits.length === 0) {
           return {
@@ -6910,8 +6938,12 @@
 
       function applyLiveSearchResultClient(q, res) {
         if (!res || !res.ok) return;
-        const mergedRes = mergeLiveSearchResponseWithTelePortV1Client(q, res);
-        renderAutocompleteSuggestions(q, mergedRes);
+        const mergedRes = res._alreadyStrictLocalV1 ? res : mergeLiveSearchResponseWithTelePortV1Client(q, res);
+        if (Array.isArray(mergedRes.items) && mergedRes.items.length > 0) {
+          renderAutocompleteSuggestions(q, mergedRes);
+        } else {
+          closeAutocomplete();
+        }
         // Auf Android TV / Fire TV (Low-End GPU/CPU) während des Tippens kein schweres Voll-Grid-Rerender im Hintergrund ausführen!
         const isTvLiveMode = Boolean(
           (document.body && document.body.dataset && document.body.dataset.device === "tv") ||
@@ -6979,6 +7011,50 @@
           (document.body && document.body.dataset && document.body.dataset.device === "tv") ||
           (typeof isCurrentDeviceTvModeClient === "function" && isCurrentDeviceTvModeClient())
         );
+        // ZERO-LEAK-DATENSCHUTZ: Wenn der lokale E2E-Katalog entschlüsselt vorliegt, wird JEDE Suche zu 100 % lokal beantwortet (150ms Debounce, 0 Worker- & 0 TMDB-Anfragen!)
+        const hasStrictLocalCatalogLive = Boolean(
+          typeof isStrictLocalCatalogSearchActiveClient === "function"
+            ? isStrictLocalCatalogSearchActiveClient()
+            : (typeof getLocalTeleportCatalogCountClient === "function" && getLocalTeleportCatalogCountClient() > 0)
+        );
+        if (hasStrictLocalCatalogLive) {
+          const localDebounceMs = (typeof TP_LOCAL_SEARCH_DEBOUNCE_MS === "number" && TP_LOCAL_SEARCH_DEBOUNCE_MS > 0)
+            ? TP_LOCAL_SEARCH_DEBOUNCE_MS
+            : 150;
+          const localChunkSize = (typeof TP_CATALOG_RENDER_CHUNK_SIZE === "number" && TP_CATALOG_RENDER_CHUNK_SIZE > 0)
+            ? TP_CATALOG_RENDER_CHUNK_SIZE
+            : 40;
+          const strictLocalKey = "strictv1::" + String(state.searchScope || "all") + "::" + String(state.genreId || "all") + "::" + q.toLowerCase();
+          if (acBoxOpenNow && lastLiveAutocompleteAppliedKey === strictLocalKey) {
+            return;
+          }
+          const myStrictLocalSeq = ++liveSearchReqSeq;
+          liveSearchDebounceTimer = setTimeout(() => {
+            if (myStrictLocalSeq !== liveSearchReqSeq) return;
+            const curInp = document.getElementById("searchInput");
+            const curVal = curInp ? normalizeSearchQueryTextClient(curInp.value) : "";
+            if (curVal !== q) return;
+            const localPageRes = typeof window.getPaginatedTelePortV1SearchPageClient === "function"
+              ? window.getPaginatedTelePortV1SearchPageClient(q, state.searchScope || "all", state.sort || "default", Boolean(state.bypassFilters), 1, localChunkSize)
+              : { items: [], totalResults: 0, totalPages: 1, hasMore: false };
+            state._v1OnlySearchMode = true;
+            lastLiveAutocompleteAppliedKey = strictLocalKey;
+            const strictLocalRes = {
+              ok: true,
+              items: Array.isArray(localPageRes.items) ? localPageRes.items : [],
+              collections: [],
+              universes: [],
+              persons: [],
+              studios: [],
+              totalPages: Math.max(1, Number(localPageRes.totalPages) || 1),
+              totalResults: Number(localPageRes.totalResults) || 0,
+              hasMore: Boolean(localPageRes.hasMore),
+              _alreadyStrictLocalV1: true
+            };
+            applyLiveSearchResultClient(q, strictLocalRes);
+          }, localDebounceMs);
+          return;
+        }
         // Cloudflare-Free-Worker & TMDB-Rate-Limit schonen: längerer Debounce bei 2-Zeichen-Präfixen und TV-On-Screen-Tastaturen
         const debounceMs = q.length < 3
           ? (isTvSearchLive ? 850 : 650)

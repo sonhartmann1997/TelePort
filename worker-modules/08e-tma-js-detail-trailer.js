@@ -2865,6 +2865,17 @@
             (typeof isLocalZeroWorkerEnvironment === "function" && isLocalZeroWorkerEnvironment()) ||
             (window.TelePortCatalog && typeof window.TelePortCatalog.isLocalZeroWorkerEnvironment === "function" && window.TelePortCatalog.isLocalZeroWorkerEnvironment())
           );
+          // ZERO-LEAK-DATENSCHUTZ: Wenn der lokale E2E-Katalog entschlüsselt vorliegt, wird JEDE Suche zu 100 % lokal beantwortet (0 Worker- & 0 TMDB-Anfragen!)
+          const hasStrictLocalCatalogSearch = Boolean(
+            typeof isStrictLocalCatalogSearchActiveClient === "function"
+              ? isStrictLocalCatalogSearchActiveClient()
+              : (localV1SearchCatalogCount > 0)
+          );
+          if (hasStrictLocalCatalogSearch) {
+            state._v1OnlySearchMode = true;
+            renderSearchOutcomeClient({ ok: true, items: [], totalPages: 0, totalResults: 0, hasMore: false }, v1SearchPage);
+            return;
+          }
           // Zero-Knowledge-Vorrang bei VIP-Streams-Suche: strikt lokal gegen entschlüsselten E2E-Katalog (0 Worker-Anfragen!)
           if (isOnlyVipSearch && localV1SearchCatalogCount > 0) {
             state._v1OnlySearchMode = true;
@@ -3172,7 +3183,15 @@
             }
             return null;
           };
+          const hasStrictLocalCatalogMore = Boolean(
+            isSearchNow && (
+              typeof isStrictLocalCatalogSearchActiveClient === "function"
+                ? isStrictLocalCatalogSearchActiveClient()
+                : (localV1MoreCount > 0)
+            )
+          );
           const skipServerFetchForV1Only = Boolean(
+            hasStrictLocalCatalogMore ||
             (isOnlyVipMore && localV1MoreCount > 0 && !state.currentCompanyId) ||
             isOfflineZeroWorkerMore ||
             useDirectLocalMore ||
@@ -3216,7 +3235,7 @@
               }
             }
           } else {
-            const localRes = (!isOnlyVipMore && (isOfflineZeroWorkerMore || useDirectLocalMore)) ? await fetchLocalMorePage().catch(() => null) : null;
+            const localRes = (!hasStrictLocalCatalogMore && !isOnlyVipMore && (isOfflineZeroWorkerMore || useDirectLocalMore)) ? await fetchLocalMorePage().catch(() => null) : null;
             res = (localRes && localRes.ok !== false)
               ? localRes
               : { ok: true, items: [], totalPages: 0, totalResults: 0, hasMore: false };
@@ -4225,7 +4244,11 @@
             '</div>' +
             '<div id="resultsGridContainer" class="carousel">' + (state.items.length > 0 ? (function() {
               const isTvGridPosterDiscover = Boolean(document.body && document.body.getAttribute("data-device") === "tv") && Number((typeof uiScale !== "undefined" && uiScale && uiScale.cover) || 100) <= 135;
-              return state.items.map((it, idx) => buildCatalogCardHtmlClient(it, idx, {
+              const maxChunkCards = (typeof TP_CATALOG_RENDER_CHUNK_SIZE === "number" && TP_CATALOG_RENDER_CHUNK_SIZE > 0)
+                ? Math.min(40, TP_CATALOG_RENDER_CHUNK_SIZE)
+                : 40;
+              const firstChunk = state.items.slice(0, maxChunkCards);
+              return firstChunk.map((it, idx) => buildCatalogCardHtmlClient(it, idx, {
                 showTop10Ranks,
                 isMixedMediaView,
                 vipAllowed,
@@ -4236,6 +4259,9 @@
               const isSpecialEmpty = Boolean(isStudioView || isColView || isUniView || isPerView);
               const isOnlyVipEmptyView = Boolean(!state.bypassFilters && state.settings && state.settings.onlyVipStreams && !isSpecialEmpty);
               const localCatalogCountEmpty = typeof getLocalTeleportCatalogCountClient === "function" ? getLocalTeleportCatalogCountClient() : 0;
+              const emptyWishBoardBtnHtml = (state.isSearchMode && typeof buildEmptySearchWishBoardBtnHtmlClient === "function")
+                ? buildEmptySearchWishBoardBtnHtmlClient(state.searchQuery || "")
+                : "";
               if (isOnlyVipEmptyView && localCatalogCountEmpty === 0) {
                 return '<div class="panel-box" id="tpVipEmptyLibraryCard" style="grid-column:1 / -1;margin-top:6px;border-color:rgba(245,158,11,0.38);background:linear-gradient(145deg,rgba(245,158,11,0.08),rgba(15,23,42,0.88))">' +
                   '<div class="section-title"><span class="ui-inline">' + uiIcoClient("lock", "ui-ico") + 'Deine Bibliothek wurde noch nicht synchronisiert</span></div>' +
@@ -4243,6 +4269,7 @@
                     'Der Filter <strong>VIP-Streams</strong> prüft deine verschlüsselte TelePort-Bibliothek strikt lokal im Browser (Zero-Knowledge). Aktuell sind auf diesem Gerät noch <strong>0 Titel</strong> entschlüsselt.' +
                   '</div>' +
                   '<div style="display:flex;gap:8px;flex-wrap:wrap">' +
+                    emptyWishBoardBtnHtml +
                     '<button type="button" class="btn green" onclick="triggerVipCatalogLoadOrKeySetupClient(this)">' + uiIcoClient("refresh", "ui-ico-sm") + 'Jetzt laden / Schlüssel einrichten</button>' +
                     '<button type="button" class="btn blue" onclick="openTeleportKeySetupDirectClient()">' + uiIcoClient("key", "ui-ico-sm") + 'Schlüssel einrichten</button>' +
                     '<button type="button" class="btn" onclick="setDirectFilter(\\'vip_streams\\',\\'\\',\\'exclude\\')">' + uiIcoClient("x", "ui-ico-sm") + 'VIP-Filter deaktivieren</button>' +
@@ -4255,8 +4282,9 @@
                   : ('Keine abspielbaren ' + (state.type === "s" ? "Serien" : "Filme") + ' in deiner lokalen Bibliothek für diese Filter');
                 return '<div class="panel-box" style="grid-column:1 / -1;margin-top:6px">' +
                   '<div class="section-title"><span class="ui-inline">' + uiIcoClient("alert", "ui-ico") + localVipHeading + '</span></div>' +
-                  '<div style="font-size:12px;color:var(--text-muted);margin-bottom:8px">Lokal entschlüsselt: ' + localCatalogCountEmpty + ' Titel (Zero-Knowledge-Filter aktiv). Passe Genre, Medientyp oder Suchbegriff an:</div>' +
+                  '<div style="font-size:12px;color:var(--text-muted);margin-bottom:8px">Lokal entschlüsselt: ' + localCatalogCountEmpty.toLocaleString("de-DE") + ' Titel (Zero-Leak lokal durchsucht). Passe Genre, Medientyp oder Suchbegriff an — oder wünsche dir den Titel direkt E2E-verschlüsselt:</div>' +
                   '<div style="display:flex;gap:8px;flex-wrap:wrap">' +
+                    emptyWishBoardBtnHtml +
                     (curPage > 1 ? '<button type="button" class="btn blue" onclick="jumpToPage(1)">' + uiIcoClient("arrow_left", "ui-ico-sm") + 'Zu Seite 1</button>' : '') +
                     (state.isSearchMode ? '<button type="button" class="btn" onclick="goHome()">' + uiIcoClient("home", "ui-ico-sm") + 'Zurück zum Katalog</button>' : '') +
                     '<button type="button" class="btn purple" onclick="toggleFilterSidebar()">' + uiIcoClient("menu", "ui-ico-sm") + 'Filter-Sidebar öffnen</button>' +
@@ -4271,7 +4299,9 @@
                   ? ('Keine Titel in dieser Ansicht' + (curPage > 1 ? (' auf Seite ' + curPage) : ''))
                   : ('Keine Treffer mit dieser Filter-Kombination auf Seite ' + curPage);
               const emptySub = state.isSearchMode
-                ? 'Prüfe die Schreibweise, wechsle den Suchbereich oder passe aktive Filter an:'
+                ? (localCatalogCountEmpty > 0
+                    ? ('100 % lokal in ' + localCatalogCountEmpty.toLocaleString("de-DE") + ' Titeln gesucht (Zero-Leak). Fehlt der Titel noch? Setze ihn direkt E2E-verschlüsselt aufs Wunsch-Board:')
+                    : 'Prüfe die Schreibweise, wechsle den Suchbereich oder setze den Titel direkt aufs Wunsch-Board:')
                 : isSpecialEmpty
                   ? 'Kehre zum Katalog zurück oder passe aktive Filter an:'
                   : 'Passe in der linken Sidebar (Filter) einzelne Filter an oder setze alle Filter zurück:';
@@ -4279,6 +4309,7 @@
                 '<div class="section-title"><span class="ui-inline">' + uiIcoClient("alert", "ui-ico") + emptyHeading + '</span></div>' +
                 '<div style="font-size:12px;color:var(--text-muted);margin-bottom:8px">' + emptySub + '</div>' +
                 '<div style="display:flex;gap:8px;flex-wrap:wrap">' +
+                  emptyWishBoardBtnHtml +
                   (curPage > 1 ? '<button type="button" class="btn blue" onclick="jumpToPage(1)">' + uiIcoClient("arrow_left", "ui-ico-sm") + 'Zu Seite 1</button>' : '') +
                   ((state.isSearchMode || isSpecialEmpty) ? '<button type="button" class="btn" onclick="goHome()">' + uiIcoClient("home", "ui-ico-sm") + 'Zurück zum Katalog</button>' : '') +
                   '<button type="button" class="btn purple" onclick="toggleFilterSidebar()">' + uiIcoClient("menu", "ui-ico-sm") + 'Filter-Sidebar öffnen</button>' +
@@ -4287,6 +4318,48 @@
               '</div>';
             })()) + '</div>' +
           '</div>');
+
+        // Paginiertes Chunk-Rendering (max. 40 Karten pro Frame) für flüssige UX auf 1-GB-Fire-TV-Sticks & älteren Smartphones
+        const renderChunkCap = (typeof TP_CATALOG_RENDER_CHUNK_SIZE === "number" && TP_CATALOG_RENDER_CHUNK_SIZE > 0)
+          ? Math.min(40, TP_CATALOG_RENDER_CHUNK_SIZE)
+          : 40;
+        if (state.items.length > renderChunkCap) {
+          const chunkRenderSeq = catalogViewReqSeq;
+          const isTvGridPosterChunk = Boolean(document.body && document.body.getAttribute("data-device") === "tv") && Number((typeof uiScale !== "undefined" && uiScale && uiScale.cover) || 100) <= 135;
+          const scheduleChunkFn = typeof window.requestAnimationFrame === "function"
+            ? window.requestAnimationFrame.bind(window)
+            : (cb) => setTimeout(cb, 16);
+          let nextChunkOffset = renderChunkCap;
+          const appendNextRenderChunk = () => {
+            if (chunkRenderSeq !== catalogViewReqSeq) return;
+            const liveGrid = document.getElementById("resultsGridContainer");
+            if (!liveGrid) return;
+            const slice = state.items.slice(nextChunkOffset, nextChunkOffset + renderChunkCap);
+            if (!slice.length) return;
+            const baseIdx = nextChunkOffset;
+            nextChunkOffset += slice.length;
+            const chunkHtml = slice.map((it, idx) => buildCatalogCardHtmlClient(it, baseIdx + idx, {
+              showTop10Ranks,
+              isMixedMediaView,
+              vipAllowed,
+              isTvGridPoster: isTvGridPosterChunk,
+              pageNum: it._pageNum || startPage
+            })).join("");
+            const sentinelEl = document.getElementById("infiniteScrollSentinel") || liveGrid.querySelector(".load-more-wrap");
+            if (sentinelEl && sentinelEl.parentNode) {
+              sentinelEl.parentNode.insertBefore(tpBuildSafeFragmentFromTrustedTemplateClient(chunkHtml), sentinelEl);
+            } else {
+              tpAppendSafeTemplateClient(liveGrid, chunkHtml);
+            }
+            if (typeof invalidateSpatialVisibleFocusablesCache === "function") invalidateSpatialVisibleFocusablesCache();
+            if (nextChunkOffset < state.items.length) {
+              scheduleChunkFn(appendNextRenderChunk);
+            } else if (typeof observeDeferredCatalogCoversClient === "function") {
+              observeDeferredCatalogCoversClient();
+            }
+          };
+          scheduleChunkFn(appendNextRenderChunk);
+        }
 
         if (typeof invalidateSpatialVisibleFocusablesCache === "function") invalidateSpatialVisibleFocusablesCache();
         if (typeof currentSpatialEl !== "undefined" && currentSpatialEl && !currentSpatialEl.isConnected) {
@@ -8467,7 +8540,8 @@
       }
       window.enrichUiItemWithTelePortV1BadgeClient = enrichUiItemWithTelePortV1BadgeClient;
 
-      const TELEPORT_V1_PAGE_SIZE = 48;
+      const TELEPORT_V1_PAGE_SIZE = 40;
+      let _tpV1SearchResultCache = { key: "", entries: [] };
 
       function sortTelePortV1RawEntriesClient(entries, sortMode, viewMode) {
         const rawMode = String(sortMode || "default").toLowerCase();
@@ -8699,69 +8773,175 @@
       }
       window.getMatchingTelePortV1DiscoverItemsClient = getMatchingTelePortV1DiscoverItemsClient;
 
+      function resolveActiveSearchGenreNameClient(genreId, mediaTypeFilter) {
+        const gidStr = String(genreId || "all").trim();
+        if (!gidStr || gidStr === "all") return "";
+        const gNum = Number(gidStr);
+        if (!Number.isFinite(gNum) || gNum <= 0) return "";
+        const maps = mediaTypeFilter === "tv"
+          ? [typeof SERIES_GENRES_CLIENT === "object" && SERIES_GENRES_CLIENT ? SERIES_GENRES_CLIENT : {}]
+          : (mediaTypeFilter === "movie"
+              ? [typeof MOVIE_GENRES_CLIENT === "object" && MOVIE_GENRES_CLIENT ? MOVIE_GENRES_CLIENT : {}]
+              : [
+                  typeof MOVIE_GENRES_CLIENT === "object" && MOVIE_GENRES_CLIENT ? MOVIE_GENRES_CLIENT : {},
+                  typeof SERIES_GENRES_CLIENT === "object" && SERIES_GENRES_CLIENT ? SERIES_GENRES_CLIENT : {}
+                ]);
+        for (const gm of maps) {
+          for (const [gNameRaw, gIdRaw] of Object.entries(gm)) {
+            if (Number(gIdRaw) === gNum) {
+              return String(gNameRaw || "").trim();
+            }
+          }
+        }
+        return "";
+      }
+
       function getPaginatedTelePortV1SearchPageClient(query, searchScope, sort, bypass, pageNum = 1, pageSize = TELEPORT_V1_PAGE_SIZE, opts = null) {
         const safePage = Math.max(1, Number(pageNum) || 1);
-        const safePageSize = Math.max(1, Number(pageSize) || TELEPORT_V1_PAGE_SIZE);
+        const safePageSize = Math.max(1, Math.min(40, Number(pageSize) || TELEPORT_V1_PAGE_SIZE));
         const emptyRes = { items: [], totalResults: 0, totalPages: 1, hasMore: false, pageNum: safePage, pageSize: safePageSize };
         if (typeof window === "undefined" || !window.TelePortCatalog) return emptyRes;
         const q = String(query || "").trim();
         if (!q) return emptyRes;
         const scope = String(searchScope || "all").toLowerCase();
-        if (scope === "person" || scope === "collection") return emptyRes;
+        const strictLocalActive = Boolean(
+          typeof isStrictLocalCatalogSearchActiveClient === "function"
+            ? isStrictLocalCatalogSearchActiveClient()
+            : (typeof getLocalTeleportCatalogCountClient === "function" && getLocalTeleportCatalogCountClient() > 0)
+        );
+        if ((scope === "person" || scope === "collection") && !strictLocalActive) return emptyRes;
         const mediaTypeFilter = (scope === "m" || scope === "movie")
           ? "movie"
           : ((scope === "s" || scope === "tv" || scope === "series") ? "tv" : "all");
-        let entries = [];
-        if (typeof window.TelePortCatalog.searchLocalCatalog === "function") {
-          entries = window.TelePortCatalog.searchLocalCatalog(q, {
-            mediaType: mediaTypeFilter,
-            limit: 10000,
-            offset: 0
-          }) || [];
-        } else if (typeof window.TelePortCatalog.getAllCatalogItems === "function") {
-          const qLower = q.toLowerCase();
-          entries = (window.TelePortCatalog.getAllCatalogItems() || []).filter(e => {
-            if (!e || !e.tmdb_id) return false;
-            const entryType =
-              e.media_type === "tv" ||
-              String(e.media_id || "").startsWith("tv_") ||
-              String(e.media_id || "").startsWith("s_")
-                ? "tv"
-                : "movie";
-            if (mediaTypeFilter !== "all" && entryType !== mediaTypeFilter) return false;
-            const t = String(e.meta?.title || e.meta?.name || "").toLowerCase();
-            const ot = String(e.meta?.original_title || e.meta?.original_name || "").toLowerCase();
-            return t.includes(qLower) || ot.includes(qLower);
-          });
-        }
+        const activeGenreIdStr = (!bypass && state && state.genreId && String(state.genreId) !== "all")
+          ? String(state.genreId).trim()
+          : "all";
+        const activeGenreName = activeGenreIdStr !== "all"
+          ? resolveActiveSearchGenreNameClient(activeGenreIdStr, mediaTypeFilter)
+          : "";
         const requirePlayableSources = Boolean(
           (opts && opts.onlyPlayableSources) ||
           (!bypass && state && state.settings && state.settings.onlyVipStreams)
         );
-        if (requirePlayableSources && entries.length > 0 && typeof hasTelePortV1PlayableSourcesClient === "function") {
-          entries = entries.filter(e => hasTelePortV1PlayableSourcesClient(e));
-        }
+        const sortMode = String(sort || "default");
+        const startIdx = (safePage - 1) * safePageSize;
+
+        // Fire TV / Android SQLCipher FTS5 Direkt-Pagination: Vermeidet 32k-RAM-Kopie über WebView-Bridge
+        const hasNativeFtsPaged = Boolean(
+          window.TelePortNative &&
+          typeof window.TelePortNative.searchLocalCatalogFiltered === "function" &&
+          typeof window.TelePortCatalog.searchLocalCatalog === "function" &&
+          sortMode === "default" &&
+          !requirePlayableSources
+        );
         const userFilterMatcher = buildTelePortV1UserFilterMatcherClient(Boolean(bypass));
-        if (userFilterMatcher && entries.length > 0) {
-          entries = entries.filter(e => {
-            const eTc =
-              e.media_type === "tv" ||
-              String(e.media_id || "").startsWith("tv_") ||
-              String(e.media_id || "").startsWith("s_")
-                ? "s"
-                : "m";
-            return userFilterMatcher(e, eTc);
-          });
+        if (hasNativeFtsPaged && !userFilterMatcher) {
+          const nativeChunk = window.TelePortCatalog.searchLocalCatalog(q, {
+            mediaType: mediaTypeFilter,
+            genre: activeGenreName || undefined,
+            limit: safePageSize + 1,
+            offset: startIdx
+          }) || [];
+          const hasMoreNative = nativeChunk.length > safePageSize;
+          const pageSliceNative = hasMoreNative ? nativeChunk.slice(0, safePageSize) : nativeChunk;
+          const uiItemsNative = pageSliceNative
+            .map(e => convertTelePortV1CatalogEntryToUiItemClient(e, safePage))
+            .filter(Boolean);
+          const estTotal = startIdx + uiItemsNative.length + (hasMoreNative ? safePageSize : 0);
+          const estPages = Math.max(safePage + (hasMoreNative ? 1 : 0), Math.ceil(estTotal / safePageSize));
+          return {
+            items: uiItemsNative,
+            totalResults: estTotal,
+            totalPages: Math.max(1, estPages),
+            hasMore: hasMoreNative,
+            pageNum: safePage,
+            pageSize: safePageSize
+          };
+        }
+
+        const localCountKey = typeof getLocalTeleportCatalogCountClient === "function" ? getLocalTeleportCatalogCountClient() : 0;
+        const filterSig = bypass ? "bypass" : JSON.stringify({
+          g: activeGenreIdStr,
+          vip: requirePlayableSources,
+          fa: Boolean(state && state.settings && state.settings.filtersActive !== false),
+          su: Boolean(state && state.settings && state.settings.showUnreleased),
+          ig: (state && state.settings && state.settings.includedGenres) || [],
+          eg: (state && state.settings && state.settings.excludedGenres) || [],
+          ie: (state && state.settings && state.settings.includedEras) || [],
+          ee: (state && state.settings && state.settings.excludedEras) || []
+        });
+        const cacheKey = [localCountKey, q.toLowerCase(), mediaTypeFilter, sortMode, filterSig].join("|");
+        let entries = null;
+        if (_tpV1SearchResultCache.key === cacheKey && Array.isArray(_tpV1SearchResultCache.entries)) {
+          entries = _tpV1SearchResultCache.entries;
+        } else {
+          if (typeof window.TelePortCatalog.searchLocalCatalog === "function") {
+            entries = window.TelePortCatalog.searchLocalCatalog(q, {
+              mediaType: mediaTypeFilter,
+              genre: activeGenreName || undefined,
+              limit: 50000,
+              offset: 0
+            }) || [];
+          } else if (typeof window.TelePortCatalog.getAllCatalogItems === "function") {
+            const qLower = q.toLowerCase();
+            entries = (window.TelePortCatalog.getAllCatalogItems() || []).filter(e => {
+              if (!e || !e.tmdb_id) return false;
+              const entryType =
+                e.media_type === "tv" ||
+                String(e.media_id || "").startsWith("tv_") ||
+                String(e.media_id || "").startsWith("s_")
+                  ? "tv"
+                  : "movie";
+              if (mediaTypeFilter !== "all" && entryType !== mediaTypeFilter) return false;
+              const meta = (e.meta && typeof e.meta === "object") ? e.meta : {};
+              const gStr = Array.isArray(meta.genres)
+                ? meta.genres.map(g => (g && typeof g === "object" ? (g.name || "") : String(g || ""))).join(" ")
+                : String(meta.genres || "");
+              const yr = String(meta.year || String(meta.release_date || meta.first_air_date || "").slice(0, 4));
+              const typeLabel = entryType === "tv" ? "serie serien tv" : "film filme movie";
+              const hay = [meta.title || meta.name || "", meta.original_title || meta.original_name || "", yr, gStr, typeLabel].join(" ").toLowerCase();
+              return hay.includes(qLower);
+            });
+          } else {
+            entries = [];
+          }
+          if (activeGenreIdStr !== "all" && entries.length > 0) {
+            const activeGenreNum = Number(activeGenreIdStr);
+            const activeGenreLow = activeGenreName.toLowerCase();
+            entries = entries.filter(e => {
+              const meta = (e && e.meta && typeof e.meta === "object") ? e.meta : {};
+              const gIds = Array.isArray(meta.genre_ids) ? meta.genre_ids : [];
+              if (activeGenreNum > 0 && gIds.some(g => Number(g) === activeGenreNum)) return true;
+              if (!activeGenreLow) return false;
+              const gStr = Array.isArray(meta.genres)
+                ? meta.genres.map(g => (g && typeof g === "object" ? (g.name || "") : String(g || ""))).join(", ").toLowerCase()
+                : String(meta.genres || "").toLowerCase();
+              return gStr.includes(activeGenreLow);
+            });
+          }
+          if (requirePlayableSources && entries.length > 0 && typeof hasTelePortV1PlayableSourcesClient === "function") {
+            entries = entries.filter(e => hasTelePortV1PlayableSourcesClient(e));
+          }
+          if (userFilterMatcher && entries.length > 0) {
+            entries = entries.filter(e => {
+              const eTc =
+                e.media_type === "tv" ||
+                String(e.media_id || "").startsWith("tv_") ||
+                String(e.media_id || "").startsWith("s_")
+                  ? "s"
+                  : "m";
+              return userFilterMatcher(e, eTc);
+            });
+          }
+          if (sortMode !== "default" && entries.length > 1) {
+            entries = entries.slice();
+            sortTelePortV1RawEntriesClient(entries, sortMode, state && state.mode);
+          }
+          _tpV1SearchResultCache = { key: cacheKey, entries };
         }
         const totalResults = entries.length;
         if (totalResults === 0) return emptyRes;
-        const sortMode = String(sort || "default");
-        if (sortMode !== "default") {
-          entries = entries.slice();
-          sortTelePortV1RawEntriesClient(entries, sortMode, state && state.mode);
-        }
         const totalPages = Math.max(1, Math.ceil(totalResults / safePageSize));
-        const startIdx = (safePage - 1) * safePageSize;
         if (startIdx >= totalResults) {
           return { items: [], totalResults, totalPages, hasMore: false, pageNum: safePage, pageSize: safePageSize };
         }

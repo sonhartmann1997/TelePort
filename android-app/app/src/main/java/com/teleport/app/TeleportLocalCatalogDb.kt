@@ -50,6 +50,7 @@ class TeleportLocalCatalogDb(
         private const val BASE_BACKOFF_MS = 1200L
         private const val MAX_BACKOFF_MS = 30_000L
         private const val META_FLAG_LEGACY_SOURCES_CLEANED = "legacy_plaintext_sources_cleaned"
+        const val DEFAULT_SEARCH_PAGE_SIZE = 40
         private val jitterRandom = SecureRandom()
 
         fun computeSyncProgressPercent(
@@ -241,6 +242,14 @@ class TeleportLocalCatalogDb(
             } catch (_e: Exception) {}
 
             if (!db.isReadOnly) {
+                try {
+                    db.execSQL(
+                        """
+                        CREATE INDEX IF NOT EXISTS idx_local_media_catalog_year_type
+                            ON media_catalog (is_deleted, media_type, release_year, updated_at DESC);
+                        """.trimIndent()
+                    )
+                } catch (_e: Exception) {}
                 runLegacyPlaintextSourcesCleanupOnce(db)
             }
         }
@@ -351,6 +360,13 @@ class TeleportLocalCatalogDb(
             """
             CREATE INDEX IF NOT EXISTS idx_local_media_catalog_type_updated
                 ON media_catalog (media_type, updated_at DESC, revision_id DESC);
+            """.trimIndent()
+        )
+
+        db.execSQL(
+            """
+            CREATE INDEX IF NOT EXISTS idx_local_media_catalog_year_type
+                ON media_catalog (is_deleted, media_type, release_year, updated_at DESC);
             """.trimIndent()
         )
 
@@ -1558,7 +1574,13 @@ class TeleportLocalCatalogDb(
 
         // Update FTS5 index
         db.delete("media_catalog_fts", "media_id = ?", arrayOf(mediaId))
-        if (title.isNotEmpty() || originalTitle.isNotEmpty() || overview.isNotEmpty()) {
+        if (
+            title.isNotEmpty() ||
+            originalTitle.isNotEmpty() ||
+            overview.isNotEmpty() ||
+            genresText.isNotEmpty() ||
+            castText.isNotEmpty()
+        ) {
             val ftsCv = ContentValues().apply {
                 put("media_id", mediaId)
                 put("title", title)
@@ -1638,95 +1660,77 @@ class TeleportLocalCatalogDb(
 
     /**
      * Searches the local FTS5 virtual table (`tokenize = 'unicode61 remove_diacritics 2'`).
-     * Supports prefix token matching and German Umlaute (`ä` <-> `a`, `ö` <-> `o`, `ü` <-> `u`).
+     * Supports 100% local Zero-Leak matching across Title, Original Title, Year, Genre, and Type,
+     * with BM25 relevance ranking, German Umlaut/digraph tolerance, and strict pagination (`limit` + `offset`).
      */
-    fun searchCatalogFtsJson(rawQuery: String?, limit: Int = 40): String {
+    fun searchCatalogFtsJson(
+        rawQuery: String?,
+        limit: Int = DEFAULT_SEARCH_PAGE_SIZE,
+        offset: Int = 0,
+        mediaType: String? = null,
+        genreFilter: String? = null
+    ): String {
         return synchronized(dbLock) {
-        val safeLimit = limit.coerceIn(1, 200)
-        val trimmedQuery = (rawQuery ?: "").trim()
-        val ftsMatchExpr = buildSafeFts5MatchExpression(trimmedQuery)
-        if (ftsMatchExpr.isEmpty()) {
-            return getCatalogPageJson(mediaType = null, limit = safeLimit, offset = 0)
-        }
+            val safeLimit = limit.coerceIn(1, 200)
+            val safeOffset = offset.coerceAtLeast(0)
+            val trimmedQuery = (rawQuery ?: "").trim()
+            val explicitType = when (mediaType?.trim()?.lowercase()) {
+                "movie", "m", "film" -> "movie"
+                "tv", "s", "series", "serie" -> "tv"
+                else -> null
+            }
+            val cleanGenreFilter = (genreFilter ?: "").trim().lowercase()
 
-        val db = writableDatabase
-        val results = JSONArray()
-        val seenMediaIds = HashSet<String>()
-        val yearMatch = Regex("""\b(19\d{2}|20\d{2}|21\d{2})\b""").find(trimmedQuery)
-        val extractedYear = yearMatch?.value?.toIntOrNull() ?: 0
-        val nonYearQuery = if (extractedYear > 0) {
-            trimmedQuery.replace(Regex("""\b${extractedYear}\b"""), " ").trim()
-        } else {
-            trimmedQuery
-        }
-        val textFtsExpr = buildSafeFts5MatchExpression(nonYearQuery)
-        val likeParam = "%$trimmedQuery%"
-
-        try {
-            if (extractedYear > 0 && textFtsExpr.isEmpty()) {
-                // Pure year query (e.g. "1999" or "2024") -> match release_year directly OR FTS title/original_title
-                val yearSql = """
-                    SELECT c.media_id, c.tmdb_id, c.media_type, c.revision_id, c.key_version,
-                           c.title, c.original_title, c.overview, c.genres_text, c.cast_text,
-                           c.release_year, c.poster_path, c.backdrop_path, c.rating,
-                           c.decrypted_meta_json, c.updated_at
-                    FROM media_catalog c
-                    WHERE c.is_deleted = 0
-                      AND (
-                        c.release_year = ?
-                        OR c.media_id IN (SELECT media_id FROM media_catalog_fts WHERE media_catalog_fts MATCH ?)
-                      )
-                    ORDER BY (CASE WHEN c.release_year = ? THEN 1 ELSE 0 END) DESC, c.updated_at DESC
-                    LIMIT ?
-                """.trimIndent()
-                db.query(
-                    yearSql,
-                    arrayOf(extractedYear.toString(), ftsMatchExpr, extractedYear.toString(), safeLimit.toString())
-                ).use { cursor ->
-                    while (cursor.moveToNext()) {
-                        val rowJson = cursorRowToCatalogJson(cursor)
-                        if (seenMediaIds.add(rowJson.optString("media_id"))) {
-                            results.put(rowJson)
-                        }
-                    }
+            // Extract optional standalone media type keywords (Film/Movie vs Serie/TV) when not explicitly filtered
+            val rawTokens = trimmedQuery
+                .split(Regex("[^\\p{L}\\p{N}]+"))
+                .map { it.trim() }
+                .filter { it.isNotEmpty() }
+            var inferredType: String? = explicitType
+            val nonTypeTokens = ArrayList<String>(rawTokens.size)
+            for (tok in rawTokens) {
+                val low = tok.lowercase()
+                if (inferredType == null && (low == "film" || low == "filme" || low == "movie" || low == "movies" || low == "spielfilm")) {
+                    inferredType = "movie"
+                } else if (inferredType == null && (low == "serie" || low == "serien" || low == "tv" || low == "show" || low == "shows")) {
+                    inferredType = "tv"
+                } else {
+                    nonTypeTokens.add(tok)
                 }
-            } else if (extractedYear > 0 && textFtsExpr.isNotEmpty()) {
-                // Combined title + year query (e.g. "Matrix 1999"): prioritize FTS match on title/original_title AND release_year
-                val combinedSql = """
-                    SELECT c.media_id, c.tmdb_id, c.media_type, c.revision_id, c.key_version,
-                           c.title, c.original_title, c.overview, c.genres_text, c.cast_text,
-                           c.release_year, c.poster_path, c.backdrop_path, c.rating,
-                           c.decrypted_meta_json, c.updated_at
-                    FROM media_catalog_fts f
-                    INNER JOIN media_catalog c ON c.media_id = f.media_id
-                    WHERE media_catalog_fts MATCH ? AND c.is_deleted = 0 AND c.release_year = ?
-                    LIMIT ?
-                """.trimIndent()
-                db.query(
-                    combinedSql,
-                    arrayOf(textFtsExpr, extractedYear.toString(), safeLimit.toString())
-                ).use { cursor ->
-                    while (cursor.moveToNext()) {
-                        val rowJson = cursorRowToCatalogJson(cursor)
-                        if (seenMediaIds.add(rowJson.optString("media_id"))) {
-                            results.put(rowJson)
-                        }
-                    }
+            }
+            val queryWithoutType = nonTypeTokens.joinToString(" ").trim()
+            val yearMatch = Regex("""\b(19\d{2}|20\d{2}|21\d{2})\b""").find(queryWithoutType)
+            val extractedYear = yearMatch?.value?.toIntOrNull() ?: 0
+            val nonYearQuery = if (extractedYear > 0) {
+                queryWithoutType.replace(Regex("""\b${extractedYear}\b"""), " ").trim()
+            } else {
+                queryWithoutType
+            }
+
+            val fullFtsExpr = buildSafeFts5MatchExpression(trimmedQuery)
+            val textFtsExpr = buildSafeFts5MatchExpression(nonYearQuery)
+            val hasAnyConstraint = fullFtsExpr.isNotEmpty() || textFtsExpr.isNotEmpty() || extractedYear > 0 || inferredType != null || cleanGenreFilter.isNotEmpty()
+            if (!hasAnyConstraint) {
+                return getCatalogPageJson(mediaType = explicitType, limit = safeLimit, offset = safeOffset)
+            }
+
+            val db = writableDatabase
+            val results = JSONArray()
+            val seenMediaIds = HashSet<String>()
+
+            fun appendExtraFilters(whereSb: StringBuilder, args: MutableList<Any>, alias: String) {
+                if (inferredType != null) {
+                    whereSb.append(" AND ").append(alias).append("media_type = ?")
+                    args.add(inferredType!!)
+                }
+                if (cleanGenreFilter.isNotEmpty()) {
+                    whereSb.append(" AND LOWER(").append(alias).append("genres_text) LIKE ?")
+                    args.add("%$cleanGenreFilter%")
                 }
             }
 
-            if (results.length() < safeLimit && (extractedYear == 0 || textFtsExpr.isNotEmpty())) {
-                val sql = """
-                    SELECT c.media_id, c.tmdb_id, c.media_type, c.revision_id, c.key_version,
-                           c.title, c.original_title, c.overview, c.genres_text, c.cast_text,
-                           c.release_year, c.poster_path, c.backdrop_path, c.rating,
-                           c.decrypted_meta_json, c.updated_at
-                    FROM media_catalog_fts f
-                    INNER JOIN media_catalog c ON c.media_id = f.media_id
-                    WHERE media_catalog_fts MATCH ? AND c.is_deleted = 0
-                    LIMIT ?
-                """.trimIndent()
-                db.query(sql, arrayOf(ftsMatchExpr, safeLimit.toString())).use { cursor ->
+            fun runPagedSelect(sql: String, args: List<Any>) {
+                db.query(sql, args.toTypedArray()).use { cursor ->
                     while (cursor.moveToNext() && results.length() < safeLimit) {
                         val rowJson = cursorRowToCatalogJson(cursor)
                         if (seenMediaIds.add(rowJson.optString("media_id"))) {
@@ -1735,38 +1739,129 @@ class TeleportLocalCatalogDb(
                     }
                 }
             }
-        } catch (_ftsErr: Exception) {
-            // Fallback LIKE query across title, original_title, year (release_year), overview, and cast
-            val fallbackSql = """
-                SELECT media_id, tmdb_id, media_type, revision_id, key_version,
-                       title, original_title, overview, genres_text, cast_text,
-                       release_year, poster_path, backdrop_path, rating,
-                       decrypted_meta_json, updated_at
-                FROM media_catalog
-                WHERE is_deleted = 0
-                  AND (
-                    title LIKE ?
-                    OR original_title LIKE ?
-                    OR CAST(release_year AS TEXT) LIKE ?
-                    OR overview LIKE ?
-                    OR cast_text LIKE ?
-                  )
-                ORDER BY updated_at DESC
-                LIMIT ?
-            """.trimIndent()
-            db.query(
-                fallbackSql,
-                arrayOf(likeParam, likeParam, likeParam, likeParam, likeParam, safeLimit.toString())
-            ).use { cursor ->
-                while (cursor.moveToNext() && results.length() < safeLimit) {
-                    val rowJson = cursorRowToCatalogJson(cursor)
-                    if (seenMediaIds.add(rowJson.optString("media_id"))) {
-                        results.put(rowJson)
+
+            try {
+                if (textFtsExpr.isEmpty() && (extractedYear > 0 || inferredType != null || cleanGenreFilter.isNotEmpty())) {
+                    // Pure year / type / genre filter query (indexed via idx_local_media_catalog_year_type)
+                    val whereSb = StringBuilder("c.is_deleted = 0")
+                    val args = ArrayList<Any>()
+                    if (extractedYear > 0) {
+                        whereSb.append(" AND (c.release_year = ?")
+                        args.add(extractedYear.toString())
+                        if (fullFtsExpr.isNotEmpty()) {
+                            whereSb.append(" OR c.media_id IN (SELECT media_id FROM media_catalog_fts WHERE media_catalog_fts MATCH ?)")
+                            args.add(fullFtsExpr)
+                        }
+                        whereSb.append(")")
+                    }
+                    appendExtraFilters(whereSb, args, "c.")
+                    val orderClause = if (extractedYear > 0) {
+                        args.add(extractedYear.toString())
+                        "(CASE WHEN c.release_year = ? THEN 1 ELSE 0 END) DESC, c.updated_at DESC"
+                    } else {
+                        "c.updated_at DESC, c.revision_id DESC"
+                    }
+                    args.add(safeLimit.toString())
+                    args.add(safeOffset.toString())
+                    val directSql = """
+                        SELECT c.media_id, c.tmdb_id, c.media_type, c.revision_id, c.key_version,
+                               c.title, c.original_title, c.overview, c.genres_text, c.cast_text,
+                               c.release_year, c.poster_path, c.backdrop_path, c.rating,
+                               c.decrypted_meta_json, c.updated_at
+                        FROM media_catalog c
+                        WHERE $whereSb
+                        ORDER BY $orderClause
+                        LIMIT ? OFFSET ?
+                    """.trimIndent()
+                    runPagedSelect(directSql, args)
+                } else {
+                    // FTS5 search with BM25 relevance ranking (Title=10, OriginalTitle=8, Overview=1, Genres=4, Cast=2)
+                    val whereSb = StringBuilder("media_catalog_fts MATCH ? AND c.is_deleted = 0")
+                    val args = ArrayList<Any>()
+                    args.add(textFtsExpr.ifEmpty { fullFtsExpr })
+                    if (extractedYear > 0) {
+                        whereSb.append(" AND c.release_year = ?")
+                        args.add(extractedYear.toString())
+                    }
+                    appendExtraFilters(whereSb, args, "c.")
+                    args.add(safeLimit.toString())
+                    args.add(safeOffset.toString())
+
+                    val bm25Sql = """
+                        SELECT c.media_id, c.tmdb_id, c.media_type, c.revision_id, c.key_version,
+                               c.title, c.original_title, c.overview, c.genres_text, c.cast_text,
+                               c.release_year, c.poster_path, c.backdrop_path, c.rating,
+                               c.decrypted_meta_json, c.updated_at
+                        FROM media_catalog_fts f
+                        INNER JOIN media_catalog c ON c.media_id = f.media_id
+                        WHERE $whereSb
+                        ORDER BY bm25(media_catalog_fts, 0.0, 10.0, 8.0, 1.0, 4.0, 2.0) ASC, c.updated_at DESC
+                        LIMIT ? OFFSET ?
+                    """.trimIndent()
+                    try {
+                        runPagedSelect(bm25Sql, args)
+                    } catch (_bm25Err: Exception) {
+                        // FTS4 ROM fallback (no bm25() auxiliary function)
+                        val fts4Sql = """
+                            SELECT c.media_id, c.tmdb_id, c.media_type, c.revision_id, c.key_version,
+                                   c.title, c.original_title, c.overview, c.genres_text, c.cast_text,
+                                   c.release_year, c.poster_path, c.backdrop_path, c.rating,
+                                   c.decrypted_meta_json, c.updated_at
+                            FROM media_catalog_fts f
+                            INNER JOIN media_catalog c ON c.media_id = f.media_id
+                            WHERE $whereSb
+                            ORDER BY c.updated_at DESC
+                            LIMIT ? OFFSET ?
+                        """.trimIndent()
+                        runPagedSelect(fts4Sql, args)
                     }
                 }
+            } catch (_ftsErr: Exception) {
+                // Fallback LIKE query across title, original_title, release_year, genres_text, overview, and cast_text
+                val likeToken = nonYearQuery.ifEmpty { trimmedQuery }
+                val likeParam = "%$likeToken%"
+                val whereSb = StringBuilder("is_deleted = 0")
+                val args = ArrayList<Any>()
+                if (likeToken.isNotEmpty()) {
+                    whereSb.append(
+                        """
+                         AND (
+                            title LIKE ?
+                            OR original_title LIKE ?
+                            OR CAST(release_year AS TEXT) LIKE ?
+                            OR genres_text LIKE ?
+                            OR overview LIKE ?
+                            OR cast_text LIKE ?
+                        )
+                        """.trimIndent()
+                    )
+                    args.add(likeParam)
+                    args.add(likeParam)
+                    args.add(likeParam)
+                    args.add(likeParam)
+                    args.add(likeParam)
+                    args.add(likeParam)
+                }
+                if (extractedYear > 0) {
+                    whereSb.append(" AND release_year = ?")
+                    args.add(extractedYear.toString())
+                }
+                appendExtraFilters(whereSb, args, "")
+                args.add(safeLimit.toString())
+                args.add(safeOffset.toString())
+                val fallbackSql = """
+                    SELECT media_id, tmdb_id, media_type, revision_id, key_version,
+                           title, original_title, overview, genres_text, cast_text,
+                           release_year, poster_path, backdrop_path, rating,
+                           decrypted_meta_json, updated_at
+                    FROM media_catalog
+                    WHERE $whereSb
+                    ORDER BY updated_at DESC
+                    LIMIT ? OFFSET ?
+                """.trimIndent()
+                runPagedSelect(fallbackSql, args)
             }
-        }
-        return results.toString()
+            return results.toString()
         }
     }
 
@@ -2483,7 +2578,8 @@ class TeleportLocalCatalogDb(
     }
 
     /**
-     * Converts an arbitrary user search query into a safe FTS5 `MATCH` expression with prefix matching (`token*`).
+     * Converts an arbitrary user search query into a safe FTS5 `MATCH` expression with prefix matching (`token*`)
+     * and German digraph expansion (`ae/oe/ue/ss` <-> `a/o/u/ß`, complementing `unicode61 remove_diacritics 2`).
      */
     private fun buildSafeFts5MatchExpression(rawQuery: String?): String {
         val cleaned = (rawQuery ?: "").trim()
@@ -2494,6 +2590,19 @@ class TeleportLocalCatalogDb(
             .filter { it.isNotEmpty() }
             .take(8)
         if (tokens.isEmpty()) return ""
-        return tokens.joinToString(" AND ") { token -> "\"${token.replace("\"", "")}\"*" }
+        return tokens.joinToString(" AND ") { rawTok ->
+            val safe = rawTok.replace("\"", "")
+            val low = safe.lowercase()
+            val folded = low
+                .replace("ae", "a")
+                .replace("oe", "o")
+                .replace("ue", "u")
+                .replace("ß", "ss")
+            if (folded.isNotEmpty() && folded != low) {
+                "(\"$safe\"* OR \"$folded\"*)"
+            } else {
+                "\"$safe\"*"
+            }
+        }
     }
 }

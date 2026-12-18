@@ -5849,6 +5849,141 @@ class MainActivity : Activity() {
             }
         }
 
+        /**
+         * Filtered & paginated local SQLite FTS5 Search (Titel, Originaltitel, Jahr, Genre, Typ) — 100% Zero-Leak.
+         */
+        @JavascriptInterface
+        fun searchLocalCatalogFiltered(
+            query: String?,
+            mediaType: String?,
+            genre: String?,
+            limit: Int,
+            offset: Int
+        ): String {
+            if (!isTrustedBridgeOrigin()) return "[]"
+            if (!keystoreVault.isClockSyncedForKeystore()) {
+                scheduleClockSyncBootstrapRetry()
+                return "[]"
+            }
+            return try {
+                catalogDb.searchCatalogFtsJson(
+                    rawQuery = query,
+                    limit = limit.coerceIn(1, 120),
+                    offset = offset.coerceAtLeast(0),
+                    mediaType = mediaType,
+                    genreFilter = genre
+                )
+            } catch (_clockErr: TeleportKeystoreVault.Companion.ClockNotSyncedException) {
+                scheduleClockSyncBootstrapRetry()
+                "[]"
+            } catch (_e: Exception) {
+                JSONArray().toString()
+            }
+        }
+
+        /**
+         * Submits a user movie/series wish E2E-encrypted (`AES-256-GCM v2`, 1-KiB bucket,
+         * `AAD = v2|media_wishes|<wish_id>|<key_version>`) to `POST /api/wishes` without exposing Live-App-Key to JS.
+         */
+        @JavascriptInterface
+        fun submitEncryptedWish(title: String?, mediaType: String?): String {
+            if (!isTrustedBridgeOrigin()) {
+                return JSONObject().put("ok", false).put("error", "UNTRUSTED_ORIGIN").toString()
+            }
+            if (!keystoreVault.isClockSyncedForKeystore()) {
+                scheduleClockSyncBootstrapRetry()
+                return clockNotSyncedBridgeJson()
+            }
+            val cleanTitle = (title ?: "").trim().take(180)
+            if (cleanTitle.isEmpty()) {
+                return JSONObject().put("ok", false).put("error", "EMPTY_WISH_TITLE").toString()
+            }
+            val normalizedType = when (mediaType?.trim()?.lowercase()) {
+                "tv", "s", "series" -> "tv"
+                else -> "movie"
+            }
+            val origin = configuredServerOrigin
+                ?: ServerConfigStore.extractOrigin(ServerConfigStore.getActiveUrl(this@MainActivity))
+            if (origin.isNullOrBlank() || origin == TeleportOfflineShellManager.DEFAULT_OFFLINE_HTTPS_ORIGIN) {
+                return JSONObject().put("ok", false).put("error", "OFFLINE_NO_WORKER").toString()
+            }
+
+            // Encrypt synchronously and zeroize all key material BEFORE crossing any coroutine/suspend boundary
+            val randBytes = ByteArray(12)
+            java.security.SecureRandom().nextBytes(randBytes)
+            val wishId = "w_" + randBytes.joinToString("") { b -> "%02x".format(b.toInt() and 0xFF) }
+            val keyVersion: Int
+            val encryptedWishB64u: String
+            val allLiveKeys = try {
+                keystoreVault.getAllLiveAppKeys()
+            } catch (_clockErr: TeleportKeystoreVault.Companion.ClockNotSyncedException) {
+                scheduleClockSyncBootstrapRetry()
+                return clockNotSyncedBridgeJson()
+            } catch (_e: Exception) {
+                emptyMap()
+            }
+            try {
+                val latestEntry = allLiveKeys.entries.maxByOrNull { it.key }
+                if (latestEntry == null || latestEntry.value.size != 32) {
+                    return JSONObject().put("ok", false).put("error", "NO_LIVE_APP_KEY").toString()
+                }
+                keyVersion = latestEntry.key.coerceAtLeast(1)
+                val wishPayloadJson = JSONObject()
+                    .put("title", cleanTitle)
+                    .put("media_type", normalizedType)
+                    .put("created_at", System.currentTimeMillis())
+                    .toString()
+                val aadUtf8 = "v2|media_wishes|$wishId|$keyVersion"
+                encryptedWishB64u = TeleportCryptoV2.encryptGcmV2Envelope(
+                    plaintextUtf8 = wishPayloadJson,
+                    masterKey32 = latestEntry.value,
+                    aadUtf8 = aadUtf8,
+                    bucketSize = TeleportCryptoV2.BUCKET_SIZE_CATALOG
+                )
+            } finally {
+                for (kBytes in allLiveKeys.values) {
+                    java.util.Arrays.fill(kBytes, 0.toByte())
+                }
+            }
+
+            val reqBody = JSONObject()
+                .put("wish_id", wishId)
+                .put("key_version", keyVersion)
+                .put("encrypted_wish_b64u", encryptedWishB64u)
+                .toString()
+            return try {
+                val resp = kotlinx.coroutines.runBlocking(Dispatchers.IO) {
+                    authClient.executeAuthenticatedRequestWithAutoRetry(
+                        method = "POST",
+                        path = "/api/wishes",
+                        bodyJson = reqBody,
+                        serverUrl = origin
+                    )
+                }
+                val parsed = resp.json ?: resp.bodyText.takeIf { it.isNotBlank() }?.let {
+                    try { JSONObject(it) } catch (_e: Exception) { null }
+                }
+                if (resp.isSuccessful && (parsed == null || parsed.optBoolean("ok", true))) {
+                    JSONObject()
+                        .put("ok", true)
+                        .put("wish_id", wishId)
+                        .put("key_version", keyVersion)
+                        .toString()
+                } else {
+                    JSONObject()
+                        .put("ok", false)
+                        .put("httpStatus", resp.statusCode)
+                        .put("error", parsed?.optString("error", "HTTP_${resp.statusCode}") ?: "HTTP_${resp.statusCode}")
+                        .toString()
+                }
+            } catch (e: Exception) {
+                JSONObject()
+                    .put("ok", false)
+                    .put("error", e.message ?: "WISH_SUBMIT_FAILED")
+                    .toString()
+            }
+        }
+
         @JavascriptInterface
         fun getLocalCatalogPage(mediaType: String?, limit: Int, offset: Int): String {
             if (!isTrustedBridgeOrigin()) return "[]"

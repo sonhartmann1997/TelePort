@@ -2412,7 +2412,7 @@
         const keyInp = document.getElementById("tpOnboardManualKeyInp");
         const verInp = document.getElementById("tpOnboardManualKeyVerInp");
         const rawKey = String(keyInp?.value || "").trim();
-        const keyVersion = Math.max(1, Number(verInp?.value || 1) || 1);
+        const verRaw = String(verInp?.value || "1").trim();
         if (keyInp) keyInp.value = "";
         if (!rawKey) {
           _tpDeviceOnboardingState.importKind = "err";
@@ -2420,6 +2420,13 @@
           refreshTeleportStatusAmpelBannerClient();
           return;
         }
+        if (!/^[1-9]\\d{0,5}$/.test(verRaw)) {
+          _tpDeviceOnboardingState.importKind = "err";
+          _tpDeviceOnboardingState.importMsg = "Ungültige Key-Version (bitte eine ganze Zahl ab 1 angeben).";
+          refreshTeleportStatusAmpelBannerClient();
+          return;
+        }
+        const keyVersion = Number(verRaw);
         if (!window.TelePortKeyring || typeof window.TelePortKeyring.importManualLiveAppKey !== "function") {
           _tpDeviceOnboardingState.importKind = "err";
           _tpDeviceOnboardingState.importMsg = "Lokaler Schlüssel-Import ist in diesem Browser-Modus gerade nicht verfügbar.";
@@ -3208,24 +3215,210 @@
         }
       }
 
+      const TP_LOCAL_SEARCH_DEBOUNCE_MS = 150;
+      const TP_CATALOG_RENDER_CHUNK_SIZE = 40;
+
       function getLocalTeleportCatalogCountClient() {
+        let activeCount = 0;
         try {
           if (typeof window !== "undefined" && window.TelePortCatalog) {
+            if (typeof window.TelePortCatalog.getLocalCatalogTotalCount === "function") {
+              const totalCnt = Number(window.TelePortCatalog.getLocalCatalogTotalCount() || 0);
+              if (Number.isFinite(totalCnt) && totalCnt > activeCount) activeCount = totalCnt;
+            }
             const items = typeof window.TelePortCatalog.getAllCatalogItems === "function"
               ? window.TelePortCatalog.getAllCatalogItems()
               : (typeof window.TelePortCatalog.getAllLocalCatalogItems === "function"
                   ? window.TelePortCatalog.getAllLocalCatalogItems()
                   : null);
             if (Array.isArray(items)) {
-              let activeCount = 0;
+              let mapActive = 0;
               for (let i = 0; i < items.length; i++) {
-                if (items[i] && !items[i].is_deleted) activeCount++;
+                if (items[i] && !items[i].is_deleted) mapActive++;
               }
-              return activeCount;
+              if (mapActive > activeCount) activeCount = mapActive;
+            }
+          }
+          if (typeof window !== "undefined" && window.TelePortNative && typeof window.TelePortNative.getNativeAuthStatus === "function") {
+            const rawNative = window.TelePortNative.getNativeAuthStatus();
+            if (rawNative) {
+              const parsedNative = JSON.parse(rawNative);
+              const nativeCnt = Number(parsedNative && parsedNative.catalog_count || 0);
+              if (Number.isFinite(nativeCnt) && nativeCnt > activeCount) activeCount = nativeCnt;
             }
           }
         } catch (_e) {}
-        return 0;
+        return activeCount;
+      }
+
+      function isStrictLocalCatalogSearchActiveClient() {
+        return getLocalTeleportCatalogCountClient() > 0;
+      }
+
+      function buildEmptySearchWishBoardBtnHtmlClient(queryText) {
+        const cleanQ = String(queryText || "").trim();
+        if (!cleanQ) return "";
+        return '<button type="button" id="tpEmptySearchWishBtn" class="btn green" data-wish-query="' + esc(cleanQ) + '" onclick="submitSearchQueryToWishBoardClient(this.dataset.wishQuery, this)">' +
+          'Diesen Film aufs ❤️ Wunsch-Board setzen' +
+        '</button>';
+      }
+
+      let _tpWishSubmitInFlight = false;
+
+      async function submitSearchQueryToWishBoardClient(rawQuery, btnEl) {
+        const cleanQuery = String(rawQuery || (state && state.searchQuery) || "").trim().slice(0, 180);
+        if (!cleanQuery) {
+          if (typeof showHudToast === "function") showHudToast("⚠️ Bitte zuerst einen Titel eingeben.");
+          return { ok: false, error: "EMPTY_QUERY" };
+        }
+        if (_tpWishSubmitInFlight) return { ok: false, error: "IN_FLIGHT" };
+        _tpWishSubmitInFlight = true;
+        const origText = btnEl ? String(btnEl.textContent || "") : "";
+        if (btnEl) {
+          btnEl.disabled = true;
+          btnEl.textContent = "⏳ Verschlüssele & sende ans Wunsch-Board…";
+        }
+        try {
+          const scope = String((state && state.searchScope) || "all").toLowerCase();
+          const mediaType = (scope === "s" || scope === "tv" || scope === "series")
+            ? "tv"
+            : ((scope === "m" || scope === "movie") ? "movie" : "movie");
+
+          // Native Android/Fire TV WebView path: Live-App-Key remains strictly inside AndroidKeyStore/TEE!
+          if (
+            typeof window !== "undefined" &&
+            window.TelePortNative &&
+            typeof window.TelePortNative.submitEncryptedWish === "function"
+          ) {
+            const rawNativeRes = window.TelePortNative.submitEncryptedWish(cleanQuery, mediaType);
+            const parsedNative = JSON.parse(rawNativeRes || "{}");
+            if (parsedNative && parsedNative.ok) {
+              if (btnEl) {
+                btnEl.disabled = true;
+                btnEl.textContent = "✅ Aufs ❤️ Wunsch-Board gesetzt!";
+              }
+              if (typeof showHudToast === "function") {
+                showHudToast("❤️ „" + cleanQuery + "“ wurde E2E-verschlüsselt aufs Wunsch-Board gesetzt!");
+              }
+              return parsedNative;
+            }
+            const errCode = String((parsedNative && parsedNative.error) || "WISH_SUBMIT_FAILED");
+            throw new Error(errCode);
+          }
+
+          const kr = typeof window !== "undefined" ? window.TelePortKeyring : null;
+          const tpCrypto = typeof window !== "undefined" ? window.TelePortCrypto : null;
+          if (!kr || typeof kr.getLiveAppKey !== "function" || !tpCrypto) {
+            throw new Error("NO_LIVE_APP_KEY");
+          }
+          const encryptV2Fn = typeof tpCrypto.encryptGcmV2 === "function"
+            ? (keyBytes, plainStr, aad, bucket) => tpCrypto.encryptGcmV2(keyBytes, plainStr, aad, bucket)
+            : (typeof tpCrypto.encryptGcmV2Envelope === "function"
+                ? (keyBytes, plainStr, aad, bucket) => tpCrypto.encryptGcmV2Envelope(plainStr, keyBytes, aad, bucket)
+                : null);
+          if (!encryptV2Fn) {
+            throw new Error("CRYPTO_V2_UNAVAILABLE");
+          }
+
+          let keyObj = null;
+          try {
+            keyObj = kr.getLiveAppKey();
+          } catch (_keyErr) {
+            throw new Error("NO_LIVE_APP_KEY");
+          }
+          if (!keyObj || !keyObj.keyBytes || keyObj.keyBytes.length !== 32) {
+            throw new Error("NO_LIVE_APP_KEY");
+          }
+
+          const rand12 = new Uint8Array(12);
+          if (typeof crypto !== "undefined" && typeof crypto.getRandomValues === "function") {
+            crypto.getRandomValues(rand12);
+          } else {
+            throw new Error("CSPRNG_UNAVAILABLE");
+          }
+          let randHex = "";
+          for (let i = 0; i < rand12.length; i++) {
+            randHex += rand12[i].toString(16).padStart(2, "0");
+          }
+          const wishId = "w_" + randHex;
+          const keyVersion = Number(keyObj.keyVersion || 1);
+          const aad = "v2|media_wishes|" + wishId + "|" + keyVersion;
+          const payloadJson = JSON.stringify({
+            title: cleanQuery,
+            media_type: mediaType,
+            created_at: Date.now()
+          });
+          const keyCopy = new Uint8Array(keyObj.keyBytes);
+          let encryptedWishB64u = "";
+          try {
+            encryptedWishB64u = await encryptV2Fn(keyCopy, payloadJson, aad, 1024);
+          } finally {
+            keyCopy.fill(0);
+          }
+
+          const workerOriginBase = (__TMA_BOOT && __TMA_BOOT.workerOrigin)
+            ? String(__TMA_BOOT.workerOrigin).replace(/\\/+$/, "")
+            : (typeof location !== "undefined" ? location.origin : "");
+          let resData = null;
+          let httpStatus = 0;
+          if (typeof kr.fetchWithKeyringAuth === "function") {
+            const resp = await kr.fetchWithKeyringAuth("/api/wishes", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                wish_id: wishId,
+                key_version: keyVersion,
+                encrypted_wish_b64u: encryptedWishB64u
+              })
+            });
+            httpStatus = Number(resp && resp.status || 0);
+            resData = await resp.json().catch(() => null);
+          } else {
+            resData = await apiFetchJson(workerOriginBase + "/api/wishes", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                wish_id: wishId,
+                key_version: keyVersion,
+                encrypted_wish_b64u: encryptedWishB64u
+              })
+            });
+            httpStatus = resData && resData.ok ? 200 : Number((resData && resData._httpStatus) || 400);
+          }
+
+          if (resData && resData.ok) {
+            if (btnEl) {
+              btnEl.disabled = true;
+              btnEl.textContent = "✅ Aufs ❤️ Wunsch-Board gesetzt!";
+            }
+            if (typeof showHudToast === "function") {
+              showHudToast("❤️ „" + cleanQuery + "“ wurde E2E-verschlüsselt aufs Wunsch-Board gesetzt!");
+            }
+            return resData;
+          }
+          const serverErr = String((resData && resData.error) || ("HTTP_" + httpStatus));
+          throw new Error(serverErr);
+        } catch (err) {
+          const code = String((err && err.message) || "");
+          let friendly = "⚠️ Wunsch konnte gerade nicht übermittelt werden.";
+          if (code === "WISH_WEEKLY_LIMIT_REACHED") {
+            friendly = "ℹ️ Wochenlimit erreicht (max. 5 offene Wünsche pro Woche).";
+          } else if (code === "GUEST_WRITE_FORBIDDEN") {
+            friendly = "🔒 Gäste können keine Einträge aufs Wunsch-Board setzen.";
+          } else if (code === "NO_LIVE_APP_KEY") {
+            friendly = "🔑 Bitte zuerst deinen Film-Schlüssel einrichten, um verschlüsselte Wünsche zu senden.";
+          } else if (code === "UNAUTHORIZED" || code === "HTTP_401") {
+            friendly = "🔒 Bitte zuerst anmelden, um einen Wunsch ans Wunsch-Board zu senden.";
+          }
+          if (btnEl) {
+            btnEl.disabled = false;
+            btnEl.textContent = origText || "Diesen Film aufs ❤️ Wunsch-Board setzen";
+          }
+          if (typeof showHudToast === "function") showHudToast(friendly);
+          return { ok: false, error: code || "WISH_SUBMIT_FAILED" };
+        } finally {
+          _tpWishSubmitInFlight = false;
+        }
       }
 
       function hasTelePortV1PlayableSourcesClient(entry) {
@@ -3286,6 +3479,8 @@
       }
 
       if (typeof window !== "undefined") {
+        window.TP_LOCAL_SEARCH_DEBOUNCE_MS = TP_LOCAL_SEARCH_DEBOUNCE_MS;
+        window.TP_CATALOG_RENDER_CHUNK_SIZE = TP_CATALOG_RENDER_CHUNK_SIZE;
         window.getTeleportSystemStatusClient = getTeleportSystemStatusClient;
         window.getTeleportCatalogSyncProgressClient = getTeleportCatalogSyncProgressClient;
         window.renderTeleportStatusAmpelHtmlClient = renderTeleportStatusAmpelHtmlClient;
@@ -3296,6 +3491,9 @@
         window.reloadTeleportUiCacheAndCatalogClient = reloadTeleportUiCacheAndCatalogClient;
         window.forceFullTeleportCatalogResyncClient = forceFullTeleportCatalogResyncClient;
         window.getLocalTeleportCatalogCountClient = getLocalTeleportCatalogCountClient;
+        window.isStrictLocalCatalogSearchActiveClient = isStrictLocalCatalogSearchActiveClient;
+        window.buildEmptySearchWishBoardBtnHtmlClient = buildEmptySearchWishBoardBtnHtmlClient;
+        window.submitSearchQueryToWishBoardClient = submitSearchQueryToWishBoardClient;
         window.hasTelePortV1PlayableSourcesClient = hasTelePortV1PlayableSourcesClient;
         window.triggerVipCatalogLoadOrKeySetupClient = triggerVipCatalogLoadOrKeySetupClient;
         window.repairTeleportPlaybackReadyClient = repairTeleportPlaybackReadyClient;

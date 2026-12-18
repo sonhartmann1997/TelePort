@@ -35,6 +35,7 @@ import {
   encryptGcmEnvelope,
   encryptGcmJson,
   encryptGcmJsonV2,
+  hkdfSha256Bytes,
   randomBytes,
   sha256Bytes,
   signDeviceChallenge,
@@ -101,6 +102,7 @@ export interface TeleportRecoveryPayload {
   admin_ed25519_pubkey: string;
   live_app_keys: Record<string, string>;
   user_private_key_b64u: string;
+  user_psk_b64u?: string;
   beacon_chat_id?: string;
   api_id?: number;
   api_hash?: string;
@@ -463,6 +465,66 @@ async function deviceStorageSet(key: string, value: string): Promise<void> {
 // ============================================================================
 
 const RECOVERY_WRAP_AAD = utf8ToBytes('tp-v1-recovery-backup-pbkdf2-sha256-v1');
+const RECOVERY_WRAP_V2_AAD = utf8ToBytes('tp-v2-recovery-backup-pbkdf2-sha256-v2');
+const RECOVERY_BUCKET_SIZE = BUCKET_SIZE_CATALOG; // 1024 B (CONTRACT §4.2, fits comfortably under 4096-char Telegram CloudStorage limit)
+const TELEGRAM_CLOUD_STORAGE_MAX_LEN = 4096;
+const CONTRACT_ID_REGEX = /^[a-zA-Z0-9_-]{1,64}$/;
+
+function isAllZeroBytes(bytes: Uint8Array): boolean {
+  let acc = 0;
+  for (let i = 0; i < bytes.byteLength; i++) {
+    acc |= bytes[i];
+  }
+  return acc === 0;
+}
+
+function normalizeSafeRecoveryOrigin(rawOrigin: unknown): string | null {
+  if (typeof rawOrigin !== 'string') return null;
+  const trimmed = rawOrigin.trim();
+  if (!trimmed || trimmed.length > 256) return null;
+  try {
+    const u = new URL(trimmed);
+    const isHttps = u.protocol === 'https:';
+    const isLoopbackHttp =
+      u.protocol === 'http:' && (u.hostname === '127.0.0.1' || u.hostname === 'localhost');
+    if (!isHttps && !isLoopbackHttp) return null;
+    return u.origin;
+  } catch {
+    return null;
+  }
+}
+
+function padRecoveryPlaintext(rawBytes: Uint8Array, bucketSize = RECOVERY_BUCKET_SIZE): Uint8Array {
+  const minTotal = 4 + rawBytes.byteLength;
+  const paddedLen = Math.max(bucketSize, Math.ceil(minTotal / bucketSize) * bucketSize);
+  const out = new Uint8Array(paddedLen);
+  const view = new DataView(out.buffer, out.byteOffset, out.byteLength);
+  view.setUint32(0, rawBytes.byteLength, false);
+  out.set(rawBytes, 4);
+  return out;
+}
+
+function unpadRecoveryPlaintext(
+  paddedBytes: Uint8Array,
+  bucketSize = RECOVERY_BUCKET_SIZE
+): Uint8Array {
+  if (paddedBytes.byteLength < bucketSize || paddedBytes.byteLength % bucketSize !== 0) {
+    throw new Error('Ungültiges Recovery-Backup-Padding.');
+  }
+  const view = new DataView(paddedBytes.buffer, paddedBytes.byteOffset, paddedBytes.byteLength);
+  const rawLen = view.getUint32(0, false);
+  if (4 + rawLen > paddedBytes.byteLength) {
+    throw new Error('Ungültige Recovery-Backup-Nutzdatenlänge.');
+  }
+  let padOr = 0;
+  for (let i = 4 + rawLen; i < paddedBytes.byteLength; i++) {
+    padOr |= paddedBytes[i];
+  }
+  if (padOr !== 0) {
+    throw new Error('Ungültige Padding-Bytes im Recovery-Backup.');
+  }
+  return paddedBytes.slice(4, 4 + rawLen);
+}
 
 async function withExactSecretBuffer<T>(
   secretBytes: Uint8Array,
@@ -510,37 +572,94 @@ async function deriveRecoveryAesGcmKey(
   }
 }
 
+async function deriveRecoveryV2KeyAndCommitment(
+  passphrase: string,
+  salt: Uint8Array,
+  usages: KeyUsage[],
+  iterations = ADMIN_PBKDF2_ITERATIONS,
+  minLength = 10
+): Promise<{ aesKey: CryptoKey; kcommit: Uint8Array }> {
+  const clean = String(passphrase || '').trim();
+  if (clean.length < minLength) {
+    throw new Error(`Recovery-Passwort/Code muss mindestens ${minLength} Zeichen lang sein.`);
+  }
+  let passBytes: Uint8Array | null = null;
+  let pbkdf2Master: Uint8Array | null = null;
+  let okm: Uint8Array | null = null;
+  try {
+    passBytes = utf8ToBytes(clean);
+    const baseKey = await withExactSecretBuffer(passBytes, (passBuf) =>
+      crypto.subtle.importKey('raw', passBuf, 'PBKDF2', false, ['deriveBits'])
+    );
+    const masterBits = await crypto.subtle.deriveBits(
+      {
+        name: 'PBKDF2',
+        hash: 'SHA-256',
+        salt: toExactArrayBuffer(salt),
+        iterations,
+      },
+      baseKey,
+      256
+    );
+    pbkdf2Master = new Uint8Array(masterBits);
+    okm = await hkdfSha256Bytes(pbkdf2Master, salt, RECOVERY_WRAP_V2_AAD, 48);
+    const subkey = okm.subarray(0, 32);
+    const kcommit = okm.slice(32, 48);
+    const aesKey = await withExactSecretBuffer(subkey, (subkeyBuf) =>
+      crypto.subtle.importKey('raw', subkeyBuf, { name: 'AES-GCM' }, false, usages)
+    );
+    return { aesKey, kcommit };
+  } finally {
+    passBytes?.fill(0);
+    pbkdf2Master?.fill(0);
+    okm?.fill(0);
+  }
+}
+
 export async function encryptRecoveryBundleWithPassphrase(
   payload: TeleportRecoveryPayload,
   passphrase: string
 ): Promise<string> {
   const salt = randomBytes(16);
   const iv = randomBytes(12);
-  const aesKey = await deriveRecoveryAesGcmKey(passphrase, salt, ['encrypt'], ADMIN_PBKDF2_ITERATIONS, 10);
+  let kcommit: Uint8Array | null = null;
+  let rawPlainBytes: Uint8Array | null = null;
   let plainBytes: Uint8Array | null = null;
   try {
-    plainBytes = utf8ToBytes(JSON.stringify(payload));
+    const derived = await deriveRecoveryV2KeyAndCommitment(
+      passphrase,
+      salt,
+      ['encrypt'],
+      ADMIN_PBKDF2_ITERATIONS,
+      10
+    );
+    kcommit = derived.kcommit;
+    rawPlainBytes = utf8ToBytes(JSON.stringify(payload));
+    plainBytes = padRecoveryPlaintext(rawPlainBytes, RECOVERY_BUCKET_SIZE);
     const cipherBuf = await withExactSecretBuffer(plainBytes, (plainBuf) =>
       crypto.subtle.encrypt(
         {
           name: 'AES-GCM',
           iv: toExactArrayBuffer(iv),
-          additionalData: toExactArrayBuffer(RECOVERY_WRAP_AAD),
+          additionalData: toExactArrayBuffer(RECOVERY_WRAP_V2_AAD),
           tagLength: 128,
         },
-        aesKey,
+        derived.aesKey,
         plainBuf
       )
     );
     const cipherBytes = new Uint8Array(cipherBuf);
-    const env = new Uint8Array(1 + 16 + 12 + cipherBytes.byteLength);
-    env[0] = TELEPORT_ENVELOPE_VERSION;
+    const env = new Uint8Array(1 + 16 + 12 + 16 + cipherBytes.byteLength);
+    env[0] = ENVELOPE_VERSION_V2;
     env.set(salt, 1);
     env.set(iv, 17);
-    env.set(cipherBytes, 29);
+    env.set(kcommit, 29);
+    env.set(cipherBytes, 45);
     return 'TPR1-' + bytesToBase64Url(env);
   } finally {
+    rawPlainBytes?.fill(0);
     plainBytes?.fill(0);
+    kcommit?.fill(0);
   }
 }
 
@@ -549,27 +668,92 @@ export async function decryptRecoveryBundleWithPassphrase(
   passphrase: string
 ): Promise<TeleportRecoveryPayload> {
   const raw = String(recoveryCode || '').trim().replace(/^TPR1-/i, '');
-  const env = base64UrlToBytes(raw);
+  if (!raw || !/^[A-Za-z0-9_-]+={0,2}$/.test(raw)) {
+    throw new Error('Ungültiges Recovery-Code-Format (erwartet TPR1-Base64URL).');
+  }
+  let env: Uint8Array;
+  try {
+    env = base64UrlToBytes(raw);
+  } catch {
+    throw new Error('Ungültiges Recovery-Code-Format (Base64URL-Dekodierung fehlgeschlagen).');
+  }
   if (env.byteLength < 1 + 16 + 12 + 16) {
     throw new Error('Ungültiger Recovery-Code (zu kurz).');
   }
-  if (env[0] !== TELEPORT_ENVELOPE_VERSION) {
+  const version = env[0];
+  if (version === ENVELOPE_VERSION_V2) {
+    if (env.byteLength < 1 + 16 + 12 + 16 + 16) {
+      throw new Error('Ungültiger Recovery-Code (zu kurz).');
+    }
+    const salt = env.subarray(1, 17);
+    const iv = env.subarray(17, 29);
+    const envKcommit = env.subarray(29, 45);
+    const cipherWithTag = env.subarray(45);
+    let derivedKcommit: Uint8Array | null = null;
+    let paddedBytes: Uint8Array | null = null;
+    let unpaddedBytes: Uint8Array | null = null;
+    try {
+      const derived = await deriveRecoveryV2KeyAndCommitment(
+        passphrase,
+        salt,
+        ['decrypt'],
+        ADMIN_PBKDF2_ITERATIONS,
+        10
+      );
+      derivedKcommit = derived.kcommit;
+      if (!timingSafeEqualBytes(envKcommit, derivedKcommit)) {
+        throw new Error('Backup-Passwort falsch oder Recovery-Code beschädigt.');
+      }
+      let plainBuf: ArrayBuffer;
+      try {
+        plainBuf = await crypto.subtle.decrypt(
+          {
+            name: 'AES-GCM',
+            iv: toExactArrayBuffer(iv),
+            additionalData: toExactArrayBuffer(RECOVERY_WRAP_V2_AAD),
+            tagLength: 128,
+          },
+          derived.aesKey,
+          toExactArrayBuffer(cipherWithTag)
+        );
+      } catch {
+        throw new Error('Backup-Passwort falsch oder Recovery-Code beschädigt.');
+      }
+      paddedBytes = new Uint8Array(plainBuf);
+      unpaddedBytes = unpadRecoveryPlaintext(paddedBytes, RECOVERY_BUCKET_SIZE);
+      const parsed = JSON.parse(bytesToUtf8(unpaddedBytes)) as TeleportRecoveryPayload;
+      if (!parsed || parsed.schema !== 'teleport-v1-recovery') {
+        throw new Error('Ungültiges Recovery-Backup-Format.');
+      }
+      return parsed;
+    } finally {
+      derivedKcommit?.fill(0);
+      paddedBytes?.fill(0);
+      unpaddedBytes?.fill(0);
+    }
+  }
+  if (version !== TELEPORT_ENVELOPE_VERSION) {
     throw new Error('Nicht unterstützte Recovery-Code-Version.');
   }
   const salt = env.subarray(1, 17);
   const iv = env.subarray(17, 29);
   const cipherWithTag = env.subarray(29);
   const aesKey = await deriveRecoveryAesGcmKey(passphrase, salt, ['decrypt'], ADMIN_PBKDF2_ITERATIONS, 6);
-  const plainBuf = await crypto.subtle.decrypt(
-    {
-      name: 'AES-GCM',
-      iv: toExactArrayBuffer(iv),
-      additionalData: toExactArrayBuffer(RECOVERY_WRAP_AAD),
-      tagLength: 128,
-    },
-    aesKey,
-    toExactArrayBuffer(cipherWithTag)
-  );
+  let plainBuf: ArrayBuffer;
+  try {
+    plainBuf = await crypto.subtle.decrypt(
+      {
+        name: 'AES-GCM',
+        iv: toExactArrayBuffer(iv),
+        additionalData: toExactArrayBuffer(RECOVERY_WRAP_AAD),
+        tagLength: 128,
+      },
+      aesKey,
+      toExactArrayBuffer(cipherWithTag)
+    );
+  } catch {
+    throw new Error('Backup-Passwort falsch oder Recovery-Code beschädigt.');
+  }
   const plainBytes = new Uint8Array(plainBuf);
   try {
     const parsed = JSON.parse(bytesToUtf8(plainBytes)) as TeleportRecoveryPayload;
@@ -1365,35 +1549,80 @@ export class TelePortClientKeyring {
   ): Promise<{ keyVersion: number; highestKeyVersion: number }> {
     await this.init();
     const kv = Number(keyVersion);
-    if (!Number.isSafeInteger(kv) || kv < 1) {
-      throw new Error('Ungültige Key-Version (muss eine ganze Zahl >= 1 sein).');
+    const maxAllowedKv = Math.max(1000, this.meta.highest_seen_key_version + 100);
+    if (!Number.isSafeInteger(kv) || kv < 1 || kv > maxAllowedKv) {
+      throw new Error(
+        `Ungültige Key-Version (muss eine ganze Zahl zwischen 1 und ${maxAllowedKv} sein).`
+      );
     }
     const clean = String(rawKeyInput || '').trim();
     if (!clean) {
       throw new Error('Bitte einen gültigen 256-Bit Live-App-Key eingeben.');
     }
     let decoded: Uint8Array | null = null;
-    let transferred = false;
+    let committed = false;
     try {
       if (/^[0-9a-fA-F]{64}$/.test(clean)) {
         decoded = new Uint8Array(32);
         for (let i = 0; i < 32; i++) {
           decoded[i] = parseInt(clean.slice(i * 2, i * 2 + 2), 16);
         }
+      } else if (/^[A-Za-z0-9_-]{43}=?$/.test(clean)) {
+        const noPad = clean.replace(/=+$/, '');
+        try {
+          decoded = base64UrlToBytes(noPad);
+        } catch {
+          throw new Error(
+            'Ungültiges Live-App-Key-Format (erwartet exakt 43 Base64URL-Zeichen oder 64 Hex-Zeichen).'
+          );
+        }
+        if (decoded.byteLength !== 32 || bytesToBase64Url(decoded) !== noPad) {
+          throw new Error(
+            'Ungültiges kanonisches Base64URL-Format für den 256-Bit Live-App-Key.'
+          );
+        }
       } else {
-        decoded = base64UrlToBytes(clean);
+        throw new Error(
+          'Ungültiges Live-App-Key-Format (erwartet exakt 43 Base64URL-Zeichen oder 64 Hex-Zeichen).'
+        );
       }
       if (!decoded || decoded.byteLength !== 32) {
-        throw new Error(`Ungültige Live-App-Key-Länge (${decoded ? decoded.byteLength : 0} Bytes, erwartet 32 Bytes).`);
+        throw new Error(
+          `Ungültige Live-App-Key-Länge (${decoded ? decoded.byteLength : 0} Bytes, erwartet 32 Bytes).`
+        );
       }
+      if (isAllZeroBytes(decoded)) {
+        throw new Error('Ungültiger Live-App-Key (reiner Nullschlüssel wird abgelehnt).');
+      }
+
+      const prevKey = this.liveAppKeys.get(kv);
+      const prevHighestKv = this.meta.highest_seen_key_version;
+      const prevMutationEpoch = this.liveAppKeyMutationEpoch;
       const prevSuppress = this.suppressLiveAppKeyEmit;
       this.suppressLiveAppKeyEmit = true;
       try {
-        this.setMonotonicLiveAppKey(kv, decoded);
-        transferred = true;
+        this.liveAppKeys.set(kv, decoded);
+        this.liveAppKeyMutationEpoch++;
+        if (kv > this.meta.highest_seen_key_version) {
+          this.meta.highest_seen_key_version = kv;
+        }
         await this.persistToHardwareStorage();
+        committed = true;
+      } catch (persistErr) {
+        if (prevKey) {
+          this.liveAppKeys.set(kv, prevKey);
+        } else {
+          this.liveAppKeys.delete(kv);
+        }
+        this.meta.highest_seen_key_version = prevHighestKv;
+        this.liveAppKeyMutationEpoch = prevMutationEpoch;
+        throw persistErr;
       } finally {
         this.suppressLiveAppKeyEmit = prevSuppress;
+      }
+
+      if (prevKey && prevKey !== decoded) {
+        prevKey.fill(0);
       }
       this.emitLiveAppKeyAvailable('manual_import');
       return {
@@ -1401,7 +1630,7 @@ export class TelePortClientKeyring {
         highestKeyVersion: this.meta.highest_seen_key_version,
       };
     } finally {
-      if (!transferred) {
+      if (!committed) {
         decoded?.fill(0);
       }
     }
@@ -3290,10 +3519,23 @@ export class TelePortClientKeyring {
     if (!this.userPrivateKey || this.userPrivateKey.byteLength !== 32) {
       throw new Error('Kein User-Private-Key zum Exportieren vorhanden.');
     }
+    const tg = saveToEncryptedCloudStorage ? getTelegramWebApp() : null;
+    if (saveToEncryptedCloudStorage && !tg?.CloudStorage) {
+      throw new Error(
+        'Telegram CloudStorage ist in diesem Browser nicht verfügbar. Bitte die CloudStorage-Option deaktivieren, um den Recovery-Code lokal zu exportieren.'
+      );
+    }
+
     const live_app_keys: Record<string, string> = {};
     for (const [kv, bytes] of this.liveAppKeys.entries()) {
       live_app_keys[String(kv)] = bytesToBase64Url(bytes);
     }
+
+    // CONTRACT §5.2: user_psk MUST NEVER be stored in Telegram (including CloudStorage) and never exists on Leaf TVs.
+    // For strictly offline Recovery-Codes on Primary devices, include user_psk_b64u so 2-stage PQ epoch rotation survives device restore.
+    const includeUserPsk =
+      !saveToEncryptedCloudStorage &&
+      Boolean(this.userPsk && this.userPsk.byteLength === 32 && !isAllZeroBytes(this.userPsk));
 
     const payload: TeleportRecoveryPayload = {
       schema: 'teleport-v1-recovery',
@@ -3304,6 +3546,7 @@ export class TelePortClientKeyring {
       admin_ed25519_pubkey: this.meta.pinned_admin_ed25519_pubkey,
       live_app_keys,
       user_private_key_b64u: bytesToBase64Url(this.userPrivateKey),
+      user_psk_b64u: includeUserPsk && this.userPsk ? bytesToBase64Url(this.userPsk) : undefined,
       beacon_chat_id: this.meta.beacon_chat_id || undefined,
       api_id: this.meta.api_id || undefined,
       api_hash: this.meta.api_hash || undefined,
@@ -3313,18 +3556,35 @@ export class TelePortClientKeyring {
     const recoveryCode = await encryptRecoveryBundleWithPassphrase(payload, passphrase);
 
     // IMPORTANT rule: NEVER store unencrypted keys in Telegram.WebApp.CloudStorage!
-    // Only store the PBKDF2 + AES-256-GCM encrypted recoveryCode if user explicitly opts in.
-    if (saveToEncryptedCloudStorage) {
-      const tg = getTelegramWebApp();
-      if (tg?.CloudStorage) {
-        await new Promise<void>((resolve) => {
-          try {
-            tg.CloudStorage!.setItem(VAULT_CLOUD_BACKUP_SLOT, recoveryCode, () => resolve());
-          } catch (_e) {
-            resolve();
-          }
-        });
+    // Only store the PBKDF2 + AES-256-GCM (0x02) encrypted recoveryCode if user explicitly opts in,
+    // and never silently swallow CloudStorage failures or Telegram's 4096-char limit.
+    if (saveToEncryptedCloudStorage && tg?.CloudStorage) {
+      if (recoveryCode.length > TELEGRAM_CLOUD_STORAGE_MAX_LEN) {
+        throw new Error(
+          `Recovery-Code (${recoveryCode.length} Zeichen) überschreitet das Telegram-CloudStorage-Limit (${TELEGRAM_CLOUD_STORAGE_MAX_LEN} Zeichen). Bitte ohne CloudStorage lokal sichern.`
+        );
       }
+      await new Promise<void>((resolve, reject) => {
+        try {
+          tg.CloudStorage!.setItem(VAULT_CLOUD_BACKUP_SLOT, recoveryCode, (err, stored) => {
+            if (err || stored === false) {
+              reject(
+                new Error(
+                  'Telegram CloudStorage konnte das verschlüsselte Backup nicht speichern. Bitte ohne CloudStorage lokal sichern.'
+                )
+              );
+              return;
+            }
+            resolve();
+          });
+        } catch (_e) {
+          reject(
+            new Error(
+              'Telegram CloudStorage ist nicht erreichbar. Bitte ohne CloudStorage lokal sichern.'
+            )
+          );
+        }
+      });
     }
 
     return recoveryCode;
@@ -3339,26 +3599,49 @@ export class TelePortClientKeyring {
 
     const userKeyBytes = base64UrlToBytes(payload.user_private_key_b64u);
     const decodedLiveAppKeys: Array<[number, Uint8Array]> = [];
+    let decodedUserPsk: Uint8Array | null = null;
+    let derivedDevicePsk: Uint8Array | null = null;
     let committed = false;
 
     try {
-      if (userKeyBytes.byteLength !== 32) {
+      if (userKeyBytes.byteLength !== 32 || isAllZeroBytes(userKeyBytes)) {
         throw new Error('Recovery-Backup enthält keinen gültigen 256-Bit User-Private-Key.');
+      }
+
+      const incomingUserHash = String(payload.user_hash || '').trim();
+      if (incomingUserHash && !CONTRACT_ID_REGEX.test(incomingUserHash)) {
+        throw new Error('Recovery-Backup enthält eine ungültige user_hash-Kennung.');
+      }
+
+      if (payload.user_psk_b64u !== undefined && payload.user_psk_b64u !== '') {
+        if (typeof payload.user_psk_b64u !== 'string') {
+          throw new Error('Recovery-Backup enthält einen ungültigen user_psk.');
+        }
+        const pskBytes = base64UrlToBytes(payload.user_psk_b64u);
+        if (pskBytes.byteLength !== 32 || isAllZeroBytes(pskBytes)) {
+          pskBytes.fill(0);
+          throw new Error('Recovery-Backup enthält keinen gültigen 256-Bit user_psk.');
+        }
+        decodedUserPsk = pskBytes;
       }
 
       // Pre-validate all live_app_keys before mutating state so partial failures zeroize cleanly
       if (payload.live_app_keys && typeof payload.live_app_keys === 'object') {
         for (const [kvStr, keyB64u] of Object.entries(payload.live_app_keys)) {
-          const kv = Number(kvStr);
-          if (Number.isSafeInteger(kv) && kv >= 1 && typeof keyB64u === 'string') {
-            const keyBytes = base64UrlToBytes(keyB64u);
-            if (keyBytes.byteLength !== 32) {
-              const actualLen = keyBytes.byteLength;
-              keyBytes.fill(0);
-              throw new Error(`Ungültige Live-App-Key-Länge (${actualLen} Bytes).`);
-            }
-            decodedLiveAppKeys.push([kv, keyBytes]);
+          if (!/^[1-9]\d{0,15}$/.test(kvStr) || typeof keyB64u !== 'string') {
+            throw new Error('Recovery-Backup enthält einen ungültigen Live-App-Key-Eintrag.');
           }
+          const kv = Number(kvStr);
+          if (!Number.isSafeInteger(kv) || kv < 1) {
+            throw new Error('Recovery-Backup enthält eine ungültige Live-App-Key-Version.');
+          }
+          const keyBytes = base64UrlToBytes(keyB64u);
+          if (keyBytes.byteLength !== 32 || isAllZeroBytes(keyBytes)) {
+            const actualLen = keyBytes.byteLength;
+            keyBytes.fill(0);
+            throw new Error(`Ungültige Live-App-Key-Länge (${actualLen} Bytes).`);
+          }
+          decodedLiveAppKeys.push([kv, keyBytes]);
         }
       }
 
@@ -3371,6 +3654,7 @@ export class TelePortClientKeyring {
       const prevUserPsk = this.userPsk;
       const prevLiveAppKeys = new Map(this.liveAppKeys);
       const prevSessionToken = this.sessionToken;
+      const prevMutationEpoch = this.liveAppKeyMutationEpoch;
 
       // Enforce all TOFU pins atomically BEFORE mutating local keys or account metadata
       try {
@@ -3385,11 +3669,21 @@ export class TelePortClientKeyring {
         throw err;
       }
 
-      const incomingUserHash = String(payload.user_hash || '').trim();
       const accountSwitched = Boolean(
         incomingUserHash && this.meta.user_hash && this.meta.user_hash !== incomingUserHash
       );
+      const effectiveUserHash = incomingUserHash || this.meta.user_hash;
 
+      if (decodedUserPsk && effectiveUserHash && this.deviceKeys?.device_id) {
+        derivedDevicePsk = await deriveDevicePsk(
+          decodedUserPsk,
+          effectiveUserHash,
+          this.deviceKeys.device_id
+        );
+      }
+
+      const prevSuppress = this.suppressLiveAppKeyEmit;
+      this.suppressLiveAppKeyEmit = true;
       try {
         const nextLiveAppKeys = new Map<number, Uint8Array>(
           accountSwitched ? [] : prevLiveAppKeys
@@ -3408,6 +3702,12 @@ export class TelePortClientKeyring {
           this.userPsk = null;
           this.setSessionToken('');
         }
+        if (decodedUserPsk) {
+          this.userPsk = decodedUserPsk;
+          if (derivedDevicePsk) {
+            this.devicePsk = derivedDevicePsk;
+          }
+        }
         const incomingUserKv = Number(payload.user_key_version);
         if (Number.isSafeInteger(incomingUserKv) && incomingUserKv >= 1) {
           this.meta.user_key_version = incomingUserKv;
@@ -3416,16 +3716,17 @@ export class TelePortClientKeyring {
         if (incomingUserHash) {
           this.meta.user_hash = incomingUserHash;
         }
-        if (typeof payload.api_id === 'number' && payload.api_id > 0) {
+        if (typeof payload.api_id === 'number' && Number.isSafeInteger(payload.api_id) && payload.api_id > 0) {
           this.meta.api_id = payload.api_id;
         }
-        if (typeof payload.api_hash === 'string' && payload.api_hash) {
-          this.meta.api_hash = payload.api_hash;
+        if (typeof payload.api_hash === 'string' && /^[0-9a-fA-F]{16,128}$/.test(payload.api_hash.trim())) {
+          this.meta.api_hash = payload.api_hash.trim();
         }
         if (Array.isArray(payload.origins)) {
-          for (const o of payload.origins) {
-            if (o && !this.meta.origins.includes(o)) {
-              this.meta.origins.push(o);
+          for (const rawOrigin of payload.origins) {
+            const safeOrigin = normalizeSafeRecoveryOrigin(rawOrigin);
+            if (safeOrigin && !this.meta.origins.includes(safeOrigin)) {
+              this.meta.origins.push(safeOrigin);
             }
           }
         }
@@ -3444,8 +3745,11 @@ export class TelePortClientKeyring {
         this.devicePsk = prevDevicePsk;
         this.userPsk = prevUserPsk;
         this.liveAppKeys = prevLiveAppKeys;
+        this.liveAppKeyMutationEpoch = prevMutationEpoch;
         this.setSessionToken(prevSessionToken);
         throw persistErr;
+      } finally {
+        this.suppressLiveAppKeyEmit = prevSuppress;
       }
 
       // Persist succeeded: zeroize replaced/old key buffers that are no longer active
@@ -3457,19 +3761,29 @@ export class TelePortClientKeyring {
           oldBytes.fill(0);
         }
       }
-      if (accountSwitched) {
-        if (prevDevicePsk) prevDevicePsk.fill(0);
-        if (prevUserPsk) prevUserPsk.fill(0);
+      if (prevDevicePsk && prevDevicePsk !== this.devicePsk) {
+        prevDevicePsk.fill(0);
+      }
+      if (prevUserPsk && prevUserPsk !== this.userPsk) {
+        prevUserPsk.fill(0);
+      }
+      if (accountSwitched && !decodedUserPsk) {
         await Promise.all([
           secureStorageRemove(KEYRING_SECURE_KEYS.DEVICE_PSK),
           secureStorageRemove(KEYRING_SECURE_KEYS.USER_PSK),
         ]).catch(() => {});
       }
 
+      if (decodedLiveAppKeys.length > 0) {
+        this.emitLiveAppKeyAvailable('recovery_import');
+      }
+
       return payload;
     } finally {
       if (!committed) {
         userKeyBytes.fill(0);
+        decodedUserPsk?.fill(0);
+        derivedDevicePsk?.fill(0);
         for (const [, keyBytes] of decodedLiveAppKeys) {
           keyBytes.fill(0);
         }
