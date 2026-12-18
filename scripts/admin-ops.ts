@@ -261,9 +261,40 @@ export async function verifyAndBindDirectory(opts: {
       const uStatus = String(u.status || 'active');
       const rawDevs = Array.isArray(u.devices) ? u.devices : [];
 
-      // Pass 1: if user has no bound user_psk yet, attempt constant-time reg_mac_b64u match
-      // against all pending_invites and legacy admin user_psk.key.
-      if (uh && !store.users[uh]) {
+      // Pass 1: if user has no bound user_psk yet — OR an active device carries a fresh reg_mac_b64u
+      // that does not match the previously bound user_psk (e.g. re-onboarding with a new TPKEY1 invite) —
+      // attempt constant-time reg_mac_b64u match against all admin-issued pending_invites (newest first)
+      // and legacy admin user_psk.key.
+      let needsPendingBind = Boolean(uh && !store.users[uh]);
+      if (uh && store.users[uh] && Object.keys(store.pending_invites).length > 0) {
+        const existingPsk = base64UrlToBytes(store.users[uh].user_psk_b64u);
+        try {
+          for (const d of rawDevs) {
+            const isRev = Boolean(d.is_revoked || (d.revoked_at != null && Number(d.revoked_at) > 0));
+            const regMac = String(d.reg_mac_b64u || '').trim();
+            if (isRev || !regMac) continue;
+            const okExisting = await verifyInviteRegMacB64u({
+              regMacB64u: regMac,
+              userPsk32: existingPsk,
+              deviceId: d.device_id,
+              devicePubKeyB64u: d.device_pubkey_b64u,
+              deviceEncPubKeyB64u: d.enc_pub_key,
+              adminEd25519PubKeyB64u: opts.adminPubKeyB64u,
+            });
+            if (!okExisting) {
+              needsPendingBind = true;
+              break;
+            }
+          }
+        } finally {
+          existingPsk.fill(0);
+        }
+      }
+
+      if (needsPendingBind) {
+        const sortedPending = Object.entries(store.pending_invites).sort(
+          (a, b) => Number(b[1]?.created_at || 0) - Number(a[1]?.created_at || 0)
+        );
         for (const d of rawDevs) {
           const isRev = Boolean(d.is_revoked || (d.revoked_at != null && Number(d.revoked_at) > 0));
           const regMac = String(d.reg_mac_b64u || '').trim();
@@ -277,7 +308,7 @@ export async function verifyAndBindDirectory(opts: {
           if (!encSigOk) continue;
 
           let matched = false;
-          for (const [tokHash, pend] of Object.entries(store.pending_invites)) {
+          for (const [tokHash, pend] of sortedPending) {
             const candPsk = base64UrlToBytes(pend.user_psk_b64u);
             try {
               const ok = await verifyInviteRegMacB64u({
@@ -291,7 +322,7 @@ export async function verifyAndBindDirectory(opts: {
               if (ok) {
                 store.users[uh] = {
                   user_psk_b64u: pend.user_psk_b64u,
-                  label: pend.label,
+                  label: pend.label || store.users[uh]?.label || '',
                   bound_at: Date.now(),
                   source: `invite_mac_match:${tokHash.slice(0, 12)}`,
                 };
@@ -310,7 +341,7 @@ export async function verifyAndBindDirectory(opts: {
           }
           if (matched) break;
 
-          if (legacyPsk) {
+          if (!store.users[uh] && legacyPsk) {
             const okLegacy = await verifyInviteRegMacB64u({
               regMacB64u: regMac,
               userPsk32: legacyPsk,
