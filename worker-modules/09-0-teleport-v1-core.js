@@ -172,19 +172,26 @@ async function tpV1VerifyEd25519B64u(pubKeyB64u, messageStr, sigB64u) {
     const pubBytes = tpV1B64uToBytes(pubKeyB64u);
     const sigBytes = tpV1B64uToBytes(sigB64u);
     if (pubBytes.byteLength !== 32 || sigBytes.byteLength !== 64) return false;
-    const key = await crypto.subtle.importKey(
-      "raw",
-      pubBytes,
-      { name: "Ed25519" },
-      false,
-      ["verify"]
-    );
-    return await crypto.subtle.verify(
-      { name: "Ed25519" },
-      key,
-      sigBytes,
-      tpV1Utf8Bytes(messageStr)
-    );
+    const msgBytes = tpV1Utf8Bytes(messageStr);
+    try {
+      const key = await crypto.subtle.importKey(
+        "raw",
+        pubBytes,
+        { name: "Ed25519" },
+        false,
+        ["verify"]
+      );
+      return await crypto.subtle.verify({ name: "Ed25519" }, key, sigBytes, msgBytes);
+    } catch {
+      const legacyKey = await crypto.subtle.importKey(
+        "raw",
+        pubBytes,
+        { name: "NODE-ED25519", namedCurve: "NODE-ED25519" },
+        false,
+        ["verify"]
+      );
+      return await crypto.subtle.verify({ name: "NODE-ED25519" }, legacyKey, sigBytes, msgBytes);
+    }
   } catch {
     return false;
   }
@@ -1471,10 +1478,17 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
     try {
       if (typeof countD1Subrequest === "function") countD1Subrequest();
       const ping = await rawDb.prepare("SELECT 1 AS ok").first();
+      const configuredAdminPub = tpV1NormalizeAdminPubKeyB64u(
+        env?.ADMIN_ED25519_PUBLIC_KEY || env?.TELEPORT_ADMIN_PUBKEY || ""
+      );
+      const adminPubkeyFp = configuredAdminPub
+        ? (await tpV1Sha256Hex(configuredAdminPub)).slice(0, 12)
+        : "";
       return tpV1JsonResponse(request, url, env, {
         ok: Number(ping?.ok) === 1,
         status: "healthy",
         d1: "ok",
+        admin_pubkey_fp: adminPubkeyFp,
         server_time_ms: Date.now(),
       });
     } catch (err) {

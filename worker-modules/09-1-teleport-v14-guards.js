@@ -149,14 +149,25 @@ async function tpV14VerifyEd25519StrictB64u(pubKeyB64u, messageBytesOrStr, sigB6
       messageBytesOrStr instanceof Uint8Array
         ? messageBytesOrStr
         : tpV1Utf8Bytes(String(messageBytesOrStr ?? ""));
-    const key = await crypto.subtle.importKey(
-      "raw",
-      pubBytes,
-      { name: "Ed25519" },
-      false,
-      ["verify"]
-    );
-    return await crypto.subtle.verify({ name: "Ed25519" }, key, sigBytes, msgBytes);
+    try {
+      const key = await crypto.subtle.importKey(
+        "raw",
+        pubBytes,
+        { name: "Ed25519" },
+        false,
+        ["verify"]
+      );
+      return await crypto.subtle.verify({ name: "Ed25519" }, key, sigBytes, msgBytes);
+    } catch {
+      const legacyKey = await crypto.subtle.importKey(
+        "raw",
+        pubBytes,
+        { name: "NODE-ED25519", namedCurve: "NODE-ED25519" },
+        false,
+        ["verify"]
+      );
+      return await crypto.subtle.verify({ name: "NODE-ED25519" }, legacyKey, sigBytes, msgBytes);
+    }
   } catch {
     return false;
   }

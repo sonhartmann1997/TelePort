@@ -5,7 +5,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { bytesToBase64Url, bytesToHex } from '../src/crypto/teleport-crypto-v2';
+import { ed25519 } from '@noble/curves/ed25519';
+import { base64UrlToBytes, bytesToBase64Url, bytesToHex } from '../src/crypto/teleport-crypto-v2';
 
 /**
  * TelePort V1.4-Final — Local Zero-Knowledge Initial Setup & Key Generation Helper.
@@ -180,6 +181,33 @@ export function pushAllowedCloudflareSecrets(
   for (const [k, v] of Object.entries(extraEnvSecrets)) {
     if (v.trim() !== '') {
       merged[k.trim()] = v.trim();
+    }
+  }
+  // Auto-sync ADMIN_ED25519_PUBLIC_KEY directly from sibling admin_ed25519_private.key
+  // so local private key & Cloudflare Worker public key can never drift out of sync.
+  const vaultDir = path.dirname(path.resolve(secretsFile));
+  const siblingPrivPath = path.join(vaultDir, 'admin_ed25519_private.key');
+  if (fs.existsSync(siblingPrivPath)) {
+    const privRaw = fs.readFileSync(siblingPrivPath, 'utf8').trim();
+    const privBytes = base64UrlToBytes(privRaw);
+    try {
+      if (privBytes.byteLength === 32) {
+        const derivedPubB64u = bytesToBase64Url(ed25519.getPublicKey(privBytes));
+        if (derivedPubB64u.length === 43) {
+          if (merged.ADMIN_ED25519_PUBLIC_KEY !== derivedPubB64u) {
+            merged.ADMIN_ED25519_PUBLIC_KEY = derivedPubB64u;
+            const syncedJson: Record<string, unknown> = { ...rawObj, ADMIN_ED25519_PUBLIC_KEY: derivedPubB64u };
+            writeSecretFile0600(path.resolve(secretsFile), `${JSON.stringify(syncedJson, null, 2)}\n`);
+          }
+          const siblingPubPath = path.join(vaultDir, 'admin_ed25519_public.key');
+          const curPubFile = fs.existsSync(siblingPubPath) ? fs.readFileSync(siblingPubPath, 'utf8').trim() : '';
+          if (curPubFile !== derivedPubB64u) {
+            writeSecretFile0600(siblingPubPath, `${derivedPubB64u}\n`);
+          }
+        }
+      }
+    } finally {
+      privBytes.fill(0);
     }
   }
   // Auto-fill alias secrets so legacy & v1.4 codepaths stay 100% in sync

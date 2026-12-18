@@ -182,14 +182,11 @@ function computeUserHashFromVaultPepper(vaultDir: string, tgId: string): string 
   return bytesToBase64Url(new Uint8Array(digest));
 }
 
-function getAdminPublicKeyB64u(vaultDir: string, adminPrivKey32: Uint8Array): string {
-  const pubPath = path.join(path.resolve(vaultDir), 'admin_ed25519_public.key');
-  if (fs.existsSync(pubPath)) {
-    const raw = fs.readFileSync(pubPath, 'utf8').trim();
-    if (raw.length === 43) return raw;
-  }
+function getAdminPublicKeyB64u(_vaultDir: string, adminPrivKey32: Uint8Array): string {
   return bytesToBase64Url(ed25519.getPublicKey(adminPrivKey32));
 }
+
+let activeDiagVaultDir = '';
 
 function readOptionalLegacyUserPsk32(vaultDir: string): Uint8Array | null {
   const p = path.join(path.resolve(vaultDir), 'user_psk.key');
@@ -439,6 +436,7 @@ async function signedAdminFetch(opts: {
   apiPath: string;
   body?: unknown;
   adminPrivKey32: Uint8Array;
+  vaultDir?: string;
 }): Promise<SignedRequestResult> {
   const baseUrl = opts.workerUrl.trim().replace(/\/+$/, '');
   const fullUrl = new URL(`${baseUrl}${opts.apiPath}`);
@@ -475,7 +473,39 @@ async function signedAdminFetch(opts: {
     data = { raw: text };
   }
   if (!res.ok) {
-    throw new Error(`ADMIN_API_ERROR (HTTP ${res.status}): ${JSON.stringify(data)}`);
+    let hint = '';
+    if (res.status === 403 && data.error === 'ADMIN_SIGNATURE_INVALID') {
+      try {
+        const localPub = bytesToBase64Url(ed25519.getPublicKey(opts.adminPrivKey32));
+        const localFp = crypto.createHash('sha256').update(localPub, 'utf8').digest('hex').slice(0, 12);
+        let remoteFp = '';
+        const diagVaultDir = opts.vaultDir || activeDiagVaultDir;
+        if (diagVaultDir) {
+          const secPath = path.join(path.resolve(diagVaultDir), 'cloudflare-worker-secrets.json');
+          if (fs.existsSync(secPath)) {
+            const sec = JSON.parse(fs.readFileSync(secPath, 'utf8')) as Record<string, string>;
+            const healthSecret = String(sec.HEALTH_SECRET || '').trim();
+            if (healthSecret) {
+              const hRes = await fetch(`${baseUrl}/health`, {
+                headers: { 'X-Health-Secret': healthSecret },
+              }).catch(() => null);
+              if (hRes && hRes.ok) {
+                const hJson = (await hRes.json().catch(() => null)) as { admin_pubkey_fp?: string } | null;
+                remoteFp = String(hJson?.admin_pubkey_fp || '').trim();
+              }
+            }
+          }
+        }
+        if (remoteFp && remoteFp !== localFp) {
+          hint = ` | URSACHE: Lokaler Admin-Schlüssel (${localFp}) stimmt nicht mit ADMIN_ED25519_PUBLIC_KEY auf Cloudflare (${remoteFp}) überein. Bitte in Schritt 2 auf „Zugangsdaten senden“ klicken!`;
+        } else {
+          hint = ` | Hinweis: Lokaler Admin-Key-Fingerprint=${localFp}. Bitte in Schritt 2 „Zugangsdaten senden“ und „Tabellen prüfen & Server starten“ erneut ausführen.`;
+        }
+      } catch {
+        // Ignore secondary diagnostic error
+      }
+    }
+    throw new Error(`ADMIN_API_ERROR (HTTP ${res.status}): ${JSON.stringify(data)}${hint}`);
   }
   return { status: res.status, ok: res.ok, data };
 }
@@ -770,6 +800,7 @@ async function main() {
     return;
   }
 
+  activeDiagVaultDir = vaultDir;
   const adminPriv = readLocalKey32(path.join(vaultDir, 'admin_ed25519_private.key'), 'admin_ed25519_private');
   const adminPubB64u = getAdminPublicKeyB64u(vaultDir, adminPriv);
   try {
