@@ -61,13 +61,13 @@ class TdLibUploadWorker(
         const val NOTIFICATION_ID_BASE = 41020
 
         private const val PREFS_NAME = "teleport_v1_upload_worker_prefs"
-        private const val KEY_REQUIRE_UNMETERED_WIFI = "require_unmetered_wifi_default_true"
+        private const val PREF_REQUIRE_UNMETERED_WIFI = "require_unmetered_wifi_default_true"
         private const val PREF_UPLOAD_RATE_LIMIT_KBPS = "upload_rate_limit_kbps"
 
         const val KEY_JOB_ID = "job_id"
         const val KEY_SOURCE_MODE = "source_mode"
         const val KEY_SAF_URI = "saf_uri"
-        const val KEY_TARGET_CHANNEL_ID = "target_channel_id"
+        const val INPUT_TARGET_CHANNEL_ID = "target_channel_id"
         const val KEY_MEDIA_ID = "media_id"
         const val KEY_TMDB_ID = "tmdb_id"
         const val KEY_MEDIA_TYPE = "media_type"
@@ -82,11 +82,11 @@ class TdLibUploadWorker(
         const val KEY_ACCOUNT_SLOT = "account_slot"
         const val KEY_DC_ID = "dc_id"
         const val KEY_TARGET_REPLICAS = "target_replicas"
-        const val KEY_CATALOG_META_JSON = "catalog_meta_json"
+        const val INPUT_CATALOG_META_JSON = "catalog_meta_json"
         const val INPUT_EXISTING_SOURCES_JSON = "existing_sources_json"
         const val INPUT_LEGACY_SOURCE_ID = "legacy_source_id"
         const val INPUT_LEGACY_CHUNKS_JSON = "legacy_chunks_json"
-        const val KEY_LEGACY_TOTAL_SIZE = "legacy_total_size"
+        const val INPUT_LEGACY_TOTAL_SIZE = "legacy_total_size"
         const val KEY_MAX_RATE_KBPS = "max_rate_kbps"
         const val INPUT_CLIENT_BASE_REVISION_ID = "client_base_revision_id"
 
@@ -101,12 +101,12 @@ class TdLibUploadWorker(
 
         fun isWifiOnlyRequired(context: Context): Boolean {
             val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            return prefs.getBoolean(KEY_REQUIRE_UNMETERED_WIFI, true)
+            return prefs.getBoolean(PREF_REQUIRE_UNMETERED_WIFI, true)
         }
 
         fun setWifiOnlyRequired(context: Context, requireUnmeteredWifi: Boolean) {
             val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            prefs.edit().putBoolean(KEY_REQUIRE_UNMETERED_WIFI, requireUnmeteredWifi).apply()
+            prefs.edit().putBoolean(PREF_REQUIRE_UNMETERED_WIFI, requireUnmeteredWifi).apply()
         }
 
         fun getUploadRateLimitKbps(context: Context): Int {

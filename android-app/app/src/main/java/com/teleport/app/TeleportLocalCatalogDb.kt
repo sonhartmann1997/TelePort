@@ -111,7 +111,7 @@ class TeleportLocalCatalogDb(
     )
 
     data class DeltaSyncResult(
-        val status: String, // "up_to_date_304", "synced", "paused_low_storage", "unpaired", "error"
+        val status: String, // "up_to_date_304", "synced", "paused_low_storage", "unpaired", "clock_not_synced", "error"
         val itemsUpserted: Int,
         val itemsDeleted: Int,
         val sourcesUpserted: Int,
@@ -611,8 +611,61 @@ class TeleportLocalCatalogDb(
         maxPages: Int = MAX_SYNC_PAGES_PER_RUN,
         onProgress: ((SyncProgressUpdate) -> Unit)? = null
     ): DeltaSyncResult = withContext(Dispatchers.IO) {
-        val userHash = keystoreVault.getUserHash()
-        if (userHash.isNullOrBlank() || !keystoreVault.hasAnyLiveAppKey()) {
+        val rawUrl = serverUrl ?: ServerConfigStore.getActiveUrl(appContext)
+        val origin = ServerConfigStore.extractOrigin(rawUrl)
+
+        if (!keystoreVault.isClockSyncedForKeystore() && origin != null) {
+            try {
+                authClient.syncServerClockOffset(serverUrl = origin, force = false)
+            } catch (_e: Exception) {
+                // Non-fatal: handled below by clock_not_synced result
+            }
+        }
+        if (!keystoreVault.isClockSyncedForKeystore()) {
+            return@withContext DeltaSyncResult(
+                status = "clock_not_synced",
+                itemsUpserted = 0,
+                itemsDeleted = 0,
+                sourcesUpserted = 0,
+                epochResetTriggered = false,
+                dbEpochId = "",
+                cursor = CompositeCursor(0L, ""),
+                totalCatalogCount = 0,
+                errorMessage = "Geräteuhr noch nicht synchronisiert (Pre-NTP) – Katalog-Sync wird automatisch wiederholt."
+            )
+        }
+
+        val userHash = try {
+            keystoreVault.getUserHash()
+        } catch (_clockErr: TeleportKeystoreVault.Companion.ClockNotSyncedException) {
+            return@withContext DeltaSyncResult(
+                status = "clock_not_synced",
+                itemsUpserted = 0,
+                itemsDeleted = 0,
+                sourcesUpserted = 0,
+                epochResetTriggered = false,
+                dbEpochId = "",
+                cursor = CompositeCursor(0L, ""),
+                totalCatalogCount = 0,
+                errorMessage = "Geräteuhr noch nicht synchronisiert (Pre-NTP) – Katalog-Sync wird automatisch wiederholt."
+            )
+        }
+        val hasAppKeys = try {
+            keystoreVault.hasAnyLiveAppKey()
+        } catch (_clockErr: TeleportKeystoreVault.Companion.ClockNotSyncedException) {
+            return@withContext DeltaSyncResult(
+                status = "clock_not_synced",
+                itemsUpserted = 0,
+                itemsDeleted = 0,
+                sourcesUpserted = 0,
+                epochResetTriggered = false,
+                dbEpochId = "",
+                cursor = CompositeCursor(0L, ""),
+                totalCatalogCount = 0,
+                errorMessage = "Geräteuhr noch nicht synchronisiert (Pre-NTP) – Katalog-Sync wird automatisch wiederholt."
+            )
+        }
+        if (userHash.isNullOrBlank() || !hasAppKeys) {
             val meta = getSyncMeta()
             return@withContext DeltaSyncResult(
                 status = "unpaired",
@@ -644,19 +697,20 @@ class TeleportLocalCatalogDb(
             )
         }
 
-        val rawUrl = serverUrl ?: ServerConfigStore.getActiveUrl(appContext)
-        val origin = ServerConfigStore.extractOrigin(rawUrl)
-            ?: return@withContext DeltaSyncResult(
+        if (origin == null) {
+            val meta = getSyncMeta()
+            return@withContext DeltaSyncResult(
                 status = "error",
                 itemsUpserted = 0,
                 itemsDeleted = 0,
                 sourcesUpserted = 0,
                 epochResetTriggered = false,
-                dbEpochId = getSyncMeta().dbEpochId,
-                cursor = CompositeCursor(getSyncMeta().lastRevisionId, getSyncMeta().lastMediaId),
+                dbEpochId = meta.dbEpochId,
+                cursor = CompositeCursor(meta.lastRevisionId, meta.lastMediaId),
                 totalCatalogCount = getTotalActiveCatalogCount(),
                 errorMessage = "Keine gültige Server-Origin konfiguriert."
             )
+        }
 
         try {
             authClient.syncServerClockOffset(serverUrl = origin, force = false)

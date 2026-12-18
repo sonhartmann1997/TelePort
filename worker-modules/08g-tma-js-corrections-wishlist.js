@@ -2855,12 +2855,6 @@
                   : 'Im Gast-Modus wird keine persönliche Merkliste synchronisiert. Melde dich an, um deine Favoriten und Einstellungen dauerhaft zu speichern.') +
               '</p>' +
             '</div>' +
-            '<div id="tpTgApiCredsMountSettings">' +
-              (typeof renderTgApiCredentialsCardHtmlClient === "function" ? renderTgApiCredentialsCardHtmlClient("settings") : '') +
-            '</div>' +
-            '<div id="tpLocalTmdbFallbackMountSettings">' +
-              (typeof renderLocalTmdbFallbackCardHtmlClient === "function" ? renderLocalTmdbFallbackCardHtmlClient("settings") : '') +
-            '</div>' +
             '</div>' +
 
             '<div data-settings-sec="delivery" style="display:' + showSec('delivery') + '">' +
@@ -3033,6 +3027,20 @@
                 '<div id="tmdbSyncStatus" style="font-size:12px;color:var(--accent);margin-top:8px"></div>' +
               '</div>'
             ) : '') +
+            '<details id="tpSettingsAdvancedDetails" class="panel-box">' +
+              '<summary tabindex="0" style="cursor:pointer;list-style:none;display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap">' +
+                '<span class="ui-inline" style="font-size:13.5px;font-weight:800;color:var(--text)">' + uiIcoClient("sliders", "ui-ico-sm") + '<span>Erweitert (Optional)</span></span>' +
+                '<span style="font-size:11.5px;color:var(--muted)">Lokaler TMDB-Fallback &amp; eigene Telegram Client-API ▾</span>' +
+              '</summary>' +
+              '<div style="margin-top:12px;display:flex;flex-direction:column;gap:10px">' +
+                '<div id="tpLocalTmdbFallbackMountSettings">' +
+                  (typeof renderLocalTmdbFallbackCardHtmlClient === "function" ? renderLocalTmdbFallbackCardHtmlClient("settings") : '') +
+                '</div>' +
+                '<div id="tpTgApiCredsMountSettings">' +
+                  (typeof renderTgApiCredentialsCardHtmlClient === "function" ? renderTgApiCredentialsCardHtmlClient("settings") : '') +
+                '</div>' +
+              '</div>' +
+            '</details>' +
             '</div>' +
           '</div>');
           settingsDeliveryWidgetsLoadedForRender = false;

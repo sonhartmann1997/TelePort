@@ -2285,6 +2285,11 @@ class TdLibManager private constructor(
                     // Never treat Pre-NTP clock errors as permanent corruption or overwrite existing DB key!
                     throw e
                 } catch (e: Exception) {
+                    if (!keystoreVault.isClockSyncedForKeystore()) {
+                        throw TeleportKeystoreVault.Companion.ClockNotSyncedException(
+                            "Geräteuhr während TDLib-Datenbankschlüssel-Entschlüsselung nicht synchronisiert (Pre-NTP)."
+                        )
+                    }
                     val permanent = e is AEADBadTagException ||
                         e is KeyPermanentlyInvalidatedException ||
                         e is IllegalArgumentException
@@ -2321,6 +2326,11 @@ class TdLibManager private constructor(
             throw e
         } catch (e: Exception) {
             java.util.Arrays.fill(freshKey, 0.toByte())
+            if (!keystoreVault.isClockSyncedForKeystore()) {
+                throw TeleportKeystoreVault.Companion.ClockNotSyncedException(
+                    "Geräteuhr während TDLib-Datenbankschlüssel-Erzeugung nicht synchronisiert (Pre-NTP)."
+                )
+            }
             throw IllegalStateException("TDLib-Datenbankschlüssel konnte nicht sicher im AndroidKeyStore verschlüsselt/gespeichert werden.", e)
         }
         return freshKey
@@ -2432,6 +2442,11 @@ class TdLibManager private constructor(
                 _authUiState.value = AuthUiState.Uninitialized
                 return@withLock
             } catch (_e: Exception) {
+                if (!keystoreVault.isClockSyncedForKeystore()) {
+                    recoveryAttemptCount.decrementAndGet()
+                    _authUiState.value = AuthUiState.Uninitialized
+                    return@withLock
+                }
                 null
             }
         } else {

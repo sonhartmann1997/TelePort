@@ -8420,7 +8420,8 @@
         z-index: 35;
         pointer-events: none;
       }
-      body.hero-slider-expanded:not(.hero-scrolled-past):not(.page-scrolled):not(.modal-open-pause-hero) .tp-status-ampel-banner-mount .tp-status-ampel-banner {
+      body.hero-slider-expanded:not(.hero-scrolled-past):not(.page-scrolled):not(.modal-open-pause-hero) .tp-status-ampel-banner-mount .tp-status-ampel-banner,
+      body.hero-slider-expanded:not(.hero-scrolled-past):not(.page-scrolled):not(.modal-open-pause-hero) .tp-status-ampel-banner-mount .tp-device-onboarding-card {
         pointer-events: auto;
       }
       body.modal-open-pause-hero .tp-status-ampel-banner-mount {
@@ -8561,6 +8562,326 @@
         color: var(--muted);
         line-height: 1.45;
         margin-top: 3px;
+      }
+      /* Ruhige 1-2-3-Startkarte fuer neue, angemeldete Geraete ohne Film-Schluessel */
+      .tp-device-onboarding-card {
+        display: flex;
+        flex-direction: column;
+        gap: 14px;
+        padding: 18px 20px;
+        border-radius: var(--radius-lg, 16px);
+        background: rgba(18, 22, 31, 0.96);
+        border: 1px solid rgba(56, 189, 248, 0.30);
+        box-shadow: 0 12px 32px rgba(0, 0, 0, 0.36);
+        backdrop-filter: blur(12px);
+        -webkit-backdrop-filter: blur(12px);
+        color: var(--text);
+        contain: layout style;
+      }
+      body[data-theme="light"] .tp-device-onboarding-card {
+        background: rgba(255, 255, 255, 0.98);
+        border-color: rgba(2, 132, 199, 0.28);
+        box-shadow: 0 10px 28px rgba(15, 23, 42, 0.10);
+      }
+      body[data-theme="cyberpunk"] .tp-device-onboarding-card {
+        background: rgba(10, 6, 26, 0.96);
+        border-color: rgba(0, 240, 255, 0.48);
+      }
+      .tp-onboard-head {
+        display: flex;
+        align-items: flex-start;
+        justify-content: space-between;
+        gap: 12px;
+        flex-wrap: wrap;
+      }
+      .tp-onboard-head-copy {
+        flex: 1 1 320px;
+        min-width: 0;
+      }
+      .tp-onboard-kicker {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        font-size: 11px;
+        font-weight: 700;
+        color: #38bdf8;
+        letter-spacing: 0.35px;
+        text-transform: uppercase;
+        margin-bottom: 4px;
+      }
+      body[data-theme="light"] .tp-onboard-kicker {
+        color: #0369a1;
+      }
+      .tp-onboard-title {
+        font-size: 16.5px;
+        font-weight: 800;
+        color: var(--text);
+        line-height: 1.3;
+        margin: 0;
+      }
+      .tp-onboard-subtitle {
+        font-size: 12.5px;
+        color: var(--muted);
+        line-height: 1.5;
+        margin: 5px 0 0 0;
+      }
+      .tp-onboard-meta {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        flex-wrap: wrap;
+        flex-shrink: 0;
+      }
+      .tp-onboard-device-tag {
+        font-size: 11px;
+        color: var(--muted);
+        background: var(--bg-elevated, rgba(255, 255, 255, 0.05));
+        border: 1px solid var(--border-subtle, rgba(255, 255, 255, 0.10));
+        border-radius: 8px;
+        padding: 4px 8px;
+        font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      }
+      body[data-theme="light"] .tp-onboard-device-tag {
+        background: #f1f5f9;
+        border-color: rgba(15, 23, 42, 0.12);
+      }
+      .tp-onboard-steps {
+        display: grid;
+        grid-template-columns: repeat(auto-fit, minmax(250px, 1fr));
+        gap: 12px;
+      }
+      .tp-onboard-step {
+        display: flex;
+        flex-direction: column;
+        justify-content: space-between;
+        gap: 10px;
+        padding: 14px 15px;
+        border-radius: 12px;
+        background: var(--bg-elevated, rgba(255, 255, 255, 0.035));
+        border: 1px solid var(--border-subtle, rgba(255, 255, 255, 0.10));
+        transition: border-color 0.18s ease, background 0.18s ease;
+      }
+      .tp-onboard-step.is-primary {
+        border-color: rgba(56, 189, 248, 0.36);
+        background: rgba(56, 189, 248, 0.06);
+      }
+      .tp-onboard-step.is-active {
+        border-color: rgba(16, 185, 129, 0.50);
+      }
+      body[data-theme="light"] .tp-onboard-step {
+        background: #f8fafc;
+        border-color: rgba(15, 23, 42, 0.11);
+      }
+      body[data-theme="light"] .tp-onboard-step.is-primary {
+        background: #f0f9ff;
+        border-color: rgba(2, 132, 199, 0.34);
+      }
+      .tp-onboard-step-head {
+        display: flex;
+        align-items: center;
+        gap: 9px;
+      }
+      .tp-onboard-step-num {
+        width: 24px;
+        height: 24px;
+        border-radius: 8px;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        font-size: 12px;
+        font-weight: 800;
+        flex-shrink: 0;
+        background: rgba(56, 189, 248, 0.18);
+        color: #7dd3fc;
+      }
+      body[data-theme="light"] .tp-onboard-step-num {
+        background: rgba(2, 132, 199, 0.14);
+        color: #0369a1;
+      }
+      .tp-onboard-step-title {
+        font-size: 13.5px;
+        font-weight: 800;
+        color: var(--text);
+        line-height: 1.25;
+      }
+      .tp-onboard-step-tag {
+        font-size: 11px;
+        color: var(--muted);
+        font-weight: 600;
+      }
+      .tp-onboard-step-desc {
+        font-size: 12px;
+        color: var(--muted);
+        line-height: 1.48;
+      }
+      .tp-onboard-panel {
+        display: flex;
+        flex-direction: column;
+        gap: 9px;
+        padding-top: 8px;
+        border-top: 1px dashed var(--border-subtle, rgba(255, 255, 255, 0.12));
+      }
+      .tp-onboard-qr-wrap {
+        display: flex;
+        align-items: center;
+        gap: 12px;
+        flex-wrap: wrap;
+      }
+      .tp-onboard-qr-box {
+        width: 132px;
+        height: 132px;
+        padding: 6px;
+        border-radius: 10px;
+        background: #ffffff;
+        border: 1px solid rgba(15, 23, 42, 0.14);
+        flex-shrink: 0;
+        box-sizing: border-box;
+      }
+      .tp-onboard-qr-svg {
+        display: block;
+        width: 100%;
+        height: 100%;
+        shape-rendering: crispEdges;
+      }
+      .tp-onboard-code-box {
+        flex: 1 1 130px;
+        display: flex;
+        flex-direction: column;
+        gap: 6px;
+        min-width: 0;
+      }
+      .tp-onboard-pair-code {
+        font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+        font-size: 20px;
+        font-weight: 900;
+        letter-spacing: 2.2px;
+        color: var(--text);
+        padding: 6px 10px;
+        border-radius: 8px;
+        background: rgba(15, 23, 42, 0.45);
+        border: 1px solid rgba(56, 189, 248, 0.35);
+        text-align: center;
+        user-select: all;
+      }
+      body[data-theme="light"] .tp-onboard-pair-code {
+        background: #ffffff;
+        color: #0f172a;
+        border-color: rgba(2, 132, 199, 0.35);
+      }
+      .tp-onboard-sas-box {
+        padding: 8px 10px;
+        border-radius: 9px;
+        background: rgba(16, 185, 129, 0.14);
+        border: 1px solid rgba(16, 185, 129, 0.42);
+        font-size: 12px;
+        color: var(--text);
+      }
+      .tp-onboard-sas-code {
+        font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+        font-size: 18px;
+        font-weight: 900;
+        letter-spacing: 3px;
+        color: #34d399;
+      }
+      body[data-theme="light"] .tp-onboard-sas-code {
+        color: #047857;
+      }
+      .tp-onboard-input-row {
+        display: flex;
+        gap: 6px;
+        align-items: center;
+      }
+      .tp-onboard-input {
+        width: 100%;
+        min-width: 0;
+        padding: 8px 10px;
+        border-radius: 8px;
+        border: 1px solid var(--border-subtle, rgba(255, 255, 255, 0.16));
+        background: rgba(15, 23, 42, 0.50);
+        color: var(--text);
+        font-size: 12px;
+        font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+        box-sizing: border-box;
+      }
+      body[data-theme="light"] .tp-onboard-input {
+        background: #ffffff;
+        border-color: rgba(15, 23, 42, 0.18);
+        color: #0f172a;
+      }
+      .tp-onboard-status-note {
+        font-size: 11.5px;
+        line-height: 1.45;
+        color: var(--muted);
+      }
+      .tp-onboard-status-note.is-ok { color: #34d399; }
+      .tp-onboard-status-note.is-err { color: #fbbf24; }
+      body[data-theme="light"] .tp-onboard-status-note.is-ok { color: #047857; }
+      body[data-theme="light"] .tp-onboard-status-note.is-err { color: #b45309; }
+      .tp-onboard-actions {
+        display: flex;
+        gap: 7px;
+        flex-wrap: wrap;
+        align-items: center;
+      }
+      .tp-catalog-sync-progress {
+        width: 100%;
+        margin-top: 8px;
+        padding: 9px 11px;
+        border-radius: 10px;
+        background: rgba(56, 189, 248, 0.10);
+        border: 1px solid rgba(56, 189, 248, 0.34);
+        display: flex;
+        flex-direction: column;
+        gap: 6px;
+      }
+      body[data-theme="light"] .tp-catalog-sync-progress {
+        background: rgba(14, 165, 233, 0.09);
+        border-color: rgba(2, 132, 199, 0.32);
+      }
+      body[data-theme="cyberpunk"] .tp-catalog-sync-progress {
+        background: rgba(0, 240, 255, 0.09);
+        border-color: rgba(0, 240, 255, 0.45);
+      }
+      .tp-catalog-sync-progress-head {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 10px;
+        font-size: 12px;
+        font-weight: 700;
+        color: var(--text);
+      }
+      .tp-catalog-sync-progress-pct {
+        font-size: 11px;
+        font-weight: 800;
+        color: #38bdf8;
+        font-variant-numeric: tabular-nums;
+        flex-shrink: 0;
+      }
+      body[data-theme="light"] .tp-catalog-sync-progress-pct {
+        color: #0284c7;
+      }
+      .tp-catalog-sync-progress-track {
+        position: relative;
+        width: 100%;
+        height: 6px;
+        border-radius: 999px;
+        overflow: hidden;
+        background: rgba(148, 163, 184, 0.22);
+      }
+      .tp-catalog-sync-progress-fill {
+        height: 100%;
+        border-radius: 999px;
+        background: linear-gradient(90deg, #0ea5e9, #38bdf8, #34d399);
+        transition: width 0.25s ease;
+      }
+      .tp-catalog-sync-progress-fill.is-indeterminate {
+        width: 38% !important;
+        animation: tpSyncProgressSlide 1.35s ease-in-out infinite;
+      }
+      @keyframes tpSyncProgressSlide {
+        0% { transform: translateX(-110%); }
+        100% { transform: translateX(280%); }
       }
 
       /* Einheitliches TelePort Overlay-/Dialog-System (MTProto-Login, BYO-API, Bot-Start, Codec-Hinweis, Keyring) */

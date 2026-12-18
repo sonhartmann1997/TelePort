@@ -1502,8 +1502,8 @@ export async function executeWorkerSandbox(
   };
 
   const env: Record<string, any> = {
-    TELEGRAM_BOT_TOKEN: '123456:ABC-DEF1234ghIkl-zyx57W2v1u123ew11',
-    TMDB_BEARER_TOKEN: 'sim_tmdb_token_v4_teleport',
+    TELEGRAM_BOT_TOKEN: '000000:test_bot_token_000000',
+    TMDB_BEARER_TOKEN: 'test_tmdb_token_0000',
     ...envVars,
     MY_KV: kvNamespace,
     KV: kvNamespace,

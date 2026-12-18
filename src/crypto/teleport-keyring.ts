@@ -80,6 +80,7 @@ export interface TeleportDeviceKeys {
 export interface TeleportKeyringMeta {
   db_epoch_id: string;
   highest_seen_key_version: number;
+  user_key_version: number;
   pinned_admin_ed25519_pubkey: string;
   user_hash: string;
   role: UserRole;
@@ -96,6 +97,7 @@ export interface TeleportRecoveryPayload {
   exported_at: number;
   user_hash: string;
   highest_seen_key_version: number;
+  user_key_version?: number;
   admin_ed25519_pubkey: string;
   live_app_keys: Record<string, string>;
   user_private_key_b64u: string;
@@ -620,8 +622,17 @@ export function translateDeviceErrorToGerman(errorCodeOrMessage: string): string
   if (upper.includes('RATE_LIMITED') || upper.includes('TOO_MANY_REQUESTS')) {
     return 'Zu viele Anfragen (429). Bitte warte einen kurzen Moment.';
   }
+  if (upper.includes('DEVICE_OR_USER_REVOKED') || upper.includes('DEVICE_NOT_REGISTERED')) {
+    return 'Dieses Gerät ist noch nicht für den Film-Schlüssel freigegeben. Verbinde es mit deinem Hauptgerät oder importiere deinen Film-Schlüssel lokal.';
+  }
+  if (upper.includes('USER_NOT_AUTHORIZED')) {
+    return 'Dein Telegram-Konto ist für diese Mediathek noch nicht freigeschaltet. Bitte wende dich kurz an den Administrator.';
+  }
+  if (upper.includes('UNAUTHORIZED')) {
+    return 'Anmeldung abgelaufen oder noch nicht abgeschlossen. Bitte melde dich kurz erneut an.';
+  }
   if (upper.includes('SHADOW_QUARANTINE') || upper.includes('REVOKED') || upper.includes('FORBIDDEN')) {
-    return 'Zugriff für dieses Konto oder Gerät nicht freigegeben.';
+    return 'Zugriff für dieses Konto oder Gerät ist aktuell nicht freigegeben.';
   }
   return code || 'Unbekannter Fehler bei der Geräte-Operation.';
 }
@@ -655,8 +666,18 @@ function generateDeviceUuid(): string {
 // 4. TelePortClientKeyring Class
 // ============================================================================
 
+export interface LiveAppKeyAvailabilityEvent {
+  keyVersions: number[];
+  highestKeyVersion: number;
+  source: string;
+}
+
 export class TelePortClientKeyring {
   private liveAppKeys: Map<number, Uint8Array> = new Map();
+  private liveAppKeyListeners = new Set<(event: LiveAppKeyAvailabilityEvent) => void>();
+  private liveAppKeyMutationEpoch = 0;
+  private lastEmittedLiveAppKeySig = '';
+  private suppressLiveAppKeyEmit = false;
   private userPrivateKey: Uint8Array | null = null;
   private devicePsk: Uint8Array | null = null;
   private userPsk: Uint8Array | null = null;
@@ -668,6 +689,7 @@ export class TelePortClientKeyring {
   private meta: TeleportKeyringMeta = {
     db_epoch_id: '',
     highest_seen_key_version: 0,
+    user_key_version: 1,
     pinned_admin_ed25519_pubkey: '',
     user_hash: '',
     role: 'member',
@@ -690,6 +712,7 @@ export class TelePortClientKeyring {
   private reauthInFlight: Promise<boolean> | null = null;
   private refreshEnvelopesInFlight: Promise<boolean> | null = null;
   private initDataExchanged = false;
+  private deviceRegisteredOnServer: boolean | null = null;
 
   public async init(): Promise<void> {
     if (this.initialized) return;
@@ -722,14 +745,57 @@ export class TelePortClientKeyring {
     return this.sessionToken;
   }
 
+  public isDeviceRegisteredOnServer(): boolean | null {
+    return this.deviceRegisteredOnServer;
+  }
+
+  public canUseDeviceChallengeAuth(): boolean {
+    if (!this.deviceKeys || !this.meta.user_hash) return false;
+    if (this.deviceRegisteredOnServer === true) return true;
+    if (this.deviceRegisteredOnServer === false) return false;
+    return this.hasUserPrivateKey() || this.liveAppKeys.size > 0;
+  }
+
+  public isLoggedInWithoutFilmKey(): boolean {
+    const loggedIn = Boolean(this.sessionToken || this.meta.user_hash);
+    return loggedIn && this.liveAppKeys.size === 0;
+  }
+
+  public getDeviceOnboardingState(): {
+    loggedIn: boolean;
+    hasFilmKey: boolean;
+    deviceRegisteredOnServer: boolean | null;
+    awaitingFilmKey: boolean;
+    deviceId: string;
+    deviceName: string;
+    role: UserRole;
+    highestSeenKeyVersion: number;
+  } {
+    const loggedIn = Boolean(this.sessionToken || this.meta.user_hash);
+    const hasFilmKey = this.liveAppKeys.size > 0;
+    return {
+      loggedIn,
+      hasFilmKey,
+      deviceRegisteredOnServer: this.deviceRegisteredOnServer,
+      awaitingFilmKey: loggedIn && !hasFilmKey,
+      deviceId: this.deviceKeys?.device_id || '',
+      deviceName: this.deviceKeys?.device_name || '',
+      role: this.meta.role,
+      highestSeenKeyVersion: this.meta.highest_seen_key_version,
+    };
+  }
+
   public setSessionToken(token: string): void {
     this.sessionToken = String(token || '').trim();
     try {
       if (this.sessionToken) {
         localStorage.setItem(KEYRING_SESSION_KEY, this.sessionToken);
-        const existingLegacy = String(localStorage.getItem('tma_session_token') || '').trim();
-        if (!existingLegacy || existingLegacy.startsWith('tp1s.')) {
-          localStorage.setItem('tma_session_token', this.sessionToken);
+        // Never write a V1 tp1s.* token into legacy tma_session_token (2-part HMAC format required by /api/tma/*).
+        if (!this.sessionToken.startsWith('tp1s.')) {
+          const existingLegacy = String(localStorage.getItem('tma_session_token') || '').trim();
+          if (!existingLegacy || existingLegacy.startsWith('tp1s.')) {
+            localStorage.setItem('tma_session_token', this.sessionToken);
+          }
         }
       } else {
         localStorage.removeItem(KEYRING_SESSION_KEY);
@@ -806,6 +872,7 @@ export class TelePortClientKeyring {
     this.activePairingLookup = null;
     this.activeTvPairingState = null;
     this.initDataExchanged = false;
+    this.deviceRegisteredOnServer = null;
     this.setSessionToken('');
     try {
       const legacySess = localStorage.getItem('tma_session_token');
@@ -829,6 +896,7 @@ export class TelePortClientKeyring {
       ...this.meta,
       db_epoch_id: '',
       highest_seen_key_version: 0,
+      user_key_version: 1,
       user_hash: '',
       role: 'member',
       api_hash: '',
@@ -859,6 +927,11 @@ export class TelePortClientKeyring {
 
   public getHighestSeenKeyVersion(): number {
     return this.meta.highest_seen_key_version;
+  }
+
+  public getUserKeyVersion(): number {
+    const raw = Number(this.meta.user_key_version || 1);
+    return Number.isSafeInteger(raw) && raw >= 1 ? raw : 1;
   }
 
   public getPinnedAdminPubKey(): string {
@@ -893,13 +966,65 @@ export class TelePortClientKeyring {
     return new Map(this.liveAppKeys);
   }
 
+  public hasLiveAppKey(keyVersion?: number): boolean {
+    if (typeof keyVersion === 'number' && Number.isSafeInteger(keyVersion) && keyVersion >= 1) {
+      const k = this.liveAppKeys.get(keyVersion);
+      return Boolean(k && k.byteLength === 32);
+    }
+    for (const k of this.liveAppKeys.values()) {
+      if (k && k.byteLength === 32) return true;
+    }
+    return false;
+  }
+
+  public onLiveAppKeyAvailable(
+    listener: (event: LiveAppKeyAvailabilityEvent) => void
+  ): () => void {
+    this.liveAppKeyListeners.add(listener);
+    return () => {
+      this.liveAppKeyListeners.delete(listener);
+    };
+  }
+
+  private emitLiveAppKeyAvailable(source: string): void {
+    const keyVersions: number[] = [];
+    for (const [kv, bytes] of this.liveAppKeys.entries()) {
+      if (Number.isSafeInteger(kv) && kv >= 1 && bytes && bytes.byteLength === 32) {
+        keyVersions.push(kv);
+      }
+    }
+    if (keyVersions.length === 0) return;
+    keyVersions.sort((a, b) => a - b);
+    const highestKeyVersion = keyVersions[keyVersions.length - 1] || 0;
+    const sig = `${keyVersions.join(',')}#${this.liveAppKeyMutationEpoch}`;
+    this.lastEmittedLiveAppKeySig = sig;
+    // Zero-Leak: Event payload contains ONLY key version numbers and source tag, never key material!
+    const detail: LiveAppKeyAvailabilityEvent = {
+      keyVersions,
+      highestKeyVersion,
+      source,
+    };
+    for (const listener of Array.from(this.liveAppKeyListeners)) {
+      try {
+        listener(detail);
+      } catch (_e) {}
+    }
+    if (typeof window !== 'undefined') {
+      try {
+        window.dispatchEvent(new CustomEvent('tp:v1-live-app-key-available', { detail }));
+      } catch (_e) {}
+    }
+  }
+
   // --------------------------------------------------------------------------
   // Hardware Storage Load & Persist (Bot API 9.0+ SecureStorage + DeviceStorage)
   // --------------------------------------------------------------------------
 
   public async loadFromHardwareStorage(): Promise<void> {
     try {
-      const savedSession = localStorage.getItem(KEYRING_SESSION_KEY) || localStorage.getItem('tma_session_token') || '';
+      const savedV1 = String(localStorage.getItem(KEYRING_SESSION_KEY) || '').trim();
+      const savedLegacy = String(localStorage.getItem('tma_session_token') || '').trim();
+      const savedSession = savedV1 || (savedLegacy.startsWith('tp1s.') ? savedLegacy : '');
       if (savedSession) this.sessionToken = savedSession;
     } catch (_e) {}
 
@@ -930,6 +1055,10 @@ export class TelePortClientKeyring {
           highest_seen_key_version: Math.max(
             0,
             Number(parsedMeta.highest_seen_key_version || 0)
+          ),
+          user_key_version: Math.max(
+            1,
+            Math.floor(Number(parsedMeta.user_key_version || 1))
           ),
           origins: Array.isArray(parsedMeta.origins) ? parsedMeta.origins : [],
         };
@@ -1130,6 +1259,13 @@ export class TelePortClientKeyring {
     }
 
     await Promise.all(tasks);
+    if (!this.suppressLiveAppKeyEmit && this.hasLiveAppKey()) {
+      const keyVersions = Array.from(this.liveAppKeys.keys()).sort((a, b) => a - b);
+      const sig = `${keyVersions.join(',')}#${this.liveAppKeyMutationEpoch}`;
+      if (sig !== this.lastEmittedLiveAppKeySig) {
+        this.emitLiveAppKeyAvailable('persist');
+      }
+    }
   }
 
   public async ensureDeviceKeypair(): Promise<TeleportDeviceKeys> {
@@ -1204,12 +1340,69 @@ export class TelePortClientKeyring {
       }
       this.liveAppKeys.set(keyVersion, bytes);
       transferred = true;
+      this.liveAppKeyMutationEpoch++;
       if (keyVersion > this.meta.highest_seen_key_version) {
         this.meta.highest_seen_key_version = keyVersion;
       }
     } finally {
       if (isStringInput && !transferred) {
         bytes?.fill(0);
+      }
+    }
+    if (transferred && !this.suppressLiveAppKeyEmit) {
+      this.emitLiveAppKeyAvailable('set_key');
+    }
+  }
+
+  /**
+   * Imports a raw 32-byte Live-App-Key (43-char Base64URL or 64-char hex) locally,
+   * persists it to hardware/IndexedDB storage, zeroes all temporary decode buffers,
+   * and triggers automatic catalog self-resync listeners.
+   */
+  public async importManualLiveAppKey(
+    rawKeyInput: string,
+    keyVersion = 1
+  ): Promise<{ keyVersion: number; highestKeyVersion: number }> {
+    await this.init();
+    const kv = Number(keyVersion);
+    if (!Number.isSafeInteger(kv) || kv < 1) {
+      throw new Error('Ungültige Key-Version (muss eine ganze Zahl >= 1 sein).');
+    }
+    const clean = String(rawKeyInput || '').trim();
+    if (!clean) {
+      throw new Error('Bitte einen gültigen 256-Bit Live-App-Key eingeben.');
+    }
+    let decoded: Uint8Array | null = null;
+    let transferred = false;
+    try {
+      if (/^[0-9a-fA-F]{64}$/.test(clean)) {
+        decoded = new Uint8Array(32);
+        for (let i = 0; i < 32; i++) {
+          decoded[i] = parseInt(clean.slice(i * 2, i * 2 + 2), 16);
+        }
+      } else {
+        decoded = base64UrlToBytes(clean);
+      }
+      if (!decoded || decoded.byteLength !== 32) {
+        throw new Error(`Ungültige Live-App-Key-Länge (${decoded ? decoded.byteLength : 0} Bytes, erwartet 32 Bytes).`);
+      }
+      const prevSuppress = this.suppressLiveAppKeyEmit;
+      this.suppressLiveAppKeyEmit = true;
+      try {
+        this.setMonotonicLiveAppKey(kv, decoded);
+        transferred = true;
+        await this.persistToHardwareStorage();
+      } finally {
+        this.suppressLiveAppKeyEmit = prevSuppress;
+      }
+      this.emitLiveAppKeyAvailable('manual_import');
+      return {
+        keyVersion: kv,
+        highestKeyVersion: this.meta.highest_seen_key_version,
+      };
+    } finally {
+      if (!transferred) {
+        decoded?.fill(0);
       }
     }
   }
@@ -1412,8 +1605,8 @@ export class TelePortClientKeyring {
       const tmaResult = await this.authenticateTmaSession(tgInitData, dev);
       if (tmaResult.ok) {
         this.initDataExchanged = true;
-        // Einmaligen Boot-Tausch in gerätesignierte V1-Session abschließen, falls Gerät bereits registriert ist
-        if (this.meta.user_hash && this.deviceKeys) {
+        // Einmaligen Boot-Tausch in gerätesignierte V1-Session NUR abschließen, wenn dieses Gerät bereits in user_devices registriert ist
+        if (this.canUseDeviceChallengeAuth()) {
           await this.authenticateStandaloneChallengeResponse().catch((err) => {
             if (isTeleportSecurityError(err)) throw err;
             return false;
@@ -1421,8 +1614,8 @@ export class TelePortClientKeyring {
         }
         return tmaResult;
       }
-      // Falls initData nach langer Laufzeit abgelaufen ist, nahtlos per Ed25519-Geräte-Challenge authentifizieren
-      if (this.meta.user_hash && this.deviceKeys) {
+      // Falls initData nach langer Laufzeit abgelaufen ist, nahtlos per Ed25519-Geräte-Challenge authentifizieren (nur für registrierte Geräte)
+      if (this.canUseDeviceChallengeAuth()) {
         const fallbackChallengeOk = await this.authenticateStandaloneChallengeResponse();
         if (fallbackChallengeOk) {
           this.initDataExchanged = true;
@@ -1494,9 +1687,9 @@ export class TelePortClientKeyring {
     }
     const task = (async (): Promise<boolean> => {
       const dev = await this.ensureDeviceKeypair();
-      // ZUERST gerätesignierte Ed25519 V1-Session erneuern, damit lange Film-Sessions
-      // niemals am kurzen Telegram-initData-Timeout (401) scheitern!
-      if (this.deviceKeys && this.meta.user_hash) {
+      // ZUERST gerätesignierte Ed25519 V1-Session erneuern – jedoch strikt nur für bereits registrierte Geräte,
+      // damit neue/ungepairte Browser niemals 403 DEVICE_OR_USER_REVOKED auf /api/v1/auth/apk/verify auslösen!
+      if (this.canUseDeviceChallengeAuth()) {
         const challengeOk = await this.authenticateStandaloneChallengeResponse().catch((err) => {
           if (isTeleportSecurityError(err)) throw err;
           return false;
@@ -1579,6 +1772,7 @@ export class TelePortClientKeyring {
       db_epoch_id?: string;
       current_key_version?: number;
       needs_bootstrap?: boolean;
+      device_registered?: boolean;
       has_key_version_1?: boolean;
       admin_ed25519_pubkey?: string;
       wrapped_user_key_b64u?: string;
@@ -1593,10 +1787,14 @@ export class TelePortClientKeyring {
     if (token) {
       this.setSessionToken(token);
     }
+    if (typeof data.device_registered === 'boolean') {
+      this.deviceRegisteredOnServer = data.device_registered;
+    }
     if (data.user_hash) {
       if (this.meta.user_hash && this.meta.user_hash !== data.user_hash) {
         this.zeroizeUserAndAppKeys();
         this.meta.highest_seen_key_version = 0;
+        this.meta.user_key_version = 1;
       }
       this.meta.user_hash = data.user_hash;
     }
@@ -1684,6 +1882,7 @@ export class TelePortClientKeyring {
       db_epoch_id?: string;
       current_key_version?: number;
       needs_bootstrap?: boolean;
+      device_registered?: boolean;
       has_key_version_1?: boolean;
       admin_ed25519_pubkey?: string;
       wrapped_user_key_b64u?: string;
@@ -1698,10 +1897,14 @@ export class TelePortClientKeyring {
     if (token) {
       this.setSessionToken(token);
     }
+    if (typeof data.device_registered === 'boolean') {
+      this.deviceRegisteredOnServer = data.device_registered;
+    }
     if (data.user_hash) {
       if (this.meta.user_hash && this.meta.user_hash !== data.user_hash) {
         this.zeroizeUserAndAppKeys();
         this.meta.highest_seen_key_version = 0;
+        this.meta.user_key_version = 1;
       }
       this.meta.user_hash = data.user_hash;
     }
@@ -1727,13 +1930,14 @@ export class TelePortClientKeyring {
         role: this.meta.role,
         hasExistingKeyVersion1: Boolean(data.has_key_version_1 || this.liveAppKeys.has(1)),
       });
-    } else {
+    } else if (this.deviceRegisteredOnServer !== false || this.hasUserPrivateKey() || this.liveAppKeys.size > 0) {
       await this.refreshSelfEnvelopes().catch((err) => {
         if (isTeleportSecurityError(err)) throw err;
       });
     }
 
-    if (this.meta.user_hash && this.deviceKeys) {
+    // Nur bei bereits registriertem Gerät die Ed25519-Challenge ausführen (verhindert 403 DEVICE_OR_USER_REVOKED bei neuen Browsern)
+    if (this.canUseDeviceChallengeAuth()) {
       await this.authenticateStandaloneChallengeResponse().catch((err) => {
         if (isTeleportSecurityError(err)) throw err;
         return false;
@@ -1741,9 +1945,12 @@ export class TelePortClientKeyring {
     }
 
     this.initDataExchanged = true;
-    await this.fetchVaultConfigAndPinTofu().catch((err) => {
-      if (isTeleportSecurityError(err)) throw err;
-    });
+    // Vault-Config-Fetch bei ungepairtem Browser ohne Film-Schlüssel auslassen, um Worker-/D1-Budget zu schonen
+    if (this.liveAppKeys.size > 0 || this.deviceRegisteredOnServer === true) {
+      await this.fetchVaultConfigAndPinTofu().catch((err) => {
+        if (isTeleportSecurityError(err)) throw err;
+      });
+    }
     await this.persistToHardwareStorage();
 
     return {
@@ -1773,44 +1980,55 @@ export class TelePortClientKeyring {
       throw new Error('Tag-0-Bootstrap fehlgeschlagen: user_hash fehlt.');
     }
 
-    if (!this.userPrivateKey || this.userPrivateKey.byteLength !== 32) {
-      this.userPrivateKey = randomBytes(32);
-    }
+    const existingUserKey =
+      this.userPrivateKey && this.userPrivateKey.byteLength === 32 ? this.userPrivateKey : null;
+    const pendingUserKey = existingUserKey ? null : randomBytes(32);
+    const effectiveUserKey = existingUserKey || pendingUserKey!;
 
-    const { userPsk, devicePsk } = await this.ensurePrimaryUserAndDevicePsk(userHash, dev.device_id);
-    let primaryUserPayload: Uint8Array | null = null;
-    let wrapped_user_key_b64u: string;
-    try {
-      primaryUserPayload = encodeWrappedUserKeyPayload({
-        kind: 'primary',
-        userPrivateKey32: this.userPrivateKey,
-        devicePsk32: devicePsk,
-        userPsk32: userPsk,
-      });
-      wrapped_user_key_b64u = await wrapKeyEnvelopeV2({
-        plaintextKeyBytes: primaryUserPayload,
-        recipientEncPubB64u: dev.x25519_pub_b64u,
-        activePsk32: devicePsk,
-        userHash,
-        deviceId: dev.device_id,
-        keySlot: 'user',
-      });
-    } finally {
-      primaryUserPayload?.fill(0);
-    }
-
-    let wrapped_app_key_v1_b64u: string | undefined;
-    const wrapped_app_keys: Record<string, string> = {};
+    const existingUserPsk =
+      this.userPsk && this.userPsk.byteLength === 32 ? this.userPsk : null;
+    const pendingUserPsk = existingUserPsk ? null : randomBytes(32);
+    const effectiveUserPsk = existingUserPsk || pendingUserPsk!;
+    let pendingDevicePsk: Uint8Array | null = null;
     let pendingInitialLiveAppKeyV1: Uint8Array | null = null;
+    let committedUserKey = false;
+    let committedUserPsk = false;
+    let committedDevicePsk = false;
     let transferredInitialLiveAppKeyV1 = false;
 
     try {
+      pendingDevicePsk = await deriveDevicePsk(effectiveUserPsk, userHash, dev.device_id);
+
+      let primaryUserPayload: Uint8Array | null = null;
+      let wrapped_user_key_b64u: string;
+      try {
+        primaryUserPayload = encodeWrappedUserKeyPayload({
+          kind: 'primary',
+          userPrivateKey32: effectiveUserKey,
+          devicePsk32: pendingDevicePsk,
+          userPsk32: effectiveUserPsk,
+        });
+        wrapped_user_key_b64u = await wrapKeyEnvelopeV2({
+          plaintextKeyBytes: primaryUserPayload,
+          recipientEncPubB64u: dev.x25519_pub_b64u,
+          activePsk32: pendingDevicePsk,
+          userHash,
+          deviceId: dev.device_id,
+          keySlot: 'user',
+        });
+      } finally {
+        primaryUserPayload?.fill(0);
+      }
+
+      let wrapped_app_key_v1_b64u: string | undefined;
+      const wrapped_app_keys: Record<string, string> = {};
+
       if (params.role === 'admin' && !params.hasExistingKeyVersion1 && !this.liveAppKeys.has(1)) {
         pendingInitialLiveAppKeyV1 = randomBytes(32);
         const wrappedPendingV1 = await wrapKeyEnvelopeV2({
           plaintextKeyBytes: pendingInitialLiveAppKeyV1,
           recipientEncPubB64u: dev.x25519_pub_b64u,
-          activePsk32: devicePsk,
+          activePsk32: pendingDevicePsk,
           userHash,
           deviceId: dev.device_id,
           keySlot: '1',
@@ -1823,7 +2041,7 @@ export class TelePortClientKeyring {
         const wrapped = await wrapKeyEnvelopeV2({
           plaintextKeyBytes: keyBytes,
           recipientEncPubB64u: dev.x25519_pub_b64u,
-          activePsk32: devicePsk,
+          activePsk32: pendingDevicePsk,
           userHash,
           deviceId: dev.device_id,
           keySlot: String(kv),
@@ -1865,21 +2083,81 @@ export class TelePortClientKeyring {
         return false;
       }
 
-      if (pendingInitialLiveAppKeyV1 && data.bootstrapped_key_version_1 === true) {
-        this.setMonotonicLiveAppKey(1, pendingInitialLiveAppKeyV1);
-        transferredInitialLiveAppKeyV1 = true;
+      const prevUserKey = this.userPrivateKey;
+      const prevUserPsk = this.userPsk;
+      const prevDevicePsk = this.devicePsk;
+      const prevUserHash = this.meta.user_hash;
+      const prevSessionToken = this.sessionToken;
+      const prevHighestKv = this.meta.highest_seen_key_version;
+      const prevLiveAppKeys = new Map(this.liveAppKeys);
+
+      const prevSuppressBootstrap = this.suppressLiveAppKeyEmit;
+      this.suppressLiveAppKeyEmit = true;
+      try {
+        if (pendingUserKey) {
+          this.userPrivateKey = pendingUserKey;
+          committedUserKey = true;
+        }
+        if (pendingUserPsk) {
+          this.userPsk = pendingUserPsk;
+          committedUserPsk = true;
+        }
+        this.devicePsk = pendingDevicePsk;
+        committedDevicePsk = true;
+
+        if (pendingInitialLiveAppKeyV1 && data.bootstrapped_key_version_1 === true) {
+          this.setMonotonicLiveAppKey(1, pendingInitialLiveAppKeyV1);
+          transferredInitialLiveAppKeyV1 = true;
+        }
+
+        if (data.session_token) {
+          this.setSessionToken(data.session_token);
+        }
+        if (data.user_hash) {
+          this.meta.user_hash = data.user_hash;
+        }
+        await this.unwrapReceivedEnvelopes(data.wrapped_user_key_b64u, data.envelopes);
+        await this.persistToHardwareStorage();
+      } catch (commitErr) {
+        this.userPrivateKey = prevUserKey;
+        this.userPsk = prevUserPsk;
+        this.devicePsk = prevDevicePsk;
+        this.meta.user_hash = prevUserHash;
+        this.meta.highest_seen_key_version = prevHighestKv;
+        this.setSessionToken(prevSessionToken);
+        for (const [kv, keyBytes] of this.liveAppKeys.entries()) {
+          if (prevLiveAppKeys.get(kv) !== keyBytes) {
+            keyBytes.fill(0);
+          }
+        }
+        this.liveAppKeys = prevLiveAppKeys;
+        committedUserKey = false;
+        committedUserPsk = false;
+        committedDevicePsk = false;
+        transferredInitialLiveAppKeyV1 = false;
+        throw commitErr;
+      } finally {
+        this.suppressLiveAppKeyEmit = prevSuppressBootstrap;
+      }
+      this.deviceRegisteredOnServer = true;
+      if (this.hasLiveAppKey()) {
+        this.emitLiveAppKeyAvailable('bootstrap_device');
       }
 
-      if (data.session_token) {
-        this.setSessionToken(data.session_token);
-      }
-      if (data.user_hash) {
-        this.meta.user_hash = data.user_hash;
-      }
-      await this.unwrapReceivedEnvelopes(data.wrapped_user_key_b64u, data.envelopes);
-      await this.persistToHardwareStorage();
+      if (prevUserKey && prevUserKey !== this.userPrivateKey) prevUserKey.fill(0);
+      if (prevUserPsk && prevUserPsk !== this.userPsk) prevUserPsk.fill(0);
+      if (prevDevicePsk && prevDevicePsk !== this.devicePsk) prevDevicePsk.fill(0);
       return true;
     } finally {
+      if (pendingUserKey && !committedUserKey) {
+        pendingUserKey.fill(0);
+      }
+      if (pendingUserPsk && !committedUserPsk) {
+        pendingUserPsk.fill(0);
+      }
+      if (pendingDevicePsk && !committedDevicePsk) {
+        pendingDevicePsk.fill(0);
+      }
       if (pendingInitialLiveAppKeyV1 && !transferredInitialLiveAppKeyV1) {
         pendingInitialLiveAppKeyV1.fill(0);
       }
@@ -1890,7 +2168,10 @@ export class TelePortClientKeyring {
    * Standalone-PWA & Android/Fire-TV APK Ed25519 Challenge-Response Flow:
    * POST /api/v1/auth/apk/challenge -> sign("TELEPORT_V1_APK_AUTH:" + challenge_token) -> POST /api/v1/auth/apk/verify
    */
-  public async authenticateStandaloneChallengeResponse(): Promise<boolean> {
+  public async authenticateStandaloneChallengeResponse(opts: { force?: boolean } = {}): Promise<boolean> {
+    if (!opts.force && this.deviceRegisteredOnServer === false) {
+      return false;
+    }
     const dev = await this.ensureDeviceKeypair();
     const chalRes = await fetch('/api/v1/auth/apk/challenge', {
       method: 'POST',
@@ -1925,6 +2206,7 @@ export class TelePortClientKeyring {
     });
     const verData = (await verRes.json().catch(() => null)) as {
       ok?: boolean;
+      error?: string;
       session_token?: string;
       user_hash?: string;
       role?: UserRole;
@@ -1937,9 +2219,14 @@ export class TelePortClientKeyring {
     } | null;
 
     if (!verRes.ok || !verData?.ok || !verData.session_token) {
+      const errCode = String(verData?.error || '').toUpperCase();
+      if (verRes.status === 403 && (errCode === 'DEVICE_OR_USER_REVOKED' || errCode === 'DEVICE_NOT_REGISTERED')) {
+        this.deviceRegisteredOnServer = false;
+      }
       return false;
     }
 
+    this.deviceRegisteredOnServer = true;
     this.setSessionToken(verData.session_token);
     if (verData.user_hash) this.meta.user_hash = verData.user_hash;
     if (verData.role) this.meta.role = verData.role;
@@ -2060,12 +2347,16 @@ export class TelePortClientKeyring {
       const data = (await res.json().catch(() => null)) as {
         ok?: boolean;
         user_hash?: string;
+        device_registered?: boolean;
         current_key_version?: number;
         wrapped_user_key_b64u?: string;
         envelopes?: Array<{ key_version: number; wrapped_app_key_b64u: string }>;
       } | null;
 
       if (!res.ok || !data || !data.ok) return false;
+      if (typeof data.device_registered === 'boolean') {
+        this.deviceRegisteredOnServer = data.device_registered;
+      }
       if (data.user_hash) this.meta.user_hash = data.user_hash;
       if (typeof data.current_key_version === 'number') {
         this.verifyAndUpdateMonotonicKeyVersion(data.current_key_version);
@@ -2175,19 +2466,25 @@ export class TelePortClientKeyring {
       }
     };
 
-    if (Array.isArray(envelopes)) {
-      for (const envItem of envelopes) {
-        const kv = Number(envItem?.key_version);
-        const wrapped = envItem?.wrapped_app_key_b64u;
-        if (!Number.isSafeInteger(kv) || kv < 1 || !wrapped) continue;
-        await unwrapAppEntry(kv, wrapped);
+    const prevSuppressUnwrap = this.suppressLiveAppKeyEmit;
+    this.suppressLiveAppKeyEmit = true;
+    try {
+      if (Array.isArray(envelopes)) {
+        for (const envItem of envelopes) {
+          const kv = Number(envItem?.key_version);
+          const wrapped = envItem?.wrapped_app_key_b64u;
+          if (!Number.isSafeInteger(kv) || kv < 1 || !wrapped) continue;
+          await unwrapAppEntry(kv, wrapped);
+        }
+      } else if (envelopes && typeof envelopes === 'object') {
+        for (const [kvStr, wrapped] of Object.entries(envelopes)) {
+          const kv = Number(kvStr);
+          if (!Number.isSafeInteger(kv) || kv < 1 || typeof wrapped !== 'string') continue;
+          await unwrapAppEntry(kv, wrapped);
+        }
       }
-    } else if (envelopes && typeof envelopes === 'object') {
-      for (const [kvStr, wrapped] of Object.entries(envelopes)) {
-        const kv = Number(kvStr);
-        if (!Number.isSafeInteger(kv) || kv < 1 || typeof wrapped !== 'string') continue;
-        await unwrapAppEntry(kv, wrapped);
-      }
+    } finally {
+      this.suppressLiveAppKeyEmit = prevSuppressUnwrap;
     }
     return result;
   }
@@ -2541,7 +2838,7 @@ export class TelePortClientKeyring {
 
       // V1.4 Contract §5.3 #5: Session-Token exclusively via /api/v1/auth/apk/verify
       // (which also atomically clears pairing_sessions on the server).
-      const verified = await this.authenticateStandaloneChallengeResponse();
+      const verified = await this.authenticateStandaloneChallengeResponse({ force: true });
       if (!verified) {
         throw new TeleportSecurityError(
           'PAIRING_AUTH_VERIFY_FAILED',
@@ -3003,6 +3300,7 @@ export class TelePortClientKeyring {
       exported_at: Date.now(),
       user_hash: this.meta.user_hash,
       highest_seen_key_version: this.meta.highest_seen_key_version,
+      user_key_version: this.getUserKeyVersion(),
       admin_ed25519_pubkey: this.meta.pinned_admin_ed25519_pubkey,
       live_app_keys,
       user_private_key_b64u: bytesToBase64Url(this.userPrivateKey),
@@ -3040,9 +3338,8 @@ export class TelePortClientKeyring {
     const payload = await decryptRecoveryBundleWithPassphrase(recoveryCode, passphrase);
 
     const userKeyBytes = base64UrlToBytes(payload.user_private_key_b64u);
-    let transferredUserKey = false;
     const decodedLiveAppKeys: Array<[number, Uint8Array]> = [];
-    let transferredLiveAppKeys = false;
+    let committed = false;
 
     try {
       if (userKeyBytes.byteLength !== 32) {
@@ -3065,9 +3362,17 @@ export class TelePortClientKeyring {
         }
       }
 
+      const prevMeta: TeleportKeyringMeta = {
+        ...this.meta,
+        origins: [...this.meta.origins],
+      };
+      const prevUserKey = this.userPrivateKey;
+      const prevDevicePsk = this.devicePsk;
+      const prevUserPsk = this.userPsk;
+      const prevLiveAppKeys = new Map(this.liveAppKeys);
+      const prevSessionToken = this.sessionToken;
+
       // Enforce all TOFU pins atomically BEFORE mutating local keys or account metadata
-      const prevPinnedAdmin = this.meta.pinned_admin_ed25519_pubkey;
-      const prevBeaconChatId = this.meta.beacon_chat_id;
       try {
         if (payload.admin_ed25519_pubkey) {
           this.pinAdminEd25519PubKeyTofu(payload.admin_ed25519_pubkey);
@@ -3076,53 +3381,95 @@ export class TelePortClientKeyring {
           this.pinBeaconChatIdTofu(payload.beacon_chat_id);
         }
       } catch (err) {
-        this.meta.pinned_admin_ed25519_pubkey = prevPinnedAdmin;
-        this.meta.beacon_chat_id = prevBeaconChatId;
+        this.meta = prevMeta;
         throw err;
       }
 
       const incomingUserHash = String(payload.user_hash || '').trim();
-      if (incomingUserHash && this.meta.user_hash && this.meta.user_hash !== incomingUserHash) {
-        this.zeroizeUserAndAppKeys();
-        this.meta.highest_seen_key_version = 0;
-        this.setSessionToken('');
-      }
+      const accountSwitched = Boolean(
+        incomingUserHash && this.meta.user_hash && this.meta.user_hash !== incomingUserHash
+      );
 
-      if (this.userPrivateKey && this.userPrivateKey !== userKeyBytes) {
-        this.userPrivateKey.fill(0);
-      }
-      this.userPrivateKey = userKeyBytes;
-      transferredUserKey = true;
-
-      if (incomingUserHash) {
-        this.meta.user_hash = incomingUserHash;
-      }
-      if (typeof payload.api_id === 'number' && payload.api_id > 0) {
-        this.meta.api_id = payload.api_id;
-      }
-      if (typeof payload.api_hash === 'string' && payload.api_hash) {
-        this.meta.api_hash = payload.api_hash;
-      }
-      if (Array.isArray(payload.origins)) {
-        for (const o of payload.origins) {
-          if (o && !this.meta.origins.includes(o)) {
-            this.meta.origins.push(o);
+      try {
+        const nextLiveAppKeys = new Map<number, Uint8Array>(
+          accountSwitched ? [] : prevLiveAppKeys
+        );
+        let nextHighestKv = accountSwitched ? 0 : this.meta.highest_seen_key_version;
+        for (const [kv, keyBytes] of decodedLiveAppKeys) {
+          nextLiveAppKeys.set(kv, keyBytes);
+          if (kv > nextHighestKv) {
+            nextHighestKv = kv;
           }
         }
+
+        if (accountSwitched) {
+          this.meta.user_key_version = 1;
+          this.devicePsk = null;
+          this.userPsk = null;
+          this.setSessionToken('');
+        }
+        const incomingUserKv = Number(payload.user_key_version);
+        if (Number.isSafeInteger(incomingUserKv) && incomingUserKv >= 1) {
+          this.meta.user_key_version = incomingUserKv;
+        }
+        this.meta.highest_seen_key_version = nextHighestKv;
+        if (incomingUserHash) {
+          this.meta.user_hash = incomingUserHash;
+        }
+        if (typeof payload.api_id === 'number' && payload.api_id > 0) {
+          this.meta.api_id = payload.api_id;
+        }
+        if (typeof payload.api_hash === 'string' && payload.api_hash) {
+          this.meta.api_hash = payload.api_hash;
+        }
+        if (Array.isArray(payload.origins)) {
+          for (const o of payload.origins) {
+            if (o && !this.meta.origins.includes(o)) {
+              this.meta.origins.push(o);
+            }
+          }
+        }
+
+        this.userPrivateKey = userKeyBytes;
+        this.liveAppKeys = nextLiveAppKeys;
+        if (decodedLiveAppKeys.length > 0) {
+          this.liveAppKeyMutationEpoch++;
+        }
+
+        await this.persistToHardwareStorage();
+        committed = true;
+      } catch (persistErr) {
+        this.meta = prevMeta;
+        this.userPrivateKey = prevUserKey;
+        this.devicePsk = prevDevicePsk;
+        this.userPsk = prevUserPsk;
+        this.liveAppKeys = prevLiveAppKeys;
+        this.setSessionToken(prevSessionToken);
+        throw persistErr;
       }
 
-      for (const [kv, keyBytes] of decodedLiveAppKeys) {
-        this.setMonotonicLiveAppKey(kv, keyBytes);
+      // Persist succeeded: zeroize replaced/old key buffers that are no longer active
+      if (prevUserKey && prevUserKey !== this.userPrivateKey) {
+        prevUserKey.fill(0);
       }
-      transferredLiveAppKeys = true;
+      for (const [kv, oldBytes] of prevLiveAppKeys.entries()) {
+        if (this.liveAppKeys.get(kv) !== oldBytes) {
+          oldBytes.fill(0);
+        }
+      }
+      if (accountSwitched) {
+        if (prevDevicePsk) prevDevicePsk.fill(0);
+        if (prevUserPsk) prevUserPsk.fill(0);
+        await Promise.all([
+          secureStorageRemove(KEYRING_SECURE_KEYS.DEVICE_PSK),
+          secureStorageRemove(KEYRING_SECURE_KEYS.USER_PSK),
+        ]).catch(() => {});
+      }
 
-      await this.persistToHardwareStorage();
       return payload;
     } finally {
-      if (!transferredUserKey) {
+      if (!committed) {
         userKeyBytes.fill(0);
-      }
-      if (!transferredLiveAppKeys) {
         for (const [, keyBytes] of decodedLiveAppKeys) {
           keyBytes.fill(0);
         }
@@ -3198,7 +3545,7 @@ export class TelePortClientKeyring {
     revisionId = 1
   ): Promise<{ encrypted_state_b64u: string; key_version: number; revision_id: number }> {
     const userKey = this.getUserPrivateKey();
-    const kv = this.meta.highest_seen_key_version || 1;
+    const kv = this.getUserKeyVersion();
     const aadV2 = buildProgressAadV2(
       this.meta.user_hash,
       profileId,
@@ -3261,7 +3608,7 @@ export class TelePortClientKeyring {
     revisionId = 1
   ): Promise<{ encrypted_item_b64u: string; key_version: number; revision_id: number }> {
     const userKey = this.getUserPrivateKey();
-    const kv = this.meta.highest_seen_key_version || 1;
+    const kv = this.getUserKeyVersion();
     const aadV2 = buildWatchlistAadV2(this.meta.user_hash, profileId, mediaId, kv, revisionId);
     const encrypted_item_b64u = await encryptGcmJsonV2(
       userKey,

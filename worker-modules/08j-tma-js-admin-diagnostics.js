@@ -7939,9 +7939,14 @@
         try {
           setBusyState(true, "🔓 Entschlüssele & importiere Recovery-Backup in Hardware-SecureStorage...");
           const payload = await window.TelePortKeyring.importEncryptedRecoveryCode(code, pass);
-          showHudToast("🎉 Schlüssel-Backup erfolgreich wiederhergestellt!");
+          if (codeInp) codeInp.value = "";
+          if (passInp) passInp.value = "";
+          showHudToast("🎉 Schlüssel-Backup wiederhergestellt – Katalog wird automatisch synchronisiert…");
+          if (typeof refreshTeleportStatusAmpelBannerClient === "function") {
+            refreshTeleportStatusAmpelBannerClient();
+          }
           if (_tpV1ModalOpen) {
-            _tpV1ModalState.statusMsg = "✅ Schlüssel-Backup erfolgreich importiert (Key-Version v" + payload.highest_seen_key_version + ")!";
+            _tpV1ModalState.statusMsg = "✅ Schlüssel-Backup erfolgreich importiert (Key-Version v" + payload.highest_seen_key_version + ") – Katalog-Synchronisierung gestartet!";
             if (_tpV1ModalState.tab === "recovery") {
               renderTeleportV1KeyringModalDom();
             }
@@ -7949,6 +7954,44 @@
         } catch (err) {
           showHudToast("⛔ " + (err?.message || "Import fehlgeschlagen."));
         } finally {
+          if (passInp) passInp.value = "";
+          setBusyState(false);
+          _tpV1ActionInFlight = false;
+        }
+      }
+
+      async function importTpV1ManualLiveAppKeyClient() {
+        if (!window.TelePortKeyring || _tpV1ActionInFlight) return;
+        const keyInp = document.getElementById("tpV1ManualLiveKeyInp");
+        const verInp = document.getElementById("tpV1ManualLiveKeyVerInp");
+        const rawKey = String(keyInp?.value || "").trim();
+        const kv = Math.max(1, Number(verInp?.value || 1) || 1);
+        _tpV1ActionInFlight = true;
+        try {
+          setBusyState(true, "🔑 Speichere Live-App-Key lokal & starte Katalog-Synchronisierung…");
+          let res;
+          if (typeof window.TelePortKeyring.importManualLiveAppKey === "function") {
+            res = await window.TelePortKeyring.importManualLiveAppKey(rawKey, kv);
+          } else {
+            window.TelePortKeyring.setMonotonicLiveAppKey(kv, rawKey);
+            await window.TelePortKeyring.persistToHardwareStorage();
+            res = { keyVersion: kv, highestKeyVersion: kv };
+          }
+          if (keyInp) keyInp.value = "";
+          showHudToast("🔑 Live-App-Key v" + res.keyVersion + " lokal gespeichert – Katalog wird entschlüsselt…");
+          if (typeof refreshTeleportStatusAmpelBannerClient === "function") {
+            refreshTeleportStatusAmpelBannerClient();
+          }
+          if (_tpV1ModalOpen) {
+            _tpV1ModalState.statusMsg = "✅ Live-App-Key v" + res.keyVersion + " lokal importiert – automatischer Katalog-Sync läuft!";
+            if (_tpV1ModalState.tab === "recovery") {
+              renderTeleportV1KeyringModalDom();
+            }
+          }
+        } catch (err) {
+          showHudToast("⛔ " + (err?.message || "Live-App-Key konnte nicht importiert werden."));
+        } finally {
+          if (keyInp) keyInp.value = "";
           setBusyState(false);
           _tpV1ActionInFlight = false;
         }
@@ -8143,6 +8186,17 @@
                     '<button type="button" class="btn blue" onclick="importTpV1RecoveryCodeClient()">' + uiIcoClient("unlock", "ui-ico-xs") + '<span>Schlüssel-Backup importieren</span></button>' +
                   '</div>' +
                 '</div>' +
+                '<div class="tp-keyring-section is-sky">' +
+                  '<div class="tp-keyring-section-title" style="color:#38bdf8">' + uiIcoClient("lock", "ui-ico-xs") + '<span>Live-App-Key direkt importieren (Zero-Knowledge)</span></div>' +
+                  '<div style="display:flex;gap:8px;flex-wrap:wrap">' +
+                    '<input id="tpV1ManualLiveKeyInp" class="tma-input" type="password" autocomplete="off" spellcheck="false" placeholder="256-Bit Live-App-Key (43 Base64URL- oder 64 Hex-Zeichen)..." onkeydown="if(!event.isComposing&&event.keyCode!==229&&event.key===\\'Enter\\'){event.preventDefault();event.stopPropagation();importTpV1ManualLiveAppKeyClient();}" style="flex:1;min-width:200px;font-family:monospace;font-size:11.5px;padding:8px 10px" />' +
+                    '<input id="tpV1ManualLiveKeyVerInp" class="tma-input" type="number" min="1" step="1" value="' + Number(meta.highest_seen_key_version || 1) + '" title="Key-Version" style="width:76px;font-size:12px;padding:8px 10px" />' +
+                  '</div>' +
+                  '<div style="font-size:11px;color:var(--muted)">Bleibt ausschließlich im lokalen Browser-Tresor und startet bei leerem Katalog sofort den vollständigen Neu-Sync.</div>' +
+                  '<div class="tp-overlay-actions" style="justify-content:flex-start;margin-top:2px">' +
+                    '<button type="button" class="btn green" onclick="importTpV1ManualLiveAppKeyClient()">' + uiIcoClient("key", "ui-ico-xs") + '<span>Live-App-Key speichern &amp; Katalog laden</span></button>' +
+                  '</div>' +
+                '</div>' +
               '</div>'
             )) +
 
@@ -8196,6 +8250,7 @@
         window.confirmTpV1SasAndCommitClient = confirmTpV1SasAndCommitClient;
         window.exportTpV1RecoveryCodeClient = exportTpV1RecoveryCodeClient;
         window.importTpV1RecoveryCodeClient = importTpV1RecoveryCodeClient;
+        window.importTpV1ManualLiveAppKeyClient = importTpV1ManualLiveAppKeyClient;
       }
 
       let tmdbSyncActionInFlight = false;
@@ -8402,11 +8457,22 @@
       async function initAuthSession() {
         let bgAuthMePromise = null;
         if (typeof window !== "undefined" && window.TelePortKeyring) {
-          window.TelePortKeyring.bootstrapAndAuthenticate().then((tpBoot) => {
-            if (tpBoot && tpBoot.ok && window.TelePortKeyring.getSessionToken()) {
-              sessionToken = window.TelePortKeyring.getSessionToken();
+          window.TelePortKeyring.bootstrapAndAuthenticate().then((_tpBoot) => {
+            if (typeof refreshTeleportStatusAmpelBannerClient === "function") {
+              try { refreshTeleportStatusAmpelBannerClient(); } catch (_re) {}
+            }
+            if (typeof window.syncTvReceiverLifecycleClient === "function") {
+              try { window.syncTvReceiverLifecycleClient(); } catch (_se) {}
             }
             try {
+              const rawHash = String(window.location.hash || "").trim();
+              if (rawHash && /(?:^#|&)c=/.test(rawHash) && /(?:^#|&)p=/.test(rawHash)) {
+                try {
+                  window.history.replaceState(window.history.state, "", window.location.pathname + window.location.search);
+                } catch (_he) {}
+                openTeleportV1KeyringModalClient("pair_phone", rawHash);
+                return;
+              }
               const pairParam = new URLSearchParams(window.location.search).get("pair");
               if (pairParam && pairParam.trim().length >= 6) {
                 openTeleportV1KeyringModalClient("pair_phone", pairParam.trim());

@@ -341,7 +341,11 @@ export type TelePortKnownWorkerErrorCode =
   | "D1_DAILY_WRITE_LIMIT_EXCEEDED"
   | "PROTECT_CONTENT_ENABLED"
   | "BOT_MISSING_CHANNEL_ADMIN"
-  | "BOT_CHAT_NOT_STARTED";
+  | "BOT_CHAT_NOT_STARTED"
+  | "DEVICE_OR_USER_REVOKED"
+  | "USER_NOT_AUTHORIZED"
+  | "UNAUTHORIZED"
+  | "FORBIDDEN";
 
 const TELEPORT_MKV_DTS_IOS_NOTICE =
   "Dieses MKV-/DTS-Video kann im iOS-/Web-Browser nicht nativ dekodiert werden. Für MKV/DTS bitte die Android/Fire-TV-App nutzen oder MP4/H.264-Quelle wählen.";
@@ -382,6 +386,10 @@ export function extractKnownWorkerErrorCode(
     if (upper.includes("PROTECT_CONTENT_ENABLED")) return "PROTECT_CONTENT_ENABLED";
     if (upper.includes("BOT_MISSING_CHANNEL_ADMIN")) return "BOT_MISSING_CHANNEL_ADMIN";
     if (upper.includes("BOT_CHAT_NOT_STARTED")) return "BOT_CHAT_NOT_STARTED";
+    if (upper.includes("DEVICE_OR_USER_REVOKED") || upper.includes("DEVICE_NOT_REGISTERED")) return "DEVICE_OR_USER_REVOKED";
+    if (upper.includes("USER_NOT_AUTHORIZED")) return "USER_NOT_AUTHORIZED";
+    if (upper === "UNAUTHORIZED" || upper.includes("HTTP_401")) return "UNAUTHORIZED";
+    if (upper === "FORBIDDEN" || upper.includes("HTTP_403")) return "FORBIDDEN";
   }
   return "";
 }
@@ -412,6 +420,14 @@ export function formatTelePortWorkerErrorMessage(
       return cleanBotUser
         ? `Der Bot-Chat mit @${cleanBotUser} wurde noch nicht gestartet. Bitte öffne @${cleanBotUser} in Telegram, tippe einmalig auf „Starten“ (/start) und starte die Wiedergabe erneut.`
         : "Der TelePort-Bot-Chat wurde noch nicht gestartet. Bitte öffne den Bot in Telegram, tippe einmalig auf „Starten“ (/start) und starte die Wiedergabe erneut.";
+    case "DEVICE_OR_USER_REVOKED":
+      return "Dieses Gerät hat noch keinen freigegebenen Film-Schlüssel. Verbinde es oben in der Startkarte mit deinem Hauptgerät oder importiere deinen Schlüssel lokal.";
+    case "USER_NOT_AUTHORIZED":
+      return "Dein Telegram-Konto ist für diese Mediathek noch nicht freigeschaltet. Bitte wende dich kurz an den Administrator.";
+    case "UNAUTHORIZED":
+      return "Deine Sitzung ist abgelaufen oder noch nicht vollständig eingerichtet. Bitte kurz neu anmelden oder oben den Film-Schlüssel einrichten.";
+    case "FORBIDDEN":
+      return "Für diese Aktion fehlt diesem Gerät noch die Freigabe. Bitte prüfe oben die Startkarte oder deinen Gerätestatus.";
     default: {
       const detailStr = String(
         fallbackDetail ||
@@ -978,16 +994,32 @@ export async function loadEmergencyVaultProfileDecrypted(): Promise<TelePortVaul
   return null;
 }
 
-function buildAuthHeaders(): Record<string, string> {
+function isLoggedInWithoutFilmKeyVaultGuard(): boolean {
+  try {
+    const win = window as any;
+    if (typeof win.isDeviceLoggedInWithoutFilmKeyClient === "function") {
+      return Boolean(win.isDeviceLoggedInWithoutFilmKeyClient());
+    }
+    if (win.TelePortKeyring && typeof win.TelePortKeyring.isLoggedInWithoutFilmKey === "function") {
+      return Boolean(win.TelePortKeyring.isLoggedInWithoutFilmKey());
+    }
+  } catch (_e) {}
+  return false;
+}
+
+function buildAuthHeaders(path = ""): Record<string, string> {
   const headers: Record<string, string> = { Accept: "application/json" };
   try {
     const win = window as any;
-    const token =
-      win.__TMA_SESSION_TOKEN__ ||
-      localStorage.getItem("tp_v1_session") ||
+    const isLegacyTmaRoute = String(path || "").startsWith("/api/tma/") && !String(path || "").startsWith("/api/tma/vault/");
+    const legacyTokRaw = String(win.__TMA_SESSION_TOKEN__ || localStorage.getItem("tma_session_token") || "").trim();
+    const legacyTok = legacyTokRaw && !legacyTokRaw.startsWith("tp1s.") ? legacyTokRaw : "";
+    const v1Tok = String(
       localStorage.getItem("tp_v1_session_token") ||
-      localStorage.getItem("tma_session_token") ||
-      "";
+      localStorage.getItem("tp_v1_session") ||
+      ""
+    ).trim();
+    const token = isLegacyTmaRoute ? legacyTok : (v1Tok || legacyTok);
     if (token) headers["Authorization"] = "Bearer " + token;
     const initData = win.Telegram?.WebApp?.initData || "";
     if (initData) headers["X-Telegram-Init-Data"] = initData;
@@ -1189,7 +1221,7 @@ async function fetchWorkerJsonWithAuth(
 ): Promise<any> {
   const win = window as any;
   const mergedHeaders: Record<string, string> = {
-    ...buildAuthHeaders(),
+    ...buildAuthHeaders(path),
     ...((init.headers as Record<string, string>) || {})
   };
 
@@ -2093,6 +2125,10 @@ async function refreshServerVaultConfigSnapshot(force = false): Promise<{
     return { reachable: true, authRejectionMsg: "" };
   }
 
+  if (!force && isLoggedInWithoutFilmKeyVaultGuard()) {
+    return { reachable: true, authRejectionMsg: "" };
+  }
+
   try {
     const res = await fetchWorkerJsonWithAuth("/api/tma/vault/config", { method: "GET" });
 
@@ -2100,11 +2136,14 @@ async function refreshServerVaultConfigSnapshot(force = false): Promise<{
       res?._httpStatus === 401 ||
       res?._httpStatus === 403 ||
       res?.error === "UNAUTHORIZED" ||
-      res?.error === "FORBIDDEN"
+      res?.error === "FORBIDDEN" ||
+      res?.error === "DEVICE_OR_USER_REVOKED"
     ) {
       return {
         reachable: true,
-        authRejectionMsg: "Sitzung abgelaufen oder nicht angemeldet – bitte Mini-App kurz neu laden."
+        authRejectionMsg: isLoggedInWithoutFilmKeyVaultGuard()
+          ? "Dieses Gerät wartet noch auf deinen Film-Schlüssel. Verbinde es oben in der Startkarte mit deinem Hauptgerät oder importiere deinen Schlüssel lokal."
+          : "Sitzung abgelaufen oder noch nicht angemeldet – bitte kurz neu anmelden."
       };
     }
 
@@ -5316,15 +5355,17 @@ async function promptCustomTgApiCredentialsModal(opts?: {
   const existingCustom = await getCustomTgApiCredentials();
   return new Promise((resolve) => {
     const w = window as any;
+    let activeStep = existingCustom ? 3 : 1;
     const overlay = document.createElement("div");
     overlay.id = "tpEmergencyVaultConfigOverlay";
     overlay.className = "tp-overlay-backdrop";
     overlay.setAttribute("role", "dialog");
     overlay.setAttribute("aria-modal", "true");
-    overlay.setAttribute("aria-label", "Eigene Telegram API-ID und API-Hash");
+    overlay.setAttribute("aria-label", "Wiedergabe einmalig einrichten (3-Schritt-Assistent)");
+
     const introText = opts?.workerReachable === false
-      ? "Server aktuell nicht erreichbar. Hinterlege deine eigenen Telegram API-Daten strikt lokal in diesem Browser, um Telegram Direct-Stream zu starten."
-      : "Auf diesem Server sind keine Telegram API-Zugangsdaten hinterlegt. Hinterlege deine eigenen Telegram API-Daten — sie werden ausschließlich lokal im Browser gespeichert und niemals an den Server gesendet.";
+      ? "Der Server ist aktuell nicht erreichbar. Richte in 3 kurzen Schritten deinen eigenen kostenlosen Telegram-Zugang ein, um den Stream direkt zu starten."
+      : "Für den direkten Telegram-Stream benötigt dieser Server einmalig deine kostenlosen Telegram Client-Zugangsdaten.";
     const savedHashMasked = existingCustom?.custom_tg_api_hash
       ? `${existingCustom.custom_tg_api_hash.slice(0, 4)}…${existingCustom.custom_tg_api_hash.slice(-4)}`
       : "";
@@ -5352,17 +5393,80 @@ async function promptCustomTgApiCredentialsModal(opts?: {
     });
     emergApiHashInp.value = "";
 
+    const stepLabels = ["1. Portal öffnen", "2. App anlegen", "3. Lokal speichern"];
+    const stepBtns = stepLabels.map((lbl, idx) =>
+      createVaultDomEl("button", {
+        type: "button",
+        className: "btn",
+        "data-wizard-step": String(idx + 1),
+        style: "padding:5px 9px;font-size:11.5px;flex:1 1 auto",
+        text: lbl,
+      })
+    );
+    const stepTabsBar = createVaultDomEl(
+      "div",
+      { style: "display:flex;gap:6px;flex-wrap:wrap;margin-bottom:10px" },
+      stepBtns
+    );
+
+    const step1Panel = createVaultDomEl("div", { className: "tp-overlay-guide" }, [
+      createVaultDomEl("div", {
+        style: "font-weight:700;color:var(--text);margin-bottom:6px",
+        text: "Schritt 1 von 3 · Bei my.telegram.org anmelden",
+      }),
+      createVaultDomEl("p", {
+        style: "margin:0 0 8px;font-size:12px;color:var(--muted);line-height:1.5",
+        text: "Öffne das offizielle Telegram-Entwicklerportal in einem neuen Tab und melde dich mit deiner Telefonnummer und dem Telegram-Code an.",
+      }),
+      createVaultDomEl("a", {
+        href: "https://my.telegram.org",
+        target: "_blank",
+        rel: "noopener noreferrer",
+        className: "btn blue",
+        style: "display:inline-flex;align-items:center;gap:6px;text-decoration:none;font-size:12px;padding:7px 12px",
+        text: "my.telegram.org öffnen ↗",
+      }),
+    ]);
+
+    const step2Panel = createVaultDomEl("div", { className: "tp-overlay-guide" }, [
+      createVaultDomEl("div", {
+        style: "font-weight:700;color:var(--text);margin-bottom:6px",
+        text: "Schritt 2 von 3 · Kostenlosen Schlüssel erstellen",
+      }),
+      createVaultDomEl("div", { style: "font-size:12px;color:var(--muted);line-height:1.55" }, [
+        createVaultDomEl("div", undefined, [
+          "1. Tippe im Portal auf ",
+          createVaultDomEl("b", { text: "API development tools" }),
+          ".",
+        ]),
+        createVaultDomEl("div", undefined, [
+          "2. Vergib einen beliebigen Namen (z. B. ",
+          createVaultDomEl("b", { text: "Mein Player" }),
+          ") und tippe auf ",
+          createVaultDomEl("b", { text: "Create application" }),
+          ".",
+        ]),
+        createVaultDomEl("div", undefined, [
+          "3. Halte ",
+          createVaultDomEl("b", { text: "App api_id" }),
+          " (nur Ziffern) und ",
+          createVaultDomEl("b", { text: "App api_hash" }),
+          " (32 Zeichen) für Schritt 3 bereit.",
+        ]),
+      ]),
+    ]);
+
     const fieldsChildren: Array<Node | null> = [
       createVaultDomEl("label", {
         className: "tp-overlay-label",
         for: "tpEmergApiIdInp",
-        text: "Telegram API-ID (4–12 Ziffern):",
+        text: "App api_id (4–12 Ziffern):",
       }),
       emergApiIdInp,
       createVaultDomEl("label", {
         className: "tp-overlay-label",
         for: "tpEmergApiHashInp",
-        text: "Telegram API-Hash (32 Hex-Zeichen):",
+        text: "App api_hash (32 Hex-Zeichen):",
       }),
       createVaultDomEl("div", { style: "display:flex;gap:6px;align-items:center" }, [
         emergApiHashInp,
@@ -5390,11 +5494,40 @@ async function promptCustomTgApiCredentialsModal(opts?: {
       fieldsChildren.push(botUserInp);
     }
 
+    const valMsgEl = createVaultDomEl("div", {
+      id: "tpEmergValidationMsg",
+      style: "font-size:11.5px;color:var(--muted);min-height:18px;margin-top:6px",
+    });
+
+    const step3Panel = createVaultDomEl("div", { style: "margin-bottom:8px" }, [
+      createVaultDomEl("div", {
+        style: "font-weight:700;color:var(--text);font-size:12.5px;margin-bottom:8px",
+        text: "Schritt 3 von 3 · Daten lokal verschlüsselt speichern",
+      }),
+      createVaultDomEl("div", { style: "display:flex;flex-direction:column;gap:8px" }, fieldsChildren),
+      valMsgEl,
+    ]);
+
+    const privacyNote = createVaultDomEl("div", {
+      style: "font-size:11.5px;color:#34d399;background:rgba(16,185,129,0.09);border:1px solid rgba(16,185,129,0.28);border-radius:8px;padding:7px 10px;margin-bottom:10px;line-height:1.45",
+      text: "🔒 Wird ausschließlich lokal verschlüsselt in deinem Browser gespeichert — niemals an den Server übertragen.",
+    });
+
+    const backStepBtn = createVaultDomEl("button", { type: "button", id: "tpEmergBackStepBtn", className: "btn", text: "Zurück" });
+    const nextStepBtn = createVaultDomEl("button", { type: "button", id: "tpEmergNextStepBtn", className: "btn blue", text: "Weiter →" });
+    const cancelBtn = createVaultDomEl("button", { type: "button", id: "tpEmergCancelBtn", className: "btn", text: "Später" });
+    const saveBtn = createVaultDomEl("button", {
+      type: "button",
+      id: "tpEmergSaveBtn",
+      className: "btn green",
+      text: "Lokal speichern & Stream starten",
+    });
+
     const emergCard = createVaultDomEl("div", { className: "tp-overlay-card" }, [
       createVaultDomEl("div", { className: "tp-overlay-header" }, [
         createVaultDomEl("div", {
           className: "tp-overlay-title",
-          text: "🔑 Eigene Telegram API-ID & API-Hash",
+          text: "Wiedergabe einmalig einrichten",
         }),
         createVaultDomEl(
           "button",
@@ -5409,51 +5542,16 @@ async function promptCustomTgApiCredentialsModal(opts?: {
         ),
       ]),
       createVaultDomEl("p", { className: "tp-overlay-desc", text: introText }),
-      createVaultDomEl("div", { className: "tp-overlay-guide" }, [
-        createVaultDomEl("div", {
-          style: "font-weight:700;color:var(--text);margin-bottom:4px",
-          text: "So erhältst du in 3 Schritten deine kostenlosen Telegram API-Daten:",
-        }),
-        createVaultDomEl("div", undefined, [
-          "1. Öffne ",
-          createVaultDomEl("a", {
-            href: "https://my.telegram.org",
-            target: "_blank",
-            rel: "noopener noreferrer",
-            text: "https://my.telegram.org",
-          }),
-          " und melde dich an.",
-        ]),
-        createVaultDomEl("div", undefined, [
-          "2. Tippe auf ",
-          createVaultDomEl("b", { text: "API development tools" }),
-          " und erstelle eine neue App (Name beliebig).",
-        ]),
-        createVaultDomEl("div", undefined, [
-          "3. Kopiere ",
-          createVaultDomEl("b", { text: "App api_id" }),
-          " (nur Ziffern) und ",
-          createVaultDomEl("b", { text: "App api_hash" }),
-          " (32 Hex-Zeichen) unten hinein.",
-        ]),
-      ]),
-      createVaultDomEl(
-        "div",
-        { style: "display:flex;flex-direction:column;gap:8px;margin-bottom:8px" },
-        fieldsChildren
-      ),
-      createVaultDomEl("div", {
-        id: "tpEmergValidationMsg",
-        style: "font-size:11.5px;color:var(--muted);min-height:18px;margin-bottom:10px",
-      }),
+      privacyNote,
+      stepTabsBar,
+      step1Panel,
+      step2Panel,
+      step3Panel,
       createVaultDomEl("div", { className: "tp-overlay-actions" }, [
-        createVaultDomEl("button", { type: "button", id: "tpEmergCancelBtn", className: "btn", text: "Abbrechen" }),
-        createVaultDomEl("button", {
-          type: "button",
-          id: "tpEmergSaveBtn",
-          className: "btn blue",
-          text: "Lokal speichern & weiter",
-        }),
+        cancelBtn,
+        backStepBtn,
+        nextStepBtn,
+        saveBtn,
       ]),
     ]);
     overlay.appendChild(emergCard);
@@ -5464,8 +5562,6 @@ async function promptCustomTgApiCredentialsModal(opts?: {
     const idInp = overlay.querySelector("#tpEmergApiIdInp") as HTMLInputElement;
     const hashInp = overlay.querySelector("#tpEmergApiHashInp") as HTMLInputElement;
     const hashToggleBtn = overlay.querySelector("#tpEmergHashToggleBtn") as HTMLButtonElement | null;
-    const valMsgEl = overlay.querySelector("#tpEmergValidationMsg") as HTMLElement | null;
-    const saveBtn = overlay.querySelector("#tpEmergSaveBtn") as HTMLButtonElement | null;
 
     const updateLiveValidation = () => {
       const rawId = String(idInp?.value || "").trim();
@@ -5493,12 +5589,40 @@ async function promptCustomTgApiCredentialsModal(opts?: {
         } else {
           valMsgEl.style.color = "#34d399";
           valMsgEl.textContent = rawHash
-            ? "✅ Format gültig — bereit zum lokalen Speichern."
-            : "✅ Gespeicherter API-Hash wird beibehalten — bereit zum Fortfahren.";
+            ? "Format gültig — bereit zum lokalen Speichern."
+            : "Gespeicherter API-Hash wird beibehalten — bereit zum Fortfahren.";
         }
       }
       return allValid;
     };
+
+    const syncStepView = (step: number) => {
+      activeStep = Math.max(1, Math.min(3, step));
+      step1Panel.style.display = activeStep === 1 ? "block" : "none";
+      step2Panel.style.display = activeStep === 2 ? "block" : "none";
+      step3Panel.style.display = activeStep === 3 ? "block" : "none";
+      backStepBtn.style.display = activeStep > 1 ? "" : "none";
+      nextStepBtn.style.display = activeStep < 3 ? "" : "none";
+      saveBtn.style.display = activeStep === 3 ? "" : "none";
+      stepBtns.forEach((btn, idx) => {
+        const isAct = idx + 1 === activeStep;
+        btn.className = isAct ? "btn blue" : "btn";
+        btn.setAttribute("aria-current", isAct ? "step" : "false");
+      });
+      if (activeStep === 3) {
+        updateLiveValidation();
+        setTimeout(() => {
+          if (idInp && idInp.isConnected) {
+            try { idInp.focus({ preventScroll: true }); } catch (_e) {}
+          }
+        }, 30);
+      }
+      if (typeof w.invalidateSpatialVisibleFocusablesCache === "function") w.invalidateSpatialVisibleFocusablesCache();
+    };
+
+    stepBtns.forEach((btn, idx) => btn.addEventListener("click", () => syncStepView(idx + 1)));
+    backStepBtn.addEventListener("click", () => syncStepView(activeStep - 1));
+    nextStepBtn.addEventListener("click", () => syncStepView(activeStep + 1));
 
     idInp?.addEventListener("input", updateLiveValidation);
     idInp?.addEventListener("change", updateLiveValidation);
@@ -5519,7 +5643,7 @@ async function promptCustomTgApiCredentialsModal(opts?: {
       hashToggleBtn.textContent = isPwd ? "🙈" : "👁️";
       hashToggleBtn.setAttribute("aria-pressed", isPwd ? "true" : "false");
     });
-    updateLiveValidation();
+    syncStepView(activeStep);
 
     let finished = false;
     const finish = (val: TelePortVaultConfig | null) => {
@@ -5552,10 +5676,10 @@ async function promptCustomTgApiCredentialsModal(opts?: {
     overlay.querySelector("#tpEmergCloseBtn")?.addEventListener("click", () => {
       finish(null);
     });
-    overlay.querySelector("#tpEmergCancelBtn")?.addEventListener("click", () => {
+    cancelBtn.addEventListener("click", () => {
       finish(null);
     });
-    saveBtn?.addEventListener("click", async () => {
+    saveBtn.addEventListener("click", async () => {
       const cleanId = String(idInp?.value || "").trim();
       const enteredHash = String(hashInp?.value || "").trim();
       const cleanHash = enteredHash || (existingCustom?.custom_tg_api_hash || "");
@@ -5589,16 +5713,17 @@ async function promptCustomTgApiCredentialsModal(opts?: {
         if (!kev.isComposing && kev.keyCode !== 229 && kev.key === "Enter") {
           kev.preventDefault();
           kev.stopPropagation();
-          saveBtn?.click();
+          saveBtn.click();
         }
       });
     });
     setTimeout(() => {
-      if (!idInp || !idInp.isConnected) return;
+      const targetFocusEl = activeStep === 3 ? idInp : nextStepBtn;
+      if (!targetFocusEl || !targetFocusEl.isConnected) return;
       if (typeof w.shouldUseAutoSpatialFocusClient === "function" && w.shouldUseAutoSpatialFocusClient() && typeof w.jumpSpatialFocus === "function") {
-        w.jumpSpatialFocus(idInp, false);
+        w.jumpSpatialFocus(targetFocusEl, false);
       }
-      try { idInp.focus({ preventScroll: true }); } catch (_e) {}
+      try { targetFocusEl.focus({ preventScroll: true }); } catch (_e) {}
     }, 40);
   });
 }

@@ -300,6 +300,17 @@ export interface CatalogSyncRow {
   updated_at: number;
 }
 
+export interface CatalogSyncProgressState {
+  active: boolean;
+  phase: 'idle' | 'starting' | 'decrypting' | 'waiting_key' | 'done' | 'error' | 'offline';
+  loadedCount: number;
+  upsertedInRun: number;
+  currentRev: number;
+  headRev: number;
+  percent: number;
+  isInitialSync: boolean;
+}
+
 export interface CatalogSyncResult {
   ok: boolean;
   offline: boolean;
@@ -311,6 +322,10 @@ export interface CatalogSyncResult {
   totalLocal: number;
   cursorRev: number;
   cursorId: string;
+  blockedByMissingKey?: boolean;
+  missingKeyVersion?: number;
+  incomplete?: boolean;
+  headRev?: number;
   error?: string;
 }
 
@@ -1214,7 +1229,19 @@ export class TelePortCatalogSyncEngine {
   private tmdbImageObserver: MutationObserver | null = null;
   private workerReachable: boolean | null = null;
   private syncInFlight: Promise<CatalogSyncResult> | null = null;
+  private pendingAutoResyncAfterInFlight = false;
+  private autoResyncInFlight: Promise<CatalogSyncResult | null> | null = null;
   private initInFlight: Promise<void> | null = null;
+  private syncProgress: CatalogSyncProgressState = {
+    active: false,
+    phase: 'idle',
+    loadedCount: 0,
+    upsertedInRun: 0,
+    currentRev: 0,
+    headRev: 0,
+    percent: 0,
+    isInitialSync: false,
+  };
   private userStatePullInFlight: Promise<{
     ok: boolean;
     progressMerged: number;
@@ -1231,6 +1258,69 @@ export class TelePortCatalogSyncEngine {
 
   constructor(keyring: TelePortClientKeyring = TelePortKeyring) {
     this.keyring = keyring;
+    if (typeof this.keyring.onLiveAppKeyAvailable === 'function') {
+      this.keyring.onLiveAppKeyAvailable((ev) => {
+        void this.handleLiveAppKeyAvailable(ev).catch(() => null);
+      });
+    }
+  }
+
+  public getSyncProgressState(): CatalogSyncProgressState {
+    return { ...this.syncProgress };
+  }
+
+  private hasDecryptableLiveAppKey(keyVersion?: number): boolean {
+    if (typeof this.keyring.hasLiveAppKey === 'function') {
+      return this.keyring.hasLiveAppKey(keyVersion);
+    }
+    const allKeys = this.keyring.getAllLiveAppKeysMap();
+    if (typeof keyVersion === 'number' && Number.isSafeInteger(keyVersion) && keyVersion >= 1) {
+      const k = allKeys.get(keyVersion);
+      return Boolean(k && k.byteLength === 32);
+    }
+    for (const k of allKeys.values()) {
+      if (k && k.byteLength === 32) return true;
+    }
+    return false;
+  }
+
+  private emitSyncProgress(patch: Partial<CatalogSyncProgressState>): void {
+    this.syncProgress = {
+      ...this.syncProgress,
+      ...patch,
+    };
+    if (typeof window !== 'undefined') {
+      try {
+        // Zero-Leak: payload contains ONLY counts, revisions, percent and phase (no titles/keys)
+        window.dispatchEvent(
+          new CustomEvent('tp:v1-catalog-sync-progress', {
+            detail: { ...this.syncProgress },
+          })
+        );
+      } catch (_e) {}
+    }
+  }
+
+  private dispatchCatalogSyncedEvent(syncResult: CatalogSyncResult): void {
+    if (typeof window === 'undefined') return;
+    const detail = {
+      ok: syncResult.ok,
+      mode: syncResult.offline ? 'local_offline' : 'online',
+      catalogCount: this.catalogMap.size,
+      upserted: syncResult.upserted,
+      deleted: syncResult.deleted,
+      blockedByMissingKey: Boolean(syncResult.blockedByMissingKey),
+      syncResult,
+    };
+    try {
+      window.dispatchEvent(new CustomEvent('tp:v1-catalog-synced', { detail }));
+      const w = window as unknown as {
+        __onTelePortV1CatalogSynced?: (res: unknown) => void;
+      };
+      if (typeof w.__onTelePortV1CatalogSynced === 'function') {
+        w.__onTelePortV1CatalogSynced(detail);
+      }
+    } catch (_e) {}
   }
 
   public async clearUserSessionState(): Promise<void> {
@@ -1563,12 +1653,19 @@ export class TelePortCatalogSyncEngine {
 
     let syncResult: CatalogSyncResult | undefined;
     try {
+      const hasLocalKey = this.hasDecryptableLiveAppKey();
+      const wasIncomplete = Boolean(await this.getMetaValue<boolean>('catalog_sync_incomplete', false));
+      const savedCursorRev = Number(await this.getMetaValue<number>('catalog_cursor_rev', 0));
       if (
         (this.isNativeBridgeActive() && nativeStatus?.paired) ||
-        this.keyring.getHighestSeenKeyVersion() >= 1 ||
+        hasLocalKey ||
         this.keyring.getSessionToken()
       ) {
-        syncResult = await this.syncCatalogDelta();
+        const shouldForceFull =
+          !this.isNativeBridgeActive() &&
+          hasLocalKey &&
+          ((this.catalogMap.size === 0 && savedCursorRev > 0) || (this.catalogMap.size === 0 && wasIncomplete));
+        syncResult = await this.syncCatalogDelta({ forceFull: shouldForceFull });
       }
     } catch (_err) {
       // Non-fatal: local catalog remains usable
@@ -1684,16 +1781,125 @@ export class TelePortCatalogSyncEngine {
     return false;
   }
 
+  /**
+   * Resets ONLY the local catalog sync cursor & ETag back to revision 0 so the next
+   * sync decrypts the complete catalog from scratch. Watch progress, watchlist, and keys stay intact!
+   */
+  public async resetCatalogCursor(): Promise<void> {
+    await this.init();
+    await Promise.all([
+      this.setMetaValue('catalog_cursor_rev', 0),
+      this.setMetaValue('catalog_cursor_id', ''),
+      this.setMetaValue('catalog_etag', ''),
+      this.setMetaValue('catalog_sync_incomplete', true),
+    ]);
+  }
+
+  /**
+   * 1-Click Full Resync: resets cursor to 0 and runs a full delta sync from revision 0.
+   */
+  public async fullResyncCatalog(opts: {
+    limit?: number;
+    signal?: AbortSignal;
+  } = {}): Promise<CatalogSyncResult> {
+    await this.init();
+    if (this.syncInFlight) {
+      await this.syncInFlight.catch(() => null);
+    }
+    await this.resetCatalogCursor();
+    return this.syncCatalogDelta({ ...opts, forceFull: true });
+  }
+
+  /**
+   * Compatibility alias used by Web/TMA login handlers.
+   */
+  public async syncCatalog(opts: {
+    force?: boolean;
+    forceFull?: boolean;
+    limit?: number;
+    signal?: AbortSignal;
+  } = {}): Promise<CatalogSyncResult> {
+    await this.init();
+    const forceFull = Boolean(opts.forceFull || (opts.force && this.catalogMap.size === 0));
+    return this.syncCatalogDelta({
+      limit: opts.limit,
+      signal: opts.signal,
+      forceFull,
+    });
+  }
+
+  /**
+   * Automatic Self-Resync triggered whenever a valid Live-App-Key is stored locally
+   * (manual import, recovery backup, key-envelope unwrap, pairing, or bootstrap).
+   * If local decrypted catalog is empty or incomplete, resets cursor_rev to 0 and syncs immediately.
+   */
+  public async handleLiveAppKeyAvailable(_info?: {
+    keyVersions: number[];
+    highestKeyVersion: number;
+    source: string;
+  }): Promise<CatalogSyncResult | null> {
+    if (this.autoResyncInFlight) {
+      return this.autoResyncInFlight;
+    }
+    const task = (async (): Promise<CatalogSyncResult | null> => {
+      const nativeStatus = this.getNativeConnectionStatus();
+      if (this.isNativeBridgeActive() && nativeStatus?.paired) {
+        return null;
+      }
+      await this.init();
+      if (!this.hasDecryptableLiveAppKey()) {
+        return null;
+      }
+      const isIncomplete = Boolean(await this.getMetaValue<boolean>('catalog_sync_incomplete', false));
+      const savedCursorRev = Number(await this.getMetaValue<number>('catalog_cursor_rev', 0));
+      const needsResync = this.catalogMap.size === 0 || isIncomplete;
+      if (!needsResync) {
+        return null;
+      }
+      if (this.syncInFlight) {
+        this.pendingAutoResyncAfterInFlight = true;
+        return this.syncInFlight;
+      }
+      if (this.catalogMap.size === 0 || savedCursorRev > 0) {
+        if (this.catalogMap.size === 0) {
+          await this.resetCatalogCursor();
+        } else {
+          await this.setMetaValue('catalog_etag', '');
+        }
+      }
+      return this.syncCatalogDelta({ forceFull: this.catalogMap.size === 0 });
+    })();
+    this.autoResyncInFlight = task;
+    try {
+      return await task;
+    } finally {
+      if (this.autoResyncInFlight === task) {
+        this.autoResyncInFlight = null;
+      }
+    }
+  }
+
   public async syncCatalogDelta(opts: {
     limit?: number;
     signal?: AbortSignal;
     forceFull?: boolean;
   } = {}): Promise<CatalogSyncResult> {
     if (this.syncInFlight) return this.syncInFlight;
-    this.syncInFlight = this._runCatalogDeltaSync(opts, 0).finally(() => {
-      this.syncInFlight = null;
+    const runPromise = this._runCatalogDeltaSync(opts, 0).finally(() => {
+      if (this.syncInFlight === runPromise) {
+        this.syncInFlight = null;
+      }
+      if (this.pendingAutoResyncAfterInFlight) {
+        this.pendingAutoResyncAfterInFlight = false;
+        void this.handleLiveAppKeyAvailable({
+          keyVersions: Array.from(this.keyring.getAllLiveAppKeysMap().keys()),
+          highestKeyVersion: this.keyring.getHighestSeenKeyVersion(),
+          source: 'queued_after_inflight',
+        }).catch(() => null);
+      }
     });
-    return this.syncInFlight;
+    this.syncInFlight = runPromise;
+    return runPromise;
   }
 
   private async _runCatalogDeltaSync(
@@ -1745,7 +1951,76 @@ export class TelePortCatalogSyncEngine {
     let epochResetOccurred = epochRestartDepth > 0;
     let envelopeRefreshAttempted = false;
     let pageIndex = 0;
+    let lastHeadRev = 0;
     const MAX_PAGES = 500;
+
+    // Sync-Cursor-Schutz (V1.4): Wenn lokal noch kein entschlüsselbarer Live-App-Key vorliegt,
+    // einmalig Key-Envelopes vom Server anfordern; bleibt der Key weiter abwesend, darf cursor_rev
+    // NIEMALS vorrücken und kein Head-ETag gespeichert werden!
+    if (!this.hasDecryptableLiveAppKey()) {
+      envelopeRefreshAttempted = true;
+      await this.keyring.refreshMyEnvelopes().catch(() => false);
+      if (!this.hasDecryptableLiveAppKey()) {
+        await this.setMetaValue('catalog_sync_incomplete', true);
+        this.emitSyncProgress({
+          active: false,
+          phase: 'waiting_key',
+          loadedCount: this.catalogMap.size,
+          upsertedInRun: 0,
+          currentRev: cursorRev,
+          headRev: 0,
+          percent: 0,
+          isInitialSync: this.catalogMap.size === 0,
+        });
+        const waitingRes: CatalogSyncResult = {
+          ok: true,
+          offline: false,
+          notModified: false,
+          epochReset: epochResetOccurred,
+          dbEpochId,
+          upserted: 0,
+          deleted: 0,
+          totalLocal: this.catalogMap.size,
+          cursorRev,
+          cursorId,
+          blockedByMissingKey: true,
+          incomplete: true,
+        };
+        this.dispatchCatalogSyncedEvent(waitingRes);
+        return waitingRes;
+      }
+    }
+
+    // Self-Heal: Falls cursor_rev aus einer früheren Session ohne Key vorgerückt war, lokal aber
+    // 0 Titel entschlüsselt sind und jetzt ein gültiger Live-App-Key vorliegt -> automatisch ab 0 starten!
+    if (!opts.forceFull && cursorRev > 0 && this.catalogMap.size === 0 && this.hasDecryptableLiveAppKey()) {
+      cursorRev = 0;
+      cursorId = '';
+      savedEtag = '';
+      await Promise.all([
+        this.setMetaValue('catalog_cursor_rev', 0),
+        this.setMetaValue('catalog_cursor_id', ''),
+        this.setMetaValue('catalog_etag', ''),
+        this.setMetaValue('catalog_sync_incomplete', true),
+      ]);
+    }
+
+    const isInitialSync = Boolean(opts.forceFull || cursorRev === 0 || this.catalogMap.size === 0);
+    if (isInitialSync) {
+      this.emitSyncProgress({
+        active: true,
+        phase: 'starting',
+        loadedCount: this.catalogMap.size,
+        upsertedInRun: 0,
+        currentRev: cursorRev,
+        headRev: 0,
+        percent: 2,
+        isInitialSync: true,
+      });
+    }
+
+    let finalBlockedByMissingKey = false;
+    let finalMissingKeyVersion = 0;
 
     try {
       while (pageIndex < MAX_PAGES) {
@@ -1784,6 +2059,37 @@ export class TelePortCatalogSyncEngine {
               return this._runCatalogDeltaSync({ ...opts, forceFull: false }, epochRestartDepth + 1);
             }
           }
+          const wasIncomplete = Boolean(await this.getMetaValue<boolean>('catalog_sync_incomplete', false));
+          if (
+            this.hasDecryptableLiveAppKey() &&
+            epochRestartDepth < 1 &&
+            ((cursorRev > 0 && this.catalogMap.size === 0) || wasIncomplete)
+          ) {
+            const mustResetToZero = this.catalogMap.size === 0;
+            await Promise.all([
+              ...(mustResetToZero
+                ? [
+                    this.setMetaValue('catalog_cursor_rev', 0),
+                    this.setMetaValue('catalog_cursor_id', ''),
+                  ]
+                : []),
+              this.setMetaValue('catalog_etag', ''),
+            ]);
+            return this._runCatalogDeltaSync(
+              { ...opts, forceFull: mustResetToZero },
+              epochRestartDepth + 1
+            );
+          }
+          this.emitSyncProgress({
+            active: false,
+            phase: 'done',
+            loadedCount: this.catalogMap.size,
+            upsertedInRun: totalUpserted,
+            currentRev: cursorRev,
+            headRev: cursorRev,
+            percent: 100,
+            isInitialSync,
+          });
           return {
             ok: true,
             offline: false,
@@ -1800,6 +2106,16 @@ export class TelePortCatalogSyncEngine {
 
         if (!res.ok) {
           const errJson = (await res.json().catch(() => null)) as { error?: string } | null;
+          this.emitSyncProgress({
+            active: false,
+            phase: 'error',
+            loadedCount: this.catalogMap.size,
+            upsertedInRun: totalUpserted,
+            currentRev: cursorRev,
+            headRev: lastHeadRev,
+            percent: 0,
+            isInitialSync,
+          });
           return {
             ok: false,
             offline: false,
@@ -1844,6 +2160,10 @@ export class TelePortCatalogSyncEngine {
           break;
         }
 
+        if (typeof payload.catalog_head_rev === 'number' && Number.isFinite(payload.catalog_head_rev) && payload.catalog_head_rev > 0) {
+          lastHeadRev = Math.max(lastHeadRev, payload.catalog_head_rev);
+        }
+
         const serverEpoch = String(payload.db_epoch_id || headerEpoch || '').trim();
         if (serverEpoch) {
           const didReset = await this.handleEpochChangeIfNeeded(serverEpoch);
@@ -1868,6 +2188,28 @@ export class TelePortCatalogSyncEngine {
         const upserts: DecryptedCatalogEntry[] = [];
         const deletes: string[] = [];
         let blockedByMissingKey = false;
+        let missingKeyVersion = 0;
+        let decryptFailureCount = 0;
+        let nonDeletedEncryptedRows = 0;
+        let pageCursorRev = cursorRev;
+        let pageCursorId = cursorId;
+
+        const resolveRowKeyBytes = async (kv: number): Promise<Uint8Array | null> => {
+          try {
+            return this.keyring.getLiveAppKey(kv).keyBytes;
+          } catch (_missingKeyErr) {
+            if (!envelopeRefreshAttempted) {
+              envelopeRefreshAttempted = true;
+              await this.keyring.refreshMyEnvelopes().catch(() => false);
+              try {
+                return this.keyring.getLiveAppKey(kv).keyBytes;
+              } catch (_stillMissing) {
+                return null;
+              }
+            }
+            return null;
+          }
+        };
 
         for (const row of rows) {
           if (!row || !row.media_id) continue;
@@ -1879,38 +2221,30 @@ export class TelePortCatalogSyncEngine {
             row.is_deleted === true ||
             Number(row.deleted_at || 0) > 0;
 
+          // Sync-Cursor-Schutz: Für JEDE Zeile (auch Tombstones) zuerst prüfen, ob ein entschlüsselbarer
+          // Live-App-Key für row.key_version vorliegt — sonst Cursor NIEMALS vorrücken!
+          const keyBytes = await resolveRowKeyBytes(kv);
+          if (!keyBytes) {
+            blockedByMissingKey = true;
+            missingKeyVersion = kv;
+            break;
+          }
+
+          let rowProcessedSafely = false;
           if (isDeleted) {
             // Tombstone handling (is_deleted / deleted_at): immediately purge from IndexedDB & RAM
             deletes.push(mediaId);
             this.catalogMap.delete(mediaId);
             totalDeleted++;
+            rowProcessedSafely = true;
           } else if (typeof row.encrypted_meta_b64u === 'string' && row.encrypted_meta_b64u) {
-            let keyBytes: Uint8Array | null = null;
-            try {
-              keyBytes = this.keyring.getLiveAppKey(kv).keyBytes;
-            } catch (_missingKeyErr) {
-              if (!envelopeRefreshAttempted) {
-                envelopeRefreshAttempted = true;
-                await this.keyring.refreshMyEnvelopes().catch(() => false);
-                try {
-                  keyBytes = this.keyring.getLiveAppKey(kv).keyBytes;
-                } catch (_stillMissing) {
-                  keyBytes = null;
-                }
-              }
-            }
-
-            if (!keyBytes) {
-              // Key-Rotation-Schutz: Cursor NIEMALS über eine Zeile mit unbekannter key_version vorschieben!
-              blockedByMissingKey = true;
-              break;
-            }
-
+            nonDeletedEncryptedRows++;
+            const rowKeyCopy = keyBytes.slice();
             try {
               const aadV1 = buildCatalogAad(mediaId, kv);
               const aadV2 = buildCatalogAadV2(mediaId, kv, revId);
               const meta = await decryptGcmJsonAuto<CatalogMetaPayload>({
-                masterKey: keyBytes,
+                masterKey: rowKeyCopy,
                 envelopeB64u: row.encrypted_meta_b64u,
                 aadV2,
                 aadV1,
@@ -1934,17 +2268,43 @@ export class TelePortCatalogSyncEngine {
               upserts.push(entry);
               this.catalogMap.set(mediaId, entry);
               totalUpserted++;
+              rowProcessedSafely = true;
             } catch (_decryptErr) {
-              // Skip corrupted/unauthenticated row without crashing sync
+              decryptFailureCount++;
+            } finally {
+              rowKeyCopy.fill(0);
             }
           }
 
           if (
-            revId > cursorRev ||
-            (revId === cursorRev && mediaId > cursorId)
+            rowProcessedSafely &&
+            (revId > pageCursorRev || (revId === pageCursorRev && mediaId > pageCursorId))
           ) {
-            cursorRev = revId;
-            cursorId = mediaId;
+            pageCursorRev = revId;
+            pageCursorId = mediaId;
+          }
+        }
+
+        // Wenn sämtliche verschlüsselten Zeilen einer Seite nicht entschlüsselt werden konnten (z. B. falscher Key),
+        // Cursor NIEMALS über diese Seite vorschieben!
+        if (
+          !blockedByMissingKey &&
+          nonDeletedEncryptedRows > 0 &&
+          upserts.length === 0 &&
+          deletes.length === 0 &&
+          decryptFailureCount === nonDeletedEncryptedRows
+        ) {
+          blockedByMissingKey = true;
+          missingKeyVersion = Number(rows[0]?.key_version || payload.current_key_version || 1);
+        }
+
+        // Server meldet neuere current_key_version als lokal vorhanden: selbst bei 0 Zeilen Cursor nicht blind auf Head springen!
+        const serverCurrentKv = Number(payload.current_key_version || 0);
+        if (!blockedByMissingKey && serverCurrentKv >= 1 && !this.hasDecryptableLiveAppKey(serverCurrentKv)) {
+          const refreshedForCurrentKv = await resolveRowKeyBytes(serverCurrentKv);
+          if (!refreshedForCurrentKv) {
+            blockedByMissingKey = true;
+            missingKeyVersion = serverCurrentKv;
           }
         }
 
@@ -1952,13 +2312,29 @@ export class TelePortCatalogSyncEngine {
           await this.storage.applyCatalogBatch(upserts, deletes);
         }
 
+        cursorRev = pageCursorRev;
+        cursorId = pageCursorId;
+
         if (blockedByMissingKey) {
-          // Nur bis zur letzten erfolgreich entschlüsselten Zeile speichern; Head-ETag verwerfen!
+          finalBlockedByMissingKey = true;
+          finalMissingKeyVersion = missingKeyVersion;
+          // Nur bis zur letzten erfolgreich entschlüsselten Zeile speichern; Head-ETag verwerfen & als unvollständig markieren!
           await Promise.all([
             this.setMetaValue('catalog_cursor_rev', cursorRev),
             this.setMetaValue('catalog_cursor_id', cursorId),
             this.setMetaValue('catalog_etag', ''),
+            this.setMetaValue('catalog_sync_incomplete', true),
           ]);
+          this.emitSyncProgress({
+            active: false,
+            phase: 'waiting_key',
+            loadedCount: this.catalogMap.size,
+            upsertedInRun: totalUpserted,
+            currentRev: cursorRev,
+            headRev: lastHeadRev,
+            percent: lastHeadRev > 0 ? Math.min(99, Math.round((cursorRev / lastHeadRev) * 100)) : 0,
+            isInitialSync,
+          });
           break;
         }
 
@@ -1973,10 +2349,14 @@ export class TelePortCatalogSyncEngine {
           payload.next_cursor?.cursor_media_id ??
           payload.next_cursor?.cursor_id;
 
-        if (typeof nextRevFromServer === 'number' && Number.isSafeInteger(nextRevFromServer)) {
+        if (
+          decryptFailureCount === 0 &&
+          typeof nextRevFromServer === 'number' &&
+          Number.isSafeInteger(nextRevFromServer)
+        ) {
           cursorRev = nextRevFromServer;
         }
-        if (typeof nextIdFromServer === 'string') {
+        if (decryptFailureCount === 0 && typeof nextIdFromServer === 'string') {
           cursorId = nextIdFromServer;
         }
 
@@ -1985,7 +2365,12 @@ export class TelePortCatalogSyncEngine {
             ? payload.has_more
             : rows.length >= limit;
 
-        if (!hasMore && typeof payload.catalog_head_rev === 'number' && Number.isFinite(payload.catalog_head_rev)) {
+        if (
+          !hasMore &&
+          decryptFailureCount === 0 &&
+          typeof payload.catalog_head_rev === 'number' &&
+          Number.isFinite(payload.catalog_head_rev)
+        ) {
           if (payload.catalog_head_rev > cursorRev) {
             cursorRev = payload.catalog_head_rev;
             cursorId = '';
@@ -1998,30 +2383,66 @@ export class TelePortCatalogSyncEngine {
         ]);
 
         const nextEtag = String(headerEtag || payload.etag || '').trim();
-        if (nextEtag) {
+        if (nextEtag && decryptFailureCount === 0) {
           savedEtag = nextEtag;
         }
 
         pageIndex++;
-        if (!hasMore || rows.length === 0) {
+        const doneNow = !hasMore || rows.length === 0;
+        const computedPercent = doneNow
+          ? 100
+          : lastHeadRev > 0
+            ? Math.min(99, Math.max(5, Math.round((cursorRev / lastHeadRev) * 100)))
+            : Math.min(95, Math.max(10, pageIndex * 15));
+
+        if (!doneNow) {
+          this.emitSyncProgress({
+            active: true,
+            phase: 'decrypting',
+            loadedCount: this.catalogMap.size,
+            upsertedInRun: totalUpserted,
+            currentRev: cursorRev,
+            headRev: lastHeadRev,
+            percent: computedPercent,
+            isInitialSync,
+          });
+        } else {
           const headRev =
             typeof payload.catalog_head_rev === 'number' && Number.isFinite(payload.catalog_head_rev)
               ? Math.max(cursorRev, payload.catalog_head_rev)
               : cursorRev;
+          lastHeadRev = Math.max(lastHeadRev, headRev);
           const canonicalHeadEtag = String(
             payload.head_etag ||
               (dbEpochId ? `W/"tp1-${dbEpochId}-${headRev}-head"` : '') ||
               savedEtag
           ).trim();
-          if (canonicalHeadEtag) {
+          const finalizeTasks: Promise<void>[] = [
+            this.setMetaValue('catalog_sync_incomplete', decryptFailureCount > 0),
+          ];
+          if (canonicalHeadEtag && decryptFailureCount === 0) {
             savedEtag = canonicalHeadEtag;
-            await this.setMetaValue('catalog_etag', canonicalHeadEtag);
+            finalizeTasks.push(this.setMetaValue('catalog_etag', canonicalHeadEtag));
           }
+          await Promise.all(finalizeTasks);
           break;
         }
       }
 
-      return {
+      if (!finalBlockedByMissingKey) {
+        this.emitSyncProgress({
+          active: false,
+          phase: 'done',
+          loadedCount: this.catalogMap.size,
+          upsertedInRun: totalUpserted,
+          currentRev: cursorRev,
+          headRev: Math.max(lastHeadRev, cursorRev),
+          percent: 100,
+          isInitialSync,
+        });
+      }
+
+      const finalResult: CatalogSyncResult = {
         ok: true,
         offline: false,
         notModified: false,
@@ -2032,9 +2453,27 @@ export class TelePortCatalogSyncEngine {
         totalLocal: this.catalogMap.size,
         cursorRev,
         cursorId,
+        blockedByMissingKey: finalBlockedByMissingKey || undefined,
+        missingKeyVersion: finalMissingKeyVersion || undefined,
+        incomplete: finalBlockedByMissingKey || undefined,
+        headRev: lastHeadRev || cursorRev,
       };
+      if (totalUpserted > 0 || totalDeleted > 0 || opts.forceFull || finalBlockedByMissingKey) {
+        this.dispatchCatalogSyncedEvent(finalResult);
+      }
+      return finalResult;
     } catch (err) {
       this.workerReachable = false;
+      this.emitSyncProgress({
+        active: false,
+        phase: 'offline',
+        loadedCount: this.catalogMap.size,
+        upsertedInRun: totalUpserted,
+        currentRev: cursorRev,
+        headRev: lastHeadRev,
+        percent: 0,
+        isInitialSync,
+      });
       return {
         ok: true,
         offline: true,

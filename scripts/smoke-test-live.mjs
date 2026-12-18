@@ -110,4 +110,29 @@ await runCheck("GET / (Referrer-Policy & CSP)", async () => {
   }
 });
 
+await runCheck("GET /api/v1/pairing/pow (read-only PoW challenge)", async () => {
+  const res = await request("/api/v1/pairing/pow");
+  if (res.status !== 200) throw new Error(`HTTP ${res.status}`);
+  const data = await res.json();
+  if (data?.ok !== true) {
+    throw new Error(`Expected ok:true, got ${JSON.stringify(data?.ok)}`);
+  }
+  if (typeof data?.pow_challenge !== "string" || data.pow_challenge.trim().length === 0) {
+    throw new Error(`Invalid pow_challenge: ${JSON.stringify(data?.pow_challenge)}`);
+  }
+  if (typeof data?.difficulty !== "number" || !Number.isFinite(data.difficulty) || data.difficulty <= 0) {
+    throw new Error(`Invalid difficulty: ${JSON.stringify(data?.difficulty)}`);
+  }
+});
+
+await runCheck("GET /api/v1/user/profiles (pre-auth 401, 0 D1 writes)", async () => {
+  const res = await request("/api/v1/user/profiles");
+  if (res.status !== 401) throw new Error(`Expected HTTP 401, got HTTP ${res.status}`);
+  const data = await res.json();
+  if (data?.ok !== false || data?.error !== "UNAUTHORIZED") {
+    throw new Error(`Unexpected pre-auth payload: ${JSON.stringify(data)}`);
+  }
+});
+
 process.exit(failed ? 1 : 0);
+

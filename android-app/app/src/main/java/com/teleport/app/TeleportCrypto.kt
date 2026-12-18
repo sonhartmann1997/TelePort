@@ -296,11 +296,12 @@ object TeleportCrypto {
         require(length in 1..(255 * 32)) { "Invalid HKDF output length: $length" }
         val actualSalt = if (salt.isEmpty()) ByteArray(32) else salt
         val prk = hmacSha256(actualSalt, ikm)
+        val result = ByteArray(length)
+        var prev = ByteArray(0)
+        var succeeded = false
         try {
             val mac = newHmacSha256()
             mac.init(SecretKeySpec(prk, "HmacSHA256"))
-            val result = ByteArray(length)
-            var prev = ByteArray(0)
             var offset = 0
             var counter = 1
             while (offset < length) {
@@ -312,16 +313,22 @@ object TeleportCrypto {
                     mac.update(info)
                 }
                 mac.update(counter.toByte())
-                prev = mac.doFinal()
+                val block = mac.doFinal()
+                Arrays.fill(prev, 0.toByte())
+                prev = block
                 val copyLen = minOf(prev.size, length - offset)
                 System.arraycopy(prev, 0, result, offset, copyLen)
                 offset += copyLen
                 counter++
             }
-            Arrays.fill(prev, 0.toByte())
+            succeeded = true
             return result
         } finally {
             Arrays.fill(prk, 0.toByte())
+            Arrays.fill(prev, 0.toByte())
+            if (!succeeded) {
+                Arrays.fill(result, 0.toByte())
+            }
         }
     }
 
@@ -343,13 +350,20 @@ object TeleportCrypto {
     // 3. AES-256-GCM Envelope with Raw-Deflate & 256-Byte Zero Padding (§4.2)
     // =========================================================================
 
+    private class ZeroingByteArrayOutputStream(initialCapacity: Int) : ByteArrayOutputStream(initialCapacity) {
+        fun wipe() {
+            Arrays.fill(buf, 0.toByte())
+            count = 0
+        }
+    }
+
     fun deflateRaw(input: ByteArray): ByteArray {
         val deflater = Deflater(Deflater.DEFAULT_COMPRESSION, true) // nowrap = true (RFC 1951 raw)
         val buffer = ByteArray(4096)
+        val out = ZeroingByteArrayOutputStream(maxOf(64, input.size))
         try {
             deflater.setInput(input)
             deflater.finish()
-            val out = ByteArrayOutputStream(maxOf(64, input.size))
             while (!deflater.finished()) {
                 val count = deflater.deflate(buffer)
                 if (count > 0) {
@@ -360,6 +374,7 @@ object TeleportCrypto {
             }
             return out.toByteArray()
         } finally {
+            out.wipe()
             Arrays.fill(buffer, 0.toByte())
             deflater.end()
         }
@@ -382,9 +397,9 @@ object TeleportCrypto {
         }
         val inflater = Inflater(true) // nowrap = true (RFC 1951 raw)
         val buffer = ByteArray(4096)
+        val out = ZeroingByteArrayOutputStream(maxOf(128, minOf(length * 2, 65536)))
         try {
             inflater.setInput(deflated, offset, length)
-            val out = ByteArrayOutputStream(maxOf(128, minOf(length * 2, 65536)))
             var totalBytes = 0
             var dummyFed = false
             while (!inflater.finished()) {
@@ -424,6 +439,7 @@ object TeleportCrypto {
             }
             return out.toByteArray()
         } finally {
+            out.wipe()
             Arrays.fill(buffer, 0.toByte())
             inflater.end()
         }

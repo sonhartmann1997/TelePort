@@ -14,6 +14,7 @@ import {
   utf8ToBytes,
   verifyDeviceEncKeyBind,
   verifyEd25519Strict,
+  withExactSecretBuffer,
 } from './teleport-crypto';
 import {
   assertRawKeyBytes32,
@@ -448,6 +449,8 @@ export class TelePortAdminClient {
    * as a non-extractable CryptoKey and terminated after 10 min idle.
    */
   private unlockedAdminPrivKeyRam: Uint8Array | null = null;
+  private ramIdleTimer: ReturnType<typeof setTimeout> | null = null;
+  private ramLastUsedAtMs = 0;
   private unlockedAdminPubKeyB64u = '';
   private workerApiOrigin = '';
   private readonly signerWorker: AdminSignerWorkerHost;
@@ -500,7 +503,40 @@ export class TelePortAdminClient {
     throw new Error('TelePortKeyring ist nicht initialisiert.');
   }
 
+  private clearRamIdleTimer(): void {
+    if (this.ramIdleTimer !== null) {
+      clearTimeout(this.ramIdleTimer);
+      this.ramIdleTimer = null;
+    }
+    this.ramLastUsedAtMs = 0;
+  }
+
+  private touchRamIdleTimer(): void {
+    if (this.ramIdleTimer !== null) {
+      clearTimeout(this.ramIdleTimer);
+      this.ramIdleTimer = null;
+    }
+    this.ramLastUsedAtMs = Date.now();
+    this.ramIdleTimer = setTimeout(() => {
+      this.lockAdminKeyRam();
+    }, ADMIN_WORKER_IDLE_TIMEOUT_MS);
+    if (this.ramIdleTimer && typeof (this.ramIdleTimer as { unref?: () => void }).unref === 'function') {
+      (this.ramIdleTimer as { unref: () => void }).unref();
+    }
+  }
+
+  private evictExpiredRamKeyIfIdle(): void {
+    if (
+      this.unlockedAdminPrivKeyRam &&
+      this.ramLastUsedAtMs > 0 &&
+      Date.now() - this.ramLastUsedAtMs >= ADMIN_WORKER_IDLE_TIMEOUT_MS
+    ) {
+      this.lockAdminKeyRam();
+    }
+  }
+
   public isAdminKeyUnlockedInRam(): boolean {
+    this.evictExpiredRamKeyIfIdle();
     return (
       this.signerWorker.isUnlocked() ||
       Boolean(this.unlockedAdminPrivKeyRam && this.unlockedAdminPrivKeyRam.byteLength === 32)
@@ -508,10 +544,12 @@ export class TelePortAdminClient {
   }
 
   public getUnlockedAdminPublicKeyB64u(): string {
+    this.evictExpiredRamKeyIfIdle();
     return this.unlockedAdminPubKeyB64u;
   }
 
   public lockAdminKeyRam(): void {
+    this.clearRamIdleTimer();
     this.signerWorker.terminate();
     if (this.unlockedAdminPrivKeyRam) {
       this.unlockedAdminPrivKeyRam.fill(0);
@@ -653,6 +691,7 @@ export class TelePortAdminClient {
           this.unlockedAdminPrivKeyRam.fill(0);
           this.unlockedAdminPrivKeyRam = null;
         }
+        this.clearRamIdleTimer();
         this.unlockedAdminPubKeyB64u = pubB64u;
         return;
       } catch (err) {
@@ -665,6 +704,7 @@ export class TelePortAdminClient {
     }
     this.unlockedAdminPrivKeyRam = privBytes;
     this.unlockedAdminPubKeyB64u = pubB64u;
+    this.touchRamIdleTimer();
   }
 
   public async hasEncryptedAdminKeyInIdb(): Promise<boolean> {
@@ -827,17 +867,21 @@ export class TelePortAdminClient {
         nonce,
       });
       signatureB64u = workerSigned.signatureB64u;
-    } else if (this.unlockedAdminPrivKeyRam && this.unlockedAdminPrivKeyRam.byteLength === 32) {
-      const signed = await signCanonicalAdminRequest(this.unlockedAdminPrivKeyRam, {
-        method,
-        pathnameWithSearch,
-        rawBody,
-        timestamp,
-        nonce,
-      });
-      signatureB64u = signed.signatureB64u;
     } else {
-      throw new Error('Admin-Ed25519-Schlüssel ist gesperrt. Bitte zuerst Passphrase eingeben.');
+      this.evictExpiredRamKeyIfIdle();
+      if (this.unlockedAdminPrivKeyRam && this.unlockedAdminPrivKeyRam.byteLength === 32) {
+        this.touchRamIdleTimer();
+        const signed = await signCanonicalAdminRequest(this.unlockedAdminPrivKeyRam, {
+          method,
+          pathnameWithSearch,
+          rawBody,
+          timestamp,
+          nonce,
+        });
+        signatureB64u = signed.signatureB64u;
+      } else {
+        throw new Error('Admin-Ed25519-Schlüssel ist gesperrt. Bitte zuerst Passphrase eingeben.');
+      }
     }
 
     const headers: Record<string, string> = {
@@ -1416,23 +1460,21 @@ export async function buildHydraFailoverAnchorTp1(params: {
 
   let plainBytes: Uint8Array | null = null;
   try {
-    const aesKey = await crypto.subtle.importKey(
-      'raw',
-      toExactArrayBuffer(aesKeyBytes),
-      { name: 'AES-GCM' },
-      false,
-      ['encrypt']
+    const aesKey = await withExactSecretBuffer(aesKeyBytes, (keyBuf) =>
+      crypto.subtle.importKey('raw', keyBuf, { name: 'AES-GCM' }, false, ['encrypt'])
     );
     plainBytes = utf8ToBytes(JSON.stringify({ seq, o: origins, ts }));
     const ctBuf = new Uint8Array(
-      await crypto.subtle.encrypt(
-        {
-          name: 'AES-GCM',
-          iv: toExactArrayBuffer(iv),
-          additionalData: toExactArrayBuffer(utf8ToBytes(infoStr)),
-        },
-        aesKey,
-        toExactArrayBuffer(plainBytes)
+      await withExactSecretBuffer(plainBytes, (plainBuf) =>
+        crypto.subtle.encrypt(
+          {
+            name: 'AES-GCM',
+            iv: toExactArrayBuffer(iv),
+            additionalData: toExactArrayBuffer(utf8ToBytes(infoStr)),
+          },
+          aesKey,
+          plainBuf
+        )
       )
     );
 
@@ -1502,12 +1544,8 @@ export async function verifyAndDecryptHydraFailoverAnchorTp1(params: {
 
   let plainBuf: Uint8Array | null = null;
   try {
-    const aesKey = await crypto.subtle.importKey(
-      'raw',
-      toExactArrayBuffer(aesKeyBytes),
-      { name: 'AES-GCM' },
-      false,
-      ['decrypt']
+    const aesKey = await withExactSecretBuffer(aesKeyBytes, (keyBuf) =>
+      crypto.subtle.importKey('raw', keyBuf, { name: 'AES-GCM' }, false, ['decrypt'])
     );
     plainBuf = new Uint8Array(
       await crypto.subtle.decrypt(

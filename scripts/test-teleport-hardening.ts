@@ -6289,6 +6289,816 @@ async function testItem10PreTryKeyWindowHardening(): Promise<void> {
   );
 }
 
+function testItem11ServerSwitchTofuAndCheckpointPreNtpHardening(): void {
+  const rootDir = path.resolve(process.cwd());
+  const ktDir = path.join(rootDir, 'android-app', 'app', 'src', 'main', 'java', 'com', 'teleport', 'app');
+  const mainKt = fs.readFileSync(path.join(ktDir, 'MainActivity.kt'), 'utf8');
+  const uploaderKt = fs.readFileSync(path.join(ktDir, 'TdLibSinglePassUploader.kt'), 'utf8');
+  const serverCfgKt = fs.readFileSync(path.join(ktDir, 'ServerConfigStore.kt'), 'utf8');
+
+  // 1. Server switch TOFU pin reset must fail closed on ClockNotSyncedException or Keystore error
+  const switchIdx = mainKt.indexOf('keystoreVault.resetTofuPinForServerSwitch()');
+  assert.ok(switchIdx > 0, 'MainActivity must call keystoreVault.resetTofuPinForServerSwitch() on server switch');
+  const switchSnippet = mainKt.slice(switchIdx - 600, switchIdx + 2000);
+  assert.ok(
+    switchSnippet.includes('var tofuResetClockNotSynced = false') &&
+      switchSnippet.includes('var tofuResetFailureMsg: String? = null') &&
+      switchSnippet.includes('if (ok && tofuResetFailureMsg == null)') &&
+      switchSnippet.includes('else if (ok && tofuResetFailureMsg != null)') &&
+      switchSnippet.includes('if (tofuResetClockNotSynced)') &&
+      switchSnippet.includes('scheduleClockSyncBootstrapRetry()'),
+    'MainActivity server switch must NOT save new server URL when resetTofuPinForServerSwitch fails (fail closed)'
+  );
+  assert.ok(
+    !switchSnippet.includes('} catch (_e: Exception) {}'),
+    'MainActivity server switch must never silently swallow Keystore exceptions during TOFU reset'
+  );
+
+  // 2. Tri-state CheckpointResumeResult across resumeUploadCheckpointById, native dialog, and JS bridge
+  assert.ok(
+    mainKt.includes('private enum class CheckpointResumeResult') &&
+      mainKt.includes('RESUMED,') &&
+      mainKt.includes('NOT_FOUND_OR_INVALID,') &&
+      mainKt.includes('CLOCK_NOT_SYNCED'),
+    'MainActivity must define tri-state CheckpointResumeResult enum'
+  );
+  const resumeFnStart = mainKt.indexOf('private fun resumeUploadCheckpointById(jobId: String): CheckpointResumeResult');
+  const resumeFnEnd = mainKt.indexOf('private fun openSafeExternalIntent(', resumeFnStart);
+  assert.ok(resumeFnStart > 0 && resumeFnEnd > resumeFnStart, 'resumeUploadCheckpointById must return CheckpointResumeResult');
+  const resumeFnBody = mainKt.slice(resumeFnStart, resumeFnEnd);
+  assert.ok(
+    resumeFnBody.includes('if (!keystoreVault.isClockSyncedForKeystore())') &&
+      resumeFnBody.includes('scheduleClockSyncBootstrapRetry()') &&
+      resumeFnBody.includes('return CheckpointResumeResult.CLOCK_NOT_SYNCED') &&
+      resumeFnBody.includes('catch (_clockErr: ClockNotSyncedException)') &&
+      resumeFnBody.indexOf('TdLibUploadWorker.enqueueUploadJob(') < resumeFnBody.indexOf('catch (_clockErr: ClockNotSyncedException)'),
+    'resumeUploadCheckpointById must guard both loadEncryptedCheckpoint and enqueueUploadJob against ClockNotSyncedException'
+  );
+
+  // Native Upload-Dialog checkpoint listing + resume click must distinguish Pre-NTP
+  const reloadCpStart = mainKt.indexOf('fun reloadCheckpointsInPlace()');
+  const reloadCpEnd = mainKt.indexOf('val deleteBtn = createCinemaButton("Checkpoint verwerfen"', reloadCpStart);
+  assert.ok(reloadCpStart > 0 && reloadCpEnd > reloadCpStart, 'reloadCheckpointsInPlace must exist');
+  const reloadCpBody = mainKt.slice(reloadCpStart, reloadCpEnd);
+  assert.ok(
+    reloadCpBody.includes('var checkpointsClockNotSynced = false') &&
+      reloadCpBody.includes('catch (_clockErr: ClockNotSyncedException)') &&
+      reloadCpBody.includes('if (checkpointsClockNotSynced)') &&
+      reloadCpBody.includes('CheckpointResumeResult.CLOCK_NOT_SYNCED'),
+    'Native upload dialog must distinguish Pre-NTP from empty/corrupt checkpoints'
+  );
+
+  // JS Bridge resumeUploadCheckpoint must map CLOCK_NOT_SYNCED -> clockNotSyncedBridgeJson()
+  const bridgeResumeStart = mainKt.indexOf('fun resumeUploadCheckpoint(jobId: String?): String');
+  const bridgeResumeEnd = mainKt.indexOf('fun searchLocalCatalog(', bridgeResumeStart);
+  assert.ok(bridgeResumeStart > 0 && bridgeResumeEnd > bridgeResumeStart, 'JS bridge resumeUploadCheckpoint must exist');
+  const bridgeResumeBody = mainKt.slice(bridgeResumeStart, bridgeResumeEnd);
+  assert.ok(
+    bridgeResumeBody.includes('CheckpointResumeResult.CLOCK_NOT_SYNCED ->') &&
+      bridgeResumeBody.includes('clockNotSyncedBridgeJson()'),
+    'JS bridge resumeUploadCheckpoint must return clockNotSyncedBridgeJson() on CLOCK_NOT_SYNCED'
+  );
+
+  // 3. TdLibSinglePassUploader: loadEncryptedCheckpoint Pre-NTP secondary guard & listActiveCheckpoints clock check
+  const loadCpStart = uploaderKt.indexOf('fun loadEncryptedCheckpoint(jobId: String): UploadResumeCheckpoint?');
+  const loadCpEnd = uploaderKt.indexOf('fun deleteCheckpoint(jobId: String)', loadCpStart);
+  assert.ok(loadCpStart > 0 && loadCpEnd > loadCpStart, 'loadEncryptedCheckpoint must exist');
+  const loadCpBody = uploaderKt.slice(loadCpStart, loadCpEnd);
+  assert.ok(
+    loadCpBody.includes('if (!keystoreVault.isClockSyncedForKeystore())') &&
+      loadCpBody.includes('throw TeleportKeystoreVault.Companion.ClockNotSyncedException(') &&
+      loadCpBody.includes('Log.w(TAG, "Failed to decrypt upload checkpoint for jobId=$jobId (${e.javaClass.simpleName})")'),
+    'loadEncryptedCheckpoint must convert Pre-NTP exceptions to ClockNotSyncedException and log genuine failures without secrets'
+  );
+
+  const listCpStart = uploaderKt.indexOf('fun listActiveCheckpoints(): List<UploadResumeCheckpoint>');
+  const listCpEnd = uploaderKt.indexOf('suspend fun executeUploadOrMirrorJob(', listCpStart);
+  assert.ok(listCpStart > 0 && listCpEnd > listCpStart, 'listActiveCheckpoints must exist');
+  const listCpBody = uploaderKt.slice(listCpStart, listCpEnd);
+  assert.ok(
+    listCpBody.includes('if (cpFiles.isEmpty()) return emptyList()') &&
+      listCpBody.includes('keystoreVault.ensureClockValidForExternalKeystore()'),
+    'listActiveCheckpoints must short-circuit when no files exist and validate clock once before iterating'
+  );
+
+  // 4. ServerConfigStore: 3xx same-origin reachability check records Date header
+  const redirIdx = serverCfgKt.indexOf('if (code in 300..399)');
+  const redirEnd = serverCfgKt.indexOf('if (code in 200..299)', redirIdx);
+  assert.ok(redirIdx > 0 && redirEnd > redirIdx, 'testServerReachability must handle 3xx responses');
+  const redirSnippet = serverCfgKt.slice(redirIdx, redirEnd);
+  assert.ok(
+    redirSnippet.includes('if (headerDateMs > 0L)') &&
+      redirSnippet.includes('TeleportAuthClient.recordServerTimeMs(headerDateMs, localNowMs)'),
+    'ServerConfigStore.testServerReachability must record Date header on validated same-origin 3xx responses'
+  );
+}
+
+function testItem12GitleaksEntropyCleanliness(): void {
+  const rootDir = path.resolve(process.cwd());
+  const shannonEntropy = (s: string): number => {
+    const counts = new Map<string, number>();
+    for (const ch of s) counts.set(ch, (counts.get(ch) || 0) + 1);
+    let h = 0;
+    for (const n of counts.values()) {
+      const p = n / s.length;
+      h -= p * Math.log2(p);
+    }
+    return h;
+  };
+  const collectFiles = (dir: string, out: string[] = []): string[] => {
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) collectFiles(full, out);
+      else if (/\.(kt|ts|js)$/.test(entry.name)) out.push(full);
+    }
+    return out;
+  };
+
+  const files: string[] = [
+    ...fs
+      .readdirSync(path.join(rootDir, 'worker-modules'))
+      .filter((f) => /^09-.*\.js$/.test(f))
+      .map((f) => path.join(rootDir, 'worker-modules', f)),
+    ...collectFiles(path.join(rootDir, 'src', 'crypto')),
+    ...collectFiles(path.join(rootDir, 'android-app', 'app', 'src', 'main', 'java', 'com', 'teleport', 'app')),
+  ];
+
+  const secretIdentRx =
+    /\b([A-Z0-9_]*(?:KEY|TOKEN|SECRET|AUTH|PASS|PIN)[A-Z0-9_]*)\s*(?::\s*String\s*)?=\s*["']([^"']{8,})["']/g;
+  const violations: string[] = [];
+
+  for (const filePath of files) {
+    const rel = path.relative(rootDir, filePath);
+    const lines = fs.readFileSync(filePath, 'utf8').split('\n');
+    lines.forEach((line, idx) => {
+      secretIdentRx.lastIndex = 0;
+      let m: RegExpExecArray | null;
+      while ((m = secretIdentRx.exec(line)) !== null) {
+        const h = shannonEntropy(m[2]);
+        if (h > 3.45) {
+          violations.push(`${rel}:${idx + 1} ${m[1]} (entropy=${h.toFixed(3)})`);
+        }
+      }
+    });
+  }
+
+  assert.deepStrictEqual(
+    violations,
+    [],
+    `Found Gitleaks borderline/high-entropy secret-like constants (>3.45 bits/char): ${violations.join(', ')}`
+  );
+}
+
+async function testItem13BrowserSyncCursorGuardAndAutoResync(): Promise<void> {
+  const rootDir = path.resolve(process.cwd());
+  const keyringSrc = fs.readFileSync(path.join(rootDir, 'src', 'crypto', 'teleport-keyring.ts'), 'utf8');
+  const syncSrc = fs.readFileSync(path.join(rootDir, 'src', 'catalog', 'teleport-catalog-sync.ts'), 'utf8');
+  const coreCatalogJs = fs.readFileSync(path.join(rootDir, 'worker-modules', '08c-tma-js-core-catalog.js'), 'utf8');
+  const diagJs = fs.readFileSync(path.join(rootDir, 'worker-modules', '08j-tma-js-admin-diagnostics.js'), 'utf8');
+
+  // 1. Static UI & Zero-Leak invariants
+  assert.ok(
+    coreCatalogJs.includes('Katalog wird lokal entschlüsselt: ') &&
+      coreCatalogJs.includes('Katalog vollständig neu synchronisieren') &&
+      coreCatalogJs.includes('forceFullTeleportCatalogResyncClient') &&
+      coreCatalogJs.includes('tp:v1-catalog-sync-progress'),
+    '08c-tma-js-core-catalog.js must render sync progress bar and 1-click full catalog resync button'
+  );
+  assert.ok(
+    !coreCatalogJs.includes('TelePortCatalog.syncCatalog('),
+    '08c-tma-js-core-catalog.js login hooks must use syncCatalogDelta instead of missing syncCatalog'
+  );
+  assert.ok(
+    diagJs.includes('importTpV1ManualLiveAppKeyClient') &&
+      diagJs.includes('if (keyInp) keyInp.value = ""'),
+    '08j-tma-js-admin-diagnostics.js must provide Zero-Leak manual Live-App-Key import and clear inputs'
+  );
+  const progressFnStart = coreCatalogJs.indexOf('function renderTeleportCatalogSyncProgressHtmlClient(');
+  const progressFnEnd = coreCatalogJs.indexOf('function renderTeleportStatusAmpelHtmlClient(', progressFnStart);
+  assert.ok(progressFnStart > 0 && progressFnEnd > progressFnStart, 'sync progress helpers must exist');
+  const progressFnSlice = coreCatalogJs.slice(progressFnStart, progressFnEnd);
+  assert.ok(
+    !/\.(?:innerHTML|outerHTML)\b/.test(progressFnSlice),
+    'sync progress DOM updates must never use innerHTML or outerHTML'
+  );
+  assert.ok(
+    syncSrc.includes('rowKeyCopy.fill(0)') &&
+      keyringSrc.includes('public async importManualLiveAppKey('),
+    'sync engine must zero transient rowKeyCopy buffers and keyring must expose importManualLiveAppKey'
+  );
+
+  // 2. Runtime tests: cursor protection, auto self-resync on key import, poisoned 304 self-heal, zero-leak progress
+  const cryptoMod = await import(pathToFileURL(path.join(rootDir, 'src', 'crypto', 'teleport-crypto.ts')).href);
+  const keyringMod = await import(pathToFileURL(path.join(rootDir, 'src', 'crypto', 'teleport-keyring.ts')).href);
+  const syncMod = await import(pathToFileURL(path.join(rootDir, 'src', 'catalog', 'teleport-catalog-sync.ts')).href);
+
+  const liveKeyV1 = new Uint8Array(32);
+  for (let i = 0; i < 32; i++) liveKeyV1[i] = (i * 7 + 19) & 0xff;
+  const liveKeyV1B64u = cryptoMod.bytesToBase64Url(liveKeyV1);
+
+  const encRow1 = await cryptoMod.encryptGcmJsonV2(
+    liveKeyV1,
+    { title: 'Secret Zero-Knowledge Film One', year: 2025, genres: ['Sci-Fi'] },
+    cryptoMod.buildCatalogAadV2('m_101', 1, 140281),
+    cryptoMod.BUCKET_SIZE_CATALOG
+  );
+  const encRow2 = await cryptoMod.encryptGcmJsonV2(
+    liveKeyV1,
+    { title: 'Secret Zero-Knowledge Film Two', year: 2026, genres: ['Drama'] },
+    cryptoMod.buildCatalogAadV2('m_102', 1, 140282),
+    cryptoMod.BUCKET_SIZE_CATALOG
+  );
+
+  const requestedUrls: string[] = [];
+  const origFetch = globalThis.fetch;
+  try {
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const urlStr = String(input);
+      requestedUrls.push(urlStr);
+      if (urlStr.includes('/api/v1/envelopes/self')) {
+        return new Response(JSON.stringify({ ok: true, envelopes: [] }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      if (urlStr.includes('/api/catalog/sync')) {
+        const parsed = new URL(urlStr, 'https://teleport.example');
+        const reqRev = Number(parsed.searchParams.get('cursor_rev') || '0');
+        const inm = new Headers(init?.headers || {}).get('If-None-Match') || '';
+        if (reqRev >= 140282 || inm === 'W/"tp1-epoch1-140282-head"') {
+          return new Response(null, {
+            status: 304,
+            headers: { 'X-DB-Epoch-Id': 'epoch1', ETag: 'W/"tp1-epoch1-140282-head"' },
+          });
+        }
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            db_epoch_id: 'epoch1',
+            catalog_head_rev: 140282,
+            head_etag: 'W/"tp1-epoch1-140282-head"',
+            current_key_version: 1,
+            has_more: false,
+            rows: [
+              {
+                media_id: 'm_101',
+                tmdb_id: 101,
+                media_type: 'movie',
+                revision_id: 140281,
+                key_version: 1,
+                is_deleted: 0,
+                encrypted_meta_b64u: encRow1,
+                updated_at: Date.now(),
+              },
+              {
+                media_id: 'm_102',
+                tmdb_id: 102,
+                media_type: 'movie',
+                revision_id: 140282,
+                key_version: 1,
+                is_deleted: 0,
+                encrypted_meta_b64u: encRow2,
+                updated_at: Date.now(),
+              },
+            ],
+          }),
+          {
+            status: 200,
+            headers: {
+              'Content-Type': 'application/json',
+              'X-DB-Epoch-Id': 'epoch1',
+              ETag: 'W/"tp1-epoch1-140282-head"',
+            },
+          }
+        );
+      }
+      return new Response(JSON.stringify({ ok: false }), { status: 404 });
+    }) as typeof fetch;
+
+    // Case A: Browser logs in and syncs BEFORE Live-App-Key is imported
+    const kr = new keyringMod.TelePortClientKeyring();
+    await kr.init();
+    const engine = new syncMod.TelePortCatalogSyncEngine(kr);
+    await engine.init();
+
+    const beforeKeyRes = await engine.syncCatalogDelta();
+    assert.strictEqual(beforeKeyRes.cursorRev, 0, 'cursor_rev MUST remain 0 when no Live-App-Key is present');
+    assert.strictEqual(beforeKeyRes.totalLocal, 0, '0 titles decrypted before key import');
+    assert.strictEqual(beforeKeyRes.blockedByMissingKey, true, 'Sync before key import must flag blockedByMissingKey');
+
+    // Case B: Manual Live-App-Key import MUST automatically trigger self-resync from 0
+    await kr.importManualLiveAppKey(liveKeyV1B64u, 1);
+    // Allow microtask/async auto-resync listener to complete
+    await engine.handleLiveAppKeyAvailable({ keyVersions: [1], highestKeyVersion: 1, source: 'test_wait' });
+    // Wait briefly if syncInFlight was kicked off by the keyring listener
+    for (let i = 0; i < 20 && engine.getAllCatalogItems().length < 2; i++) {
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    assert.strictEqual(
+      engine.getAllCatalogItems().length,
+      2,
+      'Importing Live-App-Key must automatically reset cursor to 0 and decrypt all catalog titles'
+    );
+
+    // Ensure no Live-App-Key ever leaked into any query parameter
+    for (const u of requestedUrls) {
+      assert.ok(!u.includes(liveKeyV1B64u), 'Live-App-Key must NEVER appear in request URLs');
+    }
+
+    // Case C: Existing poisoned cursor (cursor_rev=140282 + 0 local titles + valid key) self-heals instead of hanging on 304
+    const kr2 = new keyringMod.TelePortClientKeyring();
+    await kr2.init();
+    kr2.setMonotonicLiveAppKey(1, liveKeyV1.slice());
+    const engine2 = new syncMod.TelePortCatalogSyncEngine(kr2);
+    await engine2.init();
+    // Simulate pre-existing poisoned cursor_rev=140282 + ETag with 0 local items
+    const anyEngine2 = engine2 as unknown as {
+      setMetaValue: (k: string, v: string | number | boolean) => Promise<void>;
+    };
+    await anyEngine2.setMetaValue('catalog_cursor_rev', 140282);
+    await anyEngine2.setMetaValue('catalog_etag', 'W/"tp1-epoch1-140282-head"');
+    const healRes = await engine2.syncCatalogDelta();
+    assert.strictEqual(healRes.ok, true, 'Poisoned cursor self-heal must succeed');
+    assert.strictEqual(healRes.notModified, false, 'Poisoned cursor must NOT stay stuck on 304');
+    assert.strictEqual(engine2.getAllCatalogItems().length, 2, 'Poisoned cursor self-heal must decrypt all 2 titles');
+
+    // Case D: Key-rotation v2 row with only v1 key locally must NOT advance cursor past v2 row
+    const encRowV2 = await cryptoMod.encryptGcmJsonV2(
+      liveKeyV1,
+      { title: 'Future V2 Film', year: 2027 },
+      cryptoMod.buildCatalogAadV2('m_200', 2, 140300),
+      cryptoMod.BUCKET_SIZE_CATALOG
+    );
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const urlStr = String(input);
+      if (urlStr.includes('/api/v1/envelopes/self')) {
+        return new Response(JSON.stringify({ ok: true, envelopes: [] }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      return new Response(
+        JSON.stringify({
+          ok: true,
+          db_epoch_id: 'epoch1',
+          catalog_head_rev: 140300,
+          head_etag: 'W/"tp1-epoch1-140300-head"',
+          current_key_version: 2,
+          has_more: false,
+          rows: [
+            {
+              media_id: 'm_200',
+              tmdb_id: 200,
+              media_type: 'movie',
+              revision_id: 140300,
+              key_version: 2,
+              is_deleted: 0,
+              encrypted_meta_b64u: encRowV2,
+              updated_at: Date.now(),
+            },
+          ],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }) as typeof fetch;
+
+    const rotRes = await engine2.syncCatalogDelta();
+    assert.strictEqual(rotRes.blockedByMissingKey, true, 'Missing key_version=2 must block cursor advancement');
+    assert.strictEqual(rotRes.cursorRev, 140282, 'cursor_rev must stop at 140282 and NEVER jump to 140300 without v2 key');
+
+    // Progress state must never leak plaintext titles
+    const progStateStr = JSON.stringify(engine2.getSyncProgressState());
+    assert.ok(
+      !progStateStr.includes('Secret Zero-Knowledge Film') && !progStateStr.includes(liveKeyV1B64u),
+      'Sync progress state must never contain plaintext titles or Live-App-Key material'
+    );
+  } finally {
+    liveKeyV1.fill(0);
+    globalThis.fetch = origFetch;
+  }
+}
+
+async function testItem14VipStreamsZeroKnowledgeAndFallbackHardening(): Promise<void> {
+  // 1. Assembled worker gzip budget (< 1 MiB) + live runtime test for onlyVip=1 with skipSettings=1
+  const assembled = assembleWorkerFromModules();
+  assert.ok(typeof assembled === 'string' && assembled.length > 10000, 'assembleWorkerFromModules() must return worker source');
+  const offloaded = await extractStaticTmaAssets(assembled);
+  assert.ok(offloaded && typeof offloaded.slimWorkerCode === 'string', 'extractStaticTmaAssets must return slimWorkerCode');
+  const gzippedSize = zlib.gzipSync(Buffer.from(offloaded.slimWorkerCode, 'utf8'), { level: 9 }).byteLength;
+  assert.ok(
+    gzippedSize < 1024 * 1024,
+    `Deployed slim worker.js gzip size must stay strictly < 1 MiB (got ${gzippedSize} bytes)`
+  );
+
+  const tmpPath = path.join(os.tmpdir(), `tp-item14-vip-${process.pid}-${Date.now()}.mjs`);
+  fs.writeFileSync(tmpPath, assembled, 'utf8');
+  let workerDefault: { fetch(req: Request, env: Record<string, unknown>, ctx: { waitUntil(p: Promise<unknown>): void }): Promise<Response> };
+  try {
+    const imported = await import(pathToFileURL(tmpPath).href);
+    workerDefault = imported.default;
+  } finally {
+    try { fs.unlinkSync(tmpPath); } catch {}
+  }
+
+  const origFetch = globalThis.fetch;
+  let tmdbCalls = 0;
+  try {
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const urlStr = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+      if (urlStr.includes('themoviedb.org')) {
+        tmdbCalls++;
+        throw new Error(`Unexpected TMDB call during onlyVip=1 request: ${urlStr}`);
+      }
+      return new Response(JSON.stringify({ ok: true, results: [] }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }) as typeof fetch;
+
+    const fakeEnv: Record<string, unknown> = {
+      TMDB_BEARER_TOKEN: 'dummy-tmdb-bearer-token-for-vip-guard-test',
+      USER_ID_PEPPER: 'item14-pepper-0123456789abcdef0123456789',
+      SESSION_HMAC_SECRET: 'item14-hmac-0123456789abcdef0123456789',
+    };
+    const fakeCtx = { waitUntil(_p: Promise<unknown>) {} };
+
+    // 1a. GET /api/tma/discover with skipSettings=1 AND onlyVip=1 MUST NOT leak unfiltered TMDB results
+    const discReq = new Request(
+      'https://tp.example/api/tma/discover?type=m&genreId=all&mode=trend&sort=default&page=1&bypass=0&onlyVip=1&skipSaved=1&skipSettings=1&skipMeta=1',
+      { method: 'GET' }
+    );
+    const discRes = await workerDefault.fetch(discReq, fakeEnv, fakeCtx);
+    assert.strictEqual(discRes.status, 200, '/api/tma/discover?onlyVip=1&skipSettings=1 must return 200');
+    const discJson = (await discRes.json()) as { ok: boolean; items: unknown[]; totalResults: number };
+    assert.strictEqual(discJson.ok, true);
+    assert.deepStrictEqual(discJson.items, [], 'onlyVip=1 with skipSettings=1 must NEVER leak unfiltered TMDB titles');
+    assert.strictEqual(discJson.totalResults, 0);
+    assert.ok(
+      String(discRes.headers.get('Cache-Control') || '').includes('no-store'),
+      'onlyVip=1 response must not be publicly cached'
+    );
+
+    // 1b. GET /api/tma/search with onlyVip=1 MUST NOT leak unfiltered TMDB results
+    const searchReq = new Request(
+      'https://tp.example/api/tma/search?q=matrix&scope=all&sort=default&page=1&bypass=0&onlyVip=1',
+      { method: 'GET' }
+    );
+    const searchRes = await workerDefault.fetch(searchReq, fakeEnv, fakeCtx);
+    assert.strictEqual(searchRes.status, 200, '/api/tma/search?onlyVip=1 must return 200');
+    const searchJson = (await searchRes.json()) as { ok: boolean; items: unknown[]; totalResults: number };
+    assert.strictEqual(searchJson.ok, true);
+    assert.deepStrictEqual(searchJson.items, [], 'onlyVip=1 search must NEVER leak unfiltered TMDB titles');
+    assert.strictEqual(tmdbCalls, 0, 'TMDB must NEVER be called when onlyVip=1 without server VIP privileges');
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+
+  // 2. Client module verification: Zero-Knowledge priority, onlyVip=1 fallback, empty-catalog UX, and zero unsafe HTML sinks
+  const coreSrc = fs.readFileSync(path.resolve(process.cwd(), 'worker-modules/08c-tma-js-core-catalog.js'), 'utf8');
+  const detailSrc = fs.readFileSync(path.resolve(process.cwd(), 'worker-modules/08e-tma-js-detail-trailer.js'), 'utf8');
+
+  for (const [name, src] of [
+    ['08c-tma-js-core-catalog.js', coreSrc],
+    ['08e-tma-js-detail-trailer.js', detailSrc],
+  ] as const) {
+    assert.ok(
+      !/\.(innerHTML|outerHTML|insertAdjacentHTML)\b/.test(src),
+      `${name} must not contain innerHTML/outerHTML/insertAdjacentHTML`
+    );
+  }
+
+  assert.ok(
+    coreSrc.includes('function getLocalTeleportCatalogCountClient()') &&
+      coreSrc.includes('function hasTelePortV1PlayableSourcesClient(entry)') &&
+      coreSrc.includes('async function triggerVipCatalogLoadOrKeySetupClient(btnEl)'),
+    '08c must define Zero-Knowledge VIP catalog helpers and 1-click CTA handler'
+  );
+
+  // Evaluate hasTelePortV1PlayableSourcesClient in an isolated VM context
+  const fnMatch = coreSrc.match(/function hasTelePortV1PlayableSourcesClient\(entry\) \{[\s\S]*?\n      \}/);
+  assert.ok(fnMatch, 'hasTelePortV1PlayableSourcesClient function must be extractable');
+  const fnSandbox: Record<string, unknown> = {};
+  vm.runInNewContext(`${fnMatch[0]}\nthis.fn = hasTelePortV1PlayableSourcesClient;`, fnSandbox);
+  const checkPlayable = fnSandbox.fn as (entry: Record<string, unknown>) => boolean;
+
+  assert.strictEqual(checkPlayable({ tmdb_id: 603, is_deleted: false, meta: { title: 'The Matrix' } }), true);
+  assert.strictEqual(checkPlayable({ tmdb_id: 603, is_deleted: true, meta: { title: 'Deleted' } }), false);
+  assert.strictEqual(checkPlayable({ tmdb_id: 603, meta: { has_sources: false } }), false);
+  assert.strictEqual(checkPlayable({ tmdb_id: 603, meta: { source_count: 0 } }), false);
+  assert.strictEqual(checkPlayable({ tmdb_id: 1396, meta: { episodes_index: { '1': [] } } }), false);
+  assert.strictEqual(checkPlayable({ tmdb_id: 1396, meta: { episodes_index: { '1': [1, 2] } } }), true);
+
+  // Verify client passes explicit onlyVip=1, prioritizes local Zero-Knowledge filter, and shows friendly empty-catalog card
+  assert.ok(detailSrc.includes('onlyVipDiscoverParam = isOnlyVipDiscover ? "&onlyVip=1" : ""'), 'loadDiscover must pass explicit onlyVip=1');
+  assert.ok(detailSrc.includes('onlyVipSearchParam = isOnlyVipSearch ? "&onlyVip=1" : ""'), 'runSearch must pass explicit onlyVip=1');
+  assert.ok(detailSrc.includes('onlyVipMoreParam = isOnlyVipMore ? "&onlyVip=1" : ""'), 'loadMoreResults must pass explicit onlyVip=1');
+  assert.ok(detailSrc.includes('randomOnlyVipParam = isOnlyVipActiveRandom ? "&onlyVip=1" : ""'), 'triggerRandom must pass explicit onlyVip=1');
+  assert.ok(
+    detailSrc.includes('if (isOnlyVipDiscover && !state.currentCompanyId && localV1CatalogCount > 0)'),
+    'loadDiscover must prioritize strictly local Zero-Knowledge filtering when local catalog is decrypted'
+  );
+  assert.ok(
+    detailSrc.includes('Deine Bibliothek wurde noch nicht synchronisiert') &&
+      detailSrc.includes('Jetzt laden / Schlüssel einrichten') &&
+      detailSrc.includes('triggerVipCatalogLoadOrKeySetupClient(this)'),
+    'renderDiscover must render friendly empty-library card with 1-click load/key-setup CTA when 0 local titles are decrypted'
+  );
+}
+
+async function testItem15UnpairedBrowserOnboardingAndCallSuppression(): Promise<void> {
+  const { TelePortClientKeyring, translateDeviceErrorToGerman } = await import('../src/crypto/teleport-keyring.js');
+  const cryptoMod = await import('../src/crypto/teleport-crypto.js');
+  const { formatTelePortWorkerErrorMessage } = await import('../src/mtproto/tma-vault.js');
+
+  // 1. Runtime test: newly logged-in unpaired browser must NEVER fire /api/v1/auth/apk/verify or overwrite legacy tma_session_token
+  const lsStore = new Map<string, string>();
+  const legacyWebToken = '7b2274656c656772616d4964223a31323334357d.deadbeefcafebabe';
+  lsStore.set('tma_session_token', legacyWebToken);
+
+  const origWindow = (globalThis as any).window;
+  const origLocalStorage = (globalThis as any).localStorage;
+  const origFetch = globalThis.fetch;
+  const dispatchedEvents: Array<{ type: string; detail: any }> = [];
+
+  try {
+    const mockStorage = {
+      getItem: (k: string) => (lsStore.has(k) ? lsStore.get(k)! : null),
+      setItem: (k: string, v: string) => {
+        lsStore.set(k, String(v));
+      },
+      removeItem: (k: string) => {
+        lsStore.delete(k);
+      },
+      clear: () => lsStore.clear(),
+    };
+    (globalThis as any).localStorage = mockStorage;
+    (globalThis as any).window = {
+      isSecureContext: true,
+      location: { origin: 'https://teleport.example.workers.dev', protocol: 'https:', pathname: '/app', search: '', hash: '' },
+      localStorage: mockStorage,
+      dispatchEvent: (ev: any) => {
+        dispatchedEvents.push({ type: String(ev?.type || ''), detail: ev?.detail });
+        return true;
+      },
+    };
+
+    const userHash = 'uh_' + 'e'.repeat(61);
+    const fetchedUrls: string[] = [];
+    let grantedEnvelopes: Array<{ key_version: number; wrapped_app_key_b64u: string }> = [];
+    let serverDeviceRegistered = false;
+
+    globalThis.fetch = (async (input: RequestInfo | URL, _init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      fetchedUrls.push(url);
+      if (url.includes('/api/v1/time')) {
+        return new Response(JSON.stringify({ ok: true, server_time_ms: Date.now() }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      if (url.includes('/api/auth/tma-session')) {
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            session_token: 'tp1s.unpaired_browser_payload.sig',
+            user_hash: userHash,
+            role: 'member',
+            db_epoch_id: 'epoch_item15',
+            current_key_version: 1,
+            active_device_count: 1,
+            device_registered: serverDeviceRegistered,
+            has_key_version_1: true,
+            needs_bootstrap: false,
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      if (url.includes('/api/v1/envelopes/self')) {
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            user_hash: userHash,
+            device_registered: serverDeviceRegistered,
+            current_key_version: 1,
+            wrapped_user_key_b64u: '',
+            envelopes: grantedEnvelopes,
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      if (url.includes('/api/v1/auth/apk/')) {
+        throw new Error(`UNEXPECTED_APK_AUTH_CALL:${url}`);
+      }
+      if (url.includes('/api/tma/vault/config')) {
+        throw new Error(`UNEXPECTED_VAULT_CONFIG_CALL:${url}`);
+      }
+      return new Response(JSON.stringify({ ok: false, error: 'UNEXPECTED_ROUTE' }), { status: 404 });
+    }) as typeof fetch;
+
+    const kr = new TelePortClientKeyring();
+    const authRes = await kr.authenticateWebSession(legacyWebToken);
+    assert.strictEqual(authRes.ok, true, 'authenticateWebSession must succeed for logged-in unpaired browser');
+    assert.strictEqual(
+      lsStore.get('tma_session_token'),
+      legacyWebToken,
+      'V1 tp1s session token must NEVER overwrite legacy 2-part tma_session_token'
+    );
+    assert.strictEqual(kr.isDeviceRegisteredOnServer(), false, 'keyring must track device_registered=false from tma-session');
+    assert.strictEqual(kr.isLoggedInWithoutFilmKey(), true, 'keyring must centrally report isLoggedInWithoutFilmKey=true');
+    assert.strictEqual(kr.canUseDeviceChallengeAuth(), false, 'unpaired browser must NOT be eligible for apk/verify challenge auth');
+    assert.strictEqual(
+      fetchedUrls.some((u) => u.includes('/api/v1/auth/apk/')),
+      false,
+      'unpaired browser login must make 0 calls to /api/v1/auth/apk/*'
+    );
+    assert.strictEqual(
+      fetchedUrls.some((u) => u.includes('/api/tma/vault/config')),
+      false,
+      'unpaired browser login must skip speculative /api/tma/vault/config'
+    );
+
+    const directChalOk = await kr.authenticateStandaloneChallengeResponse();
+    assert.strictEqual(directChalOk, false, 'direct authenticateStandaloneChallengeResponse must short-circuit when deviceRegisteredOnServer===false');
+    assert.strictEqual(
+      fetchedUrls.some((u) => u.includes('/api/v1/auth/apk/')),
+      false,
+      'short-circuited challenge auth must make 0 network requests'
+    );
+
+    // 2. Option C runtime test: Admin clicks "Schluessel verteilen" -> refreshSelfEnvelopes unwraps key & emits tp:v1-live-app-key-available
+    const devKeys = await kr.ensureDeviceKeypair();
+    const devicePsk32 = new Uint8Array(32).fill(0x33);
+    (kr as any).devicePsk = new Uint8Array(devicePsk32);
+    const liveKey1 = new Uint8Array(32).fill(0x42);
+    const wrappedV1 = await cryptoMod.wrapKeyEnvelopeV2({
+      plaintextKeyBytes: liveKey1,
+      recipientEncPubB64u: devKeys.x25519_pub_b64u,
+      activePsk32: devicePsk32,
+      userHash,
+      deviceId: devKeys.device_id,
+      keySlot: '1',
+    });
+    serverDeviceRegistered = true;
+    grantedEnvelopes = [{ key_version: 1, wrapped_app_key_b64u: wrappedV1 }];
+
+    const refreshed = await kr.refreshSelfEnvelopes();
+    assert.strictEqual(refreshed, true, 'Option C refreshSelfEnvelopes must succeed');
+    assert.strictEqual(kr.hasLiveAppKey(1), true, 'Option C must unwrap newly distributed Live-App-Key v1');
+    assert.strictEqual(kr.isLoggedInWithoutFilmKey(), false, 'awaiting-key state must clear immediately once key arrives');
+    assert.strictEqual(kr.canUseDeviceChallengeAuth(), true, 'device must become eligible for challenge auth once registered');
+    assert.ok(
+      dispatchedEvents.some((e) => e.type === 'tp:v1-live-app-key-available' && e.detail?.highestKeyVersion === 1),
+      'Option C key arrival must emit tp:v1-live-app-key-available to auto-sync catalog without manual reload'
+    );
+  } finally {
+    globalThis.fetch = origFetch;
+    (globalThis as any).window = origWindow;
+    (globalThis as any).localStorage = origLocalStorage;
+  }
+
+  // 3. Friendly German error messages (never expose raw DEVICE_OR_USER_REVOKED to unpaired browsers)
+  const krGerman = translateDeviceErrorToGerman('DEVICE_OR_USER_REVOKED');
+  assert.ok(
+    krGerman.includes('Film-Schlüssel') && !krGerman.includes('DEVICE_OR_USER_REVOKED'),
+    'translateDeviceErrorToGerman must produce friendly German without raw DEVICE_OR_USER_REVOKED code'
+  );
+  const vaultGerman = formatTelePortWorkerErrorMessage({ error: 'DEVICE_OR_USER_REVOKED' });
+  assert.ok(
+    vaultGerman.includes('Film-Schlüssel') && !vaultGerman.includes('DEVICE_OR_USER_REVOKED'),
+    'formatTelePortWorkerErrorMessage must produce friendly German without raw DEVICE_OR_USER_REVOKED code'
+  );
+
+  // 4. Static & VM verification of 08c offline QR SVG, 1-2-3 Start Card, 08k tv-sync suppression, 08a fast-reject, and 08j boot fix
+  const coreSrc = fs.readFileSync(path.resolve(process.cwd(), 'worker-modules/08c-tma-js-core-catalog.js'), 'utf8');
+  const authShellSrc = fs.readFileSync(path.resolve(process.cwd(), 'worker-modules/08a-tma-auth-shell.js'), 'utf8');
+  const spatialSrc = fs.readFileSync(path.resolve(process.cwd(), 'worker-modules/08k-tma-js-spatial-navigation.js'), 'utf8');
+  const adminDiagSrc = fs.readFileSync(path.resolve(process.cwd(), 'worker-modules/08j-tma-js-admin-diagnostics.js'), 'utf8');
+  const vaultSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/mtproto/tma-vault.ts'), 'utf8');
+
+  assert.ok(
+    coreSrc.includes('function isDeviceLoggedInWithoutFilmKeyClient()') &&
+      coreSrc.includes('function renderDeviceKeyOnboardingCardHtmlClient(st)') &&
+      coreSrc.includes('Mit deinem Hauptgerät verbinden') &&
+      coreSrc.includes('Schlüssel direkt lokal importieren') &&
+      coreSrc.includes('Auf Admin-Freigabe warten') &&
+      coreSrc.includes('if (keyInp) keyInp.value = "";'),
+    '08c must implement centralized awaiting-key detection and calm 1-2-3 start card with Options A/B/C and input clearing'
+  );
+  assert.ok(
+    !/\.(innerHTML|outerHTML|insertAdjacentHTML)\b/.test(coreSrc),
+    '08c must remain free of innerHTML/outerHTML/insertAdjacentHTML'
+  );
+
+  // Evaluate offline QR SVG generator from 08c in isolated VM
+  const qrBlockMatch = coreSrc.match(
+    /const _TP_QR_VER_SPECS = \[[\s\S]*?function generateLocalQrSvgClient\(text\) \{[\s\S]*?\n      \}/
+  );
+  assert.ok(qrBlockMatch, '08c offline QR generator block must be extractable');
+  const qrSandbox: Record<string, unknown> = { TextEncoder };
+  vm.runInNewContext(`${qrBlockMatch[0]}\nthis.gen = generateLocalQrSvgClient;\nthis.mat = buildLocalQrMatrixClient;`, qrSandbox);
+  const samplePairUrl = `https://teleport.example.workers.dev/app#c=ABCD1234&p=${'a'.repeat(43)}&d=dev_${'5'.repeat(32)}&h=0123456789abcdef`;
+  const qrMatrix = (qrSandbox.mat as (t: string) => Uint8Array[] | null)(samplePairUrl);
+  assert.ok(qrMatrix && qrMatrix.length >= 45 && qrMatrix.length <= 57, 'QR matrix must accommodate ~155-byte #fragment URL in V7-V10');
+  // Verify top-left, top-right, bottom-left 7x7 finder outer corners are dark (1)
+  const qn = qrMatrix!.length;
+  assert.strictEqual(qrMatrix![0][0], 1, 'QR top-left finder corner must be dark');
+  assert.strictEqual(qrMatrix![0][qn - 1], 1, 'QR top-right finder corner must be dark');
+  assert.strictEqual(qrMatrix![qn - 1][0], 1, 'QR bottom-left finder corner must be dark');
+  assert.strictEqual(qrMatrix![qn - 8][8], 1, 'QR dark module must be set');
+  const qrSvg = (qrSandbox.gen as (t: string) => string)(samplePairUrl);
+  assert.ok(
+    qrSvg.startsWith('<svg ') && qrSvg.includes('<path d="M') && !qrSvg.includes('http'),
+    'Offline QR SVG must be self-contained vector markup with zero external network URLs'
+  );
+
+  assert.ok(
+    spatialSrc.includes('function isTvSyncSuppressedForOnboardingClient()') &&
+      spatialSrc.includes('if (isTvSyncSuppressedForOnboardingClient()) return;'),
+    '08k must suppress /api/tma/tv-sync/presence and polling while awaiting film key'
+  );
+  assert.ok(
+    !adminDiagSrc.includes('sessionToken = window.TelePortKeyring.getSessionToken()') &&
+      adminDiagSrc.includes('window.history.replaceState(window.history.state, "", window.location.pathname + window.location.search)'),
+    '08j must NOT overwrite legacy TMA sessionToken with V1 tp1s token and must strip #fragment pair_psk from URL bar'
+  );
+  assert.ok(
+    authShellSrc.includes('token.startsWith("tp1s.")') && authShellSrc.includes('v1_token_not_legacy_tma'),
+    '08a must short-circuit tp1s tokens before HMAC lookup in verifyTmaSessionToken'
+  );
+  assert.ok(
+    vaultSrc.includes('function isLoggedInWithoutFilmKeyVaultGuard()') &&
+      vaultSrc.includes('if (!force && isLoggedInWithoutFilmKeyVaultGuard())'),
+    'tma-vault.ts must suppress speculative background vault config fetches while awaiting film key'
+  );
+}
+
+async function testItem16CalmStartupAndSettingsAmpelUx(): Promise<void> {
+  const coreSrc = fs.readFileSync(path.resolve(process.cwd(), 'worker-modules/08c-tma-js-core-catalog.js'), 'utf8');
+  const streamsSrc = fs.readFileSync(path.resolve(process.cwd(), 'worker-modules/08f-tma-js-detail-modal-streams.js'), 'utf8');
+  const settingsSrc = fs.readFileSync(path.resolve(process.cwd(), 'worker-modules/08g-tma-js-corrections-wishlist.js'), 'utf8');
+  const vaultSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/mtproto/tma-vault.ts'), 'utf8');
+
+  // 1. No unsolicited TMDB-Fallback modal on startup / detail open
+  assert.ok(
+    coreSrc.includes('function maybePromptLocalTmdbFallbackModalClient(opts)') &&
+      coreSrc.includes('if (!opts || opts.explicitUserAction !== true) return false;') &&
+      !streamsSrc.includes('maybePromptLocalTmdbFallbackModalClient('),
+    'Unsolicited TMDB-Fallback modal must be suppressed on first start and detail open (explicit user action only)'
+  );
+  assert.ok(
+    settingsSrc.includes('<details id="tpSettingsAdvancedDetails" class="panel-box">') &&
+      settingsSrc.includes('Erweitert (Optional)') &&
+      settingsSrc.includes('id="tpLocalTmdbFallbackMountSettings"') &&
+      settingsSrc.includes('id="tpTgApiCredsMountSettings"'),
+    'Settings view must group TMDB-Fallback and optional Telegram Client-API cleanly under collapsed "Erweitert (Optional)"'
+  );
+
+  // 2. Calm Telegram Client-API UX: no alarming red warning in Settings; friendly 3-step wizard on stream start
+  assert.ok(
+    !coreSrc.includes('Eigene API-Daten benötigt') &&
+      !settingsSrc.includes('Eigene API-Daten benötigt'),
+    'Alarming "Eigene API-Daten benötigt" warning must not appear in Settings'
+  );
+  assert.ok(
+    coreSrc.includes('function openTgApiSetupWizardClient(opts)') &&
+      coreSrc.includes('Wird ausschließlich lokal verschlüsselt in deinem Browser gespeichert') &&
+      coreSrc.includes('if (hashInp) hashInp.value = "";') &&
+      vaultSrc.includes('Wird ausschließlich lokal verschlüsselt in deinem Browser gespeichert') &&
+      vaultSrc.includes('if (hashInp) hashInp.value = "";'),
+    'Both 08c and tma-vault.ts must provide the 3-step Telegram Client-API wizard with local-encryption notice and hash input scrubbing'
+  );
+  assert.ok(
+    streamsSrc.includes('const needsLocalTgApiSetup = Boolean(') &&
+      streamsSrc.includes('await openTgApiSetupWizardClient({'),
+    '08f startTelePortV1DecryptedStreamClient must trigger the 3-step wizard on demand only when starting a stream without server API credentials'
+  );
+
+  // 3. Clear 4-point Settings Status-Ampel (Server · Konto · Bibliothek mit echter Titel-Anzahl · Wiedergabe bereit) with 1-click repair
+  assert.ok(
+    coreSrc.includes('1. Server') &&
+      coreSrc.includes('2. Konto') &&
+      coreSrc.includes('3. Bibliothek') &&
+      coreSrc.includes('4. Wiedergabe') &&
+      coreSrc.includes('Wiedergabe bereit') &&
+      coreSrc.includes('async function repairTeleportPlaybackReadyClient(btnEl)') &&
+      coreSrc.includes('if (!entry || entry.is_deleted) continue;'),
+    '08c Settings Status-Ampel must present the 4-point traffic light (Server, Konto, Bibliothek with real non-deleted title count, Wiedergabe bereit) with 1-click repair actions'
+  );
+
+  // 4. Hard zero-innerHTML invariant across touched client modules
+  for (const [name, src] of [
+    ['08c', coreSrc],
+    ['08f', streamsSrc],
+    ['08g', settingsSrc],
+    ['tma-vault.ts', vaultSrc]
+  ] as const) {
+    assert.ok(
+      !/\.(innerHTML|outerHTML|insertAdjacentHTML)\b/.test(src),
+      `${name} must remain strictly free of .innerHTML / .outerHTML / .insertAdjacentHTML`
+    );
+  }
+}
+
 async function main(): Promise<void> {
   await testCrossChunkAes256CtrTs();
   await testServiceWorkerCrossChunkAndSafari206Probe();
@@ -6316,6 +7126,12 @@ async function main(): Promise<void> {
   testItem8AndroidPreNtpCascadeAndBridgeHardening();
   await testItem9WorkerBotFailoverAndBestEffortLogging();
   await testItem10PreTryKeyWindowHardening();
+  testItem11ServerSwitchTofuAndCheckpointPreNtpHardening();
+  testItem12GitleaksEntropyCleanliness();
+  await testItem13BrowserSyncCursorGuardAndAutoResync();
+  await testItem14VipStreamsZeroKnowledgeAndFallbackHardening();
+  await testItem15UnpairedBrowserOnboardingAndCallSuppression();
+  await testItem16CalmStartupAndSettingsAmpelUx();
   console.log('ALL TELEPORT HARDENING TS TESTS PASSED');
 }
 

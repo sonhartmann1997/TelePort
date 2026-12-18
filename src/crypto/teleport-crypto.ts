@@ -56,7 +56,7 @@ export function toExactArrayBuffer(bytes: Uint8Array): ArrayBuffer {
   return bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer;
 }
 
-async function withExactSecretBuffer<T>(
+export async function withExactSecretBuffer<T>(
   bytes: Uint8Array,
   fn: (buf: ArrayBuffer) => Promise<T>
 ): Promise<T> {
@@ -167,41 +167,52 @@ export function inflateRawSync(
   const chunks: Uint8Array[] = [];
   let total = 0;
   let overflowError: Error | null = null;
-  const inflater = new Inflate((chunk) => {
-    if (overflowError) return;
-    if (chunk && chunk.byteLength > 0) {
-      total += chunk.byteLength;
-      if (total > cap) {
-        overflowError = new Error(`Inflated payload exceeds ${cap} byte safety limit`);
+  try {
+    const inflater = new Inflate((chunk) => {
+      if (overflowError) {
+        if (chunk && chunk.byteLength > 0) chunk.fill(0);
         return;
       }
-      chunks.push(chunk);
-    }
-  });
+      if (chunk && chunk.byteLength > 0) {
+        total += chunk.byteLength;
+        if (total > cap) {
+          chunk.fill(0);
+          overflowError = new Error(`Inflated payload exceeds ${cap} byte safety limit`);
+          return;
+        }
+        chunks.push(chunk);
+      }
+    });
 
-  const SLICE_BYTES = 16 * 1024;
-  for (let offset = 0; offset < input.byteLength; offset += SLICE_BYTES) {
-    const end = Math.min(offset + SLICE_BYTES, input.byteLength);
-    const isFinal = end >= input.byteLength;
-    inflater.push(input.subarray(offset, end), isFinal);
+    const SLICE_BYTES = 16 * 1024;
+    for (let offset = 0; offset < input.byteLength; offset += SLICE_BYTES) {
+      const end = Math.min(offset + SLICE_BYTES, input.byteLength);
+      const isFinal = end >= input.byteLength;
+      inflater.push(input.subarray(offset, end), isFinal);
+      if (overflowError) {
+        throw overflowError;
+      }
+    }
+    if (input.byteLength === 0) {
+      inflater.push(input, true);
+    }
     if (overflowError) {
       throw overflowError;
     }
-  }
-  if (input.byteLength === 0) {
-    inflater.push(input, true);
-  }
-  if (overflowError) {
-    throw overflowError;
-  }
 
-  const out = new Uint8Array(total);
-  let pos = 0;
-  for (const c of chunks) {
-    out.set(c, pos);
-    pos += c.byteLength;
+    const out = new Uint8Array(total);
+    let pos = 0;
+    for (const c of chunks) {
+      out.set(c, pos);
+      pos += c.byteLength;
+    }
+    return out;
+  } finally {
+    for (const c of chunks) {
+      c.fill(0);
+    }
+    chunks.length = 0;
   }
-  return out;
 }
 
 async function runStreamTransform(
@@ -209,38 +220,48 @@ async function runStreamTransform(
   streamInstance: CompressionStream | DecompressionStream,
   maxBytes?: number
 ): Promise<Uint8Array> {
-  const blob = new Blob([toExactArrayBuffer(input)]);
-  const transformedStream = blob.stream().pipeThrough(streamInstance);
-  if (typeof maxBytes === 'number' && maxBytes > 0) {
-    const reader = transformedStream.getReader();
-    const chunks: Uint8Array[] = [];
-    let total = 0;
-    try {
-      while (true) {
-        const { value, done } = await reader.read();
-        if (done) break;
-        if (value && value.byteLength > 0) {
-          total += value.byteLength;
-          if (total > maxBytes) {
-            await reader.cancel().catch(() => {});
-            throw new Error(`Stream output exceeds ${maxBytes} byte safety limit`);
+  const inputBuf = toExactArrayBuffer(input);
+  try {
+    const blob = new Blob([inputBuf]);
+    const transformedStream = blob.stream().pipeThrough(streamInstance);
+    if (typeof maxBytes === 'number' && maxBytes > 0) {
+      const reader = transformedStream.getReader();
+      const chunks: Uint8Array[] = [];
+      let total = 0;
+      try {
+        while (true) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          if (value && value.byteLength > 0) {
+            total += value.byteLength;
+            if (total > maxBytes) {
+              value.fill(0);
+              await reader.cancel().catch(() => {});
+              throw new Error(`Stream output exceeds ${maxBytes} byte safety limit`);
+            }
+            chunks.push(value);
           }
-          chunks.push(value);
         }
+        const merged = new Uint8Array(total);
+        let offset = 0;
+        for (const c of chunks) {
+          merged.set(c, offset);
+          offset += c.byteLength;
+        }
+        return merged;
+      } finally {
+        reader.releaseLock();
+        for (const c of chunks) {
+          c.fill(0);
+        }
+        chunks.length = 0;
       }
-    } finally {
-      reader.releaseLock();
     }
-    const merged = new Uint8Array(total);
-    let offset = 0;
-    for (const c of chunks) {
-      merged.set(c, offset);
-      offset += c.byteLength;
-    }
-    return merged;
+    const ab = await new Response(transformedStream).arrayBuffer();
+    return new Uint8Array(ab);
+  } finally {
+    new Uint8Array(inputBuf).fill(0);
   }
-  const ab = await new Response(transformedStream).arrayBuffer();
-  return new Uint8Array(ab);
 }
 
 export async function deflateRaw(input: Uint8Array): Promise<Uint8Array> {
@@ -831,14 +852,16 @@ export async function xcryptCtrChunkAtOffset(
             return buf;
           })();
 
-    const processedBuf = await crypto.subtle.encrypt(
-      {
-        name: 'AES-CTR',
-        counter: toExactArrayBuffer(counterBlock),
-        length: 128,
-      },
-      cryptoKey,
-      toExactArrayBuffer(alignedInput)
+    const processedBuf = await withExactSecretBuffer(alignedInput, (inputBuf) =>
+      crypto.subtle.encrypt(
+        {
+          name: 'AES-CTR',
+          counter: toExactArrayBuffer(counterBlock),
+          length: 128,
+        },
+        cryptoKey,
+        inputBuf
+      )
     );
 
     const processedBytes = new Uint8Array(processedBuf);

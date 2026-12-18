@@ -8182,8 +8182,24 @@
         let tvLastPresenceRefreshAt = 0;
         let tvReceiverPollSeq = 0;
 
+        function isTvSyncSuppressedForOnboardingClient() {
+          try {
+            if (typeof window.isDeviceLoggedInWithoutFilmKeyClient === "function" && window.isDeviceLoggedInWithoutFilmKeyClient()) {
+              return true;
+            }
+            if (window.TelePortKeyring && typeof window.TelePortKeyring.isLoggedInWithoutFilmKey === "function" && window.TelePortKeyring.isLoggedInWithoutFilmKey()) {
+              return true;
+            }
+          } catch (_e) {}
+          const hasLegacySession = typeof sessionToken === "string" && sessionToken.trim().length > 0 && !sessionToken.trim().startsWith("tp1s.");
+          const hasInit = typeof rawInitData === "string" && rawInitData.trim().length > 0;
+          const hasLaunch = typeof rawLaunchToken === "string" && rawLaunchToken.trim().length > 0;
+          return !(hasLegacySession || hasInit || hasLaunch);
+        }
+
         async function registerTvPresenceNow() {
           if (!tvReceiverActive || !state?.isAuthenticated || document.hidden) return;
+          if (isTvSyncSuppressedForOnboardingClient()) return;
           if (tvP2pConnected) return; // P2P aktiv -> Worker komplett entlasten!
           try {
             const res = await apiFetchJson(API_BASE + "/tv-sync/presence", {
@@ -8208,9 +8224,10 @@
 
         function unregisterTvPresenceBeacon() {
           if (!state?.isAuthenticated) return;
+          if (isTvSyncSuppressedForOnboardingClient()) return;
           const headers = { "Content-Type": "application/json" };
           const isHeaderSafeStr = (v) => typeof v === "string" && v.length > 0 && !/[^\\x00-\\xFF]/.test(v);
-          if (typeof sessionToken === "string" && isHeaderSafeStr(sessionToken)) headers["Authorization"] = "Bearer " + sessionToken;
+          if (typeof sessionToken === "string" && isHeaderSafeStr(sessionToken) && !sessionToken.startsWith("tp1s.")) headers["Authorization"] = "Bearer " + sessionToken;
           if (typeof rawInitData === "string" && isHeaderSafeStr(rawInitData)) headers["X-Telegram-Init-Data"] = rawInitData;
           if (typeof rawLaunchToken === "string" && isHeaderSafeStr(rawLaunchToken)) headers["X-Telegram-Launch-Token"] = rawLaunchToken;
           try {
@@ -8406,12 +8423,12 @@
           const myPollSeq = ++tvReceiverPollSeq;
           if (tvSignalPollTimer) { clearTimeout(tvSignalPollTimer); tvSignalPollTimer = null; }
           if (tvStatePollTimer) { clearTimeout(tvStatePollTimer); tvStatePollTimer = null; }
-          if (!tvReceiverActive || !state?.isAuthenticated || tvP2pConnected) return;
+          if (!tvReceiverActive || !state?.isAuthenticated || tvP2pConnected || isTvSyncSuppressedForOnboardingClient()) return;
 
           // Kombinierter 1-Query-Abruf (Signal + State + gebündelte Präsenz-Verlängerung -> spart extra Worker-Aufrufe)
           let tvPollErrCount = 0;
           const runCombinedTick = async () => {
-            if (myPollSeq !== tvReceiverPollSeq || !tvReceiverActive || !state?.isAuthenticated || tvP2pConnected) {
+            if (myPollSeq !== tvReceiverPollSeq || !tvReceiverActive || !state?.isAuthenticated || tvP2pConnected || isTvSyncSuppressedForOnboardingClient()) {
               if (myPollSeq === tvReceiverPollSeq) tvStatePollTimer = null;
               return;
             }
@@ -8493,7 +8510,13 @@
         }
 
         function syncTvReceiverLifecycle() {
-          const shouldRun = Boolean(state && state.isAuthenticated && isTvReceiverEnabledByPref() && !phoneControllingTvId);
+          const shouldRun = Boolean(
+            state &&
+            state.isAuthenticated &&
+            isTvReceiverEnabledByPref() &&
+            !phoneControllingTvId &&
+            !isTvSyncSuppressedForOnboardingClient()
+          );
           if (shouldRun && !tvReceiverActive) {
             tvReceiverActive = true;
             markTvReceiverActivity();
@@ -8501,6 +8524,7 @@
             // Sicherheitsnetz-Intervall: feuert nur, wenn der kombinierte TV-Poll die Präsenz nicht bereits mitverlängert hat (pausiert im Hintergrund)
             tvPresenceTimer = setInterval(() => {
               if (typeof document !== "undefined" && document.hidden) return;
+              if (isTvSyncSuppressedForOnboardingClient()) return;
               if ((Date.now() - tvLastPresenceRefreshAt) >= 150000) registerTvPresenceNow();
             }, 180000);
             // Erstregistrierung direkt im ersten kombinierten Poll-Batch mitnehmen (1 statt 2 Worker-Requests beim Start!)
@@ -8516,6 +8540,10 @@
             syncNativeKeepScreenOnClient();
           }
         }
+        window.syncTvReceiverLifecycleClient = syncTvReceiverLifecycle;
+        window.addEventListener("tp:v1-live-app-key-available", () => {
+          try { syncTvReceiverLifecycle(); } catch (_e) {}
+        });
 
         function focusCardOnTvById(tmdbId, mType) {
           let card = null;
@@ -8717,7 +8745,7 @@
         }
 
         async function refreshTvSyncDevicesLazyClient(force = false) {
-          if (!state || !state.isAuthenticated) {
+          if (!state || !state.isAuthenticated || isTvSyncSuppressedForOnboardingClient()) {
             cachedOnlineTvs = [];
             updateDetailCastToTvButtonVisibility();
             return [];

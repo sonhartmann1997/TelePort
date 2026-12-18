@@ -289,6 +289,9 @@ object ServerConfigStore {
                             lastErr = "Server leitet auf eine fremde Domain um."
                             return@use
                         }
+                        if (headerDateMs > 0L) {
+                            TeleportAuthClient.recordServerTimeMs(headerDateMs, localNowMs)
+                        }
                         return Pair(true, "Verbindung erfolgreich (HTTP $code)")
                     }
                     if (code in 200..299) {

@@ -32,7 +32,7 @@ object HouseholdProfileStore {
     private const val PREF_ACTIVE_PROFILE_ID = "active_profile_id"
     private const val KEY_GUEST_EXPIRES_AT = "guest_expires_at"
     private const val KEY_GUEST_LABEL = "guest_label"
-    private const val PREF_PIN_UNLOCKED_UNTIL_MS = "pin_unlocked_until_ms"
+    private const val PREF_ADULT_UNLOCKED_UNTIL_MS = "pin_unlocked_until_ms"
 
     private val SAFE_ID_REGEX = Regex("^[a-zA-Z0-9_-]{1,64}$")
     private val PIN_REGEX = Regex("^\\d{4}$")
@@ -294,7 +294,7 @@ object HouseholdProfileStore {
         context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .edit()
             .putString(PREF_ACTIVE_PROFILE_ID, target.id)
-            .remove(PREF_PIN_UNLOCKED_UNTIL_MS)
+            .remove(PREF_ADULT_UNLOCKED_UNTIL_MS)
             .apply()
         return target
     }
@@ -357,7 +357,7 @@ object HouseholdProfileStore {
             // Unlock FSK override for 30 minutes
             context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
                 .edit()
-                .putLong(PREF_PIN_UNLOCKED_UNTIL_MS, now + 30L * 60L * 1000L)
+                .putLong(PREF_ADULT_UNLOCKED_UNTIL_MS, now + 30L * 60L * 1000L)
                 .apply()
         }
         return res
@@ -367,7 +367,7 @@ object HouseholdProfileStore {
         val active = getActiveProfile(context)
         if (!active.hasPin) return false
         val until = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            .getLong(PREF_PIN_UNLOCKED_UNTIL_MS, 0L)
+            .getLong(PREF_ADULT_UNLOCKED_UNTIL_MS, 0L)
         return until > System.currentTimeMillis()
     }
 

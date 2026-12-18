@@ -23,6 +23,7 @@ import org.drinkless.tdlib.TdApi
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.io.IOException
 import java.security.KeyStore
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -217,38 +218,65 @@ class AccountKeepAliveWorker(
         }
 
         private fun getOrCreateSlotDbKey(context: Context, slotId: String): ByteArray {
-            TelePortApplication.from(context)
-                .keystoreVault
-                .ensureClockValidForExternalKeystore()
+            val vault = TelePortApplication.from(context).keystoreVault
+            vault.ensureClockValidForExternalKeystore()
             val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            val ks = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
-            var secretKey = (ks.getEntry(VAULT_STORE_ALIAS, null) as? KeyStore.SecretKeyEntry)?.secretKey
-            if (secretKey == null) {
-                val gen = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, ANDROID_KEYSTORE)
-                gen.init(
-                    KeyGenParameterSpec.Builder(
-                        VAULT_STORE_ALIAS,
-                        KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT
+            val secretKey = try {
+                val ks = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
+                (ks.getEntry(VAULT_STORE_ALIAS, null) as? KeyStore.SecretKeyEntry)?.secretKey
+                    ?: run {
+                        val gen = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, ANDROID_KEYSTORE)
+                        gen.init(
+                            KeyGenParameterSpec.Builder(
+                                VAULT_STORE_ALIAS,
+                                KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT
+                            )
+                                .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+                                .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+                                .setKeySize(256)
+                                .setUserAuthenticationRequired(false)
+                                .build()
+                        )
+                        gen.generateKey()
+                    }
+            } catch (e: TeleportKeystoreVault.Companion.ClockNotSyncedException) {
+                throw e
+            } catch (e: Exception) {
+                if (!vault.isClockSyncedForKeystore()) {
+                    throw TeleportKeystoreVault.Companion.ClockNotSyncedException(
+                        "Geräteuhr während KeepAlive-Keystore-Zugriff nicht synchronisiert (Pre-NTP)."
                     )
-                        .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
-                        .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
-                        .setKeySize(256)
-                        .build()
-                )
-                secretKey = gen.generateKey()
+                }
+                throw IOException("KeepAlive-Keystore-Schlüssel konnte nicht geladen werden.", e)
             }
 
             val existingB64u = prefs.getString(KEY_DB_KEY_PREFIX + slotId, null)
             if (!existingB64u.isNullOrBlank()) {
-                val blob = TeleportCrypto.decodeBase64Url(existingB64u)
-                if (blob.size > 12) {
+                try {
+                    val blob = TeleportCrypto.decodeBase64Url(existingB64u)
+                    if (blob.size <= 12) {
+                        throw IOException("Ungültige KeepAlive-Slot-Key-Blob-Größe (${blob.size} B).")
+                    }
                     val iv = blob.copyOfRange(0, 12)
                     val ct = blob.copyOfRange(12, blob.size)
                     val dec = Cipher.getInstance("AES/GCM/NoPadding")
                     dec.init(Cipher.DECRYPT_MODE, secretKey, GCMParameterSpec(128, iv))
                     val raw = dec.doFinal(ct)
-                    if (raw.size == 32) return raw
-                    raw.fill(0)
+                    if (raw.size != 32) {
+                        raw.fill(0)
+                        throw IOException("Entschlüsselter KeepAlive-Slot-Key hat ungültige Länge (${raw.size} B).")
+                    }
+                    return raw
+                } catch (e: TeleportKeystoreVault.Companion.ClockNotSyncedException) {
+                    throw e
+                } catch (e: Exception) {
+                    if (!vault.isClockSyncedForKeystore()) {
+                        throw TeleportKeystoreVault.Companion.ClockNotSyncedException(
+                            "Geräteuhr während KeepAlive-Slot-Key-Entschlüsselung nicht synchronisiert (Pre-NTP)."
+                        )
+                    }
+                    // Never silently overwrite an existing encrypted slot DB key on decryption failure
+                    throw IOException("KeepAlive-Slot-Key für $slotId konnte nicht entschlüsselt werden.", e)
                 }
             }
 
@@ -260,10 +288,23 @@ class AccountKeepAliveWorker(
                 val combined = ByteArray(12 + ct.size)
                 System.arraycopy(enc.iv, 0, combined, 0, 12)
                 System.arraycopy(ct, 0, combined, 12, ct.size)
-                prefs.edit().putString(KEY_DB_KEY_PREFIX + slotId, TeleportCrypto.encodeBase64Url(combined)).apply()
+                val saved = prefs.edit()
+                    .putString(KEY_DB_KEY_PREFIX + slotId, TeleportCrypto.encodeBase64Url(combined))
+                    .commit()
+                if (!saved) {
+                    throw IOException("KeepAlive-Slot-Key für $slotId konnte nicht synchron gespeichert werden.")
+                }
                 return newKey
             } catch (err: Throwable) {
                 newKey.fill(0)
+                if (err is TeleportKeystoreVault.Companion.ClockNotSyncedException) {
+                    throw err
+                }
+                if (!vault.isClockSyncedForKeystore()) {
+                    throw TeleportKeystoreVault.Companion.ClockNotSyncedException(
+                        "Geräteuhr während KeepAlive-Slot-Key-Verschlüsselung nicht synchronisiert (Pre-NTP)."
+                    )
+                }
                 throw err
             }
         }

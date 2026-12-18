@@ -1250,12 +1250,6 @@
         const hasLocalTmdbOpen = Boolean(typeof hasLocalTmdbApiKeyClient === "function" && hasLocalTmdbApiKeyClient());
         if (!hasValidCache && !hasLocalTmdbOpen && ((v1ImmediateDetail && isOfflineOrServerUnavailableOpen) || (isZeroWorkerEnvOpen && seedItem))) {
           const resolvedOfflineDetailId = (v1ImmediateDetail && v1ImmediateDetail.id) || (seedItem && seedItem.id) || id;
-          if (typeof maybePromptLocalTmdbFallbackModalClient === "function") {
-            maybePromptLocalTmdbFallbackModalClient({
-              reason: isZeroWorkerEnvOpen ? "offline" : "worker_unavailable",
-              onSaved: () => openDetails(type, id, autoOpenTrailer, preTitle, prePoster, forceSeasonNum)
-            });
-          }
           if (window._pendingModalAdminAction === "poster") {
             window._pendingModalAdminAction = null;
             toggleModalPosterPicker(type, resolvedOfflineDetailId);
@@ -1419,12 +1413,6 @@
             }
           } else if (reqSeq === activeDetailReqSeq && !seedItem) {
             showHudToast("⚠️ Details konnten nicht geladen werden: " + (err?.message || "Server nicht erreichbar."));
-          }
-          if (reqSeq === activeDetailReqSeq && !hasLocalTmdbOpen && typeof maybePromptLocalTmdbFallbackModalClient === "function") {
-            maybePromptLocalTmdbFallbackModalClient({
-              reason: /tmdb_api_key|kein tmdb|no tmdb/i.test(errMsgStr) ? "server_missing" : "offline",
-              onSaved: () => openDetails(type, id, autoOpenTrailer, preTitle, prePoster, forceSeasonNum)
-            });
           }
         } finally {
           if (reqSeq === activeDetailReqSeq) {
@@ -3837,7 +3825,34 @@
           sources: allSources
         };
 
-        // 3. Android / Fire-TV APK Weiche: Lazy-MTProto-Bundle bleibt komplett deaktiviert!
+        // 3. Bedarfsgesteuerter 3-Schritt-Assistent für Telegram Client-API (erst beim echten Stream-Start,
+        //    wenn auf dem Server keine API-Daten hinterlegt sind und noch keine lokalen Credentials vorliegen).
+        if (typeof getTgApiCredsStatusClient === "function") {
+          let tgApiSt = getTgApiCredsStatusClient();
+          if (!Boolean(window.TelePortNative) && !tgApiSt.fetched && !tgApiSt.has_custom && typeof refreshServerTgApiConfigStatusClient === "function") {
+            try {
+              await refreshServerTgApiConfigStatusClient(false);
+              tgApiSt = getTgApiCredsStatusClient();
+            } catch (_e) {}
+          }
+          const needsLocalTgApiSetup = Boolean(
+            tgApiSt &&
+            tgApiSt.source === "none" &&
+            !tgApiSt.auth_required &&
+            (Boolean(window.TelePortNative) ? tgApiSt.is_native : tgApiSt.fetched)
+          );
+          if (needsLocalTgApiSetup && typeof openTgApiSetupWizardClient === "function") {
+            const wizardSaved = await openTgApiSetupWizardClient({
+              reason: "stream_start",
+              title: titleStr
+            });
+            if (!wizardSaved) {
+              return true;
+            }
+          }
+        }
+
+        // 4. Android / Fire-TV APK Weiche: Lazy-MTProto-Bundle bleibt komplett deaktiviert!
         // Nur opake Referenzen (media_id/source_id) an die native Bridge übergeben — niemals Klartext-Stream-Keys!
         if (Boolean(window.TelePortNative)) {
           if (typeof window.TelePortNative.playSource === "function") {
@@ -3858,7 +3873,7 @@
           }
         }
 
-        // 3. Lazy-Loader: Lädt dist/assets/tma-vault.<hash>.js erst beim ersten Web-Stream-Start nach
+        // 5. Lazy-Loader: Lädt dist/assets/tma-vault.<hash>.js erst beim ersten Web-Stream-Start nach
         if (typeof window.ensureTelePortVaultLoaded === "function") {
           setBusyState(true, "🔐 Initialisiere TelePort Web-Stream...");
           try {

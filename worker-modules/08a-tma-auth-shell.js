@@ -474,8 +474,12 @@
   }
 
   async function verifyTmaSessionToken(token, env) {
-    if (!token || typeof token !== "string" || !token.includes(".")) return null;
+    if (!token || typeof token !== "string" || !token.includes(".") || token.startsWith("tp1s.")) return null;
     try {
+      const tokenParts = token.split(".");
+      if (tokenParts.length !== 2) return null;
+      const [payloadHex, sigHex] = tokenParts;
+      if (!payloadHex || !sigHex) return null;
       const now = Date.now();
       const secrets = await getVerificationSigningSecrets(env);
       const cacheKey = `${String(secrets[0] || "").slice(0, 8)}:${token}`;
@@ -486,11 +490,6 @@
         }
         tmaVerifiedTokenCache.delete(cacheKey);
       }
-
-      const tokenParts = token.split(".");
-      if (tokenParts.length !== 2) return null;
-      const [payloadHex, sigHex] = tokenParts;
-      if (!payloadHex || !sigHex) return null;
       const enc = new TextEncoder();
       const payloadBytes = enc.encode(payloadHex);
       let signatureValid = false;
@@ -582,7 +581,7 @@
           authFailureReason: null
         };
       }
-      failureReasons.push("invalid_or_expired_bearer_token");
+      failureReasons.push(bearerToken.startsWith("tp1s.") ? "v1_token_not_legacy_tma" : "invalid_or_expired_bearer_token");
     }
 
     const rawInitData = request.headers.get("X-Telegram-Init-Data") || "";

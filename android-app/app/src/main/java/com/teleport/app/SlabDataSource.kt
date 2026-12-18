@@ -1174,11 +1174,20 @@ class SlabDataSource(
                     throw SecurityException("SLAB_KCV_MISMATCH")
                 }
                 mat = TeleportCryptoV2.deriveMediaCtrV2Material(masterKeyCopy, source.sourceSalt)
-                encKeySecret = TeleportCryptoV2.SecretBytes.takeAndZeroize(mat.encKey)
-                streamIvSecret = TeleportCryptoV2.SecretBytes.takeAndZeroize(mat.streamIv)
+                val encKeyLocal = TeleportCryptoV2.SecretBytes.takeAndZeroize(mat.encKey)
+                val streamIvLocal = try {
+                    TeleportCryptoV2.SecretBytes.takeAndZeroize(mat.streamIv)
+                } catch (t: Throwable) {
+                    encKeyLocal.close()
+                    throw t
+                }
+                encKeySecret = encKeyLocal
+                streamIvSecret = streamIvLocal
             } finally {
                 Arrays.fill(masterKeyCopy, 0.toByte())
                 mat?.let {
+                    Arrays.fill(it.encKey, 0.toByte())
+                    Arrays.fill(it.streamIv, 0.toByte())
                     Arrays.fill(it.nonce8, 0.toByte())
                     Arrays.fill(it.keyCheckValue, 0.toByte())
                 }

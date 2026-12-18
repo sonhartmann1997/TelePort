@@ -4,8 +4,10 @@ import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.os.ParcelFileDescriptor
+import android.os.SystemClock
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
+import android.util.Log
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.coroutineScope
@@ -35,6 +37,9 @@ import java.security.SecureRandom
 import java.util.Arrays
 import java.util.Locale
 import java.util.UUID
+import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledFuture
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
@@ -78,6 +83,7 @@ class TdLibSinglePassUploader(
         private const val MAX_INTER_PART_PAUSE_MS = 6_000L
         private const val MAX_INTER_PART_JITTER_MS = 850L
 
+        private const val TAG = "TdLibSinglePassUploader"
         private const val ANDROID_KEYSTORE = "AndroidKeyStore"
         private const val CHECKPOINT_VAULT_ALIAS = "teleport_v1_upload_checkpoint_aes256gcm"
         private const val CHECKPOINT_MAGIC_V1: Byte = 0x01
@@ -700,7 +706,16 @@ class TdLibSinglePassUploader(
      * - The key is NEVER embedded in the APK, `BuildConfig`, or GitHub Secrets!
      */
     object AdminLocalPassphraseVault {
+        private const val ADMIN_RAM_IDLE_TIMEOUT_MS: Long = 10L * 60L * 1000L // CONTRACT.md §6.2 #3: 10 min idle lock
+
         private val ramLock = Any()
+
+        private val autoLockScheduler = Executors.newSingleThreadScheduledExecutor { runnable ->
+            Thread(runnable, "tp-admin-vault-autolock").apply { isDaemon = true }
+        }
+
+        private var autoLockFuture: ScheduledFuture<*>? = null
+        private var lastActivityElapsedMs: Long = 0L
 
         @Volatile
         private var unlockedAdminEd25519PrivKey32: ByteArray? = null
@@ -712,16 +727,47 @@ class TdLibSinglePassUploader(
             return File(context.applicationContext.noBackupFilesDir, ADMIN_VAULT_FILE_NAME)
         }
 
+        private fun zeroizeLocked() {
+            autoLockFuture?.cancel(false)
+            autoLockFuture = null
+            lastActivityElapsedMs = 0L
+            unlockedAdminEd25519PrivKey32?.let { Arrays.fill(it, 0.toByte()) }
+            unlockedAdminEd25519PrivKey32 = null
+            unlockedAdminEd25519PubKeyB64u = null
+        }
+
+        private fun evictIfIdleLocked() {
+            if (
+                unlockedAdminEd25519PrivKey32 != null &&
+                lastActivityElapsedMs > 0L &&
+                (SystemClock.elapsedRealtime() - lastActivityElapsedMs) >= ADMIN_RAM_IDLE_TIMEOUT_MS
+            ) {
+                zeroizeLocked()
+            }
+        }
+
+        private fun scheduleAutoLockLocked() {
+            autoLockFuture?.cancel(false)
+            lastActivityElapsedMs = SystemClock.elapsedRealtime()
+            autoLockFuture = autoLockScheduler.schedule(
+                { lockAndZeroize() },
+                ADMIN_RAM_IDLE_TIMEOUT_MS,
+                TimeUnit.MILLISECONDS
+            )
+        }
+
         fun hasEncryptedAdminKeyOnDevice(context: Context): Boolean {
             val file = getVaultFile(context)
             return file.exists() && file.isFile && file.length() > (1 + ADMIN_SALT_BYTES + ADMIN_IV_BYTES + 16)
         }
 
         fun isUnlockedInRam(): Boolean = synchronized(ramLock) {
+            evictIfIdleLocked()
             unlockedAdminEd25519PrivKey32?.size == 32
         }
 
         fun getUnlockedPublicKeyB64u(): String? = synchronized(ramLock) {
+            evictIfIdleLocked()
             unlockedAdminEd25519PubKeyB64u
         }
 
@@ -774,6 +820,7 @@ class TdLibSinglePassUploader(
                     unlockedAdminEd25519PrivKey32?.let { Arrays.fill(it, 0.toByte()) }
                     unlockedAdminEd25519PrivKey32 = privBytes.copyOf()
                     unlockedAdminEd25519PubKeyB64u = pubB64u
+                    scheduleAutoLockLocked()
                 }
                 return pubB64u
             } finally {
@@ -829,6 +876,7 @@ class TdLibSinglePassUploader(
                     unlockedAdminEd25519PrivKey32?.let { Arrays.fill(it, 0.toByte()) }
                     unlockedAdminEd25519PrivKey32 = decrypted
                     unlockedAdminEd25519PubKeyB64u = pubB64u
+                    scheduleAutoLockLocked()
                     handedOff = true
                 }
                 return pubB64u
@@ -851,10 +899,12 @@ class TdLibSinglePassUploader(
             nonce: String
         ): String {
             val privCopy = synchronized(ramLock) {
+                evictIfIdleLocked()
                 val current = unlockedAdminEd25519PrivKey32
                     ?: throw IllegalStateException(
                         "Admin-Ed25519-Key ist gesperrt. Bitte zuerst lokal per Passphrase auf dem Admin-Handy entsperren."
                     )
+                scheduleAutoLockLocked()
                 current.copyOf()
             }
             try {
@@ -876,9 +926,7 @@ class TdLibSinglePassUploader(
          */
         fun lockAndZeroize() {
             synchronized(ramLock) {
-                unlockedAdminEd25519PrivKey32?.let { Arrays.fill(it, 0.toByte()) }
-                unlockedAdminEd25519PrivKey32 = null
-                unlockedAdminEd25519PubKeyB64u = null
+                zeroizeLocked()
             }
         }
 
@@ -1097,7 +1145,13 @@ class TdLibSinglePassUploader(
             }
         } catch (e: TeleportKeystoreVault.Companion.ClockNotSyncedException) {
             throw e
-        } catch (_e: Exception) {
+        } catch (e: Exception) {
+            if (!keystoreVault.isClockSyncedForKeystore()) {
+                throw TeleportKeystoreVault.Companion.ClockNotSyncedException(
+                    "Checkpoint-Keystore-Fehler bei unsynchronisierter Geräteuhr – kein Datenverlust."
+                )
+            }
+            Log.w(TAG, "Failed to decrypt upload checkpoint for jobId=$jobId (${e.javaClass.simpleName})")
             null
         }
     }
@@ -1111,12 +1165,13 @@ class TdLibSinglePassUploader(
 
     fun listActiveCheckpoints(): List<UploadResumeCheckpoint> {
         val files = checkpointDirectory.listFiles() ?: return emptyList()
+        val cpFiles = files.filter { it.isFile && it.name.startsWith("cp_") && it.name.endsWith(".enc") }
+        if (cpFiles.isEmpty()) return emptyList()
+        keystoreVault.ensureClockValidForExternalKeystore()
         val list = ArrayList<UploadResumeCheckpoint>()
-        for (f in files) {
-            if (f.isFile && f.name.startsWith("cp_") && f.name.endsWith(".enc")) {
-                val jobId = f.name.removePrefix("cp_").removeSuffix(".enc")
-                loadEncryptedCheckpoint(jobId)?.let { list.add(it) }
-            }
+        for (f in cpFiles) {
+            val jobId = f.name.removePrefix("cp_").removeSuffix(".enc")
+            loadEncryptedCheckpoint(jobId)?.let { list.add(it) }
         }
         return list.sortedByDescending { it.updatedAtMs }
     }

@@ -294,10 +294,12 @@ export async function xcryptCtrAtOffset(
 
     // Contract §3.1: WebCrypto length: 128 matches full 128-bit BE Conscrypt AES/CTR/NoPadding
     const encrypted = new Uint8Array(
-      await crypto.subtle.encrypt(
-        { name: 'AES-CTR', counter: toArrayBuffer(counterBlock), length: 128 },
-        cryptoKey,
-        toArrayBuffer(inputBytes)
+      await withExactSecretBuffer(inputBytes, (inputBuf) =>
+        crypto.subtle.encrypt(
+          { name: 'AES-CTR', counter: toArrayBuffer(counterBlock), length: 128 },
+          cryptoKey,
+          inputBuf
+        )
       )
     );
     if (intraBlockSkip === 0) {

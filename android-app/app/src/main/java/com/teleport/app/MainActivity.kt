@@ -89,7 +89,7 @@ class MainActivity : Activity() {
         const val LOCAL_ASSET_ORIGIN = "https://$LOCAL_ASSET_DOMAIN"
         const val LOCAL_SHELL_INDEX_URL = "$LOCAL_ASSET_ORIGIN/shell/index.html"
         private const val PREFS_TDLIB_STATE = "teleport_native_tdlib_state"
-        private const val PREF_TDLIB_AUTHORIZED = "tdlib_is_authorized"
+        private const val PREF_TDLIB_SESSION_READY = "tdlib_is_authorized"
         private const val PREF_TDLIB_QR_LINK = "tdlib_pending_qr_link"
         private const val PREF_NOTIF_PERM_REQUESTED = "post_notifications_requested_once"
         private const val REQUEST_CODE_SAF_VIDEO_PICK = 9401
@@ -385,7 +385,7 @@ class MainActivity : Activity() {
     private fun setTdlibNativeAuthorized(authorized: Boolean) {
         getSharedPreferences(PREFS_TDLIB_STATE, Context.MODE_PRIVATE)
             .edit()
-            .putBoolean(PREF_TDLIB_AUTHORIZED, authorized)
+            .putBoolean(PREF_TDLIB_SESSION_READY, authorized)
             .apply()
     }
 
@@ -1166,7 +1166,16 @@ class MainActivity : Activity() {
                     break
                 }
                 val finalRes = lastRes ?: return@launch
-                if (showFeedbackOnError && finalRes.status == "error") {
+                if (finalRes.status == "clock_not_synced") {
+                    scheduleClockSyncBootstrapRetry()
+                    if (showFeedbackOnError && !isFinishing && !isDestroyed) {
+                        Toast.makeText(
+                            this@MainActivity,
+                            "Geräteuhr wird noch synchronisiert (Pre-NTP) – Katalog-Sync startet danach automatisch.",
+                            Toast.LENGTH_LONG
+                        ).show()
+                    }
+                } else if (showFeedbackOnError && finalRes.status == "error") {
                     val translated = TeleportErrorTranslator.translateApiError(
                         statusCode = finalRes.httpStatusCode,
                         errorCode = finalRes.errorCode,
@@ -1185,6 +1194,15 @@ class MainActivity : Activity() {
                         this@MainActivity,
                         "Katalog synchronisiert (${formatCountDe(finalRes.totalCatalogCount)} Titel).",
                         Toast.LENGTH_SHORT
+                    ).show()
+                }
+            } catch (_clockErr: ClockNotSyncedException) {
+                scheduleClockSyncBootstrapRetry()
+                if (showFeedbackOnError && !isFinishing && !isDestroyed) {
+                    Toast.makeText(
+                        this@MainActivity,
+                        "Geräteuhr wird noch synchronisiert (Pre-NTP) – Katalog-Sync startet danach automatisch.",
+                        Toast.LENGTH_LONG
                     ).show()
                 }
             } catch (e: Exception) {
@@ -1912,6 +1930,18 @@ class MainActivity : Activity() {
                             backgroundContinueBtn.text = "Mediathek mit bisherigem Stand öffnen"
                             retrySyncBtn.requestFocus()
                         }
+                        "clock_not_synced" -> {
+                            scheduleClockSyncBootstrapRetry()
+                            syncProgressBar.isIndeterminate = false
+                            phaseLabelView.setTextColor(Color.parseColor("#FBBF24"))
+                            phaseLabelView.text = "Warte auf Uhrzeit-Sync (Pre-NTP)"
+                            errorBannerView.text = res.errorMessage
+                                ?: "Geräteuhr noch nicht synchronisiert (Pre-NTP) – bitte in wenigen Sekunden erneut versuchen."
+                            errorBannerView.visibility = View.VISIBLE
+                            retrySyncBtn.visibility = View.VISIBLE
+                            backgroundContinueBtn.text = "Mediathek mit bisherigem Stand öffnen"
+                            retrySyncBtn.requestFocus()
+                        }
                         else -> {
                             syncProgressBar.isIndeterminate = false
                             val translated = TeleportErrorTranslator.translateApiError(
@@ -1941,6 +1971,19 @@ class MainActivity : Activity() {
                     }
                     break
                 }
+            } catch (_clockErr: ClockNotSyncedException) {
+                if (!isActive || isFinishing || isDestroyed) return@launch
+                initialSyncActive = false
+                updateKeepScreenOnFlag()
+                scheduleClockSyncBootstrapRetry()
+                syncProgressBar.isIndeterminate = false
+                phaseLabelView.setTextColor(Color.parseColor("#FBBF24"))
+                phaseLabelView.text = "Warte auf Uhrzeit-Sync (Pre-NTP)"
+                errorBannerView.text = "Geräteuhr noch nicht synchronisiert (Pre-NTP) – bitte in wenigen Sekunden erneut versuchen."
+                errorBannerView.visibility = View.VISIBLE
+                retrySyncBtn.visibility = View.VISIBLE
+                backgroundContinueBtn.text = "Mediathek mit bisherigem Stand öffnen"
+                retrySyncBtn.requestFocus()
             } catch (e: Exception) {
                 if (!isActive || isFinishing || isDestroyed) return@launch
                 initialSyncActive = false
@@ -2387,6 +2430,8 @@ class MainActivity : Activity() {
                     ServerConfigStore.getActiveUrl(this@MainActivity)
                 ) ?: configuredServerOrigin
                 val nextOrigin = ServerConfigStore.extractOrigin(normalized)
+                var tofuResetClockNotSynced = false
+                var tofuResetFailureMsg: String? = null
                 if (ok &&
                     !previousOrigin.isNullOrBlank() &&
                     !ServerConfigStore.isOfflineOrigin(previousOrigin) &&
@@ -2396,17 +2441,31 @@ class MainActivity : Activity() {
                     try {
                         keystoreVault.resetTofuPinForServerSwitch()
                     } catch (_clockErr: ClockNotSyncedException) {
-                        // Clock not yet synced; TOFU pin reset will not crash or wipe vault
-                    } catch (_e: Exception) {}
+                        tofuResetClockNotSynced = true
+                        tofuResetFailureMsg =
+                            "Geräteuhr noch nicht synchronisiert (Pre-NTP) – TOFU-Pin konnte für den Server-Wechsel noch nicht zurückgesetzt werden. Bitte in wenigen Sekunden erneut verbinden."
+                    } catch (e: Exception) {
+                        tofuResetFailureMsg =
+                            "TOFU-Schlüssel-Pin konnte für den Server-Wechsel nicht zurückgesetzt werden (${e.javaClass.simpleName}). Bitte erneut versuchen."
+                    }
                 }
                 mainHandler.post {
                     if (isFinishing || isDestroyed || setupOverlay.visibility != View.VISIBLE) return@post
                     connectBtn.isEnabled = true
-                    if (ok) {
+                    if (ok && tofuResetFailureMsg == null) {
                         ServerConfigStore.saveActiveUrl(this@MainActivity, normalized)
                         configuredServerOrigin = nextOrigin
                         Toast.makeText(this@MainActivity, "Server geprüft ✓ — weiter zu Schritt 2 …", Toast.LENGTH_SHORT).show()
                         loadTelePortUrl(normalized, autoStartWizardIfUnpaired = true)
+                    } else if (ok && tofuResetFailureMsg != null) {
+                        if (tofuResetClockNotSynced) {
+                            scheduleClockSyncBootstrapRetry()
+                        }
+                        setupBotStartBtn.visibility = View.GONE
+                        feedbackText.setTextColor(
+                            Color.parseColor(if (tofuResetClockNotSynced) "#FBBF24" else "#F87171")
+                        )
+                        feedbackText.text = tofuResetFailureMsg
                     } else {
                         val translated = TeleportErrorTranslator.translateMessage(
                             rawMessage = msg,
@@ -3991,16 +4050,34 @@ class MainActivity : Activity() {
             }
             checkpointsContainer.addView(loadingView)
             activityScope.launch {
+                var checkpointsClockNotSynced = false
                 val checkpoints = withContext(Dispatchers.IO) {
-                    try {
-                        uploader.listActiveCheckpoints()
-                    } catch (_e: Exception) {
+                    if (!keystoreVault.isClockSyncedForKeystore()) {
+                        checkpointsClockNotSynced = true
                         emptyList()
+                    } else {
+                        try {
+                            uploader.listActiveCheckpoints()
+                        } catch (_clockErr: ClockNotSyncedException) {
+                            checkpointsClockNotSynced = true
+                            emptyList()
+                        } catch (_e: Exception) {
+                            emptyList()
+                        }
                     }
                 }
                 if (isFinishing || isDestroyed || !dialog.isShowing) return@launch
                 checkpointsContainer.removeAllViews()
-                if (checkpoints.isEmpty()) {
+                if (checkpointsClockNotSynced) {
+                    scheduleClockSyncBootstrapRetry()
+                    val clockSyncCpView = TextView(this@MainActivity).apply {
+                        text = "Geräteuhr wird noch synchronisiert (Pre-NTP) – offene Checkpoints sind sicher gespeichert und verfügbar, sobald NTP/Server-Zeit steht."
+                        setTextColor(Color.parseColor("#FBBF24"))
+                        textSize = 13f
+                        setPadding(0, dp(2), 0, dp(8))
+                    }
+                    checkpointsContainer.addView(clockSyncCpView)
+                } else if (checkpoints.isEmpty()) {
                     val emptyCpView = TextView(this@MainActivity).apply {
                         text = "Keine offenen Resume-Checkpoints vorhanden."
                         setTextColor(Color.parseColor("#94A3B8"))
@@ -4023,17 +4100,27 @@ class MainActivity : Activity() {
                         val resumeBtn = createCinemaButton("Checkpoint fortsetzen (${cp.jobId.take(18)})", primary = true) {
                             resumeBtnRef?.isEnabled = false
                             activityScope.launch {
-                                val resumed = withContext(Dispatchers.IO) {
+                                val resumeResult = withContext(Dispatchers.IO) {
                                     resumeUploadCheckpointById(cp.jobId)
                                 }
                                 if (isFinishing || isDestroyed) return@launch
                                 resumeBtnRef?.isEnabled = true
-                                if (resumed) {
-                                    Toast.makeText(this@MainActivity, "Checkpoint ${cp.jobId} wird fortgesetzt ✓", Toast.LENGTH_SHORT).show()
-                                    dialog.dismiss()
-                                } else {
-                                    Toast.makeText(this@MainActivity, "Checkpoint ${cp.jobId} konnte nicht geladen werden.", Toast.LENGTH_LONG).show()
-                                    reloadCheckpointsInPlace()
+                                when (resumeResult) {
+                                    CheckpointResumeResult.RESUMED -> {
+                                        Toast.makeText(this@MainActivity, "Checkpoint ${cp.jobId} wird fortgesetzt ✓", Toast.LENGTH_SHORT).show()
+                                        dialog.dismiss()
+                                    }
+                                    CheckpointResumeResult.CLOCK_NOT_SYNCED -> {
+                                        Toast.makeText(
+                                            this@MainActivity,
+                                            "Geräteuhr noch nicht synchronisiert (Pre-NTP) – Checkpoint bleibt gesichert, bitte in wenigen Sekunden erneut fortsetzen.",
+                                            Toast.LENGTH_LONG
+                                        ).show()
+                                    }
+                                    CheckpointResumeResult.NOT_FOUND_OR_INVALID -> {
+                                        Toast.makeText(this@MainActivity, "Checkpoint ${cp.jobId} konnte nicht geladen werden.", Toast.LENGTH_LONG).show()
+                                        reloadCheckpointsInPlace()
+                                    }
                                 }
                             }
                         }
@@ -4550,24 +4637,36 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun resumeUploadCheckpointById(jobId: String): Boolean {
+    private enum class CheckpointResumeResult {
+        RESUMED,
+        NOT_FOUND_OR_INVALID,
+        CLOCK_NOT_SYNCED
+    }
+
+    private fun resumeUploadCheckpointById(jobId: String): CheckpointResumeResult {
+        if (!keystoreVault.isClockSyncedForKeystore()) {
+            scheduleClockSyncBootstrapRetry()
+            return CheckpointResumeResult.CLOCK_NOT_SYNCED
+        }
         val uploader = TdLibSinglePassUploader(this)
-        val cp = try {
-            uploader.loadEncryptedCheckpoint(jobId)
+        return try {
+            val cp = uploader.loadEncryptedCheckpoint(jobId)
+                ?: return CheckpointResumeResult.NOT_FOUND_OR_INVALID
+            val wifiOnly = TdLibUploadWorker.isWifiOnlyRequired(this)
+            val resumedSpec = cp.toUploadJobSpec(
+                rateLimitOverrideKbps = TdLibUploadWorker.getUploadRateLimitKbps(this)
+            )
+            requestPostNotificationsPermissionIfNeeded()
+            TdLibUploadWorker.enqueueUploadJob(
+                context = this,
+                spec = resumedSpec,
+                requireUnmeteredWifiOverride = wifiOnly
+            )
+            CheckpointResumeResult.RESUMED
         } catch (_clockErr: ClockNotSyncedException) {
-            return false
-        } ?: return false
-        val wifiOnly = TdLibUploadWorker.isWifiOnlyRequired(this)
-        val resumedSpec = cp.toUploadJobSpec(
-            rateLimitOverrideKbps = TdLibUploadWorker.getUploadRateLimitKbps(this)
-        )
-        requestPostNotificationsPermissionIfNeeded()
-        TdLibUploadWorker.enqueueUploadJob(
-            context = this,
-            spec = resumedSpec,
-            requireUnmeteredWifiOverride = wifiOnly
-        )
-        return true
+            scheduleClockSyncBootstrapRetry()
+            CheckpointResumeResult.CLOCK_NOT_SYNCED
+        }
     }
 
     private fun openSafeExternalIntent(url: String, isTelegram: Boolean = false, isOtpAuth: Boolean = false) {
@@ -5720,8 +5819,14 @@ class MainActivity : Activity() {
                 scheduleClockSyncBootstrapRetry()
                 return clockNotSyncedBridgeJson()
             }
-            val ok = resumeUploadCheckpointById(id)
-            return JSONObject().put("ok", ok).put("job_id", id).toString()
+            return when (resumeUploadCheckpointById(id)) {
+                CheckpointResumeResult.RESUMED ->
+                    JSONObject().put("ok", true).put("job_id", id).toString()
+                CheckpointResumeResult.CLOCK_NOT_SYNCED ->
+                    clockNotSyncedBridgeJson()
+                CheckpointResumeResult.NOT_FOUND_OR_INVALID ->
+                    JSONObject().put("ok", false).put("job_id", id).put("error", "Checkpoint nicht gefunden oder ungültig.").toString()
+            }
         }
 
         /**

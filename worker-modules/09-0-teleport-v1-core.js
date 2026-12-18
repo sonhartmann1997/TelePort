@@ -971,8 +971,15 @@ async function tpV1ResolveActiveBotUsername(env) {
         };
         return uname;
       }
+    } else {
+      console.warn(`[tpV1ResolveActiveBotUsername] Telegram getMe HTTP ${res.status}`);
     }
-  } catch {}
+  } catch (err) {
+    console.warn(
+      "[tpV1ResolveActiveBotUsername] Telegram getMe failed:",
+      String(err?.message || err || "unknown").replace(/bot\d+:[A-Za-z0-9_-]+/gi, "bot[REDACTED]")
+    );
+  }
   return (
     (tpV1BotUsernameCache.tokenSig === tokenPrefix ? tpV1BotUsernameCache.username : "") ||
     envFallback
@@ -1470,7 +1477,11 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
         d1: "ok",
         server_time_ms: Date.now(),
       });
-    } catch {
+    } catch (err) {
+      console.warn(
+        "[/health D1 ping]:",
+        String(err?.message || err || "unknown")
+      );
       return tpV1JsonResponse(
         request,
         url,
@@ -1616,13 +1627,20 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
       await tpV2RedeemInviteToken(rawDb, env, verifiedTg.startParam, verifiedTelegramId);
     }
 
+    const requestedDeviceId = String(
+      body?.device_id ||
+        request.headers.get("X-Device-Id") ||
+        request.headers.get("X-TP-Device-Id") ||
+        ""
+    ).trim();
+
     const fetchAuthSummaryRow = async () => {
       if (typeof countD1Subrequest === "function") countD1Subrequest();
       return await rawDb
         .prepare(
-          "SELECT u.user_hash, u.role, u.status, m.db_epoch_id, m.current_key_version, m.min_write_key_version, (SELECT COUNT(1) FROM user_devices d WHERE d.user_hash = u.user_hash AND d.revoked_at IS NULL) AS active_device_count, (SELECT COUNT(1) FROM key_envelopes k WHERE k.user_hash = u.user_hash AND k.key_version = COALESCE(m.current_key_version, 1) AND k.status = 'active') AS active_key_count, (SELECT COUNT(1) FROM key_envelopes) AS total_key_envelopes FROM allowed_users u LEFT JOIN system_meta m ON m.id = 1 WHERE u.user_hash = ?1"
+          "SELECT u.user_hash, u.role, u.status, m.db_epoch_id, m.current_key_version, m.min_write_key_version, (SELECT COUNT(1) FROM user_devices d WHERE d.user_hash = u.user_hash AND d.revoked_at IS NULL) AS active_device_count, CASE WHEN ?2 != '' THEN (SELECT COUNT(1) FROM user_devices d WHERE d.user_hash = u.user_hash AND d.device_id = ?2 AND d.revoked_at IS NULL) ELSE 0 END AS this_device_registered, (SELECT COUNT(1) FROM key_envelopes k WHERE k.user_hash = u.user_hash AND k.key_version = COALESCE(m.current_key_version, 1) AND k.status = 'active') AS active_key_count, (SELECT COUNT(1) FROM key_envelopes) AS total_key_envelopes FROM allowed_users u LEFT JOIN system_meta m ON m.id = 1 WHERE u.user_hash = ?1"
         )
-        .bind(userHash)
+        .bind(userHash, requestedDeviceId)
         .first();
     };
 
@@ -1656,6 +1674,7 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
     }
 
     const activeDevices = Number(row.active_device_count || 0);
+    const thisDeviceRegistered = Number(row.this_device_registered || 0) > 0;
     const totalKeyEnvelopes = Number(row.total_key_envelopes || 0);
     const hasKeyVersion1 = totalKeyEnvelopes > 0;
     const needsBootstrap =
@@ -1664,7 +1683,7 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
     const sessionToken = await tpV1SignToken(env, "tp1s", {
       uh: userHash,
       role: row.role,
-      did: String(body?.device_id || ""),
+      did: requestedDeviceId,
       tma: 1,
       exp: expiresAt,
     });
@@ -1680,6 +1699,7 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
       current_key_version: Number(row.current_key_version || 1),
       min_write_key_version: Number(row.min_write_key_version || 1),
       active_device_count: activeDevices,
+      device_registered: thisDeviceRegistered,
       has_key_version_1: hasKeyVersion1,
       needs_bootstrap: needsBootstrap,
     });
@@ -3069,6 +3089,7 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
       .all();
 
     let wrappedUserKey = "";
+    let deviceRegistered = false;
     if (deviceId && deviceId !== "*") {
       if (typeof countD1Subrequest === "function") countD1Subrequest();
       const devRow = await rawDb
@@ -3077,6 +3098,7 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
         )
         .bind(caller.user_hash, deviceId)
         .first();
+      deviceRegistered = Boolean(devRow);
       wrappedUserKey = String(devRow?.wrapped_user_key_b64u || "");
     }
 
@@ -3084,6 +3106,7 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
       ok: true,
       user_hash: caller.user_hash,
       device_id: deviceId,
+      device_registered: deviceRegistered,
       db_epoch_id: caller.db_epoch_id,
       current_key_version: caller.current_key_version,
       min_write_key_version: caller.min_write_key_version,
