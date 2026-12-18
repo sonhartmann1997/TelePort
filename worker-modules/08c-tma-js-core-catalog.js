@@ -5554,55 +5554,41 @@
         if (isAuth) {
           stopBotCodePollClient();
           bodyHtml += '<div class="panel-box" style="border-color:rgba(16,185,129,0.35)">' +
-            '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:8px">' +
-              '<div class="ui-inline" style="font-size:14px;font-weight:800;color:#34d399">' + uiIcoClient("check", "ui-ico-sm") + 'Angemeldet ' + (u.tgUsername ? ('als @' + esc(u.tgUsername)) : ('(ID: ' + esc(u.telegramId) + ')')) + '</div>' +
-              '<span class="ui-inline' + (u.isVip ? '' : ' account-tier-pill-std') + '" style="font-size:11px;font-weight:800;padding:2px 8px;border-radius:999px;' + (u.isVip ? 'background:rgba(251,191,36,0.18);color:#fbbf24;border:1px solid rgba(251,191,36,0.4)' : '') + '">' +
-                (u.isVip ? (uiIcoClient("star", "ui-ico-xs") + 'VIP Aktiv') : 'Standard-Konto') +
-              '</span>' +
-            '</div>' +
-            '<div class="account-info-grid">' +
-              '<div class="ui-inline">' + uiIcoClient("user", "ui-ico-xs") + '<b>Telegram-ID:</b> ' + esc(u.telegramId) + '</div>' +
-              '<div class="ui-inline">' + uiIcoClient("lock", "ui-ico-xs") + '<b>Web-Login:</b> ' + (u.hasPasswordAccount ? ('<span style="color:#34d399"><b>' + esc(u.customUsername) + '</b></span>') : '<span style="color:#fbbf24">Noch kein Passwort</span>') + '</div>' +
-              '<div class="ui-inline">' + uiIcoClient("shield", "ui-ico-xs") + '<b>2FA-Schutz:</b> ' + (u.totpEnabled ? '<span class="ui-inline" style="color:#34d399;font-weight:800">' + uiIcoClient("dot", "ui-ico-xs") + 'Aktiv</span>' : '<span style="color:var(--muted)">Optional</span>') + '</div>' +
-              (u.isAdmin ? '<div class="ui-inline">' + uiIcoClient("crown", "ui-ico-xs") + '<b>Rolle:</b> <span style="color:#f87171;font-weight:800">Administrator</span></div>' : '') +
-            '</div>' +
-            '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-top:10px">' +
-              '<div style="display:flex;gap:6px;flex-wrap:wrap">' +
-                '<button type="button" class="btn ' + (isSecOpen ? 'active' : 'blue') + '" onclick="toggleAccountSecurityDrawerClient()">' + uiIcoClient("settings", "ui-ico-sm") + 'Passwort &amp; 2FA ' + (isSecOpen ? '▴' : '▾') + '</button>' +
-                (u.isAdmin ? '<button class="btn amber" onclick="closeAccountModalClient(false);loadAdminPanelView()">' + uiIcoClient("crown", "ui-ico-sm") + 'Admin-Werkzeuge</button>' : '') +
+            '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:10px">' +
+              '<div class="ui-inline" style="font-size:15px;font-weight:800;color:#34d399">' + uiIcoClient("check", "ui-ico-sm") + (u.tgUsername ? ('@' + esc(u.tgUsername)) : ('ID ' + esc(u.telegramId))) + '</div>' +
+              '<div style="display:flex;gap:6px;align-items:center">' +
+                (u.isVip ? '<span class="ui-inline" style="font-size:11px;font-weight:800;padding:2px 8px;border-radius:999px;background:rgba(251,191,36,0.18);color:#fbbf24;border:1px solid rgba(251,191,36,0.4)">' + uiIcoClient("star", "ui-ico-xs") + 'VIP</span>' : '') +
+                (u.isAdmin ? '<span style="font-size:11px;font-weight:800;padding:2px 8px;border-radius:999px;background:rgba(248,113,113,0.16);color:#f87171;border:1px solid rgba(248,113,113,0.4)">Admin</span>' : '') +
               '</div>' +
-              '<button class="btn danger" onclick="logoutWebSession()">' + uiIcoClient("logout", "ui-ico-sm") + 'Abmelden</button>' +
             '</div>' +
-          '</div>' +
-          '<div class="panel-box" style="border-color:rgba(16,185,129,0.42);background:rgba(16,185,129,0.06)">' +
-            '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:6px">' +
-              '<div class="ui-inline" style="font-size:13px;font-weight:800;color:#34d399">' + uiIcoClient("shield", "ui-ico-sm") + 'TelePort-V1 E2E-Gerätekopplung (8-stelliger SAS-Code)</div>' +
-              '<span style="font-size:10.5px;font-weight:800;padding:2px 8px;border-radius:999px;background:rgba(16,185,129,0.16);color:#34d399;border:1px solid rgba(52,211,153,0.38)">X25519 + SAS</span>' +
-            '</div>' +
-            '<p style="font-size:11.5px;color:var(--muted);line-height:1.45;margin:0 0 10px 0">' +
-              (isTvDev
-                ? 'Kopple diesen Fernseher per <b>8-stelligem V1-SAS-Code</b> direkt mit deinem Smartphone. Alle <code>Live-App-Keys</code> &amp; dein <code>User-Private-Key</code> werden Ende-zu-Ende-verschlüsselt übertragen.'
-                : 'Verbinde deinen Fire TV / Android TV oder eine Zweit-PWA über den <b>8-stelligen TelePort-V1-SAS-Code</b> (inkl. 5-stelligem Sicherheitsvergleich), damit das Zielgerät die verschlüsselte V1-Mediathek entschlüsseln kann.') +
-            '</p>' +
             '<div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">' +
-              (!isTvDev ? (
-                '<button type="button" class="btn green" onclick="openTeleportV1FromAccountModalClient(\\'pair_phone\\')">' + uiIcoClient("tv", "ui-ico-sm") + 'Fernseher verbinden (8-stellig)</button>' +
-                '<button type="button" class="btn blue" onclick="openTeleportV1FromAccountModalClient(\\'pair_tv\\')">' + uiIcoClient("phone", "ui-ico-sm") + 'Dieses Gerät als TV/PWA koppeln</button>'
-              ) : (
-                '<button type="button" class="btn green" onclick="openTeleportV1FromAccountModalClient(\\'pair_tv\\')">' + uiIcoClient("tv", "ui-ico-sm") + '8-stelligen V1-SAS-Code erzeugen</button>'
-              )) +
-              '<button type="button" class="btn" onclick="openTeleportV1FromAccountModalClient(\\'devices\\')">' + uiIcoClient("shield", "ui-ico-sm") + 'Meine Geräte &amp; Backup</button>' +
-              '<button type="button" class="btn ' + (isTgApiOpen ? 'active' : '') + '" onclick="toggleAccountTgApiDrawerClient()">' + uiIcoClient("key", "ui-ico-sm") + '⚙️ Telegram Client-API (api_id / api_hash) ' + (isTgApiOpen ? '▴' : '▾') + '</button>' +
+              (!isTvDev
+                ? '<button type="button" class="btn green" onclick="openTeleportV1FromAccountModalClient(\\'pair_phone\\')">' + uiIcoClient("tv", "ui-ico-sm") + 'TV / Gerät verbinden</button>'
+                : '<button type="button" class="btn green" onclick="openTeleportV1FromAccountModalClient(\\'pair_tv\\')">' + uiIcoClient("tv", "ui-ico-sm") + 'Kopplungs-Code anzeigen</button>') +
+              '<button type="button" class="btn ' + (isSecOpen ? 'active' : 'blue') + '" onclick="toggleAccountSecurityDrawerClient()">' + uiIcoClient("lock", "ui-ico-sm") + 'Login &amp; 2FA ' + (isSecOpen ? '▴' : '▾') + '</button>' +
+              '<button type="button" class="btn danger" style="margin-left:auto" onclick="logoutWebSession()">' + uiIcoClient("logout", "ui-ico-sm") + 'Abmelden</button>' +
             '</div>' +
           '</div>' +
-          (isTgApiOpen ? (
-            '<div id="tpTgApiCredsMountAccount">' +
-              (typeof renderTgApiCredentialsCardHtmlClient === "function" ? renderTgApiCredentialsCardHtmlClient("account") : '') +
+          '<details class="panel-box" style="padding:10px 12px"' + (isTgApiOpen ? ' open' : '') + '>' +
+            '<summary style="cursor:pointer;font-size:12.5px;font-weight:700;color:var(--muted);list-style:none;display:flex;justify-content:space-between;align-items:center">' +
+              '<span>⚙️ Erweitert (Geräte, API &amp; Admin)</span>' +
+              '<span style="font-size:11px;opacity:0.75">Aufklappen ▾</span>' +
+            '</summary>' +
+            '<div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-top:10px">' +
+              (!isTvDev ? '<button type="button" class="btn" onclick="openTeleportV1FromAccountModalClient(\\'pair_tv\\')">' + uiIcoClient("phone", "ui-ico-sm") + 'Dieses Gerät koppeln</button>' : '') +
+              '<button type="button" class="btn" onclick="openTeleportV1FromAccountModalClient(\\'devices\\')">' + uiIcoClient("shield", "ui-ico-sm") + 'Meine Geräte &amp; Schlüssel</button>' +
+              '<button type="button" class="btn ' + (isTgApiOpen ? 'active' : '') + '" onclick="toggleAccountTgApiDrawerClient()">' + uiIcoClient("key", "ui-ico-sm") + 'Telegram API ' + (isTgApiOpen ? '▴' : '▾') + '</button>' +
+              (u.isAdmin ? '<button type="button" class="btn amber" onclick="closeAccountModalClient(false);loadAdminPanelView()">' + uiIcoClient("crown", "ui-ico-sm") + 'Admin-Werkzeuge</button>' : '') +
             '</div>' +
-            '<div id="tpLocalTmdbFallbackMountAccount">' +
-              (typeof renderLocalTmdbFallbackCardHtmlClient === "function" ? renderLocalTmdbFallbackCardHtmlClient("account") : '') +
-            '</div>'
-          ) : '');
+            (isTgApiOpen ? (
+              '<div id="tpTgApiCredsMountAccount" style="margin-top:10px">' +
+                (typeof renderTgApiCredentialsCardHtmlClient === "function" ? renderTgApiCredentialsCardHtmlClient("account") : '') +
+              '</div>' +
+              '<div id="tpLocalTmdbFallbackMountAccount" style="margin-top:8px">' +
+                (typeof renderLocalTmdbFallbackCardHtmlClient === "function" ? renderLocalTmdbFallbackCardHtmlClient("account") : '') +
+              '</div>'
+            ) : '') +
+          '</details>';
         } else {
           const tvPairBoxHtml =
             '<div style="background:rgba(16,185,129,0.08);border:1px solid rgba(52,211,153,0.42);border-radius:10px;padding:11px">' +
@@ -5718,26 +5704,16 @@
           '</div>';
         }
 
-          bodyHtml += '<div class="panel-box" style="border-color:rgba(239,68,68,0.42);background:rgba(239,68,68,0.06)">' +
-            '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:6px">' +
-              '<div class="ui-inline" style="font-size:13px;font-weight:800;color:#fca5a5">' + uiIcoClient("shield", "ui-ico-sm") + 'Session &amp; Gerät komplett zurücksetzen</div>' +
-              '<span style="font-size:10.5px;font-weight:800;padding:2px 8px;border-radius:999px;background:rgba(239,68,68,0.18);color:#fca5a5;border:1px solid rgba(239,68,68,0.45)">WARNSTUFE</span>' +
+          bodyHtml += '<div class="panel-box" style="border-color:rgba(239,68,68,0.35);background:rgba(239,68,68,0.05);padding:10px 12px">' +
+            '<div id="tpFullResetStep1" style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap">' +
+              '<span style="font-size:12px;color:var(--muted)">Probleme beim Login oder Schlüssel?</span>' +
+              '<button type="button" class="btn danger" onclick="toggleAccountFullResetWarningClient(true)">🗑️ Gerät zurücksetzen</button>' +
             '</div>' +
-            '<p style="font-size:11.5px;color:var(--muted);line-height:1.45;margin:0 0 10px 0">' +
-              'Löscht auf <b>diesem Gerät</b> deinen Login, den lokalen Schlüsselbund (inkl. gepinntem Admin-Key / TOFU-Alarm) sowie alle zwischengespeicherten Katalog-Daten. Hilfreich bei Schlüssel-Wechsel oder Login-Problemen.' +
-            '</p>' +
-            '<div id="tpFullResetStep1">' +
-              '<button type="button" class="btn danger" onclick="toggleAccountFullResetWarningClient(true)">' + uiIcoClient("logout", "ui-ico-sm") + 'Session &amp; lokale Daten zurücksetzen…</button>' +
-            '</div>' +
-            '<div id="tpFullResetStep2" style="display:none;margin-top:8px;padding:10px;border-radius:8px;background:rgba(127,29,29,0.32);border:1px solid rgba(248,113,113,0.6)">' +
-              '<div style="font-size:12.5px;font-weight:800;color:#fecaca;margin-bottom:6px">⚠️ Achtung — Unwiderruflicher lokaler Reset:</div>' +
-              '<ul style="margin:0 0 10px 18px;padding:0;font-size:11.5px;color:#fee2e2;line-height:1.5">' +
-                '<li>Meldet dich sofort ab und löscht alle Session-Tokens (<code>localStorage</code> / <code>sessionStorage</code>).</li>' +
-                '<li>Entfernt lokale Schlüssel, Geräte-ID &amp; TOFU-Pin (<code>IndexedDB</code> / Telegram <code>SecureStorage</code>).</li>' +
-                '<li>Leert den lokalen Katalog- &amp; App-Cache — dein Konto &amp; deine Cloud-Datenbank bleiben auf dem Server erhalten.</li>' +
-              '</ul>' +
+            '<div id="tpFullResetStep2" style="display:none;padding:10px;border-radius:8px;background:rgba(127,29,29,0.35);border:1px solid rgba(248,113,113,0.6)">' +
+              '<div style="font-size:12.5px;font-weight:800;color:#fecaca;margin-bottom:4px">⚠️ Dieses Gerät komplett zurücksetzen?</div>' +
+              '<p style="margin:0 0 10px 0;font-size:11.5px;color:#fee2e2;line-height:1.45">Meldet dich hier ab und löscht alle lokalen Schlüssel &amp; Zwischendaten. Deine Daten in der Cloud bleiben sicher erhalten.</p>' +
               '<div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">' +
-                '<button type="button" id="tpFullResetConfirmBtn" class="btn danger" style="font-weight:800" onclick="executeFullLocalSessionResetClient()">🗑️ Ja, wirklich alles lokal zurücksetzen</button>' +
+                '<button type="button" id="tpFullResetConfirmBtn" class="btn danger" style="font-weight:800" onclick="executeFullLocalSessionResetClient()">Ja, jetzt zurücksetzen</button>' +
                 '<button type="button" class="btn" onclick="toggleAccountFullResetWarningClient(false)">Abbrechen</button>' +
               '</div>' +
               '<div id="tpFullResetFeedback" style="font-size:11.5px;color:#fde68a;margin-top:8px"></div>' +
