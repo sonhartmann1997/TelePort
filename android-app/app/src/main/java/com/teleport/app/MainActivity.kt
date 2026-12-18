@@ -2761,7 +2761,7 @@ class MainActivity : Activity() {
                 ).apply { topMargin = topGap }
             }
             actionRow.addView(connectBtn, mobileBtnLp(0))
-            val hasLocalKey = cachedPairedKeyringState || try {
+            val hasLocalKey = cachedPairedKeyringState == true || try {
                 keystoreVault.hasAnyLiveAppKey()
             } catch (_e: Exception) {
                 false
