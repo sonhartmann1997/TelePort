@@ -4441,7 +4441,7 @@ async function testRound25DeepHardening(): Promise<void> {
 
   // 2. Dynamic Worker bot-token redaction test (synthetic token built dynamically)
   {
-    const tgEngineJs = fs.readFileSync(path.join(rootDir, 'worker-modules/03-telegram-kv-engine.js'), 'utf8');
+    const tgEngineJs = readWorkerModuleGroup('03', rootDir);
     const fnStart = tgEngineJs.indexOf('function redactTelegramBotTokens(');
     const fnEnd = tgEngineJs.indexOf('function isGroupOrChannelChatId(', fnStart);
     assert.ok(fnStart > 0 && fnEnd > fnStart, '03-telegram-kv-engine.js must define redactTelegramBotTokens');
@@ -4982,7 +4982,7 @@ async function testRound27TmaIosErrorAndSecurityHardening(): Promise<void> {
     // Check unescaped ${...} inside HTML template literal (starting at `<!DOCTYPE html>` in 08a)
     const lines = raw.split(/\r?\n/);
     const startLineIdx =
-      file === '08a-tma-auth-shell.js'
+      file === '08a-tma-auth-shell.js' || file.startsWith('08a-1-')
         ? Math.max(0, lines.findIndex((l) => l.includes('<!DOCTYPE html>')))
         : 0;
     for (let i = startLineIdx; i < lines.length; i++) {
@@ -5005,7 +5005,7 @@ async function testRound27TmaIosErrorAndSecurityHardening(): Promise<void> {
     'src/mtproto/tma-vault.ts must contain ZERO .innerHTML/.outerHTML/.insertAdjacentHTML/document.write calls'
   );
 
-  const mod08a = fs.readFileSync(path.join(workerModulesDir, '08a-tma-auth-shell.js'), 'utf8');
+  const mod08a = readWorkerModuleGroup('08a', rootDir);
   const mod08b = readWorkerModuleGroup('08b', rootDir);
   const mod08c = readWorkerModuleGroup('08c', rootDir);
   const mod08f = readWorkerModuleGroup('08f', rootDir);
@@ -6982,7 +6982,7 @@ async function testItem15UnpairedBrowserOnboardingAndCallSuppression(): Promise<
 
   // 4. Static & VM verification of 08c offline QR SVG, 1-2-3 Start Card, 08k tv-sync suppression, 08a fast-reject, and 08j boot fix
   const coreSrc = readWorkerModuleGroup('08c');
-  const authShellSrc = fs.readFileSync(path.resolve(process.cwd(), 'worker-modules/08a-tma-auth-shell.js'), 'utf8');
+  const authShellSrc = readWorkerModuleGroup('08a');
   const spatialSrc = readWorkerModuleGroup('08k');
   const adminDiagSrc = readWorkerModuleGroup('08j');
   const vaultSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/mtproto/tma-vault.ts'), 'utf8');
