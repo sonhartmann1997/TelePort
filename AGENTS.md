@@ -40,16 +40,16 @@ Du bist Senior Fullstack-, Security-, Desktop- & Android-Engineer für **TelePor
 - **Kompatibilität & Sicherheit:** `minSdk = 24`, `targetSdk = 35`, BouncyCastle Low-Level X25519/Ed25519, eingebettete ISRG/GTS-Root-CAs, `setUserAuthenticationRequired(false)` im `TeleportKeystoreVault`, `ClockNotSyncedException` ohne Auto-Wipe bei Pre-NTP-Uhr, `FOREGROUND_SERVICE_TYPE_DATA_SYNC` hinter `SDK_INT >= Q` + `onTimeout()`, `android:allowBackup="false"`, `16-KB`-ELF-Alignment (`lib/arm64-v8a/*.so`), neutraler `MediaSession`-Titel „TelePort“.
 - **TDLib & Kotlin:** `TdApi.InputDocument`-Wrapper (`tdlib-android:core:0.1.4`, kein `ktx`), Rolling-Window `DeleteFile` + `OptimizeStorage(~350 MB)`, WorkManager-Uploads nur mit `KEY_JOB_ID` + `APPEND_OR_REPLACE`, WebView niemals `file:///` (immer `loadDataWithBaseURL`), keine `sealed class`-Subklassen über `typealias`, keine Expression-Body-`synchronized`-Funktionen mit frühem `return`, `@UnstableApi` für Media3-APIs/Tests.
 
-## 6. Modul-Landkarte (Exakte, KI-optimierte Pfade — 44 schlanke Worker-Module)
+## 6. Modul-Landkarte (Exakte, KI-optimierte Pfade — 49 schlanke Worker-Module + gesplittete MainActivity)
 - **Worker-Core & D1:**
-  - `worker-modules/04-d1-database.js` (D1-Schema & Single-Flight)
+  - `worker-modules/03a-telegram-bot-api-core.js`, `03b-telegram-delivery-topics.js`, `03c-telegram-kv-user-bundles.js`, `04-d1-database.js`, `05a-tmdb-api-client.js`, `05b-tmdb-trailers-telegraph.js`, `06a-bot-ui-cards-menus.js`, `06b-bot-ui-saved-lists.js`
   - `worker-modules/07a-webhook-bot-commands.js`, `07b-webhook-ingest-inbox.js`, `07c-webhook-history-scan-jobs.js`, `07d-webhook-router-dispatch.js` (Telegram Webhook)
   - `worker-modules/09-0a-teleport-v1-auth-bootstrap.js` (Auth, TMA-Session, Day-0-Bootstrap, Pairing Start/Lookup)
   - `worker-modules/09-0b-teleport-v1-pairing-devices-envelopes.js` (Pairing Commit/Poll, Devices, Envelopes, Key-Rotation, User-State OCC)
   - `worker-modules/09-0c-teleport-v1-catalog-admin-scheduled.js` (Delta-Sync, Admin-APIs, V1.5 Airlock/FloodWait, Scheduled Cleanup)
   - `worker-modules/09-1-teleport-v14-guards.js` (V1.4 Guards, Catalog-CAS, Delivery-Routing), `09-2-teleport-v20-community.js` (Profile, Wünsche, Gastpass)
 - **Web / TMA Frontend (alle `08*` schlank gesplittet, alphabetisch von `build-worker.mjs` assembliert):**
-  - Shell & CSS: `08a-tma-auth-shell.js`, `08b-1-tma-css-hero-player.js`, `08b-2-tma-css-detail-modals-tv.js`, `08b-3-tma-css-polish-body-shell.js`
+  - Shell & CSS: `08a-1-tma-auth-shell-base.js`, `08a-2-tma-css-cinema-vars.js`, `08b-1-tma-css-hero-player.js`, `08b-2-tma-css-detail-modals-tv.js`, `08b-3-tma-css-polish-body-shell.js`
   - Core, Auth, Keyring & Konto: `08c-1-tma-js-bootstrap-state-keyring.js`, `08c-2-tma-js-sidebar-filters-media.js`, `08c-3-tma-js-vault-auth-profiles.js`, `08c-4-tma-js-account-2fa-pairing.js`, `08c-5-tma-js-wishlist-grid-catalog.js`
   - Hero & Player: `08d-1-tma-js-hero-trailer-engine.js`, `08d-2-tma-js-hero-slider-controls.js`, `08d-3-tma-js-search-dropdown-cache.js`
   - Discover, Suche & Detail-Trailer: `08e-1-tma-js-discover-provider-filters.js`, `08e-2-tma-js-search-collections-grid.js`, `08e-3-tma-js-detail-stage-trailer.js`, `08e-4-tma-js-detail-similar-seasons.js`
@@ -60,4 +60,4 @@ Du bist Senior Fullstack-, Security-, Desktop- & Android-Engineer für **TelePor
   - Service Worker: `public/sw.js`
 - **Krypto, Komponenten & Scripts:** `src/crypto/teleport-crypto-v2.ts`, `src/crypto/teleport-keyring.ts`, `src/mtproto/tma-vault.ts`, `src/catalog/teleport-catalog-sync.ts`, `src/components/SeriesHealth.tsx`, `scripts/admin-ops.ts`, `scripts/import-catalog-bulk.ts`, `scripts/test-teleport-hardening.ts`, `scripts/simulate-concurrency-collisions.ts`, `tests/worker-v14-guards.test.ts`
 - **Desktop:** `tools/teleport-setup-flatpak/teleport_setup_studio.py`
-- **Android / Fire TV:** `android-app/app/src/main/java/com/teleport/app/` (`TelePortApplication.kt`, `MainActivity.kt`, `PlayerActivity.kt`, `SlabDataSource.kt`, `TdLibManager.kt`, `TdLibSinglePassUploader.kt`, `TdLibUploadWorker.kt`, `TeleportKeyringManager.kt`, `TeleportKeystoreVault.kt`, `TeleportLocalCatalogDb.kt`, `TeleportOfflineShellManager.kt`, `PlaybackSessionBridgeService.kt`, `WatchProgressSyncWorker.kt`)
+- **Android / Fire TV:** `android-app/app/src/main/java/com/teleport/app/` (`TelePortApplication.kt`, `MainActivity.kt` [Core/WebView/Bridge], `MainActivityOnboardingAndSetup.kt` [Pairing/SAS/Setup/LAN-QR], `MainActivitySettingsAndUploader.kt` [Optionen/Profile/FSK/Uploader], `PlayerActivity.kt`, `SlabDataSource.kt`, `TdLibManager.kt`, `TdLibSinglePassUploader.kt`, `TdLibUploadWorker.kt`, `TeleportKeyringManager.kt`, `TeleportKeystoreVault.kt`, `TeleportLocalCatalogDb.kt`, `TeleportOfflineShellManager.kt`, `PlaybackSessionBridgeService.kt`, `WatchProgressSyncWorker.kt`)

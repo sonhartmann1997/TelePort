@@ -58,9 +58,9 @@ Arbeitsregeln für diese gesamte TelePort-Session:
 - Lies vor Änderungen immer `docs/CONTRACT.md` und brich keine Sicherheits- oder Zero-Knowledge-Invarianten.
 - Ändere NICHT das bestehende Design, Farbschema oder Layout — bewahre alle vorhandenen Details und optimiere nur gezielt Logik, Klarheit, Ergonomie und Edge Cases.
 - `worker.js` niemals direkt editieren — nur `worker-modules/*.js` und `src/**` ändern, dann `GITHUB_ACTIONS=true npm run build` ausführen (`worker.js` gzip muss < 1 MiB bleiben).
-- Wichtige Module (exakte, KI-optimierte Pfade — 44 schlanke Worker-Module):
-  - Worker-Core & D1: `04-d1-database.js`, `07a`..`07d` (Webhook), `09-0a-teleport-v1-auth-bootstrap.js`, `09-0b-teleport-v1-pairing-devices-envelopes.js`, `09-0c-teleport-v1-catalog-admin-scheduled.js`, `09-1-teleport-v14-guards.js`, `09-2-teleport-v20-community.js`
-  - Shell & CSS: `08a-tma-auth-shell.js`, `08b-1-tma-css-hero-player.js`, `08b-2-tma-css-detail-modals-tv.js`, `08b-3-tma-css-polish-body-shell.js`
+- Wichtige Module (exakte, KI-optimierte Pfade — 49 schlanke Worker-Module + gesplittete MainActivity):
+  - Worker-Core & D1: `03a`..`03c`, `04-d1-database.js`, `05a`..`05b`, `06a`..`06b`, `07a`..`07d` (Webhook), `09-0a-teleport-v1-auth-bootstrap.js`, `09-0b-teleport-v1-pairing-devices-envelopes.js`, `09-0c-teleport-v1-catalog-admin-scheduled.js`, `09-1-teleport-v14-guards.js`, `09-2-teleport-v20-community.js`
+  - Shell & CSS: `08a-1-tma-auth-shell-base.js`, `08a-2-tma-css-cinema-vars.js`, `08b-1-tma-css-hero-player.js`, `08b-2-tma-css-detail-modals-tv.js`, `08b-3-tma-css-polish-body-shell.js`
   - Core, Auth, Keyring & Konto: `08c-1-tma-js-bootstrap-state-keyring.js`, `08c-2-tma-js-sidebar-filters-media.js`, `08c-3-tma-js-vault-auth-profiles.js`, `08c-4-tma-js-account-2fa-pairing.js`, `08c-5-tma-js-wishlist-grid-catalog.js`
   - Hero & Player: `08d-1-tma-js-hero-trailer-engine.js`, `08d-2-tma-js-hero-slider-controls.js`, `08d-3-tma-js-search-dropdown-cache.js`
   - Discover, Suche & Detail-Trailer: `08e-1-tma-js-discover-provider-filters.js`, `08e-2-tma-js-search-collections-grid.js`, `08e-3-tma-js-detail-stage-trailer.js`, `08e-4-tma-js-detail-similar-seasons.js`
@@ -68,7 +68,7 @@ Arbeitsregeln für diese gesamte TelePort-Session:
   - Korrekturen, Parser & Review: `08g-tma-js-corrections-wishlist.js`, `08h-tma-js-backup-parser.js`, `08i-tma-js-backup-review.js`
   - Lokale Admin-Diagnose & Serien-Lücken: `08j-1-tma-js-diag-logs-metrics.js`, `08j-2-tma-js-admin-panel-series.js`, `08j-3-tma-js-admin-history-tools.js`
   - Spatial TV-Nav & Filter-Persistenz: `08k-1-tma-js-spatial-focus-core.js`, `08k-2-tma-js-spatial-dpad-movement.js`, `08k-3-tma-js-spatial-shortcuts-keyboard.js`, `08k-4-tma-js-spatial-gamepad-init.js`
-  - Krypto, Komponenten, Desktop & Android: `src/crypto/teleport-keyring.ts`, `src/components/SeriesHealth.tsx`, `scripts/admin-ops.ts`, `scripts/import-catalog-bulk.ts`, `tools/teleport-setup-flatpak/teleport_setup_studio.py`, `android-app/app/src/main/java/com/teleport/app/MainActivity.kt` & `PlayerActivity.kt`
+  - Krypto, Komponenten, Desktop & Android: `src/crypto/teleport-keyring.ts`, `src/components/SeriesHealth.tsx`, `scripts/admin-ops.ts`, `scripts/import-catalog-bulk.ts`, `tools/teleport-setup-flatpak/teleport_setup_studio.py`, `android-app/app/src/main/java/com/teleport/app/MainActivity.kt` + `MainActivityOnboardingAndSetup.kt` + `MainActivitySettingsAndUploader.kt` + `PlayerActivity.kt`
   - Vollständige KI-Arbeitsregeln stehen auch direkt in `AGENTS.md` im Repo-Root.
 - Keine neuen npm- oder Gradle-Dependencies (`--dependency-verification=strict`).
 - Kein `.innerHTML`, `.outerHTML`, `.insertAdjacentHTML`, `document.write` in neuem Web/TMA-Code.

@@ -88,98 +88,98 @@ class MainActivity : Activity() {
         const val LOCAL_ASSET_DOMAIN = "appassets.androidplatform.net"
         const val LOCAL_ASSET_ORIGIN = "https://$LOCAL_ASSET_DOMAIN"
         const val LOCAL_SHELL_INDEX_URL = "$LOCAL_ASSET_ORIGIN/shell/index.html"
-        private const val PREFS_TDLIB_STATE = "teleport_native_tdlib_state"
-        private const val PREF_TDLIB_SESSION_READY = "tdlib_is_authorized"
-        private const val PREF_TDLIB_QR_LINK = "tdlib_pending_qr_link"
-        private const val PREF_NOTIF_PERM_REQUESTED = "post_notifications_requested_once"
-        private const val REQUEST_CODE_SAF_VIDEO_PICK = 9401
-        private const val REQUEST_CODE_POST_NOTIFICATIONS = 9402
+        internal const val PREFS_TDLIB_STATE = "teleport_native_tdlib_state"
+        internal const val PREF_TDLIB_SESSION_READY = "tdlib_is_authorized"
+        internal const val PREF_TDLIB_QR_LINK = "tdlib_pending_qr_link"
+        internal const val PREF_NOTIF_PERM_REQUESTED = "post_notifications_requested_once"
+        internal const val REQUEST_CODE_SAF_VIDEO_PICK = 9401
+        internal const val REQUEST_CODE_POST_NOTIFICATIONS = 9402
     }
 
-    private lateinit var rootContainer: FrameLayout
-    private lateinit var mainContentColumn: LinearLayout
-    private lateinit var statusBarContainer: LinearLayout
-    private lateinit var statusServerPill: TextView
-    private lateinit var statusProfilePill: TextView
-    private lateinit var statusTdlibPill: TextView
-    private lateinit var statusUploadPill: TextView
-    private lateinit var statusMenuPill: TextView
-    private var statusBarUserHidden: Boolean = false
-    private lateinit var webView: WebView
-    private lateinit var fullscreenContainer: FrameLayout
-    private lateinit var setupOverlay: ScrollView
-    private lateinit var pairingOverlay: ScrollView
-    private lateinit var errorOverlay: LinearLayout
-    private lateinit var errorMessageText: TextView
-    private lateinit var errorRetryHintText: TextView
-    private lateinit var errorRetryBtn: Button
-    private lateinit var errorBotStartBtn: Button
-    private var errorBotStartUsername: String? = null
+    internal lateinit var rootContainer: FrameLayout
+    internal lateinit var mainContentColumn: LinearLayout
+    internal lateinit var statusBarContainer: LinearLayout
+    internal lateinit var statusServerPill: TextView
+    internal lateinit var statusProfilePill: TextView
+    internal lateinit var statusTdlibPill: TextView
+    internal lateinit var statusUploadPill: TextView
+    internal lateinit var statusMenuPill: TextView
+    internal var statusBarUserHidden: Boolean = false
+    internal lateinit var webView: WebView
+    internal lateinit var fullscreenContainer: FrameLayout
+    internal lateinit var setupOverlay: ScrollView
+    internal lateinit var pairingOverlay: ScrollView
+    internal lateinit var errorOverlay: LinearLayout
+    internal lateinit var errorMessageText: TextView
+    internal lateinit var errorRetryHintText: TextView
+    internal lateinit var errorRetryBtn: Button
+    internal lateinit var errorBotStartBtn: Button
+    internal var errorBotStartUsername: String? = null
 
-    private lateinit var keystoreVault: TeleportKeystoreVault
-    private lateinit var authClient: TeleportAuthClient
-    private lateinit var catalogDb: TeleportLocalCatalogDb
-    private lateinit var offlineShellManager: TeleportOfflineShellManager
-    private lateinit var webViewAssetLoader: WebViewAssetLoader
+    internal lateinit var keystoreVault: TeleportKeystoreVault
+    internal lateinit var authClient: TeleportAuthClient
+    internal lateinit var catalogDb: TeleportLocalCatalogDb
+    internal lateinit var offlineShellManager: TeleportOfflineShellManager
+    internal lateinit var webViewAssetLoader: WebViewAssetLoader
 
-    private val activityScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
-    private var shellLoadJob: Job? = null
-    private var pairingPollJob: Job? = null
-    private var deltaSyncJob: Job? = null
-    private var initialSyncJob: Job? = null
-    private var initialSyncActive: Boolean = false
-    private var isInitialSyncOverlayVisible: Boolean = false
+    internal val activityScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+    internal var shellLoadJob: Job? = null
+    internal var pairingPollJob: Job? = null
+    internal var deltaSyncJob: Job? = null
+    internal var initialSyncJob: Job? = null
+    internal var initialSyncActive: Boolean = false
+    internal var isInitialSyncOverlayVisible: Boolean = false
     @Volatile
-    private var cachedPairedKeyringState: Boolean? = null
-    private var activeTdLibLoginDialog: TdLibLoginDialog? = null
-    private var selectedSafVideoUri: Uri? = null
-    private var safSelectionCallback: ((Uri) -> Unit)? = null
+    internal var cachedPairedKeyringState: Boolean? = null
+    internal var activeTdLibLoginDialog: TdLibLoginDialog? = null
+    internal var selectedSafVideoUri: Uri? = null
+    internal var safSelectionCallback: ((Uri) -> Unit)? = null
 
-    private var customVideoView: View? = null
-    private var customViewCallback: WebChromeClient.CustomViewCallback? = null
+    internal var customVideoView: View? = null
+    internal var customViewCallback: WebChromeClient.CustomViewCallback? = null
 
-    private val mainHandler = Handler(Looper.getMainLooper())
-    private var platformName: String = "Mobile"
-    private var configuredServerOrigin: String? = null
+    internal val mainHandler = Handler(Looper.getMainLooper())
+    internal var platformName: String = "Mobile"
+    internal var configuredServerOrigin: String? = null
     @Volatile
-    private var currentWebViewOrigin: String? = null
+    internal var currentWebViewOrigin: String? = null
 
-    private var lanQrSetupServer: LanQrSetupServer? = null
-    private var lanP2pServer: LanDirectP2pServer? = null
-    private var latestUploadProgress: TdLibSinglePassUploader.UploadProgressStatus? = null
-    private var uploadDialogProgressBar: ProgressBar? = null
-    private var uploadDialogProgressText: TextView? = null
-    private var activeProfileLastSyncedId: String = HouseholdProfileStore.DEFAULT_PROFILE_ID
-    private var lastBackPressAt: Long = 0L
-    private var lastNativeBackTriggerAt: Long = 0L
-    private var backInvokedCallback: OnBackInvokedCallback? = null
-    private var mainFrameHadError: Boolean = false
-    private var sysMarginLeft: Int = 0
-    private var sysMarginTop: Int = 0
-    private var sysMarginRight: Int = 0
-    private var sysMarginBottom: Int = 0
-    private var jsKeepScreenOnRequested: Boolean = false
-    private var sensitiveOverlaySecureActive: Boolean = false
-    private var returnedFromPlayerActivity: Boolean = false
-    private var lastPlayedMediaId: String = ""
-    private var lastPlayedProfileId: String = "default"
-    private var lastPlayedSeason: Int = 0
-    private var lastPlayedEpisode: Int = 0
-    private var pendingPlaybackPayloadAfterTdlibAuth: String? = null
-    private var setupQrHostRef: LinearLayout? = null
-    private var setupUrlReceivedHandler: ((String) -> Unit)? = null
-    private var autoRetryAttemptCount: Int = 0
-    private var lastErrorAllowAutoRetry: Boolean = false
-    private var autoRetryRunnable: Runnable? = null
-    private val autoRetryDelaysMs = longArrayOf(2500L, 5000L)
-    private var sensorManager: SensorManager? = null
-    private var accelerometerSensor: Sensor? = null
-    private var shakeSensorRegistered: Boolean = false
-    private var lastShakePeakAt: Long = 0L
-    private var shakePeakCount: Int = 0
-    private var lastShakeDispatchedAt: Long = 0L
+    internal var lanQrSetupServer: LanQrSetupServer? = null
+    internal var lanP2pServer: LanDirectP2pServer? = null
+    internal var latestUploadProgress: TdLibSinglePassUploader.UploadProgressStatus? = null
+    internal var uploadDialogProgressBar: ProgressBar? = null
+    internal var uploadDialogProgressText: TextView? = null
+    internal var activeProfileLastSyncedId: String = HouseholdProfileStore.DEFAULT_PROFILE_ID
+    internal var lastBackPressAt: Long = 0L
+    internal var lastNativeBackTriggerAt: Long = 0L
+    internal var backInvokedCallback: OnBackInvokedCallback? = null
+    internal var mainFrameHadError: Boolean = false
+    internal var sysMarginLeft: Int = 0
+    internal var sysMarginTop: Int = 0
+    internal var sysMarginRight: Int = 0
+    internal var sysMarginBottom: Int = 0
+    internal var jsKeepScreenOnRequested: Boolean = false
+    internal var sensitiveOverlaySecureActive: Boolean = false
+    internal var returnedFromPlayerActivity: Boolean = false
+    internal var lastPlayedMediaId: String = ""
+    internal var lastPlayedProfileId: String = "default"
+    internal var lastPlayedSeason: Int = 0
+    internal var lastPlayedEpisode: Int = 0
+    internal var pendingPlaybackPayloadAfterTdlibAuth: String? = null
+    internal var setupQrHostRef: LinearLayout? = null
+    internal var setupUrlReceivedHandler: ((String) -> Unit)? = null
+    internal var autoRetryAttemptCount: Int = 0
+    internal var lastErrorAllowAutoRetry: Boolean = false
+    internal var autoRetryRunnable: Runnable? = null
+    internal val autoRetryDelaysMs = longArrayOf(2500L, 5000L)
+    internal var sensorManager: SensorManager? = null
+    internal var accelerometerSensor: Sensor? = null
+    internal var shakeSensorRegistered: Boolean = false
+    internal var lastShakePeakAt: Long = 0L
+    internal var shakePeakCount: Int = 0
+    internal var lastShakeDispatchedAt: Long = 0L
 
-    private val shakeSensorListener = object : SensorEventListener {
+    internal val shakeSensorListener = object : SensorEventListener {
         override fun onSensorChanged(event: SensorEvent?) {
             if (event == null || event.sensor.type != Sensor.TYPE_ACCELEROMETER) return
             if (customVideoView != null || !::webView.isInitialized) return
@@ -212,7 +212,7 @@ class MainActivity : Activity() {
         override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) {}
     }
 
-    private fun isTvPlatform(): Boolean {
+    internal fun isTvPlatform(): Boolean {
         return platformName.equals("AndroidTV", ignoreCase = true) ||
             platformName.equals("FireTV", ignoreCase = true)
     }
@@ -221,15 +221,19 @@ class MainActivity : Activity() {
      * Checks that the current WebView frame origin strictly matches the local `WebViewAssetLoader`
      * Secure-Context origin (`https://appassets.androidplatform.net`) or offline shell origin.
      */
-    private fun isTrustedOriginString(origin: String?): Boolean {
+    internal fun isTrustedOriginString(origin: String?): Boolean {
         if (origin.isNullOrBlank()) return false
         return origin == LOCAL_ASSET_ORIGIN ||
             origin == TeleportOfflineShellManager.DEFAULT_OFFLINE_HTTPS_ORIGIN
     }
 
-    private fun isTrustedBridgeOrigin(): Boolean {
+    internal fun isTrustedBridgeOrigin(): Boolean {
         return isTrustedOriginString(currentWebViewOrigin)
     }
+
+    internal fun isPairingOverlayInitialized(): Boolean = ::pairingOverlay.isInitialized
+    internal fun isWebViewInitialized(): Boolean = ::webView.isInitialized
+    internal fun isErrorRetryHintTextInitialized(): Boolean = ::errorRetryHintText.isInitialized
 
     private fun isSubframeDocumentNavigationRequest(request: WebResourceRequest): Boolean {
         if (request.isForMainFrame) return false
@@ -242,13 +246,13 @@ class MainActivity : Activity() {
         return accept.contains("text/html") || accept.contains("application/xhtml+xml")
     }
 
-    private fun escapeJsonForJs(rawJson: String): String {
+    internal fun escapeJsonForJs(rawJson: String): String {
         return rawJson
             .replace("\u2028", "\\u2028")
             .replace("\u2029", "\\u2029")
     }
 
-    private fun evaluateJsOnTrustedOrigin(script: String, resultCallback: ((String?) -> Unit)? = null): Boolean {
+    internal fun evaluateJsOnTrustedOrigin(script: String, resultCallback: ((String?) -> Unit)? = null): Boolean {
         if (isFinishing || isDestroyed || !::webView.isInitialized || !isTrustedBridgeOrigin()) {
             return false
         }
@@ -268,11 +272,11 @@ class MainActivity : Activity() {
         CLOCK_NOT_SYNCED,
     }
 
-    private var pendingClockSyncBootstrapJob: Job? = null
+    internal var pendingClockSyncBootstrapJob: Job? = null
     @Volatile
-    private var pendingClockSyncAutoWizard: Boolean = false
+    internal var pendingClockSyncAutoWizard: Boolean = false
     @Volatile
-    private var pendingClockSyncTargetOrigin: String? = null
+    internal var pendingClockSyncTargetOrigin: String? = null
 
     private fun probePairedKeyringStateOnce(forceRefresh: Boolean = false): KeyringPairingState {
         if (!forceRefresh) {
@@ -304,7 +308,7 @@ class MainActivity : Activity() {
     }
 
     @Synchronized
-    private fun scheduleClockSyncBootstrapRetry(
+    internal fun scheduleClockSyncBootstrapRetry(
         autoStartWizardIfUnpaired: Boolean = false,
         targetOrigin: String? = null
     ) {
@@ -377,19 +381,19 @@ class MainActivity : Activity() {
         }
     }
 
-    private val isTdlibSessionReady: Boolean
+    internal val isTdlibSessionReady: Boolean
         get() = TelePortApplication.tdLibManager(this).authUiState.value is TdLibManager.AuthUiState.Ready
 
-    private fun isTdlibNativeAuthorized(): Boolean = isTdlibSessionReady
+    internal fun isTdlibNativeAuthorized(): Boolean = isTdlibSessionReady
 
-    private fun setTdlibNativeAuthorized(authorized: Boolean) {
+    internal fun setTdlibNativeAuthorized(authorized: Boolean) {
         getSharedPreferences(PREFS_TDLIB_STATE, Context.MODE_PRIVATE)
             .edit()
             .putBoolean(PREF_TDLIB_SESSION_READY, authorized)
             .apply()
     }
 
-    private fun notifyWebViewNativeStatusChanged() {
+    internal fun notifyWebViewNativeStatusChanged() {
         mainHandler.post {
             refreshStatusBarPills()
             evaluateJsOnTrustedOrigin(
@@ -406,7 +410,7 @@ class MainActivity : Activity() {
      * Enforces `WindowManager.LayoutParams.FLAG_SECURE` strictly while a sensitive native
      * Pairing / Recovery / TDLib-QR overlay is visible, and clears it immediately afterwards.
      */
-    private fun updateSensitiveOverlayFlagSecure() {
+    internal fun updateSensitiveOverlayFlagSecure() {
         val shouldBeSecure = ::pairingOverlay.isInitialized && pairingOverlay.visibility == View.VISIBLE
         if (shouldBeSecure == sensitiveOverlaySecureActive) return
         sensitiveOverlaySecureActive = shouldBeSecure
@@ -419,7 +423,7 @@ class MainActivity : Activity() {
         } catch (_e: Exception) {}
     }
 
-    private fun registerShakeDetectorIfMobile() {
+    internal fun registerShakeDetectorIfMobile() {
         if (shakeSensorRegistered || isTvPlatform()) return
         try {
             val sm = sensorManager ?: (getSystemService(Context.SENSOR_SERVICE) as? SensorManager)?.also { sensorManager = it }
@@ -431,7 +435,7 @@ class MainActivity : Activity() {
         } catch (_e: Exception) {}
     }
 
-    private fun unregisterShakeDetector() {
+    internal fun unregisterShakeDetector() {
         if (!shakeSensorRegistered) return
         try {
             sensorManager?.unregisterListener(shakeSensorListener)
@@ -441,7 +445,7 @@ class MainActivity : Activity() {
     }
 
     @Suppress("DEPRECATION")
-    private fun triggerNativeHaptic(rawStyle: String?) {
+    internal fun triggerNativeHaptic(rawStyle: String?) {
         if (isFinishing || isDestroyed || isTvPlatform()) return
         val style = (rawStyle ?: "light").trim().lowercase()
         try {
@@ -680,7 +684,7 @@ class MainActivity : Activity() {
     }
 
     @SuppressLint("SetJavaScriptEnabled")
-    private fun configureWebView(wv: WebView) {
+    internal fun configureWebView(wv: WebView) {
         val ws = wv.settings
         ws.javaScriptEnabled = true
         ws.domStorageEnabled = true
@@ -906,7 +910,7 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun updateKeepScreenOnFlag() {
+    internal fun updateKeepScreenOnFlag() {
         val shouldKeepOn = (customVideoView != null) ||
             jsKeepScreenOnRequested ||
             initialSyncActive ||
@@ -918,7 +922,7 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun exitCustomVideoFullscreen() {
+    internal fun exitCustomVideoFullscreen() {
         if (customVideoView == null) return
         fullscreenContainer.visibility = View.GONE
         fullscreenContainer.removeAllViews()
@@ -933,7 +937,7 @@ class MainActivity : Activity() {
     }
 
     @Suppress("DEPRECATION")
-    private fun hideSystemBarsForVideo(hide: Boolean) {
+    internal fun hideSystemBarsForVideo(hide: Boolean) {
         if (hide) {
             window.decorView.systemUiVisibility = (
                 View.SYSTEM_UI_FLAG_FULLSCREEN
@@ -945,7 +949,7 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun loadTelePortUrl(httpsUrl: String, autoStartWizardIfUnpaired: Boolean = false) {
+    internal fun loadTelePortUrl(httpsUrl: String, autoStartWizardIfUnpaired: Boolean = false) {
         stopLanQrSetupServer()
         initialSyncJob?.cancel()
         initialSyncJob = null
@@ -1025,7 +1029,7 @@ class MainActivity : Activity() {
      * Loads the local shell strictly via `WebViewAssetLoader` (`https://appassets.androidplatform.net/shell/index.html`)
      * under a valid `https://` Secure Context (NEVER `file:///...` and NEVER remote Worker origin).
      */
-    private fun loadLocalOfflineShellGui(forceBuiltinOfflineGui: Boolean = false) {
+    internal fun loadLocalOfflineShellGui(forceBuiltinOfflineGui: Boolean = false) {
         stopLanQrSetupServer()
         initialSyncJob?.cancel()
         initialSyncJob = null
@@ -1058,18 +1062,18 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun openTelegramBotStartAction(botUsername: String? = null) {
+    internal fun openTelegramBotStartAction(botUsername: String? = null) {
         val url = TeleportErrorTranslator.buildTelegramBotStartUrl(
             botUsername ?: authClient.getCachedBotUsername()
         )
         openSafeExternalIntent(url, isTelegram = true)
     }
 
-    private fun formatCountDe(value: Int): String {
+    internal fun formatCountDe(value: Int): String {
         return NumberFormat.getIntegerInstance(Locale.GERMANY).format(value.coerceAtLeast(0))
     }
 
-    private fun showSyncErrorFeedbackDialog(translated: TeleportErrorTranslator.TranslatedError) {
+    internal fun showSyncErrorFeedbackDialog(translated: TeleportErrorTranslator.TranslatedError) {
         if (isFinishing || isDestroyed) return
         val dialog = AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert).create()
         val scroll = ScrollView(this).apply { isFillViewport = true }
@@ -1141,7 +1145,7 @@ class MainActivity : Activity() {
         primaryFocusView?.requestFocus()
     }
 
-    private fun triggerBackgroundCatalogDeltaSync(showFeedbackOnError: Boolean = false) {
+    internal fun triggerBackgroundCatalogDeltaSync(showFeedbackOnError: Boolean = false) {
         if (deltaSyncJob?.isActive == true) return
         deltaSyncJob = activityScope.launch {
             try {
@@ -1218,1743 +1222,7 @@ class MainActivity : Activity() {
      * Builds the clear 3-step onboarding card header for first start without Server/Pairing:
      * 1. Server-URL prüfen -> 2. QR/Code koppeln -> 3. Erster Katalog-Sync
      */
-    private fun buildOnboardingThreeStepHeader(activeStep: Int): LinearLayout {
-        val isTv = ServerConfigStore.isTvPlatform(platformName)
-        val wrapper = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            background = GradientDrawable().apply {
-                setColor(Color.parseColor("#060A14"))
-                cornerRadius = dp(12).toFloat()
-                setStroke(dp(1), Color.parseColor("#1E293B"))
-            }
-            setPadding(dp(12), dp(10), dp(12), dp(10))
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply {
-                bottomMargin = dp(14)
-            }
-        }
-
-        val steps = listOf(
-            Triple(1, "Server-URL", "1. Server-URL prüfen"),
-            Triple(2, "QR/Code", "2. QR/Code koppeln"),
-            Triple(3, "Katalog-Sync", "3. Erster Katalog-Sync")
-        )
-
-        val pillsRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            )
-        }
-
-        val barRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                dp(4)
-            ).apply {
-                topMargin = dp(8)
-            }
-        }
-
-        steps.forEachIndexed { idx, (stepNum, shortLabel, fullLabel) ->
-            val isCompleted = stepNum < activeStep
-            val isCurrent = stepNum == activeStep
-            val prefix = when {
-                isCompleted -> "✓ "
-                isCurrent -> "● "
-                else -> ""
-            }
-            val labelText = if (isTv) "$prefix$fullLabel" else "$prefix$stepNum. $shortLabel"
-            val stepView = TextView(this).apply {
-                text = labelText
-                gravity = Gravity.CENTER
-                textSize = if (isTv) 12.5f else 11.5f
-                typeface = if (isCurrent || isCompleted) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
-                setTextColor(
-                    when {
-                        isCompleted -> Color.parseColor("#34D399")
-                        isCurrent -> Color.parseColor("#38BDF8")
-                        else -> Color.parseColor("#64748B")
-                    }
-                )
-                setPadding(dp(4), dp(2), dp(4), dp(2))
-                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-            }
-            pillsRow.addView(stepView)
-
-            val seg = View(this).apply {
-                background = GradientDrawable().apply {
-                    cornerRadius = dp(2).toFloat()
-                    setColor(
-                        when {
-                            isCompleted -> Color.parseColor("#10B981")
-                            isCurrent -> Color.parseColor("#38BDF8")
-                            else -> Color.parseColor("#1E293B")
-                        }
-                    )
-                }
-                layoutParams = LinearLayout.LayoutParams(0, dp(4), 1f).apply {
-                    if (idx > 0) leftMargin = dp(6)
-                }
-            }
-            barRow.addView(seg)
-        }
-
-        wrapper.addView(pillsRow)
-        wrapper.addView(barRow)
-        return wrapper
-    }
-
-    // =========================================================================
-    // Geführter 3-Schritt-Start-Assistent:
-    // Schritt 1 (Server-URL) -> Schritt 2 (QR/Code-Pairing) -> Schritt 3 (Erster Katalog-Sync mit Prozentbalken)
-    // =========================================================================
-
-    private fun hidePairingOverlay() {
-        pairingPollJob?.cancel()
-        pairingPollJob = null
-        if (::pairingOverlay.isInitialized) {
-            pairingOverlay.removeAllViews()
-            pairingOverlay.visibility = View.GONE
-        }
-        updateSensitiveOverlayFlagSecure()
-        updateKeepScreenOnFlag()
-        updateStatusBarVisibility()
-        if (::webView.isInitialized && setupOverlay.visibility != View.VISIBLE) {
-            webView.requestFocus()
-        }
-    }
-
-    /**
-     * Step 2 of the 3-Step First-Start Card:
-     * Native 2-Step-SAS-Pairing Overlay (`POST /api/v1/pairing/start` -> `/api/v1/pairing/poll`).
-     * Shows a large QR code + pairing code + 5-character SAS comparison code, enables `FLAG_SECURE`
-     * while visible, translates Worker/network errors cleanly, and advances to Step 3 (Initial Catalog Sync).
-     */
-    private fun showNativeSasPairingOverlay(
-        autoAdvanceToTdlibQr: Boolean = true,
-        autoAdvanceToInitialSync: Boolean = true
-    ) {
-        val origin = configuredServerOrigin
-            ?: ServerConfigStore.extractOrigin(ServerConfigStore.getActiveUrl(this))
-        if (origin.isNullOrBlank() || origin == TeleportOfflineShellManager.DEFAULT_OFFLINE_HTTPS_ORIGIN) {
-            showServerSetupScreen(canCancel = true)
-            return
-        }
-        configuredServerOrigin = origin
-
-        pairingPollJob?.cancel()
-        setupOverlay.visibility = View.GONE
-        pairingOverlay.removeAllViews()
-        pairingOverlay.visibility = View.VISIBLE
-        updateSensitiveOverlayFlagSecure()
-        updateKeepScreenOnFlag()
-        updateStatusBarVisibility()
-
-        val isTv = ServerConfigStore.isTvPlatform(platformName)
-        val outer = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER
-            setPadding(dp(if (isTv) 24 else 16), dp(20), dp(if (isTv) 24 else 16), dp(24))
-            layoutParams = ViewGroup.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT
-            )
-        }
-
-        val card = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            background = GradientDrawable().apply {
-                setColor(Color.parseColor("#0F172A"))
-                cornerRadius = dp(18).toFloat()
-                setStroke(dp(2), Color.parseColor("#38BDF8"))
-            }
-            setPadding(dp(if (isTv) 24 else 18), dp(20), dp(if (isTv) 24 else 18), dp(20))
-            layoutParams = LinearLayout.LayoutParams(
-                if (isTv) dp(760) else LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            )
-        }
-
-        val threeStepHeader = buildOnboardingThreeStepHeader(activeStep = 2)
-
-        val titleView = TextView(this).apply {
-            text = "Schritt 2: Gerät per QR-Code oder Code koppeln"
-            setTextColor(Color.WHITE)
-            textSize = if (isTv) 22f else 20f
-            typeface = Typeface.DEFAULT_BOLD
-            setPadding(0, dp(2), 0, dp(6))
-        }
-        val descView = TextView(this).apply {
-            text = "Scanne den QR-Code mit deinem bereits angemeldeten Smartphone (oder gib den Code dort ein) und vergleiche den 5-stelligen SAS-Sicherheitscode."
-            setTextColor(Color.parseColor("#CBD5E1"))
-            textSize = 14f
-            setPadding(0, 0, 0, dp(14))
-        }
-
-        val contentRow = LinearLayout(this).apply {
-            orientation = if (isTv) LinearLayout.HORIZONTAL else LinearLayout.VERTICAL
-            gravity = Gravity.CENTER_VERTICAL
-            background = GradientDrawable().apply {
-                setColor(Color.parseColor("#060A14"))
-                cornerRadius = dp(14).toFloat()
-                setStroke(dp(1), Color.parseColor("#1E3A8A"))
-            }
-            setPadding(dp(16), dp(16), dp(16), dp(16))
-        }
-
-        val qrImageView = ImageView(this).apply {
-            setBackgroundColor(Color.WHITE)
-            setPadding(dp(8), dp(8), dp(8), dp(8))
-            layoutParams = LinearLayout.LayoutParams(dp(196), dp(196)).apply {
-                if (!isTv) gravity = Gravity.CENTER_HORIZONTAL
-            }
-        }
-
-        val rightCol = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(if (isTv) dp(20) else 0, if (isTv) 0 else dp(14), 0, 0)
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            )
-        }
-
-        val pairingCodeView = TextView(this).apply {
-            text = "Code wird angefordert …"
-            setTextColor(Color.WHITE)
-            textSize = 19f
-            typeface = Typeface.MONOSPACE
-        }
-
-        val sasLabelView = TextView(this).apply {
-            text = "5-stelliger SAS-Vergleichscode:"
-            setTextColor(Color.parseColor("#94A3B8"))
-            textSize = 13f
-            setPadding(0, dp(10), 0, dp(4))
-        }
-
-        val sasBadgeView = TextView(this).apply {
-            text = "— — — — —"
-            setTextColor(Color.parseColor("#34D399"))
-            textSize = 28f
-            typeface = Typeface.MONOSPACE
-            background = GradientDrawable().apply {
-                setColor(Color.parseColor("#052E16"))
-                cornerRadius = dp(10).toFloat()
-                setStroke(dp(1), Color.parseColor("#10B981"))
-            }
-            setPadding(dp(14), dp(8), dp(14), dp(8))
-        }
-
-        val statusHintView = TextView(this).apply {
-            text = "Verbinde mit $origin …"
-            setTextColor(Color.parseColor("#38BDF8"))
-            textSize = 13.5f
-            setPadding(0, dp(10), 0, 0)
-        }
-
-        rightCol.addView(pairingCodeView)
-        rightCol.addView(sasLabelView)
-        rightCol.addView(sasBadgeView)
-        rightCol.addView(statusHintView)
-
-        contentRow.addView(qrImageView)
-        contentRow.addView(rightCol)
-
-        var pairingErrorBotUsername: String? = null
-        val pairingBotStartBtn = createCinemaButton(
-            TeleportErrorTranslator.LABEL_OPEN_BOT_START_BUTTON,
-            primary = true
-        ) {
-            openTelegramBotStartAction(pairingErrorBotUsername)
-        }.apply {
-            visibility = View.GONE
-        }
-
-        val pairingOfflineBtn = createCinemaButton(
-            "Lokale Offline-GUI öffnen",
-            primary = false
-        ) {
-            hidePairingOverlay()
-            loadLocalOfflineShellGui(forceBuiltinOfflineGui = false)
-        }.apply {
-            visibility = View.GONE
-        }
-
-        val btnRow = LinearLayout(this).apply {
-            orientation = if (isTv) LinearLayout.HORIZONTAL else LinearLayout.VERTICAL
-            gravity = Gravity.START
-            setPadding(0, dp(16), 0, 0)
-        }
-
-        val refreshCodeBtn = createCinemaButton("Neuen QR-Code erzeugen", primary = true) {
-            showNativeSasPairingOverlay(
-                autoAdvanceToTdlibQr = autoAdvanceToTdlibQr,
-                autoAdvanceToInitialSync = autoAdvanceToInitialSync
-            )
-        }
-        val backToStep1Btn = createCinemaButton("← Schritt 1: Server-URL", primary = false) {
-            hidePairingOverlay()
-            showServerSetupScreen(canCancel = configuredServerOrigin != null)
-        }
-        val skipOrCloseBtn = createCinemaButton("Später / Schließen", primary = false) {
-            hidePairingOverlay()
-        }
-
-        val fullWidthLp = { topGap: Int ->
-            LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { topMargin = topGap }
-        }
-
-        if (isTv) {
-            btnRow.addView(refreshCodeBtn)
-            btnRow.addView(spaceView(dp(10)))
-            btnRow.addView(backToStep1Btn)
-            btnRow.addView(spaceView(dp(10)))
-            btnRow.addView(skipOrCloseBtn)
-        } else {
-            val inviteCodeBtn = createCinemaButton("Einladungs-Code (TPKEY1) eingeben", primary = false) {
-                showNativeInviteCodeDialog(preferredOrigin = origin)
-            }
-            btnRow.addView(refreshCodeBtn, fullWidthLp(0))
-            btnRow.addView(inviteCodeBtn, fullWidthLp(dp(10)))
-            btnRow.addView(backToStep1Btn, fullWidthLp(dp(10)))
-            btnRow.addView(skipOrCloseBtn, fullWidthLp(dp(10)))
-        }
-
-        card.addView(threeStepHeader)
-        card.addView(titleView)
-        card.addView(descView)
-        card.addView(contentRow)
-        card.addView(pairingBotStartBtn, fullWidthLp(dp(12)))
-        card.addView(pairingOfflineBtn, fullWidthLp(dp(8)))
-        card.addView(btnRow)
-        outer.addView(card)
-        pairingOverlay.addView(outer)
-        refreshCodeBtn.requestFocus()
-
-        pairingPollJob = activityScope.launch {
-            try {
-                val startResp = authClient.startPairing(serverUrl = origin)
-                val pairUrl = startResp.qrUri.ifBlank { "$origin/app#c=${Uri.encode(startResp.pairingCode)}" }
-                val qrBmp = withContext(Dispatchers.Default) {
-                    LanQrSetupServer.generateQrBitmap(pairUrl, dp(196))
-                }
-                if (qrBmp != null) {
-                    qrImageView.setImageBitmap(qrBmp)
-                }
-                pairingCodeView.text = "Pairing-Code: ${startResp.pairingCode}"
-                statusHintView.setTextColor(Color.parseColor("#38BDF8"))
-                statusHintView.text = "1. Scanne den QR-Code mit deinem Handy …"
-
-                while (isActive) {
-                    delay(1800L)
-                    when (val pollState = authClient.pollPairing(startResp.pairingCode, serverUrl = origin)) {
-                        is TeleportAuthClient.PairingPollState.Pending -> {
-                            statusHintView.setTextColor(Color.parseColor("#38BDF8"))
-                            statusHintView.text = "Warte auf QR-Scan vom Handy …"
-                        }
-                        is TeleportAuthClient.PairingPollState.SasReady -> {
-                            val spacedSas = pollState.sasCode.toCharArray().joinToString(" ")
-                            sasBadgeView.text = spacedSas
-                            statusHintView.setTextColor(Color.parseColor("#34D399"))
-                            statusHintView.text = "2. Handy erkannt! Bitte bestätige auf dem Handy, dass der 5-stellige SAS-Code exakt übereinstimmt."
-                        }
-                        is TeleportAuthClient.PairingPollState.Approved -> {
-                            cachedPairedKeyringState = true
-                            sasBadgeView.text = "✓ GEKOPPELT"
-                            statusHintView.setTextColor(Color.parseColor("#34D399"))
-                            statusHintView.text = "Schlüsselbund (Key v${pollState.currentKeyVersion}) entschlüsselt & im Hardware-KeyStore gesichert!"
-                            Toast.makeText(
-                                this@MainActivity,
-                                "Kopplung erfolgreich! Starte Schritt 3: Erster Katalog-Sync …",
-                                Toast.LENGTH_SHORT
-                            ).show()
-                            evaluateJsOnTrustedOrigin(
-                                "if(typeof window.__tpOnNativePaired==='function'){window.__tpOnNativePaired();}"
-                            )
-                            delay(450L)
-                            if (autoAdvanceToInitialSync) {
-                                showInitialCatalogSyncOverlay(
-                                    serverOrigin = origin,
-                                    offerTdlibAfterSync = autoAdvanceToTdlibQr
-                                )
-                            } else {
-                                triggerBackgroundCatalogDeltaSync()
-                                if (autoAdvanceToTdlibQr && !isTdlibNativeAuthorized()) {
-                                    showNativeTdlibQrOverlay()
-                                } else {
-                                    hidePairingOverlay()
-                                    reloadOrLoadActiveUrl()
-                                }
-                            }
-                            break
-                        }
-                        is TeleportAuthClient.PairingPollState.Expired -> {
-                            statusHintView.setTextColor(Color.parseColor("#F87171"))
-                            statusHintView.text = "Der Pairing-Code ist abgelaufen. Wähle „Neuen QR-Code erzeugen“."
-                            refreshCodeBtn.requestFocus()
-                            break
-                        }
-                    }
-                }
-            } catch (e: Exception) {
-                val translated = TeleportErrorTranslator.translateThrowable(
-                    throwable = e,
-                    fallbackBotUsername = authClient.getCachedBotUsername()
-                )
-                pairingErrorBotUsername = translated.botUsername
-                statusHintView.setTextColor(Color.parseColor("#F87171"))
-                statusHintView.text = translated.userMessage
-                pairingBotStartBtn.visibility = if (translated.showOpenBotStartButton) View.VISIBLE else View.GONE
-                pairingOfflineBtn.visibility = if (translated.showOfflineFallbackHint) View.VISIBLE else View.GONE
-                if (translated.showOpenBotStartButton) {
-                    pairingBotStartBtn.requestFocus()
-                } else {
-                    refreshCodeBtn.requestFocus()
-                }
-            }
-        }
-    }
-
-    /**
-     * Android Mobile only (`!isTvPlatform()`): FLAG_SECURE dialog to paste a `TPKEY1:...`
-     * invite code or `#tp_invite=TPKEY1:...` PWA link. Strictly disabled on Fire TV Leaf devices.
-     */
-    private fun showNativeInviteCodeDialog(preferredOrigin: String? = null) {
-        if (isTvPlatform()) {
-            Toast.makeText(
-                this,
-                "Fire TV nutzt QR-/SAS-Kopplung über dein Smartphone (kein TPKEY1 auf TV).",
-                Toast.LENGTH_LONG
-            ).show()
-            return
-        }
-        val input = EditText(this).apply {
-            hint = "TPKEY1:... Code oder Einladungs-Link"
-            inputType = android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD
-            setSingleLine(false)
-            maxLines = 4
-            setPadding(dp(16), dp(12), dp(16), dp(12))
-        }
-        val dialog = AlertDialog.Builder(this)
-            .setTitle("Einladungs-Schlüssel (TPKEY1)")
-            .setMessage("Füge den vom Admin erhaltenen TPKEY1-Code oder Link ein. Der Schlüssel bleibt ausschließlich im lokalen Hardware-Tresor.")
-            .setView(input)
-            .setPositiveButton("Prüfen & Speichern") { _, _ ->
-                val rawCode = input.text?.toString()?.trim().orEmpty()
-                input.text?.clear()
-                if (rawCode.isBlank()) {
-                    Toast.makeText(this, "Bitte einen gültigen TPKEY1-Code einfügen.", Toast.LENGTH_SHORT).show()
-                    return@setPositiveButton
-                }
-                activityScope.launch {
-                    try {
-                        val res = authClient.importInviteBundleAndBootstrap(
-                            rawInput = rawCode,
-                            serverUrl = preferredOrigin ?: configuredServerOrigin
-                        )
-                        if (configuredServerOrigin.isNullOrBlank() && !res.workerOrigin.isNullOrBlank()) {
-                            val saved = ServerConfigStore.saveActiveUrl(this@MainActivity, res.workerOrigin)
-                            if (!saved.isNullOrBlank()) {
-                                configuredServerOrigin = ServerConfigStore.extractOrigin(saved)
-                            }
-                        }
-                        Toast.makeText(this@MainActivity, res.message, Toast.LENGTH_LONG).show()
-                        if (res.hasLiveAppKey) {
-                            cachedPairedKeyringState = true
-                            hidePairingOverlay()
-                            reloadOrLoadActiveUrl()
-                        }
-                    } catch (err: Exception) {
-                        Toast.makeText(
-                            this@MainActivity,
-                            err.message ?: "Einladungs-Code ungültig.",
-                            Toast.LENGTH_LONG
-                        ).show()
-                    }
-                }
-            }
-            .setNegativeButton("Abbrechen", null)
-            .create()
-        dialog.window?.addFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE)
-        dialog.show()
-    }
-
-    /**
-     * Android Mobile only (`!isTvPlatform()`): FLAG_SECURE 2-step dialog to approve a 2nd device
-     * (e.g. Fire TV or 2nd browser/PWA) by pasting its full V1.4 `#c=...&p=...&d=...&h=...` link,
-     * verifying `TP_ENC_BIND` + 5-char SAS code, and transmitting `0x02` Leaf envelopes.
-     */
-    private fun showNativeApprovePairingDialog(preferredOrigin: String? = null) {
-        if (isTvPlatform()) {
-            Toast.makeText(
-                this,
-                "Fire TV ist ein Leaf-Gerät (0x01) und kann keine weiteren Geräte freigeben.",
-                Toast.LENGTH_LONG
-            ).show()
-            return
-        }
-        val origin = preferredOrigin?.trim()?.ifBlank { null }
-            ?: configuredServerOrigin
-            ?: ServerConfigStore.extractOrigin(ServerConfigStore.getActiveUrl(this))
-        if (origin.isNullOrBlank() || origin == TeleportOfflineShellManager.DEFAULT_OFFLINE_HTTPS_ORIGIN) {
-            Toast.makeText(this, "Bitte zuerst eine gültige Server-URL verbinden.", Toast.LENGTH_LONG).show()
-            return
-        }
-        val hasPrimaryUserPsk = try {
-            val psk = keystoreVault.getUserPsk()
-            if (psk != null) {
-                Arrays.fill(psk, 0.toByte())
-                true
-            } else {
-                false
-            }
-        } catch (_e: Exception) {
-            false
-        }
-        if (!hasPrimaryUserPsk) {
-            Toast.makeText(
-                this,
-                "Dieses Handy hat noch keinen Einladungs-Schlüssel (TPKEY1). Bitte zuerst TPKEY1 importieren.",
-                Toast.LENGTH_LONG
-            ).show()
-            return
-        }
-
-        val input = EditText(this).apply {
-            hint = "https://…#c=K7M9P2X4&p=… (Kopplungs-Link vom 2. Gerät)"
-            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
-            setSingleLine(false)
-            maxLines = 4
-            setPadding(dp(16), dp(12), dp(16), dp(12))
-        }
-        val dialog = AlertDialog.Builder(this)
-            .setTitle("TV / 2. Gerät freigeben (V1.4)")
-            .setMessage("Füge den vollständigen Kopplungs-Link (#c=…&p=…) vom 2. Gerät ein. Dein Handy prüft zuerst die Ed25519-Gerätesignatur (TP_ENC_BIND) und zeigt den 5-stelligen SAS-Code.")
-            .setView(input)
-            .setPositiveButton("Link prüfen & SAS anzeigen") { _, _ ->
-                val rawLink = input.text?.toString()?.trim().orEmpty()
-                input.text?.clear()
-                if (rawLink.isBlank()) {
-                    Toast.makeText(this, "Bitte den vollständigen Kopplungs-Link einfügen.", Toast.LENGTH_SHORT).show()
-                    return@setPositiveButton
-                }
-                val pairPskSecret = try {
-                    authClient.extractPairPskSecretFromQrUri(rawLink)
-                } catch (err: Exception) {
-                    Toast.makeText(
-                        this,
-                        err.message ?: "Kopplungs-Link ungültig (pair_psk im #fragment fehlt).",
-                        Toast.LENGTH_LONG
-                    ).show()
-                    return@setPositiveButton
-                }
-                val secretClosed = java.util.concurrent.atomic.AtomicBoolean(false)
-                val closeSecretOnce = {
-                    if (secretClosed.compareAndSet(false, true)) {
-                        pairPskSecret.close()
-                    }
-                }
-                activityScope.launch {
-                    try {
-                        val lookup = authClient.lookupPairingSessionFromQr(
-                            qrUriString = rawLink,
-                            serverUrl = origin
-                        )
-                        if (isFinishing || isDestroyed) {
-                            closeSecretOnce()
-                            return@launch
-                        }
-                        val spacedSas = lookup.sasCode.toCharArray().joinToString(" ")
-                        val commitStarted = java.util.concurrent.atomic.AtomicBoolean(false)
-                        val sasDialog = AlertDialog.Builder(this@MainActivity)
-                            .setTitle("SAS-Code vergleichen")
-                            .setMessage(
-                                "Ed25519-Signatur verifiziert:\n" +
-                                    "Gerät: ${lookup.deviceName} (${lookup.platform})\n" +
-                                    "ID: ${lookup.deviceId}\n\n" +
-                                    "5-stelliger SAS-Sicherheitscode:\n$spacedSas\n\n" +
-                                    "Stimmt dieser Code exakt mit deinem 2. Gerät überein?"
-                            )
-                            .setPositiveButton("Ja, Schlüssel übertragen") { _, _ ->
-                                commitStarted.set(true)
-                                activityScope.launch {
-                                    try {
-                                        authClient.commitPairingSessionFromPhone(
-                                            target = lookup,
-                                            pairPsk = pairPskSecret,
-                                            serverUrl = origin
-                                        )
-                                        Toast.makeText(
-                                            this@MainActivity,
-                                            "Gerät „${lookup.deviceName}“ erfolgreich gekoppelt & 0x02-Schlüssel übertragen!",
-                                            Toast.LENGTH_LONG
-                                        ).show()
-                                    } catch (commitErr: Exception) {
-                                        Toast.makeText(
-                                            this@MainActivity,
-                                            commitErr.message ?: "Schlüsselübertragung fehlgeschlagen.",
-                                            Toast.LENGTH_LONG
-                                        ).show()
-                                    } finally {
-                                        closeSecretOnce()
-                                    }
-                                }
-                            }
-                            .setNegativeButton("Abbrechen") { _, _ ->
-                                closeSecretOnce()
-                            }
-                            .setOnDismissListener {
-                                if (!commitStarted.get()) {
-                                    closeSecretOnce()
-                                }
-                            }
-                            .create()
-                        sasDialog.window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
-                        sasDialog.show()
-                    } catch (err: Exception) {
-                        closeSecretOnce()
-                        Toast.makeText(
-                            this@MainActivity,
-                            err.message ?: "Kopplungs-Link konnte nicht geprüft werden.",
-                            Toast.LENGTH_LONG
-                        ).show()
-                    }
-                }
-            }
-            .setNeutralButton("Aus Zwischenablage", null)
-            .setNegativeButton("Abbrechen", null)
-            .create()
-        dialog.window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
-        dialog.show()
-        dialog.getButton(AlertDialog.BUTTON_NEUTRAL)?.setOnClickListener {
-            val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? android.content.ClipboardManager
-            val clipText = cm?.primaryClip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.coerceToText(this)?.toString()?.trim().orEmpty()
-            if (clipText.isNotEmpty()) {
-                input.setText(clipText)
-                input.setSelection(clipText.length)
-            } else {
-                Toast.makeText(this, "Zwischenablage ist leer.", Toast.LENGTH_SHORT).show()
-            }
-        }
-    }
-
-    /**
-     * Step 3 of the 3-Step First-Start Card:
-     * Initial Catalog Sync with live percentage ProgressBar & formatted title counters
-     * designed for large catalogs (32,000+ titles), with translated German errors & Touch/D-Pad controls.
-     */
-    private fun showInitialCatalogSyncOverlay(
-        serverOrigin: String,
-        offerTdlibAfterSync: Boolean = true
-    ) {
-        hidePairingOverlay()
-        stopLanQrSetupServer()
-        cancelScheduledAutoRetry()
-        initialSyncJob?.cancel()
-        initialSyncJob = null
-        initialSyncActive = true
-        isInitialSyncOverlayVisible = true
-        setupQrHostRef = null
-        setupUrlReceivedHandler = null
-        errorOverlay.visibility = View.GONE
-        setupOverlay.removeAllViews()
-        setupOverlay.visibility = View.VISIBLE
-        updateKeepScreenOnFlag()
-        updateStatusBarVisibility()
-
-        val isTv = ServerConfigStore.isTvPlatform(platformName)
-        val outer = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER_HORIZONTAL
-            setPadding(dp(if (isTv) 24 else 16), dp(24), dp(if (isTv) 24 else 16), dp(32))
-            layoutParams = ViewGroup.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT
-            )
-        }
-
-        val card = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            background = GradientDrawable().apply {
-                setColor(Color.parseColor("#0F172A"))
-                cornerRadius = dp(18).toFloat()
-                setStroke(dp(2), Color.parseColor("#38BDF8"))
-            }
-            setPadding(dp(if (isTv) 24 else 18), dp(20), dp(if (isTv) 24 else 18), dp(20))
-            layoutParams = LinearLayout.LayoutParams(
-                if (isTv) dp(720) else LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            )
-        }
-
-        val threeStepHeader = buildOnboardingThreeStepHeader(activeStep = 3)
-
-        val titleView = TextView(this).apply {
-            text = "Schritt 3: Erster Katalog-Sync"
-            setTextColor(Color.WHITE)
-            textSize = if (isTv) 22f else 20f
-            typeface = Typeface.DEFAULT_BOLD
-        }
-        val subtitleView = TextView(this).apply {
-            text = "Deine verschlüsselte Mediathek wird seitenweise geladen und lokal im SQLCipher-Tresor indiziert. Auch große Kataloge (32.000+ Titel) bleiben dabei flüssig und jederzeit fortsetzbar."
-            setTextColor(Color.parseColor("#CBD5E1"))
-            textSize = 13.5f
-            setPadding(0, dp(6), 0, dp(16))
-        }
-
-        val progressCard = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            background = GradientDrawable().apply {
-                setColor(Color.parseColor("#060A14"))
-                cornerRadius = dp(14).toFloat()
-                setStroke(dp(1), Color.parseColor("#1E3A8A"))
-            }
-            setPadding(dp(16), dp(16), dp(16), dp(16))
-        }
-
-        val percentHeaderRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-        }
-        val phaseLabelView = TextView(this).apply {
-            text = "Verbinde mit Server …"
-            setTextColor(Color.parseColor("#38BDF8"))
-            textSize = 14.5f
-            typeface = Typeface.DEFAULT_BOLD
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-        }
-        val percentBadgeView = TextView(this).apply {
-            text = "0 %"
-            setTextColor(Color.WHITE)
-            textSize = 20f
-            typeface = Typeface.MONOSPACE
-        }
-        percentHeaderRow.addView(phaseLabelView)
-        percentHeaderRow.addView(percentBadgeView)
-
-        val syncProgressBar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
-            max = 100
-            progress = 0
-            isIndeterminate = true
-            progressTintList = ColorStateList.valueOf(Color.parseColor("#38BDF8"))
-            indeterminateTintList = ColorStateList.valueOf(Color.parseColor("#38BDF8"))
-            progressBackgroundTintList = ColorStateList.valueOf(Color.parseColor("#1E293B"))
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                dp(16)
-            ).apply {
-                topMargin = dp(10)
-                bottomMargin = dp(10)
-            }
-        }
-
-        val counterDetailView = TextView(this).apply {
-            text = "Starte ersten Delta-Sync …"
-            setTextColor(Color.parseColor("#94A3B8"))
-            textSize = 13f
-        }
-
-        progressCard.addView(percentHeaderRow)
-        progressCard.addView(syncProgressBar)
-        progressCard.addView(counterDetailView)
-
-        val errorBannerView = TextView(this).apply {
-            visibility = View.GONE
-            setTextColor(Color.parseColor("#FCA5A5"))
-            textSize = 13.5f
-            background = GradientDrawable().apply {
-                setColor(Color.parseColor("#2A1215"))
-                cornerRadius = dp(10).toFloat()
-                setStroke(dp(1), Color.parseColor("#EF4444"))
-            }
-            setPadding(dp(14), dp(10), dp(14), dp(10))
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply {
-                topMargin = dp(12)
-            }
-        }
-
-        var syncErrorBotUsername: String? = null
-        val botStartBtn = createCinemaButton(
-            TeleportErrorTranslator.LABEL_OPEN_BOT_START_BUTTON,
-            primary = true
-        ) {
-            openTelegramBotStartAction(syncErrorBotUsername)
-        }.apply {
-            visibility = View.GONE
-        }
-
-        val fullWidthLp = { topGap: Int ->
-            LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { topMargin = topGap }
-        }
-
-        lateinit var openLibraryBtn: Button
-        lateinit var retrySyncBtn: Button
-        lateinit var tdlibOptionalBtn: Button
-        lateinit var backgroundContinueBtn: Button
-
-        fun closeStep3AndOpenLibrary(continueInBackground: Boolean) {
-            initialSyncActive = false
-            isInitialSyncOverlayVisible = false
-            initialSyncJob?.cancel()
-            initialSyncJob = null
-            if (continueInBackground) {
-                triggerBackgroundCatalogDeltaSync(showFeedbackOnError = false)
-            }
-            setupOverlay.removeAllViews()
-            setupOverlay.visibility = View.GONE
-            updateKeepScreenOnFlag()
-            updateStatusBarVisibility()
-            reloadOrLoadActiveUrl()
-        }
-
-        openLibraryBtn = createCinemaButton("Mediathek öffnen", primary = true) {
-            closeStep3AndOpenLibrary(continueInBackground = false)
-        }.apply {
-            visibility = View.GONE
-        }
-
-        retrySyncBtn = createCinemaButton("Erneut versuchen", primary = true) {
-            showInitialCatalogSyncOverlay(
-                serverOrigin = serverOrigin,
-                offerTdlibAfterSync = offerTdlibAfterSync
-            )
-        }.apply {
-            visibility = View.GONE
-        }
-
-        tdlibOptionalBtn = createCinemaButton("Optional: Telegram Direct-Stream (TDLib) einrichten", primary = false) {
-            initialSyncActive = false
-            isInitialSyncOverlayVisible = false
-            initialSyncJob?.cancel()
-            initialSyncJob = null
-            setupOverlay.removeAllViews()
-            setupOverlay.visibility = View.GONE
-            updateKeepScreenOnFlag()
-            updateStatusBarVisibility()
-            showNativeTdlibQrOverlay()
-        }.apply {
-            visibility = View.GONE
-        }
-
-        backgroundContinueBtn = createCinemaButton("Im Hintergrund weiter & Mediathek öffnen", primary = false) {
-            closeStep3AndOpenLibrary(continueInBackground = true)
-        }
-
-        card.addView(threeStepHeader)
-        card.addView(titleView)
-        card.addView(subtitleView)
-        card.addView(progressCard)
-        card.addView(errorBannerView)
-        card.addView(botStartBtn, fullWidthLp(dp(12)))
-        card.addView(openLibraryBtn, fullWidthLp(dp(14)))
-        card.addView(retrySyncBtn, fullWidthLp(dp(12)))
-        card.addView(tdlibOptionalBtn, fullWidthLp(dp(8)))
-        card.addView(backgroundContinueBtn, fullWidthLp(dp(10)))
-        outer.addView(card)
-        setupOverlay.addView(outer)
-        backgroundContinueBtn.requestFocus()
-
-        initialSyncJob = activityScope.launch {
-            var pagesBeforeRun = 0
-            var lastKnownTotal: Int? = null
-            try {
-                while (isActive) {
-                    var pagesInThisBatch = 0
-                    val res = catalogDb.runDeltaSync(
-                        serverUrl = serverOrigin,
-                        batchLimit = 200,
-                        maxPages = 500,
-                        onProgress = { upd ->
-                            pagesInThisBatch = upd.pageNumber
-                            if (upd.estimatedTotalItems != null && upd.estimatedTotalItems > 0) {
-                                lastKnownTotal = upd.estimatedTotalItems
-                            }
-                            val totalPageNum = pagesBeforeRun + upd.pageNumber
-                            mainHandler.post {
-                                if (isFinishing || isDestroyed || !initialSyncActive) return@post
-                                val pct = upd.percent
-                                if (pct != null) {
-                                    syncProgressBar.isIndeterminate = false
-                                    syncProgressBar.progress = pct.coerceIn(0, 100)
-                                    percentBadgeView.text = "$pct %"
-                                } else {
-                                    syncProgressBar.isIndeterminate = true
-                                    percentBadgeView.text = "…"
-                                }
-                                phaseLabelView.setTextColor(Color.parseColor("#38BDF8"))
-                                phaseLabelView.text = if (upd.hasMore) {
-                                    "Synchronisiere Katalog …"
-                                } else {
-                                    "Schließe Indexierung ab …"
-                                }
-                                val syncedFmt = formatCountDe(upd.syncedItemsCount)
-                                val estTotal = lastKnownTotal
-                                counterDetailView.text = if (estTotal != null && estTotal > 0) {
-                                    "$syncedFmt / ${formatCountDe(estTotal)} Titel lokal gesichert · Seite $totalPageNum"
-                                } else {
-                                    "$syncedFmt Titel lokal gesichert · Seite $totalPageNum"
-                                }
-                            }
-                        }
-                    )
-                    pagesBeforeRun += pagesInThisBatch
-
-                    if (res.status == "synced" && res.hasMore) {
-                        evaluateJsOnTrustedOrigin(
-                            "if(typeof window.__tpOnCatalogSynced==='function'){window.__tpOnCatalogSynced(${res.totalCatalogCount});}"
-                        )
-                        continue
-                    }
-
-                    initialSyncActive = false
-                    updateKeepScreenOnFlag()
-
-                    when (res.status) {
-                        "synced", "up_to_date_304" -> {
-                            syncProgressBar.isIndeterminate = false
-                            syncProgressBar.progress = 100
-                            percentBadgeView.text = "100 %"
-                            phaseLabelView.setTextColor(Color.parseColor("#34D399"))
-                            phaseLabelView.text = "✓ Erster Katalog-Sync abgeschlossen"
-                            counterDetailView.text = "${formatCountDe(res.totalCatalogCount)} Titel lokal verschlüsselt bereit."
-                            errorBannerView.visibility = View.GONE
-                            botStartBtn.visibility = View.GONE
-                            retrySyncBtn.visibility = View.GONE
-                            backgroundContinueBtn.visibility = View.GONE
-                            openLibraryBtn.visibility = View.VISIBLE
-                            if (offerTdlibAfterSync && !isTdlibNativeAuthorized()) {
-                                tdlibOptionalBtn.visibility = View.VISIBLE
-                            }
-                            evaluateJsOnTrustedOrigin(
-                                "if(typeof window.__tpOnCatalogSynced==='function'){window.__tpOnCatalogSynced(${res.totalCatalogCount});}"
-                            )
-                            openLibraryBtn.requestFocus()
-                        }
-                        "paused_low_storage" -> {
-                            syncProgressBar.isIndeterminate = false
-                            phaseLabelView.setTextColor(Color.parseColor("#FBBF24"))
-                            phaseLabelView.text = "Sync pausiert (Speicherplatz)"
-                            errorBannerView.text = res.errorMessage
-                                ?: "Weniger als 300 MB freier Speicher — Katalog-Sync wurde pausiert."
-                            errorBannerView.visibility = View.VISIBLE
-                            retrySyncBtn.visibility = View.VISIBLE
-                            backgroundContinueBtn.text = "Mediathek mit bisherigem Stand öffnen"
-                            retrySyncBtn.requestFocus()
-                        }
-                        "clock_not_synced" -> {
-                            scheduleClockSyncBootstrapRetry()
-                            syncProgressBar.isIndeterminate = false
-                            phaseLabelView.setTextColor(Color.parseColor("#FBBF24"))
-                            phaseLabelView.text = "Warte auf Uhrzeit-Sync (Pre-NTP)"
-                            errorBannerView.text = res.errorMessage
-                                ?: "Geräteuhr noch nicht synchronisiert (Pre-NTP) – bitte in wenigen Sekunden erneut versuchen."
-                            errorBannerView.visibility = View.VISIBLE
-                            retrySyncBtn.visibility = View.VISIBLE
-                            backgroundContinueBtn.text = "Mediathek mit bisherigem Stand öffnen"
-                            retrySyncBtn.requestFocus()
-                        }
-                        else -> {
-                            syncProgressBar.isIndeterminate = false
-                            val translated = TeleportErrorTranslator.translateApiError(
-                                statusCode = res.httpStatusCode,
-                                errorCode = res.errorCode,
-                                rawBody = res.errorMessage,
-                                botUsername = res.botUsername ?: authClient.getCachedBotUsername()
-                            )
-                            syncErrorBotUsername = translated.botUsername
-                            phaseLabelView.setTextColor(Color.parseColor("#F87171"))
-                            phaseLabelView.text = "Sync unterbrochen"
-                            errorBannerView.text = translated.userMessage
-                            errorBannerView.visibility = View.VISIBLE
-                            botStartBtn.visibility = if (translated.showOpenBotStartButton) View.VISIBLE else View.GONE
-                            retrySyncBtn.visibility = View.VISIBLE
-                            backgroundContinueBtn.text = if (translated.showOfflineFallbackHint) {
-                                "Mediathek offline öffnen"
-                            } else {
-                                "Mediathek mit bisherigem Stand öffnen"
-                            }
-                            if (translated.showOpenBotStartButton) {
-                                botStartBtn.requestFocus()
-                            } else {
-                                retrySyncBtn.requestFocus()
-                            }
-                        }
-                    }
-                    break
-                }
-            } catch (_clockErr: ClockNotSyncedException) {
-                if (!isActive || isFinishing || isDestroyed) return@launch
-                initialSyncActive = false
-                updateKeepScreenOnFlag()
-                scheduleClockSyncBootstrapRetry()
-                syncProgressBar.isIndeterminate = false
-                phaseLabelView.setTextColor(Color.parseColor("#FBBF24"))
-                phaseLabelView.text = "Warte auf Uhrzeit-Sync (Pre-NTP)"
-                errorBannerView.text = "Geräteuhr noch nicht synchronisiert (Pre-NTP) – bitte in wenigen Sekunden erneut versuchen."
-                errorBannerView.visibility = View.VISIBLE
-                retrySyncBtn.visibility = View.VISIBLE
-                backgroundContinueBtn.text = "Mediathek mit bisherigem Stand öffnen"
-                retrySyncBtn.requestFocus()
-            } catch (e: Exception) {
-                if (!isActive || isFinishing || isDestroyed) return@launch
-                initialSyncActive = false
-                updateKeepScreenOnFlag()
-                syncProgressBar.isIndeterminate = false
-                val translated = TeleportErrorTranslator.translateThrowable(
-                    throwable = e,
-                    fallbackBotUsername = authClient.getCachedBotUsername()
-                )
-                syncErrorBotUsername = translated.botUsername
-                phaseLabelView.setTextColor(Color.parseColor("#F87171"))
-                phaseLabelView.text = "Sync fehlgeschlagen"
-                errorBannerView.text = translated.userMessage
-                errorBannerView.visibility = View.VISIBLE
-                botStartBtn.visibility = if (translated.showOpenBotStartButton) View.VISIBLE else View.GONE
-                retrySyncBtn.visibility = View.VISIBLE
-                backgroundContinueBtn.text = if (translated.showOfflineFallbackHint) {
-                    "Mediathek offline öffnen"
-                } else {
-                    "Mediathek öffnen"
-                }
-                if (translated.showOpenBotStartButton) {
-                    botStartBtn.requestFocus()
-                } else {
-                    retrySyncBtn.requestFocus()
-                }
-            }
-        }
-    }
-
-    /**
-     * Step 3 of the 3-Step 0-Typing TV Wizard:
-     * Native TDLib-QR-Login Dialog (`TdLibLoginDialog`). Connects to the real `TdLibManager`
-     * authorization state machine (`WaitOtherDeviceConfirmation` QR / Phone / Code / 2FA) with
-     * `FLAG_SECURE` and full D-Pad focus for Fire TV.
-     */
-    private fun showNativeTdlibQrOverlay(customQrLink: String? = null) {
-        pairingPollJob?.cancel()
-        hidePairingOverlay()
-        activeTdLibLoginDialog?.dismiss()
-
-        val loginDialog = TdLibLoginDialog(
-            activity = this,
-            onAuthenticated = { tgUserId ->
-                setTdlibNativeAuthorized(true)
-                Toast.makeText(
-                    this,
-                    "TDLib Direct-Stream aktiv (Telegram-ID #$tgUserId)",
-                    Toast.LENGTH_SHORT
-                ).show()
-                if (::webView.isInitialized) {
-                    evaluateJsOnTrustedOrigin(
-                        "if(typeof window.__tpOnNativeTdlibReady==='function'){window.__tpOnNativeTdlibReady($tgUserId);}"
-                    )
-                    webView.requestFocus()
-                }
-                notifyWebViewNativeStatusChanged()
-                val pendingPayload = pendingPlaybackPayloadAfterTdlibAuth
-                pendingPlaybackPayloadAfterTdlibAuth = null
-                if (!pendingPayload.isNullOrBlank()) {
-                    mainHandler.post {
-                        if (!isFinishing && !isDestroyed) {
-                            launchNativePlayerWithPayload(pendingPayload)
-                        }
-                    }
-                } else {
-                    reloadOrLoadActiveUrl()
-                }
-            },
-            onDismissed = {
-                pendingPlaybackPayloadAfterTdlibAuth = null
-                notifyWebViewNativeStatusChanged()
-                if (::webView.isInitialized) {
-                    webView.requestFocus()
-                }
-            }
-        )
-        activeTdLibLoginDialog = loginDialog
-        loginDialog.show()
-    }
-
-    private fun recoverWebViewAfterRendererCrash() {
-        mainHandler.post {
-            if (isFinishing || isDestroyed) return@post
-            jsKeepScreenOnRequested = false
-            exitCustomVideoFullscreen()
-            updateKeepScreenOnFlag()
-            val savedOrigin = configuredServerOrigin ?: ServerConfigStore.extractOrigin(ServerConfigStore.getActiveUrl(this))
-            val lastUrl = try {
-                webView.url?.takeIf { candidate ->
-                    candidate.startsWith("https://", ignoreCase = true) &&
-                        savedOrigin != null &&
-                        ServerConfigStore.extractOrigin(candidate) == savedOrigin
-                }
-            } catch (_e: Exception) {
-                null
-            } ?: ServerConfigStore.getActiveUrl(this) ?: savedOrigin
-
-            try {
-                rootContainer.removeView(webView)
-                webView.stopLoading()
-                webView.removeJavascriptInterface("TelePortNative")
-                webView.destroy()
-            } catch (_e: Exception) {}
-
-            val freshWebView = WebView(this).apply {
-                setBackgroundColor(Color.parseColor("#060A14"))
-                filterTouchesWhenObscured = true
-                layoutParams = FrameLayout.LayoutParams(
-                    FrameLayout.LayoutParams.MATCH_PARENT,
-                    FrameLayout.LayoutParams.MATCH_PARENT
-                ).apply {
-                    setMargins(sysMarginLeft, sysMarginTop, sysMarginRight, sysMarginBottom)
-                }
-                isFocusable = true
-                isFocusableInTouchMode = true
-            }
-            configureWebView(freshWebView)
-            webView = freshWebView
-            rootContainer.addView(freshWebView, 0)
-
-            if (!savedOrigin.isNullOrBlank()) {
-                configuredServerOrigin = savedOrigin
-                shellLoadJob?.cancel()
-                shellLoadJob = activityScope.launch {
-                    withContext(Dispatchers.IO) {
-                        offlineShellManager.ensureLocalShellIndexFile(savedOrigin, forceBuiltinOfflineGui = false)
-                    }
-                    if (isFinishing || isDestroyed || webView !== freshWebView) return@launch
-                    currentWebViewOrigin = LOCAL_ASSET_ORIGIN
-                    freshWebView.loadUrl(LOCAL_SHELL_INDEX_URL)
-                    freshWebView.requestFocus()
-                }
-            } else {
-                showServerSetupScreen(canCancel = false)
-            }
-        }
-    }
-
-    private fun cancelScheduledAutoRetry() {
-        autoRetryRunnable?.let { mainHandler.removeCallbacks(it) }
-        autoRetryRunnable = null
-        if (::errorRetryHintText.isInitialized) {
-            errorRetryHintText.text = ""
-            errorRetryHintText.visibility = View.GONE
-        }
-    }
-
-    private fun reloadOrLoadActiveUrl() {
-        val currentLocal = try {
-            webView.url?.takeIf { url ->
-                ServerConfigStore.extractOrigin(url) == LOCAL_ASSET_ORIGIN
-            }
-        } catch (_e: Exception) {
-            null
-        }
-        if (!currentLocal.isNullOrBlank()) {
-            webView.reload()
-        } else {
-            loadLocalOfflineShellGui(forceBuiltinOfflineGui = false)
-            return
-        }
-        webView.requestFocus()
-    }
-
-    private fun scheduleAutoRetryIfEligible() {
-        cancelScheduledAutoRetry()
-        if (isFinishing || isDestroyed) return
-        if (!lastErrorAllowAutoRetry || setupOverlay.visibility == View.VISIBLE || errorOverlay.visibility != View.VISIBLE) return
-        if (autoRetryAttemptCount >= autoRetryDelaysMs.size) return
-
-        val delayMs = autoRetryDelaysMs[autoRetryAttemptCount]
-        val attemptNum = autoRetryAttemptCount + 1
-        val maxAttempts = autoRetryDelaysMs.size
-        val delayLabel = if (delayMs == 2500L) "2,5 s" else "${delayMs / 1000} s"
-
-        errorRetryHintText.text = "⏳ WLAN-Wiederverbindung – automatischer Versuch $attemptNum/$maxAttempts in $delayLabel …"
-        errorRetryHintText.visibility = View.VISIBLE
-
-        val task = Runnable {
-            autoRetryRunnable = null
-            if (isFinishing || isDestroyed) return@Runnable
-            if (setupOverlay.visibility == View.VISIBLE || errorOverlay.visibility != View.VISIBLE) return@Runnable
-            autoRetryAttemptCount = attemptNum
-            errorRetryHintText.visibility = View.GONE
-            errorOverlay.visibility = View.GONE
-            reloadOrLoadActiveUrl()
-        }
-        autoRetryRunnable = task
-        mainHandler.postDelayed(task, delayMs)
-    }
-
-    private fun showErrorOverlay(
-        message: String,
-        allowAutoRetry: Boolean = false,
-        botUsername: String? = null
-    ) {
-        mainHandler.post {
-            if (isFinishing || isDestroyed) return@post
-            val translated = TeleportErrorTranslator.translateMessage(
-                rawMessage = message,
-                fallbackBotUsername = botUsername ?: authClient.getCachedBotUsername()
-            )
-            lastErrorAllowAutoRetry = allowAutoRetry
-            errorMessageText.text = translated.userMessage
-            errorBotStartUsername = translated.botUsername
-            errorBotStartBtn.visibility = if (translated.showOpenBotStartButton) View.VISIBLE else View.GONE
-            errorOverlay.visibility = View.VISIBLE
-            updateStatusBarVisibility()
-            if (translated.showOpenBotStartButton) {
-                errorBotStartBtn.requestFocus()
-            } else {
-                errorRetryBtn.requestFocus()
-            }
-            if (allowAutoRetry) {
-                scheduleAutoRetryIfEligible()
-            } else {
-                cancelScheduledAutoRetry()
-            }
-        }
-    }
-
-    private fun buildErrorOverlay(): LinearLayout {
-        val box = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER
-            setBackgroundColor(Color.parseColor("#EE060A14"))
-            setPadding(dp(28), dp(28), dp(28), dp(28))
-            visibility = View.GONE
-            layoutParams = FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.MATCH_PARENT,
-                FrameLayout.LayoutParams.MATCH_PARENT
-            )
-        }
-        val title = TextView(this).apply {
-            text = "Verbindung unterbrochen"
-            setTextColor(Color.parseColor("#38BDF8"))
-            textSize = 22f
-            typeface = Typeface.DEFAULT_BOLD
-            gravity = Gravity.CENTER
-        }
-        errorMessageText = TextView(this).apply {
-            text = "Server konnte nicht erreicht werden."
-            setTextColor(Color.parseColor("#CBD5E1"))
-            textSize = 15f
-            gravity = Gravity.CENTER
-            setPadding(0, dp(12), 0, dp(12))
-        }
-        errorRetryHintText = TextView(this).apply {
-            text = ""
-            setTextColor(Color.parseColor("#38BDF8"))
-            textSize = 13.5f
-            gravity = Gravity.CENTER
-            setPadding(0, 0, 0, dp(16))
-            visibility = View.GONE
-        }
-        errorBotStartBtn = createCinemaButton(
-            TeleportErrorTranslator.LABEL_OPEN_BOT_START_BUTTON,
-            primary = true
-        ) {
-            openTelegramBotStartAction(errorBotStartUsername)
-        }.apply {
-            visibility = View.GONE
-        }
-        val isTv = ServerConfigStore.isTvPlatform(platformName)
-        val btnRow = LinearLayout(this).apply {
-            orientation = if (isTv) LinearLayout.HORIZONTAL else LinearLayout.VERTICAL
-            gravity = Gravity.CENTER
-            layoutParams = LinearLayout.LayoutParams(
-                if (isTv) LinearLayout.LayoutParams.WRAP_CONTENT else LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { topMargin = dp(6) }
-        }
-        errorRetryBtn = createCinemaButton("Erneut versuchen", primary = true) {
-            autoRetryAttemptCount = 0
-            cancelScheduledAutoRetry()
-            errorOverlay.visibility = View.GONE
-            updateStatusBarVisibility()
-            reloadOrLoadActiveUrl()
-        }
-        val offlineGuiBtn = createCinemaButton("Lokale Offline-GUI öffnen", primary = false) {
-            cancelScheduledAutoRetry()
-            errorOverlay.visibility = View.GONE
-            updateStatusBarVisibility()
-            loadLocalOfflineShellGui(forceBuiltinOfflineGui = false)
-        }
-        val changeUrlBtn = createCinemaButton("Server-URL ändern", primary = false) {
-            cancelScheduledAutoRetry()
-            errorOverlay.visibility = View.GONE
-            updateStatusBarVisibility()
-            showServerSetupScreen(canCancel = configuredServerOrigin != null)
-        }
-        val clearCacheBtn = createCinemaButton("Cache leeren", primary = false) {
-            autoRetryAttemptCount = 0
-            cancelScheduledAutoRetry()
-            webView.clearCache(true)
-            TeleportImageCache.clearAllCaches(this)
-            Toast.makeText(this, "WebView- & Poster-Cache geleert", Toast.LENGTH_SHORT).show()
-            errorOverlay.visibility = View.GONE
-            updateStatusBarVisibility()
-            reloadOrLoadActiveUrl()
-        }
-        if (isTv) {
-            btnRow.addView(errorRetryBtn)
-            btnRow.addView(spaceView(dp(10), 1))
-            btnRow.addView(offlineGuiBtn)
-            btnRow.addView(spaceView(dp(10), 1))
-            btnRow.addView(changeUrlBtn)
-            btnRow.addView(spaceView(dp(10), 1))
-            btnRow.addView(clearCacheBtn)
-        } else {
-            val mobileBtnLp = { topGap: Int ->
-                LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.MATCH_PARENT,
-                    LinearLayout.LayoutParams.WRAP_CONTENT
-                ).apply { topMargin = topGap }
-            }
-            btnRow.addView(errorRetryBtn, mobileBtnLp(0))
-            btnRow.addView(offlineGuiBtn, mobileBtnLp(dp(10)))
-            btnRow.addView(changeUrlBtn, mobileBtnLp(dp(10)))
-            btnRow.addView(clearCacheBtn, mobileBtnLp(dp(10)))
-        }
-
-        box.addView(title)
-        box.addView(errorMessageText)
-        box.addView(errorRetryHintText)
-        box.addView(
-            errorBotStartBtn,
-            LinearLayout.LayoutParams(
-                if (isTv) LinearLayout.LayoutParams.WRAP_CONTENT else LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { bottomMargin = dp(10) }
-        )
-        box.addView(btnRow)
-        return box
-    }
-
-    private fun showServerSetupScreen(canCancel: Boolean) {
-        stopLanQrSetupServer()
-        initialSyncJob?.cancel()
-        initialSyncJob = null
-        initialSyncActive = false
-        isInitialSyncOverlayVisible = false
-        cancelScheduledAutoRetry()
-        errorOverlay.visibility = View.GONE
-        setupOverlay.removeAllViews()
-        updateKeepScreenOnFlag()
-
-        val isTvSetup = ServerConfigStore.isTvPlatform(platformName)
-        val outer = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER_HORIZONTAL
-            setPadding(dp(if (isTvSetup) 24 else 16), dp(22), dp(if (isTvSetup) 24 else 16), dp(36))
-            layoutParams = ViewGroup.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT
-            )
-        }
-
-        val card = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            background = GradientDrawable().apply {
-                setColor(Color.parseColor("#0F172A"))
-                cornerRadius = dp(18).toFloat()
-                setStroke(dp(1), Color.parseColor("#38BDF8"))
-            }
-            setPadding(dp(if (isTvSetup) 22 else 18), dp(20), dp(if (isTvSetup) 22 else 18), dp(20))
-            layoutParams = LinearLayout.LayoutParams(
-                if (isTvSetup) dp(720) else LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            )
-        }
-
-        val threeStepHeader = buildOnboardingThreeStepHeader(activeStep = 1)
-
-        val heading = TextView(this).apply {
-            text = "Willkommen bei TelePort · Schritt 1: Server-URL prüfen"
-            setTextColor(Color.WHITE)
-            textSize = if (isTvSetup) 22f else 20f
-            typeface = Typeface.DEFAULT_BOLD
-        }
-        val sub = TextView(this).apply {
-            val devLabel = when (platformName) {
-                "FireTV" -> "Amazon Fire TV"
-                "AndroidTV" -> "Android TV"
-                else -> "Android Smartphone"
-            }
-            text = "$devLabel · v${BuildConfig.VERSION_NAME} · In 3 Schritten startklar: 1. Server-URL prüfen → 2. QR/Code koppeln → 3. Erster Katalog-Sync. Auf TV kannst du die URL per Handy-QR ohne Tippen senden."
-            setTextColor(Color.parseColor("#94A3B8"))
-            textSize = 13.5f
-            setPadding(0, dp(6), 0, dp(14))
-        }
-
-        val urlInput = EditText(this).apply {
-            hint = "https://teleport.deinname.workers.dev"
-            setText(ServerConfigStore.getActiveUrl(this@MainActivity) ?: "")
-            setTextColor(Color.WHITE)
-            setHintTextColor(Color.parseColor("#64748B"))
-            textSize = 16f
-            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
-            imeOptions = EditorInfo.IME_ACTION_DONE
-            setSingleLine(true)
-            isFocusable = true
-            isFocusableInTouchMode = true
-            minimumHeight = dp(48)
-            setPadding(dp(14), dp(12), dp(14), dp(12))
-            background = createFocusCardDrawable("#060A14", "#475569", cornerDp = 10)
-        }
-
-        val feedbackText = TextView(this).apply {
-            text = ""
-            setTextColor(Color.parseColor("#38BDF8"))
-            textSize = 13.5f
-            setPadding(0, dp(8), 0, dp(10))
-        }
-
-        var setupErrorBotUsername: String? = null
-        val setupBotStartBtn = createCinemaButton(
-            TeleportErrorTranslator.LABEL_OPEN_BOT_START_BUTTON,
-            primary = true
-        ) {
-            openTelegramBotStartAction(setupErrorBotUsername)
-        }.apply {
-            visibility = View.GONE
-        }
-
-        lateinit var connectBtn: Button
-        fun triggerConnect(rawUrl: String, @Suppress("UNUSED_PARAMETER") receivedFromPhoneQr: Boolean = false) {
-            if (!connectBtn.isEnabled) return
-            val normalized = ServerConfigStore.normalizeAndValidateHttpsUrl(rawUrl)
-            if (normalized == null) {
-                setupBotStartBtn.visibility = View.GONE
-                feedbackText.setTextColor(Color.parseColor("#F87171"))
-                feedbackText.text = "Bitte eine gültige HTTPS-URL eingeben (z. B. https://dein-worker.workers.dev)."
-                return
-            }
-            connectBtn.isEnabled = false
-            setupBotStartBtn.visibility = View.GONE
-            feedbackText.setTextColor(Color.parseColor("#38BDF8"))
-            feedbackText.text = "Prüfe Erreichbarkeit (GET /health) & Uhrzeit auf $normalized …"
-            Thread {
-                val (ok, msg) = ServerConfigStore.testServerReachability(normalized, this@MainActivity)
-                val previousOrigin = ServerConfigStore.extractOrigin(
-                    ServerConfigStore.getActiveUrl(this@MainActivity)
-                ) ?: configuredServerOrigin
-                val nextOrigin = ServerConfigStore.extractOrigin(normalized)
-                var tofuResetClockNotSynced = false
-                var tofuResetFailureMsg: String? = null
-                if (ok &&
-                    !previousOrigin.isNullOrBlank() &&
-                    !ServerConfigStore.isOfflineOrigin(previousOrigin) &&
-                    !nextOrigin.isNullOrBlank() &&
-                    !previousOrigin.equals(nextOrigin, ignoreCase = true)
-                ) {
-                    try {
-                        keystoreVault.resetTofuPinForServerSwitch()
-                    } catch (_clockErr: ClockNotSyncedException) {
-                        tofuResetClockNotSynced = true
-                        tofuResetFailureMsg =
-                            "Geräteuhr noch nicht synchronisiert (Pre-NTP) – TOFU-Pin konnte für den Server-Wechsel noch nicht zurückgesetzt werden. Bitte in wenigen Sekunden erneut verbinden."
-                    } catch (e: Exception) {
-                        tofuResetFailureMsg =
-                            "TOFU-Schlüssel-Pin konnte für den Server-Wechsel nicht zurückgesetzt werden (${e.javaClass.simpleName}). Bitte erneut versuchen."
-                    }
-                }
-                mainHandler.post {
-                    if (isFinishing || isDestroyed || setupOverlay.visibility != View.VISIBLE) return@post
-                    connectBtn.isEnabled = true
-                    if (ok && tofuResetFailureMsg == null) {
-                        ServerConfigStore.saveActiveUrl(this@MainActivity, normalized)
-                        configuredServerOrigin = nextOrigin
-                        Toast.makeText(this@MainActivity, "Server geprüft ✓ — weiter zu Schritt 2 …", Toast.LENGTH_SHORT).show()
-                        loadTelePortUrl(normalized, autoStartWizardIfUnpaired = true)
-                    } else if (ok && tofuResetFailureMsg != null) {
-                        if (tofuResetClockNotSynced) {
-                            scheduleClockSyncBootstrapRetry()
-                        }
-                        setupBotStartBtn.visibility = View.GONE
-                        feedbackText.setTextColor(
-                            Color.parseColor(if (tofuResetClockNotSynced) "#FBBF24" else "#F87171")
-                        )
-                        feedbackText.text = tofuResetFailureMsg
-                    } else {
-                        val translated = TeleportErrorTranslator.translateMessage(
-                            rawMessage = msg,
-                            fallbackBotUsername = authClient.getCachedBotUsername()
-                        )
-                        setupErrorBotUsername = translated.botUsername
-                        feedbackText.setTextColor(Color.parseColor("#F87171"))
-                        feedbackText.text = translated.userMessage
-                        setupBotStartBtn.visibility = if (translated.showOpenBotStartButton) View.VISIBLE else View.GONE
-                        if (translated.showOpenBotStartButton) {
-                            setupBotStartBtn.requestFocus()
-                        }
-                    }
-                }
-            }.start()
-        }
-
-        urlInput.setOnEditorActionListener { _, actionId, event ->
-            val isImeConfirm = actionId == EditorInfo.IME_ACTION_DONE ||
-                actionId == EditorInfo.IME_ACTION_GO ||
-                actionId == EditorInfo.IME_ACTION_SEND
-            val isEnterKey = event != null && event.keyCode == KeyEvent.KEYCODE_ENTER && event.action == KeyEvent.ACTION_DOWN
-            if (isImeConfirm || isEnterKey) {
-                triggerConnect(urlInput.text.toString(), receivedFromPhoneQr = false)
-                true
-            } else {
-                false
-            }
-        }
-
-        connectBtn = createCinemaButton("Server prüfen & weiter (Schritt 2)", primary = true) {
-            triggerConnect(urlInput.text.toString(), receivedFromPhoneQr = false)
-        }
-
-        val offlineModeBtn = createCinemaButton("Lokale Offline-GUI (0-Worker)", primary = false) {
-            loadLocalOfflineShellGui(forceBuiltinOfflineGui = false)
-        }
-
-        val actionRow = LinearLayout(this).apply {
-            orientation = if (isTvSetup) LinearLayout.HORIZONTAL else LinearLayout.VERTICAL
-            gravity = Gravity.START
-        }
-        val cancelSetupBtn = if (canCancel) {
-            createCinemaButton("Abbrechen", primary = false) {
-                stopLanQrSetupServer()
-                setupOverlay.visibility = View.GONE
-                updateStatusBarVisibility()
-                webView.requestFocus()
-            }
-        } else {
-            null
-        }
-        if (isTvSetup) {
-            actionRow.addView(connectBtn)
-            actionRow.addView(spaceView(dp(10)))
-            actionRow.addView(offlineModeBtn)
-            if (cancelSetupBtn != null) {
-                actionRow.addView(spaceView(dp(10)))
-                actionRow.addView(cancelSetupBtn)
-            }
-        } else {
-            val mobileBtnLp = { topGap: Int ->
-                LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.MATCH_PARENT,
-                    LinearLayout.LayoutParams.WRAP_CONTENT
-                ).apply { topMargin = topGap }
-            }
-            actionRow.addView(connectBtn, mobileBtnLp(0))
-            val hasLocalKey = cachedPairedKeyringState == true || try {
-                keystoreVault.hasAnyLiveAppKey()
-            } catch (_e: Exception) {
-                false
-            }
-            if (hasLocalKey) {
-                val approveSecondDeviceBtn = createCinemaButton("TV / 2. Gerät freigeben (V1.4)", primary = false) {
-                    showNativeApprovePairingDialog(preferredOrigin = configuredServerOrigin)
-                }
-                actionRow.addView(approveSecondDeviceBtn, mobileBtnLp(dp(10)))
-            }
-            actionRow.addView(offlineModeBtn, mobileBtnLp(dp(10)))
-            if (cancelSetupBtn != null) {
-                actionRow.addView(cancelSetupBtn, mobileBtnLp(dp(10)))
-            }
-        }
-
-        card.addView(threeStepHeader)
-        card.addView(heading)
-        card.addView(sub)
-        card.addView(urlInput)
-        card.addView(feedbackText)
-        card.addView(
-            setupBotStartBtn,
-            LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { bottomMargin = dp(10) }
-        )
-        card.addView(actionRow)
-
-        // Letzte Server-URLs (1-Klick-Wechsel)
-        val recents = ServerConfigStore.getRecentUrls(this)
-        if (recents.isNotEmpty()) {
-            val recentHeader = TextView(this).apply {
-                text = "Zuletzt genutzte Server:"
-                setTextColor(Color.parseColor("#94A3B8"))
-                textSize = 13f
-                setPadding(0, dp(16), 0, dp(6))
-            }
-            card.addView(recentHeader)
-            for (recentUrl in recents) {
-                val recBtn = createCinemaButton(recentUrl, primary = false) {
-                    urlInput.setText(recentUrl)
-                    triggerConnect(recentUrl, receivedFromPhoneQr = false)
-                }
-                val lp = LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.MATCH_PARENT,
-                    LinearLayout.LayoutParams.WRAP_CONTENT
-                ).apply { topMargin = dp(6) }
-                card.addView(recBtn, lp)
-            }
-        }
-
-        // Lokaler WLAN-QR-Code zum Senden der URL vom Handy (0 Worker-Last!) -> Wechselt automatisch in Schritt 2 (SAS-Pairing)!
-        val onQrUrlReceived: (String) -> Unit = { receivedUrl ->
-            mainHandler.post {
-                if (isFinishing || isDestroyed || setupOverlay.visibility != View.VISIBLE) return@post
-                if (!connectBtn.isEnabled) return@post
-                urlInput.setText(receivedUrl)
-                Toast.makeText(
-                    this@MainActivity,
-                    "Server-URL vom Handy empfangen! Starte Schritt 2 (QR/Code-Kopplung) …",
-                    Toast.LENGTH_SHORT
-                ).show()
-                triggerConnect(receivedUrl, receivedFromPhoneQr = true)
-            }
-        }
-        val qrHost = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { topMargin = dp(18) }
-        }
-        setupQrHostRef = qrHost
-        setupUrlReceivedHandler = onQrUrlReceived
-        refreshLanQrSetupSectionInPlace()
-        card.addView(qrHost)
-
-        outer.addView(card)
-        setupOverlay.addView(outer)
-        setupOverlay.visibility = View.VISIBLE
-        updateStatusBarVisibility()
-        if (isTvSetup) {
-            connectBtn.requestFocus()
-        } else {
-            urlInput.requestFocus()
-        }
-    }
-
-    private fun refreshLanQrSetupSectionInPlace() {
-        val qrHost = setupQrHostRef ?: return
-        val handler = setupUrlReceivedHandler ?: return
-        qrHost.removeAllViews()
-        val qrSection = buildLanQrSetupSection(handler)
-        if (qrSection != null) {
-            qrHost.addView(
-                qrSection,
-                LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.MATCH_PARENT,
-                    LinearLayout.LayoutParams.WRAP_CONTENT
-                )
-            )
-            qrHost.visibility = View.VISIBLE
-        } else {
-            qrHost.visibility = View.GONE
-        }
-    }
-
-    private fun buildLanQrSetupSection(onUrlReceived: (String) -> Unit): View? {
-        stopLanQrSetupServer()
-        val server = LanQrSetupServer(onUrlReceived)
-        if (!server.start()) return null
-        val localUrl = server.setupUrl
-        if (localUrl.isNullOrBlank()) {
-            server.stop()
-            return null
-        }
-        val pin = server.pinCode
-        val qrBmp = LanQrSetupServer.generateQrBitmap(localUrl, dp(156))
-        if (qrBmp == null) {
-            server.stop()
-            return null
-        }
-        lanQrSetupServer = server
-
-        val box = LinearLayout(this).apply {
-            orientation = if (ServerConfigStore.isTvPlatform(platformName)) LinearLayout.HORIZONTAL else LinearLayout.VERTICAL
-            gravity = Gravity.CENTER_VERTICAL
-            background = GradientDrawable().apply {
-                setColor(Color.parseColor("#060A14"))
-                cornerRadius = dp(14).toFloat()
-                setStroke(dp(1), Color.parseColor("#1E3A8A"))
-            }
-            setPadding(dp(14), dp(14), dp(14), dp(14))
-        }
-
-        val qrImage = ImageView(this).apply {
-            setImageBitmap(qrBmp)
-            setBackgroundColor(Color.WHITE)
-            setPadding(dp(6), dp(6), dp(6), dp(6))
-            layoutParams = LinearLayout.LayoutParams(dp(156), dp(156))
-        }
-
-        val infoCol = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(if (ServerConfigStore.isTvPlatform(platformName)) dp(16) else 0, dp(8), 0, 0)
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            )
-        }
-        val qrTitle = TextView(this).apply {
-            text = "Schnell-Einrichtung per Handy-QR (im WLAN)"
-            setTextColor(Color.parseColor("#38BDF8"))
-            textSize = 15f
-            typeface = Typeface.DEFAULT_BOLD
-        }
-        val qrDesc = TextView(this).apply {
-            text = "Scanne den QR-Code mit deiner Handy-Kamera, füge deine Worker-URL ein und bestätige mit diesem Einmal-PIN:"
-            setTextColor(Color.parseColor("#CBD5E1"))
-            textSize = 13f
-            setPadding(0, dp(6), 0, dp(8))
-        }
-        val pinBadge = TextView(this).apply {
-            text = "PIN: $pin"
-            setTextColor(Color.parseColor("#34D399"))
-            textSize = 24f
-            typeface = Typeface.MONOSPACE
-            setPadding(0, dp(2), 0, dp(4))
-        }
-        val addrHint = TextView(this).apply {
-            text = "Lokal aktiv: $localUrl"
-            setTextColor(Color.parseColor("#64748B"))
-            textSize = 11.5f
-        }
-
-        infoCol.addView(qrTitle)
-        infoCol.addView(qrDesc)
-        infoCol.addView(pinBadge)
-        infoCol.addView(addrHint)
-
-        box.addView(qrImage)
-        box.addView(infoCol)
-        return box
-    }
-
-    private fun stopLanQrSetupServer() {
-        lanQrSetupServer?.stop()
-        lanQrSetupServer = null
-    }
-
-    private fun createFocusCardDrawable(
+    internal fun createFocusCardDrawable(
         fillHex: String,
         borderHex: String,
         focusBorderHex: String = "#FF7A00",
@@ -2978,7 +1246,7 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun createActionCardButton(
+    internal fun createActionCardButton(
         emoji: String,
         title: String,
         subtitle: String,
@@ -3036,7 +1304,7 @@ class MainActivity : Activity() {
         return card
     }
 
-    private fun createStatusPillView(initialText: String, accentHex: String, onClick: () -> Unit): TextView {
+    internal fun createStatusPillView(initialText: String, accentHex: String, onClick: () -> Unit): TextView {
         return TextView(this).apply {
             text = initialText
             setTextColor(Color.WHITE)
@@ -3058,7 +1326,7 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun buildCompactStatusBar(): LinearLayout {
+    internal fun buildCompactStatusBar(): LinearLayout {
         val outer = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(Color.parseColor("#0B1220"))
@@ -3118,7 +1386,7 @@ class MainActivity : Activity() {
         return outer
     }
 
-    private fun startLiveStatusObservers() {
+    internal fun startLiveStatusObservers() {
         activityScope.launch {
             TdLibUploadWorker.liveProgressFlow.collect { progress ->
                 latestUploadProgress = progress
@@ -3146,7 +1414,7 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun refreshStatusBarPills() {
+    internal fun refreshStatusBarPills() {
         if (!::statusBarContainer.isInitialized || isFinishing || isDestroyed) return
         val activeProfile = runCatching { HouseholdProfileStore.getActiveProfile(this) }.getOrNull()
         val pinUnlocked = runCatching { HouseholdProfileStore.isActivePinUnlocked(this) }.getOrDefault(false)
@@ -3185,7 +1453,7 @@ class MainActivity : Activity() {
         updateStatusBarVisibility()
     }
 
-    private fun updateStatusBarVisibility() {
+    internal fun updateStatusBarVisibility() {
         if (!::statusBarContainer.isInitialized) return
         val hideForOverlay =
             statusBarUserHidden ||
@@ -3194,1218 +1462,6 @@ class MainActivity : Activity() {
                 (::errorOverlay.isInitialized && errorOverlay.visibility == View.VISIBLE) ||
                 (::pairingOverlay.isInitialized && pairingOverlay.visibility == View.VISIBLE)
         statusBarContainer.visibility = if (hideForOverlay) View.GONE else View.VISIBLE
-    }
-
-    private fun openNativeOptionsDialog() {
-        val dialog = AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert).create()
-
-        val scroll = ScrollView(this).apply { isFillViewport = true }
-        val container = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            background = GradientDrawable().apply {
-                setColor(Color.parseColor("#0F172A"))
-                cornerRadius = dp(16).toFloat()
-                setStroke(dp(1), Color.parseColor("#38BDF8"))
-            }
-            setPadding(dp(18), dp(16), dp(18), dp(16))
-        }
-        scroll.addView(container)
-
-        val titleView = TextView(this).apply {
-            text = "TelePort Kontrollzentrum"
-            setTextColor(Color.WHITE)
-            textSize = if (isTvPlatform()) 21f else 19f
-            typeface = Typeface.DEFAULT_BOLD
-        }
-        val catalogCount = try { catalogDb.getTotalActiveCatalogCount() } catch (_e: Exception) { 0 }
-        val activeProfile = HouseholdProfileStore.getActiveProfile(this)
-        val tdReady = isTdlibSessionReady
-        val subtitleView = TextView(this).apply {
-            text = "v${BuildConfig.VERSION_NAME} · $platformName · Katalog: $catalogCount Filme/Serien\nProfil: ${activeProfile.avatarEmoji} ${activeProfile.name} · Telegram (TDLib): ${if (tdReady) "Verbunden" else "Nicht angemeldet"}"
-            setTextColor(Color.parseColor("#94A3B8"))
-            textSize = 12.5f
-            setPadding(0, dp(4), 0, dp(10))
-        }
-        container.addView(titleView)
-        container.addView(subtitleView)
-
-        fun secHeader(label: String) {
-            container.addView(
-                TextView(this).apply {
-                    text = label
-                    setTextColor(Color.parseColor("#38BDF8"))
-                    textSize = 13f
-                    typeface = Typeface.DEFAULT_BOLD
-                    setPadding(0, dp(10), 0, dp(6))
-                }
-            )
-        }
-
-        val cardLp = { topGap: Int ->
-            LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { topMargin = topGap }
-        }
-
-        secHeader("1. Haushalt, Jugendschutz & Upload")
-        val profilesCard = createActionCardButton(
-            emoji = "👤",
-            title = "Profile, FSK-PIN & Gastpass",
-            subtitle = "Profile wechseln (max. 5), Kinder-FSK-PIN setzen oder 24h/7d-Gastpass verwalten",
-            badgeText = "${activeProfile.avatarEmoji} FSK ${activeProfile.maxFskAge}",
-            primary = true
-        ) {
-            dialog.dismiss()
-            openNativeProfilesAndFskDialog()
-        }
-        val uploadBadge = latestUploadProgress?.let { "${it.percent}%" } ?: "Bereit"
-        val uploaderCard = createActionCardButton(
-            emoji = "⬆️",
-            title = "Upload-Center (Filme & Mirrors)",
-            subtitle = "Lokale Videos hochladen, unverschlüsselte Quellen verschlüsseln, Tempo & WLAN regeln",
-            badgeText = uploadBadge,
-            primary = false
-        ) {
-            dialog.dismiss()
-            openNativeAdminUploaderAndVaultDialog()
-        }
-        val offlineLanCard = createActionCardButton(
-            emoji = "📦",
-            title = "Offline-Koffer & Heim-WLAN-Beam",
-            subtitle = "Heruntergeladene Teile prüfen (1-GiB-Schutz) oder per Heimnetz verschlüsselt streamen",
-            badgeText = if (lanP2pServer?.isRunning() == true) "LAN AN" else "LAN AUS",
-            primary = false
-        ) {
-            dialog.dismiss()
-            openNativeOfflineAndLanDialog()
-        }
-        val cinemaCard = createActionCardButton(
-            emoji = "🎛️",
-            title = "Wohnzimmer-Kino & Bild/Ton-Luxus",
-            subtitle = "Nachtmodus (Dialog-Boost), 24p Auto-Frame-Rate, Bluetooth-Sync & Binge-Autoplay",
-            badgeText = if (BluetoothAudioDelayProcessor.loadNightModeEnabled(this)) "Nacht AN" else "Kino",
-            primary = false
-        ) {
-            dialog.dismiss()
-            openNativeCinemaSettingsDialog()
-        }
-        container.addView(profilesCard, cardLp(0))
-        container.addView(uploaderCard, cardLp(dp(8)))
-        container.addView(offlineLanCard, cardLp(dp(8)))
-        container.addView(cinemaCard, cardLp(dp(8)))
-
-        secHeader("2. Gerät verknüpfen & Telegram")
-        val sasPairCard = createActionCardButton(
-            emoji = "🔑",
-            title = "2-Schritt-SAS-Pairing & TV-Assistent",
-            subtitle = "Dieses Gerät sicher per Zahlencode mit deinem Hauptgerät & Schlüssel koppeln",
-            primary = false
-        ) {
-            dialog.dismiss()
-            showNativeSasPairingOverlay(autoAdvanceToTdlibQr = true)
-        }
-        val tdlibQrCard = createActionCardButton(
-            emoji = "⚡",
-            title = "Telegram-Konto (TDLib QR-Login)",
-            subtitle = "Für schnelles Direkt-Streaming, Uploads und 14-Tage-Account-Keep-Alive",
-            badgeText = if (tdReady) "Verbunden" else "Login nötig",
-            primary = false
-        ) {
-            dialog.dismiss()
-            showNativeTdlibQrOverlay()
-        }
-        val setupCard = createActionCardButton(
-            emoji = "🌐",
-            title = "Server-Adresse & QR-Setup",
-            subtitle = "Cloudflare-Worker-URL ändern oder ohne Tippen vom Smartphone scannen",
-            primary = false
-        ) {
-            dialog.dismiss()
-            showServerSetupScreen(canCancel = configuredServerOrigin != null)
-        }
-        container.addView(sasPairCard, cardLp(0))
-        container.addView(tdlibQrCard, cardLp(dp(8)))
-        container.addView(setupCard, cardLp(dp(8)))
-
-        secHeader("3. Sync, Offline-GUI & Wartung")
-        val reloadCard = createActionCardButton(
-            emoji = "🔄",
-            title = "Katalog abgleichen & Seite neu laden",
-            subtitle = "Lädt die neuesten Filme, Serien und verschlüsselten Quellen vom Server",
-            primary = false
-        ) {
-            dialog.dismiss()
-            triggerBackgroundCatalogDeltaSync(showFeedbackOnError = true)
-            reloadOrLoadActiveUrl()
-        }
-        val offlineGuiCard = createActionCardButton(
-            emoji = "📴",
-            title = "Lokale Offline-GUI öffnen (0-Worker)",
-            subtitle = "Startet TelePort direkt aus dem Gerätespeicher — funktioniert auch ohne Server",
-            primary = false
-        ) {
-            dialog.dismiss()
-            loadLocalOfflineShellGui(forceBuiltinOfflineGui = true)
-        }
-        val cacheCard = createActionCardButton(
-            emoji = "🧹",
-            title = "Bild- & Browser-Cache leeren",
-            subtitle = "Gibt Zwischenspeicher auf 1-GB-TV-Sticks frei (Logins & Keys bleiben sicher)",
-            primary = false
-        ) {
-            dialog.dismiss()
-            webView.clearCache(true)
-            TeleportImageCache.clearAllCaches(this)
-            Toast.makeText(this, "Cache geleert", Toast.LENGTH_SHORT).show()
-            reloadOrLoadActiveUrl()
-        }
-        container.addView(reloadCard, cardLp(0))
-        container.addView(offlineGuiCard, cardLp(dp(8)))
-        container.addView(cacheCard, cardLp(dp(8)))
-
-        val closeBtn = createCinemaButton("Schließen", primary = false) {
-            dialog.dismiss()
-        }
-        container.addView(closeBtn, cardLp(dp(14)))
-
-        dialog.setView(scroll)
-        dialog.show()
-        configureResponsiveDialogWindow(dialog)
-        profilesCard.requestFocus()
-    }
-
-    private fun openNativeCinemaSettingsDialog() {
-        val dialog = AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert).create()
-        val scroll = ScrollView(this).apply { isFillViewport = true }
-        val container = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            background = GradientDrawable().apply {
-                setColor(Color.parseColor("#0F172A"))
-                cornerRadius = dp(16).toFloat()
-                setStroke(dp(1), Color.parseColor("#38BDF8"))
-            }
-            setPadding(dp(18), dp(16), dp(18), dp(16))
-        }
-        scroll.addView(container)
-        val btnLp = { topGap: Int ->
-            LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { topMargin = topGap }
-        }
-
-        val titleView = TextView(this).apply {
-            text = "Wohnzimmer-Kino (Stufe 1.1)"
-            setTextColor(Color.WHITE)
-            textSize = 19f
-            typeface = Typeface.DEFAULT_BOLD
-        }
-        val infoView = TextView(this).apply {
-            text = "Alle Optionen werden sofort gespeichert und beim nächsten Filmstart automatisch angewendet (100 % RAM-schonend für 1-GB Fire TV Sticks)."
-            setTextColor(Color.parseColor("#94A3B8"))
-            textSize = 12.5f
-            setPadding(0, dp(4), 0, dp(10))
-        }
-        container.addView(titleView)
-        container.addView(infoView)
-
-        var nightBtnRef: Button? = null
-        var afrBtnRef: Button? = null
-        var bingeBtnRef: Button? = null
-        fun syncLabels() {
-            val night = BluetoothAudioDelayProcessor.loadNightModeEnabled(this)
-            val afr = BluetoothAudioDelayProcessor.loadAfr24pEnabled(this)
-            val binge = BluetoothAudioDelayProcessor.loadBingePreloadEnabled(this)
-            nightBtnRef?.text = "🌙 Nachtmodus / Dialog-Boost (5.1 → TV): ${if (night) "AKTIV ✓" else "AUS"}"
-            afrBtnRef?.text = "🎞️ 24p Auto-Frame-Rate-Matching (AFR): ${if (afr) "AKTIV ✓" else "AUS"}"
-            bingeBtnRef?.text = "⏭️ Binge-Autoplay (Nächste Folge in 10 s): ${if (binge) "AKTIV ✓" else "AUS"}"
-        }
-
-        val nightBtn = createCinemaButton("🌙 Nachtmodus / Dialog-Boost", primary = true) {
-            val next = !BluetoothAudioDelayProcessor.loadNightModeEnabled(this)
-            BluetoothAudioDelayProcessor.saveNightModeEnabled(this, next)
-            syncLabels()
-        }
-        nightBtnRef = nightBtn
-
-        val afrBtn = createCinemaButton("🎞️ 24p Auto-Frame-Rate", primary = false) {
-            val next = !BluetoothAudioDelayProcessor.loadAfr24pEnabled(this)
-            BluetoothAudioDelayProcessor.saveAfr24pEnabled(this, next)
-            syncLabels()
-        }
-        afrBtnRef = afrBtn
-
-        val bingeBtn = createCinemaButton("⏭️ Binge-Autoplay", primary = false) {
-            val next = !BluetoothAudioDelayProcessor.loadBingePreloadEnabled(this)
-            BluetoothAudioDelayProcessor.saveBingePreloadEnabled(this, next)
-            syncLabels()
-        }
-        bingeBtnRef = bingeBtn
-
-        val offsetInfo = TextView(this).apply {
-            val aMs = BluetoothAudioDelayProcessor.loadAudioOffsetMs(this@MainActivity)
-            val sMs = BluetoothAudioDelayProcessor.loadSubtitleOffsetMs(this@MainActivity)
-            text = "Aktueller Sync: Bluetooth-Audio ${if (aMs >= 0) "+$aMs" else "$aMs"} ms · Untertitel ${if (sMs >= 0) "+$sMs" else "$sMs"} ms\n(Feinjustierung jederzeit live im Player über «Tonspur / Untertitel / Sync»)"
-            setTextColor(Color.parseColor("#CBD5E1"))
-            textSize = 12f
-            setPadding(0, dp(10), 0, dp(4))
-        }
-
-        val closeBtn = createCinemaButton("Schließen", primary = false) { dialog.dismiss() }
-        container.addView(nightBtn, btnLp(0))
-        container.addView(afrBtn, btnLp(dp(8)))
-        container.addView(bingeBtn, btnLp(dp(8)))
-        container.addView(offsetInfo)
-        container.addView(closeBtn, btnLp(dp(12)))
-
-        syncLabels()
-        dialog.setView(scroll)
-        dialog.show()
-        configureResponsiveDialogWindow(dialog)
-        nightBtn.requestFocus()
-    }
-
-    private fun openNativeProfilesAndFskDialog() {
-        val dialog = AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert).create()
-        val scroll = ScrollView(this).apply { isFillViewport = true }
-        val container = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            background = GradientDrawable().apply {
-                setColor(Color.parseColor("#0F172A"))
-                cornerRadius = dp(16).toFloat()
-                setStroke(dp(1), Color.parseColor("#38BDF8"))
-            }
-            setPadding(dp(18), dp(16), dp(18), dp(16))
-        }
-        scroll.addView(container)
-
-        val btnLp = { topGap: Int ->
-            LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { topMargin = topGap }
-        }
-
-        val titleView = TextView(this).apply {
-            text = "Haushalts-Profile, FSK-PIN & Gastpass"
-            setTextColor(Color.WHITE)
-            textSize = 19f
-            typeface = Typeface.DEFAULT_BOLD
-        }
-        val infoView = TextView(this).apply {
-            text = "Jedes Profil (max. 5) trennt Merksliste & Fortschritt sauber ab. Mit einer 4-stelligen FSK-PIN schützt du Kinder-Profile (PBKDF2-gesichert)."
-            setTextColor(Color.parseColor("#94A3B8"))
-            textSize = 12.5f
-            setPadding(0, dp(4), 0, dp(10))
-        }
-        container.addView(titleView)
-        container.addView(infoView)
-
-        val listContainer = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        container.addView(listContainer, btnLp(0))
-
-        fun rebuildProfileList() {
-            listContainer.removeAllViews()
-            val profiles = HouseholdProfileStore.listProfiles(this)
-            val active = HouseholdProfileStore.getActiveProfile(this)
-            val pinUnlocked = HouseholdProfileStore.isActivePinUnlocked(this)
-            for (p in profiles) {
-                val isAct = p.id == active.id
-                val badge = when {
-                    p.isGuest -> "🎟️ Gast · FSK ${p.maxFskAge}"
-                    p.hasPin && isAct && pinUnlocked -> "FSK ${p.maxFskAge} · 🔓 Entsperrt"
-                    p.hasPin -> "FSK ${p.maxFskAge} · 🔒 PIN"
-                    else -> "FSK ${p.maxFskAge}"
-                }
-                val card = createActionCardButton(
-                    emoji = p.avatarEmoji,
-                    title = if (isAct) "${p.name} (Aktiv)" else p.name,
-                    subtitle = if (p.isGuest) "Lese-Modus ohne Hauptschlüssel · Merkliste & Profil-Bearbeitung gesperrt" else "Klicken/OK zum Wechseln auf dieses Profil",
-                    badgeText = badge,
-                    primary = isAct
-                ) {
-                    val switched = HouseholdProfileStore.setActiveProfileId(this, p.id)
-                    if (switched != null) {
-                        lastPlayedProfileId = switched.id
-                        refreshStatusBarPills()
-                        notifyWebViewNativeStatusChanged()
-                        Toast.makeText(this, "Profil gewechselt: ${switched.avatarEmoji} ${switched.name}", Toast.LENGTH_SHORT).show()
-                        rebuildProfileList()
-                    }
-                }
-                listContainer.addView(card, btnLp(dp(6)))
-            }
-            if (active.hasPin && !pinUnlocked) {
-                val pinInput = EditText(this).apply {
-                    hint = "4-stellige FSK-PIN eingeben zum Entsperren"
-                    setTextColor(Color.WHITE)
-                    setHintTextColor(Color.parseColor("#64748B"))
-                    isSingleLine = true
-                    isFocusable = true
-                    isFocusableInTouchMode = true
-                    minimumHeight = dp(48)
-                    inputType = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_VARIATION_PASSWORD
-                    background = createFocusCardDrawable("#060A14", "#334155")
-                    setPadding(dp(12), dp(10), dp(12), dp(10))
-                }
-                val unlockBtn = createCinemaButton("🔓 FSK-PIN prüfen & 30 Min. entsperren", primary = true) {
-                    val pin = pinInput.text?.toString().orEmpty()
-                    val check = HouseholdProfileStore.verifyAndUnlockActivePin(this, pin)
-                    if (check.success) {
-                        pinInput.setText("")
-                        refreshStatusBarPills()
-                        notifyWebViewNativeStatusChanged()
-                        Toast.makeText(this, "FSK-Sperre für 30 Min. entsperrt ✓", Toast.LENGTH_SHORT).show()
-                        rebuildProfileList()
-                    } else if (check.cooldownRemainingMs > 0L) {
-                        val sec = (check.cooldownRemainingMs / 1000L).coerceAtLeast(1L)
-                        Toast.makeText(this, "Zu viele Fehlversuche — bitte $sec Sek. warten.", Toast.LENGTH_LONG).show()
-                    } else {
-                        Toast.makeText(this, "Falsche PIN (${check.failedAttempts}/${HouseholdProfileStore.MAX_PIN_ATTEMPTS}).", Toast.LENGTH_SHORT).show()
-                    }
-                }
-                listContainer.addView(pinInput, btnLp(dp(10)))
-                listContainer.addView(unlockBtn, btnLp(dp(6)))
-            }
-        }
-        rebuildProfileList()
-
-        // Neues / angepasstes Profil anlegen
-        container.addView(
-            TextView(this).apply {
-                text = "Neues Profil anlegen / bearbeiten"
-                setTextColor(Color.parseColor("#38BDF8"))
-                textSize = 14f
-                typeface = Typeface.DEFAULT_BOLD
-                setPadding(0, dp(14), 0, dp(6))
-            }
-        )
-        fun field(hintText: String, init: String = "", num: Boolean = false, pass: Boolean = false): EditText {
-            return EditText(this).apply {
-                hint = hintText
-                setText(init)
-                setTextColor(Color.WHITE)
-                setHintTextColor(Color.parseColor("#64748B"))
-                textSize = 14f
-                isSingleLine = true
-                isFocusable = true
-                isFocusableInTouchMode = true
-                minimumHeight = dp(48)
-                inputType = when {
-                    num && pass -> InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_VARIATION_PASSWORD
-                    num -> InputType.TYPE_CLASS_NUMBER
-                    else -> InputType.TYPE_CLASS_TEXT
-                }
-                background = createFocusCardDrawable("#060A14", "#334155")
-                setPadding(dp(12), dp(9), dp(12), dp(9))
-            }
-        }
-        val nameIn = field("Profilname (z. B. Kinder oder Wohnzimmer)")
-        val fskIn = field("Max. FSK-Alter (0, 6, 12, 16 oder 18)", "6", num = true)
-        val newPinIn = field("Optional: 4-stellige FSK-PIN", "", num = true, pass = true)
-        val saveProfileBtn = createCinemaButton("➕ Profil speichern (max. 5)", primary = false) {
-            val rawName = nameIn.text?.toString()?.trim().orEmpty()
-            if (rawName.isEmpty()) {
-                Toast.makeText(this, "Bitte einen Profilnamen eingeben.", Toast.LENGTH_SHORT).show()
-                return@createCinemaButton
-            }
-            val safeId = rawName.lowercase()
-                .replace(Regex("[^a-z0-9_-]+"), "_")
-                .trim('_')
-                .ifBlank { "profil_${System.currentTimeMillis() % 1000}" }
-                .take(32)
-            val fskVal = (fskIn.text?.toString()?.trim()?.toIntOrNull() ?: 18).coerceIn(0, 18)
-            val pinVal = newPinIn.text?.toString()?.trim().orEmpty()
-            if (pinVal.isNotEmpty() && !HouseholdProfileStore.isValidPinFormat(pinVal)) {
-                Toast.makeText(this, "Die FSK-PIN muss genau 4 Ziffern haben.", Toast.LENGTH_SHORT).show()
-                return@createCinemaButton
-            }
-            val res = HouseholdProfileStore.upsertProfile(
-                context = this,
-                id = safeId,
-                name = rawName,
-                avatarEmoji = if (fskVal <= 12) "🧒" else "👤",
-                maxFskAge = fskVal,
-                newPinOrNull = pinVal.ifEmpty { null }
-            )
-            if (res.isSuccess) {
-                nameIn.setText("")
-                newPinIn.setText("")
-                refreshStatusBarPills()
-                notifyWebViewNativeStatusChanged()
-                Toast.makeText(this, "Profil «$rawName» (FSK $fskVal) gespeichert ✓", Toast.LENGTH_SHORT).show()
-                rebuildProfileList()
-            } else {
-                Toast.makeText(this, res.exceptionOrNull()?.localizedMessage ?: "Fehler", Toast.LENGTH_LONG).show()
-            }
-        }
-        container.addView(nameIn, btnLp(dp(4)))
-        container.addView(fskIn, btnLp(dp(6)))
-        container.addView(newPinIn, btnLp(dp(6)))
-        container.addView(saveProfileBtn, btnLp(dp(8)))
-
-        val guestBtn = createCinemaButton("🎟️ Gast-Modus aktivieren (24h · FSK 16 · Lese-Schutz)", primary = false) {
-            HouseholdProfileStore.activateLocalGuestMode(
-                context = this,
-                label = "Gast (24h)",
-                expiresAtMs = System.currentTimeMillis() + 24L * 3600L * 1000L
-            )
-            refreshStatusBarPills()
-            notifyWebViewNativeStatusChanged()
-            Toast.makeText(this, "Gast-Modus aktiviert (FSK 16, kein Zugriff auf Merkliste/Keys) ✓", Toast.LENGTH_LONG).show()
-            rebuildProfileList()
-        }
-        container.addView(guestBtn, btnLp(dp(10)))
-
-        val closeBtn = createCinemaButton("Schließen", primary = false) { dialog.dismiss() }
-        container.addView(closeBtn, btnLp(dp(12)))
-
-        dialog.setView(scroll)
-        dialog.window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
-        dialog.show()
-        configureResponsiveDialogWindow(dialog)
-        (listContainer.getChildAt(0) ?: closeBtn).requestFocus()
-    }
-
-    private fun openNativeOfflineAndLanDialog() {
-        val dialog = AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert).create()
-        val scroll = ScrollView(this).apply { isFillViewport = true }
-        val container = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            background = GradientDrawable().apply {
-                setColor(Color.parseColor("#0F172A"))
-                cornerRadius = dp(16).toFloat()
-                setStroke(dp(1), Color.parseColor("#38BDF8"))
-            }
-            setPadding(dp(18), dp(16), dp(18), dp(16))
-        }
-        scroll.addView(container)
-        val btnLp = { topGap: Int ->
-            LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { topMargin = topGap }
-        }
-
-        val titleView = TextView(this).apply {
-            text = "Offline-Koffer & Heim-WLAN-Beam"
-            setTextColor(Color.WHITE)
-            textSize = 19f
-            typeface = Typeface.DEFAULT_BOLD
-        }
-        val statusText = TextView(this).apply {
-            text = "Prüfe lokalen Offline-Speicher..."
-            setTextColor(Color.parseColor("#CBD5E1"))
-            textSize = 13f
-            setPadding(0, dp(6), 0, dp(10))
-        }
-        val explainView = TextView(this).apply {
-            text = "Alle Offline-Teile liegen AES-256-CTR-verschlüsselt mit SHA-256-Prüfung und 1-GiB-Speicherbremse in deinem App-Tresor. Der Heim-WLAN-Beam nutzt ein signiertes TPLAN1-Protokoll (nur privates WLAN, niemals ungeschütztes HTTP)."
-            setTextColor(Color.parseColor("#94A3B8"))
-            textSize = 12f
-            setPadding(0, 0, 0, dp(10))
-        }
-        container.addView(titleView)
-        container.addView(statusText)
-        container.addView(explainView)
-
-        var toggleLanBtnRef: Button? = null
-        fun refreshOfflineLanUi() {
-            activityScope.launch {
-                val stats = withContext(Dispatchers.IO) {
-                    val usedMb = OfflineVaultManager.getTotalUsedBytes(noBackupFilesDir) / (1024L * 1024L)
-                    val spaceOk = OfflineVaultManager.hasSufficientFreeSpace(noBackupFilesDir)
-                    val lanIp = LanDirectP2pServer.findLocalLanIpv4()
-                    Triple(usedMb, spaceOk, lanIp)
-                }
-                if (isFinishing || isDestroyed || !dialog.isShowing) return@launch
-                val srv = lanP2pServer
-                val lanLine = if (srv != null && srv.isRunning()) {
-                    "Heim-WLAN-Beam: AKTIV auf ${srv.boundHost}:${srv.boundPort} (TPLAN1)"
-                } else {
-                    "Heim-WLAN-Beam: Aus (Gefundene Heim-IP: ${stats.third ?: "Kein privates WLAN"})"
-                }
-                statusText.text = "Offline-Koffer belegt: ${stats.first} MB · 1-GiB-Schutzbremse: ${if (stats.second) "Genug Platz ✓" else "Unter 1 GiB (Download gestoppt!)"}\n$lanLine"
-                toggleLanBtnRef?.text = if (srv != null && srv.isRunning()) {
-                    "⏹️ Heim-WLAN-Beam stoppen"
-                } else {
-                    "📡 Heim-WLAN-Beam starten (RFC1918 + Ed25519)"
-                }
-            }
-        }
-
-        val toggleLanBtn = createCinemaButton("📡 Heim-WLAN-Beam starten", primary = true) {
-            val srv = lanP2pServer
-            if (srv != null && srv.isRunning()) {
-                srv.stop()
-                lanP2pServer = null
-                Toast.makeText(this, "Heim-WLAN-Beam gestoppt.", Toast.LENGTH_SHORT).show()
-                refreshOfflineLanUi()
-            } else {
-                activityScope.launch {
-                    val startedPair = withContext(Dispatchers.IO) {
-                        val allowMap = runCatching {
-                            val identity = keystoreVault.getOrCreateDeviceIdentity()
-                            try {
-                                mapOf(identity.deviceId to identity.devicePubkeyB64u)
-                            } finally {
-                                identity.zeroizeSensitiveCopies()
-                            }
-                        }.getOrDefault(emptyMap())
-                        val newSrv = LanDirectP2pServer()
-                        val res = newSrv.start(noBackupFilesDir, allowMap)
-                        if (res == null) newSrv.stop() else lanP2pServer = newSrv
-                        res
-                    }
-                    if (isFinishing || isDestroyed) return@launch
-                    if (startedPair != null) {
-                        Toast.makeText(this@MainActivity, "LAN-Beam aktiv: ${startedPair.first}:${startedPair.second} ✓", Toast.LENGTH_LONG).show()
-                    } else {
-                        Toast.makeText(this@MainActivity, "Kein privates Heim-WLAN (RFC1918) gefunden.", Toast.LENGTH_LONG).show()
-                    }
-                    refreshOfflineLanUi()
-                }
-            }
-        }
-        toggleLanBtnRef = toggleLanBtn
-
-        container.addView(
-            TextView(this).apply {
-                text = "Empfänger-Modus (z. B. Fire TV Stick im selben Heim-WLAN)"
-                setTextColor(Color.parseColor("#38BDF8"))
-                textSize = 14f
-                typeface = Typeface.DEFAULT_BOLD
-                setPadding(0, dp(14), 0, dp(4))
-            }
-        )
-        val savedPeer = LanDirectP2pClient.getPeerConfig(this)
-        val peerIpInput = EditText(this).apply {
-            hint = "Sender Heim-IP (z. B. 192.168.178.42)"
-            setText(savedPeer?.host.orEmpty())
-            setTextColor(Color.WHITE)
-            setHintTextColor(Color.parseColor("#64748B"))
-            textSize = 14f
-            isSingleLine = true
-            isFocusable = true
-            isFocusableInTouchMode = true
-            minimumHeight = dp(48)
-            background = createFocusCardDrawable("#060A14", "#334155")
-            setPadding(dp(12), dp(9), dp(12), dp(9))
-        }
-        val peerPortInput = EditText(this).apply {
-            hint = "Sender Port (z. B. 41234)"
-            setText(savedPeer?.port?.takeIf { it > 0 }?.toString().orEmpty())
-            setTextColor(Color.WHITE)
-            setHintTextColor(Color.parseColor("#64748B"))
-            textSize = 14f
-            isSingleLine = true
-            isFocusable = true
-            isFocusableInTouchMode = true
-            minimumHeight = dp(48)
-            inputType = InputType.TYPE_CLASS_NUMBER
-            background = createFocusCardDrawable("#060A14", "#334155")
-            setPadding(dp(12), dp(9), dp(12), dp(9))
-        }
-        val connectPeerBtn = createCinemaButton("🔗 Heim-WLAN-Beam testen & aktivieren", primary = false) {
-            val h = peerIpInput.text?.toString()?.trim().orEmpty()
-            val p = peerPortInput.text?.toString()?.trim()?.toIntOrNull() ?: 0
-            if (!LanDirectP2pServer.isPrivateRfc1918Ipv4(h) || p !in 1..65535) {
-                Toast.makeText(this, "Bitte gültige private IP (192.168.x.x / 10.x.x.x) und Port eingeben.", Toast.LENGTH_LONG).show()
-                return@createCinemaButton
-            }
-            activityScope.launch {
-                val reachable = withContext(Dispatchers.IO) {
-                    LanDirectP2pClient.probePeerReachable(h, p)
-                }
-                if (isFinishing || isDestroyed) return@launch
-                LanDirectP2pClient.savePeerConfig(this@MainActivity, h, p, enabled = true)
-                Toast.makeText(
-                    this@MainActivity,
-                    if (reachable) "Verbunden & aktiv ($h:$p) ✓" else "Gespeichert ($h:$p) — Sender gerade nicht erreichbar (Fallback auf Telegram aktiv).",
-                    Toast.LENGTH_LONG
-                ).show()
-                refreshOfflineLanUi()
-            }
-        }
-        val disablePeerBtn = createCinemaButton("Empfänger-LAN-Beam ausschalten", primary = false) {
-            LanDirectP2pClient.setPeerEnabled(this, false)
-            Toast.makeText(this, "Empfänger-LAN-Beam deaktiviert.", Toast.LENGTH_SHORT).show()
-            refreshOfflineLanUi()
-        }
-
-        val closeBtn = createCinemaButton("Schließen", primary = false) { dialog.dismiss() }
-        container.addView(toggleLanBtn, btnLp(dp(4)))
-        container.addView(peerIpInput, btnLp(dp(4)))
-        container.addView(peerPortInput, btnLp(dp(6)))
-        container.addView(connectPeerBtn, btnLp(dp(8)))
-        container.addView(disablePeerBtn, btnLp(dp(6)))
-        container.addView(closeBtn, btnLp(dp(12)))
-
-        dialog.setView(scroll)
-        dialog.show()
-        configureResponsiveDialogWindow(dialog)
-        refreshOfflineLanUi()
-        toggleLanBtn.requestFocus()
-    }
-
-    /**
-     * Step 3.6 Native Admin-Uploader & Vault Submenu (D-Pad & Touch controllable):
-     * 1. Initialize/provision or unlock/lock the local 32-Byte Ed25519 Admin Key in `AdminLocalPassphraseVault`.
-     * 2. Mode A: Select local video file via SAF (`Intent.ACTION_OPEN_DOCUMENT` + `takePersistableUriPermission`) + metadata + target `channel_id` -> start `TdLibUploadWorker`.
-     * 3. Mode B: Telegram->Telegram Crypted-Mirror conversion for existing unencrypted `media_id`/`source_id` -> start `TdLibUploadWorker`.
-     * 4. Configure Wi-Fi requirement (`NetworkType.UNMETERED`) & Upload rate-limiter (`KB/s`) and inspect/resume open checkpoints.
-     */
-    private fun openNativeAdminUploaderAndVaultDialog() {
-        val dialog = AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert).create()
-        val scroll = ScrollView(this).apply {
-            isFillViewport = true
-        }
-        val container = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            background = GradientDrawable().apply {
-                setColor(Color.parseColor("#0F172A"))
-                cornerRadius = dp(16).toFloat()
-                setStroke(dp(1), Color.parseColor("#38BDF8"))
-            }
-            setPadding(dp(20), dp(18), dp(20), dp(18))
-        }
-        scroll.addView(container)
-
-        val btnLp = { topGap: Int ->
-            LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { topMargin = topGap }
-        }
-
-        fun createSectionHeader(title: String): TextView {
-            return TextView(this).apply {
-                text = title
-                setTextColor(Color.parseColor("#38BDF8"))
-                textSize = 14.5f
-                typeface = Typeface.DEFAULT_BOLD
-                setPadding(0, dp(14), 0, dp(6))
-            }
-        }
-
-        fun createInputField(hintText: String, initialValue: String = "", isPassword: Boolean = false, isNumeric: Boolean = false): EditText {
-            return EditText(this).apply {
-                hint = hintText
-                setText(initialValue)
-                setTextColor(Color.WHITE)
-                setHintTextColor(Color.parseColor("#64748B"))
-                textSize = 14f
-                isSingleLine = true
-                isFocusable = true
-                isFocusableInTouchMode = true
-                minimumHeight = dp(48)
-                inputType = when {
-                    isPassword -> InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
-                    isNumeric -> InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_SIGNED
-                    else -> InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
-                }
-                background = createFocusCardDrawable("#060A14", "#334155", cornerDp = 10)
-                setPadding(dp(14), dp(10), dp(14), dp(10))
-            }
-        }
-
-        val titleView = TextView(this).apply {
-            text = "Upload-Center (Filme & Crypted-Mirror)"
-            setTextColor(Color.WHITE)
-            textSize = 19f
-            typeface = Typeface.DEFAULT_BOLD
-        }
-        val vaultStatusView = TextView(this).apply {
-            setTextColor(Color.parseColor("#34D399"))
-            textSize = 12.5f
-            setPadding(0, dp(4), 0, dp(8))
-        }
-        val liveCard = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            background = createFocusCardDrawable("#0B1220", "#1E293B")
-            setPadding(dp(12), dp(10), dp(12), dp(10))
-        }
-        val liveProgressBar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
-            max = 100
-            progress = latestUploadProgress?.percent ?: 0
-        }
-        val liveProgressText = TextView(this).apply {
-            val cur = latestUploadProgress
-            text = if (cur == null) {
-                "Status: Bereit — wähle unten Modus A (eigene Datei) oder Modus B (Telegram-Mirror)."
-            } else {
-                val mbDone = cur.bytesProcessedGlobal / (1024L * 1024L)
-                val mbTotal = (cur.totalBytesGlobal / (1024L * 1024L)).coerceAtLeast(1L)
-                "${cur.phase} · ${cur.percent}% ($mbDone/$mbTotal MB · Teil ${cur.currentPartIndex + 1}/${cur.totalParts})"
-            }
-            setTextColor(Color.parseColor("#CBD5E1"))
-            textSize = 12f
-            setPadding(0, dp(4), 0, 0)
-        }
-        liveCard.addView(liveProgressBar)
-        liveCard.addView(liveProgressText)
-        uploadDialogProgressBar = liveProgressBar
-        uploadDialogProgressText = liveProgressText
-        var toggleWifiBtnRef: Button? = null
-        fun refreshAdminDialogStatusHeader() {
-            val prov = TdLibSinglePassUploader.AdminLocalPassphraseVault.hasEncryptedAdminKeyOnDevice(this@MainActivity)
-            val unlocked = TdLibSinglePassUploader.AdminLocalPassphraseVault.isUnlockedInRam()
-            val wifiReq = TdLibUploadWorker.isWifiOnlyRequired(this@MainActivity)
-            val kbps = TdLibUploadWorker.getUploadRateLimitKbps(this@MainActivity)
-            vaultStatusView.text =
-                "Admin-Tresor: ${if (prov) "Provisioniert" else "Noch leer"} · ${if (unlocked) "Entsperrt ✓" else "Gesperrt 🔒"} · WLAN-Pflicht: ${if (wifiReq) "AN" else "AUS"} · Tempo: ${if (kbps > 0) "$kbps KB/s" else "Unbegrenzt"}"
-            toggleWifiBtnRef?.text = if (wifiReq) {
-                "WLAN-Pflicht: AKTIV (nur im WLAN) — Umschalten"
-            } else {
-                "WLAN-Pflicht: AUS (auch Mobilfunk) — Umschalten"
-            }
-        }
-        refreshAdminDialogStatusHeader()
-        container.addView(titleView)
-        container.addView(vaultStatusView)
-        container.addView(liveCard, btnLp(dp(4)))
-
-        // 1. AdminLocalPassphraseVault (32-Byte Ed25519 Key Initialize / Unlock / Lock)
-        container.addView(createSectionHeader("Schritt 1: Admin-Tresor mit Passphrase entsperren"))
-        val adminPrivKeyInput = createInputField(
-            hintText = "Optional: 32-Byte Ed25519 Private-Key (Hex/Base64URL zum Initialisieren)",
-            isPassword = true
-        )
-        val adminPassphraseInput = createInputField(
-            hintText = "Admin-Vault Passphrase (mind. 8 Zeichen)",
-            isPassword = true
-        )
-        var unlockOrInitVaultBtnRef: Button? = null
-        val unlockOrInitVaultBtn = createCinemaButton("Vault initialisieren / entsperren", primary = true) {
-            val passStr = adminPassphraseInput.text?.toString().orEmpty()
-            val privKeyStr = adminPrivKeyInput.text?.toString()?.trim().orEmpty()
-            if (passStr.length < 8) {
-                Toast.makeText(this, "Passphrase muss mindestens 8 Zeichen lang sein.", Toast.LENGTH_SHORT).show()
-                return@createCinemaButton
-            }
-            val passChars = passStr.toCharArray()
-            unlockOrInitVaultBtnRef?.isEnabled = false
-            unlockOrInitVaultBtnRef?.text = "Leite Schlüssel ab (PBKDF2)..."
-            activityScope.launch {
-                val opResult = withContext(Dispatchers.Default) {
-                    try {
-                        if (privKeyStr.isNotEmpty()) {
-                            TdLibSinglePassUploader.AdminLocalPassphraseVault.provisionAdminKeyWithPassphrase(
-                                context = this@MainActivity,
-                                rawPrivateKeyB64uOrHex = privKeyStr,
-                                passphrase = passChars
-                            )
-                            Pair(true, "32-Byte Ed25519 Admin-Key initialisiert & im RAM entsperrt ✓")
-                        } else {
-                            TdLibSinglePassUploader.AdminLocalPassphraseVault.unlockWithPassphrase(
-                                context = this@MainActivity,
-                                passphrase = passChars
-                            )
-                            Pair(true, "Admin-Key Vault im RAM entsperrt ✓")
-                        }
-                    } catch (e: Exception) {
-                        Pair(false, "Vault-Fehler: ${e.localizedMessage ?: "Unbekannter Fehler"}")
-                    } finally {
-                        passChars.fill('\u0000')
-                    }
-                }
-                if (isFinishing || isDestroyed) return@launch
-                unlockOrInitVaultBtnRef?.isEnabled = true
-                unlockOrInitVaultBtnRef?.text = "Vault initialisieren / entsperren"
-                if (opResult.first) {
-                    if (privKeyStr.isNotEmpty()) adminPrivKeyInput.setText("")
-                    adminPassphraseInput.setText("")
-                    refreshAdminDialogStatusHeader()
-                    Toast.makeText(this@MainActivity, opResult.second, Toast.LENGTH_SHORT).show()
-                } else {
-                    Toast.makeText(this@MainActivity, opResult.second, Toast.LENGTH_LONG).show()
-                }
-            }
-        }
-        unlockOrInitVaultBtnRef = unlockOrInitVaultBtn
-        val lockVaultBtn = createCinemaButton("Vault im RAM sperren (Zeroize)", primary = false) {
-            TdLibSinglePassUploader.AdminLocalPassphraseVault.lockAndZeroize()
-            refreshAdminDialogStatusHeader()
-            Toast.makeText(this, "Admin-Key im RAM genullt & gesperrt.", Toast.LENGTH_SHORT).show()
-        }
-        container.addView(adminPrivKeyInput, btnLp(dp(4)))
-        container.addView(adminPassphraseInput, btnLp(dp(6)))
-        container.addView(unlockOrInitVaultBtn, btnLp(dp(8)))
-        container.addView(lockVaultBtn, btnLp(dp(6)))
-
-        // 2. WLAN-Pflicht (NetworkType.UNMETERED) & Upload-Bremse (KB/s)
-        container.addView(createSectionHeader("2. WLAN-Pflicht (NetworkType.UNMETERED) & Upload-Bremse (KB/s)"))
-        val currentWifiOnly = TdLibUploadWorker.isWifiOnlyRequired(this)
-        val toggleWifiBtn = createCinemaButton(
-            label = if (currentWifiOnly) "WLAN-Pflicht: AKTIV (NetworkType.UNMETERED) — Umschalten" else "WLAN-Pflicht: AUS (Mobilfunk erlaubt) — Umschalten",
-            primary = false
-        ) {
-            val next = !TdLibUploadWorker.isWifiOnlyRequired(this)
-            TdLibUploadWorker.setWifiOnlyRequired(this, next)
-            refreshAdminDialogStatusHeader()
-            Toast.makeText(
-                this,
-                if (next) "WLAN-Pflicht (NetworkType.UNMETERED) aktiviert" else "WLAN-Pflicht deaktiviert",
-                Toast.LENGTH_SHORT
-            ).show()
-        }
-        toggleWifiBtnRef = toggleWifiBtn
-        val rateLimitInput = createInputField(
-            hintText = "Upload-Bremse in KB/s (0 = unbegrenzt, z. B. 2048)",
-            initialValue = TdLibUploadWorker.getUploadRateLimitKbps(this).toString(),
-            isNumeric = true
-        )
-        val saveRateLimitBtn = createCinemaButton("Upload-Bremse (KB/s) speichern", primary = false) {
-            val kbps = rateLimitInput.text?.toString()?.trim()?.toIntOrNull()?.coerceAtLeast(0) ?: 0
-            TdLibUploadWorker.setUploadRateLimitKbps(this, kbps)
-            refreshAdminDialogStatusHeader()
-            Toast.makeText(
-                this,
-                if (kbps > 0) "Upload-Bremse auf $kbps KB/s gesetzt" else "Upload-Bremse deaktiviert (Unbegrenzt)",
-                Toast.LENGTH_SHORT
-            ).show()
-        }
-        container.addView(toggleWifiBtn, btnLp(dp(4)))
-        val presetRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-        }
-        val presetLp = {
-            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
-                rightMargin = dp(4)
-            }
-        }
-        listOf(
-            "Max" to 0,
-            "1 MB/s" to 1024,
-            "2 MB/s" to 2048,
-            "5 MB/s" to 5120
-        ).forEach { (lbl, kbpsVal) ->
-            val pBtn = createCinemaButton(lbl, primary = false) {
-                rateLimitInput.setText(kbpsVal.toString())
-                TdLibUploadWorker.setUploadRateLimitKbps(this, kbpsVal)
-                refreshAdminDialogStatusHeader()
-                Toast.makeText(
-                    this,
-                    if (kbpsVal > 0) "Tempo-Limit: $lbl ($kbpsVal KB/s)" else "Tempo-Limit: Unbegrenzt",
-                    Toast.LENGTH_SHORT
-                ).show()
-            }.apply {
-                setPadding(dp(6), dp(10), dp(6), dp(10))
-                textSize = 13f
-            }
-            presetRow.addView(pBtn, presetLp())
-        }
-        container.addView(presetRow, btnLp(dp(6)))
-        container.addView(rateLimitInput, btnLp(dp(6)))
-        container.addView(saveRateLimitBtn, btnLp(dp(6)))
-
-        // 3. Modus A (Lokale Videodatei via SAF + Metadaten + Ziel-channel_id -> TdLibUploadWorker)
-        container.addView(createSectionHeader("3. Modus A: Lokale Videodatei (SAF) → Single-Pass Upload"))
-        val safUriStatusView = TextView(this).apply {
-            text = selectedSafVideoUri?.let { "SAF-URI: $it" } ?: "Noch keine lokale Videodatei ausgewählt."
-            setTextColor(Color.parseColor("#CBD5E1"))
-            textSize = 12.5f
-            setPadding(0, dp(2), 0, dp(6))
-        }
-        val pickSafBtn = createCinemaButton("Lokale Videodatei auswählen (SAF ACTION_OPEN_DOCUMENT)", primary = false) {
-            safSelectionCallback = { uri ->
-                safUriStatusView.text = "SAF-URI: $uri"
-            }
-            launchSafVideoDocumentPicker()
-        }
-        val modeATmdbInput = createInputField("TMDb-ID (z. B. 550)", isNumeric = true)
-        val modeAMediaTypeInput = createInputField("Medientyp (movie oder tv)", initialValue = "movie")
-        val modeASeasonInput = createInputField("Staffel (0 bei Film, >=1 bei Serie)", initialValue = "0", isNumeric = true)
-        val modeAEpisodeInput = createInputField("Episode (0 bei Film, >=1 bei Serie)", initialValue = "0", isNumeric = true)
-        val modeAResolutionInput = createInputField("Auflösung (1080p, 2160p, 720p)", initialValue = "1080p")
-        val modeATitleInput = createInputField("Titel für verschlüsselten Katalog (optional)")
-        val modeAChannelInput = createInputField("Ziel-Storage-Channel-ID (-100...)", isNumeric = true)
-
-        var startModeABtnRef: Button? = null
-        val startModeABtn = createCinemaButton("Modus A Upload starten (TdLibUploadWorker)", primary = true) {
-            val safUri = selectedSafVideoUri
-            if (safUri == null) {
-                Toast.makeText(this, "Bitte zuerst eine lokale Videodatei über SAF auswählen.", Toast.LENGTH_SHORT).show()
-                return@createCinemaButton
-            }
-            val tmdbId = modeATmdbInput.text?.toString()?.trim()?.toIntOrNull() ?: 0
-            val rawMediaType = modeAMediaTypeInput.text?.toString()?.trim()?.lowercase().orEmpty().ifEmpty { "movie" }
-            val mediaType = if (rawMediaType == "tv" || rawMediaType == "series") "tv" else "movie"
-            val season = modeASeasonInput.text?.toString()?.trim()?.toIntOrNull()?.coerceAtLeast(0) ?: 0
-            val episode = modeAEpisodeInput.text?.toString()?.trim()?.toIntOrNull()?.coerceAtLeast(0) ?: 0
-            val resolution = modeAResolutionInput.text?.toString()?.trim().orEmpty().ifEmpty { "1080p" }
-            val title = modeATitleInput.text?.toString()?.trim().orEmpty()
-            val targetChannelId = modeAChannelInput.text?.toString()?.trim()?.toLongOrNull() ?: 0L
-
-            if (tmdbId <= 0 || targetChannelId >= 0L || !targetChannelId.toString().startsWith("-100")) {
-                Toast.makeText(this, "Gültige TMDb-ID (>0) und Ziel-Channel-ID (-100...) erforderlich.", Toast.LENGTH_LONG).show()
-                return@createCinemaButton
-            }
-            val catalogMetaJson = JSONObject().apply {
-                put("tmdb_id", tmdbId)
-                put("media_type", mediaType)
-                if (title.isNotEmpty()) put("title", title)
-            }.toString()
-            val jobId = "saf_${mediaType}_${tmdbId}_s${season}e${episode}_${System.currentTimeMillis()}"
-            val wifiOnly = TdLibUploadWorker.isWifiOnlyRequired(this)
-            val uploadSpec = TdLibSinglePassUploader.UploadJobSpec(
-                jobId = jobId,
-                sourceMode = TdLibSinglePassUploader.SourceMode.MODE_A_LOCAL_SAF,
-                safUri = safUri,
-                targetChannelId = targetChannelId,
-                tmdbId = tmdbId,
-                mediaType = mediaType,
-                season = season,
-                episode = episode,
-                resolution = resolution,
-                catalogMetaPlainJson = catalogMetaJson,
-                maxRateKbps = TdLibUploadWorker.getUploadRateLimitKbps(this)
-            )
-            requestPostNotificationsPermissionIfNeeded()
-            startModeABtnRef?.isEnabled = false
-            startModeABtnRef?.text = "Erstelle verschlüsselten Checkpoint..."
-            activityScope.launch {
-                val enqueueErr = withContext(Dispatchers.IO) {
-                    try {
-                        TdLibUploadWorker.enqueueUploadJob(
-                            context = this@MainActivity,
-                            spec = uploadSpec,
-                            requireUnmeteredWifiOverride = wifiOnly
-                        )
-                        null
-                    } catch (e: Exception) {
-                        e.localizedMessage ?: "Upload-Start fehlgeschlagen"
-                    }
-                }
-                if (isFinishing || isDestroyed) return@launch
-                startModeABtnRef?.isEnabled = true
-                startModeABtnRef?.text = "Modus A Upload starten (TdLibUploadWorker)"
-                if (enqueueErr == null) {
-                    Toast.makeText(this@MainActivity, "Modus A Upload-Job ($jobId) in WorkManager eingereiht ✓", Toast.LENGTH_LONG).show()
-                    dialog.dismiss()
-                } else {
-                    Toast.makeText(this@MainActivity, "Modus A Fehler: $enqueueErr", Toast.LENGTH_LONG).show()
-                }
-            }
-        }
-        startModeABtnRef = startModeABtn
-        container.addView(safUriStatusView)
-        container.addView(pickSafBtn, btnLp(dp(4)))
-        container.addView(modeATmdbInput, btnLp(dp(6)))
-        container.addView(modeAMediaTypeInput, btnLp(dp(6)))
-        container.addView(modeASeasonInput, btnLp(dp(6)))
-        container.addView(modeAEpisodeInput, btnLp(dp(6)))
-        container.addView(modeAResolutionInput, btnLp(dp(6)))
-        container.addView(modeATitleInput, btnLp(dp(6)))
-        container.addView(modeAChannelInput, btnLp(dp(6)))
-        container.addView(startModeABtn, btnLp(dp(8)))
-
-        // 4. Modus B (Telegram -> Telegram Crypted-Mirror-Konvertierung für bestehende media_id/source_id)
-        container.addView(createSectionHeader("4. Modus B: Telegram→Telegram Crypted-Mirror"))
-        val modeBMediaIdInput = createInputField("Bestehende media_id (z. B. m_550 oder tv_1399)")
-        val modeBSeasonInput = createInputField("Staffel (0 für Film)", isNumeric = true)
-        val modeBEpisodeInput = createInputField("Episode (0 für Film)", isNumeric = true)
-        val modeBSourceIdInput = createInputField("Bestehende source_id (oder leer für erste unverschlüsselte Quelle)")
-        val modeBSourceChatInput = createInputField("Alternativ: Quell-Channel-ID (-100...) falls nicht im lokalen Katalog", isNumeric = true)
-        val modeBSourceMsgInput = createInputField("Alternativ: Quell-Bot-API-Message-ID", isNumeric = true)
-        val modeBTargetChannelInput = createInputField("Ziel-Storage-Channel-ID (-100...)", isNumeric = true)
-
-        var startModeBBtnRef: Button? = null
-        val startModeBBtn = createCinemaButton("Modus B Crypted-Mirror starten (TdLibUploadWorker)", primary = true) {
-            val mediaIdRaw = modeBMediaIdInput.text?.toString()?.trim().orEmpty()
-            val seasonRaw = modeBSeasonInput.text?.toString()?.trim()?.toIntOrNull()?.coerceAtLeast(0) ?: 0
-            val episodeRaw = modeBEpisodeInput.text?.toString()?.trim()?.toIntOrNull()?.coerceAtLeast(0) ?: 0
-            val sourceIdRaw = modeBSourceIdInput.text?.toString()?.trim().orEmpty()
-            val fallbackChatId = modeBSourceChatInput.text?.toString()?.trim()?.toLongOrNull() ?: 0L
-            val fallbackBotApiMsgId = modeBSourceMsgInput.text?.toString()?.trim()?.toLongOrNull() ?: 0L
-            val targetChannelId = modeBTargetChannelInput.text?.toString()?.trim()?.toLongOrNull() ?: 0L
-
-            if (targetChannelId >= 0L || !targetChannelId.toString().startsWith("-100")) {
-                Toast.makeText(this, "Bitte eine gültige Ziel-Channel-ID (-100...) angeben.", Toast.LENGTH_LONG).show()
-                return@createCinemaButton
-            }
-
-            requestPostNotificationsPermissionIfNeeded()
-            startModeBBtnRef?.isEnabled = false
-            startModeBBtnRef?.text = "Ermittle Quellen & Dateigröße..."
-            activityScope.launch {
-                val resultJson = withContext(Dispatchers.IO) {
-                    enqueueModeBMirrorJobFromInputs(
-                        mediaId = mediaIdRaw,
-                        sourceId = sourceIdRaw,
-                        fallbackSourceChatId = fallbackChatId,
-                        fallbackSourceBotApiMessageId = fallbackBotApiMsgId,
-                        targetChannelId = targetChannelId,
-                        requestedSeason = seasonRaw,
-                        requestedEpisode = episodeRaw
-                    )
-                }
-                if (isFinishing || isDestroyed) return@launch
-                startModeBBtnRef?.isEnabled = true
-                startModeBBtnRef?.text = "Modus B Crypted-Mirror starten (TdLibUploadWorker)"
-                if (resultJson.optBoolean("ok", false)) {
-                    Toast.makeText(
-                        this@MainActivity,
-                        "Modus B Crypted-Mirror (${resultJson.optString("job_id")}) gestartet ✓",
-                        Toast.LENGTH_LONG
-                    ).show()
-                    dialog.dismiss()
-                } else {
-                    Toast.makeText(
-                        this@MainActivity,
-                        "Modus B Fehler: ${resultJson.optString("error")}",
-                        Toast.LENGTH_LONG
-                    ).show()
-                }
-            }
-        }
-        startModeBBtnRef = startModeBBtn
-        container.addView(modeBMediaIdInput, btnLp(dp(4)))
-        container.addView(modeBSeasonInput, btnLp(dp(6)))
-        container.addView(modeBEpisodeInput, btnLp(dp(6)))
-        container.addView(modeBSourceIdInput, btnLp(dp(6)))
-        container.addView(modeBSourceChatInput, btnLp(dp(6)))
-        container.addView(modeBSourceMsgInput, btnLp(dp(6)))
-        container.addView(modeBTargetChannelInput, btnLp(dp(6)))
-        container.addView(startModeBBtn, btnLp(dp(8)))
-
-        // 5. Offene Resume-Checkpoints einsehen & fortsetzen (asynchron & in-place aktualisiert)
-        container.addView(createSectionHeader("5. Offene Upload-Resume-Checkpoints"))
-        val checkpointsContainer = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-        }
-        container.addView(checkpointsContainer, btnLp(dp(2)))
-
-        val uploader = TdLibSinglePassUploader(this)
-        fun reloadCheckpointsInPlace() {
-            checkpointsContainer.removeAllViews()
-            val loadingView = TextView(this@MainActivity).apply {
-                text = "Lade offene Checkpoints..."
-                setTextColor(Color.parseColor("#94A3B8"))
-                textSize = 13f
-                setPadding(0, dp(2), 0, dp(8))
-            }
-            checkpointsContainer.addView(loadingView)
-            activityScope.launch {
-                var checkpointsClockNotSynced = false
-                val checkpoints = withContext(Dispatchers.IO) {
-                    if (!keystoreVault.isClockSyncedForKeystore()) {
-                        checkpointsClockNotSynced = true
-                        emptyList()
-                    } else {
-                        try {
-                            uploader.listActiveCheckpoints()
-                        } catch (_clockErr: ClockNotSyncedException) {
-                            checkpointsClockNotSynced = true
-                            emptyList()
-                        } catch (_e: Exception) {
-                            emptyList()
-                        }
-                    }
-                }
-                if (isFinishing || isDestroyed || !dialog.isShowing) return@launch
-                checkpointsContainer.removeAllViews()
-                if (checkpointsClockNotSynced) {
-                    scheduleClockSyncBootstrapRetry()
-                    val clockSyncCpView = TextView(this@MainActivity).apply {
-                        text = "Geräteuhr wird noch synchronisiert (Pre-NTP) – offene Checkpoints sind sicher gespeichert und verfügbar, sobald NTP/Server-Zeit steht."
-                        setTextColor(Color.parseColor("#FBBF24"))
-                        textSize = 13f
-                        setPadding(0, dp(2), 0, dp(8))
-                    }
-                    checkpointsContainer.addView(clockSyncCpView)
-                } else if (checkpoints.isEmpty()) {
-                    val emptyCpView = TextView(this@MainActivity).apply {
-                        text = "Keine offenen Resume-Checkpoints vorhanden."
-                        setTextColor(Color.parseColor("#94A3B8"))
-                        textSize = 13f
-                        setPadding(0, dp(2), 0, dp(8))
-                    }
-                    checkpointsContainer.addView(emptyCpView)
-                } else {
-                    for (cp in checkpoints) {
-                        val totalParts = ((cp.totalSize + TdLibSinglePassUploader.CHUNK_SIZE_BYTES - 1L) / TdLibSinglePassUploader.CHUNK_SIZE_BYTES)
-                            .toInt()
-                            .coerceAtLeast(1)
-                        val cpInfo = TextView(this@MainActivity).apply {
-                            text = "• Job: ${cp.jobId} (${cp.sourceMode.wireName})\n  Media: ${cp.mediaId} · Chunks: ${cp.confirmedChunks.size}/$totalParts · Ziel: ${cp.targetChannelId}"
-                            setTextColor(Color.parseColor("#E2E8F0"))
-                            textSize = 12.5f
-                            setPadding(0, dp(6), 0, dp(4))
-                        }
-                        var resumeBtnRef: Button? = null
-                        val resumeBtn = createCinemaButton("Checkpoint fortsetzen (${cp.jobId.take(18)})", primary = true) {
-                            resumeBtnRef?.isEnabled = false
-                            activityScope.launch {
-                                val resumeResult = withContext(Dispatchers.IO) {
-                                    resumeUploadCheckpointById(cp.jobId)
-                                }
-                                if (isFinishing || isDestroyed) return@launch
-                                resumeBtnRef?.isEnabled = true
-                                when (resumeResult) {
-                                    CheckpointResumeResult.RESUMED -> {
-                                        Toast.makeText(this@MainActivity, "Checkpoint ${cp.jobId} wird fortgesetzt ✓", Toast.LENGTH_SHORT).show()
-                                        dialog.dismiss()
-                                    }
-                                    CheckpointResumeResult.CLOCK_NOT_SYNCED -> {
-                                        Toast.makeText(
-                                            this@MainActivity,
-                                            "Geräteuhr noch nicht synchronisiert (Pre-NTP) – Checkpoint bleibt gesichert, bitte in wenigen Sekunden erneut fortsetzen.",
-                                            Toast.LENGTH_LONG
-                                        ).show()
-                                    }
-                                    CheckpointResumeResult.NOT_FOUND_OR_INVALID -> {
-                                        Toast.makeText(this@MainActivity, "Checkpoint ${cp.jobId} konnte nicht geladen werden.", Toast.LENGTH_LONG).show()
-                                        reloadCheckpointsInPlace()
-                                    }
-                                }
-                            }
-                        }
-                        resumeBtnRef = resumeBtn
-                        val deleteBtn = createCinemaButton("Checkpoint verwerfen", primary = false) {
-                            activityScope.launch {
-                                withContext(Dispatchers.IO) {
-                                    uploader.deleteCheckpoint(cp.jobId)
-                                }
-                                if (isFinishing || isDestroyed) return@launch
-                                Toast.makeText(this@MainActivity, "Checkpoint ${cp.jobId} gelöscht.", Toast.LENGTH_SHORT).show()
-                                reloadCheckpointsInPlace()
-                            }
-                        }
-                        checkpointsContainer.addView(cpInfo)
-                        checkpointsContainer.addView(resumeBtn, btnLp(dp(4)))
-                        checkpointsContainer.addView(deleteBtn, btnLp(dp(4)))
-                    }
-                }
-            }
-        }
-
-        val closeSubmenuBtn = createCinemaButton("Schließen", primary = false) {
-            dialog.dismiss()
-        }
-        container.addView(closeSubmenuBtn, btnLp(dp(14)))
-
-        dialog.setView(scroll)
-        dialog.setOnDismissListener {
-            uploadDialogProgressBar = null
-            uploadDialogProgressText = null
-        }
-        dialog.window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
-        dialog.show()
-        configureResponsiveDialogWindow(dialog)
-        reloadCheckpointsInPlace()
-        unlockOrInitVaultBtn.requestFocus()
-    }
-
-    private fun launchSafVideoDocumentPicker() {
-        try {
-            val intent = TdLibSinglePassUploader.createSafOpenDocumentIntent()
-            @Suppress("DEPRECATION")
-            startActivityForResult(intent, REQUEST_CODE_SAF_VIDEO_PICK)
-        } catch (e: Exception) {
-            Toast.makeText(this, "SAF-Dateiauswahl konnte nicht geöffnet werden: ${e.localizedMessage}", Toast.LENGTH_LONG).show()
-        }
     }
 
     @Deprecated("Deprecated in Java")
@@ -4430,458 +1486,13 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun parseLegacyTelegramSourceChunk(
-        ch: JSONObject,
-        fallbackChatId: Long,
-        fallbackBotApiMsgId: Long,
-        runningOffset: Long
-    ): TdLibSinglePassUploader.UnencryptedTelegramSourceChunk? {
-        val rawUri = ch.optString("uri", "").trim()
-        if (rawUri.startsWith("tg://-100") && ch.has("size") && ch.has("offset")) {
-            return try {
-                TdLibSinglePassUploader.UnencryptedTelegramSourceChunk.fromJson(ch)
-            } catch (_e: Exception) {
-                null
-            }
-        }
-        val parsedPair = if (rawUri.startsWith("tg://-100")) {
-            try {
-                TdLibSinglePassUploader.UnencryptedTelegramSourceChunk.parseCanonicalTgChannelUri(rawUri)
-            } catch (_e: Exception) {
-                null
-            }
-        } else {
-            null
-        }
-        val channelId = ch.optString("channel_id", "").trim().toLongOrNull()
-            ?: ch.optLong("channel_id", 0L).takeIf { it < 0L }
-            ?: ch.optLong("source_chat_id", 0L).takeIf { it < 0L }
-            ?: parsedPair?.first
-            ?: fallbackChatId
-        val botApiMsgId = ch.optLong("bot_api_msg_id", 0L).takeIf { it > 0L }
-            ?: ch.optLong("bot_api_message_id", 0L).takeIf { it > 0L }
-            ?: ch.optLong("source_bot_api_message_id", 0L).takeIf { it > 0L }
-            ?: ch.optLong("message_id", 0L).takeIf { it > 0L }
-            ?: parsedPair?.second
-            ?: fallbackBotApiMsgId
-        val size = ch.optLong("size", ch.optLong("expected_size", 0L)).coerceAtLeast(0L)
-        val offset = if (ch.has("offset")) ch.optLong("offset", runningOffset).coerceAtLeast(0L) else runningOffset
-        if (channelId >= 0L || !channelId.toString().startsWith("-100") || botApiMsgId <= 0L) {
-            return null
-        }
-        return TdLibSinglePassUploader.UnencryptedTelegramSourceChunk(
-            uri = "tg://$channelId/$botApiMsgId",
-            channelId = channelId,
-            botApiMsgId = botApiMsgId,
-            size = size,
-            offset = offset
-        )
-    }
-
-    private suspend fun fetchAndDecryptRemoteSourcesForModeB(
-        mediaId: String,
-        season: Int,
-        episode: Int
-    ): JSONArray {
-        val outEpisodeRows = JSONArray()
-        try {
-            val activeUrl = ServerConfigStore.getActiveUrl(this)?.trim().orEmpty()
-            val origin = ServerConfigStore.extractOrigin(activeUrl) ?: return outEpisodeRows
-            if (ServerConfigStore.isOfflineOrigin(origin)) return outEpisodeRows
-
-            val url = "$origin/api/media/${Uri.encode(mediaId)}/sources?season=${season.coerceAtLeast(0)}&episode=${episode.coerceAtLeast(0)}"
-            val resp = authClient.executeAuthenticatedRequestWithAutoRetry(
-                method = "GET",
-                url = url,
-                payload = null
-            )
-            if (!resp.isSuccessful || resp.json == null) return outEpisodeRows
-
-            val root = resp.json
-            fun decryptRowToEpisodeEntry(rowObj: JSONObject) {
-                val rowMediaId = rowObj.optString("media_id", mediaId).trim().ifEmpty { mediaId }
-                val rowSeason = rowObj.optInt("season", season).coerceAtLeast(0)
-                val rowEpisode = rowObj.optInt("episode", episode).coerceAtLeast(0)
-                val encB64u = rowObj.optString("encrypted_sources_b64u", "").trim()
-                if (encB64u.isEmpty()) {
-                    val plainSources = rowObj.optJSONArray("sources")
-                    if (plainSources != null && plainSources.length() > 0) {
-                        outEpisodeRows.put(JSONObject().apply {
-                            put("season", rowSeason)
-                            put("episode", rowEpisode)
-                            put("sources", plainSources)
-                        })
-                    }
-                    return
-                }
-                val rowRevId = rowObj.optLong("revision_id", 0L).coerceAtLeast(0L)
-                val kv = rowObj.optInt("key_version", keystoreVault.getCurrentKeyVersion().coerceAtLeast(1)).coerceAtLeast(1)
-                val appKey = keystoreVault.getLiveAppKey(kv) ?: return
-                try {
-                    val aadV2Primary = TeleportCrypto.buildMediaSourcesAadV2(rowMediaId, rowSeason, rowEpisode, kv, rowRevId)
-                    val aadV1Primary = TeleportCrypto.buildMediaSourcesAad(rowMediaId, rowSeason, rowEpisode, kv)
-                    val plain = try {
-                        TeleportCrypto.decryptGcmEnvelopeAuto(
-                            envelopeB64u = encB64u,
-                            masterKey = appKey,
-                            aadV2 = aadV2Primary,
-                            aadV1 = aadV1Primary,
-                            bucketSize = TeleportCryptoV2.BUCKET_SIZE_CATALOG,
-                            maxBytes = TeleportCrypto.INFLATE_MAX_CATALOG_BYTES
-                        )
-                    } catch (_e: Exception) {
-                        if (rowMediaId != mediaId) {
-                            val aadV2Alt = TeleportCrypto.buildMediaSourcesAadV2(mediaId, rowSeason, rowEpisode, kv, rowRevId)
-                            val aadV1Alt = TeleportCrypto.buildMediaSourcesAad(mediaId, rowSeason, rowEpisode, kv)
-                            TeleportCrypto.decryptGcmEnvelopeAuto(
-                                envelopeB64u = encB64u,
-                                masterKey = appKey,
-                                aadV2 = aadV2Alt,
-                                aadV1 = aadV1Alt,
-                                bucketSize = TeleportCryptoV2.BUCKET_SIZE_CATALOG,
-                                maxBytes = TeleportCrypto.INFLATE_MAX_CATALOG_BYTES
-                            )
-                        } else {
-                            return
-                        }
-                    }
-                    val parsed = JSONObject(plain)
-                    val innerSources = parsed.optJSONArray("sources")
-                    if (innerSources != null && innerSources.length() > 0) {
-                        outEpisodeRows.put(JSONObject().apply {
-                            put("season", rowSeason)
-                            put("episode", rowEpisode)
-                            put("sources", innerSources)
-                        })
-                    }
-                } catch (_e: Exception) {
-                } finally {
-                    Arrays.fill(appKey, 0.toByte())
-                }
-            }
-
-            if (root.optString("encrypted_sources_b64u", "").trim().isNotEmpty()) {
-                decryptRowToEpisodeEntry(root)
-            } else {
-                val items = root.optJSONArray("items") ?: root.optJSONArray("sources")
-                if (items != null) {
-                    for (i in 0 until items.length()) {
-                        items.optJSONObject(i)?.let { decryptRowToEpisodeEntry(it) }
-                    }
-                }
-            }
-        } catch (_e: Exception) {
-        }
-        return outEpisodeRows
-    }
-
-    private suspend fun enqueueModeBMirrorJobFromInputs(
-        mediaId: String,
-        sourceId: String,
-        fallbackSourceChatId: Long,
-        fallbackSourceBotApiMessageId: Long,
-        targetChannelId: Long,
-        explicitMirrorChunksJson: String? = null,
-        fallbackExpectedSize: Long = 0L,
-        wifiOnlyOverride: Boolean? = null,
-        requestedSeason: Int = 0,
-        requestedEpisode: Int = 0
-    ): JSONObject {
-        return try {
-            if (targetChannelId >= 0L || !targetChannelId.toString().startsWith("-100")) {
-                return JSONObject().put("ok", false).put("error", "Ungültige Ziel-Channel-ID (-100... erforderlich).")
-            }
-
-            var resolvedTmdbId = 0
-            var resolvedMediaType = if (mediaId.startsWith("tv_") || mediaId.startsWith("s_") || requestedSeason > 0 || requestedEpisode > 0) "tv" else "movie"
-            var resolvedSeason = requestedSeason.coerceAtLeast(0)
-            var resolvedEpisode = requestedEpisode.coerceAtLeast(0)
-            var resolvedOrigMimeType = "video/mp4"
-            var resolvedResolution = "1080p"
-            var resolvedHdr = "sdr"
-            var resolvedCodec = "h264"
-            var resolvedLanguages: List<String> = listOf("de")
-            var resolvedZone = "eu-central"
-            var resolvedAccountSlot = 1
-            var resolvedDcId = 2
-            var resolvedTargetReplicas = 3
-            var resolvedCatalogMetaJson = "{}"
-            var resolvedExistingSourcesJson = "[]"
-            var resolvedLegacySourceId: String? = sourceId.ifBlank { null }
-            var resolvedTotalSize = fallbackExpectedSize.coerceAtLeast(0L)
-            val legacyChunks = ArrayList<TdLibSinglePassUploader.UnencryptedTelegramSourceChunk>()
-
-            if (!explicitMirrorChunksJson.isNullOrBlank()) {
-                val explicitArr = JSONArray(explicitMirrorChunksJson)
-                var runningOffset = 0L
-                for (i in 0 until explicitArr.length()) {
-                    val ch = explicitArr.optJSONObject(i) ?: continue
-                    val parsedChunk = parseLegacyTelegramSourceChunk(
-                        ch = ch,
-                        fallbackChatId = fallbackSourceChatId,
-                        fallbackBotApiMsgId = fallbackSourceBotApiMessageId,
-                        runningOffset = runningOffset
-                    )
-                    if (parsedChunk != null) {
-                        legacyChunks.add(parsedChunk)
-                        runningOffset = parsedChunk.offset + parsedChunk.size
-                    }
-                }
-            }
-
-            fun absorbFromEpisodeRows(episodeRowsArr: JSONArray, enforceSeasonEpisodeMatch: Boolean) {
-                for (i in 0 until episodeRowsArr.length()) {
-                    val row = episodeRowsArr.optJSONObject(i) ?: continue
-                    val rowSeason = row.optInt("season", 0)
-                    val rowEpisode = row.optInt("episode", 0)
-                    if (enforceSeasonEpisodeMatch && (requestedSeason > 0 || requestedEpisode > 0)) {
-                        if (rowSeason != requestedSeason || rowEpisode != requestedEpisode) continue
-                    }
-                    val innerSources = row.optJSONArray("sources") ?: continue
-                    for (j in 0 until innerSources.length()) {
-                        val src = innerSources.optJSONObject(j) ?: continue
-                        val candidateSourceId = src.optString("source_id", "").trim()
-                        if (sourceId.isNotBlank() && candidateSourceId != sourceId) continue
-                        val streamEnc = src.optString("stream_enc", "").trim()
-                        val isUnencrypted = src.isNull("stream_enc") ||
-                            streamEnc.isEmpty() ||
-                            streamEnc.equals("null", ignoreCase = true) ||
-                            streamEnc.equals("none", ignoreCase = true)
-                        if (sourceId.isBlank() && !isUnencrypted) continue
-
-                        val candidateChunks = ArrayList<TdLibSinglePassUploader.UnencryptedTelegramSourceChunk>()
-                        if (legacyChunks.isEmpty()) {
-                            val chunksArr = src.optJSONArray("chunks") ?: JSONArray()
-                            var runningOffset = 0L
-                            for (k in 0 until chunksArr.length()) {
-                                val ch = chunksArr.optJSONObject(k) ?: continue
-                                val parsedChunk = parseLegacyTelegramSourceChunk(
-                                    ch = ch,
-                                    fallbackChatId = fallbackSourceChatId,
-                                    fallbackBotApiMsgId = fallbackSourceBotApiMessageId,
-                                    runningOffset = runningOffset
-                                )
-                                if (parsedChunk != null) {
-                                    candidateChunks.add(parsedChunk)
-                                    runningOffset = parsedChunk.offset + parsedChunk.size
-                                }
-                            }
-                        }
-
-                        if (legacyChunks.isNotEmpty() || candidateChunks.isNotEmpty()) {
-                            if (legacyChunks.isEmpty()) {
-                                legacyChunks.addAll(candidateChunks)
-                            }
-                            resolvedSeason = rowSeason
-                            resolvedEpisode = rowEpisode
-                            resolvedExistingSourcesJson = innerSources.toString()
-                            resolvedLegacySourceId = candidateSourceId.ifBlank { resolvedLegacySourceId }
-                            resolvedOrigMimeType = src.optString("orig_mime_type", resolvedOrigMimeType).ifBlank { resolvedOrigMimeType }
-                            resolvedResolution = src.optString("resolution", resolvedResolution).ifBlank { resolvedResolution }
-                            resolvedHdr = src.optString("hdr", resolvedHdr).ifBlank { resolvedHdr }
-                            resolvedCodec = src.optString("codec", resolvedCodec).ifBlank { resolvedCodec }
-                            resolvedZone = src.optString("zone", resolvedZone).ifBlank { resolvedZone }
-                            resolvedAccountSlot = src.optInt("account_slot", resolvedAccountSlot).coerceAtLeast(1)
-                            resolvedDcId = src.optInt("dc_id", resolvedDcId).coerceAtLeast(1)
-                            resolvedTargetReplicas = src.optInt("target_replicas", resolvedTargetReplicas).coerceIn(1, 5)
-                            val srcTotalSize = src.optLong("total_size", 0L)
-                            if (srcTotalSize > 0L) {
-                                resolvedTotalSize = srcTotalSize
-                            }
-                            val langsArr = src.optJSONArray("languages")
-                            if (langsArr != null && langsArr.length() > 0) {
-                                val parsedLangs = ArrayList<String>(langsArr.length())
-                                for (lIdx in 0 until langsArr.length()) {
-                                    val l = langsArr.optString(lIdx, "").trim()
-                                    if (l.isNotEmpty()) parsedLangs.add(l)
-                                }
-                                if (parsedLangs.isNotEmpty()) {
-                                    resolvedLanguages = parsedLangs
-                                }
-                            }
-                            break
-                        }
-                    }
-                    if (legacyChunks.isNotEmpty() && resolvedExistingSourcesJson != "[]") break
-                }
-            }
-
-            if (mediaId.isNotBlank()) {
-                val numericPart = mediaId.substringAfter("_", "").toIntOrNull()
-                if (numericPart != null && numericPart > 0) {
-                    resolvedTmdbId = numericPart
-                }
-                val detailJsonStr = catalogDb.getMediaDetailWithSourcesJson(mediaId)
-                val detailObj = JSONObject(detailJsonStr)
-                val detailTmdb = detailObj.optInt("tmdb_id", 0)
-                if (detailTmdb > 0) {
-                    resolvedTmdbId = detailTmdb
-                }
-                val rawType = detailObj.optString("media_type", resolvedMediaType).trim().lowercase()
-                resolvedMediaType = if (rawType == "tv" || rawType == "series" || requestedSeason > 0 || requestedEpisode > 0) "tv" else "movie"
-                detailObj.optJSONObject("meta")?.let { metaObj ->
-                    resolvedCatalogMetaJson = metaObj.toString()
-                } ?: run {
-                    val title = detailObj.optString("title", "").trim()
-                    if (resolvedTmdbId > 0) {
-                        resolvedCatalogMetaJson = JSONObject().apply {
-                            put("schema_version", 1)
-                            put("media_id", mediaId)
-                            put("tmdb_id", resolvedTmdbId)
-                            put("media_type", resolvedMediaType)
-                            if (title.isNotEmpty()) put("title", title)
-                        }.toString()
-                    }
-                }
-
-                val localEpisodeRowsArr = detailObj.optJSONArray("episodes_sources")
-                    ?: detailObj.optJSONArray("sources")
-                    ?: JSONArray()
-                if (localEpisodeRowsArr.length() > 0) {
-                    absorbFromEpisodeRows(localEpisodeRowsArr, enforceSeasonEpisodeMatch = true)
-                    if (legacyChunks.isEmpty() && requestedSeason == 0 && requestedEpisode == 0) {
-                        absorbFromEpisodeRows(localEpisodeRowsArr, enforceSeasonEpisodeMatch = false)
-                    }
-                }
-
-                // If no matching episodes_sources are cached locally in catalogDb, fetch GET /api/media/$mediaId/sources?season=$s&episode=$e from Worker and decrypt!
-                if (legacyChunks.isEmpty()) {
-                    val remoteRows = fetchAndDecryptRemoteSourcesForModeB(
-                        mediaId = mediaId,
-                        season = resolvedSeason,
-                        episode = resolvedEpisode
-                    )
-                    if (remoteRows.length() > 0) {
-                        absorbFromEpisodeRows(remoteRows, enforceSeasonEpisodeMatch = false)
-                    }
-                }
-            }
-
-            if (legacyChunks.isEmpty() &&
-                fallbackSourceChatId < 0L &&
-                fallbackSourceChatId.toString().startsWith("-100") &&
-                fallbackSourceBotApiMessageId > 0L
-            ) {
-                if (resolvedTotalSize <= 0L) {
-                    val resolvedFile = TelePortApplication.tdLibManager(this).resolveChunkDirectFromSourceChannel(
-                        sourceChatId = fallbackSourceChatId,
-                        botApiMsgId = fallbackSourceBotApiMessageId
-                    ).file
-                    val realSize = if (resolvedFile.size > 0L) resolvedFile.size else resolvedFile.expectedSize
-                    if (realSize > 0L) {
-                        resolvedTotalSize = realSize
-                    }
-                }
-                legacyChunks.add(
-                    TdLibSinglePassUploader.UnencryptedTelegramSourceChunk(
-                        uri = "tg://$fallbackSourceChatId/$fallbackSourceBotApiMessageId",
-                        channelId = fallbackSourceChatId,
-                        botApiMsgId = fallbackSourceBotApiMessageId,
-                        size = resolvedTotalSize,
-                        offset = 0L
-                    )
-                )
-            }
-
-            // Ensure every legacy chunk has a real positive size (resolve via TDLib if size <= 0L)
-            if (legacyChunks.any { it.size <= 0L }) {
-                var runningOffset = 0L
-                for (idx in legacyChunks.indices) {
-                    val chunk = legacyChunks[idx]
-                    val resolvedChunkSize = if (chunk.size > 0L) {
-                        chunk.size
-                    } else {
-                        val f = TelePortApplication.tdLibManager(this).resolveChunkDirectFromSourceChannel(
-                            sourceChatId = chunk.channelId,
-                            botApiMsgId = chunk.botApiMsgId
-                        ).file
-                        if (f.size > 0L) f.size else f.expectedSize
-                    }
-                    legacyChunks[idx] = chunk.copy(size = resolvedChunkSize, offset = runningOffset)
-                    runningOffset += resolvedChunkSize.coerceAtLeast(0L)
-                }
-            }
-
-            if (legacyChunks.isEmpty()) {
-                return JSONObject().put("ok", false).put("error", "Keine unverschlüsselten Quell-Chunks für Modus B gefunden.")
-            }
-            if (resolvedTmdbId <= 0) {
-                resolvedTmdbId = mediaId.filter { it.isDigit() }.toIntOrNull() ?: 1
-            }
-            if (resolvedTotalSize <= 0L) {
-                resolvedTotalSize = legacyChunks.sumOf { it.size }
-            }
-            if (resolvedTotalSize <= 0L) {
-                return JSONObject().put("ok", false).put("error", "Dateigröße der Quell-Chunks konnte über TDLib nicht ermittelt werden.")
-            }
-
-            val jobId = "mirror_${resolvedMediaType}_${resolvedTmdbId}_s${resolvedSeason}e${resolvedEpisode}_${System.currentTimeMillis()}"
-            val wifiOnly = wifiOnlyOverride ?: TdLibUploadWorker.isWifiOnlyRequired(this)
-            val uploadSpec = TdLibSinglePassUploader.UploadJobSpec(
-                jobId = jobId,
-                sourceMode = TdLibSinglePassUploader.SourceMode.MODE_B_TELEGRAM_MIRROR,
-                safUri = null,
-                targetChannelId = targetChannelId,
-                mediaId = mediaId,
-                tmdbId = resolvedTmdbId,
-                mediaType = resolvedMediaType,
-                season = resolvedSeason,
-                episode = resolvedEpisode,
-                origMimeType = resolvedOrigMimeType,
-                resolution = resolvedResolution,
-                hdr = resolvedHdr,
-                codec = resolvedCodec,
-                languages = resolvedLanguages,
-                zone = resolvedZone,
-                accountSlot = resolvedAccountSlot,
-                dcId = resolvedDcId,
-                targetReplicas = resolvedTargetReplicas,
-                catalogMetaPlainJson = resolvedCatalogMetaJson,
-                existingSourcesArrayPlainJson = resolvedExistingSourcesJson,
-                legacySourceIdForMirror = resolvedLegacySourceId,
-                legacySourceChunks = legacyChunks,
-                legacyTotalSize = resolvedTotalSize,
-                maxRateKbps = TdLibUploadWorker.getUploadRateLimitKbps(this)
-            )
-            TdLibUploadWorker.enqueueUploadJob(
-                context = this,
-                spec = uploadSpec,
-                requireUnmeteredWifiOverride = wifiOnly
-            )
-            JSONObject()
-                .put("ok", true)
-                .put("job_id", jobId)
-                .put("chunks_count", legacyChunks.size)
-        } catch (e: Exception) {
-            JSONObject().put("ok", false).put("error", e.localizedMessage ?: "Modus B Start fehlgeschlagen")
-        }
-    }
-
-    private fun requestPostNotificationsPermissionIfNeeded() {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return
-        if (checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED) return
-        val prefs = getSharedPreferences(PREFS_TDLIB_STATE, Context.MODE_PRIVATE)
-        if (prefs.getBoolean(PREF_NOTIF_PERM_REQUESTED, false)) return
-        prefs.edit().putBoolean(PREF_NOTIF_PERM_REQUESTED, true).apply()
-        mainHandler.post {
-            if (isFinishing || isDestroyed) return@post
-            try {
-                requestPermissions(
-                    arrayOf(Manifest.permission.POST_NOTIFICATIONS),
-                    REQUEST_CODE_POST_NOTIFICATIONS
-                )
-            } catch (_e: Exception) {
-            }
-        }
-    }
-
-    private enum class CheckpointResumeResult {
+    internal enum class CheckpointResumeResult {
         RESUMED,
         NOT_FOUND_OR_INVALID,
         CLOCK_NOT_SYNCED
     }
 
-    private fun resumeUploadCheckpointById(jobId: String): CheckpointResumeResult {
+    internal fun resumeUploadCheckpointById(jobId: String): CheckpointResumeResult {
         if (!keystoreVault.isClockSyncedForKeystore()) {
             scheduleClockSyncBootstrapRetry()
             return CheckpointResumeResult.CLOCK_NOT_SYNCED
@@ -4907,7 +1518,7 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun openSafeExternalIntent(url: String, isTelegram: Boolean = false, isOtpAuth: Boolean = false) {
+    internal fun openSafeExternalIntent(url: String, isTelegram: Boolean = false, isOtpAuth: Boolean = false) {
         val trimmed = url.trim()
         val parsedUri = try {
             Uri.parse(trimmed)
@@ -4940,7 +1551,7 @@ class MainActivity : Activity() {
      * NEVER trusting or persisting stream keys from WebView JS, and hands off keys to the isolated
      * `:player` process via `PlaybackSessionBridgeService` (non-exported Bound Service + anonymous pipe).
      */
-    private fun launchNativePlayerWithPayload(jsonPayload: String) {
+    internal fun launchNativePlayerWithPayload(jsonPayload: String) {
         val trimmed = jsonPayload.trim()
         if (!trimmed.startsWith("{")) return
         try {
@@ -5057,7 +1668,7 @@ class MainActivity : Activity() {
      * Resolves and decrypts `media_sources` strictly inside native Kotlin (SQLCipher local DB first,
      * falling back to authenticated Worker fetch + ciphertext-only caching). Never accepts keys from JS.
      */
-    private suspend fun resolveNativePlaybackSourcesPayload(
+    internal suspend fun resolveNativePlaybackSourcesPayload(
         mediaId: String,
         profileId: String,
         season: Int,
@@ -5159,7 +1770,7 @@ class MainActivity : Activity() {
         }.toString()
     }
 
-    private fun configureResponsiveDialogWindow(dialog: AlertDialog) {
+    internal fun configureResponsiveDialogWindow(dialog: AlertDialog) {
         val win = dialog.window ?: return
         win.setBackgroundDrawableResource(android.R.color.transparent)
         val screenW = resources.displayMetrics.widthPixels
@@ -5171,7 +1782,7 @@ class MainActivity : Activity() {
         win.setLayout(targetW.coerceAtLeast(dp(280)), ViewGroup.LayoutParams.WRAP_CONTENT)
     }
 
-    private fun createCinemaButton(label: String, primary: Boolean, onClick: () -> Unit): Button {
+    internal fun createCinemaButton(label: String, primary: Boolean, onClick: () -> Unit): Button {
         val normalBg = GradientDrawable().apply {
             setColor(if (primary) Color.parseColor("#0284C7") else Color.parseColor("#1E293B"))
             cornerRadius = dp(10).toFloat()
@@ -5202,13 +1813,13 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun spaceView(widthPx: Int, heightPx: Int = 1): View {
+    internal fun spaceView(widthPx: Int, heightPx: Int = 1): View {
         return View(this).apply {
             layoutParams = LinearLayout.LayoutParams(widthPx, heightPx)
         }
     }
 
-    private fun dp(value: Int): Int {
+    internal fun dp(value: Int): Int {
         return (value * resources.displayMetrics.density).toInt()
     }
 
@@ -5295,7 +1906,7 @@ class MainActivity : Activity() {
         return super.dispatchKeyEvent(event)
     }
 
-    private fun dispatchJsMediaKey(keyName: String) {
+    internal fun dispatchJsMediaKey(keyName: String) {
         val safeKey = keyName.replace(Regex("[^A-Za-z0-9]"), "")
         if (safeKey.isEmpty()) return
         evaluateJsOnTrustedOrigin(
@@ -5303,7 +1914,7 @@ class MainActivity : Activity() {
         )
     }
 
-    private fun handleNativeBackPress() {
+    internal fun handleNativeBackPress() {
         val triggerNow = System.currentTimeMillis()
         if (triggerNow - lastNativeBackTriggerAt < 120L) return
         lastNativeBackTriggerAt = triggerNow

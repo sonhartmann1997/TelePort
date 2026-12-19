@@ -53,6 +53,18 @@ function readWorkerModuleGroup(prefix: string, baseDir: string = process.cwd()):
     .join('\n\n');
 }
 
+function readMainActivityKtGroup(baseDir: string = process.cwd()): string {
+  const ktDir = path.resolve(baseDir, 'android-app/app/src/main/java/com/teleport/app');
+  const files = fs
+    .readdirSync(ktDir)
+    .filter((f) => f.endsWith('.kt') && f.startsWith('MainActivity'))
+    .sort();
+  if (files.length === 0) {
+    throw new Error(`No MainActivity*.kt files found in ${ktDir}`);
+  }
+  return files.map((f) => fs.readFileSync(path.join(ktDir, f), 'utf8')).join('\n\n');
+}
+
 async function testCrossChunkAes256CtrTs(): Promise<void> {
   const key = hexToBytes('603deb1015ca71be2b73aef0857d77811f352c073b6108d72d9810a30914dff4');
   const iv = hexToBytes('6bc1bee22e409f96e93d7e1172cb172a');
@@ -3373,7 +3385,7 @@ async function testPhase5AndroidFireTvTdlibAndMedia3Hardening(): Promise<void> {
   // 1. MainActivity: no unsafe origin fallback on null extractOrigin, strict subframe allowlist,
   //    central evaluateJsOnTrustedOrigin guard, strict openSafeExternalIntent scheme allowlist,
   //    and zeroing of liveAppKeys in hasActivePairedKeyring
-  const mainAct = readKt('MainActivity.kt');
+  const mainAct = readMainActivityKtGroup();
   assert.ok(
     !mainAct.includes('currentWebViewOrigin = ServerConfigStore.extractOrigin(url)\n                    ?: configuredServerOrigin'),
     'MainActivity must not fall back to configuredServerOrigin when extractOrigin(url) is null'
@@ -3388,7 +3400,7 @@ async function testPhase5AndroidFireTvTdlibAndMedia3Hardening(): Promise<void> {
     'MainActivity shouldOverrideUrlLoading must strictly block all third-party subframes'
   );
   assert.ok(
-    mainAct.includes('private fun evaluateJsOnTrustedOrigin('),
+    /(?:private|internal) fun evaluateJsOnTrustedOrigin\(/.test(mainAct),
     'MainActivity must route WebView JS callbacks through evaluateJsOnTrustedOrigin()'
   );
   const directEvalMatches = mainAct.match(/webView\.evaluateJavascript\(/g) || [];
@@ -4181,7 +4193,7 @@ async function testRound23DeepHardening(): Promise<void> {
   assert.ok(vaultKt.includes('MAX_VAULT_FILE_BYTES'), 'TeleportKeystoreVault must bound vault file size before readBytes()');
   assert.ok(vaultKt.includes('overwrittenKeys.forEach { Arrays.fill(it, 0.toByte()) }'), 'saveLiveAppKeys must zeroize overwritten keys');
 
-  assert.ok(readKt('MainActivity.kt').includes('snap.zeroizeSensitiveCopies()'), 'MainActivity must zeroize VaultSnapshot copies');
+  assert.ok(readMainActivityKtGroup().includes('snap.zeroizeSensitiveCopies()'), 'MainActivity must zeroize VaultSnapshot copies');
   assert.ok(readKt('TdLibManager.kt').includes('snap.zeroizeSensitiveCopies()'), 'TdLibManager must zeroize VaultSnapshot copies');
   assert.ok(readKt('TeleportAuthClient.kt').includes('cached.zeroizeSensitiveCopies()'), 'TeleportAuthClient must zeroize VaultSnapshot copies');
 
@@ -4502,7 +4514,7 @@ async function testRound25DeepHardening(): Promise<void> {
     const ktDir = path.join(rootDir, 'android-app/app/src/main/java/com/teleport/app');
     const readKt = (f: string) => fs.readFileSync(path.join(ktDir, f), 'utf8');
 
-    const mainKt = readKt('MainActivity.kt');
+    const mainKt = readMainActivityKtGroup(rootDir);
     assert.ok(
       mainKt.includes('!parsedSafUri.scheme.equals("content", ignoreCase = true)'),
       'MainActivity.startModeASafUpload must strictly enforce content:// SAF URIs'
@@ -5687,7 +5699,7 @@ function testItem8AndroidPreNtpCascadeAndBridgeHardening(): void {
   const ktDir = path.join(rootDir, 'android-app/app/src/main/java/com/teleport/app');
   const authKt = fs.readFileSync(path.join(ktDir, 'TeleportAuthClient.kt'), 'utf8');
   const tdKt = fs.readFileSync(path.join(ktDir, 'TdLibManager.kt'), 'utf8');
-  const mainKt = fs.readFileSync(path.join(ktDir, 'MainActivity.kt'), 'utf8');
+  const mainKt = readMainActivityKtGroup(rootDir);
 
   // 1. TeleportAuthClient.fetchDynamicTdLibConfig must rethrow ClockNotSyncedException BEFORE catch (e: IOException)
   {
@@ -5735,7 +5747,7 @@ function testItem8AndroidPreNtpCascadeAndBridgeHardening(): void {
   // 3. MainActivity TelePortNativeBridge: synchronized scheduler + non-blocking Pre-NTP fast-path + structured CLOCK_NOT_SYNCED JSON
   {
     assert.ok(
-      mainKt.includes('@Synchronized\n    private fun scheduleClockSyncBootstrapRetry('),
+      /@Synchronized\n    (?:private|internal) fun scheduleClockSyncBootstrapRetry\(/.test(mainKt),
       'scheduleClockSyncBootstrapRetry must be @Synchronized for concurrent JavaBridge/Main calls'
     );
     const bridgeStart = mainKt.indexOf('inner class TelePortNativeBridge');
@@ -6304,7 +6316,7 @@ async function testItem10PreTryKeyWindowHardening(): Promise<void> {
 function testItem11ServerSwitchTofuAndCheckpointPreNtpHardening(): void {
   const rootDir = path.resolve(process.cwd());
   const ktDir = path.join(rootDir, 'android-app', 'app', 'src', 'main', 'java', 'com', 'teleport', 'app');
-  const mainKt = fs.readFileSync(path.join(ktDir, 'MainActivity.kt'), 'utf8');
+  const mainKt = readMainActivityKtGroup(rootDir);
   const uploaderKt = fs.readFileSync(path.join(ktDir, 'TdLibSinglePassUploader.kt'), 'utf8');
   const serverCfgKt = fs.readFileSync(path.join(ktDir, 'ServerConfigStore.kt'), 'utf8');
 
@@ -6328,14 +6340,14 @@ function testItem11ServerSwitchTofuAndCheckpointPreNtpHardening(): void {
 
   // 2. Tri-state CheckpointResumeResult across resumeUploadCheckpointById, native dialog, and JS bridge
   assert.ok(
-    mainKt.includes('private enum class CheckpointResumeResult') &&
+    /(?:private|internal) enum class CheckpointResumeResult/.test(mainKt) &&
       mainKt.includes('RESUMED,') &&
       mainKt.includes('NOT_FOUND_OR_INVALID,') &&
       mainKt.includes('CLOCK_NOT_SYNCED'),
     'MainActivity must define tri-state CheckpointResumeResult enum'
   );
-  const resumeFnStart = mainKt.indexOf('private fun resumeUploadCheckpointById(jobId: String): CheckpointResumeResult');
-  const resumeFnEnd = mainKt.indexOf('private fun openSafeExternalIntent(', resumeFnStart);
+  const resumeFnStart = mainKt.indexOf('fun resumeUploadCheckpointById(jobId: String): CheckpointResumeResult');
+  const resumeFnEnd = mainKt.indexOf('fun openSafeExternalIntent(', resumeFnStart);
   assert.ok(resumeFnStart > 0 && resumeFnEnd > resumeFnStart, 'resumeUploadCheckpointById must return CheckpointResumeResult');
   const resumeFnBody = mainKt.slice(resumeFnStart, resumeFnEnd);
   assert.ok(
@@ -7120,10 +7132,7 @@ async function testItem17ZeroLeakLocalCatalogSearchAndFts5Hardening(): Promise<v
     path.join(repoRoot, 'android-app/app/src/main/java/com/teleport/app/TeleportLocalCatalogDb.kt'),
     'utf8',
   );
-  const mainActivityKt = fs.readFileSync(
-    path.join(repoRoot, 'android-app/app/src/main/java/com/teleport/app/MainActivity.kt'),
-    'utf8',
-  );
+  const mainActivityKt = readMainActivityKtGroup(repoRoot);
 
   // 1. 32.757-Titel-Suche im Memory-Index (Titel, Originaltitel, Jahr, Genre, Typ, Umlaute, 40-Karten-Pagination)
   const syncInst = new TelePortCatalogSyncEngine(TelePortKeyring);
