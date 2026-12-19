@@ -1,0 +1,2263 @@
+  // @DEPARTMENT: 09-0-teleport-v1-core | 9.0 TelePort V1 Core Engine (Zero-Knowledge Auth, Ed25519 Admin Gate, Delta-Sync & Bot-Fallback)
+// @ANCHOR: TMA_BACKEND_API
+
+const TP_V1_CORS_ALLOW_HEADERS =
+  "Content-Type, Authorization, X-Telegram-Init-Data, X-Teleport-Session, X-Device-Id, X-TP-Device-Id, X-Admin-Timestamp, X-Admin-Nonce, X-Admin-Sig, X-Admin-Signature, X-TP-Timestamp, X-TP-Signature, X-Client-Timestamp, X-Health-Secret, X-Teleport-Health-Secret, If-None-Match, X-Idempotency-Key, X-TP-Idempotency-Key";
+const TP_V1_CORS_EXPOSE_HEADERS = "Date, Retry-After, ETag";
+const TP_V1_BASE32_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+const TP_V1_PAIRING_TTL_MS = 120 * 1000;
+const TP_V1_CHALLENGE_TTL_MS = 60 * 1000;
+const TP_V1_SESSION_TTL_MS = 12 * 60 * 60 * 1000;
+const TP_V1_MAX_ACTIVE_DEVICES = 4;
+const TP_V1_MAX_REVOCATIONS_30D = 2;
+const TP_V1_PAIRING_MAX_ATTEMPTS = 10;
+const TP_V1_THIRTY_DAYS_MS = 30 * 24 * 60 * 60 * 1000;
+const TP_V1_MAX_JSON_BODY_BYTES = 64 * 1024;
+const TP_V1_MAX_USER_STATE_ENVELOPE_B64U = 32 * 1024;
+const TP_V1_MAX_IDEM_KEY_LEN = 128;
+const TP_V1_MAX_ID_LEN = 64;
+
+const tpV1IpRateMap = new Map();
+
+function tpV1Utf8Bytes(str) {
+  return new TextEncoder().encode(String(str ?? ""));
+}
+
+function tpV1BytesToB64u(bytes) {
+  const u8 = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+  let binary = "";
+  for (let i = 0; i < u8.byteLength; i++) {
+    binary += String.fromCharCode(u8[i]);
+  }
+  return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
+}
+
+function tpV1B64uToBytes(b64u) {
+  const cleaned = String(b64u ?? "")
+    .trim()
+    .replace(/-/g, "+")
+    .replace(/_/g, "/");
+  if (!cleaned) return new Uint8Array(0);
+  const padLen = (4 - (cleaned.length % 4)) % 4;
+  const padded = cleaned + "=".repeat(padLen);
+  const bin = atob(padded);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) {
+    out[i] = bin.charCodeAt(i);
+  }
+  return out;
+}
+
+function tpV1BytesToHex(bytes) {
+  const u8 = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+  let hex = "";
+  for (let i = 0; i < u8.byteLength; i++) {
+    hex += u8[i].toString(16).padStart(2, "0");
+  }
+  return hex;
+}
+
+function tpV1NormalizeStorageChannelId(rawId) {
+  const s = String(rawId ?? "").trim();
+  if (!s) return "";
+  if (/^-100\d+$/.test(s)) return s;
+  if (/^\d{5,}$/.test(s)) return `-100${s}`;
+  if (/^-\d{5,}$/.test(s) && !s.startsWith("-100")) {
+    return `-100${s.slice(1)}`;
+  }
+  return s;
+}
+
+function tpV1GetConfiguredStorageChannelAllowlist(env) {
+  const allowSet = new Set();
+  const rawSources = [env?.STORAGE_CHANNEL_IDS, env?.STORAGE_CHANNEL_ID];
+  for (const raw of rawSources) {
+    const str = String(raw ?? "").trim();
+    if (!str) continue;
+    const parts = str.split(/[\s,;]+/);
+    for (const part of parts) {
+      const normalized = tpV1NormalizeStorageChannelId(part);
+      if (normalized.startsWith("-100")) {
+        allowSet.add(normalized);
+      }
+    }
+  }
+  return allowSet;
+}
+
+function tpV1NormalizeBotUsername(raw) {
+  return String(raw ?? "")
+    .trim()
+    .replace(/^@+/, "")
+    .replace(/[^A-Za-z0-9_]/g, "")
+    .toLowerCase();
+}
+
+function tpV1NormalizeAdminPubKeyB64u(rawKey) {
+  const cleaned = String(rawKey ?? "").trim();
+  if (!cleaned) return "";
+  if (/^[0-9a-fA-F]{64}$/.test(cleaned)) {
+    const bytes = new Uint8Array(32);
+    for (let i = 0; i < 32; i++) {
+      bytes[i] = parseInt(cleaned.slice(i * 2, i * 2 + 2), 16);
+    }
+    return tpV1BytesToB64u(bytes);
+  }
+  try {
+    const bytes = tpV1B64uToBytes(cleaned);
+    if (bytes.byteLength === 32) {
+      return tpV1BytesToB64u(bytes);
+    }
+  } catch {}
+  return "";
+}
+
+function tpV1TimingSafeEqualStr(a, b) {
+  const sa = String(a ?? "");
+  const sb = String(b ?? "");
+  const ba = tpV1Utf8Bytes(sa);
+  const bb = tpV1Utf8Bytes(sb);
+  if (ba.byteLength === 0 || bb.byteLength === 0) return false;
+  if (
+    ba.byteLength === bb.byteLength &&
+    typeof crypto?.subtle?.timingSafeEqual === "function"
+  ) {
+    return crypto.subtle.timingSafeEqual(ba, bb);
+  }
+  const len = Math.max(ba.byteLength, bb.byteLength);
+  let diff = ba.byteLength ^ bb.byteLength;
+  for (let i = 0; i < len; i++) {
+    diff |= (ba[i] || 0) ^ (bb[i] || 0);
+  }
+  return diff === 0;
+}
+
+async function tpV1Sha256Hex(input) {
+  const data =
+    typeof input === "string"
+      ? tpV1Utf8Bytes(input)
+      : input instanceof Uint8Array
+        ? input
+        : new Uint8Array(input || 0);
+  const digest = await crypto.subtle.digest("SHA-256", data);
+  return tpV1BytesToHex(new Uint8Array(digest));
+}
+
+async function tpV1HmacSha256Bytes(keyInput, messageInput) {
+  const rawKey =
+    typeof keyInput === "string"
+      ? tpV1Utf8Bytes(keyInput)
+      : keyInput instanceof Uint8Array
+        ? keyInput
+        : new Uint8Array(keyInput);
+  const msgBytes =
+    typeof messageInput === "string"
+      ? tpV1Utf8Bytes(messageInput)
+      : messageInput instanceof Uint8Array
+        ? messageInput
+        : new Uint8Array(messageInput);
+  const cryptoKey = await crypto.subtle.importKey(
+    "raw",
+    rawKey,
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["sign"]
+  );
+  const sig = await crypto.subtle.sign("HMAC", cryptoKey, msgBytes);
+  return new Uint8Array(sig);
+}
+
+async function tpV1VerifyEd25519B64u(pubKeyB64u, messageStr, sigB64u) {
+  try {
+    const pubBytes = tpV1B64uToBytes(pubKeyB64u);
+    const sigBytes = tpV1B64uToBytes(sigB64u);
+    if (pubBytes.byteLength !== 32 || sigBytes.byteLength !== 64) return false;
+    const msgBytes = tpV1Utf8Bytes(messageStr);
+    try {
+      const key = await crypto.subtle.importKey(
+        "raw",
+        pubBytes,
+        { name: "Ed25519" },
+        false,
+        ["verify"]
+      );
+      return await crypto.subtle.verify({ name: "Ed25519" }, key, sigBytes, msgBytes);
+    } catch {
+      const legacyKey = await crypto.subtle.importKey(
+        "raw",
+        pubBytes,
+        { name: "NODE-ED25519", namedCurve: "NODE-ED25519" },
+        false,
+        ["verify"]
+      );
+      return await crypto.subtle.verify({ name: "NODE-ED25519" }, legacyKey, sigBytes, msgBytes);
+    }
+  } catch {
+    return false;
+  }
+}
+
+function tpV1IsValidX25519PubKeyB64u(rawKey) {
+  const s = String(rawKey || "").trim();
+  if (!s || !/^[A-Za-z0-9_-]{42,44}$/.test(s)) return false;
+  try {
+    const bytes = tpV1B64uToBytes(s);
+    if (bytes.byteLength !== 32) return false;
+    let nonZero = 0;
+    for (let i = 0; i < 32; i++) {
+      nonZero |= bytes[i];
+    }
+    return nonZero !== 0;
+  } catch {
+    return false;
+  }
+}
+
+function tpV1IsValidGcmEnvelopeB64u(rawStr) {
+  const s = String(rawStr || "").trim();
+  // Minimum V1 envelope per docs/CONTRACT.md §4.2:
+  // 1B version (0x01) + 16B salt + 12B IV + 256B min padded block + 16B GCM tag = 301 bytes (402 base64url chars)
+  if (s.length < 402 || !/^[A-Za-z0-9_-]+$/.test(s)) return false;
+  try {
+    const bytes = tpV1B64uToBytes(s);
+    if (bytes.length < 301 || bytes[0] !== 0x01) return false;
+    const cipherBodyLen = bytes.length - (1 + 16 + 12 + 16);
+    return cipherBodyLen >= 256 && cipherBodyLen % 256 === 0;
+  } catch {
+    return false;
+  }
+}
+
+function tpV1ResolveCorsOrigin(request, url, env) {
+  const reqOrigin = String(request.headers.get("Origin") || "").trim();
+  if (!reqOrigin) return url.origin || "";
+  if (reqOrigin === url.origin) return reqOrigin;
+  const webappUrl = String(env?.WEBAPP_URL || "").trim();
+  if (webappUrl) {
+    try {
+      if (new URL(webappUrl).origin === reqOrigin) return reqOrigin;
+    } catch {}
+  }
+  const allowedList = String(env?.ALLOWED_ORIGINS || "")
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
+  if (allowedList.includes(reqOrigin)) {
+    return reqOrigin;
+  }
+  try {
+    const parsed = new URL(reqOrigin);
+    const isHttps = parsed.protocol === "https:";
+    const isDevOrLocalHost = Boolean(
+      (env && (env.ENVIRONMENT === "development" || env.DEV_MODE === "true" || env.ENABLE_SIMULATOR === "true")) ||
+      url.hostname === "localhost" ||
+      url.hostname === "127.0.0.1"
+    );
+    if (isHttps && (parsed.hostname.endsWith(".telegram.org") || parsed.hostname.endsWith(".teleport.edge"))) {
+      return reqOrigin;
+    }
+    if (isDevOrLocalHost && (parsed.hostname === "localhost" || parsed.hostname === "127.0.0.1")) {
+      return reqOrigin;
+    }
+  } catch {}
+  return "";
+}
+
+function tpV1BuildHeaders(request, url, env, extra = {}) {
+  const allowOrigin = tpV1ResolveCorsOrigin(request, url, env);
+  const headers = {
+    "Content-Type": "application/json; charset=utf-8",
+    "Cache-Control": "no-store",
+    "Date": new Date().toUTCString(),
+    "Referrer-Policy": "no-referrer",
+    "X-Content-Type-Options": "nosniff",
+    "Access-Control-Allow-Methods": "GET, POST, PUT, DELETE, OPTIONS",
+    "Access-Control-Allow-Headers": TP_V1_CORS_ALLOW_HEADERS,
+    "Access-Control-Expose-Headers": TP_V1_CORS_EXPOSE_HEADERS,
+    "Vary": "Origin",
+    ...extra,
+  };
+  if (allowOrigin) {
+    headers["Access-Control-Allow-Origin"] = allowOrigin;
+  }
+  return headers;
+}
+
+function tpV1JsonResponse(request, url, env, payload, status = 200, extraHeaders = {}) {
+  return new Response(JSON.stringify(payload), {
+    status,
+    headers: tpV1BuildHeaders(request, url, env, extraHeaders),
+  });
+}
+
+function tpV1GetUserIdPepper(env) {
+  const pepper = String(env?.USER_ID_PEPPER || env?.USER_HASH_PEPPER || "").trim();
+  if (!pepper) {
+    const err = new Error("SERVER_MISCONFIGURED_PEPPER");
+    err.code = "SERVER_MISCONFIGURED_PEPPER";
+    err.status = 500;
+    throw err;
+  }
+  return pepper;
+}
+
+function tpV1GetSessionSecret(env) {
+  const dedicated = String(
+    env?.TELEPORT_SESSION_SECRET ||
+      env?.SESSION_HMAC_SECRET ||
+      ""
+  ).trim();
+  if (dedicated) {
+    return dedicated;
+  }
+  // Domain-Separation beim Fallback auf USER_ID_PEPPER: niemals denselben rohen Key für User-Hashing und Session-HMAC teilen.
+  return `tp_v1_session_hmac_v1:${tpV1GetUserIdPepper(env)}`;
+}
+
+function tpV1GetWebhookSecret(env) {
+  return String(
+    env?.WEBHOOK_SECRET_TOKEN ||
+      env?.WEBHOOK_SECRET ||
+      env?.TELEGRAM_WEBHOOK_SECRET ||
+      ""
+  ).trim();
+}
+
+async function tpV1ComputeUserHash(env, telegramUserId) {
+  const pepper = tpV1GetUserIdPepper(env);
+  const mac = await tpV1HmacSha256Bytes(pepper, String(telegramUserId).trim());
+  return tpV1BytesToB64u(mac);
+}
+
+async function tpV1SignToken(env, prefix, payloadObj) {
+  const bodyB64u = tpV1BytesToB64u(tpV1Utf8Bytes(JSON.stringify(payloadObj)));
+  const signingInput = `${prefix}.${bodyB64u}`;
+  const sigBytes = await tpV1HmacSha256Bytes(tpV1GetSessionSecret(env), signingInput);
+  return `${signingInput}.${tpV1BytesToB64u(sigBytes)}`;
+}
+
+async function tpV1VerifyToken(env, expectedPrefix, tokenStr) {
+  const raw = String(tokenStr || "").trim();
+  const parts = raw.split(".");
+  if (parts.length !== 3 || parts[0] !== expectedPrefix) return null;
+  const signingInput = `${parts[0]}.${parts[1]}`;
+  const expectedSig = tpV1BytesToB64u(
+    await tpV1HmacSha256Bytes(tpV1GetSessionSecret(env), signingInput)
+  );
+  if (!tpV1TimingSafeEqualStr(parts[2], expectedSig)) return null;
+  try {
+    const jsonStr = new TextDecoder().decode(tpV1B64uToBytes(parts[1]));
+    const payload = JSON.parse(jsonStr);
+    if (!payload || typeof payload !== "object") return null;
+    if (Number(payload.exp || 0) < Date.now()) return null;
+    return payload;
+  } catch {
+    return null;
+  }
+}
+
+async function tpV1VerifyTelegramInitData(initDataRaw, botToken, maxAgeSec = 86400) {
+  const raw = String(initDataRaw || "").trim();
+  const token = String(botToken || "").trim();
+  if (!raw || !token) return null;
+  try {
+    const params = new URLSearchParams(raw);
+    const seenKeys = new Set();
+    const pairs = [];
+    for (const [k, v] of params.entries()) {
+      if (seenKeys.has(k)) return null;
+      seenKeys.add(k);
+      if (k === "hash") continue;
+      pairs.push(`${k}=${v}`);
+    }
+    const hash = String(params.get("hash") || "")
+      .trim()
+      .toLowerCase();
+    const authDateSec = Number(params.get("auth_date") || 0);
+    if (!/^[0-9a-f]{64}$/.test(hash) || !Number.isFinite(authDateSec) || authDateSec <= 0) {
+      return null;
+    }
+    const nowSec = Math.floor(Date.now() / 1000);
+    const effectiveMaxAgeSec = Number.isFinite(maxAgeSec) && maxAgeSec > 0 ? maxAgeSec : 86400;
+    if (nowSec - authDateSec > effectiveMaxAgeSec || authDateSec > nowSec + 300) return null;
+    pairs.sort();
+    const dataCheckString = pairs.join("\n");
+    const secretKey = await tpV1HmacSha256Bytes("WebAppData", token);
+    const computedHex = tpV1BytesToHex(
+      await tpV1HmacSha256Bytes(secretKey, dataCheckString)
+    );
+    if (!tpV1TimingSafeEqualStr(computedHex, hash)) return null;
+    const userJson = params.get("user");
+    if (!userJson) return null;
+    const user = JSON.parse(userJson);
+    const tgIdStr = String(user?.id ?? "").trim();
+    if (!user || !/^\d{1,20}$/.test(tgIdStr)) return null;
+    return {
+      telegramId: tgIdStr,
+      username: String(user.username || ""),
+      firstName: String(user.first_name || ""),
+      startParam: String(params.get("start_param") || "").trim(),
+      authDateSec,
+    };
+  } catch {
+    return null;
+  }
+}
+
+function tpV1CheckScopedRateLimit(scopeKey, maxHits = 60, windowMs = 60000) {
+  const key = String(scopeKey || "default");
+  const now = Date.now();
+  if (tpV1IpRateMap.size >= 512) {
+    for (const [k, v] of tpV1IpRateMap.entries()) {
+      if (!v || now >= v.resetAt) tpV1IpRateMap.delete(k);
+    }
+    while (tpV1IpRateMap.size >= 2048) {
+      const oldestKey = tpV1IpRateMap.keys().next().value;
+      if (oldestKey === undefined) break;
+      tpV1IpRateMap.delete(oldestKey);
+    }
+  }
+  const entry = tpV1IpRateMap.get(key);
+  if (!entry || now >= entry.resetAt) {
+    tpV1IpRateMap.set(key, { count: 1, resetAt: now + windowMs });
+    return { ok: true, retryAfterSec: 0 };
+  }
+  if (entry.count >= maxHits) {
+    const retryAfterSec = Math.max(1, Math.ceil((entry.resetAt - now) / 1000));
+    return { ok: false, retryAfterSec };
+  }
+  entry.count += 1;
+  return { ok: true, retryAfterSec: 0 };
+}
+
+function tpV1NormalizeClientIpForRateLimit(request) {
+  const rawHeader =
+    request.headers.get("CF-Connecting-IP") ||
+    request.headers.get("X-Forwarded-For") ||
+    "";
+  let ip = String(rawHeader).split(",")[0].trim();
+  if (ip.startsWith("[") && ip.endsWith("]")) {
+    ip = ip.slice(1, -1).trim();
+  }
+  const zoneIdx = ip.indexOf("%");
+  if (zoneIdx >= 0) {
+    ip = ip.slice(0, zoneIdx).trim();
+  }
+  if (!ip) return "0.0.0.0";
+  if (!ip.includes(":")) {
+    return ip.slice(0, 64);
+  }
+  // IPv4-mapped IPv6 (e.g. ::ffff:198.51.100.1) -> bucket by IPv4 address
+  const v4Mapped = ip.match(/^::ffff:(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})$/i);
+  if (v4Mapped) {
+    return v4Mapped[1];
+  }
+  // Normalize IPv6 to /48 prefix so /64 host-bit rotation cannot bypass IP rate limits
+  const halves = ip.split("::");
+  if (halves.length > 2) return ip.slice(0, 64);
+  const expandPart = (part) => {
+    if (!part) return [];
+    const segs = part.split(":");
+    const out = [];
+    for (let i = 0; i < segs.length; i++) {
+      const s = segs[i];
+      if (i === segs.length - 1 && s.includes(".")) {
+        const octs = s.split(".").map((n) => Number(n));
+        if (octs.length === 4 && octs.every((n) => Number.isInteger(n) && n >= 0 && n <= 255)) {
+          out.push(((octs[0] << 8) | octs[1]).toString(16).padStart(4, "0"));
+          out.push(((octs[2] << 8) | octs[3]).toString(16).padStart(4, "0"));
+          continue;
+        }
+        return null;
+      }
+      if (!/^[0-9a-f]{1,4}$/i.test(s)) return null;
+      out.push(s.toLowerCase().padStart(4, "0"));
+    }
+    return out;
+  };
+  const left = expandPart(halves[0]);
+  const right = halves.length === 2 ? expandPart(halves[1]) : [];
+  if (!left || !right) return ip.slice(0, 64);
+  const missing = halves.length === 2 ? 8 - (left.length + right.length) : 0;
+  if (missing < 0 || left.length + missing + right.length !== 8) {
+    return ip.slice(0, 64);
+  }
+  const full = [...left, ...new Array(missing).fill("0000"), ...right];
+  return `${full[0]}:${full[1]}:${full[2]}::/48`;
+}
+
+function tpV1CheckIpRateLimit(request, bucketKey, maxHits = 12, windowMs = 60000) {
+  const ip = tpV1NormalizeClientIpForRateLimit(request);
+  return tpV1CheckScopedRateLimit(`${bucketKey}:${ip}`, maxHits, windowMs);
+}
+
+function tpV1IsValidSafeId(raw, maxLen = TP_V1_MAX_ID_LEN) {
+  const s = String(raw ?? "").trim();
+  if (!s || s.length > maxLen) return false;
+  return /^[A-Za-z0-9_-]+$/.test(s);
+}
+
+function tpV1ParseNonNegInt(raw, fallback = 0) {
+  if (raw === undefined || raw === null) return fallback;
+  if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    if (!trimmed) return fallback;
+    if (!/^\d{1,12}$/.test(trimmed)) return null;
+    const n = Number(trimmed);
+    return Number.isSafeInteger(n) && n >= 0 ? n : null;
+  }
+  if (typeof raw === "number") {
+    return Number.isSafeInteger(raw) && raw >= 0 ? raw : null;
+  }
+  return null;
+}
+
+function tpV1IsValidTelegramUserId(raw) {
+  return /^\d{4,20}$/.test(String(raw ?? "").trim());
+}
+
+async function tpV1ReadJsonBodyLimited(request, maxBytes = TP_V1_MAX_JSON_BODY_BYTES) {
+  const contentLenRaw = request.headers.get("Content-Length");
+  if (contentLenRaw !== null && String(contentLenRaw).trim() !== "") {
+    const contentLen = Number(contentLenRaw);
+    if (Number.isFinite(contentLen) && contentLen > maxBytes) {
+      return { ok: false, status: 413, error: "PAYLOAD_TOO_LARGE", maxBytes, body: {} };
+    }
+  }
+  try {
+    const buf = await request.arrayBuffer();
+    if (buf.byteLength > maxBytes) {
+      return { ok: false, status: 413, error: "PAYLOAD_TOO_LARGE", maxBytes, body: {} };
+    }
+    if (buf.byteLength === 0) {
+      return { ok: true, status: 200, error: "", maxBytes, body: {} };
+    }
+    const text = new TextDecoder().decode(buf);
+    if (!text.trim()) {
+      return { ok: true, status: 200, error: "", maxBytes, body: {} };
+    }
+    const parsed = JSON.parse(text);
+    return {
+      ok: true,
+      status: 200,
+      error: "",
+      maxBytes,
+      body: parsed && typeof parsed === "object" ? parsed : {},
+    };
+  } catch {
+    return { ok: false, status: 400, error: "INVALID_JSON", maxBytes, body: {} };
+  }
+}
+
+function tpV1GeneratePairingCode(length = 8) {
+  const rand = new Uint8Array(length);
+  crypto.getRandomValues(rand);
+  let code = "";
+  for (let i = 0; i < length; i++) {
+    code += TP_V1_BASE32_ALPHABET[rand[i] & 31];
+  }
+  return code;
+}
+
+function tpV1GenerateRandomB64u(byteLen = 16) {
+  const rand = new Uint8Array(byteLen);
+  crypto.getRandomValues(rand);
+  return tpV1BytesToB64u(rand);
+}
+
+const TP_V1_LAST_SEEN_THROTTLE_MS = 15 * 60 * 1000;
+const TP_V1_LAST_USED_THROTTLE_MS = 5 * 60 * 1000;
+const TP_V1_D1_WRITE_LIMIT_DETAIL =
+  "Cloudflare D1 Free-Tier Tages-Schreiblimit erreicht (Reset um 00:00 UTC / 01:00 MEZ).";
+
+function tpV1IsD1DailyWriteLimitError(err) {
+  const msg = String(err?.message || err?.cause?.message || err || "");
+  return /free tier daily row write limit|daily.*row.*write.*limit|daily.*write.*limit|D1_DAILY_WRITE_LIMIT_EXCEEDED/i.test(
+    msg
+  );
+}
+
+function tpV1IsD1UniqueConstraintError(err) {
+  const msg = String(err?.message || err?.cause?.message || err || "");
+  return /UNIQUE constraint failed/i.test(msg);
+}
+
+function tpV1IsD1TransientOrStorageError(err) {
+  if (err?.tpD1Unavailable === true || err?.code === "D1_UNAVAILABLE") {
+    return true;
+  }
+  const msg = String(err?.message || err?.cause?.message || err || "");
+  return /D1_ERROR|D1_TYPE_ERROR|SQLITE_|database is locked|no such table|no such column|disk I\/O|overloaded|D1 unavailable/i.test(
+    msg
+  );
+}
+
+function tpV1D1DailyWriteLimitResponse(request, url, env) {
+  return tpV1JsonResponse(
+    request,
+    url,
+    env,
+    {
+      ok: false,
+      error: "D1_DAILY_WRITE_LIMIT_EXCEEDED",
+      detail: TP_V1_D1_WRITE_LIMIT_DETAIL,
+    },
+    503,
+    { "Retry-After": "300" }
+  );
+}
+
+function tpV1D1UnavailableResponse(request, url, env) {
+  return tpV1JsonResponse(
+    request,
+    url,
+    env,
+    {
+      ok: false,
+      error: "D1_UNAVAILABLE",
+    },
+    503,
+    { "Retry-After": "5" }
+  );
+}
+
+async function tpV1GetReadyDb(env) {
+  const rawDb =
+    typeof getRawD1Binding === "function"
+      ? getRawD1Binding(env)
+      : env?.DB || env?.MOVIE_DB || null;
+  if (!rawDb) return null;
+  if (typeof ensureTeleportV1Schema === "function") {
+    await ensureTeleportV1Schema(env);
+  }
+  return rawDb;
+}
+
+function tpV1HasAnyAuthHeader(request) {
+  if (!request || !request.headers) return false;
+  if (String(request.headers.get("Authorization") || "").trim()) return true;
+  if (String(request.headers.get("X-Teleport-Session") || "").trim()) return true;
+  if (String(request.headers.get("X-Telegram-Init-Data") || "").trim()) return true;
+  return false;
+}
+
+async function tpV1QueryAuthRowWithBotsMaskFallback(rawDb, sqlWithMask, sqlWithoutMask, bindings) {
+  try {
+    if (typeof countD1Subrequest === "function") countD1Subrequest();
+    return await rawDb.prepare(sqlWithMask).bind(...bindings).first();
+  } catch (err) {
+    const msg = String(err?.message || err?.cause?.message || err || "");
+    if (!/no such column.*started_bots_mask/i.test(msg)) throw err;
+    if (typeof countD1Subrequest === "function") countD1Subrequest();
+    return await rawDb.prepare(sqlWithoutMask).bind(...bindings).first();
+  }
+}
+
+async function tpV1ResolveAuthenticatedCaller(request, env, rawDb, bodyObj = null) {
+  const authHeader = String(request.headers.get("Authorization") || "").trim();
+  const bearerToken = authHeader.toLowerCase().startsWith("bearer ")
+    ? authHeader.slice(7).trim()
+    : "";
+  const sessionHeader = String(
+    request.headers.get("X-Teleport-Session") || bearerToken || bodyObj?.session_token || ""
+  ).trim();
+  const reqDeviceId = String(
+    request.headers.get("X-Device-Id") ||
+      request.headers.get("X-TP-Device-Id") ||
+      bodyObj?.device_id ||
+      ""
+  ).trim();
+
+  if (sessionHeader) {
+    const tok = await tpV1VerifyToken(env, "tp1s", sessionHeader);
+    if (tok && tok.uh) {
+      const effectiveDeviceId = String(tok.did || reqDeviceId || "").trim();
+      const row = await tpV1QueryAuthRowWithBotsMaskFallback(
+        rawDb,
+        "SELECT u.user_hash, u.role, u.status, u.started_bots_mask, d.device_id AS matched_device_id, d.delivery_tg_hash, d.last_seen_at AS device_last_seen_at, d.revoked_at AS device_revoked_at, m.current_key_version, m.min_write_key_version, m.db_epoch_id, m.catalog_revision_id FROM allowed_users u LEFT JOIN user_devices d ON d.user_hash = u.user_hash AND d.device_id = ?2 LEFT JOIN system_meta m ON m.id = 1 WHERE u.user_hash = ?1",
+        "SELECT u.user_hash, u.role, u.status, d.device_id AS matched_device_id, d.delivery_tg_hash, d.last_seen_at AS device_last_seen_at, d.revoked_at AS device_revoked_at, m.current_key_version, m.min_write_key_version, m.db_epoch_id, m.catalog_revision_id FROM allowed_users u LEFT JOIN user_devices d ON d.user_hash = u.user_hash AND d.device_id = ?2 LEFT JOIN system_meta m ON m.id = 1 WHERE u.user_hash = ?1",
+        [String(tok.uh), effectiveDeviceId]
+      );
+      const isTmaBootToken = Boolean(tok.tma);
+      const isGuestPassToken = typeof tok.gp === "string" && tok.gp.trim().length > 0;
+      if (isGuestPassToken) {
+        const gpId = String(tok.gp).trim();
+        const nowMs = Date.now();
+        if (
+          row &&
+          row.status === "active" &&
+          effectiveDeviceId &&
+          tpV1IsValidSafeId(effectiveDeviceId) &&
+          !(
+            typeof tpV14IsDeviceRevoked === "function" &&
+            (await tpV14IsDeviceRevoked(rawDb, effectiveDeviceId))
+          )
+        ) {
+          if (typeof countD1Subrequest === "function") countD1Subrequest();
+          const gpRow = await rawDb
+            .prepare(
+              "SELECT pass_id, owner_user_hash, device_id, is_revoked, expires_at FROM guest_passes WHERE pass_id = ?1 AND owner_user_hash = ?2"
+            )
+            .bind(gpId, String(tok.uh))
+            .first();
+          if (
+            gpRow &&
+            Number(gpRow.is_revoked || 0) === 0 &&
+            Number(gpRow.expires_at || 0) > nowMs &&
+            (!gpRow.device_id || String(gpRow.device_id) === effectiveDeviceId)
+          ) {
+            return {
+              user_hash: String(row.user_hash),
+              role: "guest",
+              status: String(row.status),
+              shadow_quarantine: false,
+              is_guest: true,
+              guest_pass_id: gpId,
+              forced_profile_id: "guest",
+              device_id: effectiveDeviceId,
+              delivery_tg_hash: "",
+              current_key_version: Number(row.current_key_version || 1),
+              min_write_key_version: Number(row.min_write_key_version || 1),
+              db_epoch_id: String(row.db_epoch_id || ""),
+              catalog_revision_id: Number(row.catalog_revision_id || 0),
+            };
+          }
+        }
+        return null;
+      }
+      const deviceStillValid = !row
+        ? false
+        : !tok.did
+          ? isTmaBootToken
+          : row.matched_device_id
+            ? row.device_revoked_at === null
+            : isTmaBootToken;
+      if (
+        row &&
+        (row.status === "active" || row.status === "shadow_quarantine") &&
+        deviceStillValid &&
+        !(
+          effectiveDeviceId &&
+          typeof tpV14IsDeviceRevoked === "function" &&
+          (await tpV14IsDeviceRevoked(rawDb, effectiveDeviceId))
+        )
+      ) {
+        return {
+          user_hash: String(row.user_hash),
+          role: String(row.role || "member"),
+          status: String(row.status),
+          shadow_quarantine: row.status === "shadow_quarantine",
+          device_id: effectiveDeviceId,
+          device_matched: Boolean(row.matched_device_id && row.device_revoked_at === null),
+          device_last_seen_at: Number(row.device_last_seen_at || 0),
+          delivery_tg_hash: effectiveDeviceId ? String(row.delivery_tg_hash ?? "") : undefined,
+          started_bots_mask:
+            row.started_bots_mask !== undefined && row.started_bots_mask !== null
+              ? row.started_bots_mask
+              : undefined,
+          current_key_version: Number(row.current_key_version || 1),
+          min_write_key_version: Number(row.min_write_key_version || 1),
+          db_epoch_id: String(row.db_epoch_id || ""),
+          catalog_revision_id: Number(row.catalog_revision_id || 0),
+        };
+      }
+    }
+  }
+  const initDataRaw = String(
+    request.headers.get("X-Telegram-Init-Data") ||
+      bodyObj?.initData ||
+      bodyObj?.init_data ||
+      ""
+  ).trim();
+  const botToken = env?.AUTH_BOT_TOKEN || env?.BOT_TOKEN || env?.TELEGRAM_BOT_TOKEN || "";
+  if (initDataRaw && botToken) {
+    const strictCheck =
+      typeof tpV14VerifyTelegramInitDataStrict === "function"
+        ? await tpV14VerifyTelegramInitDataStrict(initDataRaw, botToken)
+        : null;
+    const verifiedTg = strictCheck
+      ? strictCheck.ok
+        ? strictCheck
+        : null
+      : await tpV1VerifyTelegramInitData(initDataRaw, botToken, 300);
+    if (verifiedTg) {
+      if (
+        reqDeviceId &&
+        typeof tpV14IsDeviceRevoked === "function" &&
+        (await tpV14IsDeviceRevoked(rawDb, reqDeviceId))
+      ) {
+        return null;
+      }
+      const userHash = await tpV1ComputeUserHash(env, verifiedTg.telegramId);
+      const row = await tpV1QueryAuthRowWithBotsMaskFallback(
+        rawDb,
+        "SELECT u.user_hash, u.role, u.status, u.started_bots_mask, d.device_id AS matched_device_id, d.delivery_tg_hash, d.last_seen_at AS device_last_seen_at, m.current_key_version, m.min_write_key_version, m.db_epoch_id, m.catalog_revision_id FROM allowed_users u LEFT JOIN user_devices d ON d.user_hash = u.user_hash AND d.device_id = ?2 AND d.revoked_at IS NULL LEFT JOIN system_meta m ON m.id = 1 WHERE u.user_hash = ?1",
+        "SELECT u.user_hash, u.role, u.status, d.device_id AS matched_device_id, d.delivery_tg_hash, d.last_seen_at AS device_last_seen_at, m.current_key_version, m.min_write_key_version, m.db_epoch_id, m.catalog_revision_id FROM allowed_users u LEFT JOIN user_devices d ON d.user_hash = u.user_hash AND d.device_id = ?2 AND d.revoked_at IS NULL LEFT JOIN system_meta m ON m.id = 1 WHERE u.user_hash = ?1",
+        [userHash, reqDeviceId]
+      );
+      if (row && (row.status === "active" || row.status === "shadow_quarantine")) {
+        return {
+          user_hash: String(row.user_hash),
+          role: String(row.role || "member"),
+          status: String(row.status),
+          shadow_quarantine: row.status === "shadow_quarantine",
+          device_id: reqDeviceId,
+          device_matched: Boolean(row.matched_device_id),
+          device_last_seen_at: Number(row.device_last_seen_at || 0),
+          delivery_tg_hash: reqDeviceId ? String(row.delivery_tg_hash ?? "") : undefined,
+          started_bots_mask:
+            row.started_bots_mask !== undefined && row.started_bots_mask !== null
+              ? row.started_bots_mask
+              : undefined,
+          current_key_version: Number(row.current_key_version || 1),
+          min_write_key_version: Number(row.min_write_key_version || 1),
+          db_epoch_id: String(row.db_epoch_id || ""),
+          catalog_revision_id: Number(row.catalog_revision_id || 0),
+        };
+      }
+    }
+  }
+  return null;
+}
+
+const TP_V1_ADMIN_BATCH_MAX_BYTES = 1024 * 1024; // 1 MB
+const TP_V1_CATALOG_HEAD_TTL_MS = 60 * 1000; // 60s
+const TP_V1_CATALOG_SNAP_RAM_TTL_MS = 60 * 1000; // 60s
+const TP_V1_CATALOG_SNAP_RAM_MAX_ENTRIES = 64;
+const TP_V1_BOT_USERNAME_TTL_MS = 10 * 60 * 1000; // 10 min
+const TP_V1_IDEMPOTENCY_TTL_MS = 5 * 60 * 1000; // 5 min
+const TP_V1_DELIVERY_LRU_MAX = 3;
+const TP_V1_DELIVERY_TTL_MS = 36 * 60 * 60 * 1000; // 36h (< 48h Telegram deleteMessages limit)
+const TP_V1_CHANNEL_WRITE_MIN_INTERVAL_MS = 3200; // >= 3.2s channel pacing
+
+let tpV1CatalogHeadCache = {
+  expiresAt: 0,
+  db_epoch_id: "",
+  catalog_head_rev: 0,
+  current_key_version: 1,
+  min_write_key_version: 1,
+};
+const tpV1CatalogSnapRamCache = new Map();
+let tpV1BotUsernameCache = { expiresAt: 0, username: "", tokenSig: "" };
+const tpV1IdempotencyCache = new Map();
+const tpV1SourceScrapingMap = new Map();
+const tpV1ChannelWritePacingMap = new Map();
+const tpV1ChunkDeliveryInflightMap = new Map();
+let tpV1BotBridgeFloodUntil = 0;
+
+function tpV1InvalidateCatalogHeadCache() {
+  tpV1CatalogHeadCache.expiresAt = 0;
+  tpV1CatalogSnapRamCache.clear();
+}
+
+async function tpV1GetCatalogHeadMeta(rawDb, fallbackCaller = null) {
+  const now = Date.now();
+  if (tpV1CatalogHeadCache.expiresAt > now && tpV1CatalogHeadCache.db_epoch_id) {
+    return tpV1CatalogHeadCache;
+  }
+  if (
+    fallbackCaller &&
+    typeof fallbackCaller === "object" &&
+    String(fallbackCaller.db_epoch_id || "").trim() !== "" &&
+    fallbackCaller.catalog_revision_id !== undefined &&
+    fallbackCaller.catalog_revision_id !== null &&
+    Number.isFinite(Number(fallbackCaller.catalog_revision_id)) &&
+    Number(fallbackCaller.current_key_version || 0) >= 1 &&
+    Number(fallbackCaller.min_write_key_version || 0) >= 1
+  ) {
+    tpV1CatalogHeadCache = {
+      expiresAt: now + TP_V1_CATALOG_HEAD_TTL_MS,
+      db_epoch_id: String(fallbackCaller.db_epoch_id),
+      catalog_head_rev: Number(fallbackCaller.catalog_revision_id),
+      current_key_version: Number(fallbackCaller.current_key_version),
+      min_write_key_version: Number(fallbackCaller.min_write_key_version),
+    };
+    return tpV1CatalogHeadCache;
+  }
+  if (typeof countD1Subrequest === "function") countD1Subrequest();
+  const meta = await rawDb
+    .prepare(
+      "SELECT db_epoch_id, catalog_revision_id, current_key_version, min_write_key_version FROM system_meta WHERE id = 1"
+    )
+    .first();
+  tpV1CatalogHeadCache = {
+    expiresAt: now + TP_V1_CATALOG_HEAD_TTL_MS,
+    db_epoch_id: String(meta?.db_epoch_id || fallbackCaller?.db_epoch_id || "ep_default"),
+    catalog_head_rev: Number(meta?.catalog_revision_id ?? fallbackCaller?.catalog_revision_id ?? 0),
+    current_key_version: Number(meta?.current_key_version || fallbackCaller?.current_key_version || 1),
+    min_write_key_version: Number(meta?.min_write_key_version || fallbackCaller?.min_write_key_version || 1),
+  };
+  return tpV1CatalogHeadCache;
+}
+
+function tpV1PutCatalogSnapRam(cacheKey, jsonString, etag) {
+  const now = Date.now();
+  for (const [k, v] of tpV1CatalogSnapRamCache.entries()) {
+    if (v.expiresAt <= now) tpV1CatalogSnapRamCache.delete(k);
+  }
+  while (tpV1CatalogSnapRamCache.size >= TP_V1_CATALOG_SNAP_RAM_MAX_ENTRIES) {
+    const oldestKey = tpV1CatalogSnapRamCache.keys().next().value;
+    if (oldestKey === undefined) break;
+    tpV1CatalogSnapRamCache.delete(oldestKey);
+  }
+  tpV1CatalogSnapRamCache.set(cacheKey, {
+    jsonString,
+    etag,
+    expiresAt: now + TP_V1_CATALOG_SNAP_RAM_TTL_MS,
+  });
+}
+
+function tpV1GetCatalogSnapRam(cacheKey) {
+  const entry = tpV1CatalogSnapRamCache.get(cacheKey);
+  if (!entry) return null;
+  if (entry.expiresAt <= Date.now()) {
+    tpV1CatalogSnapRamCache.delete(cacheKey);
+    return null;
+  }
+  return entry;
+}
+
+function tpV1RandomHex(byteLen = 8) {
+  const buf = new Uint8Array(byteLen);
+  crypto.getRandomValues(buf);
+  return tpV1BytesToHex(buf);
+}
+
+function tpV1TimeoutSignal(ms) {
+  try {
+    if (typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function") {
+      return AbortSignal.timeout(ms);
+    }
+  } catch {}
+  return undefined;
+}
+
+function tpV1RedactBotToken(text, botToken = "") {
+  let s = String(text ?? "");
+  const tok = String(botToken || "").trim();
+  if (tok) {
+    s = s.split(tok).join("<REDACTED>");
+  }
+  return s.replace(/\bbot\d+:[A-Za-z0-9_-]{20,}/gi, "bot<REDACTED>");
+}
+
+async function tpV1ResolveActiveBotUsername(env) {
+  const botToken = String(env?.BOT_TOKEN || env?.TELEGRAM_BOT_TOKEN || "").trim();
+  const envFallback = String(
+    env?.BOT_USERNAME || env?.TELEGRAM_BOT_USERNAME || env?.ACTIVE_BOT_USERNAME || ""
+  )
+    .trim()
+    .replace(/^@/, "");
+  const now = Date.now();
+  const tokenPrefix = botToken.slice(0, 12);
+  if (
+    tpV1BotUsernameCache.expiresAt > now &&
+    tpV1BotUsernameCache.username &&
+    tpV1BotUsernameCache.tokenSig === tokenPrefix
+  ) {
+    return tpV1BotUsernameCache.username;
+  }
+  if (!botToken) {
+    return envFallback;
+  }
+  try {
+    const res = await fetch(`https://api.telegram.org/bot${botToken}/getMe`, {
+      method: "GET",
+      signal: tpV1TimeoutSignal(6000),
+    });
+    if (res.ok) {
+      const data = await res.json();
+      const uname = String(data?.result?.username || "")
+        .trim()
+        .replace(/^@/, "");
+      if (uname) {
+        tpV1BotUsernameCache = {
+          expiresAt: now + TP_V1_BOT_USERNAME_TTL_MS,
+          username: uname,
+          tokenSig: tokenPrefix,
+        };
+        return uname;
+      }
+    } else {
+      console.warn(`[tpV1ResolveActiveBotUsername] Telegram getMe HTTP ${res.status}`);
+    }
+  } catch (err) {
+    console.warn(
+      "[tpV1ResolveActiveBotUsername] Telegram getMe failed:",
+      String(err?.message || err || "unknown").replace(/bot\d+:[A-Za-z0-9_-]+/gi, "bot[REDACTED]")
+    );
+  }
+  return (
+    (tpV1BotUsernameCache.tokenSig === tokenPrefix ? tpV1BotUsernameCache.username : "") ||
+    envFallback
+  );
+}
+
+function tpV1EvaluateSeriesScrapingBudget(userHash, mediaId) {
+  const now = Date.now();
+  const windowMs = 60 * 1000;
+  const maxDistinctMediaPerMin = 40;
+  const key = String(userHash || "anon");
+  const seriesGroupKey = String(mediaId || "").trim();
+  let state = tpV1SourceScrapingMap.get(key);
+  if (!state || now >= state.resetAt) {
+    state = {
+      resetAt: now + windowMs,
+      distinctMediaIds: new Set(),
+    };
+    tpV1SourceScrapingMap.set(key, state);
+  }
+  // Binge-watching protection: multiple episodes of the SAME media_id share 1 group key
+  if (state.distinctMediaIds.has(seriesGroupKey)) {
+    return { ok: true, retryAfterMs: 0 };
+  }
+  if (state.distinctMediaIds.size >= maxDistinctMediaPerMin) {
+    const retryAfterMs = Math.max(1000, state.resetAt - now);
+    return { ok: false, retryAfterMs };
+  }
+  state.distinctMediaIds.add(seriesGroupKey);
+  while (tpV1SourceScrapingMap.size > 500) {
+    const oldest = tpV1SourceScrapingMap.keys().next().value;
+    if (oldest === undefined) break;
+    tpV1SourceScrapingMap.delete(oldest);
+  }
+  return { ok: true, retryAfterMs: 0 };
+}
+
+function tpV1GetIdempotentResponse(cacheScopeKey) {
+  const entry = tpV1IdempotencyCache.get(cacheScopeKey);
+  if (!entry) return null;
+  if (entry.expiresAt <= Date.now()) {
+    tpV1IdempotencyCache.delete(cacheScopeKey);
+    return null;
+  }
+  return entry;
+}
+
+function tpV1SetIdempotentResponse(cacheScopeKey, status, payload) {
+  const now = Date.now();
+  for (const [k, v] of tpV1IdempotencyCache.entries()) {
+    if (v.expiresAt <= now) tpV1IdempotencyCache.delete(k);
+  }
+  while (tpV1IdempotencyCache.size >= 500) {
+    const oldest = tpV1IdempotencyCache.keys().next().value;
+    if (oldest === undefined) break;
+    tpV1IdempotencyCache.delete(oldest);
+  }
+  tpV1IdempotencyCache.set(cacheScopeKey, {
+    status,
+    payload,
+    expiresAt: now + TP_V1_IDEMPOTENCY_TTL_MS,
+  });
+}
+
+async function tpV1LookupIdempotentResponse(rawDb, cacheScopeKey) {
+  if (!cacheScopeKey) return null;
+  const ramHit = tpV1GetIdempotentResponse(cacheScopeKey);
+  if (ramHit) return ramHit;
+  if (!rawDb) return null;
+  let row = null;
+  try {
+    if (typeof countD1Subrequest === "function") countD1Subrequest();
+    row = await rawDb
+      .prepare(
+        "SELECT status_code, response_json, expires_at FROM user_state_idempotency WHERE idem_key = ?1 AND expires_at > ?2"
+      )
+      .bind(cacheScopeKey, Date.now())
+      .first();
+  } catch (err) {
+    if (tpV1IsD1DailyWriteLimitError(err) || tpV1IsD1TransientOrStorageError(err)) {
+      throw err;
+    }
+    console.error(
+      "[tpV1LookupIdempotentResponse] unexpected D1 error:",
+      String(err?.message || err || "")
+    );
+    const unavailable = new Error(
+      `D1_UNAVAILABLE: ${String(err?.message || err || "idempotency_lookup_failed")}`
+    );
+    unavailable.tpD1Unavailable = true;
+    throw unavailable;
+  }
+  if (!row || !row.response_json) return null;
+  try {
+    const parsed = JSON.parse(String(row.response_json));
+    const status = Number(row.status_code || 200);
+    tpV1SetIdempotentResponse(cacheScopeKey, status, parsed);
+    return { status, payload: parsed, expiresAt: Number(row.expires_at || Date.now() + TP_V1_IDEMPOTENCY_TTL_MS) };
+  } catch (err) {
+    console.warn(
+      "[tpV1LookupIdempotentResponse] corrupted response_json:",
+      String(err?.message || err || "")
+    );
+    return null;
+  }
+}
+
+async function tpV1PersistIdempotentResponse(rawDb, cacheScopeKey, status, payload) {
+  if (!cacheScopeKey) return false;
+  tpV1SetIdempotentResponse(cacheScopeKey, status, payload);
+  if (!rawDb) return false;
+  const now = Date.now();
+  const expiresAt = now + TP_V1_IDEMPOTENCY_TTL_MS;
+  const jsonStr = JSON.stringify(payload);
+  try {
+    await tpV1RunD1BatchWithRetry(rawDb, [
+      rawDb
+        .prepare(
+          "INSERT INTO user_state_idempotency (idem_key, status_code, response_json, expires_at, created_at) VALUES (?1, ?2, ?3, ?4, ?5) ON CONFLICT(idem_key) DO UPDATE SET status_code = excluded.status_code, response_json = excluded.response_json, expires_at = excluded.expires_at"
+        )
+        .bind(cacheScopeKey, status, jsonStr, expiresAt, now),
+    ]);
+    return true;
+  } catch (err) {
+    const reason = tpV1IsD1DailyWriteLimitError(err)
+      ? "D1_DAILY_WRITE_LIMIT_EXCEEDED"
+      : String(err?.message || err || "");
+    console.warn("[tpV1PersistIdempotentResponse] non-fatal D1 persist failed:", reason);
+    return false;
+  }
+}
+
+async function tpV1RunD1BatchWithRetry(rawDb, stmts) {
+  const exec = async () => {
+    if (typeof countD1Subrequest === "function") countD1Subrequest();
+    return await rawDb.batch(stmts);
+  };
+  if (typeof d1WriteWithRetry === "function") {
+    return await d1WriteWithRetry(exec);
+  }
+  return await exec();
+}
+
+async function tpV1VerifyAdminEd25519Gate(request, url, env, rawDb, rawBodyBytes) {
+  const rawOrigin = String(request.headers.get("Origin") || "").trim().toLowerCase();
+  if (rawOrigin === "null") {
+    return { ok: false, status: 403, error: "FORBIDDEN_NULL_ORIGIN" };
+  }
+  const tsHeader = String(
+    request.headers.get("X-Admin-Timestamp") ||
+      request.headers.get("X-TP-Timestamp") ||
+      ""
+  ).trim();
+  const nonceHeader = String(request.headers.get("X-Admin-Nonce") || "").trim();
+  const sigHeader = String(
+    request.headers.get("X-Admin-Sig") ||
+      request.headers.get("X-Admin-Signature") ||
+      request.headers.get("X-TP-Signature") ||
+      ""
+  ).trim();
+  if (!tsHeader || !nonceHeader || !sigHeader) {
+    return { ok: false, status: 401, error: "ADMIN_HEADERS_MISSING" };
+  }
+  if (!/^\d{10,16}$/.test(tsHeader)) {
+    return { ok: false, status: 401, error: "ADMIN_TIMESTAMP_OUT_OF_WINDOW" };
+  }
+  if (!/^[A-Za-z0-9_.:-]{8,128}$/.test(nonceHeader)) {
+    return { ok: false, status: 400, error: "INVALID_ADMIN_NONCE" };
+  }
+  const tsMs = Number(tsHeader);
+  const now = Date.now();
+  if (!Number.isFinite(tsMs) || Math.abs(now - tsMs) > 60000) {
+    return { ok: false, status: 401, error: "ADMIN_TIMESTAMP_OUT_OF_WINDOW" };
+  }
+  const adminPubKey = tpV1NormalizeAdminPubKeyB64u(
+    env?.ADMIN_ED25519_PUBLIC_KEY || env?.TELEPORT_ADMIN_PUBKEY || ""
+  );
+  if (!adminPubKey) {
+    return { ok: false, status: 503, error: "ADMIN_PUBLIC_KEY_NOT_CONFIGURED" };
+  }
+  const bodyHashHex = await tpV1Sha256Hex(rawBodyBytes);
+  const canonicalMessage = [
+    request.method.toUpperCase(),
+    url.pathname + url.search,
+    bodyHashHex,
+    tsHeader,
+    nonceHeader,
+  ].join("\n");
+  const sigValid =
+    typeof tpV14VerifyEd25519StrictB64u === "function"
+      ? await tpV14VerifyEd25519StrictB64u(adminPubKey, canonicalMessage, sigHeader)
+      : await tpV1VerifyEd25519B64u(adminPubKey, canonicalMessage, sigHeader);
+  if (!sigValid) {
+    return { ok: false, status: 403, error: "ADMIN_SIGNATURE_INVALID" };
+  }
+  const namespacedNonce = `adm:${nonceHeader}`;
+  try {
+    if (typeof countD1Subrequest === "function") countD1Subrequest();
+    await rawDb
+      .prepare(
+        "INSERT INTO admin_nonces (nonce, admin_user_hash, expires_at, created_at) VALUES (?1, 'admin', ?2, ?3)"
+      )
+      .bind(namespacedNonce, now + 300000, now)
+      .run();
+  } catch (err) {
+    if (tpV1IsD1DailyWriteLimitError(err)) {
+      return {
+        ok: false,
+        status: 503,
+        error: "D1_DAILY_WRITE_LIMIT_EXCEEDED",
+        detail: TP_V1_D1_WRITE_LIMIT_DETAIL,
+      };
+    }
+    if (tpV1IsD1UniqueConstraintError(err)) {
+      return { ok: false, status: 409, error: "ADMIN_NONCE_REPLAYED" };
+    }
+    return { ok: false, status: 503, error: "D1_UNAVAILABLE" };
+  }
+  return { ok: true };
+}
+
+async function handleTeleportV1CoreRequest(request, url, env, ctx) {
+  try {
+    return await handleTeleportV1CoreRequestInner(request, url, env, ctx);
+  } catch (err) {
+    if (
+      err?.code === "SERVER_MISCONFIGURED_PEPPER" ||
+      err?.message === "SERVER_MISCONFIGURED_PEPPER"
+    ) {
+      return tpV1JsonResponse(
+        request,
+        url,
+        env,
+        { ok: false, error: "SERVER_MISCONFIGURED_PEPPER" },
+        500
+      );
+    }
+    if (tpV1IsD1DailyWriteLimitError(err)) {
+      return tpV1D1DailyWriteLimitResponse(request, url, env);
+    }
+    if (tpV1IsD1TransientOrStorageError(err)) {
+      return tpV1D1UnavailableResponse(request, url, env);
+    }
+    throw err;
+  }
+}
+
+async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
+  const pathname = url.pathname;
+  const method = request.method.toUpperCase();
+
+  // Webhook V1.5 Airlock & Bot-Loop-Breaker (strict Webhook-Clone-Guard: NEVER consume original body before fallthrough!)
+  if (method === "POST" && (pathname === "/" || pathname === "/webhook" || pathname === "/webhook/")) {
+    const expectedHookSecret = tpV1GetWebhookSecret(env);
+    const providedHookSecret = String(request.headers.get("X-Telegram-Bot-Api-Secret-Token") || "").trim();
+    if (!expectedHookSecret || !providedHookSecret || !tpV1TimingSafeEqualStr(providedHookSecret, expectedHookSecret)) {
+      return null;
+    }
+    const clonedWebhookReq = request.clone();
+    const parsedWebhook = await tpV1ReadJsonBodyLimited(clonedWebhookReq, 65536);
+    const upd = parsedWebhook.ok ? parsedWebhook.body : null;
+    if (upd && typeof upd === "object") {
+      // Hard Bot-Loop-Breaker + TPMESH1. Verification (CONTRACT §7.3)
+      if (upd.message?.from?.is_bot === true) {
+        const msgTxt = String(upd.message.text || upd.message.caption || "").trim();
+        if (!msgTxt.startsWith("TPMESH1.")) {
+          return new Response("OK", { status: 200 });
+        }
+        const meshDb = await tpV1GetReadyDb(env);
+        const meshRes = meshDb
+          ? await tpV15VerifyTpMeshEnvelope(msgTxt, env, meshDb)
+          : { ok: false };
+        if (meshRes.ok) {
+          let ingestRes = { ingested: false, reason: "NO_DOCUMENT" };
+          if (upd.message.document && upd.message.document.file_id && meshDb) {
+            ingestRes = await tpV15IngestTpMeshDocument(env, meshDb, upd.message.document, meshRes);
+          }
+          return tpV1JsonResponse(
+            request,
+            url,
+            env,
+            {
+              ok: true,
+              mesh_accepted: true,
+              mesh_ingested: Boolean(ingestRes.ingested),
+              ingest_reason: String(ingestRes.reason || "OK"),
+              applied: Number(ingestRes.applied || 0),
+              max_revision: Number(ingestRes.max_revision || 0),
+              seq: meshRes.seq,
+            },
+            200
+          );
+        }
+        // Silently drop invalid/replayed bot messages with 200 OK to guarantee 0 ping-pong loops
+        return new Response("OK", { status: 200 });
+      }
+      // V2 (5.1) Weg B: 1-Klick Bot-Chat /start inv_<token> (niemals botinvite/sendWidget!)
+      if (!upd.message?.from?.is_bot && upd.message?.from?.id && typeof upd.message?.text === "string") {
+        const startMatch = upd.message.text.trim().match(/^\/start(?:@\w+)?\s+(inv_[A-Za-z0-9_-]{32})\b/);
+        if (startMatch) {
+          const invRl = tpV1CheckIpRateLimit(request, "webhook_invite", 15, 60000);
+          if (!invRl.ok) {
+            return new Response("OK", { status: 200 });
+          }
+          const hookDb = await tpV1GetReadyDb(env);
+          const tgUid = String(upd.message.from.id);
+          const redeemRes = hookDb
+            ? await tpV2RedeemInviteToken(hookDb, env, startMatch[1], tgUid)
+            : { ok: false };
+          const botToken = String(env?.BOT_TOKEN || env?.TELEGRAM_BOT_TOKEN || "").trim();
+          const chatId = upd.message?.chat?.id ?? upd.message.from.id;
+          if (botToken && chatId) {
+            const appOrigin = String(env?.WEBAPP_URL || env?.WEBHOOK_URL || url.origin).trim().replace(/\/+$/, "");
+            const payload = redeemRes.ok
+              ? {
+                  chat_id: chatId,
+                  text: "✅ Einladung angenommen! Tippe unten auf „TelePort öffnen“, um die Mini-App zu starten.",
+                  reply_markup: {
+                    inline_keyboard: [[{ text: "🎬 TelePort öffnen", web_app: { url: appOrigin } }]],
+                  },
+                }
+              : {
+                  chat_id: chatId,
+                  text: "⚠️ Dieser Einladungslink ist ungültig, widerrufen oder bereits aufgebraucht.",
+                };
+            try {
+              const sendRes = await fetch(`https://api.telegram.org/bot${botToken}/sendMessage`, {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                signal: tpV1TimeoutSignal(6000),
+                body: JSON.stringify(payload),
+              });
+              if (!sendRes.ok) {
+                console.warn("[tpV2WebhookInvite] Telegram sendMessage non-OK:", sendRes.status);
+              }
+            } catch (err) {
+              console.warn(
+                "[tpV2WebhookInvite] Telegram sendMessage failed:",
+                tpV1RedactBotToken(err?.message || String(err), botToken)
+              );
+            }
+          }
+          return tpV1JsonResponse(request, url, env, { ok: true, invite_redeemed: Boolean(redeemRes.ok) }, 200);
+        }
+      }
+      // 2-Bot-Airlock channel_post capture (CONTRACT §7.4): seal metadata in RAM via X25519 before D1
+      if (upd.channel_post && upd.channel_post.chat && upd.channel_post.message_id) {
+        const airlockHandled = await tpV15MaybeCaptureAirlockPost(upd.channel_post, env);
+        if (airlockHandled) {
+          return tpV1JsonResponse(request, url, env, { ok: true, airlock_queued: true }, 200);
+        }
+      }
+    }
+    return null;
+  }
+
+  const isLazySourcesRoute = /^\/api(?:\/v1)?\/media\/([^/]+)\/sources$/.test(pathname);
+  const isServiceWorkerRoute =
+    pathname === "/sw.js" || pathname === "/service-worker.js";
+  const isTeleportRoute =
+    pathname === "/health" ||
+    isServiceWorkerRoute ||
+    pathname === "/api/auth/tma-session" ||
+    pathname === "/api/auth/guest-pass" ||
+    pathname === "/api/catalog/sync" ||
+    pathname === "/api/sources/sync" ||
+    pathname === "/api/tma/vault/config" ||
+    pathname === "/api/curators/self/envelope" ||
+    pathname === "/api/v1/curators/self/envelope" ||
+    pathname === "/api/community/proposals" ||
+    pathname === "/api/v1/community/proposals" ||
+    pathname === "/api/devices/self/delivery-target" ||
+    pathname === "/api/user/state" ||
+    pathname === "/api/user/progress" ||
+    pathname === "/api/user/watchlist" ||
+    pathname === "/api/user/profiles" ||
+    pathname === "/api/user/guest-pass" ||
+    pathname === "/api/user/guest-pass/create" ||
+    pathname === "/api/user/guest-pass/revoke" ||
+    pathname === "/api/wishes" ||
+    pathname === "/api/stream/request-chunk" ||
+    pathname === "/api/stream/request-slab" ||
+    isLazySourcesRoute ||
+    pathname.startsWith("/api/v1/");
+  if (!isTeleportRoute) {
+    return null;
+  }
+
+  // 1. CORS Preflight before any auth gate
+  if (method === "OPTIONS") {
+    return new Response(null, {
+      status: 204,
+      headers: tpV1BuildHeaders(request, url, env, {
+        "Access-Control-Max-Age": "86400",
+      }),
+    });
+  }
+
+  // 1a. TelePort V1.4-Final Guards Dispatcher (09-1-teleport-v14-guards.js)
+  if (typeof handleTeleportV14GuardsRequest === "function") {
+    const v14Resp = await handleTeleportV14GuardsRequest(request, url, env, ctx);
+    if (v14Resp) return v14Resp;
+  }
+
+  // 1b. Serve authoritative V1 Service Worker (public/sw.js -> dist/sw.js) from ASSETS
+  // so legacy /sw.js & /service-worker.js inline stubs never shadow AES-256-CTR streaming.
+  if (isServiceWorkerRoute) {
+    if (
+      (method === "GET" || method === "HEAD") &&
+      env?.ASSETS &&
+      typeof env.ASSETS.fetch === "function"
+    ) {
+      try {
+        const swAssetUrl = new URL("/sw.js", url.origin);
+        const swAssetReq = new Request(swAssetUrl.toString(), {
+          method,
+          headers: request.headers,
+        });
+        const swAssetRes = await env.ASSETS.fetch(swAssetReq);
+        if (swAssetRes && swAssetRes.ok) {
+          const swContentType = String(
+            swAssetRes.headers.get("Content-Type") || ""
+          ).toLowerCase();
+          if (!swContentType.includes("text/html")) {
+            const swHeaders = new Headers(swAssetRes.headers);
+            swHeaders.set("Content-Type", "application/javascript; charset=utf-8");
+            swHeaders.set("Cache-Control", "no-store, no-cache, must-revalidate");
+            swHeaders.set("Service-Worker-Allowed", "/");
+            swHeaders.set("X-Content-Type-Options", "nosniff");
+            swHeaders.set("Referrer-Policy", "no-referrer");
+            return new Response(method === "HEAD" ? null : swAssetRes.body, {
+              status: swAssetRes.status,
+              headers: swHeaders,
+            });
+          }
+          try {
+            await swAssetRes.body?.cancel();
+          } catch {}
+        }
+      } catch {}
+    }
+    return null;
+  }
+
+  // 2. Two-tier Health Endpoint (GET /health & GET /api/v1/health)
+  if (
+    (method === "GET" || method === "HEAD") &&
+    (pathname === "/health" || pathname === "/api/v1/health")
+  ) {
+    const providedSecret = String(
+      request.headers.get("X-Health-Secret") ||
+        request.headers.get("X-Teleport-Health-Secret") ||
+        ""
+    ).trim();
+    const expectedSecret = String(
+      env?.HEALTH_SECRET || env?.TELEPORT_HEALTH_SECRET || ""
+    ).trim();
+
+    if (!providedSecret) {
+      // Tier 1: 0 D1 queries
+      return tpV1JsonResponse(request, url, env, {
+        ok: true,
+        status: "healthy",
+        server_time_ms: Date.now(),
+      });
+    }
+
+    if (!expectedSecret || !tpV1TimingSafeEqualStr(providedSecret, expectedSecret)) {
+      return tpV1JsonResponse(
+        request,
+        url,
+        env,
+        { ok: false, error: "HEALTH_SECRET_INVALID" },
+        403
+      );
+    }
+
+    // Tier 2: Real D1 ping
+    const rawDb = await tpV1GetReadyDb(env);
+    if (!rawDb) {
+      return tpV1JsonResponse(
+        request,
+        url,
+        env,
+        { ok: false, status: "degraded", d1: "missing_binding", server_time_ms: Date.now() },
+        503
+      );
+    }
+    try {
+      if (typeof countD1Subrequest === "function") countD1Subrequest();
+      const ping = await rawDb.prepare("SELECT 1 AS ok").first();
+      const configuredAdminPub = tpV1NormalizeAdminPubKeyB64u(
+        env?.ADMIN_ED25519_PUBLIC_KEY || env?.TELEPORT_ADMIN_PUBKEY || ""
+      );
+      const adminPubkeyFp = configuredAdminPub
+        ? (await tpV1Sha256Hex(configuredAdminPub)).slice(0, 12)
+        : "";
+      return tpV1JsonResponse(request, url, env, {
+        ok: Number(ping?.ok) === 1,
+        status: "healthy",
+        d1: "ok",
+        admin_pubkey_fp: adminPubkeyFp,
+        server_time_ms: Date.now(),
+      });
+    } catch (err) {
+      console.warn(
+        "[/health D1 ping]:",
+        String(err?.message || err || "unknown")
+      );
+      return tpV1JsonResponse(
+        request,
+        url,
+        env,
+        {
+          ok: false,
+          status: "degraded",
+          d1: "error",
+          server_time_ms: Date.now(),
+        },
+        503
+      );
+    }
+  }
+
+  // 3. TestRunnerModal stub: GET /api/v1/items (nur lokal/Dev oder authentifiziert)
+  if (method === "GET" && pathname === "/api/v1/items") {
+    const isLocalOrDev = Boolean(
+      (typeof window !== "undefined" && typeof document !== "undefined") ||
+        (env && (env.ENVIRONMENT === "development" || env.DEV_MODE === "true" || env.ENABLE_SIMULATOR === "true"))
+    );
+    if (!isLocalOrDev) {
+      const rawDb = await tpV1GetReadyDb(env);
+      const caller = rawDb ? await tpV1ResolveAuthenticatedCaller(request, env, rawDb) : null;
+      if (!caller) {
+        return tpV1JsonResponse(request, url, env, { ok: false, error: "NOT_FOUND" }, 404);
+      }
+    }
+    return tpV1JsonResponse(request, url, env, {
+      ok: true,
+      items: [],
+    });
+  }
+
+  // 4. TMA Session Auth (POST /api/auth/tma-session & POST /api/v1/auth/tma)
+  if (
+    method === "POST" &&
+    (pathname === "/api/auth/tma-session" || pathname === "/api/v1/auth/tma")
+  ) {
+    const tmaRl = tpV1CheckIpRateLimit(request, "tma_session", 20, 60000);
+    if (!tmaRl.ok) {
+      return tpV1JsonResponse(
+        request,
+        url,
+        env,
+        { ok: false, error: "RATE_LIMITED", retry_after_ms: tmaRl.retryAfterSec * 1000 },
+        429,
+        { "Retry-After": String(tmaRl.retryAfterSec) }
+      );
+    }
+    const rawDb = await tpV1GetReadyDb(env);
+    if (!rawDb) {
+      return tpV1JsonResponse(request, url, env, { ok: false, error: "D1_UNAVAILABLE" }, 503);
+    }
+    const parsedBody = await tpV1ReadJsonBodyLimited(request);
+    if (!parsedBody.ok) {
+      return tpV1JsonResponse(
+        request,
+        url,
+        env,
+        { ok: false, error: parsedBody.error, max_bytes: parsedBody.maxBytes },
+        parsedBody.status
+      );
+    }
+    const body = parsedBody.body;
+    const initDataRaw = String(
+      request.headers.get("X-Telegram-Init-Data") ||
+        body?.initData ||
+        body?.init_data ||
+        ""
+    ).trim();
+    const botToken = env?.BOT_TOKEN || env?.TELEGRAM_BOT_TOKEN || "";
+    const verifiedTg = initDataRaw ? await tpV1VerifyTelegramInitData(initDataRaw, botToken, 300) : null;
+    if (verifiedTg) {
+      const tmaNow = Date.now();
+      const tmaReplayNonce = `tma:${await tpV1Sha256Hex(initDataRaw)}`;
+      try {
+        if (typeof countD1Subrequest === "function") countD1Subrequest();
+        await rawDb
+          .prepare(
+            "INSERT INTO admin_nonces (nonce, admin_user_hash, expires_at, created_at) VALUES (?1, 'tma', ?2, ?3)"
+          )
+          .bind(tmaReplayNonce, tmaNow + 360000, tmaNow)
+          .run();
+      } catch (err) {
+        if (tpV1IsD1DailyWriteLimitError(err)) {
+          return tpV1D1DailyWriteLimitResponse(request, url, env);
+        }
+        if (tpV1IsD1UniqueConstraintError(err)) {
+          return tpV1JsonResponse(
+            request,
+            url,
+            env,
+            { ok: false, error: "TMA_INIT_DATA_REPLAYED" },
+            409
+          );
+        }
+        return tpV1D1UnavailableResponse(request, url, env);
+      }
+    }
+    let verifiedTelegramId = verifiedTg ? String(verifiedTg.telegramId) : "";
+    if (!verifiedTelegramId && typeof verifyTmaSessionToken === "function") {
+      const authHdr = String(request.headers.get("Authorization") || "").trim();
+      const bearerTok = authHdr.toLowerCase().startsWith("bearer ") ? authHdr.slice(7).trim() : "";
+      const webTok = String(
+        request.headers.get("X-TMA-Session") ||
+          body?.tma_session_token ||
+          body?.web_session_token ||
+          bearerTok ||
+          ""
+      ).trim();
+      if (webTok && !webTok.startsWith("tp1s.")) {
+        const verifiedWeb = await verifyTmaSessionToken(webTok, env);
+        if (verifiedWeb && /^\d{1,20}$/.test(String(verifiedWeb.telegramId || ""))) {
+          verifiedTelegramId = String(verifiedWeb.telegramId);
+        }
+      }
+    }
+    if (!verifiedTelegramId) {
+      return tpV1JsonResponse(
+        request,
+        url,
+        env,
+        { ok: false, error: "INVALID_TELEGRAM_INIT_DATA" },
+        401
+      );
+    }
+
+    const userHash = await tpV1ComputeUserHash(env, verifiedTelegramId);
+    const now = Date.now();
+    const adminIdSet =
+      typeof getConfiguredAdminIdSet === "function"
+        ? getConfiguredAdminIdSet(env)
+        : new Set(
+            [env?.ADMIN_IDS, env?.ADMIN_ID, env?.TELEGRAM_ADMIN_IDS, env?.TELEGRAM_ADMIN_ID, env?.OWNER_ID]
+              .filter((v) => v != null)
+              .flatMap((v) => String(v).replace(/[\[\]"']/g, " ").split(/[\s,;]+/))
+              .map((s) => s.trim())
+              .filter(Boolean)
+          );
+    // V2 (5.1) Weg A: 1-Klick Mini-App startapp=inv_<token> oder PWA #tp_invite (nach kryptografischer Telegram-ID-Prüfung)
+    const candidateInviteToken =
+      verifiedTg?.startParam && verifiedTg.startParam.startsWith("inv_")
+        ? verifiedTg.startParam
+        : typeof body?.invite_token === "string" &&
+            /^inv_[A-Za-z0-9_-]{32}$/.test(body.invite_token.trim())
+          ? body.invite_token.trim()
+          : "";
+    if (candidateInviteToken) {
+      await tpV2RedeemInviteToken(rawDb, env, candidateInviteToken, verifiedTelegramId);
+    }
+
+    const requestedDeviceId = String(
+      body?.device_id ||
+        request.headers.get("X-Device-Id") ||
+        request.headers.get("X-TP-Device-Id") ||
+        ""
+    ).trim();
+
+    const fetchAuthSummaryRow = async () => {
+      if (typeof countD1Subrequest === "function") countD1Subrequest();
+      return await rawDb
+        .prepare(
+          "SELECT u.user_hash, u.role, u.status, m.db_epoch_id, m.current_key_version, m.min_write_key_version, m.catalog_revision_id, (SELECT COUNT(1) FROM user_devices d WHERE d.user_hash = u.user_hash AND d.revoked_at IS NULL) AS active_device_count, CASE WHEN ?2 != '' THEN (SELECT COUNT(1) FROM user_devices d WHERE d.user_hash = u.user_hash AND d.device_id = ?2 AND d.revoked_at IS NULL) ELSE 0 END AS this_device_registered, (SELECT COUNT(1) FROM key_envelopes k WHERE k.user_hash = u.user_hash AND k.key_version = COALESCE(m.current_key_version, 1) AND k.status = 'active') AS active_key_count, (SELECT COUNT(1) FROM key_envelopes) AS total_key_envelopes FROM allowed_users u LEFT JOIN system_meta m ON m.id = 1 WHERE u.user_hash = ?1"
+        )
+        .bind(userHash, requestedDeviceId)
+        .first();
+    };
+
+    let row = await fetchAuthSummaryRow();
+    if (!row && adminIdSet.has(String(verifiedTelegramId))) {
+      try {
+        if (typeof countD1Subrequest === "function") countD1Subrequest();
+        await rawDb
+          .prepare(
+            "INSERT INTO allowed_users (user_hash, role, status, created_at, updated_at) VALUES (?1, 'admin', 'active', ?2, ?2) ON CONFLICT(user_hash) DO NOTHING"
+          )
+          .bind(userHash, now)
+          .run();
+      } catch (err) {
+        if (tpV1IsD1DailyWriteLimitError(err)) {
+          return tpV1D1DailyWriteLimitResponse(request, url, env);
+        }
+        return tpV1D1UnavailableResponse(request, url, env);
+      }
+      row = await fetchAuthSummaryRow();
+    }
+
+    if (!row || row.status !== "active") {
+      return tpV1JsonResponse(
+        request,
+        url,
+        env,
+        { ok: false, error: "USER_NOT_AUTHORIZED", user_hash: userHash },
+        403
+      );
+    }
+
+    const activeDevices = Number(row.active_device_count || 0);
+    const thisDeviceRegistered = Number(row.this_device_registered || 0) > 0;
+    const totalKeyEnvelopes = Number(row.total_key_envelopes || 0);
+    const hasExistingCatalog = Number(row.catalog_revision_id || 0) > 0;
+    const hasKeyVersion1 = totalKeyEnvelopes > 0 || hasExistingCatalog;
+    const needsBootstrap =
+      activeDevices === 0 || (row.role === "admin" && !hasKeyVersion1);
+    const expiresAt = now + TP_V1_SESSION_TTL_MS;
+    const sessionToken = await tpV1SignToken(env, "tp1s", {
+      uh: userHash,
+      role: row.role,
+      did: requestedDeviceId,
+      tma: 1,
+      exp: expiresAt,
+    });
+
+    return tpV1JsonResponse(request, url, env, {
+      ok: true,
+      session_token: sessionToken,
+      expires_at: expiresAt,
+      user_hash: userHash,
+      role: row.role,
+      status: row.status,
+      db_epoch_id: row.db_epoch_id || "",
+      current_key_version: Number(row.current_key_version || 1),
+      min_write_key_version: Number(row.min_write_key_version || 1),
+      active_device_count: activeDevices,
+      device_registered: thisDeviceRegistered,
+      has_key_version_1: hasKeyVersion1,
+      needs_bootstrap: needsBootstrap,
+    });
+  }
+
+  // 5. Day-0 First-Device & Admin Bootstrap (POST /api/v1/auth/bootstrap-device)
+  if (method === "POST" && pathname === "/api/v1/auth/bootstrap-device") {
+    const bootRl = tpV1CheckIpRateLimit(request, "bootstrap_device", 10, 60000);
+    if (!bootRl.ok) {
+      return tpV1JsonResponse(
+        request,
+        url,
+        env,
+        { ok: false, error: "RATE_LIMITED", retry_after_ms: bootRl.retryAfterSec * 1000 },
+        429,
+        { "Retry-After": String(bootRl.retryAfterSec) }
+      );
+    }
+    const rawDb = await tpV1GetReadyDb(env);
+    if (!rawDb) {
+      return tpV1JsonResponse(request, url, env, { ok: false, error: "D1_UNAVAILABLE" }, 503);
+    }
+    const parsedBody = await tpV1ReadJsonBodyLimited(request);
+    if (!parsedBody.ok) {
+      return tpV1JsonResponse(
+        request,
+        url,
+        env,
+        { ok: false, error: parsedBody.error, max_bytes: parsedBody.maxBytes },
+        parsedBody.status
+      );
+    }
+    const body = parsedBody.body;
+    const caller = await tpV1ResolveAuthenticatedCaller(request, env, rawDb, body);
+    if (!caller) {
+      return tpV1JsonResponse(request, url, env, { ok: false, error: "UNAUTHORIZED" }, 401);
+    }
+    if (caller.shadow_quarantine) {
+      return tpV1JsonResponse(request, url, env, { ok: false, error: "ACCOUNT_RESTRICTED" }, 403);
+    }
+
+    const deviceId = String(body?.device_id || "").trim();
+    const platformRaw = String(body?.platform || "android_mobile").trim();
+    const platform = ["web", "android_tv", "android_mobile"].includes(platformRaw)
+      ? platformRaw
+      : "android_mobile";
+    const deviceName = String(body?.device_name || "Primary Device").trim().slice(0, 64);
+    const devicePubKey = String(body?.device_pubkey_b64u || "").trim();
+    const encPubKey = String(body?.enc_pub_key || body?.device_enc_pub_key || "").trim();
+    const encKeySig = String(body?.enc_key_sig_b64u || "").trim();
+    const wrappedUserKey = String(body?.wrapped_user_key_b64u || "").trim();
+    const wrappedAppKey = String(body?.wrapped_app_key_b64u || "").trim();
+    const regMac = String(body?.reg_mac_b64u || "").trim();
+
+    if (!deviceId || !devicePubKey || !encPubKey || !encKeySig || !wrappedUserKey) {
+      return tpV1JsonResponse(
+        request,
+        url,
+        env,
+        { ok: false, error: "BOOTSTRAP_FIELDS_MISSING" },
+        400
+      );
+    }
+    if (
+      regMac &&
+      (typeof tpV14IsValidRegMacB64u === "function"
+        ? !tpV14IsValidRegMacB64u(regMac)
+        : !/^[A-Za-z0-9_-]{43}$/.test(regMac))
+    ) {
+      return tpV1JsonResponse(
+        request,
+        url,
+        env,
+        { ok: false, error: "INVALID_REG_MAC" },
+        400
+      );
+    }
+    if (!tpV1IsValidSafeId(deviceId) || deviceId === "*") {
+      return tpV1JsonResponse(
+        request,
+        url,
+        env,
+        { ok: false, error: "INVALID_DEVICE_ID" },
+        400
+      );
+    }
+    if (
+      typeof tpV14IsValidRawX25519PubKeyB64u !== "function" ||
+      !tpV14IsValidRawX25519PubKeyB64u(encPubKey)
+    ) {
+      return tpV1JsonResponse(
+        request,
+        url,
+        env,
+        { ok: false, error: "INVALID_X25519_PUBLIC_KEY" },
+        400
+      );
+    }
+    if (
+      typeof tpV14IsValidRawEd25519PubKeyB64u !== "function" ||
+      !tpV14IsValidRawEd25519PubKeyB64u(devicePubKey)
+    ) {
+      return tpV1JsonResponse(
+        request,
+        url,
+        env,
+        { ok: false, error: "INVALID_ED25519_PUBLIC_KEY" },
+        400
+      );
+    }
+    if (devicePubKey === encPubKey) {
+      return tpV1JsonResponse(
+        request,
+        url,
+        env,
+        { ok: false, error: "KEY_SEPARATION_VIOLATION" },
+        400
+      );
+    }
+    if (
+      typeof tpV14IsValidWrapEnvelope02B64u !== "function" ||
+      !tpV14IsValidWrapEnvelope02B64u(wrappedUserKey, [65, 97])
+    ) {
+      return tpV1JsonResponse(
+        request,
+        url,
+        env,
+        { ok: false, error: "INVALID_WRAPPED_USER_KEY_ENVELOPE" },
+        400
+      );
+    }
+    if (
+      wrappedAppKey &&
+      (typeof tpV14IsValidWrapEnvelope02B64u !== "function" ||
+        !tpV14IsValidWrapEnvelope02B64u(wrappedAppKey, [32]))
+    ) {
+      return tpV1JsonResponse(
+        request,
+        url,
+        env,
+        { ok: false, error: "INVALID_WRAPPED_APP_KEY_ENVELOPE" },
+        400
+      );
+    }
+
+    const bindMsg = `TP_ENC_BIND:${deviceId}:${encPubKey}`;
+    const validBind =
+      typeof tpV14VerifyEd25519StrictB64u === "function"
+        ? await tpV14VerifyEd25519StrictB64u(devicePubKey, bindMsg, encKeySig)
+        : false;
+    if (!validBind) {
+      return tpV1JsonResponse(
+        request,
+        url,
+        env,
+        { ok: false, error: "INVALID_ENC_KEY_BIND_SIGNATURE" },
+        400
+      );
+    }
+
+    if (typeof tpV14EnsureAdditiveSchema === "function") {
+      await tpV14EnsureAdditiveSchema(rawDb);
+    }
+    const now = Date.now();
+    const thirtyDaysAgo = now - TP_V1_THIRTY_DAYS_MS;
+    const isAdminFlag = caller.role === "admin" ? 1 : 0;
+
+    // Atomarer Day-0-Bootstrap: verhindert TOCTOU-Doppelregistrierung, erzwingt 30-Tage-Revocation-Churn-Limit,
+    // verhindert Fake-Key-v1-Envelopes bei bereits vorhandenem Katalog (catalog_revision_id > 0)
+    // und blockiert defekte Sessions ohne reg_mac_b64u (TPKEY1) sobald ein Katalog existiert.
+    const upsertBootstrapDevStmt = rawDb
+      .prepare(
+        "INSERT INTO user_devices (user_hash, device_id, platform, device_name, device_pubkey_b64u, enc_pub_key, enc_key_sig_b64u, reg_mac_b64u, wrapped_user_key_b64u, revoked_at, last_seen_at, created_at) SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, NULL, ?10, ?10 WHERE ((SELECT COUNT(1) FROM user_devices WHERE user_hash = ?1 AND revoked_at IS NULL) = 0 OR (?11 = 1 AND (SELECT COUNT(1) FROM key_envelopes) = 0 AND COALESCE((SELECT catalog_revision_id FROM system_meta WHERE id = 1), 0) = 0) OR (?8 != '' AND EXISTS (SELECT 1 FROM user_devices WHERE user_hash = ?1 AND device_id = ?2 AND device_pubkey_b64u = ?5 AND enc_pub_key = ?6 AND revoked_at IS NULL))) AND (?8 != '' OR COALESCE((SELECT catalog_revision_id FROM system_meta WHERE id = 1), 0) = 0) AND (SELECT COUNT(1) FROM user_devices WHERE user_hash = ?1 AND revoked_at IS NOT NULL AND revoked_at > ?12) < ?13 AND NOT EXISTS (SELECT 1 FROM user_devices WHERE user_hash = ?1 AND device_id = ?2 AND revoked_at IS NOT NULL) ON CONFLICT(user_hash, device_id) DO UPDATE SET platform = excluded.platform, device_name = excluded.device_name, device_pubkey_b64u = excluded.device_pubkey_b64u, enc_pub_key = excluded.enc_pub_key, enc_key_sig_b64u = excluded.enc_key_sig_b64u, reg_mac_b64u = CASE WHEN excluded.reg_mac_b64u != '' THEN excluded.reg_mac_b64u ELSE user_devices.reg_mac_b64u END, wrapped_user_key_b64u = excluded.wrapped_user_key_b64u, last_seen_at = excluded.last_seen_at WHERE user_devices.revoked_at IS NULL"
+      )
+      .bind(
+        caller.user_hash,
+        deviceId,
+        platform,
+        deviceName,
+        devicePubKey,
+        encPubKey,
+        encKeySig,
+        regMac,
+        wrappedUserKey,
+        now,
+        isAdminFlag,
+        thirtyDaysAgo,
+        TP_V1_MAX_REVOCATIONS_30D
+      );
+
+    const stmts = [upsertBootstrapDevStmt];
+    if (caller.role === "admin" && wrappedAppKey) {
+      stmts.push(
+        rawDb
+          .prepare(
+            "INSERT INTO key_envelopes (user_hash, device_id, key_version, status, wrapped_app_key_b64u, updated_at, created_at) SELECT ?1, ?2, 1, 'active', ?3, ?4, ?4 WHERE (SELECT COUNT(1) FROM key_envelopes) = 0 AND COALESCE((SELECT catalog_revision_id FROM system_meta WHERE id = 1), 0) = 0 AND EXISTS (SELECT 1 FROM user_devices WHERE user_hash = ?1 AND device_id = ?2 AND revoked_at IS NULL) ON CONFLICT(user_hash, device_id, key_version) DO UPDATE SET status = 'active', wrapped_app_key_b64u = excluded.wrapped_app_key_b64u, updated_at = excluded.updated_at"
+          )
+          .bind(caller.user_hash, deviceId, wrappedAppKey, now)
+      );
+    }
+
+    const bootRes = await tpV1RunD1BatchWithRetry(rawDb, stmts);
+    if (Number(bootRes?.[0]?.meta?.changes ?? 0) !== 1) {
+      if (typeof countD1Subrequest === "function") countD1Subrequest();
+      const diag = await rawDb
+        .prepare(
+          "SELECT (SELECT COUNT(1) FROM user_devices WHERE user_hash = ?1 AND revoked_at IS NOT NULL AND revoked_at > ?2) AS recent_revocations, (SELECT COUNT(1) FROM user_devices WHERE user_hash = ?1 AND device_id = ?3 AND revoked_at IS NOT NULL) AS same_dev_revoked"
+        )
+        .bind(caller.user_hash, thirtyDaysAgo, deviceId)
+        .first();
+      if (Number(diag?.recent_revocations || 0) >= TP_V1_MAX_REVOCATIONS_30D) {
+        return tpV1JsonResponse(
+          request,
+          url,
+          env,
+          { ok: false, error: "REVOCATION_CHURN_LIMIT_EXCEEDED" },
+          403
+        );
+      }
+      if (Number(diag?.same_dev_revoked || 0) > 0) {
+        return tpV1JsonResponse(
+          request,
+          url,
+          env,
+          { ok: false, error: "DEVICE_ID_ALREADY_REVOKED" },
+          409
+        );
+      }
+      return tpV1JsonResponse(
+        request,
+        url,
+        env,
+        { ok: false, error: "BOOTSTRAP_ALREADY_COMPLETED" },
+        409
+      );
+    }
+
+    const bootstrappedKeyVersion1 = Boolean(
+      caller.role === "admin" && wrappedAppKey && Number(bootRes?.[1]?.meta?.changes ?? 0) === 1
+    );
+    const expiresAt = now + TP_V1_SESSION_TTL_MS;
+    const sessionToken = await tpV1SignToken(env, "tp1s", {
+      uh: caller.user_hash,
+      role: caller.role,
+      did: deviceId,
+      exp: expiresAt,
+    });
+
+    return tpV1JsonResponse(request, url, env, {
+      ok: true,
+      user_hash: caller.user_hash,
+      device_id: deviceId,
+      role: caller.role,
+      current_key_version: caller.current_key_version,
+      bootstrapped_key_version_1: bootstrappedKeyVersion1,
+      session_token: sessionToken,
+      expires_at: expiresAt,
+    });
+  }
+
+  // 6. 2-Step SAS Pairing: /api/v1/pairing/{start,lookup,commit,poll}
+  if (method === "POST" && pathname === "/api/v1/pairing/start") {
+    const rate = tpV1CheckIpRateLimit(request, "pairing_start", 10, 60000);
+    if (!rate.ok) {
+      return tpV1JsonResponse(
+        request,
+        url,
+        env,
+        { ok: false, error: "RATE_LIMIT_EXCEEDED" },
+        429,
+        { "Retry-After": String(rate.retryAfterSec) }
+      );
+    }
+    const rawDb = await tpV1GetReadyDb(env);
+    if (!rawDb) {
+      return tpV1JsonResponse(request, url, env, { ok: false, error: "D1_UNAVAILABLE" }, 503);
+    }
+    const parsedBody = await tpV1ReadJsonBodyLimited(request);
+    if (!parsedBody.ok) {
+      return tpV1JsonResponse(
+        request,
+        url,
+        env,
+        { ok: false, error: parsedBody.error, max_bytes: parsedBody.maxBytes },
+        parsedBody.status
+      );
+    }
+    const body = parsedBody.body;
+    const deviceId = String(body?.device_id || "").trim();
+    const platformRaw = String(body?.platform || "android_tv").trim();
+    const platform = ["web", "android_tv", "android_mobile"].includes(platformRaw)
+      ? platformRaw
+      : "android_tv";
+    const deviceName = String(body?.device_name || "Teleport TV").trim().slice(0, 64);
+    const devicePubKey = String(body?.device_pubkey_b64u || "").trim();
+    const deviceEncPubKey = String(
+      body?.device_enc_pub_key || body?.enc_pub_key || ""
+    ).trim();
+    const encKeySig = String(body?.enc_key_sig_b64u || "").trim();
+
+    if (!deviceId || !devicePubKey || !deviceEncPubKey || !encKeySig) {
+      return tpV1JsonResponse(
+        request,
+        url,
+        env,
+        { ok: false, error: "PAIRING_START_FIELDS_MISSING" },
+        400
+      );
+    }
+    if (!tpV1IsValidSafeId(deviceId)) {
+      return tpV1JsonResponse(
+        request,
+        url,
+        env,
+        { ok: false, error: "INVALID_DEVICE_ID" },
+        400
+      );
+    }
+    if (!tpV1IsValidX25519PubKeyB64u(deviceEncPubKey)) {
+      return tpV1JsonResponse(
+        request,
+        url,
+        env,
+        { ok: false, error: "INVALID_X25519_PUBLIC_KEY" },
+        400
+      );
+    }
+
+    const bindMsg = `TP_ENC_BIND:${deviceId}:${deviceEncPubKey}`;
+    const validBind = await tpV1VerifyEd25519B64u(devicePubKey, bindMsg, encKeySig);
+    if (!validBind) {
+      return tpV1JsonResponse(
+        request,
+        url,
+        env,
+        { ok: false, error: "INVALID_ENC_KEY_BIND_SIGNATURE" },
+        400
+      );
+    }
+
+    const now = Date.now();
+    const expiresAt = now + TP_V1_PAIRING_TTL_MS;
+    const pairingCode = tpV1GeneratePairingCode(8);
+    if (typeof countD1Subrequest === "function") countD1Subrequest();
+    await rawDb
+      .prepare(
+        "INSERT INTO pairing_sessions (pairing_code, device_id, platform, device_name, device_pubkey_b64u, device_enc_pub_key, enc_key_sig_b64u, phone_enc_pub_key, user_hash, wrapped_app_keys_b64u, wrapped_user_key_b64u, attempts, status, expires_at, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, '', '', '', '', 0, 'pending', ?8, ?9)"
+      )
+      .bind(
+        pairingCode,
+        deviceId,
+        platform,
+        deviceName,
+        devicePubKey,
+        deviceEncPubKey,
+        encKeySig,
+        expiresAt,
+        now
+      )
+      .run();
+
+    return tpV1JsonResponse(request, url, env, {
+      ok: true,
+      pairing_code: pairingCode,
+      status: "pending",
+      expires_at: expiresAt,
+      ttl_seconds: 120,
+      ttl_sec: 120,
+    });
+  }
+
+  if (method === "POST" && pathname === "/api/v1/pairing/lookup") {
+    const rl = tpV1CheckIpRateLimit(request, "pairing_lookup", 15, 60000);
+    if (!rl.ok) {
+      return tpV1JsonResponse(
+        request,
+        url,
+        env,
+        { ok: false, error: "RATE_LIMITED", retry_after_ms: rl.retryAfterSec * 1000 },
+        429,
+        { "Retry-After": String(rl.retryAfterSec) }
+      );
+    }
+    const rawDb = await tpV1GetReadyDb(env);
+    if (!rawDb) {
+      return tpV1JsonResponse(request, url, env, { ok: false, error: "D1_UNAVAILABLE" }, 503);
+    }
+    const parsedBody = await tpV1ReadJsonBodyLimited(request);
+    if (!parsedBody.ok) {
+      return tpV1JsonResponse(
+        request,
+        url,
+        env,
+        { ok: false, error: parsedBody.error, max_bytes: parsedBody.maxBytes },
+        parsedBody.status
+      );
+    }
+    const body = parsedBody.body;
+    const caller = await tpV1ResolveAuthenticatedCaller(request, env, rawDb, body);
+    if (!caller) {
+      return tpV1JsonResponse(request, url, env, { ok: false, error: "UNAUTHORIZED" }, 401);
+    }
+    if (caller.shadow_quarantine) {
+      return tpV1JsonResponse(request, url, env, { ok: false, error: "ACCOUNT_RESTRICTED" }, 403);
+    }
+
+    const pairingCode = String(body?.pairing_code || "")
+      .trim()
+      .toUpperCase();
+    const phoneEncPubKey = String(body?.phone_enc_pub_key || "").trim();
+    if (!pairingCode || !phoneEncPubKey) {
+      return tpV1JsonResponse(
+        request,
+        url,
+        env,
+        { ok: false, error: "PAIRING_LOOKUP_FIELDS_MISSING" },
+        400
+      );
+    }
+    if (!tpV1IsValidX25519PubKeyB64u(phoneEncPubKey)) {
+      return tpV1JsonResponse(
+        request,
+        url,
+        env,
+        { ok: false, error: "INVALID_X25519_PUBLIC_KEY" },
+        400
+      );
+    }
+
+    const now = Date.now();
+    if (typeof countD1Subrequest === "function") countD1Subrequest();
+    const session = await rawDb
+      .prepare("SELECT * FROM pairing_sessions WHERE pairing_code = ?1")
+      .bind(pairingCode)
+      .first();
+
+    if (!session || Number(session.expires_at || 0) < now || session.status === "expired") {
+      return tpV1JsonResponse(
+        request,
+        url,
+        env,
+        { ok: false, error: "PAIRING_SESSION_EXPIRED" },
+        410
+      );
+    }
+    if (Number(session.attempts || 0) >= TP_V1_PAIRING_MAX_ATTEMPTS) {
+      if (typeof countD1Subrequest === "function") countD1Subrequest();
+      await rawDb
+        .prepare("UPDATE pairing_sessions SET status = 'expired' WHERE pairing_code = ?1 AND status != 'approved'")
+        .bind(pairingCode)
+        .run();
+      return tpV1JsonResponse(
+        request,
+        url,
+        env,
+        { ok: false, error: "PAIRING_MAX_ATTEMPTS_EXCEEDED" },
+        429
+      );
+    }
+    if (session.status !== "pending" && session.user_hash !== caller.user_hash) {
+      if (typeof countD1Subrequest === "function") countD1Subrequest();
+      await rawDb
+        .prepare(
+          "UPDATE pairing_sessions SET attempts = attempts + 1, status = CASE WHEN attempts + 1 >= ?2 AND status != 'approved' THEN 'expired' ELSE status END WHERE pairing_code = ?1"
+        )
+        .bind(pairingCode, TP_V1_PAIRING_MAX_ATTEMPTS)
+        .run();
+      return tpV1JsonResponse(
+        request,
+        url,
+        env,
+        { ok: false, error: "PAIRING_SESSION_CLAIMED" },
+        409
+      );
+    }
+
+    if (typeof countD1Subrequest === "function") countD1Subrequest();
+    const claimRes = await rawDb
+      .prepare(
+        "UPDATE pairing_sessions SET phone_enc_pub_key = ?1, user_hash = ?2, status = 'sas_ready', attempts = attempts + 1 WHERE pairing_code = ?3 AND expires_at >= ?4 AND attempts < ?5 AND (status = 'pending' OR (status = 'sas_ready' AND user_hash = ?2))"
+      )
+      .bind(phoneEncPubKey, caller.user_hash, pairingCode, now, TP_V1_PAIRING_MAX_ATTEMPTS)
+      .run();
+    if (Number(claimRes?.meta?.changes ?? 0) !== 1) {
+      if (typeof countD1Subrequest === "function") countD1Subrequest();
+      const latestSession = await rawDb
+        .prepare("SELECT status, expires_at, attempts FROM pairing_sessions WHERE pairing_code = ?1")
+        .bind(pairingCode)
+        .first();
+      if (
+        !latestSession ||
+        Number(latestSession.expires_at || 0) < now ||
+        latestSession.status === "expired"
+      ) {
+        return tpV1JsonResponse(
+          request,
+          url,
+          env,
+          { ok: false, error: "PAIRING_SESSION_EXPIRED" },
+          410
+        );
+      }
+      if (Number(latestSession.attempts || 0) >= TP_V1_PAIRING_MAX_ATTEMPTS) {
+        if (typeof countD1Subrequest === "function") countD1Subrequest();
+        await rawDb
+          .prepare("UPDATE pairing_sessions SET status = 'expired' WHERE pairing_code = ?1 AND status != 'approved'")
+          .bind(pairingCode)
+          .run();
+        return tpV1JsonResponse(
+          request,
+          url,
+          env,
+          { ok: false, error: "PAIRING_MAX_ATTEMPTS_EXCEEDED" },
+          429
+        );
+      }
+      return tpV1JsonResponse(
+        request,
+        url,
+        env,
+        { ok: false, error: "PAIRING_SESSION_CLAIMED" },
+        409
+      );
+    }
+
+    return tpV1JsonResponse(request, url, env, {
+      ok: true,
+      pairing_code: pairingCode,
+      status: "sas_ready",
+      device_id: session.device_id,
+      device_name: session.device_name || "",
+      platform: session.platform || "android_tv",
+      device_pubkey_b64u: session.device_pubkey_b64u,
+      device_enc_pub_key: session.device_enc_pub_key,
+      enc_key_sig_b64u: session.enc_key_sig_b64u,
+      user_hash: caller.user_hash,
+      current_key_version: caller.current_key_version,
+    });
+  }
