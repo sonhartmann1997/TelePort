@@ -39,6 +39,7 @@
       function getTopTpVaultOverlayClient() {
         return (
           document.getElementById("tpSecureContextGuardModal") ||
+          document.getElementById("tpTofuDiagnosisModalOverlay") ||
           document.getElementById("tpEmergencyVaultConfigOverlay") ||
           document.getElementById("tpLocalTmdbFallbackOverlay") ||
           document.getElementById("tpMtprotoLoginModalOverlay") ||
@@ -724,6 +725,7 @@
           return _spatialVisibleFocusablesCache;
         }
         const secureCtxGuardEl = document.getElementById("tpSecureContextGuardModal");
+        const tofuDiagEl = document.getElementById("tpTofuDiagnosisModalOverlay");
         const emergencyCfgEl = document.getElementById("tpEmergencyVaultConfigOverlay");
         const localTmdbFallbackEl = document.getElementById("tpLocalTmdbFallbackOverlay");
         const mtprotoLoginEl = document.getElementById("tpMtprotoLoginModalOverlay");
@@ -777,8 +779,10 @@
         );
         const scopeRoot = secureCtxGuardEl
           ? secureCtxGuardEl
-          : (dialogEl && dialogEl.firstElementChild)
-            ? dialogEl
+          : tofuDiagEl
+            ? tofuDiagEl
+            : (dialogEl && dialogEl.firstElementChild)
+              ? dialogEl
             : topVaultOverlayEl
               ? topVaultOverlayEl
               : isManual900mActive

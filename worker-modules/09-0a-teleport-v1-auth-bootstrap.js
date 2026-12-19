@@ -1546,10 +1546,6 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
         { "Retry-After": String(tmaRl.retryAfterSec) }
       );
     }
-    const rawDb = await tpV1GetReadyDb(env);
-    if (!rawDb) {
-      return tpV1JsonResponse(request, url, env, { ok: false, error: "D1_UNAVAILABLE" }, 503);
-    }
     const parsedBody = await tpV1ReadJsonBodyLimited(request);
     if (!parsedBody.ok) {
       return tpV1JsonResponse(
@@ -1569,33 +1565,6 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
     ).trim();
     const botToken = env?.BOT_TOKEN || env?.TELEGRAM_BOT_TOKEN || "";
     const verifiedTg = initDataRaw ? await tpV1VerifyTelegramInitData(initDataRaw, botToken, 300) : null;
-    if (verifiedTg) {
-      const tmaNow = Date.now();
-      const tmaReplayNonce = `tma:${await tpV1Sha256Hex(initDataRaw)}`;
-      try {
-        if (typeof countD1Subrequest === "function") countD1Subrequest();
-        await rawDb
-          .prepare(
-            "INSERT INTO admin_nonces (nonce, admin_user_hash, expires_at, created_at) VALUES (?1, 'tma', ?2, ?3)"
-          )
-          .bind(tmaReplayNonce, tmaNow + 360000, tmaNow)
-          .run();
-      } catch (err) {
-        if (tpV1IsD1DailyWriteLimitError(err)) {
-          return tpV1D1DailyWriteLimitResponse(request, url, env);
-        }
-        if (tpV1IsD1UniqueConstraintError(err)) {
-          return tpV1JsonResponse(
-            request,
-            url,
-            env,
-            { ok: false, error: "TMA_INIT_DATA_REPLAYED" },
-            409
-          );
-        }
-        return tpV1D1UnavailableResponse(request, url, env);
-      }
-    }
     let verifiedTelegramId = verifiedTg ? String(verifiedTg.telegramId) : "";
     if (!verifiedTelegramId && typeof verifyTmaSessionToken === "function") {
       const authHdr = String(request.headers.get("Authorization") || "").trim();
@@ -1622,6 +1591,38 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
         { ok: false, error: "INVALID_TELEGRAM_INIT_DATA" },
         401
       );
+    }
+
+    const rawDb = await tpV1GetReadyDb(env);
+    if (!rawDb) {
+      return tpV1JsonResponse(request, url, env, { ok: false, error: "D1_UNAVAILABLE" }, 503);
+    }
+    if (verifiedTg) {
+      const tmaNow = Date.now();
+      const tmaReplayNonce = `tma:${await tpV1Sha256Hex(initDataRaw)}`;
+      try {
+        if (typeof countD1Subrequest === "function") countD1Subrequest();
+        await rawDb
+          .prepare(
+            "INSERT INTO admin_nonces (nonce, admin_user_hash, expires_at, created_at) VALUES (?1, 'tma', ?2, ?3)"
+          )
+          .bind(tmaReplayNonce, tmaNow + 360000, tmaNow)
+          .run();
+      } catch (err) {
+        if (tpV1IsD1DailyWriteLimitError(err)) {
+          return tpV1D1DailyWriteLimitResponse(request, url, env);
+        }
+        if (tpV1IsD1UniqueConstraintError(err)) {
+          return tpV1JsonResponse(
+            request,
+            url,
+            env,
+            { ok: false, error: "TMA_INIT_DATA_REPLAYED" },
+            409
+          );
+        }
+        return tpV1D1UnavailableResponse(request, url, env);
+      }
     }
 
     const userHash = await tpV1ComputeUserHash(env, verifiedTelegramId);
@@ -1740,10 +1741,6 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
         { "Retry-After": String(bootRl.retryAfterSec) }
       );
     }
-    const rawDb = await tpV1GetReadyDb(env);
-    if (!rawDb) {
-      return tpV1JsonResponse(request, url, env, { ok: false, error: "D1_UNAVAILABLE" }, 503);
-    }
     const parsedBody = await tpV1ReadJsonBodyLimited(request);
     if (!parsedBody.ok) {
       return tpV1JsonResponse(
@@ -1755,6 +1752,22 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
       );
     }
     const body = parsedBody.body;
+    const hasBodyAuth = Boolean(
+      String(
+        body?.initData ||
+          body?.init_data ||
+          body?.session_token ||
+          body?.tma_session_token ||
+          ""
+      ).trim()
+    );
+    if (!tpV1HasAnyAuthHeader(request) && !hasBodyAuth) {
+      return tpV1JsonResponse(request, url, env, { ok: false, error: "UNAUTHORIZED" }, 401);
+    }
+    const rawDb = await tpV1GetReadyDb(env);
+    if (!rawDb) {
+      return tpV1JsonResponse(request, url, env, { ok: false, error: "D1_UNAVAILABLE" }, 503);
+    }
     const caller = await tpV1ResolveAuthenticatedCaller(request, env, rawDb, body);
     if (!caller) {
       return tpV1JsonResponse(request, url, env, { ok: false, error: "UNAUTHORIZED" }, 401);

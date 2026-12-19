@@ -319,8 +319,12 @@ export interface CatalogSyncProgressState {
   upsertedInRun: number;
   currentRev: number;
   headRev: number;
+  totalEstimate?: number;
   percent: number;
   isInitialSync: boolean;
+  errorCode?: string | null;
+  kcommitMismatchCount?: number;
+  errorMessage?: string;
 }
 
 export interface CatalogSyncResult {
@@ -339,6 +343,9 @@ export interface CatalogSyncResult {
   incomplete?: boolean;
   headRev?: number;
   error?: string;
+  errorCode?: string;
+  kcommitMismatch?: boolean;
+  kcommitMismatchCount?: number;
 }
 
 export interface StreamChunkManifest {
@@ -1251,8 +1258,12 @@ export class TelePortCatalogSyncEngine {
     upsertedInRun: 0,
     currentRev: 0,
     headRev: 0,
+    totalEstimate: 0,
     percent: 0,
     isInitialSync: false,
+    errorCode: null,
+    kcommitMismatchCount: 0,
+    errorMessage: '',
   };
   private userStatePullInFlight: Promise<{
     ok: boolean;
@@ -2062,13 +2073,22 @@ export class TelePortCatalogSyncEngine {
         upsertedInRun: 0,
         currentRev: cursorRev,
         headRev: 0,
+        totalEstimate: 0,
         percent: 2,
         isInitialSync: true,
+        errorCode: null,
+        kcommitMismatchCount: 0,
+        errorMessage: '',
       });
     }
 
+    const KCOMMIT_MISMATCH_ABORT_THRESHOLD = 5;
+    const KCOMMIT_MISMATCH_USER_MESSAGE =
+      'Der gelieferte Schlüssel passt nicht zur verschlüsselten Datenbank — bitte im Setup Studio das passende Key-Backup prüfen';
     let finalBlockedByMissingKey = false;
     let finalMissingKeyVersion = 0;
+    let kcommitMismatchCount = 0;
+    let lastTotalEstimate = 0;
 
     try {
       while (pageIndex < MAX_PAGES) {
@@ -2185,6 +2205,8 @@ export class TelePortCatalogSyncEngine {
           ok?: boolean;
           db_epoch_id?: string;
           catalog_head_rev?: number;
+          total_count?: number;
+          catalog_total?: number;
           head_etag?: string;
           current_key_version?: number;
           rows?: CatalogSyncRow[];
@@ -2210,6 +2232,12 @@ export class TelePortCatalogSyncEngine {
 
         if (typeof payload.catalog_head_rev === 'number' && Number.isFinite(payload.catalog_head_rev) && payload.catalog_head_rev > 0) {
           lastHeadRev = Math.max(lastHeadRev, payload.catalog_head_rev);
+        }
+        const serverTotalHint = Number(payload.total_count ?? payload.catalog_total ?? 0);
+        if (Number.isFinite(serverTotalHint) && serverTotalHint > 0) {
+          lastTotalEstimate = Math.max(lastTotalEstimate, Math.round(serverTotalHint));
+        } else if (lastHeadRev > 0) {
+          lastTotalEstimate = Math.max(lastTotalEstimate, lastHeadRev);
         }
 
         const serverEpoch = String(payload.db_epoch_id || headerEpoch || '').trim();
@@ -2238,9 +2266,11 @@ export class TelePortCatalogSyncEngine {
         let blockedByMissingKey = false;
         let missingKeyVersion = 0;
         let decryptFailureCount = 0;
+        let abortedByKcommitMismatch = false;
         let nonDeletedEncryptedRows = 0;
         let pageCursorRev = cursorRev;
         let pageCursorId = cursorId;
+        let processedInPage = 0;
 
         const resolveRowKeyBytes = async (kv: number): Promise<Uint8Array | null> => {
           try {
@@ -2322,8 +2352,18 @@ export class TelePortCatalogSyncEngine {
               this.catalogMap.set(mediaId, entry);
               totalUpserted++;
               rowProcessedSafely = true;
-            } catch (_decryptErr) {
+            } catch (decryptErr) {
               decryptFailureCount++;
+              const errMsg = String(
+                decryptErr instanceof Error ? decryptErr.message : decryptErr || ''
+              );
+              if (errMsg.includes('GCM_V2_KCOMMIT_MISMATCH')) {
+                kcommitMismatchCount++;
+                if (kcommitMismatchCount >= KCOMMIT_MISMATCH_ABORT_THRESHOLD) {
+                  abortedByKcommitMismatch = true;
+                  break;
+                }
+              }
             } finally {
               rowKeyCopy.fill(0);
             }
@@ -2336,6 +2376,72 @@ export class TelePortCatalogSyncEngine {
             pageCursorRev = revId;
             pageCursorId = mediaId;
           }
+
+          processedInPage++;
+          if (processedInPage % 40 === 0 && !abortedByKcommitMismatch) {
+            const effectiveTotal = Math.max(this.catalogMap.size, lastTotalEstimate, lastHeadRev);
+            const livePct =
+              lastHeadRev > 0
+                ? Math.min(99, Math.max(2, Math.round((pageCursorRev / lastHeadRev) * 100)))
+                : effectiveTotal > 0
+                  ? Math.min(99, Math.max(2, Math.round((this.catalogMap.size / effectiveTotal) * 100)))
+                  : Math.min(95, Math.max(5, pageIndex * 15));
+            this.emitSyncProgress({
+              active: true,
+              phase: 'decrypting',
+              loadedCount: this.catalogMap.size,
+              upsertedInRun: totalUpserted,
+              currentRev: pageCursorRev,
+              headRev: lastHeadRev,
+              totalEstimate: effectiveTotal,
+              percent: livePct,
+              isInitialSync,
+              errorCode: null,
+              kcommitMismatchCount: 0,
+              errorMessage: '',
+            });
+          }
+        }
+
+        if (abortedByKcommitMismatch) {
+          await Promise.all([
+            this.setMetaValue('catalog_etag', ''),
+            this.setMetaValue('catalog_sync_incomplete', true),
+          ]);
+          this.emitSyncProgress({
+            active: false,
+            phase: 'error',
+            loadedCount: this.catalogMap.size,
+            upsertedInRun: totalUpserted,
+            currentRev: cursorRev,
+            headRev: lastHeadRev,
+            totalEstimate: Math.max(this.catalogMap.size, lastTotalEstimate, lastHeadRev),
+            percent: 0,
+            isInitialSync,
+            errorCode: 'GCM_V2_KCOMMIT_MISMATCH',
+            kcommitMismatchCount,
+            errorMessage: KCOMMIT_MISMATCH_USER_MESSAGE,
+          });
+          const mismatchResult: CatalogSyncResult = {
+            ok: false,
+            offline: false,
+            notModified: false,
+            epochReset: epochResetOccurred,
+            dbEpochId,
+            upserted: totalUpserted,
+            deleted: totalDeleted,
+            totalLocal: this.catalogMap.size,
+            cursorRev,
+            cursorId,
+            incomplete: true,
+            headRev: lastHeadRev || cursorRev,
+            error: KCOMMIT_MISMATCH_USER_MESSAGE,
+            errorCode: 'GCM_V2_KCOMMIT_MISMATCH',
+            kcommitMismatch: true,
+            kcommitMismatchCount,
+          };
+          this.dispatchCatalogSyncedEvent(mismatchResult);
+          return mismatchResult;
         }
 
         // Wenn sämtliche verschlüsselten Zeilen einer Seite nicht entschlüsselt werden konnten (z. B. falscher Key),
@@ -2385,8 +2491,12 @@ export class TelePortCatalogSyncEngine {
             upsertedInRun: totalUpserted,
             currentRev: cursorRev,
             headRev: lastHeadRev,
+            totalEstimate: Math.max(this.catalogMap.size, lastTotalEstimate, lastHeadRev),
             percent: lastHeadRev > 0 ? Math.min(99, Math.round((cursorRev / lastHeadRev) * 100)) : 0,
             isInitialSync,
+            errorCode: null,
+            kcommitMismatchCount: 0,
+            errorMessage: '',
           });
           break;
         }
@@ -2449,6 +2559,7 @@ export class TelePortCatalogSyncEngine {
             : Math.min(95, Math.max(10, pageIndex * 15));
 
         if (!doneNow) {
+          const effectiveTotal = Math.max(this.catalogMap.size, lastTotalEstimate, lastHeadRev);
           this.emitSyncProgress({
             active: true,
             phase: 'decrypting',
@@ -2456,8 +2567,12 @@ export class TelePortCatalogSyncEngine {
             upsertedInRun: totalUpserted,
             currentRev: cursorRev,
             headRev: lastHeadRev,
+            totalEstimate: effectiveTotal,
             percent: computedPercent,
             isInitialSync,
+            errorCode: null,
+            kcommitMismatchCount: 0,
+            errorMessage: '',
           });
         } else {
           const headRev =
@@ -2490,8 +2605,12 @@ export class TelePortCatalogSyncEngine {
           upsertedInRun: totalUpserted,
           currentRev: cursorRev,
           headRev: Math.max(lastHeadRev, cursorRev),
+          totalEstimate: Math.max(this.catalogMap.size, lastTotalEstimate, lastHeadRev, cursorRev),
           percent: 100,
           isInitialSync,
+          errorCode: null,
+          kcommitMismatchCount: 0,
+          errorMessage: '',
         });
       }
 

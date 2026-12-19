@@ -945,28 +945,49 @@
 
       const TELEPORT_V1_PAGE_SIZE = 40;
       let _tpV1SearchResultCache = { key: "", entries: [] };
+      let _tpV1DiscoverResultCache = { key: "", entries: [] };
 
       function sortTelePortV1RawEntriesClient(entries, sortMode, viewMode) {
         const rawMode = String(sortMode || "default").toLowerCase();
         const vm = String(viewMode || (state && state.mode) || "trend").toLowerCase();
+        const isOnlyVipSort = Boolean(state && state.settings && state.settings.onlyVipStreams);
         const mode = rawMode === "dir_asc"
           ? ((vm === "top" || vm === "gems" || vm === "secret")
               ? "rating_asc"
-              : ((vm === "new" || vm === "now_playing") ? "year_asc" : "pop_asc"))
-          : rawMode;
+              : ((vm === "new" || vm === "now_playing") ? "year_asc" : (isOnlyVipSort ? "added_asc" : "pop_asc")))
+          : (rawMode === "default"
+              ? ((vm === "top" || vm === "gems" || vm === "secret")
+                  ? "rating_desc"
+                  : ((vm === "new" || vm === "now_playing")
+                      ? "year_desc"
+                      : (vm === "pop" ? "pop_desc" : (isOnlyVipSort ? "added_desc" : "pop_desc"))))
+              : rawMode);
         const getEntryYear = (m) => Number(m.year || String(m.release_date || m.first_air_date || "").slice(0, 4) || 0);
+        const getEntryDateStr = (m) => String(m.release_date || m.first_air_date || (m.year ? (String(m.year) + "-01-01") : "") || "");
         const getEntryPop = (e, m) => Number(m.popularity || m.vote_count || e.updated_at || m.updated_at || 0);
         const getEntryAdded = (e, m) => Number(e.updated_at || m.updated_at || e.added_at || m.added_at || 0);
         entries.sort((a, b) => {
           const ma = (a && a.meta && typeof a.meta === "object") ? a.meta : {};
           const mb = (b && b.meta && typeof b.meta === "object") ? b.meta : {};
-          if (mode === "rating" || mode === "rating_desc") return (Number(mb.vote_average) || 0) - (Number(ma.vote_average) || 0);
-          if (mode === "rating_asc") return (Number(ma.vote_average) || 0) - (Number(mb.vote_average) || 0);
-          if (mode === "year" || mode === "year_desc" || mode === "newest") return getEntryYear(mb) - getEntryYear(ma);
+          if (mode === "rating" || mode === "rating_desc") {
+            const diff = (Number(mb.vote_average) || 0) - (Number(ma.vote_average) || 0);
+            return diff !== 0 ? diff : (getEntryPop(b, mb) - getEntryPop(a, ma));
+          }
+          if (mode === "rating_asc") {
+            const va = Number(ma.vote_average) || 99;
+            const vb = Number(mb.vote_average) || 99;
+            const diff = va - vb;
+            return diff !== 0 ? diff : (getEntryPop(a, ma) - getEntryPop(b, mb));
+          }
+          if (mode === "year" || mode === "year_desc" || mode === "newest") {
+            const cmp = getEntryDateStr(mb).localeCompare(getEntryDateStr(ma));
+            return cmp !== 0 ? cmp : (getEntryYear(mb) - getEntryYear(ma));
+          }
           if (mode === "year_asc" || mode === "oldest") {
             const ya = getEntryYear(ma) || 9999;
             const yb = getEntryYear(mb) || 9999;
-            return ya - yb;
+            if (ya !== yb) return ya - yb;
+            return (getEntryDateStr(ma) || "9999-99-99").localeCompare(getEntryDateStr(mb) || "9999-99-99");
           }
           if (mode === "pop_desc") return getEntryPop(b, mb) - getEntryPop(a, ma);
           if (mode === "pop_asc") return getEntryPop(a, ma) - getEntryPop(b, mb);
@@ -1038,11 +1059,35 @@
           ? eraList.filter(e => e && excErasRaw.includes(e.id))
           : [];
 
+        const normalizeFskNumClient = (rawVal) => {
+          const m = String(rawVal || "").match(/(?:fsk\\s*)?(0|6|12|16|18)\\b/i);
+          return m ? m[1] : "";
+        };
+        const incFskSet = new Set(filtersOn && Array.isArray(s.includedFsk) ? s.includedFsk.map(normalizeFskNumClient).filter(Boolean) : []);
+        const excFskSet = new Set(filtersOn && Array.isArray(s.excludedFsk) ? s.excludedFsk.map(normalizeFskNumClient).filter(Boolean) : []);
+        for (const f of incFskSet) excFskSet.delete(f);
+
+        const studioOpts = (typeof STUDIO_OPTIONS_CLIENT !== "undefined" && Array.isArray(STUDIO_OPTIONS_CLIENT)) ? STUDIO_OPTIONS_CLIENT : [];
+        const incStudioIdsRaw = filtersOn && Array.isArray(s.includedStudios) ? s.includedStudios : [];
+        const excStudioIdsRaw = filtersOn && Array.isArray(s.excludedStudios) ? s.excludedStudios : [];
+        const incStudioOpts = incStudioIdsRaw.length > 0 ? studioOpts.filter(st => st && incStudioIdsRaw.includes(st.id)) : [];
+        const excStudioOpts = excStudioIdsRaw.length > 0 ? studioOpts.filter(st => st && excStudioIdsRaw.includes(st.id)) : [];
+
+        const platOpts = (typeof PLATFORM_OPTIONS_CLIENT !== "undefined" && Array.isArray(PLATFORM_OPTIONS_CLIENT)) ? PLATFORM_OPTIONS_CLIENT : [];
+        const normPlatFn = typeof normalizePlatformIdClient === "function" ? normalizePlatformIdClient : (v => String(v || ""));
+        const incPlatIdsRaw = filtersOn && Array.isArray(s.includedPlatforms) ? s.includedPlatforms.map(normPlatFn) : [];
+        const excPlatIdsRaw = filtersOn && Array.isArray(s.excludedPlatforms) ? s.excludedPlatforms.map(normPlatFn) : [];
+        const incPlatOpts = incPlatIdsRaw.length > 0 ? platOpts.filter(pl => pl && incPlatIdsRaw.includes(pl.id)) : [];
+        const excPlatOpts = excPlatIdsRaw.length > 0 ? platOpts.filter(pl => pl && excPlatIdsRaw.includes(pl.id)) : [];
+
         const hasAnyFilter = Boolean(
           !showUnreleased ||
           movieG.inc.ids.size > 0 || movieG.inc.names.size > 0 || movieG.exc.ids.size > 0 || movieG.exc.names.size > 0 ||
           seriesG.inc.ids.size > 0 || seriesG.inc.names.size > 0 || seriesG.exc.ids.size > 0 || seriesG.exc.names.size > 0 ||
-          incEraRanges.length > 0 || excEraRanges.length > 0
+          incEraRanges.length > 0 || excEraRanges.length > 0 ||
+          incFskSet.size > 0 || excFskSet.size > 0 ||
+          incStudioOpts.length > 0 || excStudioOpts.length > 0 ||
+          incPlatOpts.length > 0 || excPlatOpts.length > 0
         );
         if (!hasAnyFilter) return null;
 
@@ -1080,6 +1125,47 @@
               if (hitExc) return false;
             }
           }
+          if (incFskSet.size > 0 || excFskSet.size > 0) {
+            const entryFsk = normalizeFskNumClient(meta.fsk || meta.certification || "");
+            if (entryFsk) {
+              if (incFskSet.size > 0 && !incFskSet.has(entryFsk)) return false;
+              if (excFskSet.size > 0 && excFskSet.has(entryFsk)) return false;
+            } else if (incFskSet.size > 0) {
+              return false;
+            }
+          }
+          if (incStudioOpts.length > 0 || excStudioOpts.length > 0) {
+            const stList = Array.isArray(meta.studiosList) ? meta.studiosList : (Array.isArray(meta.production_companies) ? meta.production_companies : []);
+            const stIds = new Set([
+              ...(Array.isArray(meta.companyIds) ? meta.companyIds.map(Number) : []),
+              ...stList.map(x => Number(x && typeof x === "object" ? x.id : x))
+            ].filter(n => Number.isFinite(n) && n > 0));
+            const stText = (String(meta.studios || "") + " " + stList.map(x => (x && typeof x === "object" ? (x.name || "") : "")).join(" ")).toLowerCase().trim();
+            const hasStudioMeta = stIds.size > 0 || stText.length > 0;
+            const matchSt = (opt) => {
+              if (Array.isArray(opt.companyIds) && opt.companyIds.some(cid => stIds.has(Number(cid)))) return true;
+              const matchWords = Array.isArray(opt.match) ? opt.match : [String(opt.label || opt.id || "").toLowerCase()];
+              return Boolean(stText && matchWords.some(w => w && stText.includes(String(w).toLowerCase())));
+            };
+            if (hasStudioMeta) {
+              if (excStudioOpts.length > 0 && excStudioOpts.some(matchSt)) return false;
+              if (incStudioOpts.length > 0 && !incStudioOpts.some(matchSt)) return false;
+            }
+          }
+          if (incPlatOpts.length > 0 || excPlatOpts.length > 0) {
+            const pIds = new Set((Array.isArray(meta.providerIds) ? meta.providerIds : []).map(Number).filter(n => Number.isFinite(n) && n > 0));
+            const pText = String(meta.allProviders || meta.providers || "").toLowerCase().trim();
+            const hasProvMeta = pIds.size > 0 || pText.length > 0;
+            const matchPl = (opt) => {
+              if (Array.isArray(opt.providerIds) && opt.providerIds.some(pid => pIds.has(Number(pid)))) return true;
+              const matchWords = Array.isArray(opt.match) ? opt.match : [String(opt.label || opt.id || "").toLowerCase()];
+              return Boolean(pText && matchWords.some(w => w && pText.includes(String(w).toLowerCase())));
+            };
+            if (hasProvMeta) {
+              if (excPlatOpts.length > 0 && excPlatOpts.some(matchPl)) return false;
+              if (incPlatOpts.length > 0 && !incPlatOpts.some(matchPl)) return false;
+            }
+          }
           return true;
         };
       }
@@ -1102,54 +1188,75 @@
         const targetType = targetTc === "s" ? "tv" : "movie";
         const activeGenreIdStr = String(genreId || "all").trim();
         const activeGenreNum = activeGenreIdStr !== "all" ? Number(activeGenreIdStr) : 0;
-        const genreMap = targetTc === "s"
-          ? (typeof SERIES_GENRES_CLIENT === "object" && SERIES_GENRES_CLIENT ? SERIES_GENRES_CLIENT : {})
-          : (typeof MOVIE_GENRES_CLIENT === "object" && MOVIE_GENRES_CLIENT ? MOVIE_GENRES_CLIENT : {});
-        let activeGenreName = "";
-        if (activeGenreNum > 0) {
-          for (const [gNameRaw, gIdRaw] of Object.entries(genreMap)) {
-            if (Number(gIdRaw) === activeGenreNum) {
-              activeGenreName = String(gNameRaw || "").trim().toLowerCase();
-              break;
-            }
-          }
-        }
-        const userFilterMatcher = buildTelePortV1UserFilterMatcherClient(Boolean(bypass));
         const requirePlayableSources = Boolean(
           (opts && opts.onlyPlayableSources) ||
           (!bypass && state && state.settings && state.settings.onlyVipStreams)
         );
+        const curViewMode = String((state && state.mode) || "trend").toLowerCase();
+        const curFilterHash = bypass
+          ? "bypass"
+          : (typeof buildClientFilterHashForCacheClient === "function" ? buildClientFilterHashForCacheClient(true) : "def");
+        const discoverCacheKey = [
+          rawEntries.length,
+          targetTc,
+          activeGenreIdStr,
+          curViewMode,
+          String(sort || "default"),
+          requirePlayableSources ? "1" : "0",
+          curFilterHash
+        ].join("|");
 
-        const matchedEntries = [];
-        for (const entry of rawEntries) {
-          if (!entry || !entry.tmdb_id) continue;
-          if (requirePlayableSources && typeof hasTelePortV1PlayableSourcesClient === "function" && !hasTelePortV1PlayableSourcesClient(entry)) {
-            continue;
+        let matchedEntries = null;
+        if (_tpV1DiscoverResultCache.key === discoverCacheKey && Array.isArray(_tpV1DiscoverResultCache.entries)) {
+          matchedEntries = _tpV1DiscoverResultCache.entries;
+        } else {
+          const genreMap = targetTc === "s"
+            ? (typeof SERIES_GENRES_CLIENT === "object" && SERIES_GENRES_CLIENT ? SERIES_GENRES_CLIENT : {})
+            : (typeof MOVIE_GENRES_CLIENT === "object" && MOVIE_GENRES_CLIENT ? MOVIE_GENRES_CLIENT : {});
+          let activeGenreName = "";
+          if (activeGenreNum > 0) {
+            for (const [gNameRaw, gIdRaw] of Object.entries(genreMap)) {
+              if (Number(gIdRaw) === activeGenreNum) {
+                activeGenreName = String(gNameRaw || "").trim().toLowerCase();
+                break;
+              }
+            }
           }
-          const entryType =
-            entry.media_type === "tv" ||
-            String(entry.media_id || "").startsWith("tv_") ||
-            String(entry.media_id || "").startsWith("s_")
-              ? "tv"
-              : "movie";
-          if (entryType !== targetType) continue;
-          if (!bypass && activeGenreIdStr !== "all") {
-            const meta = (entry.meta && typeof entry.meta === "object") ? entry.meta : {};
-            const gIds = Array.isArray(meta.genre_ids) ? meta.genre_ids : [];
-            const hasGenreId = activeGenreNum > 0 && gIds.some(g => Number(g) === activeGenreNum);
-            const gStr = Array.isArray(meta.genres)
-              ? meta.genres.map(g => (g && typeof g === "object" ? (g.name || "") : String(g || ""))).join(", ")
-              : String(meta.genres || "");
-            const hasGenreName = Boolean(activeGenreName && gStr.toLowerCase().includes(activeGenreName));
-            if (!hasGenreId && !hasGenreName) continue;
+          const userFilterMatcher = buildTelePortV1UserFilterMatcherClient(Boolean(bypass));
+          matchedEntries = [];
+          for (const entry of rawEntries) {
+            if (!entry || !entry.tmdb_id) continue;
+            if (requirePlayableSources && typeof hasTelePortV1PlayableSourcesClient === "function" && !hasTelePortV1PlayableSourcesClient(entry)) {
+              continue;
+            }
+            const entryType =
+              entry.media_type === "tv" ||
+              String(entry.media_id || "").startsWith("tv_") ||
+              String(entry.media_id || "").startsWith("s_")
+                ? "tv"
+                : "movie";
+            if (entryType !== targetType) continue;
+            if (!bypass && activeGenreIdStr !== "all") {
+              const meta = (entry.meta && typeof entry.meta === "object") ? entry.meta : {};
+              const gIds = Array.isArray(meta.genre_ids) ? meta.genre_ids : [];
+              const hasGenreId = activeGenreNum > 0 && gIds.some(g => Number(g) === activeGenreNum);
+              const gStr = Array.isArray(meta.genres)
+                ? meta.genres.map(g => (g && typeof g === "object" ? (g.name || "") : String(g || ""))).join(", ")
+                : String(meta.genres || "");
+              const hasGenreName = Boolean(activeGenreName && gStr.toLowerCase().includes(activeGenreName));
+              if (!hasGenreId && !hasGenreName) continue;
+            }
+            if (userFilterMatcher && !userFilterMatcher(entry, targetTc)) continue;
+            matchedEntries.push(entry);
           }
-          if (userFilterMatcher && !userFilterMatcher(entry, targetTc)) continue;
-          matchedEntries.push(entry);
+          if (matchedEntries.length > 1) {
+            sortTelePortV1RawEntriesClient(matchedEntries, sort, curViewMode);
+          }
+          _tpV1DiscoverResultCache = { key: discoverCacheKey, entries: matchedEntries };
         }
 
         const totalResults = matchedEntries.length;
         if (totalResults === 0) return emptyRes;
-        sortTelePortV1RawEntriesClient(matchedEntries, sort, state && state.mode);
 
         const totalPages = Math.max(1, Math.ceil(totalResults / safePageSize));
         const startIdx = (safePage - 1) * safePageSize;
@@ -1369,11 +1476,14 @@
       window.getMatchingTelePortV1SearchItemsClient = getMatchingTelePortV1SearchItemsClient;
 
       function gentlyRefreshDiscoverPageOneAfterV1SyncClient() {
+        _tpV1DiscoverResultCache = { key: "", entries: [] };
+        _tpV1SearchResultCache = { key: "", entries: [] };
         if (typeof window === "undefined" || typeof document === "undefined") return;
         if (state.currentView !== "discover") return;
         if (document.getElementById("modalRoot")?.firstElementChild) return;
         const currentList = Array.isArray(state.items) ? state.items : [];
         const fallbackType = state.type || "m";
+        const isOnlyVipSyncNow = Boolean(!state.bypassFilters && state.settings && state.settings.onlyVipStreams);
         let changed = false;
         const enrichedList = currentList.map(it => {
           if (!it || !it.id) return it;
@@ -1391,14 +1501,20 @@
 
         if (state.isSearchMode && state.searchQuery) {
           let nextItems = enrichedList;
-          if (Number(state.page || 1) === 1) {
+          const shouldPopulateV1Search = Boolean(
+            isOnlyVipSyncNow ||
+            state._v1OnlySearchMode ||
+            enrichedList.length === 0
+          );
+          if (shouldPopulateV1Search && Number(state.page || 1) === 1) {
             const v1SearchPage = getPaginatedTelePortV1SearchPageClient(
               state.searchQuery,
               state.searchScope || "all",
               state.sort || "default",
               Boolean(state.bypassFilters),
               1,
-              TELEPORT_V1_PAGE_SIZE
+              TELEPORT_V1_PAGE_SIZE,
+              { onlyPlayableSources: isOnlyVipSyncNow }
             );
             const v1SearchHits = v1SearchPage.items || [];
             if (v1SearchHits.length > 0) {
@@ -1409,8 +1525,8 @@
               );
               const addedHits = v1SearchHits.filter(vIt => !existingKeys.has((vIt.typeCode || "m") + "_" + Number(vIt.id)));
               if (addedHits.length > 0) {
-                nextItems = [...addedHits, ...enrichedList];
-                if (enrichedList.length === 0) state._v1OnlySearchMode = true;
+                nextItems = isOnlyVipSyncNow ? v1SearchHits : [...addedHits, ...enrichedList];
+                if (enrichedList.length === 0 || isOnlyVipSyncNow) state._v1OnlySearchMode = true;
                 changed = true;
               }
               const nextTotPages = Math.max(Number(state.totalPages) || 1, v1SearchPage.totalPages);
@@ -1430,38 +1546,35 @@
           return;
         }
 
+        // Im normalen Discover-Modus ("Alle Anbieter" / Streaming-Filter) bleiben die normalen TMDB-Titel & aktiven Filter
+        // exakt erhalten und werden nur um VIP-Qualitäts-Badges ergänzt!
+        // Nur im aktiven „VIP-Streams“-Filter oder im Offline-/Leer-Fallback wird die Liste direkt aus dem lokalen V1-Katalog befüllt.
         let nextItems = enrichedList;
-        if (Number(state.page || 1) === 1 && !state.currentCompanyId) {
+        const shouldUseV1ListDirectly = Boolean(
+          !state.currentCompanyId && (
+            isOnlyVipSyncNow ||
+            state._v1OnlyDiscoverMode ||
+            enrichedList.length === 0
+          )
+        );
+        if (shouldUseV1ListDirectly && Number(state.page || 1) === 1) {
           const v1Page = getPaginatedTelePortV1DiscoverPageClient(
             state.type || "m",
             state.genreId || "all",
             state.sort || "default",
             Boolean(state.bypassFilters),
             1,
-            TELEPORT_V1_PAGE_SIZE
+            TELEPORT_V1_PAGE_SIZE,
+            { onlyPlayableSources: isOnlyVipSyncNow }
           );
           const v1Items = v1Page.items || [];
           if (v1Items.length > 0) {
-            const existingKeys = new Set(
-              enrichedList
-                .filter(it => it && it.id)
-                .map(it => ((it.typeCode === "s" || it.media_type === "tv" || it.media_type === "s") ? "s" : (state.type || "m")) + "_" + Number(it.id))
-            );
-            const addedItems = v1Items.filter(vIt => !existingKeys.has((vIt.typeCode || state.type || "m") + "_" + Number(vIt.id)));
-            if (addedItems.length > 0) {
-              nextItems = [...addedItems, ...enrichedList];
-              if (enrichedList.length === 0 && !state.currentCompanyId) state._v1OnlyDiscoverMode = true;
-              changed = true;
-            }
-            const nextTotPages = Math.max(Number(state.totalPages) || 1, v1Page.totalPages);
-            const nextTotRes = Math.max(nextItems.length, Number(state.totalResults) || 0, v1Page.totalResults);
-            const nextHasMore = Boolean(state.hasMorePages || v1Page.hasMore || (1 < nextTotPages));
-            if (nextTotPages !== Number(state.totalPages || 1) || nextTotRes !== Number(state.totalResults || 0) || nextHasMore !== Boolean(state.hasMorePages)) {
-              changed = true;
-            }
-            state.totalPages = nextTotPages;
-            state.totalResults = nextTotRes;
-            state.hasMorePages = nextHasMore;
+            nextItems = v1Items;
+            state._v1OnlyDiscoverMode = true;
+            state.totalPages = Math.max(1, v1Page.totalPages);
+            state.totalResults = Math.max(v1Items.length, v1Page.totalResults);
+            state.hasMorePages = Boolean(v1Page.hasMore || (1 < state.totalPages));
+            changed = true;
           }
         }
         if (!changed) return;

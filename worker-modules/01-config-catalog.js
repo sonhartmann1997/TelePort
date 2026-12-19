@@ -1247,34 +1247,38 @@ import { AsyncLocalStorage } from "node:async_hooks";
     const resolvedIncGenreIds = resolveGenreIdsFromNames(incGenres, targetMedia, false);
     for (const mgid of mappedExplicitGenreIds) resolvedIncGenreIds.add(mgid);
     if (resolvedIncGenreIds.size > 0) {
-      // TMDb v3: Pipe (|) bei with_genres = OR (mindestens eines der gewählten Genres)
-      params += `&with_genres=${Array.from(resolvedIncGenreIds).join("|")}`;
+      // TMDb v3: Pipe (|) bei with_genres = OR (mindestens eines der gewählten Genres), sortiert für maximalen Edge-Cache-Hit
+      params += `&with_genres=${Array.from(resolvedIncGenreIds).sort((a, b) => a - b).join("|")}`;
     }
     const resolvedExcGenreIds = resolveGenreIdsFromNames(excGenres, targetMedia, true);
     // Explizit gewählte Genres (Header/Include) gewinnen immer gegen Hintergrund-Ausschlüsse!
     for (const incId of resolvedIncGenreIds) resolvedExcGenreIds.delete(incId);
     if (resolvedExcGenreIds.size > 0) {
       // TMDb v3: Komma (,) bei without_genres = schließt jedes genannte Genre einzeln aus
-      params += `&without_genres=${Array.from(resolvedExcGenreIds).join(",")}`;
+      params += `&without_genres=${Array.from(resolvedExcGenreIds).sort((a, b) => a - b).join(",")}`;
     }
     if (incStudios.length > 0 || explicitCompanyId) {
       const ids = STUDIO_OPTIONS.filter(s => incStudios.includes(s.id)).flatMap(s => s.companyIds);
       if (explicitCompanyId) ids.push(explicitCompanyId);
-      if (ids.length > 0) params += `&with_companies=${Array.from(new Set(ids)).join("|")}`;
+      const uniqIncComp = Array.from(new Set(ids.map(String))).sort();
+      if (uniqIncComp.length > 0) params += `&with_companies=${uniqIncComp.join("|")}`;
     }
     if (excStudios.length > 0) {
-      const ids = Array.from(new Set(STUDIO_OPTIONS.filter(s => excStudios.includes(s.id)).flatMap(s => s.companyIds)));
+      const ids = Array.from(new Set(STUDIO_OPTIONS.filter(s => excStudios.includes(s.id)).flatMap(s => s.companyIds).map(String))).sort();
       // TMDb v3: Pipe (|) = OR (jedes Studio/Sub-Label einzeln ausschließen; Komma würde erfordern, dass ALLE IDs gleichzeitig im Film vorkommen!)
       if (ids.length > 0) params += `&without_companies=${ids.join("|")}`;
     }
     if (incPlatforms.length > 0 || excPlatforms.length > 0) {
       params += `&watch_region=DE`;
       if (incPlatforms.length > 0) {
-        const ids = PLATFORM_OPTIONS.filter(p => incPlatforms.includes(p.id)).flatMap(p => p.providerIds);
-        if (ids.length > 0) params += `&with_watch_providers=${ids.join("|")}`;
+        const ids = Array.from(new Set(PLATFORM_OPTIONS.filter(p => incPlatforms.includes(p.id)).flatMap(p => p.providerIds).map(String))).sort();
+        if (ids.length > 0) {
+          // Offizielle TMDB Discover-API: with_watch_monetization_types verhindert kostenpflichtige Kauf-/Leih-Titel bei Prime/AppleTV+
+          params += `&with_watch_providers=${ids.join("|")}&with_watch_monetization_types=flatrate|free|ads`;
+        }
       }
       if (excPlatforms.length > 0) {
-        const ids = PLATFORM_OPTIONS.filter(p => excPlatforms.includes(p.id)).flatMap(p => p.providerIds);
+        const ids = Array.from(new Set(PLATFORM_OPTIONS.filter(p => excPlatforms.includes(p.id)).flatMap(p => p.providerIds).map(String))).sort();
         if (ids.length > 0) params += `&without_watch_providers=${ids.join("|")}`;
       }
     }

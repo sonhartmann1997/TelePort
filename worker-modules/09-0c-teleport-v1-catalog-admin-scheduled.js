@@ -598,10 +598,6 @@
         { "Retry-After": String(dtRl.retryAfterSec) }
       );
     }
-    const rawDb = await tpV1GetReadyDb(env);
-    if (!rawDb) {
-      return tpV1JsonResponse(request, url, env, { ok: false, error: "D1_UNAVAILABLE" }, 503);
-    }
     const parsedBody = await tpV1ReadJsonBodyLimited(request);
     if (!parsedBody.ok) {
       return tpV1JsonResponse(
@@ -613,6 +609,22 @@
       );
     }
     const body = parsedBody.body;
+    const hasBodyAuth = Boolean(
+      String(
+        body?.initData ||
+          body?.init_data ||
+          body?.session_token ||
+          body?.tma_session_token ||
+          ""
+      ).trim()
+    );
+    if (!tpV1HasAnyAuthHeader(request) && !hasBodyAuth) {
+      return tpV1JsonResponse(request, url, env, { ok: false, error: "UNAUTHORIZED" }, 401);
+    }
+    const rawDb = await tpV1GetReadyDb(env);
+    if (!rawDb) {
+      return tpV1JsonResponse(request, url, env, { ok: false, error: "D1_UNAVAILABLE" }, 503);
+    }
     const caller = await tpV1ResolveAuthenticatedCaller(request, env, rawDb, body);
     if (!caller) {
       return tpV1JsonResponse(request, url, env, { ok: false, error: "UNAUTHORIZED" }, 401);

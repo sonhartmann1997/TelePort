@@ -697,6 +697,11 @@
             return true;
           };
           if (closeTopOverlayForBack(document.getElementById("tpSecureContextGuardModal"), "#tpSecureCtxDismissBtn, .btn.close-slate")) return;
+          if (closeTopOverlayForBack(
+            document.getElementById("tpTofuDiagnosisModalOverlay"),
+            "#tpTofuDiagCloseBtn, .btn.close-slate",
+            typeof closeTelePortTofuDiagnosisModalClient === "function" ? closeTelePortTofuDiagnosisModalClient : null
+          )) return;
           if (document.getElementById("customDialogRoot")?.querySelector(".page-jump-modal-backdrop")) {
             if (typeof closePageJumpModalClient === "function") closePageJumpModalClient();
             invalidateSpatialVisibleFocusablesCache();

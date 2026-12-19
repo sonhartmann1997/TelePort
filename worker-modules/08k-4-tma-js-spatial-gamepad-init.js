@@ -2301,6 +2301,18 @@
               invalidateSpatialVisibleFocusablesCache();
               return markHandled();
             }
+            const tofuDiagOverlay = document.getElementById("tpTofuDiagnosisModalOverlay");
+            if (tofuDiagOverlay) {
+              if (typeof closeTelePortTofuDiagnosisModalClient === "function") {
+                closeTelePortTofuDiagnosisModalClient();
+              } else {
+                const closeTofuBtn = tofuDiagOverlay.querySelector("#tpTofuDiagCloseBtn, .btn.close-slate");
+                if (closeTofuBtn && typeof closeTofuBtn.click === "function") closeTofuBtn.click();
+                else tofuDiagOverlay.remove();
+              }
+              invalidateSpatialVisibleFocusablesCache();
+              return markHandled();
+            }
             const dialogRoot = document.getElementById("customDialogRoot");
             if (dialogRoot && dialogRoot.firstElementChild) {
               if (activeEl && activeEl !== document.body && typeof activeEl.blur === "function") activeEl.blur();
@@ -2658,6 +2670,7 @@
           });
           const VAULT_BODY_OVERLAY_IDS = new Set([
             "tpSecureContextGuardModal",
+            "tpTofuDiagnosisModalOverlay",
             "tpEmergencyVaultConfigOverlay",
             "tpLocalTmdbFallbackOverlay",
             "tpMtprotoLoginModalOverlay",

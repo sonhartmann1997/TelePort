@@ -505,11 +505,17 @@
           const isOnlyVipMore = Boolean(!state.bypassFilters && state.settings && state.settings.onlyVipStreams);
           const onlyVipMoreParam = isOnlyVipMore ? "&onlyVip=1" : "";
           const localV1MoreCount = typeof getLocalTeleportCatalogCountClient === "function" ? getLocalTeleportCatalogCountClient() : 0;
-          const v1NextPage = isSearchNow
-            ? getPaginatedTelePortV1SearchPageClient(state.searchQuery, state.searchScope || "all", state.sort, Boolean(state.bypassFilters), nextPage, TELEPORT_V1_PAGE_SIZE, { onlyPlayableSources: isOnlyVipMore })
-            : (!state.currentCompanyId
-                ? getPaginatedTelePortV1DiscoverPageClient(state.type, state.genreId, state.sort, Boolean(state.bypassFilters), nextPage, TELEPORT_V1_PAGE_SIZE, { onlyPlayableSources: isOnlyVipMore })
-                : { items: [], totalResults: 0, totalPages: 1, hasMore: false, pageNum: nextPage, pageSize: TELEPORT_V1_PAGE_SIZE });
+          const emptyV1MorePage = { items: [], totalResults: 0, totalPages: 1, hasMore: false, pageNum: nextPage, pageSize: TELEPORT_V1_PAGE_SIZE };
+          let _cachedV1NextPage = null;
+          const getV1NextPageLazy = () => {
+            if (_cachedV1NextPage) return _cachedV1NextPage;
+            _cachedV1NextPage = isSearchNow
+              ? getPaginatedTelePortV1SearchPageClient(state.searchQuery, state.searchScope || "all", state.sort, Boolean(state.bypassFilters), nextPage, TELEPORT_V1_PAGE_SIZE, { onlyPlayableSources: isOnlyVipMore })
+              : (!state.currentCompanyId
+                  ? getPaginatedTelePortV1DiscoverPageClient(state.type, state.genreId, state.sort, Boolean(state.bypassFilters), nextPage, TELEPORT_V1_PAGE_SIZE, { onlyPlayableSources: isOnlyVipMore })
+                  : emptyV1MorePage);
+            return _cachedV1NextPage;
+          };
           const isOfflineZeroWorkerMore = Boolean(
             (typeof isLocalZeroWorkerEnvironment === "function" && isLocalZeroWorkerEnvironment()) ||
             (window.TelePortCatalog && typeof window.TelePortCatalog.isLocalZeroWorkerEnvironment === "function" && window.TelePortCatalog.isLocalZeroWorkerEnvironment()) ||
@@ -538,13 +544,18 @@
                 : (localV1MoreCount > 0)
             )
           );
+          const isV1PrimaryMoreMode = Boolean(
+            hasStrictLocalCatalogMore ||
+            (isOnlyVipMore && localV1MoreCount > 0 && !state.currentCompanyId) ||
+            (isSearchNow ? state._v1OnlySearchMode : (state._v1OnlyDiscoverMode && !state.currentCompanyId))
+          );
           const skipServerFetchForV1Only = Boolean(
             hasStrictLocalCatalogMore ||
             (isOnlyVipMore && localV1MoreCount > 0 && !state.currentCompanyId) ||
             isOfflineZeroWorkerMore ||
             useDirectLocalMore ||
             ((isSearchNow ? state._v1OnlySearchMode : (state._v1OnlyDiscoverMode && !state.currentCompanyId)) &&
-            v1NextPage.totalResults > 0)
+            getV1NextPageLazy().totalResults > 0)
           );
           if (!skipServerFetchForV1Only) {
             const bypassParam = "&bypass=" + (state.bypassFilters ? "1" : "0");
@@ -576,7 +587,7 @@
               const localRes = await fetchLocalMorePage().catch(() => null);
               if (localRes && localRes.ok !== false && Array.isArray(localRes.items) && localRes.items.length > 0) {
                 res = localRes;
-              } else if (v1NextPage.items.length === 0) {
+              } else if (getV1NextPageLazy().items.length === 0) {
                 throw fetchErr;
               } else {
                 res = { ok: true, items: [], totalPages: 0, totalResults: 0, hasMore: false };
@@ -608,7 +619,15 @@
               ? enrichUiItemWithTelePortV1BadgeClient(base, tCode)
               : base;
           });
-          const combinedIncoming = [...(Array.isArray(v1NextPage.items) ? v1NextPage.items : []), ...serverIncoming];
+          // Im normalen TMDB-Discover ("Alle Anbieter" / Streaming-Filter) keine 40 lokalen VIP-Titel pro Scroll-Seite voranschieben!
+          const useV1ForThisMorePage = Boolean(
+            isV1PrimaryMoreMode ||
+            (serverIncoming.length === 0 && !(Number(res?.rawCount) > 0))
+          );
+          const v1NextPage = useV1ForThisMorePage ? getV1NextPageLazy() : emptyV1MorePage;
+          const combinedIncoming = useV1ForThisMorePage
+            ? [...(Array.isArray(v1NextPage.items) ? v1NextPage.items : []), ...serverIncoming]
+            : serverIncoming;
           const existingKeys = new Set(state.items.map(it => resolveMoreItemTypeCode(it) + "_" + it.id));
           const freshItems = combinedIncoming.filter(it => {
             if (!it || !it.id) return false;
@@ -621,12 +640,16 @@
           const prevCount = state.items.length;
           state.page = nextPage;
           const serverTotPages = serverIncoming.length > 0 ? (Number(res?.totalPages) || 1) : 0;
-          state.totalPages = Math.max(nextPage, serverTotPages, Number(v1NextPage.totalPages) || 1);
+          state.totalPages = useV1ForThisMorePage
+            ? Math.max(nextPage, serverTotPages, Number(v1NextPage.totalPages) || 1)
+            : Math.max(nextPage, serverTotPages);
           state.items = [...state.items, ...freshItems];
           const serverTotRes = serverIncoming.length > 0 ? (Number(res?.totalResults) || 0) : 0;
-          state.totalResults = Math.max(state.items.length, serverTotRes, Number(v1NextPage.totalResults) || 0, Number(state.totalResults) || 0);
+          state.totalResults = useV1ForThisMorePage
+            ? Math.max(state.items.length, serverTotRes, Number(v1NextPage.totalResults) || 0, Number(state.totalResults) || 0)
+            : Math.max(state.items.length, serverTotRes, Number(state.totalResults) || 0);
           const hasMoreServer = Boolean(res && res.hasMore && serverIncoming.length > 0);
-          state.hasMorePages = Boolean((hasMoreServer || v1NextPage.hasMore) && freshItems.length > 0 && nextPage < state.totalPages);
+          state.hasMorePages = Boolean((hasMoreServer || (useV1ForThisMorePage && v1NextPage.hasMore)) && freshItems.length > 0 && nextPage < state.totalPages);
 
           const liveGridEl = document.getElementById("resultsGridContainer");
           if (liveGridEl) {
@@ -1554,9 +1577,20 @@
         const totPages = Math.max(curPage, Number(state.totalPages) || 1);
         const visiblePage = Math.max(1, Math.min(totPages, Number(state.visibleCatalogPage || curPage) || 1));
         const totalResNum = Math.max(state.items.length, Number(state.totalResults) || state.items.length);
-        const hitsLabel = (!isColView && !isUniView && !isPerView && (totPages > 1 || totalResNum > state.items.length))
-          ? (state.items.length + " geladen • " + totalResNum.toLocaleString("de-DE") + " Treffer")
-          : (state.items.length + " Treffer");
+        const isSpecialEmptyForHits = Boolean(isStudioView || isColView || isUniView || isPerView);
+        const isVipZeroDecryptedState = Boolean(
+          state.items.length === 0 &&
+          !state.bypassFilters &&
+          state.settings &&
+          state.settings.onlyVipStreams &&
+          !isSpecialEmptyForHits &&
+          (typeof getLocalTeleportCatalogCountClient === "function" ? getLocalTeleportCatalogCountClient() : 0) === 0
+        );
+        const hitsLabel = isVipZeroDecryptedState && typeof getVipStreamsEmptyStateHitsLabelClient === "function"
+          ? getVipStreamsEmptyStateHitsLabelClient()
+          : ((!isColView && !isUniView && !isPerView && (totPages > 1 || totalResNum > state.items.length))
+              ? (state.items.length + " geladen • " + totalResNum.toLocaleString("de-DE") + " Treffer")
+              : (state.items.length + " Treffer"));
         const hasNextPage = Boolean(state.hasMorePages && curPage < totPages && state.items.length > 0);
         const canPaginateView = Boolean((state.currentView === "discover" || state.isSearchMode) && !isColView && !isUniView && !isPerView && (hasNextPage || totPages > 1) && state.items.length > 0);
 
@@ -1611,16 +1645,14 @@
                 ? buildEmptySearchWishBoardBtnHtmlClient(state.searchQuery || "")
                 : "";
               if (isOnlyVipEmptyView && localCatalogCountEmpty === 0) {
-                return '<div class="panel-box" id="tpVipEmptyLibraryCard" style="grid-column:1 / -1;margin-top:6px;border-color:rgba(245,158,11,0.38);background:linear-gradient(145deg,rgba(245,158,11,0.08),rgba(15,23,42,0.88))">' +
+                if (typeof renderVipStreamsEmptyStateCardHtmlClient === "function") {
+                  return renderVipStreamsEmptyStateCardHtmlClient({ wishBoardBtnHtml: emptyWishBoardBtnHtml });
+                }
+                return '<div class="tp-vip-empty-state-card is-warn" id="tpVipEmptyLibraryCard">' +
                   '<div class="section-title"><span class="ui-inline">' + uiIcoClient("lock", "ui-ico") + 'Deine Bibliothek wurde noch nicht synchronisiert</span></div>' +
-                  '<div style="font-size:12.5px;color:var(--text-muted);line-height:1.55;margin-bottom:12px">' +
-                    'Der Filter <strong>VIP-Streams</strong> prüft deine verschlüsselte TelePort-Bibliothek strikt lokal im Browser (Zero-Knowledge). Aktuell sind auf diesem Gerät noch <strong>0 Titel</strong> entschlüsselt.' +
-                  '</div>' +
-                  '<div style="display:flex;gap:8px;flex-wrap:wrap">' +
-                    emptyWishBoardBtnHtml +
-                    '<button type="button" class="btn green" onclick="triggerVipCatalogLoadOrKeySetupClient(this)">' + uiIcoClient("refresh", "ui-ico-sm") + 'Jetzt laden / Schlüssel einrichten</button>' +
-                    '<button type="button" class="btn blue" onclick="openTeleportKeySetupDirectClient()">' + uiIcoClient("key", "ui-ico-sm") + 'Schlüssel einrichten</button>' +
-                    '<button type="button" class="btn" onclick="setDirectFilter(\\'vip_streams\\',\\'\\',\\'exclude\\')">' + uiIcoClient("x", "ui-ico-sm") + 'VIP-Filter deaktivieren</button>' +
+                  '<p class="tp-vip-empty-state-desc">Für abspielbare VIP-Streams benötigt dieses Gerät deinen lokalen Film-Schlüssel (Zero-Knowledge).</p>' +
+                  '<div class="tp-vip-empty-state-actions">' +
+                    '<button type="button" class="btn green ui-inline tp-onboard-touch-btn" onclick="triggerVipCatalogLoadOrKeySetupClient(this)">' + uiIcoClient("key", "ui-ico-sm") + '<span>Jetzt laden / Schlüssel einrichten</span></button>' +
                   '</div>' +
                 '</div>';
               }
@@ -1666,6 +1698,10 @@
               '</div>';
             })()) + '</div>' +
           '</div>');
+
+        if (isVipZeroDecryptedState && typeof syncDeviceOnboardingAutoCheckClient === "function") {
+          try { syncDeviceOnboardingAutoCheckClient(); } catch (_ve) {}
+        }
 
         // Paginiertes Chunk-Rendering (max. 40 Karten pro Frame) für flüssige UX auf 1-GB-Fire-TV-Sticks & älteren Smartphones
         const renderChunkCap = (typeof TP_CATALOG_RENDER_CHUNK_SIZE === "number" && TP_CATALOG_RENDER_CHUNK_SIZE > 0)

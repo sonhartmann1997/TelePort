@@ -3,9 +3,11 @@ import {
   TelePortClientKeyring,
   TelePortKeyring,
   decryptRecoveryBundleWithPassphrase,
+  detectClientPlatform,
   encryptRecoveryBundleWithPassphrase,
   isBotApi90DeviceStorageAvailable,
   isBotApi90SecureStorageAvailable,
+  isGenericLegacyDeviceName,
   translateDeviceErrorToGerman,
 } from './crypto/teleport-keyring';
 import {
@@ -63,6 +65,7 @@ export {
   buildMediaId,
   decryptRecoveryBundleWithPassphrase,
   detectClientFeatures,
+  detectClientPlatform,
   encryptRecoveryBundleWithPassphrase,
   enforceNoReferrerOnTmdbImages,
   ensureSecureContextBootGuard,
@@ -70,6 +73,7 @@ export {
   extractQualityBadgesFromCatalogMeta,
   isBotApi90DeviceStorageAvailable,
   isBotApi90SecureStorageAvailable,
+  isGenericLegacyDeviceName,
   normalizeGermanTranslit,
   normalizeSearchText,
   parseRetryAfterMs,

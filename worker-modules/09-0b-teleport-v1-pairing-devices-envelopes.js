@@ -687,6 +687,9 @@
 
   // 8. Device List, Self-Revoke & Envelopes Self
   if (method === "GET" && pathname === "/api/v1/devices") {
+    if (!tpV1HasAnyAuthHeader(request)) {
+      return tpV1JsonResponse(request, url, env, { ok: false, error: "UNAUTHORIZED" }, 401);
+    }
     const rawDb = await tpV1GetReadyDb(env);
     if (!rawDb) {
       return tpV1JsonResponse(request, url, env, { ok: false, error: "D1_UNAVAILABLE" }, 503);
@@ -734,10 +737,6 @@
         { "Retry-After": String(rmRl.retryAfterSec) }
       );
     }
-    const rawDb = await tpV1GetReadyDb(env);
-    if (!rawDb) {
-      return tpV1JsonResponse(request, url, env, { ok: false, error: "D1_UNAVAILABLE" }, 503);
-    }
     const parsedBody = await tpV1ReadJsonBodyLimited(request);
     if (!parsedBody.ok) {
       return tpV1JsonResponse(
@@ -749,6 +748,22 @@
       );
     }
     const body = parsedBody.body;
+    const hasBodyAuth = Boolean(
+      String(
+        body?.initData ||
+          body?.init_data ||
+          body?.session_token ||
+          body?.tma_session_token ||
+          ""
+      ).trim()
+    );
+    if (!tpV1HasAnyAuthHeader(request) && !hasBodyAuth) {
+      return tpV1JsonResponse(request, url, env, { ok: false, error: "UNAUTHORIZED" }, 401);
+    }
+    const rawDb = await tpV1GetReadyDb(env);
+    if (!rawDb) {
+      return tpV1JsonResponse(request, url, env, { ok: false, error: "D1_UNAVAILABLE" }, 503);
+    }
     const caller = await tpV1ResolveAuthenticatedCaller(request, env, rawDb, body);
     if (!caller) {
       return tpV1JsonResponse(request, url, env, { ok: false, error: "UNAUTHORIZED" }, 401);
@@ -842,6 +857,9 @@
   }
 
   if (method === "GET" && pathname === "/api/v1/envelopes/self") {
+    if (!tpV1HasAnyAuthHeader(request)) {
+      return tpV1JsonResponse(request, url, env, { ok: false, error: "UNAUTHORIZED" }, 401);
+    }
     const rawDb = await tpV1GetReadyDb(env);
     if (!rawDb) {
       return tpV1JsonResponse(request, url, env, { ok: false, error: "D1_UNAVAILABLE" }, 503);
@@ -858,39 +876,79 @@
         "*"
     ).trim();
 
-    if (typeof countD1Subrequest === "function") countD1Subrequest();
-    const envRes = await rawDb
+    const envStmt = rawDb
       .prepare(
         "SELECT device_id, key_version, status, wrapped_app_key_b64u, updated_at FROM key_envelopes WHERE user_hash = ?1 AND (device_id = ?2 OR device_id = '*') AND status = 'active' ORDER BY key_version ASC"
       )
-      .bind(caller.user_hash, deviceId)
-      .all();
+      .bind(caller.user_hash, deviceId);
 
+    let envRows = [];
     let wrappedUserKey = "";
     let deviceRegistered = false;
     if (deviceId && deviceId !== "*") {
-      if (typeof countD1Subrequest === "function") countD1Subrequest();
-      const devRow = await rawDb
+      const devStmt = rawDb
         .prepare(
           "SELECT wrapped_user_key_b64u FROM user_devices WHERE user_hash = ?1 AND device_id = ?2 AND revoked_at IS NULL"
         )
-        .bind(caller.user_hash, deviceId)
-        .first();
+        .bind(caller.user_hash, deviceId);
+      if (typeof countD1Subrequest === "function") countD1Subrequest();
+      const batchRes = await rawDb.batch([envStmt, devStmt]);
+      envRows = Array.isArray(batchRes?.[0]?.results) ? batchRes[0].results : [];
+      const devRow = Array.isArray(batchRes?.[1]?.results) ? batchRes[1].results[0] || null : null;
       deviceRegistered = Boolean(devRow);
       wrappedUserKey = String(devRow?.wrapped_user_key_b64u || "");
+    } else {
+      if (typeof countD1Subrequest === "function") countD1Subrequest();
+      const envRes = await envStmt.all();
+      envRows = Array.isArray(envRes?.results) ? envRes.results : [];
     }
 
-    return tpV1JsonResponse(request, url, env, {
-      ok: true,
-      user_hash: caller.user_hash,
-      device_id: deviceId,
-      device_registered: deviceRegistered,
-      db_epoch_id: caller.db_epoch_id,
-      current_key_version: caller.current_key_version,
-      min_write_key_version: caller.min_write_key_version,
-      wrapped_user_key_b64u: wrappedUserKey,
-      envelopes: envRes?.results || [],
-    });
+    const etagMaterial = [
+      String(caller.user_hash || ""),
+      deviceId,
+      deviceRegistered ? "1" : "0",
+      String(caller.db_epoch_id || ""),
+      String(caller.current_key_version || 0),
+      String(caller.min_write_key_version || 0),
+      wrappedUserKey,
+      ...envRows.map(
+        (r) =>
+          `${String(r?.device_id || "")}:${Number(r?.key_version || 0)}:${Number(r?.updated_at || 0)}:${String(r?.wrapped_app_key_b64u || "")}`
+      ),
+    ].join("|");
+    const etag = `"tp-env-${(await tpV1Sha256Hex(etagMaterial)).slice(0, 24)}"`;
+    const ifNoneMatch = String(request.headers.get("If-None-Match") || "").trim();
+    if (
+      ifNoneMatch &&
+      ifNoneMatch
+        .split(",")
+        .map((t) => t.trim().replace(/^W\//i, ""))
+        .includes(etag)
+    ) {
+      return new Response(null, {
+        status: 304,
+        headers: tpV1BuildHeaders(request, url, env, { ETag: etag }),
+      });
+    }
+
+    return tpV1JsonResponse(
+      request,
+      url,
+      env,
+      {
+        ok: true,
+        user_hash: caller.user_hash,
+        device_id: deviceId,
+        device_registered: deviceRegistered,
+        db_epoch_id: caller.db_epoch_id,
+        current_key_version: caller.current_key_version,
+        min_write_key_version: caller.min_write_key_version,
+        wrapped_user_key_b64u: wrappedUserKey,
+        envelopes: envRows,
+      },
+      200,
+      { ETag: etag }
+    );
   }
 
   // 9. Admin Ed25519 Gate, Member Grant, 2-Phase Key Rotation & Signed Batch Ingest

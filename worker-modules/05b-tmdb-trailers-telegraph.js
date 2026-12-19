@@ -1396,6 +1396,8 @@
       if (reqSort === "rating_desc") return "vote_average.desc";
       if (reqSort === "year_asc") return isMovie ? "primary_release_date.asc" : "first_air_date.asc";
       if (reqSort === "year_desc") return isMovie ? "primary_release_date.desc" : "first_air_date.desc";
+      if (reqSort === "title_asc") return isMovie ? "title.asc" : "name.asc";
+      if (reqSort === "title_desc") return isMovie ? "title.desc" : "name.desc";
       if (curMode === "new") return isMovie ? "primary_release_date.desc" : "first_air_date.desc";
       if (curMode === "pop") return "vote_count.desc";
       if (curMode === "top" || curMode === "gems") return "vote_average.desc";
@@ -1403,7 +1405,7 @@
     };
 
     const tmdbSortBy = resolveTmdbSortParam(sortBy, mode);
-    const cacheKey = `gbrowse_v3_${typeCode}_${genreId}_${mode}_${tmdbSortBy}_${pageNum}_${extraFilterParams}`;
+    const cacheKey = `gbrowse_v4_${typeCode}_${genreId}_${mode}_${tmdbSortBy}_${pageNum}_${extraFilterParams}`;
     const cached = getCachedTmdb(cacheKey);
     if (cached) return cached;
 
@@ -1411,6 +1413,8 @@
       const cachedInner = getCachedTmdb(cacheKey);
       if (cachedInner) return cachedInner;
 
+      const adultGuardParam = extraFilterParams.includes("include_adult=") ? "" : "&include_adult=false";
+      const isRatingSort = tmdbSortBy === "vote_average.desc" || tmdbSortBy === "vote_average.asc";
       let url = "";
       if (mode === "new") {
         const hasMinDateInExtra = extraFilterParams.includes("primary_release_date.gte=") || extraFilterParams.includes("first_air_date.gte=");
@@ -1421,15 +1425,17 @@
         const maxDateClause = hasMaxDateInExtra
           ? ""
           : (isMovie ? `&primary_release_date.lte=${todayStr}` : `&first_air_date.lte=${todayStr}`);
-        url = `https://api.themoviedb.org/3/discover/${mediaPath}?language=de-DE${extraFilterParams}${minDateClause}${maxDateClause}&sort_by=${tmdbSortBy}&vote_count.gte=1&page=${pageNum}`;
+        const newMinVotes = isRatingSort ? 10 : 1;
+        url = `https://api.themoviedb.org/3/discover/${mediaPath}?language=de-DE${adultGuardParam}${extraFilterParams}${minDateClause}${maxDateClause}&sort_by=${tmdbSortBy}&vote_count.gte=${newMinVotes}&page=${pageNum}`;
       } else if (mode === "pop") {
-        url = `https://api.themoviedb.org/3/discover/${mediaPath}?language=de-DE${extraFilterParams}&sort_by=${tmdbSortBy}&vote_count.gte=150&page=${pageNum}`;
+        url = `https://api.themoviedb.org/3/discover/${mediaPath}?language=de-DE${adultGuardParam}${extraFilterParams}&sort_by=${tmdbSortBy}&vote_count.gte=150&page=${pageNum}`;
       } else if (mode === "top") {
-        url = `https://api.themoviedb.org/3/discover/${mediaPath}?language=de-DE${extraFilterParams}&sort_by=${tmdbSortBy}&vote_count.gte=150&page=${pageNum}`;
+        url = `https://api.themoviedb.org/3/discover/${mediaPath}?language=de-DE${adultGuardParam}${extraFilterParams}&sort_by=${tmdbSortBy}&vote_count.gte=150&page=${pageNum}`;
       } else if (mode === "gems") {
-        url = `https://api.themoviedb.org/3/discover/${mediaPath}?language=de-DE${extraFilterParams}&sort_by=${tmdbSortBy}&vote_average.gte=7.2&vote_count.gte=25&vote_count.lte=650&page=${pageNum}`;
+        url = `https://api.themoviedb.org/3/discover/${mediaPath}?language=de-DE${adultGuardParam}${extraFilterParams}&sort_by=${tmdbSortBy}&vote_average.gte=7.2&vote_count.gte=25&vote_count.lte=650&page=${pageNum}`;
       } else {
-        url = `https://api.themoviedb.org/3/discover/${mediaPath}?language=de-DE${extraFilterParams}&sort_by=${tmdbSortBy}&vote_count.gte=10&page=${pageNum}`;
+        const trendMinVotes = isRatingSort ? 100 : 10;
+        url = `https://api.themoviedb.org/3/discover/${mediaPath}?language=de-DE${adultGuardParam}${extraFilterParams}&sort_by=${tmdbSortBy}&vote_count.gte=${trendMinVotes}&page=${pageNum}`;
       }
 
       try {

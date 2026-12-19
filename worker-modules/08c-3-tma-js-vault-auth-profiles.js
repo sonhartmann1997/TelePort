@@ -228,6 +228,9 @@
             tpMountSafeTemplateClient(el, renderTgApiCredentialsCardHtmlClient(t.ctx));
           }
         }
+        if (typeof refreshAccountStatusDiagnosisMountClient === "function" && document.getElementById("tpAccountDiagMount")) {
+          refreshAccountStatusDiagnosisMountClient();
+        }
       }
       if (typeof window !== "undefined") {
         window.rerenderMountedTgApiCredsCardsClient = rerenderMountedTgApiCredsCardsClient;
@@ -306,7 +309,11 @@
               : Boolean(apiIdNum > 0 && /^[a-fA-F0-9]{32}$/.test(apiHashStr));
             st.tg_api_configured = configured;
             st.server_api_id = configured && apiIdNum > 0 ? apiIdNum : null;
+            if (typeof data.admin_ed25519_pubkey === "string" && data.admin_ed25519_pubkey.trim()) {
+              st.admin_ed25519_pubkey = data.admin_ed25519_pubkey.trim();
+            }
             st.fetched = true;
+            st.fetchedAt = Date.now();
             st.auth_required = false;
             if (typeof data.tmdb_configured === "boolean") {
               window._tpServerTmdbConfigState = {
@@ -1928,7 +1935,7 @@
           const cStr = String(explicitCompanyId || "").trim();
           if (cStr && /^\\d+$/.test(cStr)) companyIds.push(cStr);
           if (companyIds.length > 0) {
-            params.with_companies = Array.from(new Set(companyIds.map(String))).join("|");
+            params.with_companies = Array.from(new Set(companyIds.map(String))).sort().join("|");
           }
           if (excStudios.length > 0 && Array.isArray(STUDIO_OPTIONS_CLIENT)) {
             const excComp = [];
@@ -1936,7 +1943,7 @@
               if (Array.isArray(st.companyIds)) excComp.push(...st.companyIds);
             });
             if (excComp.length > 0) {
-              params.without_companies = Array.from(new Set(excComp.map(String))).join("|");
+              params.without_companies = Array.from(new Set(excComp.map(String))).sort().join("|");
               hasRestrictiveFilter = true;
             }
           }
@@ -1954,7 +1961,8 @@
                 if (Array.isArray(pl.providerIds)) pIds.push(...pl.providerIds);
               });
               if (pIds.length > 0) {
-                params.with_watch_providers = Array.from(new Set(pIds.map(String))).join("|");
+                params.with_watch_providers = Array.from(new Set(pIds.map(String))).sort().join("|");
+                params.with_watch_monetization_types = "flatrate|free|ads";
                 hasRestrictiveFilter = true;
               }
             }
@@ -1964,7 +1972,7 @@
                 if (Array.isArray(pl.providerIds)) pIds.push(...pl.providerIds);
               });
               if (pIds.length > 0) {
-                params.without_watch_providers = Array.from(new Set(pIds.map(String))).join("|");
+                params.without_watch_providers = Array.from(new Set(pIds.map(String))).sort().join("|");
                 hasRestrictiveFilter = true;
               }
             }
@@ -2021,7 +2029,7 @@
         }
 
         if (incGenreIds.size > 0) {
-          params.with_genres = Array.from(incGenreIds).join("|");
+          params.with_genres = Array.from(incGenreIds).sort((a, b) => a - b).join("|");
         }
         if (!showUnreleased && !params["primary_release_date.lte"] && !params["first_air_date.lte"]) {
           if (isMovie) params["primary_release_date.lte"] = todayStr;
@@ -2033,22 +2041,25 @@
       async function fetchLocalTmdbDiscoverFallbackClient(typeCode, genreId, mode, sort, pageNum, companyId, bypassFilters) {
         const tc = typeCode === "s" ? "s" : "m";
         const pathType = tc === "s" ? "tv" : "movie";
-        const p = Math.max(1, Number(pageNum) || 1);
+        const uiPage = Math.max(1, Number(pageNum) || 1);
         let endpoint = "/discover/" + pathType;
-        const params = { language: "de-DE", page: p, include_adult: "false" };
+        const params = { language: "de-DE", page: uiPage, include_adult: "false" };
 
+        const mStr = String(mode || "trend").toLowerCase();
         const sortMap = {
-          pop_desc: "popularity.desc",
-          pop_asc: "popularity.asc",
+          pop_desc: mStr === "pop" ? "vote_count.desc" : "popularity.desc",
+          pop_asc: mStr === "pop" ? "vote_count.asc" : "popularity.asc",
           rating_desc: "vote_average.desc",
           rating_asc: "vote_average.asc",
+          added_desc: tc === "s" ? "first_air_date.desc" : "primary_release_date.desc",
+          added_asc: tc === "s" ? "first_air_date.asc" : "primary_release_date.asc",
           year_desc: tc === "s" ? "first_air_date.desc" : "primary_release_date.desc",
           year_asc: tc === "s" ? "first_air_date.asc" : "primary_release_date.asc",
           newest: tc === "s" ? "first_air_date.desc" : "primary_release_date.desc",
           oldest: tc === "s" ? "first_air_date.asc" : "primary_release_date.asc",
-          title_asc: tc === "s" ? "name.asc" : "title.asc"
+          title_asc: tc === "s" ? "name.asc" : "title.asc",
+          title_desc: tc === "s" ? "name.desc" : "title.desc"
         };
-        const mStr = String(mode || "trend").toLowerCase();
         const rawSort = String(sort || "default");
         const effectiveSort = rawSort === "dir_asc"
           ? ((mStr === "top" || mStr === "gems" || mStr === "secret")
@@ -2063,7 +2074,7 @@
         const hasUserFilters = applyUserSettingsToLocalTmdbDiscoverParamsClient(params, tc, genreId, companyId, Boolean(bypassFilters));
 
         if (isRandomMode) {
-          params.page = p > 1 ? p : (1 + Math.floor(Math.random() * 5));
+          params.page = uiPage > 1 ? uiPage : (1 + Math.floor(Math.random() * 5));
           params.sort_by = sortMap[effectiveSort] || "popularity.desc";
           params["vote_count.gte"] = 50;
         } else if (mStr === "trend" && !hasGenre && !hasCompany && !hasUserFilters && (!effectiveSort || effectiveSort === "default" || effectiveSort === "pop_desc")) {
@@ -2076,23 +2087,69 @@
           delete params["first_air_date.lte"];
           if (tc === "m") params.region = "DE";
         } else {
-          params.sort_by = sortMap[effectiveSort] || (mStr === "top" || mStr === "gems" ? "vote_average.desc" : (mStr === "new" ? (tc === "s" ? "first_air_date.desc" : "primary_release_date.desc") : "popularity.desc"));
-          if (mStr === "top" || effectiveSort === "rating_desc" || effectiveSort === "rating_asc") {
+          params.sort_by = sortMap[effectiveSort] || (
+            mStr === "top" || mStr === "gems" || mStr === "secret"
+              ? "vote_average.desc"
+              : (mStr === "pop"
+                  ? "vote_count.desc"
+                  : (mStr === "new" || mStr === "now_playing"
+                      ? (tc === "s" ? "first_air_date.desc" : "primary_release_date.desc")
+                      : "popularity.desc"))
+          );
+          const isRatingSortLocal = params.sort_by === "vote_average.desc" || params.sort_by === "vote_average.asc";
+          if (mStr === "new" || mStr === "now_playing") {
+            const minRecentStr = new Date(Date.now() - 150 * 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
+            if (tc === "m" && !params["primary_release_date.gte"]) params["primary_release_date.gte"] = minRecentStr;
+            if (tc === "s" && !params["first_air_date.gte"]) params["first_air_date.gte"] = minRecentStr;
+            params["vote_count.gte"] = isRatingSortLocal ? 10 : 1;
+          } else if (mStr === "pop" || mStr === "top") {
             params["vote_count.gte"] = 150;
           } else if (mStr === "secret" || mStr === "gems") {
             params["vote_average.gte"] = 7.2;
             params["vote_count.gte"] = 25;
             params["vote_count.lte"] = 650;
+          } else {
+            params["vote_count.gte"] = isRatingSortLocal ? 100 : 10;
           }
         }
 
-        let data = await tpDirectTmdbFetchJsonClient(endpoint, params, { ttlMs: isRandomMode ? (30 * 1000) : (5 * 60 * 1000) });
-        if (isRandomMode && (!data || !Array.isArray(data.results) || data.results.length === 0) && params.page > 1) {
-          params.page = 1;
-          data = await tpDirectTmdbFetchJsonClient(endpoint, params, { ttlMs: 30 * 1000 });
+        // Im direkten Browser-TMDB-Modus (0 Cloudflare-Worker-Requests!) laden wir 2 TMDB-Seiten parallel (= 40 Titel pro Ladevorgang,
+        // TMDB liefert 20 Titel/Seite bis Seite 500 = 10.000 Titel).
+        const batchFactor = isRandomMode ? 1 : 2;
+        const tmdbPageStart = isRandomMode ? params.page : (((uiPage - 1) * batchFactor) + 1);
+        if (tmdbPageStart > 500) {
+          return { ok: true, _fromLocalTmdbFallback: true, items: [], totalPages: Math.ceil(500 / batchFactor), totalResults: 0, hasMore: false };
+        }
+        const firstParams = { ...params, page: tmdbPageStart };
+        const secondPageNum = (!isRandomMode && (tmdbPageStart + 1) <= 500) ? (tmdbPageStart + 1) : 0;
+        const reqTtlMs = isRandomMode ? (30 * 1000) : (5 * 60 * 1000);
+        const [data1, data2] = await Promise.all([
+          tpDirectTmdbFetchJsonClient(endpoint, firstParams, { ttlMs: reqTtlMs }),
+          secondPageNum > 0
+            ? tpDirectTmdbFetchJsonClient(endpoint, { ...params, page: secondPageNum }, { ttlMs: reqTtlMs }).catch(() => null)
+            : Promise.resolve(null)
+        ]);
+        let data = data1;
+        if (isRandomMode && (!data || !Array.isArray(data.results) || data.results.length === 0) && firstParams.page > 1) {
+          data = await tpDirectTmdbFetchJsonClient(endpoint, { ...params, page: 1 }, { ttlMs: 30 * 1000 });
         }
         if (!data || !Array.isArray(data.results)) return null;
-        const items = data.results.map(r => mapLocalTmdbListItemClient(r, tc)).filter(Boolean);
+        const rawMerged = [];
+        const seenLocalIds = new Set();
+        const appendUnique = (arr) => {
+          if (!Array.isArray(arr)) return;
+          for (let i = 0; i < arr.length; i++) {
+            const r = arr[i];
+            if (!r || !r.id || seenLocalIds.has(r.id)) continue;
+            seenLocalIds.add(r.id);
+            rawMerged.push(r);
+          }
+        };
+        appendUnique(data.results);
+        if (data2 && Array.isArray(data2.results) && tmdbPageStart < Math.min(500, Number(data.total_pages || 1))) {
+          appendUnique(data2.results);
+        }
+        const items = rawMerged.map(r => mapLocalTmdbListItemClient(r, tc)).filter(Boolean);
         if (isRandomMode && items.length > 1) {
           for (let i = items.length - 1; i > 0; i--) {
             const j = Math.floor(Math.random() * (i + 1));
@@ -2101,14 +2158,15 @@
             items[j] = tmp;
           }
         }
-        const totalPages = Math.min(500, Math.max(1, Number(data.total_pages || 1)));
+        const rawTmdbTotalPages = Math.min(500, Math.max(1, Number(data.total_pages || 1)));
+        const uiTotalPages = Math.max(1, Math.ceil(rawTmdbTotalPages / batchFactor));
         return {
           ok: true,
           _fromLocalTmdbFallback: true,
           items,
-          totalPages,
+          totalPages: uiTotalPages,
           totalResults: Number(data.total_results || items.length),
-          hasMore: p < totalPages
+          hasMore: uiPage < uiTotalPages
         };
       }
 
@@ -2966,6 +3024,7 @@
           if (ev && ev.key === "Escape" && window._tpLocalTmdbPromptOpen) {
             if (
               document.getElementById("tpSecureContextGuardModal") ||
+              document.getElementById("tpTofuDiagnosisModalOverlay") ||
               document.getElementById("customDialogRoot")?.firstElementChild ||
               document.getElementById("tpEmergencyVaultConfigOverlay")
             ) {

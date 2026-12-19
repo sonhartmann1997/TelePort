@@ -1727,8 +1727,19 @@ async function testPhase2ZeroKnowledgeCryptoAndPairingHardening(): Promise<void>
       kr.pinAdminEd25519PubKeyTofu(adminKp1.publicKeyB64u); // idempotent
       assert.throws(
         () => kr.pinAdminEd25519PubKeyTofu(adminKp2.publicKeyB64u),
-        (err: unknown) => err instanceof keyringMod.TofuViolationError,
-        'Changing pinned admin_ed25519_pubkey must throw TofuViolationError'
+        (err: unknown) => {
+          if (!(err instanceof keyringMod.TofuViolationError)) return false;
+          const expectedLocal = `${adminKp1.publicKeyB64u.slice(0, 8)}…`;
+          const expectedIncoming = `${adminKp2.publicKeyB64u.slice(0, 8)}…`;
+          return (
+            err.code === 'TOFU_ADMIN_KEY_MISMATCH' &&
+            err.details?.pinnedFingerprint === expectedLocal &&
+            err.details?.incomingFingerprint === expectedIncoming &&
+            err.message.includes(`Lokal gespeichert: ${expectedLocal}`) &&
+            err.message.includes(`Server / neuer Code: ${expectedIncoming}`)
+          );
+        },
+        'Changing pinned admin_ed25519_pubkey must throw TofuViolationError with TOFU_ADMIN_KEY_MISMATCH and structured 8-char fingerprints'
       );
 
       kr.pinBeaconChatIdTofu('-1001234567890');
@@ -1808,8 +1819,57 @@ async function testPhase2ZeroKnowledgeCryptoAndPairingHardening(): Promise<void>
 
       await assert.rejects(
         () => kr.authenticateWebSession('legacy_web_tok_123'),
-        (err: unknown) => err instanceof keyringMod.TofuViolationError,
+        (err: unknown) => err instanceof keyringMod.TofuViolationError && err.code === 'TOFU_ADMIN_KEY_MISMATCH',
         'TOFU violation inside authenticateWebSession -> fetchVaultConfigAndPinTofu must NOT be swallowed'
+      );
+
+      // TPKEY1 pre-check against /api/tma/vault/config: outdated invite (Server-Key != Code-Key) must reject cleanly without mutating TOFU pin
+      const adminKpOutdated = cryptoMod.generateEd25519Keypair();
+      globalThis.fetch = (async (input: RequestInfo | URL) => {
+        const u = String(input);
+        if (u.includes('/api/tma/vault/config')) {
+          return new Response(
+            JSON.stringify({
+              ok: true,
+              admin_ed25519_pubkey: adminKp1.publicKeyB64u,
+              current_key_version: 2,
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+        return new Response(JSON.stringify({ ok: false }), { status: 404 });
+      }) as typeof fetch;
+      const outdatedInviteJson = JSON.stringify({
+        v: 1,
+        p: cryptoMod.bytesToBase64Url(cryptoMod.randomBytes(32)),
+        a: adminKpOutdated.publicKeyB64u,
+      });
+      const outdatedTpKey1 = 'TPKEY1:' + cryptoMod.bytesToBase64Url(new TextEncoder().encode(outdatedInviteJson));
+      await assert.rejects(
+        () => kr.importInviteBundleTpKey1(outdatedTpKey1, { autoBootstrap: false }),
+        (err: unknown) => {
+          if (!(err instanceof keyringMod.TeleportSecurityError)) return false;
+          return (
+            err.code === 'INVITE_ADMIN_KEY_OUTDATED' &&
+            err.message.includes('Dieser QR-/TPKEY1-Code ist veraltet') &&
+            err.details?.serverFingerprint === `${adminKp1.publicKeyB64u.slice(0, 8)}…` &&
+            err.details?.codeFingerprint === `${adminKpOutdated.publicKeyB64u.slice(0, 8)}…`
+          );
+        },
+        'Outdated TPKEY1 invite must fail pre-check with INVITE_ADMIN_KEY_OUTDATED before touching TOFU pin'
+      );
+      assert.strictEqual(
+        kr.getPinnedAdminPubKey(),
+        adminKp1.publicKeyB64u,
+        'Outdated TPKEY1 invite must never overwrite locally pinned admin_ed25519_pubkey'
+      );
+
+      // Explicit user-confirmed clearAllLocalData() must clear pinned_admin_ed25519_pubkey
+      await kr.clearAllLocalData();
+      assert.strictEqual(
+        kr.getPinnedAdminPubKey(),
+        '',
+        'clearAllLocalData() must clear pinned_admin_ed25519_pubkey on deliberate user reset'
       );
     } finally {
       globalThis.fetch = prevFetch;
@@ -7250,6 +7310,311 @@ async function testItem17ZeroLeakLocalCatalogSearchAndFts5Hardening(): Promise<v
   console.log('✓ Item 17: Zero-Leak local search (32,757 titles), 150ms debounce, 40-card chunking, E2E wish CTA & Android FTS5 verified');
 }
 
+async function testItem18OnboardingBootstrapErrorsAndContextAssistant(): Promise<void> {
+  const { TelePortClientKeyring } = await import('../src/crypto/teleport-keyring');
+
+  const origFetch = globalThis.fetch;
+  const origWindow = (globalThis as any).window;
+  const origLocalStorage = (globalThis as any).localStorage;
+  const lsStore = new Map<string, string>();
+  const mockStorage = {
+    getItem: (k: string) => (lsStore.has(k) ? lsStore.get(k)! : null),
+    setItem: (k: string, v: string) => {
+      lsStore.set(k, String(v));
+    },
+    removeItem: (k: string) => {
+      lsStore.delete(k);
+    },
+    clear: () => lsStore.clear(),
+  };
+
+  try {
+    (globalThis as any).localStorage = mockStorage;
+    (globalThis as any).window = {
+      isSecureContext: true,
+      location: { origin: 'https://teleport.example.workers.dev', protocol: 'https:', pathname: '/app', search: '', hash: '' },
+      localStorage: mockStorage,
+      dispatchEvent: () => true,
+    };
+
+    const userHash = 'uh_' + 'b'.repeat(61);
+    let bootstrapResponse: { status: number; body: Record<string, unknown> } = {
+      status: 409,
+      body: { ok: false, error: 'BOOTSTRAP_ALREADY_COMPLETED' },
+    };
+
+    let envelopesSelfCallCount = 0;
+    let envelopesSelf304Count = 0;
+    let devicesListCallCount = 0;
+    const sampleEnvEtag = '"tp-env-item18etag000001"';
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      const reqHeaders = new Headers(init?.headers || (input instanceof Request ? input.headers : undefined));
+      if (url.includes('/api/v1/time')) {
+        return new Response(JSON.stringify({ ok: true, server_time_ms: Date.now() }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      if (url.includes('/api/auth/tma-session')) {
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            session_token: 'tp1s.item18_test_payload.sig',
+            user_hash: userHash,
+            role: 'member',
+            db_epoch_id: 'epoch_item18',
+            current_key_version: 1,
+            active_device_count: 1,
+            device_registered: false,
+            has_key_version_1: true,
+            needs_bootstrap: false,
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url.includes('/api/v1/auth/bootstrap-device')) {
+        const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+        if (bootstrapResponse.status === 429) {
+          headers['Retry-After'] = '45';
+        }
+        return new Response(JSON.stringify(bootstrapResponse.body), {
+          status: bootstrapResponse.status,
+          headers,
+        });
+      }
+      if (url.includes('/api/v1/envelopes/self')) {
+        envelopesSelfCallCount += 1;
+        if (reqHeaders.get('If-None-Match') === sampleEnvEtag) {
+          envelopesSelf304Count += 1;
+          return new Response(null, {
+            status: 304,
+            headers: { ETag: sampleEnvEtag },
+          });
+        }
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            device_registered: true,
+            current_key_version: 1,
+            envelopes: [],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json', ETag: sampleEnvEtag } },
+        );
+      }
+      if (url.includes('/api/v1/devices/remove')) {
+        return new Response(
+          JSON.stringify({ ok: true, remaining_revocations_30d: 1 }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url.includes('/api/v1/devices')) {
+        devicesListCallCount += 1;
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            max_devices: 4,
+            remaining_revocations_30d: 2,
+            devices: [
+              { device_id: 'dev_other_1', device_name: 'Hauptgerät', platform: 'android_mobile', created_at: Date.now() },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      return new Response(JSON.stringify({ ok: false, error: 'UNEXPECTED_URL' }), {
+        status: 500,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }) as typeof fetch;
+
+    const kr = new TelePortClientKeyring();
+    await kr.init();
+    const authRes = await kr.authenticateWebSession('web_item18_tok');
+    assert.strictEqual(authRes.ok, true, 'Web session exchange must succeed');
+    assert.strictEqual(kr.getActiveDeviceCountOnServer(), 1, 'active_device_count from tma-session must be tracked');
+    assert.strictEqual(kr.getDeviceOnboardingState().active_device_count, 1, 'getDeviceOnboardingState must expose active_device_count');
+
+    // 1. Structured error codes from runTag0DeviceBootstrap (never swallowed as false)
+    const errorMatrix: Array<{ status: number; code: string; expectedSubstr: string }> = [
+      {
+        status: 409,
+        code: 'BOOTSTRAP_ALREADY_COMPLETED',
+        expectedSubstr: 'Auf deinem Konto ist bereits ein anderes vertrauenswürdiges Gerät registriert.',
+      },
+      {
+        status: 409,
+        code: 'DEVICE_ID_ALREADY_REVOKED',
+        expectedSubstr: 'widerrufen',
+      },
+      {
+        status: 403,
+        code: 'REVOCATION_CHURN_LIMIT_EXCEEDED',
+        expectedSubstr: 'Gerätewechsel-Limit',
+      },
+      {
+        status: 503,
+        code: 'D1_DAILY_WRITE_LIMIT_EXCEEDED',
+        expectedSubstr: 'Tages-Schreiblimit',
+      },
+      {
+        status: 429,
+        code: 'RATE_LIMIT_EXCEEDED',
+        expectedSubstr: '45 Sekunden',
+      },
+    ];
+
+    for (const tc of errorMatrix) {
+      bootstrapResponse = { status: tc.status, body: { ok: false, error: tc.code } };
+      const res = await kr.runTag0DeviceBootstrap({ userHash, role: 'member', hasExistingKeyVersion1: true });
+      assert.strictEqual(res.ok, false, `${tc.code} must return ok=false`);
+      assert.strictEqual(res.errorCode, tc.code, `${tc.code} must preserve exact errorCode`);
+      assert.strictEqual(res.httpStatus, tc.status, `${tc.code} must preserve exact httpStatus`);
+      assert.ok(
+        res.message.includes(tc.expectedSubstr),
+        `${tc.code} must return German explanation containing "${tc.expectedSubstr}" (got "${res.message}")`,
+      );
+    }
+
+    // 2. importInviteBundleTpKey1 hitting 409 BOOTSTRAP_ALREADY_COMPLETED must NOT return ok=true AND must NOT waste /api/v1/envelopes/self
+    envelopesSelfCallCount = 0;
+    bootstrapResponse = { status: 409, body: { ok: false, error: 'BOOTSTRAP_ALREADY_COMPLETED' } };
+    const adminKp = generateEd25519Keypair();
+    const adminPubB64u = adminKp.publicKeyB64u;
+    const pskBytes = new Uint8Array(32).fill(0x2a);
+    const inviteJson = JSON.stringify({
+      v: 1,
+      p: bytesToBase64Url(pskBytes),
+      a: adminPubB64u,
+    });
+    const tpKey1 = 'TPKEY1:' + bytesToBase64Url(new TextEncoder().encode(inviteJson));
+    const invRes = await kr.importInviteBundleTpKey1(tpKey1, { autoBootstrap: true });
+    assert.strictEqual(invRes.ok, false, '409 BOOTSTRAP_ALREADY_COMPLETED after importInviteBundleTpKey1 must return ok=false');
+    assert.strictEqual(envelopesSelfCallCount, 0, 'Failed 409 bootstrap must not trigger a wasted /api/v1/envelopes/self Worker call');
+    assert.strictEqual(invRes.inviteSaved, true, 'invite bundle local save status must be reported transparently');
+    assert.strictEqual(invRes.errorCode, 'BOOTSTRAP_ALREADY_COMPLETED', 'importInviteBundleTpKey1 must propagate BOOTSTRAP_ALREADY_COMPLETED');
+    assert.strictEqual(invRes.httpStatus, 409, 'importInviteBundleTpKey1 must propagate HTTP 409');
+    assert.strictEqual(invRes.bootstrapped, false);
+    assert.strictEqual(invRes.hasLiveAppKey, false);
+    assert.strictEqual(
+      invRes.message,
+      'Auf deinem Konto ist bereits ein anderes vertrauenswürdiges Gerät registriert.',
+      '409 message must match concise 1-sentence German copy',
+    );
+    const obStateAfter409 = kr.getDeviceOnboardingState();
+    assert.strictEqual(obStateAfter409.lastBootstrapError?.errorCode, 'BOOTSTRAP_ALREADY_COMPLETED');
+    assert.strictEqual(obStateAfter409.device_registered, false);
+    assert.ok((obStateAfter409.active_device_count ?? 0) >= 1);
+
+    // 3. Successful Day-0 bootstrap must return ok=true and clear lastBootstrapError
+    bootstrapResponse = {
+      status: 200,
+      body: {
+        ok: true,
+        session_token: 'tp1s.item18_bootstrapped.sig',
+        user_hash: userHash,
+      },
+    };
+    const okBoot = await kr.runTag0DeviceBootstrap({ userHash, role: 'member', hasExistingKeyVersion1: true });
+    assert.strictEqual(okBoot.ok, true, '200 bootstrap-device must return ok=true');
+    assert.strictEqual(okBoot.errorCode, null);
+    assert.strictEqual(okBoot.httpStatus, 200);
+    assert.strictEqual(kr.getDeviceOnboardingState().device_registered, true);
+    assert.strictEqual(kr.getDeviceOnboardingState().lastBootstrapError, null);
+
+    // 3b. ETag / 304 Not Modified on refreshSelfEnvelopes (0 JSON parse / 0 unwrap on 304)
+    envelopesSelfCallCount = 0;
+    envelopesSelf304Count = 0;
+    const envFirst = await kr.refreshSelfEnvelopes();
+    const envSecond = await kr.refreshSelfEnvelopes();
+    assert.strictEqual(envFirst, true, 'first refreshSelfEnvelopes (200 + ETag) must return true');
+    assert.strictEqual(envSecond, true, 'second refreshSelfEnvelopes (304 Not Modified) must return true');
+    assert.strictEqual(envelopesSelfCallCount, 2, 'two refreshSelfEnvelopes calls should issue 2 requests');
+    assert.strictEqual(envelopesSelf304Count, 1, 'second refreshSelfEnvelopes call must send If-None-Match and receive 304');
+
+    // 3c. listMyDevices single-flight + 15s cache, invalidated on removeMyDevice
+    devicesListCallCount = 0;
+    const [dl1, dl2] = await Promise.all([kr.listMyDevices(), kr.listMyDevices()]);
+    const dl3 = await kr.listMyDevices();
+    assert.strictEqual(dl1.devices.length, 1);
+    assert.strictEqual(dl2.devices.length, 1);
+    assert.strictEqual(dl3.devices.length, 1);
+    assert.strictEqual(devicesListCallCount, 1, 'parallel + immediate repeat listMyDevices must coalesce into 1 Worker/D1 call');
+    await kr.removeMyDevice('dev_other_1');
+    await kr.listMyDevices();
+    assert.strictEqual(devicesListCallCount, 2, 'removeMyDevice must invalidate listMyDevices cache');
+  } finally {
+    globalThis.fetch = origFetch;
+    (globalThis as any).window = origWindow;
+    (globalThis as any).localStorage = origLocalStorage;
+  }
+
+  // 4. Static verification of 08c/08b/08j onboarding UX, Worker Pre-Auth 0-D1, D1 batch, ETag 304 & adaptive pairing
+  const mod08b = readWorkerModuleGroup('08b');
+  const mod08c = readWorkerModuleGroup('08c');
+  const mod08j = readWorkerModuleGroup('08j');
+  const mod090a = fs.readFileSync(path.resolve(process.cwd(), 'worker-modules/09-0a-teleport-v1-auth-bootstrap.js'), 'utf8');
+  const mod090b = fs.readFileSync(path.resolve(process.cwd(), 'worker-modules/09-0b-teleport-v1-pairing-devices-envelopes.js'), 'utf8');
+  const mod090c = fs.readFileSync(path.resolve(process.cwd(), 'worker-modules/09-0c-teleport-v1-catalog-admin-scheduled.js'), 'utf8');
+  const krSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/crypto/teleport-keyring.ts'), 'utf8');
+
+  assert.ok(
+    mod08c.includes('Auf deinem Konto ist bereits ein anderes vertrauenswürdiges Gerät registriert.') &&
+      mod08c.includes('Per 6-stelligem Code koppeln (Option 1)') &&
+      mod08c.includes('Meine Geräte ansehen / Altes Gerät entfernen') &&
+      mod08c.includes('Schritt 1 von 2') &&
+      mod08c.includes('Schritt 2 von 2') &&
+      mod08c.includes('Gerät angemeldet — warte auf Freigabe im Setup Studio') &&
+      mod08c.includes('switchToOnboardingOption1CodeClient') &&
+      mod08c.includes('switchToOnboardingOption2InviteClient') &&
+      mod08c.includes('openOnboardingMyDevicesClient') &&
+      mod08c.includes('retryDeviceOnboardingBootstrapClient') &&
+      mod08c.includes('TP_ONBOARD_AUTO_POLL_DELAYS_MS') &&
+      mod08c.includes('ctx.deviceRegistered === true') &&
+      mod08c.includes('savedMountInput') &&
+      mod08c.includes('tpOnboardPairCountdownSec') &&
+      mod08c.includes('copyDeviceOnboardingPairCodeClient') &&
+      mod08c.includes('renderOnboardingBootstrapConflictCardHtmlClient'),
+    '08c must implement 409 action card, context-sensitive Option 1/2 jump, Worker-friendly backoff polling, countdown, code-copy, 1-click saved-invite retry, input preservation, and step indicator',
+  );
+  assert.ok(
+    mod090b.includes('const batchRes = await rawDb.batch([envStmt, devStmt])') &&
+      mod090b.includes('status: 304') &&
+      mod090b.includes('if (!tpV1HasAnyAuthHeader(request))') &&
+      mod090a.includes('if (!tpV1HasAnyAuthHeader(request) && !hasBodyAuth)') &&
+      mod090c.includes('if (!tpV1HasAnyAuthHeader(request) && !hasBodyAuth)'),
+    'Worker 09-0a/09-0b/09-0c must enforce Pre-Auth 401 before D1 init, batch /api/v1/envelopes/self queries, and return 304 on ETag match',
+  );
+  assert.ok(
+    krSrc.includes('computeNextPollDelayMs') &&
+      krSrc.includes('lastPairingPollRetryAfterMs') &&
+      krSrc.includes('tvPairingPollListenersCleanup') &&
+      krSrc.includes("res.status === 304"),
+    'teleport-keyring.ts must use adaptive visibility-aware pairing poll with Retry-After and ETag 304 handling',
+  );
+  assert.ok(
+    mod08b.includes('.tp-onboard-touch-btn') &&
+      mod08b.includes('min-height: 44px;') &&
+      mod08b.includes('.tp-onboard-conflict-card') &&
+      mod08b.includes('.tp-onboard-wait-progress'),
+    '08b must define thumb-friendly 44px touch buttons, conflict card, and waiting progress CSS',
+  );
+  assert.ok(
+    mod08j.includes('if (!invRes || !invRes.ok)') &&
+      mod08j.includes('handleDeviceOnboardingBootstrapConflictClient') &&
+      mod08j.includes('Konto ist bereit für dieses Gerät') &&
+      mod08j.includes('clearDeviceOnboardingConflictClient'),
+    '08j must handle 409 QR scan by switching to devices tab, clear stale conflict on 0 devices, and show 1-click recovery CTA',
+  );
+  assert.ok(
+    !/\.(innerHTML|outerHTML|insertAdjacentHTML)\b/.test(mod08c) &&
+      !/\.(innerHTML|outerHTML|insertAdjacentHTML)\b/.test(mod08j),
+    '08c and 08j must remain free of innerHTML/outerHTML/insertAdjacentHTML',
+  );
+
+  console.log('✓ Item 18: Structured bootstrap errors, Pre-Auth 0-D1, ETag/304, adaptive pairing, device cache & onboarding UX verified');
+}
+
 async function main(): Promise<void> {
   await testCrossChunkAes256CtrTs();
   await testServiceWorkerCrossChunkAndSafari206Probe();
@@ -7284,6 +7649,7 @@ async function main(): Promise<void> {
   await testItem15UnpairedBrowserOnboardingAndCallSuppression();
   await testItem16CalmStartupAndSettingsAmpelUx();
   await testItem17ZeroLeakLocalCatalogSearchAndFts5Hardening();
+  await testItem18OnboardingBootstrapErrorsAndContextAssistant();
   console.log('ALL TELEPORT HARDENING TS TESTS PASSED');
 }
 

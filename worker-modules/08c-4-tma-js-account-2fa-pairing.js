@@ -124,7 +124,11 @@
               if (v1Res && v1Res.ok && !isDeviceLoggedInWithoutFilmKeyClient() && window.TelePortCatalog && typeof window.TelePortCatalog.syncCatalogDelta === "function") {
                 return window.TelePortCatalog.syncCatalogDelta({ forceFull: false }).catch(() => {});
               }
-            }).catch(() => {});
+            }).catch((v1Err) => {
+              if (typeof window.handleTelePortTofuSecurityErrorClient === "function") {
+                window.handleTelePortTofuSecurityErrorClient(v1Err, { context: "web_login" });
+              }
+            });
           }
           loadDiscover(state.type, state.genreId, state.mode, state.sort);
         } catch (err) {
@@ -190,10 +194,29 @@
         _tpDeviceOnboardingState.pairingState = null;
         _tpDeviceOnboardingState.pairingBusy = false;
         _tpDeviceOnboardingState.pairingError = "";
+        _tpDeviceOnboardingState.pairCodeInputOpen = false;
+        _tpDeviceOnboardingState.pairCodeBusy = false;
+        _tpDeviceOnboardingState.pairCodeFeedback = "";
+        _tpDeviceOnboardingState.pairCodeFeedbackKind = "";
         _tpDeviceOnboardingState.importOpen = false;
         _tpDeviceOnboardingState.importMsg = "";
+        _tpDeviceOnboardingState.importKind = "";
+        _tpDeviceOnboardingState.bootstrapConflict = null;
+        _tpDeviceOnboardingState.moreOptionsOpen = false;
         _tpDeviceOnboardingState.waitMsg = "";
         _tpDeviceOnboardingState.waitLastCheckedAt = 0;
+        _tpDeviceOnboardingState.waitAutoAttempts = 0;
+        _tpDeviceOnboardingState.waitNextDelayMs = 5000;
+        _tpDeviceOnboardingState.waitNextAt = 0;
+        _tpDeviceOnboardingState.waitVisibleElapsedMs = 0;
+        _tpDeviceOnboardingState.waitWindowStartedAt = 0;
+        _tpDeviceOnboardingState.waitWindowExhausted = false;
+        _tpDeviceOnboardingState.keyReceivedBannerUntil = 0;
+        if (_tpDeviceOnboardingState.keyReceivedBannerTimer) {
+          clearTimeout(_tpDeviceOnboardingState.keyReceivedBannerTimer);
+          _tpDeviceOnboardingState.keyReceivedBannerTimer = null;
+        }
+        _tpDeviceOnboardingState.kcommitMismatchDiag = null;
         if (window.TelePortKeyring && typeof window.TelePortKeyring.setSessionToken === "function") {
           try { window.TelePortKeyring.setSessionToken(""); } catch (_e) {}
         }
@@ -255,8 +278,15 @@
       async function executeFullLocalSessionResetClient() {
         const btn = document.getElementById("tpFullResetConfirmBtn");
         const fb = document.getElementById("tpFullResetFeedback");
+        const tofuBtn = document.getElementById("tpTofuResetConfirmBtn");
+        const tofuFb = document.getElementById("tpTofuResetFeedback");
+        const setResetFeedback = (msg) => {
+          if (fb) fb.textContent = msg;
+          if (tofuFb) tofuFb.textContent = msg;
+        };
         if (btn) btn.disabled = true;
-        if (fb) fb.textContent = "⏳ Lösche Session, Schlüsselbund & lokalen Cache…";
+        if (tofuBtn) tofuBtn.disabled = true;
+        setResetFeedback("⏳ Lösche Session, Schlüsselbund & lokalen Cache…");
         try {
           if (typeof window.unregisterTvPresenceBeforeLogoutClient === "function") {
             try { window.unregisterTvPresenceBeforeLogoutClient(); } catch (_e) {}
@@ -292,6 +322,7 @@
           try { sessionStorage.clear(); } catch (_e) {}
           try {
             const dbNames = new Set([
+              "teleport_v1_keyring_db",
               "teleport_keyring_v1",
               "teleport_catalog_v1",
               "teleport_vault_v1",
@@ -326,7 +357,7 @@
               await Promise.all(keys.map((k) => window.caches.delete(k).catch(() => false)));
             }
           } catch (_e) {}
-          if (fb) fb.textContent = "✅ Alles lokal zurückgesetzt — lade TelePort sauber neu…";
+          setResetFeedback("✅ Alles lokal zurückgesetzt — lade TelePort sauber neu…");
           setTimeout(() => {
             try {
               window.location.replace(window.location.origin + "/");
@@ -334,9 +365,16 @@
               window.location.href = "/";
             }
           }, 250);
+          return true;
         } catch (err) {
           if (btn) btn.disabled = false;
-          if (fb) fb.textContent = "❌ Fehler beim Zurücksetzen: " + String(err && err.message ? err.message : err);
+          if (tofuBtn) tofuBtn.disabled = false;
+          const tofuCancelBtn = document.getElementById("tpTofuResetCancelStep2Btn");
+          const tofuCloseBtn = document.getElementById("tpTofuDiagCloseBtn");
+          if (tofuCancelBtn) tofuCancelBtn.disabled = false;
+          if (tofuCloseBtn) tofuCloseBtn.disabled = false;
+          setResetFeedback("❌ Fehler beim Zurücksetzen: " + String(err && err.message ? err.message : err));
+          return false;
         }
       }
       window.toggleAccountFullResetWarningClient = toggleAccountFullResetWarningClient;
@@ -1697,6 +1735,7 @@
           document.getElementById("tpEmergencyVaultConfigOverlay") ||
           document.getElementById("tpLocalTmdbFallbackOverlay") ||
           document.getElementById("tpSecureContextGuardModal") ||
+          document.getElementById("tpTofuDiagnosisModalOverlay") ||
           document.getElementById("tpBotNotStartedModal") ||
           document.getElementById("tpVaultOpenBrowserModal") ||
           document.getElementById("tpV1KeyringModalOverlay")

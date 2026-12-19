@@ -147,18 +147,45 @@ export interface PairingStartState {
   sas_code?: string;
 }
 
+export interface TeleportSecurityErrorDetails {
+  reason?: 'TOFU_ADMIN_KEY_MISMATCH' | 'INVITE_ADMIN_KEY_OUTDATED' | 'TOFU_BEACON_MISMATCH' | string;
+  pinnedFingerprint?: string;
+  incomingFingerprint?: string;
+  pinnedAdminPubKeyB64u?: string;
+  incomingAdminPubKeyB64u?: string;
+  serverAdminPubKeyB64u?: string;
+  serverFingerprint?: string;
+  codeAdminPubKeyB64u?: string;
+  codeFingerprint?: string;
+  source?: 'server' | 'invite' | 'recovery' | string;
+}
+
+export function formatAdminPubKeyShortFingerprint(pubKeyB64u: string): string {
+  const clean = String(pubKeyB64u || '').trim();
+  if (!clean) return '—';
+  return clean.length > 8 ? `${clean.slice(0, 8)}…` : clean;
+}
+
 export class TeleportSecurityError extends Error {
   public readonly code: string;
-  constructor(code: string, message: string) {
+  public readonly details?: TeleportSecurityErrorDetails;
+  constructor(code: string, message: string, details?: TeleportSecurityErrorDetails) {
     super(message);
     this.name = 'TeleportSecurityError';
     this.code = code;
+    if (details) {
+      this.details = details;
+    }
   }
 }
 
 export class TofuViolationError extends TeleportSecurityError {
-  constructor(message: string) {
-    super('TOFU_VIOLATION', message);
+  constructor(
+    message: string,
+    code = 'TOFU_VIOLATION',
+    details?: TeleportSecurityErrorDetails
+  ) {
+    super(code, message, details);
     this.name = 'TofuViolationError';
   }
 }
@@ -184,6 +211,19 @@ export interface RegisteredDeviceItem {
   created_at: number;
   revoked_at: number | null;
   is_current?: boolean;
+}
+
+export interface SelfEnvelopesCheckResult {
+  ok: boolean;
+  notModified: boolean;
+  status: number;
+  receivedCount: number;
+  unwrappedCount: number;
+  unwrapErrors: number;
+  hasLiveAppKey: boolean;
+  deviceRegistered: boolean | null;
+  retryAfterMs: number;
+  checkedAt: number;
 }
 
 interface TelegramStorageCallback {
@@ -424,10 +464,21 @@ async function secureStorageRemove(key: string): Promise<void> {
   if (isBotApi90SecureStorageAvailable()) {
     const tg = getTelegramWebApp()!;
     await new Promise<void>((resolve) => {
-      try {
-        tg.SecureStorage!.removeItem(key, () => resolve());
-      } catch (_e) {
+      let settled = false;
+      const done = () => {
+        if (settled) return;
+        settled = true;
         resolve();
+      };
+      const timer = setTimeout(done, 400);
+      try {
+        tg.SecureStorage!.removeItem(key, () => {
+          clearTimeout(timer);
+          done();
+        });
+      } catch (_e) {
+        clearTimeout(timer);
+        done();
       }
     });
   }
@@ -460,6 +511,45 @@ async function deviceStorageSet(key: string, value: string): Promise<void> {
       }
     });
   }
+}
+
+async function deviceStorageRemove(key: string): Promise<void> {
+  await idbRemove(`dev_${key}`);
+  if (isBotApi90DeviceStorageAvailable()) {
+    const tg = getTelegramWebApp()!;
+    await new Promise<void>((resolve) => {
+      let settled = false;
+      const done = () => {
+        if (settled) return;
+        settled = true;
+        resolve();
+      };
+      const timer = setTimeout(done, 400);
+      try {
+        tg.DeviceStorage!.removeItem(key, () => {
+          clearTimeout(timer);
+          done();
+        });
+      } catch (_e) {
+        clearTimeout(timer);
+        done();
+      }
+    });
+  }
+}
+
+async function closeKeyringIdb(): Promise<void> {
+  if (!idbPromise) return;
+  const pending = idbPromise;
+  idbPromise = null;
+  try {
+    const db = await pending;
+    if (db) {
+      try {
+        db.close();
+      } catch (_e) {}
+    }
+  } catch (_e) {}
 }
 
 // ============================================================================
@@ -790,6 +880,12 @@ export function translateDeviceErrorToGerman(errorCodeOrMessage: string): string
   if (upper.includes('MAX_DEVICES_REACHED') || upper.includes('DEVICE_LIMIT')) {
     return 'Maximale Geräteanzahl (4 Geräte) erreicht. Bitte entferne zuerst ein altes Gerät unter „Meine Geräte“.';
   }
+  if (upper.includes('BOOTSTRAP_ALREADY_COMPLETED')) {
+    return 'Auf deinem Konto ist bereits ein anderes vertrauenswürdiges Gerät registriert.';
+  }
+  if (upper.includes('DEVICE_ID_ALREADY_REVOKED')) {
+    return 'Diese Geräte-ID wurde bereits widerrufen. Bitte setze das Gerät zurück oder kopple ein neues Gerät.';
+  }
   if (upper.includes('REVOCATION_LIMIT') || upper.includes('CHURN_LIMIT') || upper.includes('MAX_REVOCATIONS')) {
     return 'Gerätewechsel-Limit erreicht (maximal 2 Geräte-Entfernungen innerhalb von 30 Tagen).';
   }
@@ -802,10 +898,16 @@ export function translateDeviceErrorToGerman(errorCodeOrMessage: string): string
   if (upper.includes('PAIRING_EXPIRED') || upper.includes('EXPIRED')) {
     return 'Der Kopplungscode ist abgelaufen (120s). Bitte starte die Kopplung neu.';
   }
+  if (upper.includes('INVITE_ADMIN_KEY_OUTDATED')) {
+    return 'Dieser QR-/TPKEY1-Code ist veraltet und passt nicht zum aktuellen Server. Bitte im Setup Studio eine neue Einladung erstellen.';
+  }
+  if (upper.includes('TOFU_ADMIN_KEY_MISMATCH')) {
+    return 'TOFU-Sicherheitsalarm: Der lokal gespeicherte Admin-Schlüssel stimmt nicht mit dem aktuellen Server überein.';
+  }
   if (upper.includes('ENC_BIND_INVALID') || upper.includes('SIGNATURE_INVALID')) {
     return 'Sicherheitswarnung: Die kryptografische Gerätesignatur (TP_ENC_BIND) ist ungültig!';
   }
-  if (upper.includes('RATE_LIMITED') || upper.includes('TOO_MANY_REQUESTS')) {
+  if (upper.includes('RATE_LIMIT') || upper.includes('TOO_MANY_REQUESTS')) {
     return 'Zu viele Anfragen (429). Bitte warte einen kurzen Moment.';
   }
   if (upper.includes('DEVICE_OR_USER_REVOKED') || upper.includes('DEVICE_NOT_REGISTERED')) {
@@ -823,22 +925,115 @@ export function translateDeviceErrorToGerman(errorCodeOrMessage: string): string
   return code || 'Unbekannter Fehler bei der Geräte-Operation.';
 }
 
-function detectClientPlatform(): { platform: DevicePlatform; deviceName: string } {
+const LEGACY_GENERIC_DEVICE_NAME_SET = new Set([
+  '',
+  'browser',
+  'web client',
+  'web-browser / pwa',
+  'android app / pwa',
+  'fire tv / smart tv',
+  'primary device',
+  'fernseher / gerät',
+  'unknown',
+]);
+
+export function isGenericLegacyDeviceName(name: string | null | undefined): boolean {
+  const clean = String(name || '').trim();
+  if (!clean) return true;
+  if (LEGACY_GENERIC_DEVICE_NAME_SET.has(clean.toLowerCase())) return true;
+  if (/^Telegram\s*\([^)]+\)$/i.test(clean)) return true;
+  return false;
+}
+
+function detectClientOsLabel(ua: string, tgPlat?: string): string {
+  const platLower = String(tgPlat || '').trim().toLowerCase();
+  if (platLower === 'android') return 'Android';
+  if (platLower === 'ios') return 'iOS';
+  if (platLower === 'macos') return 'macOS';
+  if (platLower === 'linux') return 'Linux';
+  if (platLower === 'windows' || platLower === 'win') return 'Windows';
+
+  const navAny = typeof navigator !== 'undefined' ? (navigator as unknown as {
+    userAgentData?: { platform?: string };
+    platform?: string;
+    maxTouchPoints?: number;
+  }) : null;
+  const uaDataPlat = String(navAny?.userAgentData?.platform || '').trim();
+  const navPlat = String(navAny?.platform || '').trim();
+  const touchPoints = Number(navAny?.maxTouchPoints || 0);
+
+  if (/iPad|iPhone|iPod/i.test(ua) || (/Macintosh|MacIntel/i.test(ua + ' ' + navPlat) && touchPoints > 1)) {
+    return 'iOS';
+  }
+  if (/Android/i.test(ua) || /^Android$/i.test(uaDataPlat)) return 'Android';
+  if (/CrOS/i.test(ua) || /Chrome OS/i.test(uaDataPlat)) return 'ChromeOS';
+  if (/Windows|Win32|Win64/i.test(ua + ' ' + uaDataPlat + ' ' + navPlat)) return 'Windows';
+  if (/Macintosh|Mac OS X|macOS|MacIntel/i.test(ua + ' ' + uaDataPlat + ' ' + navPlat)) return 'macOS';
+  if (/Linux|X11/i.test(ua + ' ' + uaDataPlat + ' ' + navPlat)) return 'Linux';
+
+  if (platLower === 'tdesktop') return 'Desktop';
+  if (platLower === 'weba' || platLower === 'webk' || platLower === 'web') return 'Web';
+  return '';
+}
+
+function detectClientBrowserLabel(ua: string): string {
+  if (/EdgA?\/|EdgiOS\//i.test(ua)) return 'Edge';
+  if (/OPR\/|Opera/i.test(ua)) return 'Opera';
+  if (/SamsungBrowser\//i.test(ua)) return 'Samsung Internet';
+  if (/Vivaldi\//i.test(ua)) return 'Vivaldi';
+  if (/Firefox\/|FxiOS\//i.test(ua)) return 'Firefox';
+  const navAny = typeof navigator !== 'undefined' ? (navigator as unknown as { brave?: unknown }) : null;
+  if (/Brave/i.test(ua) || Boolean(navAny?.brave)) return 'Brave';
+  if (/Chrome\/|CriOS\//i.test(ua)) return 'Chrome';
+  if (/Safari\//i.test(ua)) return 'Safari';
+  return 'Browser';
+}
+
+export function detectClientPlatform(): { platform: DevicePlatform; deviceName: string } {
   if (typeof navigator === 'undefined') {
     return { platform: 'web', deviceName: 'Browser' };
   }
   const ua = navigator.userAgent || '';
-  if (/AFT|FireTV|SmartTV|Android TV|BRAVIA|Tizen|Web0S/i.test(ua)) {
-    return { platform: 'android_tv', deviceName: 'Fire TV / Smart TV' };
+  if (/AFT|FireTV/i.test(ua)) {
+    return { platform: 'android_tv', deviceName: 'Fire TV' };
   }
-  if (/Android/i.test(ua) && /Wv|Mobile/i.test(ua) && !getTelegramWebApp()?.initData) {
-    return { platform: 'android_mobile', deviceName: 'Android App / PWA' };
+  if (/Android TV|BRAVIA|MIBOX|SHIELD/i.test(ua)) {
+    return { platform: 'android_tv', deviceName: 'Android TV' };
   }
-  const tgPlat = getTelegramWebApp()?.platform;
-  if (tgPlat && tgPlat !== 'unknown') {
-    return { platform: 'web', deviceName: `Telegram (${tgPlat})` };
+  if (/Tizen/i.test(ua)) {
+    return { platform: 'android_tv', deviceName: 'Samsung Smart TV' };
   }
-  return { platform: 'web', deviceName: 'Web-Browser / PWA' };
+  if (/Web0S|WebOS/i.test(ua)) {
+    return { platform: 'android_tv', deviceName: 'LG Smart TV' };
+  }
+  if (/SmartTV/i.test(ua)) {
+    return { platform: 'android_tv', deviceName: 'Smart TV' };
+  }
+
+  const hasNativeBridge = typeof window !== 'undefined' && Boolean((window as unknown as { TelePortNative?: unknown }).TelePortNative);
+  if (hasNativeBridge) {
+    return { platform: 'android_mobile', deviceName: 'TelePort App (Android)' };
+  }
+
+  const tgWebApp = getTelegramWebApp();
+  const tgPlat = String(tgWebApp?.platform || '').trim();
+  const isTelegramMiniApp = Boolean(tgWebApp?.initData) || Boolean(tgPlat && tgPlat !== 'unknown');
+  if (isTelegramMiniApp) {
+    const osLabel = detectClientOsLabel(ua, tgPlat);
+    return {
+      platform: 'web',
+      deviceName: osLabel ? `Telegram Mini-App (${osLabel})` : 'Telegram Mini-App',
+    };
+  }
+
+  if (/Android/i.test(ua) && /;\s*wv\)/i.test(ua)) {
+    return { platform: 'android_mobile', deviceName: 'Android App' };
+  }
+
+  const browserLabel = detectClientBrowserLabel(ua);
+  const osLabel = detectClientOsLabel(ua);
+  const readableName = osLabel ? `${browserLabel} (${osLabel})` : browserLabel;
+  return { platform: 'web', deviceName: readableName };
 }
 
 function generateDeviceUuid(): string {
@@ -856,6 +1051,13 @@ export interface LiveAppKeyAvailabilityEvent {
   keyVersions: number[];
   highestKeyVersion: number;
   source: string;
+}
+
+export interface Tag0BootstrapResult {
+  ok: boolean;
+  errorCode: string | null;
+  httpStatus: number;
+  message: string;
 }
 
 export class TelePortClientKeyring {
@@ -892,15 +1094,44 @@ export class TelePortClientKeyring {
   private initialized = false;
   private activePairingLookup: PairingLookupResult | null = null;
   private activeTvPairingState: PairingStartState | null = null;
-  private tvPairingPollTimer: ReturnType<typeof setInterval> | null = null;
+  private tvPairingPollTimer: ReturnType<typeof setTimeout> | null = null;
   private tvPairingPollGeneration = 0;
+  private tvPairingPollListenersCleanup: (() => void) | null = null;
+  private lastPairingPollRetryAfterMs = 0;
   private initInFlight: Promise<void> | null = null;
   private reauthInFlight: Promise<boolean> | null = null;
   private refreshEnvelopesInFlight: Promise<boolean> | null = null;
+  private lastEnvelopesEtag = '';
+  private lastEnvelopesDeviceId = '';
+  private lastSelfEnvelopesResult: SelfEnvelopesCheckResult | null = null;
+  private listDevicesInFlight: Promise<{
+    devices: RegisteredDeviceItem[];
+    max_devices: number;
+    remaining_revocations_30d: number;
+  }> | null = null;
+  private listDevicesCache: {
+    fetchedAt: number;
+    data: {
+      devices: RegisteredDeviceItem[];
+      max_devices: number;
+      remaining_revocations_30d: number;
+    };
+  } | null = null;
   private initDataExchanged = false;
   private deviceRegisteredOnServer: boolean | null = null;
+  private activeDeviceCountOnServer: number | null = null;
+  private lastBootstrapError: Tag0BootstrapResult | null = null;
   private inviteBundleJustImported = false;
   private pendingInviteToken = '';
+  private serverAdminPubKeyPrecheckCache: { pubKeyB64u: string; fetchedAt: number } | null = null;
+  private serverAdminPubKeyPrecheckInFlight: Promise<string> | null = null;
+  private lastTofuMismatch: {
+    pinnedShort: string;
+    incomingShort: string;
+    reason: string;
+    source: string;
+    detectedAt: number;
+  } | null = null;
 
   private readPendingInviteToken(): string {
     if (this.pendingInviteToken) return this.pendingInviteToken;
@@ -960,6 +1191,18 @@ export class TelePortClientKeyring {
     return this.deviceRegisteredOnServer;
   }
 
+  public getActiveDeviceCountOnServer(): number | null {
+    return this.activeDeviceCountOnServer;
+  }
+
+  public getLastBootstrapError(): Tag0BootstrapResult | null {
+    return this.lastBootstrapError ? { ...this.lastBootstrapError } : null;
+  }
+
+  public clearLastBootstrapError(): void {
+    this.lastBootstrapError = null;
+  }
+
   public canUseDeviceChallengeAuth(): boolean {
     if (!this.deviceKeys || !this.meta.user_hash) return false;
     if (this.deviceRegisteredOnServer === true) return true;
@@ -976,11 +1219,106 @@ export class TelePortClientKeyring {
     return Boolean(this.userPsk && this.userPsk.byteLength === 32);
   }
 
+  public isLeafDevice(): boolean {
+    if (this.deviceKeys?.platform === 'android_tv') return true;
+    const hasDevPsk = Boolean(this.devicePsk && this.devicePsk.byteLength === 32);
+    return this.hasUserPrivateKey() && !this.hasUserPsk() && hasDevPsk;
+  }
+
+  public getLastTofuMismatch(): {
+    pinnedShort: string;
+    incomingShort: string;
+    reason: string;
+    source: string;
+    detectedAt: number;
+  } | null {
+    return this.lastTofuMismatch ? { ...this.lastTofuMismatch } : null;
+  }
+
+  /**
+   * Returns strictly non-secret metadata & truncated public fingerprints for self-diagnosis UI
+   * and safe clipboard export. NEVER exposes private keys, liveAppKeys, user_psk, tokens, or api_hash.
+   */
+  public getSafeDiagnosticsSnapshot(): {
+    deviceIdShort: string;
+    deviceName: string;
+    platform: DevicePlatform;
+    isLeafDevice: boolean;
+    devicePubKeyShort: string;
+    pinnedAdminKeyShort: string;
+    hasPinnedAdminKey: boolean;
+    lastTofuMismatch: {
+      pinnedShort: string;
+      incomingShort: string;
+      reason: string;
+      source: string;
+      detectedAt: number;
+    } | null;
+    deviceRegisteredOnServer: boolean | null;
+    activeDeviceCountOnServer: number | null;
+    hasLiveAppKey: boolean;
+    highestSeenKeyVersion: number;
+    liveAppKeyVersions: number[];
+    hasUserPrivateKey: boolean;
+    hasUserPsk: boolean;
+    hasSessionToken: boolean;
+    role: UserRole;
+    dbEpochShort: string;
+    clockSynced: boolean;
+    clockOffsetMs: number;
+    lastBootstrapErrorCode: string | null;
+    lastSelfEnvelopesOk: boolean | null;
+    lastSelfEnvelopesHttpStatus: number;
+  } {
+    const detected = detectClientPlatform();
+    const rawDevId = String(this.deviceKeys?.device_id || '').trim();
+    const deviceIdShort = rawDevId
+      ? (rawDevId.length > 16 ? `${rawDevId.slice(0, 8)}…${rawDevId.slice(-4)}` : rawDevId)
+      : '';
+    const storedName = String(this.deviceKeys?.device_name || '').trim();
+    const deviceName = !isGenericLegacyDeviceName(storedName) ? storedName : detected.deviceName;
+    const pinnedRaw = String(this.meta.pinned_admin_ed25519_pubkey || '').trim();
+    const dbEpochRaw = String(this.meta.db_epoch_id || '').trim();
+    const keyVersions = Array.from(this.liveAppKeys.keys()).sort((a, b) => a - b);
+    return {
+      deviceIdShort,
+      deviceName,
+      platform: this.deviceKeys?.platform || detected.platform,
+      isLeafDevice: this.isLeafDevice(),
+      devicePubKeyShort: this.deviceKeys?.ed25519_pub_b64u
+        ? formatAdminPubKeyShortFingerprint(this.deviceKeys.ed25519_pub_b64u)
+        : '',
+      pinnedAdminKeyShort: pinnedRaw ? formatAdminPubKeyShortFingerprint(pinnedRaw) : '',
+      hasPinnedAdminKey: Boolean(pinnedRaw),
+      lastTofuMismatch: this.getLastTofuMismatch(),
+      deviceRegisteredOnServer: this.deviceRegisteredOnServer,
+      activeDeviceCountOnServer: this.activeDeviceCountOnServer,
+      hasLiveAppKey: this.liveAppKeys.size > 0,
+      highestSeenKeyVersion: Number(this.meta.highest_seen_key_version || 0),
+      liveAppKeyVersions: keyVersions,
+      hasUserPrivateKey: this.hasUserPrivateKey(),
+      hasUserPsk: this.hasUserPsk(),
+      hasSessionToken: Boolean(this.sessionToken),
+      role: this.meta.role,
+      dbEpochShort: dbEpochRaw ? formatAdminPubKeyShortFingerprint(dbEpochRaw) : '',
+      clockSynced: this.clockSynced,
+      clockOffsetMs: this.serverTimeOffsetMs,
+      lastBootstrapErrorCode: this.lastBootstrapError?.errorCode || null,
+      lastSelfEnvelopesOk: this.lastSelfEnvelopesResult ? this.lastSelfEnvelopesResult.ok : null,
+      lastSelfEnvelopesHttpStatus: Number(this.lastSelfEnvelopesResult?.status || 0),
+    };
+  }
+
   public getDeviceOnboardingState(): {
     loggedIn: boolean;
     hasFilmKey: boolean;
+    hasLiveAppKey: boolean;
     hasUserPsk: boolean;
     deviceRegisteredOnServer: boolean | null;
+    device_registered: boolean | null;
+    activeDeviceCount: number | null;
+    active_device_count: number | null;
+    lastBootstrapError: Tag0BootstrapResult | null;
     awaitingFilmKey: boolean;
     deviceId: string;
     deviceName: string;
@@ -992,8 +1330,13 @@ export class TelePortClientKeyring {
     return {
       loggedIn,
       hasFilmKey,
+      hasLiveAppKey: hasFilmKey,
       hasUserPsk: this.hasUserPsk(),
       deviceRegisteredOnServer: this.deviceRegisteredOnServer,
+      device_registered: this.deviceRegisteredOnServer,
+      activeDeviceCount: this.activeDeviceCountOnServer,
+      active_device_count: this.activeDeviceCountOnServer,
+      lastBootstrapError: this.lastBootstrapError ? { ...this.lastBootstrapError } : null,
       awaitingFilmKey: loggedIn && !hasFilmKey,
       deviceId: this.deviceKeys?.device_id || '',
       deviceName: this.deviceKeys?.device_name || '',
@@ -1013,11 +1356,15 @@ export class TelePortClientKeyring {
     opts: { autoBootstrap?: boolean } = {}
   ): Promise<{
     ok: boolean;
+    inviteSaved: boolean;
     adminPubKeyB64u: string;
     inviteToken?: string;
     workerOrigin?: string;
     bootstrapped: boolean;
     hasLiveAppKey: boolean;
+    errorCode: string | null;
+    httpStatus: number;
+    bootstrapResult: Tag0BootstrapResult | null;
     message: string;
   }> {
     await this.init();
@@ -1032,7 +1379,31 @@ export class TelePortClientKeyring {
     const parsed = decodeInviteBundleTpKey1(rawInput);
     let committedUserPsk = false;
     try {
-      this.pinAdminEd25519PubKeyTofu(parsed.adminPubKeyB64u);
+      const canonicalCodeAdminPubKey = this.normalizeEd25519PubKeyB64u(parsed.adminPubKeyB64u);
+      const serverAdminPubKey = await this.fetchServerAdminPubKeyForInvitePrecheck(dev);
+      if (serverAdminPubKey && canonicalCodeAdminPubKey && serverAdminPubKey !== canonicalCodeAdminPubKey) {
+        const serverFp = formatAdminPubKeyShortFingerprint(serverAdminPubKey);
+        const codeFp = formatAdminPubKeyShortFingerprint(canonicalCodeAdminPubKey);
+        const pinnedKey = String(this.meta.pinned_admin_ed25519_pubkey || '').trim();
+        throw new TeleportSecurityError(
+          'INVITE_ADMIN_KEY_OUTDATED',
+          'Dieser QR-/TPKEY1-Code ist veraltet und passt nicht zum aktuellen Server. Bitte im Setup Studio eine neue Einladung erstellen.',
+          {
+            reason: 'INVITE_ADMIN_KEY_OUTDATED',
+            serverAdminPubKeyB64u: serverAdminPubKey,
+            serverFingerprint: serverFp,
+            codeAdminPubKeyB64u: canonicalCodeAdminPubKey,
+            codeFingerprint: codeFp,
+            pinnedAdminPubKeyB64u: pinnedKey,
+            pinnedFingerprint: pinnedKey ? formatAdminPubKeyShortFingerprint(pinnedKey) : '',
+            incomingAdminPubKeyB64u: canonicalCodeAdminPubKey,
+            incomingFingerprint: codeFp,
+            source: 'invite',
+          }
+        );
+      }
+
+      this.pinAdminEd25519PubKeyTofu(canonicalCodeAdminPubKey || parsed.adminPubKeyB64u, 'invite');
 
       const prevUserPsk = this.userPsk;
       this.userPsk = parsed.userPsk32;
@@ -1067,41 +1438,78 @@ export class TelePortClientKeyring {
     }
 
     let bootstrapped = false;
+    let bootstrapResult: Tag0BootstrapResult | null = null;
     const isLoggedIn = Boolean(this.sessionToken || this.meta.user_hash);
     if (opts.autoBootstrap !== false && isLoggedIn && this.meta.user_hash && !this.hasLiveAppKey()) {
-      bootstrapped = await this.runTag0DeviceBootstrap({
+      bootstrapResult = await this.runTag0DeviceBootstrap({
         userHash: this.meta.user_hash,
         role: this.meta.role,
         hasExistingKeyVersion1: this.liveAppKeys.has(1),
-      }).catch((err) => {
+      }).catch((err): Tag0BootstrapResult => {
         if (isTeleportSecurityError(err)) throw err;
-        return false;
+        const fallback: Tag0BootstrapResult = {
+          ok: false,
+          errorCode: 'BOOTSTRAP_ERROR',
+          httpStatus: 0,
+          message: translateDeviceErrorToGerman(err instanceof Error ? err.message : String(err)),
+        };
+        this.lastBootstrapError = fallback;
+        return fallback;
       });
-      await this.refreshSelfEnvelopes().catch((err) => {
-        if (isTeleportSecurityError(err)) throw err;
-        return false;
-      });
+      bootstrapped = bootstrapResult.ok;
+      // Worker-/D1-Budget schonen: bei fehlgeschlagenem Bootstrap (409/403/429/503) keinen unnötigen /api/v1/envelopes/self-Call ausführen
+      if ((bootstrapped || this.deviceRegisteredOnServer === true) && !this.hasLiveAppKey()) {
+        await this.refreshSelfEnvelopes().catch((err) => {
+          if (isTeleportSecurityError(err)) throw err;
+          return false;
+        });
+      }
       if (bootstrapped) {
         this.inviteBundleJustImported = false;
       }
     }
 
     const hasKeyNow = this.hasLiveAppKey();
+    if (hasKeyNow) {
+      this.lastBootstrapError = null;
+      this.inviteBundleJustImported = false;
+    }
+
+    if (bootstrapResult && !bootstrapResult.ok && !hasKeyNow) {
+      return {
+        ok: false,
+        inviteSaved: true,
+        adminPubKeyB64u: parsed.adminPubKeyB64u,
+        inviteToken: parsed.inviteToken,
+        workerOrigin: parsed.workerOrigin,
+        bootstrapped: false,
+        hasLiveAppKey: false,
+        errorCode: bootstrapResult.errorCode,
+        httpStatus: bootstrapResult.httpStatus,
+        bootstrapResult,
+        message: bootstrapResult.message,
+      };
+    }
+
     const message = hasKeyNow
       ? 'Einladungs-Schlüssel aktiv und Film-Schlüssel erfolgreich entschlüsselt!'
       : bootstrapped
-        ? 'Einladungs-Schlüssel gespeichert und Gerät kryptografisch verifiziert. Warte auf Freigabe im Setup Studio.'
+        ? 'Gerät angemeldet — warte auf Freigabe im Setup Studio.'
         : isLoggedIn
           ? 'Einladungs-Schlüssel lokal gespeichert. Prüfe auf freigegebene Schlüssel…'
           : 'Einladungs-Schlüssel sicher im lokalen Tresor gespeichert. Melde dich jetzt kurz an, um dein Gerät zu verknüpfen.';
 
     return {
       ok: true,
+      inviteSaved: true,
       adminPubKeyB64u: parsed.adminPubKeyB64u,
       inviteToken: parsed.inviteToken,
       workerOrigin: parsed.workerOrigin,
       bootstrapped,
       hasLiveAppKey: hasKeyNow,
+      errorCode: null,
+      httpStatus: bootstrapResult ? bootstrapResult.httpStatus : 200,
+      bootstrapResult,
       message,
     };
   }
@@ -1162,7 +1570,13 @@ export class TelePortClientKeyring {
   }
 
   public setSessionToken(token: string): void {
-    this.sessionToken = String(token || '').trim();
+    const nextToken = String(token || '').trim();
+    if (nextToken !== this.sessionToken) {
+      this.lastEnvelopesEtag = '';
+      this.lastEnvelopesDeviceId = '';
+      this.listDevicesCache = null;
+    }
+    this.sessionToken = nextToken;
     try {
       if (this.sessionToken) {
         localStorage.setItem(KEYRING_SESSION_KEY, this.sessionToken);
@@ -1180,6 +1594,9 @@ export class TelePortClientKeyring {
   }
 
   private zeroizeUserAndAppKeys(): void {
+    this.lastEnvelopesEtag = '';
+    this.lastEnvelopesDeviceId = '';
+    this.listDevicesCache = null;
     if (this.userPrivateKey) {
       this.userPrivateKey.fill(0);
       this.userPrivateKey = null;
@@ -1249,6 +1666,11 @@ export class TelePortClientKeyring {
     this.activeTvPairingState = null;
     this.initDataExchanged = false;
     this.deviceRegisteredOnServer = null;
+    this.activeDeviceCountOnServer = null;
+    this.lastBootstrapError = null;
+    this.inviteBundleJustImported = false;
+    this.serverAdminPubKeyPrecheckCache = null;
+    this.serverAdminPubKeyPrecheckInFlight = null;
     this.setSessionToken('');
     try {
       const legacySess = localStorage.getItem('tma_session_token');
@@ -1287,6 +1709,35 @@ export class TelePortClientKeyring {
       opts.clearDeviceKeys ? secureStorageRemove(KEYRING_SECURE_KEYS.DEVICE_KEYS) : Promise.resolve(),
       deviceStorageSet(KEYRING_META_KEY, this.serializeSafeMetaForDeviceStorage()),
     ]);
+  }
+
+  /**
+   * Explicit, user-confirmed full local keyring & TOFU-pin wipe (only invoked after deliberate
+   * 2-step user confirmation via `executeFullLocalSessionResetClient`, never silently).
+   */
+  public async clearAllLocalData(): Promise<void> {
+    this.meta.pinned_admin_ed25519_pubkey = '';
+    this.meta.beacon_chat_id = '';
+    await this.clearUserSession({ clearDeviceKeys: true });
+    this.clearPendingInviteToken();
+    this.meta = {
+      db_epoch_id: '',
+      highest_seen_key_version: 0,
+      user_key_version: 1,
+      pinned_admin_ed25519_pubkey: '',
+      user_hash: '',
+      role: 'member',
+      beacon_chat_id: '',
+      api_id: 0,
+      api_hash: '',
+      active_bot_username: '',
+      origins: [],
+      updated_at: 0,
+    };
+    this.lastTofuMismatch = null;
+    this.initialized = false;
+    await deviceStorageRemove(KEYRING_META_KEY).catch(() => {});
+    await closeKeyringIdb();
   }
 
   public getMeta(): Readonly<TeleportKeyringMeta> {
@@ -1544,10 +1995,15 @@ export class TelePortClientKeyring {
               this.deviceEd25519PrivKey = edPriv;
               this.deviceX25519PrivKey = xPriv;
               transferred = true;
+              const detectedNow = detectClientPlatform();
+              const loadedName = String(parsedDev.device_name || '').trim();
+              const resolvedDeviceName = !isGenericLegacyDeviceName(loadedName)
+                ? loadedName
+                : detectedNow.deviceName;
               this.deviceKeys = {
                 device_id: parsedDev.device_id,
-                platform: parsedDev.platform || 'web',
-                device_name: parsedDev.device_name || 'Web Client',
+                platform: parsedDev.platform || detectedNow.platform,
+                device_name: resolvedDeviceName,
                 ed25519_pub_b64u: parsedDev.ed25519_pub_b64u,
                 x25519_pub_b64u: parsedDev.x25519_pub_b64u,
                 enc_key_sig_b64u: parsedDev.enc_key_sig_b64u,
@@ -1653,6 +2109,16 @@ export class TelePortClientKeyring {
       this.deviceX25519PrivKey &&
       this.deviceX25519PrivKey.byteLength === 32
     ) {
+      if (isGenericLegacyDeviceName(this.deviceKeys.device_name)) {
+        const detectedNow = detectClientPlatform();
+        if (detectedNow.deviceName && detectedNow.deviceName !== this.deviceKeys.device_name) {
+          this.deviceKeys = {
+            ...this.deviceKeys,
+            device_name: detectedNow.deviceName,
+          };
+          void this.persistToHardwareStorage().catch(() => {});
+        }
+      }
       return this.deviceKeys;
     }
     let edPriv: Uint8Array | null = null;
@@ -1859,11 +2325,125 @@ export class TelePortClientKeyring {
     return bytesToBase64Url(keyBytes);
   }
 
-  public pinAdminEd25519PubKeyTofu(serverAdminPubKeyB64u: string): void {
+  private async fetchServerAdminPubKeyForInvitePrecheck(
+    dev?: TeleportDeviceKeys
+  ): Promise<string> {
+    const PRECHECK_CACHE_TTL_MS = 60_000;
+    const nowMs = Date.now();
+    if (
+      this.serverAdminPubKeyPrecheckCache &&
+      this.serverAdminPubKeyPrecheckCache.pubKeyB64u &&
+      (nowMs - this.serverAdminPubKeyPrecheckCache.fetchedAt) < PRECHECK_CACHE_TTL_MS
+    ) {
+      return this.serverAdminPubKeyPrecheckCache.pubKeyB64u;
+    }
+
+    const readCachedServerAdminKey = (requireFresh: boolean): string => {
+      try {
+        if (typeof window === 'undefined') return '';
+        const st = (window as unknown as {
+          _tpServerTgApiConfigState?: {
+            fetched?: boolean;
+            fetchedAt?: number;
+            admin_ed25519_pubkey?: string;
+          };
+        })._tpServerTgApiConfigState;
+        if (
+          st &&
+          st.fetched &&
+          typeof st.admin_ed25519_pubkey === 'string' &&
+          st.admin_ed25519_pubkey.trim()
+        ) {
+          if (requireFresh && (!st.fetchedAt || (nowMs - st.fetchedAt) >= PRECHECK_CACHE_TTL_MS)) {
+            return '';
+          }
+          return this.normalizeEd25519PubKeyB64u(st.admin_ed25519_pubkey);
+        }
+      } catch (_e) {}
+      return '';
+    };
+
+    // Spare Cloudflare Free Worker & D1 budget if /api/tma/vault/config was just fetched in this session
+    const freshCached = readCachedServerAdminKey(true);
+    if (freshCached) {
+      this.serverAdminPubKeyPrecheckCache = { pubKeyB64u: freshCached, fetchedAt: nowMs };
+      return freshCached;
+    }
+
+    if (this.serverAdminPubKeyPrecheckInFlight) {
+      return this.serverAdminPubKeyPrecheckInFlight;
+    }
+
+    const task = (async (): Promise<string> => {
+      try {
+        const headers: Record<string, string> = { Accept: 'application/json' };
+        const tgInitData = getTelegramWebApp()?.initData || '';
+        const rawTok = String(this.sessionToken || '').trim();
+        // /api/tma/vault/config only accepts V1 tp1s.* sessions or X-Telegram-Init-Data — never fire doomed 401 requests
+        const validV1Tok = rawTok.startsWith('tp1s.') ? rawTok : '';
+        if (validV1Tok) {
+          headers['Authorization'] = `Bearer ${validV1Tok}`;
+          headers['X-Teleport-Session'] = validV1Tok;
+        }
+        if (tgInitData) {
+          headers['X-Telegram-Init-Data'] = tgInitData;
+        }
+        if (!validV1Tok && !tgInitData) {
+          return readCachedServerAdminKey(false);
+        }
+        if (dev?.device_id) {
+          headers['X-Device-Id'] = dev.device_id;
+        }
+        const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+        const timer = ctrl ? setTimeout(() => ctrl.abort(), 4500) : null;
+        let res: Response;
+        try {
+          res = await fetch('/api/tma/vault/config', {
+            method: 'GET',
+            headers,
+            cache: 'no-store',
+            signal: ctrl ? ctrl.signal : undefined,
+          });
+        } finally {
+          if (timer) clearTimeout(timer);
+        }
+        if (!res.ok) return readCachedServerAdminKey(false);
+        const data = (await res.json().catch(() => null)) as {
+          ok?: boolean;
+          admin_ed25519_pubkey?: string;
+        } | null;
+        if (!data || data.ok === false || !data.admin_ed25519_pubkey) {
+          return readCachedServerAdminKey(false);
+        }
+        const normalized = this.normalizeEd25519PubKeyB64u(data.admin_ed25519_pubkey);
+        if (normalized) {
+          this.serverAdminPubKeyPrecheckCache = { pubKeyB64u: normalized, fetchedAt: Date.now() };
+        }
+        return normalized;
+      } catch (_err) {
+        return readCachedServerAdminKey(false);
+      }
+    })();
+
+    this.serverAdminPubKeyPrecheckInFlight = task;
+    try {
+      return await task;
+    } finally {
+      if (this.serverAdminPubKeyPrecheckInFlight === task) {
+        this.serverAdminPubKeyPrecheckInFlight = null;
+      }
+    }
+  }
+
+  public pinAdminEd25519PubKeyTofu(
+    serverAdminPubKeyB64u: string,
+    source: 'server' | 'invite' | 'recovery' = 'server'
+  ): void {
     const canonicalIncoming = this.normalizeEd25519PubKeyB64u(serverAdminPubKeyB64u);
     if (!canonicalIncoming) return;
     if (!this.meta.pinned_admin_ed25519_pubkey) {
       this.meta.pinned_admin_ed25519_pubkey = canonicalIncoming;
+      this.lastTofuMismatch = null;
       return;
     }
     let canonicalPinned = this.meta.pinned_admin_ed25519_pubkey;
@@ -1874,10 +2454,29 @@ export class TelePortClientKeyring {
       }
     } catch (_e) {}
     if (canonicalPinned !== canonicalIncoming) {
+      const pinnedFp = formatAdminPubKeyShortFingerprint(canonicalPinned);
+      const incomingFp = formatAdminPubKeyShortFingerprint(canonicalIncoming);
+      this.lastTofuMismatch = {
+        pinnedShort: pinnedFp,
+        incomingShort: incomingFp,
+        reason: 'TOFU_ADMIN_KEY_MISMATCH',
+        source,
+        detectedAt: Date.now(),
+      };
       throw new TofuViolationError(
-        'TOFU-Sicherheitsalarm: Der gepinnte Admin-Ed25519-Public-Key stimmt nicht mit dem Server-Key überein!'
+        `TOFU-Sicherheitsalarm (Admin-Key-Mismatch): Lokal gespeichert: ${pinnedFp} vs. Server / neuer Code: ${incomingFp}`,
+        'TOFU_ADMIN_KEY_MISMATCH',
+        {
+          reason: 'TOFU_ADMIN_KEY_MISMATCH',
+          pinnedFingerprint: pinnedFp,
+          incomingFingerprint: incomingFp,
+          pinnedAdminPubKeyB64u: canonicalPinned,
+          incomingAdminPubKeyB64u: canonicalIncoming,
+          source,
+        }
       );
     }
+    this.lastTofuMismatch = null;
   }
 
   public pinBeaconChatIdTofu(serverBeaconChatId: string): void {
@@ -1886,7 +2485,11 @@ export class TelePortClientKeyring {
     const existing = String(this.meta.beacon_chat_id || '').trim();
     if (existing && existing !== clean) {
       throw new TofuViolationError(
-        `TOFU-Sicherheitsalarm: Die gepinnte beacon_chat_id hat sich unerwartet geändert (${existing} != ${clean})!`
+        `TOFU-Sicherheitsalarm: Die gepinnte beacon_chat_id hat sich unerwartet geändert (${existing} != ${clean})!`,
+        'TOFU_VIOLATION',
+        {
+          reason: 'TOFU_BEACON_MISMATCH',
+        }
       );
     }
     this.meta.beacon_chat_id = clean;
@@ -2009,6 +2612,9 @@ export class TelePortClientKeyring {
     role?: UserRole;
     needs_pairing?: boolean;
     bootstrapped_tag0?: boolean;
+    bootstrap_error_code?: string | null;
+    bootstrap_http_status?: number;
+    bootstrap_message?: string;
   }> {
     if (typeof window !== 'undefined' && (!window.isSecureContext || !globalThis.crypto?.subtle)) {
       return {
@@ -2170,6 +2776,9 @@ export class TelePortClientKeyring {
     user_hash?: string;
     role?: UserRole;
     bootstrapped_tag0?: boolean;
+    bootstrap_error_code?: string | null;
+    bootstrap_http_status?: number;
+    bootstrap_message?: string;
   }> {
     const deviceKeys = dev || (await this.ensureDeviceKeypair());
     const inviteTok = this.readPendingInviteToken();
@@ -2200,6 +2809,7 @@ export class TelePortClientKeyring {
       current_key_version?: number;
       needs_bootstrap?: boolean;
       device_registered?: boolean;
+      active_device_count?: number;
       has_key_version_1?: boolean;
       admin_ed25519_pubkey?: string;
       wrapped_user_key_b64u?: string;
@@ -2217,6 +2827,13 @@ export class TelePortClientKeyring {
     }
     if (typeof data.device_registered === 'boolean') {
       this.deviceRegisteredOnServer = data.device_registered;
+    }
+    if (
+      typeof data.active_device_count === 'number' &&
+      Number.isFinite(data.active_device_count) &&
+      data.active_device_count >= 0
+    ) {
+      this.activeDeviceCountOnServer = Math.floor(data.active_device_count);
     }
     if (data.user_hash) {
       if (this.meta.user_hash && this.meta.user_hash !== data.user_hash) {
@@ -2236,44 +2853,73 @@ export class TelePortClientKeyring {
       this.verifyAndUpdateMonotonicKeyVersion(data.current_key_version);
     }
     if (data.admin_ed25519_pubkey) {
-      this.pinAdminEd25519PubKeyTofu(data.admin_ed25519_pubkey);
+      this.pinAdminEd25519PubKeyTofu(data.admin_ed25519_pubkey, 'server');
     }
 
     await this.unwrapReceivedEnvelopes(data.wrapped_user_key_b64u, data.envelopes);
 
     let bootstrappedTag0 = false;
+    let bootstrapResult: Tag0BootstrapResult | null = null;
     if (data.needs_bootstrap) {
-      bootstrappedTag0 = await this.runTag0DeviceBootstrap({
+      bootstrapResult = await this.runTag0DeviceBootstrap({
         userHash: this.meta.user_hash,
         role: this.meta.role,
         hasExistingKeyVersion1: Boolean(data.has_key_version_1 || this.liveAppKeys.has(1)),
       });
+      bootstrappedTag0 = bootstrapResult.ok;
       if (bootstrappedTag0) {
         this.inviteBundleJustImported = false;
       }
     } else {
-      await this.refreshSelfEnvelopes().catch((err) => {
-        if (isTeleportSecurityError(err)) throw err;
-      });
-      if (this.inviteBundleJustImported && this.userPsk && !this.hasLiveAppKey() && this.meta.user_hash) {
-        bootstrappedTag0 = await this.runTag0DeviceBootstrap({
-          userHash: this.meta.user_hash,
-          role: this.meta.role,
-          hasExistingKeyVersion1: Boolean(data.has_key_version_1 || this.liveAppKeys.has(1)),
-        }).catch((err) => {
+      if (this.deviceRegisteredOnServer !== false || this.hasUserPrivateKey() || this.liveAppKeys.size > 0) {
+        await this.refreshSelfEnvelopes().catch((err) => {
           if (isTeleportSecurityError(err)) throw err;
-          return false;
         });
-        if (bootstrappedTag0) {
+      }
+      if (this.inviteBundleJustImported && this.userPsk && !this.hasLiveAppKey() && this.meta.user_hash) {
+        const guaranteedAlreadyCompleted =
+          this.activeDeviceCountOnServer !== null &&
+          this.activeDeviceCountOnServer > 0 &&
+          this.deviceRegisteredOnServer === false &&
+          !(this.meta.role === 'admin' && !data.has_key_version_1);
+        if (guaranteedAlreadyCompleted) {
+          bootstrapResult = {
+            ok: false,
+            errorCode: 'BOOTSTRAP_ALREADY_COMPLETED',
+            httpStatus: 409,
+            message: translateDeviceErrorToGerman('BOOTSTRAP_ALREADY_COMPLETED'),
+          };
+          this.lastBootstrapError = bootstrapResult;
           this.inviteBundleJustImported = false;
+        } else {
+          bootstrapResult = await this.runTag0DeviceBootstrap({
+            userHash: this.meta.user_hash,
+            role: this.meta.role,
+            hasExistingKeyVersion1: Boolean(data.has_key_version_1 || this.liveAppKeys.has(1)),
+          }).catch((err): Tag0BootstrapResult => {
+            if (isTeleportSecurityError(err)) throw err;
+            return {
+              ok: false,
+              errorCode: 'BOOTSTRAP_ERROR',
+              httpStatus: 0,
+              message: translateDeviceErrorToGerman(err instanceof Error ? err.message : String(err)),
+            };
+          });
+          bootstrappedTag0 = bootstrapResult.ok;
+          if (bootstrappedTag0) {
+            this.inviteBundleJustImported = false;
+          }
         }
       }
     }
 
     this.initDataExchanged = true;
-    await this.fetchVaultConfigAndPinTofu().catch((err) => {
-      if (isTeleportSecurityError(err)) throw err;
-    });
+    // Worker-/D1-Budget schonen: Vault-Config-Fetch bei ungepairtem Gerät ohne Film-Schlüssel auslassen
+    if (this.liveAppKeys.size > 0 || this.deviceRegisteredOnServer === true) {
+      await this.fetchVaultConfigAndPinTofu().catch((err) => {
+        if (isTeleportSecurityError(err)) throw err;
+      });
+    }
     await this.persistToHardwareStorage();
 
     return {
@@ -2282,6 +2928,9 @@ export class TelePortClientKeyring {
       user_hash: this.meta.user_hash,
       role: this.meta.role,
       bootstrapped_tag0: bootstrappedTag0,
+      bootstrap_error_code: bootstrapResult && !bootstrapResult.ok ? bootstrapResult.errorCode : null,
+      bootstrap_http_status: bootstrapResult ? bootstrapResult.httpStatus : undefined,
+      bootstrap_message: bootstrapResult && !bootstrapResult.ok ? bootstrapResult.message : undefined,
     };
   }
 
@@ -2294,6 +2943,9 @@ export class TelePortClientKeyring {
     user_hash?: string;
     role?: UserRole;
     bootstrapped_tag0?: boolean;
+    bootstrap_error_code?: string | null;
+    bootstrap_http_status?: number;
+    bootstrap_message?: string;
   }> {
     const cleanTok = String(webSessionToken || '').trim();
     if (!cleanTok || cleanTok.startsWith('tp1s.')) {
@@ -2329,6 +2981,7 @@ export class TelePortClientKeyring {
       current_key_version?: number;
       needs_bootstrap?: boolean;
       device_registered?: boolean;
+      active_device_count?: number;
       has_key_version_1?: boolean;
       admin_ed25519_pubkey?: string;
       wrapped_user_key_b64u?: string;
@@ -2346,6 +2999,13 @@ export class TelePortClientKeyring {
     }
     if (typeof data.device_registered === 'boolean') {
       this.deviceRegisteredOnServer = data.device_registered;
+    }
+    if (
+      typeof data.active_device_count === 'number' &&
+      Number.isFinite(data.active_device_count) &&
+      data.active_device_count >= 0
+    ) {
+      this.activeDeviceCountOnServer = Math.floor(data.active_device_count);
     }
     if (data.user_hash) {
       if (this.meta.user_hash && this.meta.user_hash !== data.user_hash) {
@@ -2365,36 +3025,62 @@ export class TelePortClientKeyring {
       this.verifyAndUpdateMonotonicKeyVersion(data.current_key_version);
     }
     if (data.admin_ed25519_pubkey) {
-      this.pinAdminEd25519PubKeyTofu(data.admin_ed25519_pubkey);
+      this.pinAdminEd25519PubKeyTofu(data.admin_ed25519_pubkey, 'server');
     }
 
     await this.unwrapReceivedEnvelopes(data.wrapped_user_key_b64u, data.envelopes);
 
     let bootstrappedTag0 = false;
+    let bootstrapResult: Tag0BootstrapResult | null = null;
     if (data.needs_bootstrap) {
-      bootstrappedTag0 = await this.runTag0DeviceBootstrap({
+      bootstrapResult = await this.runTag0DeviceBootstrap({
         userHash: this.meta.user_hash,
         role: this.meta.role,
         hasExistingKeyVersion1: Boolean(data.has_key_version_1 || this.liveAppKeys.has(1)),
       });
+      bootstrappedTag0 = bootstrapResult.ok;
       if (bootstrappedTag0) {
         this.inviteBundleJustImported = false;
       }
-    } else if (this.deviceRegisteredOnServer !== false || this.hasUserPrivateKey() || this.liveAppKeys.size > 0) {
-      await this.refreshSelfEnvelopes().catch((err) => {
-        if (isTeleportSecurityError(err)) throw err;
-      });
-      if (this.inviteBundleJustImported && this.userPsk && !this.hasLiveAppKey() && this.meta.user_hash) {
-        bootstrappedTag0 = await this.runTag0DeviceBootstrap({
-          userHash: this.meta.user_hash,
-          role: this.meta.role,
-          hasExistingKeyVersion1: Boolean(data.has_key_version_1 || this.liveAppKeys.has(1)),
-        }).catch((err) => {
+    } else {
+      if (this.deviceRegisteredOnServer !== false || this.hasUserPrivateKey() || this.liveAppKeys.size > 0) {
+        await this.refreshSelfEnvelopes().catch((err) => {
           if (isTeleportSecurityError(err)) throw err;
-          return false;
         });
-        if (bootstrappedTag0) {
+      }
+      if (this.inviteBundleJustImported && this.userPsk && !this.hasLiveAppKey() && this.meta.user_hash) {
+        const guaranteedAlreadyCompleted =
+          this.activeDeviceCountOnServer !== null &&
+          this.activeDeviceCountOnServer > 0 &&
+          this.deviceRegisteredOnServer === false &&
+          !(this.meta.role === 'admin' && !data.has_key_version_1);
+        if (guaranteedAlreadyCompleted) {
+          bootstrapResult = {
+            ok: false,
+            errorCode: 'BOOTSTRAP_ALREADY_COMPLETED',
+            httpStatus: 409,
+            message: translateDeviceErrorToGerman('BOOTSTRAP_ALREADY_COMPLETED'),
+          };
+          this.lastBootstrapError = bootstrapResult;
           this.inviteBundleJustImported = false;
+        } else {
+          bootstrapResult = await this.runTag0DeviceBootstrap({
+            userHash: this.meta.user_hash,
+            role: this.meta.role,
+            hasExistingKeyVersion1: Boolean(data.has_key_version_1 || this.liveAppKeys.has(1)),
+          }).catch((err): Tag0BootstrapResult => {
+            if (isTeleportSecurityError(err)) throw err;
+            return {
+              ok: false,
+              errorCode: 'BOOTSTRAP_ERROR',
+              httpStatus: 0,
+              message: translateDeviceErrorToGerman(err instanceof Error ? err.message : String(err)),
+            };
+          });
+          bootstrappedTag0 = bootstrapResult.ok;
+          if (bootstrappedTag0) {
+            this.inviteBundleJustImported = false;
+          }
         }
       }
     }
@@ -2422,6 +3108,9 @@ export class TelePortClientKeyring {
       user_hash: this.meta.user_hash,
       role: this.meta.role,
       bootstrapped_tag0: bootstrappedTag0,
+      bootstrap_error_code: bootstrapResult && !bootstrapResult.ok ? bootstrapResult.errorCode : null,
+      bootstrap_http_status: bootstrapResult ? bootstrapResult.httpStatus : undefined,
+      bootstrap_message: bootstrapResult && !bootstrapResult.ok ? bootstrapResult.message : undefined,
     };
   }
 
@@ -2436,7 +3125,7 @@ export class TelePortClientKeyring {
     userHash: string;
     role: UserRole;
     hasExistingKeyVersion1?: boolean;
-  }): Promise<boolean> {
+  }): Promise<Tag0BootstrapResult> {
     const dev = await this.ensureDeviceKeypair();
     const userHash = params.userHash || this.meta.user_hash;
     if (!userHash) {
@@ -2527,26 +3216,42 @@ export class TelePortClientKeyring {
         });
       }
 
-      const res = await this.fetchWithKeyringAuth('/api/v1/auth/bootstrap-device', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          device_id: dev.device_id,
-          platform: dev.platform,
-          device_name: dev.device_name,
-          device_pubkey_b64u: dev.ed25519_pub_b64u,
-          enc_pub_key: dev.x25519_pub_b64u,
-          enc_key_sig_b64u: dev.enc_key_sig_b64u,
-          reg_mac_b64u: reg_mac_b64u || undefined,
-          wrapped_user_key_b64u,
-          wrapped_app_key_b64u: wrapped_app_key_v1_b64u || '',
-          wrapped_app_keys,
-          key_version: this.meta.highest_seen_key_version || 1,
-        }),
-      });
+      let res: Response;
+      try {
+        res = await this.fetchWithKeyringAuth('/api/v1/auth/bootstrap-device', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            device_id: dev.device_id,
+            platform: dev.platform,
+            device_name: dev.device_name,
+            device_pubkey_b64u: dev.ed25519_pub_b64u,
+            enc_pub_key: dev.x25519_pub_b64u,
+            enc_key_sig_b64u: dev.enc_key_sig_b64u,
+            reg_mac_b64u: reg_mac_b64u || undefined,
+            wrapped_user_key_b64u,
+            wrapped_app_key_b64u: wrapped_app_key_v1_b64u || '',
+            wrapped_app_keys,
+            key_version: this.meta.highest_seen_key_version || 1,
+          }),
+        });
+      } catch (netErr) {
+        if (isTeleportSecurityError(netErr)) throw netErr;
+        const netResult: Tag0BootstrapResult = {
+          ok: false,
+          errorCode: 'NETWORK_ERROR',
+          httpStatus: 0,
+          message: 'Server aktuell nicht erreichbar. Bitte prüfe deine Verbindung und versuche es erneut.',
+        };
+        this.lastBootstrapError = netResult;
+        return netResult;
+      }
 
       const data = (await res.json().catch(() => null)) as {
         ok?: boolean;
+        error?: string;
+        message?: string;
+        retry_after_ms?: number;
         session_token?: string;
         user_hash?: string;
         current_key_version?: number;
@@ -2556,7 +3261,53 @@ export class TelePortClientKeyring {
       } | null;
 
       if (!res.ok || !data || !data.ok) {
-        return false;
+        const httpStatus = Number(res.status || 0);
+        const rawErrCode = String(data?.error || '').trim();
+        const inferredErrCode =
+          rawErrCode ||
+          (httpStatus === 429
+            ? 'RATE_LIMITED'
+            : httpStatus === 503
+              ? 'D1_UNAVAILABLE'
+              : httpStatus === 401
+                ? 'UNAUTHORIZED'
+                : httpStatus === 403
+                  ? 'FORBIDDEN'
+                  : httpStatus === 409
+                    ? 'CONFLICT'
+                    : 'BOOTSTRAP_FAILED');
+
+        if (inferredErrCode === 'BOOTSTRAP_ALREADY_COMPLETED') {
+          this.activeDeviceCountOnServer = Math.max(1, Number(this.activeDeviceCountOnServer || 0));
+          if (this.deviceRegisteredOnServer !== true) {
+            this.deviceRegisteredOnServer = false;
+          }
+          this.inviteBundleJustImported = false;
+        } else if (inferredErrCode === 'DEVICE_ID_ALREADY_REVOKED') {
+          this.deviceRegisteredOnServer = false;
+          this.inviteBundleJustImported = false;
+        }
+
+        const retryAfterHdr = Number(res.headers?.get?.('Retry-After') || 0);
+        const retrySec =
+          Number.isFinite(retryAfterHdr) && retryAfterHdr > 0
+            ? Math.ceil(retryAfterHdr)
+            : typeof data?.retry_after_ms === 'number' && data.retry_after_ms > 0
+              ? Math.ceil(data.retry_after_ms / 1000)
+              : 0;
+        let msg = translateDeviceErrorToGerman(inferredErrCode);
+        if ((httpStatus === 429 || inferredErrCode.toUpperCase().includes('RATE_LIMIT')) && retrySec > 0) {
+          msg = `Zu viele Anfragen (429). Bitte warte ${retrySec} Sekunden und versuche es erneut.`;
+        }
+
+        const errResult: Tag0BootstrapResult = {
+          ok: false,
+          errorCode: inferredErrCode,
+          httpStatus,
+          message: msg,
+        };
+        this.lastBootstrapError = errResult;
+        return errResult;
       }
 
       const prevUserKey = this.userPrivateKey;
@@ -2616,6 +3367,10 @@ export class TelePortClientKeyring {
         this.suppressLiveAppKeyEmit = prevSuppressBootstrap;
       }
       this.deviceRegisteredOnServer = true;
+      this.activeDeviceCountOnServer = Math.max(1, Number(this.activeDeviceCountOnServer || 0));
+      this.lastBootstrapError = null;
+      this.lastEnvelopesEtag = '';
+      this.listDevicesCache = null;
       if (this.hasLiveAppKey()) {
         this.emitLiveAppKeyAvailable('bootstrap_device');
       }
@@ -2623,7 +3378,12 @@ export class TelePortClientKeyring {
       if (prevUserKey && prevUserKey !== this.userPrivateKey) prevUserKey.fill(0);
       if (prevUserPsk && prevUserPsk !== this.userPsk) prevUserPsk.fill(0);
       if (prevDevicePsk && prevDevicePsk !== this.devicePsk) prevDevicePsk.fill(0);
-      return true;
+      return {
+        ok: true,
+        errorCode: null,
+        httpStatus: Number(res.status || 200),
+        message: 'Gerät angemeldet — warte auf Freigabe im Setup Studio.',
+      };
     } finally {
       if (pendingUserKey && !committedUserKey) {
         pendingUserKey.fill(0);
@@ -2763,7 +3523,14 @@ export class TelePortClientKeyring {
     if (res.ok && data && data.ok) {
       if (data.db_epoch_id) this.handleDbEpochCheck(data.db_epoch_id);
       if (data.admin_ed25519_pubkey) {
-        this.pinAdminEd25519PubKeyTofu(data.admin_ed25519_pubkey);
+        this.pinAdminEd25519PubKeyTofu(data.admin_ed25519_pubkey, 'server');
+        const verifiedServerKey = this.normalizeEd25519PubKeyB64u(data.admin_ed25519_pubkey);
+        if (verifiedServerKey) {
+          this.serverAdminPubKeyPrecheckCache = {
+            pubKeyB64u: verifiedServerKey,
+            fetchedAt: Date.now(),
+          };
+        }
       }
       if (typeof data.beacon_chat_id === 'string' && data.beacon_chat_id.trim()) {
         this.pinBeaconChatIdTofu(data.beacon_chat_id);
@@ -2793,8 +3560,46 @@ export class TelePortClientKeyring {
     return this.meta;
   }
 
+  public getLastSelfEnvelopesResult(): SelfEnvelopesCheckResult | null {
+    return this.lastSelfEnvelopesResult ? { ...this.lastSelfEnvelopesResult } : null;
+  }
+
+  public async checkSelfEnvelopesDetailed(): Promise<SelfEnvelopesCheckResult> {
+    const ok = await this.refreshSelfEnvelopes();
+    if (this.lastSelfEnvelopesResult) {
+      return { ...this.lastSelfEnvelopesResult };
+    }
+    return {
+      ok,
+      notModified: false,
+      status: ok ? 200 : 0,
+      receivedCount: 0,
+      unwrappedCount: 0,
+      unwrapErrors: 0,
+      hasLiveAppKey: this.hasLiveAppKey(),
+      deviceRegistered: this.deviceRegisteredOnServer,
+      retryAfterMs: 0,
+      checkedAt: Date.now(),
+    };
+  }
+
   public async refreshMyEnvelopes(): Promise<boolean> {
     return this.refreshSelfEnvelopes();
+  }
+
+  private parseRetryAfterHeaderMs(rawHeader: string | null): number {
+    const raw = String(rawHeader || '').trim();
+    if (!raw) return 0;
+    const asSec = Number(raw);
+    if (Number.isFinite(asSec) && asSec > 0) {
+      return Math.max(5000, Math.min(120000, Math.round(asSec * 1000)));
+    }
+    const asDateMs = Date.parse(raw);
+    if (Number.isFinite(asDateMs)) {
+      const delta = asDateMs - Date.now();
+      if (delta > 0) return Math.max(5000, Math.min(120000, Math.round(delta)));
+    }
+    return 0;
   }
 
   public async refreshSelfEnvelopes(): Promise<boolean> {
@@ -2804,6 +3609,9 @@ export class TelePortClientKeyring {
     const task = (async (): Promise<boolean> => {
       const dev = await this.ensureDeviceKeypair();
       const tgInitData = getTelegramWebApp()?.initData || '';
+      const canSendEtag = Boolean(
+        this.lastEnvelopesEtag && this.lastEnvelopesDeviceId === dev.device_id
+      );
       const res = await fetch(
         `/api/v1/envelopes/self?device_id=${encodeURIComponent(dev.device_id)}`,
         {
@@ -2816,10 +3624,34 @@ export class TelePortClientKeyring {
                 }
               : {}),
             ...(tgInitData ? { 'X-Telegram-Init-Data': tgInitData } : {}),
+            ...(canSendEtag ? { 'If-None-Match': this.lastEnvelopesEtag } : {}),
             'X-Device-Id': dev.device_id,
           },
         }
       );
+
+      // 304 Not Modified: Worker bestätigt unveränderten Key-Zustand -> 0 JSON-Parse, 0 Krypto-Unwrap, 0 Storage-Write!
+      if (res.status === 304) {
+        const nextEtag = String(res.headers.get('ETag') || '').trim();
+        if (nextEtag) {
+          this.lastEnvelopesEtag = nextEtag;
+          this.lastEnvelopesDeviceId = dev.device_id;
+        }
+        this.lastSelfEnvelopesResult = {
+          ok: true,
+          notModified: true,
+          status: 304,
+          receivedCount: 0,
+          unwrappedCount: 0,
+          unwrapErrors: 0,
+          hasLiveAppKey: this.hasLiveAppKey(),
+          deviceRegistered: this.deviceRegisteredOnServer,
+          retryAfterMs: 0,
+          checkedAt: Date.now(),
+        };
+        return true;
+      }
+
       const data = (await res.json().catch(() => null)) as {
         ok?: boolean;
         user_hash?: string;
@@ -2829,7 +3661,33 @@ export class TelePortClientKeyring {
         envelopes?: Array<{ key_version: number; wrapped_app_key_b64u: string }>;
       } | null;
 
-      if (!res.ok || !data || !data.ok) return false;
+      if (!res.ok || !data || !data.ok) {
+        const retryAfterMs =
+          res.status === 429 || res.status === 503
+            ? this.parseRetryAfterHeaderMs(res.headers.get('Retry-After'))
+            : 0;
+        this.lastSelfEnvelopesResult = {
+          ok: false,
+          notModified: false,
+          status: res.status,
+          receivedCount: 0,
+          unwrappedCount: 0,
+          unwrapErrors: 0,
+          hasLiveAppKey: this.hasLiveAppKey(),
+          deviceRegistered: this.deviceRegisteredOnServer,
+          retryAfterMs,
+          checkedAt: Date.now(),
+        };
+        return false;
+      }
+      const respEtag = String(res.headers.get('ETag') || '').trim();
+      if (respEtag) {
+        this.lastEnvelopesEtag = respEtag;
+        this.lastEnvelopesDeviceId = dev.device_id;
+      } else {
+        this.lastEnvelopesEtag = '';
+        this.lastEnvelopesDeviceId = '';
+      }
       if (typeof data.device_registered === 'boolean') {
         this.deviceRegisteredOnServer = data.device_registered;
       }
@@ -2837,8 +3695,21 @@ export class TelePortClientKeyring {
       if (typeof data.current_key_version === 'number') {
         this.verifyAndUpdateMonotonicKeyVersion(data.current_key_version);
       }
-      await this.unwrapReceivedEnvelopes(data.wrapped_user_key_b64u, data.envelopes);
+      const receivedCount = Array.isArray(data.envelopes) ? data.envelopes.length : 0;
+      const unwrapRes = await this.unwrapReceivedEnvelopes(data.wrapped_user_key_b64u, data.envelopes);
       await this.persistToHardwareStorage();
+      this.lastSelfEnvelopesResult = {
+        ok: true,
+        notModified: false,
+        status: res.status,
+        receivedCount,
+        unwrappedCount: unwrapRes.appKeysUnwrapped,
+        unwrapErrors: unwrapRes.errors,
+        hasLiveAppKey: this.hasLiveAppKey(),
+        deviceRegistered: this.deviceRegisteredOnServer,
+        retryAfterMs: 0,
+        checkedAt: Date.now(),
+      };
       return true;
     })();
     this.refreshEnvelopesInFlight = task;
@@ -2860,6 +3731,12 @@ export class TelePortClientKeyring {
     const dev = await this.ensureDeviceKeypair();
     const userHash = this.meta.user_hash;
     if (!userHash) return result;
+
+    if (!this.devicePsk && this.userPsk && dev.device_id) {
+      try {
+        this.devicePsk = await deriveDevicePsk(this.userPsk, userHash, dev.device_id);
+      } catch (_pskErr) {}
+    }
 
     if (wrappedUserKeyB64u && typeof wrappedUserKeyB64u === 'string') {
       const userSlot = opts?.userKeySlot || 'user';
@@ -3097,35 +3974,116 @@ export class TelePortClientKeyring {
     // Stop any timer that might have been started by an overlapping startNewDevicePairing call during await
     this.stopNewDevicePairingPoll();
     const pollGen = this.tvPairingPollGeneration;
+    const startedAt = Date.now();
     let pollInFlight = false;
+    let consecutiveErrors = 0;
 
-    this.tvPairingPollTimer = setInterval(async () => {
+    const computeNextPollDelayMs = (status: PairingStartState['status']): number => {
+      if (this.lastPairingPollRetryAfterMs > 0) {
+        const retryMs = this.lastPairingPollRetryAfterMs;
+        this.lastPairingPollRetryAfterMs = 0;
+        return Math.max(2500, Math.min(30_000, retryMs));
+      }
+      if (consecutiveErrors > 0) {
+        return Math.min(10_000, 4000 * Math.pow(2, Math.min(2, consecutiveErrors - 1)));
+      }
+      if (status === 'sas_ready') return 2500;
+      const elapsed = Date.now() - startedAt;
+      if (elapsed < 25_000) return 2500;
+      if (elapsed < 75_000) return 4000;
+      return 6000;
+    };
+
+    const scheduleNextPoll = (delayMs: number): void => {
+      if (this.tvPairingPollGeneration !== pollGen) return;
+      if (this.tvPairingPollTimer) {
+        clearTimeout(this.tvPairingPollTimer);
+        this.tvPairingPollTimer = null;
+      }
+      this.tvPairingPollTimer = setTimeout(() => {
+        void runPollTick();
+      }, Math.max(250, delayMs));
+    };
+
+    const runPollTick = async (): Promise<void> => {
       if (pollInFlight || this.tvPairingPollGeneration !== pollGen) return;
+      const expAt = Number(this.activeTvPairingState?.expires_at || stateObj.expires_at || 0);
+      if (expAt > 0 && Date.now() >= expAt) {
+        const expiredState: PairingStartState = {
+          ...(this.activeTvPairingState || stateObj),
+          status: 'expired',
+        };
+        this.activeTvPairingState = expiredState;
+        this.stopNewDevicePairingPoll();
+        await this.clearPendingPairPsk();
+        if (onStatusChange) onStatusChange({ ...expiredState });
+        return;
+      }
+      if (typeof document !== 'undefined' && document.hidden) {
+        return;
+      }
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+        return;
+      }
       pollInFlight = true;
+      let nextDelay = 3000;
       try {
         const pollRes = await this.pollNewDevicePairing(code);
         if (this.tvPairingPollGeneration !== pollGen) return;
+        consecutiveErrors = 0;
         if (onStatusChange) onStatusChange({ ...pollRes });
         if (pollRes.status === 'approved' || pollRes.status === 'expired') {
           this.stopNewDevicePairingPoll();
+          return;
         }
+        nextDelay = computeNextPollDelayMs(pollRes.status);
       } catch (err) {
         if (isTeleportSecurityError(err)) {
           this.stopNewDevicePairingPoll();
+          return;
         }
+        consecutiveErrors = Math.min(4, consecutiveErrors + 1);
+        nextDelay = computeNextPollDelayMs(this.activeTvPairingState?.status || 'pending');
       } finally {
         pollInFlight = false;
       }
-    }, 2200);
+      if (this.tvPairingPollGeneration === pollGen) {
+        scheduleNextPoll(nextDelay);
+      }
+    };
+
+    if (typeof document !== 'undefined' && typeof window !== 'undefined') {
+      const onResume = (): void => {
+        if (this.tvPairingPollGeneration !== pollGen) return;
+        if (document.hidden) return;
+        if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+        scheduleNextPoll(250);
+      };
+      document.addEventListener('visibilitychange', onResume);
+      window.addEventListener('online', onResume);
+      this.tvPairingPollListenersCleanup = () => {
+        document.removeEventListener('visibilitychange', onResume);
+        window.removeEventListener('online', onResume);
+      };
+    }
+
+    scheduleNextPoll(2500);
 
     return stateObj;
   }
 
   public stopNewDevicePairingPoll(): void {
     this.tvPairingPollGeneration += 1;
+    this.lastPairingPollRetryAfterMs = 0;
     if (this.tvPairingPollTimer) {
-      clearInterval(this.tvPairingPollTimer);
+      clearTimeout(this.tvPairingPollTimer);
       this.tvPairingPollTimer = null;
+    }
+    if (this.tvPairingPollListenersCleanup) {
+      try {
+        this.tvPairingPollListenersCleanup();
+      } catch (_e) {}
+      this.tvPairingPollListenersCleanup = null;
     }
   }
 
@@ -3195,6 +4153,16 @@ export class TelePortClientKeyring {
     };
 
     if (!res.ok || !data || !data.ok) {
+      if (res.status === 429) {
+        const retryHdr = Number(res.headers.get('Retry-After') || 0);
+        const bodyRetryMs = Number((data as { retry_after_ms?: number } | null)?.retry_after_ms || 0);
+        this.lastPairingPollRetryAfterMs =
+          Number.isFinite(retryHdr) && retryHdr > 0
+            ? Math.round(retryHdr * 1000)
+            : Number.isFinite(bodyRetryMs) && bodyRetryMs > 0
+              ? Math.round(bodyRetryMs)
+              : 10_000;
+      }
       const errCode = String(data?.error || '').trim().toUpperCase();
       const isPermanentlyExpired =
         res.status === 404 ||
@@ -3297,6 +4265,9 @@ export class TelePortClientKeyring {
           );
         }
         await this.persistToHardwareStorage();
+        this.deviceRegisteredOnServer = true;
+        this.lastEnvelopesEtag = '';
+        this.listDevicesCache = null;
         unwrapAndPersistSucceeded = true;
       } finally {
         if (pairPskForUnwrap) {
@@ -3694,37 +4665,76 @@ export class TelePortClientKeyring {
   // 5. Device Management ("Meine Geräte", max 4 devices, max 2 changes / 30d)
   // --------------------------------------------------------------------------
 
-  public async listMyDevices(): Promise<{
+  public async listMyDevices(opts?: { forceRefresh?: boolean }): Promise<{
     devices: RegisteredDeviceItem[];
     max_devices: number;
     remaining_revocations_30d: number;
   }> {
-    const dev = await this.ensureDeviceKeypair();
-    const res = await this.fetchWithKeyringAuth('/api/v1/devices', {
-      method: 'GET',
-    });
-    const data = (await res.json().catch(() => null)) as {
-      ok?: boolean;
-      error?: string;
-      devices?: RegisteredDeviceItem[];
-      max_devices?: number;
-      remaining_revocations_30d?: number;
-    } | null;
-
-    if (!res.ok || !data || !data.ok) {
-      throw new Error(translateDeviceErrorToGerman(data?.error || 'Geräteliste konnte nicht geladen werden.'));
+    const forceRefresh = Boolean(opts?.forceRefresh);
+    if (
+      !forceRefresh &&
+      this.listDevicesCache &&
+      Date.now() - this.listDevicesCache.fetchedAt < 15_000
+    ) {
+      return {
+        ...this.listDevicesCache.data,
+        devices: this.listDevicesCache.data.devices.map((d) => ({ ...d })),
+      };
     }
+    if (this.listDevicesInFlight) {
+      return this.listDevicesInFlight;
+    }
+    const task = (async () => {
+      const dev = await this.ensureDeviceKeypair();
+      const res = await this.fetchWithKeyringAuth('/api/v1/devices', {
+        method: 'GET',
+      });
+      const data = (await res.json().catch(() => null)) as {
+        ok?: boolean;
+        error?: string;
+        devices?: RegisteredDeviceItem[];
+        max_devices?: number;
+        remaining_revocations_30d?: number;
+      } | null;
 
-    const list = (Array.isArray(data.devices) ? data.devices : []).map((d) => ({
-      ...d,
-      is_current: d.device_id === dev.device_id,
-    }));
+      if (!res.ok || !data || !data.ok) {
+        throw new Error(translateDeviceErrorToGerman(data?.error || 'Geräteliste konnte nicht geladen werden.'));
+      }
 
-    return {
-      devices: list,
-      max_devices: Number(data.max_devices ?? 4),
-      remaining_revocations_30d: Number(data.remaining_revocations_30d ?? 2),
-    };
+      const list = (Array.isArray(data.devices) ? data.devices : []).map((d) => ({
+        ...d,
+        is_current: d.device_id === dev.device_id,
+      }));
+      const activeList = list.filter((d) => !d.revoked_at);
+
+      this.activeDeviceCountOnServer = activeList.length;
+      this.deviceRegisteredOnServer = activeList.some((d) => d.is_current);
+      if (activeList.length === 0 && this.lastBootstrapError?.errorCode === 'BOOTSTRAP_ALREADY_COMPLETED') {
+        this.lastBootstrapError = null;
+      }
+
+      const result = {
+        devices: activeList,
+        max_devices: Number(data.max_devices ?? 4),
+        remaining_revocations_30d: Number(data.remaining_revocations_30d ?? 2),
+      };
+      this.listDevicesCache = {
+        fetchedAt: Date.now(),
+        data: result,
+      };
+      return {
+        ...result,
+        devices: result.devices.map((d) => ({ ...d })),
+      };
+    })();
+    this.listDevicesInFlight = task;
+    try {
+      return await task;
+    } finally {
+      if (this.listDevicesInFlight === task) {
+        this.listDevicesInFlight = null;
+      }
+    }
   }
 
   public async removeMyDevice(targetDeviceId: string): Promise<{
@@ -3749,6 +4759,18 @@ export class TelePortClientKeyring {
 
     if (!res.ok || !data || !data.ok) {
       throw new Error(translateDeviceErrorToGerman(data?.error || 'Gerät konnte nicht entfernt werden.'));
+    }
+
+    this.listDevicesCache = null;
+    this.lastEnvelopesEtag = '';
+    if (this.activeDeviceCountOnServer !== null && this.activeDeviceCountOnServer > 0) {
+      this.activeDeviceCountOnServer = Math.max(0, this.activeDeviceCountOnServer - 1);
+    }
+    if (this.deviceKeys && cleanId === this.deviceKeys.device_id) {
+      this.deviceRegisteredOnServer = false;
+    }
+    if (this.activeDeviceCountOnServer === 0 && this.lastBootstrapError?.errorCode === 'BOOTSTRAP_ALREADY_COMPLETED') {
+      this.lastBootstrapError = null;
     }
 
     return {
@@ -3910,7 +4932,7 @@ export class TelePortClientKeyring {
       // Enforce all TOFU pins atomically BEFORE mutating local keys or account metadata
       try {
         if (payload.admin_ed25519_pubkey) {
-          this.pinAdminEd25519PubKeyTofu(payload.admin_ed25519_pubkey);
+          this.pinAdminEd25519PubKeyTofu(payload.admin_ed25519_pubkey, 'recovery');
         }
         if (payload.beacon_chat_id) {
           this.pinBeaconChatIdTofu(payload.beacon_chat_id);

@@ -491,6 +491,7 @@
         try {
           if (
             document.getElementById("tpSecureContextGuardModal") ||
+            document.getElementById("tpTofuDiagnosisModalOverlay") ||
             document.getElementById("tpEmergencyVaultConfigOverlay") ||
             document.getElementById("tpLocalTmdbFallbackOverlay") ||
             document.getElementById("tpMtprotoLoginModalOverlay") ||
@@ -1235,6 +1236,8 @@
         menu: '<path d="M4 6h16M4 12h16M4 18h16"/>',
         dice: '<rect x="3" y="3" width="18" height="18" rx="3"/><circle cx="8.5" cy="8.5" r="1.2" fill="currentColor" stroke="none"/><circle cx="15.5" cy="8.5" r="1.2" fill="currentColor" stroke="none"/><circle cx="12" cy="12" r="1.2" fill="currentColor" stroke="none"/><circle cx="8.5" cy="15.5" r="1.2" fill="currentColor" stroke="none"/><circle cx="15.5" cy="15.5" r="1.2" fill="currentColor" stroke="none"/>',
         phone: '<rect x="6" y="2" width="12" height="20" rx="2.5"/><path d="M11 18h2"/>',
+        monitor: '<rect x="2" y="3" width="20" height="14" rx="2"/><path d="M8 21h8M12 17v4"/>',
+        copy: '<rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/>',
         arrow_left: '<path d="M19 12H5M12 19l-7-7 7-7"/>',
         chevron_right: '<path d="m9 18 6-6-6-6"/>',
         info: '<circle cx="12" cy="12" r="9"/><path d="M12 16v-4M12 8h.01"/>',
@@ -2237,33 +2240,1047 @@
       window.generateLocalQrSvgClient = generateLocalQrSvgClient;
 
       // =========================================================================
-      // 0d. RUHIGE 1-2-3-STARTKARTE FUER NEUE, ANGEMELDETE GERAETE OHNE SCHLUESSEL
+      // 0d. KONTEXT-SENSITIVER 1-KLICK-ASSISTENT FUER GERAETE OHNE FILM-SCHLUESSEL
       // =========================================================================
       const _tpDeviceOnboardingState = {
         activeOption: "none",
         pairingState: null,
         pairingBusy: false,
         pairingError: "",
+        pairCodeInputOpen: false,
+        pairCodeBusy: false,
+        pairCodeFeedback: "",
+        pairCodeFeedbackKind: "",
         importOpen: false,
         importBusy: false,
         importMsg: "",
         importKind: "",
+        bootstrapConflict: null,
+        moreOptionsOpen: false,
         waitAutoEnabled: true,
         waitChecking: false,
         waitLastCheckedAt: 0,
+        waitAutoAttempts: 0,
+        waitNextDelayMs: 5000,
+        waitNextAt: 0,
+        waitVisibleElapsedMs: 0,
+        waitWindowStartedAt: 0,
+        waitWindowExhausted: false,
         waitMsg: "",
-        waitTimer: null
+        waitTimer: null,
+        waitCountdownTimer: null,
+        pairCountdownTimer: null,
+        keyReceivedBannerUntil: 0,
+        keyReceivedBannerTimer: null,
+        kcommitMismatchDiag: null
       };
+
+      function stopDeviceOnboardingWaitCountdownClient() {
+        if (_tpDeviceOnboardingState.waitCountdownTimer) {
+          clearInterval(_tpDeviceOnboardingState.waitCountdownTimer);
+          _tpDeviceOnboardingState.waitCountdownTimer = null;
+        }
+      }
+
+      function getDeviceOnboardingLiveChipStateClient() {
+        const ob = _tpDeviceOnboardingState;
+        const isHidden = typeof document !== "undefined" && document.visibilityState !== "visible";
+        const isOffline = typeof navigator !== "undefined" && navigator.onLine === false;
+        if (ob.waitChecking) {
+          return { text: "Prüfe jetzt…", paused: false };
+        }
+        if (isOffline) {
+          return { text: "Pausiert (offline)", paused: true };
+        }
+        if (isHidden) {
+          return { text: "Pausiert (Tab verborgen)", paused: true };
+        }
+        if (!ob.waitAutoEnabled) {
+          return {
+            text: ob.waitWindowExhausted ? "Auto-Prüfung beendet (2 Min.)" : "Auto-Prüfung pausiert",
+            paused: true
+          };
+        }
+        const now = Date.now();
+        const remainSec = ob.waitNextAt > now
+          ? Math.max(1, Math.ceil((ob.waitNextAt - now) / 1000))
+          : Math.max(1, Math.round(Number(ob.waitNextDelayMs || 5000) / 1000));
+        return { text: "Prüfe automatisch in " + remainSec + " s…", paused: false };
+      }
+
+      function renderDeviceOnboardingLiveChipHtmlClient() {
+        const chip = getDeviceOnboardingLiveChipStateClient();
+        return '<span class="tp-onboard-live-chip' + (chip.paused ? ' is-paused' : '') + '" role="status" aria-live="polite">' +
+          '<span class="tp-onboard-live-dot" aria-hidden="true"></span>' +
+          '<span class="tp-onboard-live-chip-text">' + esc(chip.text) + '</span>' +
+        '</span>';
+      }
+
+      function paintDeviceOnboardingLiveChipsDomClient() {
+        if (typeof document === "undefined") return;
+        const chips = document.querySelectorAll(".tp-onboard-live-chip");
+        if (!chips || chips.length === 0) return;
+        const chipState = getDeviceOnboardingLiveChipStateClient();
+        chips.forEach((chipEl) => {
+          chipEl.classList.toggle("is-paused", Boolean(chipState.paused));
+          const textEl = chipEl.querySelector(".tp-onboard-live-chip-text");
+          if (textEl && textEl.textContent !== chipState.text) {
+            textEl.textContent = chipState.text;
+          }
+        });
+      }
+
+      function syncDeviceOnboardingWaitCountdownClient() {
+        const active = Boolean(
+          _tpDeviceOnboardingState.waitTimer &&
+          _tpDeviceOnboardingState.waitAutoEnabled &&
+          _tpDeviceOnboardingState.waitNextAt > 0 &&
+          (typeof document === "undefined" || document.visibilityState === "visible")
+        );
+        if (!active) {
+          stopDeviceOnboardingWaitCountdownClient();
+          paintDeviceOnboardingLiveChipsDomClient();
+          return;
+        }
+        paintDeviceOnboardingLiveChipsDomClient();
+        if (!_tpDeviceOnboardingState.waitCountdownTimer) {
+          _tpDeviceOnboardingState.waitCountdownTimer = setInterval(() => {
+            if (typeof document !== "undefined" && document.visibilityState !== "visible") {
+              stopDeviceOnboardingWaitCountdownClient();
+              return;
+            }
+            if (!_tpDeviceOnboardingState.waitTimer && !_tpDeviceOnboardingState.waitChecking) {
+              stopDeviceOnboardingWaitCountdownClient();
+            }
+            paintDeviceOnboardingLiveChipsDomClient();
+          }, 1000);
+        }
+      }
+
+      function isKeyReceivedBannerActiveClient() {
+        return Number(_tpDeviceOnboardingState.keyReceivedBannerUntil || 0) > Date.now();
+      }
+
+      function showKeyReceivedSuccessBannerClient(durationMs) {
+        const ms = Math.max(2500, Math.min(8000, Number(durationMs || 4800)));
+        _tpDeviceOnboardingState.keyReceivedBannerUntil = Date.now() + ms;
+        _tpDeviceOnboardingState.kcommitMismatchDiag = null;
+        window._tpStatusBannerDismissed = false;
+        if (_tpDeviceOnboardingState.keyReceivedBannerTimer) {
+          clearTimeout(_tpDeviceOnboardingState.keyReceivedBannerTimer);
+          _tpDeviceOnboardingState.keyReceivedBannerTimer = null;
+        }
+        _tpDeviceOnboardingState.keyReceivedBannerTimer = setTimeout(() => {
+          _tpDeviceOnboardingState.keyReceivedBannerTimer = null;
+          _tpDeviceOnboardingState.keyReceivedBannerUntil = 0;
+          if (typeof refreshTeleportStatusAmpelBannerClient === "function") {
+            refreshTeleportStatusAmpelBannerClient();
+          }
+        }, ms + 80);
+      }
+
+      function stopDeviceOnboardingPairCountdownClient() {
+        if (_tpDeviceOnboardingState.pairCountdownTimer) {
+          clearInterval(_tpDeviceOnboardingState.pairCountdownTimer);
+          _tpDeviceOnboardingState.pairCountdownTimer = null;
+        }
+      }
+
+      function syncDeviceOnboardingPairCountdownClient() {
+        const pst = _tpDeviceOnboardingState.pairingState;
+        const active = Boolean(
+          pst &&
+          (pst.status === "pending" || pst.status === "sas_ready") &&
+          Number(pst.expires_at || 0) > 0
+        );
+        if (!active) {
+          stopDeviceOnboardingPairCountdownClient();
+          return;
+        }
+        const updateSpan = () => {
+          if (typeof document === "undefined" || document.hidden) return;
+          const el = document.getElementById("tpOnboardPairCountdownSec");
+          if (!el) return;
+          const cur = _tpDeviceOnboardingState.pairingState;
+          if (!cur || (cur.status !== "pending" && cur.status !== "sas_ready")) {
+            stopDeviceOnboardingPairCountdownClient();
+            return;
+          }
+          const left = Math.max(0, Math.ceil((Number(cur.expires_at || 0) - Date.now()) / 1000));
+          el.textContent = left > 0 ? ("noch " + left + " s gültig") : "abgelaufen";
+          if (left <= 0) {
+            stopDeviceOnboardingPairCountdownClient();
+          }
+        };
+        if (!_tpDeviceOnboardingState.pairCountdownTimer) {
+          _tpDeviceOnboardingState.pairCountdownTimer = setInterval(updateSpan, 1000);
+        }
+      }
 
       function stopDeviceOnboardingTimersClient() {
         if (_tpDeviceOnboardingState.waitTimer) {
-          clearInterval(_tpDeviceOnboardingState.waitTimer);
+          clearTimeout(_tpDeviceOnboardingState.waitTimer);
           _tpDeviceOnboardingState.waitTimer = null;
         }
+        _tpDeviceOnboardingState.waitNextAt = 0;
+        _tpDeviceOnboardingState.waitWindowStartedAt = 0;
+        stopDeviceOnboardingWaitCountdownClient();
+        stopDeviceOnboardingPairCountdownClient();
         if (window.TelePortKeyring && typeof window.TelePortKeyring.stopNewDevicePairingPoll === "function") {
           try { window.TelePortKeyring.stopNewDevicePairingPoll(); } catch (_e) {}
         }
       }
+
+      function getDeviceOnboardingContextClient() {
+        let krState = null;
+        try {
+          if (window.TelePortKeyring && typeof window.TelePortKeyring.getDeviceOnboardingState === "function") {
+            krState = window.TelePortKeyring.getDeviceOnboardingState();
+          }
+        } catch (_e) {}
+        const activeDeviceCount =
+          krState && typeof krState.active_device_count === "number" && Number.isFinite(krState.active_device_count)
+            ? krState.active_device_count
+            : (krState && typeof krState.activeDeviceCount === "number" && Number.isFinite(krState.activeDeviceCount)
+                ? krState.activeDeviceCount
+                : null);
+        const deviceRegistered =
+          krState && typeof krState.device_registered === "boolean"
+            ? krState.device_registered
+            : (krState && typeof krState.deviceRegisteredOnServer === "boolean"
+                ? krState.deviceRegisteredOnServer
+                : null);
+        const hasLiveAppKey = Boolean(krState && (krState.hasLiveAppKey || krState.hasFilmKey));
+        const krBootstrapErr = krState && krState.lastBootstrapError && !krState.lastBootstrapError.ok
+          ? krState.lastBootstrapError
+          : null;
+        const conflict = _tpDeviceOnboardingState.bootstrapConflict || krBootstrapErr || null;
+        return {
+          krState,
+          activeDeviceCount,
+          deviceRegistered,
+          hasLiveAppKey,
+          conflict
+        };
+      }
+
+      let _tpTofuDiagnosisModalCleanup = null;
+
+      function formatTelePortShortFingerprintClient(rawKey) {
+        const clean = String(rawKey || "").trim();
+        if (!clean) return "—";
+        if (clean.endsWith("…") && clean.length <= 12) return clean;
+        return clean.length > 8 ? (clean.slice(0, 8) + "…") : clean;
+      }
+
+      function extractTelePortTofuErrorInfoClient(err) {
+        if (!err) return null;
+        const code = String((err && err.code) || (err && err.errorCode) || "").trim().toUpperCase();
+        const details = (err && typeof err.details === "object" && err.details) ? err.details : {};
+        const reason = String(details.reason || "").trim().toUpperCase();
+        const msg = String((err && err.message) || (typeof err === "string" ? err : "") || "").trim();
+
+        const isOutdatedInvite =
+          code === "INVITE_ADMIN_KEY_OUTDATED" ||
+          reason === "INVITE_ADMIN_KEY_OUTDATED" ||
+          msg.includes("QR-/TPKEY1-Code ist veraltet");
+
+        if (isOutdatedInvite) {
+          const serverFp = formatTelePortShortFingerprintClient(
+            details.serverFingerprint || details.serverAdminPubKeyB64u || (window._tpServerTgApiConfigState && window._tpServerTgApiConfigState.admin_ed25519_pubkey) || ""
+          );
+          const codeFp = formatTelePortShortFingerprintClient(
+            details.codeFingerprint || details.codeAdminPubKeyB64u || details.incomingFingerprint || details.incomingAdminPubKeyB64u || ""
+          );
+          return {
+            kind: "outdated_invite",
+            code: "INVITE_ADMIN_KEY_OUTDATED",
+            serverFp,
+            codeFp,
+            message: "Dieser QR-/TPKEY1-Code ist veraltet und passt nicht zum aktuellen Server. Bitte im Setup Studio eine neue Einladung erstellen."
+          };
+        }
+
+        const isAdminTofuMismatch =
+          code === "TOFU_ADMIN_KEY_MISMATCH" ||
+          reason === "TOFU_ADMIN_KEY_MISMATCH" ||
+          (
+            (code === "TOFU_VIOLATION" || (err && err.name === "TofuViolationError")) &&
+            reason !== "TOFU_BEACON_MISMATCH" &&
+            !/beacon_chat_id/i.test(msg)
+          ) ||
+          /TOFU_ADMIN_KEY_MISMATCH|Admin-Ed25519-Public-Key|Admin-Key-Mismatch/i.test(msg);
+
+        if (!isAdminTofuMismatch) return null;
+
+        let localRaw = details.pinnedFingerprint || details.pinnedAdminPubKeyB64u || "";
+        let incomingRaw = details.incomingFingerprint || details.incomingAdminPubKeyB64u || "";
+        if (!localRaw && window.TelePortKeyring && typeof window.TelePortKeyring.getPinnedAdminPubKey === "function") {
+          try { localRaw = window.TelePortKeyring.getPinnedAdminPubKey() || ""; } catch (_e) {}
+        }
+        if (!localRaw || !incomingRaw) {
+          const m = msg.match(/Lokal gespeichert:\\s*([^\\s]+)\\s+vs\\.\\s+Server \\/ neuer Code:\\s*([^\\s]+)/i);
+          if (m) {
+            if (!localRaw) localRaw = m[1];
+            if (!incomingRaw) incomingRaw = m[2];
+          }
+        }
+        return {
+          kind: "tofu_mismatch",
+          code: "TOFU_ADMIN_KEY_MISMATCH",
+          localFp: formatTelePortShortFingerprintClient(localRaw),
+          incomingFp: formatTelePortShortFingerprintClient(incomingRaw),
+          source: String(details.source || "server"),
+          message: msg || "TOFU-Sicherheitsalarm: Der lokal gespeicherte Admin-Schlüssel stimmt nicht mit dem Server überein."
+        };
+      }
+
+      let _tpTofuResetInProgress = false;
+      let _tpTofuActiveModalSignature = "";
+
+      function closeTelePortTofuDiagnosisModalClient(force) {
+        if (_tpTofuResetInProgress && !force) return;
+        _tpTofuActiveModalSignature = "";
+        if (typeof _tpTofuDiagnosisModalCleanup === "function") {
+          try { _tpTofuDiagnosisModalCleanup(force); } catch (_e) {}
+          return;
+        }
+        const existing = document.getElementById("tpTofuDiagnosisModalOverlay");
+        if (existing) existing.remove();
+        if (typeof invalidateSpatialVisibleFocusablesCache === "function") invalidateSpatialVisibleFocusablesCache();
+        if (typeof syncTelegramBackButtonClient === "function") syncTelegramBackButtonClient();
+      }
+
+      function openTelePortTofuDiagnosisModalClient(info) {
+        if (typeof document === "undefined" || !document.body || !info) return false;
+        const isOutdated = info.kind === "outdated_invite";
+        const modalSig = [
+          info.kind || "",
+          isOutdated ? (info.serverFp || "") : (info.localFp || ""),
+          isOutdated ? (info.codeFp || "") : (info.incomingFp || "")
+        ].join("|");
+        const existingOverlay = document.getElementById("tpTofuDiagnosisModalOverlay");
+        if (existingOverlay && (_tpTofuResetInProgress || _tpTofuActiveModalSignature === modalSig)) {
+          return true;
+        }
+        closeTelePortTofuDiagnosisModalClient(true);
+        _tpTofuActiveModalSignature = modalSig;
+        const prevTriggerEl =
+          (typeof currentSpatialEl !== "undefined" && currentSpatialEl && currentSpatialEl.isConnected)
+            ? currentSpatialEl
+            : (document.activeElement && document.activeElement !== document.body ? document.activeElement : null);
+
+        const overlay = tpElClient("div", {
+          id: "tpTofuDiagnosisModalOverlay",
+          className: "tp-overlay-backdrop",
+          role: "alertdialog",
+          "aria-modal": "true",
+          "aria-labelledby": "tpTofuDiagTitle",
+          "aria-describedby": "tpTofuDiagDesc",
+          style: "z-index:100550"
+        });
+
+        const card = tpElClient("div", {
+          className: "tp-overlay-card tp-tofu-card " + (isOutdated ? "is-warn" : "is-danger")
+        });
+
+        let closed = false;
+        const getFocusables = () => {
+          const all = Array.from(card.querySelectorAll(
+            'button:not([disabled]):not([hidden]), a[href], input:not([disabled]):not([hidden]), [tabindex]:not([tabindex="-1"])'
+          ));
+          return all.filter((el) => {
+            if (!el || !el.isConnected) return false;
+            if (el.closest("[hidden]")) return false;
+            const style = typeof window.getComputedStyle === "function" ? window.getComputedStyle(el) : null;
+            if (style && (style.display === "none" || style.visibility === "hidden")) return false;
+            return true;
+          });
+        };
+
+        const cleanupModal = (force) => {
+          if (closed || (_tpTofuResetInProgress && !force)) return;
+          closed = true;
+          _tpTofuActiveModalSignature = "";
+          window.removeEventListener("keydown", onModalKeyDown, true);
+          document.removeEventListener("focusin", onModalFocusIn, true);
+          if (_tpTofuDiagnosisModalCleanup === cleanupModal) {
+            _tpTofuDiagnosisModalCleanup = null;
+          }
+          const spatialWasInside = Boolean(typeof currentSpatialEl !== "undefined" && currentSpatialEl && overlay.contains(currentSpatialEl));
+          if (overlay.parentNode) overlay.parentNode.removeChild(overlay);
+          if (typeof invalidateSpatialVisibleFocusablesCache === "function") invalidateSpatialVisibleFocusablesCache();
+          if (typeof syncTelegramBackButtonClient === "function") syncTelegramBackButtonClient();
+          const allowAutoSpatial = typeof shouldUseAutoSpatialFocusClient === "function" && shouldUseAutoSpatialFocusClient();
+          if (prevTriggerEl && prevTriggerEl.isConnected) {
+            setTimeout(() => {
+              if (!prevTriggerEl.isConnected) return;
+              if (allowAutoSpatial && typeof jumpSpatialFocus === "function") {
+                jumpSpatialFocus(prevTriggerEl, false);
+              } else if (typeof prevTriggerEl.focus === "function") {
+                try { prevTriggerEl.focus({ preventScroll: true }); } catch (_fe) {}
+              }
+            }, 25);
+          } else if (spatialWasInside) {
+            if (typeof clearAllSpatialFocusClasses === "function") clearAllSpatialFocusClasses(null);
+            if (typeof currentSpatialEl !== "undefined") currentSpatialEl = null;
+          }
+        };
+        _tpTofuDiagnosisModalCleanup = cleanupModal;
+
+        const onModalKeyDown = (ev) => {
+          if (!ev || closed) return;
+          if (ev.key === "Escape") {
+            ev.preventDefault();
+            ev.stopPropagation();
+            if (!closeBtn.disabled) cleanupModal();
+            return;
+          }
+          if (ev.key === "Tab") {
+            const focusables = getFocusables();
+            if (!focusables.length) {
+              ev.preventDefault();
+              return;
+            }
+            const first = focusables[0];
+            const last = focusables[focusables.length - 1];
+            const active = document.activeElement;
+            if (ev.shiftKey) {
+              if (!active || active === first || !card.contains(active)) {
+                ev.preventDefault();
+                last.focus();
+              }
+            } else {
+              if (!active || active === last || !card.contains(active)) {
+                ev.preventDefault();
+                first.focus();
+              }
+            }
+          }
+        };
+
+        const onModalFocusIn = (ev) => {
+          if (closed || !ev || !ev.target) return;
+          if (!overlay.contains(ev.target)) {
+            const focusables = getFocusables();
+            if (focusables.length) {
+              try { focusables[0].focus({ preventScroll: true }); } catch (_fe) {}
+            }
+          }
+        };
+
+        const closeBtn = tpElClient("button", {
+          type: "button",
+          id: "tpTofuDiagCloseBtn",
+          className: "btn close-slate tp-close-btn tp-tofu-close-btn",
+          title: "Schließen (Esc)",
+          "aria-label": "Schließen",
+          onClick: () => cleanupModal()
+        }, [tpCloseIcoNodeClient()]);
+
+        const titleWrap = tpElClient("div", { className: "tp-overlay-title-wrap" }, [
+          tpElClient("div", {
+            id: "tpTofuDiagTitle",
+            className: "tp-overlay-title ui-inline"
+          }, [
+            tpUiIcoNodeClient("shield", "ui-ico-sm"),
+            tpElClient("span", {
+              text: isOutdated
+                ? "Veralteter Einladungs-Code (TPKEY1)"
+                : "Admin-Schlüssel weicht ab (TOFU-Schutz)"
+            })
+          ])
+        ]);
+
+        const headerEl = tpElClient("div", { className: "tp-overlay-header is-top-aligned" }, [titleWrap, closeBtn]);
+        card.appendChild(headerEl);
+
+        const descEl = tpElClient("p", {
+          id: "tpTofuDiagDesc",
+          className: "tp-overlay-desc",
+          text: isOutdated
+            ? "Dieser QR-/TPKEY1-Code ist veraltet und passt nicht zum aktuellen Server. Bitte im Setup Studio eine neue Einladung erstellen."
+            : "Der Sicherheits-Schlüssel des Servers weicht von dem auf diesem Gerät gespeicherten Schlüssel ab – typisch nach einem Neu-Setup bzw. Backup-Restore oder bei einem veralteten QR-Code."
+        });
+        card.appendChild(descEl);
+
+        const fpGrid = tpElClient("div", {
+          className: "tp-tofu-fp-grid",
+          role: "group",
+          "aria-label": "Fingerprint-Vergleich"
+        }, [
+          tpElClient("div", {
+            className: "tp-tofu-fp-col " + (isOutdated ? "is-server-ok" : "is-local")
+          }, [
+            tpElClient("span", {
+              className: "tp-tofu-fp-label",
+              text: isOutdated ? "Aktueller Server" : "Lokal gespeichert"
+            }),
+            tpElClient("code", {
+              className: "tp-tofu-fp-badge",
+              title: isOutdated ? "Fingerprint des aktuellen Servers" : "Lokal auf diesem Gerät gespeicherter Fingerprint",
+              text: isOutdated ? (info.serverFp || "—") : (info.localFp || "—")
+            })
+          ]),
+          tpElClient("div", {
+            className: "tp-tofu-fp-col " + (isOutdated ? "is-outdated" : "is-incoming")
+          }, [
+            tpElClient("span", {
+              className: "tp-tofu-fp-label",
+              text: isOutdated ? "Gescannte Einladung" : "Server / neuer Code"
+            }),
+            tpElClient("code", {
+              className: "tp-tofu-fp-badge",
+              title: isOutdated ? "Fingerprint aus dem veralteten QR-/TPKEY1-Code" : "Fingerprint vom aktuellen Server bzw. neuen Code",
+              text: isOutdated ? (info.codeFp || "—") : (info.incomingFp || "—")
+            })
+          ])
+        ]);
+        card.appendChild(fpGrid);
+
+        const noteEl = tpElClient("p", {
+          className: "tp-tofu-note",
+          text: isOutdated
+            ? "Dein lokaler Speicher ist in Ordnung — ein Zurücksetzen dieses Geräts ist nicht erforderlich. Erstelle im Setup Studio einfach einen neuen QR-/TPKEY1-Code."
+            : "Aus Sicherheitsgründen überschreibt TelePort den lokal gespeicherten Admin-Schlüssel niemals automatisch. Setze den lokalen Speicher nur zurück, wenn der Server bewusst neu eingerichtet wurde."
+        });
+        card.appendChild(noteEl);
+
+        let initialFocusEl = closeBtn;
+
+        if (isOutdated) {
+          const okBtn = tpElClient("button", {
+            type: "button",
+            id: "tpTofuOutdatedOkBtn",
+            className: "btn blue tp-tofu-touch-btn",
+            text: "Verstanden",
+            onClick: () => cleanupModal()
+          });
+          const actionsEl = tpElClient("div", { className: "tp-overlay-actions" }, [okBtn]);
+          card.appendChild(actionsEl);
+          initialFocusEl = okBtn;
+        } else {
+          const feedbackEl = tpElClient("div", {
+            id: "tpTofuResetFeedback",
+            className: "tp-tofu-feedback",
+            "aria-live": "polite"
+          });
+
+          const confirmBtn = tpElClient("button", {
+            type: "button",
+            id: "tpTofuResetConfirmBtn",
+            className: "btn danger ui-inline tp-tofu-touch-btn"
+          }, [
+            tpUiIcoNodeClient("trash", "ui-ico-xs"),
+            tpElClient("span", { text: "Ja, alten Schlüssel löschen & neu laden" })
+          ]);
+
+          const cancelStep2Btn = tpElClient("button", {
+            type: "button",
+            id: "tpTofuResetCancelStep2Btn",
+            className: "btn tp-tofu-touch-btn",
+            text: "Abbrechen"
+          });
+
+          const confirmBar = tpElClient("div", {
+            id: "tpTofuConfirmBar",
+            className: "tp-tofu-confirm-bar",
+            hidden: true,
+            role: "group",
+            "aria-label": "Zurücksetzen bestätigen"
+          }, [
+            tpElClient("p", {
+              className: "tp-tofu-confirm-text",
+              text: "Bestätigung erforderlich: Dabei werden lokal gespeicherte Schlüssel, Sitzung und Cache dieses Geräts gelöscht und TelePort sauber neu geladen."
+            }),
+            tpElClient("div", {
+              className: "tp-overlay-actions",
+              style: "margin-top:0;justify-content:flex-start"
+            }, [confirmBtn, cancelStep2Btn]),
+            feedbackEl
+          ]);
+
+          const step1Btn = tpElClient("button", {
+            type: "button",
+            id: "tpTofuResetStep1Btn",
+            className: "btn danger ui-inline tp-tofu-touch-btn"
+          }, [
+            tpUiIcoNodeClient("reset", "ui-ico-xs"),
+            tpElClient("span", { text: "Alten lokalen Speicher zurücksetzen & neu verbinden" })
+          ]);
+
+          const dismissBtn = tpElClient("button", {
+            type: "button",
+            id: "tpTofuDismissBtn",
+            className: "btn tp-tofu-touch-btn",
+            text: "Schließen",
+            onClick: () => cleanupModal()
+          });
+
+          const step1Wrap = tpElClient("div", {
+            id: "tpTofuStep1Wrap",
+            className: "tp-overlay-actions",
+            style: "justify-content:flex-start"
+          }, [step1Btn, dismissBtn]);
+
+          step1Btn.addEventListener("click", () => {
+            step1Wrap.hidden = true;
+            confirmBar.hidden = false;
+            feedbackEl.textContent = "";
+            if (typeof invalidateSpatialVisibleFocusablesCache === "function") invalidateSpatialVisibleFocusablesCache();
+            setTimeout(() => {
+              if (!confirmBtn.isConnected) return;
+              try { confirmBar.scrollIntoView({ behavior: "smooth", block: "nearest" }); } catch (_se) {}
+              if (typeof shouldUseAutoSpatialFocusClient === "function" && shouldUseAutoSpatialFocusClient() && typeof jumpSpatialFocus === "function") {
+                jumpSpatialFocus(confirmBtn, false);
+              }
+              try { confirmBtn.focus({ preventScroll: true }); } catch (_fe) {}
+            }, 20);
+          });
+
+          cancelStep2Btn.addEventListener("click", () => {
+            if (_tpTofuResetInProgress) return;
+            confirmBar.hidden = true;
+            step1Wrap.hidden = false;
+            feedbackEl.textContent = "";
+            if (typeof invalidateSpatialVisibleFocusablesCache === "function") invalidateSpatialVisibleFocusablesCache();
+            setTimeout(() => {
+              if (!step1Btn.isConnected) return;
+              if (typeof shouldUseAutoSpatialFocusClient === "function" && shouldUseAutoSpatialFocusClient() && typeof jumpSpatialFocus === "function") {
+                jumpSpatialFocus(step1Btn, false);
+              }
+              try { step1Btn.focus({ preventScroll: true }); } catch (_fe) {}
+            }, 20);
+          });
+
+          confirmBtn.addEventListener("click", async () => {
+            if (_tpTofuResetInProgress) return;
+            _tpTofuResetInProgress = true;
+            confirmBtn.disabled = true;
+            cancelStep2Btn.disabled = true;
+            closeBtn.disabled = true;
+            feedbackEl.textContent = "⏳ Lösche alten Schlüssel, Sitzung & lokalen Cache…";
+            try {
+              if (typeof window.executeFullLocalSessionResetClient === "function") {
+                const resetOk = await window.executeFullLocalSessionResetClient();
+                if (resetOk === false) {
+                  _tpTofuResetInProgress = false;
+                  confirmBtn.disabled = false;
+                  cancelStep2Btn.disabled = false;
+                  closeBtn.disabled = false;
+                }
+              } else {
+                try { localStorage.clear(); } catch (_e) {}
+                try { sessionStorage.clear(); } catch (_e) {}
+                window.location.replace(window.location.origin + "/");
+              }
+            } catch (resetErr) {
+              _tpTofuResetInProgress = false;
+              confirmBtn.disabled = false;
+              cancelStep2Btn.disabled = false;
+              closeBtn.disabled = false;
+              feedbackEl.textContent = "❌ Fehler beim Zurücksetzen: " + String(resetErr && resetErr.message ? resetErr.message : resetErr);
+            }
+          });
+
+          card.appendChild(step1Wrap);
+          card.appendChild(confirmBar);
+          initialFocusEl = step1Btn;
+        }
+
+        overlay.appendChild(card);
+        overlay.addEventListener("click", (ev) => {
+          if (ev.target === overlay && !closeBtn.disabled) cleanupModal();
+        });
+        window.addEventListener("keydown", onModalKeyDown, true);
+        document.addEventListener("focusin", onModalFocusIn, true);
+        document.body.appendChild(overlay);
+
+        if (typeof invalidateSpatialVisibleFocusablesCache === "function") invalidateSpatialVisibleFocusablesCache();
+        if (typeof syncTelegramBackButtonClient === "function") syncTelegramBackButtonClient();
+        setTimeout(() => {
+          if (closed || !initialFocusEl || !initialFocusEl.isConnected) return;
+          if (typeof shouldUseAutoSpatialFocusClient === "function" && shouldUseAutoSpatialFocusClient() && typeof jumpSpatialFocus === "function") {
+            jumpSpatialFocus(initialFocusEl, false);
+          }
+          try { initialFocusEl.focus({ preventScroll: true }); } catch (_fe) {}
+        }, 25);
+        return true;
+      }
+
+      function handleTelePortTofuSecurityErrorClient(err, opts) {
+        const info = extractTelePortTofuErrorInfoClient(err);
+        if (!info) return false;
+        window._tpLastTofuDiagInfo = info;
+        const ctxName = String((opts && opts.context) || "");
+        if (info.kind === "outdated_invite") {
+          _tpDeviceOnboardingState.bootstrapConflict = {
+            errorCode: "INVITE_ADMIN_KEY_OUTDATED",
+            httpStatus: 409,
+            message: info.message,
+            serverFp: info.serverFp,
+            codeFp: info.codeFp
+          };
+          _tpDeviceOnboardingState.importKind = "err";
+          _tpDeviceOnboardingState.importMsg = "";
+          if (ctxName === "onboarding_invite") {
+            window._tpStatusBannerDismissed = false;
+            refreshTeleportStatusAmpelBannerClient();
+          }
+          openTelePortTofuDiagnosisModalClient(info);
+          return true;
+        }
+        _tpDeviceOnboardingState.waitAutoEnabled = false;
+        if (typeof stopDeviceOnboardingTimersClient === "function") {
+          try { stopDeviceOnboardingTimersClient(); } catch (_te) {}
+        }
+        _tpDeviceOnboardingState.bootstrapConflict = {
+          errorCode: "TOFU_ADMIN_KEY_MISMATCH",
+          httpStatus: 409,
+          message: info.message,
+          localFp: info.localFp,
+          incomingFp: info.incomingFp
+        };
+        if (ctxName === "onboarding_invite" || ctxName === "onboarding_retry") {
+          _tpDeviceOnboardingState.importKind = "err";
+          _tpDeviceOnboardingState.importMsg = "";
+          refreshTeleportStatusAmpelBannerClient();
+        }
+        openTelePortTofuDiagnosisModalClient(info);
+        return true;
+      }
+
+      function openLastTelePortTofuDiagnosisClient() {
+        if (window._tpLastTofuDiagInfo) {
+          return openTelePortTofuDiagnosisModalClient(window._tpLastTofuDiagInfo);
+        }
+        const c = _tpDeviceOnboardingState && _tpDeviceOnboardingState.bootstrapConflict;
+        if (c && c.errorCode === "INVITE_ADMIN_KEY_OUTDATED") {
+          return openTelePortTofuDiagnosisModalClient({
+            kind: "outdated_invite",
+            code: "INVITE_ADMIN_KEY_OUTDATED",
+            serverFp: c.serverFp || "—",
+            codeFp: c.codeFp || "—",
+            message: c.message || "Dieser QR-/TPKEY1-Code ist veraltet und passt nicht zum aktuellen Server. Bitte im Setup Studio eine neue Einladung erstellen."
+          });
+        }
+        return openTelePortTofuDiagnosisModalClient({
+          kind: "tofu_mismatch",
+          code: "TOFU_ADMIN_KEY_MISMATCH",
+          localFp: (c && c.localFp) || "—",
+          incomingFp: (c && c.incomingFp) || "—",
+          message: (c && c.message) || "TOFU-Sicherheitsalarm: Der lokal gespeicherte Admin-Schlüssel stimmt nicht mit dem Server überein."
+        });
+      }
+
+      if (typeof window !== "undefined") {
+        window.extractTelePortTofuErrorInfoClient = extractTelePortTofuErrorInfoClient;
+        window.openTelePortTofuDiagnosisModalClient = openTelePortTofuDiagnosisModalClient;
+        window.closeTelePortTofuDiagnosisModalClient = closeTelePortTofuDiagnosisModalClient;
+        window.handleTelePortTofuSecurityErrorClient = handleTelePortTofuSecurityErrorClient;
+        window.openLastTelePortTofuDiagnosisClient = openLastTelePortTofuDiagnosisClient;
+      }
+
+      function handleDeviceOnboardingBootstrapConflictClient(res) {
+        if (!res || res.ok) return false;
+        const errorCode = String(res.errorCode || res.error || "BOOTSTRAP_FAILED").trim();
+        const httpStatus = Number(res.httpStatus || res.status || 0);
+        const message = String(res.message || "").trim() || (
+          errorCode === "BOOTSTRAP_ALREADY_COMPLETED"
+            ? "Auf deinem Konto ist bereits ein anderes vertrauenswürdiges Gerät registriert."
+            : (typeof window.formatTelePortWorkerErrorClient === "function"
+                ? window.formatTelePortWorkerErrorClient(errorCode, "Geräte-Registrierung konnte nicht abgeschlossen werden.")
+                : "Geräte-Registrierung konnte nicht abgeschlossen werden.")
+        );
+        _tpDeviceOnboardingState.bootstrapConflict = {
+          errorCode,
+          httpStatus,
+          message
+        };
+        _tpDeviceOnboardingState.importKind = "err";
+        _tpDeviceOnboardingState.importMsg = "";
+        if (errorCode === "BOOTSTRAP_ALREADY_COMPLETED") {
+          _tpDeviceOnboardingState.importOpen = false;
+        }
+        window._tpStatusBannerDismissed = false;
+        refreshTeleportStatusAmpelBannerClient();
+        return true;
+      }
+      window.handleDeviceOnboardingBootstrapConflictClient = handleDeviceOnboardingBootstrapConflictClient;
+
+      function clearDeviceOnboardingConflictClient() {
+        _tpDeviceOnboardingState.bootstrapConflict = null;
+        if (window.TelePortKeyring && typeof window.TelePortKeyring.clearLastBootstrapError === "function") {
+          try { window.TelePortKeyring.clearLastBootstrapError(); } catch (_e) {}
+        }
+      }
+      window.clearDeviceOnboardingConflictClient = clearDeviceOnboardingConflictClient;
+
+      function switchToOnboardingOption2InviteClient() {
+        if (typeof closeAccountModalClient === "function") {
+          try { closeAccountModalClient(false); } catch (_e) {}
+        }
+        if (typeof closeTeleportV1KeyringModalClient === "function") {
+          try { closeTeleportV1KeyringModalClient(false); } catch (_e) {}
+        }
+        _tpDeviceOnboardingState.activeOption = "import";
+        _tpDeviceOnboardingState.importOpen = true;
+        _tpDeviceOnboardingState.moreOptionsOpen = true;
+        window._tpStatusBannerDismissed = false;
+        if (state && state.currentView === "settings" && typeof goHome === "function") {
+          try { goHome(); } catch (_ge) {}
+        }
+        refreshTeleportStatusAmpelBannerClient();
+        setTimeout(() => {
+          const inp = document.getElementById("tpOnboardManualKeyInp");
+          if (inp) {
+            try { inp.scrollIntoView({ behavior: "smooth", block: "center" }); } catch (_se) {}
+            try { inp.focus(); } catch (_fe) {}
+            if (typeof shouldUseAutoSpatialFocusClient === "function" && shouldUseAutoSpatialFocusClient() && typeof jumpSpatialFocus === "function") {
+              try { jumpSpatialFocus(inp, false); } catch (_je) {}
+            }
+          }
+        }, 45);
+      }
+      window.switchToOnboardingOption2InviteClient = switchToOnboardingOption2InviteClient;
+
+      function switchToOnboardingOption1CodeClient() {
+        if (typeof closeAccountModalClient === "function") {
+          try { closeAccountModalClient(false); } catch (_e) {}
+        }
+        if (typeof closeTeleportV1KeyringModalClient === "function") {
+          try { closeTeleportV1KeyringModalClient(false); } catch (_e) {}
+        }
+        _tpDeviceOnboardingState.activeOption = "pair";
+        _tpDeviceOnboardingState.importOpen = false;
+        _tpDeviceOnboardingState.pairCodeInputOpen = true;
+        _tpDeviceOnboardingState.pairCodeFeedback = "";
+        _tpDeviceOnboardingState.pairCodeFeedbackKind = "";
+        window._tpStatusBannerDismissed = false;
+        if (state && state.currentView === "settings" && typeof goHome === "function") {
+          try { goHome(); } catch (_ge) {}
+        }
+        refreshTeleportStatusAmpelBannerClient();
+        setTimeout(() => {
+          const inp = document.getElementById("tpOnboardPairCodeInp");
+          if (inp) {
+            try { inp.scrollIntoView({ behavior: "smooth", block: "center" }); } catch (_se) {}
+            try { inp.focus(); } catch (_fe) {}
+            if (typeof shouldUseAutoSpatialFocusClient === "function" && shouldUseAutoSpatialFocusClient() && typeof jumpSpatialFocus === "function") {
+              try { jumpSpatialFocus(inp, false); } catch (_je) {}
+            }
+          }
+        }, 45);
+      }
+      window.switchToOnboardingOption1CodeClient = switchToOnboardingOption1CodeClient;
+
+      async function retryDeviceOnboardingBootstrapClient() {
+        if (_tpDeviceOnboardingState.importBusy) return;
+        if (!window.TelePortKeyring || typeof window.TelePortKeyring.runTag0DeviceBootstrap !== "function") {
+          showHudToast("⚠️ Registrierung ist in diesem Browser-Modus gerade nicht verfügbar.");
+          return;
+        }
+        const meta = typeof window.TelePortKeyring.getMeta === "function" ? window.TelePortKeyring.getMeta() : null;
+        const userHash = String(meta?.user_hash || "").trim();
+        if (!userHash) {
+          showHudToast("⚠️ Bitte zuerst kurz anmelden.");
+          return;
+        }
+        _tpDeviceOnboardingState.importBusy = true;
+        _tpDeviceOnboardingState.importKind = "info";
+        _tpDeviceOnboardingState.importMsg = "Registriere dieses Gerät mit gespeichertem Einladungs-Schlüssel…";
+        clearDeviceOnboardingConflictClient();
+        refreshTeleportStatusAmpelBannerClient();
+        try {
+          const bootRes = await window.TelePortKeyring.runTag0DeviceBootstrap({
+            userHash,
+            role: meta?.role || "member",
+            hasExistingKeyVersion1: false
+          });
+          _tpDeviceOnboardingState.importBusy = false;
+          if (!bootRes || !bootRes.ok) {
+            handleDeviceOnboardingBootstrapConflictClient(bootRes || { errorCode: "BOOTSTRAP_FAILED", httpStatus: 0, message: "Geräte-Registrierung fehlgeschlagen." });
+            showHudToast("⚠️ " + String(bootRes?.message || "Geräte-Registrierung konnte nicht abgeschlossen werden."));
+            return;
+          }
+          clearDeviceOnboardingConflictClient();
+          _tpDeviceOnboardingState.importOpen = false;
+          _tpDeviceOnboardingState.importKind = "ok";
+          _tpDeviceOnboardingState.importMsg = "";
+          _tpDeviceOnboardingState.waitAutoEnabled = true;
+          _tpDeviceOnboardingState.waitAutoAttempts = 0;
+          _tpDeviceOnboardingState.waitNextDelayMs = 15000;
+          _tpDeviceOnboardingState.waitMsg = "Gerät angemeldet — warte auf Freigabe im Setup Studio.";
+          syncDeviceOnboardingAutoCheckClient();
+          showHudToast("✅ Gerät angemeldet — warte auf Freigabe im Setup Studio.");
+          refreshTeleportStatusAmpelBannerClient();
+        } catch (err) {
+          _tpDeviceOnboardingState.importBusy = false;
+          if (handleTelePortTofuSecurityErrorClient(err, { context: "onboarding_retry" })) {
+            return;
+          }
+          _tpDeviceOnboardingState.importKind = "err";
+          _tpDeviceOnboardingState.importMsg = String(err?.message || "Geräte-Registrierung fehlgeschlagen.");
+          refreshTeleportStatusAmpelBannerClient();
+        }
+      }
+      window.retryDeviceOnboardingBootstrapClient = retryDeviceOnboardingBootstrapClient;
+
+      function openOnboardingMyDevicesClient() {
+        if (typeof closeAccountModalClient === "function") {
+          try { closeAccountModalClient(false); } catch (_e) {}
+        }
+        if (typeof window.openTeleportV1KeyringModalClient === "function") {
+          window.openTeleportV1KeyringModalClient("devices");
+          return;
+        }
+        if (typeof openAccountModal === "function") {
+          openAccountModal();
+        }
+      }
+      window.openOnboardingMyDevicesClient = openOnboardingMyDevicesClient;
+
+      async function submitDeviceOnboardingPairCodeClient(ev) {
+        if (ev && typeof ev.preventDefault === "function") ev.preventDefault();
+        if (_tpDeviceOnboardingState.pairCodeBusy) return;
+        const inp = document.getElementById("tpOnboardPairCodeInp");
+        const rawCode = String(inp?.value || "").trim();
+        if (!rawCode) {
+          startDeviceOnboardingPairingClient();
+          return;
+        }
+        if (rawCode.startsWith("TPKEY1:") || rawCode.includes("tp_invite=")) {
+          if (inp) inp.value = "";
+          await submitDeviceOnboardingManualKeyClient(null, rawCode);
+          return;
+        }
+        if (rawCode.includes("#c=") || (rawCode.includes("c=") && rawCode.includes("p="))) {
+          if (inp) inp.value = "";
+          if (typeof window.openTeleportV1KeyringModalClient === "function") {
+            window.openTeleportV1KeyringModalClient("pair_phone", rawCode);
+            return;
+          }
+        }
+        const compactCode = rawCode.replace(/[\\s·-]+/g, "").toUpperCase();
+        if (/^\\d{6}$/.test(compactCode)) {
+          if (inp) inp.value = "";
+          _tpDeviceOnboardingState.pairCodeBusy = true;
+          _tpDeviceOnboardingState.pairCodeFeedbackKind = "";
+          _tpDeviceOnboardingState.pairCodeFeedback = "Prüfe 6-stelligen Kopplungscode…";
+          refreshTeleportStatusAmpelBannerClient();
+          try {
+            const headers = { "Content-Type": "application/json" };
+            if (typeof sessionToken !== "undefined" && sessionToken) {
+              headers["X-TMA-Session"] = sessionToken;
+            }
+            const res = await fetch("/api/tma/auth/tv-pair/approve", {
+              method: "POST",
+              headers,
+              body: JSON.stringify({ code: compactCode })
+            });
+            const data = await res.json().catch(() => null);
+            _tpDeviceOnboardingState.pairCodeBusy = false;
+            if (res.ok && data && data.ok) {
+              _tpDeviceOnboardingState.pairCodeFeedbackKind = "ok";
+              _tpDeviceOnboardingState.pairCodeFeedback = "6-stelliger Code bestätigt. Falls dieses Gerät noch einen Film-Schlüssel braucht, tippe unten auf „QR-Code & Code anzeigen“.";
+              showHudToast("✅ 6-stelliger Kopplungscode bestätigt.");
+            } else {
+              _tpDeviceOnboardingState.pairCodeFeedbackKind = "err";
+              _tpDeviceOnboardingState.pairCodeFeedback = "6-stelliger Code ungültig oder abgelaufen. Für die Schlüssel-Übertragung auf dieses Gerät nutze einfach „QR-Code & Code anzeigen“ und bestätige ihn auf deinem Hauptgerät.";
+            }
+            refreshTeleportStatusAmpelBannerClient();
+          } catch (_err) {
+            _tpDeviceOnboardingState.pairCodeBusy = false;
+            _tpDeviceOnboardingState.pairCodeFeedbackKind = "err";
+            _tpDeviceOnboardingState.pairCodeFeedback = "Code konnte gerade nicht geprüft werden. Bitte erneut versuchen oder „QR-Code & Code anzeigen“ nutzen.";
+            refreshTeleportStatusAmpelBannerClient();
+          }
+          return;
+        }
+        if (/^[A-Z0-9]{8}$/.test(compactCode)) {
+          _tpDeviceOnboardingState.pairCodeFeedbackKind = "err";
+          _tpDeviceOnboardingState.pairCodeFeedback = "Für 8-stellige V1-Kopplungscodes füge bitte den vollständigen Kopplungs-Link (#c=…&p=…) ein oder tippe auf „QR-Code & Code anzeigen“.";
+          refreshTeleportStatusAmpelBannerClient();
+          return;
+        }
+        _tpDeviceOnboardingState.pairCodeFeedbackKind = "err";
+        _tpDeviceOnboardingState.pairCodeFeedback = "Bitte gib einen 6-stelligen Code ein oder tippe auf „QR-Code & Code anzeigen“, um dieses Gerät mit deinem Hauptgerät zu verbinden.";
+        refreshTeleportStatusAmpelBannerClient();
+      }
+      window.submitDeviceOnboardingPairCodeClient = submitDeviceOnboardingPairCodeClient;
+
+      function renderOnboardingBootstrapConflictCardHtmlClient(conflict) {
+        if (!conflict) return "";
+        const errCode = String(conflict.errorCode || "").trim().toUpperCase();
+        const httpStatus = Number(conflict.httpStatus || 0);
+        if (errCode === "INVITE_ADMIN_KEY_OUTDATED") {
+          const fpRowHtml = (conflict.serverFp || conflict.codeFp)
+            ? ('<div class="tp-onboard-conflict-fp-row">' +
+                '<span class="tp-onboard-conflict-fp-pill"><span>Aktueller Server:</span> <code>' + esc(conflict.serverFp || "—") + '</code></span>' +
+                '<span class="tp-onboard-conflict-fp-pill"><span>Code:</span> <code>' + esc(conflict.codeFp || "—") + '</code></span>' +
+              '</div>')
+            : '';
+          return '<div class="tp-onboard-conflict-card" id="tpOnboardBootstrapConflictCard" role="alert">' +
+            '<div class="tp-onboard-conflict-title">' + uiIcoClient("shield", "ui-ico-xs") + '<span>Veralteter QR- / TPKEY1-Code</span></div>' +
+            '<p class="tp-onboard-conflict-desc">Dieser QR-/TPKEY1-Code ist veraltet und passt nicht zum aktuellen Server. Bitte im Setup Studio eine neue Einladung erstellen.</p>' +
+            fpRowHtml +
+            '<div class="tp-onboard-conflict-actions">' +
+              '<button type="button" class="btn blue tp-onboard-touch-btn" onclick="openLastTelePortTofuDiagnosisClient()">' + uiIcoClient("shield", "ui-ico-xs") + '<span>Details &amp; Fingerprints ansehen</span></button>' +
+              '<button type="button" class="btn tp-onboard-touch-btn" onclick="clearDeviceOnboardingConflictClient();switchToOnboardingOption2InviteClient()">' + uiIcoClient("key", "ui-ico-xs") + '<span>Neuen Code eingeben</span></button>' +
+            '</div>' +
+          '</div>';
+        }
+        if (errCode === "TOFU_ADMIN_KEY_MISMATCH") {
+          const fpRowHtml = (conflict.localFp || conflict.incomingFp)
+            ? ('<div class="tp-onboard-conflict-fp-row">' +
+                '<span class="tp-onboard-conflict-fp-pill"><span>Lokal gespeichert:</span> <code>' + esc(conflict.localFp || "—") + '</code></span>' +
+                '<span class="tp-onboard-conflict-fp-pill"><span>Server / neuer Code:</span> <code>' + esc(conflict.incomingFp || "—") + '</code></span>' +
+              '</div>')
+            : '';
+          return '<div class="tp-onboard-conflict-card is-danger" id="tpOnboardBootstrapConflictCard" role="alert">' +
+            '<div class="tp-onboard-conflict-title">' + uiIcoClient("shield", "ui-ico-xs") + '<span>Admin-Schlüssel weicht ab (TOFU-Schutz)</span></div>' +
+            '<p class="tp-onboard-conflict-desc">Der lokal gespeicherte Admin-Schlüssel passt nicht zum aktuellen Server oder Code. Öffne die Diagnose für den sicheren 2-Schritt-Reset.</p>' +
+            fpRowHtml +
+            '<div class="tp-onboard-conflict-actions">' +
+              '<button type="button" class="btn danger tp-onboard-touch-btn" onclick="openLastTelePortTofuDiagnosisClient()">' + uiIcoClient("shield", "ui-ico-xs") + '<span>Diagnose &amp; Reparatur öffnen</span></button>' +
+            '</div>' +
+          '</div>';
+        }
+        const is409AlreadyCompleted = errCode === "BOOTSTRAP_ALREADY_COMPLETED" || (httpStatus === 409 && !errCode);
+        const isDanger = Boolean(
+          errCode === "DEVICE_ID_ALREADY_REVOKED" ||
+          errCode === "REVOCATION_CHURN_LIMIT_EXCEEDED"
+        );
+        if (is409AlreadyCompleted) {
+          return '<div class="tp-onboard-conflict-card" id="tpOnboardBootstrapConflictCard" role="alert">' +
+            '<div class="tp-onboard-conflict-title">' + uiIcoClient("shield", "ui-ico-xs") + '<span>Erst-Registrierung bereits abgeschlossen</span></div>' +
+            '<p class="tp-onboard-conflict-desc">Auf deinem Konto ist bereits ein anderes vertrauenswürdiges Gerät registriert.</p>' +
+            '<div class="tp-onboard-conflict-actions">' +
+              '<button type="button" class="btn blue tp-onboard-touch-btn" onclick="switchToOnboardingOption1CodeClient()">' + uiIcoClient("tv", "ui-ico-xs") + '<span>Per 6-stelligem Code koppeln (Option 1)</span></button>' +
+              '<button type="button" class="btn tp-onboard-touch-btn" onclick="openOnboardingMyDevicesClient()">' + uiIcoClient("shield", "ui-ico-xs") + '<span>Meine Geräte ansehen / Altes Gerät entfernen</span></button>' +
+            '</div>' +
+          '</div>';
+        }
+        const titleText = errCode === "DEVICE_ID_ALREADY_REVOKED"
+          ? "Geräte-ID wurde bereits widerrufen"
+          : (errCode === "REVOCATION_CHURN_LIMIT_EXCEEDED"
+              ? "Gerätewechsel-Limit erreicht"
+              : (errCode === "D1_DAILY_WRITE_LIMIT_EXCEEDED"
+                  ? "Tages-Schreiblimit erreicht"
+                  : (httpStatus === 429 || errCode.includes("RATE_LIMIT")
+                      ? "Kurz pausiert (Zu viele Anfragen)"
+                      : "Geräte-Registrierung nicht abgeschlossen")));
+        const descText = String(conflict.message || "Die Geräte-Registrierung konnte gerade nicht abgeschlossen werden.");
+        return '<div class="tp-onboard-conflict-card' + (isDanger ? ' is-danger' : '') + '" id="tpOnboardBootstrapConflictCard" role="alert">' +
+          '<div class="tp-onboard-conflict-title">' + uiIcoClient("shield", "ui-ico-xs") + '<span>' + esc(titleText) + '</span></div>' +
+          '<p class="tp-onboard-conflict-desc">' + esc(descText) + '</p>' +
+          '<div class="tp-onboard-conflict-actions">' +
+            '<button type="button" class="btn blue tp-onboard-touch-btn" onclick="switchToOnboardingOption1CodeClient()">' + uiIcoClient("tv", "ui-ico-xs") + '<span>Per 6-stelligem Code koppeln (Option 1)</span></button>' +
+            '<button type="button" class="btn tp-onboard-touch-btn" onclick="openOnboardingMyDevicesClient()">' + uiIcoClient("shield", "ui-ico-xs") + '<span>Meine Geräte ansehen / Altes Gerät entfernen</span></button>' +
+          '</div>' +
+        '</div>';
+      }
+      window.renderOnboardingBootstrapConflictCardHtmlClient = renderOnboardingBootstrapConflictCardHtmlClient;
 
       function formatShortOnboardingDeviceLabelClient() {
         try {
@@ -2284,33 +3301,177 @@
         return clean;
       }
 
+      const TP_ONBOARD_AUTO_POLL_DELAYS_MS = [5000, 8000, 12000, 15000];
+      const TP_ONBOARD_AUTO_POLL_MAX_DURATION_MS = 120000;
+      const TP_ONBOARD_AUTO_POLL_MAX_ATTEMPTS = 12;
+
+      function getDeviceOnboardingVisibleElapsedMsClient() {
+        const ob = _tpDeviceOnboardingState;
+        const runningSpan = ob.waitWindowStartedAt > 0 ? Math.max(0, Date.now() - ob.waitWindowStartedAt) : 0;
+        return Number(ob.waitVisibleElapsedMs || 0) + runningSpan;
+      }
+
+      function pauseDeviceOnboardingWaitWindowClockClient() {
+        const ob = _tpDeviceOnboardingState;
+        if (ob.waitWindowStartedAt > 0) {
+          ob.waitVisibleElapsedMs = Number(ob.waitVisibleElapsedMs || 0) + Math.max(0, Date.now() - ob.waitWindowStartedAt);
+          ob.waitWindowStartedAt = 0;
+        }
+      }
+
+      function resetDeviceOnboardingWaitWindowClient() {
+        const ob = _tpDeviceOnboardingState;
+        ob.waitAutoEnabled = true;
+        ob.waitAutoAttempts = 0;
+        ob.waitNextDelayMs = TP_ONBOARD_AUTO_POLL_DELAYS_MS[0];
+        ob.waitNextAt = 0;
+        ob.waitVisibleElapsedMs = 0;
+        ob.waitWindowStartedAt = 0;
+        ob.waitWindowExhausted = false;
+      }
+
+      function scheduleNextDeviceOnboardingWaitCheckClient(overrideDelayMs) {
+        const ob = _tpDeviceOnboardingState;
+        if (ob.waitTimer) {
+          clearTimeout(ob.waitTimer);
+          ob.waitTimer = null;
+        }
+        ob.waitNextAt = 0;
+        if (typeof document !== "undefined" && document.visibilityState !== "visible") {
+          pauseDeviceOnboardingWaitWindowClockClient();
+          stopDeviceOnboardingWaitCountdownClient();
+          return;
+        }
+        if (ob.waitWindowStartedAt === 0) {
+          ob.waitWindowStartedAt = Date.now();
+        }
+        const elapsedVisibleMs = getDeviceOnboardingVisibleElapsedMsClient();
+        if (
+          elapsedVisibleMs >= TP_ONBOARD_AUTO_POLL_MAX_DURATION_MS ||
+          ob.waitAutoAttempts >= TP_ONBOARD_AUTO_POLL_MAX_ATTEMPTS
+        ) {
+          pauseDeviceOnboardingWaitWindowClockClient();
+          ob.waitAutoEnabled = false;
+          ob.waitWindowExhausted = true;
+          ob.waitMsg = "Automatische Prüfung nach 2 Minuten pausiert — tippe auf „Jetzt prüfen“, sobald im Setup Studio freigegeben wurde.";
+          stopDeviceOnboardingWaitCountdownClient();
+          refreshTeleportStatusAmpelBannerClient();
+          return;
+        }
+        const idx = Math.min(ob.waitAutoAttempts, TP_ONBOARD_AUTO_POLL_DELAYS_MS.length - 1);
+        const baseDelayMs = TP_ONBOARD_AUTO_POLL_DELAYS_MS[idx];
+        const remainingBudgetMs = Math.max(1000, TP_ONBOARD_AUTO_POLL_MAX_DURATION_MS - elapsedVisibleMs);
+        const requestedDelayMs = Number(overrideDelayMs || 0) > 0
+          ? Math.max(baseDelayMs, Number(overrideDelayMs))
+          : baseDelayMs;
+        const delayMs = Math.min(requestedDelayMs, remainingBudgetMs);
+        ob.waitNextDelayMs = delayMs;
+        ob.waitNextAt = Date.now() + delayMs;
+        ob.waitTimer = setTimeout(() => {
+          ob.waitTimer = null;
+          ob.waitNextAt = 0;
+          if (!isDeviceLoggedInWithoutFilmKeyClient()) {
+            stopDeviceOnboardingTimersClient();
+            return;
+          }
+          const ctxNow = getDeviceOnboardingContextClient();
+          // Cloudflare Free Worker Budget schonen: nur wenn device_registered && !hasLiveAppKey && Tab sichtbar
+          if (ctxNow.deviceRegistered !== true || ctxNow.hasLiveAppKey || !ob.waitAutoEnabled) {
+            stopDeviceOnboardingWaitCountdownClient();
+            return;
+          }
+          if (typeof document !== "undefined" && document.visibilityState !== "visible") {
+            pauseDeviceOnboardingWaitWindowClockClient();
+            stopDeviceOnboardingWaitCountdownClient();
+            return;
+          }
+          if (typeof navigator !== "undefined" && navigator.onLine === false) {
+            scheduleNextDeviceOnboardingWaitCheckClient(TP_ONBOARD_AUTO_POLL_DELAYS_MS[TP_ONBOARD_AUTO_POLL_DELAYS_MS.length - 1]);
+            return;
+          }
+          ob.waitAutoAttempts += 1;
+          checkDeviceOnboardingAdminGrantClient({ silent: true }).then((checkRes) => {
+            if (isDeviceLoggedInWithoutFilmKeyClient() && ob.waitAutoEnabled) {
+              const retryMs = checkRes && typeof checkRes === "object" ? Number(checkRes.retryAfterMs || 0) : 0;
+              scheduleNextDeviceOnboardingWaitCheckClient(retryMs);
+            }
+          }).catch(() => {
+            if (isDeviceLoggedInWithoutFilmKeyClient() && ob.waitAutoEnabled) {
+              scheduleNextDeviceOnboardingWaitCheckClient();
+            }
+          });
+        }, delayMs);
+        syncDeviceOnboardingWaitCountdownClient();
+      }
+
       function syncDeviceOnboardingAutoCheckClient() {
         const awaiting = isDeviceLoggedInWithoutFilmKeyClient();
+        const ctx = getDeviceOnboardingContextClient();
         const pairingActive = Boolean(
           _tpDeviceOnboardingState.pairingBusy ||
           (_tpDeviceOnboardingState.pairingState &&
             (_tpDeviceOnboardingState.pairingState.status === "pending" || _tpDeviceOnboardingState.pairingState.status === "sas_ready"))
         );
+        const tabVisible = typeof document === "undefined" || document.visibilityState === "visible";
+        const hasVisibleWaitUi = Boolean(
+          !window._tpStatusBannerDismissed ||
+          (typeof document !== "undefined" && (document.getElementById("tpVipEmptyLibraryCard") || document.getElementById("accountModalCloseBtn")))
+        );
+        // Nur pollen, wenn device_registered && !hasLiveAppKey && document.visibilityState === 'visible'
         const shouldPollWait = Boolean(
           awaiting &&
+          ctx.deviceRegistered === true &&
+          !ctx.hasLiveAppKey &&
+          tabVisible &&
           _tpDeviceOnboardingState.waitAutoEnabled &&
-          !window._tpStatusBannerDismissed &&
+          hasVisibleWaitUi &&
           !pairingActive &&
           !(state && state.currentView === "settings")
         );
-        if (shouldPollWait && !_tpDeviceOnboardingState.waitTimer) {
-          _tpDeviceOnboardingState.waitTimer = setInterval(() => {
-            if (typeof document !== "undefined" && document.hidden) return;
-            if (!isDeviceLoggedInWithoutFilmKeyClient()) {
-              stopDeviceOnboardingTimersClient();
-              return;
-            }
-            checkDeviceOnboardingAdminGrantClient({ silent: true }).catch(() => {});
-          }, 15000);
-        } else if (!shouldPollWait && _tpDeviceOnboardingState.waitTimer) {
-          clearInterval(_tpDeviceOnboardingState.waitTimer);
-          _tpDeviceOnboardingState.waitTimer = null;
+        if (shouldPollWait && !_tpDeviceOnboardingState.waitTimer && !_tpDeviceOnboardingState.waitChecking) {
+          scheduleNextDeviceOnboardingWaitCheckClient();
+        } else if (!shouldPollWait) {
+          if (_tpDeviceOnboardingState.waitTimer) {
+            clearTimeout(_tpDeviceOnboardingState.waitTimer);
+            _tpDeviceOnboardingState.waitTimer = null;
+          }
+          _tpDeviceOnboardingState.waitNextAt = 0;
+          if (!tabVisible) {
+            pauseDeviceOnboardingWaitWindowClockClient();
+          }
+          stopDeviceOnboardingWaitCountdownClient();
+        } else {
+          syncDeviceOnboardingWaitCountdownClient();
         }
+        syncDeviceOnboardingPairCountdownClient();
+      }
+
+      if (typeof document !== "undefined" && !window._tpOnboardVisibilityBound) {
+        window._tpOnboardVisibilityBound = true;
+        document.addEventListener("visibilitychange", () => {
+          if (document.visibilityState !== "visible") {
+            if (_tpDeviceOnboardingState.waitTimer) {
+              clearTimeout(_tpDeviceOnboardingState.waitTimer);
+              _tpDeviceOnboardingState.waitTimer = null;
+            }
+            _tpDeviceOnboardingState.waitNextAt = 0;
+            pauseDeviceOnboardingWaitWindowClockClient();
+            stopDeviceOnboardingWaitCountdownClient();
+            return;
+          }
+          if (typeof navigator !== "undefined" && navigator.onLine === false) return;
+          if (!isDeviceLoggedInWithoutFilmKeyClient()) return;
+          const ctx = getDeviceOnboardingContextClient();
+          if (ctx.deviceRegistered !== true || ctx.hasLiveAppKey || !_tpDeviceOnboardingState.waitAutoEnabled) return;
+          const elapsed = Date.now() - Number(_tpDeviceOnboardingState.waitLastCheckedAt || 0);
+          if (elapsed >= 5000 && !_tpDeviceOnboardingState.waitChecking) {
+            checkDeviceOnboardingAdminGrantClient({ silent: true }).finally(() => {
+              syncDeviceOnboardingAutoCheckClient();
+            });
+          } else {
+            syncDeviceOnboardingAutoCheckClient();
+          }
+        });
       }
 
       async function startDeviceOnboardingPairingClient() {
@@ -2331,6 +3492,7 @@
             _tpDeviceOnboardingState.pairingBusy = false;
             if (updated && updated.status === "approved") {
               stopDeviceOnboardingTimersClient();
+              clearDeviceOnboardingConflictClient();
               _tpDeviceOnboardingState.pairingError = "";
               showHudToast("✅ Gerät erfolgreich verbunden! Deine Filme werden jetzt automatisch geladen…");
               refreshTeleportStatusAmpelBannerClient();
@@ -2379,6 +3541,23 @@
         refreshTeleportStatusAmpelBannerClient();
       }
       window.stopDeviceOnboardingPairingClient = stopDeviceOnboardingPairingClient;
+
+      async function copyDeviceOnboardingPairCodeClient() {
+        const code = String(_tpDeviceOnboardingState.pairingState?.pairing_code || "").trim().toUpperCase();
+        if (!code) {
+          showHudToast("⚠️ Bitte zuerst einen Kopplungscode erzeugen.");
+          return;
+        }
+        try {
+          if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+            await navigator.clipboard.writeText(code);
+            showHudToast("📋 Kopplungscode " + formatPairingCodeReadableClient(code) + " kopiert.");
+            return;
+          }
+        } catch (_e) {}
+        showHudToast("ℹ️ Code: " + formatPairingCodeReadableClient(code));
+      }
+      window.copyDeviceOnboardingPairCodeClient = copyDeviceOnboardingPairCodeClient;
 
       async function copyDeviceOnboardingPairLinkClient() {
         const url = String(_tpDeviceOnboardingState.pairingState?.qr_url || "").trim();
@@ -2431,21 +3610,34 @@
           _tpDeviceOnboardingState.importBusy = true;
           _tpDeviceOnboardingState.importKind = "info";
           _tpDeviceOnboardingState.importMsg = "Prüfe Einladungs-Schlüssel (TPKEY1) & verifiziere Gerät kryptografisch…";
+          clearDeviceOnboardingConflictClient();
           refreshTeleportStatusAmpelBannerClient();
           try {
             const invRes = await window.TelePortKeyring.importInviteBundleTpKey1(rawKey, { autoBootstrap: true });
             _tpDeviceOnboardingState.importBusy = false;
+            if (!invRes || !invRes.ok) {
+              handleDeviceOnboardingBootstrapConflictClient(invRes || { errorCode: "BOOTSTRAP_FAILED", httpStatus: 0, message: "Geräte-Registrierung fehlgeschlagen." });
+              const warnText = String(invRes?.message || "Auf deinem Konto ist bereits ein anderes vertrauenswürdiges Gerät registriert.");
+              showHudToast("⚠️ " + warnText);
+              return;
+            }
+            clearDeviceOnboardingConflictClient();
             _tpDeviceOnboardingState.importKind = "ok";
             _tpDeviceOnboardingState.importMsg = invRes.message || "Einladungs-Schlüssel gespeichert.";
             if (invRes.hasLiveAppKey) {
               stopDeviceOnboardingTimersClient();
               _tpDeviceOnboardingState.importOpen = false;
               showHudToast("✅ Einladungs-Schlüssel aktiv & Mediathek entschlüsselt!");
+            } else if (invRes.bootstrapped) {
+              _tpDeviceOnboardingState.importOpen = false;
+              _tpDeviceOnboardingState.waitAutoEnabled = true;
+              _tpDeviceOnboardingState.waitMsg = "Gerät angemeldet — warte auf Freigabe im Setup Studio.";
+              syncDeviceOnboardingAutoCheckClient();
+              showHudToast("✅ Gerät angemeldet — warte auf Freigabe im Setup Studio.");
             } else {
               _tpDeviceOnboardingState.waitAutoEnabled = true;
-              _tpDeviceOnboardingState.waitMsg = "Gerät verifiziert (reg_mac) – warte auf „Schlüssel verteilen“ im Setup Studio…";
               syncDeviceOnboardingAutoCheckClient();
-              showHudToast("✅ Einladungs-Schlüssel gespeichert & Gerät verifiziert!");
+              showHudToast("ℹ️ " + _tpDeviceOnboardingState.importMsg);
             }
             if (typeof window.syncTvReceiverLifecycleClient === "function") {
               try { window.syncTvReceiverLifecycleClient(); } catch (_se) {}
@@ -2453,6 +3645,9 @@
             refreshTeleportStatusAmpelBannerClient();
           } catch (err) {
             _tpDeviceOnboardingState.importBusy = false;
+            if (handleTelePortTofuSecurityErrorClient(err, { context: "onboarding_invite" })) {
+              return;
+            }
             _tpDeviceOnboardingState.importKind = "err";
             _tpDeviceOnboardingState.importMsg = String(err?.message || "Ungültiger Einladungs-Code (TPKEY1).");
             refreshTeleportStatusAmpelBannerClient();
@@ -2479,6 +3674,7 @@
         try {
           await window.TelePortKeyring.importManualLiveAppKey(rawKey, keyVersion);
           stopDeviceOnboardingTimersClient();
+          clearDeviceOnboardingConflictClient();
           _tpDeviceOnboardingState.importBusy = false;
           _tpDeviceOnboardingState.importOpen = false;
           _tpDeviceOnboardingState.importKind = "ok";
@@ -2514,6 +3710,7 @@
           });
         } else {
           _tpDeviceOnboardingState.importOpen = true;
+          _tpDeviceOnboardingState.moreOptionsOpen = true;
           refreshTeleportStatusAmpelBannerClient();
           showHudToast("ℹ️ Kamera-QR-Scanner nur in der Telegram Mobile App – bitte TPKEY1-Code oder Link einfügen.");
         }
@@ -2532,25 +3729,46 @@
         }
         _tpDeviceOnboardingState.waitChecking = true;
         if (!silent) {
+          resetDeviceOnboardingWaitWindowClient();
           _tpDeviceOnboardingState.waitMsg = "Prüfe, ob bereits ein Film-Schlüssel für dieses Gerät bereitliegt…";
           refreshTeleportStatusAmpelBannerClient();
+        } else {
+          paintDeviceOnboardingLiveChipsDomClient();
         }
         try {
-          const ok = await window.TelePortKeyring.refreshSelfEnvelopes();
+          let detailed = null;
+          let ok = false;
+          if (typeof window.TelePortKeyring.checkSelfEnvelopesDetailed === "function") {
+            detailed = await window.TelePortKeyring.checkSelfEnvelopesDetailed();
+            ok = Boolean(detailed && detailed.ok);
+          } else {
+            ok = await window.TelePortKeyring.refreshSelfEnvelopes();
+          }
           _tpDeviceOnboardingState.waitLastCheckedAt = Date.now();
           const hasKeyNow = Boolean(
-            typeof window.TelePortKeyring.getAllLiveAppKeysMap === "function" &&
-            window.TelePortKeyring.getAllLiveAppKeysMap().size > 0
+            (detailed && detailed.hasLiveAppKey) ||
+            (typeof window.TelePortKeyring.getAllLiveAppKeysMap === "function" &&
+              window.TelePortKeyring.getAllLiveAppKeysMap().size > 0)
           );
+          const envelopesReceived = Boolean(detailed && Number(detailed.receivedCount || 0) > 0);
           if (hasKeyNow) {
             stopDeviceOnboardingTimersClient();
+            clearDeviceOnboardingConflictClient();
             _tpDeviceOnboardingState.waitChecking = false;
-            _tpDeviceOnboardingState.waitMsg = "Film-Schlüssel empfangen! Deine Filme werden jetzt automatisch geladen…";
-            showHudToast("✅ Film-Schlüssel durch Administrator freigegeben! Mediathek wird automatisch geladen…");
+            _tpDeviceOnboardingState.waitMsg = "Schlüssel empfangen — Bibliothek wird entschlüsselt…";
+            showKeyReceivedSuccessBannerClient(4800);
+            if (typeof closeAccountModalClient === "function" && document.getElementById("accountModalCloseBtn")) {
+              try { closeAccountModalClient(false); } catch (_ce) {}
+            }
+            showHudToast("✅ Schlüssel empfangen — Bibliothek wird entschlüsselt…");
             if (typeof window.syncTvReceiverLifecycleClient === "function") {
               try { window.syncTvReceiverLifecycleClient(); } catch (_se) {}
             }
             refreshTeleportStatusAmpelBannerClient();
+            if (window.TelePortCatalog && typeof window.TelePortCatalog.syncCatalogDelta === "function") {
+              const localCountNow = typeof getLocalTeleportCatalogCountClient === "function" ? getLocalTeleportCatalogCountClient() : 0;
+              window.TelePortCatalog.syncCatalogDelta({ forceFull: localCountNow === 0 }).catch(() => {});
+            }
             return true;
           }
           const devReg = typeof window.TelePortKeyring.isDeviceRegisteredOnServer === "function"
@@ -2558,10 +3776,15 @@
             : null;
           if (!ok) {
             _tpDeviceOnboardingState.waitMsg = "Prüfung gerade pausiert (Server kurz nicht erreichbar) – wir versuchen es automatisch erneut.";
+          } else if (envelopesReceived && detailed && detailed.unwrapErrors > 0) {
+            _tpDeviceOnboardingState.waitMsg = "Schlüssel-Paket empfangen, konnte aber nicht mit diesem Geräteschlüssel entsperrt werden. Bitte im Setup Studio erneut verteilen.";
           } else if (devReg === false) {
-            _tpDeviceOnboardingState.waitMsg = "Noch kein Schlüssel hinterlegt. Hinweis: Falls dieses neue Gerät noch nicht im Setup Studio erscheint, verbinde es einmalig über Option 1 (Hauptgerät) oder importiere den Schlüssel direkt über Option 2.";
+            _tpDeviceOnboardingState.waitMsg = "Noch kein Schlüssel hinterlegt. Verbinde dieses Gerät über Option 1 (Hauptgerät) oder importiere den Schlüssel über Option 2.";
           } else {
-            _tpDeviceOnboardingState.waitMsg = "Noch kein Schlüssel verteilt – wir prüfen automatisch weiter, sobald im Setup Studio „Schlüssel verteilen“ geklickt wird.";
+            _tpDeviceOnboardingState.waitMsg = "Gerät angemeldet — warte auf Freigabe im Setup Studio.";
+          }
+          if (detailed && Number(detailed.retryAfterMs || 0) > 0) {
+            return { ok: false, retryAfterMs: Number(detailed.retryAfterMs) };
           }
           return false;
         } catch (_err) {
@@ -2572,13 +3795,22 @@
           return false;
         } finally {
           _tpDeviceOnboardingState.waitChecking = false;
-          refreshTeleportStatusAmpelBannerClient();
+          if (silent) {
+            paintDeviceOnboardingLiveChipsDomClient();
+          } else {
+            refreshTeleportStatusAmpelBannerClient();
+          }
         }
       }
       window.checkDeviceOnboardingAdminGrantClient = checkDeviceOnboardingAdminGrantClient;
 
       function toggleDeviceOnboardingAutoWaitClient() {
-        _tpDeviceOnboardingState.waitAutoEnabled = !_tpDeviceOnboardingState.waitAutoEnabled;
+        if (_tpDeviceOnboardingState.waitAutoEnabled) {
+          _tpDeviceOnboardingState.waitAutoEnabled = false;
+          pauseDeviceOnboardingWaitWindowClockClient();
+        } else {
+          resetDeviceOnboardingWaitWindowClient();
+        }
         syncDeviceOnboardingAutoCheckClient();
         refreshTeleportStatusAmpelBannerClient();
       }
@@ -2586,6 +3818,7 @@
 
       function renderDeviceKeyOnboardingCardHtmlClient(st) {
         const ob = _tpDeviceOnboardingState;
+        const ctx = getDeviceOnboardingContextClient();
         const devLabel = formatShortOnboardingDeviceLabelClient();
         const userLabel = state && state.authUser
           ? (state.authUser.tgUsername ? ("@" + state.authUser.tgUsername) : (state.authUser.firstName || "Angemeldet"))
@@ -2593,126 +3826,232 @@
         const pairSt = ob.pairingState;
         const pairActive = Boolean(pairSt && (pairSt.status === "pending" || pairSt.status === "sas_ready"));
         const qrSvg = pairSt && pairSt.qr_url && pairActive ? generateLocalQrSvgClient(pairSt.qr_url) : "";
+        const nextDelaySec = Math.round(Number(ob.waitNextDelayMs || 5000) / 1000);
         const lastCheckLabel = ob.waitLastCheckedAt
-          ? ("Zuletzt geprüft: " + new Date(ob.waitLastCheckedAt).toLocaleTimeString("de-DE", { hour: "2-digit", minute: "2-digit", second: "2-digit" }))
-          : "Automatische Prüfung bereit";
+          ? ("Zuletzt geprüft: " + new Date(ob.waitLastCheckedAt).toLocaleTimeString("de-DE", { hour: "2-digit", minute: "2-digit", second: "2-digit" }) + (ctx.deviceRegistered === true && ob.waitAutoEnabled ? (" · Nächste Prüfung in ~" + nextDelaySec + "s") : ""))
+          : (ctx.deviceRegistered === true ? "Automatische Prüfung aktiv (stromsparend mit Backoff)" : "Manuelle Prüfung jederzeit möglich");
+        const hasTgQrScanner = Boolean(window.Telegram && window.Telegram.WebApp && typeof window.Telegram.WebApp.showScanQrPopup === "function");
 
-        let pairPanelHtml = "";
-        if (ob.pairingBusy) {
-          pairPanelHtml = '<div class="tp-onboard-panel"><div class="tp-onboard-status-note">Erzeuge sicheren Verbindungscode und QR-Code direkt in deinem Browser…</div></div>';
-        } else if (pairSt && pairActive) {
-          const sasHtml = pairSt.status === "sas_ready" && pairSt.sas_code
-            ? ('<div class="tp-onboard-sas-box"><div>Prüfcode vergleichen und auf deinem Hauptgerät bestätigen:</div><div class="tp-onboard-sas-code">' + esc(pairSt.sas_code) + '</div></div>')
-            : '<div class="tp-onboard-status-note">Warte auf Bestätigung durch dein Hauptgerät… Sobald du dort bestätigst, erscheinen deine Filme automatisch.</div>';
-          pairPanelHtml = '<div class="tp-onboard-panel">' +
-            '<div class="tp-onboard-qr-wrap">' +
-              (qrSvg ? ('<div class="tp-onboard-qr-box">' + qrSvg + '</div>') : '') +
-              '<div class="tp-onboard-code-box">' +
-                '<div class="tp-onboard-step-tag">8-stelliger Kopplungscode</div>' +
-                '<div class="tp-onboard-pair-code">' + esc(formatPairingCodeReadableClient(pairSt.pairing_code)) + '</div>' +
-                '<div class="tp-onboard-actions">' +
-                  '<button type="button" class="btn ui-inline" style="padding:5px 9px;font-size:11.5px" onclick="copyDeviceOnboardingPairLinkClient()">Link kopieren</button>' +
-                  '<button type="button" class="btn ui-inline" style="padding:5px 9px;font-size:11.5px" onclick="stopDeviceOnboardingPairingClient()">Abbrechen</button>' +
-                '</div>' +
-              '</div>' +
-            '</div>' +
-            sasHtml +
-          '</div>';
-        } else if (pairSt && pairSt.status === "expired") {
-          pairPanelHtml = '<div class="tp-onboard-panel">' +
-            '<div class="tp-onboard-status-note is-err">Der Verbindungscode ist nach 2 Minuten abgelaufen. Erzeuge einfach einen neuen Code.</div>' +
-          '</div>';
-        } else if (ob.pairingError) {
-          pairPanelHtml = '<div class="tp-onboard-panel"><div class="tp-onboard-status-note is-err">' + esc(ob.pairingError) + '</div></div>';
+        // Kontext-sensitiven Haupt-Schritt ermitteln:
+        // 1) device_registered && !hasLiveAppKey -> ruhige Warte-Karte (Schritt 2 von 2)
+        // 2) active_device_count === 0 -> Option 2 (TPKEY1 / QR aus Setup Studio) prominent (Schritt 1 von 2)
+        // 3) active_device_count > 0 && !device_registered (oder expliziter Wechsel zu Option 1) -> Option 1 prominent
+        let primaryMode = "option1";
+        if (ob.activeOption === "pair" || pairActive) {
+          primaryMode = "option1";
+        } else if (ctx.deviceRegistered === true && !ctx.hasLiveAppKey) {
+          primaryMode = "waiting";
+        } else if (ctx.activeDeviceCount === 0 && ctx.deviceRegistered !== true) {
+          primaryMode = "option2";
+        } else {
+          primaryMode = "option1";
         }
 
-        const hasTgQrScanner = Boolean(window.Telegram && window.Telegram.WebApp && typeof window.Telegram.WebApp.showScanQrPopup === "function");
-        const importPanelHtml = ob.importOpen
-          ? ('<form class="tp-onboard-panel" onsubmit="submitDeviceOnboardingManualKeyClient(event)">' +
-              '<div class="tp-onboard-input-row">' +
-                '<input id="tpOnboardManualKeyInp" class="tp-onboard-input" type="password" autocomplete="off" spellcheck="false" placeholder="TPKEY1:… Einladungs-Code/Link oder 256-Bit Film-Schlüssel" aria-label="Einladungs-Code oder Film-Schlüssel" />' +
-                '<input id="tpOnboardManualKeyVerInp" class="tp-onboard-input" style="width:62px;flex-shrink:0;text-align:center" type="number" min="1" step="1" value="1" title="Schlüssel-Version (nur für rohen Film-Schlüssel)" aria-label="Schlüssel-Version" />' +
+        const stepLabel = (primaryMode === "waiting" || pairActive) ? "Schritt 2 von 2" : "Schritt 1 von 2";
+
+        const renderPairStatusPanelHtml = () => {
+          if (ob.pairingBusy) {
+            return '<div class="tp-onboard-panel"><div class="tp-onboard-status-note">Erzeuge sicheren Verbindungscode und QR-Code direkt in deinem Browser…</div></div>';
+          }
+          if (pairSt && pairActive) {
+            const leftSec = Math.max(0, Math.ceil((Number(pairSt.expires_at || 0) - Date.now()) / 1000));
+            const sasHtml = pairSt.status === "sas_ready" && pairSt.sas_code
+              ? ('<div class="tp-onboard-sas-box"><div>Prüfcode vergleichen und auf deinem Hauptgerät bestätigen:</div><div class="tp-onboard-sas-code">' + esc(pairSt.sas_code) + '</div></div>')
+              : '<div class="tp-onboard-status-note">Warte auf Bestätigung durch dein Hauptgerät… Sobald du dort bestätigst, erscheinen deine Filme automatisch.</div>';
+            return '<div class="tp-onboard-panel">' +
+              '<div class="tp-onboard-qr-wrap">' +
+                (qrSvg ? ('<div class="tp-onboard-qr-box">' + qrSvg + '</div>') : '') +
+                '<div class="tp-onboard-code-box">' +
+                  '<div class="tp-onboard-step-tag">8-stelliger Kopplungscode · <span id="tpOnboardPairCountdownSec">' + (leftSec > 0 ? ('noch ' + leftSec + ' s gültig') : 'abgelaufen') + '</span></div>' +
+                  '<div class="tp-onboard-pair-code" role="button" tabindex="0" style="cursor:pointer" title="Klicken zum Kopieren" onclick="copyDeviceOnboardingPairCodeClient()" onkeydown="if(event.key===\\'Enter\\'||event.key===\\' \\'){event.preventDefault();copyDeviceOnboardingPairCodeClient();}">' + esc(formatPairingCodeReadableClient(pairSt.pairing_code)) + '</div>' +
+                  '<div class="tp-onboard-actions">' +
+                    '<button type="button" class="btn ui-inline tp-onboard-touch-btn" onclick="copyDeviceOnboardingPairLinkClient()">Link kopieren</button>' +
+                    '<button type="button" class="btn ui-inline tp-onboard-touch-btn" onclick="stopDeviceOnboardingPairingClient()">Abbrechen</button>' +
+                  '</div>' +
+                '</div>' +
               '</div>' +
+              sasHtml +
+            '</div>';
+          }
+          if (pairSt && pairSt.status === "expired") {
+            return '<div class="tp-onboard-panel">' +
+              '<div class="tp-onboard-status-note is-err">Der Verbindungscode ist nach 2 Minuten abgelaufen. Erzeuge einfach einen neuen Code.</div>' +
+            '</div>';
+          }
+          if (ob.pairingError) {
+            return '<div class="tp-onboard-panel"><div class="tp-onboard-status-note is-err">' + esc(ob.pairingError) + '</div></div>';
+          }
+          return "";
+        };
+
+        const renderOption1CardHtml = (isPrimary) => {
+          const codeFormHtml = !pairActive
+            ? ('<form class="tp-onboard-panel" onsubmit="submitDeviceOnboardingPairCodeClient(event)">' +
+                '<div class="tp-onboard-input-row">' +
+                  '<input id="tpOnboardPairCodeInp" class="tp-onboard-input" style="min-height:44px" type="text" inputmode="text" autocomplete="off" spellcheck="false" placeholder="6-stelliger Code oder Kopplungs-Link…" aria-label="6-stelliger Kopplungscode" />' +
+                  '<button type="submit" class="btn blue ui-inline tp-onboard-touch-btn"' + (ob.pairCodeBusy ? ' disabled' : '') + '>' + (ob.pairCodeBusy ? 'Prüfe…' : 'Koppeln') + '</button>' +
+                '</div>' +
+                (ob.pairCodeFeedback ? ('<div class="tp-onboard-status-note ' + (ob.pairCodeFeedbackKind === 'ok' ? 'is-ok' : (ob.pairCodeFeedbackKind === 'err' ? 'is-err' : '')) + '">' + esc(ob.pairCodeFeedback) + '</div>') : '') +
+              '</form>')
+            : '';
+          return '<div class="' + (isPrimary ? 'tp-onboard-main-card' : 'tp-onboard-step') + (pairActive ? ' is-active' : '') + '">' +
+            '<div>' +
+              '<div class="tp-onboard-step-head">' +
+                '<span class="tp-onboard-step-num">1</span>' +
+                '<div>' +
+                  '<div class="tp-onboard-step-title">Mit deinem Hauptgerät verbinden</div>' +
+                  '<div class="tp-onboard-step-tag">' + (isPrimary ? 'Empfohlen · 6-stelliger Code / QR-Kopplung' : 'Option 1 · Bestehendes Gerät vorhanden') + '</div>' +
+                '</div>' +
+              '</div>' +
+              '<div class="tp-onboard-step-desc" style="margin-top:7px">Kopple dieses Gerät direkt per Code oder lokalem QR-Code über dein bereits eingerichtetes Hauptgerät – alle Filme laden danach automatisch.</div>' +
+              (isPrimary ? codeFormHtml : '') +
+              renderPairStatusPanelHtml() +
+            '</div>' +
+            (!pairActive ? (
               '<div class="tp-onboard-actions">' +
-                '<button type="submit" class="btn green ui-inline" style="padding:6px 11px;font-size:12px"' + (ob.importBusy ? ' disabled' : '') + '>' + (ob.importBusy ? 'Speichere…' : 'Code prüfen &amp; speichern') + '</button>' +
-                (hasTgQrScanner ? '<button type="button" class="btn blue ui-inline" style="padding:6px 10px;font-size:12px" onclick="scanDeviceOnboardingInviteQrClient()">QR scannen</button>' : '') +
-                '<button type="button" class="btn ui-inline" style="padding:6px 10px;font-size:12px" onclick="toggleDeviceOnboardingImportClient()">Schließen</button>' +
+                '<button type="button" class="btn ' + (isPrimary ? 'green' : 'blue') + ' ui-inline tp-onboard-touch-btn" onclick="startDeviceOnboardingPairingClient()"' + (ob.pairingBusy ? ' disabled' : '') + '>' + uiIcoClient("tv", "ui-ico-xs") + '<span>' + (pairSt && pairSt.status === 'expired' ? 'Neuen Code erzeugen' : 'QR-Code &amp; Code anzeigen') + '</span></button>' +
+                (!isPrimary ? '<button type="button" class="btn ui-inline tp-onboard-touch-btn" onclick="switchToOnboardingOption1CodeClient()"><span>Code eingeben</span></button>' : '') +
+              '</div>'
+            ) : '') +
+          '</div>';
+        };
+
+        const renderOption2CardHtml = (isPrimary) => {
+          const showForm = Boolean(isPrimary || ob.importOpen);
+          const canOneClickRetrySavedInvite = Boolean(
+            isPrimary &&
+            ctx.activeDeviceCount === 0 &&
+            ctx.deviceRegistered !== true &&
+            ctx.krState &&
+            ctx.krState.hasUserPsk
+          );
+          const savedInviteQuickBtnHtml = canOneClickRetrySavedInvite
+            ? ('<div class="tp-onboard-actions" style="margin-top:8px">' +
+                '<button type="button" class="btn green ui-inline tp-onboard-touch-btn" onclick="retryDeviceOnboardingBootstrapClient()"' + (ob.importBusy ? ' disabled' : '') + '>' + uiIcoClient("shield", "ui-ico-xs") + '<span>' + (ob.importBusy ? 'Registriere…' : 'Mit gespeichertem Einladungs-Schlüssel jetzt registrieren') + '</span></button>' +
+              '</div>')
+            : '';
+          const importPanelHtml = showForm
+            ? ('<form class="tp-onboard-panel" onsubmit="submitDeviceOnboardingManualKeyClient(event)">' +
+                '<div class="tp-onboard-input-row">' +
+                  '<input id="tpOnboardManualKeyInp" class="tp-onboard-input" style="min-height:44px" type="password" autocomplete="off" spellcheck="false" placeholder="TPKEY1:… Einladungs-Code/Link oder 256-Bit Film-Schlüssel" aria-label="Einladungs-Code oder Film-Schlüssel" />' +
+                  '<input id="tpOnboardManualKeyVerInp" class="tp-onboard-input" style="width:62px;min-height:44px;flex-shrink:0;text-align:center" type="number" min="1" step="1" value="1" title="Schlüssel-Version (nur für rohen Film-Schlüssel)" aria-label="Schlüssel-Version" />' +
+                '</div>' +
+                '<div class="tp-onboard-actions">' +
+                  '<button type="submit" class="btn green ui-inline tp-onboard-touch-btn"' + (ob.importBusy ? ' disabled' : '') + '>' + uiIcoClient("key", "ui-ico-xs") + '<span>' + (ob.importBusy ? 'Prüfe…' : 'Code prüfen &amp; speichern') + '</span></button>' +
+                  (hasTgQrScanner ? '<button type="button" class="btn blue ui-inline tp-onboard-touch-btn" onclick="scanDeviceOnboardingInviteQrClient()"><span>QR scannen</span></button>' : '') +
+                  (!isPrimary ? '<button type="button" class="btn ui-inline tp-onboard-touch-btn" onclick="toggleDeviceOnboardingImportClient()">Schließen</button>' : '') +
+                '</div>' +
+                (ob.importMsg ? ('<div class="tp-onboard-status-note ' + (ob.importKind === 'ok' ? 'is-ok' : (ob.importKind === 'err' ? 'is-err' : '')) + '">' + esc(ob.importMsg) + '</div>') : '') +
+              '</form>')
+            : (ob.importMsg ? ('<div class="tp-onboard-status-note ' + (ob.importKind === 'ok' ? 'is-ok' : (ob.importKind === 'err' ? 'is-err' : '')) + '">' + esc(ob.importMsg) + '</div>') : '');
+          return '<div class="' + (isPrimary ? 'tp-onboard-main-card' : 'tp-onboard-step') + (ob.importOpen ? ' is-active' : '') + '">' +
+            '<div>' +
+              '<div class="tp-onboard-step-head">' +
+                '<span class="tp-onboard-step-num">2</span>' +
+                '<div>' +
+                  '<div class="tp-onboard-step-title">Schlüssel direkt lokal importieren (TPKEY1 / QR aus Setup Studio)</div>' +
+                  '<div class="tp-onboard-step-tag">' + (isPrimary ? 'Ersteinrichtung · Empfohlen für dein 1. Gerät' : 'Option 2 · TPKEY1 / Film-Schlüssel') + '</div>' +
+                '</div>' +
               '</div>' +
-              (ob.importMsg ? ('<div class="tp-onboard-status-note ' + (ob.importKind === 'ok' ? 'is-ok' : (ob.importKind === 'err' ? 'is-err' : '')) + '">' + esc(ob.importMsg) + '</div>') : '') +
-            '</form>')
-          : (ob.importMsg ? ('<div class="tp-onboard-status-note ' + (ob.importKind === 'ok' ? 'is-ok' : (ob.importKind === 'err' ? 'is-err' : '')) + '">' + esc(ob.importMsg) + '</div>') : '');
+              '<div class="tp-onboard-step-desc" style="margin-top:7px">Füge deinen <b>TPKEY1-Code</b> (oder QR-Code) aus dem Setup Studio ein, um dieses Gerät kryptografisch zu verifizieren – oder importiere direkt einen 256-Bit Film-Schlüssel.</div>' +
+              savedInviteQuickBtnHtml +
+              importPanelHtml +
+            '</div>' +
+            (!showForm ? (
+              '<div class="tp-onboard-actions">' +
+                '<button type="button" class="btn amber ui-inline tp-onboard-touch-btn" onclick="toggleDeviceOnboardingImportClient()">' + uiIcoClient("key", "ui-ico-xs") + '<span>Code / Schlüssel eingeben</span></button>' +
+                (hasTgQrScanner ? '<button type="button" class="btn blue ui-inline tp-onboard-touch-btn" onclick="scanDeviceOnboardingInviteQrClient()"><span>QR scannen</span></button>' : '') +
+              '</div>'
+            ) : '') +
+          '</div>';
+        };
+
+        const renderOption3WaitingCardHtml = (isPrimary) => {
+          return '<div class="' + (isPrimary ? 'tp-onboard-main-card is-waiting' : 'tp-onboard-step') + '">' +
+            '<div>' +
+              '<div class="tp-onboard-step-head">' +
+                '<span class="tp-onboard-step-num">3</span>' +
+                '<div>' +
+                  '<div class="tp-onboard-step-title">' + (isPrimary ? 'Gerät angemeldet — warte auf Freigabe im Setup Studio' : 'Auf Admin-Freigabe warten') + '</div>' +
+                  '<div class="tp-onboard-step-tag">' + (ob.waitAutoEnabled ? 'Automatische Prüfung aktiv' : 'Automatische Prüfung pausiert') + '</div>' +
+                '</div>' +
+              '</div>' +
+              (isPrimary
+                ? ('<div class="tp-onboard-wait-progress" style="margin-top:10px" role="progressbar" aria-label="Warte auf Schlüssel-Freigabe im Setup Studio">' +
+                    '<div class="tp-onboard-wait-progress-bar' + (ob.waitAutoEnabled ? '' : ' is-paused') + '"></div>' +
+                  '</div>')
+                : '') +
+              '<div class="tp-onboard-step-desc" style="margin-top:7px">Auf Admin-Freigabe warten: Sobald im Setup Studio auf „Schlüssel verteilen“ geklickt wird, lädt dieses Gerät deine Mediathek automatisch.</div>' +
+              '<div class="tp-onboard-panel">' +
+                '<div class="tp-onboard-status-note">' + esc(ob.waitMsg || lastCheckLabel) + '</div>' +
+              '</div>' +
+            '</div>' +
+            '<div class="tp-onboard-actions" style="align-items:center">' +
+              '<button type="button" class="btn green ui-inline tp-onboard-touch-btn" onclick="checkDeviceOnboardingAdminGrantClient({silent:false})"' + (ob.waitChecking ? ' disabled' : '') + '>' + uiIcoClient("sync", "ui-ico-xs") + '<span>' + (ob.waitChecking ? 'Prüfe…' : 'Jetzt prüfen') + '</span></button>' +
+              (ctx.deviceRegistered === true ? renderDeviceOnboardingLiveChipHtmlClient() : '') +
+              '<button type="button" class="btn ui-inline tp-onboard-touch-btn" onclick="toggleDeviceOnboardingAutoWaitClient()">' + (ob.waitAutoEnabled ? 'Auto-Prüfung pausieren' : 'Auto-Prüfung starten') + '</button>' +
+            '</div>' +
+          '</div>';
+        };
+
+        let mainCardHtml = "";
+        let secondaryCardsHtml = "";
+        let moreSummaryLabel = "Weitere Optionen anzeigen";
+        let headerTitle = "Diesem Gerät fehlt noch dein Film-Schlüssel";
+        let headerSubtitle = "Aus Datenschutzgründen kennt der Server deinen Film-Schlüssel nicht. Folge einfach dem nächsten Schritt:";
+
+        if (primaryMode === "waiting") {
+          headerTitle = "Gerät angemeldet — warte auf Freigabe im Setup Studio";
+          headerSubtitle = "Dieses Gerät ist bereits kryptografisch registriert. Sobald dein Schlüssel verteilt wurde, startet die Mediathek automatisch.";
+          mainCardHtml = renderOption3WaitingCardHtml(true);
+          secondaryCardsHtml = renderOption1CardHtml(false) + renderOption2CardHtml(false);
+          moreSummaryLabel = "Andere Optionen (Hauptgerät koppeln / Schlüssel direkt importieren)";
+        } else if (primaryMode === "option2") {
+          headerTitle = "Erstes Gerät mit deinem Einladungs-Schlüssel einrichten";
+          headerSubtitle = "Auf deinem Konto ist noch kein Gerät registriert. Füge deinen TPKEY1-Code oder QR-Code aus dem Setup Studio ein:";
+          mainCardHtml = renderOption2CardHtml(true);
+          secondaryCardsHtml = renderOption1CardHtml(false) + renderOption3WaitingCardHtml(false);
+          moreSummaryLabel = "Weitere Optionen (Mit Hauptgerät koppeln / Auf Freigabe warten)";
+        } else {
+          headerTitle = "Dieses Gerät mit deinem Hauptgerät koppeln";
+          headerSubtitle = "Verbinde diesen Browser per Code oder QR-Code mit deinem bereits eingerichteten Gerät – dein Film-Schlüssel wird Ende-zu-Ende übertragen.";
+          mainCardHtml = renderOption1CardHtml(true);
+          secondaryCardsHtml = renderOption2CardHtml(false) + renderOption3WaitingCardHtml(false);
+          moreSummaryLabel = "Weitere Optionen (TPKEY1 direkt importieren / Auf Freigabe warten)";
+        }
+
+        const conflictCardHtml = ctx.conflict ? renderOnboardingBootstrapConflictCardHtmlClient(ctx.conflict) : "";
+        const shouldOpenMore = Boolean(ob.moreOptionsOpen || (primaryMode !== "option2" && ob.importOpen));
 
         return '<section class="tp-device-onboarding-card" id="tpDeviceKeyOnboardingCard" role="region" aria-label="Film-Schlüssel für dieses Gerät einrichten">' +
           '<div class="tp-onboard-head">' +
             '<div class="tp-onboard-head-copy">' +
-              '<div class="tp-onboard-kicker">' + uiIcoClient("shield", "ui-ico-xs") + '<span>Angemeldet als ' + esc(userLabel) + ' · Nur noch 1 Schritt</span></div>' +
-              '<h2 class="tp-onboard-title">Diesem Gerät fehlt noch dein Film-Schlüssel</h2>' +
-              '<p class="tp-onboard-subtitle">Dein Konto ist verbunden, aber aus Datenschutzgründen kennt der Server deinen Film-Schlüssel nicht. Wähle einen der drei Wege, damit deine Mediathek sofort erscheint:</p>' +
+              '<div class="tp-onboard-kicker">' +
+                '<span class="tp-onboard-step-badge">' + esc(stepLabel) + '</span>' +
+                uiIcoClient("shield", "ui-ico-xs") +
+                '<span>Angemeldet als ' + esc(userLabel) + '</span>' +
+              '</div>' +
+              '<h2 class="tp-onboard-title">' + esc(headerTitle) + '</h2>' +
+              '<p class="tp-onboard-subtitle">' + esc(headerSubtitle) + '</p>' +
             '</div>' +
             '<div class="tp-onboard-meta">' +
               '<span class="tp-onboard-device-tag" title="Lokale Geräte-Kennung">' + esc(devLabel) + '</span>' +
-              '<button type="button" class="btn ui-inline" style="padding:5px 9px;font-size:11.5px" onclick="loadSettingsView()">' + uiIcoClient("settings", "ui-ico-xs") + '<span>Status</span></button>' +
-              '<button type="button" class="btn close-slate tp-close-btn is-compact" onclick="dismissTeleportStatusBannerClient()" title="Startkarte vorübergehend ausblenden" aria-label="Startkarte ausblenden"><svg class="tp-close-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6L6 18M6 6l12 12"/></svg></button>' +
+              '<button type="button" class="btn ui-inline" style="min-height:44px;padding:6px 11px;font-size:12px" onclick="openOnboardingMyDevicesClient()">' + uiIcoClient("shield", "ui-ico-xs") + '<span>Meine Geräte</span></button>' +
+              '<button type="button" class="btn ui-inline" style="min-height:44px;padding:6px 11px;font-size:12px" onclick="loadSettingsView()">' + uiIcoClient("settings", "ui-ico-xs") + '<span>Status</span></button>' +
+              '<button type="button" class="btn close-slate tp-close-btn is-compact" style="min-height:44px;min-width:44px" onclick="dismissTeleportStatusBannerClient()" title="Startkarte vorübergehend ausblenden" aria-label="Startkarte ausblenden"><svg class="tp-close-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6L6 18M6 6l12 12"/></svg></button>' +
             '</div>' +
           '</div>' +
-          '<div class="tp-onboard-steps">' +
-            '<div class="tp-onboard-step is-primary' + (pairActive ? ' is-active' : '') + '">' +
-              '<div>' +
-                '<div class="tp-onboard-step-head">' +
-                  '<span class="tp-onboard-step-num">1</span>' +
-                  '<div>' +
-                    '<div class="tp-onboard-step-title">Mit deinem Hauptgerät verbinden</div>' +
-                    '<div class="tp-onboard-step-tag">Normaler Weg · Empfohlen</div>' +
-                  '</div>' +
-                '</div>' +
-                '<div class="tp-onboard-step-desc" style="margin-top:7px">Zeigt einen lokal erzeugten QR-Code und einen 8-stelligen Code. Bestätige ihn auf deinem bereits eingerichteten Handy – danach laden alle Filme automatisch.</div>' +
-                pairPanelHtml +
-              '</div>' +
-              (!pairActive ? (
-                '<div class="tp-onboard-actions">' +
-                  '<button type="button" class="btn blue ui-inline" style="padding:7px 12px;font-size:12px" onclick="startDeviceOnboardingPairingClient()"' + (ob.pairingBusy ? ' disabled' : '') + '>' + uiIcoClient("tv", "ui-ico-xs") + '<span>' + (pairSt && pairSt.status === 'expired' ? 'Neuen Code erzeugen' : 'QR-Code &amp; Code anzeigen') + '</span></button>' +
-                '</div>'
-              ) : '') +
+          conflictCardHtml +
+          mainCardHtml +
+          '<details class="tp-onboard-more-details"' + (shouldOpenMore ? ' open' : '') + ' ontoggle="_tpDeviceOnboardingState.moreOptionsOpen=this.open">' +
+            '<summary class="tp-onboard-more-summary">' +
+              '<span>' + esc(moreSummaryLabel) + '</span>' +
+              '<span style="font-size:11px;opacity:0.8">▾</span>' +
+            '</summary>' +
+            '<div class="tp-onboard-more-grid">' +
+              secondaryCardsHtml +
             '</div>' +
-            '<div class="tp-onboard-step' + (ob.importOpen ? ' is-active' : '') + '">' +
-              '<div>' +
-                '<div class="tp-onboard-step-head">' +
-                  '<span class="tp-onboard-step-num">2</span>' +
-                  '<div>' +
-                    '<div class="tp-onboard-step-title">Schlüssel direkt lokal importieren (TPKEY1 / Film-Schlüssel)</div>' +
-                    '<div class="tp-onboard-step-tag">Ersteinrichtung · QR / Code</div>' +
-                  '</div>' +
-                '</div>' +
-                '<div class="tp-onboard-step-desc" style="margin-top:7px">Füge den vom Admin erhaltenen <b>TPKEY1-Code</b> (oder QR-Code) ein, um dieses Gerät quantensicher zu verifizieren – oder importiere direkt einen 256-Bit Film-Schlüssel.</div>' +
-                importPanelHtml +
-              '</div>' +
-              (!ob.importOpen ? (
-                '<div class="tp-onboard-actions">' +
-                  '<button type="button" class="btn amber ui-inline" style="padding:7px 12px;font-size:12px" onclick="toggleDeviceOnboardingImportClient()">' + uiIcoClient("key", "ui-ico-xs") + '<span>Code / Schlüssel eingeben</span></button>' +
-                  (hasTgQrScanner ? '<button type="button" class="btn blue ui-inline" style="padding:7px 11px;font-size:12px" onclick="scanDeviceOnboardingInviteQrClient()"><span>QR scannen</span></button>' : '') +
-                '</div>'
-              ) : '') +
-            '</div>' +
-            '<div class="tp-onboard-step">' +
-              '<div>' +
-                '<div class="tp-onboard-step-head">' +
-                  '<span class="tp-onboard-step-num">3</span>' +
-                  '<div>' +
-                    '<div class="tp-onboard-step-title">Auf Admin-Freigabe warten</div>' +
-                    '<div class="tp-onboard-step-tag">' + (ob.waitAutoEnabled ? 'Automatische Prüfung aktiv' : 'Automatische Prüfung pausiert') + '</div>' +
-                  '</div>' +
-                '</div>' +
-                '<div class="tp-onboard-step-desc" style="margin-top:7px">Sobald der Administrator im Setup Studio auf „Schlüssel verteilen“ geklickt hat, lädt dieses Gerät den Katalog automatisch ohne manuelles Neuladen.</div>' +
-                '<div class="tp-onboard-panel">' +
-                  '<div class="tp-onboard-status-note">' + esc(ob.waitMsg || lastCheckLabel) + '</div>' +
-                '</div>' +
-              '</div>' +
-              '<div class="tp-onboard-actions">' +
-                '<button type="button" class="btn green ui-inline" style="padding:7px 12px;font-size:12px" onclick="checkDeviceOnboardingAdminGrantClient({silent:false})"' + (ob.waitChecking ? ' disabled' : '') + '>' + uiIcoClient("sync", "ui-ico-xs") + '<span>' + (ob.waitChecking ? 'Prüfe…' : 'Jetzt prüfen') + '</span></button>' +
-                '<button type="button" class="btn ui-inline" style="padding:7px 10px;font-size:11.5px" onclick="toggleDeviceOnboardingAutoWaitClient()">' + (ob.waitAutoEnabled ? 'Auto-Prüfung pausieren' : 'Auto-Prüfung starten') + '</button>' +
-              '</div>' +
-            '</div>' +
-          '</div>' +
+          '</details>' +
         '</section>';
       }
 
@@ -2780,22 +4119,142 @@
         };
       }
 
-      function renderTeleportCatalogSyncProgressHtmlClient(progress) {
-        if (!progress || !progress.active) return "";
-        const loadedCount = Math.max(0, Number(progress.loadedCount || 0));
-        const headRev = Math.max(0, Number(progress.headRev || 0));
-        const pct = Math.max(2, Math.min(99, Math.round(Number(progress.percent || 0))));
-        const hasDeterminatePct = headRev > 0 && pct >= 3;
-        const labelText = "Katalog wird lokal entschlüsselt: " + loadedCount + " Titel geladen…";
-        return '<div class="tp-catalog-sync-progress" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="' + (hasDeterminatePct ? pct : 0) + '" aria-label="Katalog-Synchronisierung">' +
-          '<div class="tp-catalog-sync-progress-head">' +
-            '<span class="tp-catalog-sync-progress-label">' + esc(labelText) + '</span>' +
-            '<span class="tp-catalog-sync-progress-pct">' + (hasDeterminatePct ? (pct + " %") : "Synchronisiere…") + '</span>' +
+      const TP_SYNC_PROGRESS_MIN_PAINT_INTERVAL_MS = 250;
+      let _tpSyncProgressRafId = 0;
+      let _tpSyncProgressThrottleTimer = null;
+      let _tpSyncProgressLastPaintAt = 0;
+      let _tpSyncProgressPendingState = null;
+
+      function formatTeleportCatalogSyncProgressDisplayClient(progress) {
+        const loadedCount = Math.max(0, Number((progress && progress.loadedCount) || 0));
+        const headRev = Math.max(0, Number((progress && progress.headRev) || 0));
+        const totalEstimate = Math.max(loadedCount, Number((progress && progress.totalEstimate) || 0), headRev);
+        const rawPct = Number((progress && progress.percent) || 0);
+        const computedPct = totalEstimate > 0 && rawPct <= 0
+          ? Math.round((loadedCount / totalEstimate) * 100)
+          : Math.round(rawPct);
+        const pct = Math.max(1, Math.min(99, computedPct));
+        const hasDeterminatePct = totalEstimate > 0 && pct >= 1;
+        const loadedStr = loadedCount.toLocaleString("de-DE");
+        const labelText = totalEstimate > 0
+          ? ("Entschlüssele Bibliothek: " + loadedStr + " / " + totalEstimate.toLocaleString("de-DE") + " Titel (" + pct + " %)")
+          : ("Katalog wird lokal entschlüsselt: " + loadedStr + " Titel geladen…");
+        return {
+          loadedCount,
+          totalEstimate,
+          pct,
+          hasDeterminatePct,
+          labelText,
+          pctText: hasDeterminatePct ? (pct + " %") : "Synchronisiere…"
+        };
+      }
+
+      function renderTeleportKeyReceivedBannerHtmlClient() {
+        if (!isKeyReceivedBannerActiveClient()) return "";
+        return '<div class="tp-key-received-banner" id="tpKeyReceivedBanner" role="status" aria-live="polite">' +
+          '<span class="ui-inline">' + uiIcoClient("check", "ui-ico-sm") + '<span>Schlüssel empfangen — Bibliothek wird entschlüsselt…</span></span>' +
+        '</div>';
+      }
+
+      function dismissTeleportKcommitDiagClient() {
+        _tpDeviceOnboardingState.kcommitMismatchDiag = null;
+        if (typeof refreshTeleportStatusAmpelBannerClient === "function") {
+          refreshTeleportStatusAmpelBannerClient();
+        }
+      }
+      window.dismissTeleportKcommitDiagClient = dismissTeleportKcommitDiagClient;
+
+      function renderTeleportKcommitMismatchCardHtmlClient(opts) {
+        const diag = _tpDeviceOnboardingState.kcommitMismatchDiag;
+        if (!diag) return "";
+        const compact = Boolean(opts && opts.compact);
+        const msg = String(diag.message || "Der gelieferte Schlüssel passt nicht zur verschlüsselten Datenbank — bitte im Setup Studio das passende Key-Backup prüfen");
+        return '<div class="tp-kcommit-diag-card" id="tpKcommitMismatchDiagCard" role="alert">' +
+          '<div class="tp-kcommit-diag-title">' +
+            uiIcoClient("alert", "ui-ico-sm") +
+            '<span>Schlüssel passt nicht zur Datenbank (GCM_V2_KCOMMIT_MISMATCH)</span>' +
           '</div>' +
-          '<div class="tp-catalog-sync-progress-track">' +
-            '<div class="tp-catalog-sync-progress-fill' + (hasDeterminatePct ? '' : ' is-indeterminate') + '" style="width:' + (hasDeterminatePct ? pct : 38) + '%"></div>' +
+          '<p class="tp-kcommit-diag-desc">' + esc(msg) + '</p>' +
+          '<div class="tp-kcommit-diag-actions">' +
+            '<button type="button" class="btn amber ui-inline tp-onboard-touch-btn" onclick="openTeleportKeySetupDirectClient()">' + uiIcoClient("key", "ui-ico-xs") + '<span>Schlüssel / Backup prüfen</span></button>' +
+            (!compact ? '<button type="button" class="btn ui-inline tp-onboard-touch-btn" onclick="dismissTeleportKcommitDiagClient()"><span>Hinweis schließen</span></button>' : '') +
           '</div>' +
         '</div>';
+      }
+
+      function renderTeleportCatalogSyncProgressHtmlClient(progress) {
+        if (!progress || !progress.active) return "";
+        const display = formatTeleportCatalogSyncProgressDisplayClient(progress);
+        return '<div class="tp-catalog-sync-progress" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="' + (display.hasDeterminatePct ? display.pct : 0) + '" aria-label="Katalog-Synchronisierung">' +
+          '<div class="tp-catalog-sync-progress-head">' +
+            '<span class="tp-catalog-sync-progress-label">' + esc(display.labelText) + '</span>' +
+            '<span class="tp-catalog-sync-progress-pct">' + esc(display.pctText) + '</span>' +
+          '</div>' +
+          '<div class="tp-catalog-sync-progress-track">' +
+            '<div class="tp-catalog-sync-progress-fill' + (display.hasDeterminatePct ? '' : ' is-indeterminate') + '" style="width:' + (display.hasDeterminatePct ? display.pct : 38) + '%"></div>' +
+          '</div>' +
+        '</div>';
+      }
+
+      function paintTeleportCatalogSyncProgressNodesClient(nextState) {
+        if (!nextState || !nextState.active) return;
+        const nodes = document.querySelectorAll(".tp-catalog-sync-progress");
+        if (!nodes || nodes.length === 0) return;
+        const display = formatTeleportCatalogSyncProgressDisplayClient(nextState);
+        nodes.forEach((box) => {
+          box.setAttribute("aria-valuenow", String(display.hasDeterminatePct ? display.pct : 0));
+          const lbl = box.querySelector(".tp-catalog-sync-progress-label");
+          if (lbl && lbl.textContent !== display.labelText) lbl.textContent = display.labelText;
+          const pctEl = box.querySelector(".tp-catalog-sync-progress-pct");
+          if (pctEl && pctEl.textContent !== display.pctText) pctEl.textContent = display.pctText;
+          const fillEl = box.querySelector(".tp-catalog-sync-progress-fill");
+          if (fillEl) {
+            fillEl.classList.toggle("is-indeterminate", !display.hasDeterminatePct);
+            const targetWidth = (display.hasDeterminatePct ? display.pct : 38) + "%";
+            if (fillEl.style.width !== targetWidth) fillEl.style.width = targetWidth;
+          }
+        });
+      }
+
+      function scheduleThrottledSyncProgressPaintClient(nextState) {
+        _tpSyncProgressPendingState = nextState;
+        const runRafPaint = () => {
+          _tpSyncProgressRafId = 0;
+          const latest = _tpSyncProgressPendingState;
+          _tpSyncProgressPendingState = null;
+          if (!latest || !latest.active) return;
+          _tpSyncProgressLastPaintAt = Date.now();
+          paintTeleportCatalogSyncProgressNodesClient(latest);
+        };
+        const now = Date.now();
+        const elapsed = now - _tpSyncProgressLastPaintAt;
+        if (elapsed >= TP_SYNC_PROGRESS_MIN_PAINT_INTERVAL_MS) {
+          if (_tpSyncProgressThrottleTimer) {
+            clearTimeout(_tpSyncProgressThrottleTimer);
+            _tpSyncProgressThrottleTimer = null;
+          }
+          if (!_tpSyncProgressRafId) {
+            if (typeof requestAnimationFrame === "function") {
+              _tpSyncProgressRafId = requestAnimationFrame(runRafPaint);
+            } else {
+              runRafPaint();
+            }
+          }
+          return;
+        }
+        if (!_tpSyncProgressThrottleTimer) {
+          const waitMs = Math.max(16, TP_SYNC_PROGRESS_MIN_PAINT_INTERVAL_MS - elapsed);
+          _tpSyncProgressThrottleTimer = setTimeout(() => {
+            _tpSyncProgressThrottleTimer = null;
+            if (!_tpSyncProgressRafId) {
+              if (typeof requestAnimationFrame === "function") {
+                _tpSyncProgressRafId = requestAnimationFrame(runRafPaint);
+              } else {
+                runRafPaint();
+              }
+            }
+          }, waitMs);
+        }
       }
 
       function updateTeleportCatalogSyncProgressDomClient(progress) {
@@ -2808,32 +4267,42 @@
               upsertedInRun: Math.max(0, Number(progress.upsertedInRun || 0)),
               currentRev: Math.max(0, Number(progress.currentRev || 0)),
               headRev: Math.max(0, Number(progress.headRev || 0)),
+              totalEstimate: Math.max(0, Number(progress.totalEstimate || progress.headRev || 0)),
               percent: Math.max(0, Math.min(100, Number(progress.percent || 0))),
-              isInitialSync: Boolean(progress.isInitialSync)
+              isInitialSync: Boolean(progress.isInitialSync),
+              errorCode: progress.errorCode ? String(progress.errorCode) : null,
+              kcommitMismatchCount: Math.max(0, Number(progress.kcommitMismatchCount || 0)),
+              errorMessage: progress.errorMessage ? String(progress.errorMessage) : ""
             }
           : null;
         window._tpCatalogSyncProgressState = nextState;
 
         if (!nextState) return;
+        if (nextState.errorCode === "GCM_V2_KCOMMIT_MISMATCH") {
+          _tpDeviceOnboardingState.kcommitMismatchDiag = {
+            message: nextState.errorMessage || "Der gelieferte Schlüssel passt nicht zur verschlüsselten Datenbank — bitte im Setup Studio das passende Key-Backup prüfen",
+            mismatchCount: nextState.kcommitMismatchCount || 5,
+            at: Date.now()
+          };
+          window._tpStatusBannerDismissed = false;
+        } else if (nextState.active || (nextState.phase === "done" && nextState.loadedCount > 0)) {
+          _tpDeviceOnboardingState.kcommitMismatchDiag = null;
+        }
         const nodes = document.querySelectorAll(".tp-catalog-sync-progress");
         if (nextState.active && nodes.length > 0 && prevActive) {
-          const loadedCount = nextState.loadedCount;
-          const hasDeterminatePct = nextState.headRev > 0 && nextState.percent >= 3;
-          const pct = Math.max(2, Math.min(99, Math.round(nextState.percent)));
-          const labelText = "Katalog wird lokal entschlüsselt: " + loadedCount + " Titel geladen…";
-          nodes.forEach((box) => {
-            box.setAttribute("aria-valuenow", String(hasDeterminatePct ? pct : 0));
-            const lbl = box.querySelector(".tp-catalog-sync-progress-label");
-            if (lbl) lbl.textContent = labelText;
-            const pctEl = box.querySelector(".tp-catalog-sync-progress-pct");
-            if (pctEl) pctEl.textContent = hasDeterminatePct ? (pct + " %") : "Synchronisiere…";
-            const fillEl = box.querySelector(".tp-catalog-sync-progress-fill");
-            if (fillEl) {
-              fillEl.classList.toggle("is-indeterminate", !hasDeterminatePct);
-              fillEl.style.width = (hasDeterminatePct ? pct : 38) + "%";
-            }
-          });
+          scheduleThrottledSyncProgressPaintClient(nextState);
           return;
+        }
+        if (!nextState.active) {
+          if (_tpSyncProgressThrottleTimer) {
+            clearTimeout(_tpSyncProgressThrottleTimer);
+            _tpSyncProgressThrottleTimer = null;
+          }
+          if (_tpSyncProgressRafId && typeof cancelAnimationFrame === "function") {
+            cancelAnimationFrame(_tpSyncProgressRafId);
+            _tpSyncProgressRafId = 0;
+          }
+          _tpSyncProgressPendingState = null;
         }
         if (nextState.active) {
           window._tpStatusBannerDismissed = false;
@@ -2849,6 +4318,8 @@
         const syncProg = getTeleportCatalogSyncProgressClient();
         const syncActive = Boolean(syncProg && syncProg.active);
         const syncBarHtml = renderTeleportCatalogSyncProgressHtmlClient(syncProg);
+        const keyReceivedBannerHtml = renderTeleportKeyReceivedBannerHtmlClient();
+        const kcommitDiagHtml = renderTeleportKcommitMismatchCardHtmlClient({ compact: false });
 
         // 1. Server
         const serverLabel = st.serverOnline ? "Verbunden" : "Offline-Modus";
@@ -2941,9 +4412,18 @@
         const bannerSeverityClass = hasAnyError ? "is-err" : "is-warn";
 
         if (bannerMode) {
+          if (kcommitDiagHtml) {
+            return kcommitDiagHtml;
+          }
           if (st.loggedInAwaitingKey && !syncActive) {
             if (window._tpStatusBannerDismissed) return "";
             return renderDeviceKeyOnboardingCardHtmlClient(st);
+          }
+          if (keyReceivedBannerHtml && !hasAnyError) {
+            return keyReceivedBannerHtml + syncBarHtml;
+          }
+          if (syncActive && !hasAnyError) {
+            return syncBarHtml;
           }
           const showEmptyKeyResyncHint = Boolean(st.keyReady && effectiveCatalogCount === 0 && st.serverOnline);
           if ((!st.hasAnyMissing && !syncActive && !showEmptyKeyResyncHint) || (window._tpStatusBannerDismissed && !syncActive)) return "";
@@ -3000,6 +4480,8 @@
               '<button type="button" class="btn blue ui-inline" onclick="reloadTeleportUiCacheAndCatalogClient(this)">' + uiIcoClient("sync", "ui-ico-xs") + '<span>Cache &amp; Katalog neu laden</span></button>' +
             '</div>' +
           '</div>' +
+          keyReceivedBannerHtml +
+          kcommitDiagHtml +
           syncBarHtml +
           '<div class="tp-status-ampel-grid">' +
             '<div class="tp-status-ampel-item ' + serverClass + '">' +
@@ -3045,4 +4527,876 @@
           '</div>' +
           '<div style="font-size:11px;color:var(--muted);margin-top:8px">Alle Ampel-Punkte lassen sich mit einem Klick beheben. Anmeldung, Schlüssel, Merkliste &amp; Fortschritt bleiben beim Neu-Synchronisieren vollständig erhalten.</div>' +
         '</div>';
+      }
+
+      function focusOrOpenOnboardingFromVipEmptyClient() {
+        const st = getTeleportSystemStatusClient();
+        if (!st || !st.telegramConnected) {
+          openTeleportTelegramLoginDirectClient();
+          return;
+        }
+        window._tpStatusBannerDismissed = false;
+        if (typeof refreshTeleportStatusAmpelBannerClient === "function") {
+          refreshTeleportStatusAmpelBannerClient();
+        }
+        const onboardCard = document.getElementById("tpDeviceKeyOnboardingCard");
+        if (onboardCard && typeof onboardCard.scrollIntoView === "function") {
+          try { onboardCard.scrollIntoView({ behavior: "smooth", block: "start" }); } catch (_e) {}
+          const focusBtn = onboardCard.querySelector("button:not(:disabled), input:not(:disabled)");
+          if (focusBtn && typeof focusBtn.focus === "function") {
+            try { focusBtn.focus({ preventScroll: true }); } catch (_fe) {}
+          }
+          return;
+        }
+        openTeleportKeySetupDirectClient();
+      }
+      window.focusOrOpenOnboardingFromVipEmptyClient = focusOrOpenOnboardingFromVipEmptyClient;
+
+      function disableVipFilterToBrowseAllClient() {
+        if (typeof setDirectFilter === "function") {
+          setDirectFilter("vip_streams", "", "exclude");
+          return;
+        }
+        if (state && state.settings) {
+          state.settings.onlyVipStreams = false;
+          if (typeof loadDiscover === "function") {
+            loadDiscover(state.type, state.genreId, state.mode, state.sort);
+          }
+        }
+      }
+      window.disableVipFilterToBrowseAllClient = disableVipFilterToBrowseAllClient;
+
+      function getVipStreamsEmptyStateModeClient() {
+        if (_tpDeviceOnboardingState.kcommitMismatchDiag) return "kcommit_mismatch";
+        const syncProg = getTeleportCatalogSyncProgressClient();
+        if ((syncProg && syncProg.active) || isKeyReceivedBannerActiveClient()) return "syncing";
+        const st = getTeleportSystemStatusClient();
+        const ctx = getDeviceOnboardingContextClient();
+        if (!st.keyReady) {
+          if (st.telegramConnected && ctx && ctx.deviceRegistered === true) {
+            return "waiting_admin";
+          }
+          return "unpaired";
+        }
+        return "empty_catalog";
+      }
+
+      function getVipStreamsEmptyStateHitsLabelClient() {
+        const mode = getVipStreamsEmptyStateModeClient();
+        if (mode === "kcommit_mismatch") return "Schlüssel-Fehler";
+        if (mode === "syncing") return "Synchronisiere…";
+        if (mode === "waiting_admin") return "Warte auf Freigabe";
+        if (mode === "unpaired") return "Gerät nicht gekoppelt";
+        return "Bibliothek leer";
+      }
+      window.getVipStreamsEmptyStateHitsLabelClient = getVipStreamsEmptyStateHitsLabelClient;
+
+      function renderVipStreamsEmptyStateCardHtmlClient(opts) {
+        const mode = getVipStreamsEmptyStateModeClient();
+        const ob = _tpDeviceOnboardingState;
+        const syncProg = getTeleportCatalogSyncProgressClient();
+        const extraActionHtml = (opts && opts.wishBoardBtnHtml) ? String(opts.wishBoardBtnHtml) : "";
+
+        if (mode === "kcommit_mismatch") {
+          const diag = ob.kcommitMismatchDiag || {};
+          const msg = String(diag.message || "Der gelieferte Schlüssel passt nicht zur verschlüsselten Datenbank — bitte im Setup Studio das passende Key-Backup prüfen");
+          return '<div class="tp-vip-empty-state-card is-err" id="tpVipEmptyLibraryCard" role="alert">' +
+            '<div class="section-title"><span class="ui-inline">' + uiIcoClient("alert", "ui-ico") + 'Schlüssel passt nicht zur verschlüsselten Datenbank</span></div>' +
+            '<p class="tp-vip-empty-state-desc">' + esc(msg) + '</p>' +
+            '<div class="tp-vip-empty-state-actions">' +
+              '<button type="button" class="btn amber ui-inline tp-onboard-touch-btn" onclick="openTeleportKeySetupDirectClient()">' + uiIcoClient("key", "ui-ico-sm") + '<span>Schlüssel / Backup prüfen</span></button>' +
+              '<button type="button" class="btn ui-inline tp-onboard-touch-btn" onclick="disableVipFilterToBrowseAllClient()">' + uiIcoClient("film", "ui-ico-sm") + '<span>Alle Filme &amp; Trailer ansehen</span></button>' +
+            '</div>' +
+          '</div>';
+        }
+
+        if (mode === "syncing") {
+          const activeProg = (syncProg && syncProg.active)
+            ? syncProg
+            : { active: true, phase: "starting", loadedCount: 0, totalEstimate: 0, headRev: 0, percent: 2 };
+          return '<div class="tp-vip-empty-state-card" id="tpVipEmptyLibraryCard" role="status" aria-live="polite">' +
+            '<div class="section-title"><span class="ui-inline">' + uiIcoClient("sync", "ui-ico") + (isKeyReceivedBannerActiveClient() ? 'Schlüssel empfangen — Bibliothek wird entschlüsselt…' : 'Deine VIP-Bibliothek wird lokal entschlüsselt') + '</span></div>' +
+            '<p class="tp-vip-empty-state-desc">Deine Titel werden lokal im Browser entschlüsselt (Zero-Knowledge) und erscheinen hier automatisch, sobald der Vorgang abgeschlossen ist.</p>' +
+            renderTeleportCatalogSyncProgressHtmlClient(activeProg) +
+          '</div>';
+        }
+
+        if (mode === "waiting_admin") {
+          return '<div class="tp-vip-empty-state-card is-waiting" id="tpVipEmptyLibraryCard" role="status">' +
+            '<div class="section-title"><span class="ui-inline">' + uiIcoClient("shield", "ui-ico") + 'Gerät angemeldet — warte auf Admin-Freigabe</span></div>' +
+            '<p class="tp-vip-empty-state-desc">Sobald dein Gerät im Setup Studio freigegeben wird, startet die Entschlüsselung deiner VIP-Bibliothek automatisch ohne Seiten-Reload.</p>' +
+            '<div class="tp-vip-empty-state-actions">' +
+              '<button type="button" class="btn green ui-inline tp-onboard-touch-btn" onclick="checkDeviceOnboardingAdminGrantClient({silent:false})"' + (ob.waitChecking ? ' disabled' : '') + '>' + uiIcoClient("sync", "ui-ico-sm") + '<span>' + (ob.waitChecking ? 'Prüfe…' : 'Jetzt prüfen') + '</span></button>' +
+              renderDeviceOnboardingLiveChipHtmlClient() +
+            '</div>' +
+          '</div>';
+        }
+
+        if (mode === "unpaired") {
+          const st = getTeleportSystemStatusClient();
+          const btnLabel = st.telegramConnected ? "Gerät jetzt koppeln &amp; einrichten" : "Anmelden &amp; Gerät koppeln";
+          return '<div class="tp-vip-empty-state-card is-warn" id="tpVipEmptyLibraryCard" role="region" aria-label="VIP-Bibliothek einrichten">' +
+            '<div class="section-title"><span class="ui-inline">' + uiIcoClient("lock", "ui-ico") + 'Dieses Gerät ist noch nicht gekoppelt</span></div>' +
+            '<p class="tp-vip-empty-state-desc">Für abspielbare VIP-Streams benötigt dieses Gerät deinen lokalen Film-Schlüssel (Zero-Knowledge). Starte das Onboarding, um dein Gerät zu koppeln.</p>' +
+            '<div class="tp-vip-empty-state-actions">' +
+              '<button type="button" class="btn green ui-inline tp-onboard-touch-btn" onclick="focusOrOpenOnboardingFromVipEmptyClient()">' + uiIcoClient("key", "ui-ico-sm") + '<span>' + btnLabel + '</span></button>' +
+            '</div>' +
+          '</div>';
+        }
+
+        return '<div class="tp-vip-empty-state-card" id="tpVipEmptyLibraryCard" role="region" aria-label="VIP-Bibliothek leer">' +
+          '<div class="section-title"><span class="ui-inline">' + uiIcoClient("film", "ui-ico") + 'Aktuell noch keine VIP-Titel in deiner Bibliothek</span></div>' +
+          '<p class="tp-vip-empty-state-desc">Dein Schlüssel ist aktiv, es wurden aber noch keine abspielbaren Titel synchronisiert. Du kannst jederzeit alle Filme &amp; Trailer entdecken.</p>' +
+          '<div class="tp-vip-empty-state-actions">' +
+            extraActionHtml +
+            '<button type="button" class="btn blue ui-inline tp-onboard-touch-btn" onclick="disableVipFilterToBrowseAllClient()">' + uiIcoClient("film", "ui-ico-sm") + '<span>Alle Filme &amp; Trailer ansehen</span></button>' +
+          '</div>' +
+        '</div>';
+      }
+      window.renderVipStreamsEmptyStateCardHtmlClient = renderVipStreamsEmptyStateCardHtmlClient;
+
+      // =========================================================================
+      // 0g. SPRECHENDE GERÄTENAMEN, GERÄTE-KARTEN & 4-PUNKTE-VERBINDUNGS-CHECK
+      //     (Zero-Knowledge: Niemals Keys, Tokens, user_psk oder api_hash ausgeben!)
+      // =========================================================================
+      function detectReadableClientDeviceLabelClient() {
+        try {
+          if (window.TelePortKeyring && typeof window.TelePortKeyring.getSafeDiagnosticsSnapshot === "function") {
+            const snap = window.TelePortKeyring.getSafeDiagnosticsSnapshot();
+            if (snap && snap.deviceName) return String(snap.deviceName);
+          }
+        } catch (_e) {}
+        if (typeof navigator === "undefined") return "Browser";
+        const ua = String(navigator.userAgent || "");
+        if (/AFT|FireTV/i.test(ua)) return "Fire TV";
+        if (/Android TV|BRAVIA|MIBOX|SHIELD/i.test(ua)) return "Android TV";
+        if (/Tizen/i.test(ua)) return "Samsung Smart TV";
+        if (/Web0S|WebOS/i.test(ua)) return "LG Smart TV";
+        if (/SmartTV/i.test(ua)) return "Smart TV";
+        if (window.TelePortNative) return "TelePort App (Android)";
+
+        const tgWebApp = (typeof tg !== "undefined" && tg) ? tg : (window.Telegram && window.Telegram.WebApp ? window.Telegram.WebApp : null);
+        const tgPlat = String(tgWebApp && tgWebApp.platform ? tgWebApp.platform : "").trim().toLowerCase();
+        const detectOs = (platHint) => {
+          if (platHint === "android") return "Android";
+          if (platHint === "ios") return "iOS";
+          if (platHint === "macos") return "macOS";
+          if (platHint === "linux") return "Linux";
+          if (platHint === "windows" || platHint === "win") return "Windows";
+          const navPlat = String((navigator.userAgentData && navigator.userAgentData.platform) || navigator.platform || "");
+          const touchPts = Number(navigator.maxTouchPoints || 0);
+          if (/iPad|iPhone|iPod/i.test(ua) || (/Macintosh|MacIntel/i.test(ua + " " + navPlat) && touchPts > 1)) return "iOS";
+          if (/Android/i.test(ua) || /^Android$/i.test(navPlat)) return "Android";
+          if (/CrOS/i.test(ua) || /Chrome OS/i.test(navPlat)) return "ChromeOS";
+          if (/Windows|Win32|Win64/i.test(ua + " " + navPlat)) return "Windows";
+          if (/Macintosh|Mac OS X|macOS|MacIntel/i.test(ua + " " + navPlat)) return "macOS";
+          if (/Linux|X11/i.test(ua + " " + navPlat)) return "Linux";
+          if (platHint === "tdesktop") return "Desktop";
+          if (platHint === "weba" || platHint === "webk" || platHint === "web") return "Web";
+          return "";
+        };
+
+        if (Boolean(tgWebApp && tgWebApp.initData) || (tgPlat && tgPlat !== "unknown")) {
+          const os = detectOs(tgPlat);
+          return os ? ("Telegram Mini-App (" + os + ")") : "Telegram Mini-App";
+        }
+        if (/Android/i.test(ua) && /;\\s*wv\\)/i.test(ua)) return "Android App";
+
+        let browser = "Browser";
+        if (/EdgA?\\/|EdgiOS\\//i.test(ua)) browser = "Edge";
+        else if (/OPR\\/|Opera/i.test(ua)) browser = "Opera";
+        else if (/SamsungBrowser\\//i.test(ua)) browser = "Samsung Internet";
+        else if (/Vivaldi\\//i.test(ua)) browser = "Vivaldi";
+        else if (/Firefox\\/|FxiOS\\//i.test(ua)) browser = "Firefox";
+        else if (/Brave/i.test(ua) || Boolean(navigator.brave)) browser = "Brave";
+        else if (/Chrome\\/|CriOS\\//i.test(ua)) browser = "Chrome";
+        else if (/Safari\\//i.test(ua)) browser = "Safari";
+        const os = detectOs("");
+        return os ? (browser + " (" + os + ")") : browser;
+      }
+
+      function normalizeDeviceDisplayNameClient(device) {
+        const d = device || {};
+        const raw = String(d.device_name || "").trim();
+        const lower = raw.toLowerCase();
+        const isGeneric =
+          !raw ||
+          lower === "browser" ||
+          lower === "web client" ||
+          lower === "web-browser / pwa" ||
+          lower === "android app / pwa" ||
+          lower === "fire tv / smart tv" ||
+          lower === "primary device" ||
+          lower === "unknown";
+
+        if (d.is_current && (isGeneric || /^Telegram\\s*\\([^)]+\\)$/i.test(raw))) {
+          return detectReadableClientDeviceLabelClient();
+        }
+        const tgLegacyMatch = raw.match(/^Telegram\\s*\\(([^)]+)\\)$/i);
+        if (tgLegacyMatch) {
+          const p = String(tgLegacyMatch[1] || "").trim().toLowerCase();
+          const mapOs = {
+            android: "Android",
+            ios: "iOS",
+            macos: "macOS",
+            linux: "Linux",
+            windows: "Windows",
+            win: "Windows",
+            tdesktop: "Desktop",
+            weba: "Web",
+            webk: "Web",
+            web: "Web"
+          };
+          return "Telegram Mini-App (" + (mapOs[p] || tgLegacyMatch[1]) + ")";
+        }
+        if (isGeneric) {
+          if (d.platform === "android_tv") return "Fire TV / Smart TV";
+          if (d.platform === "android_mobile") return "Android App";
+          if (d.platform === "ios") return "iOS Gerät";
+          if (d.platform === "desktop") return "Desktop";
+          return "Web-Browser";
+        }
+        return raw;
+      }
+
+      function getDevicePlatformIconNameClient(device, displayName) {
+        const d = device || {};
+        const nameStr = String(displayName || d.device_name || "");
+        if (d.platform === "android_tv" || /Fire TV|Android TV|Smart TV|TV\\b/i.test(nameStr)) {
+          return "tv";
+        }
+        if (d.platform === "android_mobile" || d.platform === "ios" || /\\((Android|iOS)\\)|Android App|iPhone|iPad/i.test(nameStr)) {
+          return "phone";
+        }
+        if (d.platform === "desktop" || /\\((Linux|Windows|macOS|ChromeOS|Desktop)\\)/i.test(nameStr)) {
+          return "monitor";
+        }
+        return "globe";
+      }
+
+      function formatShortDeviceIdClient(rawId) {
+        const clean = String(rawId || "").trim();
+        if (!clean) return "—";
+        if (clean.length <= 16) return clean;
+        return clean.slice(0, 8) + "…" + clean.slice(-4);
+      }
+
+      function formatDeviceLastSeenClient(ts) {
+        const n = Number(ts || 0);
+        if (!Number.isFinite(n) || n <= 0) return "Unbekannt";
+        const diffMs = Date.now() - n;
+        if (diffMs >= 0 && diffMs < 90 * 1000) return "Gerade eben";
+        if (diffMs >= 0 && diffMs < 60 * 60 * 1000) {
+          const mins = Math.max(1, Math.floor(diffMs / 60000));
+          return "vor " + mins + " Min.";
+        }
+        try {
+          const d = new Date(n);
+          const now = new Date();
+          if (d.toDateString() === now.toDateString()) {
+            return "Heute, " + d.toLocaleTimeString("de-DE", { hour: "2-digit", minute: "2-digit" });
+          }
+          return d.toLocaleString("de-DE", {
+            day: "2-digit",
+            month: "2-digit",
+            year: "numeric",
+            hour: "2-digit",
+            minute: "2-digit"
+          });
+        } catch (_e) {
+          return "–";
+        }
+      }
+
+      function isDeviceLeafCardClient(device) {
+        const d = device || {};
+        if (d.platform === "android_tv") return true;
+        if (d.is_current && window.TelePortKeyring && typeof window.TelePortKeyring.isLeafDevice === "function") {
+          try { return Boolean(window.TelePortKeyring.isLeafDevice()); } catch (_e) {}
+        }
+        return false;
+      }
+
+      function renderTpV1DeviceCardHtmlClient(device) {
+        const d = device || {};
+        const displayName = normalizeDeviceDisplayNameClient(d);
+        const icoName = getDevicePlatformIconNameClient(d, displayName);
+        const isCurrent = Boolean(d.is_current);
+        const isLeaf = isDeviceLeafCardClient(d);
+        const shortId = formatShortDeviceIdClient(d.device_id);
+        const lastSeenLabel = formatDeviceLastSeenClient(d.last_seen_at || d.created_at);
+
+        const roleBadgeHtml = isLeaf
+          ? '<span class="tp-device-badge is-leaf">TV / Wiedergabegerät</span>'
+          : '<span class="tp-device-badge is-trusted">Vertrauenswürdig</span>';
+
+        return '<div class="tp-v1-device-card' + (isCurrent ? ' is-current' : '') + '">' +
+          '<div class="tp-device-card-main">' +
+            '<div class="tp-device-card-icon" aria-hidden="true">' + uiIcoClient(icoName, "ui-ico-sm") + '</div>' +
+            '<div class="tp-device-card-info">' +
+              '<div class="tp-device-card-title-row">' +
+                '<span class="tp-device-card-name">' + esc(displayName) + '</span>' +
+                '<span class="tp-device-card-badges">' +
+                  (isCurrent ? '<span class="tp-device-badge is-current">Dieses Gerät</span>' : '') +
+                  roleBadgeHtml +
+                '</span>' +
+              '</div>' +
+              '<div class="tp-device-card-sub">' +
+                '<span class="tp-device-card-id" title="Geräte-ID: ' + esc(shortId) + '">ID ' + esc(shortId) + '</span>' +
+                '<span aria-hidden="true">·</span>' +
+                '<span>Zuletzt aktiv: ' + esc(lastSeenLabel) + '</span>' +
+              '</div>' +
+            '</div>' +
+          '</div>' +
+          (!isCurrent ? (
+            '<button type="button" class="btn danger tp-device-remove-btn" onclick="removeTpV1DeviceClient(\\'' + escJs(d.device_id) + '\\')">' +
+              uiIcoClient("trash", "ui-ico-xs") +
+              '<span>Entfernen</span>' +
+            '</button>'
+          ) : '') +
+        '</div>';
+      }
+
+      function buildTelePortAccountDiagnosticsClient() {
+        const st = getTeleportSystemStatusClient();
+        const isAuth = Boolean(state && state.isAuthenticated && state.authUser);
+        const u = (state && state.authUser) || {};
+        const kr = window.TelePortKeyring || null;
+        let krSnap = null;
+        try {
+          if (kr && typeof kr.getSafeDiagnosticsSnapshot === "function") {
+            krSnap = kr.getSafeDiagnosticsSnapshot();
+          }
+        } catch (_e) {}
+        const metaFallback = (!krSnap && kr && typeof kr.getMeta === "function") ? kr.getMeta() : null;
+        const devFallback = (!krSnap && kr && typeof kr.getDeviceKeys === "function") ? kr.getDeviceKeys() : null;
+
+        const deviceName = (krSnap && krSnap.deviceName) || detectReadableClientDeviceLabelClient();
+        const deviceIdShort = (krSnap && krSnap.deviceIdShort) || formatShortDeviceIdClient(devFallback && devFallback.device_id);
+        const isLeaf = krSnap ? Boolean(krSnap.isLeafDevice) : Boolean(devFallback && devFallback.platform === "android_tv");
+        const pinnedKeyShort = (krSnap && krSnap.pinnedAdminKeyShort) ||
+          (metaFallback && metaFallback.pinned_admin_ed25519_pubkey
+            ? formatTelePortShortFingerprintClient(metaFallback.pinned_admin_ed25519_pubkey)
+            : "");
+        const hasPinnedKey = Boolean(pinnedKeyShort && pinnedKeyShort !== "—");
+        const devRegistered = krSnap ? krSnap.deviceRegisteredOnServer : (kr && typeof kr.isDeviceRegisteredOnServer === "function" ? kr.isDeviceRegisteredOnServer() : null);
+        const activeDevCount = krSnap ? krSnap.activeDeviceCountOnServer : (kr && typeof kr.getActiveDeviceCountOnServer === "function" ? kr.getActiveDeviceCountOnServer() : null);
+        const maxDevices = 4;
+        const highestKv = Math.max(
+          Number((krSnap && krSnap.highestSeenKeyVersion) || (metaFallback && metaFallback.highest_seen_key_version) || 0),
+          st.keyReady ? 1 : 0
+        );
+        const obConflict = (_tpDeviceOnboardingState && _tpDeviceOnboardingState.bootstrapConflict) || null;
+        const lastTofuDiag = window._tpLastTofuDiagInfo || null;
+        const krTofuMismatch = (krSnap && krSnap.lastTofuMismatch) || null;
+        const kcommitDiag = (_tpDeviceOnboardingState && _tpDeviceOnboardingState.kcommitMismatchDiag) || null;
+        const syncProg = typeof getTeleportCatalogSyncProgressClient === "function" ? getTeleportCatalogSyncProgressClient() : null;
+
+        // 1. Anmeldung (@Username, Rolle)
+        const roleParts = [];
+        if (u.isAdmin || (krSnap && krSnap.role === "admin")) roleParts.push("Admin");
+        if (u.isVip) roleParts.push("VIP");
+        if (roleParts.length === 0 && isAuth) roleParts.push("Mitglied");
+        const userLabel = u.tgUsername
+          ? ("@" + String(u.tgUsername))
+          : (u.customUsername ? ("@" + String(u.customUsername)) : (u.telegramId ? ("ID " + String(u.telegramId)) : ""));
+        const item1 = isAuth
+          ? {
+              num: 1,
+              title: "Anmeldung",
+              status: "ok",
+              detail: (userLabel || "Angemeldet") + " · " + roleParts.join(" · "),
+              action: null
+            }
+          : {
+              num: 1,
+              title: "Anmeldung",
+              status: "err",
+              detail: "Nicht angemeldet · Bitte zuerst einloggen",
+              action: { label: "Anmelden", onclick: "focusAccountLoginBoxClient()", cls: "blue" }
+            };
+
+        // 2. Server-Schlüssel / TOFU
+        let item2;
+        if (
+          krTofuMismatch ||
+          (lastTofuDiag && lastTofuDiag.kind === "tofu_mismatch") ||
+          (obConflict && obConflict.errorCode === "TOFU_ADMIN_KEY_MISMATCH")
+        ) {
+          const locFp = (krTofuMismatch && krTofuMismatch.pinnedShort) || (lastTofuDiag && lastTofuDiag.localFp) || (obConflict && obConflict.localFp) || "—";
+          const incFp = (krTofuMismatch && krTofuMismatch.incomingShort) || (lastTofuDiag && lastTofuDiag.incomingFp) || (obConflict && obConflict.incomingFp) || "—";
+          item2 = {
+            num: 2,
+            title: "Server-Schlüssel / TOFU",
+            status: "err",
+            detail: "Abweichung erkannt (Lokal " + locFp + " ≠ Server " + incFp + ")",
+            action: { label: "Reparieren", onclick: "openLastTelePortTofuDiagnosisClient()", cls: "danger" }
+          };
+        } else if (
+          (lastTofuDiag && lastTofuDiag.kind === "outdated_invite") ||
+          (obConflict && obConflict.errorCode === "INVITE_ADMIN_KEY_OUTDATED")
+        ) {
+          const srvFp = (lastTofuDiag && lastTofuDiag.serverFp) || (obConflict && obConflict.serverFp) || pinnedKeyShort || "—";
+          item2 = {
+            num: 2,
+            title: "Server-Schlüssel / TOFU",
+            status: "warn",
+            detail: "Einladungs-Code veraltet (Server: " + srvFp + ")",
+            action: { label: "Hilfe & Details", onclick: "openLastTelePortTofuDiagnosisClient()", cls: "amber" }
+          };
+        } else if (hasPinnedKey) {
+          item2 = {
+            num: 2,
+            title: "Server-Schlüssel / TOFU",
+            status: "ok",
+            detail: "OK (" + pinnedKeyShort + ")",
+            action: null
+          };
+        } else if (isAuth) {
+          item2 = {
+            num: 2,
+            title: "Server-Schlüssel / TOFU",
+            status: "warn",
+            detail: "Noch nicht gepinnt · Jetzt vom Server prüfen",
+            action: { label: "Prüfen", onclick: "runAccountTofuCheckActionClient(this)", cls: "blue" }
+          };
+        } else {
+          item2 = {
+            num: 2,
+            title: "Server-Schlüssel / TOFU",
+            status: "warn",
+            detail: "Erst nach Anmeldung verfügbar",
+            action: null
+          };
+        }
+
+        // 3. Dieses Gerät & Telegram
+        const tgApi = st.tgApiStatus || { source: "none", fetched: false, effective_api_id: null };
+        const hasCount = typeof activeDevCount === "number" && Number.isFinite(activeDevCount);
+        const countSuffix = hasCount ? (" (" + activeDevCount + "/" + maxDevices + " aktiv)") : "";
+        let devPart = "Wird geprüft";
+        let devOk = false;
+        let devErr = false;
+        const lastBootErr = (krSnap && krSnap.lastBootstrapErrorCode) || (obConflict && obConflict.errorCode) || "";
+        const lastEnvHttp = Number((krSnap && krSnap.lastSelfEnvelopesHttpStatus) || 0);
+
+        if (!isAuth) {
+          devPart = "Nicht angemeldet";
+          devErr = true;
+        } else if (devRegistered === true || (st.isNativeApk && st.keyReady)) {
+          devPart = "Registriert" + countSuffix;
+          devOk = true;
+        } else if (lastBootErr === "DEVICE_OR_USER_REVOKED" || (lastEnvHttp === 403 && devRegistered === false)) {
+          devPart = "Gerät widerrufen" + countSuffix;
+          devErr = true;
+        } else if (devRegistered === false) {
+          devPart = "Nicht registriert" + countSuffix;
+        } else if (st.keyReady) {
+          devPart = "Registriert" + countSuffix;
+          devOk = true;
+        } else {
+          devPart = "Noch nicht gekoppelt" + countSuffix;
+        }
+
+        let tgPart = "";
+        let tgOk = false;
+        let tgNeedsByo = false;
+        let tgNeedsNativeLogin = false;
+        if (st.isNativeApk) {
+          if (st.nativeStatus && st.nativeStatus.tdlib_authorized) {
+            tgPart = tgApi.source === "custom" ? "Telegram verbunden · BYO aktiv" : "Telegram verbunden";
+            tgOk = true;
+          } else if (st.tdlibNeedsApiCreds || (tgApi.fetched && tgApi.source === "none")) {
+            tgPart = "BYO Telegram-API fehlt";
+            tgNeedsByo = true;
+          } else {
+            tgPart = "Telegram-Login fehlt";
+            tgNeedsNativeLogin = true;
+          }
+        } else {
+          if (tgApi.source === "custom") {
+            tgPart = "Telegram verbunden · BYO aktiv";
+            tgOk = true;
+          } else if (tgApi.source === "server") {
+            tgPart = "Telegram verbunden";
+            tgOk = true;
+          } else if (tgApi.fetched && tgApi.source === "none") {
+            tgPart = "Telegram-API fehlt (BYO nötig)";
+            tgNeedsByo = true;
+          } else if (isAuth) {
+            tgPart = "Telegram-API wird geprüft";
+          } else {
+            tgPart = "Telegram nicht verbunden";
+          }
+        }
+
+        let item3Status = "ok";
+        let item3Action = null;
+        if (!isAuth) {
+          item3Status = "err";
+          item3Action = { label: "Login", onclick: "focusAccountLoginBoxClient()", cls: "blue" };
+        } else if (devErr) {
+          item3Status = "err";
+          item3Action = { label: "Koppeln", onclick: "openTeleportV1FromAccountModalClient(\\'pair_tv\\')", cls: "green" };
+        } else if (!devOk) {
+          item3Status = "warn";
+          item3Action = lastBootErr === "BOOTSTRAP_ALREADY_COMPLETED"
+            ? { label: "Koppeln", onclick: "openTeleportV1FromAccountModalClient(\\'pair_tv\\')", cls: "green" }
+            : { label: "Einrichten", onclick: "openTeleportV1FromAccountModalClient(\\'devices\\')", cls: "green" };
+        } else if (tgNeedsByo) {
+          item3Status = "warn";
+          item3Action = { label: "API einrichten", onclick: "openTgApiSetupWizardClient({reason:\\'account\\'})", cls: "amber" };
+        } else if (tgNeedsNativeLogin) {
+          item3Status = "warn";
+          item3Action = { label: "Telegram-Login", onclick: "openTeleportTelegramLoginDirectClient()", cls: "blue" };
+        } else if (!tgOk) {
+          item3Status = "warn";
+          item3Action = { label: "Prüfen", onclick: "refreshServerTgApiConfigStatusClient(true)", cls: "blue" };
+        }
+
+        const item3 = {
+          num: 3,
+          title: "Dieses Gerät & Telegram",
+          status: item3Status,
+          detail: devPart + " · " + tgPart,
+          action: item3Action
+        };
+
+        // 4. Katalog-Schlüssel & Bibliothek
+        const countFormatted = Number(st.catalogItemsCount || 0).toLocaleString("de-DE");
+        let item4;
+        if (kcommitDiag) {
+          item4 = {
+            num: 4,
+            title: "Katalog-Schlüssel & Bibliothek",
+            status: "err",
+            detail: "Schlüssel passt nicht zur Datenbank (KCOMMIT-Fehler)",
+            action: { label: "Backup prüfen", onclick: "openTeleportV1FromAccountModalClient(\\'recovery\\')", cls: "amber" }
+          };
+        } else if (st.keyReady) {
+          const kvText = "Key v" + Math.max(1, highestKv) + " aktiv";
+          if (syncProg && syncProg.active) {
+            item4 = {
+              num: 4,
+              title: "Katalog-Schlüssel & Bibliothek",
+              status: "warn",
+              detail: kvText + " · Synchronisiere (" + countFormatted + " Titel)…",
+              action: null
+            };
+          } else if (st.catalogItemsCount > 0) {
+            item4 = {
+              num: 4,
+              title: "Katalog-Schlüssel & Bibliothek",
+              status: "ok",
+              detail: kvText + " · " + countFormatted + " Titel bereit",
+              action: null
+            };
+          } else {
+            item4 = {
+              num: 4,
+              title: "Katalog-Schlüssel & Bibliothek",
+              status: "warn",
+              detail: kvText + " · Noch 0 Titel lokal geladen",
+              action: { label: "Sync starten", onclick: "reloadTeleportUiCacheAndCatalogClient(this)", cls: "blue" }
+            };
+          }
+        } else if (!isAuth) {
+          item4 = {
+            num: 4,
+            title: "Katalog-Schlüssel & Bibliothek",
+            status: "warn",
+            detail: "Anmeldung erforderlich, um den Film-Schlüssel zu laden",
+            action: null
+          };
+        } else if (devRegistered === true) {
+          item4 = {
+            num: 4,
+            title: "Katalog-Schlüssel & Bibliothek",
+            status: "warn",
+            detail: "Warte auf Admin-Freigabe im Setup Studio",
+            action: { label: "Jetzt prüfen", onclick: "checkDeviceOnboardingAdminGrantClient({silent:false})", cls: "green" }
+          };
+        } else if (lastBootErr === "BOOTSTRAP_ALREADY_COMPLETED") {
+          item4 = {
+            num: 4,
+            title: "Katalog-Schlüssel & Bibliothek",
+            status: "warn",
+            detail: "Schlüssel fehlt · Konto nutzt bereits ein anderes Hauptgerät",
+            action: { label: "Koppeln", onclick: "openTeleportV1FromAccountModalClient(\\'pair_tv\\')", cls: "green" }
+          };
+        } else {
+          item4 = {
+            num: 4,
+            title: "Katalog-Schlüssel & Bibliothek",
+            status: "err",
+            detail: "Kein lokaler Film-Schlüssel vorhanden",
+            action: { label: "Schlüssel laden", onclick: "openTeleportV1FromAccountModalClient(\\'devices\\')", cls: "green" }
+          };
+        }
+
+        const items = [item1, item2, item3, item4];
+        let okCount = 0;
+        let warnCount = 0;
+        let errCount = 0;
+        for (let i = 0; i < items.length; i++) {
+          if (items[i].status === "ok") okCount++;
+          else if (items[i].status === "err") errCount++;
+          else warnCount++;
+        }
+
+        let summaryTone = "is-ok";
+        let summaryLabel = "4/4 OK";
+        if (errCount > 0) {
+          summaryTone = "is-err";
+          summaryLabel = errCount === 1 ? "1 Problem" : (errCount + " Probleme");
+        } else if (warnCount > 0) {
+          summaryTone = "is-warn";
+          summaryLabel = warnCount === 1 ? "1 Hinweis" : (warnCount + " Hinweise");
+        }
+
+        return {
+          items,
+          okCount,
+          warnCount,
+          errCount,
+          summaryTone,
+          summaryLabel,
+          safeMeta: {
+            timestampIso: new Date().toISOString(),
+            deviceName,
+            deviceIdShort,
+            platform: (krSnap && krSnap.platform) || (devFallback && devFallback.platform) || "web",
+            deviceTrustRole: isLeaf ? "TV / Wiedergabegerät (Leaf 0x01)" : "Vertrauenswürdig (Vollgerät)",
+            devicePubKeyShort: (krSnap && krSnap.devicePubKeyShort) || "—",
+            pinnedAdminKeyShort: hasPinnedKey ? pinnedKeyShort : "—",
+            dbEpochShort: (krSnap && krSnap.dbEpochShort) || "—",
+            highestKeyVersion: highestKv,
+            catalogItemsCount: Number(st.catalogItemsCount || 0),
+            catalogMovieCount: Number(st.catalogMovieCount || 0),
+            catalogSeriesCount: Number(st.catalogSeriesCount || 0),
+            activeDeviceCount: hasCount ? activeDevCount : null,
+            maxDevices,
+            tgApiSource: String(tgApi.source || "none"),
+            swActive: Boolean(st.swControllerActive),
+            serverOnline: Boolean(st.serverOnline),
+            isNativeApk: Boolean(st.isNativeApk)
+          }
+        };
+      }
+
+      function buildTelePortSafeDiagnosticsReportTextClient() {
+        const diag = buildTelePortAccountDiagnosticsClient();
+        const m = diag.safeMeta;
+        const iconOf = (s) => (s === "ok" ? "[OK]" : (s === "err" ? "[FEHLER]" : "[HINWEIS]"));
+        const lines = [
+          "TelePort Verbindungs-Check (ohne Secrets)",
+          "Zeitpunkt: " + m.timestampIso,
+          "Gesamtstatus: " + diag.summaryLabel + " (" + diag.okCount + "/4 OK)",
+          "Gerät: " + m.deviceName + " (" + m.platform + ", " + m.deviceTrustRole + ")",
+          "Geräte-ID (gekürzt): " + m.deviceIdShort + " | PubKey: " + m.devicePubKeyShort,
+          "Server-TOFU (gekürzt): " + m.pinnedAdminKeyShort + " | DB-Epoch: " + m.dbEpochShort,
+          "Umgebung: " + (m.isNativeApk ? "Android APK" : "Web/TMA") + " | Online: " + (m.serverOnline ? "Ja" : "Nein") + " | SW: " + (m.swActive ? "Aktiv" : "Inaktiv") + " | TG-API: " + m.tgApiSource,
+          ""
+        ];
+        for (let i = 0; i < diag.items.length; i++) {
+          const it = diag.items[i];
+          lines.push(it.num + ". " + it.title + ": " + iconOf(it.status) + " " + it.detail);
+        }
+        return lines.join("\\n");
+      }
+
+      function renderAccountStatusDiagnosisHtmlClient() {
+        const diag = buildTelePortAccountDiagnosticsClient();
+        const isOpen = Boolean(state && state.accountDiagOpen);
+        const rowsHtml = diag.items.map((it) => {
+          const statusCls = it.status === "ok" ? "is-ok" : (it.status === "err" ? "is-err" : "is-warn");
+          const actionHtml = it.action
+            ? '<button type="button" class="btn ' + esc(it.action.cls || "") + ' tp-account-diag-action-btn" onclick="' + it.action.onclick + '">' + esc(it.action.label) + '</button>'
+            : '';
+          return '<div class="tp-account-diag-row ' + statusCls + '">' +
+            '<span class="tp-account-diag-dot ' + statusCls + '" aria-hidden="true"></span>' +
+            '<div class="tp-account-diag-text">' +
+              '<div class="tp-account-diag-label">' + it.num + '. ' + esc(it.title) + '</div>' +
+              '<div class="tp-account-diag-detail">' + esc(it.detail) + '</div>' +
+            '</div>' +
+            actionHtml +
+          '</div>';
+        }).join("");
+
+        return '<details id="tpAccountDiagDetails" class="panel-box tp-account-diag-details" ontoggle="onToggleAccountDiagDetailsClient(this)"' + (isOpen ? ' open' : '') + '>' +
+          '<summary class="tp-account-diag-summary">' +
+            '<span class="tp-account-diag-summary-left ui-inline">' +
+              uiIcoClient("shield", "ui-ico-sm") +
+              '<span>Status &amp; Diagnose</span>' +
+            '</span>' +
+            '<span class="tp-account-diag-summary-right">' +
+              '<span class="tp-account-diag-pill ' + diag.summaryTone + '">' +
+                '<span class="tp-account-diag-dot ' + diag.summaryTone + '" aria-hidden="true"></span>' +
+                '<span>' + esc(diag.summaryLabel) + '</span>' +
+              '</span>' +
+              '<span class="tp-account-diag-chevron" aria-hidden="true">▾</span>' +
+            '</span>' +
+          '</summary>' +
+          '<div class="tp-account-diag-body">' +
+            '<div class="tp-account-diag-list">' + rowsHtml + '</div>' +
+            '<div class="tp-account-diag-footer">' +
+              '<button type="button" id="tpAccountDiagCopyBtn" class="btn tp-account-diag-copy-btn" onclick="copyTelePortSafeDiagnosticsClient(this)">' +
+                uiIcoClient("copy", "ui-ico-xs") +
+                '<span>Diagnose kopieren (ohne Secrets)</span>' +
+              '</button>' +
+            '</div>' +
+          '</div>' +
+        '</details>';
+      }
+
+      function refreshAccountStatusDiagnosisMountClient() {
+        const mount = document.getElementById("tpAccountDiagMount");
+        if (!mount) return;
+        const detailsEl = document.getElementById("tpAccountDiagDetails");
+        if (detailsEl && typeof detailsEl.open === "boolean" && state) {
+          state.accountDiagOpen = detailsEl.open;
+        }
+        tpMountSafeTemplateClient(mount, renderAccountStatusDiagnosisHtmlClient());
+        if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
+          invalidateSpatialVisibleFocusablesCache();
+        }
+      }
+
+      function onToggleAccountDiagDetailsClient(detailsEl) {
+        if (!detailsEl) return;
+        const nowOpen = Boolean(detailsEl.open);
+        if (state) state.accountDiagOpen = nowOpen;
+        if (
+          nowOpen &&
+          state &&
+          state.isAuthenticated &&
+          window.TelePortKeyring &&
+          typeof window.TelePortKeyring.listMyDevices === "function" &&
+          typeof window.TelePortKeyring.getActiveDeviceCountOnServer === "function" &&
+          window.TelePortKeyring.getActiveDeviceCountOnServer() === null
+        ) {
+          window.TelePortKeyring.listMyDevices()
+            .then(() => { refreshAccountStatusDiagnosisMountClient(); })
+            .catch(() => {});
+        }
+        if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
+          invalidateSpatialVisibleFocusablesCache();
+        }
+      }
+
+      function focusAccountLoginBoxClient() {
+        const uInp = document.getElementById("loginUsernameInp");
+        const botBtn = document.querySelector(".account-login-shell .btn.blue, .account-login-shell .btn.green");
+        const target = uInp || botBtn;
+        if (target) {
+          try { target.scrollIntoView({ behavior: "smooth", block: "center" }); } catch (_e) {}
+          try { target.focus({ preventScroll: true }); } catch (_fe) {}
+        }
+      }
+
+      async function runAccountTofuCheckActionClient(btnEl) {
+        if (!window.TelePortKeyring || typeof window.TelePortKeyring.fetchVaultConfigAndPinTofu !== "function") {
+          showHudToast("⚠️ Keyring noch nicht bereit.");
+          return;
+        }
+        if (btnEl) {
+          btnEl.disabled = true;
+          btnEl.textContent = "⏳ Prüfe…";
+        }
+        try {
+          await window.TelePortKeyring.fetchVaultConfigAndPinTofu();
+          if (typeof refreshServerTgApiConfigStatusClient === "function") {
+            await refreshServerTgApiConfigStatusClient(true).catch(() => {});
+          }
+          refreshAccountStatusDiagnosisMountClient();
+          if (typeof refreshTeleportStatusAmpelBannerClient === "function") {
+            refreshTeleportStatusAmpelBannerClient();
+          }
+          showHudToast("✅ Server-Schlüssel (TOFU) verifiziert.");
+        } catch (err) {
+          const handled = typeof handleTelePortTofuSecurityErrorClient === "function"
+            ? handleTelePortTofuSecurityErrorClient(err, { context: "account_diag" })
+            : false;
+          refreshAccountStatusDiagnosisMountClient();
+          if (!handled) {
+            showHudToast("⚠️ TOFU-Prüfung fehlgeschlagen: " + String(err && err.message ? err.message : err));
+          }
+        } finally {
+          if (btnEl && btnEl.isConnected) {
+            btnEl.disabled = false;
+          }
+        }
+      }
+
+      function copyTelePortSafeDiagnosticsClient(btnEl) {
+        const text = buildTelePortSafeDiagnosticsReportTextClient();
+        const showCopiedFeedback = () => {
+          if (btnEl && btnEl.isConnected) {
+            if (btnEl._tpCopyResetTimer) clearTimeout(btnEl._tpCopyResetTimer);
+            const ico = typeof tpUiIcoNodeClient === "function" ? tpUiIcoNodeClient("check", "ui-ico-xs") : null;
+            const span = document.createElement("span");
+            span.textContent = "Kopiert ✓";
+            btnEl.classList.add("is-copied");
+            if (ico) btnEl.replaceChildren(ico, span);
+            else btnEl.replaceChildren(span);
+            btnEl._tpCopyResetTimer = setTimeout(() => {
+              if (!btnEl.isConnected) return;
+              btnEl.classList.remove("is-copied");
+              const copyIco = typeof tpUiIcoNodeClient === "function" ? tpUiIcoNodeClient("copy", "ui-ico-xs") : null;
+              const resetSpan = document.createElement("span");
+              resetSpan.textContent = "Diagnose kopieren (ohne Secrets)";
+              if (copyIco) btnEl.replaceChildren(copyIco, resetSpan);
+              else btnEl.replaceChildren(resetSpan);
+            }, 2200);
+          }
+          showHudToast("✅ Diagnose (ohne Secrets) kopiert.");
+        };
+
+        const execFallback = () => {
+          let ta = null;
+          try {
+            ta = document.createElement("textarea");
+            ta.value = text;
+            ta.setAttribute("readonly", "readonly");
+            ta.style.cssText = "position:fixed;left:-9999px;top:0;opacity:0";
+            document.body.appendChild(ta);
+            ta.select();
+            ta.setSelectionRange(0, text.length);
+            if (document.execCommand && document.execCommand("copy")) {
+              showCopiedFeedback();
+              return;
+            }
+          } catch (_e) {
+          } finally {
+            if (ta) {
+              ta.value = "";
+              ta.remove();
+            }
+          }
+          showHudToast("⚠️ Zwischenablage blockiert – Kopieren nicht möglich.");
+        };
+
+        try {
+          if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+            navigator.clipboard.writeText(text).then(showCopiedFeedback, execFallback);
+            return;
+          }
+        } catch (_e) {}
+        execFallback();
+      }
+
+      if (typeof window !== "undefined") {
+        window.detectReadableClientDeviceLabelClient = detectReadableClientDeviceLabelClient;
+        window.normalizeDeviceDisplayNameClient = normalizeDeviceDisplayNameClient;
+        window.formatShortDeviceIdClient = formatShortDeviceIdClient;
+        window.formatDeviceLastSeenClient = formatDeviceLastSeenClient;
+        window.renderTpV1DeviceCardHtmlClient = renderTpV1DeviceCardHtmlClient;
+        window.buildTelePortAccountDiagnosticsClient = buildTelePortAccountDiagnosticsClient;
+        window.buildTelePortSafeDiagnosticsReportTextClient = buildTelePortSafeDiagnosticsReportTextClient;
+        window.renderAccountStatusDiagnosisHtmlClient = renderAccountStatusDiagnosisHtmlClient;
+        window.refreshAccountStatusDiagnosisMountClient = refreshAccountStatusDiagnosisMountClient;
+        window.onToggleAccountDiagDetailsClient = onToggleAccountDiagDetailsClient;
+        window.focusAccountLoginBoxClient = focusAccountLoginBoxClient;
+        window.runAccountTofuCheckActionClient = runAccountTofuCheckActionClient;
+        window.copyTelePortSafeDiagnosticsClient = copyTelePortSafeDiagnosticsClient;
       }

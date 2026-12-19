@@ -2444,16 +2444,340 @@
         display: flex;
         align-items: center;
         justify-content: space-between;
-        gap: 10px;
+        gap: 12px;
         flex-wrap: wrap;
-        padding: 10px 12px;
-        border-radius: 10px;
+        padding: 12px 14px;
+        border-radius: 12px;
         background: rgba(15, 23, 42, 0.65);
         border: 1px solid rgba(148, 163, 184, 0.22);
+      }
+      .tp-v1-device-card.is-current {
+        border-color: rgba(16, 185, 129, 0.42);
+        background: rgba(16, 185, 129, 0.07);
       }
       body[data-theme="light"] .tp-v1-device-card {
         background: #f8fafc;
         border-color: #cbd5e1;
+      }
+      body[data-theme="light"] .tp-v1-device-card.is-current {
+        background: #ecfdf5;
+        border-color: #6ee7b7;
+      }
+      .tp-device-card-main {
+        display: flex;
+        align-items: flex-start;
+        gap: 11px;
+        min-width: 0;
+        flex: 1;
+      }
+      .tp-device-card-icon {
+        width: 36px;
+        height: 36px;
+        border-radius: 10px;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        flex-shrink: 0;
+        background: rgba(56, 189, 248, 0.14);
+        border: 1px solid rgba(56, 189, 248, 0.28);
+        color: #38bdf8;
+      }
+      .tp-v1-device-card.is-current .tp-device-card-icon {
+        background: rgba(16, 185, 129, 0.16);
+        border-color: rgba(16, 185, 129, 0.36);
+        color: #34d399;
+      }
+      body[data-theme="light"] .tp-device-card-icon {
+        background: #e0f2fe;
+        border-color: #bae6fd;
+        color: #0369a1;
+      }
+      body[data-theme="light"] .tp-v1-device-card.is-current .tp-device-card-icon {
+        background: #d1fae5;
+        border-color: #6ee7b7;
+        color: #047857;
+      }
+      .tp-device-card-info {
+        min-width: 0;
+        flex: 1;
+        display: flex;
+        flex-direction: column;
+        gap: 5px;
+      }
+      .tp-device-card-title-row {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        flex-wrap: wrap;
+      }
+      .tp-device-card-name {
+        font-size: 13.5px;
+        font-weight: 800;
+        color: var(--text);
+        line-height: 1.25;
+        word-break: break-word;
+      }
+      .tp-device-card-badges {
+        display: inline-flex;
+        align-items: center;
+        gap: 5px;
+        flex-wrap: wrap;
+      }
+      .tp-device-badge {
+        display: inline-flex;
+        align-items: center;
+        padding: 2px 8px;
+        border-radius: 999px;
+        font-size: 10.5px;
+        font-weight: 800;
+        line-height: 1.3;
+        letter-spacing: 0.01em;
+        border: 1px solid transparent;
+      }
+      .tp-device-badge.is-current {
+        background: rgba(16, 185, 129, 0.18);
+        border-color: rgba(16, 185, 129, 0.48);
+        color: #34d399;
+      }
+      .tp-device-badge.is-trusted {
+        background: rgba(56, 189, 248, 0.16);
+        border-color: rgba(56, 189, 248, 0.44);
+        color: #38bdf8;
+      }
+      .tp-device-badge.is-leaf {
+        background: rgba(148, 163, 184, 0.16);
+        border-color: rgba(148, 163, 184, 0.36);
+        color: #cbd5e1;
+      }
+      body[data-theme="light"] .tp-device-badge.is-current {
+        background: #d1fae5;
+        border-color: #10b981;
+        color: #065f46;
+      }
+      body[data-theme="light"] .tp-device-badge.is-trusted {
+        background: #e0f2fe;
+        border-color: #0284c7;
+        color: #075985;
+      }
+      body[data-theme="light"] .tp-device-badge.is-leaf {
+        background: #e2e8f0;
+        border-color: #94a3b8;
+        color: #334155;
+      }
+      .tp-device-card-sub {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        flex-wrap: wrap;
+        font-size: 11px;
+        color: var(--muted);
+        line-height: 1.35;
+      }
+      .tp-device-card-id {
+        font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+        font-size: 10.5px;
+        opacity: 0.82;
+      }
+      .tp-device-remove-btn {
+        min-height: 44px;
+        padding: 8px 12px;
+        font-size: 12px;
+        flex-shrink: 0;
+      }
+      .tp-account-diag-details {
+        padding: 0;
+        overflow: hidden;
+      }
+      .tp-account-diag-summary {
+        cursor: pointer;
+        list-style: none;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 10px;
+        padding: 11px 13px;
+        min-height: 44px;
+        box-sizing: border-box;
+        font-size: 13px;
+        font-weight: 800;
+        color: var(--text);
+        user-select: none;
+      }
+      .tp-account-diag-summary::-webkit-details-marker {
+        display: none;
+      }
+      .tp-account-diag-summary-left {
+        gap: 7px;
+        min-width: 0;
+      }
+      .tp-account-diag-summary-right {
+        display: inline-flex;
+        align-items: center;
+        gap: 8px;
+        flex-shrink: 0;
+      }
+      .tp-account-diag-chevron {
+        font-size: 12px;
+        color: var(--muted);
+        transition: transform 0.16s ease;
+      }
+      .tp-account-diag-details[open] .tp-account-diag-chevron {
+        transform: rotate(180deg);
+      }
+      .tp-account-diag-pill {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        padding: 3px 9px;
+        border-radius: 999px;
+        font-size: 11px;
+        font-weight: 800;
+        border: 1px solid transparent;
+      }
+      .tp-account-diag-pill.is-ok {
+        background: rgba(16, 185, 129, 0.16);
+        border-color: rgba(16, 185, 129, 0.42);
+        color: #34d399;
+      }
+      .tp-account-diag-pill.is-warn {
+        background: rgba(245, 158, 11, 0.16);
+        border-color: rgba(245, 158, 11, 0.44);
+        color: #fbbf24;
+      }
+      .tp-account-diag-pill.is-err {
+        background: rgba(239, 68, 68, 0.16);
+        border-color: rgba(239, 68, 68, 0.44);
+        color: #f87171;
+      }
+      body[data-theme="light"] .tp-account-diag-pill.is-ok {
+        background: #d1fae5;
+        border-color: #10b981;
+        color: #065f46;
+      }
+      body[data-theme="light"] .tp-account-diag-pill.is-warn {
+        background: #fef3c7;
+        border-color: #d97706;
+        color: #92400e;
+      }
+      body[data-theme="light"] .tp-account-diag-pill.is-err {
+        background: #fee2e2;
+        border-color: #dc2626;
+        color: #991b1b;
+      }
+      .tp-account-diag-body {
+        padding: 0 13px 13px 13px;
+        border-top: 1px solid rgba(148, 163, 184, 0.16);
+      }
+      .tp-account-diag-list {
+        display: flex;
+        flex-direction: column;
+        gap: 8px;
+        margin-top: 10px;
+      }
+      .tp-account-diag-row {
+        display: flex;
+        align-items: center;
+        gap: 10px;
+        padding: 9px 10px;
+        border-radius: 10px;
+        background: rgba(15, 23, 42, 0.46);
+        border: 1px solid rgba(148, 163, 184, 0.18);
+      }
+      .tp-account-diag-row.is-err {
+        border-color: rgba(239, 68, 68, 0.38);
+        background: rgba(239, 68, 68, 0.07);
+      }
+      .tp-account-diag-row.is-warn {
+        border-color: rgba(245, 158, 11, 0.34);
+        background: rgba(245, 158, 11, 0.06);
+      }
+      body[data-theme="light"] .tp-account-diag-row {
+        background: #f8fafc;
+        border-color: #cbd5e1;
+      }
+      body[data-theme="light"] .tp-account-diag-row.is-err {
+        background: #fef2f2;
+        border-color: #fca5a5;
+      }
+      body[data-theme="light"] .tp-account-diag-row.is-warn {
+        background: #fffbeb;
+        border-color: #fcd34d;
+      }
+      .tp-account-diag-dot {
+        width: 9px;
+        height: 9px;
+        border-radius: 999px;
+        flex-shrink: 0;
+        background: #94a3b8;
+      }
+      .tp-account-diag-dot.is-ok {
+        background: #10b981;
+        box-shadow: 0 0 0 3px rgba(16, 185, 129, 0.18);
+      }
+      .tp-account-diag-dot.is-warn {
+        background: #f59e0b;
+        box-shadow: 0 0 0 3px rgba(245, 158, 11, 0.2);
+      }
+      .tp-account-diag-dot.is-err {
+        background: #ef4444;
+        box-shadow: 0 0 0 3px rgba(239, 68, 68, 0.2);
+      }
+      .tp-account-diag-text {
+        min-width: 0;
+        flex: 1;
+        display: flex;
+        flex-direction: column;
+        gap: 2px;
+      }
+      .tp-account-diag-label {
+        font-size: 12px;
+        font-weight: 800;
+        color: var(--text);
+        line-height: 1.25;
+      }
+      .tp-account-diag-detail {
+        font-size: 11.5px;
+        color: var(--muted);
+        line-height: 1.35;
+        word-break: break-word;
+      }
+      .tp-account-diag-action-btn {
+        min-height: 36px;
+        padding: 6px 11px;
+        font-size: 11.5px;
+        flex-shrink: 0;
+      }
+      .tp-account-diag-footer {
+        margin-top: 10px;
+        display: flex;
+        justify-content: flex-end;
+      }
+      .tp-account-diag-copy-btn {
+        width: 100%;
+        justify-content: center;
+        min-height: 44px;
+        font-size: 12px;
+        font-weight: 700;
+      }
+      .tp-account-diag-copy-btn.is-copied {
+        border-color: rgba(16, 185, 129, 0.55);
+        background: rgba(16, 185, 129, 0.16);
+        color: #34d399;
+      }
+      body[data-theme="light"] .tp-account-diag-copy-btn.is-copied {
+        background: #d1fae5;
+        border-color: #059669;
+        color: #065f46;
+      }
+      @media (max-width: 560px) {
+        .tp-account-diag-row {
+          flex-wrap: wrap;
+        }
+        .tp-account-diag-action-btn {
+          min-height: 44px;
+          width: 100%;
+          justify-content: center;
+        }
       }
       .tp-v1-hardware-badge {
         display: inline-flex;

@@ -1920,9 +1920,25 @@
         try {
           const res = await window.TelePortKeyring.listMyDevices();
           if (reqSeq !== _tpV1DevicesRefreshReqSeq) return;
-          _tpV1ModalState.myDevices = res.devices || [];
+          const rawDevices = Array.isArray(res.devices) ? res.devices : [];
+          _tpV1ModalState.myDevices = rawDevices
+            .filter((d) => d && !d.revoked_at)
+            .sort((a, b) => {
+              if (a.is_current && !b.is_current) return -1;
+              if (!a.is_current && b.is_current) return 1;
+              return Number(b.last_seen_at || b.created_at || 0) - Number(a.last_seen_at || a.created_at || 0);
+            });
           _tpV1ModalState.maxDevices = res.max_devices || 4;
           _tpV1ModalState.remainingRevocations = res.remaining_revocations_30d ?? 2;
+          if (typeof refreshAccountStatusDiagnosisMountClient === "function" && document.getElementById("tpAccountDiagMount")) {
+            try { refreshAccountStatusDiagnosisMountClient(); } catch (_de) {}
+          }
+          if (_tpV1ModalState.myDevices.length === 0 && typeof window.clearDeviceOnboardingConflictClient === "function") {
+            try { window.clearDeviceOnboardingConflictClient(); } catch (_ce) {}
+            if (typeof refreshTeleportStatusAmpelBannerClient === "function") {
+              try { refreshTeleportStatusAmpelBannerClient(); } catch (_re) {}
+            }
+          }
         } catch (err) {
           if (reqSeq !== _tpV1DevicesRefreshReqSeq) return;
           if (_tpV1ModalOpen && _tpV1ModalState.tab === "devices") {
@@ -1953,6 +1969,9 @@
           const res = await window.TelePortKeyring.removeMyDevice(targetDeviceId);
           showHudToast("✅ " + res.message);
           await refreshTpV1MyDevicesClient();
+          if (typeof refreshTeleportStatusAmpelBannerClient === "function") {
+            try { refreshTeleportStatusAmpelBannerClient(); } catch (_re) {}
+          }
         } catch (err) {
           showHudToast("⛔ " + (err?.message || "Gerät konnte nicht entfernt werden."));
         } finally {
@@ -2031,11 +2050,28 @@
               const cleanScan = String(scannedText || "").trim();
               if ((cleanScan.startsWith("TPKEY1:") || cleanScan.includes("tp_invite=")) && window.TelePortKeyring && typeof window.TelePortKeyring.importInviteBundleTpKey1 === "function") {
                 window.TelePortKeyring.importInviteBundleTpKey1(cleanScan, { autoBootstrap: true }).then((invRes) => {
+                  if (!invRes || !invRes.ok) {
+                    if (typeof window.handleDeviceOnboardingBootstrapConflictClient === "function") {
+                      window.handleDeviceOnboardingBootstrapConflictClient(invRes || { errorCode: "BOOTSTRAP_FAILED", httpStatus: 0, message: "Geräte-Registrierung fehlgeschlagen." });
+                    }
+                    const warnMsg = String(invRes?.message || "Auf deinem Konto ist bereits ein anderes vertrauenswürdiges Gerät registriert.");
+                    showHudToast("⚠️ " + warnMsg);
+                    if (_tpV1ModalOpen && (invRes?.errorCode === "BOOTSTRAP_ALREADY_COMPLETED" || invRes?.httpStatus === 409)) {
+                      _tpV1ModalState.tab = "devices";
+                      _tpV1ModalState.statusMsg = "⚠️ " + warnMsg + " Entferne hier dein altes Gerät oder schließe das Fenster für Option 1.";
+                      renderTeleportV1KeyringModalDom();
+                      refreshTpV1MyDevicesClient();
+                    }
+                    return;
+                  }
                   showHudToast("✅ " + (invRes.message || "Einladungs-Schlüssel gespeichert."));
                   if (typeof refreshTeleportStatusAmpelBannerClient === "function") {
                     try { refreshTeleportStatusAmpelBannerClient(); } catch (_re) {}
                   }
                 }).catch((err) => {
+                  if (typeof window.handleTelePortTofuSecurityErrorClient === "function" && window.handleTelePortTofuSecurityErrorClient(err, { context: "qr_scan" })) {
+                    return;
+                  }
                   showHudToast("⛔ " + (err?.message || "Ungültiger Einladungs-QR."));
                 });
                 return true;
@@ -2157,6 +2193,9 @@
             }
           }
         } catch (err) {
+          if (typeof window.handleTelePortTofuSecurityErrorClient === "function" && window.handleTelePortTofuSecurityErrorClient(err, { context: "recovery_import" })) {
+            return;
+          }
           const msg = err?.message || "Import fehlgeschlagen.";
           showHudToast("⛔ " + msg);
           if (_tpV1ModalOpen && _tpV1ModalState.tab === "recovery") {
@@ -2330,22 +2369,37 @@
                 (_tpV1ModalState.loading ? (
                   '<div class="tp-keyring-empty">Lade registrierte Geräte…</div>'
                 ) : _tpV1ModalState.myDevices.length === 0 ? (
-                  '<div class="tp-keyring-empty">Noch keine registrierten Geräte vorhanden. Kopple einen Fernseher oder melde dich an.</div>'
+                  (typeof isDeviceLoggedInWithoutFilmKeyClient === "function" && isDeviceLoggedInWithoutFilmKeyClient())
+                    ? (function() {
+                        const obSt = kr && typeof kr.getDeviceOnboardingState === "function" ? kr.getDeviceOnboardingState() : null;
+                        const hasSavedPskNow = Boolean(obSt && obSt.hasUserPsk);
+                        return '<div class="tp-keyring-section is-emerald" style="display:flex;flex-direction:column;gap:10px">' +
+                          '<div style="font-size:13px;font-weight:800;color:#34d399">Konto ist bereit für dieses Gerät</div>' +
+                          '<div style="font-size:12px;color:var(--text);line-height:1.45">' + (hasSavedPskNow
+                            ? 'Es ist kein anderes Gerät mehr registriert und dein Einladungs-Schlüssel (TPKEY1) liegt lokal bereit.'
+                            : 'Es ist kein Gerät mehr auf deinem Konto registriert. Du kannst dieses Gerät jetzt direkt mit deinem TPKEY1-Code einrichten.') + '</div>' +
+                          '<div style="display:flex;gap:8px;flex-wrap:wrap">' +
+                            (hasSavedPskNow
+                              ? '<button type="button" class="btn green ui-inline tp-onboard-touch-btn" onclick="closeTeleportV1KeyringModalClient(false);if(typeof retryDeviceOnboardingBootstrapClient===\\'function\\')retryDeviceOnboardingBootstrapClient()">' + uiIcoClient("shield", "ui-ico-xs") + '<span>Mit gespeichertem TPKEY1 jetzt registrieren</span></button>'
+                              : '<button type="button" class="btn green ui-inline tp-onboard-touch-btn" onclick="if(typeof switchToOnboardingOption2InviteClient===\\'function\\')switchToOnboardingOption2InviteClient()">' + uiIcoClient("key", "ui-ico-xs") + '<span>Jetzt mit TPKEY1 einrichten (Option 2)</span></button>') +
+                          '</div>' +
+                        '</div>';
+                      })()
+                    : '<div class="tp-keyring-empty">Noch keine registrierten Geräte vorhanden. Kopple einen Fernseher oder melde dich an.</div>'
                 ) : (
                   _tpV1ModalState.myDevices.map(d =>
-                    '<div class="tp-v1-device-card">' +
-                      '<div style="min-width:0;flex:1">' +
-                        '<div class="ui-inline" style="font-size:13px;font-weight:800;color:var(--text);gap:6px">' +
-                          uiIcoClient(d.platform === 'android_tv' ? "tv" : "phone", "ui-ico-xs") +
-                          '<span>' + esc(d.device_name || d.platform) + '</span>' +
-                          (d.is_current ? '<span class="tp-overlay-badge is-ok" style="padding:1px 7px;font-size:10.5px">Dieses Gerät</span>' : '') +
-                        '</div>' +
-                        '<div style="font-size:11px;color:var(--muted);margin-top:3px">ID: <code>' + esc(d.device_id) + '</code> · Zuletzt aktiv: ' + (d.last_seen_at ? new Date(Number(d.last_seen_at)).toLocaleString('de-DE') : '–') + '</div>' +
-                      '</div>' +
-                      (!d.is_current ? (
-                        '<button type="button" class="btn danger" style="font-size:11.5px;padding:6px 10px" onclick="removeTpV1DeviceClient(\\'' + escJs(d.device_id) + '\\')">' + uiIcoClient("trash", "ui-ico-xs") + '<span>Entfernen</span></button>'
-                      ) : '') +
-                    '</div>'
+                    typeof renderTpV1DeviceCardHtmlClient === "function"
+                      ? renderTpV1DeviceCardHtmlClient(d)
+                      : (
+                          '<div class="tp-v1-device-card">' +
+                            '<div style="min-width:0;flex:1">' +
+                              '<div class="ui-inline" style="font-size:13px;font-weight:800;color:var(--text);gap:6px">' +
+                                uiIcoClient(d.platform === 'android_tv' ? "tv" : "phone", "ui-ico-xs") +
+                                '<span>' + esc(d.device_name || d.platform) + '</span>' +
+                              '</div>' +
+                            '</div>' +
+                          '</div>'
+                        )
                   ).join("")
                 )) +
               '</div>'
@@ -2718,6 +2772,9 @@
                   showHudToast("⚠️ Einladungs-Link ungültig: " + fragRes.error);
                 }
               }).catch((err) => {
+                if (typeof window.handleTelePortTofuSecurityErrorClient === "function" && window.handleTelePortTofuSecurityErrorClient(err, { context: "invite_url" })) {
+                  return;
+                }
                 showHudToast("⛔ " + (err?.message || "Einladungs-Schlüssel abgelehnt."));
               })
             : Promise.resolve();
@@ -2742,7 +2799,11 @@
                 openTeleportV1KeyringModalClient("pair_phone", pairParam.trim());
               }
             } catch (_pe) {}
-          }).catch(() => {});
+          }).catch((err) => {
+            if (typeof window.handleTelePortTofuSecurityErrorClient === "function") {
+              window.handleTelePortTofuSecurityErrorClient(err, { context: "bootstrap" });
+            }
+          });
         }
         try {
           if (!rawInitData && typeof extractClientTelegramInitData === "function") {
