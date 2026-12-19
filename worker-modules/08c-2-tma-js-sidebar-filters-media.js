@@ -1,8 +1,12 @@
+      let _tpPlaybackRepairInFlight = false;
       async function repairTeleportPlaybackReadyClient(btnEl) {
-        const origNodes = btnEl ? Array.from(btnEl.childNodes).map((n) => n.cloneNode(true)) : [];
-        if (btnEl) {
+        if (_tpPlaybackRepairInFlight) return;
+        _tpPlaybackRepairInFlight = true;
+        if (typeof tpSetButtonBusyClient === "function") {
+          tpSetButtonBusyClient(btnEl, true, "Prüfe…");
+        } else if (btnEl) {
           btnEl.disabled = true;
-          btnEl.textContent = "⏳ Prüfe…";
+          btnEl.textContent = "Prüfe…";
         }
         try {
           if (typeof refreshServerTgApiConfigStatusClient === "function") {
@@ -27,9 +31,11 @@
         } catch (_err) {
           refreshTeleportStatusAmpelBannerClient();
         } finally {
-          if (btnEl) {
+          _tpPlaybackRepairInFlight = false;
+          if (typeof tpSetButtonBusyClient === "function") {
+            tpSetButtonBusyClient(btnEl, false);
+          } else if (btnEl) {
             btnEl.disabled = false;
-            if (origNodes.length) btnEl.replaceChildren(...origNodes);
           }
         }
       }
@@ -115,15 +121,22 @@
 
       let _tpCacheReloadInFlight = false;
       async function reloadTeleportUiCacheAndCatalogClient(btnEl) {
-        if (_tpCacheReloadInFlight) {
-          showHudToast("⏳ Cache & Katalog werden bereits neu geladen…");
+        if (_tpCacheReloadInFlight || (typeof isTelePortCatalogSyncLockedClient === "function" && isTelePortCatalogSyncLockedClient())) {
+          showHudToast("⏳ Synchronisierung läuft bereits…");
+          return;
+        }
+        const rateRemSec = typeof getTelePortRateLimitRemainingSecClient === "function" ? getTelePortRateLimitRemainingSecClient() : 0;
+        if (rateRemSec > 0) {
+          showHudToast("⏳ Kurz pausiert – nächster Versuch in " + rateRemSec + " s…");
           return;
         }
         _tpCacheReloadInFlight = true;
-        const origNodes = btnEl ? Array.from(btnEl.childNodes).map((n) => n.cloneNode(true)) : [];
-        if (btnEl) {
+        window._tpCatalogSyncActionInFlight = true;
+        if (typeof tpSetButtonBusyClient === "function") {
+          tpSetButtonBusyClient(btnEl, true, "Wird geladen…");
+        } else if (btnEl) {
           btnEl.disabled = true;
-          btnEl.textContent = "⏳ Lade neu…";
+          btnEl.textContent = "Wird geladen…";
         }
         try {
           // 1. Nur flüchtige UI-/Karten-Caches im Speicher und localStorage leeren (NIEMALS Login/Session/Schlüssel!)
@@ -155,7 +168,7 @@
             }
           } catch (_e) {}
 
-          // 4. Frischen Delta-Sync anstoßen
+          // 4. Frischen Delta-Sync anstoßen (immer ab letzter lokal gespeicherter revision_id)
           let syncSummary = "";
           if (window.TelePortCatalog && typeof window.TelePortCatalog.syncCatalogDelta === "function") {
             const syncRes = await window.TelePortCatalog.syncCatalogDelta({ forceFull: false });
@@ -164,6 +177,7 @@
               syncSummary = "🟠 Offline-Modus: UI-Cache geleert, lokale Katalogdaten bleiben aktiv.";
             } else if (syncRes && syncRes.ok) {
               window._tpLastWorkerOffline = false;
+              if (window._tpCatalogSyncResumeState) window._tpCatalogSyncResumeState.interrupted = false;
               const upserts = Number(syncRes.upserted || 0);
               const totalNow = typeof window.TelePortCatalog.getAllCatalogItems === "function"
                 ? window.TelePortCatalog.getAllCatalogItems().length
@@ -195,24 +209,103 @@
           showHudToast("⚠️ Cache & Katalog konnten nicht neu geladen werden: " + (err?.message || "Netzwerk- oder Browserfehler"));
         } finally {
           _tpCacheReloadInFlight = false;
-          if (btnEl) {
+          window._tpCatalogSyncActionInFlight = false;
+          if (typeof tpSetButtonBusyClient === "function") {
+            tpSetButtonBusyClient(btnEl, false);
+          } else if (btnEl) {
             btnEl.disabled = false;
-            if (origNodes.length) btnEl.replaceChildren(...origNodes);
+          }
+        }
+      }
+
+      async function resumeTeleportCatalogSyncClient(btnEl, opts) {
+        const isAuto = Boolean(opts && opts.auto);
+        if (typeof isTelePortCatalogSyncLockedClient === "function" && isTelePortCatalogSyncLockedClient()) {
+          if (!isAuto) showHudToast("⏳ Katalog-Synchronisierung läuft bereits…");
+          return { ok: false, inFlight: true };
+        }
+        const rateRemSec = typeof getTelePortRateLimitRemainingSecClient === "function" ? getTelePortRateLimitRemainingSecClient() : 0;
+        if (rateRemSec > 0) {
+          if (!isAuto) showHudToast("⏳ Kurz pausiert – nächster Versuch in " + rateRemSec + " s…");
+          return { ok: false, rateLimited: true };
+        }
+        if (typeof navigator !== "undefined" && navigator.onLine === false) {
+          if (!isAuto) showHudToast("📡 Noch offline – Sync startet automatisch, sobald wieder Netz da ist.");
+          return { ok: false, offline: true };
+        }
+        if (!window.TelePortCatalog || typeof window.TelePortCatalog.syncCatalogDelta !== "function") {
+          if (!isAuto) showHudToast("⚠️ Katalog-Modul ist noch nicht bereit.");
+          return { ok: false };
+        }
+        window._tpCatalogSyncActionInFlight = true;
+        if (btnEl && typeof tpSetButtonBusyClient === "function") {
+          tpSetButtonBusyClient(btnEl, true, "Setze fort…");
+        }
+        try {
+          // Immer ab der letzten lokal gespeicherten revision_id fortsetzen (forceFull: false)
+          const syncRes = await window.TelePortCatalog.syncCatalogDelta({ forceFull: false });
+          if (syncRes && syncRes.offline) {
+            window._tpLastWorkerOffline = true;
+            if (!isAuto) showHudToast("📡 Server aktuell noch nicht erreichbar – gespeicherter Stand bleibt erhalten.");
+            refreshTeleportStatusAmpelBannerClient();
+            return { ok: false, offline: true };
+          }
+          if (syncRes && syncRes.ok) {
+            window._tpLastWorkerOffline = false;
+            if (window._tpCatalogSyncResumeState) {
+              window._tpCatalogSyncResumeState.interrupted = false;
+              window._tpCatalogSyncResumeState.reason = "";
+              window._tpCatalogSyncResumeState.dismissed = false;
+            }
+            const totalNow = getLocalTeleportCatalogCountClient();
+            if (!isAuto) {
+              showHudToast("✅ Sync fortgesetzt & abgeschlossen (" + totalNow.toLocaleString("de-DE") + " Titel bereit).");
+            }
+            refreshTeleportStatusAmpelBannerClient();
+            if (state && state.currentView === "settings" && typeof loadSettingsView === "function") {
+              await loadSettingsView();
+            } else if (state && !state.isSearchMode && state.currentView === "discover" && typeof loadDiscover === "function") {
+              await loadDiscover(state?.type || "m", state?.genreId || "all", state?.mode || "trend", state?.sort || "default");
+            }
+            return { ok: true, totalNow };
+          }
+          if (!isAuto) {
+            showHudToast("⚠️ Sync konnte noch nicht fortgesetzt werden: " + String((syncRes && syncRes.error) || "Bitte kurz erneut versuchen."));
+          }
+          refreshTeleportStatusAmpelBannerClient();
+          return { ok: false };
+        } catch (err) {
+          if (!isAuto) {
+            showHudToast("⚠️ Sync-Fortsetzung fehlgeschlagen: " + String(err?.message || "Netzwerkfehler"));
+          }
+          refreshTeleportStatusAmpelBannerClient();
+          return { ok: false };
+        } finally {
+          window._tpCatalogSyncActionInFlight = false;
+          if (btnEl && typeof tpSetButtonBusyClient === "function") {
+            tpSetButtonBusyClient(btnEl, false);
           }
         }
       }
 
       let _tpFullCatalogResyncInFlight = false;
       async function forceFullTeleportCatalogResyncClient(btnEl) {
-        if (_tpFullCatalogResyncInFlight) {
-          showHudToast("⏳ Vollständige Katalog-Synchronisierung läuft bereits…");
+        if (_tpFullCatalogResyncInFlight || (typeof isTelePortCatalogSyncLockedClient === "function" && isTelePortCatalogSyncLockedClient())) {
+          showHudToast("⏳ Katalog-Synchronisierung läuft bereits…");
+          return;
+        }
+        const rateRemSec = typeof getTelePortRateLimitRemainingSecClient === "function" ? getTelePortRateLimitRemainingSecClient() : 0;
+        if (rateRemSec > 0) {
+          showHudToast("⏳ Kurz pausiert – nächster Versuch in " + rateRemSec + " s…");
           return;
         }
         _tpFullCatalogResyncInFlight = true;
-        const origNodes = btnEl ? Array.from(btnEl.childNodes).map((n) => n.cloneNode(true)) : [];
-        if (btnEl) {
+        window._tpCatalogSyncActionInFlight = true;
+        if (typeof tpSetButtonBusyClient === "function") {
+          tpSetButtonBusyClient(btnEl, true, "Synchronisiere ab 0…");
+        } else if (btnEl) {
           btnEl.disabled = true;
-          btnEl.textContent = "⏳ Synchronisiere ab 0…";
+          btnEl.textContent = "Synchronisiere ab 0…";
         }
         try {
           if (!window.TelePortCatalog) {
@@ -232,6 +325,7 @@
             showHudToast("🟠 Offline-Modus: Server nicht erreichbar – lokaler Katalog bleibt unverändert.");
           } else if (syncRes && syncRes.ok) {
             window._tpLastWorkerOffline = false;
+            if (window._tpCatalogSyncResumeState) window._tpCatalogSyncResumeState.interrupted = false;
             const totalNow = typeof window.TelePortCatalog.getAllCatalogItems === "function"
               ? window.TelePortCatalog.getAllCatalogItems().length
               : Number(syncRes.totalLocal || 0);
@@ -261,9 +355,11 @@
           return { ok: false, blockedByMissingKey: false, totalNow: getLocalTeleportCatalogCountClient() };
         } finally {
           _tpFullCatalogResyncInFlight = false;
-          if (btnEl) {
+          window._tpCatalogSyncActionInFlight = false;
+          if (typeof tpSetButtonBusyClient === "function") {
+            tpSetButtonBusyClient(btnEl, false);
+          } else if (btnEl) {
             btnEl.disabled = false;
-            if (origNodes.length) btnEl.replaceChildren(...origNodes);
           }
         }
       }
@@ -326,10 +422,11 @@
         }
         if (_tpWishSubmitInFlight) return { ok: false, error: "IN_FLIGHT" };
         _tpWishSubmitInFlight = true;
-        const origText = btnEl ? String(btnEl.textContent || "") : "";
-        if (btnEl) {
+        if (typeof tpSetButtonBusyClient === "function") {
+          tpSetButtonBusyClient(btnEl, true, "Wird gesendet…");
+        } else if (btnEl) {
           btnEl.disabled = true;
-          btnEl.textContent = "⏳ Verschlüssele & sende ans Wunsch-Board…";
+          btnEl.textContent = "Wird gesendet…";
         }
         try {
           const scope = String((state && state.searchScope) || "all").toLowerCase();
@@ -463,9 +560,11 @@
           } else if (code === "UNAUTHORIZED" || code === "HTTP_401") {
             friendly = "🔒 Bitte zuerst anmelden, um einen Wunsch ans Wunsch-Board zu senden.";
           }
-          if (btnEl) {
+          if (typeof tpSetButtonBusyClient === "function") {
+            tpSetButtonBusyClient(btnEl, false);
+          } else if (btnEl) {
             btnEl.disabled = false;
-            btnEl.textContent = origText || "Diesen Film aufs ❤️ Wunsch-Board setzen";
+            btnEl.textContent = "Diesen Film aufs ❤️ Wunsch-Board setzen";
           }
           if (typeof showHudToast === "function") showHudToast(friendly);
           return { ok: false, error: code || "WISH_SUBMIT_FAILED" };
@@ -542,6 +641,7 @@
         window.openTeleportKeySetupDirectClient = openTeleportKeySetupDirectClient;
         window.dismissTeleportStatusBannerClient = dismissTeleportStatusBannerClient;
         window.reloadTeleportUiCacheAndCatalogClient = reloadTeleportUiCacheAndCatalogClient;
+        window.resumeTeleportCatalogSyncClient = resumeTeleportCatalogSyncClient;
         window.forceFullTeleportCatalogResyncClient = forceFullTeleportCatalogResyncClient;
         window.getLocalTeleportCatalogCountClient = getLocalTeleportCatalogCountClient;
         window.isStrictLocalCatalogSearchActiveClient = isStrictLocalCatalogSearchActiveClient;
@@ -553,6 +653,14 @@
         window.addEventListener("online", () => {
           window._tpLastWorkerOffline = false;
           refreshTeleportStatusAmpelBannerClient();
+          const rs = window._tpCatalogSyncResumeState;
+          const stNow = typeof getTeleportSystemStatusClient === "function" ? getTeleportSystemStatusClient() : null;
+          if (rs && rs.interrupted && stNow && stNow.keyReady) {
+            setTimeout(() => {
+              if (typeof navigator !== "undefined" && navigator.onLine === false) return;
+              resumeTeleportCatalogSyncClient(null, { auto: true }).catch(() => {});
+            }, 600);
+          }
         });
         window.addEventListener("offline", () => {
           window._tpLastWorkerOffline = true;
@@ -585,6 +693,7 @@
         });
         window.addEventListener("tp:v1-catalog-synced", (ev) => {
           const syncDetail = ev && ev.detail && ev.detail.syncResult ? ev.detail.syncResult : null;
+          const rs = window._tpCatalogSyncResumeState;
           if (syncDetail && (syncDetail.kcommitMismatch || syncDetail.errorCode === "GCM_V2_KCOMMIT_MISMATCH")) {
             _tpDeviceOnboardingState.kcommitMismatchDiag = {
               message: String(syncDetail.error || "Der gelieferte Schlüssel passt nicht zur verschlüsselten Datenbank — bitte im Setup Studio das passende Key-Backup prüfen"),
@@ -594,6 +703,19 @@
             window._tpStatusBannerDismissed = false;
           } else if (syncDetail && syncDetail.ok && Number(syncDetail.totalLocal || 0) > 0) {
             _tpDeviceOnboardingState.kcommitMismatchDiag = null;
+          }
+          if (rs && syncDetail) {
+            if (syncDetail.ok && !syncDetail.offline && !syncDetail.incomplete) {
+              rs.interrupted = false;
+              rs.reason = "";
+            } else if ((syncDetail.offline || syncDetail.incomplete || (!syncDetail.ok && !syncDetail.blockedByMissingKey && !syncDetail.kcommitMismatch))) {
+              rs.interrupted = true;
+              rs.reason = syncDetail.offline ? "offline" : "error";
+              if (Number(syncDetail.cursorRev || 0) > 0) rs.currentRev = Number(syncDetail.cursorRev);
+              if (Number(syncDetail.headRev || 0) > 0) rs.headRev = Number(syncDetail.headRev);
+              rs.at = Date.now();
+              rs.dismissed = false;
+            }
           }
           refreshTeleportStatusAmpelBannerClient();
           if (
@@ -2123,7 +2245,12 @@
           }
           stopBotCodePollClient();
           sessionToken = r.sessionToken || "";
-          try { localStorage.setItem("tma_session_token", sessionToken); } catch (e) {}
+          if (typeof tpSafeLocalStorageSetClient === "function") {
+            tpSafeLocalStorageSetClient("tma_session_token", sessionToken, { source: "widget_login_session" });
+          } else {
+            try { localStorage.setItem("tma_session_token", sessionToken); } catch (e) {}
+          }
+          if (typeof clearTelePortSessionExpiredClient === "function") clearTelePortSessionExpiredClient();
           if (typeof window.saveCachedAuthUserSnapshot === "function") window.saveCachedAuthUserSnapshot(sessionToken, r.user, false);
           state.isAuthenticated = true;
           state.authUser = r.user;
@@ -2192,7 +2319,9 @@
         container.appendChild(s);
       }
 
-      async function startBotCodeLoginChallengeClient() {
+      let _tpBotCodeCreateInFlight = false;
+      async function startBotCodeLoginChallengeClient(btnEl) {
+        if (_tpBotCodeCreateInFlight) return;
         stopBotCodePollClient();
         const myRunId = botCodePollRunId;
         const box = document.getElementById("botCodeChallengeBox");
@@ -2210,6 +2339,10 @@
           }
           showHudToast("📴 Offline / 0-Worker-Modus: Bot-Code-Login nicht verfügbar.");
           return;
+        }
+        _tpBotCodeCreateInFlight = true;
+        if (typeof tpSetButtonBusyClient === "function") {
+          tpSetButtonBusyClient(btnEl, true, "Wird gesendet…");
         }
         if (box) {
           box.replaceChildren(tpElClient("div", {
@@ -2366,6 +2499,11 @@
               text: "❌ " + String(err?.message || "Fehler")
             }));
           }
+        } finally {
+          _tpBotCodeCreateInFlight = false;
+          if (typeof tpSetButtonBusyClient === "function") {
+            tpSetButtonBusyClient(btnEl, false);
+          }
         }
       }
 
@@ -2408,7 +2546,12 @@
           if (r.status === "confirmed" && r.user && r.sessionToken) {
             stopBotCodePollClient();
             sessionToken = r.sessionToken;
-            try { localStorage.setItem("tma_session_token", sessionToken); } catch (e) {}
+            if (typeof tpSafeLocalStorageSetClient === "function") {
+              tpSafeLocalStorageSetClient("tma_session_token", sessionToken, { source: "bot_code_login_session" });
+            } else {
+              try { localStorage.setItem("tma_session_token", sessionToken); } catch (e) {}
+            }
+            if (typeof clearTelePortSessionExpiredClient === "function") clearTelePortSessionExpiredClient();
             if (typeof window.saveCachedAuthUserSnapshot === "function") window.saveCachedAuthUserSnapshot(sessionToken, r.user, false);
             state.isAuthenticated = true;
             state.authUser = r.user;
@@ -2691,7 +2834,7 @@
                   ? 'Falls du am Handy noch nicht in TelePort eingeloggt bist, sende diesen Code direkt an deinen Telegram-Bot:'
                   : 'Funktioniert sofort auf Smartphone, PC &amp; in der Android-APK ohne Drittanbieter-Cookies:') +
               '</div>' +
-              '<button type="button" class="btn blue" onclick="startBotCodeLoginChallengeClient()">' + uiIcoClient("phone", "ui-ico-sm") + '6-stelligen Bot-Code anfordern</button>' +
+              '<button type="button" id="botCodeLoginBtn" class="btn blue ui-inline" onclick="startBotCodeLoginChallengeClient(this)">' + uiIcoClient("phone", "ui-ico-sm") + '<span>6-stelligen Bot-Code anfordern</span></button>' +
               '<div id="botCodeChallengeBox"></div>' +
             '</div>';
           const tgWidgetBoxHtml = (!isTvDev && !isNativeApk) ? (
@@ -2729,7 +2872,7 @@
                   '<div class="ui-inline" style="font-size:11.5px;font-weight:700;color:#c4b5fd">' + uiIcoClient("shield", "ui-ico-xs") + '2FA-Schutz aktiv: Bitte 6-stelligen Authenticator-Code eingeben</div>' +
                   '<input id="loginTotpInp" class="tma-input" placeholder="6-stelliger 2FA-Code (z. B. 123456)" maxlength="6" inputmode="numeric" onkeydown="if(!event.isComposing&&event.keyCode!==229&&event.key===\\'Enter\\'){event.preventDefault();event.stopPropagation();submitWebLogin();}" style="padding:8px 10px;border-color:rgba(167,139,250,0.5);font-size:14px;letter-spacing:3px;font-weight:800;text-align:center" />' +
                 '</div>' +
-                '<button class="btn green" onclick="submitWebLogin()">' + uiIcoClient("key", "ui-ico-sm") + 'Einloggen</button>' +
+                '<button type="button" id="submitWebLoginBtn" class="btn green ui-inline" onclick="submitWebLogin(this)">' + uiIcoClient("key", "ui-ico-sm") + '<span>Einloggen</span></button>' +
                 '<div id="loginModalFeedback" style="font-size:12px;color:#f87171"></div>' +
               '</div>'
             )) +
@@ -2742,12 +2885,12 @@
             '<div class="ui-inline" style="font-size:13px;font-weight:800;color:var(--text);margin-bottom:6px">' + uiIcoClient("lock", "ui-ico-sm") + (u.hasPasswordAccount ? 'Username &amp; Passwort ändern' : 'Web-Zugang (Username &amp; Passwort) einrichten') + '</div>' +
             '<p style="font-size:11.5px;color:var(--muted);margin-bottom:10px">Ermöglicht den bequemen Login im Browser und auf dem Smart-TV auch ohne Telegram auf dem Zweitgerät.</p>' +
             '<div style="display:flex;flex-direction:column;gap:8px">' +
-              '<input id="setAccUsernameInp" class="tma-input" value="' + esc(u.customUsername || u.tgUsername || '') + '" placeholder="Gewünschter Username (3–32 Zeichen)" onkeydown="if(!event.isComposing&&event.keyCode!==229&&event.key===\\'Enter\\'){event.preventDefault();event.stopPropagation();const p=document.getElementById(\\'setAccPasswordInp\\');if(p&&!p.value){if(typeof shouldUseAutoSpatialFocusClient===\\'function\\'&&shouldUseAutoSpatialFocusClient()&&typeof jumpSpatialFocus===\\'function\\')jumpSpatialFocus(p,false);p.focus();}else submitSaveAccountCredentials();}" style="padding:8px 10px;font-size:13px" />' +
+              '<input id="setAccUsernameInp" class="tma-input" value="' + esc(u.customUsername || u.tgUsername || '') + '" placeholder="Gewünschter Username (3–32 Zeichen)" onkeydown="if(!event.isComposing&&event.keyCode!==229&&event.key===\\'Enter\\'){event.preventDefault();event.stopPropagation();const p=document.getElementById(\\'setAccPasswordInp\\');if(p&&!p.value){if(typeof shouldUseAutoSpatialFocusClient===\\'function\\'&&shouldUseAutoSpatialFocusClient()&&typeof jumpSpatialFocus===\\'function\\')jumpSpatialFocus(p,false);p.focus();}else submitSaveAccountCredentials(document.getElementById(\\'saveAccCredsBtn\\'));}" style="padding:8px 10px;font-size:13px" />' +
               '<div style="display:flex;gap:6px;align-items:center">' +
-                '<input id="setAccPasswordInp" class="tma-input" type="password" placeholder="Neues sicheres Passwort (mind. 6 Zeichen)" onkeydown="if(!event.isComposing&&event.keyCode!==229&&event.key===\\'Enter\\'){event.preventDefault();event.stopPropagation();submitSaveAccountCredentials();}" style="flex:1;padding:8px 10px;font-size:13px" />' +
+                '<input id="setAccPasswordInp" class="tma-input" type="password" placeholder="Neues sicheres Passwort (mind. 6 Zeichen)" onkeydown="if(!event.isComposing&&event.keyCode!==229&&event.key===\\'Enter\\'){event.preventDefault();event.stopPropagation();submitSaveAccountCredentials(document.getElementById(\\'saveAccCredsBtn\\'));}" style="flex:1;padding:8px 10px;font-size:13px" />' +
                 '<button type="button" class="btn" aria-pressed="false" aria-label="Passwort ein-/ausblenden" style="padding:8px 10px" onclick="togglePasswordVisibilityClient(\\'setAccPasswordInp\\',this)" title="Passwort ein-/ausblenden">' + uiIcoClient("eye", "ui-ico-sm") + '</button>' +
               '</div>' +
-              '<button class="btn purple" onclick="submitSaveAccountCredentials()">' + uiIcoClient("save", "ui-ico-sm") + 'Zugangsdaten speichern</button>' +
+              '<button type="button" id="saveAccCredsBtn" class="btn purple ui-inline" onclick="submitSaveAccountCredentials(this)">' + uiIcoClient("save", "ui-ico-sm") + '<span>Zugangsdaten speichern</span></button>' +
               '<div id="setAccFeedback" style="font-size:12px;color:#fbbf24"></div>' +
             '</div>' +
           '</div>';
@@ -2762,12 +2905,12 @@
             '<p style="font-size:11.5px;color:var(--muted);margin-bottom:10px">Zusätzlicher Schutz per 6-stelligem Einmalcode (Google Authenticator, Authy, 1Password, Apple Passwörter).</p>' +
             (u.totpEnabled ? (
               '<div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">' +
-                '<input id="disable2faCodeInp" class="tma-input" placeholder="6-stelliger 2FA-Code zur Bestätigung" maxlength="6" inputmode="numeric" onkeydown="if(!event.isComposing&&event.keyCode!==229&&event.key===\\'Enter\\'){event.preventDefault();event.stopPropagation();disable2faProtection();}" style="padding:7px 10px;font-size:12.5px;width:230px" />' +
-                '<button class="btn danger" onclick="disable2faProtection()">' + uiIcoClient("unlock", "ui-ico-sm") + '2FA deaktivieren</button>' +
+                '<input id="disable2faCodeInp" class="tma-input" placeholder="6-stelliger 2FA-Code zur Bestätigung" maxlength="6" inputmode="numeric" onkeydown="if(!event.isComposing&&event.keyCode!==229&&event.key===\\'Enter\\'){event.preventDefault();event.stopPropagation();disable2faProtection(document.getElementById(\\'disable2faBtn\\'));}" style="padding:7px 10px;font-size:12.5px;width:230px" />' +
+                '<button type="button" id="disable2faBtn" class="btn danger ui-inline" onclick="disable2faProtection(this)">' + uiIcoClient("unlock", "ui-ico-sm") + '<span>2FA deaktivieren</span></button>' +
               '</div>'
             ) : (
               '<div>' +
-                '<button class="btn blue" onclick="start2faQrSetup()">' + uiIcoClient("phone", "ui-ico-sm") + '2FA mit QR-Code einrichten</button>' +
+                '<button type="button" id="start2faSetupBtn" class="btn blue ui-inline" onclick="start2faQrSetup(this)">' + uiIcoClient("phone", "ui-ico-sm") + '<span>2FA mit QR-Code einrichten</span></button>' +
                 '<div id="totpSetupMount" style="margin-top:10px"></div>' +
               '</div>'
             )) +

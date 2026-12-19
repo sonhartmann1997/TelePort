@@ -1364,4 +1364,106 @@ object TeleportCryptoV2 {
         }
         throw SecurityException("WRAPPED_USER_KEY_PAYLOAD_INVALID")
     }
+
+    const val BYO_PAIRING_PAYLOAD_BYTES = 64
+    const val BYO_PAIRING_PAYLOAD_VERSION: Byte = 0x01
+    const val KEY_SLOT_PAIR_BYO_TG_API = "pair-byo-tg-api"
+
+    /**
+     * Redacted container for optional Phone -> Fire TV BYO Telegram API transfer during SAS pairing.
+     * Strictly contains ONLY user-entered BYO `api_id` & `api_hash` — NEVER `user_psk`.
+     */
+    class ByoTgApiTransferPayload(
+        val apiId: Int,
+        val apiHash: String
+    ) {
+        override fun toString(): String = "ByoTgApiTransferPayload[REDACTED]"
+    }
+
+    /**
+     * Fixed-size 64-byte binary layout for E2EE BYO Telegram API transfer:
+     * `[0x01 (1B) || api_id uint32 BE (4B) || api_hash lowercase ASCII hex (32B) || zero_pad (27B)]`
+     */
+    fun encodeByoTgApiTransferPayload(apiId: Int, apiHash: String): ByteArray {
+        require(TeleportKeystoreVault.isValidTgApiId(apiId)) { "Invalid BYO Telegram api_id" }
+        val cleanHash = TeleportKeystoreVault.normalizeValidTgApiHash(apiHash)?.lowercase()
+            ?: throw IllegalArgumentException("Invalid BYO Telegram api_hash")
+        val hashAscii = cleanHash.toByteArray(Charsets.US_ASCII)
+        require(hashAscii.size == 32) { "Invalid BYO Telegram api_hash length" }
+        val out = ByteArray(BYO_PAIRING_PAYLOAD_BYTES) // zero-filled (27B trailing padding = 0x00)
+        out[0] = BYO_PAIRING_PAYLOAD_VERSION
+        ByteBuffer.wrap(out, 1, 4).order(ByteOrder.BIG_ENDIAN).putInt(apiId)
+        System.arraycopy(hashAscii, 0, out, 5, 32)
+        Arrays.fill(hashAscii, 0.toByte())
+        return out
+    }
+
+    fun decodeByoTgApiTransferPayload(raw: ByteArray): ByoTgApiTransferPayload {
+        if (raw.size != BYO_PAIRING_PAYLOAD_BYTES || raw[0] != BYO_PAIRING_PAYLOAD_VERSION) {
+            throw SecurityException("BYO_PAIRING_PAYLOAD_INVALID")
+        }
+        var padOr = 0
+        for (i in 37 until BYO_PAIRING_PAYLOAD_BYTES) {
+            padOr = padOr or (raw[i].toInt() and 0xFF)
+        }
+        if (padOr != 0) {
+            throw SecurityException("BYO_PAIRING_PAYLOAD_NON_ZERO_PADDING")
+        }
+        val apiId = ByteBuffer.wrap(raw, 1, 4).order(ByteOrder.BIG_ENDIAN).int
+        if (!TeleportKeystoreVault.isValidTgApiId(apiId)) {
+            throw SecurityException("BYO_PAIRING_PAYLOAD_INVALID_API_ID")
+        }
+        val hashStr = String(raw, 5, 32, Charsets.US_ASCII)
+        if (!HEX_32_LOWER_REGEX.matches(hashStr)) {
+            throw SecurityException("BYO_PAIRING_PAYLOAD_INVALID_API_HASH")
+        }
+        return ByoTgApiTransferPayload(apiId = apiId, apiHash = hashStr)
+    }
+
+    fun wrapByoTgApiEnvelopeV2(
+        apiId: Int,
+        apiHash: String,
+        recipientEncPubB64u: String,
+        pairPsk32: ByteArray,
+        userHash: String,
+        deviceId: String
+    ): String {
+        val plaintext = encodeByoTgApiTransferPayload(apiId, apiHash)
+        return try {
+            wrapKeyEnvelopeV2(
+                plaintextKeyBytes = plaintext,
+                recipientEncPubB64u = recipientEncPubB64u,
+                activePsk32 = pairPsk32,
+                userHash = userHash,
+                deviceId = deviceId,
+                keySlot = KEY_SLOT_PAIR_BYO_TG_API
+            )
+        } finally {
+            Arrays.fill(plaintext, 0.toByte())
+        }
+    }
+
+    fun unwrapByoTgApiEnvelopeV2(
+        envelopeB64u: String,
+        recipientEncPriv32: ByteArray,
+        pairPsk32: ByteArray,
+        userHash: String,
+        deviceId: String
+    ): ByoTgApiTransferPayload {
+        val plaintext = unwrapKeyEnvelopeV2(
+            envelopeB64u = envelopeB64u,
+            recipientEncPriv32 = recipientEncPriv32,
+            activePsk32 = pairPsk32,
+            userHash = userHash,
+            deviceId = deviceId,
+            keySlot = KEY_SLOT_PAIR_BYO_TG_API,
+            expectedPlaintextLength = BYO_PAIRING_PAYLOAD_BYTES
+        )
+        return try {
+            decodeByoTgApiTransferPayload(plaintext)
+        } finally {
+            Arrays.fill(plaintext, 0.toByte())
+        }
+    }
 }
+

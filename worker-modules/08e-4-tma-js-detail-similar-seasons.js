@@ -97,7 +97,13 @@
             if (items.length === 0) {
               items = buildLocalV1SimilarItemsClient();
             }
-          } else {
+          } else if (state.settings?.onlyVipStreams) {
+            const localVipSim = buildLocalV1SimilarItemsClient();
+            if (localVipSim.length >= 4) {
+              items = localVipSim;
+            }
+          }
+          if (items.length === 0 && !(isZeroWorkerSimilar || useDirectLocalSimilar || window._tpServerDetailsUnavailable || state._v1OnlyDiscoverMode || state._v1OnlySearchMode)) {
             try {
               const r = typeof fetchSimilarDedupClient === "function"
                 ? await fetchSimilarDedupClient(type, id, onlyVipFlag)
@@ -336,6 +342,11 @@
         const originId = state.activeDetails ? String(state.activeDetails.id || "") : "";
         const originType = state.activeDetails ? resolveAdjacentCandidateTypeCodeClient(state.activeDetails) : "";
         triggerTmaHapticClient("selection");
+        const isTvInstantAdj = Boolean(typeof window.isCurrentDeviceTvModeClient === "function" && window.isCurrentDeviceTvModeClient());
+        if (isTvInstantAdj) {
+          openDetails(adj.typeCode, adj.id, false, adj.title, adj.poster_path);
+          return;
+        }
         const stageEl = document.getElementById("detailHeroStageEl");
         const bodyEl = document.querySelector("#modalRoot .detail-content-body");
         if (stageEl) {
@@ -1723,7 +1734,7 @@
             Number(e.episode_number) === Number(prog.episode) &&
             Array.isArray(e.files) && e.files.length > 0
           );
-          if (!targetEp && Number(loadedSeasonNum) !== progSeasonNum) {
+          if (!targetEp && (Number(loadedSeasonNum) !== progSeasonNum || episodes.length === 0)) {
             const progSeasonAllFile = (Array.isArray(d.allStreamFiles) ? d.allStreamFiles : []).find(f =>
               f && f.telegram_file_id && !isTelePortV1ArchiveFileClient(f) &&
               Number(f.season_number ?? 1) === progSeasonNum &&

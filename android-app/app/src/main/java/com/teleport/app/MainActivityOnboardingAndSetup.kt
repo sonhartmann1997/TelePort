@@ -50,6 +50,7 @@ import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.Button
+import android.widget.CheckBox
 import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.HorizontalScrollView
@@ -188,9 +189,366 @@ internal fun MainActivity.hidePairingOverlay() {
     updateSensitiveOverlayFlagSecure()
     updateKeepScreenOnFlag()
     updateStatusBarVisibility()
-    if (isWebViewInitialized() && setupOverlay.visibility != View.VISIBLE) {
-        webView.requestFocus()
+    if (!::setupOverlay.isInitialized || setupOverlay.visibility != View.VISIBLE) {
+        restoreFocusAfterNativeOverlay()
     }
+}
+
+/**
+ * Central plain-German dialog router for critical onboarding/pairing/sync errors:
+ * - `TOFU_ADMIN_KEY_MISMATCH`: displays both 8-char fingerprints + 2-step reset
+ * - `BOOTSTRAP_ALREADY_COMPLETED`: explains existing primary device & routes to QR/SAS pairing
+ * - `D1_DAILY_WRITE_LIMIT_EXCEEDED`: explains 01:00 MEZ reset & offline fallback
+ */
+internal fun MainActivity.handleOnboardingTranslatedError(
+    translated: TeleportErrorTranslator.TranslatedError,
+    preferredOrigin: String? = null,
+    onAfterTofuReset: (() -> Unit)? = null
+): Boolean {
+    return when (translated.errorCode) {
+        TeleportErrorTranslator.CODE_TOFU_ADMIN_KEY_MISMATCH -> {
+            showTofuAdminKeyMismatchDialog(
+                pinnedFingerprint8 = translated.pinnedFingerprint8,
+                serverFingerprint8 = translated.serverFingerprint8,
+                onResetCompleted = onAfterTofuReset
+            )
+            true
+        }
+        TeleportErrorTranslator.CODE_BOOTSTRAP_ALREADY_COMPLETED -> {
+            showBootstrapAlreadyCompletedDialog(preferredOrigin = preferredOrigin)
+            true
+        }
+        TeleportErrorTranslator.CODE_D1_DAILY_WRITE_LIMIT_EXCEEDED -> {
+            showD1WriteLimitExceededDialog()
+            true
+        }
+        else -> false
+    }
+}
+
+/**
+ * Plain-German Fire-TV & Mobile 2-Step TOFU Admin Key Mismatch Dialog.
+ * Displays BOTH 8-character fingerprints (locally pinned vs. incoming server key) in high-contrast
+ * Monospace and requires an explicit 2-step confirmation before resetting the local TOFU pin off-main-thread.
+ */
+internal fun MainActivity.showTofuAdminKeyMismatchDialog(
+    pinnedFingerprint8: String?,
+    serverFingerprint8: String?,
+    onResetCompleted: (() -> Unit)? = null
+) {
+    if (isFinishing || isDestroyed) return
+    rememberFocusBeforeNativeOverlay()
+    val dialog = AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert).create()
+    val isTv = isTvPlatform()
+    val scroll = ScrollView(this).apply { isFillViewport = true }
+    val container = LinearLayout(this).apply {
+        orientation = LinearLayout.VERTICAL
+        background = GradientDrawable().apply {
+            setColor(Color.parseColor("#0F172A"))
+            cornerRadius = dp(16).toFloat()
+            setStroke(dp(2), Color.parseColor("#EF4444"))
+        }
+        setPadding(dp(22), dp(20), dp(22), dp(20))
+    }
+    scroll.addView(container)
+
+    val btnLp = { topGap: Int ->
+        LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply { topMargin = topGap }
+    }
+
+    val titleView = TextView(this).apply {
+        text = "⚠️ Server-Admin-Schlüssel geändert (TOFU)"
+        setTextColor(Color.parseColor("#FCA5A5"))
+        textSize = if (isTv) 21f else 19f
+        typeface = Typeface.DEFAULT_BOLD
+    }
+    val descView = TextView(this).apply {
+        text = "Der kryptografische Admin-Schlüssel dieses Servers stimmt nicht mehr mit dem lokal gespeicherten Sicherheits-Pin überein. Das passiert bei einem bewussten Server-Wechsel oder bei einer Manipulation. Vergleiche beide 8-stelligen Fingerprints sorgfältig:"
+        setTextColor(Color.parseColor("#E2E8F0"))
+        textSize = if (isTv) 15f else 14f
+        setPadding(0, dp(10), 0, dp(12))
+    }
+
+    val fpCard = LinearLayout(this).apply {
+        orientation = LinearLayout.VERTICAL
+        background = GradientDrawable().apply {
+            setColor(Color.parseColor("#060A14"))
+            cornerRadius = dp(12).toFloat()
+            setStroke(dp(1), Color.parseColor("#7F1D1D"))
+        }
+        setPadding(dp(14), dp(12), dp(14), dp(12))
+    }
+    val pinnedSafe = pinnedFingerprint8?.trim()?.ifEmpty { "—" } ?: "—"
+    val serverSafe = serverFingerprint8?.trim()?.ifEmpty { "—" } ?: "—"
+    val pinnedRow = TextView(this).apply {
+        text = "Lokal gespeichert (Alt):   $pinnedSafe…"
+        setTextColor(Color.parseColor("#FBBF24"))
+        textSize = if (isTv) 17f else 15.5f
+        typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
+    }
+    val serverRow = TextView(this).apply {
+        text = "Neuer Server (Empfangen): $serverSafe…"
+        setTextColor(Color.parseColor("#38BDF8"))
+        textSize = if (isTv) 17f else 15.5f
+        typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
+        setPadding(0, dp(8), 0, 0)
+    }
+    fpCard.addView(pinnedRow)
+    fpCard.addView(serverRow)
+
+    val step1Box = LinearLayout(this).apply {
+        orientation = LinearLayout.VERTICAL
+        layoutParams = btnLp(dp(14))
+    }
+    val step2Box = LinearLayout(this).apply {
+        orientation = LinearLayout.VERTICAL
+        visibility = View.GONE
+        background = GradientDrawable().apply {
+            setColor(Color.parseColor("#2A1215"))
+            cornerRadius = dp(12).toFloat()
+            setStroke(dp(2), Color.parseColor("#F87171"))
+        }
+        setPadding(dp(14), dp(12), dp(14), dp(12))
+        layoutParams = btnLp(dp(14))
+    }
+
+    val step2Warn = TextView(this).apply {
+        text = "Bestätigung erforderlich (Schritt 2 von 2):\nDer gespeicherte TOFU-Pin, die aktive Sitzung und lokale Schlüssel werden sauber entfernt, damit du dieses Gerät mit dem neuen Server neu koppeln kannst."
+        setTextColor(Color.parseColor("#FECACA"))
+        textSize = if (isTv) 14.5f else 13.5f
+        setPadding(0, 0, 0, dp(10))
+    }
+
+    var suppressFocusRestoreOnDismiss = false
+    val step2ConfirmBtn = createCinemaButton("Ja, TOFU-Pin endgültig zurücksetzen (Schritt 2/2)", primary = true) {
+        // Executed inside click below after disabling button
+    }
+    val step2BackBtn = createCinemaButton("← Zurück (Nicht zurücksetzen)", primary = false) {
+        step2Box.visibility = View.GONE
+        step1Box.visibility = View.VISIBLE
+        step1Box.getChildAt(0)?.requestFocus()
+    }
+    step2ConfirmBtn.setOnClickListener {
+        step2ConfirmBtn.isEnabled = false
+        step2BackBtn.isEnabled = false
+        step2ConfirmBtn.text = "Setze lokalen TOFU-Pin zurück …"
+        activityScope.launch {
+            val resetResult = withContext(Dispatchers.IO) {
+                runCatching {
+                    keystoreVault.clearSessionAndKeys(preserveDeviceIdentity = true)
+                    keystoreVault.resetTofuPinForServerSwitch()
+                }
+            }
+            if (isFinishing || isDestroyed) return@launch
+            resetResult.onSuccess {
+                cachedPairedKeyringState = false
+                notifyWebViewNativeStatusChanged()
+                if (onResetCompleted != null) {
+                    suppressFocusRestoreOnDismiss = true
+                }
+                dialog.dismiss()
+                Toast.makeText(
+                    this@showTofuAdminKeyMismatchDialog,
+                    "TOFU-Pin zurückgesetzt ✓ – du kannst dich jetzt neu verbinden.",
+                    Toast.LENGTH_LONG
+                ).show()
+                onResetCompleted?.invoke()
+            }.onFailure { err ->
+                step2ConfirmBtn.isEnabled = true
+                step2BackBtn.isEnabled = true
+                step2ConfirmBtn.text = "Ja, TOFU-Pin endgültig zurücksetzen (Schritt 2/2)"
+                val tr = TeleportErrorTranslator.translateThrowable(err)
+                Toast.makeText(this@showTofuAdminKeyMismatchDialog, tr.userMessage, Toast.LENGTH_LONG).show()
+            }
+        }
+    }
+    step2Box.addView(step2Warn)
+    step2Box.addView(step2ConfirmBtn, btnLp(0))
+    step2Box.addView(step2BackBtn, btnLp(dp(8)))
+    chainVerticalFocusOrder(listOf(step2ConfirmBtn, step2BackBtn))
+
+    val step1ResetBtn = createCinemaButton("Alten lokalen TOFU-Pin zurücksetzen (Schritt 1/2)", primary = true) {
+        step1Box.visibility = View.GONE
+        step2Box.visibility = View.VISIBLE
+        step2ConfirmBtn.requestFocus()
+    }
+    val step1ServerBtn = createCinemaButton("Server-URL prüfen / ändern", primary = false) {
+        suppressFocusRestoreOnDismiss = true
+        dialog.dismiss()
+        showServerSetupScreen(canCancel = configuredServerOrigin != null)
+    }
+    val step1CancelBtn = createCinemaButton("Abbrechen (Pin behalten)", primary = false) {
+        dialog.dismiss()
+    }
+    step1Box.addView(step1ResetBtn, btnLp(0))
+    step1Box.addView(step1ServerBtn, btnLp(dp(8)))
+    step1Box.addView(step1CancelBtn, btnLp(dp(8)))
+    chainVerticalFocusOrder(listOf(step1ResetBtn, step1ServerBtn, step1CancelBtn))
+
+    container.addView(titleView)
+    container.addView(descView)
+    container.addView(fpCard)
+    container.addView(step1Box)
+    container.addView(step2Box)
+
+    dialog.setOnDismissListener {
+        if (!suppressFocusRestoreOnDismiss) {
+            restoreFocusAfterNativeOverlay()
+        }
+    }
+    dialog.setView(scroll)
+    dialog.show()
+    configureResponsiveDialogWindow(dialog)
+    step1CancelBtn.requestFocus()
+}
+
+internal fun MainActivity.showBootstrapAlreadyCompletedDialog(preferredOrigin: String? = null) {
+    if (isFinishing || isDestroyed) return
+    rememberFocusBeforeNativeOverlay()
+    val dialog = AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert).create()
+    val isTv = isTvPlatform()
+    val scroll = ScrollView(this).apply { isFillViewport = true }
+    val container = LinearLayout(this).apply {
+        orientation = LinearLayout.VERTICAL
+        background = GradientDrawable().apply {
+            setColor(Color.parseColor("#0F172A"))
+            cornerRadius = dp(16).toFloat()
+            setStroke(dp(2), Color.parseColor("#38BDF8"))
+        }
+        setPadding(dp(22), dp(20), dp(22), dp(20))
+    }
+    scroll.addView(container)
+
+    val btnLp = { topGap: Int ->
+        LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply { topMargin = topGap }
+    }
+
+    val titleView = TextView(this).apply {
+        text = "Erstgerät bereits registriert"
+        setTextColor(Color.WHITE)
+        textSize = if (isTv) 21f else 19f
+        typeface = Typeface.DEFAULT_BOLD
+    }
+    val msgView = TextView(this).apply {
+        text = "${TeleportErrorTranslator.MSG_BOOTSTRAP_ALREADY_COMPLETED}\n\n" +
+            "• Zweitgerät / Fire TV: Wähle „Per QR-/SAS-Code koppeln“ und gib dieses Gerät auf deinem Hauptgerät frei.\n" +
+            "• Altes Hauptgerät verloren? Lass deinen Admin das alte Gerät widerrufen oder einen neuen TPKEY1 ausstellen."
+        setTextColor(Color.parseColor("#E2E8F0"))
+        textSize = if (isTv) 15f else 14f
+        setPadding(0, dp(10), 0, dp(14))
+    }
+
+    var suppressFocusRestoreOnDismiss = false
+    val pairBtn = createCinemaButton("Per QR-/SAS-Code mit Hauptgerät koppeln", primary = true) {
+        suppressFocusRestoreOnDismiss = true
+        dialog.dismiss()
+        if (!preferredOrigin.isNullOrBlank()) {
+            configuredServerOrigin = ServerConfigStore.extractOrigin(preferredOrigin) ?: configuredServerOrigin
+        }
+        showNativeSasPairingOverlay(autoAdvanceToTdlibQr = true, autoAdvanceToInitialSync = true)
+    }
+    val setupBtn = createCinemaButton("Server-Einstellungen öffnen", primary = false) {
+        suppressFocusRestoreOnDismiss = true
+        dialog.dismiss()
+        showServerSetupScreen(canCancel = configuredServerOrigin != null)
+    }
+    val closeBtn = createCinemaButton("Schließen", primary = false) {
+        dialog.dismiss()
+    }
+    chainVerticalFocusOrder(listOf(pairBtn, setupBtn, closeBtn))
+
+    container.addView(titleView)
+    container.addView(msgView)
+    container.addView(pairBtn, btnLp(0))
+    container.addView(setupBtn, btnLp(dp(8)))
+    container.addView(closeBtn, btnLp(dp(8)))
+
+    dialog.setOnDismissListener {
+        if (!suppressFocusRestoreOnDismiss) {
+            restoreFocusAfterNativeOverlay()
+        }
+    }
+    dialog.setView(scroll)
+    dialog.show()
+    configureResponsiveDialogWindow(dialog)
+    pairBtn.requestFocus()
+}
+
+internal fun MainActivity.showD1WriteLimitExceededDialog() {
+    if (isFinishing || isDestroyed) return
+    rememberFocusBeforeNativeOverlay()
+    val dialog = AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert).create()
+    val isTv = isTvPlatform()
+    val scroll = ScrollView(this).apply { isFillViewport = true }
+    val container = LinearLayout(this).apply {
+        orientation = LinearLayout.VERTICAL
+        background = GradientDrawable().apply {
+            setColor(Color.parseColor("#0F172A"))
+            cornerRadius = dp(16).toFloat()
+            setStroke(dp(2), Color.parseColor("#F59E0B"))
+        }
+        setPadding(dp(22), dp(20), dp(22), dp(20))
+    }
+    scroll.addView(container)
+
+    val btnLp = { topGap: Int ->
+        LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply { topMargin = topGap }
+    }
+
+    val titleView = TextView(this).apply {
+        text = "⏳ Cloudflare D1-Tageslimit erreicht"
+        setTextColor(Color.parseColor("#FBBF24"))
+        textSize = if (isTv) 21f else 19f
+        typeface = Typeface.DEFAULT_BOLD
+    }
+    val msgView = TextView(this).apply {
+        text = "${TeleportErrorTranslator.MSG_D1_DAILY_WRITE_LIMIT_EXCEEDED}\n\n" +
+            "Schreibende Aktionen (z. B. neue Kopplungen, Fortschritts-Updates oder Sync-Marker) sind ab 01:00 Uhr MEZ automatisch wieder frei. Deine lokale Mediathek und bereits geladene Filme funktionieren ohne Server weiter."
+        setTextColor(Color.parseColor("#E2E8F0"))
+        textSize = if (isTv) 15f else 14f
+        setPadding(0, dp(10), 0, dp(14))
+    }
+
+    var suppressFocusRestoreOnDismiss = false
+    val offlineBtn = createCinemaButton("Lokale Offline-Bibliothek nutzen", primary = true) {
+        dialog.dismiss()
+        hidePairingOverlay()
+        loadLocalOfflineShellGui(forceBuiltinOfflineGui = false)
+    }
+    val statusBtn = createCinemaButton("System-Status (4-Punkte-Ampel) prüfen", primary = false) {
+        suppressFocusRestoreOnDismiss = true
+        dialog.dismiss()
+        openNativeStatusAmpelDialog()
+    }
+    val closeBtn = createCinemaButton("Schließen", primary = false) {
+        dialog.dismiss()
+    }
+    chainVerticalFocusOrder(listOf(offlineBtn, statusBtn, closeBtn))
+
+    container.addView(titleView)
+    container.addView(msgView)
+    container.addView(offlineBtn, btnLp(0))
+    container.addView(statusBtn, btnLp(dp(8)))
+    container.addView(closeBtn, btnLp(dp(8)))
+
+    dialog.setOnDismissListener {
+        if (!suppressFocusRestoreOnDismiss) {
+            restoreFocusAfterNativeOverlay()
+        }
+    }
+    dialog.setView(scroll)
+    dialog.show()
+    configureResponsiveDialogWindow(dialog)
+    offlineBtn.requestFocus()
 }
 
 /**
@@ -211,6 +569,7 @@ internal fun MainActivity.showNativeSasPairingOverlay(
     }
     configuredServerOrigin = origin
 
+    rememberFocusBeforeNativeOverlay()
     pairingPollJob?.cancel()
     setupOverlay.visibility = View.GONE
     pairingOverlay.removeAllViews()
@@ -223,7 +582,7 @@ internal fun MainActivity.showNativeSasPairingOverlay(
     val outer = LinearLayout(this).apply {
         orientation = LinearLayout.VERTICAL
         gravity = Gravity.CENTER
-        setPadding(dp(if (isTv) 24 else 16), dp(20), dp(if (isTv) 24 else 16), dp(24))
+        setPadding(dp(if (isTv) 20 else 16), dp(16), dp(if (isTv) 20 else 16), dp(20))
         layoutParams = ViewGroup.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT,
             ViewGroup.LayoutParams.WRAP_CONTENT
@@ -239,7 +598,7 @@ internal fun MainActivity.showNativeSasPairingOverlay(
         }
         setPadding(dp(if (isTv) 24 else 18), dp(20), dp(if (isTv) 24 else 18), dp(20))
         layoutParams = LinearLayout.LayoutParams(
-            if (isTv) dp(760) else LinearLayout.LayoutParams.MATCH_PARENT,
+            if (isTv) minOf(dp(780), (resources.displayMetrics.widthPixels * 0.90f).toInt()) else LinearLayout.LayoutParams.MATCH_PARENT,
             LinearLayout.LayoutParams.WRAP_CONTENT
         )
     }
@@ -256,7 +615,7 @@ internal fun MainActivity.showNativeSasPairingOverlay(
     val descView = TextView(this).apply {
         text = "Scanne den QR-Code mit deinem bereits angemeldeten Smartphone (oder gib den Code dort ein) und vergleiche den 5-stelligen SAS-Sicherheitscode."
         setTextColor(Color.parseColor("#CBD5E1"))
-        textSize = 14f
+        textSize = if (isTv) 15f else 14f
         setPadding(0, 0, 0, dp(14))
     }
 
@@ -291,34 +650,36 @@ internal fun MainActivity.showNativeSasPairingOverlay(
     val pairingCodeView = TextView(this).apply {
         text = "Code wird angefordert …"
         setTextColor(Color.WHITE)
-        textSize = 19f
-        typeface = Typeface.MONOSPACE
+        textSize = if (isTv) 20f else 19f
+        typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
     }
 
     val sasLabelView = TextView(this).apply {
         text = "5-stelliger SAS-Vergleichscode:"
         setTextColor(Color.parseColor("#94A3B8"))
-        textSize = 13f
-        setPadding(0, dp(10), 0, dp(4))
+        textSize = if (isTv) 14f else 13f
+        setPadding(0, dp(10), 0, dp(6))
     }
 
     val sasBadgeView = TextView(this).apply {
-        text = "— — — — —"
-        setTextColor(Color.parseColor("#34D399"))
-        textSize = 28f
-        typeface = Typeface.MONOSPACE
+        text = MainActivity.formatSasCodeForDisplay(null)
+        setTextColor(Color.WHITE)
+        textSize = if (isTv) 36f else 30f
+        typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
+        gravity = Gravity.CENTER
+        letterSpacing = 0.08f
         background = GradientDrawable().apply {
-            setColor(Color.parseColor("#052E16"))
-            cornerRadius = dp(10).toFloat()
-            setStroke(dp(1), Color.parseColor("#10B981"))
+            setColor(Color.parseColor("#064E3B"))
+            cornerRadius = dp(12).toFloat()
+            setStroke(dp(3), Color.parseColor("#34D399"))
         }
-        setPadding(dp(14), dp(8), dp(14), dp(8))
+        setPadding(dp(16), dp(12), dp(16), dp(12))
     }
 
     val statusHintView = TextView(this).apply {
         text = "Verbinde mit $origin …"
         setTextColor(Color.parseColor("#38BDF8"))
-        textSize = 13.5f
+        textSize = if (isTv) 14.5f else 13.5f
         setPadding(0, dp(10), 0, 0)
     }
 
@@ -350,6 +711,16 @@ internal fun MainActivity.showNativeSasPairingOverlay(
         visibility = View.GONE
     }
 
+    val pairingByoBtn = createCinemaButton(
+        "Eigene Telegram API-Daten (BYO) eingeben",
+        primary = false
+    ) {
+        showNativeTdlibQrOverlay()
+    }.apply {
+        val waitingByo = TelePortApplication.tdLibManager(this@showNativeSasPairingOverlay).authUiState.value is TdLibManager.AuthUiState.WaitingForApiCredentials
+        visibility = if (waitingByo) View.VISIBLE else View.GONE
+    }
+
     val btnRow = LinearLayout(this).apply {
         orientation = if (isTv) LinearLayout.HORIZONTAL else LinearLayout.VERTICAL
         gravity = Gravity.START
@@ -377,6 +748,7 @@ internal fun MainActivity.showNativeSasPairingOverlay(
         ).apply { topMargin = topGap }
     }
 
+    var inviteCodeBtnRef: Button? = null
     if (isTv) {
         btnRow.addView(refreshCodeBtn)
         btnRow.addView(spaceView(dp(10)))
@@ -387,11 +759,36 @@ internal fun MainActivity.showNativeSasPairingOverlay(
         val inviteCodeBtn = createCinemaButton("Einladungs-Code (TPKEY1) eingeben", primary = false) {
             showNativeInviteCodeDialog(preferredOrigin = origin)
         }
+        inviteCodeBtnRef = inviteCodeBtn
         btnRow.addView(refreshCodeBtn, fullWidthLp(0))
         btnRow.addView(inviteCodeBtn, fullWidthLp(dp(10)))
         btnRow.addView(backToStep1Btn, fullWidthLp(dp(10)))
         btnRow.addView(skipOrCloseBtn, fullWidthLp(dp(10)))
     }
+    fun refreshPairingFocusOrder() {
+        if (isTv) {
+            val rowButtons = listOf(refreshCodeBtn, backToStep1Btn, skipOrCloseBtn)
+            chainHorizontalFocusOrder(rowButtons)
+            val extraButtons = listOf(pairingBotStartBtn, pairingOfflineBtn, pairingByoBtn)
+            chainVerticalFocusOrder(extraButtons + listOf(refreshCodeBtn))
+            val lastVisibleExtra = extraButtons.lastOrNull { it.visibility == View.VISIBLE }
+            val upId = lastVisibleExtra?.id ?: View.NO_ID
+            backToStep1Btn.nextFocusUpId = upId
+            skipOrCloseBtn.nextFocusUpId = upId
+        } else {
+            val order = buildList {
+                add(pairingBotStartBtn)
+                add(pairingOfflineBtn)
+                add(pairingByoBtn)
+                add(refreshCodeBtn)
+                inviteCodeBtnRef?.let { add(it) }
+                add(backToStep1Btn)
+                add(skipOrCloseBtn)
+            }
+            chainVerticalFocusOrder(order)
+        }
+    }
+    refreshPairingFocusOrder()
 
     card.addView(threeStepHeader)
     card.addView(titleView)
@@ -399,6 +796,7 @@ internal fun MainActivity.showNativeSasPairingOverlay(
     card.addView(contentRow)
     card.addView(pairingBotStartBtn, fullWidthLp(dp(12)))
     card.addView(pairingOfflineBtn, fullWidthLp(dp(8)))
+    card.addView(pairingByoBtn, fullWidthLp(dp(8)))
     card.addView(btnRow)
     outer.addView(card)
     pairingOverlay.addView(outer)
@@ -426,8 +824,7 @@ internal fun MainActivity.showNativeSasPairingOverlay(
                         statusHintView.text = "Warte auf QR-Scan vom Handy …"
                     }
                     is TeleportAuthClient.PairingPollState.SasReady -> {
-                        val spacedSas = pollState.sasCode.toCharArray().joinToString(" ")
-                        sasBadgeView.text = spacedSas
+                        sasBadgeView.text = MainActivity.formatSasCodeForDisplay(pollState.sasCode)
                         statusHintView.setTextColor(Color.parseColor("#34D399"))
                         statusHintView.text = "2. Handy erkannt! Bitte bestätige auf dem Handy, dass der 5-stellige SAS-Code exakt übereinstimmt."
                     }
@@ -435,10 +832,22 @@ internal fun MainActivity.showNativeSasPairingOverlay(
                         cachedPairedKeyringState = true
                         sasBadgeView.text = "✓ GEKOPPELT"
                         statusHintView.setTextColor(Color.parseColor("#34D399"))
-                        statusHintView.text = "Schlüsselbund (Key v${pollState.currentKeyVersion}) entschlüsselt & im Hardware-KeyStore gesichert!"
+                        val byoSuffix = if (pollState.byoCredentialsImported) {
+                            "\n✓ Eigene Telegram API-Daten (BYO) verschlüsselt vom Handy übernommen (TV bleibt Leaf 0x01)."
+                        } else {
+                            ""
+                        }
+                        statusHintView.text = "Schlüsselbund (Key v${pollState.currentKeyVersion}) entschlüsselt & im Hardware-KeyStore gesichert!$byoSuffix"
+                        if (pollState.byoCredentialsImported) {
+                            TelePortApplication.tdLibManager(this@showNativeSasPairingOverlay).ensureStartedAsync(origin)
+                        }
                         Toast.makeText(
                             this@showNativeSasPairingOverlay,
-                            "Kopplung erfolgreich! Starte Schritt 3: Erster Katalog-Sync …",
+                            if (pollState.byoCredentialsImported) {
+                                "Kopplung & BYO-API-Übertragung erfolgreich! Starte Schritt 3 …"
+                            } else {
+                                "Kopplung erfolgreich! Starte Schritt 3: Erster Katalog-Sync …"
+                            },
                             Toast.LENGTH_SHORT
                         ).show()
                         evaluateJsOnTrustedOrigin(
@@ -479,10 +888,23 @@ internal fun MainActivity.showNativeSasPairingOverlay(
             statusHintView.text = translated.userMessage
             pairingBotStartBtn.visibility = if (translated.showOpenBotStartButton) View.VISIBLE else View.GONE
             pairingOfflineBtn.visibility = if (translated.showOfflineFallbackHint) View.VISIBLE else View.GONE
-            if (translated.showOpenBotStartButton) {
-                pairingBotStartBtn.requestFocus()
-            } else {
-                refreshCodeBtn.requestFocus()
+            refreshPairingFocusOrder()
+            val openedDedicatedDialog = handleOnboardingTranslatedError(
+                translated = translated,
+                preferredOrigin = origin,
+                onAfterTofuReset = {
+                    showNativeSasPairingOverlay(
+                        autoAdvanceToTdlibQr = autoAdvanceToTdlibQr,
+                        autoAdvanceToInitialSync = autoAdvanceToInitialSync
+                    )
+                }
+            )
+            if (!openedDedicatedDialog) {
+                if (translated.showOpenBotStartButton) {
+                    pairingBotStartBtn.requestFocus()
+                } else {
+                    refreshCodeBtn.requestFocus()
+                }
             }
         }
     }
@@ -538,11 +960,21 @@ internal fun MainActivity.showNativeInviteCodeDialog(preferredOrigin: String? = 
                         reloadOrLoadActiveUrl()
                     }
                 } catch (err: Exception) {
-                    Toast.makeText(
-                        this@showNativeInviteCodeDialog,
-                        err.message ?: "Einladungs-Code ungültig.",
-                        Toast.LENGTH_LONG
-                    ).show()
+                    val translated = TeleportErrorTranslator.translateThrowable(
+                        throwable = err,
+                        fallbackBotUsername = authClient.getCachedBotUsername()
+                    )
+                    val handled = handleOnboardingTranslatedError(
+                        translated = translated,
+                        preferredOrigin = preferredOrigin ?: configuredServerOrigin
+                    )
+                    if (!handled) {
+                        Toast.makeText(
+                            this@showNativeInviteCodeDialog,
+                            translated.userMessage,
+                            Toast.LENGTH_LONG
+                        ).show()
+                    }
                 }
             }
         }
@@ -555,7 +987,8 @@ internal fun MainActivity.showNativeInviteCodeDialog(preferredOrigin: String? = 
 /**
  * Android Mobile only (`!isTvPlatform()`): FLAG_SECURE 2-step dialog to approve a 2nd device
  * (e.g. Fire TV or 2nd browser/PWA) by pasting its full V1.4 `#c=...&p=...&d=...&h=...` link,
- * verifying `TP_ENC_BIND` + 5-char SAS code, and transmitting `0x02` Leaf envelopes.
+ * verifying `TP_ENC_BIND` + 5-char SAS code, and transmitting `0x02` Leaf envelopes (plus optional
+ * E2EE BYO Telegram API credentials — TV stays strictly Leaf `0x01`, NEVER receives `user_psk`!).
  */
 internal fun MainActivity.showNativeApprovePairingDialog(preferredOrigin: String? = null) {
     if (isTvPlatform()) {
@@ -573,140 +1006,267 @@ internal fun MainActivity.showNativeApprovePairingDialog(preferredOrigin: String
         Toast.makeText(this, "Bitte zuerst eine gültige Server-URL verbinden.", Toast.LENGTH_LONG).show()
         return
     }
-    val hasPrimaryUserPsk = try {
-        val psk = keystoreVault.getUserPsk()
-        if (psk != null) {
-            Arrays.fill(psk, 0.toByte())
-            true
-        } else {
-            false
-        }
-    } catch (_e: Exception) {
-        false
-    }
-    if (!hasPrimaryUserPsk) {
-        Toast.makeText(
-            this,
-            "Dieses Handy hat noch keinen Einladungs-Schlüssel (TPKEY1). Bitte zuerst TPKEY1 importieren.",
-            Toast.LENGTH_LONG
-        ).show()
-        return
-    }
-
-    val input = EditText(this).apply {
-        hint = "https://…#c=K7M9P2X4&p=… (Kopplungs-Link vom 2. Gerät)"
-        inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
-        setSingleLine(false)
-        maxLines = 4
-        setPadding(dp(16), dp(12), dp(16), dp(12))
-    }
-    val dialog = AlertDialog.Builder(this)
-        .setTitle("TV / 2. Gerät freigeben (V1.4)")
-        .setMessage("Füge den vollständigen Kopplungs-Link (#c=…&p=…) vom 2. Gerät ein. Dein Handy prüft zuerst die Ed25519-Gerätesignatur (TP_ENC_BIND) und zeigt den 5-stelligen SAS-Code.")
-        .setView(input)
-        .setPositiveButton("Link prüfen & SAS anzeigen") { _, _ ->
-            val rawLink = input.text?.toString()?.trim().orEmpty()
-            input.text?.clear()
-            if (rawLink.isBlank()) {
-                Toast.makeText(this, "Bitte den vollständigen Kopplungs-Link einfügen.", Toast.LENGTH_SHORT).show()
-                return@setPositiveButton
-            }
-            val pairPskSecret = try {
-                authClient.extractPairPskSecretFromQrUri(rawLink)
-            } catch (err: Exception) {
-                Toast.makeText(
-                    this,
-                    err.message ?: "Kopplungs-Link ungültig (pair_psk im #fragment fehlt).",
-                    Toast.LENGTH_LONG
-                ).show()
-                return@setPositiveButton
-            }
-            val secretClosed = java.util.concurrent.atomic.AtomicBoolean(false)
-            val closeSecretOnce = {
-                if (secretClosed.compareAndSet(false, true)) {
-                    pairPskSecret.close()
+    rememberFocusBeforeNativeOverlay()
+    activityScope.launch {
+        val (hasPrimaryUserPsk, hasCustomByoCreds) = withContext(Dispatchers.IO) {
+            val hasPsk = try {
+                val psk = keystoreVault.getUserPsk()
+                if (psk != null) {
+                    Arrays.fill(psk, 0.toByte())
+                    true
+                } else {
+                    false
                 }
+            } catch (_e: Exception) {
+                false
             }
-            activityScope.launch {
-                try {
-                    val lookup = authClient.lookupPairingSessionFromQr(
-                        qrUriString = rawLink,
-                        serverUrl = origin
-                    )
-                    if (isFinishing || isDestroyed) {
-                        closeSecretOnce()
-                        return@launch
+            val hasByo = runCatching { keystoreVault.hasCustomTgApiCredentials() }.getOrDefault(false)
+            Pair(hasPsk, hasByo)
+        }
+        if (isFinishing || isDestroyed) return@launch
+        if (!hasPrimaryUserPsk) {
+            Toast.makeText(
+                this@showNativeApprovePairingDialog,
+                "Dieses Handy hat noch keinen Einladungs-Schlüssel (TPKEY1). Bitte zuerst TPKEY1 importieren.",
+                Toast.LENGTH_LONG
+            ).show()
+            return@launch
+        }
+
+        val input = EditText(this@showNativeApprovePairingDialog).apply {
+            hint = "https://…#c=K7M9P2X4&p=… (Kopplungs-Link vom 2. Gerät)"
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+            setSingleLine(false)
+            maxLines = 4
+            setPadding(dp(16), dp(12), dp(16), dp(12))
+        }
+        val dialog = AlertDialog.Builder(this@showNativeApprovePairingDialog)
+            .setTitle("TV / 2. Gerät freigeben (V1.4)")
+            .setMessage("Füge den vollständigen Kopplungs-Link (#c=…&p=…) vom 2. Gerät ein. Dein Handy prüft zuerst die Ed25519-Gerätesignatur (TP_ENC_BIND) und zeigt den 5-stelligen SAS-Code.")
+            .setView(input)
+            .setPositiveButton("Link prüfen & SAS anzeigen") { _, _ ->
+                val rawLink = input.text?.toString()?.trim().orEmpty()
+                input.text?.clear()
+                if (rawLink.isBlank()) {
+                    Toast.makeText(this@showNativeApprovePairingDialog, "Bitte den vollständigen Kopplungs-Link einfügen.", Toast.LENGTH_SHORT).show()
+                    return@setPositiveButton
+                }
+                val pairPskSecret = try {
+                    authClient.extractPairPskSecretFromQrUri(rawLink)
+                } catch (err: Exception) {
+                    Toast.makeText(
+                        this@showNativeApprovePairingDialog,
+                        err.message ?: "Kopplungs-Link ungültig (pair_psk im #fragment fehlt).",
+                        Toast.LENGTH_LONG
+                    ).show()
+                    return@setPositiveButton
+                }
+                val secretClosed = java.util.concurrent.atomic.AtomicBoolean(false)
+                val closeSecretOnce = {
+                    if (secretClosed.compareAndSet(false, true)) {
+                        pairPskSecret.close()
                     }
-                    val spacedSas = lookup.sasCode.toCharArray().joinToString(" ")
-                    val commitStarted = java.util.concurrent.atomic.AtomicBoolean(false)
-                    val sasDialog = AlertDialog.Builder(this@showNativeApprovePairingDialog)
-                        .setTitle("SAS-Code vergleichen")
-                        .setMessage(
-                            "Ed25519-Signatur verifiziert:\n" +
-                                "Gerät: ${lookup.deviceName} (${lookup.platform})\n" +
-                                "ID: ${lookup.deviceId}\n\n" +
-                                "5-stelliger SAS-Sicherheitscode:\n$spacedSas\n\n" +
-                                "Stimmt dieser Code exakt mit deinem 2. Gerät überein?"
+                }
+                activityScope.launch {
+                    try {
+                        val lookup = authClient.lookupPairingSessionFromQr(
+                            qrUriString = rawLink,
+                            serverUrl = origin
                         )
-                        .setPositiveButton("Ja, Schlüssel übertragen") { _, _ ->
+                        if (isFinishing || isDestroyed) {
+                            closeSecretOnce()
+                            return@launch
+                        }
+                        val spacedSas = MainActivity.formatSasCodeForDisplay(lookup.sasCode)
+                        val commitStarted = java.util.concurrent.atomic.AtomicBoolean(false)
+
+                        val sasDialog = AlertDialog.Builder(
+                            this@showNativeApprovePairingDialog,
+                            android.R.style.Theme_DeviceDefault_Dialog_Alert
+                        ).create()
+                        val sasScroll = ScrollView(this@showNativeApprovePairingDialog).apply { isFillViewport = true }
+                        val sasContainer = LinearLayout(this@showNativeApprovePairingDialog).apply {
+                            orientation = LinearLayout.VERTICAL
+                            background = GradientDrawable().apply {
+                                setColor(Color.parseColor("#0F172A"))
+                                cornerRadius = dp(16).toFloat()
+                                setStroke(dp(2), Color.parseColor("#38BDF8"))
+                            }
+                            setPadding(dp(20), dp(18), dp(20), dp(18))
+                        }
+                        sasScroll.addView(sasContainer)
+
+                        val btnLp = { topGap: Int ->
+                            LinearLayout.LayoutParams(
+                                LinearLayout.LayoutParams.MATCH_PARENT,
+                                LinearLayout.LayoutParams.WRAP_CONTENT
+                            ).apply { topMargin = topGap }
+                        }
+
+                        val sasTitle = TextView(this@showNativeApprovePairingDialog).apply {
+                            text = "SAS-Code vergleichen"
+                            setTextColor(Color.WHITE)
+                            textSize = 20f
+                            typeface = Typeface.DEFAULT_BOLD
+                        }
+                        val deviceMeta = TextView(this@showNativeApprovePairingDialog).apply {
+                            text = "Ed25519-Signatur verifiziert ✓\nGerät: ${lookup.deviceName} (${lookup.platform})\nID: ${lookup.deviceId}"
+                            setTextColor(Color.parseColor("#CBD5E1"))
+                            textSize = 13.5f
+                            setPadding(0, dp(8), 0, dp(12))
+                        }
+                        val sasCodeBox = TextView(this@showNativeApprovePairingDialog).apply {
+                            text = spacedSas
+                            setTextColor(Color.WHITE)
+                            textSize = 32f
+                            typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
+                            gravity = Gravity.CENTER
+                            letterSpacing = 0.08f
+                            background = GradientDrawable().apply {
+                                setColor(Color.parseColor("#064E3B"))
+                                cornerRadius = dp(12).toFloat()
+                                setStroke(dp(3), Color.parseColor("#34D399"))
+                            }
+                            setPadding(dp(16), dp(12), dp(16), dp(12))
+                        }
+                        val sasPrompt = TextView(this@showNativeApprovePairingDialog).apply {
+                            text = "Stimmt dieser 5-stellige Code exakt mit deinem 2. Gerät überein?"
+                            setTextColor(Color.parseColor("#E2E8F0"))
+                            textSize = 14f
+                            setPadding(0, dp(12), 0, dp(10))
+                        }
+
+                        sasContainer.addView(sasTitle)
+                        sasContainer.addView(deviceMeta)
+                        sasContainer.addView(sasCodeBox, btnLp(0))
+                        sasContainer.addView(sasPrompt)
+
+                        var transferByoCheckbox: CheckBox? = null
+                        if (hasCustomByoCreds) {
+                            val byoCard = LinearLayout(this@showNativeApprovePairingDialog).apply {
+                                orientation = LinearLayout.VERTICAL
+                                background = GradientDrawable().apply {
+                                    setColor(Color.parseColor("#060A14"))
+                                    cornerRadius = dp(12).toFloat()
+                                    setStroke(dp(1), Color.parseColor("#334155"))
+                                }
+                                setPadding(dp(12), dp(10), dp(12), dp(10))
+                            }
+                            val cb = CheckBox(this@showNativeApprovePairingDialog).apply {
+                                text = "Eigene Telegram API-Daten an TV übertragen"
+                                isChecked = true
+                                isFocusable = true
+                                setTextColor(Color.WHITE)
+                                textSize = 14.5f
+                                typeface = Typeface.DEFAULT_BOLD
+                                buttonTintList = ColorStateList.valueOf(Color.parseColor("#38BDF8"))
+                                minimumHeight = dp(48)
+                            }
+                            val cbSub = TextView(this@showNativeApprovePairingDialog).apply {
+                                text = "Überträgt API-ID & API-Hash Ende-zu-Ende verschlüsselt (0x02), damit du am TV keinen 32-stelligen Hex-Hash tippen musst. TV bleibt strikt Leaf 0x01 (niemals user_psk)."
+                                setTextColor(Color.parseColor("#94A3B8"))
+                                textSize = 12f
+                                setPadding(dp(32), dp(2), 0, 0)
+                            }
+                            byoCard.addView(cb)
+                            byoCard.addView(cbSub)
+                            sasContainer.addView(byoCard, btnLp(dp(4)))
+                            transferByoCheckbox = cb
+                        }
+
+                        val confirmBtn = createCinemaButton("Ja, Schlüssel übertragen", primary = true) {
                             commitStarted.set(true)
+                            val sendByo = transferByoCheckbox?.isChecked == true
+                            sasDialog.dismiss()
                             activityScope.launch {
                                 try {
                                     authClient.commitPairingSessionFromPhone(
                                         target = lookup,
                                         pairPsk = pairPskSecret,
-                                        serverUrl = origin
+                                        serverUrl = origin,
+                                        includeByoTgApiCredentials = sendByo
                                     )
+                                    val msg = if (sendByo) {
+                                        "Gerät „${lookup.deviceName}“ gekoppelt & 0x02-Schlüssel + BYO-API-Daten verschlüsselt übertragen!"
+                                    } else {
+                                        "Gerät „${lookup.deviceName}“ erfolgreich gekoppelt & 0x02-Schlüssel übertragen!"
+                                    }
                                     Toast.makeText(
                                         this@showNativeApprovePairingDialog,
-                                        "Gerät „${lookup.deviceName}“ erfolgreich gekoppelt & 0x02-Schlüssel übertragen!",
+                                        msg,
                                         Toast.LENGTH_LONG
                                     ).show()
                                 } catch (commitErr: Exception) {
-                                    Toast.makeText(
-                                        this@showNativeApprovePairingDialog,
-                                        commitErr.message ?: "Schlüsselübertragung fehlgeschlagen.",
-                                        Toast.LENGTH_LONG
-                                    ).show()
+                                    val translated = TeleportErrorTranslator.translateThrowable(
+                                        throwable = commitErr,
+                                        fallbackBotUsername = authClient.getCachedBotUsername()
+                                    )
+                                    if (!handleOnboardingTranslatedError(translated, preferredOrigin = origin)) {
+                                        Toast.makeText(
+                                            this@showNativeApprovePairingDialog,
+                                            translated.userMessage,
+                                            Toast.LENGTH_LONG
+                                        ).show()
+                                    }
                                 } finally {
                                     closeSecretOnce()
                                 }
                             }
                         }
-                        .setNegativeButton("Abbrechen") { _, _ ->
-                            closeSecretOnce()
+                        val cancelBtn = createCinemaButton("Abbrechen", primary = false) {
+                            sasDialog.dismiss()
                         }
-                        .setOnDismissListener {
+
+                        sasContainer.addView(confirmBtn, btnLp(dp(14)))
+                        sasContainer.addView(cancelBtn, btnLp(dp(8)))
+                        val focusOrder = buildList {
+                            transferByoCheckbox?.let { add(it) }
+                            add(confirmBtn)
+                            add(cancelBtn)
+                        }
+                        chainVerticalFocusOrder(focusOrder)
+
+                        sasDialog.setOnDismissListener {
                             if (!commitStarted.get()) {
                                 closeSecretOnce()
                             }
+                            restoreFocusAfterNativeOverlay()
                         }
-                        .create()
-                    sasDialog.window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
-                    sasDialog.show()
-                } catch (err: Exception) {
-                    closeSecretOnce()
-                    Toast.makeText(
-                        this@showNativeApprovePairingDialog,
-                        err.message ?: "Kopplungs-Link konnte nicht geprüft werden.",
-                        Toast.LENGTH_LONG
-                    ).show()
+                        sasDialog.setView(sasScroll)
+                        sasDialog.window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+                        sasDialog.show()
+                        configureResponsiveDialogWindow(sasDialog)
+                        confirmBtn.requestFocus()
+                    } catch (err: Exception) {
+                        closeSecretOnce()
+                        val translated = TeleportErrorTranslator.translateThrowable(
+                            throwable = err,
+                            fallbackBotUsername = authClient.getCachedBotUsername()
+                        )
+                        if (!handleOnboardingTranslatedError(translated, preferredOrigin = origin)) {
+                            Toast.makeText(
+                                this@showNativeApprovePairingDialog,
+                                translated.userMessage,
+                                Toast.LENGTH_LONG
+                            ).show()
+                        }
+                    }
                 }
             }
-        }
-        .setNeutralButton("Aus Zwischenablage", null)
-        .setNegativeButton("Abbrechen", null)
-        .create()
-    dialog.window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
-    dialog.show()
-    dialog.getButton(AlertDialog.BUTTON_NEUTRAL)?.setOnClickListener {
-        val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? android.content.ClipboardManager
-        val clipText = cm?.primaryClip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.coerceToText(this)?.toString()?.trim().orEmpty()
-        if (clipText.isNotEmpty()) {
-            input.setText(clipText)
-            input.setSelection(clipText.length)
-        } else {
-            Toast.makeText(this, "Zwischenablage ist leer.", Toast.LENGTH_SHORT).show()
+            .setNeutralButton("Aus Zwischenablage", null)
+            .setNegativeButton("Abbrechen", null)
+            .create()
+        dialog.window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        dialog.show()
+        dialog.getButton(AlertDialog.BUTTON_NEUTRAL)?.setOnClickListener {
+            val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? android.content.ClipboardManager
+            val clipText = cm?.primaryClip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.coerceToText(this@showNativeApprovePairingDialog)?.toString()?.trim().orEmpty()
+            if (clipText.isNotEmpty()) {
+                input.setText(clipText)
+                input.setSelection(clipText.length)
+            } else {
+                Toast.makeText(this@showNativeApprovePairingDialog, "Zwischenablage ist leer.", Toast.LENGTH_SHORT).show()
+            }
         }
     }
 }
@@ -866,11 +1426,6 @@ internal fun MainActivity.showInitialCatalogSyncOverlay(
         ).apply { topMargin = topGap }
     }
 
-    lateinit var openLibraryBtn: Button
-    lateinit var retrySyncBtn: Button
-    lateinit var tdlibOptionalBtn: Button
-    lateinit var backgroundContinueBtn: Button
-
     fun closeStep3AndOpenLibrary(continueInBackground: Boolean) {
         initialSyncActive = false
         isInitialSyncOverlayVisible = false
@@ -886,13 +1441,13 @@ internal fun MainActivity.showInitialCatalogSyncOverlay(
         reloadOrLoadActiveUrl()
     }
 
-    openLibraryBtn = createCinemaButton("Mediathek öffnen", primary = true) {
+    val openLibraryBtn = createCinemaButton("Mediathek öffnen", primary = true) {
         closeStep3AndOpenLibrary(continueInBackground = false)
     }.apply {
         visibility = View.GONE
     }
 
-    retrySyncBtn = createCinemaButton("Erneut versuchen", primary = true) {
+    val retrySyncBtn = createCinemaButton("Erneut versuchen", primary = true) {
         showInitialCatalogSyncOverlay(
             serverOrigin = serverOrigin,
             offerTdlibAfterSync = offerTdlibAfterSync
@@ -901,7 +1456,7 @@ internal fun MainActivity.showInitialCatalogSyncOverlay(
         visibility = View.GONE
     }
 
-    tdlibOptionalBtn = createCinemaButton("Optional: Telegram Direct-Stream (TDLib) einrichten", primary = false) {
+    val tdlibOptionalBtn = createCinemaButton("Optional: Telegram Direct-Stream (TDLib) einrichten", primary = false) {
         initialSyncActive = false
         isInitialSyncOverlayVisible = false
         initialSyncJob?.cancel()
@@ -915,9 +1470,11 @@ internal fun MainActivity.showInitialCatalogSyncOverlay(
         visibility = View.GONE
     }
 
-    backgroundContinueBtn = createCinemaButton("Im Hintergrund weiter & Mediathek öffnen", primary = false) {
+    val backgroundContinueBtn = createCinemaButton("Im Hintergrund weiter & Mediathek öffnen", primary = false) {
         closeStep3AndOpenLibrary(continueInBackground = true)
     }
+
+    chainVerticalFocusOrder(listOf(botStartBtn, openLibraryBtn, retrySyncBtn, tdlibOptionalBtn, backgroundContinueBtn))
 
     card.addView(threeStepHeader)
     card.addView(titleView)
@@ -1111,6 +1668,7 @@ internal fun MainActivity.showInitialCatalogSyncOverlay(
  * `FLAG_SECURE` and full D-Pad focus for Fire TV.
  */
 internal fun MainActivity.showNativeTdlibQrOverlay(customQrLink: String? = null) {
+    rememberFocusBeforeNativeOverlay()
     pairingPollJob?.cancel()
     hidePairingOverlay()
     activeTdLibLoginDialog?.dismiss()
@@ -1128,7 +1686,6 @@ internal fun MainActivity.showNativeTdlibQrOverlay(customQrLink: String? = null)
                 evaluateJsOnTrustedOrigin(
                     "if(typeof window.__tpOnNativeTdlibReady==='function'){window.__tpOnNativeTdlibReady($tgUserId);}"
                 )
-                webView.requestFocus()
             }
             notifyWebViewNativeStatusChanged()
             val pendingPayload = pendingPlaybackPayloadAfterTdlibAuth
@@ -1146,9 +1703,7 @@ internal fun MainActivity.showNativeTdlibQrOverlay(customQrLink: String? = null)
         onDismissed = {
             pendingPlaybackPayloadAfterTdlibAuth = null
             notifyWebViewNativeStatusChanged()
-            if (isWebViewInitialized()) {
-                webView.requestFocus()
-            }
+            restoreFocusAfterNativeOverlay()
         }
     )
     activeTdLibLoginDialog = loginDialog
@@ -1384,6 +1939,9 @@ internal fun MainActivity.buildErrorOverlay(): LinearLayout {
         btnRow.addView(changeUrlBtn)
         btnRow.addView(spaceView(dp(10), 1))
         btnRow.addView(clearCacheBtn)
+        val rowButtons = listOf(errorRetryBtn, offlineGuiBtn, changeUrlBtn, clearCacheBtn)
+        chainHorizontalFocusOrder(rowButtons)
+        chainVerticalFocusOrder(listOf(errorBotStartBtn, errorRetryBtn))
     } else {
         val mobileBtnLp = { topGap: Int ->
             LinearLayout.LayoutParams(
@@ -1395,6 +1953,7 @@ internal fun MainActivity.buildErrorOverlay(): LinearLayout {
         btnRow.addView(offlineGuiBtn, mobileBtnLp(dp(10)))
         btnRow.addView(changeUrlBtn, mobileBtnLp(dp(10)))
         btnRow.addView(clearCacheBtn, mobileBtnLp(dp(10)))
+        chainVerticalFocusOrder(listOf(errorBotStartBtn, errorRetryBtn, offlineGuiBtn, changeUrlBtn, clearCacheBtn))
     }
 
     box.addView(title)
@@ -1412,6 +1971,7 @@ internal fun MainActivity.buildErrorOverlay(): LinearLayout {
 }
 
 internal fun MainActivity.showServerSetupScreen(canCancel: Boolean) {
+    rememberFocusBeforeNativeOverlay()
     stopLanQrSetupServer()
     initialSyncJob?.cancel()
     initialSyncJob = null
@@ -1426,7 +1986,7 @@ internal fun MainActivity.showServerSetupScreen(canCancel: Boolean) {
     val outer = LinearLayout(this).apply {
         orientation = LinearLayout.VERTICAL
         gravity = Gravity.CENTER_HORIZONTAL
-        setPadding(dp(if (isTvSetup) 24 else 16), dp(22), dp(if (isTvSetup) 24 else 16), dp(36))
+        setPadding(dp(if (isTvSetup) 20 else 16), dp(18), dp(if (isTvSetup) 20 else 16), dp(28))
         layoutParams = ViewGroup.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT,
             ViewGroup.LayoutParams.WRAP_CONTENT
@@ -1442,7 +2002,7 @@ internal fun MainActivity.showServerSetupScreen(canCancel: Boolean) {
         }
         setPadding(dp(if (isTvSetup) 22 else 18), dp(20), dp(if (isTvSetup) 22 else 18), dp(20))
         layoutParams = LinearLayout.LayoutParams(
-            if (isTvSetup) dp(720) else LinearLayout.LayoutParams.MATCH_PARENT,
+            if (isTvSetup) minOf(dp(740), (resources.displayMetrics.widthPixels * 0.90f).toInt()) else LinearLayout.LayoutParams.MATCH_PARENT,
             LinearLayout.LayoutParams.WRAP_CONTENT
         )
     }
@@ -1500,9 +2060,11 @@ internal fun MainActivity.showServerSetupScreen(canCancel: Boolean) {
         visibility = View.GONE
     }
 
-    lateinit var connectBtn: Button
+    var connectBtnRef: Button? = null
+    var refreshSetupFocusOrderRef: (() -> Unit)? = null
     fun triggerConnect(rawUrl: String, @Suppress("UNUSED_PARAMETER") receivedFromPhoneQr: Boolean = false) {
-        if (!connectBtn.isEnabled) return
+        val activeConnectBtn = connectBtnRef ?: return
+        if (!activeConnectBtn.isEnabled) return
         val normalized = ServerConfigStore.normalizeAndValidateHttpsUrl(rawUrl)
         if (normalized == null) {
             setupBotStartBtn.visibility = View.GONE
@@ -1510,7 +2072,7 @@ internal fun MainActivity.showServerSetupScreen(canCancel: Boolean) {
             feedbackText.text = "Bitte eine gültige HTTPS-URL eingeben (z. B. https://dein-worker.workers.dev)."
             return
         }
-        connectBtn.isEnabled = false
+        activeConnectBtn.isEnabled = false
         setupBotStartBtn.visibility = View.GONE
         feedbackText.setTextColor(Color.parseColor("#38BDF8"))
         feedbackText.text = "Prüfe Erreichbarkeit (GET /health) & Uhrzeit auf $normalized …"
@@ -1529,7 +2091,9 @@ internal fun MainActivity.showServerSetupScreen(canCancel: Boolean) {
                 !previousOrigin.equals(nextOrigin, ignoreCase = true)
             ) {
                 try {
+                    keystoreVault.clearSessionAndKeys(preserveDeviceIdentity = true)
                     keystoreVault.resetTofuPinForServerSwitch()
+                    cachedPairedKeyringState = false
                 } catch (_clockErr: ClockNotSyncedException) {
                     tofuResetClockNotSynced = true
                     tofuResetFailureMsg =
@@ -1541,7 +2105,7 @@ internal fun MainActivity.showServerSetupScreen(canCancel: Boolean) {
             }
             mainHandler.post {
                 if (isFinishing || isDestroyed || setupOverlay.visibility != View.VISIBLE) return@post
-                connectBtn.isEnabled = true
+                activeConnectBtn.isEnabled = true
                 if (ok && tofuResetFailureMsg == null) {
                     ServerConfigStore.saveActiveUrl(this@showServerSetupScreen, normalized)
                     configuredServerOrigin = nextOrigin
@@ -1565,7 +2129,12 @@ internal fun MainActivity.showServerSetupScreen(canCancel: Boolean) {
                     feedbackText.setTextColor(Color.parseColor("#F87171"))
                     feedbackText.text = translated.userMessage
                     setupBotStartBtn.visibility = if (translated.showOpenBotStartButton) View.VISIBLE else View.GONE
-                    if (translated.showOpenBotStartButton) {
+                    refreshSetupFocusOrderRef?.invoke()
+                    val handledDedicated = handleOnboardingTranslatedError(
+                        translated = translated,
+                        preferredOrigin = normalized
+                    )
+                    if (!handledDedicated && translated.showOpenBotStartButton) {
                         setupBotStartBtn.requestFocus()
                     }
                 }
@@ -1586,9 +2155,10 @@ internal fun MainActivity.showServerSetupScreen(canCancel: Boolean) {
         }
     }
 
-    connectBtn = createCinemaButton("Server prüfen & weiter (Schritt 2)", primary = true) {
+    val connectBtn = createCinemaButton("Server prüfen & weiter (Schritt 2)", primary = true) {
         triggerConnect(urlInput.text.toString(), receivedFromPhoneQr = false)
     }
+    connectBtnRef = connectBtn
 
     val offlineModeBtn = createCinemaButton("Lokale Offline-GUI (0-Worker)", primary = false) {
         loadLocalOfflineShellGui(forceBuiltinOfflineGui = false)
@@ -1603,19 +2173,25 @@ internal fun MainActivity.showServerSetupScreen(canCancel: Boolean) {
             stopLanQrSetupServer()
             setupOverlay.visibility = View.GONE
             updateStatusBarVisibility()
-            webView.requestFocus()
+            restoreFocusAfterNativeOverlay()
         }
     } else {
         null
     }
+    val tvRowButtons = mutableListOf<Button>()
+    var approveSecondDeviceBtnRef: Button? = null
     if (isTvSetup) {
         actionRow.addView(connectBtn)
         actionRow.addView(spaceView(dp(10)))
         actionRow.addView(offlineModeBtn)
+        tvRowButtons.add(connectBtn)
+        tvRowButtons.add(offlineModeBtn)
         if (cancelSetupBtn != null) {
             actionRow.addView(spaceView(dp(10)))
             actionRow.addView(cancelSetupBtn)
+            tvRowButtons.add(cancelSetupBtn)
         }
+        chainHorizontalFocusOrder(tvRowButtons)
     } else {
         val mobileBtnLp = { topGap: Int ->
             LinearLayout.LayoutParams(
@@ -1624,16 +2200,24 @@ internal fun MainActivity.showServerSetupScreen(canCancel: Boolean) {
             ).apply { topMargin = topGap }
         }
         actionRow.addView(connectBtn, mobileBtnLp(0))
-        val hasLocalKey = cachedPairedKeyringState == true || try {
-            keystoreVault.hasAnyLiveAppKey()
-        } catch (_e: Exception) {
-            false
+        val approveSecondDeviceBtn = createCinemaButton("TV / 2. Gerät freigeben (V1.4)", primary = false) {
+            showNativeApprovePairingDialog(preferredOrigin = configuredServerOrigin)
+        }.apply {
+            visibility = if (cachedPairedKeyringState == true) View.VISIBLE else View.GONE
         }
-        if (hasLocalKey) {
-            val approveSecondDeviceBtn = createCinemaButton("TV / 2. Gerät freigeben (V1.4)", primary = false) {
-                showNativeApprovePairingDialog(preferredOrigin = configuredServerOrigin)
+        approveSecondDeviceBtnRef = approveSecondDeviceBtn
+        actionRow.addView(approveSecondDeviceBtn, mobileBtnLp(dp(10)))
+        if (cachedPairedKeyringState == null) {
+            // Strictly offload Keystore read off Main Thread!
+            activityScope.launch(Dispatchers.IO) {
+                val hasKey = runCatching { keystoreVault.hasAnyLiveAppKey() }.getOrDefault(false)
+                withContext(Dispatchers.Main) {
+                    if (!isFinishing && !isDestroyed && setupOverlay.visibility == View.VISIBLE) {
+                        approveSecondDeviceBtn.visibility = if (hasKey) View.VISIBLE else View.GONE
+                        refreshSetupFocusOrderRef?.invoke()
+                    }
+                }
             }
-            actionRow.addView(approveSecondDeviceBtn, mobileBtnLp(dp(10)))
         }
         actionRow.addView(offlineModeBtn, mobileBtnLp(dp(10)))
         if (cancelSetupBtn != null) {
@@ -1656,6 +2240,7 @@ internal fun MainActivity.showServerSetupScreen(canCancel: Boolean) {
     card.addView(actionRow)
 
     // Letzte Server-URLs (1-Klick-Wechsel)
+    val recentButtons = mutableListOf<Button>()
     val recents = ServerConfigStore.getRecentUrls(this)
     if (recents.isNotEmpty()) {
         val recentHeader = TextView(this).apply {
@@ -1675,8 +2260,40 @@ internal fun MainActivity.showServerSetupScreen(canCancel: Boolean) {
                 LinearLayout.LayoutParams.WRAP_CONTENT
             ).apply { topMargin = dp(6) }
             card.addView(recBtn, lp)
+            recentButtons.add(recBtn)
         }
     }
+
+    refreshSetupFocusOrderRef = {
+        if (isTvSetup) {
+            chainHorizontalFocusOrder(tvRowButtons)
+            val verticalChain = buildList {
+                add(urlInput)
+                add(setupBotStartBtn)
+                add(connectBtn)
+                addAll(recentButtons)
+            }
+            chainVerticalFocusOrder(verticalChain)
+            val upTargetId = if (setupBotStartBtn.visibility == View.VISIBLE) setupBotStartBtn.id else urlInput.id
+            val downTargetId = recentButtons.firstOrNull()?.id ?: View.NO_ID
+            tvRowButtons.forEach { btn ->
+                btn.nextFocusUpId = upTargetId
+                btn.nextFocusDownId = downTargetId
+            }
+        } else {
+            val mobileOrder = buildList {
+                add(urlInput)
+                add(setupBotStartBtn)
+                add(connectBtn)
+                approveSecondDeviceBtnRef?.let { add(it) }
+                add(offlineModeBtn)
+                cancelSetupBtn?.let { add(it) }
+                addAll(recentButtons)
+            }
+            chainVerticalFocusOrder(mobileOrder)
+        }
+    }
+    refreshSetupFocusOrderRef?.invoke()
 
     // Lokaler WLAN-QR-Code zum Senden der URL vom Handy (0 Worker-Last!) -> Wechselt automatisch in Schritt 2 (SAS-Pairing)!
     val onQrUrlReceived: (String) -> Unit = { receivedUrl ->

@@ -248,4 +248,63 @@ class TeleportErrorTranslatorAndPowRetryTest {
             )
         )
     }
+
+    @Test
+    fun translateApiErrorAndThrowable_mapsBootstrapAlreadyCompletedAndTofuAdminKeyMismatchWithFingerprints() {
+        val bootstrapDone = TeleportErrorTranslator.translateApiError(
+            statusCode = 409,
+            rawBody = """{"ok":false,"error":"BOOTSTRAP_ALREADY_COMPLETED"}"""
+        )
+        assertEquals(TeleportErrorTranslator.CODE_BOOTSTRAP_ALREADY_COMPLETED, bootstrapDone.errorCode)
+        assertEquals(TeleportErrorTranslator.MSG_BOOTSTRAP_ALREADY_COMPLETED, bootstrapDone.userMessage)
+        assertTrue(bootstrapDone.userMessage.contains("Erstgerät"))
+
+        val tofuEx = TeleportKeystoreVault.Companion.TofuAdminKeyMismatchException(
+            pinnedPubkeyB64u = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+            serverPubkeyB64u = "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBA"
+        )
+        val tofuTranslated = TeleportErrorTranslator.translateThrowable(IOException("wrapped", tofuEx))
+        assertEquals(TeleportErrorTranslator.CODE_TOFU_ADMIN_KEY_MISMATCH, tofuTranslated.errorCode)
+        assertEquals(tofuEx.pinnedFingerprint8, tofuTranslated.pinnedFingerprint8)
+        assertEquals(tofuEx.serverFingerprint8, tofuTranslated.serverFingerprint8)
+        assertEquals(8, tofuTranslated.pinnedFingerprint8?.length)
+        assertEquals(8, tofuTranslated.serverFingerprint8?.length)
+        assertTrue(tofuTranslated.pinnedFingerprint8 != tofuTranslated.serverFingerprint8)
+        assertTrue(tofuTranslated.userMessage.contains("Admin-Schlüssel"))
+
+        val legacyTofuEx = SecurityException(
+            "TOFU violation: admin_ed25519_pubkey changed from AAAA111122223333444455556666777788889999AAA to BBBB111122223333444455556666777788889999BBA"
+        )
+        val legacyTranslated = TeleportErrorTranslator.translateThrowable(legacyTofuEx)
+        assertEquals(TeleportErrorTranslator.CODE_TOFU_ADMIN_KEY_MISMATCH, legacyTranslated.errorCode)
+        assertEquals(8, legacyTranslated.pinnedFingerprint8?.length)
+        assertEquals(8, legacyTranslated.serverFingerprint8?.length)
+        assertTrue(legacyTranslated.pinnedFingerprint8 != legacyTranslated.serverFingerprint8)
+    }
+
+    @Test
+    fun formatSasCodeAndTvOverscanPadding_matchFireTv10FootRequirements() {
+        assertEquals("K 7 M 9 P", MainActivity.formatSasCodeForDisplay("k7m9p"))
+        assertEquals("A B 3 C 4", MainActivity.formatSasCodeForDisplay("  a b 3 c 4  "))
+        assertEquals("— — — — —", MainActivity.formatSasCodeForDisplay(""))
+
+        val tvPad = MainActivity.computeTvOverscanPaddingPx(
+            screenWidthPx = 1920,
+            screenHeightPx = 1080,
+            isTv = true,
+            fallbackHorizPx = 24,
+            fallbackVertPx = 20
+        )
+        assertEquals(Pair(96, 54), tvPad)
+
+        val phonePad = MainActivity.computeTvOverscanPaddingPx(
+            screenWidthPx = 1080,
+            screenHeightPx = 2400,
+            isTv = false,
+            fallbackHorizPx = 24,
+            fallbackVertPx = 20
+        )
+        assertEquals(Pair(24, 20), phonePad)
+    }
 }
+

@@ -23,6 +23,7 @@ import {
   xcryptCtrChunkAtOffset,
 } from '../src/crypto/teleport-crypto';
 import {
+  computeInviteRegMacB64u,
   deriveDevicePsk,
   encodeWrappedUserKeyPayload,
   wrapKeyEnvelopeV2,
@@ -6381,8 +6382,10 @@ function testItem11ServerSwitchTofuAndCheckpointPreNtpHardening(): void {
   const serverCfgKt = fs.readFileSync(path.join(ktDir, 'ServerConfigStore.kt'), 'utf8');
 
   // 1. Server switch TOFU pin reset must fail closed on ClockNotSyncedException or Keystore error
-  const switchIdx = mainKt.indexOf('keystoreVault.resetTofuPinForServerSwitch()');
-  assert.ok(switchIdx > 0, 'MainActivity must call keystoreVault.resetTofuPinForServerSwitch() on server switch');
+  const serverSwitchStart = mainKt.indexOf('ServerConfigStore.testServerReachability(');
+  assert.ok(serverSwitchStart > 0, 'MainActivity must define server switch reachability check');
+  const switchIdx = mainKt.indexOf('keystoreVault.resetTofuPinForServerSwitch()', serverSwitchStart);
+  assert.ok(switchIdx > serverSwitchStart, 'MainActivity must call keystoreVault.resetTofuPinForServerSwitch() on server switch');
   const switchSnippet = mainKt.slice(switchIdx - 600, switchIdx + 2000);
   assert.ok(
     switchSnippet.includes('var tofuResetClockNotSynced = false') &&
@@ -7615,6 +7618,547 @@ async function testItem18OnboardingBootstrapErrorsAndContextAssistant(): Promise
   console.log('✓ Item 18: Structured bootstrap errors, Pre-Auth 0-D1, ETag/304, adaptive pairing, device cache & onboarding UX verified');
 }
 
+async function testItem19BootstrapRebindTofuByoRegressions(): Promise<void> {
+  if (!globalThis.crypto || !globalThis.crypto.subtle) {
+    Object.defineProperty(globalThis, 'crypto', { value: webcrypto, configurable: true });
+  }
+
+  // --------------------------------------------------------------------------
+  // 1. admin-ops.ts Re-Binding against newest matching pending_invite on REG_MAC_MISMATCH
+  //    + Counter-proof with forged reg_mac_b64u (must remain strictly rejected)
+  // --------------------------------------------------------------------------
+  {
+    const adminOps = await import('./admin-ops');
+    const tmpVaultDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tp-item19-rebind-'));
+    try {
+      const adminKp = generateEd25519Keypair();
+      const devEdKp = generateEd25519Keypair();
+      const devXKp = generateX25519Keypair();
+      const deviceId = 'rebind_browser_dev_01';
+      const userHash = 'uh_item19_rebind_user';
+      const encKeySig = ed25519Sign(devEdKp.privateKeyBytes, `TP_ENC_BIND:${deviceId}:${devXKp.publicKeyB64u}`);
+
+      const oldBoundPsk = new Uint8Array(32);
+      const matchingNewPsk = new Uint8Array(32);
+      const unrelatedNewestPsk = new Uint8Array(32);
+      const attackerForgedPsk = new Uint8Array(32);
+      webcrypto.getRandomValues(oldBoundPsk);
+      webcrypto.getRandomValues(matchingNewPsk);
+      webcrypto.getRandomValues(unrelatedNewestPsk);
+      webcrypto.getRandomValues(attackerForgedPsk);
+
+      const now = Date.now();
+      adminOps.saveUserPskStore(tmpVaultDir, {
+        version: 1,
+        users: {
+          [userHash]: {
+            user_psk_b64u: bytesToBase64Url(oldBoundPsk),
+            label: 'Alter Nutzer-Eintrag',
+            bound_at: now - 120_000,
+            source: 'initial_bind',
+          },
+        },
+        pending_invites: {
+          // Older matching invite
+          tok_older_match_0001: {
+            user_psk_b64u: bytesToBase64Url(matchingNewPsk),
+            label: 'Alte Einladung',
+            created_at: now - 30_000,
+          },
+          // Newest matching invite (MUST win over tok_older_match_0001)
+          tok_newer_match_0002: {
+            user_psk_b64u: bytesToBase64Url(matchingNewPsk),
+            label: 'Neueste Einladung',
+            created_at: now - 5_000,
+          },
+          // Even newer invite with a DIFFERENT PSK (MUST be skipped)
+          tok_unrelated_0003: {
+            user_psk_b64u: bytesToBase64Url(unrelatedNewestPsk),
+            label: 'Fremde Einladung',
+            created_at: now - 1_000,
+          },
+        },
+      });
+
+      const validFreshRegMac = await computeInviteRegMacB64u({
+        userPsk32: matchingNewPsk,
+        deviceId,
+        devicePubKeyB64u: devEdKp.publicKeyB64u,
+        deviceEncPubKeyB64u: devXKp.publicKeyB64u,
+        adminEd25519PubKeyB64u: adminKp.publicKeyB64u,
+      });
+
+      // Re-binding run: device carries MAC from matchingNewPsk (mismatches oldBoundPsk)
+      const rebindRes = await adminOps.verifyAndBindDirectory({
+        vaultDir: tmpVaultDir,
+        adminPubKeyB64u: adminKp.publicKeyB64u,
+        rawDirectory: {
+          users: [
+            {
+              user_hash: userHash,
+              role: 'member',
+              status: 'active',
+              devices: [
+                {
+                  device_id: deviceId,
+                  platform: 'web',
+                  device_name: 'Rebound Browser',
+                  device_pubkey_b64u: devEdKp.publicKeyB64u,
+                  enc_pub_key: devXKp.publicKeyB64u,
+                  enc_key_sig_b64u: encKeySig,
+                  reg_mac_b64u: validFreshRegMac,
+                  revoked_at: null,
+                  last_seen_at: now,
+                  created_at: now,
+                },
+              ],
+            },
+          ],
+        },
+      });
+
+      assert.deepStrictEqual(rebindRes.newlyBoundUsers, [userHash], 'Re-binding must report userHash in newlyBoundUsers');
+      assert.strictEqual(rebindRes.activeVerifiedDevices.length, 1);
+      assert.strictEqual(rebindRes.activeVerifiedDevices[0].reg_mac_verified, true);
+      assert.strictEqual(rebindRes.activeVerifiedDevices[0].ready_for_key_grant, true);
+      assert.strictEqual(rebindRes.activeVerifiedDevices[0].verification_issue, '');
+
+      const persistedAfterRebind = adminOps.loadUserPskStore(tmpVaultDir);
+      assert.strictEqual(
+        persistedAfterRebind.users[userHash]?.user_psk_b64u,
+        bytesToBase64Url(matchingNewPsk),
+        'Persisted user_psk must be updated to matchingNewPsk'
+      );
+      assert.strictEqual(
+        persistedAfterRebind.users[userHash]?.source,
+        'invite_mac_match:tok_newer_ma',
+        'Re-binding must select the NEWEST matching pending_invite (tok_newer_match_0002)'
+      );
+      assert.strictEqual(
+        persistedAfterRebind.users[userHash]?.label,
+        'Neueste Einladung',
+        'Re-binding must adopt label from the newest matching pending_invite'
+      );
+
+      // Counter-proof A: forged reg_mac_b64u computed with unknown attacker PSK MUST be strictly rejected
+      const forgedRegMac = await computeInviteRegMacB64u({
+        userPsk32: attackerForgedPsk,
+        deviceId,
+        devicePubKeyB64u: devEdKp.publicKeyB64u,
+        deviceEncPubKeyB64u: devXKp.publicKeyB64u,
+        adminEd25519PubKeyB64u: adminKp.publicKeyB64u,
+      });
+
+      // Counter-proof B: 1-char mutated copy of validFreshRegMac MUST also be strictly rejected
+      const mutatedIdx = 10;
+      const mutatedChar = validFreshRegMac[mutatedIdx] === 'A' ? 'B' : 'A';
+      const mutatedRegMac =
+        validFreshRegMac.slice(0, mutatedIdx) + mutatedChar + validFreshRegMac.slice(mutatedIdx + 1);
+
+      for (const badMac of [forgedRegMac, mutatedRegMac]) {
+        const forgedRes = await adminOps.verifyAndBindDirectory({
+          vaultDir: tmpVaultDir,
+          adminPubKeyB64u: adminKp.publicKeyB64u,
+          rawDirectory: {
+            users: [
+              {
+                user_hash: userHash,
+                role: 'member',
+                status: 'active',
+                devices: [
+                  {
+                    device_id: deviceId,
+                    platform: 'web',
+                    device_name: 'Forged MAC Browser',
+                    device_pubkey_b64u: devEdKp.publicKeyB64u,
+                    enc_pub_key: devXKp.publicKeyB64u,
+                    enc_key_sig_b64u: encKeySig,
+                    reg_mac_b64u: badMac,
+                    revoked_at: null,
+                    last_seen_at: now,
+                    created_at: now,
+                  },
+                ],
+              },
+            ],
+          },
+        });
+        assert.deepStrictEqual(forgedRes.newlyBoundUsers, [], 'Forged reg_mac_b64u must NEVER trigger re-binding');
+        assert.strictEqual(forgedRes.activeVerifiedDevices.length, 1);
+        assert.strictEqual(forgedRes.activeVerifiedDevices[0].reg_mac_present, true);
+        assert.strictEqual(forgedRes.activeVerifiedDevices[0].reg_mac_verified, false);
+        assert.strictEqual(forgedRes.activeVerifiedDevices[0].ready_for_key_grant, false);
+        assert.strictEqual(
+          forgedRes.activeVerifiedDevices[0].verification_issue,
+          'REG_MAC_MISMATCH',
+          'Forged reg_mac_b64u must fail with REG_MAC_MISMATCH'
+        );
+        const persistedAfterForged = adminOps.loadUserPskStore(tmpVaultDir);
+        assert.strictEqual(
+          persistedAfterForged.users[userHash]?.user_psk_b64u,
+          bytesToBase64Url(matchingNewPsk),
+          'Forged reg_mac_b64u must never alter persisted user_psk'
+        );
+      }
+
+      oldBoundPsk.fill(0);
+      matchingNewPsk.fill(0);
+      unrelatedNewestPsk.fill(0);
+      attackerForgedPsk.fill(0);
+    } finally {
+      fs.rmSync(tmpVaultDir, { recursive: true, force: true });
+    }
+  }
+
+  // --------------------------------------------------------------------------
+  // 2. TOFU-Mismatch triggers TOFU_ADMIN_KEY_MISMATCH with both fingerprints
+  //    and NEVER silently overwrites the pinned admin_ed25519_pubkey
+  // --------------------------------------------------------------------------
+  {
+    const keyringMod = await import('../src/crypto/teleport-keyring');
+    const prevLocalStorage = (globalThis as any).localStorage;
+    const prevFetch = globalThis.fetch;
+    const lsMap = new Map<string, string>();
+    (globalThis as any).localStorage = {
+      getItem: (k: string) => (lsMap.has(k) ? lsMap.get(k)! : null),
+      setItem: (k: string, v: string) => lsMap.set(k, String(v)),
+      removeItem: (k: string) => lsMap.delete(k),
+      clear: () => lsMap.clear(),
+    };
+    try {
+      const kr = new keyringMod.TelePortClientKeyring();
+      const adminKpPinned = generateEd25519Keypair();
+      const adminKpEvil = generateEd25519Keypair();
+      const expectedPinnedFp = `${adminKpPinned.publicKeyB64u.slice(0, 8)}…`;
+      const expectedIncomingFp = `${adminKpEvil.publicKeyB64u.slice(0, 8)}…`;
+
+      kr.pinAdminEd25519PubKeyTofu(adminKpPinned.publicKeyB64u, 'server');
+      assert.strictEqual(kr.getPinnedAdminPubKey(), adminKpPinned.publicKeyB64u);
+
+      // Direct TOFU mismatch across all sources ('server', 'invite', 'recovery')
+      for (const src of ['server', 'invite', 'recovery'] as const) {
+        assert.throws(
+          () => kr.pinAdminEd25519PubKeyTofu(adminKpEvil.publicKeyB64u, src),
+          (err: unknown) => {
+            if (!(err instanceof keyringMod.TofuViolationError)) return false;
+            return (
+              err.code === 'TOFU_ADMIN_KEY_MISMATCH' &&
+              err.details?.pinnedFingerprint === expectedPinnedFp &&
+              err.details?.incomingFingerprint === expectedIncomingFp &&
+              err.details?.pinnedAdminPubKeyB64u === adminKpPinned.publicKeyB64u &&
+              err.details?.incomingAdminPubKeyB64u === adminKpEvil.publicKeyB64u &&
+              err.message.includes(expectedPinnedFp) &&
+              err.message.includes(expectedIncomingFp)
+            );
+          },
+          `TOFU mismatch (${src}) must throw TOFU_ADMIN_KEY_MISMATCH with both fingerprints`
+        );
+        assert.strictEqual(
+          kr.getPinnedAdminPubKey(),
+          adminKpPinned.publicKeyB64u,
+          `TOFU mismatch (${src}) must NEVER silently overwrite pinned admin key`
+        );
+        const lastMismatch = kr.getLastTofuMismatch();
+        assert.ok(lastMismatch, 'getLastTofuMismatch() must record mismatch details');
+        assert.strictEqual(lastMismatch?.reason, 'TOFU_ADMIN_KEY_MISMATCH');
+        assert.strictEqual(lastMismatch?.pinnedShort, expectedPinnedFp);
+        assert.strictEqual(lastMismatch?.incomingShort, expectedIncomingFp);
+      }
+
+      // Via fetchVaultConfigAndPinTofu() against a server advertising adminKpEvil
+      globalThis.fetch = (async (input: RequestInfo | URL) => {
+        const u = String(input);
+        if (u.includes('/api/tma/vault/config')) {
+          return new Response(
+            JSON.stringify({
+              ok: true,
+              tg_api_configured: false,
+              api_id: null,
+              api_hash: null,
+              admin_ed25519_pubkey: adminKpEvil.publicKeyB64u,
+              current_key_version: 1,
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+        return new Response(JSON.stringify({ ok: false }), { status: 404 });
+      }) as typeof fetch;
+
+      await assert.rejects(
+        () => kr.fetchVaultConfigAndPinTofu(),
+        (err: unknown) =>
+          err instanceof keyringMod.TofuViolationError &&
+          err.code === 'TOFU_ADMIN_KEY_MISMATCH' &&
+          err.details?.pinnedFingerprint === expectedPinnedFp &&
+          err.details?.incomingFingerprint === expectedIncomingFp,
+        'fetchVaultConfigAndPinTofu must throw TOFU_ADMIN_KEY_MISMATCH with both fingerprints'
+      );
+      assert.strictEqual(
+        kr.getPinnedAdminPubKey(),
+        adminKpPinned.publicKeyB64u,
+        'fetchVaultConfigAndPinTofu TOFU mismatch must NEVER overwrite pinned admin key'
+      );
+    } finally {
+      globalThis.fetch = prevFetch;
+      if (prevLocalStorage === undefined) delete (globalThis as any).localStorage;
+      else (globalThis as any).localStorage = prevLocalStorage;
+    }
+  }
+
+  // --------------------------------------------------------------------------
+  // 3. End-to-End Real Worker + TelePortClientKeyring:
+  //    - 2nd device bootstrap-device -> real HTTP 409 BOOTSTRAP_ALREADY_COMPLETED + client errorCode
+  //    - Real /api/tma/vault/config without server TG_API_* secrets -> 200 OK (false, null, null)
+  // --------------------------------------------------------------------------
+  {
+    const req = createRequire(import.meta.url);
+    const { DatabaseSync } = req('node:sqlite') as {
+      DatabaseSync: new (location: string) => {
+        exec(sql: string): void;
+        prepare(sql: string): {
+          run(...args: unknown[]): { changes: number | bigint; lastInsertRowid: number | bigint };
+          get(...args: unknown[]): Record<string, unknown> | undefined;
+          all(...args: unknown[]): Record<string, unknown>[];
+        };
+      };
+    };
+    const sqlite = new DatabaseSync(':memory:');
+    const normalizeArg = (val: unknown): unknown => (val === undefined ? null : typeof val === 'boolean' ? (val ? 1 : 0) : val);
+    const makeStmt = (sql: string, boundArgs: unknown[] = []) => ({
+      _sql: sql,
+      _args: boundArgs,
+      bind(...args: unknown[]) {
+        return makeStmt(sql, args.map(normalizeArg));
+      },
+      async first<T = Record<string, unknown>>(col?: string): Promise<T | null> {
+        const row = sqlite.prepare(sql).get(...boundArgs);
+        if (!row) return null;
+        if (col) return (row[col] as T) ?? null;
+        return { ...row } as T;
+      },
+      async all<T = Record<string, unknown>>() {
+        const trimmed = sql.trim().toUpperCase();
+        if (trimmed.startsWith('SELECT') || trimmed.startsWith('PRAGMA') || trimmed.includes('RETURNING')) {
+          return { success: true, results: sqlite.prepare(sql).all(...boundArgs).map((r) => ({ ...r })) as T[], meta: { changes: 0 } };
+        }
+        const info = sqlite.prepare(sql).run(...boundArgs);
+        return { success: true, results: [] as T[], meta: { changes: Number(info.changes) } };
+      },
+      async run() {
+        const info = sqlite.prepare(sql).run(...boundArgs);
+        return { success: true, results: [], meta: { changes: Number(info.changes), last_row_id: Number(info.lastInsertRowid) } };
+      },
+    });
+    const d1 = {
+      prepare(sql: string) {
+        return makeStmt(sql, []);
+      },
+      async exec(sql: string) {
+        sqlite.exec(sql);
+        return { count: 1, duration: 0 };
+      },
+      async batch(stmts: Array<{ _sql: string; _args: unknown[] }>) {
+        const out: Array<{ success: boolean; results: unknown[]; meta: { changes: number } }> = [];
+        sqlite.exec('BEGIN IMMEDIATE');
+        try {
+          for (const st of stmts) {
+            const trimmed = st._sql.trim().toUpperCase();
+            if (trimmed.startsWith('SELECT') || trimmed.startsWith('PRAGMA') || trimmed.includes('RETURNING')) {
+              out.push({ success: true, results: sqlite.prepare(st._sql).all(...st._args).map((r) => ({ ...r })), meta: { changes: 0 } });
+            } else {
+              const info = sqlite.prepare(st._sql).run(...st._args);
+              out.push({ success: true, results: [], meta: { changes: Number(info.changes) } });
+            }
+          }
+          sqlite.exec('COMMIT');
+        } catch (err) {
+          try {
+            sqlite.exec('ROLLBACK');
+          } catch {}
+          throw err;
+        }
+        return out;
+      },
+    };
+
+    const assembled = assembleWorkerFromModules();
+    assert.ok(typeof assembled === 'string' && assembled.length > 10000);
+    const tmpPath = path.join(os.tmpdir(), `tp-item19-worker-${process.pid}-${Date.now()}.mjs`);
+    fs.writeFileSync(tmpPath, assembled, 'utf8');
+    let worker: {
+      fetch(
+        request: Request,
+        env: Record<string, unknown>,
+        ctx: { waitUntil(p: Promise<unknown>): void; passThroughOnException(): void }
+      ): Promise<Response>;
+    };
+    try {
+      const mod = (await import(pathToFileURL(tmpPath).href)) as { default: typeof worker };
+      worker = mod.default;
+    } finally {
+      try {
+        fs.unlinkSync(tmpPath);
+      } catch {}
+    }
+
+    const adminKp = generateEd25519Keypair();
+    const userPepper = 'item19-pepper-value-0000';
+    const sessionSecret = 'item19-session-value-0000';
+    const workerEnv: Record<string, unknown> = {
+      DB: d1,
+      USER_ID_PEPPER: userPepper,
+      TELEPORT_SESSION_SECRET: sessionSecret,
+      ADMIN_ED25519_PUBLIC_KEY: adminKp.publicKeyB64u,
+      BOT_USERNAME: 'TelePortTestBot',
+    };
+    const workerCtx = { waitUntil(_p: Promise<unknown>) {}, passThroughOnException() {} };
+
+    // Bootstrap schema (pass Bearer header so Pre-Auth 0-D1 guard proceeds to ensureTeleportV1Schema) + seed 1 active primary device + catalog_revision_id = 3
+    await worker.fetch(
+      new Request('https://teleport.example/api/user/state', {
+        headers: { Authorization: 'Bearer tp1s.schema.init' },
+      }),
+      workerEnv,
+      workerCtx
+    );
+    const hmacKey = await webcrypto.subtle.importKey(
+      'raw',
+      new TextEncoder().encode(userPepper),
+      { name: 'HMAC', hash: 'SHA-256' },
+      false,
+      ['sign']
+    );
+    const userHash = bytesToBase64Url(
+      new Uint8Array(await webcrypto.subtle.sign('HMAC', hmacKey, new TextEncoder().encode('888001122')))
+    );
+    const now = Date.now();
+    sqlite.prepare('UPDATE system_meta SET catalog_revision_id = 3 WHERE id = 1').run();
+    sqlite
+      .prepare(
+        `INSERT INTO allowed_users (user_hash, role, status, created_at, updated_at)
+         VALUES (?, 'member', 'active', ?, ?)`
+      )
+      .run(userHash, now, now);
+    const primaryEd = generateEd25519Keypair();
+    const primaryX = generateX25519Keypair();
+    sqlite
+      .prepare(
+        `INSERT INTO user_devices (user_hash, device_id, platform, device_name, device_pubkey_b64u, enc_pub_key, enc_key_sig_b64u, wrapped_user_key_b64u, revoked_at, last_seen_at, created_at)
+         VALUES (?, 'primary_phone_item19', 'android_mobile', 'Primary Phone', ?, ?, 'sig', 'wuk', NULL, ?, ?)`
+      )
+      .run(userHash, primaryEd.publicKeyB64u, primaryX.publicKeyB64u, now, now);
+
+    // Mint a valid TMA boot session token for the second device
+    const sessKey = await webcrypto.subtle.importKey(
+      'raw',
+      new TextEncoder().encode(sessionSecret),
+      { name: 'HMAC', hash: 'SHA-256' },
+      false,
+      ['sign']
+    );
+    const signBootTok = async (did: string): Promise<string> => {
+      const payloadB64 = bytesToBase64Url(
+        new TextEncoder().encode(JSON.stringify({ uh: userHash, role: 'member', did, tma: 1, exp: Date.now() + 3600_000 }))
+      );
+      const sigB64 = bytesToBase64Url(
+        new Uint8Array(await webcrypto.subtle.sign('HMAC', sessKey, new TextEncoder().encode(`tp1s.${payloadB64}`)))
+      );
+      return `tp1s.${payloadB64}.${sigB64}`;
+    };
+
+    // Wire TelePortClientKeyring directly to the real assembled Worker
+    const { TelePortClientKeyring } = await import('../src/crypto/teleport-keyring');
+    const origFetch = globalThis.fetch;
+    const origWindow = (globalThis as any).window;
+    const origLocalStorage = (globalThis as any).localStorage;
+    const lsStore = new Map<string, string>();
+    (globalThis as any).localStorage = {
+      getItem: (k: string) => (lsStore.has(k) ? lsStore.get(k)! : null),
+      setItem: (k: string, v: string) => lsStore.set(k, String(v)),
+      removeItem: (k: string) => lsStore.delete(k),
+      clear: () => lsStore.clear(),
+    };
+    (globalThis as any).window = {
+      location: { origin: 'https://teleport.example', href: 'https://teleport.example/', hostname: 'teleport.example' },
+      localStorage: (globalThis as any).localStorage,
+      dispatchEvent: () => true,
+    };
+
+    try {
+      let secondDevSessionToken = '';
+      globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+        const rawUrl = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+        const fullUrl = rawUrl.startsWith('http') ? rawUrl : `https://teleport.example${rawUrl}`;
+        if (fullUrl.includes('/api/auth/tma-session')) {
+          return new Response(
+            JSON.stringify({
+              ok: true,
+              session_token: secondDevSessionToken,
+              user_hash: userHash,
+              role: 'member',
+              db_epoch_id: 'ep_item19',
+              current_key_version: 1,
+              active_device_count: 1,
+              device_registered: false,
+              has_key_version_1: true,
+              needs_bootstrap: false,
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+        const headers = new Headers(init?.headers || (input instanceof Request ? input.headers : undefined));
+        headers.set('CF-Connecting-IP', '198.51.100.190');
+        const reqObj = new Request(fullUrl, {
+          method: init?.method || (input instanceof Request ? input.method : 'GET'),
+          headers,
+          body: init?.body,
+        });
+        return await worker.fetch(reqObj, workerEnv, workerCtx);
+      }) as typeof fetch;
+
+      const kr2 = new TelePortClientKeyring();
+      await kr2.init();
+      secondDevSessionToken = await signBootTok(kr2.getDeviceId());
+      const authRes = await kr2.authenticateWebSession('web_tok_item19');
+      assert.strictEqual(authRes.ok, true);
+
+      // 3a. Real Worker /api/tma/vault/config without TG_API_ID / TG_API_HASH -> 200 OK (false, null, null)
+      const cfgResp = await kr2.fetchWithKeyringAuth('/api/tma/vault/config', { method: 'GET' });
+      assert.strictEqual(cfgResp.status, 200, 'Real /api/tma/vault/config without server TG secrets must return 200 OK');
+      const cfgJson = (await cfgResp.json()) as Record<string, unknown>;
+      assert.strictEqual(cfgJson.ok, true);
+      assert.strictEqual(cfgJson.tg_api_configured, false);
+      assert.strictEqual(cfgJson.api_id, null);
+      assert.strictEqual(cfgJson.api_hash, null);
+      assert.strictEqual(cfgJson.error, undefined);
+
+      // 3b. Real Worker POST /api/v1/auth/bootstrap-device from 2nd device while primary is active -> 409 BOOTSTRAP_ALREADY_COMPLETED
+      const bootRes = await kr2.runTag0DeviceBootstrap({
+        userHash,
+        role: 'member',
+        hasExistingKeyVersion1: true,
+      });
+      assert.strictEqual(bootRes.ok, false, '2nd device bootstrap against real Worker must fail');
+      assert.strictEqual(bootRes.httpStatus, 409, '2nd device bootstrap must receive HTTP 409 from real Worker');
+      assert.strictEqual(
+        bootRes.errorCode,
+        'BOOTSTRAP_ALREADY_COMPLETED',
+        'TelePortClientKeyring must propagate structured errorCode BOOTSTRAP_ALREADY_COMPLETED from real Worker'
+      );
+      assert.strictEqual(
+        kr2.getDeviceOnboardingState().lastBootstrapError?.errorCode,
+        'BOOTSTRAP_ALREADY_COMPLETED'
+      );
+    } finally {
+      globalThis.fetch = origFetch;
+      (globalThis as any).window = origWindow;
+      (globalThis as any).localStorage = origLocalStorage;
+    }
+  }
+
+  console.log('✓ Item 19: Bootstrap no-MAC/rev>0 & 2nd-device 409, admin-ops pending_invite rebind + forged MAC rejection, TOFU_ADMIN_KEY_MISMATCH & BYO config verified');
+}
+
 async function main(): Promise<void> {
   await testCrossChunkAes256CtrTs();
   await testServiceWorkerCrossChunkAndSafari206Probe();
@@ -7650,6 +8194,7 @@ async function main(): Promise<void> {
   await testItem16CalmStartupAndSettingsAmpelUx();
   await testItem17ZeroLeakLocalCatalogSearchAndFts5Hardening();
   await testItem18OnboardingBootstrapErrorsAndContextAssistant();
+  await testItem19BootstrapRebindTofuByoRegressions();
   console.log('ALL TELEPORT HARDENING TS TESTS PASSED');
 }
 

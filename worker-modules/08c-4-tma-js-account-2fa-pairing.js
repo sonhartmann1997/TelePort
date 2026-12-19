@@ -1,13 +1,17 @@
-      async function confirm2faSetupEnable() {
+      async function confirm2faSetupEnable(btnEl) {
         if (authActionInFlight) return;
         const inp = document.getElementById("verifyTotpSetupInp");
         const fb = document.getElementById("totpFeedback");
+        const targetBtn = btnEl || document.getElementById("confirm2faEnableBtn");
         const code = (inp ? inp.value : "").trim();
         if (!/^\\d{6}$/.test(code)) {
           if (fb) { fb.style.color = "#f87171"; fb.textContent = "⚠️ Bitte einen gültigen 6-stelligen Zahlencode eingeben."; }
           return;
         }
         authActionInFlight = true;
+        if (typeof tpSetButtonBusyClient === "function") {
+          tpSetButtonBusyClient(targetBtn, true, "Wird gesendet…");
+        }
         if (fb) { fb.style.color = "#fbbf24"; fb.textContent = "⏳ Prüfe TOTP-Code..."; }
         try {
           const r = await apiFetchJson(API_BASE + "/auth/2fa", {
@@ -29,15 +33,22 @@
           if (fb) { fb.style.color = "#f87171"; fb.textContent = "❌ " + err.message; }
         } finally {
           authActionInFlight = false;
+          if (typeof tpSetButtonBusyClient === "function") {
+            tpSetButtonBusyClient(targetBtn, false);
+          }
         }
       }
 
-      async function disable2faProtection() {
+      async function disable2faProtection(btnEl) {
         if (authActionInFlight) return;
         const inp = document.getElementById("disable2faCodeInp");
         const fb = document.getElementById("totpFeedback");
+        const targetBtn = btnEl || document.getElementById("disable2faBtn");
         const code = (inp ? inp.value : "").trim();
         authActionInFlight = true;
+        if (typeof tpSetButtonBusyClient === "function") {
+          tpSetButtonBusyClient(targetBtn, true, "Wird gesendet…");
+        }
         if (fb) { fb.style.color = "#fbbf24"; fb.textContent = "⏳ Deaktiviere 2FA..."; }
         try {
           const r = await apiFetchJson(API_BASE + "/auth/2fa", {
@@ -59,16 +70,20 @@
           if (fb) { fb.style.color = "#f87171"; fb.textContent = "❌ " + err.message; }
         } finally {
           authActionInFlight = false;
+          if (typeof tpSetButtonBusyClient === "function") {
+            tpSetButtonBusyClient(targetBtn, false);
+          }
         }
       }
 
-      async function submitWebLogin() {
+      async function submitWebLogin(btnEl) {
         if (authActionInFlight) return;
         const uInp = document.getElementById("loginUsernameInp");
         const pInp = document.getElementById("loginPasswordInp");
         const tInp = document.getElementById("loginTotpInp");
         const tWrap = document.getElementById("login2faWrap");
         const fb = document.getElementById("loginModalFeedback");
+        const targetBtn = btnEl || document.getElementById("submitWebLoginBtn");
         const username = (uInp ? uInp.value : "").trim();
         const password = pInp ? pInp.value : "";
         const totpCode = (tInp ? tInp.value : "").trim();
@@ -77,6 +92,9 @@
           return;
         }
         authActionInFlight = true;
+        if (typeof tpSetButtonBusyClient === "function") {
+          tpSetButtonBusyClient(targetBtn, true, "Wird gesendet…");
+        }
         if (fb) { fb.style.color = "#fbbf24"; fb.textContent = "⏳ Prüfe Zugangsdaten..."; }
         try {
           const r = await apiFetchJson(API_BASE + "/auth/login", {
@@ -106,7 +124,14 @@
             return;
           }
           sessionToken = r.sessionToken || "";
-          try { localStorage.setItem("tma_session_token", sessionToken); } catch (e) {}
+          if (typeof tpSafeLocalStorageSetClient === "function") {
+            tpSafeLocalStorageSetClient("tma_session_token", sessionToken, { source: "web_login_session" });
+          } else {
+            try { localStorage.setItem("tma_session_token", sessionToken); } catch (e) {}
+          }
+          if (typeof window.clearTelePortSessionExpiredClient === "function") {
+            window.clearTelePortSessionExpiredClient();
+          }
           if (typeof window.saveCachedAuthUserSnapshot === "function") window.saveCachedAuthUserSnapshot(sessionToken, r.user, false);
           state.isAuthenticated = true;
           state.authUser = r.user;
@@ -135,14 +160,18 @@
           if (fb) { fb.style.color = "#f87171"; fb.textContent = "❌ " + err.message; }
         } finally {
           authActionInFlight = false;
+          if (typeof tpSetButtonBusyClient === "function") {
+            tpSetButtonBusyClient(targetBtn, false);
+          }
         }
       }
 
-      async function submitSaveAccountCredentials() {
+      async function submitSaveAccountCredentials(btnEl) {
         if (authActionInFlight) return;
         const uInp = document.getElementById("setAccUsernameInp");
         const pInp = document.getElementById("setAccPasswordInp");
         const fb = document.getElementById("setAccFeedback");
+        const targetBtn = btnEl || document.getElementById("saveAccCredsBtn");
         const customUsername = (uInp ? uInp.value : "").trim();
         const password = pInp ? pInp.value : "";
         if (!customUsername || password.length < 6) {
@@ -150,6 +179,9 @@
           return;
         }
         authActionInFlight = true;
+        if (typeof tpSetButtonBusyClient === "function") {
+          tpSetButtonBusyClient(targetBtn, true, "Wird gesendet…");
+        }
         if (fb) { fb.style.color = "#fbbf24"; fb.textContent = "⏳ Verschlüssele Passwort (PBKDF2-SHA256) & sichere Account..."; }
         try {
           const r = await apiFetchJson(API_BASE + "/auth/set-account", {
@@ -163,7 +195,11 @@
           }
           if (r.sessionToken) {
             sessionToken = r.sessionToken;
-            try { localStorage.setItem("tma_session_token", sessionToken); } catch (e) {}
+            if (typeof tpSafeLocalStorageSetClient === "function") {
+              tpSafeLocalStorageSetClient("tma_session_token", sessionToken, { source: "save_account_session" });
+            } else {
+              try { localStorage.setItem("tma_session_token", sessionToken); } catch (e) {}
+            }
           }
           state.authUser = r.user;
           if (sessionToken && r.user && typeof window.saveCachedAuthUserSnapshot === "function") {
@@ -175,6 +211,9 @@
           if (fb) { fb.style.color = "#f87171"; fb.textContent = "❌ " + err.message; }
         } finally {
           authActionInFlight = false;
+          if (typeof tpSetButtonBusyClient === "function") {
+            tpSetButtonBusyClient(targetBtn, false);
+          }
         }
       }
 
@@ -217,6 +256,15 @@
           _tpDeviceOnboardingState.keyReceivedBannerTimer = null;
         }
         _tpDeviceOnboardingState.kcommitMismatchDiag = null;
+        if (window._tpSessionExpiredState) {
+          window._tpSessionExpiredState.expired = false;
+          window._tpSessionExpiredState.dismissed = false;
+        }
+        if (window._tpCatalogSyncResumeState) {
+          window._tpCatalogSyncResumeState.interrupted = false;
+          window._tpCatalogSyncResumeState.reason = "";
+          window._tpCatalogSyncResumeState.dismissed = false;
+        }
         if (window.TelePortKeyring && typeof window.TelePortKeyring.setSessionToken === "function") {
           try { window.TelePortKeyring.setSessionToken(""); } catch (_e) {}
         }
@@ -284,8 +332,13 @@
           if (fb) fb.textContent = msg;
           if (tofuFb) tofuFb.textContent = msg;
         };
-        if (btn) btn.disabled = true;
-        if (tofuBtn) tofuBtn.disabled = true;
+        if (typeof tpSetButtonBusyClient === "function") {
+          tpSetButtonBusyClient(btn, true, "Wird zurückgesetzt…");
+          tpSetButtonBusyClient(tofuBtn, true, "Wird zurückgesetzt…");
+        } else {
+          if (btn) btn.disabled = true;
+          if (tofuBtn) tofuBtn.disabled = true;
+        }
         setResetFeedback("⏳ Lösche Session, Schlüsselbund & lokalen Cache…");
         try {
           if (typeof window.unregisterTvPresenceBeforeLogoutClient === "function") {
@@ -367,8 +420,13 @@
           }, 250);
           return true;
         } catch (err) {
-          if (btn) btn.disabled = false;
-          if (tofuBtn) tofuBtn.disabled = false;
+          if (typeof tpSetButtonBusyClient === "function") {
+            tpSetButtonBusyClient(btn, false);
+            tpSetButtonBusyClient(tofuBtn, false);
+          } else {
+            if (btn) btn.disabled = false;
+            if (tofuBtn) tofuBtn.disabled = false;
+          }
           const tofuCancelBtn = document.getElementById("tpTofuResetCancelStep2Btn");
           const tofuCloseBtn = document.getElementById("tpTofuDiagCloseBtn");
           if (tofuCancelBtn) tofuCancelBtn.disabled = false;
@@ -529,14 +587,14 @@
       let lastModalTriggerEl = null;
       let lastModalHeroReturnId = "";
 
-      // Clientseitiger Instant-Cache (5 Min TTL für Staffeln/Ähnliche, 15 Min + localStorage für die letzten 12 Titel-Details)
-      const CLIENT_CACHE_TTL_MS = 5 * 60 * 1000;
-      const CLIENT_DETAILS_TTL_MS = 15 * 60 * 1000;
-      const CLIENT_DETAILS_CACHE_MAX = 24;
-      const CLIENT_SEASON_CACHE_MAX = 18;
+      // Clientseitiger Instant-Cache (60 Min TTL für Staffeln/Ähnliche, 4 Std + localStorage für bis zu 20 Titel-Details -> schont Cloudflare Free Worker)
+      const CLIENT_CACHE_TTL_MS = 60 * 60 * 1000;
+      const CLIENT_DETAILS_TTL_MS = 4 * 60 * 60 * 1000;
+      const CLIENT_DETAILS_CACHE_MAX = 48;
+      const CLIENT_SEASON_CACHE_MAX = 36;
       const PERSISTENT_DETAILS_CACHE_KEY = "tma_details_cache_v1";
-      const PERSISTENT_DETAILS_MAX = 10;
-      const PERSISTENT_DETAILS_MAX_BYTES = 140000;
+      const PERSISTENT_DETAILS_MAX = 20;
+      const PERSISTENT_DETAILS_MAX_BYTES = 320000;
       const clientDetailsCache = new Map();
       const clientSeasonCache = new Map();
       const inFlightDetailsFetchMap = new Map();
@@ -574,7 +632,10 @@
               if ((now - v.ts) >= CLIENT_DETAILS_TTL_MS) continue;
               fresh.push([k, v]);
             }
-            let slice = fresh.slice(-PERSISTENT_DETAILS_MAX);
+            const maxCount = (window._tpStorageQuotaState && window._tpStorageQuotaState.degraded)
+              ? Math.min(3, PERSISTENT_DETAILS_MAX)
+              : PERSISTENT_DETAILS_MAX;
+            let slice = fresh.slice(-maxCount);
             if (!slice.length) {
               localStorage.removeItem(PERSISTENT_DETAILS_CACHE_KEY);
               return;
@@ -587,7 +648,14 @@
             if (serialized.length <= PERSISTENT_DETAILS_MAX_BYTES) {
               localStorage.setItem(PERSISTENT_DETAILS_CACHE_KEY, serialized);
             }
-          } catch (_e) {}
+          } catch (err) {
+            if (typeof tpIsQuotaExceededErrorClient === "function" && tpIsQuotaExceededErrorClient(err)) {
+              if (typeof tpHandleStorageQuotaExceededClient === "function") {
+                tpHandleStorageQuotaExceededClient("details_cache", err);
+              }
+              try { localStorage.removeItem(PERSISTENT_DETAILS_CACHE_KEY); } catch (_re) {}
+            }
+          }
         }, 400);
       }
       hydratePersistentDetailsCacheClient();
@@ -1276,7 +1344,11 @@
         persistRecentViewedTimer = setTimeout(() => {
           persistRecentViewedTimer = null;
           const writeRecent = () => {
-            try { localStorage.setItem("tma_recent_viewed", JSON.stringify(recentViewedList)); } catch (_e) {}
+            if (typeof tpSafeLocalStorageSetClient === "function") {
+              tpSafeLocalStorageSetClient("tma_recent_viewed", JSON.stringify(recentViewedList), { source: "recent_viewed" });
+            } else {
+              try { localStorage.setItem("tma_recent_viewed", JSON.stringify(recentViewedList)); } catch (_e) {}
+            }
           };
           if (typeof window !== "undefined" && typeof window.requestIdleCallback === "function") {
             window.requestIdleCallback(writeRecent, { timeout: 1200 });
@@ -2248,14 +2320,31 @@
         }
       }
 
+      const _tpRightMenuDeleteInFlight = new Set();
       async function deleteWishlistItemFromRightMenuClient(ev, uid) {
         if (ev && typeof ev.stopPropagation === "function") ev.stopPropagation();
         if (!uid) return;
-        if (typeof deleteSavedUid === "function") {
-          await deleteSavedUid(uid);
-          syncRightMenuBadgesClient();
-          if (state.rightMenuTab === "wishlist") {
-            renderRightMenuSubPanelContentClient(false);
+        const key = String(uid);
+        if (_tpRightMenuDeleteInFlight.has(key)) return;
+        const btnEl = ev && ev.currentTarget && ev.currentTarget.tagName === "BUTTON" ? ev.currentTarget : null;
+        _tpRightMenuDeleteInFlight.add(key);
+        if (btnEl) {
+          btnEl.disabled = true;
+          btnEl.setAttribute("aria-busy", "true");
+        }
+        try {
+          if (typeof deleteSavedUid === "function") {
+            await deleteSavedUid(uid);
+            syncRightMenuBadgesClient();
+            if (state.rightMenuTab === "wishlist") {
+              renderRightMenuSubPanelContentClient(false);
+            }
+          }
+        } finally {
+          _tpRightMenuDeleteInFlight.delete(key);
+          if (btnEl && btnEl.isConnected) {
+            btnEl.disabled = false;
+            btnEl.removeAttribute("aria-busy");
           }
         }
       }

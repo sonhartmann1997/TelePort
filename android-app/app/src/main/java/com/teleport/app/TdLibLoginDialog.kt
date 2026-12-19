@@ -59,6 +59,8 @@ class TdLibLoginDialog(
     private var uiScope: CoroutineScope? = null
     private var stateCollectorJob: Job? = null
     private var qrRenderJob: Job? = null
+    private var apiCredsStatusLoadJob: Job? = null
+    private var cachedApiCredsStatusJson: org.json.JSONObject? = null
 
     private lateinit var titleText: TextView
     private lateinit var subtitleText: TextView
@@ -145,6 +147,8 @@ class TdLibLoginDialog(
         }
     }
 
+    fun isShowing(): Boolean = dialog?.isShowing == true
+
     fun dismiss() {
         cleanupScope()
         try {
@@ -195,6 +199,8 @@ class TdLibLoginDialog(
         isSubmittingAuthStep = false
         qrRenderJob?.cancel()
         qrRenderJob = null
+        apiCredsStatusLoadJob?.cancel()
+        apiCredsStatusLoadJob = null
         stateCollectorJob?.cancel()
         stateCollectorJob = null
         uiScope?.cancel()
@@ -203,7 +209,16 @@ class TdLibLoginDialog(
 
     private fun buildRootLayout(context: Context): View {
         val isCompactPhone = context.resources.configuration.smallestScreenWidthDp < 600
+        val isTv = ServerConfigStore.isTvPlatform(ServerConfigStore.detectDevicePlatform(context))
         val screenWidthPx = context.resources.displayMetrics.widthPixels
+        val screenHeightPx = context.resources.displayMetrics.heightPixels
+        val (overscanH, overscanV) = MainActivity.computeTvOverscanPaddingPx(
+            screenWidthPx = screenWidthPx,
+            screenHeightPx = screenHeightPx,
+            isTv = isTv,
+            fallbackHorizPx = if (isCompactPhone) dp(16) else dp(32),
+            fallbackVertPx = dp(20)
+        )
 
         val scroll = ScrollView(context).apply {
             isFillViewport = true
@@ -213,16 +228,15 @@ class TdLibLoginDialog(
         val outer = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER
-            val horizPad = if (isCompactPhone) dp(16) else dp(32)
-            setPadding(horizPad, dp(20), horizPad, dp(24))
+            setPadding(overscanH, overscanV, overscanH, overscanV.coerceAtLeast(dp(24)))
         }
 
-        val cardWidthPx = if (isCompactPhone) {
+        val cardWidthPx = if (isCompactPhone && !isTv) {
             ViewGroup.LayoutParams.MATCH_PARENT
         } else {
-            minOf(dp(580), (screenWidthPx - dp(64)).coerceAtLeast(dp(320)))
+            minOf(dp(600), (screenWidthPx - overscanH * 2).coerceAtLeast(dp(320)))
         }
-        val cardPad = if (isCompactPhone) dp(18) else dp(28)
+        val cardPad = if (isCompactPhone && !isTv) dp(18) else dp(28)
 
         val card = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
@@ -337,6 +351,7 @@ class TdLibLoginDialog(
         }
 
         primaryEditText = EditText(context).apply {
+            id = View.generateViewId()
             setTextColor(Color.WHITE)
             setHintTextColor(Color.parseColor("#64748B"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
@@ -432,6 +447,7 @@ class TdLibLoginDialog(
         }
 
         apiIdEditText = EditText(context).apply {
+            id = View.generateViewId()
             hint = "z. B. 12345678"
             setTextColor(Color.WHITE)
             setHintTextColor(Color.parseColor("#64748B"))
@@ -440,6 +456,7 @@ class TdLibLoginDialog(
             isSingleLine = true
             isFocusable = true
             isFocusableInTouchMode = true
+            minimumHeight = dp(48)
             background = createFocusableInputStateDrawable()
             setPadding(dp(14), dp(11), dp(14), dp(11))
             layoutParams = LinearLayout.LayoutParams(
@@ -473,6 +490,7 @@ class TdLibLoginDialog(
         }
 
         apiHashEditText = EditText(context).apply {
+            id = View.generateViewId()
             hint = "32-stelliger Hex-Hash"
             setTextColor(Color.WHITE)
             setHintTextColor(Color.parseColor("#64748B"))
@@ -482,6 +500,7 @@ class TdLibLoginDialog(
             isSingleLine = true
             isFocusable = true
             isFocusableInTouchMode = true
+            minimumHeight = dp(48)
             background = createFocusableInputStateDrawable()
             setPadding(dp(14), dp(11), dp(14), dp(11))
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
@@ -508,6 +527,9 @@ class TdLibLoginDialog(
                 text = if (isApiHashVisible) "Verbergen" else "Anzeigen"
             }
         }
+
+        apiHashEditText.nextFocusRightId = toggleApiHashVisibilityBtn.id
+        toggleApiHashVisibilityBtn.nextFocusLeftId = apiHashEditText.id
 
         apiHashRow.addView(apiHashEditText)
         apiHashRow.addView(toggleApiHashVisibilityBtn)
@@ -605,12 +627,39 @@ class TdLibLoginDialog(
     }
 
     private fun prefillApiCredsFormFromStatus() {
-        val status = tdLibManager.getTgApiCredentialStatusJson()
+        cachedApiCredsStatusJson?.let { applyApiCredsStatusToUi(it, applyFormPrefill = true) }
+        refreshApiCredsStatusAsync(applyFormPrefill = true)
+    }
+
+    private fun refreshApiCredsStatusAsync(applyFormPrefill: Boolean) {
+        apiCredsStatusLoadJob?.cancel()
+        apiCredsStatusLoadJob = uiScope?.launch {
+            val status = withContext(Dispatchers.IO) {
+                tdLibManager.getTgApiCredentialStatusJson()
+            }
+            if (dialog?.isShowing != true) return@launch
+            cachedApiCredsStatusJson = status
+            applyApiCredsStatusToUi(status, applyFormPrefill = applyFormPrefill)
+            updateDynamicDpadFocusChains()
+        }
+    }
+
+    private fun applyApiCredsStatusToUi(status: org.json.JSONObject, applyFormPrefill: Boolean) {
         val hasCustom = status.optBoolean("has_custom", false)
         val serverConfigured = status.optBoolean("server_configured", false)
         val customId = status.optInt("custom_api_id", 0)
         val customHashMasked = status.optString("custom_api_hash_masked", "")
         val serverId = status.optInt("server_api_id", 0)
+
+        if (::openApiCredsToggleBtn.isInitialized) {
+            openApiCredsToggleBtn.text = if (hasCustom && customId > 0) {
+                "Eigene API-Daten verwalten (#$customId)"
+            } else {
+                "Eigene API-Daten verwenden (Erweitert)"
+            }
+        }
+
+        if (!applyFormPrefill) return
 
         if (hasCustom && customId > 0) {
             if (apiIdEditText.text.isNullOrBlank()) {
@@ -728,13 +777,8 @@ class TdLibLoginDialog(
             qrRenderJob?.cancel()
             releaseQrBitmap()
         }
-        val status = tdLibManager.getTgApiCredentialStatusJson()
-        val hasCustom = status.optBoolean("has_custom", false)
-        openApiCredsToggleBtn.text = if (hasCustom) {
-            "Eigene API-Daten verwalten (#${status.optInt("custom_api_id", 0)})"
-        } else {
-            "Eigene API-Daten verwenden (Erweitert)"
-        }
+        cachedApiCredsStatusJson?.let { applyApiCredsStatusToUi(it, applyFormPrefill = false) }
+        refreshApiCredsStatusAsync(applyFormPrefill = isManualApiCredsFormOpen || state is TdLibManager.AuthUiState.WaitingForApiCredentials)
 
         if (isManualApiCredsFormOpen && state !is TdLibManager.AuthUiState.Ready) {
             subtitleText.text = "Eigene Telegram API-Daten (Erweitert)"
@@ -745,6 +789,7 @@ class TdLibLoginDialog(
             apiCredentialsSectionContainer.visibility = View.VISIBLE
             closeApiCredsFormBtn.visibility = if (state is TdLibManager.AuthUiState.WaitingForApiCredentials) View.GONE else View.VISIBLE
             prefillApiCredsFormFromStatus()
+            updateDynamicDpadFocusChains()
             return
         }
 
@@ -932,6 +977,50 @@ class TdLibLoginDialog(
                 retryBootstrapBtn.requestFocus()
             }
         }
+        updateDynamicDpadFocusChains()
+    }
+
+    /**
+     * Links only currently visible controls into clean vertical/horizontal D-Pad chains
+     * so Fire TV remotes never jump into hidden (`View.GONE`) buttons.
+     */
+    private fun updateDynamicDpadFocusChains() {
+        val visibleVertical = mutableListOf<View>()
+        if (qrSectionContainer.visibility == View.VISIBLE) {
+            if (refreshQrBtn.visibility == View.VISIBLE) visibleVertical.add(refreshQrBtn)
+            if (switchToPhoneBtn.visibility == View.VISIBLE) visibleVertical.add(switchToPhoneBtn)
+        }
+        if (inputSectionContainer.visibility == View.VISIBLE) {
+            if (primaryEditText.visibility == View.VISIBLE) visibleVertical.add(primaryEditText)
+            if (primarySubmitBtn.visibility == View.VISIBLE) visibleVertical.add(primarySubmitBtn)
+            if (backToPhoneBtn.visibility == View.VISIBLE) visibleVertical.add(backToPhoneBtn)
+            if (switchToQrBtn.visibility == View.VISIBLE) visibleVertical.add(switchToQrBtn)
+        }
+        if (apiCredentialsSectionContainer.visibility == View.VISIBLE) {
+            visibleVertical.add(apiIdEditText)
+            visibleVertical.add(apiHashEditText)
+            if (saveApiCredsBtn.visibility == View.VISIBLE) visibleVertical.add(saveApiCredsBtn)
+            if (clearApiCredsBtn.visibility == View.VISIBLE) visibleVertical.add(clearApiCredsBtn)
+            if (closeApiCredsFormBtn.visibility == View.VISIBLE) visibleVertical.add(closeApiCredsFormBtn)
+        }
+        if (openApiCredsToggleBtn.visibility == View.VISIBLE) visibleVertical.add(openApiCredsToggleBtn)
+        if (retryBootstrapBtn.visibility == View.VISIBLE) visibleVertical.add(retryBootstrapBtn)
+        if (cancelBtn.visibility == View.VISIBLE) visibleVertical.add(cancelBtn)
+
+        visibleVertical.forEach { view ->
+            if (view.id == View.NO_ID) view.id = View.generateViewId()
+        }
+        for (i in visibleVertical.indices) {
+            val current = visibleVertical[i]
+            current.nextFocusUpId = if (i > 0) visibleVertical[i - 1].id else current.id
+            current.nextFocusDownId = if (i < visibleVertical.lastIndex) visibleVertical[i + 1].id else current.id
+        }
+        if (apiCredentialsSectionContainer.visibility == View.VISIBLE) {
+            toggleApiHashVisibilityBtn.nextFocusLeftId = apiHashEditText.id
+            apiHashEditText.nextFocusRightId = toggleApiHashVisibilityBtn.id
+            toggleApiHashVisibilityBtn.nextFocusUpId = apiIdEditText.id
+            toggleApiHashVisibilityBtn.nextFocusDownId = apiHashEditText.nextFocusDownId
+        }
     }
 
     private fun showErrorBannerIfPresent(message: String?) {
@@ -945,6 +1034,7 @@ class TdLibLoginDialog(
 
     private fun createDpadButton(context: Context, label: String, isPrimary: Boolean): Button {
         return Button(context).apply {
+            id = View.generateViewId()
             text = label
             isAllCaps = false
             isFocusable = true
@@ -969,13 +1059,13 @@ class TdLibLoginDialog(
             shape = GradientDrawable.RECTANGLE
             cornerRadius = dp(12).toFloat()
             setColor(Color.parseColor(if (isPrimary) "#0EA5E9" else "#334155"))
-            setStroke(dp(3), Color.parseColor(if (isPrimary) "#FFFFFF" else "#38BDF8"))
+            setStroke(dp(3), Color.parseColor("#FF7A00"))
         }
         val pressedBg = GradientDrawable().apply {
             shape = GradientDrawable.RECTANGLE
             cornerRadius = dp(12).toFloat()
             setColor(Color.parseColor(if (isPrimary) "#0369A1" else "#475569"))
-            setStroke(dp(2), Color.parseColor("#38BDF8"))
+            setStroke(dp(3), Color.parseColor("#FFB74D"))
         }
         val normalBg = GradientDrawable().apply {
             shape = GradientDrawable.RECTANGLE
@@ -995,7 +1085,7 @@ class TdLibLoginDialog(
             shape = GradientDrawable.RECTANGLE
             cornerRadius = dp(10).toFloat()
             setColor(Color.parseColor("#0F172A"))
-            setStroke(dp(3), Color.parseColor("#38BDF8"))
+            setStroke(dp(3), Color.parseColor("#FF7A00"))
         }
         val normalBg = GradientDrawable().apply {
             shape = GradientDrawable.RECTANGLE

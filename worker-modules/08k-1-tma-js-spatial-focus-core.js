@@ -2099,8 +2099,17 @@
             return;
           }
         }
-        // Direkte 1-Schritt-Aktion auf Film-/Serien-Cover: Öffnet sofort die Detailansicht!
-        currentSpatialEl.click();
+        // Direkte 1-Schritt-Aktion: Auf TV sofortiges 0ms-Klick-Feedback ohne Layout-Reflow anzeigen
+        const clickedSpatialEl = currentSpatialEl;
+        if (clickedSpatialEl && clickedSpatialEl.classList && typeof window.isCurrentDeviceTvModeClient === "function" && window.isCurrentDeviceTvModeClient()) {
+          clickedSpatialEl.classList.add("is-tv-click-flash");
+          setTimeout(() => {
+            if (clickedSpatialEl && clickedSpatialEl.classList) {
+              clickedSpatialEl.classList.remove("is-tv-click-flash");
+            }
+          }, 110);
+        }
+        clickedSpatialEl.click();
         if (tag === "SUMMARY" && typeof invalidateSpatialVisibleFocusablesCache === "function") {
           setTimeout(invalidateSpatialVisibleFocusablesCache, 0);
         }

@@ -1056,6 +1056,162 @@
             }
           });
 
+          let _tpSwWaitingWorker = null;
+          let _tpSwUpdateBannerDismissed = false;
+          let _tpSwUserRequestedReload = false;
+          let _tpSwControllerReloadBound = false;
+
+          function isTelePortStreamCurrentlyActiveClient() {
+            try {
+              if (typeof _tpActiveStreamsMap !== "undefined" && _tpActiveStreamsMap && _tpActiveStreamsMap.size > 0) {
+                return true;
+              }
+              const playerOv = document.getElementById("tpWebStreamPlayerOverlay");
+              if (playerOv && playerOv.style.display !== "none" && playerOv.offsetParent !== null) {
+                return true;
+              }
+              const vids = document.querySelectorAll("video");
+              for (let i = 0; i < vids.length; i++) {
+                const v = vids[i];
+                if (v && !v.paused && !v.ended && v.readyState > 0 && !v.closest(".hero-bg-video, .detail-bg-teaser")) {
+                  return true;
+                }
+              }
+            } catch (_e) {}
+            return false;
+          }
+          window.isTelePortStreamCurrentlyActiveClient = isTelePortStreamCurrentlyActiveClient;
+
+          function removeTelePortSwUpdateBannerClient() {
+            const existing = document.getElementById("tpSwUpdateBanner");
+            if (existing && existing.parentNode) {
+              existing.parentNode.removeChild(existing);
+              if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
+                try { invalidateSpatialVisibleFocusablesCache(); } catch (_e) {}
+              }
+            }
+          }
+
+          function mountTelePortSwUpdateBannerClient(waitingWorker) {
+            if (window.TelePortNative) return;
+            if (!waitingWorker) return;
+            _tpSwWaitingWorker = waitingWorker;
+            if (_tpSwUpdateBannerDismissed) return;
+            if (!document.body) {
+              window.addEventListener("DOMContentLoaded", function() {
+                mountTelePortSwUpdateBannerClient(_tpSwWaitingWorker);
+              }, { once: true });
+              return;
+            }
+            if (document.getElementById("tpSwUpdateBanner")) return;
+
+            const updateBtn = tpElClient("button", {
+              type: "button",
+              id: "tpSwUpdateApplyBtn",
+              "class": "btn blue ui-inline",
+              style: "min-height:44px;padding:7px 14px;font-size:12.5px;font-weight:800;white-space:nowrap",
+              text: "Jetzt aktualisieren",
+              onClick: function() {
+                if (!_tpSwWaitingWorker || _tpSwWaitingWorker.state === "redundant") {
+                  _tpSwWaitingWorker = null;
+                  removeTelePortSwUpdateBannerClient();
+                  return;
+                }
+                const streamActiveNow = isTelePortStreamCurrentlyActiveClient();
+                if (streamActiveNow) {
+                  updateBtn.disabled = true;
+                  updateBtn.setAttribute("aria-busy", "false");
+                  updateBtn.replaceChildren(tpElClient("span", { text: "Nach Stream aktiv" }));
+                } else if (typeof tpSetButtonBusyClient === "function") {
+                  tpSetButtonBusyClient(updateBtn, true, "Aktualisiere…");
+                } else {
+                  updateBtn.disabled = true;
+                  updateBtn.textContent = "Aktualisiere…";
+                }
+                _tpSwUserRequestedReload = true;
+                try {
+                  _tpSwWaitingWorker.postMessage({ type: "TP_SKIP_WAITING" });
+                } catch (_e) {}
+                if (streamActiveNow && typeof showHudToast === "function") {
+                  showHudToast("ℹ️ Update vorgemerkt – wird erst nach dem laufenden Stream aktiviert.");
+                }
+              }
+            });
+
+            const closeBtn = tpElClient("button", {
+              type: "button",
+              "class": "btn close-slate tp-close-btn is-compact",
+              style: "min-height:44px;min-width:44px",
+              title: "Später aktualisieren",
+              "aria-label": "Update-Hinweis schließen",
+              onClick: function() {
+                _tpSwUpdateBannerDismissed = true;
+                removeTelePortSwUpdateBannerClient();
+              }
+            }, [tpUiIcoNodeClient("x", "ui-ico tp-close-ico")]);
+
+            const banner = tpElClient("div", {
+              id: "tpSwUpdateBanner",
+              role: "status",
+              "aria-live": "polite",
+              style: "position:fixed;left:50%;transform:translateX(-50%);bottom:calc(12px + var(--tg-safe-bottom, env(safe-area-inset-bottom, 0px)));z-index:100250;display:flex;align-items:center;gap:10px;flex-wrap:wrap;justify-content:center;max-width:calc(100vw - 24px);padding:8px 12px 8px 14px;border-radius:14px;background:rgba(15,23,42,0.96);border:1px solid rgba(56,189,248,0.45);box-shadow:0 12px 32px rgba(0,0,0,0.48);backdrop-filter:blur(12px);color:#f8fafc;font-size:12.5px;font-weight:700"
+            }, [
+              tpElClient("span", {
+                "class": "ui-inline",
+                style: "gap:7px;color:#e0f2fe"
+              }, [
+                tpUiIcoNodeClient("sync", "ui-ico-xs"),
+                tpElClient("span", { text: "Neue App-Version bereit" })
+              ]),
+              updateBtn,
+              closeBtn
+            ]);
+            document.body.appendChild(banner);
+            if (!waitingWorker._tpRedundantBound) {
+              waitingWorker._tpRedundantBound = true;
+              waitingWorker.addEventListener("statechange", function() {
+                if (waitingWorker.state === "redundant") {
+                  if (_tpSwWaitingWorker === waitingWorker) _tpSwWaitingWorker = null;
+                  removeTelePortSwUpdateBannerClient();
+                }
+              });
+            }
+            if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
+              try { invalidateSpatialVisibleFocusablesCache(); } catch (_e) {}
+            }
+          }
+
+          function bindServiceWorkerUpdateWatcherClient(reg) {
+            if (!reg || window.TelePortNative) return;
+            if (reg.waiting && navigator.serviceWorker.controller) {
+              mountTelePortSwUpdateBannerClient(reg.waiting);
+            }
+            if (reg._tpUpdateFoundBound) return;
+            reg._tpUpdateFoundBound = true;
+            reg.addEventListener("updatefound", function() {
+              const installing = reg.installing;
+              if (!installing) return;
+              installing.addEventListener("statechange", function() {
+                if (installing.state === "installed" && navigator.serviceWorker.controller) {
+                  mountTelePortSwUpdateBannerClient(reg.waiting || installing);
+                }
+              });
+            });
+          }
+
+          if (!_tpSwControllerReloadBound) {
+            _tpSwControllerReloadBound = true;
+            navigator.serviceWorker.addEventListener("controllerchange", function() {
+              if (!_tpSwUserRequestedReload) return;
+              if (isTelePortStreamCurrentlyActiveClient()) {
+                removeTelePortSwUpdateBannerClient();
+                return;
+              }
+              _tpSwUserRequestedReload = false;
+              try { window.location.reload(); } catch (_e) {}
+            });
+          }
+
           const registerSwEarlyClient = function() {
             if (window.TelePortNative) {
               navigator.serviceWorker.getRegistrations().then(function(r) {
@@ -1064,13 +1220,348 @@
               return;
             }
             if (window.isSecureContext) {
-              navigator.serviceWorker.register("/sw.js", { scope: "/" }).catch(function() {});
+              navigator.serviceWorker.register("/sw.js", { scope: "/" })
+                .then(function(reg) { bindServiceWorkerUpdateWatcherClient(reg); })
+                .catch(function() {});
             }
           };
           registerSwEarlyClient();
           window.addEventListener("load", registerSwEarlyClient);
         }
       }
+
+      // =========================================================================
+      // ZENTRALE EDGE-CASE-HARDENING-HELFER (Spinner, Quota, 429/503, 401, Sync-Resume)
+      // =========================================================================
+      function tpCreateInlineSpinnerNodeClient() {
+        return tpElClient("span", {
+          "class": "tp-inline-spinner",
+          "aria-hidden": "true",
+          style: "display:inline-block;width:13px;height:13px;border:2px solid currentColor;border-top-color:transparent;border-radius:50%;animation:spin 0.72s linear infinite;flex-shrink:0;vertical-align:middle"
+        });
+      }
+      function tpInlineSpinnerHtmlClient() {
+        return '<span class="tp-inline-spinner" aria-hidden="true" style="display:inline-block;width:13px;height:13px;border:2px solid currentColor;border-top-color:transparent;border-radius:50%;animation:spin 0.72s linear infinite;flex-shrink:0;vertical-align:middle"></span>';
+      }
+      function tpSetButtonBusyClient(btnEl, isBusy, busyLabel) {
+        if (!btnEl || typeof btnEl !== "object") return;
+        if (isBusy) {
+          if (!btnEl._tpBusySavedNodes) {
+            btnEl._tpBusySavedNodes = Array.from(btnEl.childNodes).map((n) => n.cloneNode(true));
+          }
+          btnEl.disabled = true;
+          btnEl.setAttribute("aria-busy", "true");
+          const labelSpan = tpElClient("span", { text: String(busyLabel || "Wird gesendet…") });
+          btnEl.replaceChildren(tpCreateInlineSpinnerNodeClient(), labelSpan);
+        } else {
+          btnEl.disabled = false;
+          btnEl.removeAttribute("aria-busy");
+          if (btnEl.isConnected && Array.isArray(btnEl._tpBusySavedNodes) && btnEl._tpBusySavedNodes.length > 0) {
+            btnEl.replaceChildren(...btnEl._tpBusySavedNodes);
+          }
+          btnEl._tpBusySavedNodes = null;
+        }
+      }
+      function isTelePortCatalogSyncLockedClient() {
+        return Boolean(
+          window._tpCatalogSyncActionInFlight ||
+          (window._tpCatalogSyncProgressState && window._tpCatalogSyncProgressState.active)
+        );
+      }
+      window.tpCreateInlineSpinnerNodeClient = tpCreateInlineSpinnerNodeClient;
+      window.tpInlineSpinnerHtmlClient = tpInlineSpinnerHtmlClient;
+      window.tpSetButtonBusyClient = tpSetButtonBusyClient;
+      window.isTelePortCatalogSyncLockedClient = isTelePortCatalogSyncLockedClient;
+
+      // 1. QuotaExceededError / Privater Browser-Modus
+      window._tpStorageQuotaState = window._tpStorageQuotaState || {
+        degraded: false,
+        at: 0,
+        lastToastAt: 0,
+        dismissed: false,
+        source: ""
+      };
+      function tpIsQuotaExceededErrorClient(err) {
+        if (!err || typeof err !== "object") return false;
+        const name = String(err.name || "");
+        const code = Number(err.code || 0);
+        const msg = String(err.message || "");
+        return (
+          name === "QuotaExceededError" ||
+          name === "NS_ERROR_DOM_QUOTA_REACHED" ||
+          code === 22 ||
+          code === 1014 ||
+          /quota|storage.*full|private.*brows/i.test(msg)
+        );
+      }
+      function tpReduceLocalCachesForQuotaClient() {
+        try {
+          if (typeof localStorage !== "undefined") {
+            const droppableExact = [
+              "tma_details_cache_v1",
+              "tma_cover_heal_v1",
+              "tma_discover_cache_v1"
+            ];
+            for (let i = 0; i < droppableExact.length; i++) {
+              try { localStorage.removeItem(droppableExact[i]); } catch (_e) {}
+            }
+            const toRemove = [];
+            for (let j = 0; j < localStorage.length; j++) {
+              const k = localStorage.key(j);
+              if (k && (k.startsWith("tma_api_c_") || k.startsWith("tma_cache_"))) {
+                toRemove.push(k);
+              }
+            }
+            for (let r = 0; r < toRemove.length; r++) {
+              try { localStorage.removeItem(toRemove[r]); } catch (_e) {}
+            }
+          }
+        } catch (_e) {}
+        try {
+          if (typeof sessionStorage !== "undefined") {
+            sessionStorage.removeItem("tp_v1_local_tmdb_resp_cache_v1");
+          }
+        } catch (_e) {}
+      }
+      function tpHandleStorageQuotaExceededClient(source, err) {
+        const st = window._tpStorageQuotaState;
+        const now = Date.now();
+        st.degraded = true;
+        st.at = now;
+        st.source = String(source || "storage");
+        st.dismissed = false;
+        tpReduceLocalCachesForQuotaClient();
+        if (now - Number(st.lastToastAt || 0) > 60000) {
+          st.lastToastAt = now;
+          if (typeof showHudToast === "function") {
+            showHudToast("⚠️ Privater Modus / Speicher voll — lokale Cache-Größe reduziert.");
+          }
+        }
+        window._tpStatusBannerDismissed = false;
+        if (typeof refreshTeleportStatusAmpelBannerClient === "function") {
+          try { refreshTeleportStatusAmpelBannerClient(); } catch (_e) {}
+        }
+      }
+      function tpSafeLocalStorageSetClient(key, value, opts) {
+        const sourceLabel = typeof opts === "string"
+          ? (opts || key)
+          : String((opts && opts.source) || key);
+        const allowRetry = !(opts && typeof opts === "object" && opts.retryAfterEvict === false);
+        try {
+          localStorage.setItem(key, value);
+          return true;
+        } catch (err) {
+          if (tpIsQuotaExceededErrorClient(err)) {
+            tpHandleStorageQuotaExceededClient(sourceLabel, err);
+            if (allowRetry) {
+              try {
+                localStorage.setItem(key, value);
+                return true;
+              } catch (_retryErr) {}
+            }
+          }
+          return false;
+        }
+      }
+      function dismissTelePortStorageQuotaNoticeClient() {
+        window._tpStorageQuotaState.dismissed = true;
+        if (typeof refreshTeleportStatusAmpelBannerClient === "function") {
+          refreshTeleportStatusAmpelBannerClient();
+        }
+      }
+      window.tpIsQuotaExceededErrorClient = tpIsQuotaExceededErrorClient;
+      window.tpHandleStorageQuotaExceededClient = tpHandleStorageQuotaExceededClient;
+      window.tpSafeLocalStorageSetClient = tpSafeLocalStorageSetClient;
+      window.dismissTelePortStorageQuotaNoticeClient = dismissTelePortStorageQuotaNoticeClient;
+      window.addEventListener("tp:v1-storage-quota-exceeded", function(ev) {
+        const detail = (ev && ev.detail) || {};
+        tpHandleStorageQuotaExceededClient(detail.source || "keyring", detail);
+      });
+
+      // 2. Zentrale 429 Retry-After & 503 D1_DAILY_WRITE_LIMIT_EXCEEDED Countdown-Engine
+      window._tpRateLimitCooldownState = window._tpRateLimitCooldownState || {
+        active: false,
+        status: 0,
+        code: "",
+        untilMs: 0,
+        message: "",
+        source: ""
+      };
+      let _tpRateLimitCountdownInterval = null;
+      function stopTelePortRateLimitTimerClient() {
+        if (_tpRateLimitCountdownInterval) {
+          clearInterval(_tpRateLimitCountdownInterval);
+          _tpRateLimitCountdownInterval = null;
+        }
+      }
+      function getTelePortRateLimitRemainingSecClient() {
+        const st = window._tpRateLimitCooldownState;
+        if (!st || !st.active || !st.untilMs) return 0;
+        const rem = Math.ceil((st.untilMs - Date.now()) / 1000);
+        return rem > 0 ? rem : 0;
+      }
+      function paintTelePortRateLimitCountdownNodesClient() {
+        const remSec = getTelePortRateLimitRemainingSecClient();
+        if (remSec <= 0) {
+          window._tpRateLimitCooldownState.active = false;
+          window._tpRateLimitCooldownState.untilMs = 0;
+          stopTelePortRateLimitTimerClient();
+          if (typeof refreshTeleportStatusAmpelBannerClient === "function") {
+            refreshTeleportStatusAmpelBannerClient();
+          }
+          return;
+        }
+        const label = "Nächster Versuch in " + remSec + " s…";
+        const nodes = document.querySelectorAll("[data-tp-rate-limit-countdown]");
+        for (let i = 0; i < nodes.length; i++) {
+          if (nodes[i].textContent !== label) nodes[i].textContent = label;
+        }
+      }
+      function notifyTelePortRateLimitClient(info) {
+        if (!info || typeof info !== "object") return;
+        const status = Number(info.status || 429);
+        const code = String(info.code || (status === 503 ? "D1_DAILY_WRITE_LIMIT_EXCEEDED" : "RATE_LIMITED")).trim();
+        const isD1 = code.toUpperCase().includes("D1_DAILY_WRITE_LIMIT_EXCEEDED");
+        const retryMs = Math.max(3000, Math.min(300000, Number(info.retryAfterMs || (isD1 ? 60000 : 15000))));
+        const nextUntil = Math.max(Date.now() + 3000, Number(info.untilMs || (Date.now() + retryMs)));
+        const st = window._tpRateLimitCooldownState;
+        st.active = true;
+        st.status = status;
+        st.code = isD1 ? "D1_DAILY_WRITE_LIMIT_EXCEEDED" : code;
+        st.untilMs = Math.max(Number(st.untilMs || 0), nextUntil);
+        st.message = String(info.message || "").trim();
+        st.source = String(info.source || "").trim();
+        window._tpStatusBannerDismissed = false;
+        if (!_tpRateLimitCountdownInterval) {
+          _tpRateLimitCountdownInterval = setInterval(paintTelePortRateLimitCountdownNodesClient, 1000);
+        }
+        if (typeof refreshTeleportStatusAmpelBannerClient === "function") {
+          refreshTeleportStatusAmpelBannerClient();
+        }
+        paintTelePortRateLimitCountdownNodesClient();
+      }
+      function dismissTelePortRateLimitBannerClient() {
+        window._tpRateLimitCooldownState.active = false;
+        window._tpRateLimitCooldownState.untilMs = 0;
+        stopTelePortRateLimitTimerClient();
+        if (typeof refreshTeleportStatusAmpelBannerClient === "function") {
+          refreshTeleportStatusAmpelBannerClient();
+        }
+      }
+      window.notifyTelePortRateLimitClient = notifyTelePortRateLimitClient;
+      window.getTelePortRateLimitRemainingSecClient = getTelePortRateLimitRemainingSecClient;
+      window.dismissTelePortRateLimitBannerClient = dismissTelePortRateLimitBannerClient;
+      window.addEventListener("tp:v1-rate-limit", function(ev) {
+        if (ev && ev.detail) notifyTelePortRateLimitClient(ev.detail);
+      });
+
+      // 3. Abgelaufene Session (401): Erst stilles Re-Auth via Telegram.WebApp.initData, sonst dezentes Banner (Offline-Katalog bleibt sichtbar!)
+      window._tpSessionExpiredState = window._tpSessionExpiredState || {
+        expired: false,
+        at: 0,
+        lastSilentAttemptAt: 0,
+        reauthInFlight: false,
+        dismissed: false
+      };
+      let _tpSilent401ReauthPromise = null;
+      async function handleTelePortSessionExpiredClient(detail) {
+        const st = window._tpSessionExpiredState;
+        const now = Date.now();
+        if (_tpSilent401ReauthPromise) return _tpSilent401ReauthPromise;
+        const alreadyRetried = Boolean(detail && detail.alreadyRetriedSilentReauth);
+        const canTrySilent = !alreadyRetried && (now - Number(st.lastSilentAttemptAt || 0)) > 25000;
+        const liveInitData = typeof extractClientTelegramInitData === "function" ? extractClientTelegramInitData() : "";
+        if (canTrySilent && liveInitData) {
+          st.lastSilentAttemptAt = now;
+          st.reauthInFlight = true;
+          _tpSilent401ReauthPromise = (async () => {
+            try {
+              let ok = false;
+              if (window.TelePortKeyring && typeof window.TelePortKeyring.authenticateTmaSession === "function") {
+                const res = await window.TelePortKeyring.authenticateTmaSession(liveInitData);
+                ok = Boolean(res && res.ok);
+              }
+              if (!ok && typeof refreshTmaSessionSingleFlight === "function") {
+                ok = Boolean(await refreshTmaSessionSingleFlight());
+              }
+              if (ok) {
+                st.expired = false;
+                st.dismissed = false;
+                if (typeof refreshTeleportStatusAmpelBannerClient === "function") {
+                  refreshTeleportStatusAmpelBannerClient();
+                }
+                if (window._tpCatalogSyncResumeState && window._tpCatalogSyncResumeState.interrupted && typeof window.resumeTeleportCatalogSyncClient === "function") {
+                  window.resumeTeleportCatalogSyncClient(null, { auto: true }).catch(() => {});
+                }
+                return true;
+              }
+            } catch (_e) {}
+            st.expired = true;
+            st.at = Date.now();
+            st.dismissed = false;
+            window._tpStatusBannerDismissed = false;
+            if (typeof refreshTeleportStatusAmpelBannerClient === "function") {
+              refreshTeleportStatusAmpelBannerClient();
+            }
+            return false;
+          })().finally(() => {
+            st.reauthInFlight = false;
+            _tpSilent401ReauthPromise = null;
+          });
+          return _tpSilent401ReauthPromise;
+        }
+        st.expired = true;
+        st.at = now;
+        st.dismissed = false;
+        window._tpStatusBannerDismissed = false;
+        if (typeof refreshTeleportStatusAmpelBannerClient === "function") {
+          refreshTeleportStatusAmpelBannerClient();
+        }
+        return false;
+      }
+      function clearTelePortSessionExpiredClient() {
+        const st = window._tpSessionExpiredState;
+        const wasExpired = Boolean(st && st.expired);
+        st.expired = false;
+        st.dismissed = false;
+        if (wasExpired && typeof refreshTeleportStatusAmpelBannerClient === "function") {
+          refreshTeleportStatusAmpelBannerClient();
+        }
+      }
+      function dismissTelePortSessionExpiredBannerClient() {
+        window._tpSessionExpiredState.dismissed = true;
+        if (typeof refreshTeleportStatusAmpelBannerClient === "function") {
+          refreshTeleportStatusAmpelBannerClient();
+        }
+      }
+      window.handleTelePortSessionExpiredClient = handleTelePortSessionExpiredClient;
+      window.clearTelePortSessionExpiredClient = clearTelePortSessionExpiredClient;
+      window.dismissTelePortSessionExpiredBannerClient = dismissTelePortSessionExpiredBannerClient;
+      window.addEventListener("tp:v1-session-expired", function(ev) {
+        handleTelePortSessionExpiredClient((ev && ev.detail) || {});
+      });
+      window.addEventListener("tp:v1-session-restored", function() {
+        clearTelePortSessionExpiredClient();
+      });
+
+      // 4. Sync-Resume-Zustand (bei Funkloch / Abbruch ab letzter lokaler revision_id fortsetzen)
+      window._tpCatalogSyncResumeState = window._tpCatalogSyncResumeState || {
+        interrupted: false,
+        reason: "",
+        currentRev: 0,
+        headRev: 0,
+        loadedCount: 0,
+        totalEstimate: 0,
+        at: 0,
+        dismissed: false
+      };
+      function dismissTelePortSyncResumeBannerClient() {
+        window._tpCatalogSyncResumeState.dismissed = true;
+        if (typeof refreshTeleportStatusAmpelBannerClient === "function") {
+          refreshTeleportStatusAmpelBannerClient();
+        }
+      }
+      window.dismissTelePortSyncResumeBannerClient = dismissTelePortSyncResumeBannerClient;
 
       window.addEventListener("offline", function() {
         if (typeof showHudToast === "function") {
@@ -3163,6 +3654,13 @@
         }
         const compactCode = rawCode.replace(/[\\s·-]+/g, "").toUpperCase();
         if (/^\\d{6}$/.test(compactCode)) {
+          const rateRemSec = typeof getTelePortRateLimitRemainingSecClient === "function" ? getTelePortRateLimitRemainingSecClient() : 0;
+          if (rateRemSec > 0) {
+            _tpDeviceOnboardingState.pairCodeFeedbackKind = "err";
+            _tpDeviceOnboardingState.pairCodeFeedback = "Kurz pausiert — nächster Versuch in " + rateRemSec + " s…";
+            refreshTeleportStatusAmpelBannerClient();
+            return;
+          }
           if (inp) inp.value = "";
           _tpDeviceOnboardingState.pairCodeBusy = true;
           _tpDeviceOnboardingState.pairCodeFeedbackKind = "";
@@ -3184,6 +3682,29 @@
               _tpDeviceOnboardingState.pairCodeFeedbackKind = "ok";
               _tpDeviceOnboardingState.pairCodeFeedback = "6-stelliger Code bestätigt. Falls dieses Gerät noch einen Film-Schlüssel braucht, tippe unten auf „QR-Code & Code anzeigen“.";
               showHudToast("✅ 6-stelliger Kopplungscode bestätigt.");
+            } else if (res.status === 429 || res.status === 503) {
+              const errCode = String(data?.error || (res.status === 429 ? "RATE_LIMITED" : "SERVICE_UNAVAILABLE")).toUpperCase();
+              const isD1 = errCode.includes("D1_DAILY_WRITE_LIMIT_EXCEEDED");
+              const retrySec = Number(res.headers.get("Retry-After") || 0);
+              const retryMs = Math.max(
+                Number.isFinite(retrySec) && retrySec > 0 ? Math.round(retrySec * 1000) : 0,
+                Number(data?.retry_after_ms || 0),
+                isD1 ? 60000 : 15000
+              );
+              if (res.status === 429 || isD1) {
+                notifyTelePortRateLimitClient({
+                  status: res.status,
+                  code: isD1 ? "D1_DAILY_WRITE_LIMIT_EXCEEDED" : errCode,
+                  retryAfterMs: retryMs,
+                  source: "tv_pair_approve"
+                });
+              }
+              _tpDeviceOnboardingState.pairCodeFeedbackKind = "err";
+              _tpDeviceOnboardingState.pairCodeFeedback = "Zu viele Anfragen — nächster Versuch in " + Math.ceil(retryMs / 1000) + " s…";
+            } else if (res.status === 401) {
+              handleTelePortSessionExpiredClient({ status: 401, source: "tv_pair_approve" });
+              _tpDeviceOnboardingState.pairCodeFeedbackKind = "err";
+              _tpDeviceOnboardingState.pairCodeFeedback = "Sitzung abgelaufen — bitte erneut anmelden.";
             } else {
               _tpDeviceOnboardingState.pairCodeFeedbackKind = "err";
               _tpDeviceOnboardingState.pairCodeFeedback = "6-stelliger Code ungültig oder abgelaufen. Für die Schlüssel-Übertragung auf dieses Gerät nutze einfach „QR-Code & Code anzeigen“ und bestätige ihn auf deinem Hauptgerät.";
@@ -3481,6 +4002,12 @@
           return;
         }
         if (_tpDeviceOnboardingState.pairingBusy) return;
+        const rateRemSec = typeof getTelePortRateLimitRemainingSecClient === "function" ? getTelePortRateLimitRemainingSecClient() : 0;
+        if (rateRemSec > 0) {
+          _tpDeviceOnboardingState.pairingError = "Kurz pausiert — nächster Versuch in " + rateRemSec + " s…";
+          refreshTeleportStatusAmpelBannerClient();
+          return;
+        }
         _tpDeviceOnboardingState.activeOption = "pair";
         _tpDeviceOnboardingState.pairingBusy = true;
         _tpDeviceOnboardingState.pairingError = "";
@@ -3889,7 +4416,7 @@
             ? ('<form class="tp-onboard-panel" onsubmit="submitDeviceOnboardingPairCodeClient(event)">' +
                 '<div class="tp-onboard-input-row">' +
                   '<input id="tpOnboardPairCodeInp" class="tp-onboard-input" style="min-height:44px" type="text" inputmode="text" autocomplete="off" spellcheck="false" placeholder="6-stelliger Code oder Kopplungs-Link…" aria-label="6-stelliger Kopplungscode" />' +
-                  '<button type="submit" class="btn blue ui-inline tp-onboard-touch-btn"' + (ob.pairCodeBusy ? ' disabled' : '') + '>' + (ob.pairCodeBusy ? 'Prüfe…' : 'Koppeln') + '</button>' +
+                  '<button type="submit" class="btn blue ui-inline tp-onboard-touch-btn"' + (ob.pairCodeBusy ? ' disabled aria-busy="true"' : '') + '>' + (ob.pairCodeBusy ? (tpInlineSpinnerHtmlClient() + '<span>Wird geprüft…</span>') : 'Koppeln') + '</button>' +
                 '</div>' +
                 (ob.pairCodeFeedback ? ('<div class="tp-onboard-status-note ' + (ob.pairCodeFeedbackKind === 'ok' ? 'is-ok' : (ob.pairCodeFeedbackKind === 'err' ? 'is-err' : '')) + '">' + esc(ob.pairCodeFeedback) + '</div>') : '') +
               '</form>')
@@ -3909,7 +4436,7 @@
             '</div>' +
             (!pairActive ? (
               '<div class="tp-onboard-actions">' +
-                '<button type="button" class="btn ' + (isPrimary ? 'green' : 'blue') + ' ui-inline tp-onboard-touch-btn" onclick="startDeviceOnboardingPairingClient()"' + (ob.pairingBusy ? ' disabled' : '') + '>' + uiIcoClient("tv", "ui-ico-xs") + '<span>' + (pairSt && pairSt.status === 'expired' ? 'Neuen Code erzeugen' : 'QR-Code &amp; Code anzeigen') + '</span></button>' +
+                '<button type="button" class="btn ' + (isPrimary ? 'green' : 'blue') + ' ui-inline tp-onboard-touch-btn" onclick="startDeviceOnboardingPairingClient()"' + (ob.pairingBusy ? ' disabled aria-busy="true"' : '') + '>' + (ob.pairingBusy ? tpInlineSpinnerHtmlClient() : uiIcoClient("tv", "ui-ico-xs")) + '<span>' + (ob.pairingBusy ? 'Wird erzeugt…' : (pairSt && pairSt.status === 'expired' ? 'Neuen Code erzeugen' : 'QR-Code &amp; Code anzeigen')) + '</span></button>' +
                 (!isPrimary ? '<button type="button" class="btn ui-inline tp-onboard-touch-btn" onclick="switchToOnboardingOption1CodeClient()"><span>Code eingeben</span></button>' : '') +
               '</div>'
             ) : '') +
@@ -3927,7 +4454,7 @@
           );
           const savedInviteQuickBtnHtml = canOneClickRetrySavedInvite
             ? ('<div class="tp-onboard-actions" style="margin-top:8px">' +
-                '<button type="button" class="btn green ui-inline tp-onboard-touch-btn" onclick="retryDeviceOnboardingBootstrapClient()"' + (ob.importBusy ? ' disabled' : '') + '>' + uiIcoClient("shield", "ui-ico-xs") + '<span>' + (ob.importBusy ? 'Registriere…' : 'Mit gespeichertem Einladungs-Schlüssel jetzt registrieren') + '</span></button>' +
+                '<button type="button" class="btn green ui-inline tp-onboard-touch-btn" onclick="retryDeviceOnboardingBootstrapClient()"' + (ob.importBusy ? ' disabled aria-busy="true"' : '') + '>' + (ob.importBusy ? tpInlineSpinnerHtmlClient() : uiIcoClient("shield", "ui-ico-xs")) + '<span>' + (ob.importBusy ? 'Wird gesendet…' : 'Mit gespeichertem Einladungs-Schlüssel jetzt registrieren') + '</span></button>' +
               '</div>')
             : '';
           const importPanelHtml = showForm
@@ -3937,7 +4464,7 @@
                   '<input id="tpOnboardManualKeyVerInp" class="tp-onboard-input" style="width:62px;min-height:44px;flex-shrink:0;text-align:center" type="number" min="1" step="1" value="1" title="Schlüssel-Version (nur für rohen Film-Schlüssel)" aria-label="Schlüssel-Version" />' +
                 '</div>' +
                 '<div class="tp-onboard-actions">' +
-                  '<button type="submit" class="btn green ui-inline tp-onboard-touch-btn"' + (ob.importBusy ? ' disabled' : '') + '>' + uiIcoClient("key", "ui-ico-xs") + '<span>' + (ob.importBusy ? 'Prüfe…' : 'Code prüfen &amp; speichern') + '</span></button>' +
+                  '<button type="submit" class="btn green ui-inline tp-onboard-touch-btn"' + (ob.importBusy ? ' disabled aria-busy="true"' : '') + '>' + (ob.importBusy ? tpInlineSpinnerHtmlClient() : uiIcoClient("key", "ui-ico-xs")) + '<span>' + (ob.importBusy ? 'Wird gesendet…' : 'Code prüfen &amp; speichern') + '</span></button>' +
                   (hasTgQrScanner ? '<button type="button" class="btn blue ui-inline tp-onboard-touch-btn" onclick="scanDeviceOnboardingInviteQrClient()"><span>QR scannen</span></button>' : '') +
                   (!isPrimary ? '<button type="button" class="btn ui-inline tp-onboard-touch-btn" onclick="toggleDeviceOnboardingImportClient()">Schließen</button>' : '') +
                 '</div>' +
@@ -3987,7 +4514,7 @@
               '</div>' +
             '</div>' +
             '<div class="tp-onboard-actions" style="align-items:center">' +
-              '<button type="button" class="btn green ui-inline tp-onboard-touch-btn" onclick="checkDeviceOnboardingAdminGrantClient({silent:false})"' + (ob.waitChecking ? ' disabled' : '') + '>' + uiIcoClient("sync", "ui-ico-xs") + '<span>' + (ob.waitChecking ? 'Prüfe…' : 'Jetzt prüfen') + '</span></button>' +
+              '<button type="button" class="btn green ui-inline tp-onboard-touch-btn" onclick="checkDeviceOnboardingAdminGrantClient({silent:false})"' + (ob.waitChecking ? ' disabled aria-busy="true"' : '') + '>' + (ob.waitChecking ? tpInlineSpinnerHtmlClient() : uiIcoClient("sync", "ui-ico-xs")) + '<span>' + (ob.waitChecking ? 'Prüfe…' : 'Jetzt prüfen') + '</span></button>' +
               (ctx.deviceRegistered === true ? renderDeviceOnboardingLiveChipHtmlClient() : '') +
               '<button type="button" class="btn ui-inline tp-onboard-touch-btn" onclick="toggleDeviceOnboardingAutoWaitClient()">' + (ob.waitAutoEnabled ? 'Auto-Prüfung pausieren' : 'Auto-Prüfung starten') + '</button>' +
             '</div>' +
@@ -4278,6 +4805,8 @@
         window._tpCatalogSyncProgressState = nextState;
 
         if (!nextState) return;
+        const resumeSt = window._tpCatalogSyncResumeState;
+        const errCodeUpper = String(nextState.errorCode || "").toUpperCase();
         if (nextState.errorCode === "GCM_V2_KCOMMIT_MISMATCH") {
           _tpDeviceOnboardingState.kcommitMismatchDiag = {
             message: nextState.errorMessage || "Der gelieferte Schlüssel passt nicht zur verschlüsselten Datenbank — bitte im Setup Studio das passende Key-Backup prüfen",
@@ -4287,6 +4816,46 @@
           window._tpStatusBannerDismissed = false;
         } else if (nextState.active || (nextState.phase === "done" && nextState.loadedCount > 0)) {
           _tpDeviceOnboardingState.kcommitMismatchDiag = null;
+        }
+        if (resumeSt) {
+          if (nextState.active) {
+            if (nextState.currentRev > 0) resumeSt.currentRev = nextState.currentRev;
+            if (nextState.headRev > 0) resumeSt.headRev = nextState.headRev;
+            if (nextState.loadedCount > 0) resumeSt.loadedCount = nextState.loadedCount;
+            if (nextState.totalEstimate > 0) resumeSt.totalEstimate = nextState.totalEstimate;
+          } else if (nextState.phase === "done" && (nextState.headRev === 0 || nextState.currentRev >= nextState.headRev)) {
+            resumeSt.interrupted = false;
+            resumeSt.reason = "";
+            resumeSt.currentRev = nextState.currentRev;
+            resumeSt.headRev = nextState.headRev;
+            resumeSt.loadedCount = nextState.loadedCount;
+            resumeSt.totalEstimate = nextState.totalEstimate;
+            resumeSt.dismissed = false;
+          } else if (
+            (nextState.phase === "offline" || nextState.phase === "error") &&
+            nextState.errorCode !== "GCM_V2_KCOMMIT_MISMATCH"
+          ) {
+            resumeSt.interrupted = true;
+            resumeSt.reason = nextState.phase;
+            resumeSt.currentRev = Math.max(nextState.currentRev, resumeSt.currentRev || 0);
+            resumeSt.headRev = Math.max(nextState.headRev, resumeSt.headRev || 0);
+            resumeSt.loadedCount = Math.max(nextState.loadedCount, resumeSt.loadedCount || 0);
+            resumeSt.totalEstimate = Math.max(nextState.totalEstimate, resumeSt.totalEstimate || 0);
+            resumeSt.at = Date.now();
+            resumeSt.dismissed = false;
+            window._tpStatusBannerDismissed = false;
+            if (errCodeUpper.includes("429") || errCodeUpper.includes("RATE_LIMIT") || errCodeUpper.includes("D1_DAILY_WRITE_LIMIT")) {
+              notifyTelePortRateLimitClient({
+                status: errCodeUpper.includes("D1_DAILY_WRITE_LIMIT") ? 503 : 429,
+                code: errCodeUpper.includes("D1_DAILY_WRITE_LIMIT") ? "D1_DAILY_WRITE_LIMIT_EXCEEDED" : "RATE_LIMITED",
+                retryAfterMs: errCodeUpper.includes("D1_DAILY_WRITE_LIMIT") ? 60000 : 15000,
+                message: nextState.errorMessage || "",
+                source: "catalog_sync"
+              });
+            } else if (errCodeUpper.includes("401") || errCodeUpper.includes("UNAUTHORIZED")) {
+              handleTelePortSessionExpiredClient({ status: 401, source: "catalog_sync" });
+            }
+          }
         }
         const nodes = document.querySelectorAll(".tp-catalog-sync-progress");
         if (nextState.active && nodes.length > 0 && prevActive) {
@@ -4312,6 +4881,98 @@
         }
       }
 
+      function renderTeleportRateLimitBannerHtmlClient() {
+        const st = window._tpRateLimitCooldownState;
+        const remSec = getTelePortRateLimitRemainingSecClient();
+        if (!st || !st.active || remSec <= 0) return "";
+        const isD1 = String(st.code || "").toUpperCase().includes("D1_DAILY_WRITE_LIMIT_EXCEEDED");
+        const title = isD1
+          ? "Datenbank-Tageslimit erreicht (503)"
+          : "Kurz pausiert — zu viele Anfragen (429)";
+        const sub = isD1
+          ? "Lesezugriffe & Offline-Katalog bleiben nutzbar. Schreibvorgänge kurz zurückgestellt."
+          : "Automatische Anfragen sind kurz gedrosselt, um deinen Account zu schützen.";
+        return '<div class="tp-status-ampel-banner is-warn" id="tpRateLimitBanner" role="status" aria-live="polite" style="margin-bottom:8px">' +
+          '<div class="tp-status-ampel-banner-items" style="flex:1;min-width:220px">' +
+            '<span class="tp-status-ampel-chip is-warn">' +
+              '<span class="tp-status-dot is-warn" aria-hidden="true"></span>' +
+              '<span class="tp-status-ampel-chip-label">' + esc(title) + '</span>' +
+              '<span data-tp-rate-limit-countdown="1" style="font-variant-numeric:tabular-nums;font-weight:800;color:#fbbf24">Nächster Versuch in ' + remSec + ' s…</span>' +
+            '</span>' +
+            '<span style="font-size:11.5px;color:var(--muted)">' + esc(sub) + '</span>' +
+          '</div>' +
+          '<div class="tp-status-ampel-banner-actions">' +
+            '<button type="button" class="btn close-slate tp-close-btn is-compact" style="min-height:44px;min-width:44px" onclick="dismissTelePortRateLimitBannerClient()" title="Hinweis ausblenden" aria-label="Hinweis ausblenden"><svg class="tp-close-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6L6 18M6 6l12 12"/></svg></button>' +
+          '</div>' +
+        '</div>';
+      }
+
+      function renderTeleportSessionExpiredBannerHtmlClient() {
+        const st = window._tpSessionExpiredState;
+        if (!st || !st.expired || st.dismissed) return "";
+        const localCount = typeof getLocalTeleportCatalogCountClient === "function" ? getLocalTeleportCatalogCountClient() : 0;
+        const catalogHint = localCount > 0
+          ? ("Dein lokaler Offline-Katalog (" + localCount.toLocaleString("de-DE") + " Titel) bleibt weiterhin sichtbar.")
+          : "Lokale Daten bleiben erhalten.";
+        return '<div class="tp-status-ampel-banner is-warn" id="tpSessionExpiredBanner" role="status" aria-live="polite" style="margin-bottom:8px">' +
+          '<div class="tp-status-ampel-banner-items" style="flex:1;min-width:220px">' +
+            '<span class="tp-status-ampel-chip is-warn">' +
+              '<span class="tp-status-dot is-warn" aria-hidden="true"></span>' +
+              '<span class="tp-status-ampel-chip-label">Sitzung abgelaufen — erneut anmelden</span>' +
+            '</span>' +
+            '<span style="font-size:11.5px;color:var(--muted)">' + esc(catalogHint) + '</span>' +
+          '</div>' +
+          '<div class="tp-status-ampel-banner-actions">' +
+            '<button type="button" class="btn blue ui-inline" style="min-height:44px;padding:6px 12px;font-size:12px;font-weight:800" onclick="openTeleportTelegramLoginDirectClient()">' + uiIcoClient("user", "ui-ico-xs") + '<span>Erneut anmelden</span></button>' +
+            '<button type="button" class="btn close-slate tp-close-btn is-compact" style="min-height:44px;min-width:44px" onclick="dismissTelePortSessionExpiredBannerClient()" title="Hinweis ausblenden" aria-label="Hinweis ausblenden"><svg class="tp-close-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6L6 18M6 6l12 12"/></svg></button>' +
+          '</div>' +
+        '</div>';
+      }
+
+      function renderTeleportStorageQuotaBannerHtmlClient() {
+        const st = window._tpStorageQuotaState;
+        if (!st || !st.degraded || st.dismissed) return "";
+        return '<div class="tp-status-ampel-banner is-warn" id="tpStorageQuotaBanner" role="status" style="margin-bottom:8px">' +
+          '<div class="tp-status-ampel-banner-items" style="flex:1;min-width:220px">' +
+            '<span class="tp-status-ampel-chip is-warn">' +
+              '<span class="tp-status-dot is-warn" aria-hidden="true"></span>' +
+              '<span class="tp-status-ampel-chip-label">Privater Modus / Speicher voll — lokale Cache-Größe reduziert</span>' +
+            '</span>' +
+          '</div>' +
+          '<div class="tp-status-ampel-banner-actions">' +
+            '<button type="button" class="btn close-slate tp-close-btn is-compact" style="min-height:44px;min-width:44px" onclick="dismissTelePortStorageQuotaNoticeClient()" title="Hinweis ausblenden" aria-label="Hinweis ausblenden"><svg class="tp-close-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6L6 18M6 6l12 12"/></svg></button>' +
+          '</div>' +
+        '</div>';
+      }
+
+      function renderTeleportSyncResumeBannerHtmlClient(st, syncActive) {
+        const rs = window._tpCatalogSyncResumeState;
+        if (!rs || !rs.interrupted || rs.dismissed || syncActive) return "";
+        if (!st || !st.keyReady) return "";
+        const curNum = Math.max(0, Number(rs.currentRev || rs.loadedCount || 0));
+        const headNum = Math.max(curNum, Number(rs.headRev || rs.totalEstimate || 0));
+        const progressLabel = headNum > 0
+          ? ("Sync fortsetzen (ab " + curNum.toLocaleString("de-DE") + " / " + headNum.toLocaleString("de-DE") + ")")
+          : (curNum > 0 ? ("Sync fortsetzen (ab " + curNum.toLocaleString("de-DE") + ")") : "Sync fortsetzen");
+        const isOfflineReason = rs.reason === "offline" || (typeof navigator !== "undefined" && navigator.onLine === false);
+        const descText = isOfflineReason
+          ? "Verbindung während des Katalog-Syncs unterbrochen — setzt nahtlos ab dem letzten Stand fort, sobald Netz verfügbar ist."
+          : "Katalog-Sync wurde unterbrochen — setzt nahtlos ab dem letzten lokal gespeicherten Stand fort.";
+        return '<div class="tp-status-ampel-banner is-warn" id="tpCatalogSyncResumeBanner" role="status" style="margin-bottom:8px">' +
+          '<div class="tp-status-ampel-banner-items" style="flex:1;min-width:220px">' +
+            '<span class="tp-status-ampel-chip is-warn">' +
+              '<span class="tp-status-dot is-warn" aria-hidden="true"></span>' +
+              '<span class="tp-status-ampel-chip-label">' + (isOfflineReason ? 'Offline / Sync pausiert' : 'Sync unterbrochen') + '</span>' +
+            '</span>' +
+            '<span style="font-size:11.5px;color:var(--muted)">' + esc(descText) + '</span>' +
+          '</div>' +
+          '<div class="tp-status-ampel-banner-actions">' +
+            '<button type="button" class="btn amber ui-inline" style="min-height:44px;padding:6px 12px;font-size:12px;font-weight:800" onclick="resumeTeleportCatalogSyncClient(this)">' + uiIcoClient("sync", "ui-ico-xs") + '<span>' + esc(progressLabel) + '</span></button>' +
+            '<button type="button" class="btn close-slate tp-close-btn is-compact" style="min-height:44px;min-width:44px" onclick="dismissTelePortSyncResumeBannerClient()" title="Hinweis ausblenden" aria-label="Hinweis ausblenden"><svg class="tp-close-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6L6 18M6 6l12 12"/></svg></button>' +
+          '</div>' +
+        '</div>';
+      }
+
       function renderTeleportStatusAmpelHtmlClient(opts) {
         const bannerMode = Boolean(opts && opts.bannerMode);
         const st = getTeleportSystemStatusClient();
@@ -4320,6 +4981,11 @@
         const syncBarHtml = renderTeleportCatalogSyncProgressHtmlClient(syncProg);
         const keyReceivedBannerHtml = renderTeleportKeyReceivedBannerHtmlClient();
         const kcommitDiagHtml = renderTeleportKcommitMismatchCardHtmlClient({ compact: false });
+        const hardeningBannersHtml =
+          renderTeleportRateLimitBannerHtmlClient() +
+          renderTeleportSessionExpiredBannerHtmlClient() +
+          renderTeleportStorageQuotaBannerHtmlClient() +
+          renderTeleportSyncResumeBannerHtmlClient(st, syncActive);
 
         // 1. Server
         const serverLabel = st.serverOnline ? "Verbunden" : "Offline-Modus";
@@ -4413,21 +5079,23 @@
 
         if (bannerMode) {
           if (kcommitDiagHtml) {
-            return kcommitDiagHtml;
+            return hardeningBannersHtml + kcommitDiagHtml;
           }
           if (st.loggedInAwaitingKey && !syncActive) {
-            if (window._tpStatusBannerDismissed) return "";
-            return renderDeviceKeyOnboardingCardHtmlClient(st);
+            if (window._tpStatusBannerDismissed) return hardeningBannersHtml;
+            return hardeningBannersHtml + renderDeviceKeyOnboardingCardHtmlClient(st);
           }
           if (keyReceivedBannerHtml && !hasAnyError) {
-            return keyReceivedBannerHtml + syncBarHtml;
+            return hardeningBannersHtml + keyReceivedBannerHtml + syncBarHtml;
           }
           if (syncActive && !hasAnyError) {
-            return syncBarHtml;
+            return hardeningBannersHtml + syncBarHtml;
           }
           const showEmptyKeyResyncHint = Boolean(st.keyReady && effectiveCatalogCount === 0 && st.serverOnline);
-          if ((!st.hasAnyMissing && !syncActive && !showEmptyKeyResyncHint) || (window._tpStatusBannerDismissed && !syncActive)) return "";
-          return '<div class="tp-status-ampel-banner ' + (syncActive && !hasAnyError ? 'is-warn' : bannerSeverityClass) + '" role="status">' +
+          if ((!st.hasAnyMissing && !syncActive && !showEmptyKeyResyncHint) || (window._tpStatusBannerDismissed && !syncActive)) {
+            return hardeningBannersHtml;
+          }
+          return hardeningBannersHtml + '<div class="tp-status-ampel-banner ' + (syncActive && !hasAnyError ? 'is-warn' : bannerSeverityClass) + '" role="status">' +
             '<div class="tp-status-ampel-banner-items">' +
               '<span class="tp-status-ampel-chip ' + serverClass + '">' +
                 '<span class="tp-status-dot ' + serverClass + '" aria-hidden="true"></span>' +
@@ -4480,6 +5148,7 @@
               '<button type="button" class="btn blue ui-inline" onclick="reloadTeleportUiCacheAndCatalogClient(this)">' + uiIcoClient("sync", "ui-ico-xs") + '<span>Cache &amp; Katalog neu laden</span></button>' +
             '</div>' +
           '</div>' +
+          hardeningBannersHtml +
           keyReceivedBannerHtml +
           kcommitDiagHtml +
           syncBarHtml +
@@ -5299,10 +5968,8 @@
           showHudToast("⚠️ Keyring noch nicht bereit.");
           return;
         }
-        if (btnEl) {
-          btnEl.disabled = true;
-          btnEl.textContent = "⏳ Prüfe…";
-        }
+        if (btnEl && btnEl.disabled) return;
+        tpSetButtonBusyClient(btnEl, true, "Prüfe…");
         try {
           await window.TelePortKeyring.fetchVaultConfigAndPinTofu();
           if (typeof refreshServerTgApiConfigStatusClient === "function") {
@@ -5322,9 +5989,7 @@
             showHudToast("⚠️ TOFU-Prüfung fehlgeschlagen: " + String(err && err.message ? err.message : err));
           }
         } finally {
-          if (btnEl && btnEl.isConnected) {
-            btnEl.disabled = false;
-          }
+          tpSetButtonBusyClient(btnEl, false);
         }
       }
 

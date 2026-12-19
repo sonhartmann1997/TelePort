@@ -76,12 +76,377 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayInputStream
 import java.text.NumberFormat
+import java.text.SimpleDateFormat
 import java.util.Arrays
+import java.util.Date
 import java.util.Locale
 import com.teleport.app.TeleportKeystoreVault.Companion.ClockNotSyncedException
 import kotlin.math.sqrt
 
+private data class NativeStatusAmpelData(
+    val clockNotSynced: Boolean,
+    val paired: Boolean,
+    val userHashShort: String,
+    val currentKeyVersion: Int,
+    val hasUserKey: Boolean,
+    val hasSessionToken: Boolean,
+    val serverOrigin: String,
+    val isOfflineMode: Boolean,
+    val tofuFingerprint8: String,
+    val serverClockOffsetMs: Long,
+    val isTvLeaf: Boolean,
+    val deviceIdShort: String,
+    val tdlibReady: Boolean,
+    val tdlibWaitingForByo: Boolean,
+    val tdlibStateLabel: String,
+    val tgApiSourceLabel: String,
+    val catalogCount: Int,
+    val lastRevisionId: Long,
+    val dbEpochId: String,
+    val lastSyncUpdatedAt: Long
+)
+
+/**
+ * 4-Point System Status Dialog analogous to the Web App Status Ampel:
+ * 1. Anmeldung & Schlüsselbund
+ * 2. Server & TOFU-Schutz (8-Zeichen-Fingerprint)
+ * 3. Gerät (Leaf 0x01 / Primary) & Telegram/BYO-API-Status
+ * 4. Lokaler SQLCipher-Katalogstand & letzter Sync-Zeitpunkt
+ *
+ * Loaded 100 % asynchronously on `Dispatchers.IO` — ZERO Keystore, SQLCipher, or file I/O on Main Thread.
+ */
+internal fun MainActivity.openNativeStatusAmpelDialog() {
+    if (isFinishing || isDestroyed) return
+    rememberFocusBeforeNativeOverlay()
+    val dialog = AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert).create()
+    val isTv = isTvPlatform()
+    val scroll = ScrollView(this).apply { isFillViewport = true }
+    val container = LinearLayout(this).apply {
+        orientation = LinearLayout.VERTICAL
+        background = GradientDrawable().apply {
+            setColor(Color.parseColor("#0F172A"))
+            cornerRadius = dp(16).toFloat()
+            setStroke(dp(2), Color.parseColor("#38BDF8"))
+        }
+        setPadding(dp(20), dp(18), dp(20), dp(18))
+    }
+    scroll.addView(container)
+
+    val lpFull = { topGap: Int ->
+        LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply { topMargin = topGap }
+    }
+
+    val titleView = TextView(this).apply {
+        text = "🚦 System-Status (4-Punkte-Ampel)"
+        setTextColor(Color.WHITE)
+        textSize = if (isTv) 21f else 19f
+        typeface = Typeface.DEFAULT_BOLD
+    }
+    val subView = TextView(this).apply {
+        text = "v${BuildConfig.VERSION_NAME} · $platformName · Alle Daten werden verschlüsselt im Hintergrund geladen"
+        setTextColor(Color.parseColor("#94A3B8"))
+        textSize = 12.5f
+        setPadding(0, dp(4), 0, dp(12))
+    }
+    container.addView(titleView)
+    container.addView(subView)
+
+    val cardsHost = LinearLayout(this).apply {
+        orientation = LinearLayout.VERTICAL
+    }
+    val loadingView = TextView(this).apply {
+        text = "⏳ Lese Hardware-Tresor, TOFU-Pin, Telegram/BYO-Status & SQLCipher-Katalogstand …"
+        setTextColor(Color.parseColor("#38BDF8"))
+        textSize = 14f
+        setPadding(dp(12), dp(16), dp(12), dp(16))
+    }
+    cardsHost.addView(loadingView)
+    container.addView(cardsHost, lpFull(0))
+
+    fun buildStatusPointCard(
+        indexTitle: String,
+        badgeLabel: String,
+        badgeColorHex: String,
+        bodyText: String
+    ): LinearLayout {
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#060A14"))
+                cornerRadius = dp(12).toFloat()
+                setStroke(dp(1), Color.parseColor("#1E293B"))
+            }
+            setPadding(dp(14), dp(11), dp(14), dp(11))
+        }
+        val header = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val titleTv = TextView(this).apply {
+            text = indexTitle
+            setTextColor(Color.WHITE)
+            textSize = if (isTv) 15.5f else 14.5f
+            typeface = Typeface.DEFAULT_BOLD
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        val badgeTv = TextView(this).apply {
+            text = badgeLabel
+            setTextColor(Color.WHITE)
+            textSize = 11.5f
+            typeface = Typeface.DEFAULT_BOLD
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor(badgeColorHex))
+                cornerRadius = dp(10).toFloat()
+            }
+            setPadding(dp(9), dp(3), dp(9), dp(3))
+        }
+        header.addView(titleTv)
+        header.addView(badgeTv)
+
+        val bodyTv = TextView(this).apply {
+            text = bodyText
+            setTextColor(Color.parseColor("#CBD5E1"))
+            textSize = if (isTv) 13.5f else 12.5f
+            setPadding(0, dp(6), 0, 0)
+        }
+        card.addView(header)
+        card.addView(bodyTv)
+        return card
+    }
+
+    var suppressFocusRestoreOnDismiss = false
+    val syncNowBtn = createCinemaButton("🔄 Katalog jetzt synchronisieren", primary = true) {
+        dialog.dismiss()
+        triggerBackgroundCatalogDeltaSync(showFeedbackOnError = true)
+    }
+    val tdlibByoBtn = createCinemaButton("⚡ Telegram / BYO-API-Daten verwalten", primary = false) {
+        suppressFocusRestoreOnDismiss = true
+        dialog.dismiss()
+        showNativeTdlibQrOverlay()
+    }
+    val pairBtn = createCinemaButton("🔑 2-Schritt-SAS-Pairing / Kopplung", primary = false) {
+        suppressFocusRestoreOnDismiss = true
+        dialog.dismiss()
+        showNativeSasPairingOverlay(autoAdvanceToTdlibQr = true)
+    }
+    val serverBtn = createCinemaButton("🌐 Server-URL & Einrichtung", primary = false) {
+        suppressFocusRestoreOnDismiss = true
+        dialog.dismiss()
+        showServerSetupScreen(canCancel = configuredServerOrigin != null)
+    }
+    val closeBtn = createCinemaButton("Schließen", primary = false) {
+        dialog.dismiss()
+    }
+
+    container.addView(syncNowBtn, lpFull(dp(14)))
+    container.addView(tdlibByoBtn, lpFull(dp(8)))
+    container.addView(pairBtn, lpFull(dp(8)))
+    container.addView(serverBtn, lpFull(dp(8)))
+    container.addView(closeBtn, lpFull(dp(8)))
+    chainVerticalFocusOrder(listOf(syncNowBtn, tdlibByoBtn, pairBtn, serverBtn, closeBtn))
+
+    dialog.setOnDismissListener {
+        if (!suppressFocusRestoreOnDismiss) {
+            restoreFocusAfterNativeOverlay()
+        }
+    }
+    dialog.setView(scroll)
+    dialog.show()
+    configureResponsiveDialogWindow(dialog)
+    syncNowBtn.requestFocus()
+
+    activityScope.launch {
+        val statusData = withContext(Dispatchers.IO) {
+            val activeOrigin = configuredServerOrigin
+                ?: ServerConfigStore.extractOrigin(ServerConfigStore.getActiveUrl(this@openNativeStatusAmpelDialog))
+                ?: TeleportOfflineShellManager.DEFAULT_OFFLINE_HTTPS_ORIGIN
+            val isOffline = ServerConfigStore.isOfflineOrigin(activeOrigin)
+            val tdManager = TelePortApplication.tdLibManager(this@openNativeStatusAmpelDialog)
+            val tdState = tdManager.authUiState.value
+            val tdReady = tdState is TdLibManager.AuthUiState.Ready
+            val tdWaitingByo = tdState is TdLibManager.AuthUiState.WaitingForApiCredentials
+            val tdStateLabel = when (tdState) {
+                is TdLibManager.AuthUiState.Ready -> "Verbunden (ID #${tdState.tgUserId})"
+                is TdLibManager.AuthUiState.WaitingForApiCredentials -> "Eigene Telegram API-Daten (BYO) erforderlich"
+                is TdLibManager.AuthUiState.WaitQrCode -> "Wartet auf QR-Code-Scan"
+                is TdLibManager.AuthUiState.WaitPhoneNumber -> "Wartet auf Telefonnummer"
+                is TdLibManager.AuthUiState.WaitCode -> "Wartet auf Bestätigungscode"
+                is TdLibManager.AuthUiState.WaitPassword -> "Wartet auf 2FA-Passwort"
+                is TdLibManager.AuthUiState.FatalError -> "Fehler: ${TeleportErrorTranslator.translateMessage(tdState.message).userMessage.take(80)}"
+                else -> "Initialisiert / Bereit für Login"
+            }
+
+            if (!keystoreVault.isClockSyncedForKeystore()) {
+                return@withContext NativeStatusAmpelData(
+                    clockNotSynced = true,
+                    paired = cachedPairedKeyringState == true,
+                    userHashShort = "—",
+                    currentKeyVersion = 0,
+                    hasUserKey = false,
+                    hasSessionToken = false,
+                    serverOrigin = activeOrigin,
+                    isOfflineMode = isOffline,
+                    tofuFingerprint8 = "—",
+                    serverClockOffsetMs = authClient.getServerTimeOffsetMs(),
+                    isTvLeaf = isTv,
+                    deviceIdShort = "—",
+                    tdlibReady = tdReady,
+                    tdlibWaitingForByo = tdWaitingByo,
+                    tdlibStateLabel = tdStateLabel,
+                    tgApiSourceLabel = "Wartet auf Geräteuhr (NTP)",
+                    catalogCount = 0,
+                    lastRevisionId = 0L,
+                    dbEpochId = "—",
+                    lastSyncUpdatedAt = 0L
+                )
+            }
+
+            try {
+                val snap = keystoreVault.getSnapshot()
+                try {
+                    val tgApiStatus = runCatching { tdManager.getTgApiCredentialStatusJson() }.getOrNull()
+                    val apiSource = tgApiStatus?.optString("source", "none").orEmpty()
+                    val customId = tgApiStatus?.optInt("custom_api_id", 0) ?: 0
+                    val serverId = tgApiStatus?.optInt("server_api_id", 0) ?: 0
+                    val apiLabel = when (apiSource) {
+                        "custom" -> "Eigene BYO-Daten (API-ID #$customId · Hardware-Keystore)"
+                        "server" -> "Server-API (API-ID #$serverId · /vault/config)"
+                        else -> "Nicht konfiguriert — bitte eigene BYO-API-Daten eingeben"
+                    }
+                    val syncMeta = runCatching { catalogDb.getSyncMeta() }.getOrNull()
+                    val count = runCatching { catalogDb.getTotalActiveCatalogCount() }.getOrDefault(0)
+                    NativeStatusAmpelData(
+                        clockNotSynced = false,
+                        paired = !snap.userHash.isNullOrBlank() && snap.liveAppKeys.isNotEmpty(),
+                        userHashShort = snap.userHash?.take(10)?.ifBlank { "—" } ?: "—",
+                        currentKeyVersion = snap.currentKeyVersion,
+                        hasUserKey = snap.userPrivateKey != null,
+                        hasSessionToken = !snap.sessionToken.isNullOrBlank(),
+                        serverOrigin = activeOrigin,
+                        isOfflineMode = isOffline,
+                        tofuFingerprint8 = TeleportKeystoreVault.formatShortFingerprint8(snap.adminEd25519PubkeyB64u),
+                        serverClockOffsetMs = authClient.getServerTimeOffsetMs(),
+                        isTvLeaf = isTv,
+                        deviceIdShort = snap.deviceId.take(12),
+                        tdlibReady = tdReady,
+                        tdlibWaitingForByo = tdWaitingByo,
+                        tdlibStateLabel = tdStateLabel,
+                        tgApiSourceLabel = apiLabel,
+                        catalogCount = count,
+                        lastRevisionId = syncMeta?.lastRevisionId ?: 0L,
+                        dbEpochId = syncMeta?.dbEpochId?.ifBlank { "—" } ?: "—",
+                        lastSyncUpdatedAt = syncMeta?.updatedAt ?: 0L
+                    )
+                } finally {
+                    snap.zeroizeSensitiveCopies()
+                }
+            } catch (_clockErr: ClockNotSyncedException) {
+                NativeStatusAmpelData(
+                    clockNotSynced = true,
+                    paired = cachedPairedKeyringState == true,
+                    userHashShort = "—",
+                    currentKeyVersion = 0,
+                    hasUserKey = false,
+                    hasSessionToken = false,
+                    serverOrigin = activeOrigin,
+                    isOfflineMode = isOffline,
+                    tofuFingerprint8 = "—",
+                    serverClockOffsetMs = authClient.getServerTimeOffsetMs(),
+                    isTvLeaf = isTv,
+                    deviceIdShort = "—",
+                    tdlibReady = tdReady,
+                    tdlibWaitingForByo = tdWaitingByo,
+                    tdlibStateLabel = tdStateLabel,
+                    tgApiSourceLabel = "Wartet auf Geräteuhr (NTP)",
+                    catalogCount = 0,
+                    lastRevisionId = 0L,
+                    dbEpochId = "—",
+                    lastSyncUpdatedAt = 0L
+                )
+            }
+        }
+        if (isFinishing || isDestroyed || !dialog.isShowing) return@launch
+        cardsHost.removeAllViews()
+
+        // Punkt 1: Anmeldung & Schlüsselbund
+        val p1Badge = when {
+            statusData.clockNotSynced -> Pair("NTP wartet", "#D97706")
+            statusData.paired -> Pair("Aktiv ✓", "#059669")
+            else -> Pair("Nicht gekoppelt", "#DC2626")
+        }
+        val p1Body = when {
+            statusData.clockNotSynced ->
+                "Geräteuhr noch nicht synchronisiert (Pre-NTP). Lokaler Tresor bleibt geschützt und wird automatisch geladen."
+            statusData.paired ->
+                "Konto: ${statusData.userHashShort}… · Key-Version v${statusData.currentKeyVersion} · " +
+                    "Sitzung: ${if (statusData.hasSessionToken) "Aktiv" else "Wird erneuert"} · " +
+                    "Privatschlüssel: ${if (statusData.hasUserKey) "Im Hardware-Keystore" else "Fehlt"}"
+            else ->
+                "Noch kein Schlüsselbund vorhanden. Starte das 2-Schritt-SAS-Pairing über dein Hauptgerät."
+        }
+        cardsHost.addView(buildStatusPointCard("1. Anmeldung & Schlüsselbund", p1Badge.first, p1Badge.second, p1Body), lpFull(0))
+
+        // Punkt 2: Server & TOFU-Pin
+        val p2Badge = when {
+            statusData.isOfflineMode -> Pair("0-Worker Offline", "#D97706")
+            statusData.tofuFingerprint8 != "—" -> Pair("TOFU gepinnt ✓", "#059669")
+            else -> Pair("Pin ausstehend", "#D97706")
+        }
+        val p2Body = if (statusData.isOfflineMode) {
+            "Modus: Lokale Offline-GUI (0-Worker)\nTOFU-Admin-Pin: ${statusData.tofuFingerprint8}${if (statusData.tofuFingerprint8 != "—") "…" else ""}"
+        } else {
+            val offsetSec = statusData.serverClockOffsetMs / 1000L
+            "Server: ${statusData.serverOrigin}\n" +
+                "Admin-TOFU-Fingerprint: ${statusData.tofuFingerprint8}${if (statusData.tofuFingerprint8 != "—") "…" else ""} · Uhr-Abweichung: ${if (offsetSec >= 0) "+$offsetSec" else "$offsetSec"} s"
+        }
+        cardsHost.addView(buildStatusPointCard("2. Server & TOFU-Sicherheit", p2Badge.first, p2Badge.second, p2Body), lpFull(dp(8)))
+
+        // Punkt 3: Gerät (Leaf/Primary) & Telegram/BYO-Status
+        val p3Badge = when {
+            statusData.tdlibReady -> Pair("TDLib bereit ✓", "#059669")
+            statusData.tdlibWaitingForByo -> Pair("BYO nötig", "#DC2626")
+            else -> Pair("Login offen", "#D97706")
+        }
+        val roleText = if (statusData.isTvLeaf) {
+            "Fire TV / Android TV (Leaf 0x01 · strikt ohne user_psk)"
+        } else {
+            "Smartphone / Tablet (Primary-fähig)"
+        }
+        val p3Body = "Rolle: $roleText · Geräte-ID: ${statusData.deviceIdShort}…\n" +
+            "Telegram (TDLib): ${statusData.tdlibStateLabel}\n" +
+            "API-Quelle: ${statusData.tgApiSourceLabel}"
+        cardsHost.addView(buildStatusPointCard("3. Gerät & Telegram / BYO-API", p3Badge.first, p3Badge.second, p3Body), lpFull(dp(8)))
+
+        // Punkt 4: Lokaler SQLCipher-Katalogstand & letzter Sync-Zeitpunkt
+        val p4Badge = when {
+            statusData.catalogCount > 0 -> Pair("${formatCountDe(statusData.catalogCount)} Titel", "#059669")
+            else -> Pair("Leer / Sync offen", "#D97706")
+        }
+        val syncTimeStr = if (statusData.lastSyncUpdatedAt > 0L) {
+            try {
+                SimpleDateFormat("dd.MM.yyyy, HH:mm 'Uhr'", Locale.GERMANY).format(Date(statusData.lastSyncUpdatedAt))
+            } catch (_e: Exception) {
+                "Vorhanden"
+            }
+        } else {
+            "Noch kein Sync abgeschlossen"
+        }
+        val p4Body = "SQLCipher-Katalog: ${formatCountDe(statusData.catalogCount)} Filme/Serien · Revision #${statusData.lastRevisionId}\n" +
+            "Letzter Sync: $syncTimeStr · Epoche: ${statusData.dbEpochId.take(12)}"
+        cardsHost.addView(buildStatusPointCard("4. Lokaler Katalog & Sync", p4Badge.first, p4Badge.second, p4Body), lpFull(dp(8)))
+
+        if (statusData.tdlibWaitingForByo) {
+            tdlibByoBtn.text = "⚠️ Eigene Telegram API-Daten (BYO) jetzt eingeben"
+            tdlibByoBtn.requestFocus()
+        }
+    }
+}
+
 internal fun MainActivity.openNativeOptionsDialog() {
+    rememberFocusBeforeNativeOverlay()
     val dialog = AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert).create()
 
     val scroll = ScrollView(this).apply { isFillViewport = true }
@@ -102,11 +467,10 @@ internal fun MainActivity.openNativeOptionsDialog() {
         textSize = if (isTvPlatform()) 21f else 19f
         typeface = Typeface.DEFAULT_BOLD
     }
-    val catalogCount = try { catalogDb.getTotalActiveCatalogCount() } catch (_e: Exception) { 0 }
     val activeProfile = HouseholdProfileStore.getActiveProfile(this)
     val tdReady = isTdlibSessionReady
     val subtitleView = TextView(this).apply {
-        text = "v${BuildConfig.VERSION_NAME} · $platformName · Katalog: $catalogCount Filme/Serien\nProfil: ${activeProfile.avatarEmoji} ${activeProfile.name} · Telegram (TDLib): ${if (tdReady) "Verbunden" else "Nicht angemeldet"}"
+        text = "v${BuildConfig.VERSION_NAME} · $platformName · Katalog: lade …\nProfil: ${activeProfile.avatarEmoji} ${activeProfile.name} · Telegram (TDLib): ${if (tdReady) "Verbunden" else "Nicht angemeldet"}"
         setTextColor(Color.parseColor("#94A3B8"))
         textSize = 12.5f
         setPadding(0, dp(4), 0, dp(10))
@@ -133,14 +497,29 @@ internal fun MainActivity.openNativeOptionsDialog() {
         ).apply { topMargin = topGap }
     }
 
+    var suppressFocusRestoreOnDismiss = false
+    val statusAmpelCard = createActionCardButton(
+        emoji = "🚦",
+        title = "System-Status (4-Punkte-Ampel)",
+        subtitle = "Anmeldung, Server-TOFU-Fingerprint, Leaf/BYO-API-Status & SQLCipher-Katalogstand",
+        badgeText = if (tdReady) "Bereit" else "Prüfen",
+        primary = true
+    ) {
+        suppressFocusRestoreOnDismiss = true
+        dialog.dismiss()
+        openNativeStatusAmpelDialog()
+    }
+    container.addView(statusAmpelCard, cardLp(0))
+
     secHeader("1. Haushalt, Jugendschutz & Upload")
     val profilesCard = createActionCardButton(
         emoji = "👤",
         title = "Profile, FSK-PIN & Gastpass",
         subtitle = "Profile wechseln (max. 5), Kinder-FSK-PIN setzen oder 24h/7d-Gastpass verwalten",
         badgeText = "${activeProfile.avatarEmoji} FSK ${activeProfile.maxFskAge}",
-        primary = true
+        primary = false
     ) {
+        suppressFocusRestoreOnDismiss = true
         dialog.dismiss()
         openNativeProfilesAndFskDialog()
     }
@@ -152,6 +531,7 @@ internal fun MainActivity.openNativeOptionsDialog() {
         badgeText = uploadBadge,
         primary = false
     ) {
+        suppressFocusRestoreOnDismiss = true
         dialog.dismiss()
         openNativeAdminUploaderAndVaultDialog()
     }
@@ -162,6 +542,7 @@ internal fun MainActivity.openNativeOptionsDialog() {
         badgeText = if (lanP2pServer?.isRunning() == true) "LAN AN" else "LAN AUS",
         primary = false
     ) {
+        suppressFocusRestoreOnDismiss = true
         dialog.dismiss()
         openNativeOfflineAndLanDialog()
     }
@@ -172,6 +553,7 @@ internal fun MainActivity.openNativeOptionsDialog() {
         badgeText = if (BluetoothAudioDelayProcessor.loadNightModeEnabled(this)) "Nacht AN" else "Kino",
         primary = false
     ) {
+        suppressFocusRestoreOnDismiss = true
         dialog.dismiss()
         openNativeCinemaSettingsDialog()
     }
@@ -187,16 +569,18 @@ internal fun MainActivity.openNativeOptionsDialog() {
         subtitle = "Dieses Gerät sicher per Zahlencode mit deinem Hauptgerät & Schlüssel koppeln",
         primary = false
     ) {
+        suppressFocusRestoreOnDismiss = true
         dialog.dismiss()
         showNativeSasPairingOverlay(autoAdvanceToTdlibQr = true)
     }
     val tdlibQrCard = createActionCardButton(
         emoji = "⚡",
-        title = "Telegram-Konto (TDLib QR-Login)",
-        subtitle = "Für schnelles Direkt-Streaming, Uploads und 14-Tage-Account-Keep-Alive",
+        title = "Telegram-Konto (TDLib QR-Login & BYO)",
+        subtitle = "Für schnelles Direkt-Streaming, eigene API-Daten (BYO) und 14-Tage-Keep-Alive",
         badgeText = if (tdReady) "Verbunden" else "Login nötig",
         primary = false
     ) {
+        suppressFocusRestoreOnDismiss = true
         dialog.dismiss()
         showNativeTdlibQrOverlay()
     }
@@ -206,6 +590,7 @@ internal fun MainActivity.openNativeOptionsDialog() {
         subtitle = "Cloudflare-Worker-URL ändern oder ohne Tippen vom Smartphone scannen",
         primary = false
     ) {
+        suppressFocusRestoreOnDismiss = true
         dialog.dismiss()
         showServerSetupScreen(canCancel = configuredServerOrigin != null)
     }
@@ -240,7 +625,9 @@ internal fun MainActivity.openNativeOptionsDialog() {
         primary = false
     ) {
         dialog.dismiss()
-        webView.clearCache(true)
+        if (isWebViewInitialized()) {
+            webView.clearCache(true)
+        }
         TeleportImageCache.clearAllCaches(this)
         Toast.makeText(this, "Cache geleert", Toast.LENGTH_SHORT).show()
         reloadOrLoadActiveUrl()
@@ -253,11 +640,42 @@ internal fun MainActivity.openNativeOptionsDialog() {
         dialog.dismiss()
     }
     container.addView(closeBtn, cardLp(dp(14)))
+    chainVerticalFocusOrder(
+        listOf(
+            statusAmpelCard,
+            profilesCard,
+            uploaderCard,
+            offlineLanCard,
+            cinemaCard,
+            sasPairCard,
+            tdlibQrCard,
+            setupCard,
+            reloadCard,
+            offlineGuiCard,
+            cacheCard,
+            closeBtn
+        )
+    )
 
+    dialog.setOnDismissListener {
+        if (!suppressFocusRestoreOnDismiss) {
+            restoreFocusAfterNativeOverlay()
+        }
+    }
     dialog.setView(scroll)
     dialog.show()
     configureResponsiveDialogWindow(dialog)
-    profilesCard.requestFocus()
+    statusAmpelCard.requestFocus()
+
+    // Load local SQLCipher catalog count strictly off Main Thread!
+    activityScope.launch {
+        val count = withContext(Dispatchers.IO) {
+            runCatching { catalogDb.getTotalActiveCatalogCount() }.getOrDefault(0)
+        }
+        if (!isFinishing && !isDestroyed && dialog.isShowing) {
+            subtitleView.text = "v${BuildConfig.VERSION_NAME} · $platformName · Katalog: ${formatCountDe(count)} Filme/Serien\nProfil: ${activeProfile.avatarEmoji} ${activeProfile.name} · Telegram (TDLib): ${if (tdReady) "Verbunden" else "Nicht angemeldet"}"
+        }
+    }
 }
 
 internal fun MainActivity.openNativeCinemaSettingsDialog() {

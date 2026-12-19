@@ -1194,6 +1194,239 @@ async function main() {
     console.log('[PASS] 5. 2-Phase Key Rotation (409 INCOMPLETE_STAGED_ENVELOPES) & Stale key_version (409 KEY_VERSION_STALE)');
   }
 
+  // ==========================================================================
+  // TEST 6: Day-0 Bootstrap Guards (no reg_mac_b64u at catalog_revision_id > 0, no fake key_v1, 2nd device 409)
+  // ==========================================================================
+  {
+    const signTmaBootSession = async (uh: string, did: string) => {
+      const payloadB64 = bytesToB64u(
+        new TextEncoder().encode(JSON.stringify({ uh, did, tma: 1, exp: Date.now() + 3600_000 }))
+      );
+      const sigB64 = bytesToB64u(await hmacSha256Bytes(SESSION_SECRET, `tp1s.${payloadB64}`));
+      return `tp1s.${payloadB64}.${sigB64}`;
+    };
+
+    const metaCheck = sqlite
+      .prepare('SELECT catalog_revision_id FROM system_meta WHERE id = 1')
+      .get() as { catalog_revision_id: number };
+    assert.ok(
+      Number(metaCheck.catalog_revision_id) > 0,
+      'Precondition: catalog_revision_id must be > 0 for Test 6'
+    );
+
+    // 6a. Fresh member user (0 active devices) tries bootstrap-device WITHOUT reg_mac_b64u at catalog_revision_id > 0
+    //     MUST be rejected (409) and write 0 rows to user_devices & key_envelopes.
+    const freshMemberHash = bytesToB64u(await hmacSha256Bytes(USER_ID_PEPPER, '777000222'));
+    sqlite
+      .prepare(
+        `INSERT INTO allowed_users (user_hash, role, status, started_bots_mask, created_at, updated_at)
+         VALUES (?, 'member', 'active', 1, ?, ?)`
+      )
+      .run(freshMemberHash, now, now);
+    const memberDevKp = await genEd25519();
+    const memberDevId = 'member_no_mac_dev_01';
+    const memberEncPub = makeValidX25519Pub(231);
+    const memberBindSig = await memberDevKp.sign(`TP_ENC_BIND:${memberDevId}:${memberEncPub}`);
+    const memberBootTok = await signTmaBootSession(freshMemberHash, memberDevId);
+
+    const memberNoMacRes = await callWorker('POST', '/api/v1/auth/bootstrap-device', {
+      ip: '198.51.100.121',
+      headers: { Authorization: `Bearer ${memberBootTok}` },
+      body: {
+        device_id: memberDevId,
+        platform: 'web',
+        device_name: 'Member Browser',
+        device_pubkey_b64u: memberDevKp.publicKeyB64u,
+        enc_pub_key: memberEncPub,
+        enc_key_sig_b64u: memberBindSig,
+        wrapped_user_key_b64u: makeWrap02Envelope(97, 231),
+        wrapped_app_key_b64u: makeWrap02Envelope(32, 232),
+      },
+    });
+    assert.equal(memberNoMacRes.status, 409, 'Member bootstrap without reg_mac_b64u at catalog_revision_id > 0 must fail 409');
+    assert.equal(memberNoMacRes.json.error, 'BOOTSTRAP_ALREADY_COMPLETED');
+    assert.equal(
+      sqlite.prepare('SELECT 1 FROM user_devices WHERE user_hash = ? AND device_id = ?').get(freshMemberHash, memberDevId),
+      undefined,
+      'Rejected bootstrap without reg_mac_b64u must not insert user_devices row'
+    );
+    assert.equal(
+      sqlite.prepare('SELECT 1 FROM key_envelopes WHERE user_hash = ? AND key_version = 1').get(freshMemberHash),
+      undefined,
+      'Rejected bootstrap without reg_mac_b64u must not create fake key_v1 envelope'
+    );
+
+    // 6b. Fresh admin user (0 active devices) with EMPTY key_envelopes table AND catalog_revision_id > 0:
+    //     1) WITHOUT reg_mac_b64u + WITH wrapped_app_key_b64u -> MUST be rejected (409) & create 0 fake key_v1 envelopes.
+    //     2) WITH valid reg_mac_b64u + WITH wrapped_app_key_b64u -> registers device (200), but bootstrapped_key_version_1 = false & STILL 0 fake key_v1 envelopes!
+    const savedEnvelopes = sqlite.prepare('SELECT * FROM key_envelopes').all() as Array<Record<string, unknown>>;
+    sqlite.prepare('DELETE FROM key_envelopes').run();
+    const freshAdminHash = bytesToB64u(await hmacSha256Bytes(USER_ID_PEPPER, '777000333'));
+    sqlite
+      .prepare(
+        `INSERT INTO allowed_users (user_hash, role, status, started_bots_mask, created_at, updated_at)
+         VALUES (?, 'admin', 'active', 1, ?, ?)`
+      )
+      .run(freshAdminHash, now, now);
+    const adminDevKp = await genEd25519();
+    const adminDevId = 'admin_no_mac_dev_01';
+    const adminEncPub = makeValidX25519Pub(233);
+    const adminBindSig = await adminDevKp.sign(`TP_ENC_BIND:${adminDevId}:${adminEncPub}`);
+    const adminBootTok = await signTmaBootSession(freshAdminHash, adminDevId);
+
+    try {
+      const adminNoMacRes = await callWorker('POST', '/api/v1/auth/bootstrap-device', {
+        ip: '198.51.100.122',
+        headers: { Authorization: `Bearer ${adminBootTok}` },
+        body: {
+          device_id: adminDevId,
+          platform: 'web',
+          device_name: 'Admin Fresh Browser',
+          device_pubkey_b64u: adminDevKp.publicKeyB64u,
+          enc_pub_key: adminEncPub,
+          enc_key_sig_b64u: adminBindSig,
+          wrapped_user_key_b64u: makeWrap02Envelope(97, 233),
+          wrapped_app_key_b64u: makeWrap02Envelope(32, 234),
+        },
+      });
+      assert.equal(adminNoMacRes.status, 409, 'Admin bootstrap without reg_mac_b64u at catalog_revision_id > 0 must fail 409');
+      assert.equal(adminNoMacRes.json.error, 'BOOTSTRAP_ALREADY_COMPLETED');
+      assert.equal(
+        sqlite.prepare('SELECT 1 FROM user_devices WHERE user_hash = ? AND device_id = ?').get(freshAdminHash, adminDevId),
+        undefined,
+        'Rejected admin bootstrap without reg_mac_b64u must not insert device'
+      );
+      const fakeKv1CountNoMac = sqlite
+        .prepare('SELECT COUNT(1) AS cnt FROM key_envelopes WHERE key_version = 1')
+        .get() as { cnt: number };
+      assert.equal(Number(fakeKv1CountNoMac.cnt), 0, 'Rejected admin bootstrap must NOT create fake key_v1 envelope');
+
+      // Even WITH a valid 32-byte reg_mac_b64u, catalog_revision_id > 0 must NEVER mint a fake key_v1 envelope!
+      const validFormatRegMac = bytesToB64u(new Uint8Array(32).fill(0x42));
+      const adminWithMacRes = await callWorker('POST', '/api/v1/auth/bootstrap-device', {
+        ip: '198.51.100.123',
+        headers: { Authorization: `Bearer ${adminBootTok}` },
+        body: {
+          device_id: adminDevId,
+          platform: 'web',
+          device_name: 'Admin Fresh Browser',
+          device_pubkey_b64u: adminDevKp.publicKeyB64u,
+          enc_pub_key: adminEncPub,
+          enc_key_sig_b64u: adminBindSig,
+          reg_mac_b64u: validFormatRegMac,
+          wrapped_user_key_b64u: makeWrap02Envelope(97, 235),
+          wrapped_app_key_b64u: makeWrap02Envelope(32, 236),
+        },
+      });
+      assert.equal(adminWithMacRes.status, 200, 'Admin bootstrap with valid reg_mac_b64u and 0 devices should register device');
+      assert.equal(
+        adminWithMacRes.json.bootstrapped_key_version_1,
+        false,
+        'catalog_revision_id > 0 must set bootstrapped_key_version_1 = false'
+      );
+      const fakeKv1CountWithMac = sqlite
+        .prepare('SELECT COUNT(1) AS cnt FROM key_envelopes WHERE key_version = 1')
+        .get() as { cnt: number };
+      assert.equal(Number(fakeKv1CountWithMac.cnt), 0, 'catalog_revision_id > 0 must NEVER mint a fake key_v1 envelope');
+    } finally {
+      // Restore previously staged/active key_envelopes
+      for (const row of savedEnvelopes) {
+        sqlite
+          .prepare(
+            `INSERT OR REPLACE INTO key_envelopes (user_hash, device_id, key_version, status, wrapped_app_key_b64u, updated_at, created_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?)`
+          )
+          .run(
+            row.user_hash as string,
+            row.device_id as string,
+            row.key_version as number,
+            row.status as string,
+            row.wrapped_app_key_b64u as string,
+            row.updated_at as number,
+            row.created_at as number
+          );
+      }
+    }
+
+    // 6c. Second device tries bootstrap-device while primary device is active -> 409 BOOTSTRAP_ALREADY_COMPLETED
+    const secondDevKp = await genEd25519();
+    const secondDevId = 'second_device_blocked_02';
+    const secondEncPub = makeValidX25519Pub(237);
+    const secondBindSig = await secondDevKp.sign(`TP_ENC_BIND:${secondDevId}:${secondEncPub}`);
+    const secondBootTok = await signTmaBootSession(userHash, secondDevId);
+    const secondRegMac = bytesToB64u(new Uint8Array(32).fill(0x24));
+
+    const secondDevRes = await callWorker('POST', '/api/v1/auth/bootstrap-device', {
+      ip: '198.51.100.124',
+      headers: { Authorization: `Bearer ${secondBootTok}` },
+      body: {
+        device_id: secondDevId,
+        platform: 'web',
+        device_name: 'Second Browser',
+        device_pubkey_b64u: secondDevKp.publicKeyB64u,
+        enc_pub_key: secondEncPub,
+        enc_key_sig_b64u: secondBindSig,
+        reg_mac_b64u: secondRegMac,
+        wrapped_user_key_b64u: makeWrap02Envelope(97, 237),
+      },
+    });
+    assert.equal(secondDevRes.status, 409, 'Second device bootstrap with active primary device must fail 409');
+    assert.equal(secondDevRes.json.error, 'BOOTSTRAP_ALREADY_COMPLETED');
+    assert.equal(
+      sqlite.prepare('SELECT 1 FROM user_devices WHERE user_hash = ? AND device_id = ?').get(userHash, secondDevId),
+      undefined,
+      'Blocked second device must NOT be inserted into user_devices'
+    );
+    console.log('[PASS] 6. Day-0 Bootstrap Guards (no reg_mac at rev>0 rejected, 0 fake key_v1, 2nd device 409 BOOTSTRAP_ALREADY_COMPLETED)');
+  }
+
+  // ==========================================================================
+  // TEST 7: BYO Telegram API Config (/api/tma/vault/config without server secrets)
+  // ==========================================================================
+  {
+    // Confirm no server TG_API_ID / TG_API_HASH secrets are configured in env
+    assert.equal(env.TG_API_ID, undefined);
+    assert.equal(env.TG_API_HASH, undefined);
+
+    // 7a. Pre-Auth 401 with 0 D1 queries
+    const qBeforeCfg = d1.queryCount;
+    const unauthCfg = await callWorker('GET', '/api/tma/vault/config');
+    assert.equal(unauthCfg.status, 401);
+    assert.equal(d1.queryCount - qBeforeCfg, 0, 'Unauthenticated /api/tma/vault/config must perform 0 D1 queries');
+
+    // 7b. Authenticated GET /api/tma/vault/config & /api/v1/tma/vault/config without server TG_API_* secrets -> 200 OK
+    for (const cfgPath of ['/api/tma/vault/config', '/api/v1/tma/vault/config']) {
+      const cfgRes = await callWorker('GET', cfgPath, {
+        headers: { Authorization: `Bearer ${phoneToken}` },
+      });
+      assert.equal(cfgRes.status, 200, `${cfgPath} must return 200 OK when server TG_API secrets are absent`);
+      assert.equal(cfgRes.json.ok, true);
+      assert.equal(cfgRes.json.error, undefined);
+      assert.equal(cfgRes.json.tg_api_configured, false);
+      assert.equal(cfgRes.json.api_id, null);
+      assert.equal(cfgRes.json.api_hash, null);
+      assert.equal(cfgRes.json.admin_ed25519_pubkey, adminKp.publicKeyB64u);
+    }
+
+    // 7c. Partial/incomplete server secret (only TG_API_ID without valid 32-hex TG_API_HASH) -> still 200 OK with false/null/null
+    env.TG_API_ID = '123456';
+    env.TG_API_HASH = '';
+    try {
+      const partialCfgRes = await callWorker('GET', '/api/tma/vault/config', {
+        headers: { Authorization: `Bearer ${phoneToken}` },
+      });
+      assert.equal(partialCfgRes.status, 200);
+      assert.equal(partialCfgRes.json.ok, true);
+      assert.equal(partialCfgRes.json.tg_api_configured, false);
+      assert.equal(partialCfgRes.json.api_id, null);
+      assert.equal(partialCfgRes.json.api_hash, null);
+    } finally {
+      delete env.TG_API_ID;
+      delete env.TG_API_HASH;
+    }
+    console.log('[PASS] 7. BYO Config (/api/tma/vault/config returns 200 OK with tg_api_configured: false, api_id: null, api_hash: null)');
+  }
+
   console.log('\nALL TELEPORT V1.4-FINAL WORKER-GUARDS & 0x02-PAIRING TESTS PASSED');
 }
 

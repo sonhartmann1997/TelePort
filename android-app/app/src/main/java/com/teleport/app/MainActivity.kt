@@ -94,6 +94,35 @@ class MainActivity : Activity() {
         internal const val PREF_NOTIF_PERM_REQUESTED = "post_notifications_requested_once"
         internal const val REQUEST_CODE_SAF_VIDEO_PICK = 9401
         internal const val REQUEST_CODE_POST_NOTIFICATIONS = 9402
+
+        /**
+         * Computes 5 % TV overscan safe-area padding (horizontal & vertical) on Fire TV / Android TV,
+         * while keeping compact touch margins on phones/tablets. Pure JVM helper (unit-tested).
+         */
+        fun computeTvOverscanPaddingPx(
+            screenWidthPx: Int,
+            screenHeightPx: Int,
+            isTv: Boolean,
+            fallbackHorizPx: Int,
+            fallbackVertPx: Int
+        ): Pair<Int, Int> {
+            val safeFallbackH = fallbackHorizPx.coerceAtLeast(0)
+            val safeFallbackV = fallbackVertPx.coerceAtLeast(0)
+            if (!isTv) return Pair(safeFallbackH, safeFallbackV)
+            val overscanH = ((screenWidthPx.coerceAtLeast(0)) * 0.05f).toInt()
+            val overscanV = ((screenHeightPx.coerceAtLeast(0)) * 0.05f).toInt()
+            return Pair(maxOf(overscanH, safeFallbackH), maxOf(overscanV, safeFallbackV))
+        }
+
+        /**
+         * Formats the 5-character SAS verification code in uppercase with clear space grouping
+         * (e.g. `K7M9P` -> `K 7 M 9 P`) for 10-foot living-room legibility.
+         */
+        fun formatSasCodeForDisplay(rawSas: String?): String {
+            val clean = rawSas?.filter { !it.isWhitespace() }?.trim()?.uppercase(Locale.US).orEmpty()
+            if (clean.isEmpty()) return "— — — — —"
+            return clean.toCharArray().joinToString(" ")
+        }
     }
 
     internal lateinit var rootContainer: FrameLayout
@@ -178,6 +207,72 @@ class MainActivity : Activity() {
     internal var lastShakePeakAt: Long = 0L
     internal var shakePeakCount: Int = 0
     internal var lastShakeDispatchedAt: Long = 0L
+    internal var lastFocusedViewBeforeNativeOverlay: View? = null
+
+    internal fun rememberFocusBeforeNativeOverlay() {
+        val focused = currentFocus ?: return
+        val inSetup = ::setupOverlay.isInitialized && setupOverlay.visibility == View.VISIBLE
+        val inPairing = ::pairingOverlay.isInitialized && pairingOverlay.visibility == View.VISIBLE
+        val inError = ::errorOverlay.isInitialized && errorOverlay.visibility == View.VISIBLE
+        if (!inSetup && !inPairing && !inError) {
+            lastFocusedViewBeforeNativeOverlay = focused
+        }
+    }
+
+    internal fun restoreFocusAfterNativeOverlay() {
+        if (isFinishing || isDestroyed) {
+            lastFocusedViewBeforeNativeOverlay = null
+            return
+        }
+        if (activeTdLibLoginDialog?.isShowing() == true) {
+            return
+        }
+        val activeOverlay: View? = when {
+            ::pairingOverlay.isInitialized && pairingOverlay.visibility == View.VISIBLE -> pairingOverlay
+            ::setupOverlay.isInitialized && setupOverlay.visibility == View.VISIBLE -> setupOverlay
+            ::errorOverlay.isInitialized && errorOverlay.visibility == View.VISIBLE -> errorOverlay
+            else -> null
+        }
+        if (activeOverlay != null) {
+            // Never steal D-Pad focus into the hidden WebView underneath an active native overlay!
+            val focused = currentFocus
+            var belongsToOverlay = false
+            var p: View? = focused
+            while (p != null) {
+                if (p === activeOverlay) {
+                    belongsToOverlay = true
+                    break
+                }
+                p = p.parent as? View
+            }
+            if (!belongsToOverlay) {
+                activeOverlay.requestFocus()
+            }
+            return
+        }
+        val prev = lastFocusedViewBeforeNativeOverlay
+        lastFocusedViewBeforeNativeOverlay = null
+        if (prev != null && prev.isAttachedToWindow && prev.visibility == View.VISIBLE && prev.isFocusable) {
+            if (prev.requestFocus()) {
+                return
+            }
+        }
+        if (::webView.isInitialized && webView.visibility == View.VISIBLE) {
+            webView.requestFocus()
+            evaluateJsOnTrustedOrigin("window.__restoreLastFocus&&window.__restoreLastFocus();")
+        }
+    }
+
+    internal fun tvOverscanPaddingPx(fallbackHorizDp: Int, fallbackVertDp: Int): Pair<Int, Int> {
+        val dm = resources.displayMetrics
+        return computeTvOverscanPaddingPx(
+            screenWidthPx = dm.widthPixels,
+            screenHeightPx = dm.heightPixels,
+            isTv = isTvPlatform(),
+            fallbackHorizPx = dp(fallbackHorizDp),
+            fallbackVertPx = dp(fallbackVertDp)
+        )
+    }
 
     internal val shakeSensorListener = object : SensorEventListener {
         override fun onSensorChanged(event: SensorEvent?) {
@@ -563,6 +658,7 @@ class MainActivity : Activity() {
         statusBarContainer = buildCompactStatusBar()
 
         webView = WebView(this).apply {
+            id = View.generateViewId()
             setBackgroundColor(Color.parseColor("#060A14"))
             filterTouchesWhenObscured = true
             layoutParams = LinearLayout.LayoutParams(
@@ -572,6 +668,11 @@ class MainActivity : Activity() {
             )
             isFocusable = true
             isFocusableInTouchMode = true
+        }
+        if (::statusProfilePill.isInitialized) {
+            listOf(statusProfilePill, statusServerPill, statusTdlibPill, statusUploadPill, statusMenuPill).forEach { pill ->
+                pill.nextFocusDownId = webView.id
+            }
         }
         configureWebView(webView)
         mainContentColumn.addView(statusBarContainer)
@@ -638,14 +739,25 @@ class MainActivity : Activity() {
                 colLp.setMargins(sysMarginLeft, sysMarginTop, sysMarginRight, sysMarginBottom)
                 mainContentColumn.layoutParams = colLp
             }
-            setupOverlay.setPadding(sysMarginLeft, sysMarginTop, sysMarginRight, sysMarginBottom)
-            pairingOverlay.setPadding(sysMarginLeft, sysMarginTop, sysMarginRight, sysMarginBottom)
-            val errBase = dp(24)
+            val (tvOverscanH, tvOverscanV) = tvOverscanPaddingPx(fallbackHorizDp = 0, fallbackVertDp = 0)
+            setupOverlay.setPadding(
+                maxOf(sysMarginLeft, tvOverscanH),
+                maxOf(sysMarginTop, tvOverscanV),
+                maxOf(sysMarginRight, tvOverscanH),
+                maxOf(sysMarginBottom, tvOverscanV)
+            )
+            pairingOverlay.setPadding(
+                maxOf(sysMarginLeft, tvOverscanH),
+                maxOf(sysMarginTop, tvOverscanV),
+                maxOf(sysMarginRight, tvOverscanH),
+                maxOf(sysMarginBottom, tvOverscanV)
+            )
+            val (errOverscanH, errOverscanV) = tvOverscanPaddingPx(fallbackHorizDp = 24, fallbackVertDp = 24)
             errorOverlay.setPadding(
-                errBase + safeBars.left,
-                errBase + safeBars.top,
-                errBase + safeBars.right,
-                errBase + safeBars.bottom
+                errOverscanH + safeBars.left,
+                errOverscanV + safeBars.top,
+                errOverscanH + safeBars.right,
+                errOverscanV + safeBars.bottom
             )
             insets
         }
@@ -1075,6 +1187,10 @@ class MainActivity : Activity() {
 
     internal fun showSyncErrorFeedbackDialog(translated: TeleportErrorTranslator.TranslatedError) {
         if (isFinishing || isDestroyed) return
+        if (handleOnboardingTranslatedError(translated, preferredOrigin = configuredServerOrigin)) {
+            return
+        }
+        rememberFocusBeforeNativeOverlay()
         val dialog = AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert).create()
         val scroll = ScrollView(this).apply { isFillViewport = true }
         val container = LinearLayout(this).apply {
@@ -1098,51 +1214,54 @@ class MainActivity : Activity() {
         val titleView = TextView(this).apply {
             text = "Hinweis beim Katalog-Abgleich"
             setTextColor(Color.WHITE)
-            textSize = 18.5f
+            textSize = if (isTvPlatform()) 20f else 18.5f
             typeface = Typeface.DEFAULT_BOLD
         }
         val msgView = TextView(this).apply {
             text = translated.userMessage
             setTextColor(Color.parseColor("#E2E8F0"))
-            textSize = 14.5f
+            textSize = if (isTvPlatform()) 15.5f else 14.5f
             setPadding(0, dp(10), 0, dp(14))
         }
         container.addView(titleView)
         container.addView(msgView)
 
-        var primaryFocusView: View? = null
+        val orderedButtons = mutableListOf<Button>()
         if (translated.showOpenBotStartButton) {
             val botBtn = createCinemaButton(TeleportErrorTranslator.LABEL_OPEN_BOT_START_BUTTON, primary = true) {
                 dialog.dismiss()
                 openTelegramBotStartAction(translated.botUsername)
             }
             container.addView(botBtn, btnLp(0))
-            primaryFocusView = botBtn
+            orderedButtons.add(botBtn)
         }
         if (translated.showOfflineFallbackHint) {
-            val offlineBtn = createCinemaButton("Lokale Offline-GUI öffnen", primary = primaryFocusView == null) {
+            val offlineBtn = createCinemaButton("Lokale Offline-GUI öffnen", primary = orderedButtons.isEmpty()) {
                 dialog.dismiss()
                 loadLocalOfflineShellGui(forceBuiltinOfflineGui = false)
             }
-            container.addView(offlineBtn, btnLp(if (primaryFocusView == null) 0 else dp(8)))
-            if (primaryFocusView == null) primaryFocusView = offlineBtn
+            container.addView(offlineBtn, btnLp(if (orderedButtons.isEmpty()) 0 else dp(8)))
+            orderedButtons.add(offlineBtn)
         }
-        val retryBtn = createCinemaButton("Sync erneut versuchen", primary = primaryFocusView == null) {
+        val retryBtn = createCinemaButton("Sync erneut versuchen", primary = orderedButtons.isEmpty()) {
             dialog.dismiss()
             triggerBackgroundCatalogDeltaSync(showFeedbackOnError = true)
         }
-        container.addView(retryBtn, btnLp(if (primaryFocusView == null) 0 else dp(8)))
-        if (primaryFocusView == null) primaryFocusView = retryBtn
+        container.addView(retryBtn, btnLp(if (orderedButtons.isEmpty()) 0 else dp(8)))
+        orderedButtons.add(retryBtn)
 
         val closeBtn = createCinemaButton("Schließen", primary = false) {
             dialog.dismiss()
         }
         container.addView(closeBtn, btnLp(dp(8)))
+        orderedButtons.add(closeBtn)
 
+        chainVerticalFocusOrder(orderedButtons)
+        dialog.setOnDismissListener { restoreFocusAfterNativeOverlay() }
         dialog.setView(scroll)
         dialog.show()
         configureResponsiveDialogWindow(dialog)
-        primaryFocusView?.requestFocus()
+        orderedButtons.firstOrNull()?.requestFocus()
     }
 
     internal fun triggerBackgroundCatalogDeltaSync(showFeedbackOnError: Boolean = false) {
@@ -1314,7 +1433,8 @@ class MainActivity : Activity() {
             isFocusable = true
             isClickable = true
             gravity = Gravity.CENTER_VERTICAL
-            minimumHeight = dp(if (isTvPlatform()) 34 else 30)
+            minimumHeight = dp(if (isTvPlatform()) 38 else 44)
+            minimumWidth = dp(44)
             background = createFocusCardDrawable(
                 fillHex = "#162033",
                 borderHex = accentHex,
@@ -1355,8 +1475,8 @@ class MainActivity : Activity() {
         statusProfilePill = createStatusPillView("🎬 Standard", "#38BDF8") {
             openNativeProfilesAndFskDialog()
         }
-        statusServerPill = createStatusPillView("🟢 Bereit", "#34D399") {
-            openNativeOptionsDialog()
+        statusServerPill = createStatusPillView("🟢 Status", "#34D399") {
+            openNativeStatusAmpelDialog()
         }
         statusTdlibPill = createStatusPillView("⚪ TDLib", "#64748B") {
             showNativeTdlibQrOverlay()
@@ -1370,6 +1490,11 @@ class MainActivity : Activity() {
             openNativeOptionsDialog()
         }
 
+        val barPills = listOf(statusProfilePill, statusServerPill, statusTdlibPill, statusUploadPill, statusMenuPill)
+        chainHorizontalFocusOrder(barPills)
+
+        val rowPadH = if (isTvPlatform()) tvOverscanPaddingPx(10, 6).first else dp(10)
+        row.setPadding(rowPadH, dp(6), rowPadH, dp(6))
         row.addView(statusProfilePill, pillLp())
         row.addView(statusServerPill, pillLp())
         row.addView(statusTdlibPill, pillLp())
@@ -1384,6 +1509,26 @@ class MainActivity : Activity() {
         outer.addView(scroll)
         outer.addView(divider)
         return outer
+    }
+
+    internal fun chainVerticalFocusOrder(views: List<View>) {
+        val visible = views.filter { it.visibility == View.VISIBLE }
+        if (visible.isEmpty()) return
+        visible.forEach { if (it.id == View.NO_ID) it.id = View.generateViewId() }
+        for (i in visible.indices) {
+            visible[i].nextFocusUpId = if (i > 0) visible[i - 1].id else View.NO_ID
+            visible[i].nextFocusDownId = if (i < visible.lastIndex) visible[i + 1].id else View.NO_ID
+        }
+    }
+
+    internal fun chainHorizontalFocusOrder(views: List<View>) {
+        val visible = views.filter { it.visibility == View.VISIBLE }
+        if (visible.isEmpty()) return
+        visible.forEach { if (it.id == View.NO_ID) it.id = View.generateViewId() }
+        for (i in visible.indices) {
+            visible[i].nextFocusLeftId = if (i > 0) visible[i - 1].id else View.NO_ID
+            visible[i].nextFocusRightId = if (i < visible.lastIndex) visible[i + 1].id else View.NO_ID
+        }
     }
 
     internal fun startLiveStatusObservers() {
@@ -1436,6 +1581,7 @@ class MainActivity : Activity() {
         val tdState = TelePortApplication.tdLibManager(this).authUiState.value
         statusTdlibPill.text = when {
             tdReady -> "⚡ TDLib Bereit"
+            tdState is TdLibManager.AuthUiState.WaitingForApiCredentials -> "🔑 BYO-API nötig"
             tdState is TdLibManager.AuthUiState.WaitQrCode -> "📷 QR scannen"
             else -> "⚪ TDLib Login"
         }
@@ -1450,6 +1596,9 @@ class MainActivity : Activity() {
         } else {
             statusUploadPill.visibility = View.GONE
         }
+        chainHorizontalFocusOrder(
+            listOf(statusProfilePill, statusServerPill, statusTdlibPill, statusUploadPill, statusMenuPill)
+        )
         updateStatusBarVisibility()
     }
 
@@ -1773,13 +1922,21 @@ class MainActivity : Activity() {
     internal fun configureResponsiveDialogWindow(dialog: AlertDialog) {
         val win = dialog.window ?: return
         win.setBackgroundDrawableResource(android.R.color.transparent)
-        val screenW = resources.displayMetrics.widthPixels
-        val targetW = if (isTvPlatform()) {
-            minOf(dp(660), (screenW * 0.92f).toInt())
+        val dm = resources.displayMetrics
+        val screenW = dm.widthPixels
+        val isTv = isTvPlatform()
+        val targetW = if (isTv) {
+            // Respect 5% horizontal TV overscan safe-zone on both left and right edges (max 90% screen width)
+            minOf(dp(700), (screenW * 0.90f).toInt())
         } else {
             (screenW * 0.96f).toInt()
         }
         win.setLayout(targetW.coerceAtLeast(dp(280)), ViewGroup.LayoutParams.WRAP_CONTENT)
+        if (isTv) {
+            // Respect 5% vertical TV overscan safe-zone on top and bottom edges for tall dialogs
+            val (_, overscanV) = tvOverscanPaddingPx(fallbackHorizDp = 0, fallbackVertDp = 0)
+            win.decorView.setPadding(0, overscanV, 0, overscanV)
+        }
     }
 
     internal fun createCinemaButton(label: String, primary: Boolean, onClick: () -> Unit): Button {
@@ -1831,11 +1988,11 @@ class MainActivity : Activity() {
                 code == KeyEvent.KEYCODE_BUTTON_B
 
         val anyNativeOverlayOpen =
-            setupOverlay.visibility == View.VISIBLE ||
-                errorOverlay.visibility == View.VISIBLE ||
+            (::setupOverlay.isInitialized && setupOverlay.visibility == View.VISIBLE) ||
+                (::errorOverlay.isInitialized && errorOverlay.visibility == View.VISIBLE) ||
                 (::pairingOverlay.isInitialized && pairingOverlay.visibility == View.VISIBLE)
 
-        if (isBackHardwareKey && !anyNativeOverlayOpen) {
+        if (isBackHardwareKey) {
             if (event.action == KeyEvent.ACTION_DOWN) {
                 if (event.repeatCount == 0) {
                     handleNativeBackPress()
@@ -1927,7 +2084,7 @@ class MainActivity : Activity() {
             hidePairingOverlay()
             return
         }
-        if (setupOverlay.visibility == View.VISIBLE) {
+        if (::setupOverlay.isInitialized && setupOverlay.visibility == View.VISIBLE) {
             if (isInitialSyncOverlayVisible) {
                 isInitialSyncOverlayVisible = false
                 initialSyncActive = false
@@ -1938,20 +2095,20 @@ class MainActivity : Activity() {
                 updateKeepScreenOnFlag()
                 updateStatusBarVisibility()
                 triggerBackgroundCatalogDeltaSync(showFeedbackOnError = false)
-                webView.requestFocus()
+                restoreFocusAfterNativeOverlay()
                 return
             }
             if (configuredServerOrigin != null) {
                 stopLanQrSetupServer()
                 setupOverlay.visibility = View.GONE
                 updateStatusBarVisibility()
-                webView.requestFocus()
+                restoreFocusAfterNativeOverlay()
                 return
             }
             finish()
             return
         }
-        if (errorOverlay.visibility == View.VISIBLE) {
+        if (::errorOverlay.isInitialized && errorOverlay.visibility == View.VISIBLE) {
             val now = System.currentTimeMillis()
             if (now - lastBackPressAt < 2000L) {
                 finish()
@@ -1962,7 +2119,7 @@ class MainActivity : Activity() {
             return
         }
         val fallbackNativeBack = {
-            if (webView.canGoBack()) {
+            if (::webView.isInitialized && webView.canGoBack()) {
                 webView.goBack()
             } else {
                 val now = System.currentTimeMillis()
@@ -1997,8 +2154,10 @@ class MainActivity : Activity() {
         super.onPause()
         unregisterShakeDetector()
         cancelScheduledAutoRetry()
-        webView.onPause()
-        webView.pauseTimers()
+        if (::webView.isInitialized) {
+            webView.onPause()
+            webView.pauseTimers()
+        }
     }
 
     override fun onResume() {
@@ -2008,9 +2167,11 @@ class MainActivity : Activity() {
         if (cachedPairedKeyringState == null && ::keystoreVault.isInitialized && !keystoreVault.isClockSyncedForKeystore()) {
             scheduleClockSyncBootstrapRetry()
         }
-        webView.resumeTimers()
-        webView.onResume()
-        if (setupOverlay.visibility == View.VISIBLE && !isInitialSyncOverlayVisible && lanQrSetupServer == null) {
+        if (::webView.isInitialized) {
+            webView.resumeTimers()
+            webView.onResume()
+        }
+        if (::setupOverlay.isInitialized && setupOverlay.visibility == View.VISIBLE && !isInitialSyncOverlayVisible && lanQrSetupServer == null) {
             // Eingetippte URL im Eingabefeld behalten und nur den LAN-QR-Server lokal neu binden
             if (setupQrHostRef != null && setupUrlReceivedHandler != null) {
                 refreshLanQrSetupSectionInPlace()
@@ -2129,14 +2290,17 @@ class MainActivity : Activity() {
         lanP2pServer = null
         uploadDialogProgressBar = null
         uploadDialogProgressText = null
+        lastFocusedViewBeforeNativeOverlay = null
         jsKeepScreenOnRequested = false
         exitCustomVideoFullscreen()
-        try {
-            rootContainer.removeView(webView)
-            webView.stopLoading()
-            webView.removeJavascriptInterface("TelePortNative")
-            webView.destroy()
-        } catch (_e: Exception) {}
+        if (::rootContainer.isInitialized && ::webView.isInitialized) {
+            try {
+                rootContainer.removeView(webView)
+                webView.stopLoading()
+                webView.removeJavascriptInterface("TelePortNative")
+                webView.destroy()
+            } catch (_e: Exception) {}
+        }
         super.onDestroy()
     }
 
@@ -2203,6 +2367,8 @@ class MainActivity : Activity() {
                         put("catalog_count", catalogDb.getTotalActiveCatalogCount())
                         put("db_epoch_id", syncMeta.dbEpochId)
                         put("last_revision_id", syncMeta.lastRevisionId)
+                        put("last_sync_updated_at", syncMeta.updatedAt)
+                        put("tofu_admin_fingerprint_8", TeleportKeystoreVault.formatShortFingerprint8(snap.adminEd25519PubkeyB64u))
                         put("server_origin", configuredServerOrigin ?: ServerConfigStore.extractOrigin(ServerConfigStore.getActiveUrl(this@MainActivity)).orEmpty())
                         put("server_time_offset_ms", authClient.getServerTimeOffsetMs())
                     }.toString()
@@ -3007,6 +3173,15 @@ class MainActivity : Activity() {
         fun openUploadCenterDialog() {
             if (!isTrustedBridgeOrigin()) return
             mainHandler.post { openNativeAdminUploaderAndVaultDialog() }
+        }
+
+        @JavascriptInterface
+        fun openNativeStatusDialog() {
+            if (!isTrustedBridgeOrigin()) return
+            mainHandler.post {
+                if (isFinishing || isDestroyed) return@post
+                openNativeStatusAmpelDialog()
+            }
         }
 
         @JavascriptInterface

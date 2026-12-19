@@ -326,7 +326,8 @@ class TeleportAuthClient(
             val deviceId: String,
             val currentKeyVersion: Int,
             val sessionToken: String,
-            val unwrappedAppKeyVersions: Set<Int>
+            val unwrappedAppKeyVersions: Set<Int>,
+            val byoCredentialsImported: Boolean = false
         ) : PairingPollState()
         object Expired : PairingPollState()
     }
@@ -690,6 +691,7 @@ class TeleportAuthClient(
                     var extractedUserPsk: ByteArray? = null
                     var unwrappedAppKeys: Map<Int, ByteArray> = emptyMap()
                     val unwrappedVersions: Set<Int>
+                    var byoCredentialsImported = false
                     try {
                         val rawUserEnv = TeleportCrypto.decodeBase64Url(effectiveWrappedUserKey)
                         require(rawUserEnv.isNotEmpty()) { "Empty wrapped user key envelope" }
@@ -754,13 +756,36 @@ class TeleportAuthClient(
                         }
                         unwrappedVersions = unwrappedAppKeys.keys.toSet()
 
+                        // Optional E2EE BYO Telegram API transfer (strictly decoupled from Leaf 0x01 / never user_psk).
+                        // Must unwrap BEFORE saveApprovedPairingMaterial deletes pendingPairPsk.
+                        val wrappedByoEnvelope = json.optString("wrapped_byo_tg_api_b64u", "").trim()
+                        if (wrappedByoEnvelope.isNotEmpty() && pairPsk != null && pairPsk.size == TeleportCrypto.KEY_BYTES_256) {
+                            try {
+                                val byoPayload = TeleportCryptoV2.unwrapByoTgApiEnvelopeV2(
+                                    envelopeB64u = wrappedByoEnvelope,
+                                    recipientEncPriv32 = identity.x25519PrivateKey,
+                                    pairPsk32 = pairPsk,
+                                    userHash = userHash,
+                                    deviceId = identity.deviceId
+                                )
+                                keystoreVault.setCustomTgApiCredentials(byoPayload.apiId, byoPayload.apiHash)
+                                byoCredentialsImported = true
+                            } catch (_byoErr: Exception) {
+                                // Fail-closed: corrupt/mismatched optional BYO blob is never stored and never breaks main pairing
+                                byoCredentialsImported = false
+                            }
+                        }
+
+                        val finalUserPrivateKey = unwrappedUserPrivateKey
+                            ?: throw SecurityException("USER_PRIVATE_KEY_MISSING_AFTER_UNWRAP")
+
                         // Persist atomically (clears pendingPairPsk & NEVER saves session_token from /poll)
                         keystoreVault.saveApprovedPairingMaterial(
                             userHash = userHash,
                             sessionToken = null,
                             currentKeyVersion = currentKeyVersion,
                             unwrappedAppKeys = unwrappedAppKeys,
-                            unwrappedUserPrivateKey = unwrappedUserPrivateKey!!,
+                            unwrappedUserPrivateKey = finalUserPrivateKey,
                             devicePsk = extractedDevicePsk,
                             userPsk = extractedUserPsk
                         )
@@ -791,7 +816,8 @@ class TeleportAuthClient(
                         deviceId = identity.deviceId,
                         currentKeyVersion = currentKeyVersion,
                         sessionToken = finalSessionToken,
-                        unwrappedAppKeyVersions = unwrappedVersions
+                        unwrappedAppKeyVersions = unwrappedVersions,
+                        byoCredentialsImported = byoCredentialsImported
                     )
                 }
 
@@ -961,14 +987,16 @@ class TeleportAuthClient(
     suspend fun commitPairingSessionFromPhone(
         target: PairingLookupResult,
         pairPsk: TeleportCryptoV2.SecretBytes,
-        serverUrl: String? = null
+        serverUrl: String? = null,
+        includeByoTgApiCredentials: Boolean = false
     ): ApiResponse = withContext(Dispatchers.IO) {
         val copiedPairPsk = pairPsk.copyOut()
         try {
             commitPairingSessionFromPhoneBytes(
                 target = target,
                 decodedPairPsk = copiedPairPsk,
-                serverUrl = serverUrl
+                serverUrl = serverUrl,
+                includeByoTgApiCredentials = includeByoTgApiCredentials
             )
         } finally {
             Arrays.fill(copiedPairPsk, 0.toByte())
@@ -979,20 +1007,23 @@ class TeleportAuthClient(
      * Phone/Primary side V1.4 Step 2 (`POST /api/v1/pairing/commit`):
      * Derives `tv_device_psk = HKDF(user_psk, "tp-v2-device-psk", user_hash || "|" || tv_device_id, 32)`,
      * wraps 65B leaf payload (NO `user_psk`) into `0x02` envelopes (`pairing_wrapped_user_key_b64u` under `pair_psk`,
-     * `wrapped_user_key_b64u` & `wrapped_app_keys_b64u` under `tv_device_psk`), signs `phone_commit_sig_b64u`,
+     * `wrapped_user_key_b64u` & `wrapped_app_keys_b64u` under `tv_device_psk`), optionally wraps custom BYO
+     * Telegram API credentials into a separate 64B `0x02` envelope under `pair_psk`, signs `phone_commit_sig_b64u`,
      * and submits to `/api/v1/pairing/commit`.
      */
     suspend fun commitPairingSessionFromPhone(
         target: PairingLookupResult,
         pairPskB64u: String,
-        serverUrl: String? = null
+        serverUrl: String? = null,
+        includeByoTgApiCredentials: Boolean = false
     ): ApiResponse = withContext(Dispatchers.IO) {
         val decodedPairPsk = TeleportCrypto.decodeBase64Url(pairPskB64u.trim())
         try {
             commitPairingSessionFromPhoneBytes(
                 target = target,
                 decodedPairPsk = decodedPairPsk,
-                serverUrl = serverUrl
+                serverUrl = serverUrl,
+                includeByoTgApiCredentials = includeByoTgApiCredentials
             )
         } finally {
             Arrays.fill(decodedPairPsk, 0.toByte())
@@ -1002,7 +1033,8 @@ class TeleportAuthClient(
     private suspend fun commitPairingSessionFromPhoneBytes(
         target: PairingLookupResult,
         decodedPairPsk: ByteArray,
-        serverUrl: String? = null
+        serverUrl: String? = null,
+        includeByoTgApiCredentials: Boolean = false
     ): ApiResponse {
         var identity: TeleportKeystoreVault.DeviceIdentity? = null
         var userPrivateKey: ByteArray? = null
@@ -1091,6 +1123,21 @@ class TeleportAuthClient(
                 message = commitMsg.toByteArray(Charsets.UTF_8)
             )
 
+            val wrappedByoTgApiB64u: String? = if (includeByoTgApiCredentials) {
+                keystoreVault.getCustomTgApiCredentials()?.let { (customApiId, customApiHash) ->
+                    TeleportCryptoV2.wrapByoTgApiEnvelopeV2(
+                        apiId = customApiId,
+                        apiHash = customApiHash,
+                        recipientEncPubB64u = target.deviceEncPubKeyB64u,
+                        pairPsk32 = decodedPairPsk,
+                        userHash = userHash,
+                        deviceId = target.deviceId
+                    )
+                }
+            } else {
+                null
+            }
+
             val payload = JSONObject().apply {
                 put("pairing_code", target.pairingCode)
                 put("phone_device_id", resolvedIdentity.deviceId)
@@ -1098,6 +1145,9 @@ class TeleportAuthClient(
                 put("pairing_wrapped_user_key_b64u", pairingWrappedUserKeyB64u)
                 put("wrapped_user_key_b64u", wrappedUserKeyB64u)
                 put("wrapped_app_keys_b64u", wrappedAppKeysObj)
+                if (!wrappedByoTgApiB64u.isNullOrBlank()) {
+                    put("wrapped_byo_tg_api_b64u", wrappedByoTgApiB64u)
+                }
             }
             val resp = executeAuthenticatedRequestWithAutoRetry(
                 method = "POST",

@@ -1964,7 +1964,7 @@
               if (el.offsetParent === null) return false;
               const r = getCachedSpatialRect(el);
               if (r.width <= 4 || r.height <= 4) return false;
-              if (isHeroStageContainer) {
+              if (isHeroStageContainer && !(document.body && document.body.getAttribute("data-device") === "tv")) {
                 const cs = window.getComputedStyle(el);
                 if (cs.display === "none" || cs.visibility === "hidden" || (parseFloat(cs.opacity || "1") <= 0.01 && (!cs.animationName || cs.animationName === "none"))) {
                   return false;
@@ -2117,8 +2117,9 @@
               ? document.getElementById("modalHeaderOverviewEl")
               : (currentSpatialEl.closest ? currentSpatialEl.closest("#modalHeaderOverviewEl") : null);
             if (curOverviewBox) {
-              if (typeof syncExpandableDescriptionsOverflowClient === "function") {
+              if (typeof syncExpandableDescriptionsOverflowClient === "function" && !(curOverviewBox.dataset && curOverviewBox.dataset.tpOverflowMeasured === "1")) {
                 syncExpandableDescriptionsOverflowClient(curOverviewBox);
+                if (curOverviewBox.dataset) curOverviewBox.dataset.tpOverflowMeasured = "1";
               }
               const descRowEls = [];
               if ((curOverviewBox.classList.contains("is-long-desc") || curOverviewBox.classList.contains("is-expanded")) && isSpatialElTrulyVisibleClient(curOverviewBox)) {
@@ -2194,16 +2195,22 @@
                 modalRootBackdrop.scrollTop = 0;
               }
               invalidateSpatialTickRectCache();
-              const bodyEls = getVisibleInModalContainer(detailContentBody).filter(el => isSpatialElTrulyVisibleClient(el));
-              if (bodyEls.length > 0) {
-                // Benutzerfreundlicher Direkt-Einstieg: Zuerst aktiver Staffel-Tab oder primärer Stream-Button im sichtbaren oberen Bereich, sonst das erste sichtbare Body-Element (Meta-Box / Cast)
-                const bodySet = new Set(bodyEls);
-                const smartEntry = [
-                  detailContentBody.querySelector("#detailStreamsSection .season-tab-btn.active"),
-                  detailContentBody.querySelector("#detailStreamsSection .season-tab-btn"),
-                  detailContentBody.querySelector("#detailStreamsSection .btn-stream-clean"),
-                  detailContentBody.querySelector("#detailStreamsSection .ep-title")
-                ].find(el => el && bodySet.has(el)) || bodyEls[0];
+              // O(1) Direkt-Einstieg auf den bevorzugten oberen Fokus-Punkt (vermeidet Komplett-Scan aller 80+ Body-Elemente auf TV!)
+              const quickSmartEntry = [
+                detailContentBody.querySelector("#detailStreamsSection .season-tab-btn.active"),
+                detailContentBody.querySelector("#detailStreamsSection .season-tab-btn"),
+                detailContentBody.querySelector("#detailStreamsSection .btn-stream-clean"),
+                detailContentBody.querySelector("#detailStreamsSection .ep-title"),
+                detailContentBody.querySelector("#detailCreditsDrawerEl"),
+                detailContentBody.querySelector(".detail-cast-card"),
+                detailContentBody.querySelector(".detail-sim-card")
+              ].find(el => el && isSpatialElTrulyVisibleClient(el)) || null;
+              let smartEntry = quickSmartEntry;
+              if (!smartEntry) {
+                const bodyEls = getVisibleInModalContainer(detailContentBody).filter(el => isSpatialElTrulyVisibleClient(el));
+                smartEntry = bodyEls[0] || null;
+              }
+              if (smartEntry) {
                 setSpatialFocus(smartEntry, false, "down");
                 requestAnimationFrame(() => {
                   if (modalRootBackdrop && modalRootBackdrop.scrollTop !== 0 && currentSpatialEl === smartEntry) {
@@ -2216,8 +2223,9 @@
             };
 
             const descBoxEl = document.getElementById("modalHeaderOverviewEl");
-            if (descBoxEl && typeof syncExpandableDescriptionsOverflowClient === "function") {
+            if (descBoxEl && typeof syncExpandableDescriptionsOverflowClient === "function" && !(descBoxEl.dataset && descBoxEl.dataset.tpOverflowMeasured === "1")) {
               syncExpandableDescriptionsOverflowClient(descBoxEl);
+              if (descBoxEl.dataset) descBoxEl.dataset.tpOverflowMeasured = "1";
             }
             const descTranslateBtnEl = document.getElementById("modalHeaderTranslateBtn");
             const kickerEls = Array.from(detailHeroStage.querySelectorAll("#detailKickerEl .detail-kicker-link, #detailKickerEl .return-last-detail-chip"))
@@ -2389,8 +2397,8 @@
               if (!matchesDir) return false;
               const candTrack = cand.closest ? cand.closest(".detail-cast-track, .detail-similar-track") : null;
               if (candTrack && candTrack !== curBodyTrack) {
-                const trRect = candTrack.getBoundingClientRect();
-                const cRect = cand.getBoundingClientRect();
+                const trRect = getCachedSpatialRect(candTrack);
+                const cRect = getCachedSpatialRect(cand);
                 const isHorizVisible = (cRect.right > trRect.left + 24) && (cRect.left < trRect.right - 24);
                 if (!isHorizVisible) {
                   const firstCard = candTrack.querySelector(".detail-cast-card, .detail-sim-card");

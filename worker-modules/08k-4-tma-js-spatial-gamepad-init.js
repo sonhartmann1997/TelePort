@@ -1345,7 +1345,7 @@
             return [];
           }
           const now = Date.now();
-          if (!force && now - lastTvListFetchAt < 30000) {
+          if (!force && now - lastTvListFetchAt < 120000) {
             updateDetailCastToTvButtonVisibility();
             return getCachedOnlineTvDevicesClient();
           }

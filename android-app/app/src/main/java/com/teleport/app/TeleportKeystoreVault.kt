@@ -76,6 +76,32 @@ class TeleportKeystoreVault(context: Context) {
             return clean.takeIf { TG_API_HASH_REGEX.matches(it) }
         }
 
+        fun formatShortFingerprint8(rawPubkeyB64u: String?): String {
+            val clean = rawPubkeyB64u?.trim().orEmpty()
+            if (clean.isEmpty()) return "—"
+            val canonical = try {
+                val decoded = TeleportCrypto.decodeBase64Url(clean)
+                if (decoded.size == 32) TeleportCrypto.encodeBase64Url(decoded) else clean
+            } catch (_e: Exception) {
+                clean
+            }
+            return canonical.take(8)
+        }
+
+        /**
+         * Structured TOFU violation thrown when the server's `admin_ed25519_pubkey` differs
+         * from the locally pinned key. Subclasses `SecurityException` for full compatibility
+         * while exposing both 8-character fingerprints for the 2-step reset dialog.
+         */
+        class TofuAdminKeyMismatchException(
+            val pinnedPubkeyB64u: String,
+            val serverPubkeyB64u: String,
+            val pinnedFingerprint8: String = formatShortFingerprint8(pinnedPubkeyB64u),
+            val serverFingerprint8: String = formatShortFingerprint8(serverPubkeyB64u),
+            message: String =
+                "TOFU violation: admin_ed25519_pubkey changed from pinned key ($pinnedPubkeyB64u != $serverPubkeyB64u)"
+        ) : SecurityException(message)
+
         fun maskTgApiHash(raw: String?): String {
             val clean = raw?.trim().orEmpty()
             if (clean.length < 10) return ""
@@ -618,18 +644,20 @@ class TeleportKeystoreVault(context: Context) {
     fun resolveEffectiveTdLibCredentials(): ResolvedTdLibCredentials? {
         return synchronized(lock) {
             val s = getSnapshotLocked()
+            val customId = s.customApiId
             val validCustomHash = normalizeValidTgApiHash(s.customApiHash)
-            if (isValidTgApiId(s.customApiId) && validCustomHash != null) {
+            if (customId != null && isValidTgApiId(customId) && validCustomHash != null) {
                 return ResolvedTdLibCredentials(
-                    apiId = s.customApiId!!,
+                    apiId = customId,
                     apiHash = validCustomHash,
                     source = TdLibCredentialSource.CUSTOM
                 )
             }
+            val serverId = s.serverApiId
             val validServerHash = normalizeValidTgApiHash(s.serverApiHash)
-            if (isValidTgApiId(s.serverApiId) && validServerHash != null) {
+            if (serverId != null && isValidTgApiId(serverId) && validServerHash != null) {
                 return ResolvedTdLibCredentials(
-                    apiId = s.serverApiId!!,
+                    apiId = serverId,
                     apiHash = validServerHash,
                     source = TdLibCredentialSource.SERVER
                 )
@@ -637,6 +665,25 @@ class TeleportKeystoreVault(context: Context) {
             null
         }
     }
+
+    /**
+     * Returns ONLY user-supplied BYO Telegram API credentials (`customApiId`/`customApiHash`),
+     * or `null` if none are stored. Never returns server-provided credentials.
+     */
+    fun getCustomTgApiCredentials(): Pair<Int, String>? {
+        return synchronized(lock) {
+            val s = getSnapshotLocked()
+            val customId = s.customApiId
+            val validCustomHash = normalizeValidTgApiHash(s.customApiHash)
+            if (customId != null && isValidTgApiId(customId) && validCustomHash != null) {
+                Pair(customId, validCustomHash)
+            } else {
+                null
+            }
+        }
+    }
+
+    fun hasCustomTgApiCredentials(): Boolean = getCustomTgApiCredentials() != null
 
     /**
      * Encrypts and stores user-supplied custom Telegram API credentials in AndroidKeyStore,
@@ -914,8 +961,9 @@ class TeleportKeystoreVault(context: Context) {
                 null
             }
             if (!existingAdminPubCanonical.isNullOrBlank() && existingAdminPubCanonical != canonicalAdminPub) {
-                throw SecurityException(
-                    "TOFU violation: admin_ed25519_pubkey changed from pinned key ($existingAdminPubCanonical != $canonicalAdminPub)"
+                throw TofuAdminKeyMismatchException(
+                    pinnedPubkeyB64u = existingAdminPubCanonical,
+                    serverPubkeyB64u = canonicalAdminPub
                 )
             }
             val existingBeacon = current.beaconChatId
@@ -989,13 +1037,19 @@ class TeleportKeystoreVault(context: Context) {
     fun resetTofuPinForServerSwitch() {
         synchronized(lock) {
             val current = getSnapshotLocked()
-            if (current.adminEd25519PubkeyB64u == null && current.beaconChatId == null) {
+            if (current.adminEd25519PubkeyB64u == null &&
+                current.beaconChatId == null &&
+                current.serverApiId == null &&
+                current.serverApiHash == null
+            ) {
                 return
             }
             persistSnapshotLocked(
                 current.copy(
                     adminEd25519PubkeyB64u = null,
-                    beaconChatId = null
+                    beaconChatId = null,
+                    serverApiId = null,
+                    serverApiHash = null
                 )
             )
         }

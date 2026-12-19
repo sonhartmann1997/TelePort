@@ -1525,20 +1525,39 @@ class PlayerActivity : Activity() {
             "Telegram erlaubt dem TelePort-Bot die sichere Stream-Zustellung erst, nachdem du den Bot-Chat einmalig geöffnet und /start gesendet hast."
         }
 
-        val builder = AlertDialog.Builder(this)
-            .setTitle("Bot-Chat muss gestartet werden")
-            .setMessage(messageText)
-            .setNegativeButton("Schließen") { dialog, _ -> dialog.dismiss() }
-            .setNeutralButton("Erneut versuchen") { dialog, _ ->
-                dialog.dismiss()
-                shouldPlayWhenReady = true
-                releaseMediaSessionAndPlayerInOnStop()
-                initializeExoPlayerAndMediaSession()
-            }
+        val isTv = ServerConfigStore.isTvPlatform(ServerConfigStore.detectDevicePlatform(this))
+        val (overscanH, overscanV) = MainActivity.computeTvOverscanPaddingPx(
+            screenWidthPx = resources.displayMetrics.widthPixels,
+            screenHeightPx = resources.displayMetrics.heightPixels,
+            isTv = isTv,
+            fallbackHorizPx = dp(24),
+            fallbackVertPx = dp(20)
+        )
 
+        var dialogRef: AlertDialog? = null
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(Color.parseColor("#0F172A"))
+            setPadding(dp(24), dp(22), dp(24), dp(22))
+        }
+        card.addView(TextView(this).apply {
+            text = "Bot-Chat muss gestartet werden"
+            setTextColor(Color.parseColor("#F8FAFC"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, if (isTv) 20f else 18f)
+            typeface = Typeface.DEFAULT_BOLD
+            setPadding(0, 0, 0, dp(10))
+        })
+        card.addView(TextView(this).apply {
+            text = messageText
+            setTextColor(Color.parseColor("#CBD5E1"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, if (isTv) 15f else 14f)
+            setPadding(0, 0, 0, dp(16))
+        })
+
+        val buttons = mutableListOf<Button>()
         if (safeUrl.isNotEmpty()) {
-            builder.setPositiveButton("Bot öffnen & /start") { dialog, _ ->
-                dialog.dismiss()
+            val openBotBtn = createDpadFocusableButton("Bot öffnen & /start") {
+                dialogRef?.dismiss()
                 try {
                     startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(safeUrl)))
                 } catch (_e: Exception) {
@@ -1548,9 +1567,65 @@ class PlayerActivity : Activity() {
                         Toast.LENGTH_LONG
                     ).show()
                 }
+            }.apply {
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply { bottomMargin = dp(10) }
+            }
+            card.addView(openBotBtn)
+            buttons.add(openBotBtn)
+        }
+
+        val retryBtn = createDpadFocusableButton("Erneut versuchen") {
+            dialogRef?.dismiss()
+            shouldPlayWhenReady = true
+            releaseMediaSessionAndPlayerInOnStop()
+            initializeExoPlayerAndMediaSession()
+        }.apply {
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = dp(10) }
+        }
+        card.addView(retryBtn)
+        buttons.add(retryBtn)
+
+        val closeBtn = createDpadFocusableButton("Schließen") {
+            dialogRef?.dismiss()
+        }.apply {
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+        }
+        card.addView(closeBtn)
+        buttons.add(closeBtn)
+
+        for (i in buttons.indices) {
+            buttons[i].nextFocusUpId = if (i > 0) buttons[i - 1].id else buttons[i].id
+            buttons[i].nextFocusDownId = if (i < buttons.lastIndex) buttons[i + 1].id else buttons[i].id
+        }
+
+        val dlg = AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_NoActionBar)
+            .setView(card)
+            .setCancelable(true)
+            .create()
+        dialogRef = dlg
+        dlg.window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        dlg.setOnDismissListener {
+            if (::playPauseButton.isInitialized && hudContainer.visibility == View.VISIBLE) {
+                playPauseButton.requestFocus()
             }
         }
-        builder.show()
+        dlg.show()
+        dlg.window?.let { win ->
+            val maxW = (resources.displayMetrics.widthPixels - overscanH * 2).coerceAtLeast(dp(300))
+            val targetW = minOf(dp(540), maxW)
+            win.setLayout(targetW, ViewGroup.LayoutParams.WRAP_CONTENT)
+            win.decorView.setPadding(0, overscanV, 0, overscanV)
+        }
+        buttons.firstOrNull()?.requestFocus()
     }
 
     /**
@@ -2122,14 +2197,23 @@ class PlayerActivity : Activity() {
         }
         rootLayout.addView(bufferingSpinner)
 
-        // Bottom D-Pad HUD Overlay
+        val isTv = ServerConfigStore.isTvPlatform(ServerConfigStore.detectDevicePlatform(this))
+        val (overscanH, overscanV) = MainActivity.computeTvOverscanPaddingPx(
+            screenWidthPx = resources.displayMetrics.widthPixels,
+            screenHeightPx = resources.displayMetrics.heightPixels,
+            isTv = isTv,
+            fallbackHorizPx = dp(36),
+            fallbackVertPx = dp(28)
+        )
+
+        // Bottom D-Pad HUD Overlay (5% Fire TV overscan safe zone)
         hudContainer = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             background = GradientDrawable(
                 GradientDrawable.Orientation.BOTTOM_TOP,
                 intArrayOf(Color.argb(235, 6, 10, 20), Color.argb(180, 6, 10, 20), Color.TRANSPARENT)
             )
-            setPadding(dp(36), dp(28), dp(36), dp(28))
+            setPadding(overscanH, dp(28), overscanH, overscanV)
             layoutParams = FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT,
@@ -2202,6 +2286,11 @@ class PlayerActivity : Activity() {
         }
         controlsRow.addView(audioSubTrackButton)
 
+        playPauseButton.nextFocusRightId = audioSubTrackButton.id
+        playPauseButton.nextFocusLeftId = playPauseButton.id
+        audioSubTrackButton.nextFocusLeftId = playPauseButton.id
+        audioSubTrackButton.nextFocusRightId = audioSubTrackButton.id
+
         timeTextView = TextView(this).apply {
             setTextColor(Color.parseColor("#E2E8F0"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
@@ -2215,9 +2304,10 @@ class PlayerActivity : Activity() {
         hudContainer.addView(controlsRow)
         rootLayout.addView(hudContainer)
 
-        // D-Pad Track Selection Overlay (Audio & Subtitles)
+        // D-Pad Track Selection Overlay (Audio & Subtitles, 5% TV overscan safe zone)
         trackOverlayContainer = FrameLayout(this).apply {
             setBackgroundColor(Color.argb(225, 6, 10, 20))
+            setPadding(overscanH, overscanV, overscanH, overscanV)
             layoutParams = FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT
@@ -2225,9 +2315,13 @@ class PlayerActivity : Activity() {
             visibility = View.GONE
         }
 
+        val trackCardWidth = minOf(
+            dp(560),
+            (resources.displayMetrics.widthPixels - overscanH * 2).coerceAtLeast(dp(300))
+        )
         val scrollView = ScrollView(this).apply {
             layoutParams = FrameLayout.LayoutParams(
-                dp(560),
+                trackCardWidth,
                 ViewGroup.LayoutParams.WRAP_CONTENT,
                 Gravity.CENTER
             )
@@ -2265,8 +2359,8 @@ class PlayerActivity : Activity() {
                 ViewGroup.LayoutParams.WRAP_CONTENT,
                 Gravity.BOTTOM or Gravity.END
             ).apply {
-                rightMargin = dp(28)
-                bottomMargin = dp(86)
+                rightMargin = overscanH
+                bottomMargin = (overscanV + dp(58)).coerceAtLeast(dp(86))
             }
         }
         bingeBannerTitle = TextView(this).apply {
@@ -2288,6 +2382,11 @@ class PlayerActivity : Activity() {
                 ViewGroup.LayoutParams.WRAP_CONTENT
             ).apply { leftMargin = dp(8) }
         }
+        bingePlayNowBtn.nextFocusRightId = bingeDismissBtn.id
+        bingePlayNowBtn.nextFocusLeftId = bingePlayNowBtn.id
+        bingeDismissBtn.nextFocusLeftId = bingePlayNowBtn.id
+        bingeDismissBtn.nextFocusRightId = bingeDismissBtn.id
+
         bingeBtnRow.addView(bingePlayNowBtn)
         bingeBtnRow.addView(bingeDismissBtn)
         bingeBannerContainer.addView(bingeBannerTitle)
@@ -2299,10 +2398,13 @@ class PlayerActivity : Activity() {
 
     private fun createDpadFocusableButton(label: String, onClick: () -> Unit): Button {
         return Button(this).apply {
+            id = View.generateViewId()
             text = label
             isAllCaps = false
+            minimumHeight = dp(46)
             setTextColor(Color.WHITE)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+            typeface = Typeface.DEFAULT_BOLD
             isFocusable = true
             isFocusableInTouchMode = true
             setPadding(dp(18), dp(10), dp(18), dp(10))
@@ -2316,11 +2418,11 @@ class PlayerActivity : Activity() {
 
     private fun buildButtonDrawable(focused: Boolean): GradientDrawable {
         return GradientDrawable().apply {
-            setColor(if (focused) Color.parseColor("#2563EB") else Color.parseColor("#1E293B"))
-            cornerRadius = dp(8).toFloat()
+            setColor(if (focused) Color.parseColor("#1D4ED8") else Color.parseColor("#1E293B"))
+            cornerRadius = dp(10).toFloat()
             setStroke(
-                dp(if (focused) 2 else 1),
-                if (focused) Color.parseColor("#93C5FD") else Color.parseColor("#475569")
+                dp(if (focused) 3 else 1),
+                if (focused) Color.parseColor("#FF7A00") else Color.parseColor("#475569")
             )
         }
     }

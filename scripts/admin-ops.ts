@@ -429,6 +429,12 @@ export async function verifyAndBindDirectory(opts: {
         boundPskBytes?.fill(0);
       }
 
+      const THIRTY_DAYS_MS = 30 * 24 * 60 * 60 * 1000;
+      const MAX_REVOCATIONS_30D = 2;
+      const cutoff30d = Date.now() - THIRTY_DAYS_MS;
+      const revocationsLast30d = rawDevs.filter(
+        (d) => d.revoked_at != null && Number(d.revoked_at) > cutoff30d
+      ).length;
       const localLabel = contacts[uh]?.label || boundRec?.label || '';
       enrichedUsers.push({
         user_hash: uh,
@@ -437,6 +443,9 @@ export async function verifyAndBindDirectory(opts: {
         local_label: localLabel,
         has_user_psk: Boolean(boundRec),
         psk_verified: userPskVerifiedAny,
+        revocations_last_30d: revocationsLast30d,
+        max_revocations_30d: MAX_REVOCATIONS_30D,
+        remaining_revocations_30d: Math.max(0, MAX_REVOCATIONS_30D - revocationsLast30d),
         devices: verifiedDevs,
       });
     }
@@ -941,7 +950,10 @@ async function main() {
         const store = loadUserPskStore(vaultDir);
         const kv = Number(dir.data.current_key_version ?? 1);
         const filterUh = userHashArg.trim();
-        const targetDevices = verified.activeVerifiedDevices.filter((d) => !filterUh || d.user_hash === filterUh);
+        const filterDid = deviceIdArg.trim();
+        const targetDevices = verified.activeVerifiedDevices.filter(
+          (d) => (!filterUh || d.user_hash === filterUh) && (!filterDid || d.device_id === filterDid)
+        );
 
         const envelopes: Array<{ user_hash: string; device_id: string; key_version: number; wrapped_app_key_b64u: string }> = [];
         const skippedMissingPsk: string[] = [];

@@ -4266,7 +4266,8 @@
       body[data-device="tv"] .detail-backdrop-layer {
         will-change: auto !important;
       }
-      body[data-device="tv"] .hero-curtain-shell {
+      body[data-device="tv"] .hero-curtain-shell,
+      body[data-device="tv"] .detail-curtain-shell {
         transition: none !important;
       }
       body[data-device="tv"] #heroBannerSlot + .section {
@@ -4326,6 +4327,7 @@
         animation: none !important;
       }
       body[data-device="tv"] .detail-hero-stage,
+      body[data-device="tv"] .detail-hero-stage .hero-inner,
       body[data-device="tv"] .detail-content-body,
       body[data-device="tv"] .detail-sticky-mini-header,
       body[data-device="tv"] .detail-stage-transitioning .detail-hero-stage,
@@ -4339,10 +4341,24 @@
       body[data-device="tv"] .detail-btn-play-white,
       body[data-device="tv"] .detail-btn-glass,
       body[data-device="tv"] .detail-kicker-link,
+      body[data-device="tv"] .detail-meta-link,
+      body[data-device="tv"] .detail-meta-studio,
       body[data-device="tv"] .detail-version-select,
-      body[data-device="tv"] .detail-credit-pill {
+      body[data-device="tv"] .detail-credit-pill,
+      body[data-device="tv"] .detail-info-focus-box,
+      body[data-device="tv"] .expandable-desc-box,
+      body[data-device="tv"] .season-tab-btn,
+      body[data-device="tv"] .season-options-toggle-btn,
+      body[data-device="tv"] .btn-stream-clean,
+      body[data-device="tv"] .stream-more-btn,
+      body[data-device="tv"] .ep-ghost-btn {
         transition: none !important;
         box-shadow: none !important;
+      }
+      /* Sofortiges 0ms-Klick-Feedback bei TV-Fernbedienung OK/Enter ohne Layout-Reflow */
+      body[data-device="tv"] .is-tv-click-flash {
+        opacity: 0.78 !important;
+        outline-color: #ffffff !important;
       }
       body[data-device="tv"] .hero-btn-play:hover,
       body[data-device="tv"] .hero-btn-play.spatial-focus,

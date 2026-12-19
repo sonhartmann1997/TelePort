@@ -331,6 +331,9 @@ function openKeyringIdb(): Promise<IDBDatabase | null> {
         resolve(db);
       };
       req.onerror = () => {
+        if (isQuotaExceededStorageError(req.error)) {
+          emitStorageQuotaExceededEvent('keyring_idb_open', req.error);
+        }
         idbPromise = null;
         resolve(null);
       };
@@ -338,7 +341,10 @@ function openKeyringIdb(): Promise<IDBDatabase | null> {
         idbPromise = null;
         resolve(null);
       };
-    } catch (_err) {
+    } catch (err) {
+      if (isQuotaExceededStorageError(err)) {
+        emitStorageQuotaExceededEvent('keyring_idb_open_catch', err);
+      }
       idbPromise = null;
       resolve(null);
     }
@@ -367,6 +373,41 @@ async function idbGet(key: string): Promise<string | null> {
   });
 }
 
+let _lastStorageQuotaEventAt = 0;
+
+function isQuotaExceededStorageError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const e = err as { name?: unknown; code?: unknown; message?: unknown };
+  const name = String(e.name || '');
+  const code = Number(e.code || 0);
+  const msg = String(e.message || '');
+  return (
+    name === 'QuotaExceededError' ||
+    name === 'NS_ERROR_DOM_QUOTA_REACHED' ||
+    code === 22 ||
+    code === 1014 ||
+    /quota|storage.*full|private.*brows/i.test(msg)
+  );
+}
+
+function emitKeyringWindowEvent(eventName: string, detail: Record<string, unknown>): void {
+  if (typeof window === 'undefined' || typeof window.dispatchEvent !== 'function') return;
+  try {
+    window.dispatchEvent(new CustomEvent(eventName, { detail }));
+  } catch (_e) {}
+}
+
+function emitStorageQuotaExceededEvent(source: string, err?: unknown): void {
+  const now = Date.now();
+  if (now - _lastStorageQuotaEventAt < 5000) return;
+  _lastStorageQuotaEventAt = now;
+  emitKeyringWindowEvent('tp:v1-storage-quota-exceeded', {
+    source,
+    name: err && typeof err === 'object' ? String((err as { name?: unknown }).name || 'QuotaExceededError') : 'QuotaExceededError',
+    timestamp: now,
+  });
+}
+
 async function idbSet(key: string, value: string): Promise<void> {
   const db = await openKeyringIdb();
   if (!db) {
@@ -377,10 +418,29 @@ async function idbSet(key: string, value: string): Promise<void> {
     try {
       const tx = db.transaction(KEYRING_IDB_STORE, 'readwrite');
       const store = tx.objectStore(KEYRING_IDB_STORE);
-      store.put(value, key);
+      const req = store.put(value, key);
+      req.onerror = () => {
+        if (isQuotaExceededStorageError(req.error || tx.error)) {
+          emitStorageQuotaExceededEvent('keyring_idb_put', req.error || tx.error);
+        }
+      };
       tx.oncomplete = () => resolve();
-      tx.onerror = () => resolve();
-    } catch (_err) {
+      tx.onerror = () => {
+        if (isQuotaExceededStorageError(tx.error)) {
+          emitStorageQuotaExceededEvent('keyring_idb', tx.error);
+        }
+        resolve();
+      };
+      tx.onabort = () => {
+        if (isQuotaExceededStorageError(tx.error)) {
+          emitStorageQuotaExceededEvent('keyring_idb_abort', tx.error);
+        }
+        resolve();
+      };
+    } catch (err) {
+      if (isQuotaExceededStorageError(err)) {
+        emitStorageQuotaExceededEvent('keyring_idb_catch', err);
+      }
       resolve();
     }
   });
@@ -889,6 +949,9 @@ export function translateDeviceErrorToGerman(errorCodeOrMessage: string): string
   if (upper.includes('REVOCATION_LIMIT') || upper.includes('CHURN_LIMIT') || upper.includes('MAX_REVOCATIONS')) {
     return 'Gerätewechsel-Limit erreicht (maximal 2 Geräte-Entfernungen innerhalb von 30 Tagen).';
   }
+  if (upper.includes('POW_ALREADY_USED')) {
+    return 'Kopplungs-Anfrage wurde bereits verarbeitet (409). Bitte kurz warten und bei Bedarf einmalig neu starten.';
+  }
   if (upper.includes('KEY_VERSION_STALE')) {
     return 'Schlüsselversion veraltet (409). Neuer Sicherheitsschlüssel wird automatisch geladen…';
   }
@@ -1101,6 +1164,13 @@ export class TelePortClientKeyring {
   private initInFlight: Promise<void> | null = null;
   private reauthInFlight: Promise<boolean> | null = null;
   private refreshEnvelopesInFlight: Promise<boolean> | null = null;
+  private pairingStartInFlight: Promise<PairingStartState> | null = null;
+  private pairingLookupInFlight: Promise<PairingLookupResult> | null = null;
+  private pairingLookupInFlightKey = '';
+  private pairingCommitInFlight: Promise<{ ok: boolean; device_id: string; user_hash: string }> | null = null;
+  private pairingCommitInFlightKey = '';
+  private tag0BootstrapInFlight: Promise<Tag0BootstrapResult> | null = null;
+  private lastSessionExpiredEmitAt = 0;
   private lastEnvelopesEtag = '';
   private lastEnvelopesDeviceId = '';
   private lastSelfEnvelopesResult: SelfEnvelopesCheckResult | null = null;
@@ -1590,7 +1660,15 @@ export class TelePortClientKeyring {
       } else {
         localStorage.removeItem(KEYRING_SESSION_KEY);
       }
-    } catch (_e) {}
+    } catch (err) {
+      if (isQuotaExceededStorageError(err)) {
+        emitStorageQuotaExceededEvent('keyring_session_token', err);
+      }
+    }
+    if (this.sessionToken) {
+      this.lastSessionExpiredEmitAt = 0;
+      emitKeyringWindowEvent('tp:v1-session-restored', { timestamp: Date.now() });
+    }
   }
 
   private zeroizeUserAndAppKeys(): void {
@@ -2574,11 +2652,72 @@ export class TelePortClientKeyring {
       }
     }
 
+    if (res.status === 429 || res.status === 503) {
+      let errCode = res.status === 429 ? 'RATE_LIMITED' : 'SERVICE_UNAVAILABLE';
+      let bodyRetryMs = 0;
+      let errMsg = '';
+      try {
+        const clonedLimit = res.clone();
+        const limitBody = (await clonedLimit.json().catch(() => null)) as {
+          error?: string;
+          message?: string;
+          retry_after_ms?: number;
+        } | null;
+        if (limitBody?.error) errCode = String(limitBody.error).trim();
+        if (limitBody?.message) errMsg = String(limitBody.message).trim();
+        if (typeof limitBody?.retry_after_ms === 'number' && limitBody.retry_after_ms > 0) {
+          bodyRetryMs = Math.round(limitBody.retry_after_ms);
+        }
+      } catch (_e) {}
+      const headerRetryMs = this.parseRetryAfterHeaderMs(res.headers.get('Retry-After'));
+      const isD1WriteLimit = errCode.toUpperCase().includes('D1_DAILY_WRITE_LIMIT_EXCEEDED');
+      if (res.status === 429 || isD1WriteLimit || headerRetryMs > 0 || bodyRetryMs > 0) {
+        const retryAfterMs = Math.max(
+          headerRetryMs,
+          bodyRetryMs,
+          isD1WriteLimit ? 60_000 : 10_000
+        );
+        emitKeyringWindowEvent('tp:v1-rate-limit', {
+          status: res.status,
+          code: isD1WriteLimit ? 'D1_DAILY_WRITE_LIMIT_EXCEEDED' : errCode,
+          retryAfterMs,
+          untilMs: Date.now() + retryAfterMs,
+          message: errMsg || translateDeviceErrorToGerman(isD1WriteLimit ? 'D1_DAILY_WRITE_LIMIT_EXCEEDED' : errCode),
+          source: String(url || 'fetchWithKeyringAuth'),
+        });
+      }
+    }
+
     if (res.status === 401 && _retryCount < 1) {
       await this.syncClockOffsetOnce(true);
       const reauthed = await this.reauthenticateAutomatically();
       if (reauthed) {
+        this.lastSessionExpiredEmitAt = 0;
+        emitKeyringWindowEvent('tp:v1-session-restored', { source: 'reauth', timestamp: Date.now() });
         return this.fetchWithKeyringAuth(url, init, _retryCount + 1);
+      }
+      const now = Date.now();
+      if (now - this.lastSessionExpiredEmitAt > 2500) {
+        this.lastSessionExpiredEmitAt = now;
+        emitKeyringWindowEvent('tp:v1-session-expired', {
+          status: 401,
+          hadInitData: Boolean(getTelegramWebApp()?.initData),
+          alreadyRetriedSilentReauth: true,
+          url: String(url || ''),
+          timestamp: now,
+        });
+      }
+    } else if (res.status === 401) {
+      const now = Date.now();
+      if (now - this.lastSessionExpiredEmitAt > 2500) {
+        this.lastSessionExpiredEmitAt = now;
+        emitKeyringWindowEvent('tp:v1-session-expired', {
+          status: 401,
+          hadInitData: Boolean(getTelegramWebApp()?.initData),
+          alreadyRetriedSilentReauth: true,
+          url: String(url || ''),
+          timestamp: now,
+        });
       }
     }
 
@@ -3126,6 +3265,25 @@ export class TelePortClientKeyring {
     role: UserRole;
     hasExistingKeyVersion1?: boolean;
   }): Promise<Tag0BootstrapResult> {
+    if (this.tag0BootstrapInFlight) {
+      return this.tag0BootstrapInFlight;
+    }
+    const task = this._runTag0DeviceBootstrapInternal(params);
+    this.tag0BootstrapInFlight = task;
+    try {
+      return await task;
+    } finally {
+      if (this.tag0BootstrapInFlight === task) {
+        this.tag0BootstrapInFlight = null;
+      }
+    }
+  }
+
+  private async _runTag0DeviceBootstrapInternal(params: {
+    userHash: string;
+    role: UserRole;
+    hasExistingKeyVersion1?: boolean;
+  }): Promise<Tag0BootstrapResult> {
     const dev = await this.ensureDeviceKeypair();
     const userHash = params.userHash || this.meta.user_hash;
     if (!userHash) {
@@ -3666,6 +3824,30 @@ export class TelePortClientKeyring {
           res.status === 429 || res.status === 503
             ? this.parseRetryAfterHeaderMs(res.headers.get('Retry-After'))
             : 0;
+        const errCode = String((data as { error?: string } | null)?.error || '').trim();
+        const isD1WriteLimit = errCode.toUpperCase().includes('D1_DAILY_WRITE_LIMIT_EXCEEDED');
+        if (res.status === 429 || isD1WriteLimit || (res.status === 503 && retryAfterMs > 0)) {
+          const effMs = Math.max(retryAfterMs, isD1WriteLimit ? 60_000 : 10_000);
+          emitKeyringWindowEvent('tp:v1-rate-limit', {
+            status: res.status,
+            code: isD1WriteLimit ? 'D1_DAILY_WRITE_LIMIT_EXCEEDED' : (errCode || 'RATE_LIMITED'),
+            retryAfterMs: effMs,
+            untilMs: Date.now() + effMs,
+            message: translateDeviceErrorToGerman(isD1WriteLimit ? 'D1_DAILY_WRITE_LIMIT_EXCEEDED' : (errCode || 'RATE_LIMITED')),
+            source: '/api/v1/envelopes/self',
+          });
+        } else if (res.status === 401) {
+          const now = Date.now();
+          if (now - this.lastSessionExpiredEmitAt > 2500) {
+            this.lastSessionExpiredEmitAt = now;
+            emitKeyringWindowEvent('tp:v1-session-expired', {
+              status: 401,
+              hadInitData: Boolean(getTelegramWebApp()?.initData),
+              url: '/api/v1/envelopes/self',
+              timestamp: now,
+            });
+          }
+        }
         this.lastSelfEnvelopesResult = {
           ok: false,
           notModified: false,
@@ -3882,6 +4064,23 @@ export class TelePortClientKeyring {
   public async startNewDevicePairing(
     onStatusChange?: (state: PairingStartState) => void
   ): Promise<PairingStartState> {
+    if (this.pairingStartInFlight) {
+      return this.pairingStartInFlight;
+    }
+    const task = this._startNewDevicePairingInternal(onStatusChange);
+    this.pairingStartInFlight = task;
+    try {
+      return await task;
+    } finally {
+      if (this.pairingStartInFlight === task) {
+        this.pairingStartInFlight = null;
+      }
+    }
+  }
+
+  private async _startNewDevicePairingInternal(
+    onStatusChange?: (state: PairingStartState) => void
+  ): Promise<PairingStartState> {
     this.stopNewDevicePairingPoll();
     await this.syncClockOffsetOnce();
     const dev = await this.ensureDeviceKeypair();
@@ -3893,8 +4092,26 @@ export class TelePortClientKeyring {
       pow_challenge?: string;
       difficulty?: number;
       error?: string;
+      retry_after_ms?: number;
     } | null;
     if (!powRes.ok || !powData?.ok || !powData.pow_challenge) {
+      if (powRes.status === 429 || powRes.status === 503) {
+        const errCode = String(powData?.error || (powRes.status === 429 ? 'RATE_LIMITED' : 'SERVICE_UNAVAILABLE'));
+        const isD1 = errCode.toUpperCase().includes('D1_DAILY_WRITE_LIMIT_EXCEEDED');
+        const retryMs = Math.max(
+          this.parseRetryAfterHeaderMs(powRes.headers.get('Retry-After')),
+          Number(powData?.retry_after_ms || 0),
+          isD1 ? 60_000 : 10_000
+        );
+        emitKeyringWindowEvent('tp:v1-rate-limit', {
+          status: powRes.status,
+          code: isD1 ? 'D1_DAILY_WRITE_LIMIT_EXCEEDED' : errCode,
+          retryAfterMs: retryMs,
+          untilMs: Date.now() + retryMs,
+          message: translateDeviceErrorToGerman(isD1 ? 'D1_DAILY_WRITE_LIMIT_EXCEEDED' : errCode),
+          source: '/api/v1/pairing/pow',
+        });
+      }
       throw new Error(translateDeviceErrorToGerman(powData?.error || 'Pairing-PoW konnte nicht geladen werden.'));
     }
     const powNonce = await this.solvePairingPow(
@@ -3933,9 +4150,27 @@ export class TelePortClientKeyring {
         expires_at?: number;
         ttl_seconds?: number;
         error?: string;
+        retry_after_ms?: number;
       } | null;
 
       if (!res.ok || !data || !data.ok || !data.pairing_code) {
+        if (res.status === 429 || res.status === 503) {
+          const errCode = String(data?.error || (res.status === 429 ? 'RATE_LIMITED' : 'SERVICE_UNAVAILABLE'));
+          const isD1 = errCode.toUpperCase().includes('D1_DAILY_WRITE_LIMIT_EXCEEDED');
+          const retryMs = Math.max(
+            this.parseRetryAfterHeaderMs(res.headers.get('Retry-After')),
+            Number(data?.retry_after_ms || 0),
+            isD1 ? 60_000 : 10_000
+          );
+          emitKeyringWindowEvent('tp:v1-rate-limit', {
+            status: res.status,
+            code: isD1 ? 'D1_DAILY_WRITE_LIMIT_EXCEEDED' : errCode,
+            retryAfterMs: retryMs,
+            untilMs: Date.now() + retryMs,
+            message: translateDeviceErrorToGerman(isD1 ? 'D1_DAILY_WRITE_LIMIT_EXCEEDED' : errCode),
+            source: '/api/v1/pairing/start',
+          });
+        }
         throw new Error(translateDeviceErrorToGerman(data?.error || 'Kopplung konnte nicht gestartet werden.'));
       }
 
@@ -4153,17 +4388,28 @@ export class TelePortClientKeyring {
     };
 
     if (!res.ok || !data || !data.ok) {
-      if (res.status === 429) {
-        const retryHdr = Number(res.headers.get('Retry-After') || 0);
-        const bodyRetryMs = Number((data as { retry_after_ms?: number } | null)?.retry_after_ms || 0);
-        this.lastPairingPollRetryAfterMs =
-          Number.isFinite(retryHdr) && retryHdr > 0
-            ? Math.round(retryHdr * 1000)
-            : Number.isFinite(bodyRetryMs) && bodyRetryMs > 0
-              ? Math.round(bodyRetryMs)
-              : 10_000;
-      }
       const errCode = String(data?.error || '').trim().toUpperCase();
+      const isD1WriteLimit = errCode.includes('D1_DAILY_WRITE_LIMIT_EXCEEDED');
+      if (res.status === 429 || res.status === 503) {
+        const headerRetryMs = this.parseRetryAfterHeaderMs(res.headers.get('Retry-After'));
+        const bodyRetryMs = Number((data as { retry_after_ms?: number } | null)?.retry_after_ms || 0);
+        const retryMs = Math.max(
+          headerRetryMs,
+          Number.isFinite(bodyRetryMs) && bodyRetryMs > 0 ? Math.round(bodyRetryMs) : 0,
+          isD1WriteLimit ? 60_000 : 10_000
+        );
+        this.lastPairingPollRetryAfterMs = retryMs;
+        if (res.status === 429 || isD1WriteLimit) {
+          emitKeyringWindowEvent('tp:v1-rate-limit', {
+            status: res.status,
+            code: isD1WriteLimit ? 'D1_DAILY_WRITE_LIMIT_EXCEEDED' : (errCode || 'RATE_LIMITED'),
+            retryAfterMs: retryMs,
+            untilMs: Date.now() + retryMs,
+            message: translateDeviceErrorToGerman(isD1WriteLimit ? 'D1_DAILY_WRITE_LIMIT_EXCEEDED' : (errCode || 'RATE_LIMITED')),
+            source: '/api/v1/pairing/poll',
+          });
+        }
+      }
       const isPermanentlyExpired =
         res.status === 404 ||
         res.status === 410 ||
@@ -4308,6 +4554,27 @@ export class TelePortClientKeyring {
    * and derives the V2 5-char SAS code bound to pair_psk.
    */
   public async lookupPairingSessionFromPhone(rawCodeOrUrl: string): Promise<PairingLookupResult> {
+    const normalizedKey = String(rawCodeOrUrl || '').trim();
+    if (this.pairingLookupInFlight) {
+      if (this.pairingLookupInFlightKey === normalizedKey) {
+        return this.pairingLookupInFlight;
+      }
+      throw new Error('Eine Kopplungsprüfung läuft bereits — bitte kurz warten.');
+    }
+    const task = this._lookupPairingSessionFromPhoneInternal(rawCodeOrUrl);
+    this.pairingLookupInFlight = task;
+    this.pairingLookupInFlightKey = normalizedKey;
+    try {
+      return await task;
+    } finally {
+      if (this.pairingLookupInFlight === task) {
+        this.pairingLookupInFlight = null;
+        this.pairingLookupInFlightKey = '';
+      }
+    }
+  }
+
+  private async _lookupPairingSessionFromPhoneInternal(rawCodeOrUrl: string): Promise<PairingLookupResult> {
     await this.init();
     const parsed = this.extractPairingPayloadFromInput(rawCodeOrUrl);
     const cleanCode = parsed.pairing_code;
@@ -4476,6 +4743,30 @@ export class TelePortClientKeyring {
    * wrapped_app_keys_b64u under tv_device_psk), signs phone_commit_sig_b64u, and commits.
    */
   public async commitPairingSessionFromPhone(
+    lookup?: PairingLookupResult
+  ): Promise<{ ok: boolean; device_id: string; user_hash: string }> {
+    const commitTarget = lookup || this.activePairingLookup;
+    const commitKey = commitTarget ? `${commitTarget.pairing_code || ''}:${commitTarget.device_id || ''}` : '';
+    if (this.pairingCommitInFlight) {
+      if (!commitKey || this.pairingCommitInFlightKey === commitKey) {
+        return this.pairingCommitInFlight;
+      }
+      throw new Error('Eine Geräte-Freigabe läuft bereits — bitte kurz warten.');
+    }
+    const task = this._commitPairingSessionFromPhoneInternal(lookup);
+    this.pairingCommitInFlight = task;
+    this.pairingCommitInFlightKey = commitKey;
+    try {
+      return await task;
+    } finally {
+      if (this.pairingCommitInFlight === task) {
+        this.pairingCommitInFlight = null;
+        this.pairingCommitInFlightKey = '';
+      }
+    }
+  }
+
+  private async _commitPairingSessionFromPhoneInternal(
     lookup?: PairingLookupResult
   ): Promise<{ ok: boolean; device_id: string; user_hash: string }> {
     let tvDevicePsk: Uint8Array | null = null;

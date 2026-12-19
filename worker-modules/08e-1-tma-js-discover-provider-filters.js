@@ -672,8 +672,8 @@
 
       const BROWSER_PERSISTENT_CACHE_PREFIX = "tma_api_p_v1_";
       const BROWSER_PERSISTENT_CACHE_INDEX_KEY = "tma_api_p_v1_idx";
-      const BROWSER_PERSISTENT_CACHE_MAX_ENTRIES = 120;
-      const BROWSER_PERSISTENT_CACHE_MAX_BYTES = 65000;
+      const BROWSER_PERSISTENT_CACHE_MAX_ENTRIES = 180;
+      const BROWSER_PERSISTENT_CACHE_MAX_BYTES = 220000;
 
       function extractBrowserApiPathClient(urlStr) {
         const raw = String(urlStr || "");
@@ -876,19 +876,19 @@
           return 24 * 60 * 60 * 1000; // 24 Stunden persistent im Browser (statische Logos & Übersetzungen)
         }
         if (p.endsWith("/details") || p.endsWith("/season") || p.endsWith("/episode-story") || p.endsWith("/person") || isPersonSearchApiUrlClient(u, p)) {
-          return 30 * 60 * 1000; // 30 Minuten persistent im Browser (0 Worker-Calls beim erneuten Öffnen!)
+          return 4 * 60 * 60 * 1000; // 4 Stunden persistent im Browser (0 Worker-Calls beim erneuten Öffnen, Admin-Mutationen invalidieren gezielt!)
         }
         if (p.endsWith("/collections") || p.endsWith("/universes") || p.endsWith("/similar")) {
-          return 20 * 60 * 1000; // 20 Minuten persistent im Browser
+          return 3 * 60 * 60 * 1000; // 3 Stunden persistent im Browser
         }
         if (p.endsWith("/discover") || p.endsWith("/search")) {
-          return 5 * 60 * 1000; // 5 Minuten im Session-/RAM-Cache (Worker-schonend)
+          return 15 * 60 * 1000; // 15 Minuten im Session-/RAM-Cache (Cloudflare Free Worker schonen)
         }
         if (p.endsWith("/wishlist") || p.endsWith("/reports") || p.endsWith("/admin/overview") || p.endsWith("/admin/import-logs")) {
-          return 22 * 1000; // 22 Sekunden Kurzzeit-Puffer gegen Doppel-Klicks
+          return 25 * 1000; // 25 Sekunden Kurzzeit-Puffer gegen Doppel-Klicks
         }
         if (p.endsWith("/admin/catalog-preseed") || p.endsWith("/admin/tmdb-candidates")) {
-          return 2 * 60 * 1000;
+          return 3 * 60 * 1000;
         }
         return 0;
       }
@@ -970,7 +970,7 @@
         } catch (e) {}
       }
 
-      const DISCOVER_SWR_GRACE_MS = 25 * 60 * 1000; // Bis zu 30 Min nach Laden (5 Min frisch + 25 Min Instant-SWR beim App-Neustart)
+      const DISCOVER_SWR_GRACE_MS = 90 * 60 * 1000; // Bis zu 105 Min nach Laden (15 Min frisch + 90 Min Instant-SWR beim App-Neustart)
 
       function readBrowserApiCacheEntryClient(cacheKey, urlStr, allowSwrGrace = false) {
         const memMap = window._clientApiGetCache;

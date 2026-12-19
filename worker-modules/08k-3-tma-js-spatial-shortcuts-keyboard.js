@@ -584,6 +584,23 @@
           ".ep-row, .detail-action-primary-group, #modalMoreActionsBox, .detail-kicker-row, #detailMetaCleanEl, .detail-credits-strip, .season-toolbar-row, .season-options-row, .stream-drawer-actions-row, .season-version-filter-bar, .delivery-inline-pills"
         );
         if (rowContainer) {
+          // O(1) Direkt-Sibling-Check ohne getBoundingClientRect / querySelectorAll für flache Button-Reihen auf der Detailseite
+          if (currentSpatialEl.parentElement === rowContainer) {
+            let sib = dir === "right" ? currentSpatialEl.nextElementSibling : currentSpatialEl.previousElementSibling;
+            while (sib) {
+              if (
+                !sib.disabled &&
+                !sib.hidden &&
+                sib.style.display !== "none" &&
+                sib.matches &&
+                sib.matches(FOCUSABLE_SELECTOR)
+              ) {
+                return false;
+              }
+              sib = dir === "right" ? sib.nextElementSibling : sib.previousElementSibling;
+            }
+            return true;
+          }
           const rowEls = Array.from(rowContainer.querySelectorAll(FOCUSABLE_SELECTOR)).filter(isVis);
           const idx = rowEls.indexOf(currentSpatialEl);
           if (idx !== -1) {
@@ -1926,14 +1943,20 @@
           cancelModalArrowHold();
           window._tpSearchHoldUpWaitKeyUp = false;
           const nowDownTs = Date.now();
-          const isEffectiveDownRepeat = Boolean(
-            ev.repeat ||
-            (verticalPhysicalKeyDownDir === "down" && (nowDownTs - verticalPhysicalLastKeyDownAt) < 320) ||
-            (verticalTurboDir === "down" && (verticalHoldTimer || verticalTurboExpressDone))
-          );
+          const modalOpenDown = Boolean(document.getElementById("modalRoot")?.firstElementChild);
+          if (modalOpenDown && !ev.repeat) {
+            resetVerticalTurboStreakClient();
+          }
+          const isEffectiveDownRepeat = modalOpenDown
+            ? Boolean(ev.repeat)
+            : Boolean(
+                ev.repeat ||
+                (verticalPhysicalKeyDownDir === "down" && (nowDownTs - verticalPhysicalLastKeyDownAt) < 320) ||
+                (verticalTurboDir === "down" && (verticalHoldTimer || verticalTurboExpressDone))
+              );
           verticalPhysicalKeyDownDir = "down";
           verticalPhysicalLastKeyDownAt = nowDownTs;
-          if (isEffectiveDownRepeat && verticalTurboDir === "down" && (verticalHoldTimer || verticalTurboExpressDone)) {
+          if (!modalOpenDown && isEffectiveDownRepeat && verticalTurboDir === "down" && (verticalHoldTimer || verticalTurboExpressDone)) {
             ev.preventDefault();
             return;
           }
@@ -1969,17 +1992,25 @@
           ) {
             resetVerticalTurboStreakClient();
           }
-          const isEffectiveUpRepeat = Boolean(
-            ev.repeat ||
-            window._tpSearchHoldUpWaitKeyUp ||
-            (verticalPhysicalKeyDownDir === "up" && (nowUpTs - verticalPhysicalLastKeyDownAt) < 320) ||
-            (verticalTurboDir === "up" && (verticalHoldTimer || verticalTurboExpressDone))
-          );
+          const modalOpenUp = Boolean(document.getElementById("modalRoot")?.firstElementChild);
+          if (modalOpenUp && !ev.repeat) {
+            resetVerticalTurboStreakClient();
+          }
+          const isEffectiveUpRepeat = modalOpenUp
+            ? Boolean(ev.repeat)
+            : Boolean(
+                ev.repeat ||
+                window._tpSearchHoldUpWaitKeyUp ||
+                (verticalPhysicalKeyDownDir === "up" && (nowUpTs - verticalPhysicalLastKeyDownAt) < 320) ||
+                (verticalTurboDir === "up" && (verticalHoldTimer || verticalTurboExpressDone))
+              );
           verticalPhysicalKeyDownDir = "up";
           verticalPhysicalLastKeyDownAt = nowUpTs;
           if (
-            window._tpSearchHoldUpWaitKeyUp ||
-            (isEffectiveUpRepeat && verticalTurboDir === "up" && (verticalHoldTimer || verticalTurboExpressDone))
+            !modalOpenUp && (
+              window._tpSearchHoldUpWaitKeyUp ||
+              (isEffectiveUpRepeat && verticalTurboDir === "up" && (verticalHoldTimer || verticalTurboExpressDone))
+            )
           ) {
             ev.preventDefault();
             return;

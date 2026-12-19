@@ -437,6 +437,11 @@ async function tpV14EnsureAdditiveSchema(rawDb) {
         "ALTER TABLE pairing_sessions ADD COLUMN reg_mac_b64u TEXT NOT NULL DEFAULT ''",
       ],
       [
+        "pairing_sessions",
+        "wrapped_byo_tg_api_b64u",
+        "ALTER TABLE pairing_sessions ADD COLUMN wrapped_byo_tg_api_b64u TEXT NOT NULL DEFAULT ''",
+      ],
+      [
         "system_meta",
         "min_web_version",
         "ALTER TABLE system_meta ADD COLUMN min_web_version TEXT NOT NULL DEFAULT '1.0.0'",
@@ -625,7 +630,7 @@ async function tpV14AfterApkVerifySuccess(rawDb, userHash, deviceId) {
     await tpV1RunD1BatchWithRetry(rawDb, [
       rawDb
         .prepare(
-          "UPDATE pairing_sessions SET wrapped_app_keys_b64u = '', wrapped_user_key_b64u = '', status = 'expired' WHERE user_hash = ?1 AND device_id = ?2 AND status = 'approved'"
+          "UPDATE pairing_sessions SET wrapped_app_keys_b64u = '', wrapped_user_key_b64u = '', wrapped_byo_tg_api_b64u = '', status = 'expired' WHERE user_hash = ?1 AND device_id = ?2 AND status = 'approved'"
         )
         .bind(String(userHash), String(deviceId)),
     ]);
@@ -3216,6 +3221,7 @@ async function tpV14HandlePairingCommit(request, url, env) {
   const phoneCommitSig = String(body?.phone_commit_sig_b64u || "").trim();
   const pairingWrappedUserKey = String(body?.pairing_wrapped_user_key_b64u || "").trim();
   const permanentWrappedUserKey = String(body?.wrapped_user_key_b64u || "").trim();
+  const wrappedByoTgApi = String(body?.wrapped_byo_tg_api_b64u || "").trim();
   const wrappedAppKeysObj =
     body?.wrapped_app_keys_b64u && typeof body.wrapped_app_keys_b64u === "object"
       ? body.wrapped_app_keys_b64u
@@ -3266,6 +3272,15 @@ async function tpV14HandlePairingCommit(request, url, env) {
       url,
       env,
       { ok: false, error: "INVALID_WRAPPED_USER_KEY_ENVELOPE" },
+      400
+    );
+  }
+  if (wrappedByoTgApi && !tpV14IsValidWrapEnvelope02B64u(wrappedByoTgApi, [64])) {
+    return tpV1JsonResponse(
+      request,
+      url,
+      env,
+      { ok: false, error: "INVALID_WRAPPED_BYO_TG_API_ENVELOPE" },
       400
     );
   }
@@ -3408,7 +3423,7 @@ async function tpV14HandlePairingCommit(request, url, env) {
 
   const approveSessionStmt = rawDb
     .prepare(
-      "UPDATE pairing_sessions SET status = 'approved', phone_commit_sig_b64u = ?1, wrapped_app_keys_b64u = ?2, wrapped_user_key_b64u = ?3 WHERE pairing_code = ?4 AND user_hash = ?5 AND phone_device_id = ?6 AND status = 'sas_ready' AND expires_at >= ?7 AND EXISTS (SELECT 1 FROM user_devices WHERE user_hash = ?5 AND device_id = ?8 AND revoked_at IS NULL)"
+      "UPDATE pairing_sessions SET status = 'approved', phone_commit_sig_b64u = ?1, wrapped_app_keys_b64u = ?2, wrapped_user_key_b64u = ?3, wrapped_byo_tg_api_b64u = ?9 WHERE pairing_code = ?4 AND user_hash = ?5 AND phone_device_id = ?6 AND status = 'sas_ready' AND expires_at >= ?7 AND EXISTS (SELECT 1 FROM user_devices WHERE user_hash = ?5 AND device_id = ?8 AND revoked_at IS NULL)"
     )
     .bind(
       phoneCommitSig,
@@ -3418,7 +3433,8 @@ async function tpV14HandlePairingCommit(request, url, env) {
       caller.user_hash,
       phoneDeviceId,
       now,
-      session.device_id
+      session.device_id,
+      wrappedByoTgApi
     );
 
   const envelopeStmts = Object.entries(sanitizedAppKeys).map(([kvStr, wrappedB64u]) =>
@@ -3643,7 +3659,7 @@ async function tpV14HandlePairingPoll(request, url, env) {
     if (typeof countD1Subrequest === "function") countD1Subrequest();
     await rawDb
       .prepare(
-        "UPDATE pairing_sessions SET wrapped_app_keys_b64u = '', wrapped_user_key_b64u = '', status = 'expired' WHERE pairing_code = ?1"
+        "UPDATE pairing_sessions SET wrapped_app_keys_b64u = '', wrapped_user_key_b64u = '', wrapped_byo_tg_api_b64u = '', status = 'expired' WHERE pairing_code = ?1"
       )
       .bind(pairingCode)
       .run();
@@ -3676,6 +3692,7 @@ async function tpV14HandlePairingPoll(request, url, env) {
   // CONTRACT.md §5.3 #4 & #5:
   // - NO session_token returned here (TV authenticates via /api/v1/auth/apk/verify)
   // - Idempotent during 120s TTL; blobs cleared on first successful /api/v1/auth/apk/verify!
+  const wrappedByoForPoll = String(session.wrapped_byo_tg_api_b64u || "").trim();
   return tpV1JsonResponse(request, url, env, {
     ok: true,
     status: "approved",
@@ -3684,6 +3701,7 @@ async function tpV14HandlePairingPoll(request, url, env) {
     current_key_version: Number(session.current_key_version || 1),
     pairing_wrapped_user_key_b64u: String(session.wrapped_user_key_b64u || ""),
     wrapped_app_keys_b64u: wrappedAppKeys,
+    ...(wrappedByoForPoll ? { wrapped_byo_tg_api_b64u: wrappedByoForPoll } : {}),
     expires_at: Number(session.expires_at),
   });
 }

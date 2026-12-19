@@ -941,6 +941,72 @@ class TeleportCryptoV2Test {
         }
     }
 
+    @Test
+    fun testByoTgApiTransferPayloadAndEnvelopeV2() {
+        val sampleApiId = 24681357
+        val sampleApiHash = "0123456789abcdef0123456789abcdef"
+
+        val payload = TeleportCryptoV2.ByoTgApiTransferPayload(sampleApiId, sampleApiHash)
+        assertEquals("ByoTgApiTransferPayload[REDACTED]", payload.toString())
+
+        val encoded = TeleportCryptoV2.encodeByoTgApiTransferPayload(sampleApiId, sampleApiHash)
+        assertEquals(TeleportCryptoV2.BYO_PAIRING_PAYLOAD_BYTES, encoded.size)
+        assertEquals(TeleportCryptoV2.BYO_PAIRING_PAYLOAD_VERSION, encoded[0])
+
+        val decoded = TeleportCryptoV2.decodeByoTgApiTransferPayload(encoded)
+        assertEquals(sampleApiId, decoded.apiId)
+        assertEquals(sampleApiHash, decoded.apiHash)
+
+        // Non-zero padding byte must be rejected fail-closed
+        val tamperedPad = encoded.copyOf().apply { this[63] = 0x01 }
+        try {
+            TeleportCryptoV2.decodeByoTgApiTransferPayload(tamperedPad)
+            fail("Expected BYO_PAIRING_PAYLOAD_NON_ZERO_PADDING")
+        } catch (expected: SecurityException) {
+            assertEquals("BYO_PAIRING_PAYLOAD_NON_ZERO_PADDING", expected.message)
+        }
+
+        // Round-trip via 0x02 X25519 + pair_psk envelope (strictly separate from Leaf 0x01 user_key)
+        val ve = section("vector_e_pq_psk_x25519")
+        val tvEncPriv = TeleportCryptoV2.hexToBytes(ve.str("dev_priv_hex"))
+        val tvEncPubB64u = ve.str("expected_dev_pub_b64u")
+        val pairPsk = ByteArray(32) { idx -> (0xA0 + idx).toByte() }
+        val userHash = ve.str("user_hash")
+        val tvDeviceId = "dev_firetv_leaf_01"
+
+        val wrappedB64u = TeleportCryptoV2.wrapByoTgApiEnvelopeV2(
+            apiId = sampleApiId,
+            apiHash = sampleApiHash,
+            recipientEncPubB64u = tvEncPubB64u,
+            pairPsk32 = pairPsk,
+            userHash = userHash,
+            deviceId = tvDeviceId
+        )
+        val unwrapped = TeleportCryptoV2.unwrapByoTgApiEnvelopeV2(
+            envelopeB64u = wrappedB64u,
+            recipientEncPriv32 = tvEncPriv,
+            pairPsk32 = pairPsk,
+            userHash = userHash,
+            deviceId = tvDeviceId
+        )
+        assertEquals(sampleApiId, unwrapped.apiId)
+        assertEquals(sampleApiHash, unwrapped.apiHash)
+
+        val wrongPairPsk = pairPsk.copyOf().apply { this[0] = (this[0].toInt() xor 0xFF).toByte() }
+        try {
+            TeleportCryptoV2.unwrapByoTgApiEnvelopeV2(
+                envelopeB64u = wrappedB64u,
+                recipientEncPriv32 = tvEncPriv,
+                pairPsk32 = wrongPairPsk,
+                userHash = userHash,
+                deviceId = tvDeviceId
+            )
+            fail("Expected WRAP_V2_KCOMMIT_MISMATCH for wrong pair_psk")
+        } catch (expected: SecurityException) {
+            assertEquals("WRAP_V2_KCOMMIT_MISMATCH", expected.message)
+        }
+    }
+
     /**
      * Zero-dependency JSON parser for JVM unit tests (avoids Android stubbed org.json.JSONObject).
      */

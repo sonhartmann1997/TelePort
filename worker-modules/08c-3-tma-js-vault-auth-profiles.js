@@ -77,9 +77,13 @@
           record.encrypted_api_hash_b64u = cipherB64u;
         }
         const serializedRec = JSON.stringify(record);
-        try {
-          localStorage.setItem(TP_CUSTOM_TG_API_STORAGE_KEY, serializedRec);
-        } catch (_lsErr) {}
+        if (typeof tpSafeLocalStorageSetClient === "function") {
+          tpSafeLocalStorageSetClient(TP_CUSTOM_TG_API_STORAGE_KEY, serializedRec, { source: "custom_tg_api" });
+        } else {
+          try {
+            localStorage.setItem(TP_CUSTOM_TG_API_STORAGE_KEY, serializedRec);
+          } catch (_lsErr) {}
+        }
         await tgDeviceStorageSetClient(TP_CUSTOM_TG_API_STORAGE_KEY, serializedRec);
         if (keyMode === "idb_non_extractable") {
           cleanupLegacyVaultSeedIfSafeClient();
@@ -121,7 +125,12 @@
               try {
                 const sanitized = Object.assign({}, parsed);
                 delete sanitized.custom_tg_api_hash;
-                localStorage.setItem(TP_CUSTOM_TG_API_STORAGE_KEY, JSON.stringify(sanitized));
+                const sanitizedJson = JSON.stringify(sanitized);
+                if (typeof tpSafeLocalStorageSetClient === "function") {
+                  tpSafeLocalStorageSetClient(TP_CUSTOM_TG_API_STORAGE_KEY, sanitizedJson, { source: "custom_tg_api_sanitize" });
+                } else {
+                  localStorage.setItem(TP_CUSTOM_TG_API_STORAGE_KEY, sanitizedJson);
+                }
               } catch (_e) {}
             }
             return {
@@ -395,7 +404,9 @@
         }
       }
 
+      let _tpTgApiActionInFlight = false;
       async function saveCustomTgApiCredsClient(contextId) {
+        if (_tpTgApiActionInFlight) return;
         const idInp = document.getElementById("tpTgApiIdInp_" + contextId);
         const hashInp = document.getElementById("tpTgApiHashInp_" + contextId);
         const fbEl = document.getElementById("tpTgApiFeedback_" + contextId);
@@ -413,7 +424,12 @@
           return;
         }
 
-        if (saveBtn) saveBtn.disabled = true;
+        _tpTgApiActionInFlight = true;
+        if (typeof tpSetButtonBusyClient === "function") {
+          tpSetButtonBusyClient(saveBtn, true, "Wird gespeichert…");
+        } else if (saveBtn) {
+          saveBtn.disabled = true;
+        }
         if (fbEl) {
           fbEl.style.color = "#fbbf24";
           fbEl.textContent = "Speichere eigene API-Daten lokal…";
@@ -463,12 +479,25 @@
             fbEl.style.color = "#f87171";
             fbEl.textContent = "❌ " + (err && err.message ? err.message : "Fehler beim Speichern.");
           }
-          if (saveBtn) saveBtn.disabled = false;
+        } finally {
+          _tpTgApiActionInFlight = false;
+          if (typeof tpSetButtonBusyClient === "function") {
+            tpSetButtonBusyClient(saveBtn, false);
+          } else if (saveBtn && saveBtn.isConnected) {
+            saveBtn.disabled = false;
+          }
         }
       }
 
-      async function clearCustomTgApiCredsClient(contextId) {
+      async function clearCustomTgApiCredsClient(contextId, btnEl) {
+        if (_tpTgApiActionInFlight) return;
         const fbEl = document.getElementById("tpTgApiFeedback_" + contextId);
+        _tpTgApiActionInFlight = true;
+        if (typeof tpSetButtonBusyClient === "function") {
+          tpSetButtonBusyClient(btnEl, true, "Wird entfernt…");
+        } else if (btnEl) {
+          btnEl.disabled = true;
+        }
         if (fbEl) {
           fbEl.style.color = "#fbbf24";
           fbEl.textContent = "Entferne eigene API-Daten & setze Sitzung sauber zurück…";
@@ -515,6 +544,13 @@
           if (fbEl) {
             fbEl.style.color = "#f87171";
             fbEl.textContent = "❌ " + (err && err.message ? err.message : "Fehler beim Zurücksetzen.");
+          }
+        } finally {
+          _tpTgApiActionInFlight = false;
+          if (typeof tpSetButtonBusyClient === "function") {
+            tpSetButtonBusyClient(btnEl, false);
+          } else if (btnEl && btnEl.isConnected) {
+            btnEl.disabled = false;
           }
         }
       }
@@ -569,7 +605,7 @@
             '<div id="tpTgApiLiveHint_' + ctx + '" style="font-size:11px;color:var(--muted)">Wird ausschließlich lokal verschlüsselt in deinem Browser gespeichert.</div>' +
             '<div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">' +
               '<button id="tpTgApiSaveBtn_' + ctx + '" type="button" class="btn green ui-inline" aria-disabled="true" style="opacity:0.78" onclick="saveCustomTgApiCredsClient(\\'' + ctx + '\\')">' + uiIcoClient("save", "ui-ico-xs") + '<span>Lokal verschlüsselt speichern</span></button>' +
-              (isCustom ? '<button type="button" class="btn danger ui-inline" onclick="clearCustomTgApiCredsClient(\\'' + ctx + '\\')">' + uiIcoClient("reset", "ui-ico-xs") + '<span>Entfernen / zurücksetzen</span></button>' : '') +
+              (isCustom ? '<button type="button" class="btn danger ui-inline" onclick="clearCustomTgApiCredsClient(\\'' + ctx + '\\', this)">' + uiIcoClient("reset", "ui-ico-xs") + '<span>Entfernen / zurücksetzen</span></button>' : '') +
             '</div>' +
           '</div>';
 
@@ -585,7 +621,7 @@
           (isCustom ? (
             '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:8px">' +
               '<span style="font-size:12px;color:var(--muted)">Eigene Client-API lokal verschlüsselt gespeichert' + (st.custom_api_hash_masked ? (' · Hash: <code>' + esc(st.custom_api_hash_masked) + '</code>') : '') + '.</span>' +
-              '<button type="button" class="btn danger ui-inline" style="padding:5px 10px;font-size:11.5px" onclick="clearCustomTgApiCredsClient(\\'' + ctx + '\\')">' + uiIcoClient("reset", "ui-ico-xs") + '<span>Zurücksetzen</span></button>' +
+              '<button type="button" class="btn danger ui-inline" style="padding:5px 10px;font-size:11.5px" onclick="clearCustomTgApiCredsClient(\\'' + ctx + '\\', this)">' + uiIcoClient("reset", "ui-ico-xs") + '<span>Zurücksetzen</span></button>' +
             '</div>'
           ) : isServer ? (
             '<div style="font-size:12px;color:var(--muted);margin-bottom:8px">Die Telegram-Konfiguration des Servers ist aktiv. Du brauchst hier nichts einzurichten – optional kannst du jederzeit eigene Zugangsdaten lokal hinterlegen.</div>'
@@ -910,11 +946,16 @@
           });
 
           saveBtn.addEventListener("click", async () => {
+            if (saveBtn.disabled) return;
             const v = updateValidation();
             idInp.value = v.cleanId;
             hashInp.value = v.cleanHash;
             if (!v.valid) return;
-            saveBtn.disabled = true;
+            if (typeof tpSetButtonBusyClient === "function") {
+              tpSetButtonBusyClient(saveBtn, true, "Wird gespeichert…");
+            } else {
+              saveBtn.disabled = true;
+            }
             valMsgEl.style.color = "#38bdf8";
             valMsgEl.textContent = "Verschlüssele & speichere lokal im Browser…";
             try {
@@ -945,7 +986,11 @@
               showHudToast("✅ Client-API lokal verschlüsselt gespeichert.");
               finish(true);
             } catch (err) {
-              saveBtn.disabled = false;
+              if (typeof tpSetButtonBusyClient === "function") {
+                tpSetButtonBusyClient(saveBtn, false);
+              } else {
+                saveBtn.disabled = false;
+              }
               valMsgEl.style.color = "#f87171";
               valMsgEl.textContent = (err && err.message) ? String(err.message) : "Fehler beim lokalen Speichern.";
             }
@@ -1074,7 +1119,8 @@
               if (!v || !v.data || (now - Number(v.ts || 0)) > 25 * 60 * 1000) continue;
               entries.push([k, Number(v.ts || now), v.data]);
             }
-            const trimmed = entries.slice(-45);
+            const maxEntries = (window._tpStorageQuotaState && window._tpStorageQuotaState.degraded) ? 12 : 45;
+            const trimmed = entries.slice(-maxEntries);
             let serialized = JSON.stringify(trimmed);
             while (serialized.length > 220000 && trimmed.length > 8) {
               trimmed.shift();
@@ -1083,7 +1129,14 @@
             if (serialized.length <= 240000) {
               sessionStorage.setItem(TP_LOCAL_TMDB_SESSION_CACHE_KEY, serialized);
             }
-          } catch (_e) {}
+          } catch (err) {
+            if (typeof tpIsQuotaExceededErrorClient === "function" && tpIsQuotaExceededErrorClient(err)) {
+              try { sessionStorage.removeItem(TP_LOCAL_TMDB_SESSION_CACHE_KEY); } catch (_re) {}
+              if (typeof tpHandleStorageQuotaExceededClient === "function") {
+                tpHandleStorageQuotaExceededClient("tmdb_session_cache", err);
+              }
+            }
+          }
         }, 1200);
       }
 
@@ -1406,9 +1459,11 @@
           record.encrypted_key_b64u = enc.cipherB64u;
         }
         const serializedTmdbRec = JSON.stringify(record);
-        try {
-          localStorage.setItem(TP_CUSTOM_TMDB_API_STORAGE_KEY, serializedTmdbRec);
-        } catch (_lsErr) {}
+        if (typeof tpSafeLocalStorageSetClient === "function") {
+          tpSafeLocalStorageSetClient(TP_CUSTOM_TMDB_API_STORAGE_KEY, serializedTmdbRec, { source: "local_tmdb_key" });
+        } else {
+          try { localStorage.setItem(TP_CUSTOM_TMDB_API_STORAGE_KEY, serializedTmdbRec); } catch (_lsErr) {}
+        }
         await tgDeviceStorageSetClient(TP_CUSTOM_TMDB_API_STORAGE_KEY, serializedTmdbRec);
         try { localStorage.removeItem(TP_LEGACY_ADMIN_TMDB_KEY_STORAGE); } catch (_e) {}
         _tpCachedCustomTmdbKeyPlain = v.clean;
@@ -2652,7 +2707,9 @@
         }
       }
 
+      let _tpLocalTmdbFormActionInFlight = false;
       async function testLocalTmdbKeyFromFormClient(contextId) {
+        if (_tpLocalTmdbFormActionInFlight) return;
         const inp = document.getElementById("tpLocalTmdbKeyInp_" + contextId);
         const fbEl = document.getElementById("tpLocalTmdbFeedback_" + contextId);
         const testBtn = document.getElementById("tpLocalTmdbTestBtn_" + contextId);
@@ -2663,7 +2720,12 @@
           if (fbEl) { fbEl.style.color = "#f87171"; fbEl.textContent = "⚠️ " + v.error; }
           return;
         }
-        if (testBtn) testBtn.disabled = true;
+        _tpLocalTmdbFormActionInFlight = true;
+        if (typeof tpSetButtonBusyClient === "function") {
+          tpSetButtonBusyClient(testBtn, true, "Prüfe…");
+        } else if (testBtn) {
+          testBtn.disabled = true;
+        }
         if (fbEl) { fbEl.style.color = "#fbbf24"; fbEl.textContent = "⏳ Prüfe Key direkt bei TMDB…"; }
         try {
           const probe = await probeLocalTmdbApiKeyLiveClient(v.clean);
@@ -2677,7 +2739,12 @@
             }
           }
         } finally {
-          if (testBtn) testBtn.disabled = false;
+          _tpLocalTmdbFormActionInFlight = false;
+          if (typeof tpSetButtonBusyClient === "function") {
+            tpSetButtonBusyClient(testBtn, false);
+          } else if (testBtn) {
+            testBtn.disabled = false;
+          }
           if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
             invalidateSpatialVisibleFocusablesCache();
           }
@@ -2685,6 +2752,7 @@
       }
 
       async function saveLocalTmdbKeyFromFormClient(contextId) {
+        if (_tpLocalTmdbFormActionInFlight) return;
         const inp = document.getElementById("tpLocalTmdbKeyInp_" + contextId);
         const fbEl = document.getElementById("tpLocalTmdbFeedback_" + contextId);
         const saveBtn = document.getElementById("tpLocalTmdbSaveBtn_" + contextId);
@@ -2695,7 +2763,12 @@
           if (fbEl) { fbEl.style.color = "#f87171"; fbEl.textContent = "⚠️ " + v.error; }
           return;
         }
-        if (saveBtn) saveBtn.disabled = true;
+        _tpLocalTmdbFormActionInFlight = true;
+        if (typeof tpSetButtonBusyClient === "function") {
+          tpSetButtonBusyClient(saveBtn, true, "Wird gespeichert…");
+        } else if (saveBtn) {
+          saveBtn.disabled = true;
+        }
         if (fbEl) { fbEl.style.color = "#fbbf24"; fbEl.textContent = "⏳ Verschlüssele & speichere TMDB-Key lokal…"; }
         try {
           await saveLocalTmdbApiKeyClient(v.clean);
@@ -2714,15 +2787,26 @@
             fbEl.style.color = "#f87171";
             fbEl.textContent = "❌ " + (err?.message || "Fehler beim lokalen Speichern.");
           }
-          if (saveBtn) saveBtn.disabled = false;
+        } finally {
+          _tpLocalTmdbFormActionInFlight = false;
+          if (typeof tpSetButtonBusyClient === "function") {
+            tpSetButtonBusyClient(saveBtn, false);
+          } else if (saveBtn && saveBtn.isConnected) {
+            saveBtn.disabled = false;
+          }
           if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
             invalidateSpatialVisibleFocusablesCache();
           }
         }
       }
 
-      async function removeLocalTmdbKeyFromFormClient(contextId) {
+      async function removeLocalTmdbKeyFromFormClient(contextId, btnEl) {
+        if (_tpLocalTmdbFormActionInFlight) return;
         const fbEl = document.getElementById("tpLocalTmdbFeedback_" + contextId);
+        _tpLocalTmdbFormActionInFlight = true;
+        if (typeof tpSetButtonBusyClient === "function") {
+          tpSetButtonBusyClient(btnEl, true, "Wird entfernt…");
+        }
         if (fbEl) { fbEl.style.color = "#fbbf24"; fbEl.textContent = "Entferne lokalen TMDB-Key…"; }
         try {
           await clearLocalTmdbApiKeyClient();
@@ -2732,6 +2816,11 @@
           if (fbEl) {
             fbEl.style.color = "#f87171";
             fbEl.textContent = "❌ " + (err?.message || "Fehler beim Entfernen.");
+          }
+        } finally {
+          _tpLocalTmdbFormActionInFlight = false;
+          if (typeof tpSetButtonBusyClient === "function") {
+            tpSetButtonBusyClient(btnEl, false);
           }
         }
       }
@@ -2772,7 +2861,7 @@
             '<div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">' +
               '<button id="tpLocalTmdbSaveBtn_' + ctx + '" type="button" class="btn green ui-inline" aria-disabled="true" style="opacity:0.78" onclick="saveLocalTmdbKeyFromFormClient(\\'' + ctx + '\\')">' + uiIcoClient("save", "ui-ico-xs") + '<span>TMDB-Key lokal speichern</span></button>' +
               '<button id="tpLocalTmdbTestBtn_' + ctx + '" type="button" class="btn ui-inline" aria-disabled="true" style="opacity:0.78" onclick="testLocalTmdbKeyFromFormClient(\\'' + ctx + '\\')">' + uiIcoClient("check", "ui-ico-xs") + '<span>Key testen</span></button>' +
-              (isCustom ? '<button type="button" class="btn danger ui-inline" onclick="removeLocalTmdbKeyFromFormClient(\\'' + ctx + '\\')">' + uiIcoClient("trash", "ui-ico-xs") + '<span>Lokalen Key entfernen</span></button>' : '') +
+              (isCustom ? '<button type="button" class="btn danger ui-inline" onclick="removeLocalTmdbKeyFromFormClient(\\'' + ctx + '\\', this)">' + uiIcoClient("trash", "ui-ico-xs") + '<span>Lokalen Key entfernen</span></button>' : '') +
             '</div>' +
           '</div>';
 
@@ -2788,7 +2877,7 @@
           (isCustom ? (
             '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:8px">' +
               '<span style="font-size:12px;color:var(--muted)">Verschlüsselter lokaler TMDB-Key bereit' + (st.masked_key ? (' · <code>' + esc(st.masked_key) + '</code>') : '') + ' – springt automatisch ein, falls der Server offline ist.</span>' +
-              '<button type="button" class="btn danger ui-inline" style="padding:5px 10px;font-size:11.5px" onclick="removeLocalTmdbKeyFromFormClient(\\'' + ctx + '\\')">' + uiIcoClient("trash", "ui-ico-xs") + '<span>Entfernen</span></button>' +
+              '<button type="button" class="btn danger ui-inline" style="padding:5px 10px;font-size:11.5px" onclick="removeLocalTmdbKeyFromFormClient(\\'' + ctx + '\\', this)">' + uiIcoClient("trash", "ui-ico-xs") + '<span>Entfernen</span></button>' +
             '</div>' +
             '<label style="display:flex;align-items:center;gap:8px;font-size:12px;color:var(--text);cursor:pointer;margin-bottom:8px;padding:7px 9px;border-radius:8px;background:rgba(56,189,248,0.08);border:1px solid rgba(56,189,248,0.22)">' +
               '<input type="checkbox" ' + (st.prefer_direct ? 'checked ' : '') + 'onchange="setLocalTmdbPreferDirectEnabledClient(this.checked)" style="accent-color:#38bdf8;width:15px;height:15px;cursor:pointer" />' +
@@ -3037,11 +3126,15 @@
         }, true);
       }
 
-      async function start2faQrSetup() {
+      async function start2faQrSetup(btnEl) {
         if (authActionInFlight) return;
         const mount = document.getElementById("totpSetupMount");
         const fb = document.getElementById("totpFeedback");
+        const targetBtn = btnEl || document.getElementById("start2faSetupBtn");
         authActionInFlight = true;
+        if (typeof tpSetButtonBusyClient === "function") {
+          tpSetButtonBusyClient(targetBtn, true, "Wird geladen…");
+        }
         if (fb) { fb.style.color = "#fbbf24"; fb.textContent = "Generiere TOTP-Schlüssel & Setup-Daten..."; }
         try {
           const r = await apiFetchJson(API_BASE + "/auth/2fa", {
@@ -3063,11 +3156,17 @@
               inputmode: "numeric",
               style: "padding:8px 12px;border-color:rgba(16,185,129,0.5);font-size:15px;letter-spacing:3px;font-weight:800;width:140px;text-align:center"
             });
+            const confirmBtn = tpElClient("button", {
+              type: "button",
+              id: "confirm2faEnableBtn",
+              "class": "btn green ui-inline",
+              onClick: () => confirm2faSetupEnable(confirmBtn)
+            }, [tpUiIcoNodeClient("check", "ui-ico-sm"), tpElClient("span", { text: "Code prüfen & 2FA aktivieren" })]);
             verifyInp.addEventListener("keydown", (ev) => {
               if (!ev.isComposing && ev.keyCode !== 229 && ev.key === "Enter") {
                 ev.preventDefault();
                 ev.stopPropagation();
-                confirm2faSetupEnable();
+                confirm2faSetupEnable(confirmBtn);
               }
             });
             const boxChildren = [
@@ -3098,10 +3197,7 @@
               }),
               tpElClient("div", { style: "display:flex;gap:8px;flex-wrap:wrap;justify-content:center" }, [
                 verifyInp,
-                tpElClient("button", {
-                  "class": "btn green",
-                  onClick: () => confirm2faSetupEnable()
-                }, [tpUiIcoNodeClient("check", "ui-ico-sm"), "Code prüfen & 2FA aktivieren"])
+                confirmBtn
               ])
             );
             mount.replaceChildren(
@@ -3127,5 +3223,8 @@
           if (fb) { fb.style.color = "#f87171"; fb.textContent = "❌ " + err.message; }
         } finally {
           authActionInFlight = false;
+          if (typeof tpSetButtonBusyClient === "function") {
+            tpSetButtonBusyClient(targetBtn, false);
+          }
         }
       }

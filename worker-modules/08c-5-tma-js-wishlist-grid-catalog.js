@@ -788,9 +788,15 @@
           return;
         }
 
+        if (btnEl.disabled) return;
         const prevLabel = btnEl.textContent || "";
-        btnEl.disabled = true;
-        btnEl.textContent = "⏳ Übersetze…";
+        if (typeof tpSetButtonBusyClient === "function") {
+          tpSetButtonBusyClient(btnEl, true, "Übersetze…");
+        } else {
+          btnEl.disabled = true;
+          btnEl.textContent = "Übersetze…";
+        }
+        let succeeded = false;
         try {
           let reqPromise = overviewTranslationInflightClient.get(origText);
           if (!reqPromise) {
@@ -822,17 +828,26 @@
             if (String(textEl.getAttribute("data-orig-overview") || "").trim() !== origText) return;
             textEl.textContent = translated;
             btnEl.classList.add("is-translated");
+            btnEl._tpBusySavedNodes = null;
+            btnEl.disabled = false;
+            btnEl.removeAttribute("aria-busy");
             btnEl.textContent = "🇬🇧 Original anzeigen";
+            succeeded = true;
             if (boxEl && boxEl.isConnected) requestAnimationFrame(() => syncExpandableDescriptionsOverflowClient(boxEl));
           } else {
-            if (btnEl.isConnected) btnEl.textContent = prevLabel;
             if (typeof showHudToast === "function") showHudToast("⚠️ Übersetzung gerade nicht verfügbar.");
           }
         } catch (_err) {
-          if (btnEl.isConnected) btnEl.textContent = prevLabel;
           if (typeof showHudToast === "function") showHudToast("⚠️ Übersetzung gerade nicht verfügbar.");
         } finally {
-          if (btnEl.isConnected) btnEl.disabled = false;
+          if (!succeeded && btnEl.isConnected) {
+            if (typeof tpSetButtonBusyClient === "function") {
+              tpSetButtonBusyClient(btnEl, false);
+            } else {
+              btnEl.disabled = false;
+              btnEl.textContent = prevLabel;
+            }
+          }
         }
       }
 
@@ -969,13 +984,32 @@
               }
               fresh.push([k, v.url || "", v.exp]);
             }
-            const trimmed = fresh.slice(-COVER_HEAL_MAX_ENTRIES);
+            const maxEntries = (window._tpStorageQuotaState && window._tpStorageQuotaState.degraded)
+              ? Math.min(48, COVER_HEAL_MAX_ENTRIES)
+              : COVER_HEAL_MAX_ENTRIES;
+            const trimmed = fresh.slice(-maxEntries);
             if (trimmed.length === 0) {
               localStorage.removeItem(COVER_HEAL_STORAGE_KEY);
             } else {
               localStorage.setItem(COVER_HEAL_STORAGE_KEY, JSON.stringify(trimmed));
             }
-          } catch (_e) {}
+          } catch (err) {
+            if (typeof tpIsQuotaExceededErrorClient === "function" && tpIsQuotaExceededErrorClient(err)) {
+              if (typeof tpHandleStorageQuotaExceededClient === "function") {
+                tpHandleStorageQuotaExceededClient("cover_heal_cache", err);
+              }
+              try {
+                const compact = [];
+                for (const [k, v] of _clientCoverHealResultCache.entries()) {
+                  if (v && Number(v.exp || 0) > Date.now()) compact.push([k, v.url || "", v.exp]);
+                }
+                const smaller = compact.slice(-30);
+                if (smaller.length > 0) {
+                  localStorage.setItem(COVER_HEAL_STORAGE_KEY, JSON.stringify(smaller));
+                }
+              } catch (_retryErr) {}
+            }
+          }
         }, 500);
       }
 

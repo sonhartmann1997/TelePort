@@ -125,7 +125,7 @@
               size: "w780",
               brokenUrl: ""
             }).then(applyDetailStageHealedBg);
-          } else {
+          } else if (!(isTvModeNow && hasRealBackdrop && String(stageBgProbeUrl).startsWith("https://image.tmdb.org/"))) {
             const detailBgProbe = new Image();
             detailBgProbe.decoding = "async";
             detailBgProbe.referrerPolicy = "no-referrer";
@@ -583,8 +583,16 @@
             existingStageEl.classList.toggle("is-poster-blur-backdrop", !hasRealBackdrop && Boolean(portraitBg));
             applyDynamicHeroAmbilightClient(backdropW1280 || portraitBg);
           }
+          const mountIfChangedClient = (el, htmlStr) => {
+            if (!el) return false;
+            const prevSig = el.dataset ? String(el.dataset.tpDeltaSig || "") : "";
+            if (prevSig && prevSig === htmlStr) return false;
+            tpMountSafeTemplateClient(el, htmlStr);
+            if (el.dataset) el.dataset.tpDeltaSig = htmlStr;
+            return true;
+          };
           const kickerEl = document.getElementById("detailKickerEl");
-          if (kickerEl) tpMountSafeTemplateClient(kickerEl, kickerRowHtml);
+          mountIfChangedClient(kickerEl, kickerRowHtml);
 
           const titleBoxEl = document.getElementById("detailTitleBoxEl");
           if (titleBoxEl && activeLogoPath && !titleBoxEl.querySelector("img")) {
@@ -609,7 +617,7 @@
 
           const metaEl = document.getElementById("detailMetaCleanEl");
           if (metaEl && unboxedMetaHtml) {
-            tpMountSafeTemplateClient(metaEl, unboxedMetaHtml);
+            mountIfChangedClient(metaEl, unboxedMetaHtml);
           }
 
           const ovTextEl = document.getElementById("modalHeaderOverviewTextEl");
@@ -617,6 +625,8 @@
             const ovText = String(d._showTranslatedOverviewDe && d._translatedOverviewDe ? d._translatedOverviewDe : d.overview).trim();
             ovTextEl.textContent = ovText;
             ovTextEl.setAttribute("data-orig-overview", String(d._originalOverviewEn || d.overview || "").trim());
+            const ovBoxEl = document.getElementById("modalHeaderOverviewEl");
+            if (ovBoxEl && ovBoxEl.dataset) delete ovBoxEl.dataset.tpOverflowMeasured;
           }
 
           const hadFocusInPrimaryGroup = Boolean(
@@ -632,13 +642,12 @@
             currentSpatialEl.closest("#detailActionPrimaryGroupEl, #modalMoreActionsBox, #detailDeliveryPopoverMount, #detailContentBodyEl")
           );
           const prevPrimaryFocusId = hadFocusInPrimaryGroup ? String(currentSpatialEl.id || "") : "";
+          const prevAnyFocusId = (hadFocusInReplacedDeltaSubtree && currentSpatialEl && currentSpatialEl.id) ? String(currentSpatialEl.id) : "";
           const actionGroupEl = document.getElementById("detailActionPrimaryGroupEl");
-          if (actionGroupEl) {
-            tpMountSafeTemplateClient(actionGroupEl, primaryActionButtonsHtml);
-          }
+          const didReplaceActionGroup = mountIfChangedClient(actionGroupEl, primaryActionButtonsHtml);
           const stickyPlayBtn = document.getElementById("detailStickyPrimaryPlayBtn");
           if (stickyPlayBtn) {
-            tpMountSafeTemplateClient(stickyPlayBtn, primaryPlayBtnHtml);
+            mountIfChangedClient(stickyPlayBtn, primaryPlayBtnHtml);
             stickyPlayBtn.setAttribute("onclick", primaryClickJs);
             const stickyTrailerMissing = Boolean(!hasVipStreams && !isSeedOnly && !hasVerifiedDetailTrailer);
             stickyPlayBtn.classList.toggle("is-trailer-unavailable", stickyTrailerMissing);
@@ -649,22 +658,16 @@
             stickyWishBtn.classList.toggle("saved", Boolean(d.isSaved));
             stickyWishBtn.setAttribute("aria-pressed", d.isSaved ? "true" : "false");
             stickyWishBtn.setAttribute("aria-label", d.isSaved ? "Gespeichert" : "Speichern");
-            tpMountSafeTemplateClient(stickyWishBtn, d.isSaved
+            mountIfChangedClient(stickyWishBtn, d.isSaved
               ? '<svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg><span class="sticky-btn-label">Gespeichert</span>'
               : '<svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg><span class="sticky-btn-label">Speichern</span>');
           }
           const moreBoxEl = document.getElementById("modalMoreActionsBox");
-          if (moreBoxEl) {
-            tpMountSafeTemplateClient(moreBoxEl, moreActionsInnerHtml);
-          }
+          mountIfChangedClient(moreBoxEl, moreActionsInnerHtml);
           const deliveryPopMount = document.getElementById("detailDeliveryPopoverMount");
-          if (deliveryPopMount) {
-            tpMountSafeTemplateClient(deliveryPopMount, showDeliveryPopoverOnStage ? buildModalDeliveryPopoverPanelHtml() : "");
-          }
+          mountIfChangedClient(deliveryPopMount, showDeliveryPopoverOnStage ? buildModalDeliveryPopoverPanelHtml() : "");
           const bodyEl = document.getElementById("detailContentBodyEl");
-          if (bodyEl) {
-            tpMountSafeTemplateClient(bodyEl, contentBodyInnerHtml);
-          }
+          const didReplaceBody = mountIfChangedClient(bodyEl, contentBodyInnerHtml);
           if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
             invalidateSpatialVisibleFocusablesCache();
           }
@@ -701,14 +704,16 @@
 
           if (typeof syncExpandableDescriptionsOverflowClient === "function") {
             requestAnimationFrame(() => syncExpandableDescriptionsOverflowClient(m));
-            setTimeout(() => {
-              if (m && m.firstElementChild) syncExpandableDescriptionsOverflowClient(m);
-            }, 160);
+            if (!isTvModeNow) {
+              setTimeout(() => {
+                if (m && m.firstElementChild) syncExpandableDescriptionsOverflowClient(m);
+              }, 160);
+            }
           }
           if (typeof window.refreshModalAndEpisodeMarquees === "function") {
             setTimeout(() => {
               if (m && m.firstElementChild) window.refreshModalAndEpisodeMarquees(m);
-            }, 60);
+            }, isTvModeNow ? 220 : 60);
           }
           if (type === "s") {
             const curSeasonBox = document.getElementById("seasonBox");
@@ -720,11 +725,15 @@
               curSeasonBox.querySelector("#seasonEpisodesListWrap")
             );
             if (!alreadyFullRendered) {
-              loadSeason(d.id, initialSeason, false);
+              scheduleOrLoadDetailSeasonClient(d.id, initialSeason, forceSeasonNum !== null, d);
             }
           }
           const allowDeltaAutoFocus = typeof shouldUseAutoSpatialFocusClient === "function" && shouldUseAutoSpatialFocusClient();
-          if (hadFocusInPrimaryGroup && !shouldStayForeground && allowDeltaAutoFocus) {
+          const focusDetachedByDelta = Boolean(
+            hadFocusInReplacedDeltaSubtree &&
+            (typeof currentSpatialEl === "undefined" || !currentSpatialEl || !currentSpatialEl.isConnected)
+          );
+          if (hadFocusInPrimaryGroup && (didReplaceActionGroup || focusDetachedByDelta) && !shouldStayForeground && allowDeltaAutoFocus) {
             const isVisCand = (el) => typeof window.isSpatialElTrulyVisibleClient === "function"
               ? window.isSpatialElTrulyVisibleClient(el)
               : Boolean(el && !el.disabled && !el.hidden && el.style.display !== "none" && el.offsetParent !== null);
@@ -740,9 +749,30 @@
             if (firstModalBtn && typeof jumpSpatialFocus === "function") {
               jumpSpatialFocus(firstModalBtn, false);
             }
-          } else if (hadFocusInReplacedDeltaSubtree) {
-            if (typeof clearAllSpatialFocusClasses === "function") clearAllSpatialFocusClasses(null);
-            if (typeof currentSpatialEl !== "undefined") currentSpatialEl = null;
+          } else if (focusDetachedByDelta) {
+            if (allowDeltaAutoFocus && !shouldStayForeground && typeof jumpSpatialFocus === "function") {
+              const isVisRestore = (el) => typeof window.isSpatialElTrulyVisibleClient === "function"
+                ? window.isSpatialElTrulyVisibleClient(el)
+                : Boolean(el && !el.disabled && !el.hidden && el.style.display !== "none" && el.offsetParent !== null);
+              const restoreEl = [
+                prevAnyFocusId ? document.getElementById(prevAnyFocusId) : null,
+                (didReplaceBody && typeof isDetailCurtainCollapsedClient === "function" && isDetailCurtainCollapsedClient())
+                  ? (m.querySelector("#detailStreamsSection .season-tab-btn.active") || m.querySelector("#detailStreamsSection .btn-stream-clean") || m.querySelector("#detailContentBodyEl button:not(:disabled)"))
+                  : null,
+                m.querySelector("#detailPrimaryPlayBtn"),
+                m.querySelector("#detailTrailerBtn"),
+                m.querySelector("#modalWishlistBtn")
+              ].find(isVisRestore);
+              if (restoreEl) {
+                jumpSpatialFocus(restoreEl, false);
+              } else {
+                if (typeof clearAllSpatialFocusClasses === "function") clearAllSpatialFocusClasses(null);
+                if (typeof currentSpatialEl !== "undefined") currentSpatialEl = null;
+              }
+            } else {
+              if (typeof clearAllSpatialFocusClasses === "function") clearAllSpatialFocusClasses(null);
+              if (typeof currentSpatialEl !== "undefined") currentSpatialEl = null;
+            }
           }
           return;
         }
@@ -847,6 +877,19 @@
           resetDetailCurtainStateClient(true);
         }
         tpMountSafeTemplateClient(m, detailStageHtml);
+        // Delta-Signaturen für 0-Flicker-Hydration setzen, damit unveränderte Buttons bei Netzwerk-Antwort nicht neu gemountet werden
+        const initKickerEl = document.getElementById("detailKickerEl");
+        if (initKickerEl && initKickerEl.dataset) initKickerEl.dataset.tpDeltaSig = kickerRowHtml;
+        const initMetaEl = document.getElementById("detailMetaCleanEl");
+        if (initMetaEl && initMetaEl.dataset) initMetaEl.dataset.tpDeltaSig = unboxedMetaHtml;
+        const initActionEl = document.getElementById("detailActionPrimaryGroupEl");
+        if (initActionEl && initActionEl.dataset) initActionEl.dataset.tpDeltaSig = primaryActionButtonsHtml;
+        const initMoreEl = document.getElementById("modalMoreActionsBox");
+        if (initMoreEl && initMoreEl.dataset) initMoreEl.dataset.tpDeltaSig = moreActionsInnerHtml;
+        const initDelivEl = document.getElementById("detailDeliveryPopoverMount");
+        if (initDelivEl && initDelivEl.dataset) initDelivEl.dataset.tpDeltaSig = showDeliveryPopoverOnStage ? buildModalDeliveryPopoverPanelHtml() : "";
+        const initBodyEl = document.getElementById("detailContentBodyEl");
+        if (initBodyEl && initBodyEl.dataset) initBodyEl.dataset.tpDeltaSig = contentBodyInnerHtml;
         if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
           invalidateSpatialVisibleFocusablesCache();
         }
@@ -861,7 +904,7 @@
           scheduleDetailBelowFoldLazyLoadClient(type, d.id || id, (type === "m" && d.collection && d.collection.id) ? d.collection.id : null);
           scheduleDetailBackgroundVideoTeaserClient(tr, autoOpenTrailer && !detailAutoOpenTrailerCancelled);
           if (type === "s") {
-            loadSeason(d.id, initialSeason, false);
+            scheduleOrLoadDetailSeasonClient(d.id, initialSeason, forceSeasonNum !== null, d);
           }
         } else if (autoOpenTrailer) {
           syncDetailCinemaDockUiClient();
@@ -870,13 +913,15 @@
 
         if (typeof syncExpandableDescriptionsOverflowClient === "function") {
           requestAnimationFrame(() => syncExpandableDescriptionsOverflowClient(m));
-          setTimeout(() => {
-            if (m && m.firstElementChild) syncExpandableDescriptionsOverflowClient(m);
-          }, 160);
-          if (document.fonts && document.fonts.ready && typeof document.fonts.ready.then === "function") {
-            document.fonts.ready.then(() => {
+          if (!isTvModeNow) {
+            setTimeout(() => {
               if (m && m.firstElementChild) syncExpandableDescriptionsOverflowClient(m);
-            }).catch(() => {});
+            }, 160);
+            if (document.fonts && document.fonts.ready && typeof document.fonts.ready.then === "function") {
+              document.fonts.ready.then(() => {
+                if (m && m.firstElementChild) syncExpandableDescriptionsOverflowClient(m);
+              }).catch(() => {});
+            }
           }
         }
         if (window._detailMarqueeRefreshTimer) {
@@ -889,7 +934,7 @@
             if (m && m.firstElementChild) {
               window.refreshModalAndEpisodeMarquees(m);
             }
-          }, 60);
+          }, isTvModeNow ? 220 : 60);
         }
         const isInitVisCand = (el) => typeof window.isSpatialElTrulyVisibleClient === "function"
           ? window.isSpatialElTrulyVisibleClient(el)
@@ -1003,6 +1048,7 @@
       let _detailBelowFoldScrollCleanup = null;
 
       function disconnectDetailBelowFoldObserverClient() {
+        window._triggerDeferredDetailSeasonLoadClient = null;
         if (_detailBelowFoldObserver) {
           try { _detailBelowFoldObserver.disconnect(); } catch (_e) {}
           _detailBelowFoldObserver = null;
@@ -1014,8 +1060,47 @@
       }
       window.disconnectDetailBelowFoldObserverClient = disconnectDetailBelowFoldObserverClient;
 
+      function scheduleOrLoadDetailSeasonClient(seriesId, seasonNum, forceImmediate = false, detailObj = null) {
+        window._triggerDeferredDetailSeasonLoadClient = null;
+        const parsedS = Number(seasonNum ?? 1);
+        const alreadyCollapsed = Boolean(typeof isDetailCurtainCollapsedClient === "function" && isDetailCurtainCollapsedClient());
+        const v1HitNow = typeof window.lookupTelePortV1CatalogEntryClient === "function"
+          ? window.lookupTelePortV1CatalogEntryClient("s", seriesId)
+          : null;
+        const vipBit = (typeof isCurrentUserVip === "function" && isCurrentUserVip()) || Boolean(v1HitNow);
+        const sCacheKey = String(seriesId) + "_" + String(parsedS) + "_" + (vipBit ? "vip" : "std");
+        const hasWarmSeasonCache = Boolean(
+          (typeof clientSeasonCache !== "undefined" && clientSeasonCache instanceof Map && clientSeasonCache.has(sCacheKey)) ||
+          (typeof hasFreshBrowserApiCacheClient === "function" && hasFreshBrowserApiCacheClient(API_BASE + "/season?seriesId=" + encodeURIComponent(seriesId) + "&season=" + encodeURIComponent(parsedS)))
+        );
+        const isZeroWorkerOrPureV1 = Boolean(
+          (typeof isLocalZeroWorkerEnvironment === "function" && isLocalZeroWorkerEnvironment()) ||
+          (window.TelePortCatalog && typeof window.TelePortCatalog.isLocalZeroWorkerEnvironment === "function" && window.TelePortCatalog.isLocalZeroWorkerEnvironment()) ||
+          window._tpLastWorkerOffline ||
+          (detailObj && detailObj._isPureV1Detail && v1HitNow)
+        );
+        if (forceImmediate || alreadyCollapsed || hasWarmSeasonCache || isZeroWorkerOrPureV1) {
+          loadSeason(seriesId, parsedS, false);
+          return;
+        }
+        // Cloudflare Free Worker schonen: /api/tma/season erst laden, wenn der Nutzer wirklich in Zone 1 (Episoden) wechselt!
+        let seasonTriggered = false;
+        const triggerSeason = () => {
+          if (seasonTriggered) return;
+          seasonTriggered = true;
+          if (window._triggerDeferredDetailSeasonLoadClient === triggerSeason) {
+            window._triggerDeferredDetailSeasonLoadClient = null;
+          }
+          if (!state.activeDetails || String(state.activeDetails.id) !== String(seriesId)) return;
+          loadSeason(seriesId, parsedS, false);
+        };
+        window._triggerDeferredDetailSeasonLoadClient = triggerSeason;
+      }
+
       function scheduleDetailBelowFoldLazyLoadClient(type, itemId, collectionId) {
+        const savedDeferredSeasonTrigger = window._triggerDeferredDetailSeasonLoadClient;
         disconnectDetailBelowFoldObserverClient();
+        window._triggerDeferredDetailSeasonLoadClient = savedDeferredSeasonTrigger;
         const modalBackdrop = document.querySelector("#modalRoot .modal-backdrop");
         const simWrap = document.getElementById("detailSimilarSectionWrap");
         let fired = false;
@@ -1023,7 +1108,10 @@
           if (fired) return;
           fired = true;
           window._triggerDetailBelowFoldNowClient = null;
-          disconnectDetailBelowFoldObserverClient();
+          if (_detailBelowFoldObserver) {
+            try { _detailBelowFoldObserver.disconnect(); } catch (_e) {}
+            _detailBelowFoldObserver = null;
+          }
           const activeNormType = state.activeDetails
             ? ((state.activeDetails.typeCode === "s" || state.activeDetails.media_type === "tv" || state.activeDetails.type === "s") ? "s" : "m")
             : "";
@@ -1045,6 +1133,13 @@
         };
         try {
           _detailBelowFoldObserver = new IntersectionObserver((entries) => {
+            // Niemals /similar & /collections im Worker auslösen, solange der Nutzer noch oben auf der Hero-Bühne (Zone 0) steht!
+            const inZone0Only = Boolean(
+              typeof isDetailCurtainCollapsedClient === "function" &&
+              !isDetailCurtainCollapsedClient() &&
+              modalBackdrop.scrollTop < 120
+            );
+            if (inZone0Only) return;
             for (const entry of entries) {
               if (entry.isIntersecting) {
                 triggerBoth();

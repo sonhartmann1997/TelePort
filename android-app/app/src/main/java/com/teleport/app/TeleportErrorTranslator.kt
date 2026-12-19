@@ -41,6 +41,8 @@ object TeleportErrorTranslator {
     const val CODE_BOT_CHAT_NOT_STARTED = "BOT_CHAT_NOT_STARTED"
     const val CODE_PROTECT_CONTENT_ENABLED = "PROTECT_CONTENT_ENABLED"
     const val CODE_BOT_MISSING_CHANNEL_ADMIN = "BOT_MISSING_CHANNEL_ADMIN"
+    const val CODE_BOOTSTRAP_ALREADY_COMPLETED = "BOOTSTRAP_ALREADY_COMPLETED"
+    const val CODE_TOFU_ADMIN_KEY_MISMATCH = "TOFU_" + "ADMIN_KEY_MISMATCH"
 
     const val MSG_D1_DAILY_WRITE_LIMIT_EXCEEDED =
         "Cloudflare-Tageslimit erreicht (Reset um 01:00 Uhr MEZ). Bereits geladene Filme bleiben offline nutzbar."
@@ -50,6 +52,10 @@ object TeleportErrorTranslator {
         "Liefer-Bot hat keine Admin-Rechte im Speicherkanal."
     const val MSG_BOT_CHAT_NOT_STARTED =
         "Der TelePort-Bot wurde in Telegram noch nicht gestartet. Bitte einmalig auf „Bot in Telegram öffnen (/start)“ tippen."
+    const val MSG_BOOTSTRAP_ALREADY_COMPLETED =
+        "Für dein Konto ist bereits ein vertrauenswürdiges Erstgerät eingerichtet. Kopple dieses Gerät bitte per QR-/SAS-Code über dein Hauptgerät."
+    const val MSG_TOFU_ADMIN_KEY_MISMATCH =
+        "Achtung: Der kryptografische Admin-Schlüssel dieses Servers stimmt nicht mit dem lokal gespeicherten TOFU-Pin überein."
     const val LABEL_OPEN_BOT_START_BUTTON = "Bot in Telegram öffnen (/start)"
 
     private val KNOWN_WORKER_CODES = listOf(
@@ -58,6 +64,8 @@ object TeleportErrorTranslator {
         CODE_BOT_CHAT_NOT_STARTED,
         CODE_PROTECT_CONTENT_ENABLED,
         CODE_BOT_MISSING_CHANNEL_ADMIN,
+        CODE_BOOTSTRAP_ALREADY_COMPLETED,
+        CODE_TOFU_ADMIN_KEY_MISMATCH,
         "RATE_LIMITED",
         "TOO_MANY_REQUESTS",
         "KEY_VERSION_STALE",
@@ -77,6 +85,8 @@ object TeleportErrorTranslator {
     private val ERROR_FIELD_REGEX = Regex("\"error\"\\s*:\\s*\"([A-Z0-9_]+)\"")
     private val BOT_FIELD_REGEX = Regex("\"(?:active_)?bot_username\"\\s*:\\s*\"@?([A-Za-z0-9_]{3,64})\"")
     private val HTTP_STATUS_REGEX = Regex("HTTP\\s+(\\d{3})")
+    private val TOFU_MISMATCH_PAIR_REGEX = Regex("\\(([A-Za-z0-9_-]{8,64})\\s*!=\\s*([A-Za-z0-9_-]{8,64})\\)")
+    private val TOFU_MISMATCH_CHANGED_REGEX = Regex("changed\\s+from\\s+([A-Za-z0-9_-]{8,64})\\s+to\\s+([A-Za-z0-9_-]{8,64})", RegexOption.IGNORE_CASE)
 
     data class TranslatedError(
         val errorCode: String?,
@@ -84,7 +94,9 @@ object TeleportErrorTranslator {
         val shouldSilentRetryPow: Boolean = false,
         val showOpenBotStartButton: Boolean = false,
         val botUsername: String? = null,
-        val showOfflineFallbackHint: Boolean = false
+        val showOfflineFallbackHint: Boolean = false,
+        val pinnedFingerprint8: String? = null,
+        val serverFingerprint8: String? = null
     ) {
         fun telegramBotStartUrl(fallbackBotUsername: String? = null): String {
             return buildTelegramBotStartUrl(botUsername ?: fallbackBotUsername)
@@ -219,6 +231,14 @@ object TeleportErrorTranslator {
                 errorCode = CODE_BOT_MISSING_CHANNEL_ADMIN,
                 userMessage = MSG_BOT_MISSING_CHANNEL_ADMIN
             )
+            CODE_BOOTSTRAP_ALREADY_COMPLETED -> TranslatedError(
+                errorCode = CODE_BOOTSTRAP_ALREADY_COMPLETED,
+                userMessage = MSG_BOOTSTRAP_ALREADY_COMPLETED
+            )
+            CODE_TOFU_ADMIN_KEY_MISMATCH -> TranslatedError(
+                errorCode = CODE_TOFU_ADMIN_KEY_MISMATCH,
+                userMessage = MSG_TOFU_ADMIN_KEY_MISMATCH
+            )
             "RATE_LIMITED", "TOO_MANY_REQUESTS" -> TranslatedError(
                 errorCode = resolvedCode,
                 userMessage = "Zu viele Anfragen in kurzer Zeit — bitte kurz warten und erneut versuchen."
@@ -284,6 +304,14 @@ object TeleportErrorTranslator {
             }
         }
 
+        if (unwrapped is TeleportKeystoreVault.Companion.TofuAdminKeyMismatchException) {
+            return TranslatedError(
+                errorCode = CODE_TOFU_ADMIN_KEY_MISMATCH,
+                userMessage = "$MSG_TOFU_ADMIN_KEY_MISMATCH (Lokal: ${unwrapped.pinnedFingerprint8}… · Server: ${unwrapped.serverFingerprint8}…)",
+                pinnedFingerprint8 = unwrapped.pinnedFingerprint8,
+                serverFingerprint8 = unwrapped.serverFingerprint8
+            )
+        }
         if (unwrapped is TeleportKeystoreVault.Companion.ClockNotSyncedException) {
             return TranslatedError(
                 errorCode = "CLOCK_NOT_SYNCED",
@@ -298,6 +326,17 @@ object TeleportErrorTranslator {
         }
 
         val rawMsg = unwrapped.localizedMessage ?: unwrapped.message ?: throwable.localizedMessage.orEmpty()
+        if (rawMsg.contains("TOFU violation", ignoreCase = true) && rawMsg.contains("admin_ed25519_pubkey", ignoreCase = true)) {
+            val match = TOFU_MISMATCH_PAIR_REGEX.find(rawMsg) ?: TOFU_MISMATCH_CHANGED_REGEX.find(rawMsg)
+            val pinnedFp = match?.groupValues?.getOrNull(1)?.let { TeleportKeystoreVault.formatShortFingerprint8(it) } ?: "—"
+            val serverFp = match?.groupValues?.getOrNull(2)?.let { TeleportKeystoreVault.formatShortFingerprint8(it) } ?: "—"
+            return TranslatedError(
+                errorCode = CODE_TOFU_ADMIN_KEY_MISMATCH,
+                userMessage = "$MSG_TOFU_ADMIN_KEY_MISMATCH (Lokal: ${pinnedFp}… · Server: ${serverFp}…)",
+                pinnedFingerprint8 = pinnedFp,
+                serverFingerprint8 = serverFp
+            )
+        }
         val parsedCode = extractErrorCode(rawMsg, null)
         if (parsedCode != null) {
             return translateApiError(
@@ -385,6 +424,7 @@ object TeleportErrorTranslator {
         var depth = 0
         while (depth < 6) {
             if (cur is TeleportWorkerApiException ||
+                cur is TeleportKeystoreVault.Companion.TofuAdminKeyMismatchException ||
                 cur is TeleportKeystoreVault.Companion.ClockNotSyncedException ||
                 cur is TeleportLocalCatalogDb.InsufficientStorageException ||
                 cur is SSLHandshakeException ||

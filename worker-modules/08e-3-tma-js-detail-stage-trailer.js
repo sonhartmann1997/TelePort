@@ -1394,6 +1394,16 @@
           return;
         }
 
+        // Auf TV / Lite-Geräten keinen versteckten YouTube-Iframe nach 320ms im Hintergrund vorladen:
+        // hält Hauptthread, RAM & Klick-Reaktion auf der Detailseite sofort frei (expliziter Klick auf „Trailer“ lädt direkt on-demand).
+        const isTvOrLiteNoBgPreload = Boolean(
+          (typeof window.isCurrentDeviceTvModeClient === "function" && window.isCurrentDeviceTvModeClient()) ||
+          (document.body && document.body.getAttribute("data-perf") === "lite")
+        );
+        if (isTvOrLiteNoBgPreload) {
+          return;
+        }
+
         // Im Hintergrund vorladen (nach 320ms), aber erst beim Tippen auf Hintergrund / Trailer einblenden!
         detailBgTeaserTimer = setTimeout(() => {
           if (typeof document !== "undefined" && document.hidden) return;
@@ -1940,14 +1950,15 @@
         }
 
         const nowMs = Date.now();
-        const animDurMs = isBounceLock ? DETAIL_BOUNCE_LOCK_COOLDOWN_MS : 420;
-        detailMomentumDrainActive = true;
+        const isTvInstantCurtain = Boolean(typeof window.isCurrentDeviceTvModeClient === "function" && window.isCurrentDeviceTvModeClient());
+        const animDurMs = isTvInstantCurtain ? 0 : (isBounceLock ? DETAIL_BOUNCE_LOCK_COOLDOWN_MS : 420);
+        detailMomentumDrainActive = !isTvInstantCurtain;
         detailMomentumDrainDir = goingToBody ? 1 : -1;
         detailMomentumDrainStartedAt = nowMs;
         detailMomentumDrainMinAbsDy = 0;
         detailLastWheelEventAt = nowMs;
-        detailSnapAnimatingUntil = nowMs + animDurMs;
-        detailScrollZeroLockUntil = (goingToBody && scrollTargetId && scrollTargetId !== "detailContentBodyEl")
+        detailSnapAnimatingUntil = animDurMs > 0 ? (nowMs + animDurMs) : 0;
+        detailScrollZeroLockUntil = (isTvInstantCurtain || (goingToBody && scrollTargetId && scrollTargetId !== "detailContentBodyEl"))
           ? 0
           : (nowMs + animDurMs + 40);
 
@@ -2012,6 +2023,9 @@
               }
             });
           }
+          if (typeof window._triggerDeferredDetailSeasonLoadClient === "function") {
+            window._triggerDeferredDetailSeasonLoadClient();
+          }
           if ((scrollTargetId === "detailCollectionSectionWrap" || scrollTargetId === "detailSimilarSectionWrap") && typeof window._triggerDetailBelowFoldNowClient === "function") {
             window._triggerDetailBelowFoldNowClient();
           }
@@ -2023,7 +2037,7 @@
             observeLazyCoversInContainerClient(bodyEl);
           }
           if (scrollTargetId && scrollTargetId !== "detailContentBodyEl") {
-            setTimeout(() => {
+            const runScrollToTarget = () => {
               const liveBackdrop = document.querySelector("#modalRoot .modal-backdrop");
               const targetEl = document.getElementById(scrollTargetId);
               if (!liveBackdrop || !targetEl || !detailCurtainCollapsed) return;
@@ -2038,12 +2052,17 @@
               const backdropRect = liveBackdrop.getBoundingClientRect();
               const targetRect = targetEl.getBoundingClientRect();
               const offsetTop = Math.max(0, liveBackdrop.scrollTop + (targetRect.top - backdropRect.top) - pendingCurtainH - (topBarH + miniH + 14));
-              if (typeof animateContainerScrollTopSmoothClient === "function") {
+              if (!isTvInstantCurtain && typeof animateContainerScrollTopSmoothClient === "function") {
                 animateContainerScrollTopSmoothClient(liveBackdrop, offsetTop, 320);
               } else {
                 liveBackdrop.scrollTop = offsetTop;
               }
-            }, 60);
+            };
+            if (isTvInstantCurtain) {
+              runScrollToTarget();
+            } else {
+              setTimeout(runScrollToTarget, 60);
+            }
           }
         } else {
           if (document.body) {

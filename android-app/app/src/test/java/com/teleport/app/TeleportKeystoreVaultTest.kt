@@ -311,4 +311,83 @@ class TeleportKeystoreVaultTest {
         val idObj3 = IsolatedAndroidTestRuntime.invokeUnwrapping(vault3, getDeviceIdentity)!!
         assertEquals(deviceId1, IsolatedAndroidTestRuntime.invokeUnwrapping(idObj3, getDeviceId) as String)
     }
+
+    @Test
+    fun testTofuAdminKeyMismatchThrowsTypedExceptionAndByoCredentialsTakePriority() {
+        val cl = IsolatedAndroidTestRuntime.newIsolatedClassLoader()
+        val vaultClass = cl.loadClass("com.teleport.app.TeleportKeystoreVault")
+        val mismatchExClass = cl.loadClass("com.teleport.app.TeleportKeystoreVault\$Companion\$TofuAdminKeyMismatchException")
+        val ctor = vaultClass.getConstructor(Context::class.java)
+        val pinOrVerify = IsolatedAndroidTestRuntime.findMethod(vaultClass, "pinOrVerifyTofuVaultConfig", 4)
+        val setCustomByo = IsolatedAndroidTestRuntime.findMethod(vaultClass, "setCustomTgApiCredentials", 2)
+        val getCustomByo = IsolatedAndroidTestRuntime.findMethod(vaultClass, "getCustomTgApiCredentials", 0)
+        val hasCustomByo = IsolatedAndroidTestRuntime.findMethod(vaultClass, "hasCustomTgApiCredentials", 0)
+        val resolveEffective = IsolatedAndroidTestRuntime.findMethod(vaultClass, "resolveEffectiveTdLibCredentials", 0)
+
+        val vault = ctor.newInstance(fakeContext)
+        val pubA = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        val pubB = "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBA"
+
+        // First TOFU pin succeeds: (adminEd25519PubkeyB64u, beaconChatId, apiId, apiHash)
+        IsolatedAndroidTestRuntime.invokeUnwrapping(
+            vault,
+            pinOrVerify,
+            pubA,
+            "-1001234567890",
+            111111,
+            "11111111111111111111111111111111"
+        )
+
+        // Second call with changed admin key must throw TofuAdminKeyMismatchException (never silently overwrite)
+        try {
+            IsolatedAndroidTestRuntime.invokeUnwrapping(
+                vault,
+                pinOrVerify,
+                pubB,
+                "-1001234567890",
+                111111,
+                "11111111111111111111111111111111"
+            )
+            fail("Expected TofuAdminKeyMismatchException on changed admin_ed25519_pubkey")
+        } catch (t: Throwable) {
+            assertTrue("Expected TofuAdminKeyMismatchException, got ${t.javaClass.name}", mismatchExClass.isInstance(t))
+            val pinnedFp = IsolatedAndroidTestRuntime.invokeUnwrapping(
+                t,
+                IsolatedAndroidTestRuntime.findMethod(mismatchExClass, "getPinnedFingerprint8", 0)
+            ) as String
+            val serverFp = IsolatedAndroidTestRuntime.invokeUnwrapping(
+                t,
+                IsolatedAndroidTestRuntime.findMethod(mismatchExClass, "getServerFingerprint8", 0)
+            ) as String
+            assertEquals(8, pinnedFp.length)
+            assertEquals(8, serverFp.length)
+            assertNotEquals(pinnedFp, serverFp)
+        }
+
+        // Verify BYO custom credential priority over server credentials
+        assertFalse(IsolatedAndroidTestRuntime.invokeUnwrapping(vault, hasCustomByo) as Boolean)
+        IsolatedAndroidTestRuntime.invokeUnwrapping(
+            vault,
+            setCustomByo,
+            222222,
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        )
+        assertTrue(IsolatedAndroidTestRuntime.invokeUnwrapping(vault, hasCustomByo) as Boolean)
+        val customPair = IsolatedAndroidTestRuntime.invokeUnwrapping(vault, getCustomByo) as Pair<*, *>
+        assertEquals(222222, customPair.first)
+        assertEquals("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", customPair.second)
+
+        val effective = IsolatedAndroidTestRuntime.invokeUnwrapping(vault, resolveEffective)!!
+        val effSourceObj = IsolatedAndroidTestRuntime.invokeUnwrapping(
+            effective,
+            IsolatedAndroidTestRuntime.findMethod(effective.javaClass, "getSource", 0)
+        )!!
+        val effId = IsolatedAndroidTestRuntime.invokeUnwrapping(
+            effective,
+            IsolatedAndroidTestRuntime.findMethod(effective.javaClass, "getApiId", 0)
+        ) as Int
+        assertEquals("CUSTOM", effSourceObj.toString())
+        assertEquals(222222, effId)
+    }
 }
+
