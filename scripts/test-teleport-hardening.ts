@@ -35,6 +35,24 @@ import { assembleWorkerFromModules, extractStaticTmaAssets } from './build-worke
 
 const CHUNK_200MB = 200 * 1024 * 1024; // 209_715_200 bytes
 
+function listWorkerModuleGroupFiles(prefix: string, baseDir: string = process.cwd()): string[] {
+  const dir = path.resolve(baseDir, 'worker-modules');
+  const files = fs
+    .readdirSync(dir)
+    .filter((f) => f.endsWith('.js') && f.startsWith(prefix))
+    .sort();
+  if (files.length === 0) {
+    throw new Error(`No worker-modules/*.js files found for prefix "${prefix}" in ${dir}`);
+  }
+  return files.map((f) => path.join(dir, f));
+}
+
+function readWorkerModuleGroup(prefix: string, baseDir: string = process.cwd()): string {
+  return listWorkerModuleGroupFiles(prefix, baseDir)
+    .map((p) => fs.readFileSync(p, 'utf8').trimEnd())
+    .join('\n\n');
+}
+
 async function testCrossChunkAes256CtrTs(): Promise<void> {
   const key = hexToBytes('603deb1015ca71be2b73aef0857d77811f352c073b6108d72d9810a30914dff4');
   const iv = hexToBytes('6bc1bee22e409f96e93d7e1172cb172a');
@@ -480,9 +498,8 @@ function testWorkflowSecretGuardUsesDashEAndWorkerModules(): void {
 
 function testWorkerAtomicCatalogBatchAndUserStateOcc(): void {
   const dbPath = path.resolve(process.cwd(), 'worker-modules/04-d1-database.js');
-  const corePath = path.resolve(process.cwd(), 'worker-modules/09-0-teleport-v1-core.js');
   const dbSrc = fs.readFileSync(dbPath, 'utf8');
-  const coreSrc = fs.readFileSync(corePath, 'utf8');
+  const coreSrc = readWorkerModuleGroup('09-0');
 
   // 1. Schema & idempotent ALTER coverage for new concurrency tables
   assert.ok(
@@ -583,8 +600,7 @@ function testWorkerAtomicCatalogBatchAndUserStateOcc(): void {
 }
 
 function testWorkerPairingKeyRotationAndChunkDeliveryRaces(): void {
-  const corePath = path.resolve(process.cwd(), 'worker-modules/09-0-teleport-v1-core.js');
-  const coreSrc = fs.readFileSync(corePath, 'utf8');
+  const coreSrc = readWorkerModuleGroup('09-0');
 
   // 1. Pairing lookup conditional atomic claim (prevents double-claim, enforces attempts cap & prevents reverting approved/expired sessions)
   assert.ok(
@@ -2866,7 +2882,7 @@ async function testPhase3WorkerD1OccAndBotBridgeHardening(): Promise<void> {
 
   // 8. Static Audit Guards (no pre-auth webhook clone, no unbounded request.json, neutralized $f, fail-closed D1 at-rest encrypt)
   {
-    const coreSrc = fs.readFileSync(path.resolve(process.cwd(), 'worker-modules/09-0-teleport-v1-core.js'), 'utf8');
+    const coreSrc = readWorkerModuleGroup('09-0');
     assert.ok(!coreSrc.includes('request.clone().json()'), 'Webhook path must not pre-buffer via request.clone().json()');
     assert.ok(!coreSrc.includes('await request.json()'), 'All non-admin V1 POST routes must use tpV1ReadJsonBodyLimited');
     assert.ok(
@@ -2889,7 +2905,7 @@ async function testPhase3WorkerD1OccAndBotBridgeHardening(): Promise<void> {
 
   // 9. Item 5 [MITTEL]: 09-0-teleport-v1-core.js bare-catch hardening
   {
-    const coreSrc = fs.readFileSync(path.resolve(process.cwd(), 'worker-modules/09-0-teleport-v1-core.js'), 'utf8');
+    const coreSrc = readWorkerModuleGroup('09-0');
     assert.ok(
       coreSrc.includes('[tpV1LookupIdempotentResponse] unexpected D1 error:') &&
         coreSrc.includes('[tpV1LookupIdempotentResponse] corrupted response_json:') &&
@@ -3284,7 +3300,7 @@ async function testPhase4WebTmaSwAndStudioUiHardening(): Promise<void> {
 
   // 3. Static + invariant checks across Web-TMA, tma-vault & Studio Simulators (Findings 1, 3, 5, 7, 8, 9, 11, 12, 13)
   {
-    const c08 = fs.readFileSync(path.resolve(process.cwd(), 'worker-modules/08c-tma-js-core-catalog.js'), 'utf8');
+    const c08 = readWorkerModuleGroup('08c');
     assert.ok(!c08.includes('"teleport-v1-local-vault"'), '08c must not fall back to hardcoded local vault seed constant');
     assert.ok(c08.includes('const TP_DEVICE_WRAP_KEY_IDB_NAME = "teleport_v1_device_wrap_keys"'), '08c must use non-extractable IDB wrap key');
     assert.ok(c08.includes('key_mode: keyMode'), '08c must persist key_mode for tma-vault.ts interoperability');
@@ -3298,13 +3314,13 @@ async function testPhase4WebTmaSwAndStudioUiHardening(): Promise<void> {
       'openExternalUrlSafe must enforce http(s) protocol allowlist'
     );
 
-    const d08 = fs.readFileSync(path.resolve(process.cwd(), 'worker-modules/08d-tma-js-hero-cinema-player.js'), 'utf8');
+    const d08 = readWorkerModuleGroup('08d');
     assert.ok(
       d08.includes('if (window.location.origin && window.location.origin !== "null" && ev.origin !== window.location.origin) return;'),
       '08d hero swipe listener must enforce same-origin check'
     );
 
-    const j08 = fs.readFileSync(path.resolve(process.cwd(), 'worker-modules/08j-tma-js-admin-diagnostics.js'), 'utf8');
+    const j08 = readWorkerModuleGroup('08j');
     assert.ok(
       !j08.includes('for (let i = 0; i < arr.length; i++) arr[i] = Math.floor(Math.random() * 256);'),
       'generateRandomWebhookPasswordClient must not fall back to Math.random()'
@@ -3332,15 +3348,9 @@ async function testPhase4WebTmaSwAndStudioUiHardening(): Promise<void> {
     assert.ok(runnerSrc.includes('event.origin !== window.location.origin'), 'TestRunnerModal must verify event.origin');
 
     // Verify all dynamic external <img> templates in worker-modules/08c..08j have referrerpolicy="no-referrer"
-    const tmaModules = [
-      'worker-modules/08c-tma-js-core-catalog.js',
-      'worker-modules/08d-tma-js-hero-cinema-player.js',
-      'worker-modules/08e-tma-js-detail-trailer.js',
-      'worker-modules/08f-tma-js-detail-modal-streams.js',
-      'worker-modules/08g-tma-js-corrections-wishlist.js',
-      'worker-modules/08i-tma-js-backup-review.js',
-      'worker-modules/08j-tma-js-admin-diagnostics.js',
-    ];
+    const tmaModules = ['08c', '08d', '08e', '08f', '08g', '08i', '08j'].flatMap((p) =>
+      listWorkerModuleGroupFiles(p).map((abs) => path.relative(process.cwd(), abs))
+    );
     for (const relPath of tmaModules) {
       const lines = fs.readFileSync(path.resolve(process.cwd(), relPath), 'utf8').split('\n');
       for (let i = 0; i < lines.length; i++) {
@@ -4249,7 +4259,7 @@ async function testRound24DeepHardening(): Promise<void> {
 
   // 2. Static Web/TMA & Vault checks (08c, 08d, 08e, 08f, tma-vault.ts)
   {
-    const c08 = fs.readFileSync(path.join(rootDir, 'worker-modules/08c-tma-js-core-catalog.js'), 'utf8');
+    const c08 = readWorkerModuleGroup('08c', rootDir);
     assert.ok(c08.includes('function isBlockedPrivateOrLocalImageHostClient('), '08c must block private/local image hosts');
     assert.ok(c08.includes('function normalizeSafePublicHttpsImageUrlClient('), '08c must normalize & validate public HTTPS image URLs');
     assert.ok(
@@ -4257,9 +4267,9 @@ async function testRound24DeepHardening(): Promise<void> {
       '08c must restrict data:image URIs to raster base64 formats (blocking SVG)'
     );
 
-    const d08 = fs.readFileSync(path.join(rootDir, 'worker-modules/08d-tma-js-hero-cinema-player.js'), 'utf8');
-    const e08 = fs.readFileSync(path.join(rootDir, 'worker-modules/08e-tma-js-detail-trailer.js'), 'utf8');
-    const f08 = fs.readFileSync(path.join(rootDir, 'worker-modules/08f-tma-js-detail-modal-streams.js'), 'utf8');
+    const d08 = readWorkerModuleGroup('08d', rootDir);
+    const e08 = readWorkerModuleGroup('08e', rootDir);
+    const f08 = readWorkerModuleGroup('08f', rootDir);
     assert.ok(d08.includes('function getYoutubeEmbedTargetOriginClient('), '08d must resolve exact YouTube embed origin');
     assert.ok(!/contentWindow\.postMessage\([^;\n]+,\s*["']\*["']\)/.test(d08), '08d must not use wildcard targetOrigin in YouTube postMessage');
     assert.ok(!/contentWindow\.postMessage\([^;\n]+,\s*["']\*["']\)/.test(e08), '08e must not use wildcard targetOrigin in YouTube postMessage');
@@ -4285,7 +4295,7 @@ async function testRound24DeepHardening(): Promise<void> {
 
   // 3. Worker Telegram Bot API fetch timeouts & bot-token redaction (static + VM dynamic test)
   {
-    const core09 = fs.readFileSync(path.join(rootDir, 'worker-modules/09-0-teleport-v1-core.js'), 'utf8');
+    const core09 = readWorkerModuleGroup('09-0', rootDir);
     const guards091 = fs.readFileSync(path.join(rootDir, 'worker-modules/09-1-teleport-v14-guards.js'), 'utf8');
     assert.ok(core09.includes('function tpV1TimeoutSignal('), '09-0 must define tpV1TimeoutSignal');
     assert.ok(core09.includes('function tpV1RedactBotToken('), '09-0 must define tpV1RedactBotToken');
@@ -4458,7 +4468,7 @@ async function testRound25DeepHardening(): Promise<void> {
       'copyMessagesBatch catch error must be redacted'
     );
 
-    const webhookJs = fs.readFileSync(path.join(rootDir, 'worker-modules/07-webhook-callbacks.js'), 'utf8');
+    const webhookJs = readWorkerModuleGroup('07', rootDir);
     assert.ok(
       webhookJs.includes('redactTelegramBotTokens(err?.message || "Netzwerkfehler")'),
       'Webhook forwardMessage catch error must be redacted'
@@ -4786,7 +4796,7 @@ async function testRound27TmaIosErrorAndSecurityHardening(): Promise<void> {
     );
   }
 
-  const mod08e = fs.readFileSync(path.join(rootDir, 'worker-modules/08e-tma-js-detail-trailer.js'), 'utf8');
+  const mod08e = readWorkerModuleGroup('08e', rootDir);
   for (const code of requiredErrorCodes) {
     assert.ok(mod08e.includes(code), `08e-tma-js-detail-trailer.js must explicitly handle ${code}`);
   }
@@ -4978,7 +4988,7 @@ async function testRound27TmaIosErrorAndSecurityHardening(): Promise<void> {
     for (let i = startLineIdx; i < lines.length; i++) {
       const line = lines[i];
       if (!/(?<!\\)(?:\\\\)*\$\{/.test(line)) continue;
-      if (file === '08c-tma-js-core-catalog.js' && i <= 14) {
+      if ((file === '08c-tma-js-core-catalog.js' || file.startsWith('08c-1-')) && i <= 14) {
         assert.ok(
           line.includes('replace(/</g'),
           `08c bootstrap interpolation on line ${i + 1} must escape "<" against </script> breakout`
@@ -4996,9 +5006,9 @@ async function testRound27TmaIosErrorAndSecurityHardening(): Promise<void> {
   );
 
   const mod08a = fs.readFileSync(path.join(workerModulesDir, '08a-tma-auth-shell.js'), 'utf8');
-  const mod08b = fs.readFileSync(path.join(workerModulesDir, '08b-tma-css-hero-player.js'), 'utf8');
-  const mod08c = fs.readFileSync(path.join(workerModulesDir, '08c-tma-js-core-catalog.js'), 'utf8');
-  const mod08f = fs.readFileSync(path.join(workerModulesDir, '08f-tma-js-detail-modal-streams.js'), 'utf8');
+  const mod08b = readWorkerModuleGroup('08b', rootDir);
+  const mod08c = readWorkerModuleGroup('08c', rootDir);
+  const mod08f = readWorkerModuleGroup('08f', rootDir);
   const mod09 = fs.readFileSync(path.join(workerModulesDir, '09-tma-api-worker-export.js'), 'utf8');
 
   assert.ok(mod08a.includes('viewport-fit=cover') && mod08a.includes('env(safe-area-inset-top, 0px)'), '08a must set viewport-fit=cover and safe-area-inset defaults');
@@ -5770,7 +5780,7 @@ function testItem8AndroidPreNtpCascadeAndBridgeHardening(): void {
 async function testItem9WorkerBotFailoverAndBestEffortLogging(): Promise<void> {
   const rootDir = path.resolve(process.cwd());
   const guards091 = fs.readFileSync(path.join(rootDir, 'worker-modules', '09-1-teleport-v14-guards.js'), 'utf8');
-  const core090 = fs.readFileSync(path.join(rootDir, 'worker-modules', '09-0-teleport-v1-core.js'), 'utf8');
+  const core090 = readWorkerModuleGroup('09-0', rootDir);
 
   // 1. Static invariants: no silent catch {} in Item 9 targets & token redaction present
   assert.ok(
@@ -6455,8 +6465,8 @@ async function testItem13BrowserSyncCursorGuardAndAutoResync(): Promise<void> {
   const rootDir = path.resolve(process.cwd());
   const keyringSrc = fs.readFileSync(path.join(rootDir, 'src', 'crypto', 'teleport-keyring.ts'), 'utf8');
   const syncSrc = fs.readFileSync(path.join(rootDir, 'src', 'catalog', 'teleport-catalog-sync.ts'), 'utf8');
-  const coreCatalogJs = fs.readFileSync(path.join(rootDir, 'worker-modules', '08c-tma-js-core-catalog.js'), 'utf8');
-  const diagJs = fs.readFileSync(path.join(rootDir, 'worker-modules', '08j-tma-js-admin-diagnostics.js'), 'utf8');
+  const coreCatalogJs = readWorkerModuleGroup('08c', rootDir);
+  const diagJs = readWorkerModuleGroup('08j', rootDir);
 
   // 1. Static UI & Zero-Leak invariants
   assert.ok(
@@ -6756,8 +6766,8 @@ async function testItem14VipStreamsZeroKnowledgeAndFallbackHardening(): Promise<
   }
 
   // 2. Client module verification: Zero-Knowledge priority, onlyVip=1 fallback, empty-catalog UX, and zero unsafe HTML sinks
-  const coreSrc = fs.readFileSync(path.resolve(process.cwd(), 'worker-modules/08c-tma-js-core-catalog.js'), 'utf8');
-  const detailSrc = fs.readFileSync(path.resolve(process.cwd(), 'worker-modules/08e-tma-js-detail-trailer.js'), 'utf8');
+  const coreSrc = readWorkerModuleGroup('08c');
+  const detailSrc = readWorkerModuleGroup('08e');
 
   for (const [name, src] of [
     ['08c-tma-js-core-catalog.js', coreSrc],
@@ -6971,10 +6981,10 @@ async function testItem15UnpairedBrowserOnboardingAndCallSuppression(): Promise<
   );
 
   // 4. Static & VM verification of 08c offline QR SVG, 1-2-3 Start Card, 08k tv-sync suppression, 08a fast-reject, and 08j boot fix
-  const coreSrc = fs.readFileSync(path.resolve(process.cwd(), 'worker-modules/08c-tma-js-core-catalog.js'), 'utf8');
+  const coreSrc = readWorkerModuleGroup('08c');
   const authShellSrc = fs.readFileSync(path.resolve(process.cwd(), 'worker-modules/08a-tma-auth-shell.js'), 'utf8');
-  const spatialSrc = fs.readFileSync(path.resolve(process.cwd(), 'worker-modules/08k-tma-js-spatial-navigation.js'), 'utf8');
-  const adminDiagSrc = fs.readFileSync(path.resolve(process.cwd(), 'worker-modules/08j-tma-js-admin-diagnostics.js'), 'utf8');
+  const spatialSrc = readWorkerModuleGroup('08k');
+  const adminDiagSrc = readWorkerModuleGroup('08j');
   const vaultSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/mtproto/tma-vault.ts'), 'utf8');
 
   assert.ok(
@@ -7035,9 +7045,9 @@ async function testItem15UnpairedBrowserOnboardingAndCallSuppression(): Promise<
 }
 
 async function testItem16CalmStartupAndSettingsAmpelUx(): Promise<void> {
-  const coreSrc = fs.readFileSync(path.resolve(process.cwd(), 'worker-modules/08c-tma-js-core-catalog.js'), 'utf8');
-  const streamsSrc = fs.readFileSync(path.resolve(process.cwd(), 'worker-modules/08f-tma-js-detail-modal-streams.js'), 'utf8');
-  const settingsSrc = fs.readFileSync(path.resolve(process.cwd(), 'worker-modules/08g-tma-js-corrections-wishlist.js'), 'utf8');
+  const coreSrc = readWorkerModuleGroup('08c');
+  const streamsSrc = readWorkerModuleGroup('08f');
+  const settingsSrc = readWorkerModuleGroup('08g');
   const vaultSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/mtproto/tma-vault.ts'), 'utf8');
 
   // 1. No unsolicited TMDB-Fallback modal on startup / detail open
@@ -7103,9 +7113,9 @@ async function testItem16CalmStartupAndSettingsAmpelUx(): Promise<void> {
 
 async function testItem17ZeroLeakLocalCatalogSearchAndFts5Hardening(): Promise<void> {
   const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-  const mod08c = fs.readFileSync(path.join(repoRoot, 'worker-modules/08c-tma-js-core-catalog.js'), 'utf8');
-  const mod08d = fs.readFileSync(path.join(repoRoot, 'worker-modules/08d-tma-js-hero-cinema-player.js'), 'utf8');
-  const mod08e = fs.readFileSync(path.join(repoRoot, 'worker-modules/08e-tma-js-detail-trailer.js'), 'utf8');
+  const mod08c = readWorkerModuleGroup('08c', repoRoot);
+  const mod08d = readWorkerModuleGroup('08d', repoRoot);
+  const mod08e = readWorkerModuleGroup('08e', repoRoot);
   const localCatalogKt = fs.readFileSync(
     path.join(repoRoot, 'android-app/app/src/main/java/com/teleport/app/TeleportLocalCatalogDb.kt'),
     'utf8',

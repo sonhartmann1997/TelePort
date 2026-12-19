@@ -1,0 +1,3006 @@
+      async function repairTeleportPlaybackReadyClient(btnEl) {
+        const origNodes = btnEl ? Array.from(btnEl.childNodes).map((n) => n.cloneNode(true)) : [];
+        if (btnEl) {
+          btnEl.disabled = true;
+          btnEl.textContent = "⏳ Prüfe…";
+        }
+        try {
+          if (typeof refreshServerTgApiConfigStatusClient === "function") {
+            await refreshServerTgApiConfigStatusClient(true);
+          }
+          if (!window.TelePortNative && typeof ensureTelePortWebPlayReadyClient === "function") {
+            if (typeof isTelePortServiceWorkerEnvironmentSupportedClient === "function" && isTelePortServiceWorkerEnvironmentSupportedClient()) {
+              await ensureTelePortWebPlayReadyClient(3500);
+            }
+          }
+          const stNow = getTeleportSystemStatusClient();
+          refreshTeleportStatusAmpelBannerClient();
+          if (stNow.playbackReady) {
+            showHudToast("✅ Wiedergabe ist startklar.");
+          } else if (stNow.playbackReason === "needs_api_wizard" && typeof openTgApiSetupWizardClient === "function") {
+            openTgApiSetupWizardClient({ reason: "settings" });
+          } else if (stNow.playbackReason === "sw_unsupported" && typeof showTelePortBrowserStreamRequiredDialogClient === "function") {
+            showTelePortBrowserStreamRequiredDialogClient();
+          } else if (stNow.playbackReason === "needs_account" || stNow.playbackReason === "needs_tdlib_login") {
+            openTeleportTelegramLoginDirectClient();
+          }
+        } catch (_err) {
+          refreshTeleportStatusAmpelBannerClient();
+        } finally {
+          if (btnEl) {
+            btnEl.disabled = false;
+            if (origNodes.length) btnEl.replaceChildren(...origNodes);
+          }
+        }
+      }
+
+      function refreshTeleportStatusAmpelBannerClient() {
+        const curFocused = (typeof currentSpatialEl !== "undefined" && currentSpatialEl && currentSpatialEl.isConnected)
+          ? currentSpatialEl
+          : (document.activeElement && document.activeElement !== document.body ? document.activeElement : null);
+        const settingsCard = document.getElementById("tpStatusAmpelSettingsCard");
+        const wasFocusedInSettings = Boolean(curFocused && settingsCard && settingsCard.contains(curFocused));
+        const settingsFocusOnclick = wasFocusedInSettings ? (curFocused.getAttribute("onclick") || "") : "";
+        if (settingsCard && settingsCard.parentNode) {
+          settingsCard.replaceWith(tpBuildSafeFragmentFromTrustedTemplateClient(renderTeleportStatusAmpelHtmlClient({ bannerMode: false })));
+        }
+        const mount = document.getElementById("tpStatusAmpelBannerMount");
+        const wasFocusedInMount = Boolean(curFocused && mount && mount.contains(curFocused));
+        const mountFocusOnclick = wasFocusedInMount ? (curFocused.getAttribute("onclick") || "") : "";
+        if (mount) {
+          // Im Einstellungs-Tab selbst wird die vollständige Ampel angezeigt – dort kein doppeltes Banner
+          if (state && state.currentView === "settings") {
+            tpClearElClient(mount);
+          } else {
+            tpMountSafeTemplateClient(mount, renderTeleportStatusAmpelHtmlClient({ bannerMode: true }));
+          }
+        }
+        syncDeviceOnboardingAutoCheckClient();
+        if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
+          invalidateSpatialVisibleFocusablesCache();
+        }
+        if (typeof jumpSpatialFocus === "function") {
+          if (wasFocusedInSettings) {
+            const freshCard = document.getElementById("tpStatusAmpelSettingsCard");
+            const btns = freshCard ? Array.from(freshCard.querySelectorAll("button:not(:disabled)")) : [];
+            const target = btns.find(b => settingsFocusOnclick && b.getAttribute("onclick") === settingsFocusOnclick) || btns[0] || null;
+            if (target) jumpSpatialFocus(target, false);
+          } else if (wasFocusedInMount && mount && mount.firstElementChild) {
+            const btns = Array.from(mount.querySelectorAll("button:not(:disabled)"));
+            const target = btns.find(b => mountFocusOnclick && b.getAttribute("onclick") === mountFocusOnclick) || btns[0] || null;
+            if (target) jumpSpatialFocus(target, false);
+          }
+        }
+      }
+
+      let _tpCacheReloadInFlight = false;
+      async function reloadTeleportUiCacheAndCatalogClient(btnEl) {
+        if (_tpCacheReloadInFlight) {
+          showHudToast("⏳ Cache & Katalog werden bereits neu geladen…");
+          return;
+        }
+        _tpCacheReloadInFlight = true;
+        const origNodes = btnEl ? Array.from(btnEl.childNodes).map((n) => n.cloneNode(true)) : [];
+        if (btnEl) {
+          btnEl.disabled = true;
+          btnEl.textContent = "⏳ Lade neu…";
+        }
+        try {
+          // 1. Nur flüchtige UI-/Karten-Caches im Speicher und localStorage leeren (NIEMALS Login/Session/Schlüssel!)
+          try { if (typeof clientDetailsCache !== "undefined" && clientDetailsCache && typeof clientDetailsCache.clear === "function") clientDetailsCache.clear(); } catch (_e) {}
+          try { if (typeof clientSeasonCache !== "undefined" && clientSeasonCache && typeof clientSeasonCache.clear === "function") clientSeasonCache.clear(); } catch (_e) {}
+          try { if (typeof clientSimilarCache !== "undefined" && clientSimilarCache && typeof clientSimilarCache.clear === "function") clientSimilarCache.clear(); } catch (_e) {}
+          try { window._lastAdminOverviewCache = null; } catch (_e) {}
+          try { localStorage.removeItem("tma_details_cache_v1"); } catch (_e) {}
+          try { localStorage.removeItem("tma_cover_heal_v1"); } catch (_e) {}
+          try { localStorage.removeItem("tma_discover_cache_v1"); } catch (_e) {}
+
+          // 2. Service-Worker & Browser-Cache-Storage leeren (ohne IndexedDB / Keyring anzutasten)
+          try {
+            if (navigator.serviceWorker && navigator.serviceWorker.controller) {
+              navigator.serviceWorker.controller.postMessage({ type: "TP_CLEAR_UI_CACHE" });
+            }
+          } catch (_e) {}
+          try {
+            if (typeof window.caches !== "undefined" && window.caches && typeof window.caches.keys === "function") {
+              const keys = await window.caches.keys();
+              await Promise.all(keys.map((k) => window.caches.delete(k).catch(() => false)));
+            }
+          } catch (_e) {}
+
+          // 3. Android WebView UI-Cache leeren (behält Keystore & lokale DB)
+          try {
+            if (window.TelePortNative && typeof window.TelePortNative.clearWebViewUiCache === "function") {
+              window.TelePortNative.clearWebViewUiCache();
+            }
+          } catch (_e) {}
+
+          // 4. Frischen Delta-Sync anstoßen
+          let syncSummary = "";
+          if (window.TelePortCatalog && typeof window.TelePortCatalog.syncCatalogDelta === "function") {
+            const syncRes = await window.TelePortCatalog.syncCatalogDelta({ forceFull: false });
+            if (syncRes && syncRes.offline) {
+              window._tpLastWorkerOffline = true;
+              syncSummary = "🟠 Offline-Modus: UI-Cache geleert, lokale Katalogdaten bleiben aktiv.";
+            } else if (syncRes && syncRes.ok) {
+              window._tpLastWorkerOffline = false;
+              const upserts = Number(syncRes.upserted || 0);
+              const totalNow = typeof window.TelePortCatalog.getAllCatalogItems === "function"
+                ? window.TelePortCatalog.getAllCatalogItems().length
+                : 0;
+              syncSummary = "✅ UI-Cache geleert & Delta-Sync fertig (" + upserts + " aktualisiert · " + totalNow + " Titel bereit).";
+            } else {
+              const errMsg = syncRes && syncRes.error ? String(syncRes.error) : "Katalog-Synchronisierung konnte nicht abgeschlossen werden.";
+              showHudToast("⚠️ UI-Cache geleert, aber Delta-Sync meldete einen Fehler: " + errMsg);
+              refreshTeleportStatusAmpelBannerClient();
+              return;
+            }
+          } else {
+            syncSummary = "✅ UI-Cache geleert – lade Ansicht neu…";
+          }
+
+          window._tpStatusBannerDismissed = false;
+          refreshTeleportStatusAmpelBannerClient();
+          showHudToast(syncSummary);
+
+          // Aktuelle Ansicht sanft aktualisieren
+          if (state && state.currentView === "settings" && typeof loadSettingsView === "function") {
+            await loadSettingsView();
+          } else if (state && state.currentView === "admin" && typeof loadAdminPanelView === "function") {
+            await loadAdminPanelView(true);
+          } else if (typeof loadDiscover === "function") {
+            await loadDiscover(state?.type || "m", state?.genre || "all", state?.mode || "trend", state?.sort || "pop_desc");
+          }
+        } catch (err) {
+          showHudToast("⚠️ Cache & Katalog konnten nicht neu geladen werden: " + (err?.message || "Netzwerk- oder Browserfehler"));
+        } finally {
+          _tpCacheReloadInFlight = false;
+          if (btnEl) {
+            btnEl.disabled = false;
+            if (origNodes.length) btnEl.replaceChildren(...origNodes);
+          }
+        }
+      }
+
+      let _tpFullCatalogResyncInFlight = false;
+      async function forceFullTeleportCatalogResyncClient(btnEl) {
+        if (_tpFullCatalogResyncInFlight) {
+          showHudToast("⏳ Vollständige Katalog-Synchronisierung läuft bereits…");
+          return;
+        }
+        _tpFullCatalogResyncInFlight = true;
+        const origNodes = btnEl ? Array.from(btnEl.childNodes).map((n) => n.cloneNode(true)) : [];
+        if (btnEl) {
+          btnEl.disabled = true;
+          btnEl.textContent = "⏳ Synchronisiere ab 0…";
+        }
+        try {
+          if (!window.TelePortCatalog) {
+            showHudToast("⚠️ Katalog-Modul ist noch nicht bereit. Bitte kurz warten und erneut versuchen.");
+            return;
+          }
+          window._tpStatusBannerDismissed = false;
+          const syncRes = typeof window.TelePortCatalog.fullResyncCatalog === "function"
+            ? await window.TelePortCatalog.fullResyncCatalog()
+            : await window.TelePortCatalog.syncCatalogDelta({ forceFull: true });
+
+          if (syncRes && syncRes.blockedByMissingKey) {
+            showHudToast("🔑 Katalog-Schlüssel fehlt noch auf diesem Gerät – bitte zuerst Schlüssel importieren oder Gerät koppeln.");
+            return { ok: false, blockedByMissingKey: true, totalNow: 0 };
+          } else if (syncRes && syncRes.offline) {
+            window._tpLastWorkerOffline = true;
+            showHudToast("🟠 Offline-Modus: Server nicht erreichbar – lokaler Katalog bleibt unverändert.");
+          } else if (syncRes && syncRes.ok) {
+            window._tpLastWorkerOffline = false;
+            const totalNow = typeof window.TelePortCatalog.getAllCatalogItems === "function"
+              ? window.TelePortCatalog.getAllCatalogItems().length
+              : Number(syncRes.totalLocal || 0);
+            showHudToast("✅ Katalog vollständig neu synchronisiert (" + totalNow + " Titel lokal entschlüsselt).");
+          } else {
+            const errMsg = syncRes && syncRes.error ? String(syncRes.error) : "Voll-Sync fehlgeschlagen.";
+            showHudToast("⚠️ Katalog-Neu-Sync meldete einen Fehler: " + errMsg);
+          }
+
+          refreshTeleportStatusAmpelBannerClient();
+          if (state && state.currentView === "settings" && typeof loadSettingsView === "function") {
+            await loadSettingsView();
+          } else if (state && state.currentView === "admin" && typeof loadAdminPanelView === "function") {
+            await loadAdminPanelView(true);
+          } else if (state && state.isSearchMode && state.searchQuery && typeof runSearch === "function") {
+            await runSearch(Boolean(state.bypassFilters), state.searchQuery, state.searchScope || "all", false, 1);
+          } else if (typeof loadDiscover === "function") {
+            await loadDiscover(state?.type || "m", state?.genreId || "all", state?.mode || "trend", state?.sort || "default");
+          }
+          return {
+            ok: Boolean(syncRes && syncRes.ok),
+            blockedByMissingKey: Boolean(syncRes && syncRes.blockedByMissingKey),
+            totalNow: getLocalTeleportCatalogCountClient()
+          };
+        } catch (err) {
+          showHudToast("⚠️ Vollständiger Katalog-Sync fehlgeschlagen: " + (err?.message || "Netzwerk- oder Browserfehler"));
+          return { ok: false, blockedByMissingKey: false, totalNow: getLocalTeleportCatalogCountClient() };
+        } finally {
+          _tpFullCatalogResyncInFlight = false;
+          if (btnEl) {
+            btnEl.disabled = false;
+            if (origNodes.length) btnEl.replaceChildren(...origNodes);
+          }
+        }
+      }
+
+      const TP_LOCAL_SEARCH_DEBOUNCE_MS = 150;
+      const TP_CATALOG_RENDER_CHUNK_SIZE = 40;
+
+      function getLocalTeleportCatalogCountClient() {
+        let activeCount = 0;
+        try {
+          if (typeof window !== "undefined" && window.TelePortCatalog) {
+            if (typeof window.TelePortCatalog.getLocalCatalogTotalCount === "function") {
+              const totalCnt = Number(window.TelePortCatalog.getLocalCatalogTotalCount() || 0);
+              if (Number.isFinite(totalCnt) && totalCnt > activeCount) activeCount = totalCnt;
+            }
+            const items = typeof window.TelePortCatalog.getAllCatalogItems === "function"
+              ? window.TelePortCatalog.getAllCatalogItems()
+              : (typeof window.TelePortCatalog.getAllLocalCatalogItems === "function"
+                  ? window.TelePortCatalog.getAllLocalCatalogItems()
+                  : null);
+            if (Array.isArray(items)) {
+              let mapActive = 0;
+              for (let i = 0; i < items.length; i++) {
+                if (items[i] && !items[i].is_deleted) mapActive++;
+              }
+              if (mapActive > activeCount) activeCount = mapActive;
+            }
+          }
+          if (typeof window !== "undefined" && window.TelePortNative && typeof window.TelePortNative.getNativeAuthStatus === "function") {
+            const rawNative = window.TelePortNative.getNativeAuthStatus();
+            if (rawNative) {
+              const parsedNative = JSON.parse(rawNative);
+              const nativeCnt = Number(parsedNative && parsedNative.catalog_count || 0);
+              if (Number.isFinite(nativeCnt) && nativeCnt > activeCount) activeCount = nativeCnt;
+            }
+          }
+        } catch (_e) {}
+        return activeCount;
+      }
+
+      function isStrictLocalCatalogSearchActiveClient() {
+        return getLocalTeleportCatalogCountClient() > 0;
+      }
+
+      function buildEmptySearchWishBoardBtnHtmlClient(queryText) {
+        const cleanQ = String(queryText || "").trim();
+        if (!cleanQ) return "";
+        return '<button type="button" id="tpEmptySearchWishBtn" class="btn green" data-wish-query="' + esc(cleanQ) + '" onclick="submitSearchQueryToWishBoardClient(this.dataset.wishQuery, this)">' +
+          'Diesen Film aufs ❤️ Wunsch-Board setzen' +
+        '</button>';
+      }
+
+      let _tpWishSubmitInFlight = false;
+
+      async function submitSearchQueryToWishBoardClient(rawQuery, btnEl) {
+        const cleanQuery = String(rawQuery || (state && state.searchQuery) || "").trim().slice(0, 180);
+        if (!cleanQuery) {
+          if (typeof showHudToast === "function") showHudToast("⚠️ Bitte zuerst einen Titel eingeben.");
+          return { ok: false, error: "EMPTY_QUERY" };
+        }
+        if (_tpWishSubmitInFlight) return { ok: false, error: "IN_FLIGHT" };
+        _tpWishSubmitInFlight = true;
+        const origText = btnEl ? String(btnEl.textContent || "") : "";
+        if (btnEl) {
+          btnEl.disabled = true;
+          btnEl.textContent = "⏳ Verschlüssele & sende ans Wunsch-Board…";
+        }
+        try {
+          const scope = String((state && state.searchScope) || "all").toLowerCase();
+          const mediaType = (scope === "s" || scope === "tv" || scope === "series")
+            ? "tv"
+            : ((scope === "m" || scope === "movie") ? "movie" : "movie");
+
+          // Native Android/Fire TV WebView path: Live-App-Key remains strictly inside AndroidKeyStore/TEE!
+          if (
+            typeof window !== "undefined" &&
+            window.TelePortNative &&
+            typeof window.TelePortNative.submitEncryptedWish === "function"
+          ) {
+            const rawNativeRes = window.TelePortNative.submitEncryptedWish(cleanQuery, mediaType);
+            const parsedNative = JSON.parse(rawNativeRes || "{}");
+            if (parsedNative && parsedNative.ok) {
+              if (btnEl) {
+                btnEl.disabled = true;
+                btnEl.textContent = "✅ Aufs ❤️ Wunsch-Board gesetzt!";
+              }
+              if (typeof showHudToast === "function") {
+                showHudToast("❤️ „" + cleanQuery + "“ wurde E2E-verschlüsselt aufs Wunsch-Board gesetzt!");
+              }
+              return parsedNative;
+            }
+            const errCode = String((parsedNative && parsedNative.error) || "WISH_SUBMIT_FAILED");
+            throw new Error(errCode);
+          }
+
+          const kr = typeof window !== "undefined" ? window.TelePortKeyring : null;
+          const tpCrypto = typeof window !== "undefined" ? window.TelePortCrypto : null;
+          if (!kr || typeof kr.getLiveAppKey !== "function" || !tpCrypto) {
+            throw new Error("NO_LIVE_APP_KEY");
+          }
+          const encryptV2Fn = typeof tpCrypto.encryptGcmV2 === "function"
+            ? (keyBytes, plainStr, aad, bucket) => tpCrypto.encryptGcmV2(keyBytes, plainStr, aad, bucket)
+            : (typeof tpCrypto.encryptGcmV2Envelope === "function"
+                ? (keyBytes, plainStr, aad, bucket) => tpCrypto.encryptGcmV2Envelope(plainStr, keyBytes, aad, bucket)
+                : null);
+          if (!encryptV2Fn) {
+            throw new Error("CRYPTO_V2_UNAVAILABLE");
+          }
+
+          let keyObj = null;
+          try {
+            keyObj = kr.getLiveAppKey();
+          } catch (_keyErr) {
+            throw new Error("NO_LIVE_APP_KEY");
+          }
+          if (!keyObj || !keyObj.keyBytes || keyObj.keyBytes.length !== 32) {
+            throw new Error("NO_LIVE_APP_KEY");
+          }
+
+          const rand12 = new Uint8Array(12);
+          if (typeof crypto !== "undefined" && typeof crypto.getRandomValues === "function") {
+            crypto.getRandomValues(rand12);
+          } else {
+            throw new Error("CSPRNG_UNAVAILABLE");
+          }
+          let randHex = "";
+          for (let i = 0; i < rand12.length; i++) {
+            randHex += rand12[i].toString(16).padStart(2, "0");
+          }
+          const wishId = "w_" + randHex;
+          const keyVersion = Number(keyObj.keyVersion || 1);
+          const aad = "v2|media_wishes|" + wishId + "|" + keyVersion;
+          const payloadJson = JSON.stringify({
+            title: cleanQuery,
+            media_type: mediaType,
+            created_at: Date.now()
+          });
+          const keyCopy = new Uint8Array(keyObj.keyBytes);
+          let encryptedWishB64u = "";
+          try {
+            encryptedWishB64u = await encryptV2Fn(keyCopy, payloadJson, aad, 1024);
+          } finally {
+            keyCopy.fill(0);
+          }
+
+          const workerOriginBase = (__TMA_BOOT && __TMA_BOOT.workerOrigin)
+            ? String(__TMA_BOOT.workerOrigin).replace(/\\/+$/, "")
+            : (typeof location !== "undefined" ? location.origin : "");
+          let resData = null;
+          let httpStatus = 0;
+          if (typeof kr.fetchWithKeyringAuth === "function") {
+            const resp = await kr.fetchWithKeyringAuth("/api/wishes", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                wish_id: wishId,
+                key_version: keyVersion,
+                encrypted_wish_b64u: encryptedWishB64u
+              })
+            });
+            httpStatus = Number(resp && resp.status || 0);
+            resData = await resp.json().catch(() => null);
+          } else {
+            resData = await apiFetchJson(workerOriginBase + "/api/wishes", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                wish_id: wishId,
+                key_version: keyVersion,
+                encrypted_wish_b64u: encryptedWishB64u
+              })
+            });
+            httpStatus = resData && resData.ok ? 200 : Number((resData && resData._httpStatus) || 400);
+          }
+
+          if (resData && resData.ok) {
+            if (btnEl) {
+              btnEl.disabled = true;
+              btnEl.textContent = "✅ Aufs ❤️ Wunsch-Board gesetzt!";
+            }
+            if (typeof showHudToast === "function") {
+              showHudToast("❤️ „" + cleanQuery + "“ wurde E2E-verschlüsselt aufs Wunsch-Board gesetzt!");
+            }
+            return resData;
+          }
+          const serverErr = String((resData && resData.error) || ("HTTP_" + httpStatus));
+          throw new Error(serverErr);
+        } catch (err) {
+          const code = String((err && err.message) || "");
+          let friendly = "⚠️ Wunsch konnte gerade nicht übermittelt werden.";
+          if (code === "WISH_WEEKLY_LIMIT_REACHED") {
+            friendly = "ℹ️ Wochenlimit erreicht (max. 5 offene Wünsche pro Woche).";
+          } else if (code === "GUEST_WRITE_FORBIDDEN") {
+            friendly = "🔒 Gäste können keine Einträge aufs Wunsch-Board setzen.";
+          } else if (code === "NO_LIVE_APP_KEY") {
+            friendly = "🔑 Bitte zuerst deinen Film-Schlüssel einrichten, um verschlüsselte Wünsche zu senden.";
+          } else if (code === "UNAUTHORIZED" || code === "HTTP_401") {
+            friendly = "🔒 Bitte zuerst anmelden, um einen Wunsch ans Wunsch-Board zu senden.";
+          }
+          if (btnEl) {
+            btnEl.disabled = false;
+            btnEl.textContent = origText || "Diesen Film aufs ❤️ Wunsch-Board setzen";
+          }
+          if (typeof showHudToast === "function") showHudToast(friendly);
+          return { ok: false, error: code || "WISH_SUBMIT_FAILED" };
+        } finally {
+          _tpWishSubmitInFlight = false;
+        }
+      }
+
+      function hasTelePortV1PlayableSourcesClient(entry) {
+        if (!entry || typeof entry !== "object") return false;
+        if (entry.is_deleted) return false;
+        const meta = (entry.meta && typeof entry.meta === "object") ? entry.meta : {};
+        const tmdbId = Number(entry.tmdb_id || meta.tmdb_id || 0);
+        if (!Number.isFinite(tmdbId) || tmdbId <= 0) return false;
+        if (
+          meta.has_sources === false ||
+          meta.has_streams === false ||
+          meta.playable === false ||
+          meta.hasVipStreams === false
+        ) {
+          return false;
+        }
+        const epIdx = (meta.episodes_index && typeof meta.episodes_index === "object") ? meta.episodes_index : null;
+        let hasIndexedEpisodes = false;
+        if (epIdx) {
+          const epKeys = Object.keys(epIdx);
+          for (let i = 0; i < epKeys.length; i++) {
+            const arr = epIdx[epKeys[i]];
+            if (Array.isArray(arr) && arr.length > 0) {
+              hasIndexedEpisodes = true;
+              break;
+            }
+          }
+          if (epKeys.length > 0 && !hasIndexedEpisodes && !(Number(meta.source_count) > 0) && !(Number(meta.stream_count) > 0)) {
+            return false;
+          }
+        }
+        if (meta.source_count !== undefined && meta.source_count !== null && Number(meta.source_count) <= 0 && !hasIndexedEpisodes) {
+          return false;
+        }
+        if (meta.stream_count !== undefined && meta.stream_count !== null && Number(meta.stream_count) <= 0 && !hasIndexedEpisodes) {
+          return false;
+        }
+        if (Array.isArray(meta.sources) && meta.sources.length === 0 && !hasIndexedEpisodes) {
+          return false;
+        }
+        return true;
+      }
+
+      async function triggerVipCatalogLoadOrKeySetupClient(btnEl) {
+        try {
+          const status = getTeleportSystemStatusClient();
+          if (!status || !status.keyReady) {
+            openTeleportKeySetupDirectClient();
+            return;
+          }
+          const res = await forceFullTeleportCatalogResyncClient(btnEl);
+          if (res && res.blockedByMissingKey) {
+            openTeleportKeySetupDirectClient();
+          }
+        } catch (_e) {
+          openTeleportKeySetupDirectClient();
+        }
+      }
+
+      if (typeof window !== "undefined") {
+        window.TP_LOCAL_SEARCH_DEBOUNCE_MS = TP_LOCAL_SEARCH_DEBOUNCE_MS;
+        window.TP_CATALOG_RENDER_CHUNK_SIZE = TP_CATALOG_RENDER_CHUNK_SIZE;
+        window.getTeleportSystemStatusClient = getTeleportSystemStatusClient;
+        window.getTeleportCatalogSyncProgressClient = getTeleportCatalogSyncProgressClient;
+        window.renderTeleportStatusAmpelHtmlClient = renderTeleportStatusAmpelHtmlClient;
+        window.refreshTeleportStatusAmpelBannerClient = refreshTeleportStatusAmpelBannerClient;
+        window.openTeleportTelegramLoginDirectClient = openTeleportTelegramLoginDirectClient;
+        window.openTeleportKeySetupDirectClient = openTeleportKeySetupDirectClient;
+        window.dismissTeleportStatusBannerClient = dismissTeleportStatusBannerClient;
+        window.reloadTeleportUiCacheAndCatalogClient = reloadTeleportUiCacheAndCatalogClient;
+        window.forceFullTeleportCatalogResyncClient = forceFullTeleportCatalogResyncClient;
+        window.getLocalTeleportCatalogCountClient = getLocalTeleportCatalogCountClient;
+        window.isStrictLocalCatalogSearchActiveClient = isStrictLocalCatalogSearchActiveClient;
+        window.buildEmptySearchWishBoardBtnHtmlClient = buildEmptySearchWishBoardBtnHtmlClient;
+        window.submitSearchQueryToWishBoardClient = submitSearchQueryToWishBoardClient;
+        window.hasTelePortV1PlayableSourcesClient = hasTelePortV1PlayableSourcesClient;
+        window.triggerVipCatalogLoadOrKeySetupClient = triggerVipCatalogLoadOrKeySetupClient;
+        window.repairTeleportPlaybackReadyClient = repairTeleportPlaybackReadyClient;
+        window.addEventListener("online", () => {
+          window._tpLastWorkerOffline = false;
+          refreshTeleportStatusAmpelBannerClient();
+        });
+        window.addEventListener("offline", () => {
+          window._tpLastWorkerOffline = true;
+          refreshTeleportStatusAmpelBannerClient();
+        });
+        window.addEventListener("tp:v1-catalog-sync-progress", (ev) => {
+          try {
+            updateTeleportCatalogSyncProgressDomClient(ev && ev.detail ? ev.detail : null);
+          } catch (_e) {}
+        });
+        window.addEventListener("tp:v1-live-app-key-available", () => {
+          stopDeviceOnboardingTimersClient();
+          _tpDeviceOnboardingState.pairingState = null;
+          _tpDeviceOnboardingState.pairingBusy = false;
+          _tpDeviceOnboardingState.importOpen = false;
+          window._tpStatusBannerDismissed = false;
+          refreshTeleportStatusAmpelBannerClient();
+          if (typeof window.syncTvReceiverLifecycleClient === "function") {
+            try { window.syncTvReceiverLifecycleClient(); } catch (_se) {}
+          }
+        });
+        window.addEventListener("tp:v1-catalog-synced", () => {
+          refreshTeleportStatusAmpelBannerClient();
+          if (
+            state &&
+            state.currentView === "discover" &&
+            typeof loadDiscover === "function" &&
+            window.TelePortCatalog &&
+            typeof window.TelePortCatalog.getAllCatalogItems === "function" &&
+            window.TelePortCatalog.getAllCatalogItems().length > 0
+          ) {
+            const hasRenderedCards = Boolean(document.querySelector("#discoverGrid .card, #catalogGrid .card, .media-card"));
+            if (!hasRenderedCards) {
+              try { loadDiscover(state.type, state.genreId, state.mode, state.sort); } catch (_de) {}
+            }
+          }
+          if (typeof rerenderMountedTgApiCredsCardsClient === "function") {
+            try { rerenderMountedTgApiCredsCardsClient(); } catch (_e) {}
+          }
+          if (typeof syncWishlistFromTelePortV1Client === "function") {
+            try { syncWishlistFromTelePortV1Client(); } catch (_e) {}
+          }
+        });
+        window.addEventListener("tp:v1-watchlist-updated", () => {
+          if (typeof syncWishlistFromTelePortV1Client === "function") {
+            try { syncWishlistFromTelePortV1Client(); } catch (_e) {}
+          }
+        });
+        window.addEventListener("tp:v1-tg-api-creds-changed", () => {
+          if (typeof rerenderMountedTgApiCredsCardsClient === "function") {
+            try { rerenderMountedTgApiCredsCardsClient(); } catch (_e) {}
+          }
+          refreshTeleportStatusAmpelBannerClient();
+        });
+        const _prevTpOnNativeTdlibReady = window.__tpOnNativeTdlibReady;
+        window.__tpOnNativeTdlibReady = function(tgUserId) {
+          if (typeof _prevTpOnNativeTdlibReady === "function") {
+            try { _prevTpOnNativeTdlibReady(tgUserId); } catch (_e) {}
+          }
+          if (typeof rerenderMountedTgApiCredsCardsClient === "function") {
+            try { rerenderMountedTgApiCredsCardsClient(); } catch (_e) {}
+          }
+          refreshTeleportStatusAmpelBannerClient();
+        };
+        const _prevTpOnNativeStatusChanged = window.__tpOnNativeStatusChanged;
+        window.__tpOnNativeStatusChanged = function() {
+          if (typeof _prevTpOnNativeStatusChanged === "function") {
+            try { _prevTpOnNativeStatusChanged(); } catch (_e) {}
+          }
+          if (typeof rerenderMountedTgApiCredsCardsClient === "function") {
+            try { rerenderMountedTgApiCredsCardsClient(); } catch (_e) {}
+          }
+          refreshTeleportStatusAmpelBannerClient();
+        };
+        setTimeout(() => {
+          try { refreshTeleportStatusAmpelBannerClient(); } catch (_e) {}
+        }, 1200);
+      }
+
+      // =========================================================================
+      // 1. GRÖSSEN-ANPASSUNG, DESIGN-THEMES (DARK/LIGHT/CYBERPUNK), FARBENBLIND-MODUS & SIDEBAR
+      // =========================================================================
+      const DEFAULT_UI_SCALE = { all: 100, text: 100, cover: 100, menu: 100 };
+      let uiScale = (function() {
+        try {
+          const raw = localStorage.getItem("tma_ui_scale");
+          if (raw) return { ...DEFAULT_UI_SCALE, ...JSON.parse(raw) };
+        } catch (e) {}
+        return { ...DEFAULT_UI_SCALE };
+      })();
+
+      let appTheme = (function() {
+        try { return localStorage.getItem("tma_theme") || "dark"; } catch (e) { return "dark"; }
+      })();
+      let colorblindMode = (function() {
+        try { return localStorage.getItem("tma_colorblind") === "1"; } catch (e) { return false; }
+      })();
+      let tvOverscanLevel = (function() {
+        try {
+          const v = String(localStorage.getItem("tma_tv_overscan") || "0").trim();
+          return (v === "2.5" || v === "5") ? v : "0";
+        } catch (e) { return "0"; }
+      })();
+      let mouseHoverNavEnabled = (function() {
+        try {
+          const v = localStorage.getItem("tma_mouse_hover_nav");
+          return v === null ? true : v === "1";
+        } catch (e) { return true; }
+      })();
+      let modalHoldNavEnabled = (function() {
+        try {
+          const v = localStorage.getItem("tma_modal_hold_nav");
+          return v === null ? true : v === "1";
+        } catch (e) { return true; }
+      })();
+      let trailerPreviewEnabled = (function() {
+        try {
+          const v = localStorage.getItem("tma_trailer_preview_enabled");
+          return v === null ? true : v === "1";
+        } catch (e) { return true; }
+      })();
+
+      const TRAILER_PROVIDERS_CLIENT = [
+        { id: "youtube", label: "▶️ YouTube", shortLabel: "YouTube" },
+        { id: "piped", label: "🛡️ Piped", shortLabel: "Piped" },
+        { id: "invidiousDe", label: "🇩🇪 Invidious DE", shortLabel: "Invidious DE" },
+        { id: "invidious1", label: "🕵️ Invidious (yewtu.be)", shortLabel: "yewtu.be" },
+        { id: "invidious2", label: "🔒 Nadeko", shortLabel: "Nadeko" }
+      ];
+      let trailerProvider = (function() {
+        try { return localStorage.getItem("tma_trailer_provider") || "youtube"; } catch (e) { return "youtube"; }
+      })();
+
+      function getTrailerProviderLabel(provId) {
+        const found = TRAILER_PROVIDERS_CLIENT.find(p => p.id === (provId || trailerProvider));
+        return found ? found.shortLabel : "YouTube";
+      }
+
+      function setTrailerProvider(nextProvider, persistRemote = true) {
+        const valid = TRAILER_PROVIDERS_CLIENT.some(p => p.id === nextProvider) ? nextProvider : "youtube";
+        trailerProvider = valid;
+        try { localStorage.setItem("tma_trailer_provider", trailerProvider); } catch (e) {}
+        if (state && state.settings) state.settings.trailerProvider = trailerProvider;
+        if (state && state.sidebarOpen) renderFilterSidebarContent();
+        const found = TRAILER_PROVIDERS_CLIENT.find(p => p.id === trailerProvider);
+        showHudToast("🎬 Standard-Trailer Quelle: " + (found ? found.label : "▶️ YouTube"));
+        if (persistRemote && state && state.isAuthenticated && chatId && chatId !== "guest") {
+          apiFetchJson(API_BASE + "/settings", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ chatId, action: "save_trailer_provider", trailerProvider })
+          }).catch(() => {});
+        }
+      }
+
+      // Empfohlene Telegram Mini-App Farbpaletten (Header, Body & Bottom-Bar)
+      const TELEGRAM_THEME_PALETTES_CLIENT = {
+        neon: {
+          name: "🌌 Neon-Cinema (Empfohlen für @BotFather)",
+          headerColor: "#0B1021",
+          backgroundColor: "#070B19",
+          bottomBarColor: "#090D1C",
+          accentCyan: "#00F0FF",
+          accentViolet: "#8B5CF6"
+        },
+        cyberpunk: {
+          name: "⚡ Cyberpunk Neon",
+          headerColor: "#0B1021",
+          backgroundColor: "#070B19",
+          bottomBarColor: "#090D1C",
+          accentCyan: "#00F0FF",
+          accentViolet: "#8B5CF6"
+        },
+        dark: {
+          name: "🌙 Classic Dark Cinema",
+          headerColor: "#0E0E16",
+          backgroundColor: "#08080C",
+          bottomBarColor: "#0C0C12",
+          accentCyan: "#38BDF8",
+          accentViolet: "#E50914"
+        },
+        light: {
+          name: "☀️ Daylight Studio",
+          headerColor: "#F1F5F9",
+          backgroundColor: "#F8FAFC",
+          bottomBarColor: "#E2E8F0",
+          accentCyan: "#0284C7",
+          accentViolet: "#6366F1"
+        }
+      };
+
+      function syncTelegramWebAppColorsClient(themeKey = "", customColors = null) {
+        const pal = customColors || TELEGRAM_THEME_PALETTES_CLIENT[themeKey || appTheme] || TELEGRAM_THEME_PALETTES_CLIENT.neon;
+        try {
+          const tgApp = window.Telegram && window.Telegram.WebApp ? window.Telegram.WebApp : null;
+          if (tgApp) {
+            if (typeof tgApp.setHeaderColor === "function") tgApp.setHeaderColor(pal.headerColor);
+            if (typeof tgApp.setBackgroundColor === "function") tgApp.setBackgroundColor(pal.backgroundColor);
+            if (typeof tgApp.setBottomBarColor === "function") tgApp.setBottomBarColor(pal.bottomBarColor);
+          }
+          let metaTheme = document.querySelector('meta[name="theme-color"]');
+          if (!metaTheme) {
+            metaTheme = document.createElement("meta");
+            metaTheme.name = "theme-color";
+            document.head.appendChild(metaTheme);
+          }
+          metaTheme.content = pal.headerColor;
+        } catch (e) {}
+        return pal;
+      }
+
+      function dismissBootSplashscreen() {
+        const el = document.getElementById("tmaBootSplashscreen");
+        if (!el || el.classList.contains("splash-hidden")) return;
+        el.classList.add("splash-hidden");
+        setTimeout(() => {
+          try { if (el && el.classList.contains("splash-hidden")) el.style.display = "none"; } catch (e) {}
+        }, 300);
+      }
+
+      function previewBootSplashscreenClient() {
+        const el = document.getElementById("tmaBootSplashscreen");
+        if (!el) return;
+        el.style.display = "flex";
+        requestAnimationFrame(() => {
+          el.classList.remove("splash-hidden");
+        });
+        setTimeout(() => {
+          dismissBootSplashscreen();
+        }, 1400);
+      }
+      setTimeout(dismissBootSplashscreen, 1100);
+
+      function applyTvOverscanToDom() {
+        const lvl = (tvOverscanLevel === "2.5" || tvOverscanLevel === "5") ? tvOverscanLevel : "0";
+        const xVal = lvl === "5" ? "5vw" : lvl === "2.5" ? "2.5vw" : "0px";
+        const yVal = lvl === "5" ? "4vh" : lvl === "2.5" ? "2.2vh" : "0px";
+        if (document.documentElement) {
+          document.documentElement.style.setProperty("--tv-os-x", xVal);
+          document.documentElement.style.setProperty("--tv-os-y", yVal);
+        }
+        if (document.body) {
+          document.body.setAttribute("data-tv-overscan", lvl);
+        }
+        if (typeof syncStickyHeaderCssVars === "function") {
+          requestAnimationFrame(() => {
+            try { syncStickyHeaderCssVars(); } catch (_e) {}
+          });
+        }
+      }
+
+      function setTvOverscanLevel(nextLevel) {
+        const normalized = (String(nextLevel) === "2.5" || String(nextLevel) === "5") ? String(nextLevel) : "0";
+        tvOverscanLevel = normalized;
+        try { localStorage.setItem("tma_tv_overscan", normalized); } catch (e) {}
+        applyTvOverscanToDom();
+        if (state && state.sidebarOpen) renderFilterSidebarContent(false, { subPanelOnly: true });
+        const label = normalized === "0" ? "0 % (Vollbild)" : (normalized.replace(".", ",") + " % Sicherheitsrand");
+        showHudToast("📺 TV-Bildrand (Overscan): " + label);
+      }
+      window.setTvOverscanLevel = setTvOverscanLevel;
+
+      function applyThemeAndAccessibilityToDom() {
+        document.body.setAttribute("data-theme", appTheme || "dark");
+        document.body.setAttribute("data-colorblind", colorblindMode ? "1" : "0");
+        document.body.setAttribute("data-hover-nav", mouseHoverNavEnabled ? "1" : "0");
+        applyTvOverscanToDom();
+        syncTelegramWebAppColorsClient(appTheme || "dark");
+      }
+      applyThemeAndAccessibilityToDom();
+
+      function setAppTheme(nextTheme) {
+        appTheme = nextTheme || "dark";
+        try { localStorage.setItem("tma_theme", appTheme); } catch (e) {}
+        applyThemeAndAccessibilityToDom();
+        if (state && state.sidebarOpen) renderFilterSidebarContent(false, { subPanelOnly: true });
+        const themeLabel = appTheme === "light" ? "☀️ Light Mode" : appTheme === "cyberpunk" ? "⚡ Cyberpunk / Neon-Cinema Mode" : "🌙 Dark Mode";
+        showHudToast("🎨 Design & Telegram-Farben: " + themeLabel);
+      }
+
+      function toggleColorblindMode() {
+        colorblindMode = !colorblindMode;
+        try { localStorage.setItem("tma_colorblind", colorblindMode ? "1" : "0"); } catch (e) {}
+        applyThemeAndAccessibilityToDom();
+        if (state && state.sidebarOpen) renderFilterSidebarContent(false, { subPanelOnly: true });
+        const filterMount = document.getElementById("floatingFilterMount");
+        if (filterMount) {
+          const hadSpatialInFilterMount = Boolean(
+            typeof currentSpatialEl !== "undefined" &&
+            currentSpatialEl &&
+            filterMount.contains(currentSpatialEl)
+          );
+          tpMountSafeTemplateClient(filterMount, buildFloatingFilterBarHtml());
+          if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
+            invalidateSpatialVisibleFocusablesCache();
+          }
+          if (hadSpatialInFilterMount) {
+            if (typeof clearAllSpatialFocusClasses === "function") clearAllSpatialFocusClasses(null);
+            if (typeof currentSpatialEl !== "undefined") currentSpatialEl = null;
+          }
+        }
+        showHudToast(colorblindMode ? "👁️ Farbenblind-Modus aktiviert (Blau / Orange + Konturen)" : "👁️ Standard-Farbschema aktiviert");
+      }
+
+      function toggleMouseHoverNav() {
+        mouseHoverNavEnabled = !mouseHoverNavEnabled;
+        try { localStorage.setItem("tma_mouse_hover_nav", mouseHoverNavEnabled ? "1" : "0"); } catch (e) {}
+        applyThemeAndAccessibilityToDom();
+        const allowToggleFocus = typeof shouldUseAutoSpatialFocusClient === "function" && shouldUseAutoSpatialFocusClient();
+        if (state && state.sidebarOpen) {
+          renderFilterSidebarContent(false, { subPanelOnly: true });
+          const sbBtn = document.getElementById("sidebarMouseHoverNavBtn");
+          if (allowToggleFocus && sbBtn && typeof jumpSpatialFocus === "function") jumpSpatialFocus(sbBtn, false);
+        }
+        if (state && state.currentView === "settings") {
+          const stBtn = document.getElementById("settingsMouseHoverNavBtn");
+          if (stBtn) {
+            stBtn.classList.add("btn");
+            stBtn.classList.toggle("blue", Boolean(mouseHoverNavEnabled));
+            stBtn.replaceChildren(
+              tpElClient("span", { text: "🖱️ Maus-Hover Navigation (Mauszeiger verschiebt Auswahl)" }),
+              tpElClient("b", { text: mouseHoverNavEnabled ? "AKTIV (EIN)" : "INAKTIV (AUS)" })
+            );
+            if (allowToggleFocus && !state.sidebarOpen && typeof jumpSpatialFocus === "function") jumpSpatialFocus(stBtn, false);
+          }
+        }
+        showHudToast(mouseHoverNavEnabled ? "🖱️ Maus-Hover Navigation: AKTIVIERT" : "🖱️ Maus-Hover Navigation: DEAKTIVIERT");
+      }
+
+      function toggleModalHoldNav() {
+        modalHoldNavEnabled = !modalHoldNavEnabled;
+        try { localStorage.setItem("tma_modal_hold_nav", modalHoldNavEnabled ? "1" : "0"); } catch (e) {}
+        const allowToggleFocus = typeof shouldUseAutoSpatialFocusClient === "function" && shouldUseAutoSpatialFocusClient();
+        if (state && state.sidebarOpen) {
+          renderFilterSidebarContent(false, { subPanelOnly: true });
+          const sbBtn = document.getElementById("sidebarModalHoldNavBtn");
+          if (allowToggleFocus && sbBtn && typeof jumpSpatialFocus === "function") jumpSpatialFocus(sbBtn, false);
+        }
+        if (state && state.currentView === "settings") {
+          const stBtn = document.getElementById("settingsModalHoldNavBtn");
+          if (stBtn) {
+            stBtn.classList.add("btn");
+            stBtn.classList.toggle("blue", Boolean(modalHoldNavEnabled));
+            stBtn.replaceChildren(
+              tpElClient("span", { text: "⏩ Langer Pfeildruck im Detail-Modal: Titel wechseln" }),
+              tpElClient("b", { text: modalHoldNavEnabled ? "AKTIV (EIN)" : "INAKTIV (AUS)" })
+            );
+            if (allowToggleFocus && !state.sidebarOpen && typeof jumpSpatialFocus === "function") jumpSpatialFocus(stBtn, false);
+          }
+        }
+        showHudToast(modalHoldNavEnabled ? "⏩ Langer Pfeildruck (Titel wechseln): AKTIV" : "⏩ Langer Pfeildruck (Titel wechseln): AUS");
+      }
+
+      function toggleTrailerPreviewSettingClient() {
+        trailerPreviewEnabled = !trailerPreviewEnabled;
+        try { localStorage.setItem("tma_trailer_preview_enabled", trailerPreviewEnabled ? "1" : "0"); } catch (e) {}
+        const allowToggleFocus = typeof shouldUseAutoSpatialFocusClient === "function" && shouldUseAutoSpatialFocusClient();
+        if (state && state.sidebarOpen) {
+          renderFilterSidebarContent(false);
+          const sbBtn = document.getElementById("sidebarTrailerPreviewBtn") || document.getElementById("sidebarTrailerPreviewQuickBtn");
+          if (allowToggleFocus && sbBtn && typeof jumpSpatialFocus === "function") jumpSpatialFocus(sbBtn, false);
+        }
+        if (state && state.currentView === "settings") {
+          const stBtn = document.getElementById("settingsTrailerPreviewBtn");
+          if (stBtn) {
+            stBtn.classList.add("btn");
+            stBtn.classList.toggle("blue", Boolean(trailerPreviewEnabled));
+            stBtn.replaceChildren(
+              tpElClient("span", { text: "🎥 Automatische Trailer-Vorschau auf der Detailbühne (Netflix-Modus)" }),
+              tpElClient("b", { text: trailerPreviewEnabled ? "AKTIV (EIN)" : "INAKTIV (AUS)" })
+            );
+            if (allowToggleFocus && !state.sidebarOpen && typeof jumpSpatialFocus === "function") jumpSpatialFocus(stBtn, false);
+          }
+        }
+        const stageEl = document.getElementById("detailHeroStageEl");
+        if (stageEl && state && state.activeDetails) {
+          if (!trailerPreviewEnabled && !stageEl.classList.contains("is-trailer-foreground-mode")) {
+            if (typeof stopDetailBackgroundVideoTeaserClient === "function") {
+              stopDetailBackgroundVideoTeaserClient();
+            }
+          } else if (trailerPreviewEnabled && typeof scheduleDetailBackgroundVideoTeaserClient === "function") {
+            scheduleDetailBackgroundVideoTeaserClient(state.activeDetails.trailers, false);
+          }
+        }
+        showHudToast(trailerPreviewEnabled ? "🎥 Automatische Trailer-Vorschau: EIN (Netflix-Modus)" : "🎥 Automatische Trailer-Vorschau: AUS (Nur bei Klick auf Trailer)");
+      }
+
+      let hudToastTimer = null;
+      function showHudToast(msg, opts = null) {
+        const el = document.getElementById("hudToast");
+        if (!el) return;
+        const options = (opts && typeof opts === "object") ? opts : null;
+        tpClearElClient(el);
+        const textSpan = document.createElement("span");
+        textSpan.textContent = String(msg || "");
+        el.appendChild(textSpan);
+        if (options && options.actionLabel && typeof options.onAction === "function") {
+          const actBtn = document.createElement("button");
+          actBtn.type = "button";
+          actBtn.className = "hud-toast-action-btn";
+          actBtn.textContent = String(options.actionLabel);
+          actBtn.onclick = (ev) => {
+            if (ev && typeof ev.stopPropagation === "function") ev.stopPropagation();
+            if (hudToastTimer) clearTimeout(hudToastTimer);
+            el.style.display = "none";
+            try { options.onAction(); } catch (_e) {}
+          };
+          el.appendChild(actBtn);
+        }
+        el.title = "Antippen zum Ausblenden";
+        el.onclick = () => {
+          if (hudToastTimer) clearTimeout(hudToastTimer);
+          el.style.display = "none";
+        };
+        el.style.display = "flex";
+        if (hudToastTimer) clearTimeout(hudToastTimer);
+        const dur = Number(options?.durationMs) > 0
+          ? Number(options.durationMs)
+          : (options && options.actionLabel ? 5500 : 2500);
+        hudToastTimer = setTimeout(() => { el.style.display = "none"; }, dur);
+      }
+
+      // Nicht-blockierende Custom Dialoge (Ersatz für window.prompt & window.confirm im iFrame/Telegram WebApp)
+      let activeCustomDialogResolver = null;
+      let lastCustomDialogTriggerEl = null;
+      function closeCustomDialog(resultValue) {
+        const root = document.getElementById("customDialogRoot");
+        if (root) tpClearElClient(root);
+        if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
+          invalidateSpatialVisibleFocusablesCache();
+        }
+        if (typeof syncTelegramBackButtonClient === "function") {
+          syncTelegramBackButtonClient();
+        }
+        if (activeCustomDialogResolver) {
+          const fn = activeCustomDialogResolver;
+          activeCustomDialogResolver = null;
+          fn(resultValue);
+        }
+        const restoreEl = lastCustomDialogTriggerEl;
+        lastCustomDialogTriggerEl = null;
+        const allowDialogRestore = typeof shouldUseAutoSpatialFocusClient === "function" && shouldUseAutoSpatialFocusClient();
+        if (restoreEl && allowDialogRestore && typeof jumpSpatialFocus === "function") {
+          setTimeout(() => {
+            if (
+              shouldUseAutoSpatialFocusClient() &&
+              !document.getElementById("customDialogRoot")?.firstElementChild &&
+              restoreEl.isConnected &&
+              !restoreEl.disabled &&
+              (typeof isSpatialElTrulyVisibleClient !== "function" || isSpatialElTrulyVisibleClient(restoreEl))
+            ) {
+              jumpSpatialFocus(restoreEl, false);
+            }
+          }, 20);
+        } else if (!allowDialogRestore && typeof currentSpatialEl !== "undefined" && currentSpatialEl && !currentSpatialEl.isConnected) {
+          currentSpatialEl = null;
+        }
+      }
+
+      function showCustomConfirm(messageText, confirmLabel = "✅ Bestätigen") {
+        if (activeCustomDialogResolver) {
+          const staleResolve = activeCustomDialogResolver;
+          activeCustomDialogResolver = null;
+          try { staleResolve(false); } catch (_e) {}
+        }
+        return new Promise((resolve) => {
+          activeCustomDialogResolver = resolve;
+          const root = document.getElementById("customDialogRoot");
+          if (!root) { activeCustomDialogResolver = null; resolve(true); return; }
+          const curEl = (typeof currentSpatialEl !== "undefined" && currentSpatialEl) ? currentSpatialEl : document.activeElement;
+          if (curEl && curEl !== document.body && !root.contains(curEl)) {
+            lastCustomDialogTriggerEl = curEl;
+          }
+          const isDangerConfirm = /lösch|reset|leeren|entfern|trennen|deaktivier|abmeld/i.test(String(confirmLabel || "") + " " + String(messageText || ""));
+          const backdrop = tpElClient("div", {
+            "class": "tp-overlay-backdrop",
+            style: "z-index:100500",
+            role: "alertdialog",
+            "aria-modal": "true",
+            "aria-label": "Bestätigung",
+            onClick: (ev) => { if (ev.target === backdrop) closeCustomDialog(false); }
+          }, [
+            tpElClient("div", { "class": "tp-overlay-card is-compact" + (isDangerConfirm ? " is-warn" : "") }, [
+              tpElClient("div", { "class": "tp-overlay-header" }, [
+                tpElClient("div", { "class": "tp-overlay-title ui-inline" }, [
+                  tpUiIcoNodeClient("shield", "ui-ico-sm"),
+                  tpElClient("span", { text: "Bestätigung" })
+                ]),
+                tpElClient("button", {
+                  type: "button",
+                  "class": "btn close-slate tp-close-btn",
+                  title: "Schließen (Esc)",
+                  "aria-label": "Schließen",
+                  onClick: () => closeCustomDialog(false)
+                }, [tpUiIcoNodeClient("x", "ui-ico tp-close-ico")])
+              ]),
+              tpElClient("p", { "class": "tp-overlay-desc", text: String(messageText || "") }),
+              tpElClient("div", { "class": "tp-overlay-actions" }, [
+                tpElClient("button", {
+                  type: "button",
+                  id: "customConfirmCancelBtn",
+                  "class": "btn",
+                  text: "Abbrechen",
+                  onClick: () => closeCustomDialog(false)
+                }),
+                tpElClient("button", {
+                  type: "button",
+                  id: "customConfirmOkBtn",
+                  "class": "btn " + (isDangerConfirm ? "danger" : "blue"),
+                  text: String(confirmLabel || ""),
+                  onClick: () => closeCustomDialog(true)
+                })
+              ])
+            ])
+          ]);
+          root.replaceChildren(backdrop);
+          if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
+            invalidateSpatialVisibleFocusablesCache();
+          }
+          if (typeof syncTelegramBackButtonClient === "function") {
+            syncTelegramBackButtonClient();
+          }
+          setTimeout(() => {
+            const okBtn = document.getElementById("customConfirmOkBtn");
+            if (!okBtn) return;
+            if (typeof shouldUseAutoSpatialFocusClient === "function" && shouldUseAutoSpatialFocusClient() && typeof jumpSpatialFocus === "function") {
+              jumpSpatialFocus(okBtn, false);
+            } else if (typeof okBtn.focus === "function") {
+              try { okBtn.focus({ preventScroll: true }); } catch (_e) {}
+            }
+          }, 25);
+        });
+      }
+
+      function showCustomPrompt(titleText, defaultValue = "") {
+        if (activeCustomDialogResolver) {
+          const staleResolve = activeCustomDialogResolver;
+          activeCustomDialogResolver = null;
+          try { staleResolve(null); } catch (_e) {}
+        }
+        return new Promise((resolve) => {
+          activeCustomDialogResolver = resolve;
+          const root = document.getElementById("customDialogRoot");
+          if (!root) { activeCustomDialogResolver = null; resolve(defaultValue || null); return; }
+          const curEl = (typeof currentSpatialEl !== "undefined" && currentSpatialEl) ? currentSpatialEl : document.activeElement;
+          if (curEl && curEl !== document.body && !root.contains(curEl)) {
+            lastCustomDialogTriggerEl = curEl;
+          }
+          const promptInp = tpElClient("input", {
+            id: "customPromptInp",
+            "class": "tma-input",
+            placeholder: "Name eingeben...",
+            style: "width:100%;padding:10px 12px;font-size:13.5px;margin-bottom:12px"
+          });
+          promptInp.value = String(defaultValue || "");
+          promptInp.addEventListener("keydown", (ev) => {
+            if (!ev.isComposing && ev.keyCode !== 229 && ev.key === "Enter") {
+              ev.preventDefault();
+              ev.stopPropagation();
+              closeCustomDialog(promptInp.value);
+            } else if (ev.key === "Escape") {
+              ev.preventDefault();
+              ev.stopPropagation();
+              closeCustomDialog(null);
+            }
+          });
+          const promptBackdrop = tpElClient("div", {
+            "class": "tp-overlay-backdrop",
+            style: "z-index:100500",
+            role: "dialog",
+            "aria-modal": "true",
+            "aria-label": String(titleText || "Eingabe"),
+            onClick: (ev) => { if (ev.target === promptBackdrop) closeCustomDialog(null); }
+          }, [
+            tpElClient("div", { "class": "tp-overlay-card is-compact" }, [
+              tpElClient("div", { "class": "tp-overlay-header" }, [
+                tpElClient("div", { "class": "tp-overlay-title", text: String(titleText || "") }),
+                tpElClient("button", {
+                  type: "button",
+                  "class": "btn close-slate tp-close-btn",
+                  title: "Schließen (Esc)",
+                  "aria-label": "Schließen",
+                  onClick: () => closeCustomDialog(null)
+                }, [tpUiIcoNodeClient("x", "ui-ico tp-close-ico")])
+              ]),
+              promptInp,
+              tpElClient("div", { "class": "tp-overlay-actions" }, [
+                tpElClient("button", {
+                  type: "button",
+                  "class": "btn",
+                  text: "Abbrechen",
+                  onClick: () => closeCustomDialog(null)
+                }),
+                tpElClient("button", {
+                  type: "button",
+                  "class": "btn green",
+                  onClick: () => closeCustomDialog(promptInp.value || "")
+                }, [tpUiIcoNodeClient("save", "ui-ico-xs"), tpElClient("span", { text: "Speichern" })])
+              ])
+            ])
+          ]);
+          root.replaceChildren(promptBackdrop);
+          if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
+            invalidateSpatialVisibleFocusablesCache();
+          }
+          if (typeof syncTelegramBackButtonClient === "function") {
+            syncTelegramBackButtonClient();
+          }
+          setTimeout(() => {
+            const inp = document.getElementById("customPromptInp");
+            if (inp) {
+              if (typeof shouldUseAutoSpatialFocusClient === "function" && shouldUseAutoSpatialFocusClient() && typeof jumpSpatialFocus === "function") {
+                jumpSpatialFocus(inp, false);
+              }
+              try { inp.focus({ preventScroll: true }); inp.select(); } catch (_e) {}
+            }
+          }, 40);
+        });
+      }
+
+      let liveZoomBadgeTimer = null;
+      function showLiveZoomBadgeClient(labelText) {
+        const el = document.getElementById("liveZoomBadgeEl");
+        if (!el) return;
+        el.textContent = labelText || ("🔍 Zoom: " + Number(uiScale.all || 100) + "%");
+        el.classList.add("visible");
+        if (liveZoomBadgeTimer) clearTimeout(liveZoomBadgeTimer);
+        liveZoomBadgeTimer = setTimeout(() => {
+          el.classList.remove("visible");
+        }, 1500);
+      }
+
+      function applyUiScaleToDom() {
+        const root = document.documentElement;
+        const w = window.innerWidth || 1024;
+        const isTvDev = Boolean(document.body && document.body.getAttribute("data-device") === "tv");
+        // Android TV / Fire TV nutzen bereits 200% System-Skalierung (960x540 CSS-px auf 1080p/4K) ->
+        // KEIN 1.42x Desktop-Boost auf TV, sondern saubere 10-Foot-Proportionen passend zum echten CSS-Viewport!
+        const desktopCinemaBoost = isTvDev
+          ? (w >= 1600 ? 1.18 : (w >= 1200 ? 1.0 : 0.85))
+          : (w >= 900 ? 1.42 : (w >= 700 ? 1.15 : 1.0));
+        const sAll = Math.min(1.65, Math.max(0.65, Number(uiScale.all || 100) / 100));
+        const sText = Math.min(1.65, Math.max(0.7, Number(uiScale.text || 100) / 100));
+        const sCover = Math.min(1.85, Math.max(0.65, Number(uiScale.cover || 100) / 100));
+        const sMenu = Math.min(1.55, Math.max(0.7, Number(uiScale.menu || 100) / 100));
+        const menuBoost = isTvDev ? Math.min(1.05, desktopCinemaBoost) : Math.min(1.22, desktopCinemaBoost);
+        root.style.setProperty("--desktop-cinema-boost", desktopCinemaBoost.toFixed(3));
+        root.style.setProperty("--scale-all", (sAll * desktopCinemaBoost).toFixed(3));
+        root.style.setProperty("--scale-text", (sText * sAll * desktopCinemaBoost).toFixed(3));
+        root.style.setProperty("--scale-cover", (sCover * sAll * desktopCinemaBoost).toFixed(3));
+        root.style.setProperty("--scale-menu", (sMenu * sAll * menuBoost).toFixed(3));
+      }
+      applyUiScaleToDom();
+
+      // Automatische Geräteerkennung (User-Agent + Fire TV / Silk + Viewport)
+      function detectClientDeviceAndAdapt() {
+        const ua = String(navigator.userAgent || "").toLowerCase();
+        const w = window.innerWidth || 1024;
+        const maxTouch = Number(navigator.maxTouchPoints || 0);
+        const nativeBridge = (typeof window !== "undefined" && window.TelePortNative) ? window.TelePortNative : null;
+        let nativePlatform = "";
+        try {
+          if (nativeBridge && typeof nativeBridge.getPlatform === "function") {
+            nativePlatform = String(nativeBridge.getPlatform() || "").toLowerCase();
+          }
+        } catch (_e) {}
+        const isApkUa = /teleportapk\\//i.test(ua) || Boolean(nativeBridge);
+        const isFireTv = nativePlatform === "firetv" || /teleportapk\\/[^\\s]+.*\\bfiretv\\b/i.test(ua) || /\\baft[a-z0-9]{1,5}\\b|fire\\s?tv/i.test(ua) || (/\\bsilk\\b/i.test(ua) && !/mobile/i.test(ua) && maxTouch === 0 && w >= 900);
+        const isSmartTv = isFireTv || nativePlatform === "androidtv" || /teleportapk\\/[^\\s]+.*\\bandroidtv\\b/i.test(ua) || /android.*tv|smart-tv|smarttv|googletv|bravia|webos|tizen|crkey|playstation|xbox|nintendo/i.test(ua) || (/android/i.test(ua) && !/mobile/i.test(ua) && maxTouch === 0 && w >= 900);
+        let devType = "desktop";
+        let devLabel = "💻 Desktop";
+        if (isSmartTv) {
+          devType = "tv";
+          devLabel = isFireTv ? (isApkUa ? "📺 Fire TV App" : "📺 Fire TV") : (isApkUa ? "📺 Android TV App" : "📺 Smart-TV / Controller");
+        } else if (nativePlatform === "mobile" || /teleportapk\\/[^\\s]+.*\\bmobile\\b/i.test(ua)) {
+          devType = "mobile";
+          devLabel = "📱 TelePort App";
+        } else if (/ipad|tablet|playbook|silk/i.test(ua) || (/android/i.test(ua) && !/mobile/i.test(ua))) {
+          devType = "tablet";
+          devLabel = "📟 Tablet";
+        } else if (/iphone|ipod|android.*mobile|windows phone|mobile/i.test(ua) || w <= 640) {
+          devType = "mobile";
+          devLabel = "📱 Mobil";
+        }
+        document.body.setAttribute("data-device", devType);
+        // Automatische Leistungsstufe (Lite-Profil für schwache Geräte, wenig RAM/CPU, Datensparmodus, Reduced Motion oder TV)
+        let isLitePerf = devType === "tv";
+        if (!isLitePerf) {
+          try {
+            const reducedMotion = Boolean(window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches);
+            const cpuCores = Number(navigator.hardwareConcurrency || 0);
+            const devMemGb = Number(navigator.deviceMemory || 0);
+            const saveData = Boolean(navigator.connection && navigator.connection.saveData);
+            if (reducedMotion || saveData || (cpuCores > 0 && cpuCores <= 4) || (devMemGb > 0 && devMemGb <= 4)) {
+              isLitePerf = true;
+            }
+          } catch (_e) {}
+        }
+        document.body.setAttribute("data-perf", isLitePerf ? "lite" : "full");
+        if (devType === "tv") {
+          try {
+            if (localStorage.getItem("tma_trailer_preview_enabled") === null) {
+              trailerPreviewEnabled = false;
+            }
+          } catch (_e) {
+            trailerPreviewEnabled = false;
+          }
+        }
+        if (isApkUa) {
+          document.body.setAttribute("data-apk", "1");
+        } else {
+          document.body.removeAttribute("data-apk");
+        }
+        if (isFireTv) {
+          document.body.setAttribute("data-tv-profile", "firetv");
+        } else {
+          document.body.removeAttribute("data-tv-profile");
+        }
+        const b = document.getElementById("deviceBadge");
+        if (b) b.textContent = devLabel;
+        applyUiScaleToDom();
+      }
+      function isTeleportLitePerfClient() {
+        return Boolean(
+          document.body &&
+          (document.body.getAttribute("data-perf") === "lite" || document.body.getAttribute("data-device") === "tv")
+        );
+      }
+      window.isTeleportLitePerfClient = isTeleportLitePerfClient;
+      detectClientDeviceAndAdapt();
+      if (!window.__tpReducedMotionListenerBound && typeof window.matchMedia === "function") {
+        window.__tpReducedMotionListenerBound = true;
+        try {
+          const rmMq = window.matchMedia("(prefers-reduced-motion: reduce)");
+          if (rmMq && typeof rmMq.addEventListener === "function") {
+            rmMq.addEventListener("change", detectClientDeviceAndAdapt);
+          }
+        } catch (_e) {}
+      }
+      let _clientResizeDebounceTimer = null;
+      window.addEventListener("resize", () => {
+        if (_clientResizeDebounceTimer) clearTimeout(_clientResizeDebounceTimer);
+        _clientResizeDebounceTimer = setTimeout(detectClientDeviceAndAdapt, 150);
+      }, { passive: true });
+
+      let _uiScaleLocalPersistTimer = null;
+      function schedulePersistUiScaleLocalClient() {
+        if (_uiScaleLocalPersistTimer) clearTimeout(_uiScaleLocalPersistTimer);
+        _uiScaleLocalPersistTimer = setTimeout(() => {
+          _uiScaleLocalPersistTimer = null;
+          const writeScale = () => {
+            try { localStorage.setItem("tma_ui_scale", JSON.stringify(uiScale)); } catch (_e) {}
+          };
+          if (typeof window !== "undefined" && typeof window.requestIdleCallback === "function") {
+            window.requestIdleCallback(writeScale, { timeout: 1000 });
+          } else {
+            writeScale();
+          }
+        }, 200);
+      }
+
+      let _uiScalePersistDebounceTimer = null;
+      function schedulePersistUiScaleRemoteClient() {
+        if (!state || !state.isAuthenticated || !chatId || chatId === "guest") return;
+        if (typeof isTeleportV1ZeroWorkerOfflineActiveClient === "function" && isTeleportV1ZeroWorkerOfflineActiveClient()) return;
+        if (_uiScalePersistDebounceTimer) clearTimeout(_uiScalePersistDebounceTimer);
+        _uiScalePersistDebounceTimer = setTimeout(() => {
+          _uiScalePersistDebounceTimer = null;
+          if (typeof isTeleportV1ZeroWorkerOfflineActiveClient === "function" && isTeleportV1ZeroWorkerOfflineActiveClient()) return;
+          apiFetchJson(API_BASE + "/settings", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ chatId, action: "save_ui_scale", uiScale })
+          }).catch(() => {});
+        }, 700);
+      }
+
+      function setUiScaleValue(key, val, persistRemote = true) {
+        const clamped = Math.min(160, Math.max(65, Number(val) || 100));
+        uiScale[key] = clamped;
+        schedulePersistUiScaleLocalClient();
+        applyUiScaleToDom();
+        if (state && state.sidebarOpen) renderFilterSidebarContent(false, { subPanelOnly: true });
+        const labelPrefix = key === "all" ? "🔍 Zoom" : key === "text" ? "🔤 Textgröße" : key === "cover" ? "🖼️ Covergröße" : "🎛️ Menügröße";
+        showLiveZoomBadgeClient(labelPrefix + ": " + clamped + "%");
+        if (persistRemote) {
+          schedulePersistUiScaleRemoteClient();
+        }
+      }
+
+      function adjustOverallScaleStep(delta) {
+        const cur = Number(uiScale.all || 100);
+        setUiScaleValue("all", cur + delta, true);
+      }
+
+      function resetUiScale() {
+        uiScale = { ...DEFAULT_UI_SCALE };
+        try { localStorage.setItem("tma_ui_scale", JSON.stringify(uiScale)); } catch (e) {}
+        applyUiScaleToDom();
+        if (state && state.sidebarOpen) renderFilterSidebarContent(false, { subPanelOnly: true });
+        showLiveZoomBadgeClient("🔍 Zoom: 100% (Standard)");
+        schedulePersistUiScaleRemoteClient();
+      }
+
+      let _lastSidebarSubPanelTab = null;
+      const _lastSidebarSubFocusByTab = {};
+
+      function focusFirstSidebarFilterOption(ignoreSaved = false) {
+        const subPanel = document.getElementById("sidebarRightSubPanel");
+        const isPickableSubEl = (el) => Boolean(
+          el && !el.disabled && !el.hidden && el.style.display !== "none" && el.offsetParent !== null
+        );
+        if (subPanel && state.sidebarTab) {
+          const saved = !ignoreSaved ? _lastSidebarSubFocusByTab[state.sidebarTab] : null;
+          if (saved) {
+            let restored = null;
+            if (saved.dfId && typeof CSS !== "undefined" && CSS.escape) {
+              restored = subPanel.querySelector('[data-df-id="' + CSS.escape(saved.dfId) + '"]');
+            }
+            if (!restored && saved.id && saved.id !== "sidebarSubBackBtn" && saved.id !== "sidebarSubResetBtn") {
+              const byId = document.getElementById(saved.id);
+              if (byId && subPanel.contains(byId)) restored = byId;
+            }
+            if (isPickableSubEl(restored) && typeof jumpSpatialFocus === "function") {
+              jumpSpatialFocus(restored, true);
+              return;
+            }
+          }
+          // Sequenzielle Priorität (NICHT Komma-Selektor!), damit NIEMALS versehentlich "#sidebarSubBackBtn" (Übersicht) statt des echten Inhalts getroffen wird – aktive Filter/Optionen zuerst!
+          const prioritySelectors = [
+            ".direct-filter-grid .direct-filter-card.state-inc .df-btn.inc",
+            ".direct-filter-grid .direct-filter-card.state-exc .df-btn.exc",
+            ".direct-filter-grid .df-btn",
+            "#sidebarDesignBody .btn.blue",
+            "#sidebarDesignBody .btn",
+            "#sidebarScaleBody .scale-opts .btn.blue",
+            "#sidebarScaleBody .scale-opts .btn",
+            ".tv-sync-panel-box .btn",
+            ".btn:not(#sidebarSubBackBtn):not(#sidebarSubResetBtn)",
+            "#sidebarSubBackBtn"
+          ];
+          for (let i = 0; i < prioritySelectors.length; i++) {
+            const hit = subPanel.querySelector(prioritySelectors[i]);
+            if (isPickableSubEl(hit) && typeof jumpSpatialFocus === "function") {
+              jumpSpatialFocus(hit, true);
+              return;
+            }
+          }
+        }
+        const body = document.getElementById("sidebarDrawerBody");
+        if (!body) return;
+        const firstCatTab = body.querySelector(".sidebar-menu-row");
+        if (firstCatTab && typeof jumpSpatialFocus === "function") {
+          jumpSpatialFocus(firstCatTab, false);
+        }
+      }
+
+      function shouldUseAutoSpatialFocusClient() {
+        return Boolean(
+          (typeof isKeyboardNavActive !== "undefined" && isKeyboardNavActive) ||
+          (typeof window.isCurrentDeviceTvModeClient === "function" && window.isCurrentDeviceTvModeClient())
+        );
+      }
+
+      function closeSidebarSubPanelToMain() {
+        const prevTab = state.sidebarTab;
+        state.sidebarTab = null;
+        state.sidebarDesignOpen = false;
+        state.sidebarScaleOpen = false;
+        renderFilterSidebarContent(false);
+        if (prevTab && shouldUseAutoSpatialFocusClient()) {
+          const rowBtn = document.getElementById("sidebarCatTab_" + prevTab) || document.getElementById("sidebarSecBtn_" + prevTab);
+          if (rowBtn && typeof jumpSpatialFocus === "function") {
+            jumpSpatialFocus(rowBtn, true);
+          }
+        }
+        syncTelegramBackButtonClient();
+      }
+
+      function toggleFilterSidebar(initialTab) {
+        if (initialTab) {
+          state.sidebarTab = initialTab;
+          state.sidebarOpen = true;
+        } else {
+          state.sidebarOpen = !state.sidebarOpen;
+          if (state.sidebarOpen) {
+            state.sidebarTab = null;
+          }
+        }
+        if (!state.sidebarOpen) {
+          closeFilterSidebar(false);
+          return;
+        }
+        const drawer = document.getElementById("filterSidebarDrawer");
+        const backdrop = document.getElementById("sidebarBackdrop");
+        const curTrig = (typeof currentSpatialEl !== "undefined" && currentSpatialEl && currentSpatialEl.isConnected && (!drawer || !drawer.contains(currentSpatialEl)))
+          ? currentSpatialEl
+          : (document.activeElement && document.activeElement !== document.body && (!drawer || !drawer.contains(document.activeElement)) ? document.activeElement : null);
+        if (curTrig && typeof lastElevatorReturnEl !== "undefined" && (!lastElevatorReturnEl || !document.body.contains(lastElevatorReturnEl))) {
+          lastElevatorReturnEl = curTrig;
+        }
+        if (drawer) drawer.classList.add("open");
+        if (backdrop) backdrop.classList.add("open");
+        if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
+          invalidateSpatialVisibleFocusablesCache();
+        }
+        const allowAutoSpatial = shouldUseAutoSpatialFocusClient();
+        if (typeof closeAutocomplete === "function") {
+          closeAutocomplete();
+        }
+        if (typeof closeSearchGenreDropdownOverlay === "function") {
+          closeSearchGenreDropdownOverlay(false);
+        }
+        if (typeof closeRightMenuOverlayClient === "function") {
+          closeRightMenuOverlayClient(null, false);
+        }
+        if (
+          typeof stopHeroBackgroundVideoTeaserClient === "function" &&
+          !(typeof isHeroForegroundTrailerModeActiveClient === "function" && isHeroForegroundTrailerModeActiveClient())
+        ) {
+          stopHeroBackgroundVideoTeaserClient();
+        }
+        renderFilterSidebarContent(Boolean(state.sidebarTab) && allowAutoSpatial);
+        if (state.sidebarTab === "tvsync" && typeof window.refreshTvSyncDevicesLazyClient === "function") {
+          window.refreshTvSyncDevicesLazyClient(false);
+        }
+        if (!state.sidebarTab && allowAutoSpatial) {
+          const firstCatTab = document.getElementById("sidebarCatTab_genres") || document.querySelector("#sidebarDrawerBody .sidebar-menu-row");
+          if (firstCatTab && typeof jumpSpatialFocus === "function") {
+            jumpSpatialFocus(firstCatTab, false);
+          }
+        }
+        syncTelegramBackButtonClient();
+      }
+
+      function closeFilterSidebar(suppressEdgeHint = false) {
+        if (window._sbSplitPreviewTimer) {
+          clearTimeout(window._sbSplitPreviewTimer);
+          window._sbSplitPreviewTimer = null;
+        }
+        const wasOpen = Boolean(state.sidebarOpen || document.getElementById("filterSidebarDrawer")?.classList.contains("open"));
+        state.sidebarOpen = false;
+        state.sidebarTab = null;
+        state.sidebarDesignOpen = false;
+        state.sidebarScaleOpen = false;
+        const drawer = document.getElementById("filterSidebarDrawer");
+        const backdrop = document.getElementById("sidebarBackdrop");
+        if (drawer) {
+          drawer.classList.remove("open", "has-subpanel");
+        }
+        if (backdrop) backdrop.classList.remove("open");
+        if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
+          invalidateSpatialVisibleFocusablesCache();
+        }
+        const allowAutoSpatial = shouldUseAutoSpatialFocusClient();
+        if (allowAutoSpatial) {
+          const canRestoreReturn = Boolean(
+            typeof lastElevatorReturnEl !== "undefined" &&
+            lastElevatorReturnEl &&
+            document.body.contains(lastElevatorReturnEl) &&
+            (typeof isSpatialElTrulyVisibleClient !== "function" || isSpatialElTrulyVisibleClient(lastElevatorReturnEl))
+          );
+          if (canRestoreReturn && typeof jumpSpatialFocus === "function") {
+            jumpSpatialFocus(lastElevatorReturnEl, false);
+            lastElevatorReturnEl = null;
+          } else {
+            if (typeof lastElevatorReturnEl !== "undefined") lastElevatorReturnEl = null;
+            if (typeof focusFirstResultCard === "function") {
+              focusFirstResultCard(false);
+            }
+          }
+        } else {
+          if (typeof lastElevatorReturnEl !== "undefined") lastElevatorReturnEl = null;
+          if (typeof currentSpatialEl !== "undefined" && currentSpatialEl && drawer && drawer.contains(currentSpatialEl)) {
+            if (typeof clearAllSpatialFocusClasses === "function") clearAllSpatialFocusClasses(null);
+            currentSpatialEl = null;
+          }
+        }
+        if (wasOpen && !suppressEdgeHint && typeof triggerSideEdgeHintsAutoFadeClient === "function") {
+          triggerSideEdgeHintsAutoFadeClient(2500, "close");
+        }
+        syncTelegramBackButtonClient();
+      }
+
+      function switchSidebarCategoryTab(tabName, jumpIntoRightPanel = true) {
+        if (window._sbSplitPreviewTimer) {
+          clearTimeout(window._sbSplitPreviewTimer);
+          window._sbSplitPreviewTimer = null;
+        }
+        const isPreviewReq = jumpIntoRightPanel === "preview";
+        const isToggleReq = jumpIntoRightPanel === "toggle";
+        const autoSpatial = shouldUseAutoSpatialFocusClient();
+        if (isPreviewReq) {
+          if (state.sidebarTab === tabName) return;
+          state.sidebarTab = tabName;
+          renderFilterSidebarContent(false, { previewOnly: true });
+          syncTelegramBackButtonClient();
+          return;
+        }
+        if (state.sidebarTab === tabName && (!jumpIntoRightPanel || (isToggleReq && !autoSpatial))) {
+          closeSidebarSubPanelToMain();
+          return;
+        }
+        state.sidebarTab = tabName;
+        const shouldJump = jumpIntoRightPanel === "force"
+          ? true
+          : (Boolean(jumpIntoRightPanel) && autoSpatial);
+        renderFilterSidebarContent(shouldJump);
+        if (tabName === "tvsync" && typeof window.refreshTvSyncDevicesLazyClient === "function") {
+          window.refreshTvSyncDevicesLazyClient(false);
+        }
+        syncTelegramBackButtonClient();
+      }
+
+      function toggleSidebarExtraSection(secName) {
+        switchSidebarCategoryTab(secName, true);
+      }
+
+      function toggleTmaFullscreenClient() {
+        try {
+          const tgWebApp = window.Telegram && window.Telegram.WebApp;
+          if (tgWebApp && typeof tgWebApp.requestFullscreen === "function") {
+            if (tgWebApp.isFullscreen && typeof tgWebApp.exitFullscreen === "function") {
+              tgWebApp.exitFullscreen();
+              showHudToast("Telegram Vollbild-Modus beendet.");
+            } else {
+              tgWebApp.requestFullscreen();
+              showHudToast("Telegram Vollbild-Modus aktiviert.");
+            }
+            syncTelegramSafeAreaInsetsClient(true);
+            setTimeout(function() { syncTelegramSafeAreaInsetsClient(true); }, 360);
+            return;
+          }
+          if (tgWebApp && typeof tgWebApp.expand === "function") {
+            tgWebApp.expand();
+          }
+          if (!document.fullscreenElement && document.documentElement.requestFullscreen) {
+            document.documentElement.requestFullscreen().then(() => {
+              showHudToast("Vollbild-Modus aktiviert.");
+            }).catch(() => {
+              showHudToast("Mini-App auf maximale Höhe erweitert.");
+            });
+          } else if (document.fullscreenElement && document.exitFullscreen) {
+            document.exitFullscreen().catch(() => {});
+            showHudToast("Vollbild-Modus beendet.");
+          } else {
+            showHudToast("Mini-App auf maximale Höhe erweitert.");
+          }
+        } catch (e) {
+          showHudToast("Vollbild-Umschaltung ausgeführt.");
+        }
+      }
+
+      function addTmaToHomeScreenClient() {
+        try {
+          if (window._tmaHomeScreenStatus === "added") {
+            showHudToast("TelePort ist bereits auf deinem Startbildschirm hinterlegt.");
+            return;
+          }
+          const tgWebApp = window.Telegram && window.Telegram.WebApp;
+          if (tgWebApp && typeof tgWebApp.addToHomeScreen === "function") {
+            tgWebApp.addToHomeScreen();
+            showHudToast("Telegram Home-Screen-Verknüpfung angefragt.");
+            return;
+          }
+        } catch (e) {}
+        showHudToast("Tipp: Öffne die Mini-App in Telegram oder nutze im Browser „Zum Startbildschirm hinzufügen“.");
+      }
+
+      function renderFilterSidebarContent(jumpToOptions = false, renderOpts = null) {
+        const body = document.getElementById("sidebarDrawerBody");
+        const subPanel = document.getElementById("sidebarRightSubPanel");
+        const drawer = document.getElementById("filterSidebarDrawer");
+        if (!body) return;
+        const s = state.settings || {};
+        const curTab = state.sidebarTab || null;
+        const isPreviewOnlyUpdate = Boolean(
+          renderOpts &&
+          renderOpts.previewOnly &&
+          !jumpToOptions &&
+          body.children.length > 0 &&
+          body.querySelector(".sidebar-menu-row[data-sb-cat]")
+        );
+        const isSubPanelOnlyUpdate = Boolean(
+          !isPreviewOnlyUpdate &&
+          renderOpts &&
+          renderOpts.subPanelOnly &&
+          !jumpToOptions &&
+          body.children.length > 0 &&
+          body.querySelector(".sidebar-menu-row[data-sb-cat]")
+        );
+
+        const normPlatformIdFn = typeof normalizePlatformIdClient === "function"
+          ? normalizePlatformIdClient
+          : (v) => String(v || "").trim().toLowerCase();
+        const incPlatformsSet = new Set((Array.isArray(s.includedPlatforms) ? s.includedPlatforms : []).map(normPlatformIdFn).filter(Boolean));
+        const excPlatformsSet = new Set((Array.isArray(s.excludedPlatforms) ? s.excludedPlatforms : []).map(normPlatformIdFn).filter(Boolean));
+        const gCount = (s.includedGenres || []).length + (s.excludedGenres || []).length;
+        const pCount = incPlatformsSet.size + excPlatformsSet.size;
+        const eCount = (s.includedEras || []).length + (s.excludedEras || []).length + (s.showUnreleased ? 1 : 0);
+        const stCount = (s.includedStudios || []).length + (s.excludedStudios || []).length;
+        const fCount = (s.includedFsk || []).length + (s.excludedFsk || []).length;
+
+        const buildScaleRow = (label, key, presets) => {
+          const cur = Number(uiScale[key] || 100);
+          return '<div class="scale-row">' +
+            '<span class="scale-label">' + label + ' <b style="color:var(--blue)">' + cur + '%</b></span>' +
+            '<div class="scale-opts">' +
+              '<button id="sbScale_' + key + '_dec" class="btn" onclick="setUiScaleValue(\\'' + key + '\\',' + (cur - 5) + ')" aria-label="Verkleinern">−</button>' +
+              presets.map(p => '<button id="sbScale_' + key + '_' + p.v + '" class="btn ' + (cur === p.v ? 'blue' : '') + '" onclick="setUiScaleValue(\\'' + key + '\\',' + p.v + ')">' + p.l + '</button>' ).join("") +
+              '<button id="sbScale_' + key + '_inc" class="btn" onclick="setUiScaleValue(\\'' + key + '\\',' + (cur + 5) + ')" aria-label="Vergrößern">+</button>' +
+            '</div>' +
+          '</div>';
+        };
+
+        const themeBadge = appTheme === "light" ? "Light" : appTheme === "cyberpunk" ? "Cyber" : "Dark";
+        const scaleBadge = Number(uiScale.all || 100) + "%";
+        const isAuth = Boolean(state && state.isAuthenticated && state.authUser);
+        const u = (state && state.authUser) || {};
+        const accNameText = isAuth
+          ? ((u.customUsername || (u.tgUsername ? "@" + u.tgUsername : ("ID " + u.telegramId))) + (u.isVip ? " · VIP" : "") + (u.isAdmin ? " · Admin" : ""))
+          : "Gast · Login";
+        const accLeadingHtml = isAuth
+          ? '<span style="display:inline-block;width:7px;height:7px;border-radius:999px;background:#34d399;flex-shrink:0"></span>'
+          : '<svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="8" r="4"/><path d="M5 20a7 7 0 0 1 14 0"/></svg>';
+
+        const prevBodyScroll = body.scrollTop || 0;
+        const prevSubScroll = (subPanel && _lastSidebarSubPanelTab === curTab) ? (subPanel.scrollTop || 0) : 0;
+        const prevFocusDfId = (!jumpToOptions && typeof currentSpatialEl !== "undefined" && currentSpatialEl && currentSpatialEl.getAttribute)
+          ? currentSpatialEl.getAttribute("data-df-id")
+          : null;
+        const prevFocusElId = (!jumpToOptions && typeof currentSpatialEl !== "undefined" && currentSpatialEl && currentSpatialEl.id)
+          ? currentSpatialEl.id
+          : null;
+        if (subPanel && _lastSidebarSubPanelTab && typeof currentSpatialEl !== "undefined" && currentSpatialEl && subPanel.contains(currentSpatialEl)) {
+          const curDf = currentSpatialEl.getAttribute ? currentSpatialEl.getAttribute("data-df-id") : null;
+          const curId = currentSpatialEl.id || null;
+          if (curDf || (curId && curId !== "sidebarSubResetBtn" && curId !== "sidebarSubBackBtn")) {
+            _lastSidebarSubFocusByTab[_lastSidebarSubPanelTab] = { dfId: curDf || null, id: curId || null };
+          }
+        }
+
+        const totalCatFilters = gCount + pCount + eCount + stCount + fCount + (s.onlyVipStreams ? 1 : 0);
+        const hdrResetBtn = document.getElementById("sidebarHeaderResetBtn");
+        if (hdrResetBtn) hdrResetBtn.style.display = totalCatFilters > 0 ? "" : "none";
+        const isInTelegram = typeof isRealTelegramMiniAppClient === "function" && isRealTelegramMiniAppClient();
+        const isTvDev = typeof window.isCurrentDeviceTvModeClient === "function" && window.isCurrentDeviceTvModeClient();
+        const isNativeApk = typeof window.isRunningInTelePortApkClient === "function" && window.isRunningInTelePortApkClient();
+        const hasFinePointer = (typeof window !== "undefined" && typeof window.matchMedia === "function")
+          ? window.matchMedia("(hover: hover) and (pointer: fine)").matches
+          : !isTvDev;
+        const canShowSidebarBackBtn = !isInTelegram && !isNativeApk && Array.isArray(state.history) && state.history.length > 0;
+
+        // Linke Hauptspalte: Im Preview-/Subpanel-Only-Modus keinen DOM-Rebuild auslösen (0 Layout-Thrash auf TV)
+        if (isPreviewOnlyUpdate) {
+          const catRows = body.querySelectorAll(".sidebar-menu-row[data-sb-cat]");
+          for (let i = 0; i < catRows.length; i++) {
+            const row = catRows[i];
+            row.classList.toggle("active", row.getAttribute("data-sb-cat") === curTab);
+          }
+        } else if (isSubPanelOnlyUpdate) {
+          const designBadgeEl = document.querySelector("#sidebarSecBtn_design .sidebar-menu-row-right");
+          if (designBadgeEl && designBadgeEl.firstChild && designBadgeEl.firstChild.nodeType === 3) {
+            designBadgeEl.firstChild.nodeValue = themeBadge;
+          }
+          const scaleBadgeEl = document.querySelector("#sidebarSecBtn_scale .sidebar-menu-row-right");
+          if (scaleBadgeEl && scaleBadgeEl.firstChild && scaleBadgeEl.firstChild.nodeType === 3) {
+            scaleBadgeEl.firstChild.nodeValue = scaleBadge;
+          }
+        } else {
+        tpMountSafeTemplateClient(body,
+          /* 0. Konto & Schnell-Entdecken */
+          '<div class="sidebar-section">' +
+            '<div class="sidebar-nav-grid">' +
+              '<button id="syncBadge" class="btn sidebar-account-btn ' + (isAuth ? 'is-auth' : 'is-guest') + '" style="grid-column:1 / -1;justify-content:space-between" onclick="closeFilterSidebar();openAccountModal()">' +
+                '<span style="display:inline-flex;align-items:center;gap:7px;min-width:0;overflow:hidden;text-overflow:ellipsis">' + accLeadingHtml + '<span>' + esc(accNameText) + '</span></span><span class="sidebar-account-cta">Konto</span>' +
+              '</button>' +
+              (u.isAdmin ? (
+                '<button id="adminHeaderBtn" class="btn blue" style="grid-column:1 / -1;justify-content:center" onclick="closeFilterSidebar();loadAdminPanelView()"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2 4 5v6c0 5 3.4 9.7 8 11 4.6-1.3 8-6 8-11V5l-8-3z"/></svg>Admin-Werkzeuge</button>'
+              ) : '') +
+              '<button id="sidebarRandomBtn" class="btn" onclick="closeFilterSidebar();triggerRandom()" title="Zufälligen Titel mit aktiven Filtern ziehen">' +
+                '<svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M16 3h5v5M4 20 21 3M21 16v5h-5M15 15l6 6M4 4l5 5"/></svg>' +
+                (state.type === 's' ? 'Zufalls-Serie' : 'Zufalls-Film') +
+              '</button>' +
+              '<button id="sidebarFranchisesBtn" class="btn" onclick="closeFilterSidebar();loadFranchisesHub()" title="Alle Filmreihen & Filmuniversen öffnen">' +
+                '<svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="m12 2 9 5-9 5-9-5 9-5zM3 12l9 5 9-5M3 17l9 5 9-5"/></svg>Welten & Reihen' +
+              '</button>' +
+            '</div>' +
+          '</div>' +
+
+          /* 1. Katalog-Filter direkt im oberen Hauptblickfeld (Rechts öffnen sich die Optionen nach Auswahl) */
+          '<div class="sidebar-section">' +
+            '<div class="sidebar-section-title">' +
+              '<span>Katalog-Filter' + (totalCatFilters > 0 ? (' (' + totalCatFilters + ' aktiv)') : '') + '</span>' +
+            '</div>' +
+            '<div class="sidebar-menu-stack">' +
+              '<button type="button" id="sidebarCatTab_genres" data-sb-cat="genres" class="sidebar-menu-row ' + (curTab === 'genres' ? 'active' : '') + (gCount ? ' has-inc' : '') + '" onclick="switchSidebarCategoryTab(\\'genres\\',\\'toggle\\')">' +
+                '<span class="sidebar-menu-row-left"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h16M7 12h10M10 18h4"/></svg>Genres</span>' +
+                '<span class="sidebar-menu-row-right">' + (gCount ? (gCount + ' aktiv') : '') + '<svg class="sb-dir-arrow" viewBox="0 0 9 11" aria-hidden="true"><path d="M2 1.5L7.5 5.5L2 9.5Z"/></svg></span>' +
+              '</button>' +
+              '<button type="button" id="sidebarCatTab_platforms" data-sb-cat="platforms" class="sidebar-menu-row ' + (curTab === 'platforms' ? 'active' : '') + (pCount ? ' has-inc' : '') + '" onclick="switchSidebarCategoryTab(\\'platforms\\',\\'toggle\\')">' +
+                '<span class="sidebar-menu-row-left"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="7" width="20" height="14" rx="2"/><path d="M17 2l-5 5-5-5"/></svg>Streaming-Anbieter</span>' +
+                '<span class="sidebar-menu-row-right">' + (pCount ? (pCount + ' aktiv') : '') + '<svg class="sb-dir-arrow" viewBox="0 0 9 11" aria-hidden="true"><path d="M2 1.5L7.5 5.5L2 9.5Z"/></svg></span>' +
+              '</button>' +
+              '<button type="button" id="sidebarCatTab_eras" data-sb-cat="eras" class="sidebar-menu-row ' + (curTab === 'eras' ? 'active' : '') + (eCount ? ' has-inc' : '') + '" onclick="switchSidebarCategoryTab(\\'eras\\',\\'toggle\\')">' +
+                '<span class="sidebar-menu-row-left"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="18" rx="2"/><path d="M16 2v4M8 2v4M3 10h18"/></svg>Epochen & Jahrzehnte</span>' +
+                '<span class="sidebar-menu-row-right">' + (eCount ? (eCount + ' aktiv') : '') + '<svg class="sb-dir-arrow" viewBox="0 0 9 11" aria-hidden="true"><path d="M2 1.5L7.5 5.5L2 9.5Z"/></svg></span>' +
+              '</button>' +
+              '<button type="button" id="sidebarCatTab_studios" data-sb-cat="studios" class="sidebar-menu-row ' + (curTab === 'studios' ? 'active' : '') + (stCount ? ' has-inc' : '') + '" onclick="switchSidebarCategoryTab(\\'studios\\',\\'toggle\\')">' +
+                '<span class="sidebar-menu-row-left"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M7 4v16M17 4v16M3 8h4M3 16h4M17 8h4M17 16h4M7 12h10"/></svg>Studios & Produktion</span>' +
+                '<span class="sidebar-menu-row-right">' + (stCount ? (stCount + ' aktiv') : '') + '<svg class="sb-dir-arrow" viewBox="0 0 9 11" aria-hidden="true"><path d="M2 1.5L7.5 5.5L2 9.5Z"/></svg></span>' +
+              '</button>' +
+              '<button type="button" id="sidebarCatTab_fsk" data-sb-cat="fsk" class="sidebar-menu-row ' + (curTab === 'fsk' ? 'active' : '') + (fCount ? ' has-inc' : '') + '" onclick="switchSidebarCategoryTab(\\'fsk\\',\\'toggle\\')">' +
+                '<span class="sidebar-menu-row-left"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2 4 5v6c0 5 3.4 9.7 8 11 4.6-1.3 8-6 8-11V5l-8-3z"/></svg>Altersfreigabe (FSK)</span>' +
+                '<span class="sidebar-menu-row-right">' + (fCount ? (fCount + ' aktiv') : '') + '<svg class="sb-dir-arrow" viewBox="0 0 9 11" aria-hidden="true"><path d="M2 1.5L7.5 5.5L2 9.5Z"/></svg></span>' +
+              '</button>' +
+              (isCurrentUserVip() ? (
+                '<button type="button" id="sidebarVipStreamsOnlyBtn" class="sidebar-menu-row ' + (s.onlyVipStreams ? 'active has-inc' : '') + '" onclick="setDirectFilter(\\'vip_streams\\',\\'\\',\\'toggle\\')">' +
+                  '<span class="sidebar-menu-row-left"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="m10 8.5 6 3.5-6 3.5z"/></svg>Nur mit verfügbarem Stream</span>' +
+                  '<span class="sidebar-menu-row-right">' + (s.onlyVipStreams ? 'AKTIV ✓' : 'ALLE') + '</span>' +
+                '</button>'
+              ) : '') +
+            '</div>' +
+          '</div>' +
+
+          /* 2. Darstellung & Skalierung ebenfalls einzeilig in der linken Übersicht */
+          '<div class="sidebar-section">' +
+            '<div class="sidebar-section-title">' +
+              '<span>Ansicht & Komfort</span>' +
+            '</div>' +
+            '<div class="sidebar-menu-stack">' +
+              '<button type="button" id="sidebarSecBtn_design" data-sb-cat="design" class="sidebar-menu-row ' + (curTab === 'design' ? 'active' : '') + '" onclick="switchSidebarCategoryTab(\\'design\\',\\'toggle\\')">' +
+                '<span class="sidebar-menu-row-left"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>Darstellung & Komfort</span>' +
+                '<span class="sidebar-menu-row-right">' + themeBadge + '<svg class="sb-dir-arrow" viewBox="0 0 9 11" aria-hidden="true"><path d="M2 1.5L7.5 5.5L2 9.5Z"/></svg></span>' +
+              '</button>' +
+              '<button type="button" id="sidebarSecBtn_scale" data-sb-cat="scale" class="sidebar-menu-row ' + (curTab === 'scale' ? 'active' : '') + '" onclick="switchSidebarCategoryTab(\\'scale\\',\\'toggle\\')">' +
+                '<span class="sidebar-menu-row-left"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7V4h16v3M9 20h6M12 4v16"/></svg>Skalierung & Textgröße</span>' +
+                '<span class="sidebar-menu-row-right">' + scaleBadge + '<svg class="sb-dir-arrow" viewBox="0 0 9 11" aria-hidden="true"><path d="M2 1.5L7.5 5.5L2 9.5Z"/></svg></span>' +
+              '</button>' +
+              '<button type="button" id="sidebarTrailerPreviewQuickBtn" class="sidebar-menu-row ' + (trailerPreviewEnabled ? 'active has-inc' : '') + '" onclick="toggleTrailerPreviewSettingClient()" title="Automatische Trailer-Vorschau auf der Detailbühne ein- oder ausschalten">' +
+                '<span class="sidebar-menu-row-left"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><polygon points="6 4 20 12 6 20 6 4"/></svg>Trailer-Vorschau</span>' +
+                '<span class="sidebar-menu-row-right">' + (trailerPreviewEnabled ? 'EIN ✓' : 'AUS') + '</span>' +
+              '</button>' +
+              '<button type="button" id="sidebarSecBtn_tvsync" data-sb-cat="tvsync" class="sidebar-menu-row ' + (curTab === 'tvsync' ? 'active' : '') + ((typeof window.isPhoneControllingTvClient === 'function' && window.isPhoneControllingTvClient()) ? ' has-inc' : '') + '" onclick="switchSidebarCategoryTab(\\'tvsync\\',\\'toggle\\')">' +
+                '<span class="sidebar-menu-row-left"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M2 8V6a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2h-6"/><path d="M2 12a9 9 0 0 1 8 8M2 16a5 5 0 0 1 4 4M2 20h.01"/></svg>TV-Fernsteuerung</span>' +
+                '<span class="sidebar-menu-row-right">' + (typeof window.getTvSyncSidebarBadgeTextClient === 'function' ? esc(window.getTvSyncSidebarBadgeTextClient()) : 'TV') + '<svg class="sb-dir-arrow" viewBox="0 0 9 11" aria-hidden="true"><path d="M2 1.5L7.5 5.5L2 9.5Z"/></svg></span>' +
+              '</button>' +
+            '</div>' +
+          '</div>' +
+
+          /* 3. Kompakte System- & App-Werkzeuge am unteren Rand */
+          '<div class="sidebar-section">' +
+            '<div class="sidebar-section-title">' +
+              '<span>App & Werkzeuge</span>' +
+            '</div>' +
+            '<div class="sidebar-nav-grid">' +
+              '<button id="sidebarSettingsBtn" class="btn" onclick="closeFilterSidebar();loadSettingsView()" title="Alle Einstellungen öffnen">' +
+                '<svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.08a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.08a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>Einstellungen' +
+              '</button>' +
+              (!isTvDev ? (
+                '<button id="sidebarOpenInBotBtn" class="btn" onclick="closeFilterSidebar();openCurrentViewInBot()" title="Aktuelle Ansicht im Telegram-Bot öffnen">' +
+                  '<svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M22 2 11 13M22 2l-7 20-4-9-9-4 20-7z"/></svg>Im Bot öffnen' +
+                '</button>'
+              ) : '') +
+              (isInTelegram ? (
+                '<button id="sidebarFullscreenBtn" class="btn" onclick="closeFilterSidebar();toggleTmaFullscreenClient()" title="Bot API 8.0 Vollbild-Modus ein-/ausschalten">' +
+                  '<svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M8 3H5a2 2 0 0 0-2 2v3M21 8V5a2 2 0 0 0-2-2h-3M3 16v3a2 2 0 0 0 2 2h3M16 21h3a2 2 0 0 0 2-2v-3"/></svg>' +
+                  ((window.Telegram && window.Telegram.WebApp && window.Telegram.WebApp.isFullscreen) ? 'Vollbild aus' : 'Vollbild') +
+                '</button>'
+              ) : '') +
+              (isNativeApk ? (
+                '<button id="sidebarApkServerBtn" class="btn blue" onclick="closeFilterSidebar();openNativeApkServerSettingsClient()" title="Cloudflare-Server-URL ändern, Cache leeren oder App-Infos anzeigen">' +
+                  '<svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18"/></svg>Server-URL & App' +
+                '</button>' +
+                (window._teleportApkUpdateInfo && window._teleportApkUpdateInfo.hasUpdate ? (
+                  '<button id="sidebarApkUpdateBtn" class="btn green" onclick="closeFilterSidebar();openApkUpdateDownloadClient()" title="Neue TelePort APK-Version verfügbar">' +
+                    '<svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 19V5M5 12l7-7 7 7"/></svg>Update v' + esc(window._teleportApkUpdateInfo.latestVersion) +
+                  '</button>'
+                ) : '')
+              ) : (
+                '<a id="sidebarApkDownloadBtn" class="btn" href="/apk" target="_blank" rel="noopener noreferrer" onclick="closeFilterSidebar();if(isRealTelegramMiniAppClient()&&tg&&typeof tg.openLink===\\'function\\'){event.preventDefault();tg.openLink(window.location.origin+\\'/apk\\');}" title="TelePort Universal-APK für Android, Android TV & Fire TV Stick laden" style="text-decoration:none">' +
+                  '<svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><rect x="6" y="2" width="12" height="20" rx="2"/><path d="M12 18h.01"/></svg>Android / TV APK' +
+                '</a>'
+              )) +
+              ((isInTelegram && window._tmaHomeScreenStatus !== "added" && window._tmaHomeScreenStatus !== "unsupported") ? (
+                '<button id="sidebarHomeScreenBtn" class="btn" onclick="closeFilterSidebar();addTmaToHomeScreenClient()" title="Bot API 8.0 Mini-App Icon auf dem Smartphone-Startbildschirm ablegen">' +
+                  '<svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>Home-Icon' +
+                '</button>'
+              ) : '') +
+              (canShowSidebarBackBtn ? (
+                '<button id="sidebarBackToolBtn" class="btn" onclick="closeFilterSidebar();goBack()" title="Zurück zur vorherigen Ansicht">' +
+                  '<svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M19 12H5M12 19l-7-7 7-7"/></svg>Zurück' +
+                '</button>'
+              ) : '') +
+              '<button id="sidebarRestartBtn" class="btn" onclick="closeFilterSidebar();restartApp()" title="Alle aktiven Filter zurücksetzen & neu starten">' +
+                '<svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/></svg>Neu starten' +
+              '</button>' +
+            '</div>' +
+          '</div>');
+        }
+
+        // Rechtes Optionen-Panel (#sidebarRightSubPanel) aufbauen, sobald eine Kategorie aktiv ist
+        if (drawer) {
+          drawer.classList.toggle("has-subpanel", Boolean(curTab));
+        }
+        if (subPanel) {
+          if (!curTab) {
+            tpClearElClient(subPanel);
+          } else {
+            let subTitle = "";
+            let subContentHtml = "";
+            let catActiveCount = 0;
+            const isFilterCat = curTab === "genres" || curTab === "platforms" || curTab === "eras" || curTab === "studios" || curTab === "fsk";
+            if (curTab === "genres") {
+              subTitle = "Genres wählen";
+              catActiveCount = gCount;
+              const fallbackGenreMap = state.type === "s" ? SERIES_GENRES_CLIENT : MOVIE_GENRES_CLIENT;
+              const baseGenreNames = (state.genres && Object.keys(state.genres).length > 0)
+                ? Object.keys(state.genres)
+                : Object.keys(fallbackGenreMap || {});
+              const allGenreNames = Array.from(new Set([
+                ...baseGenreNames,
+                ...(s.includedGenres || []),
+                ...(s.excludedGenres || [])
+              ]));
+              subContentHtml = '<div class="direct-filter-grid">' +
+                allGenreNames.map(gName => {
+                  const isInc = (s.includedGenres || []).includes(gName);
+                  const isExc = (s.excludedGenres || []).includes(gName);
+                  return renderDirectFilterOptionCard("genre", gName, getGenreIconSvgClient(gName) + '<span>' + esc(gName) + '</span>', isInc, isExc);
+                }).join("") +
+              '</div>';
+            } else if (curTab === "platforms") {
+              subTitle = "Streaming-Anbieter";
+              catActiveCount = pCount;
+              subContentHtml = '<div class="direct-filter-grid">' +
+                PLATFORM_OPTIONS_CLIENT.map(pl => {
+                  const isInc = incPlatformsSet.has(pl.id);
+                  const isExc = excPlatformsSet.has(pl.id);
+                  return renderDirectFilterOptionCard("platform", pl.id, getPlatformIconSvgClient(pl.id) + '<span>' + esc(pl.label) + '</span>', isInc, isExc);
+                }).join("") +
+              '</div>';
+            } else if (curTab === "eras") {
+              subTitle = "Epochen & Jahrzehnte";
+              catActiveCount = eCount;
+              subContentHtml = '<div class="direct-filter-grid">' +
+                ERA_OPTIONS_CLIENT.map(er => {
+                  const isInc = (s.includedEras || []).includes(er.id);
+                  const isExc = (s.excludedEras || []).includes(er.id);
+                  return renderDirectFilterOptionCard("era", er.id, getEraIconSvgClient(er.id) + '<span>' + esc(er.label) + '</span>', isInc, isExc);
+                }).join("") +
+                renderDirectFilterOptionCard("unreleased", "unreleased", getFskIconSvgClient("unreleased") + '<span>Unveröffentlicht</span>', Boolean(s.showUnreleased), false) +
+              '</div>';
+            } else if (curTab === "studios") {
+              subTitle = "Studios & Produktion";
+              catActiveCount = stCount;
+              subContentHtml = '<div class="direct-filter-grid">' +
+                STUDIO_OPTIONS_CLIENT.map(st => {
+                  const isInc = (s.includedStudios || []).includes(st.id);
+                  const isExc = (s.excludedStudios || []).includes(st.id);
+                  return renderDirectFilterOptionCard("studio", st.id, getStudioIconSvgClient(st.id) + '<span>' + esc(st.label) + '</span>', isInc, isExc);
+                }).join("") +
+              '</div>';
+            } else if (curTab === "fsk") {
+              subTitle = "Altersfreigabe (FSK)";
+              catActiveCount = fCount;
+              subContentHtml = '<div class="direct-filter-grid">' +
+                FSK_OPTIONS_CLIENT.map(f => {
+                  const isInc = (s.includedFsk || []).includes(f);
+                  const isExc = (s.excludedFsk || []).includes(f);
+                  const dispFsk = formatFskDisplayLabelClient(f);
+                  return renderDirectFilterOptionCard("fsk", f, getFskIconSvgClient(f) + '<span>' + esc(dispFsk) + '</span>', isInc, isExc);
+                }).join("") +
+              '</div>';
+            } else if (curTab === "design") {
+              subTitle = "Darstellung & Komfort";
+              subContentHtml =
+                '<div id="sidebarDesignBody" style="display:flex;flex-direction:column;gap:7px">' +
+                  '<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(95px,1fr));gap:6px">' +
+                    '<button id="sidebarThemeBtn_dark" class="btn ' + (appTheme === 'dark' ? 'blue' : '') + '" onclick="setAppTheme(\\'dark\\')"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 12.8A9 9 0 1 1 11.2 3 7 7 0 0 0 21 12.8z"/></svg>Dark</button>' +
+                    '<button id="sidebarThemeBtn_light" class="btn ' + (appTheme === 'light' ? 'blue' : '') + '" onclick="setAppTheme(\\'light\\')"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>Light</button>' +
+                    '<button id="sidebarThemeBtn_cyberpunk" class="btn ' + (appTheme === 'cyberpunk' ? 'blue' : '') + '" onclick="setAppTheme(\\'cyberpunk\\')"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>Cyber</button>' +
+                  '</div>' +
+                  '<button id="sidebarColorblindBtn" class="btn ' + (colorblindMode ? 'blue' : '') + '" style="width:100%;justify-content:space-between" onclick="toggleColorblindMode()">' +
+                    '<span>Farbenblind-Modus</span>' +
+                    '<b>' + (colorblindMode ? 'EIN' : 'AUS') + '</b>' +
+                  '</button>' +
+                  (hasFinePointer ? (
+                    '<button id="sidebarMouseHoverNavBtn" class="btn ' + (mouseHoverNavEnabled ? 'blue' : '') + '" style="width:100%;justify-content:space-between" onclick="toggleMouseHoverNav()">' +
+                      '<span>Maus-Hover Fokus</span>' +
+                      '<b>' + (mouseHoverNavEnabled ? 'EIN' : 'AUS') + '</b>' +
+                    '</button>'
+                  ) : '') +
+                  '<button id="sidebarModalHoldNavBtn" class="btn ' + (modalHoldNavEnabled ? 'blue' : '') + '" style="width:100%;justify-content:space-between" onclick="toggleModalHoldNav()">' +
+                    '<span>Langer Pfeildruck: Titel wechseln</span>' +
+                    '<b>' + (modalHoldNavEnabled ? 'EIN' : 'AUS') + '</b>' +
+                  '</button>' +
+                  '<button id="sidebarHeroToggleBtn" class="btn ' + (!state.heroHidden ? 'blue' : '') + '" style="width:100%;justify-content:space-between" onclick="toggleHeroSliderHidden()">' +
+                    '<span>Spotlight-Banner</span>' +
+                    '<b>' + (state.heroHidden ? 'AUS' : 'EIN') + '</b>' +
+                  '</button>' +
+                '</div>';
+            } else if (curTab === "scale") {
+              subTitle = "Skalierung & Textgröße";
+              subContentHtml =
+                '<div id="sidebarScaleBody" style="display:flex;flex-direction:column;gap:6px">' +
+                  '<div style="display:flex;justify-content:flex-end;align-items:center;gap:6px;margin-bottom:4px">' +
+                    '<button id="sidebarScaleResetBtn" class="btn blue" style="padding:4px 10px" onclick="resetUiScale()"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/></svg>100% Standard</button>' +
+                  '</div>' +
+                  buildScaleRow("Gesamt", "all", [{l:"85%",v:85},{l:"100%",v:100},{l:"115%",v:115},{l:"130%",v:130}]) +
+                  buildScaleRow("Text", "text", [{l:"85%",v:85},{l:"100%",v:100},{l:"115%",v:115},{l:"130%",v:130}]) +
+                  buildScaleRow("Cover", "cover", [{l:"80%",v:80},{l:"100%",v:100},{l:"125%",v:125},{l:"150%",v:150}]) +
+                  buildScaleRow("Menü", "menu", [{l:"85%",v:85},{l:"100%",v:100},{l:"115%",v:115},{l:"125%",v:125}]) +
+                  '<div class="scale-row">' +
+                    '<span class="scale-label">TV-Bildrand (Overscan) <b style="color:var(--blue)">' + (tvOverscanLevel === "0" ? "0%" : (tvOverscanLevel.replace(".", ",") + "%")) + '</b></span>' +
+                    '<div class="scale-opts">' +
+                      '<button id="sbOverscan_0" class="btn ' + (tvOverscanLevel === "0" ? 'blue' : '') + '" onclick="setTvOverscanLevel(\\'0\\')">0% Vollbild</button>' +
+                      '<button id="sbOverscan_2_5" class="btn ' + (tvOverscanLevel === "2.5" ? 'blue' : '') + '" onclick="setTvOverscanLevel(\\'2.5\\')">2,5%</button>' +
+                      '<button id="sbOverscan_5" class="btn ' + (tvOverscanLevel === "5" ? 'blue' : '') + '" onclick="setTvOverscanLevel(\\'5\\')">5%</button>' +
+                    '</div>' +
+                  '</div>' +
+                '</div>';
+            } else if (curTab === "tvsync") {
+              subTitle = "TV-Fernsteuerung & Live-Sync";
+              subContentHtml = (typeof window.buildTvSyncSidebarSubPanelHtmlClient === "function")
+                ? window.buildTvSyncSidebarSubPanelHtmlClient()
+                : '<div class="tv-sync-panel-box">TV-Sync wird geladen...</div>';
+            }
+
+            tpMountSafeTemplateClient(subPanel,
+              '<div class="sidebar-subpanel-top">' +
+                '<div class="sidebar-subpanel-title">' + subTitle + '</div>' +
+                '<div style="display:flex;gap:6px;align-items:center">' +
+                  (isFilterCat && catActiveCount > 0
+                    ? ('<button type="button" id="sidebarSubResetBtn" class="btn danger" style="padding:3px 8px;font-size:10.5px" onclick="resetSidebarCategoryFiltersQuickClient(\\'' + curTab + '\\')" title="Filter dieser Kategorie zurücksetzen"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/></svg>Reset (' + catActiveCount + ')</button>')
+                    : '') +
+                  '<button type="button" id="sidebarSubBackBtn" class="btn" onclick="closeSidebarSubPanelToMain()" title="Zurück in die linke Menü-Übersicht (Pfeil links)"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M19 12H5M12 19l-7-7 7-7"/></svg>Übersicht</button>' +
+                '</div>' +
+              '</div>' +
+              (isFilterCat
+                ? '<div style="font-size:calc(10.5px * var(--scale-text));color:var(--muted);margin-bottom:4px">✓ Einschließen · ✕ Ausschließen</div>'
+                : '') +
+              subContentHtml);
+          }
+        }
+
+        if (!isPreviewOnlyUpdate && !isSubPanelOnlyUpdate) {
+          body.scrollTop = prevBodyScroll;
+        }
+        if (subPanel) {
+          subPanel.scrollTop = (_lastSidebarSubPanelTab === curTab) ? prevSubScroll : 0;
+        }
+        _lastSidebarSubPanelTab = curTab;
+        if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
+          invalidateSpatialVisibleFocusablesCache();
+        }
+        if (isPreviewOnlyUpdate) return;
+
+        const searchRoot = drawer || body;
+        const allowAutoSpatial = shouldUseAutoSpatialFocusClient();
+        if (jumpToOptions && allowAutoSpatial) {
+          focusFirstSidebarFilterOption();
+        } else if (allowAutoSpatial && prevFocusDfId && typeof CSS !== "undefined" && CSS.escape) {
+          const restoredEl = searchRoot.querySelector('[data-df-id="' + CSS.escape(prevFocusDfId) + '"]');
+          if (restoredEl && typeof setSpatialFocus === "function") setSpatialFocus(restoredEl, false);
+        } else if (allowAutoSpatial && prevFocusElId) {
+          const restoredById = document.getElementById(prevFocusElId);
+          if (restoredById && searchRoot.contains(restoredById) && restoredById.style.display !== "none" && restoredById.offsetParent !== null) {
+            if (typeof setSpatialFocus === "function") setSpatialFocus(restoredById, false);
+          } else if (prevFocusElId === "sidebarSubResetBtn" && subPanel) {
+            if (curTab && _lastSidebarSubFocusByTab[curTab]) delete _lastSidebarSubFocusByTab[curTab];
+            focusFirstSidebarFilterOption(true);
+          } else if (prevFocusElId === "sidebarHeaderResetBtn") {
+            const fb = document.getElementById("sidebarCatTab_genres") || document.getElementById("sidebarHeaderCloseBtn") || document.getElementById("sidebarBrandLogo");
+            if (fb && typeof setSpatialFocus === "function") setSpatialFocus(fb, false);
+          }
+        } else if (!allowAutoSpatial && typeof currentSpatialEl !== "undefined" && currentSpatialEl && !currentSpatialEl.isConnected) {
+          if (typeof clearAllSpatialFocusClasses === "function") clearAllSpatialFocusClasses(null);
+          currentSpatialEl = null;
+        }
+      }
+
+      // =========================================================================
+      // 2. LADEHINWEIS & ABORT-CONTROLLER FÜR BLITZSCHNELLERES FILTERN
+      // =========================================================================
+      let activeAbortController = null;
+      function setBusyState(isBusy, messageText) {
+        const bar = document.getElementById("busyOverlayBar");
+        const txt = document.getElementById("busyOverlayText");
+        const grid = document.getElementById("resultsGridContainer");
+        if (txt && messageText) {
+          txt.textContent = String(messageText).replace(/^[⏳🔄🎲📤✨🚀⚡\\s]+/u, "").trim() || "Lade…";
+        }
+        if (bar) bar.classList.toggle("visible", Boolean(isBusy));
+        if (grid) grid.classList.toggle("results-busy", Boolean(isBusy));
+      }
+
+      let activeBotCodePollTimer = null;
+      let activeBotCodeChallenge = null;
+      let botCodePollInFlight = false;
+      let botCodePollRunId = 0;
+
+      function stopBotCodePollClient() {
+        botCodePollRunId++;
+        botCodePollInFlight = false;
+        if (activeBotCodePollTimer) {
+          clearTimeout(activeBotCodePollTimer);
+          activeBotCodePollTimer = null;
+        }
+        if (typeof document !== "undefined" && window._activeBotCodeVisHandler) {
+          document.removeEventListener("visibilitychange", window._activeBotCodeVisHandler);
+          window._activeBotCodeVisHandler = null;
+        }
+        if (typeof window.stopTvPairPollClient === "function") {
+          window.stopTvPairPollClient();
+        }
+      }
+
+      function switchLoginModalTabClient(tabName) {
+        stopBotCodePollClient();
+        state.loginModalTab = tabName;
+        openAccountModal();
+      }
+
+      let authActionInFlight = false;
+
+      async function onTelegramWidgetAuthClient(tgUser) {
+        if (authActionInFlight) return;
+        authActionInFlight = true;
+        const fb = document.getElementById("loginModalFeedback");
+        if (fb) {
+          fb.style.color = "#38bdf8";
+          fb.textContent = "⏳ Prüfe Telegram Login-Widget Signatur (HMAC-SHA256)...";
+        }
+        try {
+          const r = await apiFetchJson(API_BASE + "/auth/telegram-widget", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ user: tgUser })
+          });
+          if (!r || !r.ok || !r.user) {
+            if (fb) {
+              fb.style.color = "#f87171";
+              fb.textContent = "❌ " + (r?.error || "Telegram Widget Login fehlgeschlagen.");
+            }
+            return;
+          }
+          stopBotCodePollClient();
+          sessionToken = r.sessionToken || "";
+          try { localStorage.setItem("tma_session_token", sessionToken); } catch (e) {}
+          if (typeof window.saveCachedAuthUserSnapshot === "function") window.saveCachedAuthUserSnapshot(sessionToken, r.user, false);
+          state.isAuthenticated = true;
+          state.authUser = r.user;
+          chatId = String(r.user.telegramId);
+          clearClientMediaCaches();
+          updateSyncBadge();
+          closeAccountModalClient(false);
+          showHudToast("✅ Via Telegram Login-Widget als " + (r.user.tgUsername ? "@" + r.user.tgUsername : r.user.firstName || r.user.telegramId) + " angemeldet!");
+          if (sessionToken && window.TelePortKeyring && typeof window.TelePortKeyring.authenticateWebSession === "function") {
+            window.TelePortKeyring.authenticateWebSession(sessionToken).then((v1Res) => {
+              window._tpStatusBannerDismissed = false;
+              refreshTeleportStatusAmpelBannerClient();
+              if (typeof window.syncTvReceiverLifecycleClient === "function") {
+                try { window.syncTvReceiverLifecycleClient(); } catch (_se) {}
+              }
+              if (v1Res && v1Res.ok && !isDeviceLoggedInWithoutFilmKeyClient() && window.TelePortCatalog && typeof window.TelePortCatalog.syncCatalogDelta === "function") {
+                return window.TelePortCatalog.syncCatalogDelta({ forceFull: false }).catch(() => {});
+              }
+            }).catch(() => {});
+          }
+          loadDiscover(state.type, state.genreId, state.mode, state.sort);
+        } catch (err) {
+          if (fb) {
+            fb.style.color = "#f87171";
+            fb.textContent = "❌ " + (err?.message || "Verbindungsfehler");
+          }
+        } finally {
+          authActionInFlight = false;
+        }
+      }
+      window.onTelegramWidgetAuthClient = onTelegramWidgetAuthClient;
+
+      function mountTelegramLoginWidgetClient() {
+        const container = document.getElementById("tgLoginWidgetContainer");
+        if (!container) return;
+        const botName = String(state.botUsername || window._lastAdminOverviewCache?.botSetup?.botUsername || "").replace(/^@/, "").trim();
+        if (!botName || botName === "DeinBot") {
+          container.replaceChildren(
+            tpElClient("div", { style: "font-size:11.5px;color:#94a3b8;padding:6px 0" }, [
+              "ℹ️ Sobald ",
+              tpElClient("code", { text: "BOT_USERNAME" }),
+              " / ",
+              tpElClient("code", { text: "TELEGRAM_BOT_TOKEN" }),
+              " gesetzt und bei @BotFather mit ",
+              tpElClient("code", { text: "/setdomain" }),
+              " verknüpft ist, erscheint hier automatisch der offizielle Telegram-Login-Button. Nutze alternativ einfach den ",
+              tpElClient("b", { text: "1-Klick Bot-Code" }),
+              " darüber."
+            ])
+          );
+          return;
+        }
+        tpClearElClient(container);
+        const s = document.createElement("script");
+        s.async = true;
+        s.src = "https://telegram.org/js/telegram-widget.js?22";
+        s.setAttribute("data-telegram-login", botName);
+        s.setAttribute("data-size", "large");
+        s.setAttribute("data-radius", "8");
+        s.setAttribute("data-onauth", "onTelegramWidgetAuthClient(user)");
+        s.setAttribute("data-request-access", "write");
+        container.appendChild(s);
+      }
+
+      async function startBotCodeLoginChallengeClient() {
+        stopBotCodePollClient();
+        const myRunId = botCodePollRunId;
+        const box = document.getElementById("botCodeChallengeBox");
+        const isZeroWorkerOrOfflineBotLogin = Boolean(
+          (typeof isLocalZeroWorkerEnvironment === "function" && isLocalZeroWorkerEnvironment()) ||
+          (window.TelePortCatalog && typeof window.TelePortCatalog.isLocalZeroWorkerEnvironment === "function" && window.TelePortCatalog.isLocalZeroWorkerEnvironment()) ||
+          window._tpLastWorkerOffline
+        );
+        if (isZeroWorkerOrOfflineBotLogin) {
+          if (box) {
+            box.replaceChildren(tpElClient("div", {
+              style: "font-size:12px;color:#fbbf24;padding:8px 0",
+              text: "📴 Offline / 0-Worker-Modus: Bot-Code-Login erfordert eine aktive Worker-Verbindung."
+            }));
+          }
+          showHudToast("📴 Offline / 0-Worker-Modus: Bot-Code-Login nicht verfügbar.");
+          return;
+        }
+        if (box) {
+          box.replaceChildren(tpElClient("div", {
+            style: "font-size:12px;color:#38bdf8;padding:8px 0",
+            text: "⏳ Erzeuge sicheren 6-stelligen Einmal-Code & Bot-Deep-Link..."
+          }));
+        }
+        try {
+          const r = await apiFetchJson(API_BASE + "/auth/bot-code", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ action: "create" })
+          });
+          if (myRunId !== botCodePollRunId || (state && state.isAuthenticated)) return;
+          const liveBox = document.getElementById("botCodeChallengeBox");
+          if (!liveBox) return;
+          if (!r || !r.ok || !r.challengeId) {
+            liveBox.replaceChildren(tpElClient("div", {
+              style: "font-size:12px;color:#f87171",
+              text: "❌ " + String(r?.error || "Konnte Login-Code nicht erstellen.")
+            }));
+            return;
+          }
+          activeBotCodeChallenge = r;
+          if (r.botUsername && !state.botUsername) state.botUsername = r.botUsername;
+          const formattedCode = String(r.code || "").replace(/^(\\d{3})(\\d{3})$/, "$1 $2");
+          const actionRowChildren = [];
+          if (r.deepLink) {
+            const safeDl = safeHttpUrl(r.deepLink);
+            const dlLink = tpElClient("a", {
+              href: safeDl,
+              target: "_blank",
+              rel: "noopener noreferrer",
+              "class": "btn blue",
+              style: "text-decoration:none;font-weight:800",
+              text: "🚀 1-Klick: Direkt in Telegram bestätigen"
+            });
+            dlLink.addEventListener("click", (ev) => {
+              if (window.TelePortNative && typeof window.TelePortNative.openExternalUrl === "function") {
+                ev.preventDefault();
+                window.TelePortNative.openExternalUrl(dlLink.href);
+              }
+            });
+            actionRowChildren.push(dlLink);
+          }
+          if (r.canSimulateConfirm) {
+            actionRowChildren.push(tpElClient("button", {
+              type: "button",
+              "class": "btn",
+              title: "Bestätigt den Code im lokalen Simulator / Vorschau-Modus",
+              text: "🧪 Im Simulator bestätigen",
+              onClick: () => simulateBotCodeConfirmClient(r.challengeId)
+            }));
+          }
+          liveBox.replaceChildren(
+            tpElClient("div", {
+              style: "background:rgba(7,11,25,0.92);border:1px solid rgba(0,240,255,0.4);border-radius:10px;padding:12px;margin-top:6px;display:flex;flex-direction:column;gap:8px;align-items:center;text-align:center"
+            }, [
+              tpElClient("div", { style: "font-size:11.5px;color:#94a3b8" }, [
+                "Sende diesen 6-stelligen Code an den Telegram-Bot oder klicke auf ",
+                tpElClient("b", { text: "Direkt in Telegram bestätigen" }),
+                ":"
+              ]),
+              tpElClient("div", {
+                style: "font-family:monospace;font-variant-numeric:tabular-nums;font-size:26px;font-weight:900;letter-spacing:4px;color:#00f0ff;background:rgba(0,240,255,0.08);border:1px solid rgba(0,240,255,0.3);padding:6px 18px;border-radius:8px;user-select:all",
+                text: formattedCode
+              }),
+              tpElClient("div", { style: "display:flex;gap:8px;flex-wrap:wrap;justify-content:center" }, actionRowChildren),
+              tpElClient("div", {
+                id: "botCodePollStatusText",
+                style: "font-size:11.5px;color:#fbbf24",
+                text: "⏳ Warte auf Bestätigung in Telegram (automatischer Abgleich alle 3,5s)..."
+              })
+            ])
+          );
+          if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
+            invalidateSpatialVisibleFocusablesCache();
+          }
+          let botCodePollAttempts = 0;
+          let botCodeConsecutiveErrors = 0;
+          const activeChallengeId = r.challengeId;
+
+          const scheduleNextBotCodePoll = (delayMs) => {
+            if (myRunId !== botCodePollRunId) return;
+            if (activeBotCodePollTimer) {
+              clearTimeout(activeBotCodePollTimer);
+              activeBotCodePollTimer = null;
+            }
+            activeBotCodePollTimer = setTimeout(async () => {
+              activeBotCodePollTimer = null;
+              if (myRunId !== botCodePollRunId) return;
+              const statusNode = document.getElementById("botCodePollStatusText");
+              if (!statusNode || botCodePollAttempts > 45) {
+                stopBotCodePollClient();
+                if (statusNode && botCodePollAttempts > 45) {
+                  statusNode.style.color = "#f87171";
+                  statusNode.textContent = "⌛ Zeitlimit erreicht. Bitte Code bei Bedarf neu anfordern.";
+                }
+                return;
+              }
+              if (typeof document !== "undefined" && document.hidden) {
+                scheduleNextBotCodePoll(3500);
+                return;
+              }
+              botCodePollAttempts++;
+              const outcome = await pollBotCodeChallengeClient(activeChallengeId);
+              if (myRunId !== botCodePollRunId) return;
+              if (outcome === "confirmed" || outcome === "expired" || outcome === "fatal") {
+                return;
+              }
+              if (outcome === "transient") {
+                botCodeConsecutiveErrors = Math.min(botCodeConsecutiveErrors + 1, 3);
+                const backoffMs = Math.min(14000, 3500 * Math.pow(2, botCodeConsecutiveErrors));
+                const stNode = document.getElementById("botCodePollStatusText");
+                if (stNode) {
+                  stNode.style.color = "#fbbf24";
+                  stNode.textContent = "⚠️ Kurze Verbindungsstörung – prüfe automatisch in " + Math.round(backoffMs / 1000) + "s erneut...";
+                }
+                scheduleNextBotCodePoll(backoffMs);
+                return;
+              }
+              if (botCodeConsecutiveErrors > 0) {
+                botCodeConsecutiveErrors = 0;
+                const stNode = document.getElementById("botCodePollStatusText");
+                if (stNode) {
+                  stNode.style.color = "#fbbf24";
+                  stNode.textContent = "⏳ Warte auf Bestätigung in Telegram (automatischer Abgleich alle 3,5s)...";
+                }
+              }
+              scheduleNextBotCodePoll(3500);
+            }, Math.max(400, Number(delayMs) || 3500));
+          };
+
+          const onBotCodeReturnVisible = () => {
+            if (myRunId !== botCodePollRunId) return;
+            if (typeof document !== "undefined" && !document.hidden) {
+              scheduleNextBotCodePoll(450);
+            }
+          };
+          if (typeof document !== "undefined") {
+            if (window._activeBotCodeVisHandler) {
+              document.removeEventListener("visibilitychange", window._activeBotCodeVisHandler);
+            }
+            window._activeBotCodeVisHandler = onBotCodeReturnVisible;
+            document.addEventListener("visibilitychange", onBotCodeReturnVisible);
+          }
+          scheduleNextBotCodePoll(3500);
+        } catch (err) {
+          if (myRunId !== botCodePollRunId) return;
+          const liveBox = document.getElementById("botCodeChallengeBox");
+          if (liveBox) {
+            liveBox.replaceChildren(tpElClient("div", {
+              style: "font-size:12px;color:#f87171",
+              text: "❌ " + String(err?.message || "Fehler")
+            }));
+          }
+        }
+      }
+
+      async function pollBotCodeChallengeClient(challengeId) {
+        if (!challengeId || botCodePollInFlight || (state && state.isAuthenticated)) return "skip";
+        const stElPre = document.getElementById("botCodePollStatusText");
+        if (!stElPre) {
+          stopBotCodePollClient();
+          return "fatal";
+        }
+        botCodePollInFlight = true;
+        try {
+          const r = await apiFetchJson(API_BASE + "/auth/bot-code", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ action: "poll", challengeId })
+          });
+          if (!r || (state && state.isAuthenticated)) return "skip";
+          const stEl = document.getElementById("botCodePollStatusText");
+          const httpStatus = Number(r?._httpStatus || 0);
+          if (httpStatus === 400 || httpStatus === 401 || httpStatus === 403) {
+            stopBotCodePollClient();
+            if (stEl) {
+              stEl.style.color = "#f87171";
+              stEl.textContent = "⛔ Anmeldung abgebrochen (HTTP " + httpStatus + "). Bitte Code neu anfordern.";
+            }
+            return "fatal";
+          }
+          if (r.status === "expired") {
+            stopBotCodePollClient();
+            if (stEl) {
+              stEl.style.color = "#f87171";
+              stEl.textContent = "⌛ Code abgelaufen. Bitte neuen Code anfordern.";
+            }
+            return "expired";
+          }
+          if (!r.ok) {
+            return "transient";
+          }
+          if (r.status === "confirmed" && r.user && r.sessionToken) {
+            stopBotCodePollClient();
+            sessionToken = r.sessionToken;
+            try { localStorage.setItem("tma_session_token", sessionToken); } catch (e) {}
+            if (typeof window.saveCachedAuthUserSnapshot === "function") window.saveCachedAuthUserSnapshot(sessionToken, r.user, false);
+            state.isAuthenticated = true;
+            state.authUser = r.user;
+            chatId = String(r.user.telegramId);
+            clearClientMediaCaches();
+            updateSyncBadge();
+            closeAccountModalClient(false);
+            showHudToast("✅ Telegram Bot-Login erfolgreich bestätigt!");
+            if (sessionToken && window.TelePortKeyring && typeof window.TelePortKeyring.authenticateWebSession === "function") {
+              window.TelePortKeyring.authenticateWebSession(sessionToken).then((v1Res) => {
+                window._tpStatusBannerDismissed = false;
+                refreshTeleportStatusAmpelBannerClient();
+                if (typeof window.syncTvReceiverLifecycleClient === "function") {
+                  try { window.syncTvReceiverLifecycleClient(); } catch (_se) {}
+                }
+                if (v1Res && v1Res.ok && !isDeviceLoggedInWithoutFilmKeyClient() && window.TelePortCatalog && typeof window.TelePortCatalog.syncCatalogDelta === "function") {
+                  return window.TelePortCatalog.syncCatalogDelta({ forceFull: false }).catch(() => {});
+                }
+              }).catch(() => {});
+            }
+            loadDiscover(state.type, state.genreId, state.mode, state.sort);
+            return "confirmed";
+          }
+          return "pending";
+        } catch (err) {
+          const stCode = Number(err?.status || err?.httpStatus || 0);
+          if (stCode === 400 || stCode === 401 || stCode === 403) {
+            stopBotCodePollClient();
+            const stEl = document.getElementById("botCodePollStatusText");
+            if (stEl) {
+              stEl.style.color = "#f87171";
+              stEl.textContent = "⛔ Anmeldung abgebrochen (" + stCode + "). Bitte Code neu anfordern.";
+            }
+            return "fatal";
+          }
+          return "transient";
+        } finally {
+          botCodePollInFlight = false;
+        }
+      }
+
+      let botCodeSimulateInFlight = false;
+
+      async function simulateBotCodeConfirmClient(challengeId) {
+        if (!challengeId || botCodeSimulateInFlight) return;
+        botCodeSimulateInFlight = true;
+        try {
+          const r = await apiFetchJson(API_BASE + "/auth/bot-code", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ action: "simulate_confirm", challengeId })
+          });
+          if (!r || !r.ok) {
+            showHudToast("⚠️ " + (r?.error || "Simulator-Bestätigung fehlgeschlagen."));
+            return;
+          }
+          await pollBotCodeChallengeClient(challengeId);
+        } catch (err) {
+          showHudToast("⚠️ Netzwerkfehler bei der Simulator-Bestätigung: " + (err?.message || "unbekannt"));
+        } finally {
+          botCodeSimulateInFlight = false;
+        }
+      }
+
+      function toggleAccountSecurityDrawerClient() {
+        state.accountSecurityOpen = !state.accountSecurityOpen;
+        window._tpAccountModalPendingFocusSel = 'button[onclick*="toggleAccountSecurityDrawerClient"]';
+        openAccountModal();
+      }
+
+      function toggleAccountTgApiDrawerClient() {
+        state.accountTgApiOpen = !state.accountTgApiOpen;
+        window._tpAccountModalPendingFocusSel = 'button[onclick*="toggleAccountTgApiDrawerClient"]';
+        openAccountModal();
+      }
+
+      function openTeleportV1FromAccountModalClient(tabName) {
+        stopBotCodePollClient();
+        if (_lastAccountModalTriggerEl && document.body.contains(_lastAccountModalTriggerEl)) {
+          window._tpV1PendingFallbackTriggerEl = _lastAccountModalTriggerEl;
+        }
+        const m = document.getElementById("modalRoot");
+        if (m) tpClearElClient(m);
+        if (typeof window.openTeleportV1KeyringModalClient === "function") {
+          window.openTeleportV1KeyringModalClient(tabName || "devices");
+        } else {
+          window._tpV1PendingFallbackTriggerEl = null;
+          showHudToast("⚠️ TelePort V1 Keyring-Modul ist noch nicht initialisiert.");
+        }
+      }
+
+      let _lastAccountModalTriggerEl = null;
+
+      function closeAccountModalClient(restoreFocus = true) {
+        if (typeof stopBotCodePollClient === "function") {
+          stopBotCodePollClient();
+        }
+        const m = document.getElementById("modalRoot");
+        if (m) tpClearElClient(m);
+        if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
+          invalidateSpatialVisibleFocusablesCache();
+        }
+        if (typeof syncTelegramBackButtonClient === "function") {
+          syncTelegramBackButtonClient();
+        }
+        const allowAccountRestore = typeof shouldUseAutoSpatialFocusClient === "function" && shouldUseAutoSpatialFocusClient();
+        if (restoreFocus && allowAccountRestore && _lastAccountModalTriggerEl && document.body.contains(_lastAccountModalTriggerEl) && typeof jumpSpatialFocus === "function") {
+          const restoreEl = _lastAccountModalTriggerEl;
+          _lastAccountModalTriggerEl = null;
+          setTimeout(() => {
+            if (!shouldUseAutoSpatialFocusClient()) return;
+            if (document.body.contains(restoreEl) && (typeof isSpatialElTrulyVisibleClient !== "function" || isSpatialElTrulyVisibleClient(restoreEl))) {
+              jumpSpatialFocus(restoreEl, false);
+            } else if (typeof focusFirstResultCard === "function") {
+              focusFirstResultCard(false);
+            }
+          }, 20);
+        } else if (restoreFocus && allowAccountRestore) {
+          _lastAccountModalTriggerEl = null;
+          if (typeof focusFirstResultCard === "function") {
+            setTimeout(() => { if (shouldUseAutoSpatialFocusClient()) focusFirstResultCard(false); }, 20);
+          }
+        } else {
+          _lastAccountModalTriggerEl = null;
+          if (typeof currentSpatialEl !== "undefined" && currentSpatialEl && !currentSpatialEl.isConnected) {
+            currentSpatialEl = null;
+          }
+        }
+      }
+
+      function openAccountModal() {
+        const m = document.getElementById("modalRoot");
+        if (!m) return;
+        if (typeof closeSearchGenreDropdownOverlay === "function") {
+          closeSearchGenreDropdownOverlay(false);
+        }
+        const alreadyAccountOpen = Boolean(m.querySelector("#accountModalCloseBtn"));
+        if (!alreadyAccountOpen) {
+          const curEl = (typeof currentSpatialEl !== "undefined" && currentSpatialEl) ? currentSpatialEl : document.activeElement;
+          if (curEl && curEl !== document.body && !m.contains(curEl)) {
+            _lastAccountModalTriggerEl = curEl;
+          }
+          if (m.querySelector(".modal-backdrop")) {
+            if (typeof stopDetailBackgroundVideoTeaserClient === "function") stopDetailBackgroundVideoTeaserClient();
+            if (document.body) document.body.classList.remove("modal-open-pause-hero", "detail-scrolled");
+          }
+        }
+        const isAuth = Boolean(state.isAuthenticated && state.authUser);
+        const u = state.authUser || {};
+        const canCreateOrUpdateAccount = Boolean(state.hasInitData || (isAuth && u.hasPasswordAccount));
+        const activeTab = state.loginModalTab || "telegram";
+        const isSecOpen = Boolean(state.accountSecurityOpen || !isAuth);
+        const isTgApiOpen = Boolean(state.accountTgApiOpen);
+
+        const isTvDev = typeof window.isCurrentDeviceTvModeClient === "function" && window.isCurrentDeviceTvModeClient();
+        const isNativeApk = typeof window.isRunningInTelePortApkClient === "function" && window.isRunningInTelePortApkClient();
+
+        let bodyHtml = "";
+        if (isAuth) {
+          stopBotCodePollClient();
+          bodyHtml += '<div class="panel-box" style="border-color:rgba(16,185,129,0.35)">' +
+            '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:10px">' +
+              '<div class="ui-inline" style="font-size:15px;font-weight:800;color:#34d399">' + uiIcoClient("check", "ui-ico-sm") + (u.tgUsername ? ('@' + esc(u.tgUsername)) : ('ID ' + esc(u.telegramId))) + '</div>' +
+              '<div style="display:flex;gap:6px;align-items:center">' +
+                (u.isVip ? '<span class="ui-inline" style="font-size:11px;font-weight:800;padding:2px 8px;border-radius:999px;background:rgba(251,191,36,0.18);color:#fbbf24;border:1px solid rgba(251,191,36,0.4)">' + uiIcoClient("star", "ui-ico-xs") + 'VIP</span>' : '') +
+                (u.isAdmin ? '<span style="font-size:11px;font-weight:800;padding:2px 8px;border-radius:999px;background:rgba(248,113,113,0.16);color:#f87171;border:1px solid rgba(248,113,113,0.4)">Admin</span>' : '') +
+              '</div>' +
+            '</div>' +
+            '<div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">' +
+              (!isTvDev
+                ? '<button type="button" class="btn green" onclick="openTeleportV1FromAccountModalClient(\\'pair_phone\\')">' + uiIcoClient("tv", "ui-ico-sm") + 'TV / Gerät verbinden</button>'
+                : '<button type="button" class="btn green" onclick="openTeleportV1FromAccountModalClient(\\'pair_tv\\')">' + uiIcoClient("tv", "ui-ico-sm") + 'Kopplungs-Code anzeigen</button>') +
+              '<button type="button" class="btn ' + (isSecOpen ? 'active' : 'blue') + '" onclick="toggleAccountSecurityDrawerClient()">' + uiIcoClient("lock", "ui-ico-sm") + 'Login &amp; 2FA ' + (isSecOpen ? '▴' : '▾') + '</button>' +
+              '<button type="button" class="btn danger" style="margin-left:auto" onclick="logoutWebSession()">' + uiIcoClient("logout", "ui-ico-sm") + 'Abmelden</button>' +
+            '</div>' +
+          '</div>' +
+          '<details class="panel-box" style="padding:10px 12px"' + (isTgApiOpen ? ' open' : '') + '>' +
+            '<summary style="cursor:pointer;font-size:12.5px;font-weight:700;color:var(--muted);list-style:none;display:flex;justify-content:space-between;align-items:center">' +
+              '<span>⚙️ Erweitert (Geräte, API &amp; Admin)</span>' +
+              '<span style="font-size:11px;opacity:0.75">Aufklappen ▾</span>' +
+            '</summary>' +
+            '<div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-top:10px">' +
+              (!isTvDev ? '<button type="button" class="btn" onclick="openTeleportV1FromAccountModalClient(\\'pair_tv\\')">' + uiIcoClient("phone", "ui-ico-sm") + 'Dieses Gerät koppeln</button>' : '') +
+              '<button type="button" class="btn" onclick="openTeleportV1FromAccountModalClient(\\'devices\\')">' + uiIcoClient("shield", "ui-ico-sm") + 'Meine Geräte &amp; Schlüssel</button>' +
+              '<button type="button" class="btn ' + (isTgApiOpen ? 'active' : '') + '" onclick="toggleAccountTgApiDrawerClient()">' + uiIcoClient("key", "ui-ico-sm") + 'Telegram API ' + (isTgApiOpen ? '▴' : '▾') + '</button>' +
+              (u.isAdmin ? '<button type="button" class="btn amber" onclick="closeAccountModalClient(false);loadAdminPanelView()">' + uiIcoClient("crown", "ui-ico-sm") + 'Admin-Werkzeuge</button>' : '') +
+            '</div>' +
+            (isTgApiOpen ? (
+              '<div id="tpTgApiCredsMountAccount" style="margin-top:10px">' +
+                (typeof renderTgApiCredentialsCardHtmlClient === "function" ? renderTgApiCredentialsCardHtmlClient("account") : '') +
+              '</div>' +
+              '<div id="tpLocalTmdbFallbackMountAccount" style="margin-top:8px">' +
+                (typeof renderLocalTmdbFallbackCardHtmlClient === "function" ? renderLocalTmdbFallbackCardHtmlClient("account") : '') +
+              '</div>'
+            ) : '') +
+          '</details>';
+        } else {
+          const tvPairBoxHtml =
+            '<div style="background:rgba(16,185,129,0.08);border:1px solid rgba(52,211,153,0.42);border-radius:10px;padding:11px">' +
+              '<div class="ui-inline" style="font-size:12.5px;font-weight:800;color:#34d399;margin-bottom:4px">' + uiIcoClient("tv", "ui-ico-sm") + 'TelePort-V1 E2E-TV-Kopplung (8-stelliger SAS-Code · Empfohlen)</div>' +
+              '<div class="account-sub-note" style="font-size:11.5px;line-height:1.45;margin-bottom:8px">' +
+                'Erzeugt einen <b>8-stelligen E2E-Kopplungscode</b> (inkl. 5-stelligem SAS-Sicherheitsvergleich) und überträgt <code>Live-App-Keys</code> &amp; <code>User-Private-Key</code> verschlüsselt von deinem Handy auf diesen Fernseher:' +
+              '</div>' +
+              '<div style="display:flex;gap:8px;flex-wrap:wrap">' +
+                '<button type="button" class="btn green" onclick="openTeleportV1FromAccountModalClient(\\'pair_tv\\')">' + uiIcoClient("tv", "ui-ico-sm") + '8-stelligen V1-SAS-Code erzeugen</button>' +
+                '<button type="button" class="btn" onclick="openTeleportV1FromAccountModalClient(\\'devices\\')">' + uiIcoClient("shield", "ui-ico-sm") + 'Meine Geräte &amp; Keyring</button>' +
+              '</div>' +
+            '</div>';
+          const pwaPairBoxHtml = !isTvDev ? (
+            '<div style="background:rgba(16,185,129,0.07);border:1px solid rgba(52,211,153,0.35);border-radius:10px;padding:10px">' +
+              '<div class="ui-inline" style="font-size:12px;font-weight:800;color:#34d399;margin-bottom:4px">' + uiIcoClient("shield", "ui-ico-sm") + 'TelePort-V1 Zweitgerät / PWA per 8-stelligem SAS-Code koppeln</div>' +
+              '<div class="account-sub-note" style="font-size:11.5px;line-height:1.45;margin-bottom:8px">' +
+                'Überträgt alle E2E-Schlüssel sicher von deinem bereits eingerichteten Hauptgerät auf diesen Browser oder dieses Gerät:' +
+              '</div>' +
+              '<div style="display:flex;gap:8px;flex-wrap:wrap">' +
+                '<button type="button" class="btn green" onclick="openTeleportV1FromAccountModalClient(\\'pair_tv\\')">' + uiIcoClient("tv", "ui-ico-sm") + '8-stelligen V1-SAS-Code erzeugen</button>' +
+                '<button type="button" class="btn" onclick="openTeleportV1FromAccountModalClient(\\'recovery\\')">' + uiIcoClient("key", "ui-ico-sm") + 'Recovery-Backup importieren</button>' +
+              '</div>' +
+            '</div>'
+          ) : '';
+          const botCodeBoxHtml =
+            '<div style="background:rgba(14,165,233,0.08);border:1px solid rgba(56,189,248,0.35);border-radius:10px;padding:11px">' +
+              '<div class="ui-inline" style="font-size:12.5px;font-weight:800;color:#38bdf8;margin-bottom:4px">' + uiIcoClient("phone", "ui-ico-sm") + (isTvDev ? 'Alternative: Direkt über den Telegram-Bot anmelden' : 'Schnell-Login per Telegram-Bot (Empfohlen)') + '</div>' +
+              '<div class="account-sub-note" style="font-size:11.5px;line-height:1.45;margin-bottom:8px">' +
+                (isTvDev
+                  ? 'Falls du am Handy noch nicht in TelePort eingeloggt bist, sende diesen Code direkt an deinen Telegram-Bot:'
+                  : 'Funktioniert sofort auf Smartphone, PC &amp; in der Android-APK ohne Drittanbieter-Cookies:') +
+              '</div>' +
+              '<button type="button" class="btn blue" onclick="startBotCodeLoginChallengeClient()">' + uiIcoClient("phone", "ui-ico-sm") + '6-stelligen Bot-Code anfordern</button>' +
+              '<div id="botCodeChallengeBox"></div>' +
+            '</div>';
+          const tgWidgetBoxHtml = (!isTvDev && !isNativeApk) ? (
+            '<div style="background:rgba(139,92,246,0.06);border:1px solid rgba(139,92,246,0.28);border-radius:10px;padding:10px">' +
+              '<div class="ui-inline" style="font-size:12px;font-weight:800;color:#8b5cf6;margin-bottom:4px">' + uiIcoClient("globe", "ui-ico-sm") + 'Alternativ: Browser-Login über Telegram Widget</div>' +
+              '<div id="tgLoginWidgetContainer" style="min-height:34px;display:flex;align-items:center;gap:8px;flex-wrap:wrap"></div>' +
+            '</div>'
+          ) : '';
+
+          bodyHtml += '<div class="panel-box account-login-shell">' +
+            '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:10px">' +
+              '<div class="ui-inline" style="font-size:13.5px;font-weight:800;color:#38bdf8">' + uiIcoClient(isTvDev ? "tv" : "lock", "ui-ico-sm") + (isTvDev ? 'Fernseher anmelden' : 'Anmeldung für Smartphone, Browser &amp; PC') + '</div>' +
+              '<div style="display:flex;gap:5px;flex-wrap:wrap">' +
+                '<button type="button" class="btn ' + (activeTab === "telegram" ? "active" : "") + '" style="padding:4px 10px;font-size:11.5px" onclick="switchLoginModalTabClient(\\'telegram\\')">' + uiIcoClient(isTvDev ? "tv" : "phone", "ui-ico-xs") + (isTvDev ? 'V1-SAS &amp; Bot' : 'Per Telegram &amp; V1-SAS') + '</button>' +
+                '<button type="button" class="btn ' + (activeTab === "password" ? "active" : "") + '" style="padding:4px 10px;font-size:11.5px" onclick="switchLoginModalTabClient(\\'password\\')">' + uiIcoClient("key", "ui-ico-xs") + 'Username &amp; Passwort</button>' +
+              '</div>' +
+            '</div>' +
+            (activeTab === "telegram" ? (
+              '<div style="display:flex;flex-direction:column;gap:10px">' +
+                (isTvDev ? (tvPairBoxHtml + botCodeBoxHtml) : (botCodeBoxHtml + pwaPairBoxHtml + tgWidgetBoxHtml)) +
+                '<div id="tpTgApiCredsMountLogin">' + (typeof renderTgApiCredentialsCardHtmlClient === "function" ? renderTgApiCredentialsCardHtmlClient("login") : '') + '</div>' +
+                '<div id="loginModalFeedback" style="font-size:12px;color:#f87171"></div>' +
+              '</div>'
+            ) : (
+              '<div style="display:flex;flex-direction:column;gap:8px">' +
+                '<p class="account-sub-note" style="font-size:12px;line-height:1.45;margin:0 0 4px 0">' +
+                  'Melde dich mit deinem gespeicherten <b>Username &amp; Passwort</b> an:' +
+                '</p>' +
+                '<input id="loginUsernameInp" class="tma-input" placeholder="Username" onkeydown="if(!event.isComposing&&event.keyCode!==229&&event.key===\\'Enter\\'){event.preventDefault();event.stopPropagation();const p=document.getElementById(\\'loginPasswordInp\\');if(p&&!p.value){if(typeof shouldUseAutoSpatialFocusClient===\\'function\\'&&shouldUseAutoSpatialFocusClient()&&typeof jumpSpatialFocus===\\'function\\')jumpSpatialFocus(p,false);p.focus();}else submitWebLogin();}" style="padding:8px 10px;font-size:13px" />' +
+                '<div style="display:flex;gap:6px;align-items:center">' +
+                  '<input id="loginPasswordInp" class="tma-input" type="password" placeholder="Passwort" onkeydown="if(!event.isComposing&&event.keyCode!==229&&event.key===\\'Enter\\'){event.preventDefault();event.stopPropagation();submitWebLogin();}" style="flex:1;padding:8px 10px;font-size:13px" />' +
+                  '<button type="button" class="btn" aria-pressed="false" aria-label="Passwort ein-/ausblenden" style="padding:8px 10px" onclick="togglePasswordVisibilityClient(\\'loginPasswordInp\\',this)" title="Passwort ein-/ausblenden">' + uiIcoClient("eye", "ui-ico-sm") + '</button>' +
+                '</div>' +
+                '<div id="login2faWrap" style="display:none;flex-direction:column;gap:6px;padding:8px;border-radius:6px;background:rgba(91,70,245,0.14);border:1px solid rgba(91,70,245,0.4)">' +
+                  '<div class="ui-inline" style="font-size:11.5px;font-weight:700;color:#c4b5fd">' + uiIcoClient("shield", "ui-ico-xs") + '2FA-Schutz aktiv: Bitte 6-stelligen Authenticator-Code eingeben</div>' +
+                  '<input id="loginTotpInp" class="tma-input" placeholder="6-stelliger 2FA-Code (z. B. 123456)" maxlength="6" inputmode="numeric" onkeydown="if(!event.isComposing&&event.keyCode!==229&&event.key===\\'Enter\\'){event.preventDefault();event.stopPropagation();submitWebLogin();}" style="padding:8px 10px;border-color:rgba(167,139,250,0.5);font-size:14px;letter-spacing:3px;font-weight:800;text-align:center" />' +
+                '</div>' +
+                '<button class="btn green" onclick="submitWebLogin()">' + uiIcoClient("key", "ui-ico-sm") + 'Einloggen</button>' +
+                '<div id="loginModalFeedback" style="font-size:12px;color:#f87171"></div>' +
+              '</div>'
+            )) +
+          '</div>';
+        }
+
+        if ((canCreateOrUpdateAccount || isAuth) && isSecOpen) {
+          bodyHtml += '<div class="panel-box">' +
+            '<div class="ui-inline" style="font-size:13px;font-weight:800;color:var(--text);margin-bottom:6px">' + uiIcoClient("lock", "ui-ico-sm") + (u.hasPasswordAccount ? 'Username &amp; Passwort ändern' : 'Web-Zugang (Username &amp; Passwort) einrichten') + '</div>' +
+            '<p style="font-size:11.5px;color:var(--muted);margin-bottom:10px">Ermöglicht den bequemen Login im Browser und auf dem Smart-TV auch ohne Telegram auf dem Zweitgerät.</p>' +
+            '<div style="display:flex;flex-direction:column;gap:8px">' +
+              '<input id="setAccUsernameInp" class="tma-input" value="' + esc(u.customUsername || u.tgUsername || '') + '" placeholder="Gewünschter Username (3–32 Zeichen)" onkeydown="if(!event.isComposing&&event.keyCode!==229&&event.key===\\'Enter\\'){event.preventDefault();event.stopPropagation();const p=document.getElementById(\\'setAccPasswordInp\\');if(p&&!p.value){if(typeof shouldUseAutoSpatialFocusClient===\\'function\\'&&shouldUseAutoSpatialFocusClient()&&typeof jumpSpatialFocus===\\'function\\')jumpSpatialFocus(p,false);p.focus();}else submitSaveAccountCredentials();}" style="padding:8px 10px;font-size:13px" />' +
+              '<div style="display:flex;gap:6px;align-items:center">' +
+                '<input id="setAccPasswordInp" class="tma-input" type="password" placeholder="Neues sicheres Passwort (mind. 6 Zeichen)" onkeydown="if(!event.isComposing&&event.keyCode!==229&&event.key===\\'Enter\\'){event.preventDefault();event.stopPropagation();submitSaveAccountCredentials();}" style="flex:1;padding:8px 10px;font-size:13px" />' +
+                '<button type="button" class="btn" aria-pressed="false" aria-label="Passwort ein-/ausblenden" style="padding:8px 10px" onclick="togglePasswordVisibilityClient(\\'setAccPasswordInp\\',this)" title="Passwort ein-/ausblenden">' + uiIcoClient("eye", "ui-ico-sm") + '</button>' +
+              '</div>' +
+              '<button class="btn purple" onclick="submitSaveAccountCredentials()">' + uiIcoClient("save", "ui-ico-sm") + 'Zugangsdaten speichern</button>' +
+              '<div id="setAccFeedback" style="font-size:12px;color:#fbbf24"></div>' +
+            '</div>' +
+          '</div>';
+
+          bodyHtml += '<div class="panel-box" style="border-color:rgba(91,70,245,0.35)">' +
+            '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:6px">' +
+              '<div class="ui-inline" style="font-size:13px;font-weight:800;color:#c4b5fd">' + uiIcoClient("shield", "ui-ico-sm") + 'Zwei-Faktor-Schutz (TOTP 2FA)</div>' +
+              '<span class="ui-inline" style="font-size:11px;font-weight:800;padding:2px 8px;border-radius:999px;background:' + (u.totpEnabled ? 'rgba(16,185,129,0.2);color:#34d399' : 'rgba(148,163,184,0.16);color:var(--muted)') + '">' +
+                (u.totpEnabled ? (uiIcoClient("dot", "ui-ico-xs") + '2FA AKTIV') : 'OPTIONAL') +
+              '</span>' +
+            '</div>' +
+            '<p style="font-size:11.5px;color:var(--muted);margin-bottom:10px">Zusätzlicher Schutz per 6-stelligem Einmalcode (Google Authenticator, Authy, 1Password, Apple Passwörter).</p>' +
+            (u.totpEnabled ? (
+              '<div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">' +
+                '<input id="disable2faCodeInp" class="tma-input" placeholder="6-stelliger 2FA-Code zur Bestätigung" maxlength="6" inputmode="numeric" onkeydown="if(!event.isComposing&&event.keyCode!==229&&event.key===\\'Enter\\'){event.preventDefault();event.stopPropagation();disable2faProtection();}" style="padding:7px 10px;font-size:12.5px;width:230px" />' +
+                '<button class="btn danger" onclick="disable2faProtection()">' + uiIcoClient("unlock", "ui-ico-sm") + '2FA deaktivieren</button>' +
+              '</div>'
+            ) : (
+              '<div>' +
+                '<button class="btn blue" onclick="start2faQrSetup()">' + uiIcoClient("phone", "ui-ico-sm") + '2FA mit QR-Code einrichten</button>' +
+                '<div id="totpSetupMount" style="margin-top:10px"></div>' +
+              '</div>'
+            )) +
+            '<div id="totpFeedback" style="font-size:12px;color:#fbbf24;margin-top:8px"></div>' +
+          '</div>';
+        }
+
+          bodyHtml += '<div class="panel-box" style="border-color:rgba(239,68,68,0.35);background:rgba(239,68,68,0.05);padding:10px 12px">' +
+            '<div id="tpFullResetStep1" style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap">' +
+              '<span style="font-size:12px;color:var(--muted)">Probleme beim Login oder Schlüssel?</span>' +
+              '<button type="button" class="btn danger" onclick="toggleAccountFullResetWarningClient(true)">🗑️ Gerät zurücksetzen</button>' +
+            '</div>' +
+            '<div id="tpFullResetStep2" style="display:none;padding:10px;border-radius:8px;background:rgba(127,29,29,0.35);border:1px solid rgba(248,113,113,0.6)">' +
+              '<div style="font-size:12.5px;font-weight:800;color:#fecaca;margin-bottom:4px">⚠️ Dieses Gerät komplett zurücksetzen?</div>' +
+              '<p style="margin:0 0 10px 0;font-size:11.5px;color:#fee2e2;line-height:1.45">Meldet dich hier ab und löscht alle lokalen Schlüssel &amp; Zwischendaten. Deine Daten in der Cloud bleiben sicher erhalten.</p>' +
+              '<div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">' +
+                '<button type="button" id="tpFullResetConfirmBtn" class="btn danger" style="font-weight:800" onclick="executeFullLocalSessionResetClient()">Ja, jetzt zurücksetzen</button>' +
+                '<button type="button" class="btn" onclick="toggleAccountFullResetWarningClient(false)">Abbrechen</button>' +
+              '</div>' +
+              '<div id="tpFullResetFeedback" style="font-size:11.5px;color:#fde68a;margin-top:8px"></div>' +
+            '</div>' +
+          '</div>';
+
+        tpMountSafeTemplateClient(m, '<div class="tp-overlay-backdrop" style="z-index:250" role="dialog" aria-modal="true" aria-label="Konto und Anmeldung" onclick="if(event.target===this)closeAccountModalClient(true)">' +
+          '<div class="tp-overlay-card is-wide">' +
+            '<div class="tp-overlay-header">' +
+              '<h2 class="tp-overlay-title ui-inline" style="margin:0">' + uiIcoClient("user", "ui-ico") + '<span>Konto &amp; Anmeldung</span></h2>' +
+              '<button type="button" id="accountModalCloseBtn" class="btn close-slate tp-close-btn" title="Schließen (Esc)" aria-label="Schließen" onclick="closeAccountModalClient(true)">' + uiIcoClient("x", "ui-ico tp-close-ico") + '</button>' +
+            '</div>' +
+            bodyHtml +
+          '</div>' +
+        '</div>');
+        if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
+          invalidateSpatialVisibleFocusablesCache();
+        }
+        if (typeof syncTelegramBackButtonClient === "function") {
+          syncTelegramBackButtonClient();
+        }
+
+        if (typeof refreshServerTgApiConfigStatusClient === "function") {
+          refreshServerTgApiConfigStatusClient(false);
+        }
+        if (!isAuth && activeTab === "telegram" && !isTvDev && !isNativeApk) {
+          setTimeout(mountTelegramLoginWidgetClient, 40);
+        } else if (!isAuth && activeTab === "password") {
+          setTimeout(() => {
+            const uInp = document.getElementById("loginUsernameInp");
+            if (uInp) {
+              if (shouldUseAutoSpatialFocusClient() && typeof jumpSpatialFocus === "function") {
+                jumpSpatialFocus(uInp, false);
+              }
+              uInp.focus();
+            }
+          }, 40);
+        }
+        const pendingAccountFocusSel = window._tpAccountModalPendingFocusSel || "";
+        window._tpAccountModalPendingFocusSel = "";
+        if (pendingAccountFocusSel && shouldUseAutoSpatialFocusClient() && typeof jumpSpatialFocus === "function") {
+          setTimeout(() => {
+            if (!m.querySelector("#accountModalCloseBtn") || !shouldUseAutoSpatialFocusClient()) return;
+            const pendingTarget = m.querySelector(pendingAccountFocusSel);
+            if (pendingTarget) jumpSpatialFocus(pendingTarget, true);
+          }, 25);
+        } else if (shouldUseAutoSpatialFocusClient() && (!alreadyAccountOpen || activeTab === "telegram")) {
+          setTimeout(() => {
+            if (!m.querySelector("#accountModalCloseBtn") || !shouldUseAutoSpatialFocusClient()) return;
+            if (document.activeElement && m.contains(document.activeElement) && document.activeElement.tagName === "INPUT") return;
+            const targetBtn =
+              m.querySelector(".tp-overlay-card .btn.green") ||
+              m.querySelector(".tp-overlay-card .btn.blue") ||
+              m.querySelector(".tp-overlay-card .btn.active") ||
+              m.querySelector("#accountModalCloseBtn");
+            if (targetBtn && typeof jumpSpatialFocus === "function") jumpSpatialFocus(targetBtn, false);
+          }, 35);
+        }
+      }
+
+      function togglePasswordVisibilityClient(inputId, btnEl) {
+        const inp = document.getElementById(inputId);
+        if (!inp) return;
+        const isPwd = inp.type === "password";
+        inp.type = isPwd ? "text" : "password";
+        if (btnEl) {
+          const nextTitle = isPwd ? "Wieder verbergen" : "Passwort / Token anzeigen";
+          btnEl.replaceChildren(tpUiIcoNodeClient(isPwd ? "eye_off" : "eye", "ui-ico-sm"));
+          btnEl.title = nextTitle;
+          btnEl.setAttribute("aria-label", nextTitle);
+          btnEl.setAttribute("aria-pressed", isPwd ? "true" : "false");
+        }
+      }
+
+      const TP_CUSTOM_TG_API_STORAGE_KEY = "tp_v1_custom_tg_api_credentials_v1";
+      const TP_CUSTOM_TG_API_SECURE_STORAGE_KEY = "tp_v1_custom_tg_api_hash_enc_v2";
+      const TP_EMERGENCY_VAULT_SEED_KEY = "tp_v1_emergency_vault_seed";
+      const TP_MTPROTO_SESSION_API_ID_KEY = "tp_v1_mtproto_session_api_id";
+      const TP_DELIVERY_BOT_PEER_CACHE_KEY = "tp_v1_delivery_bot_peer_cache";
+      let _tpCustomTgApiMutationGen = 0;
+      let _tpLegacyCustomTgApiMigrationPromise = null;
+      window._tpServerTgApiConfigState = window._tpServerTgApiConfigState || {
+        fetched: false,
+        fetching: false,
+        tg_api_configured: null,
+        server_api_id: null
+      };
+
+      function hasNativeTgApiBridgeClient() {
+        return Boolean(
+          window.TelePortNative &&
+          typeof window.TelePortNative.getTgApiCredentialStatus === "function" &&
+          typeof window.TelePortNative.setCustomTgApiCredentials === "function" &&
+          typeof window.TelePortNative.clearCustomTgApiCredentials === "function"
+        );
+      }
+
+      function validateTgApiCredsClient(rawApiId, rawApiHash) {
+        const cleanId = String(rawApiId == null ? "" : rawApiId).trim();
+        const cleanHash = String(rawApiHash == null ? "" : rawApiHash).trim();
+        const idValid = /^\\d{4,12}$/.test(cleanId);
+        const hashValid = /^[a-fA-F0-9]{32}$/.test(cleanHash);
+        const parsedId = idValid ? Number.parseInt(cleanId, 10) : 0;
+        const valid = Boolean(idValid && Number.isSafeInteger(parsedId) && parsedId > 0 && hashValid);
+        let error = "";
+        if (!cleanId && !cleanHash) {
+          error = "Bitte API-ID (4–12 Ziffern) und API-Hash (32 Hex-Zeichen) eingeben.";
+        } else if (!idValid || !Number.isSafeInteger(parsedId) || parsedId <= 0) {
+          error = "API-ID muss aus 4 bis 12 Ziffern bestehen.";
+        } else if (!hashValid) {
+          error = "API-Hash muss exakt 32 Hex-Zeichen (0–9, a–f) enthalten.";
+        }
+        return {
+          valid,
+          idValid,
+          hashValid,
+          cleanId,
+          cleanHash,
+          parsedId,
+          error
+        };
+      }
+
+      function maskTgApiHashClient(hash) {
+        const s = String(hash || "").trim();
+        if (s.length < 10) return "";
+        return s.slice(0, 4) + "••••••••••••••••••••••••" + s.slice(-4);
+      }
+
+      function isTgBotApi90SecureStorageAvailableClient() {
+        try {
+          const liveTg = (window.Telegram && window.Telegram.WebApp) ? window.Telegram.WebApp : null;
+          if (!liveTg || !liveTg.SecureStorage || typeof liveTg.isVersionAtLeast !== "function") return false;
+          return Boolean(liveTg.isVersionAtLeast("9.0"));
+        } catch (_e) {
+          return false;
+        }
+      }
+
+      function runTgStorageOpWithTimeoutClient(executor, fallback) {
+        return new Promise((resolve) => {
+          let settled = false;
+          const finish = function(val) {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            resolve(val);
+          };
+          const timer = setTimeout(function() { finish(fallback); }, 2500);
+          try {
+            executor(finish);
+          } catch (_e) {
+            finish(fallback);
+          }
+        });
+      }
+
+      async function tgSecureStorageSetClient(key, value) {
+        if (!isTgBotApi90SecureStorageAvailableClient()) return false;
+        try {
+          const ss = window.Telegram.WebApp.SecureStorage;
+          return await runTgStorageOpWithTimeoutClient(function(done) {
+            ss.setItem(key, value, function(err) { done(!err); });
+          }, false);
+        } catch (_e) {
+          return false;
+        }
+      }
+
+      async function tgSecureStorageGetClient(key) {
+        if (!isTgBotApi90SecureStorageAvailableClient()) return "";
+        try {
+          const ss = window.Telegram.WebApp.SecureStorage;
+          return await runTgStorageOpWithTimeoutClient(function(done) {
+            ss.getItem(key, function(err, val) {
+              if (err || typeof val !== "string") done("");
+              else done(val);
+            });
+          }, "");
+        } catch (_e) {
+          return "";
+        }
+      }
+
+      async function tgSecureStorageRemoveClient(key) {
+        if (!isTgBotApi90SecureStorageAvailableClient()) return;
+        try {
+          const ss = window.Telegram.WebApp.SecureStorage;
+          await runTgStorageOpWithTimeoutClient(function(done) {
+            ss.removeItem(key, function() { done(); });
+          }, undefined);
+        } catch (_e) {}
+      }
+
+      function isTgBotApi90DeviceStorageAvailableClient() {
+        try {
+          const liveTg = (window.Telegram && window.Telegram.WebApp) ? window.Telegram.WebApp : null;
+          if (!liveTg || !liveTg.DeviceStorage) return false;
+          if (typeof liveTg.isVersionAtLeast === "function") {
+            return Boolean(liveTg.isVersionAtLeast("9.0"));
+          }
+          return typeof liveTg.DeviceStorage.getItem === "function" && typeof liveTg.DeviceStorage.setItem === "function";
+        } catch (_e) {
+          return false;
+        }
+      }
+
+      async function tgDeviceStorageSetClient(key, value) {
+        if (!isTgBotApi90DeviceStorageAvailableClient()) return false;
+        try {
+          const ds = window.Telegram.WebApp.DeviceStorage;
+          return await runTgStorageOpWithTimeoutClient(function(done) {
+            ds.setItem(key, value, function(err) { done(!err); });
+          }, false);
+        } catch (_e) {
+          return false;
+        }
+      }
+
+      async function tgDeviceStorageGetClient(key) {
+        if (!isTgBotApi90DeviceStorageAvailableClient()) return "";
+        try {
+          const ds = window.Telegram.WebApp.DeviceStorage;
+          return await runTgStorageOpWithTimeoutClient(function(done) {
+            ds.getItem(key, function(err, val) {
+              if (err || typeof val !== "string") done("");
+              else done(val);
+            });
+          }, "");
+        } catch (_e) {
+          return "";
+        }
+      }
+
+      async function tgDeviceStorageRemoveClient(key) {
+        if (!isTgBotApi90DeviceStorageAvailableClient()) return;
+        try {
+          const ds = window.Telegram.WebApp.DeviceStorage;
+          await runTgStorageOpWithTimeoutClient(function(done) {
+            ds.removeItem(key, function() { done(); });
+          }, undefined);
+        } catch (_e) {}
+      }
+
+      const TP_DEVICE_WRAP_KEY_IDB_NAME = "teleport_v1_device_wrap_keys";
+      const TP_DEVICE_WRAP_KEY_IDB_STORE = "keys";
+      const TP_DEVICE_WRAP_KEY_IDB_SLOT = "byo_wrap_v1";
+      let _tpDeviceWrapKeyIdbPromiseClient = null;
+      let _tpCachedNonExtractableWrapKeyClient = null;
+
+      function openDeviceWrapKeyIdbClient() {
+        if (typeof indexedDB === "undefined") return Promise.resolve(null);
+        if (_tpDeviceWrapKeyIdbPromiseClient) return _tpDeviceWrapKeyIdbPromiseClient;
+        _tpDeviceWrapKeyIdbPromiseClient = new Promise(function(resolve) {
+          try {
+            const req = indexedDB.open(TP_DEVICE_WRAP_KEY_IDB_NAME, 1);
+            req.onupgradeneeded = function() {
+              const db = req.result;
+              if (!db.objectStoreNames.contains(TP_DEVICE_WRAP_KEY_IDB_STORE)) {
+                db.createObjectStore(TP_DEVICE_WRAP_KEY_IDB_STORE);
+              }
+            };
+            req.onsuccess = function() { resolve(req.result); };
+            req.onerror = function() {
+              _tpDeviceWrapKeyIdbPromiseClient = null;
+              resolve(null);
+            };
+          } catch (_e) {
+            _tpDeviceWrapKeyIdbPromiseClient = null;
+            resolve(null);
+          }
+        });
+        return _tpDeviceWrapKeyIdbPromiseClient;
+      }
+
+      async function getOrCreateNonExtractableWrapKeyClient() {
+        if (_tpCachedNonExtractableWrapKeyClient) return _tpCachedNonExtractableWrapKeyClient;
+        if (typeof crypto === "undefined" || !crypto.subtle) return null;
+        const db = await openDeviceWrapKeyIdbClient();
+        if (!db) return null;
+        const existing = await new Promise(function(resolve) {
+          try {
+            const tx = db.transaction(TP_DEVICE_WRAP_KEY_IDB_STORE, "readonly");
+            const store = tx.objectStore(TP_DEVICE_WRAP_KEY_IDB_STORE);
+            const req = store.get(TP_DEVICE_WRAP_KEY_IDB_SLOT);
+            req.onsuccess = function() {
+              const val = req.result;
+              if (val && typeof val === "object" && "type" in val && "algorithm" in val) {
+                resolve(val);
+                return;
+              }
+              resolve(null);
+            };
+            req.onerror = function() { resolve(null); };
+          } catch (_e) {
+            resolve(null);
+          }
+        });
+        if (existing) {
+          _tpCachedNonExtractableWrapKeyClient = existing;
+          return existing;
+        }
+        try {
+          const freshKey = await crypto.subtle.generateKey(
+            { name: "AES-GCM", length: 256 },
+            false,
+            ["encrypt", "decrypt"]
+          );
+          const stored = await new Promise(function(resolve) {
+            try {
+              const tx = db.transaction(TP_DEVICE_WRAP_KEY_IDB_STORE, "readwrite");
+              const store = tx.objectStore(TP_DEVICE_WRAP_KEY_IDB_STORE);
+              store.put(freshKey, TP_DEVICE_WRAP_KEY_IDB_SLOT);
+              tx.oncomplete = function() { resolve(true); };
+              tx.onerror = function() { resolve(false); };
+            } catch (_e) {
+              resolve(false);
+            }
+          });
+          if (!stored) return null;
+          _tpCachedNonExtractableWrapKeyClient = freshKey;
+          return freshKey;
+        } catch (_e) {
+          return null;
+        }
+      }
+
+      async function resolveLocalVaultAesKeyClient() {
+        if (typeof crypto === "undefined" || !crypto.subtle) return null;
+        const idbKey = await getOrCreateNonExtractableWrapKeyClient();
+        if (!idbKey) return null;
+        return { key: idbKey, keyMode: "idb_non_extractable" };
+      }
+
+      function cleanupLegacyVaultSeedIfSafeClient() {
+        try {
+          localStorage.removeItem(TP_EMERGENCY_VAULT_SEED_KEY);
+        } catch (_e) {}
+      }
