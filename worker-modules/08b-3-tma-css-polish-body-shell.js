@@ -1,0 +1,1951 @@
+      /* Taktiles Tap-/Klick-Feedback für Desktop & Mobile (auf TV bewusst deaktiviert für 0-Transition 60 FPS) */
+      body:not([data-device="tv"]) .btn:active:not(:disabled),
+      body:not([data-device="tv"]) .ff-tab-btn:active,
+      body:not([data-device="tv"]) .f-pill:active,
+      body:not([data-device="tv"]) .media-mode-tab:active,
+      body:not([data-device="tv"]) .hero-btn-play:active,
+      body:not([data-device="tv"]) .hero-btn-info:active,
+      body:not([data-device="tv"]) .hero-btn-wishlist:active,
+      body:not([data-device="tv"]) .detail-btn-play-white:active,
+      body:not([data-device="tv"]) .detail-btn-glass:active {
+        transform: scale(0.97);
+        transition-duration: 90ms;
+      }
+
+      /* Ruhige, Theme-bewusste Custom-Scrollbars für Modals, Sidebar & Suchvorschläge (nicht auf TV) */
+      body:not([data-device="tv"]) .modal,
+      body:not([data-device="tv"]) .sidebar-body,
+      body:not([data-device="tv"]) .sidebar-right-subpanel,
+      body:not([data-device="tv"]) .rm-entries-scroll,
+      body:not([data-device="tv"]) .search-autocomplete-box {
+        scrollbar-width: thin;
+        scrollbar-color: rgba(148, 163, 184, 0.28) transparent;
+      }
+      body:not([data-device="tv"]) .modal::-webkit-scrollbar,
+      body:not([data-device="tv"]) .sidebar-body::-webkit-scrollbar,
+      body:not([data-device="tv"]) .sidebar-right-subpanel::-webkit-scrollbar,
+      body:not([data-device="tv"]) .rm-entries-scroll::-webkit-scrollbar,
+      body:not([data-device="tv"]) .search-autocomplete-box::-webkit-scrollbar {
+        width: 6px;
+        height: 6px;
+      }
+      body:not([data-device="tv"]) .modal::-webkit-scrollbar-track,
+      body:not([data-device="tv"]) .sidebar-body::-webkit-scrollbar-track,
+      body:not([data-device="tv"]) .sidebar-right-subpanel::-webkit-scrollbar-track,
+      body:not([data-device="tv"]) .rm-entries-scroll::-webkit-scrollbar-track,
+      body:not([data-device="tv"]) .search-autocomplete-box::-webkit-scrollbar-track {
+        background: transparent;
+      }
+      body:not([data-device="tv"]) .modal::-webkit-scrollbar-thumb,
+      body:not([data-device="tv"]) .sidebar-body::-webkit-scrollbar-thumb,
+      body:not([data-device="tv"]) .sidebar-right-subpanel::-webkit-scrollbar-thumb,
+      body:not([data-device="tv"]) .rm-entries-scroll::-webkit-scrollbar-thumb,
+      body:not([data-device="tv"]) .search-autocomplete-box::-webkit-scrollbar-thumb {
+        background: rgba(148, 163, 184, 0.28);
+        border-radius: 999px;
+      }
+      body:not([data-device="tv"]) .modal::-webkit-scrollbar-thumb:hover,
+      body:not([data-device="tv"]) .sidebar-body::-webkit-scrollbar-thumb:hover,
+      body:not([data-device="tv"]) .sidebar-right-subpanel::-webkit-scrollbar-thumb:hover,
+      body:not([data-device="tv"]) .rm-entries-scroll::-webkit-scrollbar-thumb:hover,
+      body:not([data-device="tv"]) .search-autocomplete-box::-webkit-scrollbar-thumb:hover {
+        background: rgba(56, 189, 248, 0.55);
+      }
+      body[data-theme="light"]:not([data-device="tv"]) .modal,
+      body[data-theme="light"]:not([data-device="tv"]) .sidebar-body,
+      body[data-theme="light"]:not([data-device="tv"]) .sidebar-right-subpanel,
+      body[data-theme="light"]:not([data-device="tv"]) .rm-entries-scroll,
+      body[data-theme="light"]:not([data-device="tv"]) .search-autocomplete-box {
+        scrollbar-color: rgba(15, 23, 42, 0.24) transparent;
+      }
+      body[data-theme="light"]:not([data-device="tv"]) .modal::-webkit-scrollbar-thumb,
+      body[data-theme="light"]:not([data-device="tv"]) .sidebar-body::-webkit-scrollbar-thumb,
+      body[data-theme="light"]:not([data-device="tv"]) .sidebar-right-subpanel::-webkit-scrollbar-thumb,
+      body[data-theme="light"]:not([data-device="tv"]) .rm-entries-scroll::-webkit-scrollbar-thumb,
+      body[data-theme="light"]:not([data-device="tv"]) .search-autocomplete-box::-webkit-scrollbar-thumb {
+        background: rgba(15, 23, 42, 0.22);
+      }
+      body[data-theme="light"]:not([data-device="tv"]) .modal::-webkit-scrollbar-thumb:hover,
+      body[data-theme="light"]:not([data-device="tv"]) .sidebar-body::-webkit-scrollbar-thumb:hover,
+      body[data-theme="light"]:not([data-device="tv"]) .sidebar-right-subpanel::-webkit-scrollbar-thumb:hover,
+      body[data-theme="light"]:not([data-device="tv"]) .rm-entries-scroll::-webkit-scrollbar-thumb:hover,
+      body[data-theme="light"]:not([data-device="tv"]) .search-autocomplete-box::-webkit-scrollbar-thumb:hover {
+        background: rgba(2, 132, 199, 0.52);
+      }
+
+      /* Automatischer Lite-Performance-Modus für schwache Smartphones, Tablets & ältere Desktops (data-perf="lite", ohne TV anzutasten) */
+      body[data-perf="lite"]:not([data-device="tv"]) header,
+      body[data-perf="lite"]:not([data-device="tv"]) .sidebar-drawer,
+      body[data-perf="lite"]:not([data-device="tv"]) .sidebar-right-subpanel,
+      body[data-perf="lite"]:not([data-device="tv"]) .sidebar-backdrop,
+      body[data-perf="lite"]:not([data-device="tv"]) .sidebar-section,
+      body[data-perf="lite"]:not([data-device="tv"]) .floating-filter-bar,
+      body[data-perf="lite"]:not([data-device="tv"]) .catalog-focus-info-bar,
+      body[data-perf="lite"]:not([data-device="tv"]) .catalog-back-to-top-fab,
+      body[data-perf="lite"]:not([data-device="tv"]) .catalog-edge-trigger-left,
+      body[data-perf="lite"]:not([data-device="tv"]) .catalog-edge-trigger-right,
+      body[data-perf="lite"]:not([data-device="tv"]) .modal-backdrop,
+      body[data-perf="lite"]:not([data-device="tv"]) .submodal-backdrop,
+      body[data-perf="lite"]:not([data-device="tv"]) .lightbox-backdrop,
+      body[data-perf="lite"]:not([data-device="tv"]) .elevator-backdrop,
+      body[data-perf="lite"]:not([data-device="tv"]) .page-jump-modal-backdrop,
+      body[data-perf="lite"]:not([data-device="tv"]) .person-spotlight-backdrop,
+      body[data-perf="lite"]:not([data-device="tv"]) .tv-quick-jump-elevator,
+      body[data-perf="lite"]:not([data-device="tv"]) .tv-elevator-subpanel,
+      body[data-perf="lite"]:not([data-device="tv"]) #tvSofaRemoteDock,
+      body[data-perf="lite"]:not([data-device="tv"]) #controllerHudBar,
+      body[data-perf="lite"]:not([data-device="tv"]) #hudToast,
+      body[data-perf="lite"]:not([data-device="tv"]) #liveZoomBadgeEl,
+      body[data-perf="lite"]:not([data-device="tv"]) #smartPageIndicatorBtn,
+      body[data-perf="lite"]:not([data-device="tv"]) .hero-btn-info,
+      body[data-perf="lite"]:not([data-device="tv"]) .hero-btn-wishlist,
+      body[data-perf="lite"]:not([data-device="tv"]) .hero-circle-arrow,
+      body[data-perf="lite"]:not([data-device="tv"]) .hero-scroll-down-hint,
+      body[data-perf="lite"]:not([data-device="tv"]) .detail-btn-glass,
+      body[data-perf="lite"]:not([data-device="tv"]) .detail-carousel-side-btn,
+      body[data-perf="lite"]:not([data-device="tv"]) .detail-cinema-player-dock,
+      body[data-perf="lite"]:not([data-device="tv"]) .detail-credits-glass-strip,
+      body[data-perf="lite"]:not([data-device="tv"]) .detail-kicker-link,
+      body[data-perf="lite"]:not([data-device="tv"]) .detail-seek-ripple-badge,
+      body[data-perf="lite"]:not([data-device="tv"]) .detail-sticky-mini-header,
+      body[data-perf="lite"]:not([data-device="tv"]) .detail-delivery-popover,
+      body[data-perf="lite"]:not([data-device="tv"]) .detail-version-select,
+      body[data-perf="lite"]:not([data-device="tv"]) .person-spotlight-card,
+      body[data-perf="lite"]:not([data-device="tv"]) .submodal-box,
+      body[data-perf="lite"]:not([data-device="tv"]) .cinema-dock-btn,
+      body[data-perf="lite"]:not([data-device="tv"]) .cinema-end-overlay,
+      body[data-perf="lite"]:not([data-device="tv"]) .cinema-overlay-btn,
+      body[data-perf="lite"]:not([data-device="tv"]) .cinema-pause-bottom-curtain,
+      body[data-perf="lite"]:not([data-device="tv"]) .cinema-top-hud-close,
+      body[data-perf="lite"]:not([data-device="tv"]) .cinema-vol-popover,
+      body[data-perf="lite"]:not([data-device="tv"]) .expandable-desc-box.is-expanded,
+      body[data-perf="lite"]:not([data-device="tv"]) .search-autocomplete-box,
+      body[data-perf="lite"]:not([data-device="tv"]) .search-genre-dropdown-overlay,
+      body[data-perf="lite"]:not([data-device="tv"]) .season-toolbar-row {
+        backdrop-filter: none !important;
+        -webkit-backdrop-filter: none !important;
+      }
+      body[data-perf="lite"]:not([data-device="tv"]):not([data-theme="light"]) header,
+      body[data-perf="lite"]:not([data-device="tv"]):not([data-theme="light"]) .sidebar-drawer,
+      body[data-perf="lite"]:not([data-device="tv"]):not([data-theme="light"]) .sidebar-right-subpanel,
+      body[data-perf="lite"]:not([data-device="tv"]):not([data-theme="light"]) .tv-quick-jump-elevator,
+      body[data-perf="lite"]:not([data-device="tv"]):not([data-theme="light"]) .tv-elevator-subpanel,
+      body[data-perf="lite"]:not([data-device="tv"]):not([data-theme="light"]) .floating-filter-bar,
+      body[data-perf="lite"]:not([data-device="tv"]):not([data-theme="light"]) .detail-sticky-mini-header,
+      body[data-perf="lite"]:not([data-device="tv"]):not([data-theme="light"]) .detail-delivery-popover,
+      body[data-perf="lite"]:not([data-device="tv"]):not([data-theme="light"]) .search-autocomplete-box,
+      body[data-perf="lite"]:not([data-device="tv"]):not([data-theme="light"]) .search-genre-dropdown-overlay {
+        background: rgba(17, 19, 24, 0.96);
+      }
+      body[data-perf="lite"]:not([data-device="tv"]):not([data-theme="light"]) .hero-btn-info,
+      body[data-perf="lite"]:not([data-device="tv"]):not([data-theme="light"]) .hero-btn-wishlist:not(.saved),
+      body[data-perf="lite"]:not([data-device="tv"]):not([data-theme="light"]) .detail-btn-glass:not(.saved):not(.is-trailer-unavailable) {
+        background: rgba(24, 27, 34, 0.92);
+      }
+      body[data-perf="lite"]:not([data-device="tv"])[data-theme="light"] header,
+      body[data-perf="lite"]:not([data-device="tv"])[data-theme="light"] .sidebar-drawer,
+      body[data-perf="lite"]:not([data-device="tv"])[data-theme="light"] .sidebar-right-subpanel,
+      body[data-perf="lite"]:not([data-device="tv"])[data-theme="light"] .tv-quick-jump-elevator,
+      body[data-perf="lite"]:not([data-device="tv"])[data-theme="light"] .tv-elevator-subpanel,
+      body[data-perf="lite"]:not([data-device="tv"])[data-theme="light"] .floating-filter-bar,
+      body[data-perf="lite"]:not([data-device="tv"])[data-theme="light"] .detail-sticky-mini-header,
+      body[data-perf="lite"]:not([data-device="tv"])[data-theme="light"] .detail-delivery-popover,
+      body[data-perf="lite"]:not([data-device="tv"])[data-theme="light"] .search-autocomplete-box,
+      body[data-perf="lite"]:not([data-device="tv"])[data-theme="light"] .search-genre-dropdown-overlay {
+        background: rgba(248, 250, 252, 0.96);
+      }
+      /* Ultraleichte Open-Animation auf schwachen Geräten: reines 110ms Opacity-Fade ohne Vertikal-Slide oder Glow-Layer */
+      body[data-perf="lite"]:not([data-device="tv"]) .modal-backdrop {
+        animation: detailBackdropOpenIn 0.11s ease-out;
+      }
+      body[data-perf="lite"]:not([data-device="tv"]) .detail-morph-enter .detail-hero-content,
+      body[data-perf="lite"]:not([data-device="tv"]) .detail-morph-enter .detail-content-body,
+      body[data-perf="lite"]:not([data-device="tv"]) .hero-scroll-down-chevron {
+        animation: none !important;
+      }
+      body[data-perf="lite"]:not([data-device="tv"]) .detail-ambilight-glow,
+      body[data-perf="lite"]:not([data-device="tv"]) .detail-scroll-dim-overlay,
+      body[data-perf="lite"]:not([data-device="tv"]) .card-poster-wrap::after {
+        display: none !important;
+      }
+      body[data-perf="lite"]:not([data-device="tv"]) .hero-scroll-dim-overlay,
+      body[data-perf="lite"]:not([data-device="tv"]) .hero-backdrop-layer,
+      body[data-perf="lite"]:not([data-device="tv"]) .hero-inner,
+      body[data-perf="lite"]:not([data-device="tv"]) .detail-backdrop-layer {
+        will-change: auto !important;
+      }
+      body[data-perf="lite"]:not([data-device="tv"]) .grid .card,
+      body[data-perf="lite"]:not([data-device="tv"]) .carousel .card {
+        content-visibility: auto;
+        contain: layout style;
+        contain-intrinsic-size: auto 220px;
+      }
+      body[data-perf="lite"]:not([data-device="tv"]) .grid .card.spatial-focus,
+      body[data-perf="lite"]:not([data-device="tv"]) .grid .card:hover,
+      body[data-perf="lite"]:not([data-device="tv"]) .carousel .card.spatial-focus,
+      body[data-perf="lite"]:not([data-device="tv"]) .carousel .card:hover {
+        content-visibility: visible;
+      }
+      body[data-perf="lite"]:not([data-device="tv"]) .detail-section-block {
+        content-visibility: auto;
+        contain-intrinsic-size: auto 320px;
+      }
+      body[data-perf="lite"]:not([data-device="tv"]) .card:not(.spatial-focus):not(:hover) .card-poster-wrap {
+        box-shadow: none !important;
+      }
+
+      /* Vollständige Barrierefreiheit bei reduzierter Bewegung (Hero, Marquee, Modals, Detail-Morph, Skeletons, Buttons) */
+      @media (prefers-reduced-motion: reduce) {
+        html {
+          scroll-behavior: auto !important;
+        }
+        .card,
+        .skeleton-poster,
+        .skeleton-line,
+        .skeleton-poster::after,
+        .skeleton-line::after,
+        .hero-scroll-down-chevron,
+        .hero-dot.active .hero-thumb-progress-fill,
+        .card-title.is-marquee-overflow .card-title-text,
+        .modal-backdrop,
+        .detail-morph-enter .detail-hero-content,
+        .detail-morph-enter .detail-content-body {
+          animation: none !important;
+          will-change: auto !important;
+        }
+        .hero-curtain-shell,
+        .hero-backdrop-layer,
+        .hero-inner,
+        .card-poster-wrap,
+        .lazy-cover-img,
+        .modal,
+        .modal-backdrop,
+        .sidebar-drawer,
+        .sidebar-right-subpanel,
+        .tv-quick-jump-elevator,
+        .tv-elevator-subpanel,
+        .elevator-backdrop,
+        .sidebar-backdrop,
+        .btn,
+        .ff-tab-btn,
+        .f-pill,
+        .media-mode-tab,
+        .hero-btn-play,
+        .hero-btn-info,
+        .hero-btn-wishlist,
+        .detail-btn-play-white,
+        .detail-btn-glass,
+        .detail-meta-link,
+        .detail-meta-studio,
+        .hero-meta-year,
+        .hero-meta-genre,
+        .modal-genre-link,
+        .modal-meta-item.clickable {
+          transition-duration: 0.01ms !important;
+        }
+        body:not([data-device="tv"]) .btn:active:not(:disabled),
+        body:not([data-device="tv"]) .ff-tab-btn:active,
+        body:not([data-device="tv"]) .f-pill:active,
+        body:not([data-device="tv"]) .media-mode-tab:active,
+        body:not([data-device="tv"]) .hero-btn-play:active,
+        body:not([data-device="tv"]) .hero-btn-info:active,
+        body:not([data-device="tv"]) .hero-btn-wishlist:active,
+        body:not([data-device="tv"]) .detail-btn-play-white:active,
+        body:not([data-device="tv"]) .detail-btn-glass:active {
+          transform: none !important;
+        }
+        body:not([data-device="tv"]) .card-poster-wrap::after {
+          display: none !important;
+        }
+      }
+
+      /* ===== CINEMA-EDITORIAL FEINSCHLIFF (DESKTOP & MOBILE, STRIKT DEAKTIVIERT AUF TV) ===== */
+      .card-sub-meta {
+        font-variant-numeric: tabular-nums;
+        letter-spacing: 0.01em;
+      }
+      body:not([data-device="tv"]) .detail-content-body {
+        border-top: 1px solid rgba(255, 255, 255, 0.08);
+        background-image: none;
+      }
+      body[data-theme="light"]:not([data-device="tv"]) .detail-content-body {
+        border-top-color: rgba(17, 20, 24, 0.09);
+        background-image: none;
+      }
+
+      /* 3. Dezenter Apple-TV Specular-Lichtglanz auf Desktop-Posterkarten (nur Maus/Fine-Pointer, nie TV) */
+      @media (hover: hover) and (pointer: fine) {
+        body:not([data-device="tv"]):not(.kb-nav-active):not(.touch-nav-active) .card-poster-wrap::after {
+          content: "";
+          position: absolute;
+          inset: 0;
+          border-radius: inherit;
+          pointer-events: none;
+          z-index: 3;
+          opacity: 0;
+          background: radial-gradient(
+            210px circle at var(--sheen-x, 50%) var(--sheen-y, 20%),
+            rgba(255, 255, 255, 0.16) 0%,
+            rgba(255, 255, 255, 0.04) 38%,
+            transparent 68%
+          );
+          transition: opacity 0.16s cubic-bezier(0.16, 1, 0.3, 1);
+        }
+        body:not([data-device="tv"]):not(.kb-nav-active):not(.touch-nav-active) .card:hover .card-poster-wrap::after {
+          opacity: 1;
+        }
+      }
+
+      /* ===== TRANSPARENTE TOP-LEISTE ÜBER HERO & DETAIL-BÜHNE (SICHTBAR BEIM SCROLLEN, DARK + LIGHT + TV 60FPS) ===== */
+      body.hero-slider-expanded:not(.hero-scrolled-past):not(.page-scrolled):not(.modal-open-pause-hero) header#topUnifiedBar,
+      body.modal-open-pause-hero:not(.detail-scrolled) header#topUnifiedBar {
+        background-color: transparent !important;
+        background-image: linear-gradient(180deg, rgba(11, 12, 15, 0.72) 0%, rgba(11, 12, 15, 0.28) 64%, rgba(11, 12, 15, 0) 100%) !important;
+        background-repeat: no-repeat !important;
+        background-origin: border-box !important;
+        border-bottom: 0 !important;
+        box-shadow: none !important;
+        backdrop-filter: none !important;
+        -webkit-backdrop-filter: none !important;
+      }
+      body.hero-slider-expanded:not(.hero-scrolled-past):not(.page-scrolled):not(.modal-open-pause-hero) header#topUnifiedBar #sidebarToggleBtn:not(:hover):not(.spatial-focus):not(:focus-visible),
+      body.hero-slider-expanded:not(.hero-scrolled-past):not(.page-scrolled):not(.modal-open-pause-hero) header#topUnifiedBar #topBarBackBtn:not(:hover):not(.spatial-focus):not(:focus-visible),
+      body.hero-slider-expanded:not(.hero-scrolled-past):not(.page-scrolled):not(.modal-open-pause-hero) header#topUnifiedBar #navBtnWishlist:not(:hover):not(.spatial-focus):not(:focus-visible),
+      body.hero-slider-expanded:not(.hero-scrolled-past):not(.page-scrolled):not(.modal-open-pause-hero) header#topUnifiedBar .top-adj-nav-btn:not(:hover):not(.spatial-focus):not(:focus-visible),
+      body.hero-slider-expanded:not(.hero-scrolled-past):not(.page-scrolled):not(.modal-open-pause-hero) header#topUnifiedBar .hero-hide-btn:not(:hover):not(.spatial-focus):not(:focus-visible),
+      body.hero-slider-expanded:not(.hero-scrolled-past):not(.page-scrolled):not(.modal-open-pause-hero) header#topUnifiedBar .brand-logo:not(:hover):not(.spatial-focus):not(:focus-visible),
+      body.modal-open-pause-hero:not(.detail-scrolled) header#topUnifiedBar #sidebarToggleBtn:not(:hover):not(.spatial-focus):not(:focus-visible),
+      body.modal-open-pause-hero:not(.detail-scrolled) header#topUnifiedBar #topBarBackBtn:not(:hover):not(.spatial-focus):not(:focus-visible),
+      body.modal-open-pause-hero:not(.detail-scrolled) header#topUnifiedBar #navBtnWishlist:not(:hover):not(.spatial-focus):not(:focus-visible),
+      body.modal-open-pause-hero:not(.detail-scrolled) header#topUnifiedBar .top-adj-nav-btn:not(:hover):not(.spatial-focus):not(:focus-visible),
+      body.modal-open-pause-hero:not(.detail-scrolled) header#topUnifiedBar .hero-hide-btn:not(:hover):not(.spatial-focus):not(:focus-visible),
+      body.modal-open-pause-hero:not(.detail-scrolled) header#topUnifiedBar .brand-logo:not(:hover):not(.spatial-focus):not(:focus-visible) {
+        background: rgba(11, 12, 15, 0.56) !important;
+        border-color: rgba(255, 255, 255, 0.20) !important;
+        color: #f3f4f6 !important;
+        box-shadow: 0 2px 10px rgba(0, 0, 0, 0.30) !important;
+      }
+      body.hero-slider-expanded:not(.hero-scrolled-past):not(.page-scrolled):not(.modal-open-pause-hero) header#topUnifiedBar .media-mode-switch-inline,
+      body.modal-open-pause-hero:not(.detail-scrolled) header#topUnifiedBar .media-mode-switch-inline {
+        background: rgba(11, 12, 15, 0.56) !important;
+        border-color: rgba(255, 255, 255, 0.20) !important;
+        box-shadow: 0 2px 10px rgba(0, 0, 0, 0.30) !important;
+      }
+      body.hero-slider-expanded:not(.hero-scrolled-past):not(.page-scrolled):not(.modal-open-pause-hero) header#topUnifiedBar .media-mode-tab.active-movie,
+      body.hero-slider-expanded:not(.hero-scrolled-past):not(.page-scrolled):not(.modal-open-pause-hero) header#topUnifiedBar .media-mode-tab.active-series,
+      body.modal-open-pause-hero:not(.detail-scrolled) header#topUnifiedBar .media-mode-tab.active-movie,
+      body.modal-open-pause-hero:not(.detail-scrolled) header#topUnifiedBar .media-mode-tab.active-series {
+        background: #ffffff !important;
+        color: #0b0c0f !important;
+        border-color: #ffffff !important;
+      }
+      body.hero-slider-expanded:not(.hero-scrolled-past):not(.page-scrolled):not(.modal-open-pause-hero) header#topUnifiedBar .media-mode-tab:not(.active-movie):not(.active-series):not(:hover):not(.spatial-focus):not(:focus-visible),
+      body.modal-open-pause-hero:not(.detail-scrolled) header#topUnifiedBar .media-mode-tab:not(.active-movie):not(.active-series):not(:hover):not(.spatial-focus):not(:focus-visible) {
+        color: rgba(243, 244, 246, 0.90) !important;
+      }
+      body.hero-slider-expanded:not(.hero-scrolled-past):not(.page-scrolled):not(.modal-open-pause-hero) header#topUnifiedBar .search-bar,
+      body.modal-open-pause-hero:not(.detail-scrolled) header#topUnifiedBar .search-bar {
+        background: rgba(11, 12, 15, 0.58) !important;
+        border-color: rgba(255, 255, 255, 0.22) !important;
+        box-shadow: 0 2px 12px rgba(0, 0, 0, 0.32) !important;
+      }
+      body.hero-slider-expanded:not(.hero-scrolled-past):not(.page-scrolled):not(.modal-open-pause-hero) header#topUnifiedBar .search-bar:focus-within,
+      body.hero-slider-expanded:not(.hero-scrolled-past):not(.page-scrolled):not(.modal-open-pause-hero) header#topUnifiedBar .search-bar.is-search-focused,
+      body.modal-open-pause-hero:not(.detail-scrolled) header#topUnifiedBar .search-bar:focus-within,
+      body.modal-open-pause-hero:not(.detail-scrolled) header#topUnifiedBar .search-bar.is-search-focused {
+        background: rgba(17, 19, 24, 0.92) !important;
+        border-color: #38bdf8 !important;
+      }
+      body.hero-slider-expanded:not(.hero-scrolled-past):not(.page-scrolled):not(.modal-open-pause-hero) header#topUnifiedBar .search-genre-trigger-btn:not(:hover):not(.spatial-focus):not(:focus-visible),
+      body.hero-slider-expanded:not(.hero-scrolled-past):not(.page-scrolled):not(.modal-open-pause-hero) header#topUnifiedBar .mobile-search-collapse-btn:not(:hover):not(.spatial-focus):not(:focus-visible),
+      body.modal-open-pause-hero:not(.detail-scrolled) header#topUnifiedBar .search-genre-trigger-btn:not(:hover):not(.spatial-focus):not(:focus-visible),
+      body.modal-open-pause-hero:not(.detail-scrolled) header#topUnifiedBar .mobile-search-collapse-btn:not(:hover):not(.spatial-focus):not(:focus-visible) {
+        background: rgba(255, 255, 255, 0.08) !important;
+        color: #f3f4f6 !important;
+        border-right-color: rgba(255, 255, 255, 0.18) !important;
+      }
+      body.hero-slider-expanded:not(.hero-scrolled-past):not(.page-scrolled):not(.modal-open-pause-hero) header#topUnifiedBar .search-genre-trigger-btn.is-open:not(:hover):not(.spatial-focus):not(:focus-visible),
+      body.modal-open-pause-hero:not(.detail-scrolled) header#topUnifiedBar .search-genre-trigger-btn.is-open:not(:hover):not(.spatial-focus):not(:focus-visible) {
+        background: rgba(255, 255, 255, 0.16) !important;
+        color: #ffffff !important;
+      }
+      body.hero-slider-expanded:not(.hero-scrolled-past):not(.page-scrolled):not(.modal-open-pause-hero) header#topUnifiedBar .search-genre-trigger-btn.has-active-genre:not(:hover):not(.spatial-focus):not(:focus-visible),
+      body.modal-open-pause-hero:not(.detail-scrolled) header#topUnifiedBar .search-genre-trigger-btn.has-active-genre:not(:hover):not(.spatial-focus):not(:focus-visible) {
+        background: rgba(14, 165, 233, 0.28) !important;
+        color: #f3f4f6 !important;
+      }
+      body.hero-slider-expanded:not(.hero-scrolled-past):not(.page-scrolled):not(.modal-open-pause-hero) header#topUnifiedBar .search-input-wrap input,
+      body.modal-open-pause-hero:not(.detail-scrolled) header#topUnifiedBar .search-input-wrap input {
+        color: #ffffff !important;
+      }
+      body.hero-slider-expanded:not(.hero-scrolled-past):not(.page-scrolled):not(.modal-open-pause-hero) header#topUnifiedBar .search-input-wrap input::placeholder,
+      body.modal-open-pause-hero:not(.detail-scrolled) header#topUnifiedBar .search-input-wrap input::placeholder {
+        color: rgba(229, 231, 235, 0.78) !important;
+      }
+      body.hero-slider-expanded:not(.hero-scrolled-past):not(.page-scrolled):not(.modal-open-pause-hero) header#topUnifiedBar .search-submit-btn:not(:hover):not(.spatial-focus):not(:focus-visible),
+      body.modal-open-pause-hero:not(.detail-scrolled) header#topUnifiedBar .search-submit-btn:not(:hover):not(.spatial-focus):not(:focus-visible) {
+        color: #f3f4f6 !important;
+      }
+      body.hero-slider-expanded:not(.hero-scrolled-past):not(.page-scrolled):not(.modal-open-pause-hero) header#topUnifiedBar .search-clear-btn:not(:hover):not(.spatial-focus):not(:focus-visible),
+      body.modal-open-pause-hero:not(.detail-scrolled) header#topUnifiedBar .search-clear-btn:not(:hover):not(.spatial-focus):not(:focus-visible) {
+        background: rgba(255, 255, 255, 0.16) !important;
+        border-color: rgba(255, 255, 255, 0.24) !important;
+        color: #ffffff !important;
+      }
+      body[data-device="tv"] header#topUnifiedBar {
+        transition: none !important;
+      }
+      /* Kontrastreicher 1:1 Cyan-Fill Fokus- & Hover-Effekt in der Topbar (innere Such-Steuerelemente bleiben im Pill gekapselt) */
+      body header#topUnifiedBar .media-mode-tab[aria-disabled="true"] {
+        cursor: default !important;
+      }
+      body header#topUnifiedBar #sidebarToggleBtn:hover,
+      body header#topUnifiedBar #sidebarToggleBtn.spatial-focus,
+      body header#topUnifiedBar #sidebarToggleBtn:focus-visible,
+      body header#topUnifiedBar #topBarBackBtn:hover,
+      body header#topUnifiedBar #topBarBackBtn.spatial-focus,
+      body header#topUnifiedBar #topBarBackBtn:focus-visible,
+      body header#topUnifiedBar .brand-logo:hover,
+      body header#topUnifiedBar .brand-logo.spatial-focus,
+      body header#topUnifiedBar .brand-logo:focus-visible,
+      body header#topUnifiedBar .media-mode-tab:not([aria-disabled="true"]):hover,
+      body header#topUnifiedBar .media-mode-tab:not([aria-disabled="true"]).spatial-focus,
+      body header#topUnifiedBar .media-mode-tab:not([aria-disabled="true"]):focus-visible,
+      body header#topUnifiedBar #navBtnWishlist:hover,
+      body header#topUnifiedBar #navBtnWishlist.spatial-focus,
+      body header#topUnifiedBar #navBtnWishlist:focus-visible,
+      body header#topUnifiedBar .top-adj-nav-btn:hover,
+      body header#topUnifiedBar .top-adj-nav-btn.spatial-focus,
+      body header#topUnifiedBar .top-adj-nav-btn:focus-visible,
+      body header#topUnifiedBar .hero-hide-btn:hover,
+      body header#topUnifiedBar .hero-hide-btn.spatial-focus,
+      body header#topUnifiedBar .hero-hide-btn:focus-visible,
+      body header#topUnifiedBar .return-last-detail-chip:hover,
+      body header#topUnifiedBar .return-last-detail-chip.spatial-focus,
+      body header#topUnifiedBar .return-last-detail-chip:focus-visible,
+      body header#topUnifiedBar > .btn:hover,
+      body header#topUnifiedBar > .btn.spatial-focus,
+      body header#topUnifiedBar > .btn:focus-visible {
+        background: #38bdf8 !important;
+        color: #090d16 !important;
+        border-color: #ffffff !important;
+        outline: 3px solid #ffffff !important;
+        outline-offset: 2px !important;
+        box-shadow: 0 8px 22px rgba(0, 0, 0, 0.55) !important;
+        z-index: 30;
+      }
+      /* Innere Such-Buttons: TV-/Tastatur-Fokus kontrastreich im Pill ohne Überlauf; Maus-Hover ruhig & bündig */
+      body header#topUnifiedBar .search-genre-trigger-btn.spatial-focus,
+      body header#topUnifiedBar .search-genre-trigger-btn:focus-visible,
+      body header#topUnifiedBar .mobile-search-collapse-btn.spatial-focus,
+      body header#topUnifiedBar .mobile-search-collapse-btn:focus-visible,
+      body header#topUnifiedBar .search-clear-btn.spatial-focus,
+      body header#topUnifiedBar .search-clear-btn:focus-visible,
+      body header#topUnifiedBar .search-submit-btn.spatial-focus,
+      body header#topUnifiedBar .search-submit-btn:focus-visible {
+        background: #38bdf8 !important;
+        color: #090d16 !important;
+        border-color: #ffffff !important;
+        outline: 2px solid #ffffff !important;
+        outline-offset: -1px !important;
+        box-shadow: none !important;
+        z-index: 30;
+      }
+      body header#topUnifiedBar .search-genre-trigger-btn:hover {
+        background: rgba(255, 255, 255, 0.14) !important;
+        color: #ffffff !important;
+      }
+      body header#topUnifiedBar .search-genre-trigger-btn.has-active-genre:hover {
+        background: rgba(14, 165, 233, 0.30) !important;
+        color: #ffffff !important;
+      }
+      body header#topUnifiedBar .mobile-search-collapse-btn:hover,
+      body header#topUnifiedBar .search-submit-btn:hover {
+        background: rgba(255, 255, 255, 0.14) !important;
+        color: #ffffff !important;
+      }
+      body header#topUnifiedBar .search-clear-btn:hover {
+        background: #0284c7 !important;
+        border-color: #38bdf8 !important;
+        color: #ffffff !important;
+      }
+      body header#topUnifiedBar .brand-logo:hover .brand-text-wrap,
+      body header#topUnifiedBar .brand-logo.spatial-focus .brand-text-wrap,
+      body header#topUnifiedBar .brand-logo:focus-visible .brand-text-wrap,
+      body header#topUnifiedBar .brand-logo:hover .teleport-accent,
+      body header#topUnifiedBar .brand-logo.spatial-focus .teleport-accent,
+      body header#topUnifiedBar .brand-logo:focus-visible .teleport-accent,
+      body header#topUnifiedBar .search-genre-trigger-btn.spatial-focus > :not(.search-genre-quick-reset),
+      body header#topUnifiedBar .search-genre-trigger-btn:focus-visible > :not(.search-genre-quick-reset),
+      body header#topUnifiedBar #sidebarToggleBtn:hover .top-btn-icon,
+      body header#topUnifiedBar #sidebarToggleBtn.spatial-focus .top-btn-icon,
+      body header#topUnifiedBar #sidebarToggleBtn:focus-visible .top-btn-icon,
+      body header#topUnifiedBar .media-mode-tab:not([aria-disabled="true"]):hover *,
+      body header#topUnifiedBar .media-mode-tab:not([aria-disabled="true"]).spatial-focus *,
+      body header#topUnifiedBar .media-mode-tab:not([aria-disabled="true"]):focus-visible * {
+        color: #090d16 !important;
+      }
+      body header#topUnifiedBar .search-genre-trigger-btn .search-genre-quick-reset,
+      body header#topUnifiedBar .search-genre-trigger-btn .search-genre-quick-reset * {
+        color: #f8fafc !important;
+      }
+      body header#topUnifiedBar .brand-logo:hover .teleport-logo-svg circle,
+      body header#topUnifiedBar .brand-logo.spatial-focus .teleport-logo-svg circle,
+      body header#topUnifiedBar .brand-logo:focus-visible .teleport-logo-svg circle {
+        stroke: #090d16 !important;
+      }
+      body header#topUnifiedBar .brand-logo:hover .teleport-logo-svg path,
+      body header#topUnifiedBar .brand-logo.spatial-focus .teleport-logo-svg path,
+      body header#topUnifiedBar .brand-logo:focus-visible .teleport-logo-svg path {
+        fill: #090d16 !important;
+      }
+      body header#topUnifiedBar #searchInput.spatial-focus {
+        background: rgba(56, 189, 248, 0.22) !important;
+        color: #ffffff !important;
+        outline: 2px solid #38bdf8 !important;
+        outline-offset: -2px !important;
+        border-radius: 6px !important;
+      }
+      body[data-theme="light"]:not(.hero-slider-expanded) header#topUnifiedBar #searchInput.spatial-focus,
+      body[data-theme="light"].hero-scrolled-past header#topUnifiedBar #searchInput.spatial-focus,
+      body[data-theme="light"].page-scrolled header#topUnifiedBar #searchInput.spatial-focus,
+      body[data-theme="light"].modal-open-pause-hero.detail-scrolled header#topUnifiedBar #searchInput.spatial-focus {
+        background: #e0f2fe !important;
+        color: #0f172a !important;
+        outline: 2px solid #0284c7 !important;
+      }
+      body header#topUnifiedBar .search-bar:has(#searchInput.spatial-focus) {
+        border-color: #38bdf8 !important;
+        outline: 3px solid #ffffff !important;
+        outline-offset: 2px !important;
+        box-shadow: 0 0 0 3px rgba(56, 189, 248, 0.45), 0 8px 22px rgba(0, 0, 0, 0.55) !important;
+      }
+      body[data-theme="light"] header#topUnifiedBar #sidebarToggleBtn:hover,
+      body[data-theme="light"] header#topUnifiedBar #sidebarToggleBtn.spatial-focus,
+      body[data-theme="light"] header#topUnifiedBar #sidebarToggleBtn:focus-visible,
+      body[data-theme="light"] header#topUnifiedBar #topBarBackBtn:hover,
+      body[data-theme="light"] header#topUnifiedBar #topBarBackBtn.spatial-focus,
+      body[data-theme="light"] header#topUnifiedBar #topBarBackBtn:focus-visible,
+      body[data-theme="light"] header#topUnifiedBar .brand-logo:hover,
+      body[data-theme="light"] header#topUnifiedBar .brand-logo.spatial-focus,
+      body[data-theme="light"] header#topUnifiedBar .brand-logo:focus-visible,
+      body[data-theme="light"] header#topUnifiedBar .media-mode-tab:not([aria-disabled="true"]):hover,
+      body[data-theme="light"] header#topUnifiedBar .media-mode-tab:not([aria-disabled="true"]).spatial-focus,
+      body[data-theme="light"] header#topUnifiedBar .media-mode-tab:not([aria-disabled="true"]):focus-visible,
+      body[data-theme="light"] header#topUnifiedBar #navBtnWishlist:hover,
+      body[data-theme="light"] header#topUnifiedBar #navBtnWishlist.spatial-focus,
+      body[data-theme="light"] header#topUnifiedBar #navBtnWishlist:focus-visible,
+      body[data-theme="light"] header#topUnifiedBar .top-adj-nav-btn:hover,
+      body[data-theme="light"] header#topUnifiedBar .top-adj-nav-btn.spatial-focus,
+      body[data-theme="light"] header#topUnifiedBar .top-adj-nav-btn:focus-visible,
+      body[data-theme="light"] header#topUnifiedBar .hero-hide-btn:hover,
+      body[data-theme="light"] header#topUnifiedBar .hero-hide-btn.spatial-focus,
+      body[data-theme="light"] header#topUnifiedBar .hero-hide-btn:focus-visible,
+      body[data-theme="light"] header#topUnifiedBar .return-last-detail-chip:hover,
+      body[data-theme="light"] header#topUnifiedBar .return-last-detail-chip.spatial-focus,
+      body[data-theme="light"] header#topUnifiedBar .return-last-detail-chip:focus-visible,
+      body[data-theme="light"] header#topUnifiedBar > .btn:hover,
+      body[data-theme="light"] header#topUnifiedBar > .btn.spatial-focus,
+      body[data-theme="light"] header#topUnifiedBar > .btn:focus-visible {
+        background: #0369a1 !important;
+        color: #ffffff !important;
+        border-color: #0369a1 !important;
+        outline: 3px solid #0284c7 !important;
+        outline-offset: 2px !important;
+        box-shadow: 0 0 0 2px #ffffff, 0 0 0 5px #0284c7 !important;
+      }
+      body[data-theme="light"] header#topUnifiedBar .search-genre-trigger-btn.spatial-focus,
+      body[data-theme="light"] header#topUnifiedBar .search-genre-trigger-btn:focus-visible,
+      body[data-theme="light"] header#topUnifiedBar .mobile-search-collapse-btn.spatial-focus,
+      body[data-theme="light"] header#topUnifiedBar .mobile-search-collapse-btn:focus-visible,
+      body[data-theme="light"] header#topUnifiedBar .search-clear-btn.spatial-focus,
+      body[data-theme="light"] header#topUnifiedBar .search-clear-btn:focus-visible,
+      body[data-theme="light"] header#topUnifiedBar .search-submit-btn.spatial-focus,
+      body[data-theme="light"] header#topUnifiedBar .search-submit-btn:focus-visible {
+        background: #0369a1 !important;
+        color: #ffffff !important;
+        border-color: #0369a1 !important;
+        outline: 2px solid #0284c7 !important;
+        outline-offset: -1px !important;
+        box-shadow: none !important;
+      }
+      body[data-theme="light"] header#topUnifiedBar .search-genre-trigger-btn:hover,
+      body[data-theme="light"] header#topUnifiedBar .mobile-search-collapse-btn:hover {
+        background: #e6e9ef !important;
+        color: #111418 !important;
+      }
+      body[data-theme="light"] header#topUnifiedBar .search-genre-trigger-btn.has-active-genre:hover {
+        background: #bae6fd !important;
+        color: #0c4a6e !important;
+      }
+      body[data-theme="light"] header#topUnifiedBar .search-submit-btn:hover {
+        background: #e0f2fe !important;
+        color: #0369a1 !important;
+      }
+      body[data-theme="light"] header#topUnifiedBar .search-genre-trigger-btn:not(.spatial-focus):not(:focus-visible) .search-genre-quick-reset,
+      body[data-theme="light"] header#topUnifiedBar .search-genre-trigger-btn:not(.spatial-focus):not(:focus-visible) .search-genre-quick-reset * {
+        color: #0f172a !important;
+      }
+      body[data-theme="light"].hero-slider-expanded:not(.hero-scrolled-past):not(.page-scrolled):not(.modal-open-pause-hero) header#topUnifiedBar .search-genre-trigger-btn:not(:hover) .search-genre-quick-reset,
+      body[data-theme="light"].modal-open-pause-hero:not(.detail-scrolled) header#topUnifiedBar .search-genre-trigger-btn:not(:hover) .search-genre-quick-reset {
+        background: rgba(255, 255, 255, 0.18) !important;
+        border-color: rgba(255, 255, 255, 0.34) !important;
+        color: #ffffff !important;
+      }
+      body[data-theme="light"].hero-slider-expanded:not(.hero-scrolled-past):not(.page-scrolled):not(.modal-open-pause-hero) header#topUnifiedBar .search-genre-trigger-btn:not(:hover) .search-genre-quick-reset *,
+      body[data-theme="light"].modal-open-pause-hero:not(.detail-scrolled) header#topUnifiedBar .search-genre-trigger-btn:not(:hover) .search-genre-quick-reset * {
+        color: #ffffff !important;
+      }
+      body[data-theme="light"] header#topUnifiedBar .search-genre-trigger-btn .search-genre-quick-reset:hover,
+      body[data-theme="light"] header#topUnifiedBar .search-genre-trigger-btn .search-genre-quick-reset:hover * {
+        color: #ffffff !important;
+      }
+      body[data-theme="light"] header#topUnifiedBar #sidebarToggleBtn:hover .top-btn-icon,
+      body[data-theme="light"] header#topUnifiedBar #sidebarToggleBtn.spatial-focus .top-btn-icon,
+      body[data-theme="light"] header#topUnifiedBar #sidebarToggleBtn:focus-visible .top-btn-icon,
+      body[data-theme="light"] header#topUnifiedBar .brand-logo:hover *,
+      body[data-theme="light"] header#topUnifiedBar .brand-logo.spatial-focus *,
+      body[data-theme="light"] header#topUnifiedBar .brand-logo:focus-visible *,
+      body[data-theme="light"] header#topUnifiedBar .search-genre-trigger-btn.spatial-focus > :not(.search-genre-quick-reset),
+      body[data-theme="light"] header#topUnifiedBar .search-genre-trigger-btn:focus-visible > :not(.search-genre-quick-reset),
+      body[data-theme="light"] header#topUnifiedBar .media-mode-tab:not([aria-disabled="true"]):hover *,
+      body[data-theme="light"] header#topUnifiedBar .media-mode-tab:not([aria-disabled="true"]).spatial-focus *,
+      body[data-theme="light"] header#topUnifiedBar .media-mode-tab:not([aria-disabled="true"]):focus-visible * {
+        color: #ffffff !important;
+      }
+      body[data-theme="light"] header#topUnifiedBar .brand-logo:hover .teleport-logo-svg circle,
+      body[data-theme="light"] header#topUnifiedBar .brand-logo.spatial-focus .teleport-logo-svg circle,
+      body[data-theme="light"] header#topUnifiedBar .brand-logo:focus-visible .teleport-logo-svg circle {
+        stroke: #ffffff !important;
+      }
+      body[data-theme="light"] header#topUnifiedBar .brand-logo:hover .teleport-logo-svg path,
+      body[data-theme="light"] header#topUnifiedBar .brand-logo.spatial-focus .teleport-logo-svg path,
+      body[data-theme="light"] header#topUnifiedBar .brand-logo:focus-visible .teleport-logo-svg path {
+        fill: #ffffff !important;
+      }
+      body[data-device="tv"] header#topUnifiedBar .spatial-focus,
+      body[data-device="tv"] header#topUnifiedBar .search-bar:has(#searchInput.spatial-focus) {
+        box-shadow: none !important;
+      }
+
+      /* Status-Ampel (Banner & Settings), Einheitliche Overlays & 3-Tab Admin-Werkzeuge */
+      .tp-status-ampel-banner-mount:empty { display: none; }
+      .tp-status-ampel-banner-mount {
+        position: relative;
+        z-index: 35;
+        max-width: 1380px;
+        margin: 8px auto 0 auto;
+        padding: 0 14px;
+        box-sizing: border-box;
+      }
+      /* Über ausgeklapptem Vollbild-Hero sauber unterhalb der Top-Leiste andocken (kein Konflikt mit negativem Hero-Margin und voller Kontrast im Light/Dark-Mode) */
+      body.hero-slider-expanded:not(.hero-scrolled-past):not(.page-scrolled):not(.modal-open-pause-hero) .tp-status-ampel-banner-mount:not(:empty) {
+        position: absolute;
+        top: calc(var(--sticky-header-height, 54px) + var(--tg-safe-top, 0px) + 8px);
+        left: 0;
+        right: 0;
+        margin: 0 auto;
+        z-index: 35;
+        pointer-events: none;
+      }
+      body.hero-slider-expanded:not(.hero-scrolled-past):not(.page-scrolled):not(.modal-open-pause-hero) .tp-status-ampel-banner-mount .tp-status-ampel-banner,
+      body.hero-slider-expanded:not(.hero-scrolled-past):not(.page-scrolled):not(.modal-open-pause-hero) .tp-status-ampel-banner-mount .tp-device-onboarding-card {
+        pointer-events: auto;
+      }
+      body.modal-open-pause-hero .tp-status-ampel-banner-mount {
+        display: none;
+      }
+      .tp-status-ampel-banner {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px 12px;
+        padding: 9px 13px;
+        border-radius: var(--radius-md, 12px);
+        background: rgba(19, 21, 26, 0.92);
+        border: 1px solid var(--border-subtle, rgba(255, 255, 255, 0.12));
+        box-shadow: 0 8px 24px rgba(0, 0, 0, 0.34);
+        backdrop-filter: blur(10px);
+        -webkit-backdrop-filter: blur(10px);
+        contain: layout style;
+      }
+      .tp-status-ampel-banner.is-warn {
+        border-color: rgba(245, 158, 11, 0.45);
+      }
+      .tp-status-ampel-banner.is-err {
+        border-color: rgba(248, 113, 113, 0.48);
+      }
+      body[data-theme="light"] .tp-status-ampel-banner {
+        background: rgba(255, 255, 255, 0.96);
+        border-color: rgba(17, 20, 24, 0.14);
+        box-shadow: 0 6px 18px rgba(15, 23, 42, 0.10);
+      }
+      body[data-theme="light"] .tp-status-ampel-banner.is-warn {
+        border-color: rgba(217, 119, 6, 0.45);
+      }
+      body[data-theme="light"] .tp-status-ampel-banner.is-err {
+        border-color: rgba(220, 38, 38, 0.42);
+      }
+      body[data-theme="cyberpunk"] .tp-status-ampel-banner {
+        background: rgba(10, 6, 24, 0.94);
+        border-color: rgba(0, 240, 255, 0.45);
+      }
+      .tp-status-ampel-banner-items {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 7px 10px;
+        flex: 1 1 260px;
+        min-width: 0;
+      }
+      .tp-status-ampel-banner-actions {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        flex-wrap: wrap;
+        flex-shrink: 0;
+      }
+      .tp-status-dot {
+        width: 8px;
+        height: 8px;
+        border-radius: 999px;
+        flex-shrink: 0;
+        display: inline-block;
+        background: #94a3b8;
+      }
+      .tp-status-dot.is-ok { background: #10b981; }
+      .tp-status-dot.is-warn { background: #f59e0b; }
+      .tp-status-dot.is-err { background: #ef4444; }
+      .tp-status-ampel-chip {
+        display: inline-flex;
+        align-items: center;
+        gap: 7px;
+        font-size: 12px;
+        font-weight: 700;
+        color: var(--text);
+        background: var(--bg-elevated, rgba(255, 255, 255, 0.05));
+        border: 1px solid var(--border-subtle, rgba(255, 255, 255, 0.10));
+        border-radius: 9px;
+        padding: 4px 9px;
+        max-width: 100%;
+      }
+      .tp-status-ampel-chip.is-ok { border-color: rgba(16, 185, 129, 0.36); background: rgba(16, 185, 129, 0.10); }
+      .tp-status-ampel-chip.is-warn { border-color: rgba(245, 158, 11, 0.42); background: rgba(245, 158, 11, 0.12); }
+      .tp-status-ampel-chip.is-err { border-color: rgba(248, 113, 113, 0.45); background: rgba(239, 68, 68, 0.11); }
+      body[data-theme="light"] .tp-status-ampel-chip.is-ok { background: rgba(16, 185, 129, 0.10); border-color: rgba(5, 150, 105, 0.35); }
+      body[data-theme="light"] .tp-status-ampel-chip.is-warn { background: rgba(245, 158, 11, 0.12); border-color: rgba(217, 119, 6, 0.40); }
+      body[data-theme="light"] .tp-status-ampel-chip.is-err { background: rgba(239, 68, 68, 0.09); border-color: rgba(220, 38, 38, 0.35); }
+      .tp-status-ampel-chip-label {
+        color: var(--muted);
+        font-weight: 600;
+        font-size: 11px;
+      }
+      .tp-status-ampel-grid {
+        display: grid;
+        grid-template-columns: repeat(auto-fit, minmax(225px, 1fr));
+        gap: 10px;
+        margin-top: 8px;
+      }
+      .tp-status-ampel-item {
+        display: flex;
+        flex-direction: column;
+        justify-content: space-between;
+        gap: 8px;
+        padding: 11px 12px;
+        border-radius: 10px;
+        background: var(--bg-elevated, rgba(255, 255, 255, 0.04));
+        border: 1px solid var(--border-subtle, rgba(255, 255, 255, 0.10));
+      }
+      body[data-theme="light"] .tp-status-ampel-item {
+        background: #f8fafc;
+        border-color: rgba(17, 20, 24, 0.12);
+      }
+      .tp-status-ampel-item.is-ok { border-color: rgba(16, 185, 129, 0.42); }
+      .tp-status-ampel-item.is-warn { border-color: rgba(245, 158, 11, 0.48); }
+      .tp-status-ampel-item.is-err { border-color: rgba(248, 113, 113, 0.52); }
+      .tp-status-ampel-item-head {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        font-size: 11px;
+        font-weight: 800;
+        color: var(--muted);
+        text-transform: uppercase;
+        letter-spacing: 0.45px;
+      }
+      .tp-status-ampel-item-val {
+        display: flex;
+        align-items: center;
+        gap: 7px;
+        font-size: 13.5px;
+        font-weight: 800;
+        color: var(--text);
+        line-height: 1.3;
+        margin-top: 3px;
+      }
+      .tp-status-ampel-item-sub {
+        font-size: 11.5px;
+        color: var(--muted);
+        line-height: 1.45;
+        margin-top: 3px;
+      }
+      /* Ruhige 1-2-3-Startkarte fuer neue, angemeldete Geraete ohne Film-Schluessel */
+      .tp-device-onboarding-card {
+        display: flex;
+        flex-direction: column;
+        gap: 14px;
+        padding: 18px 20px;
+        border-radius: var(--radius-lg, 16px);
+        background: rgba(18, 22, 31, 0.96);
+        border: 1px solid rgba(56, 189, 248, 0.30);
+        box-shadow: 0 12px 32px rgba(0, 0, 0, 0.36);
+        backdrop-filter: blur(12px);
+        -webkit-backdrop-filter: blur(12px);
+        color: var(--text);
+        contain: layout style;
+      }
+      body[data-theme="light"] .tp-device-onboarding-card {
+        background: rgba(255, 255, 255, 0.98);
+        border-color: rgba(2, 132, 199, 0.28);
+        box-shadow: 0 10px 28px rgba(15, 23, 42, 0.10);
+      }
+      body[data-theme="cyberpunk"] .tp-device-onboarding-card {
+        background: rgba(10, 6, 26, 0.96);
+        border-color: rgba(0, 240, 255, 0.48);
+      }
+      .tp-onboard-head {
+        display: flex;
+        align-items: flex-start;
+        justify-content: space-between;
+        gap: 12px;
+        flex-wrap: wrap;
+      }
+      .tp-onboard-head-copy {
+        flex: 1 1 320px;
+        min-width: 0;
+      }
+      .tp-onboard-kicker {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        font-size: 11px;
+        font-weight: 700;
+        color: #38bdf8;
+        letter-spacing: 0.35px;
+        text-transform: uppercase;
+        margin-bottom: 4px;
+      }
+      body[data-theme="light"] .tp-onboard-kicker {
+        color: #0369a1;
+      }
+      .tp-onboard-title {
+        font-size: 16.5px;
+        font-weight: 800;
+        color: var(--text);
+        line-height: 1.3;
+        margin: 0;
+      }
+      .tp-onboard-subtitle {
+        font-size: 12.5px;
+        color: var(--muted);
+        line-height: 1.5;
+        margin: 5px 0 0 0;
+      }
+      .tp-onboard-meta {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        flex-wrap: wrap;
+        flex-shrink: 0;
+      }
+      .tp-onboard-device-tag {
+        font-size: 11px;
+        color: var(--muted);
+        background: var(--bg-elevated, rgba(255, 255, 255, 0.05));
+        border: 1px solid var(--border-subtle, rgba(255, 255, 255, 0.10));
+        border-radius: 8px;
+        padding: 4px 8px;
+        font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      }
+      body[data-theme="light"] .tp-onboard-device-tag {
+        background: #f1f5f9;
+        border-color: rgba(15, 23, 42, 0.12);
+      }
+      .tp-onboard-steps {
+        display: grid;
+        grid-template-columns: repeat(auto-fit, minmax(250px, 1fr));
+        gap: 12px;
+      }
+      .tp-onboard-step {
+        display: flex;
+        flex-direction: column;
+        justify-content: space-between;
+        gap: 10px;
+        padding: 14px 15px;
+        border-radius: 12px;
+        background: var(--bg-elevated, rgba(255, 255, 255, 0.035));
+        border: 1px solid var(--border-subtle, rgba(255, 255, 255, 0.10));
+        transition: border-color 0.18s ease, background 0.18s ease;
+      }
+      .tp-onboard-step.is-primary {
+        border-color: rgba(56, 189, 248, 0.36);
+        background: rgba(56, 189, 248, 0.06);
+      }
+      .tp-onboard-step.is-active {
+        border-color: rgba(16, 185, 129, 0.50);
+      }
+      body[data-theme="light"] .tp-onboard-step {
+        background: #f8fafc;
+        border-color: rgba(15, 23, 42, 0.11);
+      }
+      body[data-theme="light"] .tp-onboard-step.is-primary {
+        background: #f0f9ff;
+        border-color: rgba(2, 132, 199, 0.34);
+      }
+      .tp-onboard-step-head {
+        display: flex;
+        align-items: center;
+        gap: 9px;
+      }
+      .tp-onboard-step-num {
+        width: 24px;
+        height: 24px;
+        border-radius: 8px;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        font-size: 12px;
+        font-weight: 800;
+        flex-shrink: 0;
+        background: rgba(56, 189, 248, 0.18);
+        color: #7dd3fc;
+      }
+      body[data-theme="light"] .tp-onboard-step-num {
+        background: rgba(2, 132, 199, 0.14);
+        color: #0369a1;
+      }
+      .tp-onboard-step-title {
+        font-size: 13.5px;
+        font-weight: 800;
+        color: var(--text);
+        line-height: 1.25;
+      }
+      .tp-onboard-step-tag {
+        font-size: 11px;
+        color: var(--muted);
+        font-weight: 600;
+      }
+      .tp-onboard-step-desc {
+        font-size: 12px;
+        color: var(--muted);
+        line-height: 1.48;
+      }
+      .tp-onboard-panel {
+        display: flex;
+        flex-direction: column;
+        gap: 9px;
+        padding-top: 8px;
+        border-top: 1px dashed var(--border-subtle, rgba(255, 255, 255, 0.12));
+      }
+      .tp-onboard-qr-wrap {
+        display: flex;
+        align-items: center;
+        gap: 12px;
+        flex-wrap: wrap;
+      }
+      .tp-onboard-qr-box {
+        width: 132px;
+        height: 132px;
+        padding: 6px;
+        border-radius: 10px;
+        background: #ffffff;
+        border: 1px solid rgba(15, 23, 42, 0.14);
+        flex-shrink: 0;
+        box-sizing: border-box;
+      }
+      .tp-onboard-qr-svg {
+        display: block;
+        width: 100%;
+        height: 100%;
+        shape-rendering: crispEdges;
+      }
+      .tp-onboard-code-box {
+        flex: 1 1 130px;
+        display: flex;
+        flex-direction: column;
+        gap: 6px;
+        min-width: 0;
+      }
+      .tp-onboard-pair-code {
+        font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+        font-size: 20px;
+        font-weight: 900;
+        letter-spacing: 2.2px;
+        color: var(--text);
+        padding: 6px 10px;
+        border-radius: 8px;
+        background: rgba(15, 23, 42, 0.45);
+        border: 1px solid rgba(56, 189, 248, 0.35);
+        text-align: center;
+        user-select: all;
+      }
+      body[data-theme="light"] .tp-onboard-pair-code {
+        background: #ffffff;
+        color: #0f172a;
+        border-color: rgba(2, 132, 199, 0.35);
+      }
+      .tp-onboard-sas-box {
+        padding: 8px 10px;
+        border-radius: 9px;
+        background: rgba(16, 185, 129, 0.14);
+        border: 1px solid rgba(16, 185, 129, 0.42);
+        font-size: 12px;
+        color: var(--text);
+      }
+      .tp-onboard-sas-code {
+        font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+        font-size: 18px;
+        font-weight: 900;
+        letter-spacing: 3px;
+        color: #34d399;
+      }
+      body[data-theme="light"] .tp-onboard-sas-code {
+        color: #047857;
+      }
+      .tp-onboard-input-row {
+        display: flex;
+        gap: 6px;
+        align-items: center;
+      }
+      .tp-onboard-input {
+        width: 100%;
+        min-width: 0;
+        padding: 8px 10px;
+        border-radius: 8px;
+        border: 1px solid var(--border-subtle, rgba(255, 255, 255, 0.16));
+        background: rgba(15, 23, 42, 0.50);
+        color: var(--text);
+        font-size: 12px;
+        font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+        box-sizing: border-box;
+      }
+      body[data-theme="light"] .tp-onboard-input {
+        background: #ffffff;
+        border-color: rgba(15, 23, 42, 0.18);
+        color: #0f172a;
+      }
+      .tp-onboard-status-note {
+        font-size: 11.5px;
+        line-height: 1.45;
+        color: var(--muted);
+      }
+      .tp-onboard-status-note.is-ok { color: #34d399; }
+      .tp-onboard-status-note.is-err { color: #fbbf24; }
+      body[data-theme="light"] .tp-onboard-status-note.is-ok { color: #047857; }
+      body[data-theme="light"] .tp-onboard-status-note.is-err { color: #b45309; }
+      .tp-onboard-actions {
+        display: flex;
+        gap: 7px;
+        flex-wrap: wrap;
+        align-items: center;
+      }
+      .tp-catalog-sync-progress {
+        width: 100%;
+        margin-top: 8px;
+        padding: 9px 11px;
+        border-radius: 10px;
+        background: rgba(56, 189, 248, 0.10);
+        border: 1px solid rgba(56, 189, 248, 0.34);
+        display: flex;
+        flex-direction: column;
+        gap: 6px;
+      }
+      body[data-theme="light"] .tp-catalog-sync-progress {
+        background: rgba(14, 165, 233, 0.09);
+        border-color: rgba(2, 132, 199, 0.32);
+      }
+      body[data-theme="cyberpunk"] .tp-catalog-sync-progress {
+        background: rgba(0, 240, 255, 0.09);
+        border-color: rgba(0, 240, 255, 0.45);
+      }
+      .tp-catalog-sync-progress-head {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 10px;
+        font-size: 12px;
+        font-weight: 700;
+        color: var(--text);
+      }
+      .tp-catalog-sync-progress-pct {
+        font-size: 11px;
+        font-weight: 800;
+        color: #38bdf8;
+        font-variant-numeric: tabular-nums;
+        flex-shrink: 0;
+      }
+      body[data-theme="light"] .tp-catalog-sync-progress-pct {
+        color: #0284c7;
+      }
+      .tp-catalog-sync-progress-track {
+        position: relative;
+        width: 100%;
+        height: 6px;
+        border-radius: 999px;
+        overflow: hidden;
+        background: rgba(148, 163, 184, 0.22);
+      }
+      .tp-catalog-sync-progress-fill {
+        height: 100%;
+        border-radius: 999px;
+        background: linear-gradient(90deg, #0ea5e9, #38bdf8, #34d399);
+        transition: width 0.25s ease;
+      }
+      .tp-catalog-sync-progress-fill.is-indeterminate {
+        width: 38% !important;
+        animation: tpSyncProgressSlide 1.35s ease-in-out infinite;
+      }
+      @keyframes tpSyncProgressSlide {
+        0% { transform: translateX(-110%); }
+        100% { transform: translateX(280%); }
+      }
+
+      /* Einheitliches TelePort Overlay-/Dialog-System (MTProto-Login, BYO-API, Bot-Start, Codec-Hinweis, Keyring) */
+      .tp-overlay-backdrop {
+        position: fixed;
+        inset: 0;
+        z-index: 999998;
+        background: rgba(2, 6, 23, 0.84);
+        backdrop-filter: blur(8px);
+        -webkit-backdrop-filter: blur(8px);
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        padding: calc(14px + var(--tg-safe-top, env(safe-area-inset-top, 0px))) calc(12px + var(--tg-safe-right, env(safe-area-inset-right, 0px))) calc(14px + var(--tg-safe-bottom, env(safe-area-inset-bottom, 0px))) calc(12px + var(--tg-safe-left, env(safe-area-inset-left, 0px)));
+        overflow-y: auto;
+        box-sizing: border-box;
+      }
+      .tp-overlay-card {
+        background: var(--surface, #13151a);
+        color: var(--text, #f3f4f6);
+        border: 1px solid rgba(56, 189, 248, 0.36);
+        border-radius: var(--radius-lg, 16px);
+        max-width: 460px;
+        width: 100%;
+        max-height: calc(100vh - 32px);
+        max-height: calc(100dvh - 28px - var(--tg-safe-top, env(safe-area-inset-top, 0px)) - var(--tg-safe-bottom, env(safe-area-inset-bottom, 0px)));
+        overflow-y: auto;
+        padding: 20px 22px;
+        box-shadow: 0 22px 54px rgba(0, 0, 0, 0.72);
+        box-sizing: border-box;
+        font-family: inherit;
+      }
+      .tp-overlay-card.is-warn {
+        border-color: rgba(245, 158, 11, 0.48);
+      }
+      body[data-theme="light"] .tp-overlay-backdrop {
+        background: rgba(15, 23, 42, 0.56);
+      }
+      body[data-theme="light"] .tp-overlay-card {
+        background: var(--surface, #ffffff);
+        color: var(--text, #111418);
+        border-color: rgba(2, 132, 199, 0.32);
+        box-shadow: 0 18px 46px rgba(15, 23, 42, 0.22);
+      }
+      body[data-theme="light"] .tp-overlay-header {
+        border-bottom-color: rgba(15, 23, 42, 0.10);
+      }
+      body[data-theme="cyberpunk"] .tp-overlay-card {
+        background: rgba(10, 6, 24, 0.97);
+        border-color: rgba(0, 240, 255, 0.55);
+      }
+      .tp-overlay-header {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 12px;
+        padding-bottom: 12px;
+        margin-bottom: 14px;
+        border-bottom: 1px solid var(--border-subtle, rgba(255, 255, 255, 0.09));
+      }
+      .tp-overlay-header.is-top-aligned {
+        align-items: flex-start;
+      }
+      .tp-overlay-title-wrap {
+        min-width: 0;
+        flex: 1 1 auto;
+        display: flex;
+        flex-direction: column;
+        gap: 3px;
+      }
+      .tp-overlay-title {
+        font-size: 16px;
+        font-weight: 800;
+        color: var(--text, #f3f4f6);
+        line-height: 1.3;
+        min-width: 0;
+      }
+      .tp-overlay-subtitle {
+        font-size: 12px;
+        color: var(--muted, #9ca3af);
+        line-height: 1.4;
+        font-weight: 500;
+      }
+      .tp-overlay-header-actions {
+        display: inline-flex;
+        align-items: center;
+        gap: 8px;
+        flex-shrink: 0;
+      }
+      @media (max-width: 560px) {
+        .tp-overlay-card,
+        .submodal-box,
+        .page-jump-modal-box,
+        .tp-kb-help-card {
+          padding: 16px;
+        }
+      }
+      @media (max-width: 430px) {
+        .tp-overlay-card,
+        .submodal-box,
+        .page-jump-modal-box,
+        .tp-kb-help-card {
+          padding: 14px;
+          border-radius: 14px;
+        }
+        .tp-keyring-tabs {
+          grid-template-columns: repeat(2, minmax(0, 1fr));
+        }
+        .tp-overlay-actions {
+          justify-content: stretch;
+        }
+        .tp-overlay-actions > .btn {
+          flex: 1 1 auto;
+          justify-content: center;
+          min-height: 40px;
+        }
+        .tp-vault-banner {
+          font-size: 12px;
+          padding: 10px 12px;
+          gap: 8px;
+        }
+      }
+      .tp-overlay-desc {
+        font-size: 12.5px;
+        line-height: 1.5;
+        color: var(--muted, #9ca3af);
+        margin: 0 0 12px 0;
+      }
+      .tp-overlay-guide {
+        background: var(--bg-elevated, #22262f);
+        border: 1px solid var(--border-subtle, rgba(255, 255, 255, 0.10));
+        border-radius: 10px;
+        padding: 10px 12px;
+        margin-bottom: 12px;
+        font-size: 11.5px;
+        color: var(--muted, #9ca3af);
+        line-height: 1.5;
+      }
+      .tp-overlay-guide b,
+      .tp-overlay-guide strong {
+        color: var(--text, #f3f4f6);
+      }
+      .tp-overlay-guide a {
+        color: var(--accent-primary, #38bdf8);
+        font-weight: 700;
+        text-decoration: underline;
+      }
+      .tp-overlay-label {
+        display: block;
+        font-size: 11.5px;
+        font-weight: 700;
+        color: var(--muted, #9ca3af);
+        margin-bottom: 4px;
+      }
+      .tp-overlay-tab-row {
+        display: flex;
+        gap: 6px;
+        margin-bottom: 14px;
+      }
+      .tp-overlay-tab-row > .btn {
+        flex: 1;
+        justify-content: center;
+      }
+      .tp-overlay-actions {
+        display: flex;
+        align-items: center;
+        justify-content: flex-end;
+        gap: 8px;
+        flex-wrap: wrap;
+        margin-top: 10px;
+      }
+      .tp-overlay-status {
+        margin-top: 10px;
+        font-size: 12px;
+        min-height: 18px;
+        color: var(--accent-primary, #38bdf8);
+        line-height: 1.4;
+      }
+      .tp-overlay-status.is-err {
+        color: #fb7185;
+      }
+      body[data-theme="light"] .tp-overlay-status.is-err {
+        color: #dc2626;
+      }
+      .tp-overlay-badge {
+        display: inline-flex;
+        align-items: center;
+        gap: 5px;
+        font-size: 11px;
+        font-weight: 700;
+        padding: 3px 8px;
+        border-radius: 8px;
+        background: rgba(56, 189, 248, 0.14);
+        color: var(--accent-primary, #38bdf8);
+        border: 1px solid rgba(56, 189, 248, 0.34);
+      }
+      .tp-overlay-badge.is-ok {
+        background: rgba(16, 185, 129, 0.14);
+        color: #34d399;
+        border-color: rgba(16, 185, 129, 0.36);
+      }
+      body[data-theme="light"] .tp-overlay-badge.is-ok {
+        color: #047857;
+      }
+      .tp-overlay-qr-box {
+        background: var(--bg-elevated, #22262f);
+        border: 1px dashed var(--accent-primary, #38bdf8);
+        border-radius: 12px;
+        padding: 14px;
+        margin-bottom: 8px;
+        font-size: 12px;
+        color: var(--text, #f3f4f6);
+      }
+      .tp-vault-banner {
+        position: fixed;
+        top: calc(var(--tg-safe-top, env(safe-area-inset-top, 0px)) + 12px);
+        left: 50%;
+        transform: translateX(-50%);
+        z-index: 999999;
+        max-width: calc(100vw - 20px - var(--tg-safe-left, env(safe-area-inset-left, 0px)) - var(--tg-safe-right, env(safe-area-inset-right, 0px)));
+        width: 540px;
+        background: var(--surface, #13151a);
+        color: var(--text, #f3f4f6);
+        border: 1px solid rgba(245, 158, 11, 0.72);
+        padding: 11px 14px;
+        border-radius: 12px;
+        box-shadow: 0 16px 40px rgba(0, 0, 0, 0.65);
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 12px;
+        font-size: 13px;
+        font-weight: 700;
+        box-sizing: border-box;
+      }
+      body[data-theme="light"] .tp-vault-banner {
+        box-shadow: 0 12px 32px rgba(15, 23, 42, 0.18);
+      }
+      .tp-overlay-card.is-wide {
+        max-width: 680px;
+      }
+      .tp-overlay-card.is-compact {
+        max-width: 440px;
+      }
+      .tp-overlay-subtitle-row {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        flex-wrap: wrap;
+        margin-top: 5px;
+      }
+      .tp-keyring-tabs {
+        display: grid;
+        grid-template-columns: repeat(4, minmax(0, 1fr));
+        gap: 6px;
+        padding: 4px;
+        border-radius: 11px;
+        background: var(--bg-elevated, rgba(255, 255, 255, 0.04));
+        border: 1px solid var(--border-subtle, rgba(255, 255, 255, 0.09));
+        margin-bottom: 14px;
+      }
+      @media (max-width: 620px) {
+        .tp-keyring-tabs {
+          grid-template-columns: repeat(2, minmax(0, 1fr));
+        }
+      }
+      .tp-keyring-tab {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        gap: 6px;
+        padding: 8px 10px;
+        border-radius: 8px;
+        border: 1px solid transparent;
+        background: transparent;
+        color: var(--muted, #9ca3af);
+        font-size: 12px;
+        font-weight: 700;
+        cursor: pointer;
+        text-align: center;
+        line-height: 1.25;
+        transition: background 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+      }
+      .tp-keyring-tab:hover {
+        color: var(--text, #f3f4f6);
+        background: rgba(255, 255, 255, 0.05);
+      }
+      .tp-keyring-tab.is-active {
+        background: rgba(14, 165, 233, 0.18);
+        border-color: rgba(56, 189, 248, 0.55);
+        color: var(--text, #f3f4f6);
+      }
+      body[data-theme="light"] .tp-keyring-tabs {
+        background: #f1f5f9;
+        border-color: #cbd5e1;
+      }
+      body[data-theme="light"] .tp-keyring-tab:hover {
+        background: rgba(15, 23, 42, 0.06);
+      }
+      body[data-theme="light"] .tp-keyring-tab.is-active {
+        background: #ffffff;
+        border-color: #0284c7;
+        color: #0369a1;
+        box-shadow: 0 2px 6px rgba(15, 23, 42, 0.08);
+      }
+      body[data-device="tv"] .tp-keyring-tab {
+        transition: none !important;
+      }
+      .tp-keyring-section {
+        padding: 13px 14px;
+        border-radius: 12px;
+        background: var(--bg-elevated, rgba(255, 255, 255, 0.04));
+        border: 1px solid var(--border-subtle, rgba(255, 255, 255, 0.10));
+        display: flex;
+        flex-direction: column;
+        gap: 9px;
+      }
+      .tp-keyring-section.is-sky { border-color: rgba(56, 189, 248, 0.34); }
+      .tp-keyring-section.is-emerald { border-color: rgba(16, 185, 129, 0.36); }
+      .tp-keyring-section.is-amber { border-color: rgba(245, 158, 11, 0.42); }
+      body[data-theme="light"] .tp-keyring-section {
+        background: #f8fafc;
+        border-color: #cbd5e1;
+      }
+      .tp-keyring-section-title {
+        display: flex;
+        align-items: center;
+        gap: 7px;
+        font-size: 13px;
+        font-weight: 800;
+        color: var(--text, #f3f4f6);
+      }
+      .tp-keyring-status-banner {
+        padding: 9px 12px;
+        border-radius: 10px;
+        background: rgba(14, 165, 233, 0.12);
+        border: 1px solid rgba(56, 189, 248, 0.38);
+        font-size: 12px;
+        color: var(--text, #f3f4f6);
+        line-height: 1.45;
+        margin-bottom: 12px;
+      }
+      .tp-keyring-status-banner.is-ok {
+        background: rgba(16, 185, 129, 0.12);
+        border-color: rgba(16, 185, 129, 0.42);
+      }
+      .tp-keyring-status-banner.is-err {
+        background: rgba(239, 68, 68, 0.12);
+        border-color: rgba(248, 113, 113, 0.48);
+      }
+      .tp-keyring-sas-card {
+        padding: 14px;
+        border-radius: 12px;
+        background: rgba(16, 185, 129, 0.10);
+        border: 1.5px solid rgba(16, 185, 129, 0.55);
+        display: flex;
+        flex-direction: column;
+        gap: 10px;
+      }
+      .tp-keyring-sas-card.is-amber {
+        background: rgba(245, 158, 11, 0.11);
+        border-color: rgba(245, 158, 11, 0.58);
+      }
+      .tp-keyring-url-row {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        padding: 8px 10px;
+        border-radius: 9px;
+        background: var(--bg, #0b0c0f);
+        border: 1px solid var(--border-subtle, rgba(255, 255, 255, 0.10));
+      }
+      body[data-theme="light"] .tp-keyring-url-row {
+        background: #ffffff;
+        border-color: #cbd5e1;
+      }
+      .tp-keyring-url-text {
+        flex: 1;
+        min-width: 0;
+        font-size: 11.5px;
+        font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+        color: var(--accent-primary, #38bdf8);
+        word-break: break-all;
+        text-align: left;
+      }
+      .tp-keyring-empty {
+        padding: 20px 14px;
+        text-align: center;
+        color: var(--muted, #9ca3af);
+        font-size: 12.5px;
+        border-radius: 10px;
+        border: 1px dashed var(--border-subtle, rgba(255, 255, 255, 0.14));
+      }
+      .tp-keyring-footer {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        flex-wrap: wrap;
+        margin-top: 14px;
+        padding-top: 12px;
+        border-top: 1px solid var(--border-subtle, rgba(255, 255, 255, 0.09));
+      }
+      .tp-v1-inline-card {
+        padding: 11px 12px;
+        border-radius: 11px;
+        background: var(--bg-elevated, rgba(255, 255, 255, 0.04));
+        border: 1px solid var(--border-subtle, rgba(255, 255, 255, 0.12));
+        color: var(--text, #f3f4f6);
+      }
+      .tp-v1-inline-card.is-accent {
+        background: linear-gradient(135deg, rgba(14, 165, 233, 0.11), rgba(19, 21, 26, 0.72));
+        border-color: rgba(56, 189, 248, 0.36);
+      }
+      body[data-theme="light"] .tp-v1-inline-card {
+        background: #f8fafc;
+        border-color: #cbd5e1;
+      }
+      body[data-theme="light"] .tp-v1-inline-card.is-accent {
+        background: linear-gradient(135deg, rgba(14, 165, 233, 0.08), #f8fafc);
+        border-color: rgba(2, 132, 199, 0.36);
+      }
+      .tp-antispam-hud-card {
+        pointer-events: auto;
+        background: rgba(19, 21, 26, 0.96);
+        color: var(--text, #f3f4f6);
+        backdrop-filter: blur(10px);
+        -webkit-backdrop-filter: blur(10px);
+        border: 1px solid rgba(16, 185, 129, 0.55);
+        border-radius: 12px;
+        padding: 10px 12px;
+        box-shadow: 0 12px 32px rgba(0, 0, 0, 0.62);
+        font-variant-numeric: tabular-nums;
+      }
+      body[data-theme="light"] .tp-antispam-hud-card {
+        background: rgba(255, 255, 255, 0.97);
+        color: #111418;
+        box-shadow: 0 10px 28px rgba(15, 23, 42, 0.16);
+      }
+      body[data-theme="light"] .tp-overlay-card [style*="color:#34d399"],
+      body[data-theme="light"] .tp-overlay-card [style*="color:#6ee7b7"] {
+        color: #047857 !important;
+      }
+      body[data-theme="light"] .tp-overlay-card [style*="color:#fbbf24"],
+      body[data-theme="light"] .tp-overlay-card [style*="color:#fde68a"] {
+        color: #b45309 !important;
+      }
+      body[data-theme="light"] .tp-overlay-card [style*="color:#38bdf8"],
+      body[data-theme="light"] .tp-overlay-card [style*="color:#7dd3fc"] {
+        color: #0369a1 !important;
+      }
+      body[data-theme="light"] .tp-overlay-card [style*="color:#c4b5fd"] {
+        color: #6d28d9 !important;
+      }
+      body[data-theme="light"] .tp-overlay-card [style*="color:#f87171"],
+      body[data-theme="light"] .tp-overlay-card [style*="color:#fca5a5"] {
+        color: #dc2626 !important;
+      }
+      :root {
+        --tp-focus-ring: #38bdf8;
+        --tp-focus-ring-gap: #080c14;
+      }
+      body[data-theme="light"] {
+        --tp-focus-ring: #0369a1;
+        --tp-focus-ring-gap: #ffffff;
+      }
+      /* Barrierefreie Hochkontrast-Fokusindikatoren (WCAG 2.1 AA/AAA >= 3:1 in Dark & Light, 0ms Lite-GPU-tauglich auf TV) */
+      .tp-keyring-tab.spatial-focus,
+      .tp-keyring-tab:focus-visible,
+      .tp-admin-primary-tab.spatial-focus,
+      .tp-admin-primary-tab:focus-visible,
+      .tp-overlay-card .btn.spatial-focus,
+      .tp-overlay-card .btn:focus-visible,
+      .tp-overlay-card .tma-input.spatial-focus,
+      .tp-overlay-card .tma-input:focus-visible,
+      .tp-overlay-card .tma-select.spatial-focus,
+      .tp-overlay-card .tma-select:focus-visible,
+      .tp-overlay-card input[type="checkbox"].spatial-focus,
+      .tp-overlay-card input[type="checkbox"]:focus-visible,
+      .tp-overlay-card summary.spatial-focus,
+      .tp-overlay-card summary:focus-visible,
+      .tp-status-ampel-banner .btn.spatial-focus,
+      .tp-status-ampel-banner .btn:focus-visible,
+      .backup-input.spatial-focus,
+      .backup-input:focus-visible,
+      .tma-select.spatial-focus,
+      .tma-select:focus-visible,
+      .detail-version-select.spatial-focus,
+      .detail-version-select:focus-visible,
+      .rm-ctrl-select.spatial-focus,
+      .rm-ctrl-select:focus-visible,
+      .rm-ctrl-input.spatial-focus,
+      .rm-ctrl-input:focus-visible,
+      .tv-sofa-btn.spatial-focus,
+      .tv-sofa-btn:focus-visible,
+      #appRoot details > summary.spatial-focus,
+      #appRoot details > summary:focus-visible,
+      #appRoot input[type="checkbox"].spatial-focus,
+      #appRoot input[type="checkbox"]:focus-visible,
+      #modalRoot details > summary.spatial-focus,
+      #modalRoot details > summary:focus-visible,
+      #modalRoot input[type="checkbox"].spatial-focus,
+      #modalRoot input[type="checkbox"]:focus-visible,
+      #subModalOverlayRoot details > summary.spatial-focus,
+      #subModalOverlayRoot details > summary:focus-visible,
+      #subModalOverlayRoot input[type="checkbox"].spatial-focus,
+      #subModalOverlayRoot input[type="checkbox"]:focus-visible,
+      #manualNoTmdbConfirmModalOverlay details > summary.spatial-focus,
+      #manualNoTmdbConfirmModalOverlay details > summary:focus-visible,
+      #manualNoTmdbConfirmModalOverlay input[type="checkbox"].spatial-focus,
+      #manualNoTmdbConfirmModalOverlay input[type="checkbox"]:focus-visible,
+      #tpWebStreamUnmuteBtn.spatial-focus,
+      #tpWebStreamUnmuteBtn:focus-visible,
+      #tpWebStreamManualPlayBtn.spatial-focus,
+      #tpWebStreamManualPlayBtn:focus-visible {
+        outline: 3px solid var(--tp-focus-ring) !important;
+        outline-offset: 2px !important;
+        box-shadow: 0 0 0 2px var(--tp-focus-ring-gap), 0 0 0 5px var(--tp-focus-ring) !important;
+      }
+      body[data-device="tv"] .tp-overlay-card .btn:focus-visible,
+      body[data-device="tv"] .tp-overlay-card .btn.spatial-focus,
+      body[data-device="tv"] .tp-overlay-card .tp-keyring-tab:focus-visible,
+      body[data-device="tv"] .tp-overlay-card .tp-keyring-tab.spatial-focus,
+      body[data-device="tv"] .tp-overlay-card .tma-input:focus,
+      body[data-device="tv"] .tp-overlay-card .tma-input.spatial-focus,
+      body[data-device="tv"] .tp-overlay-card .tma-select:focus,
+      body[data-device="tv"] .tp-overlay-card .tma-select.spatial-focus,
+      body[data-device="tv"] .tp-overlay-card input[type="checkbox"].spatial-focus,
+      body[data-device="tv"] .tp-overlay-card summary.spatial-focus,
+      body[data-device="tv"] .tp-admin-primary-tab.spatial-focus,
+      body[data-device="tv"] .tp-status-ampel-banner .btn.spatial-focus,
+      body[data-device="tv"] .tp-status-ampel-banner .btn:focus-visible,
+      body[data-device="tv"] .tp-kb-help-close-btn.spatial-focus,
+      body[data-device="tv"] .backup-input.spatial-focus,
+      body[data-device="tv"] .tma-select.spatial-focus,
+      body[data-device="tv"] .detail-version-select.spatial-focus,
+      body[data-device="tv"] .rm-ctrl-select.spatial-focus,
+      body[data-device="tv"] .rm-ctrl-input.spatial-focus,
+      body[data-device="tv"] .tv-sofa-btn.spatial-focus,
+      body[data-device="tv"] #appRoot details > summary.spatial-focus,
+      body[data-device="tv"] #appRoot input[type="checkbox"].spatial-focus,
+      body[data-device="tv"] #modalRoot details > summary.spatial-focus,
+      body[data-device="tv"] #modalRoot input[type="checkbox"].spatial-focus,
+      body[data-device="tv"] #subModalOverlayRoot details > summary.spatial-focus,
+      body[data-device="tv"] #subModalOverlayRoot input[type="checkbox"].spatial-focus,
+      body[data-device="tv"] #manualNoTmdbConfirmModalOverlay details > summary.spatial-focus,
+      body[data-device="tv"] #manualNoTmdbConfirmModalOverlay input[type="checkbox"].spatial-focus,
+      body[data-device="tv"] #tpWebStreamUnmuteBtn.spatial-focus,
+      body[data-device="tv"] #tpWebStreamManualPlayBtn.spatial-focus,
+      body[data-device="tv"] .cinema-dock-btn.spatial-focus,
+      body[data-device="tv"] .cinema-dock-scrubber.spatial-focus,
+      body[data-device="tv"] .cinema-top-hud-close.spatial-focus,
+      body[data-device="tv"] .cinema-pause-center-btn.spatial-focus,
+      body[data-device="tv"] .cinema-overlay-btn.spatial-focus {
+        outline: 3px solid var(--tp-focus-ring) !important;
+        outline-offset: 2px !important;
+        box-shadow: none !important;
+      }
+      /* Universeller TV- & Tastatur-Sicherheitsring: Kein fokussiertes Element darf jemals unsichtbar bleiben */
+      body[data-device="tv"] .spatial-focus:not(.card):not(.detail-cast-card):not(.detail-sim-card):not(.media-mode-tab),
+      body.kb-nav-active .spatial-focus:not(.card):not(.detail-cast-card):not(.detail-sim-card):not(.media-mode-tab) {
+        outline: 3px solid var(--tp-focus-ring) !important;
+        outline-offset: 2px !important;
+      }
+      @media (prefers-reduced-motion: reduce) {
+        .spatial-focus,
+        .card,
+        .btn,
+        .tp-overlay-card,
+        .tp-keyring-tab,
+        .tp-admin-primary-tab {
+          transition: none !important;
+          animation: none !important;
+        }
+      }
+
+      .tp-admin-primary-tabs {
+        display: grid;
+        grid-template-columns: repeat(3, minmax(0, 1fr));
+        gap: 8px;
+        margin-bottom: 10px;
+      }
+      @media (max-width: 680px) {
+        .tp-admin-primary-tabs {
+          grid-template-columns: 1fr;
+        }
+      }
+      .tp-admin-primary-tab {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        padding: 11px 14px;
+        border-radius: 11px;
+        border: 1px solid var(--border-subtle, rgba(255, 255, 255, 0.14));
+        background: var(--bg-elevated, rgba(15, 23, 42, 0.48));
+        color: var(--text);
+        font-size: 13px;
+        font-weight: 800;
+        cursor: pointer;
+        text-align: left;
+        transition: border-color 0.16s ease, background 0.16s ease;
+      }
+      body[data-theme="light"] .tp-admin-primary-tab {
+        background: #f1f5f9;
+        border-color: #cbd5e1;
+      }
+      .tp-admin-primary-tab.is-active {
+        border-color: rgba(56, 189, 248, 0.72);
+        background: rgba(14, 165, 233, 0.18);
+        color: #fff;
+      }
+      body[data-theme="light"] .tp-admin-primary-tab.is-active {
+        background: rgba(2, 132, 199, 0.14);
+        color: #0369a1;
+      }
+      .tp-admin-subtabs {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 6px;
+        padding: 8px 10px;
+        border-radius: 10px;
+        background: var(--bg-elevated, rgba(15, 23, 42, 0.34));
+        border: 1px solid var(--border-subtle, rgba(255, 255, 255, 0.10));
+        margin-bottom: 12px;
+      }
+      body[data-theme="light"] .tp-admin-subtabs {
+        background: #f8fafc;
+        border-color: #cbd5e1;
+      }
+    </style>
+    <!-- @TMA_STATIC_CSS_END -->
+  </head>
+  <body>
+    <div id="tmaBootSplashscreen" onclick="dismissBootSplashscreen()" aria-label="TelePort startet">
+      <div class="tp-portal-stage">
+        <div class="tp-portal-glow" aria-hidden="true"></div>
+        <svg class="tp-portal-svg" viewBox="0 0 84 84" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+          <circle cx="42" cy="42" r="35" stroke="rgba(255,255,255,0.08)" stroke-width="2.2"/>
+          <circle class="tp-portal-ring-outer" cx="42" cy="42" r="35" stroke="#0ea5e9" stroke-width="3.2" stroke-linecap="round" stroke-dasharray="62 28 18 24"/>
+          <circle class="tp-portal-ring-inner" cx="42" cy="42" r="23" stroke="#38bdf8" stroke-width="2" stroke-linecap="round" stroke-dasharray="36 20" stroke-opacity="0.78"/>
+          <path class="tp-portal-core" d="M35.5 29.8L54.8 42L35.5 54.2V29.8Z" fill="#38bdf8"/>
+        </svg>
+      </div>
+    </div>
+    <header id="topUnifiedBar" class="search-bar-outer">
+      <button class="btn" id="sidebarToggleBtn" onclick="toggleFilterSidebar()" title="Menü, Filter, Zufall, Account, Design & Ansichtsgröße öffnen"><span class="top-btn-icon"><svg class="ui-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16"/></svg></span><span class="top-btn-label">Menü</span><span id="topSidebarFilterCountBadge" class="top-filter-count-badge" style="display:none">0</span></button>
+      <button type="button" class="btn" id="topBarBackBtn" onclick="closeDetailModal()" title="Zurück zur vorherigen Ansicht (Esc / B / ○)"><span class="top-btn-icon"><svg class="ui-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M19 12H5M12 19l-7-7 7-7"/></svg></span><span class="top-btn-label" id="topBarBackBtnLabel">Zurück</span></button>
+      <span id="headerBrandLogo" class="brand-logo" tabindex="0" role="button" aria-label="TelePort – Zur Hauptseite" onclick="goHome()" onkeydown="if(event.key==='Enter'||event.key===' '){event.preventDefault();goHome();}" title="TelePort – Zur Hauptseite">
+        <svg class="teleport-logo-svg" viewBox="0 0 28 28" fill="none" xmlns="http://www.w3.org/2000/svg">
+          <circle cx="14" cy="14" r="11.5" stroke="#0ea5e9" stroke-width="2.4" stroke-dasharray="18 5"/>
+          <circle cx="14" cy="14" r="7.5" stroke="#38bdf8" stroke-width="1.4" stroke-opacity="0.72"/>
+          <path d="M11.8 9.8L18.5 14L11.8 18.2V9.8Z" fill="#0ea5e9"/>
+        </svg>
+        <span class="brand-text-wrap">Tele<span class="teleport-accent">Port</span></span>
+      </span>
+      <div class="media-mode-switch-inline" id="mediaModeBanner">
+        <button id="tabBtnMovies" class="media-mode-tab active-movie" tabindex="-1" aria-current="page" aria-disabled="true" onclick="switchType('m')" title="Filme (aktiv)">
+          <span class="top-btn-icon"><svg class="ui-ico" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M7 4v16M17 4v16M3 8h4M3 16h4M17 8h4M17 16h4M7 12h10"/></svg></span><span class="top-btn-label">Filme</span>
+        </button>
+        <button id="tabBtnSeries" class="media-mode-tab" onclick="switchType('s')" title="Zu Serien wechseln">
+          <span class="top-btn-icon"><svg class="ui-ico" viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="7" width="20" height="14" rx="2"/><path d="M17 2l-5 5-5-5"/></svg></span><span class="top-btn-label">Serien</span>
+        </button>
+      </div>
+      <div class="search-bar" onclick="if(typeof isCompactMobileSearchViewportClient==='function' && isCompactMobileSearchViewportClient() && !document.getElementById('topUnifiedBar')?.classList.contains('mobile-search-expanded')){expandMobileSearchBarClient();}">
+        <button type="button" id="mobileSearchCollapseBtn" class="mobile-search-collapse-btn" onclick="collapseMobileSearchBarClient(event)" title="Suche einklappen" aria-label="Suche einklappen"><svg class="ui-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M19 12H5M12 19l-7-7 7-7"/></svg></button>
+        <button type="button" id="searchGenreTriggerBtn" class="search-genre-trigger-btn" onclick="toggleSearchGenreDropdownOverlay(event)" title="Nach Genre filtern" aria-haspopup="listbox" aria-expanded="false">
+          <span id="searchGenreTriggerIcon" class="search-genre-trigger-icon"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h16M7 12h10M10 18h4"/></svg></span>
+          <span id="searchGenreTriggerLabel" class="search-genre-trigger-label">Alle Genres</span>
+          <span class="search-genre-caret" aria-hidden="true"><svg class="ui-ico" style="width:11px;height:11px;stroke-width:2.3" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg></span>
+          <span id="searchGenreQuickResetBtn" class="search-genre-quick-reset" role="button" tabindex="-1" onclick="resetTopGenreFilterQuickClient(event)" title="Genre-Filter zurücksetzen" aria-label="Genre-Filter zurücksetzen"><svg class="ui-ico" style="width:9.5px;height:9.5px;stroke-width:2.5" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg></span>
+        </button>
+        <select id="searchGenreSelect" class="search-scope-select" style="display:none !important" aria-hidden="true" onchange="onSearchGenreSelectChange(this.value)" title="Nach Genre filtern">
+          <option value="all">Alle Genres</option>
+        </select>
+        <div class="search-input-wrap">
+          <input
+            id="searchInput"
+            type="text"
+            inputmode="search"
+            enterkeyhint="search"
+            maxlength="120"
+            placeholder="Film, Serie, Studio, Person oder (Jahr)..."
+            autocomplete="off"
+            autocorrect="off"
+            autocapitalize="off"
+            spellcheck="false"
+            role="combobox"
+            aria-autocomplete="list"
+            aria-controls="searchAutocompleteBox"
+            aria-expanded="false"
+            aria-label="Suche nach Film, Serie, Studio, Person oder Jahr"
+            onfocus="onSearchInputFocus()"
+            onblur="onSearchInputBlur()"
+            oninput="onSearchInputLive(this.value)"
+            onkeydown="onSearchInputKeyDownClient(event, this)"
+          />
+          <button type="button" id="searchClearBtn" class="search-clear-btn is-empty" onclick="clearSearchInput()" title="Suchfeld leeren" aria-label="Suchfeld leeren"><svg class="ui-ico" style="width:11px;height:11px;stroke-width:2.4" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg></button>
+        </div>
+        <button type="button" class="search-submit-btn" onclick="onSearchSubmitBtnClickClient()" title="Suche starten" aria-label="Suche starten"><svg class="ui-ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg></button>
+      </div>
+      <button class="btn" id="navBtnWishlist" onclick="loadWishlist('root')" title="Synchronisierte Merkliste & Playlisten"><span class="top-btn-icon"><svg class="ui-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M19 21l-7-5-7 5V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z"/></svg></span><span class="top-btn-label">Merkliste</span></button>
+      <button type="button" id="heroHideBtn" class="hero-hide-btn hero-top-dock-hide-btn" onclick="onTopBarHeroToggleClickClient()" title="Hero-Slider ein- oder ausblenden"><span class="top-btn-icon"><svg class="ui-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="m18 15-6-6-6 6"/></svg></span><span class="top-btn-label">Einklappen</span></button>
+      <div id="topBarAdjNavGroup" class="detail-adj-nav">
+        <button type="button" id="modalAdjPrevBtn" class="top-adj-nav-btn" onclick="navigateDetailModalAdjacent(-1)" title="Vorheriger Titel (L1 / LB)" aria-label="Vorheriger Titel"><svg class="ui-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="m15 18-6-6 6-6"/></svg></button>
+        <button type="button" id="modalAdjNextBtn" class="top-adj-nav-btn" onclick="navigateDetailModalAdjacent(1)" title="Nächster Titel (R1 / RB)" aria-label="Nächster Titel"><svg class="ui-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="m9 18 6-6-6-6"/></svg></button>
+      </div>
+      <div id="searchGenreDropdownOverlay" class="search-genre-dropdown-overlay" role="listbox" aria-label="Genre wählen" onmousedown="event.preventDefault()"></div>
+      <div id="searchAutocompleteBox" class="search-autocomplete-box" role="listbox" aria-label="Suchvorschläge" onmousedown="event.preventDefault()" onfocusout="onAutocompleteBoxFocusOutClient(event)"></div>
+    </header>
+    <div id="catalogEdgeTriggerLeft" class="catalog-edge-trigger-left" onclick="cancelSideMenuHoverTimersClient();if(!state.sidebarOpen)toggleFilterSidebar()" onmouseenter="scheduleLeftEdgeHoverOpenClient()" onmouseleave="cancelLeftEdgeHoverOpenClient()" title="Menü-Übersicht öffnen" aria-label="Menü-Übersicht öffnen">
+      <svg viewBox="0 0 16 16" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true"><path d="M6 3.25L10.75 8L6 12.75" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+    </div>
+    <div id="catalogEdgeTriggerRight" class="catalog-edge-trigger-right" onclick="cancelSideMenuHoverTimersClient();openRightMenuOverlayClient(true)" onmouseenter="scheduleRightEdgeHoverOpenClient()" onmouseleave="cancelRightEdgeHoverOpenClient()" title="Schnellmenü öffnen" aria-label="Schnellmenü öffnen">
+      <svg viewBox="0 0 16 16" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true"><path d="M10 3.25L5.25 8L10 12.75" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+    </div>
+    <nav id="tvQuickJumpElevator" class="tv-quick-jump-elevator" aria-label="Schnellmenü & Sammlungen">
+      <div class="sidebar-header right-sidebar-header">
+        <button type="button" id="rightSidebarHeaderCloseBtn" class="btn close-slate tp-close-btn" onclick="closeRightMenuOverlayClient(event, true)" title="Schnellmenü schließen (Esc)" aria-label="Schnellmenü schließen"><svg class="ui-ico tp-close-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg></button>
+        <span class="right-sidebar-header-title">
+          <svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h16"/></svg>
+          <span>Schnellmenü</span>
+        </span>
+      </div>
+      <div class="sidebar-columns-wrap right-sidebar-columns-wrap">
+        <div id="rightMenuSubPanel" class="tv-elevator-subpanel" aria-live="polite"></div>
+        <div class="tv-elevator-main-col">
+          <div class="sidebar-section right-sidebar-section">
+            <div class="sidebar-section-title">
+              <span>Navigation</span>
+            </div>
+            <div class="sidebar-menu-stack">
+              <button type="button" id="tvElevBtnSearch" class="tv-elevator-btn" onclick="focusSearchWithoutScrollClient(event)" title="Suche aktivieren (ohne Hochscrollen)"><span class="tv-elev-btn-left"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg><span class="tv-elev-label">Suche</span></span></button>
+              <button type="button" id="tvElevBtnBot" class="tv-elevator-btn" onclick="openPageJumpFromElevatorClient(event)" title="Seite direkt wählen"><span class="tv-elev-btn-left"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6M8 13h8M8 17h5"/></svg><span class="tv-elev-label">Seite</span></span></button>
+              <button type="button" id="tvElevBtnTop" class="tv-elevator-btn" onclick="scrollToTopFromElevatorClient(event)" title="Ganz nach oben scrollen"><span class="tv-elev-btn-left"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 19V5M5 12l7-7 7 7"/></svg><span class="tv-elev-label">Nach oben</span></span></button>
+            </div>
+          </div>
+          <div class="sidebar-section right-sidebar-section">
+            <div class="sidebar-section-title">
+              <span>Sammlungen</span>
+            </div>
+            <div class="sidebar-menu-stack">
+              <button type="button" id="tvElevBtnWishlist" class="tv-elevator-btn" data-rm-tab="wishlist" onclick="toggleRightMenuSubPanelClient('wishlist')" title="Merkliste direkt im rechten Menü öffnen, filtern & sortieren (Pfeil links)"><span class="tv-elev-btn-left"><span class="tv-elev-arrow" aria-hidden="true"><svg class="sb-dir-arrow" viewBox="0 0 9 11" aria-hidden="true"><path d="M7 1.5L1.5 5.5L7 9.5Z"/></svg></span><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M19 21l-7-5-7 5V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z"/></svg><span class="tv-elev-label">Merkliste</span></span><span id="tvElevBadgeWishlist" class="tv-elev-count-badge" style="display:none">0</span></button>
+              <button type="button" id="tvElevBtnRecent" class="tv-elevator-btn" data-rm-tab="recent" onclick="toggleRightMenuSubPanelClient('recent')" title="Zuletzt gesehen direkt im rechten Menü öffnen, filtern & sortieren (Pfeil links)"><span class="tv-elev-btn-left"><span class="tv-elev-arrow" aria-hidden="true"><svg class="sb-dir-arrow" viewBox="0 0 9 11" aria-hidden="true"><path d="M7 1.5L1.5 5.5L7 9.5Z"/></svg></span><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg><span class="tv-elev-label">Zuletzt</span></span><span id="tvElevBadgeRecent" class="tv-elev-count-badge" style="display:none">0</span></button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </nav>
+    <div id="elevatorBackdrop" class="elevator-backdrop" onclick="closeRightMenuOverlayClient(event, true)" aria-hidden="true"></div>
+
+    <!-- Linke 2-Spalten Ambilight-Glas Sidebar (Links: Einzeilige Kategorien | Rechts: Dynamisches Optionen-Panel) -->
+    <div id="sidebarBackdrop" class="sidebar-backdrop" onclick="closeFilterSidebar()"></div>
+    <aside id="filterSidebarDrawer" class="sidebar-drawer" aria-label="Filter & Einstellungen Sidebar">
+      <div class="sidebar-header">
+        <span id="sidebarBrandLogo" class="brand-logo" tabindex="0" role="button" aria-label="TelePort – Zur Hauptseite" onclick="closeFilterSidebar();goHome()" onkeydown="if(event.key==='Enter'||event.key===' '){event.preventDefault();closeFilterSidebar();goHome();}" title="Zur Hauptseite (Startseite öffnen)">
+          <svg class="teleport-logo-svg" viewBox="0 0 28 28" fill="none" xmlns="http://www.w3.org/2000/svg">
+            <circle cx="14" cy="14" r="11.5" stroke="#0ea5e9" stroke-width="2.4" stroke-dasharray="18 5"/>
+            <circle cx="14" cy="14" r="7.5" stroke="#38bdf8" stroke-width="1.4" stroke-opacity="0.72"/>
+            <path d="M11.8 9.8L18.5 14L11.8 18.2V9.8Z" fill="#0ea5e9"/>
+          </svg>
+          <span>Tele<span class="teleport-accent">Port</span></span>
+        </span>
+        <div style="display:flex;align-items:center;gap:8px">
+          <button id="sidebarHeaderResetBtn" class="btn danger" style="padding:4px 9px;font-size:11px;display:none" onclick="setDirectFilter('reset_all','','neutral')" title="Alle aktiven Filter zurücksetzen"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/></svg>Reset</button>
+          <button type="button" id="sidebarHeaderCloseBtn" class="btn close-slate tp-close-btn" onclick="closeFilterSidebar()" title="Menü schließen (Esc)" aria-label="Menü schließen"><svg class="ui-ico tp-close-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg></button>
+        </div>
+      </div>
+      <div class="sidebar-columns-wrap">
+        <div id="sidebarDrawerBody" class="sidebar-body"></div>
+        <div id="sidebarRightSubPanel" class="sidebar-right-subpanel" aria-live="polite"></div>
+      </div>
+    </aside>
+
+    <div id="busyOverlayBar">
+      <div class="spinner"></div>
+      <span id="busyOverlayText">Lade passende Titel…</span>
+    </div>
+
+    <div id="hudToast"></div>
+    <div id="liveZoomBadgeEl" aria-live="polite">Zoom: 100%</div>
+    <div id="controllerHudBar" aria-hidden="true"></div>
+    <div id="catalogFocusInfoBar" class="catalog-focus-info-bar" aria-live="polite"></div>
+    <div id="antiSpamHudMount" style="position:fixed;bottom:14px;right:14px;left:14px;max-width:480px;margin-left:auto;z-index:1550;pointer-events:none;display:none"></div>
+    <div id="modalHoldNavIndicator" class="modal-hold-nav-indicator">
+      <span id="modalHoldNavText">Halten zum Weiterblättern…</span>
+      <div class="modal-hold-nav-track"><div id="modalHoldNavBar" class="modal-hold-nav-bar"></div></div>
+    </div>
+    <div id="customDialogRoot"></div>
+
+    <div id="tpStatusAmpelBannerMount" class="tp-status-ampel-banner-mount" aria-live="polite"></div>
+    <div id="appRoot"><div class="section" data-initial-skeleton="1" aria-busy="true"><div class="grid"><div class="skeleton-card"><div class="skeleton-poster"></div><div class="skeleton-body"><div class="skeleton-line"></div><div class="skeleton-line short"></div></div></div><div class="skeleton-card"><div class="skeleton-poster"></div><div class="skeleton-body"><div class="skeleton-line"></div><div class="skeleton-line short"></div></div></div><div class="skeleton-card"><div class="skeleton-poster"></div><div class="skeleton-body"><div class="skeleton-line"></div><div class="skeleton-line short"></div></div></div><div class="skeleton-card"><div class="skeleton-poster"></div><div class="skeleton-body"><div class="skeleton-line"></div><div class="skeleton-line short"></div></div></div><div class="skeleton-card"><div class="skeleton-poster"></div><div class="skeleton-body"><div class="skeleton-line"></div><div class="skeleton-line short"></div></div></div><div class="skeleton-card"><div class="skeleton-poster"></div><div class="skeleton-body"><div class="skeleton-line"></div><div class="skeleton-line short"></div></div></div><div class="skeleton-card"><div class="skeleton-poster"></div><div class="skeleton-body"><div class="skeleton-line"></div><div class="skeleton-line short"></div></div></div><div class="skeleton-card"><div class="skeleton-poster"></div><div class="skeleton-body"><div class="skeleton-line"></div><div class="skeleton-line short"></div></div></div><div class="skeleton-card"><div class="skeleton-poster"></div><div class="skeleton-body"><div class="skeleton-line"></div><div class="skeleton-line short"></div></div></div><div class="skeleton-card"><div class="skeleton-poster"></div><div class="skeleton-body"><div class="skeleton-line"></div><div class="skeleton-line short"></div></div></div><div class="skeleton-card"><div class="skeleton-poster"></div><div class="skeleton-body"><div class="skeleton-line"></div><div class="skeleton-line short"></div></div></div><div class="skeleton-card"><div class="skeleton-poster"></div><div class="skeleton-body"><div class="skeleton-line"></div><div class="skeleton-line short"></div></div></div></div></div></div>
+    <div id="modalRoot"></div>
+    <div id="lightboxRoot"></div>
+
+    <script>
+      window.__TELEPORT_BOOTED__ = false;
+      window.__renderTeleportDiagError = function(title, detail) {
+        var root = document.getElementById("appRoot");
+        if (!root) return;
+        if (window.__TELEPORT_BOOTED__ && !root.querySelector('[data-initial-skeleton="1"]')) return;
+        while (root.firstChild) root.removeChild(root.firstChild);
+        var box = document.createElement("div");
+        box.className = "section";
+        box.style.cssText = "max-width:680px;margin:28px auto;background:var(--surface,#13151a);border:1px solid rgba(225,29,72,0.48);border-radius:12px;padding:18px;box-shadow:0 12px 32px rgba(0,0,0,0.55)";
+        var hdr = document.createElement("div");
+        hdr.style.cssText = "display:flex;align-items:center;gap:10px;font-size:16px;font-weight:800;color:#fda4af;margin-bottom:8px";
+        hdr.textContent = String(title || "Diagnose-Fehler");
+        var sub = document.createElement("div");
+        sub.style.cssText = "font-size:12.5px;color:var(--muted,#9ca3af);line-height:1.5;margin-bottom:10px";
+        sub.textContent = "Beim Initialisieren der Mini-App ist ein Fehler aufgetreten:";
+        var pre = document.createElement("pre");
+        pre.style.cssText = "background:var(--bg,#0b0c0f);border:1px solid var(--border-subtle,rgba(255,255,255,0.09));padding:10px;border-radius:8px;font-size:11.5px;color:#fbbf24;overflow-x:auto;white-space:pre-wrap;margin-bottom:12px";
+        pre.textContent = String(detail || "Unbekannter Script-/Ladefehler");
+        var actions = document.createElement("div");
+        actions.style.cssText = "display:flex;gap:8px;flex-wrap:wrap";
+        var reloadBtn = document.createElement("button");
+        reloadBtn.type = "button";
+        reloadBtn.className = "btn blue";
+        reloadBtn.textContent = "Mini-App neu laden";
+        reloadBtn.addEventListener("click", function() { location.reload(); });
+        actions.appendChild(reloadBtn);
+        box.appendChild(hdr);
+        box.appendChild(sub);
+        box.appendChild(pre);
+        box.appendChild(actions);
+        root.appendChild(box);
+      };
+      window.addEventListener("error", function(ev) {
+        var msg = (ev && ev.message ? ev.message : "Script Error") + (ev && ev.lineno ? " (Zeile " + ev.lineno + (ev.colno ? ":" + ev.colno : "") + ")" : "");
+        window.__renderTeleportDiagError("Diagnose: Script- oder Ladefehler erkannt", msg);
+      });
+      window.addEventListener("unhandledrejection", function(ev) {
+        var reason = ev && ev.reason ? (ev.reason.stack || ev.reason.message || String(ev.reason)) : "Unhandled Promise Rejection";
+        if (!window.__TELEPORT_BOOTED__) {
+          window.__renderTeleportDiagError("Diagnose: Start-Promise fehlgeschlagen", reason);
+        }
+      });
+    </script>
