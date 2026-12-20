@@ -342,6 +342,11 @@ export type TelePortKnownWorkerErrorCode =
   | "PROTECT_CONTENT_ENABLED"
   | "BOT_MISSING_CHANNEL_ADMIN"
   | "BOT_CHAT_NOT_STARTED"
+  | "STORAGE_CHANNELS_EMPTY"
+  | "CHUNK_SOURCE_MISSING"
+  | "MESSAGE_NOT_FOUND"
+  | "RATE_LIMITED"
+  | "DEVICE_REVOKED"
   | "DEVICE_OR_USER_REVOKED"
   | "USER_NOT_AUTHORIZED"
   | "UNAUTHORIZED"
@@ -384,8 +389,13 @@ export function extractKnownWorkerErrorCode(
     if (!upper) continue;
     if (upper.includes("D1_DAILY_WRITE_LIMIT_EXCEEDED")) return "D1_DAILY_WRITE_LIMIT_EXCEEDED";
     if (upper.includes("PROTECT_CONTENT_ENABLED")) return "PROTECT_CONTENT_ENABLED";
+    if (upper.includes("STORAGE_CHANNELS_EMPTY") || upper.includes("NO_ACTIVE_STORAGE_CHANNELS")) return "STORAGE_CHANNELS_EMPTY";
     if (upper.includes("BOT_MISSING_CHANNEL_ADMIN")) return "BOT_MISSING_CHANNEL_ADMIN";
     if (upper.includes("BOT_CHAT_NOT_STARTED")) return "BOT_CHAT_NOT_STARTED";
+    if (upper.includes("CHUNK_SOURCE_MISSING")) return "CHUNK_SOURCE_MISSING";
+    if (upper.includes("MESSAGE_NOT_FOUND")) return "MESSAGE_NOT_FOUND";
+    if (upper.includes("RATE_LIMITED") || upper.includes("FLOOD_WAIT") || upper.includes("HTTP_429")) return "RATE_LIMITED";
+    if (upper === "DEVICE_REVOKED") return "DEVICE_REVOKED";
     if (upper.includes("DEVICE_OR_USER_REVOKED") || upper.includes("DEVICE_NOT_REGISTERED")) return "DEVICE_OR_USER_REVOKED";
     if (upper.includes("USER_NOT_AUTHORIZED")) return "USER_NOT_AUTHORIZED";
     if (upper === "UNAUTHORIZED" || upper.includes("HTTP_401")) return "UNAUTHORIZED";
@@ -414,12 +424,21 @@ export function formatTelePortWorkerErrorMessage(
       return "Das tägliche Datenbank-Schreiblimit (Cloudflare D1 Free Tier) wurde erreicht. Der Zähler wird um 00:00 UTC (01:00 MEZ) automatisch zurückgesetzt – Lesezugriffe bleiben verfügbar, bitte Schreibvorgänge oder neue Lieferungen danach erneut versuchen.";
     case "PROTECT_CONTENT_ENABLED":
       return "Im Telegram-Speicherkanal ist „Inhalt schützen“ (protect_content) aktiviert, sodass der Bot den Stream nicht kopieren darf. Bitte im Kanal unter „Kanal verwalten → Kanaltyp“ den Inhaltsschutz deaktivieren.";
+    case "STORAGE_CHANNELS_EMPTY":
+      return "Es sind aktuell keine aktiven Speicherkanäle (storage_channels) konfiguriert. Bitte im Setup Studio mindestens einen Speicherkanal aktivieren.";
     case "BOT_MISSING_CHANNEL_ADMIN":
       return "Dem Liefer-Bot fehlen Administrator-Rechte im Telegram-Speicherkanal. Bitte den Bot im Speicherkanal als Admin hinzufügen (ohne Recht zum Löschen von Nachrichten) und erneut versuchen.";
     case "BOT_CHAT_NOT_STARTED":
       return cleanBotUser
         ? `Der Bot-Chat mit @${cleanBotUser} wurde noch nicht gestartet. Bitte öffne @${cleanBotUser} in Telegram, tippe einmalig auf „Starten“ (/start) und starte die Wiedergabe erneut.`
         : "Der TelePort-Bot-Chat wurde noch nicht gestartet. Bitte öffne den Bot in Telegram, tippe einmalig auf „Starten“ (/start) und starte die Wiedergabe erneut.";
+    case "CHUNK_SOURCE_MISSING":
+    case "MESSAGE_NOT_FOUND":
+      return "Diese Stream-Datei wurde im Speicherkanal nicht gefunden. Bitte eine alternative Quelle wählen oder das Problem melden.";
+    case "RATE_LIMITED":
+      return "Telegram bremst Anfragen kurzzeitig aus (429 FloodWait). Bitte warte den Countdown ab und versuche es erneut.";
+    case "DEVICE_REVOKED":
+      return "Dieses Gerät wurde abgemeldet. Bitte kopple das Gerät neu.";
     case "DEVICE_OR_USER_REVOKED":
       return "Dieses Gerät hat noch keinen freigegebenen Film-Schlüssel. Verbinde es oben in der Startkarte mit deinem Hauptgerät oder importiere deinen Schlüssel lokal.";
     case "USER_NOT_AUTHORIZED":
@@ -6706,16 +6725,21 @@ export async function playWebStream(payload: {
           );
           throw candErr;
         }
-        // Bei globalen Worker-/Kanal-Konfigurationsfehlern (D1-Limit, protect_content, fehlende Bot-Adminrechte) sofort mit klarem Hinweis abbrechen!
+        // Bei globalen Worker-/Kanal-Konfigurationsfehlern sofort mit klarem Hinweis abbrechen!
         if (
           knownCandCode === "D1_DAILY_WRITE_LIMIT_EXCEEDED" ||
           knownCandCode === "PROTECT_CONTENT_ENABLED" ||
-          knownCandCode === "BOT_MISSING_CHANNEL_ADMIN"
+          knownCandCode === "BOT_MISSING_CHANNEL_ADMIN" ||
+          knownCandCode === "STORAGE_CHANNELS_EMPTY" ||
+          knownCandCode === "DEVICE_REVOKED" ||
+          knownCandCode === "RATE_LIMITED"
         ) {
           const friendlyMsg = formatTelePortWorkerErrorMessage(candErr);
           showTelePortBanner(friendlyMsg, "error");
           const fatalErr: any = new Error(friendlyMsg);
           fatalErr.code = knownCandCode;
+          if (candErr?.retry_after_sec) fatalErr.retry_after_sec = candErr.retry_after_sec;
+          if (candErr?.retry_after_ms) fatalErr.retry_after_ms = candErr.retry_after_ms;
           throw fatalErr;
         }
         const hasNext = idx + 1 < playableCandidates.length;

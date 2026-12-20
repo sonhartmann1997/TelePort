@@ -27,6 +27,7 @@ import android.os.Looper
 import android.os.VibrationEffect
 import android.os.Vibrator
 import android.os.VibratorManager
+import android.provider.Settings
 import android.text.InputType
 import android.view.Gravity
 import android.view.HapticFeedbackConstants
@@ -79,6 +80,8 @@ import java.text.NumberFormat
 import java.util.Arrays
 import java.util.Locale
 import com.teleport.app.TeleportKeystoreVault.Companion.ClockNotSyncedException
+import kotlin.math.abs
+import kotlin.math.roundToInt
 import kotlin.math.sqrt
 
 class MainActivity : Activity() {
@@ -94,6 +97,7 @@ class MainActivity : Activity() {
         internal const val PREF_NOTIF_PERM_REQUESTED = "post_notifications_requested_once"
         internal const val REQUEST_CODE_SAF_VIDEO_PICK = 9401
         internal const val REQUEST_CODE_POST_NOTIFICATIONS = 9402
+        internal const val CLOCK_SKEW_WARN_THRESHOLD_MS = 180_000L
 
         /**
          * Computes 5 % TV overscan safe-area padding (horizontal & vertical) on Fire TV / Android TV,
@@ -208,6 +212,11 @@ class MainActivity : Activity() {
     internal var shakePeakCount: Int = 0
     internal var lastShakeDispatchedAt: Long = 0L
     internal var lastFocusedViewBeforeNativeOverlay: View? = null
+    internal var activeClockSkewDialog: AlertDialog? = null
+    internal var activeDeviceRevokedDialog: AlertDialog? = null
+    internal var activePendingKeyRotationDialog: AlertDialog? = null
+    internal var lastNotifiedRotatedKeyVersion: Int = 0
+    internal var lastClockSkewPromptedAtMs: Long = 0L
 
     internal fun rememberFocusBeforeNativeOverlay() {
         val focused = currentFocus ?: return
@@ -423,6 +432,7 @@ class MainActivity : Activity() {
                     when (state) {
                         KeyringPairingState.PAIRED -> {
                             val localCatalogCount = runCatching { catalogDb.getTotalActiveCatalogCount() }.getOrDefault(0)
+                            val skewMs = abs(authClient.getServerTimeOffsetMs())
                             withContext(Dispatchers.Main) {
                                 if (!isFinishing && !isDestroyed) {
                                     val shouldAutoWizard = pendingClockSyncAutoWizard
@@ -431,6 +441,10 @@ class MainActivity : Activity() {
                                     notifyWebViewNativeStatusChanged()
                                     TelePortApplication.tdLibManager(this@MainActivity)
                                         .ensureStartedAsync(origin)
+                                    if (skewMs > CLOCK_SKEW_WARN_THRESHOLD_MS) {
+                                        val skewMinutes = maxOf(1, (skewMs / 60_000.0).roundToInt())
+                                        showClockSkewWarningDialog(skewMinutes = skewMinutes, offsetMs = authClient.getServerTimeOffsetMs())
+                                    }
                                     if (shouldAutoWizard && localCatalogCount == 0 && !origin.isNullOrBlank()) {
                                         showInitialCatalogSyncOverlay(
                                             serverOrigin = origin,
@@ -444,11 +458,16 @@ class MainActivity : Activity() {
                             return@launch
                         }
                         KeyringPairingState.UNPAIRED -> {
+                            val skewMs = abs(authClient.getServerTimeOffsetMs())
                             withContext(Dispatchers.Main) {
                                 if (!isFinishing && !isDestroyed) {
                                     val shouldAutoWizard = pendingClockSyncAutoWizard
                                     pendingClockSyncAutoWizard = false
                                     notifyWebViewNativeStatusChanged()
+                                    if (skewMs > CLOCK_SKEW_WARN_THRESHOLD_MS) {
+                                        val skewMinutes = maxOf(1, (skewMs / 60_000.0).roundToInt())
+                                        showClockSkewWarningDialog(skewMinutes = skewMinutes, offsetMs = authClient.getServerTimeOffsetMs())
+                                    }
                                     if (
                                         shouldAutoWizard &&
                                         setupOverlay.visibility != View.VISIBLE &&
@@ -468,6 +487,17 @@ class MainActivity : Activity() {
                                 kotlinx.coroutines.delay(3_000L)
                             }
                         }
+                    }
+                }
+                // Still unsynced after bounded retries (e.g. Fire TV RTC reset without NTP): warn cleanly WITHOUT wiping Keystore!
+                val fallbackOffsetMs = authClient.getServerTimeOffsetMs().let { off ->
+                    if (abs(off) > CLOCK_SKEW_WARN_THRESHOLD_MS) off
+                    else (BuildConfig.BUILD_TIMESTAMP_MS - System.currentTimeMillis()).coerceAtLeast(CLOCK_SKEW_WARN_THRESHOLD_MS)
+                }
+                val skewMinutes = maxOf(1, (abs(fallbackOffsetMs) / 60_000.0).roundToInt())
+                withContext(Dispatchers.Main) {
+                    if (!isFinishing && !isDestroyed) {
+                        showClockSkewWarningDialog(skewMinutes = skewMinutes, offsetMs = fallbackOffsetMs)
                     }
                 }
             } catch (_e: Exception) {
@@ -1264,11 +1294,354 @@ class MainActivity : Activity() {
         orderedButtons.firstOrNull()?.requestFocus()
     }
 
+    internal fun checkServerClockSkewAndNotify(forceResync: Boolean = false) {
+        val origin = configuredServerOrigin
+        if (origin.isNullOrBlank() || ServerConfigStore.isOfflineOrigin(origin)) return
+        activityScope.launch(Dispatchers.IO) {
+            try {
+                if (forceResync || !TeleportAuthClient.hasGlobalSyncedClock()) {
+                    authClient.syncServerClockOffset(serverUrl = origin, force = forceResync)
+                }
+                val offsetMs = authClient.getServerTimeOffsetMs()
+                val absOffsetMs = abs(offsetMs)
+                if (absOffsetMs > CLOCK_SKEW_WARN_THRESHOLD_MS) {
+                    val skewMinutes = maxOf(1, (absOffsetMs / 60_000.0).roundToInt())
+                    val now = System.currentTimeMillis()
+                    if (forceResync || now - lastClockSkewPromptedAtMs > 60_000L) {
+                        lastClockSkewPromptedAtMs = now
+                        withContext(Dispatchers.Main) {
+                            if (!isFinishing && !isDestroyed) {
+                                showClockSkewWarningDialog(skewMinutes = skewMinutes, offsetMs = offsetMs)
+                            }
+                        }
+                    }
+                } else {
+                    withContext(Dispatchers.Main) {
+                        activeClockSkewDialog?.let { dlg ->
+                            if (dlg.isShowing) dlg.dismiss()
+                        }
+                        activeClockSkewDialog = null
+                    }
+                }
+            } catch (_e: Exception) {
+                // Never wipe Keystore on transient clock-check failure
+            }
+        }
+    }
+
+    internal fun formatClockSkewHumanDe(absOffsetMs: Long): String {
+        val mins = maxOf(1, (abs(absOffsetMs) / 60_000.0).roundToInt())
+        if (mins >= 1440) return "mehr als 24 Std (Datum/Jahr verstellt)"
+        if (mins >= 60) {
+            val hours = mins / 60
+            val rem = mins % 60
+            return if (rem > 0) "$hours Std $rem Min" else "$hours Std"
+        }
+        return "$mins Min"
+    }
+
+    internal fun showClockSkewWarningDialog(skewMinutes: Int, offsetMs: Long) {
+        if (isFinishing || isDestroyed) return
+        if (activeClockSkewDialog?.isShowing == true) return
+        rememberFocusBeforeNativeOverlay()
+        val safeAbsMs = maxOf(abs(offsetMs), skewMinutes.coerceAtLeast(1).toLong() * 60_000L)
+        val skewHuman = formatClockSkewHumanDe(safeAbsMs)
+        val dialog = AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert).create()
+        val scroll = ScrollView(this).apply { isFillViewport = true }
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#0F172A"))
+                cornerRadius = dp(16).toFloat()
+                setStroke(dp(2), Color.parseColor("#F59E0B"))
+            }
+            setPadding(dp(20), dp(18), dp(20), dp(18))
+        }
+        scroll.addView(container)
+
+        val btnLp = { topGap: Int ->
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = topGap }
+        }
+
+        val titleView = TextView(this).apply {
+            text = "Systemuhr weicht ab"
+            setTextColor(Color.WHITE)
+            textSize = if (isTvPlatform()) 20f else 18.5f
+            typeface = Typeface.DEFAULT_BOLD
+        }
+        val msgView = TextView(this).apply {
+            text = "Systemuhr weicht um $skewHuman ab — bitte ‚Automatische Uhrzeit‘ in den Geräte-Einstellungen aktivieren.\n\nDeine lokalen Schlüssel bleiben sicher gespeichert und werden nicht gelöscht."
+            setTextColor(Color.parseColor("#E2E8F0"))
+            textSize = if (isTvPlatform()) 15.5f else 14.5f
+            setPadding(0, dp(10), 0, dp(14))
+        }
+        container.addView(titleView)
+        container.addView(msgView)
+
+        val orderedButtons = mutableListOf<Button>()
+        lateinit var recheckBtn: Button
+        recheckBtn = createCinemaButton("Erneut prüfen", primary = true) {
+            recheckBtn.isEnabled = false
+            recheckBtn.text = "Prüfe Uhrzeit …"
+            val origin = configuredServerOrigin
+            activityScope.launch(Dispatchers.IO) {
+                try {
+                    if (!origin.isNullOrBlank() && !ServerConfigStore.isOfflineOrigin(origin)) {
+                        authClient.syncServerClockOffset(serverUrl = origin, force = true)
+                    }
+                    val nextOffsetMs = authClient.getServerTimeOffsetMs()
+                    val nextAbsMs = abs(nextOffsetMs)
+                    val clockReadyForKeystore = keystoreVault.isClockSyncedForKeystore()
+                    withContext(Dispatchers.Main) {
+                        if (isFinishing || isDestroyed) return@withContext
+                        recheckBtn.isEnabled = true
+                        recheckBtn.text = "Erneut prüfen"
+                        if (nextAbsMs <= CLOCK_SKEW_WARN_THRESHOLD_MS && clockReadyForKeystore) {
+                            dialog.dismiss()
+                            activeClockSkewDialog = null
+                            Toast.makeText(
+                                this@MainActivity,
+                                "Systemuhr ist wieder synchron.",
+                                Toast.LENGTH_SHORT
+                            ).show()
+                            scheduleClockSyncBootstrapRetry()
+                            triggerBackgroundCatalogDeltaSync(showFeedbackOnError = false)
+                        } else {
+                            val updatedAbsMs = if (nextAbsMs > CLOCK_SKEW_WARN_THRESHOLD_MS) {
+                                nextAbsMs
+                            } else {
+                                maxOf(CLOCK_SKEW_WARN_THRESHOLD_MS, BuildConfig.BUILD_TIMESTAMP_MS - System.currentTimeMillis())
+                            }
+                            msgView.text = "Systemuhr weicht weiterhin um ${formatClockSkewHumanDe(updatedAbsMs)} ab — bitte ‚Automatische Uhrzeit‘ in den Geräte-Einstellungen aktivieren.\n\nDeine lokalen Schlüssel bleiben sicher gespeichert und werden nicht gelöscht."
+                        }
+                    }
+                } catch (_e: Exception) {
+                    withContext(Dispatchers.Main) {
+                        if (!isFinishing && !isDestroyed) {
+                            recheckBtn.isEnabled = true
+                            recheckBtn.text = "Erneut prüfen"
+                            msgView.text = "Server-Zeit konnte gerade nicht geprüft werden (Abweichung ${formatClockSkewHumanDe(safeAbsMs)}). Bitte Netzwerk und ‚Automatische Uhrzeit‘ prüfen."
+                        }
+                    }
+                }
+            }
+        }
+        container.addView(recheckBtn, btnLp(0))
+        orderedButtons.add(recheckBtn)
+
+        val settingsBtn = createCinemaButton("Uhrzeit-Einstellungen öffnen", primary = false) {
+            runCatching {
+                startActivity(Intent(Settings.ACTION_DATE_SETTINGS))
+            }.onFailure {
+                Toast.makeText(
+                    this@MainActivity,
+                    "Bitte öffne Einstellungen → Gerät → Datum & Uhrzeit → Automatisch.",
+                    Toast.LENGTH_LONG
+                ).show()
+            }
+        }
+        container.addView(settingsBtn, btnLp(dp(8)))
+        orderedButtons.add(settingsBtn)
+
+        val closeBtn = createCinemaButton("Später", primary = false) {
+            dialog.dismiss()
+        }
+        container.addView(closeBtn, btnLp(dp(8)))
+        orderedButtons.add(closeBtn)
+
+        chainVerticalFocusOrder(orderedButtons)
+        dialog.setOnDismissListener {
+            if (activeClockSkewDialog === dialog) {
+                activeClockSkewDialog = null
+            }
+            restoreFocusAfterNativeOverlay()
+        }
+        dialog.setView(scroll)
+        activeClockSkewDialog = dialog
+        dialog.show()
+        configureResponsiveDialogWindow(dialog)
+        recheckBtn.requestFocus()
+    }
+
+    internal fun handleNativeDeviceRevoked(detail: String? = null) {
+        // Stop all active background sync & polling jobs immediately
+        deltaSyncJob?.cancel()
+        deltaSyncJob = null
+        initialSyncJob?.cancel()
+        initialSyncJob = null
+        initialSyncActive = false
+        pendingClockSyncBootstrapJob?.cancel()
+        pendingClockSyncBootstrapJob = null
+        pairingPollJob?.cancel()
+        pairingPollJob = null
+        cancelScheduledAutoRetry()
+        cachedPairedKeyringState = false
+
+        // Wipe local film keys & session from RAM and AndroidKeyStore off the Main-Thread
+        activityScope.launch(Dispatchers.IO) {
+            runCatching {
+                keystoreVault.clearSessionAndKeys(preserveDeviceIdentity = true)
+            }
+            withContext(Dispatchers.Main) {
+                if (isFinishing || isDestroyed) return@withContext
+                activePendingKeyRotationDialog?.let { dlg -> if (dlg.isShowing) dlg.dismiss() }
+                activePendingKeyRotationDialog = null
+                notifyWebViewNativeStatusChanged()
+                evaluateJsOnTrustedOrigin(
+                    "(function(){try{window.dispatchEvent(new CustomEvent('tp:v1-device-revoked',{detail:{revoked:true,source:'native'}}));}catch(_e){}})();"
+                )
+                showDeviceRevokedDialog(detail)
+            }
+        }
+    }
+
+    internal fun showDeviceRevokedDialog(detail: String? = null) {
+        if (isFinishing || isDestroyed) return
+        if (activeDeviceRevokedDialog?.isShowing == true) return
+        rememberFocusBeforeNativeOverlay()
+        val dialog = AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert).create()
+        dialog.setCancelable(false)
+        val scroll = ScrollView(this).apply { isFillViewport = true }
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#0F172A"))
+                cornerRadius = dp(16).toFloat()
+                setStroke(dp(2), Color.parseColor("#FB7185"))
+            }
+            setPadding(dp(22), dp(20), dp(22), dp(20))
+        }
+        scroll.addView(container)
+
+        val btnLp = { topGap: Int ->
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = topGap }
+        }
+
+        val titleView = TextView(this).apply {
+            text = "Dieses Gerät wurde abgemeldet"
+            setTextColor(Color.WHITE)
+            textSize = if (isTvPlatform()) 21f else 19f
+            typeface = Typeface.DEFAULT_BOLD
+        }
+        val bodyText = if (!detail.isNullOrBlank() && !detail.contains("DEVICE_REVOKED") && !detail.contains("DEVICE_OR_USER_REVOKED")) {
+            "$detail\n\nAlle lokalen Film-Schlüssel wurden sofort aus dem Speicher entfernt und laufende Abgleiche gestoppt."
+        } else {
+            "Die Freigabe für dieses Gerät wurde aufgehoben. Alle lokalen Film-Schlüssel wurden sofort aus dem Speicher entfernt und laufende Abgleiche gestoppt."
+        }
+        val msgView = TextView(this).apply {
+            text = bodyText
+            setTextColor(Color.parseColor("#CBD5E1"))
+            textSize = if (isTvPlatform()) 15.5f else 14.5f
+            setPadding(0, dp(10), 0, dp(16))
+        }
+        container.addView(titleView)
+        container.addView(msgView)
+
+        val pairBtn = createCinemaButton("Neu koppeln", primary = true) {
+            dialog.dismiss()
+            activeDeviceRevokedDialog = null
+            showNativeSasPairingOverlay(
+                autoAdvanceToTdlibQr = true,
+                autoAdvanceToInitialSync = true
+            )
+        }
+        val closeBtn = createCinemaButton("Schließen", primary = false) {
+            dialog.dismiss()
+        }
+        container.addView(pairBtn, btnLp(0))
+        container.addView(closeBtn, btnLp(dp(8)))
+
+        chainVerticalFocusOrder(listOf(pairBtn, closeBtn))
+        dialog.setOnDismissListener {
+            if (activeDeviceRevokedDialog === dialog) {
+                activeDeviceRevokedDialog = null
+            }
+            restoreFocusAfterNativeOverlay()
+        }
+        dialog.setView(scroll)
+        activeDeviceRevokedDialog = dialog
+        dialog.show()
+        configureResponsiveDialogWindow(dialog)
+        pairBtn.requestFocus()
+    }
+
+    internal fun showPendingKeyRotationDialog(missingKeyVersion: Int?) {
+        if (isFinishing || isDestroyed) return
+        if (activePendingKeyRotationDialog?.isShowing == true) return
+        rememberFocusBeforeNativeOverlay()
+        val kvText = if (missingKeyVersion != null && missingKeyVersion > 0) "Key v$missingKeyVersion" else "neuen Key"
+        val dialog = AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert).create()
+        val scroll = ScrollView(this).apply { isFillViewport = true }
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#0F172A"))
+                cornerRadius = dp(16).toFloat()
+                setStroke(dp(2), Color.parseColor("#38BDF8"))
+            }
+            setPadding(dp(20), dp(18), dp(20), dp(18))
+        }
+        scroll.addView(container)
+
+        val btnLp = { topGap: Int ->
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = topGap }
+        }
+
+        val titleView = TextView(this).apply {
+            text = "Warte auf neue Freigabe ($kvText) im Setup Studio"
+            setTextColor(Color.WHITE)
+            textSize = if (isTvPlatform()) 19.5f else 18f
+            typeface = Typeface.DEFAULT_BOLD
+        }
+        val msgView = TextView(this).apply {
+            text = "Der Schlüssel wurde nach deiner Offline-Phase rotiert und ist für dieses Gerät noch nicht freigegeben.\n\nDein lokaler Katalog-Stand bleibt sicher unverändert, damit keine neuen Einträge verloren gehen. Sobald der neue Schlüssel im Setup Studio freigegeben wurde, tippe auf ‚Erneut prüfen‘."
+            setTextColor(Color.parseColor("#CBD5E1"))
+            textSize = if (isTvPlatform()) 15f else 14f
+            setPadding(0, dp(10), 0, dp(14))
+        }
+        container.addView(titleView)
+        container.addView(msgView)
+
+        val retryBtn = createCinemaButton("Erneut prüfen", primary = true) {
+            dialog.dismiss()
+            activePendingKeyRotationDialog = null
+            triggerBackgroundCatalogDeltaSync(showFeedbackOnError = true)
+        }
+        val closeBtn = createCinemaButton("Später", primary = false) {
+            dialog.dismiss()
+        }
+        container.addView(retryBtn, btnLp(0))
+        container.addView(closeBtn, btnLp(dp(8)))
+
+        chainVerticalFocusOrder(listOf(retryBtn, closeBtn))
+        dialog.setOnDismissListener {
+            if (activePendingKeyRotationDialog === dialog) {
+                activePendingKeyRotationDialog = null
+            }
+            restoreFocusAfterNativeOverlay()
+        }
+        dialog.setView(scroll)
+        activePendingKeyRotationDialog = dialog
+        dialog.show()
+        configureResponsiveDialogWindow(dialog)
+        retryBtn.requestFocus()
+    }
+
     internal fun triggerBackgroundCatalogDeltaSync(showFeedbackOnError: Boolean = false) {
         if (deltaSyncJob?.isActive == true) return
         deltaSyncJob = activityScope.launch {
             try {
                 var lastRes: TeleportLocalCatalogDb.DeltaSyncResult? = null
+                var highestRotatedKv: Int? = null
                 var loops = 0
                 while (isActive && loops < 20) {
                     loops++
@@ -1278,6 +1651,9 @@ class MainActivity : Activity() {
                         maxPages = 200
                     )
                     lastRes = res
+                    if (res.rotatedToKeyVersion != null) {
+                        highestRotatedKv = maxOf(highestRotatedKv ?: 0, res.rotatedToKeyVersion)
+                    }
                     if (res.status == "synced") {
                         evaluateJsOnTrustedOrigin(
                             "if(typeof window.__tpOnCatalogSynced==='function'){window.__tpOnCatalogSynced(${res.totalCatalogCount});}"
@@ -1289,14 +1665,38 @@ class MainActivity : Activity() {
                     break
                 }
                 val finalRes = lastRes ?: return@launch
+                if (highestRotatedKv != null && highestRotatedKv > lastNotifiedRotatedKeyVersion && !isFinishing && !isDestroyed) {
+                    lastNotifiedRotatedKeyVersion = highestRotatedKv
+                    activePendingKeyRotationDialog?.let { dlg -> if (dlg.isShowing) dlg.dismiss() }
+                    activePendingKeyRotationDialog = null
+                    Toast.makeText(
+                        this@MainActivity,
+                        "Schlüssel auf v$highestRotatedKv aktualisiert",
+                        Toast.LENGTH_LONG
+                    ).show()
+                }
+                val errCodeUpper = finalRes.errorCode?.trim()?.uppercase()
+                if (finalRes.status == "error" && finalRes.httpStatusCode == 403 &&
+                    (errCodeUpper == "DEVICE_REVOKED" || errCodeUpper == "DEVICE_OR_USER_REVOKED")
+                ) {
+                    handleNativeDeviceRevoked(finalRes.errorMessage)
+                    return@launch
+                }
+                if (finalRes.status == "pending_key_envelope") {
+                    showPendingKeyRotationDialog(finalRes.missingKeyVersion)
+                    return@launch
+                }
                 if (finalRes.status == "clock_not_synced") {
                     scheduleClockSyncBootstrapRetry()
                     if (showFeedbackOnError && !isFinishing && !isDestroyed) {
-                        Toast.makeText(
-                            this@MainActivity,
-                            "Geräteuhr wird noch synchronisiert (Pre-NTP) – Katalog-Sync startet danach automatisch.",
-                            Toast.LENGTH_LONG
-                        ).show()
+                        val approxOffset = maxOf(
+                            abs(authClient.getServerTimeOffsetMs()),
+                            (BuildConfig.BUILD_TIMESTAMP_MS - System.currentTimeMillis()).coerceAtLeast(CLOCK_SKEW_WARN_THRESHOLD_MS)
+                        )
+                        showClockSkewWarningDialog(
+                            skewMinutes = maxOf(1, (approxOffset / 60_000.0).roundToInt()),
+                            offsetMs = approxOffset
+                        )
                     }
                 } else if (showFeedbackOnError && finalRes.status == "error") {
                     val translated = TeleportErrorTranslator.translateApiError(
@@ -1306,29 +1706,45 @@ class MainActivity : Activity() {
                         botUsername = finalRes.botUsername ?: authClient.getCachedBotUsername()
                     )
                     showSyncErrorFeedbackDialog(translated)
-                } else if (showFeedbackOnError && finalRes.status == "up_to_date_304") {
-                    Toast.makeText(
-                        this@MainActivity,
-                        "Katalog ist aktuell (${formatCountDe(finalRes.totalCatalogCount)} Titel).",
-                        Toast.LENGTH_SHORT
-                    ).show()
-                } else if (showFeedbackOnError && finalRes.status == "synced") {
-                    Toast.makeText(
-                        this@MainActivity,
-                        "Katalog synchronisiert (${formatCountDe(finalRes.totalCatalogCount)} Titel).",
-                        Toast.LENGTH_SHORT
-                    ).show()
+                } else if (finalRes.status == "up_to_date_304") {
+                    checkServerClockSkewAndNotify(forceResync = false)
+                    if (showFeedbackOnError) {
+                        Toast.makeText(
+                            this@MainActivity,
+                            "Katalog ist aktuell (${formatCountDe(finalRes.totalCatalogCount)} Titel).",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    }
+                } else if (finalRes.status == "synced") {
+                    checkServerClockSkewAndNotify(forceResync = false)
+                    if (showFeedbackOnError) {
+                        Toast.makeText(
+                            this@MainActivity,
+                            "Katalog synchronisiert (${formatCountDe(finalRes.totalCatalogCount)} Titel).",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    }
                 }
             } catch (_clockErr: ClockNotSyncedException) {
                 scheduleClockSyncBootstrapRetry()
                 if (showFeedbackOnError && !isFinishing && !isDestroyed) {
-                    Toast.makeText(
-                        this@MainActivity,
-                        "Geräteuhr wird noch synchronisiert (Pre-NTP) – Katalog-Sync startet danach automatisch.",
-                        Toast.LENGTH_LONG
-                    ).show()
+                    val approxOffset = maxOf(
+                        abs(authClient.getServerTimeOffsetMs()),
+                        (BuildConfig.BUILD_TIMESTAMP_MS - System.currentTimeMillis()).coerceAtLeast(CLOCK_SKEW_WARN_THRESHOLD_MS)
+                    )
+                    showClockSkewWarningDialog(
+                        skewMinutes = maxOf(1, (approxOffset / 60_000.0).roundToInt()),
+                        offsetMs = approxOffset
+                    )
                 }
             } catch (e: Exception) {
+                if (e is TeleportWorkerApiException && e.statusCode == 403 &&
+                    (e.errorCode?.equals("DEVICE_REVOKED", ignoreCase = true) == true ||
+                        e.errorCode?.equals("DEVICE_OR_USER_REVOKED", ignoreCase = true) == true)
+                ) {
+                    handleNativeDeviceRevoked(e.message)
+                    return@launch
+                }
                 if (showFeedbackOnError && !isFinishing && !isDestroyed) {
                     val translated = TeleportErrorTranslator.translateThrowable(e, authClient.getCachedBotUsername())
                     showSyncErrorFeedbackDialog(translated)
@@ -1757,7 +2173,7 @@ class MainActivity : Activity() {
             }
 
             activityScope.launch(Dispatchers.IO) {
-                val resolvedNativePayload = resolveNativePlaybackSourcesPayload(
+                val outcome = resolveNativePlaybackSourcesOutcome(
                     mediaId = mediaId,
                     profileId = profileId,
                     season = season,
@@ -1768,16 +2184,60 @@ class MainActivity : Activity() {
                     startFromBeginning = startFromBeginning,
                     preferredSourceId = preferredSourceId
                 )
+                val resolvedNativePayload = outcome.payloadJson
                 if (!resolvedNativePayload.isNullOrBlank()) {
                     // Release main-process exclusive TDLib lock on `noBackupFilesDir/tdlib_db` before `:player` opens it
                     TelePortApplication.tdLibManager(this@MainActivity).suspendForProcessHandover(timeoutMs = 5_000L)
                 }
                 withContext(Dispatchers.Main) {
                     if (isFinishing || isDestroyed) return@withContext
+                    if (outcome.rotatedToKeyVersion != null) {
+                        Toast.makeText(
+                            this@MainActivity,
+                            "Schlüssel auf v${outcome.rotatedToKeyVersion} aktualisiert",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    }
+                    if (outcome.deviceRevoked) {
+                        handleNativeDeviceRevoked(outcome.errorMessage)
+                        return@withContext
+                    }
+                    if (outcome.missingKeyVersion != null) {
+                        showPendingKeyRotationDialog(outcome.missingKeyVersion)
+                        return@withContext
+                    }
+                    if (outcome.botNotStarted) {
+                        val translated = TeleportErrorTranslator.translateApiError(
+                            statusCode = 403,
+                            errorCode = TeleportErrorTranslator.CODE_BOT_CHAT_NOT_STARTED,
+                            botUsername = outcome.botUsername ?: authClient.getCachedBotUsername()
+                        )
+                        showSyncErrorFeedbackDialog(translated)
+                        return@withContext
+                    }
+                    if (outcome.storageChannelsEmpty) {
+                        showSyncErrorFeedbackDialog(
+                            TeleportErrorTranslator.TranslatedError(
+                                errorCode = "STORAGE_CHANNELS_EMPTY",
+                                userMessage = "Keine aktiven Speicherkanäle konfiguriert — bitte im Setup Studio mindestens einen Speicherkanal aktivieren.",
+                                showOpenBotStartButton = false,
+                                showOfflineFallbackHint = false
+                            )
+                        )
+                        return@withContext
+                    }
+                    if (outcome.retryAfterSec != null) {
+                        Toast.makeText(
+                            this@MainActivity,
+                            "Telegram FloodWait (429) – bitte ${outcome.retryAfterSec} s warten und erneut versuchen.",
+                            Toast.LENGTH_LONG
+                        ).show()
+                        return@withContext
+                    }
                     if (resolvedNativePayload.isNullOrBlank()) {
                         Toast.makeText(
                             this@MainActivity,
-                            "Stream-Quellen konnten nativ nicht entschlüsselt werden.",
+                            outcome.errorMessage ?: "Stream-Quellen konnten nativ nicht entschlüsselt werden.",
                             Toast.LENGTH_LONG
                         ).show()
                         return@withContext
@@ -1813,6 +2273,18 @@ class MainActivity : Activity() {
         }
     }
 
+    private data class NativePlaybackResolveOutcome(
+        val payloadJson: String? = null,
+        val deviceRevoked: Boolean = false,
+        val botNotStarted: Boolean = false,
+        val botUsername: String? = null,
+        val storageChannelsEmpty: Boolean = false,
+        val retryAfterSec: Int? = null,
+        val missingKeyVersion: Int? = null,
+        val rotatedToKeyVersion: Int? = null,
+        val errorMessage: String? = null
+    )
+
     /**
      * Resolves and decrypts `media_sources` strictly inside native Kotlin (SQLCipher local DB first,
      * falling back to authenticated Worker fetch + ciphertext-only caching). Never accepts keys from JS.
@@ -1828,8 +2300,33 @@ class MainActivity : Activity() {
         startFromBeginning: Boolean,
         preferredSourceId: String
     ): String? {
+        return resolveNativePlaybackSourcesOutcome(
+            mediaId = mediaId,
+            profileId = profileId,
+            season = season,
+            episode = episode,
+            title = title,
+            episodeTitle = episodeTitle,
+            resumePositionSec = resumePositionSec,
+            startFromBeginning = startFromBeginning,
+            preferredSourceId = preferredSourceId
+        ).payloadJson
+    }
+
+    private suspend fun resolveNativePlaybackSourcesOutcome(
+        mediaId: String,
+        profileId: String,
+        season: Int,
+        episode: Int,
+        title: String,
+        episodeTitle: String,
+        resumePositionSec: Int,
+        startFromBeginning: Boolean,
+        preferredSourceId: String
+    ): NativePlaybackResolveOutcome {
         var resolvedSchemaVersion = 1
         var resolvedSources = JSONArray()
+        var rotatedToKeyVersion: Int? = null
 
         // 1. Primary: decrypt from local SQLCipher media_sources using TeleportKeystoreVault Live-App-Keys
         try {
@@ -1853,16 +2350,62 @@ class MainActivity : Activity() {
                         path = path,
                         serverUrl = origin
                     )
-                    val json = if (resp.isSuccessful) {
-                        resp.json ?: resp.bodyText.takeIf { it.isNotBlank() }?.let { JSONObject(it) }
-                    } else {
-                        null
+                    val parsedJson = resp.json ?: resp.bodyText.takeIf { it.isNotBlank() }?.let {
+                        try {
+                            JSONObject(it)
+                        } catch (_e: Exception) {
+                            null
+                        }
                     }
+
+                    if (!resp.isSuccessful) {
+                        val errCode = TeleportErrorTranslator.extractErrorCode(resp.bodyText, parsedJson)
+                        if (
+                            resp.statusCode == 403 && (
+                                errCode == "DEVICE_REVOKED" ||
+                                    errCode == "USER_REVOKED" ||
+                                    errCode == "DEVICE_OR_USER_REVOKED" ||
+                                    parsedJson?.optBoolean("device_revoked", false) == true
+                                )
+                        ) {
+                            return NativePlaybackResolveOutcome(
+                                deviceRevoked = true,
+                                errorMessage = "Dieses Gerät wurde abgemeldet."
+                            )
+                        }
+                        if (resp.statusCode == 403 && errCode == TeleportErrorTranslator.CODE_BOT_CHAT_NOT_STARTED) {
+                            return NativePlaybackResolveOutcome(
+                                botNotStarted = true,
+                                botUsername = TeleportErrorTranslator.extractBotUsername(resp.bodyText, parsedJson)
+                            )
+                        }
+                        if (resp.statusCode == 429 || errCode == "RATE_LIMITED" || errCode == "TOO_MANY_REQUESTS") {
+                            val secFromJson = parsedJson?.optInt("retry_after_sec", 0) ?: 0
+                            val msFromJson = parsedJson?.optLong("retry_after_ms", 0L) ?: 0L
+                            val retrySec = when {
+                                secFromJson > 0 -> secFromJson
+                                msFromJson > 0L -> ((msFromJson + 999L) / 1000L).toInt().coerceAtLeast(1)
+                                else -> 5
+                            }
+                            return NativePlaybackResolveOutcome(retryAfterSec = retrySec)
+                        }
+                        val translated = TeleportErrorTranslator.translateApiError(
+                            statusCode = resp.statusCode,
+                            errorCode = errCode,
+                            rawBody = resp.bodyText,
+                            json = parsedJson
+                        )
+                        return NativePlaybackResolveOutcome(errorMessage = translated.userMessage)
+                    }
+
+                    val json = parsedJson
                     if (json != null) {
                         val encB64u = json.optString("encrypted_sources_b64u", "").trim()
                         val kv = json.optInt("key_version", 1).coerceAtLeast(1)
                         val revId = json.optLong("revision_id", 0L)
                         val tmdbId = json.optInt("tmdb_id", 0)
+                        val storageEmpty = json.optBoolean("storage_channels_empty", false)
+
                         if (encB64u.isNotEmpty()) {
                             catalogDb.upsertEncryptedMediaSourcesLocally(
                                 mediaId = mediaId,
@@ -1873,9 +2416,33 @@ class MainActivity : Activity() {
                                 keyVersion = kv,
                                 encryptedSourcesB64u = encB64u
                             )
-                            val liveAppKeys = keystoreVault.getAllLiveAppKeys()
+                            var liveAppKeys = keystoreVault.getAllLiveAppKeys()
+                            var appKey = liveAppKeys[kv]
+                            if (appKey == null) {
+                                liveAppKeys.values.forEach { Arrays.fill(it, 0.toByte()) }
+                                try {
+                                    authClient.refreshStaleKeyEnvelopes(serverUrl = origin)
+                                } catch (apiErr: TeleportWorkerApiException) {
+                                    if (
+                                        apiErr.statusCode == 403 && (
+                                            apiErr.errorCode == "DEVICE_REVOKED" ||
+                                                apiErr.errorCode == "USER_REVOKED" ||
+                                                apiErr.errorCode == "DEVICE_OR_USER_REVOKED"
+                                            )
+                                    ) {
+                                        return NativePlaybackResolveOutcome(
+                                            deviceRevoked = true,
+                                            errorMessage = apiErr.message
+                                        )
+                                    }
+                                } catch (_refreshErr: Exception) {}
+                                liveAppKeys = keystoreVault.getAllLiveAppKeys()
+                                appKey = liveAppKeys[kv]
+                                if (appKey != null) {
+                                    rotatedToKeyVersion = kv
+                                }
+                            }
                             try {
-                                val appKey = liveAppKeys[kv]
                                 if (appKey != null) {
                                     val aadV2 = TeleportCrypto.buildMediaSourcesAadV2(mediaId, season, episode, kv, revId.coerceAtLeast(0L))
                                     val aadV1 = TeleportCrypto.buildMediaSourcesAad(mediaId, season, episode, kv)
@@ -1890,19 +2457,50 @@ class MainActivity : Activity() {
                                     val decObj = JSONObject(decJson)
                                     resolvedSchemaVersion = decObj.optInt("schema_version", 1)
                                     resolvedSources = decObj.optJSONArray("sources") ?: JSONArray()
+                                } else {
+                                    return NativePlaybackResolveOutcome(missingKeyVersion = kv)
                                 }
                             } finally {
                                 liveAppKeys.values.forEach { Arrays.fill(it, 0.toByte()) }
                             }
+                        } else if (storageEmpty) {
+                            return NativePlaybackResolveOutcome(storageChannelsEmpty = true)
                         }
                     }
+                } catch (apiErr: TeleportWorkerApiException) {
+                    val errCode = apiErr.errorCode?.trim()?.uppercase()
+                    if (
+                        apiErr.statusCode == 403 && (
+                            errCode == "DEVICE_REVOKED" ||
+                                errCode == "USER_REVOKED" ||
+                                errCode == "DEVICE_OR_USER_REVOKED"
+                            )
+                    ) {
+                        return NativePlaybackResolveOutcome(
+                            deviceRevoked = true,
+                            errorMessage = apiErr.message
+                        )
+                    }
+                    if (apiErr.statusCode == 403 && errCode == TeleportErrorTranslator.CODE_BOT_CHAT_NOT_STARTED) {
+                        return NativePlaybackResolveOutcome(
+                            botNotStarted = true,
+                            botUsername = apiErr.botUsername
+                        )
+                    }
+                    if (apiErr.statusCode == 429 || errCode == "RATE_LIMITED" || errCode == "TOO_MANY_REQUESTS") {
+                        val retrySec = apiErr.retryAfterMs?.let { ((it + 999L) / 1000L).toInt().coerceAtLeast(1) } ?: 5
+                        return NativePlaybackResolveOutcome(retryAfterSec = retrySec)
+                    }
+                    return NativePlaybackResolveOutcome(errorMessage = apiErr.message)
                 } catch (_e: Exception) {}
             }
         }
 
-        if (resolvedSources.length() == 0) return null
+        if (resolvedSources.length() == 0) {
+            return NativePlaybackResolveOutcome()
+        }
 
-        return JSONObject().apply {
+        val payloadJson = JSONObject().apply {
             put("schema_version", resolvedSchemaVersion)
             put("media_id", mediaId)
             put("profile_id", profileId)
@@ -1917,6 +2515,11 @@ class MainActivity : Activity() {
             }
             put("sources", resolvedSources)
         }.toString()
+
+        return NativePlaybackResolveOutcome(
+            payloadJson = payloadJson,
+            rotatedToKeyVersion = rotatedToKeyVersion
+        )
     }
 
     internal fun configureResponsiveDialogWindow(dialog: AlertDialog) {
@@ -2166,6 +2769,9 @@ class MainActivity : Activity() {
         registerShakeDetectorIfMobile()
         if (cachedPairedKeyringState == null && ::keystoreVault.isInitialized && !keystoreVault.isClockSyncedForKeystore()) {
             scheduleClockSyncBootstrapRetry()
+        } else if (activeClockSkewDialog?.isShowing == true) {
+            // Auto-recheck after user returns from Android/Fire TV Date & Time settings
+            checkServerClockSkewAndNotify(forceResync = true)
         }
         if (::webView.isInitialized) {
             webView.resumeTimers()
@@ -2273,6 +2879,12 @@ class MainActivity : Activity() {
         isInitialSyncOverlayVisible = false
         activeTdLibLoginDialog?.dismiss()
         activeTdLibLoginDialog = null
+        activeClockSkewDialog?.dismiss()
+        activeClockSkewDialog = null
+        activeDeviceRevokedDialog?.dismiss()
+        activeDeviceRevokedDialog = null
+        activePendingKeyRotationDialog?.dismiss()
+        activePendingKeyRotationDialog = null
         activityScope.cancel()
         mainHandler.removeCallbacksAndMessages(null)
         setupQrHostRef = null

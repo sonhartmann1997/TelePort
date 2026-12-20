@@ -970,8 +970,17 @@ export function translateDeviceErrorToGerman(errorCodeOrMessage: string): string
   if (upper.includes('ENC_BIND_INVALID') || upper.includes('SIGNATURE_INVALID')) {
     return 'Sicherheitswarnung: Die kryptografische Gerätesignatur (TP_ENC_BIND) ist ungültig!';
   }
-  if (upper.includes('RATE_LIMIT') || upper.includes('TOO_MANY_REQUESTS')) {
-    return 'Zu viele Anfragen (429). Bitte warte einen kurzen Moment.';
+  if (upper.includes('STORAGE_CHANNELS_EMPTY') || upper.includes('NO_ACTIVE_STORAGE_CHANNELS')) {
+    return 'Es sind aktuell keine aktiven Speicherkanäle (storage_channels) konfiguriert. Bitte im Setup Studio mindestens einen Speicherkanal aktivieren.';
+  }
+  if (upper.includes('CHUNK_SOURCE_MISSING') || upper.includes('MESSAGE_NOT_FOUND')) {
+    return 'Diese Stream-Datei wurde im Speicherkanal nicht gefunden. Bitte eine alternative Quelle wählen oder das Problem melden.';
+  }
+  if (upper.includes('RATE_LIMIT') || upper.includes('FLOOD_WAIT') || upper.includes('TOO_MANY_REQUESTS')) {
+    return 'Zu viele Anfragen (429 FloodWait). Bitte warte kurz, bis der Countdown abgelaufen ist.';
+  }
+  if (upper === 'DEVICE_REVOKED') {
+    return 'Dieses Gerät wurde abgemeldet. Bitte kopple es neu, um wieder auf deine Bibliothek zuzugreifen.';
   }
   if (upper.includes('DEVICE_OR_USER_REVOKED') || upper.includes('DEVICE_NOT_REGISTERED')) {
     return 'Dieses Gerät ist noch nicht für den Film-Schlüssel freigegeben. Verbinde es mit deinem Hauptgerät oder importiere deinen Film-Schlüssel lokal.';
@@ -1154,6 +1163,11 @@ export class TelePortClientKeyring {
   private sessionToken = '';
   private serverTimeOffsetMs = 0;
   private clockSynced = false;
+  private clockSkewDetected = false;
+  private lastClockSkewEmitAt = 0;
+  private deviceRevoked = false;
+  private deviceRevokedInFlight: Promise<void> | null = null;
+  private pendingKeyRotationVersion = 0;
   private initialized = false;
   private activePairingLookup: PairingLookupResult | null = null;
   private activeTvPairingState: PairingStartState | null = null;
@@ -2578,6 +2592,112 @@ export class TelePortClientKeyring {
   //    & Automatic 409 KEY_VERSION_STALE Self-Envelope Refresh
   // --------------------------------------------------------------------------
 
+  private static readonly CLOCK_SKEW_WARN_THRESHOLD_MS = 180_000;
+
+  private evaluateClockSkewAndEmit(source: string, forceEmit = false): void {
+    const absMs = Math.abs(this.serverTimeOffsetMs);
+    const isSkewed = absMs > TelePortClientKeyring.CLOCK_SKEW_WARN_THRESHOLD_MS;
+    const now = Date.now();
+    const stateChanged = isSkewed !== this.clockSkewDetected;
+    this.clockSkewDetected = isSkewed;
+    if (isSkewed && (forceEmit || stateChanged || now - this.lastClockSkewEmitAt > 15_000)) {
+      this.lastClockSkewEmitAt = now;
+      emitKeyringWindowEvent('tp:v1-clock-skew', {
+        active: true,
+        offsetMs: this.serverTimeOffsetMs,
+        absOffsetMs: absMs,
+        skewMinutes: Math.max(3, Math.round(absMs / 60_000)),
+        source,
+        timestamp: now,
+      });
+    } else if (!isSkewed && (forceEmit || stateChanged)) {
+      this.lastClockSkewEmitAt = now;
+      emitKeyringWindowEvent('tp:v1-clock-skew', {
+        active: false,
+        offsetMs: this.serverTimeOffsetMs,
+        absOffsetMs: absMs,
+        skewMinutes: 0,
+        source,
+        timestamp: now,
+      });
+    }
+  }
+
+  public getClockSkewState(): {
+    active: boolean;
+    offsetMs: number;
+    absOffsetMs: number;
+    skewMinutes: number;
+    clockSynced: boolean;
+  } {
+    const absMs = Math.abs(this.serverTimeOffsetMs);
+    const active = this.clockSynced && absMs > TelePortClientKeyring.CLOCK_SKEW_WARN_THRESHOLD_MS;
+    return {
+      active,
+      offsetMs: this.serverTimeOffsetMs,
+      absOffsetMs: absMs,
+      skewMinutes: active ? Math.max(3, Math.round(absMs / 60_000)) : 0,
+      clockSynced: this.clockSynced,
+    };
+  }
+
+  public isDeviceRevoked(): boolean {
+    return this.deviceRevoked;
+  }
+
+  public getPendingKeyRotationVersion(): number {
+    return this.pendingKeyRotationVersion;
+  }
+
+  public async recheckServerClock(): Promise<{
+    ok: boolean;
+    offsetMs: number;
+    skewDetected: boolean;
+    skewMinutes: number;
+  }> {
+    this.clockSynced = false;
+    await this.syncClockOffsetOnce(true);
+    this.evaluateClockSkewAndEmit('manual_recheck', true);
+    const st = this.getClockSkewState();
+    return {
+      ok: this.clockSynced && !st.active,
+      offsetMs: st.offsetMs,
+      skewDetected: st.active,
+      skewMinutes: st.skewMinutes,
+    };
+  }
+
+  public async handleDeviceRevoked(source = 'api', detail = ''): Promise<void> {
+    if (this.deviceRevokedInFlight) {
+      return this.deviceRevokedInFlight;
+    }
+    const task = (async () => {
+      this.deviceRevoked = true;
+      this.pendingKeyRotationVersion = 0;
+      this.deviceRegisteredOnServer = false;
+      try {
+        await this.clearUserSession({ clearDeviceKeys: true });
+      } catch (_wipeErr) {
+        this.zeroizeUserAndAppKeys();
+        this.setSessionToken('');
+      }
+      emitKeyringWindowEvent('tp:v1-device-revoked', {
+        revoked: true,
+        source,
+        detail: detail || 'Dieses Gerät wurde abgemeldet.',
+        timestamp: Date.now(),
+      });
+    })();
+    this.deviceRevokedInFlight = task;
+    try {
+      await task;
+    } finally {
+      if (this.deviceRevokedInFlight === task) {
+        this.deviceRevokedInFlight = null;
+      }
+    }
+  }
+
   public async syncClockOffsetOnce(force = false): Promise<number> {
     if (this.clockSynced && !force) return this.serverTimeOffsetMs;
     try {
@@ -2593,6 +2713,7 @@ export class TelePortClientKeyring {
       if (data && typeof data.server_time_ms === 'number' && Number.isFinite(data.server_time_ms)) {
         this.serverTimeOffsetMs = Math.round(data.server_time_ms - (t1 - rttHalf));
         this.clockSynced = true;
+        this.evaluateClockSkewAndEmit('health');
       } else {
         const dateHdr = res.headers.get('Date');
         if (dateHdr) {
@@ -2600,11 +2721,12 @@ export class TelePortClientKeyring {
           if (Number.isFinite(parsed)) {
             this.serverTimeOffsetMs = Math.round(parsed - Date.now());
             this.clockSynced = true;
+            this.evaluateClockSkewAndEmit('health_date_header');
           }
         }
       }
     } catch (_err) {
-      // Offline / local fallback keeps offset 0
+      // Offline / local fallback keeps offset 0 without touching local keys
     }
     return this.serverTimeOffsetMs;
   }
@@ -2643,13 +2765,36 @@ export class TelePortClientKeyring {
 
     const res = await fetch(url, { ...init, headers });
 
-    // Check Date header to keep serverTimeOffsetMs accurate
+    // Check Date header to keep serverTimeOffsetMs accurate & detect >180s skew without wiping keys
     const dateHdr = res.headers.get('Date');
     if (dateHdr) {
       const serverMs = Date.parse(dateHdr);
       if (Number.isFinite(serverMs)) {
         this.serverTimeOffsetMs = Math.round(serverMs - Date.now());
+        this.clockSynced = true;
+        this.evaluateClockSkewAndEmit('response_date_header');
       }
+    }
+
+    if (res.status === 403) {
+      try {
+        const cloned403 = res.clone();
+        const err403 = (await cloned403.json().catch(() => null)) as {
+          error?: string;
+          device_revoked?: boolean;
+          detail?: string;
+        } | null;
+        const errCodeUpper = String(err403?.error || '').trim().toUpperCase();
+        const isExplicitRevoked =
+          errCodeUpper === 'DEVICE_REVOKED' ||
+          Boolean(err403?.device_revoked) ||
+          (errCodeUpper === 'DEVICE_OR_USER_REVOKED' &&
+            (this.liveAppKeys.size > 0 || this.deviceRegisteredOnServer === true));
+        if (isExplicitRevoked) {
+          await this.handleDeviceRevoked(String(url || 'fetchWithKeyringAuth'), String(err403?.detail || ''));
+          return res;
+        }
+      } catch (_e403) {}
     }
 
     if (res.status === 429 || res.status === 503) {
@@ -3812,40 +3957,62 @@ export class TelePortClientKeyring {
 
       const data = (await res.json().catch(() => null)) as {
         ok?: boolean;
+        error?: string;
+        device_revoked?: boolean;
+        detail?: string;
         user_hash?: string;
         device_registered?: boolean;
         current_key_version?: number;
+        has_current_key_envelope?: boolean;
+        server_time_ms?: number;
         wrapped_user_key_b64u?: string;
         envelopes?: Array<{ key_version: number; wrapped_app_key_b64u: string }>;
       } | null;
+
+      if (data && typeof data.server_time_ms === 'number' && Number.isFinite(data.server_time_ms)) {
+        this.serverTimeOffsetMs = Math.round(data.server_time_ms - Date.now());
+        this.clockSynced = true;
+        this.evaluateClockSkewAndEmit('envelopes_self');
+      }
 
       if (!res.ok || !data || !data.ok) {
         const retryAfterMs =
           res.status === 429 || res.status === 503
             ? this.parseRetryAfterHeaderMs(res.headers.get('Retry-After'))
             : 0;
-        const errCode = String((data as { error?: string } | null)?.error || '').trim();
-        const isD1WriteLimit = errCode.toUpperCase().includes('D1_DAILY_WRITE_LIMIT_EXCEEDED');
-        if (res.status === 429 || isD1WriteLimit || (res.status === 503 && retryAfterMs > 0)) {
-          const effMs = Math.max(retryAfterMs, isD1WriteLimit ? 60_000 : 10_000);
-          emitKeyringWindowEvent('tp:v1-rate-limit', {
-            status: res.status,
-            code: isD1WriteLimit ? 'D1_DAILY_WRITE_LIMIT_EXCEEDED' : (errCode || 'RATE_LIMITED'),
-            retryAfterMs: effMs,
-            untilMs: Date.now() + effMs,
-            message: translateDeviceErrorToGerman(isD1WriteLimit ? 'D1_DAILY_WRITE_LIMIT_EXCEEDED' : (errCode || 'RATE_LIMITED')),
-            source: '/api/v1/envelopes/self',
-          });
-        } else if (res.status === 401) {
-          const now = Date.now();
-          if (now - this.lastSessionExpiredEmitAt > 2500) {
-            this.lastSessionExpiredEmitAt = now;
-            emitKeyringWindowEvent('tp:v1-session-expired', {
-              status: 401,
-              hadInitData: Boolean(getTelegramWebApp()?.initData),
-              url: '/api/v1/envelopes/self',
-              timestamp: now,
+        const errCode = String(data?.error || '').trim();
+        const errCodeUpper = errCode.toUpperCase();
+        if (
+          res.status === 403 &&
+          (errCodeUpper === 'DEVICE_REVOKED' ||
+            Boolean(data?.device_revoked) ||
+            (errCodeUpper === 'DEVICE_OR_USER_REVOKED' &&
+              (this.liveAppKeys.size > 0 || this.deviceRegisteredOnServer === true)))
+        ) {
+          await this.handleDeviceRevoked('/api/v1/envelopes/self', String(data?.detail || ''));
+        } else {
+          const isD1WriteLimit = errCodeUpper.includes('D1_DAILY_WRITE_LIMIT_EXCEEDED');
+          if (res.status === 429 || isD1WriteLimit || (res.status === 503 && retryAfterMs > 0)) {
+            const effMs = Math.max(retryAfterMs, isD1WriteLimit ? 60_000 : 10_000);
+            emitKeyringWindowEvent('tp:v1-rate-limit', {
+              status: res.status,
+              code: isD1WriteLimit ? 'D1_DAILY_WRITE_LIMIT_EXCEEDED' : (errCode || 'RATE_LIMITED'),
+              retryAfterMs: effMs,
+              untilMs: Date.now() + effMs,
+              message: translateDeviceErrorToGerman(isD1WriteLimit ? 'D1_DAILY_WRITE_LIMIT_EXCEEDED' : (errCode || 'RATE_LIMITED')),
+              source: '/api/v1/envelopes/self',
             });
+          } else if (res.status === 401) {
+            const now = Date.now();
+            if (now - this.lastSessionExpiredEmitAt > 2500) {
+              this.lastSessionExpiredEmitAt = now;
+              emitKeyringWindowEvent('tp:v1-session-expired', {
+                status: 401,
+                hadInitData: Boolean(getTelegramWebApp()?.initData),
+                url: '/api/v1/envelopes/self',
+                timestamp: now,
+              });
+            }
           }
         }
         this.lastSelfEnvelopesResult = {
@@ -3870,15 +4037,53 @@ export class TelePortClientKeyring {
         this.lastEnvelopesEtag = '';
         this.lastEnvelopesDeviceId = '';
       }
+      this.deviceRevoked = false;
       if (typeof data.device_registered === 'boolean') {
         this.deviceRegisteredOnServer = data.device_registered;
       }
       if (data.user_hash) this.meta.user_hash = data.user_hash;
+      const prevMaxLocalKv =
+        this.liveAppKeys.size > 0 ? Math.max(...Array.from(this.liveAppKeys.keys())) : 0;
       if (typeof data.current_key_version === 'number') {
         this.verifyAndUpdateMonotonicKeyVersion(data.current_key_version);
       }
       const receivedCount = Array.isArray(data.envelopes) ? data.envelopes.length : 0;
       const unwrapRes = await this.unwrapReceivedEnvelopes(data.wrapped_user_key_b64u, data.envelopes);
+      const nextMaxLocalKv =
+        this.liveAppKeys.size > 0 ? Math.max(...Array.from(this.liveAppKeys.keys())) : 0;
+      const serverCurrentKv = Math.max(
+        Number(data.current_key_version || 0),
+        Number(this.meta.highest_seen_key_version || 0)
+      );
+      if (nextMaxLocalKv > prevMaxLocalKv && prevMaxLocalKv > 0) {
+        this.pendingKeyRotationVersion = 0;
+        emitKeyringWindowEvent('tp:v1-key-rotated', {
+          keyVersion: nextMaxLocalKv,
+          previousVersion: prevMaxLocalKv,
+          timestamp: Date.now(),
+        });
+      } else if (
+        serverCurrentKv > 0 &&
+        serverCurrentKv > nextMaxLocalKv &&
+        (prevMaxLocalKv > 0 || this.deviceRegisteredOnServer === true)
+      ) {
+        this.pendingKeyRotationVersion = serverCurrentKv;
+        emitKeyringWindowEvent('tp:v1-key-rotation-pending', {
+          requiredKeyVersion: serverCurrentKv,
+          currentLocalKeyVersion: nextMaxLocalKv,
+          source: 'envelopes_self',
+          timestamp: Date.now(),
+        });
+      } else if (this.pendingKeyRotationVersion > 0 && nextMaxLocalKv >= this.pendingKeyRotationVersion) {
+        this.pendingKeyRotationVersion = 0;
+        emitKeyringWindowEvent('tp:v1-key-rotation-pending', {
+          requiredKeyVersion: 0,
+          currentLocalKeyVersion: nextMaxLocalKv,
+          resolved: true,
+          source: 'envelopes_self',
+          timestamp: Date.now(),
+        });
+      }
       await this.persistToHardwareStorage();
       this.lastSelfEnvelopesResult = {
         ok: true,

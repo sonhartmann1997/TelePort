@@ -1,4 +1,7 @@
       async function runSearch(bypass = false, overrideQuery = null, overrideScope = null, jumpToResults = true, targetPage = 1) {
+        if (typeof window.bumpLocalSearchGenClient === "function") {
+          window.bumpLocalSearchGenClient();
+        }
         if (liveSearchDebounceTimer) {
           clearTimeout(liveSearchDebounceTimer);
           liveSearchDebounceTimer = null;
@@ -151,6 +154,9 @@
           state.totalPages = Math.max(1, serverTotalPages, Number(v1SearchPage.totalPages) || 1);
           state.totalResults = Math.max(state.items.length, serverTotalResults, Number(v1SearchPage.totalResults) || 0);
           state.hasMorePages = Boolean((rawServerItems.length > 0 && res?.hasMore) || v1SearchPage.hasMore || (pageNum < state.totalPages));
+          if (typeof window.updateSearchInstantHitCountClient === "function") {
+            window.updateSearchInstantHitCountClient(state.totalResults, true);
+          }
           document.body.classList.remove("search-active-dim");
 
           const detectedEntityCount =
@@ -415,6 +421,9 @@
       function buildCatalogCardHtmlClient(it, idx, opts = {}) {
         const showTop10Ranks = Boolean(opts.showTop10Ranks);
         const isMixedMediaView = Boolean(opts.isMixedMediaView);
+        const vipDotAllowed = opts.vipDotAllowed !== undefined
+          ? Boolean(opts.vipDotAllowed)
+          : (typeof canDisplayVipGreenDotClient === "function" ? canDisplayVipGreenDotClient() : isCurrentUserVip());
         const vipAllowed = opts.vipAllowed !== undefined ? Boolean(opts.vipAllowed) : isCurrentUserVip();
         const isVipCatalogView = Boolean(vipAllowed && state && state.settings && state.settings.onlyVipStreams);
         const defaultPageNum = Math.max(1, Number(opts.pageNum || it._pageNum || state.page || 1));
@@ -429,7 +438,7 @@
           ? isMediaSavedInWatchlistClient(tc, it.id)
           : savedKeysSet.has(cardKey);
         const rankHtml = (showTop10Ranks && idx < 10) ? ('<span class="card-rank-badge">#' + (idx + 1) + '</span>') : "";
-        const vipQualityText = (vipAllowed && it.vipQuality) ? String(it.vipQuality) : "";
+        const vipQualityText = (vipDotAllowed && it.vipQuality) ? String(it.vipQuality) : "";
         const vipQualityHtml = vipQualityText
           ? ('<span class="card-vip-dot" title="VIP-Stream verfügbar: ' + esc(vipQualityText) + '"></span>')
           : "";
@@ -544,14 +553,17 @@
                 : (localV1MoreCount > 0)
             )
           );
+          const hasLocalQuickFilterMore = Boolean(
+            !state.bypassFilters && state.settings && (state.settings.quickFilter4k || state.settings.quickFilterDe)
+          );
           const isV1PrimaryMoreMode = Boolean(
             hasStrictLocalCatalogMore ||
-            (isOnlyVipMore && localV1MoreCount > 0 && !state.currentCompanyId) ||
+            ((isOnlyVipMore || hasLocalQuickFilterMore) && localV1MoreCount > 0 && !state.currentCompanyId) ||
             (isSearchNow ? state._v1OnlySearchMode : (state._v1OnlyDiscoverMode && !state.currentCompanyId))
           );
           const skipServerFetchForV1Only = Boolean(
             hasStrictLocalCatalogMore ||
-            (isOnlyVipMore && localV1MoreCount > 0 && !state.currentCompanyId) ||
+            ((isOnlyVipMore || hasLocalQuickFilterMore) && localV1MoreCount > 0 && !state.currentCompanyId) ||
             isOfflineZeroWorkerMore ||
             useDirectLocalMore ||
             ((isSearchNow ? state._v1OnlySearchMode : (state._v1OnlyDiscoverMode && !state.currentCompanyId)) &&
@@ -594,7 +606,7 @@
               }
             }
           } else {
-            const localRes = (!hasStrictLocalCatalogMore && !isOnlyVipMore && (isOfflineZeroWorkerMore || useDirectLocalMore)) ? await fetchLocalMorePage().catch(() => null) : null;
+            const localRes = (!hasStrictLocalCatalogMore && !isOnlyVipMore && !hasLocalQuickFilterMore && (isOfflineZeroWorkerMore || useDirectLocalMore)) ? await fetchLocalMorePage().catch(() => null) : null;
             res = (localRes && localRes.ok !== false)
               ? localRes
               : { ok: true, items: [], totalPages: 0, totalResults: 0, hasMore: false };
@@ -657,11 +669,13 @@
             const showTop10Ranks = !state.isSearchMode && state.currentView === "discover" && state.mode === "trend" && !state.currentCompanyId;
             const isMixedMediaView = Boolean(state.isSearchMode || state.currentView === "collection" || state.currentView === "universe" || state.currentView === "person");
             const vipAllowedMore = isCurrentUserVip();
+            const vipDotAllowedMore = typeof canDisplayVipGreenDotClient === "function" ? canDisplayVipGreenDotClient() : vipAllowedMore;
             const isTvGridPosterMore = Boolean(document.body && document.body.getAttribute("data-device") === "tv") && Number((typeof uiScale !== "undefined" && uiScale && uiScale.cover) || 100) <= 135;
             const appendedHtml = freshItems.map((it, i) => buildCatalogCardHtmlClient(it, prevCount + i, {
               showTop10Ranks,
               isMixedMediaView,
               vipAllowed: vipAllowedMore,
+              vipDotAllowed: vipDotAllowedMore,
               isTvGridPoster: isTvGridPosterMore,
               pageNum: nextPage
             })).join("");
@@ -1052,8 +1066,14 @@
           (Array.isArray(s.includedFsk) && s.includedFsk.length > 0) ||
           (Array.isArray(s.excludedFsk) && s.excludedFsk.length > 0) ||
           s.showUnreleased ||
-          s.onlyVipStreams
+          s.onlyVipStreams ||
+          s.quickFilter4k ||
+          s.quickFilterDe
         );
+        if (s) {
+          s.quickFilter4k = false;
+          s.quickFilterDe = false;
+        }
         state.currentCompanyId = null;
         state.currentCompanyName = "";
         state.genreId = "all";
@@ -1062,6 +1082,9 @@
           state.mode = "trend";
         }
         syncSearchGenreSelectDom();
+        if (typeof window.renderQuickFilterPillsBarClient === "function") {
+          try { window.renderQuickFilterPillsBarClient(); } catch (_qfe) {}
+        }
         if (!hasSettingsFiltersToClear) {
           if (typeof syncTopBarFilterIndicatorsClient === "function") syncTopBarFilterIndicatorsClient();
           if (state.currentView === "collection" && state.currentCollectionId) {
@@ -1454,9 +1477,376 @@
         '</div>';
       }
 
+      // =========================================================================
+      // KOMPAKTE HORIZONTALE „WEITER SCHAUEN / ZULETZT GESENDET“-ZEILE
+      // (mit Fortschrittsbalken, 1-Tap-Fortsetzen & >= 92 % Serien-Auto-Next aus episodes_index)
+      // =========================================================================
+      function resolveNextEpisodeFromIndexClient(episodesIndex, curSeason, curEpisode) {
+        if (!episodesIndex || typeof episodesIndex !== "object") return null;
+        const sNum = Number(curSeason || 0);
+        const eNum = Number(curEpisode || 0);
+        const seasonMap = new Map();
+        const entries = Object.entries(episodesIndex);
+        for (let i = 0; i < entries.length; i++) {
+          const rawKey = String(entries[i][0] || "").trim().replace(/^s/i, "");
+          const parsedSeason = Number(rawKey);
+          const rawEps = entries[i][1];
+          if (!Number.isFinite(parsedSeason) || parsedSeason < 0 || !Array.isArray(rawEps)) continue;
+          const cleanEps = rawEps
+            .map(n => Number(String(n || "").trim().replace(/^e/i, "")))
+            .filter(n => Number.isFinite(n) && n > 0)
+            .sort((a, b) => a - b);
+          if (cleanEps.length === 0) continue;
+          const prevEps = seasonMap.get(parsedSeason);
+          if (prevEps) {
+            const mergedEps = Array.from(new Set(prevEps.concat(cleanEps))).sort((a, b) => a - b);
+            seasonMap.set(parsedSeason, mergedEps);
+          } else {
+            seasonMap.set(parsedSeason, cleanEps);
+          }
+        }
+        const seasonKeys = Array.from(seasonMap.keys()).sort((a, b) => a - b);
+        if (seasonKeys.length === 0) return null;
+
+        const curSeasonEps = seasonMap.get(sNum) || [];
+        for (let i = 0; i < curSeasonEps.length; i++) {
+          if (curSeasonEps[i] > eNum) {
+            return { season: sNum, episode: curSeasonEps[i] };
+          }
+        }
+        for (let si = 0; si < seasonKeys.length; si++) {
+          const nextS = seasonKeys[si];
+          if (nextS > sNum && (sNum > 0 || nextS > 0)) {
+            const nextEps = seasonMap.get(nextS) || [];
+            if (nextEps.length > 0) {
+              return { season: nextS, episode: nextEps[0] };
+            }
+          }
+        }
+        return null;
+      }
+      window.resolveNextEpisodeFromIndexClient = resolveNextEpisodeFromIndexClient;
+
+      function getContinueWatchingRowItemsClient(maxItems = 14) {
+        const mergedMap = new Map();
+        const normalizeMid = (rawMid, fallbackTc, fallbackId) => {
+          const s = String(rawMid || "").trim();
+          if (s.startsWith("s_")) return "tv_" + s.slice(2);
+          if (s.startsWith("tv_") || s.startsWith("m_")) return s;
+          const idNum = Number(fallbackId || 0);
+          if (idNum > 0) return (fallbackTc === "s" ? "tv_" : "m_") + String(idNum);
+          return "";
+        };
+
+        // 1. Lokaler IndexedDB Watch-Progress (WatchProgressRecord.state korrekt auslesen!)
+        try {
+          if (window.TelePortCatalog && typeof window.TelePortCatalog.getAllWatchProgress === "function") {
+            const allProg = window.TelePortCatalog.getAllWatchProgress() || [];
+            for (let i = 0; i < allProg.length; i++) {
+              const rec = allProg[i];
+              if (!rec || !rec.media_id) continue;
+              const progState = (rec.state && typeof rec.state === "object") ? rec.state : rec;
+              const canonMid = normalizeMid(rec.media_id, progState.media_type === "tv" ? "s" : "m", progState.tmdb_id);
+              if (!canonMid) continue;
+              const isTv = canonMid.startsWith("tv_");
+              const tmdbId = Number(progState.tmdb_id || canonMid.slice(isTv ? 3 : 2)) || 0;
+              if (!tmdbId) continue;
+              const posSec = Math.max(0, Number(progState.position_sec ?? rec.position_sec ?? 0));
+              const durSec = Math.max(0, Number(progState.duration_sec ?? rec.duration_sec ?? 0));
+              const isCompleted = Boolean(progState.completed ?? rec.completed);
+              const rawPct = progState.progress_percent ?? rec.progress_percent;
+              let pct = durSec > 0
+                ? Math.min(100, Math.max(0, Math.round((posSec / durSec) * 100)))
+                : (Number.isFinite(Number(rawPct)) ? Math.min(100, Math.max(0, Math.round(Number(rawPct)))) : 0);
+              if (isCompleted && pct < 95) pct = 100;
+              const updatedAt = Number(rec.updated_at || progState.updated_at || 0) || Date.now();
+              const existing = mergedMap.get(canonMid);
+              if (!existing || updatedAt >= existing.updatedAt) {
+                mergedMap.set(canonMid, {
+                  mediaId: canonMid,
+                  typeCode: isTv ? "s" : "m",
+                  tmdbId,
+                  season: Number(rec.season || 0),
+                  episode: Number(rec.episode || 0),
+                  positionSec: posSec,
+                  percent: pct,
+                  completed: isCompleted,
+                  hasProgress: Boolean(posSec > 0 || pct > 0 || isCompleted),
+                  isRecentSent: existing ? existing.isRecentSent : false,
+                  sentAt: existing ? existing.sentAt : 0,
+                  title: String(progState.title || (existing ? existing.title : "") || ""),
+                  quality: existing ? existing.quality : "",
+                  updatedAt
+                });
+              }
+            }
+          }
+        } catch (_progErr) {}
+
+        // 2. Zuletzt gesendete Streams (localStorage tma_recent_sent_v1)
+        try {
+          const rawSent = localStorage.getItem("tma_recent_sent_v1");
+          const sentList = rawSent ? JSON.parse(rawSent) : [];
+          if (Array.isArray(sentList)) {
+            for (let i = 0; i < sentList.length; i++) {
+              const sRec = sentList[i];
+              if (!sRec) continue;
+              const tc = sRec.typeCode === "s" ? "s" : "m";
+              const canonMid = normalizeMid(sRec.mediaId, tc, sRec.tmdbId);
+              if (!canonMid) continue;
+              const tmdbId = Number(sRec.tmdbId || canonMid.slice(tc === "s" ? 3 : 2)) || 0;
+              if (!tmdbId) continue;
+              const sentAt = Number(sRec.sentAt || 0) || 0;
+              const existing = mergedMap.get(canonMid);
+              if (!existing) {
+                mergedMap.set(canonMid, {
+                  mediaId: canonMid,
+                  typeCode: tc,
+                  tmdbId,
+                  season: Number(sRec.season || 0),
+                  episode: Number(sRec.episode || 0),
+                  percent: 0,
+                  completed: false,
+                  hasProgress: false,
+                  isRecentSent: true,
+                  sentAt,
+                  title: String(sRec.title || ""),
+                  quality: String(sRec.quality || ""),
+                  updatedAt: sentAt
+                });
+              } else {
+                existing.isRecentSent = true;
+                existing.sentAt = Math.max(existing.sentAt || 0, sentAt);
+                if (!existing.title && sRec.title) existing.title = String(sRec.title);
+                if (!existing.quality && sRec.quality) existing.quality = String(sRec.quality);
+                if (sentAt > existing.updatedAt) {
+                  existing.updatedAt = sentAt;
+                  if (!existing.hasProgress && Number(sRec.episode || 0) > 0) {
+                    existing.season = Number(sRec.season || 0);
+                    existing.episode = Number(sRec.episode || 0);
+                  }
+                }
+              }
+            }
+          }
+        } catch (_sentErr) {}
+
+        const nowMs = Date.now();
+        const out = [];
+        for (const item of mergedMap.values()) {
+          let entry = null;
+          try {
+            if (window.TelePortCatalog && typeof window.TelePortCatalog.getLocalCatalogEntry === "function") {
+              entry = window.TelePortCatalog.getLocalCatalogEntry(item.mediaId);
+            }
+            if (!entry && typeof lookupTelePortV1CatalogEntryClient === "function") {
+              const hit = lookupTelePortV1CatalogEntryClient(item.typeCode, item.tmdbId);
+              if (hit && hit.entry) entry = hit.entry;
+            }
+          } catch (_catErr) {}
+          const meta = (entry && entry.meta && typeof entry.meta === "object") ? entry.meta : {};
+          const title = String(meta.title || meta.name || item.title || "").trim();
+          if (!title) continue;
+
+          const isRecent24h = Boolean(item.isRecentSent && item.sentAt > 0 && (nowMs - item.sentAt) < 86400000);
+          let targetSeason = Number(item.season || 0);
+          let targetEpisode = Number(item.episode || 0);
+          let isNextEpisodeJump = false;
+          let displayPercent = item.percent;
+
+          if (item.typeCode === "s") {
+            if (item.hasProgress && (item.percent >= 92 || item.completed)) {
+              const nextEp = resolveNextEpisodeFromIndexClient(meta.episodes_index, targetSeason, targetEpisode);
+              if (nextEp) {
+                targetSeason = nextEp.season;
+                targetEpisode = nextEp.episode;
+                isNextEpisodeJump = true;
+                displayPercent = 0;
+              } else if (!isRecent24h && (item.percent >= 95 || item.completed)) {
+                continue;
+              }
+            }
+          } else if (item.hasProgress && (item.percent >= 95 || item.completed) && !isRecent24h) {
+            continue;
+          }
+
+          const epCode = (item.typeCode === "s" && targetEpisode > 0)
+            ? ("S" + String(Math.max(0, targetSeason)).padStart(2, "0") + "E" + String(targetEpisode).padStart(2, "0"))
+            : "";
+          const badgeText = isNextEpisodeJump && epCode
+            ? ("Nächste: " + epCode)
+            : (epCode || (item.isRecentSent && !item.hasProgress ? "Gesendet" : ""));
+          const subText = isNextEpisodeJump && epCode
+            ? ("Fortsetzen · " + epCode)
+            : (item.hasProgress && displayPercent > 0
+                ? ((epCode ? (epCode + " · ") : "") + displayPercent + " %")
+                : (item.isRecentSent ? "Zuletzt gesendet" : (item.typeCode === "s" ? "Serie" : "Film")));
+
+          const posterRaw = String(meta.poster_path || meta.poster || meta.external_poster_url || "");
+          const backdropRaw = String(meta.backdrop_path || meta.backdrop || "");
+          const playable = Boolean(entry && typeof hasTelePortV1PlayableSourcesClient === "function" && hasTelePortV1PlayableSourcesClient(entry));
+          const qualityBadges = entry && typeof extractTelePortV1QualityBadgesClient === "function"
+            ? extractTelePortV1QualityBadgesClient(entry)
+            : [];
+          out.push({
+            mediaId: item.mediaId,
+            typeCode: item.typeCode,
+            tmdbId: item.tmdbId,
+            title,
+            posterRaw,
+            backdropRaw,
+            targetSeason,
+            targetEpisode,
+            epCode,
+            isNextEpisodeJump,
+            positionSec: isNextEpisodeJump ? 0 : Math.max(0, Number(item.positionSec || 0)),
+            percent: displayPercent,
+            badgeText,
+            subText,
+            quality: item.quality || (qualityBadges[0] || "auto"),
+            playable,
+            updatedAt: item.updatedAt
+          });
+        }
+
+        out.sort((a, b) => b.updatedAt - a.updatedAt);
+        return out.slice(0, Math.max(1, Number(maxItems) || 14));
+      }
+      window.getContinueWatchingRowItemsClient = getContinueWatchingRowItemsClient;
+
+      function resumeContinueWatchingItemClient(ev, item) {
+        if (ev && typeof ev.stopPropagation === "function") ev.stopPropagation();
+        if (!item || !item.tmdbId) return;
+        if (typeof triggerTmaHapticClient === "function") triggerTmaHapticClient("light");
+        if (item.playable && typeof requestTelegramStream === "function") {
+          if (item.typeCode === "s" && item.targetEpisode > 0) {
+            if (typeof setSeriesProgress === "function") {
+              try { setSeriesProgress(item.tmdbId, item.targetSeason, item.targetEpisode, ""); } catch (_spErr) {}
+            }
+            requestTelegramStream("tpv1:" + item.mediaId, item.title + (item.epCode ? (" " + item.epCode) : ""), item.quality || "auto", {
+              useTelePortV1Sources: true,
+              typeCode: "s",
+              tmdbId: item.tmdbId,
+              seriesId: item.tmdbId,
+              season: item.targetSeason,
+              episode: item.targetEpisode,
+              seasonNumber: item.targetSeason,
+              episodeNumber: item.targetEpisode,
+              startFromBeginning: Boolean(item.isNextEpisodeJump),
+              resumePositionSec: item.isNextEpisodeJump ? 0 : Math.max(0, Number(item.positionSec || 0)),
+              posterUrl: item.posterRaw,
+              backdropUrl: item.backdropRaw
+            });
+            return;
+          }
+          if (item.typeCode === "m") {
+            requestTelegramStream("tpv1:" + item.mediaId, item.title, item.quality || "auto", {
+              useTelePortV1Sources: true,
+              typeCode: "m",
+              tmdbId: item.tmdbId,
+              season: 0,
+              episode: 0,
+              resumePositionSec: Math.max(0, Number(item.positionSec || 0)),
+              posterUrl: item.posterRaw,
+              backdropUrl: item.backdropRaw
+            });
+            return;
+          }
+        }
+        if (typeof openDetails === "function") {
+          openDetails(item.typeCode, item.tmdbId);
+        }
+      }
+      window.resumeContinueWatchingItemClient = resumeContinueWatchingItemClient;
+
+      function mountContinueWatchingRowClient() {
+        const mount = document.getElementById("tpContinueWatchingMount");
+        if (!mount) return;
+        const isMainDiscover = Boolean(
+          state.currentView === "discover" &&
+          !state.isSearchMode &&
+          !state.currentCompanyId &&
+          !state.currentCollectionId &&
+          !state.currentUniverseId &&
+          !state.currentPersonId
+        );
+        if (!isMainDiscover) {
+          tpClearElClient(mount);
+          return;
+        }
+        const items = getContinueWatchingRowItemsClient(14);
+        if (!items || items.length === 0) {
+          tpClearElClient(mount);
+          return;
+        }
+        const headerEl = tpElClient("div", { "class": "tp-cw-header" }, [
+          tpElClient("div", { "class": "tp-cw-heading" }, [
+            tpUiIcoNodeClient("play", "ui-ico-xs"),
+            tpElClient("span", { text: "Weiter schauen / Zuletzt gesendet" })
+          ]),
+          tpElClient("span", { "class": "tp-cw-count", text: String(items.length) })
+        ]);
+        const scrollEl = tpElClient("div", { "class": "tp-cw-scroll", role: "list" });
+        for (let i = 0; i < items.length; i++) {
+          const item = items[i];
+          const resolvedPoster = typeof resolveTmdbImageUrl === "function"
+            ? resolveTmdbImageUrl(item.posterRaw, "w185")
+            : "";
+          const posterSrc = resolvedPoster || (typeof buildPosterFallbackSvg === "function"
+            ? buildPosterFallbackSvg(item.title, item.typeCode === "s")
+            : LAZY_POSTER_FALLBACK_SVG);
+          const imgEl = tpElClient("img", {
+            "class": "tp-cw-poster-img",
+            src: posterSrc,
+            loading: "lazy",
+            decoding: "async",
+            referrerpolicy: "no-referrer",
+            draggable: "false",
+            alt: item.title
+          });
+          const posterChildren = [imgEl];
+          if (item.badgeText) {
+            posterChildren.push(tpElClient("span", {
+              "class": "tp-cw-ep-pill" + (item.isNextEpisodeJump ? " is-next" : ""),
+              text: item.badgeText
+            }));
+          }
+          posterChildren.push(tpElClient("span", { "class": "tp-cw-play-badge", "aria-hidden": "true" }, [
+            tpUiIcoNodeClient("play", "ui-ico-xs")
+          ]));
+          if (item.percent > 0) {
+            const fillEl = tpElClient("div", { "class": "tp-cw-progress-fill" });
+            fillEl.style.width = Math.max(4, Math.min(100, item.percent)) + "%";
+            posterChildren.push(tpElClient("div", { "class": "tp-cw-progress-track", "aria-hidden": "true" }, [fillEl]));
+          }
+          const cardBtn = tpElClient("button", {
+            type: "button",
+            "class": "tp-cw-card",
+            role: "listitem",
+            title: item.title + " — " + item.subText
+          }, [
+            tpElClient("div", { "class": "tp-cw-poster-wrap" }, posterChildren),
+            tpElClient("div", { "class": "tp-cw-meta" }, [
+              tpElClient("span", { "class": "tp-cw-title", text: item.title }),
+              tpElClient("span", { "class": "tp-cw-sub", text: item.subText })
+            ])
+          ]);
+          cardBtn.addEventListener("click", (ev) => {
+            resumeContinueWatchingItemClient(ev, item);
+          });
+          scrollEl.appendChild(cardBtn);
+        }
+        mount.replaceChildren(headerEl, scrollEl);
+        if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
+          invalidateSpatialVisibleFocusablesCache();
+        }
+      }
+      window.mountContinueWatchingRowClient = mountContinueWatchingRowClient;
+
       function renderDiscover(customTitle) {
         const root = document.getElementById("appRoot");
         const vipAllowed = isCurrentUserVip();
+        const vipDotAllowed = typeof canDisplayVipGreenDotClient === "function" ? canDisplayVipGreenDotClient() : vipAllowed;
 
         const canRenderHeroSlot = Boolean(
           Array.isArray(state.heroSlides) &&
@@ -1614,6 +2004,8 @@
 
         tpMountSafeTemplateClient(root, heroSectionHtml +
           '<div class="section">' +
+            '<div id="tpContinueWatchingMount" class="tp-cw-section" aria-label="Weiter schauen und zuletzt gesendet"></div>' +
+            '<div id="tpDeltaSyncBadgeMount" class="tp-delta-sync-badge-wrap" aria-live="polite"></div>' +
             '<div id="floatingFilterMount">' + buildFloatingFilterBarHtml() + '</div>' +
             recentStripMountHtml +
             searchDetectedEntitiesHtml +
@@ -1634,6 +2026,7 @@
                 showTop10Ranks,
                 isMixedMediaView,
                 vipAllowed,
+                vipDotAllowed,
                 isTvGridPoster: isTvGridPosterDiscover,
                 pageNum: it._pageNum || startPage
               })).join("") + paginationBarHtml;
@@ -1699,6 +2092,15 @@
             })()) + '</div>' +
           '</div>');
 
+        if (typeof mountContinueWatchingRowClient === "function") {
+          try { mountContinueWatchingRowClient(); } catch (_cwe) {}
+        }
+        if (typeof window.renderDeltaSyncUpdateBadgeClient === "function") {
+          try { window.renderDeltaSyncUpdateBadgeClient(); } catch (_dse) {}
+        }
+        if (typeof window.renderQuickFilterPillsBarClient === "function") {
+          try { window.renderQuickFilterPillsBarClient(); } catch (_qfe) {}
+        }
         if (isVipZeroDecryptedState && typeof syncDeviceOnboardingAutoCheckClient === "function") {
           try { syncDeviceOnboardingAutoCheckClient(); } catch (_ve) {}
         }
@@ -1726,6 +2128,7 @@
               showTop10Ranks,
               isMixedMediaView,
               vipAllowed,
+              vipDotAllowed,
               isTvGridPoster: isTvGridPosterChunk,
               pageNum: it._pageNum || startPage
             })).join("");

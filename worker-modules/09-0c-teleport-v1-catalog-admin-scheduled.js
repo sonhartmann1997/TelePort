@@ -12,7 +12,7 @@
     }
     const caller = await tpV1ResolveAuthenticatedCaller(request, env, rawDb);
     if (!caller) {
-      return tpV1JsonResponse(request, url, env, { ok: false, error: "UNAUTHORIZED" }, 401);
+      return tpV1AuthRejectedResponse(request, url, env);
     }
 
     const sinceRevision = tpV1ParseNonNegInt(url.searchParams.get("since_revision"), 0) ?? 0;
@@ -247,7 +247,7 @@
     }
     const caller = await tpV1ResolveAuthenticatedCaller(request, env, rawDb);
     if (!caller) {
-      return tpV1JsonResponse(request, url, env, { ok: false, error: "UNAUTHORIZED" }, 401);
+      return tpV1AuthRejectedResponse(request, url, env);
     }
 
     const match = pathname.match(/^\/api(?:\/v1)?\/media\/([^/]+)\/sources$/);
@@ -290,7 +290,12 @@
         request,
         url,
         env,
-        { ok: false, error: "RATE_LIMITED", retry_after_ms: budget.retryAfterMs },
+        {
+          ok: false,
+          error: "RATE_LIMITED",
+          retry_after_ms: budget.retryAfterMs,
+          retry_after_sec: retrySec,
+        },
         429,
         { "Retry-After": String(retrySec) }
       );
@@ -330,13 +335,86 @@
         ? `tv_${mediaId.slice(2)}`
         : mediaId;
 
-    if (typeof countD1Subrequest === "function") countD1Subrequest();
-    const res = await rawDb
+    const sourcesEdgeCache =
+      typeof caches !== "undefined" && caches?.default ? caches.default : null;
+    const sourcesEpoch = String(caller.db_epoch_id || "ep_default");
+    const sourcesCatalogRev = Number(caller.catalog_revision_id || 0);
+    const sourcesCacheKey =
+      sourcesEdgeCache && sourcesCatalogRev > 0
+        ? `https://internal.cache/sources/v1/${encodeURIComponent(sourcesEpoch)}/${sourcesCatalogRev}/${encodeURIComponent(mediaId)}/${seasonParam}/${episodeParam}`
+        : "";
+
+    if (sourcesEdgeCache && sourcesCacheKey) {
+      try {
+        const edgeHit = await sourcesEdgeCache.match(sourcesCacheKey);
+        if (edgeHit) {
+          const cachedPayload = await edgeHit.json().catch(() => null);
+          if (cachedPayload && cachedPayload.ok === true && Array.isArray(cachedPayload.items)) {
+            let cachedEmpty =
+              typeof tpV1GetCachedStorageChannelsEmpty === "function"
+                ? tpV1GetCachedStorageChannelsEmpty(rawDb)
+                : null;
+            if (cachedEmpty === null) {
+              try {
+                if (typeof countD1Subrequest === "function") countD1Subrequest();
+                const chRow = await rawDb
+                  .prepare("SELECT EXISTS(SELECT 1 FROM storage_channels WHERE role = 'storage' AND is_active = 1) AS has_storage")
+                  .first();
+                cachedEmpty = Boolean(chRow && Number(chRow.has_storage || 0) === 0);
+                if (typeof tpV1SetCachedStorageChannelsEmpty === "function") {
+                  tpV1SetCachedStorageChannelsEmpty(rawDb, cachedEmpty);
+                }
+              } catch {
+                cachedEmpty = false;
+              }
+            }
+            return tpV1JsonResponse(request, url, env, {
+              ...cachedPayload,
+              current_key_version: caller.current_key_version,
+              storage_channels_empty: cachedEmpty === true,
+              server_time_ms: Date.now(),
+            });
+          }
+        }
+      } catch {}
+    }
+
+    const sourcesStmt = rawDb
       .prepare(
         "SELECT media_id, tmdb_id, season, episode, revision_id, key_version, is_deleted, encrypted_sources_b64u, updated_at FROM media_sources WHERE (media_id = ?1 OR media_id = ?4) AND (?2 < 0 OR (season = ?2 AND episode = ?3)) AND is_deleted = 0 ORDER BY season ASC, episode ASC"
       )
-      .bind(mediaId, seasonParam, episodeParam, altMediaId)
-      .all();
+      .bind(mediaId, seasonParam, episodeParam, altMediaId);
+
+    const cachedStorageEmpty =
+      typeof tpV1GetCachedStorageChannelsEmpty === "function"
+        ? tpV1GetCachedStorageChannelsEmpty(rawDb)
+        : null;
+    let res = null;
+    let storageChannelsEmpty = cachedStorageEmpty === true;
+
+    if (cachedStorageEmpty === null) {
+      try {
+        if (typeof countD1Subrequest === "function") countD1Subrequest();
+        const storageStmt = rawDb.prepare(
+          "SELECT EXISTS(SELECT 1 FROM storage_channels WHERE role = 'storage' AND is_active = 1) AS has_storage"
+        );
+        const batchRes = await rawDb.batch([sourcesStmt, storageStmt]);
+        res = batchRes?.[0] || { results: [] };
+        const chRow = Array.isArray(batchRes?.[1]?.results) ? batchRes[1].results[0] || null : null;
+        storageChannelsEmpty = Boolean(chRow && Number(chRow.has_storage || 0) === 0);
+        if (typeof tpV1SetCachedStorageChannelsEmpty === "function") {
+          tpV1SetCachedStorageChannelsEmpty(rawDb, storageChannelsEmpty);
+        }
+      } catch (_batchErr) {
+        // Legacy D1 schemas without storage_channels table fall back cleanly to single sources query
+        if (typeof countD1Subrequest === "function") countD1Subrequest();
+        res = await sourcesStmt.all();
+        storageChannelsEmpty = false;
+      }
+    } else {
+      if (typeof countD1Subrequest === "function") countD1Subrequest();
+      res = await sourcesStmt.all();
+    }
 
     const rows = (res?.results || []).map((r) => ({
       media_id: String(r.media_id),
@@ -360,8 +438,7 @@
     });
 
     const singleRow = rows.length === 1 ? rows[0] : null;
-
-    return tpV1JsonResponse(request, url, env, {
+    const baseSourcesPayload = {
       ok: true,
       media_id: singleRow ? singleRow.media_id : mediaId,
       requested_media_id: mediaId,
@@ -376,6 +453,31 @@
             encrypted_sources_b64u: singleRow.encrypted_sources_b64u,
           }
         : {}),
+    };
+
+    if (sourcesEdgeCache && sourcesCacheKey && rows.length > 0) {
+      const putPromise = sourcesEdgeCache
+        .put(
+          sourcesCacheKey,
+          new Response(JSON.stringify(baseSourcesPayload), {
+            status: 200,
+            headers: {
+              "Content-Type": "application/json; charset=utf-8",
+              "Cache-Control": "public, max-age=3600",
+            },
+          })
+        )
+        .catch(() => {});
+      if (ctx && typeof ctx.waitUntil === "function") {
+        ctx.waitUntil(putPromise);
+      }
+    }
+
+    return tpV1JsonResponse(request, url, env, {
+      ...baseSourcesPayload,
+      current_key_version: caller.current_key_version,
+      storage_channels_empty: storageChannelsEmpty,
+      server_time_ms: Date.now(),
     });
   }
 
@@ -393,15 +495,22 @@
     }
     const caller = await tpV1ResolveAuthenticatedCaller(request, env, rawDb);
     if (!caller) {
-      return tpV1JsonResponse(request, url, env, { ok: false, error: "UNAUTHORIZED" }, 401);
+      return tpV1AuthRejectedResponse(request, url, env);
     }
 
-    if (typeof countD1Subrequest === "function") countD1Subrequest();
-    const meta = await rawDb
-      .prepare(
-        "SELECT current_key_version, min_write_key_version, min_supported_app_version, client_api_version, ingest_pub_key, beacon_chat_id FROM system_meta WHERE id = 1"
-      )
-      .first();
+    let meta =
+      typeof tpV1GetCachedVaultMeta === "function" ? tpV1GetCachedVaultMeta(rawDb) : null;
+    if (!meta) {
+      if (typeof countD1Subrequest === "function") countD1Subrequest();
+      meta = await rawDb
+        .prepare(
+          "SELECT current_key_version, min_write_key_version, min_supported_app_version, client_api_version, ingest_pub_key, beacon_chat_id FROM system_meta WHERE id = 1"
+        )
+        .first();
+      if (meta && typeof tpV1SetCachedVaultMeta === "function") {
+        tpV1SetCachedVaultMeta(rawDb, meta);
+      }
+    }
 
     const activeBotUsername = await tpV1ResolveActiveBotUsername(env);
     const rawApiIdStr = String(
@@ -453,7 +562,7 @@
     }
     const caller = await tpV1ResolveAuthenticatedCaller(request, env, rawDb);
     if (!caller) {
-      return tpV1JsonResponse(request, url, env, { ok: false, error: "UNAUTHORIZED" }, 401);
+      return tpV1AuthRejectedResponse(request, url, env);
     }
     if (caller.role !== "admin" && caller.role !== "trusted") {
       return tpV1JsonResponse(request, url, env, { ok: false, error: "CURATOR_ROLE_REQUIRED" }, 403);
@@ -627,7 +736,7 @@
     }
     const caller = await tpV1ResolveAuthenticatedCaller(request, env, rawDb, body);
     if (!caller) {
-      return tpV1JsonResponse(request, url, env, { ok: false, error: "UNAUTHORIZED" }, 401);
+      return tpV1AuthRejectedResponse(request, url, env);
     }
     if (caller.shadow_quarantine || caller.status === "shadow_quarantine") {
       return tpV1JsonResponse(
@@ -719,7 +828,7 @@
     }
     const caller = await tpV1ResolveAuthenticatedCaller(request, env, rawDb);
     if (!caller) {
-      return tpV1JsonResponse(request, url, env, { ok: false, error: "UNAUTHORIZED" }, 401);
+      return tpV1AuthRejectedResponse(request, url, env);
     }
 
     const rawProfileParam = url.searchParams.get("profile_id");

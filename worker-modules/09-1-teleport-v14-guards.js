@@ -1574,6 +1574,9 @@ async function tpV14HandleAdminBatchCas(request, url, env) {
   }
 
   tpV1InvalidateCatalogHeadCache();
+  if (channelItems.length > 0 && typeof tpV1InvalidateStorageChannelsEmptyCache === "function") {
+    tpV1InvalidateStorageChannelsEmptyCache(rawDb);
+  }
   return tpV1JsonResponse(request, url, env, {
     ok: true,
     db_epoch_id: dbEpochId,
@@ -1951,6 +1954,43 @@ async function tpV14HandleRequestSlab(request, url, env, ctx, preParsedBody = nu
     .first();
 
   if (!slabRow) {
+    let hasActiveStorage = true;
+    try {
+      const cachedEmpty =
+        typeof tpV1GetCachedStorageChannelsEmpty === "function"
+          ? tpV1GetCachedStorageChannelsEmpty(rawDb)
+          : null;
+      if (cachedEmpty !== null) {
+        hasActiveStorage = !cachedEmpty;
+      } else {
+        if (typeof countD1Subrequest === "function") countD1Subrequest();
+        const chRow = await rawDb
+          .prepare(
+            "SELECT EXISTS(SELECT 1 FROM storage_channels WHERE role = 'storage' AND is_active = 1) AS has_storage"
+          )
+          .first();
+        hasActiveStorage = Number(chRow?.has_storage ?? 0) !== 0;
+        if (typeof tpV1SetCachedStorageChannelsEmpty === "function") {
+          tpV1SetCachedStorageChannelsEmpty(rawDb, !hasActiveStorage);
+        }
+      }
+    } catch (_chErr) {
+      hasActiveStorage = true;
+    }
+    if (!hasActiveStorage) {
+      return tpV1JsonResponse(
+        request,
+        url,
+        env,
+        {
+          ok: false,
+          error: "STORAGE_CHANNELS_EMPTY",
+          detail:
+            "Keine aktiven Speicherkanäle in storage_channels konfiguriert — bitte im Setup Studio mindestens einen Speicherkanal aktivieren.",
+        },
+        403
+      );
+    }
     return tpV1JsonResponse(
       request,
       url,
@@ -2003,6 +2043,25 @@ async function tpV14HandleRequestSlab(request, url, env, ctx, preParsedBody = nu
           ),
         ]
       : startedCandidatesRaw;
+  const resolveSyncBotStartHint = () => {
+    const rawCandidate = String(
+      botPool[0]?.username ||
+        env?.BOT_USERNAME ||
+        env?.TELEGRAM_BOT_USERNAME ||
+        (typeof tpV1BotUsernameCache === "object" && tpV1BotUsernameCache?.value) ||
+        ""
+    )
+      .trim()
+      .replace(/^@+/, "");
+    const cleanBot = /^[A-Za-z0-9_]{3,64}$/.test(rawCandidate) ? rawCandidate : "";
+    return cleanBot
+      ? {
+          bot_username: cleanBot,
+          bot_start_url: `https://t.me/${cleanBot}?start=play`,
+        }
+      : {};
+  };
+
   if (startedBotsMask === 0n || startedCandidates.length === 0) {
     return tpV1JsonResponse(
       request,
@@ -2012,6 +2071,7 @@ async function tpV14HandleRequestSlab(request, url, env, ctx, preParsedBody = nu
         ok: false,
         error: "BOT_CHAT_NOT_STARTED",
         started_bots_mask: startedBotsMask.toString(),
+        ...resolveSyncBotStartHint(),
       },
       403
     );
@@ -2126,10 +2186,16 @@ async function tpV14HandleRequestSlab(request, url, env, ctx, preParsedBody = nu
   const executeSlabDelivery = async () => {
     if (tpV1BotBridgeFloodUntil > now) {
       const retryAfterMs = Math.max(1000, tpV1BotBridgeFloodUntil - now);
+      const retryAfterSec = Math.max(1, Math.ceil(retryAfterMs / 1000));
       return {
         status: 429,
-        payload: { ok: false, error: "RATE_LIMITED", retry_after_ms: retryAfterMs },
-        headers: { "Retry-After": String(Math.ceil(retryAfterMs / 1000)) },
+        payload: {
+          ok: false,
+          error: "RATE_LIMITED",
+          retry_after_ms: retryAfterMs,
+          retry_after_sec: retryAfterSec,
+        },
+        headers: { "Retry-After": String(retryAfterSec) },
       };
     }
 
@@ -2283,7 +2349,12 @@ async function tpV14HandleRequestSlab(request, url, env, ctx, preParsedBody = nu
       ) {
         return {
           status: 410,
-          payload: { ok: false, error: "CHUNK_SOURCE_MISSING", slab_id: slabId },
+          payload: {
+            ok: false,
+            error: "CHUNK_SOURCE_MISSING",
+            slab_id: slabId,
+            detail: "Die angeforderte Stream-Datei wurde im Speicherkanal nicht gefunden (MESSAGE_NOT_FOUND).",
+          },
         };
       }
 
@@ -2303,7 +2374,12 @@ async function tpV14HandleRequestSlab(request, url, env, ctx, preParsedBody = nu
         tpV1BotBridgeFloodUntil = Date.now() + lastFloodRetrySec * 1000;
         return {
           status: 429,
-          payload: { ok: false, error: "RATE_LIMITED", retry_after_ms: lastFloodRetrySec * 1000 },
+          payload: {
+            ok: false,
+            error: "RATE_LIMITED",
+            retry_after_ms: lastFloodRetrySec * 1000,
+            retry_after_sec: lastFloodRetrySec,
+          },
           headers: { "Retry-After": String(lastFloodRetrySec) },
         };
       }
@@ -2330,6 +2406,7 @@ async function tpV14HandleRequestSlab(request, url, env, ctx, preParsedBody = nu
           ok: false,
           error: "BOT_CHAT_NOT_STARTED",
           started_bots_mask: startedBotsMask.toString(),
+          ...resolveSyncBotStartHint(),
         },
       };
     }

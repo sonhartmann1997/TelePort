@@ -1091,8 +1091,13 @@
         const incPlatOpts = incPlatIdsRaw.length > 0 ? platOpts.filter(pl => pl && incPlatIdsRaw.includes(pl.id)) : [];
         const excPlatOpts = excPlatIdsRaw.length > 0 ? platOpts.filter(pl => pl && excPlatIdsRaw.includes(pl.id)) : [];
 
+        const only4kQuick = Boolean(s.quickFilter4k);
+        const onlyDeQuick = Boolean(s.quickFilterDe);
+
         const hasAnyFilter = Boolean(
           !showUnreleased ||
+          only4kQuick ||
+          onlyDeQuick ||
           movieG.inc.ids.size > 0 || movieG.inc.names.size > 0 || movieG.exc.ids.size > 0 || movieG.exc.names.size > 0 ||
           seriesG.inc.ids.size > 0 || seriesG.inc.names.size > 0 || seriesG.exc.ids.size > 0 || seriesG.exc.names.size > 0 ||
           incEraRanges.length > 0 || excEraRanges.length > 0 ||
@@ -1104,6 +1109,12 @@
 
         return (entry, entryTc) => {
           const meta = (entry && entry.meta && typeof entry.meta === "object") ? entry.meta : {};
+          if (only4kQuick && !entryMatchesQuick4kClient(entry)) {
+            return false;
+          }
+          if (onlyDeQuick && !entryMatchesQuickGermanClient(entry)) {
+            return false;
+          }
           const rawDate = String(meta.release_date || meta.first_air_date || "").trim();
           if (todayStr && rawDate.length >= 10 && rawDate.slice(0, 10) > todayStr) {
             return false;
@@ -1384,6 +1395,8 @@
         const filterSig = bypass ? "bypass" : JSON.stringify({
           g: activeGenreIdStr,
           vip: requirePlayableSources,
+          q4k: Boolean(state && state.settings && state.settings.quickFilter4k),
+          qde: Boolean(state && state.settings && state.settings.quickFilterDe),
           fa: Boolean(state && state.settings && state.settings.filtersActive !== false),
           su: Boolean(state && state.settings && state.settings.showUnreleased),
           ig: (state && state.settings && state.settings.includedGenres) || [],
@@ -1397,14 +1410,21 @@
           entries = _tpV1SearchResultCache.entries;
         } else {
           if (typeof window.TelePortCatalog.searchLocalCatalog === "function") {
+            const isNativeBridgeSearch = Boolean(
+              window.TelePortNative &&
+              (typeof window.TelePortNative.searchLocalCatalogFiltered === "function" || typeof window.TelePortNative.searchLocalCatalog === "function")
+            );
             entries = window.TelePortCatalog.searchLocalCatalog(q, {
               mediaType: mediaTypeFilter,
               genre: activeGenreName || undefined,
-              limit: 50000,
+              limit: isNativeBridgeSearch ? 2000 : 50000,
               offset: 0
             }) || [];
           } else if (typeof window.TelePortCatalog.getAllCatalogItems === "function") {
-            const qLower = q.toLowerCase();
+            const qFold = normalizeLocalSearchFoldClient(q);
+            const qDe = normalizeLocalSearchGermanClient(q);
+            const qTokens = qFold ? qFold.split(" ").filter(Boolean) : [];
+            const qDeTokens = qDe ? qDe.split(" ").filter(Boolean) : [];
             entries = (window.TelePortCatalog.getAllCatalogItems() || []).filter(e => {
               if (!e || !e.tmdb_id) return false;
               const entryType =
@@ -1415,13 +1435,19 @@
                   : "movie";
               if (mediaTypeFilter !== "all" && entryType !== mediaTypeFilter) return false;
               const meta = (e.meta && typeof e.meta === "object") ? e.meta : {};
-              const gStr = Array.isArray(meta.genres)
-                ? meta.genres.map(g => (g && typeof g === "object" ? (g.name || "") : String(g || ""))).join(" ")
-                : String(meta.genres || "");
               const yr = String(meta.year || String(meta.release_date || meta.first_air_date || "").slice(0, 4));
-              const typeLabel = entryType === "tv" ? "serie serien tv" : "film filme movie";
-              const hay = [meta.title || meta.name || "", meta.original_title || meta.original_name || "", yr, gStr, typeLabel].join(" ").toLowerCase();
-              return hay.includes(qLower);
+              const rawHay = [meta.title || meta.name || "", meta.original_title || meta.original_name || "", yr].join(" ");
+              const hayFold = normalizeLocalSearchFoldClient(rawHay);
+              const hayDe = normalizeLocalSearchGermanClient(rawHay);
+              if (qTokens.length === 0) return true;
+              for (let ti = 0; ti < qTokens.length; ti++) {
+                const tf = qTokens[ti];
+                const td = qDeTokens[ti] || tf;
+                if (!hayFold.includes(tf) && !hayDe.includes(td) && !hayFold.includes(td) && !(yr && (yr === tf || yr === td))) {
+                  return false;
+                }
+              }
+              return true;
             });
           } else {
             entries = [];
@@ -1486,12 +1512,318 @@
       }
       window.getMatchingTelePortV1SearchItemsClient = getMatchingTelePortV1SearchItemsClient;
 
-      function gentlyRefreshDiscoverPageOneAfterV1SyncClient() {
+      function normalizeLocalSearchFoldClient(str) {
+        return String(str || "")
+          .normalize("NFKD")
+          .replace(/[\\u0300-\\u036f]/g, "")
+          .toLowerCase()
+          .replace(/\\s+/g, " ")
+          .trim();
+      }
+
+      function normalizeLocalSearchGermanClient(str) {
+        return String(str || "")
+          .toLowerCase()
+          .replace(/ä/g, "ae")
+          .replace(/ö/g, "oe")
+          .replace(/ü/g, "ue")
+          .replace(/ß/g, "ss")
+          .normalize("NFKD")
+          .replace(/[\\u0300-\\u036f]/g, "")
+          .replace(/\\s+/g, " ")
+          .trim();
+      }
+
+      function entryMatchesQuick4kClient(entry) {
+        if (!entry || typeof entry !== "object") return false;
+        const meta = (entry.meta && typeof entry.meta === "object") ? entry.meta : {};
+        if (meta.is_4k === true) return true;
+        const pool = [];
+        if (typeof extractTelePortV1QualityBadgesClient === "function") {
+          const qb = extractTelePortV1QualityBadgesClient(entry);
+          if (Array.isArray(qb) && qb.length > 0) pool.push(qb.join(" "));
+        }
+        if (meta.resolution) pool.push(String(meta.resolution));
+        if (meta.quality) pool.push(String(meta.quality));
+        if (Array.isArray(meta.resolutions)) pool.push(meta.resolutions.join(" "));
+        if (Array.isArray(meta.qualities)) pool.push(meta.qualities.join(" "));
+        if (Array.isArray(meta.badges)) pool.push(meta.badges.join(" "));
+        return /(?:\\b4k\\b|2160p|\\buhd\\b)/i.test(pool.join(" "));
+      }
+      window.entryMatchesQuick4kClient = entryMatchesQuick4kClient;
+
+      function entryMatchesQuickGermanClient(entry) {
+        if (!entry || typeof entry !== "object") return false;
+        const meta = (entry.meta && typeof entry.meta === "object") ? entry.meta : {};
+        const langPool = [];
+        if (Array.isArray(meta.languages)) langPool.push(meta.languages.join(" "));
+        else if (meta.languages) langPool.push(String(meta.languages));
+        if (Array.isArray(meta.audio_languages)) langPool.push(meta.audio_languages.join(" "));
+        else if (meta.audio_languages) langPool.push(String(meta.audio_languages));
+        if (Array.isArray(meta.badges)) langPool.push(meta.badges.join(" "));
+        if (meta.original_language) langPool.push(String(meta.original_language));
+        if (meta.quality) langPool.push(String(meta.quality));
+        if (typeof extractTelePortV1QualityBadgesClient === "function") {
+          const qb = extractTelePortV1QualityBadgesClient(entry);
+          if (Array.isArray(qb) && qb.length > 0) langPool.push(qb.join(" "));
+        }
+        const joined = langPool.join(" ").trim();
+        if (!joined) return false;
+        return /(?:\\bde\\b|\\bger\\b|\\bdeu\\b|deutsch|german|\\bdl\\b|\\bml\\b)/i.test(joined);
+      }
+      window.entryMatchesQuickGermanClient = entryMatchesQuickGermanClient;
+
+      // 1-Tap-Filter-Pills direkt unter der Suche (VIP-Streams, Filme, Serien, 4K, Deutsch) — 100 % sichere DOM-Nodes (kein .innerHTML)
+      function renderQuickFilterPillsBarClient() {
+        const bar = document.getElementById("tpQuickFilterPillsBar");
+        if (!bar) return;
+        const shouldShowBar = Boolean(state && (state.currentView === "discover" || state.isSearchMode));
+        bar.classList.toggle("is-hidden", !shouldShowBar);
+        if (!shouldShowBar) return;
+        const s = (state && state.settings && typeof state.settings === "object") ? state.settings : {};
+        const showVipPill = typeof canDisplayVipGreenDotClient === "function"
+          ? canDisplayVipGreenDotClient()
+          : (typeof isCurrentUserVip === "function" && isCurrentUserVip());
+        const isMoviesActive = state.isSearchMode
+          ? (state.searchScope === "movie" || state.searchScope === "m")
+          : (state.currentView === "discover" && state.type === "m");
+        const isSeriesActive = state.isSearchMode
+          ? (state.searchScope === "series" || state.searchScope === "tv" || state.searchScope === "s")
+          : (state.currentView === "discover" && state.type === "s");
+        const pillsDef = [];
+        if (showVipPill) {
+          pillsDef.push({
+            id: "vip",
+            label: "VIP-Streams",
+            active: Boolean(s.onlyVipStreams),
+            extraClass: "is-vip-pill",
+            hasDot: true
+          });
+        }
+        pillsDef.push(
+          { id: "movies", label: "Filme", active: Boolean(isMoviesActive) },
+          { id: "series", label: "Serien", active: Boolean(isSeriesActive) },
+          { id: "4k", label: "4K", active: Boolean(s.quickFilter4k) },
+          { id: "de", label: "Deutsch", active: Boolean(s.quickFilterDe) }
+        );
+        const frag = document.createDocumentFragment();
+        for (let i = 0; i < pillsDef.length; i++) {
+          const p = pillsDef[i];
+          const cls = "tp-qf-pill" + (p.active ? " is-active" : "") + (p.extraClass ? (" " + p.extraClass) : "");
+          const children = [];
+          if (p.hasDot) {
+            children.push(tpElClient("span", { "class": "tp-qf-pill-dot", "aria-hidden": "true" }));
+          }
+          children.push(tpElClient("span", { text: p.label }));
+          const btn = tpElClient("button", {
+            type: "button",
+            "class": cls,
+            "data-qf-id": p.id,
+            "aria-pressed": p.active ? "true" : "false"
+          }, children);
+          btn.addEventListener("click", () => {
+            toggleQuickFilterPillClient(p.id);
+          });
+          frag.appendChild(btn);
+        }
+        bar.replaceChildren(frag);
+      }
+      window.renderQuickFilterPillsBarClient = renderQuickFilterPillsBarClient;
+
+      async function toggleQuickFilterPillClient(pillId) {
+        if (typeof triggerTmaHapticClient === "function") triggerTmaHapticClient("light");
+        if (typeof window.bumpLocalSearchGenClient === "function") window.bumpLocalSearchGenClient();
+        const s = (state && state.settings) ? state.settings : (state.settings = {});
+        if (pillId === "vip") {
+          const nextVip = !Boolean(s.onlyVipStreams);
+          if (typeof setDirectFilter === "function") {
+            await setDirectFilter("vip_streams", "", nextVip ? "force_include" : "exclude");
+          } else {
+            s.onlyVipStreams = nextVip;
+          }
+          renderQuickFilterPillsBarClient();
+          return;
+        }
+        if (pillId === "movies" || pillId === "series") {
+          if (state.isSearchMode && state.searchQuery) {
+            const targetScope = pillId === "movies" ? "movie" : "series";
+            state.searchScope = state.searchScope === targetScope ? "all" : targetScope;
+            renderQuickFilterPillsBarClient();
+            await runSearch(Boolean(state.bypassFilters), state.searchQuery, state.searchScope, false, 1);
+            return;
+          }
+          const targetType = pillId === "movies" ? "m" : "s";
+          if (typeof switchType === "function" && (state.type !== targetType || state.currentView !== "discover")) {
+            await switchType(targetType);
+          }
+          renderQuickFilterPillsBarClient();
+          return;
+        }
+        if (pillId === "4k" || pillId === "de") {
+          if (pillId === "4k") s.quickFilter4k = !Boolean(s.quickFilter4k);
+          if (pillId === "de") s.quickFilterDe = !Boolean(s.quickFilterDe);
+          window._tpLocalFilterSeq = (Number(window._tpLocalFilterSeq || 0) + 1);
+          _tpV1DiscoverResultCache = { key: "", entries: [] };
+          _tpV1SearchResultCache = { key: "", entries: [] };
+          try {
+            localStorage.setItem("tma_cached_settings", JSON.stringify(state.settings));
+          } catch (_lsErr) {}
+          renderQuickFilterPillsBarClient();
+          if (state.isSearchMode && state.searchQuery) {
+            await runSearch(Boolean(state.bypassFilters), state.searchQuery, state.searchScope || "all", false, 1);
+          } else if (typeof loadDiscover === "function") {
+            await loadDiscover(state.type || "m", state.genreId || "all", state.mode || "trend", state.sort || "default", Boolean(state.bypassFilters), false, 1);
+          }
+        }
+      }
+      window.toggleQuickFilterPillClient = toggleQuickFilterPillClient;
+
+      // Stale-While-Revalidate (0-ms-Start) & dezentes klickbares Delta-Sync Mini-Badge
+      window._tpPendingDeltaSyncBadgeState = window._tpPendingDeltaSyncBadgeState || { upserted: 0, deleted: 0 };
+
+      function renderDeltaSyncUpdateBadgeClient() {
+        const mount = document.getElementById("tpDeltaSyncBadgeMount");
+        if (!mount) return;
+        const st = window._tpPendingDeltaSyncBadgeState || { upserted: 0, deleted: 0 };
+        const count = Math.max(0, Number(st.upserted || 0));
+        if (count <= 0) {
+          tpClearElClient(mount);
+          return;
+        }
+        const label = "+" + count.toLocaleString("de-DE") + (count === 1 ? " neuer Titel · Aktualisieren" : " neue Titel · Aktualisieren");
+        const btn = tpElClient("button", {
+          type: "button",
+          id: "tpDeltaSyncMiniBadge",
+          "class": "tp-delta-sync-badge",
+          title: "Neue Titel aus dem Hintergrund-Sync jetzt anzeigen"
+        }, [
+          tpElClient("span", { "class": "tp-delta-sync-pulse", "aria-hidden": "true" }),
+          tpElClient("span", { text: label })
+        ]);
+        btn.addEventListener("click", () => {
+          applyPendingDeltaSyncRefreshClient();
+        });
+        mount.replaceChildren(btn);
+        if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
+          invalidateSpatialVisibleFocusablesCache();
+        }
+      }
+      window.renderDeltaSyncUpdateBadgeClient = renderDeltaSyncUpdateBadgeClient;
+
+      function applyPendingDeltaSyncRefreshClient() {
+        window._tpPendingDeltaSyncBadgeState = { upserted: 0, deleted: 0 };
+        _tpV1DiscoverResultCache = { key: "", entries: [] };
+        _tpV1SearchResultCache = { key: "", entries: [] };
+        renderDeltaSyncUpdateBadgeClient();
+        if (state.isSearchMode && state.searchQuery && typeof runSearch === "function") {
+          runSearch(Boolean(state.bypassFilters), state.searchQuery, state.searchScope || "all", false, 1);
+        } else if (state._v1OnlyDiscoverMode && !state.currentCompanyId && typeof getPaginatedTelePortV1DiscoverPageClient === "function") {
+          // 0-Worker-Refresh direkt aus entschlüsselter IndexedDB
+          const isOnlyVipRef = Boolean(!state.bypassFilters && state.settings && state.settings.onlyVipStreams);
+          const freshLocal = getPaginatedTelePortV1DiscoverPageClient(
+            state.type || "m",
+            state.genreId || "all",
+            state.sort || "default",
+            Boolean(state.bypassFilters),
+            1,
+            TELEPORT_V1_PAGE_SIZE,
+            { onlyPlayableSources: isOnlyVipRef }
+          );
+          if (freshLocal && Array.isArray(freshLocal.items)) {
+            state.items = freshLocal.items;
+            state.startPage = 1;
+            state.page = 1;
+            state.visibleCatalogPage = 1;
+            state.totalPages = Math.max(1, Number(freshLocal.totalPages) || 1);
+            state.totalResults = Math.max(freshLocal.items.length, Number(freshLocal.totalResults) || freshLocal.items.length);
+            state.hasMorePages = Boolean(freshLocal.hasMore || (1 < state.totalPages));
+            if (typeof rebuildHeroSlides === "function") rebuildHeroSlides(state.items);
+            if (typeof renderDiscover === "function") renderDiscover();
+          }
+        } else if (typeof loadDiscover === "function") {
+          loadDiscover(state.type || "m", state.genreId || "all", state.mode || "trend", state.sort || "default", Boolean(state.bypassFilters), false, 1);
+        }
+        if (typeof showHudToast === "function") {
+          showHudToast("✅ Katalog aktualisiert");
+        }
+      }
+      window.applyPendingDeltaSyncRefreshClient = applyPendingDeltaSyncRefreshClient;
+
+      function handleTelePortCatalogHydratedSwrClient(detail) {
+        if (typeof window === "undefined" || typeof document === "undefined") return;
+        const localCount = Number(detail?.catalogCount || 0) || (typeof getLocalTeleportCatalogCountClient === "function" ? getLocalTeleportCatalogCountClient() : 0);
+        if (typeof renderQuickFilterPillsBarClient === "function") {
+          try { renderQuickFilterPillsBarClient(); } catch (_e) {}
+        }
+        if (localCount <= 0) return;
+        if (window._tpHasInitialDeepLink) return;
+        const hasRenderedRealCards = Boolean(document.querySelector("#resultsGridContainer .card"));
+        if (hasRenderedRealCards) {
+          if (typeof window.mountContinueWatchingRowClient === "function") {
+            try { window.mountContinueWatchingRowClient(); } catch (_cwe) {}
+          }
+          if (typeof dismissBootSplashscreen === "function") dismissBootSplashscreen();
+          return;
+        }
+        const targetType = state.type || "m";
+        const isOnlyVipBoot = Boolean(!state.bypassFilters && state.settings && state.settings.onlyVipStreams);
+        const v1BootPage = getPaginatedTelePortV1DiscoverPageClient(
+          targetType,
+          state.genreId || "all",
+          state.sort || "default",
+          Boolean(state.bypassFilters),
+          1,
+          TELEPORT_V1_PAGE_SIZE,
+          { onlyPlayableSources: isOnlyVipBoot }
+        );
+        if (!v1BootPage || !Array.isArray(v1BootPage.items) || v1BootPage.items.length === 0) return;
+        state.currentView = "discover";
+        state.isSearchMode = false;
+        state._v1OnlyDiscoverMode = true;
+        state.items = v1BootPage.items;
+        state.startPage = 1;
+        state.page = 1;
+        state.visibleCatalogPage = 1;
+        state.totalPages = Math.max(1, Number(v1BootPage.totalPages) || 1);
+        state.totalResults = Math.max(v1BootPage.items.length, Number(v1BootPage.totalResults) || v1BootPage.items.length);
+        state.hasMorePages = Boolean(v1BootPage.hasMore || (1 < state.totalPages));
+        window._tpSwrLocalBootRendered = true;
+        if (typeof rebuildHeroSlides === "function") rebuildHeroSlides(state.items);
+        if (typeof renderDiscover === "function") renderDiscover();
+        if (typeof dismissBootSplashscreen === "function") dismissBootSplashscreen();
+      }
+      window.handleTelePortCatalogHydratedSwrClient = handleTelePortCatalogHydratedSwrClient;
+
+      function gentlyRefreshDiscoverPageOneAfterV1SyncClient(ev) {
         _tpV1DiscoverResultCache = { key: "", entries: [] };
         _tpV1SearchResultCache = { key: "", entries: [] };
         if (typeof window === "undefined" || typeof document === "undefined") return;
+        const detail = ev && ev.detail ? ev.detail : (ev && typeof ev === "object" && ev.syncResult ? ev : null);
+        const syncRes = detail && detail.syncResult ? detail.syncResult : null;
+        const deltaUpserted = Math.max(0, Number(syncRes && syncRes.upserted || 0));
+        if (typeof renderQuickFilterPillsBarClient === "function") {
+          try { renderQuickFilterPillsBarClient(); } catch (_qfe) {}
+        }
+        if (typeof window.mountContinueWatchingRowClient === "function") {
+          try { window.mountContinueWatchingRowClient(); } catch (_cwe) {}
+        }
         if (state.currentView !== "discover") return;
         if (document.getElementById("modalRoot")?.firstElementChild) return;
+
+        // Stale-While-Revalidate: Wenn bereits Karten gerendert sind, UI NICHT ruckartig überschreiben —
+        // nur bei echten Neuerungen (upserted > 0) dezentes klickbares Mini-Badge zeigen!
+        const hasRenderedCards = Boolean(document.querySelector("#resultsGridContainer .card"));
+        const hasMountedVipEmpty = Boolean(document.getElementById("tpVipEmptyLibraryCard"));
+        if (hasRenderedCards && !hasMountedVipEmpty) {
+          if (deltaUpserted > 0 && syncRes && !syncRes._tpBadgeConsumed) {
+            syncRes._tpBadgeConsumed = true;
+            window._tpPendingDeltaSyncBadgeState = window._tpPendingDeltaSyncBadgeState || { upserted: 0, deleted: 0 };
+            window._tpPendingDeltaSyncBadgeState.upserted = Number(window._tpPendingDeltaSyncBadgeState.upserted || 0) + deltaUpserted;
+            renderDeltaSyncUpdateBadgeClient();
+          }
+          return;
+        }
+
         const currentList = Array.isArray(state.items) ? state.items : [];
         const fallbackType = state.type || "m";
         const isOnlyVipSyncNow = Boolean(!state.bypassFilters && state.settings && state.settings.onlyVipStreams);
@@ -1557,9 +1889,6 @@
           return;
         }
 
-        // Im normalen Discover-Modus ("Alle Anbieter" / Streaming-Filter) bleiben die normalen TMDB-Titel & aktiven Filter
-        // exakt erhalten und werden nur um VIP-Qualitäts-Badges ergänzt!
-        // Nur im aktiven „VIP-Streams“-Filter oder im Offline-/Leer-Fallback wird die Liste direkt aus dem lokalen V1-Katalog befüllt.
         let nextItems = enrichedList;
         const shouldUseV1ListDirectly = Boolean(
           !state.currentCompanyId && (
@@ -1592,6 +1921,7 @@
         state.items = nextItems;
         if (Number(state.page || 1) === 1) rebuildHeroSlides(state.items);
         renderDiscover();
+        if (typeof dismissBootSplashscreen === "function") dismissBootSplashscreen();
       }
       window.__onTelePortV1CatalogSynced = gentlyRefreshDiscoverPageOneAfterV1SyncClient;
       if (typeof window !== "undefined" && !window._tpV1SyncListenerBound) {
@@ -1708,11 +2038,19 @@
           const sizeLabel = formatFileSizeClient(f.file_size);
           const partLabel = normalizeClientPartLabel(f.part, f.raw_filename || "");
           const tagsLabel = cleanUserVisibleStreamTagsClient(f.tags || f.versionLabel || f.version_label || "");
+          const heroHasDirectKeys = typeof hasTelePortDirectPlayApiKeysClient === "function" ? hasTelePortDirectPlayApiKeysClient() : false;
+          const heroUseDirect = Boolean(v1Lookup && (heroHasDirectKeys || Boolean(window.TelePortNative)));
           requestTelegramStream(
             f.telegram_file_id,
             d.title + (partLabel ? " (" + partLabel + ")" : ""),
             f.quality || "1080p",
-            { fileSize: sizeLabel, tags: tagsLabel, typeCode: "m", tmdbId: Number(d.id) }
+            {
+              fileSize: sizeLabel,
+              tags: tagsLabel,
+              typeCode: "m",
+              tmdbId: Number(d.id),
+              deliveryMode: heroUseDirect ? "direct" : "bot"
+            }
           );
           return;
         }
@@ -1795,11 +2133,25 @@
             );
             return;
           }
+          const heroEpHasDirectKeys = typeof hasTelePortDirectPlayApiKeysClient === "function" ? hasTelePortDirectPlayApiKeysClient() : false;
+          const heroEpUseDirect = Boolean(v1Lookup && (heroEpHasDirectKeys || Boolean(window.TelePortNative)));
           requestTelegramStream(
             chosenFid,
             d.title + " " + epCode + (targetEp.name ? " - " + targetEp.name : ""),
             chosenFile.quality || "1080p",
-            { fileSize: sizeLabel, tags: tagsLabel, typeCode: "s", tmdbId: Number(d.id), seriesId: Number(d.id), season: curSeason, episode: curEpisode, seasonNumber: curSeason, episodeNumber: curEpisode, epName: targetEp.name || "" }
+            {
+              fileSize: sizeLabel,
+              tags: tagsLabel,
+              typeCode: "s",
+              tmdbId: Number(d.id),
+              seriesId: Number(d.id),
+              season: curSeason,
+              episode: curEpisode,
+              seasonNumber: curSeason,
+              episodeNumber: curEpisode,
+              epName: targetEp.name || "",
+              deliveryMode: heroEpUseDirect ? "direct" : "bot"
+            }
           );
           return;
         }
@@ -1825,11 +2177,25 @@
             );
             return;
           }
+          const heroAllHasDirectKeys = typeof hasTelePortDirectPlayApiKeysClient === "function" ? hasTelePortDirectPlayApiKeysClient() : false;
+          const heroAllUseDirect = Boolean(v1Lookup && (heroAllHasDirectKeys || Boolean(window.TelePortNative)));
           requestTelegramStream(
             f0Fid,
             d.title + " " + epCode + (epName0 ? (" - " + epName0) : ""),
             f0.quality || "1080p",
-            { fileSize: formatFileSizeClient(f0.file_size), tags: cleanUserVisibleStreamTagsClient(f0.tags || ""), typeCode: "s", tmdbId: Number(d.id), seriesId: Number(d.id), season: sNum, episode: eNum, seasonNumber: sNum, episodeNumber: eNum, epName: epName0 }
+            {
+              fileSize: formatFileSizeClient(f0.file_size),
+              tags: cleanUserVisibleStreamTagsClient(f0.tags || ""),
+              typeCode: "s",
+              tmdbId: Number(d.id),
+              seriesId: Number(d.id),
+              season: sNum,
+              episode: eNum,
+              seasonNumber: sNum,
+              episodeNumber: eNum,
+              epName: epName0,
+              deliveryMode: heroAllUseDirect ? "direct" : "bot"
+            }
           );
           return;
         }

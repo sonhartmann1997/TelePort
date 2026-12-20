@@ -2763,6 +2763,27 @@
 
       async function initAuthSession() {
         let bgAuthMePromise = null;
+        // 0-ms Stale-While-Revalidate: Deep-Link früh erkennen und lokal entschlüsselten IndexedDB-Katalog sofort ohne Lade-Blocker rendern!
+        try {
+          const earlyParams = new URLSearchParams(window.location.search);
+          const earlyStart = String(tg?.initDataUnsafe?.start_param || earlyParams.get("tgWebAppStartParam") || "").trim();
+          window._tpHasInitialDeepLink = Boolean(
+            earlyParams.get("openCol") || earlyStart.startsWith("col_") ||
+            earlyParams.get("openUni") || earlyStart.startsWith("uni_") ||
+            earlyParams.get("openPerson") ||
+            earlyStart === "wishlist" || earlyStart === "settings" ||
+            earlyParams.get("openItem") || earlyParams.get("openId") ||
+            earlyStart.startsWith("m_") || earlyStart.startsWith("s_")
+          );
+          if (!window._tpHasInitialDeepLink && window.TelePortCatalog && typeof window.TelePortCatalog.init === "function") {
+            window.TelePortCatalog.init().then(() => {
+              if (typeof window.handleTelePortCatalogHydratedSwrClient === "function") {
+                const cnt = typeof getLocalTeleportCatalogCountClient === "function" ? getLocalTeleportCatalogCountClient() : 0;
+                if (cnt > 0) window.handleTelePortCatalogHydratedSwrClient({ catalogCount: cnt });
+              }
+            }).catch(() => {});
+          }
+        } catch (_earlySwrErr) {}
         if (typeof window !== "undefined" && window.TelePortKeyring) {
           const inviteFragTask = typeof window.TelePortKeyring.consumeInviteFromUrlFragment === "function"
             ? window.TelePortKeyring.consumeInviteFromUrlFragment().then((fragRes) => {
@@ -2871,7 +2892,15 @@
                   state.authUser = r.user;
                   chatId = String(r.user.telegramId);
                   saveCachedAuthUserSnapshot(sessionToken, r.user, Boolean(r.hasInitData));
-                  if (profileChanged) updateSyncBadge();
+                  if (profileChanged) {
+                    updateSyncBadge();
+                    if (typeof window.renderQuickFilterPillsBarClient === "function") {
+                      try { window.renderQuickFilterPillsBarClient(); } catch (_qfe) {}
+                    }
+                    if (state.currentView === "discover" && typeof renderDiscover === "function" && Array.isArray(state.items) && state.items.length > 0) {
+                      try { renderDiscover(); } catch (_rde) {}
+                    }
+                  }
                 } else if (r && (r.ok || r._httpStatus === 401)) {
                   sessionToken = "";
                   try { localStorage.removeItem("tma_session_token"); } catch (e) {}
@@ -2880,6 +2909,12 @@
                   state.authUser = null;
                   chatId = "guest";
                   updateSyncBadge();
+                  if (typeof window.renderQuickFilterPillsBarClient === "function") {
+                    try { window.renderQuickFilterPillsBarClient(); } catch (_qfe) {}
+                  }
+                  if (state.currentView === "discover" && typeof renderDiscover === "function" && Array.isArray(state.items) && state.items.length > 0) {
+                    try { renderDiscover(); } catch (_rde) {}
+                  }
                 }
               }).catch(() => {});
             } else {

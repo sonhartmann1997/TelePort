@@ -653,6 +653,74 @@ async function tpV1QueryAuthRowWithBotsMaskFallback(rawDb, sqlWithMask, sqlWitho
   }
 }
 
+const TP_V1_REVOKED_REQUEST_MAP = new WeakMap();
+const TP_V1_STORAGE_CHANNELS_EMPTY_CACHE = new WeakMap();
+const TP_V1_STORAGE_CHANNELS_CACHE_TTL_MS = 30000;
+
+function tpV1GetCachedStorageChannelsEmpty(rawDb) {
+  if (!rawDb) return null;
+  const entry = TP_V1_STORAGE_CHANNELS_EMPTY_CACHE.get(rawDb);
+  if (!entry) return null;
+  if (Date.now() - entry.at > TP_V1_STORAGE_CHANNELS_CACHE_TTL_MS) {
+    TP_V1_STORAGE_CHANNELS_EMPTY_CACHE.delete(rawDb);
+    return null;
+  }
+  return entry.isEmpty;
+}
+
+function tpV1SetCachedStorageChannelsEmpty(rawDb, isEmpty) {
+  if (!rawDb) return;
+  TP_V1_STORAGE_CHANNELS_EMPTY_CACHE.set(rawDb, { isEmpty: Boolean(isEmpty), at: Date.now() });
+}
+
+function tpV1InvalidateStorageChannelsEmptyCache(rawDb) {
+  if (!rawDb) return;
+  TP_V1_STORAGE_CHANNELS_EMPTY_CACHE.delete(rawDb);
+}
+
+const TP_V1_VAULT_META_CACHE = new WeakMap();
+const TP_V1_VAULT_META_CACHE_TTL_MS = 60000;
+
+function tpV1GetCachedVaultMeta(rawDb) {
+  if (!rawDb) return null;
+  const entry = TP_V1_VAULT_META_CACHE.get(rawDb);
+  if (!entry) return null;
+  if (Date.now() - entry.at > TP_V1_VAULT_META_CACHE_TTL_MS) {
+    TP_V1_VAULT_META_CACHE.delete(rawDb);
+    return null;
+  }
+  return entry.meta;
+}
+
+function tpV1SetCachedVaultMeta(rawDb, meta) {
+  if (!rawDb || !meta) return;
+  TP_V1_VAULT_META_CACHE.set(rawDb, { meta, at: Date.now() });
+}
+
+function tpV1InvalidateVaultMetaCache(rawDb) {
+  if (!rawDb) return;
+  TP_V1_VAULT_META_CACHE.delete(rawDb);
+}
+
+function tpV1AuthRejectedResponse(request, url, env) {
+  const rev = TP_V1_REVOKED_REQUEST_MAP.get(request);
+  if (rev && rev.revoked) {
+    return tpV1JsonResponse(
+      request,
+      url,
+      env,
+      {
+        ok: false,
+        error: "DEVICE_REVOKED",
+        device_revoked: true,
+        detail: "Dieses Gerät wurde abgemeldet.",
+      },
+      403
+    );
+  }
+  return tpV1JsonResponse(request, url, env, { ok: false, error: "UNAUTHORIZED" }, 401);
+}
+
 async function tpV1ResolveAuthenticatedCaller(request, env, rawDb, bodyObj = null) {
   const authHeader = String(request.headers.get("Authorization") || "").trim();
   const bearerToken = authHeader.toLowerCase().startsWith("bearer ")
@@ -680,18 +748,32 @@ async function tpV1ResolveAuthenticatedCaller(request, env, rawDb, bodyObj = nul
       );
       const isTmaBootToken = Boolean(tok.tma);
       const isGuestPassToken = typeof tok.gp === "string" && tok.gp.trim().length > 0;
+      const isBoundOrNonBoot = Boolean(tok.did) || !isTmaBootToken;
+      const isRowDeviceRevoked = Boolean(
+        isBoundOrNonBoot && row && row.matched_device_id && row.device_revoked_at !== null
+      );
+      if (!isGuestPassToken && isRowDeviceRevoked) {
+        TP_V1_REVOKED_REQUEST_MAP.set(request, { revoked: true, device_id: effectiveDeviceId });
+        return null;
+      }
+      const isDeviceInRevocations = Boolean(
+        effectiveDeviceId &&
+          (isGuestPassToken || isBoundOrNonBoot) &&
+          typeof tpV14IsDeviceRevoked === "function" &&
+          (await tpV14IsDeviceRevoked(rawDb, effectiveDeviceId))
+      );
       if (isGuestPassToken) {
         const gpId = String(tok.gp).trim();
         const nowMs = Date.now();
+        if (isDeviceInRevocations) {
+          TP_V1_REVOKED_REQUEST_MAP.set(request, { revoked: true, device_id: effectiveDeviceId });
+          return null;
+        }
         if (
           row &&
           row.status === "active" &&
           effectiveDeviceId &&
-          tpV1IsValidSafeId(effectiveDeviceId) &&
-          !(
-            typeof tpV14IsDeviceRevoked === "function" &&
-            (await tpV14IsDeviceRevoked(rawDb, effectiveDeviceId))
-          )
+          tpV1IsValidSafeId(effectiveDeviceId)
         ) {
           if (typeof countD1Subrequest === "function") countD1Subrequest();
           const gpRow = await rawDb
@@ -722,7 +804,14 @@ async function tpV1ResolveAuthenticatedCaller(request, env, rawDb, bodyObj = nul
               catalog_revision_id: Number(row.catalog_revision_id || 0),
             };
           }
+          if (gpRow && Number(gpRow.is_revoked || 0) !== 0) {
+            TP_V1_REVOKED_REQUEST_MAP.set(request, { revoked: true, device_id: effectiveDeviceId });
+          }
         }
+        return null;
+      }
+      if (isDeviceInRevocations) {
+        TP_V1_REVOKED_REQUEST_MAP.set(request, { revoked: true, device_id: effectiveDeviceId });
         return null;
       }
       const deviceStillValid = !row
@@ -735,12 +824,7 @@ async function tpV1ResolveAuthenticatedCaller(request, env, rawDb, bodyObj = nul
       if (
         row &&
         (row.status === "active" || row.status === "shadow_quarantine") &&
-        deviceStillValid &&
-        !(
-          effectiveDeviceId &&
-          typeof tpV14IsDeviceRevoked === "function" &&
-          (await tpV14IsDeviceRevoked(rawDb, effectiveDeviceId))
-        )
+        deviceStillValid
       ) {
         return {
           user_hash: String(row.user_hash),
@@ -786,6 +870,7 @@ async function tpV1ResolveAuthenticatedCaller(request, env, rawDb, bodyObj = nul
         typeof tpV14IsDeviceRevoked === "function" &&
         (await tpV14IsDeviceRevoked(rawDb, reqDeviceId))
       ) {
+        TP_V1_REVOKED_REQUEST_MAP.set(request, { revoked: true, device_id: reqDeviceId });
         return null;
       }
       const userHash = await tpV1ComputeUserHash(env, verifiedTg.telegramId);

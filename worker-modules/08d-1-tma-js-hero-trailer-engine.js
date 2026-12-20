@@ -2489,4 +2489,7 @@
         if (typeof syncHeroExpandedBodyClass === "function") {
           syncHeroExpandedBodyClass();
         }
+        if (typeof renderQuickFilterPillsBarClient === "function") {
+          try { renderQuickFilterPillsBarClient(); } catch (_qfe) {}
+        }
       }

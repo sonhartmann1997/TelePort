@@ -227,6 +227,7 @@
         try { localStorage.removeItem("tp_v1_session"); } catch (e) {}
         try { localStorage.removeItem("tp_v1_session_token"); } catch (e) {}
         try { localStorage.removeItem("tma_auth_user_v1"); } catch (e) {}
+        try { localStorage.removeItem("tma_recent_sent_v1"); } catch (e) {}
         try { sessionStorage.removeItem("tma_launch_token"); } catch (e) {}
         stopDeviceOnboardingTimersClient();
         _tpDeviceOnboardingState.activeOption = "none";
@@ -305,6 +306,16 @@
         clearClientMediaCaches();
         if (typeof rerenderMountedTgApiCredsCardsClient === "function") {
           try { rerenderMountedTgApiCredsCardsClient(); } catch (_e) {}
+        }
+        window._tpPendingDeltaSyncBadgeState = { upserted: 0, deleted: 0 };
+        if (typeof window.renderDeltaSyncUpdateBadgeClient === "function") {
+          try { window.renderDeltaSyncUpdateBadgeClient(); } catch (_e) {}
+        }
+        if (typeof window.renderQuickFilterPillsBarClient === "function") {
+          try { window.renderQuickFilterPillsBarClient(); } catch (_e) {}
+        }
+        if (typeof window.mountContinueWatchingRowClient === "function") {
+          try { window.mountContinueWatchingRowClient(); } catch (_e) {}
         }
         updateSyncBadge();
         closeAccountModalClient(false);
@@ -964,6 +975,31 @@
         } catch (_e) {}
         return false;
       }
+
+      // Strenge Sichtbarkeitsprüfung für das grüne VIP-Punkt-Icon:
+      // Ausschließlich sichtbar für VIPs & Admins bzw. echte Besitzer des entschlüsselten Katalogs (Live-App-Key + lokale Titel).
+      function canDisplayVipGreenDotClient() {
+        const authU = (state && state.isAuthenticated && state.authUser && typeof state.authUser === "object")
+          ? state.authUser
+          : null;
+        if (authU) {
+          if (Boolean(authU.isVip) || Boolean(authU.isAdmin)) return true;
+          // Explizit angemeldeter normaler Nutzer ohne VIP/Admin-Rolle sieht das grüne VIP-Icon nicht.
+          return false;
+        }
+        // 0-Worker-Offline / gepairtes TV-/V1-Gerät ohne Legacy-authUser: nur wenn Katalog-Schlüssel UND entschlüsselter Katalog vorliegen.
+        try {
+          const hasLiveKey = Boolean(
+            (window.TelePortKeyring && typeof window.TelePortKeyring.getAllLiveAppKeysMap === "function" && window.TelePortKeyring.getAllLiveAppKeysMap().size > 0) ||
+            (window.TelePortNative && window.TelePortCatalog && typeof window.TelePortCatalog.getNativeConnectionStatus === "function" && Boolean(window.TelePortCatalog.getNativeConnectionStatus()?.has_app_key))
+          );
+          const localCatCount = typeof getLocalTeleportCatalogCountClient === "function" ? getLocalTeleportCatalogCountClient() : 0;
+          return Boolean(hasLiveKey && localCatCount > 0);
+        } catch (_e) {
+          return false;
+        }
+      }
+      window.canDisplayVipGreenDotClient = canDisplayVipGreenDotClient;
 
       function saveModalReturnFocusTarget(typeCode, id) {
         const modalEl = document.getElementById("modalRoot");

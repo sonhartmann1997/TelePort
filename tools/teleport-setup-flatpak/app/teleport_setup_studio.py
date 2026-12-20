@@ -556,21 +556,162 @@ def detect_default_repo_dir() -> str:
     return str(candidates[0])
 
 
+_CATALOG_CHANNEL_KEYS = {
+    "channel_id",
+    "chat_id",
+    "tg_channel_id",
+    "tg_chat_id",
+    "storage_channel_id",
+    "supergroup_id",
+    "migrate_to_chat_id",
+    "migrated_to_chat_id",
+}
+_CATALOG_URI_KEYS = {"uri", "url", "link", "tg_uri", "source_uri"}
+_RE_CHANNEL_ID_CANON = re.compile(r"^-100\d{5,20}$")
+_RE_TME_PRIV_LINK = re.compile(r"t\.me/c/(\d{5,18})", re.IGNORECASE)
+_RE_TG_URI_CHANNEL = re.compile(r"tg://(-?\d{5,20})(?:/\d+)?", re.IGNORECASE)
+_RE_RAW_SCAN_COMBINED = re.compile(
+    r'(?P<tme>t\.me/c/\d{5,18})'
+    r'|(?P<tg>tg://-?\d{5,20}(?:/\d+)?)'
+    r'|(?:"(?:channel_id|chat_id|tg_channel_id|tg_chat_id|storage_channel_id|supergroup_id|migrate_to_chat_id|migrated_to_chat_id)"\s*:\s*"?(?P<kv>-?\d{5,18})"?)'
+    r'|(?P<neg100>-100\d{5,18})',
+    re.IGNORECASE,
+)
+
+
+def normalize_telegram_channel_id(raw_val: object) -> Optional[str]:
+    """Normalizes Telegram channel/export IDs, t.me/c/... links, or tg:// URIs to canonical -100<digits>."""
+    if raw_val is None or isinstance(raw_val, bool):
+        return None
+    s = str(raw_val).strip()
+    if not s or s.startswith("@"):
+        return None
+    m_tme = _RE_TME_PRIV_LINK.search(s)
+    if m_tme:
+        cand = f"-100{m_tme.group(1)}"
+        return cand if _RE_CHANNEL_ID_CANON.match(cand) else None
+    m_tg = _RE_TG_URI_CHANNEL.search(s)
+    if m_tg:
+        s = m_tg.group(1)
+    if _RE_CHANNEL_ID_CANON.match(s):
+        return s
+    clean_digits = s.lstrip("+-")
+    if re.match(r"^\d{5,18}$", clean_digits):
+        cand = f"-100{clean_digits}"
+        return cand if _RE_CHANNEL_ID_CANON.match(cand) else None
+    return None
+
+
+def _collect_channel_ids_from_json_obj(obj: object, counts: Dict[str, int]) -> None:
+    """Recursively extracts and normalizes Telegram channel IDs from a parsed catalog JSON object."""
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            k_low = str(k or "").strip().lower()
+            if k_low in _CATALOG_CHANNEL_KEYS:
+                norm = normalize_telegram_channel_id(v)
+                if norm:
+                    counts[norm] = counts.get(norm, 0) + 1
+            elif k_low in _CATALOG_URI_KEYS and isinstance(v, str):
+                norm = normalize_telegram_channel_id(v)
+                if norm:
+                    counts[norm] = counts.get(norm, 0) + 1
+            elif isinstance(v, (dict, list)):
+                _collect_channel_ids_from_json_obj(v, counts)
+            elif isinstance(v, str) and ("-100" in v or "t.me/c/" in v or "tg://" in v):
+                for m in _RE_RAW_SCAN_COMBINED.finditer(v):
+                    raw_tok = m.group("tme") or m.group("tg") or m.group("kv") or m.group("neg100")
+                    norm = normalize_telegram_channel_id(raw_tok)
+                    if norm:
+                        counts[norm] = counts.get(norm, 0) + 1
+    elif isinstance(obj, list):
+        for item in obj:
+            if isinstance(item, (dict, list)):
+                _collect_channel_ids_from_json_obj(item, counts)
+            elif isinstance(item, str) and ("-100" in item or "t.me/c/" in item or "tg://" in item):
+                for m in _RE_RAW_SCAN_COMBINED.finditer(item):
+                    raw_tok = m.group("tme") or m.group("tg") or m.group("kv") or m.group("neg100")
+                    norm = normalize_telegram_channel_id(raw_tok)
+                    if norm:
+                        counts[norm] = counts.get(norm, 0) + 1
+
+
 def scan_channel_ids_from_catalog(file_path: str) -> List[Tuple[str, int]]:
-    """Streams a local catalog file (.ndjson/.json/.csv) and counts Telegram channel IDs (-100...)."""
+    """Streams a local catalog file (.ndjson/.json/.csv) and counts canonical Telegram channel IDs (-100...)."""
     p = Path(file_path)
     if not file_path or not p.is_file():
         return []
     counts: Dict[str, int] = {}
-    pat = re.compile(r"-100\d{7,15}")
     try:
         with p.open("r", encoding="utf-8", errors="ignore") as fh:
             for line in fh:
-                for cid in pat.findall(line):
-                    counts[cid] = counts.get(cid, 0) + 1
+                stripped = line.strip()
+                if not stripped:
+                    continue
+                parsed_json = None
+                if stripped.startswith("{") and stripped.endswith("}"):
+                    try:
+                        parsed_json = json.loads(stripped)
+                    except Exception:
+                        parsed_json = None
+                if isinstance(parsed_json, dict):
+                    _collect_channel_ids_from_json_obj(parsed_json, counts)
+                    continue
+                for m in _RE_RAW_SCAN_COMBINED.finditer(stripped):
+                    raw_tok = m.group("tme") or m.group("tg") or m.group("kv") or m.group("neg100")
+                    norm = normalize_telegram_channel_id(raw_tok)
+                    if norm:
+                        counts[norm] = counts.get(norm, 0) + 1
     except Exception:
         return []
-    return sorted(counts.items(), key=lambda kv: kv[1], reverse=True)
+    return sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))
+
+
+def detect_catalog_ndjson_path(configured_path: str, repo_dir: str) -> Optional[str]:
+    """Finds an existing local catalog.ndjson (or configured catalog file) without scanning external dirs."""
+    candidates: List[Path] = []
+    if configured_path and configured_path.strip():
+        candidates.append(Path(configured_path.strip()))
+    if repo_dir and repo_dir.strip():
+        r = Path(repo_dir.strip())
+        candidates.append(r.parent / "catalog.ndjson")
+        candidates.append(r / "catalog.ndjson")
+    candidates.append(DEFAULT_VAULT_DIR.parent / "catalog.ndjson")
+    for cand in candidates:
+        try:
+            if cand.is_file():
+                return str(cand)
+        except Exception:
+            continue
+    return None
+
+
+def build_storage_channels_upsert_sql(
+    channel_ids: List[str],
+    role: str = "storage",
+    zone: str = "eu-central",
+    now_ms: Optional[int] = None,
+) -> Tuple[str, List[str]]:
+    """Builds D1-safe idempotent INSERT..ON CONFLICT statements (no BEGIN/COMMIT) for canonical -100... channel IDs."""
+    safe_role = role if role in ("storage", "airlock", "admin") else "storage"
+    safe_zone = zone if re.match(r"^[a-zA-Z0-9_-]{1,32}$", str(zone or "")) else "eu-central"
+    ts_ms = int(time.time() * 1000) if now_ms is None else int(now_ms)
+    valid_ids: List[str] = []
+    seen = set()
+    for raw_cid in channel_ids:
+        norm = normalize_telegram_channel_id(raw_cid)
+        if not norm or not _RE_CHANNEL_ID_CANON.match(norm) or norm in seen:
+            continue
+        seen.add(norm)
+        valid_ids.append(norm)
+    stmts = [
+        (
+            f"INSERT INTO storage_channels (channel_id, role, zone, account_slot, dc_id, is_active, health_status, fail_count, created_at) "
+            f"VALUES ('{cid}', '{safe_role}', '{safe_zone}', 1, 2, 1, 'healthy', 0, {ts_ms}) "
+            f"ON CONFLICT(channel_id) DO UPDATE SET role = excluded.role, is_active = 1, health_status = 'healthy';"
+        )
+        for cid in valid_ids
+    ]
+    return "\n".join(stmts), valid_ids
 
 
 def detect_android_apk_version(repo_dir: str) -> str:
@@ -1103,71 +1244,394 @@ def classify_cli_http_warning(text: str) -> Optional[Tuple[str, str]]:
     return None
 
 
+def check_worker_health_live(
+    vault_dir: str,
+    worker_url: str,
+    timeout: float = 6.0,
+) -> dict:
+    """Checks GET /health (measuring latency & D1 ping via X-Health-Secret when present)."""
+    clean_url = str(worker_url or "").strip().rstrip("/")
+    if not clean_url.startswith("https://"):
+        return {"status": "skipped", "ok": False, "latency_ms": None, "d1": "", "admin_pubkey_fp": ""}
+    sec = load_vault_secrets_0600(vault_dir)
+    health_secret = (sec.get("HEALTH_SECRET") or sec.get("TELEPORT_HEALTH_SECRET") or "").strip()
+    hdrs: Dict[str, str] = {
+        "User-Agent": "TelePort-Setup-Studio/1.0",
+        "Accept": "application/json",
+    }
+    if health_secret:
+        hdrs["X-Health-Secret"] = health_secret
+    t0 = time.monotonic()
+    try:
+        req = urllib.request.Request(f"{clean_url}/health", headers=hdrs)
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw_body = resp.read().decode("utf-8", errors="replace").strip()
+            lat_ms = max(1, int((time.monotonic() - t0) * 1000))
+            if raw_body.startswith("<"):
+                return {
+                    "status": "not_found",
+                    "ok": False,
+                    "http_code": 404,
+                    "latency_ms": lat_ms,
+                    "d1": "",
+                    "admin_pubkey_fp": "",
+                }
+            data = json.loads(raw_body)
+            if isinstance(data, dict):
+                d1_state = str(data.get("d1") or ("tier1" if not health_secret else "unknown")).strip().lower()
+                is_ok = bool(data.get("ok"))
+                return {
+                    "status": "ok" if is_ok else "d1_error",
+                    "ok": is_ok,
+                    "http_code": int(getattr(resp, "status", 200)),
+                    "latency_ms": lat_ms,
+                    "d1": d1_state,
+                    "admin_pubkey_fp": str(data.get("admin_pubkey_fp") or "").strip().lower(),
+                }
+            return {
+                "status": "not_found",
+                "ok": False,
+                "http_code": int(getattr(resp, "status", 200)),
+                "latency_ms": lat_ms,
+                "d1": "",
+                "admin_pubkey_fp": "",
+            }
+    except urllib.error.HTTPError as he:
+        lat_ms = max(1, int((time.monotonic() - t0) * 1000))
+        d1_err = ""
+        try:
+            err_body = he.read().decode("utf-8", errors="replace").strip()
+            if err_body.startswith("{"):
+                err_json = json.loads(err_body)
+                if isinstance(err_json, dict) and err_json.get("d1"):
+                    d1_err = str(err_json.get("d1")).strip()
+        except Exception:
+            pass
+        if he.code == 404:
+            st = "not_found"
+        elif he.code == 429:
+            st = "rate_limited"
+        elif he.code in (401, 403):
+            st = "auth_mismatch"
+        elif he.code in (500, 502, 503, 504):
+            st = "d1_error"
+        else:
+            st = "unreachable"
+        return {
+            "status": st,
+            "ok": False,
+            "http_code": he.code,
+            "latency_ms": lat_ms,
+            "d1": d1_err,
+            "admin_pubkey_fp": "",
+        }
+    except Exception:
+        lat_ms = max(1, int((time.monotonic() - t0) * 1000))
+        return {
+            "status": "unreachable",
+            "ok": False,
+            "http_code": 0,
+            "latency_ms": lat_ms,
+            "d1": "",
+            "admin_pubkey_fp": "",
+        }
+
+
+def check_telegram_webhook_live(
+    bot_token: str,
+    worker_url: str,
+    timeout: float = 5.0,
+) -> dict:
+    """Checks Telegram Bot API getWebhookInfo directly from desktop (0 Cloudflare Worker requests)."""
+    clean_tok = str(bot_token or "").strip()
+    clean_url = str(worker_url or "").strip().rstrip("/")
+    if not clean_tok or ":" not in clean_tok or not clean_url.startswith("https://"):
+        return {"status": "skipped", "ok": False}
+
+    expected_url = f"{clean_url}/webhook"
+    api_url = f"https://api.telegram.org/bot{clean_tok}/getWebhookInfo"
+    t0 = time.monotonic()
+    try:
+        req = urllib.request.Request(
+            api_url,
+            headers={"Accept": "application/json", "User-Agent": "TelePort-Setup-Studio/1.5"},
+        )
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            lat_ms = max(1, int((time.monotonic() - t0) * 1000))
+            raw = resp.read().decode("utf-8", errors="replace").strip()
+            data = json.loads(raw) if raw.startswith("{") else {}
+            if not isinstance(data, dict) or not data.get("ok"):
+                return {
+                    "status": "unreachable",
+                    "ok": False,
+                    "http_code": int(getattr(resp, "status", 200)),
+                    "latency_ms": lat_ms,
+                }
+            res = data.get("result") if isinstance(data.get("result"), dict) else {}
+            actual_url = str(res.get("url") or "").strip()
+            pending = max(0, int(res.get("pending_update_count") or 0))
+            last_err_msg = str(res.get("last_error_message") or "").strip()
+            last_err_date = max(0, int(res.get("last_error_date") or 0))
+            if not actual_url:
+                return {
+                    "status": "webhook_missing",
+                    "ok": False,
+                    "expected_url": expected_url,
+                    "actual_url": "",
+                    "pending_update_count": pending,
+                    "latency_ms": lat_ms,
+                }
+            if actual_url.rstrip("/") != expected_url:
+                return {
+                    "status": "webhook_mismatch",
+                    "ok": False,
+                    "expected_url": expected_url,
+                    "actual_url": actual_url,
+                    "pending_update_count": pending,
+                    "latency_ms": lat_ms,
+                }
+            is_recent_err = bool(last_err_msg) and (
+                last_err_date == 0 or (time.time() - last_err_date) <= 3600 or pending > 0
+            )
+            if is_recent_err:
+                return {
+                    "status": "webhook_error",
+                    "ok": False,
+                    "expected_url": expected_url,
+                    "actual_url": actual_url,
+                    "last_error_message": last_err_msg,
+                    "pending_update_count": pending,
+                    "latency_ms": lat_ms,
+                }
+            return {
+                "status": "ok",
+                "ok": True,
+                "expected_url": expected_url,
+                "actual_url": actual_url,
+                "pending_update_count": pending,
+                "latency_ms": lat_ms,
+            }
+    except urllib.error.HTTPError as he:
+        lat_ms = max(1, int((time.monotonic() - t0) * 1000))
+        retry_after = 60
+        try:
+            err_body = he.read().decode("utf-8", errors="replace").strip()
+            if err_body.startswith("{"):
+                err_json = json.loads(err_body)
+                if isinstance(err_json, dict):
+                    params = err_json.get("parameters") if isinstance(err_json.get("parameters"), dict) else {}
+                    if params.get("retry_after"):
+                        retry_after = max(5, int(params["retry_after"]))
+        except Exception:
+            pass
+        if he.code in (401, 404):
+            return {"status": "invalid_token", "ok": False, "http_code": he.code, "latency_ms": lat_ms}
+        if he.code == 429:
+            return {
+                "status": "rate_limited",
+                "ok": False,
+                "http_code": 429,
+                "retry_after": retry_after,
+                "latency_ms": lat_ms,
+            }
+        return {"status": "unreachable", "ok": False, "http_code": he.code, "latency_ms": lat_ms}
+    except Exception:
+        lat_ms = max(1, int((time.monotonic() - t0) * 1000))
+        return {"status": "unreachable", "ok": False, "http_code": 0, "latency_ms": lat_ms}
+
+
 def summarize_live_ampel(
     vault_check: Optional[dict],
     directory_data: Optional[dict],
     worker_url: str,
     has_local_pub: bool,
+    health_check: Optional[dict] = None,
+    d1_stats: Optional[dict] = None,
+    directory_error: Optional[str] = None,
+    has_local_priv: bool = False,
+    has_primary_bot: bool = False,
+    telegram_webhook: Optional[dict] = None,
 ) -> dict:
-    """Computes plain-language status pills for the Start-page Live-System-Ampel."""
+    """Computes plain-language status pills, subtitles & fix targets for the 5-row Live-System-Ampel."""
     clean_url = str(worker_url or "").strip().rstrip("/")
     vc = vault_check if isinstance(vault_check, dict) else {}
     vc_status = str(vc.get("status") or "")
+    hc = health_check if isinstance(health_check, dict) else {}
+    hc_status = str(hc.get("status") or "")
+    ds = d1_stats if isinstance(d1_stats, dict) else {}
+    ds_status = str(ds.get("status") or "")
+    tg = telegram_webhook if isinstance(telegram_webhook, dict) else {}
+    tg_status = str(tg.get("status") or "")
 
+    # 1. Worker /health (Latenz + D1-Status)
     if not clean_url.startswith("https://"):
-        worker_pill = ("Nicht eingerichtet", "tp-pill-neutral")
+        worker_pill = ("⚠️ URL fehlt", "tp-pill-waiting")
         worker_sub = "In Schritt 2 eine gültige https:// Worker-URL eintragen"
+        worker_state = "warn"
+        worker_fix = "cloudflare"
+    elif hc_status:
+        lat_val = hc.get("latency_ms")
+        lat_txt = f"{int(lat_val)} ms" if isinstance(lat_val, (int, float)) else ""
+        d1_val = str(hc.get("d1") or "").strip().lower()
+        if hc_status == "ok":
+            if d1_val == "ok":
+                worker_pill = (f"🟢 {lat_txt} · D1 OK" if lat_txt else "🟢 Online · D1 OK", "tp-pill-active")
+                worker_sub = f"/health OK in {lat_txt or '?'} · D1-Ping erfolgreich ({clean_url})"
+                worker_state = "ok"
+                worker_fix = None
+            elif d1_val == "tier1":
+                worker_pill = (f"⚠️ {lat_txt} · Tier 1" if lat_txt else "⚠️ Tier 1", "tp-pill-waiting")
+                worker_sub = f"/health OK ({lat_txt or '?'}), aber lokales HEALTH_SECRET fehlt für D1-Ping (Schritt 2C)"
+                worker_state = "warn"
+                worker_fix = "cloudflare"
+            else:
+                worker_pill = (f"⚠️ {lat_txt} · D1?" if lat_txt else "⚠️ D1 unklar", "tp-pill-waiting")
+                worker_sub = f"/health erreichbar ({lat_txt or '?'}), D1-Status: {d1_val or 'unbekannt'}"
+                worker_state = "warn"
+                worker_fix = "cloudflare"
+        elif hc_status == "not_found":
+            worker_pill = ("❌ Route 404", "tp-pill-revoked")
+            worker_sub = f"HTTP 404 / HTML statt JSON auf /health unter {clean_url} — URL prüfen oder Schritt 2D deployen"
+            worker_state = "error"
+            worker_fix = "cloudflare"
+        elif hc_status == "rate_limited":
+            worker_pill = ("⚠️ Limit (429)", "tp-pill-waiting")
+            worker_sub = "Cloudflare Free-Tier / Rate-Limit erreicht — automatische 60-s-Pause aktiv"
+            worker_state = "warn"
+            worker_fix = "cloudflare"
+        elif hc_status == "auth_mismatch":
+            worker_pill = ("❌ Health-Secret ≠", "tp-pill-revoked")
+            worker_sub = f"/health lehnte X-Health-Secret ab (HTTP 403 · {lat_txt or '?'}) — Secrets in Schritt 2C abgleichen"
+            worker_state = "error"
+            worker_fix = "vault_sync"
+        elif hc_status == "d1_error":
+            worker_pill = ("❌ D1-Fehler (503)", "tp-pill-revoked")
+            worker_sub = f"Worker erreichbar ({lat_txt or '?'}), aber D1 meldet: {d1_val or 'Fehler / Binding fehlt'}"
+            worker_state = "error"
+            worker_fix = "cloudflare"
+        else:
+            worker_pill = ("❌ Nicht erreichbar", "tp-pill-revoked")
+            worker_sub = f"Verbindung zu {clean_url}/health fehlgeschlagen (Offline, DNS oder Timeout)"
+            worker_state = "error"
+            worker_fix = "cloudflare"
     elif vc_status == "checked":
-        worker_pill = ("Online", "tp-pill-active")
         src = str(vc.get("source") or "/api/tma/vault/config")
-        worker_sub = f"Live-Worker erreichbar ({clean_url} · via {src})"
+        worker_pill = ("🟢 Online", "tp-pill-active")
+        worker_sub = f"Live-Worker erreichbar ({clean_url} · via {src}) — „Alles grün?“ misst Latenz & D1"
+        worker_state = "ok"
+        worker_fix = None
     elif vc_status == "not_found":
-        worker_pill = ("Route 404", "tp-pill-revoked")
-        worker_sub = f"HTTP 404 / HTML statt API-JSON unter {clean_url} — Worker-URL prüfen oder Schritt 2D (Deploy) ausführen"
+        worker_pill = ("❌ Route 404", "tp-pill-revoked")
+        worker_sub = f"HTTP 404 / HTML statt API-JSON unter {clean_url} — Worker-URL prüfen oder Schritt 2D deployen"
+        worker_state = "error"
+        worker_fix = "cloudflare"
     elif vc_status == "rate_limited":
-        worker_pill = ("Limit (429)", "tp-pill-waiting")
+        worker_pill = ("⚠️ Limit (429)", "tp-pill-waiting")
         worker_sub = "Cloudflare Free-Tier-Limit / Rate-Limit erreicht — automatische 60-s-Pause aktiv"
+        worker_state = "warn"
+        worker_fix = "cloudflare"
     elif vc_status == "auth_mismatch":
-        worker_pill = ("Online (Auth ≠)", "tp-pill-waiting")
+        worker_pill = ("⚠️ Auth ≠", "tp-pill-waiting")
         worker_sub = f"Worker antwortet ({clean_url}), aber lokale Secrets weichen vom Live-Worker ab"
+        worker_state = "warn"
+        worker_fix = "vault_sync"
     elif vc_status == "d1_error":
-        worker_pill = ("D1-Fehler (503)", "tp-pill-revoked")
+        worker_pill = ("❌ D1-Fehler (503)", "tp-pill-revoked")
         worker_sub = "Worker erreichbar, aber Cloudflare D1-Datenbank fehlt oder ist vorübergehend überlastet"
+        worker_state = "error"
+        worker_fix = "cloudflare"
     elif vc_status == "unreachable":
-        worker_pill = ("Nicht erreichbar", "tp-pill-revoked")
+        worker_pill = ("❌ Nicht erreichbar", "tp-pill-revoked")
         worker_sub = f"Verbindung zu {clean_url} fehlgeschlagen (Offline, DNS oder Firewall)"
+        worker_state = "error"
+        worker_fix = "cloudflare"
     else:
         worker_pill = ("Prüft…", "tp-pill-neutral")
         worker_sub = f"Verbinde mit {clean_url}…"
+        worker_state = "neutral"
+        worker_fix = None
 
+    # 2. Vault-Admin-Key-Match (Lokal vs. Live-Worker)
     if not has_local_pub:
-        vault_pill = ("Kein Schlüssel", "tp-pill-waiting")
+        vault_pill = ("⚠️ Kein Schlüssel", "tp-pill-waiting")
         vault_sub = "Bitte zuerst Schritt 1 (Schlüssel erstellen) ausführen"
+        vault_state = "warn"
+        vault_fix = "keys"
     elif vc_status == "checked":
         local_fp = str(vc.get("local_fp") or "?")
         remote_fp = str(vc.get("remote_fp") or "nicht gesetzt")
         if vc.get("mismatch"):
-            vault_pill = ("Abweichung", "tp-pill-revoked")
+            vault_pill = ("❌ Abweichung", "tp-pill-revoked")
             vault_sub = f"Lokal ({local_fp}) ≠ Live-Worker ({remote_fp}) — 1-Klick-Abgleich empfohlen"
+            vault_state = "error"
+            vault_fix = "vault_sync"
         else:
-            vault_pill = ("Synchron", "tp-pill-active")
-            vault_sub = f"Lokaler Tresor stimmt mit dem Live-Worker überein (FP: {local_fp})"
+            vault_pill = ("🟢 Synchron", "tp-pill-active")
+            vault_sub = f"Lokaler Admin-Key stimmt mit dem Live-Worker überein (FP: {local_fp})"
+            vault_state = "ok"
+            vault_fix = None
     elif vc_status == "auth_mismatch":
-        vault_pill = ("Secrets ≠", "tp-pill-revoked")
-        vault_sub = "Pepper oder Health-Secret weichen ab — „Abgleichen“ sendet deine lokalen Secrets neu"
+        vault_pill = ("❌ Secrets ≠", "tp-pill-revoked")
+        vault_sub = "Pepper oder Health-Secret weichen ab — lokale Secrets neu an Cloudflare senden"
+        vault_state = "error"
+        vault_fix = "vault_sync"
     elif vc_status == "not_found":
-        vault_pill = ("404-Warnung", "tp-pill-waiting")
-        vault_sub = "Kein Abgleich möglich, solange der Worker HTTP 404 liefert (erst deployen)"
+        vault_pill = ("⚠️ 404-Warnung", "tp-pill-waiting")
+        vault_sub = "Kein Abgleich möglich, solange der Worker HTTP 404 liefert (erst Schritt 2D deployen)"
+        vault_state = "warn"
+        vault_fix = "cloudflare"
     elif vc_status == "rate_limited":
-        vault_pill = ("Pausiert (429)", "tp-pill-waiting")
+        vault_pill = ("⚠️ Pausiert (429)", "tp-pill-waiting")
         vault_sub = "Prüfung wegen Cloudflare Free-Tier-Limit kurz pausiert"
+        vault_state = "warn"
+        vault_fix = "cloudflare"
+    elif vc_status in ("unreachable", "d1_error"):
+        vault_pill = ("❌ Nicht prüfbar", "tp-pill-revoked")
+        vault_sub = "Live-Worker antwortet nicht — erst Verbindung in Schritt 2 prüfen"
+        vault_state = "error"
+        vault_fix = "cloudflare"
     elif not clean_url.startswith("https://"):
-        vault_pill = ("Lokal bereit", "tp-pill-neutral")
-        vault_sub = "Wartet auf Live-Worker-URL aus Schritt 2"
+        vault_pill = ("⚠️ URL fehlt", "tp-pill-waiting")
+        vault_sub = "Lokaler Tresor bereit — wartet auf Live-Worker-URL aus Schritt 2"
+        vault_state = "warn"
+        vault_fix = "cloudflare"
     else:
         vault_pill = ("Ungeprüft", "tp-pill-neutral")
-        vault_sub = "Klicke auf „Jetzt prüfen“, um den Schlüssel gegen den Live-Worker zu testen"
+        vault_sub = "Klicke auf „Alles grün?“, um Lokal vs. Live-Worker zu prüfen"
+        vault_state = "neutral"
+        vault_fix = None
 
+    # 3. D1-Katalogstand (Titelanzahl + aktuelle revision_id)
+    if ds_status == "ok" and ds.get("catalog_loaded", True):
+        cat_cnt = max(0, int(ds.get("catalog_cnt") or 0))
+        src_cnt = max(0, int(ds.get("sources_cnt") or 0))
+        rev_id = max(0, int(ds.get("rev") or 0))
+        cat_fmt = f"{cat_cnt:,}".replace(",", ".")
+        src_fmt = f"{src_cnt:,}".replace(",", ".")
+        rev_fmt = f"{rev_id:,}".replace(",", ".")
+        if cat_cnt > 0:
+            catalog_pill = (f"🟢 {cat_fmt} Titel · Rev #{rev_fmt}", "tp-pill-active")
+            catalog_sub = f"{cat_fmt} aktive Titel · {src_fmt} Quellen · aktuelle revision_id: {rev_fmt}"
+            catalog_state = "ok"
+            catalog_fix = None
+        else:
+            catalog_pill = (f"⚠️ 0 Titel · Rev #{rev_fmt}", "tp-pill-waiting")
+            catalog_sub = f"Noch keine Filme/Serien in D1 (revision_id: {rev_fmt}) — jetzt in Schritt 4 hochladen"
+            catalog_state = "warn"
+            catalog_fix = "import"
+    elif ds_status == "error":
+        err_detail = str(ds.get("error") or "D1-Abfrage fehlgeschlagen")
+        catalog_pill = ("❌ D1-Fehler", "tp-pill-revoked")
+        catalog_sub = f"D1-Katalogstand nicht lesbar ({err_detail}) — Cloudflare-Login & D1 in Schritt 2 prüfen"
+        catalog_state = "error"
+        catalog_fix = "cloudflare"
+    else:
+        catalog_pill = ("Ungeprüft", "tp-pill-neutral")
+        catalog_sub = "Klicke auf „Alles grün?“, um Titelanzahl & revision_id direkt aus D1 zu laden"
+        catalog_state = "neutral"
+        catalog_fix = None
+
+    # 4. Geräte & Freigabe-Warteschlange (wartende Geräte hervorgehoben)
     if isinstance(directory_data, dict):
         devs = [d for d in (directory_data.get("devices") or []) if isinstance(d, dict) and not d.get("is_revoked")]
         kv = directory_data.get("current_key_version", 1)
@@ -1175,22 +1639,142 @@ def summarize_live_ampel(
         ready_wait = sum(1 for d in devs if device_status_bucket(d) == "waiting" and bool(d.get("ready_for_key_grant")))
         active_cnt = sum(1 for d in devs if device_status_bucket(d) == "active")
         if waiting > 0:
-            devices_pill = (f"{waiting} wartend", "tp-pill-waiting")
-            devices_sub = f"Key v{kv} · {active_cnt} aktiv, {waiting} ohne aktuellen Schlüssel ({ready_wait} PSK-bereit)"
+            wait_word = "Gerät wartet" if waiting == 1 else "Geräte warten"
+            devices_pill = (f"⚠️ {waiting} wartend", "tp-pill-waiting")
+            devices_sub = (
+                f"Freigabe-Warteschlange: {waiting} {wait_word} ({ready_wait} PSK-bereit) · "
+                f"{active_cnt} aktiv · Key v{kv}"
+            )
+            devices_state = "warn"
+            devices_fix = "admin_waiting"
         else:
-            devices_pill = ("Alle versorgt", "tp-pill-active")
-            devices_sub = f"Key v{kv} · {active_cnt} aktive Geräte vollständig versorgt"
+            devices_pill = (f"🟢 {active_cnt} aktiv · 0 wartend", "tp-pill-active")
+            devices_sub = f"Freigabe-Warteschlange leer · {active_cnt} aktive Geräte mit Key v{kv} versorgt"
+            devices_state = "ok"
+            devices_fix = None
+    elif directory_error:
+        devices_pill = ("❌ Nicht geladen", "tp-pill-revoked")
+        devices_sub = f"Geräte-Warteschlange fehlgeschlagen ({directory_error})"
+        devices_state = "error"
+        devices_fix = "admin"
+    elif not has_local_priv:
+        devices_pill = ("⚠️ Admin-Key fehlt", "tp-pill-waiting")
+        devices_sub = "Privater Admin-Schlüssel fehlt — bitte zuerst Schritt 1 ausführen"
+        devices_state = "warn"
+        devices_fix = "keys"
     else:
-        devices_pill = ("Offen", "tp-pill-neutral")
-        devices_sub = "Wird beim Öffnen von Schritt 5 automatisch geladen"
+        devices_pill = ("Ungeprüft", "tp-pill-neutral")
+        devices_sub = "Klicke auf „Alles grün?“, um wartende Geräte & Schlüssel-Verteilung zu prüfen"
+        devices_state = "neutral"
+        devices_fix = None
+
+    # 5. Speicherkanäle & Bot-Pool (X Kanäle · Y Bots aktiv + Telegram Webhook Live-Check)
+    if ds_status == "ok":
+        ch_total = max(0, int(ds.get("ch_total") or 0))
+        ch_active = max(0, int(ds.get("ch_active") or 0))
+        bots_total = max(0, int(ds.get("bots_total") or 0))
+        bots_active = max(0, int(ds.get("bots_active") or 0))
+        bots_flood = max(0, int(ds.get("bots_flood") or 0))
+        eff_bots = bots_active if bots_total > 0 else (1 if has_primary_bot else 0)
+        pool_metric = f"{ch_active} Kanäle · {eff_bots} Bots aktiv"
+        if ch_total == 0:
+            pool_pill = (f"❌ {pool_metric}", "tp-pill-revoked")
+            pool_sub = "0 Einträge in storage_channels — Kanäle jetzt aus catalog.ndjson übernehmen oder in Schritt 5 anlegen"
+            pool_state = "error"
+            pool_fix = "import_channels"
+        elif tg_status == "invalid_token":
+            pool_pill = (f"❌ {pool_metric} · Token ≠", "tp-pill-revoked")
+            pool_sub = "Telegram lehnt den lokalen BOT_TOKEN ab (HTTP 401/404) — Token in Schritt 2 prüfen"
+            pool_state = "error"
+            pool_fix = "cloudflare"
+        elif ch_active == 0:
+            pool_pill = (f"⚠️ {pool_metric}", "tp-pill-waiting")
+            pool_sub = f"{ch_total} Speicherkanal/-kanäle in D1 vorhanden, aber alle pausiert — in Schritt 5 aktivieren"
+            pool_state = "warn"
+            pool_fix = "admin_channels"
+        elif eff_bots == 0:
+            flood_hint = f" ({bots_flood} in 429-Pause)" if bots_flood > 0 else " — Bot in Schritt 2 oder 5 einrichten"
+            pool_pill = (f"⚠️ {pool_metric}", "tp-pill-waiting")
+            pool_sub = f"{ch_active}/{ch_total} Speicherkanäle aktiv, aber 0 Bots aktiv{flood_hint}"
+            pool_state = "warn"
+            pool_fix = "cloudflare" if bots_total == 0 else "admin_channels"
+        elif tg_status == "webhook_missing":
+            pool_pill = (f"⚠️ {pool_metric} · Webhook fehlt", "tp-pill-waiting")
+            pool_sub = f"{ch_active}/{ch_total} Kanäle aktiv, aber Telegram-Webhook ist nicht gesetzt — mit 1 Klick aktivieren"
+            pool_state = "warn"
+            pool_fix = "set_webhook"
+        elif tg_status == "webhook_mismatch":
+            actual_wh = str(tg.get("actual_url") or "anderes Ziel")
+            pool_pill = (f"⚠️ {pool_metric} · Webhook ≠", "tp-pill-waiting")
+            pool_sub = f"Telegram-Webhook zeigt auf {actual_wh} statt {clean_url}/webhook — mit 1 Klick korrigieren"
+            pool_state = "warn"
+            pool_fix = "set_webhook"
+        elif tg_status == "webhook_error":
+            err_msg = str(tg.get("last_error_message") or "Unbekannter Fehler")[:90]
+            pend = int(tg.get("pending_update_count") or 0)
+            pend_txt = f" · {pend} ausstehend" if pend > 0 else ""
+            pool_pill = (f"⚠️ {pool_metric} · Webhook-Fehler", "tp-pill-waiting")
+            pool_sub = f"Telegram-Webhook-Fehler ({err_msg}{pend_txt}) — Webhook mit 1 Klick neu verbinden"
+            pool_state = "warn"
+            pool_fix = "set_webhook"
+        elif bots_flood > 0:
+            pool_pill = (f"⚠️ {pool_metric}", "tp-pill-waiting")
+            pool_sub = f"{ch_active}/{ch_total} Speicherkanäle aktiv · {bots_active}/{bots_total} Pool-Bots bereit ({bots_flood} in 429-Pause)"
+            pool_state = "warn"
+            pool_fix = "admin_channels"
+        else:
+            bot_note = (
+                f"{bots_active}/{bots_total} Pool-Bots bereit"
+                if bots_total > 0
+                else "Haupt-Bot aktiv (0 Zusatz-Bots im Pool)"
+            )
+            wh_note = " · Telegram-Webhook OK" if tg_status == "ok" else ""
+            pool_pill = (f"🟢 {pool_metric}", "tp-pill-active")
+            pool_sub = f"{ch_active}/{ch_total} Speicherkanäle aktiv · {bot_note}{wh_note}"
+            pool_state = "ok"
+            pool_fix = None
+    elif ds_status == "error":
+        pool_pill = ("❌ D1-Fehler", "tp-pill-revoked")
+        pool_sub = "Speicherkanäle & Bot-Pool konnten nicht aus D1 gelesen werden"
+        pool_state = "error"
+        pool_fix = "cloudflare"
+    elif tg_status == "invalid_token":
+        pool_pill = ("❌ Bot-Token ≠", "tp-pill-revoked")
+        pool_sub = "Telegram lehnt den lokalen BOT_TOKEN ab (HTTP 401/404) — Token in Schritt 2 prüfen"
+        pool_state = "error"
+        pool_fix = "cloudflare"
+    elif tg_status in ("webhook_missing", "webhook_mismatch", "webhook_error"):
+        pool_pill = ("⚠️ Webhook prüfen", "tp-pill-waiting")
+        pool_sub = "Telegram-Webhook fehlt oder meldet einen Fehler — mit 1 Klick neu verbinden"
+        pool_state = "warn"
+        pool_fix = "set_webhook"
+    else:
+        pool_pill = ("Ungeprüft", "tp-pill-neutral")
+        pool_sub = "Klicke auf „Alles grün?“, um storage_channels, Bot-Pool & Telegram-Webhook zu prüfen"
+        pool_state = "neutral"
+        pool_fix = None
 
     return {
         "worker_pill": worker_pill,
         "worker_sub": worker_sub,
+        "worker_state": worker_state,
+        "worker_fix": worker_fix,
         "vault_pill": vault_pill,
         "vault_sub": vault_sub,
+        "vault_state": vault_state,
+        "vault_fix": vault_fix,
+        "catalog_pill": catalog_pill,
+        "catalog_sub": catalog_sub,
+        "catalog_state": catalog_state,
+        "catalog_fix": catalog_fix,
         "devices_pill": devices_pill,
         "devices_sub": devices_sub,
+        "devices_state": devices_state,
+        "devices_fix": devices_fix,
+        "pool_pill": pool_pill,
+        "pool_sub": pool_sub,
+        "pool_state": pool_state,
+        "pool_fix": pool_fix,
     }
 
 
@@ -1372,17 +1956,27 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
         self.adm_expert_groups: List[Gtk.Widget] = []
         self._last_directory_data: Optional[dict] = None
         self._last_directory_raw_json: str = ""
+        self._last_directory_error: Optional[str] = None
         self._last_vault_check_result: Optional[dict] = None
+        self._last_health_check_result: Optional[dict] = None
+        self._last_d1_stats: Optional[dict] = None
+        self._last_telegram_webhook_result: Optional[dict] = None
         self._adm_filter_status: str = "all"
         self._adm_search_query: str = ""
         self._adm_auto_loaded: bool = False
         self._adm_auto_loading: bool = False
         self._adm_filter_updating: bool = False
         self._vault_check_in_flight = False
+        self._live_check_in_flight = False
         self._vault_check_last_ts: float = 0.0
         self._vault_check_backoff_until: float = 0.0
+        self._tg_webhook_backoff_until: float = 0.0
         self._vault_check_clock_str: str = ""
         self._last_directory_loaded_clock: str = ""
+        self._cached_catalog_channels: List[Tuple[str, int]] = []
+        self._cached_catalog_channels_path: str = ""
+        self._catalog_scan_in_flight: bool = False
+        self._ampel_fix_targets: Dict[str, Optional[str]] = {}
         self._lan_server_socket: Optional[socket.socket] = None
         self._lan_stop_event = threading.Event()
         self._lan_bound_endpoint: str = ""
@@ -1430,6 +2024,13 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
         content_header = Adw.HeaderBar()
         self.content_title = Adw.WindowTitle(title="Willkommen", subtitle="Schritt-für-Schritt-Einrichtung")
         content_header.set_title_widget(self.content_title)
+        self.header_all_green_btn = Gtk.Button(label="Alles grün?")
+        self.header_all_green_btn.add_css_class("suggested-action")
+        self.header_all_green_btn.set_tooltip_text(
+            "1-Klick-Live-Check: Worker /health, Vault-Key, D1-Katalog, Warteschlange & Kanäle/Bot-Pool"
+        )
+        self.header_all_green_btn.connect("clicked", self._on_header_all_green_clicked)
+        content_header.pack_start(self.header_all_green_btn)
         self.expert_mode_btn = Gtk.ToggleButton(label="Experten-Modus")
         self.expert_mode_btn.add_css_class("flat")
         self.expert_mode_btn.set_tooltip_text("Zeigt Profi-Funktionen (Bot-Pool, Kanäle, Shamir-Notfall, PC-LAN-Beam)")
@@ -1448,6 +2049,15 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
         self.vault_mismatch_banner.set_revealed(False)
         self.vault_mismatch_banner.connect("button-clicked", self._on_vault_mismatch_banner_clicked)
         content_toolbar.add_top_bar(self.vault_mismatch_banner)
+
+        self.storage_channels_banner = Adw.Banner()
+        self.storage_channels_banner.set_title(
+            GLib.markup_escape_text("0 Speicherkanäle in D1 (storage_channels) — Kanäle aus catalog.ndjson übernehmen")
+        )
+        self.storage_channels_banner.set_button_label("Kanäle aus catalog.ndjson übernehmen")
+        self.storage_channels_banner.set_revealed(False)
+        self.storage_channels_banner.connect("button-clicked", self._on_import_channels_from_catalog_banner_clicked)
+        content_toolbar.add_top_bar(self.storage_channels_banner)
 
         self.stack = Gtk.Stack()
         self.stack.set_transition_type(Gtk.StackTransitionType.CROSSFADE)
@@ -1547,34 +2157,64 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
         vault_dir = self.vault_dir_row.get_text().strip()
         worker_url = self.worker_url_row.get_text().strip().rstrip("/")
         has_pub = (Path(vault_dir) / "admin_ed25519_public.key").is_file()
+        has_priv = (Path(vault_dir) / "admin_ed25519_private.key").is_file()
+        sec = load_vault_secrets_0600(vault_dir)
+        has_primary_bot = bool(
+            (hasattr(self, "bot_token_row") and self.bot_token_row.get_text().strip())
+            or (hasattr(self, "bot_username_row") and self.bot_username_row.get_text().strip())
+            or sec.get("BOT_TOKEN")
+            or sec.get("TELEGRAM_BOT_TOKEN")
+            or self.cfg.get("bot_username")
+        )
         summary = summarize_live_ampel(
             self._last_vault_check_result,
             self._last_directory_data,
             worker_url,
             has_pub,
+            health_check=self._last_health_check_result,
+            d1_stats=self._last_d1_stats,
+            directory_error=self._last_directory_error,
+            has_local_priv=has_priv,
+            has_primary_bot=has_primary_bot,
+            telegram_webhook=self._last_telegram_webhook_result,
         )
+
+        # Row 1: Worker /health
         self.ampel_worker_row.set_subtitle(GLib.markup_escape_text(summary["worker_sub"]))
         self._update_status_pill(self.ampel_worker_pill, *summary["worker_pill"])
+        self._ampel_fix_targets["worker"] = summary["worker_fix"]
+        self.ampel_worker_fix_btn.set_visible(summary["worker_state"] in ("warn", "error"))
 
+        # Row 2: Vault-Admin-Key-Match
         self.ampel_vault_row.set_subtitle(GLib.markup_escape_text(summary["vault_sub"]))
         self._update_status_pill(self.ampel_vault_pill, *summary["vault_pill"])
-        is_mismatch = bool(
-            isinstance(self._last_vault_check_result, dict)
-            and (
-                (
-                    self._last_vault_check_result.get("status") == "checked"
-                    and self._last_vault_check_result.get("mismatch")
-                )
-                or self._last_vault_check_result.get("status") == "auth_mismatch"
-            )
-        )
-        self.ampel_sync_btn.set_visible(is_mismatch)
+        self._ampel_fix_targets["vault"] = summary["vault_fix"]
+        self.ampel_vault_fix_btn.set_visible(summary["vault_state"] in ("warn", "error"))
 
+        # Row 3: D1-Katalogstand
+        self.ampel_catalog_row.set_subtitle(GLib.markup_escape_text(summary["catalog_sub"]))
+        self._update_status_pill(self.ampel_catalog_pill, *summary["catalog_pill"])
+        self._ampel_fix_targets["catalog"] = summary["catalog_fix"]
+        self.ampel_catalog_fix_btn.set_visible(summary["catalog_state"] in ("warn", "error"))
+
+        # Row 4: Geräte & Freigabe-Warteschlange
         dev_sub = summary["devices_sub"]
         if self._last_directory_loaded_clock and self._last_directory_data is not None:
             dev_sub = f"{dev_sub} · Stand: {self._last_directory_loaded_clock}"
         self.ampel_devices_row.set_subtitle(GLib.markup_escape_text(dev_sub))
         self._update_status_pill(self.ampel_devices_pill, *summary["devices_pill"])
+        self._ampel_fix_targets["devices"] = summary["devices_fix"]
+        dev_needs_fix = summary["devices_state"] in ("warn", "error")
+        self.ampel_devices_fix_btn.set_visible(dev_needs_fix)
+        if hasattr(self, "ampel_devices_cockpit_btn"):
+            self.ampel_devices_cockpit_btn.set_visible(not dev_needs_fix)
+
+        # Row 5: Speicherkanäle & Bot-Pool
+        self.ampel_pool_row.set_subtitle(GLib.markup_escape_text(summary["pool_sub"]))
+        self._update_status_pill(self.ampel_pool_pill, *summary["pool_pill"])
+        self._ampel_fix_targets["pool"] = summary["pool_fix"]
+        self.ampel_pool_fix_btn.set_visible(summary["pool_state"] in ("warn", "error"))
+
         if hasattr(self, "ampel_checked_at_lbl"):
             if self._vault_check_clock_str:
                 self.ampel_checked_at_lbl.set_markup(
@@ -1583,6 +2223,8 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
                 self.ampel_checked_at_lbl.set_visible(True)
             else:
                 self.ampel_checked_at_lbl.set_visible(False)
+
+        self._refresh_storage_channels_banner()
         return False
 
     def _set_ampel_checking_state(self, running: bool) -> bool:
@@ -1594,105 +2236,629 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
                 self.ampel_check_spinner.stop()
         if hasattr(self, "ampel_refresh_btn"):
             self.ampel_refresh_btn.set_sensitive(not running)
+        if hasattr(self, "header_all_green_btn"):
+            self.header_all_green_btn.set_sensitive(not running)
         return False
 
-    def _schedule_silent_vault_sync_check(self) -> bool:
-        self._trigger_silent_vault_sync_check()
+    def _on_header_all_green_clicked(self, _btn: Gtk.Button) -> None:
+        if hasattr(self, "stack") and self.stack.get_visible_child_name() != "start":
+            self._go_to_step("start")
+        self._on_run_all_green_live_check(notify_toast=True)
+
+    def _handle_ampel_fix_action(self, row_key: str) -> None:
+        target = self._ampel_fix_targets.get(row_key)
+        if not target:
+            return
+        if target == "vault_sync":
+            self._on_vault_mismatch_banner_clicked(None)
+        elif target == "import_channels":
+            self._on_import_channels_from_catalog_banner_clicked(None)
+        elif target == "set_webhook":
+            self._on_admin_set_webhook(None)
+        elif target == "admin_waiting":
+            self._go_to_step("admin")
+            if hasattr(self, "adm_filter_btns") and "waiting" in self.adm_filter_btns:
+                self.adm_filter_btns["waiting"].set_active(True)
+            self.show_toast("Wartende Geräte gefiltert — klicke auf „Alle Wartenden versorgen“ oder direkt am Gerät.")
+        elif target == "admin_channels":
+            if not self.expert_mode_btn.get_active():
+                self.expert_mode_btn.set_active(True)
+            self._go_to_step("admin")
+            if hasattr(self, "adm_channels_list_exp"):
+                self.adm_channels_list_exp.set_expanded(True)
+            self.show_toast("In Schritt 5 unten Speicherkanäle & Bot-Pool prüfen oder aktivieren.")
+        elif target in ("keys", "cloudflare", "github", "import", "admin", "recovery", "offline"):
+            self._go_to_step(target)
+
+    def _fetch_d1_live_overview_quiet(self, repo_dir: str, db_name: str) -> dict:
+        """Runs one read-only D1 summary query quietly (with fallback if delivery_bots does not exist yet)."""
+        if not db_name or not repo_dir or not os.path.isdir(repo_dir):
+            return {"status": "error", "error": "Datenbank-Name oder Projekt-Ordner fehlt"}
+        now_ms = int(time.time() * 1000)
+        sql_full = (
+            "SELECT "
+            "(SELECT catalog_revision_id FROM system_meta WHERE id = 1) AS rev, "
+            "(SELECT current_key_version FROM system_meta WHERE id = 1) AS kv, "
+            "(SELECT COUNT(*) FROM media_catalog WHERE is_deleted = 0) AS catalog_cnt, "
+            "(SELECT COUNT(*) FROM media_sources WHERE is_deleted = 0) AS sources_cnt, "
+            "(SELECT COUNT(*) FROM allowed_users WHERE status = 'active') AS users_cnt, "
+            "(SELECT COUNT(*) FROM user_devices WHERE revoked_at IS NULL) AS devices_cnt, "
+            "(SELECT COUNT(*) FROM key_envelopes WHERE status = 'active') AS env_cnt, "
+            "(SELECT COUNT(*) FROM storage_channels) AS ch_total, "
+            "(SELECT COUNT(*) FROM storage_channels WHERE is_active = 1) AS ch_active, "
+            "(SELECT COUNT(*) FROM delivery_bots) AS bots_total, "
+            f"(SELECT COUNT(*) FROM delivery_bots WHERE is_active = 1 AND (flood_until IS NULL OR flood_until <= {now_ms})) AS bots_active, "
+            f"(SELECT COUNT(*) FROM delivery_bots WHERE is_active = 1 AND flood_until > {now_ms}) AS bots_flood;"
+        )
+        rc, out = self._exec_quiet_host(
+            ["npx", "-y", "wrangler", "d1", "execute", db_name, "--remote", "--json", "--command", sql_full],
+            repo_dir,
+            timeout=25,
+        )
+        if (rc != 0 or "[" not in out) and "no such table" in out.lower():
+            sql_compat = (
+                "SELECT "
+                "(SELECT catalog_revision_id FROM system_meta WHERE id = 1) AS rev, "
+                "(SELECT current_key_version FROM system_meta WHERE id = 1) AS kv, "
+                "(SELECT COUNT(*) FROM media_catalog WHERE is_deleted = 0) AS catalog_cnt, "
+                "(SELECT COUNT(*) FROM media_sources WHERE is_deleted = 0) AS sources_cnt, "
+                "(SELECT COUNT(*) FROM allowed_users WHERE status = 'active') AS users_cnt, "
+                "(SELECT COUNT(*) FROM user_devices WHERE revoked_at IS NULL) AS devices_cnt, "
+                "(SELECT COUNT(*) FROM key_envelopes WHERE status = 'active') AS env_cnt, "
+                "(SELECT COUNT(*) FROM storage_channels) AS ch_total, "
+                "(SELECT COUNT(*) FROM storage_channels WHERE is_active = 1) AS ch_active;"
+            )
+            rc, out = self._exec_quiet_host(
+                ["npx", "-y", "wrangler", "d1", "execute", db_name, "--remote", "--json", "--command", sql_compat],
+                repo_dir,
+                timeout=25,
+            )
+        if rc != 0 or "[" not in out:
+            warn_info = classify_cli_http_warning(out)
+            err_msg = warn_info[1] if warn_info else "wrangler d1 execute fehlgeschlagen"
+            return {"status": "error", "error": err_msg}
+        try:
+            arr = json.loads(out[out.find("[") :])
+            row = (arr[0].get("results") or [{}])[0]
+            size_bytes = int((arr[0].get("meta") or {}).get("size_after") or 0)
+            return {
+                "status": "ok",
+                "catalog_loaded": True,
+                "bots_loaded": True,
+                "rev": int(row.get("rev") or 0),
+                "kv": max(1, int(row.get("kv") or 1)),
+                "catalog_cnt": int(row.get("catalog_cnt") or 0),
+                "sources_cnt": int(row.get("sources_cnt") or 0),
+                "users_cnt": int(row.get("users_cnt") or 0),
+                "devices_cnt": int(row.get("devices_cnt") or 0),
+                "env_cnt": int(row.get("env_cnt") or 0),
+                "ch_total": int(row.get("ch_total") or 0),
+                "ch_active": int(row.get("ch_active") or 0),
+                "bots_total": int(row.get("bots_total") or 0),
+                "bots_active": int(row.get("bots_active") or 0),
+                "bots_flood": int(row.get("bots_flood") or 0),
+                "size_bytes": size_bytes,
+            }
+        except Exception as exc:
+            return {"status": "error", "error": f"JSON-Parsefehler: {exc}"}
+
+    def _apply_d1_stats_to_admin_rows(self, stats: dict) -> bool:
+        if not isinstance(stats, dict) or stats.get("status") != "ok":
+            return False
+        if not hasattr(self, "adm_stat_catalog_row"):
+            return False
+        size_bytes = int(stats.get("size_bytes") or 0)
+        size_mb = f"{size_bytes / (1024 * 1024):.1f} MB" if size_bytes > 0 else "unbekannt"
+        cat_txt = (
+            f"{int(stats.get('catalog_cnt', 0)):,} Filme/Serien · "
+            f"{int(stats.get('sources_cnt', 0)):,} Quellen · "
+            f"Revision #{int(stats.get('rev', 0)):,}"
+        ).replace(",", ".")
+        usr_txt = (
+            f"{int(stats.get('users_cnt', 0))} aktive Nutzer · "
+            f"{int(stats.get('devices_cnt', 0))} Geräte · "
+            f"Schlüssel v{int(stats.get('kv', 1))} ({int(stats.get('env_cnt', 0))} aktive Hüllen)"
+        )
+        ch_txt = (
+            f"{int(stats.get('ch_active', 0))}/{int(stats.get('ch_total', 0))} aktive Kanäle · "
+            f"{int(stats.get('bots_active', 0))} Pool-Bots aktiv · Datenbank-Größe: {size_mb}"
+        )
+        self.adm_stats_row.set_subtitle(
+            GLib.markup_escape_text(f"✅ Zuletzt aktualisiert um {time.strftime('%H:%M:%S')}")
+        )
+        self.adm_stat_catalog_row.set_subtitle(GLib.markup_escape_text(cat_txt))
+        self.adm_stat_users_row.set_subtitle(GLib.markup_escape_text(usr_txt))
+        self.adm_stat_channels_row.set_subtitle(GLib.markup_escape_text(ch_txt))
         return False
 
-    def _trigger_silent_vault_sync_check(self, notify_toast: bool = False, force: bool = False) -> None:
-        if self._vault_check_in_flight:
+    def _refresh_storage_channels_banner(self) -> bool:
+        if not hasattr(self, "storage_channels_banner"):
+            return False
+        ds = self._last_d1_stats if isinstance(self._last_d1_stats, dict) else {}
+        if ds.get("status") != "ok":
+            return False
+        ch_total = int(ds.get("ch_total") or 0)
+        if ch_total > 0:
+            self.storage_channels_banner.set_revealed(False)
+            return False
+
+        cat_path = detect_catalog_ndjson_path(
+            self.import_input_row.get_text().strip() if hasattr(self, "import_input_row") else "",
+            self.repo_dir_row.get_text().strip() if hasattr(self, "repo_dir_row") else "",
+        )
+        if cat_path:
+            if cat_path == self._cached_catalog_channels_path and self._cached_catalog_channels:
+                preview_ids = ", ".join(cid for cid, _ in self._cached_catalog_channels[:3])
+                more = len(self._cached_catalog_channels) - 3
+                extra = f" (+{more} weitere)" if more > 0 else ""
+                banner_txt = (
+                    f"Noch 0 Speicherkanäle in D1 — {len(self._cached_catalog_channels)} Kanal-ID(s) in "
+                    f"{Path(cat_path).name} erkannt: {preview_ids}{extra}"
+                )
+            else:
+                banner_txt = (
+                    f"Noch 0 Speicherkanäle in D1 (storage_channels) — {Path(cat_path).name} gefunden"
+                )
+                if not self._catalog_scan_in_flight:
+                    self._schedule_background_catalog_channel_preview(cat_path)
+        else:
+            banner_txt = "Noch 0 Speicherkanäle in D1 (storage_channels) — Kanäle aus catalog.ndjson übernehmen"
+
+        self.storage_channels_banner.set_title(GLib.markup_escape_text(banner_txt))
+        self.storage_channels_banner.set_button_label("Kanäle aus catalog.ndjson übernehmen")
+        self.storage_channels_banner.set_revealed(True)
+        return False
+
+    def _schedule_background_catalog_channel_preview(self, cat_path: str) -> None:
+        self._catalog_scan_in_flight = True
+
+        def _scan() -> None:
+            try:
+                found = scan_channel_ids_from_catalog(cat_path)
+                self._cached_catalog_channels = found
+                self._cached_catalog_channels_path = cat_path
+            except Exception:
+                pass
+            finally:
+                self._catalog_scan_in_flight = False
+                GLib.idle_add(self._refresh_storage_channels_banner)
+
+        threading.Thread(target=_scan, daemon=True).start()
+
+    def _on_import_channels_from_catalog_banner_clicked(self, _banner: Optional[Adw.Banner] = None) -> None:
+        cat_path = detect_catalog_ndjson_path(
+            self.import_input_row.get_text().strip() if hasattr(self, "import_input_row") else "",
+            self.repo_dir_row.get_text().strip() if hasattr(self, "repo_dir_row") else "",
+        )
+        if cat_path and os.path.isfile(cat_path):
+            self._scan_and_preview_catalog_channels_import(cat_path)
+            return
+
+        dlg = Gtk.FileDialog(title="catalog.ndjson für Kanal-Übernahme wählen")
+
+        def _on_picked(d: Gtk.FileDialog, res: Gio.AsyncResult) -> None:
+            try:
+                f = d.open_finish(res)
+                if not f:
+                    return
+                picked = f.get_path() or ""
+                if picked and os.path.isfile(picked):
+                    if hasattr(self, "import_input_row"):
+                        self.import_input_row.set_text(picked)
+                    self._scan_and_preview_catalog_channels_import(picked)
+            except Exception:
+                pass
+
+        dlg.open(self, None, _on_picked)
+
+    def _scan_and_preview_catalog_channels_import(self, cat_path: str) -> None:
+        self.show_toast(f"Durchsuche {Path(cat_path).name} nach Kanal-IDs…", timeout=3)
+
+        def _bg() -> None:
+            found = scan_channel_ids_from_catalog(cat_path)
+            self._cached_catalog_channels = found
+            self._cached_catalog_channels_path = cat_path
+            GLib.idle_add(self._present_catalog_channels_import_preview, cat_path, found)
+
+        threading.Thread(target=_bg, daemon=True).start()
+
+    def _present_catalog_channels_import_preview(self, cat_path: str, found: List[Tuple[str, int]]) -> bool:
+        fname = Path(cat_path).name
+        if not found:
+            dlg_empty = Adw.AlertDialog(
+                heading="Keine Kanal-IDs erkannt",
+                body="",
+            )
+            dlg_empty.set_body_use_markup(True)
+            dlg_empty.set_body(
+                GLib.markup_escape_text(
+                    f"In „{fname}“ wurden keine Telegram-Kanal-IDs (-100…, t.me/c/… oder channel_id/chat_id) gefunden. "
+                    "Du kannst deinen Speicherkanal in Schritt 5 manuell eintragen."
+                )
+            )
+            dlg_empty.add_response("close", "Schließen")
+            dlg_empty.add_response("admin", "Zu Schritt 5 springen")
+            dlg_empty.set_response_appearance("admin", Adw.ResponseAppearance.SUGGESTED)
+            dlg_empty.set_default_response("admin")
+            dlg_empty.set_close_response("close")
+
+            def _on_empty_resp(_d: Adw.AlertDialog, resp: str) -> None:
+                if resp == "admin":
+                    if not self.expert_mode_btn.get_active():
+                        self.expert_mode_btn.set_active(True)
+                    self._go_to_step("admin")
+
+            dlg_empty.connect("response", _on_empty_resp)
+            dlg_empty.present(self)
+            return False
+
+        channel_ids = [cid for cid, _ in found]
+        preview_lines = [
+            f"• {cid}  ({cnt:,} Treffer)".replace(",", ".")
+            for cid, cnt in found[:12]
+        ]
+        if len(found) > 12:
+            preview_lines.append(f"… und {len(found) - 12} weitere Kanal-IDs")
+
+        intro = (
+            f"Aus „{fname}“ wurden {len(found)} eindeutige Telegram-Kanal-ID(s) erkannt "
+            "und auf das kanonische -100…-Format normalisiert:"
+        )
+        footer = (
+            "Alle oben gezeigten Kanäle werden als aktive Speicherkanäle (role = 'storage') "
+            "in Cloudflare D1 (storage_channels) gespeichert."
+        )
+        body_markup = (
+            f"{GLib.markup_escape_text(intro)}\n\n"
+            f"<tt>{GLib.markup_escape_text(chr(10).join(preview_lines))}</tt>\n\n"
+            f"{GLib.markup_escape_text(footer)}"
+        )
+
+        dlg = Adw.AlertDialog(
+            heading="Kanäle aus catalog.ndjson übernehmen?",
+            body="",
+        )
+        dlg.set_body_use_markup(True)
+        dlg.set_body(body_markup)
+        dlg.add_response("cancel", "Abbrechen")
+        confirm_lbl = f"In D1 speichern ({len(channel_ids)} Kanal)" if len(channel_ids) == 1 else f"In D1 speichern ({len(channel_ids)} Kanäle)"
+        dlg.add_response("confirm", confirm_lbl)
+        dlg.set_response_appearance("confirm", Adw.ResponseAppearance.SUGGESTED)
+        dlg.set_default_response("confirm")
+        dlg.set_close_response("cancel")
+
+        def _on_resp(_d: Adw.AlertDialog, resp: str) -> None:
+            if resp == "confirm":
+                self._commit_catalog_channels_to_d1(channel_ids)
+
+        dlg.connect("response", _on_resp)
+        dlg.present(self)
+        return False
+
+    def _commit_catalog_channels_to_d1(self, channel_ids: List[str]) -> None:
+        repo_dir = self.repo_dir_row.get_text().strip()
+        db_name = self.db_name_row.get_text().strip()
+        sql_text, valid_ids = build_storage_channels_upsert_sql(channel_ids, role="storage", zone="eu-central")
+        if not valid_ids or not sql_text:
+            self.show_toast("Keine gültigen -100… Kanal-IDs zum Speichern vorhanden.")
+            return
+
+        def task() -> Tuple[bool, str]:
+            self._set_status(f"Speichere {len(valid_ids)} Speicherkanal/-kanäle in D1…", 0.35)
+            tmp_sql_path: Optional[Path] = None
+            try:
+                if len(valid_ids) <= 8:
+                    rc, out = self._exec_sync_host(
+                        ["npx", "-y", "wrangler", "d1", "execute", db_name, "--remote", "--command", sql_text],
+                        repo_dir,
+                    )
+                else:
+                    tmp_sql_path = Path(f"/tmp/teleport-storage-channels-{os.getpid()}-{int(time.time() * 1000)}.sql")
+                    tmp_sql_path.write_text(sql_text + "\n", encoding="utf-8")
+                    rc, out = self._exec_sync_host(
+                        ["npx", "-y", "wrangler", "d1", "execute", db_name, "--remote", f"--file={tmp_sql_path}"],
+                        repo_dir,
+                    )
+                if rc != 0:
+                    warn_info = classify_cli_http_warning(out)
+                    return False, (warn_info[1] if warn_info else "Speichern der Kanäle in D1 fehlgeschlagen.")
+            finally:
+                if tmp_sql_path is not None:
+                    try:
+                        tmp_sql_path.unlink(missing_ok=True)
+                    except Exception:
+                        pass
+
+            self._set_status("Lade aktualisierte Speicherkanäle aus D1…", 0.8)
+            rc2, out2 = self._exec_quiet_host(
+                [
+                    "npx", "-y", "wrangler", "d1", "execute", db_name, "--remote", "--json", "--command",
+                    "SELECT channel_id, role, zone, is_active, health_status, fail_count FROM storage_channels ORDER BY role, channel_id;",
+                ],
+                repo_dir,
+                timeout=20,
+            )
+            loaded_rows: Optional[List[dict]] = None
+            if rc2 == 0 and "[" in out2:
+                try:
+                    loaded_rows = json.loads(out2[out2.find("[") :])[0].get("results") or []
+                except Exception:
+                    loaded_rows = None
+
+            def _apply_ui() -> bool:
+                all_csv = ",".join(valid_ids[:20])
+                if hasattr(self, "adm_channel_id_row") and valid_ids:
+                    self.adm_channel_id_row.set_text(valid_ids[0])
+                if hasattr(self, "storage_channels_row") and not self.storage_channels_row.get_text().strip():
+                    self.storage_channels_row.set_text(all_csv)
+                if hasattr(self, "harvest_cache_row") and not self.harvest_cache_row.get_text().strip():
+                    self.harvest_cache_row.set_text(valid_ids[0])
+                self._save_step2_fields_to_vault()
+                if loaded_rows is not None and hasattr(self, "adm_channels_list_exp"):
+                    self._render_loaded_channels_ui(loaded_rows)
+                    if isinstance(self._last_d1_stats, dict) and self._last_d1_stats.get("catalog_loaded", True):
+                        self._apply_d1_stats_to_admin_rows(self._last_d1_stats)
+                else:
+                    if isinstance(self._last_d1_stats, dict) and self._last_d1_stats.get("status") == "ok":
+                        self._last_d1_stats["ch_total"] = max(int(self._last_d1_stats.get("ch_total") or 0), len(valid_ids))
+                        self._last_d1_stats["ch_active"] = max(int(self._last_d1_stats.get("ch_active") or 0), len(valid_ids))
+                    self._refresh_start_live_ampel()
+                return False
+
+            GLib.idle_add(_apply_ui)
+            return True, f"✅ {len(valid_ids)} Speicherkanal/-kanäle erfolgreich in D1 übernommen!"
+
+        self._run_background("Speicherkanäle aus catalog.ndjson übernehmen", task)
+
+    def _on_run_all_green_live_check(
+        self,
+        notify_toast: bool = True,
+        silent_startup: bool = False,
+        force: bool = False,
+    ) -> None:
+        if self._live_check_in_flight or self._vault_check_in_flight:
+            if notify_toast:
+                self.show_toast("Live-Check läuft bereits…")
             return
         now_mono = time.monotonic()
         if not force and now_mono < self._vault_check_backoff_until:
-            if notify_toast:
+            if not silent_startup and notify_toast:
                 rem_b = max(1, int(self._vault_check_backoff_until - now_mono))
                 self.show_toast(f"Cloudflare Free-Tier Schutzpause noch {rem_b} s aktiv.")
             return
-        min_gap = 3.0 if notify_toast else 15.0
-        if not force and (now_mono - self._vault_check_last_ts) < min_gap:
+        min_gap = 3.0 if notify_toast else 25.0
+        if not force and self._vault_check_last_ts > 0 and (now_mono - self._vault_check_last_ts) < min_gap:
+            if notify_toast:
+                self.show_toast("Live-Status wurde gerade erst geprüft (Free-Tier-Schutz aktiv).")
             return
+
         vault_dir = self.vault_dir_row.get_text().strip()
         worker_url = self.worker_url_row.get_text().strip().rstrip("/")
         admin_ids = self.admin_ids_row.get_text().strip()
-        if not worker_url.startswith("https://"):
-            self._last_vault_check_result = {"status": "skipped", "mismatch": False}
-            GLib.idle_add(self._refresh_start_live_ampel)
-            if notify_toast:
-                self.show_toast("Bitte zuerst in Schritt 2 eine gültige https:// Worker-URL eintragen.")
-            return
+        repo_dir = self.repo_dir_row.get_text().strip()
+        db_name = self.db_name_row.get_text().strip()
+        sec_local = load_vault_secrets_0600(vault_dir)
+        bot_token_local = (
+            self.bot_token_row.get_text().strip()
+            or sec_local.get("BOT_TOKEN")
+            or sec_local.get("TELEGRAM_BOT_TOKEN")
+            or ""
+        ).strip()
+        has_priv = (Path(vault_dir) / "admin_ed25519_private.key").is_file()
+        has_pub = (Path(vault_dir) / "admin_ed25519_public.key").is_file()
+
+        self._live_check_in_flight = True
         self._vault_check_in_flight = True
         self._vault_check_last_ts = now_mono
         GLib.idle_add(self._set_ampel_checking_state, True)
 
         def _worker() -> None:
             try:
-                res = check_vault_pubkey_against_worker(vault_dir, worker_url, admin_ids, timeout=6.0)
-                self._last_vault_check_result = res
-                self._vault_check_clock_str = time.strftime("%H:%M")
-                st = str(res.get("status") or "")
-                if st == "rate_limited":
-                    self._vault_check_backoff_until = time.monotonic() + 60.0
-                if st == "checked":
-                    if res.get("mismatch"):
-                        local_fp = str(res.get("local_fp") or "?")
-                        remote_fp = str(res.get("remote_fp") or "nicht gesetzt")
-                        src = str(res.get("source") or "/api/tma/vault/config")
-                        banner_txt = f"Vault-Schlüssel weicht vom Live-Worker ab (Lokal: {local_fp} ≠ Live: {remote_fp})"
+                results: Dict[str, object] = {}
 
-                        def _show_banner() -> bool:
-                            self.vault_mismatch_banner.set_title(GLib.markup_escape_text(banner_txt))
-                            self.vault_mismatch_banner.set_revealed(True)
-                            self._refresh_start_live_ampel()
-                            if notify_toast:
-                                self.show_toast("Abweichung erkannt — oben im Banner „Jetzt abgleichen“ wählen.")
-                            return False
+                def _job_health_and_vault() -> None:
+                    if not worker_url.startswith("https://"):
+                        results["health"] = {"status": "skipped", "ok": False}
+                        results["vault"] = {"status": "skipped", "mismatch": False}
+                        return
+                    h_res = check_worker_health_live(vault_dir, worker_url, timeout=6.0)
+                    results["health"] = h_res
+                    h_st = str(h_res.get("status") or "")
+                    if h_st == "rate_limited":
+                        self._vault_check_backoff_until = time.monotonic() + 60.0
+                        results["vault"] = {"status": "rate_limited", "http_code": 429, "mismatch": False, "source": "/health"}
+                        return
+                    if h_st == "ok" and h_res.get("admin_pubkey_fp") and has_pub:
+                        try:
+                            local_pub = normalize_admin_pubkey_b64u(
+                                (Path(vault_dir) / "admin_ed25519_public.key").read_text(encoding="utf-8")
+                            )
+                            local_fp = hashlib.sha256(local_pub.encode("utf-8")).hexdigest()[:12]
+                            remote_fp = str(h_res.get("admin_pubkey_fp") or "").strip().lower()
+                            results["vault"] = {
+                                "status": "checked",
+                                "source": "/health",
+                                "mismatch": remote_fp != local_fp,
+                                "local_pub": local_pub,
+                                "remote_pub": "",
+                                "local_fp": local_fp,
+                                "remote_fp": remote_fp,
+                            }
+                            return
+                        except Exception:
+                            pass
+                    if h_st in ("not_found", "d1_error", "unreachable", "auth_mismatch"):
+                        results["vault"] = {
+                            "status": h_st,
+                            "http_code": int(h_res.get("http_code") or 0),
+                            "mismatch": False,
+                            "source": "/health",
+                        }
+                        return
+                    v_res = check_vault_pubkey_against_worker(vault_dir, worker_url, admin_ids, timeout=6.0)
+                    if str(v_res.get("status") or "") == "rate_limited":
+                        self._vault_check_backoff_until = time.monotonic() + 60.0
+                    results["vault"] = v_res
 
-                        GLib.idle_add(_show_banner)
-                        self.append_log(f"⚠️ Auto-Check ({src}): {banner_txt}")
-                    else:
-                        def _hide_banner() -> bool:
-                            self.vault_mismatch_banner.set_revealed(False)
-                            self._refresh_start_live_ampel()
-                            if notify_toast:
-                                self.show_toast("Live-Worker erreichbar & Vault-Schlüssel synchron!")
-                            return False
+                def _job_d1_stats() -> None:
+                    has_wrangler_cfg = bool(
+                        repo_dir
+                        and (
+                            (Path(repo_dir) / "wrangler.jsonc").is_file()
+                            or (Path(repo_dir) / "wrangler.json").is_file()
+                            or (Path(repo_dir) / "wrangler.toml").is_file()
+                        )
+                    )
+                    if silent_startup and (not db_name or not has_wrangler_cfg):
+                        return
+                    results["d1"] = self._fetch_d1_live_overview_quiet(repo_dir, db_name)
 
-                        GLib.idle_add(_hide_banner)
-                elif st == "auth_mismatch":
-                    def _show_auth_banner() -> bool:
+                def _job_telegram_webhook() -> None:
+                    if not bot_token_local or not worker_url.startswith("https://"):
+                        return
+                    if not force and time.monotonic() < self._tg_webhook_backoff_until:
+                        return
+                    tg_res = check_telegram_webhook_live(bot_token_local, worker_url, timeout=5.0)
+                    if str(tg_res.get("status") or "") == "rate_limited":
+                        self._tg_webhook_backoff_until = time.monotonic() + float(tg_res.get("retry_after") or 60)
+                    results["telegram_webhook"] = tg_res
+
+                def _job_devices() -> None:
+                    if silent_startup:
+                        return
+                    if not worker_url.startswith("https://") or not has_priv:
+                        return
+                    rc_d, out_d = self._exec_quiet_host(
+                        ["npx", "tsx", "scripts/admin-ops.ts", "list-devices", "--worker-url", worker_url, "--vault-dir", vault_dir],
+                        repo_dir,
+                        timeout=25,
+                    )
+                    if rc_d == 0:
+                        try:
+                            results["directory"] = extract_json_object_from_output(out_d)
+                            results["directory_error"] = None
+                            return
+                        except Exception as exc:
+                            results["directory_error"] = f"Antwort unlesbar ({exc})"
+                            return
+                    warn_d = classify_cli_http_warning(out_d)
+                    results["directory_error"] = warn_d[1] if warn_d else "Admin-Abfrage fehlgeschlagen"
+
+                threads = [
+                    threading.Thread(target=_job_health_and_vault, daemon=True),
+                    threading.Thread(target=_job_d1_stats, daemon=True),
+                    threading.Thread(target=_job_telegram_webhook, daemon=True),
+                ]
+                if not silent_startup:
+                    threads.append(threading.Thread(target=_job_devices, daemon=True))
+                for t in threads:
+                    t.start()
+                for t in threads:
+                    t.join(timeout=28.0)
+
+                if isinstance(results.get("health"), dict):
+                    self._last_health_check_result = results["health"]  # type: ignore[assignment]
+                if isinstance(results.get("vault"), dict):
+                    self._last_vault_check_result = results["vault"]  # type: ignore[assignment]
+                if isinstance(results.get("d1"), dict):
+                    self._last_d1_stats = results["d1"]  # type: ignore[assignment]
+                if isinstance(results.get("telegram_webhook"), dict):
+                    self._last_telegram_webhook_result = results["telegram_webhook"]  # type: ignore[assignment]
+                if "directory_error" in results:
+                    self._last_directory_error = results.get("directory_error")  # type: ignore[assignment]
+                dir_obj = results.get("directory") if isinstance(results.get("directory"), dict) else None
+                self._vault_check_clock_str = time.strftime("%H:%M:%S")
+
+                def _apply_all() -> bool:
+                    v_res = self._last_vault_check_result if isinstance(self._last_vault_check_result, dict) else {}
+                    v_st = str(v_res.get("status") or "")
+                    if v_st == "checked" and v_res.get("mismatch"):
+                        lfp = str(v_res.get("local_fp") or "?")
+                        rfp = str(v_res.get("remote_fp") or "nicht gesetzt")
+                        self.vault_mismatch_banner.set_title(
+                            GLib.markup_escape_text(f"Vault-Schlüssel weicht vom Live-Worker ab (Lokal: {lfp} ≠ Live: {rfp})")
+                        )
+                        self.vault_mismatch_banner.set_revealed(True)
+                    elif v_st == "auth_mismatch":
                         self.vault_mismatch_banner.set_title(
                             GLib.markup_escape_text("Worker-Secrets weichen vom lokalen Tresor ab (HTTP 401/403)")
                         )
                         self.vault_mismatch_banner.set_revealed(True)
+                    elif v_st == "checked":
+                        self.vault_mismatch_banner.set_revealed(False)
+
+                    if isinstance(self._last_d1_stats, dict) and self._last_d1_stats.get("status") == "ok":
+                        self._apply_d1_stats_to_admin_rows(self._last_d1_stats)
+                    if dir_obj is not None:
+                        self._render_loaded_users_ui(dir_obj)
+                    else:
                         self._refresh_start_live_ampel()
-                        if notify_toast:
-                            self.show_toast("Secrets weichen ab (401/403) — oben im Banner „Jetzt abgleichen“ wählen.")
-                        return False
 
-                    GLib.idle_add(_show_auth_banner)
-                else:
-                    toast_map = {
-                        "not_found": "HTTP 404: Route nicht gefunden — Worker-URL prüfen oder in Schritt 2D deployen.",
-                        "rate_limited": "HTTP 429: Cloudflare Free-Tier-Limit erreicht — 60 s Pause aktiv.",
-                        "d1_error": "HTTP 503: Cloudflare D1-Datenbank fehlt oder kurz überlastet.",
-                    }
-                    msg_t = toast_map.get(st, "Live-Worker aktuell nicht erreichbar oder noch nicht konfiguriert.")
+                    if notify_toast:
+                        sec_now = load_vault_secrets_0600(vault_dir)
+                        has_bot_now = bool(
+                            self.bot_token_row.get_text().strip()
+                            or self.bot_username_row.get_text().strip()
+                            or sec_now.get("BOT_TOKEN")
+                            or sec_now.get("TELEGRAM_BOT_TOKEN")
+                            or self.cfg.get("bot_username")
+                        )
+                        sum_now = summarize_live_ampel(
+                            self._last_vault_check_result,
+                            self._last_directory_data,
+                            worker_url,
+                            has_pub,
+                            health_check=self._last_health_check_result,
+                            d1_stats=self._last_d1_stats,
+                            directory_error=self._last_directory_error,
+                            has_local_priv=has_priv,
+                            has_primary_bot=has_bot_now,
+                            telegram_webhook=self._last_telegram_webhook_result,
+                        )
+                        states = [
+                            sum_now["worker_state"],
+                            sum_now["vault_state"],
+                            sum_now["catalog_state"],
+                            sum_now["devices_state"],
+                            sum_now["pool_state"],
+                        ]
+                        ok_c = sum(1 for s in states if s == "ok")
+                        warn_c = sum(1 for s in states if s == "warn")
+                        err_c = sum(1 for s in states if s == "error")
+                        if ok_c == 5:
+                            self.show_toast("🟢 Alles grün! Alle 5 Live-Prüfungen bestanden.")
+                        else:
+                            parts = [f"{ok_c}/5 grün"]
+                            if warn_c:
+                                parts.append(f"{warn_c} Warnung(en)")
+                            if err_c:
+                                parts.append(f"{err_c} Fehler")
+                            self.show_toast("Live-Check: " + " · ".join(parts) + " — klicke rechts auf „Jetzt beheben“.")
+                    return False
 
-                    def _update_err() -> bool:
-                        self._refresh_start_live_ampel()
-                        if notify_toast:
-                            self.show_toast(msg_t)
-                        return False
-
-                    GLib.idle_add(_update_err)
+                GLib.idle_add(_apply_all)
             except Exception:
                 GLib.idle_add(self._refresh_start_live_ampel)
             finally:
+                self._live_check_in_flight = False
                 self._vault_check_in_flight = False
                 GLib.idle_add(self._set_ampel_checking_state, False)
 
         threading.Thread(target=_worker, daemon=True).start()
+
+    def _schedule_silent_vault_sync_check(self) -> bool:
+        self._on_run_all_green_live_check(notify_toast=False, silent_startup=True)
+        return False
+
+    def _trigger_silent_vault_sync_check(self, notify_toast: bool = False, force: bool = False) -> None:
+        if force:
+            self._vault_check_backoff_until = 0.0
+            self._tg_webhook_backoff_until = 0.0
+        self._on_run_all_green_live_check(
+            notify_toast=notify_toast,
+            silent_startup=(not notify_toast and not force),
+            force=force,
+        )
 
     # -------------------------------------------------------------------------
     # Navigation & UI Helpers
@@ -2043,8 +3209,10 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
         _, body = self._make_step_page("start", ("keys", "Los geht's: Schritt 1 →"))
 
         grp_ampel = Adw.PreferencesGroup(
-            title=GLib.markup_escape_text("Live-System-Ampel"),
-            description=GLib.markup_escape_text("Prüft Worker-Erreichbarkeit, Vault-Schlüssel-Abgleich und offenen Geräte-Handlungsbedarf auf einen Blick."),
+            title=GLib.markup_escape_text("Alles grün? — Live-System-Ampel"),
+            description=GLib.markup_escape_text(
+                "1-Klick-Live-Check: Worker /health, Vault-Admin-Key, D1-Katalog, Geräte-Warteschlange sowie Speicherkanäle & Bot-Pool."
+            ),
         )
         ampel_hdr_sfx = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8, valign=Gtk.Align.CENTER)
         self.ampel_checked_at_lbl = Gtk.Label()
@@ -2057,53 +3225,94 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
         self.ampel_check_spinner.set_visible(False)
         ampel_hdr_sfx.append(self.ampel_check_spinner)
 
-        self.ampel_refresh_btn = Gtk.Button(label="Jetzt prüfen")
-        self.ampel_refresh_btn.add_css_class("flat")
-        self.ampel_refresh_btn.set_tooltip_text("Live-Worker & Vault-Schlüssel jetzt erneut prüfen")
-        self.ampel_refresh_btn.connect("clicked", lambda _b: self._trigger_silent_vault_sync_check(notify_toast=True))
+        self.ampel_refresh_btn = Gtk.Button(label="Alles grün?")
+        self.ampel_refresh_btn.add_css_class("suggested-action")
+        self.ampel_refresh_btn.set_tooltip_text("Alle 5 Live-Prüfungen jetzt mit 1 Klick ausführen")
+        self.ampel_refresh_btn.connect("clicked", lambda _b: self._on_run_all_green_live_check(notify_toast=True))
         ampel_hdr_sfx.append(self.ampel_refresh_btn)
         grp_ampel.set_header_suffix(ampel_hdr_sfx)
 
+        def _make_ampel_fix_btn(row_key: str) -> Gtk.Button:
+            b = Gtk.Button(label="Jetzt beheben", valign=Gtk.Align.CENTER)
+            b.add_css_class("suggested-action")
+            b.set_visible(False)
+            b.set_tooltip_text("Direkt zum passenden Setup-Schritt springen")
+            b.connect("clicked", lambda _b, rk=row_key: self._handle_ampel_fix_action(rk))
+            return b
+
+        # 1. Worker /health (Latenz + D1-Status)
         self.ampel_worker_row = Adw.ActionRow(
-            title=GLib.markup_escape_text("Live-Worker"),
-            subtitle=GLib.markup_escape_text("Prüfe Verbindung…"),
+            title=GLib.markup_escape_text("1. Worker /health"),
+            subtitle=GLib.markup_escape_text("Prüfe Latenz & D1-Status…"),
         )
         self.ampel_worker_row.add_prefix(Gtk.Image.new_from_icon_name("network-server-symbolic"))
+        worker_sfx = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6, valign=Gtk.Align.CENTER)
         self.ampel_worker_pill = self._make_status_pill("Prüft…", "tp-pill-neutral")
-        self.ampel_worker_row.add_suffix(self.ampel_worker_pill)
+        self.ampel_worker_fix_btn = _make_ampel_fix_btn("worker")
+        worker_sfx.append(self.ampel_worker_pill)
+        worker_sfx.append(self.ampel_worker_fix_btn)
+        self.ampel_worker_row.add_suffix(worker_sfx)
         grp_ampel.add(self.ampel_worker_row)
 
+        # 2. Vault-Admin-Key-Match (Lokal vs. Live-Worker)
         self.ampel_vault_row = Adw.ActionRow(
-            title=GLib.markup_escape_text("Vault-Schlüssel-Abgleich"),
+            title=GLib.markup_escape_text("2. Vault-Admin-Key-Match"),
             subtitle=GLib.markup_escape_text("Vergleicht lokalen Tresor mit dem Live-Worker…"),
         )
         self.ampel_vault_row.add_prefix(Gtk.Image.new_from_icon_name("security-high-symbolic"))
         vault_sfx = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6, valign=Gtk.Align.CENTER)
         self.ampel_vault_pill = self._make_status_pill("Prüft…", "tp-pill-neutral")
-        self.ampel_sync_btn = Gtk.Button(label="Abgleichen")
-        self.ampel_sync_btn.add_css_class("suggested-action")
-        self.ampel_sync_btn.set_visible(False)
-        self.ampel_sync_btn.set_tooltip_text("Lokalen Vault-Schlüssel & Secrets jetzt mit dem Live-Worker abgleichen")
-        self.ampel_sync_btn.connect("clicked", lambda _b: self._on_vault_mismatch_banner_clicked(None))
+        self.ampel_vault_fix_btn = _make_ampel_fix_btn("vault")
         vault_sfx.append(self.ampel_vault_pill)
-        vault_sfx.append(self.ampel_sync_btn)
+        vault_sfx.append(self.ampel_vault_fix_btn)
         self.ampel_vault_row.add_suffix(vault_sfx)
         grp_ampel.add(self.ampel_vault_row)
 
+        # 3. D1-Katalogstand (Titelanzahl + aktuelle revision_id)
+        self.ampel_catalog_row = Adw.ActionRow(
+            title=GLib.markup_escape_text("3. D1-Katalogstand"),
+            subtitle=GLib.markup_escape_text("Klicke auf „Alles grün?“, um Titelanzahl & revision_id zu prüfen"),
+        )
+        self.ampel_catalog_row.add_prefix(Gtk.Image.new_from_icon_name("folder-videos-symbolic"))
+        catalog_sfx = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6, valign=Gtk.Align.CENTER)
+        self.ampel_catalog_pill = self._make_status_pill("Ungeprüft", "tp-pill-neutral")
+        self.ampel_catalog_fix_btn = _make_ampel_fix_btn("catalog")
+        catalog_sfx.append(self.ampel_catalog_pill)
+        catalog_sfx.append(self.ampel_catalog_fix_btn)
+        self.ampel_catalog_row.add_suffix(catalog_sfx)
+        grp_ampel.add(self.ampel_catalog_row)
+
+        # 4. Geräte & Freigabe-Warteschlange (Anzahl wartender Geräte hervorgehoben)
         self.ampel_devices_row = Adw.ActionRow(
-            title=GLib.markup_escape_text("Geräte & Schlüssel-Verteilung"),
-            subtitle=GLib.markup_escape_text("Wird beim Öffnen von Schritt 5 automatisch geladen"),
+            title=GLib.markup_escape_text("4. Geräte & Freigabe-Warteschlange"),
+            subtitle=GLib.markup_escape_text("Klicke auf „Alles grün?“, um wartende Geräte zu prüfen"),
         )
         self.ampel_devices_row.add_prefix(Gtk.Image.new_from_icon_name("system-users-symbolic"))
         dev_sfx = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6, valign=Gtk.Align.CENTER)
-        self.ampel_devices_pill = self._make_status_pill("Offen", "tp-pill-neutral")
-        b_open_cockpit = Gtk.Button(label="Cockpit →")
-        b_open_cockpit.add_css_class("flat")
-        b_open_cockpit.connect("clicked", lambda _b: self._go_to_step("admin"))
+        self.ampel_devices_pill = self._make_status_pill("Ungeprüft", "tp-pill-neutral")
+        self.ampel_devices_fix_btn = _make_ampel_fix_btn("devices")
+        self.ampel_devices_cockpit_btn = Gtk.Button(label="Cockpit →", valign=Gtk.Align.CENTER)
+        self.ampel_devices_cockpit_btn.add_css_class("flat")
+        self.ampel_devices_cockpit_btn.connect("clicked", lambda _b: self._go_to_step("admin"))
         dev_sfx.append(self.ampel_devices_pill)
-        dev_sfx.append(b_open_cockpit)
+        dev_sfx.append(self.ampel_devices_fix_btn)
+        dev_sfx.append(self.ampel_devices_cockpit_btn)
         self.ampel_devices_row.add_suffix(dev_sfx)
         grp_ampel.add(self.ampel_devices_row)
+
+        # 5. Speicherkanäle & Bot-Pool (X Kanäle · Y Bots aktiv)
+        self.ampel_pool_row = Adw.ActionRow(
+            title=GLib.markup_escape_text("5. Speicherkanäle & Bot-Pool"),
+            subtitle=GLib.markup_escape_text("Klicke auf „Alles grün?“, um Kanäle & Bots in D1 zu prüfen"),
+        )
+        self.ampel_pool_row.add_prefix(Gtk.Image.new_from_icon_name("network-workgroup-symbolic"))
+        pool_sfx = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6, valign=Gtk.Align.CENTER)
+        self.ampel_pool_pill = self._make_status_pill("Ungeprüft", "tp-pill-neutral")
+        self.ampel_pool_fix_btn = _make_ampel_fix_btn("pool")
+        pool_sfx.append(self.ampel_pool_pill)
+        pool_sfx.append(self.ampel_pool_fix_btn)
+        self.ampel_pool_row.add_suffix(pool_sfx)
+        grp_ampel.add(self.ampel_pool_row)
         body.append(grp_ampel)
 
         grp_check = Adw.PreferencesGroup(
@@ -3415,6 +4624,9 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
     def _on_import_input_changed(self, val: str) -> None:
         self.cfg["import_input_file"] = val
         save_config(self.cfg)
+        self._cached_catalog_channels = []
+        self._cached_catalog_channels_path = ""
+        self._refresh_storage_channels_banner()
 
     def _on_repo_dir_changed(self, val: str) -> None:
         self.cfg["repo_dir"] = val
@@ -4211,45 +5423,20 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
     def _on_admin_load_db_stats(self, _btn: Gtk.Button) -> None:
         repo_dir = self.repo_dir_row.get_text().strip()
         db_name = self.db_name_row.get_text().strip()
-        sql = (
-            "SELECT "
-            "(SELECT catalog_revision_id FROM system_meta WHERE id = 1) AS rev, "
-            "(SELECT current_key_version FROM system_meta WHERE id = 1) AS kv, "
-            "(SELECT COUNT(*) FROM media_catalog) AS catalog_cnt, "
-            "(SELECT COUNT(*) FROM media_sources) AS sources_cnt, "
-            "(SELECT COUNT(*) FROM allowed_users WHERE status = 'active') AS users_cnt, "
-            "(SELECT COUNT(*) FROM user_devices WHERE revoked_at IS NULL) AS devices_cnt, "
-            "(SELECT COUNT(*) FROM key_envelopes WHERE status = 'active') AS env_cnt, "
-            "(SELECT COUNT(*) FROM storage_channels WHERE is_active = 1) AS ch_cnt;"
-        )
 
         def task() -> Tuple[bool, str]:
-            rc, out = self._exec_sync_host(
-                ["npx", "-y", "wrangler", "d1", "execute", db_name, "--remote", "--json", "--command", sql],
-                repo_dir,
-            )
-            if rc != 0 or "[" not in out:
-                return False, "Datenbank-Überblick konnte nicht geladen werden."
-            try:
-                arr = json.loads(out[out.find("[") :])
-                row = arr[0]["results"][0]
-                size_bytes = int((arr[0].get("meta") or {}).get("size_after") or 0)
-                size_mb = f"{size_bytes / (1024 * 1024):.1f} MB" if size_bytes > 0 else "unbekannt"
-                cat_txt = f"{int(row.get('catalog_cnt', 0)):,} Filme/Serien · {int(row.get('sources_cnt', 0)):,} Quellen · Revision #{int(row.get('rev', 0)):,}".replace(",", ".")
-                usr_txt = f"{row.get('users_cnt', 0)} aktive Nutzer · {row.get('devices_cnt', 0)} Geräte · Schlüssel v{row.get('kv', 1)} ({row.get('env_cnt', 0)} aktive Hüllen)"
-                ch_txt = f"{row.get('ch_cnt', 0)} aktive Kanäle · Datenbank-Größe: {size_mb}"
+            stats = self._fetch_d1_live_overview_quiet(repo_dir, db_name)
+            if stats.get("status") != "ok":
+                return False, f"Datenbank-Überblick konnte nicht geladen werden ({stats.get('error') or 'unbekannt'})."
+            self._last_d1_stats = stats
 
-                def _apply_stats() -> bool:
-                    self.adm_stats_row.set_subtitle(f"✅ Zuletzt aktualisiert um {time.strftime('%H:%M:%S')}")
-                    self.adm_stat_catalog_row.set_subtitle(GLib.markup_escape_text(cat_txt))
-                    self.adm_stat_users_row.set_subtitle(GLib.markup_escape_text(usr_txt))
-                    self.adm_stat_channels_row.set_subtitle(GLib.markup_escape_text(ch_txt))
-                    return False
+            def _apply_stats() -> bool:
+                self._apply_d1_stats_to_admin_rows(stats)
+                self._refresh_start_live_ampel()
+                return False
 
-                GLib.idle_add(_apply_stats)
-                return True, "Datenbank-Überblick aktualisiert!"
-            except Exception as exc:
-                return False, f"Antwort konnte nicht gelesen werden: {exc}"
+            GLib.idle_add(_apply_stats)
+            return True, "Datenbank-Überblick aktualisiert!"
 
         self._run_background("Datenbank-Überblick laden", task)
 
@@ -5828,22 +7015,29 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
             _do_rotate,
         )
 
-    def _on_admin_set_webhook(self, _btn: Gtk.Button) -> None:
+    def _on_admin_set_webhook(self, _btn: Optional[Gtk.Button] = None) -> None:
         bot_tok = self.bot_token_row.get_text().strip()
         repo_dir = self.repo_dir_row.get_text().strip()
         vault_dir = self.vault_dir_row.get_text().strip()
-        worker_url = self.worker_url_row.get_text().strip()
+        worker_url = self.worker_url_row.get_text().strip().rstrip("/")
+        sec_local = load_vault_secrets_0600(vault_dir)
+        eff_tok = (bot_tok or sec_local.get("BOT_TOKEN") or sec_local.get("TELEGRAM_BOT_TOKEN") or "").strip()
         env_extra = {"TP_SETUP_BOT_TOKEN": bot_tok} if bot_tok else None
-        self._run_background(
-            "Telegram-Webhook aktivieren",
-            lambda: (
-                lambda r: (r[0] == 0, "Telegram-Webhook erfolgreich verbunden!" if r[0] == 0 else "Webhook-Aktivierung fehlgeschlagen.")
-            )(self._exec_sync_host(
+
+        def task() -> Tuple[bool, str]:
+            rc, _ = self._exec_sync_host(
                 ["npx", "tsx", "scripts/admin-ops.ts", "set-webhook", "--worker-url", worker_url, "--vault-dir", vault_dir],
                 repo_dir,
                 env_extra,
-            )),
-        )
+            )
+            if rc != 0:
+                return False, "Webhook-Aktivierung fehlgeschlagen."
+            if eff_tok and worker_url.startswith("https://"):
+                self._last_telegram_webhook_result = check_telegram_webhook_live(eff_tok, worker_url, timeout=5.0)
+                GLib.idle_add(self._refresh_start_live_ampel)
+            return True, "Telegram-Webhook erfolgreich verbunden!"
+
+        self._run_background("Telegram-Webhook aktivieren", task)
 
     def _render_loaded_channels_ui(self, rows: List[dict]) -> bool:
         for old in self._adm_channel_rows:
@@ -5894,6 +7088,31 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
                 self._adm_channel_rows.append(row)
 
         self.adm_channels_list_exp.set_expanded(True)
+        ch_total = len(rows)
+        ch_active = sum(1 for item in rows if int(item.get("is_active") or 0) == 1)
+        if isinstance(self._last_d1_stats, dict) and self._last_d1_stats.get("status") == "ok":
+            self._last_d1_stats["ch_total"] = ch_total
+            self._last_d1_stats["ch_active"] = ch_active
+        else:
+            self._last_d1_stats = {
+                "status": "ok",
+                "catalog_loaded": False,
+                "bots_loaded": False,
+                "rev": 0,
+                "kv": 1,
+                "catalog_cnt": 0,
+                "sources_cnt": 0,
+                "users_cnt": 0,
+                "devices_cnt": 0,
+                "env_cnt": 0,
+                "ch_total": ch_total,
+                "ch_active": ch_active,
+                "bots_total": 0,
+                "bots_active": 0,
+                "bots_flood": 0,
+                "size_bytes": 0,
+            }
+        self._refresh_start_live_ampel()
         return False
 
     def _on_admin_scan_channels_from_file(self, _btn: Gtk.Button) -> None:
@@ -6004,26 +7223,39 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
         )
 
     def _on_admin_add_storage_channel(self, _btn: Gtk.Button) -> None:
-        ch_id = self.adm_channel_id_row.get_text().strip()
+        raw_ch_id = self.adm_channel_id_row.get_text().strip()
+        ch_id = normalize_telegram_channel_id(raw_ch_id) or ""
         if not re.match(r"^-100\d{5,20}$", ch_id):
-            self.show_toast("Bitte eine gültige Kanal-ID eingeben (beginnt mit -100…).")
+            self.show_toast("Bitte eine gültige Kanal-ID eingeben (beginnt mit -100… oder positive Kanal-ID).")
             return
+        if ch_id != raw_ch_id:
+            self.adm_channel_id_row.set_text(ch_id)
         c_idx = self.adm_channel_role_row.get_selected()
         role = self.adm_channel_role_codes[c_idx] if 0 <= c_idx < len(self.adm_channel_role_codes) else "storage"
         repo_dir = self.repo_dir_row.get_text().strip()
         db_name = self.db_name_row.get_text().strip()
-        now_ms = int(time.time() * 1000)
-        sql = (
-            f"INSERT INTO storage_channels (channel_id, role, zone, account_slot, dc_id, is_active, health_status, fail_count, created_at) "
-            f"VALUES ('{ch_id}', '{role}', 'eu-central', 1, 2, 1, 'healthy', 0, {now_ms}) "
-            f"ON CONFLICT(channel_id) DO UPDATE SET role = excluded.role, is_active = 1, health_status = 'healthy';"
-        )
-        self._run_background(
-            f"Kanal {ch_id} ({role}) speichern",
-            lambda: (
-                lambda r: (r[0] == 0, f"Kanal {ch_id} als „{role}“ gespeichert!" if r[0] == 0 else "Speichern fehlgeschlagen.")
-            )(self._exec_sync_host(["npx", "-y", "wrangler", "d1", "execute", db_name, "--remote", "--command", sql], repo_dir)),
-        )
+        sql, _ = build_storage_channels_upsert_sql([ch_id], role=role, zone="eu-central")
+
+        def task() -> Tuple[bool, str]:
+            rc, _ = self._exec_sync_host(["npx", "-y", "wrangler", "d1", "execute", db_name, "--remote", "--command", sql], repo_dir)
+            if rc != 0:
+                return False, "Speichern fehlgeschlagen."
+            rc2, out2 = self._exec_quiet_host(
+                [
+                    "npx", "-y", "wrangler", "d1", "execute", db_name, "--remote", "--json", "--command",
+                    "SELECT channel_id, role, zone, is_active, health_status, fail_count FROM storage_channels ORDER BY role, channel_id;",
+                ],
+                repo_dir,
+                timeout=20,
+            )
+            if rc2 == 0 and "[" in out2:
+                try:
+                    GLib.idle_add(self._render_loaded_channels_ui, json.loads(out2[out2.find("[") :])[0].get("results") or [])
+                except Exception:
+                    pass
+            return True, f"Kanal {ch_id} als „{role}“ gespeichert!"
+
+        self._run_background(f"Kanal {ch_id} ({role}) speichern", task)
 
     def _on_capture_live_logs(self, _btn: Gtk.Button) -> None:
         self.log_toggle_btn.set_active(True)
@@ -6174,6 +7406,7 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
                 os.replace(str(pending_state), str(state_target))
             if existing_ckpt.is_file():
                 existing_ckpt.unlink()
+            GLib.idle_add(self._trigger_silent_vault_sync_check, False, True)
             return True, "Alle neuen Filme & Serien sicher verschlüsselt hochgeladen!"
 
         self._run_background("Verschlüsseln & Hochladen", task)
@@ -6319,6 +7552,16 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
                 self.adm_bots_list_exp.add_row(row)
                 self._adm_bot_rows.append(row)
         self.adm_bots_list_exp.set_expanded(True)
+        if isinstance(self._last_d1_stats, dict) and self._last_d1_stats.get("status") == "ok":
+            now_ms_b = int(time.time() * 1000)
+            self._last_d1_stats["bots_total"] = len(bots)
+            self._last_d1_stats["bots_active"] = sum(
+                1 for b in bots if int(b.get("is_active") or 0) == 1 and int(b.get("flood_until") or 0) <= now_ms_b
+            )
+            self._last_d1_stats["bots_flood"] = sum(
+                1 for b in bots if int(b.get("is_active") or 0) == 1 and int(b.get("flood_until") or 0) > now_ms_b
+            )
+            self._refresh_start_live_ampel()
         return False
 
     def _on_admin_list_bots(self, _btn: Optional[Gtk.Button] = None) -> None:

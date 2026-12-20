@@ -1669,8 +1669,39 @@ export class TelePortCatalogSyncEngine {
       this.hydrateFromNativeBridge();
     }
 
-    const reachable = await this.probeWorkerReachability();
-    if (!reachable) {
+    // 0-ms Stale-While-Revalidate: sofort UI über lokal entschlüsselten IndexedDB-Bestand informieren,
+    // noch BEVOR probeWorkerReachability() oder syncCatalogDelta() im Hintergrund starten.
+    if (typeof window !== 'undefined') {
+      try {
+        window.dispatchEvent(
+          new CustomEvent('tp:v1-catalog-hydrated', {
+            detail: {
+              ok: true,
+              catalogCount: this.catalogMap.size,
+              progressCount: this.progressMap.size,
+              watchlistCount: this.getActiveWatchlist().length,
+            },
+          })
+        );
+      } catch (_hydrEvErr) {}
+    }
+
+    const hasLocalKey = this.hasDecryptableLiveAppKey();
+    const wasIncomplete = Boolean(await this.getMetaValue<boolean>('catalog_sync_incomplete', false));
+    const savedCursorRev = Number(await this.getMetaValue<number>('catalog_cursor_rev', 0));
+    const lastDeltaSyncAt = Number(await this.getMetaValue<number>('last_delta_sync_at', 0));
+    const hasNativePaired = Boolean(this.isNativeBridgeActive() && nativeStatus?.paired);
+    const hasSyncAuth = Boolean(hasNativePaired || hasLocalKey || this.keyring.getSessionToken());
+    const DELTA_SYNC_BOOT_COOLDOWN_MS = 120_000;
+    const isFreshWithinCooldown = Boolean(
+      this.catalogMap.size > 0 &&
+        !wasIncomplete &&
+        lastDeltaSyncAt > 0 &&
+        Date.now() - lastDeltaSyncAt < DELTA_SYNC_BOOT_COOLDOWN_MS
+    );
+
+    if (this.isLocalZeroWorkerEnvironment()) {
+      this.workerReachable = false;
       return {
         ok: true,
         mode: 'local_offline',
@@ -1682,24 +1713,64 @@ export class TelePortCatalogSyncEngine {
       };
     }
 
+    // Cloudflare Worker Free Schutz: Bei frischem lokalem IndexedDB-Katalog innerhalb des
+    // 2-Minuten-SWR-Cooldowns weder /health noch /api/catalog/sync erneut aufrufen (0 Worker-Hits).
+    if (isFreshWithinCooldown) {
+      this.workerReachable = true;
+      if (this.keyring.hasUserPrivateKey() && this.keyring.getMeta().user_hash && !this.userStateSyncedOnce) {
+        void this.pullUserStateOnce().catch(() => {});
+      }
+      const cooldownResult: BootstrapCatalogResult = {
+        ok: true,
+        mode: 'online',
+        workerReachable: true,
+        features,
+        catalogCount: this.catalogMap.size,
+        progressCount: this.progressMap.size,
+        watchlistCount: this.getActiveWatchlist().length,
+      };
+      return cooldownResult;
+    }
+
     let syncResult: CatalogSyncResult | undefined;
-    try {
-      const hasLocalKey = this.hasDecryptableLiveAppKey();
-      const wasIncomplete = Boolean(await this.getMetaValue<boolean>('catalog_sync_incomplete', false));
-      const savedCursorRev = Number(await this.getMetaValue<number>('catalog_cursor_rev', 0));
-      if (
-        (this.isNativeBridgeActive() && nativeStatus?.paired) ||
-        hasLocalKey ||
-        this.keyring.getSessionToken()
-      ) {
+    if (hasSyncAuth) {
+      // Direkt Delta-Sync ausführen statt vorab ein separates GET /health zu verbrennen (spart 1 Worker-Request pro Start).
+      try {
         const shouldForceFull =
           !this.isNativeBridgeActive() &&
           hasLocalKey &&
           ((this.catalogMap.size === 0 && savedCursorRev > 0) || (this.catalogMap.size === 0 && wasIncomplete));
         syncResult = await this.syncCatalogDelta({ forceFull: shouldForceFull });
+      } catch (_err) {
+        // Non-fatal: local catalog remains usable
       }
-    } catch (_err) {
-      // Non-fatal: local catalog remains usable
+      if (syncResult && syncResult.offline) {
+        this.workerReachable = false;
+        return {
+          ok: true,
+          mode: 'local_offline',
+          workerReachable: false,
+          features,
+          catalogCount: this.catalogMap.size,
+          progressCount: this.progressMap.size,
+          watchlistCount: this.getActiveWatchlist().length,
+          syncResult,
+        };
+      }
+      this.workerReachable = true;
+    } else {
+      const reachable = await this.probeWorkerReachability();
+      if (!reachable) {
+        return {
+          ok: true,
+          mode: 'local_offline',
+          workerReachable: false,
+          features,
+          catalogCount: this.catalogMap.size,
+          progressCount: this.progressMap.size,
+          watchlistCount: this.getActiveWatchlist().length,
+        };
+      }
     }
 
     if (this.keyring.hasUserPrivateKey() && this.keyring.getMeta().user_hash) {
@@ -2148,6 +2219,8 @@ export class TelePortCatalogSyncEngine {
               epochRestartDepth + 1
             );
           }
+          await this.setMetaValue('last_delta_sync_at', Date.now());
+          this.workerReachable = true;
           this.emitSyncProgress({
             active: false,
             phase: 'done',
@@ -2494,10 +2567,24 @@ export class TelePortCatalogSyncEngine {
             totalEstimate: Math.max(this.catalogMap.size, lastTotalEstimate, lastHeadRev),
             percent: lastHeadRev > 0 ? Math.min(99, Math.round((cursorRev / lastHeadRev) * 100)) : 0,
             isInitialSync,
-            errorCode: null,
+            errorCode: 'KEY_ROTATION_PENDING',
             kcommitMismatchCount: 0,
-            errorMessage: '',
+            errorMessage: `Warte auf neue Freigabe (Key v${missingKeyVersion || 1}) im Setup Studio`,
           });
+          if (typeof window !== 'undefined' && typeof CustomEvent === 'function' && missingKeyVersion >= 1) {
+            try {
+              window.dispatchEvent(
+                new CustomEvent('tp:v1-key-rotation-pending', {
+                  detail: {
+                    requiredKeyVersion: missingKeyVersion,
+                    currentLocalKeyVersion: Number(this.keyring.getHighestSeenKeyVersion() || 0),
+                    source: 'catalog_sync',
+                    timestamp: Date.now(),
+                  },
+                })
+              );
+            } catch (_evErr) {}
+          }
           break;
         }
 
@@ -2588,10 +2675,14 @@ export class TelePortCatalogSyncEngine {
           const finalizeTasks: Promise<void>[] = [
             this.setMetaValue('catalog_sync_incomplete', decryptFailureCount > 0),
           ];
+          if (decryptFailureCount === 0) {
+            finalizeTasks.push(this.setMetaValue('last_delta_sync_at', Date.now()));
+          }
           if (canonicalHeadEtag && decryptFailureCount === 0) {
             savedEtag = canonicalHeadEtag;
             finalizeTasks.push(this.setMetaValue('catalog_etag', canonicalHeadEtag));
           }
+          this.workerReachable = true;
           await Promise.all(finalizeTasks);
           break;
         }
@@ -2679,7 +2770,7 @@ export class TelePortCatalogSyncEngine {
   ): DecryptedCatalogEntry[] {
     const mediaTypeFilter = opts.mediaType || 'all';
     const genreFilterNorm = opts.genre ? normalizeSearchText(opts.genre) : '';
-    const limit = Math.max(1, Math.min(10000, Number(opts.limit || 40)));
+    const limit = Math.max(1, Math.min(50000, Number(opts.limit || 40)));
     const offset = Math.max(0, Number(opts.offset || 0));
 
     // On Android/Fire TV WebView, prefer native SQLCipher FTS5 directly whenever the local SQLCipher DB
@@ -2790,8 +2881,10 @@ export class TelePortCatalogSyncEngine {
       if (!matchesNfkd && qDeTokens.length > 0) {
         matchesDe = true;
         for (let i = 0; i < qDeTokens.length; i++) {
-          const t = qDeTokens[i];
-          if (!searchDeBase.includes(t) && !(yearStr && yearStr === t) && !typeToken.includes(t)) {
+          const tDe = qDeTokens[i];
+          const tRaw = qTokens[i] || tDe;
+          const hitDe = searchDeBase.includes(tDe) || searchBase.includes(tDe) || searchBase.includes(tRaw);
+          if (!hitDe && !(yearStr && (yearStr === tDe || yearStr === tRaw)) && !typeToken.includes(tDe)) {
             matchesDe = false;
             break;
           }
@@ -2910,6 +3003,10 @@ export class TelePortCatalogSyncEngine {
     manifest: DecryptedSourcesManifest | null;
     selection: PreferredSourceSelection;
     error?: string;
+    errorCode?: string;
+    httpStatus?: number;
+    retryAfterSec?: number;
+    storageChannelsEmpty?: boolean;
   }> {
     await this.init();
 
@@ -3030,6 +3127,10 @@ export class TelePortCatalogSyncEngine {
     const raw = (await res.json().catch(() => null)) as {
       ok?: boolean;
       error?: string;
+      detail?: string;
+      retry_after_ms?: number;
+      retry_after_sec?: number;
+      storage_channels_empty?: boolean;
       media_id?: string;
       season?: number;
       episode?: number;
@@ -3042,6 +3143,12 @@ export class TelePortCatalogSyncEngine {
     } | null;
 
     if (!res.ok || !raw) {
+      const retryHeader = Number(res.headers.get('Retry-After') || 0);
+      const retrySec =
+        Number(raw?.retry_after_sec || 0) ||
+        (Number(raw?.retry_after_ms || 0) > 0 ? Math.ceil(Number(raw?.retry_after_ms) / 1000) : 0) ||
+        (Number.isFinite(retryHeader) && retryHeader > 0 ? Math.ceil(retryHeader) : 0);
+      const rawErrCode = String(raw?.error || (res.status === 429 ? 'RATE_LIMITED' : `HTTP_${res.status}`)).trim();
       return {
         ok: false,
         media_id: cleanMediaId,
@@ -3052,9 +3159,13 @@ export class TelePortCatalogSyncEngine {
         manifest: null,
         selection: { preferred: null, ordered: [], hasCryptedMirror: false, fallbackToUnencrypted: false },
         error: translateDeviceErrorToGerman(raw?.error || `Quellen konnten nicht geladen werden (HTTP ${res.status}).`),
+        errorCode: rawErrCode,
+        httpStatus: res.status,
+        retryAfterSec: retrySec > 0 ? retrySec : undefined,
       };
     }
 
+    const storageChannelsEmpty = Boolean(raw.storage_channels_empty);
     const candidateRows: RawEncryptedSourceRow[] = [];
     const listField = Array.isArray(raw.items)
       ? raw.items
@@ -3083,7 +3194,11 @@ export class TelePortCatalogSyncEngine {
         key_version: Number((raw.row || raw).key_version || this.keyring.getHighestSeenKeyVersion() || 1),
         manifest: null,
         selection: { preferred: null, ordered: [], hasCryptedMirror: false, fallbackToUnencrypted: false },
-        error: 'Keine verschlüsselten Stream-Quellen für diesen Titel gefunden.',
+        error: storageChannelsEmpty
+          ? translateDeviceErrorToGerman('STORAGE_CHANNELS_EMPTY')
+          : 'Keine verschlüsselten Stream-Quellen für diesen Titel gefunden.',
+        errorCode: storageChannelsEmpty ? 'STORAGE_CHANNELS_EMPTY' : 'NO_SOURCES_FOUND',
+        storageChannelsEmpty,
       };
     }
 
@@ -3200,6 +3315,7 @@ export class TelePortCatalogSyncEngine {
       key_version: primaryKv,
       manifest: combinedManifest,
       selection,
+      storageChannelsEmpty,
     };
   }
 
@@ -3366,6 +3482,7 @@ export class TelePortCatalogSyncEngine {
       this.progressMap.delete(legacyKey);
       await this.storage.delete(CATALOG_IDB_STORES.WATCH_PROGRESS, legacyKey);
     }
+    this.emitProgressUpdatedEvent();
     return record;
   }
 
@@ -3861,6 +3978,17 @@ export class TelePortCatalogSyncEngine {
         : canonicalRec;
     }
     return canonicalRec || legacyRec;
+  }
+
+  private emitProgressUpdatedEvent(): void {
+    if (typeof window === 'undefined') return;
+    try {
+      window.dispatchEvent(
+        new CustomEvent('tp:v1-progress-updated', {
+          detail: { progressCount: this.progressMap.size },
+        })
+      );
+    } catch (_e) {}
   }
 
   private emitWatchlistUpdatedEvent(): void {
@@ -4478,6 +4606,9 @@ export class TelePortCatalogSyncEngine {
     }
 
     this.userStateSyncedOnce = true;
+    if (progressMerged > 0) {
+      this.emitProgressUpdatedEvent();
+    }
     if (watchlistMerged > 0) {
       this.emitWatchlistUpdatedEvent();
     }

@@ -1427,6 +1427,150 @@ async function main() {
     console.log('[PASS] 7. BYO Config (/api/tma/vault/config returns 200 OK with tg_api_configured: false, api_id: null, api_hash: null)');
   }
 
+  // ==========================================================================
+  // TEST 8: Lifecycle & Streaming Hardening (STORAGE_CHANNELS_EMPTY + Cache Invalidation,
+  //         BOT_CHAT_NOT_STARTED bot_start_url, Vault Config WeakMap Cache, 403 DEVICE_REVOKED)
+  // ==========================================================================
+  {
+    const testDataChannel = '-1002000000001';
+    const testDataSlabId = '000102030405060708090a0b0c0d0e0f';
+
+    // 8a. Deactivate all storage channels via Admin CAS Batch -> invalidates WeakMap cache,
+    //     GET /api/media/:id/sources reports storage_channels_empty: true,
+    //     POST /api/v1/stream/request-slab fails fast with 403 STORAGE_CHANNELS_EMPTY (0 Telegram calls),
+    //     then reactivate via Admin CAS Batch -> storage_channels_empty flips back to false.
+    const curHead1 = sqlite
+      .prepare('SELECT catalog_revision_id, db_epoch_id FROM system_meta WHERE id = 1')
+      .get() as { catalog_revision_id: number; db_epoch_id: string };
+    const deactivateRes = await callWorker('POST', '/api/v1/admin/batch', {
+      adminSign: true,
+      body: {
+        expected_catalog_revision_id: curHead1.catalog_revision_id,
+        db_epoch_id: curHead1.db_epoch_id,
+        storage_channels: [
+          {
+            channel_id: testDataChannel,
+            role: 'storage',
+            zone: 'eu-central',
+            account_slot: 1,
+            dc_id: 2,
+            is_writable: 0,
+            is_active: 0,
+            health_status: 'degraded',
+          },
+        ],
+      },
+    });
+    assert.equal(deactivateRes.status, 200, 'Admin batch must deactivate storage channel');
+
+    const srcEmptyRes = await callWorker('GET', '/api/media/m_101/sources?season=0&episode=0', {
+      headers: { Authorization: `Bearer ${phoneToken}` },
+    });
+    assert.equal(srcEmptyRes.status, 200);
+    assert.equal(srcEmptyRes.json.storage_channels_empty, true, 'Empty storage_channels must be flagged on /api/media/:id/sources');
+    assert.ok(Number(srcEmptyRes.json.server_time_ms) > 0, 'server_time_ms must be present for clock-skew checks');
+
+    const tgBeforeEmptySlab = telegramCalls.length;
+    const emptySlabRes = await callWorker('POST', '/api/v1/stream/request-slab', {
+      headers: { Authorization: `Bearer ${phoneToken}` },
+      body: { slab_id: testDataSlabId, target_chat_id: userTgId, force_refresh: true },
+    });
+    assert.equal(emptySlabRes.status, 403);
+    assert.equal(emptySlabRes.json.error, 'STORAGE_CHANNELS_EMPTY');
+    assert.equal(telegramCalls.length, tgBeforeEmptySlab, 'STORAGE_CHANNELS_EMPTY must make 0 Telegram calls');
+
+    // Reactivate storage channel via Admin CAS Batch -> cache invalidation restores storage_channels_empty: false
+    const curHead2 = sqlite
+      .prepare('SELECT catalog_revision_id, db_epoch_id FROM system_meta WHERE id = 1')
+      .get() as { catalog_revision_id: number; db_epoch_id: string };
+    const reactivateRes = await callWorker('POST', '/api/v1/admin/batch', {
+      adminSign: true,
+      body: {
+        expected_catalog_revision_id: curHead2.catalog_revision_id,
+        db_epoch_id: curHead2.db_epoch_id,
+        storage_channels: [
+          {
+            channel_id: testDataChannel,
+            role: 'storage',
+            zone: 'eu-central',
+            account_slot: 1,
+            dc_id: 2,
+            is_writable: 1,
+            is_active: 1,
+            health_status: 'healthy',
+          },
+        ],
+      },
+    });
+    assert.equal(reactivateRes.status, 200, 'Admin batch must reactivate storage channel');
+
+    const srcActiveRes = await callWorker('GET', '/api/media/m_101/sources?season=0&episode=0', {
+      headers: { Authorization: `Bearer ${phoneToken}` },
+    });
+    assert.equal(srcActiveRes.status, 200);
+    assert.equal(srcActiveRes.json.storage_channels_empty, false, 'Reactivated storage channel must invalidate WeakMap cache');
+
+    // 8b. 403 BOT_CHAT_NOT_STARTED includes validated bot_username & bot_start_url with 0 Telegram calls
+    sqlite.prepare('UPDATE allowed_users SET started_bots_mask = 0 WHERE user_hash = ?').run(userHash);
+    const tgBeforeBotHint = telegramCalls.length;
+    const botHintRes = await callWorker('POST', '/api/v1/stream/request-slab', {
+      headers: { Authorization: `Bearer ${phoneToken}` },
+      body: { slab_id: testDataSlabId, target_chat_id: userTgId, force_refresh: true },
+    });
+    assert.equal(botHintRes.status, 403);
+    assert.equal(botHintRes.json.error, 'BOT_CHAT_NOT_STARTED');
+    assert.equal(botHintRes.json.bot_username, 'AuthMainBot');
+    assert.equal(botHintRes.json.bot_start_url, 'https://t.me/AuthMainBot?start=play');
+    assert.equal(telegramCalls.length, tgBeforeBotHint, 'BOT_CHAT_NOT_STARTED must make 0 Telegram calls');
+    sqlite.prepare('UPDATE allowed_users SET started_bots_mask = 3 WHERE user_hash = ?').run(userHash);
+
+    // 8c. /api/tma/vault/config WeakMap cache avoids repeating system_meta D1 reads
+    //     Invalidate via beacon-config update so the next GET is guaranteed to be a cache miss, then compare with 2nd GET.
+    const beaconReset = await callWorker('POST', '/api/v1/admin/beacon-config', {
+      adminSign: true,
+      body: { beacon_chat_id: '' },
+    });
+    assert.equal(beaconReset.status, 200);
+    const qBeforeCfg1 = d1.queryCount;
+    const cfgMissRes = await callWorker('GET', '/api/tma/vault/config', {
+      headers: { Authorization: `Bearer ${phoneToken}` },
+    });
+    const qCfg1 = d1.queryCount - qBeforeCfg1;
+    assert.equal(cfgMissRes.status, 200);
+    const qBeforeCfg2 = d1.queryCount;
+    const cfgHitRes = await callWorker('GET', '/api/tma/vault/config', {
+      headers: { Authorization: `Bearer ${phoneToken}` },
+    });
+    const qCfg2 = d1.queryCount - qBeforeCfg2;
+    assert.equal(cfgHitRes.status, 200);
+    assert.ok(qCfg2 < qCfg1, `Cached /api/tma/vault/config must run fewer D1 queries (${qCfg2} vs ${qCfg1})`);
+
+    // 8d. Revoked bound device gets 403 DEVICE_REVOKED (device_revoked: true) across catalog/envelopes/sources,
+    //     while unauthenticated callers still fail fast with 401 and 0 D1 queries.
+    const qBeforeUnauth = d1.queryCount;
+    const unauthSync = await callWorker('GET', '/api/catalog/sync?since_revision=0');
+    assert.equal(unauthSync.status, 401);
+    assert.equal(d1.queryCount - qBeforeUnauth, 0, 'Unauthenticated /api/catalog/sync must run 0 D1 queries');
+
+    sqlite
+      .prepare('UPDATE user_devices SET revoked_at = ? WHERE user_hash = ? AND device_id = ?')
+      .run(Date.now(), userHash, phoneDeviceId);
+
+    for (const ep of [
+      '/api/catalog/sync?since_revision=0',
+      `/api/v1/envelopes/self?device_id=${encodeURIComponent(phoneDeviceId)}`,
+      '/api/media/m_101/sources?season=0&episode=0',
+    ]) {
+      const revRes = await callWorker('GET', ep, {
+        headers: { Authorization: `Bearer ${phoneToken}` },
+      });
+      assert.equal(revRes.status, 403, `Revoked bound device must receive 403 on ${ep}`);
+      assert.equal(revRes.json.error, 'DEVICE_REVOKED', `Revoked bound device must return DEVICE_REVOKED on ${ep}`);
+      assert.equal(revRes.json.device_revoked, true, `Revoked bound device must set device_revoked: true on ${ep}`);
+    }
+    console.log('[PASS] 8. Lifecycle & Streaming Guards (STORAGE_CHANNELS_EMPTY + Cache Invalidation, bot_start_url, Vault Config WeakMap Cache, 403 DEVICE_REVOKED)');
+  }
+
   console.log('\nALL TELEPORT V1.4-FINAL WORKER-GUARDS & 0x02-PAIRING TESTS PASSED');
 }
 

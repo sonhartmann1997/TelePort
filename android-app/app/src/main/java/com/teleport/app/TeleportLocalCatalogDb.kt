@@ -112,7 +112,7 @@ class TeleportLocalCatalogDb(
     )
 
     data class DeltaSyncResult(
-        val status: String, // "up_to_date_304", "synced", "paused_low_storage", "unpaired", "clock_not_synced", "error"
+        val status: String, // "up_to_date_304", "synced", "pending_key_envelope", "paused_low_storage", "unpaired", "clock_not_synced", "error"
         val itemsUpserted: Int,
         val itemsDeleted: Int,
         val sourcesUpserted: Int,
@@ -124,7 +124,9 @@ class TeleportLocalCatalogDb(
         val hasMore: Boolean = false,
         val httpStatusCode: Int = 0,
         val errorCode: String? = null,
-        val botUsername: String? = null
+        val botUsername: String? = null,
+        val rotatedToKeyVersion: Int? = null,
+        val missingKeyVersion: Int? = null
     )
 
     class InsufficientStorageException(val availableBytes: Long) :
@@ -744,6 +746,8 @@ class TeleportLocalCatalogDb(
         var totalSourcesUpserted = 0
         var epochResetOccurred = false
         var envelopeRefreshAttempted = false
+        var rotatedToKeyVersion: Int? = null
+        var pendingMissingKeyVersion: Int? = null
         var pageCount = 0
         var lastHasMore = false
 
@@ -902,11 +906,39 @@ class TeleportLocalCatalogDb(
                 }
             }
 
+            val serverCurrentKeyVersion = bodyJson.optInt("current_key_version", 0)
             // Ensure we have all required key_version keys in TeleportKeystoreVault (1x refresh per sync run)
             if (!envelopeRefreshAttempted) {
-                val refreshed = ensureKeyVersionsAvailable(itemsArr, sourcesArr, origin)
-                if (refreshed) {
+                val kvCheck = try {
+                    ensureKeyVersionsAvailable(itemsArr, sourcesArr, origin, serverCurrentKeyVersion)
+                } catch (revokedEx: TeleportWorkerApiException) {
+                    val codeUpper = revokedEx.errorCode?.trim()?.uppercase()
+                    if (revokedEx.statusCode == 403 && (codeUpper == "DEVICE_REVOKED" || codeUpper == "DEVICE_OR_USER_REVOKED")) {
+                        return@withContext DeltaSyncResult(
+                            status = "error",
+                            itemsUpserted = totalUpserted,
+                            itemsDeleted = totalDeleted,
+                            sourcesUpserted = totalSourcesUpserted,
+                            epochResetTriggered = epochResetOccurred,
+                            dbEpochId = getSyncMeta().dbEpochId,
+                            cursor = CompositeCursor(cursorRev, cursorMediaId),
+                            totalCatalogCount = getTotalActiveCatalogCount(),
+                            errorMessage = "Dieses Gerät wurde abgemeldet.",
+                            hasMore = false,
+                            httpStatusCode = 403,
+                            errorCode = "DEVICE_REVOKED"
+                        )
+                    }
+                    KeyVersionCheckOutcome(attemptedRefresh = true)
+                }
+                if (kvCheck.attemptedRefresh) {
                     envelopeRefreshAttempted = true
+                }
+                if (kvCheck.rotatedToKeyVersion != null) {
+                    rotatedToKeyVersion = maxOf(rotatedToKeyVersion ?: 0, kvCheck.rotatedToKeyVersion)
+                }
+                if (kvCheck.missingKeyVersion != null) {
+                    pendingMissingKeyVersion = maxOf(pendingMissingKeyVersion ?: 0, kvCheck.missingKeyVersion)
                 }
             }
 
@@ -968,6 +1000,8 @@ class TeleportLocalCatalogDb(
                 // Stop without advancing cursor past the missing key_version row!
                 currentEtag = ""
                 val heldMeta = getSyncMeta()
+                val missingKv = batchOutcome.missingKeyVersion ?: pendingMissingKeyVersion
+                val kvLabel = if (missingKv != null && missingKv > 0) "Key v$missingKv" else "neuen Schlüssel"
                 return@withContext DeltaSyncResult(
                     status = "pending_key_envelope",
                     itemsUpserted = totalUpserted,
@@ -977,9 +1011,11 @@ class TeleportLocalCatalogDb(
                     dbEpochId = heldMeta.dbEpochId,
                     cursor = CompositeCursor(heldMeta.lastRevisionId, heldMeta.lastMediaId),
                     totalCatalogCount = getTotalActiveCatalogCount(),
-                    errorMessage = "Warte auf neuen Katalog-Schlüssel (key_version) – Cursor pausiert vor unentschlüsselbarer Zeile.",
+                    errorMessage = "Warte auf neue Freigabe ($kvLabel) im Setup Studio",
                     hasMore = true,
-                    errorCode = "KEY_VERSION_STALE"
+                    errorCode = "KEY_VERSION_STALE",
+                    rotatedToKeyVersion = rotatedToKeyVersion,
+                    missingKeyVersion = missingKv
                 )
             }
             if (batchOutcome.savedEtag.isNotBlank()) {
@@ -1012,6 +1048,24 @@ class TeleportLocalCatalogDb(
         }
 
         val finalMeta = getSyncMeta()
+        if (pendingMissingKeyVersion != null && pendingMissingKeyVersion > 0 && keystoreVault.getLiveAppKey(pendingMissingKeyVersion) == null) {
+            return@withContext DeltaSyncResult(
+                status = "pending_key_envelope",
+                itemsUpserted = totalUpserted,
+                itemsDeleted = totalDeleted,
+                sourcesUpserted = totalSourcesUpserted,
+                epochResetTriggered = epochResetOccurred,
+                dbEpochId = finalMeta.dbEpochId,
+                cursor = CompositeCursor(finalMeta.lastRevisionId, finalMeta.lastMediaId),
+                totalCatalogCount = getTotalActiveCatalogCount(),
+                errorMessage = "Warte auf neue Freigabe (Key v$pendingMissingKeyVersion) im Setup Studio",
+                hasMore = lastHasMore,
+                httpStatusCode = 200,
+                errorCode = "KEY_VERSION_STALE",
+                rotatedToKeyVersion = rotatedToKeyVersion,
+                missingKeyVersion = pendingMissingKeyVersion
+            )
+        }
         DeltaSyncResult(
             status = "synced",
             itemsUpserted = totalUpserted,
@@ -1022,7 +1076,8 @@ class TeleportLocalCatalogDb(
             cursor = CompositeCursor(finalMeta.lastRevisionId, finalMeta.lastMediaId),
             totalCatalogCount = getTotalActiveCatalogCount(),
             hasMore = lastHasMore,
-            httpStatusCode = 200
+            httpStatusCode = 200,
+            rotatedToKeyVersion = rotatedToKeyVersion
         )
     }
 
@@ -1209,45 +1264,69 @@ class TeleportLocalCatalogDb(
         )
     }
 
+    private data class KeyVersionCheckOutcome(
+        val attemptedRefresh: Boolean,
+        val rotatedToKeyVersion: Int? = null,
+        val missingKeyVersion: Int? = null
+    )
+
     private suspend fun ensureKeyVersionsAvailable(
         itemsArr: JSONArray,
         sourcesArr: JSONArray,
-        serverOrigin: String
-    ): Boolean {
+        serverOrigin: String,
+        serverCurrentKeyVersion: Int = 0
+    ): KeyVersionCheckOutcome {
         val currentKeys = keystoreVault.getAllLiveAppKeys()
-        var missingKeyVersion = false
+        val prevMaxKv = currentKeys.keys.maxOrNull() ?: 0
+        var highestMissingKv: Int? = null
         try {
+            if (serverCurrentKeyVersion >= 1 && !currentKeys.containsKey(serverCurrentKeyVersion)) {
+                highestMissingKv = serverCurrentKeyVersion
+            }
             for (i in 0 until itemsArr.length()) {
                 val item = itemsArr.optJSONObject(i) ?: continue
                 if (item.optInt("is_deleted", 0) != 0 || item.optBoolean("is_deleted", false) || item.optLong("deleted_at", 0L) > 0L) continue
                 val kv = item.optInt("key_version", 1)
-                if (!currentKeys.containsKey(kv)) {
-                    missingKeyVersion = true
-                    break
+                if (kv >= 1 && !currentKeys.containsKey(kv)) {
+                    highestMissingKv = maxOf(highestMissingKv ?: 0, kv)
                 }
             }
-            if (!missingKeyVersion) {
-                for (i in 0 until sourcesArr.length()) {
-                    val src = sourcesArr.optJSONObject(i) ?: continue
-                    if (src.optInt("is_deleted", 0) != 0 || src.optBoolean("is_deleted", false) || src.optLong("deleted_at", 0L) > 0L) continue
-                    val kv = src.optInt("key_version", 1)
-                    if (!currentKeys.containsKey(kv)) {
-                        missingKeyVersion = true
-                        break
-                    }
+            for (i in 0 until sourcesArr.length()) {
+                val src = sourcesArr.optJSONObject(i) ?: continue
+                if (src.optInt("is_deleted", 0) != 0 || src.optBoolean("is_deleted", false) || src.optLong("deleted_at", 0L) > 0L) continue
+                val kv = src.optInt("key_version", 1)
+                if (kv >= 1 && !currentKeys.containsKey(kv)) {
+                    highestMissingKv = maxOf(highestMissingKv ?: 0, kv)
                 }
             }
         } finally {
             currentKeys.values.forEach { Arrays.fill(it, 0.toByte()) }
         }
-        if (missingKeyVersion) {
+        if (highestMissingKv != null) {
             try {
                 val refreshed = authClient.refreshStaleKeyEnvelopes(serverOrigin)
                 refreshed.values.forEach { Arrays.fill(it, 0.toByte()) }
+            } catch (apiEx: TeleportWorkerApiException) {
+                val codeUpper = apiEx.errorCode?.trim()?.uppercase()
+                if (apiEx.statusCode == 403 && (codeUpper == "DEVICE_REVOKED" || codeUpper == "DEVICE_OR_USER_REVOKED")) {
+                    throw apiEx
+                }
             } catch (_e: Exception) {}
-            return true
+            val afterKeys = keystoreVault.getAllLiveAppKeys()
+            return try {
+                val afterMaxKv = afterKeys.keys.maxOrNull() ?: 0
+                val rotatedKv = if (afterMaxKv > prevMaxKv && prevMaxKv > 0) afterMaxKv else null
+                val stillMissing = if (!afterKeys.containsKey(highestMissingKv)) highestMissingKv else null
+                KeyVersionCheckOutcome(
+                    attemptedRefresh = true,
+                    rotatedToKeyVersion = rotatedKv,
+                    missingKeyVersion = stillMissing
+                )
+            } finally {
+                afterKeys.values.forEach { Arrays.fill(it, 0.toByte()) }
+            }
         }
-        return false
+        return KeyVersionCheckOutcome(attemptedRefresh = false)
     }
 
     private data class BatchApplyOutcome(
@@ -1257,7 +1336,8 @@ class TeleportLocalCatalogDb(
         val nextCursor: CompositeCursor,
         val nextSourcesRev: Long,
         val savedEtag: String,
-        val blockedByMissingKey: Boolean = false
+        val blockedByMissingKey: Boolean = false,
+        val missingKeyVersion: Int? = null
     )
 
     private fun applySyncBatchTransaction(
@@ -1281,6 +1361,7 @@ class TeleportLocalCatalogDb(
         var maxMediaIdAtRev = previousCursor.mediaId
         var maxSourcesRev = previousSourcesRev
         var blockedByMissingKey = false
+        var missingKeyVersion: Int? = null
 
         val db = writableDatabase
         db.beginTransaction()
@@ -1325,6 +1406,7 @@ class TeleportLocalCatalogDb(
                 if (appKey == null) {
                     // Key-Rotation-Schutz: Cursor NIEMALS über eine Zeile mit unbekannter key_version vorrücken!
                     blockedByMissingKey = true
+                    missingKeyVersion = keyVersion
                     break
                 }
 
@@ -1440,6 +1522,7 @@ class TeleportLocalCatalogDb(
 
                     if (isDeleted == 0 && encryptedSourcesB64u.isNotEmpty() && liveAppKeys[keyVersion] == null) {
                         blockedByMissingKey = true
+                        missingKeyVersion = keyVersion
                         break
                     }
 
@@ -1512,7 +1595,8 @@ class TeleportLocalCatalogDb(
                 nextCursor = nextCursor,
                 nextSourcesRev = maxSourcesRev,
                 savedEtag = effectiveEtag,
-                blockedByMissingKey = blockedByMissingKey
+                blockedByMissingKey = blockedByMissingKey,
+                missingKeyVersion = missingKeyVersion
             )
         } finally {
             db.endTransaction()

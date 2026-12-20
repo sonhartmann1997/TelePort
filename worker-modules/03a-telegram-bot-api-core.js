@@ -915,13 +915,29 @@
         idx++;
       }
 
+      const MAX_SINGLE_JOBS_PER_DRAIN = 8; // Cloudflare Free Worker 50-Subrequest-Schutzbudget
+      const sentSingleChatIds = new Set();
+      const deliveredSingleJobIds = [];
+      const deferredSingleJobIds = [];
+      let singleJobsAttempted = 0;
+
       for (const job of dueJobs) {
-        if (hitFloodWait429) break;
         if (handledJobIds.has(job.id)) continue;
+        const chatKey = String(job.chatId || "").trim();
         const safeLoopFlood = Number.isFinite(Number(antiSpamState.floodWaitUntil)) ? Number(antiSpamState.floodWaitUntil) : 0;
-        if (!forceImmediate && safeLoopFlood > Date.now()) {
-          break;
+        if (
+          hitFloodWait429 ||
+          (!forceImmediate && safeLoopFlood > Date.now()) ||
+          singleJobsAttempted >= MAX_SINGLE_JOBS_PER_DRAIN ||
+          (!forceImmediate && chatKey && sentSingleChatIds.has(chatKey))
+        ) {
+          if (job._d1Backed && !String(job.fileId || "").startsWith("sim_burst_")) {
+            deferredSingleJobIds.push(String(job.id));
+          }
+          continue;
         }
+        singleJobsAttempted += 1;
+        if (chatKey) sentSingleChatIds.add(chatKey);
         job.status = "sending";
         job.attempts = (job.attempts || 0) + 1;
         const startMs = Date.now();
@@ -995,14 +1011,9 @@
           if (antiSpamState.recentProcessed.length > 25) {
             antiSpamState.recentProcessed = antiSpamState.recentProcessed.slice(0, 25);
           }
-
-          try {
-            const db = await ensureD1Schema(env);
-            if (db) {
-              trackStat("d1Writes");
-              await db.prepare("DELETE FROM tg_anti_spam_queue WHERE job_id = ?").bind(job.id).run();
-            }
-          } catch (e) {}
+          if (job._d1Backed) {
+            deliveredSingleJobIds.push(String(job.id));
+          }
 
           if (typeof recordAndPruneWorkerActivityLog === "function") {
             await recordAndPruneWorkerActivityLog(env, {
@@ -1039,7 +1050,6 @@
                 ).bind(job.scheduledAt, encJobPayload, job.id).run();
               }
             } catch (_updErr) {}
-            if (hitFloodWait429) break;
           } else {
             antiSpamState.queue = antiSpamState.queue.filter(q => q.id !== job.id);
             antiSpamState.recentProcessed.unshift({
@@ -1053,14 +1063,42 @@
               completedAt: Date.now(),
               status: "failed"
             });
-            try {
-              const db = await ensureD1Schema(env);
-              if (db) {
-                await db.prepare("DELETE FROM tg_anti_spam_queue WHERE job_id = ?").bind(job.id).run();
-              }
-            } catch (e) {}
+            if (job._d1Backed) {
+              deliveredSingleJobIds.push(String(job.id));
+            }
           }
         }
+      }
+
+      // Gebündeltes D1-Cleanup (1 Subrequest statt N Einzel-DELETEs) + schnelle Lease-Freigabe für verschobene Jobs
+      if (deliveredSingleJobIds.length > 0 || deferredSingleJobIds.length > 0) {
+        try {
+          const db = await ensureD1Schema(env);
+          if (db) {
+            if (deliveredSingleJobIds.length > 0) {
+              const DEL_CHUNK = 80;
+              for (let off = 0; off < deliveredSingleJobIds.length; off += DEL_CHUNK) {
+                const part = deliveredSingleJobIds.slice(off, off + DEL_CHUNK);
+                const ph = part.map((_, i) => `?${i + 1}`).join(", ");
+                trackStat("d1Writes");
+                await db.prepare(`DELETE FROM tg_anti_spam_queue WHERE job_id IN (${ph})`).bind(...part).run();
+              }
+            }
+            if (deferredSingleJobIds.length > 0) {
+              const nextWakeAt = Math.max(
+                Date.now() + ANTI_SPAM_LIMITS.SINGLE_CHAT_MIN_INTERVAL_MS,
+                Number(antiSpamState.floodWaitUntil || 0)
+              );
+              const DEF_CHUNK = 80;
+              for (let off = 0; off < deferredSingleJobIds.length; off += DEF_CHUNK) {
+                const part = deferredSingleJobIds.slice(off, off + DEF_CHUNK);
+                const ph = part.map((_, i) => `?${i + 2}`).join(", ");
+                trackStat("d1Writes");
+                await db.prepare(`UPDATE tg_anti_spam_queue SET scheduled_at = ?1 WHERE job_id IN (${ph}) AND status = 'queued'`).bind(nextWakeAt, ...part).run();
+              }
+            }
+          }
+        } catch (_batchCleanupErr) {}
       }
 
       if (dueJobs.length > 0) {

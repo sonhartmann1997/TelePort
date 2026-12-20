@@ -298,7 +298,11 @@
         request,
         url,
         env,
-        { ok: false, error: "PAIRING_POLL_TIMESTAMP_OUT_OF_WINDOW" },
+        {
+          ok: false,
+          error: "PAIRING_POLL_TIMESTAMP_OUT_OF_WINDOW",
+          server_time_ms: now,
+        },
         401
       );
     }
@@ -537,18 +541,24 @@
       .bind(String(ticket.uh), String(ticket.did))
       .first();
 
-    if (
-      !row ||
-      row.status !== "active" ||
-      row.revoked_at !== null ||
-      (typeof tpV14IsDeviceRevoked === "function" &&
-        (await tpV14IsDeviceRevoked(rawDb, String(ticket.did))))
-    ) {
+    const isApkDeviceRevoked = Boolean(
+      (row && row.revoked_at !== null) ||
+        (typeof tpV14IsDeviceRevoked === "function" &&
+          (await tpV14IsDeviceRevoked(rawDb, String(ticket.did))))
+    );
+    if (!row || row.status !== "active" || isApkDeviceRevoked) {
       return tpV1JsonResponse(
         request,
         url,
         env,
-        { ok: false, error: "DEVICE_OR_USER_REVOKED" },
+        isApkDeviceRevoked
+          ? {
+              ok: false,
+              error: "DEVICE_REVOKED",
+              device_revoked: true,
+              detail: "Dieses Gerät wurde abgemeldet.",
+            }
+          : { ok: false, error: "DEVICE_OR_USER_REVOKED" },
         403
       );
     }
@@ -696,7 +706,7 @@
     }
     const caller = await tpV1ResolveAuthenticatedCaller(request, env, rawDb);
     if (!caller) {
-      return tpV1JsonResponse(request, url, env, { ok: false, error: "UNAUTHORIZED" }, 401);
+      return tpV1AuthRejectedResponse(request, url, env);
     }
     if (typeof countD1Subrequest === "function") countD1Subrequest();
     const res = await rawDb
@@ -766,7 +776,7 @@
     }
     const caller = await tpV1ResolveAuthenticatedCaller(request, env, rawDb, body);
     if (!caller) {
-      return tpV1JsonResponse(request, url, env, { ok: false, error: "UNAUTHORIZED" }, 401);
+      return tpV1AuthRejectedResponse(request, url, env);
     }
     if (caller.shadow_quarantine) {
       return tpV1JsonResponse(request, url, env, { ok: false, error: "ACCOUNT_RESTRICTED" }, 403);
@@ -866,7 +876,7 @@
     }
     const caller = await tpV1ResolveAuthenticatedCaller(request, env, rawDb);
     if (!caller) {
-      return tpV1JsonResponse(request, url, env, { ok: false, error: "UNAUTHORIZED" }, 401);
+      return tpV1AuthRejectedResponse(request, url, env);
     }
     const deviceId = String(
       caller.device_id ||
@@ -931,6 +941,9 @@
       });
     }
 
+    const hasCurrentKeyEnvelope = envRows.some(
+      (r) => Number(r.key_version) === Number(caller.current_key_version || 1)
+    );
     return tpV1JsonResponse(
       request,
       url,
@@ -943,6 +956,8 @@
         db_epoch_id: caller.db_epoch_id,
         current_key_version: caller.current_key_version,
         min_write_key_version: caller.min_write_key_version,
+        has_current_key_envelope: hasCurrentKeyEnvelope,
+        server_time_ms: Date.now(),
         wrapped_user_key_b64u: wrappedUserKey,
         envelopes: envRows,
       },
@@ -1000,7 +1015,13 @@
         request,
         url,
         env,
-        { ok: false, error: gate.error },
+        {
+          ok: false,
+          error: gate.error,
+          ...(gate.error === "ADMIN_TIMESTAMP_OUT_OF_WINDOW"
+            ? { server_time_ms: Date.now() }
+            : {}),
+        },
         gate.status
       );
     }
@@ -1439,6 +1460,9 @@
         }
 
         tpV1InvalidateCatalogHeadCache();
+        if (typeof tpV1InvalidateVaultMetaCache === "function") {
+          tpV1InvalidateVaultMetaCache(rawDb);
+        }
 
         return tpV1JsonResponse(request, url, env, {
           ok: true,
@@ -2131,6 +2155,12 @@
       if (table === "system_meta" || table === "media_catalog") {
         tpV1InvalidateCatalogHeadCache();
       }
+      if (table === "system_meta" && typeof tpV1InvalidateVaultMetaCache === "function") {
+        tpV1InvalidateVaultMetaCache(rawDb);
+      }
+      if (table === "storage_channels" && typeof tpV1InvalidateStorageChannelsEmptyCache === "function") {
+        tpV1InvalidateStorageChannelsEmptyCache(rawDb);
+      }
       return tpV1JsonResponse(request, url, env, {
         ok: true,
         table,
@@ -2154,6 +2184,9 @@
           .prepare("UPDATE system_meta SET beacon_chat_id = ?1, updated_at = ?2 WHERE id = 1")
           .bind(cleanBeacon, now),
       ]);
+      if (typeof tpV1InvalidateVaultMetaCache === "function") {
+        tpV1InvalidateVaultMetaCache(rawDb);
+      }
       return tpV1JsonResponse(request, url, env, {
         ok: true,
         beacon_chat_id: cleanBeacon,

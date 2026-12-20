@@ -85,6 +85,9 @@
             }
           }
         }
+        if (typeof renderTelePortLifecycleCardsIntoMountsClient === "function") {
+          try { renderTelePortLifecycleCardsIntoMountsClient(); } catch (_lcErr) {}
+        }
         if (typeof refreshAccountStatusDiagnosisMountClient === "function" && document.getElementById("tpAccountDiagMount")) {
           refreshAccountStatusDiagnosisMountClient();
         }
@@ -364,7 +367,7 @@
         }
       }
 
-      const TP_LOCAL_SEARCH_DEBOUNCE_MS = 150;
+      const TP_LOCAL_SEARCH_DEBOUNCE_MS = 180;
       const TP_CATALOG_RENDER_CHUNK_SIZE = 40;
 
       function getLocalTeleportCatalogCountClient() {
@@ -726,11 +729,17 @@
             typeof window.TelePortCatalog.getAllCatalogItems === "function" &&
             window.TelePortCatalog.getAllCatalogItems().length > 0
           ) {
-            const hasRenderedCards = Boolean(document.querySelector("#discoverGrid .card, #catalogGrid .card, .media-card"));
+            const hasRenderedCards = Boolean(document.querySelector("#resultsGridContainer .card, #discoverGrid .card, #catalogGrid .card, .media-card"));
             const hasMountedVipEmpty = Boolean(document.getElementById("tpVipEmptyLibraryCard"));
             if (!hasRenderedCards || hasMountedVipEmpty) {
               try { loadDiscover(state.type, state.genreId, state.mode, state.sort); } catch (_de) {}
             }
+          }
+          if (typeof window.renderQuickFilterPillsBarClient === "function") {
+            try { window.renderQuickFilterPillsBarClient(); } catch (_qfe) {}
+          }
+          if (typeof window.mountContinueWatchingRowClient === "function") {
+            try { window.mountContinueWatchingRowClient(); } catch (_cwe) {}
           }
           if (typeof rerenderMountedTgApiCredsCardsClient === "function") {
             try { rerenderMountedTgApiCredsCardsClient(); } catch (_e) {}
@@ -744,9 +753,17 @@
             try { syncWishlistFromTelePortV1Client(); } catch (_e) {}
           }
         });
+        window.addEventListener("tp:v1-progress-updated", () => {
+          if (typeof window.mountContinueWatchingRowClient === "function") {
+            try { window.mountContinueWatchingRowClient(); } catch (_cwe) {}
+          }
+        });
         window.addEventListener("tp:v1-tg-api-creds-changed", () => {
           if (typeof rerenderMountedTgApiCredsCardsClient === "function") {
             try { rerenderMountedTgApiCredsCardsClient(); } catch (_e) {}
+          }
+          if (typeof refreshDirectPlayButtonsApiKeyStateClient === "function") {
+            try { refreshDirectPlayButtonsApiKeyStateClient(); } catch (_e) {}
           }
           refreshTeleportStatusAmpelBannerClient();
         });
@@ -758,6 +775,9 @@
           if (typeof rerenderMountedTgApiCredsCardsClient === "function") {
             try { rerenderMountedTgApiCredsCardsClient(); } catch (_e) {}
           }
+          if (typeof refreshDirectPlayButtonsApiKeyStateClient === "function") {
+            try { refreshDirectPlayButtonsApiKeyStateClient(); } catch (_e) {}
+          }
           refreshTeleportStatusAmpelBannerClient();
         };
         const _prevTpOnNativeStatusChanged = window.__tpOnNativeStatusChanged;
@@ -767,6 +787,9 @@
           }
           if (typeof rerenderMountedTgApiCredsCardsClient === "function") {
             try { rerenderMountedTgApiCredsCardsClient(); } catch (_e) {}
+          }
+          if (typeof refreshDirectPlayButtonsApiKeyStateClient === "function") {
+            try { refreshDirectPlayButtonsApiKeyStateClient(); } catch (_e) {}
           }
           refreshTeleportStatusAmpelBannerClient();
         };

@@ -1072,6 +1072,7 @@
                   (st.airDate ? '<span class="stream-meta-pill">📅 ' + esc(st.airDate) + '</span>' : '') +
                   (st.runtime > 0 ? '<span class="stream-meta-pill">⏱️ ' + Number(st.runtime) + ' Min.</span>' : '') +
                   (st.voteAverage > 0 ? '<span class="stream-meta-pill tags">⭐ ' + Number(st.voteAverage).toFixed(1) + '</span>' : '') +
+                  ((typeof isBotDeliverySentInSessionClient === "function" && isBotDeliverySentInSessionClient(activeFid, "s_" + Number(st.seriesId) + "_" + Number(st.season) + "_" + Number(st.episode))) ? '<span class="tp-bot-sent-badge" data-tp-sent-badge="1">✓ Gesendet</span>' : '') +
                   '<span class="ep-progress-badge">👁️ Als gesehen markiert</span>' +
                 '</div>' +
 
@@ -1084,9 +1085,16 @@
                 '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">' +
                   '<div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center">' +
                     ((vipAllowed && activeFid) ? (
-                      '<button type="button" id="epStoryPlayBtn" class="' + (isActiveFileRar ? 'btn amber' : 'btn-stream-clean') + '" ' + (isActiveFileRar ? 'data-archive="1" ' : (isV1EpStoryBtn ? 'data-tpv1-direct-play="1" ' : '')) + 'data-fid="' + esc(activeFid) + '" data-title="' + esc((state.activeDetails?.title || 'Serie') + ' ' + epCode + ' - ' + st.epName) + '" data-qual="' + esc(activeQual) + '" data-sid="' + Number(st.seriesId) + '" data-sn="' + Number(st.season) + '" data-en="' + Number(st.episode) + '" data-epname="' + esc(st.epName) + '" data-size="' + esc(activeSizeStr) + '" data-tags="' + esc(activeVerLbl) + '" onclick="closeSubModalOverlayClient();requestTelegramStreamFromBtn(this)">' +
-                        (isActiveFileRar ? '📦 RAR senden' : (isV1EpStoryBtn ? ('▶ Direkt abspielen (' + esc(activeQual) + ')') : ('▶ Stream senden (' + esc(activeQual) + ')'))) +
-                      '</button>'
+                      ((isActiveFileRar || (typeof isRealBotSendableFileClient === "function" ? isRealBotSendableFileClient(activeFile) : !activeFid.startsWith("tpv1:"))) ? (
+                        '<button type="button" id="epStoryPlayBtn" class="' + (isActiveFileRar ? 'btn amber' : 'btn-stream-clean is-bot-send') + '" ' + (isActiveFileRar ? 'data-archive="1" ' : '') + 'data-bot-send-btn="1" data-delivery-mode="bot" data-fid="' + esc(activeFid) + '" data-title="' + esc((state.activeDetails?.title || 'Serie') + ' ' + epCode + ' - ' + st.epName) + '" data-qual="' + esc(activeQual) + '" data-sid="' + Number(st.seriesId) + '" data-sn="' + Number(st.season) + '" data-en="' + Number(st.episode) + '" data-epname="' + esc(st.epName) + '" data-size="' + esc(activeSizeStr) + '" data-tags="' + esc(activeVerLbl) + '" onclick="closeSubModalOverlayClient();requestTelegramStreamFromBtn(this)">' +
+                          (isActiveFileRar ? '📦 RAR senden' : ('▶ Senden (' + esc(activeQual) + ')')) +
+                        '</button>'
+                      ) : '') +
+                      (isV1EpStoryBtn ? (
+                        '<button type="button" id="epStoryDirectPlayBtn" class="btn-stream-clean is-direct-play' + ((typeof hasTelePortDirectPlayApiKeysClient === "function" && !hasTelePortDirectPlayApiKeysClient()) ? ' is-direct-needs-key' : '') + '" data-tpv1-direct-play="1" data-delivery-mode="direct" data-fid="' + esc(activeFid) + '" data-title="' + esc((state.activeDetails?.title || 'Serie') + ' ' + epCode + ' - ' + st.epName) + '" data-qual="' + esc(activeQual) + '" data-sid="' + Number(st.seriesId) + '" data-sn="' + Number(st.season) + '" data-en="' + Number(st.episode) + '" data-epname="' + esc(st.epName) + '" data-size="' + esc(activeSizeStr) + '" data-tags="' + esc(activeVerLbl) + '" onclick="closeSubModalOverlayClient();requestTelegramStreamFromBtn(this)">' +
+                          '▶ Direkt abspielen (' + esc(activeQual) + ')' +
+                        '</button>'
+                      ) : '')
                     ) : '') +
                     '<button type="button" class="btn" aria-pressed="' + (isSavedEp ? 'true' : 'false') + '" data-ep-story-save-key="' + storyEpSaveKey + '" onclick="toggleEpisodeSave(' + Number(st.seriesId) + ',' + Number(st.season) + ',' + Number(st.episode) + ')">' +
                       (isSavedEp ? '✓ Gemerkt' : '🔖 Folge merken') +

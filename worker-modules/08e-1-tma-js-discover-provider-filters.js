@@ -807,10 +807,14 @@
             return uniq.join(",");
           };
           const platNormFn = typeof normalizePlatformIdClient === "function" ? normalizePlatformIdClient : null;
+          const quick4k = Boolean(s.quickFilter4k);
+          const quickDe = Boolean(s.quickFilterDe);
           const parts = [
             filtersActive ? "1" : "0",
             showUnreleased ? "1" : "0",
             onlyVipStreams ? "1" : "0",
+            quick4k ? "1" : "0",
+            quickDe ? "1" : "0",
             normArr(s.includedFsk),
             normArr(s.excludedFsk),
             normArr(s.includedGenres),
@@ -822,7 +826,7 @@
             normArr(s.includedPlatforms, platNormFn),
             normArr(s.excludedPlatforms, platNormFn)
           ];
-          if (parts[0] === "1" && parts[1] === "0" && parts[2] === "0" && parts.slice(3).every(x => x === "")) {
+          if (parts[0] === "1" && parts[1] === "0" && parts[2] === "0" && parts[3] === "0" && parts[4] === "0" && parts.slice(5).every(x => x === "")) {
             return "def";
           }
           const str = parts.join("|");
@@ -1865,12 +1869,17 @@
           s.includedFsk = []; s.excludedFsk = [];
           s.showUnreleased = false;
           s.onlyVipStreams = false;
+          s.quickFilter4k = false;
+          s.quickFilterDe = false;
           state.newReleaseSource = "all";
           state.genreId = "all";
           state.currentCompanyId = null;
           state.currentCompanyName = "";
           state.sort = "default";
           syncSearchGenreSelectDom();
+          if (typeof window.renderQuickFilterPillsBarClient === "function") {
+            try { window.renderQuickFilterPillsBarClient(); } catch (_qfe) {}
+          }
         }
         s.filtersActive = true;
         window._tpLocalFilterSeq = (Number(window._tpLocalFilterSeq || 0) + 1);
@@ -2301,9 +2310,13 @@
           }
         };
 
-        // 1. ZERO-KNOWLEDGE-VORRANG: Wenn VIP-Streams aktiv ist und der lokale E2E-Katalog entschlüsselt vorliegt,
-        // filtere strikt lokal im Browser gegen entschlüsselte Titel mit Stream-Quellen (0 Worker-Anfragen!).
-        if (isOnlyVipDiscover && !state.currentCompanyId && localV1CatalogCount > 0) {
+        // 1. ZERO-KNOWLEDGE-VORRANG: Wenn VIP-Streams oder lokale 4K-/Deutsch-Quick-Filter aktiv sind und der lokale E2E-Katalog entschlüsselt vorliegt,
+        // filtere strikt lokal im Browser gegen entschlüsselte Titel (0 Worker-Anfragen!).
+        const hasLocalQuickFilterDiscover = Boolean(
+          !bypass && state && state.settings && (state.settings.quickFilter4k || state.settings.quickFilterDe)
+        );
+        if ((isOnlyVipDiscover || hasLocalQuickFilterDiscover) && !state.currentCompanyId && localV1CatalogCount > 0) {
+          window._tpSwrLocalBootRendered = false;
           const localVipPage = getV1DiscoverPageClient();
           state._v1OnlyDiscoverMode = true;
           applyDiscoverResponseToDom({
@@ -2314,6 +2327,7 @@
             totalResults: localVipPage.totalResults,
             hasMore: localVipPage.hasMore
           }, jumpToCards, localVipPage);
+          if (typeof dismissBootSplashscreen === "function") dismissBootSplashscreen();
           return;
         }
 
@@ -2393,11 +2407,42 @@
 
         let swrRenderedSig = "";
         if (swrHit && !swrHit.isFresh && swrHit.data && Array.isArray(swrHit.data.items) && swrHit.data.items.length > 0) {
+          window._tpSwrLocalBootRendered = false;
           // Instant-Start aus persistentem Browser-Cache (SWR): sofort rendern ohne Skeletons, danach still im Hintergrund auffrischen
           const swrMerged = getMergedDiscoverItemsWithTelePortV1Client(swrHit.data.items);
           swrRenderedSig = swrMerged.map(it => it && it.id).join(",");
           applyDiscoverResponseToDom(swrHit.data, jumpToCards);
+          if (typeof dismissBootSplashscreen === "function") dismissBootSplashscreen();
+        } else if (pageNum === 1 && !bypass && !state.currentCompanyId && !isInstantFromCache && localV1CatalogCount > 0) {
+          // 0-ms Stale-While-Revalidate aus lokal entschlüsseltem IndexedDB-Katalog:
+          // Falls tp:v1-catalog-hydrated bereits exakt diese lokale Seite gerendert hat, doppeltes DOM-Rendering vermeiden!
+          const alreadyRenderedSameBoot = Boolean(
+            window._tpSwrLocalBootRendered &&
+            Array.isArray(state.items) &&
+            state.items.length > 0 &&
+            document.querySelector("#resultsGridContainer .card")
+          );
+          window._tpSwrLocalBootRendered = false;
+          if (alreadyRenderedSameBoot) {
+            swrRenderedSig = state.items.map(it => it && it.id).join(",");
+            if (typeof dismissBootSplashscreen === "function") dismissBootSplashscreen();
+          } else {
+            const swrLocalPage = getV1DiscoverPageClient();
+            if (swrLocalPage && Array.isArray(swrLocalPage.items) && swrLocalPage.items.length > 0) {
+              swrRenderedSig = swrLocalPage.items.map(it => it && it.id).join(",");
+              applyDiscoverResponseToDom({
+                ok: true,
+                items: [],
+                rawCount: 0,
+                totalPages: swrLocalPage.totalPages,
+                totalResults: swrLocalPage.totalResults,
+                hasMore: swrLocalPage.hasMore
+              }, jumpToCards, swrLocalPage);
+              if (typeof dismissBootSplashscreen === "function") dismissBootSplashscreen();
+            }
+          }
         } else if (!isInstantFromCache) {
+          window._tpSwrLocalBootRendered = false;
           const existingGrid = document.getElementById("resultsGridContainer");
           if (existingGrid) {
             tpMountSafeTemplateClient(existingGrid, buildSkeletonCardsHtml());

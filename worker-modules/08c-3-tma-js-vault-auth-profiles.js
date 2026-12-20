@@ -225,6 +225,35 @@
         };
       }
 
+      function hasTelePortDirectPlayApiKeysClient() {
+        try {
+          const st = getTgApiCredsStatusClient();
+          return Boolean(st && (st.source === "custom" || st.source === "server"));
+        } catch (_e) {
+          return false;
+        }
+      }
+
+      function refreshDirectPlayButtonsApiKeyStateClient() {
+        const hasKeys = hasTelePortDirectPlayApiKeysClient();
+        const btns = document.querySelectorAll('[data-tpv1-direct-play="1"]');
+        for (let i = 0; i < btns.length; i++) {
+          const btn = btns[i];
+          if (!btn || btn.getAttribute("aria-busy") === "true") continue;
+          btn.classList.toggle("is-direct-needs-key", !hasKeys);
+          const hasUt = btn.getAttribute("data-has-ut") === "1";
+          const utSuffix = hasUt ? " + UT" : "";
+          btn.setAttribute(
+            "title",
+            hasKeys
+              ? ("Direkt im integrierten TelePort-Player abspielen" + utSuffix)
+              : ("Direkt abspielen erfordert Telegram API-Keys (api_id & api_hash) — zum Einrichten antippen")
+          );
+        }
+      }
+      window.hasTelePortDirectPlayApiKeysClient = hasTelePortDirectPlayApiKeysClient;
+      window.refreshDirectPlayButtonsApiKeyStateClient = refreshDirectPlayButtonsApiKeyStateClient;
+
       function rerenderMountedTgApiCredsCardsClient() {
         const targets = [
           { id: "tpTgApiCredsMountSettings", ctx: "settings" },

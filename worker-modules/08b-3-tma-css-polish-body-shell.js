@@ -2262,6 +2262,328 @@
         color: #0f172a;
         border-color: #cbd5e1;
       }
+      /* Instant-Trefferzahl direkt im Suchfeld */
+      .tp-search-hit-count {
+        flex: 0 0 auto;
+        font-size: 11px;
+        font-weight: 800;
+        line-height: 1;
+        padding: 4px 7px;
+        border-radius: 999px;
+        background: rgba(14, 165, 233, 0.16);
+        border: 1px solid rgba(56, 189, 248, 0.34);
+        color: #7dd3fc;
+        white-space: nowrap;
+        pointer-events: none;
+        margin-right: 4px;
+      }
+      body[data-theme="light"] .tp-search-hit-count {
+        background: rgba(2, 132, 199, 0.12);
+        border-color: rgba(2, 132, 199, 0.32);
+        color: #0369a1;
+      }
+      /* Horizontal scrollbare 1-Tap-Filter-Pills direkt unter der Suche (min-height: 44px Touch-Fläche) */
+      .tp-quick-filter-pills-bar {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        overflow-x: auto;
+        overflow-y: hidden;
+        -webkit-overflow-scrolling: touch;
+        scrollbar-width: none;
+        padding: 6px max(12px, var(--tv-os-x, 0px), env(safe-area-inset-right, 0px)) 6px max(12px, var(--tv-os-x, 0px), env(safe-area-inset-left, 0px));
+        background: rgba(15, 23, 42, 0.72);
+        backdrop-filter: blur(12px);
+        -webkit-backdrop-filter: blur(12px);
+        border-bottom: 1px solid rgba(148, 163, 184, 0.14);
+        position: relative;
+        z-index: 44;
+      }
+      .tp-quick-filter-pills-bar::-webkit-scrollbar {
+        display: none;
+      }
+      .tp-quick-filter-pills-bar.is-hidden,
+      body.modal-open-pause-hero .tp-quick-filter-pills-bar {
+        display: none !important;
+      }
+      body.hero-slider-expanded:not(.hero-scrolled-past):not(.page-scrolled):not(.modal-open-pause-hero) .tp-quick-filter-pills-bar {
+        background: linear-gradient(180deg, rgba(11, 12, 15, 0.28) 0%, rgba(11, 12, 15, 0) 100%);
+        border-bottom-color: transparent;
+        backdrop-filter: none;
+        -webkit-backdrop-filter: none;
+      }
+      body[data-theme="light"] .tp-quick-filter-pills-bar {
+        background: rgba(248, 250, 252, 0.88);
+        border-bottom-color: rgba(15, 23, 42, 0.08);
+      }
+      .tp-qf-pill {
+        flex: 0 0 auto;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        gap: 6px;
+        min-height: 44px;
+        padding: 0 14px;
+        border-radius: 999px;
+        border: 1px solid rgba(148, 163, 184, 0.24);
+        background: rgba(30, 41, 59, 0.68);
+        color: var(--text, #e2e8f0);
+        font-size: 13px;
+        font-weight: 700;
+        cursor: pointer;
+        white-space: nowrap;
+        transition: background 0.16s ease, border-color 0.16s ease, color 0.16s ease, transform 0.12s ease, box-shadow 0.16s ease;
+        -webkit-tap-highlight-color: transparent;
+      }
+      .tp-qf-pill:hover {
+        border-color: rgba(56, 189, 248, 0.55);
+        background: rgba(30, 41, 59, 0.92);
+      }
+      .tp-qf-pill:active {
+        transform: scale(0.97);
+      }
+      .tp-qf-pill.is-active {
+        background: linear-gradient(135deg, rgba(14, 165, 233, 0.28), rgba(56, 189, 248, 0.18));
+        border-color: #38bdf8;
+        color: #f0f9ff;
+        box-shadow: 0 0 0 1px rgba(56, 189, 248, 0.28), 0 4px 12px rgba(14, 165, 233, 0.22);
+      }
+      .tp-qf-pill.is-active.is-vip-pill {
+        background: linear-gradient(135deg, rgba(16, 185, 129, 0.28), rgba(52, 211, 153, 0.16));
+        border-color: #34d399;
+        color: #ecfdf5;
+        box-shadow: 0 0 0 1px rgba(52, 211, 153, 0.28), 0 4px 12px rgba(16, 185, 129, 0.22);
+      }
+      body[data-theme="light"] .tp-qf-pill {
+        background: #ffffff;
+        border-color: #cbd5e1;
+        color: #1e293b;
+      }
+      body[data-theme="light"] .tp-qf-pill.is-active {
+        background: #e0f2fe;
+        border-color: #0284c7;
+        color: #0c4a6e;
+      }
+      body[data-theme="light"] .tp-qf-pill.is-active.is-vip-pill {
+        background: #d1fae5;
+        border-color: #059669;
+        color: #065f46;
+      }
+      .tp-qf-pill-dot {
+        width: 7px;
+        height: 7px;
+        border-radius: 50%;
+        background: #10b981;
+        box-shadow: 0 0 6px rgba(16, 185, 129, 0.7);
+      }
+      /* Dezentes klickbares Delta-Sync Mini-Badge (+X neue Titel · Aktualisieren) */
+      .tp-delta-sync-badge-wrap {
+        display: flex;
+        align-items: center;
+        justify-content: flex-start;
+        margin: 0 0 8px 0;
+      }
+      .tp-delta-sync-badge-wrap:empty {
+        display: none;
+        margin: 0;
+      }
+      .tp-delta-sync-badge {
+        display: inline-flex;
+        align-items: center;
+        gap: 7px;
+        min-height: 36px;
+        padding: 6px 13px;
+        border-radius: 999px;
+        border: 1px solid rgba(56, 189, 248, 0.45);
+        background: rgba(14, 165, 233, 0.16);
+        color: #e0f2fe;
+        font-size: 12px;
+        font-weight: 800;
+        cursor: pointer;
+        transition: background 0.16s ease, transform 0.12s ease, border-color 0.16s ease;
+      }
+      .tp-delta-sync-badge:hover {
+        background: rgba(14, 165, 233, 0.28);
+        border-color: #38bdf8;
+      }
+      .tp-delta-sync-badge:active {
+        transform: scale(0.98);
+      }
+      body[data-theme="light"] .tp-delta-sync-badge {
+        background: #e0f2fe;
+        border-color: #0284c7;
+        color: #0c4a6e;
+      }
+      .tp-delta-sync-pulse {
+        width: 7px;
+        height: 7px;
+        border-radius: 50%;
+        background: #38bdf8;
+        box-shadow: 0 0 0 3px rgba(56, 189, 248, 0.25);
+      }
+      /* Kompakte horizontale „Weiter schauen / Zuletzt gesendet“-Zeile */
+      .tp-cw-section {
+        margin: 2px 0 14px 0;
+      }
+      .tp-cw-section:empty {
+        display: none;
+        margin: 0;
+      }
+      .tp-cw-header {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        margin-bottom: 8px;
+      }
+      .tp-cw-heading {
+        display: inline-flex;
+        align-items: center;
+        gap: 7px;
+        font-size: 13.5px;
+        font-weight: 800;
+        color: var(--text, #f8fafc);
+        letter-spacing: 0.01em;
+      }
+      .tp-cw-count {
+        font-size: 11px;
+        font-weight: 700;
+        color: var(--text-muted, #94a3b8);
+      }
+      .tp-cw-scroll {
+        display: flex;
+        align-items: stretch;
+        gap: 10px;
+        overflow-x: auto;
+        overflow-y: hidden;
+        padding: 2px 2px 6px 2px;
+        -webkit-overflow-scrolling: touch;
+        scrollbar-width: none;
+      }
+      .tp-cw-scroll::-webkit-scrollbar {
+        display: none;
+      }
+      .tp-cw-card {
+        flex: 0 0 124px;
+        width: 124px;
+        display: flex;
+        flex-direction: column;
+        gap: 5px;
+        padding: 0;
+        border: 1px solid rgba(148, 163, 184, 0.18);
+        border-radius: 11px;
+        background: rgba(15, 23, 42, 0.62);
+        color: var(--text, #f8fafc);
+        text-align: left;
+        cursor: pointer;
+        overflow: hidden;
+        transition: transform 0.15s ease, border-color 0.16s ease, box-shadow 0.16s ease;
+        -webkit-tap-highlight-color: transparent;
+      }
+      @media (min-width: 768px) {
+        .tp-cw-card {
+          flex: 0 0 136px;
+          width: 136px;
+        }
+      }
+      .tp-cw-card:hover,
+      .tp-cw-card:focus-visible {
+        transform: translateY(-2px);
+        border-color: rgba(56, 189, 248, 0.65);
+        box-shadow: 0 6px 18px rgba(2, 132, 199, 0.22);
+      }
+      body[data-theme="light"] .tp-cw-card {
+        background: #ffffff;
+        border-color: #cbd5e1;
+        color: #0f172a;
+      }
+      .tp-cw-poster-wrap {
+        position: relative;
+        width: 100%;
+        aspect-ratio: 2 / 3;
+        max-height: 158px;
+        background: rgba(15, 23, 42, 0.85);
+        overflow: hidden;
+      }
+      .tp-cw-poster-img {
+        width: 100%;
+        height: 100%;
+        object-fit: cover;
+        display: block;
+      }
+      .tp-cw-play-badge {
+        position: absolute;
+        right: 6px;
+        bottom: 10px;
+        width: 28px;
+        height: 28px;
+        border-radius: 50%;
+        background: rgba(15, 23, 42, 0.84);
+        border: 1px solid rgba(255, 255, 255, 0.28);
+        color: #ffffff;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        box-shadow: 0 2px 8px rgba(0, 0, 0, 0.45);
+      }
+      .tp-cw-ep-pill {
+        position: absolute;
+        left: 6px;
+        top: 6px;
+        max-width: calc(100% - 12px);
+        padding: 2px 6px;
+        border-radius: 6px;
+        font-size: 10px;
+        font-weight: 800;
+        letter-spacing: 0.02em;
+        background: rgba(15, 23, 42, 0.84);
+        border: 1px solid rgba(148, 163, 184, 0.34);
+        color: #f8fafc;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+      .tp-cw-ep-pill.is-next {
+        background: rgba(14, 165, 233, 0.92);
+        border-color: rgba(186, 230, 253, 0.65);
+        color: #ffffff;
+      }
+      .tp-cw-progress-track {
+        position: absolute;
+        left: 0;
+        right: 0;
+        bottom: 0;
+        height: 4px;
+        background: rgba(15, 23, 42, 0.72);
+      }
+      .tp-cw-progress-fill {
+        height: 100%;
+        background: linear-gradient(90deg, #0ea5e9, #38bdf8);
+        border-radius: 0 2px 2px 0;
+      }
+      .tp-cw-meta {
+        padding: 4px 7px 7px 7px;
+        display: flex;
+        flex-direction: column;
+        gap: 2px;
+        min-width: 0;
+      }
+      .tp-cw-title {
+        font-size: 11.5px;
+        font-weight: 800;
+        line-height: 1.25;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+      .tp-cw-sub {
+        font-size: 10.5px;
+        font-weight: 600;
+        color: var(--text-muted, #94a3b8);
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
     </style>
     <!-- @TMA_STATIC_CSS_END -->
   </head>
@@ -2329,6 +2651,7 @@
             oninput="onSearchInputLive(this.value)"
             onkeydown="onSearchInputKeyDownClient(event, this)"
           />
+          <span id="tpSearchInstantHitCount" class="tp-search-hit-count" aria-live="polite" style="display:none"></span>
           <button type="button" id="searchClearBtn" class="search-clear-btn is-empty" onclick="clearSearchInput()" title="Suchfeld leeren" aria-label="Suchfeld leeren"><svg class="ui-ico" style="width:11px;height:11px;stroke-width:2.4" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg></button>
         </div>
         <button type="button" class="search-submit-btn" onclick="onSearchSubmitBtnClickClient()" title="Suche starten" aria-label="Suche starten"><svg class="ui-ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg></button>
@@ -2342,6 +2665,7 @@
       <div id="searchGenreDropdownOverlay" class="search-genre-dropdown-overlay" role="listbox" aria-label="Genre wählen" onmousedown="event.preventDefault()"></div>
       <div id="searchAutocompleteBox" class="search-autocomplete-box" role="listbox" aria-label="Suchvorschläge" onmousedown="event.preventDefault()" onfocusout="onAutocompleteBoxFocusOutClient(event)"></div>
     </header>
+    <div id="tpQuickFilterPillsBar" class="tp-quick-filter-pills-bar" role="toolbar" aria-label="Schnellfilter"></div>
     <div id="catalogEdgeTriggerLeft" class="catalog-edge-trigger-left" onclick="cancelSideMenuHoverTimersClient();if(!state.sidebarOpen)toggleFilterSidebar()" onmouseenter="scheduleLeftEdgeHoverOpenClient()" onmouseleave="cancelLeftEdgeHoverOpenClient()" title="Menü-Übersicht öffnen" aria-label="Menü-Übersicht öffnen">
       <svg viewBox="0 0 16 16" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true"><path d="M6 3.25L10.75 8L6 12.75" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
     </div>

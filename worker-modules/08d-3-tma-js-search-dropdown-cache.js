@@ -451,6 +451,7 @@
 
       // Klick auf das TelePort Logo -> Führt direkt zur Hauptseite
       function goHome() {
+        if (typeof cancelPendingLiveSearchClient === "function") cancelPendingLiveSearchClient();
         state.isSearchMode = false;
         state.searchQuery = "";
         state.filtersCollapsedInSearch = false;
@@ -465,6 +466,7 @@
         const inp = document.getElementById("searchInput");
         if (inp) inp.value = "";
         updateSearchClearBtnVisibility();
+        if (typeof renderQuickFilterPillsBarClient === "function") renderQuickFilterPillsBarClient();
         closeSearchGenreDropdownOverlay();
         collapseMobileSearchBarClient();
         closeLightbox();
@@ -481,6 +483,7 @@
 
       // Klick auf "Neu starten" -> Setzt auch alle aktiven Filter zurück und startet frisch auf der Hauptseite
       async function restartApp() {
+        if (typeof cancelPendingLiveSearchClient === "function") cancelPendingLiveSearchClient();
         const myRestartSeq = typeof catalogViewReqSeq === "number" ? ++catalogViewReqSeq : 0;
         state.history = [];
         state.isSearchMode = false;
@@ -502,11 +505,14 @@
           includedFsk: [], excludedFsk: [],
           showUnreleased: false,
           onlyVipStreams: false,
+          quickFilter4k: false,
+          quickFilterDe: false,
           filtersActive: true
         };
         const inp = document.getElementById("searchInput");
         if (inp) inp.value = "";
         updateSearchClearBtnVisibility();
+        if (typeof renderQuickFilterPillsBarClient === "function") renderQuickFilterPillsBarClient();
         closeSearchGenreDropdownOverlay();
         collapseMobileSearchBarClient();
         closeLightbox();
@@ -564,12 +570,38 @@
         }
       }
 
+      let _tpLocalSearchGen = 0;
+      function bumpLocalSearchGenClient() {
+        _tpLocalSearchGen += 1;
+        return _tpLocalSearchGen;
+      }
+      window.bumpLocalSearchGenClient = bumpLocalSearchGenClient;
+
+      function updateSearchInstantHitCountClient(totalCount, visible) {
+        const badgeEl = document.getElementById("tpSearchInstantHitCount");
+        if (!badgeEl) return;
+        const inp = document.getElementById("searchInput");
+        const hasText = Boolean(inp && String(inp.value || "").trim().length > 0);
+        if (!visible || !hasText) {
+          badgeEl.textContent = "";
+          badgeEl.style.display = "none";
+          return;
+        }
+        const n = Math.max(0, Number(totalCount) || 0);
+        badgeEl.textContent = n.toLocaleString("de-DE") + (n === 1 ? " Treffer" : " Treffer");
+        badgeEl.style.display = "inline-flex";
+      }
+      window.updateSearchInstantHitCountClient = updateSearchInstantHitCountClient;
+
       function updateSearchClearBtnVisibility() {
         const inp = document.getElementById("searchInput");
         const btn = document.getElementById("searchClearBtn") || document.querySelector(".search-clear-btn");
         if (!btn) return;
         const hasVal = Boolean(inp && inp.value && inp.value.length > 0);
         btn.classList.toggle("is-empty", !hasVal);
+        if (!hasVal) {
+          updateSearchInstantHitCountClient(0, false);
+        }
         if (!hasVal && typeof currentSpatialEl !== "undefined" && currentSpatialEl === btn) {
           if (inp && typeof setSpatialFocus === "function" && typeof shouldUseAutoSpatialFocusClient === "function" && shouldUseAutoSpatialFocusClient()) {
             setSpatialFocus(inp, false);
@@ -581,6 +613,7 @@
       }
 
       function cancelPendingLiveSearchClient() {
+        bumpLocalSearchGenClient();
         if (typeof liveSearchDebounceTimer !== "undefined" && liveSearchDebounceTimer) {
           clearTimeout(liveSearchDebounceTimer);
           liveSearchDebounceTimer = null;
@@ -617,6 +650,7 @@
         const inp = document.getElementById("searchInput");
         if (inp) inp.value = "";
         updateSearchClearBtnVisibility();
+        updateSearchInstantHitCountClient(0, false);
         state.searchFocused = false;
         state.searchMatchedCollections = [];
         state.searchMatchedUniverses = [];
@@ -1966,6 +2000,7 @@
         state.filtersCollapsedInSearch = false;
         state.items = mergedRes.items || [];
         state.totalResults = Math.max(state.items.length, Number(mergedRes.totalResults) || state.items.length);
+        updateSearchInstantHitCountClient(state.totalResults, true);
         updateMediaModeIndicatorDom();
         renderDiscover("🔍 Live-Suche: " + q);
         if (typeof window.notifyTvSyncViewChangedClient === "function") {
@@ -1975,6 +2010,7 @@
 
       function onSearchInputLive(rawVal) {
         updateSearchClearBtnVisibility();
+        const mySearchGen = bumpLocalSearchGenClient();
         const q = normalizeSearchQueryTextClient(rawVal);
         state.searchFocused = true;
         if (liveSearchDebounceTimer) clearTimeout(liveSearchDebounceTimer);
@@ -1987,7 +2023,14 @@
           if (!q) {
             lastAutocompleteResponseCache = null;
             lastAutocompleteQueryCache = "";
+            updateSearchInstantHitCountClient(0, false);
+            closeAutocomplete();
+            if (state.isSearchMode && typeof goHome === "function") {
+              goHome();
+            }
+            return;
           }
+          updateSearchInstantHitCountClient(0, false);
           closeAutocomplete();
           return;
         }
@@ -1996,7 +2039,7 @@
           (document.body && document.body.dataset && document.body.dataset.device === "tv") ||
           (typeof isCurrentDeviceTvModeClient === "function" && isCurrentDeviceTvModeClient())
         );
-        // ZERO-LEAK-DATENSCHUTZ: Wenn der lokale E2E-Katalog entschlüsselt vorliegt, wird JEDE Suche zu 100 % lokal beantwortet (150ms Debounce, 0 Worker- & 0 TMDB-Anfragen!)
+        // ZERO-LEAK-DATENSCHUTZ: Wenn der lokale E2E-Katalog entschlüsselt vorliegt, wird JEDE Suche zu 100 % lokal beantwortet (180ms Debounce, 0 Worker- & 0 TMDB-Anfragen!)
         const hasStrictLocalCatalogLive = Boolean(
           typeof isStrictLocalCatalogSearchActiveClient === "function"
             ? isStrictLocalCatalogSearchActiveClient()
@@ -2005,23 +2048,29 @@
         if (hasStrictLocalCatalogLive) {
           const localDebounceMs = (typeof TP_LOCAL_SEARCH_DEBOUNCE_MS === "number" && TP_LOCAL_SEARCH_DEBOUNCE_MS > 0)
             ? TP_LOCAL_SEARCH_DEBOUNCE_MS
-            : 150;
+            : 180;
           const localChunkSize = (typeof TP_CATALOG_RENDER_CHUNK_SIZE === "number" && TP_CATALOG_RENDER_CHUNK_SIZE > 0)
             ? TP_CATALOG_RENDER_CHUNK_SIZE
             : 40;
-          const strictLocalKey = "strictv1::" + String(state.searchScope || "all") + "::" + String(state.genreId || "all") + "::" + q.toLowerCase();
+          const qfSig = [
+            state.settings && state.settings.onlyVipStreams ? "v1" : "v0",
+            state.settings && state.settings.quickFilter4k ? "4k1" : "4k0",
+            state.settings && state.settings.quickFilterDe ? "de1" : "de0"
+          ].join("_");
+          const strictLocalKey = "strictv1::" + String(state.searchScope || "all") + "::" + String(state.genreId || "all") + "::" + qfSig + "::" + q.toLowerCase();
           if (acBoxOpenNow && lastLiveAutocompleteAppliedKey === strictLocalKey) {
             return;
           }
           const myStrictLocalSeq = ++liveSearchReqSeq;
           liveSearchDebounceTimer = setTimeout(() => {
-            if (myStrictLocalSeq !== liveSearchReqSeq) return;
+            if (mySearchGen !== _tpLocalSearchGen || myStrictLocalSeq !== liveSearchReqSeq) return;
             const curInp = document.getElementById("searchInput");
             const curVal = curInp ? normalizeSearchQueryTextClient(curInp.value) : "";
             if (curVal !== q) return;
             const localPageRes = typeof window.getPaginatedTelePortV1SearchPageClient === "function"
               ? window.getPaginatedTelePortV1SearchPageClient(q, state.searchScope || "all", state.sort || "default", Boolean(state.bypassFilters), 1, localChunkSize)
               : { items: [], totalResults: 0, totalPages: 1, hasMore: false };
+            if (mySearchGen !== _tpLocalSearchGen || myStrictLocalSeq !== liveSearchReqSeq) return;
             state._v1OnlySearchMode = true;
             lastLiveAutocompleteAppliedKey = strictLocalKey;
             const strictLocalRes = {
@@ -2036,6 +2085,7 @@
               hasMore: Boolean(localPageRes.hasMore),
               _alreadyStrictLocalV1: true
             };
+            updateSearchInstantHitCountClient(strictLocalRes.totalResults, true);
             applyLiveSearchResultClient(q, strictLocalRes);
           }, localDebounceMs);
           return;
@@ -2403,7 +2453,8 @@
               thumbNode = tpElClient("span", { "class": "ac-item-icon-box" }, [tpUiIcoNodeClient(tc === "s" ? "tv" : "film", "ui-ico-sm")]);
             }
             const typeBadge = tc === "s" ? "Serie" : "Film";
-            const isVipRow = Boolean(m.hasVipStreams || m.vipQuality || m.isTelePortV1Catalog);
+            const canShowVipAc = typeof canDisplayVipGreenDotClient === "function" ? canDisplayVipGreenDotClient() : isCurrentUserVip();
+            const isVipRow = Boolean(canShowVipAc && (m.hasVipStreams || m.vipQuality || m.isTelePortV1Catalog));
             const vipLabel = m.vipQuality && String(m.vipQuality).toUpperCase() !== "VIP" ? ("VIP " + String(m.vipQuality)) : "VIP";
             const subChildren = [
               tpUiIcoNodeClient(tc === "s" ? "tv" : "film", "ui-ico-xs"),

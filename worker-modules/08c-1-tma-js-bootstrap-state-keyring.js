@@ -472,6 +472,17 @@
         document.addEventListener("DOMContentLoaded", function() {
           syncTelegramSafeAreaInsetsClient(true);
           syncTelegramBackButtonClient();
+          if (typeof window.renderQuickFilterPillsBarClient === "function") {
+            try { window.renderQuickFilterPillsBarClient(); } catch (_qfe) {}
+          }
+          if (typeof window !== "undefined" && !window._tpHydratedSwrListenerBound) {
+            window._tpHydratedSwrListenerBound = true;
+            window.addEventListener("tp:v1-catalog-hydrated", function(ev) {
+              if (typeof window.handleTelePortCatalogHydratedSwrClient === "function") {
+                try { window.handleTelePortCatalogHydratedSwrClient(ev && ev.detail ? ev.detail : null); } catch (_he) {}
+              }
+            });
+          }
           if (window.TelePortCatalog && typeof window.TelePortCatalog.bootstrap === "function") {
             window.TelePortCatalog.bootstrap().catch(function() {});
           }
@@ -1409,12 +1420,18 @@
           if (typeof refreshTeleportStatusAmpelBannerClient === "function") {
             refreshTeleportStatusAmpelBannerClient();
           }
+          if (typeof paintBotDeliveryCooldownButtonsClient === "function") {
+            paintBotDeliveryCooldownButtonsClient();
+          }
           return;
         }
         const label = "Nächster Versuch in " + remSec + " s…";
         const nodes = document.querySelectorAll("[data-tp-rate-limit-countdown]");
         for (let i = 0; i < nodes.length; i++) {
           if (nodes[i].textContent !== label) nodes[i].textContent = label;
+        }
+        if (typeof paintBotDeliveryCooldownButtonsClient === "function") {
+          paintBotDeliveryCooldownButtonsClient();
         }
       }
       function notifyTelePortRateLimitClient(info) {
@@ -1438,6 +1455,9 @@
         if (typeof refreshTeleportStatusAmpelBannerClient === "function") {
           refreshTeleportStatusAmpelBannerClient();
         }
+        if (status === 429 || /RATE_LIMIT|FLOOD/i.test(code)) {
+          activateBotDeliveryCooldownClient(Math.max(1000, st.untilMs - Date.now()), "429");
+        }
         paintTelePortRateLimitCountdownNodesClient();
       }
       function dismissTelePortRateLimitBannerClient() {
@@ -1447,6 +1467,9 @@
         if (typeof refreshTeleportStatusAmpelBannerClient === "function") {
           refreshTeleportStatusAmpelBannerClient();
         }
+        if (typeof paintBotDeliveryCooldownButtonsClient === "function") {
+          paintBotDeliveryCooldownButtonsClient();
+        }
       }
       window.notifyTelePortRateLimitClient = notifyTelePortRateLimitClient;
       window.getTelePortRateLimitRemainingSecClient = getTelePortRateLimitRemainingSecClient;
@@ -1454,6 +1477,313 @@
       window.addEventListener("tp:v1-rate-limit", function(ev) {
         if (ev && ev.detail) notifyTelePortRateLimitClient(ev.detail);
       });
+
+      // 2b. Session-Persistenz für Bot-Delivery („✓ Gesendet“-Badges, Bestätigungs-Banner & Binge-Status)
+      const TP_BOT_SENT_SESSION_KEY = "tp_bot_sent_session_v1";
+      const _tpBotSentSessionMap = new Map();
+      const _tpBotDeliveryConfirmByDetail = new Map();
+      window._tpLastSentEpisodeBySeries = window._tpLastSentEpisodeBySeries || {};
+
+      function loadBotDeliverySentSessionStoreClient() {
+        if (_tpBotSentSessionMap.size > 0) return;
+        try {
+          const raw = sessionStorage.getItem(TP_BOT_SENT_SESSION_KEY);
+          if (!raw) return;
+          const parsed = JSON.parse(raw);
+          if (parsed && typeof parsed === "object") {
+            const entries = Object.entries(parsed);
+            for (let i = 0; i < entries.length; i++) {
+              const k = String(entries[i][0] || "").trim();
+              const v = entries[i][1];
+              if (k && v && typeof v === "object") {
+                _tpBotSentSessionMap.set(k, v);
+              }
+            }
+          }
+        } catch (_e) {}
+      }
+      loadBotDeliverySentSessionStoreClient();
+
+      function persistBotDeliverySentSessionStoreClient() {
+        try {
+          const out = {};
+          const keys = Array.from(_tpBotSentSessionMap.keys());
+          const startIdx = Math.max(0, keys.length - 240);
+          for (let i = startIdx; i < keys.length; i++) {
+            out[keys[i]] = _tpBotSentSessionMap.get(keys[i]);
+          }
+          sessionStorage.setItem(TP_BOT_SENT_SESSION_KEY, JSON.stringify(out));
+        } catch (_e) {}
+      }
+
+      function buildBotSentEpisodeRowKeyClient(seriesId, season, episode) {
+        if (!seriesId || season === undefined || season === null || !episode) return "";
+        return "s_" + String(Number(seriesId)) + "_" + String(Number(season)) + "_" + String(Number(episode));
+      }
+
+      function recordBotDeliverySentSessionClient(entry) {
+        if (!entry || typeof entry !== "object") return null;
+        loadBotDeliverySentSessionStoreClient();
+        const fid = String(entry.fileId || "").trim();
+        const epRowKey = entry.rowKey
+          ? String(entry.rowKey).trim()
+          : buildBotSentEpisodeRowKeyClient(entry.seriesId, entry.season, entry.episode);
+        const rec = {
+          ts: Date.now(),
+          fileId: fid,
+          rowKey: epRowKey,
+          typeCode: String(entry.typeCode || (entry.seriesId ? "s" : "m")),
+          tmdbId: Number(entry.tmdbId || entry.seriesId || 0) || 0,
+          seriesId: Number(entry.seriesId || 0) || 0,
+          season: entry.season !== undefined && entry.season !== null && entry.season !== "" ? Number(entry.season) : null,
+          episode: entry.episode !== undefined && entry.episode !== null && entry.episode !== "" ? Number(entry.episode) : null,
+          epName: String(entry.epName || "").trim(),
+          title: String(entry.title || "").trim(),
+          quality: String(entry.quality || "").trim(),
+          destLabel: String(entry.destLabel || "").trim(),
+          openUrl: String(entry.openUrl || "").trim(),
+          isDirectMessageLink: Boolean(entry.isDirectMessageLink),
+          botUsername: String(entry.botUsername || "").trim(),
+          targetMode: String(entry.targetMode || "dm"),
+          queued: Boolean(entry.queued),
+          queuePos: Number(entry.queuePos || 0) || 0,
+          etaSec: Number(entry.etaSec || 0) || 0
+        };
+        if (fid) _tpBotSentSessionMap.set("fid:" + fid, rec);
+        if (epRowKey) _tpBotSentSessionMap.set("row:" + epRowKey, rec);
+        if (rec.seriesId && rec.season !== null && rec.episode !== null) {
+          window._tpLastSentEpisodeBySeries[String(rec.seriesId)] = {
+            seriesId: rec.seriesId,
+            season: rec.season,
+            episode: rec.episode,
+            ts: rec.ts
+          };
+        }
+        const detailKey = rec.tmdbId ? (rec.typeCode + "_" + String(rec.tmdbId)) : "";
+        if (detailKey) {
+          _tpBotDeliveryConfirmByDetail.set(detailKey, rec);
+        }
+        persistBotDeliverySentSessionStoreClient();
+        // Dauerhafte „Zuletzt gesendet“-Liste (localStorage) für die horizontale Weiter-schauen-Zeile
+        if (rec.tmdbId > 0) {
+          try {
+            const recentSentKey = "tma_recent_sent_v1";
+            const rawRecent = localStorage.getItem(recentSentKey);
+            const parsedRecent = rawRecent ? JSON.parse(rawRecent) : [];
+            const list = Array.isArray(parsedRecent) ? parsedRecent : [];
+            const tcNorm = rec.typeCode === "s" ? "s" : "m";
+            const mediaIdNorm = (tcNorm === "s" ? "tv_" : "m_") + String(rec.tmdbId);
+            const filtered = list.filter(x => x && String(x.mediaId || "") !== mediaIdNorm);
+            filtered.unshift({
+              mediaId: mediaIdNorm,
+              typeCode: tcNorm,
+              tmdbId: rec.tmdbId,
+              title: rec.title || "",
+              season: rec.season !== null ? rec.season : 0,
+              episode: rec.episode !== null ? rec.episode : 0,
+              quality: rec.quality || "",
+              sentAt: rec.ts
+            });
+            localStorage.setItem(recentSentKey, JSON.stringify(filtered.slice(0, 24)));
+          } catch (_rsErr) {}
+          if (typeof window.mountContinueWatchingRowClient === "function") {
+            try { window.mountContinueWatchingRowClient(); } catch (_cwErr) {}
+          }
+        }
+        return rec;
+      }
+
+      function getBotDeliverySentInfoClient(fileId, rowKey) {
+        loadBotDeliverySentSessionStoreClient();
+        const fid = String(fileId || "").trim();
+        const rk = String(rowKey || "").trim();
+        if (fid && _tpBotSentSessionMap.has("fid:" + fid)) {
+          return _tpBotSentSessionMap.get("fid:" + fid);
+        }
+        if (rk && _tpBotSentSessionMap.has("row:" + rk)) {
+          return _tpBotSentSessionMap.get("row:" + rk);
+        }
+        return null;
+      }
+
+      function isBotDeliverySentInSessionClient(fileId, rowKey) {
+        return Boolean(getBotDeliverySentInfoClient(fileId, rowKey));
+      }
+
+      function getLatestBotDeliveryConfirmClient(detailKey) {
+        const k = String(detailKey || "").trim();
+        if (!k) return null;
+        return _tpBotDeliveryConfirmByDetail.get(k) || null;
+      }
+
+      function dismissBotDeliveryConfirmClient(detailKey) {
+        const k = String(detailKey || "").trim();
+        if (k) _tpBotDeliveryConfirmByDetail.delete(k);
+        const mount = document.getElementById("tpBotDeliveryConfirmMount");
+        const hadFocus = Boolean(mount && typeof currentSpatialEl !== "undefined" && currentSpatialEl && mount.contains(currentSpatialEl));
+        if (mount) {
+          delete mount.dataset.tpConfirmSig;
+          tpClearElClient(mount);
+        }
+        if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
+          invalidateSpatialVisibleFocusablesCache();
+        }
+        if (hadFocus && typeof shouldUseAutoSpatialFocusClient === "function" && shouldUseAutoSpatialFocusClient() && typeof jumpSpatialFocus === "function") {
+          const modalRoot = document.getElementById("modalRoot");
+          const nextTarget = modalRoot && modalRoot.querySelector(".ep-row.ep-next-up .ep-title, .btn-stream-clean:not(:disabled), .detail-btn-play-white, .detail-back-btn");
+          if (nextTarget) jumpSpatialFocus(nextTarget, false);
+        }
+      }
+
+      window.buildBotSentEpisodeRowKeyClient = buildBotSentEpisodeRowKeyClient;
+      window.recordBotDeliverySentSessionClient = recordBotDeliverySentSessionClient;
+      window.getBotDeliverySentInfoClient = getBotDeliverySentInfoClient;
+      window.isBotDeliverySentInSessionClient = isBotDeliverySentInSessionClient;
+      window.getLatestBotDeliveryConfirmClient = getLatestBotDeliveryConfirmClient;
+      window.dismissBotDeliveryConfirmClient = dismissBotDeliveryConfirmClient;
+
+      // 2c. Einheitlicher 429 Retry-After & Anti-Spam-Cooldown-Countdown direkt auf Bot-Senden-Buttons
+      window._tpBotDeliveryCooldown = window._tpBotDeliveryCooldown || {
+        untilMs: 0,
+        reason: ""
+      };
+      let _tpBotDeliveryCooldownTimer = null;
+      let _tpLastPaintedBotCooldownSec = -1;
+
+      function stopBotDeliveryCooldownTimerClient() {
+        if (_tpBotDeliveryCooldownTimer) {
+          clearInterval(_tpBotDeliveryCooldownTimer);
+          _tpBotDeliveryCooldownTimer = null;
+        }
+      }
+
+      function getBotDeliveryCooldownRemainingSecClient() {
+        const st = window._tpBotDeliveryCooldown;
+        const ownMs = st && st.untilMs ? Math.max(0, Number(st.untilMs) - Date.now()) : 0;
+        const ownSec = ownMs > 0 ? Math.ceil(ownMs / 1000) : 0;
+        const rlState = window._tpRateLimitCooldownState;
+        const rlIs429 = Boolean(rlState && rlState.active && (Number(rlState.status) === 429 || /RATE_LIMIT|FLOOD/i.test(String(rlState.code || ""))));
+        const rlSec = rlIs429 ? getTelePortRateLimitRemainingSecClient() : 0;
+        return Math.max(ownSec, rlSec);
+      }
+
+      function paintBotDeliveryCooldownButtonsClient(force = true) {
+        const remSec = getBotDeliveryCooldownRemainingSecClient();
+        const prevSec = _tpLastPaintedBotCooldownSec;
+        if (!force && remSec === prevSec) {
+          if (remSec <= 0) stopBotDeliveryCooldownTimerClient();
+          return;
+        }
+        _tpLastPaintedBotCooldownSec = remSec;
+        const btns = document.querySelectorAll('[data-bot-send-btn="1"]');
+        let changedDisabledState = false;
+        if (remSec <= 0) {
+          if (window._tpBotDeliveryCooldown) {
+            window._tpBotDeliveryCooldown.untilMs = 0;
+            window._tpBotDeliveryCooldown.reason = "";
+          }
+          stopBotDeliveryCooldownTimerClient();
+          for (let i = 0; i < btns.length; i++) {
+            const btn = btns[i];
+            if (!btn || btn.getAttribute("aria-busy") === "true") continue;
+            if (btn.dataset && btn.dataset.tpCooldownActive === "1") {
+              if (Array.isArray(btn._tpCooldownSavedNodes) && btn._tpCooldownSavedNodes.length > 0) {
+                btn.replaceChildren(...btn._tpCooldownSavedNodes);
+              }
+              btn._tpCooldownSavedNodes = null;
+              delete btn.dataset.tpCooldownActive;
+              btn.disabled = false;
+              btn.removeAttribute("aria-disabled");
+              btn.classList.remove("is-cooldown");
+              if (btn._tpCooldownSavedTitle !== undefined) {
+                btn.setAttribute("title", btn._tpCooldownSavedTitle);
+                delete btn._tpCooldownSavedTitle;
+              }
+              changedDisabledState = true;
+            }
+          }
+          if (changedDisabledState && typeof invalidateSpatialVisibleFocusablesCache === "function") {
+            invalidateSpatialVisibleFocusablesCache();
+          }
+          return;
+        }
+        const waitText = "Warte " + remSec + " s…";
+        const reasonTip = window._tpBotDeliveryCooldown?.reason === "429"
+          ? ("Telegram 429 Retry-After aktiv — automatisch bereit in " + remSec + " s")
+          : ("Anti-Spam-Schutz aktiv — automatisch bereit in " + remSec + " s");
+        for (let i = 0; i < btns.length; i++) {
+          const btn = btns[i];
+          if (!btn || btn.getAttribute("aria-busy") === "true") continue;
+          if (!btn.dataset || btn.dataset.tpCooldownActive !== "1") {
+            btn._tpCooldownSavedNodes = Array.from(btn.childNodes).map((n) => n.cloneNode(true));
+            btn._tpCooldownSavedTitle = btn.getAttribute("title") || "";
+            if (btn.dataset) btn.dataset.tpCooldownActive = "1";
+            btn.disabled = true;
+            btn.setAttribute("aria-disabled", "true");
+            btn.classList.add("is-cooldown");
+            changedDisabledState = true;
+          }
+          if (btn.textContent !== waitText) {
+            btn.textContent = waitText;
+          }
+          btn.setAttribute("title", reasonTip);
+        }
+        if (changedDisabledState && typeof invalidateSpatialVisibleFocusablesCache === "function") {
+          invalidateSpatialVisibleFocusablesCache();
+        }
+      }
+
+      function activateBotDeliveryCooldownClient(durationMs, reason = "antispam") {
+        const ms = Math.max(0, Math.min(180000, Math.round(Number(durationMs || 0))));
+        if (ms < 400) {
+          paintBotDeliveryCooldownButtonsClient(true);
+          return;
+        }
+        const nextUntil = Date.now() + ms;
+        const st = window._tpBotDeliveryCooldown || { untilMs: 0, reason: "" };
+        if (nextUntil > Number(st.untilMs || 0)) {
+          st.untilMs = nextUntil;
+          st.reason = String(reason || "antispam");
+        } else if (reason === "429") {
+          st.reason = "429";
+        }
+        window._tpBotDeliveryCooldown = st;
+        if (!_tpBotDeliveryCooldownTimer) {
+          _tpBotDeliveryCooldownTimer = setInterval(() => paintBotDeliveryCooldownButtonsClient(false), 500);
+        }
+        paintBotDeliveryCooldownButtonsClient(true);
+      }
+
+      function syncBotDeliveryCooldownFromAntiSpamClient(snap, targetMode = "") {
+        if (!snap || typeof snap !== "object") {
+          paintBotDeliveryCooldownButtonsClient(true);
+          return;
+        }
+        const flood429 = snap.gauges && snap.gauges.floodWait429 ? snap.gauges.floodWait429 : null;
+        const pacing = snap.gauges && snap.gauges.singleChatPacing ? snap.gauges.singleChatPacing : null;
+        const groupGauge = snap.gauges && snap.gauges.groupPerMin ? snap.gauges.groupPerMin : null;
+        const floodSec = (flood429 && flood429.active) ? Number(flood429.remainingSec || 0) : 0;
+        const pacingMs = pacing ? Number(pacing.cooldownMs || 0) : 0;
+        const groupUsed = groupGauge ? Number(groupGauge.used || 0) : 0;
+        const firstJobEtaSec = (Array.isArray(snap.queue) && snap.queue[0]) ? Number(snap.queue[0].etaSec || 0) : 0;
+        if (floodSec > 0) {
+          activateBotDeliveryCooldownClient(floodSec * 1000, "429");
+        } else if (targetMode === "group" && groupUsed >= 14) {
+          activateBotDeliveryCooldownClient(Math.max(pacingMs, 3500), "antispam");
+        } else if (pacingMs >= 400) {
+          activateBotDeliveryCooldownClient(pacingMs, "antispam");
+        } else if (Number(snap.queueCount || 0) > 0 && firstJobEtaSec > 0) {
+          activateBotDeliveryCooldownClient(firstJobEtaSec * 1000, "antispam");
+        } else {
+          paintBotDeliveryCooldownButtonsClient(true);
+        }
+      }
+
+      window.getBotDeliveryCooldownRemainingSecClient = getBotDeliveryCooldownRemainingSecClient;
+      window.paintBotDeliveryCooldownButtonsClient = paintBotDeliveryCooldownButtonsClient;
+      window.activateBotDeliveryCooldownClient = activateBotDeliveryCooldownClient;
+      window.syncBotDeliveryCooldownFromAntiSpamClient = syncBotDeliveryCooldownFromAntiSpamClient;
+
 
       // 3. Abgelaufene Session (401): Erst stilles Re-Auth via Telegram.WebApp.initData, sonst dezentes Banner (Offline-Katalog bleibt sichtbar!)
       window._tpSessionExpiredState = window._tpSessionExpiredState || {
@@ -1562,6 +1892,468 @@
         }
       }
       window.dismissTelePortSyncResumeBannerClient = dismissTelePortSyncResumeBannerClient;
+
+      // 5. Clock-Skew-Prüfung (> 180 s), 403 DEVICE_REVOKED & Key-Rotation-Lifecycle (reines DOM-API)
+      window._tpClockSkewState = window._tpClockSkewState || {
+        active: false,
+        offsetMs: 0,
+        skewMinutes: 0,
+        checking: false
+      };
+      window._tpDeviceRevokedState = window._tpDeviceRevokedState || {
+        revoked: false,
+        detail: "",
+        at: 0
+      };
+      window._tpKeyRotationState = window._tpKeyRotationState || {
+        pendingVersion: 0,
+        checking: false,
+        rotatedVersion: 0,
+        rotatedUntilMs: 0
+      };
+
+      function formatTelePortClockSkewDeClient(offsetMs, fallbackMins) {
+        const absMs = Math.abs(Number(offsetMs || 0));
+        const mins = absMs > 0 ? Math.max(3, Math.round(absMs / 60000)) : Math.max(3, Number(fallbackMins || 3));
+        if (mins >= 1440) {
+          return "mehr als 24 Std (Datum/Jahr verstellt)";
+        }
+        if (mins >= 60) {
+          const hrs = Math.floor(mins / 60);
+          const rem = mins % 60;
+          return rem > 0 ? ("ca. " + hrs + " Std " + rem + " Min") : ("ca. " + hrs + " Std");
+        }
+        return "ca. " + mins + " Min";
+      }
+
+      function stopAllTelePortLifecyclePollsClient() {
+        try { if (typeof stopDeviceOnboardingTimersClient === "function") stopDeviceOnboardingTimersClient(); } catch (_e) {}
+        try { if (typeof stopTelePortRateLimitTimerClient === "function") stopTelePortRateLimitTimerClient(); } catch (_e) {}
+        try { if (typeof stopAntiSpamPollClient === "function") stopAntiSpamPollClient(); } catch (_e) {}
+        try { if (typeof window.stopTelePortStreamErrorCountdownClient === "function") window.stopTelePortStreamErrorCountdownClient(); } catch (_e) {}
+        try {
+          if (window.TelePortKeyring && typeof window.TelePortKeyring.stopNewDevicePairingPoll === "function") {
+            window.TelePortKeyring.stopNewDevicePairingPoll();
+          }
+        } catch (_e) {}
+        try {
+          if (typeof window.closeTelePortWebStreamOverlayClient === "function") {
+            window.closeTelePortWebStreamOverlayClient();
+          }
+          const vids = document.querySelectorAll("video");
+          for (let vi = 0; vi < vids.length; vi++) {
+            try { vids[vi].pause(); } catch (_vp) {}
+          }
+        } catch (_e) {}
+      }
+
+      async function recheckTelePortClockSkewClient(btnEl) {
+        const st = window._tpClockSkewState;
+        const nowMs = Date.now();
+        if (st.checking || (st.lastCheckedAt && nowMs - st.lastCheckedAt < 3000)) return;
+        st.checking = true;
+        st.lastCheckedAt = nowMs;
+        if (btnEl) {
+          btnEl.disabled = true;
+          btnEl.textContent = "Prüfe Uhrzeit…";
+        }
+        try {
+          let skewDetected = false;
+          let skewMin = 0;
+          let offsetMs = 0;
+          if (window.TelePortKeyring && typeof window.TelePortKeyring.recheckServerClock === "function") {
+            const res = await window.TelePortKeyring.recheckServerClock();
+            skewDetected = Boolean(res && res.skewDetected);
+            skewMin = Number((res && res.skewMinutes) || 0);
+            offsetMs = Number((res && res.offsetMs) || 0);
+          } else {
+            const t0 = Date.now();
+            const r = await fetch("/health", { method: "GET", cache: "no-store" });
+            const t1 = Date.now();
+            const d = await r.json().catch(() => null);
+            if (d && typeof d.server_time_ms === "number" && Number.isFinite(d.server_time_ms)) {
+              offsetMs = Math.round(d.server_time_ms - (t1 - Math.round((t1 - t0) / 2)));
+              const absMs = Math.abs(offsetMs);
+              skewDetected = absMs > 180000;
+              skewMin = skewDetected ? Math.max(3, Math.round(absMs / 60000)) : 0;
+            }
+          }
+          st.active = skewDetected;
+          st.offsetMs = offsetMs;
+          st.skewMinutes = skewMin;
+          if (typeof renderTelePortLifecycleCardsIntoMountsClient === "function") {
+            renderTelePortLifecycleCardsIntoMountsClient();
+          }
+          if (!skewDetected) {
+            if (typeof showHudToast === "function") {
+              showHudToast("✅ Systemuhr stimmt wieder mit der Server-Zeit überein.");
+            }
+          } else if (typeof showHudToast === "function") {
+            showHudToast("⏰ Systemuhr weicht weiterhin um " + formatTelePortClockSkewDeClient(offsetMs, skewMin) + " ab.");
+          }
+        } catch (_err) {
+          if (typeof showHudToast === "function") {
+            showHudToast("⚠️ Server-Zeit konnte gerade nicht geprüft werden (lokale Schlüssel bleiben erhalten).");
+          }
+        } finally {
+          st.checking = false;
+          if (btnEl && btnEl.isConnected) {
+            btnEl.disabled = false;
+            btnEl.textContent = "Erneut prüfen";
+          }
+        }
+      }
+
+      async function recheckTelePortKeyRotationClient(btnEl) {
+        const st = window._tpKeyRotationState;
+        const nowMs = Date.now();
+        if (st.checking || (st.lastCheckedAt && nowMs - st.lastCheckedAt < 3000)) return;
+        st.checking = true;
+        st.lastCheckedAt = nowMs;
+        if (btnEl) {
+          btnEl.disabled = true;
+          btnEl.textContent = "Prüfe Freigabe…";
+        }
+        try {
+          if (window.TelePortKeyring && typeof window.TelePortKeyring.refreshSelfEnvelopes === "function") {
+            await window.TelePortKeyring.refreshSelfEnvelopes();
+          }
+          if (window._tpDeviceRevokedState && window._tpDeviceRevokedState.revoked) {
+            return;
+          }
+          const reqKv = Number(st.pendingVersion || 0);
+          let hasReqKey = false;
+          if (reqKv > 0 && window.TelePortKeyring && typeof window.TelePortKeyring.hasLiveAppKey === "function") {
+            try {
+              hasReqKey = Boolean(window.TelePortKeyring.hasLiveAppKey(reqKv));
+            } catch (_kErr) {
+              hasReqKey = false;
+            }
+          }
+          if (hasReqKey) {
+            st.pendingVersion = 0;
+            st.rotatedVersion = reqKv;
+            st.rotatedUntilMs = Date.now() + 5500;
+            if (typeof showHudToast === "function") {
+              showHudToast("🔑 Schlüssel auf v" + reqKv + " aktualisiert");
+            }
+            if (window.TelePortCatalog && typeof window.TelePortCatalog.syncCatalogDelta === "function") {
+              window.TelePortCatalog.syncCatalogDelta({ forceFull: false }).catch(() => {});
+            }
+          } else if (typeof showHudToast === "function") {
+            showHudToast("⏳ Freigabe für Key v" + Math.max(1, reqKv) + " noch ausstehend – bitte im Setup Studio freigeben.");
+          }
+          if (typeof renderTelePortLifecycleCardsIntoMountsClient === "function") {
+            renderTelePortLifecycleCardsIntoMountsClient();
+          }
+        } catch (_err) {
+          if (!(window._tpDeviceRevokedState && window._tpDeviceRevokedState.revoked) && typeof showHudToast === "function") {
+            showHudToast("⚠️ Schlüssel-Status konnte gerade nicht geprüft werden.");
+          }
+        } finally {
+          st.checking = false;
+          if (btnEl && btnEl.isConnected) {
+            btnEl.disabled = false;
+            btnEl.textContent = "Erneut prüfen";
+          }
+        }
+      }
+
+      function dismissTelePortDeviceRevokedScreenClient() {
+        const existing = document.getElementById("tpDeviceRevokedOverlay");
+        if (existing && existing.parentNode) {
+          existing.parentNode.removeChild(existing);
+        }
+      }
+
+      function showTelePortDeviceRevokedScreenClient(detail) {
+        stopAllTelePortLifecyclePollsClient();
+        window._tpDeviceRevokedState.revoked = true;
+        window._tpDeviceRevokedState.detail = String((detail && detail.detail) || "Dieses Gerät wurde abgemeldet.");
+        window._tpDeviceRevokedState.at = Date.now();
+        window._tpV1MovieSourcesCache = null;
+        window.__lastResolvedTelePortV1Source = null;
+        if (typeof setBusyState === "function") {
+          try { setBusyState(false); } catch (_bErr) {}
+        }
+        dismissTelePortDeviceRevokedScreenClient();
+
+        const overlay = document.createElement("div");
+        overlay.id = "tpDeviceRevokedOverlay";
+        overlay.setAttribute("role", "alertdialog");
+        overlay.setAttribute("aria-modal", "true");
+        overlay.setAttribute("aria-labelledby", "tpDeviceRevokedTitle");
+        overlay.style.cssText = "position:fixed;inset:0;z-index:9998;display:flex;align-items:center;justify-content:center;padding:max(20px,env(safe-area-inset-top)) max(20px,env(safe-area-inset-right)) max(20px,env(safe-area-inset-bottom)) max(20px,env(safe-area-inset-left));background:rgba(7,10,18,0.88);backdrop-filter:blur(8px)";
+
+        const card = document.createElement("div");
+        card.className = "panel-box";
+        card.style.cssText = "max-width:460px;width:100%;padding:24px;border:1px solid rgba(148,163,184,0.32);border-radius:16px;background:var(--panel-bg,#0f172a);box-shadow:0 24px 60px rgba(0,0,0,0.55);text-align:center";
+
+        const badge = document.createElement("div");
+        badge.style.cssText = "font-size:34px;line-height:1;margin-bottom:12px";
+        badge.setAttribute("aria-hidden", "true");
+        badge.textContent = "🔒";
+
+        const title = document.createElement("h2");
+        title.id = "tpDeviceRevokedTitle";
+        title.style.cssText = "margin:0 0 8px;font-size:19px;font-weight:800;color:var(--text,#f8fafc)";
+        title.textContent = "Dieses Gerät wurde abgemeldet";
+
+        const desc = document.createElement("p");
+        desc.style.cssText = "margin:0 0 18px;font-size:13.5px;line-height:1.5;color:var(--muted,#cbd5e1)";
+        desc.textContent = "Alle lokalen Film-Schlüssel wurden aus Sicherheitsgründen aus dem Speicher dieses Geräts entfernt. Du kannst das Gerät jederzeit neu koppeln.";
+
+        const actions = document.createElement("div");
+        actions.style.cssText = "display:flex;gap:10px;justify-content:center;flex-wrap:wrap";
+
+        const pairBtn = document.createElement("button");
+        pairBtn.type = "button";
+        pairBtn.className = "btn green";
+        pairBtn.style.cssText = "min-height:46px;min-width:170px;padding:10px 18px;font-size:14px;font-weight:800";
+        pairBtn.textContent = "Neu koppeln";
+        pairBtn.addEventListener("click", function() {
+          window._tpDeviceRevokedState.revoked = false;
+          dismissTelePortDeviceRevokedScreenClient();
+          if (typeof openTeleportKeySetupDirectClient === "function") {
+            openTeleportKeySetupDirectClient();
+          }
+        });
+
+        actions.appendChild(pairBtn);
+        card.appendChild(badge);
+        card.appendChild(title);
+        card.appendChild(desc);
+        card.appendChild(actions);
+        overlay.appendChild(card);
+        if (document.body) {
+          document.body.appendChild(overlay);
+        }
+        if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
+          invalidateSpatialVisibleFocusablesCache();
+        }
+        if (typeof jumpSpatialFocus === "function" && typeof shouldUseAutoSpatialFocusClient === "function" && shouldUseAutoSpatialFocusClient()) {
+          jumpSpatialFocus(pairBtn, false);
+        } else {
+          try { pairBtn.focus({ preventScroll: true }); } catch (_fe) {}
+        }
+      }
+
+      function buildTelePortLifecycleCardsContainerClient() {
+        const frag = document.createDocumentFragment();
+        const clockSt = window._tpClockSkewState;
+        const rotSt = window._tpKeyRotationState;
+
+        if (clockSt && clockSt.active) {
+          const skewHuman = formatTelePortClockSkewDeClient(clockSt.offsetMs, clockSt.skewMinutes);
+          const box = document.createElement("div");
+          box.id = "tpClockSkewWarnCard";
+          box.className = "tp-status-ampel-banner is-warn";
+          box.setAttribute("role", "alert");
+          box.style.cssText = "margin-bottom:8px;align-items:center;justify-content:space-between;gap:10px";
+
+          const left = document.createElement("div");
+          left.className = "tp-status-ampel-banner-items";
+          left.style.cssText = "flex:1;min-width:220px";
+
+          const chip = document.createElement("span");
+          chip.className = "tp-status-ampel-chip is-warn";
+          const dot = document.createElement("span");
+          dot.className = "tp-status-dot is-warn";
+          dot.setAttribute("aria-hidden", "true");
+          const lbl = document.createElement("span");
+          lbl.className = "tp-status-ampel-chip-label";
+          lbl.textContent = "Systemuhr weicht um " + skewHuman + " ab";
+          chip.appendChild(dot);
+          chip.appendChild(lbl);
+
+          const sub = document.createElement("span");
+          sub.style.cssText = "font-size:12px;color:var(--text,#f8fafc);line-height:1.45";
+          sub.textContent = "Systemuhr weicht um " + skewHuman + " ab — bitte „Automatische Uhrzeit“ in den Geräte-Einstellungen aktivieren. Bestehende Schlüssel bleiben sicher erhalten.";
+
+          left.appendChild(chip);
+          left.appendChild(sub);
+
+          const right = document.createElement("div");
+          right.className = "tp-status-ampel-banner-actions";
+          const retryBtn = document.createElement("button");
+          retryBtn.type = "button";
+          retryBtn.className = "btn amber";
+          retryBtn.style.cssText = "min-height:44px;padding:6px 14px;font-size:12px;font-weight:800";
+          retryBtn.textContent = clockSt.checking ? "Prüfe Uhrzeit…" : "Erneut prüfen";
+          retryBtn.disabled = Boolean(clockSt.checking);
+          retryBtn.addEventListener("click", function() {
+            recheckTelePortClockSkewClient(retryBtn);
+          });
+          right.appendChild(retryBtn);
+
+          box.appendChild(left);
+          box.appendChild(right);
+          frag.appendChild(box);
+        }
+
+        if (rotSt && Number(rotSt.pendingVersion || 0) > 0) {
+          const reqKv = Number(rotSt.pendingVersion);
+          const box = document.createElement("div");
+          box.id = "tpKeyRotationPendingCard";
+          box.className = "tp-status-ampel-banner is-warn";
+          box.setAttribute("role", "status");
+          box.setAttribute("aria-live", "polite");
+          box.style.cssText = "margin-bottom:8px;align-items:center;justify-content:space-between;gap:10px";
+
+          const left = document.createElement("div");
+          left.className = "tp-status-ampel-banner-items";
+          left.style.cssText = "flex:1;min-width:220px";
+
+          const chip = document.createElement("span");
+          chip.className = "tp-status-ampel-chip is-warn";
+          const dot = document.createElement("span");
+          dot.className = "tp-status-dot is-warn";
+          dot.setAttribute("aria-hidden", "true");
+          const lbl = document.createElement("span");
+          lbl.className = "tp-status-ampel-chip-label";
+          lbl.textContent = "Warte auf neue Freigabe (Key v" + reqKv + ") im Setup Studio";
+          chip.appendChild(dot);
+          chip.appendChild(lbl);
+
+          const sub = document.createElement("span");
+          sub.style.cssText = "font-size:12px;color:var(--muted,#cbd5e1);line-height:1.45";
+          sub.textContent = "Der Katalog-Fortschritt wurde sicher pausiert, bis dieses Gerät den aktualisierten Schlüssel v" + reqKv + " erhält.";
+
+          left.appendChild(chip);
+          left.appendChild(sub);
+
+          const right = document.createElement("div");
+          right.className = "tp-status-ampel-banner-actions";
+          const checkBtn = document.createElement("button");
+          checkBtn.type = "button";
+          checkBtn.className = "btn blue";
+          checkBtn.style.cssText = "min-height:44px;padding:6px 14px;font-size:12px;font-weight:800";
+          checkBtn.textContent = rotSt.checking ? "Prüfe Freigabe…" : "Erneut prüfen";
+          checkBtn.disabled = Boolean(rotSt.checking);
+          checkBtn.addEventListener("click", function() {
+            recheckTelePortKeyRotationClient(checkBtn);
+          });
+          right.appendChild(checkBtn);
+
+          box.appendChild(left);
+          box.appendChild(right);
+          frag.appendChild(box);
+        } else if (rotSt && Number(rotSt.rotatedVersion || 0) > 0 && Number(rotSt.rotatedUntilMs || 0) > Date.now()) {
+          const okBox = document.createElement("div");
+          okBox.id = "tpKeyRotatedToastBanner";
+          okBox.className = "tp-key-received-banner";
+          okBox.setAttribute("role", "status");
+          okBox.setAttribute("aria-live", "polite");
+          okBox.style.cssText = "margin-bottom:8px";
+          okBox.textContent = "🔑 Schlüssel auf v" + Number(rotSt.rotatedVersion) + " aktualisiert";
+          frag.appendChild(okBox);
+        }
+
+        return frag;
+      }
+
+      function renderTelePortLifecycleCardsIntoMountsClient() {
+        const mountIds = ["tpLifecycleCardsBannerMount", "tpLifecycleCardsSettingsMount"];
+        for (let i = 0; i < mountIds.length; i++) {
+          const el = document.getElementById(mountIds[i]);
+          if (!el) continue;
+          tpClearElClient(el);
+          el.appendChild(buildTelePortLifecycleCardsContainerClient());
+        }
+        const topMount = document.getElementById("tpStatusAmpelBannerMount");
+        if (topMount && !document.getElementById("tpLifecycleCardsBannerMount")) {
+          const host = document.createElement("div");
+          host.id = "tpLifecycleCardsBannerMount";
+          host.appendChild(buildTelePortLifecycleCardsContainerClient());
+          topMount.insertBefore(host, topMount.firstChild);
+        }
+      }
+
+      window.recheckTelePortClockSkewClient = recheckTelePortClockSkewClient;
+      window.recheckTelePortKeyRotationClient = recheckTelePortKeyRotationClient;
+      window.showTelePortDeviceRevokedScreenClient = showTelePortDeviceRevokedScreenClient;
+      window.renderTelePortLifecycleCardsIntoMountsClient = renderTelePortLifecycleCardsIntoMountsClient;
+      window.stopAllTelePortLifecyclePollsClient = stopAllTelePortLifecyclePollsClient;
+
+      window.addEventListener("tp:v1-clock-skew", function(ev) {
+        const detail = (ev && ev.detail) || {};
+        window._tpClockSkewState.active = Boolean(detail.active);
+        window._tpClockSkewState.offsetMs = Number(detail.offsetMs || 0);
+        window._tpClockSkewState.skewMinutes = Number(detail.skewMinutes || 0);
+        if (detail.active) {
+          window._tpStatusBannerDismissed = false;
+        }
+        if (typeof refreshTeleportStatusAmpelBannerClient === "function") {
+          refreshTeleportStatusAmpelBannerClient();
+        } else {
+          renderTelePortLifecycleCardsIntoMountsClient();
+        }
+      });
+
+      window.addEventListener("tp:v1-device-revoked", function(ev) {
+        showTelePortDeviceRevokedScreenClient((ev && ev.detail) || {});
+      });
+
+      window.addEventListener("tp:v1-key-rotated", function(ev) {
+        const detail = (ev && ev.detail) || {};
+        const kv = Number(detail.keyVersion || 0);
+        if (kv >= 1) {
+          window._tpKeyRotationState.pendingVersion = 0;
+          window._tpKeyRotationState.rotatedVersion = kv;
+          window._tpKeyRotationState.rotatedUntilMs = Date.now() + 5500;
+          if (typeof showHudToast === "function") {
+            showHudToast("🔑 Schlüssel auf v" + kv + " aktualisiert");
+          }
+          if (typeof refreshTeleportStatusAmpelBannerClient === "function") {
+            refreshTeleportStatusAmpelBannerClient();
+          } else {
+            renderTelePortLifecycleCardsIntoMountsClient();
+          }
+          setTimeout(function() {
+            if (window._tpKeyRotationState.rotatedUntilMs <= Date.now()) {
+              window._tpKeyRotationState.rotatedVersion = 0;
+              renderTelePortLifecycleCardsIntoMountsClient();
+            }
+          }, 5800);
+        }
+      });
+
+      window.addEventListener("tp:v1-key-rotation-pending", function(ev) {
+        const detail = (ev && ev.detail) || {};
+        if (detail.resolved) {
+          window._tpKeyRotationState.pendingVersion = 0;
+        } else {
+          const reqKv = Number(detail.requiredKeyVersion || 0);
+          if (reqKv >= 1) {
+            window._tpKeyRotationState.pendingVersion = reqKv;
+            window._tpStatusBannerDismissed = false;
+          }
+        }
+        if (typeof refreshTeleportStatusAmpelBannerClient === "function") {
+          refreshTeleportStatusAmpelBannerClient();
+        } else {
+          renderTelePortLifecycleCardsIntoMountsClient();
+        }
+      });
+
+      let _tpAutoVisibilityRecheckAt = 0;
+      document.addEventListener("visibilitychange", function() {
+        if (document.visibilityState !== "visible") return;
+        if (window._tpDeviceRevokedState && window._tpDeviceRevokedState.revoked) return;
+        const now = Date.now();
+        if (now - _tpAutoVisibilityRecheckAt < 10000) return;
+        const rotSt = window._tpKeyRotationState;
+        const clockSt = window._tpClockSkewState;
+        if (rotSt && rotSt.pendingVersion > 0 && !rotSt.checking) {
+          _tpAutoVisibilityRecheckAt = now;
+          recheckTelePortKeyRotationClient(null);
+          return;
+        }
+        if (clockSt && clockSt.active && !clockSt.checking) {
+          _tpAutoVisibilityRecheckAt = now;
+          recheckTelePortClockSkewClient(null);
+        }
+      });
 
       window.addEventListener("offline", function() {
         if (typeof showHudToast === "function") {
@@ -4982,6 +5774,7 @@
         const keyReceivedBannerHtml = renderTeleportKeyReceivedBannerHtmlClient();
         const kcommitDiagHtml = renderTeleportKcommitMismatchCardHtmlClient({ compact: false });
         const hardeningBannersHtml =
+          '<div id="' + (bannerMode ? 'tpLifecycleCardsBannerMount' : 'tpLifecycleCardsSettingsMount') + '"></div>' +
           renderTeleportRateLimitBannerHtmlClient() +
           renderTeleportSessionExpiredBannerHtmlClient() +
           renderTeleportStorageQuotaBannerHtmlClient() +

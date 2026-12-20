@@ -475,8 +475,11 @@
 
         const isV1TitleNow = isTelePortV1TitleObjClient(d, type, d?.id || id, v1CatalogHit);
         const hasArchiveOrRarDownloadsNow = hasActiveDetailArchiveDownloadsClient(d);
-        const showLegacyDeliveryChipOnStage = Boolean(hasVipStreams && !isV1TitleNow);
-        const showDeliveryPopoverOnStage = Boolean((hasVipStreams && !isV1TitleNow) || (hasArchiveOrRarDownloadsNow && modalDeliveryConfigExpanded));
+        const hasBotSendableFilesNow = typeof hasBotSendableFilesOnDetailClient === "function"
+          ? hasBotSendableFilesOnDetailClient(d)
+          : Boolean(!isV1TitleNow);
+        const showLegacyDeliveryChipOnStage = Boolean(hasVipStreams && (!isV1TitleNow || hasBotSendableFilesNow));
+        const showDeliveryPopoverOnStage = Boolean((showLegacyDeliveryChipOnStage && modalDeliveryConfigExpanded) || (hasArchiveOrRarDownloadsNow && modalDeliveryConfigExpanded));
 
         const primaryClickJs = hasVipStreams
           ? 'triggerDetailHeroPrimaryPlayClient()'
@@ -553,6 +556,7 @@
                   '<div class="detail-section-header">' +
                     '<h3 class="detail-section-heading">Staffeln & Episoden</h3>' +
                   '</div>' +
+                  '<div id="tpBotDeliveryConfirmMount" class="tp-delivery-confirm-mount"></div>' +
                   '<div id="seasonBox">Lade Episoden...</div>' +
                   '<div id="seriesArchiveDownloadsMount">' +
                     (vipAllowed && Array.isArray(d.downloads) && d.downloads.length > 0 ? buildArchiveDownloadsSectionHtml(d, isAdminUser) : '') +
@@ -563,6 +567,7 @@
                   '<div class="detail-section-header">' +
                     '<h3 class="detail-section-heading">Streams & Dateien</h3>' +
                   '</div>' +
+                  '<div id="tpBotDeliveryConfirmMount" class="tp-delivery-confirm-mount"></div>' +
                   buildMovieStreamsReleaseSectionHtml(d, isAdminUser, canReportMedia) +
                 '</section>'
               ) : '')) +
@@ -774,6 +779,15 @@
               if (typeof currentSpatialEl !== "undefined") currentSpatialEl = null;
             }
           }
+          if (typeof renderBotDeliveryConfirmBannerClient === "function") {
+            renderBotDeliveryConfirmBannerClient();
+          }
+          if (typeof paintBotDeliveryCooldownButtonsClient === "function") {
+            paintBotDeliveryCooldownButtonsClient();
+          }
+          if (typeof refreshDirectPlayButtonsApiKeyStateClient === "function") {
+            refreshDirectPlayButtonsApiKeyStateClient();
+          }
           return;
         }
 
@@ -899,6 +913,15 @@
         initDetailHorizontalDragScrollClient(m);
         unlockCatalogCoversLoadingClient(false);
         observeLazyCoversInContainerClient(m);
+        if (typeof renderBotDeliveryConfirmBannerClient === "function") {
+          renderBotDeliveryConfirmBannerClient();
+        }
+        if (typeof paintBotDeliveryCooldownButtonsClient === "function") {
+          paintBotDeliveryCooldownButtonsClient();
+        }
+        if (typeof refreshDirectPlayButtonsApiKeyStateClient === "function") {
+          refreshDirectPlayButtonsApiKeyStateClient();
+        }
 
         if (!isSeedOnly) {
           scheduleDetailBelowFoldLazyLoadClient(type, d.id || id, (type === "m" && d.collection && d.collection.id) ? d.collection.id : null);
@@ -1858,13 +1881,27 @@
                   const partStr = String(f.part || "").trim();
                   const subsList = Array.isArray(f.subtitles) ? f.subtitles : [];
                   const cleanVer = String(f.versionLabel || f.version_label || f.tags || "Originalfassung").trim() || "Originalfassung";
-                  return '<div class="ep-row" style="margin-bottom:0;padding:8px 10px">' +
+                  const fidVal = String(f.telegram_file_id || f.file_id || "");
+                  const epRowKeyVer = type === 's' ? ("s_" + Number(d.id) + "_" + sNum + "_" + eNum) : "";
+                  const isSentVer = typeof isBotDeliverySentInSessionClient === "function" && isBotDeliverySentInSessionClient(fidVal, epRowKeyVer);
+                  const isBotSendableVer = Boolean(fidVal && !fidVal.startsWith("tpv1:") && !f._isTelePortV1Synthetic);
+                  const isDirectPlayVer = Boolean(!isRar && isTelePortV1StreamFileClient(f, d));
+                  const hasDirectKeysVer = typeof hasTelePortDirectPlayApiKeysClient === "function" ? hasTelePortDirectPlayApiKeysClient() : false;
+                  const commonDataAttrsVer = 'data-fid="' + esc(fidVal) + '" data-title="' + esc(d.title + (epCode ? (' ' + epCode + ' - ' + epTitleStr) : '') + (partStr ? (' (' + partStr + ')') : '')) + '" data-qual="' + esc(f.quality || '1080p') + '" ' + (type === 's' ? ('data-sid="' + Number(d.id) + '" data-sn="' + sNum + '" data-en="' + eNum + '" data-epname="' + esc(epTitleStr) + '"') : ('data-tmdb-id="' + Number(d.id) + '"')) + ' data-size="' + esc(sizeStr) + '" data-tags="' + esc(cleanVer) + '" data-has-ut="' + (subsList.length > 0 ? '1' : '0') + '"';
+                  const botSendBtnVerHtml = (isRar || isBotSendableVer)
+                    ? ('<button type="button" class="' + (isRar ? 'btn amber' : 'btn-stream-clean is-bot-send') + '" ' + (isRar ? 'data-archive="1" ' : 'data-bot-send-btn="1" data-delivery-mode="bot" ') + commonDataAttrsVer + ' onclick="requestTelegramStreamFromBtn(this)" title="' + esc(isRar ? 'RAR-Archiv an Telegram senden' : (getActiveDeliveryButtonLabelClient() + (subsList.length > 0 ? ' + UT' : ''))) + '">' + (isRar ? (uiIcoClient("box", "ui-ico-xs") + 'RAR senden') : ('▶ Senden · ' + esc(f.quality || '1080p') + (subsList.length > 0 ? ' + UT' : ''))) + '</button>')
+                    : '';
+                  const directPlayBtnVerHtml = isDirectPlayVer
+                    ? ('<button type="button" class="btn-stream-clean is-direct-play' + (!hasDirectKeysVer ? ' is-direct-needs-key' : '') + '" data-tpv1-direct-play="1" data-delivery-mode="direct" ' + commonDataAttrsVer + ' onclick="requestTelegramStreamFromBtn(this)" title="' + esc(hasDirectKeysVer ? ('Direkt im integrierten TelePort-Player abspielen' + (subsList.length > 0 ? ' + UT' : '')) : 'Direkt abspielen erfordert Telegram API-Keys (api_id & api_hash) — zum Einrichten antippen') + '">▶ Direkt' + (!isBotSendableVer ? (' abspielen · ' + esc(f.quality || '1080p')) : '') + '</button>')
+                    : '';
+                  return '<div class="ep-row' + (isSentVer ? ' is-bot-sent' : '') + '" style="margin-bottom:0;padding:8px 10px" data-stream-row-key="' + esc(epRowKeyVer || ('m_' + fidVal)) + '">' +
                     '<div class="ep-row-top">' +
                       '<div class="ep-title" ' + (type === 's' ? ('role="button" tabindex="0" onclick="openEpisodeStory(' + Number(d.id) + ',' + sNum + ',' + eNum + ',\\'' + escJs(epTitleStr) + '\\')" onkeydown="if(event.key===\\'Enter\\'||event.key===\\' \\'||event.key===\\'Select\\'||event.keyCode===23){event.preventDefault();event.stopPropagation();openEpisodeStory(' + Number(d.id) + ',' + sNum + ',' + eNum + ',\\'' + escJs(epTitleStr) + '\\');}"') : '') + '>' +
                         '<span class="ep-code-badge ui-inline">' + (epCode ? esc(epCode) : (isRar ? (uiIcoClient("box", "ui-ico-xs") + 'RAR') : (uiIcoClient("film", "ui-ico-xs") + 'Film'))) + '</span>' +
                         '<div class="ep-name-wrap"><span class="ep-name-text">' + esc(type === 's' ? epTitleStr : (partStr || cleanVer || d.title)) + '</span></div>' +
                       '</div>' +
                       '<div style="display:flex;gap:5px;align-items:center;flex-wrap:wrap;flex-shrink:0">' +
+                        (isSentVer ? '<span class="tp-bot-sent-badge" data-tp-sent-badge="1">✓ Gesendet</span>' : '') +
                         formatQualityBadgeHtmlClient(f.quality || '1080p', f.codec) +
                         (sizeStr ? '<span class="stream-meta-pill">' + esc(sizeStr) + '</span>' : '') +
                         (subsList.length > 0 ? '<span class="stream-meta-pill" style="border-color:rgba(16,185,129,0.5);color:#059669">' + uiIcoClient("chat", "ui-ico-xs") + subsList.length + ' UT</span>' : '') +
@@ -1872,13 +1909,14 @@
                     '</div>' +
                     '<div class="ep-row-bottom">' +
                       '<div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;min-width:0">' +
-                        '<button type="button" class="' + (isRar ? 'btn amber' : 'btn-stream-clean') + '" ' + (isRar ? 'data-archive="1" ' : (!isRar && isTelePortV1StreamFileClient(f, d) ? 'data-tpv1-direct-play="1" ' : '')) + 'data-fid="' + esc(f.telegram_file_id) + '" data-title="' + esc(d.title + (epCode ? (' ' + epCode + ' - ' + epTitleStr) : '') + (partStr ? (' (' + partStr + ')') : '')) + '" data-qual="' + esc(f.quality || '1080p') + '" ' + (type === 's' ? ('data-sid="' + Number(d.id) + '" data-sn="' + sNum + '" data-en="' + eNum + '" data-epname="' + esc(epTitleStr) + '"') : ('data-tmdb-id="' + Number(d.id) + '"')) + ' data-size="' + esc(sizeStr) + '" data-tags="' + esc(cleanVer) + '" onclick="requestTelegramStreamFromBtn(this)">' + (isRar ? (uiIcoClient("box", "ui-ico-xs") + 'RAR senden') : ((!isRar && isTelePortV1StreamFileClient(f, d) ? '▶ Direkt abspielen · ' : '▶ Stream · ') + esc(f.quality || '1080p') + (subsList.length > 0 ? ' + UT' : ''))) + '</button>' +
-                        (subsList.length > 0 ? '<button type="button" class="btn-tool-quiet ui-inline" style="padding:4px 8px;font-size:11px" data-fid="' + esc(f.telegram_file_id) + '" data-title="' + esc(d.title + (epCode ? (' ' + epCode) : '')) + '" ' + (type === 's' ? ('data-sid="' + Number(d.id) + '" data-sn="' + sNum + '" data-en="' + eNum + '"') : ('data-tmdb-id="' + Number(d.id) + '"')) + ' onclick="requestTelegramSubtitleOnlyFromBtn(this)" title="Nur Untertitel einzeln senden">' + uiIcoClient("chat", "ui-ico-xs") + 'UT (' + subsList.length + ')</button>' : '') +
+                        botSendBtnVerHtml +
+                        directPlayBtnVerHtml +
+                        (subsList.length > 0 ? '<button type="button" class="btn-tool-quiet ui-inline" style="padding:4px 8px;font-size:11px" data-fid="' + esc(fidVal) + '" data-title="' + esc(d.title + (epCode ? (' ' + epCode) : '')) + '" ' + (type === 's' ? ('data-sid="' + Number(d.id) + '" data-sn="' + sNum + '" data-en="' + eNum + '"') : ('data-tmdb-id="' + Number(d.id) + '"')) + ' onclick="requestTelegramSubtitleOnlyFromBtn(this)" title="Nur Untertitel einzeln senden">' + uiIcoClient("chat", "ui-ico-xs") + 'UT (' + subsList.length + ')</button>' : '') +
                         (isAdminUser && f.raw_filename ? '<span class="ui-inline" style="font-size:10.5px;color:var(--muted);font-family:monospace;max-width:250px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="' + esc(f.raw_filename) + '">' + uiIcoClient("file", "ui-ico-xs") + esc(f.raw_filename) + '</span>' : '') +
                       '</div>' +
                       '<div style="display:flex;gap:5px;align-items:center;flex-wrap:wrap">' +
-                        (isAdminUser ? '<button type="button" class="ep-ghost-btn admin-remap-btn" data-type="' + esc(type) + '" data-tmdb-id="' + Number(d.id) + '"' + (type === 's' ? (' data-sn="' + sNum + '" data-en="' + eNum + '" data-epname="' + esc(epTitleStr) + '"') : '') + ' data-fid="' + esc(f.telegram_file_id) + '" data-ver="' + esc(cleanVer) + '" data-qual="' + esc(f.quality || '1080p') + '" data-raw="' + esc(f.raw_filename || '') + '" data-msg="' + esc(f.message_link || '') + '" onclick="openEpisodeCorrectionFromBtn(this)" title="' + esc((epCode || 'Datei') + (epTitleStr ? (' (' + epTitleStr + ')') : '') + ' korrigieren / zuordnen') + '">' + uiIcoClient("edit", "ui-ico-xs") + (epCode ? esc(epCode) + ' ' : '') + 'zuordnen</button>' : '') +
-                        (canReportMedia ? '<button type="button" class="ep-ghost-btn" data-type="' + esc(type) + '" data-tmdb-id="' + Number(d.id) + '"' + (type === 's' ? (' data-sn="' + sNum + '" data-en="' + eNum + '" data-epname="' + esc(epTitleStr) + '"') : '') + ' data-fid="' + esc(f.telegram_file_id) + '" data-ver="' + esc(cleanVer) + '" onclick="openMediaReportFromBtn(this)" title="Fehler melden" aria-label="Fehler melden">' + uiIcoClient("alert", "ui-ico-xs") + '</button>' : '') +
+                        (isAdminUser ? '<button type="button" class="ep-ghost-btn admin-remap-btn" data-type="' + esc(type) + '" data-tmdb-id="' + Number(d.id) + '"' + (type === 's' ? (' data-sn="' + sNum + '" data-en="' + eNum + '" data-epname="' + esc(epTitleStr) + '"') : '') + ' data-fid="' + esc(fidVal) + '" data-ver="' + esc(cleanVer) + '" data-qual="' + esc(f.quality || '1080p') + '" data-raw="' + esc(f.raw_filename || '') + '" data-msg="' + esc(f.message_link || '') + '" onclick="openEpisodeCorrectionFromBtn(this)" title="' + esc((epCode || 'Datei') + (epTitleStr ? (' (' + epTitleStr + ')') : '') + ' korrigieren / zuordnen') + '">' + uiIcoClient("edit", "ui-ico-xs") + (epCode ? esc(epCode) + ' ' : '') + 'zuordnen</button>' : '') +
+                        (canReportMedia ? '<button type="button" class="ep-ghost-btn" data-type="' + esc(type) + '" data-tmdb-id="' + Number(d.id) + '"' + (type === 's' ? (' data-sn="' + sNum + '" data-en="' + eNum + '" data-epname="' + esc(epTitleStr) + '"') : '') + ' data-fid="' + esc(fidVal) + '" data-ver="' + esc(cleanVer) + '" onclick="openMediaReportFromBtn(this)" title="Fehler melden" aria-label="Fehler melden">' + uiIcoClient("alert", "ui-ico-xs") + '</button>' : '') +
                       '</div>' +
                     '</div>' +
                   '</div>';
@@ -2589,9 +2627,42 @@
         return buildModalDeliveryTargetChipHtml();
       }
 
+      function isRealBotSendableFileClient(f) {
+        if (!f || typeof f !== "object") return false;
+        const fid = String(f.telegram_file_id || f.file_id || "").trim();
+        return Boolean(fid && !fid.startsWith("tpv1:") && !f._isTelePortV1Synthetic);
+      }
+
+      function hasBotSendableFilesOnDetailClient(d) {
+        if (!d || typeof d !== "object") return false;
+        const isZeroW = Boolean(
+          window._tpLastWorkerOffline ||
+          (typeof isLocalZeroWorkerEnvironment === "function" && isLocalZeroWorkerEnvironment()) ||
+          (window.TelePortCatalog && typeof window.TelePortCatalog.isLocalZeroWorkerEnvironment === "function" && window.TelePortCatalog.isLocalZeroWorkerEnvironment())
+        );
+        if (isZeroW) return false;
+        if (Array.isArray(d.files) && d.files.some(isRealBotSendableFileClient)) return true;
+        if (Array.isArray(d.allStreamFiles) && d.allStreamFiles.some(isRealBotSendableFileClient)) return true;
+        if (Array.isArray(d.downloads) && d.downloads.some(isRealBotSendableFileClient)) return true;
+        if (
+          d.typeCode === "s" &&
+          typeof activeSeasonCacheSeriesId !== "undefined" &&
+          Number(activeSeasonCacheSeriesId) === Number(d.id) &&
+          Array.isArray(activeSeasonCacheEpisodes) &&
+          activeSeasonCacheEpisodes.some(ep => Array.isArray(ep?.files) && ep.files.some(isRealBotSendableFileClient))
+        ) {
+          return true;
+        }
+        return false;
+      }
+      window.isRealBotSendableFileClient = isRealBotSendableFileClient;
+      window.hasBotSendableFilesOnDetailClient = hasBotSendableFilesOnDetailClient;
+
       function refreshModalDeliveryTargetUiClient() {
         const actD = state.activeDetails;
         const actIsV1 = isTelePortV1TitleObjClient(actD);
+        const actHasBotFiles = hasBotSendableFilesOnDetailClient(actD);
+        const actCanShowDeliveryChip = Boolean(!actIsV1 || actHasBotFiles);
         const actHasArch = hasActiveDetailArchiveDownloadsClient(actD);
         const popMountBefore = document.getElementById("detailDeliveryPopoverMount");
         const prevSpatial = (typeof currentSpatialEl !== "undefined" && currentSpatialEl) ? currentSpatialEl : null;
@@ -2601,11 +2672,11 @@
         const prevWasChip = Boolean(prevSpatial && prevSpatial.id === "detailDeliveryChipBtn");
         const chipBtn = document.getElementById("detailDeliveryChipBtn");
         if (chipBtn) {
-          tpReplaceOuterSafeTemplateClient(chipBtn, actIsV1 ? "" : buildModalDeliveryTargetChipHtml());
+          tpReplaceOuterSafeTemplateClient(chipBtn, actCanShowDeliveryChip ? buildModalDeliveryTargetChipHtml() : "");
         }
         const popMount = document.getElementById("detailDeliveryPopoverMount");
         if (popMount) {
-          tpMountSafeTemplateClient(popMount, (!actIsV1 || (actHasArch && modalDeliveryConfigExpanded))
+          tpMountSafeTemplateClient(popMount, (actCanShowDeliveryChip || (actHasArch && modalDeliveryConfigExpanded))
             ? buildModalDeliveryPopoverPanelHtml()
             : "");
         }
@@ -2630,6 +2701,9 @@
         const lbl = getActiveDeliveryButtonLabelClient();
         document.querySelectorAll('[data-dynamic-delivery-btn="1"]').forEach(btn => {
           if (btn.getAttribute("data-tpv1-direct-play") === "1" || String(btn.getAttribute("data-fid") || "").startsWith("tpv1:")) {
+            return;
+          }
+          if (btn.getAttribute("aria-busy") === "true" || (btn.dataset && btn.dataset.tpCooldownActive === "1")) {
             return;
           }
           const hasUt = btn.getAttribute("data-has-ut") === "1";
@@ -2827,6 +2901,297 @@
         return false;
       }
 
+      function findNextBotSendableEpisodeClient(seriesId, seasonNum, currentEpisodeNum) {
+        const sid = Number(seriesId || 0);
+        const sn = Number(seasonNum);
+        const curEp = Number(currentEpisodeNum || 0);
+        if (!sid || !Number.isFinite(sn) || !curEp) return null;
+        const pickSendableFile = (ep) => {
+          if (!ep) return null;
+          if (ep._resolvedActiveFile && isRealBotSendableFileClient(ep._resolvedActiveFile)) {
+            return ep._resolvedActiveFile;
+          }
+          if (Array.isArray(ep.files)) {
+            const hit = ep.files.find(isRealBotSendableFileClient);
+            if (hit) return hit;
+          }
+          return null;
+        };
+        if (
+          typeof activeSeasonCacheSeriesId !== "undefined" &&
+          Number(activeSeasonCacheSeriesId) === sid &&
+          Number(activeSeasonCacheSeason) === sn &&
+          Array.isArray(activeSeasonCacheEpisodes)
+        ) {
+          const sortedEps = activeSeasonCacheEpisodes
+            .filter(ep => ep && Number(ep.episode_number || 0) > curEp)
+            .sort((a, b) => Number(a.episode_number || 0) - Number(b.episode_number || 0));
+          for (let i = 0; i < sortedEps.length; i++) {
+            const ep = sortedEps[i];
+            const sendFile = pickSendableFile(ep);
+            if (!sendFile) continue;
+            const epNum = Number(ep.episode_number);
+            const epCode = "S" + String(sn).padStart(2, "0") + "E" + String(epNum).padStart(2, "0");
+            const epTitle = String(ep.name || ("Folge " + epNum)).trim();
+            return {
+              seriesId: sid,
+              season: sn,
+              episode: epNum,
+              epCode,
+              epName: epTitle,
+              fileId: String(sendFile.telegram_file_id || sendFile.file_id || ""),
+              quality: String(sendFile.quality || "1080p"),
+              fileSize: typeof formatFileSizeClient === "function" ? formatFileSizeClient(sendFile.file_size) : "",
+              tags: typeof cleanUserVisibleStreamTagsClient === "function"
+                ? (cleanUserVisibleStreamTagsClient(sendFile.versionLabel || sendFile.tags || "Originalfassung") || "Originalfassung")
+                : String(sendFile.versionLabel || sendFile.tags || "Originalfassung")
+            };
+          }
+        }
+        const actD = state.activeDetails;
+        if (actD && actD.typeCode === "s" && Number(actD.id) === sid && Array.isArray(actD.allStreamFiles)) {
+          const candFiles = actD.allStreamFiles
+            .filter(f =>
+              isRealBotSendableFileClient(f) &&
+              Number(f.season_number ?? sn) === sn &&
+              Number(f.episode_number || 0) > curEp &&
+              String(f.codec || "").toUpperCase() !== "RAR"
+            )
+            .sort((a, b) => Number(a.episode_number || 0) - Number(b.episode_number || 0));
+          if (candFiles.length > 0) {
+            const f0 = candFiles[0];
+            const epNum = Number(f0.episode_number);
+            const epCode = "S" + String(sn).padStart(2, "0") + "E" + String(epNum).padStart(2, "0");
+            const epTitle = typeof resolveClientEpisodeTitle === "function"
+              ? resolveClientEpisodeTitle(sid, sn, epNum, f0)
+              : ("Folge " + epNum);
+            return {
+              seriesId: sid,
+              season: sn,
+              episode: epNum,
+              epCode,
+              epName: epTitle,
+              fileId: String(f0.telegram_file_id || f0.file_id || ""),
+              quality: String(f0.quality || "1080p"),
+              fileSize: typeof formatFileSizeClient === "function" ? formatFileSizeClient(f0.file_size) : "",
+              tags: typeof cleanUserVisibleStreamTagsClient === "function"
+                ? (cleanUserVisibleStreamTagsClient(f0.versionLabel || f0.tags || "Originalfassung") || "Originalfassung")
+                : String(f0.versionLabel || f0.tags || "Originalfassung")
+            };
+          }
+          // Staffelgrenzen-Fallback: Nach dem Staffelfinale automatisch S(n+1)E01 anbieten (0 extra Worker-Requests)
+          const nextSeasonFiles = actD.allStreamFiles
+            .filter(f =>
+              isRealBotSendableFileClient(f) &&
+              Number(f.season_number || 0) > sn &&
+              Number(f.episode_number || 0) > 0 &&
+              String(f.codec || "").toUpperCase() !== "RAR"
+            )
+            .sort((a, b) =>
+              (Number(a.season_number || 0) - Number(b.season_number || 0)) ||
+              (Number(a.episode_number || 0) - Number(b.episode_number || 0))
+            );
+          if (nextSeasonFiles.length > 0) {
+            const nf0 = nextSeasonFiles[0];
+            const nextSn = Number(nf0.season_number);
+            const nextEpNum = Number(nf0.episode_number);
+            const epCode = "S" + String(nextSn).padStart(2, "0") + "E" + String(nextEpNum).padStart(2, "0");
+            const epTitle = typeof resolveClientEpisodeTitle === "function"
+              ? resolveClientEpisodeTitle(sid, nextSn, nextEpNum, nf0)
+              : ("Folge " + nextEpNum);
+            return {
+              seriesId: sid,
+              season: nextSn,
+              episode: nextEpNum,
+              epCode,
+              epName: epTitle,
+              fileId: String(nf0.telegram_file_id || nf0.file_id || ""),
+              quality: String(nf0.quality || "1080p"),
+              fileSize: typeof formatFileSizeClient === "function" ? formatFileSizeClient(nf0.file_size) : "",
+              tags: typeof cleanUserVisibleStreamTagsClient === "function"
+                ? (cleanUserVisibleStreamTagsClient(nf0.versionLabel || nf0.tags || "Originalfassung") || "Originalfassung")
+                : String(nf0.versionLabel || nf0.tags || "Originalfassung")
+            };
+          }
+        }
+        return null;
+      }
+      window.findNextBotSendableEpisodeClient = findNextBotSendableEpisodeClient;
+
+      function triggerBingeNextEpisodeSendClient(btnEl, nextInfo) {
+        if (!nextInfo || !nextInfo.fileId) return;
+        if (typeof getBotDeliveryCooldownRemainingSecClient === "function" && getBotDeliveryCooldownRemainingSecClient() > 0) {
+          if (typeof paintBotDeliveryCooldownButtonsClient === "function") {
+            paintBotDeliveryCooldownButtonsClient();
+          }
+          return;
+        }
+        const seriesTitle = String(state.activeDetails?.title || "Serie").trim();
+        const fullTitle = seriesTitle + " " + nextInfo.epCode + (nextInfo.epName ? (" - " + nextInfo.epName) : "");
+        if (typeof requestTelegramStream === "function") {
+          requestTelegramStream(nextInfo.fileId, fullTitle, nextInfo.quality || "1080p", {
+            deliveryMode: "bot",
+            triggerBtnEl: btnEl || null,
+            typeCode: "s",
+            tmdbId: nextInfo.seriesId,
+            seriesId: nextInfo.seriesId,
+            season: nextInfo.season,
+            episode: nextInfo.episode,
+            epName: nextInfo.epName || "",
+            fileSize: nextInfo.fileSize || "",
+            tags: nextInfo.tags || "Originalfassung",
+            rowKey: "s_" + nextInfo.seriesId + "_" + nextInfo.season + "_" + nextInfo.episode
+          });
+        }
+      }
+      window.triggerBingeNextEpisodeSendClient = triggerBingeNextEpisodeSendClient;
+
+      function renderBotDeliveryConfirmBannerClient(confirmRec = null) {
+        const mount = document.getElementById("tpBotDeliveryConfirmMount");
+        if (!mount) return;
+        const actD = state.activeDetails;
+        const detailKey = actD && actD.id ? ((actD.typeCode || "m") + "_" + String(actD.id)) : "";
+        const rec = confirmRec || (detailKey && typeof getLatestBotDeliveryConfirmClient === "function"
+          ? getLatestBotDeliveryConfirmClient(detailKey)
+          : null);
+        if (!rec) {
+          delete mount.dataset.tpConfirmSig;
+          tpClearElClient(mount);
+          return;
+        }
+        if (detailKey && rec.tmdbId && (rec.typeCode + "_" + String(rec.tmdbId)) !== detailKey) {
+          delete mount.dataset.tpConfirmSig;
+          tpClearElClient(mount);
+          return;
+        }
+        const isInsideTg = Boolean(tg && (tg.initData || (tg.platform && tg.platform !== "unknown")));
+        const isNativeApk = Boolean(window.TelePortNative);
+        const canOpenChat = Boolean(!isNativeApk && (rec.openUrl || isInsideTg));
+        const nextEp = (rec.seriesId && rec.season !== null && rec.episode !== null)
+          ? findNextBotSendableEpisodeClient(rec.seriesId, rec.season, rec.episode)
+          : null;
+        const renderSig = [
+          detailKey,
+          rec.fileId || "",
+          rec.rowKey || "",
+          rec.sentAt || 0,
+          rec.queued ? "1" : "0",
+          rec.queuePos || 0,
+          rec.etaSec || 0,
+          canOpenChat ? "1" : "0",
+          nextEp ? (nextEp.epCode + ":" + nextEp.fileId) : ""
+        ].join("|");
+        if (mount.dataset.tpConfirmSig === renderSig && mount.firstElementChild) {
+          if (typeof paintBotDeliveryCooldownButtonsClient === "function") {
+            paintBotDeliveryCooldownButtonsClient(true);
+          }
+          return;
+        }
+        const hadSpatialFocusInBanner = Boolean(
+          typeof currentSpatialEl !== "undefined" &&
+          currentSpatialEl &&
+          mount.contains(currentSpatialEl)
+        );
+        const statusHeadline = rec.queued
+          ? ("In Anti-Spam-Warteschleife (#" + Math.max(1, Number(rec.queuePos || 1)) + (rec.etaSec ? (", ~" + rec.etaSec + " s") : "") + "): " + (rec.title || "Stream"))
+          : ("Gesendet" + (rec.destLabel ? (" an " + rec.destLabel) : "") + ": " + (rec.title || "Stream"));
+
+        const leftWrap = tpElClient("div", { "class": "tp-delivery-confirm-main" }, [
+          tpElClient("span", { "class": "tp-delivery-confirm-ico", "aria-hidden": "true" }, [
+            tpUiIcoNodeClient("check", "ui-ico-sm")
+          ]),
+          tpElClient("div", { "class": "tp-delivery-confirm-copy" }, [
+            tpElClient("div", { "class": "tp-delivery-confirm-title", text: statusHeadline }),
+            rec.quality
+              ? tpElClient("div", { "class": "tp-delivery-confirm-sub", text: rec.quality + (rec.queued ? " · Automatische Zustellung aktiv" : " · Bereit im Telegram-Chat") })
+              : null
+          ])
+        ]);
+
+        const actionsWrap = tpElClient("div", { "class": "tp-delivery-confirm-actions" });
+
+        if (canOpenChat) {
+          const openBtn = tpElClient("button", {
+            type: "button",
+            "class": "tp-delivery-confirm-open-btn",
+            title: rec.isDirectMessageLink ? "Direkt zur gesendeten Nachricht im Telegram-Chat springen" : "Telegram-Chat direkt öffnen"
+          }, [
+            tpUiIcoNodeClient("send", "ui-ico-xs"),
+            tpElClient("span", { text: "Im Telegram-Chat öffnen" })
+          ]);
+          openBtn.addEventListener("click", () => {
+            const prefs = getDeliveryPreferencesClient();
+            openSentTelegramMessageClient(rec.openUrl || "", {
+              afterSendAction: (prefs.afterSendAction === "stay" || !prefs.afterSendAction) ? "open_minimize" : prefs.afterSendAction,
+              targetMode: rec.targetMode || prefs.targetMode || "dm",
+              isDirectMessageLink: Boolean(rec.isDirectMessageLink),
+              botUsername: rec.botUsername || ""
+            });
+          });
+          actionsWrap.appendChild(openBtn);
+        }
+
+        if (nextEp) {
+          const bingeBtn = tpElClient("button", {
+            type: "button",
+            "class": "tp-binge-next-btn",
+            "data-bot-send-btn": "1",
+            "data-delivery-mode": "bot",
+            title: "Nächste Folge senden (" + nextEp.epCode + "): " + nextEp.epName
+          }, [
+            tpElClient("span", { "class": "tp-binge-next-label", text: "Nächste Folge senden (" + nextEp.epCode + ")" }),
+            nextEp.epName ? tpElClient("span", { "class": "tp-binge-next-preview", text: "· " + nextEp.epName }) : null
+          ]);
+          bingeBtn.addEventListener("click", () => {
+            triggerBingeNextEpisodeSendClient(bingeBtn, nextEp);
+          });
+          actionsWrap.appendChild(bingeBtn);
+        }
+
+        const closeBtn = tpElClient("button", {
+          type: "button",
+          "class": "tp-delivery-confirm-close-btn",
+          title: "Bestätigung ausblenden",
+          "aria-label": "Bestätigung ausblenden"
+        }, [tpUiIcoNodeClient("x", "ui-ico-xs")]);
+        closeBtn.addEventListener("click", () => {
+          if (typeof dismissBotDeliveryConfirmClient === "function") {
+            dismissBotDeliveryConfirmClient(detailKey);
+          } else {
+            delete mount.dataset.tpConfirmSig;
+            tpClearElClient(mount);
+          }
+        });
+        actionsWrap.appendChild(closeBtn);
+
+        const bannerEl = tpElClient("div", {
+          "class": "tp-delivery-confirm-banner" + (rec.queued ? " is-queued" : ""),
+          role: "status",
+          "aria-live": "polite"
+        }, [leftWrap, actionsWrap]);
+
+        mount.dataset.tpConfirmSig = renderSig;
+        mount.replaceChildren(bannerEl);
+        if (typeof paintBotDeliveryCooldownButtonsClient === "function") {
+          paintBotDeliveryCooldownButtonsClient(true);
+        }
+        if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
+          invalidateSpatialVisibleFocusablesCache();
+        }
+        if (
+          hadSpatialFocusInBanner &&
+          typeof shouldUseAutoSpatialFocusClient === "function" &&
+          shouldUseAutoSpatialFocusClient() &&
+          typeof jumpSpatialFocus === "function"
+        ) {
+          const focusFallback = bannerEl.querySelector(".tp-binge-next-btn:not(:disabled), .tp-delivery-confirm-open-btn:not(:disabled), .tp-delivery-confirm-close-btn");
+          if (focusFallback) {
+            jumpSpatialFocus(focusFallback, false);
+          }
+        }
+      }
+      window.renderBotDeliveryConfirmBannerClient = renderBotDeliveryConfirmBannerClient;
+
       function handleAfterTelegramSendClient(streamRes, toastText, extra = {}) {
         const prefs = getDeliveryPreferencesClient();
         const afterSendAction = prefs.afterSendAction || "open_minimize";
@@ -2843,13 +3208,31 @@
         const safeUrl = (typeof safeHttpUrl === "function") ? safeHttpUrl(openUrl) : ( /^https?:\\/\\//i.test(openUrl) ? openUrl : "" );
         const isDirectMessageLink = Boolean(streamRes?.isDirectMessageLink);
         const actionLabel = isDirectMessageLink ? "💬 Nachricht öffnen" : "💬 Chat öffnen";
-        const canJumpToChat = Boolean(safeUrl || isInsideTg);
+        const isNativeApk = Boolean(window.TelePortNative);
+        const canJumpToChat = Boolean(!isNativeApk && (safeUrl || isInsideTg));
         const willAutoTrigger = Boolean(
           !extra.skipAutoAction &&
+          !isNativeApk &&
           !streamRes?.queued &&
           isInsideTg &&
           (afterSendAction === "open_minimize" || afterSendAction === "open_close")
         );
+
+        if (extra && extra.sentMeta && typeof recordBotDeliverySentSessionClient === "function") {
+          const sentRec = recordBotDeliverySentSessionClient({
+            ...extra.sentMeta,
+            openUrl: safeUrl,
+            isDirectMessageLink,
+            botUsername: resolvedBotUser,
+            targetMode: prefs.targetMode || "dm",
+            queued: Boolean(streamRes?.queued),
+            queuePos: Number(streamRes?.job?.position || 0) || 0,
+            etaSec: streamRes?.queued && streamRes?.job
+              ? Math.max(1, Math.ceil((Number(streamRes.job.waitMs) || 1150) / 1000))
+              : 0
+          });
+          renderBotDeliveryConfirmBannerClient(sentRec);
+        }
 
         const finalToastMsg = willAutoTrigger
           ? (toastText + (afterSendAction === "open_close" ? " — schließe Mini-App..." : " — öffne Chat..."))
@@ -3178,6 +3561,9 @@
           clientAntiSpamSnapshot = r.snapshot;
           renderAntiSpamLiveHudBannerClient(r.snapshot);
           renderAntiSpamCockpitDomClient(r.snapshot);
+          if (typeof syncBotDeliveryCooldownFromAntiSpamClient === "function") {
+            syncBotDeliveryCooldownFromAntiSpamClient(r.snapshot, prefs.targetMode || "dm");
+          }
           if (r.drainedCount > 0) {
             showHudToast("✅ Anti-Spam Warteschleife: " + r.drainedCount + " Sendung(en) automatisch zugestellt!");
             if (typeof loadTmaActivityLogPreviewClient === "function" && state.currentView === "settings") {
@@ -3189,7 +3575,9 @@
           const flood429Active = Boolean(r.snapshot.gauges?.floodWait429?.active);
           const flood429Sec = flood429Active ? Number(r.snapshot.gauges?.floodWait429?.remainingSec || 0) : 0;
           const chatCooldownMs = Number(r.snapshot.gauges?.singleChatPacing?.cooldownMs || 0);
-          const hasActiveWork = Number(r.snapshot.queueCount || 0) > 0 || flood429Active || chatCooldownMs > 0;
+          // Cloudflare Free Worker sparen: Nur weiterpollen wenn serverseitige Queue oder 429 Flood-Wait aktiv ist.
+          // Lokales 1.15s Einzel-Chat-Pacing wird rein clientseitig heruntergezählt (0 Worker-Requests!).
+          const hasActiveWork = Number(r.snapshot.queueCount || 0) > 0 || flood429Active;
           try {
             if (hasActiveWork) sessionStorage.setItem("tma_antispam_pending", "1");
             else sessionStorage.removeItem("tma_antispam_pending");
