@@ -763,7 +763,7 @@
               selectedSource?.file_id ||
               selectedSource?.tg_file_id ||
               firstChunk?.file_id ||
-              (botChannelId && botMsgId > 0 ? (botChannelId + ":" + botMsgId) : "")
+              (botChannelId && botMsgId > 0 ? ("tg_export_" + botChannelId + "_" + botMsgId) : "")
             ).trim();
             if (isUnencryptedSrc && botFileRef && typeof requestTelegramStream === "function") {
               showHudToast("📨 Sende unverschlüsselten Stream direkt per Telegram-Bot (ohne API-Key)…");
