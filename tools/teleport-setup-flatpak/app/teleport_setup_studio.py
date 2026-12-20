@@ -4107,44 +4107,45 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
         body.append(grp_invites)
 
         grp_dev = Adw.PreferencesGroup(
-            title="Nutzer- &amp; Geräte-Cockpit (Schlüssel-Verteilung &amp; Rotation)",
-            description="Liest alle Nutzer &amp; Geräte aus, prüft Signaturen &amp; PSKs und zeigt sprechende Geräte-Karten mit 1-Klick-Aktionen.",
+            title="Geräte &amp; Schlüssel",
         )
         self.adm_devices_row = Adw.ActionRow(
-            title="1. Alle Nutzer &amp; Geräte auslesen",
-            subtitle="Lädt alle Nutzer-Status, prüft TP_ENC_BIND &amp; ordnet eingelöste Einladungen (reg_mac) automatisch zu",
+            title="Alle Nutzer &amp; Geräte",
+            subtitle="Aktualisiert die Liste oder sendet den Film-Schlüssel an wartende Geräte",
         )
         dev_top_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6, valign=Gtk.Align.CENTER)
-        b_self_qr = Gtk.Button(label="Mein Admin-QR")
-        b_self_qr.set_tooltip_text("Zeigt deinen eigenen Admin-Sicherheits-Code (TPKEY1) & QR-Code zum Koppeln deines eigenen Handys")
+        b_self_qr = Gtk.Button(label="Mein QR")
+        b_self_qr.set_tooltip_text("Zeigt deinen eigenen Admin-QR-Code zum Koppeln deines eigenen Handys")
         b_self_qr.connect("clicked", self._on_admin_show_self_psk)
-        b_list = Gtk.Button(label="Liste laden")
-        b_list.add_css_class("suggested-action")
+        b_list = Gtk.Button(label="Aktualisieren")
         b_list.connect("clicked", self._on_admin_list_devices)
+        b_grant = Gtk.Button(label="Schlüssel senden")
+        b_grant.add_css_class("suggested-action")
+        b_grant.set_tooltip_text("Sendet den Film-Schlüssel an alle verifizierten Geräte")
+        b_grant.connect("clicked", self._on_admin_grant_all)
         dev_top_box.append(b_self_qr)
         dev_top_box.append(b_list)
+        dev_top_box.append(b_grant)
         self.adm_devices_row.add_suffix(dev_top_box)
         grp_dev.add(self.adm_devices_row)
 
-        r_grant = Adw.ActionRow(title="2. Film-Schlüssel an alle verifizierten Geräte senden", subtitle="Verteilt deinen lokalen Live-App-Key mit individuellem user_psk → device_psk (0x02) an alle aktiven Geräte")
-        b_grant = Gtk.Button(label="Schlüssel verteilen", valign=Gtk.Align.CENTER)
-        b_grant.add_css_class("suggested-action")
-        b_grant.connect("clicked", self._on_admin_grant_all)
-        r_grant.add_suffix(b_grant)
-        grp_dev.add(r_grant)
-
-        r_rot = Adw.ActionRow(title="3. Neuen Schlüssel rotieren (2-Phasen)", subtitle="Prüft alle aktiven Geräte auf gültige Signaturen/PSKs, erstellt neue Key-Version und schaltet atomar um")
+        dev_maint_exp = Adw.ExpanderRow(
+            title="Sicherheit &amp; Wartung",
+            subtitle="Schlüssel rotieren (Notfall) oder Bot-Webhook neu verbinden",
+        )
+        r_rot = Adw.ActionRow(title="Neuen Schlüssel rotieren (2-Phasen)", subtitle="Erstellt neue Key-Version für alle aktiven Geräte")
         b_rot = Gtk.Button(label="Key rotieren", valign=Gtk.Align.CENTER)
         b_rot.add_css_class("destructive-action")
         b_rot.connect("clicked", self._on_admin_rotate_key)
         r_rot.add_suffix(b_rot)
-        grp_dev.add(r_rot)
+        dev_maint_exp.add_row(r_rot)
 
-        r_wh = Adw.ActionRow(title="4. Telegram-Bot-Webhook verbinden", subtitle="Verknüpft deinen Bot automatisch mit deinem Server (kein Bot-Token nötig — nutzt deinen lokalen Webhook-Schlüssel)")
+        r_wh = Adw.ActionRow(title="Telegram-Bot-Webhook verbinden", subtitle="Verknüpft deinen Bot neu mit dem Cloudflare-Worker")
         b_wh = Gtk.Button(label="Webhook aktivieren", valign=Gtk.Align.CENTER)
         b_wh.connect("clicked", self._on_admin_set_webhook)
         r_wh.add_suffix(b_wh)
-        grp_dev.add(r_wh)
+        dev_maint_exp.add_row(r_wh)
+        grp_dev.add(dev_maint_exp)
         body.append(grp_dev)
 
         # Cockpit Search & Filter Bar (Client-side, 0 server latency)
