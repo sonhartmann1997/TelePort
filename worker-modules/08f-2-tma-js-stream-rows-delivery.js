@@ -749,6 +749,39 @@
             !tgApiSt.auth_required
           );
           if (needsLocalTgApiSetup) {
+            // Auto-Fallback: Unverschlüsselte Passthrough-Quellen (stream_enc == null) direkt per Telegram-Bot
+            // senden — ganz ohne Telegram API-ID & API-Hash!
+            const isUnencryptedSrc = Boolean(
+              selectedSource &&
+              selectedSource.stream_enc !== "aes-256-ctr" &&
+              selectedSource.stream_enc !== "aes-256-ctr-v2"
+            );
+            const firstChunk = Array.isArray(selectedSource?.chunks) && selectedSource.chunks.length > 0 ? selectedSource.chunks[0] : null;
+            const botChannelId = String(selectedSource?.channel_id || firstChunk?.channel_id || "").trim();
+            const botMsgId = Number(selectedSource?.msg_id || selectedSource?.message_id || firstChunk?.bot_api_message_id || firstChunk?.msg_id || 0);
+            const botFileRef = String(
+              selectedSource?.file_id ||
+              selectedSource?.tg_file_id ||
+              firstChunk?.file_id ||
+              (botChannelId && botMsgId > 0 ? (botChannelId + ":" + botMsgId) : "")
+            ).trim();
+            if (isUnencryptedSrc && botFileRef && typeof requestTelegramStream === "function") {
+              showHudToast("📨 Sende unverschlüsselten Stream direkt per Telegram-Bot (ohne API-Key)…");
+              await requestTelegramStream(
+                botFileRef,
+                titleStr,
+                String(selectedSource?.resolution || "1080p"),
+                {
+                  deliveryMode: "bot",
+                  typeCode: tc,
+                  tmdbId: tid,
+                  season: seasonNum,
+                  episode: episodeNum,
+                  epTitle: epTitleStr
+                }
+              );
+              return true;
+            }
             showHudToast("🔑 Direkt abspielen erfordert Telegram API-Keys (api_id & api_hash). Nutze den Bot-Versand oder hinterlege jetzt deine API-Keys.");
             if (typeof openTgApiSetupWizardClient === "function") {
               const wizardSaved = await openTgApiSetupWizardClient({
