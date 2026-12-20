@@ -2409,12 +2409,13 @@ class MainActivity : Activity() {
                         val tmdbId = json.optInt("tmdb_id", 0)
                         val storageEmpty = json.optBoolean("storage_channels_empty", false)
 
+                        val rowEpisode = json.optInt("episode", episode).coerceAtLeast(0)
                         if (encB64u.isNotEmpty()) {
                             catalogDb.upsertEncryptedMediaSourcesLocally(
                                 mediaId = mediaId,
                                 tmdbId = tmdbId,
                                 season = season,
-                                episode = episode,
+                                episode = rowEpisode,
                                 revisionId = revId,
                                 keyVersion = kv,
                                 encryptedSourcesB64u = encB64u

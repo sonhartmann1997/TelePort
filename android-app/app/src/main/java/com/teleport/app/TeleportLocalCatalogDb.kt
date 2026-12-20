@@ -751,6 +751,19 @@ class TeleportLocalCatalogDb(
         var pageCount = 0
         var lastHasMore = false
 
+        // Zero-D1 Static-Asset Basis-Snapshot Loader (cold start: cursorRev == 0L):
+        // Hydrates full encrypted basis catalog in 1-2 static asset fetches (0 D1 reads, 0 Worker CPU),
+        // then lets the normal delta-sync loop below pull only newer D1 deltas (or instant 304).
+        if (cursorRev == 0L) {
+            val snapResult = tryHydrateFromStaticSnapshot(origin = origin, onProgress = onProgress)
+            if (snapResult != null && snapResult.snapshotRevisionId > 0L) {
+                totalUpserted += snapResult.itemsUpserted
+                meta = getSyncMeta()
+                cursorRev = snapResult.snapshotRevisionId
+                cursorMediaId = ""
+            }
+        }
+
         while (pageCount < maxPages) {
             pageCount++
 
@@ -1101,6 +1114,162 @@ class TeleportLocalCatalogDb(
             "DEVICE_REVOKED",
             "USER_REVOKED" -> true
             else -> false
+        }
+    }
+
+    private data class StaticSnapshotHydrateResult(
+        val snapshotRevisionId: Long,
+        val itemsUpserted: Int
+    )
+
+    /**
+     * Attempts to hydrate an empty local catalog (`cursorRev == 0`) from the Worker's encrypted
+     * Static-Asset Basis-Snapshot (`/assets/tp-snap-manifest.json` + `/assets/tp-snap-*.bin`).
+     * Completely optional — returns null on 404, missing key, or network error so normal D1 sync runs seamlessly.
+     */
+    private suspend fun tryHydrateFromStaticSnapshot(
+        origin: String,
+        onProgress: ((SyncProgressUpdate) -> Unit)?
+    ): StaticSnapshotHydrateResult? {
+        val liveAppKeys = keystoreVault.getAllLiveAppKeys()
+        if (liveAppKeys.isEmpty()) return null
+        try {
+            val manifestReq = Request.Builder()
+                .url("$origin/assets/tp-snap-manifest.json")
+                .get()
+                .header("Accept", "application/json")
+                .build()
+            val manifestResp = authClient.executeCancellableCall(
+                request = manifestReq,
+                maxResponseBytes = 2 * 1024 * 1024
+            )
+            if (manifestResp.statusCode !in 200..299 || manifestResp.bodyText.isBlank()) {
+                return null
+            }
+            val manifest = JSONObject(manifestResp.bodyText)
+            if (manifest.optInt("version", 0) != 1) return null
+            val snapKv = manifest.optInt("key_version", 1).coerceAtLeast(1)
+            val snapRev = manifest.optLong("snapshot_revision_id", 0L)
+            val snapEpoch = manifest.optString("db_epoch_id", "").trim()
+            val totalEstimate = manifest.optInt("total_items", 0)
+            val parts = manifest.optJSONArray("parts") ?: return null
+            if (snapRev <= 0L || parts.length() == 0) return null
+
+            val appKey = liveAppKeys[snapKv] ?: return null
+            var upsertedTotal = 0
+
+            for (pIdx in 0 until parts.length()) {
+                val partObj = parts.optJSONObject(pIdx) ?: continue
+                val file = partObj.optString("file", "").trim()
+                if (file.isEmpty() || file.contains("/") || file.contains("..")) continue
+                val partReq = Request.Builder()
+                    .url("$origin/assets/${Uri.encode(file)}")
+                    .get()
+                    .build()
+                val partResp = authClient.executeCancellableCall(
+                    request = partReq,
+                    maxResponseBytes = 24 * 1024 * 1024
+                )
+                if (partResp.statusCode !in 200..299 || partResp.bodyText.isBlank()) {
+                    return null
+                }
+                val envB64u = partResp.bodyText.trim()
+                val aadV2 = "v2|catalog_snapshot|part:${pIdx + 1}|$snapKv|$snapRev"
+                val decJson = TeleportCrypto.decryptGcmEnvelopeAuto(
+                    envelopeB64u = envB64u,
+                    masterKey = appKey,
+                    aadV2 = aadV2,
+                    aadV1 = aadV2,
+                    bucketSize = 4096,
+                    maxBytes = 32 * 1024 * 1024
+                )
+                val itemsArr = JSONArray(decJson)
+                synchronized(dbLock) {
+                    val db = writableDatabase
+                    db.beginTransaction()
+                    try {
+                        for (i in 0 until itemsArr.length()) {
+                            val item = itemsArr.optJSONObject(i) ?: continue
+                            val mediaId = item.optString("media_id", "").trim()
+                            val metaJson = item.optJSONObject("meta") ?: continue
+                            if (mediaId.isEmpty()) continue
+                            val tmdbId = item.optInt("tmdb_id", 0)
+                            val mediaType = if (item.optString("media_type", "movie") == "tv") "tv" else "movie"
+                            val revId = item.optLong("revision_id", snapRev)
+                            val kv = item.optInt("key_version", snapKv).coerceAtLeast(1)
+                            val updatedAt = item.optLong("updated_at", System.currentTimeMillis())
+
+                            val title = metaJson.optString("title", metaJson.optString("name", "")).trim()
+                            val originalTitle = metaJson.optString("original_title", metaJson.optString("original_name", "")).trim()
+                            val overview = metaJson.optString("overview", "").trim()
+                            val genresText = jsonArrayOrStringToSearchText(metaJson.opt("genres"))
+                            val castText = jsonArrayOrStringToSearchText(metaJson.opt("cast") ?: metaJson.opt("actors"))
+                            val releaseYear = sequenceOf(
+                                metaJson.optInt("year", 0),
+                                metaJson.optInt("release_year", 0),
+                                metaJson.optString("release_date", "").take(4).toIntOrNull() ?: 0,
+                                metaJson.optString("first_air_date", "").take(4).toIntOrNull() ?: 0
+                            ).firstOrNull { it > 1800 } ?: 0
+                            val posterPath = TeleportImageCache.pickRawPosterFromJson(metaJson)
+                            val backdropPath = TeleportImageCache.pickRawBackdropFromJson(metaJson)
+                            val rating = metaJson.optDouble("vote_average", metaJson.optDouble("rating", 0.0))
+
+                            upsertCatalogItemInTransaction(
+                                db = db,
+                                mediaId = mediaId,
+                                tmdbId = tmdbId,
+                                mediaType = mediaType,
+                                revisionId = revId,
+                                keyVersion = kv,
+                                encryptedMetaB64u = "",
+                                decryptedMetaJson = metaJson.toString(),
+                                title = title,
+                                originalTitle = originalTitle,
+                                overview = overview,
+                                genresText = genresText,
+                                castText = castText,
+                                releaseYear = releaseYear,
+                                posterPath = posterPath,
+                                backdropPath = backdropPath,
+                                rating = rating,
+                                updatedAt = updatedAt
+                            )
+                            upsertedTotal++
+                        }
+                        db.setTransactionSuccessful()
+                    } finally {
+                        db.endTransaction()
+                    }
+                }
+                val pct = (((pIdx + 1).toDouble() / parts.length().toDouble()) * 90.0).toInt().coerceIn(5, 95)
+                onProgress?.invoke(
+                    SyncProgressUpdate(
+                        syncedItemsCount = upsertedTotal,
+                        estimatedTotalItems = maxOf(totalEstimate, upsertedTotal),
+                        percent = pct,
+                        pageNumber = pIdx + 1,
+                        currentRevisionId = snapRev,
+                        serverHeadRevisionId = snapRev,
+                        hasMore = true
+                    )
+                )
+            }
+
+            synchronized(dbLock) {
+                val db = writableDatabase
+                val cv = ContentValues().apply {
+                    put("last_revision_id", snapRev)
+                    put("last_media_id", "")
+                    if (snapEpoch.isNotEmpty()) put("db_epoch_id", snapEpoch)
+                    put("updated_at", System.currentTimeMillis())
+                }
+                db.update("local_sync_meta", SQLiteDatabase.CONFLICT_NONE, cv, "id = 1", null)
+            }
+            return StaticSnapshotHydrateResult(snapshotRevisionId = snapRev, itemsUpserted = upsertedTotal)
+        } catch (_e: Exception) {
+            return null
+        } finally {
+            liveAppKeys.values.forEach { java.util.Arrays.fill(it, 0.toByte()) }
         }
     }
 
@@ -2140,28 +2309,30 @@ class TeleportLocalCatalogDb(
         var keyVersion = 1
 
         try {
+            val safeSeason = season.coerceAtLeast(0)
+            val safeEpisode = episode.coerceAtLeast(0)
             db.query(
                 """
-                SELECT revision_id, key_version, encrypted_sources_b64u
+                SELECT revision_id, key_version, encrypted_sources_b64u, episode
                 FROM media_sources
-                WHERE media_id = ? AND season = ? AND episode = ? AND is_deleted = 0
+                WHERE media_id = ? AND season = ? AND (episode = ? OR episode = 0) AND is_deleted = 0
+                ORDER BY episode DESC
                 LIMIT 1
                 """.trimIndent(),
-                arrayOf(cleanId, season.coerceAtLeast(0).toString(), episode.coerceAtLeast(0).toString())
+                arrayOf(cleanId, safeSeason.toString(), safeEpisode.toString())
             ).use { cursor ->
                 if (cursor.moveToFirst()) {
                     found = true
                     revId = cursor.getLong(0)
                     keyVersion = cursor.getInt(1)
                     val encB64u = cursor.getString(2).orEmpty()
+                    val rowEpisode = cursor.getInt(3).coerceAtLeast(0)
                     if (encB64u.isNotEmpty()) {
                         val appKey = liveAppKeys[keyVersion]
                         if (appKey != null) {
                             try {
-                                val safeSeason = season.coerceAtLeast(0)
-                                val safeEpisode = episode.coerceAtLeast(0)
-                                val aadV2 = TeleportCrypto.buildMediaSourcesAadV2(cleanId, safeSeason, safeEpisode, keyVersion, revId.coerceAtLeast(0L))
-                                val aadV1 = TeleportCrypto.buildMediaSourcesAad(cleanId, safeSeason, safeEpisode, keyVersion)
+                                val aadV2 = TeleportCrypto.buildMediaSourcesAadV2(cleanId, safeSeason, rowEpisode, keyVersion, revId.coerceAtLeast(0L))
+                                val aadV1 = TeleportCrypto.buildMediaSourcesAad(cleanId, safeSeason, rowEpisode, keyVersion)
                                 val decJson = TeleportCrypto.decryptGcmEnvelopeAuto(
                                     envelopeB64u = encB64u,
                                     masterKey = appKey,
@@ -2173,7 +2344,12 @@ class TeleportLocalCatalogDb(
                                 if (decJson.isNotEmpty()) {
                                     val parsed = JSONObject(decJson)
                                     schemaVersion = parsed.optInt("schema_version", 1)
-                                    sourcesArr = parsed.optJSONArray("sources") ?: JSONArray()
+                                    val packedMap = parsed.optJSONObject("packed_episodes")
+                                    sourcesArr = if (packedMap != null && safeEpisode > 0) {
+                                        packedMap.optJSONArray(safeEpisode.toString()) ?: JSONArray()
+                                    } else {
+                                        parsed.optJSONArray("sources") ?: JSONArray()
+                                    }
                                 }
                             } catch (_e: Exception) {}
                         }

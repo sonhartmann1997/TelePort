@@ -2234,6 +2234,28 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
             else:
                 self.ampel_checked_at_lbl.set_visible(False)
 
+        # Update collapsed 1-line System-Status summary on Start page automatically!
+        if hasattr(self, "ampel_expander"):
+            states = [
+                summary.get("worker_state"),
+                summary.get("vault_state"),
+                summary.get("catalog_state"),
+                summary.get("devices_state"),
+                summary.get("pool_state"),
+            ]
+            issues = sum(1 for st in states if st in ("warn", "error"))
+            d1_s = self._last_d1_stats if isinstance(self._last_d1_stats, dict) else {}
+            cat_cnt = int(d1_s.get("catalog_cnt") or 0) if d1_s.get("status") == "ok" else 0
+            cat_part = f" · {cat_cnt:,} Titel".replace(",", ".") if cat_cnt > 0 else ""
+            if issues == 0 and any(st == "ok" for st in states):
+                self.ampel_expander.set_subtitle(
+                    GLib.markup_escape_text(f"✅ Alles bereit{cat_part} · Aufklappen für Details")
+                )
+            elif issues > 0:
+                self.ampel_expander.set_subtitle(
+                    GLib.markup_escape_text(f"⚠️ {issues} Hinweis(e){cat_part} — aufklappen für 1-Klick-Lösung")
+                )
+
         self._refresh_storage_channels_banner()
         return False
 
@@ -7537,10 +7559,65 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
             self._upload_resume_timer_id = None
         self._upload_resume_target_ms = 0
         self._upload_resume_remaining_chunks = 0
+        self._upload_resume_systemd_active = False
+        # Also stop any persistent host systemd --user timer if active
+        repo_dir = self.repo_dir_row.get_text().strip() if hasattr(self, "repo_dir_row") else ""
+        if repo_dir and os.path.isdir(repo_dir):
+            threading.Thread(
+                target=lambda: self._exec_quiet_host(
+                    ["systemctl", "--user", "stop", "teleport-catalog-upload.timer"], repo_dir, timeout=5
+                ),
+                daemon=True,
+            ).start()
         if hasattr(self, "upload_timer_row"):
             self.upload_timer_row.set_visible(False)
         if show_toast:
-            self.show_toast("Auto-Fortsetzungs-Timer abgebrochen.")
+            self.show_toast("Upload-Timer (inkl. Hintergrund-Timer) abgebrochen.")
+
+    def _register_systemd_upload_timer(self, target_ms: int, bypass_quota_cap: bool) -> bool:
+        repo_dir = self.repo_dir_row.get_text().strip()
+        db_name = self.db_name_row.get_text().strip()
+        input_file = self.import_input_row.get_text().strip()
+        ak = self.app_key_file_row.get_text().strip()
+        chunks_dir = self.chunks_dir_row.get_text().strip()
+        backup_dir = self.backup_dir_row.get_text().strip()
+        state_file = self.cfg.get("state_file", "")
+        if not repo_dir or not os.path.isdir(repo_dir):
+            return False
+        # Format local calendar timestamp for systemd-run --on-calendar
+        cal_str = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(target_ms / 1000.0))
+        self._exec_quiet_host(["systemctl", "--user", "stop", "teleport-catalog-upload.timer"], repo_dir, timeout=5)
+        self._exec_quiet_host(["systemctl", "--user", "reset-failed", "teleport-catalog-upload.service"], repo_dir, timeout=5)
+        argv = [
+            "systemd-run",
+            "--user",
+            "--unit=teleport-catalog-upload",
+            "--collect",
+            f"--on-calendar={cal_str}",
+            f"--working-directory={repo_dir}",
+            "node",
+            "scripts/scheduled-catalog-upload.mjs",
+            "--repo-dir", repo_dir,
+            "--db", db_name,
+            "--input", input_file,
+            "--app-key-file", ak,
+            "--chunks-dir", chunks_dir,
+            "--backup-dir", backup_dir,
+        ]
+        if state_file:
+            argv.extend(["--state-file", state_file])
+        if not self.delta_mode_switch.get_active():
+            argv.append("--no-delta")
+        if getattr(self, "pack_seasons_switch", None) and not self.pack_seasons_switch.get_active():
+            argv.append("--no-pack-seasons")
+        if getattr(self, "prune_missing_switch", None) and self.prune_missing_switch.get_active():
+            argv.append("--prune-missing")
+        if self.map_invalid_ids_switch.get_active():
+            argv.append("--map-invalid-ids")
+        if (not bypass_quota_cap) and getattr(self, "d1_quota_guard_switch", None) and self.d1_quota_guard_switch.get_active():
+            argv.extend(["--max-daily-writes", "85000"])
+        rc, _ = self._exec_quiet_host(argv, repo_dir, timeout=10)
+        return rc == 0
 
     def _schedule_upload_resume_timer(
         self, resume_after_ms: int, remaining_chunks: int, reason: str, bypass_quota_cap: bool = False
@@ -7551,6 +7628,13 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
         self._upload_resume_target_ms = target_ms
         self._upload_resume_remaining_chunks = max(1, int(remaining_chunks or 1))
         self._upload_resume_bypass_quota_cap = bool(bypass_quota_cap)
+        self._upload_resume_systemd_active = False
+
+        # Register persistent systemd --user timer on host so upload runs even if Flatpak is closed!
+        def _reg_bg() -> None:
+            ok = self._register_systemd_upload_timer(target_ms, bypass_quota_cap)
+            self._upload_resume_systemd_active = ok
+        threading.Thread(target=_reg_bg, daemon=True).start()
 
         dt_local = time.localtime(target_ms / 1000.0)
         clock_str = time.strftime("%H:%M Uhr", dt_local)
@@ -7564,6 +7648,8 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
                 self._upload_resume_timer_id = None
                 self._upload_resume_bypass_quota_cap = False
                 self.upload_timer_row.set_visible(False)
+                # If systemd timer is active, let the in-app run take over cleanly (stop duplicate systemd timer first)
+                self._cancel_upload_resume_timer(show_toast=False)
                 self.append_log("⏰ Geplante Startzeit erreicht — starte Katalog-Upload automatisch…")
                 self._on_one_click_encrypt_and_upload(None, bypass_quota_cap=bypass)
                 return False
@@ -7572,14 +7658,15 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
             secs = rem_sec % 60
             cd = f"{hrs:02d}:{mins:02d}:{secs:02d}" if hrs > 0 else f"{mins:02d}:{secs:02d}"
             if reason == "PRE_MIDNIGHT_FULL":
-                reason_label = "Komplett-Upload kurz vor 00:00 UTC Reset (ohne 85k-Stopp)"
+                reason_label = "Komplett-Upload vor 00:00 UTC"
             elif reason == "DAILY_BUDGET_GUARD":
                 reason_label = "85k-Reserve-Puffer"
             else:
                 reason_label = "D1-Tageslimit (code 7500)"
+            bg_note = " · läuft auch bei geschlossener App (systemd-Timer)" if getattr(self, "_upload_resume_systemd_active", False) else ""
             sub = (
-                f"⏳ Startet automatisch in {cd} (um {clock_str}) · "
-                f"{self._upload_resume_remaining_chunks} Pakete (~{est_min} Min. Uploadzeit) · {reason_label}"
+                f"⏳ Startet in {cd} (um {clock_str}) · "
+                f"{self._upload_resume_remaining_chunks} Pakete (~{est_min} Min.) · {reason_label}{bg_note}"
             )
             self.upload_timer_row.set_subtitle(GLib.markup_escape_text(sub))
             self.upload_timer_row.set_visible(True)
