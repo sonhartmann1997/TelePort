@@ -1174,17 +1174,45 @@ export async function runBulkCatalogImport(opts: BulkImportOptions): Promise<Bul
   const seenStateKeys = deltaState ? new Set<string>() : null;
 
   const batchSize = Math.max(1, Math.min(50, Math.floor(Number(opts.multiRowBatchSize ?? 25) || 25)));
+  // Cloudflare D1 hard limit: SQLITE_MAX_SQL_LENGTH = 100 KB -> keep every single multi-row INSERT <= 75 KB!
+  const MAX_MULTI_INSERT_BYTES = 75_000;
   const catalogTupleBatch: string[] = [];
+  let catalogBatchBytes = 0;
   const sourcesTupleBatch: string[] = [];
+  let sourcesBatchBytes = 0;
   const flushCatalogBatch = () => {
     if (catalogTupleBatch.length === 0) return;
     writer.addStatement(buildCatalogMultiUpsertSql(catalogTupleBatch), 'catalog', catalogTupleBatch.length);
     catalogTupleBatch.length = 0;
+    catalogBatchBytes = 0;
   };
   const flushSourcesBatch = () => {
     if (sourcesTupleBatch.length === 0) return;
     writer.addStatement(buildSourcesMultiUpsertSql(sourcesTupleBatch), 'sources', sourcesTupleBatch.length);
     sourcesTupleBatch.length = 0;
+    sourcesBatchBytes = 0;
+  };
+  const pushCatalogTuple = (tuple: string) => {
+    const tBytes = Buffer.byteLength(tuple, 'utf8') + 2;
+    if (catalogTupleBatch.length > 0 && (catalogTupleBatch.length >= batchSize || catalogBatchBytes + tBytes > MAX_MULTI_INSERT_BYTES)) {
+      flushCatalogBatch();
+    }
+    catalogTupleBatch.push(tuple);
+    catalogBatchBytes += tBytes;
+    if (catalogTupleBatch.length >= batchSize || catalogBatchBytes >= MAX_MULTI_INSERT_BYTES) {
+      flushCatalogBatch();
+    }
+  };
+  const pushSourcesTuple = (tuple: string) => {
+    const tBytes = Buffer.byteLength(tuple, 'utf8') + 2;
+    if (sourcesTupleBatch.length > 0 && (sourcesTupleBatch.length >= batchSize || sourcesBatchBytes + tBytes > MAX_MULTI_INSERT_BYTES)) {
+      flushSourcesBatch();
+    }
+    sourcesTupleBatch.push(tuple);
+    sourcesBatchBytes += tBytes;
+    if (sourcesTupleBatch.length >= batchSize || sourcesBatchBytes >= MAX_MULTI_INSERT_BYTES) {
+      flushSourcesBatch();
+    }
   };
 
   // Optional Season-Packing buffer: packs all episodes of (mediaId, season) into 1 media_sources row (season=S, episode=0)
@@ -1234,10 +1262,7 @@ export async function runBulkCatalogImport(opts: BulkImportOptions): Promise<Bul
           aad,
           BUCKET_SIZE_CATALOG
         );
-    sourcesTupleBatch.push(buildSourcesValuesTuple(srcRow, rev, opts.keyVersion, encSources));
-    if (sourcesTupleBatch.length >= batchSize) {
-      flushSourcesBatch();
-    }
+    pushSourcesTuple(buildSourcesValuesTuple(srcRow, rev, opts.keyVersion, encSources));
     sourcesRows++;
     if (deltaState) deltaState.entries[stateKey] = rowHash;
   };
@@ -1272,10 +1297,7 @@ export async function runBulkCatalogImport(opts: BulkImportOptions): Promise<Bul
                 aad,
                 BUCKET_SIZE_CATALOG
               );
-          catalogTupleBatch.push(buildCatalogValuesTuple(normalized.catalog, rev, opts.keyVersion, encMeta));
-          if (catalogTupleBatch.length >= batchSize) {
-            flushCatalogBatch();
-          }
+          pushCatalogTuple(buildCatalogValuesTuple(normalized.catalog, rev, opts.keyVersion, encMeta));
           catalogRows++;
           if (deltaState) deltaState.entries[stateKey] = rowHash;
         }
