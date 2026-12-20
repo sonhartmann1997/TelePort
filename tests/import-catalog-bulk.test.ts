@@ -753,7 +753,33 @@ async function main() {
     assert.equal(deltaRes2.manifest.catalogRows, 2, 'Only modified m_302 and new m_303 should be exported');
     assert.equal(deltaRes2.manifest.endRevision, 4);
 
-    // Third run: m_302 re-keyed (TMDB ID corrected -> m_399), m_301 & m_303 unchanged -> 1 new row + 1 auto-tombstone for m_302!
+    // Additive multi-channel check (default pruneMissing=false): uploading a second channel DB must NEVER delete entries from channel 1!
+    const channelBInput = path.join(tmpBase, 'channel-b.ndjson');
+    fs.writeFileSync(
+      channelBInput,
+      [
+        JSON.stringify({ media_id: 'm_401', tmdb_id: 401, media_type: 'movie', meta: { title: 'Channel B Movie', year: 2025 } }),
+      ].join('\n') + '\n',
+      'utf8'
+    );
+    const channelBRes = await runBulkCatalogImport({
+      inputPath: channelBInput,
+      format: 'ndjson',
+      outDir: path.join(tmpBase, 'channel-b-out'),
+      keyVersion: 1,
+      startRevision: 5,
+      dryRun: true,
+      mapInvalidIds: false,
+      maxRowsPerChunk: 500,
+      maxChunkBytes: 9_500_000,
+      stateFilePath: stateFile,
+      appKeyBytes: appKey,
+      repoRoot: process.cwd(),
+    });
+    assert.equal(channelBRes.manifest.catalogRows, 1, 'Channel B movie must be exported');
+    assert.equal(channelBRes.manifest.tombstoneCatalogRows, 0, 'Default additive mode MUST NOT tombstone entries from other channels');
+
+    // Third run (opt-in pruneMissing=true): m_302 re-keyed (TMDB ID corrected -> m_399), m_301 & m_303 unchanged -> 1 new row + 1 auto-tombstone for m_302!
     const deltaInput3 = path.join(tmpBase, 'delta3.ndjson');
     fs.writeFileSync(
       deltaInput3,
@@ -776,6 +802,7 @@ async function main() {
       maxRowsPerChunk: 500,
       maxChunkBytes: 9_500_000,
       stateFilePath: stateFile,
+      pruneMissing: true,
       appKeyBytes: appKey,
       repoRoot: process.cwd(),
     });

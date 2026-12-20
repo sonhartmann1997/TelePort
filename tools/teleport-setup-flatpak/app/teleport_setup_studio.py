@@ -3808,14 +3808,21 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
 
         self.delta_mode_switch = Adw.SwitchRow(
             title="Nur neue &amp; geänderte Einträge hochladen (empfohlen)",
-            subtitle="Überspringt Unverändertes und markiert entfernte/korrigierte Alt-Titel automatisch als gelöscht (Auto-Tombstones).",
+            subtitle="Überspringt Unverändertes — ideal auch für Dateien aus weiteren Kanälen (löscht bestehende Titel NICHT).",
         )
         self.delta_mode_switch.set_active(True)
         grp_src.add(self.delta_mode_switch)
 
+        self.prune_missing_switch = Adw.SwitchRow(
+            title="Fehlende Titel als gelöscht markieren (nur für komplette Master-DB!)",
+            subtitle="AUS lassen, wenn du eine Datei aus einem zweiten/anderen Kanal hochlädst! Nur aktivieren, wenn diese Datei deinen gesamten Bestand enthält.",
+        )
+        self.prune_missing_switch.set_active(False)
+        grp_src.add(self.prune_missing_switch)
+
         self.d1_quota_guard_switch = Adw.SwitchRow(
-            title="D1-Tageslimit schützen &amp; Auto-Fortsetzung (empfohlen)",
-            subtitle="Pausiert bei 85.000 D1-Writes (lässt 15.000 Reserve für Logins/Invites) und setzt per Timer um 00:05 UTC automatisch fort.",
+            title="D1-Tageslimit-Puffer (85.000 Writes/Tag)",
+            subtitle="Pausiert bei 85k Writes (15k Reserve). Für einen Komplett-Upload kurz vor 00:00 UTC nutze einfach den Button „Vor 00:00 UTC planen“.",
         )
         self.d1_quota_guard_switch.set_active(True)
         grp_src.add(self.d1_quota_guard_switch)
@@ -3823,8 +3830,10 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
         self._upload_resume_timer_id: Optional[int] = None
         self._upload_resume_target_ms: int = 0
         self._upload_resume_remaining_chunks: int = 0
+        self._upload_resume_bypass_quota_cap: bool = False
+        self._last_preview_chunks: int = 0
         self.upload_timer_row = Adw.ActionRow(
-            title="Automatische Fortsetzung geplant",
+            title="Geplanter Upload-Timer aktiv",
             subtitle="",
         )
         self.upload_timer_row.set_visible(False)
@@ -3853,10 +3862,16 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
         act_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8, valign=Gtk.Align.CENTER)
         btn_prev = Gtk.Button(label="Vorschau prüfen")
         btn_prev.connect("clicked", self._on_preview_import)
+        btn_pre_midnight = Gtk.Button(label="Vor 00:00 UTC planen")
+        btn_pre_midnight.set_tooltip_text(
+            "Plant den Komplett-Upload kurz vor dem Cloudflare-Reset (00:00 UTC minus geschätzte Uploadzeit minus 3 Min. Puffer), damit die DB nur wenige Minuten gesperrt ist."
+        )
+        btn_pre_midnight.connect("clicked", self._on_schedule_pre_midnight_upload)
         btn_go = Gtk.Button(label="Jetzt verschlüsseln & hochladen")
         btn_go.add_css_class("suggested-action")
         btn_go.connect("clicked", self._on_one_click_encrypt_and_upload)
         act_box.append(btn_prev)
+        act_box.append(btn_pre_midnight)
         act_box.append(btn_go)
         act_row.add_suffix(act_box)
         grp_src.add(act_row)
@@ -7388,6 +7403,8 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
         ]
         if self.delta_mode_switch.get_active():
             argv.extend(["--state-file", self.cfg["state_file"]])
+            if getattr(self, "prune_missing_switch", None) and self.prune_missing_switch.get_active():
+                argv.append("--prune-missing")
         if dry_run:
             argv.append("--dry-run")
         else:
@@ -7422,6 +7439,7 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
                 neu = cat + src
                 skip = int(summary.get("skippedUnchangedRows", 0))
                 chunks = int(summary.get("chunkCount", 0))
+                self._last_preview_chunks = chunks
                 est_sec = max(5, chunks * 3)
                 est_dur = f"~{est_sec} Sek." if est_sec < 90 else f"~{max(1, round(est_sec / 60))} Min."
                 tomb_txt = f" · {tomb_total:,} gelöschte Alt-Einträge" if tomb_total > 0 else ""
@@ -7456,12 +7474,15 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
         if show_toast:
             self.show_toast("Auto-Fortsetzungs-Timer abgebrochen.")
 
-    def _schedule_upload_resume_timer(self, resume_after_ms: int, remaining_chunks: int, reason: str) -> None:
+    def _schedule_upload_resume_timer(
+        self, resume_after_ms: int, remaining_chunks: int, reason: str, bypass_quota_cap: bool = False
+    ) -> None:
         self._cancel_upload_resume_timer(show_toast=False)
         now_ms = int(time.time() * 1000)
-        target_ms = max(now_ms + 60_000, int(resume_after_ms or (now_ms + 3_600_000)))
+        target_ms = max(now_ms + 15_000, int(resume_after_ms or (now_ms + 3_600_000)))
         self._upload_resume_target_ms = target_ms
         self._upload_resume_remaining_chunks = max(1, int(remaining_chunks or 1))
+        self._upload_resume_bypass_quota_cap = bool(bypass_quota_cap)
 
         dt_local = time.localtime(target_ms / 1000.0)
         clock_str = time.strftime("%H:%M Uhr", dt_local)
@@ -7471,19 +7492,26 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
             cur_ms = int(time.time() * 1000)
             rem_sec = max(0, (self._upload_resume_target_ms - cur_ms) // 1000)
             if rem_sec <= 0:
+                bypass = bool(getattr(self, "_upload_resume_bypass_quota_cap", False))
                 self._upload_resume_timer_id = None
+                self._upload_resume_bypass_quota_cap = False
                 self.upload_timer_row.set_visible(False)
-                self.append_log("⏰ D1-Reset erreicht — setze pausierten Katalog-Upload automatisch fort…")
-                self._on_one_click_encrypt_and_upload(None)
+                self.append_log("⏰ Geplante Startzeit erreicht — starte Katalog-Upload automatisch…")
+                self._on_one_click_encrypt_and_upload(None, bypass_quota_cap=bypass)
                 return False
             hrs = rem_sec // 3600
             mins = (rem_sec % 3600) // 60
             secs = rem_sec % 60
             cd = f"{hrs:02d}:{mins:02d}:{secs:02d}" if hrs > 0 else f"{mins:02d}:{secs:02d}"
-            reason_label = "85k-Reserve-Puffer" if reason == "DAILY_BUDGET_GUARD" else "D1-Tageslimit (code 7500)"
+            if reason == "PRE_MIDNIGHT_FULL":
+                reason_label = "Komplett-Upload kurz vor 00:00 UTC Reset (ohne 85k-Stopp)"
+            elif reason == "DAILY_BUDGET_GUARD":
+                reason_label = "85k-Reserve-Puffer"
+            else:
+                reason_label = "D1-Tageslimit (code 7500)"
             sub = (
-                f"⏳ Startet automatisch in {cd} (um {clock_str} nach 00:00 UTC Reset) · "
-                f"{self._upload_resume_remaining_chunks} Pakete offen (~{est_min} Min. Uploadzeit) · Grund: {reason_label}"
+                f"⏳ Startet automatisch in {cd} (um {clock_str}) · "
+                f"{self._upload_resume_remaining_chunks} Pakete (~{est_min} Min. Uploadzeit) · {reason_label}"
             )
             self.upload_timer_row.set_subtitle(GLib.markup_escape_text(sub))
             self.upload_timer_row.set_visible(True)
@@ -7492,7 +7520,31 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
         _tick()
         self._upload_resume_timer_id = GLib.timeout_add_seconds(1, _tick)
 
-    def _on_one_click_encrypt_and_upload(self, _btn: Optional[Gtk.Button]) -> None:
+    def _on_schedule_pre_midnight_upload(self, _btn: Gtk.Button) -> None:
+        input_file = self.import_input_row.get_text().strip()
+        if not input_file or not os.path.isfile(input_file):
+            self.show_toast("Bitte zuerst deine Film-/Serien-Datei auswählen.")
+            return
+        chunks = max(1, int(getattr(self, "_last_preview_chunks", 0) or 200))
+        est_upload_sec = max(60, chunks * 3)
+        lead_sec = est_upload_sec + 180  # Uploadzeit + 3 Min. Puffer vor 00:00 UTC Reset
+
+        now_sec = int(time.time())
+        utc_now = time.gmtime(now_sec)
+        # Next 00:00 UTC midnight
+        sec_since_utc_midnight = utc_now.tm_hour * 3600 + utc_now.tm_min * 60 + utc_now.tm_sec
+        sec_until_utc_midnight = 86400 - sec_since_utc_midnight
+        if sec_until_utc_midnight <= lead_sec:
+            # Already inside the pre-midnight window -> start in 15 seconds (finishes right around reset)
+            target_ms = (now_sec + 15) * 1000
+        else:
+            target_ms = (now_sec + sec_until_utc_midnight - lead_sec) * 1000
+
+        self._schedule_upload_resume_timer(target_ms, chunks, "PRE_MIDNIGHT_FULL", bypass_quota_cap=True)
+        clock_str = time.strftime("%H:%M Uhr", time.localtime(target_ms / 1000.0))
+        self.show_toast(f"⏰ Vor-Mitternacht-Upload für {clock_str} geplant (inkl. ~{max(1, round(est_upload_sec / 60))} Min. Uploadzeit)!")
+
+    def _on_one_click_encrypt_and_upload(self, _btn: Optional[Gtk.Button], bypass_quota_cap: bool = False) -> None:
         self._cancel_upload_resume_timer(show_toast=False)
         input_file = self.import_input_row.get_text().strip()
         if not input_file or not os.path.isfile(input_file):
@@ -7506,7 +7558,9 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
         db_name = self.db_name_row.get_text().strip()
         chunks_dir = self.chunks_dir_row.get_text().strip()
         backup_dir = self.backup_dir_row.get_text().strip()
-        use_quota_guard = bool(getattr(self, "d1_quota_guard_switch", None) and self.d1_quota_guard_switch.get_active())
+        use_quota_guard = (not bypass_quota_cap) and bool(
+            getattr(self, "d1_quota_guard_switch", None) and self.d1_quota_guard_switch.get_active()
+        )
 
         def task() -> Tuple[bool, str]:
             pending_state = Path(chunks_dir) / "pending-import-state.json"

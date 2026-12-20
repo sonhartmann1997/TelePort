@@ -53,6 +53,8 @@ export interface BulkImportOptions {
   stateFilePath?: string;
   /** Optional deferred output path for updated delta state (promoted only after remote upload succeeds). */
   pendingStateOutPath?: string;
+  /** Opt-in: emit is_deleted=1 tombstones for entries present in stateFilePath but absent in current input. NEVER enable for multi-channel additive imports! */
+  pruneMissing?: boolean;
   /** Optional repo root guard to prevent accidental writes into git tree. */
   repoRoot?: string;
   allowRepoOut?: boolean;
@@ -1219,8 +1221,8 @@ export async function runBulkCatalogImport(opts: BulkImportOptions): Promise<Bul
       }
     }
 
-    // Auto-Tombstones for removed/re-keyed entries (e.g., corrected TMDB IDs in Delta-Mode)
-    if (deltaState && hadPreviousDeltaEntries && seenStateKeys) {
+    // Opt-in Auto-Tombstones for removed/re-keyed entries (ONLY when --prune-missing is explicitly enabled for a full master snapshot!)
+    if (opts.pruneMissing && deltaState && hadPreviousDeltaEntries && seenStateKeys) {
       const removedKeys = Object.keys(deltaState.entries)
         .filter((k) => !seenStateKeys.has(k))
         .sort();
@@ -1356,6 +1358,7 @@ export function parseBulkImportCliArgs(argv: string[], repoRoot: string): BulkIm
   let sqliteTable: string | undefined;
   let stateFilePath: string | undefined;
   let pendingStateOutPath: string | undefined;
+  let pruneMissing = false;
   let appKeyFile: string | undefined;
   let appKeyStdin = false;
   let allowRepoOut = false;
@@ -1393,6 +1396,8 @@ export function parseBulkImportCliArgs(argv: string[], repoRoot: string): BulkIm
       stateFilePath = argv[++i] ?? '';
     } else if (arg === '--pending-state-out') {
       pendingStateOutPath = argv[++i] ?? '';
+    } else if (arg === '--prune-missing') {
+      pruneMissing = true;
     } else if (arg === '--app-key-file') {
       appKeyFile = argv[++i] ?? '';
     } else if (arg === '--app-key-stdin') {
@@ -1446,6 +1451,7 @@ export function parseBulkImportCliArgs(argv: string[], repoRoot: string): BulkIm
     sqliteTable,
     stateFilePath,
     pendingStateOutPath,
+    pruneMissing,
     appKeyFile,
     appKeyStdin,
     repoRoot,
