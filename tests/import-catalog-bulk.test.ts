@@ -753,6 +753,62 @@ async function main() {
     assert.equal(deltaRes2.manifest.catalogRows, 2, 'Only modified m_302 and new m_303 should be exported');
     assert.equal(deltaRes2.manifest.endRevision, 4);
 
+    // Third run: m_302 re-keyed (TMDB ID corrected -> m_399), m_301 & m_303 unchanged -> 1 new row + 1 auto-tombstone for m_302!
+    const deltaInput3 = path.join(tmpBase, 'delta3.ndjson');
+    fs.writeFileSync(
+      deltaInput3,
+      [
+        JSON.stringify({ media_id: 'm_301', tmdb_id: 301, media_type: 'movie', meta: { title: 'Unchanged Movie', year: 2020 } }),
+        JSON.stringify({ media_id: 'm_399', tmdb_id: 399, media_type: 'movie', meta: { title: 'Corrected TMDB Movie', year: 2021 } }),
+        JSON.stringify({ media_id: 'm_303', tmdb_id: 303, media_type: 'movie', meta: { title: 'Brand New Movie', year: 2026 } }),
+      ].join('\n') + '\n',
+      'utf8'
+    );
+    const deltaOut3 = path.join(tmpBase, 'delta-out-3');
+    const deltaRes3 = await runBulkCatalogImport({
+      inputPath: deltaInput3,
+      format: 'ndjson',
+      outDir: deltaOut3,
+      keyVersion: 1,
+      startRevision: 5,
+      dryRun: false,
+      mapInvalidIds: false,
+      maxRowsPerChunk: 500,
+      maxChunkBytes: 9_500_000,
+      stateFilePath: stateFile,
+      appKeyBytes: appKey,
+      repoRoot: process.cwd(),
+    });
+    assert.equal(deltaRes3.manifest.catalogRows, 1, 'Only re-keyed m_399 should be upserted');
+    assert.equal(deltaRes3.manifest.tombstoneCatalogRows, 1, 'Removed old m_302 must emit an auto-tombstone');
+    assert.equal(deltaRes3.manifest.skippedUnchangedRows, 2);
+    assert.ok(deltaRes3.manifest.estimatedD1Writes >= 10, 'estimatedD1Writes must account for catalog + tombstone indexes');
+    const delta3Sql = fs.readFileSync(path.join(deltaOut3, deltaRes3.manifest.chunks[0].file), 'utf8');
+    assert.ok(delta3Sql.includes("is_deleted = 1") && delta3Sql.includes("WHERE media_id = 'm_302'"), 'Auto-tombstone SQL must mark m_302 deleted');
+
+    // Quota pause test (D1 code 7500 -> clean pausedByQuota result with resumeAfterMs)
+    const quotaPauseRes = runUploadD1Bulk({
+      dbName: 'teleport-db',
+      chunksDir: deltaOut3,
+      backupDir: path.join(tmpBase, 'quota-bkp'),
+      skipPreflight: true,
+      execCommand: (_cmd, args) => {
+        if (args.includes('export')) {
+          const outArg = args.find((a) => a.startsWith('--output='))!;
+          fs.writeFileSync(outArg.slice('--output='.length), '-- mock backup\n', 'utf8');
+          return { status: 0, stdout: 'ok', stderr: '' };
+        }
+        return {
+          status: 1,
+          stdout: '',
+          stderr: "Your account has exceeded D1's free tier daily row write limit. [code: 7500]",
+        };
+      },
+    });
+    assert.equal(quotaPauseRes.pausedByQuota, true);
+    assert.equal(quotaPauseRes.pauseReason, 'D1_QUOTA_7500');
+    assert.ok((quotaPauseRes.resumeAfterMs ?? 0) > Date.now(), 'resumeAfterMs must point to next UTC reset');
+
     // Encrypted Vault Backup & Restore roundtrip (scrypt + AES-256-GCM)
     const vaultSrcDir = path.join(tmpBase, 'vault-src');
     const vaultRestoredDir = path.join(tmpBase, 'vault-restored');

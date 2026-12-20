@@ -78,6 +78,9 @@ export interface BulkImportManifest {
   totalInputRecords: number;
   catalogRows: number;
   sourcesRows: number;
+  tombstoneCatalogRows: number;
+  tombstoneSourcesRows: number;
+  estimatedD1Writes: number;
   skippedUnchangedRows: number;
   mappedIdsCount: number;
   chunkCount: number;
@@ -259,6 +262,61 @@ function buildSystemMetaUpdateSql(headRevisionId: number, updatedAtMs: number): 
     `UPDATE system_meta SET catalog_revision_id = MAX(catalog_revision_id, ${sqlSafeInt(headRevisionId, 'catalog_revision_id')}), ` +
     `updated_at = ${sqlSafeInt(updatedAtMs, 'updated_at')} WHERE id = 1;`
   );
+}
+
+function buildCatalogTombstoneSql(
+  mediaId: string,
+  revisionId: number,
+  keyVersion: number,
+  deletedAtMs: number,
+  encryptedMetaB64u: string
+): string {
+  assertValidContractId(mediaId, 'media_id');
+  return (
+    `UPDATE media_catalog SET revision_id = ${sqlSafeInt(revisionId, 'revision_id')}, ` +
+    `key_version = ${sqlSafeInt(keyVersion, 'key_version')}, is_deleted = 1, ` +
+    `deleted_at = ${sqlSafeInt(deletedAtMs, 'deleted_at')}, ` +
+    `encrypted_meta_b64u = ${sqlSafeB64u(encryptedMetaB64u, 'encrypted_meta_b64u')}, ` +
+    `updated_at = ${sqlSafeInt(deletedAtMs, 'updated_at')} ` +
+    `WHERE media_id = ${sqlQuoteString(mediaId)};`
+  );
+}
+
+function buildSourcesTombstoneSql(
+  mediaId: string,
+  season: number,
+  episode: number,
+  revisionId: number,
+  keyVersion: number,
+  deletedAtMs: number,
+  encryptedSourcesB64u: string
+): string {
+  assertValidContractId(mediaId, 'media_id');
+  return (
+    `UPDATE media_sources SET revision_id = ${sqlSafeInt(revisionId, 'revision_id')}, ` +
+    `key_version = ${sqlSafeInt(keyVersion, 'key_version')}, is_deleted = 1, ` +
+    `deleted_at = ${sqlSafeInt(deletedAtMs, 'deleted_at')}, ` +
+    `encrypted_sources_b64u = ${sqlSafeB64u(encryptedSourcesB64u, 'encrypted_sources_b64u')}, ` +
+    `updated_at = ${sqlSafeInt(deletedAtMs, 'updated_at')} ` +
+    `WHERE media_id = ${sqlQuoteString(mediaId)} AND season = ${sqlSafeInt(season, 'season')} AND episode = ${sqlSafeInt(episode, 'episode')};`
+  );
+}
+
+/**
+ * Estimates Cloudflare D1 row writes including secondary index maintenance:
+ * - media_catalog: PK + UNIQUE(tmdb_id,media_type) + 2 secondary indexes (~4 writes/row)
+ * - media_sources: PK + 2 secondary indexes (~3 writes/row)
+ */
+export function estimateD1RowWrites(
+  catalogRows: number,
+  sourcesRows: number,
+  tombstoneCatalogRows = 0,
+  tombstoneSourcesRows = 0
+): number {
+  const totalCatalog = Math.max(0, catalogRows) + Math.max(0, tombstoneCatalogRows);
+  const totalSources = Math.max(0, sourcesRows) + Math.max(0, tombstoneSourcesRows);
+  if (totalCatalog === 0 && totalSources === 0) return 0;
+  return totalCatalog * 4 + totalSources * 3 + 2;
 }
 
 // ============================================================================
@@ -1079,10 +1137,14 @@ export async function runBulkCatalogImport(opts: BulkImportOptions): Promise<Bul
   const writer = new SqlChunkWriter(outDir, opts.dryRun, opts.maxRowsPerChunk, opts.maxChunkBytes);
   const nowMs = opts.nowMs ?? Date.now();
   const deltaState = stateFilePath ? loadLocalDeltaState(stateFilePath) : null;
+  const hadPreviousDeltaEntries = Boolean(deltaState && Object.keys(deltaState.entries).length > 0);
+  const seenStateKeys = deltaState ? new Set<string>() : null;
 
   let totalInputRecords = 0;
   let catalogRows = 0;
   let sourcesRows = 0;
+  let tombstoneCatalogRows = 0;
+  let tombstoneSourcesRows = 0;
   let skippedUnchangedRows = 0;
   let nextRevision = opts.startRevision;
 
@@ -1093,6 +1155,7 @@ export async function runBulkCatalogImport(opts: BulkImportOptions): Promise<Bul
 
       if (normalized.catalog) {
         const stateKey = `cat:${normalized.catalog.mediaId}`;
+        if (seenStateKeys) seenStateKeys.add(stateKey);
         const rowHash = deltaState
           ? computeLocalDeltaHash({
               kv: opts.keyVersion,
@@ -1124,6 +1187,7 @@ export async function runBulkCatalogImport(opts: BulkImportOptions): Promise<Bul
 
       for (const srcRow of normalized.sources) {
         const stateKey = `src:${srcRow.mediaId}:${srcRow.season}:${srcRow.episode}`;
+        if (seenStateKeys) seenStateKeys.add(stateKey);
         const rowHash = deltaState
           ? computeLocalDeltaHash({
               kv: opts.keyVersion,
@@ -1155,11 +1219,77 @@ export async function runBulkCatalogImport(opts: BulkImportOptions): Promise<Bul
       }
     }
 
-    const totalEmittedRows = catalogRows + sourcesRows;
+    // Auto-Tombstones for removed/re-keyed entries (e.g., corrected TMDB IDs in Delta-Mode)
+    if (deltaState && hadPreviousDeltaEntries && seenStateKeys) {
+      const removedKeys = Object.keys(deltaState.entries)
+        .filter((k) => !seenStateKeys.has(k))
+        .sort();
+      for (const prevKey of removedKeys) {
+        if (prevKey.startsWith('cat:')) {
+          const mediaId = prevKey.slice(4);
+          if (CONTRACT_ID_RE.test(mediaId)) {
+            const rev = nextRevision++;
+            const aad = buildCatalogAadV2(mediaId, opts.keyVersion, rev);
+            const encMeta = opts.dryRun
+              ? 'A'.repeat(1420)
+              : await encryptGcmV2Envelope(
+                  JSON.stringify({ schema_version: 2, deleted: true }),
+                  appKey!,
+                  aad,
+                  BUCKET_SIZE_CATALOG
+                );
+            writer.addStatement(buildCatalogTombstoneSql(mediaId, rev, opts.keyVersion, nowMs, encMeta), 'catalog');
+            tombstoneCatalogRows++;
+          }
+          delete deltaState.entries[prevKey];
+        } else if (prevKey.startsWith('src:')) {
+          const lastColon = prevKey.lastIndexOf(':');
+          const secondLastColon = lastColon > 4 ? prevKey.lastIndexOf(':', lastColon - 1) : -1;
+          if (secondLastColon > 4 && lastColon > secondLastColon + 1) {
+            const mediaId = prevKey.slice(4, secondLastColon);
+            const season = Number(prevKey.slice(secondLastColon + 1, lastColon));
+            const episode = Number(prevKey.slice(lastColon + 1));
+            if (
+              CONTRACT_ID_RE.test(mediaId) &&
+              Number.isSafeInteger(season) &&
+              season >= 0 &&
+              Number.isSafeInteger(episode) &&
+              episode >= 0
+            ) {
+              const rev = nextRevision++;
+              const aad = buildSourcesAadV2(mediaId, season, episode, opts.keyVersion, rev);
+              const encSources = opts.dryRun
+                ? 'A'.repeat(1420)
+                : await encryptGcmV2Envelope(
+                    JSON.stringify({ schema_version: 2, deleted: true, sources: [] }),
+                    appKey!,
+                    aad,
+                    BUCKET_SIZE_CATALOG
+                  );
+              writer.addStatement(
+                buildSourcesTombstoneSql(mediaId, season, episode, rev, opts.keyVersion, nowMs, encSources),
+                'sources'
+              );
+              tombstoneSourcesRows++;
+            }
+          }
+          delete deltaState.entries[prevKey];
+        }
+      }
+    }
+
+    const totalEmittedRows = catalogRows + sourcesRows + tombstoneCatalogRows + tombstoneSourcesRows;
     const endRevision = totalEmittedRows > 0 ? nextRevision - 1 : opts.startRevision - 1;
     if (totalEmittedRows > 0) {
       writer.finalizeWithSystemMeta(buildSystemMetaUpdateSql(endRevision, nowMs));
     }
+
+    const estimatedD1Writes = estimateD1RowWrites(
+      catalogRows,
+      sourcesRows,
+      tombstoneCatalogRows,
+      tombstoneSourcesRows
+    );
 
     const manifest: BulkImportManifest = {
       schemaVersion: 2,
@@ -1171,6 +1301,9 @@ export async function runBulkCatalogImport(opts: BulkImportOptions): Promise<Bul
       totalInputRecords,
       catalogRows,
       sourcesRows,
+      tombstoneCatalogRows,
+      tombstoneSourcesRows,
+      estimatedD1Writes,
       skippedUnchangedRows,
       mappedIdsCount: sanitizer.getMappedCount(),
       chunkCount: writer.entries.length,
@@ -1343,6 +1476,9 @@ if (isDirectExecution) {
             totalInputRecords: result.manifest.totalInputRecords,
             catalogRows: result.manifest.catalogRows,
             sourcesRows: result.manifest.sourcesRows,
+            tombstoneCatalogRows: result.manifest.tombstoneCatalogRows,
+            tombstoneSourcesRows: result.manifest.tombstoneSourcesRows,
+            estimatedD1Writes: result.manifest.estimatedD1Writes,
             skippedUnchangedRows: result.manifest.skippedUnchangedRows,
             mappedIdsCount: result.manifest.mappedIdsCount,
             chunkCount: result.manifest.chunkCount,

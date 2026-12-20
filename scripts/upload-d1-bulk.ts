@@ -29,8 +29,10 @@ export interface CommandExecResult {
 
 export type CommandExecutor = (cmd: string, args: string[], cwd: string) => CommandExecResult;
 
+export const D1_QUOTA_PAUSE_EXIT_CODE = 42;
+
 export interface UploadProgressEvent {
-  phase: 'preflight' | 'backup' | 'chunk' | 'verify' | 'done';
+  phase: 'preflight' | 'backup' | 'chunk' | 'paused' | 'verify' | 'done';
   current: number;
   total: number;
   percent: number;
@@ -44,6 +46,8 @@ export interface UploadD1BulkOptions {
   checkpointPath?: string;
   dryRun?: boolean;
   skipPreflight?: boolean;
+  /** Optional safety cap on estimated D1 row writes per run (e.g. 85000 to keep 15k/day free for live users). 0 = unlimited. */
+  maxDailyWrites?: number;
   cwd?: string;
   nowMs?: number;
   execCommand?: CommandExecutor;
@@ -80,9 +84,30 @@ export interface UploadD1BulkResult {
   totalChunks: number;
   checkpointPath: string;
   verification: PostImportVerification | null;
+  pausedByQuota?: boolean;
+  pauseReason?: 'DAILY_BUDGET_GUARD' | 'D1_QUOTA_7500';
+  resumeAfterMs?: number;
+  remainingChunks?: number;
+  estimatedWritesApplied?: number;
 }
 
 const DB_NAME_RE = /^[a-zA-Z0-9_-]{1,64}$/;
+
+export function isD1DailyWriteQuotaError(text: string): boolean {
+  return /code:\s*7500|daily row write limit|exceeded D1's free tier/i.test(String(text || ''));
+}
+
+export function computeNextUtcResetMs(nowMs: number = Date.now(), bufferMinutes: number = 5): number {
+  const d = new Date(nowMs);
+  const nextMidnightUtc = Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate() + 1, 0, bufferMinutes, 0, 0);
+  return nextMidnightUtc;
+}
+
+function estimateChunkD1Writes(entry: { catalogRows?: number; sourcesRows?: number; includesSystemMetaUpdate?: boolean }): number {
+  const cat = Number(entry.catalogRows ?? 0);
+  const src = Number(entry.sourcesRows ?? 0);
+  return cat * 4 + src * 3 + (entry.includesSystemMetaUpdate ? 2 : 1);
+}
 
 function defaultExecCommand(cmd: string, args: string[], cwd: string): CommandExecResult {
   const res = spawnSync(cmd, args, {
@@ -269,10 +294,42 @@ export function runUploadD1Bulk(opts: UploadD1BulkOptions): UploadD1BulkResult {
     atomicWriteJson(checkpointPath, checkpoint);
   }
 
-  // 3. Apply pending chunks sequentially with atomic checkpointing
+  // 3. Apply pending chunks sequentially with atomic checkpointing & D1 daily-write quota protection
   const appliedChunks: string[] = [];
   const totalChunks = manifest.chunks.length;
+  const maxDailyWrites = Math.max(0, Number(opts.maxDailyWrites ?? 0));
+  let estimatedWritesApplied = 0;
+
   for (const entry of pendingChunks) {
+    const chunkEstWrites = estimateChunkD1Writes(entry);
+    if (maxDailyWrites > 0 && estimatedWritesApplied > 0 && estimatedWritesApplied + chunkEstWrites > maxDailyWrites) {
+      const resumeAfterMs = computeNextUtcResetMs(Date.now(), 5);
+      const remainingChunks = totalChunks - completedSet.size;
+      const pctPaused = Math.min(92, 15 + Math.round((completedSet.size / totalChunks) * 75));
+      emit(
+        'paused',
+        completedSet.size,
+        totalChunks,
+        pctPaused,
+        `Sicherheits-Pause bei ~${estimatedWritesApplied} D1-Writes (Reserve für Live-Nutzer geschützt). Noch ${remainingChunks} Pakete offen — Fortsetzung nach 00:05 UTC.`
+      );
+      return {
+        dryRun: false,
+        dbName: opts.dbName,
+        backupFile,
+        appliedChunks,
+        skippedChunks,
+        totalChunks,
+        checkpointPath,
+        verification: null,
+        pausedByQuota: true,
+        pauseReason: 'DAILY_BUDGET_GUARD',
+        resumeAfterMs,
+        remainingChunks,
+        estimatedWritesApplied,
+      };
+    }
+
     const doneBefore = completedSet.size;
     const pctStart = Math.min(90, 15 + Math.round((doneBefore / totalChunks) * 75));
     emit(
@@ -285,12 +342,41 @@ export function runUploadD1Bulk(opts: UploadD1BulkOptions): UploadD1BulkResult {
     const chunkPath = path.join(chunksDir, entry.file);
     const res = exec('npx', ['-y', 'wrangler', 'd1', 'execute', opts.dbName, '--remote', `--file=${chunkPath}`], cwd);
     if (res.status !== 0) {
+      const combinedErr = `${res.stderr || ''}\n${res.stdout || ''}`;
+      if (isD1DailyWriteQuotaError(combinedErr)) {
+        const resumeAfterMs = computeNextUtcResetMs(Date.now(), 5);
+        const remainingChunks = totalChunks - completedSet.size;
+        const pctPaused = Math.min(92, 15 + Math.round((completedSet.size / totalChunks) * 75));
+        emit(
+          'paused',
+          completedSet.size,
+          totalChunks,
+          pctPaused,
+          `Cloudflare D1 Tageslimit (code: 7500) erreicht. Checkpoint gespeichert (${completedSet.size}/${totalChunks} fertig, ${remainingChunks} offen) — Fortsetzung nach 00:05 UTC.`
+        );
+        return {
+          dryRun: false,
+          dbName: opts.dbName,
+          backupFile,
+          appliedChunks,
+          skippedChunks,
+          totalChunks,
+          checkpointPath,
+          verification: null,
+          pausedByQuota: true,
+          pauseReason: 'D1_QUOTA_7500',
+          resumeAfterMs,
+          remainingChunks,
+          estimatedWritesApplied,
+        };
+      }
       throw new Error(
         `CHUNK_UPLOAD_FAILED (${entry.file}, exit ${res.status}): ${res.stderr || res.stdout}`
       );
     }
     completedSet.add(entry.file);
     appliedChunks.push(entry.file);
+    estimatedWritesApplied += chunkEstWrites;
     checkpoint = {
       ...checkpoint,
       completedChunks: [...completedSet],
@@ -352,6 +438,7 @@ function parseUploadCliArgs(argv: string[]): UploadD1BulkOptions {
   let checkpointPath: string | undefined;
   let dryRun = false;
   let skipPreflight = false;
+  let maxDailyWrites = 0;
 
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
@@ -367,6 +454,11 @@ function parseUploadCliArgs(argv: string[]): UploadD1BulkOptions {
       dryRun = true;
     } else if (arg === '--skip-preflight') {
       skipPreflight = true;
+    } else if (arg === '--max-daily-writes') {
+      maxDailyWrites = Number(argv[++i] ?? '0');
+      if (!Number.isFinite(maxDailyWrites) || maxDailyWrites < 0) {
+        throw new Error('INVALID_MAX_DAILY_WRITES: must be >= 0');
+      }
     } else if (arg === '--help' || arg === '-h') {
       console.log(
         [
@@ -376,12 +468,13 @@ function parseUploadCliArgs(argv: string[]): UploadD1BulkOptions {
           '  npx tsx scripts/upload-d1-bulk.ts --db <DB_NAME> --chunks-dir <dir> [options]',
           '',
           'Options:',
-          '  --db <name>              Cloudflare D1 database name (e.g. teleport-db)',
-          '  --chunks-dir <dir>       Directory containing manifest.json & 0001.sql..',
-          '  --backup-dir <dir>       Directory for mandatory pre-flight D1 export backup',
-          '  --checkpoint <path>      Resume checkpoint JSON file path',
-          '  --dry-run                Verify chunks/SHA-256 and print plan without running wrangler',
-          '  --skip-preflight         Skip remote system_meta pre-flight check',
+          '  --db <name>                Cloudflare D1 database name (e.g. teleport-db)',
+          '  --chunks-dir <dir>         Directory containing manifest.json & 0001.sql..',
+          '  --backup-dir <dir>         Directory for mandatory pre-flight D1 export backup',
+          '  --checkpoint <path>        Resume checkpoint JSON file path',
+          '  --max-daily-writes <N>     Safety pause before exceeding N estimated D1 row writes (e.g. 85000)',
+          '  --dry-run                  Verify chunks/SHA-256 and print plan without running wrangler',
+          '  --skip-preflight           Skip remote system_meta pre-flight check',
         ].join('\n')
       );
       process.exit(0);
@@ -394,7 +487,7 @@ function parseUploadCliArgs(argv: string[]): UploadD1BulkOptions {
     throw new Error('MISSING_ARGUMENT: --db <DB_NAME> is required');
   }
 
-  return { dbName, chunksDir, backupDir, checkpointPath, dryRun, skipPreflight };
+  return { dbName, chunksDir, backupDir, checkpointPath, dryRun, skipPreflight, maxDailyWrites };
 }
 
 const isDirectExecution =
@@ -407,6 +500,10 @@ if (isDirectExecution) {
       process.stdout.write(`PROGRESS_JSON:${JSON.stringify(ev)}\n`);
     };
     const result = runUploadD1Bulk(opts);
+    if (result.pausedByQuota) {
+      console.log(JSON.stringify({ ok: false, paused: true, ...result }, null, 2));
+      process.exit(D1_QUOTA_PAUSE_EXIT_CODE);
+    }
     console.log(JSON.stringify({ ok: true, ...result }, null, 2));
   } catch (err) {
     console.error(`[upload-d1-bulk] ERROR: ${err instanceof Error ? err.message : String(err)}`);

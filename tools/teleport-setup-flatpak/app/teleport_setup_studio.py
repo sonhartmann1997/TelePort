@@ -3808,10 +3808,36 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
 
         self.delta_mode_switch = Adw.SwitchRow(
             title="Nur neue &amp; geänderte Einträge hochladen (empfohlen)",
-            subtitle="Überspringt alles, was schon hochgeladen wurde — spart viel Zeit.",
+            subtitle="Überspringt Unverändertes und markiert entfernte/korrigierte Alt-Titel automatisch als gelöscht (Auto-Tombstones).",
         )
         self.delta_mode_switch.set_active(True)
         grp_src.add(self.delta_mode_switch)
+
+        self.d1_quota_guard_switch = Adw.SwitchRow(
+            title="D1-Tageslimit schützen &amp; Auto-Fortsetzung (empfohlen)",
+            subtitle="Pausiert bei 85.000 D1-Writes (lässt 15.000 Reserve für Logins/Invites) und setzt per Timer um 00:05 UTC automatisch fort.",
+        )
+        self.d1_quota_guard_switch.set_active(True)
+        grp_src.add(self.d1_quota_guard_switch)
+
+        self._upload_resume_timer_id: Optional[int] = None
+        self._upload_resume_target_ms: int = 0
+        self._upload_resume_remaining_chunks: int = 0
+        self.upload_timer_row = Adw.ActionRow(
+            title="Automatische Fortsetzung geplant",
+            subtitle="",
+        )
+        self.upload_timer_row.set_visible(False)
+        timer_btn_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6, valign=Gtk.Align.CENTER)
+        btn_resume_now = Gtk.Button(label="Jetzt starten")
+        btn_resume_now.connect("clicked", self._on_one_click_encrypt_and_upload)
+        btn_cancel_timer = Gtk.Button(label="Timer abbrechen")
+        btn_cancel_timer.add_css_class("destructive-action")
+        btn_cancel_timer.connect("clicked", lambda _b: self._cancel_upload_resume_timer(show_toast=True))
+        timer_btn_box.append(btn_resume_now)
+        timer_btn_box.append(btn_cancel_timer)
+        self.upload_timer_row.add_suffix(timer_btn_box)
+        grp_src.add(self.upload_timer_row)
 
         self.delta_status_row = Adw.ActionRow(title="Bisher hochgeladene Einträge", subtitle="Prüfe…")
         btn_reset = Gtk.Button(label="Zurücksetzen", valign=Gtk.Align.CENTER)
@@ -7389,21 +7415,85 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
                 summary = json.loads(out[out.find("{") :])["summary"]
                 cat = int(summary.get("catalogRows", 0))
                 src = int(summary.get("sourcesRows", 0))
+                tomb_cat = int(summary.get("tombstoneCatalogRows", 0))
+                tomb_src = int(summary.get("tombstoneSourcesRows", 0))
+                tomb_total = tomb_cat + tomb_src
+                est_writes = int(summary.get("estimatedD1Writes", cat * 4 + src * 3))
                 neu = cat + src
                 skip = int(summary.get("skippedUnchangedRows", 0))
                 chunks = int(summary.get("chunkCount", 0))
+                est_sec = max(5, chunks * 3)
+                est_dur = f"~{est_sec} Sek." if est_sec < 90 else f"~{max(1, round(est_sec / 60))} Min."
+                tomb_txt = f" · {tomb_total:,} gelöschte Alt-Einträge" if tomb_total > 0 else ""
+                quota_txt = (
+                    " · ⚠️ Über 85k-Tagespuffer (wird automatisch pausiert & nach 00:05 UTC fortgesetzt)"
+                    if est_writes > 85000
+                    else ""
+                )
                 p_txt = (
-                    f"✅ {neu:,} neue/geänderte Einträge ({cat:,} Titel + {src:,} Quellen, {chunks} Pakete) · "
-                    f"{skip:,} unverändert übersprungen"
+                    f"✅ {neu:,} neue/geänderte Einträge ({cat:,} Titel + {src:,} Quellen{tomb_txt}, {chunks} Pakete, {est_dur}) · "
+                    f"~{est_writes:,} D1-Writes · {skip:,} unverändert übersprungen{quota_txt}"
                 ).replace(",", ".")
                 GLib.idle_add(self.import_preview_row.set_subtitle, GLib.markup_escape_text(p_txt))
-                return True, f"Vorschau OK: {neu} neue/geänderte Einträge ({skip} übersprungen)."
+                return True, f"Vorschau OK: {neu} Einträge (+{tomb_total} gelöscht, ~{est_writes} D1-Writes, {est_dur})."
             except Exception:
                 return True, "Vorschau erfolgreich!"
 
         self._run_background("Vorschau prüfen", task)
 
-    def _on_one_click_encrypt_and_upload(self, _btn: Gtk.Button) -> None:
+    def _cancel_upload_resume_timer(self, show_toast: bool = False) -> None:
+        tid = getattr(self, "_upload_resume_timer_id", None)
+        if tid is not None:
+            try:
+                GLib.source_remove(tid)
+            except Exception:
+                pass
+            self._upload_resume_timer_id = None
+        self._upload_resume_target_ms = 0
+        self._upload_resume_remaining_chunks = 0
+        if hasattr(self, "upload_timer_row"):
+            self.upload_timer_row.set_visible(False)
+        if show_toast:
+            self.show_toast("Auto-Fortsetzungs-Timer abgebrochen.")
+
+    def _schedule_upload_resume_timer(self, resume_after_ms: int, remaining_chunks: int, reason: str) -> None:
+        self._cancel_upload_resume_timer(show_toast=False)
+        now_ms = int(time.time() * 1000)
+        target_ms = max(now_ms + 60_000, int(resume_after_ms or (now_ms + 3_600_000)))
+        self._upload_resume_target_ms = target_ms
+        self._upload_resume_remaining_chunks = max(1, int(remaining_chunks or 1))
+
+        dt_local = time.localtime(target_ms / 1000.0)
+        clock_str = time.strftime("%H:%M Uhr", dt_local)
+        est_min = max(1, round((self._upload_resume_remaining_chunks * 3) / 60))
+
+        def _tick() -> bool:
+            cur_ms = int(time.time() * 1000)
+            rem_sec = max(0, (self._upload_resume_target_ms - cur_ms) // 1000)
+            if rem_sec <= 0:
+                self._upload_resume_timer_id = None
+                self.upload_timer_row.set_visible(False)
+                self.append_log("⏰ D1-Reset erreicht — setze pausierten Katalog-Upload automatisch fort…")
+                self._on_one_click_encrypt_and_upload(None)
+                return False
+            hrs = rem_sec // 3600
+            mins = (rem_sec % 3600) // 60
+            secs = rem_sec % 60
+            cd = f"{hrs:02d}:{mins:02d}:{secs:02d}" if hrs > 0 else f"{mins:02d}:{secs:02d}"
+            reason_label = "85k-Reserve-Puffer" if reason == "DAILY_BUDGET_GUARD" else "D1-Tageslimit (code 7500)"
+            sub = (
+                f"⏳ Startet automatisch in {cd} (um {clock_str} nach 00:00 UTC Reset) · "
+                f"{self._upload_resume_remaining_chunks} Pakete offen (~{est_min} Min. Uploadzeit) · Grund: {reason_label}"
+            )
+            self.upload_timer_row.set_subtitle(GLib.markup_escape_text(sub))
+            self.upload_timer_row.set_visible(True)
+            return True
+
+        _tick()
+        self._upload_resume_timer_id = GLib.timeout_add_seconds(1, _tick)
+
+    def _on_one_click_encrypt_and_upload(self, _btn: Optional[Gtk.Button]) -> None:
+        self._cancel_upload_resume_timer(show_toast=False)
         input_file = self.import_input_row.get_text().strip()
         if not input_file or not os.path.isfile(input_file):
             self.show_toast("Bitte zuerst deine Film-/Serien-Datei auswählen.")
@@ -7416,6 +7506,7 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
         db_name = self.db_name_row.get_text().strip()
         chunks_dir = self.chunks_dir_row.get_text().strip()
         backup_dir = self.backup_dir_row.get_text().strip()
+        use_quota_guard = bool(getattr(self, "d1_quota_guard_switch", None) and self.d1_quota_guard_switch.get_active())
 
         def task() -> Tuple[bool, str]:
             pending_state = Path(chunks_dir) / "pending-import-state.json"
@@ -7446,10 +7537,30 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
                     pass
 
             self._set_status("3/3: Lade verschlüsselt zu Cloudflare hoch…", 0.25)
-            rc_u, _ = self._exec_sync_host(
-                ["npx", "tsx", "scripts/upload-d1-bulk.ts", "--db", db_name, "--chunks-dir", chunks_dir, "--backup-dir", backup_dir],
-                repo_dir,
-            )
+            upload_argv = [
+                "npx", "tsx", "scripts/upload-d1-bulk.ts",
+                "--db", db_name,
+                "--chunks-dir", chunks_dir,
+                "--backup-dir", backup_dir,
+            ]
+            if use_quota_guard:
+                upload_argv.extend(["--max-daily-writes", "85000"])
+            rc_u, out_u = self._exec_sync_host(upload_argv, repo_dir)
+            if rc_u == 42:
+                resume_ms = 0
+                rem_chunks = 1
+                reason = "D1_QUOTA_7500"
+                try:
+                    j_start = out_u.rfind("{")
+                    if j_start >= 0:
+                        j_obj = json.loads(out_u[j_start:])
+                        resume_ms = int(j_obj.get("resumeAfterMs", 0))
+                        rem_chunks = int(j_obj.get("remainingChunks", 1))
+                        reason = str(j_obj.get("pauseReason", reason))
+                except Exception:
+                    pass
+                GLib.idle_add(self._schedule_upload_resume_timer, resume_ms, rem_chunks, reason)
+                return True, f"Upload sicher pausiert ({rem_chunks} Pakete offen) — Auto-Timer für 00:05 UTC gesetzt!"
             if rc_u != 0:
                 return False, "Upload unterbrochen — einfach erneut klicken zum Fortsetzen."
 
