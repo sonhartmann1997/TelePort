@@ -4406,7 +4406,35 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
         )
         grp_guest.add(self.adm_guest_passes_list_exp)
         body.append(grp_guest)
-        self.adm_expert_groups = [grp_ch, grp_bots, grp_mesh_heal]
+
+        self.adm_expert_groups = [
+            grp_stats,
+            grp_users,
+            grp_tech,
+            grp_wishes,
+            grp_guest,
+            grp_ch,
+            grp_bots,
+            grp_mesh_heal,
+        ]
+        adm_more_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, halign=Gtk.Align.CENTER)
+        adm_more_box.set_margin_top(6)
+        self.adm_more_tools_btn = Gtk.ToggleButton(
+            label="Weitere Admin-Werkzeuge (Gastpässe, Wünsche, Kanäle, Bots, Manuelle ID) ▸"
+        )
+        self.adm_more_tools_btn.add_css_class("flat")
+        def _on_adm_more_toggled(btn: Gtk.ToggleButton) -> None:
+            show = btn.get_active()
+            btn.set_label(
+                "Weitere Admin-Werkzeuge ausblenden ▾"
+                if show
+                else "Weitere Admin-Werkzeuge (Gastpässe, Wünsche, Kanäle, Bots, Manuelle ID) ▸"
+            )
+            for g in self.adm_expert_groups:
+                g.set_visible(show)
+        self.adm_more_tools_btn.connect("toggled", _on_adm_more_toggled)
+        adm_more_box.append(self.adm_more_tools_btn)
+        body.append(adm_more_box)
 
     # -------------------------------------------------------------------------
     # STEP 6: Notfall, Sicherungen & Diagnose
