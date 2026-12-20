@@ -3796,59 +3796,49 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
         _, body = self._make_step_page("import", ("admin", "Weiter zu Schritt 5: Admin-Verwaltung →"))
 
         grp_src = Adw.PreferencesGroup(
-            title="Filme &amp; Serien verschlüsseln und hochladen",
-            description="Wähle deine Datei aus. Sie wird zuerst auf diesem PC verschlüsselt und danach hochgeladen. Beim nächsten Update werden automatisch nur neue oder geänderte Einträge übertragen.",
+            title="Filme &amp; Serien aktualisieren",
+            description="Datei wählen und starten — Delta-Diff, Staffel-Packing (80–90 % weniger D1-Writes) und Multi-Row-Batching laufen automatisch im Hintergrund.",
         )
-        self.import_target_row = Adw.ActionRow(title="Ziel-Datenbank", subtitle="Prüfe…")
-        grp_src.add(self.import_target_row)
 
         self.import_input_row = self._add_path_row(
-            grp_src, "Datei mit Filmen/Serien auswählen (.ndjson, .json, .csv, .db)", self.cfg.get("import_input_file", ""), False, self._on_import_input_changed
+            grp_src, "Katalog-Datei (.db, .ndjson, .json, .csv)", self.cfg.get("import_input_file", ""), False, self._on_import_input_changed
         )
+        btn_merge_inline = Gtk.Button(label="Kanäle vereinen…", valign=Gtk.Align.CENTER)
+        btn_merge_inline.set_tooltip_text("2+ Kanal-Dateien lokal zu einer Master-Datei zusammenführen (ohne doppelte Filme zu überschreiben)")
+        btn_merge_inline.connect("clicked", self._on_merge_channel_files)
+        self.import_input_row.add_suffix(btn_merge_inline)
 
-        self.delta_mode_switch = Adw.SwitchRow(
-            title="Nur neue &amp; geänderte Einträge hochladen (empfohlen)",
-            subtitle="Überspringt Unverändertes — ideal auch für Dateien aus weiteren Kanälen (löscht bestehende Titel NICHT).",
+        act_row = Adw.ActionRow(
+            title="Katalog in die Cloud laden",
+            subtitle="Verschlüsselt lokal (Zero-Knowledge) &amp; erstellt vorab automatisch ein Cloud-Backup",
         )
-        self.delta_mode_switch.set_active(True)
-        grp_src.add(self.delta_mode_switch)
+        act_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8, valign=Gtk.Align.CENTER)
+        btn_prev = Gtk.Button(label="Vorschau")
+        btn_prev.connect("clicked", self._on_preview_import)
+        btn_go = Gtk.Button(label="Jetzt aktualisieren")
+        btn_go.add_css_class("suggested-action")
+        btn_go.connect("clicked", self._on_one_click_encrypt_and_upload)
+        act_box.append(btn_prev)
+        act_box.append(btn_go)
+        act_row.add_suffix(act_box)
+        grp_src.add(act_row)
 
-        self.prune_missing_switch = Adw.SwitchRow(
-            title="Fehlende Titel als gelöscht markieren (nur für komplette Master-DB!)",
-            subtitle="AUS lassen, wenn du eine Datei aus einem zweiten/anderen Kanal hochlädst! Nur aktivieren, wenn diese Datei deinen gesamten Bestand enthält.",
+        self.import_preview_row = Adw.ActionRow(
+            title="Status &amp; Vorschau",
+            subtitle="Klicke auf „Vorschau“ für genaue Anzahl, D1-Writes &amp; Uploadzeit — bei großen Updates erscheinen hier automatisch Smart-Optionen.",
         )
-        self.prune_missing_switch.set_active(False)
-        grp_src.add(self.prune_missing_switch)
-
-        self.pack_seasons_switch = Adw.SwitchRow(
-            title="Staffel-Packing aktivieren (empfohlen — spart 80–90 % D1-Writes)",
-            subtitle="Packt alle Folgen einer Serien-Staffel in eine Zeile statt eine Zeile pro Episode. 100 % abwärtskompatibel.",
-        )
-        self.pack_seasons_switch.set_active(True)
-        grp_src.add(self.pack_seasons_switch)
-
-        opt_tools_row = Adw.ActionRow(
-            title="Profi-Werkzeuge (0-D1-Snapshot &amp; Multi-Kanal-Merge)",
-            subtitle="Mehrere Kanal-Dateien lokal verschmelzen oder den Basis-Katalog als verschlüsselten Static-Snapshot (0 D1-Writes!) deployen.",
-        )
-        opt_tools_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8, valign=Gtk.Align.CENTER)
-        btn_merge_channels = Gtk.Button(label="Kanäle zusammenführen…")
-        btn_merge_channels.set_tooltip_text("Wähle 2 oder mehr Kanal-Dateien (.db/.ndjson/.json/.csv) und verbinde sie lokal zu einer Master-Datei (ohne doppelte Filme zu überschreiben).")
-        btn_merge_channels.connect("clicked", self._on_merge_channel_files)
-        btn_snap_deploy = Gtk.Button(label="Snapshot deployen (0 D1-Writes)")
-        btn_snap_deploy.set_tooltip_text("Verschlüsselt deinen Katalog als Static-Asset-Snapshot (0 D1-Writes, 0 D1-Reads!) und deployt den Worker.")
-        btn_snap_deploy.connect("clicked", self._on_export_and_deploy_snapshot)
-        opt_tools_box.append(btn_merge_channels)
-        opt_tools_box.append(btn_snap_deploy)
-        opt_tools_row.add_suffix(opt_tools_box)
-        grp_src.add(opt_tools_row)
-
-        self.d1_quota_guard_switch = Adw.SwitchRow(
-            title="D1-Tageslimit-Puffer (85.000 Writes/Tag)",
-            subtitle="Pausiert bei 85k Writes (15k Reserve). Für einen Komplett-Upload kurz vor 00:00 UTC nutze einfach den Button „Vor 00:00 UTC planen“.",
-        )
-        self.d1_quota_guard_switch.set_active(True)
-        grp_src.add(self.d1_quota_guard_switch)
+        self._smart_big_update_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6, valign=Gtk.Align.CENTER)
+        self._smart_big_update_box.set_visible(False)
+        btn_smart_snap = Gtk.Button(label="0-D1-Snapshot")
+        btn_smart_snap.set_tooltip_text("Kompletten Katalog als verschlüsseltes Static-Asset deployen (0 D1-Writes!)")
+        btn_smart_snap.connect("clicked", self._on_export_and_deploy_snapshot)
+        btn_smart_midnight = Gtk.Button(label="Vor 00:00 UTC")
+        btn_smart_midnight.set_tooltip_text("Plant den Komplett-Upload kurz vor dem 00:00-UTC-Reset für minimale Sperrzeit")
+        btn_smart_midnight.connect("clicked", self._on_schedule_pre_midnight_upload)
+        self._smart_big_update_box.append(btn_smart_snap)
+        self._smart_big_update_box.append(btn_smart_midnight)
+        self.import_preview_row.add_suffix(self._smart_big_update_box)
+        grp_src.add(self.import_preview_row)
 
         self._upload_resume_timer_id: Optional[int] = None
         self._upload_resume_target_ms: int = 0
@@ -3863,7 +3853,7 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
         timer_btn_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6, valign=Gtk.Align.CENTER)
         btn_resume_now = Gtk.Button(label="Jetzt starten")
         btn_resume_now.connect("clicked", self._on_one_click_encrypt_and_upload)
-        btn_cancel_timer = Gtk.Button(label="Timer abbrechen")
+        btn_cancel_timer = Gtk.Button(label="Abbrechen")
         btn_cancel_timer.add_css_class("destructive-action")
         btn_cancel_timer.connect("clicked", lambda _b: self._cancel_upload_resume_timer(show_toast=True))
         timer_btn_box.append(btn_resume_now)
@@ -3871,42 +3861,64 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
         self.upload_timer_row.add_suffix(timer_btn_box)
         grp_src.add(self.upload_timer_row)
 
-        self.delta_status_row = Adw.ActionRow(title="Bisher hochgeladene Einträge", subtitle="Prüfe…")
+        # Smart defaults active automatically; all fallbacks & expert switches tucked neatly away
+        exp_adv = Adw.ExpanderRow(
+            title="Profi-Optionen &amp; Fallbacks",
+            subtitle="0-D1-Snapshot, Vor-Mitternacht-Timer, Master-DB-Bereinigung, Delta-Reset &amp; Pfade",
+        )
+
+        self.import_target_row = Adw.ActionRow(title="Ziel-Datenbank", subtitle="Prüfe…")
+        exp_adv.add_row(self.import_target_row)
+
+        fallback_actions_row = Adw.ActionRow(
+            title="Direkt-Aktionen (große Updates)",
+            subtitle="Basis-Katalog mit 0 D1-Writes deployen oder Komplett-Upload kurz vor 00:00 UTC planen",
+        )
+        fb_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6, valign=Gtk.Align.CENTER)
+        btn_snap_deploy = Gtk.Button(label="0-D1-Snapshot deployen")
+        btn_snap_deploy.connect("clicked", self._on_export_and_deploy_snapshot)
+        btn_pre_midnight = Gtk.Button(label="Vor 00:00 UTC planen")
+        btn_pre_midnight.connect("clicked", self._on_schedule_pre_midnight_upload)
+        fb_box.append(btn_snap_deploy)
+        fb_box.append(btn_pre_midnight)
+        fallback_actions_row.add_suffix(fb_box)
+        exp_adv.add_row(fallback_actions_row)
+
+        self.prune_missing_switch = Adw.SwitchRow(
+            title="Fehlende Titel als gelöscht markieren (nur komplette Master-DB!)",
+            subtitle="AUS lassen bei Dateien aus weiteren Kanälen — nur aktivieren, wenn diese Datei deinen gesamten Bestand enthält.",
+        )
+        self.prune_missing_switch.set_active(False)
+        exp_adv.add_row(self.prune_missing_switch)
+
+        self.delta_mode_switch = Adw.SwitchRow(
+            title="Delta-Modus (nur neue &amp; geänderte Einträge)",
+            subtitle="Standardmäßig aktiv — überspringt Unverändertes automatisch.",
+        )
+        self.delta_mode_switch.set_active(True)
+        exp_adv.add_row(self.delta_mode_switch)
+
+        self.delta_status_row = Adw.ActionRow(title="Lokaler Delta-Stand", subtitle="Prüfe…")
         btn_reset = Gtk.Button(label="Zurücksetzen", valign=Gtk.Align.CENTER)
         btn_reset.set_tooltip_text("Erzwingt beim nächsten Mal einen kompletten Neu-Upload")
         btn_reset.connect("clicked", self._on_reset_delta_state)
         self.delta_status_row.add_suffix(btn_reset)
-        grp_src.add(self.delta_status_row)
+        exp_adv.add_row(self.delta_status_row)
 
-        act_row = Adw.ActionRow(
-            title="Upload starten",
-            subtitle="Erstellt vor dem Hochladen automatisch eine Sicherheitskopie der Cloud-Datenbank",
+        self.pack_seasons_switch = Adw.SwitchRow(
+            title="Staffel-Packing (spart 80–90 % D1-Writes)",
+            subtitle="Packt alle Episoden einer Staffel in 1 Zeile statt 1 Zeile pro Episode.",
         )
-        act_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8, valign=Gtk.Align.CENTER)
-        btn_prev = Gtk.Button(label="Vorschau prüfen")
-        btn_prev.connect("clicked", self._on_preview_import)
-        btn_pre_midnight = Gtk.Button(label="Vor 00:00 UTC planen")
-        btn_pre_midnight.set_tooltip_text(
-            "Plant den Komplett-Upload kurz vor dem Cloudflare-Reset (00:00 UTC minus geschätzte Uploadzeit minus 3 Min. Puffer), damit die DB nur wenige Minuten gesperrt ist."
-        )
-        btn_pre_midnight.connect("clicked", self._on_schedule_pre_midnight_upload)
-        btn_go = Gtk.Button(label="Jetzt verschlüsseln & hochladen")
-        btn_go.add_css_class("suggested-action")
-        btn_go.connect("clicked", self._on_one_click_encrypt_and_upload)
-        act_box.append(btn_prev)
-        act_box.append(btn_pre_midnight)
-        act_box.append(btn_go)
-        act_row.add_suffix(act_box)
-        grp_src.add(act_row)
+        self.pack_seasons_switch.set_active(True)
+        exp_adv.add_row(self.pack_seasons_switch)
 
-        self.import_preview_row = Adw.ActionRow(
-            title="Letztes Vorschau-Ergebnis",
-            subtitle="Noch keine Vorschau ausgeführt — klicke auf „Vorschau prüfen“ (ändert nichts in der Cloud)",
+        self.d1_quota_guard_switch = Adw.SwitchRow(
+            title="D1-Tageslimit-Puffer (85.000 Writes/Tag)",
+            subtitle="Lässt 15.000 Writes/Tag für Live-Logins &amp; Invites frei und pausiert bei Bedarf automatisch bis 00:05 UTC.",
         )
-        grp_src.add(self.import_preview_row)
+        self.d1_quota_guard_switch.set_active(True)
+        exp_adv.add_row(self.d1_quota_guard_switch)
 
-        # Advanced options completely hidden for beginners
-        exp_adv = Adw.ExpanderRow(title="Profi-Optionen (Format, Revision, Schlüssel-Datei)")
         self.format_row = Adw.ComboRow(title="Dateiformat")
         self.format_model = Gtk.StringList.new(["auto", "ndjson", "json-array", "csv", "sqlite"])
         self.format_row.set_model(self.format_model)
@@ -7478,6 +7490,7 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
                     f"~{est_writes:,} D1-Writes · {skip:,} unverändert übersprungen{quota_txt}"
                 ).replace(",", ".")
                 GLib.idle_add(self.import_preview_row.set_subtitle, GLib.markup_escape_text(p_txt))
+                GLib.idle_add(self._smart_big_update_box.set_visible, est_writes > 50000)
                 return True, f"Vorschau OK: {neu} Einträge (+{tomb_total} gelöscht, ~{est_writes} D1-Writes, {est_dur})."
             except Exception:
                 return True, "Vorschau erfolgreich!"
