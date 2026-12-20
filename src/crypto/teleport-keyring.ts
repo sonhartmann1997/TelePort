@@ -1233,25 +1233,32 @@ export class TelePortClientKeyring {
 
   private readPendingInviteToken(): string {
     if (this.pendingInviteToken) return this.pendingInviteToken;
-    try {
-      if (typeof sessionStorage !== 'undefined') {
-        const stored = String(sessionStorage.getItem('tp_v1_pending_invite_token') || '').trim();
+    for (const store of [
+      typeof sessionStorage !== 'undefined' ? sessionStorage : null,
+      typeof localStorage !== 'undefined' ? localStorage : null,
+    ]) {
+      try {
+        if (!store) continue;
+        const stored = String(store.getItem('tp_v1_pending_invite_token') || '').trim();
         if (/^inv_[A-Za-z0-9_-]{32}$/.test(stored)) {
           this.pendingInviteToken = stored;
           return stored;
         }
-      }
-    } catch (_se) {}
+      } catch (_se) {}
+    }
     return '';
   }
 
   private clearPendingInviteToken(): void {
     this.pendingInviteToken = '';
-    try {
-      if (typeof sessionStorage !== 'undefined') {
-        sessionStorage.removeItem('tp_v1_pending_invite_token');
-      }
-    } catch (_se) {}
+    for (const store of [
+      typeof sessionStorage !== 'undefined' ? sessionStorage : null,
+      typeof localStorage !== 'undefined' ? localStorage : null,
+    ]) {
+      try {
+        store?.removeItem('tp_v1_pending_invite_token');
+      } catch (_se) {}
+    }
   }
 
   public async init(): Promise<void> {
@@ -1520,11 +1527,14 @@ export class TelePortClientKeyring {
       this.inviteBundleJustImported = true;
       if (parsed.inviteToken) {
         this.pendingInviteToken = parsed.inviteToken;
-        try {
-          if (typeof sessionStorage !== 'undefined') {
-            sessionStorage.setItem('tp_v1_pending_invite_token', parsed.inviteToken);
-          }
-        } catch (_se) {}
+        for (const store of [
+          typeof sessionStorage !== 'undefined' ? sessionStorage : null,
+          typeof localStorage !== 'undefined' ? localStorage : null,
+        ]) {
+          try {
+            store?.setItem('tp_v1_pending_invite_token', parsed.inviteToken);
+          } catch (_se) {}
+        }
       }
 
       if (this.meta.user_hash) {
@@ -1545,8 +1555,41 @@ export class TelePortClientKeyring {
 
     let bootstrapped = false;
     let bootstrapResult: Tag0BootstrapResult | null = null;
-    const isLoggedIn = Boolean(this.sessionToken || this.meta.user_hash);
-    if (opts.autoBootstrap !== false && isLoggedIn && this.meta.user_hash && !this.hasLiveAppKey()) {
+    let isLoggedIn = Boolean(this.sessionToken || this.meta.user_hash);
+
+    // Falls der Nutzer bereits per Telegram (TMA initData oder Browser-Web-Session) angemeldet ist,
+    // aber vorher mangels Einladung 403 USER_NOT_AUTHORIZED erhielt (keine V1-Session vorhanden):
+    // jetzt sofort mit dem frisch importierten invite_token authentifizieren & Invite einlösen!
+    if (opts.autoBootstrap !== false && !this.sessionToken && parsed.inviteToken) {
+      const tgInitData = getTelegramWebApp()?.initData || '';
+      let savedWebTok = '';
+      try {
+        const rawTok = String(localStorage.getItem('tma_session_token') || '').trim();
+        if (rawTok && !rawTok.startsWith('tp1s.')) savedWebTok = rawTok;
+      } catch (_e) {}
+      if (tgInitData) {
+        const authRes = await this.authenticateTmaSession(tgInitData, dev).catch((err) => {
+          if (isTeleportSecurityError(err)) throw err;
+          return { ok: false as const, mode: 'tma' as const };
+        });
+        if (authRes.ok) {
+          this.initDataExchanged = true;
+          isLoggedIn = true;
+          bootstrapped = Boolean(authRes.bootstrapped_tag0 || this.deviceRegisteredOnServer === true);
+        }
+      } else if (savedWebTok) {
+        const authRes = await this.authenticateWebSession(savedWebTok, dev).catch((err) => {
+          if (isTeleportSecurityError(err)) throw err;
+          return { ok: false as const, mode: 'tma' as const };
+        });
+        if (authRes.ok) {
+          isLoggedIn = true;
+          bootstrapped = Boolean(authRes.bootstrapped_tag0 || this.deviceRegisteredOnServer === true);
+        }
+      }
+    }
+
+    if (opts.autoBootstrap !== false && isLoggedIn && this.meta.user_hash && !this.hasLiveAppKey() && !bootstrapped) {
       bootstrapResult = await this.runTag0DeviceBootstrap({
         userHash: this.meta.user_hash,
         role: this.meta.role,

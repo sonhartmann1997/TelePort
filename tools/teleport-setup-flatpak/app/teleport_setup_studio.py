@@ -3208,6 +3208,44 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
     def _build_step_start(self) -> None:
         _, body = self._make_step_page("start", ("keys", "Los geht's: Schritt 1 →"))
 
+        grp_daily = Adw.PreferencesGroup(
+            title=GLib.markup_escape_text("Alltag — Schnellaktionen"),
+            description=GLib.markup_escape_text(
+                "Die 3 häufigsten Aktionen im laufenden Betrieb — ohne durch alle Setup-Schritte zu suchen."
+            ),
+        )
+        r_q_inv = Adw.ActionRow(
+            title=GLib.markup_escape_text("Freund oder neues Gerät einladen"),
+            subtitle=GLib.markup_escape_text("1-Klick-QR-Code & PWA-Link mit automatischer Schlüssel-Zustellung"),
+        )
+        r_q_inv.add_prefix(Gtk.Image.new_from_icon_name("contact-new-symbolic"))
+        b_q_inv = Gtk.Button(label="Einladen", valign=Gtk.Align.CENTER)
+        b_q_inv.add_css_class("suggested-action")
+        b_q_inv.connect("clicked", lambda _b: self._go_to_step("admin"))
+        r_q_inv.add_suffix(b_q_inv)
+        grp_daily.add(r_q_inv)
+
+        r_q_grant = Adw.ActionRow(
+            title=GLib.markup_escape_text("Wartende Film-Schlüssel freigeben"),
+            subtitle=GLib.markup_escape_text("Sendet den 0x02-Katalog-Schlüssel an alle neu verifizierten Geräte"),
+        )
+        r_q_grant.add_prefix(Gtk.Image.new_from_icon_name("dialog-password-symbolic"))
+        b_q_grant = Gtk.Button(label="Schlüssel senden", valign=Gtk.Align.CENTER)
+        b_q_grant.connect("clicked", lambda _b: self._on_admin_grant_all_keys(b_q_grant))
+        r_q_grant.add_suffix(b_q_grant)
+        grp_daily.add(r_q_grant)
+
+        r_q_imp = Adw.ActionRow(
+            title=GLib.markup_escape_text("Katalog-Update (Delta-Upload)"),
+            subtitle=GLib.markup_escape_text("Neue Filme/Serien lokal 0x02-verschlüsseln & inkrementell hochladen"),
+        )
+        r_q_imp.add_prefix(Gtk.Image.new_from_icon_name("folder-download-symbolic"))
+        b_q_imp = Gtk.Button(label="Zum Import", valign=Gtk.Align.CENTER)
+        b_q_imp.connect("clicked", lambda _b: self._go_to_step("import"))
+        r_q_imp.add_suffix(b_q_imp)
+        grp_daily.add(r_q_imp)
+        body.append(grp_daily)
+
         grp_ampel = Adw.PreferencesGroup(
             title=GLib.markup_escape_text("Alles grün? — Live-System-Ampel"),
             description=GLib.markup_escape_text(
@@ -5623,6 +5661,14 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
         ctrl_box.append(btn_auto_cancel)
         assist_col.append(ctrl_box)
 
+        # Auto-grant toggle (true 1-scan magic: automatically sends film key when device is detected)
+        auto_grant_chk = Gtk.CheckButton(label="Schlüssel bei Erkennung automatisch zustellen")
+        auto_grant_chk.set_active(True)
+        auto_grant_chk.set_tooltip_text(
+            "Sobald sich das Zielgerät über QR/Link anmeldet, wird der Film-Schlüssel (0x02) sofort automatisch zugestellt"
+        )
+        assist_col.append(auto_grant_chk)
+
         # Primary key delivery CTA (highlighted as suggested-action once device is detected!)
         btn_grant_now = Gtk.Button(label="Film-Schlüssel jetzt zustellen")
         btn_grant_now.set_hexpand(True)
@@ -5718,6 +5764,8 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
             btn_grant_now.set_label("Film-Schlüssel jetzt zustellen")
             btn_grant_now.add_css_class("suggested-action")
             btn_grant_now.set_sensitive(True)
+            if auto_grant_chk.get_active() and not poll_state["granted"]:
+                GLib.idle_add(lambda: (btn_grant_now.emit("clicked"), False)[1])
 
         def _find_matching_device(parsed: dict) -> Optional[dict]:
             newly_bound = set(str(x) for x in (parsed.get("newly_bound_users") or []) if x)
@@ -5989,6 +6037,11 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
             _stop_timer()
 
         dlg.connect("closed", _on_dlg_closed)
+        if has_worker:
+            GLib.timeout_add(
+                1000,
+                lambda: (_on_auto_toggle(btn_auto_toggle) if (not poll_state["closed"] and not poll_state["active"] and not poll_state["detected"]) else None, False)[1],
+            )
 
         # --- Links & Copy Actions ---
         grp = Adw.PreferencesGroup(title=GLib.markup_escape_text("Links & Sicherheits-Code zum Teilen"))
@@ -7893,22 +7946,55 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
         )
 
     def _render_loaded_invites_ui(self, invites: List[dict]) -> bool:
+        self._last_loaded_invites = list(invites or [])
+        show_all = bool(getattr(self, "_show_inactive_invites", False))
         for old in self._adm_invite_rows:
             self.adm_invites_list_exp.remove(old)
         self._adm_invite_rows.clear()
-        self.adm_invites_list_exp.set_subtitle(
-            GLib.markup_escape_text(f"{len(invites)} Einladungslink(s) in der Datenbank")
-        )
-        if not invites:
+        now_ms = int(time.time() * 1000)
+
+        def _is_inv_active(inv: dict) -> bool:
+            rev = int(inv.get("is_revoked") or 0) == 1
+            used = int(inv.get("used_count") or 0)
+            mx = int(inv.get("max_uses") or 1)
+            exp = int(inv.get("expires_at") or 0)
+            return (not rev) and (used < mx) and (exp == 0 or exp > now_ms)
+
+        active_invites = [i for i in invites if _is_inv_active(i)]
+        inactive_count = max(0, len(invites) - len(active_invites))
+        visible_invites = invites if show_all else active_invites
+        sub_txt = f"{len(active_invites)} aktiv"
+        if inactive_count > 0:
+            sub_txt += f" · {inactive_count} abgelaufen/widerrufen" + ("" if show_all else " ausgeblendet")
+        self.adm_invites_list_exp.set_subtitle(GLib.markup_escape_text(sub_txt))
+
+        if inactive_count > 0:
+            r_tog = Adw.ActionRow(
+                title=GLib.markup_escape_text("Inaktive Einladungen filtern"),
+                subtitle=GLib.markup_escape_text(
+                    "Zeigt gerade alle Einladungen inkl. abgelaufener/widerrufener."
+                    if show_all
+                    else f"{inactive_count} alte/abgelaufene Einladungen sind zur Übersicht ausgeblendet."
+                ),
+            )
+            b_tog = Gtk.Button(label="Nur aktive zeigen" if show_all else "Alle zeigen", valign=Gtk.Align.CENTER)
+            def _toggle_inv(_b: Gtk.Button) -> None:
+                self._show_inactive_invites = not bool(getattr(self, "_show_inactive_invites", False))
+                self._render_loaded_invites_ui(getattr(self, "_last_loaded_invites", []))
+            b_tog.connect("clicked", _toggle_inv)
+            r_tog.add_suffix(b_tog)
+            self.adm_invites_list_exp.add_row(r_tog)
+            self._adm_invite_rows.append(r_tog)
+
+        if not visible_invites:
             r_empty = Adw.ActionRow(
-                title=GLib.markup_escape_text("Noch keine Einladungen erstellt"),
-                subtitle=GLib.markup_escape_text("Erstelle oben mit 1 Klick deinen ersten Einladungslink."),
+                title=GLib.markup_escape_text("Keine aktiven Einladungen offen"),
+                subtitle=GLib.markup_escape_text("Erstelle oben mit 1 Klick einen neuen Einladungslink."),
             )
             self.adm_invites_list_exp.add_row(r_empty)
             self._adm_invite_rows.append(r_empty)
         else:
-            now_ms = int(time.time() * 1000)
-            for inv in invites[:30]:
+            for inv in visible_invites[:30]:
                 th = str(inv.get("token_hash") or "")
                 lbl = str(inv.get("label") or "").strip() or "Ohne Notiz"
                 used = int(inv.get("used_count") or 0)

@@ -2791,10 +2791,12 @@
           }
         } catch (_earlySwrErr) {}
         if (typeof window !== "undefined" && window.TelePortKeyring) {
+          let urlInviteWasImported = false;
           const inviteFragTask = typeof window.TelePortKeyring.consumeInviteFromUrlFragment === "function"
             ? window.TelePortKeyring.consumeInviteFromUrlFragment().then((fragRes) => {
                 if (fragRes && fragRes.imported) {
-                  showHudToast("✅ Einladungs-Schlüssel sicher im Tresor gespeichert!");
+                  urlInviteWasImported = true;
+                  showHudToast("🎟️ Einladung angenommen! Verbinde Konto…");
                 } else if (fragRes && fragRes.found && fragRes.error) {
                   showHudToast("⚠️ Einladungs-Link ungültig: " + fragRes.error);
                 }
@@ -2806,6 +2808,16 @@
               })
             : Promise.resolve();
           inviteFragTask.then(() => window.TelePortKeyring.bootstrapAndAuthenticate()).then((_tpBoot) => {
+            if (urlInviteWasImported && (!_tpBoot || !_tpBoot.ok)) {
+              showHudToast("🎟️ Einladung gespeichert! Bitte jetzt kurz mit Telegram anmelden, um dein Konto freizuschalten.");
+              setTimeout(() => {
+                try {
+                  if (!state?.isAuthenticated && typeof openAccountModal === "function") {
+                    openAccountModal();
+                  }
+                } catch (_omErr) {}
+              }, 600);
+            }
             if (typeof refreshTeleportStatusAmpelBannerClient === "function") {
               try { refreshTeleportStatusAmpelBannerClient(); } catch (_re) {}
             }
