@@ -1331,6 +1331,9 @@ export async function runBulkCatalogImport(opts: BulkImportOptions): Promise<Bul
     }
 
     // Flush packed TV seasons (1 row per season -> 80-90% fewer D1 writes!)
+    // Safety guard: if a mega-season (e.g. 200+ episodes anime) would exceed D1's 100 KB SQL statement limit,
+    // automatically fall back to individual (season, episode) rows so SQLITE_TOOBIG can NEVER occur!
+    const MAX_PACKED_SEASON_JSON_BYTES = 45_000;
     for (const bucket of packedSeasons.values()) {
       const packedPayload: Record<string, unknown> = {
         schema_version: 2,
@@ -1340,6 +1343,29 @@ export async function runBulkCatalogImport(opts: BulkImportOptions): Promise<Bul
         packed_episodes: bucket.episodes,
         sources: [],
       };
+      if (Buffer.byteLength(JSON.stringify(packedPayload), 'utf8') > MAX_PACKED_SEASON_JSON_BYTES) {
+        const epKeys = Object.keys(bucket.episodes).sort((a, b) => Number(a) - Number(b));
+        for (const epKey of epKeys) {
+          const epNum = Number(epKey);
+          await emitSourcesRow({
+            mediaId: bucket.mediaId,
+            tmdbId: bucket.tmdbId,
+            season: bucket.season,
+            episode: epNum,
+            isDeleted: 0,
+            deletedAt: 0,
+            updatedAt: bucket.updatedAt,
+            sourcesPayload: {
+              schema_version: 2,
+              tmdb_id: bucket.tmdbId,
+              season: bucket.season,
+              episode: epNum,
+              sources: bucket.episodes[epKey],
+            },
+          });
+        }
+        continue;
+      }
       await emitSourcesRow({
         mediaId: bucket.mediaId,
         tmdbId: bucket.tmdbId,
