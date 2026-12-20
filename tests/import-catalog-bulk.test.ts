@@ -35,6 +35,8 @@ import {
   type CommandExecResult,
   runUploadD1Bulk,
 } from '../scripts/upload-d1-bulk';
+import { mergeCatalogFiles } from '../scripts/merge-catalog-sources';
+import { exportCatalogSnapshot } from '../scripts/export-catalog-snapshot';
 import {
   exportEncryptedVaultBackup,
   generateInitialVault,
@@ -835,6 +837,76 @@ async function main() {
     assert.equal(quotaPauseRes.pausedByQuota, true);
     assert.equal(quotaPauseRes.pauseReason, 'D1_QUOTA_7500');
     assert.ok((quotaPauseRes.resumeAfterMs ?? 0) > Date.now(), 'resumeAfterMs must point to next UTC reset');
+
+    // Season-Packing (--pack-seasons): 3 episodes of season 1 -> 1 packed media_sources row (season=1, episode=0)
+    const packedInput = path.join(tmpBase, 'packed.ndjson');
+    fs.writeFileSync(
+      packedInput,
+      [
+        JSON.stringify({ kind: 'catalog', media_id: 'tv_900', tmdb_id: 900, media_type: 'tv', meta: { title: 'Packed Show', year: 2025 } }),
+        JSON.stringify({ kind: 'sources', media_id: 'tv_900', tmdb_id: 900, season: 1, episode: 1, sources: [{ source_id: 's1e1' }] }),
+        JSON.stringify({ kind: 'sources', media_id: 'tv_900', tmdb_id: 900, season: 1, episode: 2, sources: [{ source_id: 's1e2' }] }),
+        JSON.stringify({ kind: 'sources', media_id: 'tv_900', tmdb_id: 900, season: 1, episode: 3, sources: [{ source_id: 's1e3' }] }),
+      ].join('\n') + '\n',
+      'utf8'
+    );
+    const packedOut = path.join(tmpBase, 'packed-out');
+    const packedRes = await runBulkCatalogImport({
+      inputPath: packedInput,
+      format: 'ndjson',
+      outDir: packedOut,
+      keyVersion: 1,
+      startRevision: 1,
+      dryRun: false,
+      mapInvalidIds: false,
+      maxRowsPerChunk: 500,
+      maxChunkBytes: 9_500_000,
+      packSeasons: true,
+      appKeyBytes: appKey,
+      repoRoot: process.cwd(),
+    });
+    assert.equal(packedRes.manifest.catalogRows, 1);
+    assert.equal(packedRes.manifest.sourcesRows, 1, 'All 3 episodes of season 1 must pack into 1 single media_sources row!');
+
+    // Multi-Channel Merger: merges sources[] for overlapping movie m_603 across 2 channels without overwriting
+    const chA = path.join(tmpBase, 'ch-a.ndjson');
+    const chB = path.join(tmpBase, 'ch-b.ndjson');
+    const mergedOut = path.join(tmpBase, 'merged.ndjson');
+    fs.writeFileSync(
+      chA,
+      [
+        JSON.stringify({ kind: 'catalog', media_id: 'm_603', tmdb_id: 603, media_type: 'movie', meta: { title: 'The Matrix', year: 1999 } }),
+        JSON.stringify({ kind: 'sources', media_id: 'm_603', tmdb_id: 603, season: 0, episode: 0, sources: [{ source_id: 'chA_1080p' }] }),
+      ].join('\n') + '\n',
+      'utf8'
+    );
+    fs.writeFileSync(
+      chB,
+      [
+        JSON.stringify({ kind: 'catalog', media_id: 'm_603', tmdb_id: 603, media_type: 'movie', meta: { title: 'The Matrix', year: 1999 } }),
+        JSON.stringify({ kind: 'sources', media_id: 'm_603', tmdb_id: 603, season: 0, episode: 0, sources: [{ source_id: 'chB_4k' }, { source_id: 'chA_1080p' }] }),
+      ].join('\n') + '\n',
+      'utf8'
+    );
+    const mergeRes = await mergeCatalogFiles({ inputs: [chA, chB], outputPath: mergedOut });
+    assert.equal(mergeRes.uniqueCatalogItems, 1);
+    assert.equal(mergeRes.mergedSourceEntries, 2, 'Overlapping movie must combine chA_1080p + chB_4k and deduplicate duplicate source_id');
+    assert.equal(mergeRes.deduplicatedSources, 1);
+
+    // Encrypted Static-Asset Snapshot Exporter (0 D1 writes!)
+    const snapDir = path.join(tmpBase, 'snap-assets');
+    const snapManifest = await exportCatalogSnapshot({
+      inputPath: mergedOut,
+      outDir: snapDir,
+      keyVersion: 1,
+      snapshotRevisionId: 100,
+      dbEpochId: 'ep_test_snap',
+      appKeyBytes: appKey,
+    });
+    assert.equal(snapManifest.total_items, 1);
+    assert.equal(snapManifest.parts.length, 1);
+    assert.ok(fs.existsSync(path.join(snapDir, 'tp-snap-manifest.json')));
+    assert.ok(fs.existsSync(path.join(snapDir, snapManifest.parts[0].file)));
 
     // Encrypted Vault Backup & Restore roundtrip (scrypt + AES-256-GCM)
     const vaultSrcDir = path.join(tmpBase, 'vault-src');

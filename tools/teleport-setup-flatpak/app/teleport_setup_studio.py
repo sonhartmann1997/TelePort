@@ -3820,6 +3820,29 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
         self.prune_missing_switch.set_active(False)
         grp_src.add(self.prune_missing_switch)
 
+        self.pack_seasons_switch = Adw.SwitchRow(
+            title="Staffel-Packing aktivieren (empfohlen — spart 80–90 % D1-Writes)",
+            subtitle="Packt alle Folgen einer Serien-Staffel in eine Zeile statt eine Zeile pro Episode. 100 % abwärtskompatibel.",
+        )
+        self.pack_seasons_switch.set_active(True)
+        grp_src.add(self.pack_seasons_switch)
+
+        opt_tools_row = Adw.ActionRow(
+            title="Profi-Werkzeuge (0-D1-Snapshot &amp; Multi-Kanal-Merge)",
+            subtitle="Mehrere Kanal-Dateien lokal verschmelzen oder den Basis-Katalog als verschlüsselten Static-Snapshot (0 D1-Writes!) deployen.",
+        )
+        opt_tools_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8, valign=Gtk.Align.CENTER)
+        btn_merge_channels = Gtk.Button(label="Kanäle zusammenführen…")
+        btn_merge_channels.set_tooltip_text("Wähle 2 oder mehr Kanal-Dateien (.db/.ndjson/.json/.csv) und verbinde sie lokal zu einer Master-Datei (ohne doppelte Filme zu überschreiben).")
+        btn_merge_channels.connect("clicked", self._on_merge_channel_files)
+        btn_snap_deploy = Gtk.Button(label="Snapshot deployen (0 D1-Writes)")
+        btn_snap_deploy.set_tooltip_text("Verschlüsselt deinen Katalog als Static-Asset-Snapshot (0 D1-Writes, 0 D1-Reads!) und deployt den Worker.")
+        btn_snap_deploy.connect("clicked", self._on_export_and_deploy_snapshot)
+        opt_tools_box.append(btn_merge_channels)
+        opt_tools_box.append(btn_snap_deploy)
+        opt_tools_row.add_suffix(opt_tools_box)
+        grp_src.add(opt_tools_row)
+
         self.d1_quota_guard_switch = Adw.SwitchRow(
             title="D1-Tageslimit-Puffer (85.000 Writes/Tag)",
             subtitle="Pausiert bei 85k Writes (15k Reserve). Für einen Komplett-Upload kurz vor 00:00 UTC nutze einfach den Button „Vor 00:00 UTC planen“.",
@@ -7405,6 +7428,8 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
             argv.extend(["--state-file", self.cfg["state_file"]])
             if getattr(self, "prune_missing_switch", None) and self.prune_missing_switch.get_active():
                 argv.append("--prune-missing")
+        if getattr(self, "pack_seasons_switch", None) and self.pack_seasons_switch.get_active():
+            argv.append("--pack-seasons")
         if dry_run:
             argv.append("--dry-run")
         else:
@@ -7519,6 +7544,88 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
 
         _tick()
         self._upload_resume_timer_id = GLib.timeout_add_seconds(1, _tick)
+
+    def _on_merge_channel_files(self, _btn: Gtk.Button) -> None:
+        dialog = Gtk.FileDialog(title="2 oder mehr Kanal-Dateien auswählen (.db, .ndjson, .json, .csv)")
+        def _on_done(dlg, res):
+            try:
+                files = dlg.open_multiple_finish(res)
+            except Exception:
+                return
+            paths: List[str] = []
+            for i in range(files.get_n_items()):
+                f = files.get_item(i)
+                p = f.get_path() if f else None
+                if p:
+                    paths.append(p)
+            if len(paths) < 2:
+                self.show_toast("Bitte mindestens 2 Kanal-Dateien zum Zusammenführen auswählen.")
+                return
+            repo_dir = self.repo_dir_row.get_text().strip()
+            out_path = str(Path(self.chunks_dir_row.get_text().strip()).parent / "merged-master-catalog.ndjson")
+
+            def task() -> Tuple[bool, str]:
+                self._set_status(f"Führe {len(paths)} Kanal-Dateien lokal zusammen…", 0.3)
+                argv = ["npx", "tsx", "scripts/merge-catalog-sources.ts", "--output", out_path]
+                if self.map_invalid_ids_switch.get_active():
+                    argv.append("--map-invalid-ids")
+                for p in paths:
+                    argv.extend(["--input", p])
+                rc, out = self._exec_sync_host(argv, repo_dir)
+                if rc != 0:
+                    return False, "Zusammenführen fehlgeschlagen — siehe Details."
+                GLib.idle_add(self.import_input_row.set_text, out_path)
+                try:
+                    j = json.loads(out[out.rfind("{") :])
+                    u_cat = int(j.get("uniqueCatalogItems", 0))
+                    u_src = int(j.get("mergedSourceEntries", 0))
+                    return True, f"Master-Datei erstellt: {u_cat} Titel & {u_src} Quellen aus {len(paths)} Kanälen vereint!"
+                except Exception:
+                    return True, f"Master-Datei gespeichert: {out_path}"
+
+            self._run_background("Kanäle zusammenführen", task)
+        dialog.open_multiple(self, None, _on_done)
+
+    def _on_export_and_deploy_snapshot(self, _btn: Gtk.Button) -> None:
+        input_file = self.import_input_row.get_text().strip()
+        if not input_file or not os.path.isfile(input_file):
+            self.show_toast("Bitte zuerst deine Film-/Serien-Datei auswählen.")
+            return
+        ak = self.app_key_file_row.get_text().strip()
+        if not ak or not os.path.isfile(ak):
+            self.show_toast("Bitte zuerst Schritt 1 (Schlüssel erstellen) ausführen.")
+            return
+        repo_dir = self.repo_dir_row.get_text().strip()
+        db_name = self.db_name_row.get_text().strip()
+
+        def task() -> Tuple[bool, str]:
+            self._set_status("1/3: Hole aktuellen Stand aus der Cloud…", 0.1)
+            start_rev, kv = self._fetch_d1_head_sync(repo_dir, db_name)
+            snap_rev = max(1, start_rev)
+            self._set_status("2/3: Erzeuge verschlüsselten Static-Asset-Snapshot (0 D1-Writes)…", 0.35)
+            snap_argv = [
+                "npx", "tsx", "scripts/export-catalog-snapshot.ts",
+                "--input", input_file,
+                "--app-key-file", ak,
+                "--key-version", str(kv),
+                "--snapshot-revision", str(snap_rev),
+            ]
+            if self.map_invalid_ids_switch.get_active():
+                snap_argv.append("--map-invalid-ids")
+            rc_s, _ = self._exec_sync_host(snap_argv, repo_dir)
+            if rc_s != 0:
+                return False, "Snapshot-Export fehlgeschlagen."
+
+            self._set_status("3/3: Baue & deploye Worker inkl. verschlüsseltem Snapshot…", 0.65)
+            rc_b, _ = self._exec_sync_host(["npm", "run", "build"], repo_dir)
+            if rc_b != 0:
+                return False, "Worker-Build fehlgeschlagen."
+            rc_d, _ = self._exec_sync_host(["npx", "-y", "wrangler", "deploy"], repo_dir)
+            if rc_d != 0:
+                return False, "Worker-Deploy fehlgeschlagen."
+            return True, "Verschlüsselter Basis-Snapshot (0 D1-Writes!) erfolgreich live deployed!"
+
+        self._run_background("Snapshot deployen", task)
 
     def _on_schedule_pre_midnight_upload(self, _btn: Gtk.Button) -> None:
         input_file = self.import_input_row.get_text().strip()

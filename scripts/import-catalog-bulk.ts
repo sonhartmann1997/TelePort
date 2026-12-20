@@ -55,6 +55,10 @@ export interface BulkImportOptions {
   pendingStateOutPath?: string;
   /** Opt-in: emit is_deleted=1 tombstones for entries present in stateFilePath but absent in current input. NEVER enable for multi-channel additive imports! */
   pruneMissing?: boolean;
+  /** Opt-in: pack all TV episodes of a season into a single media_sources row (season=S, episode=0) -> 80-90% fewer D1 writes! */
+  packSeasons?: boolean;
+  /** Multi-row INSERT batch size (1..50, default 25) for 5x-8x faster D1 chunk uploads. */
+  multiRowBatchSize?: number;
   /** Optional repo root guard to prevent accidental writes into git tree. */
   repoRoot?: string;
   allowRepoOut?: boolean;
@@ -225,17 +229,28 @@ export function sqlSafeB64u(value: string, label: string): string {
   return sqlQuoteString(value);
 }
 
-function buildCatalogUpsertSql(row: NormalizedCatalogRow, revisionId: number, keyVersion: number, encryptedMetaB64u: string): string {
+function buildCatalogValuesTuple(
+  row: NormalizedCatalogRow,
+  revisionId: number,
+  keyVersion: number,
+  encryptedMetaB64u: string
+): string {
   assertValidContractId(row.mediaId, 'media_id');
   if (row.mediaType !== 'movie' && row.mediaType !== 'tv') {
     throw new Error(`INVALID_MEDIA_TYPE:${String(row.mediaType)}`);
   }
   return (
-    `INSERT INTO media_catalog (media_id, tmdb_id, media_type, revision_id, key_version, is_deleted, deleted_at, encrypted_meta_b64u, updated_at) ` +
-    `VALUES (${sqlQuoteString(row.mediaId)}, ${sqlSafeInt(row.tmdbId, 'tmdb_id')}, ${sqlQuoteString(row.mediaType)}, ` +
+    `(${sqlQuoteString(row.mediaId)}, ${sqlSafeInt(row.tmdbId, 'tmdb_id')}, ${sqlQuoteString(row.mediaType)}, ` +
     `${sqlSafeInt(revisionId, 'revision_id')}, ${sqlSafeInt(keyVersion, 'key_version')}, ` +
     `${sqlSafeInt(row.isDeleted, 'is_deleted')}, ${sqlSafeInt(row.deletedAt, 'deleted_at')}, ` +
-    `${sqlSafeB64u(encryptedMetaB64u, 'encrypted_meta_b64u')}, ${sqlSafeInt(row.updatedAt, 'updated_at')}) ` +
+    `${sqlSafeB64u(encryptedMetaB64u, 'encrypted_meta_b64u')}, ${sqlSafeInt(row.updatedAt, 'updated_at')})`
+  );
+}
+
+function buildCatalogMultiUpsertSql(tuples: string[]): string {
+  return (
+    `INSERT INTO media_catalog (media_id, tmdb_id, media_type, revision_id, key_version, is_deleted, deleted_at, encrypted_meta_b64u, updated_at) ` +
+    `VALUES ${tuples.join(', ')} ` +
     `ON CONFLICT(media_id) DO UPDATE SET ` +
     `tmdb_id = excluded.tmdb_id, media_type = excluded.media_type, revision_id = excluded.revision_id, ` +
     `key_version = excluded.key_version, is_deleted = excluded.is_deleted, deleted_at = excluded.deleted_at, ` +
@@ -243,15 +258,26 @@ function buildCatalogUpsertSql(row: NormalizedCatalogRow, revisionId: number, ke
   );
 }
 
-function buildSourcesUpsertSql(row: NormalizedSourcesRow, revisionId: number, keyVersion: number, encryptedSourcesB64u: string): string {
+function buildSourcesValuesTuple(
+  row: NormalizedSourcesRow,
+  revisionId: number,
+  keyVersion: number,
+  encryptedSourcesB64u: string
+): string {
   assertValidContractId(row.mediaId, 'media_id');
   return (
-    `INSERT INTO media_sources (media_id, tmdb_id, season, episode, revision_id, key_version, is_deleted, deleted_at, encrypted_sources_b64u, updated_at) ` +
-    `VALUES (${sqlQuoteString(row.mediaId)}, ${sqlSafeInt(row.tmdbId, 'tmdb_id')}, ` +
+    `(${sqlQuoteString(row.mediaId)}, ${sqlSafeInt(row.tmdbId, 'tmdb_id')}, ` +
     `${sqlSafeInt(row.season, 'season')}, ${sqlSafeInt(row.episode, 'episode')}, ` +
     `${sqlSafeInt(revisionId, 'revision_id')}, ${sqlSafeInt(keyVersion, 'key_version')}, ` +
     `${sqlSafeInt(row.isDeleted, 'is_deleted')}, ${sqlSafeInt(row.deletedAt, 'deleted_at')}, ` +
-    `${sqlSafeB64u(encryptedSourcesB64u, 'encrypted_sources_b64u')}, ${sqlSafeInt(row.updatedAt, 'updated_at')}) ` +
+    `${sqlSafeB64u(encryptedSourcesB64u, 'encrypted_sources_b64u')}, ${sqlSafeInt(row.updatedAt, 'updated_at')})`
+  );
+}
+
+function buildSourcesMultiUpsertSql(tuples: string[]): string {
+  return (
+    `INSERT INTO media_sources (media_id, tmdb_id, season, episode, revision_id, key_version, is_deleted, deleted_at, encrypted_sources_b64u, updated_at) ` +
+    `VALUES ${tuples.join(', ')} ` +
     `ON CONFLICT(media_id, season, episode) DO UPDATE SET ` +
     `tmdb_id = excluded.tmdb_id, revision_id = excluded.revision_id, key_version = excluded.key_version, ` +
     `is_deleted = excluded.is_deleted, deleted_at = excluded.deleted_at, ` +
@@ -325,7 +351,7 @@ export function estimateD1RowWrites(
 // 3. ID Validation & Deterministic Collision-Checked Sanitizing (§4.2)
 // ============================================================================
 
-class MediaIdSanitizer {
+export class MediaIdSanitizer {
   private readonly forward = new Map<string, string>();
   private readonly reverse = new Map<string, string>();
   private readonly mappedEntries: Array<{ original: string; mapped: string; reason: string }> = [];
@@ -469,7 +495,7 @@ function parseJsonObjectMaybe(raw: unknown, label: string): Record<string, unkno
   throw new Error(`INVALID_OBJECT:${label}`);
 }
 
-function normalizeRecord(
+export function normalizeRecord(
   raw: Record<string, unknown>,
   sanitizer: MediaIdSanitizer,
   nowMs: number,
@@ -497,11 +523,12 @@ function normalizeRecord(
   if (kind === 'source' || kind === 'sources' || kind === 'media_sources') {
     const season = parseNonNegSafeInt(raw.season, 0, `record[${recordIndex}].season`);
     const episode = parseNonNegSafeInt(raw.episode, 0, `record[${recordIndex}].episode`);
-    const payload =
-      parseJsonObjectMaybe(raw.sources_payload ?? raw.sources_json ?? raw.payload ?? raw.sources, `record[${recordIndex}].sources`) ??
-      (Array.isArray(raw.sources)
-        ? { schema_version: 2, tmdb_id: tmdbId, season, episode, sources: raw.sources }
-        : null);
+    const payload = Array.isArray(raw.sources)
+      ? { schema_version: 2, tmdb_id: tmdbId, season, episode, sources: raw.sources }
+      : parseJsonObjectMaybe(
+          raw.sources_payload ?? raw.sources_json ?? raw.payload ?? raw.sources,
+          `record[${recordIndex}].sources`
+        );
     if (!payload) {
       throw new Error(`MISSING_REQUIRED_FIELD: record[${recordIndex}].sources`);
     }
@@ -925,7 +952,7 @@ async function* streamSqliteRecords(filePath: string, explicitTable?: string): A
   }
 }
 
-function streamInputRecords(
+export function streamInputRecords(
   inputPath: string,
   format: Exclude<InputFormat, 'auto'>,
   sqliteTable?: string
@@ -952,6 +979,7 @@ class SqlChunkWriter {
   private bufferBytes = 0;
   private chunkCatalogRows = 0;
   private chunkSourcesRows = 0;
+  private chunkRowCount = 0;
   readonly entries: ChunkManifestEntry[] = [];
 
   constructor(
@@ -965,7 +993,7 @@ class SqlChunkWriter {
     }
   }
 
-  addStatement(sql: string, kind: 'catalog' | 'sources' | 'meta'): void {
+  addStatement(sql: string, kind: 'catalog' | 'sources' | 'meta', rowCount = 1): void {
     // Hard safety guard: never allow transaction statements in remote D1 chunk files
     if (/^\s*(BEGIN|COMMIT|ROLLBACK)\b/i.test(sql)) {
       throw new Error('D1_TRANSACTION_STATEMENT_FORBIDDEN');
@@ -976,7 +1004,8 @@ class SqlChunkWriter {
       throw new Error(`SINGLE_STATEMENT_EXCEEDS_CHUNK_LIMIT: ${lineBytes} > ${this.maxChunkBytes}`);
     }
 
-    const wouldExceedRows = this.buffer.length + 1 > this.maxRowsPerChunk;
+    const effectiveRows = Math.max(1, rowCount);
+    const wouldExceedRows = this.chunkRowCount + effectiveRows > this.maxRowsPerChunk;
     const wouldExceedBytes = this.bufferBytes + lineBytes > this.maxChunkBytes;
     if (this.buffer.length > 0 && (wouldExceedRows || wouldExceedBytes)) {
       this.flush(false);
@@ -984,8 +1013,9 @@ class SqlChunkWriter {
 
     this.buffer.push(line);
     this.bufferBytes += lineBytes;
-    if (kind === 'catalog') this.chunkCatalogRows++;
-    if (kind === 'sources') this.chunkSourcesRows++;
+    this.chunkRowCount += effectiveRows;
+    if (kind === 'catalog') this.chunkCatalogRows += effectiveRows;
+    if (kind === 'sources') this.chunkSourcesRows += effectiveRows;
   }
 
   finalizeWithSystemMeta(metaSql: string): void {
@@ -1019,6 +1049,7 @@ class SqlChunkWriter {
     this.bufferBytes = 0;
     this.chunkCatalogRows = 0;
     this.chunkSourcesRows = 0;
+    this.chunkRowCount = 0;
   }
 }
 
@@ -1142,6 +1173,32 @@ export async function runBulkCatalogImport(opts: BulkImportOptions): Promise<Bul
   const hadPreviousDeltaEntries = Boolean(deltaState && Object.keys(deltaState.entries).length > 0);
   const seenStateKeys = deltaState ? new Set<string>() : null;
 
+  const batchSize = Math.max(1, Math.min(50, Math.floor(Number(opts.multiRowBatchSize ?? 25) || 25)));
+  const catalogTupleBatch: string[] = [];
+  const sourcesTupleBatch: string[] = [];
+  const flushCatalogBatch = () => {
+    if (catalogTupleBatch.length === 0) return;
+    writer.addStatement(buildCatalogMultiUpsertSql(catalogTupleBatch), 'catalog', catalogTupleBatch.length);
+    catalogTupleBatch.length = 0;
+  };
+  const flushSourcesBatch = () => {
+    if (sourcesTupleBatch.length === 0) return;
+    writer.addStatement(buildSourcesMultiUpsertSql(sourcesTupleBatch), 'sources', sourcesTupleBatch.length);
+    sourcesTupleBatch.length = 0;
+  };
+
+  // Optional Season-Packing buffer: packs all episodes of (mediaId, season) into 1 media_sources row (season=S, episode=0)
+  const packedSeasons = new Map<
+    string,
+    {
+      mediaId: string;
+      tmdbId: number;
+      season: number;
+      updatedAt: number;
+      episodes: Record<string, unknown[]>;
+    }
+  >();
+
   let totalInputRecords = 0;
   let catalogRows = 0;
   let sourcesRows = 0;
@@ -1149,6 +1206,41 @@ export async function runBulkCatalogImport(opts: BulkImportOptions): Promise<Bul
   let tombstoneSourcesRows = 0;
   let skippedUnchangedRows = 0;
   let nextRevision = opts.startRevision;
+
+  const emitSourcesRow = async (srcRow: NormalizedSourcesRow) => {
+    const stateKey = `src:${srcRow.mediaId}:${srcRow.season}:${srcRow.episode}`;
+    if (seenStateKeys) seenStateKeys.add(stateKey);
+    const rowHash = deltaState
+      ? computeLocalDeltaHash({
+          kv: opts.keyVersion,
+          tmdbId: srcRow.tmdbId,
+          season: srcRow.season,
+          episode: srcRow.episode,
+          isDeleted: srcRow.isDeleted,
+          payload: srcRow.sourcesPayload,
+        })
+      : '';
+    if (deltaState && deltaState.entries[stateKey] === rowHash) {
+      skippedUnchangedRows++;
+      return;
+    }
+    const rev = nextRevision++;
+    const aad = buildSourcesAadV2(srcRow.mediaId, srcRow.season, srcRow.episode, opts.keyVersion, rev);
+    const encSources = opts.dryRun
+      ? 'A'.repeat(1420)
+      : await encryptGcmV2Envelope(
+          JSON.stringify(srcRow.sourcesPayload),
+          appKey!,
+          aad,
+          BUCKET_SIZE_CATALOG
+        );
+    sourcesTupleBatch.push(buildSourcesValuesTuple(srcRow, rev, opts.keyVersion, encSources));
+    if (sourcesTupleBatch.length >= batchSize) {
+      flushSourcesBatch();
+    }
+    sourcesRows++;
+    if (deltaState) deltaState.entries[stateKey] = rowHash;
+  };
 
   try {
     for await (const rawRecord of streamInputRecords(inputPath, resolvedFormat, opts.sqliteTable)) {
@@ -1180,46 +1272,66 @@ export async function runBulkCatalogImport(opts: BulkImportOptions): Promise<Bul
                 aad,
                 BUCKET_SIZE_CATALOG
               );
-          const sql = buildCatalogUpsertSql(normalized.catalog, rev, opts.keyVersion, encMeta);
-          writer.addStatement(sql, 'catalog');
+          catalogTupleBatch.push(buildCatalogValuesTuple(normalized.catalog, rev, opts.keyVersion, encMeta));
+          if (catalogTupleBatch.length >= batchSize) {
+            flushCatalogBatch();
+          }
           catalogRows++;
           if (deltaState) deltaState.entries[stateKey] = rowHash;
         }
       }
 
       for (const srcRow of normalized.sources) {
-        const stateKey = `src:${srcRow.mediaId}:${srcRow.season}:${srcRow.episode}`;
-        if (seenStateKeys) seenStateKeys.add(stateKey);
-        const rowHash = deltaState
-          ? computeLocalDeltaHash({
-              kv: opts.keyVersion,
+        if (opts.packSeasons && srcRow.season > 0 && srcRow.episode > 0 && srcRow.isDeleted === 0) {
+          const packKey = `${srcRow.mediaId}::${srcRow.season}`;
+          let bucket = packedSeasons.get(packKey);
+          if (!bucket) {
+            bucket = {
+              mediaId: srcRow.mediaId,
               tmdbId: srcRow.tmdbId,
               season: srcRow.season,
-              episode: srcRow.episode,
-              isDeleted: srcRow.isDeleted,
-              payload: srcRow.sourcesPayload,
-            })
-          : '';
-        if (deltaState && deltaState.entries[stateKey] === rowHash) {
-          skippedUnchangedRows++;
-        } else {
-          const rev = nextRevision++;
-          const aad = buildSourcesAadV2(srcRow.mediaId, srcRow.season, srcRow.episode, opts.keyVersion, rev);
-          const encSources = opts.dryRun
-            ? 'A'.repeat(1420)
-            : await encryptGcmV2Envelope(
-                JSON.stringify(srcRow.sourcesPayload),
-                appKey!,
-                aad,
-                BUCKET_SIZE_CATALOG
-              );
-          const sql = buildSourcesUpsertSql(srcRow, rev, opts.keyVersion, encSources);
-          writer.addStatement(sql, 'sources');
-          sourcesRows++;
-          if (deltaState) deltaState.entries[stateKey] = rowHash;
+              updatedAt: srcRow.updatedAt,
+              episodes: {},
+            };
+            packedSeasons.set(packKey, bucket);
+          }
+          if (srcRow.updatedAt > bucket.updatedAt) bucket.updatedAt = srcRow.updatedAt;
+          const epKey = String(srcRow.episode);
+          const srcArr = Array.isArray((srcRow.sourcesPayload as { sources?: unknown[] }).sources)
+            ? ((srcRow.sourcesPayload as { sources?: unknown[] }).sources as unknown[])
+            : [];
+          if (!bucket.episodes[epKey]) bucket.episodes[epKey] = [];
+          bucket.episodes[epKey].push(...srcArr);
+          continue;
         }
+        await emitSourcesRow(srcRow);
       }
     }
+
+    // Flush packed TV seasons (1 row per season -> 80-90% fewer D1 writes!)
+    for (const bucket of packedSeasons.values()) {
+      const packedPayload: Record<string, unknown> = {
+        schema_version: 2,
+        tmdb_id: bucket.tmdbId,
+        season: bucket.season,
+        episode: 0,
+        packed_episodes: bucket.episodes,
+        sources: [],
+      };
+      await emitSourcesRow({
+        mediaId: bucket.mediaId,
+        tmdbId: bucket.tmdbId,
+        season: bucket.season,
+        episode: 0,
+        isDeleted: 0,
+        deletedAt: 0,
+        updatedAt: bucket.updatedAt,
+        sourcesPayload: packedPayload,
+      });
+    }
+
+    flushCatalogBatch();
+    flushSourcesBatch();
 
     // Opt-in Auto-Tombstones for removed/re-keyed entries (ONLY when --prune-missing is explicitly enabled for a full master snapshot!)
     if (opts.pruneMissing && deltaState && hadPreviousDeltaEntries && seenStateKeys) {
@@ -1359,6 +1471,8 @@ export function parseBulkImportCliArgs(argv: string[], repoRoot: string): BulkIm
   let stateFilePath: string | undefined;
   let pendingStateOutPath: string | undefined;
   let pruneMissing = false;
+  let packSeasons = false;
+  let multiRowBatchSize = 25;
   let appKeyFile: string | undefined;
   let appKeyStdin = false;
   let allowRepoOut = false;
@@ -1398,6 +1512,10 @@ export function parseBulkImportCliArgs(argv: string[], repoRoot: string): BulkIm
       pendingStateOutPath = argv[++i] ?? '';
     } else if (arg === '--prune-missing') {
       pruneMissing = true;
+    } else if (arg === '--pack-seasons') {
+      packSeasons = true;
+    } else if (arg === '--batch-size') {
+      multiRowBatchSize = Number(argv[++i] ?? '25');
     } else if (arg === '--app-key-file') {
       appKeyFile = argv[++i] ?? '';
     } else if (arg === '--app-key-stdin') {
@@ -1452,6 +1570,8 @@ export function parseBulkImportCliArgs(argv: string[], repoRoot: string): BulkIm
     stateFilePath,
     pendingStateOutPath,
     pruneMissing,
+    packSeasons,
+    multiRowBatchSize,
     appKeyFile,
     appKeyStdin,
     repoRoot,

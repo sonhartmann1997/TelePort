@@ -3,6 +3,8 @@ dist/
 build/
 coverage/
 public/assets/aistudio/
+public/assets/tp-snap-*.bin
+public/assets/tp-snap-manifest.json
 dist/assets/aistudio/
 public/worker.js
 dist/worker.js

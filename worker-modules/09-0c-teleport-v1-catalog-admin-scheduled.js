@@ -381,7 +381,7 @@
 
     const sourcesStmt = rawDb
       .prepare(
-        "SELECT media_id, tmdb_id, season, episode, revision_id, key_version, is_deleted, encrypted_sources_b64u, updated_at FROM media_sources WHERE (media_id = ?1 OR media_id = ?4) AND (?2 < 0 OR (season = ?2 AND episode = ?3)) AND is_deleted = 0 ORDER BY season ASC, episode ASC"
+        "SELECT media_id, tmdb_id, season, episode, revision_id, key_version, is_deleted, encrypted_sources_b64u, updated_at FROM media_sources WHERE (media_id = ?1 OR media_id = ?4) AND (?2 < 0 OR (season = ?2 AND (episode = ?3 OR episode = 0))) AND is_deleted = 0 ORDER BY season ASC, episode ASC"
       )
       .bind(mediaId, seasonParam, episodeParam, altMediaId);
 

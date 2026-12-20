@@ -2190,6 +2190,122 @@ export class TelePortCatalogSyncEngine {
       });
     }
 
+    // Zero-D1 Static-Asset Basis-Snapshot Loader (cold start: cursorRev === 0):
+    // If an encrypted basis snapshot (/assets/tp-snap-manifest.json) is deployed alongside the Worker,
+    // hydrate the entire catalog in 1-2 static asset fetches (0 D1 reads, 0 Worker CPU) and then
+    // only pull newer D1 deltas starting from snapshot_revision_id!
+    if (cursorRev === 0 && this.hasDecryptableLiveAppKey() && typeof fetch === 'function') {
+      try {
+        const snapRes = await fetch('/assets/tp-snap-manifest.json', { cache: 'no-cache', signal: opts.signal });
+        if (snapRes.ok) {
+          const snapManifest = (await snapRes.json()) as {
+            version?: number;
+            key_version?: number;
+            snapshot_revision_id?: number;
+            db_epoch_id?: string;
+            total_items?: number;
+            parts?: Array<{ file: string; sha256: string; item_count: number }>;
+          };
+          const snapKv = Number(snapManifest?.key_version || 1);
+          const snapRev = Number(snapManifest?.snapshot_revision_id || 0);
+          const snapParts = Array.isArray(snapManifest?.parts) ? snapManifest.parts : [];
+          if (snapManifest?.version === 1 && snapRev > 0 && snapParts.length > 0) {
+            const snapKeyEntry = this.keyring.getLiveAppKey(snapKv);
+            if (snapKeyEntry && snapKeyEntry.keyBytes) {
+              const snapKeyCopy = new Uint8Array(snapKeyEntry.keyBytes);
+              try {
+                let loadedParts = 0;
+                for (let pIdx = 0; pIdx < snapParts.length; pIdx++) {
+                  const part = snapParts[pIdx];
+                  const partRes = await fetch(`/assets/${encodeURIComponent(part.file)}`, {
+                    cache: 'force-cache',
+                    signal: opts.signal,
+                  });
+                  if (!partRes.ok) throw new Error(`SNAPSHOT_PART_HTTP_${partRes.status}`);
+                  const envB64u = (await partRes.text()).trim();
+                  const aadV2 = `v2|catalog_snapshot|part:${pIdx + 1}|${snapKv}|${snapRev}`;
+                  const items = await decryptGcmJsonAuto<
+                    Array<{
+                      media_id: string;
+                      tmdb_id: number;
+                      media_type: 'movie' | 'tv';
+                      revision_id: number;
+                      key_version: number;
+                      updated_at: number;
+                      meta: CatalogMetaPayload;
+                    }>
+                  >({
+                    masterKey: snapKeyCopy,
+                    envelopeB64u: envB64u,
+                    aadV2,
+                    aadV1: aadV2,
+                    bucketSize: 4096,
+                    maxInflateBytes: 32 * 1024 * 1024,
+                  });
+                  const snapUpserts: DecryptedCatalogEntry[] = [];
+                  for (const item of items || []) {
+                    if (!item || !item.media_id || !item.meta) continue;
+                    const resolvedType: 'movie' | 'tv' = item.media_type === 'tv' ? 'tv' : 'movie';
+                    const searchable = this.buildSearchableStrings(item.meta, resolvedType);
+                    const quality_badges = extractQualityBadgesFromCatalogMeta(item.meta);
+                    const entry: DecryptedCatalogEntry = {
+                      media_id: item.media_id,
+                      tmdb_id: Number(item.tmdb_id || 0),
+                      media_type: resolvedType,
+                      revision_id: Number(item.revision_id || snapRev),
+                      key_version: Number(item.key_version || snapKv),
+                      updated_at: Number(item.updated_at || Date.now()),
+                      meta: item.meta,
+                      quality_badges,
+                      search_norm: searchable.norm,
+                      search_de_norm: searchable.deNorm,
+                      title_norm: searchable.titleNorm,
+                      orig_title_norm: searchable.origTitleNorm,
+                      genres_norm: searchable.genresNorm,
+                      year_str: searchable.yearStr,
+                    };
+                    snapUpserts.push(entry);
+                    this.catalogMap.set(item.media_id, entry);
+                    totalUpserted++;
+                  }
+                  if (snapUpserts.length > 0) {
+                    await this.storage.applyCatalogBatch(snapUpserts, []);
+                  }
+                  loadedParts++;
+                  this.emitSyncProgress({
+                    active: true,
+                    phase: 'decrypting',
+                    loadedCount: this.catalogMap.size,
+                    upsertedInRun: totalUpserted,
+                    currentRev: snapRev,
+                    headRev: snapRev,
+                    totalEstimate: Number(snapManifest.total_items || this.catalogMap.size),
+                    percent: Math.min(95, Math.round((loadedParts / snapParts.length) * 90)),
+                    isInitialSync: true,
+                    errorCode: null,
+                    kcommitMismatchCount: 0,
+                    errorMessage: '',
+                  });
+                }
+                cursorRev = snapRev;
+                cursorId = '';
+                if (snapManifest.db_epoch_id) dbEpochId = String(snapManifest.db_epoch_id);
+                await Promise.all([
+                  this.setMetaValue('catalog_cursor_rev', cursorRev),
+                  this.setMetaValue('catalog_cursor_id', ''),
+                  dbEpochId ? this.setMetaValue('db_epoch_id', dbEpochId) : Promise.resolve(),
+                ]);
+              } finally {
+                snapKeyCopy.fill(0);
+              }
+            }
+          }
+        }
+      } catch (_snapErr) {
+        // Snapshot optional — fall back seamlessly to normal D1 Delta-Sync
+      }
+    }
+
     const KCOMMIT_MISMATCH_ABORT_THRESHOLD = 5;
     const KCOMMIT_MISMATCH_USER_MESSAGE =
       'Der gelieferte Schlüssel passt nicht zur verschlüsselten Datenbank — bitte im Setup Studio das passende Key-Backup prüfen';
@@ -3313,7 +3429,18 @@ export class TelePortCatalogSyncEngine {
           primaryRevId = revId;
           primaryKv = kv;
         }
-        for (const src of manifest.sources || []) {
+        const packedMap = (
+          manifest as unknown as { packed_episodes?: Record<string, StreamSourceManifestItem[]> }
+        ).packed_episodes;
+        const rowSources: StreamSourceManifestItem[] =
+          packedMap && typeof packedMap === 'object' && normEpisode > 0
+            ? Array.isArray(packedMap[String(normEpisode)])
+              ? packedMap[String(normEpisode)]
+              : []
+            : Array.isArray(manifest.sources)
+              ? manifest.sources
+              : [];
+        for (const src of rowSources) {
           if (!src) continue;
           const sid = String(src.source_id || '').trim();
           if (sid) {
