@@ -4027,32 +4027,30 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
             title="1-Klick-Einladungslinks für Freunde (ohne ID-Tippen!)",
             description="Erzeugt sichere Einladungslinks (Mini-App ?startapp=inv_… &amp; Bot-Chat ?start=inv_…). In der Datenbank landet nur ein SHA-256-Hash.",
         )
-        self.inv_label_row = Adw.EntryRow(title="Name / Notiz (z. B. Für Max)")
-        self.inv_max_uses_row = Adw.EntryRow(title="Max. Nutzungen (1 bis 10, Standard: 1)")
-        self.inv_max_uses_row.set_text("1")
-        self.inv_hours_row = Adw.EntryRow(title="Gültigkeit in Stunden (1 bis 720, Standard: 72)")
-        self.inv_hours_row.set_text("72")
-        grp_invites.add(self.inv_label_row)
-        grp_invites.add(self.inv_max_uses_row)
-        grp_invites.add(self.inv_hours_row)
-
-        r_inv_act = Adw.ActionRow(
-            title="Einladungslinks erstellen oder verwalten",
-            subtitle="Kopiert den fertigen 1-Klick-Mini-App-Link automatisch in deine Zwischenablage",
-        )
-        inv_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6, valign=Gtk.Align.CENTER)
-        b_inv_list = Gtk.Button(label="Links laden")
-        b_inv_list.connect("clicked", self._on_admin_list_invites)
-        b_inv_new = Gtk.Button(label="1-Klick-Link erstellen")
+        self.inv_label_row = Adw.EntryRow(title="Name / Notiz (optional, z. B. Max)")
+        b_inv_new = Gtk.Button(label="Einladen + QR", valign=Gtk.Align.CENTER)
         b_inv_new.add_css_class("suggested-action")
+        b_inv_new.set_tooltip_text("Erstellt sofort einen 1-Klick-Link + QR-Code mit automatischer Schlüssel-Zustellung")
         b_inv_new.connect("clicked", self._on_admin_create_invite)
-        inv_box.append(b_inv_list)
-        inv_box.append(b_inv_new)
-        r_inv_act.add_suffix(inv_box)
-        grp_invites.add(r_inv_act)
+        self.inv_label_row.add_suffix(b_inv_new)
+        grp_invites.add(self.inv_label_row)
+
+        self._adm_invite_rows: List[Gtk.Widget] = []
+        self.adm_invites_list_exp = Adw.ExpanderRow(
+            title="Aktive Einladungen &amp; Link-Optionen",
+            subtitle="Links laden, Gültigkeit ändern oder letzten Link erneut kopieren",
+        )
+        b_inv_list = Gtk.Button(label="Links laden", valign=Gtk.Align.CENTER)
+        b_inv_list.connect("clicked", lambda b: (self.adm_invites_list_exp.set_expanded(True), self._on_admin_list_invites(b)))
+        self.adm_invites_list_exp.add_suffix(b_inv_list)
+
+        self.inv_max_uses_row = Adw.EntryRow(title="Max. Nutzungen (Standard: 1)")
+        self.inv_max_uses_row.set_text("1")
+        self.inv_hours_row = Adw.EntryRow(title="Gültigkeit in Stunden (Standard: 72)")
+        self.inv_hours_row.set_text("72")
 
         self.inv_last_pwa_row = Adw.ActionRow(
-            title="1-Klick-PWA-Link (für Browser — 0 Tippen, #fragment bleibt lokal)",
+            title="Letzter 1-Klick-PWA-Link",
             subtitle="Noch kein Link erstellt",
         )
         self._last_inv_pwa_link = ""
@@ -4063,8 +4061,8 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
         self.inv_last_pwa_row.add_suffix(b_cp_pwa)
 
         self.inv_last_tpkey_row = Adw.ActionRow(
-            title="Persönlicher Sicherheits-Code (TPKEY1 — für TMA / Android / QR)",
-            subtitle="Noch kein Code erstellt (berührt niemals Cloudflare oder Telegram)",
+            title="Letzter Sicherheits-Code (TPKEY1)",
+            subtitle="Noch kein Code erstellt",
         )
         self._last_inv_tpkey = ""
         self._last_inv_label = ""
@@ -4094,16 +4092,17 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
         b_cp_bot.connect("clicked", lambda _b: self._copy_text_to_clipboard(self._last_inv_bot_link, "Bot-Chat-Link kopiert!") if self._last_inv_bot_link else None)
         self.inv_last_bot_row.add_suffix(b_cp_bot)
 
-        grp_invites.add(self.inv_last_pwa_row)
-        grp_invites.add(self.inv_last_tpkey_row)
-        grp_invites.add(self.inv_last_mini_row)
-        grp_invites.add(self.inv_last_bot_row)
-
-        self._adm_invite_rows: List[Gtk.Widget] = []
-        self.adm_invites_list_exp = Adw.ExpanderRow(
-            title="Erstellte Einladungslinks",
-            subtitle="Noch nicht geladen — klicke oben auf „Links laden“",
+        inv_opts_exp = Adw.ExpanderRow(
+            title="Einladungs-Optionen &amp; letzte Links",
+            subtitle="Max. Nutzungen (1), Gültigkeit (72 Std.) &amp; Kopier-Links",
         )
+        inv_opts_exp.add_row(self.inv_max_uses_row)
+        inv_opts_exp.add_row(self.inv_hours_row)
+        inv_opts_exp.add_row(self.inv_last_pwa_row)
+        inv_opts_exp.add_row(self.inv_last_tpkey_row)
+        inv_opts_exp.add_row(self.inv_last_mini_row)
+        inv_opts_exp.add_row(self.inv_last_bot_row)
+        grp_invites.add(inv_opts_exp)
         grp_invites.add(self.adm_invites_list_exp)
         body.append(grp_invites)
 
