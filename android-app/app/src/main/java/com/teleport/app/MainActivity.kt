@@ -336,6 +336,7 @@ class MainActivity : Activity() {
     }
 
     internal fun isPairingOverlayInitialized(): Boolean = ::pairingOverlay.isInitialized
+    internal fun isSetupOverlayInitialized(): Boolean = ::setupOverlay.isInitialized
     internal fun isWebViewInitialized(): Boolean = ::webView.isInitialized
     internal fun isErrorRetryHintTextInitialized(): Boolean = ::errorRetryHintText.isInitialized
 

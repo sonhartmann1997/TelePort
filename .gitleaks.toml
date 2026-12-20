@@ -24,6 +24,7 @@ regexes = [
   '''assertRawKeyBytes32''',
   '''enc_key_sig_b64u''',
   '''WEBHOOK_SECRET''',
+  '''record\.encrypted_key_b64u\s*=\s*enc\.cipherB64u;''',
 ]
 
 [[allowlists]]

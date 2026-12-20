@@ -114,6 +114,13 @@ import java.util.concurrent.TimeUnit
 @UnstableApi
 class PlayerActivity : Activity() {
 
+    internal enum class AutoTextTrackDecision {
+        KEEP_MANUAL,
+        SELECT_FORCED_GERMAN,
+        SELECT_FULL_GERMAN,
+        DISABLE_TEXT
+    }
+
     companion object {
         // Hard-capped DefaultLoadControl constants (tiered for 1-GB & 1.5-GB Fire TV / Android TV sticks)
         const val LOW_RAM_TARGET_BUFFER_BYTES: Int = 20 * 1024 * 1024 // 20 MB ceiling on 1-GB Fire TV sticks
@@ -308,13 +315,6 @@ class PlayerActivity : Activity() {
                 (width.toFloat() * safePar) / height.toFloat()
             }
             return if (ratio.isFinite() && ratio > 0f) ratio else null
-        }
-
-        internal enum class AutoTextTrackDecision {
-            KEEP_MANUAL,
-            SELECT_FORCED_GERMAN,
-            SELECT_FULL_GERMAN,
-            DISABLE_TEXT
         }
 
         /**

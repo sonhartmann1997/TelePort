@@ -189,7 +189,7 @@ internal fun MainActivity.hidePairingOverlay() {
     updateSensitiveOverlayFlagSecure()
     updateKeepScreenOnFlag()
     updateStatusBarVisibility()
-    if (!::setupOverlay.isInitialized || setupOverlay.visibility != View.VISIBLE) {
+    if (!isSetupOverlayInitialized() || setupOverlay.visibility != View.VISIBLE) {
         restoreFocusAfterNativeOverlay()
     }
 }
