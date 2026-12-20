@@ -2912,7 +2912,7 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
             self._refresh_start_live_ampel()
 
     def show_toast(self, message: str, timeout: int = 4) -> None:
-        toast = Adw.Toast.new(message)
+        toast = Adw.Toast.new(GLib.markup_escape_text(str(message)))
         toast.set_timeout(timeout)
         self.toast_overlay.add_toast(toast)
 
@@ -7739,9 +7739,16 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
                 return False, "Upload unterbrochen — einfach erneut klicken zum Fortsetzen."
 
             # Promote pending delta state ONLY after remote D1 upload & verification succeeded!
+            # Cross-device safe (/tmp tmpfs -> /home): copy to target dir temp file, then atomic os.replace!
             if pending_state.is_file():
                 state_target.parent.mkdir(parents=True, exist_ok=True)
-                os.replace(str(pending_state), str(state_target))
+                tmp_target = state_target.with_suffix(state_target.suffix + ".tmp")
+                shutil.copy2(str(pending_state), str(tmp_target))
+                os.replace(str(tmp_target), str(state_target))
+                try:
+                    pending_state.unlink()
+                except OSError:
+                    pass
             if existing_ckpt.is_file():
                 existing_ckpt.unlink()
             GLib.idle_add(self._trigger_silent_vault_sync_check, False, True)
