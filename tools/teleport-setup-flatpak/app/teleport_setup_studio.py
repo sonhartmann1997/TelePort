@@ -7831,7 +7831,7 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
                         p.unlink()
                 except OSError:
                     pass
-            GLib.idle_add(self._refresh_delta_status_ui)
+            GLib.idle_add(self._refresh_autofill_status)
             if mode == "snap":
                 GLib.idle_add(self._on_export_and_deploy_snapshot, None)
             elif mode == "midnight":
