@@ -448,14 +448,23 @@
         if (!source || typeof source !== "object") return -999;
         const rawMime = String(source.orig_mime_type || "").trim().toLowerCase();
         const rawCodec = String(source.codec || "").trim().toLowerCase();
-        const rawHint = (rawMime + " " + rawCodec + " " + String(source.label || source.filename || "")).toLowerCase();
+        const rawHint = [
+          rawMime,
+          rawCodec,
+          source.label,
+          source.filename,
+          source.raw_filename,
+          source.container,
+          source.video_codec,
+          source.audio_codec
+        ].filter(Boolean).join(" ").toLowerCase();
         let score = 0;
-        if (rawMime.includes("video/mp4") || /\\bmp4\\b/.test(rawHint)) score += 30;
-        if (/\\b(?:h\\.?264|x264|avc1?|h264)\\b/.test(rawHint)) score += 25;
-        if (/\\baac\\b|mp4a\\.40/.test(rawHint)) score += 15;
-        if (rawMime.includes("matroska") || /\\bmkv\\b/.test(rawHint)) score -= 50;
-        if (/\\b(?:hevc|h\\.?265|x265|hev1|hvc1)\\b/.test(rawHint)) score -= 25;
-        if (/\\b(?:ac-?3|eac-?3|ec-?3|dts(?:c|e|h|l|-hd|-ma)?|truehd|atmos)\\b/.test(rawHint)) score -= 35;
+        if (rawMime.includes("video/mp4") || /\\bmp4\\b|\\.mp4\\b/.test(rawHint)) score += 60;
+        if (/\\b(?:h\\.?264|x264|avc1?|h264)\\b/.test(rawHint)) score += 40;
+        if (/\\baac\\b|mp4a\\.40/.test(rawHint)) score += 25;
+        if (rawMime.includes("matroska") || /\\b(?:mkv|matroska)\\b|\\.mkv\\b/.test(rawHint)) score -= 80;
+        if (/\\b(?:hevc|h\\.?265|x265|hev1|hvc1)\\b/.test(rawHint)) score -= 45;
+        if (/\\b(?:ac-?3|eac-?3|ec-?3|ddp(?:5\\.?1|7\\.?1|2\\.?0)?|dd5\\.?1|dts(?:c|e|h|l|-hd|-ma)?|truehd|atmos)\\b/.test(rawHint)) score -= 70;
         return score;
       }
 
@@ -471,19 +480,28 @@
       }
 
       function checkTelePortBrowserCanPlaySourceClient(source) {
-        const mkvDtsNotice = "Dieses MKV-/DTS-Video kann im iOS-/Web-Browser nicht nativ dekodiert werden. Für MKV/DTS bitte die Android/Fire-TV-App nutzen oder MP4/H.264-Quelle wählen.";
-        const apkNotice = "Dieses Video-/Audio-Format (z. B. MKV, HEVC/H.265 oder Dolby AC3/DTS) kann im Browser nicht nativ dekodiert werden. Für MKV/DTS bitte die Android/Fire-TV-App nutzen oder MP4/H.264-Quelle wählen.";
+        const mkvDtsNotice = "Dieses Format (MKV/HEVC/AC3/DTS) wird im Web-Browser nicht nativ unterstützt. Für MKV/DTS bitte die Android/Fire-TV-App nutzen oder MP4/H.264-Quelle wählen.";
+        const apkNotice = "Dieses Video-/Audio-Format (MKV, HEVC/H.265 oder AC3/DTS) wird von diesem Browser nicht nativ unterstützt. Für MKV/DTS bitte die Android/Fire-TV-App nutzen oder MP4/H.264-Quelle wählen.";
         if (!source) return { playable: true };
         if (window.TelePortVault && typeof window.TelePortVault.checkBrowserCanPlaySource === "function") {
           return window.TelePortVault.checkBrowserCanPlaySource(source);
         }
         const rawMime = String(source.orig_mime_type || "").trim();
         const rawCodec = String(source.codec || "").trim().toLowerCase();
-        const rawHint = (rawMime + " " + rawCodec + " " + String(source.label || source.filename || "")).toLowerCase();
+        const rawHint = [
+          rawMime,
+          rawCodec,
+          source.label,
+          source.filename,
+          source.raw_filename,
+          source.container,
+          source.video_codec,
+          source.audio_codec
+        ].filter(Boolean).join(" ").toLowerCase();
         const lowerMime = rawMime.toLowerCase();
         const techMaskLo = Number(source.tech_mask_lo || 0);
         const hasDtsBit = Number.isFinite(techMaskLo) && (techMaskLo & 32) !== 0;
-        const hasMkv = lowerMime.includes("matroska") || /\\bmkv\\b|\\.mkv\\b/.test(rawHint);
+        const hasMkv = lowerMime.includes("matroska") || /\\b(?:mkv|matroska)\\b|\\.mkv\\b/.test(rawHint);
         const hasDts = hasDtsBit || /\\bdts(?:c|e|h|l|-hd|-ma)?\\b/i.test(rawHint);
         if (isIosSafariOrTmaBrowserClient() && (hasMkv || hasDts)) {
           return { playable: false, reason: hasMkv ? "mkv" : "dts", notice: mkvDtsNotice };
@@ -503,11 +521,11 @@
             return { playable: false, reason: "dts", notice: mkvDtsNotice };
           }
         }
-        if (/\\bec-3\\b|\\beac3\\b|\\bdolby\\s*digital\\s*plus\\b/i.test(rawHint)) {
+        if (/\\bec-3\\b|\\beac3\\b|\\bddp(?:5\\.?1|7\\.?1|2\\.?0)?\\b|\\bdd\\+\\b|\\bdolby\\s*digital\\s*plus\\b/i.test(rawHint)) {
           if (!canPlay('video/mp4; codecs="ec-3"')) {
             return { playable: false, reason: "ec-3", notice: apkNotice };
           }
-        } else if (/\\bac-3\\b|\\bac3\\b|\\bdolby\\s+digital\\b(?!\\s*plus)|\\bdolby\\s+audio\\b/i.test(rawHint)) {
+        } else if (/\\bac-3\\b|\\bac3\\b|\\bdd5\\.?1\\b|\\bdolby\\s+digital\\b(?!\\s*plus)|\\bdolby\\s+audio\\b/i.test(rawHint)) {
           if (!canPlay('video/mp4; codecs="ac-3"')) {
             return { playable: false, reason: "ac-3", notice: apkNotice };
           }
@@ -672,10 +690,12 @@
               const aPlay = checkTelePortBrowserCanPlaySourceClient(a).playable ? 1 : 0;
               const bPlay = checkTelePortBrowserCanPlaySourceClient(b).playable ? 1 : 0;
               if (aPlay !== bPlay) return bPlay - aPlay;
-              const aEnc = a && a.stream_enc === "aes-256-ctr" ? 1 : 0;
-              const bEnc = b && b.stream_enc === "aes-256-ctr" ? 1 : 0;
+              const scoreDiff = scoreTelePortBrowserCodecClient(b) - scoreTelePortBrowserCodecClient(a);
+              if (scoreDiff !== 0) return scoreDiff;
+              const aEnc = a && (a.stream_enc === "aes-256-ctr" || a.stream_enc === "aes-256-ctr-v2") ? 1 : 0;
+              const bEnc = b && (b.stream_enc === "aes-256-ctr" || b.stream_enc === "aes-256-ctr-v2") ? 1 : 0;
               if (aEnc !== bEnc) return bEnc - aEnc;
-              return scoreTelePortBrowserCodecClient(b) - scoreTelePortBrowserCodecClient(a);
+              return 0;
             });
             selectedSource = allSources[0] || selectedSource;
           }
@@ -690,7 +710,7 @@
             }
           }
           if (!fmtCheck.playable) {
-            const msg = fmtCheck.notice || "Dieses Video-/Audio-Format kann im Browser nicht nativ dekodiert werden. Für MKV/DTS bitte die Android/Fire-TV-App nutzen oder MP4/H.264-Quelle wählen.";
+            const msg = fmtCheck.notice || "Dieses Video-/Audio-Format (MKV, HEVC/H.265 oder AC3/DTS) wird von diesem Browser nicht nativ unterstützt. Bitte nutze die TelePort Android- oder Fire-TV-App oder wähle eine MP4/H.264/AAC-Quelle.";
             showTelePortWebCodecNoticeClient(msg, titleStr);
             return true;
           }
@@ -3277,14 +3297,42 @@
           }
         }
         const allSeasonTabNums = Array.from(mergedSeasonNumsSet).filter(n => Number.isFinite(n) && n >= 0).sort((a, b) => a - b);
+        const hasAnySeasonCountsData = Boolean(
+          (sCounts && Object.keys(sCounts).length > 0) ||
+          (v1EpIdx && Object.keys(v1EpIdx).length > 0) ||
+          seasonStreamableCount > 0
+        );
+        const todayIsoDateStr = (function() {
+          try {
+            return new Date().toISOString().slice(0, 10);
+          } catch (_e) {
+            return "";
+          }
+        })();
+        const seasonAirDateByNum = {};
+        if (Array.isArray(state.activeDetails?.seasons)) {
+          for (const sObj of state.activeDetails.seasons) {
+            const sNo = Number(sObj?.season_number);
+            const sAir = String(sObj?.air_date || "").trim().slice(0, 10);
+            if (Number.isFinite(sNo) && /^\\d{4}-\\d{2}-\\d{2}$/.test(sAir)) {
+              seasonAirDateByNum[String(sNo)] = sAir;
+            }
+          }
+        }
         const sBtns = (allSeasonTabNums.length > 0 ? allSeasonTabNums : [1]).map(n => {
           const isProgSeason = prog && Number(prog.season) === Number(n);
           const indexedEpFallbackCnt = (v1EpIdx && Array.isArray(v1EpIdx[String(n)])) ? v1EpIdx[String(n)].length : 0;
           const rawCnt = vipAllowed ? Number(sCounts[n] || sCounts[String(n)] || indexedEpFallbackCnt || 0) : 0;
           const vipEpCnt = (n === seasonNum && maxAllowedEpisodes > 0) ? Math.min(rawCnt, maxAllowedEpisodes) : rawCnt;
+          const sAirDate = seasonAirDateByNum[String(n)] || "";
+          const isFutureSeasonAir = Boolean(todayIsoDateStr && sAirDate && sAirDate > todayIsoDateStr);
+          const isSeasonEmptyNow = Boolean(
+            (vipAllowed && (hasAnySeasonCountsData || n === seasonNum) && vipEpCnt === 0 && (n !== seasonNum || seasonStreamableCount === 0)) ||
+            (isFutureSeasonAir && vipEpCnt === 0)
+          );
           const vipBadgeTxt = vipEpCnt > 0 ? (' · ' + vipEpCnt) : '';
           const sLabel = n === 0 ? 'Specials' : ('Staffel ' + n);
-          return '<button type="button" class="season-tab-btn ' + (n === seasonNum ? 'active' : '') + '" data-season-num="' + n + '" aria-pressed="' + (n === seasonNum ? 'true' : 'false') + '" onclick="onSeasonTabClickClient(' + seriesId + ',' + n + ')"><span>' + esc(sLabel) + vipBadgeTxt + '</span>' + (isProgSeason ? uiIcoClient("eye", "ui-ico-xs") : '') + '</button>';
+          return '<button type="button" class="season-tab-btn ' + (n === seasonNum ? 'active' : '') + (isSeasonEmptyNow ? ' is-season-unavailable' : '') + '" data-season-num="' + n + '" aria-pressed="' + (n === seasonNum ? 'true' : 'false') + '" title="' + esc(isSeasonEmptyNow ? (sLabel + ' – Noch nicht verfügbar') : sLabel) + '" onclick="onSeasonTabClickClient(' + seriesId + ',' + n + ')"><span>' + esc(sLabel) + vipBadgeTxt + '</span>' + (isProgSeason ? uiIcoClient("eye", "ui-ico-xs") : '') + '</button>';
         }).join("");
 
         let autoFilledSeasonCount = 0;
@@ -3494,44 +3542,68 @@
           const extraVersionsCount = Math.max(0, rawVersions.length - 1);
           const moreBtnLabel = extraVersionsCount > 0 ? ("⋯ +" + extraVersionsCount) : "⋯";
 
+          const epAirDateRaw = String(ep.air_date || "").trim().slice(0, 10);
+          const isFutureAirDate = Boolean(
+            todayIsoDateStr &&
+            /^\\d{4}-\\d{2}-\\d{2}$/.test(epAirDateRaw) &&
+            epAirDateRaw > todayIsoDateStr
+          );
+          const formattedFutureAirDate = isFutureAirDate
+            ? (epAirDateRaw.slice(8, 10) + "." + epAirDateRaw.slice(5, 7) + "." + epAirDateRaw.slice(0, 4))
+            : "";
+          const isEpUnavailable = Boolean(!playBtnHtml && ((vipAllowed && !hasStreamFile) || isFutureAirDate));
+          const unavailableBadgeLabel = formattedFutureAirDate
+            ? ("Noch nicht verfügbar · ab " + formattedFutureAirDate)
+            : "Noch nicht verfügbar";
+
           const rowCls = [
             "ep-row",
             "stream-flat-row",
+            isEpUnavailable ? "ep-unavailable" : "",
             isLastWatched ? "ep-watched" : (isNextEpisode ? "ep-next-up" : ""),
             isEpAutoFilled ? "ep-autofilled" : "",
             isSentRowNow ? "is-bot-sent" : "",
             isDrawerOpen ? "is-drawer-open" : ""
           ].filter(Boolean).join(" ");
 
-          return '<div class="' + rowCls + '" data-stream-row-key="' + esc(epRowKey) + '" data-ep-num="' + Number(ep.episode_number) + '" data-ep-search="' + esc((epCode + ' ' + ep.name + ' ' + ep.episode_number + ' ' + activeRawFnStr).toLowerCase()) + '">' +
+          const epTitleElHtml = isEpUnavailable
+            ? ('<div class="ep-title" aria-disabled="true" title="' + esc(epCode + ' – ' + ep.name + ' (' + unavailableBadgeLabel + ')') + '">' +
+                '<span class="ep-code-badge">' + epCode + '</span>' +
+                '<div class="ep-name-wrap"><span class="ep-name-text">' + esc(ep.name) + '</span></div>' +
+              '</div>')
+            : ('<div class="ep-title" role="button" tabindex="0" data-sid="' + seriesId + '" data-sn="' + seasonNum + '" data-en="' + ep.episode_number + '" data-epname="' + esc(ep.name) + '" onclick="openEpisodeStoryFromEl(this)" onkeydown="if(event.key===\\'Enter\\'||event.key===\\' \\'||event.key===\\'Select\\'||event.keyCode===23){event.preventDefault();event.stopPropagation();openEpisodeStoryFromEl(this);}" title="' + esc(epCode + ' – ' + ep.name) + ' (Antippen für Beschreibung)">' +
+                '<span class="ep-code-badge">' + epCode + '</span>' +
+                '<div class="ep-name-wrap"><span class="ep-name-text">' + esc(ep.name) + '</span></div>' +
+              '</div>');
+
+          return '<div class="' + rowCls + '"' + (isEpUnavailable ? ' aria-disabled="true"' : '') + ' data-stream-row-key="' + esc(epRowKey) + '" data-ep-num="' + Number(ep.episode_number) + '" data-ep-search="' + esc((epCode + ' ' + ep.name + ' ' + ep.episode_number + ' ' + activeRawFnStr).toLowerCase()) + '">' +
             '<div class="ep-row-top">' +
               '<div class="stream-row-main-col">' +
                 '<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;min-width:0">' +
-                  '<div class="ep-title" role="button" tabindex="0" data-sid="' + seriesId + '" data-sn="' + seasonNum + '" data-en="' + ep.episode_number + '" data-epname="' + esc(ep.name) + '" onclick="openEpisodeStoryFromEl(this)" onkeydown="if(event.key===\\'Enter\\'||event.key===\\' \\'||event.key===\\'Select\\'||event.keyCode===23){event.preventDefault();event.stopPropagation();openEpisodeStoryFromEl(this);}" title="' + esc(epCode + ' – ' + ep.name) + ' (Antippen für Beschreibung)">' +
-                    '<span class="ep-code-badge">' + epCode + '</span>' +
-                    '<div class="ep-name-wrap"><span class="ep-name-text">' + esc(ep.name) + '</span></div>' +
-                  '</div>' +
+                  epTitleElHtml +
                   (epMetaLineHtml ? ('<div class="stream-flat-meta-line">' + epMetaLineHtml + '</div>') : '') +
                 '</div>' +
                 (activeRawFnStr ? ('<div class="stream-raw-filename" title="' + esc(activeRawFnStr) + '">' + esc(activeRawFnStr) + '</div>') : '') +
               '</div>' +
               '<div class="stream-row-actions">' +
-                (playBtnHtml || '<span style="font-size:11px;color:var(--muted)">Kein Stream</span>') +
+                (playBtnHtml || (isEpUnavailable ? ('<span class="ep-unavailable-badge">' + esc(unavailableBadgeLabel) + '</span>') : '')) +
                 inlineBingeNextBtnHtml +
-                '<button type="button" class="stream-more-btn' + (isDrawerOpen ? ' is-open' : '') + '" onclick="toggleStreamRowDrawerClient(\\'' + escJs(epRowKey) + '\\',this)" title="Optionen, Versionen &amp; Details für ' + esc(epCode) + '" aria-label="Optionen, Versionen und Details für ' + esc(epCode) + '" aria-expanded="' + (isDrawerOpen ? 'true' : 'false') + '">' + moreBtnLabel + '</button>' +
+                (isEpUnavailable ? '' : ('<button type="button" class="stream-more-btn' + (isDrawerOpen ? ' is-open' : '') + '" onclick="toggleStreamRowDrawerClient(\\'' + escJs(epRowKey) + '\\',this)" title="Optionen, Versionen &amp; Details für ' + esc(epCode) + '" aria-label="Optionen, Versionen und Details für ' + esc(epCode) + '" aria-expanded="' + (isDrawerOpen ? 'true' : 'false') + '">' + moreBtnLabel + '</button>')) +
               '</div>' +
             '</div>' +
-            '<div class="stream-row-drawer">' +
-              (activeRawFnStr ? ('<div class="stream-raw-filename-full">' + esc(activeRawFnStr) + '</div>') : '') +
-              drawerVersionsHtml +
-              '<div class="stream-drawer-actions-row">' +
-                '<button type="button" class="ep-ghost-btn '+(ep.isSaved?'saved':'')+'" aria-pressed="'+(ep.isSaved?'true':'false')+'" data-ep-save-key="ep_'+seriesId+'_'+seasonNum+'_'+ep.episode_number+'" onclick="toggleEpisodeSave('+seriesId+','+seasonNum+','+ep.episode_number+')" title="'+(ep.isSaved?'Folge aus Merkliste entfernen':'Folge auf Merkliste speichern')+'">'+(ep.isSaved?(uiIcoClient("check","ui-ico-xs")+'<span>Gemerkt</span>'):(uiIcoClient("bookmark","ui-ico-xs")+'<span>Merken</span>'))+'</button>' +
-                '<button type="button" class="ep-ghost-btn" data-sid="' + seriesId + '" data-sn="' + seasonNum + '" data-en="' + ep.episode_number + '" data-epname="' + esc(ep.name) + '" onclick="openEpisodeStoryFromEl(this)" title="Episoden-Beschreibung öffnen">' + uiIcoClient("info", "ui-ico-xs") + '<span>Beschreibung</span></button>' +
-                drawerSubtitlesBtnHtml +
-                reportBtnHtml +
-                adminEditBtnHtml +
-              '</div>' +
-            '</div>' +
+            (isEpUnavailable ? '' : (
+              '<div class="stream-row-drawer">' +
+                (activeRawFnStr ? ('<div class="stream-raw-filename-full">' + esc(activeRawFnStr) + '</div>') : '') +
+                drawerVersionsHtml +
+                '<div class="stream-drawer-actions-row">' +
+                  '<button type="button" class="ep-ghost-btn '+(ep.isSaved?'saved':'')+'" aria-pressed="'+(ep.isSaved?'true':'false')+'" data-ep-save-key="ep_'+seriesId+'_'+seasonNum+'_'+ep.episode_number+'" onclick="toggleEpisodeSave('+seriesId+','+seasonNum+','+ep.episode_number+')" title="'+(ep.isSaved?'Folge aus Merkliste entfernen':'Folge auf Merkliste speichern')+'">'+(ep.isSaved?(uiIcoClient("check","ui-ico-xs")+'<span>Gemerkt</span>'):(uiIcoClient("bookmark","ui-ico-xs")+'<span>Merken</span>'))+'</button>' +
+                  '<button type="button" class="ep-ghost-btn" data-sid="' + seriesId + '" data-sn="' + seasonNum + '" data-en="' + ep.episode_number + '" data-epname="' + esc(ep.name) + '" onclick="openEpisodeStoryFromEl(this)" title="Episoden-Beschreibung öffnen">' + uiIcoClient("info", "ui-ico-xs") + '<span>Beschreibung</span></button>' +
+                  drawerSubtitlesBtnHtml +
+                  reportBtnHtml +
+                  adminEditBtnHtml +
+                '</div>' +
+              '</div>'
+            )) +
           '</div>';
         }).join("");
 
@@ -3634,6 +3706,9 @@
               seasonVersionFilterRowHtml +
             '</div>'
           ) : '') +
+          ((vipAllowed && episodes.length > 0 && seasonStreamableCount === 0)
+            ? '<div class="season-unavailable-banner" role="status">' + uiIcoClient("info", "ui-ico-xs") + '<span>Angekündigt · Noch nicht verfügbar – für diese Staffel sind noch keine Dateien vorhanden.</span></div>'
+            : '') +
           '<div id="seasonEpisodesListWrap" class="stream-flat-list">' + episodeCardsHtml + '<div id="seasonEpQuickSearchEmptyEl" style="display:none;padding:12px;text-align:center;font-size:12px;color:var(--muted)">Keine passenden Folgen in dieser Staffel gefunden.</div></div>');
 
         const seriesArchMount = document.getElementById("seriesArchiveDownloadsMount");

@@ -1209,6 +1209,20 @@ export class TelePortClientKeyring {
   private pendingInviteToken = '';
   private serverAdminPubKeyPrecheckCache: { pubKeyB64u: string; fetchedAt: number } | null = null;
   private serverAdminPubKeyPrecheckInFlight: Promise<string> | null = null;
+  private vaultConfigInFlight: Promise<TeleportKeyringMeta> | null = null;
+  private vaultConfigCache: {
+    fetchedAt: number;
+    sessionToken: string;
+    etag: string;
+    meta: TeleportKeyringMeta;
+    rawPayload: Record<string, unknown> | null;
+  } | null = null;
+  private envelopesTtlCache: {
+    fetchedAt: number;
+    deviceId: string;
+    sessionToken: string;
+    ok: boolean;
+  } | null = null;
   private lastTofuMismatch: {
     pinnedShort: string;
     incomingShort: string;
@@ -1340,8 +1354,11 @@ export class TelePortClientKeyring {
     } | null;
     deviceRegisteredOnServer: boolean | null;
     activeDeviceCountOnServer: number | null;
+    maxDevicesOnServer: number;
+    deviceRevoked: boolean;
     hasLiveAppKey: boolean;
     highestSeenKeyVersion: number;
+    pendingKeyRotationVersion: number;
     liveAppKeyVersions: number[];
     hasUserPrivateKey: boolean;
     hasUserPsk: boolean;
@@ -1349,6 +1366,7 @@ export class TelePortClientKeyring {
     role: UserRole;
     dbEpochShort: string;
     clockSynced: boolean;
+    clockSkewDetected: boolean;
     clockOffsetMs: number;
     lastBootstrapErrorCode: string | null;
     lastSelfEnvelopesOk: boolean | null;
@@ -1377,8 +1395,11 @@ export class TelePortClientKeyring {
       lastTofuMismatch: this.getLastTofuMismatch(),
       deviceRegisteredOnServer: this.deviceRegisteredOnServer,
       activeDeviceCountOnServer: this.activeDeviceCountOnServer,
+      maxDevicesOnServer: Number(this.listDevicesCache?.data.max_devices ?? 4),
+      deviceRevoked: this.deviceRevoked,
       hasLiveAppKey: this.liveAppKeys.size > 0,
       highestSeenKeyVersion: Number(this.meta.highest_seen_key_version || 0),
+      pendingKeyRotationVersion: Number(this.pendingKeyRotationVersion || 0),
       liveAppKeyVersions: keyVersions,
       hasUserPrivateKey: this.hasUserPrivateKey(),
       hasUserPsk: this.hasUserPsk(),
@@ -1386,6 +1407,7 @@ export class TelePortClientKeyring {
       role: this.meta.role,
       dbEpochShort: dbEpochRaw ? formatAdminPubKeyShortFingerprint(dbEpochRaw) : '',
       clockSynced: this.clockSynced,
+      clockSkewDetected: this.clockSkewDetected,
       clockOffsetMs: this.serverTimeOffsetMs,
       lastBootstrapErrorCode: this.lastBootstrapError?.errorCode || null,
       lastSelfEnvelopesOk: this.lastSelfEnvelopesResult ? this.lastSelfEnvelopesResult.ok : null,
@@ -1659,6 +1681,8 @@ export class TelePortClientKeyring {
       this.lastEnvelopesEtag = '';
       this.lastEnvelopesDeviceId = '';
       this.listDevicesCache = null;
+      this.vaultConfigCache = null;
+      this.envelopesTtlCache = null;
     }
     this.sessionToken = nextToken;
     try {
@@ -1689,6 +1713,8 @@ export class TelePortClientKeyring {
     this.lastEnvelopesEtag = '';
     this.lastEnvelopesDeviceId = '';
     this.listDevicesCache = null;
+    this.vaultConfigCache = null;
+    this.envelopesTtlCache = null;
     if (this.userPrivateKey) {
       this.userPrivateKey.fill(0);
       this.userPrivateKey = null;
@@ -1763,6 +1789,9 @@ export class TelePortClientKeyring {
     this.inviteBundleJustImported = false;
     this.serverAdminPubKeyPrecheckCache = null;
     this.serverAdminPubKeyPrecheckInFlight = null;
+    this.vaultConfigInFlight = null;
+    this.vaultConfigCache = null;
+    this.envelopesTtlCache = null;
     this.setSessionToken('');
     try {
       const legacySess = localStorage.getItem('tma_session_token');
@@ -3200,7 +3229,7 @@ export class TelePortClientKeyring {
     this.initDataExchanged = true;
     // Worker-/D1-Budget schonen: Vault-Config-Fetch bei ungepairtem Gerät ohne Film-Schlüssel auslassen
     if (this.liveAppKeys.size > 0 || this.deviceRegisteredOnServer === true) {
-      await this.fetchVaultConfigAndPinTofu().catch((err) => {
+      await this.fetchVaultConfigAndPinTofu({ force: true }).catch((err) => {
         if (isTeleportSecurityError(err)) throw err;
       });
     }
@@ -3380,7 +3409,7 @@ export class TelePortClientKeyring {
     this.initDataExchanged = true;
     // Vault-Config-Fetch bei ungepairtem Browser ohne Film-Schlüssel auslassen, um Worker-/D1-Budget zu schonen
     if (this.liveAppKeys.size > 0 || this.deviceRegisteredOnServer === true) {
-      await this.fetchVaultConfigAndPinTofu().catch((err) => {
+      await this.fetchVaultConfigAndPinTofu({ force: true }).catch((err) => {
         if (isTeleportSecurityError(err)) throw err;
       });
     }
@@ -3802,73 +3831,157 @@ export class TelePortClientKeyring {
   private handleDbEpochCheck(serverEpochId: string): void {
     const clean = String(serverEpochId || '').trim();
     if (!clean) return;
+    const prevEpoch = String(this.meta.db_epoch_id || '').trim();
     // Security invariant: NEVER reset highest_seen_key_version on server db_epoch_id changes,
     // otherwise a compromised server could bypass monotonic key_version rollback protection.
     this.meta.db_epoch_id = clean;
+    if (prevEpoch && prevEpoch !== clean) {
+      this.vaultConfigCache = null;
+      this.envelopesTtlCache = null;
+      this.lastEnvelopesEtag = '';
+      this.lastEnvelopesDeviceId = '';
+      emitKeyringWindowEvent('tp:v1-db-epoch-changed', {
+        previousEpoch: prevEpoch,
+        newEpoch: clean,
+        timestamp: Date.now(),
+      });
+    }
   }
 
-  public async fetchVaultConfigAndPinTofu(): Promise<TeleportKeyringMeta> {
-    const res = await this.fetchWithKeyringAuth('/api/tma/vault/config', {
-      method: 'GET',
-    });
-    const data = (await res.json().catch(() => null)) as {
-      ok?: boolean;
-      tg_api_configured?: boolean;
-      api_id?: number | null;
-      api_hash?: string | null;
-      active_bot_username?: string;
-      admin_ed25519_pubkey?: string;
-      beacon_chat_id?: string;
-      current_key_version?: number;
-      db_epoch_id?: string;
-    } | null;
+  public invalidateRequestCaches(): void {
+    this.vaultConfigCache = null;
+    this.envelopesTtlCache = null;
+    this.listDevicesCache = null;
+  }
 
-    if (res.ok && data && data.ok) {
-      if (data.db_epoch_id) this.handleDbEpochCheck(data.db_epoch_id);
-      if (data.admin_ed25519_pubkey) {
-        this.pinAdminEd25519PubKeyTofu(data.admin_ed25519_pubkey, 'server');
-        const verifiedServerKey = this.normalizeEd25519PubKeyB64u(data.admin_ed25519_pubkey);
-        if (verifiedServerKey) {
-          this.serverAdminPubKeyPrecheckCache = {
-            pubKeyB64u: verifiedServerKey,
-            fetchedAt: Date.now(),
-          };
-        }
-      }
-      if (typeof data.beacon_chat_id === 'string' && data.beacon_chat_id.trim()) {
-        this.pinBeaconChatIdTofu(data.beacon_chat_id);
-      }
-      if (data.tg_api_configured === false) {
-        this.meta.api_id = 0;
-        this.meta.api_hash = '';
-      } else {
-        if (typeof data.api_id === 'number' && data.api_id > 0) {
-          this.meta.api_id = data.api_id;
-        }
-        if (typeof data.api_hash === 'string' && data.api_hash) {
-          this.meta.api_hash = data.api_hash;
-        }
-      }
-      if (typeof data.active_bot_username === 'string') {
-        this.meta.active_bot_username = data.active_bot_username;
-      }
-      if (typeof data.current_key_version === 'number') {
-        const hasServerKey = this.verifyAndUpdateMonotonicKeyVersion(data.current_key_version);
-        if (!hasServerKey) {
-          await this.refreshSelfEnvelopes();
-        }
-      }
-      await this.persistToHardwareStorage();
+  public getLastVaultConfigPayload(): Record<string, unknown> | null {
+    if (!this.vaultConfigCache || this.vaultConfigCache.sessionToken !== this.sessionToken) {
+      return null;
     }
-    return this.meta;
+    return this.vaultConfigCache.rawPayload ? { ...this.vaultConfigCache.rawPayload } : null;
+  }
+
+  public async fetchVaultConfigAndPinTofu(
+    opts: { force?: boolean; ttlMs?: number } = {}
+  ): Promise<TeleportKeyringMeta> {
+    const ttlMs =
+      typeof opts.ttlMs === 'number' && Number.isFinite(opts.ttlMs)
+        ? Math.max(0, opts.ttlMs)
+        : 60_000;
+    if (
+      !opts.force &&
+      ttlMs > 0 &&
+      this.vaultConfigCache &&
+      this.vaultConfigCache.sessionToken === this.sessionToken &&
+      Date.now() - this.vaultConfigCache.fetchedAt < ttlMs
+    ) {
+      return this.meta;
+    }
+    if (this.vaultConfigInFlight) {
+      return this.vaultConfigInFlight;
+    }
+    const prevEtag =
+      !opts.force &&
+      this.vaultConfigCache &&
+      this.vaultConfigCache.sessionToken === this.sessionToken &&
+      this.vaultConfigCache.etag
+        ? this.vaultConfigCache.etag
+        : '';
+    const task = (async (): Promise<TeleportKeyringMeta> => {
+      const reqHeaders: Record<string, string> = {};
+      if (prevEtag) {
+        reqHeaders['If-None-Match'] = prevEtag;
+      }
+      const res = await this.fetchWithKeyringAuth('/api/tma/vault/config', {
+        method: 'GET',
+        headers: reqHeaders,
+      });
+      if (res.status === 304 && this.vaultConfigCache) {
+        this.vaultConfigCache = {
+          ...this.vaultConfigCache,
+          fetchedAt: Date.now(),
+          etag: res.headers.get('ETag') || prevEtag,
+          meta: { ...this.meta },
+        };
+        return this.meta;
+      }
+      const data = (await res.json().catch(() => null)) as {
+        ok?: boolean;
+        tg_api_configured?: boolean;
+        tmdb_configured?: boolean;
+        api_id?: number | null;
+        api_hash?: string | null;
+        active_bot_username?: string;
+        admin_ed25519_pubkey?: string;
+        beacon_chat_id?: string;
+        current_key_version?: number;
+        db_epoch_id?: string;
+      } | null;
+
+      if (res.ok && data && data.ok) {
+        if (data.db_epoch_id) this.handleDbEpochCheck(data.db_epoch_id);
+        if (data.admin_ed25519_pubkey) {
+          this.pinAdminEd25519PubKeyTofu(data.admin_ed25519_pubkey, 'server');
+          const verifiedServerKey = this.normalizeEd25519PubKeyB64u(data.admin_ed25519_pubkey);
+          if (verifiedServerKey) {
+            this.serverAdminPubKeyPrecheckCache = {
+              pubKeyB64u: verifiedServerKey,
+              fetchedAt: Date.now(),
+            };
+          }
+        }
+        if (typeof data.beacon_chat_id === 'string' && data.beacon_chat_id.trim()) {
+          this.pinBeaconChatIdTofu(data.beacon_chat_id);
+        }
+        if (data.tg_api_configured === false) {
+          this.meta.api_id = 0;
+          this.meta.api_hash = '';
+        } else {
+          if (typeof data.api_id === 'number' && data.api_id > 0) {
+            this.meta.api_id = data.api_id;
+          }
+          if (typeof data.api_hash === 'string' && data.api_hash) {
+            this.meta.api_hash = data.api_hash;
+          }
+        }
+        if (typeof data.active_bot_username === 'string') {
+          this.meta.active_bot_username = data.active_bot_username;
+        }
+        if (typeof data.current_key_version === 'number') {
+          const hasServerKey = this.verifyAndUpdateMonotonicKeyVersion(data.current_key_version);
+          if (!hasServerKey) {
+            await this.refreshSelfEnvelopes({ force: true });
+          }
+        }
+        await this.persistToHardwareStorage();
+        this.vaultConfigCache = {
+          fetchedAt: Date.now(),
+          sessionToken: this.sessionToken,
+          etag: res.headers.get('ETag') || '',
+          meta: { ...this.meta },
+          rawPayload: { ...(data as Record<string, unknown>) },
+        };
+      }
+      return this.meta;
+    })();
+    this.vaultConfigInFlight = task;
+    try {
+      return await task;
+    } finally {
+      if (this.vaultConfigInFlight === task) {
+        this.vaultConfigInFlight = null;
+      }
+    }
   }
 
   public getLastSelfEnvelopesResult(): SelfEnvelopesCheckResult | null {
     return this.lastSelfEnvelopesResult ? { ...this.lastSelfEnvelopesResult } : null;
   }
 
-  public async checkSelfEnvelopesDetailed(): Promise<SelfEnvelopesCheckResult> {
-    const ok = await this.refreshSelfEnvelopes();
+  public async checkSelfEnvelopesDetailed(
+    opts: { force?: boolean; ttlMs?: number } = {}
+  ): Promise<SelfEnvelopesCheckResult> {
+    const ok = await this.refreshSelfEnvelopes(opts);
     if (this.lastSelfEnvelopesResult) {
       return { ...this.lastSelfEnvelopesResult };
     }
@@ -3886,8 +3999,14 @@ export class TelePortClientKeyring {
     };
   }
 
-  public async refreshMyEnvelopes(): Promise<boolean> {
-    return this.refreshSelfEnvelopes();
+  public async refreshMyEnvelopes(
+    opts: { force?: boolean; ttlMs?: number } = {}
+  ): Promise<boolean> {
+    return this.refreshSelfEnvelopes(opts);
+  }
+
+  public async refreshSelfEnvelopesCached(ttlMs = 15_000): Promise<boolean> {
+    return this.refreshSelfEnvelopes({ ttlMs });
   }
 
   private parseRetryAfterHeaderMs(rawHeader: string | null): number {
@@ -3905,7 +4024,24 @@ export class TelePortClientKeyring {
     return 0;
   }
 
-  public async refreshSelfEnvelopes(): Promise<boolean> {
+  public async refreshSelfEnvelopes(
+    opts: { force?: boolean; ttlMs?: number } = {}
+  ): Promise<boolean> {
+    const ttlMs =
+      typeof opts.ttlMs === 'number' && Number.isFinite(opts.ttlMs)
+        ? Math.max(0, opts.ttlMs)
+        : 0;
+    if (
+      !opts.force &&
+      ttlMs > 0 &&
+      this.envelopesTtlCache &&
+      this.envelopesTtlCache.sessionToken === this.sessionToken &&
+      this.deviceKeys?.device_id &&
+      this.envelopesTtlCache.deviceId === this.deviceKeys.device_id &&
+      Date.now() - this.envelopesTtlCache.fetchedAt < ttlMs
+    ) {
+      return this.envelopesTtlCache.ok;
+    }
     if (this.refreshEnvelopesInFlight) {
       return this.refreshEnvelopesInFlight;
     }
@@ -3940,6 +4076,7 @@ export class TelePortClientKeyring {
           this.lastEnvelopesEtag = nextEtag;
           this.lastEnvelopesDeviceId = dev.device_id;
         }
+        const now304 = Date.now();
         this.lastSelfEnvelopesResult = {
           ok: true,
           notModified: true,
@@ -3950,7 +4087,13 @@ export class TelePortClientKeyring {
           hasLiveAppKey: this.hasLiveAppKey(),
           deviceRegistered: this.deviceRegisteredOnServer,
           retryAfterMs: 0,
-          checkedAt: Date.now(),
+          checkedAt: now304,
+        };
+        this.envelopesTtlCache = {
+          fetchedAt: now304,
+          deviceId: dev.device_id,
+          sessionToken: this.sessionToken,
+          ok: true,
         };
         return true;
       }
@@ -4085,6 +4228,7 @@ export class TelePortClientKeyring {
         });
       }
       await this.persistToHardwareStorage();
+      const nowOk = Date.now();
       this.lastSelfEnvelopesResult = {
         ok: true,
         notModified: false,
@@ -4095,7 +4239,13 @@ export class TelePortClientKeyring {
         hasLiveAppKey: this.hasLiveAppKey(),
         deviceRegistered: this.deviceRegisteredOnServer,
         retryAfterMs: 0,
-        checkedAt: Date.now(),
+        checkedAt: nowOk,
+      };
+      this.envelopesTtlCache = {
+        fetchedAt: nowOk,
+        deviceId: dev.device_id,
+        sessionToken: this.sessionToken,
+        ok: true,
       };
       return true;
     })();
@@ -5170,7 +5320,7 @@ export class TelePortClientKeyring {
     if (
       !forceRefresh &&
       this.listDevicesCache &&
-      Date.now() - this.listDevicesCache.fetchedAt < 15_000
+      Date.now() - this.listDevicesCache.fetchedAt < 60_000
     ) {
       return {
         ...this.listDevicesCache.data,

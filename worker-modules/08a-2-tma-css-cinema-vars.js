@@ -144,7 +144,7 @@
         background: rgba(11, 12, 15, 0.90);
         backdrop-filter: blur(16px);
         -webkit-backdrop-filter: blur(16px);
-        padding: calc(8px + var(--tg-safe-top, 0px)) calc(16px + var(--tg-safe-right, 0px)) 8px calc(16px + var(--tg-safe-left, 0px));
+        padding: calc(8px + var(--tg-safe-top, env(safe-area-inset-top, 0px))) calc(16px + var(--tg-safe-right, env(safe-area-inset-right, 0px))) 8px calc(16px + var(--tg-safe-left, env(safe-area-inset-left, 0px)));
         border-bottom: 0;
         box-shadow: inset 0 -1px 0 rgba(255, 255, 255, 0.08), 0 6px 20px rgba(0, 0, 0, 0.36);
         display: flex;
@@ -158,7 +158,7 @@
         transition: background 0.24s ease, box-shadow 0.24s ease;
       }
       body.tg-fullscreen-active {
-        padding-bottom: var(--tg-safe-bottom, 0px);
+        padding-bottom: var(--tg-safe-bottom, env(safe-area-inset-bottom, 0px));
       }
       header .top-btn-icon {
         display: inline-flex;
@@ -503,8 +503,8 @@
         width: min(calc(800px * var(--scale-menu)), 96vw);
       }
       .sidebar-header {
-        padding: calc(12px + var(--tg-safe-top, 0px)) calc(14px + var(--tg-safe-right, 0px)) 12px calc(14px + var(--tg-safe-left, 0px));
-        min-height: calc(58px + var(--tg-safe-top, 0px));
+        padding: calc(12px + var(--tg-safe-top, env(safe-area-inset-top, 0px))) calc(14px + var(--tg-safe-right, env(safe-area-inset-right, 0px))) 12px calc(14px + var(--tg-safe-left, env(safe-area-inset-left, 0px)));
+        min-height: calc(58px + var(--tg-safe-top, env(safe-area-inset-top, 0px)));
         box-sizing: border-box;
         border-bottom: 1px solid rgba(255, 255, 255, 0.08);
         display: flex;
@@ -528,9 +528,9 @@
         flex: 0 0 auto;
         overflow-y: auto;
         overflow-x: hidden;
-        padding: 12px 13px 28px;
+        padding: 12px 13px calc(28px + var(--tg-safe-bottom, env(safe-area-inset-bottom, 0px))) calc(13px + var(--tg-safe-left, env(safe-area-inset-left, 0px)));
         scroll-padding-top: 16px;
-        scroll-padding-bottom: 24px;
+        scroll-padding-bottom: calc(24px + var(--tg-safe-bottom, env(safe-area-inset-bottom, 0px)));
         display: flex;
         flex-direction: column;
         gap: 10px;
@@ -543,7 +543,7 @@
         min-width: 0;
         overflow-y: auto;
         overflow-x: hidden;
-        padding: 12px 14px 28px;
+        padding: 12px calc(14px + var(--tg-safe-right, env(safe-area-inset-right, 0px))) calc(28px + var(--tg-safe-bottom, env(safe-area-inset-bottom, 0px))) 14px;
         display: none;
         flex-direction: column;
         gap: 10px;
@@ -1395,8 +1395,8 @@
       }
       .catalog-back-to-top-fab {
         position: fixed;
-        right: 16px;
-        bottom: 18px;
+        right: calc(16px + var(--tg-safe-right, env(safe-area-inset-right, 0px)));
+        bottom: calc(18px + var(--tg-safe-bottom, env(safe-area-inset-bottom, 0px)));
         z-index: 75;
         display: inline-flex;
         align-items: center;
@@ -1418,7 +1418,7 @@
         transition: opacity 0.22s ease, transform 0.22s ease, bottom 0.22s ease, border-color 0.18s ease, background 0.18s ease;
       }
       body:has(#smartPageIndicatorBtn[style*="inline-flex"]) .catalog-back-to-top-fab {
-        bottom: 58px;
+        bottom: calc(58px + var(--tg-safe-bottom, env(safe-area-inset-bottom, 0px)));
       }
       body.catalog-deep-scrolled .catalog-back-to-top-fab {
         opacity: 1;
@@ -2606,6 +2606,10 @@
       .tp-account-diag-summary::-webkit-details-marker {
         display: none;
       }
+      .tp-account-diag-summary:focus-visible,
+      .tp-account-diag-summary.spatial-focus {
+        border-radius: 10px;
+      }
       .tp-account-diag-summary-left {
         gap: 7px;
         min-width: 0;
@@ -2620,6 +2624,9 @@
         font-size: 12px;
         color: var(--muted);
         transition: transform 0.16s ease;
+      }
+      body[data-device="tv"] .tp-account-diag-chevron {
+        transition: none !important;
       }
       .tp-account-diag-details[open] .tp-account-diag-chevron {
         transform: rotate(180deg);

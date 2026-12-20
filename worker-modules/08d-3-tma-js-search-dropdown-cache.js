@@ -349,9 +349,16 @@
         }
       }
 
-      function pushHistory(fn) { state.history.push(fn); }
+      function pushHistory(fn) {
+        state.history.push(fn);
+        const maxHist = typeof TP_HISTORY_LRU_MAX === "number" && TP_HISTORY_LRU_MAX > 0 ? TP_HISTORY_LRU_MAX : 100;
+        if (state.history.length > maxHist) {
+          state.history.splice(0, state.history.length - maxHist);
+        }
+      }
       function goBack() {
         const bodyOverlayIds = [
+          "tpProfilePinModalOverlay",
           "tpWebCodecHintOverlay",
           "tpWebStreamPlayerOverlay",
           "tpMtprotoLoginModalOverlay",
@@ -366,6 +373,11 @@
           const ovId = bodyOverlayIds[i];
           const ovEl = document.getElementById(ovId);
           if (ovEl) {
+            if (ovId === "tpProfilePinModalOverlay" && typeof closeHouseholdProfilePinModalClient === "function") {
+              closeHouseholdProfilePinModalClient(true);
+              if (typeof syncTelegramBackButtonClient === "function") syncTelegramBackButtonClient();
+              return;
+            }
             if (ovId === "tpLocalTmdbFallbackOverlay" && typeof closeLocalTmdbFallbackModalClient === "function") {
               closeLocalTmdbFallbackModalClient(true, false);
               if (typeof syncTelegramBackButtonClient === "function") syncTelegramBackButtonClient();
@@ -376,7 +388,7 @@
               if (typeof syncTelegramBackButtonClient === "function") syncTelegramBackButtonClient();
               return;
             }
-            const closeBtn = ovEl.querySelector("#tpWebCodecHintCloseBtn, #tpWebStreamCloseBtn, #tpWebStreamPlayerCloseBtn, #tpMtprotoCloseBtn, #tpEmergencyVaultCloseBtn, #tpBotNotStartedCloseBtn, #tpV1KeyringCloseBtn, .tp-close-btn, [data-close-modal='1']");
+            const closeBtn = ovEl.querySelector("#tpProfilePinCloseBtn, #tpWebCodecHintCloseBtn, #tpWebStreamCloseBtn, #tpWebStreamPlayerCloseBtn, #tpMtprotoCloseBtn, #tpEmergencyVaultCloseBtn, #tpBotNotStartedCloseBtn, #tpV1KeyringCloseBtn, .tp-close-btn, [data-close-modal='1']");
             if (closeBtn && typeof closeBtn.click === "function") {
               closeBtn.click();
             } else {
@@ -446,6 +458,9 @@
         }
         const prev = state.history.pop();
         if (prev) prev(); else goHome();
+        if (typeof enforceActiveProfileOnCurrentViewClient === "function") {
+          enforceActiveProfileOnCurrentViewClient("back");
+        }
         if (typeof syncTelegramBackButtonClient === "function") syncTelegramBackButtonClient();
       }
 
@@ -2383,7 +2398,20 @@
         const unis = (res.universes || []).slice(0, 3);
         const studs = (res.studios || []).slice(0, 4);
         const pers = (res.persons || []).slice(0, 4);
-        const media = (res.items || []).slice(0, 6);
+        const delSetAc = window._tpDeletedMediaIdsSet instanceof Set ? window._tpDeletedMediaIdsSet : null;
+        const rawAcMedia = (res.items || []).filter((m) => {
+          if (!m) return false;
+          if (delSetAc && delSetAc.size > 0) {
+            const tc = (m.typeCode === "s" || m.media_type === "tv" || m.media_type === "s") ? "s" : "m";
+            const cid = (tc === "s" ? "tv_" : "m_") + String(m.tmdbId || m.id || "");
+            if (delSetAc.has(cid) || (tc === "s" && delSetAc.has("s_" + String(m.tmdbId || m.id || "")))) return false;
+          }
+          return true;
+        });
+        const filteredAcMedia = typeof window.filterMediaListByActiveProfileClient === "function"
+          ? window.filterMediaListByActiveProfileClient(rawAcMedia)
+          : rawAcMedia;
+        const media = filteredAcMedia.slice(0, 6);
         if (!cols.length && !unis.length && !studs.length && !pers.length && !media.length) {
           closeAutocomplete();
           return;

@@ -335,6 +335,7 @@ export interface CatalogSyncResult {
   dbEpochId: string;
   upserted: number;
   deleted: number;
+  deletedMediaIds?: string[];
   totalLocal: number;
   cursorRev: number;
   cursorId: string;
@@ -1286,6 +1287,21 @@ export class TelePortCatalogSyncEngine {
         void this.handleLiveAppKeyAvailable(ev).catch(() => null);
       });
     }
+    if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+      window.addEventListener('tp:v1-db-epoch-changed', (ev: Event) => {
+        const detail = (ev as CustomEvent<{ newEpoch?: string; previousEpoch?: string }>)?.detail;
+        const nextEpoch = String(detail?.newEpoch || '').trim();
+        if (!nextEpoch) return;
+        void this.handleEpochChangeIfNeeded(nextEpoch)
+          .then((didReset) => {
+            if (didReset && this.hasDecryptableLiveAppKey()) {
+              return this.syncCatalogDelta({ forceFull: false });
+            }
+            return null;
+          })
+          .catch(() => null);
+      });
+    }
   }
 
   public getSyncProgressState(): CatalogSyncProgressState {
@@ -1332,6 +1348,9 @@ export class TelePortCatalogSyncEngine {
       catalogCount: this.catalogMap.size,
       upserted: syncResult.upserted,
       deleted: syncResult.deleted,
+      deletedMediaIds: Array.isArray(syncResult.deletedMediaIds) ? syncResult.deletedMediaIds : [],
+      epochReset: Boolean(syncResult.epochReset),
+      dbEpochId: syncResult.dbEpochId,
       blockedByMissingKey: Boolean(syncResult.blockedByMissingKey),
       syncResult,
     };
@@ -1891,6 +1910,7 @@ export class TelePortCatalogSyncEngine {
   public async handleEpochChangeIfNeeded(serverEpochId: string): Promise<boolean> {
     const cleanServerEpoch = String(serverEpochId || '').trim();
     if (!cleanServerEpoch) return false;
+    await this.init();
     const localEpoch = await this.getMetaValue<string>('db_epoch_id', '');
     if (localEpoch && localEpoch !== cleanServerEpoch) {
       await this.storage.clearMediaCatalogOnly();
@@ -1900,7 +1920,21 @@ export class TelePortCatalogSyncEngine {
         this.setMetaValue('catalog_cursor_rev', 0),
         this.setMetaValue('catalog_cursor_id', ''),
         this.setMetaValue('catalog_etag', ''),
+        this.setMetaValue('catalog_sync_incomplete', true),
       ]);
+      if (typeof window !== 'undefined' && typeof CustomEvent === 'function') {
+        try {
+          window.dispatchEvent(
+            new CustomEvent('tp:v1-catalog-epoch-reset', {
+              detail: {
+                previousEpoch: localEpoch,
+                newEpoch: cleanServerEpoch,
+                timestamp: Date.now(),
+              },
+            })
+          );
+        } catch (_evErr) {}
+      }
       return true;
     }
     if (!localEpoch) {
@@ -2078,6 +2112,7 @@ export class TelePortCatalogSyncEngine {
 
     let totalUpserted = 0;
     let totalDeleted = 0;
+    const allDeletedMediaIds: string[] = [];
     let epochResetOccurred = epochRestartDepth > 0;
     let envelopeRefreshAttempted = false;
     let pageIndex = 0;
@@ -2089,7 +2124,9 @@ export class TelePortCatalogSyncEngine {
     // NIEMALS vorrücken und kein Head-ETag gespeichert werden!
     if (!this.hasDecryptableLiveAppKey()) {
       envelopeRefreshAttempted = true;
-      await this.keyring.refreshMyEnvelopes().catch(() => false);
+      await this.keyring
+        .refreshMyEnvelopes(opts.forceFull ? { force: true } : { ttlMs: 12_000 })
+        .catch(() => false);
       if (!this.hasDecryptableLiveAppKey()) {
         await this.setMetaValue('catalog_sync_incomplete', true);
         this.emitSyncProgress({
@@ -2385,6 +2422,7 @@ export class TelePortCatalogSyncEngine {
           if (isDeleted) {
             // Tombstone handling (is_deleted / deleted_at): immediately purge from IndexedDB & RAM
             deletes.push(mediaId);
+            allDeletedMediaIds.push(mediaId);
             this.catalogMap.delete(mediaId);
             totalDeleted++;
             rowProcessedSafely = true;
@@ -2713,6 +2751,7 @@ export class TelePortCatalogSyncEngine {
         dbEpochId,
         upserted: totalUpserted,
         deleted: totalDeleted,
+        deletedMediaIds: allDeletedMediaIds,
         totalLocal: this.catalogMap.size,
         cursorRev,
         cursorId,
@@ -2721,7 +2760,13 @@ export class TelePortCatalogSyncEngine {
         incomplete: finalBlockedByMissingKey || undefined,
         headRev: lastHeadRev || cursorRev,
       };
-      if (totalUpserted > 0 || totalDeleted > 0 || opts.forceFull || finalBlockedByMissingKey) {
+      if (
+        totalUpserted > 0 ||
+        totalDeleted > 0 ||
+        epochResetOccurred ||
+        opts.forceFull ||
+        finalBlockedByMissingKey
+      ) {
         this.dispatchCatalogSyncedEvent(finalResult);
       }
       return finalResult;

@@ -115,9 +115,13 @@ import java.util.concurrent.TimeUnit
 class PlayerActivity : Activity() {
 
     companion object {
-        // Hard-capped DefaultLoadControl constants (48-64 MB budget for Fire TV 1-GB RAM / 32-bit)
-        const val LOW_RAM_TARGET_BUFFER_BYTES: Int = 48 * 1024 * 1024 // 48 MB on 1-GB Fire TV sticks
-        const val STANDARD_TARGET_BUFFER_BYTES: Int = 64 * 1024 * 1024 // 64 MB on regular TV / mobile devices
+        // Hard-capped DefaultLoadControl constants (tiered for 1-GB & 1.5-GB Fire TV / Android TV sticks)
+        const val LOW_RAM_TARGET_BUFFER_BYTES: Int = 20 * 1024 * 1024 // 20 MB ceiling on 1-GB Fire TV sticks
+        const val MID_LOW_RAM_TARGET_BUFFER_BYTES: Int = 32 * 1024 * 1024 // 32 MB ceiling on 1.5-GB Fire TV 4K sticks
+        const val STANDARD_TARGET_BUFFER_BYTES: Int = 64 * 1024 * 1024 // 64 MB on >=2-GB TV / mobile devices
+        const val LOW_RAM_MIN_BUFFER_MS: Int = 8_000
+        const val LOW_RAM_MAX_BUFFER_MS: Int = 12_000
+        const val MID_LOW_RAM_MAX_BUFFER_MS: Int = 15_000
         const val MIN_BUFFER_MS: Int = 10_000
         const val MAX_BUFFER_MS: Int = 20_000
         const val BUFFER_FOR_PLAYBACK_MS: Int = 1_500
@@ -130,6 +134,7 @@ class PlayerActivity : Activity() {
         const val PROGRESS_LOCAL_SAVE_INTERVAL_MS: Long = 5_000L
         const val PROGRESS_FLUSH_TIMEOUT_MS: Long = 1_500L
         const val HUD_AUTO_HIDE_MS: Long = 4_500L
+        const val OSD_FEEDBACK_DURATION_MS: Long = 2_600L
         const val TRICKPLAY_MAX_BYTES: Int = 2 * 1024 * 1024 // 2 MiB hard ceiling on 1-GB Fire TV sticks
         private const val CONFIG_HANDOVER_TTL_MS: Long = 10_000L
 
@@ -278,6 +283,93 @@ class PlayerActivity : Activity() {
             }
             return out.toByteArray()
         }
+
+        /**
+         * Computes the display aspect ratio for `AspectRatioFrameLayout` (`RESIZE_MODE_FIT`),
+         * safely handling anamorphic pixel aspect ratios and 90°/270° rotated videos.
+         */
+        internal fun computeDisplayAspectRatio(
+            width: Int,
+            height: Int,
+            pixelWidthHeightRatio: Float,
+            unappliedRotationDegrees: Int = 0
+        ): Float? {
+            if (width <= 0 || height <= 0) return null
+            val safePar = if (pixelWidthHeightRatio.isFinite() && pixelWidthHeightRatio > 0f) {
+                pixelWidthHeightRatio
+            } else {
+                1f
+            }
+            val normalizedRot = ((unappliedRotationDegrees % 360) + 360) % 360
+            val swapAxes = normalizedRot == 90 || normalizedRot == 270
+            val ratio = if (swapAxes) {
+                height.toFloat() / (width.toFloat() * safePar)
+            } else {
+                (width.toFloat() * safePar) / height.toFloat()
+            }
+            return if (ratio.isFinite() && ratio > 0f) ratio else null
+        }
+
+        internal enum class AutoTextTrackDecision {
+            KEEP_MANUAL,
+            SELECT_FORCED_GERMAN,
+            SELECT_FULL_GERMAN,
+            DISABLE_TEXT
+        }
+
+        /**
+         * Pure-JVM decision helper ensuring full subtitles are never forced over German audio
+         * while strictly respecting manual subtitle selections (`userChangedTextTrackManually`).
+         */
+        internal fun decideAutoTextTrackAction(
+            userChangedTextTrackManually: Boolean,
+            germanAudioActive: Boolean,
+            hasForcedGermanSubtitle: Boolean,
+            hasFullGermanSubtitle: Boolean
+        ): AutoTextTrackDecision {
+            if (userChangedTextTrackManually) return AutoTextTrackDecision.KEEP_MANUAL
+            return when {
+                hasForcedGermanSubtitle -> AutoTextTrackDecision.SELECT_FORCED_GERMAN
+                !germanAudioActive && hasFullGermanSubtitle -> AutoTextTrackDecision.SELECT_FULL_GERMAN
+                else -> AutoTextTrackDecision.DISABLE_TEXT
+            }
+        }
+
+        /**
+         * Detects permanent or transient audio-focus loss / noisy audio output transitions
+         * so playback pauses cleanly and persists watch progress.
+         */
+        internal fun isAudioFocusLossReason(
+            playWhenReady: Boolean,
+            playWhenReadyChangeReason: Int,
+            playbackSuppressionReason: Int
+        ): Boolean {
+            if (playbackSuppressionReason == Player.PLAYBACK_SUPPRESSION_REASON_TRANSIENT_AUDIO_FOCUS_LOSS) {
+                return true
+            }
+            return !playWhenReady && (
+                playWhenReadyChangeReason == Player.PLAY_WHEN_READY_CHANGE_REASON_AUDIO_FOCUS_LOSS ||
+                    playWhenReadyChangeReason == Player.PLAY_WHEN_READY_CHANGE_REASON_AUDIO_BECOMING_NOISY
+                )
+        }
+
+        /**
+         * Reliable WakeLock (`FLAG_KEEP_SCREEN_ON`) policy:
+         * active only while the Activity is resumed, not suppressed by audio focus loss,
+         * and either actively playing or actively buffering with `playWhenReady == true`.
+         */
+        internal fun shouldKeepScreenOn(
+            playbackState: Int,
+            playWhenReady: Boolean,
+            isPlaying: Boolean,
+            isActivityResumed: Boolean,
+            playbackSuppressionReason: Int = Player.PLAYBACK_SUPPRESSION_REASON_NONE
+        ): Boolean {
+            if (!isActivityResumed) return false
+            if (playbackSuppressionReason != Player.PLAYBACK_SUPPRESSION_REASON_NONE) return false
+            if (isPlaying) return true
+            return playWhenReady && (playbackState == Player.STATE_READY || playbackState == Player.STATE_BUFFERING)
+        }
     }
 
     private class RetainedConfigHandover(
@@ -297,7 +389,8 @@ class PlayerActivity : Activity() {
         val currentPositionMs: Long,
         val currentDurationMs: Long,
         val shouldPlayWhenReady: Boolean,
-        val lastSyncedPositionSec: Int
+        val lastSyncedPositionSec: Int,
+        val userChangedTextTrackManually: Boolean = false
     )
 
     data class DisplayHdrCodecReport(
@@ -411,7 +504,11 @@ class PlayerActivity : Activity() {
                 shouldPlayWhenReady = false
                 savedInstancePlayWhenReadyOverride = false
                 exoPlayer?.pause()
+                updateScreenSaverProtectionFlag()
                 saveProgressLocallyAsync()
+                if (action == AudioManager.ACTION_AUDIO_BECOMING_NOISY || action == AudioManager.ACTION_HDMI_AUDIO_PLUG) {
+                    showOsdFeedback("Pausiert · Audioausgabe getrennt")
+                }
             }
         }
     }
@@ -439,9 +536,12 @@ class PlayerActivity : Activity() {
     private lateinit var audioSubTrackButton: Button
     private lateinit var trackOverlayContainer: FrameLayout
     private lateinit var trackListLinear: LinearLayout
+    private lateinit var osdFeedbackTextView: TextView
 
     private var keepScreenOnActive: Boolean = false
+    private var isActivityResumed: Boolean = false
     private var userChangedTextTrackManually: Boolean = false
+    private var pendingAudioFocusLossOsd: Boolean = false
     private var waitingForNetworkReconnect: Boolean = false
     private var unregisterNetworkRestoredListener: (() -> Unit)? = null
 
@@ -543,6 +643,21 @@ class PlayerActivity : Activity() {
         if (trackOverlayContainer.visibility != View.VISIBLE) {
             hudContainer.visibility = View.GONE
             mainHandler.removeCallbacks(hudUpdateRunnable)
+        }
+    }
+
+    private val hideOsdFeedbackRunnable = Runnable {
+        if (::osdFeedbackTextView.isInitialized && osdFeedbackTextView.visibility == View.VISIBLE) {
+            osdFeedbackTextView.animate()
+                .alpha(0f)
+                .setDuration(220L)
+                .withEndAction {
+                    if (::osdFeedbackTextView.isInitialized) {
+                        osdFeedbackTextView.visibility = View.GONE
+                        osdFeedbackTextView.alpha = 1f
+                    }
+                }
+                .start()
         }
     }
 
@@ -791,6 +906,7 @@ class PlayerActivity : Activity() {
             currentDurationMs = handover.currentDurationMs
             shouldPlayWhenReady = savedInstancePlayWhenReadyOverride ?: handover.shouldPlayWhenReady
             lastSyncedPositionSec = handover.lastSyncedPositionSec
+            userChangedTextTrackManually = handover.userChangedTextTrackManually
             payloadLoadedFromBridge = true
             updateTitleAndBadgesUi()
             preloadOptionalRgb565TrickplayBitmap(trickplaySpriteUri)
@@ -847,6 +963,19 @@ class PlayerActivity : Activity() {
         startPlaybackSessionIfReady()
     }
 
+    override fun onResume() {
+        super.onResume()
+        isActivityResumed = true
+        configureFullscreenWindow()
+        updateScreenSaverProtectionFlag()
+    }
+
+    override fun onPause() {
+        isActivityResumed = false
+        applyKeepScreenOnFlag(false)
+        super.onPause()
+    }
+
     private fun startPlaybackSessionIfReady() {
         if (isFinishing || isDestroyed || selectedSource == null) return
         unregisterNetworkRestoredListener?.invoke()
@@ -877,6 +1006,8 @@ class PlayerActivity : Activity() {
      */
     override fun onStop() {
         activityStarted = false
+        isActivityResumed = false
+        pendingAudioFocusLossOsd = false
         waitingForNetworkReconnect = false
         mainHandler.removeCallbacks(retryAfterNetworkReconnectRunnable)
         unregisterNetworkRestoredListener?.invoke()
@@ -884,7 +1015,12 @@ class PlayerActivity : Activity() {
         mainHandler.removeCallbacks(periodicProgressTickRunnable)
         mainHandler.removeCallbacks(hudUpdateRunnable)
         mainHandler.removeCallbacks(hideHudRunnable)
+        mainHandler.removeCallbacks(hideOsdFeedbackRunnable)
         mainHandler.removeCallbacks(commitDebouncedSeekRunnable)
+        if (::osdFeedbackTextView.isInitialized) {
+            osdFeedbackTextView.animate().cancel()
+            osdFeedbackTextView.visibility = View.GONE
+        }
 
         exoPlayer?.let { player ->
             currentPositionMs = if (isScrubbingDebounceActive) {
@@ -941,6 +1077,9 @@ class PlayerActivity : Activity() {
 
     override fun onDestroy() {
         activityDestroyed = true
+        isActivityResumed = false
+        applyKeepScreenOnFlag(false)
+        mainHandler.removeCallbacks(hideOsdFeedbackRunnable)
         // Safety guard in case onDestroy() is reached without a paired onStart()/onStop()
         if (hardwarePauseReceiverRegistered) {
             try {
@@ -990,7 +1129,8 @@ class PlayerActivity : Activity() {
                     currentPositionMs = currentPositionMs,
                     currentDurationMs = currentDurationMs,
                     shouldPlayWhenReady = shouldPlayWhenReady,
-                    lastSyncedPositionSec = lastSyncedPositionSec
+                    lastSyncedPositionSec = lastSyncedPositionSec,
+                    userChangedTextTrackManually = userChangedTextTrackManually
                 )
             )
             sourcesList = emptyList()
@@ -1145,21 +1285,42 @@ class PlayerActivity : Activity() {
         if (exoPlayer != null) return
         val source = selectedSource ?: return
 
-        // 1. Hard-capped DefaultLoadControl for Fire TV 1-GB RAM safety (48-64 MB budget):
-        //    isLowRamDevice -> 48 MB, otherwise 64 MB; prioritizeTimeOverSizeThresholds = false
+        // 1. Tiered hard-capped DefaultLoadControl for Fire TV / Android TV low-RAM safety:
+        //    - <=1.25 GB RAM or isLowRamDevice -> 20 MB / 8-12s buffer (prevents LMK kills on 1-GB sticks)
+        //    - <=1.75 GB RAM or memoryClass<=128 -> 32 MB / 10-15s buffer (1.5-GB Fire TV 4K sticks)
+        //    - >1.75 GB RAM -> 64 MB / 10-20s buffer
+        //    prioritizeTimeOverSizeThresholds = false strictly enforces targetBufferBytes!
         val activityManager = getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
-        val isLowRam = activityManager?.isLowRamDevice == true
-        val targetBufferBytes = if (isLowRam) {
-            LOW_RAM_TARGET_BUFFER_BYTES
-        } else {
-            STANDARD_TARGET_BUFFER_BYTES
+        val memInfo = ActivityManager.MemoryInfo()
+        val totalMemBytes = try {
+            activityManager?.getMemoryInfo(memInfo)
+            memInfo.totalMem
+        } catch (_e: Exception) {
+            0L
+        }
+        val memClassMb = activityManager?.memoryClass ?: 128
+        val isUltraLowRam = (activityManager?.isLowRamDevice == true) ||
+            (totalMemBytes in 1L..(1280L * 1024L * 1024L))
+        val isLowRam = isUltraLowRam ||
+            (totalMemBytes in 1L..(1750L * 1024L * 1024L)) ||
+            memClassMb <= 128
+        val targetBufferBytes = when {
+            isUltraLowRam -> LOW_RAM_TARGET_BUFFER_BYTES
+            isLowRam -> MID_LOW_RAM_TARGET_BUFFER_BYTES
+            else -> STANDARD_TARGET_BUFFER_BYTES
+        }
+        val effectiveMinBufferMs = if (isUltraLowRam) LOW_RAM_MIN_BUFFER_MS else MIN_BUFFER_MS
+        val effectiveMaxBufferMs = when {
+            isUltraLowRam -> LOW_RAM_MAX_BUFFER_MS
+            isLowRam -> MID_LOW_RAM_MAX_BUFFER_MS
+            else -> MAX_BUFFER_MS
         }
 
         val loadControl = DefaultLoadControl.Builder()
             .setTargetBufferBytes(targetBufferBytes)
             .setBufferDurationsMs(
-                /* minBufferMs = */ MIN_BUFFER_MS,
-                /* maxBufferMs = */ MAX_BUFFER_MS,
+                /* minBufferMs = */ effectiveMinBufferMs,
+                /* maxBufferMs = */ effectiveMaxBufferMs,
                 /* bufferForPlaybackMs = */ BUFFER_FOR_PLAYBACK_MS,
                 /* bufferForPlaybackAfterRebufferMs = */ BUFFER_FOR_PLAYBACK_AFTER_REBUFFER_MS
             )
@@ -1221,10 +1382,10 @@ class PlayerActivity : Activity() {
                 streamUri = Uri.parse("teleport-slab://${source.manifest.sourceId}")
             }
             is PlayableSourceCandidate.LegacyV1 -> {
-                val slidingWindowBytes = if (isLowRam) {
-                    12L * 1024L * 1024L
-                } else {
-                    AesCtrMultiChunkDataSource.DEFAULT_SLIDING_WINDOW_BYTES
+                val slidingWindowBytes = when {
+                    isUltraLowRam -> 8L * 1024L * 1024L
+                    isLowRam -> 12L * 1024L * 1024L
+                    else -> AesCtrMultiChunkDataSource.DEFAULT_SLIDING_WINDOW_BYTES
                 }
                 val legacyList = sourcesList.filterIsInstance<PlayableSourceCandidate.LegacyV1>().map { it.manifest }
                 val dataSourceFactory = AesCtrMultiChunkDataSource.Factory(
@@ -1244,12 +1405,16 @@ class PlayerActivity : Activity() {
             }
         }
 
-        // 5. AudioAttributes.DEFAULT with handleAudioFocus = true & setHandleAudioBecomingNoisy(true)
+        // 5. Explicit movie/media AudioAttributes with handleAudioFocus = true & setHandleAudioBecomingNoisy(true)
+        val mediaAudioAttributes = AudioAttributes.Builder()
+            .setUsage(C.USAGE_MEDIA)
+            .setContentType(C.AUDIO_CONTENT_TYPE_MOVIE)
+            .build()
         val player = ExoPlayer.Builder(this, renderersFactory)
             .setTrackSelector(selector)
             .setLoadControl(loadControl)
             .setMediaSourceFactory(mediaSourceFactory)
-            .setAudioAttributes(AudioAttributes.DEFAULT, /* handleAudioFocus = */ true)
+            .setAudioAttributes(mediaAudioAttributes, /* handleAudioFocus = */ true)
             .setHandleAudioBecomingNoisy(true)
             .setSeekBackIncrementMs(SEEK_STEP_MS)
             .setSeekForwardIncrementMs(SEEK_STEP_MS)
@@ -1388,26 +1553,58 @@ class PlayerActivity : Activity() {
             updatePlayPauseButtonLabel()
             updateScreenSaverProtectionFlag()
 
+            val suppression = exoPlayer?.playbackSuppressionReason ?: Player.PLAYBACK_SUPPRESSION_REASON_NONE
+            val lostAudioFocus = pendingAudioFocusLossOsd || isAudioFocusLossReason(playWhenReady, reason, suppression)
+            pendingAudioFocusLossOsd = false
+
             if (!playWhenReady) {
                 // On Pause: offloaded SQLCipher write + WorkManager E2E upload on dedicated IO executor
                 persistProgressAndDispatchWorkManager(awaitFlush = false)
                 showHudOverlay(autoHide = false)
+                if (lostAudioFocus) {
+                    val osdMsg = if (reason == Player.PLAY_WHEN_READY_CHANGE_REASON_AUDIO_BECOMING_NOISY) {
+                        "Pausiert · Audioausgabe getrennt"
+                    } else {
+                        "Pausiert · Audio-Fokus"
+                    }
+                    showOsdFeedback(osdMsg)
+                }
             } else {
                 scheduleHudAutoHide()
             }
         }
 
+        override fun onPlaybackSuppressionReasonChanged(playbackSuppressionReason: Int) {
+            if (playbackSuppressionReason == Player.PLAYBACK_SUPPRESSION_REASON_TRANSIENT_AUDIO_FOCUS_LOSS) {
+                // Cleanly pause on transient audio-focus loss (e.g. incoming call / voice assistant).
+                // Calling player.pause() synchronously clears playbackSuppressionReason before
+                // onPlayWhenReadyChanged(false, USER_REQUEST) fires, so preserve the OSD cue via flag.
+                val player = exoPlayer
+                if (player != null && player.playWhenReady) {
+                    shouldPlayWhenReady = false
+                    pendingAudioFocusLossOsd = true
+                    player.pause()
+                }
+            }
+            updateScreenSaverProtectionFlag()
+        }
+
         override fun onIsPlayingChanged(isPlaying: Boolean) {
-            applyKeepScreenOnFlag(isPlaying)
+            updateScreenSaverProtectionFlag()
             updatePlayPauseButtonLabel()
         }
 
+        @Suppress("DEPRECATION")
         override fun onVideoSizeChanged(videoSize: VideoSize) {
-            if (videoSize.height > 0 && videoSize.width > 0) {
-                val aspectRatio = (videoSize.width.toFloat() * videoSize.pixelWidthHeightRatio) / videoSize.height.toFloat()
-                if (aspectRatio.isFinite() && aspectRatio > 0f) {
-                    aspectRatioFrameLayout.setAspectRatio(aspectRatio)
-                }
+            val aspectRatio = computeDisplayAspectRatio(
+                width = videoSize.width,
+                height = videoSize.height,
+                pixelWidthHeightRatio = videoSize.pixelWidthHeightRatio,
+                unappliedRotationDegrees = videoSize.unappliedRotationDegrees
+            )
+            if (aspectRatio != null) {
+                aspectRatioFrameLayout.resizeMode = AspectRatioFrameLayout.RESIZE_MODE_FIT
+                aspectRatioFrameLayout.setAspectRatio(aspectRatio)
             }
         }
 
@@ -1487,11 +1684,8 @@ class PlayerActivity : Activity() {
                 selectedSource = nextCandidate
                 preferredSourceId = nextCandidate.sourceId
                 shouldPlayWhenReady = true
-                Toast.makeText(
-                    this@PlayerActivity,
-                    "Quelle/Chunk fehlerhaft – wechsle automatisch auf Ersatzquelle (${nextCandidate.resolution.ifEmpty { "Backup" }})…",
-                    Toast.LENGTH_SHORT
-                ).show()
+                val fallbackResLabel = nextCandidate.resolution.ifEmpty { "Backup" }
+                showOsdFeedback("Quelle gestört · Wechsel auf Ersatzquelle ($fallbackResLabel)…", 3_400L)
                 updateTitleAndBadgesUi()
                 releaseMediaSessionAndPlayerInOnStop()
                 initializeExoPlayerAndMediaSession()
@@ -1629,12 +1823,22 @@ class PlayerActivity : Activity() {
     }
 
     /**
-     * Sets `FLAG_KEEP_SCREEN_ON` **strictly** while `player.isPlaying == true`
-     * and clears it immediately on pause, buffering, idle, or playback end.
+     * Keeps `FLAG_KEEP_SCREEN_ON` active only while the Activity is resumed, not suppressed by audio-focus loss,
+     * and the player is actively playing or buffering with `playWhenReady == true`.
      */
     private fun updateScreenSaverProtectionFlag() {
         val player = exoPlayer
-        val shouldKeepOn = player != null && player.isPlaying
+        val shouldKeepOn = if (player == null) {
+            false
+        } else {
+            shouldKeepScreenOn(
+                playbackState = player.playbackState,
+                playWhenReady = player.playWhenReady,
+                isPlaying = player.isPlaying,
+                isActivityResumed = isActivityResumed,
+                playbackSuppressionReason = player.playbackSuppressionReason
+            )
+        }
         applyKeepScreenOnFlag(shouldKeepOn)
     }
 
@@ -1648,6 +1852,30 @@ class PlayerActivity : Activity() {
                 window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
             }
         } catch (_e: Exception) {}
+    }
+
+    /**
+     * Shows a subtle, non-focusable OSD pill at the top center (respecting TV overscan)
+     * for track switches, audio-focus pauses, and automatic backup-source fallbacks.
+     */
+    private fun showOsdFeedback(message: String, durationMs: Long = OSD_FEEDBACK_DURATION_MS) {
+        val cleanMsg = message.trim()
+        if (cleanMsg.isEmpty()) return
+        val render = {
+            if (!isFinishing && !isDestroyed && !activityDestroyed && ::osdFeedbackTextView.isInitialized) {
+                mainHandler.removeCallbacks(hideOsdFeedbackRunnable)
+                osdFeedbackTextView.animate().cancel()
+                osdFeedbackTextView.text = cleanMsg
+                osdFeedbackTextView.alpha = 1f
+                osdFeedbackTextView.visibility = View.VISIBLE
+                mainHandler.postDelayed(hideOsdFeedbackRunnable, durationMs.coerceIn(1_200L, 5_000L))
+            }
+        }
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            render()
+        } else {
+            mainHandler.post(render)
+        }
     }
 
     // =========================================================================
@@ -1859,25 +2087,33 @@ class PlayerActivity : Activity() {
 
     /**
      * Automatically prefers German (`"de"`, `"deu"`, `"ger"`) for Audio and German Forced-Subtitles
-     * if no explicit manual override was chosen by the user yet.
+     * if no explicit manual override was chosen by the user yet (`userChangedTextTrackManually`).
+     * Prevents unwanted full subtitles over German audio even when a container marks them as DEFAULT.
      */
     private fun ensureGermanAudioAndForcedSubtitlesSelected(tracks: Tracks) {
         if (userChangedTextTrackManually) return
         val selector = trackSelector ?: return
 
-        var hasGermanAudio = false
+        var anyAudioSelected = false
+        var hasGermanAudioSelected = false
+        var hasAnySupportedGermanAudio = false
         var forcedGermanTextOverride: TrackSelectionOverride? = null
         var fullGermanTextOverride: TrackSelectionOverride? = null
-        var anyGermanTextOverride: TrackSelectionOverride? = null
 
         for (group in tracks.groups) {
             if (group.type == C.TRACK_TYPE_AUDIO) {
                 for (i in 0 until group.length) {
                     if (!group.isTrackSupported(i)) continue
                     val format = group.getTrackFormat(i)
-                    if (isGermanLanguageTag(format.language)) {
-                        hasGermanAudio = true
-                        break
+                    val isGerman = isGermanLanguageTag(format.language)
+                    if (isGerman) {
+                        hasAnySupportedGermanAudio = true
+                    }
+                    if (group.isTrackSelected(i)) {
+                        anyAudioSelected = true
+                        if (isGerman) {
+                            hasGermanAudioSelected = true
+                        }
                     }
                 }
             } else if (group.type == C.TRACK_TYPE_TEXT) {
@@ -1886,26 +2122,34 @@ class PlayerActivity : Activity() {
                     val format = group.getTrackFormat(i)
                     if (!isGermanLanguageTag(format.language)) continue
 
+                    val lowerLabel = format.label?.lowercase(Locale.ROOT).orEmpty()
                     val isForced = (format.selectionFlags and C.SELECTION_FLAG_FORCED) != 0 ||
-                        (format.label?.lowercase(Locale.ROOT)?.contains("forced") == true)
+                        lowerLabel.contains("forced") ||
+                        lowerLabel.contains("erzwungen") ||
+                        lowerLabel.contains("zwang")
                     val candidate = TrackSelectionOverride(group.mediaTrackGroup, listOf(i))
                     if (isForced) {
                         if (forcedGermanTextOverride == null) forcedGermanTextOverride = candidate
                     } else {
                         if (fullGermanTextOverride == null) fullGermanTextOverride = candidate
                     }
-                    if (anyGermanTextOverride == null) anyGermanTextOverride = candidate
                 }
             }
         }
 
-        // Auto-select German subtitles ONLY when:
-        // (1) a German forced subtitle exists (C.SELECTION_FLAG_FORCED or label contains "forced"), OR
-        // (2) no German audio track exists in this stream.
-        val targetTextOverride: TrackSelectionOverride? = when {
-            forcedGermanTextOverride != null -> forcedGermanTextOverride
-            !hasGermanAudio -> fullGermanTextOverride ?: anyGermanTextOverride
-            else -> null
+        val germanAudioActive = if (anyAudioSelected) hasGermanAudioSelected else hasAnySupportedGermanAudio
+        val decision = decideAutoTextTrackAction(
+            userChangedTextTrackManually = userChangedTextTrackManually,
+            germanAudioActive = germanAudioActive,
+            hasForcedGermanSubtitle = forcedGermanTextOverride != null,
+            hasFullGermanSubtitle = fullGermanTextOverride != null
+        )
+
+        val targetTextOverride: TrackSelectionOverride? = when (decision) {
+            AutoTextTrackDecision.KEEP_MANUAL -> return
+            AutoTextTrackDecision.SELECT_FORCED_GERMAN -> forcedGermanTextOverride
+            AutoTextTrackDecision.SELECT_FULL_GERMAN -> fullGermanTextOverride
+            AutoTextTrackDecision.DISABLE_TEXT -> null
         }
 
         val currentParams = selector.parameters
@@ -2393,6 +2637,54 @@ class PlayerActivity : Activity() {
         bingeBannerContainer.addView(bingeBtnRow)
         rootLayout.addView(bingeBannerContainer)
 
+        // Subtle, non-focusable top-center OSD feedback pill (track switch, audio focus, fallback)
+        osdFeedbackTextView = TextView(this).apply {
+            isFocusable = false
+            isClickable = false
+            visibility = View.GONE
+            setTextColor(Color.parseColor("#F8FAFC"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
+            typeface = Typeface.DEFAULT_BOLD
+            maxLines = 2
+            ellipsize = TextUtils.TruncateAt.END
+            gravity = Gravity.CENTER
+            background = GradientDrawable().apply {
+                setColor(Color.argb(215, 15, 23, 42))
+                cornerRadius = dp(20).toFloat()
+                setStroke(dp(1), Color.argb(180, 71, 85, 105))
+            }
+            setPadding(dp(16), dp(8), dp(16), dp(8))
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.TOP or Gravity.CENTER_HORIZONTAL
+            ).apply {
+                topMargin = overscanV.coerceAtLeast(dp(20))
+                leftMargin = overscanH
+                rightMargin = overscanH
+            }
+        }
+        rootLayout.addView(osdFeedbackTextView)
+
+        // Respect smartphone notches / display cutouts & gesture bars in addition to TV 5% overscan
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            rootLayout.setOnApplyWindowInsetsListener { _, insets ->
+                val cutout = insets.displayCutout
+                val safeTop = maxOf(overscanV, cutout?.safeInsetTop ?: 0)
+                val safeBottom = maxOf(overscanV, cutout?.safeInsetBottom ?: 0)
+                val safeLeft = maxOf(overscanH, cutout?.safeInsetLeft ?: 0)
+                val safeRight = maxOf(overscanH, cutout?.safeInsetRight ?: 0)
+                hudContainer.setPadding(safeLeft, dp(28), safeRight, safeBottom)
+                (osdFeedbackTextView.layoutParams as? FrameLayout.LayoutParams)?.let { lp ->
+                    lp.topMargin = safeTop.coerceAtLeast(dp(20))
+                    lp.leftMargin = safeLeft
+                    lp.rightMargin = safeRight
+                    osdFeedbackTextView.layoutParams = lp
+                }
+                insets
+            }
+        }
+
         setContentView(rootLayout)
     }
 
@@ -2558,6 +2850,7 @@ class PlayerActivity : Activity() {
                 val format = group.getTrackFormat(i)
                 val isSelected = group.isTrackSelected(i)
                 val label = buildAudioTrackLabel(format, audioCount, isSelected)
+                val cleanAudioLabel = label.removePrefix("✓ ").trim()
                 val btn = createDpadFocusableButton(label) {
                     val override = TrackSelectionOverride(group.mediaTrackGroup, listOf(i))
                     selector.setParameters(
@@ -2567,6 +2860,7 @@ class PlayerActivity : Activity() {
                             .build()
                     )
                     closeTrackSelectionOverlay()
+                    showOsdFeedback("Tonspur: $cleanAudioLabel")
                 }.apply {
                     val lp = LinearLayout.LayoutParams(
                         ViewGroup.LayoutParams.MATCH_PARENT,
@@ -2612,6 +2906,7 @@ class PlayerActivity : Activity() {
                     .build()
             )
             closeTrackSelectionOverlay()
+            showOsdFeedback("Untertitel: Aus")
         }.apply {
             val lp = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
@@ -2631,6 +2926,7 @@ class PlayerActivity : Activity() {
                 val format = group.getTrackFormat(i)
                 val isSelected = !isTextDisabled && group.isTrackSelected(i)
                 val label = buildSubtitleTrackLabel(format, subCount, isSelected)
+                val cleanSubLabel = label.removePrefix("✓ ").trim()
                 val btn = createDpadFocusableButton(label) {
                     userChangedTextTrackManually = true
                     val override = TrackSelectionOverride(group.mediaTrackGroup, listOf(i))
@@ -2641,6 +2937,7 @@ class PlayerActivity : Activity() {
                             .build()
                     )
                     closeTrackSelectionOverlay()
+                    showOsdFeedback("Untertitel: $cleanSubLabel")
                 }.apply {
                     val lp = LinearLayout.LayoutParams(
                         ViewGroup.LayoutParams.MATCH_PARENT,
@@ -3071,6 +3368,7 @@ class PlayerActivity : Activity() {
         zeroizeCandidates(sourcesList)
         sourcesList = emptyList()
         selectedSource = null
+        userChangedTextTrackManually = false
         nextEpisodeLookupDone = false
         bingeDismissedForEpisode = false
         preparedNextEpisodePayloadJson = null
@@ -3078,6 +3376,9 @@ class PlayerActivity : Activity() {
         if (parsed != null) {
             currentPositionMs = 0L
             shouldPlayWhenReady = true
+            if (::aspectRatioFrameLayout.isInitialized) {
+                aspectRatioFrameLayout.resizeMode = AspectRatioFrameLayout.RESIZE_MODE_FIT
+            }
             initializeExoPlayerAndMediaSession()
         } else {
             finish()

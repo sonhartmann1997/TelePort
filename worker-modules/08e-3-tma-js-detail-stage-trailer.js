@@ -125,6 +125,26 @@
           seen.add(k);
           out.push(k);
         }
+        if (out.length > 1) {
+          const metaMap = trailersInput.meta && typeof trailersInput.meta === "object" ? trailersInput.meta : null;
+          const langRank = (ytKey) => {
+            const rawMetaObj = metaMap && metaMap[ytKey] ? metaMap[ytKey] : null;
+            const fromMeta = rawMetaObj
+              ? String(rawMetaObj.lang || rawMetaObj.iso_639_1 || rawMetaObj.language || "").trim().toLowerCase()
+              : "";
+            const cachedObj = (!fromMeta && typeof getTrailerCandidateMetaClient === "function")
+              ? (getTrailerCandidateMetaClient(ytKey) || null)
+              : null;
+            const fromCache = cachedObj
+              ? String(cachedObj.lang || cachedObj.iso_639_1 || cachedObj.language || "").trim().toLowerCase()
+              : "";
+            const lang = fromMeta || fromCache;
+            if (lang === "de" || lang.startsWith("de-")) return 0;
+            if (lang === "en" || lang.startsWith("en-")) return 1;
+            return 2;
+          };
+          out.sort((a, b) => langRank(a) - langRank(b));
+        }
         return out;
       }
 
@@ -532,51 +552,70 @@
         const isPrimaryTrailerBtn = Boolean(primaryBtn && String(primaryBtn.getAttribute("onclick") || "").includes("enterDetailForegroundTrailerModeClient"));
         const filmIco = '<svg class="ui-ico" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M7 4v16M17 4v16M3 8h4M3 16h4M17 8h4M17 16h4M7 12h10"/></svg>';
         const playIco = '<svg class="ui-ico ui-ico-fill" viewBox="0 0 24 24" aria-hidden="true"><path d="M7 5.5v13l11-6.5z"/></svg>';
-        const searchIco = '<svg class="ui-ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>';
+        const setBtnVisibility = (btn, visible) => {
+          if (!btn) return;
+          const prevHidden = Boolean(btn.hidden);
+          btn.hidden = !visible;
+          btn.style.display = visible ? "" : "none";
+          if (visible) btn.removeAttribute("aria-hidden");
+          else btn.setAttribute("aria-hidden", "true");
+          if (prevHidden !== !visible && typeof invalidateSpatialVisibleFocusablesCache === "function") {
+            invalidateSpatialVisibleFocusablesCache();
+          }
+          if (!visible && typeof currentSpatialEl !== "undefined" && currentSpatialEl === btn) {
+            const fallbackBtn = document.getElementById("detailPrimaryPlayBtn") !== btn && document.getElementById("detailPrimaryPlayBtn") && !document.getElementById("detailPrimaryPlayBtn").hidden
+              ? document.getElementById("detailPrimaryPlayBtn")
+              : (document.getElementById("modalWishlistBtn") || document.getElementById("modalMoreActionsBtn"));
+            if (fallbackBtn && typeof jumpSpatialFocus === "function") jumpSpatialFocus(fallbackBtn, false);
+          }
+        };
         if (isSeedOnly) {
           if (trBtn) {
             trBtn.classList.remove("is-trailer-unavailable");
+            setBtnVisibility(trBtn, true);
             tpMountSafeTemplateClient(trBtn, filmIco + "Trailer");
           }
           if (isPrimaryTrailerBtn && primaryBtn) {
             primaryBtn.classList.remove("is-trailer-unavailable");
+            setBtnVisibility(primaryBtn, true);
             tpMountSafeTemplateClient(primaryBtn, playIco + "Trailer");
           }
           if (isPrimaryTrailerBtn && stickyPrimaryBtn) {
             stickyPrimaryBtn.classList.remove("is-trailer-unavailable");
+            setBtnVisibility(stickyPrimaryBtn, true);
             tpMountSafeTemplateClient(stickyPrimaryBtn, playIco + "Trailer");
           }
           return;
         }
         if (trBtn) {
           trBtn.classList.toggle("is-trailer-unavailable", !hasTrailer);
-          tpMountSafeTemplateClient(trBtn, hasTrailer ? (filmIco + "Trailer") : (searchIco + "Trailer suchen"));
-          trBtn.setAttribute(
-            "title",
-            hasTrailer
-              ? (count > 1 ? ("Trailer im Vordergrund abspielen (" + count + " Clips verfügbar)") : "Alle Elemente ausblenden & Trailer im Vordergrund abspielen")
-              : "Kein direkt abspielbarer Trailer gefunden – YouTube-Suche öffnen"
-          );
+          setBtnVisibility(trBtn, Boolean(hasTrailer));
+          if (hasTrailer) {
+            tpMountSafeTemplateClient(trBtn, filmIco + "Trailer");
+            trBtn.setAttribute(
+              "title",
+              count > 1 ? ("Trailer im Vordergrund abspielen (" + count + " Clips verfügbar)") : "Alle Elemente ausblenden & Trailer im Vordergrund abspielen"
+            );
+          }
         }
         if (isPrimaryTrailerBtn && primaryBtn) {
           primaryBtn.classList.toggle("is-trailer-unavailable", !hasTrailer);
-          tpMountSafeTemplateClient(primaryBtn, hasTrailer ? (playIco + "Trailer") : (searchIco + "Trailer suchen"));
-          primaryBtn.setAttribute(
-            "title",
-            hasTrailer
-              ? "Trailer direkt im Vordergrund abspielen"
-              : "Kein direkt abspielbarer Trailer gefunden – YouTube-Suche öffnen"
-          );
+          setBtnVisibility(primaryBtn, Boolean(hasTrailer));
+          if (hasTrailer) {
+            tpMountSafeTemplateClient(primaryBtn, playIco + "Trailer");
+            primaryBtn.setAttribute("title", "Trailer direkt im Vordergrund abspielen");
+          }
         }
         if (isPrimaryTrailerBtn && stickyPrimaryBtn) {
           stickyPrimaryBtn.classList.toggle("is-trailer-unavailable", !hasTrailer);
-          tpMountSafeTemplateClient(stickyPrimaryBtn, hasTrailer ? (playIco + "Trailer") : (searchIco + "Trailer suchen"));
-          stickyPrimaryBtn.setAttribute(
-            "title",
-            hasTrailer
-              ? "Trailer direkt im Vordergrund abspielen"
-              : "Kein direkt abspielbarer Trailer gefunden – YouTube-Suche öffnen"
-          );
+          setBtnVisibility(stickyPrimaryBtn, Boolean(hasTrailer));
+          if (hasTrailer) {
+            tpMountSafeTemplateClient(stickyPrimaryBtn, playIco + "Trailer");
+            stickyPrimaryBtn.setAttribute("title", "Trailer direkt im Vordergrund abspielen");
+          }
+        }
+        if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
+          invalidateSpatialVisibleFocusablesCache();
         }
       }
 
@@ -1136,13 +1175,11 @@
           ensureDetailCinemaLiveClockClient();
         }
 
-        // Watchdog: Falls YouTube das Video blockiert oder nach 5,2s noch nicht im Playing-State (1) ist -> nächsten Trailer testen!
+        // Watchdog: Falls YouTube das Video blockiert oder nach 5,2s noch nicht im Playing-State (1) ist -> nächsten Trailer testen bzw. sauber abbrechen (kein schwarzes Fehler-Iframe)
         detailBgTeaserWatchdogTimer = setTimeout(() => {
           if (!detailBgTeaserIsPlayingConfirmed && detailBgTeaserActiveKey === cleanKey && !detailBgTeaserStoppedByUser) {
-            if (detailBgTeaserCandidates.length > 1) {
-              clientBlockedYoutubeKeys.add(cleanKey);
-              advanceToNextDetailTrailerCandidateClient(startUnmuted || !detailBgTeaserMuted);
-            }
+            clientBlockedYoutubeKeys.add(cleanKey);
+            advanceToNextDetailTrailerCandidateClient(startUnmuted || !detailBgTeaserMuted);
           }
         }, 5200);
       }
@@ -1683,10 +1720,8 @@
             }
             return;
           }
-          const d = state.activeDetails || {};
-          const ytQ = encodeURIComponent((d.title || "") + " " + (d.year && d.year !== "K.A." ? d.year : "") + " Trailer Deutsch");
-          showHudToast("ℹ️ Kein einbettbarer Trailer – öffne YouTube-Suche");
-          openExternalUrlSafe("https://www.youtube.com/results?search_query=" + ytQ);
+          syncDetailTrailerAvailabilityUiClient(false, false, 0);
+          showHudToast("ℹ️ Kein Trailer verfügbar");
           return;
         }
         if (detailBgTeaserTimer) {
@@ -2281,11 +2316,11 @@
           const tc = isSeriesItem(it) ? "s" : "m";
           const itemTitle = String(it.title || it.name || "Titel").trim();
           const isCur = Boolean(state.activeDetails && String(state.activeDetails.id) === String(it.id) && activeDetailTypeCode === tc);
-          const fbSvg = buildPosterFallbackSvg(itemTitle, tc === "s");
+          const yearStr = String(it.release_date || it.first_air_date || "").slice(0, 4);
+          const fbSvg = buildPosterFallbackSvg(itemTitle, tc === "s", yearStr);
           const resolvedP = resolveTmdbImageUrl(typeof pickTmdbPosterRawClient === "function" ? pickTmdbPosterRawClient(it) : (it.poster_path || it.poster || it.poster_url || it.external_poster_url || ""), isCompactSpotlight ? "w185" : "w342");
           const pUrl = resolvedP || fbSvg;
           const voteStr = it.vote_average ? ("★ " + Number(it.vote_average).toFixed(1)) : "";
-          const yearStr = String(it.release_date || it.first_air_date || "").slice(0, 4);
           const subLine = [yearStr, voteStr, tc === "s" ? "Serie" : "Film"].filter(Boolean).join(" · ");
           const spotCardActionJs = isCur
             ? 'closePersonSpotlightOverlayClient(event);scrollDetailModalToHeroStageTopClient()'
@@ -2446,7 +2481,10 @@
             }
           }
           matches.sort((a, b) => (Number(b.vote_average) || 0) - (Number(a.vote_average) || 0));
-          return matches.slice(0, 24);
+          const safeMatches = typeof window.filterMediaListSafeClient === "function"
+            ? window.filterMediaListSafeClient(matches)
+            : matches;
+          return safeMatches.slice(0, 24);
         };
 
         try {
@@ -2587,7 +2625,10 @@
             const subEl = document.getElementById("personSpotlightSubEl");
             if (subEl && subParts.length > 0) subEl.textContent = subParts.join(" · ");
           }
-          activePersonSpotlightItemsCache = Array.isArray(res?.items) ? res.items : [];
+          const rawSpotItems = Array.isArray(res?.items) ? res.items : [];
+          activePersonSpotlightItemsCache = typeof window.filterMediaListSafeClient === "function"
+            ? window.filterMediaListSafeClient(rawSpotItems)
+            : rawSpotItems;
           renderPersonSpotlightGridCardsClient("all");
         } catch (_err) {
           if (reqSeq !== personSpotlightReqSeq) return;

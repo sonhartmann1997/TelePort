@@ -1490,15 +1490,21 @@
                     '🚨 Sicherheitswarnung: ' + rep.invalidSignatures.length + ' ungültige TP_ENC_BIND-Signaturen, ' + rep.tofuMismatches.length + ' TOFU-Key-Pinning-Konflikte!' +
                   '</div>'
                 ) : '') +
-                rep.verifiedDevices.map(d =>
-                  '<div class="tp-v1-device-card">' +
-                    '<div>' +
-                      '<div style="font-size:12.5px;font-weight:800;color:var(--text)">📱 ' + esc(d.device_name || d.platform) + ' <code>' + esc(d.device_id) + '</code></div>' +
-                      '<div style="font-size:11px;color:var(--muted)">User-Hash: <code>' + esc(String(d.user_hash).slice(0, 16)) + '…</code> • Rolle: <b>' + esc(d.role) + '</b> • TP_ENC_BIND & TOFU: <span style="color:#10b981">✓ Verifiziert</span></div>' +
+                rep.verifiedDevices.map(d => {
+                  const devLabel = typeof normalizeDeviceDisplayNameClient === "function"
+                    ? normalizeDeviceDisplayNameClient(d)
+                    : (d.device_name || d.platform);
+                  const devShortId = typeof formatShortDeviceIdClient === "function"
+                    ? formatShortDeviceIdClient(d.device_id)
+                    : String(d.device_id || "");
+                  return '<div class="tp-v1-device-card">' +
+                    '<div style="min-width:0;flex:1">' +
+                      '<div style="font-size:12.5px;font-weight:800;color:var(--text)">' + esc(devLabel) + ' <span class="tp-device-card-id">(' + esc(devShortId) + ')</span></div>' +
+                      '<div style="font-size:11px;color:var(--muted)">User-Hash: <code>' + esc(String(d.user_hash).slice(0, 16)) + '…</code> • Rolle: <b>' + esc(d.role) + '</b> • TP_ENC_BIND &amp; TOFU: <span style="color:#10b981">✓ Verifiziert</span></div>' +
                     '</div>' +
                     '<button type="button" class="btn green" style="font-size:11px;padding:5px 9px" onclick="adminTpV1GrantUserClient(\\'' + escJs(d.user_hash) + '\\')">🔑 Schlüssel freigeben</button>' +
-                  '</div>'
-                ).join("") +
+                  '</div>';
+                }).join("") +
               '</div>'
             )) +
           '</div>' +

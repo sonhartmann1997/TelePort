@@ -126,7 +126,10 @@
           Array.isArray(state.items) &&
           state.items.length > 0
         ) {
-          state.items = sortMediaItemsLocallyClient(state.items, effSort, "pop_desc");
+          const safeSamePerson = typeof window.filterMediaListSafeClient === "function"
+            ? window.filterMediaListSafeClient(state.items)
+            : state.items;
+          state.items = sortMediaItemsLocallyClient(safeSamePerson, effSort, "pop_desc");
           renderDiscover("🌟 Person: " + (state.currentPersonName || personName || "Person"));
           if (typeof window.notifyTvSyncViewChangedClient === "function") {
             window.notifyTvSyncViewChangedClient("person", { refId: personId, refName: state.currentPersonName || personName || "Person" });
@@ -206,7 +209,10 @@
             const tc = (it.typeCode === "s" || it.media_type === "tv" || it.media_type === "s") ? "s" : "m";
             return enrichUiItemWithTelePortV1BadgeClient(it, tc);
           });
-          state.items = sortMediaItemsLocallyClient(enrichedItems, effSort, "pop_desc");
+          const safePersonItems = typeof window.filterMediaListSafeClient === "function"
+            ? window.filterMediaListSafeClient(enrichedItems)
+            : enrichedItems;
+          state.items = sortMediaItemsLocallyClient(safePersonItems, effSort, "pop_desc");
           state.totalPages = 1;
           state.hasMorePages = false;
           state.currentPersonName = res.personName || personName || "Person";
@@ -1343,6 +1349,34 @@
         const cacheKey = isGetRequest ? buildBrowserApiCacheKeyClient(urlStr) : "";
         let staleCacheEntry = null;
 
+        const racePromiseWithCallerAbortClient = (sharedPromise, callerSignal) => {
+          if (!callerSignal) return sharedPromise;
+          if (callerSignal.aborted) {
+            return Promise.reject(new DOMException("Aborted", "AbortError"));
+          }
+          return new Promise((resolve, reject) => {
+            const onCallerAbort = () => {
+              reject(new DOMException("Aborted", "AbortError"));
+            };
+            callerSignal.addEventListener("abort", onCallerAbort, { once: true });
+            Promise.resolve(sharedPromise).then(
+              (val) => {
+                try { callerSignal.removeEventListener("abort", onCallerAbort); } catch (_e) {}
+                resolve(val);
+              },
+              (err) => {
+                try { callerSignal.removeEventListener("abort", onCallerAbort); } catch (_e) {}
+                reject(err);
+              }
+            );
+          });
+        };
+        const isSharedDiscoverDedupGet = Boolean(
+          isGetRequest &&
+          cacheKey &&
+          urlStr.includes("/discover")
+        );
+
         if (isGetRequest && cacheKey) {
           const cached = readBrowserApiCacheEntryClient(cacheKey, urlStr);
           if (cached && cached.data) {
@@ -1352,8 +1386,10 @@
             }
           }
           const inFlightMap = window._clientApiInFlightGetMap;
-          if (inFlightMap instanceof Map && inFlightMap.has(cacheKey) && !opts.signal) {
-            return inFlightMap.get(cacheKey);
+          if (inFlightMap instanceof Map && inFlightMap.has(cacheKey)) {
+            if (!opts.signal || isSharedDiscoverDedupGet) {
+              return racePromiseWithCallerAbortClient(inFlightMap.get(cacheKey), opts.signal);
+            }
           }
         } else if (method !== "GET" && !isImportBatch && !isBackgroundImportAux) {
           // Gezielte Cache-Invalidierung NUR bei echt datenändernden Schreibzugriffen (TV-Sync-Polls, Auth & Streams überspringen!)
@@ -1457,6 +1493,7 @@
         }
 
         const { bypassCache: _bcOpt, noRetry: _nrOpt, _authRefreshAttempted: _araOpt, headers: _hdrOpt, signal: _sigOpt, ...cleanFetchBaseOpts } = (opts && typeof opts === "object") ? opts : {};
+        const effectiveFetchSignal = isSharedDiscoverDedupGet ? null : (opts.signal || null);
 
         const executeNetworkFetchWithRetries = async () => {
           try {
@@ -1468,8 +1505,8 @@
                 try { timeoutCtrl.abort(); } catch (e) {}
               }, timeoutMs);
               let onExternalAbort = null;
-              if (opts.signal) {
-                if (opts.signal.aborted) {
+              if (effectiveFetchSignal) {
+                if (effectiveFetchSignal.aborted) {
                   clearTimeout(timer);
                   throw new DOMException("Aborted", "AbortError");
                 }
@@ -1477,7 +1514,7 @@
                   clearTimeout(timer);
                   try { timeoutCtrl.abort(); } catch (e) {}
                 };
-                opts.signal.addEventListener("abort", onExternalAbort, { once: true });
+                effectiveFetchSignal.addEventListener("abort", onExternalAbort, { once: true });
               }
               try {
                 const fetchOpts = {
@@ -1578,11 +1615,11 @@
                     !urlStr.includes("/auth/");
                   if (canAttemptSilentRefresh) {
                     clearTimeout(timer);
-                    if (opts.signal && onExternalAbort) {
-                      try { opts.signal.removeEventListener("abort", onExternalAbort); } catch (_e) {}
+                    if (effectiveFetchSignal && onExternalAbort) {
+                      try { effectiveFetchSignal.removeEventListener("abort", onExternalAbort); } catch (_e) {}
                       onExternalAbort = null;
                     }
-                    if (opts.signal && opts.signal.aborted) {
+                    if (effectiveFetchSignal && effectiveFetchSignal.aborted) {
                       throw new DOMException("Aborted", "AbortError");
                     }
                     let refreshedOk = false;
@@ -1594,7 +1631,7 @@
                       refreshedOk = Boolean(refreshRes && refreshRes.ok && isHeaderSafeStr(sessionToken));
                     }
                     if (refreshedOk) {
-                      if (opts.signal && opts.signal.aborted) {
+                      if (effectiveFetchSignal && effectiveFetchSignal.aborted) {
                         throw new DOMException("Aborted", "AbortError");
                       }
                       headers["Authorization"] = "Bearer " + sessionToken;
@@ -1675,8 +1712,8 @@
                 }
               } finally {
                 clearTimeout(timer);
-                if (opts.signal && onExternalAbort) {
-                  try { opts.signal.removeEventListener("abort", onExternalAbort); } catch (e) {}
+                if (effectiveFetchSignal && onExternalAbort) {
+                  try { effectiveFetchSignal.removeEventListener("abort", onExternalAbort); } catch (e) {}
                 }
               }
             };
@@ -1689,7 +1726,7 @@
                 return await doSingleFetch(attempt > 0);
               } catch (err) {
                 lastErr = err;
-                if (opts.signal && opts.signal.aborted) throw err;
+                if (effectiveFetchSignal && effectiveFetchSignal.aborted) throw err;
                 if (disableInternalRetries) throw err;
                 // Wenn ein Stale-Browser-Cache für diesen GET-Aufruf vorliegt und HTTP 503/429 auftritt, liefere sofort die gecachte Antwort ohne Blockade!
                 if (isGetRequest && staleCacheEntry && staleCacheEntry.data && err && err.isRateLimitOrHtml) {
@@ -1701,23 +1738,23 @@
                     ? Math.max(backoffDelays[attempt], Math.min(8000, Number(err.retryAfterMs || 0)))
                     : 600 * (attempt + 1);
                   await new Promise((resolve, reject) => {
-                    if (opts.signal && opts.signal.aborted) {
+                    if (effectiveFetchSignal && effectiveFetchSignal.aborted) {
                       reject(new DOMException("Aborted", "AbortError"));
                       return;
                     }
                     let onSleepAbort = null;
                     const sleepTimer = setTimeout(() => {
-                      if (opts.signal && onSleepAbort) {
-                        try { opts.signal.removeEventListener("abort", onSleepAbort); } catch (_e) {}
+                      if (effectiveFetchSignal && onSleepAbort) {
+                        try { effectiveFetchSignal.removeEventListener("abort", onSleepAbort); } catch (_e) {}
                       }
                       resolve();
                     }, baseWait + jitterMs);
-                    if (opts.signal) {
+                    if (effectiveFetchSignal) {
                       onSleepAbort = () => {
                         clearTimeout(sleepTimer);
                         reject(new DOMException("Aborted", "AbortError"));
                       };
-                      opts.signal.addEventListener("abort", onSleepAbort, { once: true });
+                      effectiveFetchSignal.addEventListener("abort", onSleepAbort, { once: true });
                     }
                   });
                 }
@@ -1734,9 +1771,12 @@
           }
         };
 
+        if (opts.signal && opts.signal.aborted) {
+          return Promise.reject(new DOMException("Aborted", "AbortError"));
+        }
         let trackedPromise = null;
         const p = executeNetworkFetchWithRetries();
-        if (isGetRequest && cacheKey && !opts.signal && window._clientApiInFlightGetMap instanceof Map) {
+        if (isGetRequest && cacheKey && (!opts.signal || isSharedDiscoverDedupGet) && window._clientApiInFlightGetMap instanceof Map) {
           trackedPromise = p;
           window._clientApiInFlightGetMap.set(cacheKey, p);
           p.finally(() => {
@@ -1745,7 +1785,9 @@
             }
           });
         }
-        return p;
+        return isSharedDiscoverDedupGet && opts.signal
+          ? racePromiseWithCallerAbortClient(p, opts.signal)
+          : p;
       }
 
       window.apiFetchJson = apiFetchJson;
@@ -2016,7 +2058,10 @@
             recentSetLocal.add(curOpenType + "_" + curOpenId);
           }
           if (state.currentView === "discover" && !state.isSearchMode && Array.isArray(state.items) && state.items.length >= 4) {
-            const localCandidates = state.items.filter(it => {
+            const safeLocalItems = typeof window.filterMediaListSafeClient === "function"
+              ? window.filterMediaListSafeClient(state.items, state.type)
+              : state.items;
+            const localCandidates = safeLocalItems.filter(it => {
               if (!it || !it.id) return false;
               const tc = it.media_type === "tv" ? "s" : (it.media_type === "movie" ? "m" : state.type);
               return tc === state.type && !recentSetLocal.has(tc + "_" + it.id);
@@ -2100,10 +2145,15 @@
               if (v1Items.length > 0) r = { ok: true, items: v1Items };
             }
           }
-          if (r && Array.isArray(r.items) && r.items.length > 0) {
-            const freshPool = r.items.filter(it => it && it.id && !recentSetLocal.has(state.type + "_" + it.id));
-            const pickPool = freshPool.length > 0 ? freshPool : r.items.filter(it => it && it.id);
-            const pick = pickPool[Math.floor(Math.random() * pickPool.length)] || r.items[0];
+          const safeRandomItems = (r && Array.isArray(r.items))
+            ? (typeof window.filterMediaListSafeClient === "function"
+                ? window.filterMediaListSafeClient(r.items, state.type)
+                : r.items)
+            : [];
+          if (safeRandomItems.length > 0) {
+            const freshPool = safeRandomItems.filter(it => it && it.id && !recentSetLocal.has(state.type + "_" + it.id));
+            const pickPool = freshPool.length > 0 ? freshPool : safeRandomItems.filter(it => it && it.id);
+            const pick = pickPool[Math.floor(Math.random() * pickPool.length)] || safeRandomItems[0];
             const pickKey = state.type + "_" + pick.id;
             state.recentRandomKeys.push(pickKey);
             if (state.recentRandomKeys.length > 16) {
@@ -2239,7 +2289,19 @@
             ? (precomputedV1Page || getV1DiscoverPageClient())
             : { items: [], totalResults: 0, totalPages: 1, hasMore: false, pageNum, pageSize: TELEPORT_V1_PAGE_SIZE };
           state._v1OnlyDiscoverMode = Boolean(!state.currentCompanyId && rawServerItems.length === 0 && (v1Page.totalResults > 0 || isOnlyVipDiscover) && !(Number(res?.rawCount) > 0));
-          state.items = getMergedDiscoverItemsWithTelePortV1Client(rawServerItems, v1Page, needsV1Page);
+          const mergedDiscoverRaw = getMergedDiscoverItemsWithTelePortV1Client(rawServerItems, v1Page, needsV1Page);
+          const delSetDisc = window._tpDeletedMediaIdsSet instanceof Set ? window._tpDeletedMediaIdsSet : null;
+          const discoverWithoutTombstones = delSetDisc && delSetDisc.size > 0
+            ? mergedDiscoverRaw.filter((it) => {
+                if (!it) return false;
+                const tc = (it.typeCode === "s" || type === "s") ? "s" : "m";
+                const cid = (tc === "s" ? "tv_" : "m_") + String(it.tmdbId || it.id || "");
+                return !delSetDisc.has(cid) && !(tc === "s" && delSetDisc.has("s_" + String(it.tmdbId || it.id || "")));
+              })
+            : mergedDiscoverRaw;
+          state.items = typeof window.filterMediaListByActiveProfileClient === "function"
+            ? window.filterMediaListByActiveProfileClient(discoverWithoutTombstones, type)
+            : discoverWithoutTombstones;
           const serverTotalPages = rawServerItems.length > 0 ? Math.max(1, Number(res?.totalPages) || 1) : 0;
           const serverTotalResults = rawServerItems.length > 0 ? Math.max(rawServerItems.length, Number(res?.totalResults) || rawServerItems.length) : 0;
           if (!needsV1Page && rawServerItems.length > 0) {

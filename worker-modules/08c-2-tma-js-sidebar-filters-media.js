@@ -735,6 +735,12 @@
               try { loadDiscover(state.type, state.genreId, state.mode, state.sort); } catch (_de) {}
             }
           }
+          const syncedDeletedIds = Array.isArray(ev?.detail?.deletedMediaIds)
+            ? ev.detail.deletedMediaIds
+            : (Array.isArray(syncDetail?.deletedMediaIds) ? syncDetail.deletedMediaIds : []);
+          if (syncedDeletedIds.length > 0 && typeof window.purgeDeletedMediaFromLocalViewsClient === "function") {
+            try { window.purgeDeletedMediaFromLocalViewsClient(syncedDeletedIds); } catch (_pe) {}
+          }
           if (typeof window.renderQuickFilterPillsBarClient === "function") {
             try { window.renderQuickFilterPillsBarClient(); } catch (_qfe) {}
           }
@@ -2973,11 +2979,21 @@
           syncTelegramBackButtonClient();
         }
 
-        if (typeof refreshServerTgApiConfigStatusClient === "function") {
+        const hasKeyringSessionForModal = Boolean(
+          window.TelePortKeyring &&
+          typeof window.TelePortKeyring.getSessionToken === "function" &&
+          String(window.TelePortKeyring.getSessionToken() || "").trim()
+        );
+        if (
+          typeof refreshServerTgApiConfigStatusClient === "function" &&
+          (isAuth || (state && state.hasInitData) || hasKeyringSessionForModal)
+        ) {
           refreshServerTgApiConfigStatusClient(false);
         }
         if (
           isAuth &&
+          state &&
+          state.accountDiagOpen === true &&
           window.TelePortKeyring &&
           typeof window.TelePortKeyring.listMyDevices === "function" &&
           typeof window.TelePortKeyring.getActiveDeviceCountOnServer === "function" &&

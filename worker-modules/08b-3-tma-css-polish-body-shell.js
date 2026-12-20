@@ -641,7 +641,7 @@
       /* Über ausgeklapptem Vollbild-Hero sauber unterhalb der Top-Leiste andocken (kein Konflikt mit negativem Hero-Margin und voller Kontrast im Light/Dark-Mode) */
       body.hero-slider-expanded:not(.hero-scrolled-past):not(.page-scrolled):not(.modal-open-pause-hero) .tp-status-ampel-banner-mount:not(:empty) {
         position: absolute;
-        top: calc(var(--sticky-header-height, 54px) + var(--tg-safe-top, 0px) + 8px);
+        top: calc(var(--sticky-header-height, 54px) + var(--tg-safe-top, env(safe-area-inset-top, 0px)) + 8px);
         left: 0;
         right: 0;
         margin: 0 auto;
@@ -2282,100 +2282,6 @@
         border-color: rgba(2, 132, 199, 0.32);
         color: #0369a1;
       }
-      /* Horizontal scrollbare 1-Tap-Filter-Pills direkt unter der Suche (min-height: 44px Touch-Fläche) */
-      .tp-quick-filter-pills-bar {
-        display: flex;
-        align-items: center;
-        gap: 8px;
-        overflow-x: auto;
-        overflow-y: hidden;
-        -webkit-overflow-scrolling: touch;
-        scrollbar-width: none;
-        padding: 6px max(12px, var(--tv-os-x, 0px), env(safe-area-inset-right, 0px)) 6px max(12px, var(--tv-os-x, 0px), env(safe-area-inset-left, 0px));
-        background: rgba(15, 23, 42, 0.72);
-        backdrop-filter: blur(12px);
-        -webkit-backdrop-filter: blur(12px);
-        border-bottom: 1px solid rgba(148, 163, 184, 0.14);
-        position: relative;
-        z-index: 44;
-      }
-      .tp-quick-filter-pills-bar::-webkit-scrollbar {
-        display: none;
-      }
-      .tp-quick-filter-pills-bar.is-hidden,
-      body.modal-open-pause-hero .tp-quick-filter-pills-bar {
-        display: none !important;
-      }
-      body.hero-slider-expanded:not(.hero-scrolled-past):not(.page-scrolled):not(.modal-open-pause-hero) .tp-quick-filter-pills-bar {
-        background: linear-gradient(180deg, rgba(11, 12, 15, 0.28) 0%, rgba(11, 12, 15, 0) 100%);
-        border-bottom-color: transparent;
-        backdrop-filter: none;
-        -webkit-backdrop-filter: none;
-      }
-      body[data-theme="light"] .tp-quick-filter-pills-bar {
-        background: rgba(248, 250, 252, 0.88);
-        border-bottom-color: rgba(15, 23, 42, 0.08);
-      }
-      .tp-qf-pill {
-        flex: 0 0 auto;
-        display: inline-flex;
-        align-items: center;
-        justify-content: center;
-        gap: 6px;
-        min-height: 44px;
-        padding: 0 14px;
-        border-radius: 999px;
-        border: 1px solid rgba(148, 163, 184, 0.24);
-        background: rgba(30, 41, 59, 0.68);
-        color: var(--text, #e2e8f0);
-        font-size: 13px;
-        font-weight: 700;
-        cursor: pointer;
-        white-space: nowrap;
-        transition: background 0.16s ease, border-color 0.16s ease, color 0.16s ease, transform 0.12s ease, box-shadow 0.16s ease;
-        -webkit-tap-highlight-color: transparent;
-      }
-      .tp-qf-pill:hover {
-        border-color: rgba(56, 189, 248, 0.55);
-        background: rgba(30, 41, 59, 0.92);
-      }
-      .tp-qf-pill:active {
-        transform: scale(0.97);
-      }
-      .tp-qf-pill.is-active {
-        background: linear-gradient(135deg, rgba(14, 165, 233, 0.28), rgba(56, 189, 248, 0.18));
-        border-color: #38bdf8;
-        color: #f0f9ff;
-        box-shadow: 0 0 0 1px rgba(56, 189, 248, 0.28), 0 4px 12px rgba(14, 165, 233, 0.22);
-      }
-      .tp-qf-pill.is-active.is-vip-pill {
-        background: linear-gradient(135deg, rgba(16, 185, 129, 0.28), rgba(52, 211, 153, 0.16));
-        border-color: #34d399;
-        color: #ecfdf5;
-        box-shadow: 0 0 0 1px rgba(52, 211, 153, 0.28), 0 4px 12px rgba(16, 185, 129, 0.22);
-      }
-      body[data-theme="light"] .tp-qf-pill {
-        background: #ffffff;
-        border-color: #cbd5e1;
-        color: #1e293b;
-      }
-      body[data-theme="light"] .tp-qf-pill.is-active {
-        background: #e0f2fe;
-        border-color: #0284c7;
-        color: #0c4a6e;
-      }
-      body[data-theme="light"] .tp-qf-pill.is-active.is-vip-pill {
-        background: #d1fae5;
-        border-color: #059669;
-        color: #065f46;
-      }
-      .tp-qf-pill-dot {
-        width: 7px;
-        height: 7px;
-        border-radius: 50%;
-        background: #10b981;
-        box-shadow: 0 0 6px rgba(16, 185, 129, 0.7);
-      }
       /* Dezentes klickbares Delta-Sync Mini-Badge (+X neue Titel · Aktualisieren) */
       .tp-delta-sync-badge-wrap {
         display: flex;
@@ -2665,7 +2571,6 @@
       <div id="searchGenreDropdownOverlay" class="search-genre-dropdown-overlay" role="listbox" aria-label="Genre wählen" onmousedown="event.preventDefault()"></div>
       <div id="searchAutocompleteBox" class="search-autocomplete-box" role="listbox" aria-label="Suchvorschläge" onmousedown="event.preventDefault()" onfocusout="onAutocompleteBoxFocusOutClient(event)"></div>
     </header>
-    <div id="tpQuickFilterPillsBar" class="tp-quick-filter-pills-bar" role="toolbar" aria-label="Schnellfilter"></div>
     <div id="catalogEdgeTriggerLeft" class="catalog-edge-trigger-left" onclick="cancelSideMenuHoverTimersClient();if(!state.sidebarOpen)toggleFilterSidebar()" onmouseenter="scheduleLeftEdgeHoverOpenClient()" onmouseleave="cancelLeftEdgeHoverOpenClient()" title="Menü-Übersicht öffnen" aria-label="Menü-Übersicht öffnen">
       <svg viewBox="0 0 16 16" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true"><path d="M6 3.25L10.75 8L6 12.75" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
     </div>
@@ -2739,7 +2644,7 @@
     <div id="liveZoomBadgeEl" aria-live="polite">Zoom: 100%</div>
     <div id="controllerHudBar" aria-hidden="true"></div>
     <div id="catalogFocusInfoBar" class="catalog-focus-info-bar" aria-live="polite"></div>
-    <div id="antiSpamHudMount" style="position:fixed;bottom:14px;right:14px;left:14px;max-width:480px;margin-left:auto;z-index:1550;pointer-events:none;display:none"></div>
+    <div id="antiSpamHudMount" style="position:fixed;bottom:calc(14px + var(--tg-safe-bottom, env(safe-area-inset-bottom, 0px)));right:calc(14px + var(--tg-safe-right, env(safe-area-inset-right, 0px)));left:calc(14px + var(--tg-safe-left, env(safe-area-inset-left, 0px)));max-width:480px;margin-left:auto;z-index:1550;pointer-events:none;display:none"></div>
     <div id="modalHoldNavIndicator" class="modal-hold-nav-indicator">
       <span id="modalHoldNavText">Halten zum Weiterblättern…</span>
       <div class="modal-hold-nav-track"><div id="modalHoldNavBar" class="modal-hold-nav-bar"></div></div>

@@ -343,6 +343,7 @@
       if (hasConnectedGamepadClient()) {
         startGamepadPollLoopClient();
       }
+      /* @TMA_LAZY_SPATIAL_JS_END */
 
       // =========================================================================
       // TELEPORT APK BRIDGE, 1-KLICK TV-LOGIN & KONTO-GEKOPPELTER HANDY -> TV LIVE-SYNC
@@ -1180,6 +1181,8 @@
                     state.settings.includedFsk = Array.isArray(f.includedFsk) ? f.includedFsk.slice() : [];
                     state.settings.excludedFsk = Array.isArray(f.excludedFsk) ? f.excludedFsk.slice() : [];
                     state.settings.onlyVipStreams = Boolean(f.onlyVipStreams);
+                    state.settings.quickFilter4k = Boolean(f.quickFilter4k);
+                    state.settings.quickFilterDe = Boolean(f.quickFilterDe);
                     if (typeof f.filtersActive === "boolean") state.settings.filtersActive = f.filtersActive;
                     if (typeof f.showUnreleased === "boolean") state.settings.showUnreleased = f.showUnreleased;
                     const filterMount = document.getElementById("floatingFilterMount");
@@ -1947,6 +1950,8 @@
           const s = (state && state.settings) || {};
           const out = {
             onlyVipStreams: Boolean(s.onlyVipStreams),
+            quickFilter4k: Boolean(s.quickFilter4k),
+            quickFilterDe: Boolean(s.quickFilterDe),
             filtersActive: s.filtersActive !== false,
             showUnreleased: Boolean(s.showUnreleased)
           };
@@ -1972,6 +1977,8 @@
             s.includedStudios || [], s.excludedStudios || [],
             s.includedFsk || [], s.excludedFsk || [],
             Boolean(s.onlyVipStreams),
+            Boolean(s.quickFilter4k),
+            Boolean(s.quickFilterDe),
             s.filtersActive !== false,
             Boolean(s.showUnreleased)
           ]);
@@ -2313,6 +2320,18 @@
               invalidateSpatialVisibleFocusablesCache();
               return markHandled();
             }
+            const profilePinOverlay = document.getElementById("tpProfilePinModalOverlay");
+            if (profilePinOverlay) {
+              if (typeof closeHouseholdProfilePinModalClient === "function") {
+                closeHouseholdProfilePinModalClient(true);
+              } else {
+                const closePinBtn = profilePinOverlay.querySelector("#tpProfilePinCloseBtn, .btn.close-slate");
+                if (closePinBtn && typeof closePinBtn.click === "function") closePinBtn.click();
+                else profilePinOverlay.remove();
+              }
+              invalidateSpatialVisibleFocusablesCache();
+              return markHandled();
+            }
             const dialogRoot = document.getElementById("customDialogRoot");
             if (dialogRoot && dialogRoot.firstElementChild) {
               if (activeEl && activeEl !== document.body && typeof activeEl.blur === "function") activeEl.blur();
@@ -2380,6 +2399,14 @@
               const closeBrowserBtn = openBrowserOverlay.querySelector(".btn.close-slate");
               if (closeBrowserBtn && typeof closeBrowserBtn.click === "function") closeBrowserBtn.click();
               else openBrowserOverlay.remove();
+              invalidateSpatialVisibleFocusablesCache();
+              return markHandled();
+            }
+            const iosStreamGuardOverlay = document.getElementById("tpIosWebStreamGuardModal");
+            if (iosStreamGuardOverlay) {
+              const closeIosGuardBtn = iosStreamGuardOverlay.querySelector("#tpIosGuardCloseBtn, .btn.close-slate");
+              if (closeIosGuardBtn && typeof closeIosGuardBtn.click === "function") closeIosGuardBtn.click();
+              else iosStreamGuardOverlay.remove();
               invalidateSpatialVisibleFocusablesCache();
               return markHandled();
             }
@@ -2676,8 +2703,11 @@
             "tpMtprotoLoginModalOverlay",
             "tpBotNotStartedModal",
             "tpVaultOpenBrowserModal",
+            "tpIosWebStreamGuardModal",
             "tpWebCodecHintOverlay",
-            "tpWebStreamPlayerOverlay"
+            "tpWebStreamPlayerOverlay",
+            "tpV1KeyringModalOverlay",
+            "tpProfilePinModalOverlay"
           ]);
           const vaultOverlayReturnFocusMap = new Map();
           const bodyOverlayObs = new MutationObserver((mutations) => {
@@ -2751,6 +2781,11 @@
         }
       } catch (_e) {}
       initAuthSession();
+      if (document.body && document.body.getAttribute("data-device") === "tv" && typeof window.ensureTelePortSpatialLoaded === "function") {
+        setTimeout(() => {
+          window.ensureTelePortSpatialLoaded().catch(() => {});
+        }, 0);
+      }
       setTimeout(() => {
         let hasPendingAntiSpam = false;
         try { hasPendingAntiSpam = sessionStorage.getItem("tma_antispam_pending") === "1"; } catch (_e) {}

@@ -274,6 +274,9 @@
         window.rerenderMountedTgApiCredsCardsClient = rerenderMountedTgApiCredsCardsClient;
       }
 
+      const TP_VAULT_CONFIG_TTL_MS = 45000;
+      let _tpVaultConfigStatusInFlight = null;
+
       async function refreshServerTgApiConfigStatusClient(force) {
         if (hasNativeTgApiBridgeClient()) {
           rerenderMountedTgApiCredsCardsClient();
@@ -286,100 +289,192 @@
           return;
         }
         const st = window._tpServerTgApiConfigState || {};
-        if (!force && (st.fetched || st.fetching)) return;
+        const nowMs = Date.now();
+        if (
+          !force &&
+          st.fetched &&
+          !st.auth_required &&
+          Number(st.fetchedAt || 0) > 0 &&
+          (nowMs - Number(st.fetchedAt || 0)) < TP_VAULT_CONFIG_TTL_MS
+        ) {
+          return st;
+        }
+        if (_tpVaultConfigStatusInFlight) {
+          return _tpVaultConfigStatusInFlight;
+        }
+        let hasTgInitData = false;
+        try {
+          hasTgInitData = Boolean(window.Telegram && window.Telegram.WebApp && window.Telegram.WebApp.initData);
+        } catch (_e) {}
+        let hasKeyringToken = false;
+        try {
+          hasKeyringToken = Boolean(
+            window.TelePortKeyring &&
+            typeof window.TelePortKeyring.getSessionToken === "function" &&
+            String(window.TelePortKeyring.getSessionToken() || "").trim()
+          );
+        } catch (_e) {}
+        let hasLegacySessionToken = false;
+        try {
+          hasLegacySessionToken = Boolean(String(localStorage.getItem("tma_session_token") || "").trim());
+        } catch (_e) {}
+        const hasAnyClientAuthSignal = Boolean(
+          (typeof state !== "undefined" && state && (state.isAuthenticated || state.hasInitData)) ||
+          hasTgInitData ||
+          hasKeyringToken ||
+          hasLegacySessionToken
+        );
+        if (!force && !hasAnyClientAuthSignal) {
+          st.auth_required = true;
+          window._tpServerTgApiConfigState = st;
+          return st;
+        }
         st.fetching = true;
         window._tpServerTgApiConfigState = st;
-        try {
-          let data = null;
-          let httpStatus = 0;
+        const task = (async () => {
+          try {
+            let data = null;
+            let httpStatus = 0;
 
-          if (window.TelePortKeyring && typeof window.TelePortKeyring.fetchWithKeyringAuth === "function") {
-            try {
-              const krResp = await window.TelePortKeyring.fetchWithKeyringAuth("/api/tma/vault/config", {
-                method: "GET",
-                headers: { "Accept": "application/json" }
-              });
-              httpStatus = krResp ? Number(krResp.status || 0) : 0;
-              if (krResp && krResp.ok) {
-                data = await krResp.json().catch(() => null);
+            const fetchVaultConfigRaw = async () => {
+              let localData = null;
+              let localStatus = 0;
+              if (hasKeyringToken && window.TelePortKeyring) {
+                try {
+                  if (
+                    typeof window.TelePortKeyring.fetchVaultConfigAndPinTofu === "function" &&
+                    typeof window.TelePortKeyring.getLastVaultConfigPayload === "function"
+                  ) {
+                    await window.TelePortKeyring.fetchVaultConfigAndPinTofu({
+                      force: Boolean(force),
+                      ttlMs: TP_VAULT_CONFIG_TTL_MS
+                    });
+                    const sharedPayload = window.TelePortKeyring.getLastVaultConfigPayload();
+                    if (sharedPayload && typeof sharedPayload === "object") {
+                      localData = sharedPayload;
+                      localStatus = 200;
+                    }
+                  }
+                  if (!localData && typeof window.TelePortKeyring.fetchWithKeyringAuth === "function") {
+                    const krResp = await window.TelePortKeyring.fetchWithKeyringAuth("/api/tma/vault/config", {
+                      method: "GET",
+                      headers: { "Accept": "application/json" }
+                    });
+                    localStatus = krResp ? Number(krResp.status || 0) : 0;
+                    if (krResp && krResp.ok) {
+                      localData = await krResp.json().catch(() => null);
+                    }
+                  }
+                } catch (_krErr) {}
               }
-            } catch (_krErr) {}
-          }
 
-          if (!data && httpStatus !== 200 && typeof window.apiFetchJson === "function") {
-            try {
-              const apiData = await window.apiFetchJson("/api/tma/vault/config", {
-                method: "GET",
-                headers: { "Accept": "application/json" }
-              });
-              if (apiData && typeof apiData === "object" && apiData.ok !== false) {
-                data = apiData;
-                httpStatus = 200;
+              const hasDistinctApiFallbackAuth = Boolean(
+                (typeof state !== "undefined" && state && (state.isAuthenticated || state.hasInitData)) ||
+                hasTgInitData ||
+                hasLegacySessionToken
+              );
+              if (
+                !localData &&
+                localStatus !== 200 &&
+                (localStatus === 0 || hasDistinctApiFallbackAuth) &&
+                typeof window.apiFetchJson === "function"
+              ) {
+                try {
+                  const apiData = await window.apiFetchJson("/api/tma/vault/config", {
+                    method: "GET",
+                    headers: { "Accept": "application/json" }
+                  });
+                  if (apiData && typeof apiData === "object" && apiData.ok !== false) {
+                    localData = apiData;
+                    localStatus = 200;
+                  }
+                } catch (apiErr) {
+                  localStatus = Number((apiErr && (apiErr.httpStatus || apiErr.status)) || localStatus || 0);
+                }
               }
-            } catch (apiErr) {
-              httpStatus = Number((apiErr && (apiErr.httpStatus || apiErr.status)) || httpStatus || 0);
-            }
-          }
 
-          if (!data && httpStatus === 0) {
-            const headers = { "Accept": "application/json" };
-            try {
-              const initData = window.Telegram && window.Telegram.WebApp && window.Telegram.WebApp.initData;
-              if (initData) headers["X-Telegram-Init-Data"] = String(initData);
-            } catch (_e) {}
-            const resp = await fetch("/api/tma/vault/config", {
-              method: "GET",
-              credentials: "include",
-              headers
-            });
-            httpStatus = resp ? Number(resp.status || 0) : 0;
-            if (resp && resp.ok) {
-              data = await resp.json().catch(() => null);
-            }
-          }
+              if (!localData && localStatus === 0 && hasAnyClientAuthSignal) {
+                const headers = { "Accept": "application/json" };
+                try {
+                  const initData = window.Telegram && window.Telegram.WebApp && window.Telegram.WebApp.initData;
+                  if (initData) headers["X-Telegram-Init-Data"] = String(initData);
+                } catch (_e) {}
+                const resp = await fetch("/api/tma/vault/config", {
+                  method: "GET",
+                  credentials: "include",
+                  headers
+                });
+                localStatus = resp ? Number(resp.status || 0) : 0;
+                if (resp && resp.ok) {
+                  localData = await resp.json().catch(() => null);
+                }
+              }
+              return { data: localData, httpStatus: localStatus };
+            };
 
-          if (data && typeof data === "object") {
-            window._tpLastWorkerOffline = false;
-            const apiIdNum = Number(data.api_id || 0);
-            const apiHashStr = String(data.api_hash || "").trim();
-            const configured = typeof data.tg_api_configured === "boolean"
-              ? data.tg_api_configured
-              : Boolean(apiIdNum > 0 && /^[a-fA-F0-9]{32}$/.test(apiHashStr));
-            st.tg_api_configured = configured;
-            st.server_api_id = configured && apiIdNum > 0 ? apiIdNum : null;
-            if (typeof data.admin_ed25519_pubkey === "string" && data.admin_ed25519_pubkey.trim()) {
-              st.admin_ed25519_pubkey = data.admin_ed25519_pubkey.trim();
+            const resObj = typeof window.tpDedupCachedRequestClient === "function"
+              ? await window.tpDedupCachedRequestClient(
+                  "GET:/api/tma/vault/config",
+                  fetchVaultConfigRaw,
+                  { ttlMs: TP_VAULT_CONFIG_TTL_MS, force: Boolean(force), shouldCache: (r) => Boolean(r && r.data && typeof r.data === "object") }
+                )
+              : await fetchVaultConfigRaw();
+
+            data = resObj ? resObj.data : null;
+            httpStatus = resObj ? Number(resObj.httpStatus || 0) : 0;
+
+            if (data && typeof data === "object") {
+              window._tpLastWorkerOffline = false;
+              const apiIdNum = Number(data.api_id || 0);
+              const apiHashStr = String(data.api_hash || "").trim();
+              const configured = typeof data.tg_api_configured === "boolean"
+                ? data.tg_api_configured
+                : Boolean(apiIdNum > 0 && /^[a-fA-F0-9]{32}$/.test(apiHashStr));
+              st.tg_api_configured = configured;
+              st.server_api_id = configured && apiIdNum > 0 ? apiIdNum : null;
+              if (typeof data.admin_ed25519_pubkey === "string" && data.admin_ed25519_pubkey.trim()) {
+                st.admin_ed25519_pubkey = data.admin_ed25519_pubkey.trim();
+              }
+              st.fetched = true;
+              st.fetchedAt = Date.now();
+              st.auth_required = false;
+              if (typeof data.tmdb_configured === "boolean") {
+                window._tpServerTmdbConfigState = {
+                  fetched: true,
+                  tmdb_configured: data.tmdb_configured
+                };
+              }
+            } else if (httpStatus === 401 || httpStatus === 403) {
+              window._tpLastWorkerOffline = false;
+              st.auth_required = true;
+            } else if (httpStatus === 0 || httpStatus >= 502) {
+              window._tpLastWorkerOffline = true;
             }
-            st.fetched = true;
-            st.fetchedAt = Date.now();
-            st.auth_required = false;
-            if (typeof data.tmdb_configured === "boolean") {
-              window._tpServerTmdbConfigState = {
-                fetched: true,
-                tmdb_configured: data.tmdb_configured
-              };
-            }
-          } else if (httpStatus === 401 || httpStatus === 403) {
-            window._tpLastWorkerOffline = false;
-            st.auth_required = true;
-          } else if (httpStatus === 0 || httpStatus >= 502) {
+          } catch (_e) {
+            // Offline / Worker nicht erreichbar
             window._tpLastWorkerOffline = true;
+          } finally {
+            st.fetching = false;
+            window._tpServerTgApiConfigState = st;
+            rerenderMountedTgApiCredsCardsClient();
+            if (typeof rerenderMountedLocalTmdbCardsClient === "function") {
+              rerenderMountedLocalTmdbCardsClient();
+            }
+            if (typeof refreshTeleportStatusAmpelBannerClient === "function") {
+              try { refreshTeleportStatusAmpelBannerClient(); } catch (_e) {}
+            }
+            if (typeof scheduleAutoPromptLocalTmdbFallbackClient === "function") {
+              scheduleAutoPromptLocalTmdbFallbackClient();
+            }
           }
-        } catch (_e) {
-          // Offline / Worker nicht erreichbar
-          window._tpLastWorkerOffline = true;
+          return st;
+        })();
+        _tpVaultConfigStatusInFlight = task;
+        try {
+          return await task;
         } finally {
-          st.fetching = false;
-          window._tpServerTgApiConfigState = st;
-          rerenderMountedTgApiCredsCardsClient();
-          if (typeof rerenderMountedLocalTmdbCardsClient === "function") {
-            rerenderMountedLocalTmdbCardsClient();
-          }
-          if (typeof refreshTeleportStatusAmpelBannerClient === "function") {
-            try { refreshTeleportStatusAmpelBannerClient(); } catch (_e) {}
-          }
-          if (typeof scheduleAutoPromptLocalTmdbFallbackClient === "function") {
-            scheduleAutoPromptLocalTmdbFallbackClient();
+          if (_tpVaultConfigStatusInFlight === task) {
+            _tpVaultConfigStatusInFlight = null;
           }
         }
       }
@@ -3257,3 +3352,1169 @@
           }
         }
       }
+
+      // =========================================================================
+      // HAUSHALTS-PROFILE & WASSERDICHTER FSK-PIN / KINDER-SCHUTZ (FAIL-CLOSED)
+      // Blockiert im Kinder-Profil strikt FSK 16, FSK 18 UND unbekannte FSK ("FSK ?")
+      // =========================================================================
+      const TP_HOUSEHOLD_PROFILE_STORAGE_KEY = "tp_household_profile_v1";
+      const TP_KIDS_MAX_FSK_PRESETS = [0, 6, 12];
+      const TP_PIN_LENGTH = 4;
+      const TP_PIN_MAX_FAILED_ATTEMPTS = 5;
+      const TP_PIN_LOCKOUT_MS = 30000;
+
+      let _tpHouseholdProfileState = null;
+
+      function getDefaultHouseholdProfileStateClient() {
+        return {
+          activeProfileId: "standard",
+          kidsMaxFsk: 12,
+          pinHashHex: "",
+          pinSaltHex: "",
+          pinFailedCount: 0,
+          pinLockedUntil: 0,
+          updatedAt: 0
+        };
+      }
+
+      function loadHouseholdProfileStateClient() {
+        if (_tpHouseholdProfileState && typeof _tpHouseholdProfileState === "object") {
+          return _tpHouseholdProfileState;
+        }
+        const def = getDefaultHouseholdProfileStateClient();
+        try {
+          const raw = localStorage.getItem(TP_HOUSEHOLD_PROFILE_STORAGE_KEY);
+          if (raw) {
+            const parsed = JSON.parse(raw);
+            if (parsed && typeof parsed === "object") {
+              const rawMax = Number(parsed.kidsMaxFsk);
+              const safeMax = TP_KIDS_MAX_FSK_PRESETS.includes(rawMax) ? rawMax : 12;
+              const safeProfile = parsed.activeProfileId === "kids" ? "kids" : "standard";
+              _tpHouseholdProfileState = {
+                activeProfileId: safeProfile,
+                kidsMaxFsk: safeMax,
+                pinHashHex: typeof parsed.pinHashHex === "string" && /^[a-f0-9]{64}$/i.test(parsed.pinHashHex) ? parsed.pinHashHex.toLowerCase() : "",
+                pinSaltHex: typeof parsed.pinSaltHex === "string" && /^[a-f0-9]{16,64}$/i.test(parsed.pinSaltHex) ? parsed.pinSaltHex.toLowerCase() : "",
+                pinFailedCount: Math.max(0, Number(parsed.pinFailedCount || 0) || 0),
+                pinLockedUntil: Math.max(0, Number(parsed.pinLockedUntil || 0) || 0),
+                updatedAt: Math.max(0, Number(parsed.updatedAt || 0) || 0)
+              };
+              return _tpHouseholdProfileState;
+            }
+          }
+        } catch (_e) {}
+        _tpHouseholdProfileState = def;
+        return _tpHouseholdProfileState;
+      }
+
+      function persistHouseholdProfileStateClient(nextState) {
+        const st = nextState && typeof nextState === "object" ? nextState : loadHouseholdProfileStateClient();
+        st.updatedAt = Date.now();
+        _tpHouseholdProfileState = st;
+        const json = JSON.stringify(st);
+        if (typeof tpSafeLocalStorageSetClient === "function") {
+          tpSafeLocalStorageSetClient(TP_HOUSEHOLD_PROFILE_STORAGE_KEY, json, { source: "household_profile" });
+        } else {
+          try { localStorage.setItem(TP_HOUSEHOLD_PROFILE_STORAGE_KEY, json); } catch (_e) {}
+        }
+        return st;
+      }
+
+      function getActiveHouseholdProfileClient() {
+        return loadHouseholdProfileStateClient();
+      }
+
+      function isKidsProfileActiveClient() {
+        const st = loadHouseholdProfileStateClient();
+        return st.activeProfileId === "kids";
+      }
+
+      function getActiveProfileMaxFskClient() {
+        const st = loadHouseholdProfileStateClient();
+        if (st.activeProfileId !== "kids") return 99;
+        return TP_KIDS_MAX_FSK_PRESETS.includes(Number(st.kidsMaxFsk)) ? Number(st.kidsMaxFsk) : 12;
+      }
+
+      function getActiveProfileCacheTagClient() {
+        const st = loadHouseholdProfileStateClient();
+        return st.activeProfileId === "kids" ? ("kids_" + String(getActiveProfileMaxFskClient())) : "std";
+      }
+
+      function hasHouseholdFskPinConfiguredClient() {
+        const st = loadHouseholdProfileStateClient();
+        return Boolean(st.pinHashHex && st.pinSaltHex);
+      }
+
+      function bytesToHexLowerClient(u8) {
+        let out = "";
+        for (let i = 0; i < u8.length; i++) {
+          out += u8[i].toString(16).padStart(2, "0");
+        }
+        return out;
+      }
+
+      function generatePinSaltHexClient() {
+        const buf = new Uint8Array(16);
+        try {
+          if (typeof crypto !== "undefined" && typeof crypto.getRandomValues === "function") {
+            crypto.getRandomValues(buf);
+            return bytesToHexLowerClient(buf);
+          }
+        } catch (_e) {}
+        for (let i = 0; i < buf.length; i++) {
+          buf[i] = Math.floor(Math.random() * 256);
+        }
+        return bytesToHexLowerClient(buf);
+      }
+
+      async function hashHouseholdPinHexClient(pinStr, saltHex) {
+        const cleanPin = String(pinStr || "").replace(/[^0-9]/g, "");
+        const cleanSalt = String(saltHex || "").trim().toLowerCase();
+        const material = "tp-fsk-pin-v1:" + cleanSalt + ":" + cleanPin;
+        try {
+          if (typeof crypto !== "undefined" && crypto.subtle && typeof crypto.subtle.digest === "function") {
+            const bytes = new TextEncoder().encode(material);
+            let digest = await crypto.subtle.digest("SHA-256", bytes);
+            // Mehrfaches Stretching verhindert triviale Offline-Tabellen für 4-stellige PINs
+            for (let round = 0; round < 32; round++) {
+              const prev = new Uint8Array(digest);
+              const combined = new Uint8Array(prev.length + bytes.length);
+              combined.set(prev, 0);
+              combined.set(bytes, prev.length);
+              digest = await crypto.subtle.digest("SHA-256", combined);
+            }
+            return bytesToHexLowerClient(new Uint8Array(digest));
+          }
+        } catch (_e) {}
+        // Deterministischer Fallback falls WebCrypto in lokalem HTTP-Kontext nicht verfügbar ist (niemals Klartext-PIN)
+        let h1 = 0x811c9dc5;
+        let h2 = 0x9e3779b9;
+        for (let r = 0; r < 64; r++) {
+          const s = material + ":" + r;
+          for (let i = 0; i < s.length; i++) {
+            const c = s.charCodeAt(i);
+            h1 = Math.imul(h1 ^ c, 16777619) >>> 0;
+            h2 = Math.imul(h2 ^ ((c + r) & 255), 2246822519) >>> 0;
+          }
+        }
+        return (
+          h1.toString(16).padStart(8, "0") +
+          h2.toString(16).padStart(8, "0") +
+          ((h1 ^ h2) >>> 0).toString(16).padStart(8, "0") +
+          (Math.imul(h1, 2654435761) >>> 0).toString(16).padStart(8, "0") +
+          (Math.imul(h2, 1597334677) >>> 0).toString(16).padStart(8, "0") +
+          (((h1 >>> 3) ^ (h2 << 5)) >>> 0).toString(16).padStart(8, "0") +
+          (((h1 + h2) >>> 0)).toString(16).padStart(8, "0") +
+          (((h1 ^ 0xa5a5a5a5) >>> 0)).toString(16).padStart(8, "0")
+        );
+      }
+
+      /**
+       * Strenge FSK-Alters-Auswertung für Kindersicherung:
+       * - Liefert 0 / 6 / 12 / 16 / 18 bei eindeutig bekannter Altersfreigabe.
+       * - Liefert 18 bei Adult-Flag oder US-Adult-Ratings (R, NC-17, TV-MA, 18+, X).
+       * - Liefert null bei unbekannter/fehlender Freigabe ("FSK ?", "K. A.", "", "NR", "Unrated").
+       */
+      function parseStrictFskAgeClient(itemOrRawFsk) {
+        if (itemOrRawFsk === null || itemOrRawFsk === undefined) return null;
+        if (typeof itemOrRawFsk === "number") {
+          if (!Number.isFinite(itemOrRawFsk) || itemOrRawFsk < 0 || itemOrRawFsk > 21) return null;
+          return Math.floor(itemOrRawFsk);
+        }
+        let rawVal = "";
+        if (typeof itemOrRawFsk === "object") {
+          const obj = itemOrRawFsk;
+          const meta = (obj.meta && typeof obj.meta === "object") ? obj.meta : null;
+          const rawSub = (obj._raw && typeof obj._raw === "object") ? obj._raw : null;
+          if (obj.adult === true || (meta && meta.adult === true) || (rawSub && rawSub.adult === true)) {
+            return 18;
+          }
+          const candidates = [
+            obj.fsk,
+            obj.certification,
+            obj.age_rating,
+            obj.fskLabel,
+            obj.fskCode,
+            meta && meta.fsk,
+            meta && meta.certification,
+            meta && meta.age_rating,
+            rawSub && rawSub.fsk,
+            rawSub && rawSub.certification
+          ];
+          for (let i = 0; i < candidates.length; i++) {
+            const c = candidates[i];
+            if (typeof c === "number" && Number.isFinite(c) && c >= 0 && c <= 21) {
+              return Math.floor(c);
+            }
+            const s = String(c == null ? "" : c).trim();
+            if (s && s !== "?" && s.toLowerCase() !== "k. a." && s.toLowerCase() !== "fsk ?") {
+              rawVal = s;
+              break;
+            }
+          }
+          if (!rawVal) return null;
+        } else {
+          rawVal = String(itemOrRawFsk).trim();
+        }
+        if (!rawVal) return null;
+        const low = rawVal.toLowerCase().replace(/\\s+/g, " ").trim();
+        if (
+          low === "?" ||
+          low === "fsk ?" ||
+          low === "fsk?" ||
+          low === "k. a." ||
+          low === "k.a." ||
+          low === "n/a" ||
+          low === "na" ||
+          low === "nr" ||
+          low === "not rated" ||
+          low === "unrated" ||
+          low === "unknown" ||
+          low === "unbekannt" ||
+          low === "-" ||
+          low === "--"
+        ) {
+          return null;
+        }
+        if (
+          low === "r" ||
+          low === "nc-17" ||
+          low === "nc17" ||
+          low === "tv-ma" ||
+          low === "tvma" ||
+          low === "x" ||
+          low === "xxx" ||
+          low === "kj" ||
+          low === "sjk" ||
+          low === "indiziert" ||
+          low.includes("18+") ||
+          low.includes("ab 18")
+        ) {
+          return 18;
+        }
+        if (low === "g" || low === "tv-g" || low === "tv-y" || low === "o.al.") {
+          return 0;
+        }
+        const m = low.match(/(?:^|\\b)(?:fsk\\s*|ab\\s*)?(0|6|12|16|18)(?:\\b|\\+|$)/);
+        if (m) {
+          return Number(m[1]);
+        }
+        const genericNum = low.match(/^(\\d{1,2})\\+?$/);
+        if (genericNum) {
+          const n = Number(genericNum[1]);
+          if (Number.isFinite(n) && n >= 0 && n <= 21) return n;
+        }
+        return null;
+      }
+
+      function resolveFskAgeForMediaClient(typeCode, tmdbId, candidateItem) {
+        const direct = parseStrictFskAgeClient(candidateItem);
+        if (direct !== null) return direct;
+        const idNum = Number(tmdbId || (candidateItem && (candidateItem.tmdbId || candidateItem.tmdb_id || candidateItem.id)) || 0);
+        if (!idNum) return null;
+        const tc = (typeCode === "s" || typeCode === "tv" || typeCode === "series" || (candidateItem && (candidateItem.typeCode === "s" || candidateItem.media_type === "tv" || candidateItem.contentType === "series"))) ? "s" : "m";
+        try {
+          if (typeof lookupTelePortV1CatalogEntryClient === "function") {
+            const hit = lookupTelePortV1CatalogEntryClient(tc, idNum);
+            if (hit && hit.entry) {
+              const catFsk = parseStrictFskAgeClient(hit.entry);
+              if (catFsk !== null) return catFsk;
+            }
+          }
+        } catch (_e) {}
+        try {
+          if (typeof clientDetailsCache !== "undefined" && clientDetailsCache instanceof Map) {
+            const cVip = clientDetailsCache.get(tc + "_" + idNum + "_vip");
+            const cStd = clientDetailsCache.get(tc + "_" + idNum + "_std");
+            const cachedObj = (cVip && cVip.data) || (cStd && cStd.data) || null;
+            if (cachedObj) {
+              const cachedFsk = parseStrictFskAgeClient(cachedObj);
+              if (cachedFsk !== null) return cachedFsk;
+            }
+          }
+        } catch (_e) {}
+        return null;
+      }
+
+      /**
+       * Fail-Closed FSK-Prüfung für das aktive Profil:
+       * - Standard-Profil: alles erlaubt.
+       * - Kinder-Profil (FSK 0 / 6 / 12): NUR explizit verifizierte FSK <= maxFsk erlaubt!
+       *   FSK 16, FSK 18 UND unbekannte/fehlende FSK ("FSK ?") werden STRIKT blockiert!
+       */
+      function isMediaAllowedByActiveProfileClient(itemOrFsk, typeCodeOverride, tmdbIdOverride) {
+        if (!isKidsProfileActiveClient()) return true;
+        const maxFsk = getActiveProfileMaxFskClient();
+        const age = (typeof itemOrFsk === "object" && itemOrFsk !== null)
+          ? resolveFskAgeForMediaClient(typeCodeOverride || itemOrFsk.typeCode || itemOrFsk.media_type, tmdbIdOverride || itemOrFsk.tmdbId || itemOrFsk.id, itemOrFsk)
+          : parseStrictFskAgeClient(itemOrFsk);
+        if (age === null) {
+          // Fail-Closed: Unbekannte FSK ("FSK ?") ist potenziell gefährlich für Kinder -> strikt blockieren!
+          return false;
+        }
+        return age <= maxFsk;
+      }
+
+      function getKidsProfileBlockReasonClient(itemOrFsk, typeCodeOverride, tmdbIdOverride) {
+        const age = (typeof itemOrFsk === "object" && itemOrFsk !== null)
+          ? resolveFskAgeForMediaClient(typeCodeOverride || itemOrFsk.typeCode || itemOrFsk.media_type, tmdbIdOverride || itemOrFsk.tmdbId || itemOrFsk.id, itemOrFsk)
+          : parseStrictFskAgeClient(itemOrFsk);
+        if (age === null) {
+          return "FSK unbekannt (FSK ?)";
+        }
+        return "FSK " + String(age);
+      }
+
+      function filterMediaListByActiveProfileClient(items, fallbackTypeCode) {
+        const arr = Array.isArray(items) ? items : [];
+        if (!isKidsProfileActiveClient()) return arr;
+        return arr.filter((it) => it && isMediaAllowedByActiveProfileClient(it, fallbackTypeCode || it.typeCode || it.media_type, it.tmdbId || it.id));
+      }
+
+      function isMediaTombstonedClient(item, fallbackTypeCode) {
+        if (!item) return true;
+        if (item.is_deleted === 1 || item.is_deleted === true || item.isDeleted === true) return true;
+        const delSet = (typeof window !== "undefined" && window._tpDeletedMediaIdsSet instanceof Set)
+          ? window._tpDeletedMediaIdsSet
+          : null;
+        if (!delSet || delSet.size === 0) return false;
+        const rawMid = String(item.media_id || item._tpV1MediaId || "").trim();
+        if (rawMid && delSet.has(rawMid)) return true;
+        const idNum = Number(item.tmdbId || item.tmdb_id || item.id || 0);
+        if (Number.isFinite(idNum) && idNum > 0) {
+          const tc = (item.typeCode === "s" || item.media_type === "tv" || item.media_type === "s" || item.type === "s" || fallbackTypeCode === "s" || fallbackTypeCode === "tv")
+            ? "s"
+            : "m";
+          if (tc === "s") {
+            if (delSet.has("tv_" + idNum) || delSet.has("s_" + idNum)) return true;
+          } else {
+            if (delSet.has("m_" + idNum)) return true;
+          }
+        }
+        return false;
+      }
+
+      function filterMediaListSafeClient(items, fallbackTypeCode) {
+        const arr = Array.isArray(items) ? items : [];
+        const liveOnly = arr.filter((it) => it && !isMediaTombstonedClient(it, fallbackTypeCode));
+        return filterMediaListByActiveProfileClient(liveOnly, fallbackTypeCode);
+      }
+
+      function scrubBlockedDeepLinkUrlParamsClient() {
+        try {
+          if (typeof window === "undefined" || !window.history || typeof window.history.replaceState !== "function") return;
+          const url = new URL(window.location.href);
+          let changed = false;
+          ["openItem", "openId", "openType", "tgWebAppStartParam", "startapp"].forEach((k) => {
+            if (url.searchParams.has(k)) {
+              url.searchParams.delete(k);
+              changed = true;
+            }
+          });
+          if (changed) {
+            window.history.replaceState(window.history.state, "", url.pathname + (url.search || "") + (url.hash || ""));
+          }
+        } catch (_e) {}
+      }
+
+      function notifyKidsProfileBlockedMediaClient(reasonText, retryOnUnlockFn) {
+        const maxFsk = getActiveProfileMaxFskClient();
+        const reason = String(reasonText || "FSK 16/18 oder FSK ?").trim();
+        if (typeof showHudToast === "function") {
+          showHudToast(
+            "🛡️ Kinder-Profil (bis FSK " + maxFsk + "): Titel gesperrt – " + reason + ".",
+            {
+              actionLabel: "PIN eingeben",
+              durationMs: 5200,
+              onAction: () => {
+                openHouseholdProfilePinModalClient({
+                  mode: "unlock_standard",
+                  onUnlocked: typeof retryOnUnlockFn === "function" ? retryOnUnlockFn : null
+                });
+              }
+            }
+          );
+        }
+      }
+
+      function enforceActiveProfileOnCurrentViewClient(reasonSource) {
+        if (!isKidsProfileActiveClient()) return;
+        // 1. Gesperrtes Detail-Modal sofort schließen
+        try {
+          const modalRoot = document.getElementById("modalRoot");
+          if (modalRoot && modalRoot.firstElementChild && state && state.activeDetails) {
+            if (!isMediaAllowedByActiveProfileClient(state.activeDetails, state.activeDetails.typeCode, state.activeDetails.id)) {
+              if (typeof closeDetailModal === "function") {
+                closeDetailModal();
+              } else {
+                tpClearElClient(modalRoot);
+              }
+              state.activeDetails = null;
+              scrubBlockedDeepLinkUrlParamsClient();
+              if (reasonSource === "back") {
+                notifyKidsProfileBlockedMediaClient("FSK-geschützter Verlaufseintrag");
+              }
+            }
+          }
+        } catch (_e) {}
+        // 1b. Geöffnetes Person-Spotlight schließen, damit keine ungefilterten Credits sichtbar bleiben
+        try {
+          const spotRoot = document.getElementById("personSpotlightOverlayRoot");
+          if (spotRoot && spotRoot.firstElementChild) {
+            if (typeof closePersonSpotlightOverlayClient === "function") {
+              closePersonSpotlightOverlayClient(null, { skipFocusRestore: true });
+            } else {
+              tpClearElClient(spotRoot);
+            }
+          }
+        } catch (_e) {}
+        // 2. Navigations-Verlauf bereinigen, damit Browser-Zurück keine FSK-16/18/FSK-?-Ansichten reaktiviert
+        if (reasonSource === "profile_switch" && state && Array.isArray(state.history)) {
+          state.history.length = 0;
+        }
+        // 3. Autocomplete & Such-Cache bereinigen
+        if (typeof closeAutocomplete === "function") {
+          try { closeAutocomplete(); } catch (_e) {}
+        }
+        if (typeof liveAutocompleteCache !== "undefined" && liveAutocompleteCache && typeof liveAutocompleteCache.clear === "function") {
+          liveAutocompleteCache.clear();
+        }
+      }
+
+      function refreshAllViewsAfterProfileChangeClient() {
+        updateHeaderProfileBadgeDomClient();
+        enforceActiveProfileOnCurrentViewClient("profile_switch");
+        // Nur profil-gefilterte lokale Caches invalidieren; rohe Server-Antworten in _clientApiGetCache
+        // bleiben erhalten, damit der Profilwechsel 0 zusätzliche Worker-/D1-Requests auslöst (Client filtert lokal in 0ms).
+        try {
+          if (typeof window._tpV1DiscoverResultCache !== "undefined" && window._tpV1DiscoverResultCache) {
+            window._tpV1DiscoverResultCache = { key: "", entries: null };
+          }
+          if (typeof window._tpV1SearchResultCache !== "undefined" && window._tpV1SearchResultCache) {
+            window._tpV1SearchResultCache = { key: "", entries: null };
+          }
+        } catch (_ce) {}
+        if (typeof window.mountContinueWatchingRowClient === "function") {
+          try { window.mountContinueWatchingRowClient(); } catch (_e) {}
+        }
+        if (typeof syncWishlistFromTelePortV1Client === "function") {
+          try { syncWishlistFromTelePortV1Client(); } catch (_e) {}
+        }
+        if (typeof syncRightMenuBadgesClient === "function") {
+          try { syncRightMenuBadgesClient(); } catch (_e) {}
+        }
+        if (state && state.rightMenuTab && typeof renderRightMenuSubPanelEntriesOnlyClient === "function") {
+          try { renderRightMenuSubPanelEntriesOnlyClient(false); } catch (_e) {}
+        }
+        // Falls ein erlaubtes Detail-Modal offen geblieben ist, Ähnliche- & Filmreihe-Karussells sofort nachfiltern (0ms aus Browser-Cache)
+        try {
+          const modalRoot = document.getElementById("modalRoot");
+          if (modalRoot && modalRoot.firstElementChild && state && state.activeDetails && state.activeDetails.id) {
+            const detType = (state.activeDetails.typeCode === "s" || state.activeDetails.media_type === "tv" || state.activeDetails.type === "s") ? "s" : "m";
+            if (typeof autoLoadSimilarInDetailClient === "function") {
+              autoLoadSimilarInDetailClient(detType, state.activeDetails.id);
+            }
+            if (state.activeDetails.collection && state.activeDetails.collection.id && typeof autoLoadCollectionInDetailClient === "function") {
+              autoLoadCollectionInDetailClient(state.activeDetails.collection.id, state.activeDetails.id);
+            }
+          }
+        } catch (_e) {}
+        if (state && state.currentView === "wishlist" && typeof renderWishlistViewDomOnly === "function") {
+          try { renderWishlistViewDomOnly(); } catch (_e) {}
+        } else if (state && state.currentView === "collection" && state.currentCollectionId && typeof openCollectionView === "function") {
+          try { state.items = []; openCollectionView(state.currentCollectionId, state.sort || null); } catch (_e) {}
+        } else if (state && state.currentView === "universe" && state.currentUniverseId && typeof openUniverseView === "function") {
+          try { state.items = []; openUniverseView(state.currentUniverseId, state.sort || null); } catch (_e) {}
+        } else if (state && state.currentView === "person" && state.currentPersonId && typeof openPersonView === "function") {
+          try { state.items = []; openPersonView(state.currentPersonId, state.currentPersonName || "", state.sort || null); } catch (_e) {}
+        } else if (state && state.isSearchMode && state.searchQuery && typeof runSearch === "function") {
+          try { runSearch(false, state.searchQuery, state.searchScope || "all", false, 1); } catch (_e) {}
+        } else if (state && state.currentView === "discover" && typeof loadDiscover === "function") {
+          try { loadDiscover(state.type || "m", state.genreId || "all", state.mode || "trend", state.sort || "default", false, false, 1); } catch (_e) {}
+        }
+        if (typeof syncTelegramBackButtonClient === "function") {
+          try { syncTelegramBackButtonClient(); } catch (_e) {}
+        }
+      }
+
+      // -------------------------------------------------------------------------
+      // HEADER PROFIL-BADGE (sofort im #topUnifiedBar erkennbar, Touch/D-Pad >=44px)
+      // -------------------------------------------------------------------------
+      function ensureHeaderProfileBadgeMountedClient() {
+        const topBar = document.getElementById("topUnifiedBar");
+        if (!topBar) return null;
+        let btn = document.getElementById("tpHeaderProfileBadgeBtn");
+        if (!btn) {
+          btn = tpElClient("button", {
+            type: "button",
+            id: "tpHeaderProfileBadgeBtn",
+            className: "btn tp-header-profile-badge-btn",
+            style: "min-height:44px;min-width:44px;display:inline-flex;align-items:center;gap:6px;white-space:nowrap;flex-shrink:0;padding:0 11px;font-weight:700;font-size:12.5px",
+            onClick: () => openHouseholdProfilePinModalClient({ mode: "auto" })
+          });
+          const wishlistBtn = document.getElementById("navBtnWishlist");
+          if (wishlistBtn && wishlistBtn.parentNode === topBar) {
+            topBar.insertBefore(btn, wishlistBtn);
+          } else {
+            topBar.appendChild(btn);
+          }
+        }
+        return btn;
+      }
+
+      function updateHeaderProfileBadgeDomClient() {
+        const btn = ensureHeaderProfileBadgeMountedClient();
+        if (!btn) return;
+        const isKids = isKidsProfileActiveClient();
+        const maxFsk = getActiveProfileMaxFskClient();
+        const hasPin = hasHouseholdFskPinConfiguredClient();
+        btn.classList.toggle("is-kids-profile", isKids);
+        btn.setAttribute("data-active-profile", isKids ? "kids" : "standard");
+        if (isKids) {
+          btn.style.background = "linear-gradient(135deg, rgba(16, 185, 129, 0.24), rgba(14, 165, 233, 0.22))";
+          btn.style.borderColor = "rgba(52, 211, 153, 0.65)";
+          btn.style.color = "#a7f3d0";
+          btn.title = "Aktives Profil: Kinder (bis FSK " + maxFsk + ", FSK 16/18 & FSK ? gesperrt) – zum Wechseln tippen";
+          btn.setAttribute("aria-label", "Aktives Profil: Kinder bis FSK " + maxFsk + ". Zum Profilwechsel tippen.");
+          btn.replaceChildren(
+            tpElClient("span", { className: "top-btn-icon", style: "display:inline-flex;align-items:center" }, [
+              tpUiIcoNodeClient("shield", "ui-ico")
+            ]),
+            tpElClient("span", { className: "top-btn-label", text: "Kinder · FSK " + maxFsk })
+          );
+        } else {
+          btn.style.background = "";
+          btn.style.borderColor = hasPin ? "rgba(56, 189, 248, 0.42)" : "";
+          btn.style.color = "";
+          btn.title = hasPin
+            ? "Aktives Profil: Standard (FSK-PIN aktiv) – zum Kinder-Profil wechseln"
+            : "Aktives Profil: Standard – Kinder-Profil & FSK-PIN einrichten";
+          btn.setAttribute("aria-label", "Aktives Profil: Standard. Zum Profilwechsel oder zur FSK-PIN-Einrichtung tippen.");
+          btn.replaceChildren(
+            tpElClient("span", { className: "top-btn-icon", style: "display:inline-flex;align-items:center" }, [
+              tpUiIcoNodeClient("user", "ui-ico")
+            ]),
+            tpElClient("span", { className: "top-btn-label", text: "Standard" })
+          );
+        }
+        if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
+          invalidateSpatialVisibleFocusablesCache();
+        }
+      }
+
+      // -------------------------------------------------------------------------
+      // PROFIL- & PIN-EINGABE-MODAL (große Touch-/D-Pad-Tasten + Recovery-Hinweis)
+      // -------------------------------------------------------------------------
+      let _tpPinModalKeydownHandler = null;
+      let _tpPinModalReturnFocusEl = null;
+
+      function closeHouseholdProfilePinModalClient(restoreFocus = true) {
+        if (_tpPinModalKeydownHandler) {
+          try { window.removeEventListener("keydown", _tpPinModalKeydownHandler, true); } catch (_e) {}
+          _tpPinModalKeydownHandler = null;
+        }
+        const ov = document.getElementById("tpProfilePinModalOverlay");
+        if (ov) ov.remove();
+        if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
+          invalidateSpatialVisibleFocusablesCache();
+        }
+        if (typeof syncTelegramBackButtonClient === "function") {
+          syncTelegramBackButtonClient();
+        }
+        const ret = _tpPinModalReturnFocusEl;
+        _tpPinModalReturnFocusEl = null;
+        if (restoreFocus && ret && ret.isConnected) {
+          setTimeout(() => {
+            if (typeof shouldUseAutoSpatialFocusClient === "function" && shouldUseAutoSpatialFocusClient() && typeof jumpSpatialFocus === "function") {
+              jumpSpatialFocus(ret, false);
+            } else if (typeof ret.focus === "function") {
+              try { ret.focus({ preventScroll: true }); } catch (_e) {}
+            }
+          }, 25);
+        }
+      }
+
+      function openHouseholdProfilePinModalClient(options) {
+        const opts = (options && typeof options === "object") ? options : {};
+        closeHouseholdProfilePinModalClient(false);
+        const curFocus = (typeof currentSpatialEl !== "undefined" && currentSpatialEl && currentSpatialEl.isConnected)
+          ? currentSpatialEl
+          : (document.activeElement && document.activeElement !== document.body ? document.activeElement : null);
+        _tpPinModalReturnFocusEl = curFocus;
+
+        const st = loadHouseholdProfileStateClient();
+        let selectedKidsMaxFsk = TP_KIDS_MAX_FSK_PRESETS.includes(Number(st.kidsMaxFsk)) ? Number(st.kidsMaxFsk) : 12;
+        const isKidsNow = st.activeProfileId === "kids";
+        const hasPinNow = hasHouseholdFskPinConfiguredClient();
+
+        // Modal-Modi: "overview" | "setup_pin_1" | "setup_pin_2" | "verify_unlock" | "verify_change_pin"
+        let currentStep = "overview";
+        if (opts.mode === "unlock_standard" && isKidsNow && hasPinNow) {
+          currentStep = "verify_unlock";
+        } else if (opts.mode === "setup_kids") {
+          currentStep = hasPinNow ? "overview" : "setup_pin_1";
+        }
+
+        let pinBuffer = "";
+        let firstSetupPin = "";
+        let statusMsg = "";
+        let statusTone = "muted"; // "muted" | "ok" | "error"
+        let recoveryOpen = false;
+        let busyVerify = false;
+
+        const overlay = tpElClient("div", {
+          id: "tpProfilePinModalOverlay",
+          className: "tp-overlay-backdrop",
+          role: "dialog",
+          "aria-modal": "true",
+          "aria-label": "Profil & FSK-PIN",
+          style: "z-index:100450;padding:16px",
+          onClick: (ev) => {
+            if (ev.target === overlay) closeHouseholdProfilePinModalClient(true);
+          }
+        });
+
+        const card = tpElClient("div", {
+          className: "tp-overlay-card",
+          style: "max-width:440px;width:100%;max-height:92vh;overflow-y:auto"
+        });
+        overlay.appendChild(card);
+
+        const renderCard = () => {
+          const liveSt = loadHouseholdProfileStateClient();
+          const liveIsKids = liveSt.activeProfileId === "kids";
+          const liveHasPin = hasHouseholdFskPinConfiguredClient();
+          const nowMs = Date.now();
+          const lockRemainSec = liveSt.pinLockedUntil > nowMs ? Math.ceil((liveSt.pinLockedUntil - nowMs) / 1000) : 0;
+
+          const header = tpElClient("div", { className: "tp-overlay-header" }, [
+            tpElClient("div", { className: "tp-overlay-title ui-inline" }, [
+              tpUiIcoNodeClient("shield", "ui-ico-sm"),
+              tpElClient("span", {
+                text: currentStep === "overview"
+                  ? "Profile & Jugendschutz (FSK)"
+                  : (currentStep === "verify_unlock"
+                      ? "FSK-PIN eingeben"
+                      : (currentStep === "setup_pin_2" ? "PIN wiederholen" : "FSK-PIN festlegen"))
+              })
+            ]),
+            tpElClient("button", {
+              type: "button",
+              id: "tpProfilePinCloseBtn",
+              className: "btn close-slate tp-close-btn",
+              style: "min-width:44px;min-height:44px",
+              title: "Schließen (Esc)",
+              "aria-label": "Schließen",
+              onClick: () => closeHouseholdProfilePinModalClient(true)
+            }, [tpUiIcoNodeClient("x", "ui-ico tp-close-ico")])
+          ]);
+
+          const bodyChildren = [header];
+
+          // Aktives Profil Status-Banner
+          bodyChildren.push(
+            tpElClient("div", {
+              style: "display:flex;align-items:center;justify-content:space-between;gap:10px;padding:10px 12px;border-radius:10px;margin-bottom:12px;" +
+                (liveIsKids
+                  ? "background:rgba(16,185,129,0.14);border:1px solid rgba(52,211,153,0.45);color:#d1fae5"
+                  : "background:rgba(56,189,248,0.10);border:1px solid rgba(56,189,248,0.32);color:var(--text)")
+            }, [
+              tpElClient("div", { style: "display:flex;align-items:center;gap:8px;min-width:0" }, [
+                tpUiIcoNodeClient(liveIsKids ? "shield" : "user", "ui-ico-sm"),
+                tpElClient("div", undefined, [
+                  tpElClient("div", {
+                    style: "font-size:13px;font-weight:800",
+                    text: liveIsKids
+                      ? ("Aktiv: Kinder-Profil (bis FSK " + getActiveProfileMaxFskClient() + ")")
+                      : "Aktiv: Standard-Profil (Alle FSK)"
+                  }),
+                  tpElClient("div", {
+                    style: "font-size:11.5px;opacity:0.86;margin-top:2px",
+                    text: liveIsKids
+                      ? "FSK 16, FSK 18 & unbekannte FSK (?) sind überall gesperrt."
+                      : (liveHasPin ? "FSK-PIN ist eingerichtet. 1-Klick-Wechsel ins Kinder-Profil möglich." : "Noch keine FSK-PIN gesetzt.")
+                  })
+                ])
+              ])
+            ])
+          );
+
+          if (currentStep === "overview") {
+            // FSK-Altersgrenze fürs Kinder-Profil (nur im Standard-Profil oder nach PIN änderbar)
+            const presetRow = tpElClient("div", {
+              style: "display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px;margin:8px 0 12px 0"
+            }, TP_KIDS_MAX_FSK_PRESETS.map((fskVal) => {
+              const isSelected = selectedKidsMaxFsk === fskVal;
+              return tpElClient("button", {
+                type: "button",
+                className: "btn" + (isSelected ? " blue" : ""),
+                disabled: liveIsKids,
+                style: "min-height:46px;font-weight:800;font-size:13px;justify-content:center" + (liveIsKids ? ";opacity:0.65;cursor:not-allowed" : ""),
+                text: "bis FSK " + fskVal,
+                onClick: () => {
+                  if (liveIsKids) return;
+                  selectedKidsMaxFsk = fskVal;
+                  const cur = loadHouseholdProfileStateClient();
+                  cur.kidsMaxFsk = fskVal;
+                  persistHouseholdProfileStateClient(cur);
+                  renderCard();
+                }
+              });
+            }));
+
+            bodyChildren.push(
+              tpElClient("div", {
+                style: "padding:12px;border-radius:10px;background:rgba(255,255,255,0.03);border:1px solid rgba(148,163,184,0.22);margin-bottom:12px"
+              }, [
+                tpElClient("div", { style: "font-size:12.5px;font-weight:800;color:var(--text)", text: "Altersgrenze im Kinder-Profil" }),
+                tpElClient("div", {
+                  style: "font-size:11.5px;color:var(--muted);margin-top:3px;line-height:1.45",
+                  text: "Im Kinder-Profil werden Titel über dieser Altersgrenze sowie unbewertete Titel (FSK ?) in Suche, Weiter schauen, Merkliste, Deep-Links und Zurück-Verlauf strikt ausgeblendet."
+                }),
+                presetRow
+              ])
+            );
+
+            const actionBtns = [];
+            if (!liveIsKids) {
+              actionBtns.push(
+                tpElClient("button", {
+                  type: "button",
+                  id: "tpProfileActivateKidsBtn",
+                  className: "btn green",
+                  style: "min-height:48px;width:100%;justify-content:center;font-weight:800;font-size:14px",
+                  text: liveHasPin
+                    ? ("🛡️ Kinder-Profil aktivieren (bis FSK " + selectedKidsMaxFsk + ")")
+                    : ("🔐 FSK-PIN festlegen & Kinder-Profil aktivieren"),
+                  onClick: () => {
+                    if (liveHasPin) {
+                      const next = loadHouseholdProfileStateClient();
+                      next.activeProfileId = "kids";
+                      next.kidsMaxFsk = selectedKidsMaxFsk;
+                      persistHouseholdProfileStateClient(next);
+                      closeHouseholdProfilePinModalClient(true);
+                      refreshAllViewsAfterProfileChangeClient();
+                      if (typeof showHudToast === "function") {
+                        showHudToast("🛡️ Kinder-Profil aktiv (bis FSK " + selectedKidsMaxFsk + ", FSK 16/18 & FSK ? gesperrt).");
+                      }
+                    } else {
+                      pinBuffer = "";
+                      firstSetupPin = "";
+                      statusMsg = "Wähle eine 4-stellige Eltern-PIN, um das Kinder-Profil abzusichern.";
+                      statusTone = "muted";
+                      currentStep = "setup_pin_1";
+                      renderCard();
+                    }
+                  }
+                })
+              );
+              if (liveHasPin) {
+                actionBtns.push(
+                  tpElClient("button", {
+                    type: "button",
+                    className: "btn",
+                    style: "min-height:44px;width:100%;justify-content:center;font-size:12.5px",
+                    text: "🔑 FSK-PIN ändern",
+                    onClick: () => {
+                      pinBuffer = "";
+                      firstSetupPin = "";
+                      statusMsg = "Gib zuerst deine aktuelle 4-stellige FSK-PIN ein.";
+                      statusTone = "muted";
+                      currentStep = "verify_change_pin";
+                      renderCard();
+                    }
+                  })
+                );
+              }
+            } else {
+              actionBtns.push(
+                tpElClient("button", {
+                  type: "button",
+                  id: "tpProfileUnlockStandardBtn",
+                  className: "btn blue",
+                  style: "min-height:48px;width:100%;justify-content:center;font-weight:800;font-size:14px",
+                  text: "🔓 Mit FSK-PIN zum Standard-Profil wechseln",
+                  onClick: () => {
+                    pinBuffer = "";
+                    statusMsg = "Gib deine 4-stellige Eltern-PIN ein, um alle Titel wieder freizugeben.";
+                    statusTone = "muted";
+                    currentStep = "verify_unlock";
+                    renderCard();
+                  }
+                })
+              );
+            }
+            bodyChildren.push(
+              tpElClient("div", { style: "display:flex;flex-direction:column;gap:8px;margin-bottom:10px" }, actionBtns)
+            );
+          } else {
+            // PIN-Eingabe-Ansicht mit großen Touch- & D-Pad-Tasten
+            const subtitleText = currentStep === "setup_pin_1"
+              ? "Neue 4-stellige Eltern-PIN eingeben"
+              : (currentStep === "setup_pin_2"
+                  ? "Neue 4-stellige PIN zur Bestätigung wiederholen"
+                  : (currentStep === "verify_change_pin"
+                      ? "Aktuelle 4-stellige FSK-PIN bestätigen"
+                      : "4-stellige FSK-PIN eingeben (Standard-Profil)"));
+
+            bodyChildren.push(
+              tpElClient("div", {
+                style: "text-align:center;font-size:13px;font-weight:700;color:var(--text);margin-bottom:10px",
+                text: subtitleText
+              })
+            );
+
+            // 4 große PIN-Punkte
+            const dotNodes = [];
+            for (let i = 0; i < TP_PIN_LENGTH; i++) {
+              const filled = i < pinBuffer.length;
+              dotNodes.push(
+                tpElClient("div", {
+                  "aria-hidden": "true",
+                  style: "width:48px;height:48px;border-radius:12px;display:flex;align-items:center;justify-content:center;font-size:22px;font-weight:800;transition:all 120ms ease;" +
+                    (filled
+                      ? "background:rgba(56,189,248,0.22);border:2px solid #38bdf8;color:#e0f2fe"
+                      : "background:rgba(255,255,255,0.04);border:1.5px solid rgba(148,163,184,0.38);color:transparent"),
+                  text: filled ? "●" : "○"
+                })
+              );
+            }
+            bodyChildren.push(
+              tpElClient("div", {
+                id: "tpPinDotsDisplay",
+                style: "display:flex;justify-content:center;gap:12px;margin-bottom:12px",
+                "aria-label": pinBuffer.length + " von " + TP_PIN_LENGTH + " Ziffern eingegeben"
+              }, dotNodes)
+            );
+
+            if (lockRemainSec > 0) {
+              bodyChildren.push(
+                tpElClient("div", {
+                  style: "text-align:center;font-size:12.5px;font-weight:700;color:#fca5a5;margin-bottom:10px;padding:8px 10px;border-radius:8px;background:rgba(239,68,68,0.14);border:1px solid rgba(239,68,68,0.35)",
+                  text: "⏳ Zu viele Fehlversuche – bitte " + lockRemainSec + " Sekunden warten."
+                })
+              );
+            } else if (statusMsg) {
+              const msgColor = statusTone === "error" ? "#fca5a5" : (statusTone === "ok" ? "#86efac" : "var(--muted)");
+              bodyChildren.push(
+                tpElClient("div", {
+                  style: "text-align:center;font-size:12px;font-weight:600;color:" + msgColor + ";margin-bottom:10px;line-height:1.4",
+                  text: statusMsg
+                })
+              );
+            }
+
+            const submitCurrentPin = async () => {
+              if (busyVerify) return;
+              const cur = loadHouseholdProfileStateClient();
+              if (cur.pinLockedUntil > Date.now()) {
+                renderCard();
+                return;
+              }
+              if (pinBuffer.length < TP_PIN_LENGTH) {
+                statusMsg = "Bitte alle " + TP_PIN_LENGTH + " Ziffern eingeben.";
+                statusTone = "error";
+                renderCard();
+                return;
+              }
+              busyVerify = true;
+              try {
+                if (currentStep === "setup_pin_1") {
+                  firstSetupPin = pinBuffer;
+                  pinBuffer = "";
+                  statusMsg = "Bitte dieselbe PIN noch einmal eingeben.";
+                  statusTone = "muted";
+                  currentStep = "setup_pin_2";
+                  renderCard();
+                  return;
+                }
+                if (currentStep === "setup_pin_2") {
+                  if (pinBuffer !== firstSetupPin) {
+                    firstSetupPin = "";
+                    pinBuffer = "";
+                    statusMsg = "❌ PINs stimmen nicht überein – bitte erneut eingeben.";
+                    statusTone = "error";
+                    currentStep = "setup_pin_1";
+                    renderCard();
+                    return;
+                  }
+                  const newSalt = generatePinSaltHexClient();
+                  const newHash = await hashHouseholdPinHexClient(pinBuffer, newSalt);
+                  const next = loadHouseholdProfileStateClient();
+                  next.pinSaltHex = newSalt;
+                  next.pinHashHex = newHash;
+                  next.pinFailedCount = 0;
+                  next.pinLockedUntil = 0;
+                  next.kidsMaxFsk = selectedKidsMaxFsk;
+                  const activateKids = opts.mode !== "change_only" && !liveIsKids;
+                  if (activateKids) {
+                    next.activeProfileId = "kids";
+                  }
+                  persistHouseholdProfileStateClient(next);
+                  closeHouseholdProfilePinModalClient(true);
+                  refreshAllViewsAfterProfileChangeClient();
+                  if (typeof showHudToast === "function") {
+                    showHudToast(
+                      activateKids
+                        ? ("🛡️ FSK-PIN gespeichert · Kinder-Profil aktiv (bis FSK " + selectedKidsMaxFsk + ", FSK ? gesperrt).")
+                        : "✅ FSK-PIN erfolgreich aktualisiert."
+                    );
+                  }
+                  return;
+                }
+                if (currentStep === "verify_unlock" || currentStep === "verify_change_pin") {
+                  const candidateHash = await hashHouseholdPinHexClient(pinBuffer, cur.pinSaltHex);
+                  if (candidateHash && cur.pinHashHex && candidateHash === cur.pinHashHex) {
+                    cur.pinFailedCount = 0;
+                    cur.pinLockedUntil = 0;
+                    if (currentStep === "verify_change_pin") {
+                      persistHouseholdProfileStateClient(cur);
+                      pinBuffer = "";
+                      firstSetupPin = "";
+                      statusMsg = "PIN bestätigt. Wähle jetzt eine neue 4-stellige PIN.";
+                      statusTone = "ok";
+                      currentStep = "setup_pin_1";
+                      opts.mode = "change_only";
+                      renderCard();
+                      return;
+                    }
+                    cur.activeProfileId = "standard";
+                    persistHouseholdProfileStateClient(cur);
+                    closeHouseholdProfilePinModalClient(true);
+                    refreshAllViewsAfterProfileChangeClient();
+                    if (typeof showHudToast === "function") {
+                      showHudToast("🔓 Standard-Profil freigeschaltet.");
+                    }
+                    if (typeof opts.onUnlocked === "function") {
+                      try { opts.onUnlocked(); } catch (_ue) {}
+                    }
+                    return;
+                  }
+                  cur.pinFailedCount = Number(cur.pinFailedCount || 0) + 1;
+                  if (cur.pinFailedCount >= TP_PIN_MAX_FAILED_ATTEMPTS) {
+                    cur.pinFailedCount = 0;
+                    cur.pinLockedUntil = Date.now() + TP_PIN_LOCKOUT_MS;
+                  }
+                  persistHouseholdProfileStateClient(cur);
+                  pinBuffer = "";
+                  const rem = Math.max(0, TP_PIN_MAX_FAILED_ATTEMPTS - cur.pinFailedCount);
+                  statusMsg = cur.pinLockedUntil > Date.now()
+                    ? "⛔ Falsche PIN – Eingabe für 30 Sekunden gesperrt."
+                    : ("❌ Falsche PIN (" + rem + " Versuche verbleibend).");
+                  statusTone = "error";
+                  renderCard();
+                }
+              } finally {
+                busyVerify = false;
+              }
+            };
+
+            const pushDigit = (digitStr) => {
+              if (busyVerify || lockRemainSec > 0) return;
+              if (pinBuffer.length >= TP_PIN_LENGTH) return;
+              pinBuffer += digitStr;
+              statusMsg = "";
+              renderCard();
+              if (pinBuffer.length === TP_PIN_LENGTH) {
+                setTimeout(() => { void submitCurrentPin(); }, 90);
+              }
+            };
+
+            const keypadDefs = [
+              { label: "1", act: () => pushDigit("1"), id: "tpPinKey_1" },
+              { label: "2", act: () => pushDigit("2"), id: "tpPinKey_2" },
+              { label: "3", act: () => pushDigit("3"), id: "tpPinKey_3" },
+              { label: "4", act: () => pushDigit("4"), id: "tpPinKey_4" },
+              { label: "5", act: () => pushDigit("5"), id: "tpPinKey_5" },
+              { label: "6", act: () => pushDigit("6"), id: "tpPinKey_6" },
+              { label: "7", act: () => pushDigit("7"), id: "tpPinKey_7" },
+              { label: "8", act: () => pushDigit("8"), id: "tpPinKey_8" },
+              { label: "9", act: () => pushDigit("9"), id: "tpPinKey_9" },
+              { label: "⌫", title: "Letzte Ziffer löschen", act: () => { if (pinBuffer.length > 0) { pinBuffer = pinBuffer.slice(0, -1); renderCard(); } }, id: "tpPinKey_del" },
+              { label: "0", act: () => pushDigit("0"), id: "tpPinKey_0" },
+              { label: "✓", title: "Bestätigen", cls: "blue", act: () => { void submitCurrentPin(); }, id: "tpPinKey_ok" }
+            ];
+
+            const keypadGrid = tpElClient("div", {
+              style: "display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px;max-width:296px;margin:0 auto 12px auto"
+            }, keypadDefs.map((k) => tpElClient("button", {
+              type: "button",
+              id: k.id,
+              className: "btn" + (k.cls ? (" " + k.cls) : ""),
+              disabled: lockRemainSec > 0,
+              title: k.title || ("Ziffer " + k.label),
+              "aria-label": k.title || ("Ziffer " + k.label),
+              style: "min-height:54px;min-width:64px;font-size:20px;font-weight:800;justify-content:center;border-radius:12px",
+              text: k.label,
+              onClick: k.act
+            })));
+
+            bodyChildren.push(keypadGrid);
+            bodyChildren.push(
+              tpElClient("div", { style: "display:flex;justify-content:center;margin-bottom:8px" }, [
+                tpElClient("button", {
+                  type: "button",
+                  className: "btn",
+                  style: "min-height:44px;font-size:12.5px",
+                  text: "← Zurück zur Profil-Übersicht",
+                  onClick: () => {
+                    pinBuffer = "";
+                    firstSetupPin = "";
+                    statusMsg = "";
+                    currentStep = "overview";
+                    renderCard();
+                  }
+                })
+              ])
+            );
+          }
+
+          // Verständlicher Recovery-Hinweis bei vergessener PIN
+          const recoveryToggle = tpElClient("button", {
+            type: "button",
+            className: "btn",
+            style: "width:100%;min-height:44px;justify-content:space-between;font-size:12px;color:var(--muted);background:rgba(255,255,255,0.02)",
+            onClick: () => {
+              recoveryOpen = !recoveryOpen;
+              renderCard();
+            }
+          }, [
+            tpElClient("span", { text: "❓ FSK-PIN vergessen? (Wiederherstellungs-Hinweis)" }),
+            tpElClient("span", { text: recoveryOpen ? "▲" : "▼" })
+          ]);
+          bodyChildren.push(recoveryToggle);
+
+          if (recoveryOpen) {
+            bodyChildren.push(
+              tpElClient("div", {
+                style: "margin-top:8px;padding:11px 12px;border-radius:10px;background:rgba(245,158,11,0.10);border:1px solid rgba(245,158,11,0.35);font-size:12px;color:var(--text);line-height:1.5"
+              }, [
+                tpElClient("div", {
+                  style: "font-weight:800;margin-bottom:4px",
+                  text: "So setzt du eine vergessene FSK-PIN sicher zurück:"
+                }),
+                tpElClient("div", {
+                  style: "color:var(--muted);margin-bottom:8px",
+                  text: "Die FSK-PIN wird ausschließlich als kryptografischer Hash lokal auf diesem Gerät gespeichert. Wenn du die PIN vergessen hast, melde dich über dein Telegram-Konto kurz ab und neu an — dabei wird die lokale PIN-Sperre aufgehoben, während dein verschlüsselter Katalog, deine Merkliste und dein Wiedergabe-Fortschritt erhalten bleiben."
+                }),
+                tpElClient("button", {
+                  type: "button",
+                  className: "btn danger",
+                  style: "min-height:44px;width:100%;justify-content:center;font-size:12.5px;font-weight:700",
+                  text: "🔄 Abmelden & lokale FSK-PIN zurücksetzen",
+                  onClick: async () => {
+                    const okReset = typeof showCustomConfirm === "function"
+                      ? await showCustomConfirm(
+                          "Möchtest du dich abmelden und die lokale FSK-PIN auf diesem Gerät zurücksetzen? Nach dem erneuten Login sind dein Katalog und dein Wiedergabe-Fortschritt wieder verfügbar.",
+                          "Abmelden & PIN zurücksetzen"
+                        )
+                      : true;
+                    if (!okReset) return;
+                    persistHouseholdProfileStateClient(getDefaultHouseholdProfileStateClient());
+                    closeHouseholdProfilePinModalClient(false);
+                    updateHeaderProfileBadgeDomClient();
+                    if (typeof logoutWebSession === "function") {
+                      logoutWebSession();
+                    } else {
+                      refreshAllViewsAfterProfileChangeClient();
+                    }
+                    if (typeof showHudToast === "function") {
+                      showHudToast("✅ Lokale FSK-PIN wurde zurückgesetzt. Bitte neu anmelden.");
+                    }
+                  }
+                })
+              ])
+            );
+          }
+
+          card.replaceChildren(...bodyChildren);
+          if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
+            invalidateSpatialVisibleFocusablesCache();
+          }
+          if (typeof syncTelegramBackButtonClient === "function") {
+            syncTelegramBackButtonClient();
+          }
+          setTimeout(() => {
+            const firstTarget = document.getElementById("tpPinKey_1") ||
+              document.getElementById("tpProfileUnlockStandardBtn") ||
+              document.getElementById("tpProfileActivateKidsBtn") ||
+              document.getElementById("tpProfilePinCloseBtn");
+            if (!firstTarget || !firstTarget.isConnected) return;
+            if (typeof shouldUseAutoSpatialFocusClient === "function" && shouldUseAutoSpatialFocusClient() && typeof jumpSpatialFocus === "function") {
+              jumpSpatialFocus(firstTarget, false);
+            } else if (typeof firstTarget.focus === "function") {
+              try { firstTarget.focus({ preventScroll: true }); } catch (_e) {}
+            }
+          }, 25);
+        };
+
+        // Physische Tastatur (Ziffern 0-9, Backspace, Enter, Escape) unterstützen
+        _tpPinModalKeydownHandler = (ev) => {
+          if (!document.getElementById("tpProfilePinModalOverlay")) return;
+          const k = String(ev.key || "");
+          if (k === "Escape") {
+            ev.preventDefault();
+            ev.stopPropagation();
+            closeHouseholdProfilePinModalClient(true);
+            return;
+          }
+          if (currentStep === "overview") return;
+          if (/^[0-9]$/.test(k)) {
+            ev.preventDefault();
+            ev.stopPropagation();
+            const btn = document.getElementById("tpPinKey_" + k);
+            if (btn && !btn.disabled) btn.click();
+          } else if (k === "Backspace") {
+            ev.preventDefault();
+            ev.stopPropagation();
+            const delBtn = document.getElementById("tpPinKey_del");
+            if (delBtn && !delBtn.disabled) delBtn.click();
+          } else if (k === "Enter") {
+            const active = document.activeElement;
+            if (!active || !active.id || !active.id.startsWith("tpPinKey_")) {
+              ev.preventDefault();
+              ev.stopPropagation();
+              const okBtn = document.getElementById("tpPinKey_ok");
+              if (okBtn && !okBtn.disabled) okBtn.click();
+            }
+          }
+        };
+        window.addEventListener("keydown", _tpPinModalKeydownHandler, true);
+
+        document.body.appendChild(overlay);
+        renderCard();
+      }
+
+      if (typeof window !== "undefined") {
+        window.getActiveHouseholdProfileClient = getActiveHouseholdProfileClient;
+        window.isKidsProfileActiveClient = isKidsProfileActiveClient;
+        window.getActiveProfileMaxFskClient = getActiveProfileMaxFskClient;
+        window.getActiveProfileCacheTagClient = getActiveProfileCacheTagClient;
+        window.parseStrictFskAgeClient = parseStrictFskAgeClient;
+        window.resolveFskAgeForMediaClient = resolveFskAgeForMediaClient;
+        window.isMediaAllowedByActiveProfileClient = isMediaAllowedByActiveProfileClient;
+        window.getKidsProfileBlockReasonClient = getKidsProfileBlockReasonClient;
+        window.filterMediaListByActiveProfileClient = filterMediaListByActiveProfileClient;
+        window.isMediaTombstonedClient = isMediaTombstonedClient;
+        window.filterMediaListSafeClient = filterMediaListSafeClient;
+        window.scrubBlockedDeepLinkUrlParamsClient = scrubBlockedDeepLinkUrlParamsClient;
+        window.notifyKidsProfileBlockedMediaClient = notifyKidsProfileBlockedMediaClient;
+        window.enforceActiveProfileOnCurrentViewClient = enforceActiveProfileOnCurrentViewClient;
+        window.updateHeaderProfileBadgeDomClient = updateHeaderProfileBadgeDomClient;
+        window.openHouseholdProfilePinModalClient = openHouseholdProfilePinModalClient;
+        window.closeHouseholdProfilePinModalClient = closeHouseholdProfilePinModalClient;
+      }
+
+      // Header-Profil-Badge beim Laden sofort einhängen
+      if (typeof document !== "undefined") {
+        if (document.readyState === "loading") {
+          document.addEventListener("DOMContentLoaded", () => {
+            try { updateHeaderProfileBadgeDomClient(); } catch (_e) {}
+          }, { once: true });
+        } else {
+          setTimeout(() => {
+            try { updateHeaderProfileBadgeDomClient(); } catch (_e) {}
+          }, 0);
+        }
+      }
+

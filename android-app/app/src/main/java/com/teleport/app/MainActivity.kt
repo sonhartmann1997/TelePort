@@ -2243,10 +2243,12 @@ class MainActivity : Activity() {
                         return@withContext
                     }
 
-                    // Save D-Pad focus before transitioning to isolated :player process
+                    // Save D-Pad focus & aggressively release offscreen posters/trailer iframes before :player allocates MediaCodec RAM
                     evaluateJsOnTrustedOrigin(
-                        "window.__saveFocusBeforeStreamClient&&window.__saveFocusBeforeStreamClient();"
+                        "window.__saveFocusBeforeStreamClient&&window.__saveFocusBeforeStreamClient();" +
+                            "window.__tpTrimMemoryFromNativeClient&&window.__tpTrimMemoryFromNativeClient(true);"
                     )
+                    TeleportImageCache.trimMemory(this@MainActivity)
                     val playbackToken = PlaybackSessionBridgeService.registerPlaybackPayload(resolvedNativePayload)
                     lastPlayedMediaId = mediaId
                     lastPlayedProfileId = profileId
@@ -2858,11 +2860,23 @@ class MainActivity : Activity() {
     @Suppress("DEPRECATION")
     override fun onTrimMemory(level: Int) {
         super.onTrimMemory(level)
-        if (level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW && ::webView.isInitialized) {
+        if (level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_MODERATE || level == ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN) {
             try {
-                // Nur RAM-Cache freigeben (für 1-GB Fire TV / Android TV Sticks), Disk-Cache bleibt erhalten
-                webView.clearCache(false)
                 TeleportImageCache.trimMemory(this)
+            } catch (_e: Exception) {}
+        }
+        if (::webView.isInitialized && (level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW || level == ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN)) {
+            try {
+                // Note: TRIM_MEMORY_RUNNING_CRITICAL (15) < TRIM_MEMORY_UI_HIDDEN (20) < TRIM_MEMORY_MODERATE (60)
+                val isCritical = level == ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL ||
+                    level >= ComponentCallbacks2.TRIM_MEMORY_MODERATE
+                if (level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW) {
+                    // Nur RAM-Cache freigeben (für 1-GB Fire TV / Android TV Sticks), Disk-Cache bleibt erhalten
+                    webView.clearCache(false)
+                }
+                evaluateJsOnTrustedOrigin(
+                    "window.__tpTrimMemoryFromNativeClient&&window.__tpTrimMemoryFromNativeClient(${if (isCritical) "true" else "false"});"
+                )
             } catch (_e: Exception) {}
         }
     }

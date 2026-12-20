@@ -745,6 +745,7 @@
           if (closeTopOverlayForBack(document.getElementById("tpMtprotoLoginModalOverlay"), "#tpLoginCloseBtn, .btn.close-slate")) return;
           if (closeTopOverlayForBack(document.getElementById("tpBotNotStartedModal"), ".btn.close-slate")) return;
           if (closeTopOverlayForBack(document.getElementById("tpVaultOpenBrowserModal"), ".btn.close-slate")) return;
+          if (closeTopOverlayForBack(document.getElementById("tpIosWebStreamGuardModal"), "#tpIosGuardCloseBtn, .btn.close-slate")) return;
           if (closeTopOverlayForBack(document.getElementById("tpWebCodecHintOverlay"), ".btn.close-slate")) return;
           if (closeTopOverlayForBack(document.getElementById("tpWebStreamPlayerOverlay"), "#tpWebStreamCloseBtn")) return;
           if (closeTopOverlayForBack(

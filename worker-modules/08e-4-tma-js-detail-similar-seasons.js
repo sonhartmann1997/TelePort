@@ -131,6 +131,9 @@
             }
           }
           if (!isSameActiveDetail()) return;
+          if (typeof window.filterMediaListSafeClient === "function") {
+            items = window.filterMediaListSafeClient(items, targetNormType);
+          }
           if (items.length === 0) {
             if (wrap) wrap.style.display = "none";
             return;
@@ -143,11 +146,11 @@
               ? "s"
               : ((it.media_type === "movie" || it.media_type === "m" || it.type === "m" || it.typeCode === "m") ? "m" : type);
             const itemTitle = String(it.title || it.name || "Titel").trim();
-            const fbSvg = buildPosterFallbackSvg(itemTitle, tc === "s");
+            const yearStr = String(it.release_date || it.first_air_date || "").slice(0, 4);
+            const fbSvg = buildPosterFallbackSvg(itemTitle, tc === "s", yearStr);
             const resolvedSim = resolveTmdbImageUrl(typeof pickTmdbPosterRawClient === "function" ? pickTmdbPosterRawClient(it) : (it.poster_path || it.poster || it.poster_url || it.external_poster_url || ""), simPosterSize);
             const simPoster = resolvedSim || fbSvg;
             const voteStr = it.vote_average ? Number(it.vote_average).toFixed(1) : "";
-            const yearStr = String(it.release_date || it.first_air_date || "").slice(0, 4);
             const typeWord = tc === "s" ? "Serie" : "Film";
             const subParts = [voteStr, yearStr, typeWord].filter(Boolean).join(" · ");
             return '<div class="detail-sim-card" role="button" tabindex="0" data-card-title="' + esc(itemTitle) + '" onclick="saveLastClosedDetailItemClient();openDetails(\\'' + tc + '\\',' + Number(it.id) + ')" onkeydown="if(event.key===\\'Enter\\'||event.key===\\' \\'||event.key===\\'Select\\'||event.keyCode===23){event.preventDefault();event.stopPropagation();saveLastClosedDetailItemClient();openDetails(\\'' + tc + '\\',' + Number(it.id) + ');}">' +
@@ -206,7 +209,10 @@
             }
           }
           if (!track.isConnected || !state.activeDetails || !state.activeDetails.collection || String(state.activeDetails.collection.id) !== String(colId) || String(state.activeDetails.id) !== String(currentMovieId)) return;
-          const items = Array.isArray(r?.items) ? r.items : [];
+          const rawColItems = Array.isArray(r?.items) ? r.items : [];
+          const items = typeof window.filterMediaListSafeClient === "function"
+            ? window.filterMediaListSafeClient(rawColItems, "m")
+            : rawColItems;
           if (items.length <= 1) {
             if (wrap) wrap.style.display = "none";
             return;
@@ -218,11 +224,11 @@
             const tc = (it.media_type === "tv" || it.media_type === "s" || it.type === "s" || it.typeCode === "s") ? "s" : "m";
             const itemTitle = String(it.title || it.name || "Titel").trim();
             const isCurPart = String(it.id) === String(currentMovieId);
-            const fbSvg = buildPosterFallbackSvg(itemTitle, tc === "s");
+            const yearStr = String(it.release_date || it.first_air_date || "").slice(0, 4);
+            const fbSvg = buildPosterFallbackSvg(itemTitle, tc === "s", yearStr);
             const resolvedCol = resolveTmdbImageUrl(typeof pickTmdbPosterRawClient === "function" ? pickTmdbPosterRawClient(it) : (it.poster_path || it.poster || it.poster_url || it.external_poster_url || ""), colPosterSize);
             const colPoster = resolvedCol || fbSvg;
             const voteStr = it.vote_average ? ("★ " + Number(it.vote_average).toFixed(1)) : "";
-            const yearStr = String(it.release_date || it.first_air_date || "").slice(0, 4);
             const subParts = [yearStr, voteStr].filter(Boolean).join(" · ");
             const colCardActionJs = isCurPart
               ? 'scrollDetailModalToHeroStageTopClient()'
@@ -1093,8 +1099,12 @@
 
         const only4kQuick = Boolean(s.quickFilter4k);
         const onlyDeQuick = Boolean(s.quickFilterDe);
+        const kidsProfileActive = typeof window.isKidsProfileActiveClient === "function" && window.isKidsProfileActiveClient();
+        const hasTombstonesSet = window._tpDeletedMediaIdsSet instanceof Set && window._tpDeletedMediaIdsSet.size > 0;
 
         const hasAnyFilter = Boolean(
+          kidsProfileActive ||
+          hasTombstonesSet ||
           !showUnreleased ||
           only4kQuick ||
           onlyDeQuick ||
@@ -1108,6 +1118,16 @@
         if (!hasAnyFilter) return null;
 
         return (entry, entryTc) => {
+          if (!entry || entry.is_deleted) return false;
+          if (hasTombstonesSet) {
+            const mId = String(entry.media_id || ((entryTc === "s" ? "tv_" : "m_") + String(entry.tmdb_id || "")));
+            if (window._tpDeletedMediaIdsSet.has(mId)) return false;
+          }
+          if (kidsProfileActive && typeof window.isMediaAllowedByActiveProfileClient === "function") {
+            if (!window.isMediaAllowedByActiveProfileClient(entry, entryTc, entry.tmdb_id)) {
+              return false;
+            }
+          }
           const meta = (entry && entry.meta && typeof entry.meta === "object") ? entry.meta : {};
           if (only4kQuick && !entryMatchesQuick4kClient(entry)) {
             return false;
@@ -1215,9 +1235,12 @@
           (!bypass && state && state.settings && state.settings.onlyVipStreams)
         );
         const curViewMode = String((state && state.mode) || "trend").toLowerCase();
+        const curProfileTag = typeof window.getActiveProfileCacheTagClient === "function"
+          ? window.getActiveProfileCacheTagClient()
+          : "std";
         const curFilterHash = bypass
-          ? "bypass"
-          : (typeof buildClientFilterHashForCacheClient === "function" ? buildClientFilterHashForCacheClient(true) : "def");
+          ? ("bypass:" + curProfileTag)
+          : (typeof buildClientFilterHashForCacheClient === "function" ? buildClientFilterHashForCacheClient(true) : ("def:" + curProfileTag));
         const discoverCacheKey = [
           rawEntries.length,
           targetTc,
@@ -1225,6 +1248,7 @@
           curViewMode,
           String(sort || "default"),
           requirePlayableSources ? "1" : "0",
+          curProfileTag,
           curFilterHash
         ].join("|");
 
@@ -1392,7 +1416,11 @@
         }
 
         const localCountKey = typeof getLocalTeleportCatalogCountClient === "function" ? getLocalTeleportCatalogCountClient() : 0;
-        const filterSig = bypass ? "bypass" : JSON.stringify({
+        const searchProfileTag = typeof window.getActiveProfileCacheTagClient === "function"
+          ? window.getActiveProfileCacheTagClient()
+          : "std";
+        const filterSig = bypass ? ("bypass:" + searchProfileTag) : JSON.stringify({
+          p: searchProfileTag,
           g: activeGenreIdStr,
           vip: requirePlayableSources,
           q4k: Boolean(state && state.settings && state.settings.quickFilter4k),
@@ -1404,7 +1432,7 @@
           ie: (state && state.settings && state.settings.includedEras) || [],
           ee: (state && state.settings && state.settings.excludedEras) || []
         });
-        const cacheKey = [localCountKey, q.toLowerCase(), mediaTypeFilter, sortMode, filterSig].join("|");
+        const cacheKey = [localCountKey, q.toLowerCase(), mediaTypeFilter, sortMode, searchProfileTag, filterSig].join("|");
         let entries = null;
         if (_tpV1SearchResultCache.key === cacheKey && Array.isArray(_tpV1SearchResultCache.entries)) {
           entries = _tpV1SearchResultCache.entries;
@@ -1573,60 +1601,17 @@
       }
       window.entryMatchesQuickGermanClient = entryMatchesQuickGermanClient;
 
-      // 1-Tap-Filter-Pills direkt unter der Suche (VIP-Streams, Filme, Serien, 4K, Deutsch) — 100 % sichere DOM-Nodes (kein .innerHTML)
+      // Synchronisiert die nahtlos in .floating-filter-bar integrierten 4K-/Deutsch-Schnellfilter + Topbar-Zähler
       function renderQuickFilterPillsBarClient() {
-        const bar = document.getElementById("tpQuickFilterPillsBar");
-        if (!bar) return;
-        const shouldShowBar = Boolean(state && (state.currentView === "discover" || state.isSearchMode));
-        bar.classList.toggle("is-hidden", !shouldShowBar);
-        if (!shouldShowBar) return;
-        const s = (state && state.settings && typeof state.settings === "object") ? state.settings : {};
-        const showVipPill = typeof canDisplayVipGreenDotClient === "function"
-          ? canDisplayVipGreenDotClient()
-          : (typeof isCurrentUserVip === "function" && isCurrentUserVip());
-        const isMoviesActive = state.isSearchMode
-          ? (state.searchScope === "movie" || state.searchScope === "m")
-          : (state.currentView === "discover" && state.type === "m");
-        const isSeriesActive = state.isSearchMode
-          ? (state.searchScope === "series" || state.searchScope === "tv" || state.searchScope === "s")
-          : (state.currentView === "discover" && state.type === "s");
-        const pillsDef = [];
-        if (showVipPill) {
-          pillsDef.push({
-            id: "vip",
-            label: "VIP-Streams",
-            active: Boolean(s.onlyVipStreams),
-            extraClass: "is-vip-pill",
-            hasDot: true
-          });
+        const fm = document.getElementById("floatingFilterMount");
+        if (fm && typeof buildFloatingFilterBarHtml === "function" && typeof tpMountSafeTemplateClient === "function") {
+          tpMountSafeTemplateClient(fm, buildFloatingFilterBarHtml());
+        } else if (typeof syncTopBarFilterIndicatorsClient === "function") {
+          syncTopBarFilterIndicatorsClient();
         }
-        pillsDef.push(
-          { id: "movies", label: "Filme", active: Boolean(isMoviesActive) },
-          { id: "series", label: "Serien", active: Boolean(isSeriesActive) },
-          { id: "4k", label: "4K", active: Boolean(s.quickFilter4k) },
-          { id: "de", label: "Deutsch", active: Boolean(s.quickFilterDe) }
-        );
-        const frag = document.createDocumentFragment();
-        for (let i = 0; i < pillsDef.length; i++) {
-          const p = pillsDef[i];
-          const cls = "tp-qf-pill" + (p.active ? " is-active" : "") + (p.extraClass ? (" " + p.extraClass) : "");
-          const children = [];
-          if (p.hasDot) {
-            children.push(tpElClient("span", { "class": "tp-qf-pill-dot", "aria-hidden": "true" }));
-          }
-          children.push(tpElClient("span", { text: p.label }));
-          const btn = tpElClient("button", {
-            type: "button",
-            "class": cls,
-            "data-qf-id": p.id,
-            "aria-pressed": p.active ? "true" : "false"
-          }, children);
-          btn.addEventListener("click", () => {
-            toggleQuickFilterPillClient(p.id);
-          });
-          frag.appendChild(btn);
+        if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
+          invalidateSpatialVisibleFocusablesCache();
         }
-        bar.replaceChildren(frag);
       }
       window.renderQuickFilterPillsBarClient = renderQuickFilterPillsBarClient;
 
@@ -2347,6 +2332,12 @@
         });
         if (s.onlyVipStreams && isCurrentUserVip()) {
           chips.push('<span class="detail-active-filter-chip muted">' + uiIcoClient("star", "ui-ico-xs") + 'Nur Streams</span>');
+        }
+        if (s.quickFilter4k) {
+          chips.push('<span class="detail-active-filter-chip muted">4K</span>');
+        }
+        if (s.quickFilterDe) {
+          chips.push('<span class="detail-active-filter-chip muted">Deutsch</span>');
         }
         return chips.slice(0, 6).join("");
       }

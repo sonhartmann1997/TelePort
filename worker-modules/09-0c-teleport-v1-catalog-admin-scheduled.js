@@ -531,8 +531,9 @@
         : String(env?.TMDB_BEARER_TOKEN || env?.TMDB_API_KEY || env?.TMDB_KEY || "").trim()
     );
 
-    return tpV1JsonResponse(request, url, env, {
+    const vaultConfigPayload = {
       ok: true,
+      db_epoch_id: String(caller.db_epoch_id || ""),
       tg_api_configured: tgApiConfigured,
       tmdb_configured: tmdbConfigured,
       api_id: tgApiConfigured ? parsedApiId : null,
@@ -545,6 +546,42 @@
       client_api_version: Number(meta?.client_api_version || 1),
       min_supported_app_version: String(meta?.min_supported_app_version || "1.0.0"),
       current_key_version: Number(meta?.current_key_version || caller.current_key_version || 1),
+    };
+    const vaultCfgEtag = `"tp-vcfg-${(
+      await tpV1Sha256Hex(
+        [
+          vaultConfigPayload.db_epoch_id,
+          vaultConfigPayload.tg_api_configured ? "1" : "0",
+          vaultConfigPayload.tmdb_configured ? "1" : "0",
+          String(vaultConfigPayload.api_id || ""),
+          vaultConfigPayload.active_bot_username,
+          vaultConfigPayload.admin_ed25519_pubkey,
+          vaultConfigPayload.beacon_chat_id,
+          String(vaultConfigPayload.client_api_version),
+          vaultConfigPayload.min_supported_app_version,
+          String(vaultConfigPayload.current_key_version),
+        ].join("|")
+      )
+    ).slice(0, 20)}"`;
+    const ifNoneMatchCfg = String(request.headers.get("If-None-Match") || "").trim();
+    if (
+      ifNoneMatchCfg &&
+      ifNoneMatchCfg
+        .split(",")
+        .map((t) => t.trim().replace(/^W\//i, ""))
+        .includes(vaultCfgEtag)
+    ) {
+      return new Response(null, {
+        status: 304,
+        headers: tpV1BuildHeaders(request, url, env, {
+          ETag: vaultCfgEtag,
+          "Cache-Control": "private, max-age=30, must-revalidate",
+        }),
+      });
+    }
+    return tpV1JsonResponse(request, url, env, vaultConfigPayload, 200, {
+      ETag: vaultCfgEtag,
+      "Cache-Control": "private, max-age=30, must-revalidate",
     });
   }
 
@@ -2236,20 +2273,48 @@ async function runTeleportV1ScheduledTick(event, env, ctx) {
   }
   if (!rawDb) return;
 
-  // 1. V1.5 Paced Airlock + Self-Heal Replication (at most 1 step per cron tick, 0 sleep, fast exit with 0 writes when empty)
-  try {
-    const airlockRes = await tpV15RunAirlockReplicationStep(rawDb, env);
-    if (!airlockRes?.processed && airlockRes?.reason === "QUEUE_EMPTY") {
-      await tpV15RunSelfHealReplicationStep(rawDb, env);
+  // 1. V1.5 Paced Airlock + Self-Heal Replication (at most 1 step per cron tick, 0 sleep, 1 combined D1 read & 0 writes when empty)
+  const replNow = Date.now();
+  const replInCooldown =
+    replNow < tpV15ReplicationFloodUntilMs ||
+    (tpV15LastReplicationAtMs > 0 && replNow - tpV15LastReplicationAtMs < TP_V15_REPLICATION_MIN_PACE_MS);
+  if (!replInCooldown) {
+    try {
+      let hasAirlock = true;
+      let hasSelfHeal = true;
+      try {
+        if (typeof countD1Subrequest === "function") countD1Subrequest();
+        const qProbe = await rawDb
+          .prepare(
+            "SELECT EXISTS(SELECT 1 FROM community_ingest_queue WHERE status = 'pending_clone') AS has_airlock, EXISTS(SELECT 1 FROM replication_jobs WHERE status = 'pending') AS has_selfheal"
+          )
+          .first();
+        if (qProbe) {
+          hasAirlock = Number(qProbe.has_airlock || 0) === 1;
+          hasSelfHeal = Number(qProbe.has_selfheal || 0) === 1;
+        }
+      } catch (probeErr) {
+        // Fallback to individual step queries if a minimal schema omits one of the queue tables
+        void probeErr;
+      }
+
+      if (hasAirlock) {
+        const airlockRes = await tpV15RunAirlockReplicationStep(rawDb, env);
+        if (!airlockRes?.processed && airlockRes?.reason === "QUEUE_EMPTY" && hasSelfHeal) {
+          await tpV15RunSelfHealReplicationStep(rawDb, env);
+        }
+      } else if (hasSelfHeal) {
+        await tpV15RunSelfHealReplicationStep(rawDb, env);
+      }
+    } catch (err) {
+      console.warn(
+        "[tpV1Scheduled] Replication step failed:",
+        tpV1RedactBotToken(
+          err?.message || String(err),
+          String(env?.BOT_TOKEN || env?.TELEGRAM_BOT_TOKEN || "")
+        )
+      );
     }
-  } catch (err) {
-    console.warn(
-      "[tpV1Scheduled] Replication step failed:",
-      tpV1RedactBotToken(
-        err?.message || String(err),
-        String(env?.BOT_TOKEN || env?.TELEGRAM_BOT_TOKEN || "")
-      )
-    );
   }
 
   // 2. Daily D1 hygiene cleanup (strictly 0 D1 writes outside 03:00-03:09 UTC window or when no expired rows exist)

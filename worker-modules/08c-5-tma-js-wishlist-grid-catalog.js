@@ -861,9 +861,14 @@
           typeof isCurrentUserVip === "function" &&
           isCurrentUserVip()
         );
-        const sourceList = (isVipDiscoverHero && Array.isArray(state.vipHeroHighlights) && state.vipHeroHighlights.length >= 2)
+        const rawSourceList = (isVipDiscoverHero && Array.isArray(state.vipHeroHighlights) && state.vipHeroHighlights.length >= 2)
           ? state.vipHeroHighlights
           : (itemsList || []);
+        const sourceList = typeof window.filterMediaListSafeClient === "function"
+          ? window.filterMediaListSafeClient(rawSourceList, state.type || "m")
+          : (typeof window.filterMediaListByActiveProfileClient === "function"
+              ? window.filterMediaListByActiveProfileClient(rawSourceList, state.type || "m")
+              : rawSourceList);
         const withBackdrop = sourceList.filter(i => i && (i.backdrop_path || i.poster_path || i.external_poster_url || i.poster || i.poster_url || i.backdrop || i.backdrop_url));
         if (state.isSearchMode) {
           // Bei Suchergebnissen exakte Relevanz-Reihenfolge der besten Treffer (ab 2 Treffern, bis zu 6 Slides)
@@ -911,20 +916,53 @@
       const LAZY_POSTER_FALLBACK_SVG =
         "data:image/svg+xml;utf8,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 width=%22300%22 height=%22450%22 viewBox=%220 0 300 450%22%3E%3Crect width=%22300%22 height=%22450%22 fill=%22%230f172a%22/%3E%3Ctext x=%22150%22 y=%22225%22 fill=%22%2364748b%22 font-family=%22sans-serif%22 font-size=%2216%22 text-anchor=%22middle%22%3EKein Poster%3C/text%3E%3C/svg%3E";
 
-      function buildPosterFallbackSvg(titleText, isSeriesOrLabel) {
+      function buildPosterFallbackSvg(titleText, isSeriesOrLabel, yearText) {
+        const isSeries = isSeriesOrLabel === true || String(isSeriesOrLabel || "").trim().toUpperCase().startsWith("SER");
         const safeLabel = (typeof isSeriesOrLabel === "string" && isSeriesOrLabel.trim())
-          ? isSeriesOrLabel.trim().slice(0, 12).toUpperCase()
-          : (isSeriesOrLabel ? "SERIE" : "FILM");
-        const cleanTitle = String(titleText || "Kein Poster")
+          ? isSeriesOrLabel.replace(/[<>&"']/g, "").trim().slice(0, 12).toUpperCase()
+          : (isSeries ? "SERIE" : "FILM");
+        const cleanTitleRaw = String(titleText || "Kein Poster")
           .replace(/[<>&"']/g, "")
-          .trim()
-          .slice(0, 26);
+          .replace(/\\s+/g, " ")
+          .trim() || "Kein Poster";
+        const cleanYearMatch = String(yearText || "").match(/\\b(19\\d{2}|20\\d{2})\\b/);
+        const cleanYear = cleanYearMatch ? cleanYearMatch[1] : "";
+        const words = cleanTitleRaw.split(" ");
+        const lines = [];
+        let cur = "";
+        for (let i = 0; i < words.length; i++) {
+          const w = words[i].slice(0, 18);
+          const candidate = cur ? (cur + " " + w) : w;
+          if (candidate.length <= 18) {
+            cur = candidate;
+          } else {
+            if (cur) lines.push(cur);
+            cur = w;
+            if (lines.length >= 2) break;
+          }
+        }
+        if (cur && lines.length < 3) lines.push(cur);
+        if (lines.length === 0) lines.push("Kein Poster");
+        if (lines.length === 3 && cleanTitleRaw.length > lines.join(" ").length) {
+          lines[2] = lines[2].slice(0, 16) + "…";
+        }
+        const mediaIconSvg = isSeries
+          ? '<g transform="translate(122,102)" fill="none" stroke="#94a3b8" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="10" width="48" height="34" rx="5"/><path d="M18 4l10 6 10-6"/><path d="M18 50h20"/></g>'
+          : '<g transform="translate(122,102)" fill="none" stroke="#94a3b8" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><rect x="6" y="8" width="44" height="38" rx="4"/><path d="M16 8v38M40 8v38M6 18h10M6 27h10M6 36h10M40 18h10M40 27h10M40 36h10M16 27h24"/></g>';
+        const titleBaseY = lines.length === 1 ? 236 : (lines.length === 2 ? 224 : 214);
+        const titleTspans = lines.map((ln, idx) =>
+          '<text x="150" y="' + (titleBaseY + idx * 24) + '" fill="#e2e8f0" font-family="system-ui,-apple-system,sans-serif" font-size="17" font-weight="700" letter-spacing="-0.2" text-anchor="middle">' + ln + '</text>'
+        ).join("");
+        const yearY = titleBaseY + lines.length * 24 + 12;
+        const metaLine = [safeLabel, cleanYear].filter(Boolean).join(" · ");
         const svg = '<svg xmlns="http://www.w3.org/2000/svg" width="300" height="450" viewBox="0 0 300 450">' +
-          '<defs><linearGradient id="bg" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="#0f172a"/><stop offset="100%" stop-color="#1e293b"/></linearGradient></defs>' +
+          '<defs><linearGradient id="bg" x1="0" y1="0" x2="0.4" y2="1"><stop offset="0%" stop-color="#111827"/><stop offset="55%" stop-color="#0f172a"/><stop offset="100%" stop-color="#090d16"/></linearGradient></defs>' +
           '<rect width="300" height="450" fill="url(#bg)"/>' +
-          '<rect x="95" y="160" width="110" height="28" rx="6" fill="rgba(56,189,248,0.16)" stroke="rgba(56,189,248,0.45)"/>' +
-          '<text x="150" y="179" fill="#7dd3fc" font-family="sans-serif" font-size="12" font-weight="700" text-anchor="middle">' + safeLabel + '</text>' +
-          '<text x="150" y="230" fill="#e2e8f0" font-family="sans-serif" font-size="15" font-weight="700" text-anchor="middle">' + (cleanTitle || "Kein Poster") + '</text>' +
+          '<rect x="14" y="14" width="272" height="422" rx="12" fill="none" stroke="rgba(148,163,184,0.16)" stroke-width="1"/>' +
+          mediaIconSvg +
+          '<line x1="118" y1="184" x2="182" y2="184" stroke="rgba(148,163,184,0.22)" stroke-width="1"/>' +
+          titleTspans +
+          '<text x="150" y="' + yearY + '" fill="#94a3b8" font-family="system-ui,-apple-system,sans-serif" font-size="12" font-weight="600" letter-spacing="1.4" text-anchor="middle">' + metaLine + '</text>' +
           '</svg>';
         return "data:image/svg+xml;charset=utf-8," + encodeURIComponent(svg);
       }
@@ -1212,7 +1250,8 @@
           }
         }
         if (!isCastPhoto && typeof buildPosterFallbackSvg === "function") {
-          const fbSvg = buildPosterFallbackSvg((meta && meta.title) || img.getAttribute("alt") || "", (meta && meta.typeCode === "s"));
+          const fbYear = (meta && meta.year) || img.getAttribute("data-cover-year") || "";
+          const fbSvg = buildPosterFallbackSvg((meta && meta.title) || img.getAttribute("alt") || "", (meta && meta.typeCode === "s"), fbYear);
           img.classList.remove("is-poster-broken");
           img.classList.add("is-loaded");
           const wrap = img.closest ? img.closest(".card-poster-wrap") : null;
@@ -1361,51 +1400,97 @@
       }
 
       let _tvCoverPruneTimer = null;
+      function tpPruneOffscreenCoversImmediateClient(centerPageNum, keepRadiusOverride) {
+        const grid = document.getElementById("resultsGridContainer");
+        if (!grid) return 0;
+        const anchorPage = Math.max(1, Number(centerPageNum || state.visibleCatalogPage || state.page || 1));
+        const obs = ensureLazyCoverIntersectionObserverClient();
+        const imgs = grid.querySelectorAll("img.lazy-cover-img[data-page-num]");
+        let prunedCount = 0;
+        for (let i = 0; i < imgs.length; i++) {
+          const img = imgs[i];
+          const pNum = Number(img.getAttribute("data-page-num") || 0);
+          if (!pNum || Math.abs(pNum - anchorPage) <= keepRadiusOverride) continue;
+          const curSrcAttr = String(img.getAttribute("src") || "").trim();
+          const origSrc = img._origLazyCoverSrc || (curSrcAttr.startsWith("https://") ? curSrcAttr : "");
+          if (!origSrc || img.hasAttribute("data-lazy-src")) continue;
+          const parentCard = img.closest ? img.closest(".card") : null;
+          if (parentCard && parentCard.classList.contains("spatial-focus")) continue;
+          img._origLazyCoverSrc = origSrc;
+          img.setAttribute("data-lazy-src", origSrc);
+          img.classList.remove("is-loaded");
+          img.src = LAZY_POSTER_PLACEHOLDER_SVG;
+          prunedCount++;
+          if (_observedLazyCoverImgs) {
+            try { _observedLazyCoverImgs.delete(img); } catch (_e) {}
+          }
+          if (obs) {
+            try {
+              obs.observe(img);
+              if (_observedLazyCoverImgs) _observedLazyCoverImgs.add(img);
+            } catch (_e) {}
+          }
+        }
+        return prunedCount;
+      }
+
       function scheduleTvOffscreenCoverPruneClient(centerPageNum) {
+        const isUltraLowRamTv = Boolean(
+          (document.body && document.body.getAttribute("data-tv-profile") === "firetv") ||
+          (typeof navigator !== "undefined" && Number(navigator.deviceMemory || 0) > 0 && Number(navigator.deviceMemory || 0) <= 2)
+        );
         const isTvOrLite = Boolean(
-          document.body && (
+          isUltraLowRamTv ||
+          (document.body && (
             document.body.getAttribute("data-device") === "tv" ||
             document.body.getAttribute("data-perf") === "lite" ||
             document.body.classList.contains("perf-lite-mode")
-          )
+          ))
         );
-        const keepPageRadius = isTvOrLite ? 2 : 3;
+        const keepPageRadius = isUltraLowRamTv ? 1 : (isTvOrLite ? 2 : 3);
         const loadedSpan = (Number(state.page) || 1) - (Number(state.startPage) || 1);
         if (loadedSpan < keepPageRadius + 1) return;
         if (_tvCoverPruneTimer) clearTimeout(_tvCoverPruneTimer);
         _tvCoverPruneTimer = setTimeout(() => {
           _tvCoverPruneTimer = null;
-          const grid = document.getElementById("resultsGridContainer");
-          if (!grid) return;
-          const anchorPage = Math.max(1, Number(centerPageNum || state.visibleCatalogPage || state.page || 1));
-          const obs = ensureLazyCoverIntersectionObserverClient();
-          const imgs = grid.querySelectorAll("img.lazy-cover-img[data-page-num]");
-          for (let i = 0; i < imgs.length; i++) {
-            const img = imgs[i];
-            const pNum = Number(img.getAttribute("data-page-num") || 0);
-            if (!pNum || Math.abs(pNum - anchorPage) <= keepPageRadius) continue;
-            const curSrcAttr = String(img.getAttribute("src") || "").trim();
-            const origSrc = img._origLazyCoverSrc || (curSrcAttr.startsWith("https://") ? curSrcAttr : "");
-            if (!origSrc || img.hasAttribute("data-lazy-src")) continue;
-            const parentCard = img.closest ? img.closest(".card") : null;
-            if (parentCard && parentCard.classList.contains("spatial-focus")) continue;
-            img._origLazyCoverSrc = origSrc;
-            img.setAttribute("data-lazy-src", origSrc);
-            img.classList.remove("is-loaded");
-            img.src = LAZY_POSTER_PLACEHOLDER_SVG;
-            if (_observedLazyCoverImgs) {
-              try { _observedLazyCoverImgs.delete(img); } catch (_e) {}
-            }
-            if (obs) {
-              try {
-                obs.observe(img);
-                if (_observedLazyCoverImgs) _observedLazyCoverImgs.add(img);
-              } catch (_e) {}
-            }
-          }
+          tpPruneOffscreenCoversImmediateClient(centerPageNum, keepPageRadius);
         }, 260);
       }
       window.scheduleTvOffscreenCoverPruneClient = scheduleTvOffscreenCoverPruneClient;
+
+      window.__tpTrimMemoryFromNativeClient = function __tpTrimMemoryFromNativeClient(aggressive) {
+        try {
+          if (typeof stopHeroBackgroundVideoTeaserClient === "function") {
+            stopHeroBackgroundVideoTeaserClient(true);
+          }
+        } catch (_e) {}
+        try {
+          if (typeof stopDetailBackgroundVideoTeaserClient === "function") {
+            stopDetailBackgroundVideoTeaserClient(true);
+          }
+        } catch (_e) {}
+        try {
+          tpPruneOffscreenCoversImmediateClient(state.visibleCatalogPage || state.page || 1, aggressive ? 0 : 1);
+        } catch (_e) {}
+        if (aggressive) {
+          try {
+            if (typeof clientSimilarCache !== "undefined" && clientSimilarCache && typeof clientSimilarCache.clear === "function") {
+              clientSimilarCache.clear();
+            }
+            if (typeof clientSeasonCache !== "undefined" && clientSeasonCache && typeof clientSeasonCache.clear === "function") {
+              clientSeasonCache.clear();
+            }
+            if (typeof clientDetailsCache !== "undefined" && clientDetailsCache && clientDetailsCache.size > 12) {
+              const dropCount = clientDetailsCache.size - 12;
+              let dropped = 0;
+              for (const k of clientDetailsCache.keys()) {
+                clientDetailsCache.delete(k);
+                if (++dropped >= dropCount) break;
+              }
+            }
+          } catch (_e) {}
+        }
+      };
 
       let _tvLastScrollMoveTs = 0;
 

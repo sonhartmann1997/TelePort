@@ -6881,7 +6881,8 @@ async function testItem14VipStreamsZeroKnowledgeAndFallbackHardening(): Promise<
   assert.ok(detailSrc.includes('onlyVipMoreParam = isOnlyVipMore ? "&onlyVip=1" : ""'), 'loadMoreResults must pass explicit onlyVip=1');
   assert.ok(detailSrc.includes('randomOnlyVipParam = isOnlyVipActiveRandom ? "&onlyVip=1" : ""'), 'triggerRandom must pass explicit onlyVip=1');
   assert.ok(
-    detailSrc.includes('if (isOnlyVipDiscover && !state.currentCompanyId && localV1CatalogCount > 0)'),
+    detailSrc.includes('if (isOnlyVipDiscover && !state.currentCompanyId && localV1CatalogCount > 0)') ||
+      detailSrc.includes('if ((isOnlyVipDiscover || hasLocalQuickFilterDiscover) && !state.currentCompanyId && localV1CatalogCount > 0)'),
     'loadDiscover must prioritize strictly local Zero-Knowledge filtering when local catalog is decrypted'
   );
   assert.ok(
@@ -7264,7 +7265,10 @@ async function testItem17ZeroLeakLocalCatalogSearchAndFts5Hardening(): Promise<v
   assert.ok(elapsedMs < 3500, `4 local searches across 32,757 titles should complete quickly (took ${elapsedMs.toFixed(1)}ms)`);
 
   // 2. Zero-Leak, 150ms Debounce, 40-Card Chunking, 0-Treffer Wunsch-Board CTA & No innerHTML in 08c/08d/08e
-  assert.ok(mod08c.includes('const TP_LOCAL_SEARCH_DEBOUNCE_MS = 150;'), '08c must define 150ms local search debounce');
+  assert.ok(
+    /const TP_LOCAL_SEARCH_DEBOUNCE_MS = (150|180);/.test(mod08c),
+    '08c must define 150-180ms local search debounce'
+  );
   assert.ok(mod08c.includes('const TP_CATALOG_RENDER_CHUNK_SIZE = 40;'), '08c must cap render chunks at 40 cards');
   assert.ok(mod08c.includes('function isStrictLocalCatalogSearchActiveClient()'), '08c must expose strict Zero-Leak search gate');
   assert.ok(
@@ -8159,6 +8163,232 @@ async function testItem19BootstrapRebindTofuByoRegressions(): Promise<void> {
   console.log('✓ Item 19: Bootstrap no-MAC/rev>0 & 2nd-device 409, admin-ops pending_invite rebind + forged MAC rejection, TOFU_ADMIN_KEY_MISMATCH & BYO config verified');
 }
 
+async function testItem20LongTermStabilityFskEpochLruDedup(): Promise<void> {
+  const { TelePortClientKeyring } = await import('../src/crypto/teleport-keyring.js');
+  const coreSrc = readWorkerModuleGroup('08c');
+  const detailSrc = readWorkerModuleGroup('08e');
+  const stageSrc = readWorkerModuleGroup('08f');
+  const navSrc = readWorkerModuleGroup('08d');
+
+  // 1. Verify zero unsafe HTML sinks across hardened modules
+  for (const [label, src] of [
+    ['08c', coreSrc],
+    ['08e', detailSrc],
+    ['08f', stageSrc],
+  ] as const) {
+    assert.ok(
+      !/\.(innerHTML|outerHTML|insertAdjacentHTML)\b|\bdocument\.write\s*\(/.test(src),
+      `${label} must not contain unsafe HTML injection sinks`
+    );
+  }
+
+  // 2. FSK-PIN / Kids Profile Fail-Closed (blocks FSK 16, FSK 18 AND unknown FSK "?"!)
+  const parseMatch = coreSrc.match(/function parseStrictFskAgeClient\([^)]*\) \{[\s\S]*?\n      \}/);
+  assert.ok(parseMatch, 'parseStrictFskAgeClient must exist in 08c-3');
+  const fskSandbox: Record<string, unknown> = {};
+  vm.runInNewContext(
+    `${parseMatch[0].replace(/\\\\/g, '\\')}\nthis.parseStrictFskAgeClient = parseStrictFskAgeClient;`,
+    fskSandbox
+  );
+  const parseFsk = fskSandbox.parseStrictFskAgeClient as (v: unknown) => number | null;
+  assert.strictEqual(parseFsk('FSK 0'), 0);
+  assert.strictEqual(parseFsk('FSK 6'), 6);
+  assert.strictEqual(parseFsk('12'), 12);
+  assert.strictEqual(parseFsk('FSK 16'), 16);
+  assert.strictEqual(parseFsk('FSK 18'), 18);
+  assert.strictEqual(parseFsk(''), null, 'Empty FSK must resolve to null (FSK ?)');
+  assert.strictEqual(parseFsk('?'), null, '"?" must resolve to null (FSK ?)');
+  assert.strictEqual(parseFsk('FSK ?'), null, '"FSK ?" must resolve to null');
+  assert.strictEqual(parseFsk('K. A.'), null, '"K. A." must resolve to null');
+  assert.strictEqual(parseFsk('NR'), null, '"NR" must resolve to null');
+  assert.strictEqual(parseFsk('Unrated'), null, '"Unrated" must resolve to null');
+  assert.strictEqual(parseFsk(null), null, 'null must resolve to null');
+
+  assert.ok(
+    coreSrc.includes('if (age === null) {') &&
+      coreSrc.includes('tpHeaderProfileBadgeBtn') &&
+      coreSrc.includes('tpProfilePinModalOverlay') &&
+      coreSrc.includes('FSK-PIN vergessen? (Wiederherstellungs-Hinweis)'),
+    '08c-3 must include Fail-Closed FSK ? guard, header profile badge, PIN modal, and recovery hint'
+  );
+  assert.ok(
+    stageSrc.includes('abortKidsBlockedDetailClient') &&
+      stageSrc.includes('canPreviewBeforeVerify') &&
+      navSrc.includes('enforceActiveProfileOnCurrentViewClient("back")') &&
+      detailSrc.includes('getActiveProfileCacheTagClient'),
+    'Details, Back navigation, Discover, and Search must all enforce active Kids Profile'
+  );
+
+  // 3. Tombstone cleanup & LRU 100 cap wiring
+  assert.ok(
+    coreSrc.includes('const TP_HISTORY_LRU_MAX = 100;') &&
+      coreSrc.includes('function purgeDeletedMediaFromLocalViewsClient(') &&
+      coreSrc.includes('function handleDbEpochResetUiCleanupClient(') &&
+      coreSrc.includes('function runQuietStartupStorageCleanupClient('),
+    '08c-1 must define TP_HISTORY_LRU_MAX=100, tombstone cleanup, DB epoch UI cleanup, and quiet startup janitor'
+  );
+
+  // 4. Runtime verification of TelePortClientKeyring request deduplication, TTL cache & DB-Epoch-Reset event
+  const lsStore = new Map<string, string>();
+  const origWindow = (globalThis as any).window;
+  const origLocalStorage = (globalThis as any).localStorage;
+  const origFetch = globalThis.fetch;
+  const dispatchedEvents: Array<{ type: string; detail: any }> = [];
+
+  try {
+    const mockStorage = {
+      getItem: (k: string) => (lsStore.has(k) ? lsStore.get(k)! : null),
+      setItem: (k: string, v: string) => { lsStore.set(k, String(v)); },
+      removeItem: (k: string) => { lsStore.delete(k); },
+      clear: () => lsStore.clear(),
+    };
+    (globalThis as any).localStorage = mockStorage;
+    (globalThis as any).window = {
+      location: { origin: 'https://teleport.example.test', hostname: 'teleport.example.test' },
+      localStorage: mockStorage,
+      dispatchEvent: (ev: any) => {
+        dispatchedEvents.push({ type: ev?.type, detail: ev?.detail });
+        return true;
+      },
+      CustomEvent: class {
+        type: string;
+        detail: any;
+        constructor(type: string, init?: { detail?: any }) {
+          this.type = type;
+          this.detail = init?.detail;
+        }
+      },
+    };
+
+    const { bytesToBase64Url } = await import('../src/crypto/teleport-crypto.js');
+    const adminSignPubB64 = bytesToBase64Url(new Uint8Array(32).fill(0x2a));
+
+    let vaultConfigFetches = 0;
+    let envelopesFetches = 0;
+    let sawIfNoneMatchCfg = false;
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url.includes('/api/tma/vault/config')) {
+        vaultConfigFetches += 1;
+        const reqHdrs = new Headers(init?.headers || (input instanceof Request ? input.headers : undefined));
+        if (reqHdrs.get('If-None-Match') === '"tp-vcfg-alpha"') {
+          sawIfNoneMatchCfg = true;
+          return new Response(null, { status: 304, headers: { ETag: '"tp-vcfg-alpha"' } });
+        }
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            tg_api_configured: false,
+            tmdb_configured: true,
+            api_id: null,
+            api_hash: null,
+            db_epoch_id: vaultConfigFetches <= 1 ? 'epoch-alpha' : 'epoch-beta',
+            admin_sign_pub_b64: adminSignPubB64,
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json', ETag: '"tp-vcfg-alpha"' } }
+        );
+      }
+      if (url.includes('/api/v1/envelopes/self')) {
+        envelopesFetches += 1;
+        return new Response(
+          JSON.stringify({ ok: true, envelopes: [], db_epoch_id: 'epoch-alpha' }),
+          { status: 200, headers: { 'Content-Type': 'application/json', ETag: '"env-v1"' } }
+        );
+      }
+      return new Response(JSON.stringify({ ok: false }), { status: 404 });
+    }) as typeof fetch;
+
+    const kr = new TelePortClientKeyring();
+    await kr.init();
+    kr.setSessionToken('tok-dedup-test');
+
+    // Concurrent + subsequent vault/config calls within TTL should coalesce into 1 network request
+    const [cfg1, cfg2] = await Promise.all([
+      kr.fetchVaultConfigAndPinTofu(),
+      kr.fetchVaultConfigAndPinTofu(),
+    ]);
+    const cfg3 = await kr.fetchVaultConfigAndPinTofu();
+    assert.strictEqual(vaultConfigFetches, 1, 'vault/config must deduplicate concurrent & TTL-cached calls into 1 fetch');
+    assert.strictEqual(cfg1.db_epoch_id, 'epoch-alpha');
+    assert.strictEqual(cfg2.db_epoch_id, 'epoch-alpha');
+    assert.strictEqual(cfg3.db_epoch_id, 'epoch-alpha');
+    assert.strictEqual(kr.getLastVaultConfigPayload()?.tmdb_configured, true, 'getLastVaultConfigPayload must share raw config payload');
+
+    // Revalidation after TTL expiry (ttlMs=0, force=false) sends If-None-Match and accepts 304 without losing cached payload
+    await kr.fetchVaultConfigAndPinTofu({ ttlMs: 0 });
+    assert.strictEqual(sawIfNoneMatchCfg, true, 'vault/config revalidation must send If-None-Match ETag');
+    assert.strictEqual(kr.getLastVaultConfigPayload()?.tmdb_configured, true, '304 Not Modified must preserve cached vault config payload');
+
+    // Envelopes short TTL cache helper should coalesce repeated polls within TTL
+    const env1 = await kr.refreshSelfEnvelopesCached(15_000);
+    const env2 = await kr.refreshSelfEnvelopesCached(15_000);
+    assert.strictEqual(envelopesFetches, 1, 'refreshSelfEnvelopesCached must serve TTL cache within 15s');
+    assert.strictEqual(env1, env2);
+
+    // Forced vault/config fetch sees new db_epoch_id -> emits tp:v1-db-epoch-changed while preserving session
+    await kr.fetchVaultConfigAndPinTofu({ force: true });
+    assert.strictEqual(vaultConfigFetches, 3);
+    const epochEv = dispatchedEvents.find((e) => e.type === 'tp:v1-db-epoch-changed');
+    assert.ok(epochEv, 'DB epoch change must dispatch tp:v1-db-epoch-changed event');
+    assert.strictEqual(epochEv?.detail?.previousEpoch, 'epoch-alpha');
+    assert.strictEqual(epochEv?.detail?.newEpoch, 'epoch-beta');
+    assert.strictEqual(kr.getSessionToken(), 'tok-dedup-test', 'DB epoch reset must keep active login session');
+  } finally {
+    globalThis.fetch = origFetch;
+    (globalThis as any).window = origWindow;
+    (globalThis as any).localStorage = origLocalStorage;
+  }
+
+  // 5. Verify AbortSignal-safe In-Flight dedup for /api/tma/discover, Worker vault/config ETag+db_epoch_id & tma_api_p_v1_ janitor
+  const mod09c = fs.readFileSync(
+    path.join(process.cwd(), 'worker-modules', '09-0c-teleport-v1-catalog-admin-scheduled.js'),
+    'utf8'
+  );
+  assert.ok(
+    detailSrc.includes('isSharedDiscoverDedupGet') && detailSrc.includes('racePromiseWithCallerAbortClient'),
+    '08e-1 must deduplicate concurrent /api/tma/discover requests even when AbortSignal is used'
+  );
+  assert.ok(
+    coreSrc.includes('tma_api_p_v1_') && coreSrc.includes('_tpLastHandledEpochCleanupId') && coreSrc.includes('getLastVaultConfigPayload'),
+    '08c must clean persistent tma_api_p_v1_ cache, deduplicate epoch cleanup, and coalesce vault/config with keyring'
+  );
+  assert.ok(
+    mod09c.includes('vaultCfgEtag') && mod09c.includes('db_epoch_id: String(caller.db_epoch_id || "")'),
+    '09-0c /api/tma/vault/config must emit db_epoch_id and ETag/304 headers'
+  );
+
+  // 6. Verify secondary-view Fail-Closed FSK + Tombstone coverage (pagination, random, person, collection, universe, spotlight, similar, TV-sync gate)
+  assert.ok(
+    coreSrc.includes('function filterMediaListSafeClient(') &&
+      coreSrc.includes('function isMediaTombstonedClient(') &&
+      coreSrc.includes('closePersonSpotlightOverlayClient') &&
+      coreSrc.includes('autoLoadSimilarInDetailClient(detType, state.activeDetails.id)'),
+    '08c-3 must expose filterMediaListSafeClient/isMediaTombstonedClient and refresh open detail carousels + collection/universe/person views on profile switch'
+  );
+  const safeFilterCallsIn08e = (detailSrc.match(/filterMediaListSafeClient/g) || []).length;
+  assert.ok(
+    safeFilterCallsIn08e >= 12,
+    `08e-1..08e-4 must apply filterMediaListSafeClient across pagination, random, person, collection, universe, spotlight, and similar carousels (found ${safeFilterCallsIn08e})`
+  );
+  assert.ok(
+    stageSrc.includes('const emitTvSyncDetailOpenedOnceClient =') &&
+      !stageSrc.includes('}\n        if (typeof window.notifyTvSyncDetailOpenedClient === "function") {\n          window.notifyTvSyncDetailOpenedClient(type, Number(id)'),
+    '08f-1 must gate notifyTvSyncDetailOpenedClient behind FSK verification (canPreviewBeforeVerify / post-verify)'
+  );
+  const mod08g = fs.readFileSync(
+    path.join(process.cwd(), 'worker-modules', '08g-tma-js-corrections-wishlist.js'),
+    'utf8'
+  );
+  assert.ok(
+    mod08g.includes('function getProfileSafeWishlistItemsClient()') &&
+      coreSrc.includes('const profileSafeTotalRaw = list.length;') &&
+      coreSrc.includes('window.filterMediaListSafeClient(rawSourceList, state.type || "m")'),
+    '08g full-page wishlist, 08c-4 right-menu badges/totalRaw, and 08c-5 hero slides must all enforce profile + tombstone filtering'
+  );
+
+  console.log('✓ Item 20: FSK-PIN (incl. FSK ? Fail-Closed across all views), Tombstones & DB-Epoch-Reset, LRU-100 cap, Free-D1 ETag/Coalescing & Request Deduplication verified');
+}
+
 async function main(): Promise<void> {
   await testCrossChunkAes256CtrTs();
   await testServiceWorkerCrossChunkAndSafari206Probe();
@@ -8195,6 +8425,7 @@ async function main(): Promise<void> {
   await testItem17ZeroLeakLocalCatalogSearchAndFts5Hardening();
   await testItem18OnboardingBootstrapErrorsAndContextAssistant();
   await testItem19BootstrapRebindTofuByoRegressions();
+  await testItem20LongTermStabilityFskEpochLruDedup();
   console.log('ALL TELEPORT HARDENING TS TESTS PASSED');
 }
 

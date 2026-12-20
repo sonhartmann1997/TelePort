@@ -35,8 +35,10 @@ object TeleportImageCache {
 
     private const val COIL_DISK_CACHE_DIR = "teleport_poster_coil_cache"
     private const val OKHTTP_IMAGE_CACHE_DIR = "teleport_poster_http_cache"
-    private const val MAX_COIL_DISK_BYTES = 48L * 1024L * 1024L // 48 MB cap for Fire TV sticks
-    private const val MAX_OKHTTP_CACHE_BYTES = 24L * 1024L * 1024L // 24 MB HTTP cache
+    private const val MAX_COIL_DISK_BYTES = 48L * 1024L * 1024L // 48 MB cap for standard devices
+    private const val MAX_ULTRA_LOW_RAM_COIL_DISK_BYTES = 32L * 1024L * 1024L // 32 MB cap for 1-GB Fire TV sticks
+    private const val MAX_OKHTTP_CACHE_BYTES = 24L * 1024L * 1024L // 24 MB HTTP cache on standard devices
+    private const val MAX_LOW_RAM_OKHTTP_CACHE_BYTES = 6L * 1024L * 1024L // 6 MB HTTP cache on TV/low-RAM (Coil DiskCache already caches wv:<url>)
     private const val MAX_TV_MEMORY_CACHE_BYTES = 20 * 1024 * 1024 // 20 MB hard ceiling on 1-GB sticks
     private const val MAX_WEBVIEW_IMAGE_BYTES = 8 * 1024 * 1024 // 8 MB per poster/backdrop cap
     private const val MAX_WEBVIEW_META_BYTES = 256L
@@ -256,13 +258,18 @@ object TeleportImageCache {
             sharedOkHttpClient?.let { return it }
             val appCtx = context.applicationContext
             val httpCacheDir = File(appCtx.cacheDir, OKHTTP_IMAGE_CACHE_DIR)
+            val okHttpCacheLimit = if (isLowRamOrTvDevice(appCtx)) {
+                MAX_LOW_RAM_OKHTTP_CACHE_BYTES
+            } else {
+                MAX_OKHTTP_CACHE_BYTES
+            }
             val builder = OkHttpClient.Builder()
                 .dns(TeleportAuthClient.PublicOnlyDns)
                 .connectTimeout(10, TimeUnit.SECONDS)
                 .readTimeout(15, TimeUnit.SECONDS)
                 .followRedirects(true)
                 .followSslRedirects(false)
-                .cache(Cache(httpCacheDir, MAX_OKHTTP_CACHE_BYTES))
+                .cache(Cache(httpCacheDir, okHttpCacheLimit))
                 .addInterceptor(noReferrerInterceptor)
                 .addNetworkInterceptor(noReferrerInterceptor)
 
@@ -302,9 +309,14 @@ object TeleportImageCache {
                         .build()
                 }
                 .diskCache {
+                    val diskCap = if (isUltraLowRamDevice(appCtx)) {
+                        MAX_ULTRA_LOW_RAM_COIL_DISK_BYTES
+                    } else {
+                        MAX_COIL_DISK_BYTES
+                    }
                     DiskCache.Builder()
                         .directory(File(appCtx.cacheDir, COIL_DISK_CACHE_DIR))
-                        .maxSizeBytes(MAX_COIL_DISK_BYTES)
+                        .maxSizeBytes(diskCap)
                         .build()
                 }
                 .build()
@@ -519,11 +531,30 @@ object TeleportImageCache {
         )
     }
 
+    private fun isUltraLowRamDevice(context: Context): Boolean {
+        val am = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager ?: return false
+        if (am.isLowRamDevice) return true
+        return try {
+            val memInfo = ActivityManager.MemoryInfo()
+            am.getMemoryInfo(memInfo)
+            memInfo.totalMem in 1L..(1280L * 1024L * 1024L)
+        } catch (_e: Exception) {
+            false
+        }
+    }
+
     private fun isLowRamOrTvDevice(context: Context): Boolean {
         val platform = ServerConfigStore.detectDevicePlatform(context)
         if (ServerConfigStore.isTvPlatform(platform)) return true
-        val am = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
-        return am?.isLowRamDevice == true
+        val am = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager ?: return false
+        if (am.isLowRamDevice || am.memoryClass <= 128) return true
+        return try {
+            val memInfo = ActivityManager.MemoryInfo()
+            am.getMemoryInfo(memInfo)
+            memInfo.totalMem in 1L..(1650L * 1024L * 1024L)
+        } catch (_e: Exception) {
+            false
+        }
     }
 
     private fun computeBoundedMemoryCacheBytes(context: Context, isLowRamOrTv: Boolean): Int {

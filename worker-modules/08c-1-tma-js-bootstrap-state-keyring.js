@@ -508,9 +508,11 @@
             document.getElementById("tpMtprotoLoginModalOverlay") ||
             document.getElementById("tpBotNotStartedModal") ||
             document.getElementById("tpVaultOpenBrowserModal") ||
+            document.getElementById("tpIosWebStreamGuardModal") ||
             document.getElementById("tpWebCodecHintOverlay") ||
             document.getElementById("tpWebStreamPlayerOverlay") ||
-            document.getElementById("tpV1KeyringModalOverlay")
+            document.getElementById("tpV1KeyringModalOverlay") ||
+            document.getElementById("tpProfilePinModalOverlay")
           ) return true;
           const detailStage = document.getElementById("detailHeroStageEl");
           const heroStage = document.getElementById("heroStageEl");
@@ -594,6 +596,9 @@
                 }
                 syncTelegramBackButtonClient();
               }
+            }
+            if (typeof window.enforceActiveProfileOnCurrentViewClient === "function") {
+              window.enforceActiveProfileOnCurrentViewClient("back");
             }
           } catch (_e) {}
         });
@@ -1508,7 +1513,8 @@
         try {
           const out = {};
           const keys = Array.from(_tpBotSentSessionMap.keys());
-          const startIdx = Math.max(0, keys.length - 240);
+          const lruCap = typeof TP_HISTORY_LRU_MAX === "number" && TP_HISTORY_LRU_MAX > 0 ? TP_HISTORY_LRU_MAX : 100;
+          const startIdx = Math.max(0, keys.length - lruCap);
           for (let i = startIdx; i < keys.length; i++) {
             out[keys[i]] = _tpBotSentSessionMap.get(keys[i]);
           }
@@ -1563,8 +1569,17 @@
         if (detailKey) {
           _tpBotDeliveryConfirmByDetail.set(detailKey, rec);
         }
+        const lruMax = typeof TP_HISTORY_LRU_MAX === "number" ? TP_HISTORY_LRU_MAX : 100;
+        if (_tpBotSentSessionMap.size > lruMax) {
+          const oldestKeys = Array.from(_tpBotSentSessionMap.entries())
+            .sort((a, b) => Number(a[1]?.ts || 0) - Number(b[1]?.ts || 0))
+            .slice(0, _tpBotSentSessionMap.size - lruMax);
+          for (let oi = 0; oi < oldestKeys.length; oi++) {
+            _tpBotSentSessionMap.delete(oldestKeys[oi][0]);
+          }
+        }
         persistBotDeliverySentSessionStoreClient();
-        // Dauerhafte „Zuletzt gesendet“-Liste (localStorage) für die horizontale Weiter-schauen-Zeile
+        // Dauerhafte „Zuletzt gesendet“-Liste (localStorage) für die horizontale Weiter-schauen-Zeile (LRU max. 100)
         if (rec.tmdbId > 0) {
           try {
             const recentSentKey = "tma_recent_sent_v1";
@@ -1584,7 +1599,7 @@
               quality: rec.quality || "",
               sentAt: rec.ts
             });
-            localStorage.setItem(recentSentKey, JSON.stringify(filtered.slice(0, 24)));
+            localStorage.setItem(recentSentKey, JSON.stringify(filtered.slice(0, lruMax)));
           } catch (_rsErr) {}
           if (typeof window.mountContinueWatchingRowClient === "function") {
             try { window.mountContinueWatchingRowClient(); } catch (_cwErr) {}
@@ -3004,6 +3019,9 @@
         }
         if (typeof refreshTeleportStatusAmpelBannerClient === "function") {
           try { refreshTeleportStatusAmpelBannerClient(); } catch (_e) {}
+        }
+        if (typeof window.updateHeaderProfileBadgeDomClient === "function") {
+          try { window.updateHeaderProfileBadgeDomClient(); } catch (_e) {}
         }
       }
 
@@ -5057,11 +5075,12 @@
         try {
           let detailed = null;
           let ok = false;
+          const envOpts = silent ? { ttlMs: 12000 } : { force: true };
           if (typeof window.TelePortKeyring.checkSelfEnvelopesDetailed === "function") {
-            detailed = await window.TelePortKeyring.checkSelfEnvelopesDetailed();
+            detailed = await window.TelePortKeyring.checkSelfEnvelopesDetailed(envOpts);
             ok = Boolean(detailed && detailed.ok);
           } else {
-            ok = await window.TelePortKeyring.refreshSelfEnvelopes();
+            ok = await window.TelePortKeyring.refreshSelfEnvelopes(envOpts);
           }
           _tpDeviceOnboardingState.waitLastCheckedAt = Date.now();
           const hasKeyNow = Boolean(
@@ -6343,7 +6362,17 @@
         const hasPinnedKey = Boolean(pinnedKeyShort && pinnedKeyShort !== "—");
         const devRegistered = krSnap ? krSnap.deviceRegisteredOnServer : (kr && typeof kr.isDeviceRegisteredOnServer === "function" ? kr.isDeviceRegisteredOnServer() : null);
         const activeDevCount = krSnap ? krSnap.activeDeviceCountOnServer : (kr && typeof kr.getActiveDeviceCountOnServer === "function" ? kr.getActiveDeviceCountOnServer() : null);
-        const maxDevices = 4;
+        const maxDevices = Math.max(1, Number((krSnap && krSnap.maxDevicesOnServer) || 4));
+        const isDeviceRevokedNow = Boolean(
+          (krSnap && krSnap.deviceRevoked) ||
+          (kr && typeof kr.isDeviceRevoked === "function" && kr.isDeviceRevoked())
+        );
+        const pendingRotKv = Number(
+          (krSnap && krSnap.pendingKeyRotationVersion) ||
+          (kr && typeof kr.getPendingKeyRotationVersion === "function" ? kr.getPendingKeyRotationVersion() : 0) ||
+          0
+        );
+        const clockSkewWarn = Boolean(krSnap && krSnap.clockSkewDetected);
         const highestKv = Math.max(
           Number((krSnap && krSnap.highestSeenKeyVersion) || (metaFallback && metaFallback.highest_seen_key_version) || 0),
           st.keyReady ? 1 : 0
@@ -6445,12 +6474,12 @@
         if (!isAuth) {
           devPart = "Nicht angemeldet";
           devErr = true;
+        } else if (isDeviceRevokedNow || lastBootErr === "DEVICE_OR_USER_REVOKED" || (lastEnvHttp === 403 && devRegistered === false)) {
+          devPart = "Gerät widerrufen" + countSuffix;
+          devErr = true;
         } else if (devRegistered === true || (st.isNativeApk && st.keyReady)) {
           devPart = "Registriert" + countSuffix;
           devOk = true;
-        } else if (lastBootErr === "DEVICE_OR_USER_REVOKED" || (lastEnvHttp === 403 && devRegistered === false)) {
-          devPart = "Gerät widerrufen" + countSuffix;
-          devErr = true;
         } else if (devRegistered === false) {
           devPart = "Nicht registriert" + countSuffix;
         } else if (st.keyReady) {
@@ -6537,7 +6566,15 @@
           };
         } else if (st.keyReady) {
           const kvText = "Key v" + Math.max(1, highestKv) + " aktiv";
-          if (syncProg && syncProg.active) {
+          if (pendingRotKv > Math.max(1, highestKv)) {
+            item4 = {
+              num: 4,
+              title: "Katalog-Schlüssel & Bibliothek",
+              status: "warn",
+              detail: kvText + " · Update auf Key v" + pendingRotKv + " ausstehend",
+              action: { label: "Aktualisieren", onclick: "checkDeviceOnboardingAdminGrantClient({silent:false})", cls: "amber" }
+            };
+          } else if (syncProg && syncProg.active) {
             item4 = {
               num: 4,
               title: "Katalog-Schlüssel & Bibliothek",
@@ -6625,7 +6662,7 @@
           summaryLabel,
           safeMeta: {
             timestampIso: new Date().toISOString(),
-            deviceName,
+            deviceName: String(deviceName || "Browser").replace(/[\\r\\n\\t]+/g, " ").trim().slice(0, 64),
             deviceIdShort,
             platform: (krSnap && krSnap.platform) || (devFallback && devFallback.platform) || "web",
             deviceTrustRole: isLeaf ? "TV / Wiedergabegerät (Leaf 0x01)" : "Vertrauenswürdig (Vollgerät)",
@@ -6633,6 +6670,8 @@
             pinnedAdminKeyShort: hasPinnedKey ? pinnedKeyShort : "—",
             dbEpochShort: (krSnap && krSnap.dbEpochShort) || "—",
             highestKeyVersion: highestKv,
+            pendingKeyRotationVersion: pendingRotKv,
+            clockSkewDetected: clockSkewWarn,
             catalogItemsCount: Number(st.catalogItemsCount || 0),
             catalogMovieCount: Number(st.catalogMovieCount || 0),
             catalogSeriesCount: Number(st.catalogSeriesCount || 0),
@@ -6652,7 +6691,7 @@
         const iconOf = (s) => (s === "ok" ? "[OK]" : (s === "err" ? "[FEHLER]" : "[HINWEIS]"));
         const lines = [
           "TelePort Verbindungs-Check (ohne Secrets)",
-          "Zeitpunkt: " + m.timestampIso,
+          "Zeitpunkt: " + m.timestampIso + (m.clockSkewDetected ? " (Uhrzeit-Drift erkannt)" : ""),
           "Gesamtstatus: " + diag.summaryLabel + " (" + diag.okCount + "/4 OK)",
           "Gerät: " + m.deviceName + " (" + m.platform + ", " + m.deviceTrustRole + ")",
           "Geräte-ID (gekürzt): " + m.deviceIdShort + " | PubKey: " + m.devicePubKeyShort,
@@ -6670,10 +6709,11 @@
       function renderAccountStatusDiagnosisHtmlClient() {
         const diag = buildTelePortAccountDiagnosticsClient();
         const isOpen = Boolean(state && state.accountDiagOpen);
+        const isCopiedNow = Number(window._tpAccountDiagCopiedUntil || 0) > Date.now();
         const rowsHtml = diag.items.map((it) => {
           const statusCls = it.status === "ok" ? "is-ok" : (it.status === "err" ? "is-err" : "is-warn");
           const actionHtml = it.action
-            ? '<button type="button" class="btn ' + esc(it.action.cls || "") + ' tp-account-diag-action-btn" onclick="' + it.action.onclick + '">' + esc(it.action.label) + '</button>'
+            ? '<button type="button" data-diag-focus-key="action:' + it.num + '" class="btn ui-inline ' + esc(it.action.cls || "") + ' tp-account-diag-action-btn" onclick="' + it.action.onclick + '">' + esc(it.action.label) + '</button>'
             : '';
           return '<div class="tp-account-diag-row ' + statusCls + '">' +
             '<span class="tp-account-diag-dot ' + statusCls + '" aria-hidden="true"></span>' +
@@ -6686,7 +6726,7 @@
         }).join("");
 
         return '<details id="tpAccountDiagDetails" class="panel-box tp-account-diag-details" ontoggle="onToggleAccountDiagDetailsClient(this)"' + (isOpen ? ' open' : '') + '>' +
-          '<summary class="tp-account-diag-summary">' +
+          '<summary data-diag-focus-key="summary" class="tp-account-diag-summary">' +
             '<span class="tp-account-diag-summary-left ui-inline">' +
               uiIcoClient("shield", "ui-ico-sm") +
               '<span>Status &amp; Diagnose</span>' +
@@ -6702,9 +6742,9 @@
           '<div class="tp-account-diag-body">' +
             '<div class="tp-account-diag-list">' + rowsHtml + '</div>' +
             '<div class="tp-account-diag-footer">' +
-              '<button type="button" id="tpAccountDiagCopyBtn" class="btn tp-account-diag-copy-btn" onclick="copyTelePortSafeDiagnosticsClient(this)">' +
-                uiIcoClient("copy", "ui-ico-xs") +
-                '<span>Diagnose kopieren (ohne Secrets)</span>' +
+              '<button type="button" id="tpAccountDiagCopyBtn" data-diag-focus-key="copy" class="btn ui-inline tp-account-diag-copy-btn' + (isCopiedNow ? ' is-copied' : '') + '" onclick="copyTelePortSafeDiagnosticsClient(this)">' +
+                uiIcoClient(isCopiedNow ? "check" : "copy", "ui-ico-xs") +
+                '<span>' + (isCopiedNow ? 'Kopiert ✓' : 'Diagnose kopieren (ohne Secrets)') + '</span>' +
               '</button>' +
             '</div>' +
           '</div>' +
@@ -6714,6 +6754,11 @@
       function refreshAccountStatusDiagnosisMountClient() {
         const mount = document.getElementById("tpAccountDiagMount");
         if (!mount) return;
+        const curFocusEl = (typeof currentSpatialEl !== "undefined" && currentSpatialEl && currentSpatialEl.isConnected)
+          ? currentSpatialEl
+          : (document.activeElement && document.activeElement !== document.body ? document.activeElement : null);
+        const hadFocusInside = Boolean(curFocusEl && mount.contains(curFocusEl));
+        const savedFocusKey = hadFocusInside && curFocusEl.getAttribute ? (curFocusEl.getAttribute("data-diag-focus-key") || "") : "";
         const detailsEl = document.getElementById("tpAccountDiagDetails");
         if (detailsEl && typeof detailsEl.open === "boolean" && state) {
           state.accountDiagOpen = detailsEl.open;
@@ -6721,6 +6766,17 @@
         tpMountSafeTemplateClient(mount, renderAccountStatusDiagnosisHtmlClient());
         if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
           invalidateSpatialVisibleFocusablesCache();
+        }
+        if (hadFocusInside) {
+          const nextTarget = (savedFocusKey ? mount.querySelector('[data-diag-focus-key="' + savedFocusKey + '"]') : null) ||
+            mount.querySelector('[data-diag-focus-key="summary"]');
+          if (nextTarget) {
+            if (typeof shouldUseAutoSpatialFocusClient === "function" && shouldUseAutoSpatialFocusClient() && typeof jumpSpatialFocus === "function") {
+              jumpSpatialFocus(nextTarget, false);
+            } else {
+              try { nextTarget.focus({ preventScroll: true }); } catch (_fe) {}
+            }
+          }
         }
       }
 
@@ -6751,8 +6807,12 @@
         const botBtn = document.querySelector(".account-login-shell .btn.blue, .account-login-shell .btn.green");
         const target = uInp || botBtn;
         if (target) {
-          try { target.scrollIntoView({ behavior: "smooth", block: "center" }); } catch (_e) {}
-          try { target.focus({ preventScroll: true }); } catch (_fe) {}
+          if (typeof shouldUseAutoSpatialFocusClient === "function" && shouldUseAutoSpatialFocusClient() && typeof jumpSpatialFocus === "function") {
+            jumpSpatialFocus(target, true);
+          } else {
+            try { target.scrollIntoView({ behavior: "smooth", block: "center" }); } catch (_e) {}
+            try { target.focus({ preventScroll: true }); } catch (_fe) {}
+          }
         }
       }
 
@@ -6764,9 +6824,25 @@
         if (btnEl && btnEl.disabled) return;
         tpSetButtonBusyClient(btnEl, true, "Prüfe…");
         try {
-          await window.TelePortKeyring.fetchVaultConfigAndPinTofu();
-          if (typeof refreshServerTgApiConfigStatusClient === "function") {
-            await refreshServerTgApiConfigStatusClient(true).catch(() => {});
+          const meta = await window.TelePortKeyring.fetchVaultConfigAndPinTofu();
+          if (meta && typeof meta === "object") {
+            const st = window._tpServerTgApiConfigState || {};
+            const apiIdNum = Number(meta.api_id || 0);
+            const apiHashStr = String(meta.api_hash || "").trim();
+            const configured = Boolean(apiIdNum > 0 && /^[a-fA-F0-9]{32}$/.test(apiHashStr));
+            st.tg_api_configured = configured;
+            st.server_api_id = configured ? apiIdNum : null;
+            if (typeof meta.pinned_admin_ed25519_pubkey === "string" && meta.pinned_admin_ed25519_pubkey.trim()) {
+              st.admin_ed25519_pubkey = meta.pinned_admin_ed25519_pubkey.trim();
+            }
+            st.fetched = true;
+            st.fetchedAt = Date.now();
+            st.auth_required = false;
+            window._tpServerTgApiConfigState = st;
+            window._tpLastWorkerOffline = false;
+            if (typeof rerenderMountedTgApiCredsCardsClient === "function") {
+              rerenderMountedTgApiCredsCardsClient();
+            }
           }
           refreshAccountStatusDiagnosisMountClient();
           if (typeof refreshTeleportStatusAmpelBannerClient === "function") {
@@ -6789,24 +6865,29 @@
       function copyTelePortSafeDiagnosticsClient(btnEl) {
         const text = buildTelePortSafeDiagnosticsReportTextClient();
         const showCopiedFeedback = () => {
+          window._tpAccountDiagCopiedUntil = Date.now() + 2200;
+          if (window._tpAccountDiagCopyResetTimer) {
+            clearTimeout(window._tpAccountDiagCopyResetTimer);
+          }
           if (btnEl && btnEl.isConnected) {
-            if (btnEl._tpCopyResetTimer) clearTimeout(btnEl._tpCopyResetTimer);
             const ico = typeof tpUiIcoNodeClient === "function" ? tpUiIcoNodeClient("check", "ui-ico-xs") : null;
             const span = document.createElement("span");
             span.textContent = "Kopiert ✓";
             btnEl.classList.add("is-copied");
             if (ico) btnEl.replaceChildren(ico, span);
             else btnEl.replaceChildren(span);
-            btnEl._tpCopyResetTimer = setTimeout(() => {
-              if (!btnEl.isConnected) return;
-              btnEl.classList.remove("is-copied");
-              const copyIco = typeof tpUiIcoNodeClient === "function" ? tpUiIcoNodeClient("copy", "ui-ico-xs") : null;
-              const resetSpan = document.createElement("span");
-              resetSpan.textContent = "Diagnose kopieren (ohne Secrets)";
-              if (copyIco) btnEl.replaceChildren(copyIco, resetSpan);
-              else btnEl.replaceChildren(resetSpan);
-            }, 2200);
           }
+          window._tpAccountDiagCopyResetTimer = setTimeout(() => {
+            window._tpAccountDiagCopiedUntil = 0;
+            const curBtn = document.getElementById("tpAccountDiagCopyBtn");
+            if (!curBtn || !curBtn.isConnected) return;
+            curBtn.classList.remove("is-copied");
+            const copyIco = typeof tpUiIcoNodeClient === "function" ? tpUiIcoNodeClient("copy", "ui-ico-xs") : null;
+            const resetSpan = document.createElement("span");
+            resetSpan.textContent = "Diagnose kopieren (ohne Secrets)";
+            if (copyIco) curBtn.replaceChildren(copyIco, resetSpan);
+            else curBtn.replaceChildren(resetSpan);
+          }, 2250);
           showHudToast("✅ Diagnose (ohne Secrets) kopiert.");
         };
 
@@ -6858,3 +6939,509 @@
         window.runAccountTofuCheckActionClient = runAccountTofuCheckActionClient;
         window.copyTelePortSafeDiagnosticsClient = copyTelePortSafeDiagnosticsClient;
       }
+
+      // =========================================================================
+      // LANGZEIT-STABILITÄT: REQUEST-DEDUPLIZIERUNG + TTL-CACHE, TOMBSTONE-PURGE,
+      // DB-EPOCH-RESET-CLEANUP & LRU-SPEICHER-DECKEL (MAX. 100 VERLAUFSEINTRÄGE)
+      // =========================================================================
+      const TP_HISTORY_LRU_MAX = 100;
+      const _tpDedupInFlightMap = new Map();
+      const _tpDedupTtlCacheMap = new Map();
+      if (typeof window !== "undefined" && !(window._tpDeletedMediaIdsSet instanceof Set)) {
+        window._tpDeletedMediaIdsSet = new Set();
+      }
+
+      function tpDedupCachedRequestClient(key, fetcherFn, opts) {
+        const cacheKey = String(key || "").trim();
+        const cfg = (opts && typeof opts === "object") ? opts : {};
+        const ttlMs = Number.isFinite(Number(cfg.ttlMs)) ? Math.max(0, Number(cfg.ttlMs)) : 30000;
+        const force = Boolean(cfg.force);
+        const nowMs = Date.now();
+        if (!cacheKey || typeof fetcherFn !== "function") {
+          return Promise.resolve(null);
+        }
+        if (!force && ttlMs > 0 && _tpDedupTtlCacheMap.has(cacheKey)) {
+          const hit = _tpDedupTtlCacheMap.get(cacheKey);
+          if (hit && (nowMs - Number(hit.ts || 0)) < ttlMs) {
+            return Promise.resolve(hit.value);
+          }
+          _tpDedupTtlCacheMap.delete(cacheKey);
+        }
+        if (!force && _tpDedupInFlightMap.has(cacheKey)) {
+          return _tpDedupInFlightMap.get(cacheKey);
+        }
+        const task = Promise.resolve()
+          .then(() => fetcherFn())
+          .then((result) => {
+            const allowCache = typeof cfg.shouldCache === "function"
+              ? Boolean(cfg.shouldCache(result))
+              : Boolean(result !== null && result !== undefined);
+            if (ttlMs > 0 && allowCache) {
+              if (_tpDedupTtlCacheMap.size >= 80) {
+                const oldestKey = _tpDedupTtlCacheMap.keys().next().value;
+                if (oldestKey !== undefined) _tpDedupTtlCacheMap.delete(oldestKey);
+              }
+              _tpDedupTtlCacheMap.set(cacheKey, { value: result, ts: Date.now() });
+            }
+            return result;
+          });
+        _tpDedupInFlightMap.set(cacheKey, task);
+        task.finally(() => {
+          if (_tpDedupInFlightMap.get(cacheKey) === task) {
+            _tpDedupInFlightMap.delete(cacheKey);
+          }
+        });
+        return task;
+      }
+
+      function invalidateTpDedupCacheClient(prefix) {
+        const pref = String(prefix || "");
+        if (!pref) {
+          _tpDedupTtlCacheMap.clear();
+          return;
+        }
+        for (const k of Array.from(_tpDedupTtlCacheMap.keys())) {
+          if (k.includes(pref)) _tpDedupTtlCacheMap.delete(k);
+        }
+      }
+
+      function normalizeMediaIdAliasesForPurgeClient(rawMid) {
+        const clean = String(rawMid || "").trim();
+        const out = new Set();
+        if (!clean) return out;
+        out.add(clean);
+        const mMatch = clean.match(/^m_(\\d+)$/i);
+        if (mMatch) {
+          out.add("m_" + mMatch[1]);
+        }
+        const sMatch = clean.match(/^(?:tv|s)_(\\d+)$/i);
+        if (sMatch) {
+          out.add("tv_" + sMatch[1]);
+          out.add("s_" + sMatch[1]);
+        }
+        return out;
+      }
+
+      function purgeDeletedMediaFromLocalViewsClient(deletedMediaIds) {
+        const rawIds = Array.isArray(deletedMediaIds) ? deletedMediaIds : [];
+        if (rawIds.length === 0) return 0;
+        const aliasSet = new Set();
+        for (let i = 0; i < rawIds.length; i++) {
+          const aliases = normalizeMediaIdAliasesForPurgeClient(rawIds[i]);
+          aliases.forEach((a) => {
+            aliasSet.add(a);
+            if (window._tpDeletedMediaIdsSet instanceof Set) {
+              window._tpDeletedMediaIdsSet.add(a);
+            }
+          });
+        }
+        if (aliasSet.size === 0) return 0;
+        let purgedCount = 0;
+
+        // 1. „Zuletzt gesendet“ / Weiter-schauen (localStorage tma_recent_sent_v1) bereinigen
+        try {
+          const rawSent = localStorage.getItem("tma_recent_sent_v1");
+          if (rawSent) {
+            const parsed = JSON.parse(rawSent);
+            if (Array.isArray(parsed)) {
+              const nextSent = parsed.filter((x) => {
+                if (!x) return false;
+                const tc = x.typeCode === "s" ? "s" : "m";
+                const mid = String(x.mediaId || ((tc === "s" ? "tv_" : "m_") + String(x.tmdbId || "")));
+                const legacyMid = tc === "s" ? ("s_" + String(x.tmdbId || "")) : mid;
+                const hit = aliasSet.has(mid) || aliasSet.has(legacyMid);
+                if (hit) purgedCount++;
+                return !hit;
+              });
+              if (nextSent.length !== parsed.length) {
+                localStorage.setItem("tma_recent_sent_v1", JSON.stringify(nextSent.slice(0, TP_HISTORY_LRU_MAX)));
+              }
+            }
+          }
+        } catch (_e) {}
+
+        // 2. Session-Bot-Sent-Map bereinigen
+        try {
+          if (typeof _tpBotSentSessionMap !== "undefined" && _tpBotSentSessionMap instanceof Map) {
+            let changedSession = false;
+            for (const [k, v] of Array.from(_tpBotSentSessionMap.entries())) {
+              if (!v) continue;
+              const tc = v.typeCode === "s" ? "s" : "m";
+              const tid = Number(v.tmdbId || v.seriesId || 0);
+              if (tid > 0 && (aliasSet.has((tc === "s" ? "tv_" : "m_") + tid) || (tc === "s" && aliasSet.has("s_" + tid)))) {
+                _tpBotSentSessionMap.delete(k);
+                changedSession = true;
+                purgedCount++;
+              }
+            }
+            if (changedSession && typeof persistBotDeliverySentSessionStoreClient === "function") {
+              persistBotDeliverySentSessionStoreClient();
+            }
+          }
+        } catch (_e) {}
+
+        // 3. „Zuletzt gesehen“ (recentViewedList + localStorage tma_recent_viewed) bereinigen
+        try {
+          if (typeof recentViewedList !== "undefined" && Array.isArray(recentViewedList)) {
+            const beforeLen = recentViewedList.length;
+            recentViewedList = recentViewedList.filter((x) => {
+              if (!x) return false;
+              const tc = (x.type === "s" || x.contentType === "series") ? "s" : "m";
+              const tid = Number(x.tmdbId || x.id || 0);
+              const hit = tid > 0 && (aliasSet.has((tc === "s" ? "tv_" : "m_") + tid) || (tc === "s" && aliasSet.has("s_" + tid)));
+              return !hit;
+            });
+            if (recentViewedList.length !== beforeLen) {
+              purgedCount += (beforeLen - recentViewedList.length);
+              if (typeof schedulePersistRecentViewedClient === "function") {
+                schedulePersistRecentViewedClient();
+              }
+              if (typeof refreshRecentViewedStripDom === "function") {
+                refreshRecentViewedStripDom();
+              }
+            }
+          }
+        } catch (_e) {}
+
+        // 4. Favoriten / Merkliste UI-Cache bereinigen (keine Geister-Karten)
+        try {
+          if (typeof savedKeysSet !== "undefined" && savedKeysSet instanceof Set) {
+            aliasSet.forEach((a) => {
+              if (savedKeysSet.delete(a)) purgedCount++;
+            });
+          }
+          if (typeof state !== "undefined" && state && Array.isArray(state.cachedWishlistItems)) {
+            const beforeW = state.cachedWishlistItems.length;
+            state.cachedWishlistItems = state.cachedWishlistItems.filter((it) => {
+              if (!it) return false;
+              const isTv = it.contentType === "series" || it.type === "s";
+              const tid = Number(it.tmdbId || it.id || 0);
+              const canon = String(it.media_id || (tid > 0 ? ((isTv ? "tv_" : "m_") + tid) : ""));
+              return !aliasSet.has(canon) && !(isTv && tid > 0 && aliasSet.has("s_" + tid));
+            });
+            if (state.cachedWishlistItems.length !== beforeW) {
+              purgedCount += (beforeW - state.cachedWishlistItems.length);
+            }
+          }
+        } catch (_e) {}
+
+        // 5. Details-, Such- & Discover-Caches bereinigen (inkl. persistenter localStorage-Details)
+        try {
+          let detailsCacheMutated = false;
+          if (typeof clientDetailsCache !== "undefined" && clientDetailsCache instanceof Map) {
+            for (const k of Array.from(clientDetailsCache.keys())) {
+              const m = String(k || "").match(/^(m|s)_(\\d+)_/);
+              if (m) {
+                const canon = (m[1] === "s" ? "tv_" : "m_") + m[2];
+                if (aliasSet.has(canon) || aliasSet.has(m[1] + "_" + m[2])) {
+                  clientDetailsCache.delete(k);
+                  detailsCacheMutated = true;
+                }
+              }
+            }
+          }
+          if (detailsCacheMutated && typeof schedulePersistDetailsCacheClient === "function") {
+            schedulePersistDetailsCacheClient();
+          }
+          if (typeof clearPersistentBrowserApiCacheClient === "function") {
+            clearPersistentBrowserApiCacheClient((routePath) => (
+              routePath.endsWith("/details") || routePath.endsWith("/discover") || routePath.endsWith("/search")
+            ));
+          }
+          if (typeof liveAutocompleteCache !== "undefined" && liveAutocompleteCache && typeof liveAutocompleteCache.clear === "function") {
+            liveAutocompleteCache.clear();
+          }
+          if (typeof window._tpV1DiscoverResultCache !== "undefined" && window._tpV1DiscoverResultCache) {
+            window._tpV1DiscoverResultCache = { key: "", entries: null };
+          }
+          if (typeof window._tpV1SearchResultCache !== "undefined" && window._tpV1SearchResultCache) {
+            window._tpV1SearchResultCache = { key: "", entries: null };
+          }
+          if (window._clientApiGetCache instanceof Map) {
+            for (const k of Array.from(window._clientApiGetCache.keys())) {
+              if (k.includes("/discover") || k.includes("/search") || k.includes("/details") || k.includes("/wishlist")) {
+                window._clientApiGetCache.delete(k);
+              }
+            }
+          }
+          // Aktuell geöffnetes Detail-Modal für gelöschten Titel schließen
+          if (typeof state !== "undefined" && state && state.activeDetails) {
+            const aTc = state.activeDetails.typeCode === "s" ? "s" : "m";
+            const aId = Number(state.activeDetails.id || 0);
+            if (aId > 0 && (aliasSet.has((aTc === "s" ? "tv_" : "m_") + aId) || (aTc === "s" && aliasSet.has("s_" + aId)))) {
+              if (typeof closeDetailModal === "function") closeDetailModal();
+            }
+          }
+        } catch (_e) {}
+
+        // 6. Sichtbare UI-Reihen sofort aktualisieren
+        if (typeof window.mountContinueWatchingRowClient === "function") {
+          try { window.mountContinueWatchingRowClient(); } catch (_e) {}
+        }
+        if (typeof syncRightMenuBadgesClient === "function") {
+          try { syncRightMenuBadgesClient(); } catch (_e) {}
+        }
+        if (typeof state !== "undefined" && state && state.rightMenuTab && typeof renderRightMenuSubPanelEntriesOnlyClient === "function") {
+          try { renderRightMenuSubPanelEntriesOnlyClient(false); } catch (_e) {}
+        }
+        if (typeof state !== "undefined" && state && state.currentView === "wishlist" && typeof renderWishlistViewDomOnly === "function") {
+          try { renderWishlistViewDomOnly(); } catch (_e) {}
+        }
+        return purgedCount;
+      }
+
+      /**
+       * DB-Epoch-Reset UI-Handler:
+       * Leert AUSSCHLIESSLICH flüchtige Katalog-/Quellen-/Such-/Discover-/ETag-Caches.
+       * Login, Keyring-Schlüssel, FSK-Profil/PIN und watch_progress bleiben 100% erhalten!
+       */
+      let _tpLastHandledEpochCleanupId = "";
+      let _tpLastHandledEpochCleanupAt = 0;
+
+      function handleDbEpochResetUiCleanupClient(detail) {
+        const nextEpochStr = String((detail && (detail.newEpoch || detail.dbEpochId)) || "").trim();
+        const nowMs = Date.now();
+        // Doppel-Auslösung durch tp:v1-db-epoch-changed + tp:v1-catalog-epoch-reset für dieselbe Epoche vermeiden
+        if (nextEpochStr && nextEpochStr === _tpLastHandledEpochCleanupId && (nowMs - _tpLastHandledEpochCleanupAt) < 10000) {
+          return;
+        }
+        _tpLastHandledEpochCleanupId = nextEpochStr || ("ts:" + nowMs);
+        _tpLastHandledEpochCleanupAt = nowMs;
+        try {
+          if (window._tpDeletedMediaIdsSet instanceof Set) {
+            window._tpDeletedMediaIdsSet.clear();
+          }
+          invalidateTpDedupCacheClient("");
+          if (typeof clientDetailsCache !== "undefined" && clientDetailsCache instanceof Map) clientDetailsCache.clear();
+          if (typeof clientSeasonCache !== "undefined" && clientSeasonCache instanceof Map) clientSeasonCache.clear();
+          if (typeof clientSimilarCache !== "undefined" && clientSimilarCache instanceof Map) clientSimilarCache.clear();
+          if (typeof liveAutocompleteCache !== "undefined" && liveAutocompleteCache && typeof liveAutocompleteCache.clear === "function") {
+            liveAutocompleteCache.clear();
+          }
+          if (typeof window._tpV1DiscoverResultCache !== "undefined" && window._tpV1DiscoverResultCache) {
+            window._tpV1DiscoverResultCache = { key: "", entries: null };
+          }
+          if (typeof window._tpV1SearchResultCache !== "undefined" && window._tpV1SearchResultCache) {
+            window._tpV1SearchResultCache = { key: "", entries: null };
+          }
+          if (window._clientApiGetCache instanceof Map) {
+            for (const k of Array.from(window._clientApiGetCache.keys())) {
+              if (k.includes("/discover") || k.includes("/search") || k.includes("/details") || k.includes("/season") || k.includes("/similar")) {
+                window._clientApiGetCache.delete(k);
+              }
+            }
+          }
+          if (typeof clearPersistentBrowserApiCacheClient === "function") {
+            clearPersistentBrowserApiCacheClient((routePath) => (
+              routePath.endsWith("/discover") ||
+              routePath.endsWith("/search") ||
+              routePath.endsWith("/details") ||
+              routePath.endsWith("/season") ||
+              routePath.endsWith("/similar")
+            ));
+          }
+          try { localStorage.removeItem("tma_details_cache_v1"); } catch (_e) {}
+          try { localStorage.removeItem("tma_discover_cache_v1"); } catch (_e) {}
+          try { sessionStorage.removeItem("tma_discover_cache_v1"); } catch (_e) {}
+        } catch (_err) {}
+        if (nextEpochStr && typeof showHudToast === "function") {
+          showHudToast("🔄 Datenbank-Stand aktualisiert – Katalog wird ab Revision 0 neu geladen (Fortschritt & Login bleiben erhalten).");
+        }
+      }
+
+      /**
+       * Leiser Hintergrund-Janitor beim App-Start:
+       * - Deckelt Verlaufs-Speicher strikt auf max. 100 LRU-Einträge.
+       * - Räumt abgelaufene Temporärdaten/Caches still auf (respektiert SWR-Grace für Free-D1-Schonung;
+       *   niemals Auth, Keys, FSK-PIN oder watch_progress).
+       */
+      function runQuietStartupStorageCleanupClient() {
+        const nowMs = Date.now();
+        const MAX_TEMP_AGE_MS = 24 * 60 * 60 * 1000;
+        const SWR_GRACE_MS = 90 * 60 * 1000;
+        const MAX_COVER_HEAL_AGE_MS = 14 * 24 * 60 * 60 * 1000;
+
+        // 1. Verlaufseinträge strikt auf TP_HISTORY_LRU_MAX (100) deckeln (LRU nach Zeitstempel)
+        const trimHistoryArrayKey = (storageKey, tsField) => {
+          try {
+            const raw = localStorage.getItem(storageKey);
+            if (!raw) return;
+            const parsed = JSON.parse(raw);
+            if (!Array.isArray(parsed)) return;
+            const valid = parsed.filter((x) => x && typeof x === "object");
+            valid.sort((a, b) => Number(b[tsField] || b.ts || 0) - Number(a[tsField] || a.ts || 0));
+            const trimmed = valid.slice(0, TP_HISTORY_LRU_MAX);
+            if (trimmed.length !== parsed.length) {
+              localStorage.setItem(storageKey, JSON.stringify(trimmed));
+            }
+          } catch (_e) {}
+        };
+        trimHistoryArrayKey("tma_recent_viewed", "addedAt");
+        trimHistoryArrayKey("tma_recent_sent_v1", "sentAt");
+
+        // 2. Abgelaufene persistente API-Cache-Keys (tma_api_p_v1_*) & temporäre Keys aufräumen + Index synchron halten
+        try {
+          if (typeof localStorage !== "undefined" && localStorage.length > 0) {
+            const keysToInspect = [];
+            for (let i = 0; i < localStorage.length; i++) {
+              const k = localStorage.key(i);
+              if (k) keysToInspect.push(k);
+            }
+            const removedPersistentKeys = new Set();
+            for (let i = 0; i < keysToInspect.length; i++) {
+              const k = keysToInspect[i];
+              if (k === "tma_api_p_v1_idx") continue;
+              const isPersistentApiKey = k.startsWith("tma_api_p_v1_");
+              const isTempKey =
+                k.startsWith("tma_api_c_") ||
+                k.startsWith("tma_ls_c_") ||
+                k.startsWith("tma_tmp_") ||
+                k.startsWith("tp_tmp_") ||
+                k.startsWith("tma_ac_cache_");
+              if (isPersistentApiKey || isTempKey) {
+                try {
+                  const val = localStorage.getItem(k);
+                  if (!val) {
+                    localStorage.removeItem(k);
+                    if (isPersistentApiKey) removedPersistentKeys.add(k);
+                    continue;
+                  }
+                  const parsed = JSON.parse(val);
+                  const expMs = Number(parsed?.exp || 0);
+                  const isDiscoverEntry = typeof parsed?.key === "string" && parsed.key.includes("/discover");
+                  if (expMs > 0) {
+                    // Discover-SWR-Grace (90 Min) respektieren, damit der Instant-SWR-Start D1-Calls spart
+                    const effectiveExp = isDiscoverEntry ? (expMs + SWR_GRACE_MS) : expMs;
+                    if (nowMs > effectiveExp) {
+                      localStorage.removeItem(k);
+                      if (isPersistentApiKey) removedPersistentKeys.add(k);
+                    }
+                  } else {
+                    const ts = Number(parsed?.ts || parsed?.savedAt || parsed?.updatedAt || 0);
+                    const ttl = Number(parsed?.ttlMs || MAX_TEMP_AGE_MS);
+                    if (!ts || (nowMs - ts) > Math.max(60000, Math.min(ttl, MAX_TEMP_AGE_MS * 7))) {
+                      localStorage.removeItem(k);
+                      if (isPersistentApiKey) removedPersistentKeys.add(k);
+                    }
+                  }
+                } catch (_parseErr) {
+                  localStorage.removeItem(k);
+                  if (isPersistentApiKey) removedPersistentKeys.add(k);
+                }
+              }
+            }
+            if (removedPersistentKeys.size > 0) {
+              try {
+                const rawIdx = localStorage.getItem("tma_api_p_v1_idx");
+                if (rawIdx) {
+                  const parsedIdx = JSON.parse(rawIdx);
+                  if (Array.isArray(parsedIdx)) {
+                    const prunedIdx = parsedIdx.filter((item) => item && item.k && !removedPersistentKeys.has(item.k));
+                    if (prunedIdx.length !== parsedIdx.length) {
+                      localStorage.setItem("tma_api_p_v1_idx", JSON.stringify(prunedIdx));
+                    }
+                  }
+                }
+              } catch (_idxErr) {}
+            }
+          }
+        } catch (_lsErr) {}
+
+        // 3. Abgelaufene Einträge im persistenten Details-Cache & Cover-Heal-Cache kürzen
+        try {
+          const rawDet = localStorage.getItem("tma_details_cache_v1");
+          if (rawDet) {
+            const parsedDet = JSON.parse(rawDet);
+            if (Array.isArray(parsedDet)) {
+              const freshDet = parsedDet
+                .filter((pair) => Array.isArray(pair) && pair[1] && (nowMs - Number(pair[1].ts || 0)) < MAX_TEMP_AGE_MS)
+                .sort((a, b) => Number(b[1]?.ts || 0) - Number(a[1]?.ts || 0))
+                .slice(0, TP_HISTORY_LRU_MAX);
+              if (freshDet.length !== parsedDet.length) {
+                localStorage.setItem("tma_details_cache_v1", JSON.stringify(freshDet));
+              }
+            }
+          }
+        } catch (_detErr) {}
+
+        try {
+          const rawHeal = localStorage.getItem("tma_cover_heal_v1");
+          if (rawHeal) {
+            const parsedHeal = JSON.parse(rawHeal);
+            if (parsedHeal && typeof parsedHeal === "object" && !Array.isArray(parsedHeal)) {
+              const entries = Object.entries(parsedHeal)
+                .filter((pair) => pair[1] && (nowMs - Number(pair[1].ts || 0)) < MAX_COVER_HEAL_AGE_MS)
+                .sort((a, b) => Number(b[1]?.ts || 0) - Number(a[1]?.ts || 0))
+                .slice(0, 150);
+              if (entries.length !== Object.keys(parsedHeal).length) {
+                localStorage.setItem("tma_cover_heal_v1", JSON.stringify(Object.fromEntries(entries)));
+              }
+            }
+          }
+        } catch (_healErr) {}
+
+        // 4. Abgelaufene temporäre sessionStorage-Cache-Keys bereinigen (inkl. parsed.exp)
+        try {
+          if (typeof sessionStorage !== "undefined" && sessionStorage.length > 0) {
+            const sKeys = [];
+            for (let i = 0; i < sessionStorage.length; i++) {
+              const sk = sessionStorage.key(i);
+              if (sk) sKeys.push(sk);
+            }
+            for (let i = 0; i < sKeys.length; i++) {
+              const sk = sKeys[i];
+              if (sk.startsWith("tma_api_c_") || sk.startsWith("tma_ss_c_") || sk.startsWith("tma_tmp_") || sk.startsWith("tp_tmp_")) {
+                try {
+                  const sVal = sessionStorage.getItem(sk);
+                  const sParsed = sVal ? JSON.parse(sVal) : null;
+                  const sExp = Number(sParsed?.exp || 0);
+                  const sTs = Number(sParsed?.ts || 0);
+                  if ((sExp > 0 && nowMs > sExp) || (!sExp && (!sTs || (nowMs - sTs) > MAX_TEMP_AGE_MS))) {
+                    sessionStorage.removeItem(sk);
+                  }
+                } catch (_se) {
+                  sessionStorage.removeItem(sk);
+                }
+              }
+            }
+          }
+        } catch (_ssErr) {}
+      }
+
+      if (typeof window !== "undefined") {
+        window.TP_HISTORY_LRU_MAX = TP_HISTORY_LRU_MAX;
+        window.tpDedupCachedRequestClient = tpDedupCachedRequestClient;
+        window.invalidateTpDedupCacheClient = invalidateTpDedupCacheClient;
+        window.purgeDeletedMediaFromLocalViewsClient = purgeDeletedMediaFromLocalViewsClient;
+        window.handleDbEpochResetUiCleanupClient = handleDbEpochResetUiCleanupClient;
+        window.runQuietStartupStorageCleanupClient = runQuietStartupStorageCleanupClient;
+
+        if (!window._tpStabilityLifecycleBound) {
+          window._tpStabilityLifecycleBound = true;
+          window.addEventListener("tp:v1-db-epoch-changed", (ev) => {
+            handleDbEpochResetUiCleanupClient(ev && ev.detail ? ev.detail : null);
+          });
+          window.addEventListener("tp:v1-catalog-epoch-reset", (ev) => {
+            handleDbEpochResetUiCleanupClient(ev && ev.detail ? ev.detail : null);
+          });
+          const scheduleJanitor = () => {
+            try {
+              if (typeof window.requestIdleCallback === "function") {
+                window.requestIdleCallback(() => {
+                  try { runQuietStartupStorageCleanupClient(); } catch (_e) {}
+                }, { timeout: 4000 });
+              } else {
+                setTimeout(() => {
+                  try { runQuietStartupStorageCleanupClient(); } catch (_e) {}
+                }, 2600);
+              }
+            } catch (_e) {}
+          };
+          if (typeof document !== "undefined" && document.readyState === "loading") {
+            document.addEventListener("DOMContentLoaded", scheduleJanitor, { once: true });
+          } else {
+            scheduleJanitor();
+          }
+        }
+      }
+

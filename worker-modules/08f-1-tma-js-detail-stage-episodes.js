@@ -111,6 +111,8 @@
               liveStage.style.setProperty("--hero-bg-landscape", "url('" + safeCss + "')");
               if (!isConfirmedBackdrop) {
                 liveStage.style.setProperty("--hero-bg-portrait", "url('" + safeCss + "')");
+                liveStage.setAttribute("data-has-backdrop", "");
+                liveStage.classList.add("is-poster-blur-backdrop");
               } else {
                 liveStage.setAttribute("data-has-backdrop", "1");
                 liveStage.classList.remove("is-poster-blur-backdrop");
@@ -399,10 +401,8 @@
                   ? ("Weiter: S" + String(savedProg.season).padStart(2, "0") + " · E" + String(savedProg.episode).padStart(2, "0"))
                   : "Abspielen")
               : "Abspielen")
-          : (hasVerifiedDetailTrailer ? "Trailer" : "Trailer suchen");
-        const primaryPlayBtnHtml = (!hasVipStreams && !hasVerifiedDetailTrailer)
-          ? ('<svg class="ui-ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>' + esc(primaryPlayBtnLabel))
-          : ('<svg class="ui-ico ui-ico-fill" viewBox="0 0 24 24" aria-hidden="true"><path d="M7 5.5v13l11-6.5z"/></svg>' + esc(primaryPlayBtnLabel));
+          : "Trailer";
+        const primaryPlayBtnHtml = '<svg class="ui-ico ui-ico-fill" viewBox="0 0 24 24" aria-hidden="true"><path d="M7 5.5v13l11-6.5z"/></svg>' + esc(primaryPlayBtnLabel);
 
         const primaryVersionBadgeText = String(d.primaryVersionLabel || (Array.isArray(d.availableVersions) && d.availableVersions[0]) || "").trim();
         const canReportMedia = Boolean(!isZeroWorkerNow && !window._tpLastWorkerOffline && (isCurrentUserVip() || state.authUser?.isAdmin));
@@ -485,13 +485,15 @@
           ? 'triggerDetailHeroPrimaryPlayClient()'
           : 'enterDetailForegroundTrailerModeClient(event)';
 
+        const hidePrimaryTrailerBtnNow = Boolean(!hasVipStreams && !isSeedOnly && !hasVerifiedDetailTrailer);
+        const hideSecondaryTrailerBtnNow = Boolean(!isSeedOnly && !hasVerifiedDetailTrailer);
         const primaryActionButtonsHtml =
-          '<button type="button" id="detailPrimaryPlayBtn" class="detail-btn-play-white' + (!hasVipStreams && !isSeedOnly && !hasVerifiedDetailTrailer ? ' is-trailer-unavailable' : '') + '" onclick="' + primaryClickJs + '" title="' + (!hasVipStreams && !isSeedOnly && !hasVerifiedDetailTrailer ? 'Kein direkt abspielbarer Trailer gefunden – YouTube-Suche öffnen' : '') + '">' +
+          '<button type="button" id="detailPrimaryPlayBtn" class="detail-btn-play-white' + (hidePrimaryTrailerBtnNow ? ' is-trailer-unavailable' : '') + '"' + (hidePrimaryTrailerBtnNow ? ' hidden style="display:none" aria-hidden="true"' : '') + ' onclick="' + primaryClickJs + '" title="' + (hasVipStreams ? '' : 'Trailer direkt im Vordergrund abspielen') + '">' +
             primaryPlayBtnHtml +
           '</button>' +
           (showLegacyDeliveryChipOnStage ? buildModalDeliveryTargetChipHtml() : '') +
           (hasVipStreams ? (
-            '<button type="button" id="detailTrailerBtn" class="detail-btn-glass' + (!isSeedOnly && !hasVerifiedDetailTrailer ? ' is-trailer-unavailable' : '') + '" onclick="enterDetailForegroundTrailerModeClient(event)" title="' + (!isSeedOnly && !hasVerifiedDetailTrailer ? 'Kein direkt abspielbarer Trailer gefunden – YouTube-Suche öffnen' : (detailTrailerCandCount > 1 ? ('Trailer im Vordergrund abspielen (' + detailTrailerCandCount + ' Clips verfügbar)') : 'Alle Elemente ausblenden & Trailer im Vordergrund abspielen (ohne Neuladen)')) + '">' + (!isSeedOnly && !hasVerifiedDetailTrailer ? '<svg class="ui-ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>Trailer suchen' : '<svg class="ui-ico" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M7 4v16M17 4v16M3 8h4M3 16h4M17 8h4M17 16h4M7 12h10"/></svg>Trailer') + '</button>'
+            '<button type="button" id="detailTrailerBtn" class="detail-btn-glass' + (hideSecondaryTrailerBtnNow ? ' is-trailer-unavailable' : '') + '"' + (hideSecondaryTrailerBtnNow ? ' hidden style="display:none" aria-hidden="true"' : '') + ' onclick="enterDetailForegroundTrailerModeClient(event)" title="' + (detailTrailerCandCount > 1 ? ('Trailer im Vordergrund abspielen (' + detailTrailerCandCount + ' Clips verfügbar)') : 'Alle Elemente ausblenden & Trailer im Vordergrund abspielen (ohne Neuladen)') + '"><svg class="ui-ico" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M7 4v16M17 4v16M3 8h4M3 16h4M17 8h4M17 16h4M7 12h10"/></svg>Trailer</button>'
           ) : '') +
           '<button type="button" id="modalWishlistBtn" class="detail-btn-glass ' + (d.isSaved ? "saved" : "") + '" aria-pressed="' + (d.isSaved ? "true" : "false") + '" onclick="toggleWishlistItem(\\'' + type + '\\',' + Number(d.id) + ')">' +
             (d.isSaved
@@ -656,7 +658,11 @@
             stickyPlayBtn.setAttribute("onclick", primaryClickJs);
             const stickyTrailerMissing = Boolean(!hasVipStreams && !isSeedOnly && !hasVerifiedDetailTrailer);
             stickyPlayBtn.classList.toggle("is-trailer-unavailable", stickyTrailerMissing);
-            stickyPlayBtn.setAttribute("title", stickyTrailerMissing ? "Kein direkt abspielbarer Trailer gefunden – YouTube-Suche öffnen" : "");
+            stickyPlayBtn.hidden = stickyTrailerMissing;
+            stickyPlayBtn.style.display = stickyTrailerMissing ? "none" : "";
+            if (stickyTrailerMissing) stickyPlayBtn.setAttribute("aria-hidden", "true");
+            else stickyPlayBtn.removeAttribute("aria-hidden");
+            stickyPlayBtn.setAttribute("title", stickyTrailerMissing ? "" : (hasVipStreams ? "" : "Trailer direkt im Vordergrund abspielen"));
           }
           const stickyWishBtn = document.getElementById("modalStickyWishlistBtn");
           if (stickyWishBtn) {
@@ -802,7 +808,7 @@
                 ((d.vote && d.vote !== "0.0") ? ('<span class="hero-meta-star" style="font-size:13px">★ ' + esc(d.vote) + '</span>') : '') +
               '</div>' +
               '<div class="detail-sticky-mini-actions">' +
-                '<button type="button" id="detailStickyPrimaryPlayBtn" class="detail-btn-play-white' + (!hasVipStreams && !isSeedOnly && !hasVerifiedDetailTrailer ? ' is-trailer-unavailable' : '') + '" onclick="' + primaryClickJs + '" title="' + (!hasVipStreams && !isSeedOnly && !hasVerifiedDetailTrailer ? 'Kein direkt abspielbarer Trailer gefunden – YouTube-Suche öffnen' : '') + '">' + primaryPlayBtnHtml + '</button>' +
+                '<button type="button" id="detailStickyPrimaryPlayBtn" class="detail-btn-play-white' + (hidePrimaryTrailerBtnNow ? ' is-trailer-unavailable' : '') + '"' + (hidePrimaryTrailerBtnNow ? ' hidden style="display:none" aria-hidden="true"' : '') + ' onclick="' + primaryClickJs + '" title="' + (hasVipStreams ? '' : 'Trailer direkt im Vordergrund abspielen') + '">' + primaryPlayBtnHtml + '</button>' +
                 '<button type="button" id="modalStickyWishlistBtn" class="detail-btn-glass ' + (d.isSaved ? "saved" : "") + '" aria-pressed="' + (d.isSaved ? "true" : "false") + '" onclick="toggleWishlistItem(\\'' + type + '\\',' + Number(d.id) + ')" title="Auf die Merkliste setzen / entfernen" aria-label="' + (d.isSaved ? 'Gespeichert' : 'Speichern') + '">' + (d.isSaved ? '<svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg><span class="sticky-btn-label">Gespeichert</span>' : '<svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg><span class="sticky-btn-label">Speichern</span>') + '</button>' +
                 '<button type="button" class="detail-btn-glass" onclick="scrollDetailModalToHeroStageTopClient()" title="Nach oben zur Übersicht" aria-label="Nach oben zur Übersicht"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 19V5M5 12l7-7 7 7"/></svg><span class="sticky-btn-label">Übersicht</span></button>' +
                 '<button type="button" class="btn close-slate tp-close-btn is-glass" onclick="closeDetailModal()" title="Detailansicht schließen (Esc)" aria-label="Detailansicht schließen"><svg class="ui-ico tp-close-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg></button>' +
@@ -1329,13 +1335,52 @@
         if (v1ImmediateDetail) {
           seedItem = v1ImmediateDetail;
         }
-        if (seedItem) {
-          addRecentViewedItem(seedItem, type);
-        } else if (id && (preTitle || prePoster)) {
-          addRecentViewedItem({ id, title: preTitle, poster_path: prePoster }, type);
+        const kidsProfileActiveOpen = typeof window.isKidsProfileActiveClient === "function" && window.isKidsProfileActiveClient();
+        const kidsMaxFskOpen = typeof window.getActiveProfileMaxFskClient === "function" ? window.getActiveProfileMaxFskClient() : 12;
+        const abortKidsBlockedDetailClient = (reasonText) => {
+          setBusyState(false);
+          try {
+            const modalRootEl = document.getElementById("modalRoot");
+            if (modalRootEl && modalRootEl.firstElementChild) {
+              if (typeof closeDetailModal === "function") closeDetailModal();
+              else tpClearElClient(modalRootEl);
+            }
+          } catch (_e) {}
+          state.activeDetails = null;
+          if (typeof window.scrubBlockedDeepLinkUrlParamsClient === "function") {
+            window.scrubBlockedDeepLinkUrlParamsClient();
+          }
+          if (typeof window.notifyKidsProfileBlockedMediaClient === "function") {
+            window.notifyKidsProfileBlockedMediaClient(reasonText, () => {
+              openDetails(type, id, autoOpenTrailer, preTitle, prePoster, forceSeasonNum);
+            });
+          }
+        };
+        const preResolvedFskAge = (kidsProfileActiveOpen && typeof window.resolveFskAgeForMediaClient === "function")
+          ? window.resolveFskAgeForMediaClient(type, id, seedItem)
+          : null;
+        if (kidsProfileActiveOpen && preResolvedFskAge !== null && preResolvedFskAge > kidsMaxFskOpen) {
+          abortKidsBlockedDetailClient("FSK " + String(preResolvedFskAge));
+          return;
         }
-        if (typeof window.notifyTvSyncDetailOpenedClient === "function") {
-          window.notifyTvSyncDetailOpenedClient(type, Number(id), Boolean(autoOpenTrailer), preTitle || (seedItem && seedItem.title) || "");
+        // Im Kinder-Profil darf ein Titel mit noch unbekannter FSK ("FSK ?") erst nach verifizierter FSK-Prüfung
+        // im Verlauf landen oder als 0ms-Sofort-Bühne angezeigt werden (Fail-Closed).
+        const canPreviewBeforeVerify = !kidsProfileActiveOpen || (preResolvedFskAge !== null && preResolvedFskAge <= kidsMaxFskOpen);
+        let tvSyncDetailNotified = false;
+        const emitTvSyncDetailOpenedOnceClient = (resolvedTitle) => {
+          if (tvSyncDetailNotified) return;
+          tvSyncDetailNotified = true;
+          if (typeof window.notifyTvSyncDetailOpenedClient === "function") {
+            window.notifyTvSyncDetailOpenedClient(type, Number(id), Boolean(autoOpenTrailer), resolvedTitle || preTitle || (seedItem && seedItem.title) || "");
+          }
+        };
+        if (canPreviewBeforeVerify) {
+          if (seedItem) {
+            addRecentViewedItem(seedItem, type);
+          } else if (id && (preTitle || prePoster)) {
+            addRecentViewedItem({ id, title: preTitle, poster_path: prePoster }, type);
+          }
+          emitTvSyncDetailOpenedOnceClient(preTitle || (seedItem && seedItem.title) || "");
         }
         if (typeof window.refreshTvSyncDevicesLazyClient === "function") {
           window.refreshTvSyncDevicesLazyClient(false);
@@ -1346,7 +1391,7 @@
         const detailsTtlMs = (typeof CLIENT_DETAILS_TTL_MS === "number") ? CLIENT_DETAILS_TTL_MS : CLIENT_CACHE_TTL_MS;
         const hasValidCache = Boolean(cachedEntry && (Date.now() - cachedEntry.ts < detailsTtlMs));
 
-        if (!hasValidCache && seedItem) {
+        if (!hasValidCache && seedItem && canPreviewBeforeVerify) {
           // 0ms SOFORT-BÜHNE: Vorhandene Daten aus dem Hero-Slider / TelePortCatalog sofort rendern!
           state.activeDetails = { ...seedItem, typeCode: type, id: seedItem.id || id };
           renderOrPatchDetailStageClient(type, id, state.activeDetails, forceSeasonNum, autoOpenTrailer, false);
@@ -1367,7 +1412,18 @@
         );
         const hasLocalTmdbOpen = Boolean(typeof hasLocalTmdbApiKeyClient === "function" && hasLocalTmdbApiKeyClient());
         if (!hasValidCache && !hasLocalTmdbOpen && ((v1ImmediateDetail && isOfflineOrServerUnavailableOpen) || (isZeroWorkerEnvOpen && seedItem))) {
+          if (kidsProfileActiveOpen && typeof window.isMediaAllowedByActiveProfileClient === "function") {
+            const checkObj = v1ImmediateDetail || seedItem;
+            if (!window.isMediaAllowedByActiveProfileClient(checkObj, type, (checkObj && checkObj.id) || id)) {
+              const reasonOff = typeof window.getKidsProfileBlockReasonClient === "function"
+                ? window.getKidsProfileBlockReasonClient(checkObj, type, (checkObj && checkObj.id) || id)
+                : "FSK unbekannt (FSK ?)";
+              abortKidsBlockedDetailClient(reasonOff);
+              return;
+            }
+          }
           const resolvedOfflineDetailId = (v1ImmediateDetail && v1ImmediateDetail.id) || (seedItem && seedItem.id) || id;
+          emitTvSyncDetailOpenedOnceClient((v1ImmediateDetail && v1ImmediateDetail.title) || (seedItem && seedItem.title) || preTitle || "");
           if (window._pendingModalAdminAction === "poster") {
             window._pendingModalAdminAction = null;
             toggleModalPosterPicker(type, resolvedOfflineDetailId);
@@ -1441,6 +1497,16 @@
           if (reqSeq !== activeDetailReqSeq) {
             return;
           }
+          // Fail-Closed FSK-Schutz nach Detail-Abruf (blockiert FSK 16, FSK 18 UND FSK ? im Kinder-Profil)
+          if (kidsProfileActiveOpen && typeof window.isMediaAllowedByActiveProfileClient === "function") {
+            if (!window.isMediaAllowedByActiveProfileClient(d, type, d.id || id)) {
+              const reasonDet = typeof window.getKidsProfileBlockReasonClient === "function"
+                ? window.getKidsProfileBlockReasonClient(d, type, d.id || id)
+                : "FSK unbekannt (FSK ?)";
+              abortKidsBlockedDetailClient(reasonDet);
+              return;
+            }
+          }
           if (seedItem && seedItem._showTranslatedOverviewDe && seedItem._translatedOverviewDe) {
             d._translatedOverviewDe = seedItem._translatedOverviewDe;
             d._showTranslatedOverviewDe = true;
@@ -1455,8 +1521,9 @@
           if (d.botUsername) state.botUsername = d.botUsername;
           if (d.isSaved) savedKeysSet.add(typeof toCanonicalMediaIdClient === "function" ? toCanonicalMediaIdClient(type, d.id || id) : ((type === "s" ? "tv_" : "m_") + (d.id || id)));
           addRecentViewedItem(d, type);
+          emitTvSyncDetailOpenedOnceClient(d.title || d.name || preTitle || "");
 
-          renderOrPatchDetailStageClient(type, id, state.activeDetails, forceSeasonNum, autoOpenTrailer, Boolean(!hasValidCache && seedItem));
+          renderOrPatchDetailStageClient(type, id, state.activeDetails, forceSeasonNum, autoOpenTrailer, Boolean(!hasValidCache && seedItem && canPreviewBeforeVerify));
 
           if (window._pendingModalAdminAction === "poster") {
             window._pendingModalAdminAction = null;
@@ -1498,6 +1565,15 @@
                 if (typeof schedulePersistDetailsCacheClient === "function") {
                   schedulePersistDetailsCacheClient();
                 }
+                if (kidsProfileActiveOpen && typeof window.isMediaAllowedByActiveProfileClient === "function") {
+                  if (!window.isMediaAllowedByActiveProfileClient(localFallbackD, type, localFallbackD.id || id)) {
+                    const reasonFb = typeof window.getKidsProfileBlockReasonClient === "function"
+                      ? window.getKidsProfileBlockReasonClient(localFallbackD, type, localFallbackD.id || id)
+                      : "FSK unbekannt (FSK ?)";
+                    abortKidsBlockedDetailClient(reasonFb);
+                    return;
+                  }
+                }
                 if (typeof isLocalSavedKeysHydratedClient === "function" && isLocalSavedKeysHydratedClient() && typeof savedKeysSet !== "undefined") {
                   localFallbackD.isSaved = typeof isMediaSavedInWatchlistClient === "function"
                     ? isMediaSavedInWatchlistClient(type, localFallbackD.id || id)
@@ -1505,7 +1581,8 @@
                 }
                 state.activeDetails = { ...localFallbackD, typeCode: type, id: localFallbackD.id || id };
                 addRecentViewedItem(localFallbackD, type);
-                renderOrPatchDetailStageClient(type, id, state.activeDetails, forceSeasonNum, autoOpenTrailer, Boolean(!hasValidCache && seedItem));
+                emitTvSyncDetailOpenedOnceClient(localFallbackD.title || localFallbackD.name || preTitle || "");
+                renderOrPatchDetailStageClient(type, id, state.activeDetails, forceSeasonNum, autoOpenTrailer, Boolean(!hasValidCache && seedItem && canPreviewBeforeVerify));
                 return;
               }
             } catch (_localDetCatchErr) {}
@@ -1524,8 +1601,18 @@
             if (!v1ImmediateDetail) {
               const offlineDetail = buildTelePortV1DetailObjectClient(type, id, v1OfflineHit, seedItem, preTitle, prePoster);
               if (offlineDetail) {
+                if (kidsProfileActiveOpen && typeof window.isMediaAllowedByActiveProfileClient === "function") {
+                  if (!window.isMediaAllowedByActiveProfileClient(offlineDetail, type, offlineDetail.id || id)) {
+                    const reasonV1Off = typeof window.getKidsProfileBlockReasonClient === "function"
+                      ? window.getKidsProfileBlockReasonClient(offlineDetail, type, offlineDetail.id || id)
+                      : "FSK unbekannt (FSK ?)";
+                    abortKidsBlockedDetailClient(reasonV1Off);
+                    return;
+                  }
+                }
                 state.activeDetails = offlineDetail;
                 addRecentViewedItem(offlineDetail, type);
+                emitTvSyncDetailOpenedOnceClient(offlineDetail.title || offlineDetail.name || preTitle || "");
                 renderOrPatchDetailStageClient(type, id, state.activeDetails, forceSeasonNum, autoOpenTrailer, false);
               }
             }

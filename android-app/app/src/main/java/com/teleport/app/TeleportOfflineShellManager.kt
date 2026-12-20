@@ -174,7 +174,7 @@ class TeleportOfflineShellManager(
                     bytes = bytes
                 )
                 // Prune outdated content-hashed versions sharing the same prefix
-                val trackedPrefixes = listOf("tma-app.", "tma-style.", "tma-crypto.", "tma-admin.", "tma-admin-v1.")
+                val trackedPrefixes = listOf("tma-app.", "tma-style.", "tma-crypto.", "tma-modals.", "tma-spatial.", "tma-admin.", "tma-admin-v1.")
                 val matchedPrefix = trackedPrefixes.firstOrNull { fileName.startsWith(it) }
                 if (matchedPrefix != null) {
                     assetsDir.listFiles()?.forEach { existing ->

@@ -159,7 +159,7 @@
         display: flex;
         flex-direction: column;
         justify-content: space-between;
-        padding: calc(var(--sticky-header-height, 54px) + 16px) 28px 14px;
+        padding: calc(var(--sticky-header-height, 54px) + 16px) calc(28px + var(--tg-safe-right, env(safe-area-inset-right, 0px))) calc(14px + var(--tg-safe-bottom, env(safe-area-inset-bottom, 0px))) calc(28px + var(--tg-safe-left, env(safe-area-inset-left, 0px)));
         overflow: hidden;
         touch-action: pan-x;
       }
@@ -253,9 +253,7 @@
       }
       /* Hochkant-Ansicht (Portrait): Normale 2:3 Filmcover unbeschnitten; im Querformat (auch am Handy!) immer Backdrop */
       @media (orientation: portrait) {
-        .hero-backdrop-layer,
-        .hero-backdrop-layer.is-poster-fallback,
-        .detail-hero-stage:not([data-has-backdrop="1"]) .detail-backdrop-layer {
+        .hero-backdrop-layer:not(.is-poster-fallback) {
           inset: 0 !important;
           background-image:
             radial-gradient(circle at 50% 42%, rgba(2, 6, 18, 0) 22%, rgba(4, 7, 15, 0.76) 58%, rgba(4, 7, 15, 0.98) 88%),
@@ -265,6 +263,20 @@
           background-size: 100% 100%, contain, 100% 100% !important;
           background-repeat: no-repeat, no-repeat, no-repeat !important;
           background-color: #04070f !important;
+        }
+        .hero-backdrop-layer.is-poster-fallback,
+        .detail-hero-stage:not([data-has-backdrop="1"]) .detail-backdrop-layer,
+        .detail-hero-stage.is-poster-blur-backdrop .detail-backdrop-layer {
+          inset: 0 !important;
+          background-image:
+            var(--hero-bg-portrait, var(--hero-bg-landscape, none)),
+            radial-gradient(circle at 50% 42%, rgba(var(--ambi-1, 14, 165, 233), 0.34) 0%, rgba(var(--ambi-2, 37, 99, 235), 0.16) 46%, rgba(4, 7, 15, 0.98) 85%) !important;
+          background-position: center 22%, center center !important;
+          background-size: cover, 100% 100% !important;
+          background-repeat: no-repeat, no-repeat !important;
+          background-color: #04070f !important;
+          filter: blur(22px) saturate(1.18) brightness(0.58);
+          transform: translate3d(0, var(--detail-parallax-y, 0px), 0) scale(1.12);
         }
         .hero-scrim-layer,
         .hero-stage-wrap.hero-bright-backdrop .hero-scrim-layer {
@@ -998,7 +1010,7 @@
       @media (max-width: 960px) {
         header {
           --top-bar-h: 42px;
-          padding: calc(6px + var(--tg-safe-top, 0px)) calc(8px + var(--tg-safe-right, 0px)) 6px calc(8px + var(--tg-safe-left, 0px));
+          padding: calc(6px + var(--tg-safe-top, env(safe-area-inset-top, 0px))) calc(8px + var(--tg-safe-right, env(safe-area-inset-right, 0px))) 6px calc(8px + var(--tg-safe-left, env(safe-area-inset-left, 0px)));
           gap: 5px;
         }
         /* Mobilansicht: Nur klare Symbole ohne Text (☰, 🎬|📺, 💾, ▴) + ergonomische Touch-Höhe (42px) */
@@ -1104,7 +1116,7 @@
         .hero-curtain-shell:not(.is-collapsed) { margin-top: calc(-1 * var(--sticky-header-height, 54px)); margin-bottom: 0px; }
         .hero-stage-wrap { margin: 0; }
         .hero,
-        .detail-hero-stage { min-height: 100vh; min-height: 100dvh; height: 100dvh; padding: calc(var(--sticky-header-height, 54px) + 10px) 14px 10px; border-radius: 0; }
+        .detail-hero-stage { min-height: 100vh; min-height: 100dvh; height: 100dvh; padding: calc(var(--sticky-header-height, 54px) + 10px) calc(14px + var(--tg-safe-right, env(safe-area-inset-right, 0px))) calc(12px + var(--tg-safe-bottom, env(safe-area-inset-bottom, 0px))) calc(14px + var(--tg-safe-left, env(safe-area-inset-left, 0px))); border-radius: 0; }
         .hero-inner { min-height: clamp(320px, 64dvh, 540px); gap: 8px; }
         .hero-title-text { font-size: clamp(24px, 7vw, 34px); }
         .hero-desc { font-size: 12.5px; margin-bottom: 8px; }
@@ -1135,7 +1147,7 @@
         }
         header {
           --top-bar-h: 36px !important;
-          padding-top: calc(3px + var(--tg-safe-top, 0px)) !important;
+          padding-top: calc(3px + var(--tg-safe-top, env(safe-area-inset-top, 0px))) !important;
           padding-bottom: 3px !important;
         }
         .floating-filter-bar {
@@ -2790,8 +2802,8 @@
       /* Smarter Floating-Seitenindikator unten rechts (öffnen per Touch, Maus oder TV-Remote) */
       #smartPageIndicatorBtn {
         position: fixed;
-        right: 16px;
-        bottom: 16px;
+        right: calc(16px + var(--tg-safe-right, env(safe-area-inset-right, 0px)));
+        bottom: calc(16px + var(--tg-safe-bottom, env(safe-area-inset-bottom, 0px)));
         z-index: 74;
         display: none;
         align-items: center;
@@ -2837,7 +2849,7 @@
         display: flex;
         align-items: center;
         justify-content: center;
-        padding: 16px;
+        padding: calc(16px + var(--tg-safe-top, env(safe-area-inset-top, 0px))) calc(16px + var(--tg-safe-right, env(safe-area-inset-right, 0px))) calc(16px + var(--tg-safe-bottom, env(safe-area-inset-bottom, 0px))) calc(16px + var(--tg-safe-left, env(safe-area-inset-left, 0px)));
         animation: fadeIn 0.15s ease;
       }
       .page-jump-modal-box {

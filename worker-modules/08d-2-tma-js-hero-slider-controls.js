@@ -1667,8 +1667,9 @@
                           const heroPlayLabel = hasV1HeroPlay ? v1HeroInfo.label : "Abspielen";
                           const heroPlayTitle = hasV1HeroPlay ? v1HeroInfo.tooltip : "Direkt abspielen";
                           const trailerBtnCls = hasV1HeroPlay ? "hero-btn-info hero-action-btn" : "hero-btn-play hero-action-btn";
+                          const hideHeroTrailerBtn = Boolean(hero._trailerChecked && hero._hasEmbeddableTrailer === false);
                           return '<button type="button" id="heroBtnPlay" class="hero-btn-play hero-action-btn"' + (hasV1HeroPlay ? '' : ' style="display:none"') + ' onclick="triggerHeroSlidePrimaryPlayClient(event)" title="' + esc(heroPlayTitle) + '"><svg class="ui-ico ui-ico-fill" viewBox="0 0 24 24" aria-hidden="true"><path d="M7 5.5v13l11-6.5z"/></svg>' + esc(heroPlayLabel) + '</button>' +
-                            '<button type="button" id="heroBtnTrailer" class="' + trailerBtnCls + (hero._trailerChecked && hero._hasEmbeddableTrailer === false ? ' is-trailer-unavailable' : '') + '" onclick="enterHeroForegroundTrailerModeClient(event,false)" title="' + (hero._trailerChecked && hero._hasEmbeddableTrailer === false ? 'Kein direkt abspielbarer Trailer verfügbar – YouTube-Suche öffnen' : 'Trailer direkt im Hauptslider einblenden') + '">' + (hero._trailerChecked && hero._hasEmbeddableTrailer === false ? '<svg class="ui-ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>Trailer suchen' : '<svg class="ui-ico ui-ico-fill" viewBox="0 0 24 24" aria-hidden="true"><path d="M7 5.5v13l11-6.5z"/></svg>Trailer') + '</button>';
+                            '<button type="button" id="heroBtnTrailer" class="' + trailerBtnCls + (hideHeroTrailerBtn ? ' is-trailer-unavailable' : '') + '"' + (hideHeroTrailerBtn ? ' hidden style="display:none" aria-hidden="true"' : '') + ' onclick="enterHeroForegroundTrailerModeClient(event,false)" title="Trailer direkt im Hauptslider einblenden"><svg class="ui-ico ui-ico-fill" viewBox="0 0 24 24" aria-hidden="true"><path d="M7 5.5v13l11-6.5z"/></svg>Trailer</button>';
                         })() +
                         '<button type="button" id="heroBtnDetails" class="hero-btn-info hero-action-btn" onclick="openDetails(\\''+ heroType +'\\',' + hero.id + ')"><svg class="ui-ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 16v-4M12 8h.01"/></svg>Details</button>' +
                         '<button type="button" id="heroBtnWishlist" class="hero-btn-wishlist hero-action-btn ' + (isHeroSaved ? 'saved' : '') + '" data-hero-wl-key="' + heroCardKey + '" onclick="quickToggleCardWishlist(event,\\'' + heroType + '\\',' + hero.id + ')" title="' + (isHeroSaved ? 'Aus deiner Merkliste entfernen' : 'Direkt in deiner Merkliste speichern') + '">' + (isHeroSaved ? '<svg class="ui-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg>Gespeichert' : '<svg class="ui-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>Speichern') + '</button>' +
@@ -2300,6 +2301,8 @@
         }
         if (state.currentCompanyId) count += 1;
         if (s.onlyVipStreams && isCurrentUserVip()) count += 1;
+        if (s.quickFilter4k) count += 1;
+        if (s.quickFilterDe) count += 1;
         if (s.showUnreleased) count += 1;
         const addArr = (arr) => {
           if (Array.isArray(arr) && arr.length > 0) count += arr.length;

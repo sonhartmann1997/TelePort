@@ -1,3 +1,4 @@
+      /* @TMA_LAZY_MODALS_JS_START */
       // =========================================================================
       // GRANULARER "FOLGEN KORRIGIEREN"-DIALOG & "FEHLER MELDEN"-MODAL (CLIENT)
       // =========================================================================
@@ -1698,8 +1699,28 @@
         }
       }
 
+      function getProfileSafeWishlistItemsClient() {
+        const raw = Array.isArray(state.cachedWishlistItems) ? state.cachedWishlistItems : [];
+        return raw.filter((it) => {
+          if (!it) return false;
+          const isEp = it.contentType === "episode";
+          const isSer = it.contentType === "series" || isEp || it.type === "s";
+          const tc = isSer ? "s" : "m";
+          const targetId = Number(isEp ? it.seriesId : (it.tmdbId || it.id)) || 0;
+          if (typeof window.isMediaTombstonedClient === "function") {
+            if (window.isMediaTombstonedClient({ ...it, id: targetId, tmdbId: targetId, typeCode: tc }, tc)) {
+              return false;
+            }
+          }
+          if (typeof window.isMediaAllowedByActiveProfileClient === "function") {
+            return window.isMediaAllowedByActiveProfileClient(it, tc, targetId);
+          }
+          return true;
+        });
+      }
+
       function getFilteredAndSortedWishlistItems() {
-        const allItems = state.cachedWishlistItems || [];
+        const allItems = getProfileSafeWishlistItemsClient();
         const folders = state.cachedWishlistFolders || [];
         const cur = state.wlFolder || "root";
         const disabledFolderIds = new Set(folders.filter(f => f.enabled === false).map(f => f.id));
@@ -1817,7 +1838,7 @@
               ? ('<span class="card-wl-folder-link ui-inline" title="Antippen, um Playlist / Ordner zuzuweisen" onclick="event.stopPropagation();openWishlistFolderAssignPopupClient(\\'' + escJs(it.uid) + '\\',\\'' + escJs(it.title || 'Titel') + '\\',\\'' + escJs(it.folderId || '') + '\\',' + (isSer ? 'true' : 'false') + ')">' + uiIcoClient("folder", "ui-ico-xs") + '<span>' + (plObj ? (esc(plObj.name.slice(0, 11)) + ' ▾') : (mediaLabel + ' ▾')) + '</span></span>')
               : ('<span class="ui-inline">' + (plObj ? (uiIcoClient("folder", "ui-ico-xs") + '<span>' + esc(plObj.name.slice(0, 12)) + '</span>') : mediaLabel) + '</span>');
             const isWlCoverMissing = !resolvedCardPoster;
-            const wlPosterSrc = resolvedCardPoster ? esc(resolvedCardPoster) : buildPosterFallbackSvg(it.title, isSer ? 'SERIE' : 'FILM');
+            const wlPosterSrc = resolvedCardPoster ? esc(resolvedCardPoster) : buildPosterFallbackSvg(it.title, isSer ? 'SERIE' : 'FILM', it.year);
             return '<div class="card card-saved" tabindex="0" data-card-key="' + esc(cardKey) + '" data-card-type="' + tc + '" data-card-id="' + targetId + '" data-card-title="' + itemTitleSafe + '" data-card-year="' + yrStr + '" data-card-rating="' + esc(ratStr) + '" data-card-vip="" data-card-saved="1" data-card-media-label="' + mediaLabel + '" data-wl-uid="' + esc(it.uid || '') + '" onclick="openDetails(\\'' + tc + '\\',' + targetId + ')">' +
               '<div class="card-poster-wrap">' +
                 '<div class="card-top-left-stack">' +
@@ -1892,7 +1913,7 @@
               '<div class="ep-title" role="button" style="display:flex;align-items:center;gap:8px;flex:1;min-width:180px;cursor:pointer" tabindex="0" onclick="openDetails(\\''+(isSer?'s':'m')+'\\','+targetId+',false)" onkeydown="if(event.key===\\'Enter\\'||event.key===\\' \\'||event.key===\\'Select\\'||event.keyCode===23){event.preventDefault();event.stopPropagation();openDetails(\\''+(isSer?'s':'m')+'\\','+targetId+',false);}">' +
                 (thumbUrl
                   ? '<img class="lazy-cover-img is-loading" src="' + LAZY_POSTER_PLACEHOLDER_SVG + '" data-lazy-src="' + esc(thumbUrl) + '" data-cover-key="' + esc((isSer ? 's' : 'm') + '_' + Number(targetId || 0)) + '" data-cover-type="' + (isSer ? 's' : 'm') + '" data-cover-id="' + Number(targetId || 0) + '" data-cover-title="' + esc(it.title || 'Titel') + '" data-cover-year="' + esc((it.year && it.year !== 'K. A.') ? String(it.year).slice(0, 4) : '') + '" decoding="async" referrerpolicy="no-referrer" style="width:32px;height:46px;object-fit:cover;border-radius:4px;flex-shrink:0" alt="" />'
-                  : '<img class="lazy-cover-img is-loading" src="' + LAZY_POSTER_PLACEHOLDER_SVG + '" data-lazy-src="' + buildPosterFallbackSvg(it.title, isSer ? 'SERIE' : 'FILM') + '" data-cover-key="' + esc((isSer ? 's' : 'm') + '_' + Number(targetId || 0)) + '" data-cover-type="' + (isSer ? 's' : 'm') + '" data-cover-id="' + Number(targetId || 0) + '" data-cover-title="' + esc(it.title || 'Titel') + '" data-cover-year="' + esc((it.year && it.year !== 'K. A.') ? String(it.year).slice(0, 4) : '') + '" data-cover-missing="1" decoding="async" referrerpolicy="no-referrer" style="width:32px;height:46px;object-fit:cover;border-radius:4px;flex-shrink:0" alt="" />') +
+                  : '<img class="lazy-cover-img is-loading" src="' + LAZY_POSTER_PLACEHOLDER_SVG + '" data-lazy-src="' + buildPosterFallbackSvg(it.title, isSer ? 'SERIE' : 'FILM', it.year) + '" data-cover-key="' + esc((isSer ? 's' : 'm') + '_' + Number(targetId || 0)) + '" data-cover-type="' + (isSer ? 's' : 'm') + '" data-cover-id="' + Number(targetId || 0) + '" data-cover-title="' + esc(it.title || 'Titel') + '" data-cover-year="' + esc((it.year && it.year !== 'K. A.') ? String(it.year).slice(0, 4) : '') + '" data-cover-missing="1" decoding="async" referrerpolicy="no-referrer" style="width:32px;height:46px;object-fit:cover;border-radius:4px;flex-shrink:0" alt="" />') +
                 '<div>' +
                   '<div style="font-size:12.5px;font-weight:800;color:var(--text)"><span class="ui-inline" style="color:var(--text-muted);font-size:11px;margin-right:6px">' + badge + '</span>' + esc(it.title) + (it.year && it.year !== 'K. A.' ? ' <span style="color:var(--text-muted);font-size:11px">(' + esc(it.year) + ')</span>' : '') + plTag + '</div>' +
                   (it.allQualities || it.quality ? '<div style="font-size:10.5px;color:var(--text-muted);margin-top:2px">' + esc(it.allQualities || it.quality) + '</div>' : '') +
@@ -1929,7 +1950,7 @@
           onchange: String(prevFocusEl.getAttribute && prevFocusEl.getAttribute("onchange") || ""),
           wasResetBtn: Boolean(prevFocusEl.getAttribute && String(prevFocusEl.getAttribute("onclick") || "").includes("resetWishlistFiltersQuickClient"))
         } : null;
-        const allItems = state.cachedWishlistItems || [];
+        const allItems = getProfileSafeWishlistItemsClient();
         const folders = state.cachedWishlistFolders || [];
         const cur = state.wlFolder || "root";
         const disabledFolderIds = new Set(folders.filter(f => f.enabled === false).map(f => f.id));
@@ -3093,5 +3114,6 @@
           }
         }
       }
+      /* @TMA_LAZY_MODALS_JS_END */
 
       /* @TMA_LAZY_ADMIN_JS_START */

@@ -353,10 +353,10 @@ export type TelePortKnownWorkerErrorCode =
   | "FORBIDDEN";
 
 const TELEPORT_MKV_DTS_IOS_NOTICE =
-  "Dieses MKV-/DTS-Video kann im iOS-/Web-Browser nicht nativ dekodiert werden. Für MKV/DTS bitte die Android/Fire-TV-App nutzen oder MP4/H.264-Quelle wählen.";
+  "Dieses Format (MKV/HEVC/AC3/DTS) wird im Web-Browser nicht nativ unterstützt. Für MKV/DTS bitte die Android/Fire-TV-App nutzen oder MP4/H.264-Quelle wählen.";
 
 const TELEPORT_UNSUPPORTED_WEB_FORMAT_NOTICE =
-  "Dieses Video-/Audio-Format (z. B. MKV, HEVC/H.265 oder Dolby AC3/DTS) kann im Browser nicht nativ dekodiert werden. Für MKV/DTS bitte die Android/Fire-TV-App nutzen oder MP4/H.264-Quelle wählen.";
+  "Dieses Video-/Audio-Format (MKV, HEVC/H.265 oder AC3/DTS) wird von diesem Browser nicht nativ unterstützt. Für MKV/DTS bitte die Android/Fire-TV-App nutzen oder MP4/H.264-Quelle wählen.";
 
 export function isIosSafariOrTmaBrowser(): boolean {
   try {
@@ -469,7 +469,19 @@ export function checkBrowserCanPlaySource(source: Partial<TelePortStreamSource> 
 
   const rawMime = String(source.orig_mime_type || "").trim();
   const rawCodec = String(source.codec || "").trim().toLowerCase();
-  const extraHint = String((source as any)?.filename || (source as any)?.label || "").trim().toLowerCase();
+  const srcAny = source as any;
+  const extraHint = [
+    srcAny?.filename,
+    srcAny?.raw_filename,
+    srcAny?.label,
+    srcAny?.container,
+    srcAny?.video_codec,
+    srcAny?.audio_codec,
+  ]
+    .filter(Boolean)
+    .join(" ")
+    .trim()
+    .toLowerCase();
   const combinedCodecHint = `${rawMime.toLowerCase()} ${rawCodec} ${extraHint}`;
   const lowerMime = rawMime.toLowerCase();
   const techMaskLo = Number((source as any)?.tech_mask_lo || 0);
@@ -479,7 +491,7 @@ export function checkBrowserCanPlaySource(source: Partial<TelePortStreamSource> 
   const hasMkv =
     lowerMime.includes("video/x-matroska") ||
     lowerMime.includes("application/x-matroska") ||
-    /\bmkv\b|\.mkv\b/.test(combinedCodecHint);
+    /\b(?:mkv|matroska)\b|\.mkv\b/i.test(combinedCodecHint);
 
   const hasDts = hasDtsBit || /\bdts(?:c|e|h|l|-hd|-ma)?\b/i.test(combinedCodecHint);
 
@@ -519,7 +531,7 @@ export function checkBrowserCanPlaySource(source: Partial<TelePortStreamSource> 
     }
   }
 
-  const hasEc3 = /\bec-3\b|\beac3\b|\bdolby\s*digital\s*plus\b/i.test(combinedCodecHint);
+  const hasEc3 = /\bec-3\b|\beac3\b|\bddp(?:5\.?1|7\.?1|2\.?0)?\b|\bdd\+\b|\bdolby\s*digital\s*plus\b/i.test(combinedCodecHint);
   if (hasEc3) {
     const ec3Support = canPlay('video/mp4; codecs="ec-3"');
     if (!ec3Support) {
@@ -528,7 +540,7 @@ export function checkBrowserCanPlaySource(source: Partial<TelePortStreamSource> 
   }
 
   const hasAc3 =
-    !hasEc3 && /\bac-3\b|\bac3\b|\bdolby\s+digital\b(?!\s*plus)|\bdolby\s+audio\b/i.test(combinedCodecHint);
+    !hasEc3 && /\bac-3\b|\bac3\b|\bdd5\.?1\b|\bdolby\s+digital\b(?!\s*plus)|\bdolby\s+audio\b/i.test(combinedCodecHint);
   if (hasAc3) {
     const ac3Support = canPlay('video/mp4; codecs="ac-3"');
     if (!ac3Support) {
@@ -6501,15 +6513,31 @@ function normalizeSourceChunksOrdered(source: TelePortStreamSource): TelePortStr
 function scoreWebBrowserCodecCompatibility(source: TelePortStreamSource): number {
   const mime = String(source.orig_mime_type || "").toLowerCase();
   const codec = String(source.codec || "").toLowerCase();
-  const combined = `${mime} ${codec}`;
+  const srcAny = source as any;
+  const extra = [
+    srcAny?.filename,
+    srcAny?.raw_filename,
+    srcAny?.label,
+    srcAny?.container,
+    srcAny?.video_codec,
+    srcAny?.audio_codec,
+  ]
+    .filter(Boolean)
+    .join(" ")
+    .toLowerCase();
+  const combined = `${mime} ${codec} ${extra}`;
   let score = 0;
-  if (mime.includes("video/mp4") || /\bmp4\b/.test(combined)) score += 60;
+  if (mime.includes("video/mp4") || /\bmp4\b|\.mp4\b/.test(combined)) score += 60;
   if (/\b(?:h\.?264|avc1?|x264)\b/i.test(combined)) score += 40;
   if (/\b(?:aac|mp4a)\b/i.test(combined)) score += 25;
-  if (mime.includes("matroska") || /\bmkv\b/i.test(combined)) score -= 80;
+  if (mime.includes("matroska") || /\b(?:mkv|matroska)\b|\.mkv\b/i.test(combined)) score -= 80;
   if (/\b(?:hevc|h\.?265|x265|hev1|hvc1)\b/i.test(combined)) score -= 45;
-  if (/\b(?:ac-?3|e-?ac-?3|eac3|dts|truehd|atmos)\b/i.test(combined)) score -= 70;
+  if (/\b(?:ac-?3|e-?ac-?3|eac3|ddp(?:5\.?1|7\.?1|2\.?0)?|dd5\.?1|dts(?:c|e|h|l|-hd|-ma)?|truehd|atmos)\b/i.test(combined)) score -= 70;
   return score;
+}
+
+function isEncryptedV1StreamEnc(enc: unknown): boolean {
+  return enc === "aes-256-ctr" || enc === "aes-256-ctr-v2";
 }
 
 function buildOrderedWebStreamCandidates(
@@ -6538,12 +6566,12 @@ function buildOrderedWebStreamCandidates(
       const bPref = b.source_id === explicitPreferredId ? 1 : 0;
       if (aPref !== bPref) return bPref - aPref;
     }
-    // Verschlüsselte V1-Quellen (aes-256-ctr) strikt vor unverschlüsseltem Altbestand (stream_enc: null) priorisieren
-    const aEnc = a.stream_enc === "aes-256-ctr" ? 1 : 0;
-    const bEnc = b.stream_enc === "aes-256-ctr" ? 1 : 0;
-    if (aEnc !== bEnc) return bEnc - aEnc;
+    // Im Web-Player automatisch MP4/H.264/AAC bevorzugen, verschlüsselte V1-Quellen (aes-256-ctr / aes-256-ctr-v2) vor Altbestand
     const scoreDiff = scoreWebBrowserCodecCompatibility(b) - scoreWebBrowserCodecCompatibility(a);
     if (scoreDiff !== 0) return scoreDiff;
+    const aEnc = isEncryptedV1StreamEnc(a.stream_enc) ? 1 : 0;
+    const bEnc = isEncryptedV1StreamEnc(b.stream_enc) ? 1 : 0;
+    if (aEnc !== bEnc) return bEnc - aEnc;
     return 0;
   });
 }
@@ -6853,7 +6881,7 @@ function openInAppWebStreamPlayerOverlay(payload: {
     playsinline: true,
     "webkit-playsinline": "true",
     preload: "auto",
-    style: "width:100%;height:100%;max-height:100%;background:#000;outline:none",
+    style: "width:100%;height:100%;max-height:100%;object-fit:contain;background:#000;outline:none",
     src: streamUrl,
   });
 
@@ -6861,7 +6889,7 @@ function openInAppWebStreamPlayerOverlay(payload: {
     "div",
     {
       style:
-        "position:relative;flex:1;min-height:0;width:100%;display:flex;align-items:center;justify-content:center;background:#000;padding-bottom:var(--tg-safe-bottom, env(safe-area-inset-bottom, 0px));box-sizing:border-box",
+        "position:relative;flex:1;min-height:0;width:100%;display:flex;align-items:center;justify-content:center;background:#000;padding:0 var(--tg-safe-right, env(safe-area-inset-right, 0px)) var(--tg-safe-bottom, env(safe-area-inset-bottom, 0px)) var(--tg-safe-left, env(safe-area-inset-left, 0px));box-sizing:border-box",
     },
     [
       playerVideo,

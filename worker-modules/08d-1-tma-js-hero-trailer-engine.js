@@ -1360,11 +1360,27 @@
 
         heroBgTeaserWatchdogTimer = setTimeout(() => {
           if (!heroBgTeaserIsPlayingConfirmed && heroBgTeaserActiveKey === cleanKey && !heroBgTeaserStoppedByUser) {
-            if (heroBgTeaserCandidates.length > 1) {
-              if (typeof clientBlockedYoutubeKeys !== "undefined") clientBlockedYoutubeKeys.add(cleanKey);
-              const nextIdx = heroBgTeaserCandidateIdx + 1;
-              if (nextIdx < heroBgTeaserCandidates.length) {
-                mountHeroTrailerCandidateAtIndexClient(nextIdx, startUnmuted || !heroBgTeaserMuted, 0);
+            if (typeof clientBlockedYoutubeKeys !== "undefined") clientBlockedYoutubeKeys.add(cleanKey);
+            const nextIdx = heroBgTeaserCandidateIdx + 1;
+            if (nextIdx < heroBgTeaserCandidates.length) {
+              mountHeroTrailerCandidateAtIndexClient(nextIdx, startUnmuted || !heroBgTeaserMuted, 0);
+            } else {
+              const wStageEl = document.getElementById("heroStageEl");
+              const wasFgOnTimeout = Boolean(wStageEl && wStageEl.classList.contains("is-trailer-foreground-mode"));
+              const timedOutHero = state.heroSlides && (state.heroSlides[state.heroIndex] || state.heroSlides[0]);
+              if (timedOutHero) {
+                timedOutHero._trailerChecked = true;
+                timedOutHero._hasEmbeddableTrailer = false;
+                timedOutHero._trailerCount = 0;
+              }
+              if (typeof syncHeroTrailerAvailabilityButtonClient === "function") {
+                syncHeroTrailerAvailabilityButtonClient("none", 0);
+              }
+              stopHeroBackgroundVideoTeaserClient();
+              if (wasFgOnTimeout) {
+                startHeroRotationTimer();
+                if (typeof invalidateSpatialVisibleFocusablesCache === "function") invalidateSpatialVisibleFocusablesCache();
+                if (typeof syncTelegramBackButtonClient === "function") syncTelegramBackButtonClient();
               }
             }
           }
@@ -1419,8 +1435,10 @@
                 if (typeof syncTelegramBackButtonClient === "function") syncTelegramBackButtonClient();
                 const allowErrRestore = typeof shouldUseAutoSpatialFocusClient === "function" && shouldUseAutoSpatialFocusClient();
                 if (allowErrRestore && typeof jumpSpatialFocus === "function") {
-                  const fbBtn = (document.getElementById("heroBtnPlay") && document.getElementById("heroBtnPlay").style.display !== "none" ? document.getElementById("heroBtnPlay") : null)
-                    || document.getElementById("heroBtnTrailer")
+                  const heroPlayBtnEl = document.getElementById("heroBtnPlay");
+                  const heroTrBtnEl = document.getElementById("heroBtnTrailer");
+                  const fbBtn = (heroPlayBtnEl && !heroPlayBtnEl.hidden && heroPlayBtnEl.style.display !== "none" ? heroPlayBtnEl : null)
+                    || (heroTrBtnEl && !heroTrBtnEl.hidden && heroTrBtnEl.style.display !== "none" ? heroTrBtnEl : null)
                     || document.getElementById("heroBtnDetails");
                   if (fbBtn) jumpSpatialFocus(fbBtn, false);
                 } else if (focusWasInErrStage && typeof currentSpatialEl !== "undefined" && currentSpatialEl && (typeof isSpatialElTrulyVisibleClient !== "function" || !isSpatialElTrulyVisibleClient(currentSpatialEl))) {
@@ -1586,16 +1604,20 @@
         btn.setAttribute("data-trailer-status", status);
         if (status === "none") {
           btn.classList.add("is-trailer-unavailable");
-          btn.replaceChildren(
-            tpSvgElClient("svg", { "class": "ui-ico", viewBox: "0 0 24 24", "aria-hidden": "true" }, [
-              tpSvgElClient("circle", { cx: "11", cy: "11", r: "7" }),
-              tpSvgElClient("path", { d: "m20 20-3.5-3.5" })
-            ]),
-            document.createTextNode("Trailer suchen")
-          );
-          btn.setAttribute("title", "Kein direkt abspielbarer Trailer verfügbar – YouTube-Suche öffnen");
+          btn.hidden = true;
+          btn.style.display = "none";
+          btn.setAttribute("aria-hidden", "true");
+          if (typeof currentSpatialEl !== "undefined" && currentSpatialEl === btn) {
+            const heroPlayEl = document.getElementById("heroBtnPlay");
+            const fallbackBtn = (heroPlayEl && !heroPlayEl.hidden && heroPlayEl.style.display !== "none" ? heroPlayEl : null)
+              || document.getElementById("heroBtnDetails");
+            if (fallbackBtn && typeof jumpSpatialFocus === "function") jumpSpatialFocus(fallbackBtn, false);
+          }
         } else {
           btn.classList.remove("is-trailer-unavailable");
+          btn.hidden = false;
+          btn.style.display = "";
+          btn.removeAttribute("aria-hidden");
           btn.replaceChildren(
             tpSvgElClient("svg", { "class": "ui-ico ui-ico-fill", viewBox: "0 0 24 24", "aria-hidden": "true" }, [
               tpSvgElClient("path", { d: "M7 5.5v13l11-6.5z" })
@@ -1603,6 +1625,9 @@
             document.createTextNode("Trailer")
           );
           btn.setAttribute("title", count > 1 ? ("Trailer direkt im Hauptslider abspielen (" + count + " Clips verfügbar)") : "Trailer direkt im Hauptslider einblenden");
+        }
+        if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
+          invalidateSpatialVisibleFocusablesCache();
         }
       }
 
@@ -1920,15 +1945,18 @@
         if (candidates.length === 0) {
           stageEl.classList.remove("is-cinema-starting", "is-trailer-foreground-mode", "is-cinema-controls-idle");
           setHeroTrailerLoadingBadgeClient(false);
+          if (curHero) {
+            curHero._trailerChecked = true;
+            curHero._hasEmbeddableTrailer = false;
+            curHero._trailerCount = 0;
+          }
+          syncHeroTrailerAvailabilityButtonClient("none", 0);
           syncHeroCinemaDockUiClient();
           if (typeof invalidateSpatialVisibleFocusablesCache === "function") invalidateSpatialVisibleFocusablesCache();
           if (typeof syncTelegramBackButtonClient === "function") syncTelegramBackButtonClient();
           startHeroRotationTimer();
           if (!fromStageTap) {
-            const yearStr = (hero.release_date || hero.first_air_date || "").slice(0, 4);
-            const ytQ = encodeURIComponent((hero.title || hero.name || "") + " " + yearStr + " Trailer Deutsch");
-            showHudToast("ℹ️ Kein einbettbarer Trailer – öffne YouTube-Suche");
-            openExternalUrlSafe("https://www.youtube.com/results?search_query=" + ytQ);
+            showHudToast("ℹ️ Kein Trailer verfügbar");
           }
           return;
         }

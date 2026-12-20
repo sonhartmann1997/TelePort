@@ -279,6 +279,9 @@
         if (window.TelePortVault && typeof window.TelePortVault.clearServerVaultConfigCache === "function") {
           try { window.TelePortVault.clearServerVaultConfigCache(); } catch (_e) {}
         }
+        if (typeof window.invalidateTpDedupCacheClient === "function") {
+          try { window.invalidateTpDedupCacheClient(""); } catch (_e) {}
+        }
         if (typeof backupImportJob === "object" && backupImportJob && backupImportJob.running) {
           backupImportJob.running = false;
           backupImportJob.paused = true;
@@ -597,6 +600,7 @@
       let lastModalTriggerKey = "";
       let lastModalTriggerEl = null;
       let lastModalHeroReturnId = "";
+      let lastModalReturnScrollY = null;
 
       // Clientseitiger Instant-Cache (60 Min TTL für Staffeln/Ähnliche, 4 Std + localStorage für bis zu 20 Titel-Details -> schont Cloudflare Free Worker)
       const CLIENT_CACHE_TTL_MS = 60 * 60 * 1000;
@@ -1006,7 +1010,10 @@
         const modalAlreadyOpen = Boolean(modalEl && modalEl.firstElementChild);
         if (!modalAlreadyOpen) {
           lastModalTriggerKey = (typeCode && id) ? (typeCode + "_" + id) : "";
-          lastModalTriggerEl = (typeof currentSpatialEl !== "undefined" && currentSpatialEl) ? currentSpatialEl : null;
+          lastModalReturnScrollY = Math.max(0, Math.round(window.scrollY || window.pageYOffset || 0));
+          const spatialTrigger = (typeof currentSpatialEl !== "undefined" && currentSpatialEl && document.body.contains(currentSpatialEl)) ? currentSpatialEl : null;
+          const cardFallback = lastModalTriggerKey ? document.querySelector('.card[data-card-key="' + lastModalTriggerKey + '"]') : null;
+          lastModalTriggerEl = spatialTrigger || cardFallback || null;
           const activeEl = document.activeElement;
           const inHeroSlider = !heroCurtainScrolledToCatalog && isHeroStageAvailableForCurrentViewClient();
           if (inHeroSlider) {
@@ -1031,7 +1038,7 @@
           } else {
             lastModalHeroReturnId = "";
           }
-        } else if (typeCode && id) {
+        } else if (typeCode && id && !lastModalTriggerKey) {
           lastModalTriggerKey = typeCode + "_" + id;
         }
       }
@@ -1121,6 +1128,23 @@
         if (typeof scheduleHeroBackgroundVideoTeaserClient === "function") {
           scheduleHeroBackgroundVideoTeaserClient(false);
         }
+        const savedReturnScrollY = (typeof lastModalReturnScrollY === "number" && Number.isFinite(lastModalReturnScrollY))
+          ? Math.max(0, lastModalReturnScrollY)
+          : null;
+        lastModalReturnScrollY = null;
+        const restoreListScrollPosition = () => {
+          if (savedReturnScrollY === null) return;
+          try {
+            window.scrollTo({ top: savedReturnScrollY, behavior: "auto" });
+            requestAnimationFrame(() => {
+              try {
+                if (Math.abs((window.scrollY || window.pageYOffset || 0) - savedReturnScrollY) > 2) {
+                  window.scrollTo({ top: savedReturnScrollY, behavior: "auto" });
+                }
+              } catch (_re) {}
+            });
+          } catch (_se) {}
+        };
         const isHeroEffHidden = typeof isHeroEffectivelyHiddenClient === "function" ? isHeroEffectivelyHiddenClient() : Boolean(state.heroHidden);
         const allowDetailCloseFocus = typeof shouldUseAutoSpatialFocusClient === "function" && shouldUseAutoSpatialFocusClient();
         if (!allowDetailCloseFocus) {
@@ -1128,11 +1152,13 @@
           if (typeof currentSpatialEl !== "undefined" && currentSpatialEl && !currentSpatialEl.isConnected) {
             currentSpatialEl = null;
           }
+          restoreListScrollPosition();
           return;
         }
         if (lastModalHeroReturnId && !heroCurtainScrolledToCatalog && !isHeroEffHidden) {
           const heroReturnBtn = document.getElementById(lastModalHeroReturnId) || document.getElementById("heroBtnDetails");
           lastModalHeroReturnId = "";
+          if (savedReturnScrollY !== null && savedReturnScrollY <= 24) restoreListScrollPosition();
           if (heroReturnBtn && typeof jumpSpatialFocus === "function") {
             jumpSpatialFocus(heroReturnBtn, false);
             return;
@@ -1141,20 +1167,22 @@
         lastModalHeroReturnId = "";
         if (lastModalTriggerEl && document.body.contains(lastModalTriggerEl) && lastModalTriggerEl.closest && lastModalTriggerEl.closest(".hero") && !heroCurtainScrolledToCatalog && !isHeroEffHidden) {
           const heroDetailsBtn = document.getElementById("heroBtnDetails") || lastModalTriggerEl;
+          if (savedReturnScrollY !== null && savedReturnScrollY <= 24) restoreListScrollPosition();
           if (typeof jumpSpatialFocus === "function") {
             jumpSpatialFocus(heroDetailsBtn, false);
             return;
           }
         }
+        restoreListScrollPosition();
         if (lastModalTriggerKey) {
           const cardEl = document.querySelector('.card[data-card-key="' + lastModalTriggerKey + '"]');
           if (cardEl && (typeof isSpatialElTrulyVisibleClient !== "function" || isSpatialElTrulyVisibleClient(cardEl)) && typeof jumpSpatialFocus === "function") {
-            jumpSpatialFocus(cardEl, true);
+            jumpSpatialFocus(cardEl, savedReturnScrollY === null);
             return;
           }
         }
         if (lastModalTriggerEl && document.body.contains(lastModalTriggerEl) && (typeof isSpatialElTrulyVisibleClient !== "function" || isSpatialElTrulyVisibleClient(lastModalTriggerEl)) && typeof jumpSpatialFocus === "function") {
-          jumpSpatialFocus(lastModalTriggerEl, true);
+          jumpSpatialFocus(lastModalTriggerEl, savedReturnScrollY === null);
           return;
         }
         if (typeof focusFirstResultCard === "function") {
@@ -1165,7 +1193,8 @@
       let recentViewedList = (function() {
         try {
           const r = JSON.parse(localStorage.getItem("tma_recent_viewed") || "[]");
-          return Array.isArray(r) ? r.slice(0, 40) : [];
+          const cap = typeof TP_HISTORY_LRU_MAX === "number" ? TP_HISTORY_LRU_MAX : 100;
+          return Array.isArray(r) ? r.slice(0, cap) : [];
         } catch (e) { return []; }
       })();
       let savedKeysSet = new Set();
@@ -1307,7 +1336,22 @@
           return [];
         }
         const activeRecords = window.TelePortCatalog.getActiveWatchlist();
-        const mappedItems = mapV1WatchlistRecordsToUiItemsClient(activeRecords);
+        const deletedSet = window._tpDeletedMediaIdsSet instanceof Set ? window._tpDeletedMediaIdsSet : null;
+        const mappedItems = mapV1WatchlistRecordsToUiItemsClient(activeRecords).filter((it) => {
+          if (!it) return false;
+          if (deletedSet && deletedSet.size > 0) {
+            const isTv = it.contentType === "series";
+            if (deletedSet.has(it.media_id) || (isTv && deletedSet.has("s_" + String(it.tmdbId || "")))) {
+              return false;
+            }
+          }
+          if (typeof window.isMediaAllowedByActiveProfileClient === "function") {
+            if (!window.isMediaAllowedByActiveProfileClient(it, it.contentType === "series" ? "s" : "m", it.tmdbId)) {
+              return false;
+            }
+          }
+          return true;
+        });
         state.cachedWishlistItems = mappedItems;
         state.cachedWishlistFolders = [];
         const preservedEpKeys = [];
@@ -1341,6 +1385,11 @@
 
       function addRecentViewedItem(d, typeCode) {
         if (!d || !d.id) return;
+        if (typeof window.isMediaAllowedByActiveProfileClient === "function") {
+          if (!window.isMediaAllowedByActiveProfileClient(d, typeCode === "s" ? "s" : "m", d.id)) {
+            return;
+          }
+        }
         let posterUrl = "";
         if (d.poster_path) {
           posterUrl = String(d.poster_path).startsWith("http")
@@ -1365,7 +1414,8 @@
           fsk: cleanFsk || "K. A.",
           addedAt: Date.now()
         };
-        recentViewedList = [entry, ...recentViewedList.filter(x => !(x.id === entry.id && x.type === entry.type))].slice(0, 40);
+        const cap = typeof TP_HISTORY_LRU_MAX === "number" ? TP_HISTORY_LRU_MAX : 100;
+        recentViewedList = [entry, ...recentViewedList.filter(x => !(x.id === entry.id && x.type === entry.type))].slice(0, cap);
         schedulePersistRecentViewedClient();
         refreshRecentViewedStripDom();
         syncRightMenuBadgesClient();
@@ -1426,15 +1476,30 @@
       function syncRightMenuBadgesClient() {
         const wlBadge = document.getElementById("tvElevBadgeWishlist");
         const recBadge = document.getElementById("tvElevBadgeRecent");
-        const v1WlCount = (window.TelePortCatalog && typeof window.TelePortCatalog.getActiveWatchlist === "function")
-          ? window.TelePortCatalog.getActiveWatchlist().length
-          : -1;
-        const wlCount = v1WlCount >= 0
-          ? v1WlCount
-          : ((Array.isArray(state.cachedWishlistItems) && state.cachedWishlistItems.length > 0)
-              ? state.cachedWishlistItems.length
-              : savedKeysSet.size);
-        const recCount = Array.isArray(recentViewedList) ? recentViewedList.length : 0;
+        const isKidsBadge = typeof window.isKidsProfileActiveClient === "function" && window.isKidsProfileActiveClient();
+        const hasTombstonesBadge = Boolean(window._tpDeletedMediaIdsSet instanceof Set && window._tpDeletedMediaIdsSet.size > 0);
+        let wlCount = 0;
+        let recCount = 0;
+        if (isKidsBadge || hasTombstonesBadge) {
+          const wlSafe = typeof getRightMenuFilteredAndSortedItemsClient === "function"
+            ? getRightMenuFilteredAndSortedItemsClient("wishlist")
+            : null;
+          const recSafe = typeof getRightMenuFilteredAndSortedItemsClient === "function"
+            ? getRightMenuFilteredAndSortedItemsClient("recent")
+            : null;
+          wlCount = wlSafe ? Number(wlSafe.totalRaw || 0) : 0;
+          recCount = recSafe ? Number(recSafe.totalRaw || 0) : 0;
+        } else {
+          const v1WlCount = (window.TelePortCatalog && typeof window.TelePortCatalog.getActiveWatchlist === "function")
+            ? window.TelePortCatalog.getActiveWatchlist().length
+            : -1;
+          wlCount = v1WlCount >= 0
+            ? v1WlCount
+            : ((Array.isArray(state.cachedWishlistItems) && state.cachedWishlistItems.length > 0)
+                ? state.cachedWishlistItems.length
+                : savedKeysSet.size);
+          recCount = Array.isArray(recentViewedList) ? recentViewedList.length : 0;
+        }
         if (wlBadge) {
           wlBadge.textContent = String(wlCount);
           wlBadge.style.display = wlCount > 0 ? "inline-flex" : "none";
@@ -1562,6 +1627,25 @@
           };
         });
 
+        // Kinder-Profil (Fail-Closed: FSK 16, FSK 18 & unbekannte FSK "?" strikt blockieren) + Tombstones ausblenden
+        const deletedSetRm = window._tpDeletedMediaIdsSet instanceof Set ? window._tpDeletedMediaIdsSet : null;
+        if ((deletedSetRm && deletedSetRm.size > 0) || (typeof window.isKidsProfileActiveClient === "function" && window.isKidsProfileActiveClient())) {
+          list = list.filter((x) => {
+            if (!x) return false;
+            if (deletedSetRm && deletedSetRm.size > 0 && x.targetId > 0) {
+              const canonId = (x.tc === "s" ? "tv_" : "m_") + String(x.targetId);
+              if (deletedSetRm.has(canonId) || (x.tc === "s" && deletedSetRm.has("s_" + String(x.targetId)))) {
+                return false;
+              }
+            }
+            if (typeof window.isMediaAllowedByActiveProfileClient === "function") {
+              return window.isMediaAllowedByActiveProfileClient(x._raw || x, x.tc, x.targetId);
+            }
+            return true;
+          });
+        }
+        const profileSafeTotalRaw = list.length;
+
         if (state.rmType === "m") {
           list = list.filter(x => x.tc === "m");
         } else if (state.rmType === "s") {
@@ -1634,7 +1718,7 @@
           return b.addedTs - a.addedTs;
         });
 
-        return { items: list, totalRaw: rawList.length, rawList };
+        return { items: list, totalRaw: profileSafeTotalRaw, rawList };
       }
 
       let _lastRightMenuSubPanelTab = null;

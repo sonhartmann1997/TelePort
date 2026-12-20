@@ -14,8 +14,12 @@ export const TMA_STATIC_MARKERS = {
   cssEnd: '<!-- @TMA_STATIC_CSS_END -->',
   jsStart: '<!-- @TMA_STATIC_JS_START -->',
   jsEnd: '<!-- @TMA_STATIC_JS_END -->',
+  modalsJsStart: '/* @TMA_LAZY_MODALS_JS_START */',
+  modalsJsEnd: '/* @TMA_LAZY_MODALS_JS_END */',
   adminJsStart: '/* @TMA_LAZY_ADMIN_JS_START */',
   adminJsEnd: '/* @TMA_LAZY_ADMIN_JS_END */',
+  spatialJsStart: '/* @TMA_LAZY_SPATIAL_JS_START */',
+  spatialJsEnd: '/* @TMA_LAZY_SPATIAL_JS_END */',
 };
 
 function buildTmaVaultLazyShim(vaultPublicPath) {
@@ -48,34 +52,218 @@ const __tpHandleLazyScriptHashSkew = (url, label) => {
   if (typeof showHudToast === "function") showHudToast("⚠️ " + msg);
   return new Error(msg + " (" + label + ": " + url + ")");
 };
-window.ensureTelePortVaultLoaded = function ensureTelePortVaultLoaded() {
-  if (Boolean(window.TelePortNative)) return Promise.resolve(false);
-  if (window.__TMA_VAULT_LOADED__ && window.TelePortVault) return Promise.resolve(true);
-  if (window.__tmaVaultBundlePromise) return window.__tmaVaultBundlePromise;
-  window.__tmaVaultBundlePromise = new Promise((res, rej) => {
-    if (Boolean(window.TelePortNative)) { res(false); return; }
-    if (window.__TMA_VAULT_LOADED__ && window.TelePortVault) { res(true); return; }
+window.__tpLoadLazyScriptOnce = function __tpLoadLazyScriptOnce(url, label, isReadyFn, promiseKey) {
+  if (isReadyFn()) return Promise.resolve(true);
+  if (window[promiseKey]) return window[promiseKey];
+  window[promiseKey] = new Promise((res, rej) => {
+    if (isReadyFn()) { res(true); return; }
     const s = document.createElement("script");
-    s.src = window.__TMA_VAULT_ASSET_URL__;
+    s.src = url;
     s.async = true;
     s.onload = () => {
-      if (window.TelePortVault) {
-        window.__TMA_VAULT_LOADED__ = true;
+      if (isReadyFn()) {
         __tpClearLazyHashSkewFlag();
         res(true);
       } else {
-        window.__tmaVaultBundlePromise = null;
-        rej(new Error("MTProto-Vault-Bundle geladen, aber window.TelePortVault nicht initialisiert."));
+        window[promiseKey] = null;
+        rej(new Error(label + "-Bundle geladen, aber nicht initialisiert."));
       }
     };
     s.onerror = () => {
-      window.__tmaVaultBundlePromise = null;
-      rej(__tpHandleLazyScriptHashSkew(window.__TMA_VAULT_ASSET_URL__, "MTProto-Vault"));
+      window[promiseKey] = null;
+      rej(__tpHandleLazyScriptHashSkew(url, label));
     };
     document.head.appendChild(s);
   });
-  return window.__tmaVaultBundlePromise;
+  return window[promiseKey];
 };
+window.ensureTelePortVaultLoaded = function ensureTelePortVaultLoaded() {
+  if (Boolean(window.TelePortNative)) return Promise.resolve(false);
+  return window.__tpLoadLazyScriptOnce(
+    window.__TMA_VAULT_ASSET_URL__,
+    "MTProto-Vault",
+    () => {
+      if (window.TelePortVault) {
+        window.__TMA_VAULT_LOADED__ = true;
+        return true;
+      }
+      return false;
+    },
+    "__tmaVaultBundlePromise"
+  );
+};
+`;
+}
+
+function buildTmaModalsLazyShim(modalsPublicPath) {
+  const safePathJson = JSON.stringify(modalsPublicPath);
+  return `
+window.__TMA_MODALS_ASSET_URL__ = ${safePathJson};
+window.__TMA_MODALS_LOADED__ = false;
+window.__tmaModalsBundlePromise = null;
+window.ensureTelePortModalsLoaded = function ensureTelePortModalsLoaded() {
+  return window.__tpLoadLazyScriptOnce(
+    window.__TMA_MODALS_ASSET_URL__,
+    "Modals-Wishlist",
+    () => Boolean(window.__TMA_MODALS_LOADED__),
+    "__tmaModalsBundlePromise"
+  );
+};
+function ensureSubModalMountClient() {
+  let el = document.getElementById("subModalOverlayRoot");
+  if (!el) {
+    el = document.createElement("div");
+    el.id = "subModalOverlayRoot";
+    document.body.appendChild(el);
+  }
+  return el;
+}
+function closeSubModalOverlayClient() {
+  const el = document.getElementById("subModalOverlayRoot");
+  if (el && typeof tpClearElClient === "function") tpClearElClient(el);
+}
+function invalidateClientWishlistCache() {}
+function renderWishlistViewDomOnly() {}
+function focusFirstVisibleSettingsOptionClient() { return false; }
+function __tpMakeLazyModalForwarder(fnName) {
+  const stub = function() {
+    const args = arguments;
+    const selfCtx = this;
+    return window.ensureTelePortModalsLoaded().then(() => {
+      const realFn = window[fnName];
+      if (typeof realFn === "function" && realFn !== stub) {
+        return realFn.apply(selfCtx, args);
+      }
+      return undefined;
+    }).catch((err) => {
+      if (typeof showHudToast === "function") showHudToast("⚠️ " + String((err && err.message) || err || "Modul konnte nicht geladen werden."));
+    });
+  };
+  return stub;
+}
+var openEpisodeCorrectionModal = __tpMakeLazyModalForwarder("openEpisodeCorrectionModal");
+var openMediaReportModal = __tpMakeLazyModalForwarder("openMediaReportModal");
+var openEpisodeStory = __tpMakeLazyModalForwarder("openEpisodeStory");
+var openEpisodeStoryFromEl = __tpMakeLazyModalForwarder("openEpisodeStoryFromEl");
+var loadWishlist = __tpMakeLazyModalForwarder("loadWishlist");
+var loadSettingsView = __tpMakeLazyModalForwarder("loadSettingsView");
+var toggleWishlistItem = __tpMakeLazyModalForwarder("toggleWishlistItem");
+var toggleEpisodeSave = __tpMakeLazyModalForwarder("toggleEpisodeSave");
+var deleteSavedUid = __tpMakeLazyModalForwarder("deleteSavedUid");
+var ensureWishlistDataCachedClient = __tpMakeLazyModalForwarder("ensureWishlistDataCachedClient");
+var filterSeasonEpisodesInlineClient = __tpMakeLazyModalForwarder("filterSeasonEpisodesInlineClient");
+var scrollToActiveProgressEpisodeClient = __tpMakeLazyModalForwarder("scrollToActiveProgressEpisodeClient");
+var switchSettingsSectionTabClient = __tpMakeLazyModalForwarder("switchSettingsSectionTabClient");
+`;
+}
+
+function buildTmaSpatialLazyShim(spatialPublicPath) {
+  const safePathJson = JSON.stringify(spatialPublicPath);
+  return `
+window.__TMA_SPATIAL_ASSET_URL__ = ${safePathJson};
+window.__TMA_SPATIAL_LOADED__ = false;
+window.__tmaSpatialBundlePromise = null;
+var currentSpatialEl = null;
+var lastElevatorReturnEl = null;
+window.ensureTelePortSpatialLoaded = function ensureTelePortSpatialLoaded() {
+  return window.__tpLoadLazyScriptOnce(
+    window.__TMA_SPATIAL_ASSET_URL__,
+    "Spatial-Nav",
+    () => Boolean(window.__TMA_SPATIAL_LOADED__),
+    "__tmaSpatialBundlePromise"
+  );
+};
+function syncStickyHeaderCssVars() {
+  try {
+    const hdr = document.querySelector("header");
+    if (hdr && document.documentElement) {
+      const h = Math.round(hdr.getBoundingClientRect().height || 0);
+      if (h > 0) document.documentElement.style.setProperty("--sticky-header-h", h + "px");
+    }
+  } catch (_e) {}
+}
+function invalidateSpatialVisibleFocusablesCache() {}
+function invalidateSpatialTickRectCache() {}
+function clearAllSpatialFocusClasses() {}
+function clearCardSubnavState() {}
+function isCardSubElement() { return false; }
+function getActiveForegroundCinemaContextClient() { return null; }
+function syncCatalogFocusInfoBarClient() {}
+function clearSearchShortcutReturnCardClient() {}
+function getTopTpVaultOverlayClient() { return null; }
+function isManualNoTmdbModalOpenClient() {
+  const el = document.getElementById("manualNoTmdbConfirmModalOverlay");
+  return Boolean(el && el.style.display && el.style.display !== "none");
+}
+function isSpatialElTrulyVisibleClient(el) {
+  if (!el || !el.isConnected) return false;
+  const r = el.getBoundingClientRect();
+  return r.width > 0 && r.height > 0;
+}
+function getSpatialScrollBehaviorClient() {
+  const isTv = Boolean(document.body && document.body.getAttribute("data-device") === "tv");
+  return isTv ? "auto" : "smooth";
+}
+function focusSearchWithoutScrollClient(ev) {
+  if (ev && typeof ev.preventDefault === "function") ev.preventDefault();
+  const inp = document.getElementById("searchInput");
+  if (inp && typeof inp.focus === "function") {
+    try { inp.focus({ preventScroll: true }); } catch (_e) { inp.focus(); }
+  }
+}
+function __tpForwardSpatialCall(fnName, args) {
+  const shouldLoad = Boolean(
+    window.__TMA_SPATIAL_LOADED__ ||
+    window.__tmaSpatialBundlePromise ||
+    (document.body && document.body.getAttribute("data-device") === "tv")
+  );
+  if (!shouldLoad) return;
+  window.ensureTelePortSpatialLoaded().then(() => {
+    const realFn = window[fnName];
+    if (typeof realFn === "function" && !realFn.__tpSpatialStub) {
+      realFn.apply(window, args);
+    }
+  }).catch(() => {});
+}
+function setSpatialFocus() { __tpForwardSpatialCall("setSpatialFocus", arguments); }
+setSpatialFocus.__tpSpatialStub = true;
+function jumpSpatialFocus() { __tpForwardSpatialCall("jumpSpatialFocus", arguments); }
+jumpSpatialFocus.__tpSpatialStub = true;
+function focusFirstResultCard() { __tpForwardSpatialCall("focusFirstResultCard", arguments); }
+focusFirstResultCard.__tpSpatialStub = true;
+(function bindLazySpatialTriggers() {
+  if (window.__tpLazySpatialTriggersBound) return;
+  window.__tpLazySpatialTriggersBound = true;
+  const onFirstNavKey = (ev) => {
+    if (window.__TMA_SPATIAL_LOADED__) {
+      window.removeEventListener("keydown", onFirstNavKey, true);
+      return;
+    }
+    const k = String((ev && ev.key) || "");
+    const isNavKey =
+      k === "ArrowUp" || k === "ArrowDown" || k === "ArrowLeft" || k === "ArrowRight" ||
+      k === "Tab" || k === "Escape" || k === "F1" || k === "?" || k === "/" ||
+      k === "MediaPlayPause" || k === "MediaFastForward" || k === "MediaRewind" ||
+      k === "ContextMenu" || k === "BrowserBack" || k === "GoBack" || k === "Select";
+    if (!isNavKey) return;
+    const activeTag = document.activeElement ? String(document.activeElement.tagName || "").toUpperCase() : "";
+    const inEditable = activeTag === "INPUT" || activeTag === "TEXTAREA" || activeTag === "SELECT";
+    const arrowDir = !inEditable
+      ? (k === "ArrowUp" ? "up" : k === "ArrowDown" ? "down" : k === "ArrowLeft" ? "left" : k === "ArrowRight" ? "right" : "")
+      : "";
+    if (arrowDir) ev.preventDefault();
+    window.removeEventListener("keydown", onFirstNavKey, true);
+    window.ensureTelePortSpatialLoaded().then(() => {
+      if (arrowDir && typeof window.moveSpatialFocus === "function") {
+        window.moveSpatialFocus(arrowDir, false, false);
+      }
+    }).catch(() => {});
+  };
+  window.addEventListener("keydown", onFirstNavKey, true);
+  window.addEventListener("gamepadconnected", () => {
+    window.ensureTelePortSpatialLoaded().catch(() => {});
+  }, { once: true });
+})();
 `;
 }
 
@@ -288,10 +476,91 @@ export async function extractStaticTmaAssets(assembledCode, { minify = true, min
   const vaultFileName = `tma-vault.${vaultHash}.js`;
   const vaultPublicPath = `/assets/${vaultFileName}`;
 
-  const rawJs =
+  let rawJs =
     fullRawJs.slice(0, adminStartIdx) +
     buildTmaVaultLazyShim(vaultPublicPath) +
     fullRawJs.slice(adminEndIdx + TMA_STATIC_MARKERS.adminJsEnd.length);
+
+  // Lazy-Chunk 1: Corrections, Reports, Episode Stories, Wishlist & Settings (08g)
+  const extraLazyAssets = [];
+  let modalsFileName = '';
+  let modalsRawBytes = 0;
+  let modalsBytes = 0;
+  const modalsStartIdx = rawJs.indexOf(TMA_STATIC_MARKERS.modalsJsStart);
+  const modalsEndIdx =
+    modalsStartIdx !== -1
+      ? rawJs.indexOf(TMA_STATIC_MARKERS.modalsJsEnd, modalsStartIdx + TMA_STATIC_MARKERS.modalsJsStart.length)
+      : -1;
+  if (modalsStartIdx !== -1 && modalsEndIdx !== -1) {
+    const rawModalsSlice =
+      rawJs.slice(modalsStartIdx + TMA_STATIC_MARKERS.modalsJsStart.length, modalsEndIdx) +
+      '\nwindow.__TMA_MODALS_LOADED__ = true;\n';
+    const modalsTransformed = await esbuildTransform(rawModalsSlice, {
+      loader: 'js',
+      target: 'es2022',
+      minify,
+      sourcefile: 'tma-modals.js',
+      logLevel: 'silent',
+    });
+    const modalsOutput = modalsTransformed.code;
+    const modalsHash = crypto.createHash('sha256').update(modalsOutput).digest('hex').slice(0, 10);
+    modalsFileName = `tma-modals.${modalsHash}.js`;
+    const modalsPublicPath = `/assets/${modalsFileName}`;
+    modalsRawBytes = Buffer.byteLength(rawModalsSlice, 'utf8');
+    modalsBytes = Buffer.byteLength(modalsOutput, 'utf8');
+    extraLazyAssets.push({
+      fileName: modalsFileName,
+      publicPath: modalsPublicPath,
+      content: modalsOutput,
+      rawBytes: modalsRawBytes,
+      bytes: modalsBytes,
+      type: 'js',
+    });
+    rawJs =
+      rawJs.slice(0, modalsStartIdx) +
+      buildTmaModalsLazyShim(modalsPublicPath) +
+      rawJs.slice(modalsEndIdx + TMA_STATIC_MARKERS.modalsJsEnd.length);
+  }
+
+  // Lazy-Chunk 2: Spatial TV / Keyboard / Gamepad Navigation Engine (08k-1..4)
+  let spatialFileName = '';
+  let spatialRawBytes = 0;
+  let spatialBytes = 0;
+  const spatialStartIdx = rawJs.indexOf(TMA_STATIC_MARKERS.spatialJsStart);
+  const spatialEndIdx =
+    spatialStartIdx !== -1
+      ? rawJs.indexOf(TMA_STATIC_MARKERS.spatialJsEnd, spatialStartIdx + TMA_STATIC_MARKERS.spatialJsStart.length)
+      : -1;
+  if (spatialStartIdx !== -1 && spatialEndIdx !== -1) {
+    const rawSpatialSlice =
+      rawJs.slice(spatialStartIdx + TMA_STATIC_MARKERS.spatialJsStart.length, spatialEndIdx) +
+      '\nwindow.__TMA_SPATIAL_LOADED__ = true;\n';
+    const spatialTransformed = await esbuildTransform(rawSpatialSlice, {
+      loader: 'js',
+      target: 'es2022',
+      minify,
+      sourcefile: 'tma-spatial.js',
+      logLevel: 'silent',
+    });
+    const spatialOutput = spatialTransformed.code;
+    const spatialHash = crypto.createHash('sha256').update(spatialOutput).digest('hex').slice(0, 10);
+    spatialFileName = `tma-spatial.${spatialHash}.js`;
+    const spatialPublicPath = `/assets/${spatialFileName}`;
+    spatialRawBytes = Buffer.byteLength(rawSpatialSlice, 'utf8');
+    spatialBytes = Buffer.byteLength(spatialOutput, 'utf8');
+    extraLazyAssets.push({
+      fileName: spatialFileName,
+      publicPath: spatialPublicPath,
+      content: spatialOutput,
+      rawBytes: spatialRawBytes,
+      bytes: spatialBytes,
+      type: 'js',
+    });
+    rawJs =
+      rawJs.slice(0, spatialStartIdx) +
+      buildTmaSpatialLazyShim(spatialPublicPath) +
+      rawJs.slice(spatialEndIdx + TMA_STATIC_MARKERS.spatialJsEnd.length);
+  }
 
   const cssTransformed = await esbuildTransform(rawCss, {
     loader: 'css',
@@ -423,6 +692,7 @@ export async function extractStaticTmaAssets(assembledCode, { minify = true, min
         bytes: vaultBytes,
         type: 'js',
       },
+      ...extraLazyAssets,
     ],
     stats: {
       originalWorkerBytes,
@@ -435,6 +705,8 @@ export async function extractStaticTmaAssets(assembledCode, { minify = true, min
       cryptoFileName,
       jsFileName,
       vaultFileName,
+      modalsFileName,
+      spatialFileName,
       cssRawBytes,
       cssBytes,
       cryptoRawBytes,
@@ -443,6 +715,10 @@ export async function extractStaticTmaAssets(assembledCode, { minify = true, min
       jsBytes,
       vaultRawBytes,
       vaultBytes,
+      modalsRawBytes,
+      modalsBytes,
+      spatialRawBytes,
+      spatialBytes,
     },
   };
 }
