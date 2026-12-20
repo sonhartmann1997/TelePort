@@ -2040,20 +2040,13 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
         content_header = Adw.HeaderBar()
         self.content_title = Adw.WindowTitle(title="Willkommen", subtitle="Schritt-für-Schritt-Einrichtung")
         content_header.set_title_widget(self.content_title)
-        self.header_all_green_btn = Gtk.Button(label="Alles grün?")
-        self.header_all_green_btn.add_css_class("suggested-action")
-        self.header_all_green_btn.set_tooltip_text(
-            "1-Klick-Live-Check: Worker /health, Vault-Key, D1-Katalog, Warteschlange & Kanäle/Bot-Pool"
-        )
+        self.header_all_green_btn = Gtk.Button(label="Prüfen")
+        self.header_all_green_btn.set_visible(False)
         self.header_all_green_btn.connect("clicked", self._on_header_all_green_clicked)
-        content_header.pack_start(self.header_all_green_btn)
         self.expert_mode_btn = Gtk.ToggleButton(label="Experten-Modus")
-        self.expert_mode_btn.add_css_class("flat")
-        self.expert_mode_btn.set_tooltip_text("Zeigt Profi-Funktionen (Bot-Pool, Kanäle, Shamir-Notfall, PC-LAN-Beam)")
-        is_expert = self.cfg.get("expert_mode", "0") == "1"
-        self.expert_mode_btn.set_active(is_expert)
+        self.expert_mode_btn.set_visible(False)
+        self.expert_mode_btn.set_active(False)
         self.expert_mode_btn.connect("toggled", self._on_toggle_expert_mode)
-        content_header.pack_end(self.expert_mode_btn)
         self.spinner = Gtk.Spinner()
         self.spinner.set_visible(False)
         content_header.pack_end(self.spinner)
@@ -2095,7 +2088,8 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
         root_box.append(Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL))
         root_box.append(self._build_status_and_log_bar())
 
-        self._apply_expert_mode(self.cfg.get("expert_mode", "0") == "1")
+        # Always open in calm 3-tab everyday mode; user can expand Setup & Werkzeuge with 1 click anytime
+        self._apply_expert_mode(False)
         self.sidebar_list.select_row(self._sidebar_rows["start"])
         self._load_all_fields_from_vault()
         self._refresh_autofill_status()
@@ -3236,64 +3230,52 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
         return row
 
     def _build_step_start(self) -> None:
-        _, body = self._make_step_page("start", ("keys", "Los geht's: Schritt 1 →"))
+        _, body = self._make_step_page("start", None)
 
+        # 1. Ruhige Hauptaktionen (NUR 3 klare Zeilen!)
         grp_daily = Adw.PreferencesGroup(
-            title=GLib.markup_escape_text("Was möchtest du gerade tun?"),
-            description=GLib.markup_escape_text(
-                "Wähle einfach deine Aufgabe — der Assistent prüft automatisch, was schon erledigt ist, und führt dich ohne Umwege ans Ziel."
-            ),
+            title=GLib.markup_escape_text("Was möchtest du tun?"),
         )
         r_q_inv = Adw.ActionRow(
-            title=GLib.markup_escape_text("Freund oder neues Gerät einladen"),
-            subtitle=GLib.markup_escape_text("1-Klick-QR-Code & PWA-Link mit automatischer Schlüssel-Zustellung"),
+            title=GLib.markup_escape_text("Freund oder Gerät einladen"),
+            subtitle=GLib.markup_escape_text("QR-Code & Link mit automatischer Freigabe"),
         )
         r_q_inv.add_prefix(Gtk.Image.new_from_icon_name("contact-new-symbolic"))
-        b_q_inv = Gtk.Button(label="Einladen →", valign=Gtk.Align.CENTER)
+        b_q_inv = Gtk.Button(label="Einladen", valign=Gtk.Align.CENTER)
         b_q_inv.add_css_class("suggested-action")
         b_q_inv.connect("clicked", lambda _b: self._go_to_step("admin"))
         r_q_inv.add_suffix(b_q_inv)
         grp_daily.add(r_q_inv)
 
         r_q_imp = Adw.ActionRow(
-            title=GLib.markup_escape_text("Filme/Serien hochladen oder Master-DB neu aufsetzen"),
-            subtitle=GLib.markup_escape_text("2 kurze Fragen → wählt automatisch Delta, Multi-Kanal, 0-D1-Snapshot oder sauberen Reset"),
+            title=GLib.markup_escape_text("Filme & Serien aktualisieren"),
+            subtitle=GLib.markup_escape_text("Geführter Assistent (2 kurze Fragen)"),
         )
         r_q_imp.add_prefix(Gtk.Image.new_from_icon_name("folder-download-symbolic"))
-        b_q_imp = Gtk.Button(label="Assistent starten →", valign=Gtk.Align.CENTER)
+        b_q_imp = Gtk.Button(label="Starten", valign=Gtk.Align.CENTER)
         b_q_imp.add_css_class("suggested-action")
         b_q_imp.connect("clicked", lambda _b: self._open_catalog_wizard_dialog())
         r_q_imp.add_suffix(b_q_imp)
         grp_daily.add(r_q_imp)
 
         r_q_grant = Adw.ActionRow(
-            title=GLib.markup_escape_text("Wartende Film-Schlüssel freigeben"),
-            subtitle=GLib.markup_escape_text("Sendet den verschlüsselten Katalog-Schlüssel an alle neu verifizierten Geräte"),
+            title=GLib.markup_escape_text("Wartende Schlüssel senden"),
+            subtitle=GLib.markup_escape_text("Neue Geräte sofort freischalten"),
         )
         r_q_grant.add_prefix(Gtk.Image.new_from_icon_name("dialog-password-symbolic"))
-        b_q_grant = Gtk.Button(label="Schlüssel senden", valign=Gtk.Align.CENTER)
+        b_q_grant = Gtk.Button(label="Freigeben", valign=Gtk.Align.CENTER)
         b_q_grant.connect("clicked", lambda _b: self._on_admin_grant_all_keys(b_q_grant))
         r_q_grant.add_suffix(b_q_grant)
         grp_daily.add(r_q_grant)
-
-        r_q_setup = Adw.ActionRow(
-            title=GLib.markup_escape_text("Ersteinrichtung prüfen, Backup erstellen oder reparieren"),
-            subtitle=GLib.markup_escape_text("Blendet alle Setup-Schritte & Notfall-Werkzeuge links in der Leiste ein"),
-        )
-        r_q_setup.add_prefix(Gtk.Image.new_from_icon_name("emblem-system-symbolic"))
-        b_q_setup = Gtk.Button(label="Werkzeuge zeigen", valign=Gtk.Align.CENTER)
-        b_q_setup.connect("clicked", lambda _b: self.sidebar_tools_btn.set_active(True))
-        r_q_setup.add_suffix(b_q_setup)
-        grp_daily.add(r_q_setup)
         body.append(grp_daily)
 
-        grp_ampel = Adw.PreferencesGroup(
-            title=GLib.markup_escape_text("Alles grün? — Live-System-Ampel"),
-            description=GLib.markup_escape_text(
-                "1-Klick-Live-Check: Worker /health, Vault-Admin-Key, D1-Katalog, Geräte-Warteschlange sowie Speicherkanäle & Bot-Pool."
-            ),
+        # 2. Kompakter System-Status (1 Zeile — Details erst bei Klick aufklappen!)
+        grp_ampel = Adw.PreferencesGroup()
+        self.ampel_expander = Adw.ExpanderRow(
+            title=GLib.markup_escape_text("System-Status"),
+            subtitle=GLib.markup_escape_text("Aufklappen für Details oder rechts auf „Prüfen“ klicken"),
         )
-        ampel_hdr_sfx = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8, valign=Gtk.Align.CENTER)
+        ampel_hdr_sfx = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6, valign=Gtk.Align.CENTER)
         self.ampel_checked_at_lbl = Gtk.Label()
         self.ampel_checked_at_lbl.add_css_class("dim-label")
         self.ampel_checked_at_lbl.add_css_class("tp-timestamp-lbl")
@@ -3304,100 +3286,75 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
         self.ampel_check_spinner.set_visible(False)
         ampel_hdr_sfx.append(self.ampel_check_spinner)
 
-        self.ampel_refresh_btn = Gtk.Button(label="Alles grün?")
-        self.ampel_refresh_btn.add_css_class("suggested-action")
-        self.ampel_refresh_btn.set_tooltip_text("Alle 5 Live-Prüfungen jetzt mit 1 Klick ausführen")
-        self.ampel_refresh_btn.connect("clicked", lambda _b: self._on_run_all_green_live_check(notify_toast=True))
+        self.ampel_refresh_btn = Gtk.Button(label="Prüfen", valign=Gtk.Align.CENTER)
+        self.ampel_refresh_btn.set_tooltip_text("Prüft Server, Schlüssel, Katalog, Geräte & Bots")
+        self.ampel_refresh_btn.connect("clicked", lambda _b: (self.ampel_expander.set_expanded(True), self._on_run_all_green_live_check(notify_toast=True)))
         ampel_hdr_sfx.append(self.ampel_refresh_btn)
-        grp_ampel.set_header_suffix(ampel_hdr_sfx)
+        self.ampel_expander.add_suffix(ampel_hdr_sfx)
 
         def _make_ampel_fix_btn(row_key: str) -> Gtk.Button:
-            b = Gtk.Button(label="Jetzt beheben", valign=Gtk.Align.CENTER)
+            b = Gtk.Button(label="Beheben", valign=Gtk.Align.CENTER)
             b.add_css_class("suggested-action")
             b.set_visible(False)
-            b.set_tooltip_text("Direkt zum passenden Setup-Schritt springen")
             b.connect("clicked", lambda _b, rk=row_key: self._handle_ampel_fix_action(rk))
             return b
 
-        # 1. Worker /health (Latenz + D1-Status)
-        self.ampel_worker_row = Adw.ActionRow(
-            title=GLib.markup_escape_text("1. Worker /health"),
-            subtitle=GLib.markup_escape_text("Prüfe Latenz & D1-Status…"),
-        )
-        self.ampel_worker_row.add_prefix(Gtk.Image.new_from_icon_name("network-server-symbolic"))
+        self.ampel_worker_row = Adw.ActionRow(title=GLib.markup_escape_text("Server & Datenbank"), subtitle="…")
         worker_sfx = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6, valign=Gtk.Align.CENTER)
         self.ampel_worker_pill = self._make_status_pill("Prüft…", "tp-pill-neutral")
         self.ampel_worker_fix_btn = _make_ampel_fix_btn("worker")
         worker_sfx.append(self.ampel_worker_pill)
         worker_sfx.append(self.ampel_worker_fix_btn)
         self.ampel_worker_row.add_suffix(worker_sfx)
-        grp_ampel.add(self.ampel_worker_row)
+        self.ampel_expander.add_row(self.ampel_worker_row)
 
-        # 2. Vault-Admin-Key-Match (Lokal vs. Live-Worker)
-        self.ampel_vault_row = Adw.ActionRow(
-            title=GLib.markup_escape_text("2. Vault-Admin-Key-Match"),
-            subtitle=GLib.markup_escape_text("Vergleicht lokalen Tresor mit dem Live-Worker…"),
-        )
-        self.ampel_vault_row.add_prefix(Gtk.Image.new_from_icon_name("security-high-symbolic"))
+        self.ampel_vault_row = Adw.ActionRow(title=GLib.markup_escape_text("Schlüssel-Abgleich"), subtitle="…")
         vault_sfx = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6, valign=Gtk.Align.CENTER)
         self.ampel_vault_pill = self._make_status_pill("Prüft…", "tp-pill-neutral")
         self.ampel_vault_fix_btn = _make_ampel_fix_btn("vault")
         vault_sfx.append(self.ampel_vault_pill)
         vault_sfx.append(self.ampel_vault_fix_btn)
         self.ampel_vault_row.add_suffix(vault_sfx)
-        grp_ampel.add(self.ampel_vault_row)
+        self.ampel_expander.add_row(self.ampel_vault_row)
 
-        # 3. D1-Katalogstand (Titelanzahl + aktuelle revision_id)
-        self.ampel_catalog_row = Adw.ActionRow(
-            title=GLib.markup_escape_text("3. D1-Katalogstand"),
-            subtitle=GLib.markup_escape_text("Klicke auf „Alles grün?“, um Titelanzahl & revision_id zu prüfen"),
-        )
-        self.ampel_catalog_row.add_prefix(Gtk.Image.new_from_icon_name("folder-videos-symbolic"))
+        self.ampel_catalog_row = Adw.ActionRow(title=GLib.markup_escape_text("Katalog"), subtitle="…")
         catalog_sfx = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6, valign=Gtk.Align.CENTER)
         self.ampel_catalog_pill = self._make_status_pill("Ungeprüft", "tp-pill-neutral")
         self.ampel_catalog_fix_btn = _make_ampel_fix_btn("catalog")
         catalog_sfx.append(self.ampel_catalog_pill)
         catalog_sfx.append(self.ampel_catalog_fix_btn)
         self.ampel_catalog_row.add_suffix(catalog_sfx)
-        grp_ampel.add(self.ampel_catalog_row)
+        self.ampel_expander.add_row(self.ampel_catalog_row)
 
-        # 4. Geräte & Freigabe-Warteschlange (Anzahl wartender Geräte hervorgehoben)
-        self.ampel_devices_row = Adw.ActionRow(
-            title=GLib.markup_escape_text("4. Geräte & Freigabe-Warteschlange"),
-            subtitle=GLib.markup_escape_text("Klicke auf „Alles grün?“, um wartende Geräte zu prüfen"),
-        )
-        self.ampel_devices_row.add_prefix(Gtk.Image.new_from_icon_name("system-users-symbolic"))
+        self.ampel_devices_row = Adw.ActionRow(title=GLib.markup_escape_text("Geräte"), subtitle="…")
         dev_sfx = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6, valign=Gtk.Align.CENTER)
         self.ampel_devices_pill = self._make_status_pill("Ungeprüft", "tp-pill-neutral")
         self.ampel_devices_fix_btn = _make_ampel_fix_btn("devices")
-        self.ampel_devices_cockpit_btn = Gtk.Button(label="Cockpit →", valign=Gtk.Align.CENTER)
+        self.ampel_devices_cockpit_btn = Gtk.Button(label="Öffnen →", valign=Gtk.Align.CENTER)
         self.ampel_devices_cockpit_btn.add_css_class("flat")
         self.ampel_devices_cockpit_btn.connect("clicked", lambda _b: self._go_to_step("admin"))
         dev_sfx.append(self.ampel_devices_pill)
         dev_sfx.append(self.ampel_devices_fix_btn)
         dev_sfx.append(self.ampel_devices_cockpit_btn)
         self.ampel_devices_row.add_suffix(dev_sfx)
-        grp_ampel.add(self.ampel_devices_row)
+        self.ampel_expander.add_row(self.ampel_devices_row)
 
-        # 5. Speicherkanäle & Bot-Pool (X Kanäle · Y Bots aktiv)
-        self.ampel_pool_row = Adw.ActionRow(
-            title=GLib.markup_escape_text("5. Speicherkanäle & Bot-Pool"),
-            subtitle=GLib.markup_escape_text("Klicke auf „Alles grün?“, um Kanäle & Bots in D1 zu prüfen"),
-        )
-        self.ampel_pool_row.add_prefix(Gtk.Image.new_from_icon_name("network-workgroup-symbolic"))
+        self.ampel_pool_row = Adw.ActionRow(title=GLib.markup_escape_text("Kanäle & Bots"), subtitle="…")
         pool_sfx = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6, valign=Gtk.Align.CENTER)
         self.ampel_pool_pill = self._make_status_pill("Ungeprüft", "tp-pill-neutral")
         self.ampel_pool_fix_btn = _make_ampel_fix_btn("pool")
         pool_sfx.append(self.ampel_pool_pill)
         pool_sfx.append(self.ampel_pool_fix_btn)
         self.ampel_pool_row.add_suffix(pool_sfx)
-        grp_ampel.add(self.ampel_pool_row)
+        self.ampel_expander.add_row(self.ampel_pool_row)
+        grp_ampel.add(self.ampel_expander)
         body.append(grp_ampel)
 
-        grp_check = Adw.PreferencesGroup()
+        # 3. Alles andere in EINEM zugeklappten Bereich
+        grp_more = Adw.PreferencesGroup()
         exp_check = Adw.ExpanderRow(
-            title="Einrichtungs-Checkliste (7 Schritte)",
-            subtitle="Aufklappen, um jeden einzelnen Einrichtungs-Status zu prüfen oder direkt dorthin zu springen",
+            title="Einrichtung &amp; Einstellungen",
+            subtitle="Checkliste (7 Schritte), Projekt-Ordner &amp; Datenbank-Name",
         )
         def _add_exp_overview_row(title: str, target_step: str) -> Adw.ActionRow:
             row = Adw.ActionRow(title=title, subtitle="Prüfe…")
@@ -3408,33 +3365,26 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
             exp_check.add_row(row)
             return row
 
-        self.overview_keys_row = _add_exp_overview_row("1. Eigene Schlüssel (TelePort + Android)", "keys")
-        self.overview_backup_row = _add_exp_overview_row("2. Verschlüsseltes Schlüssel-Backup", "keys")
-        self.overview_bot_row = _add_exp_overview_row("3. Telegram-Bot &amp; API-Zugangsdaten", "cloudflare")
-        self.overview_db_row = _add_exp_overview_row("4. Cloud-Datenbank &amp; KV-Speicher", "cloudflare")
-        self.overview_delta_row = _add_exp_overview_row("5. Hochgeladene Filme &amp; Serien", "import")
-        self.overview_antiban_row = _add_exp_overview_row("6. Telegram Anti-Ban &amp; FloodWait-Schutz", "offline")
-        self.overview_offline_row = _add_exp_overview_row("7. Offline-Koffer &amp; Heim-WLAN-Beam", "offline")
-        grp_check.add(exp_check)
-        body.append(grp_check)
+        self.overview_keys_row = _add_exp_overview_row("1. Eigene Schlüssel", "keys")
+        self.overview_backup_row = _add_exp_overview_row("2. Schlüssel-Backup", "keys")
+        self.overview_bot_row = _add_exp_overview_row("3. Telegram-Bot &amp; API", "cloudflare")
+        self.overview_db_row = _add_exp_overview_row("4. Cloud-Datenbank", "cloudflare")
+        self.overview_delta_row = _add_exp_overview_row("5. Filme &amp; Serien", "import")
+        self.overview_antiban_row = _add_exp_overview_row("6. Anti-Ban-Schutz", "offline")
+        self.overview_offline_row = _add_exp_overview_row("7. Offline-Koffer", "offline")
 
-        grp_adv = Adw.PreferencesGroup()
-        exp_paths = Adw.ExpanderRow(
-            title="Profi-Einstellungen (Ordner &amp; Datenbank-Name)",
-            subtitle="Schon automatisch richtig eingestellt — nur ändern, wenn du genau weißt warum",
-        )
         self.repo_dir_row = self._add_path_row(
-            exp_paths, "Projekt-Ordner (TelePort)", self.cfg["repo_dir"], True, self._on_repo_dir_changed
+            exp_check, "Projekt-Ordner", self.cfg["repo_dir"], True, self._on_repo_dir_changed
         )
         self.vault_dir_row = self._add_path_row(
-            exp_paths, "Lokaler Schlüssel-Ordner", self.cfg["vault_dir"], True, self._on_vault_dir_changed
+            exp_check, "Schlüssel-Ordner", self.cfg["vault_dir"], True, self._on_vault_dir_changed
         )
-        self.db_name_row = Adw.EntryRow(title="Name deiner Cloud-Datenbank")
+        self.db_name_row = Adw.EntryRow(title="Cloud-Datenbank-Name")
         self.db_name_row.set_text(self.cfg["db_name"])
         self.db_name_row.connect("changed", self._on_db_name_changed)
-        exp_paths.add_row(self.db_name_row)
-        grp_adv.add(exp_paths)
-        body.append(grp_adv)
+        exp_check.add_row(self.db_name_row)
+        grp_more.add(exp_check)
+        body.append(grp_more)
 
     # -------------------------------------------------------------------------
     # STEP 1: Eigene Schlüssel & Notfall-Backup (1 Klick!)
