@@ -18,6 +18,7 @@ import ipaddress
 import json
 import os
 import re
+import secrets
 import shutil
 import socket
 import subprocess
@@ -1933,15 +1934,17 @@ def check_vault_pubkey_against_worker(
 
 
 STEPS = [
-    ("start", "Start &amp; Übersicht", "go-home-symbolic"),
-    ("keys", "1. Schlüssel &amp; Backup", "dialog-password-symbolic"),
-    ("cloudflare", "2. Cloudflare &amp; Bot", "network-server-symbolic"),
-    ("github", "3. Android-App (GitHub)", "software-update-available-symbolic"),
-    ("import", "4. Filme hochladen", "document-send-symbolic"),
-    ("admin", "5. Admin-Verwaltung", "system-users-symbolic"),
-    ("recovery", "6. Notfall &amp; Sicherung", "drive-harddisk-symbolic"),
-    ("offline", "7. Offline-Koffer &amp; LAN", "network-workgroup-symbolic"),
+    ("start", "Assistent &amp; Übersicht", "go-home-symbolic"),
+    ("import", "Filme &amp; Katalog", "document-send-symbolic"),
+    ("admin", "Freunde &amp; Geräte", "system-users-symbolic"),
+    ("keys", "Setup: Schlüssel &amp; Backup", "dialog-password-symbolic"),
+    ("cloudflare", "Setup: Cloudflare &amp; Bot", "network-server-symbolic"),
+    ("github", "Setup: Android-App", "software-update-available-symbolic"),
+    ("recovery", "Notfall &amp; Sicherung", "drive-harddisk-symbolic"),
+    ("offline", "Offline-Koffer &amp; LAN", "network-workgroup-symbolic"),
 ]
+
+SECONDARY_STEP_IDS = ("keys", "cloudflare", "github", "recovery", "offline")
 
 
 class TelePortSetupWindow(Adw.ApplicationWindow):
@@ -2015,8 +2018,21 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
 
         sidebar_scroll = Gtk.ScrolledWindow()
         sidebar_scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        sidebar_scroll.set_vexpand(True)
         sidebar_scroll.set_child(self.sidebar_list)
-        sidebar_toolbar.set_content(sidebar_scroll)
+
+        sidebar_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        sidebar_box.append(sidebar_scroll)
+        self.sidebar_tools_btn = Gtk.ToggleButton(label="Setup & Werkzeuge ▸")
+        self.sidebar_tools_btn.add_css_class("flat")
+        self.sidebar_tools_btn.set_margin_start(8)
+        self.sidebar_tools_btn.set_margin_end(8)
+        self.sidebar_tools_btn.set_margin_bottom(8)
+        self.sidebar_tools_btn.set_tooltip_text("Ersteinrichtung (Schlüssel, Cloudflare, Android-App) & Notfall-Werkzeuge ein-/ausblenden")
+        self.sidebar_tools_btn.connect("toggled", self._on_toggle_sidebar_tools)
+        sidebar_box.append(self.sidebar_tools_btn)
+
+        sidebar_toolbar.set_content(sidebar_box)
         self.split_view.set_sidebar(Adw.NavigationPage.new(sidebar_toolbar, "Menü"))
 
         # --- Right Content Pane ---
@@ -2864,26 +2880,40 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
     # Navigation & UI Helpers
     # -------------------------------------------------------------------------
 
+    def _on_toggle_sidebar_tools(self, btn: Gtk.ToggleButton) -> None:
+        show_all = btn.get_active()
+        btn.set_label("Setup & Werkzeuge ▾" if show_all else "Setup & Werkzeuge ▸")
+        for sid in SECONDARY_STEP_IDS:
+            row = self._sidebar_rows.get(sid)
+            if row is not None:
+                row.set_visible(show_all)
+
     def _on_toggle_expert_mode(self, btn: Gtk.ToggleButton) -> None:
         enabled = btn.get_active()
         self.cfg["expert_mode"] = "1" if enabled else "0"
         save_config(self.cfg)
         self._apply_expert_mode(enabled)
-        self.show_toast("Experten-Modus aktiviert — alle Profi-Werkzeuge sichtbar." if enabled else "Einfach-Modus aktiv — nur die wichtigsten Schritte sichtbar.")
+        self.show_toast("Experten-Modus aktiviert — alle Profi-Werkzeuge sichtbar." if enabled else "Alltags-Modus aktiv — nur die 3 wichtigsten Bereiche sichtbar.")
 
     def _apply_expert_mode(self, enabled: bool) -> None:
-        for sid in ("recovery", "offline"):
+        if hasattr(self, "sidebar_tools_btn"):
+            if enabled and not self.sidebar_tools_btn.get_active():
+                self.sidebar_tools_btn.set_active(True)
+            elif not enabled and self.sidebar_tools_btn.get_active():
+                self.sidebar_tools_btn.set_active(False)
+        show_secondary = bool(enabled or (hasattr(self, "sidebar_tools_btn") and self.sidebar_tools_btn.get_active()))
+        for sid in SECONDARY_STEP_IDS:
             row = self._sidebar_rows.get(sid)
             if row is not None:
-                row.set_visible(enabled)
+                row.set_visible(show_secondary)
         for grp in getattr(self, "adm_expert_groups", []):
             grp.set_visible(enabled)
-        if not enabled and hasattr(self, "stack") and self.stack.get_visible_child_name() in ("recovery", "offline"):
+        if not show_secondary and hasattr(self, "stack") and self.stack.get_visible_child_name() in SECONDARY_STEP_IDS:
             self._go_to_step("start")
 
     def _go_to_step(self, step_id: str) -> None:
-        if step_id in ("recovery", "offline") and not self.expert_mode_btn.get_active():
-            self.expert_mode_btn.set_active(True)
+        if step_id in SECONDARY_STEP_IDS and hasattr(self, "sidebar_tools_btn") and not self.sidebar_tools_btn.get_active():
+            self.sidebar_tools_btn.set_active(True)
         row = self._sidebar_rows.get(step_id)
         if row:
             self.sidebar_list.select_row(row)
@@ -3209,9 +3239,9 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
         _, body = self._make_step_page("start", ("keys", "Los geht's: Schritt 1 →"))
 
         grp_daily = Adw.PreferencesGroup(
-            title=GLib.markup_escape_text("Alltag — Schnellaktionen"),
+            title=GLib.markup_escape_text("Was möchtest du gerade tun?"),
             description=GLib.markup_escape_text(
-                "Die 3 häufigsten Aktionen im laufenden Betrieb — ohne durch alle Setup-Schritte zu suchen."
+                "Wähle einfach deine Aufgabe — der Assistent prüft automatisch, was schon erledigt ist, und führt dich ohne Umwege ans Ziel."
             ),
         )
         r_q_inv = Adw.ActionRow(
@@ -3219,15 +3249,26 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
             subtitle=GLib.markup_escape_text("1-Klick-QR-Code & PWA-Link mit automatischer Schlüssel-Zustellung"),
         )
         r_q_inv.add_prefix(Gtk.Image.new_from_icon_name("contact-new-symbolic"))
-        b_q_inv = Gtk.Button(label="Einladen", valign=Gtk.Align.CENTER)
+        b_q_inv = Gtk.Button(label="Einladen →", valign=Gtk.Align.CENTER)
         b_q_inv.add_css_class("suggested-action")
         b_q_inv.connect("clicked", lambda _b: self._go_to_step("admin"))
         r_q_inv.add_suffix(b_q_inv)
         grp_daily.add(r_q_inv)
 
+        r_q_imp = Adw.ActionRow(
+            title=GLib.markup_escape_text("Filme/Serien hochladen oder Master-DB neu aufsetzen"),
+            subtitle=GLib.markup_escape_text("2 kurze Fragen → wählt automatisch Delta, Multi-Kanal, 0-D1-Snapshot oder sauberen Reset"),
+        )
+        r_q_imp.add_prefix(Gtk.Image.new_from_icon_name("folder-download-symbolic"))
+        b_q_imp = Gtk.Button(label="Assistent starten →", valign=Gtk.Align.CENTER)
+        b_q_imp.add_css_class("suggested-action")
+        b_q_imp.connect("clicked", lambda _b: self._open_catalog_wizard_dialog())
+        r_q_imp.add_suffix(b_q_imp)
+        grp_daily.add(r_q_imp)
+
         r_q_grant = Adw.ActionRow(
             title=GLib.markup_escape_text("Wartende Film-Schlüssel freigeben"),
-            subtitle=GLib.markup_escape_text("Sendet den 0x02-Katalog-Schlüssel an alle neu verifizierten Geräte"),
+            subtitle=GLib.markup_escape_text("Sendet den verschlüsselten Katalog-Schlüssel an alle neu verifizierten Geräte"),
         )
         r_q_grant.add_prefix(Gtk.Image.new_from_icon_name("dialog-password-symbolic"))
         b_q_grant = Gtk.Button(label="Schlüssel senden", valign=Gtk.Align.CENTER)
@@ -3235,15 +3276,15 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
         r_q_grant.add_suffix(b_q_grant)
         grp_daily.add(r_q_grant)
 
-        r_q_imp = Adw.ActionRow(
-            title=GLib.markup_escape_text("Katalog-Update (Delta-Upload)"),
-            subtitle=GLib.markup_escape_text("Neue Filme/Serien lokal 0x02-verschlüsseln & inkrementell hochladen"),
+        r_q_setup = Adw.ActionRow(
+            title=GLib.markup_escape_text("Ersteinrichtung prüfen, Backup erstellen oder reparieren"),
+            subtitle=GLib.markup_escape_text("Blendet alle Setup-Schritte & Notfall-Werkzeuge links in der Leiste ein"),
         )
-        r_q_imp.add_prefix(Gtk.Image.new_from_icon_name("folder-download-symbolic"))
-        b_q_imp = Gtk.Button(label="Zum Import", valign=Gtk.Align.CENTER)
-        b_q_imp.connect("clicked", lambda _b: self._go_to_step("import"))
-        r_q_imp.add_suffix(b_q_imp)
-        grp_daily.add(r_q_imp)
+        r_q_setup.add_prefix(Gtk.Image.new_from_icon_name("emblem-system-symbolic"))
+        b_q_setup = Gtk.Button(label="Werkzeuge zeigen", valign=Gtk.Align.CENTER)
+        b_q_setup.connect("clicked", lambda _b: self.sidebar_tools_btn.set_active(True))
+        r_q_setup.add_suffix(b_q_setup)
+        grp_daily.add(r_q_setup)
         body.append(grp_daily)
 
         grp_ampel = Adw.PreferencesGroup(
@@ -3353,17 +3394,28 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
         grp_ampel.add(self.ampel_pool_row)
         body.append(grp_ampel)
 
-        grp_check = Adw.PreferencesGroup(
-            title="Dein Einrichtungs-Status (klickbar)",
-            description="Jeder Schritt zeigt dir sofort, ob er erledigt ist. Klicke einfach rechts auf „Öffnen →“, um direkt dorthin zu springen.",
+        grp_check = Adw.PreferencesGroup()
+        exp_check = Adw.ExpanderRow(
+            title="Einrichtungs-Checkliste (7 Schritte)",
+            subtitle="Aufklappen, um jeden einzelnen Einrichtungs-Status zu prüfen oder direkt dorthin zu springen",
         )
-        self.overview_keys_row = self._add_nav_overview_row(grp_check, "1. Eigene Schlüssel (TelePort + Android)", "keys")
-        self.overview_backup_row = self._add_nav_overview_row(grp_check, "2. Verschlüsseltes Schlüssel-Backup", "keys")
-        self.overview_bot_row = self._add_nav_overview_row(grp_check, "3. Telegram-Bot &amp; API-Zugangsdaten", "cloudflare")
-        self.overview_db_row = self._add_nav_overview_row(grp_check, "4. Cloud-Datenbank &amp; KV-Speicher", "cloudflare")
-        self.overview_delta_row = self._add_nav_overview_row(grp_check, "5. Hochgeladene Filme &amp; Serien", "import")
-        self.overview_antiban_row = self._add_nav_overview_row(grp_check, "6. Telegram Anti-Ban &amp; FloodWait-Schutz", "offline")
-        self.overview_offline_row = self._add_nav_overview_row(grp_check, "7. Offline-Koffer &amp; Heim-WLAN-Beam", "offline")
+        def _add_exp_overview_row(title: str, target_step: str) -> Adw.ActionRow:
+            row = Adw.ActionRow(title=title, subtitle="Prüfe…")
+            btn = Gtk.Button(label="Öffnen →", valign=Gtk.Align.CENTER)
+            btn.add_css_class("flat")
+            btn.connect("clicked", lambda _b, tid=target_step: self._go_to_step(tid))
+            row.add_suffix(btn)
+            exp_check.add_row(row)
+            return row
+
+        self.overview_keys_row = _add_exp_overview_row("1. Eigene Schlüssel (TelePort + Android)", "keys")
+        self.overview_backup_row = _add_exp_overview_row("2. Verschlüsseltes Schlüssel-Backup", "keys")
+        self.overview_bot_row = _add_exp_overview_row("3. Telegram-Bot &amp; API-Zugangsdaten", "cloudflare")
+        self.overview_db_row = _add_exp_overview_row("4. Cloud-Datenbank &amp; KV-Speicher", "cloudflare")
+        self.overview_delta_row = _add_exp_overview_row("5. Hochgeladene Filme &amp; Serien", "import")
+        self.overview_antiban_row = _add_exp_overview_row("6. Telegram Anti-Ban &amp; FloodWait-Schutz", "offline")
+        self.overview_offline_row = _add_exp_overview_row("7. Offline-Koffer &amp; Heim-WLAN-Beam", "offline")
+        grp_check.add(exp_check)
         body.append(grp_check)
 
         grp_adv = Adw.PreferencesGroup()
@@ -7557,6 +7609,173 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
 
         _tick()
         self._upload_resume_timer_id = GLib.timeout_add_seconds(1, _tick)
+
+    def _open_catalog_wizard_dialog(self) -> None:
+        dlg = Adw.Dialog(title="Katalog-Assistent (2 kurze Fragen)", content_width=540, content_height=520)
+        tb = Adw.ToolbarView()
+        hb = Adw.HeaderBar()
+        tb.add_top_bar(hb)
+
+        sc = Gtk.ScrolledWindow()
+        sc.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
+        box.set_margin_top(14)
+        box.set_margin_bottom(16)
+        box.set_margin_start(16)
+        box.set_margin_end(16)
+
+        cur_file = self.import_input_row.get_text().strip()
+        file_ok = bool(cur_file and os.path.isfile(cur_file))
+        key_ok = bool(self.app_key_file_row.get_text().strip() and os.path.isfile(self.app_key_file_row.get_text().strip()))
+
+        grp_check = Adw.PreferencesGroup(title="Automatischer Vorab-Check")
+        r_chk_key = Adw.ActionRow(
+            title="Schlüssel bereit" if key_ok else "Schlüssel fehlt noch",
+            subtitle="✅ Lokaler App-Schlüssel gefunden" if key_ok else "⚠️ Bitte zuerst Schritt 1 (Schlüssel erstellen) ausführen",
+        )
+        grp_check.add(r_chk_key)
+        r_chk_file = Adw.ActionRow(
+            title="Ausgewählte Datei",
+            subtitle=GLib.markup_escape_text(f"✅ {os.path.basename(cur_file)}" if file_ok else "⚠️ Noch keine Katalog-Datei ausgewählt"),
+        )
+        btn_pick = Gtk.Button(label="Datei wählen…", valign=Gtk.Align.CENTER)
+        def _pick_file(_b):
+            fd = Gtk.FileDialog(title="Katalog-Datei auswählen")
+            def _fin(d, res):
+                try:
+                    f = d.open_finish(res)
+                    p = f.get_path() if f else ""
+                    if p:
+                        self.import_input_row.set_text(p)
+                        r_chk_file.set_subtitle(GLib.markup_escape_text(f"✅ {os.path.basename(p)}"))
+                except Exception:
+                    pass
+            fd.open(self, None, _fin)
+        btn_pick.connect("clicked", _pick_file)
+        r_chk_file.add_suffix(btn_pick)
+        grp_check.add(r_chk_file)
+        box.append(grp_check)
+
+        grp_q1 = Adw.PreferencesGroup(title="Frage 1: Was möchtest du tun?")
+        rb_add = Gtk.CheckButton(label="Normales Update oder Datei aus weiterem Kanal (löscht nichts Bestehendes)")
+        rb_add.set_active(True)
+        rb_master = Gtk.CheckButton(label="Einzig wahre Master-DB sauber neu einspielen (entfernt alte falsche TMDB-Einträge; Nutzer &amp; Keys bleiben erhalten!)")
+        rb_master.set_group(rb_add)
+        rb_merge = Gtk.CheckButton(label="Erst 2 oder mehr Kanal-Dateien lokal zu einer Master-Datei zusammenführen")
+        rb_merge.set_group(rb_add)
+        for rb in (rb_add, rb_master, rb_merge):
+            r = Adw.ActionRow()
+            r.set_child(rb)
+            rb.set_margin_top(6)
+            rb.set_margin_bottom(6)
+            rb.set_margin_start(10)
+            rb.set_margin_end(10)
+            grp_q1.add(r)
+        box.append(grp_q1)
+
+        grp_q2 = Adw.PreferencesGroup(title="Frage 2: Wie soll hochgeladen werden?")
+        rb_std = Gtk.CheckButton(label="Direkt hochladen (Delta + Staffel-Packing + 85k-Puffer)")
+        rb_std.set_active(True)
+        rb_snap = Gtk.CheckButton(label="Als verschlüsselter 0-D1-Snapshot deployen (0 D1-Writes, sofort fertig!)")
+        rb_snap.set_group(rb_std)
+        rb_mid = Gtk.CheckButton(label="Komplett-Upload kurz vor 00:00 UTC planen (minimale Sperrzeit)")
+        rb_mid.set_group(rb_std)
+        for rb in (rb_std, rb_snap, rb_mid):
+            r = Adw.ActionRow()
+            r.set_child(rb)
+            rb.set_margin_top(6)
+            rb.set_margin_bottom(6)
+            rb.set_margin_start(10)
+            rb.set_margin_end(10)
+            grp_q2.add(r)
+        box.append(grp_q2)
+
+        btn_bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8, halign=Gtk.Align.END)
+        btn_cancel = Gtk.Button(label="Abbrechen")
+        btn_cancel.connect("clicked", lambda _b: dlg.close())
+        btn_run = Gtk.Button(label="Ausführen →")
+        btn_run.add_css_class("suggested-action")
+
+        def _on_execute(_b) -> None:
+            dlg.close()
+            self._go_to_step("import")
+            if rb_merge.get_active():
+                self._on_merge_channel_files(btn_run)
+                return
+            if not key_ok:
+                self._go_to_step("keys")
+                self.show_toast("Bitte zuerst Schritt 1 (Schlüssel erstellen) abschließen.")
+                return
+            if not self.import_input_row.get_text().strip() or not os.path.isfile(self.import_input_row.get_text().strip()):
+                self.show_toast("Bitte zuerst eine Katalog-Datei auswählen.")
+                return
+
+            self.delta_mode_switch.set_active(True)
+            self.pack_seasons_switch.set_active(True)
+            self.prune_missing_switch.set_active(False)
+
+            if rb_master.get_active():
+                mode = "snap" if rb_snap.get_active() else ("midnight" if rb_mid.get_active() else "direct")
+                self._run_clean_master_catalog_reset_and_upload(mode)
+                return
+
+            if rb_snap.get_active():
+                self._on_export_and_deploy_snapshot(btn_run)
+            elif rb_mid.get_active():
+                self._on_schedule_pre_midnight_upload(btn_run)
+            else:
+                self._on_one_click_encrypt_and_upload(btn_run)
+
+        btn_run.connect("clicked", _on_execute)
+        btn_bar.append(btn_cancel)
+        btn_bar.append(btn_run)
+        box.append(btn_bar)
+
+        sc.set_child(box)
+        tb.set_content(sc)
+        dlg.set_child(tb)
+        dlg.present(self)
+
+    def _run_clean_master_catalog_reset_and_upload(self, mode: str) -> None:
+        repo_dir = self.repo_dir_row.get_text().strip()
+        db_name = self.db_name_row.get_text().strip()
+        state_target = Path(self.cfg["state_file"])
+        chunks_dir = Path(self.chunks_dir_row.get_text().strip())
+
+        def task() -> Tuple[bool, str]:
+            self._set_status("Leere alte Katalog-Einträge (Nutzer & Schlüssel bleiben erhalten)…", 0.2)
+            new_epoch = f"ep_{time.strftime('%Y_%m_%d')}_{secrets.token_hex(3)}"
+            sql = (
+                "DELETE FROM media_catalog; "
+                "DELETE FROM media_sources; "
+                f"UPDATE system_meta SET db_epoch_id = '{new_epoch}', catalog_revision_id = 0, "
+                "updated_at = (CAST(strftime('%s','now') AS INTEGER) * 1000) WHERE id = 1;"
+            )
+            rc, out = self._exec_sync_host(
+                ["npx", "-y", "wrangler", "d1", "execute", db_name, "--remote", "--command", sql],
+                repo_dir,
+            )
+            if rc != 0:
+                if "7500" in out or "daily row write limit" in out.lower():
+                    return False, "Cloudflare D1 Tageslimit heute voll (Reset um 01:00 Uhr MEZ) — bitte danach erneut starten."
+                return False, "Katalog-Reset in D1 fehlgeschlagen — siehe Details."
+            # Clear local delta state & old checkpoints so master DB uploads cleanly from revision 1
+            for p in (state_target, chunks_dir / "upload-checkpoint.json", chunks_dir / "pending-import-state.json"):
+                try:
+                    if p.is_file():
+                        p.unlink()
+                except OSError:
+                    pass
+            GLib.idle_add(self._refresh_delta_status_ui)
+            if mode == "snap":
+                GLib.idle_add(self._on_export_and_deploy_snapshot, None)
+            elif mode == "midnight":
+                GLib.idle_add(self._on_schedule_pre_midnight_upload, None)
+            else:
+                GLib.idle_add(self._on_one_click_encrypt_and_upload, None)
+            return True, f"Katalog sauber geleert (neue Epoche {new_epoch}) — starte Upload deiner Master-DB!"
+
+        self._run_background("Master-Katalog sauber neu aufsetzen", task)
 
     def _on_merge_channel_files(self, _btn: Gtk.Button) -> None:
         dialog = Gtk.FileDialog(title="2 oder mehr Kanal-Dateien auswählen (.db, .ndjson, .json, .csv)")
