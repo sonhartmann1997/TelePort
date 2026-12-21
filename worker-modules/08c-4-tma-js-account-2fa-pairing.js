@@ -347,13 +347,17 @@
           if (tofuFb) tofuFb.textContent = msg;
         };
         if (typeof tpSetButtonBusyClient === "function") {
-          tpSetButtonBusyClient(btn, true, "Wird zurückgesetzt…");
-          tpSetButtonBusyClient(tofuBtn, true, "Wird zurückgesetzt…");
+          if (btn) tpSetButtonBusyClient(btn, true, "Wird zurückgesetzt…");
+          if (tofuBtn) tpSetButtonBusyClient(tofuBtn, true, "Wird zurückgesetzt…");
         } else {
           if (btn) btn.disabled = true;
           if (tofuBtn) tofuBtn.disabled = true;
         }
         setResetFeedback("⏳ Lösche Session, Schlüsselbund & lokalen Cache…");
+        let preservedTgInitParams = null;
+        try {
+          preservedTgInitParams = sessionStorage.getItem("__telegram__initParams");
+        } catch (_e) {}
         try {
           if (typeof window.unregisterTvPresenceBeforeLogoutClient === "function") {
             try { window.unregisterTvPresenceBeforeLogoutClient(); } catch (_e) {}
@@ -386,7 +390,12 @@
             }
           } catch (_e) {}
           try { localStorage.clear(); } catch (_e) {}
-          try { sessionStorage.clear(); } catch (_e) {}
+          try {
+            sessionStorage.clear();
+            if (preservedTgInitParams) {
+              sessionStorage.setItem("__telegram__initParams", preservedTgInitParams);
+            }
+          } catch (_e) {}
           try {
             const dbNames = new Set([
               "teleport_v1_keyring_db",
@@ -426,17 +435,20 @@
           } catch (_e) {}
           setResetFeedback("✅ Alles lokal zurückgesetzt — lade TelePort sauber neu…");
           setTimeout(() => {
+            const curHash = String(window.location.hash || "");
+            const tgHash = curHash.indexOf("tgWebAppData") !== -1 ? curHash : "";
+            const nextUrl = window.location.origin + "/" + tgHash;
             try {
-              window.location.replace(window.location.origin + "/");
+              window.location.replace(nextUrl);
             } catch (_e) {
-              window.location.href = "/";
+              window.location.href = nextUrl;
             }
           }, 250);
           return true;
         } catch (err) {
           if (typeof tpSetButtonBusyClient === "function") {
-            tpSetButtonBusyClient(btn, false);
-            tpSetButtonBusyClient(tofuBtn, false);
+            if (btn) tpSetButtonBusyClient(btn, false);
+            if (tofuBtn) tpSetButtonBusyClient(tofuBtn, false);
           } else {
             if (btn) btn.disabled = false;
             if (tofuBtn) tofuBtn.disabled = false;
