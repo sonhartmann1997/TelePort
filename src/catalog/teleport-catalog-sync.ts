@@ -1229,6 +1229,18 @@ class CatalogIdbStorage {
       }
     });
   }
+
+  public async close(): Promise<void> {
+    const pending = this.dbPromise;
+    this.dbPromise = null;
+    if (!pending) return;
+    try {
+      const db = await pending;
+      if (db) {
+        db.close();
+      }
+    } catch (_err) {}
+  }
 }
 
 // ============================================================================
@@ -1365,7 +1377,7 @@ export class TelePortCatalogSyncEngine {
     } catch (_e) {}
   }
 
-  public async clearUserSessionState(): Promise<void> {
+  public async clearUserSessionState(opts: { closeDb?: boolean } = {}): Promise<void> {
     this.catalogMap.clear();
     this.progressMap.clear();
     this.watchlistMap.clear();
@@ -1374,7 +1386,25 @@ export class TelePortCatalogSyncEngine {
     this.watchlistSyncInFlight.clear();
     this.userStatePullInFlight = null;
     this.userStateSyncedOnce = false;
+    this.syncProgress = {
+      active: false,
+      phase: 'idle',
+      loadedCount: 0,
+      upsertedInRun: 0,
+      currentRev: 0,
+      headRev: 0,
+      totalEstimate: 0,
+      percent: 0,
+      isInitialSync: false,
+      errorCode: null,
+      kcommitMismatchCount: 0,
+      errorMessage: '',
+    };
     await this.storage.clearAllStores();
+    if (opts.closeDb) {
+      this.hydrated = false;
+      await this.storage.close();
+    }
     if (typeof window !== 'undefined') {
       try {
         window.dispatchEvent(new CustomEvent('tp:v1-watchlist-updated', { detail: { watchlistCount: 0 } }));
@@ -2190,14 +2220,38 @@ export class TelePortCatalogSyncEngine {
       });
     }
 
-    // Zero-D1 Static-Asset Basis-Snapshot Loader (cold start: cursorRev === 0):
-    // If an encrypted basis snapshot (/assets/tp-snap-manifest.json) is deployed alongside the Worker,
-    // hydrate the entire catalog in 1-2 static asset fetches (0 D1 reads, 0 Worker CPU) and then
-    // only pull newer D1 deltas starting from snapshot_revision_id!
+    // Zero-D1 Basis-Snapshot Loader (cold start: cursorRev === 0):
+    // 1) Primary: Login-protected Cloudflare KV endpoint (/api/v1/catalog/snapshot, survives GitHub deploys, 0 D1 catalog reads).
+    // 2) Fallback: Static asset (/assets/tp-snap-manifest.json) if deployed alongside the Worker.
+    // Afterwards only newer D1 deltas starting from snapshot_revision_id are pulled!
     if (cursorRev === 0 && this.hasDecryptableLiveAppKey() && typeof fetch === 'function') {
       try {
-        const snapRes = await fetch('/assets/tp-snap-manifest.json', { cache: 'no-cache', signal: opts.signal });
-        if (snapRes.ok) {
+        let snapSource: 'kv' | 'asset' | null = null;
+        let snapRes: Response | null = null;
+        try {
+          const kvRes = await this.keyring.fetchWithKeyringAuth('/api/v1/catalog/snapshot', {
+            method: 'GET',
+            headers: { Accept: 'application/json' },
+            signal: opts.signal,
+          });
+          if (kvRes.ok) {
+            snapRes = kvRes;
+            snapSource = 'kv';
+          }
+        } catch (_kvSnapErr) {
+          // Fall back to static asset or D1 delta sync
+        }
+        if (!snapRes) {
+          const assetRes = await fetch('/assets/tp-snap-manifest.json', {
+            cache: 'no-cache',
+            signal: opts.signal,
+          });
+          if (assetRes.ok) {
+            snapRes = assetRes;
+            snapSource = 'asset';
+          }
+        }
+        if (snapRes && snapRes.ok && snapSource) {
           const snapManifest = (await snapRes.json()) as {
             version?: number;
             key_version?: number;
@@ -2217,10 +2271,19 @@ export class TelePortCatalogSyncEngine {
                 let loadedParts = 0;
                 for (let pIdx = 0; pIdx < snapParts.length; pIdx++) {
                   const part = snapParts[pIdx];
-                  const partRes = await fetch(`/assets/${encodeURIComponent(part.file)}`, {
-                    cache: 'force-cache',
-                    signal: opts.signal,
-                  });
+                  if (!part || !/^tp-snap-\d{4}\.bin$/.test(String(part.file || ''))) {
+                    throw new Error('INVALID_SNAPSHOT_PART_FILE');
+                  }
+                  const partRes =
+                    snapSource === 'kv'
+                      ? await this.keyring.fetchWithKeyringAuth(
+                          `/api/v1/catalog/snapshot/${encodeURIComponent(part.file)}`,
+                          { method: 'GET', signal: opts.signal }
+                        )
+                      : await fetch(`/assets/${encodeURIComponent(part.file)}`, {
+                          cache: 'force-cache',
+                          signal: opts.signal,
+                        });
                   if (!partRes.ok) throw new Error(`SNAPSHOT_PART_HTTP_${partRes.status}`);
                   const envB64u = (await partRes.text()).trim();
                   const aadV2 = `v2|catalog_snapshot|part:${pIdx + 1}|${snapKv}|${snapRev}`;

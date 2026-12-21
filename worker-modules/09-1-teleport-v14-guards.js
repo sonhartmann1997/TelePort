@@ -2733,7 +2733,12 @@ async function tpV14HandleTmaAuth(request, url, env) {
     }
   }
 
-  const reqDeviceId = String(body?.device_id || "").trim();
+  const reqDeviceId = String(
+    body?.device_id ||
+      request.headers.get("X-Device-Id") ||
+      request.headers.get("X-TP-Device-Id") ||
+      ""
+  ).trim();
   if (reqDeviceId) {
     if (!tpV14IsValidSafeId(reqDeviceId)) {
       return tpV1JsonResponse(request, url, env, { ok: false, error: "INVALID_DEVICE_ID" }, 400);
@@ -2760,22 +2765,36 @@ async function tpV14HandleTmaAuth(request, url, env) {
             .map((s) => s.trim())
             .filter(Boolean)
         );
-  // V2 (5.1) Weg A: 1-Klick Mini-App startapp=inv_<token> (HMAC-SHA256-geprüft durch Telegram initData)
-  if (verifiedStartParam && verifiedStartParam.startsWith("inv_") && typeof tpV2RedeemInviteToken === "function") {
-    await tpV2RedeemInviteToken(rawDb, env, verifiedStartParam, verifiedTelegramId);
+  // V2 (5.1) Weg A: 1-Klick Mini-App startapp=inv_<token> oder PWA #tp_invite (nach kryptografischer Telegram/Session-Prüfung)
+  const candidateInviteToken =
+    verifiedStartParam && verifiedStartParam.startsWith("inv_")
+      ? verifiedStartParam
+      : typeof body?.invite_token === "string" &&
+          /^inv_[A-Za-z0-9_-]{32}$/.test(body.invite_token.trim())
+        ? body.invite_token.trim()
+        : "";
+
+  if (typeof tpV14EnsureAdditiveSchema === "function") {
+    await tpV14EnsureAdditiveSchema(rawDb);
   }
 
   const fetchAuthSummaryRow = async () => {
     if (typeof countD1Subrequest === "function") countD1Subrequest();
     return await rawDb
       .prepare(
-        "SELECT u.user_hash, u.role, u.status, m.db_epoch_id, m.current_key_version, m.min_write_key_version, (SELECT COUNT(1) FROM user_devices d WHERE d.user_hash = u.user_hash AND d.revoked_at IS NULL) AS active_device_count, (SELECT COUNT(1) FROM key_envelopes k WHERE k.user_hash = u.user_hash AND k.key_version = COALESCE(m.current_key_version, 1) AND k.status = 'active') AS active_key_count, (SELECT COUNT(1) FROM key_envelopes) AS total_key_envelopes FROM allowed_users u LEFT JOIN system_meta m ON m.id = 1 WHERE u.user_hash = ?1"
+        "SELECT u.user_hash, u.role, u.status, m.db_epoch_id, m.current_key_version, m.min_write_key_version, m.catalog_revision_id, (SELECT COUNT(1) FROM user_devices d WHERE d.user_hash = u.user_hash AND d.revoked_at IS NULL) AS active_device_count, CASE WHEN ?2 != '' THEN (SELECT COUNT(1) FROM user_devices d WHERE d.user_hash = u.user_hash AND d.device_id = ?2 AND d.revoked_at IS NULL) ELSE 0 END AS this_device_registered, CASE WHEN ?2 != '' THEN (SELECT COUNT(1) FROM user_devices d WHERE d.user_hash = u.user_hash AND d.device_id = ?2 AND d.revoked_at IS NULL AND d.reg_mac_b64u != '') ELSE 0 END AS this_device_has_reg_mac, (SELECT COUNT(1) FROM key_envelopes k WHERE k.user_hash = u.user_hash AND k.key_version = COALESCE(m.current_key_version, 1) AND k.status = 'active') AS active_key_count, (SELECT COUNT(1) FROM key_envelopes) AS total_key_envelopes FROM allowed_users u LEFT JOIN system_meta m ON m.id = 1 WHERE u.user_hash = ?1"
       )
-      .bind(userHash)
+      .bind(userHash, reqDeviceId)
       .first();
   };
 
   let row = await fetchAuthSummaryRow();
+  if ((!row || row.status !== "active") && candidateInviteToken && typeof tpV2RedeemInviteToken === "function") {
+    const redeemRes = await tpV2RedeemInviteToken(rawDb, env, candidateInviteToken, verifiedTelegramId);
+    if (redeemRes && redeemRes.ok) {
+      row = await fetchAuthSummaryRow();
+    }
+  }
   if (!row && adminIdSet.has(String(verifiedTelegramId))) {
     try {
       if (typeof countD1Subrequest === "function") countD1Subrequest();
@@ -2812,8 +2831,12 @@ async function tpV14HandleTmaAuth(request, url, env) {
   }
 
   const activeDevices = Number(row.active_device_count || 0);
+  const thisDeviceRegistered = Number(row.this_device_registered || 0) > 0;
+  const thisDeviceHasRegMac = Number(row.this_device_has_reg_mac || 0) > 0;
   const totalKeyEnvelopes = Number(row.total_key_envelopes || 0);
-  const hasKeyVersion1 = totalKeyEnvelopes > 0;
+  const catalogRevisionId = Number(row.catalog_revision_id || 0);
+  const hasKeyVersion1 = totalKeyEnvelopes > 0 || catalogRevisionId > 0;
+  const hasActiveKeyEnvelope = Number(row.active_key_count || 0) > 0;
   const needsBootstrap = activeDevices === 0 || (row.role === "admin" && !hasKeyVersion1);
   const expiresAt = now + TP_V1_SESSION_TTL_MS;
   const sessionToken = await tpV1SignToken(env, "tp1s", {
@@ -2834,7 +2857,11 @@ async function tpV14HandleTmaAuth(request, url, env) {
     db_epoch_id: row.db_epoch_id || "",
     current_key_version: Number(row.current_key_version || 1),
     min_write_key_version: Number(row.min_write_key_version || 1),
+    catalog_revision_id: catalogRevisionId,
     active_device_count: activeDevices,
+    device_registered: thisDeviceRegistered,
+    device_has_reg_mac: thisDeviceHasRegMac,
+    has_active_key_envelope: hasActiveKeyEnvelope,
     has_key_version_1: hasKeyVersion1,
     needs_bootstrap: needsBootstrap,
   });
@@ -3584,6 +3611,10 @@ async function tpV14HandlePairingCommit(request, url, env) {
       { ok: false, error: "PAIRING_SESSION_NOT_READY" },
       409
     );
+  }
+
+  if (typeof tpV1InvalidateCatalogKeyVipCache === "function") {
+    tpV1InvalidateCatalogKeyVipCache(rawDb, caller.user_hash);
   }
 
   return tpV1JsonResponse(request, url, env, {

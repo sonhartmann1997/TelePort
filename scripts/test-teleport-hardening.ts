@@ -8389,6 +8389,1081 @@ async function testItem20LongTermStabilityFskEpochLruDedup(): Promise<void> {
   console.log('✓ Item 20: FSK-PIN (incl. FSK ? Fail-Closed across all views), Tombstones & DB-Epoch-Reset, LRU-100 cap, Free-D1 ETag/Coalescing & Request Deduplication verified');
 }
 
+async function testItem21LogoutAndFullSessionResetHardening(): Promise<void> {
+  const origFetch = globalThis.fetch;
+  const origWindow = (globalThis as any).window;
+  const origLocalStorage = (globalThis as any).localStorage;
+  const origSessionStorage = (globalThis as any).sessionStorage;
+  try {
+    const lsStore = new Map<string, string>();
+    const ssStore = new Map<string, string>();
+    const makeStorage = (map: Map<string, string>) => ({
+      getItem: (k: string) => (map.has(k) ? map.get(k)! : null),
+      setItem: (k: string, v: string) => {
+        map.set(String(k), String(v));
+      },
+      removeItem: (k: string) => {
+        map.delete(String(k));
+      },
+      clear: () => {
+        map.clear();
+      },
+      key: (idx: number) => Array.from(map.keys())[idx] ?? null,
+      get length() {
+        return map.size;
+      },
+    });
+    const fakeLs = makeStorage(lsStore);
+    const fakeSs = makeStorage(ssStore);
+    (globalThis as any).localStorage = fakeLs;
+    (globalThis as any).sessionStorage = fakeSs;
+
+    const dispatchedEvents: Array<{ type: string; detail: any }> = [];
+    (globalThis as any).window = {
+      isSecureContext: true,
+      location: { origin: 'https://teleport.example', pathname: '/', hash: '', search: '' },
+      localStorage: fakeLs,
+      sessionStorage: fakeSs,
+      Telegram: {
+        WebApp: {
+          initData: 'user=%7B%22id%22%3A12345%7D&auth_date=1700000000&hash=deadbeef',
+        },
+      },
+      dispatchEvent: (ev: any) => {
+        dispatchedEvents.push({ type: String(ev?.type || ''), detail: ev?.detail });
+        return true;
+      },
+      CustomEvent: class {
+        type: string;
+        detail: any;
+        constructor(type: string, init?: { detail?: any }) {
+          this.type = type;
+          this.detail = init?.detail;
+        }
+      },
+    };
+
+    const { TelePortClientKeyring } = await import('../src/crypto/teleport-keyring.js');
+
+    let fetchCount = 0;
+    let resolveDelayedEnv!: (res: Response) => void;
+    const delayedEnvPromise = new Promise<Response>((resolve) => {
+      resolveDelayedEnv = resolve;
+    });
+
+    globalThis.fetch = (async (input: any) => {
+      fetchCount += 1;
+      const url = typeof input === 'string' ? input : String(input?.url || '');
+      if (url.includes('/api/v1/envelopes/self')) {
+        return delayedEnvPromise;
+      }
+      return new Response(JSON.stringify({ ok: false, error: 'UNEXPECTED_FETCH' }), { status: 500 });
+    }) as typeof fetch;
+
+    const kr = new TelePortClientKeyring();
+    await kr.init();
+    kr.setSessionToken('tok-active-user-1');
+    fakeLs.setItem('tp_v1_session_token', 'tok-active-user-1');
+    (kr as any).meta.user_hash = 'uh_existing_user_1';
+    (kr as any).deviceRevoked = true;
+    (kr as any).pendingKeyRotationVersion = 4;
+    (kr as any).activeDeviceCountOnServer = 2;
+    (kr as any).lastBootstrapError = { code: 'TEST_ERR', message: 'err', status: 500, timestamp: Date.now() };
+    (kr as any).lastSelfEnvelopesResult = {
+      ok: false,
+      notModified: false,
+      status: 401,
+      receivedCount: 0,
+      unwrappedCount: 0,
+      unwrapErrors: 0,
+      hasLiveAppKey: false,
+      deviceRegistered: false,
+      retryAfterMs: 0,
+      checkedAt: Date.now(),
+    };
+
+    // Start an in-flight /api/v1/envelopes/self request BEFORE logout
+    const inFlightEnv = kr.refreshSelfEnvelopes({ force: true });
+
+    // User clicks Logout -> explicit logout flag set + clearUserSession()
+    fakeSs.setItem('tp_explicit_logout_v1', '1');
+    (globalThis as any).window._tpExplicitLogoutActive = true;
+    await kr.clearUserSession();
+
+    // Resolve the stale in-flight envelopes response AFTER logout
+    resolveDelayedEnv(
+      new Response(
+        JSON.stringify({
+          ok: true,
+          user_hash: 'uh_revived_should_be_ignored',
+          device_registered: true,
+          envelopes: [],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      )
+    );
+    const inFlightResult = await inFlightEnv;
+    assert.strictEqual(inFlightResult, false, 'In-flight refreshSelfEnvelopes must abort after logout');
+
+    // Verify full state reset and no revival from stale response
+    assert.strictEqual(kr.getSessionToken(), '');
+    assert.strictEqual(kr.getMeta().user_hash, '');
+    assert.strictEqual(kr.isDeviceRevoked(), false);
+    assert.strictEqual(kr.getPendingKeyRotationVersion(), 0);
+    assert.strictEqual(kr.getActiveDeviceCountOnServer(), null);
+    assert.strictEqual(kr.getLastBootstrapError(), null);
+    assert.strictEqual(kr.getLastSelfEnvelopesResult(), null);
+    assert.strictEqual(fakeLs.getItem('tp_v1_session_token'), null);
+    assert.strictEqual(kr.isExplicitLogoutActive(), true);
+
+    // Explicit logout must block silent auto-relogin & device fetches even when Telegram.WebApp.initData exists
+    const fetchCountBeforeGuards = fetchCount;
+    const bootRes = await kr.bootstrapAndAuthenticate();
+    assert.strictEqual(bootRes.ok, false, 'bootstrapAndAuthenticate must not auto-relogin during explicit logout');
+    const reauthOk = await (kr as any).reauthenticateAutomatically();
+    assert.strictEqual(reauthOk, false, 'reauthenticateAutomatically must not auto-relogin during explicit logout');
+    let listErr = '';
+    try {
+      await kr.listMyDevices();
+    } catch (e: any) {
+      listErr = String(e?.message || e);
+    }
+    assert.ok(listErr.includes('Bitte zuerst anmelden'), `listMyDevices when logged out must fail cleanly (got: ${listErr})`);
+    assert.strictEqual(fetchCount, fetchCountBeforeGuards, 'Explicit logout must prevent all silent auth/device network requests');
+    assert.strictEqual(
+      dispatchedEvents.filter((e) => e.type === 'tp:v1-session-expired').length,
+      0,
+      'Explicit logout must not emit spurious tp:v1-session-expired events'
+    );
+  } finally {
+    globalThis.fetch = origFetch;
+    (globalThis as any).window = origWindow;
+    (globalThis as any).localStorage = origLocalStorage;
+    (globalThis as any).sessionStorage = origSessionStorage;
+  }
+
+  // Static regression assertions across worker-modules/08*
+  const readMod = (name: string) =>
+    fs.readFileSync(path.join(process.cwd(), 'worker-modules', name), 'utf8');
+  const mod08c1 = readMod('08c-1-tma-js-bootstrap-state-keyring.js');
+  const mod08c2 = readMod('08c-2-tma-js-sidebar-filters-media.js');
+  const mod08c4 = readMod('08c-4-tma-js-account-2fa-pairing.js');
+  const mod08e1 = readMod('08e-1-tma-js-discover-provider-filters.js');
+  const mod08j3 = readMod('08j-3-tma-js-admin-history-tools.js');
+
+  assert.ok(
+    mod08c1.includes('TP_EXPLICIT_LOGOUT_STORAGE_KEY = "tp_explicit_logout_v1"') &&
+      mod08c1.includes('Boolean(refreshRes && refreshRes.ok)') &&
+      !mod08c1.includes('Boolean(await refreshTmaSessionSingleFlight())'),
+    '08c-1 must define explicit logout flag and check refreshRes.ok instead of object truthiness'
+  );
+  assert.ok(
+    mod08c2.includes('async function loginWithTelegramMiniAppClient(') &&
+      mod08c2.includes('Mit Telegram anmelden'),
+    '08c-2 must offer explicit 1-click Telegram Mini App re-login when logged out'
+  );
+  assert.ok(
+    mod08c4.includes('function clearInMemoryClientAuthAndDiagnosticsState(') &&
+      mod08c4.includes('teleport_v1_catalog_db') &&
+      mod08c4.includes('closeDb: true') &&
+      mod08c4.includes('?tp_reset=') &&
+      !mod08c4.includes('if (!rawInitData) {\\n      state.isAuthenticated = false;'),
+    '08c-4 must unconditionally clear auth state on logout and force a clean reload + full IDB wipe on reset'
+  );
+  assert.ok(
+    mod08e1.includes('const explicitLogoutNow = typeof isExplicitLogoutActiveClient === "function" && isExplicitLogoutActiveClient();') &&
+      mod08e1.includes('getClientAuthEpochClient() !== authEpoch'),
+    '08e-1 must block auto-relogin headers and stale 401 refresh during explicit logout'
+  );
+  assert.ok(
+    mod08j3.includes('function resetTpV1ModalStateOnLogoutClient(') &&
+      mod08j3.includes('const bootAuthEpoch = typeof getClientAuthEpochClient === "function"') &&
+      mod08j3.includes('Bitte melde dich zuerst an, um deine gekoppelten'),
+    '08j-3 must guard initAuthSession against explicit logout / auth epoch races and reset V1 device modal state cleanly'
+  );
+
+  console.log('✓ Item 21: Clean Logout, Explicit-Logout Anti-Revival Guards & Full Local Session Reset verified');
+}
+
+async function testItem22AutoPskBindingAndNoPskSelfHeal(): Promise<void> {
+  const { DatabaseSync } = (await import('node:sqlite')) as unknown as {
+    DatabaseSync: new (path: string) => {
+      exec(sql: string): void;
+      prepare(sql: string): {
+        run(...args: unknown[]): { changes: number; lastInsertRowid: number };
+        get(...args: unknown[]): Record<string, unknown> | undefined;
+        all(...args: unknown[]): Record<string, unknown>[];
+      };
+    };
+  };
+  const sqlite = new DatabaseSync(':memory:');
+  const normalizeArg = (val: unknown): unknown => (val === undefined ? null : typeof val === 'boolean' ? (val ? 1 : 0) : val);
+  const makeStmt = (sql: string, boundArgs: unknown[] = []) => ({
+    _sql: sql,
+    _args: boundArgs,
+    bind(...args: unknown[]) {
+      return makeStmt(sql, args.map(normalizeArg));
+    },
+    async first<T = Record<string, unknown>>(col?: string): Promise<T | null> {
+      const row = sqlite.prepare(sql).get(...boundArgs);
+      if (!row) return null;
+      if (col) return (row[col] as T) ?? null;
+      return { ...row } as T;
+    },
+    async all<T = Record<string, unknown>>() {
+      const trimmed = sql.trim().toUpperCase();
+      if (trimmed.startsWith('SELECT') || trimmed.startsWith('PRAGMA') || trimmed.includes('RETURNING')) {
+        return { success: true, results: sqlite.prepare(sql).all(...boundArgs).map((r) => ({ ...r })) as T[], meta: { changes: 0 } };
+      }
+      const info = sqlite.prepare(sql).run(...boundArgs);
+      return { success: true, results: [] as T[], meta: { changes: Number(info.changes) } };
+    },
+    async run() {
+      const info = sqlite.prepare(sql).run(...boundArgs);
+      return { success: true, results: [], meta: { changes: Number(info.changes), last_row_id: Number(info.lastInsertRowid) } };
+    },
+  });
+  const d1 = {
+    prepare(sql: string) {
+      return makeStmt(sql, []);
+    },
+    async exec(sql: string) {
+      sqlite.exec(sql);
+      return { count: 1, duration: 0 };
+    },
+    async batch(stmts: Array<{ _sql: string; _args: unknown[] }>) {
+      const out: Array<{ success: boolean; results: unknown[]; meta: { changes: number } }> = [];
+      sqlite.exec('BEGIN IMMEDIATE');
+      try {
+        for (const st of stmts) {
+          const trimmed = st._sql.trim().toUpperCase();
+          if (trimmed.startsWith('SELECT') || trimmed.startsWith('PRAGMA') || trimmed.includes('RETURNING')) {
+            out.push({ success: true, results: sqlite.prepare(st._sql).all(...st._args).map((r) => ({ ...r })), meta: { changes: 0 } });
+          } else {
+            const info = sqlite.prepare(st._sql).run(...st._args);
+            out.push({ success: true, results: [], meta: { changes: Number(info.changes) } });
+          }
+        }
+        sqlite.exec('COMMIT');
+      } catch (err) {
+        try {
+          sqlite.exec('ROLLBACK');
+        } catch {}
+        throw err;
+      }
+      return out;
+    },
+  };
+
+  const assembled = assembleWorkerFromModules();
+  assert.ok(typeof assembled === 'string' && assembled.length > 10000);
+  const tmpPath = path.join(os.tmpdir(), `tp-item22-worker-${process.pid}-${Date.now()}.mjs`);
+  fs.writeFileSync(tmpPath, assembled, 'utf8');
+  let worker: {
+    fetch(
+      request: Request,
+      env: Record<string, unknown>,
+      ctx: { waitUntil(p: Promise<unknown>): void; passThroughOnException(): void }
+    ): Promise<Response>;
+  };
+  try {
+    const mod = (await import(pathToFileURL(tmpPath).href)) as { default: typeof worker };
+    worker = mod.default;
+  } finally {
+    try {
+      fs.unlinkSync(tmpPath);
+    } catch {}
+  }
+
+  const adminKp = generateEd25519Keypair();
+  const botToken = '999888:AUDIT_BOT_TOKEN_12345';
+  const userPepper = 'item22-pepper-value-0000';
+  const sessionSecret = 'item22-session-value-0000';
+  const workerEnv: Record<string, unknown> = {
+    DB: d1,
+    BOT_TOKEN: botToken,
+    USER_ID_PEPPER: userPepper,
+    TELEPORT_SESSION_SECRET: sessionSecret,
+    ADMIN_ED25519_PUBLIC_KEY: adminKp.publicKeyB64u,
+    BOT_USERNAME: 'TelePortTestBot',
+  };
+  const workerCtx = { waitUntil(_p: Promise<unknown>) {}, passThroughOnException() {} };
+
+  const makeSignedInitData = async (tgId: number, authDateSec: number, queryId = 'q_item22_1'): Promise<string> => {
+    const userJson = JSON.stringify({ id: tgId, first_name: 'Friend', username: 'friend22' });
+    const params = new URLSearchParams();
+    params.set('auth_date', String(authDateSec));
+    params.set('query_id', queryId);
+    params.set('user', userJson);
+    const pairs = Array.from(params.entries())
+      .sort(([a], [b]) => a.localeCompare(b))
+      .map(([k, v]) => `${k}=${v}`)
+      .join('\n');
+    const secretKeyMaterial = await webcrypto.subtle.importKey(
+      'raw',
+      new TextEncoder().encode('WebAppData'),
+      { name: 'HMAC', hash: 'SHA-256' },
+      false,
+      ['sign']
+    );
+    const botKeyBytes = new Uint8Array(
+      await webcrypto.subtle.sign('HMAC', secretKeyMaterial, new TextEncoder().encode(botToken))
+    );
+    const botKey = await webcrypto.subtle.importKey(
+      'raw',
+      botKeyBytes,
+      { name: 'HMAC', hash: 'SHA-256' },
+      false,
+      ['sign']
+    );
+    const sigHex = Buffer.from(
+      await webcrypto.subtle.sign('HMAC', botKey, new TextEncoder().encode(pairs))
+    ).toString('hex');
+    params.set('hash', sigHex);
+    return params.toString();
+  };
+
+  // Initialize D1 schema via Worker + set catalog_revision_id = 5 + seed unused invite_token
+  await worker.fetch(
+    new Request('https://teleport.example/api/user/state', {
+      headers: { Authorization: 'Bearer tp1s.schema.init' },
+    }),
+    workerEnv,
+    workerCtx
+  );
+  const nowMs = Date.now();
+  sqlite.prepare('UPDATE system_meta SET catalog_revision_id = 5 WHERE id = 1').run();
+  const inviteToken = `inv_${'a'.repeat(32)}`;
+  const inviteTokenHash = Buffer.from(
+    await webcrypto.subtle.digest('SHA-256', new TextEncoder().encode(inviteToken))
+  ).toString('hex');
+  sqlite
+    .prepare(
+      `INSERT INTO invite_tokens (token_hash, label, max_uses, used_count, is_revoked, expires_at, created_at)
+       VALUES (?, 'Item22', 3, 0, 0, ?, ?)`
+    )
+    .run(inviteTokenHash, nowMs + 86_400_000, nowMs);
+
+  // 22.1: Real Worker 09-1 /api/auth/tma-session redeems body.invite_token & returns PSK status fields
+  const initDataInvite = await makeSignedInitData(777001, Math.floor(nowMs / 1000), 'q_item22_invite');
+  const inviteRes = await worker.fetch(
+    new Request('https://teleport.example/api/auth/tma-session', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'CF-Connecting-IP': '198.51.100.221' },
+      body: JSON.stringify({
+        initData: initDataInvite,
+        device_id: 'dev_invite_probe_1',
+        invite_token: inviteToken,
+      }),
+    }),
+    workerEnv,
+    workerCtx
+  );
+  assert.strictEqual(inviteRes.status, 200, '09-1 /api/auth/tma-session must redeem body.invite_token');
+  const inviteJson = (await inviteRes.json()) as Record<string, unknown>;
+  assert.strictEqual(inviteJson.ok, true);
+  assert.strictEqual(inviteJson.device_registered, false);
+  assert.strictEqual(inviteJson.device_has_reg_mac, false);
+  assert.strictEqual(inviteJson.active_device_count, 0);
+  assert.strictEqual(inviteJson.catalog_revision_id, 5);
+  assert.strictEqual(inviteJson.needs_bootstrap, true);
+  const userHash = String(inviteJson.user_hash || '');
+  assert.ok(userHash.length > 10);
+
+  // 22.1b: Repeat login with same invite_token by ALREADY-ACTIVE user must NOT burn another multi-use invite slot!
+  const initDataRepeatInvite = await makeSignedInitData(777001, Math.floor(nowMs / 1000), 'q_item22_invite_repeat');
+  const repeatInviteRes = await worker.fetch(
+    new Request('https://teleport.example/api/auth/tma-session', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'CF-Connecting-IP': '198.51.100.221',
+        'X-Device-Id': 'dev_invite_probe_1',
+      },
+      body: JSON.stringify({
+        initData: initDataRepeatInvite,
+        invite_token: inviteToken,
+      }),
+    }),
+    workerEnv,
+    workerCtx
+  );
+  assert.strictEqual(repeatInviteRes.status, 200);
+  const invRowAfterRepeat = sqlite
+    .prepare('SELECT used_count FROM invite_tokens WHERE token_hash = ?')
+    .get(inviteTokenHash) as { used_count: number } | undefined;
+  assert.strictEqual(
+    Number(invRowAfterRepeat?.used_count || 0),
+    1,
+    'Already-active user presenting invite_token must NOT burn additional multi-use invite slots'
+  );
+
+  // 22.2 - 22.5: Real TelePortClientKeyring wired directly to real Worker fetch
+  const initDataBoot = await makeSignedInitData(777001, Math.floor(nowMs / 1000), 'q_item22_boot');
+  const initDataReLogin = await makeSignedInitData(777001, Math.floor(nowMs / 1000), 'q_item22_relogin');
+  const origFetch = globalThis.fetch;
+  const origWindow = (globalThis as any).window;
+  const origLocalStorage = (globalThis as any).localStorage;
+  const origSessionStorage = (globalThis as any).sessionStorage;
+  try {
+    const lsStore = new Map<string, string>();
+    const ssStore = new Map<string, string>();
+    const makeStorage = (map: Map<string, string>) => ({
+      getItem: (k: string) => (map.has(k) ? map.get(k)! : null),
+      setItem: (k: string, v: string) => {
+        map.set(String(k), String(v));
+      },
+      removeItem: (k: string) => {
+        map.delete(String(k));
+      },
+      clear: () => {
+        map.clear();
+      },
+      key: (idx: number) => Array.from(map.keys())[idx] ?? null,
+      get length() {
+        return map.size;
+      },
+    });
+    const fakeLs = makeStorage(lsStore);
+    const fakeSs = makeStorage(ssStore);
+    (globalThis as any).localStorage = fakeLs;
+    (globalThis as any).sessionStorage = fakeSs;
+    (globalThis as any).window = {
+      isSecureContext: true,
+      location: { origin: 'https://teleport.example', pathname: '/', hash: '', search: '' },
+      localStorage: fakeLs,
+      sessionStorage: fakeSs,
+      Telegram: { WebApp: { initData: initDataBoot } },
+      dispatchEvent: () => true,
+      CustomEvent: class {
+        type: string;
+        detail: any;
+        constructor(type: string, init?: { detail?: any }) {
+          this.type = type;
+          this.detail = init?.detail;
+        }
+      },
+    };
+
+    const calledUrls: string[] = [];
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const rawUrl = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+      const fullUrl = rawUrl.startsWith('http') ? rawUrl : `https://teleport.example${rawUrl}`;
+      calledUrls.push(new URL(fullUrl).pathname);
+      const headers = new Headers(init?.headers || (input instanceof Request ? input.headers : undefined));
+      if (!headers.has('CF-Connecting-IP')) headers.set('CF-Connecting-IP', '198.51.100.222');
+      const req = new Request(fullUrl, {
+        method: init?.method || (input instanceof Request ? input.method : 'GET'),
+        headers,
+        body: init?.body,
+      });
+      return worker.fetch(req, workerEnv, workerCtx);
+    }) as typeof fetch;
+
+    const { TelePortClientKeyring } = await import('../src/crypto/teleport-keyring.js');
+    const kr = new TelePortClientKeyring();
+    await kr.init();
+
+    // 22.2: Member login WITHOUT user_psk must NOT call /api/v1/auth/bootstrap-device and must NOT poison activeDeviceCountOnServer
+    const firstBoot = await kr.bootstrapAndAuthenticate();
+    assert.strictEqual(firstBoot.ok, true);
+    assert.strictEqual(firstBoot.bootstrapped_tag0, false);
+    assert.strictEqual(
+      calledUrls.filter((u) => u === '/api/v1/auth/bootstrap-device').length,
+      0,
+      'Member without user_psk must not fire doomed/broken no-MAC bootstrap-device call'
+    );
+    assert.strictEqual(kr.getActiveDeviceCountOnServer(), 0);
+    assert.strictEqual(kr.isDeviceRegisteredOnServer(), false);
+    assert.strictEqual(kr.getLastBootstrapError(), null);
+
+    // 22.3: Legacy "User ohne PSK" (device registered on server with empty reg_mac_b64u)
+    const devKeys = await (kr as any).ensureDeviceKeypair();
+    const devId = String(devKeys.device_id || kr.getDeviceId());
+    assert.ok(devId.length > 0 && devKeys.ed25519_pub_b64u.length > 10 && devKeys.x25519_pub_b64u.length > 10);
+    sqlite
+      .prepare(
+        `INSERT INTO user_devices (user_hash, device_id, platform, device_name, device_pubkey_b64u, enc_pub_key, enc_key_sig_b64u, wrapped_user_key_b64u, reg_mac_b64u, revoked_at, last_seen_at, created_at)
+         VALUES (?, ?, 'web', 'Legacy Browser', ?, ?, ?, '', '', NULL, ?, ?)`
+      )
+      .run(userHash, devId, devKeys.ed25519_pub_b64u, devKeys.x25519_pub_b64u, devKeys.enc_key_sig_b64u || '', nowMs, nowMs);
+
+    await kr.refreshSelfEnvelopes({ force: true });
+    assert.strictEqual(kr.isDeviceRegisteredOnServer(), true);
+    assert.strictEqual(kr.isDeviceHasRegMacOnServer(), false, '/api/v1/envelopes/self must report device_has_reg_mac=false for legacy no-PSK device');
+    assert.strictEqual(kr.getDeviceOnboardingState().needsPskUpgrade, true);
+
+    // Even if user already has a manual Live App Key locally, importing TPKEY1 must STILL auto-bind PSK without reset!
+    const manualKeyBytes = new Uint8Array(32).fill(0x42);
+    await kr.importManualLiveAppKey(bytesToBase64Url(manualKeyBytes), 1);
+    assert.strictEqual(kr.hasLiveAppKey(), true);
+
+    const { encodeInviteBundleTpKey1 } = await import('../src/crypto/teleport-crypto-v2.js');
+    const pskBytes = new Uint8Array(32);
+    webcrypto.getRandomValues(pskBytes);
+    const tpKey1 = encodeInviteBundleTpKey1({
+      userPsk32: pskBytes,
+      adminPubKeyB64u: adminKp.publicKeyB64u,
+    });
+    const invRes = await kr.importInviteBundleTpKey1(tpKey1, { autoBootstrap: true });
+    assert.strictEqual(invRes.ok, true, `importInviteBundleTpKey1 must self-heal legacy no-PSK device (got ${invRes.message})`);
+    assert.strictEqual(invRes.bootstrapped, true, 'importInviteBundleTpKey1 must run Tag-0 PSK binding even when device was already registered & had liveAppKey');
+    assert.strictEqual(kr.isDeviceHasRegMacOnServer(), true);
+    assert.strictEqual(kr.getDeviceOnboardingState().needsPskUpgrade, false);
+
+    const upgradedRow = sqlite
+      .prepare('SELECT reg_mac_b64u, wrapped_user_key_b64u FROM user_devices WHERE user_hash = ? AND device_id = ?')
+      .get(userHash, devId) as { reg_mac_b64u: string; wrapped_user_key_b64u: string } | undefined;
+    assert.ok(upgradedRow && upgradedRow.reg_mac_b64u.length > 20, 'D1 user_devices.reg_mac_b64u must be populated automatically');
+    assert.ok(upgradedRow && upgradedRow.wrapped_user_key_b64u.length > 20, 'D1 user_devices.wrapped_user_key_b64u must be populated automatically');
+
+    await kr.refreshSelfEnvelopes({ force: true });
+    assert.strictEqual(kr.isDeviceHasRegMacOnServer(), true, '/api/v1/envelopes/self must report device_has_reg_mac=true after auto-upgrade');
+
+    // 22.4: Auto-heal on next login when user_psk is already saved locally and server has empty reg_mac_b64u
+    sqlite.prepare("UPDATE user_devices SET reg_mac_b64u = '' WHERE user_hash = ? AND device_id = ?").run(userHash, devId);
+    const reLoginRes = await (kr as any).authenticateTmaSession(initDataReLogin, devKeys);
+    assert.strictEqual(reLoginRes.ok, true);
+    assert.strictEqual(reLoginRes.bootstrapped_tag0, true, 'Next login with saved user_psk must automatically heal missing server reg_mac_b64u');
+    assert.strictEqual(kr.isDeviceHasRegMacOnServer(), true);
+    const healedRow = sqlite
+      .prepare('SELECT reg_mac_b64u FROM user_devices WHERE user_hash = ? AND device_id = ?')
+      .get(userHash, devId) as { reg_mac_b64u: string } | undefined;
+    assert.ok(healedRow && healedRow.reg_mac_b64u.length > 20, 'D1 reg_mac_b64u must be restored automatically on login');
+
+    // 22.5: Removing a stale blocking old device from a newly logged-in device automatically registers the current device with its saved user_psk
+    sqlite.prepare('DELETE FROM user_devices WHERE user_hash = ?').run(userHash);
+    const oldBlockingEd = generateEd25519Keypair();
+    const oldBlockingX = generateX25519Keypair();
+    sqlite
+      .prepare(
+        `INSERT INTO user_devices (user_hash, device_id, platform, device_name, device_pubkey_b64u, enc_pub_key, enc_key_sig_b64u, wrapped_user_key_b64u, reg_mac_b64u, revoked_at, last_seen_at, created_at)
+         VALUES (?, 'old_blocking_dev_22', 'web', 'Old Browser', ?, ?, '', '', '', NULL, ?, ?)`
+      )
+      .run(userHash, oldBlockingEd.publicKeyB64u, oldBlockingX.publicKeyB64u, nowMs, nowMs);
+    const initDataNewDev = await makeSignedInitData(777001, Math.floor(nowMs / 1000), 'q_item22_newdev_rm');
+    const newDevLogin = await (kr as any).authenticateTmaSession(initDataNewDev, devKeys);
+    assert.strictEqual(newDevLogin.ok, true);
+    assert.strictEqual(kr.getActiveDeviceCountOnServer(), 1);
+    assert.strictEqual(kr.isDeviceRegisteredOnServer(), false);
+    const remRes = await kr.removeMyDevice('old_blocking_dev_22');
+    assert.strictEqual(remRes.ok, true);
+    assert.ok(
+      remRes.message.includes('automatisch mit deinem Einladungs-Schlüssel verknüpft'),
+      `removeMyDevice must auto-bootstrap current device when last blocking device is removed (got: ${remRes.message})`
+    );
+    assert.strictEqual(kr.isDeviceRegisteredOnServer(), true);
+    assert.strictEqual(kr.isDeviceHasRegMacOnServer(), true);
+    const autoRegRow = sqlite
+      .prepare('SELECT reg_mac_b64u FROM user_devices WHERE user_hash = ? AND device_id = ? AND revoked_at IS NULL')
+      .get(userHash, devId) as { reg_mac_b64u: string } | undefined;
+    assert.ok(autoRegRow && autoRegRow.reg_mac_b64u.length > 20, 'Current device must be auto-registered in D1 right after removing blocking old device');
+  } finally {
+    globalThis.fetch = origFetch;
+    (globalThis as any).window = origWindow;
+    (globalThis as any).localStorage = origLocalStorage;
+    (globalThis as any).sessionStorage = origSessionStorage;
+  }
+
+  // 22.6: Static UI, TMA->WebSession fallback, logout cleanup & Android TPKEY1 parity regression guards
+  const mod08c1 = fs.readFileSync(path.join(process.cwd(), 'worker-modules', '08c-1-tma-js-bootstrap-state-keyring.js'), 'utf8');
+  const mod08c2 = fs.readFileSync(path.join(process.cwd(), 'worker-modules', '08c-2-tma-js-sidebar-filters-media.js'), 'utf8');
+  const mod08c4 = fs.readFileSync(path.join(process.cwd(), 'worker-modules', '08c-4-tma-js-account-2fa-pairing.js'), 'utf8');
+  const mod08j3 = fs.readFileSync(path.join(process.cwd(), 'worker-modules', '08j-3-tma-js-admin-history-tools.js'), 'utf8');
+  const androidAuth = fs.readFileSync(
+    path.join(process.cwd(), 'android-app', 'app', 'src', 'main', 'java', 'com', 'teleport', 'app', 'TeleportAuthClient.kt'),
+    'utf8'
+  );
+  assert.ok(
+    mod08c1.includes('ctx.needsPskUpgrade && !ctx.hasLiveAppKey') &&
+      mod08c1.includes('!ctx.needsPskUpgrade') &&
+      mod08c1.includes('Sicherheits-Code (TPKEY1) automatisch verknüpfen'),
+    '08c-1 must unblock legacy no-PSK devices from the waiting deadlock and present Option 2 TPKEY1 binding'
+  );
+  assert.ok(
+    mod08c2.includes('if ((!v1Res || !v1Res.ok) && sessionToken && typeof window.TelePortKeyring.authenticateWebSession === "function")'),
+    '08c-2 loginWithTelegramMiniAppClient must fall back to authenticateWebSession(sessionToken) if initData is replayed/expired'
+  );
+  assert.ok(
+    mod08c4.includes('localStorage.removeItem("tp_v1_pending_invite_bootstrap")'),
+    '08c-4 logoutWebSession must clear tp_v1_pending_invite_bootstrap'
+  );
+  assert.ok(
+    mod08j3.includes('async function handleLiveInviteUrlHashClient()') &&
+      mod08j3.includes('window.addEventListener("hashchange"') &&
+      mod08j3.includes('window.TelePortKeyring.authenticateWebSession(sessionToken)'),
+    '08j-3 must handle live same-tab #tp_invite= hashchange events and pass sessionToken to authenticateWebSession after /auth/init'
+  );
+  assert.ok(
+    !androidAuth.includes('if (!existingUserHash.isNullOrBlank() && hasSession && !keystoreVault.hasAnyLiveAppKey() && !effectiveOrigin.isNullOrBlank())') &&
+      androidAuth.includes('if (!existingUserHash.isNullOrBlank() && hasSession && !effectiveOrigin.isNullOrBlank())'),
+    'Android TeleportAuthClient.importInviteBundleAndBootstrap must not skip PSK binding when hasAnyLiveAppKey() is true'
+  );
+
+  console.log('✓ Item 22: Automatic PSK Binding, 09-1 Invite Redemption, Multi-Use Preservation & Legacy No-PSK Self-Heal verified');
+}
+
+async function testItem23CatalogKeyVipAutomaticGrantAndRevocation(): Promise<void> {
+  const { DatabaseSync } = await import('node:sqlite');
+  const { webcrypto } = await import('node:crypto');
+  const { generateEd25519Keypair, signCanonicalAdminRequest, bytesToBase64Url, utf8ToBytes } = await import(
+    '../src/crypto/teleport-crypto.js'
+  );
+
+  const sqlite = new DatabaseSync(':memory:');
+  const makeStmt = (sql: string, boundArgs: any[] = []) => ({
+    _sql: sql,
+    _args: boundArgs,
+    bind(...args: any[]) {
+      return makeStmt(sql, args);
+    },
+    async first<T = Record<string, unknown>>(): Promise<T | null> {
+      const row = sqlite.prepare(sql).get(...boundArgs) as T | undefined;
+      return row ? ({ ...row } as T) : null;
+    },
+    async all<T = Record<string, unknown>>(): Promise<{ results: T[]; success: boolean; meta: { changes: number } }> {
+      const rows = sqlite.prepare(sql).all(...boundArgs) as T[];
+      return { results: rows.map((r) => ({ ...r })), success: true, meta: { changes: 0 } };
+    },
+    async run() {
+      const info = sqlite.prepare(sql).run(...boundArgs);
+      return { success: true, results: [], meta: { changes: Number(info.changes), last_row_id: Number(info.lastInsertRowid) } };
+    },
+  });
+  const d1 = {
+    prepare(sql: string) {
+      return makeStmt(sql, []);
+    },
+    async exec(sql: string) {
+      sqlite.exec(sql);
+      return { count: 1, duration: 0 };
+    },
+    async batch(stmts: Array<{ _sql: string; _args: any[] }>) {
+      const out: Array<{ success: boolean; results: unknown[]; meta: { changes: number } }> = [];
+      sqlite.exec('BEGIN IMMEDIATE');
+      try {
+        for (const st of stmts) {
+          const trimmed = st._sql.trim().toUpperCase();
+          if (trimmed.startsWith('SELECT') || trimmed.startsWith('PRAGMA') || trimmed.includes('RETURNING')) {
+            out.push({ success: true, results: sqlite.prepare(st._sql).all(...st._args).map((r) => ({ ...r })), meta: { changes: 0 } });
+          } else {
+            const info = sqlite.prepare(st._sql).run(...st._args);
+            out.push({ success: true, results: [], meta: { changes: Number(info.changes) } });
+          }
+        }
+        sqlite.exec('COMMIT');
+      } catch (err) {
+        try {
+          sqlite.exec('ROLLBACK');
+        } catch {}
+        throw err;
+      }
+      return out;
+    },
+  };
+
+  const assembled = assembleWorkerFromModules();
+  assert.ok(typeof assembled === 'string' && assembled.length > 10000);
+  const tmpPath = path.join(os.tmpdir(), `tp-item23-worker-${process.pid}-${Date.now()}.mjs`);
+  fs.writeFileSync(tmpPath, assembled, 'utf8');
+  let worker: {
+    fetch(
+      request: Request,
+      env: Record<string, unknown>,
+      ctx: { waitUntil(p: Promise<unknown>): void; passThroughOnException(): void }
+    ): Promise<Response>;
+  };
+  try {
+    const mod = (await import(pathToFileURL(tmpPath).href)) as { default: typeof worker };
+    worker = mod.default;
+  } finally {
+    try {
+      fs.unlinkSync(tmpPath);
+    } catch {}
+  }
+
+  const adminKp = generateEd25519Keypair();
+  const botToken = '999777:ITEM23_BOT_TOKEN_0000';
+  const userPepper = 'item23-pepper-value-0000';
+  const sessionSecret = 'item23-session-value-0000';
+  const healthSecret = 'item23-health-value-0000';
+  const workerEnv: Record<string, unknown> = {
+    DB: d1,
+    BOT_TOKEN: botToken,
+    USER_ID_PEPPER: userPepper,
+    TELEPORT_SESSION_SECRET: sessionSecret,
+    ADMIN_ED25519_PUBLIC_KEY: adminKp.publicKeyB64u,
+    BOT_USERNAME: 'TelePortTestBot',
+    HEALTH_SECRET: healthSecret,
+    TMDB_API_KEY: 'item23-tmdb-dummy',
+  };
+  const workerCtx = { waitUntil(_p: Promise<unknown>) {}, passThroughOnException() {} };
+
+  const computeUserHash = async (tgId: number): Promise<string> => {
+    const key = await webcrypto.subtle.importKey('raw', utf8ToBytes(userPepper), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+    const sig = new Uint8Array(await webcrypto.subtle.sign('HMAC', key, utf8ToBytes(String(tgId))));
+    return bytesToBase64Url(sig);
+  };
+
+  const makeSignedInitData = async (tgId: number, username: string, queryId: string): Promise<string> => {
+    const userJson = JSON.stringify({ id: tgId, first_name: username, username });
+    const params = new URLSearchParams();
+    params.set('auth_date', String(Math.floor(Date.now() / 1000)));
+    params.set('query_id', queryId);
+    params.set('user', userJson);
+    const pairs = Array.from(params.entries())
+      .sort(([a], [b]) => a.localeCompare(b))
+      .map(([k, v]) => `${k}=${v}`)
+      .join('\n');
+    const secretKeyMaterial = await webcrypto.subtle.importKey(
+      'raw',
+      new TextEncoder().encode('WebAppData'),
+      { name: 'HMAC', hash: 'SHA-256' },
+      false,
+      ['sign']
+    );
+    const botKeyBytes = new Uint8Array(
+      await webcrypto.subtle.sign('HMAC', secretKeyMaterial, new TextEncoder().encode(botToken))
+    );
+    const botKey = await webcrypto.subtle.importKey(
+      'raw',
+      botKeyBytes,
+      { name: 'HMAC', hash: 'SHA-256' },
+      false,
+      ['sign']
+    );
+    const sigHex = Buffer.from(
+      await webcrypto.subtle.sign('HMAC', botKey, new TextEncoder().encode(pairs))
+    ).toString('hex');
+    params.set('hash', sigHex);
+    return params.toString();
+  };
+
+  // Initialize legacy + V1 D1 schemas
+  const healthRes = await worker.fetch(
+    new Request('https://teleport.example/health', {
+      headers: { 'X-Health-Secret': healthSecret, 'CF-Connecting-IP': '198.51.100.231' },
+    }),
+    workerEnv,
+    workerCtx
+  );
+  assert.strictEqual(healthRes.status, 200);
+
+  // Trigger legacy schema init via /api/tma/auth/me (returns 401 after checking / initializing)
+  const nowMs = Date.now();
+  const keyUserId = 888001;
+  const plainUserId = 888002;
+  const keyUserHash = await computeUserHash(keyUserId);
+  const plainUserHash = await computeUserHash(plainUserId);
+
+  // Seed V1 catalog-key user: allowed_users(active) + active key_envelopes, legacy users.is_vip = 0
+  sqlite
+    .prepare(`INSERT INTO allowed_users (user_hash, role, status, created_at, updated_at) VALUES (?, 'member', 'active', ?, ?)`)
+    .run(keyUserHash, nowMs, nowMs);
+  sqlite
+    .prepare(
+      `INSERT INTO key_envelopes (user_hash, key_version, wrapped_app_key_b64u, status, created_at)
+       VALUES (?, 1, 'd3JhcHBlZF9hcHBfa2V5X2R1bW15', 'active', ?)`
+    )
+    .run(keyUserHash, nowMs);
+
+  // Seed plain user: allowed_users(active) WITHOUT any key_envelopes and users.is_vip = 0
+  sqlite
+    .prepare(`INSERT INTO allowed_users (user_hash, role, status, created_at, updated_at) VALUES (?, 'member', 'active', ?, ?)`)
+    .run(plainUserHash, nowMs, nowMs);
+
+  // Seed legacy movie_files + V1 storage_channels + slabs (active & inactive)
+  const origFetch = globalThis.fetch;
+  const tgApiCalls: Array<{ url: string; body: Record<string, unknown> | null }> = [];
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const rawUrl = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+    if (rawUrl.startsWith('https://api.telegram.org/')) {
+      let parsed: Record<string, unknown> | null = null;
+      try {
+        if (typeof init?.body === 'string') parsed = JSON.parse(init.body);
+      } catch {}
+      tgApiCalls.push({ url: rawUrl, body: parsed });
+      return new Response(JSON.stringify({ ok: true, result: { message_id: 9001 } }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+    return new Response(JSON.stringify({ ok: false }), { status: 404, headers: { 'Content-Type': 'application/json' } });
+  }) as typeof fetch;
+
+  try {
+    const tmaHeaders = (ip: string, token?: string): Record<string, string> => ({
+      'Content-Type': 'application/json',
+      'User-Agent': 'Mozilla/5.0 TelePortTest/1.0',
+      'CF-Connecting-IP': ip,
+      ...(token ? { Authorization: `Bearer ${token}` } : {}),
+    });
+
+    // 23.1: /api/tma/auth/init elevates V1 catalog-key holder to isVip=true automatically (even when users.is_vip = 0)
+    const initDataKeyUser = await makeSignedInitData(keyUserId, 'catalog_holder', 'q_item23_key');
+    const authInitKeyRes = await worker.fetch(
+      new Request('https://teleport.example/api/tma/auth/init', {
+        method: 'POST',
+        headers: tmaHeaders('198.51.100.232'),
+        body: JSON.stringify({ initData: initDataKeyUser }),
+      }),
+      workerEnv,
+      workerCtx
+    );
+    assert.strictEqual(authInitKeyRes.status, 200);
+    const authInitKeyJson = (await authInitKeyRes.json()) as { ok: boolean; sessionToken: string; user: { isVip: boolean; isAdmin: boolean } };
+    assert.strictEqual(authInitKeyJson.ok, true);
+    assert.strictEqual(authInitKeyJson.user.isVip, true, 'V1 catalog-key holder must be recognized as VIP on /api/tma/auth/init');
+    assert.strictEqual(authInitKeyJson.user.isAdmin, false);
+    const keyUserToken = authInitKeyJson.sessionToken;
+    assert.ok(keyUserToken && keyUserToken.length > 20);
+
+    // Ensure legacy D1 users.is_vip was NOT mutated to 1
+    const legacyRowBefore = sqlite
+      .prepare('SELECT is_vip FROM users WHERE telegram_id = ?')
+      .get(String(keyUserId)) as { is_vip: number } | undefined;
+    assert.strictEqual(Number(legacyRowBefore?.is_vip || 0), 0, 'users.is_vip must remain 0 in D1 so revocation takes effect immediately');
+
+    // 23.2: /api/tma/auth/me with Bearer token also returns isVip=true
+    const authMeKeyRes = await worker.fetch(
+      new Request('https://teleport.example/api/tma/auth/me', {
+        headers: tmaHeaders('198.51.100.232', keyUserToken),
+      }),
+      workerEnv,
+      workerCtx
+    );
+    assert.strictEqual(authMeKeyRes.status, 200);
+    const authMeKeyJson = (await authMeKeyRes.json()) as { ok: boolean; user: { isVip: boolean } };
+    assert.strictEqual(authMeKeyJson.user.isVip, true, 'V1 catalog-key holder must be recognized as VIP on /api/tma/auth/me');
+
+    // Seed legacy movie_files + V1 storage_channels + slabs now that legacy schema is guaranteed initialized
+    sqlite
+      .prepare(
+        `INSERT INTO movie_files (movie_id, telegram_file_id, telegram_unique_id, quality, file_size, raw_filename, updated_at)
+         VALUES (603, 'tg_export_-1001112223334_42', 'u_603_42', '1080p', 1234567, 'Matrix.mkv', ?)`
+      )
+      .run(nowMs);
+    sqlite
+      .prepare(
+        `INSERT INTO storage_channels (channel_id, role, zone, account_slot, dc_id, is_active, health_status, fail_count, created_at)
+         VALUES ('-1005556667778', 'storage', 'eu-central', 1, 2, 1, 'healthy', 0, ?)`
+      )
+      .run(nowMs);
+    sqlite
+      .prepare(
+        `INSERT INTO storage_channels (channel_id, role, zone, account_slot, dc_id, is_active, health_status, fail_count, created_at)
+         VALUES ('-1005556667779', 'storage', 'eu-central', 1, 2, 0, 'healthy', 0, ?)`
+      )
+      .run(nowMs);
+    sqlite.exec(`
+      CREATE TABLE IF NOT EXISTS slabs (
+        slab_id TEXT PRIMARY KEY,
+        role TEXT NOT NULL DEFAULT 'data',
+        channel_id TEXT NOT NULL,
+        bot_api_message_id INTEGER NOT NULL,
+        tdlib_message_id INTEGER NOT NULL,
+        byte_size INTEGER NOT NULL,
+        slab_root_hex TEXT NOT NULL,
+        key_version INTEGER NOT NULL,
+        active_slots INTEGER NOT NULL DEFAULT 0,
+        stripe_id TEXT NOT NULL DEFAULT '',
+        stripe_pos INTEGER NOT NULL DEFAULT 0,
+        updated_at INTEGER NOT NULL,
+        created_at INTEGER NOT NULL
+      );
+    `);
+    sqlite
+      .prepare(
+        `INSERT INTO slabs (slab_id, role, channel_id, bot_api_message_id, tdlib_message_id, byte_size, slab_root_hex, key_version, active_slots, stripe_id, stripe_pos, updated_at, created_at)
+         VALUES ('aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa88', 'data', '-1005556667778', 88, 92274688, 201334784, '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef', 1, 1, '', 0, ?, ?)`
+      )
+      .run(nowMs, nowMs);
+    sqlite
+      .prepare(
+        `INSERT INTO slabs (slab_id, role, channel_id, bot_api_message_id, tdlib_message_id, byte_size, slab_root_hex, key_version, active_slots, stripe_id, stripe_pos, updated_at, created_at)
+         VALUES ('bbbbbbbbbbbbbbbbbbbbbbbbbbbbbb99', 'data', '-1005556667779', 99, 103809024, 201334784, 'fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210', 1, 1, '', 0, ?, ?)`
+      )
+      .run(nowMs, nowMs);
+
+    // 23.3: Catalog-key VIP user can play legacy indexed movie_files via /api/tma/stream
+    const streamLegacyRes = await worker.fetch(
+      new Request('https://teleport.example/api/tma/stream', {
+        method: 'POST',
+        headers: tmaHeaders('198.51.100.232', keyUserToken),
+        body: JSON.stringify({ fileId: 'tg_export_-1001112223334_42', chatId: String(keyUserId), title: 'Matrix' }),
+      }),
+      workerEnv,
+      workerCtx
+    );
+    assert.strictEqual(streamLegacyRes.status, 200, 'Catalog-key VIP user must succeed on /api/tma/stream for movie_files');
+    const streamLegacyJson = (await streamLegacyRes.json()) as { ok: boolean };
+    assert.strictEqual(streamLegacyJson.ok, true);
+
+    // 23.4: Catalog-key VIP user can play V1 Passthrough slabs source via /api/tma/stream & /api/tma/stream-batch
+    const streamSlabRes = await worker.fetch(
+      new Request('https://teleport.example/api/tma/stream', {
+        method: 'POST',
+        headers: tmaHeaders('198.51.100.232', keyUserToken),
+        body: JSON.stringify({ fileId: 'tg_export_-1005556667778_88', chatId: String(keyUserId), title: 'V1 Passthrough' }),
+      }),
+      workerEnv,
+      workerCtx
+    );
+    assert.strictEqual(streamSlabRes.status, 200, 'Catalog-key VIP user must succeed on /api/tma/stream for active V1 slabs source');
+    const streamSlabJson = (await streamSlabRes.json()) as { ok: boolean };
+    assert.strictEqual(streamSlabJson.ok, true);
+
+    const streamBatchRes = await worker.fetch(
+      new Request('https://teleport.example/api/tma/stream-batch', {
+        method: 'POST',
+        headers: tmaHeaders('198.51.100.232', keyUserToken),
+        body: JSON.stringify({
+          chatId: String(keyUserId),
+          items: [{ fileId: 'tg_export_-1005556667778_88', caption: 'V1 Passthrough Batch' }],
+        }),
+      }),
+      workerEnv,
+      workerCtx
+    );
+    assert.strictEqual(streamBatchRes.status, 200, 'Catalog-key VIP user must succeed on /api/tma/stream-batch for active V1 slabs source');
+    const streamBatchJson = (await streamBatchRes.json()) as { ok: boolean; sentCount?: number; queuedCount?: number };
+    assert.strictEqual(streamBatchJson.ok, true);
+    assert.strictEqual(
+      Number(streamBatchJson.sentCount || 0) + Number(streamBatchJson.queuedCount || 0),
+      1,
+      'V1 Passthrough batch item must be either sent immediately or accepted into anti-spam queue'
+    );
+
+    // 23.5: Negative oracle guard — unindexed source & inactive storage_channel STILL return 403 FORBIDDEN_STREAM_SOURCE
+    const unindexedRes = await worker.fetch(
+      new Request('https://teleport.example/api/tma/stream', {
+        method: 'POST',
+        headers: tmaHeaders('198.51.100.232', keyUserToken),
+        body: JSON.stringify({ fileId: 'tg_export_-1009999999999_77', chatId: String(keyUserId), title: 'Unindexed' }),
+      }),
+      workerEnv,
+      workerCtx
+    );
+    assert.strictEqual(unindexedRes.status, 403, 'Unindexed tg_export source must still be blocked with 403');
+    const unindexedJson = (await unindexedRes.json()) as { code?: string };
+    assert.strictEqual(unindexedJson.code, 'FORBIDDEN_STREAM_SOURCE');
+
+    const inactiveChRes = await worker.fetch(
+      new Request('https://teleport.example/api/tma/stream', {
+        method: 'POST',
+        headers: tmaHeaders('198.51.100.232', keyUserToken),
+        body: JSON.stringify({ fileId: 'tg_export_-1005556667779_99', chatId: String(keyUserId), title: 'Inactive Storage' }),
+      }),
+      workerEnv,
+      workerCtx
+    );
+    assert.strictEqual(inactiveChRes.status, 403, 'Slab on inactive storage channel must be blocked with 403');
+    const inactiveChJson = (await inactiveChRes.json()) as { code?: string };
+    assert.strictEqual(inactiveChJson.code, 'FORBIDDEN_STREAM_SOURCE');
+
+    // 23.6: Negative test — active user WITHOUT users.is_vip AND WITHOUT key_envelopes stays non-VIP and gets 403
+    const initDataPlainUser = await makeSignedInitData(plainUserId, 'no_key_user', 'q_item23_plain');
+    const authInitPlainRes = await worker.fetch(
+      new Request('https://teleport.example/api/tma/auth/init', {
+        method: 'POST',
+        headers: tmaHeaders('198.51.100.233'),
+        body: JSON.stringify({ initData: initDataPlainUser }),
+      }),
+      workerEnv,
+      workerCtx
+    );
+    assert.strictEqual(authInitPlainRes.status, 200);
+    const authInitPlainJson = (await authInitPlainRes.json()) as { ok: boolean; sessionToken: string; user: { isVip: boolean } };
+    assert.strictEqual(authInitPlainJson.user.isVip, false, 'User without catalog key and without legacy VIP must remain isVip=false');
+
+    const streamPlainRes = await worker.fetch(
+      new Request('https://teleport.example/api/tma/stream', {
+        method: 'POST',
+        headers: tmaHeaders('198.51.100.233', authInitPlainJson.sessionToken),
+        body: JSON.stringify({ fileId: 'tg_export_-1001112223334_42', chatId: String(plainUserId), title: 'Matrix' }),
+      }),
+      workerEnv,
+      workerCtx
+    );
+    assert.strictEqual(streamPlainRes.status, 403, 'Non-VIP user without catalog key must still get 403 on /api/tma/stream');
+
+    // 23.7: Immediate revocation via signed /api/v1/admin/users revokes VIP instantaneously (WeakMap cache invalidated)
+    const revokeBody = JSON.stringify({ user_hash: keyUserHash, role: 'member', status: 'revoked' });
+    const signedRevoke = await signCanonicalAdminRequest(adminKp.privateKeyBytes, {
+      method: 'POST',
+      pathnameWithSearch: '/api/v1/admin/users',
+      rawBody: revokeBody,
+    });
+    const revokeRes = await worker.fetch(
+      new Request('https://teleport.example/api/v1/admin/users', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'User-Agent': 'Mozilla/5.0 TelePortTest/1.0',
+          'CF-Connecting-IP': '198.51.100.234',
+          'X-Admin-Timestamp': String(signedRevoke.timestamp),
+          'X-Admin-Nonce': signedRevoke.nonce,
+          'X-Admin-Signature': signedRevoke.signatureB64u,
+        },
+        body: revokeBody,
+      }),
+      workerEnv,
+      workerCtx
+    );
+    assert.strictEqual(revokeRes.status, 200, 'Admin revocation of V1 user must succeed');
+
+    const authMeAfterRevoke = await worker.fetch(
+      new Request('https://teleport.example/api/tma/auth/me', {
+        headers: tmaHeaders('198.51.100.232', keyUserToken),
+      }),
+      workerEnv,
+      workerCtx
+    );
+    assert.strictEqual(authMeAfterRevoke.status, 200);
+    const authMeAfterRevokeJson = (await authMeAfterRevoke.json()) as { user: { isVip: boolean } };
+    assert.strictEqual(authMeAfterRevokeJson.user.isVip, false, 'Revoked V1 user must lose VIP status immediately on /api/tma/auth/me');
+
+    const streamAfterRevoke = await worker.fetch(
+      new Request('https://teleport.example/api/tma/stream', {
+        method: 'POST',
+        headers: tmaHeaders('198.51.100.232', keyUserToken),
+        body: JSON.stringify({ fileId: 'tg_export_-1001112223334_42', chatId: String(keyUserId), title: 'Matrix' }),
+      }),
+      workerEnv,
+      workerCtx
+    );
+    assert.strictEqual(streamAfterRevoke.status, 403, 'Revoked V1 user must be blocked with 403 on /api/tma/stream immediately');
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+
+  // 23.8: Static guards for WeakMap cache and frontend VIP recognition
+  const mod08a1 = fs.readFileSync(path.join(process.cwd(), 'worker-modules', '08a-1-tma-auth-shell-base.js'), 'utf8');
+  const mod08c1 = fs.readFileSync(path.join(process.cwd(), 'worker-modules', '08c-1-tma-js-bootstrap-state-keyring.js'), 'utf8');
+  const mod08c2 = fs.readFileSync(path.join(process.cwd(), 'worker-modules', '08c-2-tma-js-sidebar-filters-media.js'), 'utf8');
+  const mod08c4 = fs.readFileSync(path.join(process.cwd(), 'worker-modules', '08c-4-tma-js-account-2fa-pairing.js'), 'utf8');
+  const mod08f1 = fs.readFileSync(path.join(process.cwd(), 'worker-modules', '08f-1-tma-js-detail-stage-episodes.js'), 'utf8');
+
+  assert.ok(
+    mod08a1.includes('const tpV1CatalogKeyVipCache = new WeakMap();') &&
+      mod08a1.includes('async function applyCatalogKeyVipToUserProfile('),
+    '08a-1 must cache catalog-key VIP checks per rawDb in a WeakMap and apply them via applyCatalogKeyVipToUserProfile'
+  );
+  assert.ok(
+    mod08c4.includes('function hasCatalogKeyVipClient()') &&
+      mod08c4.includes('if (hasCatalogKeyVipClient()) {\n          return true;\n        }'),
+    '08c-4 must recognize catalog-key holders in both isCurrentUserVip and canDisplayVipGreenDotClient'
+  );
+  assert.ok(
+    mod08c1.includes('const isVipBadge = Boolean(u.isVip || (typeof isCurrentUserVip === "function" && isCurrentUserVip()));') &&
+      mod08c2.includes('const isVipEff = Boolean(u.isVip || (typeof isCurrentUserVip === "function" && isCurrentUserVip()));') &&
+      mod08f1.includes('!(typeof isCurrentUserVip === "function" && isCurrentUserVip())'),
+    'Frontend badges, sidebar, and anti-spam polling must honor isCurrentUserVip() for catalog-key holders'
+  );
+
+  console.log('✓ Item 23: Automatic Catalog-Key VIP Recognition, Slabs Passthrough Whitelist & Instant Revocation verified');
+}
+
 async function main(): Promise<void> {
   await testCrossChunkAes256CtrTs();
   await testServiceWorkerCrossChunkAndSafari206Probe();
@@ -8426,6 +9501,9 @@ async function main(): Promise<void> {
   await testItem18OnboardingBootstrapErrorsAndContextAssistant();
   await testItem19BootstrapRebindTofuByoRegressions();
   await testItem20LongTermStabilityFskEpochLruDedup();
+  await testItem21LogoutAndFullSessionResetHardening();
+  await testItem22AutoPskBindingAndNoPskSelfHeal();
+  await testItem23CatalogKeyVipAutomaticGrantAndRevocation();
   console.log('ALL TELEPORT HARDENING TS TESTS PASSED');
 }
 

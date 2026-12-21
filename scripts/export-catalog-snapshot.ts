@@ -2,6 +2,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { encryptGcmV2Envelope } from '../src/crypto/teleport-crypto-v2';
 import {
@@ -153,19 +154,52 @@ export async function exportCatalogSnapshot(opts: ExportSnapshotOptions): Promis
   }
 }
 
+export function uploadSnapshotDirToWranglerKv(
+  outDir: string,
+  manifest: CatalogSnapshotManifest,
+  kvBinding = 'MOVIE_SAVED'
+): { uploadedKeys: string[] } {
+  const cleanBinding = String(kvBinding || 'MOVIE_SAVED').trim();
+  if (!/^[A-Za-z0-9_]+$/.test(cleanBinding)) {
+    throw new Error(`INVALID_KV_BINDING: ${cleanBinding}`);
+  }
+  const uploadedKeys: string[] = [];
+  const runKvPut = (kvKey: string, filePath: string) => {
+    const res = spawnSync(
+      'npx',
+      ['wrangler', 'kv', 'key', 'put', '--remote', '--binding', cleanBinding, kvKey, '--path', filePath],
+      { stdio: 'pipe', encoding: 'utf8' }
+    );
+    if (res.status !== 0) {
+      throw new Error(`WRANGLER_KV_PUT_FAILED(${kvKey}): ${String(res.stderr || res.stdout || '').trim()}`);
+    }
+    uploadedKeys.push(kvKey);
+  };
+  for (const part of manifest.parts) {
+    if (!/^tp-snap-\d{4}\.bin$/.test(part.file)) {
+      throw new Error(`INVALID_SNAPSHOT_PART_FILE: ${part.file}`);
+    }
+    runKvPut(`tp_catalog_snapshot_v1:part:${part.file}`, path.join(outDir, part.file));
+  }
+  runKvPut('tp_catalog_snapshot_v1:manifest', path.join(outDir, 'tp-snap-manifest.json'));
+  return { uploadedKeys };
+}
+
 const isDirectExecution =
   process.argv[1] !== undefined && path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
 
 if (isDirectExecution) {
   const argv = process.argv.slice(2);
   let inputPath = '';
-  let outDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'public', 'assets');
+  let outDir = '/tmp/teleport-snapshot';
   let keyVersion = 1;
   let snapshotRevisionId = 1;
   let dbEpochId = `ep_${new Date().toISOString().slice(0, 10).replace(/-/g, '_')}_snap`;
   let appKeyFile: string | undefined;
   let mapInvalidIds = false;
   let itemsPerPart = 4000;
+  let uploadKv = false;
+  let kvBinding = 'MOVIE_SAVED';
 
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
@@ -177,6 +211,8 @@ if (isDirectExecution) {
     else if (arg === '--app-key-file') appKeyFile = argv[++i] ?? '';
     else if (arg === '--items-per-part') itemsPerPart = Number(argv[++i] ?? '4000');
     else if (arg === '--map-invalid-ids') mapInvalidIds = true;
+    else if (arg === '--upload-kv') uploadKv = true;
+    else if (arg === '--kv-binding') kvBinding = argv[++i] ?? 'MOVIE_SAVED';
   }
 
   if (!inputPath) {
@@ -194,7 +230,10 @@ if (isDirectExecution) {
     mapInvalidIds,
     itemsPerPart,
   })
-    .then((manifest) => console.log(JSON.stringify({ ok: true, manifest }, null, 2)))
+    .then((manifest) => {
+      const kvUpload = uploadKv ? uploadSnapshotDirToWranglerKv(outDir, manifest, kvBinding) : null;
+      console.log(JSON.stringify({ ok: true, outDir, manifest, kvUpload }, null, 2));
+    })
     .catch((err) => {
       console.error(`[export-catalog-snapshot] ERROR: ${err instanceof Error ? err.message : String(err)}`);
       process.exit(1);

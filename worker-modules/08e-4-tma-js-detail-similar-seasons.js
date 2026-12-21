@@ -1601,13 +1601,46 @@
       }
       window.entryMatchesQuickGermanClient = entryMatchesQuickGermanClient;
 
-      // Synchronisiert die nahtlos in .floating-filter-bar integrierten 4K-/Deutsch-Schnellfilter + Topbar-Zähler
+      // Synchronisiert aktive Filter-Pills, Topbar-Zähler und offene Filter-Seitenleiste (4K / Deutsch)
       function renderQuickFilterPillsBarClient() {
         const fm = document.getElementById("floatingFilterMount");
         if (fm && typeof buildFloatingFilterBarHtml === "function" && typeof tpMountSafeTemplateClient === "function") {
+          const focusedInFilterMount = Boolean(
+            typeof currentSpatialEl !== "undefined" &&
+            currentSpatialEl &&
+            fm.contains(currentSpatialEl)
+          );
+          const prevChipId = focusedInFilterMount ? (currentSpatialEl.id || "") : "";
+          const prevChipOnclick = focusedInFilterMount ? (currentSpatialEl.getAttribute("onclick") || "") : "";
+          const prevChipIdx = focusedInFilterMount
+            ? Array.from(fm.querySelectorAll("button, .btn, .f-pill, select")).indexOf(currentSpatialEl)
+            : -1;
           tpMountSafeTemplateClient(fm, buildFloatingFilterBarHtml());
+          if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
+            invalidateSpatialVisibleFocusablesCache();
+          }
+          if (focusedInFilterMount) {
+            if (typeof jumpSpatialFocus === "function" && typeof shouldUseAutoSpatialFocusClient === "function" && shouldUseAutoSpatialFocusClient()) {
+              const nextControls = Array.from(fm.querySelectorAll("button, .btn, .f-pill, select"));
+              const restoredChip =
+                (prevChipId ? document.getElementById(prevChipId) : null) ||
+                (prevChipOnclick ? nextControls.find(el => el.getAttribute("onclick") === prevChipOnclick) : null) ||
+                (prevChipIdx >= 0 && nextControls.length ? nextControls[Math.min(prevChipIdx, nextControls.length - 1)] : null) ||
+                nextControls[0] ||
+                null;
+              if (restoredChip) {
+                jumpSpatialFocus(restoredChip, false);
+              }
+            } else {
+              if (typeof clearAllSpatialFocusClasses === "function") clearAllSpatialFocusClasses(null);
+              if (typeof currentSpatialEl !== "undefined") currentSpatialEl = null;
+            }
+          }
         } else if (typeof syncTopBarFilterIndicatorsClient === "function") {
           syncTopBarFilterIndicatorsClient();
+        }
+        if (state && state.sidebarOpen && typeof renderFilterSidebarContent === "function") {
+          renderFilterSidebarContent(false);
         }
         if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
           invalidateSpatialVisibleFocusablesCache();
@@ -1647,6 +1680,11 @@
         if (pillId === "4k" || pillId === "de") {
           if (pillId === "4k") s.quickFilter4k = !Boolean(s.quickFilter4k);
           if (pillId === "de") s.quickFilterDe = !Boolean(s.quickFilterDe);
+          s.filtersActive = true;
+          state.bypassFilters = false;
+          if (typeof sanitizeSortForCurrentContextClient === "function") {
+            state.sort = sanitizeSortForCurrentContextClient(state.sort);
+          }
           window._tpLocalFilterSeq = (Number(window._tpLocalFilterSeq || 0) + 1);
           _tpV1DiscoverResultCache = { key: "", entries: [] };
           _tpV1SearchResultCache = { key: "", entries: [] };
@@ -1654,10 +1692,12 @@
             localStorage.setItem("tma_cached_settings", JSON.stringify(state.settings));
           } catch (_lsErr) {}
           renderQuickFilterPillsBarClient();
-          if (state.isSearchMode && state.searchQuery) {
-            await runSearch(Boolean(state.bypassFilters), state.searchQuery, state.searchScope || "all", false, 1);
+          if (state.currentView === "settings" && typeof loadSettingsView === "function") {
+            await loadSettingsView();
+          } else if (state.isSearchMode && state.searchQuery) {
+            await runSearch(false, state.searchQuery, state.searchScope || "all", false, 1);
           } else if (typeof loadDiscover === "function") {
-            await loadDiscover(state.type || "m", state.genreId || "all", state.mode || "trend", state.sort || "default", Boolean(state.bypassFilters), false, 1);
+            await loadDiscover(state.type || "m", state.genreId || "all", state.mode || "trend", state.sort || "default", false, false, 1);
           }
         }
       }

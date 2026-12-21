@@ -1314,9 +1314,10 @@ class TeleportAuthClient(
                 )
 
                 var bootstrapped = false
+                var bootstrapErrorMsg: String? = null
                 val effectiveOrigin = serverUrl?.trim()?.ifBlank { null } ?: bundle.workerOrigin
                 val hasSession = !keystoreVault.getSessionToken().isNullOrBlank()
-                if (!existingUserHash.isNullOrBlank() && hasSession && !keystoreVault.hasAnyLiveAppKey() && !effectiveOrigin.isNullOrBlank()) {
+                if (!existingUserHash.isNullOrBlank() && hasSession && !effectiveOrigin.isNullOrBlank()) {
                     val origin = resolveOriginOrThrow(effectiveOrigin)
                     val effectiveDevPsk = devicePsk ?: TeleportCryptoV2.deriveDevicePsk(
                         resolvedUserPsk,
@@ -1385,23 +1386,40 @@ class TeleportAuthClient(
                             devicePsk = effectiveDevPsk,
                             userPsk = resolvedUserPsk
                         )
+                    } else {
+                        val errCode = resp.json?.optString("error", "").orEmpty().trim()
+                        bootstrapErrorMsg = when (errCode) {
+                            "BOOTSTRAP_ALREADY_COMPLETED" ->
+                                "Auf deinem Konto ist bereits ein anderes Gerät aktiv. Entferne das alte Gerät unter „Meine Geräte“ oder kopple dieses Gerät über dein Hauptgerät."
+                            "DEVICE_ID_ALREADY_REVOKED" ->
+                                "Dieses Gerät wurde widerrufen. Bitte Daten zurücksetzen und neu verbinden."
+                            "REVOCATION_CHURN_LIMIT_EXCEEDED" ->
+                                "Das 30-Tage-Limit für Geräte-Entfernungen wurde erreicht."
+                            else ->
+                                "Einladungs-Schlüssel gespeichert, aber Server-Verknüpfung fehlgeschlagen (HTTP ${resp.code})."
+                        }
                     }
-                    try {
-                        val refreshed = refreshStaleKeyEnvelopes(serverUrl = origin)
-                        refreshed.values.forEach { Arrays.fill(it, 0.toByte()) }
-                    } catch (_e: Exception) {
-                        // Envelope may not be granted yet by admin
+                    if (bootstrapped) {
+                        try {
+                            val refreshed = refreshStaleKeyEnvelopes(serverUrl = origin)
+                            refreshed.values.forEach { Arrays.fill(it, 0.toByte()) }
+                        } catch (_e: Exception) {
+                            // Envelope may not be granted yet by admin
+                        }
                     }
                 }
 
                 val hasKeyNow = keystoreVault.hasAnyLiveAppKey()
+                val okResult = bootstrapErrorMsg == null || hasKeyNow
                 val msg = when {
+                    bootstrapErrorMsg != null && !hasKeyNow -> bootstrapErrorMsg
+                    hasKeyNow && bootstrapped -> "Einladungs-Schlüssel verknüpft & Film-Schlüssel aktiv!"
                     hasKeyNow -> "Einladungs-Schlüssel aktiv & Film-Schlüssel entschlüsselt!"
                     bootstrapped -> "Einladungs-Schlüssel gespeichert & Gerät kryptografisch verifiziert. Warte auf Freigabe im Setup Studio."
                     else -> "Einladungs-Schlüssel sicher im Hardware-Tresor gespeichert."
                 }
                 InviteImportResult(
-                    ok = true,
+                    ok = okResult,
                     bootstrapped = bootstrapped,
                     hasLiveAppKey = hasKeyNow,
                     adminPubKeyB64u = bundle.adminPubKeyB64u,

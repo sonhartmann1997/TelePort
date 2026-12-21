@@ -230,6 +230,9 @@
     if (envelopeStmts.length > 48) {
       await d1BatchChunked(rawDb, envelopeStmts.slice(48));
     }
+    if (typeof tpV1InvalidateCatalogKeyVipCache === "function") {
+      tpV1InvalidateCatalogKeyVipCache(rawDb, caller.user_hash);
+    }
     return tpV1JsonResponse(request, url, env, {
       ok: true,
       status: "approved",
@@ -854,6 +857,9 @@
     if (typeof tpV14RecordDeviceRevocation === "function") {
       await tpV14RecordDeviceRevocation(rawDb, caller.user_hash, targetDeviceId, now);
     }
+    if (typeof tpV1InvalidateCatalogKeyVipCache === "function") {
+      tpV1InvalidateCatalogKeyVipCache(rawDb, caller.user_hash);
+    }
 
     const updatedRevocations = Number(revRow?.cnt || 0) + 1;
     return tpV1JsonResponse(request, url, env, {
@@ -895,10 +901,14 @@
     let envRows = [];
     let wrappedUserKey = "";
     let deviceRegistered = false;
+    let deviceHasRegMac = false;
     if (deviceId && deviceId !== "*") {
+      if (typeof tpV14EnsureAdditiveSchema === "function") {
+        await tpV14EnsureAdditiveSchema(rawDb);
+      }
       const devStmt = rawDb
         .prepare(
-          "SELECT wrapped_user_key_b64u FROM user_devices WHERE user_hash = ?1 AND device_id = ?2 AND revoked_at IS NULL"
+          "SELECT wrapped_user_key_b64u, reg_mac_b64u FROM user_devices WHERE user_hash = ?1 AND device_id = ?2 AND revoked_at IS NULL"
         )
         .bind(caller.user_hash, deviceId);
       if (typeof countD1Subrequest === "function") countD1Subrequest();
@@ -907,6 +917,7 @@
       const devRow = Array.isArray(batchRes?.[1]?.results) ? batchRes[1].results[0] || null : null;
       deviceRegistered = Boolean(devRow);
       wrappedUserKey = String(devRow?.wrapped_user_key_b64u || "");
+      deviceHasRegMac = Boolean(String(devRow?.reg_mac_b64u || "").trim());
     } else {
       if (typeof countD1Subrequest === "function") countD1Subrequest();
       const envRes = await envStmt.all();
@@ -917,6 +928,7 @@
       String(caller.user_hash || ""),
       deviceId,
       deviceRegistered ? "1" : "0",
+      deviceHasRegMac ? "1" : "0",
       String(caller.db_epoch_id || ""),
       String(caller.current_key_version || 0),
       String(caller.min_write_key_version || 0),
@@ -953,6 +965,7 @@
         user_hash: caller.user_hash,
         device_id: deviceId,
         device_registered: deviceRegistered,
+        device_has_reg_mac: deviceHasRegMac,
         db_epoch_id: caller.db_epoch_id,
         current_key_version: caller.current_key_version,
         min_write_key_version: caller.min_write_key_version,
@@ -983,13 +996,17 @@
     if (!rawDb) {
       return tpV1JsonResponse(request, url, env, { ok: false, error: "D1_UNAVAILABLE" }, 503);
     }
+    const maxAdminBodyBytes =
+      pathname === "/api/v1/admin/catalog/snapshot"
+        ? 16 * 1024 * 1024
+        : TP_V1_ADMIN_BATCH_MAX_BYTES;
     const contentLengthHeader = Number(request.headers.get("Content-Length") || 0);
-    if (contentLengthHeader > TP_V1_ADMIN_BATCH_MAX_BYTES) {
+    if (contentLengthHeader > maxAdminBodyBytes) {
       return tpV1JsonResponse(
         request,
         url,
         env,
-        { ok: false, error: "PAYLOAD_TOO_LARGE", max_bytes: TP_V1_ADMIN_BATCH_MAX_BYTES },
+        { ok: false, error: "PAYLOAD_TOO_LARGE", max_bytes: maxAdminBodyBytes },
         413
       );
     }
@@ -997,12 +1014,12 @@
       method === "GET" || method === "HEAD"
         ? new Uint8Array(0)
         : new Uint8Array(await request.arrayBuffer());
-    if (rawBodyBuf.byteLength > TP_V1_ADMIN_BATCH_MAX_BYTES) {
+    if (rawBodyBuf.byteLength > maxAdminBodyBytes) {
       return tpV1JsonResponse(
         request,
         url,
         env,
-        { ok: false, error: "PAYLOAD_TOO_LARGE", max_bytes: TP_V1_ADMIN_BATCH_MAX_BYTES },
+        { ok: false, error: "PAYLOAD_TOO_LARGE", max_bytes: maxAdminBodyBytes },
         413
       );
     }
@@ -1181,6 +1198,9 @@
       if (status === "revoked" && typeof tpV14RecordUserRevocations === "function") {
         await tpV14RecordUserRevocations(rawDb, userHash, now);
       }
+      if (typeof tpV1InvalidateCatalogKeyVipCache === "function") {
+        tpV1InvalidateCatalogKeyVipCache(rawDb, userHash);
+      }
       return tpV1JsonResponse(request, url, env, {
         ok: true,
         user_hash: userHash,
@@ -1224,6 +1244,9 @@
       await d1BatchChunked(rawDb, stmts);
       if (typeof tpV14RecordDeviceRevocation === "function") {
         await tpV14RecordDeviceRevocation(rawDb, userHash, deviceId, now);
+      }
+      if (typeof tpV1InvalidateCatalogKeyVipCache === "function") {
+        tpV1InvalidateCatalogKeyVipCache(rawDb, userHash);
       }
       return tpV1JsonResponse(request, url, env, {
         ok: true,
@@ -1303,6 +1326,12 @@
         );
       }
       await d1BatchChunked(rawDb, stmts);
+      if (typeof tpV1InvalidateCatalogKeyVipCache === "function") {
+        for (const item of envelopes) {
+          const uh = String(item?.user_hash || "").trim();
+          if (uh) tpV1InvalidateCatalogKeyVipCache(rawDb, uh);
+        }
+      }
       return tpV1JsonResponse(request, url, env, {
         ok: true,
         granted_count: stmts.length,
@@ -1462,6 +1491,9 @@
         tpV1InvalidateCatalogHeadCache();
         if (typeof tpV1InvalidateVaultMetaCache === "function") {
           tpV1InvalidateVaultMetaCache(rawDb);
+        }
+        if (typeof tpV1InvalidateCatalogKeyVipCache === "function") {
+          tpV1InvalidateCatalogKeyVipCache(rawDb);
         }
 
         return tpV1JsonResponse(request, url, env, {
@@ -2191,5 +2223,197 @@
         ok: true,
         beacon_chat_id: cleanBeacon,
       });
+    }
+
+    // Encrypted 0-D1 Catalog Snapshot Upload to Cloudflare KV (POST /api/v1/admin/catalog/snapshot)
+    // Zero-Knowledge: accepts only 0x02 AES-256-GCM ciphertext envelopes & non-sensitive manifest metadata.
+    if (method === "POST" && pathname === "/api/v1/admin/catalog/snapshot") {
+      const kvBinding =
+        env?.MOVIE_SAVED && typeof env.MOVIE_SAVED.put === "function"
+          ? env.MOVIE_SAVED
+          : null;
+      if (!kvBinding) {
+        return tpV1JsonResponse(
+          request,
+          url,
+          env,
+          { ok: false, error: "SNAPSHOT_KV_NOT_BOUND" },
+          503
+        );
+      }
+      const snapKind = String(body?.kind || "").trim().toLowerCase();
+      const SNAP_PART_RE = /^tp-snap-\d{4}\.bin$/;
+      const SNAP_MANIFEST_KV_KEY = "tp_catalog_snapshot_v1:manifest";
+
+      if (snapKind === "part") {
+        const partFile = String(body?.file || "").trim();
+        const envelopeB64u = String(body?.envelope_b64u || "").trim();
+        if (!SNAP_PART_RE.test(partFile)) {
+          return tpV1JsonResponse(
+            request,
+            url,
+            env,
+            { ok: false, error: "INVALID_SNAPSHOT_PART_NAME" },
+            400
+          );
+        }
+        if (
+          !envelopeB64u ||
+          envelopeB64u.length < 80 ||
+          !/^[A-Za-z0-9_-]+$/.test(envelopeB64u)
+        ) {
+          return tpV1JsonResponse(
+            request,
+            url,
+            env,
+            { ok: false, error: "INVALID_SNAPSHOT_ENVELOPE" },
+            400
+          );
+        }
+        // Verify 0x02 GCM envelope magic byte (Zero-Knowledge guard: reject plaintext JSON)
+        let firstByte = -1;
+        try {
+          const headBytes = tpV1B64uToBytes(envelopeB64u.slice(0, 8));
+          firstByte = headBytes.length > 0 ? headBytes[0] : -1;
+        } catch {
+          firstByte = -1;
+        }
+        if (firstByte !== 0x02) {
+          return tpV1JsonResponse(
+            request,
+            url,
+            env,
+            { ok: false, error: "SNAPSHOT_ENVELOPE_MUST_BE_0X02" },
+            400
+          );
+        }
+        const computedSha = await tpV1Sha256Hex(envelopeB64u);
+        const expectedSha = String(body?.sha256 || "").trim().toLowerCase();
+        if (expectedSha && (!/^[0-9a-f]{64}$/.test(expectedSha) || expectedSha !== computedSha)) {
+          return tpV1JsonResponse(
+            request,
+            url,
+            env,
+            { ok: false, error: "SNAPSHOT_SHA256_MISMATCH" },
+            400
+          );
+        }
+        await kvBinding.put(`tp_catalog_snapshot_v1:part:${partFile}`, envelopeB64u);
+        return tpV1JsonResponse(request, url, env, {
+          ok: true,
+          kind: "part",
+          file: partFile,
+          bytes: envelopeB64u.length,
+          sha256: computedSha,
+        });
+      }
+
+      if (snapKind === "manifest") {
+        const rawManifest = body?.manifest;
+        if (!rawManifest || typeof rawManifest !== "object") {
+          return tpV1JsonResponse(
+            request,
+            url,
+            env,
+            { ok: false, error: "INVALID_SNAPSHOT_MANIFEST" },
+            400
+          );
+        }
+        const version = Number(rawManifest.version);
+        const keyVersion = Number(rawManifest.key_version);
+        const snapshotRevisionId = Number(rawManifest.snapshot_revision_id);
+        const totalItems = Number(rawManifest.total_items || 0);
+        const dbEpochId = String(rawManifest.db_epoch_id || "").trim();
+        const rawParts = Array.isArray(rawManifest.parts) ? rawManifest.parts : [];
+        if (
+          version !== 1 ||
+          String(rawManifest.envelope_version || "") !== "0x02" ||
+          !Number.isInteger(keyVersion) ||
+          keyVersion < 1 ||
+          !Number.isInteger(snapshotRevisionId) ||
+          snapshotRevisionId < 1 ||
+          rawParts.length === 0 ||
+          rawParts.length > 100
+        ) {
+          return tpV1JsonResponse(
+            request,
+            url,
+            env,
+            { ok: false, error: "INVALID_SNAPSHOT_MANIFEST_FIELDS" },
+            400
+          );
+        }
+        const cleanParts = [];
+        for (const p of rawParts) {
+          const f = String(p?.file || "").trim();
+          const sha = String(p?.sha256 || "").trim().toLowerCase();
+          const bytes = Number(p?.bytes || 0);
+          const itemCount = Number(p?.item_count || 0);
+          if (!SNAP_PART_RE.test(f) || !/^[0-9a-f]{64}$/.test(sha) || itemCount < 0) {
+            return tpV1JsonResponse(
+              request,
+              url,
+              env,
+              { ok: false, error: "INVALID_SNAPSHOT_MANIFEST_PART" },
+              400
+            );
+          }
+          cleanParts.push({ file: f, sha256: sha, bytes, item_count: itemCount });
+        }
+        const cleanManifest = {
+          version: 1,
+          envelope_version: "0x02",
+          generated_at: String(rawManifest.generated_at || new Date().toISOString()),
+          uploaded_at: new Date().toISOString(),
+          key_version: keyVersion,
+          snapshot_revision_id: snapshotRevisionId,
+          db_epoch_id: dbEpochId,
+          total_items: Math.max(0, Math.floor(totalItems)),
+          parts: cleanParts,
+        };
+        await kvBinding.put(SNAP_MANIFEST_KV_KEY, JSON.stringify(cleanManifest));
+        return tpV1JsonResponse(request, url, env, {
+          ok: true,
+          kind: "manifest",
+          snapshot_revision_id: snapshotRevisionId,
+          parts_count: cleanParts.length,
+        });
+      }
+
+      if (snapKind === "delete") {
+        let deletedParts = 0;
+        try {
+          const prevRaw = await kvBinding.get(SNAP_MANIFEST_KV_KEY);
+          if (prevRaw) {
+            const prevManifest = JSON.parse(prevRaw);
+            const prevParts = Array.isArray(prevManifest?.parts) ? prevManifest.parts : [];
+            for (const p of prevParts) {
+              const f = String(p?.file || "").trim();
+              if (SNAP_PART_RE.test(f) && typeof kvBinding.delete === "function") {
+                await kvBinding.delete(`tp_catalog_snapshot_v1:part:${f}`);
+                deletedParts += 1;
+              }
+            }
+          }
+        } catch {
+          // ignore malformed previous manifest
+        }
+        if (typeof kvBinding.delete === "function") {
+          await kvBinding.delete(SNAP_MANIFEST_KV_KEY);
+        }
+        return tpV1JsonResponse(request, url, env, {
+          ok: true,
+          kind: "delete",
+          deleted_parts: deletedParts,
+        });
+      }
+
+      return tpV1JsonResponse(
+        request,
+        url,
+        env,
+        { ok: false, error: "INVALID_SNAPSHOT_ACTION" },
+        400
+      );
     }
   }

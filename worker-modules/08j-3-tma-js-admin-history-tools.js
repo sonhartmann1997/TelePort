@@ -1916,8 +1916,39 @@
         copyTpV1TextClient(qrUrl, "Kopplungs-Link");
       }
 
+      function resetTpV1ModalStateOnLogoutClient() {
+        _tpV1DevicesRefreshReqSeq++;
+        _tpV1ModalState.myDevices = [];
+        _tpV1ModalState.maxDevices = 4;
+        _tpV1ModalState.remainingRevocations = 2;
+        _tpV1ModalState.tvPairingState = null;
+        _tpV1ModalState.phoneLookupResult = null;
+        _tpV1ModalState.exportedRecoveryCode = "";
+        _tpV1ModalState.loading = false;
+        _tpV1ModalState.statusMsg = "";
+        if (_tpV1ModalOpen || document.getElementById("tpV1KeyringModalOverlay")) {
+          closeTeleportV1KeyringModalClient(false);
+        }
+      }
+      window.resetTpV1ModalStateOnLogoutClient = resetTpV1ModalStateOnLogoutClient;
+
       async function refreshTpV1MyDevicesClient() {
         if (!window.TelePortKeyring) return;
+        const isLoggedOutNow = Boolean(
+          (typeof isExplicitLogoutActiveClient === "function" && isExplicitLogoutActiveClient()) ||
+          (!(state && state.isAuthenticated && state.authUser) &&
+            !(typeof window.TelePortKeyring.getSessionToken === "function" && window.TelePortKeyring.getSessionToken()))
+        );
+        if (isLoggedOutNow) {
+          _tpV1DevicesRefreshReqSeq++;
+          _tpV1ModalState.myDevices = [];
+          _tpV1ModalState.loading = false;
+          _tpV1ModalState.statusMsg = "ℹ️ Bitte melde dich zuerst an, um deine gekoppelten Geräte zu sehen.";
+          if (_tpV1ModalOpen && _tpV1ModalState.tab === "devices") {
+            renderTeleportV1KeyringModalDom();
+          }
+          return;
+        }
         const reqSeq = ++_tpV1DevicesRefreshReqSeq;
         _tpV1ModalState.loading = true;
         if (_tpV1ModalOpen && _tpV1ModalState.tab === "devices") {
@@ -2767,8 +2798,78 @@
         }
       }
 
+      async function handleLiveInviteUrlHashClient() {
+        if (typeof window === "undefined" || !window.location || !window.TelePortKeyring) return;
+        const rawHash = String(window.location.hash || "").trim();
+        if (!rawHash) return;
+        const stripped = rawHash.replace(/^#/, "");
+        let candidate = "";
+        if (stripped.startsWith("TPKEY1:")) {
+          candidate = stripped;
+        } else if (stripped.includes("tp_invite=")) {
+          try {
+            const fragParams = new URLSearchParams(stripped);
+            candidate = String(fragParams.get("tp_invite") || "").trim();
+          } catch (_pe) {
+            candidate = "";
+          }
+        }
+        if (!candidate) return;
+        try {
+          window.history.replaceState(window.history.state, "", window.location.pathname + window.location.search);
+        } catch (_he) {}
+        if (typeof window.TelePortKeyring.importInviteBundleTpKey1 !== "function") return;
+        try {
+          const invRes = await window.TelePortKeyring.importInviteBundleTpKey1(candidate, { autoBootstrap: true });
+          if (!invRes || !invRes.ok) {
+            if (typeof window.handleDeviceOnboardingBootstrapConflictClient === "function") {
+              window.handleDeviceOnboardingBootstrapConflictClient(invRes || { errorCode: "BOOTSTRAP_FAILED", httpStatus: 0, message: "Geräte-Registrierung fehlgeschlagen." });
+            }
+            showHudToast("⚠️ " + String(invRes?.message || "Einladungs-Schlüssel konnte nicht automatisch verknüpft werden."));
+          } else if (invRes.hasLiveAppKey) {
+            showHudToast("✅ Einladungs-Schlüssel (TPKEY1) verknüpft & Mediathek entschlüsselt!");
+          } else if (invRes.bootstrapped) {
+            showHudToast("✅ Einladungs-Schlüssel (TPKEY1) automatisch mit deinem Konto verknüpft!");
+          } else {
+            showHudToast("🎟️ Einladung gespeichert! Bitte kurz mit Telegram anmelden, um dein Konto automatisch zu verknüpfen.");
+            if (!state?.isAuthenticated && typeof openAccountModal === "function") {
+              setTimeout(() => {
+                try {
+                  if (!state?.isAuthenticated && typeof openAccountModal === "function") openAccountModal();
+                } catch (_omErr) {}
+              }, 400);
+            }
+          }
+          if (typeof syncDeviceOnboardingAutoCheckClient === "function") {
+            try { syncDeviceOnboardingAutoCheckClient(); } catch (_se) {}
+          }
+          if (typeof refreshTeleportStatusAmpelBannerClient === "function") {
+            try { refreshTeleportStatusAmpelBannerClient(); } catch (_re) {}
+          }
+          if (typeof updateSyncBadge === "function") {
+            try { updateSyncBadge(); } catch (_ue) {}
+          }
+          if (typeof window.syncTvReceiverLifecycleClient === "function") {
+            try { window.syncTvReceiverLifecycleClient(); } catch (_tve) {}
+          }
+        } catch (err) {
+          if (typeof window.handleTelePortTofuSecurityErrorClient === "function" && window.handleTelePortTofuSecurityErrorClient(err, { context: "invite_url" })) {
+            return;
+          }
+          showHudToast("⛔ " + (err?.message || "Einladungs-Schlüssel abgelehnt."));
+        }
+      }
+      if (typeof window !== "undefined" && !window._tpInviteHashListenerBound) {
+        window._tpInviteHashListenerBound = true;
+        window.addEventListener("hashchange", () => {
+          handleLiveInviteUrlHashClient().catch(() => {});
+        });
+      }
+
       async function initAuthSession() {
         let bgAuthMePromise = null;
+        let urlInviteWasImported = false;
+        let inviteFragTask = Promise.resolve();
         // 0-ms Stale-While-Revalidate: Deep-Link früh erkennen und lokal entschlüsselten IndexedDB-Katalog sofort ohne Lade-Blocker rendern!
         try {
           const earlyParams = new URLSearchParams(window.location.search);
@@ -2791,8 +2892,7 @@
           }
         } catch (_earlySwrErr) {}
         if (typeof window !== "undefined" && window.TelePortKeyring) {
-          let urlInviteWasImported = false;
-          const inviteFragTask = typeof window.TelePortKeyring.consumeInviteFromUrlFragment === "function"
+          inviteFragTask = typeof window.TelePortKeyring.consumeInviteFromUrlFragment === "function"
             ? window.TelePortKeyring.consumeInviteFromUrlFragment().then((fragRes) => {
                 if (fragRes && fragRes.imported) {
                   urlInviteWasImported = true;
@@ -2817,6 +2917,8 @@
                   }
                 } catch (_omErr) {}
               }, 600);
+            } else if (urlInviteWasImported && _tpBoot && _tpBoot.ok && _tpBoot.bootstrapped_tag0) {
+              showHudToast("✅ Einladungs-Schlüssel (TPKEY1) automatisch mit deinem Konto verknüpft!");
             }
             if (typeof refreshTeleportStatusAmpelBannerClient === "function") {
               try { refreshTeleportStatusAmpelBannerClient(); } catch (_re) {}
@@ -2844,7 +2946,18 @@
             }
           });
         }
+        const bootAuthEpoch = typeof getClientAuthEpochClient === "function" ? getClientAuthEpochClient() : 0;
+        const explicitLogoutAtBoot = typeof isExplicitLogoutActiveClient === "function" && isExplicitLogoutActiveClient();
         try {
+          if (explicitLogoutAtBoot) {
+            rawInitData = "";
+            rawLaunchToken = "";
+            sessionToken = "";
+            state.isAuthenticated = false;
+            state.hasInitData = false;
+            state.authUser = null;
+            chatId = "guest";
+          } else {
           if (!rawInitData && typeof extractClientTelegramInitData === "function") {
             rawInitData = extractClientTelegramInitData();
           }
@@ -2859,7 +2972,13 @@
                 headers: { "Content-Type": "application/json" },
                 body: JSON.stringify({ initData: rawInitData || "", tgLaunch: rawLaunchToken || "" })
               });
-              if (r && r.ok && r.user) {
+              if (
+                (typeof isExplicitLogoutActiveClient === "function" && isExplicitLogoutActiveClient()) ||
+                (typeof getClientAuthEpochClient === "function" && getClientAuthEpochClient() !== bootAuthEpoch)
+              ) {
+                rawInitData = "";
+                rawLaunchToken = "";
+              } else if (r && r.ok && r.user) {
                 sessionToken = r.sessionToken || sessionToken;
                 try { if (sessionToken) localStorage.setItem("tma_session_token", sessionToken); } catch (e) {}
                 saveCachedAuthUserSnapshot(sessionToken, r.user, true);
@@ -2875,6 +2994,28 @@
                 state.authUser = r.user;
                 chatId = String(r.user.telegramId);
                 loggedInViaInitOrLaunch = true;
+                if (
+                  sessionToken &&
+                  typeof window !== "undefined" &&
+                  window.TelePortKeyring &&
+                  typeof window.TelePortKeyring.authenticateWebSession === "function" &&
+                  !window.TelePortKeyring.isAuthenticated()
+                ) {
+                  Promise.resolve(inviteFragTask).then(() => window.TelePortKeyring.authenticateWebSession(sessionToken)).then((_wsBoot) => {
+                    if (_wsBoot && _wsBoot.ok && _wsBoot.bootstrapped_tag0) {
+                      showHudToast("✅ Einladungs-Schlüssel (TPKEY1) automatisch mit deinem Konto verknüpft!");
+                    }
+                    if (typeof syncDeviceOnboardingAutoCheckClient === "function") {
+                      try { syncDeviceOnboardingAutoCheckClient(); } catch (_se2) {}
+                    }
+                    if (typeof refreshTeleportStatusAmpelBannerClient === "function") {
+                      try { refreshTeleportStatusAmpelBannerClient(); } catch (_re) {}
+                    }
+                    if (typeof window.syncTvReceiverLifecycleClient === "function") {
+                      try { window.syncTvReceiverLifecycleClient(); } catch (_se) {}
+                    }
+                  }).catch(() => {});
+                }
               } else if (r && (r._httpStatus === 401 || r.reasonCode === "INIT_DATA_EXPIRED" || r.reasonCode === "LAUNCH_TOKEN_INVALID")) {
                 // Abgelaufene initData/Launch-Tokens nicht weiter mitsenden, stattdessen nahtlos auf 30-Tage-SessionToken (/auth/me) zurückfallen
                 if (rawInitData) window._tmaDeadInitData = rawInitData;
@@ -2886,7 +3027,12 @@
               // Bei Netzwerk-/503-Fehler bei /auth/init trotzdem gespeicherten 30-Tage-SessionToken über /auth/me prüfen
             }
           }
-          if (!loggedInViaInitOrLaunch && sessionToken) {
+          if (
+            !loggedInViaInitOrLaunch &&
+            sessionToken &&
+            !(typeof isExplicitLogoutActiveClient === "function" && isExplicitLogoutActiveClient()) &&
+            !(typeof getClientAuthEpochClient === "function" && getClientAuthEpochClient() !== bootAuthEpoch)
+          ) {
             const cachedAuthSnap = readCachedAuthUserSnapshot(sessionToken);
             if (cachedAuthSnap) {
               // Parallel-Boot: Gespeicherte Profildaten sofort nutzen & /auth/me parallel im Hintergrund verifizieren (spart 1 vollen Netzwerk-RTT beim Kaltstart!)
@@ -2896,7 +3042,11 @@
               chatId = String(cachedAuthSnap.user.telegramId);
               const verifyingToken = sessionToken;
               bgAuthMePromise = apiFetchJson(API_BASE + "/auth/me").then((r) => {
-                if (sessionToken !== verifyingToken) return;
+                if (
+                  sessionToken !== verifyingToken ||
+                  (typeof isExplicitLogoutActiveClient === "function" && isExplicitLogoutActiveClient()) ||
+                  (typeof getClientAuthEpochClient === "function" && getClientAuthEpochClient() !== bootAuthEpoch)
+                ) return;
                 if (r && r.ok && r.isAuthenticated && r.user) {
                   const prev = state.authUser || {};
                   const profileChanged =
@@ -2938,7 +3088,12 @@
             } else {
               try {
                 const r = await apiFetchJson(API_BASE + "/auth/me");
-                if (r && r.ok && r.isAuthenticated && r.user) {
+                if (
+                  (typeof isExplicitLogoutActiveClient === "function" && isExplicitLogoutActiveClient()) ||
+                  (typeof getClientAuthEpochClient === "function" && getClientAuthEpochClient() !== bootAuthEpoch)
+                ) {
+                  // Ignoriere veraltete Antwort nach Logout/Login-Wechsel
+                } else if (r && r.ok && r.isAuthenticated && r.user) {
                   state.isAuthenticated = true;
                   state.hasInitData = Boolean(r.hasInitData);
                   state.authUser = r.user;
@@ -2962,6 +3117,7 @@
             state.isAuthenticated = false;
             state.authUser = null;
             chatId = "guest";
+          }
           }
         } catch (e) {
           state.isAuthenticated = false;

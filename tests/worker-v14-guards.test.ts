@@ -187,6 +187,11 @@ function loadWorkerFetch(mockFetch: typeof fetch) {
       env: Record<string, any>,
       ctx: { waitUntil: (p: Promise<unknown>) => void }
     ) => Promise<Response>,
+    scheduled: sandbox.__TP_WORKER_DEFAULT__.scheduled as (
+      event: Record<string, any>,
+      env: Record<string, any>,
+      ctx: { waitUntil: (p: Promise<unknown>) => void }
+    ) => Promise<void>,
     ensureSchema: sandbox.ensureTeleportV1Schema as (db: unknown) => Promise<void>,
   };
 }
@@ -273,22 +278,40 @@ async function main() {
     if (urlStr.includes('/deleteMessages')) {
       return new Response(JSON.stringify({ ok: true, result: true }), { status: 200 });
     }
+    if (urlStr.includes('/sendMessage')) {
+      return new Response(JSON.stringify({ ok: true, result: { message_id: 9901 } }), { status: 200 });
+    }
     return new Response(JSON.stringify({ ok: false }), { status: 404 });
   }) as typeof fetch;
 
-  const { fetch: workerFetch, ensureSchema } = loadWorkerFetch(mockFetch);
+  const { fetch: workerFetch, scheduled: workerScheduled, ensureSchema } = loadWorkerFetch(mockFetch);
   const adminKp = await genEd25519();
 
   const AUTH_BOT_TOKEN = '111111:AUTH_BOT_TOKEN_SECRET_XYZ';
   const POOL_BOT_1_TOKEN = '222222:POOL_BOT_1_TOKEN_SECRET_ABC';
   const USER_ID_PEPPER = 'test-pepper-v14-32bytes-0123456789';
   const SESSION_SECRET = 'test-session-secret-v14-0123456789';
+  const kvStore = new Map<string, string>();
+  const mockKv = {
+    async get(key: string) {
+      return kvStore.has(key) ? kvStore.get(key)! : null;
+    },
+    async put(key: string, value: string) {
+      kvStore.set(key, String(value));
+    },
+    async delete(key: string) {
+      kvStore.delete(key);
+    },
+  };
 
   const env: Record<string, any> = {
     DB: d1,
+    MOVIE_SAVED: mockKv,
     AUTH_BOT_TOKEN,
     BOT_TOKEN: AUTH_BOT_TOKEN,
     BOT_USERNAME: 'AuthMainBot',
+    WEBHOOK_SECRET: 'test-webhook-secret-v14',
+    WEBAPP_URL: 'https://teleport.example.test',
     DELIVERY_BOT_TOKEN_1: POOL_BOT_1_TOKEN,
     DELIVERY_BOT_USERNAME_1: 'PoolBotOne',
     USER_ID_PEPPER,
@@ -338,8 +361,14 @@ async function main() {
       body: opts.body !== undefined ? rawBody : undefined,
     });
     const res = await workerFetch(req, env, ctx);
-    const json = await res.json().catch(() => null);
-    return { status: res.status, json, headers: res.headers };
+    const text = await res.text();
+    let json: any = null;
+    try {
+      json = text ? JSON.parse(text) : null;
+    } catch {
+      json = null;
+    }
+    return { status: res.status, json, text, headers: res.headers };
   };
 
   // Bootstrap V1 schema then apply migrations/0002_schema_v2_slabs_pq.sql
@@ -1569,6 +1598,200 @@ async function main() {
       assert.equal(revRes.json.device_revoked, true, `Revoked bound device must set device_revoked: true on ${ep}`);
     }
     console.log('[PASS] 8. Lifecycle & Streaming Guards (STORAGE_CHANNELS_EMPTY + Cache Invalidation, bot_start_url, Vault Config WeakMap Cache, 403 DEVICE_REVOKED)');
+  }
+
+  // ==========================================================================
+  // TEST 9: Spent Invite for Active Users, Daily Cron Invite Cleanup,
+  //         and Login-Protected Encrypted KV Catalog Snapshot (/api/v1/catalog/snapshot)
+  // ==========================================================================
+  {
+    // Restore phoneDeviceId for Test 9 authenticated calls
+    sqlite
+      .prepare('UPDATE user_devices SET revoked_at = NULL WHERE user_hash = ? AND device_id = ?')
+      .run(userHash, phoneDeviceId);
+
+    // 9a. Create a 1-use invite, consume it with a new user, then verify an already-active user
+    //     clicking the spent invite via BOTH /api/auth/tma-session AND /webhook (/start inv_...)
+    //     succeeds without error and does not increment used_count.
+    const invCreateRes = await callWorker('POST', '/api/v1/admin/invites/create', {
+      adminSign: true,
+      body: { label: 'OneUseTest', max_uses: 1, expires_in_hours: 24 },
+    });
+    assert.equal(invCreateRes.status, 200);
+    const invToken = String(invCreateRes.json.token);
+    const invHash = String(invCreateRes.json.token_hash);
+
+    const nowSec = Math.floor(Date.now() / 1000);
+    const invitedUserId = 99887766;
+    const firstRedeemInit = await buildSignedInitData(
+      AUTH_BOT_TOKEN,
+      { id: invitedUserId, first_name: 'InvitedUser' },
+      nowSec,
+      [['start_param', invToken]]
+    );
+    const firstRedeemRes = await callWorker('POST', '/api/auth/tma-session', {
+      headers: { 'X-Telegram-Init-Data': firstRedeemInit },
+      body: {},
+    });
+    assert.equal(firstRedeemRes.status, 200, 'First user must redeem 1-use invite');
+    const invitedUserToken = String(firstRedeemRes.json.session_token);
+
+    // Uninvited second user must still be rejected with 403 on spent invite
+    const secondUserInit = await buildSignedInitData(
+      AUTH_BOT_TOKEN,
+      { id: 99887767, first_name: 'Outsider' },
+      nowSec + 1,
+      [['start_param', invToken]]
+    );
+    const secondUserRes = await callWorker('POST', '/api/auth/tma-session', {
+      headers: { 'X-Telegram-Init-Data': secondUserInit },
+      body: {},
+    });
+    assert.equal(secondUserRes.status, 403, 'Outsider must be rejected on spent invite');
+
+    // Already-active user re-clicking spent invite via /api/auth/tma-session -> 200 OK
+    const activeRepeatInit = await buildSignedInitData(
+      AUTH_BOT_TOKEN,
+      { id: invitedUserId, first_name: 'InvitedUser' },
+      nowSec + 2,
+      [['start_param', invToken]]
+    );
+    const activeRepeatRes = await callWorker('POST', '/api/auth/tma-session', {
+      headers: { 'X-Telegram-Init-Data': activeRepeatInit },
+      body: { invite_token: invToken },
+    });
+    assert.equal(activeRepeatRes.status, 200, 'Already-active user must log in normally on spent invite');
+    assert.equal(activeRepeatRes.json.ok, true);
+    assert.equal(activeRepeatRes.json.status, 'active');
+
+    // Already-active user re-clicking spent invite via /webhook /start inv_... -> 200 OK + already_active welcome
+    const tgBeforeHook = telegramCalls.length;
+    const hookRepeatRes = await callWorker('POST', '/webhook', {
+      headers: { 'X-Telegram-Bot-Api-Secret-Token': 'test-webhook-secret-v14' },
+      body: {
+        update_id: 88001,
+        message: {
+          message_id: 501,
+          from: { id: invitedUserId, is_bot: false, first_name: 'InvitedUser' },
+          chat: { id: invitedUserId, type: 'private' },
+          text: `/start ${invToken}`,
+        },
+      },
+    });
+    assert.equal(hookRepeatRes.status, 200);
+    assert.equal(hookRepeatRes.json.invite_redeemed, true, 'Webhook /start with spent invite must succeed for active user');
+    const lastTgMsg = telegramCalls.slice(tgBeforeHook).find((c) => c.url.includes('/sendMessage'));
+    assert.ok(lastTgMsg?.body?.reply_markup?.inline_keyboard?.[0]?.[0]?.web_app?.url, 'Active user must receive Mini-App button');
+    const invRowAfter = sqlite.prepare('SELECT used_count FROM invite_tokens WHERE token_hash = ?').get(invHash) as { used_count: number };
+    assert.equal(invRowAfter.used_count, 1, 'Active user must not increment invite used_count');
+
+    // 9b. Daily Cron Cleanup removes invite_tokens expired > 7d or revoked/exhausted > 7d, keeping fresh ones
+    const nowMs = Date.now();
+    const DAY_MS = 24 * 60 * 60 * 1000;
+    sqlite
+      .prepare(
+        "INSERT INTO invite_tokens (token_hash, label, max_uses, used_count, is_revoked, expires_at, created_at) VALUES (?, ?, 1, 0, 0, ?, ?)"
+      )
+      .run('hash_old_expired', 'OldExpired', nowMs - 10 * DAY_MS, nowMs - 12 * DAY_MS);
+    sqlite
+      .prepare(
+        "INSERT INTO invite_tokens (token_hash, label, max_uses, used_count, is_revoked, expires_at, created_at) VALUES (?, ?, 1, 0, 1, ?, ?)"
+      )
+      .run('hash_old_revoked', 'OldRevoked', nowMs + 5 * DAY_MS, nowMs - 9 * DAY_MS);
+    sqlite
+      .prepare(
+        "INSERT INTO invite_tokens (token_hash, label, max_uses, used_count, is_revoked, expires_at, created_at) VALUES (?, ?, 1, 0, 0, ?, ?)"
+      )
+      .run('hash_recent_expired', 'RecentExpired', nowMs - 2 * DAY_MS, nowMs - 3 * DAY_MS);
+
+    await workerScheduled({ scheduledTime: nowMs, forceCleanup: true }, env, {
+      waitUntil: (p) => pendingWaitUntils.push(p),
+    });
+    assert.equal(
+      sqlite.prepare('SELECT token_hash FROM invite_tokens WHERE token_hash = ?').get('hash_old_expired'),
+      undefined,
+      'Invite expired >7 days ago must be cleaned up by daily cron'
+    );
+    assert.equal(
+      sqlite.prepare('SELECT token_hash FROM invite_tokens WHERE token_hash = ?').get('hash_old_revoked'),
+      undefined,
+      'Revoked invite older than 7 days must be cleaned up by daily cron'
+    );
+    assert.ok(
+      sqlite.prepare('SELECT token_hash FROM invite_tokens WHERE token_hash = ?').get('hash_recent_expired'),
+      'Recently expired invite (<7d) must be retained'
+    );
+
+    // 9c. Encrypted 0-D1 KV Catalog Snapshot (/api/v1/admin/catalog/snapshot & /api/v1/catalog/snapshot)
+    const qBeforeSnapUnauth = d1.queryCount;
+    const unauthSnapRes = await callWorker('GET', '/api/v1/catalog/snapshot');
+    assert.equal(unauthSnapRes.status, 401, 'Unauthenticated snapshot request must fail with 401');
+    assert.equal(d1.queryCount - qBeforeSnapUnauth, 0, 'Unauthenticated snapshot must run 0 D1 queries');
+
+    // Reject plaintext/non-0x02 envelope upload
+    const badEnv = bytesToB64u(new Uint8Array(120).fill(0x7b)); // '{'
+    const badSnapUpload = await callWorker('POST', '/api/v1/admin/catalog/snapshot', {
+      adminSign: true,
+      body: { kind: 'part', file: 'tp-snap-0001.bin', envelope_b64u: badEnv },
+    });
+    assert.equal(badSnapUpload.status, 400);
+    assert.equal(badSnapUpload.json.error, 'SNAPSHOT_ENVELOPE_MUST_BE_0X02');
+
+    // Upload valid 0x02 part + manifest
+    const validSnapPartEnv = makeGcm02Envelope(4096, 77);
+    const validSnapSha = await sha256Hex(validSnapPartEnv);
+    const partUpRes = await callWorker('POST', '/api/v1/admin/catalog/snapshot', {
+      adminSign: true,
+      body: { kind: 'part', file: 'tp-snap-0001.bin', envelope_b64u: validSnapPartEnv, sha256: validSnapSha },
+    });
+    assert.equal(partUpRes.status, 200);
+    assert.equal(partUpRes.json.sha256, validSnapSha);
+
+    const manUpRes = await callWorker('POST', '/api/v1/admin/catalog/snapshot', {
+      adminSign: true,
+      body: {
+        kind: 'manifest',
+        manifest: {
+          version: 1,
+          envelope_version: '0x02',
+          key_version: 1,
+          snapshot_revision_id: 42,
+          db_epoch_id: 'ep_snap_kv',
+          total_items: 123,
+          parts: [{ file: 'tp-snap-0001.bin', sha256: validSnapSha, bytes: validSnapPartEnv.length, item_count: 123 }],
+        },
+      },
+    });
+    assert.equal(manUpRes.status, 200);
+
+    // Authenticated user fetches manifest & part from KV
+    const snapManRes = await callWorker('GET', '/api/v1/catalog/snapshot', {
+      headers: { Authorization: `Bearer ${invitedUserToken}` },
+    });
+    assert.equal(snapManRes.status, 200);
+    assert.equal(snapManRes.json.snapshot_revision_id, 42);
+    assert.equal(snapManRes.json.parts[0].file, 'tp-snap-0001.bin');
+
+    const manEtag = snapManRes.headers.get('etag') || '';
+    assert.ok(manEtag.includes('tp-snap-v1-42-1'));
+    const snap304Res = await callWorker('GET', '/api/v1/catalog/snapshot', {
+      headers: { Authorization: `Bearer ${invitedUserToken}`, 'If-None-Match': manEtag },
+    });
+    assert.equal(snap304Res.status, 304);
+
+    const snapPartRes = await callWorker('GET', '/api/v1/catalog/snapshot/tp-snap-0001.bin', {
+      headers: { Authorization: `Bearer ${invitedUserToken}` },
+    });
+    assert.equal(snapPartRes.status, 200);
+    assert.equal(snapPartRes.text, validSnapPartEnv);
+
+    const badPartNameRes = await callWorker('GET', '/api/v1/catalog/snapshot/..%2Fsecret.json', {
+      headers: { Authorization: `Bearer ${invitedUserToken}` },
+    });
+    assert.equal(badPartNameRes.status, 400);
+    assert.equal(badPartNameRes.json.error, 'INVALID_SNAPSHOT_PART');
+
+    console.log('[PASS] 9. Spent Invite (Active User), Daily Cron Invite Cleanup (>7d) & Authenticated KV Catalog Snapshot (/api/v1/catalog/snapshot)');
   }
 
   console.log('\nALL TELEPORT V1.4-FINAL WORKER-GUARDS & 0x02-PAIRING TESTS PASSED');

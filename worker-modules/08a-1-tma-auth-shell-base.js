@@ -519,6 +519,90 @@
     }
   }
 
+  // Kurzzeitiger, DB-gebundener VIP-Cache für TelePort-V1-Katalog-Key-Besitzer (kein globales Boolean, WeakMap pro D1-Instanz)
+  const tpV1CatalogKeyVipCache = new WeakMap();
+  const TP_V1_CATALOG_KEY_VIP_CACHE_TTL_MS = 15000;
+  const TP_V1_CATALOG_KEY_VIP_CACHE_MAX = 512;
+
+  function tpV1InvalidateCatalogKeyVipCache(rawDb, userHash = "") {
+    if (!rawDb || typeof rawDb !== "object") return;
+    const perDb = tpV1CatalogKeyVipCache.get(rawDb);
+    if (!perDb) return;
+    const cleanHash = String(userHash || "").trim();
+    if (!cleanHash) {
+      perDb.clear();
+      return;
+    }
+    perDb.delete(cleanHash);
+  }
+
+  // Serverseitige Zero-Knowledge-VIP-Ableitung:
+  // Jeder aktive TelePort-V1-Nutzer mit aktivem Katalog-Key-Envelope (oder V1-Admin-Rolle) ist automatisch VIP.
+  // Niemals client-seitige Flags vertrauen und niemals users.is_vip in D1 dauerhaft mutieren (damit Revoke sofort wirkt).
+  async function tpV1CheckUserHasCatalogKeyVip(env, telegramId) {
+    const cleanTgId = String(telegramId || "").trim();
+    if (!cleanTgId || !/^\d{1,20}$/.test(cleanTgId)) return false;
+    if (typeof getRawD1Binding !== "function" || typeof tpV1ComputeUserHash !== "function") return false;
+    const rawDb = getRawD1Binding(env);
+    if (!rawDb) return false;
+    let userHash = "";
+    try {
+      userHash = await tpV1ComputeUserHash(env, cleanTgId);
+    } catch {
+      return false;
+    }
+    if (!userHash) return false;
+
+    const now = Date.now();
+    let perDb = tpV1CatalogKeyVipCache.get(rawDb);
+    if (!perDb) {
+      perDb = new Map();
+      tpV1CatalogKeyVipCache.set(rawDb, perDb);
+    }
+    const cached = perDb.get(userHash);
+    if (cached && cached.exp > now) {
+      return cached.hasKey;
+    }
+    if (cached) {
+      perDb.delete(userHash);
+    }
+
+    let hasKey = false;
+    try {
+      if (typeof countD1Subrequest === "function") countD1Subrequest();
+      const row = await rawDb
+        .prepare(
+          "SELECT 1 AS has_key FROM allowed_users u WHERE u.user_hash = ?1 AND u.status = 'active' AND (u.role = 'admin' OR EXISTS (SELECT 1 FROM key_envelopes k WHERE k.user_hash = u.user_hash AND k.status = 'active')) LIMIT 1"
+        )
+        .bind(userHash)
+        .first();
+      hasKey = Boolean(row && Number(row.has_key || 0) === 1);
+    } catch {
+      return false;
+    }
+
+    if (perDb.size >= TP_V1_CATALOG_KEY_VIP_CACHE_MAX) {
+      const oldestKey = perDb.keys().next().value;
+      if (oldestKey !== undefined) perDb.delete(oldestKey);
+    }
+    perDb.set(userHash, { hasKey, exp: now + TP_V1_CATALOG_KEY_VIP_CACHE_TTL_MS });
+    return hasKey;
+  }
+
+  async function applyCatalogKeyVipToUserProfile(env, userProfile) {
+    if (!userProfile || typeof userProfile !== "object") return userProfile;
+    if (userProfile.isVip || userProfile.isAdmin) return userProfile;
+    const tgId = String(userProfile.telegramId || userProfile.telegram_id || "").trim();
+    if (!tgId) return userProfile;
+    const hasCatalogKey = await tpV1CheckUserHasCatalogKeyVip(env, tgId);
+    if (!hasCatalogKey) return userProfile;
+    return {
+      ...userProfile,
+      isVip: true,
+      catalogKeyVip: true
+    };
+  }
+
   // Zentrale Auth-Weiche für alle TMA-Requests:
   // 1. Prüft gültiges Session-Token (Authorization: Bearer ...)
   // 2. Oder prüft kryptografisch signiertes Telegram initData (X-Telegram-Init-Data)
@@ -558,7 +642,7 @@
         // Nur ohne aktives D1 (KV-/Sandbox-Modus) dürfen Token-Flags als Fallback dienen.
         // Ist D1 aktiv und der Nutzer existiert dort nicht mehr, keine alten Privilegien aus dem Token wiederherstellen (env.ADMIN_IDS bleibt via formatUserRowForClient erhalten).
         const allowTokenRoleFallback = !hasD1;
-        const userProfile = formatUserRowForClient(
+        let userProfile = formatUserRowForClient(
           dbRow || {
             telegram_id: verifiedToken.telegramId,
             tg_username: verifiedToken.tgUsername || "",
@@ -570,6 +654,7 @@
         );
         if (userProfile && !dbRow && allowTokenRoleFallback && verifiedToken.isAdmin) userProfile.isAdmin = true;
         if (userProfile && !dbRow && allowTokenRoleFallback && verifiedToken.isVip) userProfile.isVip = true;
+        userProfile = await applyCatalogKeyVipToUserProfile(env, userProfile);
         return {
           isAuthenticated: true,
           isGuest: false,
@@ -589,7 +674,7 @@
     if (rawInitData) {
       const verifiedInit = await verifyTelegramInitDataHmac(rawInitData, effectiveBotToken, env);
       if (verifiedInit.ok && verifiedInit.user) {
-        const userProfile = await upsertTelegramUserInD1(env, verifiedInit.user);
+        const userProfile = await applyCatalogKeyVipToUserProfile(env, await upsertTelegramUserInD1(env, verifiedInit.user));
         return {
           isAuthenticated: true,
           isGuest: false,
@@ -617,7 +702,7 @@
         const launchLookup = await getUserByTelegramIdFromD1(env, verifiedLaunch.chatId, false, { returnErrorMeta: true }).catch(() => ({ row: null, d1ReadFailed: hasD1Launch }));
         const existingRow = launchLookup?.row || null;
         const launchD1Failed = Boolean(hasD1Launch && !existingRow && launchLookup?.d1ReadFailed);
-        const userProfile = (existingRow && existingRow.telegram_id)
+        const rawUserProfile = (existingRow && existingRow.telegram_id)
           ? formatUserRowForClient(existingRow, env)
           : launchD1Failed
             ? formatUserRowForClient({
@@ -633,6 +718,7 @@
                 last_name: "",
                 username: ""
               });
+        const userProfile = await applyCatalogKeyVipToUserProfile(env, rawUserProfile);
         return {
           isAuthenticated: true,
           isGuest: false,

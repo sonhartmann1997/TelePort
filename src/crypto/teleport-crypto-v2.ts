@@ -1430,3 +1430,1560 @@ export function decodeInviteBundleTpKey1(rawInput: string): TpKey1InviteBundle {
   };
 }
 
+// ============================================================================
+// 7. 80-Bit VIP Access Code (Crockford Base32, CONTRACT.md §8.1)
+// ============================================================================
+
+export const CROCKFORD_BASE32_ALPHABET = '0123456789ABCDEFGHJKMNPQRSTVWXYZ';
+export const VIP_INVITE_CODE_BYTES = 10; // 80 bits
+export const VIP_INVITE_CODE_LENGTH = 16; // 16 * 5 = 80 bits
+export const WELCOME_PBKDF2_ITERATIONS = 310_000;
+export const WELCOME_ENVELOPE_SCHEMA_V1 = 1;
+export const ESCROW_ENVELOPE_BYTES_V1 = 1 + 32 + GCM_SALT_BYTES + GCM_NONCE_BYTES + GCM_KCOMMIT_BYTES + 32 + GCM_TAG_BYTES; // 125 B
+
+const CROCKFORD_CHAR_TO_VAL: Record<string, number> = (() => {
+  const map: Record<string, number> = Object.create(null);
+  for (let i = 0; i < CROCKFORD_BASE32_ALPHABET.length; i++) {
+    map[CROCKFORD_BASE32_ALPHABET[i]] = i;
+  }
+  return map;
+})();
+
+const POSITIVE_INT_KEY_REGEX = /^[1-9][0-9]*$/;
+const RECOVERY_PIN4_REGEX = /^\d{4}$/;
+
+function isAllZeroBytes(bytes: Uint8Array): boolean {
+  let acc = 0;
+  for (let i = 0; i < bytes.byteLength; i++) {
+    acc |= bytes[i];
+  }
+  return acc === 0;
+}
+
+function assertNonZeroKey32(bytes: Uint8Array, label = 'key'): void {
+  assertRawKeyBytes32(bytes, label);
+  if (isAllZeroBytes(bytes)) {
+    throw new Error(`INVALID_ALL_ZERO_KEY:${label}`);
+  }
+}
+
+function decodeNonZeroKey32B64u(b64u: string, label = 'key'): Uint8Array {
+  const raw = decodeRawPublicKey32(b64u, label);
+  if (isAllZeroBytes(raw)) {
+    raw.fill(0);
+    throw new Error(`INVALID_ALL_ZERO_KEY:${label}`);
+  }
+  return raw;
+}
+
+function assertPositiveSafeVersion(version: number, label = 'key_version'): number {
+  if (typeof version !== 'number' || !Number.isSafeInteger(version) || version < 1) {
+    throw new Error(`INVALID_${label.toUpperCase()}`);
+  }
+  return version;
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
+function validateAppKeysRecord(
+  appKeysRaw: unknown,
+  activeVersionRaw: unknown
+): { app_keys: Record<string, string>; active_app_key_version: number } {
+  if (!isPlainRecord(appKeysRaw)) {
+    throw new Error('APP_KEYS_INVALID_OBJECT');
+  }
+  const rawKeys = Object.keys(appKeysRaw);
+  if (rawKeys.length === 0) {
+    throw new Error('APP_KEYS_EMPTY');
+  }
+  const numericEntries: Array<{ version: number; keyB64u: string }> = [];
+  for (const k of rawKeys) {
+    if (!POSITIVE_INT_KEY_REGEX.test(k)) {
+      throw new Error(`APP_KEYS_INVALID_VERSION_KEY:${k}`);
+    }
+    const ver = Number(k);
+    assertPositiveSafeVersion(ver, 'app_key_version');
+    const val = appKeysRaw[k];
+    if (typeof val !== 'string') {
+      throw new Error(`APP_KEYS_INVALID_KEY_TYPE:${k}`);
+    }
+    const cleanVal = val.trim();
+    const decoded = decodeNonZeroKey32B64u(cleanVal, `app_keys[${k}]`);
+    decoded.fill(0);
+    numericEntries.push({ version: ver, keyB64u: cleanVal });
+  }
+  numericEntries.sort((a, b) => a.version - b.version);
+
+  const activeVersion = assertPositiveSafeVersion(activeVersionRaw as number, 'active_app_key_version');
+  const app_keys: Record<string, string> = {};
+  let hasActive = false;
+  for (const entry of numericEntries) {
+    app_keys[String(entry.version)] = entry.keyB64u;
+    if (entry.version === activeVersion) {
+      hasActive = true;
+    }
+  }
+  if (!hasActive) {
+    throw new Error('ACTIVE_APP_KEY_VERSION_MISSING');
+  }
+  return { app_keys, active_app_key_version: activeVersion };
+}
+
+async function pbkdf2Sha256(
+  passwordBytes: Uint8Array,
+  saltBytes: Uint8Array,
+  iterations: number,
+  lengthBytes: number
+): Promise<Uint8Array> {
+  if (passwordBytes.byteLength === 0) {
+    throw new Error('PBKDF2_EMPTY_PASSWORD');
+  }
+  if (saltBytes.byteLength === 0) {
+    throw new Error('PBKDF2_EMPTY_SALT');
+  }
+  if (!Number.isSafeInteger(iterations) || iterations < 1) {
+    throw new Error('PBKDF2_INVALID_ITERATIONS');
+  }
+  if (!Number.isSafeInteger(lengthBytes) || lengthBytes < 1) {
+    throw new Error('PBKDF2_INVALID_LENGTH');
+  }
+  const baseKey = await withExactSecretBuffer(passwordBytes, (passBuf) =>
+    crypto.subtle.importKey('raw', passBuf, 'PBKDF2', false, ['deriveBits'])
+  );
+  const bits = await crypto.subtle.deriveBits(
+    {
+      name: 'PBKDF2',
+      hash: 'SHA-256',
+      salt: toArrayBuffer(saltBytes),
+      iterations,
+    },
+    baseKey,
+    lengthBytes * 8
+  );
+  return new Uint8Array(bits);
+}
+
+/**
+ * Encodes exactly 10 bytes (80 bits) into Crockford Base32 (`XXXX-XXXX-XXXX-XXXX`),
+ * MSB-first 5-bit groups without ambiguous characters (I, L, O, U).
+ */
+export function encodeVipInviteCode16FromBytes(bytes10: Uint8Array): string {
+  if (bytes10.byteLength !== VIP_INVITE_CODE_BYTES) {
+    throw new Error(`Invalid VIP invite byte length: expected ${VIP_INVITE_CODE_BYTES}, got ${bytes10.byteLength}`);
+  }
+  let raw16 = '';
+  for (let block = 0; block < 2; block++) {
+    const o = block * 5;
+    const b0 = bytes10[o];
+    const b1 = bytes10[o + 1];
+    const b2 = bytes10[o + 2];
+    const b3 = bytes10[o + 3];
+    const b4 = bytes10[o + 4];
+    raw16 += CROCKFORD_BASE32_ALPHABET[(b0 >>> 3) & 0x1f];
+    raw16 += CROCKFORD_BASE32_ALPHABET[((b0 & 0x07) << 2) | ((b1 >>> 6) & 0x03)];
+    raw16 += CROCKFORD_BASE32_ALPHABET[(b1 >>> 1) & 0x1f];
+    raw16 += CROCKFORD_BASE32_ALPHABET[((b1 & 0x01) << 4) | ((b2 >>> 4) & 0x0f)];
+    raw16 += CROCKFORD_BASE32_ALPHABET[((b2 & 0x0f) << 1) | ((b3 >>> 7) & 0x01)];
+    raw16 += CROCKFORD_BASE32_ALPHABET[(b3 >>> 2) & 0x1f];
+    raw16 += CROCKFORD_BASE32_ALPHABET[((b3 & 0x03) << 3) | ((b4 >>> 5) & 0x07)];
+    raw16 += CROCKFORD_BASE32_ALPHABET[b4 & 0x1f];
+  }
+  return `${raw16.slice(0, 4)}-${raw16.slice(4, 8)}-${raw16.slice(8, 12)}-${raw16.slice(12, 16)}`;
+}
+
+/**
+ * Generates an 80-bit cryptographically random VIP invite code formatted as `XXXX-XXXX-XXXX-XXXX`.
+ */
+export function generateVipInviteCode16(): string {
+  const rnd = crypto.getRandomValues(new Uint8Array(VIP_INVITE_CODE_BYTES));
+  try {
+    return encodeVipInviteCode16FromBytes(rnd);
+  } finally {
+    rnd.fill(0);
+  }
+}
+
+/**
+ * Normalizes a human-entered 16-char Crockford Base32 VIP access code:
+ * - Strips whitespace and hyphens (ASCII + Unicode dashes)
+ * - Uppercases
+ * - Maps O/o -> 0 and I/i/L/l -> 1
+ * - Rejects U and any non-Crockford character, enforces exact 16-character length.
+ * Returns the canonical 16-character string (used as KDF input).
+ */
+export function normalizeVipInviteCode16(input: string): string {
+  if (typeof input !== 'string') {
+    throw new Error('VIP_CODE_INVALID_TYPE');
+  }
+  const stripped = input
+    .replace(/[\s\u2010-\u2015\u2212-]+/g, '')
+    .toUpperCase()
+    .replace(/O/g, '0')
+    .replace(/[IL]/g, '1');
+  if (stripped.length !== VIP_INVITE_CODE_LENGTH) {
+    throw new Error('VIP_CODE_INVALID_LENGTH');
+  }
+  for (let i = 0; i < stripped.length; i++) {
+    if (CROCKFORD_CHAR_TO_VAL[stripped[i]] === undefined) {
+      throw new Error('VIP_CODE_INVALID_CHARS');
+    }
+  }
+  return stripped;
+}
+
+/**
+ * Formats any valid VIP invite code into canonical `XXXX-XXXX-XXXX-XXXX` display form.
+ */
+export function formatVipInviteCode16(input: string): string {
+  const norm = normalizeVipInviteCode16(input);
+  return `${norm.slice(0, 4)}-${norm.slice(4, 8)}-${norm.slice(8, 12)}-${norm.slice(12, 16)}`;
+}
+
+/**
+ * Decodes a 16-character Crockford Base32 VIP invite code back to its exact 10 bytes (80 bits).
+ */
+export function decodeVipInviteCode16ToBytes(input: string): Uint8Array {
+  const norm = normalizeVipInviteCode16(input);
+  const out = new Uint8Array(VIP_INVITE_CODE_BYTES);
+  for (let block = 0; block < 2; block++) {
+    const c = block * 8;
+    const o = block * 5;
+    const v0 = CROCKFORD_CHAR_TO_VAL[norm[c]];
+    const v1 = CROCKFORD_CHAR_TO_VAL[norm[c + 1]];
+    const v2 = CROCKFORD_CHAR_TO_VAL[norm[c + 2]];
+    const v3 = CROCKFORD_CHAR_TO_VAL[norm[c + 3]];
+    const v4 = CROCKFORD_CHAR_TO_VAL[norm[c + 4]];
+    const v5 = CROCKFORD_CHAR_TO_VAL[norm[c + 5]];
+    const v6 = CROCKFORD_CHAR_TO_VAL[norm[c + 6]];
+    const v7 = CROCKFORD_CHAR_TO_VAL[norm[c + 7]];
+    out[o] = ((v0 << 3) | (v1 >>> 2)) & 0xff;
+    out[o + 1] = (((v1 & 0x03) << 6) | (v2 << 1) | (v3 >>> 4)) & 0xff;
+    out[o + 2] = (((v3 & 0x0f) << 4) | (v4 >>> 1)) & 0xff;
+    out[o + 3] = (((v4 & 0x01) << 7) | (v5 << 2) | (v6 >>> 3)) & 0xff;
+    out[o + 4] = (((v6 & 0x07) << 5) | v7) & 0xff;
+  }
+  return out;
+}
+
+// ============================================================================
+// 8. HKDF-Domain-Separation & VIP Welcome-Envelope V1 (CONTRACT.md §8.2-8.3)
+// ============================================================================
+
+export type WelcomeDeviceTier = 'leaf' | 'trusted';
+export type WelcomeRole = 'vip';
+
+export interface WelcomeEnvelopeKeyMaterial {
+  encKey: Uint8Array;
+  claimToken: Uint8Array;
+  claimTokenB64u: string;
+  claimTokenHash: Uint8Array;
+  claimTokenHashB64u: string;
+}
+
+export interface WelcomeEnvelopePayloadV1 {
+  schema: 1;
+  role: WelcomeRole;
+  device_tier: WelcomeDeviceTier;
+  app_keys: Record<string, string>;
+  active_app_key_version: number;
+  user_key_b64u: string;
+  user_psk_b64u?: string;
+  admin_ed25519_pubkey: string;
+  admin_escrow_x25519_pubkey?: string;
+  label_hint?: string;
+}
+
+export interface SealWelcomeEnvelopeResult {
+  envelopeB64u: string;
+  aadUtf8: string;
+  claimTokenHashB64u: string;
+}
+
+export function buildWelcomeEnvelopeAadV1(
+  inviteId: string,
+  deviceTier: WelcomeDeviceTier,
+  role: WelcomeRole = 'vip'
+): string {
+  assertValidContractId(inviteId, 'invite_id');
+  if (deviceTier !== 'leaf' && deviceTier !== 'trusted') {
+    throw new Error('WELCOME_INVALID_DEVICE_TIER');
+  }
+  if (role !== 'vip') {
+    throw new Error('WELCOME_INVALID_ROLE');
+  }
+  return `TP_WELCOME_AAD_V1:${inviteId}:${deviceTier}:${role}`;
+}
+
+/**
+ * Derives separated Welcome-Envelope V1 keys from an 80-bit VIP code + inviteId:
+ * 1. masterInviteKey = PBKDF2-HMAC-SHA256(UTF8(normalizeVipInviteCode16(code16)), UTF8("TP_WELCOME_V1:" + inviteId), 310000, 32)
+ * 2. encKey          = HKDF-SHA256(masterInviteKey, salt, UTF8("TP_WELCOME_ENC_V1"), 32)   [client-only!]
+ * 3. claimToken      = HKDF-SHA256(masterInviteKey, salt, UTF8("TP_WELCOME_CLAIM_V1"), 32)
+ * 4. claimTokenHash  = SHA-256(claimToken) -> claimTokenHashB64u                            [server verifier]
+ */
+export async function deriveWelcomeEnvelopeKeys(
+  code16: string,
+  inviteId: string
+): Promise<WelcomeEnvelopeKeyMaterial> {
+  const normalizedCode16 = normalizeVipInviteCode16(code16);
+  assertValidContractId(inviteId, 'invite_id');
+
+  const salt = utf8ToBytes(`TP_WELCOME_V1:${inviteId}`);
+  const codeBytes = utf8ToBytes(normalizedCode16);
+  let masterInviteKey: Uint8Array | null = null;
+  let encKey: Uint8Array | null = null;
+  let claimToken: Uint8Array | null = null;
+  let claimTokenHash: Uint8Array | null = null;
+  let succeeded = false;
+  try {
+    masterInviteKey = await pbkdf2Sha256(codeBytes, salt, WELCOME_PBKDF2_ITERATIONS, 32);
+    encKey = await hkdfSha256(masterInviteKey, salt, utf8ToBytes('TP_WELCOME_ENC_V1'), 32);
+    claimToken = await hkdfSha256(masterInviteKey, salt, utf8ToBytes('TP_WELCOME_CLAIM_V1'), 32);
+    claimTokenHash = await sha256(claimToken);
+    const claimTokenB64u = bytesToBase64Url(claimToken);
+    const claimTokenHashB64u = bytesToBase64Url(claimTokenHash);
+    succeeded = true;
+    return {
+      encKey,
+      claimToken,
+      claimTokenB64u,
+      claimTokenHash,
+      claimTokenHashB64u,
+    };
+  } finally {
+    codeBytes.fill(0);
+    if (masterInviteKey) masterInviteKey.fill(0);
+    if (!succeeded) {
+      if (encKey) encKey.fill(0);
+      if (claimToken) claimToken.fill(0);
+      if (claimTokenHash) claimTokenHash.fill(0);
+    }
+  }
+}
+
+function validateWelcomeEnvelopePayloadV1(raw: unknown): WelcomeEnvelopePayloadV1 {
+  if (!isPlainRecord(raw)) {
+    throw new Error('WELCOME_PAYLOAD_INVALID');
+  }
+  if (raw.schema !== WELCOME_ENVELOPE_SCHEMA_V1) {
+    throw new Error('WELCOME_PAYLOAD_UNSUPPORTED_SCHEMA');
+  }
+  if (raw.role !== 'vip') {
+    throw new Error('WELCOME_INVALID_ROLE');
+  }
+  const deviceTier = raw.device_tier;
+  if (deviceTier !== 'leaf' && deviceTier !== 'trusted') {
+    throw new Error('WELCOME_INVALID_DEVICE_TIER');
+  }
+
+  const { app_keys, active_app_key_version } = validateAppKeysRecord(raw.app_keys, raw.active_app_key_version);
+
+  if (typeof raw.user_key_b64u !== 'string') {
+    throw new Error('WELCOME_USER_KEY_MISSING');
+  }
+  const userKeyB64u = raw.user_key_b64u.trim();
+  const userKeyBytes = decodeNonZeroKey32B64u(userKeyB64u, 'user_key_b64u');
+  userKeyBytes.fill(0);
+
+  let userPskB64u: string | undefined;
+  if (deviceTier === 'leaf') {
+    if (raw.user_psk_b64u !== undefined) {
+      throw new Error('WELCOME_LEAF_MUST_NOT_CONTAIN_USER_PSK');
+    }
+  } else {
+    if (typeof raw.user_psk_b64u !== 'string' || !raw.user_psk_b64u.trim()) {
+      throw new Error('WELCOME_TRUSTED_REQUIRES_USER_PSK');
+    }
+    userPskB64u = raw.user_psk_b64u.trim();
+    const pskBytes = decodeNonZeroKey32B64u(userPskB64u, 'user_psk_b64u');
+    pskBytes.fill(0);
+  }
+
+  if (typeof raw.admin_ed25519_pubkey !== 'string') {
+    throw new Error('WELCOME_ADMIN_PUBKEY_MISSING');
+  }
+  const adminEd25519Pubkey = raw.admin_ed25519_pubkey.trim();
+  decodeEd25519PublicKey32(adminEd25519Pubkey, 'admin_ed25519_pubkey');
+
+  let adminEscrowX25519Pubkey: string | undefined;
+  if (raw.admin_escrow_x25519_pubkey !== undefined) {
+    if (typeof raw.admin_escrow_x25519_pubkey !== 'string') {
+      throw new Error('WELCOME_INVALID_ESCROW_PUBKEY');
+    }
+    adminEscrowX25519Pubkey = raw.admin_escrow_x25519_pubkey.trim();
+    decodeX25519PublicKey32(adminEscrowX25519Pubkey, 'admin_escrow_x25519_pubkey');
+    if (adminEscrowX25519Pubkey === adminEd25519Pubkey) {
+      throw new Error('ESCROW_KEY_SEPARATION_VIOLATION');
+    }
+  }
+
+  let labelHint: string | undefined;
+  if (raw.label_hint !== undefined) {
+    if (typeof raw.label_hint !== 'string') {
+      throw new Error('WELCOME_INVALID_LABEL_HINT');
+    }
+    const cleanHint = raw.label_hint.trim();
+    if (cleanHint.length === 0 || cleanHint.length > 128 || /[\x00-\x1f\x7f]/.test(cleanHint)) {
+      throw new Error('WELCOME_INVALID_LABEL_HINT');
+    }
+    labelHint = cleanHint;
+  }
+
+  const canonical: WelcomeEnvelopePayloadV1 = {
+    schema: 1,
+    role: 'vip',
+    device_tier: deviceTier,
+    app_keys,
+    active_app_key_version,
+    user_key_b64u: userKeyB64u,
+    ...(userPskB64u !== undefined ? { user_psk_b64u: userPskB64u } : {}),
+    admin_ed25519_pubkey: adminEd25519Pubkey,
+    ...(adminEscrowX25519Pubkey !== undefined ? { admin_escrow_x25519_pubkey: adminEscrowX25519Pubkey } : {}),
+    ...(labelHint !== undefined ? { label_hint: labelHint } : {}),
+  };
+  return canonical;
+}
+
+/**
+ * Seals a VIP Welcome-Envelope V1 (`0x02`-GCM, 1024-B bucket padding, canonical AAD)
+ * carrying the complete keyring bundle + authenticated TOFU `admin_ed25519_pubkey`.
+ */
+export async function sealWelcomeEnvelopeV1(params: {
+  code16: string;
+  inviteId: string;
+  payload: WelcomeEnvelopePayloadV1;
+  deterministic?: { salt16?: Uint8Array; nonce12?: Uint8Array };
+}): Promise<SealWelcomeEnvelopeResult> {
+  const canonical = validateWelcomeEnvelopePayloadV1(params.payload);
+  const aadUtf8 = buildWelcomeEnvelopeAadV1(params.inviteId, canonical.device_tier, canonical.role);
+  const derived = await deriveWelcomeEnvelopeKeys(params.code16, params.inviteId);
+  try {
+    const envelopeB64u = await encryptGcmV2Envelope(
+      JSON.stringify(canonical),
+      derived.encKey,
+      aadUtf8,
+      BUCKET_SIZE_CATALOG,
+      params.deterministic
+    );
+    return {
+      envelopeB64u,
+      aadUtf8,
+      claimTokenHashB64u: derived.claimTokenHashB64u,
+    };
+  } finally {
+    derived.encKey.fill(0);
+    derived.claimToken.fill(0);
+    derived.claimTokenHash.fill(0);
+  }
+}
+
+/**
+ * Opens and strictly validates a VIP Welcome-Envelope V1 (`0x02`-GCM, 1024-B bucket).
+ * Verifies canonical AAD binding (`inviteId`, `deviceTier`, `role`), Leaf `user_psk` isolation,
+ * and TOFU `admin_ed25519_pubkey` validity.
+ */
+export async function openWelcomeEnvelopeV1(params: {
+  envelopeB64u: string;
+  code16: string;
+  inviteId: string;
+  expectedDeviceTier: WelcomeDeviceTier;
+  expectedRole?: WelcomeRole;
+}): Promise<WelcomeEnvelopePayloadV1> {
+  const expectedRole: WelcomeRole = params.expectedRole ?? 'vip';
+  const aadUtf8 = buildWelcomeEnvelopeAadV1(params.inviteId, params.expectedDeviceTier, expectedRole);
+  const derived = await deriveWelcomeEnvelopeKeys(params.code16, params.inviteId);
+  try {
+    const jsonStr = await decryptGcmV2Envelope(
+      params.envelopeB64u,
+      derived.encKey,
+      aadUtf8,
+      BUCKET_SIZE_CATALOG,
+      64 * 1024
+    );
+    let parsedRaw: unknown;
+    try {
+      parsedRaw = JSON.parse(jsonStr);
+    } catch {
+      throw new Error('WELCOME_PAYLOAD_INVALID_JSON');
+    }
+    const validated = validateWelcomeEnvelopePayloadV1(parsedRaw);
+    if (validated.device_tier !== params.expectedDeviceTier) {
+      throw new Error('WELCOME_DEVICE_TIER_MISMATCH');
+    }
+    if (validated.role !== expectedRole) {
+      throw new Error('WELCOME_ROLE_MISMATCH');
+    }
+    return validated;
+  } finally {
+    derived.encKey.fill(0);
+    derived.claimToken.fill(0);
+    derived.claimTokenHash.fill(0);
+  }
+}
+
+// ============================================================================
+// 9. Multi-Version App-Key KeyringMap (v1..vN, CONTRACT.md §8.4)
+// ============================================================================
+
+/**
+ * Stores historical and active `app_key` versions (`v1..vN`) alongside `activeVersion`.
+ * Decrypts historical D1 rows by their stored `key_version` without mass re-encryption;
+ * all new writes always use `activeVersion`.
+ */
+export class KeyringMap {
+  private readonly keys = new Map<number, Uint8Array>();
+  private activeVersionValue = 0;
+
+  constructor(
+    initialKeys?: Record<number | string, Uint8Array | string> | Map<number, Uint8Array>,
+    activeVersion?: number
+  ) {
+    if (initialKeys instanceof Map) {
+      for (const [ver, keyBytes] of initialKeys.entries()) {
+        this.addKey(ver, keyBytes, false);
+      }
+    } else if (initialKeys !== undefined) {
+      if (!isPlainRecord(initialKeys)) {
+        throw new Error('KEYRING_INVALID_INITIAL_KEYS');
+      }
+      for (const [rawVer, keyVal] of Object.entries(initialKeys)) {
+        if (!POSITIVE_INT_KEY_REGEX.test(rawVer)) {
+          throw new Error(`KEYRING_INVALID_VERSION_KEY:${rawVer}`);
+        }
+        this.addKey(Number(rawVer), keyVal, false);
+      }
+    }
+
+    if (activeVersion !== undefined) {
+      this.setActiveVersion(activeVersion);
+    } else if (this.keys.size > 0) {
+      const versions = this.listVersions();
+      this.activeVersionValue = versions[versions.length - 1];
+    }
+  }
+
+  static fromBase64UrlRecord(appKeys: Record<string, string>, activeVersion?: number): KeyringMap {
+    const validated = validateAppKeysRecord(
+      appKeys,
+      activeVersion ?? Math.max(...Object.keys(appKeys).map((k) => Number(k)))
+    );
+    return new KeyringMap(validated.app_keys, validated.active_app_key_version);
+  }
+
+  get activeVersion(): number {
+    if (this.activeVersionValue < 1 || !this.keys.has(this.activeVersionValue)) {
+      throw new Error('KEYRING_EMPTY');
+    }
+    return this.activeVersionValue;
+  }
+
+  get size(): number {
+    return this.keys.size;
+  }
+
+  listVersions(): number[] {
+    return Array.from(this.keys.keys()).sort((a, b) => a - b);
+  }
+
+  hasVersion(version: number): boolean {
+    if (!Number.isSafeInteger(version) || version < 1) return false;
+    return this.keys.has(version);
+  }
+
+  addKey(version: number, keyBytesOrB64u: Uint8Array | string, setAsActive = false): void {
+    const ver = assertPositiveSafeVersion(version, 'key_version');
+    let copy: Uint8Array;
+    if (typeof keyBytesOrB64u === 'string') {
+      copy = decodeNonZeroKey32B64u(keyBytesOrB64u.trim(), `app_key_v${ver}`);
+    } else {
+      assertNonZeroKey32(keyBytesOrB64u, `app_key_v${ver}`);
+      copy = keyBytesOrB64u.slice();
+    }
+    const existing = this.keys.get(ver);
+    if (existing) {
+      existing.fill(0);
+    }
+    this.keys.set(ver, copy);
+    if (setAsActive || this.activeVersionValue === 0) {
+      this.activeVersionValue = ver;
+    }
+  }
+
+  setActiveVersion(version: number): void {
+    const ver = assertPositiveSafeVersion(version, 'active_version');
+    if (!this.keys.has(ver)) {
+      throw new Error(`KEYRING_VERSION_NOT_FOUND:${ver}`);
+    }
+    this.activeVersionValue = ver;
+  }
+
+  /**
+   * Adds a strictly newer key version and promotes it to `activeVersion`,
+   * preserving all previous versions (`v1..vN-1`) for read compatibility.
+   */
+  rotateKey(newVersion: number, newKeyBytesOrB64u: Uint8Array | string): void {
+    const ver = assertPositiveSafeVersion(newVersion, 'new_key_version');
+    if (this.activeVersionValue > 0 && ver <= this.activeVersionValue) {
+      throw new Error('KEYRING_ROTATION_MUST_INCREASE_VERSION');
+    }
+    this.addKey(ver, newKeyBytesOrB64u, true);
+  }
+
+  getKey(version: number): Uint8Array {
+    const ver = assertPositiveSafeVersion(version, 'key_version');
+    const found = this.keys.get(ver);
+    if (!found) {
+      throw new Error(`KEYRING_VERSION_NOT_FOUND:${ver}`);
+    }
+    return found.slice();
+  }
+
+  getActiveKey(): { version: number; keyBytes: Uint8Array } {
+    const ver = this.activeVersion;
+    return {
+      version: ver,
+      keyBytes: this.getKey(ver),
+    };
+  }
+
+  toRecord(): Record<number, Uint8Array> {
+    const out: Record<number, Uint8Array> = {};
+    for (const ver of this.listVersions()) {
+      out[ver] = this.getKey(ver);
+    }
+    return out;
+  }
+
+  toBase64UrlRecord(): { app_keys: Record<string, string>; active_app_key_version: number } {
+    const activeVer = this.activeVersion;
+    const app_keys: Record<string, string> = {};
+    for (const ver of this.listVersions()) {
+      const k = this.keys.get(ver)!;
+      app_keys[String(ver)] = bytesToBase64Url(k);
+    }
+    return { app_keys, active_app_key_version: activeVer };
+  }
+
+  /**
+   * Encrypts a new entry strictly using `activeVersion`.
+   */
+  async encryptForActiveVersion(params: {
+    plaintextUtf8: string;
+    buildAad: (keyVersion: number) => string;
+    bucketSize?: number;
+    deterministic?: { salt16?: Uint8Array; nonce12?: Uint8Array };
+  }): Promise<{ keyVersion: number; envelopeB64u: string; aadUtf8: string }> {
+    const { version, keyBytes } = this.getActiveKey();
+    try {
+      const aadUtf8 = params.buildAad(version);
+      const envelopeB64u = await encryptGcmV2Envelope(
+        params.plaintextUtf8,
+        keyBytes,
+        aadUtf8,
+        params.bucketSize ?? BUCKET_SIZE_CATALOG,
+        params.deterministic
+      );
+      return { keyVersion: version, envelopeB64u, aadUtf8 };
+    } finally {
+      keyBytes.fill(0);
+    }
+  }
+
+  /**
+   * Decrypts a historical or current entry using its stored `keyVersion` (`v1..vN`).
+   */
+  async decryptForVersion(params: {
+    envelopeB64u: string;
+    keyVersion: number;
+    aadUtf8: string;
+    bucketSize?: number;
+    maxInflateBytes?: number;
+  }): Promise<string> {
+    const keyBytes = this.getKey(params.keyVersion);
+    try {
+      return await decryptGcmV2Envelope(
+        params.envelopeB64u,
+        keyBytes,
+        params.aadUtf8,
+        params.bucketSize ?? BUCKET_SIZE_CATALOG,
+        params.maxInflateBytes ?? 512 * 1024
+      );
+    } finally {
+      keyBytes.fill(0);
+    }
+  }
+
+  destroy(): void {
+    for (const buf of this.keys.values()) {
+      buf.fill(0);
+    }
+    this.keys.clear();
+    this.activeVersionValue = 0;
+  }
+}
+
+// ============================================================================
+// 10. Deterministic 3-Symbol Visual SAS (32^3 = 32,768, CONTRACT.md §8.5)
+// ============================================================================
+
+export interface VisualSasSymbol {
+  readonly index: number;
+  readonly emoji: string;
+  readonly word: string;
+  readonly label: string;
+}
+
+export interface VisualSas3Result {
+  indices: [number, number, number];
+  symbols: [VisualSasSymbol, VisualSasSymbol, VisualSasSymbol];
+  display: string;
+  digestHex: string;
+}
+
+const RAW_VISUAL_SAS_ENTRIES: ReadonlyArray<readonly [string, string]> = [
+  ['☀️', 'Sonne'],
+  ['🚲', 'Fahrrad'],
+  ['🌲', 'Baum'],
+  ['⚓', 'Anker'],
+  ['🏠', 'Haus'],
+  ['🔑', 'Schlüssel'],
+  ['🎸', 'Gitarre'],
+  ['⛵', 'Schiff'],
+  ['🌙', 'Mond'],
+  ['⭐', 'Stern'],
+  ['🔥', 'Feuer'],
+  ['☔', 'Schirm'],
+  ['🍎', 'Apfel'],
+  ['☕', 'Kaffee'],
+  ['⏰', 'Wecker'],
+  ['📖', 'Buch'],
+  ['🔔', 'Glocke'],
+  ['📷', 'Kamera'],
+  ['🚂', 'Zug'],
+  ['🚀', 'Rakete'],
+  ['👑', 'Krone'],
+  ['💎', 'Diamant'],
+  ['🎈', 'Ballon'],
+  ['🎁', 'Geschenk'],
+  ['⚽', 'Ball'],
+  ['🌻', 'Blume'],
+  ['🐟', 'Fisch'],
+  ['🐱', 'Katze'],
+  ['🐶', 'Hund'],
+  ['🐝', 'Biene'],
+  ['🐸', 'Frosch'],
+  ['⛺', 'Zelt'],
+] as const;
+
+export const VISUAL_SAS_SYMBOLS_32: readonly VisualSasSymbol[] = Object.freeze(
+  RAW_VISUAL_SAS_ENTRIES.map(([emoji, word], index) =>
+    Object.freeze({
+      index,
+      emoji,
+      word,
+      label: `${emoji} ${word}`,
+    })
+  )
+);
+
+/**
+ * Deterministically maps arbitrary bytes or a UTF-8 string via SHA-256 to 3 distinct-shape,
+ * colorblind-safe symbols (first 15 bits MSB-first: 3 × 5 bits = 0..31 -> 32,768 combinations).
+ */
+export async function deriveVisualSas3(bytesOrString: Uint8Array | string): Promise<VisualSas3Result> {
+  let inputBytes: Uint8Array;
+  if (typeof bytesOrString === 'string') {
+    inputBytes = utf8ToBytes(bytesOrString);
+  } else if (bytesOrString instanceof Uint8Array) {
+    inputBytes = bytesOrString;
+  } else {
+    throw new Error('VISUAL_SAS_INVALID_INPUT');
+  }
+  const digest = await sha256(inputBytes);
+  const bits16 = (digest[0] << 8) | digest[1];
+  const idx0 = (bits16 >>> 11) & 0x1f;
+  const idx1 = (bits16 >>> 6) & 0x1f;
+  const idx2 = (bits16 >>> 1) & 0x1f;
+
+  const s0 = VISUAL_SAS_SYMBOLS_32[idx0];
+  const s1 = VISUAL_SAS_SYMBOLS_32[idx1];
+  const s2 = VISUAL_SAS_SYMBOLS_32[idx2];
+
+  return {
+    indices: [idx0, idx1, idx2],
+    symbols: [s0, s1, s2],
+    display: `${s0.label} · ${s1.label} · ${s2.label}`,
+    digestHex: bytesToHex(digest),
+  };
+}
+
+// ============================================================================
+// 11. Zero-Knowledge Recovery Primitives (CONTRACT.md §8.6-8.8)
+//     a) 2-Tresor-Split (2-of-2 XOR) + Recovery Vault V1
+//     b) Admin-Treuhänder (RFC-7748 X25519 User-Key Escrow V1)
+//     c) VIP-Clubkarte (256-Bit QR Secret or 16-Char Fallback + card_id)
+// ============================================================================
+
+export interface RecoverySecretSplit2of2 {
+  secret: Uint8Array;
+  partA: Uint8Array;
+  partAB64u: string;
+  partB: Uint8Array;
+  partBB64u: string;
+}
+
+export interface RecoveryPinAuthMaterial {
+  pinToken: Uint8Array;
+  pinTokenB64u: string;
+  pinTokenHash: Uint8Array;
+  pinTokenHashB64u: string;
+}
+
+export interface RecoveryVaultPayloadV1 {
+  schema: 1;
+  app_keys: Record<string, string>;
+  active_app_key_version: number;
+  user_key_b64u: string;
+  user_psk_b64u?: string;
+  admin_ed25519_pubkey: string;
+  admin_escrow_x25519_pubkey?: string;
+  created_at?: number;
+}
+
+/**
+ * Splits a 32-byte recovery secret into two 32-byte XOR shares:
+ * - `partA` (stored on Worker/D1, optionally gated by a rate-limited 4-digit PIN auth token)
+ * - `partB = secret XOR partA` (stored in Telegram CloudStorage)
+ * Neither D1 nor Telegram CloudStorage alone learns a single bit of `secret`.
+ */
+export function splitRecoverySecret2of2(
+  secret32?: Uint8Array,
+  deterministicPartA32?: Uint8Array
+): RecoverySecretSplit2of2 {
+  const secret = secret32 ? secret32.slice() : crypto.getRandomValues(new Uint8Array(RAW_KEY_BYTES));
+  assertNonZeroKey32(secret, 'recovery_secret');
+
+  let partA: Uint8Array;
+  if (deterministicPartA32) {
+    assertNonZeroKey32(deterministicPartA32, 'recovery_part_a');
+    partA = deterministicPartA32.slice();
+  } else {
+    const rndPartA = new Uint8Array(RAW_KEY_BYTES);
+    crypto.getRandomValues(rndPartA);
+    while (isAllZeroBytes(rndPartA) || timingSafeEqualBytes(rndPartA, secret)) {
+      crypto.getRandomValues(rndPartA);
+    }
+    partA = rndPartA;
+  }
+  const partB = new Uint8Array(RAW_KEY_BYTES);
+  for (let i = 0; i < RAW_KEY_BYTES; i++) {
+    partB[i] = secret[i] ^ partA[i];
+  }
+  if (isAllZeroBytes(partB)) {
+    secret.fill(0);
+    partA.fill(0);
+    throw new Error('RECOVERY_SPLIT_DEGENERATE_PART_B');
+  }
+  return {
+    secret,
+    partA,
+    partAB64u: bytesToBase64Url(partA),
+    partB,
+    partBB64u: bytesToBase64Url(partB),
+  };
+}
+
+/**
+ * Recombines `partA` (from D1) and `partB` (from Telegram CloudStorage) via XOR to restore the 32-byte recovery secret.
+ */
+export function combineRecoverySecret2of2(
+  partA: Uint8Array | string,
+  partB: Uint8Array | string
+): Uint8Array {
+  const aIsOwned = typeof partA === 'string';
+  const bIsOwned = typeof partB === 'string';
+  const aBytes = aIsOwned ? decodeNonZeroKey32B64u(partA.trim(), 'recovery_part_a') : partA;
+  const bBytes = bIsOwned ? decodeNonZeroKey32B64u(partB.trim(), 'recovery_part_b') : partB;
+  try {
+    assertNonZeroKey32(aBytes, 'recovery_part_a');
+    assertNonZeroKey32(bBytes, 'recovery_part_b');
+    const secret = new Uint8Array(RAW_KEY_BYTES);
+    for (let i = 0; i < RAW_KEY_BYTES; i++) {
+      secret[i] = aBytes[i] ^ bBytes[i];
+    }
+    if (isAllZeroBytes(secret)) {
+      throw new Error('RECOVERY_SPLIT_ALL_ZERO_SECRET');
+    }
+    return secret;
+  } finally {
+    if (aIsOwned) aBytes.fill(0);
+    if (bIsOwned) bBytes.fill(0);
+  }
+}
+
+/**
+ * Derives an optional 4-digit server-side guard token ONLY for rate-limited retrieval of `partA` from D1.
+ * NEVER used as a standalone encryption key (the vault is always encrypted with the full 256-bit `partA XOR partB`).
+ */
+export async function deriveRecoveryPinAuthTokenV1(
+  pin4: string,
+  userHash: string,
+  vaultId: string
+): Promise<RecoveryPinAuthMaterial> {
+  if (typeof pin4 !== 'string' || !RECOVERY_PIN4_REGEX.test(pin4)) {
+    throw new Error('RECOVERY_PIN_INVALID_FORMAT');
+  }
+  assertValidContractId(userHash, 'user_hash');
+  assertValidContractId(vaultId, 'vault_id');
+
+  const pinBytes = utf8ToBytes(pin4);
+  const salt = utf8ToBytes(`TP_RECOVERY_PIN_V1:${userHash}:${vaultId}`);
+  let pinToken: Uint8Array | null = null;
+  let pinTokenHash: Uint8Array | null = null;
+  let succeeded = false;
+  try {
+    pinToken = await pbkdf2Sha256(pinBytes, salt, WELCOME_PBKDF2_ITERATIONS, 32);
+    pinTokenHash = await sha256(pinToken);
+    const pinTokenB64u = bytesToBase64Url(pinToken);
+    const pinTokenHashB64u = bytesToBase64Url(pinTokenHash);
+    succeeded = true;
+    return { pinToken, pinTokenB64u, pinTokenHash, pinTokenHashB64u };
+  } finally {
+    pinBytes.fill(0);
+    if (!succeeded) {
+      if (pinToken) pinToken.fill(0);
+      if (pinTokenHash) pinTokenHash.fill(0);
+    }
+  }
+}
+
+export function buildRecoveryVaultAadV1(userHash: string, vaultVersion = 1): string {
+  assertValidContractId(userHash, 'user_hash');
+  const ver = assertPositiveSafeVersion(vaultVersion, 'vault_version');
+  return `TP_RECOVERY_VAULT_AAD_V1:${userHash}:${ver}`;
+}
+
+function validateRecoveryVaultPayloadV1(raw: unknown): RecoveryVaultPayloadV1 {
+  if (!isPlainRecord(raw)) {
+    throw new Error('RECOVERY_VAULT_PAYLOAD_INVALID');
+  }
+  if (raw.schema !== 1) {
+    throw new Error('RECOVERY_VAULT_UNSUPPORTED_SCHEMA');
+  }
+  const { app_keys, active_app_key_version } = validateAppKeysRecord(raw.app_keys, raw.active_app_key_version);
+
+  if (typeof raw.user_key_b64u !== 'string') {
+    throw new Error('RECOVERY_VAULT_USER_KEY_MISSING');
+  }
+  const userKeyB64u = raw.user_key_b64u.trim();
+  const ukBytes = decodeNonZeroKey32B64u(userKeyB64u, 'user_key_b64u');
+  ukBytes.fill(0);
+
+  let userPskB64u: string | undefined;
+  if (raw.user_psk_b64u !== undefined) {
+    if (typeof raw.user_psk_b64u !== 'string' || !raw.user_psk_b64u.trim()) {
+      throw new Error('RECOVERY_VAULT_INVALID_USER_PSK');
+    }
+    userPskB64u = raw.user_psk_b64u.trim();
+    const pskBytes = decodeNonZeroKey32B64u(userPskB64u, 'user_psk_b64u');
+    pskBytes.fill(0);
+  }
+
+  if (typeof raw.admin_ed25519_pubkey !== 'string') {
+    throw new Error('RECOVERY_VAULT_ADMIN_PUBKEY_MISSING');
+  }
+  const adminEd25519Pubkey = raw.admin_ed25519_pubkey.trim();
+  decodeEd25519PublicKey32(adminEd25519Pubkey, 'admin_ed25519_pubkey');
+
+  let adminEscrowX25519Pubkey: string | undefined;
+  if (raw.admin_escrow_x25519_pubkey !== undefined) {
+    if (typeof raw.admin_escrow_x25519_pubkey !== 'string') {
+      throw new Error('RECOVERY_VAULT_INVALID_ESCROW_PUBKEY');
+    }
+    adminEscrowX25519Pubkey = raw.admin_escrow_x25519_pubkey.trim();
+    decodeX25519PublicKey32(adminEscrowX25519Pubkey, 'admin_escrow_x25519_pubkey');
+    if (adminEscrowX25519Pubkey === adminEd25519Pubkey) {
+      throw new Error('ESCROW_KEY_SEPARATION_VIOLATION');
+    }
+  }
+
+  let createdAt: number | undefined;
+  if (raw.created_at !== undefined) {
+    if (typeof raw.created_at !== 'number' || !Number.isSafeInteger(raw.created_at) || raw.created_at < 0) {
+      throw new Error('RECOVERY_VAULT_INVALID_CREATED_AT');
+    }
+    createdAt = raw.created_at;
+  }
+
+  return {
+    schema: 1,
+    app_keys,
+    active_app_key_version,
+    user_key_b64u: userKeyB64u,
+    ...(userPskB64u !== undefined ? { user_psk_b64u: userPskB64u } : {}),
+    admin_ed25519_pubkey: adminEd25519Pubkey,
+    ...(adminEscrowX25519Pubkey !== undefined ? { admin_escrow_x25519_pubkey: adminEscrowX25519Pubkey } : {}),
+    ...(createdAt !== undefined ? { created_at: createdAt } : {}),
+  };
+}
+
+/**
+ * Seals the user's Recovery Vault V1 (`0x02`-GCM, 1024-B bucket) with the 32-byte `partA XOR partB` secret.
+ */
+export async function sealRecoveryVaultV1(params: {
+  recoverySecret32: Uint8Array;
+  userHash: string;
+  vaultVersion?: number;
+  payload: RecoveryVaultPayloadV1;
+  deterministic?: { salt16?: Uint8Array; nonce12?: Uint8Array };
+}): Promise<{ envelopeB64u: string; aadUtf8: string }> {
+  assertNonZeroKey32(params.recoverySecret32, 'recovery_secret');
+  const canonical = validateRecoveryVaultPayloadV1(params.payload);
+  const aadUtf8 = buildRecoveryVaultAadV1(params.userHash, params.vaultVersion ?? 1);
+  const envelopeB64u = await encryptGcmV2Envelope(
+    JSON.stringify(canonical),
+    params.recoverySecret32,
+    aadUtf8,
+    BUCKET_SIZE_CATALOG,
+    params.deterministic
+  );
+  return { envelopeB64u, aadUtf8 };
+}
+
+/**
+ * Opens and validates a Recovery Vault V1 sealed by `sealRecoveryVaultV1`.
+ */
+export async function openRecoveryVaultV1(params: {
+  envelopeB64u: string;
+  recoverySecret32: Uint8Array;
+  userHash: string;
+  vaultVersion?: number;
+}): Promise<RecoveryVaultPayloadV1> {
+  assertNonZeroKey32(params.recoverySecret32, 'recovery_secret');
+  const aadUtf8 = buildRecoveryVaultAadV1(params.userHash, params.vaultVersion ?? 1);
+  const jsonStr = await decryptGcmV2Envelope(
+    params.envelopeB64u,
+    params.recoverySecret32,
+    aadUtf8,
+    BUCKET_SIZE_CATALOG,
+    64 * 1024
+  );
+  let parsedRaw: unknown;
+  try {
+    parsedRaw = JSON.parse(jsonStr);
+  } catch {
+    throw new Error('RECOVERY_VAULT_INVALID_JSON');
+  }
+  return validateRecoveryVaultPayloadV1(parsedRaw);
+}
+
+// --- 11b. Admin-Treuhänder (RFC-7748 X25519 User-Key Escrow V1) ---
+
+export interface AdminEscrowX25519KeyPair {
+  privateKey32: Uint8Array;
+  publicKey32: Uint8Array;
+  publicKeyB64u: string;
+}
+
+/**
+ * Generates an independent RFC-7748 X25519 Admin Escrow keypair (strictly separate from Admin Ed25519).
+ */
+export function generateAdminEscrowX25519KeyPair(): AdminEscrowX25519KeyPair {
+  const privateKey32 = x25519.utils.randomPrivateKey();
+  const publicKey32 = deriveX25519PublicKeyRaw(privateKey32);
+  assertCanonicalX25519PublicKey32(publicKey32, 'admin_escrow_x25519_pubkey');
+  return {
+    privateKey32,
+    publicKey32,
+    publicKeyB64u: bytesToBase64Url(publicKey32),
+  };
+}
+
+export function buildUserKeyEscrowInfoV1(params: {
+  userHash: string;
+  keyVersion: number;
+  ephPubB64u: string;
+  adminEscrowX25519PubB64u: string;
+}): string {
+  assertValidContractId(params.userHash, 'user_hash');
+  const ver = assertPositiveSafeVersion(params.keyVersion, 'user_key_version');
+  decodeX25519PublicKey32(params.ephPubB64u, 'eph_pub_b64u');
+  decodeX25519PublicKey32(params.adminEscrowX25519PubB64u, 'admin_escrow_x25519_pubkey');
+  return `TP_ESCROW_V1|${params.userHash}|${ver}|${params.ephPubB64u}|${params.adminEscrowX25519PubB64u}`;
+}
+
+/**
+ * Seals EXCLUSIVELY `user_key_b64u` (exact 32 raw bytes) as a `0x02` key-committing X25519 envelope
+ * to the independent RFC-7748 Admin Escrow X25519 public key (strictly separate from Admin Ed25519).
+ * Wire format (125 B): `[0x02] || eph_pub (32 B) || hkdf_salt (16 B) || gcm_nonce (12 B) || kcommit (16 B) || ct+tag (48 B)`.
+ */
+export async function sealUserKeyEscrowV1(params: {
+  userKeyB64u: string;
+  userHash: string;
+  adminEscrowX25519PubB64u: string;
+  adminEd25519PubKeyB64u?: string;
+  keyVersion?: number;
+  deterministic?: {
+    ephPriv32?: Uint8Array;
+    hkdfSalt16?: Uint8Array;
+    gcmNonce12?: Uint8Array;
+  };
+}): Promise<{ envelopeB64u: string; infoUtf8: string; keyVersion: number }> {
+  assertValidContractId(params.userHash, 'user_hash');
+  const keyVersion = assertPositiveSafeVersion(params.keyVersion ?? 1, 'user_key_version');
+  const adminEscrowPubClean = String(params.adminEscrowX25519PubB64u ?? '').trim();
+  const adminEscrowPub32 = decodeX25519PublicKey32(adminEscrowPubClean, 'admin_escrow_x25519_pubkey');
+  if (params.adminEd25519PubKeyB64u !== undefined) {
+    const adminEdClean = String(params.adminEd25519PubKeyB64u).trim();
+    decodeEd25519PublicKey32(adminEdClean, 'admin_ed25519_pubkey');
+    if (adminEdClean === adminEscrowPubClean) {
+      throw new Error('ESCROW_KEY_SEPARATION_VIOLATION');
+    }
+  }
+
+  const userKey32 = decodeNonZeroKey32B64u(String(params.userKeyB64u ?? '').trim(), 'user_key_b64u');
+  const isLocalEphPriv = !params.deterministic?.ephPriv32;
+  const ephPriv32 = params.deterministic?.ephPriv32 ?? x25519.utils.randomPrivateKey();
+  let shared: Uint8Array | null = null;
+  let okm: Uint8Array | null = null;
+  let wrapKey: Uint8Array | null = null;
+  try {
+    const ephPub32 = deriveX25519PublicKeyRaw(ephPriv32);
+    assertCanonicalX25519PublicKey32(ephPub32, 'eph_pub');
+    const ephPubB64u = bytesToBase64Url(ephPub32);
+    const hkdfSalt16 = params.deterministic?.hkdfSalt16 ?? crypto.getRandomValues(new Uint8Array(GCM_SALT_BYTES));
+    if (hkdfSalt16.byteLength !== GCM_SALT_BYTES) {
+      throw new Error(`Invalid hkdf_salt length: expected ${GCM_SALT_BYTES}`);
+    }
+    const gcmNonce12 = params.deterministic?.gcmNonce12 ?? crypto.getRandomValues(new Uint8Array(GCM_NONCE_BYTES));
+    if (gcmNonce12.byteLength !== GCM_NONCE_BYTES) {
+      throw new Error(`Invalid gcm_nonce length: expected ${GCM_NONCE_BYTES}`);
+    }
+
+    shared = computeX25519SharedSecretStrict(ephPriv32, adminEscrowPub32);
+    const infoUtf8 = buildUserKeyEscrowInfoV1({
+      userHash: params.userHash,
+      keyVersion,
+      ephPubB64u,
+      adminEscrowX25519PubB64u: adminEscrowPubClean,
+    });
+    okm = await hkdfSha256(shared, hkdfSalt16, utf8ToBytes(infoUtf8), 48);
+    wrapKey = okm.slice(0, 32);
+    const kcommit = okm.subarray(32, 48);
+
+    const ctWithTag = await encryptGcmV2Raw(wrapKey, gcmNonce12, infoUtf8, userKey32);
+    const envelope = new Uint8Array(ESCROW_ENVELOPE_BYTES_V1);
+    envelope[0] = ENVELOPE_VERSION_V2;
+    envelope.set(ephPub32, 1);
+    envelope.set(hkdfSalt16, 33);
+    envelope.set(gcmNonce12, 49);
+    envelope.set(kcommit, 61);
+    envelope.set(ctWithTag, 77);
+    return {
+      envelopeB64u: bytesToBase64Url(envelope),
+      infoUtf8,
+      keyVersion,
+    };
+  } finally {
+    userKey32.fill(0);
+    if (isLocalEphPriv) ephPriv32.fill(0);
+    if (shared) shared.fill(0);
+    if (okm) okm.fill(0);
+    if (wrapKey) wrapKey.fill(0);
+  }
+}
+
+/**
+ * Opens an Admin Escrow `0x02` X25519 envelope using the Admin's independent X25519 escrow private key
+ * and returns the recovered 32-byte `user_key`.
+ */
+export async function openUserKeyEscrowV1(params: {
+  envelopeB64u: string;
+  userHash: string;
+  adminEscrowX25519Priv32: Uint8Array;
+  adminEd25519PubKeyB64u?: string;
+  keyVersion?: number;
+}): Promise<{ userKey32: Uint8Array; userKeyB64u: string }> {
+  assertValidContractId(params.userHash, 'user_hash');
+  const keyVersion = assertPositiveSafeVersion(params.keyVersion ?? 1, 'user_key_version');
+  assertNonZeroKey32(params.adminEscrowX25519Priv32, 'admin_escrow_x25519_priv');
+
+  const adminEscrowPub32 = deriveX25519PublicKeyRaw(params.adminEscrowX25519Priv32);
+  const adminEscrowPubB64u = bytesToBase64Url(adminEscrowPub32);
+  if (params.adminEd25519PubKeyB64u !== undefined) {
+    const adminEdClean = String(params.adminEd25519PubKeyB64u).trim();
+    decodeEd25519PublicKey32(adminEdClean, 'admin_ed25519_pubkey');
+    if (adminEdClean === adminEscrowPubB64u) {
+      throw new Error('ESCROW_KEY_SEPARATION_VIOLATION');
+    }
+  }
+
+  const raw = base64UrlToBytes(params.envelopeB64u);
+  if (raw.byteLength !== ESCROW_ENVELOPE_BYTES_V1) {
+    throw new Error('ESCROW_V1_ENVELOPE_LENGTH_INVALID');
+  }
+  if (raw[0] !== ENVELOPE_VERSION_V2) {
+    throw new Error(`ESCROW_V1_UNEXPECTED_VERSION:${raw[0]}`);
+  }
+  const ephPub32 = raw.subarray(1, 33);
+  assertCanonicalX25519PublicKey32(ephPub32, 'eph_pub');
+  const hkdfSalt16 = raw.subarray(33, 49);
+  const gcmNonce12 = raw.subarray(49, 61);
+  const envKcommit = raw.subarray(61, 77);
+  const ctWithTag = raw.subarray(77);
+
+  let shared: Uint8Array | null = null;
+  let okm: Uint8Array | null = null;
+  let wrapKey: Uint8Array | null = null;
+  try {
+    shared = computeX25519SharedSecretStrict(params.adminEscrowX25519Priv32, ephPub32);
+    const infoUtf8 = buildUserKeyEscrowInfoV1({
+      userHash: params.userHash,
+      keyVersion,
+      ephPubB64u: bytesToBase64Url(ephPub32),
+      adminEscrowX25519PubB64u: adminEscrowPubB64u,
+    });
+    okm = await hkdfSha256(shared, hkdfSalt16, utf8ToBytes(infoUtf8), 48);
+    wrapKey = okm.slice(0, 32);
+    const kcommit = okm.subarray(32, 48);
+    if (!timingSafeEqualBytes(envKcommit, kcommit)) {
+      throw new Error('ESCROW_V1_KCOMMIT_MISMATCH');
+    }
+    const userKey32 = await decryptGcmV2Raw(wrapKey, gcmNonce12, infoUtf8, ctWithTag);
+    if (userKey32.byteLength !== RAW_KEY_BYTES || isAllZeroBytes(userKey32)) {
+      userKey32.fill(0);
+      throw new Error('ESCROW_V1_INVALID_USER_KEY');
+    }
+    return {
+      userKey32,
+      userKeyB64u: bytesToBase64Url(userKey32),
+    };
+  } finally {
+    if (shared) shared.fill(0);
+    if (okm) okm.fill(0);
+    if (wrapKey) wrapKey.fill(0);
+  }
+}
+
+// --- 11c. VIP-Clubkarte (256-Bit Secret or 16-Char Fallback + revocable card_id) ---
+
+export type ClubCardSecretMode = 'secret256' | 'code16';
+
+export interface ClubCardKeyMaterial {
+  encKey: Uint8Array;
+  claimToken: Uint8Array;
+  claimTokenB64u: string;
+  claimTokenHash: Uint8Array;
+  claimTokenHashB64u: string;
+}
+
+export interface ParsedClubCardV1 {
+  schema: 1;
+  cardId: string;
+  mode: ClubCardSecretMode;
+  secret32?: Uint8Array;
+  secretB64u?: string;
+  code16Normalized?: string;
+  code16Formatted?: string;
+  payloadString: string;
+}
+
+export interface GeneratedClubCardV1 extends ParsedClubCardV1 {
+  qrFragmentUrl?: string;
+  encKey: Uint8Array;
+  claimToken: Uint8Array;
+  claimTokenB64u: string;
+  claimTokenHash: Uint8Array;
+  claimTokenHashB64u: string;
+}
+
+export function buildClubCardEnvelopeAadV1(
+  cardId: string,
+  deviceTier: WelcomeDeviceTier,
+  role: WelcomeRole = 'vip'
+): string {
+  assertValidContractId(cardId, 'card_id');
+  if (deviceTier !== 'leaf' && deviceTier !== 'trusted') {
+    throw new Error('CLUBCARD_INVALID_DEVICE_TIER');
+  }
+  if (role !== 'vip') {
+    throw new Error('CLUBCARD_INVALID_ROLE');
+  }
+  return `TP_CLUBCARD_AAD_V1:${cardId}:${deviceTier}:${role}`;
+}
+
+/**
+ * Derives domain-separated Club Card keys (`encKey` != `claimTokenHash`) bound to `card_id`:
+ * - `secret256`: direct HKDF-SHA256 from 256-bit random card secret
+ * - `code16`: PBKDF2-HMAC-SHA256 (310,000 iters) -> HKDF-SHA256
+ * Server stores ONLY `(card_id, claimTokenHashB64u)` and can revoke lost paper cards immediately via `card_id`.
+ */
+export async function deriveClubCardKeysV1(
+  params:
+    | { cardId: string; mode: 'secret256'; secret32: Uint8Array }
+    | { cardId: string; mode: 'code16'; code16: string }
+): Promise<ClubCardKeyMaterial> {
+  assertValidContractId(params.cardId, 'card_id');
+  const salt = utf8ToBytes(`TP_CLUBCARD_V1:${params.cardId}`);
+  let masterKey: Uint8Array | null = null;
+  let ownMasterKey = false;
+  let encKey: Uint8Array | null = null;
+  let claimToken: Uint8Array | null = null;
+  let claimTokenHash: Uint8Array | null = null;
+  let succeeded = false;
+  try {
+    if (params.mode === 'secret256') {
+      assertNonZeroKey32(params.secret32, 'clubcard_secret');
+      masterKey = params.secret32;
+    } else {
+      const norm = normalizeVipInviteCode16(params.code16);
+      const codeBytes = utf8ToBytes(norm);
+      try {
+        masterKey = await pbkdf2Sha256(codeBytes, salt, WELCOME_PBKDF2_ITERATIONS, 32);
+        ownMasterKey = true;
+      } finally {
+        codeBytes.fill(0);
+      }
+    }
+    encKey = await hkdfSha256(masterKey, salt, utf8ToBytes('TP_CLUBCARD_ENC_V1'), 32);
+    claimToken = await hkdfSha256(masterKey, salt, utf8ToBytes('TP_CLUBCARD_CLAIM_V1'), 32);
+    claimTokenHash = await sha256(claimToken);
+    const claimTokenB64u = bytesToBase64Url(claimToken);
+    const claimTokenHashB64u = bytesToBase64Url(claimTokenHash);
+    succeeded = true;
+    return {
+      encKey,
+      claimToken,
+      claimTokenB64u,
+      claimTokenHash,
+      claimTokenHashB64u,
+    };
+  } finally {
+    if (ownMasterKey && masterKey) masterKey.fill(0);
+    if (!succeeded) {
+      if (encKey) encKey.fill(0);
+      if (claimToken) claimToken.fill(0);
+      if (claimTokenHash) claimTokenHash.fill(0);
+    }
+  }
+}
+
+/**
+ * Generates a revocable VIP Club Card payload (`TPCARD1:<card_id>.<secret_or_code16>`)
+ * with separated `encKey` (client-only) and `claimTokenHashB64u` (server verifier).
+ */
+export async function generateClubCardPayloadV1(params?: {
+  cardId?: string;
+  mode?: ClubCardSecretMode;
+  workerOrigin?: string;
+  deterministicSecret32?: Uint8Array;
+  deterministicCode16?: string;
+}): Promise<GeneratedClubCardV1> {
+  const mode: ClubCardSecretMode = params?.mode ?? 'secret256';
+  let cardId: string;
+  if (params?.cardId !== undefined) {
+    cardId = String(params.cardId).trim();
+    assertValidContractId(cardId, 'card_id');
+  } else {
+    const idRnd = crypto.getRandomValues(new Uint8Array(8));
+    cardId = `cc_${bytesToHex(idRnd)}`;
+  }
+
+  let qrOrigin: string | undefined;
+  if (params?.workerOrigin !== undefined && params.workerOrigin.trim()) {
+    const parsedUrl = new URL(params.workerOrigin.trim());
+    if (parsedUrl.protocol !== 'https:') {
+      throw new Error('CLUBCARD_INVALID_WORKER_ORIGIN');
+    }
+    qrOrigin = parsedUrl.origin;
+  }
+
+  if (mode === 'secret256') {
+    const secret32 = params?.deterministicSecret32
+      ? params.deterministicSecret32.slice()
+      : crypto.getRandomValues(new Uint8Array(RAW_KEY_BYTES));
+    assertNonZeroKey32(secret32, 'clubcard_secret');
+    const secretB64u = bytesToBase64Url(secret32);
+    const payloadString = `TPCARD1:${cardId}.${secretB64u}`;
+    const keys = await deriveClubCardKeysV1({ cardId, mode: 'secret256', secret32 });
+    return {
+      schema: 1,
+      cardId,
+      mode: 'secret256',
+      secret32,
+      secretB64u,
+      payloadString,
+      ...(qrOrigin ? { qrFragmentUrl: `${qrOrigin}/app#card=${payloadString}` } : {}),
+      ...keys,
+    };
+  }
+
+  const formattedCode16 = params?.deterministicCode16
+    ? formatVipInviteCode16(params.deterministicCode16)
+    : generateVipInviteCode16();
+  const normalizedCode16 = normalizeVipInviteCode16(formattedCode16);
+  const payloadString = `TPCARD1:${cardId}.${formattedCode16}`;
+  const keys = await deriveClubCardKeysV1({ cardId, mode: 'code16', code16: normalizedCode16 });
+  return {
+    schema: 1,
+    cardId,
+    mode: 'code16',
+    code16Normalized: normalizedCode16,
+    code16Formatted: formattedCode16,
+    payloadString,
+    ...(qrOrigin ? { qrFragmentUrl: `${qrOrigin}/app#card=${payloadString}` } : {}),
+    ...keys,
+  };
+}
+
+/**
+ * Parses a VIP Club Card payload string or URL `#card=TPCARD1:...` / `#inv=TPCARD1:...` fragment.
+ * Supports both 256-bit QR secrets and 16-char Crockford Base32 fallback codes.
+ */
+export function parseClubCardPayloadV1(rawInput: string): ParsedClubCardV1 {
+  let clean = String(rawInput ?? '').trim();
+  if (!clean) {
+    throw new Error('CLUBCARD_EMPTY');
+  }
+  const hashIdx = clean.indexOf('#');
+  if (hashIdx >= 0) {
+    const frag = clean.slice(hashIdx + 1);
+    const fragParams = new URLSearchParams(frag);
+    const extracted = String(fragParams.get('card') || fragParams.get('inv') || '').trim();
+    if (extracted) {
+      clean = extracted;
+    }
+  }
+  const match = clean.match(/TPCARD1:([a-zA-Z0-9_-]{1,64})\.([A-Za-z0-9_\s\u2010-\u2015\u2212-]+)/);
+  if (!match) {
+    throw new Error('CLUBCARD_FORMAT_INVALID');
+  }
+  const cardId = match[1];
+  assertValidContractId(cardId, 'card_id');
+  const rawToken = match[2].trim();
+
+  // Exact 43-char Base64URL token -> 256-bit random secret mode
+  if (rawToken.length === RAW_KEY_B64U_LENGTH && RAW_KEY_B64U_REGEX.test(rawToken)) {
+    const secret32 = decodeNonZeroKey32B64u(rawToken, 'clubcard_secret');
+    return {
+      schema: 1,
+      cardId,
+      mode: 'secret256',
+      secret32,
+      secretB64u: rawToken,
+      payloadString: `TPCARD1:${cardId}.${rawToken}`,
+    };
+  }
+
+  // Otherwise try 16-char Crockford Base32 fallback code
+  const code16Normalized = normalizeVipInviteCode16(rawToken);
+  const code16Formatted = formatVipInviteCode16(code16Normalized);
+  return {
+    schema: 1,
+    cardId,
+    mode: 'code16',
+    code16Normalized,
+    code16Formatted,
+    payloadString: `TPCARD1:${cardId}.${code16Formatted}`,
+  };
+}
+
+/**
+ * Seals a Welcome-Envelope V1 payload for a VIP Club Card (`0x02`-GCM, 1024-B bucket, AAD bound to `card_id`).
+ */
+export async function sealClubCardEnvelopeV1(params: {
+  card: ParsedClubCardV1 | GeneratedClubCardV1;
+  payload: WelcomeEnvelopePayloadV1;
+  deterministic?: { salt16?: Uint8Array; nonce12?: Uint8Array };
+}): Promise<SealWelcomeEnvelopeResult> {
+  const canonical = validateWelcomeEnvelopePayloadV1(params.payload);
+  const aadUtf8 = buildClubCardEnvelopeAadV1(params.card.cardId, canonical.device_tier, canonical.role);
+  const derived =
+    params.card.mode === 'secret256'
+      ? await deriveClubCardKeysV1({
+          cardId: params.card.cardId,
+          mode: 'secret256',
+          secret32: params.card.secret32!,
+        })
+      : await deriveClubCardKeysV1({
+          cardId: params.card.cardId,
+          mode: 'code16',
+          code16: params.card.code16Normalized!,
+        });
+  try {
+    const envelopeB64u = await encryptGcmV2Envelope(
+      JSON.stringify(canonical),
+      derived.encKey,
+      aadUtf8,
+      BUCKET_SIZE_CATALOG,
+      params.deterministic
+    );
+    return {
+      envelopeB64u,
+      aadUtf8,
+      claimTokenHashB64u: derived.claimTokenHashB64u,
+    };
+  } finally {
+    derived.encKey.fill(0);
+    derived.claimToken.fill(0);
+    derived.claimTokenHash.fill(0);
+  }
+}
+
+/**
+ * Opens and strictly validates a VIP Club Card Welcome-Envelope V1.
+ */
+export async function openClubCardEnvelopeV1(params: {
+  envelopeB64u: string;
+  card: ParsedClubCardV1 | GeneratedClubCardV1;
+  expectedDeviceTier: WelcomeDeviceTier;
+  expectedRole?: WelcomeRole;
+}): Promise<WelcomeEnvelopePayloadV1> {
+  const expectedRole: WelcomeRole = params.expectedRole ?? 'vip';
+  const aadUtf8 = buildClubCardEnvelopeAadV1(params.card.cardId, params.expectedDeviceTier, expectedRole);
+  const derived =
+    params.card.mode === 'secret256'
+      ? await deriveClubCardKeysV1({
+          cardId: params.card.cardId,
+          mode: 'secret256',
+          secret32: params.card.secret32!,
+        })
+      : await deriveClubCardKeysV1({
+          cardId: params.card.cardId,
+          mode: 'code16',
+          code16: params.card.code16Normalized!,
+        });
+  try {
+    const jsonStr = await decryptGcmV2Envelope(
+      params.envelopeB64u,
+      derived.encKey,
+      aadUtf8,
+      BUCKET_SIZE_CATALOG,
+      64 * 1024
+    );
+    let parsedRaw: unknown;
+    try {
+      parsedRaw = JSON.parse(jsonStr);
+    } catch {
+      throw new Error('CLUBCARD_PAYLOAD_INVALID_JSON');
+    }
+    const validated = validateWelcomeEnvelopePayloadV1(parsedRaw);
+    if (validated.device_tier !== params.expectedDeviceTier) {
+      throw new Error('CLUBCARD_DEVICE_TIER_MISMATCH');
+    }
+    if (validated.role !== expectedRole) {
+      throw new Error('CLUBCARD_ROLE_MISMATCH');
+    }
+    return validated;
+  } finally {
+    derived.encKey.fill(0);
+    derived.claimToken.fill(0);
+    derived.claimTokenHash.fill(0);
+  }
+}
+
+

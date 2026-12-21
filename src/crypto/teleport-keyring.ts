@@ -1161,6 +1161,7 @@ export class TelePortClientKeyring {
     updated_at: 0,
   };
   private sessionToken = '';
+  private sessionMutationEpoch = 0;
   private serverTimeOffsetMs = 0;
   private clockSynced = false;
   private clockSkewDetected = false;
@@ -1203,6 +1204,7 @@ export class TelePortClientKeyring {
   } | null = null;
   private initDataExchanged = false;
   private deviceRegisteredOnServer: boolean | null = null;
+  private deviceHasRegMacOnServer: boolean | null = null;
   private activeDeviceCountOnServer: number | null = null;
   private lastBootstrapError: Tag0BootstrapResult | null = null;
   private inviteBundleJustImported = false;
@@ -1261,6 +1263,52 @@ export class TelePortClientKeyring {
     }
   }
 
+  private hasPendingInviteBootstrap(): boolean {
+    if (this.inviteBundleJustImported) return true;
+    for (const store of [
+      typeof sessionStorage !== 'undefined' ? sessionStorage : null,
+      typeof localStorage !== 'undefined' ? localStorage : null,
+    ]) {
+      try {
+        if (store?.getItem('tp_v1_pending_invite_bootstrap') === '1') {
+          return true;
+        }
+      } catch (_se) {}
+    }
+    return false;
+  }
+
+  private markPendingInviteBootstrap(): void {
+    this.inviteBundleJustImported = true;
+    for (const store of [
+      typeof sessionStorage !== 'undefined' ? sessionStorage : null,
+      typeof localStorage !== 'undefined' ? localStorage : null,
+    ]) {
+      try {
+        store?.setItem('tp_v1_pending_invite_bootstrap', '1');
+      } catch (_se) {}
+    }
+  }
+
+  private clearPendingInviteBootstrap(): void {
+    this.inviteBundleJustImported = false;
+    for (const store of [
+      typeof sessionStorage !== 'undefined' ? sessionStorage : null,
+      typeof localStorage !== 'undefined' ? localStorage : null,
+    ]) {
+      try {
+        store?.removeItem('tp_v1_pending_invite_bootstrap');
+      } catch (_se) {}
+    }
+  }
+
+  private canAutoBootstrapWithPsk(): boolean {
+    if (!this.hasUserPsk()) return false;
+    if (this.deviceKeys?.platform === 'android_tv') return false;
+    const pinnedAdminPub = String(this.meta.pinned_admin_ed25519_pubkey || '').trim();
+    return /^[A-Za-z0-9_-]{43}$/.test(pinnedAdminPub);
+  }
+
   public async init(): Promise<void> {
     if (this.initialized) return;
     if (this.initInFlight) {
@@ -1294,6 +1342,10 @@ export class TelePortClientKeyring {
 
   public isDeviceRegisteredOnServer(): boolean | null {
     return this.deviceRegisteredOnServer;
+  }
+
+  public isDeviceHasRegMacOnServer(): boolean | null {
+    return this.deviceHasRegMacOnServer;
   }
 
   public getActiveDeviceCountOnServer(): number | null {
@@ -1427,8 +1479,12 @@ export class TelePortClientKeyring {
     hasFilmKey: boolean;
     hasLiveAppKey: boolean;
     hasUserPsk: boolean;
+    isLeafDevice: boolean;
     deviceRegisteredOnServer: boolean | null;
     device_registered: boolean | null;
+    deviceHasRegMacOnServer: boolean | null;
+    device_has_reg_mac: boolean | null;
+    needsPskUpgrade: boolean;
     activeDeviceCount: number | null;
     active_device_count: number | null;
     lastBootstrapError: Tag0BootstrapResult | null;
@@ -1440,13 +1496,21 @@ export class TelePortClientKeyring {
   } {
     const loggedIn = Boolean(this.sessionToken || this.meta.user_hash);
     const hasFilmKey = this.liveAppKeys.size > 0;
+    const isLeaf = this.isLeafDevice();
+    const needsPskUpgrade = Boolean(
+      loggedIn && this.deviceRegisteredOnServer === true && this.deviceHasRegMacOnServer === false && !isLeaf
+    );
     return {
       loggedIn,
       hasFilmKey,
       hasLiveAppKey: hasFilmKey,
       hasUserPsk: this.hasUserPsk(),
+      isLeafDevice: isLeaf,
       deviceRegisteredOnServer: this.deviceRegisteredOnServer,
       device_registered: this.deviceRegisteredOnServer,
+      deviceHasRegMacOnServer: this.deviceHasRegMacOnServer,
+      device_has_reg_mac: this.deviceHasRegMacOnServer,
+      needsPskUpgrade,
       activeDeviceCount: this.activeDeviceCountOnServer,
       active_device_count: this.activeDeviceCountOnServer,
       lastBootstrapError: this.lastBootstrapError ? { ...this.lastBootstrapError } : null,
@@ -1524,16 +1588,20 @@ export class TelePortClientKeyring {
       if (prevUserPsk && prevUserPsk !== this.userPsk) {
         prevUserPsk.fill(0);
       }
-      this.inviteBundleJustImported = true;
+      this.markPendingInviteBootstrap();
       if (parsed.inviteToken) {
-        this.pendingInviteToken = parsed.inviteToken;
-        for (const store of [
-          typeof sessionStorage !== 'undefined' ? sessionStorage : null,
-          typeof localStorage !== 'undefined' ? localStorage : null,
-        ]) {
-          try {
-            store?.setItem('tp_v1_pending_invite_token', parsed.inviteToken);
-          } catch (_se) {}
+        if (this.sessionToken || this.meta.user_hash) {
+          this.clearPendingInviteToken();
+        } else {
+          this.pendingInviteToken = parsed.inviteToken;
+          for (const store of [
+            typeof sessionStorage !== 'undefined' ? sessionStorage : null,
+            typeof localStorage !== 'undefined' ? localStorage : null,
+          ]) {
+            try {
+              store?.setItem('tp_v1_pending_invite_token', parsed.inviteToken);
+            } catch (_se) {}
+          }
         }
       }
 
@@ -1560,14 +1628,14 @@ export class TelePortClientKeyring {
     // Falls der Nutzer bereits per Telegram (TMA initData oder Browser-Web-Session) angemeldet ist,
     // aber vorher mangels Einladung 403 USER_NOT_AUTHORIZED erhielt (keine V1-Session vorhanden):
     // jetzt sofort mit dem frisch importierten invite_token authentifizieren & Invite einlösen!
-    if (opts.autoBootstrap !== false && !this.sessionToken && parsed.inviteToken) {
+    if (opts.autoBootstrap !== false && !this.sessionToken && !this.isExplicitLogoutActive()) {
       const tgInitData = getTelegramWebApp()?.initData || '';
       let savedWebTok = '';
       try {
         const rawTok = String(localStorage.getItem('tma_session_token') || '').trim();
         if (rawTok && !rawTok.startsWith('tp1s.')) savedWebTok = rawTok;
       } catch (_e) {}
-      if (tgInitData) {
+      if (tgInitData && (!this.initDataExchanged || Boolean(parsed.inviteToken))) {
         const authRes = await this.authenticateTmaSession(tgInitData, dev).catch((err) => {
           if (isTeleportSecurityError(err)) throw err;
           return { ok: false as const, mode: 'tma' as const };
@@ -1575,21 +1643,55 @@ export class TelePortClientKeyring {
         if (authRes.ok) {
           this.initDataExchanged = true;
           isLoggedIn = true;
-          bootstrapped = Boolean(authRes.bootstrapped_tag0 || this.deviceRegisteredOnServer === true);
+          bootstrapped = Boolean(authRes.bootstrapped_tag0);
+          if (!bootstrapped && authRes.bootstrap_error_code) {
+            bootstrapResult = {
+              ok: false,
+              errorCode: authRes.bootstrap_error_code,
+              httpStatus: Number(authRes.bootstrap_http_status || 0),
+              message: String(authRes.bootstrap_message || translateDeviceErrorToGerman(authRes.bootstrap_error_code)),
+            };
+          }
         }
-      } else if (savedWebTok) {
+      }
+      if (!isLoggedIn && savedWebTok) {
         const authRes = await this.authenticateWebSession(savedWebTok, dev).catch((err) => {
           if (isTeleportSecurityError(err)) throw err;
           return { ok: false as const, mode: 'tma' as const };
         });
         if (authRes.ok) {
           isLoggedIn = true;
-          bootstrapped = Boolean(authRes.bootstrapped_tag0 || this.deviceRegisteredOnServer === true);
+          bootstrapped = Boolean(authRes.bootstrapped_tag0);
+          if (!bootstrapped && authRes.bootstrap_error_code) {
+            bootstrapResult = {
+              ok: false,
+              errorCode: authRes.bootstrap_error_code,
+              httpStatus: Number(authRes.bootstrap_http_status || 0),
+              message: String(authRes.bootstrap_message || translateDeviceErrorToGerman(authRes.bootstrap_error_code)),
+            };
+          }
+        }
+      }
+      if (!isLoggedIn && this.canUseDeviceChallengeAuth()) {
+        const challengeOk = await this.authenticateStandaloneChallengeResponse().catch((err) => {
+          if (isTeleportSecurityError(err)) throw err;
+          return false;
+        });
+        if (challengeOk) {
+          isLoggedIn = true;
         }
       }
     }
 
-    if (opts.autoBootstrap !== false && isLoggedIn && this.meta.user_hash && !this.hasLiveAppKey() && !bootstrapped) {
+    // Auch wenn dieses Gerät bereits registriert war (z. B. Altgerät ohne PSK) oder bereits einen Film-Schlüssel hat:
+    // frisch importierten TPKEY1 sofort per runTag0DeviceBootstrap (reg_mac_b64u + wrapped_user_key_b64u) auf dem Server verknüpfen!
+    if (
+      opts.autoBootstrap !== false &&
+      isLoggedIn &&
+      this.meta.user_hash &&
+      !bootstrapped &&
+      !(bootstrapResult && !bootstrapResult.ok)
+    ) {
       bootstrapResult = await this.runTag0DeviceBootstrap({
         userHash: this.meta.user_hash,
         role: this.meta.role,
@@ -1614,14 +1716,16 @@ export class TelePortClientKeyring {
         });
       }
       if (bootstrapped) {
-        this.inviteBundleJustImported = false;
+        this.clearPendingInviteBootstrap();
       }
     }
 
     const hasKeyNow = this.hasLiveAppKey();
     if (hasKeyNow) {
       this.lastBootstrapError = null;
-      this.inviteBundleJustImported = false;
+      if (bootstrapped || this.deviceHasRegMacOnServer === true) {
+        this.clearPendingInviteBootstrap();
+      }
     }
 
     if (bootstrapResult && !bootstrapResult.ok && !hasKeyNow) {
@@ -1747,6 +1851,7 @@ export class TelePortClientKeyring {
       }
     }
     if (this.sessionToken) {
+      this.clearPendingInviteToken();
       this.lastSessionExpiredEmitAt = 0;
       emitKeyringWindowEvent('tp:v1-session-restored', { timestamp: Date.now() });
     }
@@ -1816,20 +1921,49 @@ export class TelePortClientKeyring {
     return JSON.stringify(safeMeta);
   }
 
+  public isExplicitLogoutActive(): boolean {
+    if (typeof window !== 'undefined') {
+      const w = window as unknown as { _tpExplicitLogoutActive?: boolean };
+      if (w._tpExplicitLogoutActive === true) return true;
+    }
+    try {
+      if (typeof sessionStorage !== 'undefined' && sessionStorage.getItem('tp_explicit_logout_v1') === '1') {
+        return true;
+      }
+    } catch (_e) {}
+    return false;
+  }
+
   /**
    * Clears user-bound V1 session & cryptographic key material from RAM and storage on explicit logout,
    * so reload cannot silently re-authenticate the logged-out user via Ed25519 challenge-response
    * and switching accounts cannot bleed keys between users.
    */
   public async clearUserSession(opts: { clearDeviceKeys?: boolean } = {}): Promise<void> {
+    this.sessionMutationEpoch++;
     this.stopNewDevicePairingPoll();
     this.activePairingLookup = null;
     this.activeTvPairingState = null;
     this.initDataExchanged = false;
     this.deviceRegisteredOnServer = null;
+    this.deviceHasRegMacOnServer = null;
     this.activeDeviceCountOnServer = null;
+    this.deviceRevoked = false;
+    this.deviceRevokedInFlight = null;
+    this.pendingKeyRotationVersion = 0;
     this.lastBootstrapError = null;
-    this.inviteBundleJustImported = false;
+    this.lastSelfEnvelopesResult = null;
+    this.lastTofuMismatch = null;
+    this.lastSessionExpiredEmitAt = 0;
+    this.lastEnvelopesEtag = '';
+    this.lastEnvelopesDeviceId = '';
+    this.listDevicesCache = null;
+    this.listDevicesInFlight = null;
+    this.reauthInFlight = null;
+    this.refreshEnvelopesInFlight = null;
+    this.tag0BootstrapInFlight = null;
+    this.clearPendingInviteBootstrap();
+    this.clearPendingInviteToken();
     this.serverAdminPubKeyPrecheckCache = null;
     this.serverAdminPubKeyPrecheckInFlight = null;
     this.vaultConfigInFlight = null;
@@ -1837,6 +1971,7 @@ export class TelePortClientKeyring {
     this.envelopesTtlCache = null;
     this.setSessionToken('');
     try {
+      localStorage.removeItem('tp_v1_session_token');
       const legacySess = localStorage.getItem('tma_session_token');
       if (legacySess && legacySess.startsWith('tp1s.')) {
         localStorage.removeItem('tma_session_token');
@@ -1880,6 +2015,7 @@ export class TelePortClientKeyring {
    * 2-step user confirmation via `executeFullLocalSessionResetClient`, never silently).
    */
   public async clearAllLocalData(): Promise<void> {
+    this.sessionMutationEpoch++;
     this.meta.pinned_admin_ed25519_pubkey = '';
     this.meta.beacon_chat_id = '';
     await this.clearUserSession({ clearDeviceKeys: true });
@@ -1900,6 +2036,7 @@ export class TelePortClientKeyring {
     };
     this.lastTofuMismatch = null;
     this.initialized = false;
+    this.initInFlight = null;
     await deviceStorageRemove(KEYRING_META_KEY).catch(() => {});
     await closeKeyringIdb();
   }
@@ -2808,6 +2945,7 @@ export class TelePortClientKeyring {
     init: RequestInit = {},
     _retryCount = 0
   ): Promise<Response> {
+    const opEpoch = this.sessionMutationEpoch;
     await this.init();
     if (!this.clockSynced) {
       await this.syncClockOffsetOnce();
@@ -2830,12 +2968,15 @@ export class TelePortClientKeyring {
     if (this.deviceKeys?.device_id) {
       headers.set('X-Device-Id', this.deviceKeys.device_id);
     }
-    const tgInitData = getTelegramWebApp()?.initData;
+    const tgInitData = this.isExplicitLogoutActive() ? '' : (getTelegramWebApp()?.initData || '');
     if (tgInitData && !this.sessionToken && !this.initDataExchanged && !headers.has('X-Telegram-Init-Data')) {
       headers.set('X-Telegram-Init-Data', tgInitData);
     }
 
     const res = await fetch(url, { ...init, headers });
+    if (opEpoch !== this.sessionMutationEpoch || this.isExplicitLogoutActive()) {
+      return res;
+    }
 
     // Check Date header to keep serverTimeOffsetMs accurate & detect >180s skew without wiping keys
     const dateHdr = res.headers.get('Date');
@@ -2856,6 +2997,9 @@ export class TelePortClientKeyring {
           device_revoked?: boolean;
           detail?: string;
         } | null;
+        if (opEpoch !== this.sessionMutationEpoch || this.isExplicitLogoutActive()) {
+          return res;
+        }
         const errCodeUpper = String(err403?.error || '').trim().toUpperCase();
         const isExplicitRevoked =
           errCodeUpper === 'DEVICE_REVOKED' ||
@@ -2907,7 +3051,13 @@ export class TelePortClientKeyring {
 
     if (res.status === 401 && _retryCount < 1) {
       await this.syncClockOffsetOnce(true);
+      if (opEpoch !== this.sessionMutationEpoch || this.isExplicitLogoutActive()) {
+        return res;
+      }
       const reauthed = await this.reauthenticateAutomatically();
+      if (opEpoch !== this.sessionMutationEpoch || this.isExplicitLogoutActive()) {
+        return res;
+      }
       if (reauthed) {
         this.lastSessionExpiredEmitAt = 0;
         emitKeyringWindowEvent('tp:v1-session-restored', { source: 'reauth', timestamp: Date.now() });
@@ -2946,6 +3096,9 @@ export class TelePortClientKeyring {
       } | null;
       if (errBody && errBody.error === 'KEY_VERSION_STALE') {
         const refreshed = await this.refreshSelfEnvelopes();
+        if (opEpoch !== this.sessionMutationEpoch || this.isExplicitLogoutActive()) {
+          return res;
+        }
         const methodUpper = String(init.method || 'GET').toUpperCase();
         // Only replay body-less GET/HEAD requests directly; write endpoints must re-encrypt with the new key_version/AAD
         if (refreshed && !init.body && (methodUpper === 'GET' || methodUpper === 'HEAD')) {
@@ -2979,17 +3132,42 @@ export class TelePortClientKeyring {
         needs_pairing: false,
       };
     }
+    const opEpoch = this.sessionMutationEpoch;
     await this.init();
     await this.consumeInviteFromUrlFragment().catch((err) => {
       if (isTeleportSecurityError(err)) throw err;
       return { found: false, imported: false };
     });
+    if (this.isExplicitLogoutActive() || opEpoch !== this.sessionMutationEpoch) {
+      return {
+        ok: false,
+        mode: 'unpaired_pwa',
+        needs_pairing: true,
+      };
+    }
     await this.syncClockOffsetOnce();
+    if (this.isExplicitLogoutActive() || opEpoch !== this.sessionMutationEpoch) {
+      return {
+        ok: false,
+        mode: 'unpaired_pwa',
+        needs_pairing: true,
+      };
+    }
     const dev = await this.ensureDeviceKeypair();
+    if (this.isExplicitLogoutActive() || opEpoch !== this.sessionMutationEpoch) {
+      return {
+        ok: false,
+        mode: 'unpaired_pwa',
+        needs_pairing: true,
+      };
+    }
     const tgInitData = getTelegramWebApp()?.initData || '';
 
     if (tgInitData && !this.initDataExchanged) {
       const tmaResult = await this.authenticateTmaSession(tgInitData, dev);
+      if (this.isExplicitLogoutActive() || opEpoch !== this.sessionMutationEpoch) {
+        return { ok: false, mode: 'unpaired_pwa', needs_pairing: true };
+      }
       if (tmaResult.ok) {
         this.initDataExchanged = true;
         // Einmaligen Boot-Tausch in gerätesignierte V1-Session NUR abschließen, wenn dieses Gerät bereits in user_devices registriert ist
@@ -3004,6 +3182,9 @@ export class TelePortClientKeyring {
       // Falls initData nach langer Laufzeit abgelaufen ist, nahtlos per Ed25519-Geräte-Challenge authentifizieren (nur für registrierte Geräte)
       if (this.canUseDeviceChallengeAuth()) {
         const fallbackChallengeOk = await this.authenticateStandaloneChallengeResponse();
+        if (this.isExplicitLogoutActive() || opEpoch !== this.sessionMutationEpoch) {
+          return { ok: false, mode: 'unpaired_pwa', needs_pairing: true };
+        }
         if (fallbackChallengeOk) {
           this.initDataExchanged = true;
           await this.fetchVaultConfigAndPinTofu().catch((err) => {
@@ -3027,6 +3208,9 @@ export class TelePortClientKeyring {
     // Prüfe, ob dieses Gerät bereits gepairt ist und sich per Ed25519 Challenge-Response einloggen kann
     if (this.meta.user_hash && this.hasUserPrivateKey() && this.liveAppKeys.size > 0) {
       const challengeOk = await this.authenticateStandaloneChallengeResponse();
+      if (this.isExplicitLogoutActive() || opEpoch !== this.sessionMutationEpoch) {
+        return { ok: false, mode: 'unpaired_pwa', needs_pairing: true };
+      }
       if (challengeOk) {
         await this.fetchVaultConfigAndPinTofu().catch((err) => {
           if (isTeleportSecurityError(err)) throw err;
@@ -3034,11 +3218,39 @@ export class TelePortClientKeyring {
         await this.refreshSelfEnvelopes().catch((err) => {
           if (isTeleportSecurityError(err)) throw err;
         });
+        let bootstrappedTag0 = false;
+        if (
+          !this.isExplicitLogoutActive() &&
+          opEpoch === this.sessionMutationEpoch &&
+          this.meta.user_hash &&
+          this.canAutoBootstrapWithPsk() &&
+          (this.hasPendingInviteBootstrap() ||
+            (this.deviceRegisteredOnServer === true && this.deviceHasRegMacOnServer === false))
+        ) {
+          const autoBindRes = await this.runTag0DeviceBootstrap({
+            userHash: this.meta.user_hash,
+            role: this.meta.role,
+            hasExistingKeyVersion1: true,
+          }).catch((err): Tag0BootstrapResult => {
+            if (isTeleportSecurityError(err)) throw err;
+            return {
+              ok: false,
+              errorCode: 'BOOTSTRAP_ERROR',
+              httpStatus: 0,
+              message: translateDeviceErrorToGerman(err instanceof Error ? err.message : String(err)),
+            };
+          });
+          bootstrappedTag0 = autoBindRes.ok;
+          if (bootstrappedTag0) {
+            this.clearPendingInviteBootstrap();
+          }
+        }
         return {
           ok: true,
           mode: 'standalone_apk',
           user_hash: this.meta.user_hash,
           role: this.meta.role,
+          bootstrapped_tag0: bootstrappedTag0,
         };
       }
     }
@@ -3056,6 +3268,9 @@ export class TelePortClientKeyring {
         if (isTeleportSecurityError(err)) throw err;
         return { ok: false as const, mode: 'tma' as const };
       });
+      if (this.isExplicitLogoutActive() || opEpoch !== this.sessionMutationEpoch) {
+        return { ok: false, mode: 'unpaired_pwa', needs_pairing: true };
+      }
       if (webRes.ok) {
         return webRes;
       }
@@ -3069,11 +3284,18 @@ export class TelePortClientKeyring {
   }
 
   private async reauthenticateAutomatically(): Promise<boolean> {
+    if (this.isExplicitLogoutActive()) {
+      return false;
+    }
     if (this.reauthInFlight) {
       return this.reauthInFlight;
     }
+    const opEpoch = this.sessionMutationEpoch;
     const task = (async (): Promise<boolean> => {
       const dev = await this.ensureDeviceKeypair();
+      if (this.isExplicitLogoutActive() || opEpoch !== this.sessionMutationEpoch) {
+        return false;
+      }
       // ZUERST gerätesignierte Ed25519 V1-Session erneuern – jedoch strikt nur für bereits registrierte Geräte,
       // damit neue/ungepairte Browser niemals 403 DEVICE_OR_USER_REVOKED auf /api/v1/auth/apk/verify auslösen!
       if (this.canUseDeviceChallengeAuth()) {
@@ -3081,6 +3303,9 @@ export class TelePortClientKeyring {
           if (isTeleportSecurityError(err)) throw err;
           return false;
         });
+        if (this.isExplicitLogoutActive() || opEpoch !== this.sessionMutationEpoch) {
+          return false;
+        }
         if (challengeOk) {
           this.initDataExchanged = true;
           return true;
@@ -3089,6 +3314,9 @@ export class TelePortClientKeyring {
       const tgInitData = getTelegramWebApp()?.initData || '';
       if (tgInitData) {
         const res = await this.authenticateTmaSession(tgInitData, dev);
+        if (this.isExplicitLogoutActive() || opEpoch !== this.sessionMutationEpoch) {
+          return false;
+        }
         if (res.ok) {
           this.initDataExchanged = true;
         }
@@ -3107,6 +3335,9 @@ export class TelePortClientKeyring {
           if (isTeleportSecurityError(err)) throw err;
           return { ok: false as const };
         });
+        if (this.isExplicitLogoutActive() || opEpoch !== this.sessionMutationEpoch) {
+          return false;
+        }
         if (webRes.ok) {
           return true;
         }
@@ -3136,7 +3367,11 @@ export class TelePortClientKeyring {
     bootstrap_http_status?: number;
     bootstrap_message?: string;
   }> {
+    const opEpoch = this.sessionMutationEpoch;
     const deviceKeys = dev || (await this.ensureDeviceKeypair());
+    if (opEpoch !== this.sessionMutationEpoch || this.isExplicitLogoutActive()) {
+      return { ok: false, mode: 'tma' };
+    }
     const inviteTok = this.readPendingInviteToken();
     const res = await fetch('/api/auth/tma-session', {
       method: 'POST',
@@ -3165,6 +3400,7 @@ export class TelePortClientKeyring {
       current_key_version?: number;
       needs_bootstrap?: boolean;
       device_registered?: boolean;
+      device_has_reg_mac?: boolean;
       active_device_count?: number;
       has_key_version_1?: boolean;
       admin_ed25519_pubkey?: string;
@@ -3172,6 +3408,9 @@ export class TelePortClientKeyring {
       envelopes?: Array<{ key_version: number; wrapped_app_key_b64u: string }>;
     } | null;
 
+    if (opEpoch !== this.sessionMutationEpoch || this.isExplicitLogoutActive()) {
+      return { ok: false, mode: 'tma' };
+    }
     if (!res.ok || !data || !data.ok) {
       return { ok: false, mode: 'tma' };
     }
@@ -3183,6 +3422,9 @@ export class TelePortClientKeyring {
     }
     if (typeof data.device_registered === 'boolean') {
       this.deviceRegisteredOnServer = data.device_registered;
+    }
+    if (typeof data.device_has_reg_mac === 'boolean') {
+      this.deviceHasRegMacOnServer = data.device_has_reg_mac;
     }
     if (
       typeof data.active_device_count === 'number' &&
@@ -3216,15 +3458,26 @@ export class TelePortClientKeyring {
 
     let bootstrappedTag0 = false;
     let bootstrapResult: Tag0BootstrapResult | null = null;
+    const hasExistingKv1 = Boolean(data.has_key_version_1 || this.liveAppKeys.has(1));
     if (data.needs_bootstrap) {
-      bootstrapResult = await this.runTag0DeviceBootstrap({
-        userHash: this.meta.user_hash,
-        role: this.meta.role,
-        hasExistingKeyVersion1: Boolean(data.has_key_version_1 || this.liveAppKeys.has(1)),
-      });
-      bootstrappedTag0 = bootstrapResult.ok;
-      if (bootstrappedTag0) {
-        this.inviteBundleJustImported = false;
+      const canRunInitialBootstrap =
+        this.canAutoBootstrapWithPsk() || (this.meta.role === 'admin' && !hasExistingKv1);
+      if (canRunInitialBootstrap) {
+        bootstrapResult = await this.runTag0DeviceBootstrap({
+          userHash: this.meta.user_hash,
+          role: this.meta.role,
+          hasExistingKeyVersion1: hasExistingKv1,
+        });
+        bootstrappedTag0 = bootstrapResult.ok;
+        if (bootstrappedTag0) {
+          this.clearPendingInviteBootstrap();
+        }
+      } else {
+        // Nutzer hat noch keinen TPKEY1 / user_psk importiert: keinen fehlerhaften Bootstrap ohne reg_mac_b64u senden!
+        // So bleibt active_device_count = 0 sauber erhalten und Option 2 (TPKEY1) erscheint sofort ohne 409-Fehler.
+        this.deviceRegisteredOnServer = false;
+        this.deviceHasRegMacOnServer = false;
+        this.lastBootstrapError = null;
       }
     } else {
       if (this.deviceRegisteredOnServer !== false || this.hasUserPrivateKey() || this.liveAppKeys.size > 0) {
@@ -3232,12 +3485,18 @@ export class TelePortClientKeyring {
           if (isTeleportSecurityError(err)) throw err;
         });
       }
-      if (this.inviteBundleJustImported && this.userPsk && !this.hasLiveAppKey() && this.meta.user_hash) {
+      const shouldAutoBindPsk =
+        this.canAutoBootstrapWithPsk() &&
+        Boolean(this.meta.user_hash) &&
+        (this.hasPendingInviteBootstrap() ||
+          (this.deviceRegisteredOnServer === true && this.deviceHasRegMacOnServer === false) ||
+          (this.activeDeviceCountOnServer === 0 && this.deviceRegisteredOnServer === false));
+      if (shouldAutoBindPsk) {
         const guaranteedAlreadyCompleted =
           this.activeDeviceCountOnServer !== null &&
           this.activeDeviceCountOnServer > 0 &&
           this.deviceRegisteredOnServer === false &&
-          !(this.meta.role === 'admin' && !data.has_key_version_1);
+          !(this.meta.role === 'admin' && !hasExistingKv1);
         if (guaranteedAlreadyCompleted) {
           bootstrapResult = {
             ok: false,
@@ -3246,12 +3505,12 @@ export class TelePortClientKeyring {
             message: translateDeviceErrorToGerman('BOOTSTRAP_ALREADY_COMPLETED'),
           };
           this.lastBootstrapError = bootstrapResult;
-          this.inviteBundleJustImported = false;
+          this.clearPendingInviteBootstrap();
         } else {
           bootstrapResult = await this.runTag0DeviceBootstrap({
             userHash: this.meta.user_hash,
             role: this.meta.role,
-            hasExistingKeyVersion1: Boolean(data.has_key_version_1 || this.liveAppKeys.has(1)),
+            hasExistingKeyVersion1: hasExistingKv1,
           }).catch((err): Tag0BootstrapResult => {
             if (isTeleportSecurityError(err)) throw err;
             return {
@@ -3263,18 +3522,24 @@ export class TelePortClientKeyring {
           });
           bootstrappedTag0 = bootstrapResult.ok;
           if (bootstrappedTag0) {
-            this.inviteBundleJustImported = false;
+            this.clearPendingInviteBootstrap();
           }
         }
       }
     }
 
+    if (opEpoch !== this.sessionMutationEpoch || this.isExplicitLogoutActive()) {
+      return { ok: false, mode: 'tma' };
+    }
     this.initDataExchanged = true;
     // Worker-/D1-Budget schonen: Vault-Config-Fetch bei ungepairtem Gerät ohne Film-Schlüssel auslassen
     if (this.liveAppKeys.size > 0 || this.deviceRegisteredOnServer === true) {
       await this.fetchVaultConfigAndPinTofu({ force: true }).catch((err) => {
         if (isTeleportSecurityError(err)) throw err;
       });
+    }
+    if (opEpoch !== this.sessionMutationEpoch || this.isExplicitLogoutActive()) {
+      return { ok: false, mode: 'tma' };
     }
     await this.persistToHardwareStorage();
 
@@ -3291,7 +3556,7 @@ export class TelePortClientKeyring {
   }
 
   public async authenticateWebSession(
-    webSessionToken: string,
+    webSessionToken?: string,
     dev?: TeleportDeviceKeys
   ): Promise<{
     ok: boolean;
@@ -3303,12 +3568,23 @@ export class TelePortClientKeyring {
     bootstrap_http_status?: number;
     bootstrap_message?: string;
   }> {
-    const cleanTok = String(webSessionToken || '').trim();
+    let cleanTok = String(webSessionToken || '').trim();
+    if (!cleanTok) {
+      try {
+        cleanTok = String(localStorage.getItem('tma_session_token') || '').trim();
+      } catch (_e) {
+        cleanTok = '';
+      }
+    }
     if (!cleanTok || cleanTok.startsWith('tp1s.')) {
       return { ok: false, mode: 'tma' };
     }
+    const opEpoch = this.sessionMutationEpoch;
     await this.init();
     await this.syncClockOffsetOnce();
+    if (opEpoch !== this.sessionMutationEpoch || this.isExplicitLogoutActive()) {
+      return { ok: false, mode: 'tma' };
+    }
     const deviceKeys = dev || (await this.ensureDeviceKeypair());
     const inviteTok = this.readPendingInviteToken();
     const res = await fetch('/api/auth/tma-session', {
@@ -3337,6 +3613,7 @@ export class TelePortClientKeyring {
       current_key_version?: number;
       needs_bootstrap?: boolean;
       device_registered?: boolean;
+      device_has_reg_mac?: boolean;
       active_device_count?: number;
       has_key_version_1?: boolean;
       admin_ed25519_pubkey?: string;
@@ -3344,6 +3621,9 @@ export class TelePortClientKeyring {
       envelopes?: Array<{ key_version: number; wrapped_app_key_b64u: string }>;
     } | null;
 
+    if (opEpoch !== this.sessionMutationEpoch || this.isExplicitLogoutActive()) {
+      return { ok: false, mode: 'tma' };
+    }
     if (!res.ok || !data || !data.ok) {
       return { ok: false, mode: 'tma' };
     }
@@ -3355,6 +3635,9 @@ export class TelePortClientKeyring {
     }
     if (typeof data.device_registered === 'boolean') {
       this.deviceRegisteredOnServer = data.device_registered;
+    }
+    if (typeof data.device_has_reg_mac === 'boolean') {
+      this.deviceHasRegMacOnServer = data.device_has_reg_mac;
     }
     if (
       typeof data.active_device_count === 'number' &&
@@ -3388,15 +3671,24 @@ export class TelePortClientKeyring {
 
     let bootstrappedTag0 = false;
     let bootstrapResult: Tag0BootstrapResult | null = null;
+    const hasExistingKv1 = Boolean(data.has_key_version_1 || this.liveAppKeys.has(1));
     if (data.needs_bootstrap) {
-      bootstrapResult = await this.runTag0DeviceBootstrap({
-        userHash: this.meta.user_hash,
-        role: this.meta.role,
-        hasExistingKeyVersion1: Boolean(data.has_key_version_1 || this.liveAppKeys.has(1)),
-      });
-      bootstrappedTag0 = bootstrapResult.ok;
-      if (bootstrappedTag0) {
-        this.inviteBundleJustImported = false;
+      const canRunInitialBootstrap =
+        this.canAutoBootstrapWithPsk() || (this.meta.role === 'admin' && !hasExistingKv1);
+      if (canRunInitialBootstrap) {
+        bootstrapResult = await this.runTag0DeviceBootstrap({
+          userHash: this.meta.user_hash,
+          role: this.meta.role,
+          hasExistingKeyVersion1: hasExistingKv1,
+        });
+        bootstrappedTag0 = bootstrapResult.ok;
+        if (bootstrappedTag0) {
+          this.clearPendingInviteBootstrap();
+        }
+      } else {
+        this.deviceRegisteredOnServer = false;
+        this.deviceHasRegMacOnServer = false;
+        this.lastBootstrapError = null;
       }
     } else {
       if (this.deviceRegisteredOnServer !== false || this.hasUserPrivateKey() || this.liveAppKeys.size > 0) {
@@ -3404,12 +3696,18 @@ export class TelePortClientKeyring {
           if (isTeleportSecurityError(err)) throw err;
         });
       }
-      if (this.inviteBundleJustImported && this.userPsk && !this.hasLiveAppKey() && this.meta.user_hash) {
+      const shouldAutoBindPsk =
+        this.canAutoBootstrapWithPsk() &&
+        Boolean(this.meta.user_hash) &&
+        (this.hasPendingInviteBootstrap() ||
+          (this.deviceRegisteredOnServer === true && this.deviceHasRegMacOnServer === false) ||
+          (this.activeDeviceCountOnServer === 0 && this.deviceRegisteredOnServer === false));
+      if (shouldAutoBindPsk) {
         const guaranteedAlreadyCompleted =
           this.activeDeviceCountOnServer !== null &&
           this.activeDeviceCountOnServer > 0 &&
           this.deviceRegisteredOnServer === false &&
-          !(this.meta.role === 'admin' && !data.has_key_version_1);
+          !(this.meta.role === 'admin' && !hasExistingKv1);
         if (guaranteedAlreadyCompleted) {
           bootstrapResult = {
             ok: false,
@@ -3418,12 +3716,12 @@ export class TelePortClientKeyring {
             message: translateDeviceErrorToGerman('BOOTSTRAP_ALREADY_COMPLETED'),
           };
           this.lastBootstrapError = bootstrapResult;
-          this.inviteBundleJustImported = false;
+          this.clearPendingInviteBootstrap();
         } else {
           bootstrapResult = await this.runTag0DeviceBootstrap({
             userHash: this.meta.user_hash,
             role: this.meta.role,
-            hasExistingKeyVersion1: Boolean(data.has_key_version_1 || this.liveAppKeys.has(1)),
+            hasExistingKeyVersion1: hasExistingKv1,
           }).catch((err): Tag0BootstrapResult => {
             if (isTeleportSecurityError(err)) throw err;
             return {
@@ -3435,7 +3733,7 @@ export class TelePortClientKeyring {
           });
           bootstrappedTag0 = bootstrapResult.ok;
           if (bootstrappedTag0) {
-            this.inviteBundleJustImported = false;
+            this.clearPendingInviteBootstrap();
           }
         }
       }
@@ -3449,12 +3747,18 @@ export class TelePortClientKeyring {
       });
     }
 
+    if (opEpoch !== this.sessionMutationEpoch || this.isExplicitLogoutActive()) {
+      return { ok: false, mode: 'tma' };
+    }
     this.initDataExchanged = true;
     // Vault-Config-Fetch bei ungepairtem Browser ohne Film-Schlüssel auslassen, um Worker-/D1-Budget zu schonen
     if (this.liveAppKeys.size > 0 || this.deviceRegisteredOnServer === true) {
       await this.fetchVaultConfigAndPinTofu({ force: true }).catch((err) => {
         if (isTeleportSecurityError(err)) throw err;
       });
+    }
+    if (opEpoch !== this.sessionMutationEpoch || this.isExplicitLogoutActive()) {
+      return { ok: false, mode: 'tma' };
     }
     await this.persistToHardwareStorage();
 
@@ -3653,14 +3957,17 @@ export class TelePortClientKeyring {
                     : 'BOOTSTRAP_FAILED');
 
         if (inferredErrCode === 'BOOTSTRAP_ALREADY_COMPLETED') {
-          this.activeDeviceCountOnServer = Math.max(1, Number(this.activeDeviceCountOnServer || 0));
+          if (reg_mac_b64u || this.activeDeviceCountOnServer !== 0) {
+            this.activeDeviceCountOnServer = Math.max(1, Number(this.activeDeviceCountOnServer || 0));
+          }
           if (this.deviceRegisteredOnServer !== true) {
             this.deviceRegisteredOnServer = false;
           }
-          this.inviteBundleJustImported = false;
+          this.clearPendingInviteBootstrap();
         } else if (inferredErrCode === 'DEVICE_ID_ALREADY_REVOKED') {
           this.deviceRegisteredOnServer = false;
-          this.inviteBundleJustImported = false;
+          this.deviceHasRegMacOnServer = false;
+          this.clearPendingInviteBootstrap();
         }
 
         const retryAfterHdr = Number(res.headers?.get?.('Retry-After') || 0);
@@ -3742,6 +4049,10 @@ export class TelePortClientKeyring {
         this.suppressLiveAppKeyEmit = prevSuppressBootstrap;
       }
       this.deviceRegisteredOnServer = true;
+      if (reg_mac_b64u) {
+        this.deviceHasRegMacOnServer = true;
+        this.clearPendingInviteBootstrap();
+      }
       this.activeDeviceCountOnServer = Math.max(1, Number(this.activeDeviceCountOnServer || 0));
       this.lastBootstrapError = null;
       this.lastEnvelopesEtag = '';
@@ -3780,10 +4091,17 @@ export class TelePortClientKeyring {
    * POST /api/v1/auth/apk/challenge -> sign("TELEPORT_V1_APK_AUTH:" + challenge_token) -> POST /api/v1/auth/apk/verify
    */
   public async authenticateStandaloneChallengeResponse(opts: { force?: boolean } = {}): Promise<boolean> {
+    if (this.isExplicitLogoutActive()) {
+      return false;
+    }
     if (!opts.force && this.deviceRegisteredOnServer === false) {
       return false;
     }
+    const opEpoch = this.sessionMutationEpoch;
     const dev = await this.ensureDeviceKeypair();
+    if (opEpoch !== this.sessionMutationEpoch || this.isExplicitLogoutActive()) {
+      return false;
+    }
     const chalRes = await fetch('/api/v1/auth/apk/challenge', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -3796,6 +4114,9 @@ export class TelePortClientKeyring {
       ok?: boolean;
       challenge_token?: string;
     } | null;
+    if (opEpoch !== this.sessionMutationEpoch || this.isExplicitLogoutActive()) {
+      return false;
+    }
     if (!chalRes.ok || !chalData?.ok || !chalData.challenge_token) {
       return false;
     }
@@ -3829,6 +4150,9 @@ export class TelePortClientKeyring {
       envelopes?: Array<{ key_version: number; wrapped_app_key_b64u: string }>;
     } | null;
 
+    if (opEpoch !== this.sessionMutationEpoch || this.isExplicitLogoutActive()) {
+      return false;
+    }
     if (!verRes.ok || !verData?.ok || !verData.session_token) {
       const errCode = String(verData?.error || '').toUpperCase();
       if (verRes.status === 403 && (errCode === 'DEVICE_OR_USER_REVOKED' || errCode === 'DEVICE_NOT_REGISTERED')) {
@@ -3838,6 +4162,7 @@ export class TelePortClientKeyring {
     }
 
     this.deviceRegisteredOnServer = true;
+    this.clearPendingInviteToken();
     this.setSessionToken(verData.session_token);
     if (verData.user_hash) this.meta.user_hash = verData.user_hash;
     if (verData.role) this.meta.role = verData.role;
@@ -3863,6 +4188,9 @@ export class TelePortClientKeyring {
     }
 
     await this.unwrapReceivedEnvelopes(verData.wrapped_user_key_b64u, appEnvelopesInput);
+    if (opEpoch !== this.sessionMutationEpoch || this.isExplicitLogoutActive()) {
+      return false;
+    }
     await this.persistToHardwareStorage();
     return true;
   }
@@ -4088,9 +4416,16 @@ export class TelePortClientKeyring {
     if (this.refreshEnvelopesInFlight) {
       return this.refreshEnvelopesInFlight;
     }
+    if (this.isExplicitLogoutActive()) {
+      return false;
+    }
+    const opEpoch = this.sessionMutationEpoch;
     const task = (async (): Promise<boolean> => {
       const dev = await this.ensureDeviceKeypair();
-      const tgInitData = getTelegramWebApp()?.initData || '';
+      if (opEpoch !== this.sessionMutationEpoch || this.isExplicitLogoutActive()) {
+        return false;
+      }
+      const tgInitData = this.isExplicitLogoutActive() ? '' : (getTelegramWebApp()?.initData || '');
       const canSendEtag = Boolean(
         this.lastEnvelopesEtag && this.lastEnvelopesDeviceId === dev.device_id
       );
@@ -4112,6 +4447,9 @@ export class TelePortClientKeyring {
         }
       );
 
+      if (opEpoch !== this.sessionMutationEpoch || this.isExplicitLogoutActive()) {
+        return false;
+      }
       // 304 Not Modified: Worker bestätigt unveränderten Key-Zustand -> 0 JSON-Parse, 0 Krypto-Unwrap, 0 Storage-Write!
       if (res.status === 304) {
         const nextEtag = String(res.headers.get('ETag') || '').trim();
@@ -4148,12 +4486,17 @@ export class TelePortClientKeyring {
         detail?: string;
         user_hash?: string;
         device_registered?: boolean;
+        device_has_reg_mac?: boolean;
         current_key_version?: number;
         has_current_key_envelope?: boolean;
         server_time_ms?: number;
         wrapped_user_key_b64u?: string;
         envelopes?: Array<{ key_version: number; wrapped_app_key_b64u: string }>;
       } | null;
+
+      if (opEpoch !== this.sessionMutationEpoch || this.isExplicitLogoutActive()) {
+        return false;
+      }
 
       if (data && typeof data.server_time_ms === 'number' && Number.isFinite(data.server_time_ms)) {
         this.serverTimeOffsetMs = Math.round(data.server_time_ms - Date.now());
@@ -4227,6 +4570,9 @@ export class TelePortClientKeyring {
       if (typeof data.device_registered === 'boolean') {
         this.deviceRegisteredOnServer = data.device_registered;
       }
+      if (typeof data.device_has_reg_mac === 'boolean') {
+        this.deviceHasRegMacOnServer = data.device_has_reg_mac;
+      }
       if (data.user_hash) this.meta.user_hash = data.user_hash;
       const prevMaxLocalKv =
         this.liveAppKeys.size > 0 ? Math.max(...Array.from(this.liveAppKeys.keys())) : 0;
@@ -4235,6 +4581,9 @@ export class TelePortClientKeyring {
       }
       const receivedCount = Array.isArray(data.envelopes) ? data.envelopes.length : 0;
       const unwrapRes = await this.unwrapReceivedEnvelopes(data.wrapped_user_key_b64u, data.envelopes);
+      if (opEpoch !== this.sessionMutationEpoch || this.isExplicitLogoutActive()) {
+        return false;
+      }
       const nextMaxLocalKv =
         this.liveAppKeys.size > 0 ? Math.max(...Array.from(this.liveAppKeys.keys())) : 0;
       const serverCurrentKv = Math.max(
@@ -5359,6 +5708,9 @@ export class TelePortClientKeyring {
     max_devices: number;
     remaining_revocations_30d: number;
   }> {
+    if (this.isExplicitLogoutActive() || (!this.sessionToken && !this.meta.user_hash)) {
+      throw new Error('Bitte zuerst anmelden.');
+    }
     const forceRefresh = Boolean(opts?.forceRefresh);
     if (
       !forceRefresh &&
@@ -5373,11 +5725,15 @@ export class TelePortClientKeyring {
     if (this.listDevicesInFlight) {
       return this.listDevicesInFlight;
     }
+    const opEpoch = this.sessionMutationEpoch;
     const task = (async () => {
       const dev = await this.ensureDeviceKeypair();
       const res = await this.fetchWithKeyringAuth('/api/v1/devices', {
         method: 'GET',
       });
+      if (opEpoch !== this.sessionMutationEpoch || this.isExplicitLogoutActive()) {
+        throw new Error('Bitte zuerst anmelden.');
+      }
       const data = (await res.json().catch(() => null)) as {
         ok?: boolean;
         error?: string;
@@ -5386,6 +5742,9 @@ export class TelePortClientKeyring {
         remaining_revocations_30d?: number;
       } | null;
 
+      if (opEpoch !== this.sessionMutationEpoch || this.isExplicitLogoutActive()) {
+        throw new Error('Bitte zuerst anmelden.');
+      }
       if (!res.ok || !data || !data.ok) {
         throw new Error(translateDeviceErrorToGerman(data?.error || 'Geräteliste konnte nicht geladen werden.'));
       }
@@ -5452,19 +5811,43 @@ export class TelePortClientKeyring {
 
     this.listDevicesCache = null;
     this.lastEnvelopesEtag = '';
+    const removedSelf = Boolean(this.deviceKeys && cleanId === this.deviceKeys.device_id);
     if (this.activeDeviceCountOnServer !== null && this.activeDeviceCountOnServer > 0) {
       this.activeDeviceCountOnServer = Math.max(0, this.activeDeviceCountOnServer - 1);
     }
-    if (this.deviceKeys && cleanId === this.deviceKeys.device_id) {
+    if (removedSelf) {
       this.deviceRegisteredOnServer = false;
+      this.deviceHasRegMacOnServer = false;
     }
     if (this.activeDeviceCountOnServer === 0 && this.lastBootstrapError?.errorCode === 'BOOTSTRAP_ALREADY_COMPLETED') {
       this.lastBootstrapError = null;
     }
 
+    let autoBootstrapped = false;
+    if (
+      !removedSelf &&
+      this.activeDeviceCountOnServer === 0 &&
+      this.deviceRegisteredOnServer !== true &&
+      this.meta.user_hash &&
+      this.canAutoBootstrapWithPsk() &&
+      !this.isExplicitLogoutActive()
+    ) {
+      const bootRes = await this.runTag0DeviceBootstrap({
+        userHash: this.meta.user_hash,
+        role: this.meta.role,
+        hasExistingKeyVersion1: this.liveAppKeys.has(1),
+      }).catch(() => null);
+      if (bootRes?.ok) {
+        autoBootstrapped = true;
+        this.listDevicesCache = null;
+      }
+    }
+
     return {
       ok: true,
-      message: 'Gerät wurde erfolgreich entfernt und der Schlüssel-Zugriff widerrufen.',
+      message: autoBootstrapped
+        ? 'Altes Gerät entfernt — dieses Gerät wurde automatisch mit deinem Einladungs-Schlüssel verknüpft!'
+        : 'Gerät wurde erfolgreich entfernt und der Schlüssel-Zugriff widerrufen.',
       remaining_revocations_30d: data.remaining_revocations_30d,
     };
   }

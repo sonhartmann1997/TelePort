@@ -695,3 +695,121 @@ Access-Control-Expose-Headers: Date, Retry-After, ETag
 - **D1-Tabellen (V1.5):**
   - `community_ingest_queue (id, airlock_chat_id, airlock_msg_id, msg_kind, sealed_meta_b64u, status, target_replicas, replicated_refs_json, fail_count, last_error, created_at, updated_at)`
   - `delivery_bots (bot_id, bot_username, zone, mode, accessible_channels_json, is_active, health_status, fail_count, last_used_at, created_at, updated_at)`
+
+---
+
+## 8. Key-System-Upgrade (K1–K6): Welcome-Envelope V1, 3-Symbol-SAS, Schlüsselbund `v1..vN`, 2-Tresor-Split, X25519-Treuhänder & VIP-Clubkarte
+
+> **Zero-Knowledge-Invariante (K1–K6):** Cloudflare Worker & D1 sehen niemals `app_key`, `user_key`, `user_psk`, `encKey`, `#inv=`/`#card=`-Fragmente, Klartext-VIP-Codes oder unverschlüsselte Clubkarten. Legacy-`TPKEY1`-Codes bleiben leise im Hintergrund abwärtskompatibel, erscheinen aber nicht mehr als Fachbegriff im Standard-UI.
+
+### 8.1 80-Bit-VIP-Zugangscode (Crockford Base32)
+- **Alphabet (32 Zeichen, ohne verwechselbare `I, L, O, U`):** `0123456789ABCDEFGHJKMNPQRSTVWXYZ`
+- **Erzeugung (`generateVipInviteCode16`):** 10 kryptografisch zufällige Bytes (80 Bit) werden MSB-first in 16 × 5-Bit-Gruppen kodiert und im Anzeigeformat `XXXX-XXXX-XXXX-XXXX` ausgegeben.
+- **Normalisierung (`normalizeVipInviteCode16`):**
+  1. Entfernt Whitespace und Bindestriche (`/[\s\u2010-\u2015\u2212-]+/g`).
+  2. Konvertiert in Großbuchstaben.
+  3. Korrigiert Verwechslungen `O/o -> 0` sowie `I/i/L/l -> 1`.
+  4. Lehnt `U` sowie alle Zeichen außerhalb des Crockford-Base32-Alphabets und jede Länge `≠ 16` ab.
+  5. Gibt den kanonischen **16-Zeichen-ASCII-String** zurück (exakter UTF-8-Passwort-Input für PBKDF2).
+
+### 8.2 HKDF-Domain-Separation (`deriveWelcomeEnvelopeKeys`)
+Eingaben: `code16` (normalisiert auf 16 Zeichen) und `inviteId` (strikt `^[a-zA-Z0-9_-]{1,64}$`).
+1. `salt = UTF8("TP_WELCOME_V1:" + inviteId)`
+2. `masterInviteKey (32 B) = PBKDF2-HMAC-SHA256(password = UTF8(normalizeVipInviteCode16(code16)), salt = salt, iterations = 310000, len = 32)`
+3. **Zwei strikt getrennte HKDF-SHA256-Zweige:**
+   - `encKey (32 B) = HKDF-SHA256(ikm = masterInviteKey, salt = salt, info = UTF8("TP_WELCOME_ENC_V1"), len = 32)` — **verlässt niemals die Clients**.
+   - `claimToken (32 B) = HKDF-SHA256(ikm = masterInviteKey, salt = salt, info = UTF8("TP_WELCOME_CLAIM_V1"), len = 32)`
+   - `claimTokenHash (32 B) = SHA-256(claimToken)` → `claimTokenHashB64u` (43 Base64URL-Zeichen ohne `=`).
+4. Der Worker speichert ausschließlich `(invite_id, claim_token_hash_b64u, welcome_envelope_b64u)` und vergleicht `SHA-256(client_claim_token)` per `timingSafeEqual` — ohne jeden kryptografischen Rückschluss auf `encKey`. Alle temporären Key-Buffer (`codeBytes`, `masterInviteKey`, `encKey`, `claimToken`) werden im `finally`-Block via `.fill(0)` genullt.
+
+### 8.3 VIP-Welcome-Envelope V1 (`sealWelcomeEnvelopeV1` / `openWelcomeEnvelopeV1`)
+- Nutzt das bestehende `0x02`-AES-256-GCM-Format (Abschnitt 4.2) mit fixem **`1024-B`-Bucket-Padding** (`BUCKET_SIZE_CATALOG`), `deflate-raw`, `16-B` `kcommit` und kanonischem AAD:
+  `TP_WELCOME_AAD_V1:<inviteId>:<deviceTier>:<role>` (`deviceTier ∈ {"leaf", "trusted"}`, `role = "vip"`).
+- **Kanonisches Klartext-JSON-Schema (`schema: 1`):**
+  ```json
+  {
+    "schema": 1,
+    "role": "vip",
+    "device_tier": "leaf | trusted",
+    "app_keys": { "1": "<43-char-b64u>", "2": "<43-char-b64u>" },
+    "active_app_key_version": 2,
+    "user_key_b64u": "<43-char-b64u>",
+    "user_psk_b64u": "<43-char-b64u, NUR bei device_tier='trusted'!>",
+    "admin_ed25519_pubkey": "<43-char-b64u Raw-Ed25519>",
+    "admin_escrow_x25519_pubkey": "<43-char-b64u Raw-X25519, optional>",
+    "label_hint": "<optional, max 128 Zeichen>"
+  }
+  ```
+- **Harte Sicherheits-Invarianten:**
+  1. **Leaf-`0x01`-TV-Isolation:** Bei `device_tier = "leaf"` darf `user_psk_b64u` **niemals** vorhanden sein (wird beim Versiegeln und Öffnen hart abgelehnt). Bei `device_tier = "trusted"` ist `user_psk_b64u` (32 B, non-zero) zwingend erforderlich.
+  2. **Automatisch beglaubigtes TOFU-Pinning:** `admin_ed25519_pubkey` wird strikt gegen RFC-8032-Regeln (Abschnitt 0.6 & 5.1) geprüft und nach erfolgreichem Öffnen als gepinnter Admin-Key übernommen (bestehende TOFU-Pins werden niemals still überschrieben).
+  3. **Schlüssel-Trennung:** Falls `admin_escrow_x25519_pubkey` gesetzt ist, muss es ein kanonischer RFC-7748-X25519-Key sein und strikt ungleich `admin_ed25519_pubkey`.
+
+### 8.4 Schlüsselbund (`KeyringMap` für `v1..vN`)
+- Hält alle historischen und aktuellen `app_key`-Versionen `{ [version]: Uint8Array(32) }` zusammen mit `activeVersion` (`>= 1`).
+- **Kein D1-Massen-Re-Encrypt bei Rotation:** Bestehende `media_catalog`-/`media_sources`-Zeilen werden anhand ihrer gespeicherten `key_version` aus `KeyringMap` entschlüsselt; neue Schreibvorgänge nutzen stets `activeVersion`.
+- `rotateKey(newVersion, key)` erzwingt streng monotone Versionserhöhung (`newVersion > activeVersion`) bei Erhalt aller Altversionen `v1..vN-1`; `destroy()` nullt alle gespeicherten Key-Buffer mit `.fill(0)`.
+
+### 8.5 Deterministischer 3-Symbol-SAS (`deriveVisualSas3`)
+- Berechnet `digest = SHA-256(inputBytes)` und extrahiert die ersten **15 Bit (MSB-first)** als drei 5-Bit-Indizes (`0..31`, `32³ = 32.768` Kombinationen):
+  - `bits16 = (digest[0] << 8) | digest[1]`
+  - `idx0 = (bits16 >>> 11) & 0x1f`, `idx1 = (bits16 >>> 6) & 0x1f`, `idx2 = (bits16 >>> 1) & 0x1f`
+- **Verbindliche, farbenblind-sichere 32er-Symbolliste (Index `0..31`, JS ↔ Kotlin identisch):**
+  `0: ☀️ Sonne`, `1: 🚲 Fahrrad`, `2: 🌲 Baum`, `3: ⚓ Anker`, `4: 🏠 Haus`, `5: 🔑 Schlüssel`, `6: 🎸 Gitarre`, `7: ⛵ Schiff`,
+  `8: 🌙 Mond`, `9: ⭐ Stern`, `10: 🔥 Feuer`, `11: ☔ Schirm`, `12: 🍎 Apfel`, `13: ☕ Kaffee`, `14: ⏰ Wecker`, `15: 📖 Buch`,
+  `16: 🔔 Glocke`, `17: 📷 Kamera`, `18: 🚂 Zug`, `19: 🚀 Rakete`, `20: 👑 Krone`, `21: 💎 Diamant`, `22: 🎈 Ballon`, `23: 🎁 Geschenk`,
+  `24: ⚽ Ball`, `25: 🌻 Blume`, `26: 🐟 Fisch`, `27: 🐱 Katze`, `28: 🐶 Hund`, `29: 🐝 Biene`, `30: 🐸 Frosch`, `31: ⛺ Zelt`.
+
+### 8.6 2-Tresor-Split (`splitRecoverySecret2of2` / `combineRecoverySecret2of2`) & Recovery-Vault V1
+- **Informationstheoretischer 2-aus-2-Split:** Ein 32-Byte-Zufallsgeheimnis `secret` wird mittels CSPRNG-`partA` (32 B, non-zero, `partA ≠ secret`) in `partA` (für D1) und `partB = secret XOR partA` (für Telegram `CloudStorage`) aufgeteilt. Weder D1 noch Telegram `CloudStorage` allein lernen ein einziges Bit über `secret`.
+- **Optionaler 4-Ziffern-Schutzfaktor (`deriveRecoveryPinAuthTokenV1`):**
+  - `pinToken (32 B) = PBKDF2-HMAC-SHA256(UTF8(pin4), UTF8("TP_RECOVERY_PIN_V1:" + userHash + ":" + vaultId), 310000, 32)` → `pinTokenHashB64u = Base64URL(SHA-256(pinToken))`.
+  - Dient **ausschließlich** zur serverseitigen, streng rate-limitierten Autorisierung des `partA`-Abrufs (niemals alleiniger Verschlüsselungsschlüssel!).
+- **Recovery-Vault V1 (`sealRecoveryVaultV1` / `openRecoveryVaultV1`):**
+  - Verschlüsselt `{ schema: 1, app_keys, active_app_key_version, user_key_b64u, user_psk_b64u?, admin_ed25519_pubkey, admin_escrow_x25519_pubkey?, created_at? }` als `0x02`-GCM-Envelope mit **`1024-B`-Bucket-Padding** und AAD `TP_RECOVERY_VAULT_AAD_V1:<userHash>:<vaultVersion>`.
+
+### 8.7 Admin-Treuhänder (RFC-7748 X25519 User-Key-Escrow V1)
+- **Strikte Schlüsseltrennung:** Der Admin erzeugt ein eigenständiges RFC-7748-X25519-Treuhänder-Schlüsselpaar (`admin_escrow_x25519_priv` / `admin_escrow_x25519_pubkey`), das strikt vom `admin_ed25519`-Signierschlüssel getrennt ist (`Ed25519 ≠ X25519`).
+- **Umfang:** Verpackt **ausschließlich** die rohen 32 Bytes von `user_key_b64u` (kein `user_psk`, keine `app_keys`).
+- **Binär-Envelope `0x02` (exakt 125 Bytes → Base64URL ohne `=`):**
+  `[0x02] || eph_x25519_pub (32 B) || hkdf_salt (16 B) || gcm_nonce (12 B) || kcommit (16 B) || aes_256_gcm_ct_with_tag (48 B)`
+  - `x25519_shared = X25519(eph_priv, admin_escrow_x25519_pub)` (All-Zero-Rejection nach RFC 7748 §6.1).
+  - `info = UTF8("TP_ESCROW_V1|" + userHash + "|" + keyVersion + "|" + ephPubB64u + "|" + adminEscrowX25519PubB64u)`
+  - `okm (48 B) = HKDF-SHA256(ikm = x25519_shared, salt = hkdf_salt, info = info, len = 48)` → `wrapKey = okm[0..31]`, `kcommit = okm[32..47]`, `GCM-AAD = info`, `tagLength = 128 Bit`.
+
+### 8.8 VIP-Clubkarte (`generateClubCardPayloadV1` / `parseClubCardPayloadV1`)
+- **Format:** `TPCARD1:<card_id>.<secret_b64u_43 | XXXX-XXXX-XXXX-XXXX>` (als QR-String oder ausschließlich im URL-Fragment `#card=TPCARD1:...`, niemals als Query-Parameter!).
+- **Zwei Modi mit identischer HKDF-Domänentrennung (`salt = UTF8("TP_CLUBCARD_V1:" + card_id)`):**
+  - **256-Bit-QR-Geheimnis (`secret256`):** `masterKey = secret32` (direktes HKDF-SHA256, da volle 256-Bit-Entropie).
+  - **16-Zeichen-Fallback (`code16`):** `masterKey = PBKDF2-HMAC-SHA256(UTF8(normalizeVipInviteCode16(code16)), salt, 310000, 32)`.
+  - `encKey (32 B) = HKDF-SHA256(masterKey, salt, UTF8("TP_CLUBCARD_ENC_V1"), 32)` (client-only).
+  - `claimToken (32 B) = HKDF-SHA256(masterKey, salt, UTF8("TP_CLUBCARD_CLAIM_V1"), 32)` → `claimTokenHashB64u = Base64URL(SHA-256(claimToken))`.
+  - Welcome-Envelope-AAD: `TP_CLUBCARD_AAD_V1:<card_id>:<deviceTier>:<role>` (`0x02`-GCM, `1024-B`-Bucket).
+- **Sofortige Kartensperre:** Da der Server `(card_id, claim_token_hash_b64u)` führt, kann eine verlorene Papierkarte per `card_id` sofort gesperrt werden.
+
+### 8.9 Golden Test Vectors F–J (JS ↔ Kotlin CI-Pflicht für Schritt K5)
+
+- **Vector F — 80-Bit-VIP-Code & Welcome-Envelope HKDF (`310.000` PBKDF2-Iterationen):**
+  - `code_bytes (10 B, Hex)`: `0123456789abcdef0123` → `code_formatted`: `04HM-ASW9-NF6Y-Y093` → `code_normalized`: `04HMASW9NF6YY093`
+  - `invite_id`: `inv_k1_vector_01`
+  - `encKey (Hex)`: `e2b475fdf1d61edf6e65adf77024256b6c4b670285c77ae0e7c50f2866ffa27e`
+  - `claimToken (Hex)`: `47606e5ff20ab3053861488d9f87e11f1d7d3c761e4374a2c15674e56c412959`
+  - `claimTokenHashB64u`: `5pqiUC8mKPUtddWtfs-d3Hyw5zGYmu87B5zJ_XrqaYw`
+  - `trusted AAD`: `TP_WELCOME_AAD_V1:inv_k1_vector_01:trusted:vip`
+- **Vector G — 3-Symbol-SAS (`deriveVisualSas3`):**
+  - UTF-8 `"TELEPORT_SAS_K1_TEST"` → SHA-256 `4ce56dc5...` → Indizes `[9, 19, 18]` → `"⭐ Stern · 🚀 Rakete · 🚂 Zug"`
+  - Hex `000102030405060708090a0b0c0d0e0f` → SHA-256 `be45cb26...` → Indizes `[23, 25, 2]` → `"🎁 Geschenk · 🌻 Blume · 🌲 Baum"`
+- **Vector H — 2-Tresor-XOR-Split & optionaler 4-Ziffern-Abruf-Schutz:**
+  - `secret (Hex)`: `606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f`
+  - `partA (Hex)`: `a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebf` (`oKGio6SlpqeoqaqrrK2ur7CxsrO0tba3uLm6u7y9vr8`)
+  - `partB (Hex)`: `c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0` (`wMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMA`)
+  - `pin4 = "2468"`, `user_hash = "uh_test_01"`, `vault_id = "vault_01"` → `pinTokenHashB64u`: `RX5Z4wZxjY40FEULYhgM4pbUu8E1l7rNNMCon_nwAyk`
+- **Vector I — X25519 Admin-Treuhänder (`sealUserKeyEscrowV1`, RFC-7748-Keys aus Vector E):**
+  - `user_hash = "uh_test_01"`, `key_version = 1`, `user_key_b64u = "QEFCQ0RFRkdISUpLTE1OT1BRUlNUVVZXWFlaW1xdXl8"`
+  - `admin_escrow_x25519_pubkey = "3p7bfXt9wbTTW2HC7OQ1Nz-DQ8hbeGdNrfx-FG-IK08"`
+  - `info`: `TP_ESCROW_V1|uh_test_01|1|hSDwCYkwp1R0i33ctD73Wg2_Og0mOBr066SpjqqbTmo|3p7bfXt9wbTTW2HC7OQ1Nz-DQ8hbeGdNrfx-FG-IK08`
+  - `envelope_b64u` (`salt = a0..af`, `nonce = b0..bb`): `AoUg8AmJMKdUdIt93LQ-91oNvzoNJjga9OukqY6qm05qoKGio6SlpqeoqaqrrK2ur7CxsrO0tba3uLm6u7vR-Q5p3KeVphlB1VuBWYF2fXk4aPUQnWh2FY0EaE83AGIDPTpXrkwpUVxAOr1l3syoLKnRzfxSD7pDB3wM7t8`
+- **Vector J — VIP-Clubkarte (`secret256` & `code16`):**
+  - `card_id = "cc_k1_vector_01"`, `secret_b64u = "gIGCg4SFhoeIiYqLjI2Oj5CRkpOUlZaXmJmam5ydnp8"` → `encKey (Hex)`: `deba6f28ea85b141cb46f2a7265e1ea723cc52983a929d70dc03b893cc69ee5b`, `claimTokenHashB64u`: `D1djr3I02bMejc1G3AHRveRMesn2kh0-LwdP4WWukZk`
+  - `card_id = "cc_k1_vector_02"`, `code16 = "04HM-ASW9-NF6Y-Y093"` → `encKey (Hex)`: `f8d5e34fda0ae674bd953ff4a9f4beb4dc20cc2edd806e3556c041ef65839d13`, `claimTokenHashB64u`: `giO5Zd0LShw6aQZxlEVGNtHwKGapMPyR82XnjSIoUrk`
+

@@ -675,6 +675,8 @@
                   }
                   if (pr.status === "confirmed" && pr.user && pr.sessionToken) {
                     stopTvPairPollClient();
+                    if (typeof setExplicitLogoutActiveClient === "function") setExplicitLogoutActiveClient(false);
+                    if (typeof bumpClientAuthEpochClient === "function") bumpClientAuthEpochClient();
                     sessionToken = pr.sessionToken;
                     try { localStorage.setItem("tma_session_token", sessionToken); } catch (_e) {}
                     if (typeof window.saveCachedAuthUserSnapshot === "function") window.saveCachedAuthUserSnapshot(sessionToken, pr.user, false);
@@ -1188,6 +1190,9 @@
                     const filterMount = document.getElementById("floatingFilterMount");
                     if (filterMount && typeof buildFloatingFilterBarHtml === "function") {
                       tpMountSafeTemplateClient(filterMount, buildFloatingFilterBarHtml());
+                    }
+                    if (state && state.sidebarOpen && typeof renderFilterSidebarContent === "function") {
+                      renderFilterSidebarContent(false);
                     }
                   }
                   if (filtersChanged && typeof clearClientMediaCaches === "function") clearClientMediaCaches();

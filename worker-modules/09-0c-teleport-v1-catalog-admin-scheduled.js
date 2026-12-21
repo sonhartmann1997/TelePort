@@ -1,3 +1,141 @@
+  // 10a. Encrypted 0-D1 Catalog Snapshot from Cloudflare KV behind Login Auth
+  //      (GET /api/v1/catalog/snapshot & GET /api/v1/catalog/snapshot/:part)
+  if (
+    method === "GET" &&
+    (pathname === "/api/v1/catalog/snapshot" ||
+      pathname === "/api/catalog/snapshot" ||
+      pathname.startsWith("/api/v1/catalog/snapshot/") ||
+      pathname.startsWith("/api/catalog/snapshot/"))
+  ) {
+    if (!tpV1HasAnyAuthHeader(request)) {
+      return tpV1JsonResponse(request, url, env, { ok: false, error: "UNAUTHORIZED" }, 401);
+    }
+    const rawDb = await tpV1GetReadyDb(env);
+    if (!rawDb) {
+      return tpV1JsonResponse(request, url, env, { ok: false, error: "D1_UNAVAILABLE" }, 503);
+    }
+    const caller = await tpV1ResolveAuthenticatedCaller(request, env, rawDb);
+    if (!caller) {
+      return tpV1AuthRejectedResponse(request, url, env);
+    }
+    if (caller.shadow_quarantine || caller.status === "shadow_quarantine") {
+      return tpV1JsonResponse(
+        request,
+        url,
+        env,
+        { ok: false, error: "SHADOW_QUARANTINE" },
+        403
+      );
+    }
+    const kvBinding =
+      env?.MOVIE_SAVED && typeof env.MOVIE_SAVED.get === "function"
+        ? env.MOVIE_SAVED
+        : null;
+    if (!kvBinding) {
+      return tpV1JsonResponse(
+        request,
+        url,
+        env,
+        { ok: false, error: "SNAPSHOT_NOT_FOUND" },
+        404
+      );
+    }
+    const SNAP_PART_RE = /^tp-snap-\d{4}\.bin$/;
+    let partName = String(url.searchParams.get("part") || "").trim();
+    if (!partName) {
+      const subMatch = pathname.match(/^\/api(?:\/v1)?\/catalog\/snapshot\/([^/]+)$/);
+      if (subMatch) {
+        try {
+          partName = decodeURIComponent(subMatch[1]).trim();
+        } catch {
+          partName = "";
+        }
+      }
+    }
+    const ifNoneMatch = String(request.headers.get("If-None-Match") || "").trim();
+
+    if (partName) {
+      if (!SNAP_PART_RE.test(partName)) {
+        return tpV1JsonResponse(
+          request,
+          url,
+          env,
+          { ok: false, error: "INVALID_SNAPSHOT_PART" },
+          400
+        );
+      }
+      const partBody = await kvBinding.get(`tp_catalog_snapshot_v1:part:${partName}`);
+      if (!partBody) {
+        return tpV1JsonResponse(
+          request,
+          url,
+          env,
+          { ok: false, error: "SNAPSHOT_PART_NOT_FOUND" },
+          404
+        );
+      }
+      const partEtag = `"tp-snap-part-${await tpV1Sha256Hex(partBody.slice(0, 128) + ":" + partBody.length)}"`;
+      if (ifNoneMatch && ifNoneMatch === partEtag) {
+        return new Response(null, {
+          status: 304,
+          headers: tpV1BuildHeaders(request, url, env, {
+            "Cache-Control": "private, no-store",
+            "ETag": partEtag,
+          }),
+        });
+      }
+      return new Response(partBody, {
+        status: 200,
+        headers: tpV1BuildHeaders(request, url, env, {
+          "Content-Type": "text/plain; charset=utf-8",
+          "Cache-Control": "private, no-store",
+          "ETag": partEtag,
+        }),
+      });
+    }
+
+    const manifestRaw = await kvBinding.get("tp_catalog_snapshot_v1:manifest");
+    if (!manifestRaw) {
+      return tpV1JsonResponse(
+        request,
+        url,
+        env,
+        { ok: false, error: "SNAPSHOT_NOT_FOUND" },
+        404
+      );
+    }
+    let manifestObj = null;
+    try {
+      manifestObj = JSON.parse(manifestRaw);
+    } catch {
+      return tpV1JsonResponse(
+        request,
+        url,
+        env,
+        { ok: false, error: "SNAPSHOT_NOT_FOUND" },
+        404
+      );
+    }
+    const manifestEtag = `"tp-snap-v1-${Number(manifestObj?.snapshot_revision_id || 0)}-${Number(manifestObj?.key_version || 1)}"`;
+    if (ifNoneMatch && ifNoneMatch === manifestEtag) {
+      return new Response(null, {
+        status: 304,
+        headers: tpV1BuildHeaders(request, url, env, {
+          "Cache-Control": "private, no-store",
+          "ETag": manifestEtag,
+        }),
+      });
+    }
+    return new Response(manifestRaw, {
+      status: 200,
+      headers: tpV1BuildHeaders(request, url, env, {
+        "Content-Type": "application/json; charset=utf-8",
+        "Cache-Control": "private, no-store",
+        "ETag": manifestEtag,
+      }),
+    });
+  }
+
   // 10. Cursor-Paginated Delta-Sync (GET /api/catalog/sync & /api/v1/catalog/sync)
   if (
     method === "GET" &&
@@ -2231,13 +2369,23 @@ async function tpV15RunSelfHealReplicationStep(rawDb, env, options = {}) {
 }
 
 async function tpV2RedeemInviteToken(rawDb, env, rawParam, tgUserId) {
-  const token = String(rawParam || "").trim();
-  if (!/^inv_[A-Za-z0-9_-]{32}$/.test(token)) {
-    return { ok: false, reason: "INVALID_INVITE_FORMAT" };
-  }
   const cleanTgId = String(tgUserId || "").trim();
   if (!/^\d{1,20}$/.test(cleanTgId)) {
     return { ok: false, reason: "INVALID_TG_ID" };
+  }
+  const userHash = await tpV1ComputeUserHash(env, cleanTgId);
+  // Already-active users silently ignore spent/revoked/expired invite links (0 writes to invite_tokens)
+  if (typeof countD1Subrequest === "function") countD1Subrequest();
+  const existingUser = await rawDb
+    .prepare("SELECT status FROM allowed_users WHERE user_hash = ?1")
+    .bind(userHash)
+    .first();
+  if (existingUser && existingUser.status === "active") {
+    return { ok: true, already_active: true, user_hash: userHash };
+  }
+  const token = String(rawParam || "").trim();
+  if (!/^inv_[A-Za-z0-9_-]{32}$/.test(token)) {
+    return { ok: false, reason: "INVALID_INVITE_FORMAT" };
   }
   const tokenHash = await tpV1Sha256Hex(token);
   const now = Date.now();
@@ -2251,7 +2399,6 @@ async function tpV2RedeemInviteToken(rawDb, env, rawParam, tgUserId) {
   if (Number(updRes?.meta?.changes || 0) !== 1) {
     return { ok: false, reason: "INVITE_EXHAUSTED_OR_REVOKED" };
   }
-  const userHash = await tpV1ComputeUserHash(env, cleanTgId);
   await d1BatchChunked(rawDb, [
     rawDb
       .prepare(
@@ -2331,14 +2478,17 @@ async function runTeleportV1ScheduledTick(event, env, ctx) {
     return;
   }
 
+  const TP_V1_INVITE_RETENTION_MS = 7 * 24 * 60 * 60 * 1000; // 7 days post-expiry / post-revocation
+  const inviteCutoff = now - TP_V1_INVITE_RETENTION_MS;
+
   let probe = null;
   try {
     if (typeof countD1Subrequest === "function") countD1Subrequest();
     probe = await rawDb
       .prepare(
-        "SELECT (SELECT last_cleanup_at FROM system_meta WHERE id = 1) AS last_cleanup_at, EXISTS(SELECT 1 FROM pairing_sessions WHERE expires_at < ?1) AS has_pairing, EXISTS(SELECT 1 FROM admin_nonces WHERE expires_at < ?2) AS has_nonces, EXISTS(SELECT 1 FROM user_state_idempotency WHERE expires_at < ?2) AS has_idem, EXISTS(SELECT 1 FROM active_delivery_chunks WHERE last_used_at < ?3) AS has_delivery"
+        "SELECT (SELECT last_cleanup_at FROM system_meta WHERE id = 1) AS last_cleanup_at, EXISTS(SELECT 1 FROM pairing_sessions WHERE expires_at < ?1) AS has_pairing, EXISTS(SELECT 1 FROM admin_nonces WHERE expires_at < ?2) AS has_nonces, EXISTS(SELECT 1 FROM user_state_idempotency WHERE expires_at < ?2) AS has_idem, EXISTS(SELECT 1 FROM active_delivery_chunks WHERE last_used_at < ?3) AS has_delivery, EXISTS(SELECT 1 FROM invite_tokens WHERE expires_at < ?4 OR ((is_revoked = 1 OR used_count >= max_uses) AND created_at < ?4)) AS has_invites"
       )
-      .bind(now - 60000, now, now - TP_V1_DELIVERY_TTL_MS)
+      .bind(now - 60000, now, now - TP_V1_DELIVERY_TTL_MS, inviteCutoff)
       .first();
   } catch (err) {
     console.warn("[tpV1Scheduled] Daily cleanup probe failed:", err?.message || err);
@@ -2387,6 +2537,15 @@ async function runTeleportV1ScheduledTick(event, env, ctx) {
           "DELETE FROM active_delivery_chunks WHERE last_used_at < ?1 AND rowid IN (SELECT rowid FROM active_delivery_chunks WHERE last_used_at < ?1 LIMIT 1000)"
         )
         .bind(now - TP_V1_DELIVERY_TTL_MS)
+    );
+  }
+  if (Number(probe.has_invites || 0) === 1) {
+    cleanupStmts.push(
+      rawDb
+        .prepare(
+          "DELETE FROM invite_tokens WHERE (expires_at < ?1 OR ((is_revoked = 1 OR used_count >= max_uses) AND created_at < ?1)) AND rowid IN (SELECT rowid FROM invite_tokens WHERE expires_at < ?1 OR ((is_revoked = 1 OR used_count >= max_uses) AND created_at < ?1) LIMIT 1000)"
+        )
+        .bind(inviteCutoff)
     );
   }
 

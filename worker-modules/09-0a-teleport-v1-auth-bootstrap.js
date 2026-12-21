@@ -1388,7 +1388,9 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
             const payload = redeemRes.ok
               ? {
                   chat_id: chatId,
-                  text: "✅ Einladung angenommen! Tippe unten auf „TelePort öffnen“, um die Mini-App zu starten.",
+                  text: redeemRes.already_active
+                    ? "✅ Dein Konto ist bereits freigeschaltet! Tippe unten auf „TelePort öffnen“, um die Mini-App zu starten."
+                    : "✅ Einladung angenommen! Tippe unten auf „TelePort öffnen“, um die Mini-App zu starten.",
                   reply_markup: {
                     inline_keyboard: [[{ text: "🎬 TelePort öffnen", web_app: { url: appOrigin } }]],
                   },
@@ -1437,6 +1439,8 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
     pathname === "/api/auth/tma-session" ||
     pathname === "/api/auth/guest-pass" ||
     pathname === "/api/catalog/sync" ||
+    pathname === "/api/catalog/snapshot" ||
+    pathname.startsWith("/api/catalog/snapshot/") ||
     pathname === "/api/sources/sync" ||
     pathname === "/api/tma/vault/config" ||
     pathname === "/api/curators/self/envelope" ||
@@ -1730,9 +1734,6 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
             /^inv_[A-Za-z0-9_-]{32}$/.test(body.invite_token.trim())
           ? body.invite_token.trim()
           : "";
-    if (candidateInviteToken) {
-      await tpV2RedeemInviteToken(rawDb, env, candidateInviteToken, verifiedTelegramId);
-    }
 
     const requestedDeviceId = String(
       body?.device_id ||
@@ -1741,17 +1742,27 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
         ""
     ).trim();
 
+    if (typeof tpV14EnsureAdditiveSchema === "function") {
+      await tpV14EnsureAdditiveSchema(rawDb);
+    }
+
     const fetchAuthSummaryRow = async () => {
       if (typeof countD1Subrequest === "function") countD1Subrequest();
       return await rawDb
         .prepare(
-          "SELECT u.user_hash, u.role, u.status, m.db_epoch_id, m.current_key_version, m.min_write_key_version, m.catalog_revision_id, (SELECT COUNT(1) FROM user_devices d WHERE d.user_hash = u.user_hash AND d.revoked_at IS NULL) AS active_device_count, CASE WHEN ?2 != '' THEN (SELECT COUNT(1) FROM user_devices d WHERE d.user_hash = u.user_hash AND d.device_id = ?2 AND d.revoked_at IS NULL) ELSE 0 END AS this_device_registered, (SELECT COUNT(1) FROM key_envelopes k WHERE k.user_hash = u.user_hash AND k.key_version = COALESCE(m.current_key_version, 1) AND k.status = 'active') AS active_key_count, (SELECT COUNT(1) FROM key_envelopes) AS total_key_envelopes FROM allowed_users u LEFT JOIN system_meta m ON m.id = 1 WHERE u.user_hash = ?1"
+          "SELECT u.user_hash, u.role, u.status, m.db_epoch_id, m.current_key_version, m.min_write_key_version, m.catalog_revision_id, (SELECT COUNT(1) FROM user_devices d WHERE d.user_hash = u.user_hash AND d.revoked_at IS NULL) AS active_device_count, CASE WHEN ?2 != '' THEN (SELECT COUNT(1) FROM user_devices d WHERE d.user_hash = u.user_hash AND d.device_id = ?2 AND d.revoked_at IS NULL) ELSE 0 END AS this_device_registered, CASE WHEN ?2 != '' THEN (SELECT COUNT(1) FROM user_devices d WHERE d.user_hash = u.user_hash AND d.device_id = ?2 AND d.revoked_at IS NULL AND d.reg_mac_b64u != '') ELSE 0 END AS this_device_has_reg_mac, (SELECT COUNT(1) FROM key_envelopes k WHERE k.user_hash = u.user_hash AND k.key_version = COALESCE(m.current_key_version, 1) AND k.status = 'active') AS active_key_count, (SELECT COUNT(1) FROM key_envelopes) AS total_key_envelopes FROM allowed_users u LEFT JOIN system_meta m ON m.id = 1 WHERE u.user_hash = ?1"
         )
         .bind(userHash, requestedDeviceId)
         .first();
     };
 
     let row = await fetchAuthSummaryRow();
+    if ((!row || row.status !== "active") && candidateInviteToken) {
+      const redeemRes = await tpV2RedeemInviteToken(rawDb, env, candidateInviteToken, verifiedTelegramId);
+      if (redeemRes && redeemRes.ok) {
+        row = await fetchAuthSummaryRow();
+      }
+    }
     if (!row && adminIdSet.has(String(verifiedTelegramId))) {
       try {
         if (typeof countD1Subrequest === "function") countD1Subrequest();
@@ -1782,9 +1793,12 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
 
     const activeDevices = Number(row.active_device_count || 0);
     const thisDeviceRegistered = Number(row.this_device_registered || 0) > 0;
+    const thisDeviceHasRegMac = Number(row.this_device_has_reg_mac || 0) > 0;
     const totalKeyEnvelopes = Number(row.total_key_envelopes || 0);
-    const hasExistingCatalog = Number(row.catalog_revision_id || 0) > 0;
+    const catalogRevisionId = Number(row.catalog_revision_id || 0);
+    const hasExistingCatalog = catalogRevisionId > 0;
     const hasKeyVersion1 = totalKeyEnvelopes > 0 || hasExistingCatalog;
+    const hasActiveKeyEnvelope = Number(row.active_key_count || 0) > 0;
     const needsBootstrap =
       activeDevices === 0 || (row.role === "admin" && !hasKeyVersion1);
     const expiresAt = now + TP_V1_SESSION_TTL_MS;
@@ -1806,8 +1820,11 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
       db_epoch_id: row.db_epoch_id || "",
       current_key_version: Number(row.current_key_version || 1),
       min_write_key_version: Number(row.min_write_key_version || 1),
+      catalog_revision_id: catalogRevisionId,
       active_device_count: activeDevices,
       device_registered: thisDeviceRegistered,
+      device_has_reg_mac: thisDeviceHasRegMac,
+      has_active_key_envelope: hasActiveKeyEnvelope,
       has_key_version_1: hasKeyVersion1,
       needs_bootstrap: needsBootstrap,
     });
@@ -2060,6 +2077,9 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
     const bootstrappedKeyVersion1 = Boolean(
       caller.role === "admin" && wrappedAppKey && Number(bootRes?.[1]?.meta?.changes ?? 0) === 1
     );
+    if (bootstrappedKeyVersion1 && typeof tpV1InvalidateCatalogKeyVipCache === "function") {
+      tpV1InvalidateCatalogKeyVipCache(rawDb, caller.user_hash);
+    }
     const expiresAt = now + TP_V1_SESSION_TTL_MS;
     const sessionToken = await tpV1SignToken(env, "tp1s", {
       uh: caller.user_hash,

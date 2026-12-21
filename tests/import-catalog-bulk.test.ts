@@ -931,6 +931,80 @@ async function main() {
     );
     console.log('[PASS] 6. Local Delta-Update Diffing (--state-file) & Encrypted Vault Backup/Restore (scrypt + AES-256-GCM)');
 
+    // 7. Duplicate-row deduplication: uniqueCatalogRows / uniqueSourcesRows prevent false-positive POST_IMPORT_VERIFICATION_FAILED
+    const dupNdjson = path.join(tmpBase, 'duplicates.ndjson');
+    const dupChunksDir = path.join(tmpBase, 'dup-chunks');
+    const dupBackupDir = path.join(tmpBase, 'dup-backups');
+    const dupCheckpoint = path.join(tmpBase, 'dup-checkpoint.json');
+    fs.writeFileSync(
+      dupNdjson,
+      [
+        JSON.stringify({ kind: 'catalog', media_id: 'm_101', tmdb_id: 101, media_type: 'movie', meta: { title: 'Dup Movie A v1', year: 2020 } }),
+        JSON.stringify({ kind: 'catalog', media_id: 'm_101', tmdb_id: 101, media_type: 'movie', meta: { title: 'Dup Movie A v2', year: 2020 } }),
+        JSON.stringify({ kind: 'catalog', media_id: 'm_102', tmdb_id: 102, media_type: 'movie', meta: { title: 'Unique Movie B', year: 2021 } }),
+        JSON.stringify({ kind: 'sources', media_id: 'm_101', tmdb_id: 101, season: 0, episode: 0, sources: [{ source_id: 'src_dup_1' }] }),
+        JSON.stringify({ kind: 'sources', media_id: 'm_101', tmdb_id: 101, season: 0, episode: 0, sources: [{ source_id: 'src_dup_2' }] }),
+        JSON.stringify({ kind: 'sources', media_id: 'm_102', tmdb_id: 102, season: 0, episode: 0, sources: [{ source_id: 'src_uniq_1' }] }),
+      ].join('\n') + '\n',
+      'utf8'
+    );
+    const dupImport = await runBulkCatalogImport({
+      inputPath: dupNdjson,
+      format: 'ndjson',
+      outDir: dupChunksDir,
+      keyVersion: 1,
+      startRevision: 1,
+      dryRun: false,
+      mapInvalidIds: false,
+      maxRowsPerChunk: 500,
+      maxChunkBytes: 9_500_000,
+      appKeyBytes: appKey,
+      repoRoot: process.cwd(),
+    });
+    assert.equal(dupImport.manifest.catalogRows, 3, 'catalogRows tracks total emitted upserts');
+    assert.equal(dupImport.manifest.uniqueCatalogRows, 2, 'uniqueCatalogRows tracks deduplicated media_id count');
+    assert.equal(dupImport.manifest.sourcesRows, 3, 'sourcesRows tracks total emitted source upserts');
+    assert.equal(dupImport.manifest.uniqueSourcesRows, 2, 'uniqueSourcesRows tracks deduplicated (media_id, season, episode) count');
+
+    const dupDb = new DatabaseSync(':memory:');
+    await ensureSchema({ DB: new SqliteD1Adapter(dupDb) });
+    dupDb.exec(migrationSql);
+    const dupMockExec = (_cmd: string, args: string[]): CommandExecResult => {
+      if (args.includes('export')) {
+        const outEq = args.find((a) => a.startsWith('--output='));
+        const outPath = outEq ? outEq.slice('--output='.length) : args[args.indexOf('--output') + 1];
+        fs.writeFileSync(outPath, '-- mock backup\n', 'utf8');
+        return { status: 0, stdout: 'exported', stderr: '' };
+      }
+      if (args.includes('--command')) {
+        const sql = args[args.indexOf('--command') + 1];
+        const rows = dupDb.prepare(sql).all();
+        return { status: 0, stdout: JSON.stringify([{ results: rows, success: true }]), stderr: '' };
+      }
+      const fileEq = args.find((a) => a.startsWith('--file='));
+      const fileIdx = args.indexOf('--file');
+      if (fileEq || fileIdx !== -1) {
+        const sqlPath = fileEq ? fileEq.slice('--file='.length) : args[fileIdx + 1];
+        dupDb.exec(fs.readFileSync(sqlPath, 'utf8'));
+        return { status: 0, stdout: 'ok', stderr: '' };
+      }
+      return { status: 1, stdout: '', stderr: 'unexpected args' };
+    };
+    const dupUploadRes = runUploadD1Bulk({
+      dbName: 'teleport-dup-test',
+      chunksDir: dupChunksDir,
+      backupDir: dupBackupDir,
+      checkpointPath: dupCheckpoint,
+      execCommand: dupMockExec,
+    });
+    assert.equal(dupUploadRes.verification?.verified, true, 'Post-import verification must pass using deduplicated unique counts');
+    assert.equal(dupUploadRes.verification?.remoteCatalogCount, 2);
+    assert.equal(dupUploadRes.verification?.expectedMinCatalogRows, 2);
+    assert.equal(dupUploadRes.verification?.remoteSourcesCount, 2);
+    assert.equal(dupUploadRes.verification?.expectedMinSourcesRows, 2);
+    dupDb.close();
+    console.log('[PASS] 7. Duplicate-key deduplication (uniqueCatalogRows/uniqueSourcesRows) prevents false POST_IMPORT_VERIFICATION_FAILED');
+
     console.log('\nALL PAKET 4 BULK IMPORT & D1 UPLOAD TESTS PASSED');
   } finally {
     fs.rmSync(tmpBase, { recursive: true, force: true });
