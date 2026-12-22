@@ -4425,6 +4425,9 @@
       body[data-device="tv"] .season-toolbar-row,
       body[data-device="tv"] .tp-status-ampel-banner,
       body[data-device="tv"] .tp-status-ampel-item,
+      body[data-device="tv"] .tp-device-onboarding-card,
+      body[data-device="tv"] .tp-k3-onboard-card,
+      body[data-device="tv"] .tp-vip-empty-state-card,
       body[data-device="tv"] .tp-overlay-backdrop,
       body[data-device="tv"] .tp-overlay-card,
       body[data-device="tv"] .tp-vault-banner,
@@ -4451,6 +4454,8 @@
       body[data-device="tv"]:not([data-theme="light"]) .tv-elevator-subpanel,
       body[data-device="tv"]:not([data-theme="light"]) #tvSofaRemoteDock,
       body[data-device="tv"]:not([data-theme="light"]) .tp-status-ampel-banner,
+      body[data-device="tv"]:not([data-theme="light"]) .tp-device-onboarding-card,
+      body[data-device="tv"]:not([data-theme="light"]) .tp-k3-onboard-card,
       body[data-device="tv"]:not([data-theme="light"]) .tp-overlay-card,
       body[data-device="tv"]:not([data-theme="light"]) .tp-vault-banner,
       body[data-device="tv"]:not([data-theme="light"]) .tp-antispam-hud-card,
@@ -4478,6 +4483,8 @@
       body[data-device="tv"][data-theme="light"] .tv-elevator-subpanel,
       body[data-device="tv"][data-theme="light"] #tvSofaRemoteDock,
       body[data-device="tv"][data-theme="light"] .tp-status-ampel-banner,
+      body[data-device="tv"][data-theme="light"] .tp-device-onboarding-card,
+      body[data-device="tv"][data-theme="light"] .tp-k3-onboard-card,
       body[data-device="tv"][data-theme="light"] .tp-overlay-card,
       body[data-device="tv"][data-theme="light"] .tp-vault-banner,
       body[data-device="tv"][data-theme="light"] .tp-antispam-hud-card,
@@ -4499,6 +4506,12 @@
       body[data-device="tv"] .tv-elevator-subpanel,
       body[data-device="tv"] .elevator-backdrop,
       body[data-device="tv"] .tp-status-ampel-banner,
+      body[data-device="tv"] .tp-device-onboarding-card,
+      body[data-device="tv"] .tp-k3-onboard-card,
+      body[data-device="tv"] .tp-k3-primary-btn,
+      body[data-device="tv"] .tp-k3-secondary-btn,
+      body[data-device="tv"] .tp-k3-util-btn,
+      body[data-device="tv"] .tp-onboard-step,
       body[data-device="tv"] .tp-overlay-card,
       body[data-device="tv"] .tp-admin-primary-tab,
       body[data-device="tv"] .search-autocomplete-box,
@@ -4957,6 +4970,13 @@
         padding-left: calc(14px + var(--tv-os-x, 0px));
         padding-right: calc(14px + var(--tv-os-x, 0px));
         padding-bottom: calc(36px + var(--tv-os-y, 0px));
+      }
+      body[data-tv-overscan]:not([data-tv-overscan="0"]) .tp-status-ampel-banner-mount {
+        padding-left: calc(14px + var(--tv-os-x, 0px));
+        padding-right: calc(14px + var(--tv-os-x, 0px));
+      }
+      body[data-tv-overscan]:not([data-tv-overscan="0"]).hero-slider-expanded:not(.hero-scrolled-past):not(.page-scrolled):not(.modal-open-pause-hero):not(.tp-onboarding-card-visible) .tp-status-ampel-banner-mount:not(:empty) {
+        top: calc(var(--sticky-header-height, 54px) + var(--tg-safe-top, env(safe-area-inset-top, 0px)) + var(--tv-os-y, 0px) + 10px);
       }
       body[data-tv-overscan]:not([data-tv-overscan="0"]) .hero,
       body[data-tv-overscan]:not([data-tv-overscan="0"]) .detail-hero-stage {

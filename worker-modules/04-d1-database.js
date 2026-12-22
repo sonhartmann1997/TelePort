@@ -3,13 +3,13 @@
 const s=Number,_=String,$=Boolean,I=Array.isArray,A=Date.now,c=memoryFallback,M=ensureD1Schema,O=trackStat,K=getRawD1Binding,j=countD1Subrequest,ee=scoreTelegramFileIdValidity,Xe=normalizeExportFileIdChannel,Ie=extractExportMessageIdFromFileId,Ue=extractEpisodeVersionLabel,Nt=buildEpisodeVersionsArray,ge=enrichStreamFileRowMeta,re=normalizeCompareString,Le=formatUserRowForClient,De=setCachedTmdb,Be=getCachedTmdb,Fe=getEntityFromD1,xe=saveEntityToD1,yt=deleteEntityFromD1,Lt=getMovieFromD1,Rt=saveMovieToD1,At=getSeriesFromD1,lt=saveSeriesToD1,bs=getSeasonFromD1,Ns=saveSeasonToD1,ct=getEpisodeFilesFromD1,It=getMovieFilesFromD1,St=parseAndNormalizeTelegramChannelInput,ut=releaseExpiredChannelIngestLocksInD1;
 const d1SchemaPromiseByDb=new WeakMap;let Ee=null,ke=0,Re=0;
 const pt="20261201_v8",D1_MOVIE_TTL_MS=720*60*60*1e3,D1_SEARCH_TTL_MS=10080*60*1e3,Ne=D1_MOVIE_TTL_MS,et=D1_SEARCH_TTL_MS;
-const TELEPORT_V1_SCHEMA_VERSION=1,TELEPORT_V1_SCHEMA_CHECKSUM="v1_13_2026_teleport_v20_wishes_25_tables";
+const TELEPORT_V1_SCHEMA_VERSION=1,TELEPORT_V1_SCHEMA_CHECKSUM="v1_14_2026_teleport_k2_vip_keys_29_tables";
 const TELEPORT_V1_DDL_STATEMENTS=[
   "PRAGMA foreign_keys = ON",
   "CREATE TABLE IF NOT EXISTS schema_migrations (version INTEGER PRIMARY KEY,name TEXT NOT NULL,applied_at INTEGER NOT NULL,checksum_sha256 TEXT NOT NULL)",
   "CREATE TABLE IF NOT EXISTS system_meta (id INTEGER PRIMARY KEY CHECK (id = 1),schema_version INTEGER NOT NULL DEFAULT 1,db_epoch_id TEXT NOT NULL,current_key_version INTEGER NOT NULL DEFAULT 1,min_write_key_version INTEGER NOT NULL DEFAULT 1,catalog_revision_id INTEGER NOT NULL DEFAULT 0,min_supported_app_version TEXT NOT NULL DEFAULT '1.0.0',client_api_version INTEGER NOT NULL DEFAULT 1,ingest_pub_key TEXT NOT NULL DEFAULT '',beacon_chat_id TEXT NOT NULL DEFAULT '',last_cleanup_at INTEGER NOT NULL DEFAULT 0,updated_at INTEGER NOT NULL)",
-  "CREATE TABLE IF NOT EXISTS allowed_users (user_hash TEXT PRIMARY KEY,role TEXT NOT NULL DEFAULT 'member' CHECK (role IN ('admin','trusted','member')),status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active','revoked','shadow_quarantine')),created_at INTEGER NOT NULL,updated_at INTEGER NOT NULL)",
-  "CREATE TABLE IF NOT EXISTS user_devices (user_hash TEXT NOT NULL,device_id TEXT NOT NULL,platform TEXT NOT NULL CHECK (platform IN ('web','android_tv','android_mobile')),device_name TEXT NOT NULL DEFAULT '',device_pubkey_b64u TEXT NOT NULL,enc_pub_key TEXT NOT NULL DEFAULT '',enc_key_sig_b64u TEXT NOT NULL DEFAULT '',wrapped_user_key_b64u TEXT NOT NULL,delivery_tg_hash TEXT NOT NULL DEFAULT '',revoked_at INTEGER DEFAULT NULL,last_seen_at INTEGER NOT NULL,created_at INTEGER NOT NULL,PRIMARY KEY (user_hash,device_id),FOREIGN KEY (user_hash) REFERENCES allowed_users(user_hash) ON DELETE CASCADE)",
+  "CREATE TABLE IF NOT EXISTS allowed_users (user_hash TEXT PRIMARY KEY,role TEXT NOT NULL DEFAULT 'member' CHECK (role IN ('admin','trusted','member')),status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active','revoked','shadow_quarantine')),is_vip INTEGER NOT NULL DEFAULT 0 CHECK (is_vip IN (0,1)),created_at INTEGER NOT NULL,updated_at INTEGER NOT NULL)",
+  "CREATE TABLE IF NOT EXISTS user_devices (user_hash TEXT NOT NULL,device_id TEXT NOT NULL,platform TEXT NOT NULL CHECK (platform IN ('web','android_tv','android_mobile')),device_name TEXT NOT NULL DEFAULT '',device_pubkey_b64u TEXT NOT NULL,enc_pub_key TEXT NOT NULL DEFAULT '',enc_key_sig_b64u TEXT NOT NULL DEFAULT '',wrapped_user_key_b64u TEXT NOT NULL,delivery_tg_hash TEXT NOT NULL DEFAULT '',device_tier TEXT NOT NULL DEFAULT 'trusted' CHECK (device_tier IN ('leaf','trusted')),revoked_by_admin INTEGER NOT NULL DEFAULT 0 CHECK (revoked_by_admin IN (0,1)),revoked_at INTEGER DEFAULT NULL,last_seen_at INTEGER NOT NULL,created_at INTEGER NOT NULL,PRIMARY KEY (user_hash,device_id),FOREIGN KEY (user_hash) REFERENCES allowed_users(user_hash) ON DELETE CASCADE)",
   "CREATE TABLE IF NOT EXISTS pairing_sessions (pairing_code TEXT PRIMARY KEY,device_id TEXT NOT NULL,platform TEXT NOT NULL DEFAULT 'android_tv',device_name TEXT NOT NULL DEFAULT '',device_pubkey_b64u TEXT NOT NULL,device_enc_pub_key TEXT NOT NULL DEFAULT '',enc_key_sig_b64u TEXT NOT NULL DEFAULT '',phone_enc_pub_key TEXT NOT NULL DEFAULT '',user_hash TEXT NOT NULL DEFAULT '',wrapped_app_keys_b64u TEXT NOT NULL DEFAULT '',wrapped_user_key_b64u TEXT NOT NULL DEFAULT '',attempts INTEGER NOT NULL DEFAULT 0,status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','sas_ready','approved','expired')),expires_at INTEGER NOT NULL,created_at INTEGER NOT NULL)",
   "CREATE TABLE IF NOT EXISTS key_envelopes (user_hash TEXT NOT NULL,device_id TEXT NOT NULL DEFAULT '*',key_version INTEGER NOT NULL,status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('staged','active')),wrapped_app_key_b64u TEXT NOT NULL,updated_at INTEGER NOT NULL DEFAULT 0,created_at INTEGER NOT NULL,PRIMARY KEY (user_hash,device_id,key_version),FOREIGN KEY (user_hash) REFERENCES allowed_users(user_hash) ON DELETE CASCADE)",
   "CREATE TABLE IF NOT EXISTS storage_channels (channel_id TEXT PRIMARY KEY,role TEXT NOT NULL CHECK (role IN ('storage','admin','airlock')),zone TEXT NOT NULL DEFAULT 'eu-central',account_slot INTEGER NOT NULL DEFAULT 1,dc_id INTEGER NOT NULL DEFAULT 2,is_active INTEGER NOT NULL DEFAULT 1 CHECK (is_active IN (0,1)),health_status TEXT NOT NULL DEFAULT 'healthy',fail_count INTEGER NOT NULL DEFAULT 0,created_at INTEGER NOT NULL)",
@@ -31,6 +31,13 @@ const TELEPORT_V1_DDL_STATEMENTS=[
   "CREATE TABLE IF NOT EXISTS user_profiles (user_hash TEXT NOT NULL,profile_id TEXT NOT NULL,key_version INTEGER NOT NULL,is_deleted INTEGER NOT NULL DEFAULT 0 CHECK (is_deleted IN (0,1)),encrypted_profile_b64u TEXT NOT NULL,updated_at INTEGER NOT NULL,PRIMARY KEY (user_hash,profile_id),FOREIGN KEY (user_hash) REFERENCES allowed_users(user_hash) ON DELETE CASCADE)",
   "CREATE TABLE IF NOT EXISTS guest_passes (pass_id TEXT PRIMARY KEY,owner_user_hash TEXT NOT NULL,token_hash TEXT NOT NULL UNIQUE,device_id TEXT NOT NULL DEFAULT '',label TEXT NOT NULL DEFAULT '',wrapped_readonly_app_key_b64u TEXT NOT NULL,is_revoked INTEGER NOT NULL DEFAULT 0 CHECK (is_revoked IN (0,1)),expires_at INTEGER NOT NULL,created_at INTEGER NOT NULL,FOREIGN KEY (owner_user_hash) REFERENCES allowed_users(user_hash) ON DELETE CASCADE)",
   "CREATE TABLE IF NOT EXISTS media_wishes (wish_id TEXT PRIMARY KEY,user_hash TEXT NOT NULL,key_version INTEGER NOT NULL,status TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open','fulfilled','dismissed')),encrypted_wish_b64u TEXT NOT NULL,created_at INTEGER NOT NULL,updated_at INTEGER NOT NULL,FOREIGN KEY (user_hash) REFERENCES allowed_users(user_hash) ON DELETE CASCADE)",
+  "CREATE TABLE IF NOT EXISTS welcome_envelopes (invite_id TEXT PRIMARY KEY,claim_token_hash_b64u TEXT NOT NULL,envelope_b64u TEXT NOT NULL,role TEXT NOT NULL DEFAULT 'vip' CHECK (role IN ('vip')),device_tier TEXT NOT NULL DEFAULT 'leaf' CHECK (device_tier IN ('leaf','trusted')),label_hint_enc TEXT NOT NULL DEFAULT '',target_user_hash TEXT NOT NULL DEFAULT '',claimed_by_device_id TEXT NOT NULL DEFAULT '',claim_lock_until_ms INTEGER NOT NULL DEFAULT 0,failed_attempts INTEGER NOT NULL DEFAULT 0,expires_at_ms INTEGER NOT NULL,created_at_ms INTEGER NOT NULL,status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','claimed_lock','completed','revoked')))",
+  "CREATE TABLE IF NOT EXISTS live_pairing_tickets (ticket_code TEXT PRIMARY KEY,device_id TEXT NOT NULL,device_pubkey_b64u TEXT NOT NULL,enc_pub_key TEXT NOT NULL,enc_key_sig_b64u TEXT NOT NULL,device_name TEXT NOT NULL DEFAULT '',platform TEXT NOT NULL DEFAULT 'android_tv',sas3_fingerprint TEXT NOT NULL DEFAULT '',role TEXT NOT NULL DEFAULT 'vip' CHECK (role IN ('vip')),device_tier TEXT NOT NULL DEFAULT 'leaf' CHECK (device_tier IN ('leaf','trusted')),wrapped_welcome_b64u TEXT NOT NULL DEFAULT '',target_user_hash TEXT NOT NULL DEFAULT '',expires_at_ms INTEGER NOT NULL,created_at_ms INTEGER NOT NULL DEFAULT 0,status TEXT NOT NULL DEFAULT 'waiting' CHECK (status IN ('waiting','approved','completed','expired')))",
+  "CREATE TABLE IF NOT EXISTS recovery_vaults (user_hash TEXT PRIMARY KEY,part_a_b64u TEXT NOT NULL DEFAULT '',vault_envelope_b64u TEXT NOT NULL DEFAULT '',escrow_user_key_b64u TEXT NOT NULL DEFAULT '',pin_token_hash_b64u TEXT NOT NULL DEFAULT '',pin_failed_attempts INTEGER NOT NULL DEFAULT 0,updated_at_ms INTEGER NOT NULL,FOREIGN KEY (user_hash) REFERENCES allowed_users(user_hash) ON DELETE CASCADE)",
+  "CREATE TABLE IF NOT EXISTS club_cards (card_id TEXT PRIMARY KEY,user_hash TEXT NOT NULL,claim_token_hash_b64u TEXT NOT NULL,envelope_b64u TEXT NOT NULL,device_tier TEXT NOT NULL DEFAULT 'leaf' CHECK (device_tier IN ('leaf','trusted')),failed_attempts INTEGER NOT NULL DEFAULT 0,status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active','revoked')),created_at_ms INTEGER NOT NULL,last_used_at_ms INTEGER NOT NULL DEFAULT 0,FOREIGN KEY (user_hash) REFERENCES allowed_users(user_hash) ON DELETE CASCADE)",
+  "CREATE INDEX IF NOT EXISTS idx_welcome_envelopes_status_exp ON welcome_envelopes (status,expires_at_ms)",
+  "CREATE INDEX IF NOT EXISTS idx_live_pairing_tickets_status_exp ON live_pairing_tickets (status,expires_at_ms)",
+  "CREATE INDEX IF NOT EXISTS idx_club_cards_user_status ON club_cards (user_hash,status)",
   "CREATE INDEX IF NOT EXISTS idx_guest_passes_owner ON guest_passes (owner_user_hash,is_revoked,expires_at DESC)",
   "CREATE INDEX IF NOT EXISTS idx_media_wishes_user_created ON media_wishes (user_hash,created_at DESC)",
   "CREATE INDEX IF NOT EXISTS idx_community_ingest_status ON community_ingest_queue (status, created_at ASC)",
@@ -149,6 +156,7 @@ async function ensureTeleportV1Schema(env){
     ["system_meta","updated_at","ALTER TABLE system_meta ADD COLUMN updated_at INTEGER NOT NULL DEFAULT 0"],
     ["allowed_users","role","ALTER TABLE allowed_users ADD COLUMN role TEXT NOT NULL DEFAULT 'member'"],
     ["allowed_users","status","ALTER TABLE allowed_users ADD COLUMN status TEXT NOT NULL DEFAULT 'active'"],
+    ["allowed_users","is_vip","ALTER TABLE allowed_users ADD COLUMN is_vip INTEGER NOT NULL DEFAULT 0"],
     ["allowed_users","created_at","ALTER TABLE allowed_users ADD COLUMN created_at INTEGER NOT NULL DEFAULT 0"],
     ["allowed_users","updated_at","ALTER TABLE allowed_users ADD COLUMN updated_at INTEGER NOT NULL DEFAULT 0"],
     ["user_devices","platform","ALTER TABLE user_devices ADD COLUMN platform TEXT NOT NULL DEFAULT 'web'"],
@@ -158,6 +166,8 @@ async function ensureTeleportV1Schema(env){
     ["user_devices","enc_key_sig_b64u","ALTER TABLE user_devices ADD COLUMN enc_key_sig_b64u TEXT NOT NULL DEFAULT ''"],
     ["user_devices","wrapped_user_key_b64u","ALTER TABLE user_devices ADD COLUMN wrapped_user_key_b64u TEXT NOT NULL DEFAULT ''"],
     ["user_devices","delivery_tg_hash","ALTER TABLE user_devices ADD COLUMN delivery_tg_hash TEXT NOT NULL DEFAULT ''"],
+    ["user_devices","device_tier","ALTER TABLE user_devices ADD COLUMN device_tier TEXT NOT NULL DEFAULT 'trusted'"],
+    ["user_devices","revoked_by_admin","ALTER TABLE user_devices ADD COLUMN revoked_by_admin INTEGER NOT NULL DEFAULT 0"],
     ["user_devices","revoked_at","ALTER TABLE user_devices ADD COLUMN revoked_at INTEGER DEFAULT NULL"],
     ["user_devices","last_seen_at","ALTER TABLE user_devices ADD COLUMN last_seen_at INTEGER NOT NULL DEFAULT 0"],
     ["user_devices","created_at","ALTER TABLE user_devices ADD COLUMN created_at INTEGER NOT NULL DEFAULT 0"],
@@ -237,7 +247,13 @@ async function ensureTeleportV1Schema(env){
     ["active_delivery_chunks","created_at","ALTER TABLE active_delivery_chunks ADD COLUMN created_at INTEGER NOT NULL DEFAULT 0"],
     ["delivery_bots","encrypted_token_b64u","ALTER TABLE delivery_bots ADD COLUMN encrypted_token_b64u TEXT NOT NULL DEFAULT ''"],
     ["delivery_bots","peer_origin","ALTER TABLE delivery_bots ADD COLUMN peer_origin TEXT NOT NULL DEFAULT ''"],
-    ["delivery_bots","flood_until","ALTER TABLE delivery_bots ADD COLUMN flood_until INTEGER NOT NULL DEFAULT 0"]
+    ["delivery_bots","flood_until","ALTER TABLE delivery_bots ADD COLUMN flood_until INTEGER NOT NULL DEFAULT 0"],
+    ["live_pairing_tickets","platform","ALTER TABLE live_pairing_tickets ADD COLUMN platform TEXT NOT NULL DEFAULT 'android_tv'"],
+    ["live_pairing_tickets","target_user_hash","ALTER TABLE live_pairing_tickets ADD COLUMN target_user_hash TEXT NOT NULL DEFAULT ''"],
+    ["live_pairing_tickets","created_at_ms","ALTER TABLE live_pairing_tickets ADD COLUMN created_at_ms INTEGER NOT NULL DEFAULT 0"],
+    ["recovery_vaults","pin_token_hash_b64u","ALTER TABLE recovery_vaults ADD COLUMN pin_token_hash_b64u TEXT NOT NULL DEFAULT ''"],
+    ["recovery_vaults","pin_failed_attempts","ALTER TABLE recovery_vaults ADD COLUMN pin_failed_attempts INTEGER NOT NULL DEFAULT 0"],
+    ["club_cards","device_tier","ALTER TABLE club_cards ADD COLUMN device_tier TEXT NOT NULL DEFAULT 'leaf'"]
   ];
   const uniqueAlterTables=[...new Set(alterColumns.map(x=>x[0]))];
   const inspectStmts=[
@@ -307,14 +323,15 @@ async function ensureTeleportV1Schema(env){
     const rbStmts=[rawDb.prepare("PRAGMA defer_foreign_keys = ON")];
     if(rebuildAu){
       const hasBotsMask=/\bstarted_bots_mask\b/i.test(auSql);
+      const hasIsVip=/\bis_vip\b/i.test(auSql);
       rbStmts.push(
         rawDb.prepare("DROP TABLE IF EXISTS allowed_users_v2"),
         rawDb.prepare(hasBotsMask
-          ? "CREATE TABLE allowed_users_v2 (user_hash TEXT PRIMARY KEY,role TEXT NOT NULL DEFAULT 'member' CHECK (role IN ('admin','trusted','member')),status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active','revoked','shadow_quarantine')),started_bots_mask INTEGER NOT NULL DEFAULT 1,created_at INTEGER NOT NULL,updated_at INTEGER NOT NULL)"
-          : "CREATE TABLE allowed_users_v2 (user_hash TEXT PRIMARY KEY,role TEXT NOT NULL DEFAULT 'member' CHECK (role IN ('admin','trusted','member')),status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active','revoked','shadow_quarantine')),created_at INTEGER NOT NULL,updated_at INTEGER NOT NULL)"),
+          ? "CREATE TABLE allowed_users_v2 (user_hash TEXT PRIMARY KEY,role TEXT NOT NULL DEFAULT 'member' CHECK (role IN ('admin','trusted','member')),status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active','revoked','shadow_quarantine')),is_vip INTEGER NOT NULL DEFAULT 0 CHECK (is_vip IN (0,1)),started_bots_mask INTEGER NOT NULL DEFAULT 1,created_at INTEGER NOT NULL,updated_at INTEGER NOT NULL)"
+          : "CREATE TABLE allowed_users_v2 (user_hash TEXT PRIMARY KEY,role TEXT NOT NULL DEFAULT 'member' CHECK (role IN ('admin','trusted','member')),status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active','revoked','shadow_quarantine')),is_vip INTEGER NOT NULL DEFAULT 0 CHECK (is_vip IN (0,1)),created_at INTEGER NOT NULL,updated_at INTEGER NOT NULL)"),
         rawDb.prepare(hasBotsMask
-          ? "INSERT INTO allowed_users_v2 (user_hash,role,status,started_bots_mask,created_at,updated_at) SELECT user_hash,role,status,started_bots_mask,created_at,updated_at FROM allowed_users"
-          : "INSERT INTO allowed_users_v2 (user_hash,role,status,created_at,updated_at) SELECT user_hash,role,status,created_at,updated_at FROM allowed_users"),
+          ? `INSERT INTO allowed_users_v2 (user_hash,role,status,is_vip,started_bots_mask,created_at,updated_at) SELECT user_hash,role,status,${hasIsVip?"is_vip":"0"},started_bots_mask,created_at,updated_at FROM allowed_users`
+          : `INSERT INTO allowed_users_v2 (user_hash,role,status,is_vip,created_at,updated_at) SELECT user_hash,role,status,${hasIsVip?"is_vip":"0"},created_at,updated_at FROM allowed_users`),
         rawDb.prepare("DROP TABLE allowed_users"),
         rawDb.prepare("ALTER TABLE allowed_users_v2 RENAME TO allowed_users")
       );

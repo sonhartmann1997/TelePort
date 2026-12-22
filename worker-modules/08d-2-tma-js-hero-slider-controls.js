@@ -2338,10 +2338,13 @@
           }
         }
         if (sbBtn) {
+          const isKids = typeof window.isKidsProfileActiveClient === "function" && window.isKidsProfileActiveClient();
+          const kidsMax = (isKids && typeof window.getActiveProfileMaxFskClient === "function") ? window.getActiveProfileMaxFskClient() : 12;
+          const kidsHint = isKids ? (" · Kinder-Profil aktiv (bis FSK " + kidsMax + ")") : "";
           sbBtn.classList.toggle("has-active-filters", totalActive > 0);
-          sbBtn.title = totalActive > 0
+          sbBtn.title = (totalActive > 0
             ? ("Menü & Filter öffnen (" + totalActive + " aktive Filter)")
-            : "Menü, Filter, Zufall, Account, Design & Ansichtsgröße öffnen";
+            : "Menü, Filter, FSK-Schutz, Zufall, Account, Design & Ansichtsgröße öffnen") + kidsHint;
         }
         const quickResetEl = document.getElementById("searchGenreQuickResetBtn");
         if (quickResetEl) {

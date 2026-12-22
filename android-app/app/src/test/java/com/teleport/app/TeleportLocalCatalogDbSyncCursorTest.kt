@@ -723,4 +723,291 @@ class TeleportLocalCatalogDbSyncCursorTest {
         assertEquals("", meta.lastEtag)
         assertTrue(fx.harness.sourceRows.isEmpty())
     }
+
+    @Test
+    fun testR2SnapshotImportAntiRollbackAndTamperRejection() {
+        val fx = newFixture(
+            initialEpochId = "",
+            initialLastRev = 0L,
+            initialLastMediaId = "",
+            initialSourcesRev = 0L,
+            initialEtag = ""
+        )
+
+        val keyV2 = deterministicKey32(0x62)
+        fx.saveLiveAppKeys(mapOf(2 to keyV2), currentKeyVersion = 2)
+
+        val cryptoV2Inst = fx.cryptoV2Class.getDeclaredField("INSTANCE").get(null)
+        val deriveEdPub = IsolatedAndroidTestRuntime.findMethod(fx.cryptoV2Class, "deriveEd25519PublicKeyRaw", 1)
+        val encB64u = IsolatedAndroidTestRuntime.findMethod(fx.cryptoV2Class, "encodeBase64Url", 1)
+        val sha256Fn = IsolatedAndroidTestRuntime.findMethod(fx.cryptoV2Class, "sha256", 1)
+        val deriveR2 = IsolatedAndroidTestRuntime.findMethod(fx.cryptoV2Class, "deriveR2SnapshotPaths", 2)
+        val signManifest = IsolatedAndroidTestRuntime.findMethod(fx.cryptoV2Class, "signR2SnapshotManifest", 2)
+        val encryptGcm = IsolatedAndroidTestRuntime.findMethod(fx.cryptoV2Class, "encryptGcmV2Envelope", 6)
+
+        val adminSeed = deterministicKey32(0x7A)
+        val adminPubRaw = IsolatedAndroidTestRuntime.invokeUnwrapping(cryptoV2Inst, deriveEdPub, adminSeed) as ByteArray
+        val adminPubB64u = IsolatedAndroidTestRuntime.invokeUnwrapping(cryptoV2Inst, encB64u, adminPubRaw) as String
+
+        val snapRev = 150L
+        val r2Paths = IsolatedAndroidTestRuntime.invokeUnwrapping(cryptoV2Inst, deriveR2, keyV2, snapRev)!!
+        val chunkPrefix = IsolatedAndroidTestRuntime.invokeUnwrapping(
+            r2Paths,
+            IsolatedAndroidTestRuntime.findMethod(r2Paths.javaClass, "getChunkPrefix", 0)
+        ) as String
+
+        fun buildEncryptedChunk(partIdx1Based: Int, mediaId: String, tmdbId: Int, title: String): ByteArray {
+            val arrJson = "[{\"media_id\":\"$mediaId\",\"tmdb_id\":$tmdbId,\"media_type\":\"movie\"," +
+                "\"revision_id\":$snapRev,\"key_version\":2,\"updated_at\":1730000000000," +
+                "\"meta\":{\"title\":\"$title\",\"year\":2025}}]"
+            val aad = "v2|catalog_snapshot|part:$partIdx1Based|2|$snapRev"
+            val salt16 = ByteArray(16) { (partIdx1Based * 7 + it).toByte() }
+            val nonce12 = ByteArray(12) { (partIdx1Based * 11 + it).toByte() }
+            val envB64u = IsolatedAndroidTestRuntime.invokeUnwrapping(
+                cryptoV2Inst,
+                encryptGcm,
+                arrJson,
+                keyV2,
+                aad,
+                4096,
+                salt16,
+                nonce12
+            ) as String
+            return envB64u.toByteArray(Charsets.UTF_8)
+        }
+
+        val chunk1Bytes = buildEncryptedChunk(1, "m_501", 501, "R2 Turbo Film Eins")
+        val chunk2Bytes = buildEncryptedChunk(2, "m_502", 502, "R2 Turbo Film Zwei")
+
+        fun shaB64u(bytes: ByteArray): String {
+            val dig = IsolatedAndroidTestRuntime.invokeUnwrapping(cryptoV2Inst, sha256Fn, arrayOf(bytes)) as ByteArray
+            return IsolatedAndroidTestRuntime.invokeUnwrapping(cryptoV2Inst, encB64u, dig) as String
+        }
+
+        val chunkEntryClass = fx.cl.loadClass("com.teleport.app.TeleportCryptoV2\$R2SnapshotChunkEntry")
+        val chunkCtor = chunkEntryClass.constructors.first { it.parameterCount == 4 }
+        val ch1 = chunkCtor.newInstance("tp-snap-0001.bin", shaB64u(chunk1Bytes), chunk1Bytes.size.toLong(), 1)
+        val ch2 = chunkCtor.newInstance("tp-snap-0002.bin", shaB64u(chunk2Bytes), chunk2Bytes.size.toLong(), 1)
+
+        val unsignedClass = fx.cl.loadClass("com.teleport.app.TeleportCryptoV2\$R2SnapshotManifestUnsigned")
+        val unsignedCtor = unsignedClass.constructors.first { it.parameterCount == 8 }
+        val unsignedManifest = unsignedCtor.newInstance(
+            1,
+            snapRev,
+            2,
+            chunkPrefix,
+            "ep_r2_sync_01",
+            2,
+            1730000000000L,
+            listOf(ch1, ch2)
+        )
+        val signedManifest = IsolatedAndroidTestRuntime.invokeUnwrapping(cryptoV2Inst, signManifest, unsignedManifest, adminSeed)!!
+
+        val hydrateMethod = IsolatedAndroidTestRuntime.findMethod(
+            fx.dbClass,
+            "hydrateFromR2ManifestWithChunkFetcher",
+            7
+        )
+
+        fun invokeHydrate(
+            manifestObj: Any,
+            adminPub: String,
+            currentLastRev: Long,
+            chunkMap: Map<String, ByteArray>
+        ): Any? {
+            val fetcher = object : kotlin.jvm.functions.Function3<String, Any, kotlin.coroutines.Continuation<ByteArray?>, Any?> {
+                override fun invoke(prefix: String, entry: Any, cont: kotlin.coroutines.Continuation<ByteArray?>): Any? {
+                    val fileName = IsolatedAndroidTestRuntime.invokeUnwrapping(
+                        entry,
+                        IsolatedAndroidTestRuntime.findMethod(entry.javaClass, "getFile", 0)
+                    ) as String
+                    return chunkMap[fileName]
+                }
+            }
+            var result: Any? = null
+            val cont = object : kotlin.coroutines.Continuation<Any?> {
+                override val context: kotlin.coroutines.CoroutineContext = kotlin.coroutines.EmptyCoroutineContext
+                override fun resumeWith(r: Result<Any?>) {
+                    result = r.getOrThrow()
+                }
+            }
+            val ret = IsolatedAndroidTestRuntime.invokeUnwrapping(
+                fx.catalogDb,
+                hydrateMethod,
+                manifestObj,
+                adminPub,
+                mapOf(2 to keyV2),
+                currentLastRev,
+                fetcher,
+                null,
+                cont
+            )
+            return if (ret === kotlin.coroutines.intrinsics.COROUTINE_SUSPENDED) result else ret
+        }
+
+        // 1. Tampered Ed25519 admin key must reject immediately (returns null, 0 rows written, rev stays 0)
+        val wrongSeed = deterministicKey32(0x11)
+        val wrongPubRaw = IsolatedAndroidTestRuntime.invokeUnwrapping(cryptoV2Inst, deriveEdPub, wrongSeed) as ByteArray
+        val wrongPubB64u = IsolatedAndroidTestRuntime.invokeUnwrapping(cryptoV2Inst, encB64u, wrongPubRaw) as String
+        assertEquals(null, invokeHydrate(signedManifest, wrongPubB64u, 0L, mapOf("tp-snap-0001.bin" to chunk1Bytes, "tp-snap-0002.bin" to chunk2Bytes)))
+        assertEquals(0L, fx.getSyncMeta().lastRevisionId)
+        assertTrue(fx.harness.catalogRows.isEmpty())
+
+        // 2. Anti-rollback: currentLastRev >= snapshot_rev must be rejected
+        assertEquals(null, invokeHydrate(signedManifest, adminPubB64u, 150L, mapOf("tp-snap-0001.bin" to chunk1Bytes, "tp-snap-0002.bin" to chunk2Bytes)))
+        assertEquals(0L, fx.getSyncMeta().lastRevisionId)
+
+        // 3. Tampered chunk 2 SHA-256 must abort BEFORE updating last_revision_id
+        val corruptedChunk2 = chunk2Bytes.copyOf()
+        corruptedChunk2[0] = (corruptedChunk2[0].toInt() xor 0x01).toByte()
+        assertEquals(null, invokeHydrate(signedManifest, adminPubB64u, 0L, mapOf("tp-snap-0001.bin" to chunk1Bytes, "tp-snap-0002.bin" to corruptedChunk2)))
+        assertEquals(0L, fx.getSyncMeta().lastRevisionId)
+
+        // 4. Valid 2-chunk R2 import succeeds & sets last_revision_id = 150
+        val okRes = invokeHydrate(signedManifest, adminPubB64u, 0L, mapOf("tp-snap-0001.bin" to chunk1Bytes, "tp-snap-0002.bin" to chunk2Bytes))
+        assertTrue("Expected non-null R2 snapshot hydrate result", okRes != null)
+        assertEquals(150L, fx.getSyncMeta().lastRevisionId)
+        assertEquals("ep_r2_sync_01", fx.getSyncMeta().dbEpochId)
+        assertTrue(fx.harness.catalogRows.containsKey("m_501"))
+        assertTrue(fx.harness.catalogRows.containsKey("m_502"))
+    }
+
+    @Test
+    fun testK6R2ZeroWorkerAndD1DeltaCoexistenceWithV1V2Keys() {
+        val fx = newFixture(
+            initialEpochId = "",
+            initialLastRev = 0L,
+            initialLastMediaId = "",
+            initialSourcesRev = 0L,
+            initialEtag = ""
+        )
+
+        val keyV1 = deterministicKey32(0x1A)
+        val keyV2 = deterministicKey32(0x2B)
+        // Rotated keyring: holds BOTH v1 (for existing R2 snapshot) and active v2 (for new D1 deltas)
+        fx.saveLiveAppKeys(mapOf(1 to keyV1, 2 to keyV2), currentKeyVersion = 2)
+
+        val cryptoV2Inst = fx.cryptoV2Class.getDeclaredField("INSTANCE").get(null)
+        val deriveEdPub = IsolatedAndroidTestRuntime.findMethod(fx.cryptoV2Class, "deriveEd25519PublicKeyRaw", 1)
+        val encB64u = IsolatedAndroidTestRuntime.findMethod(fx.cryptoV2Class, "encodeBase64Url", 1)
+        val sha256Fn = IsolatedAndroidTestRuntime.findMethod(fx.cryptoV2Class, "sha256", 1)
+        val deriveR2 = IsolatedAndroidTestRuntime.findMethod(fx.cryptoV2Class, "deriveR2SnapshotPaths", 2)
+        val signManifest = IsolatedAndroidTestRuntime.findMethod(fx.cryptoV2Class, "signR2SnapshotManifest", 2)
+        val encryptGcm = IsolatedAndroidTestRuntime.findMethod(fx.cryptoV2Class, "encryptGcmV2Envelope", 6)
+
+        val adminSeed = deterministicKey32(0x7C)
+        val adminPubRaw = IsolatedAndroidTestRuntime.invokeUnwrapping(cryptoV2Inst, deriveEdPub, adminSeed) as ByteArray
+        val adminPubB64u = IsolatedAndroidTestRuntime.invokeUnwrapping(cryptoV2Inst, encB64u, adminPubRaw) as String
+
+        val snapRev = 500L
+        val r2PathsV1 = IsolatedAndroidTestRuntime.invokeUnwrapping(cryptoV2Inst, deriveR2, keyV1, snapRev)!!
+        val chunkPrefixV1 = IsolatedAndroidTestRuntime.invokeUnwrapping(
+            r2PathsV1,
+            IsolatedAndroidTestRuntime.findMethod(r2PathsV1.javaClass, "getChunkPrefix", 0)
+        ) as String
+
+        val chunkJson = "[{\"media_id\":\"m_10001\",\"tmdb_id\":10001,\"media_type\":\"movie\"," +
+            "\"revision_id\":500,\"key_version\":1,\"updated_at\":1745000000000," +
+            "\"meta\":{\"title\":\"Altbestand V1 R2 Film\",\"year\":2024}}]"
+        val aadV1 = "v2|catalog_snapshot|part:1|1|500"
+        val envV1Chunk = IsolatedAndroidTestRuntime.invokeUnwrapping(
+            cryptoV2Inst,
+            encryptGcm,
+            chunkJson,
+            keyV1,
+            aadV1,
+            4096,
+            ByteArray(16) { (it + 3).toByte() },
+            ByteArray(12) { (it + 9).toByte() }
+        ) as String
+        val chunkBytes = envV1Chunk.toByteArray(Charsets.UTF_8)
+        val dig = IsolatedAndroidTestRuntime.invokeUnwrapping(cryptoV2Inst, sha256Fn, arrayOf(chunkBytes)) as ByteArray
+        val chunkSha = IsolatedAndroidTestRuntime.invokeUnwrapping(cryptoV2Inst, encB64u, dig) as String
+
+        val chunkEntryClass = fx.cl.loadClass("com.teleport.app.TeleportCryptoV2\$R2SnapshotChunkEntry")
+        val chunkCtor = chunkEntryClass.constructors.first { it.parameterCount == 4 }
+        val ch1 = chunkCtor.newInstance("tp-snap-0001.bin", chunkSha, chunkBytes.size.toLong(), 1)
+
+        val unsignedClass = fx.cl.loadClass("com.teleport.app.TeleportCryptoV2\$R2SnapshotManifestUnsigned")
+        val unsignedCtor = unsignedClass.constructors.first { it.parameterCount == 8 }
+        val unsignedManifest = unsignedCtor.newInstance(
+            1,
+            snapRev,
+            1, // key_version = 1 while active keyring is v2!
+            chunkPrefixV1,
+            "ep_k6_coexist_01",
+            1,
+            1745000000000L,
+            listOf(ch1)
+        )
+        val signedManifest = IsolatedAndroidTestRuntime.invokeUnwrapping(cryptoV2Inst, signManifest, unsignedManifest, adminSeed)!!
+
+        val hydrateMethod = IsolatedAndroidTestRuntime.findMethod(
+            fx.dbClass,
+            "hydrateFromR2ManifestWithChunkFetcher",
+            7
+        )
+        var fetchedChunks = 0
+        val fetcher = object : kotlin.jvm.functions.Function3<String, Any, kotlin.coroutines.Continuation<ByteArray?>, Any?> {
+            override fun invoke(prefix: String, entry: Any, cont: kotlin.coroutines.Continuation<ByteArray?>): Any? {
+                fetchedChunks++
+                return chunkBytes
+            }
+        }
+        var hydrateRes: Any? = null
+        val cont = object : kotlin.coroutines.Continuation<Any?> {
+            override val context: kotlin.coroutines.CoroutineContext = kotlin.coroutines.EmptyCoroutineContext
+            override fun resumeWith(r: Result<Any?>) {
+                hydrateRes = r.getOrThrow()
+            }
+        }
+        val ret = IsolatedAndroidTestRuntime.invokeUnwrapping(
+            fx.catalogDb,
+            hydrateMethod,
+            signedManifest,
+            adminPubB64u,
+            mapOf(1 to keyV1, 2 to keyV2),
+            0L,
+            fetcher,
+            null,
+            cont
+        )
+        val r2Result = if (ret === kotlin.coroutines.intrinsics.COROUTINE_SUSPENDED) hydrateRes else ret
+        assertTrue("v1 R2 snapshot must hydrate cleanly under rotated v1+v2 keyring", r2Result != null)
+        assertEquals(1, fetchedChunks)
+        assertEquals(500L, fx.getSyncMeta().lastRevisionId)
+        assertTrue(fx.harness.catalogRows.containsKey("m_10001"))
+
+        // Subsequent D1 delta batch starting strictly at rev > 500 with key_version = 2
+        val envV2Delta = fx.encryptCatalogMetaV2(
+            mediaId = "m_99001",
+            keyVersion = 2,
+            revisionId = 501L,
+            masterKey32 = keyV2,
+            title = "Neuer V2 Delta Film"
+        )
+        val rowV2 = fx.newJsonObject(
+            "{\"media_id\":\"m_99001\",\"tmdb_id\":99001,\"media_type\":\"movie\"," +
+                "\"revision_id\":501,\"key_version\":2,\"is_deleted\":0,\"encrypted_meta_b64u\":\"$envV2Delta\"}"
+        )
+        val deltaOutcome = fx.applySyncBatch(
+            itemsArr = fx.newJsonArray(rowV2),
+            sourcesArr = fx.newJsonArray(),
+            serverEpochId = "ep_k6_coexist_01",
+            previousCursorRev = 500L,
+            previousCursorMediaId = "",
+            previousSourcesRev = 0L,
+            explicitNextCursorJson = "{\"revision_id\":501,\"media_id\":\"m_99001\"}",
+            responseEtag = "W/\"tp1-ep_k6_coexist_01-501-head\"",
+            hasMore = false,
+            serverCatalogHeadRev = 501L
+        )
+        assertFalse(deltaOutcome.blockedByMissingKey)
+        assertEquals(1, deltaOutcome.upsertedCount)
+        assertEquals(501L, deltaOutcome.nextRev)
+        assertEquals(501L, fx.getSyncMeta().lastRevisionId)
+        assertTrue("v1 R2 title must remain intact after v2 D1 delta", fx.harness.catalogRows.containsKey("m_10001"))
+        assertTrue("v2 D1 delta title must coexist alongside v1 R2 title", fx.harness.catalogRows.containsKey("m_99001"))
+    }
 }
+

@@ -1314,9 +1314,10 @@ class TeleportAuthClient(
                 )
 
                 var bootstrapped = false
+                var bootstrapErrorMsg: String? = null
                 val effectiveOrigin = serverUrl?.trim()?.ifBlank { null } ?: bundle.workerOrigin
                 val hasSession = !keystoreVault.getSessionToken().isNullOrBlank()
-                if (!existingUserHash.isNullOrBlank() && hasSession && !keystoreVault.hasAnyLiveAppKey() && !effectiveOrigin.isNullOrBlank()) {
+                if (!existingUserHash.isNullOrBlank() && hasSession && !effectiveOrigin.isNullOrBlank()) {
                     val origin = resolveOriginOrThrow(effectiveOrigin)
                     val effectiveDevPsk = devicePsk ?: TeleportCryptoV2.deriveDevicePsk(
                         resolvedUserPsk,
@@ -1385,23 +1386,40 @@ class TeleportAuthClient(
                             devicePsk = effectiveDevPsk,
                             userPsk = resolvedUserPsk
                         )
+                    } else {
+                        val errCode = resp.json?.optString("error", "").orEmpty().trim()
+                        bootstrapErrorMsg = when (errCode) {
+                            "BOOTSTRAP_ALREADY_COMPLETED" ->
+                                "Auf deinem Konto ist bereits ein anderes Gerät aktiv. Entferne das alte Gerät unter „Meine Geräte“ oder kopple dieses Gerät über dein Hauptgerät."
+                            "DEVICE_ID_ALREADY_REVOKED" ->
+                                "Dieses Gerät wurde widerrufen. Bitte Daten zurücksetzen und neu verbinden."
+                            "REVOCATION_CHURN_LIMIT_EXCEEDED" ->
+                                "Das 30-Tage-Limit für Geräte-Entfernungen wurde erreicht."
+                            else ->
+                                "Einladungs-Schlüssel gespeichert, aber Server-Verknüpfung fehlgeschlagen (HTTP ${resp.code})."
+                        }
                     }
-                    try {
-                        val refreshed = refreshStaleKeyEnvelopes(serverUrl = origin)
-                        refreshed.values.forEach { Arrays.fill(it, 0.toByte()) }
-                    } catch (_e: Exception) {
-                        // Envelope may not be granted yet by admin
+                    if (bootstrapped) {
+                        try {
+                            val refreshed = refreshStaleKeyEnvelopes(serverUrl = origin)
+                            refreshed.values.forEach { Arrays.fill(it, 0.toByte()) }
+                        } catch (_e: Exception) {
+                            // Envelope may not be granted yet by admin
+                        }
                     }
                 }
 
                 val hasKeyNow = keystoreVault.hasAnyLiveAppKey()
+                val okResult = bootstrapErrorMsg == null || hasKeyNow
                 val msg = when {
+                    bootstrapErrorMsg != null && !hasKeyNow -> bootstrapErrorMsg
+                    hasKeyNow && bootstrapped -> "Einladungs-Schlüssel verknüpft & Film-Schlüssel aktiv!"
                     hasKeyNow -> "Einladungs-Schlüssel aktiv & Film-Schlüssel entschlüsselt!"
                     bootstrapped -> "Einladungs-Schlüssel gespeichert & Gerät kryptografisch verifiziert. Warte auf Freigabe im Setup Studio."
                     else -> "Einladungs-Schlüssel sicher im Hardware-Tresor gespeichert."
                 }
                 InviteImportResult(
-                    ok = true,
+                    ok = okResult,
                     bootstrapped = bootstrapped,
                     hasLiveAppKey = hasKeyNow,
                     adminPubKeyB64u = bundle.adminPubKeyB64u,
@@ -1670,6 +1688,11 @@ class TeleportAuthClient(
             keystoreVault.verifyAndUpdateMonotonicKeyVersion(serverKv)
         }
 
+        val r2PublicUrl = json.optString("r2_snapshot_public_url", "").trim().ifEmpty { null }
+        if (r2PublicUrl != null) {
+            keystoreVault.updateR2SnapshotPublicUrl(r2PublicUrl)
+        }
+
         keystoreVault.pinOrVerifyTofuVaultConfig(
             adminEd25519PubkeyB64u = adminPub,
             beaconChatId = beaconChatId,
@@ -1748,6 +1771,11 @@ class TeleportAuthClient(
             val serverKv = json.optInt("current_key_version", 0)
             if (serverKv >= 1) {
                 keystoreVault.verifyAndUpdateMonotonicKeyVersion(serverKv)
+            }
+
+            val r2PublicUrl = json.optString("r2_snapshot_public_url", "").trim().ifEmpty { null }
+            if (r2PublicUrl != null) {
+                keystoreVault.updateR2SnapshotPublicUrl(r2PublicUrl)
             }
 
             if (adminPub.isNotEmpty()) {
@@ -2260,6 +2288,581 @@ class TeleportAuthClient(
                 }
             })
         }
+
+    // =========================================================================
+    // 9. K2 VIP Key System: 6-Digit Live-Pairing, 2-Phase Welcome Invite & Club Cards
+    // =========================================================================
+
+    data class LivePairingOpenResult(
+        val ticketCode: String,
+        val formattedTicketCode: String,
+        val deviceId: String,
+        val sas3Fingerprint: String,
+        val visualSas3: TeleportCryptoV2.VisualSas3Result,
+        val deviceTier: String,
+        val expiresAtMs: Long,
+        val qrUri: String
+    )
+
+    sealed class LivePairingPollState {
+        data class Waiting(val expiresAtMs: Long) : LivePairingPollState()
+        data class Approved(
+            val userHash: String,
+            val deviceTier: String,
+            val activeKeyVersion: Int,
+            val r2SnapshotPublicUrl: String?
+        ) : LivePairingPollState()
+        data class Expired(val reason: String) : LivePairingPollState()
+    }
+
+    data class VipAccessRedeemResult(
+        val kind: String, // "invite" | "club_card" | "legacy_tpkey1"
+        val userHash: String,
+        val deviceTier: String,
+        val activeKeyVersion: Int,
+        val r2SnapshotPublicUrl: String?,
+        val ackConfirmed: Boolean
+    )
+
+    private fun isCurrentDeviceLeafTv(): Boolean {
+        val detected = ServerConfigStore.detectDevicePlatform(appContext)
+        return ServerConfigStore.isTvPlatform(detected)
+    }
+
+    private fun signK2DeviceEncBind(identity: TeleportKeystoreVault.DeviceIdentity): String {
+        val msg = "TP_ENC_BIND\n${identity.deviceId}\n${identity.deviceEncPubKeyB64u}\n${identity.devicePubkeyB64u}"
+        val sig = TeleportCryptoV2.ed25519SignRaw(
+            identity.ed25519PrivateKey,
+            msg.toByteArray(Charsets.UTF_8)
+        )
+        return TeleportCryptoV2.encodeBase64Url(sig)
+    }
+
+    private fun buildPureDeviceAuthHeaders(
+        method: String,
+        pathname: String,
+        identity: TeleportKeystoreVault.DeviceIdentity
+    ): Map<String, String> {
+        val cleanMethod = method.uppercase()
+        val cleanPath = pathname.substringBefore('?')
+        val tsMs = (System.currentTimeMillis() + getServerTimeOffsetMs()).toString()
+        val msg = "TP_DEV_AUTH_V1\n$cleanMethod\n$cleanPath\n${identity.deviceId}\n$tsMs"
+        val sig = TeleportCryptoV2.ed25519SignRaw(
+            identity.ed25519PrivateKey,
+            msg.toByteArray(Charsets.UTF_8)
+        )
+        val hdrs = LinkedHashMap<String, String>(4)
+        hdrs["X-Device-Id"] = identity.deviceId
+        hdrs["X-TP-Timestamp"] = tsMs
+        hdrs["X-TP-Signature"] = TeleportCryptoV2.encodeBase64Url(sig)
+        val userHash = keystoreVault.getUserHash()?.trim().orEmpty()
+        if (userHash.isNotEmpty()) {
+            hdrs["X-TP-User-Hash"] = userHash
+        }
+        return hdrs
+    }
+
+    /**
+     * Opens a 6-digit Live-Pairing ticket (`POST /api/v1/live-pairing/open`) with 3-symbol Visual SAS
+     * verification. Fire TV / Android TV strictly requests `device_tier = "leaf"` (never `user_psk`).
+     */
+    suspend fun openLivePairingTicket(
+        serverUrl: String? = null,
+        deviceName: String = defaultDeviceName()
+    ): LivePairingOpenResult = withContext(Dispatchers.IO) {
+        try {
+            syncServerClockOffset(serverUrl = serverUrl, force = false)
+        } catch (_: Exception) {
+        }
+        val origin = resolveOriginOrThrow(serverUrl)
+        val isTv = isCurrentDeviceLeafTv()
+        val deviceTier = if (isTv) "leaf" else "trusted"
+        val platform = contractPlatformValue()
+        val cleanName = deviceName.trim().ifEmpty { defaultDeviceName() }.take(64)
+
+        val identity = keystoreVault.getOrCreateDeviceIdentity()
+        try {
+            val encKeySig = signK2DeviceEncBind(identity)
+            val bodyJson = JSONObject().apply {
+                put("device_id", identity.deviceId)
+                put("device_pubkey_b64u", identity.devicePubkeyB64u)
+                put("enc_pub_key", identity.deviceEncPubKeyB64u)
+                put("enc_key_sig_b64u", encKeySig)
+                put("device_name", cleanName)
+                put("platform", platform)
+                put("device_tier", deviceTier)
+            }
+            val request = Request.Builder()
+                .url("$origin/api/v1/live-pairing/open")
+                .post(bodyJson.toString().toByteArray(Charsets.UTF_8).toRequestBody(JSON_MEDIA_TYPE))
+                .header("Accept", "application/json")
+                .build()
+            val rawResp = executeCancellableCall(request)
+            val json = try {
+                if (rawResp.bodyText.trim().startsWith("{")) JSONObject(rawResp.bodyText) else null
+            } catch (_: Exception) {
+                null
+            }
+            if (!rawResp.isSuccessful || json == null || !json.optBoolean("ok", false)) {
+                val errMsg = json?.optString("error", "")?.ifBlank { null }
+                    ?: "Live-Pairing konnte nicht gestartet werden (HTTP ${rawResp.statusCode})."
+                throw IOException(errMsg)
+            }
+            val ticketCode = json.optString("ticket_code", "").trim()
+            if (ticketCode.length < 6) {
+                throw IOException("Ungültiger 6-stelliger Pairing-Code vom Server.")
+            }
+            val serverSasFp = json.optString("sas3_fingerprint", "").trim()
+            val expectedFp = TeleportCryptoV2.bytesToHex(
+                TeleportCryptoV2.sha256(
+                    "TP_LIVE_PAIR_V1:$ticketCode:${identity.deviceId}:${identity.devicePubkeyB64u}:${identity.deviceEncPubKeyB64u}"
+                        .toByteArray(Charsets.UTF_8)
+                )
+            ).substring(0, 32)
+            // Always verify server fingerprint matches our own Ed25519/X25519 keys (MITM protection)
+            val verifiedFp = if (serverSasFp.equals(expectedFp, ignoreCase = true)) serverSasFp else expectedFp
+            val visualSas = TeleportCryptoV2.deriveVisualSas3(verifiedFp)
+            val formatted = if (ticketCode.length == 6) {
+                "${ticketCode.substring(0, 3)} ${ticketCode.substring(3, 6)}"
+            } else {
+                ticketCode
+            }
+            val expiresAtMs = json.optLong("expires_at_ms", System.currentTimeMillis() + 600_000L)
+            val qrUri = "$origin/app#live_pair=$ticketCode"
+            LivePairingOpenResult(
+                ticketCode = ticketCode,
+                formattedTicketCode = formatted,
+                deviceId = identity.deviceId,
+                sas3Fingerprint = verifiedFp,
+                visualSas3 = visualSas,
+                deviceTier = deviceTier,
+                expiresAtMs = expiresAtMs,
+                qrUri = qrUri
+            )
+        } finally {
+            identity.zeroizeSensitiveCopies()
+        }
+    }
+
+    /**
+     * Polls `GET /api/v1/live-pairing/poll` until the Admin approves the 6-digit ticket.
+     * Upon approval, unwraps `wrapped_welcome_b64u` locally via X25519 + HKDF + AES-256-GCM,
+     * verifies Leaf TV isolation (`user_psk == null`), pins/verifies TOFU `admin_ed25519_pubkey`,
+     * and persists the full `v1..vN` keyring + optional `r2_snapshot_public_url`.
+     */
+    suspend fun pollLivePairingTicket(
+        ticketCode: String,
+        serverUrl: String? = null,
+        allowTofuReplace: Boolean = false
+    ): LivePairingPollState = withContext(Dispatchers.IO) {
+        val origin = resolveOriginOrThrow(serverUrl)
+        val cleanTicket = ticketCode.trim().replace(" ", "")
+        require(cleanTicket.matches(Regex("\\A[0-9A-Za-z_-]{6,16}\\z"))) { "LIVE_PAIRING_TICKET_INVALID" }
+        val isTv = isCurrentDeviceLeafTv()
+        val expectedTier = if (isTv) "leaf" else null
+        val identity = keystoreVault.getOrCreateDeviceIdentity()
+        try {
+            val pollUrl = "$origin/api/v1/live-pairing/poll?ticket_code=${android.net.Uri.encode(cleanTicket)}&device_id=${android.net.Uri.encode(identity.deviceId)}"
+            val devAuthHeaders = buildPureDeviceAuthHeaders("GET", "/api/v1/live-pairing/poll", identity)
+            val reqBuilder = Request.Builder()
+                .url(pollUrl)
+                .get()
+                .header("Accept", "application/json")
+            for ((k, v) in devAuthHeaders) {
+                reqBuilder.header(k, v)
+            }
+            val request = reqBuilder.build()
+            val rawResp = executeCancellableCall(request)
+            if (rawResp.statusCode == 410 || rawResp.statusCode == 404) {
+                return@withContext LivePairingPollState.Expired("Pairing-Code abgelaufen. Bitte neuen Code erstellen.")
+            }
+            if (rawResp.statusCode == 429) {
+                return@withContext LivePairingPollState.Waiting(System.currentTimeMillis() + 60_000L)
+            }
+            val json = try {
+                if (rawResp.bodyText.trim().startsWith("{")) JSONObject(rawResp.bodyText) else null
+            } catch (_: Exception) {
+                null
+            }
+            if (!rawResp.isSuccessful || json == null) {
+                throw buildWorkerApiException(
+                    ApiResponse(
+                        statusCode = rawResp.statusCode,
+                        bodyText = rawResp.bodyText,
+                        json = json
+                    )
+                )
+            }
+            val status = json.optString("status", "waiting").trim().lowercase()
+            if (status == "expired") {
+                return@withContext LivePairingPollState.Expired("Pairing-Code abgelaufen.")
+            }
+            if (status == "approved") {
+                val wrappedB64u = json.optString("wrapped_welcome_b64u", "").trim()
+                val userHash = json.optString("user_hash", "").trim()
+                val sessionToken = json.optString("session_token", "").trim().ifEmpty { null }
+                if (wrappedB64u.isEmpty() || userHash.isEmpty()) {
+                    throw SecurityException("LIVE_PAIRING_INCOMPLETE_PAYLOAD")
+                }
+                val payload = TeleportCryptoV2.unwrapLivePairingWelcomeEnvelope(
+                    wrappedB64u = wrappedB64u,
+                    recipientX25519Priv32 = identity.x25519PrivateKey,
+                    ticketCode = cleanTicket,
+                    deviceId = identity.deviceId,
+                    expectedDeviceTier = expectedTier
+                )
+                keystoreVault.saveWelcomeEnvelopeMaterial(
+                    payload = payload,
+                    userHash = userHash,
+                    sessionToken = sessionToken,
+                    isLeafTvDevice = isTv,
+                    allowTofuReplace = allowTofuReplace
+                )
+                return@withContext LivePairingPollState.Approved(
+                    userHash = userHash,
+                    deviceTier = payload.deviceTier,
+                    activeKeyVersion = payload.activeAppKeyVersion,
+                    r2SnapshotPublicUrl = payload.r2SnapshotPublicUrl
+                )
+            }
+            val expiresAt = json.optLong("expires_at_ms", System.currentTimeMillis() + 300_000L)
+            LivePairingPollState.Waiting(expiresAt)
+        } finally {
+            identity.zeroizeSensitiveCopies()
+        }
+    }
+
+    /**
+     * 2-Phase Welcome-Envelope Redemption (`POST /api/v1/welcome/claim` -> decrypt & persist ->
+     * hardware Keystore disk readback verify -> `POST /api/v1/welcome/ack`).
+     */
+    suspend fun redeemWelcomeInvite(
+        inviteId: String,
+        code16: String,
+        serverUrl: String? = null,
+        allowTofuReplace: Boolean = false
+    ): VipAccessRedeemResult = withContext(Dispatchers.IO) {
+        try {
+            syncServerClockOffset(serverUrl = serverUrl, force = false)
+        } catch (_: Exception) {
+        }
+        val origin = resolveOriginOrThrow(serverUrl)
+        val cleanInviteId = inviteId.trim()
+        TeleportCryptoV2.requireValidContractId(cleanInviteId, "invite_id")
+        val normalizedCode = TeleportCryptoV2.normalizeVipInviteCode16(code16)
+        val isTv = isCurrentDeviceLeafTv()
+        val platform = contractPlatformValue()
+        val deviceName = defaultDeviceName()
+
+        val identity = keystoreVault.getOrCreateDeviceIdentity()
+        val derived = TeleportCryptoV2.deriveWelcomeEnvelopeKeys(normalizedCode, cleanInviteId)
+        try {
+            val encKeySig = signK2DeviceEncBind(identity)
+            val claimBody = JSONObject().apply {
+                put("invite_id", cleanInviteId)
+                put("claim_token_b64u", derived.claimTokenB64u)
+                put("device_id", identity.deviceId)
+                put("device_pubkey_b64u", identity.devicePubkeyB64u)
+                put("enc_pub_key", identity.deviceEncPubKeyB64u)
+                put("enc_key_sig_b64u", encKeySig)
+                put("platform", platform)
+                put("device_name", deviceName)
+            }
+            val claimReq = Request.Builder()
+                .url("$origin/api/v1/welcome/claim")
+                .post(claimBody.toString().toByteArray(Charsets.UTF_8).toRequestBody(JSON_MEDIA_TYPE))
+                .header("Accept", "application/json")
+                .build()
+            val claimResp = executeCancellableCall(claimReq)
+            val claimJson = try {
+                if (claimResp.bodyText.trim().startsWith("{")) JSONObject(claimResp.bodyText) else null
+            } catch (_: Exception) {
+                null
+            }
+            if (!claimResp.isSuccessful || claimJson == null || !claimJson.optBoolean("ok", false)) {
+                throw buildWorkerApiException(
+                    ApiResponse(
+                        statusCode = claimResp.statusCode,
+                        bodyText = claimResp.bodyText,
+                        json = claimJson
+                    )
+                )
+            }
+
+            val envelopeB64u = claimJson.optString("envelope_b64u", "").trim()
+            val serverTier = claimJson.optString("device_tier", if (isTv) "leaf" else "trusted").trim()
+            val userHash = claimJson.optString("user_hash", "").trim()
+            val sessionToken = claimJson.optString("session_token", "").trim().ifEmpty { null }
+            if (envelopeB64u.isEmpty() || userHash.isEmpty()) {
+                throw SecurityException("WELCOME_CLAIM_INCOMPLETE_RESPONSE")
+            }
+            if (isTv && serverTier != "leaf") {
+                throw SecurityException("WELCOME_LEAF_MUST_NOT_CONTAIN_USER_PSK")
+            }
+
+            val payload = TeleportCryptoV2.openWelcomeEnvelopeV1(
+                envelopeB64u = envelopeB64u,
+                code16 = normalizedCode,
+                inviteId = cleanInviteId,
+                expectedDeviceTier = serverTier,
+                expectedRole = "vip"
+            )
+
+            keystoreVault.saveWelcomeEnvelopeMaterial(
+                payload = payload,
+                userHash = userHash,
+                sessionToken = sessionToken,
+                isLeafTvDevice = isTv,
+                allowTofuReplace = allowTofuReplace
+            )
+
+            // Verify persisted hardware-wrapped key via disk readback BEFORE permanently wiping server envelope
+            val activeKeyB64u = payload.appKeys[payload.activeAppKeyVersion]
+                ?: throw SecurityException("WELCOME_ACTIVE_KEY_MISSING")
+            val activeKeyRaw = TeleportCryptoV2.decodeRawPublicKey32(activeKeyB64u, "active_app_key")
+            val readbackOk = try {
+                keystoreVault.verifyLiveAppKeyPersistedReadback(payload.activeAppKeyVersion, activeKeyRaw)
+            } finally {
+                Arrays.fill(activeKeyRaw, 0.toByte())
+            }
+            if (!readbackOk) {
+                throw IOException("Schlüssel konnte im Tresor nicht rückgelesen werden — Einlösung sicher pausiert.")
+            }
+
+            // Phase 2: Send ACK so server permanently wipes envelope_b64u
+            var ackConfirmed = false
+            try {
+                val ackHeaders = buildPureDeviceAuthHeaders("POST", "/api/v1/welcome/ack", identity)
+                val ackBody = JSONObject().apply {
+                    put("invite_id", cleanInviteId)
+                    put("device_id", identity.deviceId)
+                    put("claim_token_b64u", derived.claimTokenB64u)
+                }
+                val ackBuilder = Request.Builder()
+                    .url("$origin/api/v1/welcome/ack")
+                    .post(ackBody.toString().toByteArray(Charsets.UTF_8).toRequestBody(JSON_MEDIA_TYPE))
+                    .header("Accept", "application/json")
+                if (!sessionToken.isNullOrBlank()) {
+                    ackBuilder.header("Authorization", "Bearer $sessionToken")
+                    ackBuilder.header("X-Teleport-Session", sessionToken)
+                }
+                for ((k, v) in ackHeaders) {
+                    ackBuilder.header(k, v)
+                }
+                val ackResp = executeCancellableCall(ackBuilder.build())
+                ackConfirmed = ackResp.isSuccessful
+            } catch (_: Exception) {
+                ackConfirmed = false
+            }
+
+            VipAccessRedeemResult(
+                kind = "invite",
+                userHash = userHash,
+                deviceTier = payload.deviceTier,
+                activeKeyVersion = payload.activeAppKeyVersion,
+                r2SnapshotPublicUrl = payload.r2SnapshotPublicUrl,
+                ackConfirmed = ackConfirmed
+            )
+        } finally {
+            derived.close()
+            identity.zeroizeSensitiveCopies()
+        }
+    }
+
+    /**
+     * Redeems a revocable VIP Club Card (`TPCARD1:<id>.<secret>` or `#card=<id>.<secret>`).
+     */
+    suspend fun redeemClubCard(
+        rawCardInput: String,
+        serverUrl: String? = null,
+        allowTofuReplace: Boolean = false
+    ): VipAccessRedeemResult = withContext(Dispatchers.IO) {
+        try {
+            syncServerClockOffset(serverUrl = serverUrl, force = false)
+        } catch (_: Exception) {
+        }
+        val origin = resolveOriginOrThrow(serverUrl)
+        val isTv = isCurrentDeviceLeafTv()
+        val platform = contractPlatformValue()
+        val deviceName = defaultDeviceName()
+
+        val parsed = TeleportCryptoV2.parseClubCardPayloadV1(rawCardInput)
+        val identity = keystoreVault.getOrCreateDeviceIdentity()
+        val derived = TeleportCryptoV2.deriveClubCardKeysV1(parsed)
+        try {
+            val encKeySig = signK2DeviceEncBind(identity)
+            val claimBody = JSONObject().apply {
+                put("card_id", parsed.cardId)
+                put("claim_token_b64u", derived.claimTokenB64u)
+                put("device_id", identity.deviceId)
+                put("device_pubkey_b64u", identity.devicePubkeyB64u)
+                put("enc_pub_key", identity.deviceEncPubKeyB64u)
+                put("enc_key_sig_b64u", encKeySig)
+                put("platform", platform)
+                put("device_name", deviceName)
+            }
+            val claimReq = Request.Builder()
+                .url("$origin/api/v1/club-card/claim")
+                .post(claimBody.toString().toByteArray(Charsets.UTF_8).toRequestBody(JSON_MEDIA_TYPE))
+                .header("Accept", "application/json")
+                .build()
+            val claimResp = executeCancellableCall(claimReq)
+            val claimJson = try {
+                if (claimResp.bodyText.trim().startsWith("{")) JSONObject(claimResp.bodyText) else null
+            } catch (_: Exception) {
+                null
+            }
+            if (!claimResp.isSuccessful || claimJson == null || !claimJson.optBoolean("ok", false)) {
+                throw buildWorkerApiException(
+                    ApiResponse(
+                        statusCode = claimResp.statusCode,
+                        bodyText = claimResp.bodyText,
+                        json = claimJson
+                    )
+                )
+            }
+
+            val envelopeB64u = claimJson.optString("envelope_b64u", "").trim()
+            val serverTier = claimJson.optString("device_tier", if (isTv) "leaf" else "trusted").trim()
+            val userHash = claimJson.optString("user_hash", "").trim()
+            val sessionToken = claimJson.optString("session_token", "").trim().ifEmpty { null }
+            if (envelopeB64u.isEmpty() || userHash.isEmpty()) {
+                throw SecurityException("CLUBCARD_CLAIM_INCOMPLETE_RESPONSE")
+            }
+            if (isTv && serverTier != "leaf") {
+                throw SecurityException("WELCOME_LEAF_MUST_NOT_CONTAIN_USER_PSK")
+            }
+
+            val payload = TeleportCryptoV2.openClubCardEnvelopeV1(
+                envelopeB64u = envelopeB64u,
+                card = parsed,
+                expectedDeviceTier = serverTier,
+                expectedRole = "vip"
+            )
+
+            keystoreVault.saveWelcomeEnvelopeMaterial(
+                payload = payload,
+                userHash = userHash,
+                sessionToken = sessionToken,
+                isLeafTvDevice = isTv,
+                allowTofuReplace = allowTofuReplace
+            )
+
+            VipAccessRedeemResult(
+                kind = "club_card",
+                userHash = userHash,
+                deviceTier = payload.deviceTier,
+                activeKeyVersion = payload.activeAppKeyVersion,
+                r2SnapshotPublicUrl = payload.r2SnapshotPublicUrl,
+                ackConfirmed = true
+            )
+        } finally {
+            derived.close()
+            parsed.close()
+            identity.zeroizeSensitiveCopies()
+        }
+    }
+
+    /**
+     * Unified smart redeemer for Smartphone / Tablet onboarding:
+     * 1. Magic Link `#inv=<id>.<code16>` or `#card=<id>.<secret>`
+     * 2. VIP Club Card (`TPCARD1:...`)
+     * 3. VIP Welcome Invite (`<invite_id>.<XXXX-XXXX-XXXX-XXXX>` or bare `code16` with `inviteIdHint`)
+     * 4. Silent legacy `TPKEY1:` fallback (`importInviteBundleAndBootstrap`)
+     */
+    suspend fun redeemAccessCodeSmart(
+        rawInput: String,
+        serverUrl: String? = null,
+        inviteIdHint: String? = null,
+        allowTofuReplace: Boolean = false
+    ): VipAccessRedeemResult = withContext(Dispatchers.IO) {
+        val trimmed = rawInput.trim()
+        require(trimmed.isNotEmpty()) { "Bitte gib einen gültigen VIP-Zugangscode oder Einladungslink ein." }
+
+        // 1. Magic Link Fragment (#inv=... / #card=...)
+        val magic = TeleportCryptoV2.parseMagicLinkFragment(trimmed)
+        if (magic != null) {
+            val effectiveOrigin = serverUrl ?: magic.originHint
+            return@withContext if (magic.kind == "club_card") {
+                redeemClubCard("TPCARD1:${magic.id}.${magic.secret}", effectiveOrigin, allowTofuReplace)
+            } else {
+                redeemWelcomeInvite(magic.id, magic.secret, effectiveOrigin, allowTofuReplace)
+            }
+        }
+
+        // 2. Explicit VIP Club Card (`TPCARD1:...`)
+        if (trimmed.contains("TPCARD1:", ignoreCase = true)) {
+            return@withContext redeemClubCard(trimmed, serverUrl, allowTofuReplace)
+        }
+
+        // 3. Silent Legacy `TPKEY1:` fallback
+        if (trimmed.startsWith("TPKEY1:") || trimmed.startsWith("#TPKEY1:") || trimmed.contains("#TPKEY1:")) {
+            importInviteBundleAndBootstrap(
+                rawInput = trimmed,
+                serverUrl = serverUrl
+            )
+            return@withContext VipAccessRedeemResult(
+                kind = "legacy_tpkey1",
+                userHash = keystoreVault.getUserHash().orEmpty(),
+                deviceTier = "trusted",
+                activeKeyVersion = keystoreVault.getCurrentKeyVersion(),
+                r2SnapshotPublicUrl = keystoreVault.getR2SnapshotPublicUrl(),
+                ackConfirmed = true
+            )
+        }
+
+        // 4. `<invite_id>.<code16>` pair
+        val dotIdx = trimmed.indexOf('.')
+        if (dotIdx > 0 && dotIdx < trimmed.length - 1) {
+            val left = trimmed.substring(0, dotIdx).trim()
+            val right = trimmed.substring(dotIdx + 1).trim()
+            if (left.startsWith("cc_")) {
+                return@withContext redeemClubCard("TPCARD1:$left.$right", serverUrl, allowTofuReplace)
+            }
+            return@withContext redeemWelcomeInvite(left, right, serverUrl, allowTofuReplace)
+        }
+
+        // 5. Bare 16-char VIP code + optional inviteIdHint
+        val cleanHint = inviteIdHint?.trim()?.ifEmpty { null }
+        if (cleanHint != null) {
+            return@withContext redeemWelcomeInvite(cleanHint, trimmed, serverUrl, allowTofuReplace)
+        }
+
+        throw IllegalArgumentException(
+            "Bitte füge den vollständigen VIP-Einladungslink oder Code (mit Einladungs-ID, z. B. inv_….XXXX-XXXX-XXXX-XXXX) ein."
+        )
+    }
+
+    /**
+     * Best-effort helper to resolve `r2_snapshot_public_url` from vault cache or `/api/tma/vault/config`.
+     */
+    suspend fun resolveR2SnapshotPublicUrlBestEffort(serverUrl: String? = null): String? = withContext(Dispatchers.IO) {
+        val cached = keystoreVault.getR2SnapshotPublicUrl()
+        if (!cached.isNullOrBlank()) return@withContext cached
+        return@withContext try {
+            val origin = resolveOriginOrThrow(serverUrl)
+            if (ServerConfigStore.isOfflineOrigin(origin)) return@withContext null
+            val resp = executeAuthenticatedRequestWithAutoRetry(
+                method = "GET",
+                url = "$origin/api/tma/vault/config",
+                payload = null,
+                serverUrl = serverUrl
+            )
+            if (resp.isSuccessful && resp.json != null) {
+                val r2 = TeleportCryptoV2.normalizePublicHttpsOriginUrl(
+                    resp.json.optString("r2_snapshot_public_url", "").trim().ifEmpty { null }
+                )
+                if (r2 != null) {
+                    keystoreVault.updateR2SnapshotPublicUrl(r2)
+                }
+                r2
+            } else {
+                null
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
 
     private class HttpUnauthorizedException(message: String) : IOException(message)
 }

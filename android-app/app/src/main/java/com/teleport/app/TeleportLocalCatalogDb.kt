@@ -12,18 +12,26 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import net.zetetic.database.sqlcipher.SupportOpenHelperFactory
+import okhttp3.Call
+import okhttp3.Callback
 import okhttp3.Request
+import okhttp3.Response
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.IOException
+import java.security.MessageDigest
 import java.security.SecureRandom
 import java.util.Arrays
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
 
 /**
  * Teleport V1.4 – SQLCipher-Encrypted Local Catalog, FTS5 Search (`unicode61 remove_diacritics 2`) & Delta-Sync.
@@ -43,6 +51,8 @@ class TeleportLocalCatalogDb(
         const val DB_FILE_NAME = "teleport_v2_catalog.db"
         const val DB_SCHEMA_VERSION = 2
         const val MIN_FREE_STORAGE_BYTES = 300L * 1024L * 1024L // 300 MB StatFs emergency brake
+        const val MAX_R2_CHUNK_BYTES = 14L * 1024L * 1024L // Constant-RAM hard cap (< 15 MB) for 1-GB Fire TV
+        const val MAX_R2_MANIFEST_BYTES = 2 * 1024 * 1024
         const val DEFAULT_SYNC_BATCH_LIMIT = 100
         const val LARGE_BATCH_THRESHOLD = 10
         private const val MAX_SYNC_PAGES_PER_RUN = 100
@@ -108,7 +118,10 @@ class TeleportLocalCatalogDb(
         val pageNumber: Int,
         val currentRevisionId: Long,
         val serverHeadRevisionId: Long,
-        val hasMore: Boolean
+        val hasMore: Boolean,
+        val snapshotMode: String? = null, // "r2" | "static" | null
+        val chunkIndex: Int = 0,
+        val totalChunks: Int = 0
     )
 
     data class DeltaSyncResult(
@@ -751,11 +764,16 @@ class TeleportLocalCatalogDb(
         var pageCount = 0
         var lastHasMore = false
 
-        // Zero-D1 Static-Asset Basis-Snapshot Loader (cold start: cursorRev == 0L):
-        // Hydrates full encrypted basis catalog in 1-2 static asset fetches (0 D1 reads, 0 Worker CPU),
-        // then lets the normal delta-sync loop below pull only newer D1 deltas (or instant 304).
+        // 3-Tier Snapshot Chain (cold start: cursorRev == 0L):
+        // 1) 0-Worker R2 Direct Fetch (0 Worker calls, 0 D1 reads, Ed25519 verified, constant RAM < 15 MB)
+        // 2) Silent Fallback: Workers Static Assets (/assets/tp-snap-manifest.json)
+        // 3) D1 Delta-Sync loop below always pulls any newer deltas since snapshot_rev (or instant 304).
         if (cursorRev == 0L) {
-            val snapResult = tryHydrateFromStaticSnapshot(origin = origin, onProgress = onProgress)
+            val snapResult = tryHydrateFromSnapshotChain(
+                origin = origin,
+                currentLastRev = cursorRev,
+                onProgress = onProgress
+            )
             if (snapResult != null && snapResult.snapshotRevisionId > 0L) {
                 totalUpserted += snapResult.itemsUpserted
                 meta = getSyncMeta()
@@ -1123,7 +1141,391 @@ class TeleportLocalCatalogDb(
     )
 
     /**
-     * Attempts to hydrate an empty local catalog (`cursorRev == 0`) from the Worker's encrypted
+     * 3-Tier Snapshot Hydrator:
+     * 1. 0-Worker R2 Direct Fetch (Priority 1 — 0 Worker calls, 0 D1 reads)
+     * 2. Static-Assets Fallback (Priority 2 — `/assets/tp-snap-manifest.json`)
+     * 3. Returns null on any miss/failure so normal D1 Delta-Sync takes over invisibly.
+     */
+    private suspend fun tryHydrateFromSnapshotChain(
+        origin: String,
+        currentLastRev: Long,
+        onProgress: ((SyncProgressUpdate) -> Unit)?
+    ): StaticSnapshotHydrateResult? {
+        val r2Result = tryHydrateFromR2Snapshot(
+            origin = origin,
+            currentLastRev = currentLastRev,
+            onProgress = onProgress
+        )
+        if (r2Result != null && r2Result.snapshotRevisionId > 0L) {
+            return r2Result
+        }
+        return tryHydrateFromStaticSnapshot(origin = origin, onProgress = onProgress)
+    }
+
+    /**
+     * Priority 1: Direct 0-Worker R2 Snapshot Fetcher (runs strictly on `Dispatchers.IO`).
+     * Derives unguessable HKDF manifest path from `live_app_key`, fetches `tp-snap-manifest.json`
+     * directly from R2 (no Worker auth headers), verifies Ed25519 signature against pinned TOFU key
+     * & anti-rollback (`snapshot_rev > currentLastRev`), streams each chunk sequentially with
+     * constant RAM (< 15 MB) + SHA-256 verification, decrypts `0x02`, commits chunk-by-chunk in
+     * SQLCipher transactions (+ FTS5), and updates `local_sync_meta.last_revision_id` ONLY after 100% pass.
+     */
+    private suspend fun tryHydrateFromR2Snapshot(
+        origin: String,
+        currentLastRev: Long,
+        onProgress: ((SyncProgressUpdate) -> Unit)?
+    ): StaticSnapshotHydrateResult? {
+        val rawR2Url = authClient.resolveR2SnapshotPublicUrlBestEffort(origin) ?: return null
+        val r2Origin = TeleportCryptoV2.normalizePublicHttpsOriginUrl(rawR2Url) ?: return null
+        val pinnedAdminPub = keystoreVault.getTofuConfig()?.adminEd25519PubkeyB64u?.trim()
+            ?: keystoreVault.getSnapshot().adminEd25519PubkeyB64u?.trim()
+        if (pinnedAdminPub.isNullOrBlank()) return null
+
+        var liveAppKeys = keystoreVault.getAllLiveAppKeys()
+        if (liveAppKeys.isEmpty()) return null
+        try {
+            val activeKv = keystoreVault.getCurrentKeyVersion()
+            val candidateVersions = buildList {
+                if (liveAppKeys.containsKey(activeKv)) add(activeKv)
+                liveAppKeys.keys.sortedDescending().forEach { ver ->
+                    if (ver != activeKv) add(ver)
+                }
+            }.take(5)
+            var manifestBodyText = ""
+            for (candKv in candidateVersions) {
+                val candKey = liveAppKeys[candKv] ?: continue
+                val manifestPaths = TeleportCryptoV2.deriveR2SnapshotPaths(candKey, 0L)
+                val manifestUrl = "$r2Origin/${manifestPaths.manifestPath}"
+
+                // Direct R2 fetch: NO Authorization, NO Cookie, NO Worker calls!
+                val manifestReq = Request.Builder()
+                    .url(manifestUrl)
+                    .get()
+                    .header("Accept", "application/json")
+                    .build()
+                val manifestResp = authClient.executeCancellableCall(
+                    request = manifestReq,
+                    maxResponseBytes = MAX_R2_MANIFEST_BYTES
+                )
+                if (manifestResp.statusCode in 200..299 && manifestResp.bodyText.isNotBlank()) {
+                    manifestBodyText = manifestResp.bodyText
+                    break
+                }
+            }
+            if (manifestBodyText.isBlank()) {
+                return null
+            }
+
+            val parsedManifest = try {
+                TeleportCryptoV2.parseR2SnapshotManifestJson(manifestBodyText)
+            } catch (_: Exception) {
+                return null
+            }
+
+            // If manifest uses a newer key_version we don't have yet, silently refresh envelopes once on IO
+            if (!liveAppKeys.containsKey(parsedManifest.keyVersion)) {
+                try {
+                    authClient.refreshStaleKeyEnvelopes(origin)
+                    liveAppKeys.values.forEach { Arrays.fill(it, 0.toByte()) }
+                    liveAppKeys = keystoreVault.getAllLiveAppKeys()
+                } catch (_: Exception) {
+                }
+            }
+
+            return hydrateFromR2ManifestWithChunkFetcher(
+                manifest = parsedManifest,
+                adminEd25519PubkeyB64u = pinnedAdminPub,
+                liveAppKeys = liveAppKeys,
+                currentLastRev = currentLastRev,
+                chunkFetcher = { chunkPrefix, chunkEntry ->
+                    val chunkUrl = "$r2Origin/$chunkPrefix${Uri.encode(chunkEntry.file)}"
+                    streamR2ChunkAndVerifySha256(
+                        url = chunkUrl,
+                        expectedBytes = chunkEntry.bytes,
+                        expectedSha256B64u = chunkEntry.sha256B64u
+                    )
+                },
+                onProgress = onProgress
+            )
+        } catch (_: Exception) {
+            return null
+        } finally {
+            liveAppKeys.values.forEach { Arrays.fill(it, 0.toByte()) }
+        }
+    }
+
+    /**
+     * Core verified 0-Worker-R2 snapshot importer (also directly unit-testable with a mock chunkFetcher).
+     * Strictly enforces:
+     * 1. Ed25519 signature over canonical manifest fields against TOFU-pinned `adminEd25519PubkeyB64u`
+     * 2. Anti-rollback (`manifest.snapshotRev > currentLastRev`)
+     * 3. HKDF `chunk_prefix` binding against `liveAppKeys[manifest.keyVersion]`
+     * 4. Per-chunk size cap (< 15 MB), exact `bytes`, and SHA-256 integrity
+     * 5. `0x02` AES-256-GCM decryption + per-chunk SQLCipher transaction (+ FTS5)
+     * 6. `local_sync_meta.last_revision_id` updated ONLY after 100% of chunks pass!
+     */
+    internal suspend fun hydrateFromR2ManifestWithChunkFetcher(
+        manifest: TeleportCryptoV2.R2SnapshotManifestSigned,
+        adminEd25519PubkeyB64u: String,
+        liveAppKeys: Map<Int, ByteArray>,
+        currentLastRev: Long,
+        chunkFetcher: suspend (chunkPrefix: String, chunk: TeleportCryptoV2.R2SnapshotChunkEntry) -> ByteArray?,
+        onProgress: ((SyncProgressUpdate) -> Unit)? = null
+    ): StaticSnapshotHydrateResult? {
+        if (!TeleportCryptoV2.verifyR2SnapshotManifest(manifest, adminEd25519PubkeyB64u)) {
+            return null
+        }
+        val snapRev = manifest.snapshotRev
+        val snapKv = manifest.keyVersion
+        if (snapRev <= currentLastRev || snapRev <= 0L || snapKv < 1 || manifest.chunks.isEmpty()) {
+            return null
+        }
+        val appKey = liveAppKeys[snapKv] ?: return null
+        val expectedPaths = TeleportCryptoV2.deriveR2SnapshotPaths(appKey, snapRev)
+        if (expectedPaths.chunkPrefix != manifest.chunkPrefix) {
+            return null
+        }
+
+        val totalChunks = manifest.chunks.size
+        val totalEstimate = manifest.totalItems ?: manifest.chunks.sumOf { it.count }
+        var upsertedTotal = 0
+
+        for (cIdx in 0 until totalChunks) {
+            val chunk = manifest.chunks[cIdx]
+            if (chunk.bytes <= 0L || chunk.bytes > MAX_R2_CHUNK_BYTES) {
+                return null
+            }
+            val rawBytes = chunkFetcher(manifest.chunkPrefix, chunk) ?: return null
+            if (rawBytes.size.toLong() != chunk.bytes) {
+                return null
+            }
+            // Defense-in-depth SHA-256 verification (even if chunkFetcher already verified during streaming)
+            val actualSha = TeleportCryptoV2.encodeBase64Url(TeleportCryptoV2.sha256(rawBytes))
+            if (!TeleportCryptoV2.constantTimeEquals(
+                    actualSha.toByteArray(Charsets.US_ASCII),
+                    chunk.sha256B64u.toByteArray(Charsets.US_ASCII)
+                )
+            ) {
+                return null
+            }
+
+            val envB64u = if (rawBytes.isNotEmpty() && rawBytes[0] == TeleportCryptoV2.ENVELOPE_VERSION_V2) {
+                TeleportCryptoV2.encodeBase64Url(rawBytes)
+            } else {
+                String(rawBytes, Charsets.UTF_8).trim()
+            }
+            val aadV2 = "v2|catalog_snapshot|part:${cIdx + 1}|$snapKv|$snapRev"
+            val decJson = TeleportCrypto.decryptGcmEnvelopeAuto(
+                envelopeB64u = envB64u,
+                masterKey = appKey,
+                aadV2 = aadV2,
+                aadV1 = aadV2,
+                bucketSize = 4096,
+                maxBytes = 24 * 1024 * 1024
+            )
+            val itemsArr = JSONArray(decJson)
+            upsertedTotal += commitSnapshotItemsBatch(itemsArr, snapRev, snapKv)
+
+            val pct = (((cIdx + 1).toDouble() / totalChunks.toDouble()) * 95.0).toInt().coerceIn(5, 95)
+            onProgress?.invoke(
+                SyncProgressUpdate(
+                    syncedItemsCount = upsertedTotal,
+                    estimatedTotalItems = maxOf(totalEstimate, upsertedTotal),
+                    percent = pct,
+                    pageNumber = cIdx + 1,
+                    currentRevisionId = snapRev,
+                    serverHeadRevisionId = snapRev,
+                    hasMore = true,
+                    snapshotMode = "r2",
+                    chunkIndex = cIdx + 1,
+                    totalChunks = totalChunks
+                )
+            )
+        }
+
+        // Commit snapshot revision ONLY after 100% of chunks were verified & written
+        val snapEpoch = manifest.dbEpochId?.trim().orEmpty()
+        synchronized(dbLock) {
+            val db = writableDatabase
+            val cv = ContentValues().apply {
+                put("last_revision_id", snapRev)
+                put("last_media_id", "")
+                if (snapEpoch.isNotEmpty()) put("db_epoch_id", snapEpoch)
+                put("updated_at", System.currentTimeMillis())
+            }
+            db.update("local_sync_meta", SQLiteDatabase.CONFLICT_NONE, cv, "id = 1", null)
+        }
+        return StaticSnapshotHydrateResult(snapshotRevisionId = snapRev, itemsUpserted = upsertedTotal)
+    }
+
+    /**
+     * Streams a single R2 chunk in 16 KiB slices while computing SHA-256 on the fly and enforcing
+     * a strict 14 MiB hard cap (constant RAM < 15 MB on 1-GB Fire TV devices).
+     */
+    private suspend fun streamR2ChunkAndVerifySha256(
+        url: String,
+        expectedBytes: Long,
+        expectedSha256B64u: String
+    ): ByteArray? {
+        if (expectedBytes <= 0L || expectedBytes > MAX_R2_CHUNK_BYTES) return null
+        val expectedShaBytes = try {
+            TeleportCryptoV2.decodeBase64Url(expectedSha256B64u)
+        } catch (_: Exception) {
+            return null
+        }
+        if (expectedShaBytes.size != 32) return null
+
+        val req = Request.Builder()
+            .url(url)
+            .get()
+            .build()
+
+        return suspendCancellableCoroutine { cont ->
+            val call = authClient.httpClient.newCall(req)
+            val resumed = AtomicBoolean(false)
+            cont.invokeOnCancellation {
+                try {
+                    call.cancel()
+                } catch (_: Throwable) {
+                }
+            }
+            call.enqueue(object : Callback {
+                override fun onFailure(call: Call, e: IOException) {
+                    if (resumed.compareAndSet(false, true) && cont.isActive) {
+                        cont.resume(null)
+                    }
+                }
+
+                override fun onResponse(call: Call, response: Response) {
+                    try {
+                        response.use { resp ->
+                            if (!resp.isSuccessful) {
+                                if (resumed.compareAndSet(false, true) && cont.isActive) {
+                                    cont.resume(null)
+                                }
+                                return
+                            }
+                            val body = resp.body
+                            if (body == null) {
+                                if (resumed.compareAndSet(false, true) && cont.isActive) {
+                                    cont.resume(null)
+                                }
+                                return
+                            }
+                            val contentLen = body.contentLength()
+                            if (contentLen > MAX_R2_CHUNK_BYTES || (contentLen > 0L && contentLen != expectedBytes)) {
+                                if (resumed.compareAndSet(false, true) && cont.isActive) {
+                                    cont.resume(null)
+                                }
+                                return
+                            }
+                            val provider = TeleportCryptoV2.resolveSymmetricProvider()
+                            val md = if (provider != null) {
+                                MessageDigest.getInstance("SHA-256", provider)
+                            } else {
+                                MessageDigest.getInstance("SHA-256")
+                            }
+                            val baos = ByteArrayOutputStream(expectedBytes.toInt().coerceAtMost(2 * 1024 * 1024))
+                            val buf = ByteArray(16 * 1024)
+                            var totalRead = 0L
+                            body.byteStream().use { input ->
+                                while (true) {
+                                    val n = input.read(buf)
+                                    if (n < 0) break
+                                    if (n == 0) continue
+                                    totalRead += n.toLong()
+                                    if (totalRead > MAX_R2_CHUNK_BYTES || totalRead > expectedBytes) {
+                                        if (resumed.compareAndSet(false, true) && cont.isActive) {
+                                            cont.resume(null)
+                                        }
+                                        return
+                                    }
+                                    md.update(buf, 0, n)
+                                    baos.write(buf, 0, n)
+                                }
+                            }
+                            val digest = md.digest()
+                            val ok = totalRead == expectedBytes &&
+                                TeleportCryptoV2.constantTimeEquals(digest, expectedShaBytes)
+                            val result = if (ok) baos.toByteArray() else null
+                            if (resumed.compareAndSet(false, true) && cont.isActive) {
+                                cont.resume(result)
+                            }
+                        }
+                    } catch (err: Throwable) {
+                        if (resumed.compareAndSet(false, true) && cont.isActive) {
+                            cont.resumeWithException(err)
+                        }
+                    }
+                }
+            })
+        }
+    }
+
+    private fun commitSnapshotItemsBatch(itemsArr: JSONArray, snapRev: Long, snapKv: Int): Int {
+        var count = 0
+        synchronized(dbLock) {
+            val db = writableDatabase
+            db.beginTransaction()
+            try {
+                for (i in 0 until itemsArr.length()) {
+                    val item = itemsArr.optJSONObject(i) ?: continue
+                    val mediaId = item.optString("media_id", "").trim()
+                    val metaJson = item.optJSONObject("meta") ?: continue
+                    if (mediaId.isEmpty()) continue
+                    val tmdbId = item.optInt("tmdb_id", 0)
+                    val mediaType = if (item.optString("media_type", "movie") == "tv") "tv" else "movie"
+                    val revId = item.optLong("revision_id", snapRev)
+                    val kv = item.optInt("key_version", snapKv).coerceAtLeast(1)
+                    val updatedAt = item.optLong("updated_at", System.currentTimeMillis())
+
+                    val title = metaJson.optString("title", metaJson.optString("name", "")).trim()
+                    val originalTitle = metaJson.optString("original_title", metaJson.optString("original_name", "")).trim()
+                    val overview = metaJson.optString("overview", "").trim()
+                    val genresText = jsonArrayOrStringToSearchText(metaJson.opt("genres"))
+                    val castText = jsonArrayOrStringToSearchText(metaJson.opt("cast") ?: metaJson.opt("actors"))
+                    val releaseYear = sequenceOf(
+                        metaJson.optInt("year", 0),
+                        metaJson.optInt("release_year", 0),
+                        metaJson.optString("release_date", "").take(4).toIntOrNull() ?: 0,
+                        metaJson.optString("first_air_date", "").take(4).toIntOrNull() ?: 0
+                    ).firstOrNull { it > 1800 } ?: 0
+                    val posterPath = TeleportImageCache.pickRawPosterFromJson(metaJson)
+                    val backdropPath = TeleportImageCache.pickRawBackdropFromJson(metaJson)
+                    val rating = metaJson.optDouble("vote_average", metaJson.optDouble("rating", 0.0))
+
+                    upsertCatalogItemInTransaction(
+                        db = db,
+                        mediaId = mediaId,
+                        tmdbId = tmdbId,
+                        mediaType = mediaType,
+                        revisionId = revId,
+                        keyVersion = kv,
+                        encryptedMetaB64u = "",
+                        decryptedMetaJson = metaJson.toString(),
+                        title = title,
+                        originalTitle = originalTitle,
+                        overview = overview,
+                        genresText = genresText,
+                        castText = castText,
+                        releaseYear = releaseYear,
+                        posterPath = posterPath,
+                        backdropPath = backdropPath,
+                        rating = rating,
+                        updatedAt = updatedAt
+                    )
+                    count++
+                }
+                db.setTransactionSuccessful()
+            } finally {
+                db.endTransaction()
+            }
+        }
+        return count
+    }
+
+    /**
+     * Priority 2 Fallback: Attempts to hydrate an empty local catalog (`cursorRev == 0`) from the Worker's encrypted
      * Static-Asset Basis-Snapshot (`/assets/tp-snap-manifest.json` + `/assets/tp-snap-*.bin`).
      * Completely optional — returns null on 404, missing key, or network error so normal D1 sync runs seamlessly.
      */
@@ -1184,63 +1586,8 @@ class TeleportLocalCatalogDb(
                     maxBytes = 32 * 1024 * 1024
                 )
                 val itemsArr = JSONArray(decJson)
-                synchronized(dbLock) {
-                    val db = writableDatabase
-                    db.beginTransaction()
-                    try {
-                        for (i in 0 until itemsArr.length()) {
-                            val item = itemsArr.optJSONObject(i) ?: continue
-                            val mediaId = item.optString("media_id", "").trim()
-                            val metaJson = item.optJSONObject("meta") ?: continue
-                            if (mediaId.isEmpty()) continue
-                            val tmdbId = item.optInt("tmdb_id", 0)
-                            val mediaType = if (item.optString("media_type", "movie") == "tv") "tv" else "movie"
-                            val revId = item.optLong("revision_id", snapRev)
-                            val kv = item.optInt("key_version", snapKv).coerceAtLeast(1)
-                            val updatedAt = item.optLong("updated_at", System.currentTimeMillis())
+                upsertedTotal += commitSnapshotItemsBatch(itemsArr, snapRev, snapKv)
 
-                            val title = metaJson.optString("title", metaJson.optString("name", "")).trim()
-                            val originalTitle = metaJson.optString("original_title", metaJson.optString("original_name", "")).trim()
-                            val overview = metaJson.optString("overview", "").trim()
-                            val genresText = jsonArrayOrStringToSearchText(metaJson.opt("genres"))
-                            val castText = jsonArrayOrStringToSearchText(metaJson.opt("cast") ?: metaJson.opt("actors"))
-                            val releaseYear = sequenceOf(
-                                metaJson.optInt("year", 0),
-                                metaJson.optInt("release_year", 0),
-                                metaJson.optString("release_date", "").take(4).toIntOrNull() ?: 0,
-                                metaJson.optString("first_air_date", "").take(4).toIntOrNull() ?: 0
-                            ).firstOrNull { it > 1800 } ?: 0
-                            val posterPath = TeleportImageCache.pickRawPosterFromJson(metaJson)
-                            val backdropPath = TeleportImageCache.pickRawBackdropFromJson(metaJson)
-                            val rating = metaJson.optDouble("vote_average", metaJson.optDouble("rating", 0.0))
-
-                            upsertCatalogItemInTransaction(
-                                db = db,
-                                mediaId = mediaId,
-                                tmdbId = tmdbId,
-                                mediaType = mediaType,
-                                revisionId = revId,
-                                keyVersion = kv,
-                                encryptedMetaB64u = "",
-                                decryptedMetaJson = metaJson.toString(),
-                                title = title,
-                                originalTitle = originalTitle,
-                                overview = overview,
-                                genresText = genresText,
-                                castText = castText,
-                                releaseYear = releaseYear,
-                                posterPath = posterPath,
-                                backdropPath = backdropPath,
-                                rating = rating,
-                                updatedAt = updatedAt
-                            )
-                            upsertedTotal++
-                        }
-                        db.setTransactionSuccessful()
-                    } finally {
-                        db.endTransaction()
-                    }
-                }
                 val pct = (((pIdx + 1).toDouble() / parts.length().toDouble()) * 90.0).toInt().coerceIn(5, 95)
                 onProgress?.invoke(
                     SyncProgressUpdate(
@@ -1250,7 +1597,10 @@ class TeleportLocalCatalogDb(
                         pageNumber = pIdx + 1,
                         currentRevisionId = snapRev,
                         serverHeadRevisionId = snapRev,
-                        hasMore = true
+                        hasMore = true,
+                        snapshotMode = "static",
+                        chunkIndex = pIdx + 1,
+                        totalChunks = parts.length()
                     )
                 )
             }

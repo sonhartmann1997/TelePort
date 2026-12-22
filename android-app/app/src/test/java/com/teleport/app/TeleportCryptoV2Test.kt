@@ -1118,4 +1118,190 @@ class TeleportCryptoV2Test {
             while (pos < src.length && src[pos].isWhitespace()) pos++
         }
     }
+
+    // =========================================================================
+    // K5 Cross-Language Parity Tests (Golden Vectors F, G, J + Live-Pairing + R2)
+    // =========================================================================
+
+    @Test
+    fun testGoldenVectorF_VipInviteCodeAndWelcomeEnvelopeParity() {
+        // Exact Vector F values from tests/crypto-v2.test.ts
+        val codeBytes = TeleportCryptoV2.hexToBytes("0123456789abcdef0123")
+        val formatted = TeleportCryptoV2.encodeVipInviteCode16FromBytes(codeBytes)
+        assertEquals("04HM-ASW9-NF6Y-Y093", formatted)
+        assertArrayEquals(codeBytes, TeleportCryptoV2.decodeVipInviteCode16ToBytes("o4hm asw9 nf6y y093"))
+        assertEquals("04HMASW9NF6YY093", TeleportCryptoV2.normalizeVipInviteCode16("O4HM-ASW9-NF6Y-Y093"))
+
+        val inviteId = "inv_k1_vector_01"
+        TeleportCryptoV2.deriveWelcomeEnvelopeKeys(formatted, inviteId).use { mat ->
+            assertEquals(
+                "e2b475fdf1d61edf6e65adf77024256b6c4b670285c77ae0e7c50f2866ffa27e",
+                TeleportCryptoV2.bytesToHex(mat.encKey)
+            )
+            assertEquals(
+                "47606e5ff20ab3053861488d9f87e11f1d7d3c761e4374a2c15674e56c412959",
+                TeleportCryptoV2.bytesToHex(mat.claimToken)
+            )
+            assertEquals(
+                "5pqiUC8mKPUtddWtfs-d3Hyw5zGYmu87B5zJ_XrqaYw",
+                mat.claimTokenHashB64u
+            )
+        }
+
+        // Roundtrip seal/open Welcome Envelope V1 (trusted with multi-version v1..v2 keys + R2 URL)
+        val adminSeed = ByteArray(32) { (it + 11).toByte() }
+        val adminPub = TeleportCryptoV2.encodeBase64Url(TeleportCryptoV2.deriveEd25519PublicKeyRaw(adminSeed))
+        val keyV1 = TeleportCryptoV2.encodeBase64Url(ByteArray(32) { 0x11 })
+        val keyV2 = TeleportCryptoV2.encodeBase64Url(ByteArray(32) { 0x22 })
+        val userKey = TeleportCryptoV2.encodeBase64Url(ByteArray(32) { 0x33 })
+        val userPsk = TeleportCryptoV2.encodeBase64Url(ByteArray(32) { 0x44 })
+
+        val trustedPayload = TeleportCryptoV2.WelcomeEnvelopePayloadV1(
+            deviceTier = "trusted",
+            appKeys = mapOf(1 to keyV1, 2 to keyV2),
+            activeAppKeyVersion = 2,
+            userKeyB64u = userKey,
+            userPskB64u = userPsk,
+            adminEd25519Pubkey = adminPub,
+            r2SnapshotPublicUrl = "https://pub-abc123.r2.dev/"
+        )
+        val sealed = TeleportCryptoV2.sealWelcomeEnvelopeV1(formatted, inviteId, trustedPayload)
+        assertEquals("5pqiUC8mKPUtddWtfs-d3Hyw5zGYmu87B5zJ_XrqaYw", sealed.claimTokenHashB64u)
+        val opened = TeleportCryptoV2.openWelcomeEnvelopeV1(sealed.envelopeB64u, formatted, inviteId, "trusted")
+        assertEquals(2, opened.activeAppKeyVersion)
+        assertEquals(keyV1, opened.appKeys[1])
+        assertEquals(keyV2, opened.appKeys[2])
+        assertEquals(userPsk, opened.userPskB64u)
+        assertEquals("https://pub-abc123.r2.dev", opened.r2SnapshotPublicUrl)
+
+        // Strict Leaf isolation: leaf envelope must NEVER contain user_psk
+        try {
+            TeleportCryptoV2.validateWelcomeEnvelopePayloadV1(
+                TeleportCryptoV2.WelcomeEnvelopePayloadV1(
+                    deviceTier = "leaf",
+                    appKeys = mapOf(1 to keyV1),
+                    activeAppKeyVersion = 1,
+                    userKeyB64u = userKey,
+                    userPskB64u = userPsk,
+                    adminEd25519Pubkey = adminPub
+                )
+            )
+            fail("Expected WELCOME_LEAF_MUST_NOT_CONTAIN_USER_PSK")
+        } catch (e: SecurityException) {
+            assertEquals("WELCOME_LEAF_MUST_NOT_CONTAIN_USER_PSK", e.message)
+        }
+    }
+
+    @Test
+    fun testGoldenVectorG_VisualSas3Parity() {
+        assertEquals(32, TeleportCryptoV2.VISUAL_SAS_SYMBOLS_32.size)
+        val r1 = TeleportCryptoV2.deriveVisualSas3("TELEPORT_SAS_K1_TEST")
+        assertEquals(listOf(9, 19, 18), r1.indices)
+        assertEquals("⭐ Stern · 🚀 Rakete · 🚂 Zug", r1.display)
+
+        val r2 = TeleportCryptoV2.deriveVisualSas3(TeleportCryptoV2.hexToBytes("000102030405060708090a0b0c0d0e0f"))
+        assertEquals(listOf(23, 25, 2), r2.indices)
+        assertEquals("🎁 Geschenk · 🌻 Blume · 🌲 Baum", r2.display)
+    }
+
+    @Test
+    fun testGoldenVectorJ_ClubCardAndMagicLinkParity() {
+        val secret32 = TeleportCryptoV2.hexToBytes("808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f")
+        val card256Str = "TPCARD1:cc_k1_vector_01.${TeleportCryptoV2.encodeBase64Url(secret32)}"
+        TeleportCryptoV2.parseClubCardPayloadV1(card256Str).use { parsed ->
+            assertEquals("secret256", parsed.mode)
+            TeleportCryptoV2.deriveClubCardKeysV1(parsed).use { mat ->
+                assertEquals(
+                    "deba6f28ea85b141cb46f2a7265e1ea723cc52983a929d70dc03b893cc69ee5b",
+                    TeleportCryptoV2.bytesToHex(mat.encKey)
+                )
+                assertEquals("D1djr3I02bMejc1G3AHRveRMesn2kh0-LwdP4WWukZk", mat.claimTokenHashB64u)
+            }
+        }
+
+        val card16Str = "https://kino.example.com/app#card=TPCARD1:cc_k1_vector_02.04HM-ASW9-NF6Y-Y093"
+        TeleportCryptoV2.parseClubCardPayloadV1(card16Str).use { parsed ->
+            assertEquals("code16", parsed.mode)
+            TeleportCryptoV2.deriveClubCardKeysV1(parsed).use { mat ->
+                assertEquals(
+                    "f8d5e34fda0ae674bd953ff4a9f4beb4dc20cc2edd806e3556c041ef65839d13",
+                    TeleportCryptoV2.bytesToHex(mat.encKey)
+                )
+                assertEquals("giO5Zd0LShw6aQZxlEVGNtHwKGapMPyR82XnjSIoUrk", mat.claimTokenHashB64u)
+            }
+        }
+
+        val invMagic = TeleportCryptoV2.parseMagicLinkFragment("https://kino.example.com/app#inv=inv_abc123.04HM-ASW9-NF6Y-Y093")
+        assertTrue(invMagic != null)
+        assertEquals("invite", invMagic!!.kind)
+        assertEquals("inv_abc123", invMagic.id)
+        assertEquals("04HM-ASW9-NF6Y-Y093", invMagic.secret)
+        assertEquals("https://kino.example.com", invMagic.originHint)
+    }
+
+    @Test
+    fun testLivePairingWelcomeWrapUnwrapAndR2SnapshotManifestVerification() {
+        // 1. Live-Pairing Wrap/Unwrap roundtrip (Leaf TV)
+        val tvPriv = com.google.crypto.tink.subtle.X25519.generatePrivateKey()
+        val tvPub = TeleportCryptoV2.encodeBase64Url(TeleportCryptoV2.deriveX25519PublicKeyRaw(tvPriv))
+        val adminSeed = ByteArray(32) { (it + 31).toByte() }
+        val adminPub = TeleportCryptoV2.encodeBase64Url(TeleportCryptoV2.deriveEd25519PublicKeyRaw(adminSeed))
+        val appKeyV1 = ByteArray(32) { (it + 71).toByte() }
+        val leafPayload = TeleportCryptoV2.WelcomeEnvelopePayloadV1(
+            deviceTier = "leaf",
+            appKeys = mapOf(1 to TeleportCryptoV2.encodeBase64Url(appKeyV1)),
+            activeAppKeyVersion = 1,
+            userKeyB64u = TeleportCryptoV2.encodeBase64Url(ByteArray(32) { 0x55 }),
+            userPskB64u = null,
+            adminEd25519Pubkey = adminPub,
+            r2SnapshotPublicUrl = "https://cdn.example.com"
+        )
+        val wrapped = TeleportCryptoV2.wrapLivePairingWelcomeEnvelope(leafPayload, tvPub, "482917", "dev_firetv_01")
+        val unwrapped = TeleportCryptoV2.unwrapLivePairingWelcomeEnvelope(wrapped, tvPriv, "482917", "dev_firetv_01", "leaf")
+        assertEquals("leaf", unwrapped.deviceTier)
+        assertEquals(null, unwrapped.userPskB64u)
+        assertEquals("https://cdn.example.com", unwrapped.r2SnapshotPublicUrl)
+
+        // Wrong ticket code must fail kcommit/GCM
+        try {
+            TeleportCryptoV2.unwrapLivePairingWelcomeEnvelope(wrapped, tvPriv, "999999", "dev_firetv_01", "leaf")
+            fail("Expected LIVE_PAIRING_KCOMMIT_MISMATCH")
+        } catch (e: SecurityException) {
+            assertEquals("LIVE_PAIRING_KCOMMIT_MISMATCH", e.message)
+        }
+
+        // 2. 0-Worker-R2 Snapshot Paths, URL hygiene & Ed25519 Manifest Signing/Verification
+        assertEquals("https://pub-r2.example.com", TeleportCryptoV2.normalizePublicHttpsOriginUrl("https://pub-r2.example.com/"))
+        assertEquals(null, TeleportCryptoV2.normalizePublicHttpsOriginUrl("http://pub-r2.example.com"))
+        assertEquals(null, TeleportCryptoV2.normalizePublicHttpsOriginUrl("https://127.0.0.1"))
+        assertEquals(null, TeleportCryptoV2.normalizePublicHttpsOriginUrl("https://192.168.1.5"))
+
+        val paths1 = TeleportCryptoV2.deriveR2SnapshotPaths(appKeyV1, 42L)
+        val paths2 = TeleportCryptoV2.deriveR2SnapshotPaths(appKeyV1, 99L)
+        assertEquals(paths1.manifestPath, paths2.manifestPath) // Stable manifest path regardless of rev!
+        assertEquals("m/fb036e1e19f6cf7636cbdeed8332cf87/tp-snap-manifest.json", paths1.manifestPath)
+        assertEquals("s/cdb87c32e3b4e688ebbfeb6a3d19c32c/", paths1.chunkPrefix)
+        assertTrue(paths1.chunkPrefix != paths2.chunkPrefix)
+
+        val chunkSha = TeleportCryptoV2.encodeBase64Url(TeleportCryptoV2.sha256("chunk-data".toByteArray()))
+        val unsigned = TeleportCryptoV2.R2SnapshotManifestUnsigned(
+            snapshotRev = 42L,
+            keyVersion = 1,
+            chunkPrefix = paths1.chunkPrefix,
+            dbEpochId = "ep_r2_test",
+            totalItems = 1200,
+            createdAtMs = 1730000000000L,
+            chunks = listOf(TeleportCryptoV2.R2SnapshotChunkEntry("tp-snap-0001.bin", chunkSha, 4096L, 1200))
+        )
+        val signed = TeleportCryptoV2.signR2SnapshotManifest(unsigned, adminSeed)
+        assertEquals(
+            "9eH3MbU5hubebA8FlV8hkdN8RR4O2hUI_aQdUQu2ZECrsPaSwWSZCjPjpfZelSECU3ObMPwm5uPoVzWfCX3zBg",
+            signed.adminSigB64u
+        )
+        assertTrue(TeleportCryptoV2.verifyR2SnapshotManifest(signed, adminPub))
+        // Tampering snapshot_rev must invalidate signature
+        val tampered = signed.copy(snapshotRev = 43L)
+        assertFalse(TeleportCryptoV2.verifyR2SnapshotManifest(tampered, adminPub))
+    }
 }
+

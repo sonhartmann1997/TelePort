@@ -1173,6 +1173,9 @@
       }
 
       async function refreshTmaSessionSingleFlight() {
+        if (typeof isExplicitLogoutActiveClient === "function" && isExplicitLogoutActiveClient()) {
+          return { ok: false, explicitLogout: true };
+        }
         const now = Date.now();
         if (window._tmaAuthRefreshInFlight) {
           return window._tmaAuthRefreshInFlight;
@@ -1180,6 +1183,7 @@
         if (Number(window._tmaLastAuthRefreshFailTs || 0) > 0 && (now - Number(window._tmaLastAuthRefreshFailTs)) < 5000) {
           return { ok: false, skippedCooldown: true };
         }
+        const authEpoch = typeof getClientAuthEpochClient === "function" ? getClientAuthEpochClient() : 0;
         const extractedInit = (typeof extractClientTelegramInitData === "function") ? extractClientTelegramInitData() : "";
         const extractedLaunch = (typeof extractClientTelegramLaunchToken === "function") ? extractClientTelegramLaunchToken() : "";
         const candidateInit = extractedInit || rawInitData || "";
@@ -1208,13 +1212,19 @@
               signal: timeoutCtrl.signal
             });
             const text = await res.text();
+            if (
+              (typeof isExplicitLogoutActiveClient === "function" && isExplicitLogoutActiveClient()) ||
+              (typeof getClientAuthEpochClient === "function" && getClientAuthEpochClient() !== authEpoch)
+            ) {
+              return { ok: false, explicitLogout: true };
+            }
             let parsed = null;
             try { parsed = JSON.parse(text); } catch (_e) { parsed = null; }
             if (res.ok && parsed && parsed.ok && parsed.sessionToken) {
               sessionToken = String(parsed.sessionToken);
               try { localStorage.setItem("tma_session_token", sessionToken); } catch (e) {}
-              if (usableInit) rawInitData = usableInit;
-              if (usableLaunch) rawLaunchToken = usableLaunch;
+              if (usableInit) rawInitData = "";
+              if (usableLaunch) rawLaunchToken = "";
               window._tmaDeadInitData = "";
               window._tmaDeadLaunchToken = "";
               window._tmaLastAuthRefreshFailTs = 0;
@@ -1430,7 +1440,8 @@
         }
 
         const headers = { ...(opts.headers || {}) };
-        if (!rawInitData && typeof extractClientTelegramInitData === "function") {
+        const explicitLogoutNow = typeof isExplicitLogoutActiveClient === "function" && isExplicitLogoutActiveClient();
+        if (!explicitLogoutNow && !sessionToken && !rawInitData && typeof extractClientTelegramInitData === "function") {
           const freshInit = extractClientTelegramInitData();
           if (freshInit && freshInit !== String(window._tmaDeadInitData || "")) {
             rawInitData = freshInit;
@@ -1444,7 +1455,7 @@
           cleanApiPath.endsWith("/episode-story") ||
           ((cleanApiPath.endsWith("/collections") || cleanApiPath.endsWith("/universes")) && !/[?&]id=/.test(urlStr));
         const isHeaderSafeStr = (v) => typeof v === "string" && v.length > 0 && !/[^\\x00-\\xFF]/.test(v);
-        if (!isZeroAuthPublicRoute) {
+        if (!isZeroAuthPublicRoute && !explicitLogoutNow) {
           const isLegacyTmaApiRoute = cleanApiPath.includes("/api/tma/") && !cleanApiPath.includes("/api/tma/vault/");
           if (isHeaderSafeStr(sessionToken) && (!isLegacyTmaApiRoute || !sessionToken.startsWith("tp1s."))) {
             headers["Authorization"] = "Bearer " + sessionToken;
@@ -1610,6 +1621,7 @@
                 if (res.status === 401 || res.status === 403) {
                   const canAttemptSilentRefresh =
                     res.status === 401 &&
+                    !(typeof isExplicitLogoutActiveClient === "function" && isExplicitLogoutActiveClient()) &&
                     !hasRefreshedAuth &&
                     !opts._authRefreshAttempted &&
                     !urlStr.includes("/auth/");
@@ -1919,9 +1931,6 @@
           state.currentCompanyName = "";
           state.sort = "default";
           syncSearchGenreSelectDom();
-          if (typeof window.renderQuickFilterPillsBarClient === "function") {
-            try { window.renderQuickFilterPillsBarClient(); } catch (_qfe) {}
-          }
         }
         s.filtersActive = true;
         window._tpLocalFilterSeq = (Number(window._tpLocalFilterSeq || 0) + 1);
@@ -2086,7 +2095,10 @@
           );
           const isOnlyVipActiveRandom = Boolean(!state.bypassFilters && state.settings && state.settings.onlyVipStreams);
           const localV1RandomCount = typeof getLocalTeleportCatalogCountClient === "function" ? getLocalTeleportCatalogCountClient() : 0;
-          const isLegacyServerVipRandom = Boolean(state && state.isAuthenticated && state.authUser && (state.authUser.isVip || state.authUser.isAdmin));
+          const isLegacyServerVipRandom = Boolean(
+            (state && state.isAuthenticated && state.authUser && (state.authUser.isVip || state.authUser.isAdmin)) ||
+            (typeof hasCatalogKeyVipClient === "function" && hasCatalogKeyVipClient())
+          );
           const useDirectLocalTmdbRandom = Boolean(
             !isOnlyVipActiveRandom &&
             typeof shouldUseDirectLocalTmdbFastPathClient === "function" &&
@@ -2224,7 +2236,10 @@
         const isOnlyVipDiscover = Boolean(!bypass && state && state.settings && state.settings.onlyVipStreams);
         const onlyVipDiscoverParam = isOnlyVipDiscover ? "&onlyVip=1" : "";
         const localV1CatalogCount = typeof getLocalTeleportCatalogCountClient === "function" ? getLocalTeleportCatalogCountClient() : 0;
-        const isLegacyServerVipDiscover = Boolean(state && state.isAuthenticated && state.authUser && (state.authUser.isVip || state.authUser.isAdmin));
+        const isLegacyServerVipDiscover = Boolean(
+          (state && state.isAuthenticated && state.authUser && (state.authUser.isVip || state.authUser.isAdmin)) ||
+          (typeof hasCatalogKeyVipClient === "function" && hasCatalogKeyVipClient())
+        );
         const isGuestDiscoverMode = !state.isAuthenticated;
         const reqFilterSeq = Number(window._tpLocalFilterSeq || 0);
         const skipDiscoverSavedParam = (pageNum === 1 && (isGuestDiscoverMode || (typeof isLocalSavedKeysHydratedClient === "function" && isLocalSavedKeysHydratedClient()))) ? "&skipSaved=1" : "";

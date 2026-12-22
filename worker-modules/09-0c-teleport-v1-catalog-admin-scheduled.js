@@ -1,3 +1,141 @@
+  // 10a. Encrypted 0-D1 Catalog Snapshot from Cloudflare KV behind Login Auth
+  //      (GET /api/v1/catalog/snapshot & GET /api/v1/catalog/snapshot/:part)
+  if (
+    method === "GET" &&
+    (pathname === "/api/v1/catalog/snapshot" ||
+      pathname === "/api/catalog/snapshot" ||
+      pathname.startsWith("/api/v1/catalog/snapshot/") ||
+      pathname.startsWith("/api/catalog/snapshot/"))
+  ) {
+    if (!tpV1HasAnyAuthHeader(request)) {
+      return tpV1JsonResponse(request, url, env, { ok: false, error: "UNAUTHORIZED" }, 401);
+    }
+    const rawDb = await tpV1GetReadyDb(env);
+    if (!rawDb) {
+      return tpV1JsonResponse(request, url, env, { ok: false, error: "D1_UNAVAILABLE" }, 503);
+    }
+    const caller = await tpV1ResolveAuthenticatedCaller(request, env, rawDb);
+    if (!caller) {
+      return tpV1AuthRejectedResponse(request, url, env);
+    }
+    if (caller.shadow_quarantine || caller.status === "shadow_quarantine") {
+      return tpV1JsonResponse(
+        request,
+        url,
+        env,
+        { ok: false, error: "SHADOW_QUARANTINE" },
+        403
+      );
+    }
+    const kvBinding =
+      env?.MOVIE_SAVED && typeof env.MOVIE_SAVED.get === "function"
+        ? env.MOVIE_SAVED
+        : null;
+    if (!kvBinding) {
+      return tpV1JsonResponse(
+        request,
+        url,
+        env,
+        { ok: false, error: "SNAPSHOT_NOT_FOUND" },
+        404
+      );
+    }
+    const SNAP_PART_RE = /^tp-snap-\d{4}\.bin$/;
+    let partName = String(url.searchParams.get("part") || "").trim();
+    if (!partName) {
+      const subMatch = pathname.match(/^\/api(?:\/v1)?\/catalog\/snapshot\/([^/]+)$/);
+      if (subMatch) {
+        try {
+          partName = decodeURIComponent(subMatch[1]).trim();
+        } catch {
+          partName = "";
+        }
+      }
+    }
+    const ifNoneMatch = String(request.headers.get("If-None-Match") || "").trim();
+
+    if (partName) {
+      if (!SNAP_PART_RE.test(partName)) {
+        return tpV1JsonResponse(
+          request,
+          url,
+          env,
+          { ok: false, error: "INVALID_SNAPSHOT_PART" },
+          400
+        );
+      }
+      const partBody = await kvBinding.get(`tp_catalog_snapshot_v1:part:${partName}`);
+      if (!partBody) {
+        return tpV1JsonResponse(
+          request,
+          url,
+          env,
+          { ok: false, error: "SNAPSHOT_PART_NOT_FOUND" },
+          404
+        );
+      }
+      const partEtag = `"tp-snap-part-${await tpV1Sha256Hex(partBody.slice(0, 128) + ":" + partBody.length)}"`;
+      if (ifNoneMatch && ifNoneMatch === partEtag) {
+        return new Response(null, {
+          status: 304,
+          headers: tpV1BuildHeaders(request, url, env, {
+            "Cache-Control": "private, no-store",
+            "ETag": partEtag,
+          }),
+        });
+      }
+      return new Response(partBody, {
+        status: 200,
+        headers: tpV1BuildHeaders(request, url, env, {
+          "Content-Type": "text/plain; charset=utf-8",
+          "Cache-Control": "private, no-store",
+          "ETag": partEtag,
+        }),
+      });
+    }
+
+    const manifestRaw = await kvBinding.get("tp_catalog_snapshot_v1:manifest");
+    if (!manifestRaw) {
+      return tpV1JsonResponse(
+        request,
+        url,
+        env,
+        { ok: false, error: "SNAPSHOT_NOT_FOUND" },
+        404
+      );
+    }
+    let manifestObj = null;
+    try {
+      manifestObj = JSON.parse(manifestRaw);
+    } catch {
+      return tpV1JsonResponse(
+        request,
+        url,
+        env,
+        { ok: false, error: "SNAPSHOT_NOT_FOUND" },
+        404
+      );
+    }
+    const manifestEtag = `"tp-snap-v1-${Number(manifestObj?.snapshot_revision_id || 0)}-${Number(manifestObj?.key_version || 1)}"`;
+    if (ifNoneMatch && ifNoneMatch === manifestEtag) {
+      return new Response(null, {
+        status: 304,
+        headers: tpV1BuildHeaders(request, url, env, {
+          "Cache-Control": "private, no-store",
+          "ETag": manifestEtag,
+        }),
+      });
+    }
+    return new Response(manifestRaw, {
+      status: 200,
+      headers: tpV1BuildHeaders(request, url, env, {
+        "Content-Type": "application/json; charset=utf-8",
+        "Cache-Control": "private, no-store",
+        "ETag": manifestEtag,
+      }),
+    });
+  }
+
   // 10. Cursor-Paginated Delta-Sync (GET /api/catalog/sync & /api/v1/catalog/sync)
   if (
     method === "GET" &&
@@ -531,6 +669,11 @@
         : String(env?.TMDB_BEARER_TOKEN || env?.TMDB_API_KEY || env?.TMDB_KEY || "").trim()
     );
 
+    const r2SnapshotPublicUrl =
+      typeof tpV1ResolveR2SnapshotPublicUrl === "function"
+        ? tpV1ResolveR2SnapshotPublicUrl(env)
+        : null;
+
     const vaultConfigPayload = {
       ok: true,
       db_epoch_id: String(caller.db_epoch_id || ""),
@@ -543,6 +686,7 @@
         env?.ADMIN_ED25519_PUBLIC_KEY || env?.TELEPORT_ADMIN_PUBKEY || ""
       ),
       beacon_chat_id: String(env?.BEACON_CHAT_ID || meta?.beacon_chat_id || ""),
+      r2_snapshot_public_url: r2SnapshotPublicUrl,
       client_api_version: Number(meta?.client_api_version || 1),
       min_supported_app_version: String(meta?.min_supported_app_version || "1.0.0"),
       current_key_version: Number(meta?.current_key_version || caller.current_key_version || 1),
@@ -557,6 +701,7 @@
           vaultConfigPayload.active_bot_username,
           vaultConfigPayload.admin_ed25519_pubkey,
           vaultConfigPayload.beacon_chat_id,
+          String(vaultConfigPayload.r2_snapshot_public_url || ""),
           String(vaultConfigPayload.client_api_version),
           vaultConfigPayload.min_supported_app_version,
           String(vaultConfigPayload.current_key_version),
@@ -652,8 +797,11 @@
       return tpV1JsonResponse(request, url, env, { ok: false, error: "D1_UNAVAILABLE" }, 503);
     }
     const caller = await tpV1ResolveAuthenticatedCaller(request, env, rawDb, body);
-    if (!caller || caller.shadow_quarantine) {
-      return tpV1JsonResponse(request, url, env, { ok: false, error: "UNAUTHORIZED" }, 401);
+    if (!caller) {
+      return tpV1AuthRejectedResponse(request, url, env);
+    }
+    if (caller.shadow_quarantine || caller.status === "shadow_quarantine") {
+      return tpV1JsonResponse(request, url, env, { ok: false, error: "SHADOW_QUARANTINE" }, 403);
     }
     if (!caller.device_id) {
       return tpV1JsonResponse(request, url, env, { ok: false, error: "DEVICE_ID_REQUIRED" }, 400);
@@ -1151,7 +1299,7 @@
     const body = parsedBody.body;
     const caller = await tpV1ResolveAuthenticatedCaller(request, env, rawDb, body);
     if (!caller) {
-      return tpV1JsonResponse(request, url, env, { ok: false, error: "UNAUTHORIZED" }, 401);
+      return tpV1AuthRejectedResponse(request, url, env);
     }
     if (caller.shadow_quarantine || caller.status === "shadow_quarantine") {
       return tpV1JsonResponse(
@@ -1530,6 +1678,12 @@
     if (v20Resp) return v20Resp;
   }
 
+  // 14c. Delegated to 09-3-teleport-k2-vip-keys.js (Welcome Envelopes, Live 6-Digit Pairing, Recovery Vault, Club Cards)
+  if (typeof handleTeleportK2Request === "function") {
+    const k2Resp = await handleTeleportK2Request(request, url, env, ctx, method, pathname);
+    if (k2Resp) return k2Resp;
+  }
+
   // 15. Hardened Bot-Chat-Bridge (POST /api/stream/request-chunk & /api/v1/stream/request-chunk)
   // Legacy raw-channel/message fallthrough is disabled (CONTRACT.md §5.1 #4 & §5.3 #1):
   // All delivery requests MUST pass through tpV14HandleRequestSlab
@@ -1601,7 +1755,11 @@ async function tpV15HandleTelegramFloodWait(resp, data, rawDb = null, botTarget 
  * Wire format: Base64URL(0x02 || eph_pub (32B) || iv (12B) || ciphertext || tag (16B)).
  */
 async function tpV15SealAirlockPayload(ingestPubKeyB64u, payloadObj, airlockChatId, airlockMsgId) {
-  if (!tpV1IsValidX25519PubKeyB64u(ingestPubKeyB64u)) {
+  const validPub =
+    typeof tpV14IsValidRawX25519PubKeyB64u === "function"
+      ? tpV14IsValidRawX25519PubKeyB64u(ingestPubKeyB64u)
+      : tpV1IsValidX25519PubKeyB64u(ingestPubKeyB64u);
+  if (!validPub) {
     throw new Error("INVALID_INGEST_X25519_PUBLIC_KEY");
   }
   const peerPubBytes = tpV1B64uToBytes(ingestPubKeyB64u);
@@ -1617,6 +1775,14 @@ async function tpV15SealAirlockPayload(ingestPubKeyB64u, payloadObj, airlockChat
   const sharedBits = new Uint8Array(
     await crypto.subtle.deriveBits({ name: "X25519", public: peerPubKey }, ephKp.privateKey, 256)
   );
+  let sharedOr = 0;
+  for (let i = 0; i < sharedBits.byteLength; i++) {
+    sharedOr |= sharedBits[i];
+  }
+  if (sharedOr === 0) {
+    sharedBits.fill(0);
+    throw new Error("X25519_ALL_ZERO_SHARED_SECRET");
+  }
   const hkdfKey = await crypto.subtle.importKey("raw", sharedBits, "HKDF", false, ["deriveKey"]);
   sharedBits.fill(0);
   const aesKey = await crypto.subtle.deriveKey(
@@ -2231,13 +2397,23 @@ async function tpV15RunSelfHealReplicationStep(rawDb, env, options = {}) {
 }
 
 async function tpV2RedeemInviteToken(rawDb, env, rawParam, tgUserId) {
-  const token = String(rawParam || "").trim();
-  if (!/^inv_[A-Za-z0-9_-]{32}$/.test(token)) {
-    return { ok: false, reason: "INVALID_INVITE_FORMAT" };
-  }
   const cleanTgId = String(tgUserId || "").trim();
   if (!/^\d{1,20}$/.test(cleanTgId)) {
     return { ok: false, reason: "INVALID_TG_ID" };
+  }
+  const userHash = await tpV1ComputeUserHash(env, cleanTgId);
+  // Already-active users silently ignore spent/revoked/expired invite links (0 writes to invite_tokens)
+  if (typeof countD1Subrequest === "function") countD1Subrequest();
+  const existingUser = await rawDb
+    .prepare("SELECT status FROM allowed_users WHERE user_hash = ?1")
+    .bind(userHash)
+    .first();
+  if (existingUser && existingUser.status === "active") {
+    return { ok: true, already_active: true, user_hash: userHash };
+  }
+  const token = String(rawParam || "").trim();
+  if (!/^inv_[A-Za-z0-9_-]{32}$/.test(token)) {
+    return { ok: false, reason: "INVALID_INVITE_FORMAT" };
   }
   const tokenHash = await tpV1Sha256Hex(token);
   const now = Date.now();
@@ -2251,7 +2427,6 @@ async function tpV2RedeemInviteToken(rawDb, env, rawParam, tgUserId) {
   if (Number(updRes?.meta?.changes || 0) !== 1) {
     return { ok: false, reason: "INVITE_EXHAUSTED_OR_REVOKED" };
   }
-  const userHash = await tpV1ComputeUserHash(env, cleanTgId);
   await d1BatchChunked(rawDb, [
     rawDb
       .prepare(
@@ -2331,14 +2506,18 @@ async function runTeleportV1ScheduledTick(event, env, ctx) {
     return;
   }
 
+  const TP_V1_INVITE_RETENTION_MS = 7 * 24 * 60 * 60 * 1000; // 7 days post-expiry / post-revocation
+  const inviteCutoff = now - TP_V1_INVITE_RETENTION_MS;
+  const liveTicketCutoff = now - 60 * 60 * 1000; // 1 hour post-expiry
+
   let probe = null;
   try {
     if (typeof countD1Subrequest === "function") countD1Subrequest();
     probe = await rawDb
       .prepare(
-        "SELECT (SELECT last_cleanup_at FROM system_meta WHERE id = 1) AS last_cleanup_at, EXISTS(SELECT 1 FROM pairing_sessions WHERE expires_at < ?1) AS has_pairing, EXISTS(SELECT 1 FROM admin_nonces WHERE expires_at < ?2) AS has_nonces, EXISTS(SELECT 1 FROM user_state_idempotency WHERE expires_at < ?2) AS has_idem, EXISTS(SELECT 1 FROM active_delivery_chunks WHERE last_used_at < ?3) AS has_delivery"
+        "SELECT (SELECT last_cleanup_at FROM system_meta WHERE id = 1) AS last_cleanup_at, EXISTS(SELECT 1 FROM pairing_sessions WHERE expires_at < ?1) AS has_pairing, EXISTS(SELECT 1 FROM admin_nonces WHERE expires_at < ?2) AS has_nonces, EXISTS(SELECT 1 FROM user_state_idempotency WHERE expires_at < ?2) AS has_idem, EXISTS(SELECT 1 FROM active_delivery_chunks WHERE last_used_at < ?3) AS has_delivery, EXISTS(SELECT 1 FROM invite_tokens WHERE expires_at < ?4 OR ((is_revoked = 1 OR used_count >= max_uses) AND created_at < ?4)) AS has_invites, EXISTS(SELECT 1 FROM welcome_envelopes WHERE expires_at_ms < ?4 OR (status IN ('completed','revoked') AND created_at_ms < ?4)) AS has_welcome, EXISTS(SELECT 1 FROM live_pairing_tickets WHERE expires_at_ms < ?5) AS has_live_tickets"
       )
-      .bind(now - 60000, now, now - TP_V1_DELIVERY_TTL_MS)
+      .bind(now - 60000, now, now - TP_V1_DELIVERY_TTL_MS, inviteCutoff, liveTicketCutoff)
       .first();
   } catch (err) {
     console.warn("[tpV1Scheduled] Daily cleanup probe failed:", err?.message || err);
@@ -2387,6 +2566,33 @@ async function runTeleportV1ScheduledTick(event, env, ctx) {
           "DELETE FROM active_delivery_chunks WHERE last_used_at < ?1 AND rowid IN (SELECT rowid FROM active_delivery_chunks WHERE last_used_at < ?1 LIMIT 1000)"
         )
         .bind(now - TP_V1_DELIVERY_TTL_MS)
+    );
+  }
+  if (Number(probe.has_invites || 0) === 1) {
+    cleanupStmts.push(
+      rawDb
+        .prepare(
+          "DELETE FROM invite_tokens WHERE (expires_at < ?1 OR ((is_revoked = 1 OR used_count >= max_uses) AND created_at < ?1)) AND rowid IN (SELECT rowid FROM invite_tokens WHERE expires_at < ?1 OR ((is_revoked = 1 OR used_count >= max_uses) AND created_at < ?1) LIMIT 1000)"
+        )
+        .bind(inviteCutoff)
+    );
+  }
+  if (Number(probe.has_welcome || 0) === 1) {
+    cleanupStmts.push(
+      rawDb
+        .prepare(
+          "DELETE FROM welcome_envelopes WHERE (expires_at_ms < ?1 OR (status IN ('completed','revoked') AND created_at_ms < ?1)) AND rowid IN (SELECT rowid FROM welcome_envelopes WHERE expires_at_ms < ?1 OR (status IN ('completed','revoked') AND created_at_ms < ?1) LIMIT 1000)"
+        )
+        .bind(inviteCutoff)
+    );
+  }
+  if (Number(probe.has_live_tickets || 0) === 1) {
+    cleanupStmts.push(
+      rawDb
+        .prepare(
+          "DELETE FROM live_pairing_tickets WHERE expires_at_ms < ?1 AND rowid IN (SELECT rowid FROM live_pairing_tickets WHERE expires_at_ms < ?1 LIMIT 1000)"
+        )
+        .bind(liveTicketCutoff)
     );
   }
 

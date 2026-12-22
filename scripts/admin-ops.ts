@@ -4,18 +4,41 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { ed25519 } from '@noble/curves/ed25519';
+import { ed25519, x25519 } from '@noble/curves/ed25519';
 import {
+  BUCKET_SIZE_CATALOG,
+  ENVELOPE_VERSION_V2,
   assertRawKeyBytes32,
   base64UrlToBytes,
   bytesToBase64Url,
   bytesToHex,
+  computeX25519SharedSecretStrict,
+  decodeEd25519PublicKey32,
+  decodeX25519PublicKey32,
   decryptGcmV2Envelope,
   deriveDevicePsk,
+  deriveVisualSas3,
+  deriveX25519PublicKeyRaw,
+  ed25519VerifyRaw,
   encodeInviteBundleTpKey1,
+  encryptGcmV2Envelope,
+  encryptGcmV2Raw,
+  formatVipInviteCode16,
+  generateAdminEscrowX25519KeyPair,
+  generateClubCardPayloadV1,
+  generateVipInviteCode16,
+  hkdfSha256,
+  normalizePublicHttpsOriginUrl,
+  openUserKeyEscrowV1,
+  packBucketPaddedDeflate,
+  sealClubCardEnvelopeV1,
+  sealWelcomeEnvelopeV1,
+  utf8ToBytes,
   verifyDeviceEncKeyBindSig,
   verifyInviteRegMacB64u,
   wrapKeyEnvelopeV2,
+  type WelcomeDeviceTier,
+  type WelcomeEnvelopePayloadV1,
 } from '../src/crypto/teleport-crypto-v2';
 import { buildHydraFailoverAnchorTp1 } from '../src/crypto/teleport-admin-client';
 import {
@@ -129,6 +152,970 @@ export function loadUserPskStore(vaultDir: string): UserPskStore {
 
 export function saveUserPskStore(vaultDir: string, store: UserPskStore): void {
   writeJsonFile0600(path.join(path.resolve(vaultDir), 'user-psks.json'), store);
+}
+
+// ============================================================================
+// K4 Helpers: X25519 Escrow, Keyring History, Live Pairing & Printable Club Card
+// ============================================================================
+
+export interface AppKeyringHistoryStore {
+  version: 1;
+  active_app_key_version: number;
+  app_keys: Record<string, string>;
+  updated_at_ms: number;
+}
+
+export interface VipInviteLocalMeta {
+  invite_id: string;
+  name: string;
+  device_tier: WelcomeDeviceTier;
+  created_at_ms: number;
+  expires_at_ms: number;
+  status?: string;
+}
+
+export interface ClubCardLocalRecord {
+  card_id: string;
+  fallback_card_id: string;
+  user_hash: string;
+  name: string;
+  device_tier: WelcomeDeviceTier;
+  status: 'active' | 'revoked';
+  worker_origin: string;
+  qr_fragment_url: string;
+  payload_string: string;
+  fallback_code16: string;
+  fallback_payload_string: string;
+  created_at_ms: number;
+}
+
+export function ensureAdminEscrowKeypair(vaultDir: string): {
+  created: boolean;
+  publicKeyB64u: string;
+  privateKeyFile: string;
+  publicKeyFile: string;
+} {
+  const resolvedVault = path.resolve(vaultDir);
+  const privFile = path.join(resolvedVault, 'admin_escrow_x25519_private.key');
+  const pubFile = path.join(resolvedVault, 'admin_escrow_x25519_public.key');
+  const adminEdPubPath = path.join(resolvedVault, 'admin_ed25519_public.key');
+  const adminEdPub = fs.existsSync(adminEdPubPath) ? fs.readFileSync(adminEdPubPath, 'utf8').trim() : '';
+
+  if (fs.existsSync(privFile)) {
+    const privBytes = readLocalKey32(privFile, 'admin_escrow_x25519_private');
+    try {
+      const pubBytes = deriveX25519PublicKeyRaw(privBytes);
+      const pubB64u = bytesToBase64Url(pubBytes);
+      decodeX25519PublicKey32(pubB64u, 'admin_escrow_x25519_pubkey');
+      if (adminEdPub && pubB64u === adminEdPub) {
+        throw new Error('ESCROW_KEY_SEPARATION_VIOLATION');
+      }
+      if (!fs.existsSync(pubFile) || fs.readFileSync(pubFile, 'utf8').trim() !== pubB64u) {
+        writeFileAtomic0600(pubFile, `${pubB64u}\n`);
+      }
+      return {
+        created: false,
+        publicKeyB64u: pubB64u,
+        privateKeyFile: privFile,
+        publicKeyFile: pubFile,
+      };
+    } finally {
+      privBytes.fill(0);
+    }
+  }
+
+  const kp = generateAdminEscrowX25519KeyPair();
+  try {
+    if (adminEdPub && kp.publicKeyB64u === adminEdPub) {
+      throw new Error('ESCROW_KEY_SEPARATION_VIOLATION');
+    }
+    writeFileAtomic0600(privFile, `${bytesToBase64Url(kp.privateKey32)}\n`);
+    writeFileAtomic0600(pubFile, `${kp.publicKeyB64u}\n`);
+    return {
+      created: true,
+      publicKeyB64u: kp.publicKeyB64u,
+      privateKeyFile: privFile,
+      publicKeyFile: pubFile,
+    };
+  } finally {
+    kp.privateKey32.fill(0);
+  }
+}
+
+export function loadAppKeyringBundle(
+  vaultDir: string,
+  serverCurrentVersion?: number
+): AppKeyringHistoryStore {
+  const resolvedVault = path.resolve(vaultDir);
+  const histPath = path.join(resolvedVault, 'keyring-history.json');
+  const appKeys: Record<string, string> = {};
+  let activeVer = 1;
+
+  if (fs.existsSync(histPath)) {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(histPath, 'utf8')) as Partial<AppKeyringHistoryStore>;
+      if (parsed.app_keys && typeof parsed.app_keys === 'object') {
+        for (const [k, v] of Object.entries(parsed.app_keys)) {
+          if (/^[1-9]\d*$/.test(k) && typeof v === 'string' && v.trim().length === 43) {
+            appKeys[k] = v.trim();
+          }
+        }
+      }
+      if (Number.isSafeInteger(parsed.active_app_key_version) && Number(parsed.active_app_key_version) >= 1) {
+        activeVer = Number(parsed.active_app_key_version);
+      }
+    } catch {
+      // Fall back to key files below
+    }
+  }
+
+  // Pick up archived live_app_key.v<N>.bak files if present
+  if (fs.existsSync(resolvedVault)) {
+    for (const name of fs.readdirSync(resolvedVault)) {
+      const m = name.match(/^live_app_key\.v([1-9]\d*)\.bak$/);
+      if (!m) continue;
+      const verStr = m[1];
+      if (!appKeys[verStr]) {
+        try {
+          const kb = readLocalKey32(path.join(resolvedVault, name), `live_app_key_v${verStr}`);
+          try {
+            appKeys[verStr] = bytesToBase64Url(kb);
+          } finally {
+            kb.fill(0);
+          }
+        } catch {
+          // Skip invalid backup files
+        }
+      }
+    }
+  }
+
+  const liveKeyPath = path.join(resolvedVault, 'live_app_key.key');
+  const liveBytes = readLocalKey32(liveKeyPath, 'live_app_key');
+  try {
+    const liveB64u = bytesToBase64Url(liveBytes);
+    const existingNums = Object.keys(appKeys)
+      .map((k) => Number(k))
+      .filter((n) => Number.isSafeInteger(n) && n >= 1);
+    const maxKnown = existingNums.length > 0 ? Math.max(...existingNums) : 1;
+    let targetVer = Math.max(activeVer, maxKnown);
+    if (serverCurrentVersion && Number.isSafeInteger(serverCurrentVersion) && serverCurrentVersion >= 1) {
+      targetVer = Math.max(targetVer, serverCurrentVersion);
+    }
+    const existingVerForLive = Object.entries(appKeys).find(([, v]) => v === liveB64u)?.[0];
+    if (existingVerForLive) {
+      activeVer = Math.max(Number(existingVerForLive), activeVer);
+      if (!appKeys[String(activeVer)]) {
+        appKeys[String(activeVer)] = liveB64u;
+      }
+    } else {
+      activeVer = targetVer;
+      appKeys[String(activeVer)] = liveB64u;
+    }
+  } finally {
+    liveBytes.fill(0);
+  }
+
+  return {
+    version: 1,
+    active_app_key_version: activeVer,
+    app_keys: appKeys,
+    updated_at_ms: Date.now(),
+  };
+}
+
+export function saveAppKeyringBundle(vaultDir: string, bundle: AppKeyringHistoryStore): void {
+  writeJsonFile0600(path.join(path.resolve(vaultDir), 'keyring-history.json'), bundle);
+}
+
+function resolveConfiguredR2PublicUrl(vaultDir: string, explicitUrl: string): string | undefined {
+  const candidates: string[] = [];
+  if (explicitUrl.trim()) candidates.push(explicitUrl.trim());
+  if (process.env.R2_SNAPSHOT_PUBLIC_URL) candidates.push(process.env.R2_SNAPSHOT_PUBLIC_URL.trim());
+
+  const secFile = path.join(path.resolve(vaultDir), 'cloudflare-worker-secrets.json');
+  if (fs.existsSync(secFile)) {
+    try {
+      const sec = JSON.parse(fs.readFileSync(secFile, 'utf8')) as Record<string, unknown>;
+      const fromSec = String(sec.R2_SNAPSHOT_PUBLIC_URL ?? '').trim();
+      if (fromSec) candidates.push(fromSec);
+    } catch {
+      // Optional
+    }
+  }
+
+  const r2StateFile = path.join(path.resolve(vaultDir), 'r2-snapshot-state.json');
+  if (fs.existsSync(r2StateFile)) {
+    try {
+      const st = JSON.parse(fs.readFileSync(r2StateFile, 'utf8')) as Record<string, unknown>;
+      const fromSt = String(st.r2_snapshot_public_url ?? '').trim();
+      if (fromSt) candidates.push(fromSt);
+    } catch {
+      // Optional
+    }
+  }
+
+  for (const cand of candidates) {
+    const normalized = normalizePublicHttpsOriginUrl(cand);
+    if (normalized) return normalized;
+  }
+  return undefined;
+}
+
+function resolveConfiguredBotUsername(vaultDir: string, explicitUsername: string): string {
+  const clean = explicitUsername.trim().replace(/^@+/, '');
+  if (clean) return clean;
+  const secFile = path.join(path.resolve(vaultDir), 'cloudflare-worker-secrets.json');
+  if (fs.existsSync(secFile)) {
+    try {
+      const sec = JSON.parse(fs.readFileSync(secFile, 'utf8')) as Record<string, unknown>;
+      const fromSec = String(sec.BOT_USERNAME ?? sec.TELEGRAM_BOT_USERNAME ?? '').trim().replace(/^@+/, '');
+      if (fromSec) return fromSec;
+    } catch {
+      // Optional
+    }
+  }
+  return '';
+}
+
+function loadVipInvitesMetaStore(vaultDir: string): Record<string, VipInviteLocalMeta> {
+  const p = path.join(path.resolve(vaultDir), 'vip-invites-meta.json');
+  if (!fs.existsSync(p)) return {};
+  try {
+    const parsed = JSON.parse(fs.readFileSync(p, 'utf8')) as Record<string, VipInviteLocalMeta>;
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function saveVipInvitesMetaStore(vaultDir: string, store: Record<string, VipInviteLocalMeta>): void {
+  writeJsonFile0600(path.join(path.resolve(vaultDir), 'vip-invites-meta.json'), store);
+}
+
+function loadClubCardsLocalStore(vaultDir: string): Record<string, ClubCardLocalRecord> {
+  const p = path.join(path.resolve(vaultDir), 'vip-club-cards.json');
+  if (!fs.existsSync(p)) return {};
+  try {
+    const parsed = JSON.parse(fs.readFileSync(p, 'utf8')) as Record<string, ClubCardLocalRecord>;
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function saveClubCardsLocalStore(vaultDir: string, store: Record<string, ClubCardLocalRecord>): void {
+  writeJsonFile0600(path.join(path.resolve(vaultDir), 'vip-club-cards.json'), store);
+}
+
+export function verifyK2DeviceEncKeyBindSig(params: {
+  deviceId: string;
+  devicePubKeyB64u: string;
+  encPubKeyB64u: string;
+  encKeySigB64u: string;
+}): boolean {
+  try {
+    const devPub = String(params.devicePubKeyB64u || '').trim();
+    const encPub = String(params.encPubKeyB64u || '').trim();
+    const sigStr = String(params.encKeySigB64u || '').trim();
+    const did = String(params.deviceId || '').trim();
+    if (!did || !devPub || !encPub || devPub === encPub || !/^[A-Za-z0-9_-]{86}$/.test(sigStr)) {
+      return false;
+    }
+    decodeEd25519PublicKey32(devPub, 'device_pubkey_b64u');
+    decodeX25519PublicKey32(encPub, 'enc_pub_key');
+    const sigBytes = base64UrlToBytes(sigStr);
+    if (sigBytes.byteLength !== 64 || bytesToBase64Url(sigBytes) !== sigStr) {
+      return false;
+    }
+    const k2BindMsg = utf8ToBytes(`TP_ENC_BIND\n${did}\n${encPub}\n${devPub}`);
+    if (ed25519VerifyRaw(devPub, sigBytes, k2BindMsg)) {
+      return true;
+    }
+    return verifyDeviceEncKeyBindSig({
+      deviceId: did,
+      devicePubKeyB64u: devPub,
+      deviceEncPubKeyB64u: encPub,
+      encKeySigB64u: sigStr,
+    });
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Seals a WelcomeEnvelopePayloadV1 directly to a Live-Pairing device's X25519 public key.
+ * Matches `tryUnwrapLivePairingWelcomeEnvelope` in `src/crypto/teleport-keyring.ts` bit-for-bit:
+ * `[0x02] || ephPub(32) || salt16(16) || nonce12(12) || kcommit16(16) || ctWithTag`.
+ */
+export async function sealLivePairingWelcomeEnvelope(params: {
+  payload: WelcomeEnvelopePayloadV1;
+  recipientEncPubB64u: string;
+  ticketCode: string;
+  deviceId: string;
+}): Promise<string> {
+  const recipientPub32 = decodeX25519PublicKey32(params.recipientEncPubB64u, 'recipient_enc_pub_key');
+  const ephPriv32 = x25519.utils.randomPrivateKey();
+  let shared: Uint8Array | null = null;
+  let derived: Uint8Array | null = null;
+  let encKey: Uint8Array | null = null;
+  let padded: Uint8Array | null = null;
+  try {
+    const ephPub32 = deriveX25519PublicKeyRaw(ephPriv32);
+    const salt16 = new Uint8Array(crypto.randomBytes(16));
+    const nonce12 = new Uint8Array(crypto.randomBytes(12));
+    shared = computeX25519SharedSecretStrict(ephPriv32, recipientPub32);
+    const info = `teleport:v1:live-welcome:${params.ticketCode}:${params.deviceId}`;
+    derived = await hkdfSha256(shared, salt16, utf8ToBytes(info), 48);
+    encKey = derived.slice(0, 32);
+    const kcommit16 = derived.subarray(32, 48);
+    padded = packBucketPaddedDeflate(utf8ToBytes(JSON.stringify(params.payload)), BUCKET_SIZE_CATALOG);
+    const ctWithTag = await encryptGcmV2Raw(encKey, nonce12, info, padded);
+    const out = new Uint8Array(1 + 32 + 16 + 12 + 16 + ctWithTag.byteLength);
+    out[0] = ENVELOPE_VERSION_V2;
+    out.set(ephPub32, 1);
+    out.set(salt16, 33);
+    out.set(nonce12, 49);
+    out.set(kcommit16, 61);
+    out.set(ctWithTag, 77);
+    return bytesToBase64Url(out);
+  } finally {
+    ephPriv32.fill(0);
+    shared?.fill(0);
+    derived?.fill(0);
+    encKey?.fill(0);
+    padded?.fill(0);
+  }
+}
+
+export function escapeHtmlStrict(input: string): string {
+  return String(input ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+// Pure-TS ISO/IEC 18004 QR encoder (Byte Mode, ECC-L, Versions 1..14 — zero npm dependencies)
+const QR_EC_L_PARAMS: Record<number, [number, number, number, number, number, number]> = {
+  1: [19, 7, 1, 19, 0, 0],
+  2: [34, 10, 1, 34, 0, 0],
+  3: [55, 15, 1, 55, 0, 0],
+  4: [80, 20, 1, 80, 0, 0],
+  5: [108, 26, 1, 108, 0, 0],
+  6: [136, 18, 2, 68, 0, 0],
+  7: [156, 20, 2, 78, 0, 0],
+  8: [194, 24, 2, 97, 0, 0],
+  9: [232, 30, 2, 116, 0, 0],
+  10: [274, 18, 2, 68, 2, 69],
+  11: [324, 20, 4, 81, 0, 0],
+  12: [370, 24, 2, 92, 2, 93],
+  13: [428, 26, 4, 107, 0, 0],
+  14: [461, 30, 3, 115, 1, 116],
+};
+
+const QR_ALIGN_CENTERS: Record<number, number[]> = {
+  1: [],
+  2: [6, 18],
+  3: [6, 22],
+  4: [6, 26],
+  5: [6, 30],
+  6: [6, 34],
+  7: [6, 22, 38],
+  8: [6, 24, 42],
+  9: [6, 26, 46],
+  10: [6, 28, 50],
+  11: [6, 30, 54],
+  12: [6, 32, 58],
+  13: [6, 34, 62],
+  14: [6, 26, 46, 66],
+};
+
+function qrGfMul(x: number, y: number): number {
+  let z = 0;
+  for (let i = 7; i >= 0; i--) {
+    z = (z << 1) ^ ((z >> 7) * 0x11d);
+    if ((y >> i) & 1) z ^= x;
+  }
+  return z;
+}
+
+function qrRsGenPoly(degree: number): number[] {
+  let poly = [1];
+  let root = 1;
+  for (let d = 0; d < degree; d++) {
+    const nxt = new Array<number>(poly.length + 1).fill(0);
+    for (let j = 0; j < poly.length; j++) {
+      nxt[j] ^= poly[j];
+      nxt[j + 1] ^= qrGfMul(poly[j], root);
+    }
+    poly = nxt;
+    root = qrGfMul(root, 2);
+  }
+  return poly.slice(1);
+}
+
+function qrRsRemainder(data: number[], gen: number[]): number[] {
+  const rem = new Array<number>(gen.length).fill(0);
+  for (const b of data) {
+    const factor = b ^ rem[0];
+    for (let i = 0; i < rem.length - 1; i++) rem[i] = rem[i + 1];
+    rem[rem.length - 1] = 0;
+    for (let i = 0; i < gen.length; i++) {
+      rem[i] ^= qrGfMul(gen[i], factor);
+    }
+  }
+  return rem;
+}
+
+export function encodeQrMatrixTs(text: string): boolean[][] {
+  const payload = utf8ToBytes(text);
+  const nBytes = payload.byteLength;
+  let version = 0;
+  for (let v = 1; v <= 14; v++) {
+    const capCw = QR_EC_L_PARAMS[v][0];
+    const countBits = v <= 9 ? 8 : 16;
+    if (4 + countBits + nBytes * 8 <= capCw * 8) {
+      version = v;
+      break;
+    }
+  }
+  if (version === 0) {
+    throw new Error(`QR_PAYLOAD_TOO_LARGE:${nBytes}`);
+  }
+  const [totalDataCw, ecCw, g1Cnt, g1Cw, g2Cnt, g2Cw] = QR_EC_L_PARAMS[version];
+  const countBits = version <= 9 ? 8 : 16;
+  const bits: number[] = [];
+  const pushBits = (val: number, len: number) => {
+    for (let s = len - 1; s >= 0; s--) bits.push((val >> s) & 1);
+  };
+  pushBits(0b0100, 4);
+  pushBits(nBytes, countBits);
+  for (let i = 0; i < nBytes; i++) pushBits(payload[i], 8);
+  const capBits = totalDataCw * 8;
+  pushBits(0, Math.min(4, capBits - bits.length));
+  while (bits.length % 8 !== 0) bits.push(0);
+  const dataCw: number[] = [];
+  for (let i = 0; i < bits.length; i += 8) {
+    let byteVal = 0;
+    for (let j = 0; j < 8; j++) byteVal = (byteVal << 1) | bits[i + j];
+    dataCw.push(byteVal);
+  }
+  const padBytes = [0xec, 0x11];
+  let padIdx = 0;
+  while (dataCw.length < totalDataCw) {
+    dataCw.push(padBytes[padIdx & 1]);
+    padIdx++;
+  }
+  const gen = qrRsGenPoly(ecCw);
+  const blocksData: number[][] = [];
+  const blocksEc: number[][] = [];
+  let off = 0;
+  for (const [cnt, bLen] of [
+    [g1Cnt, g1Cw],
+    [g2Cnt, g2Cw],
+  ]) {
+    for (let b = 0; b < cnt; b++) {
+      const blk = dataCw.slice(off, off + bLen);
+      off += bLen;
+      blocksData.push(blk);
+      blocksEc.push(qrRsRemainder(blk, gen));
+    }
+  }
+  const interleaved: number[] = [];
+  const maxD = Math.max(...blocksData.map((b) => b.length));
+  for (let i = 0; i < maxD; i++) {
+    for (const blk of blocksData) {
+      if (i < blk.length) interleaved.push(blk[i]);
+    }
+  }
+  for (let i = 0; i < ecCw; i++) {
+    for (const ec of blocksEc) interleaved.push(ec[i]);
+  }
+
+  const size = version * 4 + 17;
+  const mat: boolean[][] = Array.from({ length: size }, () => new Array<boolean>(size).fill(false));
+  const func: boolean[][] = Array.from({ length: size }, () => new Array<boolean>(size).fill(false));
+  const setFunc = (r: number, c: number, val: boolean) => {
+    mat[r][c] = val;
+    func[r][c] = true;
+  };
+  const drawFinder = (tr: number, tc: number) => {
+    for (let dr = -1; dr <= 7; dr++) {
+      for (let dc = -1; dc <= 7; dc++) {
+        const r = tr + dr;
+        const c = tc + dc;
+        if (r >= 0 && r < size && c >= 0 && c < size) {
+          const inOuter = dr >= 0 && dr <= 6 && dc >= 0 && dc <= 6;
+          const onBorder = dr === 0 || dr === 6 || dc === 0 || dc === 6;
+          const inCenter = dr >= 2 && dr <= 4 && dc >= 2 && dc <= 4;
+          setFunc(r, c, inOuter && (onBorder || inCenter));
+        }
+      }
+    }
+  };
+  drawFinder(0, 0);
+  drawFinder(0, size - 7);
+  drawFinder(size - 7, 0);
+  for (let i = 8; i < size - 8; i++) {
+    setFunc(6, i, i % 2 === 0);
+    setFunc(i, 6, i % 2 === 0);
+  }
+  const centers = QR_ALIGN_CENTERS[version];
+  for (const r0 of centers) {
+    for (const c0 of centers) {
+      if (
+        (r0 === centers[0] && c0 === centers[0]) ||
+        (r0 === centers[0] && c0 === centers[centers.length - 1]) ||
+        (r0 === centers[centers.length - 1] && c0 === centers[0])
+      ) {
+        continue;
+      }
+      for (let dr = -2; dr <= 2; dr++) {
+        for (let dc = -2; dc <= 2; dc++) {
+          setFunc(r0 + dr, c0 + dc, Math.max(Math.abs(dr), Math.abs(dc)) !== 1);
+        }
+      }
+    }
+  }
+  for (let i = 0; i < 9; i++) {
+    if (i !== 6) {
+      func[8][i] = true;
+      func[i][8] = true;
+    }
+  }
+  for (let i = 0; i < 8; i++) {
+    func[8][size - 1 - i] = true;
+    func[size - 1 - i][8] = true;
+  }
+  setFunc(size - 8, 8, true);
+
+  if (version >= 7) {
+    let vRem = version;
+    for (let i = 0; i < 12; i++) vRem = (vRem << 1) ^ ((vRem >> 11) * 0x1f25);
+    const vBits = (version << 12) | vRem;
+    for (let i = 0; i < 18; i++) {
+      const bit = Boolean((vBits >> i) & 1);
+      const a = size - 11 + (i % 3);
+      const b = Math.floor(i / 3);
+      setFunc(a, b, bit);
+      setFunc(b, a, bit);
+    }
+  }
+
+  const streamBits: boolean[] = [];
+  for (const cw of interleaved) {
+    for (let s = 7; s >= 0; s--) streamBits.push(Boolean((cw >> s) & 1));
+  }
+  let bitIdx = 0;
+  let col = size - 1;
+  let upward = true;
+  while (col > 0) {
+    if (col === 6) col--;
+    for (let step = 0; step < size; step++) {
+      const r = upward ? size - 1 - step : step;
+      for (const dc of [0, -1]) {
+        const c = col + dc;
+        if (!func[r][c]) {
+          mat[r][c] = bitIdx < streamBits.length ? streamBits[bitIdx] : false;
+          bitIdx++;
+        }
+      }
+    }
+    col -= 2;
+    upward = !upward;
+  }
+
+  const maskCond = (mid: number, r: number, c: number): boolean => {
+    switch (mid) {
+      case 0:
+        return (r + c) % 2 === 0;
+      case 1:
+        return r % 2 === 0;
+      case 2:
+        return c % 3 === 0;
+      case 3:
+        return (r + c) % 3 === 0;
+      case 4:
+        return (Math.floor(r / 2) + Math.floor(c / 3)) % 2 === 0;
+      case 5:
+        return ((r * c) % 2) + ((r * c) % 3) === 0;
+      case 6:
+        return (((r * c) % 2) + ((r * c) % 3)) % 2 === 0;
+      default:
+        return (((r + c) % 2) + ((r * c) % 3)) % 2 === 0;
+    }
+  };
+  const applyFormat = (grid: boolean[][], mid: number) => {
+    const fmtData = (0b01 << 3) | mid;
+    let fRem = fmtData;
+    for (let i = 0; i < 10; i++) fRem = (fRem << 1) ^ ((fRem >> 9) * 0x537);
+    const fmtBits = ((fmtData << 10) | fRem) ^ 0x5412;
+    for (let i = 0; i < 6; i++) grid[8][i] = Boolean((fmtBits >> (14 - i)) & 1);
+    grid[8][7] = Boolean((fmtBits >> 8) & 1);
+    grid[8][8] = Boolean((fmtBits >> 7) & 1);
+    grid[7][8] = Boolean((fmtBits >> 6) & 1);
+    for (let i = 0; i < 6; i++) grid[5 - i][8] = Boolean((fmtBits >> (5 - i)) & 1);
+    for (let i = 0; i < 8; i++) grid[8][size - 1 - i] = Boolean((fmtBits >> i) & 1);
+    for (let i = 0; i < 7; i++) grid[size - 1 - i][8] = Boolean((fmtBits >> (14 - i)) & 1);
+  };
+  const penalty = (grid: boolean[][]): number => {
+    let score = 0;
+    let dark = 0;
+    for (let r = 0; r < size; r++) {
+      let run = 1;
+      for (let c = 0; c < size; c++) {
+        if (grid[r][c]) dark++;
+        if (c > 0) {
+          if (grid[r][c] === grid[r][c - 1]) run++;
+          else {
+            if (run >= 5) score += 3 + (run - 5);
+            run = 1;
+          }
+        }
+      }
+      if (run >= 5) score += 3 + (run - 5);
+    }
+    for (let c = 0; c < size; c++) {
+      let run = 1;
+      for (let r = 1; r < size; r++) {
+        if (grid[r][c] === grid[r - 1][c]) run++;
+        else {
+          if (run >= 5) score += 3 + (run - 5);
+          run = 1;
+        }
+      }
+      if (run >= 5) score += 3 + (run - 5);
+    }
+    for (let r = 0; r < size - 1; r++) {
+      for (let c = 0; c < size - 1; c++) {
+        const v0 = grid[r][c];
+        if (v0 === grid[r][c + 1] && v0 === grid[r + 1][c] && v0 === grid[r + 1][c + 1]) score += 3;
+      }
+    }
+    const pct = Math.floor((dark * 100) / (size * size));
+    score += Math.floor(Math.abs(pct - 50) / 5) * 10;
+    return score;
+  };
+
+  let bestMat = mat;
+  let bestScore = Number.MAX_SAFE_INTEGER;
+  for (let mid = 0; mid < 8; mid++) {
+    const cand = mat.map((row, r) =>
+      row.map((val, c) => (!func[r][c] && maskCond(mid, r, c) ? !val : val))
+    );
+    applyFormat(cand, mid);
+    const sc = penalty(cand);
+    if (sc < bestScore) {
+      bestScore = sc;
+      bestMat = cand;
+    }
+  }
+  return bestMat;
+}
+
+export function renderQrSvg(text: string): string {
+  const mat = encodeQrMatrixTs(text);
+  const n = mat.length;
+  const quiet = 3;
+  const total = n + quiet * 2;
+  const paths: string[] = [];
+  for (let r = 0; r < n; r++) {
+    for (let c = 0; c < n; c++) {
+      if (mat[r][c]) {
+        paths.push(`M${c + quiet},${r + quiet}h1v1h-1z`);
+      }
+    }
+  }
+  return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${total} ${total}" shape-rendering="crispEdges" role="img" aria-label="TelePort VIP Clubkarte QR-Code"><rect width="${total}" height="${total}" fill="#ffffff"/><path d="${paths.join('')}" fill="#0b0d12"/></svg>`;
+}
+
+export function renderPrintableClubCardHtml(card: ClubCardLocalRecord): string {
+  const safeName = escapeHtmlStrict(card.name || 'VIP-Mitglied');
+  const safeCardId = escapeHtmlStrict(card.card_id);
+  const safeFallbackCardId = escapeHtmlStrict(card.fallback_card_id);
+  const safeFallbackCode = escapeHtmlStrict(card.fallback_code16);
+  const safeTierLabel = escapeHtmlStrict(card.device_tier === 'trusted' ? 'VIP · Vertrautes Gerät' : '★ VIP · Privatkino');
+  const safeOrigin = escapeHtmlStrict(card.worker_origin.replace(/^https?:\/\//, ''));
+  const qrPayload = card.qr_fragment_url || card.payload_string;
+  const qrSvg = renderQrSvg(qrPayload);
+  const createdDate = escapeHtmlStrict(
+    new Date(card.created_at_ms || Date.now()).toLocaleDateString('de-DE', {
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+    })
+  );
+
+  return `<!DOCTYPE html>
+<html lang="de">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>TelePort ★ VIP-Clubkarte — ${safeName}</title>
+<style>
+  @page { size: A4; margin: 14mm; }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    padding: 20px;
+    background: #0e1118;
+    color: #f4f6fb;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+    -webkit-print-color-adjust: exact;
+    print-color-adjust: exact;
+  }
+  .toolbar {
+    max-width: 190mm;
+    margin: 0 auto 18px auto;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 12px 16px;
+    border-radius: 12px;
+    background: #171c28;
+    border: 1px solid rgba(255, 255, 255, 0.12);
+  }
+  .toolbar h1 { margin: 0; font-size: 16px; font-weight: 700; }
+  .toolbar p { margin: 3px 0 0 0; font-size: 12px; color: #9aa7bd; }
+  .btn-print {
+    border: 0;
+    border-radius: 8px;
+    padding: 10px 16px;
+    background: #e5b84b;
+    color: #12151f;
+    font-weight: 700;
+    font-size: 13px;
+    cursor: pointer;
+  }
+  .sheet {
+    max-width: 190mm;
+    margin: 0 auto;
+    display: flex;
+    flex-wrap: wrap;
+    gap: 10mm;
+    justify-content: center;
+    align-items: flex-start;
+  }
+  .card-wrap {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 4mm;
+  }
+  .side-caption {
+    font-size: 11px;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    color: #9aa7bd;
+  }
+  /* ISO/IEC 7810 ID-1 Scheckkartenformat: 85.6mm x 54mm */
+  .club-card {
+    width: 85.6mm;
+    height: 54mm;
+    border-radius: 3.18mm;
+    overflow: hidden;
+    position: relative;
+    border: 0.35mm solid rgba(229, 184, 75, 0.55);
+    box-shadow: 0 10px 30px rgba(0, 0, 0, 0.45);
+  }
+  .card-front {
+    background: radial-gradient(circle at 85% 18%, rgba(229, 184, 75, 0.24), transparent 52%),
+                linear-gradient(135deg, #101522 0%, #192136 60%, #0d111b 100%);
+    padding: 5.5mm 6mm;
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+  }
+  .front-top {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+  }
+  .brand {
+    font-size: 13pt;
+    font-weight: 800;
+    letter-spacing: 0.03em;
+    color: #ffffff;
+  }
+  .vip-pill {
+    display: inline-block;
+    padding: 1.1mm 2.8mm;
+    border-radius: 999px;
+    background: linear-gradient(135deg, #f3cd67, #d69d27);
+    color: #12151f;
+    font-size: 7.5pt;
+    font-weight: 800;
+    letter-spacing: 0.04em;
+  }
+  .holder-block { margin-top: 2mm; }
+  .holder-label {
+    font-size: 6.5pt;
+    text-transform: uppercase;
+    letter-spacing: 0.12em;
+    color: #9fb0cc;
+  }
+  .holder-name {
+    margin-top: 0.8mm;
+    font-size: 15pt;
+    font-weight: 800;
+    color: #ffffff;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .front-bottom {
+    display: flex;
+    justify-content: space-between;
+    align-items: flex-end;
+    border-top: 0.25mm solid rgba(255, 255, 255, 0.14);
+    padding-top: 2.5mm;
+    font-size: 6.8pt;
+    color: #b7c3d9;
+  }
+  .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+  .card-back {
+    background: #121723;
+    padding: 4mm 4.5mm;
+    display: grid;
+    grid-template-columns: 35mm 1fr;
+    gap: 3.5mm;
+    align-items: center;
+  }
+  .qr-box {
+    width: 35mm;
+    height: 35mm;
+    background: #ffffff;
+    border-radius: 2mm;
+    padding: 1.4mm;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+  .qr-box svg {
+    width: 100%;
+    height: 100%;
+    display: block;
+  }
+  .back-info {
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+    height: 45mm;
+  }
+  .back-title {
+    font-size: 8.5pt;
+    font-weight: 800;
+    color: #f3cd67;
+    margin: 0;
+  }
+  .steps {
+    margin: 1.4mm 0 0 0;
+    padding-left: 3.5mm;
+    font-size: 6.5pt;
+    line-height: 1.38;
+    color: #d6dfef;
+  }
+  .fallback-box {
+    background: rgba(255, 255, 255, 0.06);
+    border: 0.25mm solid rgba(229, 184, 75, 0.4);
+    border-radius: 1.6mm;
+    padding: 1.6mm 2mm;
+  }
+  .fallback-lbl {
+    font-size: 5.5pt;
+    text-transform: uppercase;
+    letter-spacing: 0.08em;
+    color: #9fb0cc;
+  }
+  .fallback-code {
+    margin-top: 0.5mm;
+    font-size: 7.4pt;
+    font-weight: 700;
+    letter-spacing: 0.04em;
+    color: #ffffff;
+    word-break: break-all;
+  }
+  .fallback-id {
+    margin-top: 0.4mm;
+    font-size: 5.5pt;
+    color: #9fb0cc;
+  }
+  .security-note {
+    font-size: 5.6pt;
+    color: #9aa7bd;
+    line-height: 1.3;
+  }
+  @media print {
+    body { background: #ffffff; color: #111111; padding: 0; }
+    .toolbar { display: none; }
+    .side-caption { color: #555555; }
+    .club-card { box-shadow: none; }
+  }
+</style>
+</head>
+<body>
+  <div class="toolbar">
+    <div>
+      <h1>TelePort ★ VIP-Clubkarte — ${safeName}</h1>
+      <p>Format 85,6 × 54 mm (Scheckkarte) · Ausschneiden, falten oder laminieren · Bei Verlust im Setup Studio sperren.</p>
+    </div>
+    <button class="btn-print" onclick="window.print()">Jetzt drucken / Als PDF speichern</button>
+  </div>
+  <div class="sheet">
+    <div class="card-wrap">
+      <div class="side-caption">Vorderseite (85,6 × 54 mm)</div>
+      <div class="club-card card-front">
+        <div class="front-top">
+          <div class="brand">TelePort</div>
+          <div class="vip-pill">${safeTierLabel}</div>
+        </div>
+        <div class="holder-block">
+          <div class="holder-label">Persönliche VIP-Clubkarte für</div>
+          <div class="holder-name">${safeName}</div>
+        </div>
+        <div class="front-bottom">
+          <div>
+            <div>Karten-ID: <span class="mono">${safeCardId}</span></div>
+            <div>Ausgestellt: ${createdDate}</div>
+          </div>
+          <div style="text-align:right">
+            <div>${safeOrigin}</div>
+            <div>Rückseite scannen</div>
+          </div>
+        </div>
+      </div>
+    </div>
+    <div class="card-wrap">
+      <div class="side-caption">Rückseite (QR + Notfall-Code)</div>
+      <div class="club-card card-back">
+        <div class="qr-box">${qrSvg}</div>
+        <div class="back-info">
+          <div>
+            <p class="back-title">★ VIP-Zugang in 10 Sekunden</p>
+            <ol class="steps">
+              <li>Handy-Kamera auf den QR-Code halten.</li>
+              <li>Auf „Mein VIP-Kino jetzt starten“ tippen.</li>
+              <li>Fertig — Merkliste &amp; Filme laden sofort.</li>
+            </ol>
+          </div>
+          <div class="fallback-box">
+            <div class="fallback-lbl">Ersatz-Code ohne Kamera</div>
+            <div class="fallback-code mono">${safeFallbackCode}</div>
+            <div class="fallback-id mono">ID: ${safeFallbackCardId}</div>
+          </div>
+          <div class="security-note">
+            Vertraulich aufbewahren. Bei Verlust sofort beim Admin sperren lassen (ID: ${safeCardId}).
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+</body>
+</html>
+`;
 }
 
 function loadAdminContactsMap(vaultDir: string): Record<string, { tg_id: string; label: string }> {
@@ -299,10 +1286,10 @@ export async function verifyAndBindDirectory(opts: {
           const isRev = Boolean(d.is_revoked || (d.revoked_at != null && Number(d.revoked_at) > 0));
           const regMac = String(d.reg_mac_b64u || '').trim();
           if (isRev || !regMac) continue;
-          const encSigOk = verifyDeviceEncKeyBindSig({
+          const encSigOk = verifyK2DeviceEncKeyBindSig({
             deviceId: d.device_id,
             devicePubKeyB64u: d.device_pubkey_b64u,
-            deviceEncPubKeyB64u: d.enc_pub_key,
+            encPubKeyB64u: d.enc_pub_key,
             encKeySigB64u: d.enc_key_sig_b64u,
           });
           if (!encSigOk) continue;
@@ -374,10 +1361,10 @@ export async function verifyAndBindDirectory(opts: {
         for (const d of rawDevs) {
           const isRev = Boolean(d.is_revoked || (d.revoked_at != null && Number(d.revoked_at) > 0));
           const regMac = String(d.reg_mac_b64u || '').trim();
-          const encSigOk = verifyDeviceEncKeyBindSig({
+          const encSigOk = verifyK2DeviceEncKeyBindSig({
             deviceId: d.device_id,
             devicePubKeyB64u: d.device_pubkey_b64u,
-            deviceEncPubKeyB64u: d.enc_pub_key,
+            encPubKeyB64u: d.enc_pub_key,
             encKeySigB64u: d.enc_key_sig_b64u,
           });
           let regMacVerified = false;
@@ -583,12 +1570,24 @@ async function main() {
   let inviteLabel = '';
   let maxUses = 1;
   let expiresHours = 72;
+  let expiresHoursExplicit = false;
   let tokenHash = '';
   let deviceIdArg = '';
   let activeOnlyFlag = false;
   let rotatePskFlag = false;
   let ensurePskFlag = false;
   let adminSelfFlag = false;
+  // K4 VIP Key Cockpit CLI options
+  let vipNameArg = '';
+  let deviceTierArg: WelcomeDeviceTier = 'leaf';
+  let noEscrowFlag = false;
+  let r2UrlArg = '';
+  let inviteIdArg = '';
+  let ticketCodeArg = '';
+  let replaceDeviceIdArg = '';
+  let restoreEscrowFlag = false;
+  let cardIdArg = '';
+  let targetUserHashArg = '';
 
   for (let i = 1; i < args.length; i++) {
     const a = args[i];
@@ -596,6 +1595,7 @@ async function main() {
     else if (a === '--vault-dir') vaultDir = args[++i] ?? defaultVaultDir;
     else if (a === '--tg-id') tgId = args[++i] ?? '';
     else if (a === '--user-hash') userHashArg = args[++i] ?? '';
+    else if (a === '--target-user-hash') targetUserHashArg = args[++i] ?? '';
     else if (a === '--device-id') deviceIdArg = args[++i] ?? '';
     else if (a === '--role') role = args[++i] ?? 'member';
     else if (a === '--status') {
@@ -624,9 +1624,73 @@ async function main() {
     else if (a === '--ensure-psk') ensurePskFlag = true;
     else if (a === '--admin-self') adminSelfFlag = true;
     else if (a === '--label') inviteLabel = args[++i] ?? '';
+    else if (a === '--name') vipNameArg = args[++i] ?? '';
+    else if (a === '--tier') {
+      const t = String(args[++i] ?? 'leaf').trim().toLowerCase();
+      deviceTierArg = t === 'trusted' ? 'trusted' : 'leaf';
+    } else if (a === '--no-escrow') noEscrowFlag = true;
+    else if (a === '--escrow') noEscrowFlag = false;
+    else if (a === '--r2-url') r2UrlArg = args[++i] ?? '';
+    else if (a === '--invite-id') inviteIdArg = args[++i] ?? '';
+    else if (a === '--ticket-code') ticketCodeArg = args[++i] ?? '';
+    else if (a === '--replace-device-id') replaceDeviceIdArg = args[++i] ?? '';
+    else if (a === '--restore-escrow') restoreEscrowFlag = true;
+    else if (a === '--card-id') cardIdArg = args[++i] ?? '';
     else if (a === '--max-uses') maxUses = Number(args[++i] ?? 1) || 1;
-    else if (a === '--expires-hours') expiresHours = Number(args[++i] ?? 72) || 72;
-    else if (a === '--token-hash') tokenHash = args[++i] ?? '';
+    else if (a === '--expires-hours') {
+      expiresHours = Number(args[++i] ?? 72) || 72;
+      expiresHoursExplicit = true;
+    } else if (a === '--token-hash') tokenHash = args[++i] ?? '';
+  }
+
+  // Offline K4 commands (no --worker-url required)
+  if (sub === 'init-escrow-key') {
+    const info = ensureAdminEscrowKeypair(vaultDir);
+    console.log(
+      JSON.stringify(
+        {
+          ok: true,
+          created: info.created,
+          admin_escrow_x25519_pubkey: info.publicKeyB64u,
+          private_key_file: info.privateKeyFile,
+          public_key_file: info.publicKeyFile,
+        },
+        null,
+        2
+      )
+    );
+    return;
+  }
+
+  if (sub === 'export-club-card-html') {
+    if (!cardIdArg.trim()) {
+      throw new Error('MISSING_CARD_ID: Pass --card-id <cc_...>');
+    }
+    const localCards = loadClubCardsLocalStore(vaultDir);
+    const rec = localCards[cardIdArg.trim()];
+    if (!rec) {
+      throw new Error(`CLUB_CARD_NOT_FOUND_LOCALLY:${cardIdArg.trim()}`);
+    }
+    if (rec.status === 'revoked' || !rec.payload_string) {
+      throw new Error(`CLUB_CARD_REVOKED:${cardIdArg.trim()}`);
+    }
+    const html = renderPrintableClubCardHtml(rec);
+    const dest = path.resolve(outFile || path.join(vaultDir, `teleport-vip-clubkarte-${rec.card_id}.html`));
+    writeFileAtomic0600(dest, html);
+    console.log(
+      JSON.stringify(
+        {
+          ok: true,
+          card_id: rec.card_id,
+          name: rec.name,
+          out_file: dest,
+          bytes: Buffer.byteLength(html, 'utf8'),
+        },
+        null,
+        2
+      )
+    );
+    return;
   }
 
   // Offline Shamir commands do not require --worker-url
@@ -1321,6 +2385,7 @@ async function main() {
               'system_meta',
               'allowed_users',
               'user_devices',
+              'device_revocations',
               'key_envelopes',
               'storage_channels',
               'media_catalog',
@@ -1334,6 +2399,9 @@ async function main() {
               'curator_key_envelopes',
               'mirror_proposals',
               'replication_jobs',
+              'welcome_envelopes',
+              'recovery_vaults',
+              'club_cards',
             ];
       const tablesOut: Record<string, unknown[]> = {};
       for (const tbl of targetTables) {
@@ -1614,8 +2682,801 @@ async function main() {
       return;
     }
 
+    // ========================================================================
+    // K4: 1-Click VIP Key Cockpit (Welcome-Envelopes, Live-Pairing, Rotation, Club Cards)
+    // ========================================================================
+
+    if (sub === 'create-vip-invite') {
+      const displayName = (vipNameArg || inviteLabel).trim();
+      if (!displayName) {
+        throw new Error('MISSING_NAME: Pass --name <Name> (z.B. --name "Oma")');
+      }
+      const cleanOrigin = workerUrl.trim().replace(/\/+$/, '');
+      const r2PublicUrl = resolveConfiguredR2PublicUrl(vaultDir, r2UrlArg);
+      const escrowInfo = noEscrowFlag ? null : ensureAdminEscrowKeypair(vaultDir);
+      const keyringBundle = loadAppKeyringBundle(vaultDir);
+      saveAppKeyringBundle(vaultDir, keyringBundle);
+
+      let resolvedTargetUh = (targetUserHashArg || userHashArg).trim();
+      if (!resolvedTargetUh && tgId.trim()) {
+        resolvedTargetUh = computeUserHashFromVaultPepper(vaultDir, tgId.trim());
+      }
+
+      const inviteId = `inv_${bytesToHex(new Uint8Array(crypto.randomBytes(8)))}`;
+      const code16 = generateVipInviteCode16();
+      const freshUserKey = new Uint8Array(crypto.randomBytes(32));
+      const freshUserPsk = deviceTierArg === 'trusted' ? new Uint8Array(crypto.randomBytes(32)) : null;
+      const liveAppKeyBytes = base64UrlToBytes(keyringBundle.app_keys[String(keyringBundle.active_app_key_version)]);
+
+      try {
+        const payload: WelcomeEnvelopePayloadV1 = {
+          schema: 1,
+          role: 'vip',
+          device_tier: deviceTierArg,
+          app_keys: keyringBundle.app_keys,
+          active_app_key_version: keyringBundle.active_app_key_version,
+          user_key_b64u: bytesToBase64Url(freshUserKey),
+          ...(freshUserPsk ? { user_psk_b64u: bytesToBase64Url(freshUserPsk) } : {}),
+          admin_ed25519_pubkey: adminPubB64u,
+          ...(escrowInfo ? { admin_escrow_x25519_pubkey: escrowInfo.publicKeyB64u } : {}),
+          ...(r2PublicUrl ? { r2_snapshot_public_url: r2PublicUrl } : {}),
+          label_hint: displayName.slice(0, 128),
+        };
+
+        const sealed = await sealWelcomeEnvelopeV1({
+          code16,
+          inviteId,
+          payload,
+        });
+
+        // Zero-Knowledge label encryption for D1 (never stores plaintext names)
+        const labelHintEnc = await encryptGcmV2Envelope(
+          JSON.stringify({ name: displayName.slice(0, 128) }),
+          liveAppKeyBytes,
+          `v2|welcome_label|${inviteId}`,
+          BUCKET_SIZE_CATALOG
+        );
+
+        const inviteHours = expiresHoursExplicit ? expiresHours : 24;
+        const res = await signedAdminFetch({
+          workerUrl,
+          method: 'POST',
+          apiPath: '/api/v1/admin/welcome-invites',
+          body: {
+            invite_id: inviteId,
+            claim_token_hash_b64u: sealed.claimTokenHashB64u,
+            envelope_b64u: sealed.envelopeB64u,
+            role: 'vip',
+            device_tier: deviceTierArg,
+            label_hint_enc: labelHintEnc,
+            ...(resolvedTargetUh ? { target_user_hash: resolvedTargetUh } : {}),
+            expires_in_hours: Math.max(1, Math.min(168, inviteHours)),
+          },
+          adminPrivKey32: adminPriv,
+        });
+
+        if (freshUserPsk && resolvedTargetUh) {
+          const pskStore = loadUserPskStore(vaultDir);
+          pskStore.users[resolvedTargetUh] = {
+            user_psk_b64u: bytesToBase64Url(freshUserPsk),
+            label: displayName,
+            bound_at: Date.now(),
+            source: 'vip_welcome_trusted',
+          };
+          saveUserPskStore(vaultDir, pskStore);
+        }
+
+        const metaStore = loadVipInvitesMetaStore(vaultDir);
+        metaStore[inviteId] = {
+          invite_id: inviteId,
+          name: displayName,
+          device_tier: deviceTierArg,
+          created_at_ms: Number(res.data.created_at_ms || Date.now()),
+          expires_at_ms: Number(res.data.expires_at_ms || Date.now() + 24 * 3600 * 1000),
+          status: 'pending',
+        };
+        saveVipInvitesMetaStore(vaultDir, metaStore);
+
+        const formattedCode = formatVipInviteCode16(code16);
+        const magicFragment = `#inv=${inviteId}.${formattedCode}`;
+        const magicLink = `${cleanOrigin}/app${magicFragment}`;
+        const resolvedBot = resolveConfiguredBotUsername(vaultDir, botUsername);
+        const telegramTmaLink = resolvedBot ? `https://t.me/${resolvedBot}/app` : '';
+        const copyableCode = `${inviteId}.${formattedCode}`;
+
+        const whatsappShareText =
+          `Hallo ${displayName}!\n` +
+          `Du wurdest als ★ VIP zu unserem TelePort-Privatkino eingeladen.\n\n` +
+          `Tippe einfach auf deinen persönlichen Zugangslink:\n${magicLink}\n\n` +
+          `(Hinweis: Falls sich der Link in WhatsApp öffnet, tippe oben rechts auf ⋮ → „In Chrome / Safari öffnen“, dann bleibt dein Zugang dauerhaft gespeichert.)`;
+
+        const telegramShareText = telegramTmaLink
+          ? `Hallo ${displayName}!\n` +
+            `Du wurdest als ★ VIP zu TelePort eingeladen.\n\n` +
+            `1. Öffne die TelePort Mini-App: ${telegramTmaLink}\n` +
+            `2. Tippe auf „VIP-Code eingeben“ und füge diesen Code ein:\n` +
+            `\`${copyableCode}\``
+          : `Hallo ${displayName}!\n` +
+            `Dein persönlicher ★ VIP-Zugangscode für TelePort:\n` +
+            `\`${copyableCode}\`\n` +
+            `Oder direkt im Browser öffnen: ${magicLink}`;
+
+        console.log(
+          JSON.stringify(
+            {
+              ok: true,
+              invite_id: inviteId,
+              name: displayName,
+              role: 'vip',
+              device_tier: deviceTierArg,
+              status: String(res.data.status || 'pending'),
+              expires_at_ms: Number(res.data.expires_at_ms || 0),
+              code16: formattedCode,
+              copyable_code: copyableCode,
+              magic_fragment: magicFragment,
+              magic_link: magicLink,
+              telegram_tma_link: telegramTmaLink || null,
+              whatsapp_share_text: whatsappShareText,
+              telegram_share_text: telegramShareText,
+              admin_pubkey_b64u: adminPubB64u,
+              admin_escrow_x25519_pubkey: escrowInfo?.publicKeyB64u ?? null,
+              r2_snapshot_public_url: r2PublicUrl ?? null,
+            },
+            null,
+            2
+          )
+        );
+      } finally {
+        freshUserKey.fill(0);
+        freshUserPsk?.fill(0);
+        liveAppKeyBytes.fill(0);
+      }
+      return;
+    }
+
+    if (sub === 'list-vip-invites') {
+      const stFilter = statusExplicit ? status.trim().toLowerCase() : 'all';
+      const q = stFilter && stFilter !== 'all' ? `?status=${encodeURIComponent(stFilter)}` : '';
+      const res = await signedAdminFetch({
+        workerUrl,
+        method: 'GET',
+        apiPath: `/api/v1/admin/welcome-invites${q}`,
+        adminPrivKey32: adminPriv,
+      });
+      const rawInvites = Array.isArray(res.data.invites)
+        ? (res.data.invites as Array<Record<string, unknown>>)
+        : [];
+      const metaStore = loadVipInvitesMetaStore(vaultDir);
+      let keyringBundle: AppKeyringHistoryStore | null = null;
+      try {
+        keyringBundle = loadAppKeyringBundle(vaultDir);
+      } catch {
+        keyringBundle = null;
+      }
+
+      const enriched = await Promise.all(
+        rawInvites.map(async (row) => {
+          const id = String(row.invite_id || '');
+          let name = metaStore[id]?.name || '';
+          if (!name && keyringBundle && typeof row.label_hint_enc === 'string' && row.label_hint_enc.trim()) {
+            for (const keyB64u of Object.values(keyringBundle.app_keys)) {
+              const kb = base64UrlToBytes(keyB64u);
+              try {
+                const dec = await decryptGcmV2Envelope(
+                  row.label_hint_enc.trim(),
+                  kb,
+                  `v2|welcome_label|${id}`,
+                  BUCKET_SIZE_CATALOG
+                );
+                const parsed = JSON.parse(dec) as { name?: string };
+                if (parsed?.name) {
+                  name = String(parsed.name);
+                  break;
+                }
+              } catch {
+                // Try next key version
+              } finally {
+                kb.fill(0);
+              }
+            }
+          }
+          return { ...row, name: name || 'VIP-Einladung' };
+        })
+      );
+      console.log(JSON.stringify({ ok: true, invites: enriched }, null, 2));
+      return;
+    }
+
+    if (sub === 'revoke-vip-invite') {
+      const id = inviteIdArg.trim();
+      if (!id) {
+        throw new Error('MISSING_INVITE_ID: Pass --invite-id <inv_...>');
+      }
+      const res = await signedAdminFetch({
+        workerUrl,
+        method: 'POST',
+        apiPath: '/api/v1/admin/welcome-invites/revoke',
+        body: { invite_id: id },
+        adminPrivKey32: adminPriv,
+      });
+      const metaStore = loadVipInvitesMetaStore(vaultDir);
+      if (metaStore[id]) {
+        metaStore[id].status = 'revoked';
+        saveVipInvitesMetaStore(vaultDir, metaStore);
+      }
+      console.log(JSON.stringify(res.data, null, 2));
+      return;
+    }
+
+    if (sub === 'lookup-live-pairing') {
+      const code6 = ticketCodeArg.trim();
+      if (!/^\d{6}$/.test(code6)) {
+        throw new Error('INVALID_TICKET_CODE: Pass --ticket-code <6-stellige Zahl>');
+      }
+      const res = await signedAdminFetch({
+        workerUrl,
+        method: 'GET',
+        apiPath: `/api/v1/admin/live-pairing/${encodeURIComponent(code6)}`,
+        adminPrivKey32: adminPriv,
+      });
+      const ticket = (res.data.ticket ?? {}) as Record<string, unknown>;
+      const ticketDevId = String(ticket.device_id || '').trim();
+      const ticketDevPub = String(ticket.device_pubkey_b64u || '').trim();
+      const ticketEncPub = String(ticket.enc_pub_key || '').trim();
+      const bindOk = verifyK2DeviceEncKeyBindSig({
+        deviceId: ticketDevId,
+        devicePubKeyB64u: ticketDevPub,
+        encPubKeyB64u: ticketEncPub,
+        encKeySigB64u: String(ticket.enc_key_sig_b64u || ''),
+      });
+      // Cryptographically bind SAS3 directly to the verified device Ed25519 + X25519 keys (MITM protection)
+      const expectedFp =
+        ticketDevId && ticketDevPub && ticketEncPub
+          ? crypto
+              .createHash('sha256')
+              .update(`TP_LIVE_PAIR_V1:${code6}:${ticketDevId}:${ticketDevPub}:${ticketEncPub}`, 'utf8')
+              .digest('hex')
+              .slice(0, 32)
+          : String(ticket.ticket_code || code6);
+      const serverFp = String(ticket.sas3_fingerprint || '').trim();
+      const sas3ServerMismatch =
+        /^[0-9a-f]{32}$/i.test(serverFp) && serverFp.toLowerCase() !== expectedFp.toLowerCase();
+      const sas3 = await deriveVisualSas3(expectedFp);
+      console.log(
+        JSON.stringify(
+          {
+            ok: true,
+            ticket,
+            enc_key_bind_valid: bindOk,
+            sas3_fingerprint_verified: expectedFp,
+            sas3_server_mismatch: sas3ServerMismatch,
+            sas3,
+          },
+          null,
+          2
+        )
+      );
+      return;
+    }
+
+    if (sub === 'approve-live-pairing') {
+      const code6 = ticketCodeArg.trim();
+      if (!/^\d{6}$/.test(code6)) {
+        throw new Error('INVALID_TICKET_CODE: Pass --ticket-code <6-stellige Zahl>');
+      }
+      const lookupRes = await signedAdminFetch({
+        workerUrl,
+        method: 'GET',
+        apiPath: `/api/v1/admin/live-pairing/${encodeURIComponent(code6)}`,
+        adminPrivKey32: adminPriv,
+      });
+      const ticket = (lookupRes.data.ticket ?? {}) as Record<string, unknown>;
+      const ticketDeviceId = String(ticket.device_id || '').trim();
+      const ticketEncPub = String(ticket.enc_pub_key || '').trim();
+      const ticketDevPub = String(ticket.device_pubkey_b64u || '').trim();
+      const ticketEncSig = String(ticket.enc_key_sig_b64u || '').trim();
+
+      if (
+        !verifyK2DeviceEncKeyBindSig({
+          deviceId: ticketDeviceId,
+          devicePubKeyB64u: ticketDevPub,
+          encPubKeyB64u: ticketEncPub,
+          encKeySigB64u: ticketEncSig,
+        })
+      ) {
+        throw new Error('INVALID_DEVICE_ENC_KEY_BIND_SIG: Geräte-Schlüsselsignatur ungültig!');
+      }
+
+      // Cryptographically bind SAS3 directly to the verified device Ed25519 + X25519 keys (MITM protection)
+      const expectedFp = crypto
+        .createHash('sha256')
+        .update(`TP_LIVE_PAIR_V1:${code6}:${ticketDeviceId}:${ticketDevPub}:${ticketEncPub}`, 'utf8')
+        .digest('hex')
+        .slice(0, 32);
+      const sas3 = await deriveVisualSas3(expectedFp);
+
+      let resolvedUserHash = (
+        targetUserHashArg ||
+        userHashArg ||
+        String(ticket.target_user_hash || '')
+      ).trim();
+      if (!resolvedUserHash && tgId.trim()) {
+        resolvedUserHash = computeUserHashFromVaultPepper(vaultDir, tgId.trim());
+      }
+
+      const escrowInfo = noEscrowFlag ? null : ensureAdminEscrowKeypair(vaultDir);
+      const r2PublicUrl = resolveConfiguredR2PublicUrl(vaultDir, r2UrlArg);
+      const keyringBundle = loadAppKeyringBundle(vaultDir);
+      saveAppKeyringBundle(vaultDir, keyringBundle);
+
+      let userKeyBytes: Uint8Array | null = null;
+      let escrowRestored = false;
+      if (restoreEscrowFlag) {
+        if (!resolvedUserHash) {
+          throw new Error('MISSING_USER_HASH_FOR_ESCROW: Pass --target-user-hash <uh> oder --tg-id <id>');
+        }
+        const escRes = await signedAdminFetch({
+          workerUrl,
+          method: 'GET',
+          apiPath: `/api/v1/admin/recovery/escrow/${encodeURIComponent(resolvedUserHash)}`,
+          adminPrivKey32: adminPriv,
+        });
+        const escEnvelope = String(escRes.data.escrow_user_key_b64u || '').trim();
+        const escPrivPath = path.join(path.resolve(vaultDir), 'admin_escrow_x25519_private.key');
+        const escPrivBytes = readLocalKey32(escPrivPath, 'admin_escrow_x25519_private');
+        try {
+          const opened = await openUserKeyEscrowV1({
+            envelopeB64u: escEnvelope,
+            userHash: resolvedUserHash,
+            adminEscrowX25519Priv32: escPrivBytes,
+            adminEd25519PubKeyB64u: adminPubB64u,
+          });
+          userKeyBytes = opened.userKey32;
+          escrowRestored = true;
+        } finally {
+          escPrivBytes.fill(0);
+        }
+      } else {
+        userKeyBytes = new Uint8Array(crypto.randomBytes(32));
+      }
+
+      let trustedPskBytes: Uint8Array | null = null;
+      if (deviceTierArg === 'trusted') {
+        const pskStore = loadUserPskStore(vaultDir);
+        const existingPsk = resolvedUserHash ? pskStore.users[resolvedUserHash]?.user_psk_b64u : '';
+        trustedPskBytes = existingPsk ? base64UrlToBytes(existingPsk) : new Uint8Array(crypto.randomBytes(32));
+      }
+
+      try {
+        const displayHint = (vipNameArg || inviteLabel || String(ticket.device_name || '')).trim().slice(0, 128);
+        const payload: WelcomeEnvelopePayloadV1 = {
+          schema: 1,
+          role: 'vip',
+          device_tier: deviceTierArg,
+          app_keys: keyringBundle.app_keys,
+          active_app_key_version: keyringBundle.active_app_key_version,
+          user_key_b64u: bytesToBase64Url(userKeyBytes!),
+          ...(trustedPskBytes ? { user_psk_b64u: bytesToBase64Url(trustedPskBytes) } : {}),
+          admin_ed25519_pubkey: adminPubB64u,
+          ...(escrowInfo ? { admin_escrow_x25519_pubkey: escrowInfo.publicKeyB64u } : {}),
+          ...(r2PublicUrl ? { r2_snapshot_public_url: r2PublicUrl } : {}),
+          ...(displayHint ? { label_hint: displayHint } : {}),
+        };
+
+        const wrappedWelcome = await sealLivePairingWelcomeEnvelope({
+          payload,
+          recipientEncPubB64u: ticketEncPub,
+          ticketCode: code6,
+          deviceId: ticketDeviceId,
+        });
+
+        const approveRes = await signedAdminFetch({
+          workerUrl,
+          method: 'POST',
+          apiPath: '/api/v1/admin/live-pairing/approve',
+          body: {
+            ticket_code: code6,
+            wrapped_welcome_b64u: wrappedWelcome,
+            role: 'vip',
+            device_tier: deviceTierArg,
+            ...(resolvedUserHash ? { target_user_hash: resolvedUserHash } : {}),
+            ...(tgId.trim() ? { tg_user_id: tgId.trim() } : {}),
+            ...(replaceDeviceIdArg.trim() ? { replace_device_id: replaceDeviceIdArg.trim() } : {}),
+          },
+          adminPrivKey32: adminPriv,
+        });
+
+        const finalUh = String(approveRes.data.user_hash || resolvedUserHash || '').trim();
+        if (finalUh && trustedPskBytes) {
+          const pskStore = loadUserPskStore(vaultDir);
+          pskStore.users[finalUh] = {
+            user_psk_b64u: bytesToBase64Url(trustedPskBytes),
+            label: displayHint || pskStore.users[finalUh]?.label || '',
+            bound_at: Date.now(),
+            source: 'live_pairing_trusted',
+          };
+          saveUserPskStore(vaultDir, pskStore);
+        }
+        if (finalUh && (vipNameArg.trim() || inviteLabel.trim() || tgId.trim())) {
+          saveAdminContactLabel(vaultDir, finalUh, (vipNameArg || inviteLabel).trim(), tgId.trim());
+        }
+
+        console.log(
+          JSON.stringify(
+            {
+              ...approveRes.data,
+              device_name: String(ticket.device_name || ''),
+              sas3,
+              escrow_restored: escrowRestored,
+            },
+            null,
+            2
+          )
+        );
+      } finally {
+        userKeyBytes?.fill(0);
+        trustedPskBytes?.fill(0);
+      }
+      return;
+    }
+
+    if (sub === 'rotate-keyring-epoch') {
+      const dir = await signedAdminFetch({
+        workerUrl,
+        method: 'GET',
+        apiPath: '/api/v1/admin/devices-directory?include_all=1',
+        adminPrivKey32: adminPriv,
+      });
+      const verified = await verifyAndBindDirectory({
+        vaultDir,
+        adminPubKeyB64u: adminPubB64u,
+        rawDirectory: dir.data,
+      });
+      const currentKv = Math.max(1, Number(dir.data.current_key_version ?? 1));
+      const nextKv = currentKv + 1;
+      const keyringBundle = loadAppKeyringBundle(vaultDir, currentKv);
+      const newAppKey = new Uint8Array(crypto.randomBytes(32));
+
+      try {
+        const pskStore = loadUserPskStore(vaultDir);
+        const devices = verified.activeVerifiedDevices;
+        const staged: Array<{ user_hash: string; device_id: string; wrapped_app_key_b64u: string }> = [];
+        const leafWithoutPsk: string[] = [];
+
+        for (const dev of devices) {
+          if (!dev.enc_sig_valid) {
+            leafWithoutPsk.push(dev.device_id);
+            continue;
+          }
+          const rec = pskStore.users[dev.user_hash];
+          if (!rec || (dev.reg_mac_present && !dev.reg_mac_verified)) {
+            leafWithoutPsk.push(dev.device_id);
+            continue;
+          }
+          const userPskBytes = base64UrlToBytes(rec.user_psk_b64u);
+          let devPsk: Uint8Array | null = null;
+          try {
+            devPsk = await deriveDevicePsk(userPskBytes, dev.user_hash, dev.device_id);
+            const wrapped = await wrapKeyEnvelopeV2({
+              plaintextKeyBytes: newAppKey,
+              recipientEncPubB64u: dev.enc_pub_key,
+              activePsk32: devPsk,
+              userHash: dev.user_hash,
+              deviceId: dev.device_id,
+              keySlot: String(nextKv),
+            });
+            staged.push({
+              user_hash: dev.user_hash,
+              device_id: dev.device_id,
+              wrapped_app_key_b64u: wrapped,
+            });
+          } finally {
+            userPskBytes.fill(0);
+            devPsk?.fill(0);
+          }
+        }
+
+        for (let i = 0; i < staged.length; i += 30) {
+          await signedAdminFetch({
+            workerUrl,
+            method: 'POST',
+            apiPath: '/api/v1/admin/key-rotation',
+            body: { phase: 'stage', key_version: nextKv, envelopes: staged.slice(i, i + 30) },
+            adminPrivKey32: adminPriv,
+          });
+        }
+
+        // Keyring-Epoch rotation adds v(N+1) without mass D1 re-encryption; old rows remain readable via v1..vN
+        const commitRes = await signedAdminFetch({
+          workerUrl,
+          method: 'POST',
+          apiPath: '/api/v1/admin/key-rotation',
+          body: {
+            phase: 'commit',
+            key_version: nextKv,
+            min_write_key_version: nextKv,
+            force: forceFlag || leafWithoutPsk.length > 0 || devices.length === 0,
+          },
+          adminPrivKey32: adminPriv,
+        });
+
+        const liveKeyPath = path.join(vaultDir, 'live_app_key.key');
+        if (fs.existsSync(liveKeyPath)) {
+          const bakPath = path.join(vaultDir, `live_app_key.v${currentKv}.bak`);
+          fs.copyFileSync(liveKeyPath, bakPath);
+          fs.chmodSync(bakPath, 0o600);
+        }
+        const newKeyB64u = bytesToBase64Url(newAppKey);
+        writeFileAtomic0600(liveKeyPath, `${newKeyB64u}\n`);
+
+        keyringBundle.app_keys[String(nextKv)] = newKeyB64u;
+        keyringBundle.active_app_key_version = nextKv;
+        keyringBundle.updated_at_ms = Date.now();
+        saveAppKeyringBundle(vaultDir, keyringBundle);
+
+        console.log(
+          JSON.stringify(
+            {
+              ok: true,
+              previous_key_version: currentKv,
+              active_app_key_version: nextKv,
+              keyring_versions: Object.keys(keyringBundle.app_keys)
+                .map((k) => Number(k))
+                .sort((a, b) => a - b),
+              envelopes_staged: staged.length,
+              leaf_devices_kept_on_keyring: leafWithoutPsk.length,
+              reencrypted_rows: 0,
+              commit: commitRes.data,
+            },
+            null,
+            2
+          )
+        );
+      } finally {
+        newAppKey.fill(0);
+      }
+      return;
+    }
+
+    if (sub === 'create-club-card') {
+      const displayName = (vipNameArg || inviteLabel).trim() || 'VIP-Mitglied';
+      const cleanOrigin = workerUrl.trim().replace(/\/+$/, '');
+      let resolvedUh = (targetUserHashArg || userHashArg).trim();
+      if (!resolvedUh && tgId.trim()) {
+        resolvedUh = computeUserHashFromVaultPepper(vaultDir, tgId.trim());
+      }
+      if (!resolvedUh) {
+        resolvedUh = `br_${bytesToHex(new Uint8Array(crypto.randomBytes(12)))}`;
+      }
+
+      const escrowInfo = noEscrowFlag ? null : ensureAdminEscrowKeypair(vaultDir);
+      const r2PublicUrl = resolveConfiguredR2PublicUrl(vaultDir, r2UrlArg);
+      const keyringBundle = loadAppKeyringBundle(vaultDir);
+      saveAppKeyringBundle(vaultDir, keyringBundle);
+
+      const primaryCardId = `cc_${bytesToHex(new Uint8Array(crypto.randomBytes(8)))}`;
+      const fallbackCardId = `${primaryCardId}_fb`;
+      const freshUserKey = new Uint8Array(crypto.randomBytes(32));
+      const freshUserPsk = deviceTierArg === 'trusted' ? new Uint8Array(crypto.randomBytes(32)) : null;
+
+      let primaryCard: Awaited<ReturnType<typeof generateClubCardPayloadV1>> | null = null;
+      let fallbackCard: Awaited<ReturnType<typeof generateClubCardPayloadV1>> | null = null;
+
+      try {
+        const payload: WelcomeEnvelopePayloadV1 = {
+          schema: 1,
+          role: 'vip',
+          device_tier: deviceTierArg,
+          app_keys: keyringBundle.app_keys,
+          active_app_key_version: keyringBundle.active_app_key_version,
+          user_key_b64u: bytesToBase64Url(freshUserKey),
+          ...(freshUserPsk ? { user_psk_b64u: bytesToBase64Url(freshUserPsk) } : {}),
+          admin_ed25519_pubkey: adminPubB64u,
+          ...(escrowInfo ? { admin_escrow_x25519_pubkey: escrowInfo.publicKeyB64u } : {}),
+          ...(r2PublicUrl ? { r2_snapshot_public_url: r2PublicUrl } : {}),
+          label_hint: displayName.slice(0, 128),
+        };
+
+        primaryCard = await generateClubCardPayloadV1({
+          cardId: primaryCardId,
+          mode: 'secret256',
+          workerOrigin: cleanOrigin,
+        });
+        fallbackCard = await generateClubCardPayloadV1({
+          cardId: fallbackCardId,
+          mode: 'code16',
+          workerOrigin: cleanOrigin,
+        });
+
+        const sealedPrimary = await sealClubCardEnvelopeV1({ card: primaryCard, payload });
+        const sealedFallback = await sealClubCardEnvelopeV1({ card: fallbackCard, payload });
+
+        await signedAdminFetch({
+          workerUrl,
+          method: 'POST',
+          apiPath: '/api/v1/admin/club-cards',
+          body: {
+            card_id: primaryCardId,
+            user_hash: resolvedUh,
+            ...(tgId.trim() ? { tg_user_id: tgId.trim() } : {}),
+            claim_token_hash_b64u: sealedPrimary.claimTokenHashB64u,
+            envelope_b64u: sealedPrimary.envelopeB64u,
+            device_tier: deviceTierArg,
+          },
+          adminPrivKey32: adminPriv,
+        });
+
+        await signedAdminFetch({
+          workerUrl,
+          method: 'POST',
+          apiPath: '/api/v1/admin/club-cards',
+          body: {
+            card_id: fallbackCardId,
+            user_hash: resolvedUh,
+            ...(tgId.trim() ? { tg_user_id: tgId.trim() } : {}),
+            claim_token_hash_b64u: sealedFallback.claimTokenHashB64u,
+            envelope_b64u: sealedFallback.envelopeB64u,
+            device_tier: deviceTierArg,
+          },
+          adminPrivKey32: adminPriv,
+        });
+
+        if (freshUserPsk) {
+          const pskStore = loadUserPskStore(vaultDir);
+          pskStore.users[resolvedUh] = {
+            user_psk_b64u: bytesToBase64Url(freshUserPsk),
+            label: displayName,
+            bound_at: Date.now(),
+            source: 'vip_club_card_trusted',
+          };
+          saveUserPskStore(vaultDir, pskStore);
+        }
+        saveAdminContactLabel(vaultDir, resolvedUh, displayName, tgId.trim());
+
+        const cardRecord: ClubCardLocalRecord = {
+          card_id: primaryCardId,
+          fallback_card_id: fallbackCardId,
+          user_hash: resolvedUh,
+          name: displayName,
+          device_tier: deviceTierArg,
+          status: 'active',
+          worker_origin: cleanOrigin,
+          qr_fragment_url: primaryCard.qrFragmentUrl || `${cleanOrigin}/app#card=${primaryCard.payloadString}`,
+          payload_string: primaryCard.payloadString,
+          fallback_code16: fallbackCard.code16Formatted || '',
+          fallback_payload_string: fallbackCard.payloadString,
+          created_at_ms: Date.now(),
+        };
+
+        const localCards = loadClubCardsLocalStore(vaultDir);
+        localCards[primaryCardId] = cardRecord;
+        saveClubCardsLocalStore(vaultDir, localCards);
+
+        let htmlFilePath: string | null = null;
+        if (outFile.trim()) {
+          htmlFilePath = path.resolve(outFile.trim());
+          writeFileAtomic0600(htmlFilePath, renderPrintableClubCardHtml(cardRecord));
+        }
+
+        console.log(
+          JSON.stringify(
+            {
+              ok: true,
+              card_id: primaryCardId,
+              fallback_card_id: fallbackCardId,
+              user_hash: resolvedUh,
+              name: displayName,
+              device_tier: deviceTierArg,
+              status: 'active',
+              qr_fragment_url: cardRecord.qr_fragment_url,
+              payload_string: cardRecord.payload_string,
+              fallback_code16: cardRecord.fallback_code16,
+              fallback_payload_string: cardRecord.fallback_payload_string,
+              html_file: htmlFilePath,
+            },
+            null,
+            2
+          )
+        );
+      } finally {
+        freshUserKey.fill(0);
+        freshUserPsk?.fill(0);
+        primaryCard?.secret32?.fill(0);
+        primaryCard?.encKey.fill(0);
+        primaryCard?.claimToken.fill(0);
+        primaryCard?.claimTokenHash.fill(0);
+        fallbackCard?.encKey.fill(0);
+        fallbackCard?.claimToken.fill(0);
+        fallbackCard?.claimTokenHash.fill(0);
+      }
+      return;
+    }
+
+    if (sub === 'list-club-cards') {
+      const res = await signedAdminFetch({
+        workerUrl,
+        method: 'GET',
+        apiPath: '/api/v1/admin/club-cards',
+        adminPrivKey32: adminPriv,
+      });
+      const rawCards = Array.isArray(res.data.cards)
+        ? (res.data.cards as Array<Record<string, unknown>>)
+        : [];
+      const localCards = loadClubCardsLocalStore(vaultDir);
+      const contacts = loadAdminContactsMap(vaultDir);
+
+      // Hide companion `_fb` rows from top-level UI list (managed atomically with parent card_id)
+      const visible = rawCards
+        .filter((row) => !String(row.card_id || '').endsWith('_fb'))
+        .map((row) => {
+          const cid = String(row.card_id || '');
+          const uh = String(row.user_hash || '');
+          const local = localCards[cid];
+          return {
+            ...row,
+            name: local?.name || contacts[uh]?.label || 'VIP-Clubkarte',
+            fallback_card_id: local?.fallback_card_id || `${cid}_fb`,
+            has_local_print_data: Boolean(local && local.status === 'active' && local.payload_string),
+          };
+        });
+      console.log(JSON.stringify({ ok: true, cards: visible }, null, 2));
+      return;
+    }
+
+    if (sub === 'revoke-club-card') {
+      const cid = cardIdArg.trim();
+      if (!cid) {
+        throw new Error('MISSING_CARD_ID: Pass --card-id <cc_...>');
+      }
+      const res = await signedAdminFetch({
+        workerUrl,
+        method: 'POST',
+        apiPath: '/api/v1/admin/club-cards/revoke',
+        body: { card_id: cid },
+        adminPrivKey32: adminPriv,
+      });
+      let fallbackRevoked = false;
+      if (!cid.endsWith('_fb')) {
+        try {
+          const fbRes = await signedAdminFetch({
+            workerUrl,
+            method: 'POST',
+            apiPath: '/api/v1/admin/club-cards/revoke',
+            body: { card_id: `${cid}_fb` },
+            adminPrivKey32: adminPriv,
+          });
+          fallbackRevoked = Boolean(fbRes.data.revoked);
+        } catch {
+          // Companion card may not exist for single-mode cards
+        }
+      }
+      const localCards = loadClubCardsLocalStore(vaultDir);
+      if (localCards[cid]) {
+        localCards[cid] = {
+          ...localCards[cid],
+          status: 'revoked',
+          qr_fragment_url: '',
+          payload_string: '',
+          fallback_code16: '',
+          fallback_payload_string: '',
+        };
+        saveClubCardsLocalStore(vaultDir, localCards);
+      }
+      console.log(
+        JSON.stringify(
+          {
+            ...res.data,
+            fallback_revoked: fallbackRevoked,
+          },
+          null,
+          2
+        )
+      );
+      return;
+    }
+
     console.error(
-      'Usage: npx tsx scripts/admin-ops.ts <list-devices|upsert-user|revoke-device|get-user-psk-code|grant-all-devices|rotate-key-version|set-webhook|bot-auto-setup|list-delivery-bots|upsert-delivery-bot|delete-delivery-bot|airlock-queue|list-proposals|review-proposal|replication-jobs|replication-step|set-beacon-config|vault-export|vault-restore|shamir-split|shamir-recover|build-emergency-db|list-invites|create-invite|revoke-invite|list-wishes|set-wish-status|list-guest-passes|revoke-guest-pass> ...'
+      'Usage: npx tsx scripts/admin-ops.ts <list-devices|upsert-user|revoke-device|get-user-psk-code|grant-all-devices|rotate-key-version|rotate-keyring-epoch|init-escrow-key|create-vip-invite|list-vip-invites|revoke-vip-invite|lookup-live-pairing|approve-live-pairing|create-club-card|list-club-cards|revoke-club-card|export-club-card-html|set-webhook|bot-auto-setup|list-delivery-bots|upsert-delivery-bot|delete-delivery-bot|airlock-queue|list-proposals|review-proposal|replication-jobs|replication-step|set-beacon-config|vault-export|vault-restore|shamir-split|shamir-recover|build-emergency-db|list-invites|create-invite|revoke-invite|list-wishes|set-wish-status|list-guest-passes|revoke-guest-pass> ...'
     );
     process.exit(1);
   } finally {

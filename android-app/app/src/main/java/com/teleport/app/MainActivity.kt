@@ -134,6 +134,7 @@ class MainActivity : Activity() {
     internal lateinit var statusBarContainer: LinearLayout
     internal lateinit var statusServerPill: TextView
     internal lateinit var statusProfilePill: TextView
+    internal lateinit var statusVipPill: TextView
     internal lateinit var statusTdlibPill: TextView
     internal lateinit var statusUploadPill: TextView
     internal lateinit var statusMenuPill: TextView
@@ -164,6 +165,8 @@ class MainActivity : Activity() {
     internal var isInitialSyncOverlayVisible: Boolean = false
     @Volatile
     internal var cachedPairedKeyringState: Boolean? = null
+    @Volatile
+    internal var cachedVipState: Boolean = false
     internal var activeTdLibLoginDialog: TdLibLoginDialog? = null
     internal var selectedSafVideoUri: Uri? = null
     internal var safSelectionCallback: ((Uri) -> Unit)? = null
@@ -701,7 +704,7 @@ class MainActivity : Activity() {
             isFocusableInTouchMode = true
         }
         if (::statusProfilePill.isInitialized) {
-            listOf(statusProfilePill, statusServerPill, statusTdlibPill, statusUploadPill, statusMenuPill).forEach { pill ->
+            listOf(statusProfilePill, statusVipPill, statusServerPill, statusTdlibPill, statusUploadPill, statusMenuPill).forEach { pill ->
                 pill.nextFocusDownId = webView.id
             }
         }
@@ -812,18 +815,48 @@ class MainActivity : Activity() {
                 AccountKeepAliveWorker.schedulePeriodicKeepAlive(applicationContext)
             } catch (_e: Exception) {
             }
+            try {
+                if (keystoreVault.isClockSyncedForKeystore()) {
+                    val vip = keystoreVault.isVipUser()
+                    cachedVipState = vip
+                    mainHandler.post { refreshStatusBarPills() }
+                }
+            } catch (_e: Exception) {
+            }
         }
+        val handledMagicLink = maybeHandleIncomingVipMagicLinkIntent(intent)
         if (savedUrl != null) {
             configuredServerOrigin = ServerConfigStore.extractOrigin(savedUrl)
             // Guided 3-Step First-Start Card (Smartphone & TV): If server URL is already saved
             // but device has no keyring yet, automatically resume at Step 2 (QR/Code Pairing).
             loadTelePortUrl(
                 savedUrl,
-                autoStartWizardIfUnpaired = !ServerConfigStore.isOfflineOrigin(savedUrl)
+                autoStartWizardIfUnpaired = !handledMagicLink && !ServerConfigStore.isOfflineOrigin(savedUrl)
             )
-        } else {
+        } else if (!handledMagicLink) {
             showServerSetupScreen(canCancel = false)
         }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        maybeHandleIncomingVipMagicLinkIntent(intent)
+    }
+
+    internal fun maybeHandleIncomingVipMagicLinkIntent(incomingIntent: Intent?): Boolean {
+        if (isTvPlatform()) return false
+        val rawUri = incomingIntent?.dataString?.trim().orEmpty()
+        if (rawUri.isEmpty()) return false
+        val magic = TeleportCryptoV2.parseMagicLinkFragment(rawUri) ?: return false
+        // Immediately strip fragment/URI from intent so rotation/resume can never replay it blindly
+        incomingIntent?.data = null
+        mainHandler.post {
+            if (!isFinishing && !isDestroyed) {
+                showMagicLinkWelcomeConfirmDialog(magic)
+            }
+        }
+        return true
     }
 
     @SuppressLint("SetJavaScriptEnabled")
@@ -1892,6 +1925,11 @@ class MainActivity : Activity() {
         statusProfilePill = createStatusPillView("🎬 Standard", "#38BDF8") {
             openNativeProfilesAndFskDialog()
         }
+        statusVipPill = createStatusPillView("★ VIP", "#F59E0B") {
+            openNativeStatusAmpelDialog()
+        }.apply {
+            visibility = View.GONE
+        }
         statusServerPill = createStatusPillView("🟢 Status", "#34D399") {
             openNativeStatusAmpelDialog()
         }
@@ -1907,12 +1945,13 @@ class MainActivity : Activity() {
             openNativeOptionsDialog()
         }
 
-        val barPills = listOf(statusProfilePill, statusServerPill, statusTdlibPill, statusUploadPill, statusMenuPill)
+        val barPills = listOf(statusProfilePill, statusVipPill, statusServerPill, statusTdlibPill, statusUploadPill, statusMenuPill)
         chainHorizontalFocusOrder(barPills)
 
         val rowPadH = if (isTvPlatform()) tvOverscanPaddingPx(10, 6).first else dp(10)
         row.setPadding(rowPadH, dp(6), rowPadH, dp(6))
         row.addView(statusProfilePill, pillLp())
+        row.addView(statusVipPill, pillLp())
         row.addView(statusServerPill, pillLp())
         row.addView(statusTdlibPill, pillLp())
         row.addView(statusUploadPill, pillLp())
@@ -2003,6 +2042,9 @@ class MainActivity : Activity() {
             else -> "⚪ TDLib Login"
         }
 
+        val showVipBadge = cachedVipState || cachedPairedKeyringState == true
+        statusVipPill.visibility = if (showVipBadge) View.VISIBLE else View.GONE
+
         val prog = latestUploadProgress
         if (prog != null && !prog.phase.equals("Abgeschlossen", ignoreCase = true) && prog.percent < 100) {
             statusUploadPill.visibility = View.VISIBLE
@@ -2014,7 +2056,7 @@ class MainActivity : Activity() {
             statusUploadPill.visibility = View.GONE
         }
         chainHorizontalFocusOrder(
-            listOf(statusProfilePill, statusServerPill, statusTdlibPill, statusUploadPill, statusMenuPill)
+            listOf(statusProfilePill, statusVipPill, statusServerPill, statusTdlibPill, statusUploadPill, statusMenuPill)
         )
         updateStatusBarVisibility()
     }
@@ -2982,7 +3024,12 @@ class MainActivity : Activity() {
                         put("platform", platformName)
                         put("app_version", BuildConfig.VERSION_NAME)
                         put("device_id", snap.deviceId)
-                        put("paired", !snap.userHash.isNullOrBlank() && snap.liveAppKeys.isNotEmpty())
+                        val isPairedNow = !snap.userHash.isNullOrBlank() && snap.liveAppKeys.isNotEmpty()
+                        val isVipNow = snap.isVip || isPairedNow
+                        cachedVipState = isVipNow
+                        put("paired", isPairedNow)
+                        put("is_vip", isVipNow)
+                        put("r2_snapshot_public_url", snap.r2SnapshotPublicUrl ?: "")
                         put("user_hash", snap.userHash ?: "")
                         put("current_key_version", snap.currentKeyVersion)
                         put("has_app_key", snap.liveAppKeys.isNotEmpty())

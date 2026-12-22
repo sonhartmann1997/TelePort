@@ -215,7 +215,10 @@ class TeleportKeystoreVault(context: Context) {
         val devicePsk: ByteArray? = null,
         val userPsk: ByteArray? = null,
         val pendingPairPsk: ByteArray? = null,
-        val localDbKey: ByteArray? = null
+        val localDbKey: ByteArray? = null,
+        val r2SnapshotPublicUrl: String? = null,
+        val adminEscrowX25519PubkeyB64u: String? = null,
+        val isVip: Boolean = false
     ) {
         val apiId: Int? get() = serverApiId
         val apiHash: String? get() = serverApiHash
@@ -242,7 +245,10 @@ class TeleportKeystoreVault(context: Context) {
             devicePsk: ByteArray? = this.devicePsk,
             userPsk: ByteArray? = this.userPsk,
             pendingPairPsk: ByteArray? = this.pendingPairPsk,
-            localDbKey: ByteArray? = this.localDbKey
+            localDbKey: ByteArray? = this.localDbKey,
+            r2SnapshotPublicUrl: String? = this.r2SnapshotPublicUrl,
+            adminEscrowX25519PubkeyB64u: String? = this.adminEscrowX25519PubkeyB64u,
+            isVip: Boolean = this.isVip
         ): VaultSnapshot = VaultSnapshot(
             deviceId = deviceId,
             ed25519PrivateKey = ed25519PrivateKey,
@@ -265,7 +271,10 @@ class TeleportKeystoreVault(context: Context) {
             devicePsk = devicePsk,
             userPsk = userPsk,
             pendingPairPsk = pendingPairPsk,
-            localDbKey = localDbKey
+            localDbKey = localDbKey,
+            r2SnapshotPublicUrl = r2SnapshotPublicUrl,
+            adminEscrowX25519PubkeyB64u = adminEscrowX25519PubkeyB64u,
+            isVip = isVip
         )
 
         fun zeroizeSensitiveCopies() {
@@ -453,7 +462,10 @@ class TeleportKeystoreVault(context: Context) {
             devicePsk = s.devicePsk?.copyOf(),
             userPsk = s.userPsk?.copyOf(),
             pendingPairPsk = s.pendingPairPsk?.copyOf(),
-            localDbKey = s.localDbKey?.copyOf()
+            localDbKey = s.localDbKey?.copyOf(),
+            r2SnapshotPublicUrl = s.r2SnapshotPublicUrl,
+            adminEscrowX25519PubkeyB64u = s.adminEscrowX25519PubkeyB64u,
+            isVip = s.isVip
         )
     }
 
@@ -613,6 +625,190 @@ class TeleportKeystoreVault(context: Context) {
     fun getUserHash(): String? {
         return synchronized(lock) {
             getSnapshotLocked().userHash
+        }
+    }
+
+    fun getR2SnapshotPublicUrl(): String? {
+        return synchronized(lock) {
+            getSnapshotLocked().r2SnapshotPublicUrl
+        }
+    }
+
+    fun getAdminEscrowX25519PubkeyB64u(): String? {
+        return synchronized(lock) {
+            getSnapshotLocked().adminEscrowX25519PubkeyB64u
+        }
+    }
+
+    fun isVipUser(): Boolean {
+        return synchronized(lock) {
+            val s = getSnapshotLocked()
+            s.isVip || (s.liveAppKeys.isNotEmpty() && !s.userHash.isNullOrBlank())
+        }
+    }
+
+    fun updateR2SnapshotPublicUrl(rawUrl: String?) {
+        synchronized(lock) {
+            val normalized = if (rawUrl.isNullOrBlank()) {
+                null
+            } else {
+                TeleportCryptoV2.normalizePublicHttpsOriginUrl(rawUrl) ?: return
+            }
+            val current = getSnapshotLocked()
+            if (current.r2SnapshotPublicUrl == normalized) return
+            persistSnapshotLocked(current.copy(r2SnapshotPublicUrl = normalized))
+        }
+    }
+
+    /**
+     * Re-reads the persisted encrypted vault directly from disk and verifies that `liveAppKeys[keyVersion]`
+     * survived the hardware keystore wrap + atomic fsync/rename intact (required before sending `/welcome/ack`).
+     */
+    fun verifyLiveAppKeyPersistedReadback(keyVersion: Int, expectedKey32: ByteArray): Boolean {
+        if (keyVersion < 1 || expectedKey32.size != TeleportCrypto.KEY_BYTES_256) return false
+        return synchronized(lock) {
+            ensureClockValidBeforeKeystore()
+            val file = vaultFile()
+            if (!file.exists() || file.length() <= 0L || file.length() > MAX_VAULT_FILE_BYTES) {
+                return@synchronized false
+            }
+            var decryptedBytes: ByteArray? = null
+            var readback: VaultSnapshot? = null
+            try {
+                decryptedBytes = decryptWithHardwareKey(file.readBytes())
+                readback = parseSnapshotJson(String(decryptedBytes, Charsets.UTF_8))
+                val diskKey = readback.liveAppKeys[keyVersion] ?: return@synchronized false
+                TeleportCryptoV2.constantTimeEquals(diskKey, expectedKey32)
+            } catch (_: Exception) {
+                false
+            } finally {
+                decryptedBytes?.let { Arrays.fill(it, 0.toByte()) }
+                readback?.zeroizeSensitiveCopies()
+            }
+        }
+    }
+
+    /**
+     * Atomically persists a validated K1/K2 `WelcomeEnvelopePayloadV1` (from Welcome Invite, Club Card,
+     * or Live-Pairing) into the hardware-backed Keystore vault.
+     * Enforces TOFU `admin_ed25519_pubkey` pinning, monotonic `key_version`, and strict Leaf TV `user_psk == null`.
+     */
+    fun saveWelcomeEnvelopeMaterial(
+        payload: TeleportCryptoV2.WelcomeEnvelopePayloadV1,
+        userHash: String,
+        sessionToken: String?,
+        isLeafTvDevice: Boolean,
+        allowTofuReplace: Boolean = false
+    ) {
+        synchronized(lock) {
+            val validated = TeleportCryptoV2.validateWelcomeEnvelopePayloadV1(payload)
+            require(userHash.isNotBlank()) { "userHash must not be blank" }
+            if (isLeafTvDevice && (validated.deviceTier != "leaf" || validated.userPskB64u != null)) {
+                throw SecurityException("WELCOME_LEAF_MUST_NOT_CONTAIN_USER_PSK")
+            }
+
+            val current = getSnapshotLocked()
+            val canonicalAdminPub = TeleportCrypto.encodeBase64Url(
+                TeleportCryptoV2.decodeEd25519PublicKey32(validated.adminEd25519Pubkey, "admin_ed25519_pubkey")
+            )
+            val existingAdminPub = current.adminEd25519PubkeyB64u?.trim()?.ifBlank { null }
+            if (!allowTofuReplace && existingAdminPub != null) {
+                val existingCanonical = try {
+                    val b = TeleportCrypto.decodeBase64Url(existingAdminPub)
+                    if (b.size == 32) TeleportCrypto.encodeBase64Url(b) else existingAdminPub
+                } catch (_: Exception) {
+                    existingAdminPub
+                }
+                if (existingCanonical != canonicalAdminPub) {
+                    throw TofuAdminKeyMismatchException(
+                        pinnedPubkeyB64u = existingCanonical,
+                        serverPubkeyB64u = canonicalAdminPub
+                    )
+                }
+            }
+
+            val isSameUser = current.userHash.isNullOrBlank() || current.userHash == userHash
+            val baselineHighest = if (isSameUser) current.highestSeenKeyVersion else 0
+            if (baselineHighest > 0 && validated.activeAppKeyVersion < baselineHighest) {
+                throw SecurityException(
+                    "Key-version rollback detected in welcome envelope: v${validated.activeAppKeyVersion} < v$baselineHighest"
+                )
+            }
+
+            val mergedAppKeys = if (isSameUser) current.liveAppKeys.toMutableMap() else mutableMapOf()
+            val overwrittenKeys = mutableListOf<ByteArray>()
+            val newlyAllocated = mutableListOf<ByteArray>()
+            try {
+                for ((kv, b64u) in validated.appKeys) {
+                    val raw = TeleportCryptoV2.decodeRawPublicKey32(b64u, "welcome_app_key_v$kv")
+                    newlyAllocated.add(raw)
+                    if (isSameUser) {
+                        current.liveAppKeys[kv]?.let { overwrittenKeys.add(it) }
+                    }
+                    mergedAppKeys[kv] = raw
+                }
+                val userKeyBytes = TeleportCryptoV2.decodeRawPublicKey32(validated.userKeyB64u, "welcome_user_key")
+                newlyAllocated.add(userKeyBytes)
+
+                // Strictly forbid user_psk persistence on Leaf/TV devices (CONTRACT.md §5.2 #4)
+                val userPskBytes: ByteArray? = if (!isLeafTvDevice && validated.deviceTier == "trusted" && validated.userPskB64u != null) {
+                    TeleportCryptoV2.decodeRawPublicKey32(validated.userPskB64u, "welcome_user_psk")
+                        .also { newlyAllocated.add(it) }
+                } else {
+                    null
+                }
+                val devicePskBytes: ByteArray? = if (userPskBytes != null) {
+                    TeleportCryptoV2.deriveDevicePsk(userPskBytes, userHash, current.deviceId)
+                        .also { newlyAllocated.add(it) }
+                } else if (isSameUser) {
+                    current.devicePsk
+                } else {
+                    null
+                }
+
+                val effectiveKv = maxOf(validated.activeAppKeyVersion, mergedAppKeys.keys.maxOrNull() ?: 1)
+                val effectiveR2Url = validated.r2SnapshotPublicUrl ?: current.r2SnapshotPublicUrl
+                val effectiveEscrow = validated.adminEscrowX25519Pubkey ?: current.adminEscrowX25519PubkeyB64u
+
+                val updated = current.copy(
+                    userHash = userHash,
+                    sessionToken = if (!sessionToken.isNullOrBlank()) {
+                        sessionToken
+                    } else if (isSameUser) {
+                        current.sessionToken
+                    } else {
+                        null
+                    },
+                    adminEd25519PubkeyB64u = canonicalAdminPub,
+                    adminEscrowX25519PubkeyB64u = effectiveEscrow,
+                    r2SnapshotPublicUrl = effectiveR2Url,
+                    currentKeyVersion = effectiveKv,
+                    highestSeenKeyVersion = maxOf(baselineHighest, effectiveKv),
+                    liveAppKeys = mergedAppKeys,
+                    userPrivateKey = userKeyBytes,
+                    dbEpochId = if (isSameUser) current.dbEpochId else null,
+                    devicePsk = devicePskBytes,
+                    userPsk = userPskBytes,
+                    pendingPairPsk = null,
+                    isVip = true
+                )
+                persistSnapshotLocked(updated)
+            } catch (err: Throwable) {
+                newlyAllocated.forEach { Arrays.fill(it, 0.toByte()) }
+                throw err
+            }
+            if (!isSameUser) {
+                current.liveAppKeys.values.forEach { Arrays.fill(it, 0.toByte()) }
+                current.devicePsk?.let { Arrays.fill(it, 0.toByte()) }
+                current.userPsk?.let { Arrays.fill(it, 0.toByte()) }
+            } else {
+                overwrittenKeys.forEach { Arrays.fill(it, 0.toByte()) }
+                if (isLeafTvDevice || validated.deviceTier == "leaf") {
+                    current.userPsk?.let { Arrays.fill(it, 0.toByte()) }
+                }
+            }
+            current.userPrivateKey?.let { Arrays.fill(it, 0.toByte()) }
+            current.pendingPairPsk?.let { Arrays.fill(it, 0.toByte()) }
         }
     }
 
@@ -1023,7 +1219,10 @@ class TeleportKeystoreVault(context: Context) {
                 devicePsk = null,
                 userPsk = null,
                 pendingPairPsk = null,
-                localDbKey = current.localDbKey
+                localDbKey = current.localDbKey,
+                r2SnapshotPublicUrl = current.r2SnapshotPublicUrl,
+                adminEscrowX25519PubkeyB64u = current.adminEscrowX25519PubkeyB64u,
+                isVip = false
             )
             persistSnapshotLocked(cleared)
             current.liveAppKeys.values.forEach { Arrays.fill(it, 0.toByte()) }
@@ -1040,7 +1239,9 @@ class TeleportKeystoreVault(context: Context) {
             if (current.adminEd25519PubkeyB64u == null &&
                 current.beaconChatId == null &&
                 current.serverApiId == null &&
-                current.serverApiHash == null
+                current.serverApiHash == null &&
+                current.r2SnapshotPublicUrl == null &&
+                current.adminEscrowX25519PubkeyB64u == null
             ) {
                 return
             }
@@ -1049,7 +1250,9 @@ class TeleportKeystoreVault(context: Context) {
                     adminEd25519PubkeyB64u = null,
                     beaconChatId = null,
                     serverApiId = null,
-                    serverApiHash = null
+                    serverApiHash = null,
+                    r2SnapshotPublicUrl = null,
+                    adminEscrowX25519PubkeyB64u = null
                 )
             )
         }
@@ -1205,6 +1408,9 @@ class TeleportKeystoreVault(context: Context) {
         s.customApiId?.let { root.put("custom_api_id", it) }
         s.customApiHash?.let { root.put("custom_api_hash", it) }
         s.dbEpochId?.let { root.put("db_epoch_id", it) }
+        s.r2SnapshotPublicUrl?.let { root.put("r2_snapshot_public_url", it) }
+        s.adminEscrowX25519PubkeyB64u?.let { root.put("admin_escrow_x25519_pubkey", it) }
+        if (s.isVip) root.put("is_vip", true)
         return root.toString()
     }
 
@@ -1241,6 +1447,19 @@ class TeleportKeystoreVault(context: Context) {
                         } else {
                             Arrays.fill(decoded, 0.toByte())
                         }
+                    }
+                }
+            }
+            // Backwards-compatible migration from legacy single-key vault fields (`live_app_key_b64u` / `app_key_b64u` -> v1)
+            if (appKeys.isEmpty()) {
+                val legacySingleB64u = root.optString("live_app_key_b64u", "")
+                    .ifBlank { root.optString("app_key_b64u", "") }
+                if (legacySingleB64u.isNotBlank()) {
+                    val decoded = TeleportCrypto.decodeBase64Url(legacySingleB64u)
+                    if (decoded.size == TeleportCrypto.KEY_BYTES_256) {
+                        appKeys[1] = decoded
+                    } else {
+                        Arrays.fill(decoded, 0.toByte())
                     }
                 }
             }
@@ -1324,7 +1543,13 @@ class TeleportKeystoreVault(context: Context) {
                 devicePsk = devicePsk,
                 userPsk = userPsk,
                 pendingPairPsk = pendingPairPsk,
-                localDbKey = localDbKey
+                localDbKey = localDbKey,
+                r2SnapshotPublicUrl = TeleportCryptoV2.normalizePublicHttpsOriginUrl(
+                    root.optString("r2_snapshot_public_url", "").ifBlank { null }
+                ),
+                adminEscrowX25519PubkeyB64u = root.optString("admin_escrow_x25519_pubkey", "").ifBlank { null },
+                isVip = root.optBoolean("is_vip", false) ||
+                    (appKeys.isNotEmpty() && !root.optString("user_hash", "").isNullOrBlank())
             )
         } catch (err: Throwable) {
             edPriv?.let { Arrays.fill(it, 0.toByte()) }
