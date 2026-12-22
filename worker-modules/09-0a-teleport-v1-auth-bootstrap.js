@@ -2,7 +2,7 @@
 // @ANCHOR: TMA_BACKEND_API
 
 const TP_V1_CORS_ALLOW_HEADERS =
-  "Content-Type, Authorization, X-Telegram-Init-Data, X-Teleport-Session, X-Device-Id, X-TP-Device-Id, X-Admin-Timestamp, X-Admin-Nonce, X-Admin-Sig, X-Admin-Signature, X-TP-Timestamp, X-TP-Signature, X-Client-Timestamp, X-Health-Secret, X-Teleport-Health-Secret, If-None-Match, X-Idempotency-Key, X-TP-Idempotency-Key";
+  "Content-Type, Authorization, X-Telegram-Init-Data, X-Teleport-Session, X-Device-Id, X-TP-Device-Id, X-Device-Ts, X-Device-Sig, X-TP-User-Hash, X-Recovery-Pin-Token, X-Admin-Timestamp, X-Admin-Nonce, X-Admin-Sig, X-Admin-Signature, X-TP-Timestamp, X-TP-Signature, X-Client-Timestamp, X-Health-Secret, X-Teleport-Health-Secret, If-None-Match, X-Idempotency-Key, X-TP-Idempotency-Key";
 const TP_V1_CORS_EXPOSE_HEADERS = "Date, Retry-After, ETag";
 const TP_V1_BASE32_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
 const TP_V1_PAIRING_TTL_MS = 120 * 1000;
@@ -638,6 +638,16 @@ function tpV1HasAnyAuthHeader(request) {
   if (String(request.headers.get("Authorization") || "").trim()) return true;
   if (String(request.headers.get("X-Teleport-Session") || "").trim()) return true;
   if (String(request.headers.get("X-Telegram-Init-Data") || "").trim()) return true;
+  const devId = String(
+    request.headers.get("X-Device-Id") || request.headers.get("X-TP-Device-Id") || ""
+  ).trim();
+  const ts = String(
+    request.headers.get("X-TP-Timestamp") || request.headers.get("X-Device-Ts") || ""
+  ).trim();
+  const sig = String(
+    request.headers.get("X-TP-Signature") || request.headers.get("X-Device-Sig") || ""
+  ).trim();
+  if (devId && ts && sig) return true;
   return false;
 }
 
@@ -647,7 +657,7 @@ async function tpV1QueryAuthRowWithBotsMaskFallback(rawDb, sqlWithMask, sqlWitho
     return await rawDb.prepare(sqlWithMask).bind(...bindings).first();
   } catch (err) {
     const msg = String(err?.message || err?.cause?.message || err || "");
-    if (!/no such column.*started_bots_mask/i.test(msg)) throw err;
+    if (!/no such column.*(started_bots_mask|is_vip)/i.test(msg)) throw err;
     if (typeof countD1Subrequest === "function") countD1Subrequest();
     return await rawDb.prepare(sqlWithoutMask).bind(...bindings).first();
   }
@@ -742,7 +752,7 @@ async function tpV1ResolveAuthenticatedCaller(request, env, rawDb, bodyObj = nul
       const effectiveDeviceId = String(tok.did || reqDeviceId || "").trim();
       const row = await tpV1QueryAuthRowWithBotsMaskFallback(
         rawDb,
-        "SELECT u.user_hash, u.role, u.status, u.started_bots_mask, d.device_id AS matched_device_id, d.delivery_tg_hash, d.last_seen_at AS device_last_seen_at, d.revoked_at AS device_revoked_at, m.current_key_version, m.min_write_key_version, m.db_epoch_id, m.catalog_revision_id FROM allowed_users u LEFT JOIN user_devices d ON d.user_hash = u.user_hash AND d.device_id = ?2 LEFT JOIN system_meta m ON m.id = 1 WHERE u.user_hash = ?1",
+        "SELECT u.user_hash, u.role, u.status, u.is_vip, u.started_bots_mask, d.device_id AS matched_device_id, d.delivery_tg_hash, d.last_seen_at AS device_last_seen_at, d.revoked_at AS device_revoked_at, m.current_key_version, m.min_write_key_version, m.db_epoch_id, m.catalog_revision_id FROM allowed_users u LEFT JOIN user_devices d ON d.user_hash = u.user_hash AND d.device_id = ?2 LEFT JOIN system_meta m ON m.id = 1 WHERE u.user_hash = ?1",
         "SELECT u.user_hash, u.role, u.status, d.device_id AS matched_device_id, d.delivery_tg_hash, d.last_seen_at AS device_last_seen_at, d.revoked_at AS device_revoked_at, m.current_key_version, m.min_write_key_version, m.db_epoch_id, m.catalog_revision_id FROM allowed_users u LEFT JOIN user_devices d ON d.user_hash = u.user_hash AND d.device_id = ?2 LEFT JOIN system_meta m ON m.id = 1 WHERE u.user_hash = ?1",
         [String(tok.uh), effectiveDeviceId]
       );
@@ -826,9 +836,16 @@ async function tpV1ResolveAuthenticatedCaller(request, env, rawDb, bodyObj = nul
         (row.status === "active" || row.status === "shadow_quarantine") &&
         deviceStillValid
       ) {
+        const isVip = Boolean(
+          Number(row.is_vip || 0) === 1 ||
+            row.role === "admin" ||
+            row.role === "trusted" ||
+            Number(tok.vip || 0) === 1
+        );
         return {
           user_hash: String(row.user_hash),
           role: String(row.role || "member"),
+          is_vip: isVip,
           status: String(row.status),
           shadow_quarantine: row.status === "shadow_quarantine",
           device_id: effectiveDeviceId,
@@ -876,14 +893,18 @@ async function tpV1ResolveAuthenticatedCaller(request, env, rawDb, bodyObj = nul
       const userHash = await tpV1ComputeUserHash(env, verifiedTg.telegramId);
       const row = await tpV1QueryAuthRowWithBotsMaskFallback(
         rawDb,
-        "SELECT u.user_hash, u.role, u.status, u.started_bots_mask, d.device_id AS matched_device_id, d.delivery_tg_hash, d.last_seen_at AS device_last_seen_at, m.current_key_version, m.min_write_key_version, m.db_epoch_id, m.catalog_revision_id FROM allowed_users u LEFT JOIN user_devices d ON d.user_hash = u.user_hash AND d.device_id = ?2 AND d.revoked_at IS NULL LEFT JOIN system_meta m ON m.id = 1 WHERE u.user_hash = ?1",
+        "SELECT u.user_hash, u.role, u.status, u.is_vip, u.started_bots_mask, d.device_id AS matched_device_id, d.delivery_tg_hash, d.last_seen_at AS device_last_seen_at, m.current_key_version, m.min_write_key_version, m.db_epoch_id, m.catalog_revision_id FROM allowed_users u LEFT JOIN user_devices d ON d.user_hash = u.user_hash AND d.device_id = ?2 AND d.revoked_at IS NULL LEFT JOIN system_meta m ON m.id = 1 WHERE u.user_hash = ?1",
         "SELECT u.user_hash, u.role, u.status, d.device_id AS matched_device_id, d.delivery_tg_hash, d.last_seen_at AS device_last_seen_at, m.current_key_version, m.min_write_key_version, m.db_epoch_id, m.catalog_revision_id FROM allowed_users u LEFT JOIN user_devices d ON d.user_hash = u.user_hash AND d.device_id = ?2 AND d.revoked_at IS NULL LEFT JOIN system_meta m ON m.id = 1 WHERE u.user_hash = ?1",
         [userHash, reqDeviceId]
       );
       if (row && (row.status === "active" || row.status === "shadow_quarantine")) {
+        const isVip = Boolean(
+          Number(row.is_vip || 0) === 1 || row.role === "admin" || row.role === "trusted"
+        );
         return {
           user_hash: String(row.user_hash),
           role: String(row.role || "member"),
+          is_vip: isVip,
           status: String(row.status),
           shadow_quarantine: row.status === "shadow_quarantine",
           device_id: reqDeviceId,
@@ -899,6 +920,99 @@ async function tpV1ResolveAuthenticatedCaller(request, env, rawDb, bodyObj = nul
           db_epoch_id: String(row.db_epoch_id || ""),
           catalog_revision_id: Number(row.catalog_revision_id || 0),
         };
+      }
+    }
+  }
+
+  // K2: Pure Browser / Standalone Ed25519 Device Signature Authentication (no Telegram initData required).
+  // Canonical signing message: "TP_DEV_AUTH_V1\n<METHOD>\n<PATHNAME>\n<DEVICE_ID>\n<TIMESTAMP_MS>"
+  const devSigRaw = String(
+    request.headers.get("X-TP-Signature") || request.headers.get("X-Device-Sig") || ""
+  ).trim();
+  const devTsRaw = String(
+    request.headers.get("X-TP-Timestamp") || request.headers.get("X-Device-Ts") || ""
+  ).trim();
+  if (
+    reqDeviceId &&
+    devSigRaw &&
+    devTsRaw &&
+    tpV1IsValidSafeId(reqDeviceId) &&
+    reqDeviceId !== "*" &&
+    /^[A-Za-z0-9_-]{86}$/.test(devSigRaw) &&
+    /^\d{10,16}$/.test(devTsRaw)
+  ) {
+    const tsNum = Number(devTsRaw);
+    const tsMs = devTsRaw.length <= 11 ? tsNum * 1000 : tsNum;
+    const nowMs = Date.now();
+    if (Number.isFinite(tsMs) && Math.abs(nowMs - tsMs) <= 120 * 1000) {
+      if (
+        typeof tpV14IsDeviceRevoked === "function" &&
+        (await tpV14IsDeviceRevoked(rawDb, reqDeviceId))
+      ) {
+        TP_V1_REVOKED_REQUEST_MAP.set(request, { revoked: true, device_id: reqDeviceId });
+        return null;
+      }
+      const reqUserHashHint = String(request.headers.get("X-TP-User-Hash") || "").trim();
+      const hasUserHint = Boolean(reqUserHashHint && tpV1IsValidSafeId(reqUserHashHint));
+      const devRow = await tpV1QueryAuthRowWithBotsMaskFallback(
+        rawDb,
+        hasUserHint
+          ? "SELECT u.user_hash, u.role, u.status, u.is_vip, u.started_bots_mask, d.device_id AS matched_device_id, d.device_pubkey_b64u, d.delivery_tg_hash, d.last_seen_at AS device_last_seen_at, d.revoked_at AS device_revoked_at, m.current_key_version, m.min_write_key_version, m.db_epoch_id, m.catalog_revision_id FROM user_devices d JOIN allowed_users u ON u.user_hash = d.user_hash LEFT JOIN system_meta m ON m.id = 1 WHERE d.device_id = ?1 AND d.user_hash = ?2 ORDER BY (d.revoked_at IS NULL) DESC, d.created_at DESC LIMIT 1"
+          : "SELECT u.user_hash, u.role, u.status, u.is_vip, u.started_bots_mask, d.device_id AS matched_device_id, d.device_pubkey_b64u, d.delivery_tg_hash, d.last_seen_at AS device_last_seen_at, d.revoked_at AS device_revoked_at, m.current_key_version, m.min_write_key_version, m.db_epoch_id, m.catalog_revision_id FROM user_devices d JOIN allowed_users u ON u.user_hash = d.user_hash LEFT JOIN system_meta m ON m.id = 1 WHERE d.device_id = ?1 ORDER BY (d.revoked_at IS NULL) DESC, d.created_at DESC LIMIT 1",
+        hasUserHint
+          ? "SELECT u.user_hash, u.role, u.status, d.device_id AS matched_device_id, d.device_pubkey_b64u, d.delivery_tg_hash, d.last_seen_at AS device_last_seen_at, d.revoked_at AS device_revoked_at, m.current_key_version, m.min_write_key_version, m.db_epoch_id, m.catalog_revision_id FROM user_devices d JOIN allowed_users u ON u.user_hash = d.user_hash LEFT JOIN system_meta m ON m.id = 1 WHERE d.device_id = ?1 AND d.user_hash = ?2 ORDER BY (d.revoked_at IS NULL) DESC, d.created_at DESC LIMIT 1"
+          : "SELECT u.user_hash, u.role, u.status, d.device_id AS matched_device_id, d.device_pubkey_b64u, d.delivery_tg_hash, d.last_seen_at AS device_last_seen_at, d.revoked_at AS device_revoked_at, m.current_key_version, m.min_write_key_version, m.db_epoch_id, m.catalog_revision_id FROM user_devices d JOIN allowed_users u ON u.user_hash = d.user_hash LEFT JOIN system_meta m ON m.id = 1 WHERE d.device_id = ?1 ORDER BY (d.revoked_at IS NULL) DESC, d.created_at DESC LIMIT 1",
+        hasUserHint ? [reqDeviceId, reqUserHashHint] : [reqDeviceId]
+      );
+      if (devRow && devRow.device_revoked_at !== null) {
+        TP_V1_REVOKED_REQUEST_MAP.set(request, { revoked: true, device_id: reqDeviceId });
+        return null;
+      }
+      if (
+        devRow &&
+        (devRow.status === "active" || devRow.status === "shadow_quarantine") &&
+        devRow.device_pubkey_b64u &&
+        typeof tpV14VerifyEd25519StrictB64u === "function"
+      ) {
+        let reqPath = "/";
+        try {
+          reqPath = new URL(request.url).pathname;
+        } catch {
+          reqPath = "/";
+        }
+        const sigPayload = `TP_DEV_AUTH_V1\n${String(request.method || "GET").toUpperCase()}\n${reqPath}\n${reqDeviceId}\n${devTsRaw}`;
+        const sigOk = await tpV14VerifyEd25519StrictB64u(
+          String(devRow.device_pubkey_b64u),
+          sigPayload,
+          devSigRaw
+        );
+        if (sigOk) {
+          const isVip = Boolean(
+            Number(devRow.is_vip || 0) === 1 ||
+              devRow.role === "admin" ||
+              devRow.role === "trusted"
+          );
+          return {
+            user_hash: String(devRow.user_hash),
+            role: String(devRow.role || "member"),
+            is_vip: isVip,
+            auth_method: "device_ed25519",
+            status: String(devRow.status),
+            shadow_quarantine: devRow.status === "shadow_quarantine",
+            device_id: reqDeviceId,
+            device_matched: true,
+            device_last_seen_at: Number(devRow.device_last_seen_at || 0),
+            delivery_tg_hash: String(devRow.delivery_tg_hash ?? ""),
+            started_bots_mask:
+              devRow.started_bots_mask !== undefined && devRow.started_bots_mask !== null
+                ? devRow.started_bots_mask
+                : undefined,
+            current_key_version: Number(devRow.current_key_version || 1),
+            min_write_key_version: Number(devRow.min_write_key_version || 1),
+            db_epoch_id: String(devRow.db_epoch_id || ""),
+            catalog_revision_id: Number(devRow.catalog_revision_id || 0),
+          };
+        }
       }
     }
   }
@@ -2009,7 +2123,7 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
     // und blockiert defekte Sessions ohne reg_mac_b64u (TPKEY1) sobald ein Katalog existiert.
     const upsertBootstrapDevStmt = rawDb
       .prepare(
-        "INSERT INTO user_devices (user_hash, device_id, platform, device_name, device_pubkey_b64u, enc_pub_key, enc_key_sig_b64u, reg_mac_b64u, wrapped_user_key_b64u, revoked_at, last_seen_at, created_at) SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, NULL, ?10, ?10 WHERE ((SELECT COUNT(1) FROM user_devices WHERE user_hash = ?1 AND revoked_at IS NULL) = 0 OR (?11 = 1 AND (SELECT COUNT(1) FROM key_envelopes) = 0 AND COALESCE((SELECT catalog_revision_id FROM system_meta WHERE id = 1), 0) = 0) OR (?8 != '' AND EXISTS (SELECT 1 FROM user_devices WHERE user_hash = ?1 AND device_id = ?2 AND device_pubkey_b64u = ?5 AND enc_pub_key = ?6 AND revoked_at IS NULL))) AND (?8 != '' OR COALESCE((SELECT catalog_revision_id FROM system_meta WHERE id = 1), 0) = 0) AND (SELECT COUNT(1) FROM user_devices WHERE user_hash = ?1 AND revoked_at IS NOT NULL AND revoked_at > ?12) < ?13 AND NOT EXISTS (SELECT 1 FROM user_devices WHERE user_hash = ?1 AND device_id = ?2 AND revoked_at IS NOT NULL) ON CONFLICT(user_hash, device_id) DO UPDATE SET platform = excluded.platform, device_name = excluded.device_name, device_pubkey_b64u = excluded.device_pubkey_b64u, enc_pub_key = excluded.enc_pub_key, enc_key_sig_b64u = excluded.enc_key_sig_b64u, reg_mac_b64u = CASE WHEN excluded.reg_mac_b64u != '' THEN excluded.reg_mac_b64u ELSE user_devices.reg_mac_b64u END, wrapped_user_key_b64u = excluded.wrapped_user_key_b64u, last_seen_at = excluded.last_seen_at WHERE user_devices.revoked_at IS NULL"
+        "INSERT INTO user_devices (user_hash, device_id, platform, device_name, device_pubkey_b64u, enc_pub_key, enc_key_sig_b64u, reg_mac_b64u, wrapped_user_key_b64u, revoked_at, last_seen_at, created_at) SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, NULL, ?10, ?10 WHERE ((SELECT COUNT(1) FROM user_devices WHERE user_hash = ?1 AND revoked_at IS NULL) = 0 OR (?11 = 1 AND (SELECT COUNT(1) FROM key_envelopes) = 0 AND COALESCE((SELECT catalog_revision_id FROM system_meta WHERE id = 1), 0) = 0) OR (?8 != '' AND EXISTS (SELECT 1 FROM user_devices WHERE user_hash = ?1 AND device_id = ?2 AND device_pubkey_b64u = ?5 AND enc_pub_key = ?6 AND revoked_at IS NULL))) AND (?8 != '' OR COALESCE((SELECT catalog_revision_id FROM system_meta WHERE id = 1), 0) = 0) AND (SELECT COUNT(1) FROM user_devices WHERE user_hash = ?1 AND revoked_at IS NOT NULL AND revoked_at > ?12 AND COALESCE(revoked_by_admin, 0) = 0) < ?13 AND NOT EXISTS (SELECT 1 FROM user_devices WHERE user_hash = ?1 AND device_id = ?2 AND revoked_at IS NOT NULL) ON CONFLICT(user_hash, device_id) DO UPDATE SET platform = excluded.platform, device_name = excluded.device_name, device_pubkey_b64u = excluded.device_pubkey_b64u, enc_pub_key = excluded.enc_pub_key, enc_key_sig_b64u = excluded.enc_key_sig_b64u, reg_mac_b64u = CASE WHEN excluded.reg_mac_b64u != '' THEN excluded.reg_mac_b64u ELSE user_devices.reg_mac_b64u END, wrapped_user_key_b64u = excluded.wrapped_user_key_b64u, last_seen_at = excluded.last_seen_at WHERE user_devices.revoked_at IS NULL"
       )
       .bind(
         caller.user_hash,
@@ -2043,7 +2157,7 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
       if (typeof countD1Subrequest === "function") countD1Subrequest();
       const diag = await rawDb
         .prepare(
-          "SELECT (SELECT COUNT(1) FROM user_devices WHERE user_hash = ?1 AND revoked_at IS NOT NULL AND revoked_at > ?2) AS recent_revocations, (SELECT COUNT(1) FROM user_devices WHERE user_hash = ?1 AND device_id = ?3 AND revoked_at IS NOT NULL) AS same_dev_revoked"
+          "SELECT (SELECT COUNT(1) FROM user_devices WHERE user_hash = ?1 AND revoked_at IS NOT NULL AND revoked_at > ?2 AND COALESCE(revoked_by_admin, 0) = 0) AS recent_revocations, (SELECT COUNT(1) FROM user_devices WHERE user_hash = ?1 AND device_id = ?3 AND revoked_at IS NOT NULL) AS same_dev_revoked"
         )
         .bind(caller.user_hash, thirtyDaysAgo, deviceId)
         .first();

@@ -389,5 +389,89 @@ class TeleportKeystoreVaultTest {
         assertEquals("CUSTOM", effSourceObj.toString())
         assertEquals(222222, effId)
     }
+
+    @Test
+    fun testMultiVersionKeyringWelcomeEnvelopeAndLeafIsolation() {
+        val cl = IsolatedAndroidTestRuntime.newIsolatedClassLoader()
+        val vaultClass = cl.loadClass("com.teleport.app.TeleportKeystoreVault")
+        val cryptoV2Class = cl.loadClass("com.teleport.app.TeleportCryptoV2")
+        val payloadClass = cl.loadClass("com.teleport.app.TeleportCryptoV2\$WelcomeEnvelopePayloadV1")
+        val cryptoV2Inst = cryptoV2Class.getDeclaredField("INSTANCE").get(null)
+
+        val deriveEdPub = IsolatedAndroidTestRuntime.findMethod(cryptoV2Class, "deriveEd25519PublicKeyRaw", 1)
+        val encB64u = IsolatedAndroidTestRuntime.findMethod(cryptoV2Class, "encodeBase64Url", 1)
+
+        val adminSeed = ByteArray(32) { (it + 19).toByte() }
+        val adminPubRaw = IsolatedAndroidTestRuntime.invokeUnwrapping(cryptoV2Inst, deriveEdPub, adminSeed) as ByteArray
+        val adminPubB64u = IsolatedAndroidTestRuntime.invokeUnwrapping(cryptoV2Inst, encB64u, adminPubRaw) as String
+
+        val keyV1 = ByteArray(32) { 0x11 }
+        val keyV2 = ByteArray(32) { 0x22 }
+        val userKey = ByteArray(32) { 0x33 }
+        val userPsk = ByteArray(32) { 0x44 }
+
+        val keyV1B64u = IsolatedAndroidTestRuntime.invokeUnwrapping(cryptoV2Inst, encB64u, keyV1) as String
+        val keyV2B64u = IsolatedAndroidTestRuntime.invokeUnwrapping(cryptoV2Inst, encB64u, keyV2) as String
+        val userKeyB64u = IsolatedAndroidTestRuntime.invokeUnwrapping(cryptoV2Inst, encB64u, userKey) as String
+        val userPskB64u = IsolatedAndroidTestRuntime.invokeUnwrapping(cryptoV2Inst, encB64u, userPsk) as String
+
+        val payloadCtor = payloadClass.constructors.first { it.parameterCount == 11 }
+        val leafPayload = payloadCtor.newInstance(
+            1,
+            "vip",
+            "leaf",
+            mapOf(1 to keyV1B64u, 2 to keyV2B64u),
+            2,
+            userKeyB64u,
+            null,
+            adminPubB64u,
+            null,
+            "https://pub-r2.example.com",
+            "Wohnzimmer TV"
+        )
+
+        val vault = vaultClass.getConstructor(Context::class.java).newInstance(fakeContext)
+        val saveWelcome = IsolatedAndroidTestRuntime.findMethod(vaultClass, "saveWelcomeEnvelopeMaterial", 5)
+        val verifyReadback = IsolatedAndroidTestRuntime.findMethod(vaultClass, "verifyLiveAppKeyPersistedReadback", 2)
+        val getR2Url = IsolatedAndroidTestRuntime.findMethod(vaultClass, "getR2SnapshotPublicUrl", 0)
+        val isVipUser = IsolatedAndroidTestRuntime.findMethod(vaultClass, "isVipUser", 0)
+        val getUserPsk = IsolatedAndroidTestRuntime.findMethod(vaultClass, "getUserPsk", 0)
+        val getAllKeys = IsolatedAndroidTestRuntime.findMethod(vaultClass, "getAllLiveAppKeys", 0)
+
+        // 1. Leaf TV persists v1..v2 keyring + R2 URL + isVip == true, with userPsk == null
+        IsolatedAndroidTestRuntime.invokeUnwrapping(vault, saveWelcome, leafPayload, "usr_tv_vip_1", "sess_tok_1", true, false)
+        assertTrue(IsolatedAndroidTestRuntime.invokeUnwrapping(vault, isVipUser) as Boolean)
+        assertEquals("https://pub-r2.example.com", IsolatedAndroidTestRuntime.invokeUnwrapping(vault, getR2Url))
+        assertEquals(null, IsolatedAndroidTestRuntime.invokeUnwrapping(vault, getUserPsk))
+        assertTrue(IsolatedAndroidTestRuntime.invokeUnwrapping(vault, verifyReadback, 2, keyV2) as Boolean)
+        assertTrue(IsolatedAndroidTestRuntime.invokeUnwrapping(vault, verifyReadback, 1, keyV1) as Boolean)
+
+        @Suppress("UNCHECKED_CAST")
+        val allKeys = IsolatedAndroidTestRuntime.invokeUnwrapping(vault, getAllKeys) as Map<Int, ByteArray>
+        assertArrayEquals(keyV1, allKeys[1])
+        assertArrayEquals(keyV2, allKeys[2])
+
+        // 2. Trusted payload carrying userPsk MUST be rejected if isLeafTvDevice == true
+        val trustedPayload = payloadCtor.newInstance(
+            1,
+            "vip",
+            "trusted",
+            mapOf(1 to keyV1B64u, 2 to keyV2B64u),
+            2,
+            userKeyB64u,
+            userPskB64u,
+            adminPubB64u,
+            null,
+            "https://pub-r2.example.com",
+            null
+        )
+        try {
+            IsolatedAndroidTestRuntime.invokeUnwrapping(vault, saveWelcome, trustedPayload, "usr_tv_vip_1", "sess_tok_2", true, false)
+            fail("Expected SecurityException when saving trusted user_psk on Leaf TV device")
+        } catch (t: Throwable) {
+            assertTrue("Expected SecurityException, got ${t.javaClass.name}", t is SecurityException)
+        }
+    }
 }
+
 

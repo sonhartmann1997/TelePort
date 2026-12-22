@@ -23,13 +23,24 @@ import {
   xcryptCtrChunkAtOffset,
 } from '../src/crypto/teleport-crypto';
 import {
+  VISUAL_SAS_SYMBOLS_32,
   computeInviteRegMacB64u,
+  deriveClubCardKeysV1,
   deriveDevicePsk,
+  deriveEd25519PublicKeyRaw,
+  deriveR2SnapshotPaths,
+  deriveVisualSas3,
   encodeWrappedUserKeyPayload,
+  generateAdminEscrowX25519KeyPair,
+  parseClubCardPayloadV1,
+  sealRecoveryVaultV1,
+  signR2SnapshotManifest,
+  splitRecoverySecret2of2,
+  verifyR2SnapshotManifest,
   wrapKeyEnvelopeV2,
 } from '../src/crypto/teleport-crypto-v2';
 import { TelePortCatalogSyncEngine } from '../src/catalog/teleport-catalog-sync';
-import { TelePortKeyring } from '../src/crypto/teleport-keyring';
+import { TelePortClientKeyring, TelePortKeyring, TP_TG_RECOVERY_PART_B_SLOT } from '../src/crypto/teleport-keyring';
 // eslint-disable-next-line @typescript-eslint/ban-ts-comment
 // @ts-ignore - ESM build script
 import { assembleWorkerFromModules, extractStaticTmaAssets } from './build-worker.mjs';
@@ -632,10 +643,10 @@ function testWorkerPairingKeyRotationAndChunkDeliveryRaces(): void {
     'pairing/commit must enforce quota and status transition atomically in one D1 batch'
   );
 
-  // 3. devices/remove atomic 30d revocation churn check + envelope deletion in one D1 batch
+  // 3. devices/remove atomic 30d revocation churn check (excluding admin replacements) + envelope deletion in one D1 batch
   assert.ok(
     coreSrc.includes(
-      'UPDATE user_devices SET revoked_at = ?1 WHERE user_hash = ?2 AND device_id = ?3 AND revoked_at IS NULL AND (SELECT COUNT(1) FROM user_devices WHERE user_hash = ?2 AND revoked_at IS NOT NULL AND revoked_at > ?4) < ?5'
+      'UPDATE user_devices SET revoked_at = ?1 WHERE user_hash = ?2 AND device_id = ?3 AND revoked_at IS NULL AND (SELECT COUNT(1) FROM user_devices WHERE user_hash = ?2 AND revoked_at IS NOT NULL AND revoked_at > ?4 AND COALESCE(revoked_by_admin, 0) = 0) < ?5'
     ) &&
       coreSrc.includes(
         'DELETE FROM key_envelopes WHERE user_hash = ?1 AND device_id = ?2 AND EXISTS (SELECT 1 FROM user_devices WHERE user_hash = ?1 AND device_id = ?2 AND revoked_at = ?3)'
@@ -8977,7 +8988,8 @@ async function testItem22AutoPskBindingAndNoPskSelfHeal(): Promise<void> {
   assert.ok(
     mod08c1.includes('ctx.needsPskUpgrade && !ctx.hasLiveAppKey') &&
       mod08c1.includes('!ctx.needsPskUpgrade') &&
-      mod08c1.includes('Sicherheits-Code (TPKEY1) automatisch verknüpfen'),
+      mod08c1.includes('Sicherheits-Code (TPKEY1) eingeben oder scannen') &&
+      mod08c1.includes('Mit gespeichertem Einladungs-Schlüssel jetzt verknüpfen'),
     '08c-1 must unblock legacy no-PSK devices from the waiting deadlock and present Option 2 TPKEY1 binding'
   );
   assert.ok(
@@ -9464,6 +9476,602 @@ async function testItem23CatalogKeyVipAutomaticGrantAndRevocation(): Promise<voi
   console.log('✓ Item 23: Automatic Catalog-Key VIP Recognition, Slabs Passthrough Whitelist & Instant Revocation verified');
 }
 
+async function testItem24K3OnboardingR2TurboAndRecoveryHardening(): Promise<void> {
+  const keyringMod = await import('../src/crypto/teleport-keyring');
+  const cryptoV2Mod = await import('../src/crypto/teleport-crypto-v2');
+
+  // 24.1: Disposable In-App Browser Detector
+  assert.strictEqual(
+    keyringMod.detectDisposableInAppBrowser(
+      'Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148 WhatsApp/2.24.7',
+      { hasTelegramWebApp: false, hasNativeBridge: false }
+    ).isDisposableInApp,
+    true,
+    'WhatsApp WebView must be detected as disposable in-app browser'
+  );
+  assert.strictEqual(
+    keyringMod.detectDisposableInAppBrowser(
+      'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/123.0.0.0 Mobile Safari/537.36 [FBAN/FBIOS;FBAV/455.0]',
+      { hasTelegramWebApp: false, hasNativeBridge: false }
+    ).isDisposableInApp,
+    true,
+    'Facebook WebView must be detected as disposable in-app browser'
+  );
+  assert.strictEqual(
+    keyringMod.detectDisposableInAppBrowser(
+      'Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148 Instagram 324.0',
+      { hasTelegramWebApp: false, hasNativeBridge: false }
+    ).isDisposableInApp,
+    true,
+    'Instagram WebView must be detected as disposable in-app browser'
+  );
+  assert.strictEqual(
+    keyringMod.detectDisposableInAppBrowser(
+      'Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/123.0.0.0 Mobile Safari/537.36 WhatsApp/2.24',
+      { hasTelegramWebApp: true, hasNativeBridge: false }
+    ).isDisposableInApp,
+    false,
+    'Telegram Mini-App must never be blocked as disposable in-app browser'
+  );
+  assert.strictEqual(
+    keyringMod.detectDisposableInAppBrowser(
+      'Mozilla/5.0 (Linux; Android 14; wv) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/123.0.0.0 Mobile Safari/537.36',
+      { hasTelegramWebApp: false, hasNativeBridge: true }
+    ).isDisposableInApp,
+    false,
+    'Android APK native WebView must never be blocked as disposable in-app browser'
+  );
+  assert.strictEqual(
+    keyringMod.detectDisposableInAppBrowser(
+      'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
+      { hasTelegramWebApp: false, hasNativeBridge: false }
+    ).isDisposableInApp,
+    false,
+    'Standard Chrome must not be flagged as disposable in-app browser'
+  );
+
+  // 24.2: Magic Link (#inv= / #card=) & Crockford Access Code Formatting
+  const parsedInv = keyringMod.parseMagicLinkFragment('#inv=inv_AbCd1234.o1il-2345-6789-abcd');
+  assert.ok(parsedInv && parsedInv.kind === 'welcome', 'parseMagicLinkFragment must parse #inv=<id>.<code16>');
+  assert.strictEqual(parsedInv.id, 'inv_AbCd1234');
+  assert.strictEqual(parsedInv.secretOrCode, '011123456789ABCD', 'Invite code must apply Crockford typo normalization (O->0, I/L->1)');
+
+  const cardSecretB64u = cryptoV2Mod.bytesToBase64Url(new Uint8Array(32).fill(0x5a));
+  const parsedCard = keyringMod.parseMagicLinkFragment(`#card=card_98765432.${cardSecretB64u}`);
+  assert.ok(parsedCard && parsedCard.kind === 'club_card', 'parseMagicLinkFragment must parse #card=<id>.<secret>');
+  assert.strictEqual(parsedCard.id, 'card_98765432');
+
+  assert.strictEqual(
+    keyringMod.formatAccessCodeInputValue('o1il23456789abcd'),
+    '0111-2345-6789-ABCD',
+    'formatAccessCodeInputValue must format 16-char access codes as XXXX-XXXX-XXXX-XXXX'
+  );
+  assert.strictEqual(
+    keyringMod.formatAccessCodeInputValue('TPKEY1:eyJ2IjoxfQ'),
+    'TPKEY1:eyJ2IjoxfQ',
+    'formatAccessCodeInputValue must silently preserve legacy TPKEY1 strings'
+  );
+
+  const sas3 = keyringMod.formatVisualSas3Line({
+    indices: [0, 1, 2],
+    symbols: [
+      { index: 0, emoji: '☀️', word: 'Sonne', label: '☀️ Sonne' },
+      { index: 1, emoji: '🚲', word: 'Fahrrad', label: '🚲 Fahrrad' },
+      { index: 2, emoji: '🌲', word: 'Baum', label: '🌲 Baum' },
+    ],
+    display: '☀️ Sonne · 🚲 Fahrrad · 🌲 Baum',
+    digestHex: '001122',
+  });
+  assert.strictEqual(sas3, '☀️ Sonne · 🚲 Fahrrad · 🌲 Baum');
+
+  // 24.3: Static Guards for 0-Worker-R2 3-Tier Snapshot Sync, 2-Vault Recovery & Pure-DOM K3 UI
+  const syncSrc = fs.readFileSync(path.join(process.cwd(), 'src', 'catalog', 'teleport-catalog-sync.ts'), 'utf8');
+  const krSrc = fs.readFileSync(path.join(process.cwd(), 'src', 'crypto', 'teleport-keyring.ts'), 'utf8');
+  const mod08b1 = fs.readFileSync(path.join(process.cwd(), 'worker-modules', '08b-1-tma-css-hero-player.js'), 'utf8');
+  const mod08b3 = fs.readFileSync(path.join(process.cwd(), 'worker-modules', '08b-3-tma-css-polish-body-shell.js'), 'utf8');
+  const mod08c1 = fs.readFileSync(path.join(process.cwd(), 'worker-modules', '08c-1-tma-js-bootstrap-state-keyring.js'), 'utf8');
+  const mod08c2 = fs.readFileSync(path.join(process.cwd(), 'worker-modules', '08c-2-tma-js-sidebar-filters-media.js'), 'utf8');
+  const mod08c3 = fs.readFileSync(path.join(process.cwd(), 'worker-modules', '08c-3-tma-js-vault-auth-profiles.js'), 'utf8');
+  const mod08j3 = fs.readFileSync(path.join(process.cwd(), 'worker-modules', '08j-3-tma-js-admin-history-tools.js'), 'utf8');
+
+  assert.ok(
+    syncSrc.includes('deriveR2SnapshotPaths') &&
+      syncSrc.includes('verifyR2SnapshotManifest') &&
+      syncSrc.includes("credentials: 'omit'") &&
+      syncSrc.includes("mode: 'cors'") &&
+      syncSrc.includes("tp:v1-catalog-chunk-ready") &&
+      syncSrc.includes("Tippe unten auf Teilen → „Zum Home-Bildschirm“, damit dein Zugang dauerhaft gespeichert bleibt."),
+    'teleport-catalog-sync.ts must implement 0-Worker R2 3-tier snapshot sync with CORS credentials:omit, Ed25519 manifest verify, chunk-ready event, and iOS hint'
+  );
+
+  assert.ok(
+    krSrc.includes('TP_DEV_AUTH_V1') &&
+      krSrc.includes('signK2DeviceEncBind') &&
+      krSrc.includes('verifyKeyringPersistedReadback') &&
+      krSrc.includes("tp_rec_b") &&
+      krSrc.includes('tryAutoHealFromTelegramTwoVault') &&
+      krSrc.includes('BroadcastChannel'),
+    'teleport-keyring.ts must support pure-browser Ed25519 auth, K2 TP_ENC_BIND, readback-before-ack, Telegram CloudStorage tp_rec_b recovery, and BroadcastChannel sync'
+  );
+
+  for (const [label, src] of [
+    ['08c-1', mod08c1],
+    ['08c-2', mod08c2],
+    ['08c-3', mod08c3],
+    ['08j-3', mod08j3],
+  ] as const) {
+    assert.ok(
+      !/\.(innerHTML|outerHTML|insertAdjacentHTML)\b|document\.write\b/.test(src),
+      `${label} must not use innerHTML/outerHTML/insertAdjacentHTML/document.write`
+    );
+  }
+
+  assert.ok(mod08b3.includes('id="tpHeaderVipBadge"'), '08b-3 must include #tpHeaderVipBadge in header');
+  assert.ok(mod08b1.includes('.tp-header-vip-badge') && mod08b1.includes('.tp-k3-welcome-card'), '08b-1 must include K3 onboarding and VIP badge styles');
+  assert.ok(
+    mod08c1.includes('Du wurdest als ★ VIP zu TelePort eingeladen') &&
+      mod08c1.includes('Mein VIP-Kino jetzt starten') &&
+      mod08c1.includes('Lade VIP-Katalog im Turbo-Modus: Paket ') &&
+      mod08c1.includes('Für Techniker: Diagnose'),
+    '08c-1 must render K3 calm Welcome Card, Turbo progress copy, and collapsed bottom diagnostics title'
+  );
+  assert.ok(
+    mod08c2.includes('mountK3VipOnboardingBannerClient') &&
+      mod08c2.includes('tp:v1-catalog-chunk-ready') &&
+      mod08c2.includes('Dein VIP-Kino wurde automatisch wiederhergestellt ✓'),
+    '08c-2 must mount K3 pure-DOM onboarding banner, render Paket-1 titles, and handle recovery toast'
+  );
+  assert.ok(mod08c3.includes('r2_snapshot_public_url'), '08c-3 must mirror r2_snapshot_public_url from /api/tma/vault/config');
+  assert.ok(
+    mod08j3.includes('peekPendingMagicLinkFromLocation') && mod08j3.includes('tryAutoHealFromTelegramTwoVault'),
+    '08j-3 must peek magic links without blind redeem and trigger Telegram 2-vault auto-recovery'
+  );
+
+  console.log('✓ Item 24: K3 Onboarding, 0-Worker R2 3-Tier Snapshot Sync, 2-Vault Recovery & Pure-DOM Guards verified');
+}
+
+async function testItem25K4R2SnapshotExporterAndVipCockpitHardening(): Promise<void> {
+  const cryptoMod = await import('../src/crypto/teleport-crypto');
+  const cryptoV2Mod = await import('../src/crypto/teleport-crypto-v2');
+  const exporterMod = await import('./export-catalog-snapshot');
+  const adminOpsMod = await import('./admin-ops');
+
+  const tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), 'tp-k4-test-'));
+  try {
+    // 25.1: 0-Worker-R2 Snapshot Exporter (HKDF obfuscated paths, Ed25519 manifest signature, chunk-first atomic upload order)
+    const vaultDir = path.join(tmpBase, 'vault');
+    const outDir = path.join(tmpBase, 'r2-out');
+    fs.mkdirSync(vaultDir, { recursive: true, mode: 0o700 });
+
+    const appKey32 = cryptoMod.randomBytes(32);
+    const adminKp = cryptoMod.generateEd25519Keypair();
+    fs.writeFileSync(path.join(vaultDir, 'live_app_key.key'), `${cryptoV2Mod.bytesToBase64Url(appKey32)}\n`, { mode: 0o600 });
+    fs.writeFileSync(path.join(vaultDir, 'admin_ed25519_private.key'), `${cryptoV2Mod.bytesToBase64Url(adminKp.privateKeyBytes)}\n`, { mode: 0o600 });
+    fs.writeFileSync(path.join(vaultDir, 'admin_ed25519_public.key'), `${adminKp.publicKeyB64u}\n`, { mode: 0o600 });
+
+    const ndjsonPath = path.join(tmpBase, 'catalog.ndjson');
+    const sampleItems = Array.from({ length: 260 }, (_, idx) => ({
+      tmdb_id: 500 + idx,
+      media_type: idx % 5 === 0 ? 'tv' : 'movie',
+      title: `K4 Test Title ${idx + 1}`,
+      year: 2000 + (idx % 25),
+      genres: [18],
+    }));
+    fs.writeFileSync(ndjsonPath, sampleItems.map((it) => JSON.stringify(it)).join('\n') + '\n', 'utf8');
+
+    const expRes = await exporterMod.exportCatalogSnapshotR2({
+      inputPath: ndjsonPath,
+      outDir,
+      appKeyFile: path.join(vaultDir, 'live_app_key.key'),
+      adminKeyFile: path.join(vaultDir, 'admin_ed25519_private.key'),
+      keyVersion: 3,
+      snapshotRevisionId: 777,
+      dbEpochId: 'ep_k4_test',
+      itemsPerPart: 250, // Force 2 chunks (250 + 10 items) to verify multi-chunk ordering
+      target: 'r2',
+    });
+
+    assert.strictEqual(expRes.target, 'r2');
+    assert.strictEqual(expRes.manifest.snapshot_rev, 777);
+    assert.strictEqual(expRes.manifest.key_version, 3);
+    assert.strictEqual(expRes.manifest.chunks.length, 2, '260 items with itemsPerPart=250 must yield 2 chunks');
+    assert.strictEqual(expRes.manifest.total_items, 260);
+
+    const expectedPaths = await cryptoV2Mod.deriveR2SnapshotPaths(appKey32, 777);
+    assert.strictEqual(expRes.r2Paths.manifestPath, expectedPaths.manifestPath, 'Manifest path must match HKDF deriveR2SnapshotPaths');
+    assert.strictEqual(expRes.r2Paths.chunkPrefix, expectedPaths.chunkPrefix, 'Chunk prefix must match HKDF deriveR2SnapshotPaths');
+    assert.strictEqual(expRes.manifest.chunk_prefix, expectedPaths.chunkPrefix);
+
+    const sigOk = cryptoV2Mod.verifyR2SnapshotManifest(expRes.manifest, adminKp.publicKeyB64u);
+    assert.strictEqual(sigOk, true, 'Exported R2 manifest Ed25519 signature must verify cleanly');
+    const tamperedManifest = { ...expRes.manifest, snapshot_rev: 778 };
+    assert.strictEqual(
+      cryptoV2Mod.verifyR2SnapshotManifest(tamperedManifest, adminKp.publicKeyB64u),
+      false,
+      'Tampered R2 manifest must fail Ed25519 verification'
+    );
+
+    const uploadPhases: string[] = [];
+    const upRes = exporterMod.uploadSnapshotDirToWranglerR2(
+      outDir,
+      expRes.manifest,
+      expRes.r2Paths,
+      'teleport-snapshots',
+      {
+        dryRun: true,
+        onProgress: (ev) => uploadPhases.push(`${ev.phase}:${ev.current}/${ev.total}`),
+      }
+    );
+    assert.strictEqual(upRes.uploadedChunks.length, 2);
+    assert.strictEqual(upRes.manifestPath, expectedPaths.manifestPath);
+    assert.strictEqual(upRes.manifestUploaded, true);
+    assert.deepStrictEqual(
+      uploadPhases,
+      ['upload_chunk:1/2', 'upload_chunk:2/2', 'upload_manifest:2/2'],
+      'Atomic R2 upload must upload ALL chunks before publishing tp-snap-manifest.json'
+    );
+    assert.throws(
+      () => exporterMod.validateR2BucketName('bad/bucket;rm -rf'),
+      /INVALID_R2_BUCKET_NAME/,
+      'Bucket name validator must reject shell/path injection characters'
+    );
+
+    // 25.2: Independent X25519 Admin Escrow Keypair (Ed25519 != X25519 separation, 0600 permissions)
+    const escrow1 = adminOpsMod.ensureAdminEscrowKeypair(vaultDir);
+    assert.strictEqual(escrow1.created, true);
+    assert.notStrictEqual(escrow1.publicKeyB64u, adminKp.publicKeyB64u, 'Admin Escrow X25519 key must be separate from Admin Ed25519 key');
+    const privMode = fs.statSync(escrow1.privateKeyFile).mode & 0o777;
+    assert.strictEqual(privMode, 0o600, 'admin_escrow_x25519_private.key must have 0600 permissions');
+    const escrow2 = adminOpsMod.ensureAdminEscrowKeypair(vaultDir);
+    assert.strictEqual(escrow2.created, false);
+    assert.strictEqual(escrow2.publicKeyB64u, escrow1.publicKeyB64u);
+
+    // 25.3: K2 TP_ENC_BIND verification & Live-Pairing Welcome Envelope round-trip (matches teleport-keyring.ts)
+    const devEdKp = cryptoMod.generateEd25519Keypair();
+    const devXKp = cryptoMod.generateX25519Keypair();
+    const devId = 'dev_k4_tv_01';
+    const k2BindMsg = cryptoV2Mod.utf8ToBytes(`TP_ENC_BIND\n${devId}\n${devXKp.publicKeyB64u}\n${devEdKp.publicKeyB64u}`);
+    const k2BindSig = cryptoV2Mod.bytesToBase64Url(cryptoV2Mod.ed25519SignRaw(devEdKp.privateKeyBytes, k2BindMsg));
+    assert.strictEqual(
+      adminOpsMod.verifyK2DeviceEncKeyBindSig({
+        deviceId: devId,
+        devicePubKeyB64u: devEdKp.publicKeyB64u,
+        encPubKeyB64u: devXKp.publicKeyB64u,
+        encKeySigB64u: k2BindSig,
+      }),
+      true,
+      'verifyK2DeviceEncKeyBindSig must accept valid K2 3-part signature'
+    );
+    assert.strictEqual(
+      adminOpsMod.verifyK2DeviceEncKeyBindSig({
+        deviceId: 'dev_tampered',
+        devicePubKeyB64u: devEdKp.publicKeyB64u,
+        encPubKeyB64u: devXKp.publicKeyB64u,
+        encKeySigB64u: k2BindSig,
+      }),
+      false,
+      'verifyK2DeviceEncKeyBindSig must reject device_id mismatch'
+    );
+
+    const welcomePayload: import('../src/crypto/teleport-crypto-v2').WelcomeEnvelopePayloadV1 = {
+      schema: 1,
+      role: 'vip',
+      device_tier: 'leaf',
+      admin_ed25519_pubkey: adminKp.publicKeyB64u,
+      admin_escrow_x25519_pubkey: escrow1.publicKeyB64u,
+      active_app_key_version: 1,
+      app_keys: { '1': cryptoV2Mod.bytesToBase64Url(appKey32) },
+      user_key_b64u: cryptoV2Mod.bytesToBase64Url(cryptoMod.randomBytes(32)),
+      r2_snapshot_public_url: 'https://pub-k4test.r2.dev',
+    };
+    const sealedLive = await adminOpsMod.sealLivePairingWelcomeEnvelope({
+      payload: welcomePayload,
+      recipientEncPubB64u: devXKp.publicKeyB64u,
+      ticketCode: '482913',
+      deviceId: devId,
+    });
+    const rawSealed = cryptoV2Mod.base64UrlToBytes(sealedLive);
+    assert.strictEqual(rawSealed[0], 0x02, 'Sealed live-pairing envelope must start with version byte 0x02');
+    const ephPub = rawSealed.subarray(1, 33);
+    const salt16 = rawSealed.subarray(33, 49);
+    const nonce12 = rawSealed.subarray(49, 61);
+    const kcommit16 = rawSealed.subarray(61, 77);
+    const ctWithTag = rawSealed.subarray(77);
+    const shared = cryptoV2Mod.computeX25519SharedSecretStrict(devXKp.privateKeyBytes, ephPub);
+    const info = `teleport:v1:live-welcome:482913:${devId}`;
+    const derived = await cryptoV2Mod.hkdfSha256(shared, salt16, cryptoV2Mod.utf8ToBytes(info), 48);
+    assert.deepStrictEqual(Array.from(derived.subarray(32, 48)), Array.from(kcommit16), 'KCOMMIT16 must match');
+    const ptPadded = await cryptoV2Mod.decryptGcmV2Raw(derived.slice(0, 32), nonce12, info, ctWithTag);
+    const decodedWelcome = JSON.parse(
+      new TextDecoder().decode(cryptoV2Mod.unpackBucketPaddedDeflate(ptPadded, cryptoV2Mod.BUCKET_SIZE_CATALOG, 65536))
+    );
+    assert.strictEqual(decodedWelcome.role, 'vip');
+    assert.strictEqual(decodedWelcome.r2_snapshot_public_url, 'https://pub-k4test.r2.dev');
+    assert.strictEqual(decodedWelcome.app_keys['1'], cryptoV2Mod.bytesToBase64Url(appKey32));
+
+    // 25.4: Printable VIP Club Card HTML (85.6 × 54 mm, pure-TS vector SVG QR, strict HTML XSS escaping)
+    const clubHtml = adminOpsMod.renderPrintableClubCardHtml({
+      card_id: 'cc_k4_test0001',
+      fallback_card_id: 'cc_k4_test0001_fb',
+      name: 'Oma <script>alert("xss")</script>',
+      user_hash: 'u_k4_oma',
+      device_tier: 'leaf',
+      status: 'active',
+      worker_origin: 'https://kino.example.org',
+      qr_fragment_url: 'https://kino.example.org/#card=cc_k4_test0001.secretPayloadExample',
+      payload_string: 'card=cc_k4_test0001.secretPayloadExample',
+      fallback_code16: 'ABCD-2345-6789-EFGH',
+      fallback_payload_string: 'inv=cc_k4_test0001_fb.ABCD23456789EFGH',
+      created_at_ms: Date.now(),
+    });
+    assert.ok(clubHtml.includes('85.6mm') && clubHtml.includes('54mm'), 'Club card HTML must render credit-card 85.6mm x 54mm layout');
+    assert.ok(clubHtml.includes('<svg ') && clubHtml.includes('shape-rendering="crispEdges"'), 'Club card HTML must embed pure-TS vector SVG QR');
+    assert.ok(clubHtml.includes('ABCD-2345-6789-EFGH'), 'Club card HTML must show 16-char fallback code');
+    assert.ok(!clubHtml.includes('<script>alert("xss")</script>'), 'Club card HTML must strictly escape XSS in holder name');
+    assert.ok(clubHtml.includes('&lt;script&gt;alert(&quot;xss&quot;)&lt;/script&gt;'), 'Escaped holder name must be present');
+
+    // 25.5: Static Audit of Setup Studio Flatpak (0-Worker R2 Migration, 1-Click VIP Key Cockpit, GLib escaping, no-secret-log)
+    const studioSrc = fs.readFileSync(
+      path.join(process.cwd(), 'tools', 'teleport-setup-flatpak', 'app', 'teleport_setup_studio.py'),
+      'utf8'
+    );
+    for (const token of [
+      '0-Worker R2-Snapshot packen & hochladen',
+      '0-Worker R2 aktiv · Rev ',
+      'Fallback: Workers Static Assets',
+      'Neue ★ VIP-Einladung erstellen',
+      'Für WhatsApp / SMS / Browser kopieren',
+      'Für Telegram kopieren',
+      'Einladung sofort abbrechen',
+      'Symbole stimmen — als ★ VIP freigeben',
+      'Älteres Gerät gleichzeitig abmelden',
+      'Merkliste & ‚Weiter schauen‘ wiederherstellen (Treuhänder)',
+      'TelePort ★ VIP-Clubkarte',
+      'Karte sperren',
+      'rotate-keyring-epoch',
+      '★ VIP',
+      'GLib.markup_escape_text',
+      'log_output=False',
+      'r2_snapshot_bucket',
+      'r2_snapshot_public_url',
+    ]) {
+      assert.ok(studioSrc.includes(token), `Setup Studio Flatpak must include K4 element: ${token}`);
+    }
+  } finally {
+    fs.rmSync(tmpBase, { recursive: true, force: true });
+  }
+
+  console.log('✓ Item 25: K4 0-Worker-R2 Snapshot Exporter, Admin Escrow, Live-Pairing Seal, Printable VIP Club Card & Setup Studio Cockpit verified');
+}
+
+async function testItem26K6ChaosRecoveryCrossLangAndSecurityAudit(): Promise<void> {
+  // 26.1: Live Cross-Language Parity TS <-> Kotlin (32 SAS symbols, Vector G, Vector J, R2 paths & Ed25519 manifest sig)
+  const ktCryptoSrc = fs.readFileSync(
+    path.join(process.cwd(), 'android-app/app/src/main/java/com/teleport/app/TeleportCryptoV2.kt'),
+    'utf8'
+  );
+  const ktCryptoTestSrc = fs.readFileSync(
+    path.join(process.cwd(), 'android-app/app/src/test/java/com/teleport/app/TeleportCryptoV2Test.kt'),
+    'utf8'
+  );
+  const ktCatalogDbSrc = fs.readFileSync(
+    path.join(process.cwd(), 'android-app/app/src/main/java/com/teleport/app/TeleportLocalCatalogDb.kt'),
+    'utf8'
+  );
+
+  assert.equal(VISUAL_SAS_SYMBOLS_32.length, 32, 'TS VISUAL_SAS_SYMBOLS_32 must contain exactly 32 symbols');
+  for (const entry of VISUAL_SAS_SYMBOLS_32) {
+    const wordDe = entry.label.replace(entry.emoji, '').trim();
+    assert.ok(
+      ktCryptoSrc.includes(`"${entry.emoji}"`) && ktCryptoSrc.includes(`"${wordDe}"`),
+      `Kotlin TeleportCryptoV2.kt must match TS SAS symbol: ${entry.emoji} / ${wordDe}`
+    );
+  }
+  for (const domainLabel of [
+    'TP_WELCOME_ENC_V1',
+    'TP_WELCOME_CLAIM_V1',
+    'TP_WELCOME_AAD_V1',
+    'TP_CLUBCARD_ENC_V1',
+    'TP_CLUBCARD_CLAIM_V1',
+    'TP_R2_SNAP_V1',
+  ]) {
+    assert.ok(ktCryptoSrc.includes(domainLabel), `Kotlin TeleportCryptoV2.kt missing domain label: ${domainLabel}`);
+  }
+
+  // Live TS computation of Golden Vectors G, J, and R2 Manifest -> assert exact match in Kotlin TeleportCryptoV2Test.kt
+  const sas1 = await deriveVisualSas3('TELEPORT_SAS_K1_TEST');
+  assert.equal(sas1.display, '⭐ Stern · 🚀 Rakete · 🚂 Zug');
+  assert.ok(ktCryptoTestSrc.includes(sas1.display), 'Kotlin test must pin exact Vector G display 1');
+  const sas2 = await deriveVisualSas3(hexToBytes('000102030405060708090a0b0c0d0e0f'));
+  assert.equal(sas2.display, '🎁 Geschenk · 🌻 Blume · 🌲 Baum');
+  assert.ok(ktCryptoTestSrc.includes(sas2.display), 'Kotlin test must pin exact Vector G display 2');
+
+  const secret32 = hexToBytes('808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f');
+  const parsed256 = parseClubCardPayloadV1(`TPCARD1:cc_k1_vector_01.${bytesToBase64Url(secret32)}`);
+  assert.equal(parsed256.mode, 'secret256');
+  const card256Mat = await deriveClubCardKeysV1({
+    cardId: parsed256.cardId,
+    mode: 'secret256',
+    secret32: parsed256.secret32!,
+  });
+  const card256EncHex = Buffer.from(card256Mat.encKey).toString('hex');
+  assert.ok(ktCryptoTestSrc.includes(card256EncHex), 'Kotlin Vector J 256-bit encKey must match live TS');
+  assert.ok(ktCryptoTestSrc.includes(card256Mat.claimTokenHashB64u), 'Kotlin Vector J 256-bit claimTokenHash must match live TS');
+
+  const parsed16 = parseClubCardPayloadV1('https://kino.example.com/app#card=TPCARD1:cc_k1_vector_02.04HM-ASW9-NF6Y-Y093');
+  assert.equal(parsed16.mode, 'code16');
+  const card16Mat = await deriveClubCardKeysV1({
+    cardId: parsed16.cardId,
+    mode: 'code16',
+    code16: parsed16.code16Normalized!,
+  });
+  const card16EncHex = Buffer.from(card16Mat.encKey).toString('hex');
+  assert.ok(ktCryptoTestSrc.includes(card16EncHex), 'Kotlin Vector J 16-char encKey must match live TS');
+  assert.ok(ktCryptoTestSrc.includes(card16Mat.claimTokenHashB64u), 'Kotlin Vector J 16-char claimTokenHash must match live TS');
+
+  const appKeyV1 = new Uint8Array(32).map((_, i) => (i + 71) & 0xff);
+  const adminSeed = new Uint8Array(32).map((_, i) => (i + 31) & 0xff);
+  const adminPub = bytesToBase64Url(deriveEd25519PublicKeyRaw(adminSeed));
+  const r2Paths = await deriveR2SnapshotPaths(appKeyV1, 42);
+  assert.ok(ktCryptoTestSrc.includes(r2Paths.manifestPath), 'Kotlin R2 manifestPath must match live TS');
+  assert.ok(ktCryptoTestSrc.includes(r2Paths.chunkPrefix), 'Kotlin R2 chunkPrefix must match live TS');
+  const chunkSha = bytesToBase64Url(new Uint8Array(await webcrypto.subtle.digest('SHA-256', new TextEncoder().encode('chunk-data'))));
+  const signedR2 = signR2SnapshotManifest(
+    {
+      snapshot_rev: 42,
+      key_version: 1,
+      chunk_prefix: r2Paths.chunkPrefix,
+      db_epoch_id: 'ep_r2_test',
+      total_items: 1200,
+      created_at_ms: 1730000000000,
+      chunks: [{ file: 'tp-snap-0001.bin', sha256_b64u: chunkSha, bytes: 4096, count: 1200 }],
+    },
+    adminSeed
+  );
+  assert.equal(verifyR2SnapshotManifest(signedR2, adminPub), true);
+  assert.ok(ktCryptoTestSrc.includes(signedR2.admin_sig_b64u), 'Kotlin R2 Ed25519 manifest signature must match live TS');
+
+  // Verify Kotlin & TS both support multi-version R2 manifest probing (v1 R2 snapshot + v2 rotated keyring)
+  assert.ok(
+    ktCatalogDbSrc.includes('candidateVersions') && ktCatalogDbSrc.includes('.take(5)'),
+    'Kotlin TeleportLocalCatalogDb.kt must probe candidate keyring versions for v1 R2 + v2 keyring coexistence'
+  );
+
+  // 26.2: Live Runtime Test of 2-Vault Self-Healing in TelePortClientKeyring (empty local storage + CloudStorage partB + D1 partA)
+  const prevWindow = (globalThis as Record<string, unknown>).window;
+  const prevFetch = globalThis.fetch;
+  try {
+    const healUserHash = 'u_k6_selfheal_01';
+    const healKeyV1 = new Uint8Array(32).map((_, i) => ((0x19 + i * 5) & 0xff) || 3);
+    const healKeyV2 = new Uint8Array(32).map((_, i) => ((0x2a + i * 7) & 0xff) || 4);
+    const healUserKey = new Uint8Array(32).map((_, i) => ((0x3b + i * 9) & 0xff) || 5);
+    const healEscrowKp = generateAdminEscrowX25519KeyPair();
+    const healSplit = splitRecoverySecret2of2();
+    const sealedRec = await sealRecoveryVaultV1({
+      recoverySecret32: healSplit.secret,
+      userHash: healUserHash,
+      vaultVersion: 1,
+      payload: {
+        schema: 1,
+        app_keys: {
+          '1': bytesToBase64Url(healKeyV1),
+          '2': bytesToBase64Url(healKeyV2),
+        },
+        active_app_key_version: 2,
+        user_key_b64u: bytesToBase64Url(healUserKey),
+        admin_ed25519_pubkey: adminPub,
+        admin_escrow_x25519_pubkey: healEscrowKp.publicKeyB64u,
+        created_at: Date.now(),
+      },
+    });
+
+    const cloudStore = new Map<string, string>([[TP_TG_RECOVERY_PART_B_SLOT, healSplit.partBB64u]]);
+    const dispatchedEvents: string[] = [];
+    (globalThis as Record<string, unknown>).window = {
+      location: { origin: 'https://kino.example.org', hash: '', pathname: '/app', search: '' },
+      dispatchEvent: (ev: { type?: string }) => {
+        if (ev?.type) dispatchedEvents.push(ev.type);
+        return true;
+      },
+      Telegram: {
+        WebApp: {
+          CloudStorage: {
+            getItem: (key: string, cb: (err: unknown, val?: string) => void) => cb(null, cloudStore.get(key) || ''),
+            setItem: (key: string, val: string, cb?: (err: unknown, stored?: boolean) => void) => {
+              cloudStore.set(key, val);
+              cb?.(null, true);
+            },
+            removeItem: (key: string, cb?: (err: unknown, removed?: boolean) => void) => {
+              cloudStore.delete(key);
+              cb?.(null, true);
+            },
+          },
+        },
+      },
+    };
+
+    const freshKeyring = new TelePortClientKeyring();
+    await freshKeyring.init();
+    assert.equal(freshKeyring.hasLiveAppKey(), false, 'Fresh wiped keyring must start with 0 app keys');
+
+    (freshKeyring as unknown as { fetchWithKeyringAuth: (url: string, init?: RequestInit) => Promise<Response> }).fetchWithKeyringAuth =
+      async (url: string) => {
+        if (url === '/api/v1/recovery/part-a') {
+          return new Response(
+            JSON.stringify({
+              ok: true,
+              user_hash: healUserHash,
+              part_a_b64u: healSplit.partAB64u,
+              vault_envelope_b64u: sealedRec.envelopeB64u,
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+        return new Response(JSON.stringify({ ok: false }), { status: 404 });
+      };
+
+    const healRes = await freshKeyring.tryAutoHealFromTelegramTwoVault(true);
+    assert.ok(healRes && healRes.ok, '2-Vault Self-Healing must automatically restore VIP access');
+    assert.equal(healRes.source, 'recovery_2vault');
+    assert.equal(healRes.is_vip, true);
+    assert.equal(healRes.highestKeyVersion, 2);
+    assert.equal(freshKeyring.hasLiveAppKey(), true);
+    const restoredMap = freshKeyring.getKeyringMap();
+    assert.ok(restoredMap && restoredMap.hasVersion(1) && restoredMap.hasVersion(2), 'Restored keyring must hold both v1 and v2');
+    assert.equal(restoredMap.activeVersion, 2);
+    assert.deepEqual(Array.from(restoredMap.getKey(1)), Array.from(healKeyV1));
+    assert.deepEqual(Array.from(restoredMap.getKey(2)), Array.from(healKeyV2));
+    assert.ok(dispatchedEvents.includes('tp:v1-recovery-auto-healed'), 'Must emit tp:v1-recovery-auto-healed event');
+  } finally {
+    if (prevWindow === undefined) {
+      delete (globalThis as Record<string, unknown>).window;
+    } else {
+      (globalThis as Record<string, unknown>).window = prevWindow;
+    }
+    globalThis.fetch = prevFetch;
+  }
+
+  // 26.3: K2–K5 Security Audit (Zero innerHTML in K3 Web/TMA, Zero #inv= in fetch/logs, WeakMap D1 init, Zero Android Log.d leaks)
+  const noInnerHtmlFiles = [
+    'src/crypto/teleport-keyring.ts',
+    'src/catalog/teleport-catalog-sync.ts',
+    'worker-modules/08c-1-tma-js-bootstrap-state-keyring.js',
+    'worker-modules/08c-3-tma-js-vault-auth-profiles.js',
+    'worker-modules/08c-4-tma-js-account-2fa-pairing.js',
+  ];
+  for (const rel of noInnerHtmlFiles) {
+    const src = fs.readFileSync(path.join(process.cwd(), rel), 'utf8');
+    assert.ok(
+      !/\.(innerHTML|outerHTML)\b|\binsertAdjacentHTML\b|\bdocument\.write\b/.test(src),
+      `Security Audit failed: Forbidden raw HTML sink found in ${rel}`
+    );
+    assert.ok(
+      !/console\.(log|info|debug|warn|error)\([^)]*(#inv=|#card=|claim_token|user_psk|live_app_key)/i.test(src),
+      `Security Audit failed: Potential secret/fragment console log in ${rel}`
+    );
+  }
+
+  const k5AndroidFiles = [
+    'android-app/app/src/main/java/com/teleport/app/TeleportCryptoV2.kt',
+    'android-app/app/src/main/java/com/teleport/app/TeleportKeystoreVault.kt',
+    'android-app/app/src/main/java/com/teleport/app/TeleportAuthClient.kt',
+    'android-app/app/src/main/java/com/teleport/app/TeleportLocalCatalogDb.kt',
+    'android-app/app/src/main/java/com/teleport/app/MainActivityOnboardingAndSetup.kt',
+  ];
+  for (const rel of k5AndroidFiles) {
+    const src = fs.readFileSync(path.join(process.cwd(), rel), 'utf8');
+    assert.ok(
+      !/android\.util\.Log\.(d|v|i|w|e)\([^)]*(#inv=|#card=|app_key|user_psk|user_key|claim_token)/i.test(src),
+      `Android Security Audit failed: Potential secret log in ${rel}`
+    );
+  }
+
+  const d1DbSrc = fs.readFileSync(path.join(process.cwd(), 'worker-modules/04-d1-database.js'), 'utf8');
+  assert.ok(d1DbSrc.includes('new WeakMap()'), '04-d1-database.js must retain WeakMap schema init cache');
+
+  console.log('✓ Item 26: K6 Cross-Language TS↔Kotlin Parity, Live 2-Vault Self-Healing & K2–K5 Security Audit verified');
+}
+
 async function main(): Promise<void> {
   await testCrossChunkAes256CtrTs();
   await testServiceWorkerCrossChunkAndSafari206Probe();
@@ -9504,6 +10112,9 @@ async function main(): Promise<void> {
   await testItem21LogoutAndFullSessionResetHardening();
   await testItem22AutoPskBindingAndNoPskSelfHeal();
   await testItem23CatalogKeyVipAutomaticGrantAndRevocation();
+  await testItem24K3OnboardingR2TurboAndRecoveryHardening();
+  await testItem25K4R2SnapshotExporterAndVipCockpitHardening();
+  await testItem26K6ChaosRecoveryCrossLangAndSecurityAudit();
   console.log('ALL TELEPORT HARDENING TS TESTS PASSED');
 }
 

@@ -559,7 +559,8 @@ internal fun MainActivity.showD1WriteLimitExceededDialog() {
  */
 internal fun MainActivity.showNativeSasPairingOverlay(
     autoAdvanceToTdlibQr: Boolean = true,
-    autoAdvanceToInitialSync: Boolean = true
+    autoAdvanceToInitialSync: Boolean = true,
+    preferLegacyPhoneQr: Boolean = false
 ) {
     val origin = configuredServerOrigin
         ?: ServerConfigStore.extractOrigin(ServerConfigStore.getActiveUrl(this))
@@ -569,6 +570,16 @@ internal fun MainActivity.showNativeSasPairingOverlay(
     }
     configuredServerOrigin = origin
 
+    val isTv = ServerConfigStore.isTvPlatform(platformName)
+    if (isTv && !preferLegacyPhoneQr) {
+        showNativeTvLivePairingOverlay(
+            origin = origin,
+            autoAdvanceToTdlibQr = autoAdvanceToTdlibQr,
+            autoAdvanceToInitialSync = autoAdvanceToInitialSync
+        )
+        return
+    }
+
     rememberFocusBeforeNativeOverlay()
     pairingPollJob?.cancel()
     setupOverlay.visibility = View.GONE
@@ -577,8 +588,6 @@ internal fun MainActivity.showNativeSasPairingOverlay(
     updateSensitiveOverlayFlagSecure()
     updateKeepScreenOnFlag()
     updateStatusBarVisibility()
-
-    val isTv = ServerConfigStore.isTvPlatform(platformName)
     val outer = LinearLayout(this).apply {
         orientation = LinearLayout.VERTICAL
         gravity = Gravity.CENTER
@@ -911,52 +920,420 @@ internal fun MainActivity.showNativeSasPairingOverlay(
 }
 
 /**
- * Android Mobile only (`!isTvPlatform()`): FLAG_SECURE dialog to paste a `TPKEY1:...`
- * invite code or `#tp_invite=TPKEY1:...` PWA link. Strictly disabled on Fire TV Leaf devices.
+ * Fire TV / Android TV 10-Foot Fullscreen Live-Pairing (5% overscan, 3-meter legibility):
+ * - Left: 6 giant monospace digits (`482 917`) + 3 large everyday symbols with German words (`☀️ Sonne · 🚲 Fahrrad · 🌲 Baum`)
+ * - Right: Large QR code (`220dp`)
+ * - Bottom: Single calm sentence + D-Pad focusable controls (TV stays strictly Leaf `0x01`, NEVER stores `user_psk`).
+ */
+internal fun MainActivity.showNativeTvLivePairingOverlay(
+    origin: String,
+    autoAdvanceToTdlibQr: Boolean = true,
+    autoAdvanceToInitialSync: Boolean = true
+) {
+    rememberFocusBeforeNativeOverlay()
+    pairingPollJob?.cancel()
+    setupOverlay.visibility = View.GONE
+    pairingOverlay.removeAllViews()
+    pairingOverlay.visibility = View.VISIBLE
+    updateSensitiveOverlayFlagSecure()
+    updateKeepScreenOnFlag()
+    updateStatusBarVisibility()
+
+    val tvOverscanV = (resources.displayMetrics.heightPixels * 0.05f).toInt().coerceAtLeast(dp(24))
+    val tvOverscanH = (resources.displayMetrics.widthPixels * 0.05f).toInt().coerceAtLeast(dp(28))
+    val outer = LinearLayout(this).apply {
+        orientation = LinearLayout.VERTICAL
+        gravity = Gravity.CENTER
+        setPadding(tvOverscanH, tvOverscanV, tvOverscanH, tvOverscanV)
+        layoutParams = ViewGroup.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            ViewGroup.LayoutParams.WRAP_CONTENT
+        )
+    }
+
+    val card = LinearLayout(this).apply {
+        orientation = LinearLayout.VERTICAL
+        background = GradientDrawable().apply {
+            setColor(Color.parseColor("#0F172A"))
+            cornerRadius = dp(20).toFloat()
+            setStroke(dp(2), Color.parseColor("#38BDF8"))
+        }
+        setPadding(dp(28), dp(22), dp(28), dp(22))
+        layoutParams = LinearLayout.LayoutParams(
+            minOf(dp(860), (resources.displayMetrics.widthPixels * 0.90f).toInt()),
+            LinearLayout.LayoutParams.WRAP_CONTENT
+        )
+    }
+
+    val threeStepHeader = buildOnboardingThreeStepHeader(activeStep = 2)
+
+    val vipBadgeHeader = TextView(this).apply {
+        text = "★ VIP-Kino koppeln"
+        setTextColor(Color.parseColor("#FBBF24"))
+        textSize = 18f
+        typeface = Typeface.DEFAULT_BOLD
+        setPadding(0, dp(4), 0, dp(14))
+    }
+
+    val splitRow = LinearLayout(this).apply {
+        orientation = LinearLayout.HORIZONTAL
+        gravity = Gravity.CENTER_VERTICAL
+        background = GradientDrawable().apply {
+            setColor(Color.parseColor("#060A14"))
+            cornerRadius = dp(16).toFloat()
+            setStroke(dp(1), Color.parseColor("#1E3A8A"))
+        }
+        setPadding(dp(24), dp(20), dp(24), dp(20))
+    }
+
+    val leftCol = LinearLayout(this).apply {
+        orientation = LinearLayout.VERTICAL
+        gravity = Gravity.CENTER_VERTICAL
+        layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+            rightMargin = dp(24)
+        }
+    }
+
+    val digitsView = TextView(this).apply {
+        text = "··· ···"
+        setTextColor(Color.WHITE)
+        textSize = 52f
+        typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
+        letterSpacing = 0.12f
+        gravity = Gravity.CENTER
+        background = GradientDrawable().apply {
+            setColor(Color.parseColor("#111C33"))
+            cornerRadius = dp(14).toFloat()
+            setStroke(dp(2), Color.parseColor("#38BDF8"))
+        }
+        setPadding(dp(20), dp(14), dp(20), dp(14))
+    }
+
+    val sas3View = TextView(this).apply {
+        text = "Sicherheits-Symbole werden erzeugt …"
+        setTextColor(Color.WHITE)
+        textSize = 24f
+        typeface = Typeface.DEFAULT_BOLD
+        gravity = Gravity.CENTER
+        background = GradientDrawable().apply {
+            setColor(Color.parseColor("#064E3B"))
+            cornerRadius = dp(14).toFloat()
+            setStroke(dp(2), Color.parseColor("#34D399"))
+        }
+        setPadding(dp(16), dp(14), dp(16), dp(14))
+        layoutParams = LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply {
+            topMargin = dp(14)
+        }
+    }
+
+    val statusHintView = TextView(this).apply {
+        text = "Verbinde mit deinem Kino-Server …"
+        setTextColor(Color.parseColor("#38BDF8"))
+        textSize = 15f
+        setPadding(0, dp(12), 0, 0)
+    }
+
+    leftCol.addView(digitsView)
+    leftCol.addView(sas3View)
+    leftCol.addView(statusHintView)
+
+    val qrImageView = ImageView(this).apply {
+        setBackgroundColor(Color.WHITE)
+        setPadding(dp(10), dp(10), dp(10), dp(10))
+        layoutParams = LinearLayout.LayoutParams(dp(220), dp(220))
+    }
+
+    splitRow.addView(leftCol)
+    splitRow.addView(qrImageView)
+
+    val calmBottomSentence = TextView(this).apply {
+        text = "Sag diese 6 Zahlen kurz durch — danach startet dein ★ VIP-Kino automatisch"
+        setTextColor(Color.parseColor("#E2E8F0"))
+        textSize = 18f
+        typeface = Typeface.DEFAULT_BOLD
+        gravity = Gravity.CENTER
+        setPadding(0, dp(16), 0, dp(16))
+    }
+
+    val btnRow = LinearLayout(this).apply {
+        orientation = LinearLayout.HORIZONTAL
+        gravity = Gravity.CENTER
+    }
+    val btnLp = {
+        LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.WRAP_CONTENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply {
+            leftMargin = dp(8)
+            rightMargin = dp(8)
+        }
+    }
+
+    val refreshCodeBtn = createCinemaButton("Neuen Code erzeugen", primary = true) {
+        showNativeTvLivePairingOverlay(
+            origin = origin,
+            autoAdvanceToTdlibQr = autoAdvanceToTdlibQr,
+            autoAdvanceToInitialSync = autoAdvanceToInitialSync
+        )
+    }
+    val phoneQrFallbackBtn = createCinemaButton("Mit Smartphone-QR koppeln", primary = false) {
+        showNativeSasPairingOverlay(
+            autoAdvanceToTdlibQr = autoAdvanceToTdlibQr,
+            autoAdvanceToInitialSync = autoAdvanceToInitialSync,
+            preferLegacyPhoneQr = true
+        )
+    }
+    val serverStepBtn = createCinemaButton("Schritt 1: Server", primary = false) {
+        hidePairingOverlay()
+        showServerSetupScreen(canCancel = true)
+    }
+    val cancelBtn = createCinemaButton("Später", primary = false) {
+        hidePairingOverlay()
+    }
+
+    val tvButtons = listOf(refreshCodeBtn, phoneQrFallbackBtn, serverStepBtn, cancelBtn)
+    chainHorizontalFocusOrder(tvButtons)
+    tvButtons.forEach { btnRow.addView(it, btnLp()) }
+
+    card.addView(threeStepHeader)
+    card.addView(vipBadgeHeader)
+    card.addView(splitRow)
+    card.addView(calmBottomSentence)
+    card.addView(btnRow)
+    outer.addView(card)
+    pairingOverlay.addView(outer)
+    refreshCodeBtn.requestFocus()
+
+    pairingPollJob = activityScope.launch {
+        try {
+            val ticket = authClient.openLivePairingTicket(serverUrl = origin)
+            digitsView.text = ticket.formattedTicketCode
+            sas3View.text = ticket.visualSas3.display
+            statusHintView.setTextColor(Color.parseColor("#38BDF8"))
+            statusHintView.text = "Warte auf Bestätigung …"
+            val qrBmp = withContext(Dispatchers.Default) {
+                LanQrSetupServer.generateQrBitmap(ticket.qrUri, dp(220))
+            }
+            if (qrBmp != null) {
+                qrImageView.setImageBitmap(qrBmp)
+            }
+
+            while (isActive) {
+                delay(2500L)
+                when (val poll = authClient.pollLivePairingTicket(ticketCode = ticket.ticketCode, serverUrl = origin)) {
+                    is TeleportAuthClient.LivePairingPollState.Waiting -> {
+                        val remainSec = ((poll.expiresAtMs - System.currentTimeMillis()) / 1000L).coerceAtLeast(0L)
+                        statusHintView.setTextColor(Color.parseColor("#94A3B8"))
+                        statusHintView.text = if (remainSec > 0L) {
+                            "Warte auf Freigabe … (${remainSec / 60}:${String.format(java.util.Locale.US, "%02d", remainSec % 60)})"
+                        } else {
+                            "Warte auf Freigabe …"
+                        }
+                    }
+                    is TeleportAuthClient.LivePairingPollState.Approved -> {
+                        cachedPairedKeyringState = true
+                        cachedVipState = true
+                        refreshStatusBarPills()
+                        statusHintView.setTextColor(Color.parseColor("#34D399"))
+                        statusHintView.text = "★ VIP-Kino freigeschaltet! Starte Katalog …"
+                        delay(450L)
+                        hidePairingOverlay()
+                        if (autoAdvanceToInitialSync) {
+                            showInitialCatalogSyncOverlay(
+                                serverOrigin = origin,
+                                offerTdlibAfterSync = autoAdvanceToTdlibQr
+                            )
+                        } else {
+                            reloadOrLoadActiveUrl()
+                        }
+                        break
+                    }
+                    is TeleportAuthClient.LivePairingPollState.Expired -> {
+                        statusHintView.setTextColor(Color.parseColor("#F87171"))
+                        statusHintView.text = poll.reason
+                        refreshCodeBtn.requestFocus()
+                        break
+                    }
+                }
+            }
+        } catch (ce: kotlinx.coroutines.CancellationException) {
+            throw ce
+        } catch (e: Exception) {
+            val translated = TeleportErrorTranslator.translateThrowable(
+                throwable = e,
+                fallbackBotUsername = authClient.getCachedBotUsername()
+            )
+            statusHintView.setTextColor(Color.parseColor("#F87171"))
+            statusHintView.text = translated.userMessage
+            val handled = handleOnboardingTranslatedError(
+                translated = translated,
+                preferredOrigin = origin,
+                onAfterTofuReset = {
+                    showNativeTvLivePairingOverlay(
+                        origin = origin,
+                        autoAdvanceToTdlibQr = autoAdvanceToTdlibQr,
+                        autoAdvanceToInitialSync = autoAdvanceToInitialSync
+                    )
+                }
+            )
+            if (!handled) {
+                refreshCodeBtn.requestFocus()
+            }
+        }
+    }
+}
+
+/**
+ * Smartphone Magic-Link Shield (`#inv=<id>.<code16>` or `#card=<id>.<secret>`):
+ * NEVER blind-redeems when opening a link. Presents a calm welcome confirmation card with
+ * a single primary action button („Mein VIP-Kino jetzt starten“).
+ */
+internal fun MainActivity.showMagicLinkWelcomeConfirmDialog(magic: TeleportCryptoV2.PendingMagicLink) {
+    if (isTvPlatform()) return
+    val effectiveOrigin = configuredServerOrigin
+        ?: magic.originHint
+        ?: ServerConfigStore.extractOrigin(ServerConfigStore.getActiveUrl(this))
+
+    val titleText = if (magic.kind == "club_card") {
+        "★ VIP-Clubkarte erkannt"
+    } else {
+        "★ Willkommen im VIP-Kino"
+    }
+    val messageText = if (magic.kind == "club_card") {
+        "Deine persönliche VIP-Clubkarte ist bereit. Tippe auf den Button, um deinen Zugang sicher auf diesem Gerät zu aktivieren."
+    } else {
+        "Deine persönliche VIP-Einladung ist bereit. Tippe auf den Button, um dein privates Kino auf diesem Gerät zu starten."
+    }
+
+    val dialog = AlertDialog.Builder(this)
+        .setTitle(titleText)
+        .setMessage(messageText)
+        .setCancelable(true)
+        .setPositiveButton("Mein VIP-Kino jetzt starten") { _, _ ->
+            activityScope.launch {
+                try {
+                    if (magic.kind == "club_card") {
+                        authClient.redeemClubCard(
+                            rawCardInput = "TPCARD1:${magic.id}.${magic.secret}",
+                            serverUrl = effectiveOrigin
+                        )
+                    } else {
+                        authClient.redeemWelcomeInvite(
+                            inviteId = magic.id,
+                            code16 = magic.secret,
+                            serverUrl = effectiveOrigin
+                        )
+                    }
+                    val targetOrigin = effectiveOrigin ?: configuredServerOrigin
+                    if (!targetOrigin.isNullOrBlank()) {
+                        val saved = ServerConfigStore.saveActiveUrl(this@showMagicLinkWelcomeConfirmDialog, targetOrigin)
+                        if (!saved.isNullOrBlank()) {
+                            configuredServerOrigin = ServerConfigStore.extractOrigin(saved)
+                        }
+                    }
+                    cachedPairedKeyringState = true
+                    cachedVipState = true
+                    refreshStatusBarPills()
+                    hidePairingOverlay()
+                    Toast.makeText(
+                        this@showMagicLinkWelcomeConfirmDialog,
+                        "★ VIP-Kino erfolgreich aktiviert!",
+                        Toast.LENGTH_LONG
+                    ).show()
+                    val finalOrigin = configuredServerOrigin ?: targetOrigin
+                    if (!finalOrigin.isNullOrBlank()) {
+                        showInitialCatalogSyncOverlay(serverOrigin = finalOrigin, offerTdlibAfterSync = true)
+                    } else {
+                        reloadOrLoadActiveUrl()
+                    }
+                } catch (ce: kotlinx.coroutines.CancellationException) {
+                    throw ce
+                } catch (err: Exception) {
+                    val translated = TeleportErrorTranslator.translateThrowable(
+                        throwable = err,
+                        fallbackBotUsername = authClient.getCachedBotUsername()
+                    )
+                    val handled = handleOnboardingTranslatedError(
+                        translated = translated,
+                        preferredOrigin = effectiveOrigin
+                    )
+                    if (!handled) {
+                        Toast.makeText(
+                            this@showMagicLinkWelcomeConfirmDialog,
+                            translated.userMessage,
+                            Toast.LENGTH_LONG
+                        ).show()
+                    }
+                }
+            }
+        }
+        .setNegativeButton("Abbrechen", null)
+        .create()
+    dialog.window?.addFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE)
+    dialog.show()
+}
+
+/**
+ * Android Mobile only (`!isTvPlatform()`): FLAG_SECURE dialog for VIP Einladungslink,
+ * 16-Zeichen-Zugangscode, VIP-Clubkarte (`#card=...` / `TPCARD1:...`), or silent legacy `TPKEY1:`.
+ * Strictly disabled on Fire TV Leaf devices.
  */
 internal fun MainActivity.showNativeInviteCodeDialog(preferredOrigin: String? = null) {
     if (isTvPlatform()) {
         Toast.makeText(
             this,
-            "Fire TV nutzt QR-/SAS-Kopplung über dein Smartphone (kein TPKEY1 auf TV).",
+            "Am Fernseher bitte einfach die 6 Zahlen im Live-Pairing nutzen.",
             Toast.LENGTH_LONG
         ).show()
         return
     }
     val input = EditText(this).apply {
-        hint = "TPKEY1:... Code oder Einladungs-Link"
+        hint = "Einladungslink, VIP-Zugangscode oder Clubkarte"
         inputType = android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD
         setSingleLine(false)
         maxLines = 4
         setPadding(dp(16), dp(12), dp(16), dp(12))
     }
     val dialog = AlertDialog.Builder(this)
-        .setTitle("Einladungs-Schlüssel (TPKEY1)")
-        .setMessage("Füge den vom Admin erhaltenen TPKEY1-Code oder Link ein. Der Schlüssel bleibt ausschließlich im lokalen Hardware-Tresor.")
+        .setTitle("★ VIP-Zugang aktivieren")
+        .setMessage("Füge deinen persönlichen Einladungslink, Zugangscode oder deine VIP-Clubkarte ein. Dein Zugang wird sicher im geschützten Gerätespeicher abgelegt.")
         .setView(input)
-        .setPositiveButton("Prüfen & Speichern") { _, _ ->
+        .setPositiveButton("Mein VIP-Kino jetzt starten") { _, _ ->
             val rawCode = input.text?.toString()?.trim().orEmpty()
             input.text?.clear()
             if (rawCode.isBlank()) {
-                Toast.makeText(this, "Bitte einen gültigen TPKEY1-Code einfügen.", Toast.LENGTH_SHORT).show()
+                Toast.makeText(this, "Bitte einen gültigen Einladungslink oder Zugangscode einfügen.", Toast.LENGTH_SHORT).show()
                 return@setPositiveButton
             }
             activityScope.launch {
                 try {
-                    val res = authClient.importInviteBundleAndBootstrap(
+                    authClient.redeemAccessCodeSmart(
                         rawInput = rawCode,
                         serverUrl = preferredOrigin ?: configuredServerOrigin
                     )
-                    if (configuredServerOrigin.isNullOrBlank() && !res.workerOrigin.isNullOrBlank()) {
-                        val saved = ServerConfigStore.saveActiveUrl(this@showNativeInviteCodeDialog, res.workerOrigin)
+                    val magicOrigin = TeleportCryptoV2.parseMagicLinkFragment(rawCode)?.originHint
+                    if (configuredServerOrigin.isNullOrBlank() && !magicOrigin.isNullOrBlank()) {
+                        val saved = ServerConfigStore.saveActiveUrl(this@showNativeInviteCodeDialog, magicOrigin)
                         if (!saved.isNullOrBlank()) {
                             configuredServerOrigin = ServerConfigStore.extractOrigin(saved)
                         }
                     }
-                    Toast.makeText(this@showNativeInviteCodeDialog, res.message, Toast.LENGTH_LONG).show()
-                    if (res.hasLiveAppKey) {
-                        cachedPairedKeyringState = true
-                        hidePairingOverlay()
+                    cachedPairedKeyringState = true
+                    cachedVipState = true
+                    refreshStatusBarPills()
+                    hidePairingOverlay()
+                    Toast.makeText(
+                        this@showNativeInviteCodeDialog,
+                        "★ VIP-Kino erfolgreich aktiviert!",
+                        Toast.LENGTH_LONG
+                    ).show()
+                    val activeOrigin = configuredServerOrigin ?: preferredOrigin ?: magicOrigin
+                    if (!activeOrigin.isNullOrBlank()) {
+                        showInitialCatalogSyncOverlay(serverOrigin = activeOrigin, offerTdlibAfterSync = true)
+                    } else {
                         reloadOrLoadActiveUrl()
                     }
                 } catch (err: Exception) {
@@ -1517,15 +1894,22 @@ internal fun MainActivity.showInitialCatalogSyncOverlay(
                                 syncProgressBar.isIndeterminate = true
                                 percentBadgeView.text = "…"
                             }
-                            phaseLabelView.setTextColor(Color.parseColor("#38BDF8"))
-                            phaseLabelView.text = if (upd.hasMore) {
-                                "Synchronisiere Katalog …"
+                            if (upd.snapshotMode == "r2" && upd.totalChunks > 0) {
+                                phaseLabelView.setTextColor(Color.parseColor("#FBBF24"))
+                                phaseLabelView.text = "Lade VIP-Katalog im Turbo-Modus: Paket ${upd.chunkIndex} / ${upd.totalChunks} · ${pct ?: 0} %"
                             } else {
-                                "Schließe Indexierung ab …"
+                                phaseLabelView.setTextColor(Color.parseColor("#38BDF8"))
+                                phaseLabelView.text = if (upd.hasMore) {
+                                    "Synchronisiere Katalog …"
+                                } else {
+                                    "Schließe Indexierung ab …"
+                                }
                             }
                             val syncedFmt = formatCountDe(upd.syncedItemsCount)
                             val estTotal = lastKnownTotal
-                            counterDetailView.text = if (estTotal != null && estTotal > 0) {
+                            counterDetailView.text = if (upd.snapshotMode == "r2" && upd.totalChunks > 0) {
+                                "$syncedFmt Titel im Turbo-Modus gesichert · Paket ${upd.chunkIndex} / ${upd.totalChunks}"
+                            } else if (estTotal != null && estTotal > 0) {
                                 "$syncedFmt / ${formatCountDe(estTotal)} Titel lokal gesichert · Seite $totalPageNum"
                             } else {
                                 "$syncedFmt Titel lokal gesichert · Seite $totalPageNum"

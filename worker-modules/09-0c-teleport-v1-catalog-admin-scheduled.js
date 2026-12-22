@@ -669,6 +669,11 @@
         : String(env?.TMDB_BEARER_TOKEN || env?.TMDB_API_KEY || env?.TMDB_KEY || "").trim()
     );
 
+    const r2SnapshotPublicUrl =
+      typeof tpV1ResolveR2SnapshotPublicUrl === "function"
+        ? tpV1ResolveR2SnapshotPublicUrl(env)
+        : null;
+
     const vaultConfigPayload = {
       ok: true,
       db_epoch_id: String(caller.db_epoch_id || ""),
@@ -681,6 +686,7 @@
         env?.ADMIN_ED25519_PUBLIC_KEY || env?.TELEPORT_ADMIN_PUBKEY || ""
       ),
       beacon_chat_id: String(env?.BEACON_CHAT_ID || meta?.beacon_chat_id || ""),
+      r2_snapshot_public_url: r2SnapshotPublicUrl,
       client_api_version: Number(meta?.client_api_version || 1),
       min_supported_app_version: String(meta?.min_supported_app_version || "1.0.0"),
       current_key_version: Number(meta?.current_key_version || caller.current_key_version || 1),
@@ -695,6 +701,7 @@
           vaultConfigPayload.active_bot_username,
           vaultConfigPayload.admin_ed25519_pubkey,
           vaultConfigPayload.beacon_chat_id,
+          String(vaultConfigPayload.r2_snapshot_public_url || ""),
           String(vaultConfigPayload.client_api_version),
           vaultConfigPayload.min_supported_app_version,
           String(vaultConfigPayload.current_key_version),
@@ -1668,6 +1675,12 @@
     if (v20Resp) return v20Resp;
   }
 
+  // 14c. Delegated to 09-3-teleport-k2-vip-keys.js (Welcome Envelopes, Live 6-Digit Pairing, Recovery Vault, Club Cards)
+  if (typeof handleTeleportK2Request === "function") {
+    const k2Resp = await handleTeleportK2Request(request, url, env, ctx, method, pathname);
+    if (k2Resp) return k2Resp;
+  }
+
   // 15. Hardened Bot-Chat-Bridge (POST /api/stream/request-chunk & /api/v1/stream/request-chunk)
   // Legacy raw-channel/message fallthrough is disabled (CONTRACT.md §5.1 #4 & §5.3 #1):
   // All delivery requests MUST pass through tpV14HandleRequestSlab
@@ -2480,15 +2493,16 @@ async function runTeleportV1ScheduledTick(event, env, ctx) {
 
   const TP_V1_INVITE_RETENTION_MS = 7 * 24 * 60 * 60 * 1000; // 7 days post-expiry / post-revocation
   const inviteCutoff = now - TP_V1_INVITE_RETENTION_MS;
+  const liveTicketCutoff = now - 60 * 60 * 1000; // 1 hour post-expiry
 
   let probe = null;
   try {
     if (typeof countD1Subrequest === "function") countD1Subrequest();
     probe = await rawDb
       .prepare(
-        "SELECT (SELECT last_cleanup_at FROM system_meta WHERE id = 1) AS last_cleanup_at, EXISTS(SELECT 1 FROM pairing_sessions WHERE expires_at < ?1) AS has_pairing, EXISTS(SELECT 1 FROM admin_nonces WHERE expires_at < ?2) AS has_nonces, EXISTS(SELECT 1 FROM user_state_idempotency WHERE expires_at < ?2) AS has_idem, EXISTS(SELECT 1 FROM active_delivery_chunks WHERE last_used_at < ?3) AS has_delivery, EXISTS(SELECT 1 FROM invite_tokens WHERE expires_at < ?4 OR ((is_revoked = 1 OR used_count >= max_uses) AND created_at < ?4)) AS has_invites"
+        "SELECT (SELECT last_cleanup_at FROM system_meta WHERE id = 1) AS last_cleanup_at, EXISTS(SELECT 1 FROM pairing_sessions WHERE expires_at < ?1) AS has_pairing, EXISTS(SELECT 1 FROM admin_nonces WHERE expires_at < ?2) AS has_nonces, EXISTS(SELECT 1 FROM user_state_idempotency WHERE expires_at < ?2) AS has_idem, EXISTS(SELECT 1 FROM active_delivery_chunks WHERE last_used_at < ?3) AS has_delivery, EXISTS(SELECT 1 FROM invite_tokens WHERE expires_at < ?4 OR ((is_revoked = 1 OR used_count >= max_uses) AND created_at < ?4)) AS has_invites, EXISTS(SELECT 1 FROM welcome_envelopes WHERE expires_at_ms < ?4 OR (status IN ('completed','revoked') AND created_at_ms < ?4)) AS has_welcome, EXISTS(SELECT 1 FROM live_pairing_tickets WHERE expires_at_ms < ?5) AS has_live_tickets"
       )
-      .bind(now - 60000, now, now - TP_V1_DELIVERY_TTL_MS, inviteCutoff)
+      .bind(now - 60000, now, now - TP_V1_DELIVERY_TTL_MS, inviteCutoff, liveTicketCutoff)
       .first();
   } catch (err) {
     console.warn("[tpV1Scheduled] Daily cleanup probe failed:", err?.message || err);
@@ -2546,6 +2560,24 @@ async function runTeleportV1ScheduledTick(event, env, ctx) {
           "DELETE FROM invite_tokens WHERE (expires_at < ?1 OR ((is_revoked = 1 OR used_count >= max_uses) AND created_at < ?1)) AND rowid IN (SELECT rowid FROM invite_tokens WHERE expires_at < ?1 OR ((is_revoked = 1 OR used_count >= max_uses) AND created_at < ?1) LIMIT 1000)"
         )
         .bind(inviteCutoff)
+    );
+  }
+  if (Number(probe.has_welcome || 0) === 1) {
+    cleanupStmts.push(
+      rawDb
+        .prepare(
+          "DELETE FROM welcome_envelopes WHERE (expires_at_ms < ?1 OR (status IN ('completed','revoked') AND created_at_ms < ?1)) AND rowid IN (SELECT rowid FROM welcome_envelopes WHERE expires_at_ms < ?1 OR (status IN ('completed','revoked') AND created_at_ms < ?1) LIMIT 1000)"
+        )
+        .bind(inviteCutoff)
+    );
+  }
+  if (Number(probe.has_live_tickets || 0) === 1) {
+    cleanupStmts.push(
+      rawDb
+        .prepare(
+          "DELETE FROM live_pairing_tickets WHERE expires_at_ms < ?1 AND rowid IN (SELECT rowid FROM live_pairing_tickets WHERE expires_at_ms < ?1 LIMIT 1000)"
+        )
+        .bind(liveTicketCutoff)
     );
   }
 

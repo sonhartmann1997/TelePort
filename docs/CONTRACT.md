@@ -737,6 +737,7 @@ Eingaben: `code16` (normalisiert auf 16 Zeichen) und `inviteId` (strikt `^[a-zA-
     "user_psk_b64u": "<43-char-b64u, NUR bei device_tier='trusted'!>",
     "admin_ed25519_pubkey": "<43-char-b64u Raw-Ed25519>",
     "admin_escrow_x25519_pubkey": "<43-char-b64u Raw-X25519, optional>",
+    "r2_snapshot_public_url": "<https://... Origin, optional>",
     "label_hint": "<optional, max 128 Zeichen>"
   }
   ```
@@ -812,4 +813,28 @@ Eingaben: `code16` (normalisiert auf 16 Zeichen) und `inviteId` (strikt `^[a-zA-
 - **Vector J — VIP-Clubkarte (`secret256` & `code16`):**
   - `card_id = "cc_k1_vector_01"`, `secret_b64u = "gIGCg4SFhoeIiYqLjI2Oj5CRkpOUlZaXmJmam5ydnp8"` → `encKey (Hex)`: `deba6f28ea85b141cb46f2a7265e1ea723cc52983a929d70dc03b893cc69ee5b`, `claimTokenHashB64u`: `D1djr3I02bMejc1G3AHRveRMesn2kh0-LwdP4WWukZk`
   - `card_id = "cc_k1_vector_02"`, `code16 = "04HM-ASW9-NF6Y-Y093"` → `encKey (Hex)`: `f8d5e34fda0ae674bd953ff4a9f4beb4dc20cc2edd806e3556c041ef65839d13`, `claimTokenHashB64u`: `giO5Zd0LShw6aQZxlEVGNtHwKGapMPyR82XnjSIoUrk`
+
+### 8.10 0-Worker-R2-Snapshot-Migration (HKDF-Tarnpfad, Ed25519-Manifest-Signatur & Anti-Rollback)
+- **Architektur (0 Worker-CPU, 0 D1-Reads beim Katalog-Basis-Sync):**
+  - Der bestehende 0-D1-Katalog-Snapshot (`export-catalog-snapshot.ts`, `0x02`-AES-256-GCM-Chunks mit `4096-B`-Bucket-Padding) wird optional über eine öffentliche Cloudflare-R2-Origin (`env.R2_SNAPSHOT_PUBLIC_URL`, strikt auf öffentliche `https://`-Origin ohne Credentials/Pfad/Query/Loopback validiert) direkt vom Client geladen.
+  - Der Worker exponiert ausschließlich die validierte Origin in `/api/tma/vault/config` (`r2_snapshot_public_url: string | null`) sowie dynamisch in der `Content-Security-Policy` (`connect-src`) und greift beim Katalog-Sync **niemals selbst auf R2 zu**.
+  - Clients fallen bei fehlendem/unerreichbarem R2 lautlos auf Static Assets (`/assets/tp-snap-manifest.json`) → KV (`/api/v1/catalog/snapshot`) → D1-Delta-Sync zurück.
+- **Deterministische HKDF-Tarnpfade (`deriveR2SnapshotPaths(appKeyBytes, snapshotRev)`):**
+  - Ohne Kenntnis des 32-B-`app_key` sind weder Manifest- noch Chunk-Pfade im öffentlichen R2-Bucket erratbar (Zero-Knowledge-Verschleierung zusätzlich zur `0x02`-AES-256-GCM-Verschlüsselung):
+    - `salt = UTF8("TP_R2_SNAP_V1")`
+    - **Manifest-Tarnpfad (stabil pro `app_key`):**
+      `mHex32 = hex(HKDF-SHA256(ikm = appKeyBytes, salt = "TP_R2_SNAP_V1", info = "manifest", len = 16))`
+      → `m/<mHex32>/tp-snap-manifest.json`
+    - **Chunk-Präfix (unveränderlich pro `snapshot_rev`, `Cache-Control: immutable`):**
+      `sHex32 = hex(HKDF-SHA256(ikm = appKeyBytes, salt = "TP_R2_SNAP_V1", info = "chunks:" + String(snapshotRev), len = 16))`
+      → `s/<sHex32>/` für `tp-snap-0001.bin`, `tp-snap-0002.bin`, …
+- **Ed25519-Manifest-Signatur (`signR2SnapshotManifest` / `verifyR2SnapshotManifest`):**
+  - Jedes R2-Manifest trägt `admin_sig_b64u` (64-B Raw-Ed25519, strikt RFC 8032 `zip215: false`) über alle kanonischen Manifest-Felder **ohne** `admin_sig_b64u`:
+    - Kontext-Präfix: `UTF8("teleport:v1:sig:r2-snap-manifest:")`
+    - Deterministische, längenpräfixierte (`u32be(len) || utf8`) Kodierung in exakter Reihenfolge:
+      `schema`, `snapshot_rev`, `key_version`, `chunk_prefix`, `db_epoch_id`, `total_items`, `created_at_ms`, `chunks.length`, sowie je Chunk in Listenreihenfolge: `file` (`^tp-snap-\d{4}\.bin$`), `sha256_b64u` (43 Zeichen Base64URL), `bytes`, `count`.
+  - Clients verifizieren **zuerst** `admin_sig_b64u` gegen den gepinnten TOFU-`admin_ed25519_pubkey` und prüfen vor dem Entschlüsseln jeden geladenen Chunk gegen `sha256_b64u` & `bytes`.
+- **Anti-Rollback-Invariante:**
+  - Ein Client akzeptiert ein R2-Manifest **nur**, wenn `manifest.snapshot_rev >= local_cursor_rev` (bzw. bei gleichem `db_epoch_id` streng monoton, kein stiller Rücksprung auf ältere Revisionen), `manifest.chunk_prefix === deriveR2SnapshotPaths(appKey, manifest.snapshot_rev).chunkPrefix` und `manifest.key_version` im lokalen Schlüsselbund (`v1..vN`) vorhanden ist. Ungültige Signaturen, Präfix-Abweichungen oder Rollbacks werden hart verworfen.
+
 

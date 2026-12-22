@@ -1694,6 +1694,7 @@ export interface WelcomeEnvelopePayloadV1 {
   user_psk_b64u?: string;
   admin_ed25519_pubkey: string;
   admin_escrow_x25519_pubkey?: string;
+  r2_snapshot_public_url?: string;
   label_hint?: string;
 }
 
@@ -1821,6 +1822,18 @@ function validateWelcomeEnvelopePayloadV1(raw: unknown): WelcomeEnvelopePayloadV
     }
   }
 
+  let r2SnapshotPublicUrl: string | undefined;
+  if (raw.r2_snapshot_public_url !== undefined) {
+    if (typeof raw.r2_snapshot_public_url !== 'string') {
+      throw new Error('WELCOME_INVALID_R2_SNAPSHOT_URL');
+    }
+    const cleanR2 = normalizePublicHttpsOriginUrl(raw.r2_snapshot_public_url);
+    if (!cleanR2) {
+      throw new Error('WELCOME_INVALID_R2_SNAPSHOT_URL');
+    }
+    r2SnapshotPublicUrl = cleanR2;
+  }
+
   let labelHint: string | undefined;
   if (raw.label_hint !== undefined) {
     if (typeof raw.label_hint !== 'string') {
@@ -1843,6 +1856,7 @@ function validateWelcomeEnvelopePayloadV1(raw: unknown): WelcomeEnvelopePayloadV
     ...(userPskB64u !== undefined ? { user_psk_b64u: userPskB64u } : {}),
     admin_ed25519_pubkey: adminEd25519Pubkey,
     ...(adminEscrowX25519Pubkey !== undefined ? { admin_escrow_x25519_pubkey: adminEscrowX25519Pubkey } : {}),
+    ...(r2SnapshotPublicUrl !== undefined ? { r2_snapshot_public_url: r2SnapshotPublicUrl } : {}),
     ...(labelHint !== undefined ? { label_hint: labelHint } : {}),
   };
   return canonical;
@@ -2985,5 +2999,290 @@ export async function openClubCardEnvelopeV1(params: {
     derived.claimTokenHash.fill(0);
   }
 }
+
+// ============================================================================
+// 13. 0-Worker-R2 Snapshot Obfuscated Paths & Ed25519 Manifest Signing (CONTRACT.md §8.10)
+// ============================================================================
+
+const R2_SNAP_HKDF_SALT = 'TP_R2_SNAP_V1';
+const R2_SNAP_MANIFEST_SIG_PREFIX = 'teleport:v1:sig:r2-snap-manifest:';
+const R2_SNAP_CHUNK_FILE_RE = /^tp-snap-\d{4}\.bin$/;
+const R2_SNAP_CHUNK_PREFIX_RE = /^s\/[0-9a-f]{32}\/$/;
+const R2_SNAP_SHA256_B64U_RE = /^[A-Za-z0-9_-]{43}$/;
+const R2_SNAP_MAX_CHUNKS = 500;
+
+export interface R2SnapshotPaths {
+  manifestPath: string;
+  chunkPrefix: string;
+  manifestHashHex: string;
+  chunkPrefixHashHex: string;
+}
+
+export interface R2SnapshotChunkEntry {
+  file: string;
+  sha256_b64u: string;
+  bytes: number;
+  count: number;
+}
+
+export interface R2SnapshotManifestUnsigned {
+  schema?: 1;
+  snapshot_rev: number;
+  key_version: number;
+  chunk_prefix: string;
+  chunks: R2SnapshotChunkEntry[];
+  db_epoch_id?: string;
+  total_items?: number;
+  created_at_ms?: number;
+}
+
+export interface R2SnapshotManifestSigned extends R2SnapshotManifestUnsigned {
+  schema: 1;
+  admin_sig_b64u: string;
+}
+
+/**
+ * Strictly validates an optional public `https://` origin URL (no userinfo, path, query, fragment,
+ * whitespace, control chars, or loopback/private hosts). Returns normalized `parsed.origin` or `null`.
+ */
+export function normalizePublicHttpsOriginUrl(rawUrl: string): string | null {
+  if (typeof rawUrl !== 'string') return null;
+  const trimmed = rawUrl.trim();
+  if (!trimmed || trimmed.length > 256 || /[\s;'"<>\\\x00-\x1f\x7f]/.test(trimmed)) {
+    return null;
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== 'https:') return null;
+  if (parsed.username || parsed.password || parsed.search || parsed.hash) return null;
+  if (parsed.pathname && parsed.pathname !== '/') return null;
+  const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '');
+  if (
+    !host ||
+    host === 'localhost' ||
+    host === '0.0.0.0' ||
+    host === '::1' ||
+    host === '::' ||
+    host.endsWith('.localhost') ||
+    host.endsWith('.local') ||
+    host.endsWith('.internal') ||
+    /^(0\.|127\.|10\.|192\.168\.|169\.254\.|172\.(1[6-9]|2\d|3[01])\.|100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.)/.test(host) ||
+    (host.includes(':') && /^(::1$|::$|::ffff:|fc|fd|fe[89ab])/i.test(host))
+  ) {
+    return null;
+  }
+  return parsed.origin;
+}
+
+function normalizeSnapshotRev(snapshotRev: number | string): number {
+  let num: number;
+  if (typeof snapshotRev === 'number') {
+    num = snapshotRev;
+  } else if (typeof snapshotRev === 'string' && /^\d{1,15}$/.test(snapshotRev.trim())) {
+    num = Number(snapshotRev.trim());
+  } else {
+    throw new Error('R2_SNAPSHOT_INVALID_REV');
+  }
+  if (!Number.isSafeInteger(num) || num < 0) {
+    throw new Error('R2_SNAPSHOT_INVALID_REV');
+  }
+  return num;
+}
+
+/**
+ * Derives deterministic, unguessable R2 object paths from `appKeyBytes` (32 B) and `snapshotRev`:
+ * - Manifest path: `m/<hex32>/tp-snap-manifest.json` via HKDF-SHA256(appKey, "TP_R2_SNAP_V1", "manifest", 16)
+ * - Chunk prefix:  `s/<hex32>/` via HKDF-SHA256(appKey, "TP_R2_SNAP_V1", "chunks:" + snapshotRev, 16)
+ */
+export async function deriveR2SnapshotPaths(
+  appKeyBytes: Uint8Array,
+  snapshotRev: number | string
+): Promise<R2SnapshotPaths> {
+  assertNonZeroKey32(appKeyBytes, 'r2_snapshot_app_key');
+  const rev = normalizeSnapshotRev(snapshotRev);
+  const salt = utf8ToBytes(R2_SNAP_HKDF_SALT);
+  const manifestHashBytes = await hkdfSha256(appKeyBytes, salt, utf8ToBytes('manifest'), 16);
+  const chunkHashBytes = await hkdfSha256(appKeyBytes, salt, utf8ToBytes(`chunks:${rev}`), 16);
+  const manifestHashHex = bytesToHex(manifestHashBytes);
+  const chunkPrefixHashHex = bytesToHex(chunkHashBytes);
+  return {
+    manifestPath: `m/${manifestHashHex}/tp-snap-manifest.json`,
+    chunkPrefix: `s/${chunkPrefixHashHex}/`,
+    manifestHashHex,
+    chunkPrefixHashHex,
+  };
+}
+
+function encodeLengthPrefixedUtf8Field(value: string): Uint8Array {
+  const bytes = utf8ToBytes(value);
+  const out = new Uint8Array(4 + bytes.byteLength);
+  new DataView(out.buffer).setUint32(0, bytes.byteLength, false);
+  out.set(bytes, 4);
+  return out;
+}
+
+function normalizeAndValidateR2Manifest(raw: unknown): Required<Pick<R2SnapshotManifestUnsigned, 'schema' | 'snapshot_rev' | 'key_version' | 'chunk_prefix' | 'chunks'>> & Pick<R2SnapshotManifestUnsigned, 'db_epoch_id' | 'total_items' | 'created_at_ms'> {
+  if (!isPlainRecord(raw)) {
+    throw new Error('R2_MANIFEST_INVALID');
+  }
+  const schema = raw.schema === undefined ? 1 : Number(raw.schema);
+  if (schema !== 1) {
+    throw new Error('R2_MANIFEST_UNSUPPORTED_SCHEMA');
+  }
+  const snapshotRev = Number(raw.snapshot_rev);
+  if (!Number.isSafeInteger(snapshotRev) || snapshotRev < 1) {
+    throw new Error('R2_MANIFEST_INVALID_SNAPSHOT_REV');
+  }
+  const keyVersion = Number(raw.key_version);
+  if (!Number.isSafeInteger(keyVersion) || keyVersion < 1) {
+    throw new Error('R2_MANIFEST_INVALID_KEY_VERSION');
+  }
+  if (typeof raw.chunk_prefix !== 'string' || !R2_SNAP_CHUNK_PREFIX_RE.test(raw.chunk_prefix)) {
+    throw new Error('R2_MANIFEST_INVALID_CHUNK_PREFIX');
+  }
+  const chunkPrefix = raw.chunk_prefix;
+
+  let dbEpochId: string | undefined;
+  if (raw.db_epoch_id !== undefined) {
+    if (typeof raw.db_epoch_id !== 'string' || raw.db_epoch_id.length > 128 || /[\x00-\x1f\x7f]/.test(raw.db_epoch_id)) {
+      throw new Error('R2_MANIFEST_INVALID_DB_EPOCH_ID');
+    }
+    dbEpochId = raw.db_epoch_id;
+  }
+
+  let totalItems: number | undefined;
+  if (raw.total_items !== undefined) {
+    const ti = Number(raw.total_items);
+    if (!Number.isSafeInteger(ti) || ti < 0) {
+      throw new Error('R2_MANIFEST_INVALID_TOTAL_ITEMS');
+    }
+    totalItems = ti;
+  }
+
+  let createdAtMs: number | undefined;
+  if (raw.created_at_ms !== undefined) {
+    const ca = Number(raw.created_at_ms);
+    if (!Number.isSafeInteger(ca) || ca < 0) {
+      throw new Error('R2_MANIFEST_INVALID_CREATED_AT');
+    }
+    createdAtMs = ca;
+  }
+
+  if (!Array.isArray(raw.chunks) || raw.chunks.length === 0 || raw.chunks.length > R2_SNAP_MAX_CHUNKS) {
+    throw new Error('R2_MANIFEST_INVALID_CHUNKS');
+  }
+  const seenFiles = new Set<string>();
+  const chunks: R2SnapshotChunkEntry[] = [];
+  for (const item of raw.chunks) {
+    if (!isPlainRecord(item)) {
+      throw new Error('R2_MANIFEST_INVALID_CHUNK_ENTRY');
+    }
+    const file = typeof item.file === 'string' ? item.file : '';
+    const sha256B64u = typeof item.sha256_b64u === 'string' ? item.sha256_b64u : '';
+    const bytes = Number(item.bytes);
+    const count = Number(item.count);
+    if (
+      !R2_SNAP_CHUNK_FILE_RE.test(file) ||
+      seenFiles.has(file) ||
+      !R2_SNAP_SHA256_B64U_RE.test(sha256B64u) ||
+      !Number.isSafeInteger(bytes) ||
+      bytes <= 0 ||
+      !Number.isSafeInteger(count) ||
+      count < 0
+    ) {
+      throw new Error('R2_MANIFEST_INVALID_CHUNK_ENTRY');
+    }
+    seenFiles.add(file);
+    chunks.push({ file, sha256_b64u: sha256B64u, bytes, count });
+  }
+
+  return {
+    schema: 1,
+    snapshot_rev: snapshotRev,
+    key_version: keyVersion,
+    chunk_prefix: chunkPrefix,
+    ...(dbEpochId !== undefined ? { db_epoch_id: dbEpochId } : {}),
+    ...(totalItems !== undefined ? { total_items: totalItems } : {}),
+    ...(createdAtMs !== undefined ? { created_at_ms: createdAtMs } : {}),
+    chunks,
+  };
+}
+
+/**
+ * Builds the canonical Ed25519 signing payload over all canonical R2 snapshot manifest fields
+ * (excluding `admin_sig_b64u`) using deterministic length-prefixed framing.
+ */
+export function buildR2SnapshotManifestSigningBytes(manifest: R2SnapshotManifestUnsigned): Uint8Array {
+  const canonical = normalizeAndValidateR2Manifest(manifest);
+  const parts: Uint8Array[] = [
+    utf8ToBytes(R2_SNAP_MANIFEST_SIG_PREFIX),
+    encodeLengthPrefixedUtf8Field(String(canonical.schema)),
+    encodeLengthPrefixedUtf8Field(String(canonical.snapshot_rev)),
+    encodeLengthPrefixedUtf8Field(String(canonical.key_version)),
+    encodeLengthPrefixedUtf8Field(canonical.chunk_prefix),
+    encodeLengthPrefixedUtf8Field(canonical.db_epoch_id ?? ''),
+    encodeLengthPrefixedUtf8Field(canonical.total_items !== undefined ? String(canonical.total_items) : ''),
+    encodeLengthPrefixedUtf8Field(canonical.created_at_ms !== undefined ? String(canonical.created_at_ms) : ''),
+    encodeLengthPrefixedUtf8Field(String(canonical.chunks.length)),
+  ];
+  for (const ch of canonical.chunks) {
+    parts.push(
+      encodeLengthPrefixedUtf8Field(ch.file),
+      encodeLengthPrefixedUtf8Field(ch.sha256_b64u),
+      encodeLengthPrefixedUtf8Field(String(ch.bytes)),
+      encodeLengthPrefixedUtf8Field(String(ch.count))
+    );
+  }
+  return concatBytes(...parts);
+}
+
+/**
+ * Signs an R2 snapshot manifest with the Admin Ed25519 private seed (32 bytes)
+ * over all canonical manifest fields (excluding `admin_sig_b64u`).
+ */
+export function signR2SnapshotManifest(
+  manifest: R2SnapshotManifestUnsigned,
+  adminEd25519Seed32: Uint8Array
+): R2SnapshotManifestSigned {
+  const canonical = normalizeAndValidateR2Manifest(manifest);
+  const msgBytes = buildR2SnapshotManifestSigningBytes(canonical);
+  const sig64 = ed25519SignRaw(adminEd25519Seed32, msgBytes);
+  return {
+    ...canonical,
+    admin_sig_b64u: bytesToBase64Url(sig64),
+  };
+}
+
+/**
+ * Strictly verifies an R2 snapshot manifest Ed25519 signature (RFC 8032 `zip215: false`)
+ * against the pinned TOFU `adminEd25519PubKeyB64u`.
+ */
+export function verifyR2SnapshotManifest(
+  manifest: R2SnapshotManifestSigned | unknown,
+  adminEd25519PubKeyB64u: string
+): boolean {
+  if (!isPlainRecord(manifest) || typeof manifest.admin_sig_b64u !== 'string') {
+    return false;
+  }
+  const sigB64u = manifest.admin_sig_b64u.trim();
+  if (!/^[A-Za-z0-9_-]{86}$/.test(sigB64u)) {
+    return false;
+  }
+  let sig64: Uint8Array;
+  let msgBytes: Uint8Array;
+  try {
+    sig64 = base64UrlToBytes(sigB64u);
+    if (sig64.byteLength !== 64) return false;
+    msgBytes = buildR2SnapshotManifestSigningBytes(manifest as unknown as R2SnapshotManifestUnsigned);
+  } catch {
+    return false;
+  }
+  return ed25519VerifyRaw(adminEd25519PubKeyB64u, sig64, msgBytes);
+}
+
 
 

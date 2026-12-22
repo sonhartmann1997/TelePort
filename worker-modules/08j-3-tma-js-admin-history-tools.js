@@ -2800,6 +2800,16 @@
 
       async function handleLiveInviteUrlHashClient() {
         if (typeof window === "undefined" || !window.location || !window.TelePortKeyring) return;
+        if (typeof window.TelePortKeyring.peekPendingMagicLinkFromLocation === "function") {
+          const magicPending = window.TelePortKeyring.peekPendingMagicLinkFromLocation();
+          if (magicPending) {
+            // Niemals blind einloesen: ruhige Willkommenskarte (oder In-App-Browser-Schutz) anzeigen
+            if (typeof refreshTeleportStatusAmpelBannerClient === "function") {
+              try { refreshTeleportStatusAmpelBannerClient(); } catch (_re) {}
+            }
+            return;
+          }
+        }
         const rawHash = String(window.location.hash || "").trim();
         if (!rawHash) return;
         const stripped = rawHash.replace(/^#/, "");
@@ -2892,7 +2902,16 @@
           }
         } catch (_earlySwrErr) {}
         if (typeof window !== "undefined" && window.TelePortKeyring) {
-          inviteFragTask = typeof window.TelePortKeyring.consumeInviteFromUrlFragment === "function"
+          let k3MagicPending = null;
+          if (typeof window.TelePortKeyring.peekPendingMagicLinkFromLocation === "function") {
+            try {
+              k3MagicPending = window.TelePortKeyring.peekPendingMagicLinkFromLocation();
+              if (k3MagicPending && typeof refreshTeleportStatusAmpelBannerClient === "function") {
+                refreshTeleportStatusAmpelBannerClient();
+              }
+            } catch (_mkErr) {}
+          }
+          inviteFragTask = (!k3MagicPending && typeof window.TelePortKeyring.consumeInviteFromUrlFragment === "function")
             ? window.TelePortKeyring.consumeInviteFromUrlFragment().then((fragRes) => {
                 if (fragRes && fragRes.imported) {
                   urlInviteWasImported = true;
@@ -2907,7 +2926,7 @@
                 showHudToast("⛔ " + (err?.message || "Einladungs-Schlüssel abgelehnt."));
               })
             : Promise.resolve();
-          inviteFragTask.then(() => window.TelePortKeyring.bootstrapAndAuthenticate()).then((_tpBoot) => {
+          inviteFragTask.then(() => window.TelePortKeyring.bootstrapAndAuthenticate()).then(async (_tpBoot) => {
             if (urlInviteWasImported && (!_tpBoot || !_tpBoot.ok)) {
               showHudToast("🎟️ Einladung gespeichert! Bitte jetzt kurz mit Telegram anmelden, um dein Konto freizuschalten.");
               setTimeout(() => {
@@ -2919,6 +2938,19 @@
               }, 600);
             } else if (urlInviteWasImported && _tpBoot && _tpBoot.ok && _tpBoot.bootstrapped_tag0) {
               showHudToast("✅ Einladungs-Schlüssel (TPKEY1) automatisch mit deinem Konto verknüpft!");
+            }
+            if (
+              !k3MagicPending &&
+              typeof window.TelePortKeyring.hasLiveAppKey === "function" &&
+              !window.TelePortKeyring.hasLiveAppKey() &&
+              typeof window.TelePortKeyring.tryAutoHealFromTelegramTwoVault === "function"
+            ) {
+              try {
+                await window.TelePortKeyring.tryAutoHealFromTelegramTwoVault();
+              } catch (_ahErr) {}
+            }
+            if (typeof updateHeaderVipBadgeClient === "function") {
+              try { updateHeaderVipBadgeClient(); } catch (_vbErr) {}
             }
             if (typeof refreshTeleportStatusAmpelBannerClient === "function") {
               try { refreshTeleportStatusAmpelBannerClient(); } catch (_re) {}

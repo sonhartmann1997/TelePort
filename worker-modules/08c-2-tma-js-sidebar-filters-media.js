@@ -67,9 +67,14 @@
           // Im Einstellungs-Tab selbst wird die vollständige Ampel angezeigt – dort kein doppeltes Banner
           if (state && state.currentView === "settings") {
             tpClearElClient(mount);
+          } else if (typeof mountK3VipOnboardingBannerClient === "function" && mountK3VipOnboardingBannerClient(mount, getTeleportSystemStatusClient())) {
+            // K3 Pure-DOM Willkommens- oder Zugangs-Karte aktiv
           } else {
             tpMountSafeTemplateClient(mount, renderTeleportStatusAmpelHtmlClient({ bannerMode: true }));
           }
+        }
+        if (typeof updateHeaderVipBadgeClient === "function") {
+          try { updateHeaderVipBadgeClient(); } catch (_vbErr) {}
         }
         const vipEmptyCard = document.getElementById("tpVipEmptyLibraryCard");
         if (vipEmptyCard && vipEmptyCard.parentNode && typeof renderVipStreamsEmptyStateCardHtmlClient === "function") {
@@ -672,6 +677,56 @@
         window.addEventListener("tp:v1-catalog-sync-progress", (ev) => {
           try {
             updateTeleportCatalogSyncProgressDomClient(ev && ev.detail ? ev.detail : null);
+          } catch (_e) {}
+        });
+        window.addEventListener("tp:v1-catalog-chunk-ready", (ev) => {
+          try {
+            const det = ev && ev.detail ? ev.detail : {};
+            const chunkIdx = Number(det.chunkIndex || 0);
+            const totalLocal = Number(det.totalLocal || 0);
+            if (totalLocal > 0 && (chunkIdx === 1 || !document.querySelector("#moviesGrid .movie-card"))) {
+              if (state && state.currentView === "discover" && !state.isSearchMode && typeof loadDiscover === "function") {
+                loadDiscover(state.type, state.genreId, state.mode, state.sort);
+              }
+            }
+          } catch (_e) {}
+        });
+        window.addEventListener("tp:v1-vip-unlocked", () => {
+          try {
+            if (typeof _tpK3OnboardingState !== "undefined" && _tpK3OnboardingState) {
+              _tpK3OnboardingState.liveTicket = null;
+              _tpK3OnboardingState.feedback = "";
+              _tpK3OnboardingState.feedbackKind = "";
+              _tpK3OnboardingState.tofuMismatch = null;
+            }
+            if (typeof updateHeaderVipBadgeClient === "function") updateHeaderVipBadgeClient();
+            if (typeof updateSyncBadge === "function") updateSyncBadge();
+            refreshTeleportStatusAmpelBannerClient();
+          } catch (_e) {}
+        });
+        window.addEventListener("tp:v1-recovery-auto-healed", () => {
+          try {
+            if (typeof showHudToast === "function") {
+              showHudToast("Dein VIP-Kino wurde automatisch wiederhergestellt ✓");
+            }
+            if (typeof updateHeaderVipBadgeClient === "function") updateHeaderVipBadgeClient();
+            if (typeof updateSyncBadge === "function") updateSyncBadge();
+            refreshTeleportStatusAmpelBannerClient();
+            if (window.TelePortCatalog && typeof window.TelePortCatalog.syncCatalogDelta === "function") {
+              window.TelePortCatalog.syncCatalogDelta({ forceFull: false }).catch(() => {});
+            }
+          } catch (_e) {}
+        });
+        window.addEventListener("tp:v1-keyring-synced-tab", () => {
+          try {
+            if (typeof updateHeaderVipBadgeClient === "function") updateHeaderVipBadgeClient();
+            if (typeof updateSyncBadge === "function") updateSyncBadge();
+            refreshTeleportStatusAmpelBannerClient();
+          } catch (_e) {}
+        });
+        window.addEventListener("tp:v1-magic-link-detected", () => {
+          try {
+            refreshTeleportStatusAmpelBannerClient();
           } catch (_e) {}
         });
         window.addEventListener("tp:v1-live-app-key-available", (ev) => {

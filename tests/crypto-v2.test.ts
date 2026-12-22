@@ -40,6 +40,7 @@ import {
   deriveEd25519PublicKeyRaw,
   deriveGcmV2KeyMaterial,
   deriveMediaCtrV2Material,
+  deriveR2SnapshotPaths,
   deriveRecoveryPinAuthTokenV1,
   deriveVisualSas3,
   deriveWelcomeEnvelopeKeys,
@@ -56,6 +57,7 @@ import {
   generateClubCardPayloadV1,
   generateVipInviteCode16,
   hexToBytes,
+  normalizePublicHttpsOriginUrl,
   normalizeVipInviteCode16,
   openClubCardEnvelopeV1,
   openRecoveryVaultV1,
@@ -68,16 +70,19 @@ import {
   sealUserKeyEscrowV1,
   sealWelcomeEnvelopeV1,
   sha256,
+  signR2SnapshotManifest,
   splitRecoverySecret2of2,
   unpackBucketPaddedDeflate,
   unwrapKeyEnvelopeV2,
   utf8ToBytes,
   validateSlabExtents,
   verifyKeyCheckValue,
+  verifyR2SnapshotManifest,
   verifySlabHeader8KiB,
   verifySlabSlot1MiB,
   wrapKeyEnvelopeV2,
   xcryptCtrAtOffset,
+  type R2SnapshotManifestUnsigned,
   type WelcomeEnvelopePayloadV1,
 } from '../src/crypto/teleport-crypto-v2';
 
@@ -1315,6 +1320,135 @@ async function testK1_RecoverySplitEscrowAndClubCard(): Promise<void> {
   assert.throws(() => parseClubCardPayloadV1('not-a-club-card'), /CLUBCARD_FORMAT_INVALID/);
 }
 
+async function testK2_R2SnapshotPathsAndManifestSig(): Promise<void> {
+  const appKeyA = new Uint8Array(32).fill(0x42);
+  const appKeyB = new Uint8Array(32).fill(0x43);
+
+  // 1. HKDF-SHA256 stealth paths: stable manifest path, revision-scoped chunk prefix
+  const p42 = await deriveR2SnapshotPaths(appKeyA, 42);
+  const p42Repeat = await deriveR2SnapshotPaths(appKeyA, 42);
+  const p43 = await deriveR2SnapshotPaths(appKeyA, 43);
+  const p42OtherKey = await deriveR2SnapshotPaths(appKeyB, 42);
+
+  assert.match(p42.manifestPath, /^m\/[0-9a-f]{32}\/tp-snap-manifest\.json$/);
+  assert.match(p42.chunkPrefix, /^s\/[0-9a-f]{32}\/$/);
+  assert.equal(p42.manifestPath, p42Repeat.manifestPath);
+  assert.equal(p42.chunkPrefix, p42Repeat.chunkPrefix);
+  assert.equal(p42.manifestPath, p43.manifestPath, 'Manifest stealth path must remain stable across revisions');
+  assert.notEqual(p42.chunkPrefix, p43.chunkPrefix, 'Chunk prefix must rotate per snapshot_rev');
+  assert.notEqual(p42.manifestPath, p42OtherKey.manifestPath, 'Different app_key must derive different manifest path');
+  assert.notEqual(p42.chunkPrefix, p42OtherKey.chunkPrefix, 'Different app_key must derive different chunk prefix');
+
+  await assert.rejects(() => deriveR2SnapshotPaths(new Uint8Array(16), 1), /r2_snapshot_app_key/);
+  await assert.rejects(() => deriveR2SnapshotPaths(new Uint8Array(32), 1), /r2_snapshot_app_key/);
+  await assert.rejects(() => deriveR2SnapshotPaths(appKeyA, -1), /R2_SNAPSHOT_INVALID_REV/);
+
+  // 2. Ed25519 manifest signature & tamper rejection
+  const adminSeed = new Uint8Array(32).fill(0x7a);
+  const otherSeed = new Uint8Array(32).fill(0x7b);
+  const adminPubB64u = bytesToBase64Url(deriveEd25519PublicKeyRaw(adminSeed));
+  const otherPubB64u = bytesToBase64Url(deriveEd25519PublicKeyRaw(otherSeed));
+
+  const unsignedManifest: R2SnapshotManifestUnsigned = {
+    schema: 1,
+    snapshot_rev: 42,
+    key_version: 2,
+    chunk_prefix: p42.chunkPrefix,
+    db_epoch_id: 'ep_r2_test',
+    total_items: 612,
+    chunks: [
+      {
+        file: 'tp-snap-0001.bin',
+        sha256_b64u: bytesToBase64Url(await sha256(utf8ToBytes('chunk-1'))),
+        bytes: 65536,
+        count: 500,
+      },
+      {
+        file: 'tp-snap-0002.bin',
+        sha256_b64u: bytesToBase64Url(await sha256(utf8ToBytes('chunk-2'))),
+        bytes: 16384,
+        count: 112,
+      },
+    ],
+  };
+
+  const signed = signR2SnapshotManifest(unsignedManifest, adminSeed);
+  assert.match(signed.admin_sig_b64u, /^[A-Za-z0-9_-]{86}$/);
+  assert.equal(verifyR2SnapshotManifest(signed, adminPubB64u), true);
+  assert.equal(verifyR2SnapshotManifest(signed, otherPubB64u), false, 'Wrong admin pubkey must fail');
+  assert.equal(
+    verifyR2SnapshotManifest({ ...signed, snapshot_rev: 41 }, adminPubB64u),
+    false,
+    'Anti-rollback tamper on snapshot_rev must fail'
+  );
+  assert.equal(
+    verifyR2SnapshotManifest({ ...signed, key_version: 1 }, adminPubB64u),
+    false,
+    'Tampered key_version must fail'
+  );
+  assert.equal(
+    verifyR2SnapshotManifest({ ...signed, chunk_prefix: p43.chunkPrefix }, adminPubB64u),
+    false,
+    'Tampered chunk_prefix must fail'
+  );
+  assert.equal(
+    verifyR2SnapshotManifest(
+      {
+        ...signed,
+        chunks: [{ ...signed.chunks[0], count: 501 }, signed.chunks[1]],
+      },
+      adminPubB64u
+    ),
+    false,
+    'Tampered chunk metadata must fail'
+  );
+
+  // 3. Optional r2_snapshot_public_url in WelcomeEnvelopePayloadV1
+  assert.equal(
+    normalizePublicHttpsOriginUrl('https://pub-k2test123.r2.dev/'),
+    'https://pub-k2test123.r2.dev'
+  );
+  assert.equal(normalizePublicHttpsOriginUrl('http://pub-k2test123.r2.dev'), null);
+  assert.equal(normalizePublicHttpsOriginUrl('https://localhost'), null);
+  assert.equal(normalizePublicHttpsOriginUrl('https://127.0.0.1'), null);
+  assert.equal(normalizePublicHttpsOriginUrl('https://pub-k2test123.r2.dev/subpath'), null);
+
+  const inviteId = 'inv_r2_test_001';
+  const code16 = generateVipInviteCode16();
+  const welcomeWithR2: WelcomeEnvelopePayloadV1 = {
+    schema: 1,
+    role: 'vip',
+    device_tier: 'leaf',
+    app_keys: { '1': bytesToBase64Url(appKeyA) },
+    active_app_key_version: 1,
+    user_key_b64u: bytesToBase64Url(new Uint8Array(32).fill(0x55)),
+    admin_ed25519_pubkey: adminPubB64u,
+    r2_snapshot_public_url: 'https://pub-k2test123.r2.dev/',
+  };
+  const sealedR2 = await sealWelcomeEnvelopeV1({
+    inviteId,
+    code16,
+    payload: welcomeWithR2,
+  });
+  const openedR2 = await openWelcomeEnvelopeV1({
+    envelopeB64u: sealedR2.envelopeB64u,
+    inviteId,
+    code16,
+    expectedDeviceTier: 'leaf',
+  });
+  assert.equal(openedR2.r2_snapshot_public_url, 'https://pub-k2test123.r2.dev');
+
+  await assert.rejects(
+    () =>
+      sealWelcomeEnvelopeV1({
+        inviteId,
+        code16,
+        payload: { ...welcomeWithR2, r2_snapshot_public_url: 'http://insecure.example.com' },
+      }),
+    /WELCOME_INVALID_R2_SNAPSHOT_URL/
+  );
+}
+
 async function main(): Promise<void> {
   await testVectorA_Ctr200MiB();
   await testVectorB_CtrV2_5GiB();
@@ -1327,8 +1461,9 @@ async function main(): Promise<void> {
   await testK1_KeyringMapMultiVersion();
   await testK1_VisualSas3Determinism();
   await testK1_RecoverySplitEscrowAndClubCard();
+  await testK2_R2SnapshotPathsAndManifestSig();
   console.log(
-    'PASS: TelePort V1.4-Final + K1 JS/WebCrypto Golden Test Vectors A-J, Welcome-Envelope V1, KeyringMap, Visual SAS-3, Recovery 2-of-2, X25519 Escrow & VIP Club Card'
+    'PASS: TelePort V1.4-Final + K1/K2 JS/WebCrypto Golden Test Vectors A-J, Welcome-Envelope V1, KeyringMap, Visual SAS-3, Recovery 2-of-2, X25519 Escrow, VIP Club Card & 0-Worker-R2 Snapshot Crypto'
   );
 }
 

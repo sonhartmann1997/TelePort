@@ -2516,6 +2516,7 @@
         </svg>
         <span class="brand-text-wrap">Tele<span class="teleport-accent">Port</span></span>
       </span>
+      <span id="tpHeaderVipBadge" class="tp-header-vip-badge" style="display:none" title="VIP-Zugang aktiv">★ VIP</span>
       <div class="media-mode-switch-inline" id="mediaModeBanner">
         <button id="tabBtnMovies" class="media-mode-tab active-movie" tabindex="-1" aria-current="page" aria-disabled="true" onclick="switchType('m')" title="Filme (aktiv)">
           <span class="top-btn-icon"><svg class="ui-ico" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M7 4v16M17 4v16M3 8h4M3 16h4M17 8h4M17 16h4M7 12h10"/></svg></span><span class="top-btn-label">Filme</span>

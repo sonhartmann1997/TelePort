@@ -570,12 +570,26 @@
     let hasKey = false;
     try {
       if (typeof countD1Subrequest === "function") countD1Subrequest();
-      const row = await rawDb
-        .prepare(
-          "SELECT 1 AS has_key FROM allowed_users u WHERE u.user_hash = ?1 AND u.status = 'active' AND (u.role = 'admin' OR EXISTS (SELECT 1 FROM key_envelopes k WHERE k.user_hash = u.user_hash AND k.status = 'active')) LIMIT 1"
-        )
-        .bind(userHash)
-        .first();
+      let row = null;
+      try {
+        row = await rawDb
+          .prepare(
+            "SELECT 1 AS has_key FROM allowed_users u WHERE u.user_hash = ?1 AND u.status = 'active' AND (u.role = 'admin' OR u.is_vip = 1 OR EXISTS (SELECT 1 FROM key_envelopes k WHERE k.user_hash = u.user_hash AND k.status = 'active')) LIMIT 1"
+          )
+          .bind(userHash)
+          .first();
+      } catch (colErr) {
+        if (!/no such column.*is_vip/i.test(String(colErr?.message || colErr || ""))) {
+          throw colErr;
+        }
+        if (typeof countD1Subrequest === "function") countD1Subrequest();
+        row = await rawDb
+          .prepare(
+            "SELECT 1 AS has_key FROM allowed_users u WHERE u.user_hash = ?1 AND u.status = 'active' AND (u.role = 'admin' OR EXISTS (SELECT 1 FROM key_envelopes k WHERE k.user_hash = u.user_hash AND k.status = 'active')) LIMIT 1"
+          )
+          .bind(userHash)
+          .first();
+      }
       hasKey = Boolean(row && Number(row.has_key || 0) === 1);
     } catch {
       return false;
