@@ -1135,7 +1135,7 @@ class TeleportLocalCatalogDb(
         }
     }
 
-    private data class StaticSnapshotHydrateResult(
+    internal data class StaticSnapshotHydrateResult(
         val snapshotRevisionId: Long,
         val itemsUpserted: Int
     )

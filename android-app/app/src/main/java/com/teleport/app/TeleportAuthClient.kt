@@ -1396,7 +1396,7 @@ class TeleportAuthClient(
                             "REVOCATION_CHURN_LIMIT_EXCEEDED" ->
                                 "Das 30-Tage-Limit für Geräte-Entfernungen wurde erreicht."
                             else ->
-                                "Einladungs-Schlüssel gespeichert, aber Server-Verknüpfung fehlgeschlagen (HTTP ${resp.code})."
+                                "Einladungs-Schlüssel gespeichert, aber Server-Verknüpfung fehlgeschlagen (HTTP ${resp.statusCode})."
                         }
                     }
                     if (bootstrapped) {

@@ -24,6 +24,8 @@ regexes = [
   '''assertRawKeyBytes32''',
   '''enc_key_sig_b64u''',
   '''WEBHOOK_SECRET''',
+  '''rawToken\.length\s*===?\s*RAW_KEY_B64U_LENGTH''',
+  '''escrow_user_key_b64u:\s*escrowEnvelopeB64u''',
   '''record\.encrypted_key_b64u\s*=\s*enc\.cipherB64u;''',
 ]
 
