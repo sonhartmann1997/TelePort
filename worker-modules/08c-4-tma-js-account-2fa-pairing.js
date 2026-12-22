@@ -123,6 +123,8 @@
             if (fb) { fb.style.color = "#f87171"; fb.textContent = "❌ " + (r?.error || "Login fehlgeschlagen."); }
             return;
           }
+          if (typeof setExplicitLogoutActiveClient === "function") setExplicitLogoutActiveClient(false);
+          if (typeof bumpClientAuthEpochClient === "function") bumpClientAuthEpochClient();
           sessionToken = r.sessionToken || "";
           if (typeof tpSafeLocalStorageSetClient === "function") {
             tpSafeLocalStorageSetClient("tma_session_token", sessionToken, { source: "web_login_session" });
@@ -142,6 +144,12 @@
           if (sessionToken && window.TelePortKeyring && typeof window.TelePortKeyring.authenticateWebSession === "function") {
             window.TelePortKeyring.authenticateWebSession(sessionToken).then((v1Res) => {
               window._tpStatusBannerDismissed = false;
+              if (v1Res && v1Res.ok && v1Res.bootstrapped_tag0) {
+                showHudToast("✅ Einladungs-Schlüssel (TPKEY1) automatisch mit deinem Konto verknüpft!");
+              }
+              if (typeof syncDeviceOnboardingAutoCheckClient === "function") {
+                try { syncDeviceOnboardingAutoCheckClient(); } catch (_ac) {}
+              }
               refreshTeleportStatusAmpelBannerClient();
               if (typeof window.syncTvReceiverLifecycleClient === "function") {
                 try { window.syncTvReceiverLifecycleClient(); } catch (_se) {}
@@ -217,19 +225,29 @@
         }
       }
 
-      function logoutWebSession() {
-        if (typeof window.unregisterTvPresenceBeforeLogoutClient === "function") {
-          try { window.unregisterTvPresenceBeforeLogoutClient(); } catch (_e) {}
-        }
+      function clearInMemoryClientAuthAndDiagnosticsState() {
         sessionToken = "";
+        if (typeof rawInitData !== "undefined") rawInitData = "";
         if (typeof rawLaunchToken !== "undefined") rawLaunchToken = "";
-        try { localStorage.removeItem("tma_session_token"); } catch (e) {}
-        try { localStorage.removeItem("tp_v1_session"); } catch (e) {}
-        try { localStorage.removeItem("tp_v1_session_token"); } catch (e) {}
-        try { localStorage.removeItem("tma_auth_user_v1"); } catch (e) {}
-        try { localStorage.removeItem("tma_recent_sent_v1"); } catch (e) {}
-        try { sessionStorage.removeItem("tma_launch_token"); } catch (e) {}
-        stopDeviceOnboardingTimersClient();
+        state.isAuthenticated = false;
+        state.hasInitData = false;
+        state.authUser = null;
+        chatId = "guest";
+        if (typeof savedKeysSet !== "undefined" && savedKeysSet && typeof savedKeysSet.clear === "function") savedKeysSet.clear();
+        savedKeysHydratedChatId = "";
+        settingsHydratedChatId = "";
+        if (typeof stopBotCodePollClient === "function") {
+          try { stopBotCodePollClient(); } catch (_e) {}
+        }
+        if (typeof stopDeviceOnboardingTimersClient === "function") {
+          try { stopDeviceOnboardingTimersClient(); } catch (_e) {}
+        }
+        if (typeof window.stopAllTelePortLifecyclePollsClient === "function") {
+          try { window.stopAllTelePortLifecyclePollsClient(); } catch (_e) {}
+        }
+        if (typeof dismissTelePortDeviceRevokedScreenClient === "function") {
+          try { dismissTelePortDeviceRevokedScreenClient(); } catch (_e) {}
+        }
         _tpDeviceOnboardingState.activeOption = "none";
         _tpDeviceOnboardingState.pairingState = null;
         _tpDeviceOnboardingState.pairingBusy = false;
@@ -260,15 +278,27 @@
         if (window._tpSessionExpiredState) {
           window._tpSessionExpiredState.expired = false;
           window._tpSessionExpiredState.dismissed = false;
+          window._tpSessionExpiredState.reauthInFlight = false;
         }
         if (window._tpCatalogSyncResumeState) {
           window._tpCatalogSyncResumeState.interrupted = false;
           window._tpCatalogSyncResumeState.reason = "";
           window._tpCatalogSyncResumeState.dismissed = false;
         }
-        if (window.TelePortKeyring && typeof window.TelePortKeyring.setSessionToken === "function") {
-          try { window.TelePortKeyring.setSessionToken(""); } catch (_e) {}
+        if (window._tpDeviceRevokedState) {
+          window._tpDeviceRevokedState.revoked = false;
+          window._tpDeviceRevokedState.detail = "";
+          window._tpDeviceRevokedState.at = 0;
         }
+        if (window._tpKeyRotationState) {
+          window._tpKeyRotationState.pendingVersion = 0;
+          window._tpKeyRotationState.checking = false;
+          window._tpKeyRotationState.rotatedVersion = 0;
+          window._tpKeyRotationState.rotatedUntilMs = 0;
+        }
+        window._tpLastTofuDiagInfo = null;
+        window._tpV1MovieSourcesCache = null;
+        window.__lastResolvedTelePortV1Source = null;
         window._tpServerTgApiConfigState = {
           fetched: false,
           fetching: false,
@@ -286,20 +316,9 @@
           backupImportJob.running = false;
           backupImportJob.paused = true;
         }
-        if (!rawInitData) {
-          state.isAuthenticated = false;
-          state.authUser = null;
-          chatId = "guest";
-          if (typeof savedKeysSet !== "undefined" && savedKeysSet && typeof savedKeysSet.clear === "function") savedKeysSet.clear();
-          if (window.TelePortKeyring && typeof window.TelePortKeyring.clearUserSession === "function") {
-            try { window.TelePortKeyring.clearUserSession().catch(() => {}); } catch (_e) {}
-          }
-          if (window.TelePortCatalog && typeof window.TelePortCatalog.clearUserSessionState === "function") {
-            try { window.TelePortCatalog.clearUserSessionState().catch(() => {}); } catch (_e) {}
-          }
+        if (typeof window.resetTpV1ModalStateOnLogoutClient === "function") {
+          try { window.resetTpV1ModalStateOnLogoutClient(); } catch (_e) {}
         }
-        savedKeysHydratedChatId = "";
-        settingsHydratedChatId = "";
         if (typeof window.invalidateClientWishlistCache === "function") window.invalidateClientWishlistCache();
         window._lastAdminOverviewCache = null;
         window._adminReportsCache = [];
@@ -307,10 +326,45 @@
         if (typeof stopFloatingImportStatusPolling === "function") stopFloatingImportStatusPolling();
         if (typeof updateFloatingImportStatusBarDom === "function") updateFloatingImportStatusBarDom();
         clearClientMediaCaches();
+        window._tpPendingDeltaSyncBadgeState = { upserted: 0, deleted: 0 };
+      }
+
+      function logoutWebSession() {
+        if (typeof setExplicitLogoutActiveClient === "function") setExplicitLogoutActiveClient(true);
+        const logoutEpoch = typeof bumpClientAuthEpochClient === "function" ? bumpClientAuthEpochClient() : 0;
+        if (typeof window.unregisterTvPresenceBeforeLogoutClient === "function") {
+          try { window.unregisterTvPresenceBeforeLogoutClient(); } catch (_e) {}
+        }
+        try { localStorage.removeItem("tma_session_token"); } catch (e) {}
+        try { localStorage.removeItem("tp_v1_session"); } catch (e) {}
+        try { localStorage.removeItem("tp_v1_session_token"); } catch (e) {}
+        try { localStorage.removeItem("tma_auth_user_v1"); } catch (e) {}
+        try { localStorage.removeItem("tma_recent_sent_v1"); } catch (e) {}
+        try { localStorage.removeItem("tp_v1_pending_invite_token"); } catch (e) {}
+        try { localStorage.removeItem("tp_v1_pending_invite_bootstrap"); } catch (e) {}
+        try { sessionStorage.removeItem("tma_launch_token"); } catch (e) {}
+        try { sessionStorage.removeItem("tp_v1_pending_invite_token"); } catch (e) {}
+        try { sessionStorage.removeItem("tp_v1_pending_invite_bootstrap"); } catch (e) {}
+
+        clearInMemoryClientAuthAndDiagnosticsState();
+
+        const cleanupTasks = [];
+        if (window.TelePortKeyring && typeof window.TelePortKeyring.clearUserSession === "function") {
+          try {
+            cleanupTasks.push(Promise.resolve(window.TelePortKeyring.clearUserSession()).catch(() => {}));
+          } catch (_e) {}
+        } else if (window.TelePortKeyring && typeof window.TelePortKeyring.setSessionToken === "function") {
+          try { window.TelePortKeyring.setSessionToken(""); } catch (_e) {}
+        }
+        if (window.TelePortCatalog && typeof window.TelePortCatalog.clearUserSessionState === "function") {
+          try {
+            cleanupTasks.push(Promise.resolve(window.TelePortCatalog.clearUserSessionState()).catch(() => {}));
+          } catch (_e) {}
+        }
+
         if (typeof rerenderMountedTgApiCredsCardsClient === "function") {
           try { rerenderMountedTgApiCredsCardsClient(); } catch (_e) {}
         }
-        window._tpPendingDeltaSyncBadgeState = { upserted: 0, deleted: 0 };
         if (typeof window.renderDeltaSyncUpdateBadgeClient === "function") {
           try { window.renderDeltaSyncUpdateBadgeClient(); } catch (_e) {}
         }
@@ -322,7 +376,22 @@
         }
         updateSyncBadge();
         closeAccountModalClient(false);
+        if (typeof showHudToast === "function") {
+          showHudToast("👋 Erfolgreich abgemeldet.");
+        }
         goHome();
+
+        if (cleanupTasks.length > 0) {
+          Promise.allSettled(cleanupTasks).then(() => {
+            if (typeof getClientAuthEpochClient === "function" && getClientAuthEpochClient() !== logoutEpoch) return;
+            if (typeof updateSyncBadge === "function") {
+              try { updateSyncBadge(); } catch (_e) {}
+            }
+            if (typeof refreshAccountStatusDiagnosisMountClient === "function" && document.getElementById("tpAccountDiagMount")) {
+              try { refreshAccountStatusDiagnosisMountClient(); } catch (_e) {}
+            }
+          });
+        }
       }
 
       function toggleAccountFullResetWarningClient(show) {
@@ -359,19 +428,27 @@
           preservedTgInitParams = sessionStorage.getItem("__telegram__initParams");
         } catch (_e) {}
         try {
+          if (typeof setExplicitLogoutActiveClient === "function") setExplicitLogoutActiveClient(true);
+          if (typeof bumpClientAuthEpochClient === "function") bumpClientAuthEpochClient();
           if (typeof window.unregisterTvPresenceBeforeLogoutClient === "function") {
             try { window.unregisterTvPresenceBeforeLogoutClient(); } catch (_e) {}
           }
+          clearInMemoryClientAuthAndDiagnosticsState();
           try {
             if (window.TelePortKeyring && typeof window.TelePortKeyring.clearAllLocalData === "function") {
               await window.TelePortKeyring.clearAllLocalData();
             } else if (window.TelePortKeyring && typeof window.TelePortKeyring.clearUserSession === "function") {
-              await window.TelePortKeyring.clearUserSession();
+              await window.TelePortKeyring.clearUserSession({ clearDeviceKeys: true });
             }
           } catch (_e) {}
           try {
             if (window.TelePortCatalog && typeof window.TelePortCatalog.clearUserSessionState === "function") {
-              await window.TelePortCatalog.clearUserSessionState();
+              await window.TelePortCatalog.clearUserSessionState({ closeDb: true });
+            }
+          } catch (_e) {}
+          try {
+            if (typeof clearLocalMtprotoIndexedDbFallbackClient === "function") {
+              await clearLocalMtprotoIndexedDbFallbackClient();
             }
           } catch (_e) {}
           try {
@@ -379,13 +456,13 @@
             if (tgWebApp && tgWebApp.SecureStorage && typeof tgWebApp.SecureStorage.clear === "function") {
               await new Promise((resolve) => {
                 try { tgWebApp.SecureStorage.clear(() => resolve()); } catch (_e) { resolve(); }
-                setTimeout(resolve, 400);
+                setTimeout(resolve, 450);
               });
             }
             if (tgWebApp && tgWebApp.DeviceStorage && typeof tgWebApp.DeviceStorage.clear === "function") {
               await new Promise((resolve) => {
                 try { tgWebApp.DeviceStorage.clear(() => resolve()); } catch (_e) { resolve(); }
-                setTimeout(resolve, 400);
+                setTimeout(resolve, 450);
               });
             }
           } catch (_e) {}
@@ -395,10 +472,24 @@
             if (preservedTgInitParams) {
               sessionStorage.setItem("__telegram__initParams", preservedTgInitParams);
             }
+            // Wichtig: Nach vollständigem Reset im abgemeldeten Gast-Zustand starten (kein sofortiger stiller Auto-Relogin in Telegram Mini App)
+            sessionStorage.setItem("tp_explicit_logout_v1", "1");
           } catch (_e) {}
           try {
             const dbNames = new Set([
               "teleport_v1_keyring_db",
+              "teleport_v1_catalog_db",
+              "teleport_v1_device_wrap_keys",
+              "teleport_v1_admin_db",
+              "teleport_v1_tmdb_cache_db",
+              "teleport_tma_cache_v1",
+              "tma_backup_job_idb_v1",
+              "teleport_mtproto_v1_main",
+              "teleport_mtproto_v1_dc1",
+              "teleport_mtproto_v1_dc2",
+              "teleport_mtproto_v1_dc3",
+              "teleport_mtproto_v1_dc4",
+              "teleport_mtproto_v1_dc5",
               "teleport_keyring_v1",
               "teleport_catalog_v1",
               "teleport_vault_v1",
@@ -420,7 +511,7 @@
                 req.onsuccess = () => resolve();
                 req.onerror = () => resolve();
                 req.onblocked = () => resolve();
-                setTimeout(resolve, 600);
+                setTimeout(resolve, 700);
               } catch (_e) {
                 resolve();
               }
@@ -428,22 +519,48 @@
             await Promise.all(deletions);
           } catch (_e) {}
           try {
+            if (typeof navigator !== "undefined" && navigator.serviceWorker && navigator.serviceWorker.controller) {
+              await new Promise((resolve) => {
+                try {
+                  const ch = new MessageChannel();
+                  ch.port1.onmessage = () => resolve();
+                  navigator.serviceWorker.controller.postMessage({ type: "TP_CLEAR_UI_CACHE" }, [ch.port2]);
+                } catch (_swErr) {
+                  resolve();
+                }
+                setTimeout(resolve, 400);
+              });
+            }
+          } catch (_e) {}
+          try {
             if (window.caches && typeof window.caches.keys === "function") {
               const keys = await window.caches.keys();
               await Promise.all(keys.map((k) => window.caches.delete(k).catch(() => false)));
             }
           } catch (_e) {}
+          updateSyncBadge();
+          if (typeof refreshAccountStatusDiagnosisMountClient === "function" && document.getElementById("tpAccountDiagMount")) {
+            try { refreshAccountStatusDiagnosisMountClient(); } catch (_e) {}
+          }
           setResetFeedback("✅ Alles lokal zurückgesetzt — lade TelePort sauber neu…");
           setTimeout(() => {
-            const curHash = String(window.location.hash || "");
-            const tgHash = curHash.indexOf("tgWebAppData") !== -1 ? curHash : "";
-            const nextUrl = window.location.origin + "/" + tgHash;
+            const curPath = String(window.location.pathname || "/");
+            const basePath = curPath.startsWith("/app") ? "/app" : "/";
+            // Einzigartiger Query-Parameter erzwingt einen echten Voll-Reload (verhindert Same-Document-Hash-No-Op in Browser/WebView)
+            const nextUrl = window.location.origin + basePath + "?tp_reset=" + Date.now();
             try {
               window.location.replace(nextUrl);
             } catch (_e) {
-              window.location.href = nextUrl;
+              try {
+                window.location.href = nextUrl;
+              } catch (_e2) {
+                window.location.reload();
+              }
             }
-          }, 250);
+            setTimeout(() => {
+              try { window.location.reload(); } catch (_rErr) {}
+            }, 1200);
+          }, 220);
           return true;
         } catch (err) {
           if (typeof tpSetButtonBusyClient === "function") {
@@ -966,10 +1083,34 @@
         }
       }
 
-      // Prüft strikt, ob der aktuelle Nutzer VIP-Mitglied (oder Admin) oder ein authentifizierter TelePort-V1-Nutzer ist:
+      // Jeder Nutzer mit aktivem Katalog-Schlüssel (Live-App-Key / entschlüsseltem V1-Katalog) gilt automatisch als VIP-Nutzer.
+      function hasCatalogKeyVipClient() {
+        try {
+          if (window.TelePortKeyring) {
+            if (typeof window.TelePortKeyring.hasLiveAppKey === "function" && window.TelePortKeyring.hasLiveAppKey()) return true;
+            if (typeof window.TelePortKeyring.getAllLiveAppKeysMap === "function" && window.TelePortKeyring.getAllLiveAppKeysMap().size > 0) return true;
+          }
+        } catch (_e) {}
+        try {
+          if (window.TelePortNative && window.TelePortCatalog && typeof window.TelePortCatalog.getNativeConnectionStatus === "function") {
+            const ns = window.TelePortCatalog.getNativeConnectionStatus();
+            if (ns && ns.has_app_key) return true;
+          }
+        } catch (_e) {}
+        try {
+          if (typeof getLocalTeleportCatalogCountClient === "function" && getLocalTeleportCatalogCountClient() > 0) return true;
+        } catch (_e) {}
+        return false;
+      }
+      window.hasCatalogKeyVipClient = hasCatalogKeyVipClient;
+
+      // Prüft strikt, ob der aktuelle Nutzer VIP-Mitglied (oder Admin) oder Besitzer des Katalog-Schlüssels / freigeschalteter V1-Nutzer ist:
       // Qualitäten & Streams werden ausschließlich VIP-Mitgliedern bzw. freigeschalteten V1-Geräten angezeigt!
       function isCurrentUserVip() {
         if (state && state.isAuthenticated && state.authUser && (state.authUser.isVip || state.authUser.isAdmin)) {
+          return true;
+        }
+        if (hasCatalogKeyVipClient()) {
           return true;
         }
         try {
@@ -977,7 +1118,6 @@
             if (typeof window.TelePortKeyring.hasUserPrivateKey === "function" && window.TelePortKeyring.hasUserPrivateKey()) return true;
             const v1Tok = typeof window.TelePortKeyring.getSessionToken === "function" ? String(window.TelePortKeyring.getSessionToken() || "") : "";
             if (v1Tok.startsWith("tp1s.")) return true;
-            if (typeof window.TelePortKeyring.getAllLiveAppKeysMap === "function" && window.TelePortKeyring.getAllLiveAppKeysMap().size > 0) return true;
           }
         } catch (_e) {}
         try {
@@ -992,28 +1132,21 @@
         return false;
       }
 
-      // Strenge Sichtbarkeitsprüfung für das grüne VIP-Punkt-Icon:
-      // Ausschließlich sichtbar für VIPs & Admins bzw. echte Besitzer des entschlüsselten Katalogs (Live-App-Key + lokale Titel).
+      // Sichtbarkeitsprüfung für das grüne VIP-Punkt-Icon:
+      // Sichtbar für VIPs, Admins sowie jeden Nutzer, der den Katalog-Schlüssel (Live-App-Key) besitzt.
       function canDisplayVipGreenDotClient() {
+        if (hasCatalogKeyVipClient()) {
+          return true;
+        }
         const authU = (state && state.isAuthenticated && state.authUser && typeof state.authUser === "object")
           ? state.authUser
           : null;
         if (authU) {
           if (Boolean(authU.isVip) || Boolean(authU.isAdmin)) return true;
-          // Explizit angemeldeter normaler Nutzer ohne VIP/Admin-Rolle sieht das grüne VIP-Icon nicht.
+          // Explizit angemeldeter normaler Nutzer ohne VIP/Admin-Rolle und ohne Katalog-Schlüssel sieht das grüne VIP-Icon nicht.
           return false;
         }
-        // 0-Worker-Offline / gepairtes TV-/V1-Gerät ohne Legacy-authUser: nur wenn Katalog-Schlüssel UND entschlüsselter Katalog vorliegen.
-        try {
-          const hasLiveKey = Boolean(
-            (window.TelePortKeyring && typeof window.TelePortKeyring.getAllLiveAppKeysMap === "function" && window.TelePortKeyring.getAllLiveAppKeysMap().size > 0) ||
-            (window.TelePortNative && window.TelePortCatalog && typeof window.TelePortCatalog.getNativeConnectionStatus === "function" && Boolean(window.TelePortCatalog.getNativeConnectionStatus()?.has_app_key))
-          );
-          const localCatCount = typeof getLocalTeleportCatalogCountClient === "function" ? getLocalTeleportCatalogCountClient() : 0;
-          return Boolean(hasLiveKey && localCatCount > 0);
-        } catch (_e) {
-          return false;
-        }
+        return false;
       }
       window.canDisplayVipGreenDotClient = canDisplayVipGreenDotClient;
 

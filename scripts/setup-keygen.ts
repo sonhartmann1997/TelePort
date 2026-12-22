@@ -6,7 +6,12 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { ed25519 } from '@noble/curves/ed25519';
-import { base64UrlToBytes, bytesToBase64Url, bytesToHex } from '../src/crypto/teleport-crypto-v2';
+import {
+  base64UrlToBytes,
+  bytesToBase64Url,
+  bytesToHex,
+  generateAdminEscrowX25519KeyPair,
+} from '../src/crypto/teleport-crypto-v2';
 
 /**
  * TelePort V1.4-Final — Local Zero-Knowledge Initial Setup & Key Generation Helper.
@@ -21,6 +26,7 @@ import { base64UrlToBytes, bytesToBase64Url, bytesToHex } from '../src/crypto/te
 
 export const FORBIDDEN_CLOUDFLARE_SECRETS = new Set([
   'ADMIN_ED25519_PRIVATE_KEY',
+  'ADMIN_ESCROW_X25519_PRIVATE_KEY',
   'LIVE_APP_KEY',
   'APP_KEY',
   'USER_PSK',
@@ -59,6 +65,7 @@ export const ALLOWED_CLOUDFLARE_SECRETS = new Set([
   'BEACON_CHAT_ID',
   'DELIVERY_BOT_TOKENS',
   'DELIVERY_BOT_USERNAMES',
+  'R2_SNAPSHOT_PUBLIC_URL',
 ]);
 
 export interface GenerateVaultResult {
@@ -92,6 +99,8 @@ export async function generateInitialVault(
 
   const adminPrivateKeyFile = path.join(resolvedVault, 'admin_ed25519_private.key');
   const adminPublicKeyFile = path.join(resolvedVault, 'admin_ed25519_public.key');
+  const adminEscrowPrivateKeyFile = path.join(resolvedVault, 'admin_escrow_x25519_private.key');
+  const adminEscrowPublicKeyFile = path.join(resolvedVault, 'admin_escrow_x25519_public.key');
   const liveAppKeyFile = path.join(resolvedVault, 'live_app_key.key');
   const userPskFile = path.join(resolvedVault, 'user_psk.key');
   const cloudflareSecretsFile = path.join(resolvedVault, 'cloudflare-worker-secrets.json');
@@ -114,6 +123,9 @@ export async function generateInitialVault(
   // RFC 8410 Ed25519 PKCS#8 ends with the 32-byte raw private seed
   const rawPrivSeed = pkcs8Priv.slice(pkcs8Priv.byteLength - 32);
 
+  // Generate strictly separate RFC-7748 X25519 Admin Escrow keypair
+  const escrowKp = generateAdminEscrowX25519KeyPair();
+
   const liveAppKey = new Uint8Array(crypto.randomBytes(32));
   const userPsk = new Uint8Array(crypto.randomBytes(32));
   const userHashPepper = bytesToHex(new Uint8Array(crypto.randomBytes(32)));
@@ -127,9 +139,14 @@ export async function generateInitialVault(
     if (adminPublicKeyB64u.length !== 43) {
       throw new Error(`INVALID_ED25519_PUB_LEN:${adminPublicKeyB64u.length}`);
     }
+    if (escrowKp.publicKeyB64u === adminPublicKeyB64u) {
+      throw new Error('ESCROW_KEY_SEPARATION_VIOLATION');
+    }
 
     writeSecretFile0600(adminPrivateKeyFile, `${bytesToBase64Url(rawPrivSeed)}\n`);
     writeSecretFile0600(adminPublicKeyFile, `${adminPublicKeyB64u}\n`);
+    writeSecretFile0600(adminEscrowPrivateKeyFile, `${bytesToBase64Url(escrowKp.privateKey32)}\n`);
+    writeSecretFile0600(adminEscrowPublicKeyFile, `${escrowKp.publicKeyB64u}\n`);
     writeSecretFile0600(liveAppKeyFile, `${bytesToBase64Url(liveAppKey)}\n`);
     writeSecretFile0600(userPskFile, `${bytesToBase64Url(userPsk)}\n`);
 
@@ -160,6 +177,7 @@ export async function generateInitialVault(
   } finally {
     pkcs8Priv.fill(0);
     rawPrivSeed.fill(0);
+    escrowKp.privateKey32.fill(0);
     liveAppKey.fill(0);
     userPsk.fill(0);
   }
@@ -381,9 +399,14 @@ export function generateApkSigningKeystore(opts: {
 const VAULT_BACKUP_FILES = [
   'admin_ed25519_private.key',
   'admin_ed25519_public.key',
+  'admin_escrow_x25519_private.key',
+  'admin_escrow_x25519_public.key',
   'live_app_key.key',
+  'keyring-history.json',
   'user_psk.key',
   'user-psks.json',
+  'vip-club-cards.json',
+  'r2-snapshot-state.json',
   'cloudflare-worker-secrets.json',
   'admin-contacts.json',
   'teleport-release.jks',
@@ -558,6 +581,7 @@ export const ALLOWED_GITHUB_APK_SECRETS = new Set([
 
 export const FORBIDDEN_GITHUB_SECRETS = new Set([
   'ADMIN_ED25519_PRIVATE_KEY',
+  'ADMIN_ESCROW_X25519_PRIVATE_KEY',
   'LIVE_APP_KEY',
   'APP_KEY',
   'USER_PSK',

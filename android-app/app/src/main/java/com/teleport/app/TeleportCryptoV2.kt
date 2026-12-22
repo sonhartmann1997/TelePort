@@ -5,6 +5,7 @@ import com.google.crypto.tink.subtle.Ed25519Verify
 import com.google.crypto.tink.subtle.X25519
 import java.io.ByteArrayOutputStream
 import java.math.BigInteger
+import java.net.URI
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.charset.CharacterCodingException
@@ -1465,5 +1466,1440 @@ object TeleportCryptoV2 {
             Arrays.fill(plaintext, 0.toByte())
         }
     }
+
+    // =========================================================================
+    // 7. K1/K2 VIP Key System & 0-Worker-R2 Snapshot Parity (CONTRACT.md §8-9)
+    //    Bit-identical to src/crypto/teleport-crypto-v2.ts (Golden Vectors F-J + R2)
+    // =========================================================================
+
+    const val WELCOME_PBKDF2_ITERATIONS = 310_000
+    const val WELCOME_ENVELOPE_SCHEMA_V1 = 1
+    const val VIP_INVITE_CODE_BYTES = 10
+    const val VIP_INVITE_CODE_CHARS = 16
+    const val R2_SNAP_HKDF_SALT = "TP_R2_SNAP_V1"
+    const val R2_SNAP_MANIFEST_SIG_PREFIX = "teleport:v1:sig:r2-snap-manifest:"
+    const val R2_SNAP_MAX_CHUNKS = 500
+
+    private const val CROCKFORD_ALPHABET = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
+    private val R2_SNAP_CHUNK_FILE_REGEX = Regex("\\Atp-snap-\\d{4}\\.bin\\z")
+    private val R2_SNAP_CHUNK_PREFIX_REGEX = Regex("\\As/[0-9a-f]{32}/\\z")
+    private val R2_SNAP_SHA256_B64U_REGEX = Regex("\\A[A-Za-z0-9_-]{43}\\z")
+    private val ED25519_SIG_B64U_REGEX = Regex("\\A[A-Za-z0-9_-]{86}\\z")
+    private val PRIVATE_IPV4_HOST_REGEX = Regex(
+        "\\A(?:0\\.|127\\.|10\\.|192\\.168\\.|169\\.254\\.|172\\.(?:1[6-9]|2\\d|3[01])\\.|100\\.(?:6[4-9]|[7-9]\\d|1[01]\\d|12[0-7])\\.)"
+    )
+    private val PRIVATE_IPV6_HOST_REGEX = Regex("\\A(?:::1\\z|::\\z|::ffff:|fc|fd|fe[89ab])", RegexOption.IGNORE_CASE)
+    private val URL_FORBIDDEN_CHARS_REGEX = Regex("[\\s;'\"<>\\\\\\x00-\\x1f\\x7f]")
+    private val CONTROL_CHARS_REGEX = Regex("[\\x00-\\x1f\\x7f]")
+
+    data class VisualSasSymbol(
+        val index: Int,
+        val emoji: String,
+        val label: String
+    )
+
+    data class VisualSas3Result(
+        val indices: List<Int>,
+        val symbols: List<VisualSasSymbol>,
+        val display: String
+    )
+
+    /**
+     * Canonical 32-symbol table for Visual SAS-3 (5 bits per symbol, 3 symbols = 15 bits).
+     * Order MUST stay bit-identical to `VISUAL_SAS_SYMBOLS_32` in `src/crypto/teleport-crypto-v2.ts`.
+     */
+    val VISUAL_SAS_SYMBOLS_32: List<VisualSasSymbol> = listOf(
+        VisualSasSymbol(0, "☀️", "Sonne"),
+        VisualSasSymbol(1, "🚲", "Fahrrad"),
+        VisualSasSymbol(2, "🌲", "Baum"),
+        VisualSasSymbol(3, "⚓", "Anker"),
+        VisualSasSymbol(4, "🏠", "Haus"),
+        VisualSasSymbol(5, "🔑", "Schlüssel"),
+        VisualSasSymbol(6, "🎸", "Gitarre"),
+        VisualSasSymbol(7, "⛵", "Schiff"),
+        VisualSasSymbol(8, "🌙", "Mond"),
+        VisualSasSymbol(9, "⭐", "Stern"),
+        VisualSasSymbol(10, "🔥", "Feuer"),
+        VisualSasSymbol(11, "☔", "Schirm"),
+        VisualSasSymbol(12, "🍎", "Apfel"),
+        VisualSasSymbol(13, "☕", "Kaffee"),
+        VisualSasSymbol(14, "⏰", "Wecker"),
+        VisualSasSymbol(15, "📖", "Buch"),
+        VisualSasSymbol(16, "🔔", "Glocke"),
+        VisualSasSymbol(17, "📷", "Kamera"),
+        VisualSasSymbol(18, "🚂", "Zug"),
+        VisualSasSymbol(19, "🚀", "Rakete"),
+        VisualSasSymbol(20, "👑", "Krone"),
+        VisualSasSymbol(21, "💎", "Diamant"),
+        VisualSasSymbol(22, "🎈", "Ballon"),
+        VisualSasSymbol(23, "🎁", "Geschenk"),
+        VisualSasSymbol(24, "⚽", "Ball"),
+        VisualSasSymbol(25, "🌻", "Blume"),
+        VisualSasSymbol(26, "🐟", "Fisch"),
+        VisualSasSymbol(27, "🐱", "Katze"),
+        VisualSasSymbol(28, "🐶", "Hund"),
+        VisualSasSymbol(29, "🐝", "Biene"),
+        VisualSasSymbol(30, "🐸", "Frosch"),
+        VisualSasSymbol(31, "⛺", "Zelt")
+    )
+
+    fun deriveVisualSas3(input: ByteArray): VisualSas3Result {
+        require(input.isNotEmpty()) { "VISUAL_SAS_INVALID_INPUT" }
+        val digest = sha256(input)
+        val b0 = digest[0].toInt() and 0xFF
+        val b1 = digest[1].toInt() and 0xFF
+        val idx0 = (b0 ushr 3) and 0x1F
+        val idx1 = (((b0 and 0x07) shl 2) or ((b1 ushr 6) and 0x03)) and 0x1F
+        val idx2 = (b1 ushr 1) and 0x1F
+        val s0 = VISUAL_SAS_SYMBOLS_32[idx0]
+        val s1 = VISUAL_SAS_SYMBOLS_32[idx1]
+        val s2 = VISUAL_SAS_SYMBOLS_32[idx2]
+        val display = "${s0.emoji} ${s0.label} · ${s1.emoji} ${s1.label} · ${s2.emoji} ${s2.label}"
+        return VisualSas3Result(
+            indices = listOf(idx0, idx1, idx2),
+            symbols = listOf(s0, s1, s2),
+            display = display
+        )
+    }
+
+    fun deriveVisualSas3(inputUtf8: String): VisualSas3Result {
+        require(inputUtf8.isNotEmpty()) { "VISUAL_SAS_INVALID_INPUT" }
+        return deriveVisualSas3(inputUtf8.toByteArray(Charsets.UTF_8))
+    }
+
+    private fun crockfordCharToVal(ch: Char): Int = when (ch) {
+        in '0'..'9' -> ch - '0'
+        in 'A'..'H' -> ch - 'A' + 10
+        'J', 'K' -> ch - 'A' + 9
+        'M', 'N' -> ch - 'A' + 8
+        in 'P'..'T' -> ch - 'A' + 7
+        in 'V'..'Z' -> ch - 'A' + 6
+        else -> -1
+    }
+
+    fun normalizeVipInviteCode16(raw: String): String {
+        val sb = StringBuilder(VIP_INVITE_CODE_CHARS)
+        for (ch in raw.uppercase()) {
+            when (ch) {
+                ' ', '\t', '\r', '\n', '-', '_', '.', '\u2010', '\u2011', '\u2012', '\u2013', '\u2014', '\u2015', '\u2212' -> continue
+                'O' -> sb.append('0')
+                'I', 'L' -> sb.append('1')
+                else -> {
+                    if (crockfordCharToVal(ch) < 0) {
+                        throw IllegalArgumentException("VIP_CODE_INVALID_CHAR")
+                    }
+                    sb.append(ch)
+                }
+            }
+        }
+        if (sb.length != VIP_INVITE_CODE_CHARS) {
+            throw IllegalArgumentException("VIP_CODE_INVALID_LENGTH")
+        }
+        return sb.toString()
+    }
+
+    fun formatVipInviteCode16(raw: String): String {
+        val norm = normalizeVipInviteCode16(raw)
+        return "${norm.substring(0, 4)}-${norm.substring(4, 8)}-${norm.substring(8, 12)}-${norm.substring(12, 16)}"
+    }
+
+    fun encodeVipInviteCode16FromBytes(bytes10: ByteArray): String {
+        require(bytes10.size == VIP_INVITE_CODE_BYTES) { "VIP_CODE_BYTES_INVALID_LENGTH" }
+        val chars = CharArray(VIP_INVITE_CODE_CHARS)
+        for (block in 0 until 2) {
+            val o = block * 5
+            val c = block * 8
+            val b0 = bytes10[o].toInt() and 0xFF
+            val b1 = bytes10[o + 1].toInt() and 0xFF
+            val b2 = bytes10[o + 2].toInt() and 0xFF
+            val b3 = bytes10[o + 3].toInt() and 0xFF
+            val b4 = bytes10[o + 4].toInt() and 0xFF
+            chars[c] = CROCKFORD_ALPHABET[(b0 ushr 3) and 0x1F]
+            chars[c + 1] = CROCKFORD_ALPHABET[((b0 and 0x07) shl 2) or ((b1 ushr 6) and 0x03)]
+            chars[c + 2] = CROCKFORD_ALPHABET[(b1 ushr 1) and 0x1F]
+            chars[c + 3] = CROCKFORD_ALPHABET[((b1 and 0x01) shl 4) or ((b2 ushr 4) and 0x0F)]
+            chars[c + 4] = CROCKFORD_ALPHABET[((b2 and 0x0F) shl 1) or ((b3 ushr 7) and 0x01)]
+            chars[c + 5] = CROCKFORD_ALPHABET[(b3 ushr 2) and 0x1F]
+            chars[c + 6] = CROCKFORD_ALPHABET[((b3 and 0x03) shl 3) or ((b4 ushr 5) and 0x07)]
+            chars[c + 7] = CROCKFORD_ALPHABET[b4 and 0x1F]
+        }
+        return formatVipInviteCode16(String(chars))
+    }
+
+    fun decodeVipInviteCode16ToBytes(input: String): ByteArray {
+        val norm = normalizeVipInviteCode16(input)
+        val out = ByteArray(VIP_INVITE_CODE_BYTES)
+        for (block in 0 until 2) {
+            val c = block * 8
+            val o = block * 5
+            val v0 = crockfordCharToVal(norm[c])
+            val v1 = crockfordCharToVal(norm[c + 1])
+            val v2 = crockfordCharToVal(norm[c + 2])
+            val v3 = crockfordCharToVal(norm[c + 3])
+            val v4 = crockfordCharToVal(norm[c + 4])
+            val v5 = crockfordCharToVal(norm[c + 5])
+            val v6 = crockfordCharToVal(norm[c + 6])
+            val v7 = crockfordCharToVal(norm[c + 7])
+            out[o] = (((v0 shl 3) or (v1 ushr 2)) and 0xFF).toByte()
+            out[o + 1] = ((((v1 and 0x03) shl 6) or (v2 shl 1) or (v3 ushr 4)) and 0xFF).toByte()
+            out[o + 2] = ((((v3 and 0x0F) shl 4) or (v4 ushr 1)) and 0xFF).toByte()
+            out[o + 3] = ((((v4 and 0x01) shl 7) or (v5 shl 2) or (v6 ushr 3)) and 0xFF).toByte()
+            out[o + 4] = ((((v6 and 0x07) shl 5) or v7) and 0xFF).toByte()
+        }
+        return out
+    }
+
+    fun generateVipInviteCode16(): String {
+        val rnd = ByteArray(VIP_INVITE_CODE_BYTES)
+        secureRandom.nextBytes(rnd)
+        return try {
+            encodeVipInviteCode16FromBytes(rnd)
+        } finally {
+            Arrays.fill(rnd, 0.toByte())
+        }
+    }
+
+    /**
+     * API-24-safe RFC 2898 PBKDF2-HMAC-SHA256 built directly over Conscrypt `HmacSHA256`
+     * (Android API 24-25 / Fire OS 6 lack `SecretKeyFactory("PBKDF2WithHmacSHA256")`, and BC must never be used).
+     */
+    fun pbkdf2HmacSha256(
+        passwordBytes: ByteArray,
+        saltBytes: ByteArray,
+        iterations: Int = WELCOME_PBKDF2_ITERATIONS,
+        dkLen: Int = RAW_KEY_BYTES
+    ): ByteArray {
+        require(passwordBytes.isNotEmpty()) { "PBKDF2 password must not be empty" }
+        require(iterations > 0) { "PBKDF2 iterations must be positive" }
+        require(dkLen > 0) { "PBKDF2 dkLen must be positive" }
+        val hLen = 32
+        val blocks = (dkLen + hLen - 1) / hLen
+        val out = ByteArray(dkLen)
+        val mac = newHmacSha256()
+        mac.init(SecretKeySpec(passwordBytes, "HmacSHA256"))
+        val blockBe = ByteArray(4)
+        var offset = 0
+        for (blockIdx in 1..blocks) {
+            blockBe[0] = ((blockIdx ushr 24) and 0xFF).toByte()
+            blockBe[1] = ((blockIdx ushr 16) and 0xFF).toByte()
+            blockBe[2] = ((blockIdx ushr 8) and 0xFF).toByte()
+            blockBe[3] = (blockIdx and 0xFF).toByte()
+            mac.update(saltBytes)
+            mac.update(blockBe)
+            var u = mac.doFinal()
+            val t = u.copyOf()
+            try {
+                for (iter in 2..iterations) {
+                    val nextU = mac.doFinal(u)
+                    Arrays.fill(u, 0.toByte())
+                    u = nextU
+                    for (j in 0 until hLen) {
+                        t[j] = (t[j].toInt() xor u[j].toInt()).toByte()
+                    }
+                }
+                val take = minOf(hLen, dkLen - offset)
+                System.arraycopy(t, 0, out, offset, take)
+                offset += take
+            } finally {
+                Arrays.fill(u, 0.toByte())
+                Arrays.fill(t, 0.toByte())
+            }
+        }
+        return out
+    }
+
+    private fun decodeNonZeroKey32B64u(b64u: String, label: String): ByteArray {
+        val raw = decodeRawPublicKey32(b64u, label)
+        if (constantTimeEquals(raw, ZERO_32)) {
+            throw SecurityException("ALL_ZERO_KEY:$label")
+        }
+        return raw
+    }
+
+    /**
+     * Strictly validates an optional public `https://` origin URL (no userinfo, path, query, fragment,
+     * whitespace, control chars, or loopback/private hosts). Returns normalized `https://host[:port]` or `null`.
+     */
+    fun normalizePublicHttpsOriginUrl(rawUrl: String?): String? {
+        if (rawUrl == null) return null
+        val trimmed = rawUrl.trim()
+        if (trimmed.isEmpty() || trimmed.length > 256 || URL_FORBIDDEN_CHARS_REGEX.containsMatchIn(trimmed)) {
+            return null
+        }
+        val uri = try {
+            URI(trimmed)
+        } catch (_: Exception) {
+            return null
+        }
+        if (!"https".equals(uri.scheme, ignoreCase = true)) return null
+        if (!uri.rawUserInfo.isNullOrEmpty() || !uri.rawQuery.isNullOrEmpty() || !uri.rawFragment.isNullOrEmpty()) {
+            return null
+        }
+        val path = uri.rawPath.orEmpty()
+        if (path.isNotEmpty() && path != "/") return null
+        val rawHost = uri.host ?: return null
+        val host = rawHost.lowercase().removePrefix("[").removeSuffix("]").removeSuffix(".")
+        if (
+            host.isEmpty() ||
+            host == "localhost" ||
+            host == "0.0.0.0" ||
+            host == "::1" ||
+            host == "::" ||
+            host.endsWith(".localhost") ||
+            host.endsWith(".local") ||
+            host.endsWith(".internal") ||
+            PRIVATE_IPV4_HOST_REGEX.containsMatchIn(host) ||
+            (host.contains(':') && PRIVATE_IPV6_HOST_REGEX.containsMatchIn(host))
+        ) {
+            return null
+        }
+        val port = uri.port
+        if (port != -1 && (port <= 0 || port > 65535)) return null
+        val formattedHost = if (rawHost.contains(':') && !rawHost.startsWith("[")) "[$host]" else host
+        val portSuffix = if (port == -1 || port == 443) "" else ":$port"
+        return "https://$formattedHost$portSuffix"
+    }
+
+    class WelcomeEnvelopeKeyMaterial(
+        val encKey: ByteArray,
+        val claimToken: ByteArray,
+        val claimTokenB64u: String,
+        val claimTokenHash: ByteArray,
+        val claimTokenHashB64u: String
+    ) : AutoCloseable {
+        override fun close() {
+            Arrays.fill(encKey, 0.toByte())
+            Arrays.fill(claimToken, 0.toByte())
+            Arrays.fill(claimTokenHash, 0.toByte())
+        }
+        override fun toString(): String = "WelcomeEnvelopeKeyMaterial[REDACTED]"
+    }
+
+    class WelcomeEnvelopePayloadV1(
+        val schema: Int = WELCOME_ENVELOPE_SCHEMA_V1,
+        val role: String = "vip",
+        val deviceTier: String,
+        val appKeys: Map<Int, String>,
+        val activeAppKeyVersion: Int,
+        val userKeyB64u: String,
+        val userPskB64u: String? = null,
+        val adminEd25519Pubkey: String,
+        val adminEscrowX25519Pubkey: String? = null,
+        val r2SnapshotPublicUrl: String? = null,
+        val labelHint: String? = null
+    ) {
+        override fun toString(): String = "WelcomeEnvelopePayloadV1[REDACTED]"
+    }
+
+    data class SealWelcomeEnvelopeResult(
+        val envelopeB64u: String,
+        val aadUtf8: String,
+        val claimTokenHashB64u: String
+    )
+
+    fun buildWelcomeEnvelopeAadV1(
+        inviteId: String,
+        deviceTier: String,
+        role: String = "vip"
+    ): String {
+        requireValidContractId(inviteId, "invite_id")
+        if (deviceTier != "leaf" && deviceTier != "trusted") {
+            throw IllegalArgumentException("WELCOME_INVALID_DEVICE_TIER")
+        }
+        if (role != "vip") {
+            throw IllegalArgumentException("WELCOME_INVALID_ROLE")
+        }
+        return "TP_WELCOME_AAD_V1:$inviteId:$deviceTier:$role"
+    }
+
+    fun deriveWelcomeEnvelopeKeys(
+        code16: String,
+        inviteId: String
+    ): WelcomeEnvelopeKeyMaterial {
+        val normalizedCode16 = normalizeVipInviteCode16(code16)
+        requireValidContractId(inviteId, "invite_id")
+        val salt = "TP_WELCOME_V1:$inviteId".toByteArray(Charsets.UTF_8)
+        val codeBytes = normalizedCode16.toByteArray(Charsets.UTF_8)
+        var masterInviteKey: ByteArray? = null
+        var encKey: ByteArray? = null
+        var claimToken: ByteArray? = null
+        var claimTokenHash: ByteArray? = null
+        var succeeded = false
+        try {
+            masterInviteKey = pbkdf2HmacSha256(codeBytes, salt, WELCOME_PBKDF2_ITERATIONS, RAW_KEY_BYTES)
+            encKey = hkdfSha256(masterInviteKey, salt, "TP_WELCOME_ENC_V1".toByteArray(Charsets.UTF_8), RAW_KEY_BYTES)
+            claimToken = hkdfSha256(masterInviteKey, salt, "TP_WELCOME_CLAIM_V1".toByteArray(Charsets.UTF_8), RAW_KEY_BYTES)
+            claimTokenHash = sha256(claimToken)
+            val mat = WelcomeEnvelopeKeyMaterial(
+                encKey = encKey,
+                claimToken = claimToken,
+                claimTokenB64u = encodeBase64Url(claimToken),
+                claimTokenHash = claimTokenHash,
+                claimTokenHashB64u = encodeBase64Url(claimTokenHash)
+            )
+            succeeded = true
+            return mat
+        } finally {
+            Arrays.fill(codeBytes, 0.toByte())
+            masterInviteKey?.let { Arrays.fill(it, 0.toByte()) }
+            if (!succeeded) {
+                encKey?.let { Arrays.fill(it, 0.toByte()) }
+                claimToken?.let { Arrays.fill(it, 0.toByte()) }
+                claimTokenHash?.let { Arrays.fill(it, 0.toByte()) }
+            }
+        }
+    }
+
+    fun validateWelcomeEnvelopePayloadV1(payload: WelcomeEnvelopePayloadV1): WelcomeEnvelopePayloadV1 {
+        if (payload.schema != WELCOME_ENVELOPE_SCHEMA_V1) {
+            throw SecurityException("WELCOME_PAYLOAD_UNSUPPORTED_SCHEMA")
+        }
+        if (payload.role != "vip") {
+            throw SecurityException("WELCOME_INVALID_ROLE")
+        }
+        if (payload.deviceTier != "leaf" && payload.deviceTier != "trusted") {
+            throw SecurityException("WELCOME_INVALID_DEVICE_TIER")
+        }
+        if (payload.appKeys.isEmpty() || payload.appKeys.size > 64) {
+            throw SecurityException("WELCOME_APP_KEYS_EMPTY")
+        }
+        val cleanKeys = LinkedHashMap<Int, String>()
+        for ((ver, b64u) in payload.appKeys.entries.sortedBy { it.key }) {
+            if (ver < 1 || ver > 1_000_000) {
+                throw SecurityException("WELCOME_INVALID_APP_KEY_VERSION")
+            }
+            val clean = b64u.trim()
+            val raw = decodeNonZeroKey32B64u(clean, "app_keys[$ver]")
+            Arrays.fill(raw, 0.toByte())
+            cleanKeys[ver] = clean
+        }
+        if (!cleanKeys.containsKey(payload.activeAppKeyVersion)) {
+            throw SecurityException("WELCOME_ACTIVE_APP_KEY_VERSION_MISSING")
+        }
+        val cleanUserKey = payload.userKeyB64u.trim()
+        val ukRaw = decodeNonZeroKey32B64u(cleanUserKey, "user_key_b64u")
+        Arrays.fill(ukRaw, 0.toByte())
+
+        val cleanUserPsk: String? = if (payload.deviceTier == "leaf") {
+            if (payload.userPskB64u != null) {
+                throw SecurityException("WELCOME_LEAF_MUST_NOT_CONTAIN_USER_PSK")
+            }
+            null
+        } else {
+            val rawPsk = payload.userPskB64u?.trim()
+                ?: throw SecurityException("WELCOME_TRUSTED_REQUIRES_USER_PSK")
+            if (rawPsk.isEmpty()) throw SecurityException("WELCOME_TRUSTED_REQUIRES_USER_PSK")
+            val pskBytes = decodeNonZeroKey32B64u(rawPsk, "user_psk_b64u")
+            Arrays.fill(pskBytes, 0.toByte())
+            rawPsk
+        }
+
+        val cleanAdminEd = payload.adminEd25519Pubkey.trim()
+        decodeEd25519PublicKey32(cleanAdminEd, "admin_ed25519_pubkey")
+
+        val cleanEscrow: String? = payload.adminEscrowX25519Pubkey?.let { raw ->
+            val trimmed = raw.trim()
+            decodeX25519PublicKey32(trimmed, "admin_escrow_x25519_pubkey")
+            if (trimmed == cleanAdminEd) {
+                throw SecurityException("ESCROW_KEY_SEPARATION_VIOLATION")
+            }
+            trimmed
+        }
+
+        val cleanR2: String? = payload.r2SnapshotPublicUrl?.let { raw ->
+            normalizePublicHttpsOriginUrl(raw)
+                ?: throw SecurityException("WELCOME_INVALID_R2_SNAPSHOT_URL")
+        }
+
+        val cleanHint: String? = payload.labelHint?.let { raw ->
+            val trimmed = raw.trim()
+            if (trimmed.isEmpty() || trimmed.length > 128 || CONTROL_CHARS_REGEX.containsMatchIn(trimmed)) {
+                throw SecurityException("WELCOME_INVALID_LABEL_HINT")
+            }
+            trimmed
+        }
+
+        return WelcomeEnvelopePayloadV1(
+            schema = WELCOME_ENVELOPE_SCHEMA_V1,
+            role = "vip",
+            deviceTier = payload.deviceTier,
+            appKeys = cleanKeys,
+            activeAppKeyVersion = payload.activeAppKeyVersion,
+            userKeyB64u = cleanUserKey,
+            userPskB64u = cleanUserPsk,
+            adminEd25519Pubkey = cleanAdminEd,
+            adminEscrowX25519Pubkey = cleanEscrow,
+            r2SnapshotPublicUrl = cleanR2,
+            labelHint = cleanHint
+        )
+    }
+
+    // Minimal, strict pure-Kotlin JSON encoder/decoder so TeleportCryptoV2 stays 100% JVM-testable without org.json stubs.
+    private fun escapeJsonString(value: String): String {
+        val sb = StringBuilder(value.length + 2)
+        sb.append('"')
+        for (ch in value) {
+            when (ch) {
+                '"' -> sb.append("\\\"")
+                '\\' -> sb.append("\\\\")
+                '\b' -> sb.append("\\b")
+                '\u000C' -> sb.append("\\f")
+                '\n' -> sb.append("\\n")
+                '\r' -> sb.append("\\r")
+                '\t' -> sb.append("\\t")
+                else -> {
+                    if (ch.code < 0x20) {
+                        sb.append(String.format(java.util.Locale.US, "\\u%04x", ch.code))
+                    } else {
+                        sb.append(ch)
+                    }
+                }
+            }
+        }
+        sb.append('"')
+        return sb.toString()
+    }
+
+    fun serializeWelcomeEnvelopePayloadV1(payload: WelcomeEnvelopePayloadV1): String {
+        val c = validateWelcomeEnvelopePayloadV1(payload)
+        val sb = StringBuilder(512)
+        sb.append('{')
+        sb.append("\"schema\":").append(c.schema)
+        sb.append(",\"role\":").append(escapeJsonString(c.role))
+        sb.append(",\"device_tier\":").append(escapeJsonString(c.deviceTier))
+        sb.append(",\"app_keys\":{")
+        var firstKey = true
+        for ((ver, keyB64u) in c.appKeys.entries.sortedBy { it.key }) {
+            if (!firstKey) sb.append(',')
+            firstKey = false
+            sb.append(escapeJsonString(ver.toString())).append(':').append(escapeJsonString(keyB64u))
+        }
+        sb.append('}')
+        sb.append(",\"active_app_key_version\":").append(c.activeAppKeyVersion)
+        sb.append(",\"user_key_b64u\":").append(escapeJsonString(c.userKeyB64u))
+        if (c.userPskB64u != null) {
+            sb.append(",\"user_psk_b64u\":").append(escapeJsonString(c.userPskB64u))
+        }
+        sb.append(",\"admin_ed25519_pubkey\":").append(escapeJsonString(c.adminEd25519Pubkey))
+        if (c.adminEscrowX25519Pubkey != null) {
+            sb.append(",\"admin_escrow_x25519_pubkey\":").append(escapeJsonString(c.adminEscrowX25519Pubkey))
+        }
+        if (c.r2SnapshotPublicUrl != null) {
+            sb.append(",\"r2_snapshot_public_url\":").append(escapeJsonString(c.r2SnapshotPublicUrl))
+        }
+        if (c.labelHint != null) {
+            sb.append(",\"label_hint\":").append(escapeJsonString(c.labelHint))
+        }
+        sb.append('}')
+        return sb.toString()
+    }
+
+    private class MiniJsonParser(private val src: String) {
+        private var pos = 0
+
+        fun parseRootObject(): Map<String, Any?> {
+            skipWs()
+            val obj = parseObject()
+            skipWs()
+            if (pos != src.length) throw IllegalArgumentException("JSON_TRAILING_CHARS")
+            return obj
+        }
+
+        private fun skipWs() {
+            while (pos < src.length && (src[pos] == ' ' || src[pos] == '\n' || src[pos] == '\r' || src[pos] == '\t')) {
+                pos++
+            }
+        }
+
+        private fun parseValue(): Any? {
+            skipWs()
+            if (pos >= src.length) throw IllegalArgumentException("JSON_EOF")
+            return when (src[pos]) {
+                '{' -> parseObject()
+                '[' -> parseArray()
+                '"' -> parseString()
+                't' -> { expectLiteral("true"); true }
+                'f' -> { expectLiteral("false"); false }
+                'n' -> { expectLiteral("null"); null }
+                '-', in '0'..'9' -> parseNumber()
+                else -> throw IllegalArgumentException("JSON_UNEXPECTED_CHAR")
+            }
+        }
+
+        private fun expectLiteral(lit: String) {
+            if (!src.startsWith(lit, pos)) throw IllegalArgumentException("JSON_BAD_LITERAL")
+            pos += lit.length
+        }
+
+        private fun parseObject(): Map<String, Any?> {
+            if (pos >= src.length || src[pos] != '{') throw IllegalArgumentException("JSON_EXPECTED_OBJECT")
+            pos++
+            val map = LinkedHashMap<String, Any?>()
+            skipWs()
+            if (pos < src.length && src[pos] == '}') {
+                pos++
+                return map
+            }
+            while (true) {
+                skipWs()
+                val key = parseString()
+                skipWs()
+                if (pos >= src.length || src[pos] != ':') throw IllegalArgumentException("JSON_EXPECTED_COLON")
+                pos++
+                val value = parseValue()
+                map[key] = value
+                skipWs()
+                if (pos >= src.length) throw IllegalArgumentException("JSON_UNTERMINATED_OBJECT")
+                when (src[pos]) {
+                    ',' -> pos++
+                    '}' -> { pos++; return map }
+                    else -> throw IllegalArgumentException("JSON_BAD_OBJECT_DELIM")
+                }
+            }
+        }
+
+        private fun parseArray(): List<Any?> {
+            if (pos >= src.length || src[pos] != '[') throw IllegalArgumentException("JSON_EXPECTED_ARRAY")
+            pos++
+            val list = ArrayList<Any?>()
+            skipWs()
+            if (pos < src.length && src[pos] == ']') {
+                pos++
+                return list
+            }
+            while (true) {
+                list.add(parseValue())
+                skipWs()
+                if (pos >= src.length) throw IllegalArgumentException("JSON_UNTERMINATED_ARRAY")
+                when (src[pos]) {
+                    ',' -> pos++
+                    ']' -> { pos++; return list }
+                    else -> throw IllegalArgumentException("JSON_BAD_ARRAY_DELIM")
+                }
+            }
+        }
+
+        private fun parseString(): String {
+            if (pos >= src.length || src[pos] != '"') throw IllegalArgumentException("JSON_EXPECTED_STRING")
+            pos++
+            val sb = StringBuilder()
+            while (pos < src.length) {
+                val ch = src[pos++]
+                when {
+                    ch == '"' -> return sb.toString()
+                    ch == '\\' -> {
+                        if (pos >= src.length) throw IllegalArgumentException("JSON_UNTERMINATED_ESCAPE")
+                        when (val esc = src[pos++]) {
+                            '"' -> sb.append('"')
+                            '\\' -> sb.append('\\')
+                            '/' -> sb.append('/')
+                            'b' -> sb.append('\b')
+                            'f' -> sb.append('\u000C')
+                            'n' -> sb.append('\n')
+                            'r' -> sb.append('\r')
+                            't' -> sb.append('\t')
+                            'u' -> {
+                                if (pos + 4 > src.length) throw IllegalArgumentException("JSON_BAD_UNICODE_ESCAPE")
+                                val hex = src.substring(pos, pos + 4)
+                                pos += 4
+                                sb.append(hex.toInt(16).toChar())
+                            }
+                            else -> throw IllegalArgumentException("JSON_BAD_ESCAPE:$esc")
+                        }
+                    }
+                    ch.code < 0x20 -> throw IllegalArgumentException("JSON_CONTROL_IN_STRING")
+                    else -> sb.append(ch)
+                }
+            }
+            throw IllegalArgumentException("JSON_UNTERMINATED_STRING")
+        }
+
+        private fun parseNumber(): Number {
+            val start = pos
+            if (src[pos] == '-') pos++
+            while (pos < src.length && src[pos] in '0'..'9') pos++
+            var isFloat = false
+            if (pos < src.length && src[pos] == '.') {
+                isFloat = true
+                pos++
+                while (pos < src.length && src[pos] in '0'..'9') pos++
+            }
+            if (pos < src.length && (src[pos] == 'e' || src[pos] == 'E')) {
+                isFloat = true
+                pos++
+                if (pos < src.length && (src[pos] == '+' || src[pos] == '-')) pos++
+                while (pos < src.length && src[pos] in '0'..'9') pos++
+            }
+            val token = src.substring(start, pos)
+            return if (isFloat) token.toDouble() else token.toLong()
+        }
+    }
+
+    fun parseWelcomeEnvelopePayloadV1Json(jsonStr: String): WelcomeEnvelopePayloadV1 {
+        val obj = try {
+            MiniJsonParser(jsonStr).parseRootObject()
+        } catch (e: Exception) {
+            throw SecurityException("WELCOME_PAYLOAD_INVALID_JSON", e)
+        }
+        val schema = (obj["schema"] as? Number)?.toInt() ?: throw SecurityException("WELCOME_PAYLOAD_UNSUPPORTED_SCHEMA")
+        val role = (obj["role"] as? String) ?: throw SecurityException("WELCOME_INVALID_ROLE")
+        val deviceTier = (obj["device_tier"] as? String) ?: throw SecurityException("WELCOME_INVALID_DEVICE_TIER")
+
+        @Suppress("UNCHECKED_CAST")
+        val rawAppKeys = (obj["app_keys"] as? Map<String, Any?>)
+            ?: throw SecurityException("WELCOME_APP_KEYS_EMPTY")
+        val appKeys = LinkedHashMap<Int, String>()
+        for ((k, v) in rawAppKeys) {
+            val ver = k.trim().toIntOrNull() ?: throw SecurityException("WELCOME_INVALID_APP_KEY_VERSION")
+            val valStr = (v as? String) ?: throw SecurityException("WELCOME_INVALID_APP_KEY_VALUE")
+            appKeys[ver] = valStr
+        }
+        val activeVer = (obj["active_app_key_version"] as? Number)?.toInt()
+            ?: throw SecurityException("WELCOME_ACTIVE_APP_KEY_VERSION_MISSING")
+        val userKeyB64u = (obj["user_key_b64u"] as? String)
+            ?: throw SecurityException("WELCOME_USER_KEY_MISSING")
+
+        val hasUserPskKey = obj.containsKey("user_psk_b64u") && obj["user_psk_b64u"] != null
+        val userPskB64u = if (hasUserPskKey) {
+            (obj["user_psk_b64u"] as? String) ?: throw SecurityException("WELCOME_INVALID_USER_PSK")
+        } else {
+            null
+        }
+        val adminEd = (obj["admin_ed25519_pubkey"] as? String)
+            ?: throw SecurityException("WELCOME_ADMIN_PUBKEY_MISSING")
+        val adminEscrow = if (obj.containsKey("admin_escrow_x25519_pubkey") && obj["admin_escrow_x25519_pubkey"] != null) {
+            (obj["admin_escrow_x25519_pubkey"] as? String) ?: throw SecurityException("WELCOME_INVALID_ESCROW_PUBKEY")
+        } else {
+            null
+        }
+        val r2Url = if (obj.containsKey("r2_snapshot_public_url") && obj["r2_snapshot_public_url"] != null) {
+            (obj["r2_snapshot_public_url"] as? String) ?: throw SecurityException("WELCOME_INVALID_R2_SNAPSHOT_URL")
+        } else {
+            null
+        }
+        val labelHint = if (obj.containsKey("label_hint") && obj["label_hint"] != null) {
+            (obj["label_hint"] as? String) ?: throw SecurityException("WELCOME_INVALID_LABEL_HINT")
+        } else {
+            null
+        }
+
+        return validateWelcomeEnvelopePayloadV1(
+            WelcomeEnvelopePayloadV1(
+                schema = schema,
+                role = role,
+                deviceTier = deviceTier,
+                appKeys = appKeys,
+                activeAppKeyVersion = activeVer,
+                userKeyB64u = userKeyB64u,
+                userPskB64u = userPskB64u,
+                adminEd25519Pubkey = adminEd,
+                adminEscrowX25519Pubkey = adminEscrow,
+                r2SnapshotPublicUrl = r2Url,
+                labelHint = labelHint
+            )
+        )
+    }
+
+    fun sealWelcomeEnvelopeV1(
+        code16: String,
+        inviteId: String,
+        payload: WelcomeEnvelopePayloadV1,
+        salt16: ByteArray = ByteArray(GCM_SALT_BYTES).also { secureRandom.nextBytes(it) },
+        nonce12: ByteArray = ByteArray(GCM_NONCE_BYTES).also { secureRandom.nextBytes(it) }
+    ): SealWelcomeEnvelopeResult {
+        val canonical = validateWelcomeEnvelopePayloadV1(payload)
+        val aadUtf8 = buildWelcomeEnvelopeAadV1(inviteId, canonical.deviceTier, canonical.role)
+        val derived = deriveWelcomeEnvelopeKeys(code16, inviteId)
+        return derived.use {
+            val env = encryptGcmV2Envelope(
+                plaintextUtf8 = serializeWelcomeEnvelopePayloadV1(canonical),
+                masterKey32 = it.encKey,
+                aadUtf8 = aadUtf8,
+                bucketSize = BUCKET_SIZE_CATALOG,
+                salt16 = salt16,
+                nonce12 = nonce12
+            )
+            SealWelcomeEnvelopeResult(
+                envelopeB64u = env,
+                aadUtf8 = aadUtf8,
+                claimTokenHashB64u = it.claimTokenHashB64u
+            )
+        }
+    }
+
+    fun openWelcomeEnvelopeV1(
+        envelopeB64u: String,
+        code16: String,
+        inviteId: String,
+        expectedDeviceTier: String,
+        expectedRole: String = "vip"
+    ): WelcomeEnvelopePayloadV1 {
+        val aadUtf8 = buildWelcomeEnvelopeAadV1(inviteId, expectedDeviceTier, expectedRole)
+        val derived = deriveWelcomeEnvelopeKeys(code16, inviteId)
+        return derived.use {
+            val jsonStr = decryptGcmV2Envelope(
+                envelopeB64u = envelopeB64u,
+                masterKey32 = it.encKey,
+                aadUtf8 = aadUtf8,
+                bucketSize = BUCKET_SIZE_CATALOG,
+                maxInflateBytes = 64 * 1024
+            )
+            val validated = parseWelcomeEnvelopePayloadV1Json(jsonStr)
+            if (validated.deviceTier != expectedDeviceTier) {
+                throw SecurityException("WELCOME_DEVICE_TIER_MISMATCH")
+            }
+            if (validated.role != expectedRole) {
+                throw SecurityException("WELCOME_ROLE_MISMATCH")
+            }
+            validated
+        }
+    }
+
+    // --- VIP Club Card V1 ---
+
+    class ParsedClubCardV1(
+        val cardId: String,
+        val mode: String, // "secret256" | "code16"
+        val secret32: ByteArray? = null,
+        val secretB64u: String? = null,
+        val code16Normalized: String? = null,
+        val code16Formatted: String? = null,
+        val payloadString: String
+    ) : AutoCloseable {
+        override fun close() {
+            secret32?.let { Arrays.fill(it, 0.toByte()) }
+        }
+        override fun toString(): String = "ParsedClubCardV1[cardId=$cardId,mode=$mode,REDACTED]"
+    }
+
+    fun buildClubCardEnvelopeAadV1(
+        cardId: String,
+        deviceTier: String,
+        role: String = "vip"
+    ): String {
+        requireValidContractId(cardId, "card_id")
+        if (deviceTier != "leaf" && deviceTier != "trusted") {
+            throw IllegalArgumentException("CLUBCARD_INVALID_DEVICE_TIER")
+        }
+        if (role != "vip") {
+            throw IllegalArgumentException("CLUBCARD_INVALID_ROLE")
+        }
+        return "TP_CLUBCARD_AAD_V1:$cardId:$deviceTier:$role"
+    }
+
+    fun deriveClubCardKeysV1(parsed: ParsedClubCardV1): WelcomeEnvelopeKeyMaterial {
+        requireValidContractId(parsed.cardId, "card_id")
+        val salt = "TP_CLUBCARD_V1:${parsed.cardId}".toByteArray(Charsets.UTF_8)
+        var masterKey: ByteArray? = null
+        var ownMaster = false
+        var encKey: ByteArray? = null
+        var claimToken: ByteArray? = null
+        var claimTokenHash: ByteArray? = null
+        var succeeded = false
+        try {
+            if (parsed.mode == "secret256") {
+                val sec = parsed.secret32 ?: throw IllegalArgumentException("CLUBCARD_SECRET_MISSING")
+                if (sec.size != RAW_KEY_BYTES || constantTimeEquals(sec, ZERO_32)) {
+                    throw SecurityException("ALL_ZERO_KEY:clubcard_secret")
+                }
+                masterKey = sec
+            } else {
+                val norm = normalizeVipInviteCode16(
+                    parsed.code16Normalized ?: parsed.code16Formatted ?: throw IllegalArgumentException("CLUBCARD_CODE_MISSING")
+                )
+                val codeBytes = norm.toByteArray(Charsets.UTF_8)
+                try {
+                    masterKey = pbkdf2HmacSha256(codeBytes, salt, WELCOME_PBKDF2_ITERATIONS, RAW_KEY_BYTES)
+                    ownMaster = true
+                } finally {
+                    Arrays.fill(codeBytes, 0.toByte())
+                }
+            }
+            encKey = hkdfSha256(masterKey, salt, "TP_CLUBCARD_ENC_V1".toByteArray(Charsets.UTF_8), RAW_KEY_BYTES)
+            claimToken = hkdfSha256(masterKey, salt, "TP_CLUBCARD_CLAIM_V1".toByteArray(Charsets.UTF_8), RAW_KEY_BYTES)
+            claimTokenHash = sha256(claimToken)
+            val mat = WelcomeEnvelopeKeyMaterial(
+                encKey = encKey,
+                claimToken = claimToken,
+                claimTokenB64u = encodeBase64Url(claimToken),
+                claimTokenHash = claimTokenHash,
+                claimTokenHashB64u = encodeBase64Url(claimTokenHash)
+            )
+            succeeded = true
+            return mat
+        } finally {
+            if (ownMaster) masterKey?.let { Arrays.fill(it, 0.toByte()) }
+            if (!succeeded) {
+                encKey?.let { Arrays.fill(it, 0.toByte()) }
+                claimToken?.let { Arrays.fill(it, 0.toByte()) }
+                claimTokenHash?.let { Arrays.fill(it, 0.toByte()) }
+            }
+        }
+    }
+
+    private val CLUB_CARD_PREFIX_REGEX = Regex("TPCARD1:([a-zA-Z0-9_-]{1,64})\\.([A-Za-z0-9_\\s\\u2010-\\u2015\\u2212-]+)")
+    private val BARE_PAIR_TOKEN_REGEX = Regex("\\A([a-zA-Z0-9_-]{1,64})\\.([A-Za-z0-9_\\s\\u2010-\\u2015\\u2212-]+)\\z")
+
+    fun parseClubCardPayloadV1(rawInput: String): ParsedClubCardV1 {
+        var clean = rawInput.trim()
+        if (clean.isEmpty()) throw IllegalArgumentException("CLUBCARD_EMPTY")
+        val hashIdx = clean.indexOf('#')
+        if (hashIdx >= 0) {
+            val frag = clean.substring(hashIdx + 1)
+            val extracted = extractFragmentParam(frag, "card") ?: extractFragmentParam(frag, "inv")
+            if (!extracted.isNullOrBlank()) {
+                clean = extracted.trim()
+            }
+        }
+        val match = CLUB_CARD_PREFIX_REGEX.find(clean) ?: BARE_PAIR_TOKEN_REGEX.find(clean)
+            ?: throw IllegalArgumentException("CLUBCARD_FORMAT_INVALID")
+        val cardId = match.groupValues[1]
+        requireValidContractId(cardId, "card_id")
+        val rawToken = match.groupValues[2].trim()
+
+        if (rawToken.length == RAW_KEY_B64U_LENGTH && RAW_KEY_B64U_REGEX.matches(rawToken)) {
+            val secret32 = decodeNonZeroKey32B64u(rawToken, "clubcard_secret")
+            return ParsedClubCardV1(
+                cardId = cardId,
+                mode = "secret256",
+                secret32 = secret32,
+                secretB64u = rawToken,
+                payloadString = "TPCARD1:$cardId.$rawToken"
+            )
+        }
+        val norm = normalizeVipInviteCode16(rawToken)
+        val formatted = formatVipInviteCode16(norm)
+        return ParsedClubCardV1(
+            cardId = cardId,
+            mode = "code16",
+            code16Normalized = norm,
+            code16Formatted = formatted,
+            payloadString = "TPCARD1:$cardId.$formatted"
+        )
+    }
+
+    fun sealClubCardEnvelopeV1(
+        card: ParsedClubCardV1,
+        payload: WelcomeEnvelopePayloadV1,
+        salt16: ByteArray = ByteArray(GCM_SALT_BYTES).also { secureRandom.nextBytes(it) },
+        nonce12: ByteArray = ByteArray(GCM_NONCE_BYTES).also { secureRandom.nextBytes(it) }
+    ): SealWelcomeEnvelopeResult {
+        val canonical = validateWelcomeEnvelopePayloadV1(payload)
+        val aadUtf8 = buildClubCardEnvelopeAadV1(card.cardId, canonical.deviceTier, canonical.role)
+        val derived = deriveClubCardKeysV1(card)
+        return derived.use {
+            val env = encryptGcmV2Envelope(
+                plaintextUtf8 = serializeWelcomeEnvelopePayloadV1(canonical),
+                masterKey32 = it.encKey,
+                aadUtf8 = aadUtf8,
+                bucketSize = BUCKET_SIZE_CATALOG,
+                salt16 = salt16,
+                nonce12 = nonce12
+            )
+            SealWelcomeEnvelopeResult(
+                envelopeB64u = env,
+                aadUtf8 = aadUtf8,
+                claimTokenHashB64u = it.claimTokenHashB64u
+            )
+        }
+    }
+
+    fun openClubCardEnvelopeV1(
+        envelopeB64u: String,
+        card: ParsedClubCardV1,
+        expectedDeviceTier: String,
+        expectedRole: String = "vip"
+    ): WelcomeEnvelopePayloadV1 {
+        val aadUtf8 = buildClubCardEnvelopeAadV1(card.cardId, expectedDeviceTier, expectedRole)
+        val derived = deriveClubCardKeysV1(card)
+        return derived.use {
+            val jsonStr = decryptGcmV2Envelope(
+                envelopeB64u = envelopeB64u,
+                masterKey32 = it.encKey,
+                aadUtf8 = aadUtf8,
+                bucketSize = BUCKET_SIZE_CATALOG,
+                maxInflateBytes = 64 * 1024
+            )
+            val validated = parseWelcomeEnvelopePayloadV1Json(jsonStr)
+            if (validated.deviceTier != expectedDeviceTier) {
+                throw SecurityException("CLUBCARD_DEVICE_TIER_MISMATCH")
+            }
+            if (validated.role != expectedRole) {
+                throw SecurityException("CLUBCARD_ROLE_MISMATCH")
+            }
+            validated
+        }
+    }
+
+    // --- Magic Link Fragment Parser (#inv=<id>.<code16> / #card=<id>.<secret>) ---
+
+    class PendingMagicLink(
+        val kind: String, // "invite" | "club_card"
+        val id: String,
+        val secret: String,
+        val originHint: String? = null
+    ) {
+        override fun toString(): String = "PendingMagicLink[kind=$kind,id=$id,REDACTED]"
+    }
+
+    private fun extractFragmentParam(fragment: String, key: String): String? {
+        val clean = fragment.removePrefix("#")
+        for (pair in clean.split('&')) {
+            val eq = pair.indexOf('=')
+            if (eq <= 0) continue
+            val k = pair.substring(0, eq).trim()
+            if (k == key) {
+                val v = pair.substring(eq + 1).trim()
+                if (v.isNotEmpty()) return decodeUrlPercent(v)
+            }
+        }
+        return null
+    }
+
+    private fun decodeUrlPercent(s: String): String {
+        val out = ByteArrayOutputStream(s.length)
+        var i = 0
+        while (i < s.length) {
+            val ch = s[i]
+            if (ch == '%' && i + 2 < s.length) {
+                val hi = asciiHexNibble(s[i + 1])
+                val lo = asciiHexNibble(s[i + 2])
+                if (hi >= 0 && lo >= 0) {
+                    out.write((hi shl 4) or lo)
+                    i += 3
+                    continue
+                }
+            } else if (ch == '+') {
+                out.write(' '.code)
+                i++
+                continue
+            }
+            val bytes = ch.toString().toByteArray(Charsets.UTF_8)
+            out.write(bytes)
+            i++
+        }
+        return decodeUtf8Strict(out.toByteArray())
+    }
+
+    fun parseMagicLinkFragment(rawUrlOrFragment: String?): PendingMagicLink? {
+        if (rawUrlOrFragment.isNullOrBlank()) return null
+        val trimmed = rawUrlOrFragment.trim()
+        val originHint = try {
+            val hashIdx = trimmed.indexOf('#')
+            val base = if (hashIdx >= 0) trimmed.substring(0, hashIdx) else trimmed
+            if (base.startsWith("https://", ignoreCase = true)) {
+                val u = URI(base)
+                if (!u.host.isNullOrBlank()) {
+                    val portPart = if (u.port != -1 && u.port != 443) ":${u.port}" else ""
+                    "https://${u.host.lowercase()}$portPart"
+                } else null
+            } else null
+        } catch (_: Exception) {
+            null
+        }
+        val frag = when {
+            trimmed.contains('#') -> trimmed.substringAfter('#')
+            trimmed.startsWith("inv=") || trimmed.startsWith("card=") -> trimmed
+            else -> return null
+        }
+        val cardVal = extractFragmentParam(frag, "card")
+        if (!cardVal.isNullOrBlank()) {
+            return try {
+                val parsed = parseClubCardPayloadV1(cardVal)
+                val sec = parsed.secretB64u ?: parsed.code16Formatted ?: return null
+                parsed.close()
+                PendingMagicLink(kind = "club_card", id = parsed.cardId, secret = sec, originHint = originHint)
+            } catch (_: Exception) {
+                null
+            }
+        }
+        val invVal = extractFragmentParam(frag, "inv")
+        if (!invVal.isNullOrBlank()) {
+            if (invVal.startsWith("TPCARD1:", ignoreCase = true)) {
+                return try {
+                    val parsed = parseClubCardPayloadV1(invVal)
+                    val sec = parsed.secretB64u ?: parsed.code16Formatted ?: return null
+                    parsed.close()
+                    PendingMagicLink(kind = "club_card", id = parsed.cardId, secret = sec, originHint = originHint)
+                } catch (_: Exception) {
+                    null
+                }
+            }
+            val dotIdx = invVal.indexOf('.')
+            if (dotIdx > 0 && dotIdx < invVal.length - 1) {
+                val inviteId = invVal.substring(0, dotIdx).trim()
+                val rawCode = invVal.substring(dotIdx + 1).trim()
+                return try {
+                    requireValidContractId(inviteId, "invite_id")
+                    val formatted = formatVipInviteCode16(rawCode)
+                    PendingMagicLink(kind = "invite", id = inviteId, secret = formatted, originHint = originHint)
+                } catch (_: Exception) {
+                    null
+                }
+            }
+        }
+        return null
+    }
+
+    // --- Live-Pairing Welcome Wrap / Unwrap (6-Digit + SAS-3 E2EE TV Pairing) ---
+
+    /**
+     * Wraps a `WelcomeEnvelopePayloadV1` for a Live-Pairing device using ephemeral X25519 + HKDF-SHA256 + AES-256-GCM:
+     * `[0x02(1)] || ephPub(32) || salt16(16) || nonce12(12) || kcommit16(16) || ctWithTag`
+     */
+    fun wrapLivePairingWelcomeEnvelope(
+        payload: WelcomeEnvelopePayloadV1,
+        recipientX25519PubB64u: String,
+        ticketCode: String,
+        deviceId: String
+    ): String {
+        val canonical = validateWelcomeEnvelopePayloadV1(payload)
+        val cleanTicket = ticketCode.trim()
+        require(cleanTicket.length in 6..16) { "LIVE_PAIRING_TICKET_INVALID" }
+        requireValidContractId(deviceId, "device_id")
+        val recipientPub = decodeX25519PublicKey32(recipientX25519PubB64u, "recipient_x25519_pub")
+        val ephPriv = X25519.generatePrivateKey()
+        val ephPub = deriveX25519PublicKeyRaw(ephPriv)
+        val salt16 = ByteArray(GCM_SALT_BYTES).also { secureRandom.nextBytes(it) }
+        val nonce12 = ByteArray(GCM_NONCE_BYTES).also { secureRandom.nextBytes(it) }
+        var shared: ByteArray? = null
+        var derived: ByteArray? = null
+        var encKey: ByteArray? = null
+        var plainBytes: ByteArray? = null
+        var padded: ByteArray? = null
+        try {
+            shared = computeX25519SharedSecretStrict(ephPriv, recipientPub)
+            val info = "teleport:v1:live-welcome:$cleanTicket:$deviceId"
+            derived = hkdfSha256(shared, salt16, info.toByteArray(Charsets.UTF_8), 48)
+            encKey = derived.copyOfRange(0, 32)
+            val kcommit = derived.copyOfRange(32, 48)
+            plainBytes = serializeWelcomeEnvelopePayloadV1(canonical).toByteArray(Charsets.UTF_8)
+            padded = packBucketPaddedDeflate(plainBytes, BUCKET_SIZE_CATALOG)
+            val ctWithTag = encryptGcmV2Raw(encKey, nonce12, info, padded)
+            val out = ByteArray(1 + 32 + 16 + 12 + 16 + ctWithTag.size)
+            out[0] = ENVELOPE_VERSION_V2
+            System.arraycopy(ephPub, 0, out, 1, 32)
+            System.arraycopy(salt16, 0, out, 33, 16)
+            System.arraycopy(nonce12, 0, out, 49, 12)
+            System.arraycopy(kcommit, 0, out, 61, 16)
+            System.arraycopy(ctWithTag, 0, out, 77, ctWithTag.size)
+            return encodeBase64Url(out)
+        } finally {
+            Arrays.fill(ephPriv, 0.toByte())
+            shared?.let { Arrays.fill(it, 0.toByte()) }
+            derived?.let { Arrays.fill(it, 0.toByte()) }
+            encKey?.let { Arrays.fill(it, 0.toByte()) }
+            plainBytes?.let { Arrays.fill(it, 0.toByte()) }
+            padded?.let { Arrays.fill(it, 0.toByte()) }
+        }
+    }
+
+    /**
+     * Unwraps a Live-Pairing `wrapped_welcome_b64u` envelope delivered by `/api/v1/live-pairing/poll`.
+     * Enforces canonical X25519 (RFC 7748 §6.1), kcommit equality, AES-256-GCM AAD, and strict Leaf `user_psk` isolation.
+     */
+    fun unwrapLivePairingWelcomeEnvelope(
+        wrappedB64u: String,
+        recipientX25519Priv32: ByteArray,
+        ticketCode: String,
+        deviceId: String,
+        expectedDeviceTier: String? = null
+    ): WelcomeEnvelopePayloadV1 {
+        require(recipientX25519Priv32.size == RAW_KEY_BYTES) { "Invalid X25519 private key length" }
+        val cleanTicket = ticketCode.trim()
+        require(cleanTicket.length in 6..16) { "LIVE_PAIRING_TICKET_INVALID" }
+        requireValidContractId(deviceId, "device_id")
+
+        val raw = decodeBase64Url(wrappedB64u)
+        val headerLen = 1 + 32 + 16 + 12 + 16 // 77 bytes
+        if (raw.size < headerLen + GCM_TAG_BYTES) {
+            throw SecurityException("LIVE_PAIRING_ENVELOPE_TOO_SHORT")
+        }
+        if (raw[0] != ENVELOPE_VERSION_V2) {
+            throw SecurityException("LIVE_PAIRING_UNEXPECTED_VERSION:${raw[0]}")
+        }
+        val ephPub = raw.copyOfRange(1, 33)
+        assertCanonicalX25519PublicKey32(ephPub, "live_pairing_eph_pub")
+        val salt16 = raw.copyOfRange(33, 49)
+        val nonce12 = raw.copyOfRange(49, 61)
+        val envKcommit = raw.copyOfRange(61, 77)
+        val ctWithTag = raw.copyOfRange(77, raw.size)
+
+        var shared: ByteArray? = null
+        var derived: ByteArray? = null
+        var encKey: ByteArray? = null
+        var plainBytes: ByteArray? = null
+        var inflated: ByteArray? = null
+        try {
+            shared = computeX25519SharedSecretStrict(recipientX25519Priv32, ephPub)
+            val info = "teleport:v1:live-welcome:$cleanTicket:$deviceId"
+            derived = hkdfSha256(shared, salt16, info.toByteArray(Charsets.UTF_8), 48)
+            encKey = derived.copyOfRange(0, 32)
+            val expectedKcommit = derived.copyOfRange(32, 48)
+            if (!constantTimeEquals(envKcommit, expectedKcommit)) {
+                throw SecurityException("LIVE_PAIRING_KCOMMIT_MISMATCH")
+            }
+            plainBytes = decryptGcmV2Raw(encKey, nonce12, info, ctWithTag)
+            val jsonStr = if (plainBytes.size >= BUCKET_SIZE_CATALOG && plainBytes.size % BUCKET_SIZE_CATALOG == 0) {
+                try {
+                    inflated = unpackBucketPaddedDeflate(plainBytes, BUCKET_SIZE_CATALOG, 64 * 1024)
+                    decodeUtf8Strict(inflated)
+                } catch (_: Exception) {
+                    decodeUtf8Strict(plainBytes)
+                }
+            } else {
+                decodeUtf8Strict(plainBytes)
+            }
+            val validated = parseWelcomeEnvelopePayloadV1Json(jsonStr)
+            if (expectedDeviceTier != null && validated.deviceTier != expectedDeviceTier) {
+                throw SecurityException("LIVE_PAIRING_DEVICE_TIER_MISMATCH")
+            }
+            return validated
+        } finally {
+            shared?.let { Arrays.fill(it, 0.toByte()) }
+            derived?.let { Arrays.fill(it, 0.toByte()) }
+            encKey?.let { Arrays.fill(it, 0.toByte()) }
+            plainBytes?.let { Arrays.fill(it, 0.toByte()) }
+            inflated?.let { Arrays.fill(it, 0.toByte()) }
+        }
+    }
+
+    // --- 0-Worker-R2 Snapshot Paths & Signed Manifest Verification (CONTRACT.md §9) ---
+
+    data class R2SnapshotPaths(
+        val manifestPath: String,
+        val chunkPrefix: String,
+        val manifestHashHex: String,
+        val chunkPrefixHashHex: String
+    )
+
+    data class R2SnapshotChunkEntry(
+        val file: String,
+        val sha256B64u: String,
+        val bytes: Long,
+        val count: Int
+    )
+
+    data class R2SnapshotManifestUnsigned(
+        val schema: Int = 1,
+        val snapshotRev: Long,
+        val keyVersion: Int,
+        val chunkPrefix: String,
+        val dbEpochId: String? = null,
+        val totalItems: Int? = null,
+        val createdAtMs: Long? = null,
+        val chunks: List<R2SnapshotChunkEntry>
+    )
+
+    data class R2SnapshotManifestSigned(
+        val schema: Int = 1,
+        val snapshotRev: Long,
+        val keyVersion: Int,
+        val chunkPrefix: String,
+        val dbEpochId: String? = null,
+        val totalItems: Int? = null,
+        val createdAtMs: Long? = null,
+        val chunks: List<R2SnapshotChunkEntry>,
+        val adminSigB64u: String
+    ) {
+        fun toUnsigned(): R2SnapshotManifestUnsigned = R2SnapshotManifestUnsigned(
+            schema = schema,
+            snapshotRev = snapshotRev,
+            keyVersion = keyVersion,
+            chunkPrefix = chunkPrefix,
+            dbEpochId = dbEpochId,
+            totalItems = totalItems,
+            createdAtMs = createdAtMs,
+            chunks = chunks
+        )
+    }
+
+    fun deriveR2SnapshotPaths(appKey32: ByteArray, snapshotRev: Long): R2SnapshotPaths {
+        if (appKey32.size != RAW_KEY_BYTES || constantTimeEquals(appKey32, ZERO_32)) {
+            throw SecurityException("ALL_ZERO_KEY:r2_snapshot_app_key")
+        }
+        require(snapshotRev >= 0L) { "R2_SNAPSHOT_INVALID_REV" }
+        val salt = R2_SNAP_HKDF_SALT.toByteArray(Charsets.UTF_8)
+        val manifestHashBytes = hkdfSha256(appKey32, salt, "manifest".toByteArray(Charsets.UTF_8), 16)
+        val chunkHashBytes = hkdfSha256(appKey32, salt, "chunks:$snapshotRev".toByteArray(Charsets.UTF_8), 16)
+        val manifestHashHex = bytesToHex(manifestHashBytes)
+        val chunkPrefixHashHex = bytesToHex(chunkHashBytes)
+        return R2SnapshotPaths(
+            manifestPath = "m/$manifestHashHex/tp-snap-manifest.json",
+            chunkPrefix = "s/$chunkPrefixHashHex/",
+            manifestHashHex = manifestHashHex,
+            chunkPrefixHashHex = chunkPrefixHashHex
+        )
+    }
+
+    private fun writeLengthPrefixedUtf8Field(out: ByteArrayOutputStream, value: String) {
+        val bytes = value.toByteArray(Charsets.UTF_8)
+        val len = bytes.size
+        out.write((len ushr 24) and 0xFF)
+        out.write((len ushr 16) and 0xFF)
+        out.write((len ushr 8) and 0xFF)
+        out.write(len and 0xFF)
+        out.write(bytes)
+    }
+
+    fun validateR2SnapshotManifestUnsigned(manifest: R2SnapshotManifestUnsigned): R2SnapshotManifestUnsigned {
+        if (manifest.schema != 1) throw SecurityException("R2_MANIFEST_UNSUPPORTED_SCHEMA")
+        if (manifest.snapshotRev < 1L) throw SecurityException("R2_MANIFEST_INVALID_SNAPSHOT_REV")
+        if (manifest.keyVersion < 1) throw SecurityException("R2_MANIFEST_INVALID_KEY_VERSION")
+        if (!R2_SNAP_CHUNK_PREFIX_REGEX.matches(manifest.chunkPrefix)) {
+            throw SecurityException("R2_MANIFEST_INVALID_CHUNK_PREFIX")
+        }
+        manifest.dbEpochId?.let { epoch ->
+            if (epoch.length > 128 || CONTROL_CHARS_REGEX.containsMatchIn(epoch)) {
+                throw SecurityException("R2_MANIFEST_INVALID_DB_EPOCH_ID")
+            }
+        }
+        manifest.totalItems?.let { ti ->
+            if (ti < 0) throw SecurityException("R2_MANIFEST_INVALID_TOTAL_ITEMS")
+        }
+        manifest.createdAtMs?.let { ca ->
+            if (ca < 0L) throw SecurityException("R2_MANIFEST_INVALID_CREATED_AT")
+        }
+        if (manifest.chunks.isEmpty() || manifest.chunks.size > R2_SNAP_MAX_CHUNKS) {
+            throw SecurityException("R2_MANIFEST_INVALID_CHUNKS")
+        }
+        val seenFiles = HashSet<String>(manifest.chunks.size)
+        for (ch in manifest.chunks) {
+            if (
+                !R2_SNAP_CHUNK_FILE_REGEX.matches(ch.file) ||
+                !seenFiles.add(ch.file) ||
+                !R2_SNAP_SHA256_B64U_REGEX.matches(ch.sha256B64u) ||
+                ch.bytes <= 0L ||
+                ch.count < 0
+            ) {
+                throw SecurityException("R2_MANIFEST_INVALID_CHUNK_ENTRY")
+            }
+        }
+        return manifest
+    }
+
+    fun buildR2SnapshotManifestSigningBytes(manifest: R2SnapshotManifestUnsigned): ByteArray {
+        val c = validateR2SnapshotManifestUnsigned(manifest)
+        val out = ByteArrayOutputStream(512)
+        out.write(R2_SNAP_MANIFEST_SIG_PREFIX.toByteArray(Charsets.UTF_8))
+        writeLengthPrefixedUtf8Field(out, c.schema.toString())
+        writeLengthPrefixedUtf8Field(out, c.snapshotRev.toString())
+        writeLengthPrefixedUtf8Field(out, c.keyVersion.toString())
+        writeLengthPrefixedUtf8Field(out, c.chunkPrefix)
+        writeLengthPrefixedUtf8Field(out, c.dbEpochId ?: "")
+        writeLengthPrefixedUtf8Field(out, c.totalItems?.toString() ?: "")
+        writeLengthPrefixedUtf8Field(out, c.createdAtMs?.toString() ?: "")
+        writeLengthPrefixedUtf8Field(out, c.chunks.size.toString())
+        for (ch in c.chunks) {
+            writeLengthPrefixedUtf8Field(out, ch.file)
+            writeLengthPrefixedUtf8Field(out, ch.sha256B64u)
+            writeLengthPrefixedUtf8Field(out, ch.bytes.toString())
+            writeLengthPrefixedUtf8Field(out, ch.count.toString())
+        }
+        return out.toByteArray()
+    }
+
+    fun signR2SnapshotManifest(
+        manifest: R2SnapshotManifestUnsigned,
+        adminEd25519Seed32: ByteArray
+    ): R2SnapshotManifestSigned {
+        val c = validateR2SnapshotManifestUnsigned(manifest)
+        val msgBytes = buildR2SnapshotManifestSigningBytes(c)
+        val sig64 = ed25519SignRaw(adminEd25519Seed32, msgBytes)
+        return R2SnapshotManifestSigned(
+            schema = c.schema,
+            snapshotRev = c.snapshotRev,
+            keyVersion = c.keyVersion,
+            chunkPrefix = c.chunkPrefix,
+            dbEpochId = c.dbEpochId,
+            totalItems = c.totalItems,
+            createdAtMs = c.createdAtMs,
+            chunks = c.chunks,
+            adminSigB64u = encodeBase64Url(sig64)
+        )
+    }
+
+    fun verifyR2SnapshotManifest(
+        manifest: R2SnapshotManifestSigned,
+        adminEd25519PubkeyB64u: String
+    ): Boolean {
+        val sigB64u = manifest.adminSigB64u.trim()
+        if (!ED25519_SIG_B64U_REGEX.matches(sigB64u)) return false
+        val sig64 = try {
+            decodeBase64Url(sigB64u)
+        } catch (_: Exception) {
+            return false
+        }
+        if (sig64.size != 64) return false
+        val msgBytes = try {
+            buildR2SnapshotManifestSigningBytes(manifest.toUnsigned())
+        } catch (_: Exception) {
+            return false
+        }
+        return ed25519VerifyRaw(adminEd25519PubkeyB64u, sig64, msgBytes)
+    }
+
+    fun parseR2SnapshotManifestJson(jsonStr: String): R2SnapshotManifestSigned {
+        val obj = try {
+            MiniJsonParser(jsonStr).parseRootObject()
+        } catch (e: Exception) {
+            throw SecurityException("R2_MANIFEST_INVALID_JSON", e)
+        }
+        val schema = (obj["schema"] as? Number)?.toInt() ?: 1
+        val snapshotRev = (obj["snapshot_rev"] as? Number)?.toLong()
+            ?: throw SecurityException("R2_MANIFEST_INVALID_SNAPSHOT_REV")
+        val keyVersion = (obj["key_version"] as? Number)?.toInt()
+            ?: throw SecurityException("R2_MANIFEST_INVALID_KEY_VERSION")
+        val chunkPrefix = (obj["chunk_prefix"] as? String)
+            ?: throw SecurityException("R2_MANIFEST_INVALID_CHUNK_PREFIX")
+        val dbEpochId = if (obj.containsKey("db_epoch_id") && obj["db_epoch_id"] != null) {
+            (obj["db_epoch_id"] as? String) ?: throw SecurityException("R2_MANIFEST_INVALID_DB_EPOCH_ID")
+        } else null
+        val totalItems = if (obj.containsKey("total_items") && obj["total_items"] != null) {
+            (obj["total_items"] as? Number)?.toInt() ?: throw SecurityException("R2_MANIFEST_INVALID_TOTAL_ITEMS")
+        } else null
+        val createdAtMs = if (obj.containsKey("created_at_ms") && obj["created_at_ms"] != null) {
+            (obj["created_at_ms"] as? Number)?.toLong() ?: throw SecurityException("R2_MANIFEST_INVALID_CREATED_AT")
+        } else null
+        val adminSigB64u = (obj["admin_sig_b64u"] as? String)
+            ?: throw SecurityException("R2_MANIFEST_MISSING_SIG")
+        val rawChunks = (obj["chunks"] as? List<*>)
+            ?: throw SecurityException("R2_MANIFEST_INVALID_CHUNKS")
+        val chunks = ArrayList<R2SnapshotChunkEntry>(rawChunks.size)
+        for (item in rawChunks) {
+            @Suppress("UNCHECKED_CAST")
+            val chObj = (item as? Map<String, Any?>)
+                ?: throw SecurityException("R2_MANIFEST_INVALID_CHUNK_ENTRY")
+            val file = (chObj["file"] as? String) ?: throw SecurityException("R2_MANIFEST_INVALID_CHUNK_ENTRY")
+            val sha = (chObj["sha256_b64u"] as? String) ?: throw SecurityException("R2_MANIFEST_INVALID_CHUNK_ENTRY")
+            val bytes = (chObj["bytes"] as? Number)?.toLong() ?: throw SecurityException("R2_MANIFEST_INVALID_CHUNK_ENTRY")
+            val count = (chObj["count"] as? Number)?.toInt() ?: throw SecurityException("R2_MANIFEST_INVALID_CHUNK_ENTRY")
+            chunks.add(R2SnapshotChunkEntry(file = file, sha256B64u = sha, bytes = bytes, count = count))
+        }
+        val unsigned = validateR2SnapshotManifestUnsigned(
+            R2SnapshotManifestUnsigned(
+                schema = schema,
+                snapshotRev = snapshotRev,
+                keyVersion = keyVersion,
+                chunkPrefix = chunkPrefix,
+                dbEpochId = dbEpochId,
+                totalItems = totalItems,
+                createdAtMs = createdAtMs,
+                chunks = chunks
+            )
+        )
+        return R2SnapshotManifestSigned(
+            schema = unsigned.schema,
+            snapshotRev = unsigned.snapshotRev,
+            keyVersion = unsigned.keyVersion,
+            chunkPrefix = unsigned.chunkPrefix,
+            dbEpochId = unsigned.dbEpochId,
+            totalItems = unsigned.totalItems,
+            createdAtMs = unsigned.createdAtMs,
+            chunks = unsigned.chunks,
+            adminSigB64u = adminSigB64u
+        )
+    }
 }
+
 

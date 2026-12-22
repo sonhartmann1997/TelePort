@@ -399,14 +399,17 @@ export function runUploadD1Bulk(opts: UploadD1BulkOptions): UploadD1BulkResult {
   const remoteSourcesCount = Number(verifyRow.sources_count ?? 0);
   const remoteCatalogRevisionId = Number(verifyRow.catalog_revision_id ?? 0);
 
+  const expectedMinCatalogRows = Number(manifest.uniqueCatalogRows ?? manifest.catalogRows ?? 0);
+  const expectedMinSourcesRows = Number(manifest.uniqueSourcesRows ?? manifest.sourcesRows ?? 0);
+
   const verified =
-    remoteCatalogCount >= manifest.catalogRows &&
-    remoteSourcesCount >= manifest.sourcesRows &&
+    remoteCatalogCount >= expectedMinCatalogRows &&
+    remoteSourcesCount >= expectedMinSourcesRows &&
     remoteCatalogRevisionId >= manifest.endRevision;
 
   if (!verified) {
     throw new Error(
-      `POST_IMPORT_VERIFICATION_FAILED: remote=(catalog:${remoteCatalogCount}, sources:${remoteSourcesCount}, rev:${remoteCatalogRevisionId}) vs expected>=(catalog:${manifest.catalogRows}, sources:${manifest.sourcesRows}, rev:${manifest.endRevision})`
+      `POST_IMPORT_VERIFICATION_FAILED: remote=(catalog:${remoteCatalogCount}, sources:${remoteSourcesCount}, rev:${remoteCatalogRevisionId}) vs expected>=(catalog:${expectedMinCatalogRows}, sources:${expectedMinSourcesRows}, rev:${manifest.endRevision})`
     );
   }
   emit('done', totalChunks, totalChunks, 100, `Upload abgeschlossen (${remoteCatalogCount} Katalog, ${remoteSourcesCount} Quellen, Rev ${remoteCatalogRevisionId})`);
@@ -423,8 +426,8 @@ export function runUploadD1Bulk(opts: UploadD1BulkOptions): UploadD1BulkResult {
       remoteCatalogCount,
       remoteSourcesCount,
       remoteCatalogRevisionId,
-      expectedMinCatalogRows: manifest.catalogRows,
-      expectedMinSourcesRows: manifest.sourcesRows,
+      expectedMinCatalogRows,
+      expectedMinSourcesRows,
       expectedMinRevisionId: manifest.endRevision,
       verified,
     },

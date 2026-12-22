@@ -435,6 +435,13 @@
               if (typeof data.admin_ed25519_pubkey === "string" && data.admin_ed25519_pubkey.trim()) {
                 st.admin_ed25519_pubkey = data.admin_ed25519_pubkey.trim();
               }
+              if (typeof data.r2_snapshot_public_url === "string" && data.r2_snapshot_public_url.trim().startsWith("https://")) {
+                let r2UrlClean = data.r2_snapshot_public_url.trim();
+                while (r2UrlClean.endsWith("/")) r2UrlClean = r2UrlClean.slice(0, -1);
+                st.r2_snapshot_public_url = r2UrlClean;
+              } else if (data.r2_snapshot_public_url === null) {
+                st.r2_snapshot_public_url = null;
+              }
               st.fetched = true;
               st.fetchedAt = Date.now();
               st.auth_required = false;

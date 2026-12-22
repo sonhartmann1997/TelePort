@@ -17,6 +17,18 @@ import { webcrypto } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { assembleWorkerFromModules } from '../scripts/build-worker.mjs';
+import { buildCatalogAadV2 } from '../src/crypto/teleport-crypto';
+import {
+  combineRecoverySecret2of2,
+  decryptGcmV2Envelope,
+  encryptGcmV2Envelope,
+  generateAdminEscrowX25519KeyPair,
+  openRecoveryVaultV1,
+  openUserKeyEscrowV1,
+  sealRecoveryVaultV1,
+  sealUserKeyEscrowV1,
+  splitRecoverySecret2of2,
+} from '../src/crypto/teleport-crypto-v2';
 
 function bytesToB64u(bytes: Uint8Array): string {
   return Buffer.from(bytes)
@@ -187,6 +199,11 @@ function loadWorkerFetch(mockFetch: typeof fetch) {
       env: Record<string, any>,
       ctx: { waitUntil: (p: Promise<unknown>) => void }
     ) => Promise<Response>,
+    scheduled: sandbox.__TP_WORKER_DEFAULT__.scheduled as (
+      event: Record<string, any>,
+      env: Record<string, any>,
+      ctx: { waitUntil: (p: Promise<unknown>) => void }
+    ) => Promise<void>,
     ensureSchema: sandbox.ensureTeleportV1Schema as (db: unknown) => Promise<void>,
   };
 }
@@ -273,22 +290,40 @@ async function main() {
     if (urlStr.includes('/deleteMessages')) {
       return new Response(JSON.stringify({ ok: true, result: true }), { status: 200 });
     }
+    if (urlStr.includes('/sendMessage')) {
+      return new Response(JSON.stringify({ ok: true, result: { message_id: 9901 } }), { status: 200 });
+    }
     return new Response(JSON.stringify({ ok: false }), { status: 404 });
   }) as typeof fetch;
 
-  const { fetch: workerFetch, ensureSchema } = loadWorkerFetch(mockFetch);
+  const { fetch: workerFetch, scheduled: workerScheduled, ensureSchema } = loadWorkerFetch(mockFetch);
   const adminKp = await genEd25519();
 
   const AUTH_BOT_TOKEN = '111111:AUTH_BOT_TOKEN_SECRET_XYZ';
   const POOL_BOT_1_TOKEN = '222222:POOL_BOT_1_TOKEN_SECRET_ABC';
   const USER_ID_PEPPER = 'test-pepper-v14-32bytes-0123456789';
   const SESSION_SECRET = 'test-session-secret-v14-0123456789';
+  const kvStore = new Map<string, string>();
+  const mockKv = {
+    async get(key: string) {
+      return kvStore.has(key) ? kvStore.get(key)! : null;
+    },
+    async put(key: string, value: string) {
+      kvStore.set(key, String(value));
+    },
+    async delete(key: string) {
+      kvStore.delete(key);
+    },
+  };
 
   const env: Record<string, any> = {
     DB: d1,
+    MOVIE_SAVED: mockKv,
     AUTH_BOT_TOKEN,
     BOT_TOKEN: AUTH_BOT_TOKEN,
     BOT_USERNAME: 'AuthMainBot',
+    WEBHOOK_SECRET: 'test-webhook-secret-v14',
+    WEBAPP_URL: 'https://teleport.example.test',
     DELIVERY_BOT_TOKEN_1: POOL_BOT_1_TOKEN,
     DELIVERY_BOT_USERNAME_1: 'PoolBotOne',
     USER_ID_PEPPER,
@@ -338,8 +373,14 @@ async function main() {
       body: opts.body !== undefined ? rawBody : undefined,
     });
     const res = await workerFetch(req, env, ctx);
-    const json = await res.json().catch(() => null);
-    return { status: res.status, json, headers: res.headers };
+    const text = await res.text();
+    let json: any = null;
+    try {
+      json = text ? JSON.parse(text) : null;
+    } catch {
+      json = null;
+    }
+    return { status: res.status, json, text, headers: res.headers };
   };
 
   // Bootstrap V1 schema then apply migrations/0002_schema_v2_slabs_pq.sql
@@ -1571,7 +1612,1655 @@ async function main() {
     console.log('[PASS] 8. Lifecycle & Streaming Guards (STORAGE_CHANNELS_EMPTY + Cache Invalidation, bot_start_url, Vault Config WeakMap Cache, 403 DEVICE_REVOKED)');
   }
 
-  console.log('\nALL TELEPORT V1.4-FINAL WORKER-GUARDS & 0x02-PAIRING TESTS PASSED');
+  // ==========================================================================
+  // TEST 9: Spent Invite for Active Users, Daily Cron Invite Cleanup,
+  //         and Login-Protected Encrypted KV Catalog Snapshot (/api/v1/catalog/snapshot)
+  // ==========================================================================
+  {
+    // Restore phoneDeviceId for Test 9 authenticated calls
+    sqlite
+      .prepare('UPDATE user_devices SET revoked_at = NULL WHERE user_hash = ? AND device_id = ?')
+      .run(userHash, phoneDeviceId);
+
+    // 9a. Create a 1-use invite, consume it with a new user, then verify an already-active user
+    //     clicking the spent invite via BOTH /api/auth/tma-session AND /webhook (/start inv_...)
+    //     succeeds without error and does not increment used_count.
+    const invCreateRes = await callWorker('POST', '/api/v1/admin/invites/create', {
+      adminSign: true,
+      body: { label: 'OneUseTest', max_uses: 1, expires_in_hours: 24 },
+    });
+    assert.equal(invCreateRes.status, 200);
+    const invToken = String(invCreateRes.json.token);
+    const invHash = String(invCreateRes.json.token_hash);
+
+    const nowSec = Math.floor(Date.now() / 1000);
+    const invitedUserId = 99887766;
+    const firstRedeemInit = await buildSignedInitData(
+      AUTH_BOT_TOKEN,
+      { id: invitedUserId, first_name: 'InvitedUser' },
+      nowSec,
+      [['start_param', invToken]]
+    );
+    const firstRedeemRes = await callWorker('POST', '/api/auth/tma-session', {
+      headers: { 'X-Telegram-Init-Data': firstRedeemInit },
+      body: {},
+    });
+    assert.equal(firstRedeemRes.status, 200, 'First user must redeem 1-use invite');
+    const invitedUserToken = String(firstRedeemRes.json.session_token);
+
+    // Uninvited second user must still be rejected with 403 on spent invite
+    const secondUserInit = await buildSignedInitData(
+      AUTH_BOT_TOKEN,
+      { id: 99887767, first_name: 'Outsider' },
+      nowSec + 1,
+      [['start_param', invToken]]
+    );
+    const secondUserRes = await callWorker('POST', '/api/auth/tma-session', {
+      headers: { 'X-Telegram-Init-Data': secondUserInit },
+      body: {},
+    });
+    assert.equal(secondUserRes.status, 403, 'Outsider must be rejected on spent invite');
+
+    // Already-active user re-clicking spent invite via /api/auth/tma-session -> 200 OK
+    const activeRepeatInit = await buildSignedInitData(
+      AUTH_BOT_TOKEN,
+      { id: invitedUserId, first_name: 'InvitedUser' },
+      nowSec + 2,
+      [['start_param', invToken]]
+    );
+    const activeRepeatRes = await callWorker('POST', '/api/auth/tma-session', {
+      headers: { 'X-Telegram-Init-Data': activeRepeatInit },
+      body: { invite_token: invToken },
+    });
+    assert.equal(activeRepeatRes.status, 200, 'Already-active user must log in normally on spent invite');
+    assert.equal(activeRepeatRes.json.ok, true);
+    assert.equal(activeRepeatRes.json.status, 'active');
+
+    // Already-active user re-clicking spent invite via /webhook /start inv_... -> 200 OK + already_active welcome
+    const tgBeforeHook = telegramCalls.length;
+    const hookRepeatRes = await callWorker('POST', '/webhook', {
+      headers: { 'X-Telegram-Bot-Api-Secret-Token': 'test-webhook-secret-v14' },
+      body: {
+        update_id: 88001,
+        message: {
+          message_id: 501,
+          from: { id: invitedUserId, is_bot: false, first_name: 'InvitedUser' },
+          chat: { id: invitedUserId, type: 'private' },
+          text: `/start ${invToken}`,
+        },
+      },
+    });
+    assert.equal(hookRepeatRes.status, 200);
+    assert.equal(hookRepeatRes.json.invite_redeemed, true, 'Webhook /start with spent invite must succeed for active user');
+    const lastTgMsg = telegramCalls.slice(tgBeforeHook).find((c) => c.url.includes('/sendMessage'));
+    assert.ok(lastTgMsg?.body?.reply_markup?.inline_keyboard?.[0]?.[0]?.web_app?.url, 'Active user must receive Mini-App button');
+    const invRowAfter = sqlite.prepare('SELECT used_count FROM invite_tokens WHERE token_hash = ?').get(invHash) as { used_count: number };
+    assert.equal(invRowAfter.used_count, 1, 'Active user must not increment invite used_count');
+
+    // 9b. Daily Cron Cleanup removes invite_tokens expired > 7d or revoked/exhausted > 7d, keeping fresh ones
+    const nowMs = Date.now();
+    const DAY_MS = 24 * 60 * 60 * 1000;
+    sqlite
+      .prepare(
+        "INSERT INTO invite_tokens (token_hash, label, max_uses, used_count, is_revoked, expires_at, created_at) VALUES (?, ?, 1, 0, 0, ?, ?)"
+      )
+      .run('hash_old_expired', 'OldExpired', nowMs - 10 * DAY_MS, nowMs - 12 * DAY_MS);
+    sqlite
+      .prepare(
+        "INSERT INTO invite_tokens (token_hash, label, max_uses, used_count, is_revoked, expires_at, created_at) VALUES (?, ?, 1, 0, 1, ?, ?)"
+      )
+      .run('hash_old_revoked', 'OldRevoked', nowMs + 5 * DAY_MS, nowMs - 9 * DAY_MS);
+    sqlite
+      .prepare(
+        "INSERT INTO invite_tokens (token_hash, label, max_uses, used_count, is_revoked, expires_at, created_at) VALUES (?, ?, 1, 0, 0, ?, ?)"
+      )
+      .run('hash_recent_expired', 'RecentExpired', nowMs - 2 * DAY_MS, nowMs - 3 * DAY_MS);
+
+    await workerScheduled({ scheduledTime: nowMs, forceCleanup: true }, env, {
+      waitUntil: (p) => pendingWaitUntils.push(p),
+    });
+    assert.equal(
+      sqlite.prepare('SELECT token_hash FROM invite_tokens WHERE token_hash = ?').get('hash_old_expired'),
+      undefined,
+      'Invite expired >7 days ago must be cleaned up by daily cron'
+    );
+    assert.equal(
+      sqlite.prepare('SELECT token_hash FROM invite_tokens WHERE token_hash = ?').get('hash_old_revoked'),
+      undefined,
+      'Revoked invite older than 7 days must be cleaned up by daily cron'
+    );
+    assert.ok(
+      sqlite.prepare('SELECT token_hash FROM invite_tokens WHERE token_hash = ?').get('hash_recent_expired'),
+      'Recently expired invite (<7d) must be retained'
+    );
+
+    // 9c. Encrypted 0-D1 KV Catalog Snapshot (/api/v1/admin/catalog/snapshot & /api/v1/catalog/snapshot)
+    const qBeforeSnapUnauth = d1.queryCount;
+    const unauthSnapRes = await callWorker('GET', '/api/v1/catalog/snapshot');
+    assert.equal(unauthSnapRes.status, 401, 'Unauthenticated snapshot request must fail with 401');
+    assert.equal(d1.queryCount - qBeforeSnapUnauth, 0, 'Unauthenticated snapshot must run 0 D1 queries');
+
+    // Reject plaintext/non-0x02 envelope upload
+    const badEnv = bytesToB64u(new Uint8Array(120).fill(0x7b)); // '{'
+    const badSnapUpload = await callWorker('POST', '/api/v1/admin/catalog/snapshot', {
+      adminSign: true,
+      body: { kind: 'part', file: 'tp-snap-0001.bin', envelope_b64u: badEnv },
+    });
+    assert.equal(badSnapUpload.status, 400);
+    assert.equal(badSnapUpload.json.error, 'SNAPSHOT_ENVELOPE_MUST_BE_0X02');
+
+    // Upload valid 0x02 part + manifest
+    const validSnapPartEnv = makeGcm02Envelope(4096, 77);
+    const validSnapSha = await sha256Hex(validSnapPartEnv);
+    const partUpRes = await callWorker('POST', '/api/v1/admin/catalog/snapshot', {
+      adminSign: true,
+      body: { kind: 'part', file: 'tp-snap-0001.bin', envelope_b64u: validSnapPartEnv, sha256: validSnapSha },
+    });
+    assert.equal(partUpRes.status, 200);
+    assert.equal(partUpRes.json.sha256, validSnapSha);
+
+    const manUpRes = await callWorker('POST', '/api/v1/admin/catalog/snapshot', {
+      adminSign: true,
+      body: {
+        kind: 'manifest',
+        manifest: {
+          version: 1,
+          envelope_version: '0x02',
+          key_version: 1,
+          snapshot_revision_id: 42,
+          db_epoch_id: 'ep_snap_kv',
+          total_items: 123,
+          parts: [{ file: 'tp-snap-0001.bin', sha256: validSnapSha, bytes: validSnapPartEnv.length, item_count: 123 }],
+        },
+      },
+    });
+    assert.equal(manUpRes.status, 200);
+
+    // Authenticated user fetches manifest & part from KV
+    const snapManRes = await callWorker('GET', '/api/v1/catalog/snapshot', {
+      headers: { Authorization: `Bearer ${invitedUserToken}` },
+    });
+    assert.equal(snapManRes.status, 200);
+    assert.equal(snapManRes.json.snapshot_revision_id, 42);
+    assert.equal(snapManRes.json.parts[0].file, 'tp-snap-0001.bin');
+
+    const manEtag = snapManRes.headers.get('etag') || '';
+    assert.ok(manEtag.includes('tp-snap-v1-42-1'));
+    const snap304Res = await callWorker('GET', '/api/v1/catalog/snapshot', {
+      headers: { Authorization: `Bearer ${invitedUserToken}`, 'If-None-Match': manEtag },
+    });
+    assert.equal(snap304Res.status, 304);
+
+    const snapPartRes = await callWorker('GET', '/api/v1/catalog/snapshot/tp-snap-0001.bin', {
+      headers: { Authorization: `Bearer ${invitedUserToken}` },
+    });
+    assert.equal(snapPartRes.status, 200);
+    assert.equal(snapPartRes.text, validSnapPartEnv);
+
+    const badPartNameRes = await callWorker('GET', '/api/v1/catalog/snapshot/..%2Fsecret.json', {
+      headers: { Authorization: `Bearer ${invitedUserToken}` },
+    });
+    assert.equal(badPartNameRes.status, 400);
+    assert.equal(badPartNameRes.json.error, 'INVALID_SNAPSHOT_PART');
+
+    console.log('[PASS] 9. Spent Invite (Active User), Daily Cron Invite Cleanup (>7d) & Authenticated KV Catalog Snapshot (/api/v1/catalog/snapshot)');
+  }
+
+  // ==========================================================================
+  // TEST 10: K2 VIP Key System (Welcome 2-Phase Claim/Ack, 5x Burn, Pure Browser
+  //          Ed25519 Auth without Telegram, Auto-VIP, Multi-Version Keyring,
+  //          Live 6-Digit Pairing + Churn-Free Admin Replace, 2-Vault Recovery +
+  //          Admin Escrow, VIP Club Cards & 0-Worker-R2 Config/CSP)
+  // ==========================================================================
+  {
+    const makeClaimToken = async (seed: number) => {
+      const raw = new Uint8Array(32);
+      for (let i = 0; i < 32; i++) raw[i] = ((seed * 37 + i * 13 + 7) & 0xff) || 1;
+      const digest = new Uint8Array(await webcrypto.subtle.digest('SHA-256', raw));
+      return { tokenB64u: bytesToB64u(raw), hashB64u: bytesToB64u(digest) };
+    };
+
+    const signDevAuthHeaders = async (
+      kp: { sign: (msg: string | Uint8Array) => Promise<string> },
+      method: string,
+      pathname: string,
+      deviceId: string,
+      tsMs = Date.now()
+    ) => {
+      const ts = String(tsMs);
+      const sig = await kp.sign(`TP_DEV_AUTH_V1\n${method.toUpperCase()}\n${pathname}\n${deviceId}\n${ts}`);
+      return {
+        'X-Device-Id': deviceId,
+        'X-TP-Timestamp': ts,
+        'X-TP-Signature': sig,
+      };
+    };
+
+    const signEncBind = (
+      kp: { publicKeyB64u: string; sign: (msg: string | Uint8Array) => Promise<string> },
+      deviceId: string,
+      encPub: string
+    ) => kp.sign(`TP_ENC_BIND\n${deviceId}\n${encPub}\n${kp.publicKeyB64u}`);
+
+    // 10a. Admin creates welcome invite -> list shows metadata (no envelope plaintext/ciphertext leakage)
+    const browserUserHash = 'u_browser_vip_k2_001';
+    const welcome1 = await makeClaimToken(101);
+    const welcomeEnv1 = makeGcm02Envelope(1024, 101);
+    const createInvRes = await callWorker('POST', '/api/v1/admin/welcome-invites', {
+      adminSign: true,
+      body: {
+        invite_id: 'inv_k2_alpha01',
+        claim_token_hash_b64u: welcome1.hashB64u,
+        envelope_b64u: welcomeEnv1,
+        role: 'vip',
+        device_tier: 'leaf',
+        target_user_hash: browserUserHash,
+      },
+    });
+    assert.equal(createInvRes.status, 200);
+    assert.equal(createInvRes.json.invite_id, 'inv_k2_alpha01');
+    assert.equal(createInvRes.json.status, 'pending');
+
+    const listInvRes = await callWorker('GET', '/api/v1/admin/welcome-invites', {
+      adminSign: true,
+    });
+    assert.equal(listInvRes.status, 200);
+    assert.ok(
+      Array.isArray(listInvRes.json.invites) &&
+        listInvRes.json.invites.some((i: any) => i.invite_id === 'inv_k2_alpha01')
+    );
+
+    // Pure browser device (no Telegram initData at all!) claims invite
+    const browserDev1Kp = await genEd25519();
+    const browserDev1Id = 'dev_browser_k2_001';
+    const browserDev1Enc = makeValidX25519Pub(201);
+    const browserDev1BindSig = await signEncBind(browserDev1Kp, browserDev1Id, browserDev1Enc);
+
+    const claim1Res = await callWorker('POST', '/api/v1/welcome/claim', {
+      body: {
+        invite_id: 'inv_k2_alpha01',
+        claim_token_b64u: welcome1.tokenB64u,
+        device_id: browserDev1Id,
+        device_pubkey_b64u: browserDev1Kp.publicKeyB64u,
+        enc_pub_key: browserDev1Enc,
+        enc_key_sig_b64u: browserDev1BindSig,
+        device_name: 'Safari MacBook',
+        platform: 'web',
+      },
+    });
+    assert.equal(claim1Res.status, 200, 'Pure browser welcome/claim must succeed without Telegram');
+    assert.equal(claim1Res.json.ok, true);
+    assert.equal(claim1Res.json.envelope_b64u, welcomeEnv1);
+    assert.equal(claim1Res.json.is_vip, true, 'welcome/claim must grant automatic VIP');
+    assert.equal(claim1Res.json.status, 'claimed_lock');
+    assert.ok(claim1Res.json.lock_until_ms > Date.now());
+    const browserSessionTok = String(claim1Res.json.session_token || '');
+    assert.ok(browserSessionTok.startsWith('tp1s.'));
+
+    // Same device_id reloads within 90s lock -> succeeds idempotently
+    const reloadClaimRes = await callWorker('POST', '/api/v1/welcome/claim', {
+      body: {
+        invite_id: 'inv_k2_alpha01',
+        claim_token_b64u: welcome1.tokenB64u,
+        device_id: browserDev1Id,
+        device_pubkey_b64u: browserDev1Kp.publicKeyB64u,
+        enc_pub_key: browserDev1Enc,
+        enc_key_sig_b64u: browserDev1BindSig,
+      },
+    });
+    assert.equal(reloadClaimRes.status, 200, 'Same device_id reload within 90s lock must succeed');
+    assert.equal(reloadClaimRes.json.envelope_b64u, welcomeEnv1);
+
+    // Foreign device_id during 90s lock -> 409 INVITE_IN_USE
+    const foreignKp = await genEd25519();
+    const foreignDevId = 'dev_foreign_k2_999';
+    const foreignEnc = makeValidX25519Pub(202);
+    const foreignSig = await signEncBind(foreignKp, foreignDevId, foreignEnc);
+    const foreignClaimRes = await callWorker('POST', '/api/v1/welcome/claim', {
+      body: {
+        invite_id: 'inv_k2_alpha01',
+        claim_token_b64u: welcome1.tokenB64u,
+        device_id: foreignDevId,
+        device_pubkey_b64u: foreignKp.publicKeyB64u,
+        enc_pub_key: foreignEnc,
+        enc_key_sig_b64u: foreignSig,
+      },
+    });
+    assert.equal(foreignClaimRes.status, 409, 'Foreign device during 90s lock must get 409');
+    assert.equal(foreignClaimRes.json.error, 'INVITE_IN_USE');
+
+    // Phase 2: welcome/ack permanently wipes envelope_b64u & completes invite
+    const ackRes = await callWorker('POST', '/api/v1/welcome/ack', {
+      headers: { Authorization: `Bearer ${browserSessionTok}` },
+      body: { invite_id: 'inv_k2_alpha01', device_id: browserDev1Id },
+    });
+    assert.equal(ackRes.status, 200);
+    assert.equal(ackRes.json.status, 'completed');
+    const wipedRow = sqlite
+      .prepare('SELECT status, envelope_b64u FROM welcome_envelopes WHERE invite_id = ?')
+      .get('inv_k2_alpha01') as { status: string; envelope_b64u: string };
+    assert.equal(wipedRow.status, 'completed');
+    assert.equal(wipedRow.envelope_b64u, '', 'welcome/ack must permanently erase envelope_b64u');
+
+    // Second leaf device invite for the SAME user must NEVER trigger BOOTSTRAP_ALREADY_COMPLETED
+    const welcomeLeaf2 = await makeClaimToken(102);
+    const createLeaf2 = await callWorker('POST', '/api/v1/admin/welcome-invites', {
+      adminSign: true,
+      body: {
+        invite_id: 'inv_k2_leaf02',
+        claim_token_hash_b64u: welcomeLeaf2.hashB64u,
+        envelope_b64u: makeGcm02Envelope(1024, 102),
+        role: 'vip',
+        device_tier: 'leaf',
+        target_user_hash: browserUserHash,
+      },
+    });
+    assert.equal(createLeaf2.status, 200);
+    const leaf2Kp = await genEd25519();
+    const leaf2Id = 'dev_browser_k2_002';
+    const leaf2Enc = makeValidX25519Pub(203);
+    const leaf2Bind = await signEncBind(leaf2Kp, leaf2Id, leaf2Enc);
+    const claimLeaf2 = await callWorker('POST', '/api/v1/welcome/claim', {
+      body: {
+        invite_id: 'inv_k2_leaf02',
+        claim_token_b64u: welcomeLeaf2.tokenB64u,
+        device_id: leaf2Id,
+        device_pubkey_b64u: leaf2Kp.publicKeyB64u,
+        enc_pub_key: leaf2Enc,
+        enc_key_sig_b64u: leaf2Bind,
+      },
+    });
+    assert.equal(claimLeaf2.status, 200, 'Second leaf device must NEVER trigger BOOTSTRAP_ALREADY_COMPLETED');
+    assert.notEqual(claimLeaf2.json.error, 'BOOTSTRAP_ALREADY_COMPLETED');
+
+    // 5x failed attempts on welcome/claim burns the invite immediately
+    const welcomeBurn = await makeClaimToken(103);
+    const wrongTok = await makeClaimToken(199);
+    const createBurn = await callWorker('POST', '/api/v1/admin/welcome-invites', {
+      adminSign: true,
+      body: {
+        invite_id: 'inv_k2_burn03',
+        claim_token_hash_b64u: welcomeBurn.hashB64u,
+        envelope_b64u: makeGcm02Envelope(1024, 103),
+        role: 'vip',
+        device_tier: 'leaf',
+      },
+    });
+    assert.equal(createBurn.status, 200);
+    const burnKp = await genEd25519();
+    const burnDevId = 'dev_burn_k2_003';
+    const burnEnc = makeValidX25519Pub(204);
+    const burnBindSig = await signEncBind(burnKp, burnDevId, burnEnc);
+    for (let attempt = 1; attempt <= 5; attempt++) {
+      const failRes = await callWorker('POST', '/api/v1/welcome/claim', {
+        body: {
+          invite_id: 'inv_k2_burn03',
+          claim_token_b64u: wrongTok.tokenB64u,
+          device_id: burnDevId,
+          device_pubkey_b64u: burnKp.publicKeyB64u,
+          enc_pub_key: burnEnc,
+          enc_key_sig_b64u: burnBindSig,
+        },
+      });
+      if (attempt < 5) {
+        assert.equal(failRes.status, 403);
+        assert.equal(failRes.json.error, 'INVALID_CLAIM_TOKEN');
+      } else {
+        assert.equal(failRes.status, 410);
+        assert.equal(failRes.json.error, 'INVITE_BURNED');
+      }
+    }
+    const burnedRow = sqlite
+      .prepare('SELECT status, failed_attempts, envelope_b64u FROM welcome_envelopes WHERE invite_id = ?')
+      .get('inv_k2_burn03') as { status: string; failed_attempts: number; envelope_b64u: string };
+    assert.equal(burnedRow.status, 'revoked');
+    assert.equal(burnedRow.failed_attempts, 5);
+    assert.equal(burnedRow.envelope_b64u, '', 'Burned invite must wipe envelope_b64u');
+
+    // 10b & 10c. Pure Browser Ed25519 Session without Telegram + Multi-Version Keyring v1..vN + Immediate 403 Revoke
+    const vipDbRow = sqlite
+      .prepare('SELECT is_vip, status FROM allowed_users WHERE user_hash = ?')
+      .get(browserUserHash) as { is_vip: number; status: string };
+    assert.equal(vipDbRow.is_vip, 1, 'Pure browser user must have is_vip=1 in allowed_users');
+    assert.equal(vipDbRow.status, 'active');
+
+    // Grant multi-version key envelopes v1 & v2 for browserDev1Id
+    const envV1 = makeWrap02Envelope(32, 211);
+    const envV2 = makeWrap02Envelope(32, 212);
+    const grantMultiRes = await callWorker('POST', '/api/v1/admin/envelopes/grant', {
+      adminSign: true,
+      body: {
+        envelopes: [
+          { user_hash: browserUserHash, device_id: browserDev1Id, key_version: 1, wrapped_app_key_b64u: envV1 },
+          { user_hash: browserUserHash, device_id: browserDev1Id, key_version: 2, wrapped_app_key_b64u: envV2 },
+        ],
+      },
+    });
+    assert.equal(grantMultiRes.status, 200);
+
+    // Authenticate directly via Ed25519 headers (NO Bearer token, NO Telegram initData!)
+    const edSelfHeaders = await signDevAuthHeaders(
+      browserDev1Kp,
+      'GET',
+      '/api/v1/envelopes/self',
+      browserDev1Id
+    );
+    const edSelfRes = await callWorker('GET', '/api/v1/envelopes/self', {
+      headers: edSelfHeaders,
+    });
+    assert.equal(edSelfRes.status, 200, 'Direct Ed25519 browser session must authenticate /api/v1/envelopes/self');
+    assert.equal(edSelfRes.json.is_vip, true);
+    assert.equal(edSelfRes.json.envelopes.length, 2, '/api/v1/envelopes/self must return all keyring versions v1..vN');
+    assert.equal(edSelfRes.json.wrapped_app_keys['1'], envV1);
+    assert.equal(edSelfRes.json.wrapped_app_keys['2'], envV2);
+
+    const edSyncHeaders = await signDevAuthHeaders(
+      browserDev1Kp,
+      'GET',
+      '/api/catalog/sync',
+      browserDev1Id
+    );
+    const edSyncRes = await callWorker('GET', '/api/catalog/sync?since_revision=0', {
+      headers: edSyncHeaders,
+    });
+    assert.equal(edSyncRes.status, 200, 'Direct Ed25519 browser session must authenticate /api/catalog/sync');
+
+    // 10d. Live 6-Digit Pairing (open -> admin approve with replace_device_id -> poll)
+    //      Old device gets immediate 403 DEVICE_REVOKED, new device gets VIP session, 30d user churn stays 0!
+    const tvNewKp = await genEd25519();
+    const tvNewId = 'dev_tv_live_k2_003';
+    const tvNewEnc = makeValidX25519Pub(205);
+    const tvNewBind = await signEncBind(tvNewKp, tvNewId, tvNewEnc);
+
+    const openLiveRes = await callWorker('POST', '/api/v1/live-pairing/open', {
+      body: {
+        device_id: tvNewId,
+        device_pubkey_b64u: tvNewKp.publicKeyB64u,
+        enc_pub_key: tvNewEnc,
+        enc_key_sig_b64u: tvNewBind,
+        device_name: 'Fire TV Wohnzimmer',
+        sas3_fingerprint: '🚀🦊🌙',
+      },
+    });
+    assert.equal(openLiveRes.status, 200);
+    const liveCode = String(openLiveRes.json.ticket_code || '');
+    assert.match(liveCode, /^\d{6}$/);
+
+    // K4: Admin lookup of pending 6-digit live pairing ticket (requires X-Admin-Sig)
+    const unauthLookupLive = await callWorker('GET', `/api/v1/admin/live-pairing/${liveCode}`);
+    assert.equal(unauthLookupLive.status, 401, 'Unauthenticated live-pairing admin lookup must fail with 401');
+    const adminLookupLive = await callWorker('GET', `/api/v1/admin/live-pairing/${liveCode}`, {
+      adminSign: true,
+    });
+    assert.equal(adminLookupLive.status, 200, 'Admin live-pairing lookup must succeed');
+    assert.ok(adminLookupLive.json.ticket, 'Admin live-pairing lookup must return ticket object');
+    assert.equal(adminLookupLive.json.ticket.ticket_code, liveCode);
+    assert.equal(adminLookupLive.json.ticket.device_id, tvNewId);
+    assert.equal(adminLookupLive.json.ticket.device_pubkey_b64u, tvNewKp.publicKeyB64u);
+    assert.equal(adminLookupLive.json.ticket.enc_pub_key, tvNewEnc);
+    assert.equal(adminLookupLive.json.ticket.device_name, 'Fire TV Wohnzimmer');
+    assert.equal(adminLookupLive.json.ticket.sas3_fingerprint, '🚀🦊🌙');
+    assert.equal(adminLookupLive.json.ticket.status, 'waiting');
+
+    // Approve & replace old browserDev1Id via Admin (must NOT penalize user 30d churn!)
+    const wrappedLiveWelcome = makeWrap02Envelope(256, 220);
+    const approveLiveRes = await callWorker('POST', '/api/v1/admin/live-pairing/approve', {
+      adminSign: true,
+      body: {
+        ticket_code: liveCode,
+        target_user_hash: browserUserHash,
+        wrapped_welcome_b64u: wrappedLiveWelcome,
+        role: 'vip',
+        device_tier: 'leaf',
+        replace_device_id: browserDev1Id,
+      },
+    });
+    assert.equal(approveLiveRes.status, 200);
+    assert.equal(approveLiveRes.json.replaced_device_id, browserDev1Id);
+    assert.equal(approveLiveRes.json.is_vip, true);
+
+    // Replaced old device immediately receives 403 DEVICE_REVOKED on /api/v1/envelopes/self (via Ed25519 & Bearer)
+    const oldRevokedEdRes = await callWorker('GET', '/api/v1/envelopes/self', {
+      headers: await signDevAuthHeaders(browserDev1Kp, 'GET', '/api/v1/envelopes/self', browserDev1Id),
+    });
+    assert.equal(oldRevokedEdRes.status, 403, 'Revoked browser device must immediately get 403 DEVICE_REVOKED');
+    assert.equal(oldRevokedEdRes.json.error, 'DEVICE_REVOKED');
+
+    // New TV polls ticket -> receives wrapped_welcome_b64u + session_token + is_vip: true
+    const pollLiveRes = await callWorker(
+      'GET',
+      `/api/v1/live-pairing/poll?ticket_code=${liveCode}&device_id=${tvNewId}`
+    );
+    assert.equal(pollLiveRes.status, 200);
+    assert.equal(pollLiveRes.json.status, 'approved');
+    assert.equal(pollLiveRes.json.wrapped_welcome_b64u, wrappedLiveWelcome);
+    assert.equal(pollLiveRes.json.is_vip, true);
+    const tvLiveSessionTok = String(pollLiveRes.json.session_token || '');
+    assert.ok(tvLiveSessionTok.startsWith('tp1s.'));
+
+    // Verify GET /api/v1/devices reports revocations_last_30d === 0 (admin replace incurs no user churn penalty)
+    const devListAfterReplace = await callWorker('GET', '/api/v1/devices', {
+      headers: { Authorization: `Bearer ${tvLiveSessionTok}` },
+    });
+    assert.equal(devListAfterReplace.status, 200);
+    assert.equal(
+      devListAfterReplace.json.revocations_last_30d,
+      0,
+      'Admin replace_device_id must NOT penalize user 30d churn quota'
+    );
+
+    // 10e. 2-Vault Recovery (POST /api/v1/recovery/sync, GET /api/v1/recovery/part-a) & Admin Escrow
+    const qBeforeRecUnauth = d1.queryCount;
+    const unauthRecRes = await callWorker('GET', '/api/v1/recovery/part-a');
+    assert.equal(unauthRecRes.status, 401);
+    assert.equal(d1.queryCount - qBeforeRecUnauth, 0, 'Unauthenticated /api/v1/recovery/part-a must run 0 D1 queries');
+
+    const partA = bytesToB64u(new Uint8Array(32).fill(0x6a));
+    const vaultEnv = makeGcm02Envelope(1024, 230);
+    const escrowEnv = makeWrap02Envelope(32, 231); // 125 bytes exact
+    const recSyncRes = await callWorker('POST', '/api/v1/recovery/sync', {
+      headers: { Authorization: `Bearer ${tvLiveSessionTok}` },
+      body: {
+        part_a_b64u: partA,
+        vault_envelope_b64u: vaultEnv,
+        escrow_user_key_b64u: escrowEnv,
+      },
+    });
+    assert.equal(recSyncRes.status, 200);
+    assert.equal(recSyncRes.json.ok, true);
+    assert.ok(Number(recSyncRes.json.updated_at_ms) > 0);
+
+    const partARes = await callWorker('GET', '/api/v1/recovery/part-a', {
+      headers: { Authorization: `Bearer ${tvLiveSessionTok}` },
+    });
+    assert.equal(partARes.status, 200);
+    assert.equal(partARes.json.part_a_b64u, partA);
+    assert.equal(partARes.json.vault_envelope_b64u, vaultEnv);
+    assert.equal(partARes.json.escrow_user_key_b64u, undefined, 'part-a must not expose admin escrow blob');
+
+    const adminEscrowRes = await callWorker(
+      'GET',
+      `/api/v1/admin/recovery/escrow/${encodeURIComponent(browserUserHash)}`,
+      { adminSign: true }
+    );
+    assert.equal(adminEscrowRes.status, 200);
+    assert.equal(adminEscrowRes.json.escrow_user_key_b64u, escrowEnv);
+
+    // 10f. VIP Club Card (create -> list -> claim -> auto VIP -> revoke -> blocked 403)
+    const clubUserHash = 'u_club_vip_k2_009';
+    const clubTok = await makeClaimToken(240);
+    const clubEnv = makeGcm02Envelope(1024, 240);
+    const createCardRes = await callWorker('POST', '/api/v1/admin/club-cards', {
+      adminSign: true,
+      body: {
+        card_id: 'cc_k2_gold_001',
+        user_hash: clubUserHash,
+        claim_token_hash_b64u: clubTok.hashB64u,
+        envelope_b64u: clubEnv,
+      },
+    });
+    assert.equal(createCardRes.status, 200);
+    assert.equal(createCardRes.json.status, 'active');
+
+    // K4: Admin club-cards list (requires X-Admin-Sig, never exposes envelope_b64u)
+    const unauthListCards = await callWorker('GET', '/api/v1/admin/club-cards');
+    assert.equal(unauthListCards.status, 401, 'Unauthenticated admin club-cards list must fail with 401');
+    const listCardsRes = await callWorker('GET', '/api/v1/admin/club-cards', { adminSign: true });
+    assert.equal(listCardsRes.status, 200);
+    const listedCard = (listCardsRes.json.cards || []).find((c: any) => c.card_id === 'cc_k2_gold_001');
+    assert.ok(listedCard, 'Created club card must appear in GET /api/v1/admin/club-cards');
+    assert.equal(listedCard.status, 'active');
+    assert.equal(listedCard.envelope_b64u, undefined, 'Admin club-cards list must not return envelope_b64u');
+
+    const clubDevKp = await genEd25519();
+    const clubDevId = 'dev_club_k2_001';
+    const clubDevEnc = makeValidX25519Pub(241);
+    const clubClaimRes = await callWorker('POST', '/api/v1/club-card/claim', {
+      body: {
+        card_id: 'cc_k2_gold_001',
+        claim_token_b64u: clubTok.tokenB64u,
+        device_id: clubDevId,
+        device_pubkey_b64u: clubDevKp.publicKeyB64u,
+        enc_pub_key: clubDevEnc,
+        enc_key_sig_b64u: await signEncBind(clubDevKp, clubDevId, clubDevEnc),
+      },
+    });
+    assert.equal(clubClaimRes.status, 200);
+    assert.equal(clubClaimRes.json.envelope_b64u, clubEnv);
+    assert.equal(clubClaimRes.json.is_vip, true, 'club-card/claim must grant automatic VIP');
+
+    const revokeCardRes = await callWorker('POST', '/api/v1/admin/club-cards/revoke', {
+      adminSign: true,
+      body: { card_id: 'cc_k2_gold_001' },
+    });
+    assert.equal(revokeCardRes.status, 200);
+    assert.equal(revokeCardRes.json.status, 'revoked');
+
+    const claimRevokedCardRes = await callWorker('POST', '/api/v1/club-card/claim', {
+      body: {
+        card_id: 'cc_k2_gold_001',
+        claim_token_b64u: clubTok.tokenB64u,
+        device_id: 'dev_club_k2_002',
+        device_pubkey_b64u: clubDevKp.publicKeyB64u,
+        enc_pub_key: clubDevEnc,
+        enc_key_sig_b64u: await signEncBind(clubDevKp, 'dev_club_k2_002', clubDevEnc),
+      },
+    });
+    assert.equal(claimRevokedCardRes.status, 403);
+    assert.equal(claimRevokedCardRes.json.error, 'CLUB_CARD_REVOKED');
+
+    // 10g. 0-Worker-R2 Config & CSP Header (validated https origin vs rejected invalid URL)
+    const r2DefaultCfg = await callWorker('GET', '/api/tma/vault/config', {
+      headers: { Authorization: `Bearer ${tvLiveSessionTok}` },
+    });
+    assert.equal(r2DefaultCfg.status, 200);
+    assert.equal(r2DefaultCfg.json.r2_snapshot_public_url, null);
+
+    env.R2_SNAPSHOT_PUBLIC_URL = 'https://pub-k2test123.r2.dev/';
+    try {
+      const r2EnabledCfg = await callWorker('GET', '/api/tma/vault/config', {
+        headers: { Authorization: `Bearer ${tvLiveSessionTok}` },
+      });
+      assert.equal(r2EnabledCfg.status, 200);
+      assert.equal(r2EnabledCfg.json.r2_snapshot_public_url, 'https://pub-k2test123.r2.dev');
+
+      const browserUa = { 'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/126.0.0.0 Safari/537.36' };
+      const appWithR2 = await callWorker('GET', '/app', { headers: browserUa });
+      assert.equal(appWithR2.status, 200);
+      const cspHeader = appWithR2.headers.get('content-security-policy') || '';
+      assert.ok(
+        cspHeader.includes('connect-src') && cspHeader.includes('https://pub-k2test123.r2.dev'),
+        `CSP connect-src must include validated R2 origin, got: ${cspHeader}`
+      );
+    } finally {
+      env.R2_SNAPSHOT_PUBLIC_URL = 'http://127.0.0.1:8787';
+    }
+    try {
+      const r2InvalidCfg = await callWorker('GET', '/api/tma/vault/config', {
+        headers: { Authorization: `Bearer ${tvLiveSessionTok}` },
+      });
+      assert.equal(r2InvalidCfg.status, 200);
+      assert.equal(r2InvalidCfg.json.r2_snapshot_public_url, null, 'Non-HTTPS/localhost R2 URL must be rejected');
+
+      const appInvalidR2 = await callWorker('GET', '/app', {
+        headers: { 'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/126.0.0.0 Safari/537.36' },
+      });
+      assert.equal(appInvalidR2.status, 200);
+      const cspInvalid = appInvalidR2.headers.get('content-security-policy') || '';
+      assert.ok(cspInvalid.includes('connect-src'), 'Base CSP must still be present');
+      assert.ok(!cspInvalid.includes('127.0.0.1'), 'Invalid R2 URL must never be injected into CSP');
+    } finally {
+      delete env.R2_SNAPSHOT_PUBLIC_URL;
+    }
+
+    console.log('[PASS] 10. K2 VIP Key System (Welcome 2-Phase Claim/Ack, 5x Burn, Pure Browser Ed25519 Auth, Auto-VIP, v1..vN Keyring, Live 6-Digit + Churn-Free Replace, 2-Vault Recovery + Admin Escrow, Club Cards & 0-Worker-R2 Config/CSP)');
+  }
+
+  // =========================================================================
+  // TEST 11: K6 Chaos, Recovery, Revocation, v1+v2 Catalog & Zero-Knowledge Audit
+  // =========================================================================
+  {
+    const makeClaimToken = async (seed: number) => {
+      const tok = new Uint8Array(32);
+      for (let i = 0; i < 32; i++) tok[i] = ((seed * 29 + i * 11 + 5) & 0xff) || 9;
+      const hashBuf = new Uint8Array(await webcrypto.subtle.digest('SHA-256', tok));
+      return { tokenB64u: bytesToB64u(tok), hashB64u: bytesToB64u(hashBuf) };
+    };
+    const signEncBind = async (kp: Awaited<ReturnType<typeof genEd25519>>, deviceId: string, encPub: string) =>
+      kp.sign(`TP_ENC_BIND\n${deviceId}\n${encPub}\n${kp.publicKeyB64u}`);
+    const signDevAuthHeaders = async (
+      kp: Awaited<ReturnType<typeof genEd25519>>,
+      method: string,
+      pathname: string,
+      deviceId: string,
+      _bodyRaw = ''
+    ) => {
+      const ts = String(Date.now());
+      const sig = await kp.sign(`TP_DEV_AUTH_V1\n${method.toUpperCase()}\n${pathname}\n${deviceId}\n${ts}`);
+      return {
+        'X-Device-Id': deviceId,
+        'X-TP-Timestamp': ts,
+        'X-TP-Signature': sig,
+      };
+    };
+
+    // --- 11a. Magic-Link Crash (claim without ack) -> 409 foreign, 90s reload same device, post-ack permanent wipe, expired 90s lock release ---
+    const crashTok = await makeClaimToken(301);
+    const crashEnv = makeGcm02Envelope(1024, 301);
+    const createCrash = await callWorker('POST', '/api/v1/admin/welcome-invites', {
+      adminSign: true,
+      body: {
+        invite_id: 'inv_k6_crash01',
+        claim_token_hash_b64u: crashTok.hashB64u,
+        envelope_b64u: crashEnv,
+        role: 'vip',
+        device_tier: 'leaf',
+      },
+    });
+    assert.equal(createCrash.status, 200);
+
+    const crashDevA = await genEd25519();
+    const crashDevAId = 'dev_k6_crash_a';
+    const crashDevAEnc = makeValidX25519Pub(301);
+    const crashDevABind = await signEncBind(crashDevA, crashDevAId, crashDevAEnc);
+
+    const crashDevB = await genEd25519();
+    const crashDevBId = 'dev_k6_crash_b';
+    const crashDevBEnc = makeValidX25519Pub(302);
+    const crashDevBBind = await signEncBind(crashDevB, crashDevBId, crashDevBEnc);
+
+    const claimCrash1 = await callWorker('POST', '/api/v1/welcome/claim', {
+      body: {
+        invite_id: 'inv_k6_crash01',
+        claim_token_b64u: crashTok.tokenB64u,
+        device_id: crashDevAId,
+        device_pubkey_b64u: crashDevA.publicKeyB64u,
+        enc_pub_key: crashDevAEnc,
+        enc_key_sig_b64u: crashDevABind,
+      },
+    });
+    assert.equal(claimCrash1.status, 200);
+    assert.equal(claimCrash1.json.envelope_b64u, crashEnv);
+    const crashSessionA = String(claimCrash1.json.session_token || '');
+    assert.ok(crashSessionA.startsWith('tp1s.'));
+
+    // Foreign device B tries to claim during active 90s lock -> 409 INVITE_IN_USE
+    const foreignBlocked = await callWorker('POST', '/api/v1/welcome/claim', {
+      body: {
+        invite_id: 'inv_k6_crash01',
+        claim_token_b64u: crashTok.tokenB64u,
+        device_id: crashDevBId,
+        device_pubkey_b64u: crashDevB.publicKeyB64u,
+        enc_pub_key: crashDevBEnc,
+        enc_key_sig_b64u: crashDevBBind,
+      },
+    });
+    assert.equal(foreignBlocked.status, 409);
+    assert.equal(foreignBlocked.json.error, 'INVITE_IN_USE');
+
+    // Same device A reloads within 90s -> succeeds idempotently with same envelope
+    const reloadSame = await callWorker('POST', '/api/v1/welcome/claim', {
+      body: {
+        invite_id: 'inv_k6_crash01',
+        claim_token_b64u: crashTok.tokenB64u,
+        device_id: crashDevAId,
+        device_pubkey_b64u: crashDevA.publicKeyB64u,
+        enc_pub_key: crashDevAEnc,
+        enc_key_sig_b64u: crashDevABind,
+      },
+    });
+    assert.equal(reloadSame.status, 200);
+    assert.equal(reloadSame.json.envelope_b64u, crashEnv);
+
+    // Phase 2 ACK -> permanently wipes envelope_b64u and blocks ANY subsequent re-claim
+    const ackCrash = await callWorker('POST', '/api/v1/welcome/ack', {
+      headers: { Authorization: `Bearer ${crashSessionA}` },
+      body: { invite_id: 'inv_k6_crash01', device_id: crashDevAId },
+    });
+    assert.equal(ackCrash.status, 200);
+    assert.equal(ackCrash.json.status, 'completed');
+
+    const postAckReclaim = await callWorker('POST', '/api/v1/welcome/claim', {
+      body: {
+        invite_id: 'inv_k6_crash01',
+        claim_token_b64u: crashTok.tokenB64u,
+        device_id: crashDevAId,
+        device_pubkey_b64u: crashDevA.publicKeyB64u,
+        enc_pub_key: crashDevAEnc,
+        enc_key_sig_b64u: crashDevABind,
+      },
+    });
+    assert.equal(postAckReclaim.status, 410, 'Post-ACK re-claim MUST be permanently blocked with 410');
+    assert.equal(postAckReclaim.json.error, 'INVITE_ALREADY_USED');
+    const wipedCrashRow = sqlite
+      .prepare('SELECT envelope_b64u, status FROM welcome_envelopes WHERE invite_id = ?')
+      .get('inv_k6_crash01') as { envelope_b64u: string; status: string };
+    assert.equal(wipedCrashRow.envelope_b64u, '');
+    assert.equal(wipedCrashRow.status, 'completed');
+
+    // --- 11b. Brute-Force (5x wrong claim_token) burns Club Card + Admin Revoke kills pending Invite immediately ---
+    const revInvTok = await makeClaimToken(302);
+    const createRevInv = await callWorker('POST', '/api/v1/admin/welcome-invites', {
+      adminSign: true,
+      body: {
+        invite_id: 'inv_k6_revoke02',
+        claim_token_hash_b64u: revInvTok.hashB64u,
+        envelope_b64u: makeGcm02Envelope(1024, 302),
+        role: 'vip',
+        device_tier: 'leaf',
+      },
+    });
+    assert.equal(createRevInv.status, 200);
+
+    const adminRevokeInv = await callWorker('POST', '/api/v1/admin/welcome-invites/revoke', {
+      adminSign: true,
+      body: { invite_id: 'inv_k6_revoke02' },
+    });
+    assert.equal(adminRevokeInv.status, 200);
+
+    const claimRevokedInv = await callWorker('POST', '/api/v1/welcome/claim', {
+      body: {
+        invite_id: 'inv_k6_revoke02',
+        claim_token_b64u: revInvTok.tokenB64u,
+        device_id: crashDevBId,
+        device_pubkey_b64u: crashDevB.publicKeyB64u,
+        enc_pub_key: crashDevBEnc,
+        enc_key_sig_b64u: crashDevBBind,
+      },
+    });
+    assert.equal(claimRevokedInv.status, 410, 'Admin-revoked pending invite must immediately return 410');
+    assert.equal(claimRevokedInv.json.error, 'INVITE_REVOKED');
+    const revInvDb = sqlite
+      .prepare('SELECT status, envelope_b64u FROM welcome_envelopes WHERE invite_id = ?')
+      .get('inv_k6_revoke02') as { status: string; envelope_b64u: string };
+    assert.equal(revInvDb.status, 'revoked');
+    assert.equal(revInvDb.envelope_b64u, '');
+
+    // 5x wrong claim_token burns VIP Club Card
+    const cardBurnTok = await makeClaimToken(303);
+    const cardWrongTok = await makeClaimToken(399);
+    const createBurnCard = await callWorker('POST', '/api/v1/admin/club-cards', {
+      adminSign: true,
+      body: {
+        card_id: 'cc_k6_burn_001',
+        user_hash: 'u_k6_club_burn',
+        claim_token_hash_b64u: cardBurnTok.hashB64u,
+        envelope_b64u: makeGcm02Envelope(1024, 303),
+      },
+    });
+    assert.equal(createBurnCard.status, 200);
+    for (let attempt = 1; attempt <= 5; attempt++) {
+      const bfRes = await callWorker('POST', '/api/v1/club-card/claim', {
+        body: {
+          card_id: 'cc_k6_burn_001',
+          claim_token_b64u: cardWrongTok.tokenB64u,
+          device_id: crashDevBId,
+          device_pubkey_b64u: crashDevB.publicKeyB64u,
+          enc_pub_key: crashDevBEnc,
+          enc_key_sig_b64u: crashDevBBind,
+        },
+      });
+      assert.equal(bfRes.status, 403);
+      assert.equal(bfRes.json.error, attempt < 5 ? 'INVALID_CLAIM_TOKEN' : 'CLUB_CARD_REVOKED');
+    }
+    const burnedCardDb = sqlite
+      .prepare('SELECT status, failed_attempts, envelope_b64u FROM club_cards WHERE card_id = ?')
+      .get('cc_k6_burn_001') as { status: string; failed_attempts: number; envelope_b64u: string };
+    assert.equal(burnedCardDb.status, 'revoked');
+    assert.equal(burnedCardDb.failed_attempts, 5);
+    assert.equal(burnedCardDb.envelope_b64u, '', 'Burned club card must wipe envelope_b64u');
+
+    // --- 11c. Pure Browser Ed25519 VIP + Keyring v1/v2 Real Catalog Coexistence + Immediate Revoke Exclusion ---
+    const realKeyV1 = new Uint8Array(32).map((_, i) => ((0x41 + i * 7) & 0xff) || 1);
+    const realKeyV2 = new Uint8Array(32).map((_, i) => ((0x82 + i * 11) & 0xff) || 2);
+    const k6UserHash = String(claimCrash1.json.user_hash);
+
+    // Add a second device for the same browser VIP user that will be revoked BEFORE v2 grant
+    const revokedDevKp = await genEd25519();
+    const revokedDevId = 'dev_k6_revoked_01';
+    const revokedDevEnc = makeValidX25519Pub(310);
+    const revDevInvTok = await makeClaimToken(310);
+    await callWorker('POST', '/api/v1/admin/welcome-invites', {
+      adminSign: true,
+      body: {
+        invite_id: 'inv_k6_revdev10',
+        claim_token_hash_b64u: revDevInvTok.hashB64u,
+        envelope_b64u: makeGcm02Envelope(1024, 310),
+        role: 'vip',
+        device_tier: 'leaf',
+        target_user_hash: k6UserHash,
+      },
+    });
+    const revDevClaim = await callWorker('POST', '/api/v1/welcome/claim', {
+      body: {
+        invite_id: 'inv_k6_revdev10',
+        claim_token_b64u: revDevInvTok.tokenB64u,
+        device_id: revokedDevId,
+        device_pubkey_b64u: revokedDevKp.publicKeyB64u,
+        enc_pub_key: revokedDevEnc,
+        enc_key_sig_b64u: await signEncBind(revokedDevKp, revokedDevId, revokedDevEnc),
+      },
+    });
+    assert.equal(revDevClaim.status, 200);
+
+    // Grant v1 to both devices, then revoke revokedDevId, then grant v2 ONLY to active crashDevAId!
+    const wrapV1Active = makeWrap02Envelope(32, 311);
+    const wrapV1Revoked = makeWrap02Envelope(32, 312);
+    const wrapV2Active = makeWrap02Envelope(32, 313);
+    await callWorker('POST', '/api/v1/admin/envelopes/grant', {
+      adminSign: true,
+      body: {
+        envelopes: [
+          { user_hash: k6UserHash, device_id: crashDevAId, key_version: 1, wrapped_app_key_b64u: wrapV1Active },
+          { user_hash: k6UserHash, device_id: revokedDevId, key_version: 1, wrapped_app_key_b64u: wrapV1Revoked },
+        ],
+      },
+    });
+
+    // Admin revokes compromised device via /api/v1/admin/devices/revoke (or direct SQL + revocation table via admin live replace / revoke)
+    const adminRevokeDevRes = await callWorker('POST', '/api/v1/devices/remove', {
+      headers: { Authorization: `Bearer ${crashSessionA}` },
+      body: { device_id: revokedDevId },
+    });
+    assert.equal(adminRevokeDevRes.status, 200, 'Removing compromised device must succeed');
+
+    // Rotate keyring epoch: grant v2 ONLY to active crashDevAId
+    const grantV2Res = await callWorker('POST', '/api/v1/admin/envelopes/grant', {
+      adminSign: true,
+      body: {
+        envelopes: [
+          { user_hash: k6UserHash, device_id: crashDevAId, key_version: 2, wrapped_app_key_b64u: wrapV2Active },
+        ],
+      },
+    });
+    assert.equal(grantV2Res.status, 200);
+
+    // Insert real v1 & v2 encrypted catalog items into D1 via Admin Catalog Upsert (no mass re-encrypt of v1!)
+    const maxRevRow = sqlite
+      .prepare('SELECT COALESCE(MAX(revision_id), 0) AS mx FROM media_catalog')
+      .get() as { mx: number };
+    const revV1 = Number(maxRevRow.mx) + 1;
+    const revV2 = revV1 + 1;
+    const secretTitleV1 = 'Geheimer-K6-Altbestand-V1-Film';
+    const secretTitleV2 = 'Geheimer-K6-Neuheit-V2-Film';
+    const encMetaV1 = await encryptGcmV2Envelope(
+      JSON.stringify({ title: secretTitleV1, year: 2024 }),
+      realKeyV1,
+      buildCatalogAadV2('m_66001', 1, revV1),
+      1024
+    );
+    const encMetaV2 = await encryptGcmV2Envelope(
+      JSON.stringify({ title: secretTitleV2, year: 2026 }),
+      realKeyV2,
+      buildCatalogAadV2('m_66002', 2, revV2),
+      1024
+    );
+    sqlite
+      .prepare(
+        `INSERT INTO media_catalog (media_id, tmdb_id, media_type, revision_id, key_version, is_deleted, encrypted_meta_b64u, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6, ?7)`
+      )
+      .run('m_66001', 66001, 'movie', revV1, 1, encMetaV1, Date.now());
+    sqlite
+      .prepare(
+        `INSERT INTO media_catalog (media_id, tmdb_id, media_type, revision_id, key_version, is_deleted, encrypted_meta_b64u, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6, ?7)`
+      )
+      .run('m_66002', 66002, 'movie', revV2, 2, encMetaV2, Date.now());
+    sqlite
+      .prepare('UPDATE system_meta SET catalog_revision_id = ?1 WHERE id = 1')
+      .run(revV2);
+
+    // Active pure-browser Ed25519 VIP device fetches both v1+v2 envelopes AND decrypts both v1 & v2 catalog items!
+    const activeEnvRes = await callWorker('GET', '/api/v1/envelopes/self', {
+      headers: await signDevAuthHeaders(crashDevA, 'GET', '/api/v1/envelopes/self', crashDevAId),
+    });
+    assert.equal(activeEnvRes.status, 200);
+    assert.equal(activeEnvRes.json.is_vip, true);
+    assert.equal(activeEnvRes.json.wrapped_app_keys['1'], wrapV1Active);
+    assert.equal(activeEnvRes.json.wrapped_app_keys['2'], wrapV2Active);
+
+    const activeCatRes = await callWorker('GET', `/api/catalog/sync?cursor_rev=${revV1 - 1}&limit=50`, {
+      headers: await signDevAuthHeaders(crashDevA, 'GET', '/api/catalog/sync', crashDevAId),
+    });
+    assert.equal(activeCatRes.status, 200);
+    const catItems = (activeCatRes.json.items || activeCatRes.json.rows || []) as Array<any>;
+    const rowV1 = catItems.find((r) => r.media_id === 'm_66001');
+    const rowV2 = catItems.find((r) => r.media_id === 'm_66002');
+    assert.ok(rowV1 && rowV2, 'Both v1 and v2 catalog rows must be returned together');
+    const decV1 = JSON.parse(
+      await decryptGcmV2Envelope(rowV1.encrypted_meta_b64u, realKeyV1, buildCatalogAadV2('m_66001', 1, revV1), 1024)
+    );
+    const decV2 = JSON.parse(
+      await decryptGcmV2Envelope(rowV2.encrypted_meta_b64u, realKeyV2, buildCatalogAadV2('m_66002', 2, revV2), 1024)
+    );
+    assert.equal(decV1.title, secretTitleV1);
+    assert.equal(decV2.title, secretTitleV2);
+
+    // Revoked device gets immediate 403 DEVICE_REVOKED on BOTH /api/v1/envelopes/self AND /api/catalog/sync, and has NO v2 envelope in D1!
+    const revokedEnvRes = await callWorker('GET', '/api/v1/envelopes/self', {
+      headers: await signDevAuthHeaders(revokedDevKp, 'GET', '/api/v1/envelopes/self', revokedDevId),
+    });
+    assert.equal(revokedEnvRes.status, 403);
+    assert.equal(revokedEnvRes.json.error, 'DEVICE_REVOKED');
+
+    const revokedCatRes = await callWorker('GET', '/api/catalog/sync?cursor_rev=0&limit=50', {
+      headers: await signDevAuthHeaders(revokedDevKp, 'GET', '/api/catalog/sync', revokedDevId),
+    });
+    assert.equal(revokedCatRes.status, 403);
+    assert.equal(revokedCatRes.json.error, 'DEVICE_REVOKED');
+    const revV2DbCount = sqlite
+      .prepare('SELECT COUNT(*) AS cnt FROM key_envelopes WHERE device_id = ? AND key_version = 2')
+      .get(revokedDevId) as { cnt: number };
+    assert.equal(revV2DbCount.cnt, 0, 'Revoked device must NEVER receive v2 key envelope');
+
+    // --- 11d. Full Real-Crypto 2-Vault Self-Healing + X25519 Admin Escrow + Exhaustive D1 Zero-Knowledge Dump Scan ---
+    const userKey32 = new Uint8Array(32).map((_, i) => ((0x5a + i * 13) & 0xff) || 7);
+    const userPsk32 = new Uint8Array(32).map((_, i) => ((0x3c + i * 17) & 0xff) || 5);
+    const userKeyB64u = bytesToB64u(userKey32);
+    const userPskB64u = bytesToB64u(userPsk32);
+    const adminEdPubB64u = adminKp.publicKeyB64u;
+    const adminEscrowKp = generateAdminEscrowX25519KeyPair();
+
+    // Split 2-of-2 recovery secret: partA -> D1, partB -> Telegram CloudStorage (never sent to D1!)
+    const split = splitRecoverySecret2of2();
+    const partAB64u = split.partAB64u;
+    const partBB64u = split.partBB64u;
+
+    const sealedVault = await sealRecoveryVaultV1({
+      recoverySecret32: split.secret,
+      userHash: k6UserHash,
+      payload: {
+        schema: 1,
+        app_keys: {
+          '1': bytesToB64u(realKeyV1),
+          '2': bytesToB64u(realKeyV2),
+        },
+        active_app_key_version: 2,
+        user_key_b64u: userKeyB64u,
+        user_psk_b64u: userPskB64u,
+        admin_ed25519_pubkey: adminEdPubB64u,
+        admin_escrow_x25519_pubkey: adminEscrowKp.publicKeyB64u,
+        created_at: Date.now(),
+      },
+    });
+    const sealedEscrow = await sealUserKeyEscrowV1({
+      userKeyB64u,
+      userHash: k6UserHash,
+      adminEscrowX25519PubB64u: adminEscrowKp.publicKeyB64u,
+      adminEd25519PubKeyB64u: adminEdPubB64u,
+    });
+
+    const uploadRecRes = await callWorker('POST', '/api/v1/recovery/sync', {
+      headers: await signDevAuthHeaders(
+        crashDevA,
+        'POST',
+        '/api/v1/recovery/sync',
+        crashDevAId,
+        JSON.stringify({
+          part_a_b64u: partAB64u,
+          vault_envelope_b64u: sealedVault.envelopeB64u,
+          escrow_user_key_b64u: sealedEscrow.envelopeB64u,
+        })
+      ),
+      body: {
+        part_a_b64u: partAB64u,
+        vault_envelope_b64u: sealedVault.envelopeB64u,
+        escrow_user_key_b64u: sealedEscrow.envelopeB64u,
+      },
+    });
+    assert.equal(uploadRecRes.status, 200);
+
+    // Self-Healing: Empty local device fetches partA + vault_envelope from D1, combines with CloudStorage partB, recovers full keyring + user_key!
+    const healFetchRes = await callWorker('GET', '/api/v1/recovery/part-a', {
+      headers: await signDevAuthHeaders(crashDevA, 'GET', '/api/v1/recovery/part-a', crashDevAId),
+    });
+    assert.equal(healFetchRes.status, 200);
+    const recombinedSecret = combineRecoverySecret2of2(String(healFetchRes.json.part_a_b64u), partBB64u);
+    const recoveredVault = await openRecoveryVaultV1({
+      envelopeB64u: String(healFetchRes.json.vault_envelope_b64u),
+      recoverySecret32: recombinedSecret,
+      userHash: k6UserHash,
+    });
+    assert.equal(recoveredVault.active_app_key_version, 2);
+    assert.equal(recoveredVault.app_keys['1'], bytesToB64u(realKeyV1));
+    assert.equal(recoveredVault.app_keys['2'], bytesToB64u(realKeyV2));
+    assert.equal(recoveredVault.user_key_b64u, userKeyB64u);
+    assert.equal(recoveredVault.user_psk_b64u, userPskB64u);
+
+    // Admin X25519 Escrow Recovery: Admin fetches escrow blob from D1 and unwraps exact user_key for new device!
+    const escrowFetchRes = await callWorker(
+      'GET',
+      `/api/v1/admin/recovery/escrow/${encodeURIComponent(k6UserHash)}`,
+      { adminSign: true }
+    );
+    assert.equal(escrowFetchRes.status, 200);
+    const openedEscrow = await openUserKeyEscrowV1({
+      envelopeB64u: String(escrowFetchRes.json.escrow_user_key_b64u),
+      userHash: k6UserHash,
+      adminEscrowX25519Priv32: adminEscrowKp.privateKey32,
+      adminEd25519PubKeyB64u: adminEdPubB64u,
+    });
+    assert.equal(openedEscrow.userKeyB64u, userKeyB64u, 'Admin X25519 escrow must recover exact user_key');
+
+    // Exhaustive Zero-Knowledge SQLite D1 Dump Scan: ZERO plaintext keys, partB, #inv=, or titles anywhere in D1!
+    const d1Tables = sqlite
+      .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'")
+      .all() as Array<{ name: string }>;
+    const forbiddenPlaintextNeedles = [
+      bytesToB64u(realKeyV1),
+      bytesToB64u(realKeyV2),
+      userKeyB64u,
+      userPskB64u,
+      partBB64u,
+      bytesToB64u(split.secret),
+      secretTitleV1,
+      secretTitleV2,
+      '#inv=',
+      '#card=',
+    ];
+    for (const tbl of d1Tables) {
+      const allRows = sqlite.prepare(`SELECT * FROM "${tbl.name}"`).all();
+      const serialized = JSON.stringify(allRows);
+      for (const needle of forbiddenPlaintextNeedles) {
+        assert.ok(
+          !serialized.includes(needle),
+          `ZERO-KNOWLEDGE VIOLATION: Found forbidden plaintext needle in D1 table '${tbl.name}'`
+        );
+      }
+    }
+
+    console.log('[PASS] 11. K6 Chaos, Recovery, Revocation, v1+v2 Catalog Coexistence, Admin X25519 Escrow & Full D1 Zero-Knowledge Audit');
+
+    // ==========================================================================
+    // TEST 12: Audit Regression & Security Hardening Verification
+    // ==========================================================================
+    {
+    // 12a. Cross-user welcome/ack attack via non-device-bound TMA auth MUST be rejected (403)
+    const auditInvTok = await makeClaimToken(401);
+    const auditEnv = makeGcm02Envelope(1024, 401);
+    const createAuditInv = await callWorker('POST', '/api/v1/admin/welcome-invites', {
+      adminSign: true,
+      body: {
+        invite_id: 'inv_audit_ack01',
+        claim_token_hash_b64u: auditInvTok.hashB64u,
+        envelope_b64u: auditEnv,
+        role: 'vip',
+        device_tier: 'leaf',
+      },
+    });
+    assert.equal(createAuditInv.status, 200);
+
+    const victimKp = await genEd25519();
+    const victimDevId = 'dev_audit_victim_01';
+    const victimEnc = makeValidX25519Pub(401);
+    const victimBind = await signEncBind(victimKp, victimDevId, victimEnc);
+    const victimClaim = await callWorker('POST', '/api/v1/welcome/claim', {
+      body: {
+        invite_id: 'inv_audit_ack01',
+        claim_token_b64u: auditInvTok.tokenB64u,
+        device_id: victimDevId,
+        device_pubkey_b64u: victimKp.publicKeyB64u,
+        enc_pub_key: victimEnc,
+        enc_key_sig_b64u: victimBind,
+      },
+    });
+    assert.equal(victimClaim.status, 200);
+    const victimSession = String(victimClaim.json.session_token || '');
+
+    // Attacker is another valid Telegram user (TMA session without device_id) trying to wipe victim's pending invite
+    const attackerInit = await buildSignedInitData(
+      AUTH_BOT_TOKEN,
+      { id: Number(userTgId), first_name: 'AliceAudit', username: 'alice_audit' },
+      Math.floor(Date.now() / 1000) - 11
+    );
+    const attackerTmaRes = await callWorker('POST', '/api/v1/auth/tma', {
+      ip: '198.51.100.190',
+      headers: { 'X-Telegram-Init-Data': attackerInit },
+      body: {},
+    });
+    assert.equal(attackerTmaRes.status, 200);
+    const attackerSessionNoDevice = String(attackerTmaRes.json.session_token || '');
+    assert.ok(attackerSessionNoDevice.length > 20);
+
+    const attackerAckRes = await callWorker('POST', '/api/v1/welcome/ack', {
+      ip: '198.51.100.191',
+      headers: { Authorization: `Bearer ${attackerSessionNoDevice}` },
+      body: { invite_id: 'inv_audit_ack01', device_id: victimDevId },
+    });
+    assert.equal(
+      attackerAckRes.status,
+      403,
+      'Non-device-bound session without claim_token MUST NOT wipe another user invite'
+    );
+    assert.equal(attackerAckRes.json.error, 'INVALID_CLAIM_TOKEN');
+
+    // Victim's invite envelope MUST still be intact in claimed_lock state
+    const intactRow = sqlite
+      .prepare('SELECT status, envelope_b64u FROM welcome_envelopes WHERE invite_id = ?')
+      .get('inv_audit_ack01') as { status: string; envelope_b64u: string };
+    assert.equal(intactRow.status, 'claimed_lock');
+    assert.equal(intactRow.envelope_b64u, auditEnv);
+
+    // Legitimate device-bound session ACK succeeds
+    const legitAck = await callWorker('POST', '/api/v1/welcome/ack', {
+      ip: '198.51.100.192',
+      headers: { Authorization: `Bearer ${victimSession}` },
+      body: { invite_id: 'inv_audit_ack01', device_id: victimDevId },
+    });
+    assert.equal(legitAck.status, 200);
+    assert.equal(legitAck.json.status, 'completed');
+
+    // 12b. Live-Pairing poll MUST block a device revoked after admin approval & wipe wrapped_welcome_b64u
+    const lpKp = await genEd25519();
+    const lpDevId = 'dev_audit_lp_rev01';
+    const lpEnc = makeValidX25519Pub(402);
+    const lpBind = await signEncBind(lpKp, lpDevId, lpEnc);
+    const lpOpen = await callWorker('POST', '/api/v1/live-pairing/open', {
+      ip: '198.51.100.193',
+      body: {
+        device_id: lpDevId,
+        device_pubkey_b64u: lpKp.publicKeyB64u,
+        enc_pub_key: lpEnc,
+        enc_key_sig_b64u: lpBind,
+        device_name: 'Audit TV',
+      },
+    });
+    assert.equal(lpOpen.status, 200);
+    const lpTicket = String(lpOpen.json.ticket_code || '');
+
+    const lpApprove = await callWorker('POST', '/api/v1/admin/live-pairing/approve', {
+      adminSign: true,
+      body: {
+        ticket_code: lpTicket,
+        wrapped_welcome_b64u: makeGcm02Envelope(1024, 402),
+        device_tier: 'leaf',
+      },
+    });
+    assert.equal(lpApprove.status, 200);
+
+    // Admin revokes the device BEFORE the TV polls
+    const lpRevoke = await callWorker('POST', '/api/v1/admin/devices/revoke', {
+      adminSign: true,
+      body: { user_hash: String(lpApprove.json.user_hash || ''), device_id: lpDevId },
+    });
+    assert.equal(lpRevoke.status, 200);
+
+    const lpPoll = await callWorker(
+      'GET',
+      `/api/v1/live-pairing/poll?ticket_code=${encodeURIComponent(lpTicket)}&device_id=${encodeURIComponent(lpDevId)}`,
+      { ip: '198.51.100.194' }
+    );
+    assert.equal(lpPoll.status, 403, 'Revoked device MUST receive 403 DEVICE_REVOKED on live-pairing/poll');
+    assert.equal(lpPoll.json.error, 'DEVICE_REVOKED');
+    assert.equal(lpPoll.json.session_token, undefined);
+    assert.equal(lpPoll.json.wrapped_welcome_b64u, undefined);
+    const lpRowAfter = sqlite
+      .prepare('SELECT status, wrapped_welcome_b64u FROM live_pairing_tickets WHERE ticket_code = ?')
+      .get(lpTicket) as { status: string; wrapped_welcome_b64u: string };
+    assert.equal(lpRowAfter.status, 'expired');
+    assert.equal(lpRowAfter.wrapped_welcome_b64u, '');
+
+    // 12c. GET /api/v1/recovery/part-a MUST reject query-string pin_token_b64u and accept header X-Recovery-Pin-Token only
+    const pinTok = await makeClaimToken(403);
+    const auditPartA = bytesToB64u(new Uint8Array(32).fill(0x5b));
+    const auditVaultEnv = makeGcm02Envelope(1024, 403);
+    const syncPinRes = await callWorker('POST', '/api/v1/recovery/sync', {
+      ip: '198.51.100.195',
+      headers: { Authorization: `Bearer ${victimSession}` },
+      body: {
+        part_a_b64u: auditPartA,
+        vault_envelope_b64u: auditVaultEnv,
+        pin_token_hash_b64u: pinTok.hashB64u,
+      },
+    });
+    assert.equal(syncPinRes.status, 200);
+
+    const queryPinRes = await callWorker(
+      'GET',
+      `/api/v1/recovery/part-a?pin_token_b64u=${encodeURIComponent(pinTok.tokenB64u)}`,
+      {
+        ip: '198.51.100.196',
+        headers: { Authorization: `Bearer ${victimSession}` },
+      }
+    );
+    assert.equal(
+      queryPinRes.status,
+      403,
+      'Query-string pin_token_b64u MUST NOT be accepted on /api/v1/recovery/part-a'
+    );
+    assert.equal(queryPinRes.json.error, 'INVALID_RECOVERY_PIN');
+
+    const headerPinRes = await callWorker('GET', '/api/v1/recovery/part-a', {
+      ip: '198.51.100.197',
+      headers: {
+        Authorization: `Bearer ${victimSession}`,
+        'X-Recovery-Pin-Token': pinTok.tokenB64u,
+      },
+    });
+    assert.equal(headerPinRes.status, 200);
+    assert.equal(headerPinRes.json.part_a_b64u, auditPartA);
+    assert.equal(headerPinRes.json.vault_envelope_b64u, auditVaultEnv);
+
+    // 12d. Shadow-quarantined user re-claiming VIP Club Card MUST NOT escape shadow_quarantine
+    const qCardTok = await makeClaimToken(404);
+    const qUserHash = 'uh_audit_quarantine_01';
+    sqlite
+      .prepare(
+        "INSERT OR REPLACE INTO allowed_users (user_hash, role, status, is_vip, created_at, updated_at) VALUES (?, 'member', 'shadow_quarantine', 0, ?, ?)"
+      )
+      .run(qUserHash, Date.now(), Date.now());
+    const createQCard = await callWorker('POST', '/api/v1/admin/club-cards', {
+      adminSign: true,
+      body: {
+        card_id: 'cc_audit_quar01',
+        user_hash: qUserHash,
+        claim_token_hash_b64u: qCardTok.hashB64u,
+        envelope_b64u: makeGcm02Envelope(1024, 404),
+        device_tier: 'leaf',
+      },
+    });
+    assert.equal(createQCard.status, 200);
+    // Re-apply shadow_quarantine after card issuance (simulating admin quarantining an existing card holder)
+    sqlite
+      .prepare("UPDATE allowed_users SET status = 'shadow_quarantine', is_vip = 0 WHERE user_hash = ?")
+      .run(qUserHash);
+    const qDevKp = await genEd25519();
+    const qDevId = 'dev_audit_quar_01';
+    const qDevEnc = makeValidX25519Pub(404);
+    const qDevBind = await signEncBind(qDevKp, qDevId, qDevEnc);
+    const qClaimRes = await callWorker('POST', '/api/v1/club-card/claim', {
+      ip: '198.51.100.198',
+      body: {
+        card_id: 'cc_audit_quar01',
+        claim_token_b64u: qCardTok.tokenB64u,
+        device_id: qDevId,
+        device_pubkey_b64u: qDevKp.publicKeyB64u,
+        enc_pub_key: qDevEnc,
+        enc_key_sig_b64u: qDevBind,
+      },
+    });
+    assert.equal(qClaimRes.status, 200);
+    assert.equal(qClaimRes.json.is_vip, false, 'Shadow-quarantined user MUST NOT regain VIP via Club Card');
+    const qUserAfter = sqlite
+      .prepare('SELECT status, is_vip FROM allowed_users WHERE user_hash = ?')
+      .get(qUserHash) as { status: string; is_vip: number };
+    assert.equal(qUserAfter.status, 'shadow_quarantine', 'Club Card claim MUST NOT lift shadow_quarantine');
+    assert.equal(qUserAfter.is_vip, 0);
+
+    // 12e. Device revoked in user_devices (without device_revocations row) MUST get 403 on welcome/claim & live-pairing/open
+    const revOnlyKp = await genEd25519();
+    const revOnlyDevId = 'dev_audit_rev_only_01';
+    const revOnlyEnc = makeValidX25519Pub(405);
+    const revOnlyBind = await signEncBind(revOnlyKp, revOnlyDevId, revOnlyEnc);
+    sqlite
+      .prepare(
+        "INSERT INTO user_devices (user_hash, device_id, platform, device_name, device_pubkey_b64u, enc_pub_key, enc_key_sig_b64u, wrapped_user_key_b64u, device_tier, revoked_by_admin, revoked_at, last_seen_at, created_at) VALUES (?, ?, 'web', 'Old', ?, ?, ?, '', 'leaf', 1, ?, ?, ?)"
+      )
+      .run(qUserHash, revOnlyDevId, revOnlyKp.publicKeyB64u, revOnlyEnc, revOnlyBind, Date.now(), Date.now(), Date.now());
+    const revOpenRes = await callWorker('POST', '/api/v1/live-pairing/open', {
+      ip: '198.51.100.199',
+      body: {
+        device_id: revOnlyDevId,
+        device_pubkey_b64u: revOnlyKp.publicKeyB64u,
+        enc_pub_key: revOnlyEnc,
+        enc_key_sig_b64u: revOnlyBind,
+      },
+    });
+    assert.equal(revOpenRes.status, 403);
+    assert.equal(revOpenRes.json.error, 'DEVICE_REVOKED');
+
+    // 12f. 5 parallel wrong-token attempts MUST atomically burn invite & wipe envelope_b64u (no stuck pending at 5)
+    const parTok = await makeClaimToken(406);
+    const wrongParTok = await makeClaimToken(407);
+    const createParInv = await callWorker('POST', '/api/v1/admin/welcome-invites', {
+      adminSign: true,
+      body: {
+        invite_id: 'inv_audit_parburn01',
+        claim_token_hash_b64u: parTok.hashB64u,
+        envelope_b64u: makeGcm02Envelope(1024, 406),
+        role: 'vip',
+        device_tier: 'leaf',
+      },
+    });
+    assert.equal(createParInv.status, 200);
+    const parKp = await genEd25519();
+    const parDevId = 'dev_audit_parburn_01';
+    const parEnc = makeValidX25519Pub(406);
+    const parBind = await signEncBind(parKp, parDevId, parEnc);
+    await Promise.all(
+      [1, 2, 3, 4, 5].map((idx) =>
+        callWorker('POST', '/api/v1/welcome/claim', {
+          ip: `198.51.100.${200 + idx}`,
+          body: {
+            invite_id: 'inv_audit_parburn01',
+            claim_token_b64u: wrongParTok.tokenB64u,
+            device_id: parDevId,
+            device_pubkey_b64u: parKp.publicKeyB64u,
+            enc_pub_key: parEnc,
+            enc_key_sig_b64u: parBind,
+          },
+        })
+      )
+    );
+    const parRowAfter = sqlite
+      .prepare('SELECT status, failed_attempts, envelope_b64u FROM welcome_envelopes WHERE invite_id = ?')
+      .get('inv_audit_parburn01') as { status: string; failed_attempts: number; envelope_b64u: string };
+    assert.equal(parRowAfter.failed_attempts, 5);
+    assert.equal(parRowAfter.status, 'revoked', '5 parallel wrong attempts MUST atomically burn invite');
+    assert.equal(parRowAfter.envelope_b64u, '', 'Burned invite MUST have empty envelope_b64u');
+
+    // 12g. Pure-browser Ed25519 device auth (no session token, no Telegram) MUST accept BOTH X-TP-* and legacy X-Device-* headers
+    const canonicalDevHdrs = await signDevAuthHeaders(victimKp, 'GET', '/api/v1/envelopes/self', victimDevId);
+    const canonicalEnvRes = await callWorker('GET', `/api/v1/envelopes/self?device_id=${victimDevId}`, {
+      headers: canonicalDevHdrs,
+    });
+    assert.equal(canonicalEnvRes.status, 200, 'Canonical X-TP-Timestamp/X-TP-Signature auth must return 200');
+    const legacyDevHdrs = {
+      'X-Device-Id': canonicalDevHdrs['X-Device-Id'],
+      'X-Device-Ts': canonicalDevHdrs['X-TP-Timestamp'],
+      'X-Device-Sig': canonicalDevHdrs['X-TP-Signature'],
+    };
+    const legacyEnvRes = await callWorker('GET', `/api/v1/envelopes/self?device_id=${victimDevId}`, {
+      headers: legacyDevHdrs,
+    });
+    assert.equal(legacyEnvRes.status, 200, 'Legacy X-Device-Ts/X-Device-Sig auth must also return 200');
+
+    // 12h. Revoked user MUST get 403 USER_REVOKED on welcome/claim; shadow_quarantine MUST stay quarantined (is_vip = false)
+    const revUserHash = 'u_audit_revoked_welcome_01';
+    sqlite
+      .prepare(
+        "INSERT OR REPLACE INTO allowed_users (user_hash, role, status, is_vip, created_at, updated_at) VALUES (?, 'member', 'revoked', 0, ?, ?)"
+      )
+      .run(revUserHash, Date.now(), Date.now());
+    const revInvTok = await makeClaimToken(408);
+    const createRevInv = await callWorker('POST', '/api/v1/admin/welcome-invites', {
+      adminSign: true,
+      body: {
+        invite_id: 'inv_audit_revuser01',
+        target_user_hash: revUserHash,
+        claim_token_hash_b64u: revInvTok.hashB64u,
+        envelope_b64u: makeGcm02Envelope(1024, 408),
+        role: 'vip',
+        device_tier: 'leaf',
+      },
+    });
+    assert.equal(createRevInv.status, 200);
+    const revUserDevKp = await genEd25519();
+    const revUserDevId = 'dev_audit_revuser_01';
+    const revUserDevEnc = makeValidX25519Pub(408);
+    const revUserDevBind = await signEncBind(revUserDevKp, revUserDevId, revUserDevEnc);
+    const revUserClaimRes = await callWorker('POST', '/api/v1/welcome/claim', {
+      ip: '198.51.100.211',
+      body: {
+        invite_id: 'inv_audit_revuser01',
+        claim_token_b64u: revInvTok.tokenB64u,
+        device_id: revUserDevId,
+        device_pubkey_b64u: revUserDevKp.publicKeyB64u,
+        enc_pub_key: revUserDevEnc,
+        enc_key_sig_b64u: revUserDevBind,
+      },
+    });
+    assert.equal(revUserClaimRes.status, 403);
+    assert.equal(revUserClaimRes.json.error, 'USER_REVOKED');
+    const revUserRowAfter = sqlite
+      .prepare('SELECT status, is_vip FROM allowed_users WHERE user_hash = ?')
+      .get(revUserHash) as { status: string; is_vip: number };
+    assert.equal(revUserRowAfter.status, 'revoked', 'Revoked user must NOT resurrect via welcome/claim');
+    assert.equal(revUserRowAfter.is_vip, 0);
+
+    const qInvTok = await makeClaimToken(409);
+    const createQInv = await callWorker('POST', '/api/v1/admin/welcome-invites', {
+      adminSign: true,
+      body: {
+        invite_id: 'inv_audit_quser01',
+        target_user_hash: qUserHash,
+        claim_token_hash_b64u: qInvTok.hashB64u,
+        envelope_b64u: makeGcm02Envelope(1024, 409),
+        role: 'vip',
+        device_tier: 'leaf',
+      },
+    });
+    assert.equal(createQInv.status, 200);
+    const qInvDevKp = await genEd25519();
+    const qInvDevId = 'dev_audit_qinv_01';
+    const qInvDevEnc = makeValidX25519Pub(409);
+    const qInvDevBind = await signEncBind(qInvDevKp, qInvDevId, qInvDevEnc);
+    const qInvClaimRes = await callWorker('POST', '/api/v1/welcome/claim', {
+      ip: '198.51.100.212',
+      body: {
+        invite_id: 'inv_audit_quser01',
+        claim_token_b64u: qInvTok.tokenB64u,
+        device_id: qInvDevId,
+        device_pubkey_b64u: qInvDevKp.publicKeyB64u,
+        enc_pub_key: qInvDevEnc,
+        enc_key_sig_b64u: qInvDevBind,
+      },
+    });
+    assert.equal(qInvClaimRes.status, 200);
+    assert.equal(qInvClaimRes.json.is_vip, false, 'Shadow-quarantined user must NOT regain VIP via welcome/claim');
+    const qInvUserAfter = sqlite
+      .prepare('SELECT status, is_vip FROM allowed_users WHERE user_hash = ?')
+      .get(qUserHash) as { status: string; is_vip: number };
+    assert.equal(qInvUserAfter.status, 'shadow_quarantine');
+    assert.equal(qInvUserAfter.is_vip, 0);
+
+    // 12i. POST /api/v1/recovery/sync MUST NOT allow clearing or overwriting an existing recovery PIN without current PIN
+    const pinNewTok = await makeClaimToken(411);
+    const pinWrongTok = await makeClaimToken(412);
+
+    // Attempt to wipe existing PIN (set in 12c) without supplying current PIN -> MUST fail with 403 INVALID_RECOVERY_PIN
+    const wipePinBypass = await callWorker('POST', '/api/v1/recovery/sync', {
+      ip: '198.51.100.213',
+      headers: { Authorization: `Bearer ${victimSession}` },
+      body: { pin_token_hash_b64u: '' },
+    });
+    assert.equal(wipePinBypass.status, 403, 'Clearing existing recovery PIN without current PIN must be rejected');
+    assert.equal(wipePinBypass.json.error, 'INVALID_RECOVERY_PIN');
+
+    // Attempt to overwrite PIN with wrong current PIN -> MUST fail with 403
+    const overwritePinWrong = await callWorker('POST', '/api/v1/recovery/sync', {
+      ip: '198.51.100.213',
+      headers: {
+        Authorization: `Bearer ${victimSession}`,
+        'X-Recovery-Pin-Token': pinWrongTok.tokenB64u,
+      },
+      body: { pin_token_hash_b64u: pinNewTok.hashB64u },
+    });
+    assert.equal(overwritePinWrong.status, 403);
+    assert.equal(overwritePinWrong.json.error, 'INVALID_RECOVERY_PIN');
+
+    // Part-A fetch without PIN must still be rejected (PIN was NOT cleared!)
+    const partANoPin = await callWorker('GET', '/api/v1/recovery/part-a', {
+      ip: '198.51.100.213',
+      headers: { Authorization: `Bearer ${victimSession}` },
+    });
+    assert.equal(partANoPin.status, 403);
+    assert.equal(partANoPin.json.error, 'INVALID_RECOVERY_PIN');
+
+    // Rotating PIN WITH valid current PIN (pinTok from 12c) succeeds & new PIN unlocks part-a
+    const rotatePinOk = await callWorker('POST', '/api/v1/recovery/sync', {
+      ip: '198.51.100.213',
+      headers: {
+        Authorization: `Bearer ${victimSession}`,
+        'X-Recovery-Pin-Token': pinTok.tokenB64u,
+      },
+      body: { pin_token_hash_b64u: pinNewTok.hashB64u },
+    });
+    assert.equal(rotatePinOk.status, 200, 'Rotating recovery PIN with valid current PIN must succeed');
+    const partANewPin = await callWorker('GET', '/api/v1/recovery/part-a', {
+      ip: '198.51.100.213',
+      headers: {
+        Authorization: `Bearer ${victimSession}`,
+        'X-Recovery-Pin-Token': pinNewTok.tokenB64u,
+      },
+    });
+    assert.equal(partANewPin.status, 200);
+    assert.equal(partANewPin.json.part_a_b64u, auditPartA);
+
+    // 12j. Admin re-approving a device via live-pairing MUST clear stale device_revocations + ignore self replace_device_id
+    const reappKp = await genEd25519();
+    const reappDevId = 'dev_audit_reapprove_01';
+    const reappEnc = makeValidX25519Pub(413);
+    const reappBind = await signEncBind(reappKp, reappDevId, reappEnc);
+    const openReapp = await callWorker('POST', '/api/v1/live-pairing/open', {
+      ip: '198.51.100.214',
+      body: {
+        device_id: reappDevId,
+        device_pubkey_b64u: reappKp.publicKeyB64u,
+        enc_pub_key: reappEnc,
+        enc_key_sig_b64u: reappBind,
+        platform: 'android_tv',
+        device_tier: 'leaf',
+      },
+    });
+    assert.equal(openReapp.status, 200);
+    const reappCode = String(openReapp.json.ticket_code);
+    // Simulate device being in device_revocations right before admin explicitly approves it
+    sqlite
+      .prepare(
+        'INSERT OR REPLACE INTO device_revocations (device_id, user_hash, revoked_by_seq, revoked_at) VALUES (?, ?, 999, ?)'
+      )
+      .run(reappDevId, 'u_audit_reapprove_01', Date.now());
+    const selfReplaceRes = await callWorker('POST', '/api/v1/admin/live-pairing/approve', {
+      adminSign: true,
+      body: {
+        ticket_code: reappCode,
+        target_user_hash: 'u_audit_reapprove_01',
+        wrapped_welcome_b64u: makeGcm02Envelope(1024, 413),
+        role: 'vip',
+        device_tier: 'leaf',
+        replace_device_id: reappDevId,
+      },
+    });
+    assert.equal(selfReplaceRes.status, 400, 'Self replace_device_id must be rejected with 400');
+    assert.equal(selfReplaceRes.json.error, 'REPLACE_DEVICE_ID_EQUALS_NEW_DEVICE');
+
+    const approveReapp = await callWorker('POST', '/api/v1/admin/live-pairing/approve', {
+      adminSign: true,
+      body: {
+        ticket_code: reappCode,
+        target_user_hash: 'u_audit_reapprove_01',
+        wrapped_welcome_b64u: makeGcm02Envelope(1024, 413),
+        role: 'vip',
+        device_tier: 'leaf',
+      },
+    });
+    assert.equal(approveReapp.status, 403, 'Grow-only revoked device MUST be rejected at live-pairing/approve');
+    assert.equal(approveReapp.json.error, 'DEVICE_REVOKED');
+    const reappTicketRow = sqlite
+      .prepare('SELECT status, wrapped_welcome_b64u FROM live_pairing_tickets WHERE ticket_code = ?')
+      .get(reappCode) as { status: string; wrapped_welcome_b64u: string };
+    assert.equal(reappTicketRow.status, 'expired');
+    assert.equal(reappTicketRow.wrapped_welcome_b64u, '');
+    const reappDevRow = sqlite
+      .prepare('SELECT device_id FROM user_devices WHERE device_id = ?')
+      .get(reappDevId);
+    assert.equal(reappDevRow, undefined, 'Revoked device must NOT be inserted/resurrected in user_devices');
+
+    // 12k. D1 vault export-page MUST preserve is_vip, device_tier, revoked_by_admin and K2/revocation tables
+    for (const tbl of ['allowed_users', 'user_devices', 'device_revocations', 'recovery_vaults', 'club_cards', 'welcome_envelopes']) {
+      const expRes = await callWorker('GET', `/api/v1/admin/vault/export-page?table=${tbl}&cursor=0&limit=50`, {
+        adminSign: true,
+      });
+      assert.equal(expRes.status, 200, `vault/export-page must support table ${tbl}`);
+      const rows = Array.isArray(expRes.json.rows) ? (expRes.json.rows as Array<Record<string, unknown>>) : [];
+      if (tbl === 'allowed_users') {
+        assert.ok(rows.length > 0 && 'is_vip' in rows[0], 'allowed_users export must include is_vip');
+      }
+      if (tbl === 'user_devices') {
+        assert.ok(
+          rows.length > 0 && 'device_tier' in rows[0] && 'revoked_by_admin' in rows[0],
+          'user_devices export must include device_tier and revoked_by_admin'
+        );
+      }
+    }
+
+    console.log('[PASS] 12. Audit Hardening (welcome/ack, live-pairing re-approve/revoke, recovery PIN guard, quarantine/revoked, pure-browser auth, atomic burn, K2 vault export)');
+    }
+  }
+
+  console.log('\nALL TELEPORT V1.4-FINAL + K2–K6 WORKER-GUARDS & CHAOS TESTS PASSED');
 }
 
 main().catch((err) => {

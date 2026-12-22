@@ -3617,7 +3617,7 @@
               typeof window.TelePortCatalog.isLocalZeroWorkerEnvironment === "function" &&
               window.TelePortCatalog.isLocalZeroWorkerEnvironment())
           );
-          if (isZeroWorkerAntiSpam || !state.isAuthenticated || (!state.authUser?.isVip && !state.authUser?.isAdmin)) {
+          if (isZeroWorkerAntiSpam || !state.isAuthenticated || !(typeof isCurrentUserVip === "function" && isCurrentUserVip())) {
             authStopped = true;
             clientAntiSpamErrCount = 0;
             clientAntiSpamPendingResume = false;

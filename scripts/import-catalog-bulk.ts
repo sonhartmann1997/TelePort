@@ -84,6 +84,8 @@ export interface BulkImportManifest {
   totalInputRecords: number;
   catalogRows: number;
   sourcesRows: number;
+  uniqueCatalogRows: number;
+  uniqueSourcesRows: number;
   tombstoneCatalogRows: number;
   tombstoneSourcesRows: number;
   estimatedD1Writes: number;
@@ -1230,6 +1232,8 @@ export async function runBulkCatalogImport(opts: BulkImportOptions): Promise<Bul
   let totalInputRecords = 0;
   let catalogRows = 0;
   let sourcesRows = 0;
+  const uniqueCatalogKeys = new Set<string>();
+  const uniqueSourcesKeys = new Set<string>();
   let tombstoneCatalogRows = 0;
   let tombstoneSourcesRows = 0;
   let skippedUnchangedRows = 0;
@@ -1264,6 +1268,7 @@ export async function runBulkCatalogImport(opts: BulkImportOptions): Promise<Bul
         );
     pushSourcesTuple(buildSourcesValuesTuple(srcRow, rev, opts.keyVersion, encSources));
     sourcesRows++;
+    uniqueSourcesKeys.add(`${srcRow.mediaId}:${srcRow.season}:${srcRow.episode}`);
     if (deltaState) deltaState.entries[stateKey] = rowHash;
   };
 
@@ -1299,6 +1304,7 @@ export async function runBulkCatalogImport(opts: BulkImportOptions): Promise<Bul
               );
           pushCatalogTuple(buildCatalogValuesTuple(normalized.catalog, rev, opts.keyVersion, encMeta));
           catalogRows++;
+          uniqueCatalogKeys.add(normalized.catalog.mediaId);
           if (deltaState) deltaState.entries[stateKey] = rowHash;
         }
       }
@@ -1463,6 +1469,8 @@ export async function runBulkCatalogImport(opts: BulkImportOptions): Promise<Bul
       totalInputRecords,
       catalogRows,
       sourcesRows,
+      uniqueCatalogRows: uniqueCatalogKeys.size,
+      uniqueSourcesRows: uniqueSourcesKeys.size,
       tombstoneCatalogRows,
       tombstoneSourcesRows,
       estimatedD1Writes,
@@ -1650,6 +1658,8 @@ if (isDirectExecution) {
             totalInputRecords: result.manifest.totalInputRecords,
             catalogRows: result.manifest.catalogRows,
             sourcesRows: result.manifest.sourcesRows,
+            uniqueCatalogRows: result.manifest.uniqueCatalogRows,
+            uniqueSourcesRows: result.manifest.uniqueSourcesRows,
             tombstoneCatalogRows: result.manifest.tombstoneCatalogRows,
             tombstoneSourcesRows: result.manifest.tombstoneSourcesRows,
             estimatedD1Writes: result.manifest.estimatedD1Writes,

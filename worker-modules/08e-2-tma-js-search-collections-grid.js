@@ -83,7 +83,10 @@
         const isOnlyVipSearch = Boolean(!bypass && state && state.settings && state.settings.onlyVipStreams);
         const onlyVipSearchParam = isOnlyVipSearch ? "&onlyVip=1" : "";
         const localV1SearchCatalogCount = typeof getLocalTeleportCatalogCountClient === "function" ? getLocalTeleportCatalogCountClient() : 0;
-        const isLegacyServerVipSearch = Boolean(state && state.isAuthenticated && state.authUser && (state.authUser.isVip || state.authUser.isAdmin));
+        const isLegacyServerVipSearch = Boolean(
+          (state && state.isAuthenticated && state.authUser && (state.authUser.isVip || state.authUser.isAdmin)) ||
+          (typeof hasCatalogKeyVipClient === "function" && hasCatalogKeyVipClient())
+        );
         const searchUrl = API_BASE + "/search?q=" + encodeURIComponent(q) +
           "&scope=" + encodeURIComponent(state.searchScope || "all") +
           "&sort=" + encodeURIComponent(state.sort) +
@@ -935,6 +938,12 @@
         if (s.showUnreleased) {
           pills.push('<span class="f-pill inc"' + pillKeyAttr + ' onclick="setDirectFilter(\\'unreleased\\',\\'\\',\\'toggle\\')" title="Unveröffentlichte wieder ausblenden">' + getFskIconSvgClient("unreleased") + '<span>Unveröffentlicht</span><span>✕</span></span>');
         }
+        if (s.quickFilter4k) {
+          pills.push('<span class="f-pill inc"' + pillKeyAttr + ' onclick="toggleQuickFilterPillClient(\\'4k\\')" title="4K / UHD-Filter aktiv – Antippen zum Entfernen"><svg class="ui-ico ui-ico-xs" viewBox="0 0 24 24" aria-hidden="true"><rect x="2.5" y="5" width="19" height="14" rx="2.2"/><path d="M6.5 9.5v3h3M9.5 9.5v5M13.5 9.5v5M17.5 9.5 14 12l3.5 2.5"/></svg><span>Nur 4K / UHD</span><span>✕</span></span>');
+        }
+        if (s.quickFilterDe) {
+          pills.push('<span class="f-pill inc"' + pillKeyAttr + ' onclick="toggleQuickFilterPillClient(\\'de\\')" title="Deutsch-Filter aktiv – Antippen zum Entfernen"><svg class="ui-ico ui-ico-xs" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18"/></svg><span>Nur Deutsch</span><span>✕</span></span>');
+        }
 
         const isColView = state.currentView === "collection" && state.currentCollectionId;
         const isUniView = state.currentView === "universe" && state.currentUniverseId;
@@ -954,6 +963,8 @@
           (state.genreId && state.genreId !== "all") ||
           state.currentCompanyId ||
           incPlatforms.length > 0 ||
+          s.quickFilter4k ||
+          s.quickFilterDe ||
           (Array.isArray(s.includedGenres) && s.includedGenres.length > 0) ||
           (Array.isArray(s.includedStudios) && s.includedStudios.length > 0) ||
           (Array.isArray(s.includedEras) && s.includedEras.length > 0)
@@ -1074,25 +1085,10 @@
           ? '<svg class="ui-ico" style="width:11px;height:11px;stroke-width:2.3" viewBox="0 0 24 24" aria-hidden="true"><path d="m18 15-6-6-6 6"/></svg>'
           : '<svg class="ui-ico" style="width:11px;height:11px;stroke-width:2.3" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>';
 
-        const localCatalogAvailableForQuickFilters = Boolean(
-          (typeof getLocalTeleportCatalogCountClient === "function" && getLocalTeleportCatalogCountClient() > 0) ||
-          s.quickFilter4k ||
-          s.quickFilterDe
-        );
-        const showLocalQuickFilterBtns = Boolean((isDiscoverView || state.isSearchMode) && localCatalogAvailableForQuickFilters);
-        const quick4kBtnHtml = showLocalQuickFilterBtns
-          ? ('<button type="button" class="btn ' + (s.quickFilter4k ? 'blue' : '') + '" data-qf-id="4k" aria-pressed="' + (s.quickFilter4k ? 'true' : 'false') + '" onclick="toggleQuickFilterPillClient(\\'4k\\')" title="Lokal entschlüsselte Titel nach 4K / UHD filtern (0 Worker-Anfragen)"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><rect x="2.5" y="5" width="19" height="14" rx="2.2"/><path d="M6.5 9.5v3h3M9.5 9.5v5M13.5 9.5v5M17.5 9.5 14 12l3.5 2.5"/></svg><span class="ff-btn-label">4K</span></button>')
-          : '';
-        const quickDeBtnHtml = showLocalQuickFilterBtns
-          ? ('<button type="button" class="btn ' + (s.quickFilterDe ? 'blue' : '') + '" data-qf-id="de" aria-pressed="' + (s.quickFilterDe ? 'true' : 'false') + '" onclick="toggleQuickFilterPillClient(\\'de\\')" title="Lokal entschlüsselte Titel nach deutscher Tonspur filtern (0 Worker-Anfragen)"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18"/></svg><span class="ff-btn-label">Deutsch</span></button>')
-          : '';
-
         const controlsHtml =
           modeOrScopeHtml +
           providerSelectHtml +
           sortGroupHtml +
-          quick4kBtnHtml +
-          quickDeBtnHtml +
           quickResetBtnHtml +
           (!state.isSearchMode ? '<button type="button" class="btn" onclick="triggerRandom()" title="Zufälligen Titel mit deinen aktiven Filtern ziehen"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M16 3h5v5M4 20 21 3M21 16v5h-5M15 15l6 6M4 4l5 5"/></svg><span class="ff-btn-label">Zufall</span></button>' : '') +
           (!state.isSearchMode ? '<button type="button" class="btn ' + (isFranchiseActive ? 'blue' : '') + '" aria-expanded="' + (state.worldsTrayOpen ? 'true' : 'false') + '" onclick="toggleWorldsTray()" title="Filmuniversen & Filmreihen Portal-Dock ein- oder ausklappen"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="m12 2 9 5-9 5-9-5 9-5zM3 12l9 5 9-5M3 17l9 5 9-5"/></svg><span class="ff-btn-label">Welten & Reihen</span>' + worldsChevronSvg + '</button>' : '') +
@@ -1143,11 +1139,12 @@
           state.mode = "trend";
         }
         syncSearchGenreSelectDom();
-        if (typeof window.renderQuickFilterPillsBarClient === "function") {
-          try { window.renderQuickFilterPillsBarClient(); } catch (_qfe) {}
-        }
         if (!hasSettingsFiltersToClear) {
-          if (typeof syncTopBarFilterIndicatorsClient === "function") syncTopBarFilterIndicatorsClient();
+          if (typeof window.renderQuickFilterPillsBarClient === "function") {
+            try { window.renderQuickFilterPillsBarClient(); } catch (_qfe) {}
+          } else if (typeof syncTopBarFilterIndicatorsClient === "function") {
+            syncTopBarFilterIndicatorsClient();
+          }
           if (state.currentView === "collection" && state.currentCollectionId) {
             await openCollectionView(state.currentCollectionId);
           } else if (state.currentView === "universe" && state.currentUniverseId) {
