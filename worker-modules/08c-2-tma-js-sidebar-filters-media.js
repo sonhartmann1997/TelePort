@@ -54,6 +54,7 @@
         const activeDomEl = document.activeElement && document.activeElement !== document.body ? document.activeElement : null;
         const wasFocusedInMount = Boolean(curFocused && mount && mount.contains(curFocused));
         const mountFocusOnclick = wasFocusedInMount ? (curFocused.getAttribute("onclick") || "") : "";
+        const mountFocusId = wasFocusedInMount ? (curFocused.id || "") : "";
         let savedMountInput = null;
         if (mount && activeDomEl && mount.contains(activeDomEl) && (activeDomEl.tagName === "INPUT" || activeDomEl.tagName === "TEXTAREA") && activeDomEl.id) {
           savedMountInput = {
@@ -71,6 +72,10 @@
             // K3 Pure-DOM Willkommens- oder Zugangs-Karte aktiv
           } else {
             tpMountSafeTemplateClient(mount, renderTeleportStatusAmpelHtmlClient({ bannerMode: true }));
+          }
+          if (document.body) {
+            const hasLargeOnboardingCard = Boolean(mount.querySelector("#tpK3VipOnboardingCard, #tpDeviceKeyOnboardingCard"));
+            document.body.classList.toggle("tp-onboarding-card-visible", hasLargeOnboardingCard);
           }
         }
         if (typeof updateHeaderVipBadgeClient === "function") {
@@ -120,9 +125,27 @@
             const target = btns.find(b => settingsFocusOnclick && b.getAttribute("onclick") === settingsFocusOnclick) || btns[0] || null;
             if (target) jumpSpatialFocus(target, false);
           } else if (wasFocusedInMount && mount && mount.firstElementChild) {
-            const btns = Array.from(mount.querySelectorAll("button:not(:disabled)"));
-            const target = btns.find(b => mountFocusOnclick && b.getAttribute("onclick") === mountFocusOnclick) || btns[0] || null;
-            if (target) jumpSpatialFocus(target, false);
+            let target = null;
+            if (mountFocusId) {
+              const byId = document.getElementById(mountFocusId);
+              if (byId && mount.contains(byId) && !byId.disabled) {
+                target = byId;
+              } else if (mountFocusId === "tpK3OpenLivePairBtn") {
+                const liveBtn = document.getElementById("tpK3RefreshTicketBtn");
+                if (liveBtn && mount.contains(liveBtn) && !liveBtn.disabled) target = liveBtn;
+              } else if (mountFocusId === "tpK3CancelLivePairBtn" || mountFocusId === "tpK3RefreshTicketBtn") {
+                const pairBtn = document.getElementById("tpK3OpenLivePairBtn");
+                if (pairBtn && mount.contains(pairBtn) && !pairBtn.disabled) target = pairBtn;
+              }
+            }
+            if (!target) {
+              const btns = Array.from(mount.querySelectorAll("button:not(:disabled)"));
+              target = btns.find(b => mountFocusOnclick && b.getAttribute("onclick") === mountFocusOnclick)
+                || document.getElementById("tpK3OpenLivePairBtn")
+                || btns[0]
+                || null;
+            }
+            if (target && mount.contains(target)) jumpSpatialFocus(target, false);
           }
         }
       }
@@ -1953,6 +1976,24 @@
           ? window.matchMedia("(hover: hover) and (pointer: fine)").matches
           : !isTvDev;
         const canShowSidebarBackBtn = !isInTelegram && !isNativeApk && Array.isArray(state.history) && state.history.length > 0;
+        const isKidsProfile = typeof window.isKidsProfileActiveClient === "function" && window.isKidsProfileActiveClient();
+        const kidsMaxFsk = typeof window.getActiveProfileMaxFskClient === "function" ? window.getActiveProfileMaxFskClient() : 12;
+        const hasFskPin = typeof window.hasHouseholdFskPinConfiguredClient === "function" && window.hasHouseholdFskPinConfiguredClient();
+        const fskBtnStateCls = isKidsProfile ? "is-kids" : (hasFskPin ? "has-pin" : "is-standard");
+        const fskBtnLabel = isKidsProfile
+          ? ("FSK-Schutz · Kinder (≤ FSK " + kidsMaxFsk + ")")
+          : (hasFskPin ? "FSK-Schutz · Standard" : "FSK-Schutz");
+        const fskBtnCtaHtml = isKidsProfile
+          ? '<span style="display:inline-block;width:6px;height:6px;border-radius:999px;background:#34d399;flex-shrink:0"></span>Aktiv'
+          : (hasFskPin ? "PIN bereit" : "Einrichten");
+        const fskBtnTitle = isKidsProfile
+          ? ("Aktives Profil: Kinder (bis FSK " + kidsMaxFsk + ", FSK 16/18 & FSK ? gesperrt) – zum Wechseln tippen")
+          : (hasFskPin
+              ? "Aktives Profil: Standard (FSK-PIN aktiv) – zum Kinder-Profil wechseln"
+              : "Aktives Profil: Standard – Kinder-Profil & FSK-PIN einrichten");
+        const fskRowBadgeText = fCount
+          ? (fCount + " aktiv" + (isKidsProfile ? (" · ≤" + kidsMaxFsk) : ""))
+          : (isKidsProfile ? ("≤ FSK " + kidsMaxFsk) : "");
 
         // Linke Hauptspalte: Im Preview-/Subpanel-Only-Modus keinen DOM-Rebuild auslösen (0 Layout-Thrash auf TV)
         if (isPreviewOnlyUpdate) {
@@ -1977,6 +2018,13 @@
             '<div class="sidebar-nav-grid">' +
               '<button id="syncBadge" class="btn sidebar-account-btn ' + (isAuth ? 'is-auth' : 'is-guest') + '" style="grid-column:1 / -1;justify-content:space-between" onclick="closeFilterSidebar();openAccountModal()">' +
                 '<span style="display:inline-flex;align-items:center;gap:7px;min-width:0;overflow:hidden;text-overflow:ellipsis">' + accLeadingHtml + '<span>' + esc(accNameText) + '</span></span><span class="sidebar-account-cta">Konto</span>' +
+              '</button>' +
+              '<button type="button" id="tpSidebarProfileBadgeBtn" class="btn sidebar-profile-btn ' + fskBtnStateCls + '" data-active-profile="' + (isKidsProfile ? 'kids' : 'standard') + '" style="grid-column:1 / -1;justify-content:space-between" onclick="openSidebarFskProtectionModalClient()" title="' + esc(fskBtnTitle) + '" aria-label="' + esc(fskBtnTitle) + '">' +
+                '<span style="display:inline-flex;align-items:center;gap:7px;min-width:0;overflow:hidden;text-overflow:ellipsis">' +
+                  '<svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2 4 5v6c0 5 3.4 9.7 8 11 4.6-1.3 8-6 8-11V5l-8-3z"/></svg>' +
+                  '<span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">' + esc(fskBtnLabel) + '</span>' +
+                '</span>' +
+                '<span class="sidebar-profile-cta">' + fskBtnCtaHtml + '</span>' +
               '</button>' +
               (u.isAdmin ? (
                 '<button id="adminHeaderBtn" class="btn blue" style="grid-column:1 / -1;justify-content:center" onclick="closeFilterSidebar();loadAdminPanelView()"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2 4 5v6c0 5 3.4 9.7 8 11 4.6-1.3 8-6 8-11V5l-8-3z"/></svg>Admin-Werkzeuge</button>'
@@ -2013,9 +2061,9 @@
                 '<span class="sidebar-menu-row-left"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M7 4v16M17 4v16M3 8h4M3 16h4M17 8h4M17 16h4M7 12h10"/></svg>Studios & Produktion</span>' +
                 '<span class="sidebar-menu-row-right">' + (stCount ? (stCount + ' aktiv') : '') + '<svg class="sb-dir-arrow" viewBox="0 0 9 11" aria-hidden="true"><path d="M2 1.5L7.5 5.5L2 9.5Z"/></svg></span>' +
               '</button>' +
-              '<button type="button" id="sidebarCatTab_fsk" data-sb-cat="fsk" class="sidebar-menu-row ' + (curTab === 'fsk' ? 'active' : '') + (fCount ? ' has-inc' : '') + '" onclick="switchSidebarCategoryTab(\\'fsk\\',\\'toggle\\')">' +
+              '<button type="button" id="sidebarCatTab_fsk" data-sb-cat="fsk" class="sidebar-menu-row ' + (curTab === 'fsk' ? 'active' : '') + ((fCount || isKidsProfile) ? ' has-inc' : '') + '" onclick="switchSidebarCategoryTab(\\'fsk\\',\\'toggle\\')">' +
                 '<span class="sidebar-menu-row-left"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2 4 5v6c0 5 3.4 9.7 8 11 4.6-1.3 8-6 8-11V5l-8-3z"/></svg>Altersfreigabe (FSK)</span>' +
-                '<span class="sidebar-menu-row-right">' + (fCount ? (fCount + ' aktiv') : '') + '<svg class="sb-dir-arrow" viewBox="0 0 9 11" aria-hidden="true"><path d="M2 1.5L7.5 5.5L2 9.5Z"/></svg></span>' +
+                '<span class="sidebar-menu-row-right">' + esc(fskRowBadgeText) + '<svg class="sb-dir-arrow" viewBox="0 0 9 11" aria-hidden="true"><path d="M2 1.5L7.5 5.5L2 9.5Z"/></svg></span>' +
               '</button>' +
               (isCurrentUserVip() ? (
                 '<button type="button" id="sidebarVipStreamsOnlyBtn" class="sidebar-menu-row ' + (s.onlyVipStreams ? 'active has-inc' : '') + '" onclick="setDirectFilter(\\'vip_streams\\',\\'\\',\\'toggle\\')">' +
@@ -2184,6 +2232,24 @@
                   const dispFsk = formatFskDisplayLabelClient(f);
                   return renderDirectFilterOptionCard("fsk", f, getFskIconSvgClient(f) + '<span>' + esc(dispFsk) + '</span>', isInc, isExc);
                 }).join("") +
+              '</div>' +
+              '<div class="sidebar-sub-divider">' +
+                '<div class="sidebar-fsk-guard-card ' + (isKidsProfile ? 'is-kids' : '') + '">' +
+                  '<div class="sidebar-fsk-guard-title">' +
+                    '<svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2 4 5v6c0 5 3.4 9.7 8 11 4.6-1.3 8-6 8-11V5l-8-3z"/></svg>' +
+                    '<span>' + (isKidsProfile ? ('Kinder-Profil aktiv (bis FSK ' + kidsMaxFsk + ')') : 'Jugendschutz & FSK-PIN') + '</span>' +
+                  '</div>' +
+                  '<div class="sidebar-fsk-guard-desc">' +
+                    (isKidsProfile
+                      ? ('Titel über FSK ' + kidsMaxFsk + ' sowie FSK ? werden dauerhaft blockiert.')
+                      : (hasFskPin
+                          ? 'FSK-PIN ist eingerichtet. 1-Klick-Wechsel ins Kinder-Profil möglich.'
+                          : 'Sperre Inhalte ab FSK 16/18 & FSK ? dauerhaft mit einer 4-stelligen Eltern-PIN.')) +
+                  '</div>' +
+                  '<button type="button" id="sidebarFskSubGuardBtn" class="btn ' + (isKidsProfile ? 'green' : 'blue') + '" style="width:100%;min-height:44px;justify-content:center;font-weight:700" onclick="openSidebarFskProtectionModalClient()">' +
+                    (isKidsProfile ? 'FSK-Schutz / Profil wechseln' : (hasFskPin ? 'Kinder-Profil aktivieren' : 'FSK-Schutz einrichten')) +
+                  '</button>' +
+                '</div>' +
               '</div>';
             } else if (curTab === "design") {
               subTitle = "Darstellung & Komfort";
@@ -2858,15 +2924,67 @@
       }
       window.loginWithTelegramMiniAppClient = loginWithTelegramMiniAppClient;
 
+      function switchAccountPasswordModeClient(mode) {
+        state.accountPasswordMode = mode === "create" ? "create" : "login";
+        window._tpAccountModalPendingFocusSel = "#loginUsernameInp";
+        openAccountModal();
+      }
+      window.switchAccountPasswordModeClient = switchAccountPasswordModeClient;
+
+      function onToggleAccountDrawerClient(key, detailsEl) {
+        if (!detailsEl) return;
+        const isOpen = Boolean(detailsEl.open);
+        if (key === "alt") {
+          state.accountAltMethodsOpen = isOpen;
+          if (isOpen && !state.isAuthenticated) {
+            setTimeout(() => {
+              if (typeof mountTelegramLoginWidgetClient === "function") mountTelegramLoginWidgetClient();
+            }, 30);
+          }
+        } else if (key === "sec") {
+          state.accountSecurityOpen = isOpen;
+        } else if (key === "adv") {
+          state.accountTgApiOpen = isOpen;
+          if (isOpen) {
+            const accMount = document.getElementById("tpTgApiCredsMountAccount");
+            if (accMount && !accMount.childElementCount && typeof renderTgApiCredentialsCardHtmlClient === "function") {
+              tpMountSafeTemplateClient(accMount, renderTgApiCredentialsCardHtmlClient("account"));
+            }
+            const tmdbMount = document.getElementById("tpLocalTmdbFallbackMountAccount");
+            if (tmdbMount && !tmdbMount.childElementCount && typeof renderLocalTmdbFallbackCardHtmlClient === "function") {
+              tpMountSafeTemplateClient(tmdbMount, renderLocalTmdbFallbackCardHtmlClient("account"));
+            }
+          }
+        } else if (key === "help") {
+          state.accountHelpOpen = isOpen;
+          state.accountDiagOpen = isOpen;
+          const diagDetails = document.getElementById("tpAccountDiagDetails");
+          if (diagDetails && diagDetails.open !== isOpen) {
+            diagDetails.open = isOpen;
+          }
+          if (isOpen && state && state.isAuthenticated && window.TelePortKeyring && typeof window.TelePortKeyring.listMyDevices === "function" && typeof window.TelePortKeyring.getActiveDeviceCountOnServer === "function" && window.TelePortKeyring.getActiveDeviceCountOnServer() === null) {
+            window.TelePortKeyring.listMyDevices()
+              .then(() => {
+                if (typeof refreshAccountStatusDiagnosisMountClient === "function") refreshAccountStatusDiagnosisMountClient();
+              })
+              .catch(() => {});
+          }
+        }
+        if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
+          invalidateSpatialVisibleFocusablesCache();
+        }
+      }
+      window.onToggleAccountDrawerClient = onToggleAccountDrawerClient;
+
       function toggleAccountSecurityDrawerClient() {
         state.accountSecurityOpen = !state.accountSecurityOpen;
-        window._tpAccountModalPendingFocusSel = 'button[onclick*="toggleAccountSecurityDrawerClient"]';
+        window._tpAccountModalPendingFocusSel = "#tpAccSecDrawer > summary";
         openAccountModal();
       }
 
       function toggleAccountTgApiDrawerClient() {
         state.accountTgApiOpen = !state.accountTgApiOpen;
-        window._tpAccountModalPendingFocusSel = 'button[onclick*="toggleAccountTgApiDrawerClient"]';
+        window._tpAccountModalPendingFocusSel = "#tpAccAdvDrawer > summary";
         openAccountModal();
       }
 
@@ -2945,13 +3063,51 @@
         const u = state.authUser || {};
         const canCreateOrUpdateAccount = Boolean(state.hasInitData || (isAuth && u.hasPasswordAccount));
         const activeTab = state.loginModalTab || "telegram";
-        const isSecOpen = Boolean(state.accountSecurityOpen || !isAuth);
-        const isTgApiOpen = Boolean(state.accountTgApiOpen);
+        const passMode = (canCreateOrUpdateAccount && state.accountPasswordMode === "create") ? "create" : "login";
+        const isSecOpen = Boolean(state.accountSecurityOpen);
+        const isAdvOpen = Boolean(state.accountTgApiOpen);
+        const isAltOpen = Boolean(state.accountAltMethodsOpen);
+        const isHelpOpen = Boolean(state.accountHelpOpen || state.accountDiagOpen);
+        if (isHelpOpen) state.accountDiagOpen = true;
 
         const isTvDev = typeof window.isCurrentDeviceTvModeClient === "function" && window.isCurrentDeviceTvModeClient();
         const isNativeApk = typeof window.isRunningInTelePortApkClient === "function" && window.isRunningInTelePortApkClient();
 
-        let bodyHtml = "";
+        const diagSummary = typeof buildTelePortAccountDiagnosticsClient === "function"
+          ? buildTelePortAccountDiagnosticsClient()
+          : { summaryTone: "is-ok", summaryLabel: "Status" };
+
+        const helpResetDrawerHtml =
+          '<details id="tpAccHelpDrawer" class="tp-acc-drawer" ontoggle="onToggleAccountDrawerClient(\\'help\\',this)"' + (isHelpOpen ? ' open' : '') + '>' +
+            '<summary class="tp-acc-drawer-summary">' +
+              '<span class="ui-inline">' + uiIcoClient("shield", "ui-ico-sm") + '<span>Diagnose &amp; Gerät zurücksetzen</span></span>' +
+              '<span class="tp-acc-drawer-summary-meta">' +
+                '<span class="tp-status-dot ' + esc(diagSummary.summaryTone || "is-ok") + '" aria-hidden="true"></span>' +
+                '<span>' + esc(diagSummary.summaryLabel || "Status") + '</span>' +
+                '<span class="tp-acc-drawer-chevron" aria-hidden="true">▾</span>' +
+              '</span>' +
+            '</summary>' +
+            '<div class="tp-acc-drawer-body">' +
+              '<div id="tpAccountDiagMount">' + (typeof renderAccountStatusDiagnosisHtmlClient === "function" ? renderAccountStatusDiagnosisHtmlClient() : '') + '</div>' +
+              '<div class="tp-acc-divider"></div>' +
+              '<div id="tpFullResetStep1" class="tp-acc-reset-row">' +
+                '<span class="tp-acc-card-desc">Probleme bei Login oder Schlüssel?</span>' +
+                '<button type="button" class="btn danger ui-inline" onclick="toggleAccountFullResetWarningClient(true)">' + uiIcoClient("reset", "ui-ico-xs") + '<span>Zurücksetzen</span></button>' +
+              '</div>' +
+              '<div id="tpFullResetStep2" style="display:none;padding:10px 12px;border-radius:10px;background:rgba(127,29,29,0.32);border:1px solid rgba(248,113,113,0.48)">' +
+                '<div style="font-size:12.5px;font-weight:800;color:#fecaca;margin-bottom:4px">Dieses Gerät komplett zurücksetzen?</div>' +
+                '<p style="margin:0 0 10px 0;font-size:11.5px;color:#fee2e2;line-height:1.45">Meldet dich hier ab und löscht lokale Schlüssel &amp; Cache. Deine Cloud-Daten bleiben erhalten.</p>' +
+                '<div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">' +
+                  '<button type="button" id="tpFullResetConfirmBtn" class="btn danger" style="font-weight:800" onclick="executeFullLocalSessionResetClient()">Ja, zurücksetzen</button>' +
+                  '<button type="button" class="btn" onclick="toggleAccountFullResetWarningClient(false)">Abbrechen</button>' +
+                '</div>' +
+                '<div id="tpFullResetFeedback" style="font-size:11.5px;color:#fde68a;margin-top:8px"></div>' +
+              '</div>' +
+            '</div>' +
+          '</details>';
+
+        let bodyHtml = '<div class="tp-acc-stack">';
+
         if (isAuth) {
           stopBotCodePollClient();
           const awaitingKeyInAccount = typeof isDeviceLoggedInWithoutFilmKeyClient === "function" && isDeviceLoggedInWithoutFilmKeyClient();
@@ -2963,229 +3119,244 @@
             if (obCtx.conflict && typeof window.renderOnboardingBootstrapConflictCardHtmlClient === "function") {
               accountOnboardingHtml = window.renderOnboardingBootstrapConflictCardHtmlClient(obCtx.conflict);
             } else if (obCtx.deviceRegistered === true && !obCtx.hasLiveAppKey) {
-              accountOnboardingHtml = '<div class="tp-onboard-main-card is-waiting" style="margin-bottom:10px">' +
-                '<div class="tp-onboard-step-head">' +
-                  '<span class="tp-onboard-step-badge">Schritt 2 von 2</span>' +
-                  '<div class="tp-onboard-step-title">Gerät angemeldet — warte auf Freigabe im Setup Studio</div>' +
+              accountOnboardingHtml = '<div class="tp-acc-card">' +
+                '<div class="tp-acc-card-head">' +
+                  '<div class="tp-acc-card-title">Warte auf Freigabe im Setup Studio</div>' +
+                  '<p class="tp-acc-card-desc">Dieses Gerät ist registriert und wartet auf die Schlüssel-Freigabe.</p>' +
                 '</div>' +
                 '<div class="tp-onboard-wait-progress" role="progressbar" aria-label="Warte auf Freigabe im Setup Studio"><div class="tp-onboard-wait-progress-bar"></div></div>' +
-                '<div class="tp-onboard-actions" style="align-items:center">' +
-                  '<button type="button" class="btn green ui-inline tp-onboard-touch-btn" onclick="checkDeviceOnboardingAdminGrantClient({silent:false})">' + uiIcoClient("sync", "ui-ico-xs") + '<span>Jetzt prüfen</span></button>' +
-                  (typeof renderDeviceOnboardingLiveChipHtmlClient === "function" ? renderDeviceOnboardingLiveChipHtmlClient() : '') +
-                  '<button type="button" class="btn ui-inline tp-onboard-touch-btn" onclick="openOnboardingMyDevicesClient()">' + uiIcoClient("shield", "ui-ico-xs") + '<span>Meine Geräte &amp; Schlüssel</span></button>' +
+                '<div class="tp-acc-quick-grid">' +
+                  '<button type="button" class="btn green ui-inline" onclick="checkDeviceOnboardingAdminGrantClient({silent:false})">' + uiIcoClient("sync", "ui-ico-xs") + '<span>Jetzt prüfen</span></button>' +
+                  '<button type="button" class="btn ui-inline" onclick="openOnboardingMyDevicesClient()">' + uiIcoClient("shield", "ui-ico-xs") + '<span>Geräte</span></button>' +
                 '</div>' +
               '</div>';
             } else if (obCtx.activeDeviceCount === 0) {
               const hasSavedPskInAccount = Boolean(obCtx.krState && obCtx.krState.hasUserPsk);
-              accountOnboardingHtml = '<div class="tp-onboard-conflict-card" style="margin-bottom:10px">' +
-                '<div class="tp-onboard-conflict-title">' + uiIcoClient("key", "ui-ico-xs") + '<span>Erstes Gerät einrichten (Schritt 1 von 2)</span></div>' +
-                '<p class="tp-onboard-conflict-desc">' + (hasSavedPskInAccount
-                  ? 'Dein Einladungs-Schlüssel (TPKEY1) ist lokal gespeichert — schließe jetzt die Registrierung mit 1 Klick ab.'
-                  : 'Auf deinem Konto ist noch kein Gerät registriert. Importiere deinen TPKEY1-Code oder QR aus dem Setup Studio.') + '</p>' +
-                '<div class="tp-onboard-conflict-actions">' +
+              accountOnboardingHtml = '<div class="tp-acc-card">' +
+                '<div class="tp-acc-card-head">' +
+                  '<div class="tp-acc-card-title">Film-Schlüssel einrichten · Schritt 1 von 2</div>' +
+                  '<p class="tp-acc-card-desc">' + (hasSavedPskInAccount
+                    ? 'Einladungs-Schlüssel liegt lokal bereit — jetzt mit 1 Klick aktivieren.'
+                    : 'Importiere deinen Einladungs-Code (TPKEY1) oder kopple per 6-stelligem Code.') + '</p>' +
+                '</div>' +
+                '<div class="tp-acc-quick-grid">' +
                   (hasSavedPskInAccount
-                    ? '<button type="button" class="btn green tp-onboard-touch-btn" onclick="closeAccountModalClient(false);retryDeviceOnboardingBootstrapClient()">' + uiIcoClient("shield", "ui-ico-xs") + '<span>Mit gespeichertem TPKEY1 jetzt registrieren</span></button>'
-                    : '<button type="button" class="btn green tp-onboard-touch-btn" onclick="switchToOnboardingOption2InviteClient()">' + uiIcoClient("key", "ui-ico-xs") + '<span>TPKEY1 / Einladungs-Code importieren (Option 2)</span></button>') +
-                  '<button type="button" class="btn tp-onboard-touch-btn" onclick="switchToOnboardingOption1CodeClient()">' + uiIcoClient("tv", "ui-ico-xs") + '<span>Per 6-stelligem Code koppeln (Option 1)</span></button>' +
+                    ? '<button type="button" class="btn green ui-inline" onclick="closeAccountModalClient(false);retryDeviceOnboardingBootstrapClient()">' + uiIcoClient("shield", "ui-ico-xs") + '<span>Jetzt aktivieren</span></button>'
+                    : '<button type="button" class="btn green ui-inline" onclick="switchToOnboardingOption2InviteClient()">' + uiIcoClient("key", "ui-ico-xs") + '<span>TPKEY1 importieren</span></button>') +
+                  '<button type="button" class="btn ui-inline" onclick="switchToOnboardingOption1CodeClient()">' + uiIcoClient("tv", "ui-ico-xs") + '<span>Per Code koppeln</span></button>' +
                 '</div>' +
               '</div>';
             } else {
-              accountOnboardingHtml = '<div class="tp-onboard-conflict-card" style="margin-bottom:10px">' +
-                '<div class="tp-onboard-conflict-title">' + uiIcoClient("key", "ui-ico-xs") + '<span>Film-Schlüssel fehlt noch auf diesem Gerät (Schritt 1 von 2)</span></div>' +
-                '<p class="tp-onboard-conflict-desc">Verbinde dieses Gerät direkt über dein Hauptgerät oder verwalte deine bestehenden Geräte.</p>' +
-                '<div class="tp-onboard-conflict-actions">' +
-                  '<button type="button" class="btn blue tp-onboard-touch-btn" onclick="switchToOnboardingOption1CodeClient()">' + uiIcoClient("tv", "ui-ico-xs") + '<span>Per 6-stelligem Code koppeln (Option 1)</span></button>' +
-                  '<button type="button" class="btn tp-onboard-touch-btn" onclick="openOnboardingMyDevicesClient()">' + uiIcoClient("shield", "ui-ico-xs") + '<span>Meine Geräte ansehen / Altes Gerät entfernen</span></button>' +
+              accountOnboardingHtml = '<div class="tp-acc-card">' +
+                '<div class="tp-acc-card-head">' +
+                  '<div class="tp-acc-card-title">Film-Schlüssel fehlt auf diesem Gerät</div>' +
+                  '<p class="tp-acc-card-desc">Übertrage deinen Schlüssel direkt von deinem Hauptgerät.</p>' +
+                '</div>' +
+                '<div class="tp-acc-quick-grid">' +
+                  '<button type="button" class="btn blue ui-inline" onclick="switchToOnboardingOption1CodeClient()">' + uiIcoClient("tv", "ui-ico-xs") + '<span>Per Code koppeln</span></button>' +
+                  '<button type="button" class="btn ui-inline" onclick="openOnboardingMyDevicesClient()">' + uiIcoClient("shield", "ui-ico-xs") + '<span>Meine Geräte</span></button>' +
                 '</div>' +
               '</div>';
             }
           }
-          bodyHtml += '<div class="panel-box" style="border-color:rgba(16,185,129,0.35)">' +
-            '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:10px">' +
-              '<div class="ui-inline" style="font-size:15px;font-weight:800;color:#34d399">' + uiIcoClient("check", "ui-ico-sm") + (u.tgUsername ? ('@' + esc(u.tgUsername)) : ('ID ' + esc(u.telegramId))) + '</div>' +
-              '<div style="display:flex;gap:6px;align-items:center">' +
-                ((u.isVip || (typeof isCurrentUserVip === "function" && isCurrentUserVip())) ? '<span class="ui-inline" style="font-size:11px;font-weight:800;padding:2px 8px;border-radius:999px;background:rgba(251,191,36,0.18);color:#fbbf24;border:1px solid rgba(251,191,36,0.4)">' + uiIcoClient("star", "ui-ico-xs") + 'VIP</span>' : '') +
-                (u.isAdmin ? '<span style="font-size:11px;font-weight:800;padding:2px 8px;border-radius:999px;background:rgba(248,113,113,0.16);color:#f87171;border:1px solid rgba(248,113,113,0.4)">Admin</span>' : '') +
-              '</div>' +
-            '</div>' +
-            '<div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">' +
-              (awaitingKeyInAccount
-                ? '<button type="button" class="btn green" style="min-height:44px" onclick="openTeleportV1FromAccountModalClient(\\'devices\\')">' + uiIcoClient("shield", "ui-ico-sm") + 'Meine Geräte &amp; Schlüssel</button>'
-                : (!isTvDev
-                    ? '<button type="button" class="btn green" onclick="openTeleportV1FromAccountModalClient(\\'pair_phone\\')">' + uiIcoClient("tv", "ui-ico-sm") + 'TV / Gerät verbinden</button>'
-                    : '<button type="button" class="btn green" onclick="openTeleportV1FromAccountModalClient(\\'pair_tv\\')">' + uiIcoClient("tv", "ui-ico-sm") + 'Kopplungs-Code anzeigen</button>')) +
-              '<button type="button" class="btn ' + (isSecOpen ? 'active' : 'blue') + '" onclick="toggleAccountSecurityDrawerClient()">' + uiIcoClient("lock", "ui-ico-sm") + 'Login &amp; 2FA ' + (isSecOpen ? '▴' : '▾') + '</button>' +
-              '<button type="button" class="btn danger" style="margin-left:auto" onclick="logoutWebSession()">' + uiIcoClient("logout", "ui-ico-sm") + 'Abmelden</button>' +
-            '</div>' +
-          '</div>' +
-          accountOnboardingHtml +
-          '<div id="tpAccountDiagMount">' + (typeof renderAccountStatusDiagnosisHtmlClient === "function" ? renderAccountStatusDiagnosisHtmlClient() : '') + '</div>' +
-          '<details class="panel-box" style="padding:10px 12px"' + (isTgApiOpen ? ' open' : '') + '>' +
-            '<summary style="cursor:pointer;font-size:12.5px;font-weight:700;color:var(--muted);list-style:none;display:flex;justify-content:space-between;align-items:center">' +
-              '<span>⚙️ Erweitert (Geräte, API &amp; Admin)</span>' +
-              '<span style="font-size:11px;opacity:0.75">Aufklappen ▾</span>' +
-            '</summary>' +
-            '<div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-top:10px">' +
-              (!isTvDev ? '<button type="button" class="btn" onclick="openTeleportV1FromAccountModalClient(\\'pair_tv\\')">' + uiIcoClient("phone", "ui-ico-sm") + 'Dieses Gerät koppeln</button>' : '') +
-              '<button type="button" class="btn" onclick="openTeleportV1FromAccountModalClient(\\'devices\\')">' + uiIcoClient("shield", "ui-ico-sm") + 'Meine Geräte &amp; Schlüssel</button>' +
-              '<button type="button" class="btn ' + (isTgApiOpen ? 'active' : '') + '" onclick="toggleAccountTgApiDrawerClient()">' + uiIcoClient("key", "ui-ico-sm") + 'Telegram API ' + (isTgApiOpen ? '▴' : '▾') + '</button>' +
-              (u.isAdmin ? '<button type="button" class="btn amber" onclick="closeAccountModalClient(false);loadAdminPanelView()">' + uiIcoClient("crown", "ui-ico-sm") + 'Admin-Werkzeuge</button>' : '') +
-            '</div>' +
-            (isTgApiOpen ? (
-              '<div id="tpTgApiCredsMountAccount" style="margin-top:10px">' +
-                (typeof renderTgApiCredentialsCardHtmlClient === "function" ? renderTgApiCredentialsCardHtmlClient("account") : '') +
-              '</div>' +
-              '<div id="tpLocalTmdbFallbackMountAccount" style="margin-top:8px">' +
-                (typeof renderLocalTmdbFallbackCardHtmlClient === "function" ? renderLocalTmdbFallbackCardHtmlClient("account") : '') +
-              '</div>'
-            ) : '') +
-          '</details>';
-        } else {
-          const tvPairBoxHtml =
-            '<div style="background:rgba(16,185,129,0.08);border:1px solid rgba(52,211,153,0.42);border-radius:10px;padding:11px">' +
-              '<div class="ui-inline" style="font-size:12.5px;font-weight:800;color:#34d399;margin-bottom:4px">' + uiIcoClient("tv", "ui-ico-sm") + 'TelePort-V1 E2E-TV-Kopplung (8-stelliger SAS-Code · Empfohlen)</div>' +
-              '<div class="account-sub-note" style="font-size:11.5px;line-height:1.45;margin-bottom:8px">' +
-                'Erzeugt einen <b>8-stelligen E2E-Kopplungscode</b> (inkl. 5-stelligem SAS-Sicherheitsvergleich) und überträgt <code>Live-App-Keys</code> &amp; <code>User-Private-Key</code> verschlüsselt von deinem Handy auf diesen Fernseher:' +
-              '</div>' +
-              '<div style="display:flex;gap:8px;flex-wrap:wrap">' +
-                '<button type="button" class="btn green" onclick="openTeleportV1FromAccountModalClient(\\'pair_tv\\')">' + uiIcoClient("tv", "ui-ico-sm") + '8-stelligen V1-SAS-Code erzeugen</button>' +
-                '<button type="button" class="btn" onclick="openTeleportV1FromAccountModalClient(\\'devices\\')">' + uiIcoClient("shield", "ui-ico-sm") + 'Meine Geräte &amp; Keyring</button>' +
-              '</div>' +
-            '</div>';
-          const pwaPairBoxHtml = !isTvDev ? (
-            '<div style="background:rgba(16,185,129,0.07);border:1px solid rgba(52,211,153,0.35);border-radius:10px;padding:10px">' +
-              '<div class="ui-inline" style="font-size:12px;font-weight:800;color:#34d399;margin-bottom:4px">' + uiIcoClient("shield", "ui-ico-sm") + 'TelePort-V1 Zweitgerät / PWA per 8-stelligem SAS-Code koppeln</div>' +
-              '<div class="account-sub-note" style="font-size:11.5px;line-height:1.45;margin-bottom:8px">' +
-                'Überträgt alle E2E-Schlüssel sicher von deinem bereits eingerichteten Hauptgerät auf diesen Browser oder dieses Gerät:' +
-              '</div>' +
-              '<div style="display:flex;gap:8px;flex-wrap:wrap">' +
-                '<button type="button" class="btn green" onclick="openTeleportV1FromAccountModalClient(\\'pair_tv\\')">' + uiIcoClient("tv", "ui-ico-sm") + '8-stelligen V1-SAS-Code erzeugen</button>' +
-                '<button type="button" class="btn" onclick="openTeleportV1FromAccountModalClient(\\'recovery\\')">' + uiIcoClient("key", "ui-ico-sm") + 'Recovery-Backup importieren</button>' +
-              '</div>' +
-            '</div>'
-          ) : '';
-          const botCodeBoxHtml =
-            '<div style="background:rgba(14,165,233,0.08);border:1px solid rgba(56,189,248,0.35);border-radius:10px;padding:11px">' +
-              '<div class="ui-inline" style="font-size:12.5px;font-weight:800;color:#38bdf8;margin-bottom:4px">' + uiIcoClient("phone", "ui-ico-sm") + (isTvDev ? 'Alternative: Direkt über den Telegram-Bot anmelden' : 'Schnell-Login per Telegram-Bot (Empfohlen)') + '</div>' +
-              '<div class="account-sub-note" style="font-size:11.5px;line-height:1.45;margin-bottom:8px">' +
-                (isTvDev
-                  ? 'Falls du am Handy noch nicht in TelePort eingeloggt bist, sende diesen Code direkt an deinen Telegram-Bot:'
-                  : 'Funktioniert sofort auf Smartphone, PC &amp; in der Android-APK ohne Drittanbieter-Cookies:') +
-              '</div>' +
-              '<button type="button" id="botCodeLoginBtn" class="btn blue ui-inline" onclick="startBotCodeLoginChallengeClient(this)">' + uiIcoClient("phone", "ui-ico-sm") + '<span>6-stelligen Bot-Code anfordern</span></button>' +
-              '<div id="botCodeChallengeBox"></div>' +
-            '</div>';
-          const tgWidgetBoxHtml = (!isTvDev && !isNativeApk) ? (
-            '<div style="background:rgba(139,92,246,0.06);border:1px solid rgba(139,92,246,0.28);border-radius:10px;padding:10px">' +
-              '<div class="ui-inline" style="font-size:12px;font-weight:800;color:#8b5cf6;margin-bottom:4px">' + uiIcoClient("globe", "ui-ico-sm") + 'Alternativ: Browser-Login über Telegram Widget</div>' +
-              '<div id="tgLoginWidgetContainer" style="min-height:34px;display:flex;align-items:center;gap:8px;flex-wrap:wrap"></div>' +
-            '</div>'
-          ) : '';
 
-          const hasLiveTmaInitForLogin = Boolean(typeof extractClientTelegramInitData === "function" && extractClientTelegramInitData());
-          const tmaDirectLoginBoxHtml = hasLiveTmaInitForLogin ? (
-            '<div style="background:rgba(16,185,129,0.1);border:1px solid rgba(52,211,153,0.45);border-radius:10px;padding:11px">' +
-              '<div class="ui-inline" style="font-size:12.5px;font-weight:800;color:#34d399;margin-bottom:4px">' + uiIcoClient("check", "ui-ico-sm") + 'Direkt wieder mit Telegram anmelden</div>' +
-              '<div class="account-sub-note" style="font-size:11.5px;line-height:1.45;margin-bottom:8px">' +
-                'Du bist abgemeldet. Tippe unten, um dich wieder direkt über deine aktive Telegram-App anzumelden:' +
-              '</div>' +
-              '<button type="button" id="tmaDirectLoginBtn" class="btn green ui-inline" style="min-height:44px;font-weight:800" onclick="loginWithTelegramMiniAppClient(this)">' + uiIcoClient("user", "ui-ico-sm") + '<span>Mit Telegram anmelden</span></button>' +
-            '</div>'
-          ) : '';
+          const roleParts = [];
+          if (u.isVip || (typeof isCurrentUserVip === "function" && isCurrentUserVip())) roleParts.push("VIP");
+          if (u.isAdmin) roleParts.push("Admin");
+          if (u.totpEnabled) roleParts.push("2FA aktiv");
+          const roleLine = roleParts.length ? roleParts.join(" · ") : "Angemeldet";
 
-          bodyHtml += '<div class="panel-box account-login-shell">' +
-            '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:10px">' +
-              '<div class="ui-inline" style="font-size:13.5px;font-weight:800;color:#38bdf8">' + uiIcoClient(isTvDev ? "tv" : "lock", "ui-ico-sm") + (isTvDev ? 'Fernseher anmelden' : 'Anmeldung für Smartphone, Browser &amp; PC') + '</div>' +
-              '<div style="display:flex;gap:5px;flex-wrap:wrap">' +
-                '<button type="button" class="btn ' + (activeTab === "telegram" ? "active" : "") + '" style="padding:4px 10px;font-size:11.5px" onclick="switchLoginModalTabClient(\\'telegram\\')">' + uiIcoClient(isTvDev ? "tv" : "phone", "ui-ico-xs") + (isTvDev ? 'V1-SAS &amp; Bot' : 'Per Telegram &amp; V1-SAS') + '</button>' +
-                '<button type="button" class="btn ' + (activeTab === "password" ? "active" : "") + '" style="padding:4px 10px;font-size:11.5px" onclick="switchLoginModalTabClient(\\'password\\')">' + uiIcoClient("key", "ui-ico-xs") + 'Username &amp; Passwort</button>' +
+          bodyHtml += '<div class="tp-acc-profile-bar">' +
+            '<div class="tp-acc-profile-id">' +
+              '<span class="tp-acc-avatar" aria-hidden="true">' + uiIcoClient("check", "ui-ico-sm") + '</span>' +
+              '<div class="tp-acc-profile-text">' +
+                '<div class="tp-acc-profile-name">' + (u.tgUsername ? ('@' + esc(u.tgUsername)) : ('ID ' + esc(u.telegramId))) + '</div>' +
+                '<div class="tp-acc-profile-meta">' + esc(roleLine) + '</div>' +
               '</div>' +
             '</div>' +
-            (activeTab === "telegram" ? (
-              '<div style="display:flex;flex-direction:column;gap:10px">' +
-                tmaDirectLoginBoxHtml +
-                (isTvDev ? (tvPairBoxHtml + botCodeBoxHtml) : (botCodeBoxHtml + pwaPairBoxHtml + tgWidgetBoxHtml)) +
-                '<div id="tpTgApiCredsMountLogin">' + (typeof renderTgApiCredentialsCardHtmlClient === "function" ? renderTgApiCredentialsCardHtmlClient("login") : '') + '</div>' +
-                '<div id="loginModalFeedback" style="font-size:12px;color:#f87171"></div>' +
-              '</div>'
-            ) : (
-              '<div style="display:flex;flex-direction:column;gap:8px">' +
-                '<p class="account-sub-note" style="font-size:12px;line-height:1.45;margin:0 0 4px 0">' +
-                  'Melde dich mit deinem gespeicherten <b>Username &amp; Passwort</b> an:' +
-                '</p>' +
-                '<input id="loginUsernameInp" class="tma-input" placeholder="Username" onkeydown="if(!event.isComposing&&event.keyCode!==229&&event.key===\\'Enter\\'){event.preventDefault();event.stopPropagation();const p=document.getElementById(\\'loginPasswordInp\\');if(p&&!p.value){if(typeof shouldUseAutoSpatialFocusClient===\\'function\\'&&shouldUseAutoSpatialFocusClient()&&typeof jumpSpatialFocus===\\'function\\')jumpSpatialFocus(p,false);p.focus();}else submitWebLogin();}" style="padding:8px 10px;font-size:13px" />' +
-                '<div style="display:flex;gap:6px;align-items:center">' +
-                  '<input id="loginPasswordInp" class="tma-input" type="password" placeholder="Passwort" onkeydown="if(!event.isComposing&&event.keyCode!==229&&event.key===\\'Enter\\'){event.preventDefault();event.stopPropagation();submitWebLogin();}" style="flex:1;padding:8px 10px;font-size:13px" />' +
-                  '<button type="button" class="btn" aria-pressed="false" aria-label="Passwort ein-/ausblenden" style="padding:8px 10px" onclick="togglePasswordVisibilityClient(\\'loginPasswordInp\\',this)" title="Passwort ein-/ausblenden">' + uiIcoClient("eye", "ui-ico-sm") + '</button>' +
-                '</div>' +
-                '<div id="login2faWrap" style="display:none;flex-direction:column;gap:6px;padding:8px;border-radius:6px;background:rgba(91,70,245,0.14);border:1px solid rgba(91,70,245,0.4)">' +
-                  '<div class="ui-inline" style="font-size:11.5px;font-weight:700;color:#c4b5fd">' + uiIcoClient("shield", "ui-ico-xs") + '2FA-Schutz aktiv: Bitte 6-stelligen Authenticator-Code eingeben</div>' +
-                  '<input id="loginTotpInp" class="tma-input" placeholder="6-stelliger 2FA-Code (z. B. 123456)" maxlength="6" inputmode="numeric" onkeydown="if(!event.isComposing&&event.keyCode!==229&&event.key===\\'Enter\\'){event.preventDefault();event.stopPropagation();submitWebLogin();}" style="padding:8px 10px;border-color:rgba(167,139,250,0.5);font-size:14px;letter-spacing:3px;font-weight:800;text-align:center" />' +
-                '</div>' +
-                '<button type="button" id="submitWebLoginBtn" class="btn green ui-inline" onclick="submitWebLogin(this)">' + uiIcoClient("key", "ui-ico-sm") + '<span>Einloggen</span></button>' +
-                '<div id="loginModalFeedback" style="font-size:12px;color:#f87171"></div>' +
-              '</div>'
-            )) +
-          '</div>' +
-          '<div id="tpAccountDiagMount">' + (typeof renderAccountStatusDiagnosisHtmlClient === "function" ? renderAccountStatusDiagnosisHtmlClient() : '') + '</div>';
-        }
-
-        if ((canCreateOrUpdateAccount || isAuth) && isSecOpen) {
-          bodyHtml += '<div class="panel-box">' +
-            '<div class="ui-inline" style="font-size:13px;font-weight:800;color:var(--text);margin-bottom:6px">' + uiIcoClient("lock", "ui-ico-sm") + (u.hasPasswordAccount ? 'Username &amp; Passwort ändern' : 'Web-Zugang (Username &amp; Passwort) einrichten') + '</div>' +
-            '<p style="font-size:11.5px;color:var(--muted);margin-bottom:10px">Ermöglicht den bequemen Login im Browser und auf dem Smart-TV auch ohne Telegram auf dem Zweitgerät.</p>' +
-            '<div style="display:flex;flex-direction:column;gap:8px">' +
-              '<input id="setAccUsernameInp" class="tma-input" value="' + esc(u.customUsername || u.tgUsername || '') + '" placeholder="Gewünschter Username (3–32 Zeichen)" onkeydown="if(!event.isComposing&&event.keyCode!==229&&event.key===\\'Enter\\'){event.preventDefault();event.stopPropagation();const p=document.getElementById(\\'setAccPasswordInp\\');if(p&&!p.value){if(typeof shouldUseAutoSpatialFocusClient===\\'function\\'&&shouldUseAutoSpatialFocusClient()&&typeof jumpSpatialFocus===\\'function\\')jumpSpatialFocus(p,false);p.focus();}else submitSaveAccountCredentials(document.getElementById(\\'saveAccCredsBtn\\'));}" style="padding:8px 10px;font-size:13px" />' +
-              '<div style="display:flex;gap:6px;align-items:center">' +
-                '<input id="setAccPasswordInp" class="tma-input" type="password" placeholder="Neues sicheres Passwort (mind. 6 Zeichen)" onkeydown="if(!event.isComposing&&event.keyCode!==229&&event.key===\\'Enter\\'){event.preventDefault();event.stopPropagation();submitSaveAccountCredentials(document.getElementById(\\'saveAccCredsBtn\\'));}" style="flex:1;padding:8px 10px;font-size:13px" />' +
-                '<button type="button" class="btn" aria-pressed="false" aria-label="Passwort ein-/ausblenden" style="padding:8px 10px" onclick="togglePasswordVisibilityClient(\\'setAccPasswordInp\\',this)" title="Passwort ein-/ausblenden">' + uiIcoClient("eye", "ui-ico-sm") + '</button>' +
-              '</div>' +
-              '<button type="button" id="saveAccCredsBtn" class="btn purple ui-inline" onclick="submitSaveAccountCredentials(this)">' + uiIcoClient("save", "ui-ico-sm") + '<span>Zugangsdaten speichern</span></button>' +
-              '<div id="setAccFeedback" style="font-size:12px;color:#fbbf24"></div>' +
-            '</div>' +
+            '<button type="button" class="btn danger ui-inline tp-acc-logout-btn" onclick="logoutWebSession()">' + uiIcoClient("logout", "ui-ico-xs") + '<span>Abmelden</span></button>' +
           '</div>';
 
-          bodyHtml += '<div class="panel-box" style="border-color:rgba(91,70,245,0.35)">' +
-            '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:6px">' +
-              '<div class="ui-inline" style="font-size:13px;font-weight:800;color:#c4b5fd">' + uiIcoClient("shield", "ui-ico-sm") + 'Zwei-Faktor-Schutz (TOTP 2FA)</div>' +
-              '<span class="ui-inline" style="font-size:11px;font-weight:800;padding:2px 8px;border-radius:999px;background:' + (u.totpEnabled ? 'rgba(16,185,129,0.2);color:#34d399' : 'rgba(148,163,184,0.16);color:var(--muted)') + '">' +
-                (u.totpEnabled ? (uiIcoClient("dot", "ui-ico-xs") + '2FA AKTIV') : 'OPTIONAL') +
+          bodyHtml += accountOnboardingHtml;
+
+          bodyHtml += '<div class="tp-acc-quick-grid">' +
+            (!isTvDev
+              ? '<button type="button" class="btn green ui-inline" onclick="openTeleportV1FromAccountModalClient(\\'pair_phone\\')">' + uiIcoClient("tv", "ui-ico-sm") + '<span>Gerät verbinden</span></button>'
+              : '<button type="button" class="btn green ui-inline" onclick="openTeleportV1FromAccountModalClient(\\'pair_tv\\')">' + uiIcoClient("tv", "ui-ico-sm") + '<span>Kopplungs-Code</span></button>') +
+            '<button type="button" class="btn ui-inline" onclick="openTeleportV1FromAccountModalClient(\\'devices\\')">' + uiIcoClient("shield", "ui-ico-sm") + '<span>Meine Geräte</span></button>' +
+          '</div>';
+
+          // Einheitlicher Bereich: Zugangsdaten (Username & Passwort) + 2FA in einem Drawer
+          bodyHtml += '<details id="tpAccSecDrawer" class="tp-acc-drawer" ontoggle="onToggleAccountDrawerClient(\\'sec\\',this)"' + (isSecOpen ? ' open' : '') + '>' +
+            '<summary class="tp-acc-drawer-summary">' +
+              '<span class="ui-inline">' + uiIcoClient("lock", "ui-ico-sm") + '<span>Passwort-Login &amp; 2FA</span></span>' +
+              '<span class="tp-acc-drawer-summary-meta">' +
+                '<span>' + (u.totpEnabled ? '2FA aktiv' : (u.hasPasswordAccount ? 'Aktiv' : 'Einrichten')) + '</span>' +
+                '<span class="tp-acc-drawer-chevron" aria-hidden="true">▾</span>' +
               '</span>' +
+            '</summary>' +
+            '<div class="tp-acc-drawer-body">' +
+              '<div class="tp-acc-field-group">' +
+                '<div class="tp-acc-card-title" style="font-size:13px">' + (u.hasPasswordAccount ? 'Username &amp; Passwort ändern' : 'Passwort-Zugang einrichten') + '</div>' +
+                '<p class="tp-acc-card-desc">Für direkten Login im Browser oder am TV ohne Telegram auf dem Zweitgerät.</p>' +
+                '<input id="setAccUsernameInp" class="tma-input tp-acc-input" autocomplete="username" value="' + esc(u.customUsername || u.tgUsername || '') + '" placeholder="Username (3–32 Zeichen)" onkeydown="if(!event.isComposing&&event.keyCode!==229&&event.key===\\'Enter\\'){event.preventDefault();event.stopPropagation();const p=document.getElementById(\\'setAccPasswordInp\\');if(p&&!p.value){if(typeof shouldUseAutoSpatialFocusClient===\\'function\\'&&shouldUseAutoSpatialFocusClient()&&typeof jumpSpatialFocus===\\'function\\')jumpSpatialFocus(p,false);p.focus();}else submitSaveAccountCredentials(document.getElementById(\\'saveAccCredsBtn\\'));}" />' +
+                '<div class="tp-acc-pwd-row">' +
+                  '<input id="setAccPasswordInp" class="tma-input tp-acc-input" type="password" autocomplete="new-password" placeholder="Neues Passwort (mind. 6 Zeichen)" onkeydown="if(!event.isComposing&&event.keyCode!==229&&event.key===\\'Enter\\'){event.preventDefault();event.stopPropagation();submitSaveAccountCredentials(document.getElementById(\\'saveAccCredsBtn\\'));}" />' +
+                  '<button type="button" class="btn tp-acc-eye-btn" aria-pressed="false" aria-label="Passwort ein-/ausblenden" onclick="togglePasswordVisibilityClient(\\'setAccPasswordInp\\',this)" title="Passwort ein-/ausblenden">' + uiIcoClient("eye", "ui-ico-sm") + '</button>' +
+                '</div>' +
+                '<button type="button" id="saveAccCredsBtn" class="btn blue ui-inline tp-acc-primary-cta" onclick="submitSaveAccountCredentials(this)">' + uiIcoClient("save", "ui-ico-sm") + '<span>Zugangsdaten speichern</span></button>' +
+                '<div id="setAccFeedback" class="tp-acc-feedback" style="color:#fbbf24"></div>' +
+              '</div>' +
+              '<div class="tp-acc-divider"></div>' +
+              '<div class="tp-acc-field-group">' +
+                '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px">' +
+                  '<span class="tp-acc-card-title" style="font-size:13px">Zwei-Faktor-Schutz (2FA)</span>' +
+                  '<span class="tp-acc-card-desc" style="color:' + (u.totpEnabled ? '#34d399' : 'var(--muted)') + ';font-weight:700">' + (u.totpEnabled ? 'Aktiv' : 'Optional') + '</span>' +
+                '</div>' +
+                '<p class="tp-acc-card-desc">Zusätzlicher 6-stelliger Code per Authenticator-App.</p>' +
+                (u.totpEnabled ? (
+                  '<div class="tp-acc-pwd-row">' +
+                    '<input id="disable2faCodeInp" class="tma-input tp-acc-input" autocomplete="one-time-code" placeholder="6-stelliger 2FA-Code" maxlength="6" inputmode="numeric" onkeydown="if(!event.isComposing&&event.keyCode!==229&&event.key===\\'Enter\\'){event.preventDefault();event.stopPropagation();disable2faProtection(document.getElementById(\\'disable2faBtn\\'));}" />' +
+                    '<button type="button" id="disable2faBtn" class="btn danger ui-inline" style="min-height:42px;flex-shrink:0" onclick="disable2faProtection(this)">' + uiIcoClient("unlock", "ui-ico-xs") + '<span>Aus</span></button>' +
+                  '</div>'
+                ) : (
+                  '<div>' +
+                    '<button type="button" id="start2faSetupBtn" class="btn ui-inline tp-acc-alt-row" style="justify-content:center" onclick="start2faQrSetup(this)">' + uiIcoClient("phone", "ui-ico-sm") + '<span>2FA per QR-Code einrichten</span></button>' +
+                    '<div id="totpSetupMount" style="margin-top:8px"></div>' +
+                  '</div>'
+                )) +
+                '<div id="totpFeedback" class="tp-acc-feedback" style="color:#fbbf24"></div>' +
+              '</div>' +
             '</div>' +
-            '<p style="font-size:11.5px;color:var(--muted);margin-bottom:10px">Zusätzlicher Schutz per 6-stelligem Einmalcode (Google Authenticator, Authy, 1Password, Apple Passwörter).</p>' +
-            (u.totpEnabled ? (
-              '<div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">' +
-                '<input id="disable2faCodeInp" class="tma-input" placeholder="6-stelliger 2FA-Code zur Bestätigung" maxlength="6" inputmode="numeric" onkeydown="if(!event.isComposing&&event.keyCode!==229&&event.key===\\'Enter\\'){event.preventDefault();event.stopPropagation();disable2faProtection(document.getElementById(\\'disable2faBtn\\'));}" style="padding:7px 10px;font-size:12.5px;width:230px" />' +
-                '<button type="button" id="disable2faBtn" class="btn danger ui-inline" onclick="disable2faProtection(this)">' + uiIcoClient("unlock", "ui-ico-sm") + '<span>2FA deaktivieren</span></button>' +
-              '</div>'
-            ) : (
-              '<div>' +
-                '<button type="button" id="start2faSetupBtn" class="btn blue ui-inline" onclick="start2faQrSetup(this)">' + uiIcoClient("phone", "ui-ico-sm") + '<span>2FA mit QR-Code einrichten</span></button>' +
-                '<div id="totpSetupMount" style="margin-top:10px"></div>' +
-              '</div>'
-            )) +
-            '<div id="totpFeedback" style="font-size:12px;color:#fbbf24;margin-top:8px"></div>' +
+          '</details>';
+
+          // Erweitert: Geräte-Kopplung, Telegram Client-API, TMDB & Admin ohne verschachtelten zweiten Drawer
+          bodyHtml += '<details id="tpAccAdvDrawer" class="tp-acc-drawer" ontoggle="onToggleAccountDrawerClient(\\'adv\\',this)"' + (isAdvOpen ? ' open' : '') + '>' +
+            '<summary class="tp-acc-drawer-summary">' +
+              '<span class="ui-inline">' + uiIcoClient("settings", "ui-ico-sm") + '<span>Erweitert &amp; API</span></span>' +
+              '<span class="tp-acc-drawer-summary-meta"><span class="tp-acc-drawer-chevron" aria-hidden="true">▾</span></span>' +
+            '</summary>' +
+            '<div class="tp-acc-drawer-body">' +
+              (!isTvDev ? '<button type="button" class="btn ui-inline tp-acc-alt-row" onclick="openTeleportV1FromAccountModalClient(\\'pair_tv\\')">' + uiIcoClient("phone", "ui-ico-sm") + '<span>Dieses Gerät per Code koppeln</span></button>' : '') +
+              (u.isAdmin ? '<button type="button" class="btn amber ui-inline tp-acc-alt-row" onclick="closeAccountModalClient(false);loadAdminPanelView()">' + uiIcoClient("crown", "ui-ico-sm") + '<span>Admin-Werkzeuge öffnen</span></button>' : '') +
+              '<div id="tpTgApiCredsMountAccount">' + (isAdvOpen && typeof renderTgApiCredentialsCardHtmlClient === "function" ? renderTgApiCredentialsCardHtmlClient("account") : '') + '</div>' +
+              '<div id="tpLocalTmdbFallbackMountAccount">' + (isAdvOpen && typeof renderLocalTmdbFallbackCardHtmlClient === "function" ? renderLocalTmdbFallbackCardHtmlClient("account") : '') + '</div>' +
+            '</div>' +
+          '</details>';
+
+          bodyHtml += helpResetDrawerHtml;
+        } else {
+          const hasLiveTmaInitForLogin = Boolean(typeof extractClientTelegramInitData === "function" && extractClientTelegramInitData());
+
+          // Saubere 2-Wege-Auswahl oben: Schnell-Login vs. Passwort (Login & Erstellen vereint)
+          bodyHtml += '<div class="tp-acc-seg" role="tablist" aria-label="Anmeldeart">' +
+            '<button type="button" role="tab" aria-selected="' + (activeTab === "telegram" ? "true" : "false") + '" class="tp-acc-seg-btn' + (activeTab === "telegram" ? ' is-active' : '') + '" onclick="switchLoginModalTabClient(\\'telegram\\')">' + uiIcoClient(isTvDev ? "tv" : "phone", "ui-ico-xs") + '<span>' + (isTvDev ? 'TV-Code &amp; Bot' : 'Schnell-Login') + '</span></button>' +
+            '<button type="button" role="tab" aria-selected="' + (activeTab === "password" ? "true" : "false") + '" class="tp-acc-seg-btn' + (activeTab === "password" ? ' is-active' : '') + '" onclick="switchLoginModalTabClient(\\'password\\')">' + uiIcoClient("key", "ui-ico-xs") + '<span>Passwort</span></button>' +
           '</div>';
+
+          if (activeTab === "telegram") {
+            // Genau EINE fokussierte Hauptaktion passend zum Gerät
+            if (hasLiveTmaInitForLogin) {
+              bodyHtml += '<div class="tp-acc-card">' +
+                '<div class="tp-acc-card-head">' +
+                  '<div class="tp-acc-card-title">Direkt mit Telegram anmelden</div>' +
+                  '<p class="tp-acc-card-desc">Nutzt deine aktive Telegram-Sitzung ohne Passwort.</p>' +
+                '</div>' +
+                '<button type="button" id="tmaDirectLoginBtn" class="btn green ui-inline tp-acc-primary-cta" onclick="loginWithTelegramMiniAppClient(this)">' + uiIcoClient("user", "ui-ico-sm") + '<span>Mit Telegram anmelden</span></button>' +
+              '</div>';
+            } else if (isTvDev) {
+              bodyHtml += '<div class="tp-acc-card">' +
+                '<div class="tp-acc-card-head">' +
+                  '<div class="tp-acc-card-title">Fernseher per Code verbinden</div>' +
+                  '<p class="tp-acc-card-desc">Zeigt einen 8-stelligen Code zum Bestätigen am Handy — inklusive sicherer Schlüssel-Übertragung.</p>' +
+                '</div>' +
+                '<button type="button" class="btn green ui-inline tp-acc-primary-cta" onclick="openTeleportV1FromAccountModalClient(\\'pair_tv\\')">' + uiIcoClient("tv", "ui-ico-sm") + '<span>Kopplungs-Code anzeigen</span></button>' +
+              '</div>';
+            } else {
+              bodyHtml += '<div class="tp-acc-card">' +
+                '<div class="tp-acc-card-head">' +
+                  '<div class="tp-acc-card-title">Schnell-Login per Telegram-Bot</div>' +
+                  '<p class="tp-acc-card-desc">Funktioniert in jedem Browser ohne Cookies — einfach Code kurz im Bot bestätigen.</p>' +
+                '</div>' +
+                '<button type="button" id="botCodeLoginBtn" class="btn blue ui-inline tp-acc-primary-cta" onclick="startBotCodeLoginChallengeClient(this)">' + uiIcoClient("phone", "ui-ico-sm") + '<span>Bot-Code anfordern</span></button>' +
+                '<div id="botCodeChallengeBox"></div>' +
+              '</div>';
+            }
+
+            // Alle sekundären Wege ruhig und geordnet in EINEM aufklappbaren Drawer
+            let altRowsHtml = "";
+            if (hasLiveTmaInitForLogin || isTvDev) {
+              altRowsHtml += '<button type="button" id="botCodeLoginBtn" class="btn ui-inline tp-acc-alt-row" onclick="startBotCodeLoginChallengeClient(this)">' + uiIcoClient("phone", "ui-ico-sm") + '<span>Per 6-stelligem Telegram-Bot-Code anmelden</span></button>' +
+                '<div id="botCodeChallengeBox"></div>';
+            }
+            if (!isTvDev) {
+              altRowsHtml += '<button type="button" class="btn ui-inline tp-acc-alt-row" onclick="openTeleportV1FromAccountModalClient(\\'pair_tv\\')">' + uiIcoClient("tv", "ui-ico-sm") + '<span>Zweitgerät per 8-stelligem Code koppeln</span></button>' +
+                '<button type="button" class="btn ui-inline tp-acc-alt-row" onclick="openTeleportV1FromAccountModalClient(\\'recovery\\')">' + uiIcoClient("key", "ui-ico-sm") + '<span>Recovery-Backup importieren</span></button>';
+            } else {
+              altRowsHtml += '<button type="button" class="btn ui-inline tp-acc-alt-row" onclick="openTeleportV1FromAccountModalClient(\\'devices\\')">' + uiIcoClient("shield", "ui-ico-sm") + '<span>Meine Geräte &amp; Schlüssel</span></button>';
+            }
+            if (!isTvDev && !isNativeApk) {
+              altRowsHtml += '<div class="tp-acc-divider"></div>' +
+                '<div style="display:flex;flex-direction:column;gap:4px">' +
+                  '<span class="tp-acc-card-desc" style="font-weight:700">Browser-Login über Telegram Widget</span>' +
+                  '<div id="tgLoginWidgetContainer" style="min-height:32px;display:flex;align-items:center;gap:8px;flex-wrap:wrap"></div>' +
+                '</div>';
+            }
+            altRowsHtml += '<div id="tpTgApiCredsMountLogin">' + (typeof renderTgApiCredentialsCardHtmlClient === "function" ? renderTgApiCredentialsCardHtmlClient("login") : '') + '</div>';
+
+            bodyHtml += '<details id="tpAccAltDrawer" class="tp-acc-drawer" ontoggle="onToggleAccountDrawerClient(\\'alt\\',this)"' + (isAltOpen ? ' open' : '') + '>' +
+              '<summary class="tp-acc-drawer-summary">' +
+                '<span class="ui-inline">' + uiIcoClient("key", "ui-ico-sm") + '<span>Weitere Anmeldewege &amp; Backup</span></span>' +
+                '<span class="tp-acc-drawer-summary-meta"><span class="tp-acc-drawer-chevron" aria-hidden="true">▾</span></span>' +
+              '</summary>' +
+              '<div class="tp-acc-drawer-body">' + altRowsHtml + '</div>' +
+            '</details>';
+
+            bodyHtml += '<div id="loginModalFeedback" class="tp-acc-feedback"></div>';
+          } else {
+            // Einheitliches Passwort-Formular: Login + Account-Erstellung in EINEM kompakten Feld-Block!
+            const isCreateMode = passMode === "create" && canCreateOrUpdateAccount;
+            const submitFnCall = isCreateMode
+              ? "submitSaveAccountCredentials(document.getElementById(\\'submitWebLoginBtn\\'))"
+              : "submitWebLogin(document.getElementById(\\'submitWebLoginBtn\\'))";
+            const prefillUser = isCreateMode ? esc(u.customUsername || u.tgUsername || "") : "";
+
+            bodyHtml += '<div class="tp-acc-card">' +
+              (canCreateOrUpdateAccount ? (
+                '<div class="tp-acc-subseg" role="tablist" aria-label="Passwort-Aktion">' +
+                  '<button type="button" class="tp-acc-seg-btn' + (!isCreateMode ? ' is-active' : '') + '" onclick="switchAccountPasswordModeClient(\\'login\\')">Einloggen</button>' +
+                  '<button type="button" class="tp-acc-seg-btn' + (isCreateMode ? ' is-active' : '') + '" onclick="switchAccountPasswordModeClient(\\'create\\')">Zugang anlegen</button>' +
+                '</div>'
+              ) : (
+                '<div class="tp-acc-card-head">' +
+                  '<div class="tp-acc-card-title">Mit Username &amp; Passwort einloggen</div>' +
+                  '<p class="tp-acc-card-desc">Noch keinen Web-Zugang? Melde dich zuerst per Schnell-Login an und lege ihn dort an.</p>' +
+                '</div>'
+              )) +
+              (isCreateMode ? '<p class="tp-acc-card-desc">Richte Username &amp; Passwort für den direkten Login im Browser oder am Smart-TV ein.</p>' : '') +
+              '<div class="tp-acc-field-group">' +
+                '<input id="loginUsernameInp" class="tma-input tp-acc-input" autocomplete="username" value="' + prefillUser + '" placeholder="' + (isCreateMode ? 'Gewünschter Username (3–32 Zeichen)' : 'Username') + '" onkeydown="if(!event.isComposing&&event.keyCode!==229&&event.key===\\'Enter\\'){event.preventDefault();event.stopPropagation();const p=document.getElementById(\\'loginPasswordInp\\');if(p&&!p.value){if(typeof shouldUseAutoSpatialFocusClient===\\'function\\'&&shouldUseAutoSpatialFocusClient()&&typeof jumpSpatialFocus===\\'function\\')jumpSpatialFocus(p,false);p.focus();}else ' + submitFnCall + ';}" />' +
+                '<div class="tp-acc-pwd-row">' +
+                  '<input id="loginPasswordInp" class="tma-input tp-acc-input" type="password" autocomplete="' + (isCreateMode ? 'new-password' : 'current-password') + '" placeholder="' + (isCreateMode ? 'Neues Passwort (mind. 6 Zeichen)' : 'Passwort') + '" onkeydown="if(!event.isComposing&&event.keyCode!==229&&event.key===\\'Enter\\'){event.preventDefault();event.stopPropagation();' + submitFnCall + ';}" />' +
+                  '<button type="button" class="btn tp-acc-eye-btn" aria-pressed="false" aria-label="Passwort ein-/ausblenden" onclick="togglePasswordVisibilityClient(\\'loginPasswordInp\\',this)" title="Passwort ein-/ausblenden">' + uiIcoClient("eye", "ui-ico-sm") + '</button>' +
+                '</div>' +
+                '<div id="login2faWrap" style="display:none;flex-direction:column;gap:6px;padding:9px 10px;border-radius:9px;background:rgba(91,70,245,0.14);border:1px solid rgba(91,70,245,0.36)">' +
+                  '<div class="ui-inline" style="font-size:11.5px;font-weight:700;color:#c4b5fd">' + uiIcoClient("shield", "ui-ico-xs") + '<span>6-stelligen 2FA-Code eingeben</span></div>' +
+                  '<input id="loginTotpInp" class="tma-input tp-acc-input" autocomplete="one-time-code" placeholder="123456" maxlength="6" inputmode="numeric" onkeydown="if(!event.isComposing&&event.keyCode!==229&&event.key===\\'Enter\\'){event.preventDefault();event.stopPropagation();submitWebLogin();}" style="border-color:rgba(167,139,250,0.5);letter-spacing:3px;font-weight:800;text-align:center" />' +
+                '</div>' +
+                '<button type="button" id="submitWebLoginBtn" class="btn ' + (isCreateMode ? 'blue' : 'green') + ' ui-inline tp-acc-primary-cta" onclick="' + submitFnCall + '">' + uiIcoClient(isCreateMode ? "save" : "key", "ui-ico-sm") + '<span>' + (isCreateMode ? 'Zugang speichern' : 'Einloggen') + '</span></button>' +
+                '<div id="loginModalFeedback" class="tp-acc-feedback"></div>' +
+              '</div>' +
+            '</div>';
+          }
+
+          bodyHtml += helpResetDrawerHtml;
         }
 
-          bodyHtml += '<div class="panel-box" style="border-color:rgba(239,68,68,0.35);background:rgba(239,68,68,0.05);padding:10px 12px">' +
-            '<div id="tpFullResetStep1" style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap">' +
-              '<span style="font-size:12px;color:var(--muted)">Probleme beim Login oder Schlüssel?</span>' +
-              '<button type="button" class="btn danger" onclick="toggleAccountFullResetWarningClient(true)">🗑️ Gerät zurücksetzen</button>' +
-            '</div>' +
-            '<div id="tpFullResetStep2" style="display:none;padding:10px;border-radius:8px;background:rgba(127,29,29,0.35);border:1px solid rgba(248,113,113,0.6)">' +
-              '<div style="font-size:12.5px;font-weight:800;color:#fecaca;margin-bottom:4px">⚠️ Dieses Gerät komplett zurücksetzen?</div>' +
-              '<p style="margin:0 0 10px 0;font-size:11.5px;color:#fee2e2;line-height:1.45">Meldet dich hier ab und löscht alle lokalen Schlüssel &amp; Zwischendaten. Deine Daten in der Cloud bleiben sicher erhalten.</p>' +
-              '<div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">' +
-                '<button type="button" id="tpFullResetConfirmBtn" class="btn danger" style="font-weight:800" onclick="executeFullLocalSessionResetClient()">Ja, jetzt zurücksetzen</button>' +
-                '<button type="button" class="btn" onclick="toggleAccountFullResetWarningClient(false)">Abbrechen</button>' +
-              '</div>' +
-              '<div id="tpFullResetFeedback" style="font-size:11.5px;color:#fde68a;margin-top:8px"></div>' +
-            '</div>' +
-          '</div>';
+        bodyHtml += '</div>';
 
         tpMountSafeTemplateClient(m, '<div class="tp-overlay-backdrop" style="z-index:250" role="dialog" aria-modal="true" aria-label="Konto und Anmeldung" onclick="if(event.target===this)closeAccountModalClient(true)">' +
-          '<div class="tp-overlay-card is-wide">' +
+          '<div class="tp-overlay-card tp-acc-modal">' +
             '<div class="tp-overlay-header">' +
               '<h2 class="tp-overlay-title ui-inline" style="margin:0">' + uiIcoClient("user", "ui-ico") + '<span>Konto &amp; Anmeldung</span></h2>' +
               '<button type="button" id="accountModalCloseBtn" class="btn close-slate tp-close-btn" title="Schließen (Esc)" aria-label="Schließen" onclick="closeAccountModalClient(true)">' + uiIcoClient("x", "ui-ico tp-close-ico") + '</button>' +
@@ -3213,8 +3384,7 @@
         }
         if (
           isAuth &&
-          state &&
-          state.accountDiagOpen === true &&
+          isHelpOpen &&
           window.TelePortKeyring &&
           typeof window.TelePortKeyring.listMyDevices === "function" &&
           typeof window.TelePortKeyring.getActiveDeviceCountOnServer === "function" &&
@@ -3228,7 +3398,7 @@
             })
             .catch(() => {});
         }
-        if (!isAuth && activeTab === "telegram" && !isTvDev && !isNativeApk) {
+        if (!isAuth && activeTab === "telegram" && isAltOpen && !isTvDev && !isNativeApk) {
           setTimeout(mountTelegramLoginWidgetClient, 40);
         } else if (!isAuth && activeTab === "password") {
           setTimeout(() => {
@@ -3254,9 +3424,9 @@
             if (!m.querySelector("#accountModalCloseBtn") || !shouldUseAutoSpatialFocusClient()) return;
             if (document.activeElement && m.contains(document.activeElement) && document.activeElement.tagName === "INPUT") return;
             const targetBtn =
+              m.querySelector(".tp-overlay-card .tp-acc-primary-cta") ||
               m.querySelector(".tp-overlay-card .btn.green") ||
               m.querySelector(".tp-overlay-card .btn.blue") ||
-              m.querySelector(".tp-overlay-card .btn.active") ||
               m.querySelector("#accountModalCloseBtn");
             if (targetBtn && typeof jumpSpatialFocus === "function") jumpSpatialFocus(targetBtn, false);
           }, 35);

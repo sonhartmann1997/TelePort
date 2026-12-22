@@ -446,6 +446,13 @@ class TeleportKeystoreVaultTest {
         assertTrue(IsolatedAndroidTestRuntime.invokeUnwrapping(vault, verifyReadback, 2, keyV2) as Boolean)
         assertTrue(IsolatedAndroidTestRuntime.invokeUnwrapping(vault, verifyReadback, 1, keyV1) as Boolean)
 
+        // Verify defensive snapshot copy preserves all K2 fields (r2SnapshotPublicUrl, isVip)
+        val getSnapshot = IsolatedAndroidTestRuntime.findMethod(vaultClass, "getSnapshot", 0)
+        val snap = IsolatedAndroidTestRuntime.invokeUnwrapping(vault, getSnapshot)!!
+        val snapClass = snap.javaClass
+        assertEquals("https://pub-r2.example.com", IsolatedAndroidTestRuntime.findMethod(snapClass, "getR2SnapshotPublicUrl", 0).invoke(snap))
+        assertEquals(true, IsolatedAndroidTestRuntime.findMethod(snapClass, "isVip", 0).invoke(snap))
+
         @Suppress("UNCHECKED_CAST")
         val allKeys = IsolatedAndroidTestRuntime.invokeUnwrapping(vault, getAllKeys) as Map<Int, ByteArray>
         assertArrayEquals(keyV1, allKeys[1])

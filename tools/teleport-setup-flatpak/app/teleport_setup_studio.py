@@ -8299,7 +8299,25 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
         def task() -> Tuple[bool, str]:
             self._set_status("1/3: Hole aktuellen Stand aus der Cloud…", 0.1)
             start_rev, kv = self._fetch_d1_head_sync(repo_dir, db_name)
-            snap_rev = max(1, start_rev)
+            # _fetch_d1_head_sync returns next_start_rev (= d1_head + 1) for bulk imports.
+            # The snapshot represents the CURRENT D1 head so the next delta at (d1_head + 1)
+            # is never skipped by `WHERE revision_id > snapshot_rev`.
+            d1_head = max(0, int(start_rev) - 1)
+            snap_rev = d1_head if d1_head >= 1 else 1
+
+            def _align_empty_d1_meta_to_snap_rev() -> None:
+                if d1_head != 0 or not db_name:
+                    return
+                bump_sql = (
+                    "INSERT INTO system_meta (id, catalog_revision_id, current_key_version, min_supported_key_version, updated_at) "
+                    "VALUES (1, 1, 1, 1, strftime('%s','now') * 1000) "
+                    "ON CONFLICT(id) DO UPDATE SET catalog_revision_id = MAX(catalog_revision_id, 1)"
+                )
+                self._exec_quiet_host(
+                    ["npx", "-y", "wrangler", "d1", "execute", db_name, "--remote", "--command", bump_sql],
+                    repo_dir,
+                    timeout=20,
+                )
 
             if r2_bucket:
                 if r2_public_url.startswith("https://"):
@@ -8320,6 +8338,7 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
                 rc_s, out_s = self._exec_sync_host(snap_argv, repo_dir, on_line=_handle_r2_line)
                 if rc_s != 0:
                     return False, "0-Worker R2-Snapshot fehlgeschlagen — siehe Snapshot-Protokoll."
+                _align_empty_d1_meta_to_snap_rev()
                 total_bytes = 0
                 total_chunks = 0
                 manifest_path = ""
@@ -8360,6 +8379,7 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
             rc_s, _ = self._exec_sync_host(snap_argv, repo_dir, on_line=_handle_r2_line)
             if rc_s != 0:
                 return False, "Static-Assets-Snapshot-Export fehlgeschlagen."
+            _align_empty_d1_meta_to_snap_rev()
 
             self._set_status("3/3: Baue & deploye Worker inkl. Static-Assets-Snapshot…", 0.65)
             rc_b, _ = self._exec_sync_host(["npm", "run", "build"], repo_dir)

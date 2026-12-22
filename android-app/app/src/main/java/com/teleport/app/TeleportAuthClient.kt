@@ -2463,12 +2463,15 @@ class TeleportAuthClient(
         val identity = keystoreVault.getOrCreateDeviceIdentity()
         try {
             val pollUrl = "$origin/api/v1/live-pairing/poll?ticket_code=${android.net.Uri.encode(cleanTicket)}&device_id=${android.net.Uri.encode(identity.deviceId)}"
-            val request = Request.Builder()
+            val devAuthHeaders = buildPureDeviceAuthHeaders("GET", "/api/v1/live-pairing/poll", identity)
+            val reqBuilder = Request.Builder()
                 .url(pollUrl)
                 .get()
                 .header("Accept", "application/json")
-                .header("X-Device-Id", identity.deviceId)
-                .build()
+            for ((k, v) in devAuthHeaders) {
+                reqBuilder.header(k, v)
+            }
+            val request = reqBuilder.build()
             val rawResp = executeCancellableCall(request)
             if (rawResp.statusCode == 410 || rawResp.statusCode == 404) {
                 return@withContext LivePairingPollState.Expired("Pairing-Code abgelaufen. Bitte neuen Code erstellen.")

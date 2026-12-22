@@ -1927,6 +1927,68 @@
       body[data-theme="light"] .sidebar-account-btn .sidebar-account-cta {
         color: #334155 !important;
       }
+      body[data-theme="light"] .sidebar-profile-btn.is-kids {
+        background: linear-gradient(135deg, #ecfdf5, #e0f2fe) !important;
+        border-color: #10b981 !important;
+        color: #065f46 !important;
+      }
+      body[data-theme="light"] .sidebar-profile-btn.is-kids:hover,
+      body[data-theme="light"] .sidebar-profile-btn.is-kids.spatial-focus {
+        background: linear-gradient(135deg, #d1fae5, #bae6fd) !important;
+        border-color: #059669 !important;
+        color: #064e3b !important;
+      }
+      body[data-theme="light"] .sidebar-profile-btn.has-pin {
+        background: #f0f9ff !important;
+        border-color: #38bdf8 !important;
+        color: #075985 !important;
+      }
+      body[data-theme="light"] .sidebar-profile-btn.has-pin:hover,
+      body[data-theme="light"] .sidebar-profile-btn.has-pin.spatial-focus {
+        background: #e0f2fe !important;
+        border-color: #0284c7 !important;
+        color: #0c4a6e !important;
+      }
+      body[data-theme="light"] .sidebar-profile-btn.is-standard {
+        background: #ffffff !important;
+        border-color: #cbd5e1 !important;
+        color: #1e293b !important;
+      }
+      body[data-theme="light"] .sidebar-profile-btn.is-standard:hover,
+      body[data-theme="light"] .sidebar-profile-btn.is-standard.spatial-focus {
+        background: #f1f5f9 !important;
+        border-color: #0284c7 !important;
+        color: #0f172a !important;
+      }
+      body[data-theme="light"] .sidebar-profile-btn .sidebar-profile-cta {
+        background: rgba(15, 23, 42, 0.07) !important;
+        color: #334155 !important;
+      }
+      body[data-theme="light"] .sidebar-profile-btn.is-kids .sidebar-profile-cta {
+        background: rgba(16, 185, 129, 0.18) !important;
+        color: #065f46 !important;
+      }
+      body[data-theme="light"] .sidebar-profile-btn.has-pin .sidebar-profile-cta {
+        background: rgba(2, 132, 199, 0.14) !important;
+        color: #0369a1 !important;
+      }
+      body[data-theme="light"] .sidebar-fsk-guard-card {
+        background: #f8fafc;
+        border-color: #cbd5e1;
+      }
+      body[data-theme="light"] .sidebar-fsk-guard-card.is-kids {
+        background: #ecfdf5;
+        border-color: #10b981;
+      }
+      body[data-theme="light"] .sidebar-fsk-guard-title {
+        color: #0f172a;
+      }
+      body[data-theme="light"] .sidebar-fsk-guard-card.is-kids .sidebar-fsk-guard-title {
+        color: #065f46;
+      }
+      body[data-theme="light"] .top-sidebar-kids-dot {
+        border-color: #ffffff;
+      }
       body[data-theme="light"] .sync-badge {
         background: rgba(16, 185, 129, 0.14);
         border-color: #059669;

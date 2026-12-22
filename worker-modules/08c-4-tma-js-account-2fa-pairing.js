@@ -176,10 +176,10 @@
 
       async function submitSaveAccountCredentials(btnEl) {
         if (authActionInFlight) return;
-        const uInp = document.getElementById("setAccUsernameInp");
-        const pInp = document.getElementById("setAccPasswordInp");
-        const fb = document.getElementById("setAccFeedback");
-        const targetBtn = btnEl || document.getElementById("saveAccCredsBtn");
+        const uInp = document.getElementById("setAccUsernameInp") || document.getElementById("loginUsernameInp");
+        const pInp = document.getElementById("setAccPasswordInp") || document.getElementById("loginPasswordInp");
+        const fb = document.getElementById("setAccFeedback") || document.getElementById("loginModalFeedback");
+        const targetBtn = btnEl || document.getElementById("saveAccCredsBtn") || document.getElementById("submitWebLoginBtn");
         const customUsername = (uInp ? uInp.value : "").trim();
         const password = pInp ? pInp.value : "";
         if (!customUsername || password.length < 6) {

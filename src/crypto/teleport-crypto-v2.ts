@@ -1307,6 +1307,37 @@ export function verifyDeviceEncKeyBindSig(params: {
   }
 }
 
+export function verifyDeviceEncKeyBindSigAny(params: {
+  deviceId: string;
+  devicePubKeyB64u: string;
+  deviceEncPubKeyB64u: string;
+  encKeySigB64u: string;
+}): boolean {
+  try {
+    assertValidContractId(params.deviceId, 'device_id');
+    const devPub = String(params.devicePubKeyB64u ?? '').trim();
+    const encPub = String(params.deviceEncPubKeyB64u ?? '').trim();
+    const sigStr = String(params.encKeySigB64u ?? '').trim();
+    if (!devPub || !encPub || devPub === encPub || !/^[A-Za-z0-9_-]{86}$/.test(sigStr)) {
+      return false;
+    }
+    decodeEd25519PublicKey32(devPub, 'device_pubkey_b64u');
+    decodeX25519PublicKey32(encPub, 'device_enc_pub_key');
+    const sigBytes = base64UrlToBytes(sigStr);
+    if (sigBytes.byteLength !== 64 || bytesToBase64Url(sigBytes) !== sigStr) {
+      return false;
+    }
+    const k2BindMsg = utf8ToBytes(`TP_ENC_BIND\n${params.deviceId}\n${encPub}\n${devPub}`);
+    if (ed25519VerifyRaw(devPub, sigBytes, k2BindMsg)) {
+      return true;
+    }
+    const v14BindMsg = utf8ToBytes(`TP_ENC_BIND:${params.deviceId}:${encPub}`);
+    return ed25519VerifyRaw(devPub, sigBytes, v14BindMsg);
+  } catch {
+    return false;
+  }
+}
+
 export interface TpKey1InviteBundle {
   userPsk32: Uint8Array;
   userPskB64u: string;
@@ -1766,7 +1797,7 @@ export async function deriveWelcomeEnvelopeKeys(
   }
 }
 
-function validateWelcomeEnvelopePayloadV1(raw: unknown): WelcomeEnvelopePayloadV1 {
+export function validateWelcomeEnvelopePayloadV1(raw: unknown): WelcomeEnvelopePayloadV1 {
   if (!isPlainRecord(raw)) {
     throw new Error('WELCOME_PAYLOAD_INVALID');
   }

@@ -758,9 +758,16 @@ async function tpV1ResolveAuthenticatedCaller(request, env, rawDb, bodyObj = nul
       );
       const isTmaBootToken = Boolean(tok.tma);
       const isGuestPassToken = typeof tok.gp === "string" && tok.gp.trim().length > 0;
-      const isBoundOrNonBoot = Boolean(tok.did) || !isTmaBootToken;
+      const headerDeviceId = String(
+        request.headers.get("X-Device-Id") || request.headers.get("X-TP-Device-Id") || ""
+      ).trim();
+      const isBoundOrHeaderDevice = Boolean(tok.did) || Boolean(headerDeviceId) || !isTmaBootToken;
       const isRowDeviceRevoked = Boolean(
-        isBoundOrNonBoot && row && row.matched_device_id && row.device_revoked_at !== null
+        isBoundOrHeaderDevice &&
+          effectiveDeviceId &&
+          row &&
+          row.matched_device_id &&
+          row.device_revoked_at !== null
       );
       if (!isGuestPassToken && isRowDeviceRevoked) {
         TP_V1_REVOKED_REQUEST_MAP.set(request, { revoked: true, device_id: effectiveDeviceId });
@@ -768,7 +775,7 @@ async function tpV1ResolveAuthenticatedCaller(request, env, rawDb, bodyObj = nul
       }
       const isDeviceInRevocations = Boolean(
         effectiveDeviceId &&
-          (isGuestPassToken || isBoundOrNonBoot) &&
+          (isGuestPassToken || isBoundOrHeaderDevice) &&
           typeof tpV14IsDeviceRevoked === "function" &&
           (await tpV14IsDeviceRevoked(rawDb, effectiveDeviceId))
       );
@@ -836,12 +843,11 @@ async function tpV1ResolveAuthenticatedCaller(request, env, rawDb, bodyObj = nul
         (row.status === "active" || row.status === "shadow_quarantine") &&
         deviceStillValid
       ) {
-        const isVip = Boolean(
-          Number(row.is_vip || 0) === 1 ||
-            row.role === "admin" ||
-            row.role === "trusted" ||
-            Number(tok.vip || 0) === 1
-        );
+        const isVip =
+          row.status !== "shadow_quarantine" &&
+          Boolean(
+            Number(row.is_vip || 0) === 1 || row.role === "admin" || row.role === "trusted"
+          );
         return {
           user_hash: String(row.user_hash),
           role: String(row.role || "member"),
@@ -893,14 +899,20 @@ async function tpV1ResolveAuthenticatedCaller(request, env, rawDb, bodyObj = nul
       const userHash = await tpV1ComputeUserHash(env, verifiedTg.telegramId);
       const row = await tpV1QueryAuthRowWithBotsMaskFallback(
         rawDb,
-        "SELECT u.user_hash, u.role, u.status, u.is_vip, u.started_bots_mask, d.device_id AS matched_device_id, d.delivery_tg_hash, d.last_seen_at AS device_last_seen_at, m.current_key_version, m.min_write_key_version, m.db_epoch_id, m.catalog_revision_id FROM allowed_users u LEFT JOIN user_devices d ON d.user_hash = u.user_hash AND d.device_id = ?2 AND d.revoked_at IS NULL LEFT JOIN system_meta m ON m.id = 1 WHERE u.user_hash = ?1",
-        "SELECT u.user_hash, u.role, u.status, d.device_id AS matched_device_id, d.delivery_tg_hash, d.last_seen_at AS device_last_seen_at, m.current_key_version, m.min_write_key_version, m.db_epoch_id, m.catalog_revision_id FROM allowed_users u LEFT JOIN user_devices d ON d.user_hash = u.user_hash AND d.device_id = ?2 AND d.revoked_at IS NULL LEFT JOIN system_meta m ON m.id = 1 WHERE u.user_hash = ?1",
+        "SELECT u.user_hash, u.role, u.status, u.is_vip, u.started_bots_mask, d.device_id AS matched_device_id, d.delivery_tg_hash, d.last_seen_at AS device_last_seen_at, d.revoked_at AS device_revoked_at, m.current_key_version, m.min_write_key_version, m.db_epoch_id, m.catalog_revision_id FROM allowed_users u LEFT JOIN user_devices d ON d.user_hash = u.user_hash AND d.device_id = ?2 LEFT JOIN system_meta m ON m.id = 1 WHERE u.user_hash = ?1",
+        "SELECT u.user_hash, u.role, u.status, d.device_id AS matched_device_id, d.delivery_tg_hash, d.last_seen_at AS device_last_seen_at, d.revoked_at AS device_revoked_at, m.current_key_version, m.min_write_key_version, m.db_epoch_id, m.catalog_revision_id FROM allowed_users u LEFT JOIN user_devices d ON d.user_hash = u.user_hash AND d.device_id = ?2 LEFT JOIN system_meta m ON m.id = 1 WHERE u.user_hash = ?1",
         [userHash, reqDeviceId]
       );
+      if (reqDeviceId && row && row.matched_device_id && row.device_revoked_at !== null) {
+        TP_V1_REVOKED_REQUEST_MAP.set(request, { revoked: true, device_id: reqDeviceId });
+        return null;
+      }
       if (row && (row.status === "active" || row.status === "shadow_quarantine")) {
-        const isVip = Boolean(
-          Number(row.is_vip || 0) === 1 || row.role === "admin" || row.role === "trusted"
-        );
+        const isVip =
+          row.status !== "shadow_quarantine" &&
+          Boolean(
+            Number(row.is_vip || 0) === 1 || row.role === "admin" || row.role === "trusted"
+          );
         return {
           user_hash: String(row.user_hash),
           role: String(row.role || "member"),
@@ -908,7 +920,7 @@ async function tpV1ResolveAuthenticatedCaller(request, env, rawDb, bodyObj = nul
           status: String(row.status),
           shadow_quarantine: row.status === "shadow_quarantine",
           device_id: reqDeviceId,
-          device_matched: Boolean(row.matched_device_id),
+          device_matched: Boolean(row.matched_device_id && row.device_revoked_at === null),
           device_last_seen_at: Number(row.device_last_seen_at || 0),
           delivery_tg_hash: reqDeviceId ? String(row.delivery_tg_hash ?? "") : undefined,
           started_bots_mask:
@@ -987,11 +999,13 @@ async function tpV1ResolveAuthenticatedCaller(request, env, rawDb, bodyObj = nul
           devSigRaw
         );
         if (sigOk) {
-          const isVip = Boolean(
-            Number(devRow.is_vip || 0) === 1 ||
-              devRow.role === "admin" ||
-              devRow.role === "trusted"
-          );
+          const isVip =
+            devRow.status !== "shadow_quarantine" &&
+            Boolean(
+              Number(devRow.is_vip || 0) === 1 ||
+                devRow.role === "admin" ||
+                devRow.role === "trusted"
+            );
           return {
             user_hash: String(devRow.user_hash),
             role: String(devRow.role || "member"),
@@ -1986,7 +2000,7 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
     }
     const caller = await tpV1ResolveAuthenticatedCaller(request, env, rawDb, body);
     if (!caller) {
-      return tpV1JsonResponse(request, url, env, { ok: false, error: "UNAUTHORIZED" }, 401);
+      return tpV1AuthRejectedResponse(request, url, env);
     }
     if (caller.shadow_quarantine) {
       return tpV1JsonResponse(request, url, env, { ok: false, error: "ACCOUNT_RESTRICTED" }, 403);
@@ -2354,7 +2368,7 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
     const body = parsedBody.body;
     const caller = await tpV1ResolveAuthenticatedCaller(request, env, rawDb, body);
     if (!caller) {
-      return tpV1JsonResponse(request, url, env, { ok: false, error: "UNAUTHORIZED" }, 401);
+      return tpV1AuthRejectedResponse(request, url, env);
     }
     if (caller.shadow_quarantine) {
       return tpV1JsonResponse(request, url, env, { ok: false, error: "ACCOUNT_RESTRICTED" }, 403);

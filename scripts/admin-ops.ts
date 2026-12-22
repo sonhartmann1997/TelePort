@@ -1286,10 +1286,10 @@ export async function verifyAndBindDirectory(opts: {
           const isRev = Boolean(d.is_revoked || (d.revoked_at != null && Number(d.revoked_at) > 0));
           const regMac = String(d.reg_mac_b64u || '').trim();
           if (isRev || !regMac) continue;
-          const encSigOk = verifyDeviceEncKeyBindSig({
+          const encSigOk = verifyK2DeviceEncKeyBindSig({
             deviceId: d.device_id,
             devicePubKeyB64u: d.device_pubkey_b64u,
-            deviceEncPubKeyB64u: d.enc_pub_key,
+            encPubKeyB64u: d.enc_pub_key,
             encKeySigB64u: d.enc_key_sig_b64u,
           });
           if (!encSigOk) continue;
@@ -1361,10 +1361,10 @@ export async function verifyAndBindDirectory(opts: {
         for (const d of rawDevs) {
           const isRev = Boolean(d.is_revoked || (d.revoked_at != null && Number(d.revoked_at) > 0));
           const regMac = String(d.reg_mac_b64u || '').trim();
-          const encSigOk = verifyDeviceEncKeyBindSig({
+          const encSigOk = verifyK2DeviceEncKeyBindSig({
             deviceId: d.device_id,
             devicePubKeyB64u: d.device_pubkey_b64u,
-            deviceEncPubKeyB64u: d.enc_pub_key,
+            encPubKeyB64u: d.enc_pub_key,
             encKeySigB64u: d.enc_key_sig_b64u,
           });
           let regMacVerified = false;

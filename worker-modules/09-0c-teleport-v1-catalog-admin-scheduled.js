@@ -797,8 +797,11 @@
       return tpV1JsonResponse(request, url, env, { ok: false, error: "D1_UNAVAILABLE" }, 503);
     }
     const caller = await tpV1ResolveAuthenticatedCaller(request, env, rawDb, body);
-    if (!caller || caller.shadow_quarantine) {
-      return tpV1JsonResponse(request, url, env, { ok: false, error: "UNAUTHORIZED" }, 401);
+    if (!caller) {
+      return tpV1AuthRejectedResponse(request, url, env);
+    }
+    if (caller.shadow_quarantine || caller.status === "shadow_quarantine") {
+      return tpV1JsonResponse(request, url, env, { ok: false, error: "SHADOW_QUARANTINE" }, 403);
     }
     if (!caller.device_id) {
       return tpV1JsonResponse(request, url, env, { ok: false, error: "DEVICE_ID_REQUIRED" }, 400);
@@ -1296,7 +1299,7 @@
     const body = parsedBody.body;
     const caller = await tpV1ResolveAuthenticatedCaller(request, env, rawDb, body);
     if (!caller) {
-      return tpV1JsonResponse(request, url, env, { ok: false, error: "UNAUTHORIZED" }, 401);
+      return tpV1AuthRejectedResponse(request, url, env);
     }
     if (caller.shadow_quarantine || caller.status === "shadow_quarantine") {
       return tpV1JsonResponse(
@@ -1752,7 +1755,11 @@ async function tpV15HandleTelegramFloodWait(resp, data, rawDb = null, botTarget 
  * Wire format: Base64URL(0x02 || eph_pub (32B) || iv (12B) || ciphertext || tag (16B)).
  */
 async function tpV15SealAirlockPayload(ingestPubKeyB64u, payloadObj, airlockChatId, airlockMsgId) {
-  if (!tpV1IsValidX25519PubKeyB64u(ingestPubKeyB64u)) {
+  const validPub =
+    typeof tpV14IsValidRawX25519PubKeyB64u === "function"
+      ? tpV14IsValidRawX25519PubKeyB64u(ingestPubKeyB64u)
+      : tpV1IsValidX25519PubKeyB64u(ingestPubKeyB64u);
+  if (!validPub) {
     throw new Error("INVALID_INGEST_X25519_PUBLIC_KEY");
   }
   const peerPubBytes = tpV1B64uToBytes(ingestPubKeyB64u);
@@ -1768,6 +1775,14 @@ async function tpV15SealAirlockPayload(ingestPubKeyB64u, payloadObj, airlockChat
   const sharedBits = new Uint8Array(
     await crypto.subtle.deriveBits({ name: "X25519", public: peerPubKey }, ephKp.privateKey, 256)
   );
+  let sharedOr = 0;
+  for (let i = 0; i < sharedBits.byteLength; i++) {
+    sharedOr |= sharedBits[i];
+  }
+  if (sharedOr === 0) {
+    sharedBits.fill(0);
+    throw new Error("X25519_ALL_ZERO_SHARED_SECRET");
+  }
   const hkdfKey = await crypto.subtle.importKey("raw", sharedBits, "HKDF", false, ["deriveKey"]);
   sharedBits.fill(0);
   const aesKey = await crypto.subtle.deriveKey(

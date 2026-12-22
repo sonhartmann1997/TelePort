@@ -1603,7 +1603,7 @@ async function tpV14HandleSourcesSync(request, url, env, ctx) {
   }
   const caller = await tpV1ResolveAuthenticatedCaller(request, env, rawDb);
   if (!caller) {
-    return tpV1JsonResponse(request, url, env, { ok: false, error: "UNAUTHORIZED" }, 401);
+    return tpV1AuthRejectedResponse(request, url, env);
   }
   if (caller.device_id && (await tpV14IsDeviceRevoked(rawDb, caller.device_id))) {
     return tpV1JsonResponse(request, url, env, { ok: false, error: "DEVICE_REVOKED" }, 403);
@@ -1833,7 +1833,7 @@ async function tpV14HandleRequestSlab(request, url, env, ctx, preParsedBody = nu
   // Auth gate strictly BEFORE any delivery D1 query
   const caller = await tpV1ResolveAuthenticatedCaller(request, env, rawDb, body);
   if (!caller) {
-    return tpV1JsonResponse(request, url, env, { ok: false, error: "UNAUTHORIZED" }, 401);
+    return tpV1AuthRejectedResponse(request, url, env);
   }
 
   const deviceId = String(
@@ -2782,13 +2782,27 @@ async function tpV14HandleTmaAuth(request, url, env) {
     if (typeof countD1Subrequest === "function") countD1Subrequest();
     return await rawDb
       .prepare(
-        "SELECT u.user_hash, u.role, u.status, m.db_epoch_id, m.current_key_version, m.min_write_key_version, m.catalog_revision_id, (SELECT COUNT(1) FROM user_devices d WHERE d.user_hash = u.user_hash AND d.revoked_at IS NULL) AS active_device_count, CASE WHEN ?2 != '' THEN (SELECT COUNT(1) FROM user_devices d WHERE d.user_hash = u.user_hash AND d.device_id = ?2 AND d.revoked_at IS NULL) ELSE 0 END AS this_device_registered, CASE WHEN ?2 != '' THEN (SELECT COUNT(1) FROM user_devices d WHERE d.user_hash = u.user_hash AND d.device_id = ?2 AND d.revoked_at IS NULL AND d.reg_mac_b64u != '') ELSE 0 END AS this_device_has_reg_mac, (SELECT COUNT(1) FROM key_envelopes k WHERE k.user_hash = u.user_hash AND k.key_version = COALESCE(m.current_key_version, 1) AND k.status = 'active') AS active_key_count, (SELECT COUNT(1) FROM key_envelopes) AS total_key_envelopes FROM allowed_users u LEFT JOIN system_meta m ON m.id = 1 WHERE u.user_hash = ?1"
+        "SELECT u.user_hash, u.role, u.status, m.db_epoch_id, m.current_key_version, m.min_write_key_version, m.catalog_revision_id, (SELECT COUNT(1) FROM user_devices d WHERE d.user_hash = u.user_hash AND d.revoked_at IS NULL) AS active_device_count, CASE WHEN ?2 != '' THEN (SELECT COUNT(1) FROM user_devices d WHERE d.user_hash = u.user_hash AND d.device_id = ?2 AND d.revoked_at IS NULL) ELSE 0 END AS this_device_registered, CASE WHEN ?2 != '' THEN (SELECT COUNT(1) FROM user_devices d WHERE d.user_hash = u.user_hash AND d.device_id = ?2 AND d.revoked_at IS NOT NULL) ELSE 0 END AS this_device_revoked, CASE WHEN ?2 != '' THEN (SELECT COUNT(1) FROM user_devices d WHERE d.user_hash = u.user_hash AND d.device_id = ?2 AND d.revoked_at IS NULL AND d.reg_mac_b64u != '') ELSE 0 END AS this_device_has_reg_mac, (SELECT COUNT(1) FROM key_envelopes k WHERE k.user_hash = u.user_hash AND k.key_version = COALESCE(m.current_key_version, 1) AND k.status = 'active') AS active_key_count, (SELECT COUNT(1) FROM key_envelopes) AS total_key_envelopes FROM allowed_users u LEFT JOIN system_meta m ON m.id = 1 WHERE u.user_hash = ?1"
       )
       .bind(userHash, reqDeviceId)
       .first();
   };
 
   let row = await fetchAuthSummaryRow();
+  if (reqDeviceId && row && Number(row.this_device_revoked || 0) > 0) {
+    return tpV1JsonResponse(
+      request,
+      url,
+      env,
+      {
+        ok: false,
+        error: "DEVICE_REVOKED",
+        device_revoked: true,
+        detail: "Dieses Gerät wurde abgemeldet.",
+      },
+      403
+    );
+  }
   if ((!row || row.status !== "active") && candidateInviteToken && typeof tpV2RedeemInviteToken === "function") {
     const redeemRes = await tpV2RedeemInviteToken(rawDb, env, candidateInviteToken, verifiedTelegramId);
     if (redeemRes && redeemRes.ok) {
@@ -3100,7 +3114,7 @@ async function tpV14HandlePairingLookup(request, url, env) {
   }
   const caller = await tpV1ResolveAuthenticatedCaller(request, env, rawDb, body);
   if (!caller) {
-    return tpV1JsonResponse(request, url, env, { ok: false, error: "UNAUTHORIZED" }, 401);
+    return tpV1AuthRejectedResponse(request, url, env);
   }
   if (caller.shadow_quarantine) {
     return tpV1JsonResponse(request, url, env, { ok: false, error: "ACCOUNT_RESTRICTED" }, 403);
@@ -3313,7 +3327,7 @@ async function tpV14HandlePairingCommit(request, url, env) {
   }
   const caller = await tpV1ResolveAuthenticatedCaller(request, env, rawDb, body);
   if (!caller) {
-    return tpV1JsonResponse(request, url, env, { ok: false, error: "UNAUTHORIZED" }, 401);
+    return tpV1AuthRejectedResponse(request, url, env);
   }
   if (caller.shadow_quarantine) {
     return tpV1JsonResponse(request, url, env, { ok: false, error: "ACCOUNT_RESTRICTED" }, 403);

@@ -53,6 +53,7 @@ import {
 } from './teleport-crypto';
 import {
   KeyringMap,
+  assertCanonicalX25519PublicKey32,
   combineRecoverySecret2of2,
   computeX25519SharedSecretStrict,
   decryptGcmV2Raw,
@@ -71,6 +72,7 @@ import {
   sealUserKeyEscrowV1,
   splitRecoverySecret2of2,
   unpackBucketPaddedDeflate,
+  validateWelcomeEnvelopePayloadV1,
   type RecoveryVaultPayloadV1,
   type VisualSas3Result,
   type WelcomeDeviceTier,
@@ -7569,32 +7571,37 @@ export class TelePortClientKeyring {
 
     let shared: Uint8Array | null = null;
     let derived: Uint8Array | null = null;
+    let encKey: Uint8Array | null = null;
+    let plainBytes: Uint8Array | null = null;
+    let inflated: Uint8Array | null = null;
     try {
+      assertCanonicalX25519PublicKey32(ephPub, 'live_pairing_eph_pub');
       shared = computeX25519SharedSecretStrict(this.deviceX25519PrivKey, ephPub);
       const info = `teleport:v1:live-welcome:${ticketCode}:${deviceId}`;
       derived = await hkdfSha256(shared, salt16, utf8ToBytes(info), 48);
-      const encKey = derived.slice(0, 32);
+      encKey = derived.slice(0, 32);
       const expectedKcommit = derived.slice(32, 48);
       if (!timingSafeEqualBytes(kcommit16, expectedKcommit)) {
         return null;
       }
-      const plainBytes = await decryptGcmV2Raw(encKey, nonce12, info, ctWithTag);
+      plainBytes = await decryptGcmV2Raw(encKey, nonce12, info, ctWithTag);
       let jsonStr: string;
       try {
-        jsonStr = bytesToUtf8(unpackBucketPaddedDeflate(plainBytes, BUCKET_SIZE_CATALOG, 64 * 1024));
+        inflated = unpackBucketPaddedDeflate(plainBytes, BUCKET_SIZE_CATALOG, 64 * 1024);
+        jsonStr = bytesToUtf8(inflated);
       } catch {
         jsonStr = bytesToUtf8(plainBytes);
       }
-      const parsed = JSON.parse(jsonStr) as WelcomeEnvelopePayloadV1;
-      if (parsed && parsed.schema === 1 && parsed.app_keys && parsed.user_key_b64u) {
-        return parsed;
-      }
-      return null;
+      const parsedRaw = JSON.parse(jsonStr) as unknown;
+      return validateWelcomeEnvelopePayloadV1(parsedRaw);
     } catch {
       return null;
     } finally {
       shared?.fill(0);
       derived?.fill(0);
+      encKey?.fill(0);
+      plainBytes?.fill(0);
+      inflated?.fill(0);
     }
   }
 
@@ -7649,11 +7656,15 @@ export class TelePortClientKeyring {
       return { status: 'expired', errorCode: 'NO_ACTIVE_TICKET' };
     }
 
+    const pollAuthHeaders = this.buildPureBrowserDeviceAuthHeaders(
+      'GET',
+      '/api/v1/live-pairing/poll'
+    );
     const res = await fetch(
       `/api/v1/live-pairing/poll?ticket_code=${encodeURIComponent(ticketCode)}&device_id=${encodeURIComponent(dev.device_id)}`,
       {
         method: 'GET',
-        headers: { 'X-Device-Id': dev.device_id },
+        headers: pollAuthHeaders || { 'X-Device-Id': dev.device_id },
         cache: 'no-store',
       }
     );

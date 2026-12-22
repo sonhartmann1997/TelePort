@@ -27,7 +27,7 @@
     const body = parsedBody.body;
     const caller = await tpV1ResolveAuthenticatedCaller(request, env, rawDb, body);
     if (!caller) {
-      return tpV1JsonResponse(request, url, env, { ok: false, error: "UNAUTHORIZED" }, 401);
+      return tpV1AuthRejectedResponse(request, url, env);
     }
     if (caller.shadow_quarantine) {
       return tpV1JsonResponse(request, url, env, { ok: false, error: "ACCOUNT_RESTRICTED" }, 403);
@@ -467,6 +467,15 @@
         url,
         env,
         { ok: false, error: "CHALLENGE_FIELDS_MISSING" },
+        400
+      );
+    }
+    if (!tpV1IsValidSafeId(userHash) || !tpV1IsValidSafeId(deviceId) || deviceId === "*") {
+      return tpV1JsonResponse(
+        request,
+        url,
+        env,
+        { ok: false, error: "INVALID_CHALLENGE_FIELDS" },
         400
       );
     }
@@ -1228,18 +1237,21 @@
       const status = ["active", "revoked", "shadow_quarantine"].includes(statusRaw)
         ? statusRaw
         : "active";
+      const explicitVipFalse = body?.is_vip === false || body?.is_vip === 0;
       const isVipInt =
-        status === "revoked"
+        status === "revoked" || status === "shadow_quarantine"
           ? 0
-          : body?.is_vip === true ||
-              body?.is_vip === 1 ||
-              roleRaw === "vip" ||
-              role === "admin" ||
-              role === "trusted"
-            ? 1
-            : 0;
+          : explicitVipFalse && role === "member" && roleRaw !== "vip"
+            ? 0
+            : body?.is_vip === true ||
+                body?.is_vip === 1 ||
+                roleRaw === "vip" ||
+                role === "admin" ||
+                role === "trusted"
+              ? 1
+              : 0;
 
-      if (!userHash) {
+      if (!userHash || !tpV1IsValidSafeId(userHash)) {
         return tpV1JsonResponse(
           request,
           url,
@@ -1253,9 +1265,9 @@
       const stmts = [
         rawDb
           .prepare(
-            "INSERT INTO allowed_users (user_hash, role, status, is_vip, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6) ON CONFLICT(user_hash) DO UPDATE SET role = excluded.role, status = excluded.status, is_vip = CASE WHEN excluded.status = 'revoked' THEN 0 WHEN excluded.is_vip = 1 THEN 1 ELSE allowed_users.is_vip END, updated_at = excluded.updated_at"
+            "INSERT INTO allowed_users (user_hash, role, status, is_vip, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6) ON CONFLICT(user_hash) DO UPDATE SET role = excluded.role, status = excluded.status, is_vip = CASE WHEN excluded.status IN ('revoked', 'shadow_quarantine') THEN 0 WHEN excluded.is_vip = 1 THEN 1 WHEN ?7 = 1 THEN 0 ELSE allowed_users.is_vip END, updated_at = excluded.updated_at"
           )
-          .bind(userHash, role, status, isVipInt, now, now),
+          .bind(userHash, role, status, isVipInt, now, now, explicitVipFalse ? 1 : 0),
       ];
       if (status === "revoked") {
         stmts.push(

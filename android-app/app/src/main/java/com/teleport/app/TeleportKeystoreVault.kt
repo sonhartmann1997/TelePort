@@ -462,7 +462,10 @@ class TeleportKeystoreVault(context: Context) {
             devicePsk = s.devicePsk?.copyOf(),
             userPsk = s.userPsk?.copyOf(),
             pendingPairPsk = s.pendingPairPsk?.copyOf(),
-            localDbKey = s.localDbKey?.copyOf()
+            localDbKey = s.localDbKey?.copyOf(),
+            r2SnapshotPublicUrl = s.r2SnapshotPublicUrl,
+            adminEscrowX25519PubkeyB64u = s.adminEscrowX25519PubkeyB64u,
+            isVip = s.isVip
         )
     }
 

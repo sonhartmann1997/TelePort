@@ -2099,7 +2099,21 @@ async function main() {
     assert.equal(adminLookupLive.json.ticket.device_pubkey_b64u, tvNewKp.publicKeyB64u);
     assert.equal(adminLookupLive.json.ticket.enc_pub_key, tvNewEnc);
     assert.equal(adminLookupLive.json.ticket.device_name, 'Fire TV Wohnzimmer');
-    assert.equal(adminLookupLive.json.ticket.sas3_fingerprint, '🚀🦊🌙');
+    const expectedLiveSasFp = bytesToHex(
+      new Uint8Array(
+        await webcrypto.subtle.digest(
+          'SHA-256',
+          new TextEncoder().encode(
+            `TP_LIVE_PAIR_V1:${liveCode}:${tvNewId}:${tvNewKp.publicKeyB64u}:${tvNewEnc}`
+          )
+        )
+      )
+    ).slice(0, 32);
+    assert.equal(
+      adminLookupLive.json.ticket.sas3_fingerprint,
+      expectedLiveSasFp,
+      'Server must always compute canonical SHA-256 sas3_fingerprint and ignore client-spoofed values'
+    );
     assert.equal(adminLookupLive.json.ticket.status, 'waiting');
 
     // Approve & replace old browserDev1Id via Admin (must NOT penalize user 30d churn!)
@@ -2126,10 +2140,43 @@ async function main() {
     assert.equal(oldRevokedEdRes.status, 403, 'Revoked browser device must immediately get 403 DEVICE_REVOKED');
     assert.equal(oldRevokedEdRes.json.error, 'DEVICE_REVOKED');
 
-    // New TV polls ticket -> receives wrapped_welcome_b64u + session_token + is_vip: true
-    const pollLiveRes = await callWorker(
+    // Unauthenticated & wrong-key polls MUST be rejected without burning ticket or issuing session_token
+    const qBeforeUnauthPoll = d1.queryCount;
+    const unauthPollLiveRes = await callWorker(
       'GET',
       `/api/v1/live-pairing/poll?ticket_code=${liveCode}&device_id=${tvNewId}`
+    );
+    assert.equal(unauthPollLiveRes.status, 401, 'Unsigned live-pairing/poll MUST return 401');
+    assert.equal(unauthPollLiveRes.json.error, 'DEVICE_AUTH_REQUIRED');
+    assert.equal(unauthPollLiveRes.json.session_token, undefined);
+    assert.equal(d1.queryCount - qBeforeUnauthPoll, 0, 'Unsigned live-pairing/poll must perform 0 D1 queries');
+
+    const forgedPollHeaders = await signDevAuthHeaders(
+      foreignKp,
+      'GET',
+      '/api/v1/live-pairing/poll',
+      tvNewId
+    );
+    const forgedPollLiveRes = await callWorker(
+      'GET',
+      `/api/v1/live-pairing/poll?ticket_code=${liveCode}&device_id=${tvNewId}`,
+      { headers: forgedPollHeaders }
+    );
+    assert.equal(forgedPollLiveRes.status, 403, 'Wrong-key live-pairing/poll MUST return 403');
+    assert.equal(forgedPollLiveRes.json.error, 'INVALID_DEVICE_SIGNATURE');
+    assert.equal(forgedPollLiveRes.json.session_token, undefined);
+
+    // New TV polls ticket with valid Ed25519 PoP -> receives wrapped_welcome_b64u + session_token + is_vip: true
+    const tvPollHeaders = await signDevAuthHeaders(
+      tvNewKp,
+      'GET',
+      '/api/v1/live-pairing/poll',
+      tvNewId
+    );
+    const pollLiveRes = await callWorker(
+      'GET',
+      `/api/v1/live-pairing/poll?ticket_code=${liveCode}&device_id=${tvNewId}`,
+      { headers: tvPollHeaders }
     );
     assert.equal(pollLiveRes.status, 200);
     assert.equal(pollLiveRes.json.status, 'approved');
@@ -2869,7 +2916,10 @@ async function main() {
     const lpPoll = await callWorker(
       'GET',
       `/api/v1/live-pairing/poll?ticket_code=${encodeURIComponent(lpTicket)}&device_id=${encodeURIComponent(lpDevId)}`,
-      { ip: '198.51.100.194' }
+      {
+        ip: '198.51.100.194',
+        headers: await signDevAuthHeaders(lpKp, 'GET', '/api/v1/live-pairing/poll', lpDevId),
+      }
     );
     assert.equal(lpPoll.status, 403, 'Revoked device MUST receive 403 DEVICE_REVOKED on live-pairing/poll');
     assert.equal(lpPoll.json.error, 'DEVICE_REVOKED');
@@ -3256,7 +3306,265 @@ async function main() {
       }
     }
 
-    console.log('[PASS] 12. Audit Hardening (welcome/ack, live-pairing re-approve/revoke, recovery PIN guard, quarantine/revoked, pure-browser auth, atomic burn, K2 vault export)');
+    // 12l. Strict K2 Curve Validation (reject small-order X25519 / invalid Ed25519) & Cross-User device_id Hijack Prevention
+    const lowOrderX25519 = bytesToB64u(new Uint8Array(32)); // all-zero X25519 small-order point
+    const badKeyKp = await genEd25519();
+    const badKeyDevId = 'dev_audit_loworder_01';
+    const badKeyBind = await signEncBind(badKeyKp, badKeyDevId, lowOrderX25519);
+    const lowOrderOpenRes = await callWorker('POST', '/api/v1/live-pairing/open', {
+      ip: '198.51.100.215',
+      body: {
+        device_id: badKeyDevId,
+        device_pubkey_b64u: badKeyKp.publicKeyB64u,
+        enc_pub_key: lowOrderX25519,
+        enc_key_sig_b64u: badKeyBind,
+      },
+    });
+    assert.equal(lowOrderOpenRes.status, 400, 'Small-order X25519 pubkey MUST be rejected on live-pairing/open');
+    assert.equal(lowOrderOpenRes.json.error, 'INVALID_ENC_PUBKEY');
+
+    // Cross-user device_id conflict on welcome/claim & club-card/claim MUST return 409 DEVICE_ID_CONFLICT
+    const crossInvTok = await makeClaimToken(415);
+    await callWorker('POST', '/api/v1/admin/welcome-invites', {
+      adminSign: true,
+      body: {
+        invite_id: 'inv_audit_crossdev01',
+        target_user_hash: 'u_audit_other_owner_01',
+        claim_token_hash_b64u: crossInvTok.hashB64u,
+        envelope_b64u: makeGcm02Envelope(1024, 415),
+        role: 'vip',
+        device_tier: 'leaf',
+      },
+    });
+    const crossClaimRes = await callWorker('POST', '/api/v1/welcome/claim', {
+      ip: '198.51.100.216',
+      body: {
+        invite_id: 'inv_audit_crossdev01',
+        claim_token_b64u: crossInvTok.tokenB64u,
+        device_id: victimDevId, // already owned by victim's browser user_hash!
+        device_pubkey_b64u: badKeyKp.publicKeyB64u,
+        enc_pub_key: makeValidX25519Pub(415),
+        enc_key_sig_b64u: await signEncBind(badKeyKp, victimDevId, makeValidX25519Pub(415)),
+      },
+    });
+    assert.equal(crossClaimRes.status, 409, 'Claiming another user device_id on welcome/claim MUST return 409');
+    assert.equal(crossClaimRes.json.error, 'DEVICE_ID_CONFLICT');
+
+    // 12m. Stale tp1s tok.vip MUST NOT survive VIP downgrade or shadow_quarantine
+    const victimRow = sqlite
+      .prepare('SELECT user_hash FROM user_devices WHERE device_id = ?')
+      .get(victimDevId) as { user_hash: string };
+    assert.ok(victimRow && victimRow.user_hash);
+    sqlite
+      .prepare("UPDATE allowed_users SET is_vip = 0, role = 'member' WHERE user_hash = ?")
+      .run(victimRow.user_hash);
+    const downgradedEnvRes = await callWorker('GET', '/api/v1/envelopes/self', {
+      ip: '198.51.100.217',
+      headers: { Authorization: `Bearer ${victimSession}` },
+    });
+    assert.equal(downgradedEnvRes.status, 200);
+    assert.equal(
+      downgradedEnvRes.json.is_vip,
+      false,
+      'Downgraded user MUST immediately lose is_vip even with stale vip:1 tp1s token'
+    );
+    sqlite
+      .prepare("UPDATE allowed_users SET is_vip = 1, status = 'shadow_quarantine' WHERE user_hash = ?")
+      .run(victimRow.user_hash);
+    const quarantinedVipRes = await callWorker('GET', '/api/v1/envelopes/self', {
+      ip: '198.51.100.217',
+      headers: { Authorization: `Bearer ${victimSession}` },
+    });
+    assert.equal(quarantinedVipRes.status, 200);
+    assert.equal(
+      quarantinedVipRes.json.is_vip,
+      false,
+      'shadow_quarantine user MUST NOT receive is_vip: true'
+    );
+    sqlite
+      .prepare("UPDATE allowed_users SET is_vip = 1, status = 'active' WHERE user_hash = ?")
+      .run(victimRow.user_hash);
+
+    // 12n. POST /api/v1/recovery/sync MUST NOT allow wiping part_a/vault_envelope/escrow when omitting pin_token_hash_b64u
+    const wipeVaultWithoutPinField = await callWorker('POST', '/api/v1/recovery/sync', {
+      ip: '198.51.100.218',
+      headers: { Authorization: `Bearer ${victimSession}` },
+      body: {
+        part_a_b64u: '',
+        vault_envelope_b64u: '',
+        escrow_user_key_b64u: '',
+      },
+    });
+    assert.equal(
+      wipeVaultWithoutPinField.status,
+      403,
+      'Wiping PIN-protected recovery vault without current PIN must be rejected even if pin_token_hash_b64u is omitted'
+    );
+    assert.equal(wipeVaultWithoutPinField.json.error, 'INVALID_RECOVERY_PIN');
+    const vaultStillIntact = await callWorker('GET', '/api/v1/recovery/part-a', {
+      ip: '198.51.100.218',
+      headers: {
+        Authorization: `Bearer ${victimSession}`,
+        'X-Recovery-Pin-Token': pinNewTok.tokenB64u,
+      },
+    });
+    assert.equal(vaultStillIntact.status, 200);
+    assert.equal(vaultStillIntact.json.part_a_b64u, auditPartA, 'Recovery part_a must remain intact after blocked wipe');
+
+    // 12o. Revoked device (user_devices.revoked_at ONLY, no device_revocations row) rejected on TMA auth & 403 preserved across community/user-state
+    const revTmaTgId = 998877661;
+    const revTmaUserHash = bytesToB64u(await hmacSha256Bytes(USER_ID_PEPPER, String(revTmaTgId)));
+    const revTmaDevId = 'dev_audit_tma_revoked_01';
+    const revNow = Date.now();
+    sqlite
+      .prepare(
+        "INSERT OR REPLACE INTO allowed_users (user_hash, role, status, is_vip, created_at, updated_at) VALUES (?, 'member', 'active', 0, ?, ?)"
+      )
+      .run(revTmaUserHash, revNow, revNow);
+    sqlite
+      .prepare(
+        "INSERT OR REPLACE INTO user_devices (user_hash, device_id, platform, device_name, device_pubkey_b64u, enc_pub_key, enc_key_sig_b64u, wrapped_user_key_b64u, revoked_at, last_seen_at, created_at) VALUES (?, ?, 'web', 'Old Browser', ?, '', '', '', ?, ?, ?)"
+      )
+      .run(revTmaUserHash, revTmaDevId, badKeyKp.publicKeyB64u, revNow - 1000, revNow - 2000, revNow - 5000);
+    const revInitData1 = await buildSignedInitData(
+      AUTH_BOT_TOKEN,
+      { id: revTmaTgId, first_name: 'RevTest' },
+      Math.floor(Date.now() / 1000) - 5
+    );
+    const revTmaAuthRes = await callWorker('POST', '/api/v1/auth/tma', {
+      ip: '198.51.100.219',
+      headers: { 'X-Telegram-Init-Data': revInitData1, 'X-Device-Id': revTmaDevId },
+      body: { device_id: revTmaDevId },
+    });
+    assert.equal(revTmaAuthRes.status, 403, 'POST /api/v1/auth/tma MUST reject user_devices.revoked_at IS NOT NULL with 403');
+    assert.equal(revTmaAuthRes.json.error, 'DEVICE_REVOKED');
+
+    const revInitData2 = await buildSignedInitData(
+      AUTH_BOT_TOKEN,
+      { id: revTmaTgId, first_name: 'RevTest2' },
+      Math.floor(Date.now() / 1000) - 4
+    );
+    const revProfilesRes = await callWorker('GET', '/api/v1/user/profiles', {
+      ip: '198.51.100.219',
+      headers: { 'X-Telegram-Init-Data': revInitData2, 'X-Device-Id': revTmaDevId },
+    });
+    assert.equal(revProfilesRes.status, 403, 'GET /api/v1/user/profiles MUST return 403 DEVICE_REVOKED for revoked TMA device');
+    assert.equal(revProfilesRes.json.error, 'DEVICE_REVOKED');
+
+    const revWishesRes = await callWorker('GET', '/api/v1/wishes', {
+      ip: '198.51.100.219',
+      headers: { 'X-Telegram-Init-Data': revInitData2, 'X-Device-Id': revTmaDevId },
+    });
+    assert.equal(revWishesRes.status, 403, 'GET /api/v1/wishes MUST return 403 DEVICE_REVOKED for revoked TMA device');
+    assert.equal(revWishesRes.json.error, 'DEVICE_REVOKED');
+
+    const revProgressRes = await callWorker('POST', '/api/v1/user/progress', {
+      ip: '198.51.100.219',
+      headers: { 'X-Telegram-Init-Data': revInitData2, 'X-Device-Id': revTmaDevId },
+      body: { media_id: 'm_100', encrypted_state_b64u: makeGcm02Envelope(4096, 419), key_version: 1 },
+    });
+    assert.equal(revProgressRes.status, 403, 'POST /api/v1/user/progress MUST return 403 DEVICE_REVOKED for revoked TMA device');
+    assert.equal(revProgressRes.json.error, 'DEVICE_REVOKED');
+
+    // 12p. Guest Pass MUST reject wildcard/revoked device_id and revoked owner
+    const gpOwnerHash = 'u_audit_gp_owner_01';
+    const gpToken = 'tpgp_audit_owner_revoke_token_1234567890';
+    const gpTokenHash = bytesToHex(new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(gpToken))));
+    sqlite
+      .prepare(
+        "INSERT OR REPLACE INTO allowed_users (user_hash, role, status, is_vip, created_at, updated_at) VALUES (?, 'member', 'revoked', 0, ?, ?)"
+      )
+      .run(gpOwnerHash, revNow, revNow);
+    sqlite
+      .prepare(
+        "INSERT OR REPLACE INTO guest_passes (pass_id, owner_user_hash, token_hash, device_id, label, wrapped_readonly_app_key_b64u, is_revoked, expires_at, created_at) VALUES ('gp_audit_01', ?, ?, '', 'Test', ?, 0, ?, ?)"
+      )
+      .run(gpOwnerHash, gpTokenHash, makeGcm02Envelope(1024, 420), revNow + 86400000, revNow);
+
+    const gpWildcardRes = await callWorker('POST', '/api/auth/guest-pass', {
+      ip: '198.51.100.220',
+      body: { pass_token: gpToken, device_id: '*' },
+    });
+    assert.equal(gpWildcardRes.status, 400, 'Guest pass MUST reject wildcard device_id');
+
+    const gpRevDevRes = await callWorker('POST', '/api/auth/guest-pass', {
+      ip: '198.51.100.220',
+      body: { pass_token: gpToken, device_id: revTmaDevId },
+    });
+    assert.equal(gpRevDevRes.status, 403, 'Guest pass MUST reject revoked device_id');
+    assert.equal(gpRevDevRes.json.error, 'DEVICE_REVOKED');
+
+    const gpRevOwnerRes = await callWorker('POST', '/api/auth/guest-pass', {
+      ip: '198.51.100.220',
+      body: { pass_token: gpToken, device_id: 'dev_audit_guest_clean_01' },
+    });
+    assert.equal(gpRevOwnerRes.status, 403, 'Guest pass of revoked owner MUST be rejected with 403');
+    assert.equal(gpRevOwnerRes.json.error, 'GUEST_PASS_OWNER_REVOKED');
+    assert.equal(gpRevOwnerRes.json.session_token, undefined);
+
+    // 12q. APK challenge MUST validate safe user_hash and device_id (no wildcard / oversized IDs)
+    const badApkChalWildcard = await callWorker('POST', '/api/v1/auth/apk/challenge', {
+      ip: '198.51.100.221',
+      body: { user_hash: victimRow.user_hash, device_id: '*' },
+    });
+    assert.equal(badApkChalWildcard.status, 400);
+    assert.equal(badApkChalWildcard.json.error, 'INVALID_CHALLENGE_FIELDS');
+    const badApkChalHuge = await callWorker('POST', '/api/v1/auth/apk/challenge', {
+      ip: '198.51.100.221',
+      body: { user_hash: 'x'.repeat(120), device_id: 'dev_valid_01' },
+    });
+    assert.equal(badApkChalHuge.status, 400);
+    assert.equal(badApkChalHuge.json.error, 'INVALID_CHALLENGE_FIELDS');
+
+    // 12r. POST /api/v1/admin/users MUST honor explicit is_vip: false downgrade, clear is_vip on shadow_quarantine, and reject invalid user_hash
+    const badAdminUserRes = await callWorker('POST', '/api/v1/admin/users', {
+      adminSign: true,
+      ip: '198.51.100.222',
+      body: { user_hash: '*', role: 'member', status: 'active' },
+    });
+    assert.equal(badAdminUserRes.status, 400);
+    assert.equal(badAdminUserRes.json.error, 'USER_HASH_OR_TELEGRAM_ID_REQUIRED');
+
+    const adminVipTarget = 'u_audit_vip_downgrade_01';
+    const promoteRes = await callWorker('POST', '/api/v1/admin/users', {
+      adminSign: true,
+      ip: '198.51.100.222',
+      body: { user_hash: adminVipTarget, role: 'member', status: 'active', is_vip: true },
+    });
+    assert.equal(promoteRes.status, 200);
+    assert.equal(promoteRes.json.is_vip, true);
+
+    const downgradeRes = await callWorker('POST', '/api/v1/admin/users', {
+      adminSign: true,
+      ip: '198.51.100.222',
+      body: { user_hash: adminVipTarget, role: 'member', status: 'active', is_vip: false },
+    });
+    assert.equal(downgradeRes.status, 200);
+    assert.equal(downgradeRes.json.is_vip, false);
+    const downgradedDbRow = sqlite
+      .prepare('SELECT is_vip, status FROM allowed_users WHERE user_hash = ?')
+      .get(adminVipTarget) as { is_vip: number; status: string };
+    assert.equal(Number(downgradedDbRow.is_vip), 0, 'Explicit is_vip: false MUST persist is_vip = 0 in D1');
+
+    await callWorker('POST', '/api/v1/admin/users', {
+      adminSign: true,
+      ip: '198.51.100.222',
+      body: { user_hash: adminVipTarget, role: 'trusted', status: 'active', is_vip: true },
+    });
+    const quarantineRes = await callWorker('POST', '/api/v1/admin/users', {
+      adminSign: true,
+      ip: '198.51.100.222',
+      body: { user_hash: adminVipTarget, role: 'trusted', status: 'shadow_quarantine' },
+    });
+    assert.equal(quarantineRes.status, 200);
+    assert.equal(quarantineRes.json.is_vip, false);
+    const quarantinedDbRow = sqlite
+      .prepare('SELECT is_vip, status FROM allowed_users WHERE user_hash = ?')
+      .get(adminVipTarget) as { is_vip: number; status: string };
+    assert.equal(quarantinedDbRow.status, 'shadow_quarantine');
+    assert.equal(Number(quarantinedDbRow.is_vip), 0, 'shadow_quarantine MUST persist is_vip = 0 in D1');
+
+    console.log('[PASS] 12. Audit Hardening (welcome/ack, live-pairing PoP/SAS3/revoke, recovery PIN & vault wipe guard, strict K2 curve & cross-user device_id conflict, VIP/quarantine revocation & admin downgrade, TMA revoked-device & 403 preservation, guest-pass owner/device guard, APK challenge validation)');
     }
   }
 

@@ -97,7 +97,7 @@ async function handleTeleportV20CommunityRequest(request, url, env, _ctx, method
     }
     const caller = await tpV1ResolveAuthenticatedCaller(request, env, rawDb);
     if (!caller) {
-      return tpV1JsonResponse(request, url, env, { ok: false, error: "UNAUTHORIZED" }, 401);
+      return tpV1AuthRejectedResponse(request, url, env);
     }
     if (typeof countD1Subrequest === "function") countD1Subrequest();
     const profRes = caller.is_guest
@@ -152,7 +152,7 @@ async function handleTeleportV20CommunityRequest(request, url, env, _ctx, method
     const body = parsedBody.body;
     const caller = await tpV1ResolveAuthenticatedCaller(request, env, rawDb, body);
     if (!caller) {
-      return tpV1JsonResponse(request, url, env, { ok: false, error: "UNAUTHORIZED" }, 401);
+      return tpV1AuthRejectedResponse(request, url, env);
     }
     if (caller.is_guest) {
       return tpV1JsonResponse(request, url, env, { ok: false, error: "GUEST_WRITE_FORBIDDEN" }, 403);
@@ -249,7 +249,7 @@ async function handleTeleportV20CommunityRequest(request, url, env, _ctx, method
     }
     const caller = await tpV1ResolveAuthenticatedCaller(request, env, rawDb);
     if (!caller) {
-      return tpV1JsonResponse(request, url, env, { ok: false, error: "UNAUTHORIZED" }, 401);
+      return tpV1AuthRejectedResponse(request, url, env);
     }
     if (caller.is_guest) {
       return tpV1JsonResponse(request, url, env, { ok: false, error: "GUEST_WRITE_FORBIDDEN" }, 403);
@@ -295,7 +295,7 @@ async function handleTeleportV20CommunityRequest(request, url, env, _ctx, method
     const body = parsedBody.body;
     const caller = await tpV1ResolveAuthenticatedCaller(request, env, rawDb, body);
     if (!caller) {
-      return tpV1JsonResponse(request, url, env, { ok: false, error: "UNAUTHORIZED" }, 401);
+      return tpV1AuthRejectedResponse(request, url, env);
     }
     if (caller.is_guest) {
       return tpV1JsonResponse(request, url, env, { ok: false, error: "GUEST_WRITE_FORBIDDEN" }, 403);
@@ -387,7 +387,7 @@ async function handleTeleportV20CommunityRequest(request, url, env, _ctx, method
     const body = parsedBody.body;
     const caller = await tpV1ResolveAuthenticatedCaller(request, env, rawDb, body);
     if (!caller) {
-      return tpV1JsonResponse(request, url, env, { ok: false, error: "UNAUTHORIZED" }, 401);
+      return tpV1AuthRejectedResponse(request, url, env);
     }
     if (caller.is_guest) {
       return tpV1JsonResponse(request, url, env, { ok: false, error: "GUEST_WRITE_FORBIDDEN" }, 403);
@@ -414,9 +414,16 @@ async function handleTeleportV20CommunityRequest(request, url, env, _ctx, method
     method === "POST" &&
     (pathname === "/api/auth/guest-pass" || pathname === "/api/v1/auth/guest-pass")
   ) {
-    const rawDb = await tpV1GetReadyDb(env);
-    if (!rawDb) {
-      return tpV1JsonResponse(request, url, env, { ok: false, error: "D1_UNAVAILABLE" }, 503);
+    const ipRl = tpV1CheckIpRateLimit(request, "guest_redeem_ip", 20, 60000);
+    if (!ipRl.ok) {
+      return tpV1JsonResponse(
+        request,
+        url,
+        env,
+        { ok: false, error: "RATE_LIMITED", retry_after_ms: ipRl.retryAfterSec * 1000 },
+        429,
+        { "Retry-After": String(ipRl.retryAfterSec) }
+      );
     }
     const parsedBody = await tpV1ReadJsonBodyLimited(request);
     if (!parsedBody.ok) {
@@ -431,7 +438,12 @@ async function handleTeleportV20CommunityRequest(request, url, env, _ctx, method
     const body = parsedBody.body;
     const passToken = String(body?.pass_token || "").trim();
     const deviceId = String(body?.device_id || "").trim();
-    if (!passToken.startsWith("tpgp_") || passToken.length < 20 || !tpV1IsValidSafeId(deviceId)) {
+    if (
+      !passToken.startsWith("tpgp_") ||
+      passToken.length < 20 ||
+      !tpV1IsValidSafeId(deviceId) ||
+      deviceId === "*"
+    ) {
       return tpV1JsonResponse(
         request,
         url,
@@ -451,12 +463,36 @@ async function handleTeleportV20CommunityRequest(request, url, env, _ctx, method
         { "Retry-After": String(gpRl.retryAfterSec) }
       );
     }
+    const rawDb = await tpV1GetReadyDb(env);
+    if (!rawDb) {
+      return tpV1JsonResponse(request, url, env, { ok: false, error: "D1_UNAVAILABLE" }, 503);
+    }
+    const isGuestDevRevoked =
+      typeof tpK2IsDeviceRevokedAny === "function"
+        ? await tpK2IsDeviceRevokedAny(rawDb, deviceId)
+        : typeof tpV14IsDeviceRevoked === "function"
+          ? await tpV14IsDeviceRevoked(rawDb, deviceId)
+          : false;
+    if (isGuestDevRevoked) {
+      return tpV1JsonResponse(
+        request,
+        url,
+        env,
+        {
+          ok: false,
+          error: "DEVICE_REVOKED",
+          device_revoked: true,
+          detail: "Dieses Gerät wurde abgemeldet.",
+        },
+        403
+      );
+    }
     const tokenHash = await tpV1Sha256Hex(passToken);
     const now = Date.now();
     if (typeof countD1Subrequest === "function") countD1Subrequest();
     const gpRow = await rawDb
       .prepare(
-        "SELECT pass_id, owner_user_hash, device_id, label, wrapped_readonly_app_key_b64u, is_revoked, expires_at FROM guest_passes WHERE token_hash = ?1"
+        "SELECT gp.pass_id, gp.owner_user_hash, gp.device_id, gp.label, gp.wrapped_readonly_app_key_b64u, gp.is_revoked, gp.expires_at, u.status AS owner_status FROM guest_passes gp LEFT JOIN allowed_users u ON u.user_hash = gp.owner_user_hash WHERE gp.token_hash = ?1"
       )
       .bind(tokenHash)
       .first();
@@ -467,6 +503,15 @@ async function handleTeleportV20CommunityRequest(request, url, env, _ctx, method
         env,
         { ok: false, error: "INVALID_OR_EXPIRED_GUEST_PASS" },
         401
+      );
+    }
+    if (String(gpRow.owner_status || "") !== "active") {
+      return tpV1JsonResponse(
+        request,
+        url,
+        env,
+        { ok: false, error: "GUEST_PASS_OWNER_REVOKED" },
+        403
       );
     }
     const boundDeviceId = String(gpRow.device_id || "").trim();
@@ -537,7 +582,7 @@ async function handleTeleportV20CommunityRequest(request, url, env, _ctx, method
     if (method === "GET") {
       const caller = await tpV1ResolveAuthenticatedCaller(request, env, rawDb);
       if (!caller) {
-        return tpV1JsonResponse(request, url, env, { ok: false, error: "UNAUTHORIZED" }, 401);
+        return tpV1AuthRejectedResponse(request, url, env);
       }
       const filterStatus = String(url.searchParams.get("status") || "open").trim();
       if (typeof countD1Subrequest === "function") countD1Subrequest();
@@ -577,7 +622,7 @@ async function handleTeleportV20CommunityRequest(request, url, env, _ctx, method
     const body = parsedBody.body;
     const caller = await tpV1ResolveAuthenticatedCaller(request, env, rawDb, body);
     if (!caller) {
-      return tpV1JsonResponse(request, url, env, { ok: false, error: "UNAUTHORIZED" }, 401);
+      return tpV1AuthRejectedResponse(request, url, env);
     }
     if (caller.is_guest) {
       return tpV1JsonResponse(request, url, env, { ok: false, error: "GUEST_WRITE_FORBIDDEN" }, 403);

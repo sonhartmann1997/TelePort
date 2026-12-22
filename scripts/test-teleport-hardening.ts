@@ -8217,10 +8217,11 @@ async function testItem20LongTermStabilityFskEpochLruDedup(): Promise<void> {
 
   assert.ok(
     coreSrc.includes('if (age === null) {') &&
-      coreSrc.includes('tpHeaderProfileBadgeBtn') &&
+      coreSrc.includes('tpSidebarProfileBadgeBtn') &&
+      coreSrc.includes('sidebarFskSubGuardBtn') &&
       coreSrc.includes('tpProfilePinModalOverlay') &&
       coreSrc.includes('FSK-PIN vergessen? (Wiederherstellungs-Hinweis)'),
-    '08c-3 must include Fail-Closed FSK ? guard, header profile badge, PIN modal, and recovery hint'
+    '08c must include Fail-Closed FSK ? guard, sidebar FSK-Schutz button, FSK subpanel guard, PIN modal, and recovery hint'
   );
   assert.ok(
     stageSrc.includes('abortKidsBlockedDetailClient') &&

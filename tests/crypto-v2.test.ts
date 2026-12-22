@@ -77,6 +77,7 @@ import {
   utf8ToBytes,
   validateSlabExtents,
   verifyKeyCheckValue,
+  verifyDeviceEncKeyBindSigAny,
   verifyR2SnapshotManifest,
   verifySlabHeader8KiB,
   verifySlabSlot1MiB,
@@ -1449,6 +1450,66 @@ async function testK2_R2SnapshotPathsAndManifestSig(): Promise<void> {
   );
 }
 
+async function testAudit_VerifyDeviceEncKeyBindSigAny(): Promise<void> {
+  const devEdPriv = new Uint8Array(32).map((_, i) => ((0x21 + i * 7) & 0xff) || 1);
+  const devEdPub = bytesToBase64Url(deriveEd25519PublicKeyRaw(devEdPriv));
+  const devXPriv = new Uint8Array(32).map((_, i) => ((0x61 + i * 11) & 0xff) || 3);
+  const devXPub = bytesToBase64Url(deriveX25519PublicKeyRaw(devXPriv));
+  const deviceId = 'dev_bind_dual_001';
+
+  const sigV14 = bytesToBase64Url(
+    ed25519SignRaw(devEdPriv, utf8ToBytes(`TP_ENC_BIND:${deviceId}:${devXPub}`))
+  );
+  const sigK2 = bytesToBase64Url(
+    ed25519SignRaw(devEdPriv, utf8ToBytes(`TP_ENC_BIND\n${deviceId}\n${devXPub}\n${devEdPub}`))
+  );
+
+  assert.equal(
+    verifyDeviceEncKeyBindSigAny({
+      deviceId,
+      devicePubKeyB64u: devEdPub,
+      deviceEncPubKeyB64u: devXPub,
+      encKeySigB64u: sigV14,
+    }),
+    true,
+    'verifyDeviceEncKeyBindSigAny must accept canonical V1.4 colon bind signature'
+  );
+  assert.equal(
+    verifyDeviceEncKeyBindSigAny({
+      deviceId,
+      devicePubKeyB64u: devEdPub,
+      deviceEncPubKeyB64u: devXPub,
+      encKeySigB64u: sigK2,
+    }),
+    true,
+    'verifyDeviceEncKeyBindSigAny must accept canonical K2 3-part bind signature'
+  );
+  assert.equal(
+    verifyDeviceEncKeyBindSigAny({
+      deviceId: 'dev_wrong_id',
+      devicePubKeyB64u: devEdPub,
+      deviceEncPubKeyB64u: devXPub,
+      encKeySigB64u: sigK2,
+    }),
+    false,
+    'verifyDeviceEncKeyBindSigAny must reject mismatched device_id'
+  );
+  const lowOrderX = bytesToBase64Url(new Uint8Array(32));
+  const lowOrderSig = bytesToBase64Url(
+    ed25519SignRaw(devEdPriv, utf8ToBytes(`TP_ENC_BIND\n${deviceId}\n${lowOrderX}\n${devEdPub}`))
+  );
+  assert.equal(
+    verifyDeviceEncKeyBindSigAny({
+      deviceId,
+      devicePubKeyB64u: devEdPub,
+      deviceEncPubKeyB64u: lowOrderX,
+      encKeySigB64u: lowOrderSig,
+    }),
+    false,
+    'verifyDeviceEncKeyBindSigAny must reject small-order X25519 enc_pub_key'
+  );
+}
+
 async function main(): Promise<void> {
   await testVectorA_Ctr200MiB();
   await testVectorB_CtrV2_5GiB();
@@ -1462,6 +1523,7 @@ async function main(): Promise<void> {
   await testK1_VisualSas3Determinism();
   await testK1_RecoverySplitEscrowAndClubCard();
   await testK2_R2SnapshotPathsAndManifestSig();
+  await testAudit_VerifyDeviceEncKeyBindSigAny();
   console.log(
     'PASS: TelePort V1.4-Final + K1/K2 JS/WebCrypto Golden Test Vectors A-J, Welcome-Envelope V1, KeyringMap, Visual SAS-3, Recovery 2-of-2, X25519 Escrow, VIP Club Card & 0-Worker-R2 Snapshot Crypto'
   );

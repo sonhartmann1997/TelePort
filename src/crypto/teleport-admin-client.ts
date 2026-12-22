@@ -20,6 +20,7 @@ import {
   assertRawKeyBytes32,
   assertValidContractId,
   deriveDevicePsk,
+  verifyDeviceEncKeyBindSigAny,
   wrapKeyEnvelopeV2,
 } from './teleport-crypto-v2';
 import type { TelePortClientKeyring } from './teleport-keyring';
@@ -971,12 +972,19 @@ export class TelePortAdminClient {
     for (const dev of rawDevices) {
       if (!dev || !dev.user_hash || !dev.device_id || dev.status !== 'active') continue;
 
-      const sigOk = verifyDeviceEncKeyBind(
-        dev.device_pubkey_b64u,
-        dev.device_id,
-        dev.enc_pub_key,
-        dev.enc_key_sig_b64u
-      );
+      const sigOk =
+        verifyDeviceEncKeyBindSigAny({
+          deviceId: dev.device_id,
+          devicePubKeyB64u: dev.device_pubkey_b64u,
+          deviceEncPubKeyB64u: dev.enc_pub_key,
+          encKeySigB64u: dev.enc_key_sig_b64u,
+        }) ||
+        verifyDeviceEncKeyBind(
+          dev.device_pubkey_b64u,
+          dev.device_id,
+          dev.enc_pub_key,
+          dev.enc_key_sig_b64u
+        );
       if (!sigOk) {
         invalidSignatures.push({
           user_hash: dev.user_hash,

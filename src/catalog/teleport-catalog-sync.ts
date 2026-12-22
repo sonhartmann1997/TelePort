@@ -3812,7 +3812,11 @@ export class TelePortCatalogSyncEngine {
   // 4. Event-Only Watch Progress & Watchlist (E2E + OCC + 409 LWW-Merge)
   // --------------------------------------------------------------------------
 
-  private buildSyncAuthHeaders(extra: Record<string, string> = {}): Record<string, string> {
+  private buildSyncAuthHeaders(
+    extra: Record<string, string> = {},
+    method?: string,
+    pathname?: string
+  ): Record<string, string> {
     const headers: Record<string, string> = {
       'Content-Type': 'application/json',
       Accept: 'application/json',
@@ -3826,6 +3830,17 @@ export class TelePortCatalogSyncEngine {
     const devId = this.keyring.getDeviceId();
     if (devId) {
       headers['X-Device-Id'] = devId;
+    }
+    if (method && pathname) {
+      const devAuthHdrs = this.keyring.buildPureBrowserDeviceAuthHeaders(method, pathname);
+      if (devAuthHdrs) {
+        headers['X-Device-Id'] = devAuthHdrs['X-Device-Id'];
+        headers['X-TP-Timestamp'] = devAuthHdrs['X-TP-Timestamp'];
+        headers['X-TP-Signature'] = devAuthHdrs['X-TP-Signature'];
+        if (devAuthHdrs['X-TP-User-Hash']) {
+          headers['X-TP-User-Hash'] = devAuthHdrs['X-TP-User-Hash'];
+        }
+      }
     }
     if (typeof window !== 'undefined') {
       const tgWin = window as unknown as { Telegram?: { WebApp?: { initData?: string } } };
@@ -4161,11 +4176,13 @@ export class TelePortCatalogSyncEngine {
     if (this.workerReachable === false || this.isLocalZeroWorkerEnvironment()) return;
     if (!this.keyring.hasUserPrivateKey() || !this.keyring.getMeta().user_hash) return;
 
-    const headersBase = this.buildSyncAuthHeaders();
-
+    let progressHeadersBase: Record<string, string> | null = null;
     for (const rec of this.progressMap.values()) {
       if (!rec.dirty) continue;
       if (rec.pending_encrypted_b64u && rec.pending_key_version) {
+        if (!progressHeadersBase) {
+          progressHeadersBase = this.buildSyncAuthHeaders({}, 'POST', '/api/user/progress');
+        }
         const body = JSON.stringify({
           profile_id: rec.profile_id,
           media_id: rec.media_id,
@@ -4180,7 +4197,7 @@ export class TelePortCatalogSyncEngine {
           void fetch('/api/user/progress', {
             method: 'POST',
             headers: {
-              ...headersBase,
+              ...progressHeadersBase,
               'X-Idempotency-Key': rec.idempotency_key || generateIdempotencyKey(),
             },
             body,
@@ -4192,9 +4209,13 @@ export class TelePortCatalogSyncEngine {
       }
     }
 
+    let watchlistHeadersBase: Record<string, string> | null = null;
     for (const wl of this.watchlistMap.values()) {
       if (!wl.dirty) continue;
       if (wl.pending_encrypted_b64u && wl.pending_key_version) {
+        if (!watchlistHeadersBase) {
+          watchlistHeadersBase = this.buildSyncAuthHeaders({}, 'POST', '/api/user/watchlist');
+        }
         const body = JSON.stringify({
           profile_id: wl.profile_id,
           media_id: wl.media_id,
@@ -4208,7 +4229,7 @@ export class TelePortCatalogSyncEngine {
           void fetch('/api/user/watchlist', {
             method: 'POST',
             headers: {
-              ...headersBase,
+              ...watchlistHeadersBase,
               'X-Idempotency-Key': wl.idempotency_key || generateIdempotencyKey(),
             },
             body,

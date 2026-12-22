@@ -3845,64 +3845,77 @@
       }
 
       // -------------------------------------------------------------------------
-      // HEADER PROFIL-BADGE (sofort im #topUnifiedBar erkennbar, Touch/D-Pad >=44px)
+      // SIDEBAR PROFIL- & FSK-SCHUTZ-STATUS (im linken Menü statt in der Topbar)
       // -------------------------------------------------------------------------
-      function ensureHeaderProfileBadgeMountedClient() {
-        const topBar = document.getElementById("topUnifiedBar");
-        if (!topBar) return null;
-        let btn = document.getElementById("tpHeaderProfileBadgeBtn");
-        if (!btn) {
-          btn = tpElClient("button", {
-            type: "button",
-            id: "tpHeaderProfileBadgeBtn",
-            className: "btn tp-header-profile-badge-btn",
-            style: "min-height:44px;min-width:44px;display:inline-flex;align-items:center;gap:6px;white-space:nowrap;flex-shrink:0;padding:0 11px;font-weight:700;font-size:12.5px",
-            onClick: () => openHouseholdProfilePinModalClient({ mode: "auto" })
-          });
-          const wishlistBtn = document.getElementById("navBtnWishlist");
-          if (wishlistBtn && wishlistBtn.parentNode === topBar) {
-            topBar.insertBefore(btn, wishlistBtn);
-          } else {
-            topBar.appendChild(btn);
-          }
+      function openSidebarFskProtectionModalClient() {
+        if (typeof closeFilterSidebar === "function") {
+          try { closeFilterSidebar(true); } catch (_e) {}
         }
-        return btn;
+        openHouseholdProfilePinModalClient({
+          mode: "auto",
+          returnFocusId: "sidebarToggleBtn"
+        });
+      }
+
+      function ensureHeaderProfileBadgeMountedClient() {
+        // Legacy-Topbar-Button entfernen, damit #topUnifiedBar frei bleibt
+        const legacyTopBtn = document.getElementById("tpHeaderProfileBadgeBtn");
+        if (legacyTopBtn && legacyTopBtn.parentNode) {
+          legacyTopBtn.parentNode.removeChild(legacyTopBtn);
+        }
+        return document.getElementById("tpSidebarProfileBadgeBtn") || document.getElementById("sidebarToggleBtn");
       }
 
       function updateHeaderProfileBadgeDomClient() {
-        const btn = ensureHeaderProfileBadgeMountedClient();
-        if (!btn) return;
+        ensureHeaderProfileBadgeMountedClient();
         const isKids = isKidsProfileActiveClient();
         const maxFsk = getActiveProfileMaxFskClient();
         const hasPin = hasHouseholdFskPinConfiguredClient();
-        btn.classList.toggle("is-kids-profile", isKids);
-        btn.setAttribute("data-active-profile", isKids ? "kids" : "standard");
-        if (isKids) {
-          btn.style.background = "linear-gradient(135deg, rgba(16, 185, 129, 0.24), rgba(14, 165, 233, 0.22))";
-          btn.style.borderColor = "rgba(52, 211, 153, 0.65)";
-          btn.style.color = "#a7f3d0";
-          btn.title = "Aktives Profil: Kinder (bis FSK " + maxFsk + ", FSK 16/18 & FSK ? gesperrt) – zum Wechseln tippen";
-          btn.setAttribute("aria-label", "Aktives Profil: Kinder bis FSK " + maxFsk + ". Zum Profilwechsel tippen.");
-          btn.replaceChildren(
-            tpElClient("span", { className: "top-btn-icon", style: "display:inline-flex;align-items:center" }, [
-              tpUiIcoNodeClient("shield", "ui-ico")
+
+        // Dezenter 0px-Statusindikator direkt am ☰-Menü-Button (nur bei aktivem Kinder-Profil sichtbar)
+        const sbToggleBtn = document.getElementById("sidebarToggleBtn");
+        if (sbToggleBtn) {
+          sbToggleBtn.classList.toggle("is-kids-profile", isKids);
+          sbToggleBtn.setAttribute("data-active-profile", isKids ? "kids" : "standard");
+          if (typeof syncTopBarFilterIndicatorsClient === "function") {
+            try { syncTopBarFilterIndicatorsClient(); } catch (_e) {}
+          }
+        }
+
+        // Live-Sync des FSK-Schutz-Buttons im linken Menü (#tpSidebarProfileBadgeBtn)
+        const sbProfileBtn = document.getElementById("tpSidebarProfileBadgeBtn");
+        if (sbProfileBtn) {
+          sbProfileBtn.classList.toggle("is-kids", isKids);
+          sbProfileBtn.classList.toggle("has-pin", !isKids && hasPin);
+          sbProfileBtn.classList.toggle("is-standard", !isKids && !hasPin);
+          sbProfileBtn.setAttribute("data-active-profile", isKids ? "kids" : "standard");
+          const labelText = isKids
+            ? ("FSK-Schutz · Kinder (≤ FSK " + maxFsk + ")")
+            : (hasPin ? "FSK-Schutz · Standard" : "FSK-Schutz");
+          const titleText = isKids
+            ? ("Aktives Profil: Kinder (bis FSK " + maxFsk + ", FSK 16/18 & FSK ? gesperrt) – zum Wechseln tippen")
+            : (hasPin
+                ? "Aktives Profil: Standard (FSK-PIN aktiv) – zum Kinder-Profil wechseln"
+                : "Aktives Profil: Standard – Kinder-Profil & FSK-PIN einrichten");
+          sbProfileBtn.title = titleText;
+          sbProfileBtn.setAttribute("aria-label", titleText);
+          const ctaChildren = isKids
+            ? [
+                tpElClient("span", { style: "display:inline-block;width:6px;height:6px;border-radius:999px;background:#34d399;flex-shrink:0" }),
+                "Aktiv"
+              ]
+            : [hasPin ? "PIN bereit" : "Einrichten"];
+          sbProfileBtn.replaceChildren(
+            tpElClient("span", { style: "display:inline-flex;align-items:center;gap:7px;min-width:0;overflow:hidden;text-overflow:ellipsis" }, [
+              tpUiIcoNodeClient("shield", "ui-ico-sm"),
+              tpElClient("span", { style: "overflow:hidden;text-overflow:ellipsis;white-space:nowrap", text: labelText })
             ]),
-            tpElClient("span", { className: "top-btn-label", text: "Kinder · FSK " + maxFsk })
+            tpElClient("span", { className: "sidebar-profile-cta" }, ctaChildren)
           );
-        } else {
-          btn.style.background = "";
-          btn.style.borderColor = hasPin ? "rgba(56, 189, 248, 0.42)" : "";
-          btn.style.color = "";
-          btn.title = hasPin
-            ? "Aktives Profil: Standard (FSK-PIN aktiv) – zum Kinder-Profil wechseln"
-            : "Aktives Profil: Standard – Kinder-Profil & FSK-PIN einrichten";
-          btn.setAttribute("aria-label", "Aktives Profil: Standard. Zum Profilwechsel oder zur FSK-PIN-Einrichtung tippen.");
-          btn.replaceChildren(
-            tpElClient("span", { className: "top-btn-icon", style: "display:inline-flex;align-items:center" }, [
-              tpUiIcoNodeClient("user", "ui-ico")
-            ]),
-            tpElClient("span", { className: "top-btn-label", text: "Standard" })
-          );
+        }
+
+        if (typeof state !== "undefined" && state && state.sidebarOpen && typeof renderFilterSidebarContent === "function") {
+          try { renderFilterSidebarContent(false); } catch (_e) {}
         }
         if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
           invalidateSpatialVisibleFocusablesCache();
@@ -3928,8 +3941,12 @@
         if (typeof syncTelegramBackButtonClient === "function") {
           syncTelegramBackButtonClient();
         }
-        const ret = _tpPinModalReturnFocusEl;
+        let ret = _tpPinModalReturnFocusEl;
         _tpPinModalReturnFocusEl = null;
+        const sbDrawer = document.getElementById("filterSidebarDrawer");
+        if (ret && sbDrawer && sbDrawer.contains(ret) && !sbDrawer.classList.contains("open")) {
+          ret = document.getElementById("sidebarToggleBtn");
+        }
         if (restoreFocus && ret && ret.isConnected) {
           setTimeout(() => {
             if (typeof shouldUseAutoSpatialFocusClient === "function" && shouldUseAutoSpatialFocusClient() && typeof jumpSpatialFocus === "function") {
@@ -3944,9 +3961,12 @@
       function openHouseholdProfilePinModalClient(options) {
         const opts = (options && typeof options === "object") ? options : {};
         closeHouseholdProfilePinModalClient(false);
-        const curFocus = (typeof currentSpatialEl !== "undefined" && currentSpatialEl && currentSpatialEl.isConnected)
-          ? currentSpatialEl
-          : (document.activeElement && document.activeElement !== document.body ? document.activeElement : null);
+        const explicitReturnEl = opts.returnFocusId ? document.getElementById(String(opts.returnFocusId)) : null;
+        const curFocus = explicitReturnEl || (
+          (typeof currentSpatialEl !== "undefined" && currentSpatialEl && currentSpatialEl.isConnected)
+            ? currentSpatialEl
+            : (document.activeElement && document.activeElement !== document.body ? document.activeElement : null)
+        );
         _tpPinModalReturnFocusEl = curFocus;
 
         const st = loadHouseholdProfileStateClient();
@@ -4497,6 +4517,7 @@
         window.isKidsProfileActiveClient = isKidsProfileActiveClient;
         window.getActiveProfileMaxFskClient = getActiveProfileMaxFskClient;
         window.getActiveProfileCacheTagClient = getActiveProfileCacheTagClient;
+        window.hasHouseholdFskPinConfiguredClient = hasHouseholdFskPinConfiguredClient;
         window.parseStrictFskAgeClient = parseStrictFskAgeClient;
         window.resolveFskAgeForMediaClient = resolveFskAgeForMediaClient;
         window.isMediaAllowedByActiveProfileClient = isMediaAllowedByActiveProfileClient;
@@ -4508,6 +4529,7 @@
         window.notifyKidsProfileBlockedMediaClient = notifyKidsProfileBlockedMediaClient;
         window.enforceActiveProfileOnCurrentViewClient = enforceActiveProfileOnCurrentViewClient;
         window.updateHeaderProfileBadgeDomClient = updateHeaderProfileBadgeDomClient;
+        window.openSidebarFskProtectionModalClient = openSidebarFskProtectionModalClient;
         window.openHouseholdProfilePinModalClient = openHouseholdProfilePinModalClient;
         window.closeHouseholdProfilePinModalClient = closeHouseholdProfilePinModalClient;
       }
