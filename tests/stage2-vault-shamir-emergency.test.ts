@@ -183,7 +183,7 @@ async function runTests() {
   console.log('[PASS] 2. Signed Emergency DB (catalog.tpdb.bin) roundtrip, Verify-before-Decrypt & rollback verified');
 
   // 3. Worker Vault Export/Restore & Beacon Config
-  const workerMod = await import(path.join(REPO_ROOT, 'worker.js'));
+  const workerMod = await import(path.join(REPO_ROOT, 'build', 'worker.js'));
   const worker = workerMod.default;
   const sqlite = new DatabaseSync(':memory:');
   const db = createSqliteD1Shim(sqlite);

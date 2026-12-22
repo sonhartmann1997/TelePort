@@ -82,7 +82,7 @@ function buildSignedTelegramInitData(botToken: string, tgUserId: string): string
 }
 
 async function runTests() {
-  const workerMod = await import(path.join(REPO_ROOT, 'worker.js'));
+  const workerMod = await import(path.join(REPO_ROOT, 'build', 'worker.js'));
   const worker = workerMod.default;
   const sqlite = new DatabaseSync(':memory:');
   const db = createSqliteD1Shim(sqlite);

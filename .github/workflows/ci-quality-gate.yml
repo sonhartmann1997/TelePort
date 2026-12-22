@@ -89,11 +89,11 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          test -f worker.js
-          GZIP_BYTES="$(gzip -c worker.js | wc -c | tr -d '[:space:]')"
-          echo "worker.js gzip size: ${GZIP_BYTES} bytes (limit: < 1000000)"
+          test -f build/worker.js
+          GZIP_BYTES="$(gzip -c build/worker.js | wc -c | tr -d '[:space:]')"
+          echo "build/worker.js gzip size: ${GZIP_BYTES} bytes (limit: < 1000000)"
           if [ "$GZIP_BYTES" -ge 1000000 ]; then
-            echo "::error::worker.js gzip size (${GZIP_BYTES} B) exceeds 1000000 bytes limit!"
+            echo "::error::build/worker.js gzip size (${GZIP_BYTES} B) exceeds 1000000 bytes limit!"
             exit 1
           fi
           test -f dist/sw.js

@@ -139,7 +139,7 @@ async function signAdminHeaders(
 }
 
 async function runTests() {
-  const workerMod = await import(path.join(REPO_ROOT, 'worker.js'));
+  const workerMod = await import(path.join(REPO_ROOT, 'build', 'worker.js'));
   const worker = workerMod.default;
   const sqlite = new DatabaseSync(':memory:');
   const db = createCountingSqliteD1Shim(sqlite);

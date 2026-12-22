@@ -5596,7 +5596,8 @@
         stopDeviceOnboardingTimersClient();
         const mount = document.getElementById("tpStatusAmpelBannerMount");
         if (mount) tpClearElClient(mount);
-        if (document.body) document.body.classList.remove("tp-onboarding-card-visible");
+        if (typeof _tpK3OnboardingState === "object" && _tpK3OnboardingState) _tpK3OnboardingState.expanded = false;
+        if (document.body) document.body.classList.remove("tp-onboarding-card-visible", "tp-k3-sheet-open");
         if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
           invalidateSpatialVisibleFocusablesCache();
         }
@@ -7661,6 +7662,8 @@
       // K3: PURE-DOM VIP-WILLKOMMENSKARTE, 2-WEGE-START, 3-SYMBOL-SAS & ★ VIP BADGE
       // =========================================================================
       const _tpK3OnboardingState = {
+        expanded: false,
+        activeTab: "",
         busy: false,
         codeValue: "",
         feedback: "",
@@ -7747,6 +7750,15 @@
           }
           _tpK3OnboardingState.liveTicket = null;
           _tpK3OnboardingState.liveStatusText = "";
+          if (typeof refreshTeleportStatusAmpelBannerClient === "function") {
+            refreshTeleportStatusAmpelBannerClient();
+          }
+          return true;
+        }
+        if (_tpK3OnboardingState.expanded) {
+          _tpK3OnboardingState.expanded = false;
+          _tpK3OnboardingState.feedback = "";
+          _tpK3OnboardingState.feedbackKind = "";
           if (typeof refreshTeleportStatusAmpelBannerClient === "function") {
             refreshTeleportStatusAmpelBannerClient();
           }
@@ -8107,10 +8119,39 @@
         if (window.TelePortNative) return null;
         const pendingMagic = typeof kr.getPendingMagicLink === "function" ? kr.getPendingMagicLink() : null;
         const hasKeyReady = Boolean(st && st.keyReady);
-        if (!pendingMagic && hasKeyReady) return null;
-        if (!pendingMagic && window._tpStatusBannerDismissed) return null;
+        if (!pendingMagic && hasKeyReady) {
+          _tpK3OnboardingState.expanded = false;
+          return null;
+        }
+        if (!pendingMagic && window._tpStatusBannerDismissed) {
+          _tpK3OnboardingState.expanded = false;
+          return null;
+        }
 
-        // 1. Magic-Link / Clubkarte Willkommenskarte (niemals blind beim Laden einlösen!)
+        const isTv = Boolean(
+          (document.body && document.body.getAttribute("data-device") === "tv") ||
+          (typeof window.isCurrentDeviceTvModeClient === "function" && window.isCurrentDeviceTvModeClient())
+        );
+
+        const wrapInFixedSheetBackdrop = (cardEl, canDismissBackdrop) => {
+          const backdrop = tpElClient("div", {
+            "id": "tpK3SheetBackdrop",
+            "class": "tp-k3-sheet-backdrop",
+            "role": "dialog",
+            "aria-modal": "true",
+            "aria-label": pendingMagic ? "VIP-Einladung" : "TelePort freischalten"
+          }, [cardEl]);
+          if (canDismissBackdrop) {
+            backdrop.addEventListener("click", (ev) => {
+              if (ev.target === backdrop) {
+                handleK3OnboardingBackActionClient();
+              }
+            });
+          }
+          return backdrop;
+        };
+
+        // 1. Magic-Link / Clubkarte Willkommenskarte (zentriertes Obsidian-Glas-Sheet, verschiebt niemals den Hero-Slider!)
         if (pendingMagic) {
           const inAppInfo = typeof kr.detectInAppBrowser === "function"
             ? kr.detectInAppBrowser()
@@ -8119,22 +8160,19 @@
           const magicHeader = tpElClient("div", { "class": "tp-k3-header-bar" }, [
             tpElClient("div", { "class": "tp-k3-brand-lockup" }, [
               tpElClient("div", { "class": "tp-k3-crest is-vip", "aria-hidden": "true" }, [
-                buildK3IconSvgClient("vault", 24)
+                buildK3IconSvgClient("vault", 20)
               ]),
               tpElClient("div", { "class": "tp-k3-title-block" }, [
                 tpElClient("div", { "class": "tp-k3-kicker-line" }, [
                   tpElClient("span", { "class": "tp-k3-welcome-badge" }, ["★ VIP"]),
-                  tpElClient("span", { "class": "tp-k3-kicker-accent is-vip" }, ["Persönliche Einladung · Zero-Knowledge"])
+                  tpElClient("span", { "class": "tp-k3-kicker-accent is-vip" }, ["Persönliche Einladung"])
                 ]),
                 tpElClient("h2", { "class": "tp-k3-title" }, ["Du wurdest als ★ VIP zu TelePort eingeladen"])
               ])
             ])
           ]);
 
-          const cardChildren = [
-            magicHeader,
-            buildK3StatusStripNodeClient(st, { isMagic: true })
-          ];
+          const cardChildren = [magicHeader];
 
           if (inAppInfo && inAppInfo.isDisposableInApp) {
             cardChildren.push(
@@ -8148,7 +8186,7 @@
           } else {
             cardChildren.push(
               tpElClient("p", { "class": "tp-k3-subtitle" }, [
-                "Tippe unten auf den Button, um dein privates VIP-Kino sofort und dauerhaft auf diesem Gerät zu aktivieren."
+                "Tippe unten auf den Button, um dein privates VIP-Kino direkt auf diesem Gerät zu aktivieren."
               ])
             );
             const tofuNode = buildK3TofuCompareNodeClient();
@@ -8158,7 +8196,7 @@
               const startBtn = tpElClient("button", {
                 "type": "button",
                 "id": "tpK3MagicStartBtn",
-                "class": "tp-k3-primary-btn"
+                "class": "tp-k3-primary-btn is-full"
               }, [_tpK3OnboardingState.busy ? "Aktiviere dein VIP-Kino…" : "Mein VIP-Kino jetzt starten"]);
               startBtn.disabled = Boolean(_tpK3OnboardingState.busy);
               startBtn.addEventListener("click", () => {
@@ -8180,215 +8218,295 @@
               tpElClient("span", null, ["Fernbedienung: Pfeiltasten zum Wählen · OK zum Bestätigen"])
             ])
           );
-          return tpElClient("section", {
+          const welcomeCard = tpElClient("section", {
             "id": "tpK3VipOnboardingCard",
-            "class": "tp-k3-onboard-card tp-k3-welcome-card",
+            "class": "tp-k3-onboard-card tp-k3-welcome-card is-sheet",
             "aria-label": "VIP-Einladung"
           }, cardChildren);
+          return wrapInFixedSheetBackdrop(welcomeCard, false);
         }
 
-        // 2. Cinema Key-Import & Live-Status Konsole: 1 Bildschirm, 2 klare Wege (TV-first auf Fire TV / Android TV)
-        const statusBtn = tpElClient("button", {
-          "type": "button",
-          "id": "tpK3StatusBtn",
-          "class": "tp-k3-util-btn",
-          "title": "Vollständigen System- und Verbindungsstatus öffnen"
-        }, [buildK3IconSvgClient("status", 15), tpElClient("span", null, ["Status"])]);
-        statusBtn.addEventListener("click", () => {
-          if (typeof loadSettingsView === "function") loadSettingsView();
-        });
+        // 2. Standard-Ansicht auf der Hauptseite: Ultra-dezente, einzeilige Floating-Glas-Leiste (0px Layout-Shift, Hero-Slider bleibt 100% intakt!)
+        const shouldShowSheet = Boolean(
+          _tpK3OnboardingState.expanded ||
+          _tpK3OnboardingState.liveTicket ||
+          _tpK3OnboardingState.tofuCompare
+        );
 
-        const keyringBtn = tpElClient("button", {
-          "type": "button",
-          "id": "tpK3KeyringBtn",
-          "class": "tp-k3-util-btn",
-          "title": "Keyring-Verwaltung und Geräte-Schlüssel öffnen"
-        }, [buildK3IconSvgClient("key", 15), tpElClient("span", null, ["Keyring"])]);
-        keyringBtn.addEventListener("click", () => {
-          if (typeof openTeleportKeySetupDirectClient === "function") openTeleportKeySetupDirectClient();
-        });
+        if (!shouldShowSheet) {
+          const openSheet = () => {
+            _tpK3OnboardingState.expanded = true;
+            if (!_tpK3OnboardingState.activeTab) {
+              _tpK3OnboardingState.activeTab = isTv ? "pair" : "code";
+            }
+            if (typeof refreshTeleportStatusAmpelBannerClient === "function") {
+              refreshTeleportStatusAmpelBannerClient();
+            }
+            setTimeout(() => {
+              const firstTarget = isTv
+                ? (document.getElementById("tpK3OpenLivePairBtn") || document.getElementById("tpK3CloseSheetBtn"))
+                : (document.getElementById("tpK3AccessCodeInput") || document.getElementById("tpK3CodeSubmitBtn"));
+              if (firstTarget) {
+                if (typeof shouldUseAutoSpatialFocusClient === "function" && shouldUseAutoSpatialFocusClient() && typeof jumpSpatialFocus === "function") {
+                  jumpSpatialFocus(firstTarget, false);
+                } else if (!isTv && firstTarget.tagName === "INPUT") {
+                  try { firstTarget.focus({ preventScroll: true }); } catch (_fe) {}
+                }
+              }
+            }, 35);
+          };
 
-        const dismissBtn = tpElClient("button", {
+          const triggerBtn = tpElClient("button", {
+            "type": "button",
+            "class": "tp-k3-compact-trigger",
+            "title": "Film-Schlüssel einrichten oder Gerät koppeln"
+          }, [
+            tpElClient("span", { "class": "tp-status-dot is-warn", "aria-hidden": "true" }),
+            tpElClient("span", { "class": "tp-k3-compact-label" }, ["Film-Schlüssel fehlt"]),
+            tpElClient("span", { "class": "tp-k3-compact-hint" }, [isTv ? "· Per 6-stelligem Code verbinden" : "· Code oder TV-Kopplung"])
+          ]);
+          triggerBtn.addEventListener("click", openSheet);
+
+          const ctaBtn = tpElClient("button", {
+            "type": "button",
+            "id": "tpK3OpenSheetBtn",
+            "class": "tp-k3-compact-cta"
+          }, [buildK3IconSvgClient("key", 13), tpElClient("span", null, ["Freischalten"])]);
+          ctaBtn.addEventListener("click", openSheet);
+
+          const dismissBtn = tpElClient("button", {
+            "type": "button",
+            "id": "tpK3DismissBtn",
+            "class": "btn close-slate tp-close-btn tp-k3-compact-close",
+            "title": "Hinweis vorübergehend ausblenden",
+            "aria-label": "Hinweis ausblenden"
+          }, [typeof tpCloseIcoNodeClient === "function" ? tpCloseIcoNodeClient() : buildK3IconSvgClient("close", 15)]);
+          dismissBtn.addEventListener("click", () => {
+            if (typeof dismissTeleportStatusBannerClient === "function") dismissTeleportStatusBannerClient();
+          });
+
+          return tpElClient("section", {
+            "id": "tpK3VipOnboardingCard",
+            "class": "tp-k3-onboard-card is-compact",
+            "aria-label": "TelePort Film-Schlüssel einrichten"
+          }, [
+            triggerBtn,
+            tpElClient("div", { "class": "tp-k3-compact-actions" }, [ctaBtn, dismissBtn])
+          ]);
+        }
+
+        // 3. Aufgeklapptes Tresor-Sheet (zentriertes Obsidian-Glas-Overlay mit 2-Tab-Umschalter — 0% Hero-Slider-Konflikt!)
+        const activeTab = _tpK3OnboardingState.liveTicket
+          ? "pair"
+          : (_tpK3OnboardingState.activeTab || (isTv ? "pair" : "code"));
+
+        const closeSheetBtn = tpElClient("button", {
           "type": "button",
-          "id": "tpK3DismissBtn",
+          "id": "tpK3CloseSheetBtn",
           "class": "btn close-slate tp-close-btn",
-          "title": "Key-Import vorübergehend ausblenden",
-          "aria-label": "Key-Import ausblenden"
+          "title": "Schließen (Esc)",
+          "aria-label": "Schließen"
         }, [typeof tpCloseIcoNodeClient === "function" ? tpCloseIcoNodeClient() : buildK3IconSvgClient("close", 16)]);
-        dismissBtn.addEventListener("click", () => {
-          if (typeof dismissTeleportStatusBannerClient === "function") dismissTeleportStatusBannerClient();
+        closeSheetBtn.addEventListener("click", () => {
+          if (_tpK3OnboardingState.liveTicket || _tpK3OnboardingState.tofuCompare) {
+            handleK3OnboardingBackActionClient();
+          }
+          _tpK3OnboardingState.expanded = false;
+          _tpK3OnboardingState.feedback = "";
+          _tpK3OnboardingState.feedbackKind = "";
+          if (typeof refreshTeleportStatusAmpelBannerClient === "function") {
+            refreshTeleportStatusAmpelBannerClient();
+          }
         });
 
         const headerBar = tpElClient("div", { "class": "tp-k3-header-bar" }, [
           tpElClient("div", { "class": "tp-k3-brand-lockup" }, [
             tpElClient("div", { "class": "tp-k3-crest", "aria-hidden": "true" }, [
-              buildK3IconSvgClient("vault", 24)
+              buildK3IconSvgClient("vault", 19)
             ]),
             tpElClient("div", { "class": "tp-k3-title-block" }, [
               tpElClient("div", { "class": "tp-k3-kicker-line" }, [
                 tpElClient("span", { "class": "tp-k3-kicker-accent" }, ["Zero-Knowledge Tresor · Lokal verschlüsselt"])
               ]),
-              tpElClient("h2", { "class": "tp-k3-title" }, ["Willkommen bei TelePort"]),
-              tpElClient("p", { "class": "tp-k3-subtitle" }, [
-                "Importiere deinen persönlichen Film-Schlüssel lokal oder verbinde dieses Gerät per 6-stelligem Code."
-              ])
+              tpElClient("h2", { "class": "tp-k3-title" }, ["Willkommen bei TelePort"])
             ])
           ]),
-          tpElClient("div", { "class": "tp-k3-header-utils" }, [statusBtn, keyringBtn, dismissBtn])
+          closeSheetBtn
         ]);
 
-        const inputEl = tpElClient("input", {
-          "id": "tpK3AccessCodeInput",
-          "type": "text",
-          "class": "tp-k3-code-input",
-          "placeholder": "XXXX-XXXX-XXXX-XXXX",
-          "autocomplete": "off",
-          "autocorrect": "off",
-          "autocapitalize": "characters",
-          "spellcheck": "false",
-          "aria-label": "Persönlicher Zugangscode"
-        });
-        inputEl.value = _tpK3OnboardingState.codeValue || "";
-        inputEl.addEventListener("input", () => {
-          const formatted = formatK3AccessCodeInputClient(inputEl.value);
-          if (formatted !== inputEl.value) {
-            inputEl.value = formatted;
-          }
-          _tpK3OnboardingState.codeValue = inputEl.value;
-        });
-        inputEl.addEventListener("keydown", (ev) => {
-          if (ev.key === "Enter") {
-            ev.preventDefault();
-            void runK3AccessCodeSubmitClient(inputEl.value, false);
-          }
+        const tabCodeBtn = tpElClient("button", {
+          "type": "button",
+          "role": "tab",
+          "aria-selected": activeTab === "code" ? "true" : "false",
+          "class": "tp-k3-seg-btn" + (activeTab === "code" ? " is-active" : "")
+        }, [buildK3IconSvgClient("key", 14), tpElClient("span", null, ["Zugangscode"])]);
+        tabCodeBtn.addEventListener("click", () => {
+          _tpK3OnboardingState.activeTab = "code";
+          _tpK3OnboardingState.feedback = "";
+          if (typeof refreshTeleportStatusAmpelBannerClient === "function") refreshTeleportStatusAmpelBannerClient();
         });
 
-        const pasteBtn = tpElClient("button", {
+        const tabPairBtn = tpElClient("button", {
           "type": "button",
-          "class": "tp-k3-secondary-btn",
-          "id": "tpK3PasteCodeBtn"
-        }, ["Einfügen"]);
-        pasteBtn.addEventListener("click", async () => {
-          try {
-            if (navigator.clipboard && typeof navigator.clipboard.readText === "function") {
-              const txt = await navigator.clipboard.readText();
-              if (txt && String(txt).trim()) {
-                const formatted = formatK3AccessCodeInputClient(txt);
-                inputEl.value = formatted;
-                _tpK3OnboardingState.codeValue = formatted;
-                inputEl.focus();
-                showHudToast("Code eingefügt ✓");
-                return;
-              }
+          "role": "tab",
+          "aria-selected": activeTab === "pair" ? "true" : "false",
+          "class": "tp-k3-seg-btn" + (activeTab === "pair" ? " is-active" : "")
+        }, [buildK3IconSvgClient("tv", 14), tpElClient("span", null, ["6-Stellen-Code"])]);
+        tabPairBtn.addEventListener("click", () => {
+          _tpK3OnboardingState.activeTab = "pair";
+          _tpK3OnboardingState.feedback = "";
+          if (typeof refreshTeleportStatusAmpelBannerClient === "function") refreshTeleportStatusAmpelBannerClient();
+        });
+
+        const segTabs = tpElClient("div", {
+          "class": "tp-k3-seg",
+          "role": "tablist",
+          "aria-label": "Freischalt-Methode"
+        }, isTv ? [tabPairBtn, tabCodeBtn] : [tabCodeBtn, tabPairBtn]);
+
+        let panelNode = null;
+        if (activeTab === "code") {
+          const inputEl = tpElClient("input", {
+            "id": "tpK3AccessCodeInput",
+            "type": "text",
+            "class": "tp-k3-code-input",
+            "placeholder": "XXXX-XXXX-XXXX-XXXX",
+            "autocomplete": "off",
+            "autocorrect": "off",
+            "autocapitalize": "characters",
+            "spellcheck": "false",
+            "aria-label": "Persönlicher Zugangscode"
+          });
+          inputEl.value = _tpK3OnboardingState.codeValue || "";
+          inputEl.addEventListener("input", () => {
+            const formatted = formatK3AccessCodeInputClient(inputEl.value);
+            if (formatted !== inputEl.value) {
+              inputEl.value = formatted;
             }
-          } catch (_clipErr) {}
-          inputEl.focus();
-          showHudToast("Tipp: Halte das Eingabefeld kurz gedrückt und wähle „Einfügen“.");
-        });
-
-        const submitBtn = tpElClient("button", {
-          "type": "button",
-          "class": "tp-k3-primary-btn",
-          "id": "tpK3CodeSubmitBtn"
-        }, [_tpK3OnboardingState.busy ? "Aktiviere…" : "Zugang aktivieren"]);
-        submitBtn.disabled = Boolean(_tpK3OnboardingState.busy);
-        submitBtn.addEventListener("click", () => {
-          void runK3AccessCodeSubmitClient(inputEl.value, false);
-        });
-
-        const pathAChildren = [
-          tpElClient("div", { "class": "tp-k3-path-top" }, [
-            tpElClient("div", { "class": "tp-k3-path-head" }, [
-              tpElClient("div", { "class": "tp-k3-path-head-left" }, [
-                tpElClient("span", { "class": "tp-k3-path-icon", "aria-hidden": "true" }, [
-                  buildK3IconSvgClient("key", 16)
-                ]),
-                tpElClient("span", { "class": "tp-k3-path-title" }, ["Ich habe einen Zugangscode"])
-              ]),
-              tpElClient("span", { "class": "tp-k3-welcome-badge" }, ["★ VIP"])
-            ]),
-            tpElClient("p", { "class": "tp-k3-path-desc" }, [
-              "Gib deinen Einladungscode, TPKEY1-Schlüssel oder persönlichen Einladungslink ein."
-            ]),
-            tpElClient("div", { "class": "tp-k3-code-row" }, [inputEl, pasteBtn]),
-            tpElClient("div", { "class": "tp-k3-code-meta" }, ["16-stelliger Code · TPKEY1 · Einladungslink"])
-          ]),
-          submitBtn
-        ];
-
-        const pathBTopChildren = [
-          tpElClient("div", { "class": "tp-k3-path-head" }, [
-            tpElClient("div", { "class": "tp-k3-path-head-left" }, [
-              tpElClient("span", { "class": "tp-k3-path-icon", "aria-hidden": "true" }, [
-                buildK3IconSvgClient("tv", 16)
-              ]),
-              tpElClient("span", { "class": "tp-k3-path-title" }, ["Am Telefon / am Fernseher verbinden"])
-            ]),
-            tpElClient("span", { "class": "tp-k3-path-hint" }, ["Ideal für TV"])
-          ]),
-          tpElClient("p", { "class": "tp-k3-path-desc" }, [
-            "Zeige einen 6-stelligen Code mit 3 Sicherheitssymbolen an und lass dieses Gerät bequem ohne Tippen freischalten."
-          ])
-        ];
-
-        const pathBChildren = [
-          tpElClient("div", { "class": "tp-k3-path-top" }, pathBTopChildren)
-        ];
-
-        if (_tpK3OnboardingState.liveTicket) {
-          const ticket = _tpK3OnboardingState.liveTicket;
-          const sasStrip = buildK3Sas3StripNodeClient(ticket.sas3);
-          const liveBoxChildren = [
-            buildK3SegmentedDigitsNodeClient(ticket.ticket_code)
-          ];
-          if (sasStrip) liveBoxChildren.push(sasStrip);
-          liveBoxChildren.push(
-            tpElClient("div", { "class": "tp-k3-live-status" }, [
-              _tpK3OnboardingState.liveStatusText || "Warte auf Bestätigung…"
-            ])
-          );
-          const refreshTicketBtn = tpElClient("button", {
-            "type": "button",
-            "id": "tpK3RefreshTicketBtn",
-            "class": "tp-k3-secondary-btn"
-          }, [ticket.status === "expired" ? "Neuen Code anfordern" : "Code erneuern"]);
-          refreshTicketBtn.disabled = Boolean(_tpK3OnboardingState.liveBusy);
-          refreshTicketBtn.addEventListener("click", () => {
-            void startK3LivePairingClient();
+            _tpK3OnboardingState.codeValue = inputEl.value;
           });
-          const cancelLiveBtn = tpElClient("button", {
-            "type": "button",
-            "id": "tpK3CancelLivePairBtn",
-            "class": "tp-k3-secondary-btn"
-          }, ["Abbrechen"]);
-          cancelLiveBtn.addEventListener("click", () => {
-            handleK3OnboardingBackActionClient();
+          inputEl.addEventListener("keydown", (ev) => {
+            if (ev.key === "Enter") {
+              ev.preventDefault();
+              void runK3AccessCodeSubmitClient(inputEl.value, false);
+            }
           });
-          liveBoxChildren.push(
-            tpElClient("div", { "class": "tp-k3-actions-row" }, [refreshTicketBtn, cancelLiveBtn])
-          );
-          pathBChildren.push(tpElClient("div", { "class": "tp-k3-live-box" }, liveBoxChildren));
-        } else {
-          const openLiveBtn = tpElClient("button", {
+
+          const pasteBtn = tpElClient("button", {
             "type": "button",
             "class": "tp-k3-secondary-btn",
-            "id": "tpK3OpenLivePairBtn"
-          }, [_tpK3OnboardingState.liveBusy ? "Erstelle Code…" : "6-stelligen Code anzeigen"]);
-          openLiveBtn.disabled = Boolean(_tpK3OnboardingState.liveBusy);
-          openLiveBtn.addEventListener("click", () => {
-            void startK3LivePairingClient();
+            "id": "tpK3PasteCodeBtn"
+          }, ["Einfügen"]);
+          pasteBtn.addEventListener("click", async () => {
+            try {
+              if (navigator.clipboard && typeof navigator.clipboard.readText === "function") {
+                const txt = await navigator.clipboard.readText();
+                if (txt && String(txt).trim()) {
+                  const formatted = formatK3AccessCodeInputClient(txt);
+                  inputEl.value = formatted;
+                  _tpK3OnboardingState.codeValue = formatted;
+                  inputEl.focus();
+                  showHudToast("Code eingefügt ✓");
+                  return;
+                }
+              }
+            } catch (_clipErr) {}
+            inputEl.focus();
+            showHudToast("Tipp: Halte das Eingabefeld kurz gedrückt und wähle „Einfügen“.");
           });
-          pathBChildren.push(openLiveBtn);
+
+          const submitBtn = tpElClient("button", {
+            "type": "button",
+            "class": "tp-k3-primary-btn is-full",
+            "id": "tpK3CodeSubmitBtn"
+          }, [_tpK3OnboardingState.busy ? "Aktiviere…" : "Zugang aktivieren"]);
+          submitBtn.disabled = Boolean(_tpK3OnboardingState.busy);
+          submitBtn.addEventListener("click", () => {
+            void runK3AccessCodeSubmitClient(inputEl.value, false);
+          });
+
+          panelNode = tpElClient("div", { "class": "tp-k3-panel" }, [
+            tpElClient("p", { "class": "tp-k3-path-desc" }, [
+              "Importiere deinen Einladungscode, TPKEY1-Schlüssel oder Einladungslink lokal auf dieses Gerät."
+            ]),
+            tpElClient("div", { "class": "tp-k3-code-row" }, [inputEl, pasteBtn]),
+            submitBtn
+          ]);
+        } else {
+          const pairChildren = [
+            tpElClient("p", { "class": "tp-k3-path-desc" }, [
+              "Verbinde dieses Gerät per 6-stelligem Code und 3 Sicherheitssymbolen — ideal für TV und Zweitgeräte ohne Tippen."
+            ])
+          ];
+          if (_tpK3OnboardingState.liveTicket) {
+            const ticket = _tpK3OnboardingState.liveTicket;
+            const sasStrip = buildK3Sas3StripNodeClient(ticket.sas3);
+            const liveBoxChildren = [buildK3SegmentedDigitsNodeClient(ticket.ticket_code)];
+            if (sasStrip) liveBoxChildren.push(sasStrip);
+            liveBoxChildren.push(
+              tpElClient("div", { "class": "tp-k3-live-status" }, [
+                _tpK3OnboardingState.liveStatusText || "Warte auf Bestätigung…"
+              ])
+            );
+            const refreshTicketBtn = tpElClient("button", {
+              "type": "button",
+              "id": "tpK3RefreshTicketBtn",
+              "class": "tp-k3-secondary-btn"
+            }, [ticket.status === "expired" ? "Neuen Code anfordern" : "Code erneuern"]);
+            refreshTicketBtn.disabled = Boolean(_tpK3OnboardingState.liveBusy);
+            refreshTicketBtn.addEventListener("click", () => {
+              void startK3LivePairingClient();
+            });
+            const cancelLiveBtn = tpElClient("button", {
+              "type": "button",
+              "id": "tpK3CancelLivePairBtn",
+              "class": "tp-k3-secondary-btn"
+            }, ["Abbrechen"]);
+            cancelLiveBtn.addEventListener("click", () => {
+              handleK3OnboardingBackActionClient();
+            });
+            liveBoxChildren.push(
+              tpElClient("div", { "class": "tp-k3-actions-row" }, [refreshTicketBtn, cancelLiveBtn])
+            );
+            pairChildren.push(tpElClient("div", { "class": "tp-k3-live-box" }, liveBoxChildren));
+          } else {
+            const openLiveBtn = tpElClient("button", {
+              "type": "button",
+              "class": "tp-k3-primary-btn is-full",
+              "id": "tpK3OpenLivePairBtn"
+            }, [_tpK3OnboardingState.liveBusy ? "Erstelle Code…" : "6-stelligen Code anzeigen"]);
+            openLiveBtn.disabled = Boolean(_tpK3OnboardingState.liveBusy);
+            openLiveBtn.addEventListener("click", () => {
+              void startK3LivePairingClient();
+            });
+            pairChildren.push(openLiveBtn);
+          }
+          panelNode = tpElClient("div", { "class": "tp-k3-panel" }, pairChildren);
         }
 
-        const rootChildren = [
-          headerBar,
-          buildK3StatusStripNodeClient(st, { isMagic: false }),
-          tpElClient("div", { "class": "tp-k3-path-grid" }, [
-            tpElClient("div", { "class": "tp-k3-path-card is-primary is-code-entry" }, pathAChildren),
-            tpElClient("div", { "class": "tp-k3-path-card is-tv-pair" }, pathBChildren)
-          ])
-        ];
+        const keyringLinkBtn = tpElClient("button", {
+          "type": "button",
+          "id": "tpK3KeyringBtn",
+          "class": "tp-k3-footer-link"
+        }, [buildK3IconSvgClient("key", 13), tpElClient("span", null, ["Keyring"])]);
+        keyringLinkBtn.addEventListener("click", () => {
+          _tpK3OnboardingState.expanded = false;
+          if (typeof refreshTeleportStatusAmpelBannerClient === "function") refreshTeleportStatusAmpelBannerClient();
+          if (typeof openTeleportKeySetupDirectClient === "function") openTeleportKeySetupDirectClient();
+        });
+
+        const statusLinkBtn = tpElClient("button", {
+          "type": "button",
+          "id": "tpK3StatusBtn",
+          "class": "tp-k3-footer-link"
+        }, [buildK3IconSvgClient("status", 13), tpElClient("span", null, ["Systemstatus"])]);
+        statusLinkBtn.addEventListener("click", () => {
+          _tpK3OnboardingState.expanded = false;
+          if (typeof refreshTeleportStatusAmpelBannerClient === "function") refreshTeleportStatusAmpelBannerClient();
+          if (typeof loadSettingsView === "function") loadSettingsView();
+        });
+
+        const rootChildren = [headerBar, segTabs, panelNode];
 
         const tofuNode = buildK3TofuCompareNodeClient();
         if (tofuNode) {
@@ -8402,17 +8520,23 @@
             }, [_tpK3OnboardingState.feedback])
           );
         }
+
+        rootChildren.push(
+          tpElClient("div", { "class": "tp-k3-sheet-footer" }, [keyringLinkBtn, statusLinkBtn])
+        );
         rootChildren.push(
           tpElClient("div", { "class": "tp-k3-tv-hint-bar", "aria-hidden": "true" }, [
-            tpElClient("span", null, ["Fernbedienung: Pfeiltasten zum Wählen · OK zum Bestätigen · Zurück zum Ausblenden"])
+            tpElClient("span", null, ["Fernbedienung: Pfeiltasten zum Wählen · OK zum Bestätigen · Zurück zum Schließen"])
           ])
         );
 
-        return tpElClient("section", {
+        const sheetCard = tpElClient("section", {
           "id": "tpK3VipOnboardingCard",
-          "class": "tp-k3-onboard-card",
+          "class": "tp-k3-onboard-card is-sheet",
           "aria-label": "TelePort starten"
         }, rootChildren);
+
+        return wrapInFixedSheetBackdrop(sheetCard, true);
       }
 
       function mountK3VipOnboardingBannerClient(mountEl, st) {

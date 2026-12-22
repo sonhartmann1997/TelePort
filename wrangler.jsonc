@@ -1,7 +1,7 @@
 {
   "$schema": "node_modules/wrangler/config-schema.json",
   "name": "teleport",
-  "main": "worker.js",
+  "main": "build/worker.js",
   "compatibility_date": "2026-11-03",
   "compatibility_flags": ["nodejs_als"],
   "minify": true,

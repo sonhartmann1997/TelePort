@@ -74,8 +74,10 @@
             tpMountSafeTemplateClient(mount, renderTeleportStatusAmpelHtmlClient({ bannerMode: true }));
           }
           if (document.body) {
-            const hasLargeOnboardingCard = Boolean(mount.querySelector("#tpK3VipOnboardingCard, #tpDeviceKeyOnboardingCard"));
+            const hasLargeOnboardingCard = Boolean(mount.querySelector("#tpDeviceKeyOnboardingCard"));
+            const hasK3Sheet = Boolean(mount.querySelector("#tpK3SheetBackdrop"));
             document.body.classList.toggle("tp-onboarding-card-visible", hasLargeOnboardingCard);
+            document.body.classList.toggle("tp-k3-sheet-open", hasK3Sheet);
           }
         }
         if (typeof updateHeaderVipBadgeClient === "function") {

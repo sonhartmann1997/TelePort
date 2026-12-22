@@ -3166,47 +3166,183 @@
         border-color: rgba(217, 119, 6, 0.45);
       }
       /* =====================================================================
-         K3 KEY-IMPORT & LIVE-STATUS KONSOLE (Nativ im TelePort-Glas-Design + Fire TV)
+         K3 TRESOR-LEISTE (KOMPAKT ÜBER HERO) & ZENTRIERTES OBSIDIAN-GLAS-SHEET
          ===================================================================== */
+      .tp-k3-sheet-backdrop {
+        position: fixed;
+        inset: 0;
+        z-index: 245;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        padding: calc(16px + var(--tg-safe-top, env(safe-area-inset-top, 0px))) 14px calc(16px + var(--tg-safe-bottom, env(safe-area-inset-bottom, 0px)));
+        background: rgba(6, 8, 12, 0.70);
+        backdrop-filter: blur(10px);
+        -webkit-backdrop-filter: blur(10px);
+        pointer-events: auto;
+        box-sizing: border-box;
+      }
+      body[data-theme="light"] .tp-k3-sheet-backdrop {
+        background: rgba(15, 23, 42, 0.45);
+      }
+      body[data-device="tv"] .tp-k3-sheet-backdrop {
+        backdrop-filter: none !important;
+        -webkit-backdrop-filter: none !important;
+        background: rgba(8, 10, 14, 0.90);
+      }
       .tp-k3-onboard-card {
         position: relative;
         overflow: hidden;
-        margin: 0;
-        padding: 16px 18px;
-        border-radius: var(--radius-md, 12px);
-        background: rgba(19, 21, 26, 0.92);
-        border: 1px solid rgba(255, 255, 255, 0.10);
-        box-shadow: 0 10px 28px rgba(0, 0, 0, 0.36);
-        backdrop-filter: blur(18px) saturate(1.2);
-        -webkit-backdrop-filter: blur(18px) saturate(1.2);
+        margin: 0 auto;
+        border-radius: 12px;
+        background: rgba(17, 19, 24, 0.82);
+        border: 1px solid rgba(255, 255, 255, 0.09);
+        box-shadow: 0 8px 24px rgba(0, 0, 0, 0.36);
+        backdrop-filter: blur(18px) saturate(1.15);
+        -webkit-backdrop-filter: blur(18px) saturate(1.15);
         color: var(--text, #f3f4f6);
-        display: flex;
-        flex-direction: column;
-        gap: 13px;
+        box-sizing: border-box;
         contain: layout style;
       }
+      /* Kompakte, einzeilige Floating-Leiste — 0px Verschiebung am Hero-Slider! */
+      .tp-k3-onboard-card.is-compact {
+        width: 100%;
+        max-width: 1120px;
+        padding: 5px 8px 5px 12px;
+        display: flex;
+        flex-direction: row;
+        align-items: center;
+        justify-content: space-between;
+        gap: 10px;
+        min-height: 40px;
+      }
+      .tp-k3-compact-trigger {
+        appearance: none;
+        -webkit-appearance: none;
+        background: transparent;
+        border: 0;
+        padding: 4px 2px;
+        margin: 0;
+        flex: 1 1 auto;
+        min-width: 0;
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        color: var(--text, #f3f4f6);
+        font: inherit;
+        font-size: 12.5px;
+        font-weight: 700;
+        text-align: left;
+        cursor: pointer;
+        border-radius: 8px;
+      }
+      .tp-k3-compact-label {
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+      .tp-k3-compact-hint {
+        color: var(--muted, #9ca3af);
+        font-size: 12px;
+        font-weight: 500;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+      .tp-k3-compact-actions {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        flex-shrink: 0;
+      }
+      .tp-k3-compact-cta {
+        height: 30px;
+        min-height: 30px;
+        padding: 0 11px;
+        border-radius: 8px;
+        border: 1px solid rgba(56, 189, 248, 0.42);
+        background: rgba(2, 132, 199, 0.24);
+        color: #e0f2fe;
+        font-size: 12px;
+        font-weight: 700;
+        cursor: pointer;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        gap: 5px;
+        white-space: nowrap;
+        transition: background 0.15s ease, border-color 0.15s ease;
+      }
+      .tp-k3-compact-cta:hover {
+        background: rgba(2, 132, 199, 0.40);
+        border-color: rgba(56, 189, 248, 0.72);
+      }
+      .tp-k3-compact-cta svg {
+        width: 13px;
+        height: 13px;
+        display: block;
+        flex-shrink: 0;
+      }
+      .tp-k3-compact-close {
+        width: 30px !important;
+        height: 30px !important;
+        min-width: 30px !important;
+        min-height: 30px !important;
+      }
+      /* Zentriertes Obsidian-Glas-Sheet beim Aufklappen oder VIP-Einladung */
+      .tp-k3-onboard-card.is-sheet {
+        width: 100%;
+        max-width: 448px;
+        max-height: min(88dvh, 660px);
+        overflow-y: auto;
+        padding: 20px;
+        border-radius: 16px;
+        background: rgba(17, 19, 24, 0.96);
+        border: 1px solid rgba(255, 255, 255, 0.11);
+        box-shadow: 0 24px 64px rgba(0, 0, 0, 0.65);
+        display: flex;
+        flex-direction: column;
+        gap: 15px;
+      }
+      .tp-k3-welcome-card.is-sheet {
+        text-align: left;
+      }
       body[data-theme="light"] .tp-k3-onboard-card {
-        background: rgba(255, 255, 255, 0.97);
-        border-color: rgba(17, 20, 24, 0.12);
-        box-shadow: 0 8px 24px rgba(15, 23, 42, 0.09);
+        background: rgba(255, 255, 255, 0.95);
+        border-color: rgba(15, 23, 42, 0.12);
+        box-shadow: 0 8px 24px rgba(15, 23, 42, 0.10);
+      }
+      body[data-theme="light"] .tp-k3-onboard-card.is-sheet {
+        background: #ffffff;
+        box-shadow: 0 24px 60px rgba(15, 23, 42, 0.22);
+      }
+      body[data-theme="light"] .tp-k3-compact-trigger {
+        color: #0f172a;
+      }
+      body[data-theme="light"] .tp-k3-compact-cta {
+        background: #e0f2fe;
+        border-color: rgba(2, 132, 199, 0.35);
+        color: #0369a1;
+      }
+      body[data-theme="light"] .tp-k3-compact-cta:hover {
+        background: #bae6fd;
       }
       body[data-theme="cyberpunk"] .tp-k3-onboard-card {
-        background: rgba(11, 7, 26, 0.96);
-        border-color: rgba(0, 240, 255, 0.44);
+        background: rgba(11, 7, 26, 0.94);
+        border-color: rgba(0, 240, 255, 0.42);
       }
       .tp-k3-header-bar {
         display: flex;
-        align-items: center;
+        align-items: flex-start;
         justify-content: space-between;
         gap: 12px;
-        flex-wrap: wrap;
       }
       .tp-k3-brand-lockup {
         display: flex;
         align-items: center;
-        gap: 12px;
+        gap: 11px;
         min-width: 0;
-        flex: 1 1 300px;
+        flex: 1 1 auto;
       }
       .tp-k3-crest {
         width: 38px;
@@ -3217,7 +3353,7 @@
         align-items: center;
         justify-content: center;
         background: rgba(14, 165, 233, 0.14);
-        border: 1px solid rgba(56, 189, 248, 0.32);
+        border: 1px solid rgba(56, 189, 248, 0.30);
         color: #38bdf8;
       }
       .tp-k3-crest svg,
@@ -3253,7 +3389,7 @@
       .tp-k3-kicker-line {
         display: flex;
         align-items: center;
-        gap: 7px;
+        gap: 6px;
         flex-wrap: wrap;
         font-size: 11px;
         font-weight: 700;
@@ -3263,7 +3399,7 @@
       .tp-k3-kicker-accent {
         color: #38bdf8;
         font-weight: 700;
-        letter-spacing: 0.02em;
+        letter-spacing: 0.015em;
       }
       .tp-k3-kicker-accent.is-vip {
         color: #fbbf24;
@@ -3273,146 +3409,6 @@
       }
       body[data-theme="light"] .tp-k3-kicker-accent.is-vip {
         color: #b45309;
-      }
-      .tp-k3-header-utils {
-        display: inline-flex;
-        align-items: center;
-        gap: 6px;
-        flex-shrink: 0;
-        flex-wrap: wrap;
-      }
-      .tp-k3-util-btn {
-        height: 34px;
-        min-height: 34px;
-        padding: 0 11px;
-        border-radius: 9px;
-        border: 1px solid rgba(255, 255, 255, 0.11);
-        background: rgba(255, 255, 255, 0.05);
-        color: var(--text, #f3f4f6);
-        font-size: 12px;
-        font-weight: 700;
-        cursor: pointer;
-        display: inline-flex;
-        align-items: center;
-        justify-content: center;
-        gap: 6px;
-        white-space: nowrap;
-        flex-shrink: 0;
-        box-sizing: border-box;
-        transition: background 0.15s ease, border-color 0.15s ease;
-      }
-      .tp-k3-util-btn svg,
-      .tp-k3-util-btn .ui-ico {
-        width: 14px;
-        height: 14px;
-        display: block;
-        flex-shrink: 0;
-        stroke: currentColor;
-        fill: none;
-      }
-      .tp-k3-util-btn:hover {
-        background: rgba(255, 255, 255, 0.12);
-        border-color: rgba(56, 189, 248, 0.42);
-      }
-      body[data-theme="light"] .tp-k3-util-btn {
-        background: #f1f5f9;
-        border-color: rgba(15, 23, 42, 0.14);
-        color: #0f172a;
-      }
-      body[data-theme="light"] .tp-k3-util-btn:hover {
-        background: #e2e8f0;
-        border-color: rgba(2, 132, 199, 0.45);
-      }
-      /* Integrierte, schlanke Live-Statusleiste (Server · Konto · Film-Schlüssel · Gerät) */
-      .tp-k3-status-strip {
-        display: grid;
-        grid-template-columns: repeat(4, minmax(0, 1fr));
-        gap: 0;
-        border: 1px solid rgba(255, 255, 255, 0.08);
-        background: rgba(255, 255, 255, 0.025);
-        border-radius: 10px;
-        overflow: hidden;
-      }
-      body[data-theme="light"] .tp-k3-status-strip {
-        background: #f8fafc;
-        border-color: rgba(15, 23, 42, 0.10);
-      }
-      .tp-k3-status-cell {
-        display: flex;
-        flex-direction: column;
-        gap: 2px;
-        padding: 8px 12px;
-        min-width: 0;
-        border-right: 1px solid rgba(255, 255, 255, 0.07);
-      }
-      .tp-k3-status-cell:last-child {
-        border-right: 0;
-      }
-      body[data-theme="light"] .tp-k3-status-cell {
-        border-right-color: rgba(15, 23, 42, 0.09);
-      }
-      .tp-k3-status-label {
-        font-size: 10.5px;
-        font-weight: 600;
-        color: var(--muted, #9ca3af);
-        line-height: 1.2;
-      }
-      .tp-k3-status-val {
-        display: flex;
-        align-items: center;
-        gap: 6px;
-        font-size: 12.5px;
-        font-weight: 700;
-        color: var(--text, #f3f4f6);
-        line-height: 1.25;
-        font-variant-numeric: tabular-nums;
-        min-width: 0;
-      }
-      .tp-k3-status-val-text {
-        overflow: hidden;
-        text-overflow: ellipsis;
-        white-space: nowrap;
-      }
-      .tp-k3-status-cell.is-ok .tp-k3-status-val { color: #6ee7b7; }
-      .tp-k3-status-cell.is-warn .tp-k3-status-val { color: #fcd34d; }
-      .tp-k3-status-cell.is-err .tp-k3-status-val { color: #fda4af; }
-      body[data-theme="light"] .tp-k3-status-cell.is-ok .tp-k3-status-val { color: #047857; }
-      body[data-theme="light"] .tp-k3-status-cell.is-warn .tp-k3-status-val { color: #b45309; }
-      body[data-theme="light"] .tp-k3-status-cell.is-err .tp-k3-status-val { color: #be123c; }
-      @media (max-width: 780px) {
-        .tp-k3-status-strip {
-          grid-template-columns: repeat(2, minmax(0, 1fr));
-        }
-        .tp-k3-status-cell:nth-child(2) {
-          border-right: 0;
-        }
-        .tp-k3-status-cell:nth-child(1),
-        .tp-k3-status-cell:nth-child(2) {
-          border-bottom: 1px solid rgba(255, 255, 255, 0.07);
-        }
-        body[data-theme="light"] .tp-k3-status-cell:nth-child(1),
-        body[data-theme="light"] .tp-k3-status-cell:nth-child(2) {
-          border-bottom-color: rgba(15, 23, 42, 0.09);
-        }
-      }
-      .tp-k3-welcome-card {
-        align-items: center;
-        text-align: center;
-        padding: 20px 22px;
-        gap: 13px;
-      }
-      .tp-k3-welcome-card .tp-k3-header-bar {
-        justify-content: center;
-      }
-      .tp-k3-welcome-card .tp-k3-brand-lockup {
-        flex: 0 1 auto;
-      }
-      .tp-k3-welcome-card .tp-k3-title-block {
-        text-align: left;
-      }
-      .tp-k3-welcome-card .tp-k3-status-strip {
-        width: 100%;
-        text-align: left;
       }
       .tp-k3-welcome-badge {
         display: inline-flex;
@@ -3428,23 +3424,76 @@
       }
       .tp-k3-title {
         margin: 0;
-        font-size: clamp(16.5px, 1.8vw, 20px);
+        font-size: 17.5px;
         font-weight: 800;
         line-height: 1.24;
-        letter-spacing: -0.015em;
+        letter-spacing: -0.018em;
         color: var(--text, #f3f4f6);
       }
-      .tp-k3-subtitle {
+      .tp-k3-subtitle,
+      .tp-k3-path-desc {
         margin: 0;
-        font-size: 12.5px;
-        line-height: 1.45;
+        font-size: 13px;
+        line-height: 1.48;
         color: var(--muted, #9ca3af);
-        max-width: 66ch;
+      }
+      /* 2-Tab Segmented Switch (konsistent zum Konto-Modal) */
+      .tp-k3-seg {
+        display: grid;
+        grid-template-columns: 1fr 1fr;
+        gap: 4px;
+        padding: 4px;
+        border-radius: 11px;
+        background: rgba(255, 255, 255, 0.04);
+        border: 1px solid rgba(255, 255, 255, 0.08);
+      }
+      body[data-theme="light"] .tp-k3-seg {
+        background: #f1f5f9;
+        border-color: rgba(15, 23, 42, 0.10);
+      }
+      .tp-k3-seg-btn {
+        min-height: 38px;
+        padding: 7px 10px;
+        border-radius: 8px;
+        border: 1px solid transparent;
+        background: transparent;
+        color: var(--muted, #9ca3af);
+        font-size: 12.5px;
+        font-weight: 700;
+        cursor: pointer;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        gap: 6px;
+        white-space: nowrap;
+        transition: background 0.15s ease, color 0.15s ease, border-color 0.15s ease;
+      }
+      .tp-k3-seg-btn svg {
+        width: 14px;
+        height: 14px;
+        display: block;
+        flex-shrink: 0;
+      }
+      .tp-k3-seg-btn.is-active {
+        background: rgba(255, 255, 255, 0.10);
+        border-color: rgba(255, 255, 255, 0.14);
+        color: var(--text, #f8fafc);
+      }
+      body[data-theme="light"] .tp-k3-seg-btn.is-active {
+        background: #ffffff;
+        border-color: rgba(15, 23, 42, 0.12);
+        color: #0f172a;
+        box-shadow: 0 1px 3px rgba(15, 23, 42, 0.08);
+      }
+      .tp-k3-panel {
+        display: flex;
+        flex-direction: column;
+        gap: 12px;
       }
       .tp-k3-primary-btn {
         min-height: 44px;
         min-width: 44px;
-        padding: 9px 18px;
+        padding: 10px 18px;
         border-radius: 10px;
         border: 1px solid rgba(56, 189, 248, 0.55);
         background: #0284c7;
@@ -3460,6 +3509,9 @@
         box-sizing: border-box;
         transition: background 0.15s ease, border-color 0.15s ease, transform 0.12s ease;
       }
+      .tp-k3-primary-btn.is-full {
+        width: 100%;
+      }
       .tp-k3-primary-btn:hover:not(:disabled) {
         background: #0369a1;
         border-color: #38bdf8;
@@ -3474,7 +3526,7 @@
       .tp-k3-secondary-btn {
         min-height: 44px;
         min-width: 44px;
-        padding: 9px 15px;
+        padding: 9px 14px;
         border-radius: 10px;
         border: 1px solid rgba(255, 255, 255, 0.14);
         background: rgba(255, 255, 255, 0.06);
@@ -3485,7 +3537,7 @@
         display: inline-flex;
         align-items: center;
         justify-content: center;
-        gap: 7px;
+        gap: 6px;
         white-space: nowrap;
         box-sizing: border-box;
         transition: background 0.15s ease, border-color 0.15s ease;
@@ -3509,8 +3561,7 @@
       }
       .tp-k3-inapp-guide {
         width: 100%;
-        max-width: 540px;
-        padding: 13px 15px;
+        padding: 13px 14px;
         border-radius: 10px;
         background: rgba(245, 158, 11, 0.11);
         border: 1px solid rgba(251, 191, 36, 0.38);
@@ -3521,6 +3572,7 @@
         display: flex;
         flex-direction: column;
         gap: 6px;
+        box-sizing: border-box;
       }
       .tp-k3-inapp-arrow {
         font-size: 12.5px;
@@ -3528,118 +3580,18 @@
         color: #fbbf24;
       }
       body[data-theme="light"] .tp-k3-inapp-arrow { color: #b45309; }
-      .tp-k3-path-grid {
-        display: grid;
-        grid-template-columns: minmax(0, 1.15fr) minmax(0, 0.85fr);
-        gap: 12px;
-        align-items: stretch;
-      }
-      @media (max-width: 820px) {
-        .tp-k3-path-grid {
-          grid-template-columns: 1fr;
-        }
-      }
-      .tp-k3-path-card {
-        padding: 14px 15px;
-        border-radius: 11px;
-        background: rgba(255, 255, 255, 0.03);
-        border: 1px solid rgba(255, 255, 255, 0.09);
-        display: flex;
-        flex-direction: column;
-        justify-content: space-between;
-        gap: 10px;
-        min-width: 0;
-      }
-      .tp-k3-path-card.is-primary {
-        border-color: rgba(56, 189, 248, 0.30);
-        background: rgba(14, 165, 233, 0.06);
-      }
-      body[data-theme="light"] .tp-k3-path-card {
-        background: #f8fafc;
-        border-color: rgba(15, 23, 42, 0.11);
-      }
-      body[data-theme="light"] .tp-k3-path-card.is-primary {
-        background: #f0f9ff;
-        border-color: rgba(2, 132, 199, 0.30);
-      }
-      .tp-k3-path-top {
-        display: flex;
-        flex-direction: column;
-        gap: 6px;
-      }
-      .tp-k3-path-head {
-        display: flex;
-        align-items: center;
-        justify-content: space-between;
-        gap: 8px;
-      }
-      .tp-k3-path-head-left {
-        display: flex;
-        align-items: center;
-        gap: 8px;
-        min-width: 0;
-      }
-      .tp-k3-path-icon {
-        width: 28px;
-        height: 28px;
-        border-radius: 7px;
-        display: inline-flex;
-        align-items: center;
-        justify-content: center;
-        flex-shrink: 0;
-        background: rgba(14, 165, 233, 0.14);
-        color: #7dd3fc;
-      }
-      .tp-k3-path-icon svg {
-        width: 15px;
-        height: 15px;
-        display: block;
-        stroke: currentColor;
-        fill: none;
-      }
-      .tp-k3-path-card.is-tv-pair .tp-k3-path-icon {
-        background: rgba(16, 185, 129, 0.14);
-        color: #6ee7b7;
-      }
-      body[data-theme="light"] .tp-k3-path-icon {
-        background: rgba(2, 132, 199, 0.12);
-        color: #0369a1;
-      }
-      body[data-theme="light"] .tp-k3-path-card.is-tv-pair .tp-k3-path-icon {
-        background: rgba(5, 150, 105, 0.12);
-        color: #047857;
-      }
-      .tp-k3-path-title {
-        font-size: 14px;
-        font-weight: 800;
-        color: var(--text, #f3f4f6);
-        line-height: 1.25;
-      }
-      .tp-k3-path-hint {
-        font-size: 11px;
-        font-weight: 600;
-        color: var(--muted, #9ca3af);
-        white-space: nowrap;
-      }
-      .tp-k3-path-desc {
-        margin: 0;
-        font-size: 12px;
-        line-height: 1.48;
-        color: var(--muted, #9ca3af);
-      }
       .tp-k3-code-row {
         display: flex;
         gap: 8px;
         align-items: stretch;
-        flex-wrap: wrap;
       }
       .tp-k3-code-input {
-        flex: 1 1 200px;
+        flex: 1 1 auto;
         min-width: 0;
         min-height: 44px;
         padding: 9px 12px;
-        border-radius: 9px;
-        border: 1px solid rgba(56, 189, 248, 0.30);
+        border-radius: 10px;
+        border: 1px solid rgba(255, 255, 255, 0.16);
         background: rgba(11, 12, 15, 0.72);
         color: var(--text, #f3f4f6);
         font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
@@ -3651,46 +3603,38 @@
         transition: border-color 0.15s ease, background 0.15s ease;
       }
       .tp-k3-code-input::placeholder {
-        color: rgba(156, 163, 175, 0.62);
+        color: rgba(156, 163, 175, 0.58);
         font-weight: 500;
         letter-spacing: 0.05em;
       }
       .tp-k3-code-input:focus {
         border-color: #38bdf8;
-        background: rgba(11, 12, 15, 0.90);
+        background: rgba(11, 12, 15, 0.92);
       }
       body[data-theme="light"] .tp-k3-code-input {
-        background: #ffffff;
+        background: #f8fafc;
         color: #0f172a;
-        border-color: rgba(2, 132, 199, 0.36);
-      }
-      .tp-k3-code-meta {
-        font-size: 11px;
-        color: var(--muted, #9ca3af);
-        line-height: 1.35;
+        border-color: rgba(15, 23, 42, 0.22);
       }
       .tp-k3-actions-row {
-        display: flex;
-        align-items: center;
+        display: grid;
+        grid-template-columns: 1fr 1fr;
         gap: 8px;
-        flex-wrap: wrap;
-      }
-      .tp-k3-actions-row .tp-k3-primary-btn {
-        flex: 1 1 auto;
+        width: 100%;
       }
       .tp-k3-live-box {
         display: flex;
         flex-direction: column;
         align-items: center;
-        gap: 10px;
-        padding: 14px 12px;
-        border-radius: 10px;
+        gap: 11px;
+        padding: 16px 14px;
+        border-radius: 12px;
         background: rgba(11, 12, 15, 0.72);
-        border: 1px solid rgba(56, 189, 248, 0.28);
+        border: 1px solid rgba(56, 189, 248, 0.26);
         text-align: center;
       }
       body[data-theme="light"] .tp-k3-live-box {
-        background: #ffffff;
+        background: #f8fafc;
         border-color: rgba(2, 132, 199, 0.28);
       }
       .tp-k3-live-digits {
@@ -3699,7 +3643,7 @@
         justify-content: center;
         gap: 5px;
         font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-        font-size: clamp(24px, 3.8vw, 34px);
+        font-size: clamp(24px, 5vw, 32px);
         font-weight: 900;
         color: var(--text, #f3f4f6);
         font-variant-numeric: tabular-nums;
@@ -3735,18 +3679,17 @@
         grid-template-columns: repeat(3, minmax(0, 1fr));
         gap: 7px;
         width: 100%;
-        max-width: 340px;
       }
       .tp-k3-sas3-chip {
         display: inline-flex;
         align-items: center;
         justify-content: center;
         gap: 5px;
-        padding: 7px 9px;
+        padding: 7px 8px;
         border-radius: 8px;
         background: rgba(16, 185, 129, 0.11);
         border: 1px solid rgba(52, 211, 153, 0.32);
-        font-size: 12.5px;
+        font-size: 12px;
         font-weight: 700;
         color: var(--text, #f3f4f6);
         white-space: nowrap;
@@ -3764,15 +3707,15 @@
       }
       .tp-k3-tofu-compare {
         width: 100%;
-        max-width: 560px;
-        padding: 14px 15px;
+        padding: 13px 14px;
         border-radius: 10px;
         background: rgba(245, 158, 11, 0.10);
         border: 1px solid rgba(251, 191, 36, 0.40);
         display: flex;
         flex-direction: column;
-        gap: 10px;
+        gap: 9px;
         text-align: left;
+        box-sizing: border-box;
       }
       .tp-k3-feedback {
         font-size: 12.5px;
@@ -3799,14 +3742,52 @@
         background: #ecfdf5;
         color: #065f46;
       }
+      .tp-k3-sheet-footer {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 10px;
+        padding-top: 11px;
+        border-top: 1px solid rgba(255, 255, 255, 0.08);
+      }
+      body[data-theme="light"] .tp-k3-sheet-footer {
+        border-top-color: rgba(15, 23, 42, 0.09);
+      }
+      .tp-k3-footer-link {
+        appearance: none;
+        -webkit-appearance: none;
+        background: transparent;
+        border: 0;
+        padding: 6px 8px;
+        border-radius: 8px;
+        color: var(--muted, #9ca3af);
+        font-size: 12px;
+        font-weight: 600;
+        cursor: pointer;
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        transition: color 0.15s ease, background 0.15s ease;
+      }
+      .tp-k3-footer-link:hover {
+        color: var(--text, #f3f4f6);
+        background: rgba(255, 255, 255, 0.06);
+      }
+      body[data-theme="light"] .tp-k3-footer-link:hover {
+        color: #0f172a;
+        background: rgba(15, 23, 42, 0.06);
+      }
+      .tp-k3-footer-link svg {
+        width: 13px;
+        height: 13px;
+        display: block;
+        flex-shrink: 0;
+      }
       .tp-k3-tv-hint-bar {
         display: none;
         align-items: center;
-        justify-content: space-between;
-        gap: 12px;
-        padding-top: 9px;
-        border-top: 1px solid rgba(255, 255, 255, 0.08);
-        font-size: 12.5px;
+        justify-content: center;
+        font-size: 12px;
         font-weight: 600;
         color: var(--muted, #9ca3af);
       }
@@ -3825,74 +3806,56 @@
         box-shadow: 0 0 0 2px var(--tp-focus-ring-gap, #080c14), 0 0 0 5px var(--tp-focus-ring, #38bdf8) !important;
       }
       /* Fire TV / Android TV Stick 10-Foot Optimierungen */
-      body[data-device="tv"] .tp-k3-onboard-card {
-        padding: 20px 24px;
-        gap: 16px;
+      body[data-device="tv"] .tp-k3-onboard-card.is-compact {
+        min-height: 48px;
+        padding: 6px 12px 6px 16px;
+      }
+      body[data-device="tv"] .tp-k3-compact-trigger {
+        font-size: 15px;
+      }
+      body[data-device="tv"] .tp-k3-compact-cta {
+        height: 38px;
+        min-height: 38px;
+        padding: 0 15px;
+        font-size: 14px;
+      }
+      body[data-device="tv"] .tp-k3-compact-close {
+        width: 38px !important;
+        height: 38px !important;
+        min-width: 38px !important;
+        min-height: 38px !important;
+      }
+      body[data-device="tv"] .tp-k3-onboard-card.is-sheet {
+        max-width: 540px;
+        padding: 24px 26px;
+        gap: 18px;
         border-width: 1.5px;
       }
       body[data-device="tv"] .tp-k3-title {
-        font-size: 22px;
+        font-size: 21px;
       }
       body[data-device="tv"] .tp-k3-subtitle,
       body[data-device="tv"] .tp-k3-path-desc {
-        font-size: 14.5px;
-        line-height: 1.48;
+        font-size: 15px;
       }
-      body[data-device="tv"] .tp-k3-status-label {
-        font-size: 12px;
-      }
-      body[data-device="tv"] .tp-k3-status-val {
-        font-size: 14.5px;
-      }
-      body[data-device="tv"] .tp-k3-path-grid {
-        grid-template-columns: minmax(0, 1.05fr) minmax(0, 0.95fr);
-        gap: 16px;
-      }
-      body[data-device="tv"] .tp-k3-path-card.is-tv-pair {
-        order: -1;
-        border-color: rgba(56, 189, 248, 0.48);
-        background: rgba(14, 165, 233, 0.09);
-      }
-      body[data-device="tv"][data-theme="light"] .tp-k3-path-card.is-tv-pair {
-        background: #f0f9ff;
-        border-color: rgba(2, 132, 199, 0.42);
-      }
-      body[data-device="tv"] .tp-k3-path-card.is-code-entry {
-        border-color: rgba(255, 255, 255, 0.14);
-        background: rgba(255, 255, 255, 0.03);
-      }
-      body[data-device="tv"] .tp-k3-path-title {
-        font-size: 16.5px;
-      }
+      body[data-device="tv"] .tp-k3-seg-btn,
       body[data-device="tv"] .tp-k3-primary-btn,
       body[data-device="tv"] .tp-k3-secondary-btn,
-      body[data-device="tv"] .tp-k3-util-btn {
-        height: auto;
-        min-height: 50px;
+      body[data-device="tv"] .tp-k3-footer-link {
+        min-height: 48px;
         font-size: 15px;
-        padding: 11px 18px;
-      }
-      body[data-device="tv"] .tp-k3-header-utils .btn.close-slate.tp-close-btn {
-        width: 50px;
-        height: 50px;
-        min-width: 50px;
-        min-height: 50px;
       }
       body[data-device="tv"] .tp-k3-code-input {
-        min-height: 50px;
+        min-height: 48px;
         font-size: 16px;
       }
       body[data-device="tv"] .tp-k3-live-digits {
-        font-size: 44px;
+        font-size: 42px;
         gap: 8px;
       }
-      body[data-device="tv"] .tp-k3-sas3-strip {
-        max-width: 440px;
-        gap: 10px;
-      }
       body[data-device="tv"] .tp-k3-sas3-chip {
-        padding: 10px 14px;
-        font-size: 15px;
+        padding: 10px 12px;
+        font-size: 14.5px;
       }
       body[data-device="tv"] .tp-k3-tv-hint-bar {
         display: flex;
@@ -3911,20 +3874,19 @@
           padding: 0 7px;
           font-size: 10.5px;
         }
-        .tp-k3-onboard-card {
-          padding: 14px 13px;
-          gap: 11px;
+        .tp-k3-compact-hint {
+          display: none;
         }
-        .tp-k3-path-card {
-          padding: 12px 13px;
+        .tp-k3-onboard-card.is-sheet {
+          padding: 17px 15px;
+          gap: 13px;
         }
-        .tp-k3-sas3-strip {
-          grid-template-columns: repeat(3, minmax(0, 1fr));
-          gap: 6px;
+        .tp-k3-code-input {
+          font-size: 16px;
         }
         .tp-k3-sas3-chip {
-          padding: 6px 6px;
-          font-size: 12px;
+          padding: 6px 5px;
+          font-size: 11.5px;
         }
       }
 

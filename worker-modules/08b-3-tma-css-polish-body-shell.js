@@ -638,6 +638,15 @@
         padding: 0 14px;
         box-sizing: border-box;
       }
+      body.tp-k3-sheet-open .tp-status-ampel-banner-mount,
+      .tp-status-ampel-banner-mount:has(.tp-k3-sheet-backdrop) {
+        position: fixed !important;
+        inset: 0 !important;
+        margin: 0 !important;
+        padding: 0 !important;
+        z-index: 245 !important;
+        pointer-events: auto !important;
+      }
       /* Über ausgeklapptem Vollbild-Hero nur kompakte Status-Zeilen andocken – große Key-Import-Karten bleiben im normalen Fluss ohne den Hero zu überlagern */
       body.hero-slider-expanded:not(.hero-scrolled-past):not(.page-scrolled):not(.modal-open-pause-hero):not(.tp-onboarding-card-visible) .tp-status-ampel-banner-mount:not(:empty) {
         position: absolute;

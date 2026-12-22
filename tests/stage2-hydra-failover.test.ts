@@ -175,7 +175,7 @@ async function runTests() {
   console.log('[PASS] 1. TP1. Encrypt-then-Sign builder & strict Verify-before-Decrypt verified');
 
   // 2. Worker POST /api/v1/admin/bot/auto-setup (Bot API 10.5 lockdown + Menu origin sync + setMyDescription)
-  const workerMod = await import(path.join(REPO_ROOT, 'worker.js'));
+  const workerMod = await import(path.join(REPO_ROOT, 'build', 'worker.js'));
   const worker = workerMod.default;
   const sqlite = new DatabaseSync(':memory:');
   const db = createSqliteD1Shim(sqlite);

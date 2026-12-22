@@ -7,16 +7,9 @@ import {extractStaticTmaAssets} from './scripts/build-worker.mjs';
 
 const rootDir = import.meta.dirname || path.resolve();
 const modulesDir = path.resolve(rootDir, 'worker-modules');
-const workerFile = path.resolve(rootDir, 'worker.js');
-
-const WORKER_REPO_STUB = `// Auto-assembled from ./worker-modules/*.js during 'vite build' (bun run build / npm run build)
-// See ./worker-modules/ for the 19 modular worker files.
-export default {
-  async fetch() {
-    return new Response("Run 'bun run build' or 'npm run build' before deploying.", { status: 200 });
-  }
-};
-`;
+const buildDir = path.resolve(rootDir, 'build');
+const workerFile = path.resolve(buildDir, 'worker.js');
+const legacyRootWorkerFile = path.resolve(rootDir, 'worker.js');
 
 function assembleWorkerFromModulesSync(): string | null {
   if (!fs.existsSync(modulesDir)) return null;
@@ -57,8 +50,13 @@ function cloudflareStudioPlugin(): Plugin {
     buildStart() {
       cleanAiStudioAttachments(path.resolve(rootDir, 'public'));
       if (isAiStudioWorkspace()) {
-        // Inside AI Studio VFS, keep worker.js as a tiny <1KB stub so GitHub Sync never hits the 2MB single-file limit
-        fs.writeFileSync(workerFile, WORKER_REPO_STUB, 'utf8');
+        // Keep AI Studio VFS clean of generated worker artifacts so GitHub Sync only tracks worker-modules/*.js
+        if (fs.existsSync(legacyRootWorkerFile)) {
+          fs.rmSync(legacyRootWorkerFile, {force: true});
+        }
+        if (fs.existsSync(buildDir)) {
+          fs.rmSync(buildDir, {recursive: true, force: true});
+        }
       }
     },
     configureServer(server) {
@@ -84,16 +82,24 @@ function cloudflareStudioPlugin(): Plugin {
     },
     async closeBundle() {
       const distDir = path.resolve(rootDir, 'dist');
+      if (fs.existsSync(legacyRootWorkerFile)) {
+        fs.rmSync(legacyRootWorkerFile, {force: true});
+      }
       if (isAiStudioWorkspace()) {
-        // Keep AI Studio VFS clean of /dist so GitHub Sync only uploads source files (< 400 KB each)
+        // Keep AI Studio VFS clean of /dist and /build so GitHub Sync only uploads source files (< 400 KB each)
         if (fs.existsSync(distDir)) {
           fs.rmSync(distDir, {recursive: true, force: true});
         }
-        fs.writeFileSync(workerFile, WORKER_REPO_STUB, 'utf8');
+        if (fs.existsSync(buildDir)) {
+          fs.rmSync(buildDir, {recursive: true, force: true});
+        }
         return;
       }
       if (!fs.existsSync(distDir)) {
         fs.mkdirSync(distDir, {recursive: true});
+      }
+      if (!fs.existsSync(buildDir)) {
+        fs.mkdirSync(buildDir, {recursive: true});
       }
       cleanAiStudioAttachments(distDir);
       const distWorkerCopy = path.join(distDir, 'worker.js');
@@ -101,7 +107,7 @@ function cloudflareStudioPlugin(): Plugin {
         fs.rmSync(distWorkerCopy, {force: true});
       }
 
-      // Extract & minify static TMA CSS/JS into dist/assets/ and emit SLIM worker.js (~55%+ kleiner!)
+      // Extract & minify static TMA CSS/JS into dist/assets/ and emit SLIM build/worker.js (~55%+ kleiner!)
       const assembled = assembleWorkerFromModulesSync();
       if (assembled) {
         const {slimWorkerCode, assets, stats} = await extractStaticTmaAssets(assembled, {
@@ -120,7 +126,7 @@ function cloudflareStudioPlugin(): Plugin {
           .filter(Boolean)
           .join(', ');
         console.log(
-          `[Cloudflare Static Asset Offload] Slim worker.js: ${(stats.slimWorkerBytes / 1024).toFixed(1)} KB (vorher ${(stats.originalWorkerBytes / 1024).toFixed(1)} KB, -${stats.savedPercent}%) | Assets: ${stats.cssFileName} (${(stats.cssBytes / 1024).toFixed(1)} KB), ${stats.jsFileName} (${(stats.jsBytes / 1024).toFixed(1)} KB), ${stats.vaultFileName} (${(stats.vaultBytes / 1024).toFixed(1)} KB)${lazySummary ? `, Lazy: ${lazySummary}` : ''}`
+          `[Cloudflare Static Asset Offload] Slim build/worker.js: ${(stats.slimWorkerBytes / 1024).toFixed(1)} KB (vorher ${(stats.originalWorkerBytes / 1024).toFixed(1)} KB, -${stats.savedPercent}%) | Assets: ${stats.cssFileName} (${(stats.cssBytes / 1024).toFixed(1)} KB), ${stats.jsFileName} (${(stats.jsBytes / 1024).toFixed(1)} KB), ${stats.vaultFileName} (${(stats.vaultBytes / 1024).toFixed(1)} KB)${lazySummary ? `, Lazy: ${lazySummary}` : ''}`
         );
       }
 

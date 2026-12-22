@@ -4,7 +4,7 @@ import path from 'path';
 import { build as esbuildBuild, transform as esbuildTransform } from 'esbuild';
 
 const rootDir = import.meta.dirname ? path.resolve(import.meta.dirname, '..') : process.cwd();
-const workerPath = path.join(rootDir, 'worker.js');
+const workerPath = path.join(rootDir, 'build', 'worker.js');
 const modulesDir = path.join(rootDir, 'worker-modules');
 const tmaV1EntryPath = path.join(rootDir, 'src', 'tma-v1-entry.ts');
 const tmaVaultEntryPath = path.join(rootDir, 'src', 'mtproto', 'tma-vault.ts');
@@ -944,8 +944,9 @@ if (process.argv[1] && process.argv[1].endsWith('build-worker.mjs')) {
   if (mode === '--bundle') {
     const combined = assembleWorkerFromModules();
     if (combined) {
+      fs.mkdirSync(path.dirname(workerPath), { recursive: true });
       fs.writeFileSync(workerPath, combined, 'utf8');
-      console.log(`[build-worker] Bundled modules -> worker.js (${(Buffer.byteLength(combined) / 1024).toFixed(1)} KB)`);
+      console.log(`[build-worker] Bundled modules -> build/worker.js (${(Buffer.byteLength(combined) / 1024).toFixed(1)} KB)`);
     }
   } else if (mode === '--bundle-slim') {
     const combined = assembleWorkerFromModules();
@@ -953,18 +954,21 @@ if (process.argv[1] && process.argv[1].endsWith('build-worker.mjs')) {
       extractStaticTmaAssets(combined, { minify: true }).then(({ slimWorkerCode, assets, stats }) => {
         const distAssetsDir = path.join(rootDir, 'dist', 'assets');
         fs.mkdirSync(distAssetsDir, { recursive: true });
+        fs.mkdirSync(path.dirname(workerPath), { recursive: true });
         for (const asset of assets) {
           fs.writeFileSync(path.join(distAssetsDir, asset.fileName), asset.content, 'utf8');
         }
         fs.writeFileSync(workerPath, slimWorkerCode, 'utf8');
         console.log(
-          `[build-worker] Bundled SLIM worker -> worker.js (${(stats.slimWorkerBytes / 1024).toFixed(1)} KB, -${stats.savedPercent}% vs ${(stats.originalWorkerBytes / 1024).toFixed(1)} KB) + ${assets.map((a) => a.fileName).join(', ')}`
+          `[build-worker] Bundled SLIM worker -> build/worker.js (${(stats.slimWorkerBytes / 1024).toFixed(1)} KB, -${stats.savedPercent}% vs ${(stats.originalWorkerBytes / 1024).toFixed(1)} KB) + ${assets.map((a) => a.fileName).join(', ')}`
         );
       });
     }
   } else if (mode === '--stub') {
-    fs.writeFileSync(workerPath, WORKER_REPO_STUB, 'utf8');
-    console.log('[build-worker] Wrote repo stub -> worker.js');
+    const legacyRoot = path.join(rootDir, 'worker.js');
+    if (fs.existsSync(legacyRoot)) fs.rmSync(legacyRoot, { force: true });
+    if (fs.existsSync(workerPath)) fs.rmSync(workerPath, { force: true });
+    console.log('[build-worker] Cleaned generated worker.js artifacts (source of truth: worker-modules/*.js)');
   } else {
     splitWorkerIntoModules();
   }

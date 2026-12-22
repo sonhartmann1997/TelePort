@@ -5,7 +5,7 @@ import { assembleWorkerFromModules, extractStaticTmaAssets } from './build-worke
 
 const rootDir = process.cwd();
 const modulesDir = path.join(rootDir, 'worker-modules');
-const workerPath = path.join(rootDir, 'worker.js');
+const workerPath = path.join(rootDir, 'build', 'worker.js');
 const publicWorkerPath = path.join(rootDir, 'public', 'worker.js');
 
 const TEMPLATE_LITERAL_MODULE_RE = /^08[a-z]-.*\.js$/;
@@ -252,7 +252,7 @@ async function verifyAndAssembleWorker() {
     process.exit(1);
   }
 
-  // 2. Assemble worker-modules/*.js -> worker.js
+  // 2. Assemble worker-modules/*.js -> build/worker.js (nur außerhalb AI Studio / in CI schreiben)
   let code = assembleWorkerFromModules();
   if (!code && fs.existsSync(workerPath)) {
     code = fs.readFileSync(workerPath, 'utf8');
@@ -260,22 +260,22 @@ async function verifyAndAssembleWorker() {
 
   if (!code || code.length < 1000) {
     console.error(
-      '[Pre-Build Check] Fehler: Kein gültiger Worker-Code in worker-modules/ oder worker.js gefunden.'
+      '[Pre-Build Check] Fehler: Kein gültiger Worker-Code in worker-modules/ oder build/worker.js gefunden.'
     );
     process.exit(1);
   }
 
-  // Auf Cloudflare Build CI die vollständige/slim worker.js erst nach Verifikation schreiben; in AI Studio als kompakten Stub belassen (verhindert GitHub Sync >1MB Limit)
+  const isCiOrCloudflareBuild = Boolean(
+    process.env.WORKERS_CI || process.env.CF_PAGES || process.env.GITHUB_ACTIONS
+  );
   const isAiStudioWorkspace =
+    !isCiOrCloudflareBuild &&
     (process.env.DISABLE_HMR === 'true' ||
       fs.existsSync('/.aistudio') ||
       fs.existsSync(path.join(rootDir, '.aistudio'))) &&
     !process.argv.includes('--write-full');
-  if (isAiStudioWorkspace) {
-    const stub =
-      '// Auto-assembled at build time from /worker-modules/*.js via scripts/prebuild-worker-check.mjs\nexport default { async fetch() { return new Response("Assembled at build time"); } };\n';
-    fs.writeFileSync(workerPath, stub, 'utf8');
-  } else {
+  if (!isAiStudioWorkspace) {
+    fs.mkdirSync(path.dirname(workerPath), { recursive: true });
     fs.writeFileSync(workerPath, code, 'utf8');
   }
 
