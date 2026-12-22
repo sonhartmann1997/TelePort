@@ -282,7 +282,7 @@ async function runTests() {
   );
   assert.equal(guestProfileWriteRes.status, 403);
 
-  // 7. Revoke Guest Pass -> subsequent calls with guestSession return 401
+  // 7. Revoke Guest Pass -> subsequent calls with guestSession return 403 DEVICE_REVOKED
   const revokeRes = await worker.fetch(
     new Request('https://tp.example/api/user/guest-pass/revoke', {
       method: 'POST',
@@ -302,7 +302,8 @@ async function runTests() {
     env,
     { waitUntil() {} }
   );
-  assert.equal(afterRevokeState.status, 401);
+  assert.equal(afterRevokeState.status, 403);
+  assert.equal(((await afterRevokeState.json()) as any).error, 'DEVICE_REVOKED');
 
   // 8. Admin lists all guest passes & revokes another guest pass via X-Admin-Sig
   const signAdm = async (m: string, p: string, b: string) => {
