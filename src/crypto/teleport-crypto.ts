@@ -1025,6 +1025,20 @@ export function verifyDeviceEncKeyBind(
   encPubKeyB64u: string,
   sigB64u: string
 ): boolean {
+  const devPubB64u =
+    typeof deviceEd25519PublicKey === 'string'
+      ? deviceEd25519PublicKey.trim()
+      : bytesToBase64Url(deviceEd25519PublicKey);
+  if (
+    verifyDeviceEncKeyBindSig({
+      deviceId,
+      devicePubKeyB64u: devPubB64u,
+      deviceEncPubKeyB64u: encPubKeyB64u,
+      encKeySigB64u: sigB64u,
+    })
+  ) {
+    return true;
+  }
   return ed25519Verify(
     deviceEd25519PublicKey,
     buildDeviceEncBindString(deviceId, encPubKeyB64u),

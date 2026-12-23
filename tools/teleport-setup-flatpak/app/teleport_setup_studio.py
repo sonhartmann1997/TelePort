@@ -61,6 +61,32 @@ FORBIDDEN_VAULT_CF_KEYS = {
     "USER_PRIVATE_KEY",
 }
 
+_LOG_REDACT_PATTERNS: List[Tuple[re.Pattern, str]] = [
+    (re.compile(r"(#(?:inv|card)=)[A-Za-z0-9._-]{8,}"), r"\1[REDACTED]"),
+    (re.compile(r"\bTPKEY1:[A-Za-z0-9._-]{8,}"), "TPKEY1:[REDACTED]"),
+    (re.compile(r"\btpgp_[A-Za-z0-9_-]{8,}"), "tpgp_[REDACTED]"),
+    (re.compile(r"(Bearer\s+)[A-Za-z0-9._-]{12,}", re.IGNORECASE), r"\1[REDACTED]"),
+    (re.compile(r"\b\d{6,12}:[A-Za-z0-9_-]{25,}\b"), "[TG_BOT_TOKEN_REDACTED]"),
+    (
+        re.compile(
+            r'("(?:claim_token|magic_link|copyable_code|pass_token|user_psk|live_app_key|api_hash|private_key|admin_priv_key|session_token|whatsapp_share_text|telegram_share_text)"\s*:\s*")[^"]+(")',
+            re.IGNORECASE,
+        ),
+        r"\1[REDACTED]\2",
+    ),
+]
+
+
+_STUDIO_LOG_LOCK = threading.Lock()
+
+
+def redact_sensitive_log_text(text: str) -> str:
+    """Masks tokens, invite secrets, and key material before writing to studio.log or UI logs."""
+    out = str(text or "")
+    for pat, repl in _LOG_REDACT_PATTERNS:
+        out = pat.sub(repl, out)
+    return out
+
 
 def load_vault_secrets_0600(vault_dir: str) -> Dict[str, str]:
     """Reads locally saved Cloudflare Worker secrets/tokens from the 0600 vault file."""
@@ -3141,12 +3167,21 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
 
     def append_log(self, text: str) -> None:
         ts = time.strftime("%H:%M:%S")
-        line = f"[{ts}] {text}\n"
+        safe_text = redact_sensitive_log_text(text)
+        line = f"[{ts}] {safe_text}\n"
         try:
-            STUDIO_LOG_FILE.parent.mkdir(parents=True, exist_ok=True)
-            with open(STUDIO_LOG_FILE, "a", encoding="utf-8") as fh:
-                fh.write(line)
-            os.chmod(STUDIO_LOG_FILE, 0o600)
+            with _STUDIO_LOG_LOCK:
+                STUDIO_LOG_FILE.parent.mkdir(parents=True, exist_ok=True)
+                os.chmod(STUDIO_LOG_FILE.parent, 0o700)
+                if STUDIO_LOG_FILE.is_file() and STUDIO_LOG_FILE.stat().st_size > 2 * 1024 * 1024:
+                    tail_bytes = STUDIO_LOG_FILE.read_bytes()[-(512 * 1024) :]
+                    trim_fd = os.open(str(STUDIO_LOG_FILE), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+                    with os.fdopen(trim_fd, "wb") as tfh:
+                        tfh.write(tail_bytes)
+                fd = os.open(str(STUDIO_LOG_FILE), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+                with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    fh.write(line)
+                os.chmod(STUDIO_LOG_FILE, 0o600)
         except Exception:
             pass
 
@@ -3200,6 +3235,7 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
         extra_env: Optional[Dict[str, str]] = None,
         on_line: Optional[Callable[[str], None]] = None,
         log_output: bool = True,
+        timeout_sec: Optional[float] = None,
     ) -> Tuple[int, str]:
         """Runs a host command synchronously inside a background worker thread, streaming live output."""
         cmd = build_host_command(argv, cwd, extra_env)
@@ -3207,40 +3243,71 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
         if not IN_FLATPAK and extra_env:
             env.update(extra_env)
         collected: List[str] = []
-        proc = subprocess.Popen(
-            cmd,
-            cwd=None if IN_FLATPAK else cwd,
-            env=env,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            bufsize=1,
-        )
-        assert proc.stdout is not None
-        for raw_line in proc.stdout:
-            line = raw_line.rstrip("\r\n")
-            if line.startswith("PROGRESS_JSON:"):
-                try:
-                    ev = json.loads(line[len("PROGRESS_JSON:") :])
-                    pct = float(ev.get("percent", 0)) / 100.0
-                    msg = str(ev.get("message", ""))
-                    self._has_exact_progress = True
-                    self._set_status(f"{msg} ({int(pct * 100)}%)", pct)
-                    self.append_log(f"[{int(pct * 100)}%] {msg}")
-                    if on_line is not None:
-                        on_line(line)
-                    continue
-                except Exception:
-                    pass
-            collected.append(line)
-            if on_line is not None:
-                try:
-                    on_line(line)
-                except Exception:
-                    pass
+        try:
+            proc = subprocess.Popen(
+                cmd,
+                cwd=None if IN_FLATPAK else cwd,
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                bufsize=1,
+            )
+        except OSError as exc:
+            err_msg = f"Befehl konnte nicht gestartet werden: {exc}"
             if log_output:
-                self.append_log(line)
-        rc = proc.wait()
+                self.append_log(err_msg)
+            return -1, err_msg
+        timed_out = threading.Event()
+        watchdog: Optional[threading.Timer] = None
+        if timeout_sec is not None and timeout_sec > 0:
+            def _on_timeout() -> None:
+                timed_out.set()
+                try:
+                    proc.terminate()
+                except Exception:
+                    pass
+                try:
+                    proc.wait(timeout=2)
+                except Exception:
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
+            watchdog = threading.Timer(timeout_sec, _on_timeout)
+            watchdog.daemon = True
+            watchdog.start()
+        try:
+            assert proc.stdout is not None
+            for raw_line in proc.stdout:
+                line = raw_line.rstrip("\r\n")
+                if line.startswith("PROGRESS_JSON:"):
+                    try:
+                        ev = json.loads(line[len("PROGRESS_JSON:") :])
+                        pct = float(ev.get("percent", 0)) / 100.0
+                        msg = str(ev.get("message", ""))
+                        self._has_exact_progress = True
+                        self._set_status(f"{msg} ({int(pct * 100)}%)", pct)
+                        self.append_log(f"[{int(pct * 100)}%] {msg}")
+                        if on_line is not None:
+                            on_line(line)
+                        continue
+                    except Exception:
+                        pass
+                collected.append(line)
+                if on_line is not None:
+                    try:
+                        on_line(line)
+                    except Exception:
+                        pass
+                if log_output:
+                    self.append_log(line)
+            rc = proc.wait()
+        finally:
+            if watchdog is not None:
+                watchdog.cancel()
+        if timed_out.is_set():
+            return -1, f"Zeitüberschreitung nach {int(timeout_sec or 0)}s."
         return rc, "\n".join(collected)
 
     def _run_background(self, title: str, fn: Callable[[], Tuple[bool, str]]) -> None:
@@ -3339,7 +3406,7 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
         )
         r_q_grant.add_prefix(Gtk.Image.new_from_icon_name("dialog-password-symbolic"))
         b_q_grant = Gtk.Button(label="Freigeben", valign=Gtk.Align.CENTER)
-        b_q_grant.connect("clicked", lambda _b: self._on_admin_grant_all_keys(b_q_grant))
+        b_q_grant.connect("clicked", lambda _b: self._on_admin_grant_all(b_q_grant))
         r_q_grant.add_suffix(b_q_grant)
         grp_daily.add(r_q_grant)
         body.append(grp_daily)
@@ -8449,7 +8516,7 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
         root_box.set_margin_start(16)
         root_box.set_margin_end(16)
 
-        poll_state: Dict[str, Any] = {"timer_id": None, "invite_id": "", "closed": False}
+        poll_state: Dict[str, Any] = {"timer_id": None, "invite_id": "", "closed": False, "in_flight": False, "ticks": 0}
 
         def _stop_poll() -> None:
             poll_state["closed"] = True
@@ -8598,20 +8665,29 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
         def _poll_invite_status() -> bool:
             if poll_state["closed"] or not poll_state["invite_id"]:
                 return False
+            if poll_state.get("in_flight"):
+                return True
+            poll_state["ticks"] = int(poll_state.get("ticks") or 0) + 1
+            if poll_state["ticks"] > 225:
+                _stop_poll()
+                live_status_pill.set_text("Auto-Prüfung pausiert (Link bleibt gültig)")
+                return False
+            poll_state["in_flight"] = True
             inv_id = str(poll_state["invite_id"])
             def _bg() -> None:
-                rc, out = self._exec_sync_host(
-                    [
-                        "npx", "tsx", "scripts/admin-ops.ts", "list-vip-invites",
-                        "--worker-url", worker_url,
-                        "--vault-dir", vault_dir,
-                    ],
-                    repo_dir,
-                    log_output=False,
-                )
-                if rc != 0 or poll_state["closed"]:
-                    return
                 try:
+                    rc, out = self._exec_sync_host(
+                        [
+                            "npx", "tsx", "scripts/admin-ops.ts", "list-vip-invites",
+                            "--worker-url", worker_url,
+                            "--vault-dir", vault_dir,
+                        ],
+                        repo_dir,
+                        log_output=False,
+                        timeout_sec=25.0,
+                    )
+                    if rc != 0 or poll_state["closed"]:
+                        return
                     j_start = out.find("{")
                     parsed = json.loads(out[j_start:]) if j_start >= 0 else {}
                     invites = parsed.get("invites") or []
@@ -8644,6 +8720,8 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
                     GLib.idle_add(_upd)
                 except Exception:
                     pass
+                finally:
+                    poll_state["in_flight"] = False
             threading.Thread(target=_bg, daemon=True).start()
             return True
 

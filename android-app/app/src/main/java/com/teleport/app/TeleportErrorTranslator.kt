@@ -71,8 +71,12 @@ object TeleportErrorTranslator {
         "KEY_VERSION_STALE",
         "VERSION_CONFLICT",
         "CHUNK_SOURCE_MISSING",
+        "DEVICE_ID_ALREADY_REVOKED",
         "DEVICE_REVOKED",
+        "USER_REVOKED_OR_INACTIVE",
         "USER_REVOKED",
+        "MAX_ACTIVE_DEVICES_REACHED",
+        "REVOCATION_CHURN_LIMIT_EXCEEDED",
         "INVALID_POW",
         "POW_REQUIRED",
         "PAIRING_EXPIRED",
@@ -255,9 +259,21 @@ object TeleportErrorTranslator {
                 errorCode = resolvedCode,
                 userMessage = "Die Mediendatei im Telegram-Speicherkanal wurde nicht gefunden."
             )
-            "DEVICE_REVOKED", "USER_REVOKED" -> TranslatedError(
+            "DEVICE_REVOKED", "DEVICE_ID_ALREADY_REVOKED", "USER_REVOKED", "USER_REVOKED_OR_INACTIVE" -> TranslatedError(
                 errorCode = resolvedCode,
-                userMessage = "Dieses Gerät wurde gesperrt oder widerrufen. Bitte über dein Hauptgerät neu koppeln."
+                userMessage = if (resolvedCode == "USER_REVOKED_OR_INACTIVE" || resolvedCode == "USER_REVOKED") {
+                    "Dieses Konto wurde gesperrt oder deaktiviert. Bitte im Setup Studio prüfen."
+                } else {
+                    "Dieses Gerät wurde gesperrt oder widerrufen. Bitte über dein Hauptgerät neu koppeln."
+                }
+            )
+            "MAX_ACTIVE_DEVICES_REACHED" -> TranslatedError(
+                errorCode = resolvedCode,
+                userMessage = "Die maximale Geräteanzahl für dieses Konto ist erreicht. Bitte zuerst ein nicht mehr genutztes Gerät entfernen."
+            )
+            "REVOCATION_CHURN_LIMIT_EXCEEDED" -> TranslatedError(
+                errorCode = resolvedCode,
+                userMessage = "Zu viele Gerätewechsel in den letzten 30 Tagen. Ein Admin kann das Gerät direkt im Setup Studio freigeben."
             )
             "INVALID_POW", "POW_REQUIRED" -> TranslatedError(
                 errorCode = resolvedCode,

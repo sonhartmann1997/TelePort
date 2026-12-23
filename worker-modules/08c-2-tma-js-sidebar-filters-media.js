@@ -3391,33 +3391,34 @@
             } else if (isTvDev) {
               bodyHtml += '<div class="tp-acc-card">' +
                 '<div class="tp-acc-card-head">' +
-                  '<div class="tp-acc-card-title">Fernseher per Code verbinden</div>' +
-                  '<p class="tp-acc-card-desc">Zeigt einen 8-stelligen Code zum Bestätigen am Handy — inklusive sicherer Schlüssel-Übertragung.</p>' +
+                  '<div class="tp-acc-card-title">Fernseher mit 6-Ziffern-Code verbinden</div>' +
+                  '<p class="tp-acc-card-desc">Zeigt einen 6-stelligen Verbindungscode &amp; 3 Sicherheitssymbole zur direkten Freigabe — ohne Passwort.</p>' +
                 '</div>' +
-                '<button type="button" class="btn green ui-inline tp-acc-primary-cta" onclick="openTeleportV1FromAccountModalClient(\\'pair_tv\\')">' + uiIcoClient("tv", "ui-ico-sm") + '<span>Kopplungs-Code anzeigen</span></button>' +
+                '<button type="button" class="btn green ui-inline tp-acc-primary-cta" onclick="openK3DirectOnboardingFromAccountClient(\\'live\\')">' + uiIcoClient("tv", "ui-ico-sm") + '<span>6-stelligen Code anzeigen</span></button>' +
               '</div>';
             } else {
               bodyHtml += '<div class="tp-acc-card">' +
                 '<div class="tp-acc-card-head">' +
-                  '<div class="tp-acc-card-title">Schnell-Login per Telegram-Bot</div>' +
-                  '<p class="tp-acc-card-desc">Funktioniert in jedem Browser ohne Cookies — einfach Code kurz im Bot bestätigen.</p>' +
+                  '<div class="tp-acc-card-title">Schnell-Start im Browser</div>' +
+                  '<p class="tp-acc-card-desc">Verbinde dieses Gerät per 6-Ziffern-Code oder löse deinen VIP-Einladungslink direkt ein — ohne Telegram-Login.</p>' +
                 '</div>' +
-                '<button type="button" id="botCodeLoginBtn" class="btn blue ui-inline tp-acc-primary-cta" onclick="startBotCodeLoginChallengeClient(this)">' + uiIcoClient("phone", "ui-ico-sm") + '<span>Bot-Code anfordern</span></button>' +
-                '<div id="botCodeChallengeBox"></div>' +
+                '<div class="tp-acc-quick-grid">' +
+                  '<button type="button" class="btn green ui-inline tp-acc-primary-cta" onclick="openK3DirectOnboardingFromAccountClient(\\'live\\')">' + uiIcoClient("tv", "ui-ico-sm") + '<span>6-Ziffern-Code</span></button>' +
+                  '<button type="button" class="btn blue ui-inline tp-acc-primary-cta" onclick="openK3DirectOnboardingFromAccountClient(\\'code\\')">' + uiIcoClient("key", "ui-ico-sm") + '<span>VIP-Link / Code</span></button>' +
+                '</div>' +
               '</div>';
             }
 
             // Alle sekundären Wege ruhig und geordnet in EINEM aufklappbaren Drawer
             let altRowsHtml = "";
-            if (hasLiveTmaInitForLogin || isTvDev) {
-              altRowsHtml += '<button type="button" id="botCodeLoginBtn" class="btn ui-inline tp-acc-alt-row" onclick="startBotCodeLoginChallengeClient(this)">' + uiIcoClient("phone", "ui-ico-sm") + '<span>Per 6-stelligem Telegram-Bot-Code anmelden</span></button>' +
-                '<div id="botCodeChallengeBox"></div>';
-            }
+            altRowsHtml += '<button type="button" id="botCodeLoginBtn" class="btn ui-inline tp-acc-alt-row" onclick="startBotCodeLoginChallengeClient(this)">' + uiIcoClient("phone", "ui-ico-sm") + '<span>Per 6-stelligem Telegram-Bot-Code anmelden</span></button>' +
+              '<div id="botCodeChallengeBox"></div>';
             if (!isTvDev) {
-              altRowsHtml += '<button type="button" class="btn ui-inline tp-acc-alt-row" onclick="openTeleportV1FromAccountModalClient(\\'pair_tv\\')">' + uiIcoClient("tv", "ui-ico-sm") + '<span>Zweitgerät per 8-stelligem Code koppeln</span></button>' +
+              altRowsHtml += '<button type="button" class="btn ui-inline tp-acc-alt-row" onclick="openTeleportV1FromAccountModalClient(\\'pair_tv\\')">' + uiIcoClient("tv", "ui-ico-sm") + '<span>Zweitgerät per 8-stelligem Code koppeln (Alt)</span></button>' +
                 '<button type="button" class="btn ui-inline tp-acc-alt-row" onclick="openTeleportV1FromAccountModalClient(\\'recovery\\')">' + uiIcoClient("key", "ui-ico-sm") + '<span>Recovery-Backup importieren</span></button>';
             } else {
-              altRowsHtml += '<button type="button" class="btn ui-inline tp-acc-alt-row" onclick="openTeleportV1FromAccountModalClient(\\'devices\\')">' + uiIcoClient("shield", "ui-ico-sm") + '<span>Meine Geräte &amp; Schlüssel</span></button>';
+              altRowsHtml += '<button type="button" class="btn ui-inline tp-acc-alt-row" onclick="openTeleportV1FromAccountModalClient(\\'pair_tv\\')">' + uiIcoClient("tv", "ui-ico-sm") + '<span>Mit Smartphone-QR / 8-stelligem Code koppeln</span></button>' +
+                '<button type="button" class="btn ui-inline tp-acc-alt-row" onclick="openTeleportV1FromAccountModalClient(\\'devices\\')">' + uiIcoClient("shield", "ui-ico-sm") + '<span>Meine Geräte &amp; Schlüssel</span></button>';
             }
             if (!isTvDev && !isNativeApk) {
               altRowsHtml += '<div class="tp-acc-divider"></div>' +

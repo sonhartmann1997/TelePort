@@ -2,7 +2,7 @@
 // @ANCHOR: TMA_BACKEND_API
 
 const TP_V1_CORS_ALLOW_HEADERS =
-  "Content-Type, Authorization, X-Telegram-Init-Data, X-Teleport-Session, X-Device-Id, X-TP-Device-Id, X-Device-Ts, X-Device-Sig, X-TP-User-Hash, X-Recovery-Pin-Token, X-Admin-Timestamp, X-Admin-Nonce, X-Admin-Sig, X-Admin-Signature, X-TP-Timestamp, X-TP-Signature, X-Client-Timestamp, X-Health-Secret, X-Teleport-Health-Secret, If-None-Match, X-Idempotency-Key, X-TP-Idempotency-Key";
+  "Content-Type, Authorization, X-Telegram-Init-Data, X-Teleport-Session, X-Device-Id, X-TP-Device-Id, X-Device-Ts, X-Device-Sig, X-TP-User-Hash, X-Recovery-Pin-Token, X-Admin-Timestamp, X-Admin-Nonce, X-Admin-Sig, X-Admin-Signature, X-TP-Timestamp, X-TP-Signature, X-TP-Body-Sha256, X-Client-Timestamp, X-Health-Secret, X-Teleport-Health-Secret, If-None-Match, X-Idempotency-Key, X-TP-Idempotency-Key";
 const TP_V1_CORS_EXPOSE_HEADERS = "Date, Retry-After, ETag";
 const TP_V1_BASE32_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
 const TP_V1_PAIRING_TTL_MS = 120 * 1000;
@@ -516,6 +516,57 @@ function tpV1IsValidTelegramUserId(raw) {
   return /^\d{4,20}$/.test(String(raw ?? "").trim());
 }
 
+const TP_V1_RAW_BODY_BYTES_MAP = new WeakMap();
+const TP_V1_DEV_SIG_REPLAY_MAP = new Map();
+const TP_V1_DEV_SIG_REPLAY_MAX = 4096;
+const TP_V1_DEV_SIG_REPLAY_TTL_MS = 240 * 1000;
+
+function tpV1CheckAndRememberDevSigReplay(sigKey, nowMs) {
+  if (!sigKey) return false;
+  const existingExp = TP_V1_DEV_SIG_REPLAY_MAP.get(sigKey);
+  if (existingExp && existingExp > nowMs) {
+    return false;
+  }
+  if (TP_V1_DEV_SIG_REPLAY_MAP.size >= TP_V1_DEV_SIG_REPLAY_MAX) {
+    for (const [k, exp] of TP_V1_DEV_SIG_REPLAY_MAP.entries()) {
+      if (exp <= nowMs || TP_V1_DEV_SIG_REPLAY_MAP.size >= TP_V1_DEV_SIG_REPLAY_MAX) {
+        TP_V1_DEV_SIG_REPLAY_MAP.delete(k);
+        if (TP_V1_DEV_SIG_REPLAY_MAP.size < TP_V1_DEV_SIG_REPLAY_MAX - 256) break;
+      }
+    }
+  }
+  TP_V1_DEV_SIG_REPLAY_MAP.set(sigKey, nowMs + TP_V1_DEV_SIG_REPLAY_TTL_MS);
+  return true;
+}
+
+const TP_V1_MAX_HASHED_BODY_BYTES = 2 * 1024 * 1024;
+
+async function tpV1ComputeRequestBodySha256Hex(request) {
+  let rawBytes = TP_V1_RAW_BODY_BYTES_MAP.get(request);
+  if (!rawBytes) {
+    const contentLenRaw = request.headers.get("Content-Length");
+    if (contentLenRaw !== null && String(contentLenRaw).trim() !== "") {
+      const contentLen = Number(contentLenRaw);
+      if (Number.isFinite(contentLen) && contentLen > TP_V1_MAX_HASHED_BODY_BYTES) {
+        return null;
+      }
+    }
+    try {
+      const cloned = request.clone();
+      const buf = await cloned.arrayBuffer();
+      if (buf.byteLength > TP_V1_MAX_HASHED_BODY_BYTES) {
+        return null;
+      }
+      rawBytes = new Uint8Array(buf);
+      TP_V1_RAW_BODY_BYTES_MAP.set(request, rawBytes);
+    } catch {
+      return null;
+    }
+  }
+  const digest = await crypto.subtle.digest("SHA-256", rawBytes);
+  return tpV1BytesToHex(new Uint8Array(digest));
+}
+
 async function tpV1ReadJsonBodyLimited(request, maxBytes = TP_V1_MAX_JSON_BODY_BYTES) {
   const contentLenRaw = request.headers.get("Content-Length");
   if (contentLenRaw !== null && String(contentLenRaw).trim() !== "") {
@@ -525,14 +576,21 @@ async function tpV1ReadJsonBodyLimited(request, maxBytes = TP_V1_MAX_JSON_BODY_B
     }
   }
   try {
-    const buf = await request.arrayBuffer();
-    if (buf.byteLength > maxBytes) {
+    let rawBytes = TP_V1_RAW_BODY_BYTES_MAP.get(request);
+    if (!rawBytes) {
+      const buf = await request.arrayBuffer();
+      if (buf.byteLength > maxBytes) {
+        return { ok: false, status: 413, error: "PAYLOAD_TOO_LARGE", maxBytes, body: {} };
+      }
+      rawBytes = new Uint8Array(buf);
+      TP_V1_RAW_BODY_BYTES_MAP.set(request, rawBytes);
+    } else if (rawBytes.byteLength > maxBytes) {
       return { ok: false, status: 413, error: "PAYLOAD_TOO_LARGE", maxBytes, body: {} };
     }
-    if (buf.byteLength === 0) {
+    if (rawBytes.byteLength === 0) {
       return { ok: true, status: 200, error: "", maxBytes, body: {} };
     }
-    const text = new TextDecoder().decode(buf);
+    const text = new TextDecoder().decode(rawBytes);
     if (!text.trim()) {
       return { ok: true, status: 200, error: "", maxBytes, body: {} };
     }
@@ -992,12 +1050,39 @@ async function tpV1ResolveAuthenticatedCaller(request, env, rawDb, bodyObj = nul
         } catch {
           reqPath = "/";
         }
-        const sigPayload = `TP_DEV_AUTH_V1\n${String(request.method || "GET").toUpperCase()}\n${reqPath}\n${reqDeviceId}\n${devTsRaw}`;
-        const sigOk = await tpV14VerifyEd25519StrictB64u(
-          String(devRow.device_pubkey_b64u),
-          sigPayload,
-          devSigRaw
-        );
+        const reqMethod = String(request.method || "GET").toUpperCase();
+        const isMutatingMethod =
+          reqMethod === "POST" || reqMethod === "PUT" || reqMethod === "PATCH" || reqMethod === "DELETE";
+        const reqBodySha256Raw = String(request.headers.get("X-TP-Body-Sha256") || "")
+          .trim()
+          .toLowerCase();
+        let sigOk = false;
+        if (reqBodySha256Raw) {
+          if (/^[0-9a-f]{64}$/.test(reqBodySha256Raw)) {
+            const actualBodyHash = await tpV1ComputeRequestBodySha256Hex(request);
+            if (actualBodyHash && tpV1TimingSafeEqualStr(reqBodySha256Raw, actualBodyHash)) {
+              const sigPayloadV2 = `TP_DEV_AUTH_V2\n${reqMethod}\n${reqPath}\n${reqDeviceId}\n${devTsRaw}\n${reqBodySha256Raw}`;
+              sigOk = await tpV14VerifyEd25519StrictB64u(
+                String(devRow.device_pubkey_b64u),
+                sigPayloadV2,
+                devSigRaw
+              );
+            }
+          }
+        } else if (!isMutatingMethod) {
+          const sigPayload = `TP_DEV_AUTH_V1\n${reqMethod}\n${reqPath}\n${reqDeviceId}\n${devTsRaw}`;
+          sigOk = await tpV14VerifyEd25519StrictB64u(
+            String(devRow.device_pubkey_b64u),
+            sigPayload,
+            devSigRaw
+          );
+        }
+        if (sigOk && isMutatingMethod) {
+          const replayKey = `${reqDeviceId}:${reqMethod}:${reqPath}:${devSigRaw}`;
+          if (!tpV1CheckAndRememberDevSigReplay(replayKey, nowMs)) {
+            sigOk = false;
+          }
+        }
         if (sigOk) {
           const isVip =
             devRow.status !== "shadow_quarantine" &&
@@ -2002,6 +2087,9 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
     if (!caller) {
       return tpV1AuthRejectedResponse(request, url, env);
     }
+    if (caller.is_guest) {
+      return tpV1JsonResponse(request, url, env, { ok: false, error: "GUEST_ACCESS_FORBIDDEN" }, 403);
+    }
     if (caller.shadow_quarantine) {
       return tpV1JsonResponse(request, url, env, { ok: false, error: "ACCOUNT_RESTRICTED" }, 403);
     }
@@ -2110,10 +2198,12 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
       );
     }
 
-    const bindMsg = `TP_ENC_BIND:${deviceId}:${encPubKey}`;
+    const bindMsgV14 = `TP_ENC_BIND:${deviceId}:${encPubKey}`;
+    const bindMsgK2 = `TP_ENC_BIND\n${deviceId}\n${encPubKey}\n${devicePubKey}`;
     const validBind =
       typeof tpV14VerifyEd25519StrictB64u === "function"
-        ? await tpV14VerifyEd25519StrictB64u(devicePubKey, bindMsg, encKeySig)
+        ? (await tpV14VerifyEd25519StrictB64u(devicePubKey, bindMsgV14, encKeySig)) ||
+          (await tpV14VerifyEd25519StrictB64u(devicePubKey, bindMsgK2, encKeySig))
         : false;
     if (!validBind) {
       return tpV1JsonResponse(
@@ -2228,282 +2318,5 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
     });
   }
 
-  // 6. 2-Step SAS Pairing: /api/v1/pairing/{start,lookup,commit,poll}
-  if (method === "POST" && pathname === "/api/v1/pairing/start") {
-    const rate = tpV1CheckIpRateLimit(request, "pairing_start", 10, 60000);
-    if (!rate.ok) {
-      return tpV1JsonResponse(
-        request,
-        url,
-        env,
-        { ok: false, error: "RATE_LIMIT_EXCEEDED" },
-        429,
-        { "Retry-After": String(rate.retryAfterSec) }
-      );
-    }
-    const rawDb = await tpV1GetReadyDb(env);
-    if (!rawDb) {
-      return tpV1JsonResponse(request, url, env, { ok: false, error: "D1_UNAVAILABLE" }, 503);
-    }
-    const parsedBody = await tpV1ReadJsonBodyLimited(request);
-    if (!parsedBody.ok) {
-      return tpV1JsonResponse(
-        request,
-        url,
-        env,
-        { ok: false, error: parsedBody.error, max_bytes: parsedBody.maxBytes },
-        parsedBody.status
-      );
-    }
-    const body = parsedBody.body;
-    const deviceId = String(body?.device_id || "").trim();
-    const platformRaw = String(body?.platform || "android_tv").trim();
-    const platform = ["web", "android_tv", "android_mobile"].includes(platformRaw)
-      ? platformRaw
-      : "android_tv";
-    const deviceName = String(body?.device_name || "Teleport TV").trim().slice(0, 64);
-    const devicePubKey = String(body?.device_pubkey_b64u || "").trim();
-    const deviceEncPubKey = String(
-      body?.device_enc_pub_key || body?.enc_pub_key || ""
-    ).trim();
-    const encKeySig = String(body?.enc_key_sig_b64u || "").trim();
-
-    if (!deviceId || !devicePubKey || !deviceEncPubKey || !encKeySig) {
-      return tpV1JsonResponse(
-        request,
-        url,
-        env,
-        { ok: false, error: "PAIRING_START_FIELDS_MISSING" },
-        400
-      );
-    }
-    if (!tpV1IsValidSafeId(deviceId)) {
-      return tpV1JsonResponse(
-        request,
-        url,
-        env,
-        { ok: false, error: "INVALID_DEVICE_ID" },
-        400
-      );
-    }
-    if (!tpV1IsValidX25519PubKeyB64u(deviceEncPubKey)) {
-      return tpV1JsonResponse(
-        request,
-        url,
-        env,
-        { ok: false, error: "INVALID_X25519_PUBLIC_KEY" },
-        400
-      );
-    }
-
-    const bindMsg = `TP_ENC_BIND:${deviceId}:${deviceEncPubKey}`;
-    const validBind = await tpV1VerifyEd25519B64u(devicePubKey, bindMsg, encKeySig);
-    if (!validBind) {
-      return tpV1JsonResponse(
-        request,
-        url,
-        env,
-        { ok: false, error: "INVALID_ENC_KEY_BIND_SIGNATURE" },
-        400
-      );
-    }
-
-    const now = Date.now();
-    const expiresAt = now + TP_V1_PAIRING_TTL_MS;
-    const pairingCode = tpV1GeneratePairingCode(8);
-    if (typeof countD1Subrequest === "function") countD1Subrequest();
-    await rawDb
-      .prepare(
-        "INSERT INTO pairing_sessions (pairing_code, device_id, platform, device_name, device_pubkey_b64u, device_enc_pub_key, enc_key_sig_b64u, phone_enc_pub_key, user_hash, wrapped_app_keys_b64u, wrapped_user_key_b64u, attempts, status, expires_at, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, '', '', '', '', 0, 'pending', ?8, ?9)"
-      )
-      .bind(
-        pairingCode,
-        deviceId,
-        platform,
-        deviceName,
-        devicePubKey,
-        deviceEncPubKey,
-        encKeySig,
-        expiresAt,
-        now
-      )
-      .run();
-
-    return tpV1JsonResponse(request, url, env, {
-      ok: true,
-      pairing_code: pairingCode,
-      status: "pending",
-      expires_at: expiresAt,
-      ttl_seconds: 120,
-      ttl_sec: 120,
-    });
-  }
-
-  if (method === "POST" && pathname === "/api/v1/pairing/lookup") {
-    const rl = tpV1CheckIpRateLimit(request, "pairing_lookup", 15, 60000);
-    if (!rl.ok) {
-      return tpV1JsonResponse(
-        request,
-        url,
-        env,
-        { ok: false, error: "RATE_LIMITED", retry_after_ms: rl.retryAfterSec * 1000 },
-        429,
-        { "Retry-After": String(rl.retryAfterSec) }
-      );
-    }
-    const rawDb = await tpV1GetReadyDb(env);
-    if (!rawDb) {
-      return tpV1JsonResponse(request, url, env, { ok: false, error: "D1_UNAVAILABLE" }, 503);
-    }
-    const parsedBody = await tpV1ReadJsonBodyLimited(request);
-    if (!parsedBody.ok) {
-      return tpV1JsonResponse(
-        request,
-        url,
-        env,
-        { ok: false, error: parsedBody.error, max_bytes: parsedBody.maxBytes },
-        parsedBody.status
-      );
-    }
-    const body = parsedBody.body;
-    const caller = await tpV1ResolveAuthenticatedCaller(request, env, rawDb, body);
-    if (!caller) {
-      return tpV1AuthRejectedResponse(request, url, env);
-    }
-    if (caller.shadow_quarantine) {
-      return tpV1JsonResponse(request, url, env, { ok: false, error: "ACCOUNT_RESTRICTED" }, 403);
-    }
-
-    const pairingCode = String(body?.pairing_code || "")
-      .trim()
-      .toUpperCase();
-    const phoneEncPubKey = String(body?.phone_enc_pub_key || "").trim();
-    if (!pairingCode || !phoneEncPubKey) {
-      return tpV1JsonResponse(
-        request,
-        url,
-        env,
-        { ok: false, error: "PAIRING_LOOKUP_FIELDS_MISSING" },
-        400
-      );
-    }
-    if (!tpV1IsValidX25519PubKeyB64u(phoneEncPubKey)) {
-      return tpV1JsonResponse(
-        request,
-        url,
-        env,
-        { ok: false, error: "INVALID_X25519_PUBLIC_KEY" },
-        400
-      );
-    }
-
-    const now = Date.now();
-    if (typeof countD1Subrequest === "function") countD1Subrequest();
-    const session = await rawDb
-      .prepare("SELECT * FROM pairing_sessions WHERE pairing_code = ?1")
-      .bind(pairingCode)
-      .first();
-
-    if (!session || Number(session.expires_at || 0) < now || session.status === "expired") {
-      return tpV1JsonResponse(
-        request,
-        url,
-        env,
-        { ok: false, error: "PAIRING_SESSION_EXPIRED" },
-        410
-      );
-    }
-    if (Number(session.attempts || 0) >= TP_V1_PAIRING_MAX_ATTEMPTS) {
-      if (typeof countD1Subrequest === "function") countD1Subrequest();
-      await rawDb
-        .prepare("UPDATE pairing_sessions SET status = 'expired' WHERE pairing_code = ?1 AND status != 'approved'")
-        .bind(pairingCode)
-        .run();
-      return tpV1JsonResponse(
-        request,
-        url,
-        env,
-        { ok: false, error: "PAIRING_MAX_ATTEMPTS_EXCEEDED" },
-        429
-      );
-    }
-    if (session.status !== "pending" && session.user_hash !== caller.user_hash) {
-      if (typeof countD1Subrequest === "function") countD1Subrequest();
-      await rawDb
-        .prepare(
-          "UPDATE pairing_sessions SET attempts = attempts + 1, status = CASE WHEN attempts + 1 >= ?2 AND status != 'approved' THEN 'expired' ELSE status END WHERE pairing_code = ?1"
-        )
-        .bind(pairingCode, TP_V1_PAIRING_MAX_ATTEMPTS)
-        .run();
-      return tpV1JsonResponse(
-        request,
-        url,
-        env,
-        { ok: false, error: "PAIRING_SESSION_CLAIMED" },
-        409
-      );
-    }
-
-    if (typeof countD1Subrequest === "function") countD1Subrequest();
-    const claimRes = await rawDb
-      .prepare(
-        "UPDATE pairing_sessions SET phone_enc_pub_key = ?1, user_hash = ?2, status = 'sas_ready', attempts = attempts + 1 WHERE pairing_code = ?3 AND expires_at >= ?4 AND attempts < ?5 AND (status = 'pending' OR (status = 'sas_ready' AND user_hash = ?2))"
-      )
-      .bind(phoneEncPubKey, caller.user_hash, pairingCode, now, TP_V1_PAIRING_MAX_ATTEMPTS)
-      .run();
-    if (Number(claimRes?.meta?.changes ?? 0) !== 1) {
-      if (typeof countD1Subrequest === "function") countD1Subrequest();
-      const latestSession = await rawDb
-        .prepare("SELECT status, expires_at, attempts FROM pairing_sessions WHERE pairing_code = ?1")
-        .bind(pairingCode)
-        .first();
-      if (
-        !latestSession ||
-        Number(latestSession.expires_at || 0) < now ||
-        latestSession.status === "expired"
-      ) {
-        return tpV1JsonResponse(
-          request,
-          url,
-          env,
-          { ok: false, error: "PAIRING_SESSION_EXPIRED" },
-          410
-        );
-      }
-      if (Number(latestSession.attempts || 0) >= TP_V1_PAIRING_MAX_ATTEMPTS) {
-        if (typeof countD1Subrequest === "function") countD1Subrequest();
-        await rawDb
-          .prepare("UPDATE pairing_sessions SET status = 'expired' WHERE pairing_code = ?1 AND status != 'approved'")
-          .bind(pairingCode)
-          .run();
-        return tpV1JsonResponse(
-          request,
-          url,
-          env,
-          { ok: false, error: "PAIRING_MAX_ATTEMPTS_EXCEEDED" },
-          429
-        );
-      }
-      return tpV1JsonResponse(
-        request,
-        url,
-        env,
-        { ok: false, error: "PAIRING_SESSION_CLAIMED" },
-        409
-      );
-    }
-
-    return tpV1JsonResponse(request, url, env, {
-      ok: true,
-      pairing_code: pairingCode,
-      status: "sas_ready",
-      device_id: session.device_id,
-      device_name: session.device_name || "",
-      platform: session.platform || "android_tv",
-      device_pubkey_b64u: session.device_pubkey_b64u,
-      device_enc_pub_key: session.device_enc_pub_key,
-      enc_key_sig_b64u: session.enc_key_sig_b64u,
-      user_hash: caller.user_hash,
-      current_key_version: caller.current_key_version,
-    });
-  }
+  // 6. 2-Step SAS Pairing (/api/v1/pairing/{pow,start,lookup,commit,poll}) is handled strictly
+  // by 09-1-teleport-v14-guards.js (hardened PoW + 0x02 envelopes + atomic CAS). Legacy shadow routes removed.

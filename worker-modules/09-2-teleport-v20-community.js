@@ -173,6 +173,21 @@ async function handleTeleportV20CommunityRequest(request, url, env, _ctx, method
         400
       );
     }
+    const minWriteKeyVersion = Number(caller.min_write_key_version || 1);
+    if (keyVersion < minWriteKeyVersion) {
+      return tpV1JsonResponse(
+        request,
+        url,
+        env,
+        {
+          ok: false,
+          error: "KEY_VERSION_STALE",
+          min_write_key_version: minWriteKeyVersion,
+          current_key_version: Number(caller.current_key_version || minWriteKeyVersion),
+        },
+        409
+      );
+    }
     if (encryptedProfile.length > TP_V1_MAX_USER_STATE_ENVELOPE_B64U) {
       return tpV1JsonResponse(
         request,
@@ -200,7 +215,7 @@ async function handleTeleportV20CommunityRequest(request, url, env, _ctx, method
       await tpV1RunD1BatchWithRetry(rawDb, [
         rawDb
           .prepare(
-            "INSERT INTO user_profiles (user_hash, profile_id, key_version, is_deleted, encrypted_profile_b64u, updated_at) VALUES (?1, ?2, ?3, 1, ?4, ?5) ON CONFLICT(user_hash, profile_id) DO UPDATE SET key_version = excluded.key_version, is_deleted = 1, encrypted_profile_b64u = excluded.encrypted_profile_b64u, updated_at = excluded.updated_at"
+            "INSERT INTO user_profiles (user_hash, profile_id, key_version, is_deleted, encrypted_profile_b64u, updated_at) VALUES (?1, ?2, ?3, 1, ?4, ?5) ON CONFLICT(user_hash, profile_id) DO UPDATE SET key_version = excluded.key_version, is_deleted = 1, encrypted_profile_b64u = excluded.encrypted_profile_b64u, updated_at = excluded.updated_at WHERE excluded.updated_at >= user_profiles.updated_at"
           )
           .bind(caller.user_hash, profileId, keyVersion, encryptedProfile, now),
       ]);
@@ -214,7 +229,7 @@ async function handleTeleportV20CommunityRequest(request, url, env, _ctx, method
     const upsertRes = await tpV1RunD1BatchWithRetry(rawDb, [
       rawDb
         .prepare(
-          "INSERT INTO user_profiles (user_hash, profile_id, key_version, is_deleted, encrypted_profile_b64u, updated_at) SELECT ?1, ?2, ?3, 0, ?4, ?5 WHERE (SELECT COUNT(1) FROM user_profiles WHERE user_hash = ?1 AND is_deleted = 0 AND profile_id != ?2) < 5 ON CONFLICT(user_hash, profile_id) DO UPDATE SET key_version = excluded.key_version, is_deleted = 0, encrypted_profile_b64u = excluded.encrypted_profile_b64u, updated_at = excluded.updated_at"
+          "INSERT INTO user_profiles (user_hash, profile_id, key_version, is_deleted, encrypted_profile_b64u, updated_at) SELECT ?1, ?2, ?3, 0, ?4, ?5 WHERE (SELECT COUNT(1) FROM user_profiles WHERE user_hash = ?1 AND is_deleted = 0 AND profile_id != ?2) < 5 ON CONFLICT(user_hash, profile_id) DO UPDATE SET key_version = excluded.key_version, is_deleted = 0, encrypted_profile_b64u = excluded.encrypted_profile_b64u, updated_at = excluded.updated_at WHERE excluded.updated_at >= user_profiles.updated_at"
         )
         .bind(caller.user_hash, profileId, keyVersion, encryptedProfile, now),
     ]);
@@ -338,13 +353,32 @@ async function handleTeleportV20CommunityRequest(request, url, env, _ctx, method
     const tokenHash = await tpV1Sha256Hex(passToken);
     const now = Date.now();
     const expiresAt = now + durationHours * 3600 * 1000;
-    await tpV1RunD1BatchWithRetry(rawDb, [
+    const maxActiveGuestPasses = 10;
+    const insGpRes = await tpV1RunD1BatchWithRetry(rawDb, [
       rawDb
         .prepare(
-          "INSERT INTO guest_passes (pass_id, owner_user_hash, token_hash, device_id, label, wrapped_readonly_app_key_b64u, is_revoked, expires_at, created_at) VALUES (?1, ?2, ?3, '', ?4, ?5, 0, ?6, ?7)"
+          "INSERT INTO guest_passes (pass_id, owner_user_hash, token_hash, device_id, label, wrapped_readonly_app_key_b64u, is_revoked, expires_at, created_at) SELECT ?1, ?2, ?3, '', ?4, ?5, 0, ?6, ?7 WHERE (SELECT COUNT(1) FROM guest_passes WHERE owner_user_hash = ?2 AND is_revoked = 0 AND expires_at > ?7) < ?8"
         )
-        .bind(passId, caller.user_hash, tokenHash, label, wrappedReadonlyAppKey, expiresAt, now),
+        .bind(
+          passId,
+          caller.user_hash,
+          tokenHash,
+          label,
+          wrappedReadonlyAppKey,
+          expiresAt,
+          now,
+          maxActiveGuestPasses
+        ),
     ]);
+    if (Number(insGpRes?.[0]?.meta?.changes ?? 0) !== 1) {
+      return tpV1JsonResponse(
+        request,
+        url,
+        env,
+        { ok: false, error: "MAX_GUEST_PASSES_REACHED", max_active_passes: maxActiveGuestPasses },
+        409
+      );
+    }
     return tpV1JsonResponse(
       request,
       url,
@@ -583,6 +617,19 @@ async function handleTeleportV20CommunityRequest(request, url, env, _ctx, method
       const caller = await tpV1ResolveAuthenticatedCaller(request, env, rawDb);
       if (!caller) {
         return tpV1AuthRejectedResponse(request, url, env);
+      }
+      if (caller.is_guest) {
+        return tpV1JsonResponse(request, url, env, { ok: false, error: "GUEST_ACCESS_FORBIDDEN" }, 403);
+      }
+      if (caller.shadow_quarantine || caller.status === "shadow_quarantine") {
+        return tpV1JsonResponse(
+          request,
+          url,
+          env,
+          { ok: true, wishes: [] },
+          200,
+          { "Cache-Control": "private, no-store" }
+        );
       }
       const filterStatus = String(url.searchParams.get("status") || "open").trim();
       if (typeof countD1Subrequest === "function") countD1Subrequest();

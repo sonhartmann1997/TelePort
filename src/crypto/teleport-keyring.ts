@@ -63,6 +63,7 @@ import {
   formatVipInviteCode16,
   hkdfSha256,
   normalizePublicHttpsOriginUrl,
+  sha256HexSync,
   normalizeVipInviteCode16,
   openClubCardEnvelopeV1,
   openRecoveryVaultV1,
@@ -3942,10 +3943,23 @@ export class TelePortClientKeyring {
               : 'https://teleport.local';
           const parsedUrl = new URL(url, baseOrigin);
           const methodUpper = String(init.method || 'GET').toUpperCase();
-          const devAuthHdrs = this.buildPureBrowserDeviceAuthHeaders(methodUpper, parsedUrl.pathname);
+          const bodyForSig =
+            typeof init.body === 'string' || init.body instanceof Uint8Array
+              ? init.body
+              : init.body instanceof ArrayBuffer
+                ? new Uint8Array(init.body)
+                : undefined;
+          const devAuthHdrs = this.buildPureBrowserDeviceAuthHeaders(
+            methodUpper,
+            parsedUrl.pathname,
+            bodyForSig
+          );
           if (devAuthHdrs) {
             if (!headers.has('X-TP-Timestamp')) headers.set('X-TP-Timestamp', devAuthHdrs['X-TP-Timestamp']);
             if (!headers.has('X-TP-Signature')) headers.set('X-TP-Signature', devAuthHdrs['X-TP-Signature']);
+            if (devAuthHdrs['X-TP-Body-Sha256'] && !headers.has('X-TP-Body-Sha256')) {
+              headers.set('X-TP-Body-Sha256', devAuthHdrs['X-TP-Body-Sha256']);
+            }
             if (devAuthHdrs['X-TP-User-Hash'] && !headers.has('X-TP-User-Hash')) {
               headers.set('X-TP-User-Hash', devAuthHdrs['X-TP-User-Hash']);
             }
@@ -7490,11 +7504,13 @@ export class TelePortClientKeyring {
 
   public buildPureBrowserDeviceAuthHeaders(
     method: string,
-    pathname: string
+    pathname: string,
+    body?: Uint8Array | string
   ): {
     'X-Device-Id': string;
     'X-TP-Timestamp': string;
     'X-TP-Signature': string;
+    'X-TP-Body-Sha256'?: string;
     'X-TP-User-Hash'?: string;
   } | null {
     if (
@@ -7507,18 +7523,35 @@ export class TelePortClientKeyring {
     const tsMs = String(Math.round(this.getServerNowMs()));
     const methodUpper = String(method || 'GET').toUpperCase();
     const cleanPath = String(pathname || '/').split('?')[0];
-    const sigPayload = `TP_DEV_AUTH_V1\n${methodUpper}\n${cleanPath}\n${this.deviceKeys.device_id}\n${tsMs}`;
+    const isMutating =
+      methodUpper === 'POST' ||
+      methodUpper === 'PUT' ||
+      methodUpper === 'PATCH' ||
+      methodUpper === 'DELETE';
+    const bindBody = isMutating || body !== undefined;
+    let sigPayload: string;
+    let bodySha256Hex: string | undefined;
+    if (bindBody) {
+      bodySha256Hex = sha256HexSync(body ?? '');
+      sigPayload = `TP_DEV_AUTH_V2\n${methodUpper}\n${cleanPath}\n${this.deviceKeys.device_id}\n${tsMs}\n${bodySha256Hex}`;
+    } else {
+      sigPayload = `TP_DEV_AUTH_V1\n${methodUpper}\n${cleanPath}\n${this.deviceKeys.device_id}\n${tsMs}`;
+    }
     const sigB64u = ed25519Sign(this.deviceEd25519PrivKey, sigPayload);
     const hdrs: {
       'X-Device-Id': string;
       'X-TP-Timestamp': string;
       'X-TP-Signature': string;
+      'X-TP-Body-Sha256'?: string;
       'X-TP-User-Hash'?: string;
     } = {
       'X-Device-Id': this.deviceKeys.device_id,
       'X-TP-Timestamp': tsMs,
       'X-TP-Signature': sigB64u,
     };
+    if (bodySha256Hex) {
+      hdrs['X-TP-Body-Sha256'] = bodySha256Hex;
+    }
     if (this.meta.user_hash) {
       hdrs['X-TP-User-Hash'] = this.meta.user_hash;
     }
@@ -7977,6 +8010,11 @@ export class TelePortClientKeyring {
         let ackSent = false;
         if (applied.readbackOk) {
           try {
+            const ackBodyStr = JSON.stringify({
+              invite_id: inviteId,
+              device_id: dev.device_id,
+              claim_token_b64u: derived.claimTokenB64u,
+            });
             const ackHdrs: Record<string, string> = {
               'Content-Type': 'application/json',
               'X-Device-Id': dev.device_id,
@@ -7986,16 +8024,12 @@ export class TelePortClientKeyring {
                     'X-Teleport-Session': claimData.session_token,
                   }
                 : {}),
-              ...(this.buildPureBrowserDeviceAuthHeaders('POST', '/api/v1/welcome/ack') || {}),
+              ...(this.buildPureBrowserDeviceAuthHeaders('POST', '/api/v1/welcome/ack', ackBodyStr) || {}),
             };
             const ackRes = await fetch('/api/v1/welcome/ack', {
               method: 'POST',
               headers: ackHdrs,
-              body: JSON.stringify({
-                invite_id: inviteId,
-                device_id: dev.device_id,
-                claim_token_b64u: derived.claimTokenB64u,
-              }),
+              body: ackBodyStr,
             });
             ackSent = ackRes.ok;
           } catch (_ackErr) {

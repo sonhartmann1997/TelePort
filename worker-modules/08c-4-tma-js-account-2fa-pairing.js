@@ -340,11 +340,18 @@
         try { localStorage.removeItem("tp_v1_session_token"); } catch (e) {}
         try { localStorage.removeItem("tma_auth_user_v1"); } catch (e) {}
         try { localStorage.removeItem("tma_recent_sent_v1"); } catch (e) {}
+        try { localStorage.removeItem("tma_recent_viewed"); } catch (e) {}
+        try { localStorage.removeItem("tma_details_cache_v1"); } catch (e) {}
+        try { localStorage.removeItem("tp_household_profile_v1"); } catch (e) {}
+        try { localStorage.removeItem("tp_v1_guest_pass_session"); } catch (e) {}
         try { localStorage.removeItem("tp_v1_pending_invite_token"); } catch (e) {}
         try { localStorage.removeItem("tp_v1_pending_invite_bootstrap"); } catch (e) {}
         try { sessionStorage.removeItem("tma_launch_token"); } catch (e) {}
         try { sessionStorage.removeItem("tp_v1_pending_invite_token"); } catch (e) {}
         try { sessionStorage.removeItem("tp_v1_pending_invite_bootstrap"); } catch (e) {}
+        if (typeof recentViewedList !== "undefined" && Array.isArray(recentViewedList)) {
+          recentViewedList.length = 0;
+        }
 
         clearInMemoryClientAuthAndDiagnosticsState();
 

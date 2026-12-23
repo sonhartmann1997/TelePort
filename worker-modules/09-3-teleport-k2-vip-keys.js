@@ -11,6 +11,14 @@ const TP_K2_TICKET_CODE_RE = /^\d{6}$/;
 const TP_K2_SHA256_B64U_RE = /^[A-Za-z0-9_-]{43}$/;
 const TP_K2_ESCROW_BYTES_LEN = 125; // [0x02](1) || eph_pub(32) || salt(16) || nonce(12) || kcommit(16) || ct+tag(48)
 
+function tpK2SafeDecodeUriComponent(raw) {
+  try {
+    return decodeURIComponent(String(raw ?? ""));
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Strictly validates optional `env.R2_SNAPSHOT_PUBLIC_URL` as a public `https://` origin
  * (no userinfo, path, query, fragment, whitespace/semicolons, or localhost/private/RFC1918 hosts).
@@ -163,11 +171,15 @@ async function tpK2ValidateDeviceKeyBundle(deviceId, devicePubKeyB64u, encPubKey
   if (devicePubKeyB64u === encPubKeyB64u) {
     return { ok: false, error: "KEY_SEPARATION_VIOLATION" };
   }
-  const bindMsg = `TP_ENC_BIND\n${deviceId}\n${encPubKeyB64u}\n${devicePubKeyB64u}`;
-  const sigOk =
+  const bindMsgK2 = `TP_ENC_BIND\n${deviceId}\n${encPubKeyB64u}\n${devicePubKeyB64u}`;
+  const bindMsgV14 = `TP_ENC_BIND:${deviceId}:${encPubKeyB64u}`;
+  const verifyFn =
     typeof tpV14VerifyEd25519StrictB64u === "function"
-      ? await tpV14VerifyEd25519StrictB64u(devicePubKeyB64u, bindMsg, encKeySigB64u)
-      : await tpV1VerifyEd25519B64u(devicePubKeyB64u, bindMsg, encKeySigB64u);
+      ? tpV14VerifyEd25519StrictB64u
+      : tpV1VerifyEd25519B64u;
+  const sigOk =
+    (await verifyFn(devicePubKeyB64u, bindMsgK2, encKeySigB64u)) ||
+    (await verifyFn(devicePubKeyB64u, bindMsgV14, encKeySigB64u));
   if (!sigOk) {
     return { ok: false, error: "INVALID_ENC_KEY_BIND_SIG" };
   }
@@ -317,9 +329,10 @@ async function handleTeleportK2AdminRequest(request, url, env, rawDb, method, pa
     method === "POST" &&
     (pathname === "/api/v1/admin/welcome-invites/revoke" || welcomeRevokeMatch)
   ) {
-    const inviteId = String(
-      welcomeRevokeMatch ? decodeURIComponent(welcomeRevokeMatch[1]) : body?.invite_id || ""
-    ).trim();
+    const decodedInviteId = welcomeRevokeMatch
+      ? tpK2SafeDecodeUriComponent(welcomeRevokeMatch[1])
+      : String(body?.invite_id || "");
+    const inviteId = decodedInviteId === null ? "" : decodedInviteId.trim();
     if (!TP_K2_INVITE_ID_RE.test(inviteId)) {
       return tpV1JsonResponse(request, url, env, { ok: false, error: "INVALID_INVITE_ID" }, 400);
     }
@@ -405,10 +418,12 @@ async function handleTeleportK2AdminRequest(request, url, env, rawDb, method, pa
       );
     }
 
-    const effectiveTier = tpK2NormalizeDeviceTier(
-      body?.device_tier ?? ticket.device_tier,
-      "leaf"
-    );
+    const ticketPlatform = tpK2NormalizePlatform(ticket.platform, "android_tv");
+    // Hard Leaf-0x01 invariant: android_tv devices NEVER receive trusted tier
+    const effectiveTier =
+      ticketPlatform === "android_tv"
+        ? "leaf"
+        : tpK2NormalizeDeviceTier(body?.device_tier ?? ticket.device_tier, "leaf");
     const requestedUserHash = String(
       body?.target_user_hash || body?.user_hash || ticket.target_user_hash || ""
     ).trim();
@@ -590,7 +605,8 @@ async function handleTeleportK2AdminRequest(request, url, env, rawDb, method, pa
   // 5. GET /api/v1/admin/recovery/escrow/:user_hash
   const escrowMatch = pathname.match(/^\/api\/v1\/admin\/recovery\/escrow\/([^/]+)$/);
   if (method === "GET" && escrowMatch) {
-    const targetUserHash = decodeURIComponent(escrowMatch[1]).trim();
+    const decodedUserHash = tpK2SafeDecodeUriComponent(escrowMatch[1]);
+    const targetUserHash = decodedUserHash === null ? "" : decodedUserHash.trim();
     if (!tpV1IsValidSafeId(targetUserHash)) {
       return tpV1JsonResponse(request, url, env, { ok: false, error: "INVALID_USER_HASH" }, 400);
     }
@@ -694,9 +710,10 @@ async function handleTeleportK2AdminRequest(request, url, env, rawDb, method, pa
   // 7. POST /api/v1/admin/club-cards/revoke (and /api/v1/admin/club-cards/:card_id/revoke)
   const cardRevokeMatch = pathname.match(/^\/api\/v1\/admin\/club-cards\/([^/]+)\/revoke$/);
   if (method === "POST" && (pathname === "/api/v1/admin/club-cards/revoke" || cardRevokeMatch)) {
-    const cardId = String(
-      cardRevokeMatch ? decodeURIComponent(cardRevokeMatch[1]) : body?.card_id || ""
-    ).trim();
+    const decodedCardId = cardRevokeMatch
+      ? tpK2SafeDecodeUriComponent(cardRevokeMatch[1])
+      : String(body?.card_id || "");
+    const cardId = decodedCardId === null ? "" : decodedCardId.trim();
     if (!TP_K2_CARD_ID_RE.test(cardId)) {
       return tpV1JsonResponse(request, url, env, { ok: false, error: "INVALID_CARD_ID" }, 400);
     }
@@ -996,17 +1013,49 @@ async function handleTeleportK2Request(request, url, env, _ctx, method, pathname
       existingUserRow && String(existingUserRow.status || "") === "shadow_quarantine"
     );
 
-    const effectiveTier = tpK2NormalizeDeviceTier(row.device_tier, "leaf");
+    // Hard Leaf-0x01 invariant: android_tv devices ALWAYS remain leaf
+    const effectiveTier =
+      platform === "android_tv" ? "leaf" : tpK2NormalizeDeviceTier(row.device_tier, "leaf");
     const targetRole = effectiveTier === "trusted" ? "trusted" : "member";
     const lockUntilMs = now + TP_K2_WELCOME_LOCK_MS;
+
+    // Enforce active device quota (consistent with V1.4 pairing/commit)
+    if (typeof countD1Subrequest === "function") countD1Subrequest();
+    const welcomeDevQuota = await rawDb
+      .prepare(
+        "SELECT COUNT(1) AS active_cnt FROM user_devices WHERE user_hash = ?1 AND revoked_at IS NULL AND device_id != ?2"
+      )
+      .bind(userHash, deviceId)
+      .first();
+    if (Number(welcomeDevQuota?.active_cnt || 0) >= TP_V1_MAX_ACTIVE_DEVICES) {
+      return tpV1JsonResponse(
+        request,
+        url,
+        env,
+        {
+          ok: false,
+          error: "MAX_ACTIVE_DEVICES_REACHED",
+          max_active_devices: TP_V1_MAX_ACTIVE_DEVICES,
+        },
+        403
+      );
+    }
 
     // Atomic lock acquisition + VIP user grant + device registration (Leaf devices NEVER hit BOOTSTRAP_ALREADY_COMPLETED)
     const claimTx = await tpV1RunD1BatchWithRetry(rawDb, [
       rawDb
         .prepare(
-          "UPDATE welcome_envelopes SET status = 'claimed_lock', claimed_by_device_id = ?1, claim_lock_until_ms = ?2, target_user_hash = CASE WHEN target_user_hash = '' THEN ?3 ELSE target_user_hash END WHERE invite_id = ?4 AND (status = 'pending' OR (status = 'claimed_lock' AND (claimed_by_device_id = ?1 OR claim_lock_until_ms <= ?5))) AND expires_at_ms > ?5 AND failed_attempts < ?6 AND NOT EXISTS (SELECT 1 FROM allowed_users WHERE user_hash = ?3 AND status = 'revoked') AND NOT EXISTS (SELECT 1 FROM device_revocations WHERE device_id = ?1) AND NOT EXISTS (SELECT 1 FROM user_devices WHERE device_id = ?1 AND user_hash != ?3)"
+          "UPDATE welcome_envelopes SET status = 'claimed_lock', claimed_by_device_id = ?1, claim_lock_until_ms = ?2, target_user_hash = CASE WHEN target_user_hash = '' THEN ?3 ELSE target_user_hash END WHERE invite_id = ?4 AND (status = 'pending' OR (status = 'claimed_lock' AND (claimed_by_device_id = ?1 OR claim_lock_until_ms <= ?5))) AND expires_at_ms > ?5 AND failed_attempts < ?6 AND NOT EXISTS (SELECT 1 FROM allowed_users WHERE user_hash = ?3 AND status = 'revoked') AND NOT EXISTS (SELECT 1 FROM device_revocations WHERE device_id = ?1) AND NOT EXISTS (SELECT 1 FROM user_devices WHERE device_id = ?1 AND user_hash != ?3) AND (SELECT COUNT(1) FROM user_devices WHERE user_hash = ?3 AND revoked_at IS NULL AND device_id != ?1) < ?7"
         )
-        .bind(deviceId, lockUntilMs, userHash, inviteId, now, TP_K2_MAX_FAILED_ATTEMPTS),
+        .bind(
+          deviceId,
+          lockUntilMs,
+          userHash,
+          inviteId,
+          now,
+          TP_K2_MAX_FAILED_ATTEMPTS,
+          TP_V1_MAX_ACTIVE_DEVICES
+        ),
       rawDb
         .prepare(
           "INSERT INTO allowed_users (user_hash, role, status, is_vip, created_at, updated_at) SELECT ?1, ?2, 'active', 1, ?3, ?3 WHERE EXISTS (SELECT 1 FROM welcome_envelopes WHERE invite_id = ?4 AND claimed_by_device_id = ?5 AND status = 'claimed_lock') ON CONFLICT(user_hash) DO UPDATE SET status = CASE WHEN allowed_users.status = 'revoked' THEN 'revoked' WHEN allowed_users.status = 'shadow_quarantine' THEN 'shadow_quarantine' ELSE 'active' END, is_vip = CASE WHEN allowed_users.status IN ('revoked', 'shadow_quarantine') THEN 0 ELSE 1 END, role = CASE WHEN allowed_users.role = 'admin' THEN 'admin' WHEN excluded.role = 'trusted' THEN 'trusted' ELSE allowed_users.role END, updated_at = excluded.updated_at"
@@ -1125,6 +1174,9 @@ async function handleTeleportK2Request(request, url, env, _ctx, method, pathname
       if (!caller) {
         return tpV1AuthRejectedResponse(request, url, env);
       }
+      if (caller.is_guest) {
+        return tpV1JsonResponse(request, url, env, { ok: false, error: "GUEST_ACCESS_FORBIDDEN" }, 403);
+      }
       const callerDevId = String(caller.device_id || "").trim();
       if (callerDevId && caller.device_matched === true) {
         if (bodyDeviceId && bodyDeviceId !== callerDevId) {
@@ -1225,7 +1277,8 @@ async function handleTeleportK2Request(request, url, env, _ctx, method, pathname
     const encKeySig = String(body?.enc_key_sig_b64u || "").trim();
     const deviceName = String(body?.device_name || "").trim().slice(0, 64);
     const platform = tpK2NormalizePlatform(body?.platform, "android_tv");
-    const deviceTier = tpK2NormalizeDeviceTier(body?.device_tier, "leaf");
+    const deviceTier =
+      platform === "android_tv" ? "leaf" : tpK2NormalizeDeviceTier(body?.device_tier, "leaf");
 
     const keyCheck = await tpK2ValidateDeviceKeyBundle(
       deviceId,
@@ -1500,6 +1553,41 @@ async function handleTeleportK2Request(request, url, env, _ctx, method, pathname
     if (!userHash || !wrappedWelcome) {
       return tpV1JsonResponse(request, url, env, { ok: false, error: "TICKET_STATE_INVALID" }, 500);
     }
+    // Verify user status BEFORE wiping & handing off wrapped_welcome_b64u
+    let effectiveRole = tpK2NormalizeDeviceTier(row.device_tier, "leaf") === "trusted" ? "trusted" : "member";
+    let userIsQuarantined = false;
+    try {
+      if (typeof countD1Subrequest === "function") countD1Subrequest();
+      const userRoleRow = await rawDb
+        .prepare("SELECT role, status FROM allowed_users WHERE user_hash = ?1")
+        .bind(userHash)
+        .first();
+      const userStatus = String(userRoleRow?.status || "").trim().toLowerCase();
+      if (userStatus === "revoked") {
+        await tpV1RunD1BatchWithRetry(rawDb, [
+          rawDb
+            .prepare(
+              "UPDATE live_pairing_tickets SET status = 'expired', wrapped_welcome_b64u = '' WHERE ticket_code = ?1 AND device_id = ?2"
+            )
+            .bind(ticketCode, deviceId),
+        ]);
+        return tpV1JsonResponse(
+          request,
+          url,
+          env,
+          { ok: false, error: "USER_REVOKED_OR_INACTIVE" },
+          403,
+          { "Cache-Control": "private, no-store" }
+        );
+      }
+      if (userStatus === "shadow_quarantine") {
+        userIsQuarantined = true;
+      }
+      if (String(userRoleRow?.role || "").trim().toLowerCase() === "admin") {
+        effectiveRole = "admin";
+      }
+    } catch (_roleErr) {}
+
     const wipeRes = await tpV1RunD1BatchWithRetry(rawDb, [
       rawDb
         .prepare(
@@ -1518,23 +1606,11 @@ async function handleTeleportK2Request(request, url, env, _ctx, method, pathname
     }
 
     const effectiveTier = tpK2NormalizeDeviceTier(row.device_tier, "leaf");
-    const targetRole = effectiveTier === "trusted" ? "trusted" : "member";
-    let effectiveRole = targetRole;
-    try {
-      if (typeof countD1Subrequest === "function") countD1Subrequest();
-      const userRoleRow = await rawDb
-        .prepare("SELECT role FROM allowed_users WHERE user_hash = ?1")
-        .bind(userHash)
-        .first();
-      if (String(userRoleRow?.role || "").trim().toLowerCase() === "admin") {
-        effectiveRole = "admin";
-      }
-    } catch (_roleErr) {}
     const sessionExpiresAt = now + TP_V1_SESSION_TTL_MS;
     const sessionToken = await tpV1SignToken(env, "tp1s", {
       uh: userHash,
       role: effectiveRole,
-      vip: 1,
+      vip: userIsQuarantined ? 0 : 1,
       did: deviceId,
       tier: effectiveTier,
       exp: sessionExpiresAt,
@@ -1550,8 +1626,8 @@ async function handleTeleportK2Request(request, url, env, _ctx, method, pathname
         status: "approved",
         user_hash: userHash,
         device_id: deviceId,
-        role: "vip",
-        is_vip: true,
+        role: userIsQuarantined ? "member" : "vip",
+        is_vip: !userIsQuarantined,
         device_tier: effectiveTier,
         wrapped_welcome_b64u: wrappedWelcome,
         session_token: sessionToken,
@@ -2008,15 +2084,39 @@ async function handleTeleportK2Request(request, url, env, _ctx, method, pathname
       );
     }
     const isQuarantinedUser = String(row.user_status || "") === "shadow_quarantine";
-    const effectiveTier = tpK2NormalizeDeviceTier(row.device_tier, "leaf");
+    // Hard Leaf-0x01 invariant: android_tv devices ALWAYS remain leaf
+    const effectiveTier =
+      platform === "android_tv" ? "leaf" : tpK2NormalizeDeviceTier(row.device_tier, "leaf");
     const targetRole = effectiveTier === "trusted" ? "trusted" : "member";
+
+    // Enforce active device quota on club-card claims (prevents unbounded device sprawl from leaked cards)
+    if (typeof countD1Subrequest === "function") countD1Subrequest();
+    const cardDevQuota = await rawDb
+      .prepare(
+        "SELECT COUNT(1) AS active_cnt FROM user_devices WHERE user_hash = ?1 AND revoked_at IS NULL AND device_id != ?2"
+      )
+      .bind(userHash, deviceId)
+      .first();
+    if (Number(cardDevQuota?.active_cnt || 0) >= TP_V1_MAX_ACTIVE_DEVICES) {
+      return tpV1JsonResponse(
+        request,
+        url,
+        env,
+        {
+          ok: false,
+          error: "MAX_ACTIVE_DEVICES_REACHED",
+          max_active_devices: TP_V1_MAX_ACTIVE_DEVICES,
+        },
+        403
+      );
+    }
 
     const cardClaimTx = await tpV1RunD1BatchWithRetry(rawDb, [
       rawDb
         .prepare(
-          "UPDATE club_cards SET last_used_at_ms = ?1, failed_attempts = 0 WHERE card_id = ?2 AND status = 'active' AND failed_attempts < ?3 AND NOT EXISTS (SELECT 1 FROM device_revocations WHERE device_id = ?4) AND NOT EXISTS (SELECT 1 FROM user_devices WHERE device_id = ?4 AND user_hash != ?5)"
+          "UPDATE club_cards SET last_used_at_ms = ?1, failed_attempts = 0 WHERE card_id = ?2 AND status = 'active' AND failed_attempts < ?3 AND NOT EXISTS (SELECT 1 FROM device_revocations WHERE device_id = ?4) AND NOT EXISTS (SELECT 1 FROM user_devices WHERE device_id = ?4 AND user_hash != ?5) AND (SELECT COUNT(1) FROM user_devices WHERE user_hash = ?5 AND revoked_at IS NULL AND device_id != ?4) < ?6"
         )
-        .bind(now, cardId, TP_K2_MAX_FAILED_ATTEMPTS, deviceId, userHash),
+        .bind(now, cardId, TP_K2_MAX_FAILED_ATTEMPTS, deviceId, userHash, TP_V1_MAX_ACTIVE_DEVICES),
       rawDb
         .prepare(
           "INSERT INTO allowed_users (user_hash, role, status, is_vip, created_at, updated_at) SELECT ?1, ?2, 'active', 1, ?3, ?3 WHERE EXISTS (SELECT 1 FROM club_cards WHERE card_id = ?4 AND status = 'active') ON CONFLICT(user_hash) DO UPDATE SET status = CASE WHEN allowed_users.status = 'revoked' THEN 'revoked' WHEN allowed_users.status = 'shadow_quarantine' THEN 'shadow_quarantine' ELSE 'active' END, is_vip = CASE WHEN allowed_users.status IN ('revoked', 'shadow_quarantine') THEN 0 ELSE 1 END, role = CASE WHEN allowed_users.role = 'admin' THEN 'admin' WHEN excluded.role = 'trusted' THEN 'trusted' ELSE allowed_users.role END, updated_at = excluded.updated_at"
@@ -2024,7 +2124,7 @@ async function handleTeleportK2Request(request, url, env, _ctx, method, pathname
         .bind(userHash, targetRole, now, cardId),
       rawDb
         .prepare(
-          "INSERT INTO user_devices (user_hash, device_id, platform, device_name, device_pubkey_b64u, enc_pub_key, enc_key_sig_b64u, wrapped_user_key_b64u, device_tier, revoked_by_admin, revoked_at, last_seen_at, created_at) SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, '', ?8, 0, NULL, ?9, ?9 WHERE EXISTS (SELECT 1 FROM club_cards WHERE card_id = ?10 AND status = 'active') AND NOT EXISTS (SELECT 1 FROM device_revocations WHERE device_id = ?2) AND NOT EXISTS (SELECT 1 FROM user_devices WHERE device_id = ?2 AND user_hash != ?1) AND NOT EXISTS (SELECT 1 FROM user_devices WHERE user_hash = ?1 AND device_id = ?2 AND revoked_at IS NOT NULL) ON CONFLICT(user_hash, device_id) DO UPDATE SET platform = excluded.platform, device_name = excluded.device_name, device_pubkey_b64u = excluded.device_pubkey_b64u, enc_pub_key = excluded.enc_pub_key, enc_key_sig_b64u = excluded.enc_key_sig_b64u, device_tier = excluded.device_tier, last_seen_at = excluded.last_seen_at WHERE user_devices.revoked_at IS NULL"
+          "INSERT INTO user_devices (user_hash, device_id, platform, device_name, device_pubkey_b64u, enc_pub_key, enc_key_sig_b64u, wrapped_user_key_b64u, device_tier, revoked_by_admin, revoked_at, last_seen_at, created_at) SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, '', ?8, 0, NULL, ?9, ?9 WHERE EXISTS (SELECT 1 FROM club_cards WHERE card_id = ?10 AND status = 'active' AND last_used_at_ms = ?9) AND NOT EXISTS (SELECT 1 FROM device_revocations WHERE device_id = ?2) AND NOT EXISTS (SELECT 1 FROM user_devices WHERE device_id = ?2 AND user_hash != ?1) AND NOT EXISTS (SELECT 1 FROM user_devices WHERE user_hash = ?1 AND device_id = ?2 AND revoked_at IS NOT NULL) AND (SELECT COUNT(1) FROM user_devices WHERE user_hash = ?1 AND revoked_at IS NULL AND device_id != ?2) < ?11 ON CONFLICT(user_hash, device_id) DO UPDATE SET platform = excluded.platform, device_name = excluded.device_name, device_pubkey_b64u = excluded.device_pubkey_b64u, enc_pub_key = excluded.enc_pub_key, enc_key_sig_b64u = excluded.enc_key_sig_b64u, device_tier = excluded.device_tier, last_seen_at = excluded.last_seen_at WHERE user_devices.revoked_at IS NULL"
         )
         .bind(
           userHash,
@@ -2036,7 +2136,8 @@ async function handleTeleportK2Request(request, url, env, _ctx, method, pathname
           encKeySig,
           effectiveTier,
           now,
-          cardId
+          cardId,
+          TP_V1_MAX_ACTIVE_DEVICES
         ),
     ]);
 

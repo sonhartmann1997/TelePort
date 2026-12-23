@@ -8539,15 +8539,27 @@
                   _tpK3OnboardingState.tofuRetryInput = "";
                   _tpK3OnboardingState.liveStatusText = "Bitte bestätige kurz die neuen Sicherheitssymbole.";
                   if (typeof syncTelegramBackButtonClient === "function") syncTelegramBackButtonClient();
-                } else if (ev.errorCode === "DEVICE_REVOKED") {
+                } else if (ev.errorCode === "DEVICE_REVOKED" || ev.errorCode === "USER_REVOKED_OR_INACTIVE") {
                   _tpK3OnboardingState.liveTicket = null;
                   _tpK3OnboardingState.liveStatusText = "";
-                  _tpK3OnboardingState.feedback = "Dieses Gerät wurde abgemeldet oder gesperrt.";
+                  _tpK3OnboardingState.feedback = ev.errorCode === "USER_REVOKED_OR_INACTIVE"
+                    ? "Dieses Konto ist aktuell gesperrt oder inaktiv."
+                    : "Dieses Gerät wurde abgemeldet oder gesperrt.";
+                  _tpK3OnboardingState.feedbackKind = "err";
+                } else if (ev.errorCode === "MAX_ACTIVE_DEVICES_REACHED") {
+                  _tpK3OnboardingState.liveTicket = null;
+                  _tpK3OnboardingState.liveStatusText = "";
+                  _tpK3OnboardingState.feedback = "Maximale Geräteanzahl für dieses Konto erreicht. Bitte zuerst ein altes Gerät entfernen.";
                   _tpK3OnboardingState.feedbackKind = "err";
                 } else if (ev.errorCode === "WELCOME_UNWRAP_FAILED") {
                   _tpK3OnboardingState.liveTicket = null;
                   _tpK3OnboardingState.liveStatusText = "";
                   _tpK3OnboardingState.feedback = "Schlüsselpaket konnte nicht entschlüsselt werden. Bitte fordere einen neuen Code an.";
+                  _tpK3OnboardingState.feedbackKind = "err";
+                } else {
+                  _tpK3OnboardingState.liveTicket = null;
+                  _tpK3OnboardingState.liveStatusText = "";
+                  _tpK3OnboardingState.feedback = (ev && ev.message) || "Verbindung unterbrochen. Bitte fordere einen neuen Code an.";
                   _tpK3OnboardingState.feedbackKind = "err";
                 }
               }
@@ -8575,6 +8587,33 @@
         await startK3LivePairingClient();
       }
       window.startDeviceOnboardingSetupStudioLiveClient = startDeviceOnboardingSetupStudioLiveClient;
+
+      function openK3DirectOnboardingFromAccountClient(mode) {
+        if (typeof closeAccountModalClient === "function") {
+          try { closeAccountModalClient(false); } catch (_e) {}
+        }
+        window._tpStatusBannerDismissed = false;
+        _tpK3OnboardingState.feedback = "";
+        _tpK3OnboardingState.feedbackKind = "";
+        if (mode === "code") {
+          _tpK3OnboardingState.expanded = true;
+          _tpK3OnboardingState.activeTab = "code";
+          if (typeof refreshTeleportStatusAmpelBannerClient === "function") {
+            refreshTeleportStatusAmpelBannerClient();
+          }
+          setTimeout(() => {
+            const inp = document.getElementById("tpK3AccessCodeInput") || document.querySelector("#tpK3VipOnboardingCard input, #tpK3VipOnboardingCard textarea");
+            if (inp && typeof inp.focus === "function") {
+              try { inp.focus({ preventScroll: false }); } catch (_e) {}
+            }
+          }, 80);
+          return;
+        }
+        _tpK3OnboardingState.expanded = true;
+        _tpK3OnboardingState.activeTab = "pair";
+        void startDeviceOnboardingSetupStudioLiveClient();
+      }
+      window.openK3DirectOnboardingFromAccountClient = openK3DirectOnboardingFromAccountClient;
 
       function cancelDeviceOnboardingLivePairingClient() {
         if (window.TelePortKeyring && typeof window.TelePortKeyring.stopLivePairingPoll === "function") {

@@ -23,6 +23,7 @@ import java.net.Inet6Address
 import java.net.InetAddress
 import java.net.UnknownHostException
 import java.security.KeyStore
+import java.security.MessageDigest
 import java.security.cert.CertificateException
 import java.security.cert.CertificateFactory
 import java.security.cert.X509Certificate
@@ -2378,20 +2379,36 @@ class TeleportAuthClient(
     private fun buildPureDeviceAuthHeaders(
         method: String,
         pathname: String,
-        identity: TeleportKeystoreVault.DeviceIdentity
+        identity: TeleportKeystoreVault.DeviceIdentity,
+        bodyBytes: ByteArray? = null
     ): Map<String, String> {
         val cleanMethod = method.uppercase()
         val cleanPath = pathname.substringBefore('?')
         val tsMs = (System.currentTimeMillis() + getServerTimeOffsetMs()).toString()
-        val msg = "TP_DEV_AUTH_V1\n$cleanMethod\n$cleanPath\n${identity.deviceId}\n$tsMs"
+        val isMutating = cleanMethod == "POST" || cleanMethod == "PUT" || cleanMethod == "PATCH" || cleanMethod == "DELETE"
+        val bindBody = isMutating || bodyBytes != null
+        val bodyHashHex = if (bindBody) {
+            val digest = MessageDigest.getInstance("SHA-256").digest(bodyBytes ?: ByteArray(0))
+            digest.joinToString("") { "%02x".format(it) }
+        } else {
+            null
+        }
+        val msg = if (bodyHashHex != null) {
+            "TP_DEV_AUTH_V2\n$cleanMethod\n$cleanPath\n${identity.deviceId}\n$tsMs\n$bodyHashHex"
+        } else {
+            "TP_DEV_AUTH_V1\n$cleanMethod\n$cleanPath\n${identity.deviceId}\n$tsMs"
+        }
         val sig = TeleportCryptoV2.ed25519SignRaw(
             identity.ed25519PrivateKey,
             msg.toByteArray(Charsets.UTF_8)
         )
-        val hdrs = LinkedHashMap<String, String>(4)
+        val hdrs = LinkedHashMap<String, String>(5)
         hdrs["X-Device-Id"] = identity.deviceId
         hdrs["X-TP-Timestamp"] = tsMs
         hdrs["X-TP-Signature"] = TeleportCryptoV2.encodeBase64Url(sig)
+        if (bodyHashHex != null) {
+            hdrs["X-TP-Body-Sha256"] = bodyHashHex
+        }
         val userHash = keystoreVault.getUserHash()?.trim().orEmpty()
         if (userHash.isNotEmpty()) {
             hdrs["X-TP-User-Hash"] = userHash
@@ -2673,15 +2690,16 @@ class TeleportAuthClient(
             // Phase 2: Send ACK so server permanently wipes envelope_b64u
             var ackConfirmed = false
             try {
-                val ackHeaders = buildPureDeviceAuthHeaders("POST", "/api/v1/welcome/ack", identity)
                 val ackBody = JSONObject().apply {
                     put("invite_id", cleanInviteId)
                     put("device_id", identity.deviceId)
                     put("claim_token_b64u", derived.claimTokenB64u)
                 }
+                val ackBodyBytes = ackBody.toString().toByteArray(Charsets.UTF_8)
+                val ackHeaders = buildPureDeviceAuthHeaders("POST", "/api/v1/welcome/ack", identity, ackBodyBytes)
                 val ackBuilder = Request.Builder()
                     .url("$origin/api/v1/welcome/ack")
-                    .post(ackBody.toString().toByteArray(Charsets.UTF_8).toRequestBody(JSON_MEDIA_TYPE))
+                    .post(ackBodyBytes.toRequestBody(JSON_MEDIA_TYPE))
                     .header("Accept", "application/json")
                 if (!sessionToken.isNullOrBlank()) {
                     ackBuilder.header("Authorization", "Bearer $sessionToken")

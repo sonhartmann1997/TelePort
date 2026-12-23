@@ -2360,10 +2360,26 @@ async function main() {
       method: string,
       pathname: string,
       deviceId: string,
-      _bodyRaw = ''
-    ) => {
+      bodyRaw = ''
+    ): Promise<Record<string, string>> => {
       const ts = String(Date.now());
-      const sig = await kp.sign(`TP_DEV_AUTH_V1\n${method.toUpperCase()}\n${pathname}\n${deviceId}\n${ts}`);
+      const m = method.toUpperCase();
+      const isMutating = m === 'POST' || m === 'PUT' || m === 'PATCH' || m === 'DELETE';
+      if (isMutating) {
+        const bodyBytes = new TextEncoder().encode(bodyRaw);
+        const digestBuf = new Uint8Array(await webcrypto.subtle.digest('SHA-256', bodyBytes));
+        const bodySha = Array.from(digestBuf)
+          .map((b) => b.toString(16).padStart(2, '0'))
+          .join('');
+        const sig = await kp.sign(`TP_DEV_AUTH_V2\n${m}\n${pathname}\n${deviceId}\n${ts}\n${bodySha}`);
+        return {
+          'X-Device-Id': deviceId,
+          'X-TP-Timestamp': ts,
+          'X-TP-Body-Sha256': bodySha,
+          'X-TP-Signature': sig,
+        };
+      }
+      const sig = await kp.sign(`TP_DEV_AUTH_V1\n${m}\n${pathname}\n${deviceId}\n${ts}`);
       return {
         'X-Device-Id': deviceId,
         'X-TP-Timestamp': ts,

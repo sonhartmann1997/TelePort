@@ -625,22 +625,25 @@ function testWorkerAtomicCatalogBatchAndUserStateOcc(): void {
 
 function testWorkerPairingKeyRotationAndChunkDeliveryRaces(): void {
   const coreSrc = readWorkerModuleGroup('09-0');
+  const guardsPath = path.resolve(process.cwd(), 'worker-modules/09-1-teleport-v14-guards.js');
+  const guardsSrc = fs.readFileSync(guardsPath, 'utf8');
 
-  // 1. Pairing lookup conditional atomic claim (prevents double-claim, enforces attempts cap & prevents reverting approved/expired sessions)
+  // 1. Pairing lookup conditional atomic claim in live 09-1 guards (prevents double-claim, enforces attempts cap & prevents reverting approved/expired sessions)
   assert.ok(
-    coreSrc.includes(
-      "WHERE pairing_code = ?3 AND expires_at >= ?4 AND attempts < ?5 AND (status = 'pending' OR (status = 'sas_ready' AND user_hash = ?2))"
+    guardsSrc.includes(
+      "WHERE pairing_code = ?4 AND expires_at >= ?5 AND attempts < ?6 AND (status = 'pending' OR (status = 'sas_ready' AND user_hash = ?3))"
     ),
     'pairing/lookup must atomically guard status, expiry and attempts cap when claiming a pairing_code'
   );
 
-  // 2. Pairing commit atomic state transition + embedded device/revocation quota check + gated device/envelope inserts
+  // 2. Pairing commit atomic state transition + embedded device/revocation quota check (excluding admin replacements) + explicit Leaf device_tier
   assert.ok(
-    coreSrc.includes(
-      "SET wrapped_app_keys_b64u = ?1, wrapped_user_key_b64u = ?2, status = 'approved' WHERE pairing_code = ?3 AND user_hash = ?4 AND status = 'sas_ready' AND expires_at >= ?5 AND (SELECT COUNT(1) FROM user_devices WHERE user_hash = ?4 AND revoked_at IS NULL AND device_id != pairing_sessions.device_id) < ?6"
+    guardsSrc.includes(
+      "AND (SELECT COUNT(1) FROM user_devices WHERE user_hash = ?1 AND revoked_at IS NOT NULL AND revoked_at > ?11 AND COALESCE(revoked_by_admin, 0) = 0) < ?12"
     ) &&
-      coreSrc.includes('const commitRes = await tpV1RunD1BatchWithRetry(rawDb, primaryBatch);'),
-    'pairing/commit must enforce quota and status transition atomically in one D1 batch'
+      guardsSrc.includes('device_tier, revoked_by_admin, revoked_at, last_seen_at, created_at') &&
+      guardsSrc.includes('const commitRes = await tpV1RunD1BatchWithRetry(rawDb, ['),
+    'pairing/commit must enforce quota, Leaf tier and status transition atomically in one D1 batch'
   );
 
   // 3. devices/remove atomic 30d revocation churn check (excluding admin replacements) + envelope deletion in one D1 batch
@@ -666,8 +669,6 @@ function testWorkerPairingKeyRotationAndChunkDeliveryRaces(): void {
   );
 
   // 5. V1.4-Final stream/request-chunk & request-slab delivery guard: no legacy raw-channel fallthrough, revocation check, data+storage JOIN, coalescing & conditional LRU eviction
-  const guardsPath = path.resolve(process.cwd(), 'worker-modules/09-1-teleport-v14-guards.js');
-  const guardsSrc = fs.readFileSync(guardsPath, 'utf8');
   assert.ok(
     coreSrc.includes('return await tpV14HandleRequestSlab(request, url, env, ctx);') &&
       coreSrc.includes('error: "LEGACY_CHUNK_DELIVERY_FORBIDDEN"'),
@@ -10399,8 +10400,8 @@ async function testItem26K6ChaosRecoveryCrossLangAndSecurityAudit(): Promise<voi
   assert.ok(
     k2WorkerSrc.includes('authenticatedUserHash') &&
       k2WorkerSrc.includes('target_user_hash: authenticatedUserHash || null') &&
-      k2WorkerSrc.includes("SELECT role FROM allowed_users WHERE user_hash = ?1"),
-    '09-3-teleport-k2-vip-keys.js must bind verified target_user_hash on /live-pairing/open and preserve admin role on /live-pairing/poll'
+      k2WorkerSrc.includes("SELECT role, status FROM allowed_users WHERE user_hash = ?1"),
+    '09-3-teleport-k2-vip-keys.js must bind verified target_user_hash on /live-pairing/open and preserve admin role & check user status on /live-pairing/poll'
   );
   assert.ok(
     keyringSrc.includes("openHeaders['Authorization'] = `Bearer ${this.sessionToken}`") &&

@@ -2989,8 +2989,11 @@ async function tpV14HandlePairingStart(request, url, env) {
     );
   }
 
-  const bindMsg = `TP_ENC_BIND:${deviceId}:${deviceEncPubKey}`;
-  const validBind = await tpV14VerifyEd25519StrictB64u(devicePubKey, bindMsg, encKeySig);
+  const bindMsgV14 = `TP_ENC_BIND:${deviceId}:${deviceEncPubKey}`;
+  const bindMsgK2 = `TP_ENC_BIND\n${deviceId}\n${deviceEncPubKey}\n${devicePubKey}`;
+  const validBind =
+    (await tpV14VerifyEd25519StrictB64u(devicePubKey, bindMsgV14, encKeySig)) ||
+    (await tpV14VerifyEd25519StrictB64u(devicePubKey, bindMsgK2, encKeySig));
   if (!validBind) {
     return tpV1JsonResponse(
       request,
@@ -3115,6 +3118,9 @@ async function tpV14HandlePairingLookup(request, url, env) {
   const caller = await tpV1ResolveAuthenticatedCaller(request, env, rawDb, body);
   if (!caller) {
     return tpV1AuthRejectedResponse(request, url, env);
+  }
+  if (caller.is_guest) {
+    return tpV1JsonResponse(request, url, env, { ok: false, error: "GUEST_ACCESS_FORBIDDEN" }, 403);
   }
   if (caller.shadow_quarantine) {
     return tpV1JsonResponse(request, url, env, { ok: false, error: "ACCOUNT_RESTRICTED" }, 403);
@@ -3329,6 +3335,9 @@ async function tpV14HandlePairingCommit(request, url, env) {
   if (!caller) {
     return tpV1AuthRejectedResponse(request, url, env);
   }
+  if (caller.is_guest) {
+    return tpV1JsonResponse(request, url, env, { ok: false, error: "GUEST_ACCESS_FORBIDDEN" }, 403);
+  }
   if (caller.shadow_quarantine) {
     return tpV1JsonResponse(request, url, env, { ok: false, error: "ACCOUNT_RESTRICTED" }, 403);
   }
@@ -3516,11 +3525,13 @@ async function tpV14HandlePairingCommit(request, url, env) {
 
   const thirtyDaysAgo = now - TP_V1_THIRTY_DAYS_MS;
   const wrappedAppKeysJson = JSON.stringify(sanitizedAppKeys);
+  const effectiveDeviceTier =
+    String(session.platform || "").trim().toLowerCase() === "android_tv" ? "leaf" : "trusted";
 
-  // Atomic SQL CAS (sas_ready -> approved): device quota + churn limit + Grow-Only revocation check + key_envelopes (device_id != '*')
+  // Atomic SQL CAS (sas_ready -> approved): device quota + churn limit + Grow-Only revocation check + explicit Leaf-0x01 tier for TV
   const insertDeviceStmt = rawDb
     .prepare(
-      "INSERT INTO user_devices (user_hash, device_id, platform, device_name, device_pubkey_b64u, enc_pub_key, enc_key_sig_b64u, wrapped_user_key_b64u, revoked_at, last_seen_at, created_at) SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, NULL, ?9, ?9 WHERE (SELECT COUNT(1) FROM user_devices WHERE user_hash = ?1 AND revoked_at IS NULL AND device_id != ?2) < ?10 AND (SELECT COUNT(1) FROM user_devices WHERE user_hash = ?1 AND revoked_at IS NOT NULL AND revoked_at > ?11) < ?12 AND NOT EXISTS (SELECT 1 FROM user_devices WHERE user_hash = ?1 AND device_id = ?2 AND revoked_at IS NOT NULL) AND NOT EXISTS (SELECT 1 FROM user_devices WHERE device_id = ?2 AND user_hash != ?1) AND NOT EXISTS (SELECT 1 FROM device_revocations WHERE device_id = ?2) AND EXISTS (SELECT 1 FROM pairing_sessions WHERE pairing_code = ?13 AND user_hash = ?1 AND phone_device_id = ?14 AND status = 'sas_ready' AND expires_at >= ?9) ON CONFLICT(user_hash, device_id) DO UPDATE SET platform = excluded.platform, device_name = excluded.device_name, device_pubkey_b64u = excluded.device_pubkey_b64u, enc_pub_key = excluded.enc_pub_key, enc_key_sig_b64u = excluded.enc_key_sig_b64u, wrapped_user_key_b64u = excluded.wrapped_user_key_b64u, last_seen_at = excluded.last_seen_at WHERE user_devices.revoked_at IS NULL"
+      "INSERT INTO user_devices (user_hash, device_id, platform, device_name, device_pubkey_b64u, enc_pub_key, enc_key_sig_b64u, wrapped_user_key_b64u, device_tier, revoked_by_admin, revoked_at, last_seen_at, created_at) SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?15, 0, NULL, ?9, ?9 WHERE (SELECT COUNT(1) FROM user_devices WHERE user_hash = ?1 AND revoked_at IS NULL AND device_id != ?2) < ?10 AND (SELECT COUNT(1) FROM user_devices WHERE user_hash = ?1 AND revoked_at IS NOT NULL AND revoked_at > ?11 AND COALESCE(revoked_by_admin, 0) = 0) < ?12 AND NOT EXISTS (SELECT 1 FROM user_devices WHERE user_hash = ?1 AND device_id = ?2 AND revoked_at IS NOT NULL) AND NOT EXISTS (SELECT 1 FROM user_devices WHERE device_id = ?2 AND user_hash != ?1) AND NOT EXISTS (SELECT 1 FROM device_revocations WHERE device_id = ?2) AND EXISTS (SELECT 1 FROM pairing_sessions WHERE pairing_code = ?13 AND user_hash = ?1 AND phone_device_id = ?14 AND status = 'sas_ready' AND expires_at >= ?9) ON CONFLICT(user_hash, device_id) DO UPDATE SET platform = excluded.platform, device_name = excluded.device_name, device_pubkey_b64u = excluded.device_pubkey_b64u, enc_pub_key = excluded.enc_pub_key, enc_key_sig_b64u = excluded.enc_key_sig_b64u, wrapped_user_key_b64u = excluded.wrapped_user_key_b64u, device_tier = excluded.device_tier, last_seen_at = excluded.last_seen_at WHERE user_devices.revoked_at IS NULL"
     )
     .bind(
       caller.user_hash,
@@ -3536,7 +3547,8 @@ async function tpV14HandlePairingCommit(request, url, env) {
       thirtyDaysAgo,
       TP_V1_MAX_REVOCATIONS_30D,
       pairingCode,
-      phoneDeviceId
+      phoneDeviceId,
+      effectiveDeviceTier
     );
 
   const approveSessionStmt = rawDb
@@ -3583,7 +3595,7 @@ async function tpV14HandlePairingCommit(request, url, env) {
     if (typeof countD1Subrequest === "function") countD1Subrequest();
     const diag = await rawDb
       .prepare(
-        "SELECT (SELECT COUNT(1) FROM user_devices WHERE user_hash = ?1 AND revoked_at IS NULL AND device_id != ?2) AS active_cnt, (SELECT COUNT(1) FROM user_devices WHERE user_hash = ?1 AND revoked_at IS NOT NULL AND revoked_at > ?3) AS recent_rev_cnt, (SELECT COUNT(1) FROM user_devices WHERE user_hash = ?1 AND device_id = ?2 AND revoked_at IS NOT NULL) AS same_dev_rev, (SELECT COUNT(1) FROM device_revocations WHERE device_id = ?2) AS global_rev"
+        "SELECT (SELECT COUNT(1) FROM user_devices WHERE user_hash = ?1 AND revoked_at IS NULL AND device_id != ?2) AS active_cnt, (SELECT COUNT(1) FROM user_devices WHERE user_hash = ?1 AND revoked_at IS NOT NULL AND revoked_at > ?3 AND COALESCE(revoked_by_admin, 0) = 0) AS recent_rev_cnt, (SELECT COUNT(1) FROM user_devices WHERE user_hash = ?1 AND device_id = ?2 AND revoked_at IS NOT NULL) AS same_dev_rev, (SELECT COUNT(1) FROM device_revocations WHERE device_id = ?2) AS global_rev"
       )
       .bind(caller.user_hash, session.device_id, thirtyDaysAgo)
       .first();

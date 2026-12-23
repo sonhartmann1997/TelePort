@@ -1229,44 +1229,46 @@ class SlabDataSource(
          * Strictly terminates with `C.RESULT_END_OF_INPUT` at `bytesRemaining == 0` / `real_total_size`.
          */
         @Throws(IOException::class)
-        fun readBytes(buffer: ByteArray, offset: Int, length: Int): Int = synchronized(ioLock) {
-            if (length == 0) return 0
-            if (bytesRemaining <= 0L || currentLogicalPosition >= source.realTotalSize) {
-                return C.RESULT_END_OF_INPUT
+        fun readBytes(buffer: ByteArray, offset: Int, length: Int): Int {
+            synchronized(ioLock) {
+                if (length == 0) return 0
+                if (bytesRemaining <= 0L || currentLogicalPosition >= source.realTotalSize) {
+                    return C.RESULT_END_OF_INPUT
+                }
+                checkNotInterrupted()
+
+                val extent = findExtentByLogicalOffset(currentLogicalPosition)
+                val offsetInExtent = currentLogicalPosition - extent.logicalStartOffset
+                val relativeSlot = (offsetInExtent / SLAB_SLOT_SIZE_LONG).toInt()
+                val physicalSlotIndex = extent.slotStart + relativeSlot
+                val offsetInSlot = (offsetInExtent % SLAB_SLOT_SIZE_LONG).toInt()
+
+                ensureSlotVerifiedAndDecrypted(extent, physicalSlotIndex)
+
+                val availableInSlot = cachedSlotValidLength - offsetInSlot
+                if (availableInSlot <= 0) {
+                    bytesRemaining = 0L
+                    return C.RESULT_END_OF_INPUT
+                }
+
+                val toCopy = minOf(
+                    length.toLong(),
+                    bytesRemaining,
+                    availableInSlot.toLong()
+                ).toInt()
+                if (toCopy <= 0) {
+                    return C.RESULT_END_OF_INPUT
+                }
+
+                val view = verifiedSlotBuffer1MiB.duplicate()
+                view.position(offsetInSlot)
+                view.limit(offsetInSlot + toCopy)
+                view.get(buffer, offset, toCopy)
+
+                currentLogicalPosition += toCopy.toLong()
+                bytesRemaining -= toCopy.toLong()
+                return toCopy
             }
-            checkNotInterrupted()
-
-            val extent = findExtentByLogicalOffset(currentLogicalPosition)
-            val offsetInExtent = currentLogicalPosition - extent.logicalStartOffset
-            val relativeSlot = (offsetInExtent / SLAB_SLOT_SIZE_LONG).toInt()
-            val physicalSlotIndex = extent.slotStart + relativeSlot
-            val offsetInSlot = (offsetInExtent % SLAB_SLOT_SIZE_LONG).toInt()
-
-            ensureSlotVerifiedAndDecrypted(extent, physicalSlotIndex)
-
-            val availableInSlot = cachedSlotValidLength - offsetInSlot
-            if (availableInSlot <= 0) {
-                bytesRemaining = 0L
-                return C.RESULT_END_OF_INPUT
-            }
-
-            val toCopy = minOf(
-                length.toLong(),
-                bytesRemaining,
-                availableInSlot.toLong()
-            ).toInt()
-            if (toCopy <= 0) {
-                return C.RESULT_END_OF_INPUT
-            }
-
-            val view = verifiedSlotBuffer1MiB.duplicate()
-            view.position(offsetInSlot)
-            view.limit(offsetInSlot + toCopy)
-            view.get(buffer, offset, toCopy)
-
-            currentLogicalPosition += toCopy.toLong()
-            bytesRemaining -= toCopy.toLong()
-            toCopy
         }
 
         /**

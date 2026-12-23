@@ -800,6 +800,9 @@
     if (!caller) {
       return tpV1AuthRejectedResponse(request, url, env);
     }
+    if (caller.is_guest) {
+      return tpV1JsonResponse(request, url, env, { ok: false, error: "GUEST_ACCESS_FORBIDDEN" }, 403);
+    }
     if (caller.shadow_quarantine || caller.status === "shadow_quarantine") {
       return tpV1JsonResponse(request, url, env, { ok: false, error: "SHADOW_QUARANTINE" }, 403);
     }
@@ -922,6 +925,9 @@
     const caller = await tpV1ResolveAuthenticatedCaller(request, env, rawDb, body);
     if (!caller) {
       return tpV1AuthRejectedResponse(request, url, env);
+    }
+    if (caller.is_guest) {
+      return tpV1JsonResponse(request, url, env, { ok: false, error: "GUEST_ACCESS_FORBIDDEN" }, 403);
     }
     if (caller.shadow_quarantine || caller.status === "shadow_quarantine") {
       return tpV1JsonResponse(
