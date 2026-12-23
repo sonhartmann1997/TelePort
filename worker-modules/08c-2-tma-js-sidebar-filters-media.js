@@ -3303,10 +3303,15 @@
 
           bodyHtml += accountOnboardingHtml;
 
+          const accCanApproveOtherDevice = Boolean(
+            !isTvDev &&
+            hasFilmKey &&
+            !(kr && typeof kr.isLeafDevice === "function" && kr.isLeafDevice())
+          );
           bodyHtml += '<div class="tp-acc-quick-grid">' +
-            (!isTvDev
+            (accCanApproveOtherDevice
               ? '<button type="button" class="btn green ui-inline" onclick="openTeleportV1FromAccountModalClient(\\'pair_phone\\')">' + uiIcoClient("tv", "ui-ico-sm") + '<span>Gerät verbinden</span></button>'
-              : '<button type="button" class="btn green ui-inline" onclick="openTeleportV1FromAccountModalClient(\\'pair_tv\\')">' + uiIcoClient("tv", "ui-ico-sm") + '<span>Kopplungs-Code</span></button>') +
+              : '<button type="button" class="btn green ui-inline" onclick="openTeleportV1FromAccountModalClient(\\'pair_tv\\')">' + uiIcoClient("tv", "ui-ico-sm") + '<span>' + (isTvDev ? 'Kopplungs-Code' : 'Dieses Gerät koppeln') + '</span></button>') +
             '<button type="button" class="btn ui-inline" onclick="openTeleportV1FromAccountModalClient(\\'devices\\')">' + uiIcoClient("shield", "ui-ico-sm") + '<span>Meine Geräte</span></button>' +
           '</div>';
 

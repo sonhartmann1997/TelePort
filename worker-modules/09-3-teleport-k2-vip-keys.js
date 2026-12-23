@@ -519,12 +519,42 @@ async function handleTeleportK2AdminRequest(request, url, env, rawDb, method, pa
         409
       );
     }
+    // Enforce active device quota on live-pairing approval (consistent with pairing/commit, welcome/claim & club-card/claim)
+    if (typeof countD1Subrequest === "function") countD1Subrequest();
+    const liveQuotaRow = await rawDb
+      .prepare(
+        "SELECT COUNT(1) AS active_cnt FROM user_devices WHERE user_hash = ?1 AND revoked_at IS NULL AND device_id != ?2 AND (?3 = '' OR device_id != ?3)"
+      )
+      .bind(userHash, ticketDevIdStr, effectiveReplaceDeviceId)
+      .first();
+    if (Number(liveQuotaRow?.active_cnt || 0) >= TP_V1_MAX_ACTIVE_DEVICES) {
+      return tpV1JsonResponse(
+        request,
+        url,
+        env,
+        {
+          ok: false,
+          error: "MAX_ACTIVE_DEVICES_REACHED",
+          max_active_devices: TP_V1_MAX_ACTIVE_DEVICES,
+        },
+        403
+      );
+    }
     const approveStmts = [
       rawDb
         .prepare(
-          "UPDATE live_pairing_tickets SET status = 'approved', role = 'vip', device_tier = ?1, wrapped_welcome_b64u = ?2, target_user_hash = ?3 WHERE ticket_code = ?4 AND status = 'waiting' AND expires_at_ms > ?5 AND NOT EXISTS (SELECT 1 FROM device_revocations WHERE device_id = ?6) AND NOT EXISTS (SELECT 1 FROM user_devices WHERE device_id = ?6 AND user_hash != ?3)"
+          "UPDATE live_pairing_tickets SET status = 'approved', role = 'vip', device_tier = ?1, wrapped_welcome_b64u = ?2, target_user_hash = ?3 WHERE ticket_code = ?4 AND status = 'waiting' AND expires_at_ms > ?5 AND NOT EXISTS (SELECT 1 FROM device_revocations WHERE device_id = ?6) AND NOT EXISTS (SELECT 1 FROM user_devices WHERE device_id = ?6 AND user_hash != ?3) AND (SELECT COUNT(1) FROM user_devices WHERE user_hash = ?3 AND revoked_at IS NULL AND device_id != ?6 AND (?7 = '' OR device_id != ?7)) < ?8"
         )
-        .bind(effectiveTier, wrappedWelcome, userHash, ticketCode, now, ticketDevIdStr),
+        .bind(
+          effectiveTier,
+          wrappedWelcome,
+          userHash,
+          ticketCode,
+          now,
+          ticketDevIdStr,
+          effectiveReplaceDeviceId,
+          TP_V1_MAX_ACTIVE_DEVICES
+        ),
       rawDb
         .prepare(
           "INSERT INTO allowed_users (user_hash, role, status, is_vip, created_at, updated_at) SELECT ?1, ?2, 'active', 1, ?3, ?3 WHERE EXISTS (SELECT 1 FROM live_pairing_tickets WHERE ticket_code = ?4 AND status = 'approved' AND wrapped_welcome_b64u = ?5 AND device_id = ?6) ON CONFLICT(user_hash) DO UPDATE SET status = 'active', is_vip = 1, role = CASE WHEN allowed_users.role = 'admin' THEN 'admin' WHEN excluded.role = 'trusted' THEN 'trusted' ELSE allowed_users.role END, updated_at = excluded.updated_at"
@@ -551,7 +581,7 @@ async function handleTeleportK2AdminRequest(request, url, env, rawDb, method, pa
     approveStmts.push(
       rawDb
         .prepare(
-          "INSERT INTO user_devices (user_hash, device_id, platform, device_name, device_pubkey_b64u, enc_pub_key, enc_key_sig_b64u, wrapped_user_key_b64u, device_tier, revoked_by_admin, revoked_at, last_seen_at, created_at) SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 0, NULL, ?10, ?10 WHERE EXISTS (SELECT 1 FROM live_pairing_tickets WHERE ticket_code = ?11 AND status = 'approved' AND wrapped_welcome_b64u = ?12 AND device_id = ?2) AND NOT EXISTS (SELECT 1 FROM device_revocations WHERE device_id = ?2) AND NOT EXISTS (SELECT 1 FROM user_devices WHERE device_id = ?2 AND user_hash != ?1) AND NOT EXISTS (SELECT 1 FROM user_devices WHERE user_hash = ?1 AND device_id = ?2 AND revoked_at IS NOT NULL) ON CONFLICT(user_hash, device_id) DO UPDATE SET platform = excluded.platform, device_name = excluded.device_name, device_pubkey_b64u = excluded.device_pubkey_b64u, enc_pub_key = excluded.enc_pub_key, enc_key_sig_b64u = excluded.enc_key_sig_b64u, wrapped_user_key_b64u = CASE WHEN excluded.wrapped_user_key_b64u != '' THEN excluded.wrapped_user_key_b64u ELSE user_devices.wrapped_user_key_b64u END, device_tier = excluded.device_tier, last_seen_at = excluded.last_seen_at WHERE user_devices.revoked_at IS NULL"
+          "INSERT INTO user_devices (user_hash, device_id, platform, device_name, device_pubkey_b64u, enc_pub_key, enc_key_sig_b64u, wrapped_user_key_b64u, device_tier, revoked_by_admin, revoked_at, last_seen_at, created_at) SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 0, NULL, ?10, ?10 WHERE EXISTS (SELECT 1 FROM live_pairing_tickets WHERE ticket_code = ?11 AND status = 'approved' AND wrapped_welcome_b64u = ?12 AND device_id = ?2) AND NOT EXISTS (SELECT 1 FROM device_revocations WHERE device_id = ?2) AND NOT EXISTS (SELECT 1 FROM user_devices WHERE device_id = ?2 AND user_hash != ?1) AND NOT EXISTS (SELECT 1 FROM user_devices WHERE user_hash = ?1 AND device_id = ?2 AND revoked_at IS NOT NULL) AND (SELECT COUNT(1) FROM user_devices WHERE user_hash = ?1 AND revoked_at IS NULL AND device_id != ?2) < ?13 ON CONFLICT(user_hash, device_id) DO UPDATE SET platform = excluded.platform, device_name = excluded.device_name, device_pubkey_b64u = excluded.device_pubkey_b64u, enc_pub_key = excluded.enc_pub_key, enc_key_sig_b64u = excluded.enc_key_sig_b64u, wrapped_user_key_b64u = CASE WHEN excluded.wrapped_user_key_b64u != '' THEN excluded.wrapped_user_key_b64u ELSE user_devices.wrapped_user_key_b64u END, device_tier = excluded.device_tier, last_seen_at = excluded.last_seen_at WHERE user_devices.revoked_at IS NULL"
         )
         .bind(
           userHash,
@@ -565,13 +595,34 @@ async function handleTeleportK2AdminRequest(request, url, env, rawDb, method, pa
           effectiveTier,
           now,
           ticketCode,
-          wrappedWelcome
+          wrappedWelcome,
+          TP_V1_MAX_ACTIVE_DEVICES
         ),
       ...envStmts
     );
 
     const approveRes = await tpV1RunD1BatchWithRetry(rawDb, approveStmts);
     if (Number(approveRes?.[0]?.meta?.changes ?? 0) !== 1) {
+      if (typeof countD1Subrequest === "function") countD1Subrequest();
+      const postQuotaRow = await rawDb
+        .prepare(
+          "SELECT COUNT(1) AS active_cnt FROM user_devices WHERE user_hash = ?1 AND revoked_at IS NULL AND device_id != ?2 AND (?3 = '' OR device_id != ?3)"
+        )
+        .bind(userHash, ticketDevIdStr, effectiveReplaceDeviceId)
+        .first();
+      if (Number(postQuotaRow?.active_cnt || 0) >= TP_V1_MAX_ACTIVE_DEVICES) {
+        return tpV1JsonResponse(
+          request,
+          url,
+          env,
+          {
+            ok: false,
+            error: "MAX_ACTIVE_DEVICES_REACHED",
+            max_active_devices: TP_V1_MAX_ACTIVE_DEVICES,
+          },
+          403
+        );
+      }
       return tpV1JsonResponse(
         request,
         url,
@@ -969,7 +1020,7 @@ async function handleTeleportK2Request(request, url, env, _ctx, method, pathname
       );
     }
 
-    // Resolve user_hash: target_user_hash > optional Telegram initData > deterministic browser-only user_hash
+    // Resolve user_hash: target_user_hash > authenticated Web/TMA session > optional Telegram initData > deterministic browser-only user_hash
     let userHash = String(row.target_user_hash || "").trim();
     if (!userHash) {
       const initDataRaw = String(
@@ -984,6 +1035,21 @@ async function handleTeleportK2Request(request, url, env, _ctx, method, pathname
         if (verifiedTg && verifiedTg.ok !== false && verifiedTg.telegramId) {
           userHash = await tpV1ComputeUserHash(env, verifiedTg.telegramId);
         }
+      }
+    }
+    if (!userHash && typeof tpV1HasAnyAuthHeader === "function" && tpV1HasAnyAuthHeader(request)) {
+      try {
+        const caller = await tpV1ResolveAuthenticatedCaller(request, env, rawDb, body);
+        if (
+          caller &&
+          !caller.is_guest &&
+          !caller.shadow_quarantine &&
+          tpV1IsValidSafeId(String(caller.user_hash || ""))
+        ) {
+          userHash = String(caller.user_hash).trim();
+        }
+      } catch (_authErr) {
+        // Optional session hint only: fall back cleanly to browser-only hash
       }
     }
     if (!userHash) {

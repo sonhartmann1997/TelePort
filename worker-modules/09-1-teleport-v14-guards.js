@@ -3525,8 +3525,13 @@ async function tpV14HandlePairingCommit(request, url, env) {
 
   const thirtyDaysAgo = now - TP_V1_THIRTY_DAYS_MS;
   const wrappedAppKeysJson = JSON.stringify(sanitizedAppKeys);
+  const isPrimaryUserKeyEnvelope97 = tpV14IsValidWrapEnvelope02B64u(permanentWrappedUserKey, [97]);
   const effectiveDeviceTier =
-    String(session.platform || "").trim().toLowerCase() === "android_tv" ? "leaf" : "trusted";
+    String(session.platform || "").trim().toLowerCase() === "android_tv"
+      ? "leaf"
+      : isPrimaryUserKeyEnvelope97
+        ? "trusted"
+        : "leaf";
 
   // Atomic SQL CAS (sas_ready -> approved): device quota + churn limit + Grow-Only revocation check + explicit Leaf-0x01 tier for TV
   const insertDeviceStmt = rawDb
@@ -3595,7 +3600,7 @@ async function tpV14HandlePairingCommit(request, url, env) {
     if (typeof countD1Subrequest === "function") countD1Subrequest();
     const diag = await rawDb
       .prepare(
-        "SELECT (SELECT COUNT(1) FROM user_devices WHERE user_hash = ?1 AND revoked_at IS NULL AND device_id != ?2) AS active_cnt, (SELECT COUNT(1) FROM user_devices WHERE user_hash = ?1 AND revoked_at IS NOT NULL AND revoked_at > ?3 AND COALESCE(revoked_by_admin, 0) = 0) AS recent_rev_cnt, (SELECT COUNT(1) FROM user_devices WHERE user_hash = ?1 AND device_id = ?2 AND revoked_at IS NOT NULL) AS same_dev_rev, (SELECT COUNT(1) FROM device_revocations WHERE device_id = ?2) AS global_rev"
+        "SELECT (SELECT COUNT(1) FROM user_devices WHERE user_hash = ?1 AND revoked_at IS NULL AND device_id != ?2) AS active_cnt, (SELECT COUNT(1) FROM user_devices WHERE user_hash = ?1 AND revoked_at IS NOT NULL AND revoked_at > ?3 AND COALESCE(revoked_by_admin, 0) = 0) AS recent_rev_cnt, (SELECT COUNT(1) FROM user_devices WHERE user_hash = ?1 AND device_id = ?2 AND revoked_at IS NOT NULL) AS same_dev_rev, (SELECT COUNT(1) FROM device_revocations WHERE device_id = ?2) AS global_rev, (SELECT COUNT(1) FROM user_devices WHERE device_id = ?2 AND user_hash != ?1) AS other_owner_cnt"
       )
       .bind(caller.user_hash, session.device_id, thirtyDaysAgo)
       .first();
@@ -3627,6 +3632,15 @@ async function tpV14HandlePairingCommit(request, url, env) {
         url,
         env,
         { ok: false, error: "DEVICE_ID_ALREADY_REVOKED" },
+        409
+      );
+    }
+    if (Number(diag?.other_owner_cnt || 0) > 0) {
+      return tpV1JsonResponse(
+        request,
+        url,
+        env,
+        { ok: false, error: "DEVICE_ID_CONFLICT" },
         409
       );
     }

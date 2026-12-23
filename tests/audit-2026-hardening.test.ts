@@ -12,6 +12,7 @@ import {
   encryptGcmV2Envelope,
   sha256HexSync,
   utf8ToBytes,
+  wrapKeyEnvelopeV2,
 } from '../src/crypto/teleport-crypto-v2';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -518,14 +519,14 @@ async function runTests(): Promise<void> {
   assert.equal(ticketRow.wrapped_welcome_b64u, '', 'wrapped_welcome_b64u must be wiped on revoked user poll');
   console.log('[PASS] 5. K2 android_tv Leaf-0x01 enforcement & live-pairing/poll revocation wipe verified');
 
-  // 6. K2 welcome/claim enforces TP_V1_MAX_ACTIVE_DEVICES (5 active devices)
+  // 6. K2 welcome/claim enforces TP_V1_MAX_ACTIVE_DEVICES (4 active devices)
   const quotaUh = 'uh_quota_test_user';
   sqlite
     .prepare(
       "INSERT INTO allowed_users (user_hash, role, status, is_vip, created_at, updated_at) VALUES (?, 'member', 'active', 1, ?, ?)"
     )
     .run(quotaUh, now, now);
-  for (let i = 1; i <= 5; i++) {
+  for (let i = 1; i <= 4; i++) {
     const d = genEd25519Device();
     sqlite
       .prepare(
@@ -696,7 +697,312 @@ if missing:
   execFileSync('python3', ['-c', pyCheckScript, flatpakPy], { stdio: 'pipe' });
   console.log('[PASS] 9. Admin Setup Studio Flatpak AST check verified all self._* method calls exist');
 
-  console.log('ALL_AUDIT_2026_HARDENING_TESTS_PASSED (9/9)');
+  // 10. Authenticated Web-Session browser calling unbound welcome/claim joins existing Telegram account (2/5 devices, no br_... split)
+  const initJson = (await initRes.json()) as any;
+  const tgAdminUh = String(initJson.user_hash);
+  const tgAdminSessionTok = String(initJson.session_token);
+  assert.ok(tgAdminUh && tgAdminSessionTok, 'TMA init session must provide user_hash and session_token');
+
+  // Seed device 1 (Telegram MiniApp) on tgAdminUh
+  const tmaDev = genEd25519Device();
+  const tmaDevId = 'dev_tma_primary_1';
+  const tmaBindSig = signEd25519(
+    tmaDev.privKey,
+    `TP_ENC_BIND\n${tmaDevId}\n${tmaDev.encPubB64u}\n${tmaDev.pubB64u}`
+  );
+  sqlite
+    .prepare(
+      "INSERT INTO user_devices (user_hash, device_id, platform, device_name, device_pubkey_b64u, enc_pub_key, enc_key_sig_b64u, wrapped_user_key_b64u, device_tier, revoked_by_admin, revoked_at, last_seen_at, created_at) VALUES (?, ?, 'web', 'Telegram MiniApp', ?, ?, ?, '', 'trusted', 0, NULL, ?, ?)"
+    )
+    .run(tgAdminUh, tmaDevId, tmaDev.pubB64u, tmaDev.encPubB64u, tmaBindSig, now, now);
+
+  // Create unbound welcome invite (target_user_hash = '') and claim from PC Browser with ONLY Bearer Web-Session (no X-Telegram-Init-Data)
+  const webClaimRaw = new Uint8Array(crypto.randomBytes(32));
+  const webClaimB64u = bytesToBase64Url(webClaimRaw);
+  const webClaimHash = bytesToBase64Url(new Uint8Array(crypto.createHash('sha256').update(webClaimRaw).digest()));
+  const webInviteId = 'inv_web_bind_012345';
+  sqlite
+    .prepare(
+      "INSERT INTO welcome_envelopes (invite_id, claim_token_hash_b64u, envelope_b64u, role, device_tier, label_hint_enc, target_user_hash, claimed_by_device_id, claim_lock_until_ms, failed_attempts, expires_at_ms, created_at_ms, status) VALUES (?, ?, 'dummy_web_env', 'vip', 'leaf', '', '', '', 0, 0, ?, ?, 'pending')"
+    )
+    .run(webInviteId, webClaimHash, now + 3600_000, now);
+
+  const pcBrowserDev = genEd25519Device();
+  const pcBrowserDevId = 'dev_pc_browser_2';
+  const pcBrowserBindSig = signEd25519(
+    pcBrowserDev.privKey,
+    `TP_ENC_BIND\n${pcBrowserDevId}\n${pcBrowserDev.encPubB64u}\n${pcBrowserDev.pubB64u}`
+  );
+  const webClaimRes = await worker.fetch(
+    new Request('https://tp.example/api/v1/welcome/claim', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${tgAdminSessionTok}`,
+        'X-Device-Id': pcBrowserDevId,
+      },
+      body: JSON.stringify({
+        invite_id: webInviteId,
+        claim_token_b64u: webClaimB64u,
+        device_id: pcBrowserDevId,
+        device_pubkey_b64u: pcBrowserDev.pubB64u,
+        enc_pub_key: pcBrowserDev.encPubB64u,
+        enc_key_sig_b64u: pcBrowserBindSig,
+        device_name: 'PC Browser Chrome',
+        platform: 'web',
+      }),
+    }),
+    env,
+    ctx
+  );
+  assert.equal(webClaimRes.status, 200, 'Web-Session browser welcome/claim must succeed');
+  const webClaimJson = (await webClaimRes.json()) as any;
+  assert.equal(
+    webClaimJson.user_hash,
+    tgAdminUh,
+    'welcome/claim with active Web-Session must bind to the existing Telegram user_hash (not a split br_... account)'
+  );
+
+  // Verify GET /api/v1/devices now returns BOTH devices (2/5) under tgAdminUh
+  const devListRes = await worker.fetch(
+    new Request('https://tp.example/api/v1/devices', {
+      method: 'GET',
+      headers: { Authorization: `Bearer ${tgAdminSessionTok}` },
+    }),
+    env,
+    ctx
+  );
+  assert.equal(devListRes.status, 200);
+  const devListJson = (await devListRes.json()) as any;
+  const activeIds = (devListJson.devices || [])
+    .filter((d: any) => d.revoked_at === null)
+    .map((d: any) => d.device_id)
+    .sort();
+  assert.deepEqual(
+    activeIds,
+    [pcBrowserDevId, tmaDevId].sort(),
+    'Device list must contain both MiniApp and PC Browser (2/5) under the same account'
+  );
+  console.log('[PASS] 10. Web-Session welcome/claim binds PC Browser to existing Telegram account (2/5 devices, no br_... split)');
+
+  // 11. pairing/commit stores device_tier='leaf' for 65B Leaf-0x01 envelope on web AND returns 409 DEVICE_ID_CONFLICT on foreign-owned device_id
+  const pairWebDev = genEd25519Device();
+  const pairWebDevId = 'dev_pair_web_leaf_3';
+  const pairWebBindSig = signEd25519(
+    pairWebDev.privKey,
+    `TP_ENC_BIND\n${pairWebDevId}\n${pairWebDev.encPubB64u}\n${pairWebDev.pubB64u}`
+  );
+  const pairCodeLeaf = 'PWEB1234';
+  sqlite
+    .prepare(
+      "INSERT INTO pairing_sessions (pairing_code, device_id, platform, device_name, device_pubkey_b64u, device_enc_pub_key, enc_key_sig_b64u, status, user_hash, phone_device_id, phone_enc_pub_key, expires_at, created_at) VALUES (?, ?, 'web', 'Paired PC Browser', ?, ?, ?, 'sas_ready', ?, ?, ?, ?, ?)"
+    )
+    .run(
+      pairCodeLeaf,
+      pairWebDevId,
+      pairWebDev.pubB64u,
+      pairWebDev.encPubB64u,
+      pairWebBindSig,
+      tgAdminUh,
+      tmaDevId,
+      tmaDev.encPubB64u,
+      now + 120_000,
+      now
+    );
+
+  const pairPsk = new Uint8Array(crypto.randomBytes(32));
+  const leaf65 = new Uint8Array(65);
+  leaf65[0] = 0x01;
+  leaf65.set(crypto.randomBytes(64), 1);
+  const pairUserEnv65 = await wrapKeyEnvelopeV2({
+    plaintextKeyBytes: leaf65,
+    recipientEncPubB64u: pairWebDev.encPubB64u,
+    activePsk32: pairPsk,
+    userHash: tgAdminUh,
+    deviceId: pairWebDevId,
+    keySlot: 'pair-user',
+  });
+  const permUserEnv65 = await wrapKeyEnvelopeV2({
+    plaintextKeyBytes: leaf65,
+    recipientEncPubB64u: pairWebDev.encPubB64u,
+    activePsk32: pairPsk,
+    userHash: tgAdminUh,
+    deviceId: pairWebDevId,
+    keySlot: 'user',
+  });
+  const appKeyEnv32 = await wrapKeyEnvelopeV2({
+    plaintextKeyBytes: appKey,
+    recipientEncPubB64u: pairWebDev.encPubB64u,
+    activePsk32: pairPsk,
+    userHash: tgAdminUh,
+    deviceId: pairWebDevId,
+    keySlot: '1',
+  });
+  const pairCommitSig1 = signEd25519(
+    tmaDev.privKey,
+    `TP_PAIR_COMMIT:${pairCodeLeaf}:${pairWebDevId}:${pairWebDev.pubB64u}:${pairWebDev.encPubB64u}:${tgAdminUh}`
+  );
+  const pairCommitRes1 = await worker.fetch(
+    new Request('https://tp.example/api/v1/pairing/commit', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${tgAdminSessionTok}`,
+      },
+      body: JSON.stringify({
+        pairing_code: pairCodeLeaf,
+        phone_device_id: tmaDevId,
+        phone_commit_sig_b64u: pairCommitSig1,
+        pairing_wrapped_user_key_b64u: pairUserEnv65,
+        wrapped_user_key_b64u: permUserEnv65,
+        wrapped_app_keys_b64u: { '1': appKeyEnv32 },
+      }),
+    }),
+    env,
+    ctx
+  );
+  assert.equal(pairCommitRes1.status, 200, 'pairing/commit with 65B Leaf envelope on web must succeed');
+  const pairedWebRow = sqlite
+    .prepare('SELECT device_tier FROM user_devices WHERE user_hash = ? AND device_id = ?')
+    .get(tgAdminUh, pairWebDevId) as { device_tier: string } | undefined;
+  assert.equal(
+    pairedWebRow?.device_tier,
+    'leaf',
+    'pairing/commit with 65-byte Leaf-0x01 envelope on web must record device_tier = leaf (not trusted)'
+  );
+
+  // 11b. Foreign-owned device_id (dev1Id belongs to userHash, NOT tgAdminUh) -> must return 409 DEVICE_ID_CONFLICT
+  const pairCodeConflict = 'PCON5678';
+  sqlite
+    .prepare(
+      "INSERT INTO pairing_sessions (pairing_code, device_id, platform, device_name, device_pubkey_b64u, device_enc_pub_key, enc_key_sig_b64u, status, user_hash, phone_device_id, phone_enc_pub_key, expires_at, created_at) VALUES (?, ?, 'web', 'Foreign Browser', ?, ?, ?, 'sas_ready', ?, ?, ?, ?, ?)"
+    )
+    .run(
+      pairCodeConflict,
+      dev1Id,
+      dev1.pubB64u,
+      dev1.encPubB64u,
+      dev1BindSig,
+      tgAdminUh,
+      tmaDevId,
+      tmaDev.encPubB64u,
+      now + 120_000,
+      now
+    );
+  const conflictCommitSig = signEd25519(
+    tmaDev.privKey,
+    `TP_PAIR_COMMIT:${pairCodeConflict}:${dev1Id}:${dev1.pubB64u}:${dev1.encPubB64u}:${tgAdminUh}`
+  );
+  const conflictCommitRes = await worker.fetch(
+    new Request('https://tp.example/api/v1/pairing/commit', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${tgAdminSessionTok}`,
+      },
+      body: JSON.stringify({
+        pairing_code: pairCodeConflict,
+        phone_device_id: tmaDevId,
+        phone_commit_sig_b64u: conflictCommitSig,
+        pairing_wrapped_user_key_b64u: pairUserEnv65,
+        wrapped_user_key_b64u: permUserEnv65,
+        wrapped_app_keys_b64u: { '1': appKeyEnv32 },
+      }),
+    }),
+    env,
+    ctx
+  );
+  assert.equal(conflictCommitRes.status, 409, 'pairing/commit for foreign-owned device_id must return 409');
+  const conflictCommitJson = (await conflictCommitRes.json()) as any;
+  assert.equal(
+    conflictCommitJson.error,
+    'DEVICE_ID_CONFLICT',
+    'pairing/commit must report DEVICE_ID_CONFLICT instead of PAIRING_SESSION_NOT_READY'
+  );
+  console.log('[PASS] 11. pairing/commit records leaf tier for 65B Leaf envelopes and reports 409 DEVICE_ID_CONFLICT cleanly');
+
+  // 12. K2 live-pairing/approve enforces TP_V1_MAX_ACTIVE_DEVICES (4) without replace_device_id and allows replacement
+  const live5Dev = genEd25519Device();
+  const live5DevId = 'dev_live_quota_5';
+  const live5BindSig = signEd25519(
+    live5Dev.privKey,
+    `TP_ENC_BIND\n${live5DevId}\n${live5Dev.encPubB64u}\n${live5Dev.pubB64u}`
+  );
+  const live5OpenRes = await worker.fetch(
+    new Request('https://tp.example/api/v1/live-pairing/open', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        device_id: live5DevId,
+        device_pubkey_b64u: live5Dev.pubB64u,
+        enc_pub_key: live5Dev.encPubB64u,
+        enc_key_sig_b64u: live5BindSig,
+        device_name: '5th Live Device',
+        platform: 'web',
+        device_tier: 'leaf',
+      }),
+    }),
+    env,
+    ctx
+  );
+  assert.equal(live5OpenRes.status, 200);
+  const live5OpenJson = (await live5OpenRes.json()) as any;
+
+  // 12a. Approving 5th device on quotaUh (already 4 active devices) WITHOUT replace_device_id -> 403 MAX_ACTIVE_DEVICES_REACHED
+  const validWrappedWelcome = Buffer.concat([Buffer.from([0x02]), Buffer.alloc(95, 0x33)]).toString('base64url');
+  const approveOverflowBody = JSON.stringify({
+    ticket_code: live5OpenJson.ticket_code,
+    wrapped_welcome_b64u: validWrappedWelcome,
+    target_user_hash: quotaUh,
+    device_tier: 'leaf',
+  });
+  const approveOverflowRes = await worker.fetch(
+    new Request('https://tp.example/api/v1/admin/live-pairing/approve', {
+      method: 'POST',
+      headers: buildAdminHeaders('POST', '/api/v1/admin/live-pairing/approve', approveOverflowBody),
+      body: approveOverflowBody,
+    }),
+    env,
+    ctx
+  );
+  assert.equal(
+    approveOverflowRes.status,
+    403,
+    'live-pairing/approve must reject 5th active device when replace_device_id is omitted'
+  );
+  const approveOverflowJson = (await approveOverflowRes.json()) as any;
+  assert.equal(approveOverflowJson.error, 'MAX_ACTIVE_DEVICES_REACHED');
+
+  // 12b. Approving the SAME waiting ticket WITH replace_device_id='quota_dev_1' -> 200 OK & active count stays 4
+  const approveReplaceBody = JSON.stringify({
+    ticket_code: live5OpenJson.ticket_code,
+    wrapped_welcome_b64u: validWrappedWelcome,
+    target_user_hash: quotaUh,
+    device_tier: 'leaf',
+    replace_device_id: 'quota_dev_1',
+  });
+  const approveReplaceRes = await worker.fetch(
+    new Request('https://tp.example/api/v1/admin/live-pairing/approve', {
+      method: 'POST',
+      headers: buildAdminHeaders('POST', '/api/v1/admin/live-pairing/approve', approveReplaceBody),
+      body: approveReplaceBody,
+    }),
+    env,
+    ctx
+  );
+  const approveReplaceText = await approveReplaceRes.text();
+  assert.equal(
+    approveReplaceRes.status,
+    200,
+    `live-pairing/approve with valid replace_device_id must succeed at 4/4 devices (got: ${approveReplaceText})`
+  );
+  const quotaActiveAfter = sqlite
+    .prepare('SELECT COUNT(1) AS cnt FROM user_devices WHERE user_hash = ? AND revoked_at IS NULL')
+    .get(quotaUh) as { cnt: number };
+  assert.equal(Number(quotaActiveAfter.cnt), 4, 'Active device count must remain 4 after replacement');
+  console.log('[PASS] 12. K2 live-pairing/approve enforces 4-device quota and supports atomic device replacement');
+
+  console.log('ALL_AUDIT_2026_HARDENING_TESTS_PASSED (12/12)');
 }
 
 runTests().catch((err) => {

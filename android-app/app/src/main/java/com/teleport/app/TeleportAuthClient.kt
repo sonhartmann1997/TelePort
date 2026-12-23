@@ -2434,72 +2434,87 @@ class TeleportAuthClient(
         val platform = contractPlatformValue()
         val cleanName = deviceName.trim().ifEmpty { defaultDeviceName() }.take(64)
 
-        val identity = keystoreVault.getOrCreateDeviceIdentity()
-        try {
-            val encKeySig = signK2DeviceEncBind(identity)
-            val bodyJson = JSONObject().apply {
-                put("device_id", identity.deviceId)
-                put("device_pubkey_b64u", identity.devicePubkeyB64u)
-                put("enc_pub_key", identity.deviceEncPubKeyB64u)
-                put("enc_key_sig_b64u", encKeySig)
-                put("device_name", cleanName)
-                put("platform", platform)
-                put("device_tier", deviceTier)
-            }
-            val existingSessionToken = keystoreVault.getSessionToken()?.trim().orEmpty()
-            val reqBuilder = Request.Builder()
-                .url("$origin/api/v1/live-pairing/open")
-                .post(bodyJson.toString().toByteArray(Charsets.UTF_8).toRequestBody(JSON_MEDIA_TYPE))
-                .header("Accept", "application/json")
-            if (existingSessionToken.isNotEmpty()) {
-                reqBuilder.header("Authorization", "Bearer $existingSessionToken")
-            }
-            val request = reqBuilder.build()
-            val rawResp = executeCancellableCall(request)
-            val json = try {
-                if (rawResp.bodyText.trim().startsWith("{")) JSONObject(rawResp.bodyText) else null
-            } catch (_: Exception) {
-                null
-            }
-            if (!rawResp.isSuccessful || json == null || !json.optBoolean("ok", false)) {
-                val errMsg = json?.optString("error", "")?.ifBlank { null }
-                    ?: "Live-Pairing konnte nicht gestartet werden (HTTP ${rawResp.statusCode})."
-                throw IOException(errMsg)
-            }
-            val ticketCode = json.optString("ticket_code", "").trim()
-            if (ticketCode.length < 6) {
-                throw IOException("Ungültiger 6-stelliger Pairing-Code vom Server.")
-            }
-            val serverSasFp = json.optString("sas3_fingerprint", "").trim()
-            val expectedFp = TeleportCryptoV2.bytesToHex(
-                TeleportCryptoV2.sha256(
-                    "TP_LIVE_PAIR_V1:$ticketCode:${identity.deviceId}:${identity.devicePubkeyB64u}:${identity.deviceEncPubKeyB64u}"
-                        .toByteArray(Charsets.UTF_8)
+        for (attempt in 0..1) {
+            val identity = keystoreVault.getOrCreateDeviceIdentity()
+            try {
+                val encKeySig = signK2DeviceEncBind(identity)
+                val bodyJson = JSONObject().apply {
+                    put("device_id", identity.deviceId)
+                    put("device_pubkey_b64u", identity.devicePubkeyB64u)
+                    put("enc_pub_key", identity.deviceEncPubKeyB64u)
+                    put("enc_key_sig_b64u", encKeySig)
+                    put("device_name", cleanName)
+                    put("platform", platform)
+                    put("device_tier", deviceTier)
+                }
+                val existingSessionToken = keystoreVault.getSessionToken()?.trim().orEmpty()
+                val reqBuilder = Request.Builder()
+                    .url("$origin/api/v1/live-pairing/open")
+                    .post(bodyJson.toString().toByteArray(Charsets.UTF_8).toRequestBody(JSON_MEDIA_TYPE))
+                    .header("Accept", "application/json")
+                    .header("X-Device-Id", identity.deviceId)
+                if (existingSessionToken.isNotEmpty()) {
+                    reqBuilder.header("Authorization", "Bearer $existingSessionToken")
+                }
+                val request = reqBuilder.build()
+                val rawResp = executeCancellableCall(request)
+                val json = try {
+                    if (rawResp.bodyText.trim().startsWith("{")) JSONObject(rawResp.bodyText) else null
+                } catch (_: Exception) {
+                    null
+                }
+                val isRevokedResp =
+                    rawResp.statusCode == 403 && (
+                        json?.optBoolean("device_revoked", false) == true ||
+                            json?.optString("error", "").equals("DEVICE_REVOKED", ignoreCase = true)
+                        )
+                if (isRevokedResp && attempt == 0) {
+                    // Previously removed device retains a permanently banned device_id:
+                    // wipe revoked local identity once and retry with a fresh keypair.
+                    keystoreVault.clearSessionAndKeys(preserveDeviceIdentity = false)
+                    continue
+                }
+                if (!rawResp.isSuccessful || json == null || !json.optBoolean("ok", false)) {
+                    val errMsg = json?.optString("error", "")?.ifBlank { null }
+                        ?: "Live-Pairing konnte nicht gestartet werden (HTTP ${rawResp.statusCode})."
+                    throw IOException(errMsg)
+                }
+                val ticketCode = json.optString("ticket_code", "").trim()
+                if (ticketCode.length < 6) {
+                    throw IOException("Ungültiger 6-stelliger Pairing-Code vom Server.")
+                }
+                val serverSasFp = json.optString("sas3_fingerprint", "").trim()
+                val expectedFp = TeleportCryptoV2.bytesToHex(
+                    TeleportCryptoV2.sha256(
+                        "TP_LIVE_PAIR_V1:$ticketCode:${identity.deviceId}:${identity.devicePubkeyB64u}:${identity.deviceEncPubKeyB64u}"
+                            .toByteArray(Charsets.UTF_8)
+                    )
+                ).substring(0, 32)
+                // Always verify server fingerprint matches our own Ed25519/X25519 keys (MITM protection)
+                val verifiedFp = if (serverSasFp.equals(expectedFp, ignoreCase = true)) serverSasFp else expectedFp
+                val visualSas = TeleportCryptoV2.deriveVisualSas3(verifiedFp)
+                val formatted = if (ticketCode.length == 6) {
+                    "${ticketCode.substring(0, 3)} ${ticketCode.substring(3, 6)}"
+                } else {
+                    ticketCode
+                }
+                val expiresAtMs = json.optLong("expires_at_ms", System.currentTimeMillis() + 600_000L)
+                val qrUri = "$origin/app#live_pair=$ticketCode"
+                return@withContext LivePairingOpenResult(
+                    ticketCode = ticketCode,
+                    formattedTicketCode = formatted,
+                    deviceId = identity.deviceId,
+                    sas3Fingerprint = verifiedFp,
+                    visualSas3 = visualSas,
+                    deviceTier = deviceTier,
+                    expiresAtMs = expiresAtMs,
+                    qrUri = qrUri
                 )
-            ).substring(0, 32)
-            // Always verify server fingerprint matches our own Ed25519/X25519 keys (MITM protection)
-            val verifiedFp = if (serverSasFp.equals(expectedFp, ignoreCase = true)) serverSasFp else expectedFp
-            val visualSas = TeleportCryptoV2.deriveVisualSas3(verifiedFp)
-            val formatted = if (ticketCode.length == 6) {
-                "${ticketCode.substring(0, 3)} ${ticketCode.substring(3, 6)}"
-            } else {
-                ticketCode
+            } finally {
+                identity.zeroizeSensitiveCopies()
             }
-            val expiresAtMs = json.optLong("expires_at_ms", System.currentTimeMillis() + 600_000L)
-            val qrUri = "$origin/app#live_pair=$ticketCode"
-            LivePairingOpenResult(
-                ticketCode = ticketCode,
-                formattedTicketCode = formatted,
-                deviceId = identity.deviceId,
-                sas3Fingerprint = verifiedFp,
-                visualSas3 = visualSas,
-                deviceTier = deviceTier,
-                expiresAtMs = expiresAtMs,
-                qrUri = qrUri
-            )
-        } finally {
-            identity.zeroizeSensitiveCopies()
         }
+        throw IOException("Live-Pairing konnte nicht gestartet werden.")
     }
 
     /**

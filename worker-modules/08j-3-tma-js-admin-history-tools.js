@@ -2822,17 +2822,28 @@
               ) {
                 window.TelePortCatalog.pullUserStateOnce(true).catch(() => {});
               }
-              const okMsg = verifyRes.status === "offline"
+              const devRegisteredAfterImport = Boolean(
+                window.TelePortKeyring &&
+                typeof window.TelePortKeyring.isDeviceRegisteredOnServer === "function" &&
+                window.TelePortKeyring.isDeviceRegisteredOnServer() === true
+              );
+              const isLocalOnlyUnlock = (isManualKeyImport || res.source === "recovery_code") && !devRegisteredAfterImport;
+              const okMsgBase = verifyRes.status === "offline"
                 ? verifyRes.message
                 : (verifyRes.totalLocal > 0
                   ? ("Schlüssel verifiziert — " + verifyRes.totalLocal + " Titel entschlüsselt!")
                   : (res.message || "Schlüssel verifiziert & aktiv!"));
+              const okMsg = isLocalOnlyUnlock
+                ? (okMsgBase + " Hinweis: Rein lokal entschlüsselt — für die Geräteliste kannst du diesen Browser zusätzlich unter „Code erzeugen“ koppeln.")
+                : okMsgBase;
+              _tpV1ModalState.recoveryNeedsPairingCta = false;
               showHudToast("✅ " + okMsg);
               if (_tpV1ModalOpen) {
                 closeTeleportV1KeyringModalClient(true);
               }
             } else {
               const waitMsg = res.message || "Code gespeichert — warte auf Freigabe.";
+              _tpV1ModalState.recoveryNeedsPairingCta = false;
               showHudToast("⏳ " + waitMsg);
               if (_tpV1ModalOpen) {
                 _tpV1ModalState.statusMsg = "⏳ " + waitMsg;
@@ -2842,7 +2853,14 @@
               }
             }
           } else {
-            const errMsg = (res && res.message) || "Schlüssel konnte nicht importiert werden.";
+            const errCodeStr = String((res && res.errorCode) || "").trim().toUpperCase();
+            const isBootstrapConflict =
+              errCodeStr === "BOOTSTRAP_ALREADY_COMPLETED" ||
+              (det.kind === "tpkey1" && String((res && res.message) || "").toLowerCase().includes("bereits"));
+            _tpV1ModalState.recoveryNeedsPairingCta = Boolean(isBootstrapConflict);
+            const errMsg = isBootstrapConflict
+              ? "Dieses Konto hat bereits ein registriertes Hauptgerät (z. B. deine Telegram MiniApp). TPKEY1 gilt nur für die Erst-Einrichtung — kopple diesen Browser stattdessen über „Code erzeugen“ oder einen 6-stelligen Setup-Studio-Code."
+              : ((res && res.message) || "Schlüssel konnte nicht importiert werden.");
             showHudToast("⚠️ " + errMsg);
             if (_tpV1ModalOpen && _tpV1ModalState.tab === "recovery") {
               _tpV1ModalState.statusMsg = "⚠️ " + errMsg;
@@ -2990,11 +3008,34 @@
               '</div>'
             ) : '') +
 
-            (tab === "devices" ? (
-              '<div style="display:flex;flex-direction:column;gap:10px">' +
+            (tab === "devices" ? (function() {
+              const hasCurrentDevInList = _tpV1ModalState.myDevices.some((d) => Boolean(d && d.is_current));
+              const showUnpairedBrowserNotice = Boolean(
+                !_tpV1ModalState.loading &&
+                _tpV1ModalState.myDevices.length > 0 &&
+                !hasCurrentDevInList &&
+                !isNativeBridge
+              );
+              const hasLocalFilmKeyOnly = Boolean(kr && typeof kr.hasLiveAppKey === "function" && kr.hasLiveAppKey());
+              const unpairedBannerHtml = showUnpairedBrowserNotice
+                ? ('<div class="tp-keyring-section" style="border-color:rgba(251,191,36,0.45);background:rgba(251,191,36,0.08);display:flex;flex-direction:column;gap:9px">' +
+                    '<div style="font-size:13px;font-weight:800;color:#fbbf24">' + (hasLocalFilmKeyOnly ? 'Dieser Browser ist nur lokal entschlüsselt (noch nicht in der Geräteliste)' : 'Dieser Browser ist angemeldet, aber noch nicht gekoppelt') + '</div>' +
+                    '<div style="font-size:12px;color:var(--text);line-height:1.45">' +
+                      (hasLocalFilmKeyOnly
+                        ? 'Dein Film-Schlüssel liegt zwar lokal im Browser, aber dieses Gerät ist noch nicht auf deinem Konto registriert. Kopple es jetzt, damit es als weiteres Gerät (z. B. 2/' + _tpV1ModalState.maxDevices + ') erscheint und Schlüssel-Updates erhält.'
+                        : 'Die Anmeldung per Bot-Code startet nur deine Sitzung und registriert noch kein Gerät. Kopple diesen Browser jetzt mit deiner Telegram MiniApp oder über das Setup Studio, um ihn als weiteres Gerät (z. B. 2/' + _tpV1ModalState.maxDevices + ') freizuschalten.') +
+                    '</div>' +
+                    '<div style="display:flex;gap:8px;flex-wrap:wrap">' +
+                      '<button type="button" class="btn green ui-inline tp-onboard-touch-btn" style="min-height:44px" onclick="switchTpV1KeyringTabClient(\\'pair_tv\\')">' + uiIcoClient("link", "ui-ico-xs") + '<span>Kopplungscode für MiniApp erzeugen</span></button>' +
+                      '<button type="button" class="btn blue ui-inline tp-onboard-touch-btn" style="min-height:44px" onclick="closeTeleportV1KeyringModalClient(false);if(typeof openK3DirectOnboardingFromAccountClient===\\'function\\')openK3DirectOnboardingFromAccountClient(\\'pair\\')">' + uiIcoClient("key", "ui-ico-xs") + '<span>6-Ziffern-Code für Setup Studio</span></button>' +
+                    '</div>' +
+                  '</div>')
+                : '';
+              return '<div style="display:flex;flex-direction:column;gap:10px">' +
                 '<div class="tp-overlay-guide" style="margin-bottom:0">' +
                   'Bis zu <b>' + _tpV1ModalState.maxDevices + ' aktive Geräte</b> gleichzeitig nutzbar · Verbleibende Geräte-Wechsel in diesem 30-Tage-Zeitraum: <b>' + _tpV1ModalState.remainingRevocations + '</b>.' +
                 '</div>' +
+                unpairedBannerHtml +
                 (_tpV1ModalState.loading ? (
                   '<div class="tp-keyring-empty">Lade registrierte Geräte…</div>'
                 ) : _tpV1ModalState.myDevices.length === 0 ? (
@@ -3009,8 +3050,8 @@
                             : 'Es ist kein Gerät mehr auf deinem Konto registriert. Du kannst dieses Gerät jetzt direkt mit deinem TPKEY1-Code einrichten.') + '</div>' +
                           '<div style="display:flex;gap:8px;flex-wrap:wrap">' +
                             (hasSavedPskNow
-                              ? '<button type="button" class="btn green ui-inline tp-onboard-touch-btn" onclick="closeTeleportV1KeyringModalClient(false);if(typeof retryDeviceOnboardingBootstrapClient===\\'function\\')retryDeviceOnboardingBootstrapClient()">' + uiIcoClient("shield", "ui-ico-xs") + '<span>Mit gespeichertem TPKEY1 jetzt registrieren</span></button>'
-                              : '<button type="button" class="btn green ui-inline tp-onboard-touch-btn" onclick="if(typeof switchToOnboardingOption2InviteClient===\\'function\\')switchToOnboardingOption2InviteClient()">' + uiIcoClient("key", "ui-ico-xs") + '<span>Jetzt mit TPKEY1 einrichten (Option 2)</span></button>') +
+                              ? '<button type="button" class="btn green ui-inline tp-onboard-touch-btn" style="min-height:44px" onclick="closeTeleportV1KeyringModalClient(false);if(typeof retryDeviceOnboardingBootstrapClient===\\'function\\')retryDeviceOnboardingBootstrapClient()">' + uiIcoClient("shield", "ui-ico-xs") + '<span>Mit gespeichertem TPKEY1 jetzt registrieren</span></button>'
+                              : '<button type="button" class="btn green ui-inline tp-onboard-touch-btn" style="min-height:44px" onclick="if(typeof switchToOnboardingOption2InviteClient===\\'function\\')switchToOnboardingOption2InviteClient()">' + uiIcoClient("key", "ui-ico-xs") + '<span>Jetzt mit TPKEY1 einrichten (Option 2)</span></button>') +
                           '</div>' +
                         '</div>';
                       })()
@@ -3031,9 +3072,12 @@
                         )
                   ).join("")
                 )) +
-              '</div>'
-            ) : tab === "pair_phone" ? (function() {
-              const isLeafWebDevice = !isNativeBridge && Boolean(
+              '</div>';
+            })() : tab === "pair_phone" ? (function() {
+              const hasFilmKeyForApprove = Boolean(kr && typeof kr.hasLiveAppKey === "function" && kr.hasLiveAppKey());
+              const hasUserKeyForApprove = Boolean(kr && typeof kr.hasUserPrivateKey === "function" && kr.hasUserPrivateKey());
+              const isUnpairedWebDevice = !isNativeBridge && (!hasFilmKeyForApprove || !hasUserKeyForApprove);
+              const isLeafWebDevice = !isNativeBridge && !isUnpairedWebDevice && Boolean(
                 kr && (
                   (typeof kr.isLeafDevice === "function" && kr.isLeafDevice()) ||
                   (typeof kr.hasUserPrivateKey === "function" && kr.hasUserPrivateKey() && typeof kr.hasUserPsk === "function" && !kr.hasUserPsk())
@@ -3050,10 +3094,19 @@
                     '<button type="button" class="btn green" onclick="window.TelePortNative.openNativeApprovePairingDialog()">' + uiIcoClient("tv", "ui-ico-xs") + '<span>Nativ über Tresor freigeben</span></button>' +
                   '</div>'
                 ) : '') +
-                (isLeafWebDevice ? (
-                  '<div class="tp-keyring-section" style="border-color:rgba(251,191,36,0.45);background:rgba(251,191,36,0.08)">' +
-                    '<div style="font-size:12.5px;font-weight:800;color:#fbbf24;margin-bottom:4px">Leaf-Zweitgerät (0x01) — keine Weiter-Freigabe</div>' +
-                    '<div style="font-size:12px;color:var(--text);line-height:1.45">Dieses Gerät wurde als Zweitgerät gekoppelt und besitzt aus Sicherheitsgründen keinen Master-PSK (<code>user_psk</code>). Bitte gib weitere Geräte direkt über dein Hauptgerät (z. B. dein Android-Handy) frei.</div>' +
+                (isUnpairedWebDevice ? (
+                  '<div class="tp-keyring-section" style="border-color:rgba(251,191,36,0.45);background:rgba(251,191,36,0.08);display:flex;flex-direction:column;gap:9px">' +
+                    '<div style="font-size:12.5px;font-weight:800;color:#fbbf24">Dieses Gerät ist selbst noch nicht gekoppelt</div>' +
+                    '<div style="font-size:12px;color:var(--text);line-height:1.45">Der Tab „TV freigeben“ ist für dein bereits eingerichtetes Hauptgerät (z. B. deine Telegram MiniApp) gedacht. Um <b>diesen Browser</b> als 2. Gerät zu verbinden, erzeuge hier einfach einen Kopplungscode oder einen 6-stelligen Setup-Studio-Code.</div>' +
+                    '<div style="display:flex;gap:8px;flex-wrap:wrap">' +
+                      '<button type="button" class="btn green ui-inline tp-onboard-touch-btn" style="min-height:44px" onclick="switchTpV1KeyringTabClient(\\'pair_tv\\')">' + uiIcoClient("link", "ui-ico-xs") + '<span>Code erzeugen (für MiniApp)</span></button>' +
+                      '<button type="button" class="btn blue ui-inline tp-onboard-touch-btn" style="min-height:44px" onclick="closeTeleportV1KeyringModalClient(false);if(typeof openK3DirectOnboardingFromAccountClient===\\'function\\')openK3DirectOnboardingFromAccountClient(\\'pair\\')">' + uiIcoClient("key", "ui-ico-xs") + '<span>6-Ziffern-Code für Setup Studio</span></button>' +
+                    '</div>' +
+                  '</div>'
+                ) : isLeafWebDevice ? (
+                  '<div class="tp-keyring-section" style="border-color:rgba(251,191,36,0.45);background:rgba(251,191,36,0.08);display:flex;flex-direction:column;gap:8px">' +
+                    '<div style="font-size:12.5px;font-weight:800;color:#fbbf24">Leaf-Zweitgerät (0x01) — keine Weiter-Freigabe</div>' +
+                    '<div style="font-size:12px;color:var(--text);line-height:1.45">Dieses Gerät wurde als Zweitgerät gekoppelt und besitzt aus Sicherheitsgründen keinen Master-PSK (<code>user_psk</code>). Gib weitere Geräte über dein Hauptgerät frei — oder erzeuge auf dem neuen Gerät direkt einen <b>6-stelligen Code</b> und gib ihn im <b>Setup Studio</b> frei.</div>' +
                   '</div>'
                 ) : (
                   '<div class="tp-keyring-section is-sky">' +
@@ -3065,7 +3118,7 @@
                     '</div>' +
                   '</div>'
                 )) +
-                (lk && !isLeafWebDevice ? (
+                (lk && !isLeafWebDevice && !isUnpairedWebDevice ? (
                   '<div class="tp-keyring-sas-card">' +
                     '<div class="ui-inline" style="font-size:13px;font-weight:800;color:#34d399">' + uiIcoClient("check", "ui-ico-sm") + '<span>Ed25519-Gerätesignatur verifiziert: ' + esc(lk.device_name) + '</span></div>' +
                     '<div style="font-size:12.5px;color:var(--text);font-weight:700;text-align:center">Stimmt dieser 5-stellige Sicherheitscode mit deinem 2. Gerät überein?</div>' +
@@ -3115,7 +3168,18 @@
             ) : (function() {
               const hasFilmKeyNow = Boolean(kr && typeof kr.hasLiveAppKey === "function" && kr.hasLiveAppKey());
               const hasTgQrNow = Boolean(window.Telegram && window.Telegram.WebApp && typeof window.Telegram.WebApp.showScanQrPopup === "function");
+              const showBootstrapPairingCta = Boolean(_tpV1ModalState.recoveryNeedsPairingCta);
               return '<div style="display:flex;flex-direction:column;gap:12px">' +
+                (showBootstrapPairingCta ? (
+                  '<div class="tp-keyring-section" style="border-color:rgba(251,191,36,0.45);background:rgba(251,191,36,0.08);display:flex;flex-direction:column;gap:8px">' +
+                    '<div style="font-size:12.5px;font-weight:800;color:#fbbf24">Zweitgerät jetzt direkt koppeln</div>' +
+                    '<div style="font-size:12px;color:var(--text);line-height:1.45">Wähle einen der beiden Wege, um diesen Browser direkt als weiteres Gerät zu verbinden:</div>' +
+                    '<div style="display:flex;gap:8px;flex-wrap:wrap">' +
+                      '<button type="button" class="btn green ui-inline tp-onboard-touch-btn" style="min-height:44px" onclick="_tpV1ModalState.recoveryNeedsPairingCta=false;switchTpV1KeyringTabClient(\\'pair_tv\\')">' + uiIcoClient("link", "ui-ico-xs") + '<span>Mit Hauptgerät koppeln (Code erzeugen)</span></button>' +
+                      '<button type="button" class="btn blue ui-inline tp-onboard-touch-btn" style="min-height:44px" onclick="_tpV1ModalState.recoveryNeedsPairingCta=false;closeTeleportV1KeyringModalClient(false);if(typeof openK3DirectOnboardingFromAccountClient===\\'function\\')openK3DirectOnboardingFromAccountClient(\\'pair\\')">' + uiIcoClient("key", "ui-ico-xs") + '<span>6-Ziffern Setup-Studio-Code</span></button>' +
+                    '</div>' +
+                  '</div>'
+                ) : '') +
                 '<div id="tpV1SmartKeyDropzone" class="tp-keyring-section is-emerald tp-key-dropzone" ondragover="handleTpV1SmartKeyDragOverClient(event,this)" ondragleave="handleTpV1SmartKeyDragLeaveClient(this)" ondrop="handleTpV1SmartKeyDropClient(event,this)" style="display:flex;flex-direction:column;gap:9px">' +
                   '<div class="tp-keyring-section-title" style="color:#34d399">' + uiIcoClient("key", "ui-ico-xs") + '<span>Schlüssel oder Code importieren</span></div>' +
                   '<div style="font-size:12px;color:var(--muted);line-height:1.45">Füge deinen <b>Live-App-Key</b> (Base64/Hex), <b>TPKEY1-Code</b>, <b>Einladungslink</b> oder dein <b>TPR1-Backup</b> ein — oder ziehe eine <code>.key</code>/<code>.txt</code>/<code>.json</code>-Datei direkt hierher.' + (isNativeBridge ? ' Hinweis: In der Android-APK verwaltet der native Hardware-Keystore die Film-Schlüssel getrennt von der WebView.' : '') + '</div>' +

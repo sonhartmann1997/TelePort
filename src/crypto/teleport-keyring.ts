@@ -1735,11 +1735,18 @@ export function translateDeviceErrorToGerman(errorCodeOrMessage: string): string
   if (upper.includes('BOT_CHAT_NOT_STARTED')) {
     return 'Der TelePort-Bot-Chat wurde noch nicht gestartet. Bitte öffne den Bot in Telegram, tippe einmalig auf „Starten“ (/start) und versuche es erneut.';
   }
-  if (upper.includes('MAX_DEVICES_REACHED') || upper.includes('DEVICE_LIMIT')) {
+  if (
+    upper.includes('MAX_ACTIVE_DEVICES_REACHED') ||
+    upper.includes('MAX_DEVICES_REACHED') ||
+    upper.includes('DEVICE_LIMIT')
+  ) {
     return 'Maximale Geräteanzahl (4 Geräte) erreicht. Bitte entferne zuerst ein altes Gerät unter „Meine Geräte“.';
   }
   if (upper.includes('BOOTSTRAP_ALREADY_COMPLETED')) {
     return 'Auf deinem Konto ist bereits ein anderes vertrauenswürdiges Gerät registriert.';
+  }
+  if (upper.includes('DEVICE_ID_CONFLICT')) {
+    return 'Diese Browser-Geräte-ID gehört bereits zu einem anderen Konto. Bitte setze die lokalen TelePort-Daten im Browser zurück und starte die Kopplung erneut.';
   }
   if (upper.includes('DEVICE_ID_ALREADY_REVOKED')) {
     return 'Diese Geräte-ID wurde bereits widerrufen. Bitte setze das Gerät zurück oder kopple ein neues Gerät.';
@@ -4419,6 +4426,7 @@ export class TelePortClientKeyring {
     if (token) {
       this.setSessionToken(token);
     }
+    this.listDevicesCache = null;
     if (typeof data.device_registered === 'boolean') {
       this.deviceRegisteredOnServer = data.device_registered;
     }
@@ -4632,6 +4640,7 @@ export class TelePortClientKeyring {
     if (token) {
       this.setSessionToken(token);
     }
+    this.listDevicesCache = null;
     if (typeof data.device_registered === 'boolean') {
       this.deviceRegisteredOnServer = data.device_registered;
     }
@@ -6952,6 +6961,10 @@ export class TelePortClientKeyring {
     if (removedSelf) {
       this.deviceRegisteredOnServer = false;
       this.deviceHasRegMacOnServer = false;
+      await this.handleDeviceRevoked(
+        'self_remove',
+        'Dieses Gerät wurde aus deiner Geräteliste entfernt.'
+      );
     }
     if (this.activeDeviceCountOnServer === 0 && this.lastBootstrapError?.errorCode === 'BOOTSTRAP_ALREADY_COMPLETED') {
       this.lastBootstrapError = null;
@@ -7884,6 +7897,7 @@ export class TelePortClientKeyring {
         }
         this.deviceRegisteredOnServer = true;
         this.deviceRevoked = false;
+        this.listDevicesCache = null;
         this.clearExplicitLogoutState();
         this.clearPendingInviteBootstrap();
         this.clearPendingInviteToken();
@@ -7928,6 +7942,70 @@ export class TelePortClientKeyring {
     }
   }
 
+  private async buildOptionalAccountBindingHeaders(
+    deviceId: string
+  ): Promise<Record<string, string>> {
+    const hdrs: Record<string, string> = {
+      'Content-Type': 'application/json',
+      'X-Device-Id': deviceId,
+    };
+    const tgInitData = this.isExplicitLogoutActive() ? '' : getTelegramWebApp()?.initData || '';
+    if (tgInitData) {
+      hdrs['X-Telegram-Init-Data'] = tgInitData;
+    }
+    if (!this.sessionToken && !this.isExplicitLogoutActive()) {
+      let legacyWebTok = '';
+      try {
+        legacyWebTok = String(localStorage.getItem('tma_session_token') || '').trim();
+      } catch (_e) {
+        legacyWebTok = '';
+      }
+      if (legacyWebTok && !legacyWebTok.startsWith('tp1s.')) {
+        await this.authenticateWebSession(legacyWebTok).catch(() => null);
+      }
+    }
+    if (this.sessionToken) {
+      hdrs['Authorization'] = `Bearer ${this.sessionToken}`;
+      hdrs['X-Teleport-Session'] = this.sessionToken;
+    }
+    return hdrs;
+  }
+
+  private async rotateRevokedLocalDeviceIdentityForRepairing(): Promise<TeleportDeviceKeys> {
+    this.deviceKeys = null;
+    if (this.deviceEd25519PrivKey) {
+      this.deviceEd25519PrivKey.fill(0);
+      this.deviceEd25519PrivKey = null;
+    }
+    if (this.deviceX25519PrivKey) {
+      this.deviceX25519PrivKey.fill(0);
+      this.deviceX25519PrivKey = null;
+    }
+    this.deviceRegisteredOnServer = false;
+    this.deviceHasRegMacOnServer = false;
+    this.deviceRevoked = false;
+    this.listDevicesCache = null;
+    // Clear stale V1 session token bound to the revoked device_id so a fresh session is minted for the new identity
+    this.setSessionToken('');
+    try {
+      localStorage.removeItem('tp_v1_session_token');
+    } catch (_e) {}
+    await secureStorageRemove(KEYRING_SECURE_KEYS.DEVICE_KEYS).catch(() => {});
+    const freshDev = await this.ensureDeviceKeypair();
+    if (!this.isExplicitLogoutActive()) {
+      let legacyWebTok = '';
+      try {
+        legacyWebTok = String(localStorage.getItem('tma_session_token') || '').trim();
+      } catch (_e) {
+        legacyWebTok = '';
+      }
+      if (legacyWebTok && !legacyWebTok.startsWith('tp1s.')) {
+        await this.authenticateWebSession(legacyWebTok, freshDev).catch(() => null);
+      }
+    }
+    return freshDev;
+  }
+
   public async redeemWelcomeInvite(params: {
     inviteId: string;
     code16: string;
@@ -7945,14 +8023,7 @@ export class TelePortClientKeyring {
       const derived = await deriveWelcomeEnvelopeKeys(normalizedCode, inviteId);
 
       try {
-        const claimHeaders: Record<string, string> = {
-          'Content-Type': 'application/json',
-          'X-Device-Id': dev.device_id,
-        };
-        const tgInitData = getTelegramWebApp()?.initData || '';
-        if (tgInitData) {
-          claimHeaders['X-Telegram-Init-Data'] = tgInitData;
-        }
+        const claimHeaders = await this.buildOptionalAccountBindingHeaders(dev.device_id);
         const claimRes = await fetch('/api/v1/welcome/claim', {
           method: 'POST',
           headers: claimHeaders,
@@ -8097,14 +8168,7 @@ export class TelePortClientKeyring {
             });
 
       try {
-        const headers: Record<string, string> = {
-          'Content-Type': 'application/json',
-          'X-Device-Id': dev.device_id,
-        };
-        const tgInitData = getTelegramWebApp()?.initData || '';
-        if (tgInitData) {
-          headers['X-Telegram-Init-Data'] = tgInitData;
-        }
+        const headers = await this.buildOptionalAccountBindingHeaders(dev.device_id);
         const res = await fetch('/api/v1/club-card/claim', {
           method: 'POST',
           headers,
@@ -8478,37 +8542,11 @@ export class TelePortClientKeyring {
     deviceTier?: WelcomeDeviceTier;
   }): Promise<LivePairingTicketState> {
     await this.init();
-    const dev = await this.ensureDeviceKeypair();
-    const k2EncSig = this.signK2DeviceEncBind(dev);
-    const deviceTier: WelcomeDeviceTier =
-      dev.platform === 'android_tv'
-        ? 'leaf'
-        : opts?.deviceTier || 'trusted';
-
-    const openHeaders: Record<string, string> = {
-      'Content-Type': 'application/json',
-      'X-Device-Id': dev.device_id,
-    };
-    if (this.sessionToken) {
-      openHeaders['Authorization'] = `Bearer ${this.sessionToken}`;
-    }
-
-    const res = await fetch('/api/v1/live-pairing/open', {
-      method: 'POST',
-      headers: openHeaders,
-      body: JSON.stringify({
-        device_id: dev.device_id,
-        device_pubkey_b64u: dev.ed25519_pub_b64u,
-        enc_pub_key: dev.x25519_pub_b64u,
-        enc_key_sig_b64u: k2EncSig,
-        device_name: dev.device_name,
-        platform: dev.platform,
-        device_tier: deviceTier,
-      }),
-    });
-    const data = (await res.json().catch(() => null)) as {
+    let dev = await this.ensureDeviceKeypair();
+    type LivePairingOpenResp = {
       ok?: boolean;
       error?: string;
+      device_revoked?: boolean;
       ticket_code?: string;
       device_id?: string;
       sas3_fingerprint?: string;
@@ -8516,10 +8554,57 @@ export class TelePortClientKeyring {
       expires_at_ms?: number;
       ttl_seconds?: number;
     } | null;
+    let data: LivePairingOpenResp = null;
+    let lastStatus = 0;
 
-    if (!res.ok || !data || !data.ok || !data.ticket_code) {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const k2EncSig = this.signK2DeviceEncBind(dev);
+      const deviceTier: WelcomeDeviceTier =
+        dev.platform === 'android_tv'
+          ? 'leaf'
+          : opts?.deviceTier || 'trusted';
+      const openHeaders = await this.buildOptionalAccountBindingHeaders(dev.device_id);
+      if (this.sessionToken) {
+        openHeaders['Authorization'] = `Bearer ${this.sessionToken}`;
+      }
+      const res = await fetch('/api/v1/live-pairing/open', {
+        method: 'POST',
+        headers: openHeaders,
+        body: JSON.stringify({
+          device_id: dev.device_id,
+          device_pubkey_b64u: dev.ed25519_pub_b64u,
+          enc_pub_key: dev.x25519_pub_b64u,
+          enc_key_sig_b64u: k2EncSig,
+          device_name: dev.device_name,
+          platform: dev.platform,
+          device_tier: deviceTier,
+        }),
+      });
+      lastStatus = res.status;
+      data = (await res.json().catch(() => null)) as LivePairingOpenResp;
+
+      const isRevokedErr =
+        res.status === 403 &&
+        (Boolean(data?.device_revoked) ||
+          String(data?.error || '').trim().toUpperCase() === 'DEVICE_REVOKED');
+      if (isRevokedErr && attempt === 0) {
+        // Previously removed browser retains a permanently banned device_id in IndexedDB:
+        // cleanly rotate the local device identity once and retry live-pairing.
+        dev = await this.rotateRevokedLocalDeviceIdentityForRepairing();
+        continue;
+      }
+
+      if (!res.ok || !data || !data.ok || !data.ticket_code) {
+        throw new Error(
+          this.translateK3OnboardingError(String(data?.error || `HTTP_${lastStatus}`))
+        );
+      }
+      break;
+    }
+
+    if (!data || !data.ok || !data.ticket_code) {
       throw new Error(
-        this.translateK3OnboardingError(String(data?.error || `HTTP_${res.status}`))
+        this.translateK3OnboardingError(String(data?.error || `HTTP_${lastStatus}`))
       );
     }
 
@@ -8791,6 +8876,7 @@ export class TelePortClientKeyring {
       if (sessionToken) this.setSessionToken(sessionToken);
       this.deviceRegisteredOnServer = true;
       this.deviceRevoked = false;
+      this.listDevicesCache = null;
       this.clearExplicitLogoutState();
       await this.refreshSelfEnvelopes({ force: true }).catch(() => false);
       if (!this.hasLiveAppKey()) {

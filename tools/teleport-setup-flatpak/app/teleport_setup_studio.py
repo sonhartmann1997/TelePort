@@ -4263,6 +4263,18 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
         self.vip_live_escrow_chk.set_active(False)
         live_card_box.append(self.vip_live_escrow_chk)
 
+        self.vip_live_escrow_hint_lbl = Gtk.Label(
+            xalign=0,
+            wrap=True,
+            visible=False,
+        )
+        self.vip_live_escrow_hint_lbl.add_css_class("dim-label")
+        self.vip_live_escrow_hint_lbl.add_css_class("caption")
+        live_card_box.append(self.vip_live_escrow_hint_lbl)
+
+        self.vip_live_user_combo.connect("notify::selected", lambda *_a: self._update_live_pairing_hints())
+        self.vip_live_escrow_chk.connect("toggled", lambda *_a: self._update_live_pairing_hints())
+
         live_act_bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8, halign=Gtk.Align.END)
         btn_live_clear = Gtk.Button(label="Verwerfen")
         btn_live_clear.connect("clicked", lambda _b: self._clear_live_pairing_card())
@@ -8945,6 +8957,34 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
         if hasattr(self, "vip_live_card_row"):
             self.vip_live_card_row.set_visible(False)
 
+    def _update_live_pairing_hints(self) -> None:
+        if not hasattr(self, "vip_live_escrow_hint_lbl"):
+            return
+        choices = getattr(self, "_live_pairing_target_choices", None) or []
+        sel_idx = int(self.vip_live_user_combo.get_selected()) if hasattr(self, "vip_live_user_combo") else 0
+        target_uh = ""
+        oldest_did = ""
+        if 0 <= sel_idx < len(choices):
+            target_uh, oldest_did, _ = choices[sel_idx]
+        if hasattr(self, "vip_live_replace_chk"):
+            has_replaceable = bool(target_uh and oldest_did)
+            self.vip_live_replace_chk.set_sensitive(has_replaceable)
+            if not has_replaceable and self.vip_live_replace_chk.get_active():
+                self.vip_live_replace_chk.set_active(False)
+        escrow_active = bool(hasattr(self, "vip_live_escrow_chk") and self.vip_live_escrow_chk.get_active())
+        if target_uh and oldest_did and not escrow_active:
+            hint_txt = (
+                "Hinweis: Dieses Konto hat bereits aktive Geräte. Ohne ‚Treuhänder‘ erhält das neue Gerät "
+                "einen eigenen Merklisten-Schlüssel — für gemeinsame Merkliste & ‚Weiter schauen‘ bitte "
+                "Treuhänder aktivieren oder per 8-stelligem Code aus der MiniApp koppeln."
+            )
+            self.vip_live_escrow_hint_lbl.set_markup(
+                f"<span alpha='85%'>{GLib.markup_escape_text(hint_txt)}</span>"
+            )
+            self.vip_live_escrow_hint_lbl.set_visible(True)
+        else:
+            self.vip_live_escrow_hint_lbl.set_visible(False)
+
     def _on_vip_lookup_live_pairing(self, _btn: Gtk.Button) -> None:
         code6 = self.vip_live_code_row.get_text().strip().replace(" ", "").replace("-", "")
         if not re.match(r"^\d{6}$", code6):
@@ -9035,6 +9075,7 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
                         self.vip_live_trusted_chk.set_sensitive(True)
                         self.vip_live_trusted_chk.set_active(req_tier != "leaf")
                 self.vip_live_approve_btn.set_sensitive(status_str == "waiting")
+                self._update_live_pairing_hints()
                 self.vip_live_card_row.set_visible(True)
                 return False
 
@@ -9093,6 +9134,8 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
             rc, out = self._exec_sync_host(argv, repo_dir, log_output=False)
             if rc != 0:
                 out_str = str(out or "")
+                if "MAX_ACTIVE_DEVICES_REACHED" in out_str:
+                    return False, "Maximale Geräteanzahl (4/4) erreicht — aktiviere „Älteres Gerät gleichzeitig abmelden“ oder entferne zuerst ein altes Gerät."
                 if "ESCROW_NOT_FOUND" in out_str:
                     return False, "Kein Treuhänder-Backup für dieses Konto vorhanden — deaktiviere „Treuhänder“ und gib das Gerät erneut frei."
                 if "DEVICE_ID_CONFLICT" in out_str:
