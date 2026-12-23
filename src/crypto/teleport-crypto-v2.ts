@@ -1093,6 +1093,112 @@ export async function unwrapKeyEnvelopeV2(params: {
   }
 }
 
+export const BYO_PAIRING_PAYLOAD_BYTES = 64;
+export const BYO_PAIRING_PAYLOAD_VERSION = 0x01;
+export const KEY_SLOT_PAIR_BYO_TG_API = 'pair-byo-tg-api';
+
+const BYO_TG_API_HASH_HEX32_RE = /^[0-9a-f]{32}$/;
+
+export interface ByoTgApiTransferPayload {
+  apiId: number;
+  apiHash: string;
+}
+
+/**
+ * Fixed-size 64-byte binary layout (bit-identical to Android TeleportCryptoV2.kt):
+ * `[0x01 (1B) || api_id uint32 BE (4B) || api_hash lowercase ASCII hex (32B) || zero_pad (27B)]`
+ */
+export function encodeByoTgApiTransferPayload(apiId: number, apiHash: string): Uint8Array {
+  const parsedId = Math.trunc(Number(apiId));
+  if (!Number.isSafeInteger(parsedId) || parsedId <= 0 || parsedId > 0x7fffffff) {
+    throw new Error('BYO_PAIRING_PAYLOAD_INVALID_API_ID');
+  }
+  const cleanHash = String(apiHash || '').trim().toLowerCase();
+  if (!BYO_TG_API_HASH_HEX32_RE.test(cleanHash)) {
+    throw new Error('BYO_PAIRING_PAYLOAD_INVALID_API_HASH');
+  }
+  const out = new Uint8Array(BYO_PAIRING_PAYLOAD_BYTES);
+  out[0] = BYO_PAIRING_PAYLOAD_VERSION;
+  const view = new DataView(out.buffer, out.byteOffset, out.byteLength);
+  view.setUint32(1, parsedId >>> 0, false);
+  for (let i = 0; i < 32; i++) {
+    out[5 + i] = cleanHash.charCodeAt(i);
+  }
+  return out;
+}
+
+export function decodeByoTgApiTransferPayload(raw: Uint8Array): ByoTgApiTransferPayload {
+  if (!(raw instanceof Uint8Array) || raw.byteLength !== BYO_PAIRING_PAYLOAD_BYTES || raw[0] !== BYO_PAIRING_PAYLOAD_VERSION) {
+    throw new Error('BYO_PAIRING_PAYLOAD_INVALID');
+  }
+  let padOr = 0;
+  for (let i = 37; i < BYO_PAIRING_PAYLOAD_BYTES; i++) {
+    padOr |= raw[i];
+  }
+  if (padOr !== 0) {
+    throw new Error('BYO_PAIRING_PAYLOAD_NON_ZERO_PADDING');
+  }
+  const view = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
+  const apiId = view.getInt32(1, false);
+  if (!Number.isSafeInteger(apiId) || apiId <= 0) {
+    throw new Error('BYO_PAIRING_PAYLOAD_INVALID_API_ID');
+  }
+  let hashStr = '';
+  for (let i = 5; i < 37; i++) {
+    hashStr += String.fromCharCode(raw[i]);
+  }
+  if (!BYO_TG_API_HASH_HEX32_RE.test(hashStr)) {
+    throw new Error('BYO_PAIRING_PAYLOAD_INVALID_API_HASH');
+  }
+  return { apiId, apiHash: hashStr };
+}
+
+export async function wrapByoTgApiEnvelopeV2(params: {
+  apiId: number;
+  apiHash: string;
+  recipientEncPubB64u: string;
+  pairPsk32: Uint8Array;
+  userHash: string;
+  deviceId: string;
+}): Promise<string> {
+  const plaintext = encodeByoTgApiTransferPayload(params.apiId, params.apiHash);
+  try {
+    return await wrapKeyEnvelopeV2({
+      plaintextKeyBytes: plaintext,
+      recipientEncPubB64u: params.recipientEncPubB64u,
+      activePsk32: params.pairPsk32,
+      userHash: params.userHash,
+      deviceId: params.deviceId,
+      keySlot: KEY_SLOT_PAIR_BYO_TG_API,
+    });
+  } finally {
+    plaintext.fill(0);
+  }
+}
+
+export async function unwrapByoTgApiEnvelopeV2(params: {
+  envelopeB64u: string;
+  recipientEncPriv32: Uint8Array;
+  pairPsk32: Uint8Array;
+  userHash: string;
+  deviceId: string;
+}): Promise<ByoTgApiTransferPayload> {
+  const plaintext = await unwrapKeyEnvelopeV2({
+    envelopeB64u: params.envelopeB64u,
+    recipientEncPriv32: params.recipientEncPriv32,
+    activePsk32: params.pairPsk32,
+    userHash: params.userHash,
+    deviceId: params.deviceId,
+    keySlot: KEY_SLOT_PAIR_BYO_TG_API,
+    expectedPlaintextLength: BYO_PAIRING_PAYLOAD_BYTES,
+  });
+  try {
+    return decodeByoTgApiTransferPayload(plaintext);
+  } finally {
+    plaintext.fill(0);
+  }
+}
+
 const ED25519_SMALL_ORDER_POINTS: Uint8Array[] = [
   hexToBytes('0100000000000000000000000000000000000000000000000000000000000000'),
   hexToBytes('0100000000000000000000000000000000000000000000000000000000000080'), // non-canonical x=0, sign=1
@@ -1383,43 +1489,105 @@ export function encodeInviteBundleTpKey1(params: {
 }
 
 /**
+ * Strips invisible zero-width / directional Unicode characters frequently injected by
+ * messaging apps (Telegram, WhatsApp, iOS Notes) and normalizes NBSP to ASCII space.
+ */
+export function stripInvisibleKeyChars(raw: string): string {
+  return String(raw ?? '')
+    .replace(/[\u200B-\u200F\u202A-\u202E\u2060\uFEFF]/g, '')
+    .replace(/\u00A0/g, ' ');
+}
+
+/**
  * Decodes either a raw `TPKEY1:<b64u>` code or a full PWA `#tp_invite=TPKEY1:...` link.
  */
 export function decodeInviteBundleTpKey1(rawInput: string): TpKey1InviteBundle {
-  let clean = String(rawInput ?? '').trim();
+  let clean = stripInvisibleKeyChars(rawInput).trim();
   if (!clean) {
     throw new Error('TPKEY1_EMPTY');
   }
-  // Extract from full URL fragment (`#tp_invite=TPKEY1:...`) if pasted as a link
-  const hashIdx = clean.indexOf('#');
-  if (hashIdx >= 0 && clean.slice(hashIdx).includes('tp_invite=')) {
-    const fragParams = new URLSearchParams(clean.slice(hashIdx + 1));
+  // Extract from full URL fragment (`#tp_invite=TPKEY1:...`) even if embedded inside a message
+  const tpInviteIdx = clean.search(/(?:^|[#&?])tp_invite=/i);
+  if (tpInviteIdx >= 0) {
+    const tail = clean.slice(tpInviteIdx).replace(/^[#&?]/, '');
+    const paramToken = tail.split(/[\r\n\s]+/)[0] || tail;
+    const fragParams = new URLSearchParams(paramToken);
     const fromFrag = String(fragParams.get('tp_invite') || '').trim();
     if (fromFrag) clean = fromFrag;
   }
-  // Allow line breaks / spaces introduced by messaging apps
-  const match = clean.match(/TPKEY1:([A-Za-z0-9_-]+)/);
-  if (!match) {
+  // Decode URL-encoded `TPKEY1%3A...` when copied from query/fragment strings
+  if (/TPKEY1%3A/i.test(clean)) {
+    try {
+      clean = decodeURIComponent(clean);
+    } catch {
+      // Keep original text if partial/invalid percent-encoding
+    }
+  }
+  // Locate TPKEY1: prefix (case-insensitive) and tolerate line breaks/spaces introduced by messaging apps
+  const prefixMatch = clean.match(/TPKEY1\s*:\s*/i);
+  if (!prefixMatch || prefixMatch.index === undefined) {
     throw new Error('TPKEY1_PREFIX_MISSING');
   }
-  const jsonBytes = base64UrlToBytes(match[1]);
+  const afterPrefix = clean.slice(prefixMatch.index + prefixMatch[0].length);
+  const directMatch = afterPrefix.match(/^([A-Za-z0-9_-]+)/);
+  const candidateTokens: string[] = [];
+  if (directMatch && directMatch[1]) {
+    candidateTokens.push(directMatch[1]);
+    // Collect subsequent lines ONLY if each line is strictly a pure Base64URL continuation chunk
+    const lines = afterPrefix.split(/\r?\n/);
+    if (lines.length > 1) {
+      const firstLineRest = lines[0].slice(directMatch[1].length).trim();
+      if (!firstLineRest) {
+        const chunks = [directMatch[1]];
+        for (let i = 1; i < lines.length; i++) {
+          const ln = lines[i].trim();
+          if (!ln) continue;
+          if (/^[A-Za-z0-9_-]+$/.test(ln)) {
+            chunks.push(ln);
+          } else {
+            break;
+          }
+        }
+        const joined = chunks.join('');
+        if (joined && !candidateTokens.includes(joined)) {
+          candidateTokens.push(joined);
+        }
+      }
+    }
+  }
+  if (candidateTokens.length === 0) {
+    throw new Error('TPKEY1_PREFIX_MISSING');
+  }
+
   let parsed: {
     v?: unknown;
     p?: unknown;
     a?: unknown;
     t?: unknown;
     o?: unknown;
-  };
-  try {
-    parsed = JSON.parse(bytesToUtf8(jsonBytes)) as {
-      v?: unknown;
-      p?: unknown;
-      a?: unknown;
-      t?: unknown;
-      o?: unknown;
-    };
-  } finally {
-    jsonBytes.fill(0);
+  } | null = null;
+  let lastParseErr: unknown = null;
+  for (const token of candidateTokens) {
+    let jsonBytes: Uint8Array | null = null;
+    try {
+      jsonBytes = base64UrlToBytes(token);
+      parsed = JSON.parse(bytesToUtf8(jsonBytes)) as {
+        v?: unknown;
+        p?: unknown;
+        a?: unknown;
+        t?: unknown;
+        o?: unknown;
+      };
+      break;
+    } catch (err) {
+      lastParseErr = err;
+      parsed = null;
+    } finally {
+      jsonBytes?.fill(0);
+    }
+  }
+  if (!parsed) {
+    throw lastParseErr instanceof Error ? lastParseErr : new Error('TPKEY1_SCHEMA_INVALID');
   }
   if (!parsed || parsed.v !== 1 || typeof parsed.p !== 'string' || typeof parsed.a !== 'string') {
     throw new Error('TPKEY1_SCHEMA_INVALID');

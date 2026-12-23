@@ -20,6 +20,7 @@ import {
   assertRawKeyBytes32,
   assertValidContractId,
   deriveDevicePsk,
+  stripInvisibleKeyChars,
   verifyDeviceEncKeyBindSigAny,
   wrapKeyEnvelopeV2,
 } from './teleport-crypto-v2';
@@ -714,6 +715,113 @@ export class TelePortAdminClient {
   }
 
   /**
+   * Parses a 32-byte Admin Ed25519 private key from Base64URL, standard Base64, or 64-char Hex,
+   * tolerating invisible Unicode chars, quotes, `.env` prefixes, and rejecting all-zero keys.
+   */
+  public parseAdminPrivateKeyCandidate(rawInput: string): Uint8Array {
+    let text = stripInvisibleKeyChars(rawInput).trim();
+    text = text
+      .replace(/^export\s+/i, '')
+      .replace(/^(?:(?:TELEPORT|TP)_)?(?:ADMIN_ED25519_PRIVATE_KEY|ADMIN_PRIVATE_KEY|PRIVATE_KEY|PRIV_KEY|KEY)\s*[:=]\s*/i, '')
+      .trim()
+      .replace(/\s*[;,]+$/, '')
+      .trim()
+      .replace(/^["'`]+|["'`]+$/g, '')
+      .replace(/\s+/g, '');
+
+    let privBytes: Uint8Array | null = null;
+    const hexCandidate = text.replace(/^0x/i, '').replace(/[:-]/g, '');
+    if (/^[0-9a-fA-F]{64}$/.test(hexCandidate)) {
+      privBytes = new Uint8Array(32);
+      for (let i = 0; i < 32; i++) {
+        privBytes[i] = parseInt(hexCandidate.slice(i * 2, i * 2 + 2), 16);
+      }
+    } else if (/^[A-Za-z0-9+/_-]{43}=?$/.test(text)) {
+      const b64uNoPad = text.replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+      const decoded = base64UrlToBytes(b64uNoPad);
+      if (decoded.byteLength !== 32 || bytesToBase64Url(decoded) !== b64uNoPad) {
+        decoded.fill(0);
+        throw new Error('Ungültiger Admin Ed25519 Private Key (erwartet 43 Base64URL-/Base64-Zeichen oder 64 Hex-Zeichen).');
+      }
+      privBytes = decoded;
+    } else {
+      throw new Error('Ungültiges Admin-Private-Key-Format (erwartet 43 Base64URL-/Base64-Zeichen oder 64 Hex-Zeichen).');
+    }
+
+    let acc = 0;
+    for (let i = 0; i < privBytes.byteLength; i++) acc |= privBytes[i];
+    if (acc === 0) {
+      privBytes.fill(0);
+      throw new Error('Ungültiger Admin Ed25519 Private Key (All-Zero-Schlüssel abgelehnt).');
+    }
+    return privBytes;
+  }
+
+  /**
+   * Parses a local `admin_ed25519_private.key` / `.txt` / `.json` / `.env` file strictly in RAM
+   * (max 64 KiB, supports raw 32-byte binary key files and UTF-8 text/JSON) and zeroes buffers.
+   */
+  public parseAdminPrivateKeyFileBytes(rawBytes: Uint8Array): string | null {
+    if (!(rawBytes instanceof Uint8Array) || rawBytes.byteLength === 0 || rawBytes.byteLength > 64 * 1024) {
+      return null;
+    }
+    const copy = new Uint8Array(rawBytes.byteLength);
+    copy.set(rawBytes);
+    try {
+      if (copy.byteLength === 32) {
+        let acc = 0;
+        for (let i = 0; i < 32; i++) acc |= copy[i];
+        if (acc === 0) return null;
+        return bytesToBase64Url(copy);
+      }
+      for (let i = 0; i < copy.byteLength; i++) {
+        if (copy[i] === 0x00) return null;
+      }
+      const text = stripInvisibleKeyChars(bytesToUtf8(copy)).trim();
+      if (!text) return null;
+      if (text.startsWith('{') && text.endsWith('}')) {
+        try {
+          const obj = JSON.parse(text) as Record<string, unknown>;
+          for (const field of ['admin_ed25519_private_key', 'admin_private_key', 'private_key', 'priv_key', 'priv', 'key']) {
+            const v = obj[field];
+            if (typeof v !== 'string' || !v.trim()) continue;
+            try {
+              const parsed = this.parseAdminPrivateKeyCandidate(v);
+              try {
+                return bytesToBase64Url(parsed);
+              } finally {
+                parsed.fill(0);
+              }
+            } catch {
+              // Try next JSON field
+            }
+          }
+        } catch {
+          // Fall through to line scanner
+        }
+      }
+      const lines = text.split(/\r?\n/);
+      for (const ln of lines) {
+        const cleanLn = ln.trim();
+        if (!cleanLn || cleanLn.startsWith('#')) continue;
+        try {
+          const parsed = this.parseAdminPrivateKeyCandidate(cleanLn);
+          try {
+            return bytesToBase64Url(parsed);
+          } finally {
+            parsed.fill(0);
+          }
+        } catch {
+          // Try next line
+        }
+      }
+      return null;
+    } finally {
+      copy.fill(0);
+    }
+  }
+
+  /**
    * Generates a fresh 32-byte Admin Ed25519 keypair or imports an existing Base64URL/Hex private key,
    * encrypts it with PBKDF2-SHA256 (600,000 iterations) + AES-256-GCM, stores it in IndexedDB,
    * and keeps the raw key only in RAM.
@@ -728,21 +836,8 @@ export class TelePortAdminClient {
     }
 
     let privBytes: Uint8Array;
-    if (params.rawPrivateKeyB64u && params.rawPrivateKeyB64u.trim()) {
-      const cleanInput = params.rawPrivateKeyB64u.trim();
-      if (/^[0-9a-fA-F]{64}$/.test(cleanInput)) {
-        privBytes = new Uint8Array(32);
-        for (let i = 0; i < 32; i++) {
-          privBytes[i] = parseInt(cleanInput.slice(i * 2, i * 2 + 2), 16);
-        }
-      } else {
-        privBytes = base64UrlToBytes(cleanInput);
-      }
-      if (privBytes.byteLength !== 32) {
-        const actualLen = privBytes.byteLength;
-        privBytes.fill(0);
-        throw new Error(`Admin Ed25519 Private Key muss exakt 32 Bytes lang sein (erhalten: ${actualLen}).`);
-      }
+    if (params.rawPrivateKeyB64u && stripInvisibleKeyChars(params.rawPrivateKeyB64u).trim()) {
+      privBytes = this.parseAdminPrivateKeyCandidate(params.rawPrivateKeyB64u);
     } else {
       privBytes = randomBytes(32);
     }

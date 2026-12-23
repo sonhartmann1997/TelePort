@@ -825,15 +825,16 @@ class MainActivity : Activity() {
             }
         }
         val handledMagicLink = maybeHandleIncomingVipMagicLinkIntent(intent)
+        val handledPairingQr = if (!handledMagicLink) maybeHandleIncomingPairingQrIntent(intent) else false
         if (savedUrl != null) {
             configuredServerOrigin = ServerConfigStore.extractOrigin(savedUrl)
             // Guided 3-Step First-Start Card (Smartphone & TV): If server URL is already saved
             // but device has no keyring yet, automatically resume at Step 2 (QR/Code Pairing).
             loadTelePortUrl(
                 savedUrl,
-                autoStartWizardIfUnpaired = !handledMagicLink && !ServerConfigStore.isOfflineOrigin(savedUrl)
+                autoStartWizardIfUnpaired = !handledMagicLink && !handledPairingQr && !ServerConfigStore.isOfflineOrigin(savedUrl)
             )
-        } else if (!handledMagicLink) {
+        } else if (!handledMagicLink && !handledPairingQr) {
             showServerSetupScreen(canCancel = false)
         }
     }
@@ -841,7 +842,9 @@ class MainActivity : Activity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
-        maybeHandleIncomingVipMagicLinkIntent(intent)
+        if (!maybeHandleIncomingVipMagicLinkIntent(intent)) {
+            maybeHandleIncomingPairingQrIntent(intent)
+        }
     }
 
     internal fun maybeHandleIncomingVipMagicLinkIntent(incomingIntent: Intent?): Boolean {
@@ -854,6 +857,33 @@ class MainActivity : Activity() {
         mainHandler.post {
             if (!isFinishing && !isDestroyed) {
                 showMagicLinkWelcomeConfirmDialog(magic)
+            }
+        }
+        return true
+    }
+
+    internal fun maybeHandleIncomingPairingQrIntent(incomingIntent: Intent?): Boolean {
+        if (isTvPlatform()) return false
+        val rawUri = incomingIntent?.dataString?.trim().orEmpty()
+        if (rawUri.isEmpty()) return false
+        val parsed = runCatching { Uri.parse(rawUri) }.getOrNull() ?: return false
+        if (!parsed.getQueryParameter("p").isNullOrBlank()) {
+            incomingIntent?.data = null
+            return false
+        }
+        val fragment = parsed.fragment?.trim().orEmpty()
+        if (fragment.isEmpty()) return false
+        val hasCode = Regex("(?:^|&)c=[A-Za-z0-9]{6,12}(?:&|$)").containsMatchIn(fragment)
+        val hasPsk = Regex("(?:^|&)p=[A-Za-z0-9_-]{16,}(?:&|$)").containsMatchIn(fragment)
+        if (!hasCode || !hasPsk) return false
+        // Immediately strip fragment/URI from intent so rotation/resume can never replay pair_psk
+        incomingIntent?.data = null
+        mainHandler.post {
+            if (!isFinishing && !isDestroyed) {
+                showNativeApprovePairingDialog(
+                    preferredOrigin = configuredServerOrigin,
+                    initialPairingLink = rawUri
+                )
             }
         }
         return true
@@ -3263,6 +3293,19 @@ class MainActivity : Activity() {
             mainHandler.post {
                 if (isFinishing || isDestroyed) return@post
                 showNativeApprovePairingDialog(preferredOrigin = configuredServerOrigin)
+            }
+        }
+
+        @JavascriptInterface
+        fun openNativeApprovePairingDialogWithLink(initialPairingLink: String?) {
+            if (!isTrustedBridgeOrigin() || isTvPlatform()) return
+            val safeLink = initialPairingLink?.trim()?.takeIf { it.isNotEmpty() && it.length <= 2048 }
+            mainHandler.post {
+                if (isFinishing || isDestroyed) return@post
+                showNativeApprovePairingDialog(
+                    preferredOrigin = configuredServerOrigin,
+                    initialPairingLink = safeLink
+                )
             }
         }
 

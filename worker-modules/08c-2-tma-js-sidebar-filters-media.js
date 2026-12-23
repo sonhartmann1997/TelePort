@@ -1838,10 +1838,91 @@
         switchSidebarCategoryTab(secName, true);
       }
 
+      function isRealMobileTmaFullscreenSupportedClient() {
+        try {
+          if (typeof isRealTelegramMiniAppClient !== "function" || !isRealTelegramMiniAppClient()) return false;
+          const tgWebApp = window.Telegram && window.Telegram.WebApp;
+          if (!tgWebApp || typeof tgWebApp.requestFullscreen !== "function") return false;
+          const plat = String(tgWebApp.platform || "").toLowerCase();
+          if (!plat || plat === "unknown" || plat === "web" || plat === "weba" || plat === "webk" || plat === "tdesktop") return false;
+          return true;
+        } catch (_e) {
+          return false;
+        }
+      }
+
+      function isBrowserFullscreenSupportedClient() {
+        try {
+          const docEl = document.documentElement;
+          if (!docEl) return false;
+          if (document.fullscreenEnabled === false && !document.webkitFullscreenEnabled && !document.mozFullScreenEnabled && !document.msFullscreenEnabled) {
+            return false;
+          }
+          return Boolean(
+            typeof docEl.requestFullscreen === "function" ||
+            typeof docEl.webkitRequestFullscreen === "function" ||
+            typeof docEl.mozRequestFullScreen === "function" ||
+            typeof docEl.msRequestFullscreen === "function"
+          );
+        } catch (_e) {
+          return false;
+        }
+      }
+
+      function getBrowserFullscreenElementClient() {
+        try {
+          return document.fullscreenElement || document.webkitFullscreenElement || document.mozFullScreenElement || document.msFullscreenElement || null;
+        } catch (_e) {
+          return null;
+        }
+      }
+
+      function isAppFullscreenActiveClient() {
+        try {
+          if (getBrowserFullscreenElementClient()) return true;
+          if (isRealMobileTmaFullscreenSupportedClient()) {
+            const tgWebApp = window.Telegram && window.Telegram.WebApp;
+            if (tgWebApp && tgWebApp.isFullscreen) return true;
+          }
+        } catch (_e) {}
+        return false;
+      }
+
+      function syncSidebarFullscreenButtonStateClient() {
+        try {
+          const active = isAppFullscreenActiveClient();
+          const btn = document.getElementById("sidebarFullscreenBtn");
+          if (!btn) return;
+          btn.classList.toggle("blue", active);
+          btn.setAttribute("aria-pressed", active ? "true" : "false");
+          const labelEl = btn.querySelector(".tp-fs-btn-label");
+          if (labelEl) {
+            labelEl.textContent = active ? "Vollbild aus" : "Vollbild";
+          }
+          const pathEl = btn.querySelector(".tp-fs-btn-path");
+          if (pathEl) {
+            pathEl.setAttribute(
+              "d",
+              active
+                ? "M8 3v3a2 2 0 0 1-2 2H3M21 8h-3a2 2 0 0 1-2-2V3M3 16h3a2 2 0 0 1 2 2v3M16 21v-3a2 2 0 0 1 2-2h3"
+                : "M8 3H5a2 2 0 0 0-2 2v3M21 8V5a2 2 0 0 0-2-2h-3M3 16v3a2 2 0 0 0 2 2h3M16 21h3a2 2 0 0 0 2-2v-3"
+            );
+          }
+        } catch (_e) {}
+      }
+
+      if (typeof document !== "undefined" && !window._tpFullscreenChangeBound) {
+        window._tpFullscreenChangeBound = true;
+        document.addEventListener("fullscreenchange", syncSidebarFullscreenButtonStateClient);
+        document.addEventListener("webkitfullscreenchange", syncSidebarFullscreenButtonStateClient);
+        document.addEventListener("mozfullscreenchange", syncSidebarFullscreenButtonStateClient);
+        document.addEventListener("MSFullscreenChange", syncSidebarFullscreenButtonStateClient);
+      }
+
       function toggleTmaFullscreenClient() {
         try {
           const tgWebApp = window.Telegram && window.Telegram.WebApp;
-          if (tgWebApp && typeof tgWebApp.requestFullscreen === "function") {
+          if (isRealMobileTmaFullscreenSupportedClient()) {
             if (tgWebApp.isFullscreen && typeof tgWebApp.exitFullscreen === "function") {
               tgWebApp.exitFullscreen();
               showHudToast("Telegram Vollbild-Modus beendet.");
@@ -1850,26 +1931,64 @@
               showHudToast("Telegram Vollbild-Modus aktiviert.");
             }
             syncTelegramSafeAreaInsetsClient(true);
-            setTimeout(function() { syncTelegramSafeAreaInsetsClient(true); }, 360);
+            setTimeout(function() {
+              syncTelegramSafeAreaInsetsClient(true);
+              syncSidebarFullscreenButtonStateClient();
+            }, 360);
             return;
           }
-          if (tgWebApp && typeof tgWebApp.expand === "function") {
-            tgWebApp.expand();
+
+          const fsEl = getBrowserFullscreenElementClient();
+          const docEl = document.documentElement;
+          if (fsEl) {
+            const exitFn = document.exitFullscreen || document.webkitExitFullscreen || document.mozCancelFullScreen || document.msExitFullscreen;
+            if (typeof exitFn === "function") {
+              const res = exitFn.call(document);
+              if (res && typeof res.then === "function") {
+                res.then(function() {
+                  syncSidebarFullscreenButtonStateClient();
+                  showHudToast("Vollbild-Modus beendet.");
+                }).catch(function() {
+                  syncSidebarFullscreenButtonStateClient();
+                });
+              } else {
+                syncSidebarFullscreenButtonStateClient();
+                showHudToast("Vollbild-Modus beendet.");
+              }
+              return;
+            }
+          } else if (docEl) {
+            const reqFn = docEl.requestFullscreen || docEl.webkitRequestFullscreen || docEl.mozRequestFullScreen || docEl.msRequestFullscreen;
+            if (typeof reqFn === "function") {
+              const res = reqFn.call(docEl);
+              if (res && typeof res.then === "function") {
+                res.then(function() {
+                  syncSidebarFullscreenButtonStateClient();
+                  showHudToast("Vollbild-Modus aktiviert.");
+                }).catch(function() {
+                  if (tgWebApp && typeof tgWebApp.expand === "function" && typeof isRealTelegramMiniAppClient === "function" && isRealTelegramMiniAppClient()) {
+                    tgWebApp.expand();
+                    showHudToast("Mini-App auf maximale Höhe erweitert.");
+                  } else {
+                    showHudToast("Vollbild wurde vom Browser blockiert (Tipp: F11).");
+                  }
+                });
+              } else {
+                syncSidebarFullscreenButtonStateClient();
+                showHudToast("Vollbild-Modus aktiviert.");
+              }
+              return;
+            }
           }
-          if (!document.fullscreenElement && document.documentElement.requestFullscreen) {
-            document.documentElement.requestFullscreen().then(() => {
-              showHudToast("Vollbild-Modus aktiviert.");
-            }).catch(() => {
-              showHudToast("Mini-App auf maximale Höhe erweitert.");
-            });
-          } else if (document.fullscreenElement && document.exitFullscreen) {
-            document.exitFullscreen().catch(() => {});
-            showHudToast("Vollbild-Modus beendet.");
-          } else {
+
+          if (tgWebApp && typeof tgWebApp.expand === "function" && typeof isRealTelegramMiniAppClient === "function" && isRealTelegramMiniAppClient()) {
+            tgWebApp.expand();
             showHudToast("Mini-App auf maximale Höhe erweitert.");
+          } else {
+            showHudToast("Vollbild wird von diesem Browser nicht unterstützt.");
           }
         } catch (e) {
-          showHudToast("Vollbild-Umschaltung ausgeführt.");
+          showHudToast("Vollbild-Umschaltung fehlgeschlagen.");
         }
       }
 
@@ -1974,6 +2093,9 @@
         const isInTelegram = typeof isRealTelegramMiniAppClient === "function" && isRealTelegramMiniAppClient();
         const isTvDev = typeof window.isCurrentDeviceTvModeClient === "function" && window.isCurrentDeviceTvModeClient();
         const isNativeApk = typeof window.isRunningInTelePortApkClient === "function" && window.isRunningInTelePortApkClient();
+        const isMobileTmaFs = isRealMobileTmaFullscreenSupportedClient();
+        const canShowFullscreenBtn = Boolean(isMobileTmaFs || (!isNativeApk && !isTvDev && isBrowserFullscreenSupportedClient()) || isInTelegram);
+        const isFullscreenNow = isAppFullscreenActiveClient();
         const hasFinePointer = (typeof window !== "undefined" && typeof window.matchMedia === "function")
           ? window.matchMedia("(hover: hover) and (pointer: fine)").matches
           : !isTvDev;
@@ -2125,10 +2247,10 @@
                   '<svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M22 2 11 13M22 2l-7 20-4-9-9-4 20-7z"/></svg>Im Bot öffnen' +
                 '</button>'
               ) : '') +
-              (isInTelegram ? (
-                '<button id="sidebarFullscreenBtn" class="btn" onclick="closeFilterSidebar();toggleTmaFullscreenClient()" title="Bot API 8.0 Vollbild-Modus ein-/ausschalten">' +
-                  '<svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M8 3H5a2 2 0 0 0-2 2v3M21 8V5a2 2 0 0 0-2-2h-3M3 16v3a2 2 0 0 0 2 2h3M16 21h3a2 2 0 0 0 2-2v-3"/></svg>' +
-                  ((window.Telegram && window.Telegram.WebApp && window.Telegram.WebApp.isFullscreen) ? 'Vollbild aus' : 'Vollbild') +
+              (canShowFullscreenBtn ? (
+                '<button id="sidebarFullscreenBtn" class="btn ' + (isFullscreenNow ? 'blue' : '') + '" aria-pressed="' + (isFullscreenNow ? 'true' : 'false') + '" onclick="toggleTmaFullscreenClient();closeFilterSidebar()" title="' + (isMobileTmaFs ? 'Bot API 8.0 Vollbild-Modus ein-/ausschalten' : 'Vollbild-Modus ein-/ausschalten (Esc zum Beenden)') + '">' +
+                  '<svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path class="tp-fs-btn-path" d="' + (isFullscreenNow ? 'M8 3v3a2 2 0 0 1-2 2H3M21 8h-3a2 2 0 0 1-2-2V3M3 16h3a2 2 0 0 1 2 2v3M16 21v-3a2 2 0 0 1 2-2h3' : 'M8 3H5a2 2 0 0 0-2 2v3M21 8V5a2 2 0 0 0-2-2h-3M3 16v3a2 2 0 0 0 2 2h3M16 21h3a2 2 0 0 0 2-2v-3') + '"/></svg>' +
+                  '<span class="tp-fs-btn-label">' + (isFullscreenNow ? 'Vollbild aus' : 'Vollbild') + '</span>' +
                 '</button>'
               ) : '') +
               (isNativeApk ? (

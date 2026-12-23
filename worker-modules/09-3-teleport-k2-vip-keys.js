@@ -1253,6 +1253,22 @@ async function handleTeleportK2Request(request, url, env, _ctx, method, pathname
 
     const now = Date.now();
     const expiresAtMs = now + TP_K2_LIVE_PAIRING_TTL_MS;
+    let authenticatedUserHash = "";
+    if (typeof tpV1HasAnyAuthHeader === "function" && tpV1HasAnyAuthHeader(request)) {
+      try {
+        const caller = await tpV1ResolveAuthenticatedCaller(request, env, rawDb, body);
+        if (
+          caller &&
+          !caller.is_guest &&
+          !caller.shadow_quarantine &&
+          tpV1IsValidSafeId(String(caller.user_hash || ""))
+        ) {
+          authenticatedUserHash = String(caller.user_hash).trim();
+        }
+      } catch (_authErr) {
+        // Optional auth hint only: fall back cleanly to unbound ticket
+      }
+    }
     let ticketCode = "";
     let sas3Fingerprint = "";
 
@@ -1270,7 +1286,7 @@ async function handleTeleportK2Request(request, url, env, _ctx, method, pathname
             .bind(candidate, now),
           rawDb
             .prepare(
-              "INSERT INTO live_pairing_tickets (ticket_code, device_id, device_pubkey_b64u, enc_pub_key, enc_key_sig_b64u, device_name, platform, sas3_fingerprint, role, device_tier, wrapped_welcome_b64u, target_user_hash, expires_at_ms, created_at_ms, status) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'vip', ?9, '', '', ?10, ?11, 'waiting')"
+              "INSERT INTO live_pairing_tickets (ticket_code, device_id, device_pubkey_b64u, enc_pub_key, enc_key_sig_b64u, device_name, platform, sas3_fingerprint, role, device_tier, wrapped_welcome_b64u, target_user_hash, expires_at_ms, created_at_ms, status) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'vip', ?9, '', ?10, ?11, ?12, 'waiting')"
             )
             .bind(
               candidate,
@@ -1282,6 +1298,7 @@ async function handleTeleportK2Request(request, url, env, _ctx, method, pathname
               platform,
               computedFp,
               deviceTier,
+              authenticatedUserHash,
               expiresAtMs,
               now
             ),
@@ -1307,6 +1324,7 @@ async function handleTeleportK2Request(request, url, env, _ctx, method, pathname
         sas3_fingerprint: sas3Fingerprint,
         role: "vip",
         device_tier: deviceTier,
+        target_user_hash: authenticatedUserHash || null,
         status: "waiting",
         expires_at_ms: expiresAtMs,
         ttl_seconds: Math.round(TP_K2_LIVE_PAIRING_TTL_MS / 1000),
@@ -1501,10 +1519,21 @@ async function handleTeleportK2Request(request, url, env, _ctx, method, pathname
 
     const effectiveTier = tpK2NormalizeDeviceTier(row.device_tier, "leaf");
     const targetRole = effectiveTier === "trusted" ? "trusted" : "member";
+    let effectiveRole = targetRole;
+    try {
+      if (typeof countD1Subrequest === "function") countD1Subrequest();
+      const userRoleRow = await rawDb
+        .prepare("SELECT role FROM allowed_users WHERE user_hash = ?1")
+        .bind(userHash)
+        .first();
+      if (String(userRoleRow?.role || "").trim().toLowerCase() === "admin") {
+        effectiveRole = "admin";
+      }
+    } catch (_roleErr) {}
     const sessionExpiresAt = now + TP_V1_SESSION_TTL_MS;
     const sessionToken = await tpV1SignToken(env, "tp1s", {
       uh: userHash,
-      role: targetRole,
+      role: effectiveRole,
       vip: 1,
       did: deviceId,
       tier: effectiveTier,

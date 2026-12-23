@@ -71,7 +71,10 @@ import {
   sealRecoveryVaultV1,
   sealUserKeyEscrowV1,
   splitRecoverySecret2of2,
+  stripInvisibleKeyChars,
   unpackBucketPaddedDeflate,
+  unwrapByoTgApiEnvelopeV2,
+  wrapByoTgApiEnvelopeV2,
   validateWelcomeEnvelopePayloadV1,
   type RecoveryVaultPayloadV1,
   type VisualSas3Result,
@@ -178,6 +181,7 @@ export interface PairingStartState {
   device_id: string;
   status: 'pending' | 'sas_ready' | 'approved' | 'expired';
   sas_code?: string;
+  byo_tg_api_transferred?: boolean;
 }
 
 export interface TeleportSecurityErrorDetails {
@@ -223,12 +227,46 @@ export interface LivePairingTicketState {
   ttl_seconds: number;
 }
 
+export type KeyImportKind =
+  | 'empty'
+  | 'welcome_link'
+  | 'club_card'
+  | 'tpkey1'
+  | 'live_app_key'
+  | 'recovery_code'
+  | 'access_code_16'
+  | 'pairing_link'
+  | 'unknown';
+
+export interface ClassifiedKeyImportInput {
+  kind: KeyImportKind;
+  label: string;
+  warningLabel?: string;
+  normalizedValue: string;
+  requiresPassphrase: boolean;
+  keyVersionHint?: number;
+  inviteId?: string;
+  code16?: string;
+}
+
 export interface K3VipUnlockResult {
   ok: boolean;
-  source: 'welcome' | 'club_card' | 'live_pairing' | 'recovery_2vault' | 'legacy_tpkey1';
+  source:
+    | 'welcome'
+    | 'club_card'
+    | 'live_pairing'
+    | 'recovery_2vault'
+    | 'legacy_tpkey1'
+    | 'manual_key'
+    | 'recovery_code';
   user_hash?: string;
   device_id?: string;
   is_vip?: boolean;
+  hasLiveAppKey?: boolean;
+  bootstrapped?: boolean;
+  requiresPassphrase?: boolean;
+  detectedKind?: KeyImportKind;
+  importedKeyVersion?: number;
   device_tier?: WelcomeDeviceTier;
   r2_snapshot_public_url?: string | null;
   highestKeyVersion?: number;
@@ -314,22 +352,35 @@ export function detectDisposableInAppBrowser(
 }
 
 export function parseMagicLinkFragment(rawHash: string): PendingMagicLinkPayload | null {
-  const clean = String(rawHash || '').trim().replace(/^#/, '');
+  let clean = stripInvisibleKeyChars(rawHash).trim();
   if (!clean) return null;
+  const hashPos = clean.indexOf('#');
+  if (hashPos >= 0) {
+    clean = clean.slice(hashPos + 1).trim();
+  }
+  if (!clean) return null;
+  // Stop at trailing chat text after whitespace/newlines while keeping single-fragment params intact
+  const firstToken = clean.split(/[\r\n]+/)[0]?.trim() || '';
+  clean = firstToken;
 
   const parsePair = (rawVal: string, kind: 'welcome' | 'club_card'): PendingMagicLinkPayload | null => {
     let val = String(rawVal || '').trim();
     if (!val) return null;
-    if (kind === 'club_card' && val.startsWith('TPCARD1:')) {
+    if (kind === 'club_card' && /^TPCARD1:/i.test(val)) {
       val = val.slice('TPCARD1:'.length);
     }
     const dotIdx = val.indexOf('.');
     if (dotIdx <= 0 || dotIdx >= val.length - 1) return null;
     const id = val.slice(0, dotIdx).trim();
-    const secretOrCode = val.slice(dotIdx + 1).trim();
+    let secretOrCode = val.slice(dotIdx + 1).trim();
     if (!/^[a-zA-Z0-9_-]{1,64}$/.test(id) || !secretOrCode) return null;
     if (kind === 'welcome') {
       if (!/^[a-zA-Z0-9_-]{8,32}$/.test(id)) return null;
+      // Strip trailing non-code chat text after whitespace (e.g. "...ABCD-EFGH-2345-6789 Viel Spaß!")
+      const codePrefixMatch = secretOrCode.match(/^([A-Za-z0-9\u2010-\u2015\u2212-]{16,24})(?:\s|$)/);
+      if (codePrefixMatch) {
+        secretOrCode = codePrefixMatch[1];
+      }
       try {
         const normalizedCode = normalizeVipInviteCode16(secretOrCode);
         return {
@@ -343,6 +394,7 @@ export function parseMagicLinkFragment(rawHash: string): PendingMagicLinkPayload
         return null;
       }
     }
+    secretOrCode = secretOrCode.split(/[\s&]/)[0] || secretOrCode;
     try {
       const parsedCard = parseClubCardPayloadV1(`TPCARD1:${id}.${secretOrCode}`);
       if (parsedCard.secret32) parsedCard.secret32.fill(0);
@@ -358,22 +410,23 @@ export function parseMagicLinkFragment(rawHash: string): PendingMagicLinkPayload
     }
   };
 
-  if (clean.startsWith('inv=')) {
-    const params = new URLSearchParams(clean);
+  if (/^inv=/i.test(clean)) {
+    const params = new URLSearchParams(clean.split(/\s+/)[0] || clean);
     const val = String(params.get('inv') || '').trim();
-    if (val.startsWith('TPCARD1:')) return parsePair(val, 'club_card');
+    if (/^TPCARD1:/i.test(val)) return parsePair(val, 'club_card');
     return parsePair(val, 'welcome');
   }
-  if (clean.startsWith('card=')) {
-    const params = new URLSearchParams(clean);
+  if (/^card=/i.test(clean)) {
+    const params = new URLSearchParams(clean.split(/\s+/)[0] || clean);
     const val = String(params.get('card') || '').trim();
     return parsePair(val, 'club_card');
   }
-  if (clean.includes('inv=') || clean.includes('card=')) {
-    const params = new URLSearchParams(clean);
+  if (/(?:^|[&#?])(?:inv|card)=/i.test(clean)) {
+    const tokenMatch = clean.match(/(?:inv|card)=[^\s]+/i);
+    const params = new URLSearchParams(tokenMatch ? tokenMatch[0] : clean);
     const invVal = String(params.get('inv') || '').trim();
     if (invVal) {
-      if (invVal.startsWith('TPCARD1:')) return parsePair(invVal, 'club_card');
+      if (/^TPCARD1:/i.test(invVal)) return parsePair(invVal, 'club_card');
       return parsePair(invVal, 'welcome');
     }
     const cardVal = String(params.get('card') || '').trim();
@@ -382,22 +435,515 @@ export function parseMagicLinkFragment(rawHash: string): PendingMagicLinkPayload
   return null;
 }
 
+/**
+ * Parses a raw 256-bit Live-App-Key from Base64URL (43 chars), standard Base64 (43-44 chars),
+ * or Hex (64 chars, optional `0x` prefix), tolerating line breaks/spaces and optional `vN:` / `KEY=` labels.
+ * Returns normalized canonical Base64URL or Hex string (caller zeroes decoded bytes if needed).
+ */
+export function parseManualLiveAppKeyCandidate(rawInput: string): {
+  bytes: Uint8Array;
+  normalizedB64u: string;
+  keyVersionHint?: number;
+} | null {
+  let text = stripInvisibleKeyChars(rawInput).trim();
+  if (!text || text.length > 512) return null;
+
+  let keyVersionHint: number | undefined;
+  // Strip common optional label / shell .env prefixes (e.g. "export TELEPORT_LIVE_APP_KEY=...", "LIVE_APP_KEY=...", "v2:...")
+  text = text
+    .replace(/^export\s+/i, '')
+    .replace(/^(?:(?:TELEPORT|TP)_)?(?:LIVE_APP_KEY|APP_KEY|FILM_KEY|CATALOG_KEY|KEY)\s*[:=]\s*/i, '')
+    .trim()
+    .replace(/\s*[;,]+$/, '')
+    .trim()
+    .replace(/^["'`]+|["'`]+$/g, '')
+    .trim();
+  const verMatch = text.match(/^v([1-9]\d{0,4})\s*[:=]\s*(.+)$/i);
+  if (verMatch) {
+    const parsedVer = Number(verMatch[1]);
+    if (Number.isSafeInteger(parsedVer) && parsedVer >= 1) {
+      keyVersionHint = parsedVer;
+      text = verMatch[2].trim();
+    }
+  }
+  // Remove any inner quotes (e.g. v2:"..."), trailing punctuation, and internal whitespace/newlines
+  text = text.replace(/\s*[;,]+$/, '').trim().replace(/^["'`]+|["'`]+$/g, '').replace(/\s+/g, '');
+  if (!text) return null;
+
+  // 1. Hex (64 hex chars, optional 0x prefix or colons/hyphens between byte groups)
+  const hexCandidate = text.replace(/^0x/i, '').replace(/[:-]/g, '');
+  if (/^[0-9a-fA-F]{64}$/.test(hexCandidate)) {
+    const decoded = new Uint8Array(32);
+    for (let i = 0; i < 32; i++) {
+      decoded[i] = parseInt(hexCandidate.slice(i * 2, i * 2 + 2), 16);
+    }
+    if (isAllZeroBytes(decoded)) {
+      decoded.fill(0);
+      return null;
+    }
+    return {
+      bytes: decoded,
+      normalizedB64u: bytesToBase64Url(decoded),
+      keyVersionHint,
+    };
+  }
+
+  // 2. Base64URL or Standard Base64 (43 chars + optional '=' padding)
+  if (/^[A-Za-z0-9+/_-]{43}=?$/.test(text)) {
+    const b64uNoPad = text.replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+    if (b64uNoPad.length !== 43) return null;
+    try {
+      const decoded = base64UrlToBytes(b64uNoPad);
+      if (decoded.byteLength !== 32 || bytesToBase64Url(decoded) !== b64uNoPad || isAllZeroBytes(decoded)) {
+        decoded.fill(0);
+        return null;
+      }
+      return {
+        bytes: decoded,
+        normalizedB64u: b64uNoPad,
+        keyVersionHint,
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  return null;
+}
+
+/**
+ * Extracts a contiguous or line-wrapped `TPR1-...` payload without swallowing trailing
+ * chat prose lines (e.g. `"Passwort: ..."` or `"Viel Spaß!"`).
+ */
+export function extractWrappedTpr1Payload(rawInput: string): string | null {
+  const clean = stripInvisibleKeyChars(rawInput).trim();
+  const prefixMatch = clean.match(/TPR1-/i);
+  if (!prefixMatch || prefixMatch.index === undefined) return null;
+  const afterPrefix = clean.slice(prefixMatch.index + prefixMatch[0].length);
+  const directMatch = afterPrefix.match(/^([A-Za-z0-9_-]+={0,2})/);
+  if (!directMatch || !directMatch[1]) return null;
+
+  const lines = afterPrefix.split(/\r?\n/);
+  let payload = directMatch[1];
+  if (lines.length > 1) {
+    const firstLineRest = lines[0].slice(directMatch[1].length).trim();
+    if (!firstLineRest) {
+      const chunks = [directMatch[1]];
+      for (let i = 1; i < lines.length; i++) {
+        const ln = lines[i].trim();
+        if (!ln) continue;
+        if (/^[A-Za-z0-9_-]+={0,2}$/.test(ln)) {
+          chunks.push(ln);
+          if (ln.endsWith('=')) break;
+        } else {
+          break;
+        }
+      }
+      payload = chunks.join('');
+    }
+  }
+  return payload.length >= 40 && /^[A-Za-z0-9_-]+={0,2}$/.test(payload) ? payload : null;
+}
+
+/**
+ * Classifies any pasted or typed TelePort key/invite/backup string so both UI and keyring
+ * can provide instant format feedback and route every format through one simple flow.
+ */
+export function classifyKeyImportInput(rawInput: string): ClassifiedKeyImportInput {
+  const clean = stripInvisibleKeyChars(rawInput).trim();
+  if (!clean) {
+    return {
+      kind: 'empty',
+      label: '',
+      normalizedValue: '',
+      requiresPassphrase: false,
+    };
+  }
+
+  // 0. Pasted structured JSON object (e.g. admin-ops.ts output or exported key JSON) — unwrap before regex matchers
+  if (clean.startsWith('{') && clean.endsWith('}')) {
+    const jsonExtracted = extractStructuredKeyFromJsonText(clean);
+    if (jsonExtracted) {
+      return jsonExtracted;
+    }
+  }
+
+  // 1. Encrypted Recovery Backup (`TPR1-...`, tolerates line breaks without swallowing trailing prose)
+  const tprPayload = extractWrappedTpr1Payload(clean);
+  if (tprPayload) {
+    return {
+      kind: 'recovery_code',
+      label: 'Verschlüsseltes Backup (TPR1) erkannt — Passwort erforderlich',
+      normalizedValue: `TPR1-${tprPayload}`,
+      requiresPassphrase: true,
+    };
+  }
+
+  // 2. Legacy / Admin `TPKEY1:...` bundle or `#tp_invite=TPKEY1:...`
+  if (/TPKEY1(?::|%3A)/i.test(clean) || /(?:^|[#&?])tp_invite=/i.test(clean)) {
+    return {
+      kind: 'tpkey1',
+      label: 'Sicherheits-Code (TPKEY1) erkannt',
+      normalizedValue: clean,
+      requiresPassphrase: false,
+    };
+  }
+
+  // 2b. V1.4 TV/2nd-Device Pairing Link (`#c=CODE&p=PSK...`) — route cleanly to "TV freigeben"
+  if (/(?:^|[#&?])c=[A-Za-z0-9]{6,12}&p=[A-Za-z0-9_-]{16,}/i.test(clean)) {
+    return {
+      kind: 'pairing_link',
+      label: 'TV-Kopplungslink erkannt — wird unter „TV freigeben“ geöffnet',
+      normalizedValue: clean,
+      requiresPassphrase: false,
+    };
+  }
+
+  // 3. Magic Link `#inv=...` or `#card=...` (even embedded inside a chat message)
+  const hashIdx = clean.indexOf('#');
+  if (hashIdx >= 0) {
+    const parsedMagic = parseMagicLinkFragment(clean.slice(hashIdx));
+    if (parsedMagic) {
+      if (parsedMagic.kind === 'club_card') {
+        return {
+          kind: 'club_card',
+          label: 'VIP-Clubkarte erkannt',
+          normalizedValue: `TPCARD1:${parsedMagic.id}.${parsedMagic.secretOrCode}`,
+          requiresPassphrase: false,
+          inviteId: parsedMagic.id,
+        };
+      }
+      return {
+        kind: 'welcome_link',
+        label: 'VIP-Einladungslink erkannt',
+        normalizedValue: `${parsedMagic.id}.${parsedMagic.secretOrCode}`,
+        requiresPassphrase: false,
+        inviteId: parsedMagic.id,
+        code16: parsedMagic.secretOrCode,
+      };
+    }
+  }
+
+  // 4. Explicit Club Card (`TPCARD1:...` or `cc_<id>.<secret>`, even embedded in text)
+  const cardMatch = clean.match(/(?:TPCARD1:)?(cc_[a-zA-Z0-9_-]{4,60}\.[A-Za-z0-9_-]{16,128})/i);
+  if (cardMatch) {
+    return {
+      kind: 'club_card',
+      label: 'VIP-Clubkarte erkannt',
+      normalizedValue: `TPCARD1:${cardMatch[1]}`,
+      requiresPassphrase: false,
+    };
+  }
+  if (/TPCARD1:/i.test(clean)) {
+    const rawCardMatch = clean.match(/TPCARD1:([^\s]+)/i);
+    if (rawCardMatch) {
+      return {
+        kind: 'club_card',
+        label: 'VIP-Clubkarte erkannt',
+        normalizedValue: `TPCARD1:${rawCardMatch[1]}`,
+        requiresPassphrase: false,
+      };
+    }
+  }
+
+  // 5. `<inviteId>.<code16>` pair (even embedded inside a copied message)
+  const pairMatch = clean.match(/\b([a-zA-Z0-9_-]{8,32})\.([A-Za-z0-9\u2010-\u2015\u2212-]{16,24})\b/);
+  if (pairMatch) {
+    try {
+      const normalizedCode = normalizeVipInviteCode16(pairMatch[2]);
+      return {
+        kind: 'welcome_link',
+        label: 'VIP-Zugangscode mit Einladungs-ID erkannt',
+        normalizedValue: `${pairMatch[1]}.${normalizedCode}`,
+        requiresPassphrase: false,
+        inviteId: pairMatch[1],
+        code16: normalizedCode,
+      };
+    } catch {
+      // Fall through to other detectors
+    }
+  }
+
+  // 6. Raw 256-bit Live-App-Key (43 Base64URL / 44 Base64 / 64 Hex, optional `vN:` prefix, even in chat lines)
+  let manualKey = parseManualLiveAppKeyCandidate(clean);
+  if (!manualKey && /[\r\n]/.test(clean)) {
+    const lines = clean.split(/\r?\n/);
+    for (const line of lines) {
+      const trimmedLine = line.trim();
+      if (!trimmedLine || trimmedLine.length < 43) continue;
+      const lineCand = parseManualLiveAppKeyCandidate(trimmedLine);
+      if (lineCand) {
+        manualKey = lineCand;
+        break;
+      }
+    }
+  }
+  if (manualKey) {
+    manualKey.bytes.fill(0);
+    return {
+      kind: 'live_app_key',
+      label: manualKey.keyVersionHint
+        ? `Film-Schlüssel (256-Bit, v${manualKey.keyVersionHint}) erkannt`
+        : 'Film-Schlüssel (256-Bit Live-App-Key) erkannt',
+      normalizedValue: manualKey.normalizedB64u,
+      requiresPassphrase: false,
+      keyVersionHint: manualKey.keyVersionHint,
+    };
+  }
+
+  // 7. Bare 16-char Crockford Base32 code (`XXXX-XXXX-XXXX-XXXX`)
+  const strippedCode = clean.replace(/[\s\u2010-\u2015\u2212-]+/g, '');
+  if (strippedCode.length === 16 && /^[0-9A-Za-z]{16}$/.test(strippedCode)) {
+    try {
+      const normalizedCode = normalizeVipInviteCode16(strippedCode);
+      return {
+        kind: 'access_code_16',
+        label: '16-stelliger Zugangscode erkannt',
+        normalizedValue: normalizedCode,
+        requiresPassphrase: false,
+        code16: normalizedCode,
+      };
+    } catch {
+      // Not a valid Crockford code
+    }
+  }
+
+  let warningLabel: string | undefined;
+  if (clean.length >= 8) {
+    const compact = clean
+      .replace(/^(?:LIVE_APP_KEY|APP_KEY|FILM_KEY|CATALOG_KEY|KEY)\s*[:=]\s*/i, '')
+      .replace(/^v[1-9]\d{0,4}\s*[:=]\s*/i, '')
+      .replace(/^["'`]+|["'`]+$/g, '')
+      .replace(/\s+/g, '');
+    const hexNoPrefix = compact.replace(/^0x/i, '').replace(/[:-]/g, '');
+    const b64NoPad = compact.replace(/=+$/, '');
+    if (/TPR1-/i.test(clean)) {
+      warningLabel = 'Backup-Code (TPR1) wirkt unvollständig — bitte komplett kopieren.';
+    } else if (/^TPKEY1/i.test(clean)) {
+      warningLabel = 'TPKEY1-Code wirkt unvollständig — bitte inklusive „TPKEY1:“ komplett kopieren.';
+    } else if (/^https?:\/\//i.test(clean)) {
+      warningLabel = 'Link enthält keinen TelePort-Zugang (#inv=, #card=, #tp_invite= oder #c=).';
+    } else if (/^[0-9a-fA-F]{48,63}$/.test(hexNoPrefix)) {
+      warningLabel = `Hex-Schlüssel zu kurz (${hexNoPrefix.length} statt 64 Zeichen) — bitte vollständig kopieren.`;
+    } else if (/^[0-9a-fA-F]{65,72}$/.test(hexNoPrefix)) {
+      warningLabel = `Hex-Schlüssel hat zu viele Zeichen (${hexNoPrefix.length} statt 64) — evtl. Zusatzzeichen mitkopiert.`;
+    } else if (/^[A-Za-z0-9+/_-]{32,42}$/.test(b64NoPad)) {
+      warningLabel = `Schlüssel wirkt gekürzt (${b64NoPad.length} statt 43 Zeichen) — bitte vollständig kopieren.`;
+    } else if (/^[A-Za-z0-9+/_-]{44,50}$/.test(b64NoPad)) {
+      warningLabel = `Schlüssel hat zu viele Zeichen (${b64NoPad.length} statt 43) — evtl. Zusatzzeichen mitkopiert.`;
+    } else if (clean.length >= 12) {
+      warningLabel = 'Format nicht erkannt — unterstützt: Einladungslink, TPKEY1, 256-Bit Live-App-Key oder TPR1-Backup.';
+    }
+  }
+
+  return {
+    kind: 'unknown',
+    label: '',
+    warningLabel,
+    normalizedValue: clean,
+    requiresPassphrase: false,
+  };
+}
+
+export const KEY_IMPORT_MAX_FILE_BYTES = 64 * 1024;
+
+/**
+ * Extracts a recognized TelePort key, invite, or TPR1 backup from a JSON object string
+ * (shared between direct paste classification and local `.json` file import).
+ */
+function extractStructuredKeyFromJsonText(cleaned: string): ClassifiedKeyImportInput | null {
+  if (!cleaned.startsWith('{') || !cleaned.endsWith('}') || cleaned.length > KEY_IMPORT_MAX_FILE_BYTES) {
+    return null;
+  }
+  try {
+    const parsed = JSON.parse(cleaned) as Record<string, unknown>;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return null;
+    }
+    const explicitVerRaw = Number(parsed.key_version ?? parsed.version ?? 0);
+    const explicitVer =
+      Number.isSafeInteger(explicitVerRaw) && explicitVerRaw >= 1 && explicitVerRaw <= 10000
+        ? explicitVerRaw
+        : undefined;
+
+    const priorityFields = [
+      'recovery_code',
+      'recovery',
+      'tpr1',
+      'tpkey1',
+      'tpkey_code',
+      'pwa_invite_link',
+      'invite_link',
+      'magic_link',
+      'invite',
+      'club_card',
+      'live_app_key',
+      'live_app_key_b64u',
+      'app_key',
+      'film_key',
+      'key',
+    ];
+    for (const field of priorityFields) {
+      const val = parsed[field];
+      if (typeof val !== 'string' || !val.trim()) continue;
+      // Avoid infinite recursion if a JSON field itself contains a JSON string
+      if (val.trim().startsWith('{')) continue;
+      const fieldDet = classifyKeyImportInput(val);
+      if (fieldDet.kind !== 'empty' && fieldDet.kind !== 'unknown') {
+        if (fieldDet.kind === 'live_app_key' && !fieldDet.keyVersionHint && explicitVer) {
+          return {
+            ...fieldDet,
+            keyVersionHint: explicitVer,
+            label: `Film-Schlüssel (256-Bit, v${explicitVer}) erkannt`,
+          };
+        }
+        return fieldDet;
+      }
+    }
+
+    const mapObj = parsed.live_app_keys;
+    if (mapObj && typeof mapObj === 'object' && !Array.isArray(mapObj)) {
+      const entries = Object.entries(mapObj as Record<string, unknown>)
+        .map(([k, v]) => ({ ver: Number(k), val: typeof v === 'string' ? v : '' }))
+        .filter((item) => Number.isSafeInteger(item.ver) && item.ver >= 1 && item.val.trim().length > 0)
+        .sort((a, b) => b.ver - a.ver);
+      for (const item of entries) {
+        const keyCand = parseManualLiveAppKeyCandidate(item.val);
+        if (keyCand) {
+          keyCand.bytes.fill(0);
+          return {
+            kind: 'live_app_key',
+            label: `Film-Schlüssel (256-Bit, v${item.ver}) erkannt`,
+            normalizedValue: keyCand.normalizedB64u,
+            requiresPassphrase: false,
+            keyVersionHint: item.ver,
+          };
+        }
+      }
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+/**
+ * Extracts a recognized TelePort key, invite, or TPR1 backup strictly client-side in RAM
+ * from an uploaded or dropped local file (`.key`, `.txt`, `.json`, `.env`).
+ * Supports raw 32-byte binary key files (Setup Studio `live_app_key.key`), UTF-8 text/notes,
+ * and structured JSON exports. Always zeroes temporary byte buffers.
+ */
+export function extractKeyImportTextFromFileBytes(
+  rawBytes: Uint8Array
+): { text: string; detected: ClassifiedKeyImportInput } | null {
+  if (!(rawBytes instanceof Uint8Array) || rawBytes.byteLength === 0) return null;
+  if (rawBytes.byteLength > KEY_IMPORT_MAX_FILE_BYTES) return null;
+
+  const workingCopy = new Uint8Array(rawBytes.byteLength);
+  workingCopy.set(rawBytes);
+
+  try {
+    const formatCandidateText = (det: ClassifiedKeyImportInput): string => {
+      if (det.kind === 'live_app_key' && det.keyVersionHint && det.keyVersionHint >= 1) {
+        return `v${det.keyVersionHint}:${det.normalizedValue}`;
+      }
+      return det.normalizedValue;
+    };
+
+    const tryClassifyText = (
+      rawText: string
+    ): { text: string; detected: ClassifiedKeyImportInput } | null => {
+      const cleaned = stripInvisibleKeyChars(rawText).trim();
+      if (!cleaned) return null;
+
+      const direct = classifyKeyImportInput(cleaned);
+      if (direct.kind !== 'empty' && direct.kind !== 'unknown') {
+        return { text: formatCandidateText(direct), detected: direct };
+      }
+
+      // Line-by-line scan for .env / Setup Studio notes files
+      const lines = cleaned.split(/\r?\n/);
+      if (lines.length > 1) {
+        for (const line of lines) {
+          const trimmedLine = line.trim();
+          if (!trimmedLine || (trimmedLine.startsWith('#') && !/^#(?:inv|card|tp_invite|TPKEY1)/i.test(trimmedLine))) {
+            continue;
+          }
+          const lineDet = classifyKeyImportInput(trimmedLine);
+          if (lineDet.kind !== 'empty' && lineDet.kind !== 'unknown') {
+            return { text: formatCandidateText(lineDet), detected: lineDet };
+          }
+        }
+      }
+
+      return null;
+    };
+
+    // 1. Exact 32-byte file: check if printable text matches a known token first, otherwise raw 256-bit binary key
+    if (workingCopy.byteLength === 32) {
+      let isPrintableAscii = true;
+      for (let i = 0; i < workingCopy.byteLength; i++) {
+        const b = workingCopy[i];
+        if (b !== 0x09 && b !== 0x0a && b !== 0x0d && (b < 0x20 || b > 0x7e)) {
+          isPrintableAscii = false;
+          break;
+        }
+      }
+      if (isPrintableAscii) {
+        const text32 = new TextDecoder('utf-8', { fatal: false }).decode(workingCopy);
+        const textHit = tryClassifyText(text32);
+        if (textHit) return textHit;
+      }
+      if (isAllZeroBytes(workingCopy)) {
+        return null;
+      }
+      const b64u = bytesToBase64Url(workingCopy);
+      const det: ClassifiedKeyImportInput = {
+        kind: 'live_app_key',
+        label: 'Film-Schlüssel (256-Bit Binärdatei) erkannt',
+        normalizedValue: b64u,
+        requiresPassphrase: false,
+      };
+      return { text: b64u, detected: det };
+    }
+
+    // 2. Reject binary files containing NUL bytes (not UTF-8 key text/JSON)
+    for (let i = 0; i < workingCopy.byteLength; i++) {
+      if (workingCopy[i] === 0x00) return null;
+    }
+
+    const decodedText = new TextDecoder('utf-8', { fatal: false }).decode(workingCopy);
+    return tryClassifyText(decodedText);
+  } finally {
+    workingCopy.fill(0);
+  }
+}
+
 export function formatAccessCodeInputValue(rawInput: string): string {
-  const trimmed = String(rawInput || '').trim();
+  const trimmed = stripInvisibleKeyChars(rawInput).trim();
   if (!trimmed) return '';
+  // Preserve any structured key, link, backup, Base64/Hex Live-App-Key, or longer paste untouched!
   if (
-    trimmed.startsWith('TPKEY1:') ||
-    trimmed.startsWith('TPCARD1:') ||
+    /TPKEY1|TPCARD1|TPR1-/i.test(trimmed) ||
     trimmed.includes('://') ||
-    trimmed.includes('#inv=') ||
-    trimmed.includes('#card=') ||
-    trimmed.includes('.')
+    trimmed.includes('#') ||
+    trimmed.includes('.') ||
+    trimmed.includes(':') ||
+    trimmed.includes('=') ||
+    trimmed.includes('_') ||
+    trimmed.includes('/') ||
+    trimmed.includes('+') ||
+    /^0x[0-9a-fA-F]/i.test(trimmed)
   ) {
     return trimmed;
   }
-  const upper = trimmed
+  const stripped = trimmed.replace(/[\s\u2010-\u2015\u2212-]+/g, '');
+  // Never truncate or mutate 43-char Base64URL keys, 64-char Hex keys, or multi-word pastes
+  if (stripped.length > 16) {
+    return trimmed;
+  }
+  const upper = stripped
     .toUpperCase()
-    .replace(/[\s\u2010-\u2015\u2212-]+/g, '')
     .replace(/O/g, '0')
     .replace(/[IL]/g, '1')
     .replace(/[^0-9A-HJKMNP-TV-Z]/g, '')
@@ -1068,7 +1614,9 @@ export async function decryptRecoveryBundleWithPassphrase(
   recoveryCode: string,
   passphrase: string
 ): Promise<TeleportRecoveryPayload> {
-  const raw = String(recoveryCode || '').trim().replace(/^TPR1-/i, '');
+  const trimmedInput = String(recoveryCode || '').trim();
+  const extracted = extractWrappedTpr1Payload(trimmedInput);
+  const raw = extracted || trimmedInput.replace(/^TPR1-/i, '').replace(/\s+/g, '');
   if (!raw || !/^[A-Za-z0-9_-]+={0,2}$/.test(raw)) {
     throw new Error('Ungültiges Recovery-Code-Format (erwartet TPR1-Base64URL).');
   }
@@ -1383,6 +1931,12 @@ export interface Tag0BootstrapResult {
 
 export class TelePortClientKeyring {
   private liveAppKeys: Map<number, Uint8Array> = new Map();
+  private pendingManualImportRollback: {
+    kv: number;
+    prevKey: Uint8Array | null;
+    prevHighestKv: number;
+    prevIsVip: boolean;
+  } | null = null;
   private liveAppKeyListeners = new Set<(event: LiveAppKeyAvailabilityEvent) => void>();
   private liveAppKeyMutationEpoch = 0;
   private lastEmittedLiveAppKeySig = '';
@@ -1822,6 +2376,7 @@ export class TelePortClientKeyring {
 
     const parsed = decodeInviteBundleTpKey1(rawInput);
     let committedUserPsk = false;
+    let derivedNextDevPsk: Uint8Array | null = null;
     try {
       const canonicalCodeAdminPubKey = this.normalizeEd25519PubKeyB64u(parsed.adminPubKeyB64u);
       const serverAdminPubKey = await this.fetchServerAdminPubKeyForInvitePrecheck(dev);
@@ -1847,14 +2402,40 @@ export class TelePortClientKeyring {
         );
       }
 
-      this.pinAdminEd25519PubKeyTofu(canonicalCodeAdminPubKey || parsed.adminPubKeyB64u, 'invite');
-
+      // Atomic snapshot before mutating TOFU pin, userPsk, or devicePsk
+      const prevPinnedAdmin = this.meta.pinned_admin_ed25519_pubkey;
       const prevUserPsk = this.userPsk;
-      this.userPsk = parsed.userPsk32;
-      committedUserPsk = true;
+      const prevDevPsk = this.devicePsk;
+      const prevPendingInviteToken = this.pendingInviteToken;
+
+      if (this.meta.user_hash) {
+        derivedNextDevPsk = await deriveDevicePsk(parsed.userPsk32, this.meta.user_hash, dev.device_id);
+      }
+
+      try {
+        this.pinAdminEd25519PubKeyTofu(canonicalCodeAdminPubKey || parsed.adminPubKeyB64u, 'invite');
+        this.userPsk = parsed.userPsk32;
+        if (derivedNextDevPsk) {
+          this.devicePsk = derivedNextDevPsk;
+        }
+        await this.persistToHardwareStorage();
+        committedUserPsk = true;
+      } catch (persistErr) {
+        this.meta.pinned_admin_ed25519_pubkey = prevPinnedAdmin;
+        this.userPsk = prevUserPsk;
+        this.devicePsk = prevDevPsk;
+        this.pendingInviteToken = prevPendingInviteToken;
+        throw persistErr;
+      }
+
+      // Persistence succeeded: now safely zeroize replaced prior key buffers
       if (prevUserPsk && prevUserPsk !== this.userPsk) {
         prevUserPsk.fill(0);
       }
+      if (prevDevPsk && prevDevPsk !== this.devicePsk) {
+        prevDevPsk.fill(0);
+      }
+
       this.markPendingInviteBootstrap();
       if (parsed.inviteToken) {
         if (this.sessionToken || this.meta.user_hash) {
@@ -1871,20 +2452,12 @@ export class TelePortClientKeyring {
           }
         }
       }
-
-      if (this.meta.user_hash) {
-        const nextDevPsk = await deriveDevicePsk(this.userPsk, this.meta.user_hash, dev.device_id);
-        const prevDevPsk = this.devicePsk;
-        this.devicePsk = nextDevPsk;
-        if (prevDevPsk && prevDevPsk !== nextDevPsk) {
-          prevDevPsk.fill(0);
-        }
-      }
-
-      await this.persistToHardwareStorage();
     } finally {
       if (!committedUserPsk) {
         parsed.userPsk32.fill(0);
+        if (derivedNextDevPsk) {
+          derivedNextDevPsk.fill(0);
+        }
       }
     }
 
@@ -2164,21 +2737,6 @@ export class TelePortClientKeyring {
     await secureStorageRemove(KEYRING_SECURE_KEYS.PENDING_PAIR_PSK).catch(() => {});
   }
 
-  private async ensurePrimaryUserAndDevicePsk(
-    userHash: string,
-    deviceId: string
-  ): Promise<{ userPsk: Uint8Array; devicePsk: Uint8Array }> {
-    if (!this.userPsk || this.userPsk.byteLength !== 32) {
-      this.userPsk = randomBytes(32);
-    }
-    const derived = await deriveDevicePsk(this.userPsk, userHash, deviceId);
-    if (this.devicePsk && this.devicePsk !== derived) {
-      this.devicePsk.fill(0);
-    }
-    this.devicePsk = derived;
-    return { userPsk: this.userPsk, devicePsk: this.devicePsk };
-  }
-
   private serializeSafeMetaForDeviceStorage(): string {
     // Never write plaintext Telegram api_hash into DeviceStorage / localStorage fallback
     const safeMeta: TeleportKeyringMeta = {
@@ -2199,6 +2757,18 @@ export class TelePortClientKeyring {
       }
     } catch (_e) {}
     return false;
+  }
+
+  private clearExplicitLogoutState(): void {
+    if (typeof window !== 'undefined') {
+      const w = window as unknown as { _tpExplicitLogoutActive?: boolean };
+      w._tpExplicitLogoutActive = false;
+    }
+    try {
+      if (typeof sessionStorage !== 'undefined') {
+        sessionStorage.removeItem('tp_explicit_logout_v1');
+      }
+    } catch (_e) {}
   }
 
   /**
@@ -2308,6 +2878,7 @@ export class TelePortClientKeyring {
       origins: [],
       updated_at: 0,
     };
+    this.commitPendingManualImport();
     this.lastTofuMismatch = null;
     this.initialized = false;
     this.initInFlight = null;
@@ -2329,6 +2900,17 @@ export class TelePortClientKeyring {
 
   public getHighestSeenKeyVersion(): number {
     return this.meta.highest_seen_key_version;
+  }
+
+  public getAdminKeyFingerprintInfo(explicitPubKeyB64u?: string): {
+    publicKeyB64u: string;
+    shortFingerprint: string;
+  } {
+    const pub = String(explicitPubKeyB64u || this.meta.pinned_admin_ed25519_pubkey || '').trim();
+    return {
+      publicKeyB64u: pub,
+      shortFingerprint: pub ? formatAdminPubKeyShortFingerprint(pub) : '',
+    };
   }
 
   public getUserKeyVersion(): number {
@@ -2778,58 +3360,37 @@ export class TelePortClientKeyring {
    */
   public async importManualLiveAppKey(
     rawKeyInput: string,
-    keyVersion = 1
+    keyVersion?: number
   ): Promise<{ keyVersion: number; highestKeyVersion: number }> {
     await this.init();
-    const kv = Number(keyVersion);
-    const maxAllowedKv = Math.max(1000, this.meta.highest_seen_key_version + 100);
-    if (!Number.isSafeInteger(kv) || kv < 1 || kv > maxAllowedKv) {
-      throw new Error(
-        `Ungültige Key-Version (muss eine ganze Zahl zwischen 1 und ${maxAllowedKv} sein).`
-      );
-    }
     const clean = String(rawKeyInput || '').trim();
     if (!clean) {
       throw new Error('Bitte einen gültigen 256-Bit Live-App-Key eingeben.');
     }
-    let decoded: Uint8Array | null = null;
+    const candidate = parseManualLiveAppKeyCandidate(clean);
+    if (!candidate) {
+      throw new Error(
+        'Ungültiges Live-App-Key-Format (erwartet 43 Base64URL-/Base64-Zeichen oder 64 Hex-Zeichen).'
+      );
+    }
+    const kv =
+      keyVersion !== undefined && keyVersion !== null
+        ? Number(keyVersion)
+        : Number(candidate.keyVersionHint || Math.max(1, this.meta.highest_seen_key_version || 1));
+    const maxAllowedKv = Math.max(1000, this.meta.highest_seen_key_version + 100);
+    if (!Number.isSafeInteger(kv) || kv < 1 || kv > maxAllowedKv) {
+      candidate.bytes.fill(0);
+      throw new Error(
+        `Ungültige Key-Version (muss eine ganze Zahl zwischen 1 und ${maxAllowedKv} sein).`
+      );
+    }
+    const decoded = candidate.bytes;
     let committed = false;
     try {
-      if (/^[0-9a-fA-F]{64}$/.test(clean)) {
-        decoded = new Uint8Array(32);
-        for (let i = 0; i < 32; i++) {
-          decoded[i] = parseInt(clean.slice(i * 2, i * 2 + 2), 16);
-        }
-      } else if (/^[A-Za-z0-9_-]{43}=?$/.test(clean)) {
-        const noPad = clean.replace(/=+$/, '');
-        try {
-          decoded = base64UrlToBytes(noPad);
-        } catch {
-          throw new Error(
-            'Ungültiges Live-App-Key-Format (erwartet exakt 43 Base64URL-Zeichen oder 64 Hex-Zeichen).'
-          );
-        }
-        if (decoded.byteLength !== 32 || bytesToBase64Url(decoded) !== noPad) {
-          throw new Error(
-            'Ungültiges kanonisches Base64URL-Format für den 256-Bit Live-App-Key.'
-          );
-        }
-      } else {
-        throw new Error(
-          'Ungültiges Live-App-Key-Format (erwartet exakt 43 Base64URL-Zeichen oder 64 Hex-Zeichen).'
-        );
-      }
-      if (!decoded || decoded.byteLength !== 32) {
-        throw new Error(
-          `Ungültige Live-App-Key-Länge (${decoded ? decoded.byteLength : 0} Bytes, erwartet 32 Bytes).`
-        );
-      }
-      if (isAllZeroBytes(decoded)) {
-        throw new Error('Ungültiger Live-App-Key (reiner Nullschlüssel wird abgelehnt).');
-      }
-
       const prevKey = this.liveAppKeys.get(kv);
+      const prevKeyBackup = prevKey ? prevKey.slice() : null;
       const prevHighestKv = this.meta.highest_seen_key_version;
+      const prevIsVip = Boolean(this.meta.is_vip);
       const prevMutationEpoch = this.liveAppKeyMutationEpoch;
       const prevSuppress = this.suppressLiveAppKeyEmit;
       this.suppressLiveAppKeyEmit = true;
@@ -2842,6 +3403,7 @@ export class TelePortClientKeyring {
         await this.persistToHardwareStorage();
         committed = true;
       } catch (persistErr) {
+        if (prevKeyBackup) prevKeyBackup.fill(0);
         if (prevKey) {
           this.liveAppKeys.set(kv, prevKey);
         } else {
@@ -2857,6 +3419,15 @@ export class TelePortClientKeyring {
       if (prevKey && prevKey !== decoded) {
         prevKey.fill(0);
       }
+      // Record transactional rollback snapshot so failed post-import verification never poisons the vault
+      this.commitPendingManualImport();
+      this.pendingManualImportRollback = {
+        kv,
+        prevKey: prevKeyBackup,
+        prevHighestKv,
+        prevIsVip,
+      };
+      this.broadcastKeyringSyncMessage('keyring_updated');
       this.emitLiveAppKeyAvailable('manual_import');
       return {
         keyVersion: kv,
@@ -2864,9 +3435,126 @@ export class TelePortClientKeyring {
       };
     } finally {
       if (!committed) {
-        decoded?.fill(0);
+        decoded.fill(0);
       }
     }
+  }
+
+  /**
+   * Confirms the latest manual Live-App-Key import and zeroes any rollback backup bytes in RAM.
+   */
+  public commitPendingManualImport(): void {
+    const snap = this.pendingManualImportRollback;
+    if (!snap) return;
+    if (snap.prevKey) {
+      snap.prevKey.fill(0);
+    }
+    this.pendingManualImportRollback = null;
+  }
+
+  /**
+   * Re-maps the currently pending manual Live-App-Key to a server-reported higher `key_version`
+   * (strictly bounded and rollback-safe) when a user pasted a rotated raw key without `vN:` prefix.
+   */
+  public async rekeyPendingManualImportVersion(
+    newKeyVersion: number
+  ): Promise<{ keyVersion: number; highestKeyVersion: number } | null> {
+    const snap = this.pendingManualImportRollback;
+    if (!snap) return null;
+    const targetKv = Number(newKeyVersion);
+    const maxSafeTarget = Math.max(1, snap.prevHighestKv) + 20;
+    if (
+      !Number.isSafeInteger(targetKv) ||
+      targetKv <= snap.kv ||
+      targetKv > maxSafeTarget
+    ) {
+      return null;
+    }
+    const stagedKey = this.liveAppKeys.get(snap.kv);
+    if (!stagedKey || stagedKey.byteLength !== 32) {
+      return null;
+    }
+
+    const prevAtTarget = this.liveAppKeys.get(targetKv);
+    const prevAtTargetBackup = prevAtTarget ? prevAtTarget.slice() : null;
+    const prevHighestBeforeRekey = this.meta.highest_seen_key_version;
+    const prevEpochBeforeRekey = this.liveAppKeyMutationEpoch;
+    const prevSuppress = this.suppressLiveAppKeyEmit;
+    this.suppressLiveAppKeyEmit = true;
+    try {
+      // Restore original slot
+      if (snap.prevKey) {
+        this.liveAppKeys.set(snap.kv, snap.prevKey);
+      } else {
+        this.liveAppKeys.delete(snap.kv);
+      }
+      // Move staged key bytes to targetKv
+      this.liveAppKeys.set(targetKv, stagedKey);
+      this.meta.highest_seen_key_version = Math.max(snap.prevHighestKv, targetKv);
+      this.liveAppKeyMutationEpoch++;
+      await this.persistToHardwareStorage();
+      if (prevAtTarget && prevAtTarget !== stagedKey) {
+        prevAtTarget.fill(0);
+      }
+      this.pendingManualImportRollback = {
+        kv: targetKv,
+        prevKey: prevAtTargetBackup,
+        prevHighestKv: snap.prevHighestKv,
+        prevIsVip: snap.prevIsVip,
+      };
+    } catch (err) {
+      // Restore exact pre-rekey in-memory state if persistence failed
+      this.liveAppKeys.set(snap.kv, stagedKey);
+      if (prevAtTarget) {
+        this.liveAppKeys.set(targetKv, prevAtTarget);
+      } else {
+        this.liveAppKeys.delete(targetKv);
+      }
+      this.meta.highest_seen_key_version = prevHighestBeforeRekey;
+      this.liveAppKeyMutationEpoch = prevEpochBeforeRekey;
+      if (prevAtTargetBackup) prevAtTargetBackup.fill(0);
+      throw err;
+    } finally {
+      this.suppressLiveAppKeyEmit = prevSuppress;
+    }
+    this.broadcastKeyringSyncMessage('keyring_updated');
+    this.emitLiveAppKeyAvailable('manual_import_rekey');
+    return {
+      keyVersion: targetKv,
+      highestKeyVersion: this.meta.highest_seen_key_version,
+    };
+  }
+
+  /**
+   * Reverts an unverified manual Live-App-Key import (e.g. on KCOMMIT mismatch) back to the
+   * exact pre-import key map, highest_seen_key_version, and is_vip state, zeroing rejected bytes.
+   */
+  public async rollbackPendingManualImport(): Promise<boolean> {
+    const snap = this.pendingManualImportRollback;
+    if (!snap) return false;
+    this.pendingManualImportRollback = null;
+
+    const rejectedKey = this.liveAppKeys.get(snap.kv);
+    const prevSuppress = this.suppressLiveAppKeyEmit;
+    this.suppressLiveAppKeyEmit = true;
+    try {
+      if (snap.prevKey) {
+        this.liveAppKeys.set(snap.kv, snap.prevKey);
+      } else {
+        this.liveAppKeys.delete(snap.kv);
+      }
+      this.meta.highest_seen_key_version = snap.prevHighestKv;
+      this.meta.is_vip = snap.prevIsVip;
+      this.liveAppKeyMutationEpoch++;
+      await this.persistToHardwareStorage();
+    } finally {
+      this.suppressLiveAppKeyEmit = prevSuppress;
+      if (rejectedKey && rejectedKey !== snap.prevKey) {
+        rejectedKey.fill(0);
+      }
+    }
+    this.broadcastKeyringSyncMessage('keyring_updated');
+    return true;
   }
 
   public verifyAndUpdateMonotonicKeyVersion(serverKeyVersion: number): boolean {
@@ -5450,6 +6138,7 @@ export class TelePortClientKeyring {
       wrapped_app_keys_b64u?: string | Record<string, string>;
       pairing_wrapped_user_key_b64u?: string;
       wrapped_user_key_b64u?: string;
+      wrapped_byo_tg_api_b64u?: string;
     } | null;
 
     const current = this.activeTvPairingState || {
@@ -5584,10 +6273,51 @@ export class TelePortClientKeyring {
             'Kopplung fehlgeschlagen: Schlüssel-Umschläge konnten nicht vollständig entschlüsselt werden.'
           );
         }
+        let byoApiTransferred = false;
+        const rawByoEnv = String(data.wrapped_byo_tg_api_b64u || '').trim();
+        if (rawByoEnv && pairPskForUnwrap && pairPskForUnwrap.byteLength === 32 && this.meta.user_hash) {
+          try {
+            const byoCreds = await unwrapByoTgApiEnvelopeV2({
+              envelopeB64u: rawByoEnv,
+              recipientEncPriv32: this.getDeviceX25519PrivKey(),
+              pairPsk32: pairPskForUnwrap,
+              userHash: this.meta.user_hash,
+              deviceId: dev.device_id,
+            });
+            if (typeof window !== 'undefined') {
+              const vaultApi = (
+                window as unknown as {
+                  TelePortVault?: {
+                    setCustomTgApiCredentials?: (
+                      apiId: number,
+                      apiHash: string
+                    ) => Promise<{ ok?: boolean }>;
+                  };
+                }
+              ).TelePortVault;
+              if (vaultApi && typeof vaultApi.setCustomTgApiCredentials === 'function') {
+                const saveRes = await vaultApi.setCustomTgApiCredentials(byoCreds.apiId, byoCreds.apiHash);
+                if (saveRes && saveRes.ok) {
+                  byoApiTransferred = true;
+                  this.meta.api_id = byoCreds.apiId;
+                  emitKeyringWindowEvent('tp:v1-byo-tg-api-synced', {
+                    apiId: byoCreds.apiId,
+                    source: 'pairing',
+                  });
+                }
+              }
+            }
+          } catch (_byoErr) {
+            // Fail-closed: corrupt/mismatched optional BYO envelope is ignored and never breaks main pairing
+          }
+        }
         await this.persistToHardwareStorage();
         this.deviceRegisteredOnServer = true;
         this.lastEnvelopesEtag = '';
         this.listDevicesCache = null;
+        if (byoApiTransferred) {
+          current.byo_tg_api_transferred = true;
+        }
         unwrapAndPersistSucceeded = true;
       } finally {
         if (pairPskForUnwrap) {
@@ -5603,6 +6333,10 @@ export class TelePortClientKeyring {
         await this.clearPendingPairPsk();
       }
 
+      // User explicitly initiated and confirmed pairing: clear any prior explicit-logout guard
+      // before running /api/v1/auth/apk/verify so re-login via Android/Phone pairing never stalls.
+      this.clearExplicitLogoutState();
+
       // V1.4 Contract §5.3 #5: Session-Token exclusively via /api/v1/auth/apk/verify
       // (which also atomically clears pairing_sessions on the server).
       const verified = await this.authenticateStandaloneChallengeResponse({ force: true });
@@ -5613,6 +6347,11 @@ export class TelePortClientKeyring {
         );
       }
       current.status = 'approved';
+      this.broadcastKeyringSyncMessage('keyring_updated');
+      emitKeyringWindowEvent('tp:v1-keyring-paired', {
+        device_id: dev.device_id,
+        byo_tg_api_transferred: Boolean(current.byo_tg_api_transferred),
+      });
     } else {
       current.status = data.status || 'pending';
     }
@@ -5650,6 +6389,12 @@ export class TelePortClientKeyring {
 
   private async _lookupPairingSessionFromPhoneInternal(rawCodeOrUrl: string): Promise<PairingLookupResult> {
     await this.init();
+    if (this.isLeafDevice() || !this.hasUserPsk()) {
+      throw new TeleportSecurityError(
+        'USER_PSK_REQUIRED_FOR_PRIMARY_PAIRING_COMMIT',
+        'Dieses Gerät wurde als Leaf-Zweitgerät gekoppelt (kein Master-PSK) und kann keine weiteren Geräte freigeben. Bitte gib das neue Gerät direkt über dein Hauptgerät (Handy) frei.'
+      );
+    }
     const parsed = this.extractPairingPayloadFromInput(rawCodeOrUrl);
     const cleanCode = parsed.pairing_code;
     if (!cleanCode || cleanCode.length !== 8) {
@@ -5817,8 +6562,9 @@ export class TelePortClientKeyring {
    * wrapped_app_keys_b64u under tv_device_psk), signs phone_commit_sig_b64u, and commits.
    */
   public async commitPairingSessionFromPhone(
-    lookup?: PairingLookupResult
-  ): Promise<{ ok: boolean; device_id: string; user_hash: string }> {
+    lookup?: PairingLookupResult,
+    opts?: { includeByoTgApiCredentials?: boolean }
+  ): Promise<{ ok: boolean; device_id: string; user_hash: string; byo_tg_api_transferred?: boolean }> {
     const commitTarget = lookup || this.activePairingLookup;
     const commitKey = commitTarget ? `${commitTarget.pairing_code || ''}:${commitTarget.device_id || ''}` : '';
     if (this.pairingCommitInFlight) {
@@ -5827,7 +6573,7 @@ export class TelePortClientKeyring {
       }
       throw new Error('Eine Geräte-Freigabe läuft bereits — bitte kurz warten.');
     }
-    const task = this._commitPairingSessionFromPhoneInternal(lookup);
+    const task = this._commitPairingSessionFromPhoneInternal(lookup, opts);
     this.pairingCommitInFlight = task;
     this.pairingCommitInFlightKey = commitKey;
     try {
@@ -5841,8 +6587,9 @@ export class TelePortClientKeyring {
   }
 
   private async _commitPairingSessionFromPhoneInternal(
-    lookup?: PairingLookupResult
-  ): Promise<{ ok: boolean; device_id: string; user_hash: string }> {
+    lookup?: PairingLookupResult,
+    opts?: { includeByoTgApiCredentials?: boolean }
+  ): Promise<{ ok: boolean; device_id: string; user_hash: string; byo_tg_api_transferred?: boolean }> {
     let tvDevicePsk: Uint8Array | null = null;
     let leafPayload: Uint8Array | null = null;
 
@@ -5887,7 +6634,15 @@ export class TelePortClientKeyring {
         );
       }
 
-      const { userPsk } = await this.ensurePrimaryUserAndDevicePsk(userHash, dev.device_id);
+      // Security invariant (CONTRACT.md §5.2): Leaf devices NEVER hold user_psk and MUST NOT
+      // fabricate a random user_psk or overwrite their own device_psk when approving another device.
+      if (this.isLeafDevice() || !this.userPsk || this.userPsk.byteLength !== 32) {
+        throw new TeleportSecurityError(
+          'USER_PSK_REQUIRED_FOR_PRIMARY_PAIRING_COMMIT',
+          'Dieses Gerät ist ein Leaf-Zweitgerät (kein Master-PSK) und kann keine weiteren Geräte freigeben. Bitte gib das neue Gerät direkt über dein Hauptgerät (Handy) frei.'
+        );
+      }
+      const userPsk = this.userPsk;
       tvDevicePsk = await deriveDevicePsk(userPsk, userHash, target.device_id);
       leafPayload = encodeWrappedUserKeyPayload({
         kind: 'leaf',
@@ -5925,6 +6680,42 @@ export class TelePortClientKeyring {
         });
       }
 
+      let wrapped_byo_tg_api_b64u: string | undefined;
+      if (opts?.includeByoTgApiCredentials && typeof window !== 'undefined') {
+        try {
+          const vaultApi = (
+            window as unknown as {
+              TelePortVault?: {
+                getCustomTgApiCredentials?: () => Promise<{
+                  custom_tg_api_id: number;
+                  custom_tg_api_hash: string;
+                } | null>;
+              };
+            }
+          ).TelePortVault;
+          if (vaultApi && typeof vaultApi.getCustomTgApiCredentials === 'function') {
+            const customCreds = await vaultApi.getCustomTgApiCredentials();
+            if (
+              customCreds &&
+              Number.isSafeInteger(customCreds.custom_tg_api_id) &&
+              customCreds.custom_tg_api_id > 0 &&
+              /^[0-9a-fA-F]{32}$/.test(String(customCreds.custom_tg_api_hash || '').trim())
+            ) {
+              wrapped_byo_tg_api_b64u = await wrapByoTgApiEnvelopeV2({
+                apiId: customCreds.custom_tg_api_id,
+                apiHash: String(customCreds.custom_tg_api_hash).trim().toLowerCase(),
+                recipientEncPubB64u: target.device_enc_pub_key,
+                pairPsk32: pairPsk,
+                userHash,
+                deviceId: target.device_id,
+              });
+            }
+          }
+        } catch (_byoWrapErr) {
+          // Non-fatal: continue pairing without BYO envelope if vault credentials unavailable
+        }
+      }
+
       const commitMsg = `TP_PAIR_COMMIT:${target.pairing_code}:${target.device_id}:${target.device_pubkey_b64u}:${target.device_enc_pub_key}:${userHash}`;
       const phone_commit_sig_b64u = ed25519Sign(this.getDeviceEd25519PrivKey(), commitMsg);
 
@@ -5938,6 +6729,7 @@ export class TelePortClientKeyring {
           pairing_wrapped_user_key_b64u,
           wrapped_user_key_b64u,
           wrapped_app_keys_b64u,
+          ...(wrapped_byo_tg_api_b64u ? { wrapped_byo_tg_api_b64u } : {}),
         }),
       });
 
@@ -5958,6 +6750,7 @@ export class TelePortClientKeyring {
         ok: true,
         device_id: data.device_id || target.device_id,
         user_hash: data.user_hash || userHash,
+        byo_tg_api_transferred: Boolean(wrapped_byo_tg_api_b64u),
       };
     } finally {
       if (leafPayload) leafPayload.fill(0);
@@ -6209,6 +7002,35 @@ export class TelePortClientKeyring {
       !saveToEncryptedCloudStorage &&
       Boolean(this.userPsk && this.userPsk.byteLength === 32 && !isAllZeroBytes(this.userPsk));
 
+    let exportApiId: number | undefined = this.meta.api_id || undefined;
+    let exportApiHash: string | undefined = this.meta.api_hash || undefined;
+    if ((!exportApiId || !exportApiHash) && typeof window !== 'undefined') {
+      try {
+        const vaultApi = (
+          window as unknown as {
+            TelePortVault?: {
+              getCustomTgApiCredentials?: () => Promise<{
+                custom_tg_api_id: number;
+                custom_tg_api_hash: string;
+              } | null>;
+            };
+          }
+        ).TelePortVault;
+        if (vaultApi && typeof vaultApi.getCustomTgApiCredentials === 'function') {
+          const customCreds = await vaultApi.getCustomTgApiCredentials();
+          if (
+            customCreds &&
+            Number.isSafeInteger(customCreds.custom_tg_api_id) &&
+            customCreds.custom_tg_api_id > 0 &&
+            /^[0-9a-fA-F]{32}$/.test(String(customCreds.custom_tg_api_hash || '').trim())
+          ) {
+            exportApiId = customCreds.custom_tg_api_id;
+            exportApiHash = String(customCreds.custom_tg_api_hash).trim().toLowerCase();
+          }
+        }
+      } catch (_byoReadErr) {}
+    }
+
     const payload: TeleportRecoveryPayload = {
       schema: 'teleport-v1-recovery',
       exported_at: Date.now(),
@@ -6220,8 +7042,8 @@ export class TelePortClientKeyring {
       user_private_key_b64u: bytesToBase64Url(this.userPrivateKey),
       user_psk_b64u: includeUserPsk && this.userPsk ? bytesToBase64Url(this.userPsk) : undefined,
       beacon_chat_id: this.meta.beacon_chat_id || undefined,
-      api_id: this.meta.api_id || undefined,
-      api_hash: this.meta.api_hash || undefined,
+      api_id: exportApiId,
+      api_hash: exportApiHash,
       origins: this.meta.origins,
     };
 
@@ -6410,6 +7232,31 @@ export class TelePortClientKeyring {
         }
 
         await this.persistToHardwareStorage();
+        this.clearExplicitLogoutState();
+        if (
+          this.meta.api_id > 0 &&
+          /^[0-9a-fA-F]{32}$/.test(String(this.meta.api_hash || '').trim()) &&
+          typeof window !== 'undefined'
+        ) {
+          try {
+            const vaultApi = (
+              window as unknown as {
+                TelePortVault?: {
+                  setCustomTgApiCredentials?: (
+                    apiId: string | number,
+                    apiHash: string
+                  ) => Promise<{ ok: boolean; error?: string }>;
+                };
+              }
+            ).TelePortVault;
+            if (vaultApi && typeof vaultApi.setCustomTgApiCredentials === 'function') {
+              await vaultApi.setCustomTgApiCredentials(
+                this.meta.api_id,
+                String(this.meta.api_hash).trim().toLowerCase()
+              );
+            }
+          } catch (_byoRestoreErr) {}
+        }
         committed = true;
       } catch (persistErr) {
         this.meta = prevMeta;
@@ -7004,6 +7851,7 @@ export class TelePortClientKeyring {
         }
         this.deviceRegisteredOnServer = true;
         this.deviceRevoked = false;
+        this.clearExplicitLogoutState();
         this.clearPendingInviteBootstrap();
         this.clearPendingInviteToken();
 
@@ -7329,16 +8177,33 @@ export class TelePortClientKeyring {
     });
   }
 
+  public detectKeyImportFormat(rawInput: string): ClassifiedKeyImportInput {
+    return classifyKeyImportInput(rawInput);
+  }
+
+  public parseKeyImportFileBytes(
+    rawBytes: Uint8Array
+  ): { text: string; detected: ClassifiedKeyImportInput } | null {
+    return extractKeyImportTextFromFileBytes(rawBytes);
+  }
+
   /**
-   * Smart entry point for Weg A ("Ich habe einen Zugangscode"):
-   * - Accepts full magic links (`https://...#inv=...` / `#card=...`)
-   * - Accepts `inv_xxx.XXXX-XXXX-XXXX-XXXX` or `TPCARD1:...`
-   * - Accepts 16-char Crockford Base32 code if a pending invite ID is present
-   * - Silently supports legacy `TPKEY1:...` bundles without exposing technical jargon in the UI
+   * Unified smart key & invite importer:
+   * - Accepts full magic links (`https://...#inv=...` / `#card=...`, even inside chat text)
+   * - Accepts `<inviteId>.<XXXX-XXXX-XXXX-XXXX>` or `TPCARD1:...`
+   * - Accepts bare 16-char Crockford Base32 code if a pending invite ID is present
+   * - Accepts `TPKEY1:...` or `#tp_invite=TPKEY1:...` bundles (tolerating line wraps & chat text)
+   * - Accepts raw 256-bit Live-App-Keys (43 Base64URL, 44 Base64, 64 Hex, optional `vN:` prefix)
+   * - Accepts encrypted `TPR1-...` Recovery Backups (prompts for passphrase when missing)
    */
   public async redeemAccessCodeSmart(
     rawInput: string,
-    opts?: { allowTofuReplace?: boolean; inviteIdHint?: string }
+    opts?: {
+      allowTofuReplace?: boolean;
+      inviteIdHint?: string;
+      passphrase?: string;
+      keyVersion?: number;
+    }
   ): Promise<K3VipUnlockResult> {
     const clean = String(rawInput || '').trim();
     if (!clean) {
@@ -7346,13 +8211,91 @@ export class TelePortClientKeyring {
         ok: false,
         source: 'welcome',
         errorCode: 'EMPTY_CODE',
-        message: 'Bitte gib deinen persönlichen Zugangscode ein.',
+        detectedKind: 'empty',
+        message: 'Bitte füge einen Schlüssel, Einladungslink oder Zugangscode ein.',
       };
     }
 
-    // 1. Silent legacy bundle fallback (never mentions technical bundle prefix in UI)
-    if (clean.includes('TPKEY1:')) {
-      const legacy = await this.importInviteBundleTpKey1(clean, { autoBootstrap: true });
+    const classified = classifyKeyImportInput(clean);
+
+    // 1. Encrypted Recovery Backup (`TPR1-...`)
+    if (classified.kind === 'recovery_code') {
+      const passphrase = String(opts?.passphrase || '');
+      if (!passphrase.trim()) {
+        return {
+          ok: false,
+          source: 'recovery_code',
+          errorCode: 'PASSPHRASE_REQUIRED',
+          requiresPassphrase: true,
+          detectedKind: 'recovery_code',
+          message: 'Backup-Code (TPR1) erkannt — bitte gib jetzt das Backup-Passwort ein.',
+        };
+      }
+      const payload = await this.importEncryptedRecoveryCode(classified.normalizedValue, passphrase);
+      const hasKeyNow = this.hasLiveAppKey();
+      if (hasKeyNow && !this.meta.is_vip) {
+        this.meta.is_vip = true;
+        await this.persistToHardwareStorage().catch(() => {});
+      }
+      const importedCount =
+        payload?.live_app_keys && typeof payload.live_app_keys === 'object'
+          ? Object.keys(payload.live_app_keys).length
+          : 0;
+      return {
+        ok: true,
+        source: 'recovery_code',
+        user_hash: this.meta.user_hash,
+        is_vip: this.isVipUser() || hasKeyNow,
+        hasLiveAppKey: hasKeyNow,
+        detectedKind: 'recovery_code',
+        highestKeyVersion: this.meta.highest_seen_key_version,
+        message: hasKeyNow
+          ? `Backup importiert (${importedCount} Schlüssel, v${Number(payload.highest_seen_key_version || 1)}) — Bibliothek wird geladen!`
+          : 'Backup importiert (enthält noch keinen Film-Schlüssel).',
+      };
+    }
+
+    // 1b. TV / 2nd-Device Pairing Link (`#c=...&p=...`)
+    if (classified.kind === 'pairing_link') {
+      return {
+        ok: false,
+        source: 'welcome',
+        errorCode: 'PAIRING_LINK_WRONG_TAB',
+        detectedKind: 'pairing_link',
+        message:
+          'Das ist ein TV-Kopplungslink. Öffne auf deinem bereits eingerichteten Hauptgerät „Keyring → TV freigeben“ und füge den Link dort ein.',
+      };
+    }
+
+    // 2. Raw 256-bit Live-App-Key (Base64URL / Base64 / Hex / optional `vN:`)
+    if (classified.kind === 'live_app_key') {
+      const targetVersion =
+        opts?.keyVersion !== undefined && opts?.keyVersion !== null
+          ? Number(opts.keyVersion)
+          : classified.keyVersionHint;
+      const imported = await this.importManualLiveAppKey(classified.normalizedValue, targetVersion);
+      if (!this.meta.is_vip) {
+        this.meta.is_vip = true;
+        await this.persistToHardwareStorage().catch(() => {});
+      }
+      return {
+        ok: true,
+        source: 'manual_key',
+        user_hash: this.meta.user_hash,
+        is_vip: true,
+        hasLiveAppKey: true,
+        detectedKind: 'live_app_key',
+        importedKeyVersion: imported.keyVersion,
+        highestKeyVersion: imported.highestKeyVersion,
+        message: `Film-Schlüssel (v${imported.keyVersion}) lokal gespeichert — Bibliothek wird geladen!`,
+      };
+    }
+
+    // 3. `TPKEY1:` bundle / `#tp_invite=TPKEY1:...`
+    if (classified.kind === 'tpkey1') {
+      const legacy = await this.importInviteBundleTpKey1(classified.normalizedValue, {
+        autoBootstrap: true,
+      });
       if (legacy.ok) {
         if (legacy.hasLiveAppKey) {
           this.meta.is_vip = true;
@@ -7362,86 +8305,101 @@ export class TelePortClientKeyring {
           ok: true,
           source: 'legacy_tpkey1',
           user_hash: this.meta.user_hash,
-          is_vip: this.isVipUser(),
+          is_vip: legacy.hasLiveAppKey || this.isVipUser(),
+          hasLiveAppKey: legacy.hasLiveAppKey,
+          bootstrapped: legacy.bootstrapped,
+          detectedKind: 'tpkey1',
           highestKeyVersion: this.meta.highest_seen_key_version,
           message: legacy.hasLiveAppKey
-            ? 'Dein VIP-Zugang ist aktiv!'
-            : 'Zugangscode gespeichert — Verbindung wird abgeschlossen.',
+            ? 'Film-Schlüssel aktiv — Bibliothek wird geladen!'
+            : legacy.message || 'Gerät angemeldet — warte auf Freigabe im Setup Studio.',
         };
       }
       return {
         ok: false,
         source: 'legacy_tpkey1',
         errorCode: legacy.errorCode || 'LEGACY_IMPORT_FAILED',
-        message: legacy.message || 'Zugangscode konnte nicht aktiviert werden.',
+        hasLiveAppKey: false,
+        bootstrapped: false,
+        detectedKind: 'tpkey1',
+        message: legacy.message || 'Sicherheits-Code konnte nicht aktiviert werden.',
       };
     }
 
-    // 2. Full URL or hash fragment (`#inv=` / `#card=`)
-    const hashIdx = clean.indexOf('#');
-    if (hashIdx >= 0) {
-      const parsed = parseMagicLinkFragment(clean.slice(hashIdx));
-      if (parsed) {
-        if (parsed.kind === 'club_card') {
-          return this.redeemClubCard({
-            rawCard: `TPCARD1:${parsed.id}.${parsed.secretOrCode}`,
-            allowTofuReplace: opts?.allowTofuReplace,
-          });
-        }
-        return this.redeemWelcomeInvite({
-          inviteId: parsed.id,
-          code16: parsed.secretOrCode,
-          allowTofuReplace: opts?.allowTofuReplace,
-        });
-      }
-    }
-
-    // 3. Explicit Club Card format (`TPCARD1:...` or `cc_xxx.secret`)
-    if (clean.startsWith('TPCARD1:') || /^cc_[a-zA-Z0-9_-]{4,60}\./.test(clean)) {
-      return this.redeemClubCard({
-        rawCard: clean,
+    // 4. VIP Club Card (`#card=...` / `TPCARD1:...` / `cc_...`)
+    if (classified.kind === 'club_card') {
+      const res = await this.redeemClubCard({
+        rawCard: classified.normalizedValue,
         allowTofuReplace: opts?.allowTofuReplace,
       });
+      return {
+        ...res,
+        hasLiveAppKey: res.ok ? true : this.hasLiveAppKey(),
+        detectedKind: 'club_card',
+      };
     }
 
-    // 4. `<inviteId>.<code16>` pair
-    const pairMatch = clean.match(/^([a-zA-Z0-9_-]{8,32})\.([A-Za-z0-9\s\u2010-\u2015\u2212-]{16,28})$/);
-    if (pairMatch) {
-      return this.redeemWelcomeInvite({
-        inviteId: pairMatch[1],
-        code16: pairMatch[2],
+    // 5. Welcome Invite Link / `<inviteId>.<code16>`
+    if (classified.kind === 'welcome_link' && classified.inviteId && classified.code16) {
+      const res = await this.redeemWelcomeInvite({
+        inviteId: classified.inviteId,
+        code16: classified.code16,
         allowTofuReplace: opts?.allowTofuReplace,
       });
+      return {
+        ...res,
+        hasLiveAppKey: res.ok ? true : this.hasLiveAppKey(),
+        detectedKind: 'welcome_link',
+      };
     }
 
-    // 5. Bare 16-char Crockford Base32 code paired with hint / pending magic link
+    // 6. Bare 16-char Crockford Base32 code paired with hint / pending magic link
     const candidateInviteId = String(
       opts?.inviteIdHint || (this.pendingMagicLink?.kind === 'welcome' ? this.pendingMagicLink.id : '')
     ).trim();
     if (candidateInviteId) {
       try {
         const normalized = normalizeVipInviteCode16(clean);
-        return this.redeemWelcomeInvite({
+        const res = await this.redeemWelcomeInvite({
           inviteId: candidateInviteId,
           code16: normalized,
           allowTofuReplace: opts?.allowTofuReplace,
         });
+        return {
+          ...res,
+          hasLiveAppKey: res.ok ? true : this.hasLiveAppKey(),
+          detectedKind: 'access_code_16',
+        };
       } catch {
         return {
           ok: false,
           source: 'welcome',
           errorCode: 'INVALID_CODE_FORMAT',
+          detectedKind: 'unknown',
           message: 'Bitte prüfe deinen 16-stelligen Zugangscode (Format XXXX-XXXX-XXXX-XXXX).',
         };
       }
     }
 
+    if (classified.kind === 'access_code_16') {
+      return {
+        ok: false,
+        source: 'welcome',
+        errorCode: 'MISSING_INVITE_ID',
+        detectedKind: 'access_code_16',
+        message:
+          'Zu diesem 16-stelligen Code fehlt die Einladungs-ID. Bitte füge den vollständigen Einladungslink ein.',
+      };
+    }
+
     return {
       ok: false,
       source: 'welcome',
-      errorCode: 'MISSING_INVITE_ID',
+      errorCode: 'UNRECOGNIZED_KEY_FORMAT',
+      detectedKind: 'unknown',
       message:
-        'Bitte öffne direkt deinen vollständigen Einladungslink oder füge den gesamten Code inklusive Einladungs-Kennung ein.',
+        classified.warningLabel ||
+        'Format nicht erkannt. Unterstützt: Einladungslink, TPKEY1-Code, 256-Bit Live-App-Key oder TPR1-Backup.',
     };
   }
 
@@ -7489,14 +8447,21 @@ export class TelePortClientKeyring {
     const dev = await this.ensureDeviceKeypair();
     const k2EncSig = this.signK2DeviceEncBind(dev);
     const deviceTier: WelcomeDeviceTier =
-      opts?.deviceTier || (dev.platform === 'android_tv' ? 'leaf' : 'leaf');
+      dev.platform === 'android_tv'
+        ? 'leaf'
+        : opts?.deviceTier || 'trusted';
+
+    const openHeaders: Record<string, string> = {
+      'Content-Type': 'application/json',
+      'X-Device-Id': dev.device_id,
+    };
+    if (this.sessionToken) {
+      openHeaders['Authorization'] = `Bearer ${this.sessionToken}`;
+    }
 
     const res = await fetch('/api/v1/live-pairing/open', {
       method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'X-Device-Id': dev.device_id,
-      },
+      headers: openHeaders,
       body: JSON.stringify({
         device_id: dev.device_id,
         device_pubkey_b64u: dev.ed25519_pub_b64u,
@@ -7791,6 +8756,8 @@ export class TelePortClientKeyring {
       }
       if (sessionToken) this.setSessionToken(sessionToken);
       this.deviceRegisteredOnServer = true;
+      this.deviceRevoked = false;
+      this.clearExplicitLogoutState();
       await this.refreshSelfEnvelopes({ force: true }).catch(() => false);
       if (!this.hasLiveAppKey()) {
         this.activeLivePairingTicket = null;

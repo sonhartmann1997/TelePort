@@ -9553,6 +9553,296 @@ async function testItem24K3OnboardingR2TurboAndRecoveryHardening(): Promise<void
     'formatAccessCodeInputValue must silently preserve legacy TPKEY1 strings'
   );
 
+  // 24.2b: Unified Key Import (non-destructive formatting, multiline TPKEY1/TPR1, Base64/Hex Live-App-Key, chat-wrapped links)
+  const rawKeyBytes = new Uint8Array(32);
+  for (let i = 0; i < 32; i++) rawKeyBytes[i] = (i * 13 + 7) & 0xff;
+  const rawKeyB64u = cryptoV2Mod.bytesToBase64Url(rawKeyBytes);
+  const rawKeyStdB64 = rawKeyB64u.replace(/-/g, '+').replace(/_/g, '/') + '=';
+  const rawKeyHex = Array.from(rawKeyBytes).map((b) => b.toString(16).padStart(2, '0')).join('');
+
+  assert.strictEqual(
+    keyringMod.formatAccessCodeInputValue(rawKeyB64u),
+    rawKeyB64u,
+    'formatAccessCodeInputValue must NOT corrupt or truncate 43-char Base64URL Live-App-Keys'
+  );
+  assert.strictEqual(
+    keyringMod.formatAccessCodeInputValue(rawKeyHex),
+    rawKeyHex,
+    'formatAccessCodeInputValue must NOT corrupt or truncate 64-char Hex Live-App-Keys'
+  );
+  assert.strictEqual(
+    keyringMod.formatAccessCodeInputValue('TPR1-AgAAAtestRecoveryCodePayload1234567890abcdefghijklmno'),
+    'TPR1-AgAAAtestRecoveryCodePayload1234567890abcdefghijklmno',
+    'formatAccessCodeInputValue must preserve TPR1 recovery backup codes untouched'
+  );
+
+  const clsB64u = keyringMod.classifyKeyImportInput(rawKeyB64u);
+  assert.strictEqual(clsB64u.kind, 'live_app_key', 'classifyKeyImportInput must detect 43-char Base64URL Live-App-Key');
+  const clsStdB64 = keyringMod.classifyKeyImportInput(`v2:${rawKeyStdB64}`);
+  assert.strictEqual(clsStdB64.kind, 'live_app_key', 'classifyKeyImportInput must detect v2: standard Base64 Live-App-Key');
+  assert.strictEqual(clsStdB64.keyVersionHint, 2, 'classifyKeyImportInput must extract vN key version hint');
+  const clsHex = keyringMod.classifyKeyImportInput(`0x${rawKeyHex.slice(0, 32)}\n${rawKeyHex.slice(32)}`);
+  assert.strictEqual(clsHex.kind, 'live_app_key', 'classifyKeyImportInput must detect 0x multiline Hex Live-App-Key');
+  assert.strictEqual(clsHex.normalizedValue, rawKeyB64u, 'Hex Live-App-Key must normalize to canonical Base64URL');
+
+  const clsChatMagic = keyringMod.classifyKeyImportInput(
+    'Hallo! Hier dein Zugang: https://teleport.example/#inv=inv_AbCd1234.o1il-2345-6789-abcd Viel Spaß!'
+  );
+  assert.strictEqual(clsChatMagic.kind, 'welcome_link', 'classifyKeyImportInput must extract #inv= magic link from chat message');
+  assert.strictEqual(clsChatMagic.inviteId, 'inv_AbCd1234');
+  assert.strictEqual(clsChatMagic.code16, '011123456789ABCD');
+
+  // Multiline TPKEY1 decoding (must not truncate at embedded newline/space)
+  const sampleAdminPubB64u = cryptoV2Mod.bytesToBase64Url(
+    cryptoV2Mod.deriveEd25519PublicKeyRaw(new Uint8Array(32).fill(0x22))
+  );
+  const sampleTpKey1 = cryptoV2Mod.encodeInviteBundleTpKey1({
+    userPsk32: rawKeyBytes,
+    adminPubKeyB64u: sampleAdminPubB64u,
+  });
+  const wrappedTpKey1 = `Hier dein Code:\n${sampleTpKey1.slice(0, 28)}\n  ${sampleTpKey1.slice(28)}\n`;
+  const decodedWrapped = cryptoV2Mod.decodeInviteBundleTpKey1(wrappedTpKey1);
+  assert.strictEqual(decodedWrapped.userPskB64u, rawKeyB64u, 'decodeInviteBundleTpKey1 must decode line-wrapped TPKEY1 bundles');
+  const decodedUrlEncoded = cryptoV2Mod.decodeInviteBundleTpKey1(
+    `https://teleport.example/#tp_invite=${encodeURIComponent(sampleTpKey1)} extra`
+  );
+  assert.strictEqual(decodedUrlEncoded.userPskB64u, rawKeyB64u, 'decodeInviteBundleTpKey1 must decode URL-encoded #tp_invite= fragments');
+
+  // Unified redeemAccessCodeSmart: raw Live-App-Key (v2 hex) + TPR1 requiresPassphrase + multiline TPR1 decrypt
+  const smartKr = new keyringMod.TelePortClientKeyring();
+  const smartManualRes = await smartKr.redeemAccessCodeSmart(`v2:0x${rawKeyHex}`);
+  assert.strictEqual(smartManualRes.ok, true, 'redeemAccessCodeSmart must import raw 256-bit Live-App-Key directly');
+  assert.strictEqual(smartManualRes.source, 'manual_key');
+  assert.strictEqual(smartManualRes.hasLiveAppKey, true);
+  assert.strictEqual(smartManualRes.highestKeyVersion, 2);
+  assert.strictEqual(smartKr.hasLiveAppKey(2), true);
+
+  const testRecPass = 'tele-port-test-backup-pass-2026!';
+  const exportedRec = await keyringMod.encryptRecoveryBundleWithPassphrase(
+    {
+      schema: 'teleport-v1-recovery',
+      exported_at: Date.now(),
+      user_hash: 'test_user_hash_24_2b',
+      admin_ed25519_pubkey: sampleAdminPubB64u,
+      user_private_key_b64u: rawKeyB64u,
+      user_key_version: 1,
+      live_app_keys: { '1': rawKeyB64u },
+      highest_seen_key_version: 1,
+      origins: [],
+    },
+    testRecPass
+  );
+  const multilineRec = `${exportedRec.slice(0, 48)}\n  ${exportedRec.slice(48)}`;
+  const smartRecNeedPass = await smartKr.redeemAccessCodeSmart(multilineRec);
+  assert.strictEqual(smartRecNeedPass.ok, false);
+  assert.strictEqual(smartRecNeedPass.requiresPassphrase, true, 'redeemAccessCodeSmart must prompt for passphrase on TPR1 backup');
+  const smartRecOk = await smartKr.redeemAccessCodeSmart(multilineRec, { passphrase: testRecPass });
+  assert.strictEqual(smartRecOk.ok, true, 'redeemAccessCodeSmart must decrypt & import multiline TPR1 backup with passphrase');
+  assert.strictEqual(smartRecOk.source, 'recovery_code');
+  assert.strictEqual(smartRecOk.hasLiveAppKey, true);
+
+  // Client-side local key file parser (raw 32-byte .key, JSON, .env text, oversized & all-zero rejection)
+  const fileBinHit = keyringMod.extractKeyImportTextFromFileBytes(rawKeyBytes);
+  assert.ok(fileBinHit && fileBinHit.detected.kind === 'live_app_key', 'extractKeyImportTextFromFileBytes must parse raw 32-byte binary .key files');
+  assert.strictEqual(fileBinHit.text, rawKeyB64u);
+  assert.strictEqual(
+    keyringMod.extractKeyImportTextFromFileBytes(new Uint8Array(32)),
+    null,
+    'extractKeyImportTextFromFileBytes must reject all-zero 32-byte key files'
+  );
+  assert.strictEqual(
+    keyringMod.extractKeyImportTextFromFileBytes(new Uint8Array(keyringMod.KEY_IMPORT_MAX_FILE_BYTES + 1)),
+    null,
+    'extractKeyImportTextFromFileBytes must reject files larger than 64 KiB'
+  );
+  const envFileBytes = new TextEncoder().encode(`# TelePort Export\nOTHER=1\nLIVE_APP_KEY=v3:${rawKeyB64u}\n`);
+  const fileEnvHit = keyringMod.extractKeyImportTextFromFileBytes(envFileBytes);
+  assert.ok(fileEnvHit && fileEnvHit.detected.kind === 'live_app_key', 'extractKeyImportTextFromFileBytes must scan .env/.txt key lines');
+  assert.strictEqual(fileEnvHit.detected.keyVersionHint, 3);
+  assert.strictEqual(fileEnvHit.text, `v3:${rawKeyB64u}`);
+  const jsonFileBytes = new TextEncoder().encode(JSON.stringify({ live_app_keys: { '1': rawKeyB64u, '4': rawKeyB64u } }));
+  const fileJsonHit = keyringMod.extractKeyImportTextFromFileBytes(jsonFileBytes);
+  assert.ok(fileJsonHit && fileJsonHit.detected.kind === 'live_app_key', 'extractKeyImportTextFromFileBytes must parse JSON live_app_keys');
+  assert.strictEqual(fileJsonHit.detected.keyVersionHint, 4);
+  assert.strictEqual(
+    keyringMod.extractKeyImportTextFromFileBytes(new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x00, 0x01, 0x02])),
+    null,
+    'extractKeyImportTextFromFileBytes must reject non-key binary files with NUL bytes'
+  );
+
+  // Trailing chat prose after line-wrapped TPKEY1 / TPR1 must NOT corrupt payload
+  const wrappedTpKey1WithProse = `Hier dein Code:\n${sampleTpKey1.slice(0, 28)}\n  ${sampleTpKey1.slice(28)}\nViel Spaß beim Schauen!\n`;
+  const decodedWithProse = cryptoV2Mod.decodeInviteBundleTpKey1(wrappedTpKey1WithProse);
+  assert.strictEqual(decodedWithProse.userPskB64u, rawKeyB64u, 'decodeInviteBundleTpKey1 must ignore trailing chat prose after wrapped payload');
+
+  const multilineRecWithProse = `Backup:\n${exportedRec.slice(0, 48)}\n  ${exportedRec.slice(48)}\nPasswort steht im Tresor!\n`;
+  const clsRecProse = keyringMod.classifyKeyImportInput(multilineRecWithProse);
+  assert.strictEqual(clsRecProse.kind, 'recovery_code');
+  assert.strictEqual(clsRecProse.normalizedValue, exportedRec, 'classifyKeyImportInput must strip trailing prose from wrapped TPR1');
+  const smartRecProseOk = await smartKr.redeemAccessCodeSmart(multilineRecWithProse, { passphrase: testRecPass });
+  assert.strictEqual(smartRecProseOk.ok, true, 'redeemAccessCodeSmart must decrypt wrapped TPR1 followed by chat prose');
+
+  // Chat-wrapped raw 256-bit Live-App-Key & TV pairing_link routing detection
+  const clsChatRawKey = keyringMod.classifyKeyImportInput(`Hey, hier der Schlüssel:\n${rawKeyB64u}\nLG!`);
+  assert.strictEqual(clsChatRawKey.kind, 'live_app_key', 'classifyKeyImportInput must extract raw 256-bit key from chat lines');
+  assert.strictEqual(clsChatRawKey.normalizedValue, rawKeyB64u);
+  const clsPairLink = keyringMod.classifyKeyImportInput('https://teleport.example/#c=K7M9P2X4&p=AbCdEfGhIjKlMnOpQrStUvWxYz012345&d=tv1');
+  assert.strictEqual(clsPairLink.kind, 'pairing_link', 'classifyKeyImportInput must recognize TV pairing links');
+
+  // Transactional manual-key import: rekey v1->v2 and full rollback on verification failure (zero poisoned vault)
+  const txKr = new keyringMod.TelePortClientKeyring();
+  assert.strictEqual(txKr.hasLiveAppKey(), false);
+  const txRes = await txKr.redeemAccessCodeSmart(rawKeyB64u);
+  assert.strictEqual(txRes.ok, true);
+  assert.strictEqual(txRes.importedKeyVersion, 1);
+  assert.strictEqual(txKr.hasLiveAppKey(1), true);
+  const rekeyRes = await txKr.rekeyPendingManualImportVersion(2);
+  assert.ok(rekeyRes && rekeyRes.keyVersion === 2, 'rekeyPendingManualImportVersion must move staged key from v1 to v2');
+  assert.strictEqual(txKr.hasLiveAppKey(1), false, 'rekeyPendingManualImportVersion must clean up old v1 slot');
+  assert.strictEqual(txKr.hasLiveAppKey(2), true, 'rekeyPendingManualImportVersion must stage key at v2');
+  const rolledBack = await txKr.rollbackPendingManualImport();
+  assert.strictEqual(rolledBack, true, 'rollbackPendingManualImport must succeed on failed verification');
+  assert.strictEqual(txKr.hasLiveAppKey(1), false, 'rollback must remove v1 key');
+  assert.strictEqual(txKr.hasLiveAppKey(2), false, 'rollback must remove v2 key');
+  assert.strictEqual(txKr.getHighestSeenKeyVersion(), 0, 'rollback must restore exact pre-import highest_seen_key_version');
+  assert.strictEqual(txKr.isVipUser(), false, 'rollback must restore pre-import is_vip state');
+
+  // Invisible zero-width Unicode chars (Telegram/WhatsApp/iOS copy-paste) must be stripped cleanly
+  const zwRawKey = `\uFEFF${rawKeyB64u.slice(0, 12)}\u200B${rawKeyB64u.slice(12, 28)}\u200E${rawKeyB64u.slice(28)}\u2060`;
+  const clsZwRaw = keyringMod.classifyKeyImportInput(zwRawKey);
+  assert.strictEqual(clsZwRaw.kind, 'live_app_key', 'classifyKeyImportInput must strip zero-width Unicode chars from raw key');
+  assert.strictEqual(clsZwRaw.normalizedValue, rawKeyB64u);
+  assert.strictEqual(keyringMod.formatAccessCodeInputValue(zwRawKey), rawKeyB64u, 'formatAccessCodeInputValue must strip zero-width chars without mutating key');
+  const zwTpKey1 = `\u200B${sampleTpKey1.slice(0, 10)}\u200C${sampleTpKey1.slice(10)}\uFEFF`;
+  const decodedZwTpKey1 = cryptoV2Mod.decodeInviteBundleTpKey1(zwTpKey1);
+  assert.strictEqual(decodedZwTpKey1.userPskB64u, rawKeyB64u, 'decodeInviteBundleTpKey1 must tolerate zero-width Unicode chars');
+  const zwTpr1 = `\uFEFF${exportedRec.slice(0, 20)}\u200B${exportedRec.slice(20)}\u200D`;
+  const clsZwTpr1 = keyringMod.classifyKeyImportInput(zwTpr1);
+  assert.strictEqual(clsZwTpr1.kind, 'recovery_code', 'classifyKeyImportInput must strip zero-width chars from TPR1 backup');
+  assert.strictEqual(clsZwTpr1.normalizedValue, exportedRec);
+  const zwMagic = keyringMod.parseMagicLinkFragment('\u200Bhttps://teleport.example/#inv=inv_abc12345.ABCD-EFGH-2345-6789\uFEFF');
+  assert.ok(zwMagic && zwMagic.kind === 'welcome' && zwMagic.id === 'inv_abc12345', 'parseMagicLinkFragment must strip zero-width chars');
+
+  // Truncated / malformed key diagnostics must surface clear German warningLabel hints
+  const truncB64 = keyringMod.classifyKeyImportInput(rawKeyB64u.slice(0, 39));
+  assert.strictEqual(truncB64.kind, 'unknown');
+  assert.ok(truncB64.warningLabel && truncB64.warningLabel.includes('39 statt 43'), 'truncated Base64 key must report exact length mismatch');
+  const truncHex = keyringMod.classifyKeyImportInput(rawKeyHex.slice(0, 58));
+  assert.strictEqual(truncHex.kind, 'unknown');
+  assert.ok(truncHex.warningLabel && truncHex.warningLabel.includes('58 statt 64'), 'truncated Hex key must report exact length mismatch');
+  const badUrl = keyringMod.classifyKeyImportInput('https://example.com/movies/123');
+  assert.strictEqual(badUrl.kind, 'unknown');
+  assert.ok(badUrl.warningLabel && badUrl.warningLabel.includes('#inv='), 'non-TelePort URL must give actionable hint');
+  const badRedeemRes = await txKr.redeemAccessCodeSmart(rawKeyB64u.slice(0, 39));
+  assert.strictEqual(badRedeemRes.ok, false);
+  assert.ok(badRedeemRes.message && badRedeemRes.message.includes('39 statt 43'), 'redeemAccessCodeSmart must surface warningLabel on unrecognized key');
+
+  // Pasted .env exports & pasted JSON snippets (admin-ops.ts output / live_app_keys)
+  const clsEnvPaste = keyringMod.classifyKeyImportInput(`export TELEPORT_LIVE_APP_KEY="v2:${rawKeyB64u}";`);
+  assert.strictEqual(clsEnvPaste.kind, 'live_app_key', 'classifyKeyImportInput must accept pasted export TELEPORT_LIVE_APP_KEY .env line');
+  assert.strictEqual(clsEnvPaste.normalizedValue, rawKeyB64u);
+  assert.strictEqual(clsEnvPaste.keyVersionHint, 2);
+  const clsJsonLiveKeys = keyringMod.classifyKeyImportInput(JSON.stringify({ live_app_keys: { '1': rawKeyB64u, '3': rawKeyB64u } }));
+  assert.strictEqual(clsJsonLiveKeys.kind, 'live_app_key', 'classifyKeyImportInput must extract live_app_keys from pasted JSON');
+  assert.strictEqual(clsJsonLiveKeys.keyVersionHint, 3);
+  const clsJsonTpKey1 = keyringMod.classifyKeyImportInput(JSON.stringify({ tpkey_code: sampleTpKey1 }));
+  assert.strictEqual(clsJsonTpKey1.kind, 'tpkey1', 'classifyKeyImportInput must extract tpkey_code from pasted admin-ops JSON');
+  assert.strictEqual(clsJsonTpKey1.normalizedValue, sampleTpKey1);
+
+  // Exported .txt Recovery-Backup file format (from downloadTpV1RecoveryFileClient) must roundtrip via Drag & Drop file parser
+  const exportedRecTxtFile = new TextEncoder().encode(
+    '# TelePort Verschlüsseltes Schlüssel-Backup (AES-256-GCM 0x02)\n' +
+      '# Erstellt: 2026-12-23\n' +
+      '# Zum Wiederherstellen einfach diese Datei in TelePort per Drag & Drop ablegen.\n\n' +
+      exportedRec +
+      '\n'
+  );
+  const parsedRecTxt = keyringMod.extractKeyImportTextFromFileBytes(exportedRecTxtFile);
+  assert.ok(parsedRecTxt && parsedRecTxt.detected.kind === 'recovery_code', 'extractKeyImportTextFromFileBytes must parse downloaded TPR1 .txt backup file');
+  assert.strictEqual(parsedRecTxt.text, exportedRec);
+  const roundtripRecTxtRes = await smartKr.redeemAccessCodeSmart(parsedRecTxt.text, { passphrase: testRecPass });
+  assert.strictEqual(roundtripRecTxtRes.ok, true, 'downloaded TPR1 .txt backup file must decrypt cleanly on re-import');
+
+  // Admin Ed25519 private key parser (Hex, Base64/Base64URL, .env + zero-width, JSON, 32B raw binary + all-zero/NUL rejection)
+  const adminClientMod = await import('../src/crypto/teleport-admin-client');
+  const adminClient = new adminClientMod.TelePortAdminClient();
+  const adminPrivBytes = new Uint8Array(32);
+  for (let i = 0; i < 32; i++) adminPrivBytes[i] = ((i * 29 + 11) & 0xff) || 1;
+  const adminPrivB64u = cryptoV2Mod.bytesToBase64Url(adminPrivBytes);
+  const adminPrivHex = Array.from(adminPrivBytes, (b) => b.toString(16).padStart(2, '0')).join('');
+  const adminPrivStdB64 = adminPrivB64u.replace(/-/g, '+').replace(/_/g, '/') + '=';
+  assert.deepStrictEqual(adminClient.parseAdminPrivateKeyCandidate(`export TELEPORT_ADMIN_ED25519_PRIVATE_KEY="\u200B${adminPrivStdB64}";`), adminPrivBytes);
+  assert.deepStrictEqual(adminClient.parseAdminPrivateKeyCandidate(`0x${adminPrivHex}`), adminPrivBytes);
+  assert.throws(() => adminClient.parseAdminPrivateKeyCandidate('0'.repeat(64)), /All-Zero/, 'Admin private key parser must reject all-zero hex keys');
+  assert.throws(() => adminClient.parseAdminPrivateKeyCandidate(cryptoV2Mod.bytesToBase64Url(new Uint8Array(32))), /All-Zero/, 'Admin private key parser must reject all-zero Base64URL keys');
+  assert.strictEqual(adminClient.parseAdminPrivateKeyFileBytes(adminPrivBytes), adminPrivB64u, 'Admin key file parser must accept raw 32-byte .key files');
+  assert.strictEqual(adminClient.parseAdminPrivateKeyFileBytes(new Uint8Array(32)), null, 'Admin key file parser must reject all-zero 32-byte .key files');
+  assert.strictEqual(adminClient.parseAdminPrivateKeyFileBytes(new Uint8Array([0x00, 0x01, 0x02, 0x03])), null, 'Admin key file parser must reject NUL-byte non-key binaries');
+  assert.strictEqual(
+    adminClient.parseAdminPrivateKeyFileBytes(new TextEncoder().encode(JSON.stringify({ private_key: 'bad', admin_ed25519_private_key: `0x${adminPrivHex}` }))),
+    adminPrivB64u,
+    'Admin key file parser must parse JSON admin_ed25519_private_key cleanly'
+  );
+  assert.strictEqual(
+    adminClient.parseAdminPrivateKeyFileBytes(new TextEncoder().encode(`# Admin key\nexport ADMIN_PRIVATE_KEY="${adminPrivB64u}"\n`)),
+    adminPrivB64u,
+    'Admin key file parser must parse .env admin key lines'
+  );
+
+  // TOFU fingerprint helper on keyring
+  const fpInfo = txKr.getAdminKeyFingerprintInfo(sampleAdminPubB64u);
+  assert.strictEqual(fpInfo.publicKeyB64u, sampleAdminPubB64u);
+  assert.strictEqual(fpInfo.shortFingerprint, `${sampleAdminPubB64u.slice(0, 8)}…`, 'getAdminKeyFingerprintInfo must return readable TOFU short fingerprint');
+
+  // Android -> PC E2EE BYO Telegram API pairing envelope (bit-identical to Kotlin TeleportCryptoV2.kt)
+  const pcEncPriv = new Uint8Array(32);
+  const pairPsk32 = new Uint8Array(32);
+  for (let i = 0; i < 32; i++) {
+    pcEncPriv[i] = ((i * 19 + 5) & 0xff) || 1;
+    pairPsk32[i] = ((i * 23 + 9) & 0xff) || 1;
+  }
+  const pcEncPubB64u = cryptoV2Mod.bytesToBase64Url(cryptoV2Mod.deriveX25519PublicKeyRaw(pcEncPriv));
+  const testApiHash = '0123456789abcdef0123456789abcdef';
+  const byoPayload = cryptoV2Mod.encodeByoTgApiTransferPayload(12345678, testApiHash);
+  assert.strictEqual(byoPayload.byteLength, 64, 'BYO pairing payload must be fixed 64 bytes');
+  assert.strictEqual(byoPayload[0], 0x01, 'BYO pairing payload version must be 0x01');
+  const decodedByoPayload = cryptoV2Mod.decodeByoTgApiTransferPayload(byoPayload);
+  assert.strictEqual(decodedByoPayload.apiId, 12345678);
+  assert.strictEqual(decodedByoPayload.apiHash, testApiHash);
+  const badPad = new Uint8Array(byoPayload);
+  badPad[63] = 0x01;
+  assert.throws(() => cryptoV2Mod.decodeByoTgApiTransferPayload(badPad), /NON_ZERO_PADDING/);
+  const wrappedByo = await cryptoV2Mod.wrapByoTgApiEnvelopeV2({
+    apiId: 12345678,
+    apiHash: testApiHash,
+    recipientEncPubB64u: pcEncPubB64u,
+    pairPsk32,
+    userHash: 'u_test_android_pc',
+    deviceId: 'dev_pc_browser_1',
+  });
+  const unwrappedByo = await cryptoV2Mod.unwrapByoTgApiEnvelopeV2({
+    envelopeB64u: wrappedByo,
+    recipientEncPriv32: pcEncPriv,
+    pairPsk32,
+    userHash: 'u_test_android_pc',
+    deviceId: 'dev_pc_browser_1',
+  });
+  assert.strictEqual(unwrappedByo.apiId, 12345678);
+  assert.strictEqual(unwrappedByo.apiHash, testApiHash);
+  const wrongPairPsk = new Uint8Array(pairPsk32);
+  wrongPairPsk[0] ^= 0xff;
+  await assert.rejects(
+    () =>
+      cryptoV2Mod.unwrapByoTgApiEnvelopeV2({
+        envelopeB64u: wrappedByo,
+        recipientEncPriv32: pcEncPriv,
+        pairPsk32: wrongPairPsk,
+        userHash: 'u_test_android_pc',
+        deviceId: 'dev_pc_browser_1',
+      }),
+    /WRAP_V2_KCOMMIT_MISMATCH/
+  );
+
   const sas3 = keyringMod.formatVisualSas3Line({
     indices: [0, 1, 2],
     symbols: [
@@ -10069,6 +10359,84 @@ async function testItem26K6ChaosRecoveryCrossLangAndSecurityAudit(): Promise<voi
 
   const d1DbSrc = fs.readFileSync(path.join(process.cwd(), 'worker-modules/04-d1-database.js'), 'utf8');
   assert.ok(d1DbSrc.includes('new WeakMap()'), '04-d1-database.js must retain WeakMap schema init cache');
+
+  // Leaf-device pairing isolation, symmetric Web->Device BYO transfer, TPR1 BYO sync,
+  // account-switch user-state cursor reset, and Android #c=&p= deep-link intent handling
+  const keyringSrc = fs.readFileSync(path.join(process.cwd(), 'src/crypto/teleport-keyring.ts'), 'utf8');
+  assert.ok(
+    !keyringSrc.includes('ensurePrimaryUserAndDevicePsk('),
+    'teleport-keyring.ts must not contain ensurePrimaryUserAndDevicePsk (Leaf devices must never fabricate userPsk)'
+  );
+  assert.ok(
+    keyringSrc.includes('USER_PSK_REQUIRED_FOR_PRIMARY_PAIRING_COMMIT'),
+    'teleport-keyring.ts must reject Leaf-device pairing lookup/commit with USER_PSK_REQUIRED_FOR_PRIMARY_PAIRING_COMMIT'
+  );
+  assert.ok(
+    keyringSrc.includes('includeByoTgApiCredentials') && keyringSrc.includes('wrapByoTgApiEnvelopeV2'),
+    'teleport-keyring.ts must support symmetric E2EE BYO-API transfer on Web->Device pairing commit'
+  );
+
+  const catalogSyncSrc = fs.readFileSync(path.join(process.cwd(), 'src/catalog/teleport-catalog-sync.ts'), 'utf8');
+  assert.ok(
+    catalogSyncSrc.includes('clearUserStateOnly') && catalogSyncSrc.includes("'user_state_user_hash'"),
+    'teleport-catalog-sync.ts must isolate user_state_user_hash and clear stale watch_progress/watchlist on account switch'
+  );
+
+  const adminToolsSrc = fs.readFileSync(path.join(process.cwd(), 'worker-modules/08j-3-tma-js-admin-history-tools.js'), 'utf8');
+  assert.ok(
+    adminToolsSrc.includes('isLeafWebDevice') && adminToolsSrc.includes('tpV1ApproveByoTransferChk') && adminToolsSrc.includes('openNativeApprovePairingDialogWithLink'),
+    '08j-3 must enforce Leaf-device UI guard, BYO transfer checkbox, and Android native #c=&p= bridge routing'
+  );
+
+  const mainActivitySrc = fs.readFileSync(path.join(process.cwd(), 'android-app/app/src/main/java/com/teleport/app/MainActivity.kt'), 'utf8');
+  assert.ok(
+    mainActivitySrc.includes('maybeHandleIncomingPairingQrIntent') && mainActivitySrc.includes('openNativeApprovePairingDialogWithLink'),
+    'MainActivity.kt must handle incoming #c=&p= QR intents (stripping ?p= and intent.data) and expose openNativeApprovePairingDialogWithLink'
+  );
+
+  // No-PSK post-login Setup-Studio 6-digit Live-Pairing across Worker, Keyring, Web, Flatpak & Android
+  const k2WorkerSrc = fs.readFileSync(path.join(process.cwd(), 'worker-modules/09-3-teleport-k2-vip-keys.js'), 'utf8');
+  assert.ok(
+    k2WorkerSrc.includes('authenticatedUserHash') &&
+      k2WorkerSrc.includes('target_user_hash: authenticatedUserHash || null') &&
+      k2WorkerSrc.includes("SELECT role FROM allowed_users WHERE user_hash = ?1"),
+    '09-3-teleport-k2-vip-keys.js must bind verified target_user_hash on /live-pairing/open and preserve admin role on /live-pairing/poll'
+  );
+  assert.ok(
+    keyringSrc.includes("openHeaders['Authorization'] = `Bearer ${this.sessionToken}`") &&
+      keyringSrc.includes('this.clearExplicitLogoutState();'),
+    'teleport-keyring.ts must send optional Bearer session token on openLivePairingTicket and clear explicit logout on welcome envelope apply'
+  );
+  const onboardJsSrc = fs.readFileSync(path.join(process.cwd(), 'worker-modules/08c-1-tma-js-bootstrap-state-keyring.js'), 'utf8');
+  assert.ok(
+    onboardJsSrc.includes('startDeviceOnboardingSetupStudioLiveClient') &&
+      onboardJsSrc.includes('renderSetupStudioLivePanelHtml') &&
+      onboardJsSrc.includes('pullUserStateOnce(true)'),
+    '08c-1 must expose 6-digit Setup-Studio Live-Pairing after PC login and pull user state immediately on unlock'
+  );
+  const flatpakSrc = fs.readFileSync(path.join(process.cwd(), 'tools/teleport-setup-flatpak/app/teleport_setup_studio.py'), 'utf8');
+  assert.ok(
+    flatpakSrc.includes('vip_live_trusted_chk') &&
+      flatpakSrc.includes('ticket_target_uh') &&
+      flatpakSrc.includes('ESCROW_NOT_FOUND'),
+    'teleport_setup_studio.py must pre-select logged-in target_user_hash, offer trusted PSK toggle for non-TV devices, and surface real approve errors'
+  );
+  const androidOnboardSrc = fs.readFileSync(
+    path.join(process.cwd(), 'android-app/app/src/main/java/com/teleport/app/MainActivityOnboardingAndSetup.kt'),
+    'utf8'
+  );
+  assert.ok(
+    androidOnboardSrc.includes('6-stelligen Live-Code (Setup Studio)'),
+    'MainActivityOnboardingAndSetup.kt must offer 6-digit Setup-Studio Live-Pairing on Android smartphones without PSK'
+  );
+  const androidAuthSrc = fs.readFileSync(
+    path.join(process.cwd(), 'android-app/app/src/main/java/com/teleport/app/TeleportAuthClient.kt'),
+    'utf8'
+  );
+  assert.ok(
+    androidAuthSrc.includes('existingSessionToken'),
+    'TeleportAuthClient.kt must send optional Bearer session token in openLivePairingTicket'
+  );
 
   console.log('✓ Item 26: K6 Cross-Language TS↔Kotlin Parity, Live 2-Vault Self-Healing & K2–K5 Security Audit verified');
 }

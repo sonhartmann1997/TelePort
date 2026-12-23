@@ -3070,6 +3070,34 @@ async function main() {
           deviceId: ticketDeviceId,
         });
 
+        const wrappedAppKeysForD1: Record<string, string> = {};
+        if (deviceTierArg === 'trusted' && trustedPskBytes && resolvedUserHash) {
+          let devPsk: Uint8Array | null = null;
+          try {
+            devPsk = await deriveDevicePsk(trustedPskBytes, resolvedUserHash, ticketDeviceId);
+            for (const [verStr, keyB64u] of Object.entries(keyringBundle.app_keys)) {
+              const kv = Number(verStr);
+              if (!Number.isInteger(kv) || kv <= 0) continue;
+              const keyBytes = base64UrlToBytes(keyB64u);
+              try {
+                if (keyBytes.byteLength !== 32) continue;
+                wrappedAppKeysForD1[String(kv)] = await wrapKeyEnvelopeV2({
+                  plaintextKeyBytes: keyBytes,
+                  recipientEncPubB64u: ticketEncPub,
+                  activePsk32: devPsk,
+                  userHash: resolvedUserHash,
+                  deviceId: ticketDeviceId,
+                  keySlot: String(kv),
+                });
+              } finally {
+                keyBytes.fill(0);
+              }
+            }
+          } finally {
+            devPsk?.fill(0);
+          }
+        }
+
         const approveRes = await signedAdminFetch({
           workerUrl,
           method: 'POST',
@@ -3079,6 +3107,9 @@ async function main() {
             wrapped_welcome_b64u: wrappedWelcome,
             role: 'vip',
             device_tier: deviceTierArg,
+            ...(Object.keys(wrappedAppKeysForD1).length > 0
+              ? { wrapped_app_keys: wrappedAppKeysForD1 }
+              : {}),
             ...(resolvedUserHash ? { target_user_hash: resolvedUserHash } : {}),
             ...(tgId.trim() ? { tg_user_id: tgId.trim() } : {}),
             ...(replaceDeviceIdArg.trim() ? { replace_device_id: replaceDeviceIdArg.trim() } : {}),

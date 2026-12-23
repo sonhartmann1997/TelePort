@@ -4180,6 +4180,12 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
         self.vip_live_user_combo.set_model(self.vip_live_user_model)
         live_card_box.append(self.vip_live_user_combo)
 
+        self.vip_live_trusted_chk = Gtk.CheckButton(
+            label="Als Hauptgerät inkl. PSK freigeben (für PC / Smartphone — bei TV automatisch aus)"
+        )
+        self.vip_live_trusted_chk.set_active(False)
+        live_card_box.append(self.vip_live_trusted_chk)
+
         self.vip_live_replace_chk = Gtk.CheckButton(label="Älteres Gerät gleichzeitig abmelden (ohne 30-Tage-Abzug)")
         self.vip_live_replace_chk.set_active(False)
         live_card_box.append(self.vip_live_replace_chk)
@@ -7084,7 +7090,9 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
             if not visible_devs:
                 no_dev_row = Adw.ActionRow(
                     title=GLib.markup_escape_text("Noch keine Geräte gekoppelt"),
-                    subtitle=GLib.markup_escape_text("Öffne rechts „Code/QR“, um ein Gerät mit dem Live-Assistenten zu koppeln."),
+                    subtitle=GLib.markup_escape_text(
+                        "Gerät ohne PSK erscheint erst nach Kopplung: Rechts „Code/QR“ (TPKEY1) senden — oder am PC/Handy/TV einen 6-Ziffern-Code erzeugen und oben freigeben."
+                    ),
                 )
                 no_dev_row.add_prefix(Gtk.Image.new_from_icon_name("dialog-information-symbolic"))
                 u_grp.add(no_dev_row)
@@ -7285,9 +7293,21 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
             )
             self._reload_devices_sync_and_render(repo_dir, worker_url, vault_dir)
             if rc != 0:
+                try:
+                    data_err = extract_json_object_from_output(out)
+                    msg = str(data_err.get("message") or "").strip()
+                    if msg:
+                        return False, f"{msg} Tipp: Am PC/Handy/TV einen 6-Ziffern-Code erzeugen und oben per Live-Kopplung freigeben."
+                except Exception:
+                    pass
                 return False, f"Schlüssel für {who_txt} konnte nicht verteilt werden (siehe Details)."
             data = extract_json_object_from_output(out)
             granted = int(data.get("granted_devices") or 0)
+            skipped_psk = len(data.get("skipped_missing_psk") or [])
+            if granted == 0:
+                if skipped_psk > 0:
+                    return False, f"0 Geräte versorgt ({skipped_psk} ohne PSK) — nutze oben „6-Ziffern-Freigabe-Code“ oder sende rechts „Code/QR“ (TPKEY1)."
+                return False, f"Noch kein Gerät für {who_txt} in der Liste (ohne PSK unsichtbar). Nutze oben „6-Ziffern-Freigabe-Code“ oder sende rechts „Code/QR“ (TPKEY1)."
             return True, f"Film-Schlüssel an {granted} Gerät(e) von {who_txt} verteilt!"
 
         self._run_background(f"Schlüssel an {who_txt} senden", task)
@@ -8860,6 +8880,9 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
             return
 
         def task() -> Tuple[bool, str]:
+            if not getattr(self, "_last_directory_data", None):
+                self._reload_devices_sync_and_render(repo_dir, worker_url, vault_dir)
+
             rc, out = self._exec_sync_host(
                 [
                     "npx", "tsx", "scripts/admin-ops.ts", "lookup-live-pairing",
@@ -8885,11 +8908,14 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
             def _show() -> bool:
                 self._active_live_pairing_ticket = parsed
                 dev_name = str(ticket.get("device_name") or "Unbekanntes Gerät")
-                plat = str(ticket.get("platform") or "web")
+                plat = str(ticket.get("platform") or "web").strip().lower()
                 status_str = str(ticket.get("status") or "waiting")
+                ticket_target_uh = str(ticket.get("target_user_hash") or "").strip()
+                req_tier = str(ticket.get("device_tier") or "leaf").strip().lower()
+                acct_hint = " · Angemeldetes Konto erkannt ✓" if ticket_target_uh else ""
                 self.vip_live_dev_lbl.set_markup(
                     f"<b>{GLib.markup_escape_text(f'Gerät: {dev_name}')}</b>  "
-                    f"<span alpha='75%'>{GLib.markup_escape_text(f'({plat} · Code {code6} · Signatur geprüft ✓)')}</span>"
+                    f"<span alpha='75%'>{GLib.markup_escape_text(f'({plat} · Code {code6} · Signatur geprüft ✓{acct_hint})')}</span>"
                 )
                 sas_display = str(sas3.get("display") or "—")
                 self.vip_live_sas_lbl.set_markup(GLib.markup_escape_text(sas_display))
@@ -8899,6 +8925,7 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
                 labels = ["Neues VIP-Konto automatisch anlegen"]
                 contacts = load_admin_contacts_0600(vault_dir)
                 dir_data = getattr(self, "_last_directory_data", None) or {}
+                preselect_idx = 0
                 for u in (dir_data.get("users") or []):
                     if not isinstance(u, dict) or u.get("status") != "active":
                         continue
@@ -8908,11 +8935,27 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
                     c_lbl = str((contacts.get(uh) or {}).get("label") or u.get("local_label") or uh[:12])
                     act_devs = [d for d in (u.get("devices") or []) if isinstance(d, dict) and not d.get("is_revoked")]
                     oldest_did = str(act_devs[0].get("device_id") or "") if act_devs else ""
-                    item_lbl = f"★ VIP · {c_lbl} ({len(act_devs)} Gerät(e))"
+                    role_tag = "Admin" if str(u.get("role") or "") == "admin" else "★ VIP"
+                    item_lbl = f"{role_tag} · {c_lbl} ({len(act_devs)} Gerät(e))"
                     self._live_pairing_target_choices.append((uh, oldest_did, item_lbl))
                     labels.append(item_lbl)
+                    if ticket_target_uh and uh == ticket_target_uh:
+                        preselect_idx = len(labels) - 1
+                if ticket_target_uh and preselect_idx == 0:
+                    fallback_lbl = f"Angemeldetes Konto ({ticket_target_uh[:12]}…)"
+                    self._live_pairing_target_choices.append((ticket_target_uh, "", fallback_lbl))
+                    labels.append(fallback_lbl)
+                    preselect_idx = len(labels) - 1
                 self.vip_live_user_model = Gtk.StringList.new(labels)
                 self.vip_live_user_combo.set_model(self.vip_live_user_model)
+                self.vip_live_user_combo.set_selected(preselect_idx)
+                if hasattr(self, "vip_live_trusted_chk"):
+                    if plat == "android_tv":
+                        self.vip_live_trusted_chk.set_active(False)
+                        self.vip_live_trusted_chk.set_sensitive(False)
+                    else:
+                        self.vip_live_trusted_chk.set_sensitive(True)
+                        self.vip_live_trusted_chk.set_active(req_tier != "leaf")
                 self.vip_live_approve_btn.set_sensitive(status_str == "waiting")
                 self.vip_live_card_row.set_visible(True)
                 return False
@@ -8929,6 +8972,7 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
             return
         ticket = info.get("ticket") or {}
         code6 = str(ticket.get("ticket_code") or "").strip()
+        plat = str(ticket.get("platform") or "web").strip().lower()
         repo_dir = self.repo_dir_row.get_text().strip()
         vault_dir = self.vault_dir_row.get_text().strip()
         worker_url = self.worker_url_row.get_text().strip().rstrip("/")
@@ -8939,6 +8983,12 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
         oldest_did = ""
         if 0 <= sel_idx < len(self._live_pairing_target_choices):
             target_uh, oldest_did, _ = self._live_pairing_target_choices[sel_idx]
+        want_trusted = (
+            plat != "android_tv"
+            and hasattr(self, "vip_live_trusted_chk")
+            and bool(self.vip_live_trusted_chk.get_active())
+        )
+        effective_tier = "trusted" if want_trusted else "leaf"
         replace_old = bool(self.vip_live_replace_chk.get_active()) and bool(oldest_did)
         restore_escrow = bool(self.vip_live_escrow_chk.get_active())
 
@@ -8952,7 +9002,7 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
                 "--worker-url", worker_url,
                 "--vault-dir", vault_dir,
                 "--ticket-code", code6,
-                "--tier", "leaf",
+                "--tier", effective_tier,
             ]
             if target_uh:
                 argv.extend(["--target-user-hash", target_uh])
@@ -8962,14 +9012,27 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
                 argv.append("--restore-escrow")
             if r2_url.startswith("https://"):
                 argv.extend(["--r2-url", r2_url])
-            rc, _ = self._exec_sync_host(argv, repo_dir, log_output=False)
+            rc, out = self._exec_sync_host(argv, repo_dir, log_output=False)
             if rc != 0:
+                out_str = str(out or "")
+                if "ESCROW_NOT_FOUND" in out_str:
+                    return False, "Kein Treuhänder-Backup für dieses Konto vorhanden — deaktiviere „Treuhänder“ und gib das Gerät erneut frei."
+                if "DEVICE_ID_CONFLICT" in out_str:
+                    return False, "Geräte-ID gehört bereits einem anderen Konto — bitte im Browser lokale TelePort-Daten zurücksetzen und neuen Code erzeugen."
+                if "DEVICE_REVOKED" in out_str:
+                    return False, "Dieses Gerät wurde zuvor widerrufen — bitte im Browser/App zurücksetzen und neu koppeln."
+                if "TICKET_EXPIRED" in out_str or "TICKET_NOT_FOUND" in out_str:
+                    return False, "Ticket ist abgelaufen oder bereits eingelöst — bitte am Gerät einen neuen 6-Ziffern-Code erzeugen."
+                first_err = next((ln.strip() for ln in out_str.splitlines() if ln.strip()), "")
+                if first_err:
+                    return False, f"Freigabe fehlgeschlagen: {first_err[:140]}"
                 return False, "Freigabe fehlgeschlagen — prüfe ob das Ticket noch gültig ist."
             GLib.idle_add(self._clear_live_pairing_card)
             GLib.idle_add(self.vip_live_code_row.set_text, "")
             self._reload_devices_sync_and_render(repo_dir, worker_url, vault_dir)
+            tier_txt = " (inkl. PSK / Hauptgerät)" if effective_tier == "trusted" else ""
             extra = " (inkl. Treuhänder-Merkliste)" if restore_escrow else ""
-            return True, f"Gerät erfolgreich als ★ VIP freigegeben{extra}!"
+            return True, f"Gerät erfolgreich als ★ VIP freigegeben{tier_txt}{extra}!"
 
         self._run_background("Gerät als ★ VIP freigeben", task)
 

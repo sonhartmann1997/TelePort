@@ -3250,7 +3250,6 @@
         </svg>
         <span class="brand-text-wrap">Tele<span class="teleport-accent">Port</span></span>
       </span>
-      <span id="tpHeaderVipBadge" class="tp-header-vip-badge" style="display:none" title="VIP-Zugang aktiv">★ VIP</span>
       <div class="media-mode-switch-inline" id="mediaModeBanner">
         <button id="tabBtnMovies" class="media-mode-tab active-movie" tabindex="-1" aria-current="page" aria-disabled="true" onclick="switchType('m')" title="Filme (aktiv)">
           <span class="top-btn-icon"><svg class="ui-ico" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M7 4v16M17 4v16M3 8h4M3 16h4M17 8h4M17 16h4M7 12h10"/></svg></span><span class="top-btn-label">Filme</span>
@@ -3351,14 +3350,17 @@
     <div id="sidebarBackdrop" class="sidebar-backdrop" onclick="closeFilterSidebar()"></div>
     <aside id="filterSidebarDrawer" class="sidebar-drawer" aria-label="Filter & Einstellungen Sidebar">
       <div class="sidebar-header">
-        <span id="sidebarBrandLogo" class="brand-logo" tabindex="0" role="button" aria-label="TelePort – Zur Hauptseite" onclick="closeFilterSidebar();goHome()" onkeydown="if(event.key==='Enter'||event.key===' '){event.preventDefault();closeFilterSidebar();goHome();}" title="Zur Hauptseite (Startseite öffnen)">
-          <svg class="teleport-logo-svg" viewBox="0 0 28 28" fill="none" xmlns="http://www.w3.org/2000/svg">
-            <circle cx="14" cy="14" r="11.5" stroke="#0ea5e9" stroke-width="2.4" stroke-dasharray="18 5"/>
-            <circle cx="14" cy="14" r="7.5" stroke="#38bdf8" stroke-width="1.4" stroke-opacity="0.72"/>
-            <path d="M11.8 9.8L18.5 14L11.8 18.2V9.8Z" fill="#0ea5e9"/>
-          </svg>
-          <span>Tele<span class="teleport-accent">Port</span></span>
-        </span>
+        <div style="display:flex;align-items:center;gap:8px;min-width:0">
+          <span id="sidebarBrandLogo" class="brand-logo" tabindex="0" role="button" aria-label="TelePort – Zur Hauptseite" onclick="closeFilterSidebar();goHome()" onkeydown="if(event.key==='Enter'||event.key===' '){event.preventDefault();closeFilterSidebar();goHome();}" title="Zur Hauptseite (Startseite öffnen)">
+            <svg class="teleport-logo-svg" viewBox="0 0 28 28" fill="none" xmlns="http://www.w3.org/2000/svg">
+              <circle cx="14" cy="14" r="11.5" stroke="#0ea5e9" stroke-width="2.4" stroke-dasharray="18 5"/>
+              <circle cx="14" cy="14" r="7.5" stroke="#38bdf8" stroke-width="1.4" stroke-opacity="0.72"/>
+              <path d="M11.8 9.8L18.5 14L11.8 18.2V9.8Z" fill="#0ea5e9"/>
+            </svg>
+            <span>Tele<span class="teleport-accent">Port</span></span>
+          </span>
+          <span id="tpHeaderVipBadge" class="tp-header-vip-badge" style="display:none" title="VIP-Zugang aktiv">★ VIP</span>
+        </div>
         <div style="display:flex;align-items:center;gap:8px">
           <button id="sidebarHeaderResetBtn" class="btn danger" style="padding:4px 9px;font-size:11px;display:none" onclick="setDirectFilter('reset_all','','neutral')" title="Alle aktiven Filter zurücksetzen"><svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/></svg>Reset</button>
           <button type="button" id="sidebarHeaderCloseBtn" class="btn close-slate tp-close-btn" onclick="closeFilterSidebar()" title="Menü schließen (Esc)" aria-label="Menü schließen"><svg class="ui-ico tp-close-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg></button>

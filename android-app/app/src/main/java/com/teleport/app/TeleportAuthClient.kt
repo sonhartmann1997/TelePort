@@ -1194,32 +1194,69 @@ class TeleportAuthClient(
     )
 
     fun parseInviteBundleTpKey1(rawInput: String): DecodedInviteBundleTpKey1 {
-        var clean = rawInput.trim()
+        var clean = TeleportCryptoV2.stripInvisibleKeyChars(rawInput).trim()
         require(clean.isNotEmpty() && clean.length <= 4096) { "Ungültiger Einladungs-Code (TPKEY1)." }
 
-        val hashIdx = clean.indexOf('#')
-        if (hashIdx >= 0 && clean.substring(hashIdx).contains("tp_invite=")) {
-            val frag = clean.substring(hashIdx + 1)
-            val parsedUri = Uri.parse("https://localhost/?$frag")
-            val fromFrag = parsedUri.getQueryParameter("tp_invite")?.trim().orEmpty()
+        val tpInviteMatch = Regex("""(?:^|[#&?])tp_invite=([^\s&#]+)""", RegexOption.IGNORE_CASE).find(clean)
+        if (tpInviteMatch != null) {
+            val fromFrag = Uri.decode(tpInviteMatch.groupValues[1]).trim()
             if (fromFrag.isNotEmpty()) {
                 clean = fromFrag
             }
-        } else if (clean.startsWith("#TPKEY1:")) {
-            clean = clean.substring(1)
+        } else if (clean.contains("TPKEY1%3A", ignoreCase = true)) {
+            clean = Uri.decode(clean).trim()
         }
 
-        require(clean.startsWith("TPKEY1:")) { "Einladungs-Code muss mit 'TPKEY1:' beginnen." }
-        val payloadB64u = clean.substring("TPKEY1:".length).trim()
-        require(payloadB64u.isNotEmpty() && payloadB64u.length <= 2048) { "Ungültige TPKEY1-Nutzdatenlänge." }
+        val prefixMatch = Regex("""TPKEY1:""", RegexOption.IGNORE_CASE).find(clean)
+        require(prefixMatch != null) { "Einladungs-Code muss mit 'TPKEY1:' beginnen." }
+        val afterPrefix = clean.substring(prefixMatch.range.last + 1).trim()
 
-        val rawJsonBytes = TeleportCryptoV2.decodeBase64Url(payloadB64u)
-        val obj = try {
-            JSONObject(String(rawJsonBytes, Charsets.UTF_8))
-        } finally {
-            Arrays.fill(rawJsonBytes, 0.toByte())
+        // Try contiguous Base64URL token first, then pure Base64URL continuation lines (never swallows trailing chat prose)
+        val contiguousToken = Regex("""^[A-Za-z0-9_-]+""").find(afterPrefix)?.value.orEmpty()
+        val wrappedChunks = mutableListOf<String>()
+        if (contiguousToken.isNotEmpty()) {
+            val lines = afterPrefix.split(Regex("""\r?\n"""))
+            if (lines.size > 1 && lines[0].substring(contiguousToken.length).isBlank()) {
+                wrappedChunks.add(contiguousToken)
+                for (i in 1 until lines.size) {
+                    val ln = lines[i].trim()
+                    if (ln.isEmpty()) continue
+                    if (Regex("""^[A-Za-z0-9_-]+$""").matches(ln)) {
+                        wrappedChunks.add(ln)
+                    } else {
+                        break
+                    }
+                }
+            }
         }
+        val collapsedToken = wrappedChunks.joinToString("")
 
+        val candidates = linkedSetOf<String>()
+        if (contiguousToken.isNotEmpty() && contiguousToken.length <= 2048) candidates.add(contiguousToken)
+        if (collapsedToken.isNotEmpty() && collapsedToken.length <= 2048) candidates.add(collapsedToken)
+        require(candidates.isNotEmpty()) { "Ungültige TPKEY1-Nutzdatenlänge." }
+
+        var parsedObj: JSONObject? = null
+        var lastParseErr: Exception? = null
+        for (payloadB64u in candidates) {
+            try {
+                val rawJsonBytes = TeleportCryptoV2.decodeBase64Url(payloadB64u)
+                val obj = try {
+                    JSONObject(String(rawJsonBytes, Charsets.UTF_8))
+                } finally {
+                    Arrays.fill(rawJsonBytes, 0.toByte())
+                }
+                if (obj.optInt("v", 0) == 1) {
+                    parsedObj = obj
+                    break
+                }
+            } catch (e: Exception) {
+                lastParseErr = e
+            }
+        }
+        val obj = parsedObj ?: throw IllegalArgumentException(
+            lastParseErr?.message ?: "Ungültiger oder beschädigter TPKEY1-Code."
+        )
         require(obj.optInt("v", 0) == 1) { "Nicht unterstützte TPKEY1-Version." }
         val pskB64u = obj.optString("p", "").trim()
         val adminPubB64u = obj.optString("a", "").trim()
@@ -2392,11 +2429,15 @@ class TeleportAuthClient(
                 put("platform", platform)
                 put("device_tier", deviceTier)
             }
-            val request = Request.Builder()
+            val existingSessionToken = keystoreVault.getSessionToken()?.trim().orEmpty()
+            val reqBuilder = Request.Builder()
                 .url("$origin/api/v1/live-pairing/open")
                 .post(bodyJson.toString().toByteArray(Charsets.UTF_8).toRequestBody(JSON_MEDIA_TYPE))
                 .header("Accept", "application/json")
-                .build()
+            if (existingSessionToken.isNotEmpty()) {
+                reqBuilder.header("Authorization", "Bearer $existingSessionToken")
+            }
+            val request = reqBuilder.build()
             val rawResp = executeCancellableCall(request)
             val json = try {
                 if (rawResp.bodyText.trim().startsWith("{")) JSONObject(rawResp.bodyText) else null
@@ -2776,7 +2817,7 @@ class TeleportAuthClient(
         inviteIdHint: String? = null,
         allowTofuReplace: Boolean = false
     ): VipAccessRedeemResult = withContext(Dispatchers.IO) {
-        val trimmed = rawInput.trim()
+        val trimmed = TeleportCryptoV2.stripInvisibleKeyChars(rawInput).trim()
         require(trimmed.isNotEmpty()) { "Bitte gib einen gültigen VIP-Zugangscode oder Einladungslink ein." }
 
         // 1. Magic Link Fragment (#inv=... / #card=...)
@@ -2790,13 +2831,21 @@ class TeleportAuthClient(
             }
         }
 
-        // 2. Explicit VIP Club Card (`TPCARD1:...`)
-        if (trimmed.contains("TPCARD1:", ignoreCase = true)) {
-            return@withContext redeemClubCard(trimmed, serverUrl, allowTofuReplace)
+        // 2. Explicit VIP Club Card (`TPCARD1:...` or `cc_<id>.<secret>`, even embedded in chat text)
+        val cardMatch = Regex("""(?:TPCARD1:)?(cc_[a-zA-Z0-9_-]{4,60}\.[A-Za-z0-9_-]{16,128})""", RegexOption.IGNORE_CASE).find(trimmed)
+        if (cardMatch != null) {
+            return@withContext redeemClubCard("TPCARD1:${cardMatch.groupValues[1]}", serverUrl, allowTofuReplace)
+        }
+        val explicitCardMatch = Regex("""TPCARD1:[^\s]+""", RegexOption.IGNORE_CASE).find(trimmed)
+        if (explicitCardMatch != null) {
+            return@withContext redeemClubCard(explicitCardMatch.value, serverUrl, allowTofuReplace)
         }
 
-        // 3. Silent Legacy `TPKEY1:` fallback
-        if (trimmed.startsWith("TPKEY1:") || trimmed.startsWith("#TPKEY1:") || trimmed.contains("#TPKEY1:")) {
+        // 3. Silent Legacy `TPKEY1:` fallback (case-insensitive, URL-encoded, or `#tp_invite=`)
+        if (
+            Regex("""TPKEY1(?::|%3A)""", RegexOption.IGNORE_CASE).containsMatchIn(trimmed) ||
+            Regex("""(?:^|[#&?])tp_invite=""", RegexOption.IGNORE_CASE).containsMatchIn(trimmed)
+        ) {
             importInviteBundleAndBootstrap(
                 rawInput = trimmed,
                 serverUrl = serverUrl
@@ -2811,7 +2860,16 @@ class TeleportAuthClient(
             )
         }
 
-        // 4. `<invite_id>.<code16>` pair
+        // 4. `<invite_id>.<code16>` pair (even embedded in chat text)
+        val pairMatch = Regex("""\b([a-zA-Z0-9_-]{8,32})\.([A-Za-z0-9\u2010-\u2015\u2212-]{16,24})\b""").find(trimmed)
+        if (pairMatch != null) {
+            val left = pairMatch.groupValues[1]
+            val right = pairMatch.groupValues[2]
+            if (left.startsWith("cc_")) {
+                return@withContext redeemClubCard("TPCARD1:$left.$right", serverUrl, allowTofuReplace)
+            }
+            return@withContext redeemWelcomeInvite(left, right, serverUrl, allowTofuReplace)
+        }
         val dotIdx = trimmed.indexOf('.')
         if (dotIdx > 0 && dotIdx < trimmed.length - 1) {
             val left = trimmed.substring(0, dotIdx).trim()

@@ -2481,12 +2481,25 @@ object TeleportCryptoV2 {
         return decodeUtf8Strict(out.toByteArray())
     }
 
+    fun stripInvisibleKeyChars(raw: String?): String {
+        if (raw.isNullOrEmpty()) return ""
+        return raw
+            .replace(Regex("""[\u200B-\u200F\u202A-\u202E\u2060\uFEFF]"""), "")
+            .replace('\u00A0', ' ')
+    }
+
     fun parseMagicLinkFragment(rawUrlOrFragment: String?): PendingMagicLink? {
         if (rawUrlOrFragment.isNullOrBlank()) return null
-        val trimmed = rawUrlOrFragment.trim()
+        val trimmed = stripInvisibleKeyChars(rawUrlOrFragment).trim()
+        // Extract URL/fragment token cleanly even when embedded inside a pasted chat message
+        val urlTokenMatch = Regex("""https?://[^\s]+#(?:inv|card)=[^\s]+""", RegexOption.IGNORE_CASE).find(trimmed)
+        val fragTokenMatch = Regex("""#?(?:inv|card)=[^\s]+""", RegexOption.IGNORE_CASE).find(trimmed)
+        val candidate = (urlTokenMatch?.value ?: fragTokenMatch?.value ?: trimmed.lineSequence().firstOrNull().orEmpty()).trim()
+        if (candidate.isBlank()) return null
+
         val originHint = try {
-            val hashIdx = trimmed.indexOf('#')
-            val base = if (hashIdx >= 0) trimmed.substring(0, hashIdx) else trimmed
+            val hashIdx = candidate.indexOf('#')
+            val base = if (hashIdx >= 0) candidate.substring(0, hashIdx) else candidate
             if (base.startsWith("https://", ignoreCase = true)) {
                 val u = URI(base)
                 if (!u.host.isNullOrBlank()) {
@@ -2498,8 +2511,9 @@ object TeleportCryptoV2 {
             null
         }
         val frag = when {
-            trimmed.contains('#') -> trimmed.substringAfter('#')
-            trimmed.startsWith("inv=") || trimmed.startsWith("card=") -> trimmed
+            candidate.contains('#') -> candidate.substringAfter('#').split(Regex("""\s+"""), limit = 2)[0]
+            candidate.startsWith("inv=", ignoreCase = true) || candidate.startsWith("card=", ignoreCase = true) ->
+                candidate.split(Regex("""\s+"""), limit = 2)[0]
             else -> return null
         }
         val cardVal = extractFragmentParam(frag, "card")

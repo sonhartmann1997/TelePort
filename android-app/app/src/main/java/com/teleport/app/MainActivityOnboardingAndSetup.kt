@@ -758,6 +758,7 @@ internal fun MainActivity.showNativeSasPairingOverlay(
     }
 
     var inviteCodeBtnRef: Button? = null
+    var liveCodeBtnRef: Button? = null
     if (isTv) {
         btnRow.addView(refreshCodeBtn)
         btnRow.addView(spaceView(dp(10)))
@@ -765,11 +766,20 @@ internal fun MainActivity.showNativeSasPairingOverlay(
         btnRow.addView(spaceView(dp(10)))
         btnRow.addView(skipOrCloseBtn)
     } else {
+        val liveCodeBtn = createCinemaButton("6-stelligen Live-Code (Setup Studio)", primary = false) {
+            showNativeTvLivePairingOverlay(
+                origin = origin,
+                autoAdvanceToTdlibQr = autoAdvanceToTdlibQr,
+                autoAdvanceToInitialSync = autoAdvanceToInitialSync
+            )
+        }
         val inviteCodeBtn = createCinemaButton("Einladungs-Code (TPKEY1) eingeben", primary = false) {
             showNativeInviteCodeDialog(preferredOrigin = origin)
         }
+        liveCodeBtnRef = liveCodeBtn
         inviteCodeBtnRef = inviteCodeBtn
         btnRow.addView(refreshCodeBtn, fullWidthLp(0))
+        btnRow.addView(liveCodeBtn, fullWidthLp(dp(10)))
         btnRow.addView(inviteCodeBtn, fullWidthLp(dp(10)))
         btnRow.addView(backToStep1Btn, fullWidthLp(dp(10)))
         btnRow.addView(skipOrCloseBtn, fullWidthLp(dp(10)))
@@ -790,6 +800,7 @@ internal fun MainActivity.showNativeSasPairingOverlay(
                 add(pairingOfflineBtn)
                 add(pairingByoBtn)
                 add(refreshCodeBtn)
+                liveCodeBtnRef?.let { add(it) }
                 inviteCodeBtnRef?.let { add(it) }
                 add(backToStep1Btn)
                 add(skipOrCloseBtn)
@@ -939,8 +950,9 @@ internal fun MainActivity.showNativeTvLivePairingOverlay(
     updateKeepScreenOnFlag()
     updateStatusBarVisibility()
 
-    val tvOverscanV = (resources.displayMetrics.heightPixels * 0.05f).toInt().coerceAtLeast(dp(24))
-    val tvOverscanH = (resources.displayMetrics.widthPixels * 0.05f).toInt().coerceAtLeast(dp(28))
+    val isTv = ServerConfigStore.isTvPlatform(platformName)
+    val tvOverscanV = if (isTv) (resources.displayMetrics.heightPixels * 0.05f).toInt().coerceAtLeast(dp(24)) else dp(16)
+    val tvOverscanH = if (isTv) (resources.displayMetrics.widthPixels * 0.05f).toInt().coerceAtLeast(dp(28)) else dp(16)
     val outer = LinearLayout(this).apply {
         orientation = LinearLayout.VERTICAL
         gravity = Gravity.CENTER
@@ -958,9 +970,9 @@ internal fun MainActivity.showNativeTvLivePairingOverlay(
             cornerRadius = dp(20).toFloat()
             setStroke(dp(2), Color.parseColor("#38BDF8"))
         }
-        setPadding(dp(28), dp(22), dp(28), dp(22))
+        setPadding(dp(if (isTv) 28 else 18), dp(22), dp(if (isTv) 28 else 18), dp(22))
         layoutParams = LinearLayout.LayoutParams(
-            minOf(dp(860), (resources.displayMetrics.widthPixels * 0.90f).toInt()),
+            if (isTv) minOf(dp(860), (resources.displayMetrics.widthPixels * 0.90f).toInt()) else LinearLayout.LayoutParams.MATCH_PARENT,
             LinearLayout.LayoutParams.WRAP_CONTENT
         )
     }
@@ -968,7 +980,7 @@ internal fun MainActivity.showNativeTvLivePairingOverlay(
     val threeStepHeader = buildOnboardingThreeStepHeader(activeStep = 2)
 
     val vipBadgeHeader = TextView(this).apply {
-        text = "★ VIP-Kino koppeln"
+        text = if (isTv) "★ VIP-Kino koppeln" else "★ 6-stellige Freigabe (Setup Studio)"
         setTextColor(Color.parseColor("#FBBF24"))
         textSize = 18f
         typeface = Typeface.DEFAULT_BOLD
@@ -976,28 +988,37 @@ internal fun MainActivity.showNativeTvLivePairingOverlay(
     }
 
     val splitRow = LinearLayout(this).apply {
-        orientation = LinearLayout.HORIZONTAL
+        orientation = if (isTv) LinearLayout.HORIZONTAL else LinearLayout.VERTICAL
         gravity = Gravity.CENTER_VERTICAL
         background = GradientDrawable().apply {
             setColor(Color.parseColor("#060A14"))
             cornerRadius = dp(16).toFloat()
             setStroke(dp(1), Color.parseColor("#1E3A8A"))
         }
-        setPadding(dp(24), dp(20), dp(24), dp(20))
+        setPadding(dp(if (isTv) 24 else 16), dp(20), dp(if (isTv) 24 else 16), dp(20))
     }
 
     val leftCol = LinearLayout(this).apply {
         orientation = LinearLayout.VERTICAL
         gravity = Gravity.CENTER_VERTICAL
-        layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
-            rightMargin = dp(24)
+        layoutParams = if (isTv) {
+            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                rightMargin = dp(24)
+            }
+        } else {
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                bottomMargin = dp(16)
+            }
         }
     }
 
     val digitsView = TextView(this).apply {
         text = "··· ···"
         setTextColor(Color.WHITE)
-        textSize = 52f
+        textSize = if (isTv) 52f else 38f
         typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
         letterSpacing = 0.12f
         gravity = Gravity.CENTER
@@ -1012,7 +1033,7 @@ internal fun MainActivity.showNativeTvLivePairingOverlay(
     val sas3View = TextView(this).apply {
         text = "Sicherheits-Symbole werden erzeugt …"
         setTextColor(Color.WHITE)
-        textSize = 24f
+        textSize = if (isTv) 24f else 18f
         typeface = Typeface.DEFAULT_BOLD
         gravity = Gravity.CENTER
         background = GradientDrawable().apply {
@@ -1032,7 +1053,7 @@ internal fun MainActivity.showNativeTvLivePairingOverlay(
     val statusHintView = TextView(this).apply {
         text = "Verbinde mit deinem Kino-Server …"
         setTextColor(Color.parseColor("#38BDF8"))
-        textSize = 15f
+        textSize = if (isTv) 15f else 14f
         setPadding(0, dp(12), 0, 0)
     }
 
@@ -1043,32 +1064,47 @@ internal fun MainActivity.showNativeTvLivePairingOverlay(
     val qrImageView = ImageView(this).apply {
         setBackgroundColor(Color.WHITE)
         setPadding(dp(10), dp(10), dp(10), dp(10))
-        layoutParams = LinearLayout.LayoutParams(dp(220), dp(220))
+        layoutParams = LinearLayout.LayoutParams(dp(if (isTv) 220 else 180), dp(if (isTv) 220 else 180)).apply {
+            if (!isTv) gravity = Gravity.CENTER_HORIZONTAL
+        }
     }
 
     splitRow.addView(leftCol)
     splitRow.addView(qrImageView)
 
     val calmBottomSentence = TextView(this).apply {
-        text = "Sag diese 6 Zahlen kurz durch — danach startet dein ★ VIP-Kino automatisch"
+        text = if (isTv) {
+            "Sag diese 6 Zahlen kurz durch — danach startet dein ★ VIP-Kino automatisch"
+        } else {
+            "Gib diese 6 Zahlen im Setup Studio ein & vergleiche die 3 Symbole — klappt komplett ohne PSK"
+        }
         setTextColor(Color.parseColor("#E2E8F0"))
-        textSize = 18f
+        textSize = if (isTv) 18f else 15f
         typeface = Typeface.DEFAULT_BOLD
         gravity = Gravity.CENTER
         setPadding(0, dp(16), 0, dp(16))
     }
 
     val btnRow = LinearLayout(this).apply {
-        orientation = LinearLayout.HORIZONTAL
+        orientation = if (isTv) LinearLayout.HORIZONTAL else LinearLayout.VERTICAL
         gravity = Gravity.CENTER
     }
     val btnLp = {
-        LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.WRAP_CONTENT,
-            LinearLayout.LayoutParams.WRAP_CONTENT
-        ).apply {
-            leftMargin = dp(8)
-            rightMargin = dp(8)
+        if (isTv) {
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                leftMargin = dp(8)
+                rightMargin = dp(8)
+            }
+        } else {
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                topMargin = dp(8)
+            }
         }
     }
 
@@ -1095,7 +1131,11 @@ internal fun MainActivity.showNativeTvLivePairingOverlay(
     }
 
     val tvButtons = listOf(refreshCodeBtn, phoneQrFallbackBtn, serverStepBtn, cancelBtn)
-    chainHorizontalFocusOrder(tvButtons)
+    if (isTv) {
+        chainHorizontalFocusOrder(tvButtons)
+    } else {
+        chainVerticalFocusOrder(tvButtons)
+    }
     tvButtons.forEach { btnRow.addView(it, btnLp()) }
 
     card.addView(threeStepHeader)
@@ -1290,17 +1330,58 @@ internal fun MainActivity.showNativeInviteCodeDialog(preferredOrigin: String? = 
         ).show()
         return
     }
+    val detectedHint = TextView(this).apply {
+        textSize = 12f
+        setTextColor(0xFF34D399.toInt())
+        visibility = android.view.View.GONE
+        setPadding(dp(4), dp(6), dp(4), 0)
+    }
+    fun updateDetectedHint(raw: String) {
+        val clean = raw.trim()
+        val label = when {
+            clean.isEmpty() -> ""
+            TeleportCryptoV2.parseMagicLinkFragment(clean)?.kind == "club_card" -> "✓ VIP-Clubkarte erkannt"
+            TeleportCryptoV2.parseMagicLinkFragment(clean) != null -> "✓ VIP-Einladungslink erkannt"
+            clean.contains("TPCARD1:", ignoreCase = true) || Regex("""cc_[a-zA-Z0-9_-]{4,60}\.""").containsMatchIn(clean) ->
+                "✓ VIP-Clubkarte erkannt"
+            Regex("""TPKEY1(?::|%3A)|tp_invite=""", RegexOption.IGNORE_CASE).containsMatchIn(clean) ->
+                "✓ Sicherheits-Code (TPKEY1) erkannt"
+            Regex("""\b[a-zA-Z0-9_-]{8,32}\.[A-Za-z0-9\u2010-\u2015\u2212-]{16,24}\b""").containsMatchIn(clean) ->
+                "✓ VIP-Zugangscode mit Einladungs-ID erkannt"
+            else -> ""
+        }
+        if (label.isNotEmpty()) {
+            detectedHint.text = label
+            detectedHint.visibility = android.view.View.VISIBLE
+        } else {
+            detectedHint.text = ""
+            detectedHint.visibility = android.view.View.GONE
+        }
+    }
     val input = EditText(this).apply {
-        hint = "Einladungslink, VIP-Zugangscode oder Clubkarte"
+        hint = "Einladungslink, VIP-Zugangscode, Clubkarte oder TPKEY1"
         inputType = android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD
         setSingleLine(false)
         maxLines = 4
-        setPadding(dp(16), dp(12), dp(16), dp(12))
+        setPadding(dp(12), dp(12), dp(12), dp(12))
+        addTextChangedListener(object : android.text.TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {
+                updateDetectedHint(s?.toString().orEmpty())
+            }
+            override fun afterTextChanged(s: android.text.Editable?) {}
+        })
+    }
+    val container = LinearLayout(this).apply {
+        orientation = LinearLayout.VERTICAL
+        setPadding(dp(18), dp(8), dp(18), dp(4))
+        addView(input)
+        addView(detectedHint)
     }
     val dialog = AlertDialog.Builder(this)
         .setTitle("★ VIP-Zugang aktivieren")
-        .setMessage("Füge deinen persönlichen Einladungslink, Zugangscode oder deine VIP-Clubkarte ein. Dein Zugang wird sicher im geschützten Gerätespeicher abgelegt.")
-        .setView(input)
+        .setMessage("Füge deinen persönlichen Einladungslink, Zugangscode, deine VIP-Clubkarte oder deinen TPKEY1-Code ein. Das Format wird automatisch erkannt und sicher im geschützten Gerätespeicher abgelegt.")
+        .setView(container)
         .setPositiveButton("Mein VIP-Kino jetzt starten") { _, _ ->
             val rawCode = input.text?.toString()?.trim().orEmpty()
             input.text?.clear()
@@ -1355,8 +1436,24 @@ internal fun MainActivity.showNativeInviteCodeDialog(preferredOrigin: String? = 
                 }
             }
         }
-        .setNegativeButton("Abbrechen", null)
+        .setNeutralButton("Aus Zwischenablage", null)
+        .setNegativeButton("Abbrechen") { _, _ ->
+            input.text?.clear()
+        }
         .create()
+    dialog.setOnShowListener {
+        dialog.getButton(AlertDialog.BUTTON_NEUTRAL)?.setOnClickListener {
+            val cm = getSystemService(android.content.Context.CLIPBOARD_SERVICE) as? android.content.ClipboardManager
+            val clipText = cm?.primaryClip?.getItemAt(0)?.coerceToText(this)?.toString()?.trim().orEmpty()
+            if (clipText.isNotEmpty()) {
+                input.setText(clipText)
+                input.setSelection(clipText.length)
+                updateDetectedHint(clipText)
+            } else {
+                Toast.makeText(this, "Zwischenablage ist leer.", Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
     dialog.window?.addFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE)
     dialog.show()
 }
@@ -1367,7 +1464,10 @@ internal fun MainActivity.showNativeInviteCodeDialog(preferredOrigin: String? = 
  * verifying `TP_ENC_BIND` + 5-char SAS code, and transmitting `0x02` Leaf envelopes (plus optional
  * E2EE BYO Telegram API credentials — TV stays strictly Leaf `0x01`, NEVER receives `user_psk`!).
  */
-internal fun MainActivity.showNativeApprovePairingDialog(preferredOrigin: String? = null) {
+internal fun MainActivity.showNativeApprovePairingDialog(
+    preferredOrigin: String? = null,
+    initialPairingLink: String? = null
+) {
     if (isTvPlatform()) {
         Toast.makeText(
             this,
@@ -1416,6 +1516,11 @@ internal fun MainActivity.showNativeApprovePairingDialog(preferredOrigin: String
             setSingleLine(false)
             maxLines = 4
             setPadding(dp(16), dp(12), dp(16), dp(12))
+            val prefill = initialPairingLink?.trim().orEmpty()
+            if (prefill.isNotEmpty()) {
+                setText(prefill)
+                setSelection(prefill.length)
+            }
         }
         val dialog = AlertDialog.Builder(this@showNativeApprovePairingDialog)
             .setTitle("TV / 2. Gerät freigeben (V1.4)")
@@ -1529,8 +1634,9 @@ internal fun MainActivity.showNativeApprovePairingDialog(preferredOrigin: String
                                 }
                                 setPadding(dp(12), dp(10), dp(12), dp(10))
                             }
+                            val targetDevLabel = if (lookup.platform == "android_tv") "TV" else "2. Gerät"
                             val cb = CheckBox(this@showNativeApprovePairingDialog).apply {
-                                text = "Eigene Telegram API-Daten an TV übertragen"
+                                text = "Eigene Telegram API-Daten an $targetDevLabel übertragen"
                                 isChecked = true
                                 isFocusable = true
                                 setTextColor(Color.WHITE)
@@ -1540,7 +1646,7 @@ internal fun MainActivity.showNativeApprovePairingDialog(preferredOrigin: String
                                 minimumHeight = dp(48)
                             }
                             val cbSub = TextView(this@showNativeApprovePairingDialog).apply {
-                                text = "Überträgt API-ID & API-Hash Ende-zu-Ende verschlüsselt (0x02), damit du am TV keinen 32-stelligen Hex-Hash tippen musst. TV bleibt strikt Leaf 0x01 (niemals user_psk)."
+                                text = "Überträgt API-ID & API-Hash Ende-zu-Ende verschlüsselt (0x02), damit du sie am $targetDevLabel nicht erneut tippen musst. Das $targetDevLabel bleibt strikt Leaf 0x01 (niemals user_psk)."
                                 setTextColor(Color.parseColor("#94A3B8"))
                                 textSize = 12f
                                 setPadding(dp(32), dp(2), 0, 0)

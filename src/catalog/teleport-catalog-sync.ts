@@ -1211,6 +1211,32 @@ class CatalogIdbStorage {
   }
 
   /**
+   * Account-Switch Protection: Clears ONLY `watch_progress` and `watchlist` (never touches `media_catalog`).
+   */
+  public async clearUserStateOnly(): Promise<void> {
+    this.ramProgress.clear();
+    this.ramWatchlist.clear();
+    const db = await this.open();
+    if (!db) return;
+    return new Promise((resolve) => {
+      try {
+        const storeNames = [
+          CATALOG_IDB_STORES.WATCH_PROGRESS,
+          CATALOG_IDB_STORES.WATCHLIST,
+        ];
+        const tx = db.transaction(storeNames, 'readwrite');
+        for (const name of storeNames) {
+          tx.objectStore(name).clear();
+        }
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => resolve();
+      } catch (_err) {
+        resolve();
+      }
+    });
+  }
+
+  /**
    * Explicit Logout Wipe: Clears catalog, watch progress, watchlist, and sync cursors
    * so no decrypted titles or personal user state remain accessible after sign-out.
    */
@@ -4899,8 +4925,33 @@ export class TelePortCatalogSyncEngine {
       return { ok: false, progressMerged: 0, watchlistMerged: 0 };
     }
 
-    const cursorRev = Number(await this.getMetaValue<number>('user_state_cursor_rev', 0));
-    const savedEtag = String(await this.getMetaValue<string>('user_state_etag', ''));
+    const savedStateUserHash = String(await this.getMetaValue<string>('user_state_user_hash', '')).trim();
+    let cursorRev = Number(await this.getMetaValue<number>('user_state_cursor_rev', 0));
+    let savedEtag = String(await this.getMetaValue<string>('user_state_etag', ''));
+
+    // Account switch guard: never bleed watch_progress/watchlist or cursors across different user_hash accounts.
+    if (savedStateUserHash && savedStateUserHash !== userHash) {
+      this.progressMap.clear();
+      this.watchlistMap.clear();
+      this.lastLocalProgressWriteMs.clear();
+      await this.storage.clearUserStateOnly();
+      cursorRev = 0;
+      savedEtag = '';
+      await this.setMetaValue('user_state_cursor_rev', 0);
+      await this.setMetaValue('user_state_etag', '');
+      await this.setMetaValue('user_state_user_hash', userHash);
+      this.emitProgressUpdatedEvent();
+      this.emitWatchlistUpdatedEvent();
+    } else if (!savedStateUserHash) {
+      await this.setMetaValue('user_state_user_hash', userHash);
+    }
+
+    // Fresh pairing / empty local state guard: if forced while local progress & watchlist are empty,
+    // bypass any stale cursor/ETag so the complete Android/server state is guaranteed to be downloaded.
+    if (force && this.progressMap.size === 0 && this.watchlistMap.size === 0) {
+      cursorRev = 0;
+      savedEtag = '';
+    }
 
     const res = await executeWithExponentialBackoff(() =>
       this.keyring.fetchWithKeyringAuth(
@@ -5109,6 +5160,7 @@ export class TelePortCatalogSyncEngine {
     }
 
     const nextCursor = Number(data.latest_revision_id ?? data.cursor_rev ?? maxRev);
+    await this.setMetaValue('user_state_user_hash', userHash);
     await this.setMetaValue('user_state_cursor_rev', Math.max(cursorRev, nextCursor));
     const etag = res.headers.get('ETag');
     if (etag) {
