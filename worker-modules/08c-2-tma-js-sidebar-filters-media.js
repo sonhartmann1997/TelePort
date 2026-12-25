@@ -894,6 +894,124 @@
           }
           refreshTeleportStatusAmpelBannerClient();
         };
+        const _prevTpOnNativePaired = window.__tpOnNativePaired;
+        window.__tpOnNativePaired = function() {
+          if (typeof _prevTpOnNativePaired === "function") {
+            try { _prevTpOnNativePaired(); } catch (_e) {}
+          }
+          if (typeof closeTeleportV1KeyringModalClient === "function") {
+            try { closeTeleportV1KeyringModalClient(false); } catch (_e) {}
+          }
+          if (typeof syncDeviceOnboardingAutoCheckClient === "function") {
+            try { syncDeviceOnboardingAutoCheckClient(); } catch (_e) {}
+          }
+          if (typeof rerenderMountedTgApiCredsCardsClient === "function") {
+            try { rerenderMountedTgApiCredsCardsClient(); } catch (_e) {}
+          }
+          if (typeof refreshDirectPlayButtonsApiKeyStateClient === "function") {
+            try { refreshDirectPlayButtonsApiKeyStateClient(); } catch (_e) {}
+          }
+          refreshTeleportStatusAmpelBannerClient();
+          if (typeof showHudToast === "function") {
+            try { showHudToast("✅ Gerät gekoppelt – Mediathek wird aktualisiert…"); } catch (_e) {}
+          }
+        };
+        const _prevTpOnCatalogSynced = window.__tpOnCatalogSynced;
+        window.__tpOnCatalogSynced = function(totalCatalogCount) {
+          if (typeof _prevTpOnCatalogSynced === "function") {
+            try { _prevTpOnCatalogSynced(totalCatalogCount); } catch (_e) {}
+          }
+          if (typeof updateSyncBadge === "function") {
+            try { updateSyncBadge(); } catch (_e) {}
+          }
+          refreshTeleportStatusAmpelBannerClient();
+          if (
+            state &&
+            state.currentView === "discover" &&
+            typeof loadDiscover === "function" &&
+            Number(totalCatalogCount || 0) > 0
+          ) {
+            const hasRenderedCards = Boolean(document.querySelector("#resultsGridContainer .card, #discoverGrid .card, #catalogGrid .card, .media-card"));
+            const hasMountedVipEmpty = Boolean(document.getElementById("tpVipEmptyLibraryCard"));
+            if (!hasRenderedCards || hasMountedVipEmpty) {
+              try { loadDiscover(state.type, state.genreId, state.mode, state.sort); } catch (_de) {}
+            }
+          }
+          if (typeof window.renderQuickFilterPillsBarClient === "function") {
+            try { window.renderQuickFilterPillsBarClient(); } catch (_qfe) {}
+          }
+          if (typeof window.mountContinueWatchingRowClient === "function") {
+            try { window.mountContinueWatchingRowClient(); } catch (_cwe) {}
+          }
+          if (typeof syncWishlistFromTelePortV1Client === "function") {
+            try { syncWishlistFromTelePortV1Client(); } catch (_e) {}
+          }
+        };
+        const _prevTpOnNativeProgressUpdated = window.__tpOnNativeProgressUpdated;
+        window.__tpOnNativeProgressUpdated = function(progressPayload) {
+          if (typeof _prevTpOnNativeProgressUpdated === "function") {
+            try { _prevTpOnNativeProgressUpdated(progressPayload); } catch (_e) {}
+          }
+          let parsed = null;
+          if (progressPayload && typeof progressPayload === "object") {
+            parsed = progressPayload;
+          } else if (typeof progressPayload === "string" && progressPayload.trim()) {
+            try { parsed = JSON.parse(progressPayload); } catch (_pe) {}
+          }
+          if (
+            parsed &&
+            window.TelePortCatalog &&
+            typeof window.TelePortCatalog.applyNativeWatchProgressUpdate === "function"
+          ) {
+            try { void window.TelePortCatalog.applyNativeWatchProgressUpdate(parsed); } catch (_ae) {}
+          } else {
+            try {
+              window.dispatchEvent(new CustomEvent("tp:v1-progress-updated", { detail: parsed || {} }));
+            } catch (_evErr) {}
+          }
+          if (typeof window.mountContinueWatchingRowClient === "function") {
+            try { window.mountContinueWatchingRowClient(); } catch (_cwe) {}
+          }
+        };
+        const _prevTpOnNativeSafVideoSelected = window.__tpOnNativeSafVideoSelected;
+        window.__tpOnNativeSafVideoSelected = function(uriStr) {
+          if (typeof _prevTpOnNativeSafVideoSelected === "function") {
+            try { _prevTpOnNativeSafVideoSelected(uriStr); } catch (_e) {}
+          }
+          const cleanUri = String(uriStr || "").trim();
+          window.__tpLastNativeSafVideoUri = cleanUri;
+          try {
+            window.dispatchEvent(new CustomEvent("tp:native-saf-video-selected", { detail: { uri: cleanUri } }));
+          } catch (_e) {}
+          if (cleanUri && typeof showHudToast === "function") {
+            try { showHudToast("🎬 Lokale Video-Datei für Upload ausgewählt."); } catch (_e) {}
+          }
+        };
+        const _prevTpOnNativeModeBMirrorResult = window.__tpOnNativeModeBMirrorResult;
+        window.__tpOnNativeModeBMirrorResult = function(resultPayload) {
+          if (typeof _prevTpOnNativeModeBMirrorResult === "function") {
+            try { _prevTpOnNativeModeBMirrorResult(resultPayload); } catch (_e) {}
+          }
+          let parsed = null;
+          if (resultPayload && typeof resultPayload === "object") {
+            parsed = resultPayload;
+          } else if (typeof resultPayload === "string" && resultPayload.trim()) {
+            try { parsed = JSON.parse(resultPayload); } catch (_pe) {}
+          }
+          try {
+            window.dispatchEvent(new CustomEvent("tp:native-mode-b-mirror-result", { detail: parsed || {} }));
+          } catch (_e) {}
+          if (typeof showHudToast === "function") {
+            try {
+              if (parsed && parsed.ok) {
+                showHudToast("✅ Modus-B Cloud-Spiegelung gestartet.");
+              } else {
+                const errMsg = String((parsed && (parsed.error || parsed.message)) || "Unbekannter Fehler").slice(0, 120);
+                showHudToast("⚠️ Modus-B Fehler: " + errMsg);
+              }
+            } catch (_e) {}
+          }
+        };
         setTimeout(() => {
           try { refreshTeleportStatusAmpelBannerClient(); } catch (_e) {}
         }, 1200);

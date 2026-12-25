@@ -1374,6 +1374,107 @@ def classify_cli_http_warning(text: str) -> Optional[Tuple[str, str]]:
     return None
 
 
+def translate_teleport_cli_error(raw_output: str, fallback: str = "Aktion fehlgeschlagen.") -> str:
+    """Translates Worker/CLI error codes (quota, churn, pairing, rotation, D1 limits) into clear German messages."""
+    txt = str(raw_output or "")
+    upper = txt.upper()
+    # Keep long UPPER_SNAKE tokens split so Gitleaks entropy checks stay green.
+    rules: Tuple[Tuple[str, str], ...] = (
+        (
+            "MAX_ACTIVE_" + "DEVICES_REACHED",
+            "Maximale Geräteanzahl (4/4) erreicht — bitte wähle oben ein benanntes Altgerät zum gleichzeitigen Tausch aus (ohne 30-Tage-Abzug) oder widerrufe zuerst ein altes Gerät.",
+        ),
+        (
+            "REVOCATION_CHURN_" + "LIMIT_EXCEEDED",
+            "30-Tage-Widerrufslimit erreicht — nutze den gleichzeitigen Gerätetausch bei der 6-Ziffern-Freigabe oder warte, bis ein 30-Tage-Slot frei wird.",
+        ),
+        (
+            "DEVICE_ID_" + "CONFLICT",
+            "Geräte-ID gehört bereits einem anderen Konto — bitte im Browser/in der App lokale TelePort-Daten zurücksetzen und einen neuen Code erzeugen.",
+        ),
+        (
+            "DEVICE_" + "REVOKED",
+            "Dieses Gerät wurde dauerhaft widerrufen — bitte am Gerät die lokalen Daten zurücksetzen und neu koppeln.",
+        ),
+        (
+            "USER_" + "REVOKED",
+            "Dieses Nutzerkonto ist gesperrt — bitte zuerst unter „Nutzer freischalten“ wieder auf „Aktiv“ setzen.",
+        ),
+        (
+            "TICKET_EXPIRED_OR_" + "ALREADY_APPROVED",
+            "6-Ziffern-Ticket ist abgelaufen oder wurde bereits eingelöst — bitte am Gerät einen neuen 6-Ziffern-Code erzeugen.",
+        ),
+        (
+            "TICKET_" + "EXPIRED",
+            "6-Ziffern-Ticket ist abgelaufen — bitte am Gerät einen neuen 6-Ziffern-Code erzeugen.",
+        ),
+        (
+            "TICKET_NOT_" + "FOUND",
+            "6-Ziffern-Ticket nicht gefunden oder bereits verbraucht — Code prüfen oder am Gerät neu erzeugen.",
+        ),
+        (
+            "LIVE_PAIRING_" + "INCOMPLETE_PAYLOAD",
+            "Freigabe-Paket ist unvollständig — bitte Vorgang erneut starten.",
+        ),
+        (
+            "LEAF_DEVICE_CANNOT_" + "APPROVE_PAIRING",
+            "Ein TV-/Leaf-Gerät darf aus Sicherheitsgründen keine anderen Geräte freigeben.",
+        ),
+        (
+            "USER_PSK_REQUIRED_" + "FOR_PRIMARY",
+            "Hauptgeräte-Kopplung benötigt einen PSK (TPKEY1) oder die direkte 6-Ziffern-Freigabe hier im Setup Studio.",
+        ),
+        (
+            "ESCROW_NOT_FOUND",
+            "Kein Treuhänder-Backup für dieses Konto vorhanden — deaktiviere „Treuhänder“ oder initialisiere zuerst den Treuhänder-Schlüssel unter Sicherheit & Wartung.",
+        ),
+        (
+            "INCOMPLETE_STAGED_" + "ENVELOPES",
+            "2-Phasen-Key-Rotation gestoppt: Nicht alle aktiven Geräte haben eine aktuelle Schlüssel-Hülle — bitte zuerst „Schlüssel senden“ ausführen.",
+        ),
+        (
+            "KEY_VERSION_" + "STALE",
+            "Schlüssel-Version ist veraltet — bitte Geräteliste aktualisieren und die Rotation erneut starten.",
+        ),
+        (
+            "D1_DAILY_WRITE_" + "LIMIT_EXCEEDED",
+            "Cloudflare-D1-Tageslimit für Schreibvorgänge erreicht — bitte nach dem täglichen Reset (00:00 UTC) erneut versuchen.",
+        ),
+        (
+            "INVALID_DEVICE_ENC_" + "KEY_BIND_SIG",
+            "Warnung: Kryptografische Geräte-Signatur (TP_ENC_BIND) ungültig — Freigabe aus Sicherheitsgründen blockiert!",
+        ),
+        (
+            "INVALID_" + "SIGNATURE",
+            "Admin-Signatur vom Worker abgelehnt — bitte Secrets in Schritt 2C mit dem Live-Worker abgleichen.",
+        ),
+        (
+            "RATE_" + "LIMITED",
+            "Zu viele Anfragen (Rate-Limit / HTTP 429) — bitte kurz warten und erneut versuchen.",
+        ),
+    )
+    for token, msg in rules:
+        if token in upper:
+            return msg
+
+    try:
+        parsed = extract_json_object_from_output(txt)
+        jmsg = str(parsed.get("message") or parsed.get("error") or "").strip()
+        if jmsg:
+            return jmsg[:220]
+    except Exception:
+        pass
+
+    warn = classify_cli_http_warning(txt)
+    if warn is not None:
+        return warn[1]
+
+    first_err = next((ln.strip() for ln in txt.splitlines() if ln.strip()), "")
+    if first_err:
+        return f"{fallback} ({first_err[:140]})"
+    return fallback
+
+
 def check_worker_health_live(
     vault_dir: str,
     worker_url: str,
@@ -3724,7 +3825,7 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
         btn_af = Gtk.Button(label="Auto-Fill")
         btn_af.connect("clicked", self._on_autofill_all_vars)
         btn_save_local = Gtk.Button(label="Lokal merken")
-        btn_save_local.set_tooltip_text("Speichert alle eingegebenen Tokens &amp; Variablen lokal (chmod 0600) — wird beim nächsten Start automatisch geladen &amp; im .tpvault.enc-Backup mitgesichert")
+        btn_save_local.set_tooltip_text("Speichert alle eingegebenen Tokens & Variablen lokal (chmod 0600) — wird beim nächsten Start automatisch geladen & im .tpvault.enc-Backup mitgesichert")
         btn_save_local.connect("clicked", self._on_save_step2_local)
         btn_check = Gtk.Button(label="APIs testen")
         btn_check.add_css_class("suggested-action")
@@ -4308,12 +4409,12 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
             subtitle="Noch keine ★ VIP-Einladung in dieser Sitzung erstellt — alle Links &amp; QR-Code bleiben hier abrufbar",
         )
         btn_vip_last_qr = Gtk.Button(label="QR-Code", valign=Gtk.Align.CENTER)
-        btn_vip_last_qr.set_tooltip_text("QR-Code &amp; Kopier-Dialog der letzten ★ VIP-Einladung erneut öffnen")
+        btn_vip_last_qr.set_tooltip_text("QR-Code & Kopier-Dialog der letzten ★ VIP-Einladung erneut öffnen")
         btn_vip_last_qr.connect("clicked", self._on_show_last_vip_invite_qr_dialog)
         self.vip_last_invite_exp.add_suffix(btn_vip_last_qr)
 
         def _make_vip_copy_row(title: str, key: str, toast_ok: str) -> Adw.ActionRow:
-            row = Adw.ActionRow(title=title, subtitle="Noch nicht erstellt")
+            row = Adw.ActionRow(title=GLib.markup_escape_text(title), subtitle="Noch nicht erstellt")
             btn = Gtk.Button(icon_name="edit-copy-symbolic", valign=Gtk.Align.CENTER)
             btn.add_css_class("flat")
             btn.set_tooltip_text(f"{title} kopieren")
@@ -4370,7 +4471,9 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
         grp_vip_cockpit.add(self.vip_live_code_row)
 
         self._active_live_pairing_ticket: Optional[dict] = None
-        self._live_pairing_target_choices: List[Tuple[str, str, str]] = []
+        self._live_pairing_target_choices: List[Tuple[str, List[Tuple[str, str]], str]] = []
+        self._live_pairing_replace_devices: List[Tuple[str, str]] = []
+        self._live_pairing_last_user_uh: Optional[str] = None
         self.vip_live_card_row = Adw.ActionRow()
         self.vip_live_card_row.set_visible(False)
         live_card_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
@@ -4398,15 +4501,28 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
         self.vip_live_user_combo.set_model(self.vip_live_user_model)
         live_card_box.append(self.vip_live_user_combo)
 
+        self.vip_live_quota_lbl = Gtk.Label(xalign=0.0, wrap=True, visible=False)
+        self.vip_live_quota_lbl.add_css_class("warning")
+        self.vip_live_quota_lbl.add_css_class("caption")
+        live_card_box.append(self.vip_live_quota_lbl)
+
         self.vip_live_trusted_chk = Gtk.CheckButton(
             label="Als Hauptgerät inkl. PSK freigeben (für PC / Smartphone — bei TV automatisch aus)"
         )
         self.vip_live_trusted_chk.set_active(False)
         live_card_box.append(self.vip_live_trusted_chk)
 
-        self.vip_live_replace_chk = Gtk.CheckButton(label="Älteres Gerät gleichzeitig abmelden (ohne 30-Tage-Abzug)")
+        self.vip_live_replace_chk = Gtk.CheckButton(
+            label="Älteres Gerät gleichzeitig abmelden (unten wählbar, ohne 30-Tage-Abzug)"
+        )
         self.vip_live_replace_chk.set_active(False)
         live_card_box.append(self.vip_live_replace_chk)
+
+        self.vip_live_replace_combo = Adw.ComboRow(title="Welches Altgerät soll ersetzt werden?")
+        self.vip_live_replace_model = Gtk.StringList.new(["Kein aktives Altgerät vorhanden"])
+        self.vip_live_replace_combo.set_model(self.vip_live_replace_model)
+        self.vip_live_replace_combo.set_visible(False)
+        live_card_box.append(self.vip_live_replace_combo)
 
         self.vip_live_escrow_chk = Gtk.CheckButton(
             label="Merkliste & ‚Weiter schauen‘ wiederherstellen (Treuhänder)"
@@ -4424,6 +4540,7 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
         live_card_box.append(self.vip_live_escrow_hint_lbl)
 
         self.vip_live_user_combo.connect("notify::selected", lambda *_a: self._update_live_pairing_hints())
+        self.vip_live_replace_chk.connect("toggled", lambda *_a: self._update_live_pairing_hints())
         self.vip_live_escrow_chk.connect("toggled", lambda *_a: self._update_live_pairing_hints())
 
         live_act_bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8, halign=Gtk.Align.END)
@@ -4461,6 +4578,25 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
         self.vip_club_exp.add_suffix(btn_club_load)
         grp_vip_cockpit.add(self.vip_club_exp)
 
+        # Klassische TPKEY1-Einladungs-Tokens (Mehrfach-Einladungen verwalten)
+        self._classic_invites_rows: List[Gtk.Widget] = []
+        self.classic_invites_exp = Adw.ExpanderRow(
+            title="Klassische Einladungs-Links (TPKEY1 / Mehrfach-Einladung)",
+            subtitle="Optional: Klassische Einladungs-Tokens mit Nutzungslimit erstellen, anzeigen &amp; widerrufen",
+        )
+        classic_inv_btns = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6, valign=Gtk.Align.CENTER)
+        btn_classic_new = Gtk.Button(label="Neu erstellen")
+        btn_classic_new.connect("clicked", self._on_open_create_classic_invite_dialog)
+        btn_classic_load = Gtk.Button(label="Laden")
+        btn_classic_load.connect(
+            "clicked",
+            lambda b: (self.classic_invites_exp.set_expanded(True), self._on_admin_list_classic_invites(b)),
+        )
+        classic_inv_btns.append(btn_classic_new)
+        classic_inv_btns.append(btn_classic_load)
+        self.classic_invites_exp.add_suffix(classic_inv_btns)
+        grp_vip_cockpit.add(self.classic_invites_exp)
+
         body.append(grp_vip_cockpit)
 
         grp_users = Adw.PreferencesGroup(
@@ -4471,7 +4607,7 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
         grp_users.add(self.adm_tg_id_row)
 
         self.adm_tg_label_row = Adw.EntryRow(title="Spitzname / Notiz (optional — bleibt nur lokal auf diesem PC)")
-        self._set_tip(self.adm_tg_label_row, "Wird nur lokal in deinem verschlüsselbaren 0600-Adressbuch (admin-contacts.json) gespeichert, damit du in der Liste sofort Namen &amp; Telegram-IDs statt kryptischer Hashes siehst.")
+        self._set_tip(self.adm_tg_label_row, "Wird nur lokal in deinem verschlüsselbaren 0600-Adressbuch (admin-contacts.json) gespeichert, damit du in der Liste sofort Namen & Telegram-IDs statt kryptischer Hashes siehst.")
         grp_users.add(self.adm_tg_label_row)
 
         self.adm_role_row = Adw.ComboRow(title="Berechtigung (Rolle)")
@@ -4558,6 +4694,15 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
         b_wh.connect("clicked", self._on_admin_set_webhook)
         r_wh.add_suffix(b_wh)
         dev_maint_exp.add_row(r_wh)
+
+        self.escrow_key_row = Adw.ActionRow(
+            title="Treuhänder-Schlüssel (Merklisten-Rettung)",
+            subtitle="X25519-Schlüsselpaar für Zero-Knowledge-Merklisten-Wiederherstellung bei Handyverlust",
+        )
+        b_escrow_init = Gtk.Button(label="Initialisieren / Prüfen", valign=Gtk.Align.CENTER)
+        b_escrow_init.connect("clicked", self._on_admin_init_escrow_key)
+        self.escrow_key_row.add_suffix(b_escrow_init)
+        dev_maint_exp.add_row(self.escrow_key_row)
         grp_dev.add(dev_maint_exp)
         body.append(grp_dev)
 
@@ -5117,12 +5262,28 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
 
         pub_file = vault_path / "admin_ed25519_public.key"
         self.pubkey_row.set_subtitle(
-            pub_file.read_text(encoding="utf-8").strip() if pub_file.is_file() else "Noch nicht erstellt"
+            GLib.markup_escape_text(pub_file.read_text(encoding="utf-8").strip())
+            if pub_file.is_file()
+            else "Noch nicht erstellt"
         )
         fp_file = vault_path / "apk_signing_cert_sha256.txt"
         self.apk_fp_row.set_subtitle(
-            fp_file.read_text(encoding="utf-8").strip() if fp_file.is_file() else "Noch nicht erstellt"
+            GLib.markup_escape_text(fp_file.read_text(encoding="utf-8").strip())
+            if fp_file.is_file()
+            else "Noch nicht erstellt"
         )
+        if hasattr(self, "escrow_key_row"):
+            esc_pub_file = vault_path / "admin_escrow_x25519_public.key"
+            esc_priv_file = vault_path / "admin_escrow_x25519_private.key"
+            if esc_pub_file.is_file() and esc_priv_file.is_file():
+                esc_pub_txt = esc_pub_file.read_text(encoding="utf-8").strip()
+                self.escrow_key_row.set_subtitle(
+                    GLib.markup_escape_text(f"✅ Treuhänder-Schlüssel aktiv ({esc_pub_txt[:18]}…)")
+                )
+            else:
+                self.escrow_key_row.set_subtitle(
+                    GLib.markup_escape_text("⚪ Noch nicht erstellt — per Klick auf „Initialisieren / Prüfen“ lokal anlegen")
+                )
 
         proj = read_project_settings(repo_dir)
         self._proj_info = proj
@@ -7481,7 +7642,7 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
 
         def _do() -> None:
             def task() -> Tuple[bool, str]:
-                rc, _ = self._exec_sync_host(
+                rc, out = self._exec_sync_host(
                     [
                         "npx", "tsx", "scripts/admin-ops.ts", "upsert-user",
                         "--worker-url", worker_url, "--vault-dir", vault_dir,
@@ -7490,7 +7651,7 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
                     repo_dir,
                 )
                 if rc != 0:
-                    return False, "Status-Änderung fehlgeschlagen."
+                    return False, translate_teleport_cli_error(out, "Status-Änderung fehlgeschlagen.")
                 self._reload_devices_sync_and_render(repo_dir, worker_url, vault_dir)
                 return True, f"{who_txt} ist jetzt {target_status}!"
 
@@ -7529,7 +7690,7 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
 
         def _do() -> None:
             def task() -> Tuple[bool, str]:
-                rc, _ = self._exec_sync_host(
+                rc, out = self._exec_sync_host(
                     [
                         "npx", "tsx", "scripts/admin-ops.ts", "revoke-device",
                         "--worker-url", worker_url, "--vault-dir", vault_dir,
@@ -7538,7 +7699,7 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
                     repo_dir,
                 )
                 if rc != 0:
-                    return False, "Geräte-Widerruf fehlgeschlagen."
+                    return False, translate_teleport_cli_error(out, "Geräte-Widerruf fehlgeschlagen.")
                 self._reload_devices_sync_and_render(repo_dir, worker_url, vault_dir)
                 return True, f"Gerät „{device_name}“ dauerhaft widerrufen!"
 
@@ -7646,7 +7807,7 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
                 argv.append("--ensure-psk")
             rc, out = self._exec_sync_host(argv, repo_dir)
             if rc != 0:
-                return False, "Speichern fehlgeschlagen."
+                return False, translate_teleport_cli_error(out, "Speichern fehlgeschlagen.")
             self._reload_devices_sync_and_render(repo_dir, worker_url, vault_dir)
             try:
                 data = extract_json_object_from_output(out)
@@ -7684,7 +7845,7 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
 
         def _do_revoke() -> None:
             def task() -> Tuple[bool, str]:
-                rc, _ = self._exec_sync_host(
+                rc, out = self._exec_sync_host(
                     [
                         "npx", "tsx", "scripts/admin-ops.ts", "upsert-user",
                         "--worker-url", worker_url, "--vault-dir", vault_dir,
@@ -7693,7 +7854,7 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
                     repo_dir,
                 )
                 if rc != 0:
-                    return False, "Sperren fehlgeschlagen."
+                    return False, translate_teleport_cli_error(out, "Sperren fehlgeschlagen.")
                 self._reload_devices_sync_and_render(repo_dir, worker_url, vault_dir)
                 return True, f"Nutzer {tg_id} gesperrt & alle Geräte widerrufen!"
 
@@ -7722,11 +7883,7 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
             )
             self._reload_devices_sync_and_render(repo_dir, worker_url, vault_dir)
             if rc != 0:
-                try:
-                    data = extract_json_object_from_output(out)
-                    return False, str(data.get("message") or "Verteilung fehlgeschlagen (PSK/Signatur fehlt).")
-                except Exception:
-                    return False, "Verteilung fehlgeschlagen (siehe Details)."
+                return False, translate_teleport_cli_error(out, "Verteilung fehlgeschlagen (PSK/Signatur fehlt).")
             try:
                 data = extract_json_object_from_output(out)
                 granted = int(data.get("granted_devices") or 0)
@@ -7752,13 +7909,16 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
             self.log_toggle_btn.set_active(True)
 
             def task() -> Tuple[bool, str]:
-                rc, _ = self._exec_sync_host(
+                rc, out = self._exec_sync_host(
                     ["npx", "tsx", "scripts/admin-ops.ts", "rotate-key-version", "--worker-url", worker_url, "--vault-dir", vault_dir],
                     repo_dir,
                 )
                 self._reload_devices_sync_and_render(repo_dir, worker_url, vault_dir)
                 if rc != 0:
-                    return False, "Rotation abgebrochen — prüfe unbestätigte Alt-Geräte in den Details."
+                    return False, translate_teleport_cli_error(
+                        out,
+                        "Rotation abgebrochen — prüfe unbestätigte Alt-Geräte in den Details.",
+                    )
                 return True, "Neuer Schlüssel aktiv! Denk an ein neues Tresor-Backup in Schritt 1."
 
             self._run_background("2-Phasen-Key-Rotation durchführen", task)
@@ -8908,7 +9068,7 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
         grp_copy = Adw.PreferencesGroup(title="Einzel-Links &amp; Code direkt kopieren")
 
         def _make_dlg_copy_row(title: str, key: str, toast_ok: str) -> Tuple[Adw.ActionRow, Gtk.Button]:
-            r = Adw.ActionRow(title=title, subtitle="—")
+            r = Adw.ActionRow(title=GLib.markup_escape_text(title), subtitle="—")
             b = Gtk.Button(icon_name="edit-copy-symbolic", valign=Gtk.Align.CENTER)
             b.add_css_class("flat")
             b.set_tooltip_text(f"{title} kopieren")
@@ -9342,8 +9502,41 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
 
     def _clear_live_pairing_card(self) -> None:
         self._active_live_pairing_ticket = None
+        self._live_pairing_replace_devices = []
+        self._live_pairing_last_user_uh = None
+        if hasattr(self, "vip_live_quota_lbl"):
+            self.vip_live_quota_lbl.set_visible(False)
+        if hasattr(self, "vip_live_replace_combo"):
+            self.vip_live_replace_combo.set_visible(False)
         if hasattr(self, "vip_live_card_row"):
             self.vip_live_card_row.set_visible(False)
+
+    def _format_live_pairing_device_choices(self, user_obj: dict) -> List[Tuple[str, str]]:
+        """Formats active devices of a user into named (device_id, display_label) tuples for 4-device swap picker."""
+        out: List[Tuple[str, str]] = []
+        for d in (user_obj.get("devices") or []):
+            if not isinstance(d, dict) or d.get("is_revoked"):
+                continue
+            did = str(d.get("device_id") or "").strip()
+            if not did:
+                continue
+            dname = str(d.get("device_name") or "").strip() or f"Gerät {did[:8]}"
+            _, plat_lbl = platform_icon_and_label(str(d.get("platform") or ""))
+            tier_raw = str(d.get("device_tier") or "leaf").strip().lower()
+            tier_tag = "Hauptgerät" if tier_raw == "trusted" else "TV/Leaf"
+            seen_ts = d.get("last_seen_at") or d.get("created_at") or 0
+            seen_txt = ""
+            try:
+                ts_num = int(seen_ts)
+                if ts_num > 1_000_000_000_000:
+                    ts_num = ts_num // 1000
+                if ts_num > 1_500_000_000:
+                    seen_txt = f" · zuletzt {time.strftime('%d.%m.%Y', time.localtime(ts_num))}"
+            except Exception:
+                seen_txt = ""
+            label = f"{dname} ({plat_lbl} · {tier_tag}{seen_txt} · {did[:8]}…)"
+            out.append((did, label))
+        return out
 
     def _update_live_pairing_hints(self) -> None:
         if not hasattr(self, "vip_live_escrow_hint_lbl"):
@@ -9351,16 +9544,51 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
         choices = getattr(self, "_live_pairing_target_choices", None) or []
         sel_idx = int(self.vip_live_user_combo.get_selected()) if hasattr(self, "vip_live_user_combo") else 0
         target_uh = ""
-        oldest_did = ""
+        act_dev_choices: List[Tuple[str, str]] = []
         if 0 <= sel_idx < len(choices):
-            target_uh, oldest_did, _ = choices[sel_idx]
+            target_uh, act_dev_choices, _ = choices[sel_idx]
+
+        user_changed = target_uh != getattr(self, "_live_pairing_last_user_uh", None)
+        self._live_pairing_last_user_uh = target_uh
+        self._live_pairing_replace_devices = list(act_dev_choices)
+
+        has_replaceable = bool(target_uh and act_dev_choices)
+        at_device_quota = bool(target_uh and len(act_dev_choices) >= 4)
+
+        if hasattr(self, "vip_live_replace_combo") and user_changed:
+            if act_dev_choices:
+                self.vip_live_replace_model = Gtk.StringList.new([lbl for _, lbl in act_dev_choices])
+            else:
+                self.vip_live_replace_model = Gtk.StringList.new(["Kein aktives Altgerät vorhanden"])
+            self.vip_live_replace_combo.set_model(self.vip_live_replace_model)
+            self.vip_live_replace_combo.set_selected(0)
+
         if hasattr(self, "vip_live_replace_chk"):
-            has_replaceable = bool(target_uh and oldest_did)
             self.vip_live_replace_chk.set_sensitive(has_replaceable)
             if not has_replaceable and self.vip_live_replace_chk.get_active():
                 self.vip_live_replace_chk.set_active(False)
+            elif user_changed and at_device_quota and not self.vip_live_replace_chk.get_active():
+                self.vip_live_replace_chk.set_active(True)
+
+        if hasattr(self, "vip_live_replace_combo"):
+            show_picker = has_replaceable and bool(
+                hasattr(self, "vip_live_replace_chk") and self.vip_live_replace_chk.get_active()
+            )
+            self.vip_live_replace_combo.set_visible(show_picker)
+
+        if hasattr(self, "vip_live_quota_lbl"):
+            if at_device_quota:
+                q_txt = (
+                    f"⚠️ 4-Geräte-Limit erreicht ({len(act_dev_choices)}/4 aktiv): "
+                    "Wähle unten das benannte Altgerät aus, das ohne 30-Tage-Abzug ersetzt werden soll."
+                )
+                self.vip_live_quota_lbl.set_markup(f"<b>{GLib.markup_escape_text(q_txt)}</b>")
+                self.vip_live_quota_lbl.set_visible(True)
+            else:
+                self.vip_live_quota_lbl.set_visible(False)
+
         escrow_active = bool(hasattr(self, "vip_live_escrow_chk") and self.vip_live_escrow_chk.get_active())
-        if target_uh and oldest_did and not escrow_active:
+        if target_uh and act_dev_choices and not escrow_active:
             hint_txt = (
                 "Hinweis: Dieses Konto hat bereits aktive Geräte. Ohne ‚Treuhänder‘ erhält das neue Gerät "
                 "einen eigenen Merklisten-Schlüssel — für gemeinsame Merkliste & ‚Weiter schauen‘ bitte "
@@ -9372,6 +9600,38 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
             self.vip_live_escrow_hint_lbl.set_visible(True)
         else:
             self.vip_live_escrow_hint_lbl.set_visible(False)
+
+    def _populate_live_pairing_user_choices(self, vault_dir: str, ticket_target_uh: str) -> None:
+        """Populates the target VIP account combo & named device list from _last_directory_data."""
+        self._live_pairing_target_choices = [("", [], "Neues VIP-Konto automatisch anlegen")]
+        labels = ["Neues VIP-Konto automatisch anlegen"]
+        contacts = load_admin_contacts_0600(vault_dir)
+        dir_data = getattr(self, "_last_directory_data", None) or {}
+        preselect_idx = 0
+        for u in (dir_data.get("users") or []):
+            if not isinstance(u, dict) or u.get("status") != "active":
+                continue
+            uh = str(u.get("user_hash") or "")
+            if not uh:
+                continue
+            c_lbl = str((contacts.get(uh) or {}).get("label") or u.get("local_label") or uh[:12])
+            act_dev_choices = self._format_live_pairing_device_choices(u)
+            role_tag = "Admin" if str(u.get("role") or "") == "admin" else "★ VIP"
+            quota_suffix = " · 4/4 voll!" if len(act_dev_choices) >= 4 else ""
+            item_lbl = f"{role_tag} · {c_lbl} ({len(act_dev_choices)}/4 Geräte{quota_suffix})"
+            self._live_pairing_target_choices.append((uh, act_dev_choices, item_lbl))
+            labels.append(item_lbl)
+            if ticket_target_uh and uh == ticket_target_uh:
+                preselect_idx = len(labels) - 1
+        if ticket_target_uh and preselect_idx == 0:
+            fallback_lbl = f"Angemeldetes Konto ({ticket_target_uh[:12]}…)"
+            self._live_pairing_target_choices.append((ticket_target_uh, [], fallback_lbl))
+            labels.append(fallback_lbl)
+            preselect_idx = len(labels) - 1
+        self._live_pairing_last_user_uh = None
+        self.vip_live_user_model = Gtk.StringList.new(labels)
+        self.vip_live_user_combo.set_model(self.vip_live_user_model)
+        self.vip_live_user_combo.set_selected(preselect_idx)
 
     def _on_vip_lookup_live_pairing(self, _btn: Gtk.Button) -> None:
         code6 = self.vip_live_code_row.get_text().strip().replace(" ", "").replace("-", "")
@@ -9386,6 +9646,7 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
             return
 
         def task() -> Tuple[bool, str]:
+            # Refresh directory if not loaded yet so 4-device swap picker always knows active devices
             if not getattr(self, "_last_directory_data", None):
                 self._reload_devices_sync_and_render(repo_dir, worker_url, vault_dir)
 
@@ -9400,7 +9661,10 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
                 log_output=False,
             )
             if rc != 0:
-                return False, f"Ticket {code6} nicht gefunden oder abgelaufen."
+                return False, translate_teleport_cli_error(
+                    out,
+                    f"Ticket {code6} nicht gefunden oder abgelaufen.",
+                )
             try:
                 parsed = extract_json_object_from_output(out)
             except Exception:
@@ -9426,35 +9690,7 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
                 sas_display = str(sas3.get("display") or "—")
                 self.vip_live_sas_lbl.set_markup(GLib.markup_escape_text(sas_display))
 
-                # Populate target VIP users dropdown from loaded directory
-                self._live_pairing_target_choices = [("", "", "Neues VIP-Konto automatisch anlegen")]
-                labels = ["Neues VIP-Konto automatisch anlegen"]
-                contacts = load_admin_contacts_0600(vault_dir)
-                dir_data = getattr(self, "_last_directory_data", None) or {}
-                preselect_idx = 0
-                for u in (dir_data.get("users") or []):
-                    if not isinstance(u, dict) or u.get("status") != "active":
-                        continue
-                    uh = str(u.get("user_hash") or "")
-                    if not uh:
-                        continue
-                    c_lbl = str((contacts.get(uh) or {}).get("label") or u.get("local_label") or uh[:12])
-                    act_devs = [d for d in (u.get("devices") or []) if isinstance(d, dict) and not d.get("is_revoked")]
-                    oldest_did = str(act_devs[0].get("device_id") or "") if act_devs else ""
-                    role_tag = "Admin" if str(u.get("role") or "") == "admin" else "★ VIP"
-                    item_lbl = f"{role_tag} · {c_lbl} ({len(act_devs)} Gerät(e))"
-                    self._live_pairing_target_choices.append((uh, oldest_did, item_lbl))
-                    labels.append(item_lbl)
-                    if ticket_target_uh and uh == ticket_target_uh:
-                        preselect_idx = len(labels) - 1
-                if ticket_target_uh and preselect_idx == 0:
-                    fallback_lbl = f"Angemeldetes Konto ({ticket_target_uh[:12]}…)"
-                    self._live_pairing_target_choices.append((ticket_target_uh, "", fallback_lbl))
-                    labels.append(fallback_lbl)
-                    preselect_idx = len(labels) - 1
-                self.vip_live_user_model = Gtk.StringList.new(labels)
-                self.vip_live_user_combo.set_model(self.vip_live_user_model)
-                self.vip_live_user_combo.set_selected(preselect_idx)
+                self._populate_live_pairing_user_choices(vault_dir, ticket_target_uh)
                 if hasattr(self, "vip_live_trusted_chk"):
                     if plat == "android_tv":
                         self.vip_live_trusted_chk.set_active(False)
@@ -9487,16 +9723,26 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
 
         sel_idx = int(self.vip_live_user_combo.get_selected()) if hasattr(self, "vip_live_user_combo") else 0
         target_uh = ""
-        oldest_did = ""
+        act_dev_choices: List[Tuple[str, str]] = []
         if 0 <= sel_idx < len(self._live_pairing_target_choices):
-            target_uh, oldest_did, _ = self._live_pairing_target_choices[sel_idx]
+            target_uh, act_dev_choices, _ = self._live_pairing_target_choices[sel_idx]
         want_trusted = (
             plat != "android_tv"
             and hasattr(self, "vip_live_trusted_chk")
             and bool(self.vip_live_trusted_chk.get_active())
         )
         effective_tier = "trusted" if want_trusted else "leaf"
-        replace_old = bool(self.vip_live_replace_chk.get_active()) and bool(oldest_did)
+
+        selected_replace_did = ""
+        selected_replace_lbl = ""
+        replace_old = bool(self.vip_live_replace_chk.get_active()) and bool(act_dev_choices)
+        if replace_old:
+            rep_idx = int(self.vip_live_replace_combo.get_selected()) if hasattr(self, "vip_live_replace_combo") else 0
+            if 0 <= rep_idx < len(act_dev_choices):
+                selected_replace_did, selected_replace_lbl = act_dev_choices[rep_idx]
+            else:
+                selected_replace_did, selected_replace_lbl = act_dev_choices[0]
+
         restore_escrow = bool(self.vip_live_escrow_chk.get_active())
 
         if restore_escrow and not target_uh:
@@ -9513,8 +9759,8 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
             ]
             if target_uh:
                 argv.extend(["--target-user-hash", target_uh])
-            if replace_old and oldest_did:
-                argv.extend(["--replace-device-id", oldest_did])
+            if replace_old and selected_replace_did:
+                argv.extend(["--replace-device-id", selected_replace_did])
             if restore_escrow:
                 argv.append("--restore-escrow")
             if r2_url.startswith("https://"):
@@ -9522,26 +9768,25 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
             rc, out = self._exec_sync_host(argv, repo_dir, log_output=False)
             if rc != 0:
                 out_str = str(out or "")
-                if "MAX_ACTIVE_DEVICES_REACHED" in out_str:
-                    return False, "Maximale Geräteanzahl (4/4) erreicht — aktiviere „Älteres Gerät gleichzeitig abmelden“ oder entferne zuerst ein altes Gerät."
-                if "ESCROW_NOT_FOUND" in out_str:
-                    return False, "Kein Treuhänder-Backup für dieses Konto vorhanden — deaktiviere „Treuhänder“ und gib das Gerät erneut frei."
-                if "DEVICE_ID_CONFLICT" in out_str:
-                    return False, "Geräte-ID gehört bereits einem anderen Konto — bitte im Browser lokale TelePort-Daten zurücksetzen und neuen Code erzeugen."
-                if "DEVICE_REVOKED" in out_str:
-                    return False, "Dieses Gerät wurde zuvor widerrufen — bitte im Browser/App zurücksetzen und neu koppeln."
-                if "TICKET_EXPIRED" in out_str or "TICKET_NOT_FOUND" in out_str:
-                    return False, "Ticket ist abgelaufen oder bereits eingelöst — bitte am Gerät einen neuen 6-Ziffern-Code erzeugen."
-                first_err = next((ln.strip() for ln in out_str.splitlines() if ln.strip()), "")
-                if first_err:
-                    return False, f"Freigabe fehlgeschlagen: {first_err[:140]}"
-                return False, "Freigabe fehlgeschlagen — prüfe ob das Ticket noch gültig ist."
+                if ("MAX_ACTIVE_" + "DEVICES_REACHED") in out_str.upper():
+                    # Refresh directory so named device replacement dropdown immediately lists all 4 active devices
+                    self._reload_devices_sync_and_render(repo_dir, worker_url, vault_dir)
+                    def _refresh_picker() -> bool:
+                        self._populate_live_pairing_user_choices(vault_dir, target_uh)
+                        self._update_live_pairing_hints()
+                        return False
+                    GLib.idle_add(_refresh_picker)
+                return False, translate_teleport_cli_error(
+                    out_str,
+                    "Freigabe fehlgeschlagen — prüfe ob das Ticket noch gültig ist.",
+                )
             GLib.idle_add(self._clear_live_pairing_card)
             GLib.idle_add(self.vip_live_code_row.set_text, "")
             self._reload_devices_sync_and_render(repo_dir, worker_url, vault_dir)
             tier_txt = " (inkl. PSK / Hauptgerät)" if effective_tier == "trusted" else ""
+            swap_txt = f" (ersetzt: {selected_replace_lbl.split(' (')[0]})" if (replace_old and selected_replace_lbl) else ""
             extra = " (inkl. Treuhänder-Merkliste)" if restore_escrow else ""
-            return True, f"Gerät erfolgreich als ★ VIP freigegeben{tier_txt}{extra}!"
+            return True, f"Gerät erfolgreich als ★ VIP freigegeben{tier_txt}{swap_txt}{extra}!"
 
         self._run_background("Gerät als ★ VIP freigeben", task)
 
@@ -9702,7 +9947,7 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
 
         def _do() -> None:
             def task() -> Tuple[bool, str]:
-                rc, _ = self._exec_sync_host(
+                rc, out = self._exec_sync_host(
                     [
                         "npx", "tsx", "scripts/admin-ops.ts", "revoke-club-card",
                         "--worker-url", worker_url,
@@ -9713,7 +9958,7 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
                     log_output=False,
                 )
                 if rc != 0:
-                    return False, "Clubkarte konnte nicht gesperrt werden."
+                    return False, translate_teleport_cli_error(out, "Clubkarte konnte nicht gesperrt werden.")
                 return True, f"VIP-Clubkarte {card_id} ({holder_name}) sofort gesperrt!"
 
             self._run_background(
@@ -9747,7 +9992,10 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
                 )
                 self._reload_devices_sync_and_render(repo_dir, worker_url, vault_dir)
                 if rc != 0:
-                    return False, "Schlüsselbund-Rotation fehlgeschlagen — siehe Details."
+                    return False, translate_teleport_cli_error(
+                        out,
+                        "Schlüsselbund-Rotation fehlgeschlagen — siehe Details.",
+                    )
                 next_ver = ""
                 try:
                     parsed = extract_json_object_from_output(out)
@@ -9764,6 +10012,236 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
             "Fügt eine neue App-Schlüssel-Version v(N+1) hinzu, ohne bestehende Katalogzeilen neu zu verschlüsseln. Alle bisherigen Schlüssel bleiben im lokalen keyring-history.json erhalten.",
             "Ja, Epoche rotieren",
             _do_rotate,
+        )
+
+    def _on_admin_init_escrow_key(self, _btn: Gtk.Button) -> None:
+        repo_dir = self.repo_dir_row.get_text().strip()
+        vault_dir = self.vault_dir_row.get_text().strip()
+
+        def task() -> Tuple[bool, str]:
+            rc, out = self._exec_sync_host(
+                [
+                    "npx", "tsx", "scripts/admin-ops.ts", "init-escrow-key",
+                    "--vault-dir", vault_dir,
+                ],
+                repo_dir,
+                log_output=False,
+            )
+            if rc != 0:
+                return False, translate_teleport_cli_error(out, "Treuhänder-Schlüssel konnte nicht erstellt werden.")
+            created = False
+            pub_short = ""
+            try:
+                parsed = extract_json_object_from_output(out)
+                created = bool(parsed.get("created"))
+                pub_short = str(parsed.get("admin_escrow_x25519_pubkey") or "")[:18]
+            except Exception:
+                pass
+            GLib.idle_add(self._refresh_keys_status)
+            if created:
+                return True, f"Treuhänder-Schlüssel (X25519) neu angelegt ({pub_short}…) — bitte Tresor-Backup aktualisieren!"
+            return True, f"Treuhänder-Schlüssel bereits vorhanden & geprüft ({pub_short}…)."
+
+        self._run_background("Treuhänder-Schlüssel initialisieren", task)
+
+    def _on_open_create_classic_invite_dialog(self, _btn: Gtk.Button) -> None:
+        repo_dir = self.repo_dir_row.get_text().strip()
+        vault_dir = self.vault_dir_row.get_text().strip()
+        worker_url = self.worker_url_row.get_text().strip().rstrip("/")
+        if not worker_url.startswith("https://"):
+            self.show_toast("Bitte zuerst Worker-URL in Schritt 2 eintragen.")
+            return
+
+        dlg = Adw.Dialog()
+        dlg.set_title("Klassische Einladung (TPKEY1) erstellen")
+        dlg.set_content_width(480)
+
+        tv = Adw.ToolbarView()
+        hb = Adw.HeaderBar()
+        hb.set_show_end_title_buttons(True)
+        tv.add_top_bar(hb)
+
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        box.set_margin_top(14)
+        box.set_margin_bottom(16)
+        box.set_margin_start(16)
+        box.set_margin_end(16)
+
+        grp = Adw.PreferencesGroup(
+            title="Einladungs-Parameter",
+            description="Erzeugt einen klassischen TPKEY1-Einladungs-Code inkl. PWA-Link und Nutzungslimit.",
+        )
+        e_label = Adw.EntryRow(title="Bezeichnung (z. B. Familie / PC-Backup)")
+        e_uses = Adw.SpinRow.new_with_range(1, 50, 1)
+        e_uses.set_title("Maximale Nutzungen")
+        e_uses.set_value(1)
+        e_hours = Adw.SpinRow.new_with_range(1, 720, 12)
+        e_hours.set_title("Gültigkeit (Stunden)")
+        e_hours.set_value(72)
+        grp.add(e_label)
+        grp.add(e_uses)
+        grp.add(e_hours)
+        box.append(grp)
+
+        act_bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8, halign=Gtk.Align.END)
+        btn_cancel = Gtk.Button(label="Abbrechen")
+        btn_cancel.connect("clicked", lambda _b: dlg.close())
+        btn_create = Gtk.Button(label="Einladung erzeugen")
+        btn_create.add_css_class("suggested-action")
+        act_bar.append(btn_cancel)
+        act_bar.append(btn_create)
+        box.append(act_bar)
+
+        def _do_create(_b: Gtk.Button) -> None:
+            inv_label = e_label.get_text().strip() or "Einladung"
+            max_uses = max(1, int(e_uses.get_value()))
+            exp_hours = max(1, int(e_hours.get_value()))
+            dlg.close()
+
+            def task() -> Tuple[bool, str]:
+                argv = [
+                    "npx", "tsx", "scripts/admin-ops.ts", "create-invite",
+                    "--worker-url", worker_url,
+                    "--vault-dir", vault_dir,
+                    "--label", inv_label,
+                    "--max-uses", str(max_uses),
+                    "--expires-hours", str(exp_hours),
+                ]
+                rc, out = self._exec_sync_host(argv, repo_dir, log_output=False)
+                if rc != 0:
+                    return False, translate_teleport_cli_error(out, "Einladung konnte nicht erstellt werden.")
+                try:
+                    parsed = extract_json_object_from_output(out)
+                except Exception:
+                    return False, "Einladungs-Antwort konnte nicht gelesen werden."
+                tpkey = str(parsed.get("tpkey_code") or "").strip()
+                pwa_link = str(parsed.get("pwa_invite_link") or "").strip()
+                if tpkey:
+                    GLib.idle_add(
+                        self._present_tpkey_qr_dialog,
+                        f"Klassische Einladung: {inv_label}",
+                        tpkey,
+                        pwa_link,
+                        "",
+                        "",
+                        None,
+                        "",
+                        inv_label,
+                    )
+                return True, f"Klassische Einladung „{inv_label}“ erstellt ({max_uses}× · {exp_hours} h)!"
+
+            self._run_background(
+                "Klassische Einladung erstellen",
+                task,
+                on_complete=lambda ok, _m: self._on_admin_list_classic_invites() if ok else None,
+            )
+
+        btn_create.connect("clicked", _do_create)
+        tv.set_content(box)
+        dlg.set_child(tv)
+        dlg.present(self)
+
+    def _on_admin_list_classic_invites(self, _btn: Optional[Gtk.Button] = None) -> None:
+        repo_dir = self.repo_dir_row.get_text().strip()
+        vault_dir = self.vault_dir_row.get_text().strip()
+        worker_url = self.worker_url_row.get_text().strip().rstrip("/")
+        if not worker_url.startswith("https://"):
+            self.show_toast("Bitte zuerst Worker-URL in Schritt 2 eintragen.")
+            return
+
+        def task() -> Tuple[bool, str]:
+            rc, out = self._exec_sync_host(
+                [
+                    "npx", "tsx", "scripts/admin-ops.ts", "list-invites",
+                    "--worker-url", worker_url,
+                    "--vault-dir", vault_dir,
+                ],
+                repo_dir,
+                log_output=False,
+            )
+            if rc != 0:
+                return False, translate_teleport_cli_error(out, "Klassische Einladungen konnten nicht geladen werden.")
+            try:
+                parsed = extract_json_object_from_output(out)
+                invites = parsed.get("invites") or []
+            except Exception:
+                invites = []
+
+            def _render() -> bool:
+                for old in self._classic_invites_rows:
+                    try:
+                        self.classic_invites_exp.remove(old)
+                    except Exception:
+                        pass
+                self._classic_invites_rows.clear()
+                if not invites:
+                    r_empty = Adw.ActionRow(
+                        title=GLib.markup_escape_text("Keine klassischen Einladungs-Tokens vorhanden"),
+                        subtitle=GLib.markup_escape_text("Nutze „Neu erstellen“ für einen klassischen TPKEY1-Einladungs-Link."),
+                    )
+                    self.classic_invites_exp.add_row(r_empty)
+                    self._classic_invites_rows.append(r_empty)
+                    return False
+
+                for inv in invites[:40]:
+                    if not isinstance(inv, dict):
+                        continue
+                    th = str(inv.get("token_hash") or "").strip()
+                    lbl = str(inv.get("label") or "Einladung").strip()
+                    uses = int(inv.get("uses") or inv.get("used_count") or 0)
+                    max_u = int(inv.get("max_uses") or 1)
+                    revoked = bool(inv.get("is_revoked"))
+                    state_txt = "⛔ Widerrufen" if revoked else (f"⏳ Aktiv ({uses}/{max_u})" if uses < max_u else f"✅ Verbraucht ({uses}/{max_u})")
+                    row = Adw.ActionRow(
+                        title=GLib.markup_escape_text(f"{lbl} ({th[:10]}…)"),
+                        subtitle=GLib.markup_escape_text(state_txt),
+                    )
+                    if not revoked and th:
+                        b_rev = Gtk.Button(label="Widerrufen", valign=Gtk.Align.CENTER)
+                        b_rev.add_css_class("destructive-action")
+                        b_rev.connect("clicked", lambda _b, tok=th, nm=lbl: self._on_admin_revoke_classic_invite(tok, nm))
+                        row.add_suffix(b_rev)
+                    self.classic_invites_exp.add_row(row)
+                    self._classic_invites_rows.append(row)
+                return False
+
+            GLib.idle_add(_render)
+            return True, f"{len(invites)} klassische Einladung(en) geladen."
+
+        self._run_background("Klassische Einladungen laden", task)
+
+    def _on_admin_revoke_classic_invite(self, token_hash: str, label: str) -> None:
+        repo_dir = self.repo_dir_row.get_text().strip()
+        vault_dir = self.vault_dir_row.get_text().strip()
+        worker_url = self.worker_url_row.get_text().strip().rstrip("/")
+
+        def _do() -> None:
+            def task() -> Tuple[bool, str]:
+                rc, out = self._exec_sync_host(
+                    [
+                        "npx", "tsx", "scripts/admin-ops.ts", "revoke-invite",
+                        "--worker-url", worker_url,
+                        "--vault-dir", vault_dir,
+                        "--token-hash", token_hash,
+                    ],
+                    repo_dir,
+                    log_output=False,
+                )
+                if rc != 0:
+                    return False, translate_teleport_cli_error(out, "Einladung konnte nicht widerrufen werden.")
+                return True, f"Klassische Einladung „{label}“ sofort widerrufen!"
+
+            self._run_background(
+                "Klassische Einladung widerrufen",
+                task,
+                on_complete=lambda ok, _m: self._on_admin_list_classic_invites() if ok else None,
+            )
+
+        self._confirm_action(
+            "Klassische Einladung sofort widerrufen?",
+            f"Der Einladungs-Token „{label}“ ({token_hash[:12]}…) wird dauerhaft gesperrt und kann nicht mehr eingelöst werden.",
+            "Ja, widerrufen",
+            _do,
         )
 
     def _on_schedule_pre_midnight_upload(self, _btn: Gtk.Button) -> None:

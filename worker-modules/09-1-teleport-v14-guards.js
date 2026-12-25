@@ -2921,7 +2921,18 @@ async function tpV14HandleTmaAuth(request, url, env) {
       return tpV1JsonResponse(request, url, env, { ok: false, error: "INVALID_DEVICE_ID" }, 400);
     }
     if (await tpV14IsDeviceRevoked(rawDb, reqDeviceId)) {
-      return tpV1JsonResponse(request, url, env, { ok: false, error: "DEVICE_REVOKED" }, 403);
+      return tpV1JsonResponse(
+        request,
+        url,
+        env,
+        {
+          ok: false,
+          error: "DEVICE_REVOKED",
+          device_revoked: true,
+          detail: "Dieses Gerät wurde abgemeldet.",
+        },
+        403
+      );
     }
   }
 

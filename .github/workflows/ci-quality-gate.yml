@@ -63,11 +63,40 @@ jobs:
           GITHUB_ACTIONS: "true"
         run: npm run build
 
+      - name: Verify Flatpak Setup Studio Python Syntax
+        run: python3 -m py_compile tools/teleport-setup-flatpak/app/teleport_setup_studio.py
+
+      - name: Run Cross-Layer Contract Suite (All 4 Platforms)
+        run: npx tsx tests/cross-layer-contract.test.ts
+
       - name: Run Crypto V2 Golden Vectors (A-E)
         run: npx tsx tests/crypto-v2.test.ts
 
       - name: Run Worker V1.4 Guards & 0x02 Pairing Tests
         run: npx tsx tests/worker-v14-guards.test.ts
+
+      - name: Run Audit Hardening, No-Dead-Ends & D1 Write-Diet Suites
+        shell: bash
+        run: |
+          set -euo pipefail
+          npx tsx tests/audit-2026-hardening.test.ts
+          npx tsx tests/audit-no-dead-ends.test.ts
+          npx tsx tests/worker-d1-write-diet.test.ts
+          npx tsx tests/r2-snapshot.test.ts
+          npx tsx tests/import-catalog-bulk.test.ts
+
+      - name: Run Stage-2 & Stage-3 Distributed Suites
+        shell: bash
+        run: |
+          set -euo pipefail
+          npx tsx tests/stage2-airlock-cron.test.ts
+          npx tsx tests/stage2-hydra-failover.test.ts
+          npx tsx tests/stage2-mesh-curators-pool.test.ts
+          npx tsx tests/stage2-selfheal-mesh-sync.test.ts
+          npx tsx tests/stage2-vault-shamir-emergency.test.ts
+          npx tsx tests/stage3-invites.test.ts
+          npx tsx tests/stage3-profiles-guest.test.ts
+          npx tsx tests/stage3-wishes.test.ts
 
       - name: Ensure FFmpeg/FFprobe & Run Video Pipeline Tests
         shell: bash
@@ -125,7 +154,7 @@ jobs:
             'ADMIN_ED25519_PRIVATE_KEY\s*=\s*["'\''][A-Za-z0-9_-]{32,}["'\'']'
           do
             rc=0
-            grep -rnE -e "$pattern" src/ scripts/ android-app/ worker-modules/ public/ wrangler.jsonc vite.config.ts .github/workflows/ || rc=$?
+            grep -rnE -e "$pattern" src/ scripts/ android-app/ worker-modules/ public/ tools/teleport-setup-flatpak/ wrangler.jsonc vite.config.ts .github/workflows/ || rc=$?
             if [ "$rc" -eq 0 ]; then
               echo "::error::SICHERHEITSVERSTOSS: Verbotenes Secret-Muster im Repository gefunden!"
               exit 1

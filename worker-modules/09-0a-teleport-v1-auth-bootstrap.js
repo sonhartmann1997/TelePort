@@ -1837,6 +1837,9 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
         (env && (env.ENVIRONMENT === "development" || env.DEV_MODE === "true" || env.ENABLE_SIMULATOR === "true"))
     );
     if (!isLocalOrDev) {
+      if (!tpV1HasAnyAuthHeader(request)) {
+        return tpV1JsonResponse(request, url, env, { ok: false, error: "NOT_FOUND" }, 404);
+      }
       const rawDb = await tpV1GetReadyDb(env);
       const caller = rawDb ? await tpV1ResolveAuthenticatedCaller(request, env, rawDb) : null;
       if (!caller) {

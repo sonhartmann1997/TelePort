@@ -1388,10 +1388,35 @@ async function fetchWorkerJsonWithAuth(
       }
     }
 
+    let fallbackDeviceAuthHeaders: Record<string, string> = {};
+    if (
+      !isVaultExplicitLogoutActive() &&
+      win.TelePortKeyring &&
+      typeof win.TelePortKeyring.buildPureBrowserDeviceAuthHeaders === "function"
+    ) {
+      try {
+        const reqMethod = String(init.method || "GET").toUpperCase();
+        const urlPath = new URL(path, window.location.origin).pathname;
+        const bodyForSig =
+          typeof init.body === "string" || init.body instanceof Uint8Array
+            ? init.body
+            : undefined;
+        const signedHdrs = win.TelePortKeyring.buildPureBrowserDeviceAuthHeaders(
+          reqMethod,
+          urlPath,
+          bodyForSig
+        );
+        if (signedHdrs && typeof signedHdrs === "object") {
+          fallbackDeviceAuthHeaders = signedHdrs;
+        }
+      } catch (_devAuthErr) {}
+    }
+
     const fallbackInit: RequestInit = {
       ...init,
       headers: {
         ...buildAuthHeaders(path),
+        ...fallbackDeviceAuthHeaders,
         ...callerHeaders
       },
       signal: timeoutCtrl.signal
@@ -4926,11 +4951,21 @@ export function bindServiceWorkerStreamBridge(): void {
     const data = event?.data;
     if (!data || typeof data !== "object") return;
     const replyPort = event.ports && event.ports[0];
+    const winAny = (typeof window !== "undefined" ? (window as any) : null);
+    const claimedSet: WeakSet<MessageEvent> | null = winAny
+      ? (winAny.__tpSwMessageClaimed || (winAny.__tpSwMessageClaimed = new WeakSet<MessageEvent>()))
+      : null;
 
     // 1. Stateless Rehydration-Handshake nach >30s SW-Idle-Kill (Safari / Chrome / PWA)
     if (data.type === "TP_REHYDRATE_STREAM" || data.type === "TP_GET_STREAM_META") {
+      if (claimedSet?.has(event)) return;
       const streamId = String(data.streamId || "").trim();
-      const source = _activeStreamSources.get(streamId) || null;
+      const bridgeSource =
+        winAny?.TelePortStreamBridge && typeof winAny.TelePortStreamBridge.getStreamMeta === "function"
+          ? winAny.TelePortStreamBridge.getStreamMeta(streamId)
+          : null;
+      const source = _activeStreamSources.get(streamId) || bridgeSource || null;
+      claimedSet?.add(event);
       const responsePayload = source
         ? {
             ok: true,
@@ -4967,7 +5002,7 @@ export function bindServiceWorkerStreamBridge(): void {
       return;
     }
 
-    // 2. Abbruch eines laufenden Chunk-Range-Downloads
+    // 2. Abbruch eines laufenden Chunk-Range-Downloads (idempotent in beiden Listenern)
     if (data.type === "TP_ABORT_CHUNK_RANGE") {
       const reqId = String(data.requestId || "").trim();
       const activeEntry = _activeRangeAbortControllers.get(reqId);
@@ -4982,7 +5017,9 @@ export function bindServiceWorkerStreamBridge(): void {
 
     // 3. Range-Slice aus einem Chunk über MTProto anfordern
     if (data.type === "TP_FETCH_CHUNK_RANGE") {
+      if (claimedSet?.has(event)) return;
       if (!replyPort) return;
+      claimedSet?.add(event);
       const requestId = String(data.requestId || "req_" + Date.now());
       const reqByteOffset = Number(data.byteOffset);
       const reqByteLength = Number(data.byteLength);

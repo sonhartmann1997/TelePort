@@ -990,14 +990,50 @@
             const data = event && event.data;
             if (!data || typeof data !== "object") return;
             const replyPort = (event.ports && event.ports[0]) || null;
+            const claimedSet = window.__tpSwMessageClaimed || (window.__tpSwMessageClaimed = new WeakSet());
 
             if (data.type === "TP_GET_STREAM_META" || data.type === "TP_REHYDRATE_STREAM") {
+              if (claimedSet.has(event)) return;
               const streamId = String(data.streamId || "").trim();
               const source = _tpActiveStreamsMap.get(streamId) || null;
-              if (source && replyPort) {
-                replyPort.postMessage({ ok: true, streamId: streamId, source: source });
+              if (source) {
+                claimedSet.add(event);
+                if (replyPort) {
+                  try {
+                    replyPort.postMessage({
+                      ok: true,
+                      type: "TP_REHYDRATE_STREAM_RESPONSE",
+                      streamId: streamId,
+                      source: source,
+                      stream_enc: source.stream_enc,
+                      stream_key: source.stream_key,
+                      stream_iv: source.stream_iv,
+                      orig_mime_type: source.orig_mime_type,
+                      total_size: source.total_size,
+                      chunks: source.chunks
+                    });
+                  } finally {
+                    try { replyPort.close(); } catch (_e) {}
+                  }
+                } else {
+                  try {
+                    const targetSw = event.source || navigator.serviceWorker.controller;
+                    if (targetSw) {
+                      targetSw.postMessage({
+                        type: "TP_REGISTER_STREAM",
+                        streamId: streamId,
+                        source: source
+                      });
+                    }
+                  } catch (_e) {}
+                }
               } else if (!window.TelePortVault && replyPort) {
-                replyPort.postMessage({ ok: false, error: "STREAM_NOT_FOUND" });
+                claimedSet.add(event);
+                try {
+                  replyPort.postMessage({ ok: false, error: "STREAM_NOT_FOUND" });
+                } finally {
+                  try { replyPort.close(); } catch (_e) {}
+                }
               }
               return;
             }
@@ -1013,6 +1049,7 @@
             }
 
             if (data.type === "TP_FETCH_CHUNK_RANGE" && replyPort) {
+              if (claimedSet.has(event)) return;
               const downloader = (window.TelePortStreamBridge && typeof window.TelePortStreamBridge.chunkDownloader === "function")
                 ? window.TelePortStreamBridge.chunkDownloader
                 : (window.TelePortMTProto && typeof window.TelePortMTProto.fetchChunkRange === "function"
@@ -1022,10 +1059,16 @@
               if (!downloader) {
                 // Wenn TelePortVault (tma-vault.ts) aktiv ist, bedient dessen eigener SW-Listener den replyPort exklusiv.
                 if (window.TelePortVault) return;
-                replyPort.postMessage({ ok: false, error: "MTPROTO_DOWNLOADER_UNAVAILABLE" });
+                claimedSet.add(event);
+                try {
+                  replyPort.postMessage({ ok: false, error: "MTPROTO_DOWNLOADER_UNAVAILABLE" });
+                } finally {
+                  try { replyPort.close(); } catch (_e) {}
+                }
                 return;
               }
 
+              claimedSet.add(event);
               const reqId = String(data.requestId || "");
               const abortCtrl = typeof AbortController !== "undefined" ? new AbortController() : null;
               if (reqId && abortCtrl) _tpInFlightChunkAborts.set(reqId, abortCtrl);
@@ -1052,31 +1095,39 @@
                 signal: abortCtrl ? abortCtrl.signal : undefined
               })).then(function(result) {
                 _tpInFlightChunkAborts.delete(reqId);
-                if (abortCtrl && abortCtrl.signal.aborted) {
-                  replyPort.postMessage({ ok: false, aborted: true, error: "Aborted" });
-                  return;
+                try {
+                  if (abortCtrl && abortCtrl.signal.aborted) {
+                    replyPort.postMessage({ ok: false, aborted: true, error: "Aborted" });
+                    return;
+                  }
+                  let transferBuf = null;
+                  if (result instanceof ArrayBuffer) {
+                    transferBuf = result;
+                  } else if (ArrayBuffer.isView(result)) {
+                    transferBuf = (result.byteOffset === 0 && result.byteLength === result.buffer.byteLength)
+                      ? result.buffer
+                      : result.buffer.slice(result.byteOffset, result.byteOffset + result.byteLength);
+                  }
+                  if (!transferBuf) {
+                    replyPort.postMessage({ ok: false, error: "INVALID_CHUNK_ARRAYBUFFER" });
+                    return;
+                  }
+                  replyPort.postMessage({ ok: true, buffer: transferBuf }, [transferBuf]);
+                } finally {
+                  try { replyPort.close(); } catch (_e) {}
                 }
-                let transferBuf = null;
-                if (result instanceof ArrayBuffer) {
-                  transferBuf = result;
-                } else if (ArrayBuffer.isView(result)) {
-                  transferBuf = (result.byteOffset === 0 && result.byteLength === result.buffer.byteLength)
-                    ? result.buffer
-                    : result.buffer.slice(result.byteOffset, result.byteOffset + result.byteLength);
-                }
-                if (!transferBuf) {
-                  replyPort.postMessage({ ok: false, error: "INVALID_CHUNK_ARRAYBUFFER" });
-                  return;
-                }
-                replyPort.postMessage({ ok: true, buffer: transferBuf }, [transferBuf]);
               }).catch(function(err) {
                 _tpInFlightChunkAborts.delete(reqId);
                 const isAborted = Boolean((abortCtrl && abortCtrl.signal.aborted) || (err && err.name === "AbortError"));
-                replyPort.postMessage({
-                  ok: false,
-                  aborted: isAborted,
-                  error: String((err && err.message) || err || "CHUNK_FETCH_ERROR")
-                });
+                try {
+                  replyPort.postMessage({
+                    ok: false,
+                    aborted: isAborted,
+                    error: String((err && err.message) || err || "CHUNK_FETCH_ERROR")
+                  });
+                } finally {
+                  try { replyPort.close(); } catch (_e) {}
+                }
               });
             }
           });
@@ -5750,7 +5801,7 @@
             (!pairActive ? (
               '<div class="tp-onboard-actions">' +
                 '<button type="button" class="btn ' + (isPrimary ? 'green' : 'blue') + ' ui-inline tp-onboard-touch-btn" style="min-height:44px" onclick="startDeviceOnboardingPairingClient()"' + (ob.pairingBusy ? ' disabled aria-busy="true"' : '') + '>' + (ob.pairingBusy ? tpInlineSpinnerHtmlClient() : uiIcoClient("tv", "ui-ico-xs")) + '<span>' + (ob.pairingBusy ? 'Wird erzeugt…' : (pairSt && pairSt.status === 'expired' ? 'Neuen QR-Code erzeugen' : 'QR-Code &amp; Link anzeigen')) + '</span></button>' +
-                (ctx.deviceRegistered !== true ? '<button type="button" class="btn blue ui-inline tp-onboard-touch-btn" style="min-height:44px" onclick="startDeviceOnboardingSetupStudioLiveClient()">' + uiIcoClient("key", "ui-ico-xs") + '<span>6-stelliger Setup-Studio-Code</span></button>' : '') +
+                '<button type="button" class="btn blue ui-inline tp-onboard-touch-btn" style="min-height:44px" onclick="startDeviceOnboardingSetupStudioLiveClient()">' + uiIcoClient("key", "ui-ico-xs") + '<span>6-stelliger Setup-Studio-Code</span></button>' +
               '</div>'
             ) : '') +
           '</div>';
@@ -5785,7 +5836,7 @@
                   '<button type="button" class="btn ui-inline tp-onboard-touch-btn" style="min-height:44px" onclick="document.getElementById(\\'tpOnboardKeyFileInp\\').click()"' + (ob.importBusy ? ' disabled' : '') + '><span>📄 Datei</span></button>' +
                   (canScanQrOnboard ? ('<button type="button" class="btn blue ui-inline tp-onboard-touch-btn" style="min-height:44px" onclick="scanDeviceOnboardingInviteQrClient()"' + (ob.importBusy ? ' disabled' : '') + '>' + uiIcoClient("tv", "ui-ico-xs") + '<span>QR scannen</span></button>') : '') +
                   '<button type="submit" class="btn blue ui-inline tp-onboard-touch-btn" style="min-height:44px"' + (ob.importBusy ? ' disabled aria-busy="true"' : '') + '><span id="tpOnboardSubmitBtnLabel">Aktivieren</span></button>' +
-                  (isPrimary && ctx.deviceRegistered !== true ? '<button type="button" class="btn ui-inline tp-onboard-touch-btn" style="min-height:44px" onclick="startDeviceOnboardingSetupStudioLiveClient()">' + uiIcoClient("shield", "ui-ico-xs") + '<span>Kein PSK? 6-Ziffern-Code</span></button>' : '') +
+                  (isPrimary ? '<button type="button" class="btn ui-inline tp-onboard-touch-btn" style="min-height:44px" onclick="startDeviceOnboardingSetupStudioLiveClient()">' + uiIcoClient("shield", "ui-ico-xs") + '<span>Kein PSK? 6-Ziffern-Code</span></button>' : '') +
                   (!isPrimary ? '<button type="button" class="btn ui-inline tp-onboard-touch-btn" style="min-height:44px" onclick="toggleDeviceOnboardingImportClient()">Schließen</button>' : '') +
                 '</div>' +
                 '<div class="tp-k3-drop-hint" style="margin-top:6px">Unterstützt Einladungslink, TPKEY1, 256-Bit Live-App-Key, TPR1-Backup oder lokale .key/.txt/.json-Datei per Drag &amp; Drop · bleibt 100 % lokal.</div>' +
@@ -5816,17 +5867,19 @@
 
         const renderOption3WaitingCardHtml = (isPrimary) => {
           const isRegistered = ctx.deviceRegistered === true;
-          if (!isRegistered) {
+          if (!isRegistered || liveActive) {
             return '<div class="' + (isPrimary ? 'tp-onboard-main-card is-active' : 'tp-onboard-step') + '">' +
               '<div>' +
                 '<div class="tp-onboard-step-head">' +
                   '<span class="tp-onboard-step-num">3</span>' +
                   '<div>' +
                     '<div class="tp-onboard-step-title">Per 6-stelligen Code im Setup Studio freigeben</div>' +
-                    '<div class="tp-onboard-step-tag">Funktioniert komplett ohne PSK · Registriert dieses Gerät direkt</div>' +
+                    '<div class="tp-onboard-step-tag">' + (isRegistered ? 'Direkte Live-Freigabe · Funktioniert sofort ohne PSK' : 'Funktioniert komplett ohne PSK · Registriert dieses Gerät direkt') + '</div>' +
                   '</div>' +
                 '</div>' +
-                '<div class="tp-onboard-step-desc" style="margin-top:7px">Dieses Gerät hat noch keinen PSK und steht deshalb noch nicht in der Admin-Geräteliste. Erzeuge hier einen <b>6-stelligen Live-Code</b> und gib ihn im <b>Setup Studio</b> (Schritt 4 → „6-Ziffern-Freigabe-Code“) frei — danach erscheinen alle Filme automatisch.</div>' +
+                '<div class="tp-onboard-step-desc" style="margin-top:7px">' + (isRegistered
+                  ? 'Erzeuge hier direkt einen <b>6-stelligen Live-Code</b> und gib ihn im <b>Setup Studio</b> (Schritt 4 → „6-Ziffern-Freigabe-Code“) frei — dein Film-Schlüssel wird sofort Ende-zu-Ende übertragen.'
+                  : 'Dieses Gerät hat noch keinen PSK und steht deshalb noch nicht in der Admin-Geräteliste. Erzeuge hier einen <b>6-stelligen Live-Code</b> und gib ihn im <b>Setup Studio</b> (Schritt 4 → „6-Ziffern-Freigabe-Code“) frei — danach erscheinen alle Filme automatisch.') + '</div>' +
                 renderSetupStudioLivePanelHtml() +
               '</div>' +
               (!liveActive ? (
@@ -5851,13 +5904,14 @@
                     '<div class="tp-onboard-wait-progress-bar' + (ob.waitAutoEnabled ? '' : ' is-paused') + '"></div>' +
                   '</div>')
                 : '') +
-              '<div class="tp-onboard-step-desc" style="margin-top:7px">Dein Gerät ist registriert. Sobald der Admin deinen Katalog-Schlüssel freigibt, lädt deine Bibliothek automatisch ohne Neuladen.</div>' +
+              '<div class="tp-onboard-step-desc" style="margin-top:7px">Dein Gerät ist registriert. Sobald der Admin deinen Katalog-Schlüssel freigibt — oder du hier direkt einen 6-stelligen Setup-Studio-Code erzeugst — lädt deine Bibliothek automatisch ohne Neuladen.</div>' +
               '<div class="tp-onboard-panel">' +
                 '<div class="tp-onboard-status-note">' + esc(ob.waitMsg || lastCheckLabel) + '</div>' +
               '</div>' +
             '</div>' +
             '<div class="tp-onboard-actions" style="align-items:center">' +
               '<button type="button" class="btn green ui-inline tp-onboard-touch-btn" style="min-height:44px" onclick="checkDeviceOnboardingAdminGrantClient({silent:false})"' + (ob.waitChecking ? ' disabled aria-busy="true"' : '') + '>' + (ob.waitChecking ? tpInlineSpinnerHtmlClient() : uiIcoClient("sync", "ui-ico-xs")) + '<span>' + (ob.waitChecking ? 'Prüfe…' : 'Jetzt prüfen') + '</span></button>' +
+              '<button type="button" class="btn blue ui-inline tp-onboard-touch-btn" style="min-height:44px" onclick="startDeviceOnboardingSetupStudioLiveClient()">' + uiIcoClient("key", "ui-ico-xs") + '<span>6-stelligen Setup-Studio-Code</span></button>' +
               renderDeviceOnboardingLiveChipHtmlClient() +
               '<button type="button" class="btn ui-inline tp-onboard-touch-btn" style="min-height:44px" onclick="toggleDeviceOnboardingAutoWaitClient()">' + (ob.waitAutoEnabled ? 'Auto-Prüfung pausieren' : 'Auto-Prüfung starten') + '</button>' +
             '</div>' +
@@ -8663,11 +8717,17 @@
         if (mode === "code") {
           _tpK3OnboardingState.expanded = true;
           _tpK3OnboardingState.activeTab = "code";
+          if (typeof _tpDeviceOnboardingState === "object" && _tpDeviceOnboardingState) {
+            _tpDeviceOnboardingState.importOpen = true;
+          }
           if (typeof refreshTeleportStatusAmpelBannerClient === "function") {
             refreshTeleportStatusAmpelBannerClient();
           }
           setTimeout(() => {
-            const inp = document.getElementById("tpK3AccessCodeInput") || document.querySelector("#tpK3VipOnboardingCard input, #tpK3VipOnboardingCard textarea");
+            const inp =
+              document.getElementById("tpK3AccessCodeInput") ||
+              document.getElementById("tpOnboardManualKeyInp") ||
+              document.querySelector("#tpK3VipOnboardingCard input, #tpK3VipOnboardingCard textarea");
             if (inp && typeof inp.focus === "function") {
               try { inp.focus({ preventScroll: false }); } catch (_e) {}
             }

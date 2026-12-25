@@ -3085,8 +3085,11 @@ async function main() {
         userKeyBytes = new Uint8Array(crypto.randomBytes(32));
       }
 
+      const ticketPlatform = String(ticket.platform || '').trim().toLowerCase();
+      const effectiveDeviceTier: WelcomeDeviceTier = ticketPlatform === 'android_tv' ? 'leaf' : deviceTierArg;
+
       let trustedPskBytes: Uint8Array | null = null;
-      if (deviceTierArg === 'trusted') {
+      if (effectiveDeviceTier === 'trusted') {
         const pskStore = loadUserPskStore(vaultDir);
         const existingPsk = resolvedUserHash ? pskStore.users[resolvedUserHash]?.user_psk_b64u : '';
         trustedPskBytes = existingPsk ? base64UrlToBytes(existingPsk) : new Uint8Array(crypto.randomBytes(32));
@@ -3097,7 +3100,7 @@ async function main() {
         const payload: WelcomeEnvelopePayloadV1 = {
           schema: 1,
           role: 'vip',
-          device_tier: deviceTierArg,
+          device_tier: effectiveDeviceTier,
           app_keys: keyringBundle.app_keys,
           active_app_key_version: keyringBundle.active_app_key_version,
           user_key_b64u: bytesToBase64Url(userKeyBytes!),
@@ -3116,7 +3119,7 @@ async function main() {
         });
 
         const wrappedAppKeysForD1: Record<string, string> = {};
-        if (deviceTierArg === 'trusted' && trustedPskBytes && resolvedUserHash) {
+        if (effectiveDeviceTier === 'trusted' && trustedPskBytes && resolvedUserHash) {
           let devPsk: Uint8Array | null = null;
           try {
             devPsk = await deriveDevicePsk(trustedPskBytes, resolvedUserHash, ticketDeviceId);
@@ -3151,7 +3154,7 @@ async function main() {
             ticket_code: code6,
             wrapped_welcome_b64u: wrappedWelcome,
             role: 'vip',
-            device_tier: deviceTierArg,
+            device_tier: effectiveDeviceTier,
             ...(Object.keys(wrappedAppKeysForD1).length > 0
               ? { wrapped_app_keys: wrappedAppKeysForD1 }
               : {}),

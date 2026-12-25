@@ -1330,6 +1330,8 @@ export class TelePortCatalogSyncEngine {
   private lastFocusedElement: HTMLElement | null = null;
   private lastFocusHint: FocusHintSnapshot | null = null;
   private focusTrackingBound = false;
+  private cachedCatalogCursorRev = 0;
+  private cachedDbEpochId = '';
 
   constructor(keyring: TelePortClientKeyring = TelePortKeyring) {
     this.keyring = keyring;
@@ -1439,6 +1441,8 @@ export class TelePortCatalogSyncEngine {
       kcommitMismatchCount: 0,
       errorMessage: '',
     };
+    this.cachedCatalogCursorRev = 0;
+    this.cachedDbEpochId = '';
     await this.storage.clearAllStores();
     if (opts.closeDb) {
       this.hydrated = false;
@@ -1568,25 +1572,31 @@ export class TelePortCatalogSyncEngine {
   private bindNativeBridgeRefreshHooks(): void {
     if (typeof window === 'undefined' || !this.isNativeBridgeActive()) return;
     const w = window as unknown as {
-      __tpOnCatalogSynced?: () => void;
+      __tpOnCatalogSynced?: (totalCatalogCount?: number) => void;
       __tpOnNativePaired?: () => void;
       __tpOnNativeTdlibReady?: (tgUserId?: unknown) => void;
       __tpOnNativeStatusChanged?: () => void;
+      __tpOnNativeProgressUpdated?: (payload?: unknown) => void;
       __tpCatalogBridgeHooksBound?: boolean;
     };
     if (w.__tpCatalogBridgeHooksBound) return;
     w.__tpCatalogBridgeHooksBound = true;
 
-    const refreshFromNativeAndNotify = () => {
+    const refreshFromNativeAndNotify = (reportedTotal?: number) => {
       const count = this.hydrateFromNativeBridge();
       const status = this.getNativeConnectionStatus();
+      const effectiveCount = Math.max(
+        count || this.catalogMap.size,
+        Number.isFinite(Number(reportedTotal)) && Number(reportedTotal) > 0 ? Number(reportedTotal) : 0,
+        Number(status?.catalog_count || 0)
+      );
       try {
         window.dispatchEvent(
           new CustomEvent('tp:v1-catalog-synced', {
             detail: {
               ok: true,
               mode: 'native_bridge',
-              catalogCount: count || this.catalogMap.size,
+              catalogCount: effectiveCount,
               nativeStatus: status,
             },
           })
@@ -1595,10 +1605,10 @@ export class TelePortCatalogSyncEngine {
     };
 
     const prevOnSynced = w.__tpOnCatalogSynced;
-    w.__tpOnCatalogSynced = () => {
-      refreshFromNativeAndNotify();
+    w.__tpOnCatalogSynced = (totalCatalogCount?: number) => {
+      refreshFromNativeAndNotify(totalCatalogCount);
       if (typeof prevOnSynced === 'function') {
-        try { prevOnSynced(); } catch (_e) {}
+        try { prevOnSynced(totalCatalogCount); } catch (_e) {}
       }
     };
 
@@ -1625,6 +1635,93 @@ export class TelePortCatalogSyncEngine {
         try { prevOnNativeStatusChanged(); } catch (_e) {}
       }
     };
+
+    const prevOnProgressUpdated = w.__tpOnNativeProgressUpdated;
+    w.__tpOnNativeProgressUpdated = (payload?: unknown) => {
+      try {
+        void this.applyNativeWatchProgressUpdate(payload);
+      } catch (_e) {}
+      if (typeof prevOnProgressUpdated === 'function') {
+        try { prevOnProgressUpdated(payload); } catch (_e) {}
+      }
+    };
+  }
+
+  public async applyNativeWatchProgressUpdate(rawPayload: unknown): Promise<WatchProgressRecord | null> {
+    let parsed: Record<string, unknown> | null = null;
+    if (rawPayload && typeof rawPayload === 'object') {
+      parsed = rawPayload as Record<string, unknown>;
+    } else if (typeof rawPayload === 'string' && rawPayload.trim()) {
+      try {
+        const obj = JSON.parse(rawPayload);
+        if (obj && typeof obj === 'object') parsed = obj as Record<string, unknown>;
+      } catch (_e) {
+        return null;
+      }
+    }
+    if (!parsed) return null;
+    const mediaId = canonicalizeMediaId(String(parsed.media_id || ''));
+    if (!mediaId) return null;
+    const profileId = String(parsed.profile_id || 'default').trim() || 'default';
+    const season = Number.isFinite(Number(parsed.season)) ? Math.max(0, Math.floor(Number(parsed.season))) : 0;
+    const episode = Number.isFinite(Number(parsed.episode)) ? Math.max(0, Math.floor(Number(parsed.episode))) : 0;
+    const positionSec = Math.max(0, Number(parsed.position_sec || 0));
+    const durationSec = Math.max(0, Number(parsed.duration_sec || 0));
+    const updatedAt = Math.max(Date.now(), Number(parsed.updated_at || 0));
+    const completed = durationSec > 30 && positionSec / durationSec >= 0.92;
+    const progressKey = makeProgressKey(profileId, mediaId, season, episode);
+    const existing = this.progressMap.get(progressKey);
+    const catItem = this.catalogMap.get(mediaId);
+    const record: WatchProgressRecord = {
+      progress_key: progressKey,
+      profile_id: profileId,
+      media_id: mediaId,
+      season,
+      episode,
+      revision_id: existing?.revision_id ?? 0,
+      key_version: existing?.key_version ?? (this.keyring.getHighestSeenKeyVersion() || 1),
+      updated_at: updatedAt,
+      state: {
+        position_sec: Math.round(positionSec * 10) / 10,
+        duration_sec: Math.round(durationSec * 10) / 10,
+        completed,
+        title:
+          existing?.state.title ??
+          (typeof catItem?.meta.title === 'string' ? catItem.meta.title : undefined) ??
+          (typeof catItem?.meta.name === 'string' ? catItem.meta.name : undefined),
+        episode_title: existing?.state.episode_title,
+        media_type: existing?.state.media_type ?? catItem?.media_type,
+        tmdb_id: existing?.state.tmdb_id ?? catItem?.tmdb_id,
+        updated_at: updatedAt,
+      },
+      // Native Android WatchProgressSyncWorker owns the server push — avoid duplicate OCC writes.
+      dirty: false,
+      idempotency_key: existing?.idempotency_key || generateIdempotencyKey(),
+    };
+    this.progressMap.set(progressKey, record);
+    try {
+      await this.storage.put<WatchProgressRecord>(CATALOG_IDB_STORES.WATCH_PROGRESS, record);
+    } catch (_e) {}
+    if (typeof window !== 'undefined') {
+      try {
+        window.dispatchEvent(
+          new CustomEvent('tp:v1-progress-updated', {
+            detail: {
+              media_id: mediaId,
+              profile_id: profileId,
+              season,
+              episode,
+              position_sec: record.state.position_sec,
+              duration_sec: record.state.duration_sec,
+              completed,
+              updated_at: updatedAt,
+              source: 'native',
+            },
+          })
+        );
+      } catch (_e) {}
+    }
+    return record;
   }
 
   public async init(): Promise<void> {
@@ -1654,15 +1751,20 @@ export class TelePortCatalogSyncEngine {
   }
 
   public async hydrateFromIndexedDb(): Promise<void> {
-    const [catalogRows, progressRows, watchlistRows] = await Promise.all([
+    const [catalogRows, progressRows, watchlistRows, savedCursorRev, savedDbEpochId] = await Promise.all([
       this.storage.getAll<DecryptedCatalogEntry>(CATALOG_IDB_STORES.MEDIA_CATALOG),
       this.storage.getAll<WatchProgressRecord>(CATALOG_IDB_STORES.WATCH_PROGRESS),
       this.storage.getAll<WatchlistRecord>(CATALOG_IDB_STORES.WATCHLIST),
+      this.getMetaValue<number>('catalog_cursor_rev', 0),
+      this.getMetaValue<string>('db_epoch_id', ''),
     ]);
 
+    let maxRowRev = 0;
     this.catalogMap.clear();
     for (const row of catalogRows) {
       if (!row || !row.media_id) continue;
+      const rowRev = Number(row.revision_id || 0);
+      if (Number.isFinite(rowRev) && rowRev > maxRowRev) maxRowRev = rowRev;
       if (!row.search_norm || !row.quality_badges || row.title_norm === undefined) {
         row.quality_badges = row.quality_badges || extractQualityBadgesFromCatalogMeta(row.meta);
         const searchFields = this.buildSearchableStrings(row.meta, row.media_type);
@@ -1675,6 +1777,13 @@ export class TelePortCatalogSyncEngine {
       }
       this.catalogMap.set(row.media_id, row);
     }
+
+    const numericSavedRev = Number(savedCursorRev || 0);
+    this.cachedCatalogCursorRev = Math.max(
+      Number.isFinite(numericSavedRev) && numericSavedRev > 0 ? numericSavedRev : 0,
+      maxRowRev
+    );
+    this.cachedDbEpochId = String(savedDbEpochId || '').trim();
 
     this.progressMap.clear();
     for (const p of progressRows) {
@@ -1920,6 +2029,12 @@ export class TelePortCatalogSyncEngine {
     key: string,
     value: string | number | boolean | null
   ): Promise<void> {
+    if (key === 'catalog_cursor_rev') {
+      const revNum = Number(value || 0);
+      this.cachedCatalogCursorRev = Number.isFinite(revNum) && revNum >= 0 ? revNum : 0;
+    } else if (key === 'db_epoch_id') {
+      this.cachedDbEpochId = String(value || '').trim();
+    }
     await this.storage.put<SyncMetaRecord>(CATALOG_IDB_STORES.SYNC_META, {
       key,
       value,
@@ -3330,6 +3445,41 @@ export class TelePortCatalogSyncEngine {
     return Math.max(mapCount, Number.isFinite(nativeCount) && nativeCount > 0 ? nativeCount : 0);
   }
 
+  public getCatalogCount(): number {
+    return this.getLocalCatalogTotalCount();
+  }
+
+  public getStatus(): {
+    last_revision_id: number;
+    head_revision_id: number;
+    db_epoch_id: string;
+    catalog_count: number;
+    syncing: boolean;
+    phase: CatalogSyncProgressState['phase'];
+    is_native_bridge: boolean;
+    worker_reachable: boolean | null;
+  } {
+    const nativeStatus = this.getNativeConnectionStatus();
+    const nativeRev = Number(nativeStatus?.last_revision_id || 0);
+    const lastRev = Math.max(
+      this.cachedCatalogCursorRev,
+      Number(this.syncProgress.currentRev || 0),
+      Number.isFinite(nativeRev) && nativeRev > 0 ? nativeRev : 0
+    );
+    const headRev = Math.max(lastRev, Number(this.syncProgress.headRev || 0));
+    const dbEpochId = String(this.cachedDbEpochId || nativeStatus?.db_epoch_id || '').trim();
+    return {
+      last_revision_id: lastRev,
+      head_revision_id: headRev,
+      db_epoch_id: dbEpochId,
+      catalog_count: this.getLocalCatalogTotalCount(),
+      syncing: Boolean(this.syncProgress.active),
+      phase: this.syncProgress.phase,
+      is_native_bridge: this.isNativeBridgeActive(),
+      worker_reachable: this.workerReachable,
+    };
+  }
+
   public searchLocalCatalog(
     query: string,
     opts: LocalSearchOptions = {}
@@ -3911,6 +4061,12 @@ export class TelePortCatalogSyncEngine {
       Accept: 'application/json',
       ...extra,
     };
+    if (
+      typeof this.keyring.isExplicitLogoutActive === 'function' &&
+      this.keyring.isExplicitLogoutActive()
+    ) {
+      return headers;
+    }
     const token = this.keyring.getSessionToken();
     if (token) {
       headers['Authorization'] = `Bearer ${token}`;
@@ -3934,7 +4090,7 @@ export class TelePortCatalogSyncEngine {
         }
       }
     }
-    if (typeof window !== 'undefined') {
+    if (!token && !headers['X-Telegram-Init-Data'] && typeof window !== 'undefined') {
       const tgWin = window as unknown as { Telegram?: { WebApp?: { initData?: string } } };
       const initData = tgWin.Telegram?.WebApp?.initData;
       if (initData) {

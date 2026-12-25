@@ -70,7 +70,11 @@ async function handleTeleportV20AdminCommunityRequest(request, url, env, rawDb, 
       return tpV1JsonResponse(request, url, env, { ok: false, error: "INVALID_PASS_ID" }, 400);
     }
     const revRes = await d1BatchChunked(rawDb, [
-      rawDb.prepare("UPDATE guest_passes SET is_revoked = 1 WHERE pass_id = ?1").bind(passId),
+      rawDb
+        .prepare(
+          "UPDATE guest_passes SET is_revoked = 1, wrapped_readonly_app_key_b64u = '' WHERE pass_id = ?1"
+        )
+        .bind(passId),
     ]);
     return tpV1JsonResponse(request, url, env, {
       ok: true,
@@ -433,7 +437,7 @@ async function handleTeleportV20CommunityRequest(request, url, env, _ctx, method
     const revRes = await tpV1RunD1BatchWithRetry(rawDb, [
       rawDb
         .prepare(
-          "UPDATE guest_passes SET is_revoked = 1 WHERE pass_id = ?1 AND owner_user_hash = ?2"
+          "UPDATE guest_passes SET is_revoked = 1, wrapped_readonly_app_key_b64u = '' WHERE pass_id = ?1 AND owner_user_hash = ?2"
         )
         .bind(passId, caller.user_hash),
     ]);

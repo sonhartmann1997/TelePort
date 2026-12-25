@@ -573,7 +573,8 @@ async function handleTeleportK2AdminRequest(request, url, env, rawDb, method, pa
 
     if (effectiveReplaceDeviceId) {
       // Admin-initiated replacement: sets revoked_by_admin = 1 so user's 30-day churn quota is NOT penalized,
-      // and atomically wipes all envelopes/sessions/delivery chunks + tombstones device_revocations.
+      // and atomically wipes all envelopes/sessions/tickets/delivery chunks + tombstones device_revocations
+      // ONLY if effectiveReplaceDeviceId actually belonged to userHash and was revoked in this batch.
       approveStmts.push(
         rawDb
           .prepare(
@@ -582,32 +583,37 @@ async function handleTeleportK2AdminRequest(request, url, env, rawDb, method, pa
           .bind(now, userHash, effectiveReplaceDeviceId, ticketCode, wrappedWelcome, ticketDevIdStr),
         rawDb
           .prepare(
-            "DELETE FROM key_envelopes WHERE user_hash = ?1 AND device_id = ?2 AND EXISTS (SELECT 1 FROM live_pairing_tickets WHERE ticket_code = ?3 AND status = 'approved' AND wrapped_welcome_b64u = ?4 AND device_id = ?5)"
+            "DELETE FROM key_envelopes WHERE user_hash = ?1 AND device_id = ?2 AND EXISTS (SELECT 1 FROM user_devices WHERE user_hash = ?1 AND device_id = ?2 AND revoked_at = ?3) AND EXISTS (SELECT 1 FROM live_pairing_tickets WHERE ticket_code = ?4 AND status = 'approved' AND wrapped_welcome_b64u = ?5 AND device_id = ?6)"
           )
-          .bind(userHash, effectiveReplaceDeviceId, ticketCode, wrappedWelcome, ticketDevIdStr),
+          .bind(userHash, effectiveReplaceDeviceId, now, ticketCode, wrappedWelcome, ticketDevIdStr),
         rawDb
           .prepare(
-            "DELETE FROM curator_key_envelopes WHERE user_hash = ?1 AND device_id = ?2 AND EXISTS (SELECT 1 FROM live_pairing_tickets WHERE ticket_code = ?3 AND status = 'approved' AND wrapped_welcome_b64u = ?4 AND device_id = ?5)"
+            "DELETE FROM curator_key_envelopes WHERE user_hash = ?1 AND device_id = ?2 AND EXISTS (SELECT 1 FROM user_devices WHERE user_hash = ?1 AND device_id = ?2 AND revoked_at = ?3) AND EXISTS (SELECT 1 FROM live_pairing_tickets WHERE ticket_code = ?4 AND status = 'approved' AND wrapped_welcome_b64u = ?5 AND device_id = ?6)"
           )
-          .bind(userHash, effectiveReplaceDeviceId, ticketCode, wrappedWelcome, ticketDevIdStr),
+          .bind(userHash, effectiveReplaceDeviceId, now, ticketCode, wrappedWelcome, ticketDevIdStr),
         rawDb
           .prepare(
-            "UPDATE pairing_sessions SET status = 'expired', wrapped_app_keys_b64u = '', wrapped_user_key_b64u = '', wrapped_byo_tg_api_b64u = '' WHERE ((user_hash = ?1 AND (device_id = ?2 OR phone_device_id = ?2)) OR device_id = ?2) AND status != 'expired' AND EXISTS (SELECT 1 FROM live_pairing_tickets WHERE ticket_code = ?3 AND status = 'approved' AND wrapped_welcome_b64u = ?4 AND device_id = ?5)"
+            "UPDATE pairing_sessions SET status = 'expired', wrapped_app_keys_b64u = '', wrapped_user_key_b64u = '', wrapped_byo_tg_api_b64u = '' WHERE ((user_hash = ?1 AND (device_id = ?2 OR phone_device_id = ?2)) OR device_id = ?2) AND status != 'expired' AND EXISTS (SELECT 1 FROM user_devices WHERE user_hash = ?1 AND device_id = ?2 AND revoked_at = ?3) AND EXISTS (SELECT 1 FROM live_pairing_tickets WHERE ticket_code = ?4 AND status = 'approved' AND wrapped_welcome_b64u = ?5 AND device_id = ?6)"
           )
-          .bind(userHash, effectiveReplaceDeviceId, ticketCode, wrappedWelcome, ticketDevIdStr),
+          .bind(userHash, effectiveReplaceDeviceId, now, ticketCode, wrappedWelcome, ticketDevIdStr),
         rawDb
           .prepare(
-            "UPDATE welcome_envelopes SET status = 'revoked', envelope_b64u = '', claim_lock_until_ms = 0 WHERE claimed_by_device_id = ?1 AND status = 'claimed_lock' AND EXISTS (SELECT 1 FROM live_pairing_tickets WHERE ticket_code = ?2 AND status = 'approved' AND wrapped_welcome_b64u = ?3 AND device_id = ?4)"
+            "UPDATE welcome_envelopes SET status = 'revoked', envelope_b64u = '', claim_lock_until_ms = 0 WHERE claimed_by_device_id = ?1 AND status = 'claimed_lock' AND EXISTS (SELECT 1 FROM user_devices WHERE user_hash = ?2 AND device_id = ?1 AND revoked_at = ?3) AND EXISTS (SELECT 1 FROM live_pairing_tickets WHERE ticket_code = ?4 AND status = 'approved' AND wrapped_welcome_b64u = ?5 AND device_id = ?6)"
           )
-          .bind(effectiveReplaceDeviceId, ticketCode, wrappedWelcome, ticketDevIdStr),
+          .bind(effectiveReplaceDeviceId, userHash, now, ticketCode, wrappedWelcome, ticketDevIdStr),
         rawDb
           .prepare(
-            "DELETE FROM active_delivery_chunks WHERE user_hash = ?1 AND device_id = ?2 AND EXISTS (SELECT 1 FROM live_pairing_tickets WHERE ticket_code = ?3 AND status = 'approved' AND wrapped_welcome_b64u = ?4 AND device_id = ?5)"
+            "UPDATE live_pairing_tickets SET status = 'expired', wrapped_welcome_b64u = '' WHERE device_id = ?1 AND ticket_code != ?2 AND status IN ('waiting', 'approved') AND EXISTS (SELECT 1 FROM user_devices WHERE user_hash = ?3 AND device_id = ?1 AND revoked_at = ?4) AND EXISTS (SELECT 1 FROM live_pairing_tickets WHERE ticket_code = ?2 AND status = 'approved' AND wrapped_welcome_b64u = ?5 AND device_id = ?6)"
           )
-          .bind(userHash, effectiveReplaceDeviceId, ticketCode, wrappedWelcome, ticketDevIdStr),
+          .bind(effectiveReplaceDeviceId, ticketCode, userHash, now, wrappedWelcome, ticketDevIdStr),
         rawDb
           .prepare(
-            "INSERT OR IGNORE INTO device_revocations (device_id, user_hash, revoked_by_seq, revoked_at) SELECT ?1, ?2, COALESCE((SELECT MAX(revoked_by_seq) FROM device_revocations), 0) + 1, ?3 WHERE EXISTS (SELECT 1 FROM live_pairing_tickets WHERE ticket_code = ?4 AND status = 'approved' AND wrapped_welcome_b64u = ?5 AND device_id = ?6)"
+            "DELETE FROM active_delivery_chunks WHERE user_hash = ?1 AND device_id = ?2 AND EXISTS (SELECT 1 FROM user_devices WHERE user_hash = ?1 AND device_id = ?2 AND revoked_at = ?3) AND EXISTS (SELECT 1 FROM live_pairing_tickets WHERE ticket_code = ?4 AND status = 'approved' AND wrapped_welcome_b64u = ?5 AND device_id = ?6)"
+          )
+          .bind(userHash, effectiveReplaceDeviceId, now, ticketCode, wrappedWelcome, ticketDevIdStr),
+        rawDb
+          .prepare(
+            "INSERT OR IGNORE INTO device_revocations (device_id, user_hash, revoked_by_seq, revoked_at) SELECT ?1, ?2, COALESCE((SELECT MAX(revoked_by_seq) FROM device_revocations), 0) + 1, ?3 WHERE EXISTS (SELECT 1 FROM user_devices WHERE user_hash = ?2 AND device_id = ?1 AND revoked_at = ?3) AND EXISTS (SELECT 1 FROM live_pairing_tickets WHERE ticket_code = ?4 AND status = 'approved' AND wrapped_welcome_b64u = ?5 AND device_id = ?6)"
           )
           .bind(effectiveReplaceDeviceId, userHash, now, ticketCode, wrappedWelcome, ticketDevIdStr)
       );
@@ -682,7 +688,10 @@ async function handleTeleportK2AdminRequest(request, url, env, rawDb, method, pa
       );
     }
 
-    if (effectiveReplaceDeviceId && typeof tpV14InvalidateDeviceRevocationCache === "function") {
+    const actuallyReplaced = Boolean(
+      effectiveReplaceDeviceId && Number(approveRes?.[2]?.meta?.changes ?? 0) > 0
+    );
+    if (actuallyReplaced && typeof tpV14InvalidateDeviceRevocationCache === "function") {
       tpV14InvalidateDeviceRevocationCache(effectiveReplaceDeviceId);
     }
     if (typeof tpV1InvalidateCatalogKeyVipCache === "function") {
@@ -698,7 +707,7 @@ async function handleTeleportK2AdminRequest(request, url, env, rawDb, method, pa
       role: "vip",
       is_vip: true,
       device_tier: effectiveTier,
-      replaced_device_id: effectiveReplaceDeviceId || null,
+      replaced_device_id: actuallyReplaced ? effectiveReplaceDeviceId : null,
       admin_churn_penalty_applied: false,
     });
   }
@@ -1143,7 +1152,7 @@ async function handleTeleportK2Request(request, url, env, _ctx, method, pathname
 
     if (typeof countD1Subrequest === "function") countD1Subrequest();
     const existingUserRow = await rawDb
-      .prepare("SELECT status FROM allowed_users WHERE user_hash = ?1")
+      .prepare("SELECT status, role FROM allowed_users WHERE user_hash = ?1")
       .bind(userHash)
       .first();
     if (existingUserRow && String(existingUserRow.status || "") === "revoked") {
@@ -1157,6 +1166,8 @@ async function handleTeleportK2Request(request, url, env, _ctx, method, pathname
     const effectiveTier =
       platform === "android_tv" ? "leaf" : tpK2NormalizeDeviceTier(row.device_tier, "leaf");
     const targetRole = effectiveTier === "trusted" ? "trusted" : "member";
+    const sessionRole =
+      existingUserRow && String(existingUserRow.role || "") === "admin" ? "admin" : targetRole;
     const lockUntilMs = now + TP_K2_WELCOME_LOCK_MS;
 
     // Enforce active device quota (consistent with V1.4 pairing/commit)
@@ -1185,7 +1196,7 @@ async function handleTeleportK2Request(request, url, env, _ctx, method, pathname
     const claimTx = await tpV1RunD1BatchWithRetry(rawDb, [
       rawDb
         .prepare(
-          "UPDATE welcome_envelopes SET status = 'claimed_lock', claimed_by_device_id = ?1, claim_lock_until_ms = ?2, target_user_hash = CASE WHEN target_user_hash = '' THEN ?3 ELSE target_user_hash END WHERE invite_id = ?4 AND (status = 'pending' OR (status = 'claimed_lock' AND (claimed_by_device_id = ?1 OR claim_lock_until_ms <= ?5))) AND expires_at_ms > ?5 AND failed_attempts < ?6 AND NOT EXISTS (SELECT 1 FROM allowed_users WHERE user_hash = ?3 AND status = 'revoked') AND NOT EXISTS (SELECT 1 FROM device_revocations WHERE device_id = ?1) AND NOT EXISTS (SELECT 1 FROM user_devices WHERE device_id = ?1 AND user_hash != ?3) AND (SELECT COUNT(1) FROM user_devices WHERE user_hash = ?3 AND revoked_at IS NULL AND device_id != ?1) < ?7"
+          "UPDATE welcome_envelopes SET status = 'claimed_lock', claimed_by_device_id = ?1, claim_lock_until_ms = ?2, target_user_hash = CASE WHEN target_user_hash = '' THEN ?3 ELSE target_user_hash END WHERE invite_id = ?4 AND (status = 'pending' OR (status = 'claimed_lock' AND (claimed_by_device_id = ?1 OR claim_lock_until_ms <= ?5))) AND expires_at_ms > ?5 AND failed_attempts < ?6 AND NOT EXISTS (SELECT 1 FROM allowed_users WHERE user_hash = ?3 AND status = 'revoked') AND NOT EXISTS (SELECT 1 FROM device_revocations WHERE device_id = ?1) AND NOT EXISTS (SELECT 1 FROM user_devices WHERE device_id = ?1 AND user_hash != ?3) AND NOT EXISTS (SELECT 1 FROM user_devices WHERE user_hash = ?3 AND device_id = ?1 AND revoked_at IS NOT NULL) AND (SELECT COUNT(1) FROM user_devices WHERE user_hash = ?3 AND revoked_at IS NULL AND device_id != ?1) < ?7"
         )
         .bind(
           deviceId,
@@ -1281,7 +1292,7 @@ async function handleTeleportK2Request(request, url, env, _ctx, method, pathname
     const sessionExpiresAt = now + TP_V1_SESSION_TTL_MS;
     const sessionToken = await tpV1SignToken(env, "tp1s", {
       uh: userHash,
-      role: targetRole,
+      role: sessionRole,
       vip: isQuarantinedUser ? 0 : 1,
       did: deviceId,
       tier: effectiveTier,
@@ -2367,7 +2378,7 @@ async function handleTeleportK2Request(request, url, env, _ctx, method, pathname
     if (typeof countD1Subrequest === "function") countD1Subrequest();
     const row = await rawDb
       .prepare(
-        "SELECT c.card_id, c.user_hash, c.claim_token_hash_b64u, c.envelope_b64u, c.device_tier, c.failed_attempts, c.status, u.status AS user_status FROM club_cards c LEFT JOIN allowed_users u ON u.user_hash = c.user_hash WHERE c.card_id = ?1"
+        "SELECT c.card_id, c.user_hash, c.claim_token_hash_b64u, c.envelope_b64u, c.device_tier, c.failed_attempts, c.status, u.status AS user_status, u.role AS user_role FROM club_cards c LEFT JOIN allowed_users u ON u.user_hash = c.user_hash WHERE c.card_id = ?1"
       )
       .bind(cardId)
       .first();
@@ -2432,6 +2443,7 @@ async function handleTeleportK2Request(request, url, env, _ctx, method, pathname
     const effectiveTier =
       platform === "android_tv" ? "leaf" : tpK2NormalizeDeviceTier(row.device_tier, "leaf");
     const targetRole = effectiveTier === "trusted" ? "trusted" : "member";
+    const sessionRole = String(row.user_role || "") === "admin" ? "admin" : targetRole;
 
     // Enforce active device quota on club-card claims (prevents unbounded device sprawl from leaked cards)
     if (typeof countD1Subrequest === "function") countD1Subrequest();
@@ -2531,7 +2543,7 @@ async function handleTeleportK2Request(request, url, env, _ctx, method, pathname
     const sessionExpiresAt = now + TP_V1_SESSION_TTL_MS;
     const sessionToken = await tpV1SignToken(env, "tp1s", {
       uh: userHash,
-      role: targetRole,
+      role: sessionRole,
       vip: isQuarantinedUser ? 0 : 1,
       did: deviceId,
       tier: effectiveTier,

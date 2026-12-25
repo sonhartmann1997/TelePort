@@ -1002,7 +1002,473 @@ if missing:
   assert.equal(Number(quotaActiveAfter.cnt), 4, 'Active device count must remain 4 after replacement');
   console.log('[PASS] 12. K2 live-pairing/approve enforces 4-device quota and supports atomic device replacement');
 
-  console.log('ALL_AUDIT_2026_HARDENING_TESTS_PASSED (12/12)');
+  // 13. K2 live-pairing/approve with foreign replace_device_id must NEVER tombstone or revoke another user's device
+  const foreignProtectDevId = dev1Id; // belongs to userHash (uh_audit_user_1), NOT uh_foreign_target
+  const targetCleanUh = 'uh_replace_scope_target';
+  sqlite
+    .prepare(
+      "INSERT INTO allowed_users (user_hash, role, status, is_vip, created_at, updated_at) VALUES (?, 'member', 'active', 1, ?, ?)"
+    )
+    .run(targetCleanUh, now, now);
+  sqlite
+    .prepare(
+      "INSERT INTO welcome_envelopes (invite_id, claim_token_hash_b64u, envelope_b64u, role, device_tier, label_hint_enc, target_user_hash, claimed_by_device_id, claim_lock_until_ms, failed_attempts, expires_at_ms, created_at_ms, status) VALUES ('inv_foreign_guard_1', 'hash_fg_1', 'keep_me_env', 'vip', 'leaf', '', ?, ?, ?, 0, ?, ?, 'claimed_lock')"
+    )
+    .run(userHash, foreignProtectDevId, now + 60_000, now + 3600_000, now);
+
+  const scopeDev = genEd25519Device();
+  const scopeDevId = 'dev_scope_approved_1';
+  const scopeBindSig = signEd25519(
+    scopeDev.privKey,
+    `TP_ENC_BIND\n${scopeDevId}\n${scopeDev.encPubB64u}\n${scopeDev.pubB64u}`
+  );
+  const scopeOpenRes = await worker.fetch(
+    new Request('https://tp.example/api/v1/live-pairing/open', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        device_id: scopeDevId,
+        device_pubkey_b64u: scopeDev.pubB64u,
+        enc_pub_key: scopeDev.encPubB64u,
+        enc_key_sig_b64u: scopeBindSig,
+        device_name: 'Scope Test Device',
+        platform: 'web',
+        device_tier: 'leaf',
+      }),
+    }),
+    env,
+    ctx
+  );
+  assert.equal(scopeOpenRes.status, 200);
+  const scopeOpenJson = (await scopeOpenRes.json()) as any;
+  const foreignReplaceBody = JSON.stringify({
+    ticket_code: scopeOpenJson.ticket_code,
+    wrapped_welcome_b64u: validWrappedWelcome,
+    target_user_hash: targetCleanUh,
+    device_tier: 'leaf',
+    replace_device_id: foreignProtectDevId, // foreign user's device_id!
+  });
+  const foreignReplaceRes = await worker.fetch(
+    new Request('https://tp.example/api/v1/admin/live-pairing/approve', {
+      method: 'POST',
+      headers: buildAdminHeaders('POST', '/api/v1/admin/live-pairing/approve', foreignReplaceBody),
+      body: foreignReplaceBody,
+    }),
+    env,
+    ctx
+  );
+  assert.equal(foreignReplaceRes.status, 200);
+  const foreignReplaceJson = (await foreignReplaceRes.json()) as any;
+  assert.equal(
+    foreignReplaceJson.replaced_device_id,
+    null,
+    'replaced_device_id must be null when target user did not own replace_device_id'
+  );
+  const foreignTombstone = sqlite
+    .prepare('SELECT device_id FROM device_revocations WHERE device_id = ?')
+    .get(foreignProtectDevId);
+  assert.equal(
+    foreignTombstone,
+    undefined,
+    'Foreign replace_device_id must NEVER be tombstoned in device_revocations'
+  );
+  const foreignWelcome = sqlite
+    .prepare("SELECT status, envelope_b64u FROM welcome_envelopes WHERE invite_id = 'inv_foreign_guard_1'")
+    .get() as { status: string; envelope_b64u: string };
+  assert.equal(foreignWelcome.status, 'claimed_lock', 'Foreign welcome_envelope must stay untouched');
+  assert.equal(foreignWelcome.envelope_b64u, 'keep_me_env', 'Foreign welcome_envelope payload must stay intact');
+  console.log('[PASS] 13. K2 live-pairing/approve scopes replace_device_id strictly to target user (no cross-user tombstone)');
+
+  // 14. Guest-pass revocation (both user & admin) wipes wrapped_readonly_app_key_b64u in D1
+  const gpRows = sqlite
+    .prepare('SELECT pass_id FROM guest_passes WHERE owner_user_hash = ? AND is_revoked = 0 LIMIT 2')
+    .all(userHash) as Array<{ pass_id: string }>;
+  assert.equal(gpRows.length, 2, 'Expected at least 2 active guest passes for revocation wipe test');
+  const userRevBody = JSON.stringify({ pass_id: gpRows[0].pass_id });
+  const userRevRes = await worker.fetch(
+    new Request('https://tp.example/api/user/guest-pass/revoke', {
+      method: 'POST',
+      headers: buildDevAuthV2Headers('POST', '/api/user/guest-pass/revoke', dev1Id, dev1.privKey, userRevBody, Date.now() + 200),
+      body: userRevBody,
+    }),
+    env,
+    ctx
+  );
+  assert.equal(userRevRes.status, 200);
+  const gpAfterUserRev = sqlite
+    .prepare('SELECT is_revoked, wrapped_readonly_app_key_b64u FROM guest_passes WHERE pass_id = ?')
+    .get(gpRows[0].pass_id) as { is_revoked: number; wrapped_readonly_app_key_b64u: string };
+  assert.equal(gpAfterUserRev.is_revoked, 1);
+  assert.equal(gpAfterUserRev.wrapped_readonly_app_key_b64u, '', 'User guest-pass revoke must wipe wrapped key');
+
+  const adminRevBody = JSON.stringify({ pass_id: gpRows[1].pass_id });
+  const adminRevRes = await worker.fetch(
+    new Request('https://tp.example/api/v1/admin/guest-passes/revoke', {
+      method: 'POST',
+      headers: buildAdminHeaders('POST', '/api/v1/admin/guest-passes/revoke', adminRevBody),
+      body: adminRevBody,
+    }),
+    env,
+    ctx
+  );
+  assert.equal(adminRevRes.status, 200);
+  const gpAfterAdminRev = sqlite
+    .prepare('SELECT is_revoked, wrapped_readonly_app_key_b64u FROM guest_passes WHERE pass_id = ?')
+    .get(gpRows[1].pass_id) as { is_revoked: number; wrapped_readonly_app_key_b64u: string };
+  assert.equal(gpAfterAdminRev.is_revoked, 1);
+  assert.equal(gpAfterAdminRev.wrapped_readonly_app_key_b64u, '', 'Admin guest-pass revoke must wipe wrapped key');
+  console.log('[PASS] 14. Guest-pass revoke (user & admin) wipes wrapped_readonly_app_key_b64u in D1');
+
+  // 15. Unauthenticated GET /api/v1/items returns 404 with strictly 0 D1 subrequests
+  let d1Touches = 0;
+  const spyDb = new Proxy(db, {
+    get(target, prop, receiver) {
+      if (prop === 'prepare' || prop === 'batch' || prop === 'exec') {
+        d1Touches++;
+      }
+      return Reflect.get(target, prop, receiver);
+    },
+  });
+  const unauthItemsRes = await worker.fetch(
+    new Request('https://tp.example/api/v1/items', { method: 'GET' }),
+    { ...env, DB: spyDb },
+    ctx
+  );
+  assert.equal(unauthItemsRes.status, 404, 'Unauthenticated GET /api/v1/items must return 404');
+  assert.equal(d1Touches, 0, 'Unauthenticated GET /api/v1/items must perform strictly 0 D1 subrequests');
+  console.log('[PASS] 15. Unauthenticated GET /api/v1/items enforces 0-D1 pre-auth guard');
+
+  // 16. Existing admin claiming welcome/claim & club-card/claim keeps role='admin' in minted session_token
+  const decodeSessionPayload = (tok: string) => {
+    const seg = String(tok || '').split('.')[1] || '';
+    return JSON.parse(Buffer.from(seg, 'base64url').toString('utf8'));
+  };
+  assert.equal(
+    decodeSessionPayload(webClaimJson.session_token).role,
+    'admin',
+    'welcome/claim for an existing admin must preserve role=admin in minted session_token'
+  );
+  const adminCardTokenRaw = new Uint8Array(crypto.randomBytes(32));
+  const adminCardTokenB64u = bytesToBase64Url(adminCardTokenRaw);
+  const adminCardHash = bytesToBase64Url(
+    new Uint8Array(crypto.createHash('sha256').update(adminCardTokenRaw).digest())
+  );
+  sqlite
+    .prepare(
+      "INSERT INTO club_cards (card_id, user_hash, claim_token_hash_b64u, envelope_b64u, device_tier, failed_attempts, status, created_at_ms, last_used_at_ms) VALUES ('card_admin_role_1', ?, ?, 'dummy_card_env', 'leaf', 0, 'active', ?, 0)"
+    )
+    .run(tgAdminUh, adminCardHash, now);
+  const adminCardDev = genEd25519Device();
+  const adminCardDevId = 'dev_admin_card_4';
+  const adminCardBindSig = signEd25519(
+    adminCardDev.privKey,
+    `TP_ENC_BIND\n${adminCardDevId}\n${adminCardDev.encPubB64u}\n${adminCardDev.pubB64u}`
+  );
+  const adminCardClaimRes = await worker.fetch(
+    new Request('https://tp.example/api/v1/club-card/claim', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        card_id: 'card_admin_role_1',
+        claim_token_b64u: adminCardTokenB64u,
+        device_id: adminCardDevId,
+        device_pubkey_b64u: adminCardDev.pubB64u,
+        enc_pub_key: adminCardDev.encPubB64u,
+        enc_key_sig_b64u: adminCardBindSig,
+        device_name: 'Admin Club Card Browser',
+        platform: 'web',
+      }),
+    }),
+    env,
+    ctx
+  );
+  assert.equal(adminCardClaimRes.status, 200, 'club-card/claim for admin must succeed');
+  const adminCardClaimJson = (await adminCardClaimRes.json()) as any;
+  assert.equal(
+    decodeSessionPayload(adminCardClaimJson.session_token).role,
+    'admin',
+    'club-card/claim for an existing admin must preserve role=admin in minted session_token'
+  );
+  console.log('[PASS] 16. welcome/claim & club-card/claim preserve existing admin role in session_token');
+
+  // 17. Checkpoint 2: Keyring.isAuthenticated(), Catalog.getCatalogCount(), Catalog.getStatus() & buildSyncAuthHeaders logout guard
+  const { TelePortClientKeyring } = await import('../src/crypto/teleport-keyring.ts');
+  const { TelePortCatalogSyncEngine } = await import('../src/catalog/teleport-catalog-sync.ts');
+
+  const prevWin = (globalThis as any).window;
+  try {
+    (globalThis as any).window = {
+      _tpExplicitLogoutActive: false,
+      Telegram: { WebApp: { initData: 'user=123&hash=abc' } },
+    };
+
+    const kr = new TelePortClientKeyring();
+    assert.equal(typeof kr.isAuthenticated, 'function', 'TelePortClientKeyring must expose isAuthenticated()');
+    assert.equal(kr.isAuthenticated(), false, 'Fresh keyring without sessionToken must not be authenticated');
+    (kr as any).sessionToken = 'tp1s.dummy.sig';
+    assert.equal(kr.isAuthenticated(), true, 'Keyring with active sessionToken must report isAuthenticated() === true');
+    (kr as any).deviceRevoked = true;
+    assert.equal(kr.isAuthenticated(), false, 'Revoked keyring must report isAuthenticated() === false');
+    (kr as any).deviceRevoked = false;
+    (globalThis as any).window._tpExplicitLogoutActive = true;
+    assert.equal(kr.isAuthenticated(), false, 'Explicitly logged-out keyring must report isAuthenticated() === false');
+
+    const cat = new TelePortCatalogSyncEngine(kr);
+    assert.equal(typeof cat.getCatalogCount, 'function', 'TelePortCatalog must expose getCatalogCount()');
+    assert.equal(typeof cat.getStatus, 'function', 'TelePortCatalog must expose getStatus()');
+    (cat as any).cachedCatalogCursorRev = 42;
+    (cat as any).cachedDbEpochId = 'epoch_cp2_test';
+    const catStatus = cat.getStatus();
+    assert.equal(catStatus.last_revision_id, 42, 'getStatus().last_revision_id must reflect cached catalog_cursor_rev');
+    assert.equal(catStatus.db_epoch_id, 'epoch_cp2_test', 'getStatus().db_epoch_id must reflect cached db_epoch_id');
+    assert.equal(catStatus.catalog_count, cat.getCatalogCount(), 'getStatus().catalog_count must equal getCatalogCount()');
+
+    // Verify buildSyncAuthHeaders omits all auth headers during explicit logout
+    const logoutHeaders = (cat as any).buildSyncAuthHeaders({}, 'POST', '/api/v1/user/progress', '{}');
+    assert.equal(logoutHeaders['Authorization'], undefined, 'buildSyncAuthHeaders must omit Authorization during explicit logout');
+    assert.equal(logoutHeaders['X-Telegram-Init-Data'], undefined, 'buildSyncAuthHeaders must omit X-Telegram-Init-Data during explicit logout');
+    (globalThis as any).window._tpExplicitLogoutActive = false;
+    const tokenHeaders = (cat as any).buildSyncAuthHeaders({}, 'POST', '/api/v1/user/progress', '{}');
+    assert.equal(tokenHeaders['Authorization'], 'Bearer tp1s.dummy.sig', 'buildSyncAuthHeaders must attach Bearer token when authenticated');
+    assert.equal(tokenHeaders['X-Telegram-Init-Data'], undefined, 'buildSyncAuthHeaders must NOT attach stale initData when Bearer token is present');
+    (kr as any).sessionToken = '';
+    const initOnlyHeaders = (cat as any).buildSyncAuthHeaders({}, 'GET', '/api/v1/user/state');
+    assert.equal(initOnlyHeaders['X-Telegram-Init-Data'], 'user=123&hash=abc', 'buildSyncAuthHeaders may attach initData only when no session token exists');
+  } finally {
+    if (prevWin === undefined) {
+      delete (globalThis as any).window;
+    } else {
+      (globalThis as any).window = prevWin;
+    }
+  }
+  console.log('[PASS] 17. Keyring.isAuthenticated(), Catalog.getCatalogCount()/getStatus(), and buildSyncAuthHeaders logout/initData guards verified');
+
+  // 18. Checkpoint 2: Dual SW message listener deduplication & tma-vault fallback TP_DEV_AUTH_V2 contract
+  const fsMod = await import('node:fs');
+  const shell08c1Src = fsMod.readFileSync('worker-modules/08c-1-tma-js-bootstrap-state-keyring.js', 'utf8');
+  const tmaVaultSrc = fsMod.readFileSync('src/mtproto/tma-vault.ts', 'utf8');
+  assert.ok(
+    shell08c1Src.includes('__tpSwMessageClaimed') && tmaVaultSrc.includes('__tpSwMessageClaimed'),
+    'Both 08c-1 and tma-vault.ts must coordinate SW message replies via window.__tpSwMessageClaimed'
+  );
+  assert.ok(
+    tmaVaultSrc.includes('winAny.TelePortStreamBridge.getStreamMeta(streamId)'),
+    'tma-vault.ts SW rehydration handler must fall back to TelePortStreamBridge.getStreamMeta(streamId)'
+  );
+  assert.ok(
+    tmaVaultSrc.includes('fallbackDeviceAuthHeaders') && tmaVaultSrc.includes('buildPureBrowserDeviceAuthHeaders'),
+    'tma-vault.ts fetchWorkerJsonWithAuth fallback must attach TP_DEV_AUTH_V2 device auth headers'
+  );
+  console.log('[PASS] 18. SW message deduplication & tma-vault fallback TP_DEV_AUTH_V2 contract verified');
+
+  // 19. Checkpoint 3: Every Android->Web window.__tpOn* callback has a Web UI handler & applyNativeWatchProgressUpdate works cleanly
+  const pathMod = await import('node:path');
+  const cp3KtDir = 'android-app/app/src/main/java/com/teleport/app';
+  const cp3KtFiles = fsMod.readdirSync(cp3KtDir).filter((f) => f.endsWith('.kt'));
+  const androidCallbacks = new Set<string>();
+  for (const f of cp3KtFiles) {
+    const src = fsMod.readFileSync(pathMod.join(cp3KtDir, f), 'utf8');
+    let m: RegExpExecArray | null;
+    const re = /window\.(__tpOn[A-Za-z0-9_]+)/g;
+    while ((m = re.exec(src))) {
+      androidCallbacks.add(m[1]);
+    }
+  }
+  const all08Src = fsMod
+    .readdirSync('worker-modules')
+    .filter((f) => f.startsWith('08') && f.endsWith('.js'))
+    .map((f) => fsMod.readFileSync(pathMod.join('worker-modules', f), 'utf8'))
+    .join('\n');
+  assert.ok(androidCallbacks.size >= 8, `Expected >= 8 Android->Web callbacks, found ${androidCallbacks.size}`);
+  for (const cb of androidCallbacks) {
+    assert.ok(
+      new RegExp(`window\\.${cb}\\s*=`).test(all08Src),
+      `Android->Web callback window.${cb} must be defined in Web UI (worker-modules/08*.js)`
+    );
+  }
+  // Behavioral test for applyNativeWatchProgressUpdate (dirty must stay false to avoid duplicate OCC pushes)
+  const krNative = new TelePortClientKeyring();
+  const catNative = new TelePortCatalogSyncEngine(krNative);
+  const appliedProg = await catNative.applyNativeWatchProgressUpdate({
+    media_id: 'm_550',
+    profile_id: 'default',
+    season: 0,
+    episode: 0,
+    position_sec: 1234.56,
+    duration_sec: 7200,
+    updated_at: Date.now(),
+  });
+  assert.ok(appliedProg, 'applyNativeWatchProgressUpdate must return a WatchProgressRecord');
+  assert.equal(appliedProg!.dirty, false, 'Native watch progress must stay dirty=false so WebView does not duplicate Android OCC sync');
+  assert.equal(appliedProg!.state.position_sec, 1234.6, 'Native watch progress position must be rounded to 0.1s');
+  console.log(`[PASS] 19. All ${androidCallbacks.size} Android->Web __tpOn* callbacks wired & applyNativeWatchProgressUpdate verified`);
+
+  // 20. Checkpoint 3: Null-PSK & already-registered 6-digit Live-Pairing card never hides live panel
+  assert.ok(
+    shell08c1Src.includes('if (!isRegistered || liveActive)'),
+    'renderOption3WaitingCardHtml must render 6-digit Setup Studio live panel even when deviceRegistered === true'
+  );
+  assert.ok(
+    shell08c1Src.includes('_tpDeviceOnboardingState.importOpen = true;') &&
+      shell08c1Src.includes('document.getElementById("tpOnboardManualKeyInp")'),
+    'openK3DirectOnboardingFromAccountClient("code") must open and focus tpOnboardManualKeyInp for logged-in users'
+  );
+  console.log('[PASS] 20. Null-PSK & already-registered 6-digit Live-Pairing UI parity verified');
+
+  // 21. Checkpoint 4: Android / Fire TV auth clock-drift retry, session binding, __tpOnNativePaired parity & manifest guards
+  const authKtSrc = fsMod.readFileSync('android-app/app/src/main/java/com/teleport/app/TeleportAuthClient.kt', 'utf8');
+  const setupKtSrc = fsMod.readFileSync('android-app/app/src/main/java/com/teleport/app/MainActivityOnboardingAndSetup.kt', 'utf8');
+  const errKtSrc = fsMod.readFileSync('android-app/app/src/main/java/com/teleport/app/TeleportErrorTranslator.kt', 'utf8');
+  const manifestSrc = fsMod.readFileSync('android-app/app/src/main/AndroidManifest.xml', 'utf8');
+
+  assert.ok(
+    authKtSrc.includes('if (rawResp.statusCode == 401)') && authKtSrc.includes('buildPollRequest()'),
+    'TeleportAuthClient.pollLivePairingTicket must perform 1x clock-drift resync & retry on HTTP 401'
+  );
+  const welcomeIdx = authKtSrc.indexOf('suspend fun redeemWelcomeInvite');
+  const clubIdx = authKtSrc.indexOf('suspend fun redeemClubCard');
+  assert.ok(welcomeIdx > 0 && clubIdx > welcomeIdx, 'redeemWelcomeInvite and redeemClubCard must exist');
+  assert.ok(
+    authKtSrc.slice(welcomeIdx, clubIdx).includes('X-Teleport-Session') &&
+      authKtSrc.slice(clubIdx, clubIdx + 2500).includes('X-Teleport-Session'),
+    'Both redeemWelcomeInvite and redeemClubCard must forward existing X-Teleport-Session / Bearer token for account binding'
+  );
+  const pairedNotifyMatches = setupKtSrc.match(/window\.__tpOnNativePaired\(/g) || [];
+  assert.ok(
+    pairedNotifyMatches.length >= 5,
+    `MainActivityOnboardingAndSetup.kt must emit window.__tpOnNativePaired() across all pairing flows (found ${pairedNotifyMatches.length})`
+  );
+  assert.ok(
+    errKtSrc.includes('USER_PSK_REQUIRED_') && errKtSrc.includes('LEAF_DEVICE_'),
+    'TeleportErrorTranslator.kt must translate Leaf/PSK pairing commit errors into German'
+  );
+  assert.ok(
+    manifestSrc.includes('android:allowBackup="false"') &&
+      manifestSrc.includes('android:usesCleartextTraffic="false"') &&
+      manifestSrc.includes('android:process=":player"'),
+    'AndroidManifest.xml must enforce allowBackup=false, usesCleartextTraffic=false, and :player process isolation'
+  );
+  console.log('[PASS] 21. Android / Fire TV auth, live-pairing clock retry, __tpOnNativePaired & manifest security invariants verified');
+
+  // 22. Checkpoint 5: Flatpak Setup Studio <-> admin-ops.ts 100% subcommand & flag parity + TV Leaf lock + Python AST check
+  const { execFileSync: cp5ExecFileSync } = await import('node:child_process');
+  const adminOpsSrc = fsMod.readFileSync('scripts/admin-ops.ts', 'utf8');
+  const flatpakPyPath = 'tools/teleport-setup-flatpak/app/teleport_setup_studio.py';
+  const flatpakPySrc = fsMod.readFileSync(flatpakPyPath, 'utf8');
+
+  // 22a. admin-ops.ts approve-live-pairing forces Leaf-0x01 for android_tv tickets even when --tier trusted is passed
+  const approveLiveIdx = adminOpsSrc.indexOf("if (sub === 'approve-live-pairing')");
+  assert.ok(approveLiveIdx > 0, 'approve-live-pairing command must exist in scripts/admin-ops.ts');
+  const approveLiveSlice = adminOpsSrc.slice(approveLiveIdx, approveLiveIdx + 4200);
+  assert.ok(
+    approveLiveSlice.includes("ticketPlatform === 'android_tv' ? 'leaf' : deviceTierArg") &&
+      approveLiveSlice.includes("if (effectiveDeviceTier === 'trusted')"),
+    'admin-ops.ts approve-live-pairing must force effectiveDeviceTier=leaf for android_tv tickets'
+  );
+
+  // 22b. Python syntax, AST self-method integrity, 100% admin-ops command & flag parity
+  const cp5PyCheckScript = [
+    'import ast, json, py_compile, re, sys',
+    'py_compile.compile(sys.argv[1], doraise=True)',
+    'with open(sys.argv[1], "r", encoding="utf-8") as f: py_src = f.read()',
+    'with open(sys.argv[2], "r", encoding="utf-8") as f: admin_src = f.read()',
+    'tree = ast.parse(py_src)',
+    'admin_cmds = set(re.findall(r"if\\s*\\(\\s*sub\\s*===\\s*\'([a-z0-9-]+)\'", admin_src))',
+    'admin_cmds |= set(re.findall(r"sub\\s*===\\s*\'([a-z0-9-]+)\'", admin_src))',
+    'admin_flags = set(re.findall(r"a\\s*===\\s*\'(--[a-z0-9-]+)\'", admin_src))',
+    'called_cmds = set()',
+    'bad_flags = []',
+    'for node in ast.walk(tree):',
+    '    if isinstance(node, ast.List):',
+    '        elts = [e.value if isinstance(e, ast.Constant) and isinstance(e.value, str) else "<expr>" for e in node.elts]',
+    '        if "scripts/admin-ops.ts" in elts:',
+    '            idx = elts.index("scripts/admin-ops.ts")',
+    '            if idx + 1 < len(elts) and not elts[idx + 1].startswith("<"):',
+    '                called_cmds.add(elts[idx + 1])',
+    '            for fl in elts[idx + 2:]:',
+    '                if fl.startswith("--") and fl not in admin_flags:',
+    '                    bad_flags.append((node.lineno, elts[idx + 1], fl))',
+    'missing_self = []',
+    'gtk_base = {"set_title","set_default_size","set_content","present","close","destroy","add_toast","get_application","get_display","get_clipboard","connect","set_resizable","add_controller","get_native","activate","run","quit","add_window","get_active_window","set_accels_for_action","add_action","set_visible","get_visible","queue_draw","set_sensitive"}',
+    'for cls in tree.body:',
+    '    if isinstance(cls, ast.ClassDef):',
+    '        defs = {it.name for it in cls.body if isinstance(it, (ast.FunctionDef, ast.AsyncFunctionDef))}',
+    '        attrs = set()',
+    '        for sub in ast.walk(cls):',
+    '            if isinstance(sub, ast.Assign):',
+    '                for t in sub.targets:',
+    '                    if isinstance(t, ast.Attribute) and isinstance(t.value, ast.Name) and t.value.id == "self": attrs.add(t.attr)',
+    '            elif isinstance(sub, ast.AnnAssign) and isinstance(sub.target, ast.Attribute) and isinstance(sub.target.value, ast.Name) and sub.target.value.id == "self":',
+    '                attrs.add(sub.target.attr)',
+    '        for sub in ast.walk(cls):',
+    '            if isinstance(sub, ast.Call) and isinstance(sub.func, ast.Attribute) and isinstance(sub.func.value, ast.Name) and sub.func.value.id == "self":',
+    '                if sub.func.attr not in defs and sub.func.attr not in attrs and sub.func.attr not in gtk_base:',
+    '                    missing_self.append((cls.name, sub.lineno, sub.func.attr))',
+    'print(json.dumps({"admin_cmds": len(admin_cmds), "called_cmds": len(called_cmds), "unwired": sorted(admin_cmds - called_cmds), "unknown_cmds": sorted(called_cmds - admin_cmds), "bad_flags": bad_flags, "missing_self": missing_self}))',
+  ].join('\n');
+  const pyCheckOut = cp5ExecFileSync('python3', ['-c', cp5PyCheckScript, flatpakPyPath, 'scripts/admin-ops.ts'], {
+    encoding: 'utf8',
+  }).trim();
+  const pyParity = JSON.parse(pyCheckOut) as {
+    admin_cmds: number;
+    called_cmds: number;
+    unwired: string[];
+    unknown_cmds: string[];
+    bad_flags: unknown[];
+    missing_self: unknown[];
+  };
+  assert.deepEqual(pyParity.unwired, [], `Every admin-ops.ts command must be wired in Setup Studio (unwired: ${pyParity.unwired.join(', ')})`);
+  assert.deepEqual(pyParity.unknown_cmds, [], `Setup Studio must not invoke unknown admin-ops commands (${pyParity.unknown_cmds.join(', ')})`);
+  assert.deepEqual(pyParity.bad_flags, [], `Setup Studio must not pass unknown admin-ops CLI flags (${JSON.stringify(pyParity.bad_flags)})`);
+  assert.deepEqual(pyParity.missing_self, [], `Setup Studio classes must have zero missing self.* calls (${JSON.stringify(pyParity.missing_self)})`);
+  console.log(`[PASS] 22. Flatpak Setup Studio <-> admin-ops.ts 100% parity (${pyParity.called_cmds}/${pyParity.admin_cmds} commands, 0 bad flags, 0 missing self methods) & TV Leaf lock verified`);
+
+  // 23. Checkpoint 5: Named 4-device swap picker, German CLI error translator & GTK4 markup/tooltip escaping
+  assert.ok(
+    flatpakPySrc.includes('self.vip_live_replace_combo') &&
+      flatpakPySrc.includes('self.vip_live_quota_lbl') &&
+      flatpakPySrc.includes('def _format_live_pairing_device_choices') &&
+      flatpakPySrc.includes('argv.extend(["--replace-device-id", selected_replace_did])'),
+    'Setup Studio must offer named device selection dropdown for 4-device replacement'
+  );
+  assert.ok(
+    flatpakPySrc.includes('def _on_admin_init_escrow_key') &&
+      flatpakPySrc.includes('def _on_open_create_classic_invite_dialog') &&
+      flatpakPySrc.includes('def _on_admin_list_classic_invites') &&
+      flatpakPySrc.includes('def _on_admin_revoke_classic_invite'),
+    'Setup Studio must wire escrow-key init and classic invite management'
+  );
+  assert.ok(
+    flatpakPySrc.includes('GLib.markup_escape_text(pub_file.read_text(encoding="utf-8").strip())') &&
+      flatpakPySrc.includes('GLib.markup_escape_text(fp_file.read_text(encoding="utf-8").strip())') &&
+      !flatpakPySrc.match(/set_tooltip_text\([^)]*&amp;/) &&
+      !flatpakPySrc.match(/_set_tip\([^)]*&amp;/),
+    'Setup Studio must escape dynamic GTK4 row subtitles and keep plain-text tooltips free of raw &amp; entities'
+  );
+
+  // Execute translate_teleport_cli_error directly via Python to verify German translations
+  const cp5PyErrTestScript = [
+    'import ast, json, re, sys',
+    'from typing import Optional, Tuple',
+    'with open(sys.argv[1], "r", encoding="utf-8") as f: src = f.read()',
+    'tree = ast.parse(src)',
+    'ns = {"re": re, "json": json, "Optional": Optional, "Tuple": Tuple}',
+    'for node in tree.body:',
+    '    if isinstance(node, ast.FunctionDef) and node.name in ("extract_json_object_from_output", "classify_cli_http_warning", "translate_teleport_cli_error"):',
+    '        exec(compile(ast.Module(body=[node], type_ignores=[]), "<t>", "exec"), ns)',
+    'fn = ns["translate_teleport_cli_error"]',
+    'assert "4/4" in fn("ADMIN_API_ERROR (HTTP 403): {\\"error\\":\\"MAX_ACTIVE_" + "DEVICES_REACHED\\"}")',
+    'assert "30-Tage" in fn("HTTP 429 REVOCATION_CHURN_" + "LIMIT_EXCEEDED")',
+    'assert "Treuhänder" in fn("HTTP 404 ESCROW_NOT_" + "FOUND")',
+    'assert "2-Phasen" in fn("HTTP 409 INCOMPLETE_STAGED_" + "ENVELOPES")',
+    'assert "Tageslimit" in fn("HTTP 503 D1_DAILY_WRITE_" + "LIMIT_EXCEEDED")',
+    'print("PY_ERR_TRANSLATOR_OK")',
+  ].join('\n');
+  const pyErrOut = cp5ExecFileSync('python3', ['-c', cp5PyErrTestScript, flatpakPyPath], { encoding: 'utf8' }).trim();
+  assert.equal(pyErrOut, 'PY_ERR_TRANSLATOR_OK', 'translate_teleport_cli_error must translate all quota/churn/escrow/rotation/D1 codes');
+  console.log('[PASS] 23. Flatpak named 4-device replacement picker, German CLI error translator & GTK4 markup/tooltip escaping verified');
+
+  console.log('ALL_AUDIT_2026_HARDENING_TESTS_PASSED (23/23)');
 }
 
 runTests().catch((err) => {

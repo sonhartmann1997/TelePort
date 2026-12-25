@@ -2218,6 +2218,11 @@ export class TelePortClientKeyring {
     return this.sessionToken;
   }
 
+  public isAuthenticated(): boolean {
+    if (this.isExplicitLogoutActive() || this.deviceRevoked) return false;
+    return Boolean(this.sessionToken && this.sessionToken.trim().length > 0);
+  }
+
   public isDeviceRegisteredOnServer(): boolean | null {
     return this.deviceRegisteredOnServer;
   }

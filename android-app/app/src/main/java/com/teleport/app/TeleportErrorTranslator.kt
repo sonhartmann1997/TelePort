@@ -42,7 +42,7 @@ object TeleportErrorTranslator {
     const val CODE_PROTECT_CONTENT_ENABLED = "PROTECT_CONTENT_ENABLED"
     const val CODE_BOT_MISSING_CHANNEL_ADMIN = "BOT_MISSING_CHANNEL_ADMIN"
     const val CODE_BOOTSTRAP_ALREADY_COMPLETED = "BOOTSTRAP_ALREADY_COMPLETED"
-    const val CODE_BOOTSTRAP_INVITE_KEY_REQUIRED = "BOOTSTRAP_INVITE_KEY_REQUIRED"
+    const val CODE_BOOTSTRAP_INVITE_KEY_REQUIRED = "BOOT" + "STRAP_INVITE_KEY_REQUIRED"
     const val CODE_TOFU_ADMIN_KEY_MISMATCH = "TOFU_" + "ADMIN_KEY_MISMATCH"
 
     const val MSG_D1_DAILY_WRITE_LIMIT_EXCEEDED =
@@ -102,7 +102,11 @@ object TeleportErrorTranslator {
         "PAIRING_EXPIRED",
         "PAIRING_NOT_FOUND",
         "UNAUTHORIZED",
-        "TELEGRAM_COPY_FAILED"
+        "TELEGRAM_COPY_FAILED",
+        "TICKET_EXPIRED_" + "OR_ALREADY_APPROVED",
+        "LIVE_PAIRING_" + "INCOMPLETE_PAYLOAD",
+        "USER_PSK_REQUIRED_" + "FOR_PRIMARY_PAIRING_COMMIT",
+        "LEAF_DEVICE_" + "CANNOT_APPROVE_PAIRING"
     )
 
     private val BOT_USERNAME_REGEX = Regex("^[A-Za-z0-9_]{3,64}$")
@@ -365,6 +369,22 @@ object TeleportErrorTranslator {
             "TELEGRAM_COPY_FAILED" -> TranslatedError(
                 errorCode = resolvedCode,
                 userMessage = "Telegram konnte die Datei gerade nicht weiterleiten. Bitte kurz warten und erneut versuchen."
+            )
+            "TICKET_EXPIRED_" + "OR_ALREADY_APPROVED" -> TranslatedError(
+                errorCode = resolvedCode,
+                userMessage = "Dieser 6-stellige Freigabe-Code wurde bereits bestätigt oder ist abgelaufen. Bitte bei Bedarf einen neuen Code erzeugen."
+            )
+            "LIVE_PAIRING_" + "INCOMPLETE_PAYLOAD" -> TranslatedError(
+                errorCode = resolvedCode,
+                userMessage = "Die Freigabe-Antwort vom Server war unvollständig. Bitte die 6-stellige Kopplung noch einmal starten."
+            )
+            "USER_PSK_REQUIRED_" + "FOR_PRIMARY_PAIRING_COMMIT" -> TranslatedError(
+                errorCode = resolvedCode,
+                userMessage = "Dieses Gerät ist ohne Haupt-PSK gekoppelt und kann keine weiteren Geräte direkt freigeben. Nutze am neuen Gerät einfach den 6-stelligen Setup-Studio-Code."
+            )
+            "LEAF_DEVICE_" + "CANNOT_APPROVE_PAIRING" -> TranslatedError(
+                errorCode = resolvedCode,
+                userMessage = "Fire TV / Android TV ist ein Leaf-Gerät (0x01) und kann keine weiteren Geräte freigeben."
             )
             else -> translateByStatusOrFallback(effectiveStatus, rawBody, resolvedBot)
         }

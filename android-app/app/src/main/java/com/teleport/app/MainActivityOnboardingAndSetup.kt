@@ -1190,6 +1190,9 @@ internal fun MainActivity.showNativeTvLivePairingOverlay(
                         cachedPairedKeyringState = true
                         cachedVipState = true
                         refreshStatusBarPills()
+                        evaluateJsOnTrustedOrigin(
+                            "if(typeof window.__tpOnNativePaired==='function'){window.__tpOnNativePaired();}"
+                        )
                         statusHintView.setTextColor(Color.parseColor("#34D399"))
                         statusHintView.text = "★ VIP-Kino freigeschaltet! Starte Katalog …"
                         delay(450L)
@@ -1233,6 +1236,9 @@ internal fun MainActivity.showNativeTvLivePairingOverlay(
                                     cachedPairedKeyringState = true
                                     cachedVipState = true
                                     refreshStatusBarPills()
+                                    evaluateJsOnTrustedOrigin(
+                                        "if(typeof window.__tpOnNativePaired==='function'){window.__tpOnNativePaired();}"
+                                    )
                                     statusHintView.setTextColor(Color.parseColor("#34D399"))
                                     statusHintView.text = "★ VIP-Kino freigeschaltet! Starte Katalog …"
                                     delay(450L)
@@ -1323,6 +1329,9 @@ internal fun MainActivity.showMagicLinkWelcomeConfirmDialog(magic: TeleportCrypt
                     cachedPairedKeyringState = true
                     cachedVipState = true
                     refreshStatusBarPills()
+                    evaluateJsOnTrustedOrigin(
+                        "if(typeof window.__tpOnNativePaired==='function'){window.__tpOnNativePaired();}"
+                    )
                     hidePairingOverlay()
                     Toast.makeText(
                         this@showMagicLinkWelcomeConfirmDialog,
@@ -1451,6 +1460,9 @@ internal fun MainActivity.showNativeInviteCodeDialog(preferredOrigin: String? = 
                     cachedPairedKeyringState = true
                     cachedVipState = true
                     refreshStatusBarPills()
+                    evaluateJsOnTrustedOrigin(
+                        "if(typeof window.__tpOnNativePaired==='function'){window.__tpOnNativePaired();}"
+                    )
                     hidePairingOverlay()
                     Toast.makeText(
                         this@showNativeInviteCodeDialog,
@@ -1550,7 +1562,7 @@ internal fun MainActivity.showNativeApprovePairingDialog(
         if (!hasPrimaryUserPsk) {
             Toast.makeText(
                 this@showNativeApprovePairingDialog,
-                "Dieses Handy hat noch keinen Einladungs-Schlüssel (TPKEY1). Bitte zuerst TPKEY1 importieren.",
+                "Dieses Handy ist ohne Haupt-PSK (Leaf) gekoppelt. Für ein weiteres Gerät nutze den 6-stelligen Code im Setup Studio oder importiere deinen TPKEY1-Code.",
                 Toast.LENGTH_LONG
             ).show()
             return@launch

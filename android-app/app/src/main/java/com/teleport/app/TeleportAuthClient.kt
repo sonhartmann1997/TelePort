@@ -2670,9 +2670,13 @@ class TeleportAuthClient(
                     .header("X-Device-Id", identity.deviceId)
                 if (existingSessionToken.isNotEmpty()) {
                     reqBuilder.header("Authorization", "Bearer $existingSessionToken")
+                    if (existingSessionToken.startsWith("tp1s.")) {
+                        reqBuilder.header("X-Teleport-Session", existingSessionToken)
+                    }
                 }
                 val request = reqBuilder.build()
                 val rawResp = executeCancellableCall(request)
+                recordServerDateHeader(rawResp.dateHeader)
                 val json = try {
                     if (rawResp.bodyText.trim().startsWith("{")) JSONObject(rawResp.bodyText) else null
                 } catch (_: Exception) {
@@ -2685,9 +2689,13 @@ class TeleportAuthClient(
                     continue
                 }
                 if (!rawResp.isSuccessful || json == null || !json.optBoolean("ok", false)) {
-                    val errMsg = json?.optString("error", "")?.ifBlank { null }
-                        ?: "Live-Pairing konnte nicht gestartet werden (HTTP ${rawResp.statusCode})."
-                    throw IOException(errMsg)
+                    throw buildWorkerApiException(
+                        ApiResponse(
+                            statusCode = rawResp.statusCode,
+                            bodyText = rawResp.bodyText,
+                            json = json
+                        )
+                    )
                 }
                 val ticketCode = json.optString("ticket_code", "").trim()
                 if (ticketCode.length < 6) {
@@ -2746,16 +2754,28 @@ class TeleportAuthClient(
         val identity = keystoreVault.getOrCreateDeviceIdentity()
         try {
             val pollUrl = "$origin/api/v1/live-pairing/poll?ticket_code=${android.net.Uri.encode(cleanTicket)}&device_id=${android.net.Uri.encode(identity.deviceId)}"
-            val devAuthHeaders = buildPureDeviceAuthHeaders("GET", "/api/v1/live-pairing/poll", identity)
-            val reqBuilder = Request.Builder()
-                .url(pollUrl)
-                .get()
-                .header("Accept", "application/json")
-            for ((k, v) in devAuthHeaders) {
-                reqBuilder.header(k, v)
+            fun buildPollRequest(): Request {
+                val devAuthHeaders = buildPureDeviceAuthHeaders("GET", "/api/v1/live-pairing/poll", identity)
+                val reqBuilder = Request.Builder()
+                    .url(pollUrl)
+                    .get()
+                    .header("Accept", "application/json")
+                for ((k, v) in devAuthHeaders) {
+                    reqBuilder.header(k, v)
+                }
+                return reqBuilder.build()
             }
-            val request = reqBuilder.build()
-            val rawResp = executeCancellableCall(request)
+            var rawResp = executeCancellableCall(buildPollRequest())
+            recordServerDateHeader(rawResp.dateHeader)
+            // 1x silent clock-drift resync & retry if device clock drifted > 5 min (common on Fire TV sticks)
+            if (rawResp.statusCode == 401) {
+                try {
+                    syncServerClockOffset(serverUrl = serverUrl, force = true)
+                } catch (_: Exception) {
+                }
+                rawResp = executeCancellableCall(buildPollRequest())
+                recordServerDateHeader(rawResp.dateHeader)
+            }
             if (rawResp.statusCode == 410 || rawResp.statusCode == 404) {
                 return@withContext LivePairingPollState.Expired("Pairing-Code abgelaufen. Bitte neuen Code erstellen.")
             }
@@ -2881,12 +2901,20 @@ class TeleportAuthClient(
                         put("platform", platform)
                         put("device_name", deviceName)
                     }
-                    val claimReq = Request.Builder()
+                    val existingSessionToken = keystoreVault.getSessionToken()?.trim().orEmpty()
+                    val claimReqBuilder = Request.Builder()
                         .url("$origin/api/v1/welcome/claim")
                         .post(claimBody.toString().toByteArray(Charsets.UTF_8).toRequestBody(JSON_MEDIA_TYPE))
                         .header("Accept", "application/json")
-                        .build()
-                    val claimResp = executeCancellableCall(claimReq)
+                        .header("X-Device-Id", identity.deviceId)
+                    if (existingSessionToken.isNotEmpty()) {
+                        claimReqBuilder.header("Authorization", "Bearer $existingSessionToken")
+                        if (existingSessionToken.startsWith("tp1s.")) {
+                            claimReqBuilder.header("X-Teleport-Session", existingSessionToken)
+                        }
+                    }
+                    val claimResp = executeCancellableCall(claimReqBuilder.build())
+                    recordServerDateHeader(claimResp.dateHeader)
                     val claimJson = try {
                         if (claimResp.bodyText.trim().startsWith("{")) JSONObject(claimResp.bodyText) else null
                     } catch (_: Exception) {
@@ -3038,12 +3066,20 @@ class TeleportAuthClient(
                         put("platform", platform)
                         put("device_name", deviceName)
                     }
-                    val claimReq = Request.Builder()
+                    val existingSessionToken = keystoreVault.getSessionToken()?.trim().orEmpty()
+                    val claimReqBuilder = Request.Builder()
                         .url("$origin/api/v1/club-card/claim")
                         .post(claimBody.toString().toByteArray(Charsets.UTF_8).toRequestBody(JSON_MEDIA_TYPE))
                         .header("Accept", "application/json")
-                        .build()
-                    val claimResp = executeCancellableCall(claimReq)
+                        .header("X-Device-Id", identity.deviceId)
+                    if (existingSessionToken.isNotEmpty()) {
+                        claimReqBuilder.header("Authorization", "Bearer $existingSessionToken")
+                        if (existingSessionToken.startsWith("tp1s.")) {
+                            claimReqBuilder.header("X-Teleport-Session", existingSessionToken)
+                        }
+                    }
+                    val claimResp = executeCancellableCall(claimReqBuilder.build())
+                    recordServerDateHeader(claimResp.dateHeader)
                     val claimJson = try {
                         if (claimResp.bodyText.trim().startsWith("{")) JSONObject(claimResp.bodyText) else null
                     } catch (_: Exception) {
