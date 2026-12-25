@@ -3421,10 +3421,22 @@
 
           bodyHtml += accountOnboardingHtml;
 
+          const kr = typeof window !== "undefined" ? window.TelePortKeyring : null;
+          const accSysSt = typeof getTeleportSystemStatusClient === "function" ? getTeleportSystemStatusClient() : null;
+          const hasFilmKey = Boolean(
+            (kr && typeof kr.hasLiveAppKey === "function" && kr.hasLiveAppKey()) ||
+            (accSysSt && accSysSt.keyReady)
+          );
+          const isLeafAccDevice = Boolean(
+            kr && (
+              (typeof kr.isLeafDevice === "function" && kr.isLeafDevice()) ||
+              (typeof kr.hasUserPrivateKey === "function" && kr.hasUserPrivateKey() && typeof kr.hasUserPsk === "function" && !kr.hasUserPsk())
+            )
+          );
           const accCanApproveOtherDevice = Boolean(
             !isTvDev &&
             hasFilmKey &&
-            !(kr && typeof kr.isLeafDevice === "function" && kr.isLeafDevice())
+            !isLeafAccDevice
           );
           bodyHtml += '<div class="tp-acc-quick-grid">' +
             (accCanApproveOtherDevice
