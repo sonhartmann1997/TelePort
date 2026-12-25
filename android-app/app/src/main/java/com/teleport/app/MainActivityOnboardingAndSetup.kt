@@ -2331,7 +2331,7 @@ internal fun MainActivity.recoverWebViewAfterRendererCrash() {
             isFocusable = true
             isFocusableInTouchMode = true
         }
-        if (::statusProfilePill.isInitialized) {
+        runCatching {
             listOf(statusProfilePill, statusVipPill, statusServerPill, statusTdlibPill, statusUploadPill, statusMenuPill).forEach { pill ->
                 pill.nextFocusDownId = freshWebView.id
             }

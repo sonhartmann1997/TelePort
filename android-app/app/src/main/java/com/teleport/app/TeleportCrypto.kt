@@ -33,6 +33,7 @@ object TeleportCrypto {
     const val GCM_TAG_BYTES = 16
     const val GCM_PADDING_BLOCK_BYTES = 256
     const val INFLATE_MAX_CATALOG_BYTES = 4 * 1024 * 1024 // 4 MiB (Catalog / Pages)
+    const val INFLATE_MAX_SNAPSHOT_CHUNK_BYTES = 24 * 1024 * 1024 // 24 MiB (R2 Catalog Snapshot Chunks)
     const val INFLATE_MAX_USER_STATE_BYTES = 512 * 1024 // 512 KiB (Watch-Progress / Watchlist)
     const val INFLATE_MAX_AIRLOCK_BYTES = 64 * 1024 // 64 KiB (Airlock / WatchParty)
     const val INFLATE_MAX_SRT_BYTES = 2 * 1024 * 1024 // 2 MiB (.srt Subtitles)
@@ -386,8 +387,8 @@ object TeleportCrypto {
         length: Int = deflated.size - offset,
         maxBytes: Int = INFLATE_MAX_CATALOG_BYTES
     ): ByteArray {
-        require(maxBytes in 1..INFLATE_MAX_CATALOG_BYTES) {
-            "Invalid maxBytes ($maxBytes): must be in 1..$INFLATE_MAX_CATALOG_BYTES"
+        require(maxBytes in 1..INFLATE_MAX_SNAPSHOT_CHUNK_BYTES) {
+            "Invalid maxBytes ($maxBytes): must be in 1..$INFLATE_MAX_SNAPSHOT_CHUNK_BYTES"
         }
         require(offset >= 0 && length >= 0 && offset + length <= deflated.size) {
             "Invalid deflate slice bounds"
@@ -575,8 +576,8 @@ object TeleportCrypto {
         maxBytes: Int = INFLATE_MAX_CATALOG_BYTES
     ): ByteArray {
         require(masterKey.size == KEY_BYTES_256) { "masterKey must be 32 bytes" }
-        require(maxBytes in 1..INFLATE_MAX_CATALOG_BYTES) {
-            "Invalid maxBytes ($maxBytes): must be in 1..$INFLATE_MAX_CATALOG_BYTES"
+        require(maxBytes in 1..INFLATE_MAX_SNAPSHOT_CHUNK_BYTES) {
+            "Invalid maxBytes ($maxBytes): must be in 1..$INFLATE_MAX_SNAPSHOT_CHUNK_BYTES"
         }
         val envelope = decodeBase64Url(envelopeB64u)
         val headerLen = 1 + GCM_SALT_BYTES + GCM_IV_BYTES
@@ -619,8 +620,8 @@ object TeleportCrypto {
         bucketSize: Int,
         maxBytes: Int
     ): String {
-        require(maxBytes in 1..INFLATE_MAX_CATALOG_BYTES) {
-            "Invalid maxBytes ($maxBytes): must be in 1..$INFLATE_MAX_CATALOG_BYTES"
+        require(maxBytes in 1..INFLATE_MAX_SNAPSHOT_CHUNK_BYTES) {
+            "Invalid maxBytes ($maxBytes): must be in 1..$INFLATE_MAX_SNAPSHOT_CHUNK_BYTES"
         }
         val raw = decodeBase64Url(envelopeB64u)
         require(raw.size >= 2) { "GCM envelope too short (${raw.size} bytes)" }

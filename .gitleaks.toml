@@ -27,6 +27,7 @@ regexes = [
   '''rawToken\.length\s*===?\s*RAW_KEY_B64U_LENGTH''',
   '''escrow_user_key_b64u:\s*escrowEnvelopeB64u''',
   '''record\.encrypted_key_b64u\s*=\s*enc\.cipherB64u;''',
+  '''wrapped_app_keys:\s*wrappedAppKeysForD1''',
 ]
 
 [[allowlists]]
