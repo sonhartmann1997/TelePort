@@ -11,12 +11,14 @@
  */
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import vm from 'node:vm';
 import { webcrypto } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { assembleWorkerFromModules } from '../scripts/build-worker.mjs';
+import { loadAppKeyringBundle, saveAppKeyringBundle } from '../scripts/admin-ops';
 import { buildCatalogAadV2 } from '../src/crypto/teleport-crypto';
 import {
   combineRecoverySecret2of2,
@@ -3582,6 +3584,756 @@ async function main() {
 
     console.log('[PASS] 12. Audit Hardening (welcome/ack, live-pairing PoP/SAS3/revoke, recovery PIN & vault wipe guard, strict K2 curve & cross-user device_id conflict, VIP/quarantine revocation & admin downgrade, TMA revoked-device & 403 preservation, guest-pass owner/device guard, APK challenge validation)');
     }
+  }
+
+  // ==========================================================================
+  // TEST 13: Paket 1 Regressions (Keyring Persistence/ETag/Force-Refresh,
+  //          Guest-Pass Parsing, Bot-Delivery + Guest-Pass + Revocation + active_stream_chunks)
+  // ==========================================================================
+  {
+    const keyringMod = await import('../src/crypto/teleport-keyring');
+
+    // 13a. Guest-pass fragment & raw token parsing
+    const gpFrag = keyringMod.parseMagicLinkFragment('#gp=tpgp_abcdef1234567890ABCDEF');
+    assert.ok(gpFrag, 'parseMagicLinkFragment must recognize #gp=tpgp_...');
+    assert.equal(gpFrag?.kind, 'guest_pass');
+    assert.equal(gpFrag?.secretOrCode, 'tpgp_abcdef1234567890ABCDEF');
+
+    const gpClassified = keyringMod.classifyKeyImportInput('https://teleport.example/#gp=tpgp_abcdef1234567890ABCDEF');
+    assert.equal(gpClassified.kind, 'guest_pass', 'classifyKeyImportInput must classify #gp= link as guest_pass');
+    const gpBareClassified = keyringMod.classifyKeyImportInput('tpgp_baretoken_9876543210abcdef');
+    assert.equal(gpBareClassified.kind, 'guest_pass', 'classifyKeyImportInput must classify bare tpgp_ token as guest_pass');
+
+    // 13b. persistToHardwareStorage MUST NOT overwrite persisted liveAppKeys with "{}" when liveAppKeys is empty
+    const backingStore = new Map<string, string>();
+    const savedLocalStorage = (globalThis as Record<string, unknown>).localStorage;
+    const savedWindow = (globalThis as Record<string, unknown>).window;
+    const savedFetch = globalThis.fetch;
+    try {
+      const memStorage = {
+        getItem: (k: string) => (backingStore.has(k) ? backingStore.get(k)! : null),
+        setItem: (k: string, v: string) => {
+          backingStore.set(k, String(v));
+        },
+        removeItem: (k: string) => {
+          backingStore.delete(k);
+        },
+      };
+      (globalThis as Record<string, unknown>).localStorage = memStorage;
+      (globalThis as Record<string, unknown>).window = {
+        location: { origin: 'https://teleport.example', hash: '' },
+        localStorage: memStorage,
+        dispatchEvent: () => true,
+        Telegram: {
+          WebApp: {
+            version: '9.0',
+            isVersionAtLeast: () => true,
+            SecureStorage: {
+              setItem: (k: string, v: string, cb?: (err: unknown, stored?: boolean) => void) => {
+                backingStore.set(k, String(v));
+                cb?.(null, true);
+              },
+              getItem: (k: string, cb?: (err: unknown, val?: string | null) => void) => {
+                cb?.(null, backingStore.has(k) ? backingStore.get(k)! : null);
+              },
+              removeItem: (k: string, cb?: (err: unknown, removed?: boolean) => void) => {
+                backingStore.delete(k);
+                cb?.(null, true);
+              },
+            },
+          },
+        },
+      };
+
+      const kr = new keyringMod.TelePortClientKeyring();
+      const validKeyB64u = bytesToB64u(new Uint8Array(32).fill(0x5a));
+      kr.setMonotonicLiveAppKey(1, validKeyB64u);
+      await kr.persistToHardwareStorage();
+      const persistedAfterSet = backingStore.get('tp_keyring') || '';
+      assert.ok(persistedAfterSet.includes(validKeyB64u), 'Non-empty liveAppKeys must be persisted to tp_keyring');
+
+      // Simulate empty in-memory keyring during init/refresh race -> must NOT clobber persisted tp_keyring with "{}"
+      const krEmpty = new keyringMod.TelePortClientKeyring();
+      await krEmpty.persistToHardwareStorage();
+      const persistedAfterEmpty = backingStore.get('tp_keyring') || '';
+      assert.ok(
+        persistedAfterEmpty.includes(validKeyB64u),
+        'Empty in-memory keyring MUST NOT overwrite persisted Live-App-Keys with "{}"'
+      );
+
+      // 13c. refreshSelfEnvelopes MUST NOT poison ETag cache when server reports envelopes that fail to unwrap,
+      //      AND opts.force === true MUST bypass ETag even after a clean response.
+      backingStore.clear();
+      const krEnv = new keyringMod.TelePortClientKeyring();
+      await krEnv.ensureDeviceKeypair();
+      krEnv.setSessionToken('tp1s.paket1_dummy_payload.paket1_dummy_sig');
+
+      let reqCount = 0;
+      const seenIfNoneMatch: Array<string | null> = [];
+      let failUnwrapPhase = true;
+      globalThis.fetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+        reqCount += 1;
+        const hdrs = new Headers(init?.headers || {});
+        seenIfNoneMatch.push(hdrs.get('If-None-Match'));
+        if (failUnwrapPhase) {
+          // Return an envelope that cannot be unwrapped by this device -> ETag MUST NOT be cached
+          return new Response(
+            JSON.stringify({
+              ok: true,
+              user_hash: 'u_paket1_env_test',
+              current_key_version: 1,
+              has_current_key_envelope: true,
+              envelopes: [{ key_version: 1, wrapped_app_key_b64u: 'INVALID_UNWRAP_BLOB' }],
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json', ETag: '"env-v1-poison"' } }
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            current_key_version: 1,
+            has_current_key_envelope: false,
+            envelopes: [],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json', ETag: '"env-v1-clean"' } }
+        );
+      }) as typeof fetch;
+
+      await krEnv.refreshSelfEnvelopes();
+      await krEnv.refreshSelfEnvelopes();
+      assert.equal(reqCount, 2, 'Failed unwrap must NOT be served from TTL cache');
+      assert.equal(seenIfNoneMatch[1], null, 'Failed unwrap must NOT send cached If-None-Match ETag');
+
+      // Now clean empty response caches ETag, and force:true MUST bypass ETag
+      failUnwrapPhase = false;
+      await krEnv.refreshSelfEnvelopes();
+      await krEnv.refreshSelfEnvelopes({ force: true });
+      assert.equal(seenIfNoneMatch[3], null, 'refreshSelfEnvelopes({ force: true }) must omit If-None-Match');
+    } finally {
+      globalThis.fetch = savedFetch;
+      if (savedLocalStorage === undefined) delete (globalThis as Record<string, unknown>).localStorage;
+      else (globalThis as Record<string, unknown>).localStorage = savedLocalStorage;
+      if (savedWindow === undefined) delete (globalThis as Record<string, unknown>).window;
+      else (globalThis as Record<string, unknown>).window = savedWindow;
+    }
+
+    // 13d. Worker Bot-Delivery: Active Guest-Pass + Telegram auth (incl. active_stream_chunks),
+    //      Browser-only Guest-Pass without numeric chatId -> 400 TELEGRAM_CHAT_TARGET_REQUIRED,
+    //      Revoked Guest-Pass -> 403 USER_OR_DEVICE_REVOKED,
+    //      Uninvited Telegram stranger -> 403 on /api/tma/stream & /api/tma/stream-batch
+    const p1Now = Date.now();
+    const gpHostTgId = 900112233;
+    const gpHostHash = bytesToB64u(await hmacSha256Bytes(USER_ID_PEPPER, String(gpHostTgId)));
+    sqlite
+      .prepare(
+        "INSERT OR REPLACE INTO allowed_users (user_hash, role, status, is_vip, started_bots_mask, created_at, updated_at) VALUES (?, 'member', 'active', 1, 1, ?, ?)"
+      )
+      .run(gpHostHash, p1Now, p1Now);
+
+    const p1GuestToken = 'tpgp_paket1_active_guest_token_9876543210';
+    const p1GuestTokenHash = await sha256Hex(p1GuestToken);
+    const p1ReadOnlyKey = bytesToB64u(new Uint8Array(32).fill(0x33));
+    sqlite
+      .prepare(
+        "INSERT OR REPLACE INTO guest_passes (pass_id, owner_user_hash, token_hash, device_id, label, wrapped_readonly_app_key_b64u, is_revoked, expires_at, created_at) VALUES ('gp_paket1_01', ?, ?, '', 'Paket1Guest', ?, 0, ?, ?)"
+      )
+      .run(gpHostHash, p1GuestTokenHash, p1ReadOnlyKey, p1Now + 86400000, p1Now);
+
+    const p1RedeemRes = await callWorker('POST', '/api/auth/guest-pass', {
+      ip: '198.51.100.240',
+      body: { pass_token: p1GuestToken, device_id: 'dev_paket1_guest_01' },
+    });
+    assert.equal(p1RedeemRes.status, 200, 'Active guest pass must redeem cleanly');
+    const p1GuestSession = String(p1RedeemRes.json.session_token || '');
+    assert.ok(p1GuestSession.startsWith('tp1s.'), 'Guest pass must issue tp1s. session_token');
+
+    // Insert an active_stream_chunks row in an active storage channel
+    const p1ChunkCh = '-1002000000001';
+    const p1ChunkMsgId = 77755;
+    sqlite
+      .prepare(
+        "INSERT OR REPLACE INTO active_stream_chunks (source_id, chunk_index, channel_id, bot_api_message_id, tdlib_message_id, byte_offset, byte_size, sha256, created_at) VALUES ('src_paket1_01', 0, ?, ?, ?, 0, 1048576, ?, ?)"
+      )
+      .run(p1ChunkCh, p1ChunkMsgId, p1ChunkMsgId << 20, 'a'.repeat(64), p1Now);
+
+    const tmaBaseHeaders = {
+      Origin: 'https://teleport.example.com',
+      'User-Agent': 'Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36',
+    };
+
+    // Browser-only Guest-Pass without numeric target chat -> 400 TELEGRAM_CHAT_TARGET_REQUIRED
+    const gpBrowserOnlyRes = await callWorker('POST', '/api/tma/stream', {
+      ip: '198.51.100.241',
+      headers: { ...tmaBaseHeaders, 'X-Teleport-Session': p1GuestSession, 'X-Device-Id': 'dev_paket1_guest_01' },
+      body: { fileId: `tg_export_${p1ChunkCh}_${p1ChunkMsgId}`, title: 'Paket1 Guest Movie' },
+    });
+    assert.equal(gpBrowserOnlyRes.status, 400, `Expected 400, got ${gpBrowserOnlyRes.status}: ${gpBrowserOnlyRes.text}`);
+    assert.equal(gpBrowserOnlyRes.json.code, 'TELEGRAM_CHAT_TARGET_REQUIRED');
+
+    // Guest-Pass opened inside Telegram (initData of a non-VIP Telegram user + X-Teleport-Session of active Guest-Pass)
+    // -> MUST be allowed (200) on BOTH /api/tma/stream (incl. active_stream_chunks!) and /api/tma/stream-batch
+    const guestTgUserId = 900119900;
+    const guestInitData = await buildSignedInitData(
+      AUTH_BOT_TOKEN,
+      { id: guestTgUserId, first_name: 'GuestViewer' },
+      Math.floor(Date.now() / 1000)
+    );
+    const gpStreamOk = await callWorker('POST', '/api/tma/stream', {
+      ip: '198.51.100.242',
+      headers: {
+        ...tmaBaseHeaders,
+        'X-Telegram-Init-Data': guestInitData,
+        'X-Teleport-Session': p1GuestSession,
+        'X-Device-Id': 'dev_paket1_guest_01',
+      },
+      body: { fileId: `tg_export_${p1ChunkCh}_${p1ChunkMsgId}`, title: 'Paket1 Chunk Delivery' },
+    });
+    assert.equal(gpStreamOk.status, 200, `Active guest pass inside Telegram must be allowed to request Bot-Delivery (got ${gpStreamOk.status}: ${gpStreamOk.text})`);
+    assert.equal(gpStreamOk.json.ok, true);
+
+    const gpBatchOk = await callWorker('POST', '/api/tma/stream-batch', {
+      ip: '198.51.100.242',
+      headers: {
+        ...tmaBaseHeaders,
+        'X-Telegram-Init-Data': guestInitData,
+        'X-Teleport-Session': p1GuestSession,
+        'X-Device-Id': 'dev_paket1_guest_01',
+      },
+      body: {
+        items: [{ fileId: `tg_export_${p1ChunkCh}_${p1ChunkMsgId}`, title: 'Paket1 Batch Chunk' }],
+      },
+    });
+    assert.equal(gpBatchOk.status, 200, `Active guest pass inside Telegram must be allowed on /api/tma/stream-batch (got ${gpBatchOk.status}: ${gpBatchOk.text})`);
+    assert.equal(gpBatchOk.json.ok, true);
+
+    // Uninvited Telegram stranger WITHOUT VIP, WITHOUT catalog key, WITHOUT guest pass -> 403 on BOTH endpoints
+    const strangerStream = await callWorker('POST', '/api/tma/stream', {
+      ip: '198.51.100.243',
+      headers: { ...tmaBaseHeaders, 'X-Telegram-Init-Data': guestInitData },
+      body: { fileId: `tg_export_${p1ChunkCh}_${p1ChunkMsgId}`, title: 'Stranger Blocked' },
+    });
+    assert.equal(strangerStream.status, 403, 'Uninvited Telegram stranger must get 403 on /api/tma/stream');
+
+    const strangerBatch = await callWorker('POST', '/api/tma/stream-batch', {
+      ip: '198.51.100.243',
+      headers: { ...tmaBaseHeaders, 'X-Telegram-Init-Data': guestInitData },
+      body: { items: [{ fileId: `tg_export_${p1ChunkCh}_${p1ChunkMsgId}`, title: 'Stranger Batch Blocked' }] },
+    });
+    assert.equal(strangerBatch.status, 403, 'Uninvited Telegram stranger must get 403 on /api/tma/stream-batch');
+
+    // Revoke the Guest-Pass -> MUST IMMEDIATELY return 403 USER_OR_DEVICE_REVOKED on /api/tma/stream & /api/tma/stream-batch
+    sqlite.prepare("UPDATE guest_passes SET is_revoked = 1 WHERE pass_id = 'gp_paket1_01'").run();
+    const gpRevokedStream = await callWorker('POST', '/api/tma/stream', {
+      ip: '198.51.100.244',
+      headers: {
+        ...tmaBaseHeaders,
+        'X-Telegram-Init-Data': guestInitData,
+        'X-Teleport-Session': p1GuestSession,
+        'X-Device-Id': 'dev_paket1_guest_01',
+      },
+      body: { fileId: `tg_export_${p1ChunkCh}_${p1ChunkMsgId}`, title: 'Revoked Guest Blocked' },
+    });
+    assert.equal(gpRevokedStream.status, 403);
+    assert.equal(gpRevokedStream.json.code, 'USER_OR_DEVICE_REVOKED');
+
+    const gpRevokedBatch = await callWorker('POST', '/api/tma/stream-batch', {
+      ip: '198.51.100.244',
+      headers: {
+        ...tmaBaseHeaders,
+        'X-Telegram-Init-Data': guestInitData,
+        'X-Teleport-Session': p1GuestSession,
+        'X-Device-Id': 'dev_paket1_guest_01',
+      },
+      body: { items: [{ fileId: `tg_export_${p1ChunkCh}_${p1ChunkMsgId}`, title: 'Revoked Guest Batch' }] },
+    });
+    assert.equal(gpRevokedBatch.status, 403);
+    assert.equal(gpRevokedBatch.json.code, 'USER_OR_DEVICE_REVOKED');
+
+    console.log('[PASS] 13. Paket 1 Regressions (Keyring persistence/ETag/force-refresh, #gp= guest-pass parsing, Guest-Pass + active_stream_chunks Bot-Delivery, Stranger 403, Instant Revocation 403)');
+  }
+
+  // ==========================================================================
+  // TEST 14: Paket 3 Security, Auth, Revocation & Key-Rotation Regressions (Nr. 7–14, 23 + Zusatz-Audit)
+  // ==========================================================================
+  {
+    const p3Now = Date.now();
+    const signP3Session = async (payload: Record<string, unknown>) => {
+      const payloadB64 = bytesToB64u(new TextEncoder().encode(JSON.stringify(payload)));
+      const sigB64 = bytesToB64u(await hmacSha256Bytes(SESSION_SECRET, `tp1s.${payloadB64}`));
+      return `tp1s.${payloadB64}.${sigB64}`;
+    };
+
+    // 14a (Nr. 7): Revoked user CANNOT burn invite_tokens.used_count via /api/v1/auth/tma
+    {
+      const revTgId = 900300001;
+      const revUh = bytesToB64u(await hmacSha256Bytes(USER_ID_PEPPER, String(revTgId)));
+      const invTok = 'inv_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+      const invHash = await sha256Hex(invTok);
+      sqlite
+        .prepare(
+          `INSERT OR REPLACE INTO allowed_users (user_hash, role, status, is_vip, created_at, updated_at)
+           VALUES (?, 'member', 'revoked', 0, ?, ?)`
+        )
+        .run(revUh, p3Now, p3Now);
+      sqlite
+        .prepare(
+          `INSERT OR REPLACE INTO invite_tokens (token_hash, label, max_uses, used_count, is_revoked, expires_at, created_at)
+           VALUES (?, 'P3 Test Invite', 1, 0, 0, ?, ?)`
+        )
+        .run(invHash, p3Now + 3600_000, p3Now);
+      const revInit = await buildSignedInitData(
+        AUTH_BOT_TOKEN,
+        { id: revTgId, first_name: 'RevokedInv' },
+        Math.floor(Date.now() / 1000)
+      );
+      const tmaRes = await callWorker('POST', '/api/v1/auth/tma', {
+        ip: '198.51.100.250',
+        body: { initData: revInit, start_param: invTok },
+      });
+      assert.equal(tmaRes.status, 403, `Revoked user must be rejected on /api/v1/auth/tma (got ${tmaRes.status})`);
+      const invRow = sqlite
+        .prepare('SELECT used_count FROM invite_tokens WHERE token_hash = ?')
+        .get(invHash) as { used_count: number };
+      assert.equal(Number(invRow.used_count), 0, 'Revoked user must NEVER consume invite_tokens.used_count');
+    }
+
+    // 14b (Nr. 8 + Zusatz-Audit): Full atomic revocation cascade via /api/v1/admin/users + curator grant guard
+    {
+      const cascUh = bytesToB64u(await hmacSha256Bytes(USER_ID_PEPPER, '900300002'));
+      const cascDevId = 'dev_p3_cascade_01';
+      sqlite
+        .prepare(
+          `INSERT OR REPLACE INTO allowed_users (user_hash, role, status, is_vip, created_at, updated_at)
+           VALUES (?, 'trusted', 'active', 1, ?, ?)`
+        )
+        .run(cascUh, p3Now, p3Now);
+      sqlite
+        .prepare(
+          `INSERT OR REPLACE INTO user_devices (user_hash, device_id, platform, device_name, device_pubkey_b64u, enc_pub_key, enc_key_sig_b64u, wrapped_user_key_b64u, device_tier, revoked_by_admin, revoked_at, last_seen_at, created_at)
+           VALUES (?, ?, 'web', 'CascDev', 'pk', 'ek', 'sig', 'wuk', 'trusted', 0, NULL, ?, ?)`
+        )
+        .run(cascUh, cascDevId, p3Now, p3Now);
+      sqlite
+        .prepare(
+          `INSERT OR REPLACE INTO key_envelopes (user_hash, device_id, key_version, status, wrapped_app_key_b64u, updated_at, created_at)
+           VALUES (?, ?, 1, 'active', ?, ?, ?)`
+        )
+        .run(cascUh, cascDevId, makeWrap02Envelope(32, 91), p3Now, p3Now);
+      sqlite
+        .prepare(
+          `INSERT OR REPLACE INTO curator_key_envelopes (user_hash, device_id, wrapped_ingest_priv_b64u, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?)`
+        )
+        .run(cascUh, cascDevId, makeWrap02Envelope(32, 92), p3Now, p3Now);
+      sqlite
+        .prepare(
+          `INSERT OR REPLACE INTO pairing_sessions (pairing_code, device_id, platform, device_name, device_pubkey_b64u, device_enc_pub_key, enc_key_sig_b64u, phone_enc_pub_key, phone_device_id, phone_commit_sig_b64u, reg_mac_b64u, user_hash, wrapped_app_keys_b64u, wrapped_user_key_b64u, wrapped_byo_tg_api_b64u, attempts, status, expires_at, created_at)
+           VALUES ('P3CASC', ?, 'web', 'CascPair', 'pk', 'ek', 'sig', 'pek', ?, 'psig', '', ?, 'wak', 'wuk', 'byo_secret_blob', 0, 'approved', ?, ?)`
+        )
+        .run(cascDevId, cascDevId, cascUh, p3Now + 600_000, p3Now);
+      sqlite
+        .prepare(
+          `INSERT OR REPLACE INTO guest_passes (pass_id, owner_user_hash, token_hash, device_id, label, wrapped_readonly_app_key_b64u, is_revoked, expires_at, created_at)
+           VALUES ('gp_p3_casc_01', ?, ?, 'dev_gp_p3', 'CascGP', 'ro_key', 0, ?, ?)`
+        )
+        .run(cascUh, await sha256Hex('gp_tok_p3_casc'), p3Now + 600_000, p3Now);
+      sqlite
+        .prepare(
+          `INSERT OR REPLACE INTO club_cards (card_id, user_hash, claim_token_hash_b64u, envelope_b64u, device_tier, failed_attempts, status, created_at_ms, last_used_at_ms)
+           VALUES ('cc_p3_casc01', ?, ?, ?, 'leaf', 0, 'active', ?, 0)`
+        )
+        .run(cascUh, bytesToB64u(new Uint8Array(32).fill(0x55)), makeGcm02Envelope(1024, 93), p3Now);
+      sqlite
+        .prepare(
+          `INSERT OR REPLACE INTO welcome_envelopes (invite_id, claim_token_hash_b64u, envelope_b64u, role, device_tier, label_hint_enc, target_user_hash, claimed_by_device_id, claim_lock_until_ms, failed_attempts, expires_at_ms, created_at_ms, status)
+           VALUES ('inv_p3_casc01', ?, ?, 'vip', 'leaf', '', ?, ?, ?, 0, ?, ?, 'claimed_lock')`
+        )
+        .run(bytesToB64u(new Uint8Array(32).fill(0x56)), makeGcm02Envelope(1024, 94), cascUh, cascDevId, p3Now + 600_000, p3Now + 600_000, p3Now);
+      sqlite
+        .prepare(
+          `INSERT OR REPLACE INTO live_pairing_tickets (ticket_code, device_id, device_pubkey_b64u, enc_pub_key, enc_key_sig_b64u, device_name, platform, sas3_fingerprint, role, device_tier, wrapped_welcome_b64u, target_user_hash, expires_at_ms, created_at_ms, status)
+           VALUES ('123456', ?, 'pk', 'ek', 'sig', 'CascTV', 'android_tv', '123', 'vip', 'leaf', 'welcome_blob', ?, ?, ?, 'approved')`
+        )
+        .run(cascDevId, cascUh, p3Now + 600_000, p3Now);
+      sqlite
+        .prepare(
+          `INSERT OR REPLACE INTO active_delivery_chunks (user_hash, device_id, target_chat_hash, slab_id, correlation_tag, bot_username, delivered_bot_msg_id, last_used_at, created_at)
+           VALUES (?, ?, 'tch', 'slab_p3_01', 'tp:0102030405060708', 'AuthMainBot', 20, ?, ?)`
+        )
+        .run(cascUh, cascDevId, p3Now, p3Now);
+
+      const revUserRes = await callWorker('POST', '/api/v1/admin/users', {
+        adminSign: true,
+        body: { user_hash: cascUh, role: 'trusted', status: 'revoked' },
+      });
+      assert.equal(revUserRes.status, 200);
+      assert.equal(sqlite.prepare('SELECT COUNT(1) AS c FROM key_envelopes WHERE user_hash = ?').get(cascUh)?.c, 0);
+      assert.equal(sqlite.prepare('SELECT COUNT(1) AS c FROM curator_key_envelopes WHERE user_hash = ?').get(cascUh)?.c, 0);
+      assert.equal(sqlite.prepare('SELECT COUNT(1) AS c FROM active_delivery_chunks WHERE user_hash = ?').get(cascUh)?.c, 0);
+      assert.equal(sqlite.prepare('SELECT COUNT(1) AS c FROM device_revocations WHERE device_id = ?').get(cascDevId)?.c, 1);
+      const pairRow = sqlite.prepare("SELECT status, wrapped_byo_tg_api_b64u FROM pairing_sessions WHERE pairing_code = 'P3CASC'").get() as { status: string; wrapped_byo_tg_api_b64u: string };
+      assert.equal(pairRow.status, 'expired');
+      assert.equal(pairRow.wrapped_byo_tg_api_b64u, '');
+      const gpRow = sqlite.prepare("SELECT is_revoked, wrapped_readonly_app_key_b64u FROM guest_passes WHERE pass_id = 'gp_p3_casc_01'").get() as { is_revoked: number; wrapped_readonly_app_key_b64u: string };
+      assert.equal(Number(gpRow.is_revoked), 1);
+      assert.equal(gpRow.wrapped_readonly_app_key_b64u, '');
+      const ccRow = sqlite.prepare("SELECT status, envelope_b64u FROM club_cards WHERE card_id = 'cc_p3_casc01'").get() as { status: string; envelope_b64u: string };
+      assert.equal(ccRow.status, 'revoked');
+      assert.equal(ccRow.envelope_b64u, '');
+      const welRow = sqlite.prepare("SELECT status, envelope_b64u FROM welcome_envelopes WHERE invite_id = 'inv_p3_casc01'").get() as { status: string; envelope_b64u: string };
+      assert.equal(welRow.status, 'revoked');
+      assert.equal(welRow.envelope_b64u, '');
+      const lptRow = sqlite.prepare("SELECT status, wrapped_welcome_b64u FROM live_pairing_tickets WHERE ticket_code = '123456'").get() as { status: string; wrapped_welcome_b64u: string };
+      assert.equal(lptRow.status, 'expired');
+      assert.equal(lptRow.wrapped_welcome_b64u, '');
+
+      // Curator grant to revoked device -> 403 CURATOR_TARGET_NOT_ELIGIBLE
+      const curGrantFail = await callWorker('POST', '/api/v1/admin/curators/grant', {
+        adminSign: true,
+        body: { user_hash: cascUh, device_id: cascDevId, wrapped_ingest_priv_b64u: makeWrap02Envelope(32, 95) },
+      });
+      assert.equal(curGrantFail.status, 403);
+      assert.equal(curGrantFail.json.error, 'CURATOR_TARGET_NOT_ELIGIBLE');
+    }
+
+    // 14c (Nr. 9): Wishes enforce min_write_key_version & idempotent / conflict wish_id handling
+    {
+      const wishUh1 = bytesToB64u(await hmacSha256Bytes(USER_ID_PEPPER, '900300003'));
+      const wishUh2 = bytesToB64u(await hmacSha256Bytes(USER_ID_PEPPER, '900300004'));
+      for (const [uh, did] of [
+        [wishUh1, 'dev_p3_wish_1'],
+        [wishUh2, 'dev_p3_wish_2'],
+      ]) {
+        sqlite.prepare(`INSERT OR REPLACE INTO allowed_users (user_hash, role, status, is_vip, created_at, updated_at) VALUES (?, 'member', 'active', 1, ?, ?)`).run(uh, p3Now, p3Now);
+        sqlite.prepare(`INSERT OR REPLACE INTO user_devices (user_hash, device_id, platform, device_name, device_pubkey_b64u, enc_pub_key, enc_key_sig_b64u, wrapped_user_key_b64u, device_tier, revoked_by_admin, revoked_at, last_seen_at, created_at) VALUES (?, ?, 'web', 'WishDev', 'pk', 'ek', 'sig', 'wuk', 'leaf', 0, NULL, ?, ?)`).run(uh, did, p3Now, p3Now);
+      }
+      const wTok1 = await signP3Session({ uh: wishUh1, role: 'member', did: 'dev_p3_wish_1', exp: p3Now + 3600_000 });
+      const wTok2 = await signP3Session({ uh: wishUh2, role: 'member', did: 'dev_p3_wish_2', exp: p3Now + 3600_000 });
+      const metaCur = sqlite.prepare('SELECT current_key_version, min_write_key_version FROM system_meta WHERE id = 1').get() as { current_key_version: number; min_write_key_version: number };
+      const minWkv = Math.max(2, Number(metaCur.min_write_key_version || 1));
+      sqlite.prepare('UPDATE system_meta SET current_key_version = MAX(current_key_version, ?), min_write_key_version = ? WHERE id = 1').run(minWkv, minWkv);
+
+      // Stale key_version < min_write_key_version -> 409 KEY_VERSION_STALE
+      const staleWish = await callWorker('POST', '/api/v1/wishes', {
+        ip: '198.51.100.251',
+        headers: { Authorization: `Bearer ${wTok1}` },
+        body: { wish_id: 'w_p3_stale_01', key_version: minWkv - 1, encrypted_wish_b64u: makeGcm02Envelope(1024, 96) },
+      });
+      assert.equal(staleWish.status, 409);
+      assert.equal(staleWish.json.error, 'KEY_VERSION_STALE');
+
+      // First submit -> 200, retry same wish_id by same user -> 200 idempotent, same wish_id by user 2 -> 409 WISH_ID_CONFLICT
+      const wish1 = await callWorker('POST', '/api/v1/wishes', {
+        ip: '198.51.100.251',
+        headers: { Authorization: `Bearer ${wTok1}` },
+        body: { wish_id: 'w_p3_idem_01', key_version: minWkv, encrypted_wish_b64u: makeGcm02Envelope(1024, 97) },
+      });
+      assert.equal(wish1.status, 200);
+      const wish1Retry = await callWorker('POST', '/api/v1/wishes', {
+        ip: '198.51.100.251',
+        headers: { Authorization: `Bearer ${wTok1}` },
+        body: { wish_id: 'w_p3_idem_01', key_version: minWkv, encrypted_wish_b64u: makeGcm02Envelope(1024, 97) },
+      });
+      assert.equal(wish1Retry.status, 200);
+      assert.equal(wish1Retry.json.idempotent, true);
+      const wishConflict = await callWorker('POST', '/api/v1/wishes', {
+        ip: '198.51.100.252',
+        headers: { Authorization: `Bearer ${wTok2}` },
+        body: { wish_id: 'w_p3_idem_01', key_version: minWkv, encrypted_wish_b64u: makeGcm02Envelope(1024, 98) },
+      });
+      assert.equal(wishConflict.status, 409);
+      assert.equal(wishConflict.json.error, 'WISH_ID_CONFLICT');
+    }
+
+    // 14d (Nr. 10 & Nr. 14): Admin club-cards / live-pairing approve reject revoked users + TV 97-byte envelope + club-card/claim rejects revoked user
+    {
+      const revK2Uh = bytesToB64u(await hmacSha256Bytes(USER_ID_PEPPER, '900300005'));
+      sqlite.prepare(`INSERT OR REPLACE INTO allowed_users (user_hash, role, status, is_vip, created_at, updated_at) VALUES (?, 'member', 'revoked', 0, ?, ?)`).run(revK2Uh, p3Now, p3Now);
+
+      const ccRev = await callWorker('POST', '/api/v1/admin/club-cards', {
+        adminSign: true,
+        body: {
+          card_id: 'cc_p3_revtarget',
+          user_hash: revK2Uh,
+          claim_token_hash_b64u: bytesToB64u(new Uint8Array(32).fill(0x62)),
+          envelope_b64u: makeGcm02Envelope(1024, 100),
+          device_tier: 'leaf',
+        },
+      });
+      assert.equal(ccRev.status, 403);
+      assert.equal(ccRev.json.error, 'USER_REVOKED');
+
+      // Live pairing ticket for android_tv -> 97-byte wrapped_user_key_b64u rejected (400), and revoked target_user_hash rejected (403 USER_REVOKED)
+      const tvKp = await genEd25519();
+      const tvDevId = 'dev_p3_live_tv_01';
+      const tvEncPub = makeValidX25519Pub(101);
+      const tvSig = await tvKp.sign(`TP_ENC_BIND:${tvDevId}:${tvEncPub}`);
+      sqlite
+        .prepare(
+          `INSERT OR REPLACE INTO live_pairing_tickets (ticket_code, device_id, device_pubkey_b64u, enc_pub_key, enc_key_sig_b64u, device_name, platform, sas3_fingerprint, role, device_tier, wrapped_welcome_b64u, target_user_hash, expires_at_ms, created_at_ms, status)
+           VALUES ('654321', ?, ?, ?, ?, 'LivingRoomTV', 'android_tv', '456', 'vip', 'leaf', '', '', ?, ?, 'waiting')`
+        )
+        .run(tvDevId, tvKp.publicKeyB64u, tvEncPub, tvSig, p3Now + 600_000, p3Now);
+
+      const tv97Res = await callWorker('POST', '/api/v1/admin/live-pairing/approve', {
+        adminSign: true,
+        body: {
+          ticket_code: '654321',
+          wrapped_welcome_b64u: makeGcm02Envelope(128, 102),
+          wrapped_user_key_b64u: makeWrap02Envelope(97, 103),
+          role: 'vip',
+        },
+      });
+      assert.equal(tv97Res.status, 400);
+      assert.equal(tv97Res.json.error, 'INVALID_WRAPPED_USER_KEY');
+
+      const liveRevRes = await callWorker('POST', '/api/v1/admin/live-pairing/approve', {
+        adminSign: true,
+        body: {
+          ticket_code: '654321',
+          wrapped_welcome_b64u: makeGcm02Envelope(128, 102),
+          wrapped_user_key_b64u: makeWrap02Envelope(65, 104),
+          target_user_hash: revK2Uh,
+          role: 'vip',
+        },
+      });
+      assert.equal(liveRevRes.status, 403);
+      assert.equal(liveRevRes.json.error, 'USER_REVOKED');
+      const revCheckAfterLive = sqlite.prepare('SELECT status FROM allowed_users WHERE user_hash = ?').get(revK2Uh) as { status: string };
+      assert.equal(revCheckAfterLive.status, 'revoked', 'live-pairing/approve must NEVER un-revoke a revoked user');
+
+      // Club-card claim by revoked user must fail with 403 USER_REVOKED (even if card row is still active)
+      const ccTokRaw = new Uint8Array(32).fill(0x57);
+      const ccTokB64u = bytesToB64u(ccTokRaw);
+      const ccHash = bytesToB64u(new Uint8Array(await webcrypto.subtle.digest('SHA-256', ccTokRaw)));
+      sqlite
+        .prepare(
+          `INSERT OR REPLACE INTO club_cards (card_id, user_hash, claim_token_hash_b64u, envelope_b64u, device_tier, failed_attempts, status, created_at_ms, last_used_at_ms)
+           VALUES ('cc_p3_active_for_rev', ?, ?, ?, 'leaf', 0, 'active', ?, 0)`
+        )
+        .run(revK2Uh, ccHash, makeGcm02Envelope(1024, 105), p3Now);
+      const ccDevKp = await genEd25519();
+      const ccDevId = 'dev_p3_cc_rev_01';
+      const ccEncPub = makeValidX25519Pub(106);
+      const ccBindSig = await ccDevKp.sign(`TP_ENC_BIND:${ccDevId}:${ccEncPub}`);
+      const ccClaimRev = await callWorker('POST', '/api/v1/club-card/claim', {
+        ip: '198.51.100.253',
+        body: {
+          card_id: 'cc_p3_active_for_rev',
+          claim_token_b64u: ccTokB64u,
+          device_id: ccDevId,
+          platform: 'web',
+          device_name: 'CCRevDev',
+          device_pubkey_b64u: ccDevKp.publicKeyB64u,
+          enc_pub_key: ccEncPub,
+          enc_key_sig_b64u: ccBindSig,
+        },
+      });
+      assert.equal(ccClaimRev.status, 403);
+      assert.equal(ccClaimRev.json.error, 'USER_REVOKED');
+    }
+
+    // 14e (Nr. 11): Proposals enforce strict RFC 8032 Ed25519 & 25 pending cap
+    {
+      const propUh = bytesToB64u(await hmacSha256Bytes(USER_ID_PEPPER, '900300006'));
+      const propDevKp = await genEd25519();
+      const propDevId = 'dev_p3_prop_01';
+      const propEncPub = makeValidX25519Pub(107);
+      const propBindSig = await propDevKp.sign(`TP_ENC_BIND:${propDevId}:${propEncPub}`);
+      sqlite.prepare(`INSERT OR REPLACE INTO allowed_users (user_hash, role, status, is_vip, created_at, updated_at) VALUES (?, 'member', 'active', 1, ?, ?)`).run(propUh, p3Now, p3Now);
+      sqlite.prepare(`INSERT OR REPLACE INTO user_devices (user_hash, device_id, platform, device_name, device_pubkey_b64u, enc_pub_key, enc_key_sig_b64u, wrapped_user_key_b64u, device_tier, revoked_by_admin, revoked_at, last_seen_at, created_at) VALUES (?, ?, 'web', 'PropDev', ?, ?, ?, 'wuk', 'leaf', 0, NULL, ?, ?)`).run(propUh, propDevId, propDevKp.publicKeyB64u, propEncPub, propBindSig, p3Now, p3Now);
+      const propTok = await signP3Session({ uh: propUh, role: 'member', did: propDevId, exp: p3Now + 3600_000 });
+      const encProp = makeGcm02Envelope(1024, 108);
+      const encHashHex = await sha256Hex(encProp);
+      const sigMsg = `TP_PROPOSAL:airlock_match:m_999111:0:0:${encHashHex}`;
+      const validSigB64u = await propDevKp.sign(sigMsg);
+
+      // Malleable Ed25519 signature (S + L) must be rejected by strict RFC 8032 check
+      const sigBytes = new Uint8Array(Buffer.from(validSigB64u.replace(/-/g, '+').replace(/_/g, '/'), 'base64'));
+      const ED25519_L = 0x1000000000000000000000000000000014def9dea2f79cd65812631a5cf5d3edn;
+      let sVal = 0n;
+      for (let i = 31; i >= 0; i--) sVal = (sVal << 8n) | BigInt(sigBytes[32 + i]);
+      const malleableS = sVal + ED25519_L;
+      const malSig = new Uint8Array(sigBytes);
+      let rem = malleableS;
+      for (let i = 0; i < 32; i++) {
+        malSig[32 + i] = Number(rem & 0xffn);
+        rem >>= 8n;
+      }
+      const malPropRes = await callWorker('POST', '/api/v1/community/proposals', {
+        ip: '198.51.100.254',
+        headers: { Authorization: `Bearer ${propTok}` },
+        body: {
+          kind: 'airlock_match',
+          media_id: 'm_999111',
+          season: 0,
+          episode: 0,
+          encrypted_proposal_b64u: encProp,
+          device_sig_b64u: bytesToB64u(malSig),
+        },
+      });
+      assert.equal(malPropRes.status, 401, 'Non-canonical malleable Ed25519 proposal signature must be rejected');
+      assert.equal(malPropRes.json.error, 'INVALID_DEVICE_SIGNATURE');
+
+      // Seed 25 pending proposals -> 26th must fail with 429 MAX_PENDING_PROPOSALS_REACHED
+      for (let i = 0; i < 25; i++) {
+        sqlite
+          .prepare(
+            `INSERT INTO mirror_proposals (proposal_id, submitter_user_hash, submitter_device_id, submitter_role, kind, media_id, season, episode, encrypted_proposal_b64u, device_sig_b64u, status, created_at, updated_at)
+             VALUES (?, ?, ?, 'member', 'airlock_match', 'm_999111', 0, 0, ?, 'sig', 'pending', ?, ?)`
+          )
+          .run(`prop_p3_cap_${i}`, propUh, propDevId, encProp, p3Now, p3Now);
+      }
+      const capPropRes = await callWorker('POST', '/api/v1/community/proposals', {
+        ip: '198.51.100.254',
+        headers: { Authorization: `Bearer ${propTok}` },
+        body: {
+          kind: 'airlock_match',
+          media_id: 'm_999111',
+          season: 0,
+          episode: 0,
+          encrypted_proposal_b64u: encProp,
+          device_sig_b64u: validSigB64u,
+        },
+      });
+      assert.equal(capPropRes.status, 429);
+      assert.equal(capPropRes.json.error, 'MAX_PENDING_PROPOSALS_REACHED');
+    }
+
+    // 14f (Nr. 12): Day-0 bootstrap TV Leaf 0x01 enforcement & global device_revocations check
+    {
+      const tvBootUh = bytesToB64u(await hmacSha256Bytes(USER_ID_PEPPER, '900300007'));
+      sqlite.prepare(`INSERT OR REPLACE INTO allowed_users (user_hash, role, status, is_vip, created_at, updated_at) VALUES (?, 'member', 'active', 1, ?, ?)`).run(tvBootUh, p3Now, p3Now);
+      const tvBootKp = await genEd25519();
+      const tvBootDevId = 'dev_p3_tv_boot_01';
+      const tvBootEnc = makeValidX25519Pub(109);
+      const tvBootSig = await tvBootKp.sign(`TP_ENC_BIND:${tvBootDevId}:${tvBootEnc}`);
+      const tvBootTok = await signP3Session({ uh: tvBootUh, role: 'member', did: tvBootDevId, tma: 1, exp: p3Now + 3600_000 });
+      const regMac = bytesToB64u(new Uint8Array(32).fill(0x33));
+
+      // android_tv with 97-byte envelope -> 400 INVALID_WRAPPED_USER_KEY_ENVELOPE
+      const tvBoot97 = await callWorker('POST', '/api/v1/auth/bootstrap-device', {
+        ip: '198.51.100.255',
+        headers: { Authorization: `Bearer ${tvBootTok}` },
+        body: {
+          device_id: tvBootDevId,
+          platform: 'android_tv',
+          device_name: 'TV97',
+          device_pubkey_b64u: tvBootKp.publicKeyB64u,
+          enc_pub_key: tvBootEnc,
+          enc_key_sig_b64u: tvBootSig,
+          reg_mac_b64u: regMac,
+          wrapped_user_key_b64u: makeWrap02Envelope(97, 110),
+        },
+      });
+      assert.equal(tvBoot97.status, 400);
+      assert.equal(tvBoot97.json.error, 'INVALID_WRAPPED_USER_KEY_ENVELOPE');
+
+      // Globally tombstoned device_id in device_revocations -> 403 DEVICE_REVOKED
+      const tombDevId = 'dev_p3_tombstoned_99';
+      sqlite.prepare(`INSERT OR REPLACE INTO device_revocations (device_id, user_hash, revoked_by_seq, revoked_at) VALUES (?, 'other_user', 9999, ?)`).run(tombDevId, p3Now);
+      const tombKp = await genEd25519();
+      const tombEnc = makeValidX25519Pub(111);
+      const tombSig = await tombKp.sign(`TP_ENC_BIND:${tombDevId}:${tombEnc}`);
+      const tombRes = await callWorker('POST', '/api/v1/auth/bootstrap-device', {
+        ip: '198.51.100.255',
+        headers: { Authorization: `Bearer ${tvBootTok}` },
+        body: {
+          device_id: tombDevId,
+          platform: 'android_tv',
+          device_name: 'TombTV',
+          device_pubkey_b64u: tombKp.publicKeyB64u,
+          enc_pub_key: tombEnc,
+          enc_key_sig_b64u: tombSig,
+          reg_mac_b64u: regMac,
+          wrapped_user_key_b64u: makeWrap02Envelope(65, 112),
+        },
+      });
+      assert.equal(tombRes.status, 403);
+      assert.equal(tombRes.json.error, 'DEVICE_REVOKED');
+
+      // Valid 65-byte android_tv bootstrap succeeds & persists device_tier = 'leaf'
+      const tvBootOk = await callWorker('POST', '/api/v1/auth/bootstrap-device', {
+        ip: '198.51.100.255',
+        headers: { Authorization: `Bearer ${tvBootTok}` },
+        body: {
+          device_id: tvBootDevId,
+          platform: 'android_tv',
+          device_name: 'TVLeaf',
+          device_pubkey_b64u: tvBootKp.publicKeyB64u,
+          enc_pub_key: tvBootEnc,
+          enc_key_sig_b64u: tvBootSig,
+          reg_mac_b64u: regMac,
+          wrapped_user_key_b64u: makeWrap02Envelope(65, 113),
+        },
+      });
+      assert.equal(tvBootOk.status, 200);
+      const tvDevRow = sqlite.prepare('SELECT device_tier FROM user_devices WHERE user_hash = ? AND device_id = ?').get(tvBootUh, tvBootDevId) as { device_tier: string };
+      assert.equal(tvDevRow.device_tier, 'leaf');
+    }
+
+    // 14g (Nr. 13): /api/v1/admin/envelopes/grant & key-rotation stage skip revoked devices atomically
+    {
+      const revGrantUh = bytesToB64u(await hmacSha256Bytes(USER_ID_PEPPER, '900300002'));
+      const revGrantDevId = 'dev_p3_cascade_01';
+      const grantSkipRes = await callWorker('POST', '/api/v1/admin/envelopes/grant', {
+        adminSign: true,
+        body: {
+          envelopes: [
+            { user_hash: revGrantUh, device_id: revGrantDevId, key_version: 2, wrapped_app_key_b64u: makeWrap02Envelope(32, 114) },
+          ],
+        },
+      });
+      assert.equal(grantSkipRes.status, 200);
+      assert.equal(grantSkipRes.json.granted_count, 0);
+      assert.equal(grantSkipRes.json.skipped_revoked_or_inactive, 1);
+      assert.equal(
+        sqlite.prepare('SELECT COUNT(1) AS c FROM key_envelopes WHERE user_hash = ? AND device_id = ?').get(revGrantUh, revGrantDevId)?.c,
+        0
+      );
+
+      const stageSkipRes = await callWorker('POST', '/api/v1/admin/key-rotation', {
+        adminSign: true,
+        body: {
+          phase: 'stage',
+          key_version: 9,
+          envelopes: [
+            { user_hash: revGrantUh, device_id: revGrantDevId, wrapped_app_key_b64u: makeWrap02Envelope(32, 115) },
+          ],
+        },
+      });
+      assert.equal(stageSkipRes.status, 200);
+      assert.equal(stageSkipRes.json.staged_count, 0);
+      assert.equal(stageSkipRes.json.skipped_revoked_or_inactive, 1);
+    }
+
+    // 14h (Nr. 23): loadAppKeyringBundle preserves v1 history & self-heals rotated v2 live_app_key.key
+    {
+      const tmpVault = fs.mkdtempSync(path.join(os.tmpdir(), 'tp-p3-keyring-'));
+      try {
+        const keyV1 = bytesToB64u(new Uint8Array(32).fill(0x11));
+        const keyV2 = bytesToB64u(new Uint8Array(32).fill(0x22));
+        saveAppKeyringBundle(tmpVault, {
+          version: 1,
+          active_app_key_version: 1,
+          app_keys: { '1': keyV1 },
+          updated_at_ms: p3Now,
+        });
+        fs.writeFileSync(path.join(tmpVault, 'live_app_key.key'), `${keyV2}\n`, { mode: 0o600 });
+        const healed = loadAppKeyringBundle(tmpVault, 2);
+        assert.equal(healed.active_app_key_version, 2, 'Rotated live_app_key.key must advance active_app_key_version to 2');
+        assert.equal(healed.app_keys['1'], keyV1, 'Historical key v1 MUST NEVER be overwritten');
+        assert.equal(healed.app_keys['2'], keyV2, 'New key v2 must be persisted into app_keys["2"]');
+        const persisted = JSON.parse(fs.readFileSync(path.join(tmpVault, 'keyring-history.json'), 'utf8'));
+        assert.equal(persisted.active_app_key_version, 2);
+        assert.equal(persisted.app_keys['1'], keyV1);
+        assert.equal(persisted.app_keys['2'], keyV2);
+      } finally {
+        fs.rmSync(tmpVault, { recursive: true, force: true });
+      }
+    }
+
+    console.log('[PASS] 14. Paket 3 Security, Auth, Revocation & Key-Rotation Regressions (Nr. 7–14, 23 + Zusatz-Audit)');
   }
 
   console.log('\nALL TELEPORT V1.4-FINAL + K2–K6 WORKER-GUARDS & CHAOS TESTS PASSED');

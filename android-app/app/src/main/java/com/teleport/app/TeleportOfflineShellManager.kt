@@ -1066,6 +1066,13 @@ class TeleportOfflineShellManager(
     };
     var sourcesList = chosenEp.sources || [];
     var primarySource = sourcesList[0] || null;
+    if (!primarySource) {
+      var descEl = document.getElementById('modalDesc');
+      if (descEl) {
+        descEl.textContent = 'Für diesen Titel sind lokal noch keine Stream-Quellen zwischengespeichert. Tippe oben auf „Synchronisieren“, sobald eine Verbindung besteht, oder importiere ein Notfall-Snapshot (catalog.tpdb.bin) unter „Server“.';
+      }
+      return;
+    }
     var resolvedTvSeason = (typeof selectedSeasonNum === 'number' && isFinite(selectedSeasonNum) && selectedSeasonNum >= 0)
       ? selectedSeasonNum
       : (chosenEp.season !== undefined && chosenEp.season !== null && chosenEp.season !== '' && isFinite(Number(chosenEp.season)) && Number(chosenEp.season) >= 0

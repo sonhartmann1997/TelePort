@@ -38,6 +38,7 @@ import java.util.Arrays
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import javax.crypto.Cipher
 import javax.crypto.spec.IvParameterSpec
 import javax.crypto.spec.SecretKeySpec
@@ -110,6 +111,20 @@ class SlabDataSource(
         const val MAX_OFFLINE_WAIT_MS: Long = 45_000L
         const val UPDATE_WAIT_POLL_SLICE_MS: Long = 250L
         const val MAX_STALL_RETRIES_PER_WAIT: Int = 5
+
+        private val botStartedProbeUntilMs = AtomicLong(0L)
+
+        fun armBotStartedProbe(windowMs: Long = 90_000L) {
+            val target = System.currentTimeMillis() + windowMs.coerceIn(5_000L, 180_000L)
+            botStartedProbeUntilMs.updateAndGet { cur -> maxOf(cur, target) }
+        }
+
+        fun isBotStartedProbeArmed(): Boolean =
+            System.currentTimeMillis() < botStartedProbeUntilMs.get()
+
+        fun clearBotStartedProbe() {
+            botStartedProbeUntilMs.set(0L)
+        }
 
         internal fun isFileReferenceExpiredErrorMessage(message: String?): Boolean {
             val upper = (message ?: "").uppercase(Locale.ROOT)
@@ -586,13 +601,9 @@ class SlabDataSource(
             TeleportCryptoV2.requireValidContractId(slabId, "slab_id")
             checkNotInterrupted()
 
-            if (!forceRefresh) {
-                statesBySlabId[slabId]?.let { return it.handle }
-            } else {
-                statesBySlabId.remove(slabId)?.let { old ->
-                    old.unregisterListener?.invoke()
-                    old.unregisterListener = null
-                }
+            val previousLocalState = statesBySlabId[slabId]
+            if (!forceRefresh && previousLocalState != null) {
+                return previousLocalState.handle
             }
 
             val ticket = try {
@@ -600,12 +611,18 @@ class SlabDataSource(
             } catch (interrupted: InterruptedIOException) {
                 throw interrupted
             } catch (offline: NetworkOfflineException) {
+                if (previousLocalState != null && previousLocalState.handle.localPath.isNotBlank() && File(previousLocalState.handle.localPath).exists()) {
+                    return previousLocalState.handle
+                }
                 throw offline
             } catch (botErr: BotChatNotStartedException) {
                 throw botErr
             } catch (missingErr: ChunkSourceMissingException) {
                 throw missingErr
             } catch (err: IOException) {
+                if (previousLocalState != null && previousLocalState.handle.localPath.isNotBlank() && File(previousLocalState.handle.localPath).exists()) {
+                    return previousLocalState.handle
+                }
                 if (tdLibManager.isOfflineOrReconnecting()) {
                     throw NetworkOfflineException(
                         "Netzwerkverbindung unterbrochen beim Anfordern von Slab '$slabId'.",
@@ -613,6 +630,12 @@ class SlabDataSource(
                     )
                 }
                 throw err
+            }
+            if (forceRefresh && previousLocalState != null) {
+                statesBySlabId.remove(slabId)?.let { old ->
+                    old.unregisterListener?.invoke()
+                    old.unregisterListener = null
+                }
             }
             val resolved = try {
                 runBlockingInterruptibly {
@@ -936,20 +959,28 @@ class SlabDataSource(
             val targetTgUserId = runBlockingInterruptibly {
                 tdLibManager.ensureLoggedInTgUserId()
             }
-            val payload = JSONObject().apply {
-                put("slab_id", slabId)
-                put("target_chat_id", targetTgUserId.toString())
-                if (forceRefresh) {
-                    put("force_refresh", true)
-                }
-            }
 
             var deliveryTargetSynced = false
             var rateLimitRetries = 0
             val maxRateLimitRetries = 3
+            var effectiveForceRefresh = forceRefresh
+            var excludeBotUsername: String? = null
 
             while (true) {
                 checkNotInterrupted()
+                val payload = JSONObject().apply {
+                    put("slab_id", slabId)
+                    put("target_chat_id", targetTgUserId.toString())
+                    if (effectiveForceRefresh) {
+                        put("force_refresh", true)
+                    }
+                    if (!excludeBotUsername.isNullOrBlank()) {
+                        put("exclude_bot_username", excludeBotUsername)
+                    }
+                    if (isBotStartedProbeArmed()) {
+                        put("probe_started", true)
+                    }
+                }
                 val response = runBlockingInterruptibly {
                     authClient.executeAuthenticatedRequestWithAutoRetry(
                         method = "POST",
@@ -975,6 +1006,9 @@ class SlabDataSource(
 
                 if ((response.statusCode == 429 || errorCode == "RATE_LIMITED") && rateLimitRetries < maxRateLimitRetries) {
                     rateLimitRetries++
+                    excludeBotUsername = excludeBotUsername
+                        ?: tdLibManager.getCachedBotUsername().trim().removePrefix("@").ifEmpty { null }
+                    effectiveForceRefresh = true
                     val retryMs = (parsed?.optLong("retry_after_ms", 1250L) ?: 1250L).coerceIn(300L, 10_000L) + 50L
                     runBlockingInterruptibly { delay(retryMs) }
                     continue
@@ -990,11 +1024,46 @@ class SlabDataSource(
                     val botUser = parsed?.optString("bot_username", "")?.trim().orEmpty()
                         .ifEmpty { tdLibManager.getCachedBotUsername() }
                     val cleanUser = botUser.removePrefix("@").filter { it.isLetterOrDigit() || it == '_' }
-                    val startUrl = if (cleanUser.isNotEmpty()) "https://t.me/$cleanUser?start=play" else ""
+                    val rawStartUrl = parsed?.optString("bot_start_url", "")?.trim().orEmpty()
+                    val validWorkerStartUrl = rawStartUrl.takeIf {
+                        Regex("^https://t\\.me/[A-Za-z0-9_]{3,64}(?:\\?[A-Za-z0-9_=&%.-]{1,128})?$").matches(it)
+                    }
+                    val startUrl = validWorkerStartUrl
+                        ?: if (cleanUser.isNotEmpty()) "https://t.me/$cleanUser?start=play" else ""
                     throw BotChatNotStartedException(
                         botStartUrl = startUrl,
                         botUsername = cleanUser,
                         message = "Bot-Chat noch nicht gestartet (403 Forbidden)."
+                    )
+                }
+
+                if (errorCode == "D1_DAILY_WRITE_LIMIT_EXCEEDED") {
+                    throw IOException(
+                        "Cloudflare D1 Tages-Schreiblimit erreicht (Reset um 01:00 Uhr MEZ). Bereits lokal geladene Inhalte bleiben offline abspielbar."
+                    )
+                }
+
+                if (errorCode == "PROTECT_CONTENT_ENABLED") {
+                    throw IOException(
+                        "Im Telegram-Speicherkanal ist „Inhalte schützen“ (protect_content) aktiv — bitte in den Kanaleinstellungen deaktivieren."
+                    )
+                }
+
+                if (errorCode == "BOT_MISSING_CHANNEL_ADMIN") {
+                    throw IOException(
+                        "Dem Liefer-Bot fehlen Administrator-Rechte im Telegram-Speicherkanal. Bitte füge den Bot dort als Admin hinzu."
+                    )
+                }
+
+                if (errorCode == "STORAGE_CHANNELS_EMPTY") {
+                    throw IOException(
+                        "Kein aktiver Speicherkanal konfiguriert — bitte im Setup Studio mindestens einen Speicherkanal aktivieren."
+                    )
+                }
+
+                if (errorCode == "DEVICE_REVOKED") {
+                    throw IOException(
+                        "Dieses Gerät wurde gesperrt oder entfernt. Bitte kopple das Gerät unter „Konto → Geräte“ neu."
                     )
                 }
 
@@ -1006,6 +1075,7 @@ class SlabDataSource(
                 if (!tag.startsWith("tp:")) {
                     throw IOException("Ungültiger correlation_tag für slab_id=$slabId: ${response.bodyText}")
                 }
+                clearBotStartedProbe()
                 val botUsername = if (parsed.isNull("bot_username")) {
                     null
                 } else {

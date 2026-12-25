@@ -2018,7 +2018,7 @@
         if (!d) return;
         const type = d.typeCode || "m";
         const v1Lookup = lookupTelePortV1CatalogEntryClient(type, d.id);
-        const vipAllowed = isCurrentUserVip() || Boolean(v1Lookup);
+        const vipAllowed = (typeof canCurrentUserRequestBotStreamClient === "function" ? canCurrentUserRequestBotStreamClient() : isCurrentUserVip()) || Boolean(v1Lookup);
         if (!vipAllowed) {
           const poster = resolvePosterUrlClient(d.poster_path, "w342", d.external_poster_url || "");
           playInstantTrailerFromCard(null, type, d.id, d.title, poster);
@@ -2064,7 +2064,8 @@
           const partLabel = normalizeClientPartLabel(f.part, f.raw_filename || "");
           const tagsLabel = cleanUserVisibleStreamTagsClient(f.tags || f.versionLabel || f.version_label || "");
           const heroHasDirectKeys = typeof hasTelePortDirectPlayApiKeysClient === "function" ? hasTelePortDirectPlayApiKeysClient() : false;
-          const heroUseDirect = Boolean(v1Lookup && (heroHasDirectKeys || Boolean(window.TelePortNative)));
+          const heroHasLocalKey = typeof hasLocalLiveAppKeyClient === "function" ? hasLocalLiveAppKeyClient() : Boolean(window.TelePortNative);
+          const heroUseDirect = Boolean(v1Lookup && heroHasLocalKey && (heroHasDirectKeys || Boolean(window.TelePortNative)));
           requestTelegramStream(
             f.telegram_file_id,
             d.title + (partLabel ? " (" + partLabel + ")" : ""),
@@ -2159,7 +2160,8 @@
             return;
           }
           const heroEpHasDirectKeys = typeof hasTelePortDirectPlayApiKeysClient === "function" ? hasTelePortDirectPlayApiKeysClient() : false;
-          const heroEpUseDirect = Boolean(v1Lookup && (heroEpHasDirectKeys || Boolean(window.TelePortNative)));
+          const heroEpHasLocalKey = typeof hasLocalLiveAppKeyClient === "function" ? hasLocalLiveAppKeyClient() : Boolean(window.TelePortNative);
+          const heroEpUseDirect = Boolean(v1Lookup && heroEpHasLocalKey && (heroEpHasDirectKeys || Boolean(window.TelePortNative)));
           requestTelegramStream(
             chosenFid,
             d.title + " " + epCode + (targetEp.name ? " - " + targetEp.name : ""),
@@ -2203,7 +2205,8 @@
             return;
           }
           const heroAllHasDirectKeys = typeof hasTelePortDirectPlayApiKeysClient === "function" ? hasTelePortDirectPlayApiKeysClient() : false;
-          const heroAllUseDirect = Boolean(v1Lookup && (heroAllHasDirectKeys || Boolean(window.TelePortNative)));
+          const heroAllHasLocalKey = typeof hasLocalLiveAppKeyClient === "function" ? hasLocalLiveAppKeyClient() : Boolean(window.TelePortNative);
+          const heroAllUseDirect = Boolean(v1Lookup && heroAllHasLocalKey && (heroAllHasDirectKeys || Boolean(window.TelePortNative)));
           requestTelegramStream(
             f0Fid,
             d.title + " " + epCode + (epName0 ? (" - " + epName0) : ""),

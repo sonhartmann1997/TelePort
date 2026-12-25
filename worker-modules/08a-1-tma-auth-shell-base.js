@@ -28,7 +28,7 @@
     const reqOrigin = request && request.headers ? String(request.headers.get("Origin") || "").trim() : "";
     const headers = {
       "Access-Control-Allow-Methods": "GET, POST, DELETE, OPTIONS",
-      "Access-Control-Allow-Headers": "Content-Type, Authorization, X-Telegram-Init-Data, X-Telegram-Launch-Token, X-Tma-Settings",
+      "Access-Control-Allow-Headers": "Content-Type, Authorization, X-Telegram-Init-Data, X-Telegram-Launch-Token, X-Tma-Settings, X-Teleport-Session, X-Device-Id",
       "Access-Control-Expose-Headers": "Date, Retry-After, ETag",
       "Vary": "Origin",
       "Content-Type": "application/json; charset=utf-8",
@@ -519,21 +519,87 @@
     }
   }
 
-  // Kurzzeitiger, DB-gebundener VIP-Cache für TelePort-V1-Katalog-Key-Besitzer (kein globales Boolean, WeakMap pro D1-Instanz)
+  // Kurzzeitiger, DB-gebundener VIP- & Sperr-Cache für TelePort-V1-Nutzer (kein globales Boolean, WeakMap pro D1-Instanz)
   const tpV1CatalogKeyVipCache = new WeakMap();
+  const tpV1UserRevocationCache = new WeakMap();
   const TP_V1_CATALOG_KEY_VIP_CACHE_TTL_MS = 15000;
   const TP_V1_CATALOG_KEY_VIP_CACHE_MAX = 512;
 
   function tpV1InvalidateCatalogKeyVipCache(rawDb, userHash = "") {
     if (!rawDb || typeof rawDb !== "object") return;
-    const perDb = tpV1CatalogKeyVipCache.get(rawDb);
-    if (!perDb) return;
     const cleanHash = String(userHash || "").trim();
-    if (!cleanHash) {
-      perDb.clear();
-      return;
+    const perDbVip = tpV1CatalogKeyVipCache.get(rawDb);
+    if (perDbVip) {
+      if (!cleanHash) perDbVip.clear();
+      else perDbVip.delete(cleanHash);
     }
-    perDb.delete(cleanHash);
+    const perDbRev = tpV1UserRevocationCache.get(rawDb);
+    if (perDbRev) {
+      if (!cleanHash) perDbRev.clear();
+      else perDbRev.delete(cleanHash);
+    }
+  }
+
+  // Serverseitige Sperr-Prüfung gegen D1 allowed_users (revoked / shadow_quarantine / banned).
+  // Konfigurierte ADMIN_IDS werden niemals als gesperrt gewertet.
+  async function tpV1CheckUserRevokedInD1(env, telegramId) {
+    const cleanTgId = String(telegramId || "").trim();
+    if (!cleanTgId || !/^\d{1,20}$/.test(cleanTgId)) {
+      return { revoked: false, d1Unavailable: false };
+    }
+    if (typeof isAdminUser === "function" && isAdminUser(cleanTgId, env)) {
+      return { revoked: false, d1Unavailable: false };
+    }
+    if (typeof getRawD1Binding !== "function" || typeof tpV1ComputeUserHash !== "function") {
+      return { revoked: false, d1Unavailable: false };
+    }
+    const rawDb = getRawD1Binding(env);
+    if (!rawDb) return { revoked: false, d1Unavailable: false };
+    let userHash = "";
+    try {
+      userHash = await tpV1ComputeUserHash(env, cleanTgId);
+    } catch {
+      return { revoked: false, d1Unavailable: false };
+    }
+    if (!userHash) return { revoked: false, d1Unavailable: false };
+
+    const now = Date.now();
+    let perDb = tpV1UserRevocationCache.get(rawDb);
+    if (!perDb) {
+      perDb = new Map();
+      tpV1UserRevocationCache.set(rawDb, perDb);
+    }
+    const cached = perDb.get(userHash);
+    if (cached && cached.exp > now) {
+      return { revoked: Boolean(cached.revoked), d1Unavailable: false };
+    }
+    if (cached) {
+      perDb.delete(userHash);
+    }
+
+    let revoked = false;
+    try {
+      if (typeof countD1Subrequest === "function") countD1Subrequest();
+      const row = await rawDb
+        .prepare("SELECT status FROM allowed_users WHERE user_hash = ?1 LIMIT 1")
+        .bind(userHash)
+        .first();
+      const status = String(row?.status || "").trim().toLowerCase();
+      revoked = status === "revoked" || status === "shadow_quarantine" || status === "banned";
+    } catch (e) {
+      const msg = String(e?.message || e || "");
+      if (/no such table.*allowed_users/i.test(msg)) {
+        return { revoked: false, d1Unavailable: false };
+      }
+      return { revoked: false, d1Unavailable: true };
+    }
+
+    if (perDb.size >= TP_V1_CATALOG_KEY_VIP_CACHE_MAX) {
+      const oldestKey = perDb.keys().next().value;
+      if (oldestKey !== undefined) perDb.delete(oldestKey);
+    }
+    perDb.set(userHash, { revoked, exp: now + TP_V1_CATALOG_KEY_VIP_CACHE_TTL_MS });
+    return { revoked, d1Unavailable: false };
   }
 
   // Serverseitige Zero-Knowledge-VIP-Ableitung:
@@ -618,15 +684,60 @@
   }
 
   // Zentrale Auth-Weiche für alle TMA-Requests:
-  // 1. Prüft gültiges Session-Token (Authorization: Bearer ...)
-  // 2. Oder prüft kryptografisch signiertes Telegram initData (X-Telegram-Init-Data)
-  // 3. Ohne beides -> Strikter Gast-Modus (chatId = "guest", kein Speicher, kein Zugriff auf fremde IDs!)
+  // 1. Prüft optional mitgesendete TelePort-V1-Session (X-Teleport-Session / Bearer tp1s.) inkl. harter Sperr-/Revocation-Prüfung
+  // 2. Prüft gültiges Session-Token (Authorization: Bearer ...) + Sperr-Check gegen D1 allowed_users
+  // 3. Oder prüft kryptografisch signiertes Telegram initData (X-Telegram-Init-Data) + Sperr-Check
+  // 4. Oder Telegram Launch-Token (X-Telegram-Launch-Token / tgLaunch) + Sperr-Check
+  // 5. Oder aktive, nicht gesperrte V1-Session / Gastpass-Session (tp1s.)
+  // 6. Ohne gültige Auth -> Strikter Gast-Modus (chatId = "guest", kein Speicher, kein Zugriff auf fremde IDs!)
   async function resolveTmaAuthContext(request, env, options = {}) {
     const failureReasons = [];
     const skipUserDbLookup = Boolean(options && options.skipUserDbLookup);
     const authHeader = request.headers.get("Authorization") || "";
     const bearerToken = authHeader.startsWith("Bearer ") ? authHeader.slice(7).trim() : "";
-    if (bearerToken) {
+    const v1SessionHeader = String(request.headers.get("X-Teleport-Session") || "").trim();
+    const hasV1Token = Boolean(
+      (v1SessionHeader && v1SessionHeader.startsWith("tp1s.")) ||
+        (bearerToken && bearerToken.startsWith("tp1s."))
+    );
+
+    let resolvedV1Caller = null;
+    if (hasV1Token && typeof tpV1ResolveAuthenticatedCaller === "function") {
+      try {
+        const rawDbForV1 =
+          typeof tpV1GetReadyDb === "function"
+            ? await tpV1GetReadyDb(env)
+            : typeof getRawD1Binding === "function"
+              ? getRawD1Binding(env)
+              : null;
+        if (rawDbForV1) {
+          resolvedV1Caller = await tpV1ResolveAuthenticatedCaller(request, env, rawDbForV1);
+          const v1Revoked =
+            typeof TP_V1_REVOKED_REQUEST_MAP !== "undefined" &&
+            Boolean(TP_V1_REVOKED_REQUEST_MAP.get(request)?.revoked);
+          if (
+            v1Revoked ||
+            (resolvedV1Caller &&
+              (resolvedV1Caller.shadow_quarantine || resolvedV1Caller.status !== "active"))
+          ) {
+            return {
+              isAuthenticated: false,
+              isGuest: true,
+              isRevoked: true,
+              authMethod: "revoked",
+              hasInitData: false,
+              chatId: "guest",
+              user: null,
+              authFailureReason: "device_or_user_revoked"
+            };
+          }
+        }
+      } catch (_v1AuthErr) {
+        failureReasons.push("v1_session_lookup_failed");
+      }
+    }
+
+    if (bearerToken && !bearerToken.startsWith("tp1s.")) {
       const verifiedToken = await verifyTmaSessionToken(bearerToken, env);
       if (verifiedToken && verifiedToken.telegramId) {
         if (skipUserDbLookup) {
@@ -642,6 +753,7 @@
           return {
             isAuthenticated: true,
             isGuest: false,
+            isRevoked: false,
             authMethod: verifiedToken.authMethod || "token",
             hasInitData: Boolean(verifiedToken.hasInitData),
             chatId: String(verifiedToken.telegramId),
@@ -650,9 +762,12 @@
           };
         }
         const hasD1 = typeof getRawD1Binding === "function" && Boolean(getRawD1Binding(env));
-        const dbLookup = await getUserByTelegramIdFromD1(env, verifiedToken.telegramId, false, { returnErrorMeta: true }).catch(() => ({ row: null, d1ReadFailed: hasD1 }));
+        const [dbLookup, revCheck] = await Promise.all([
+          getUserByTelegramIdFromD1(env, verifiedToken.telegramId, false, { returnErrorMeta: true }).catch(() => ({ row: null, d1ReadFailed: hasD1 })),
+          tpV1CheckUserRevokedInD1(env, verifiedToken.telegramId).catch(() => ({ revoked: false, d1Unavailable: hasD1 }))
+        ]);
         const dbRow = dbLookup?.row || null;
-        const d1ReadFailed = Boolean(hasD1 && !dbRow && dbLookup?.d1ReadFailed);
+        const d1ReadFailed = Boolean((hasD1 && !dbRow && dbLookup?.d1ReadFailed) || revCheck?.d1Unavailable);
         // Nur ohne aktives D1 (KV-/Sandbox-Modus) dürfen Token-Flags als Fallback dienen.
         // Ist D1 aktiv und der Nutzer existiert dort nicht mehr, keine alten Privilegien aus dem Token wiederherstellen (env.ADMIN_IDS bleibt via formatUserRowForClient erhalten).
         const allowTokenRoleFallback = !hasD1;
@@ -668,19 +783,38 @@
         );
         if (userProfile && !dbRow && allowTokenRoleFallback && verifiedToken.isAdmin) userProfile.isAdmin = true;
         if (userProfile && !dbRow && allowTokenRoleFallback && verifiedToken.isVip) userProfile.isVip = true;
-        userProfile = await applyCatalogKeyVipToUserProfile(env, userProfile);
+        const isRevokedLegacy = Boolean(revCheck?.revoked && !userProfile?.isAdmin);
+        const hasActiveV1CatalogSession = Boolean(
+          !isRevokedLegacy &&
+            resolvedV1Caller &&
+            resolvedV1Caller.status === "active" &&
+            !resolvedV1Caller.shadow_quarantine
+        );
+        if (isRevokedLegacy) {
+          userProfile = { ...userProfile, isVip: false, isRevoked: true };
+        } else {
+          userProfile = await applyCatalogKeyVipToUserProfile(env, userProfile);
+          if (hasActiveV1CatalogSession && resolvedV1Caller?.is_guest && userProfile) {
+            userProfile = { ...userProfile, isGuestPass: true };
+          }
+        }
         return {
           isAuthenticated: true,
           isGuest: false,
+          isRevoked: isRevokedLegacy,
+          isGuestPass: Boolean(hasActiveV1CatalogSession && resolvedV1Caller?.is_guest),
+          hasCatalogAccess: Boolean(!isRevokedLegacy && (userProfile?.isVip || userProfile?.isAdmin || hasActiveV1CatalogSession)),
           authMethod: verifiedToken.authMethod || "token",
           hasInitData: Boolean(verifiedToken.hasInitData),
           chatId: String(verifiedToken.telegramId),
           user: userProfile,
           d1Unavailable: Boolean(d1ReadFailed && !userProfile?.isAdmin),
-          authFailureReason: null
+          authFailureReason: isRevokedLegacy ? "user_revoked" : null
         };
       }
-      failureReasons.push(bearerToken.startsWith("tp1s.") ? "v1_token_not_legacy_tma" : "invalid_or_expired_bearer_token");
+      failureReasons.push("invalid_or_expired_bearer_token");
+    } else if (bearerToken && bearerToken.startsWith("tp1s.") && !resolvedV1Caller) {
+      failureReasons.push("v1_token_not_legacy_tma");
     }
 
     const rawInitData = request.headers.get("X-Telegram-Init-Data") || "";
@@ -688,16 +822,35 @@
     if (rawInitData) {
       const verifiedInit = await verifyTelegramInitDataHmac(rawInitData, effectiveBotToken, env);
       if (verifiedInit.ok && verifiedInit.user) {
-        const userProfile = await applyCatalogKeyVipToUserProfile(env, await upsertTelegramUserInD1(env, verifiedInit.user));
+        const [upsertedUser, revCheck] = await Promise.all([
+          upsertTelegramUserInD1(env, verifiedInit.user),
+          tpV1CheckUserRevokedInD1(env, verifiedInit.user.id).catch(() => ({ revoked: false, d1Unavailable: true }))
+        ]);
+        const isRevokedInit = Boolean(revCheck?.revoked && !upsertedUser?.isAdmin);
+        const hasActiveV1Init = Boolean(
+          !isRevokedInit &&
+            resolvedV1Caller &&
+            resolvedV1Caller.status === "active" &&
+            !resolvedV1Caller.shadow_quarantine
+        );
+        let userProfile = isRevokedInit
+          ? { ...upsertedUser, isVip: false, isRevoked: true }
+          : await applyCatalogKeyVipToUserProfile(env, upsertedUser);
+        if (!isRevokedInit && hasActiveV1Init && resolvedV1Caller?.is_guest && userProfile) {
+          userProfile = { ...userProfile, isGuestPass: true };
+        }
         return {
           isAuthenticated: true,
           isGuest: false,
+          isRevoked: isRevokedInit,
+          isGuestPass: Boolean(hasActiveV1Init && resolvedV1Caller?.is_guest),
+          hasCatalogAccess: Boolean(!isRevokedInit && (userProfile?.isVip || userProfile?.isAdmin || hasActiveV1Init)),
           authMethod: "initData",
           hasInitData: true,
           chatId: String(verifiedInit.user.id),
           user: userProfile,
-          d1Unavailable: Boolean(userProfile?._d1Unavailable && !userProfile?.isAdmin),
-          authFailureReason: null
+          d1Unavailable: Boolean((userProfile?._d1Unavailable || revCheck?.d1Unavailable) && !userProfile?.isAdmin),
+          authFailureReason: isRevokedInit ? "user_revoked" : null
         };
       }
       failureReasons.push(verifiedInit?.reasonCode ? `initData_${verifiedInit.reasonCode.toLowerCase()}` : "invalid_init_data");
@@ -713,9 +866,12 @@
       const verifiedLaunch = await verifyTelegramChatLaunchToken(rawLaunchToken, env);
       if (verifiedLaunch && verifiedLaunch.ok && verifiedLaunch.chatId) {
         const hasD1Launch = typeof getRawD1Binding === "function" && Boolean(getRawD1Binding(env));
-        const launchLookup = await getUserByTelegramIdFromD1(env, verifiedLaunch.chatId, false, { returnErrorMeta: true }).catch(() => ({ row: null, d1ReadFailed: hasD1Launch }));
+        const [launchLookup, revCheck] = await Promise.all([
+          getUserByTelegramIdFromD1(env, verifiedLaunch.chatId, false, { returnErrorMeta: true }).catch(() => ({ row: null, d1ReadFailed: hasD1Launch })),
+          tpV1CheckUserRevokedInD1(env, verifiedLaunch.chatId).catch(() => ({ revoked: false, d1Unavailable: hasD1Launch }))
+        ]);
         const existingRow = launchLookup?.row || null;
-        const launchD1Failed = Boolean(hasD1Launch && !existingRow && launchLookup?.d1ReadFailed);
+        const launchD1Failed = Boolean((hasD1Launch && !existingRow && launchLookup?.d1ReadFailed) || revCheck?.d1Unavailable);
         const rawUserProfile = (existingRow && existingRow.telegram_id)
           ? formatUserRowForClient(existingRow, env)
           : launchD1Failed
@@ -732,25 +888,76 @@
                 last_name: "",
                 username: ""
               });
-        const userProfile = await applyCatalogKeyVipToUserProfile(env, rawUserProfile);
+        const isRevokedLaunch = Boolean(revCheck?.revoked && !rawUserProfile?.isAdmin);
+        const hasActiveV1Launch = Boolean(
+          !isRevokedLaunch &&
+            resolvedV1Caller &&
+            resolvedV1Caller.status === "active" &&
+            !resolvedV1Caller.shadow_quarantine
+        );
+        let userProfile = isRevokedLaunch
+          ? { ...rawUserProfile, isVip: false, isRevoked: true }
+          : await applyCatalogKeyVipToUserProfile(env, rawUserProfile);
+        if (!isRevokedLaunch && hasActiveV1Launch && resolvedV1Caller?.is_guest && userProfile) {
+          userProfile = { ...userProfile, isGuestPass: true };
+        }
         return {
           isAuthenticated: true,
           isGuest: false,
+          isRevoked: isRevokedLaunch,
+          isGuestPass: Boolean(hasActiveV1Launch && resolvedV1Caller?.is_guest),
+          hasCatalogAccess: Boolean(!isRevokedLaunch && (userProfile?.isVip || userProfile?.isAdmin || hasActiveV1Launch)),
           authMethod: "tgLaunch",
           hasInitData: true,
           chatId: String(verifiedLaunch.chatId),
           user: userProfile,
           d1Unavailable: Boolean((launchD1Failed || userProfile?._d1Unavailable) && !userProfile?.isAdmin),
-          authFailureReason: null
+          authFailureReason: isRevokedLaunch ? "user_revoked" : null
         };
       }
       failureReasons.push("invalid_or_expired_launch_token");
     }
 
-    // Kein gültiges initData, kein gültiger Launch-Token & kein eingeloggter Account -> Gast-Modus ohne Speicher!
+    if (
+      resolvedV1Caller &&
+      resolvedV1Caller.status === "active" &&
+      !resolvedV1Caller.shadow_quarantine
+    ) {
+      const isGuestPass = Boolean(resolvedV1Caller.is_guest);
+      return {
+        isAuthenticated: true,
+        isGuest: isGuestPass,
+        isV1Session: true,
+        isGuestPass,
+        isRevoked: false,
+        hasCatalogAccess: true,
+        authMethod: isGuestPass ? "v1_guest_pass" : "v1_session",
+        hasInitData: false,
+        chatId: `v1:${String(resolvedV1Caller.user_hash || "").slice(0, 12)}`,
+        v1UserHash: String(resolvedV1Caller.user_hash || ""),
+        v1DeviceId: String(resolvedV1Caller.device_id || ""),
+        user: {
+          telegramId: "",
+          tgUsername: "",
+          firstName: isGuestPass ? "Gastpass" : "TelePort Mitglied",
+          isAdmin: resolvedV1Caller.role === "admin",
+          isVip: Boolean(!isGuestPass && (resolvedV1Caller.is_vip || resolvedV1Caller.role === "admin")),
+          isGuestPass
+        },
+        d1Unavailable: false,
+        authFailureReason: null
+      };
+    }
+
+    if (hasV1Token) {
+      failureReasons.push("invalid_or_expired_v1_session");
+    }
+
+    // Kein gültiges initData, kein gültiger Launch-Token, keine aktive V1-Session & kein eingeloggter Account -> Gast-Modus ohne Speicher!
     return {
       isAuthenticated: false,
       isGuest: true,
+      isRevoked: false,
       authMethod: "guest",
       hasInitData: false,
       chatId: "guest",

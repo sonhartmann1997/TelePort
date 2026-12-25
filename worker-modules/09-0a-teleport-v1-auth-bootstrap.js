@@ -851,12 +851,25 @@ async function tpV1ResolveAuthenticatedCaller(request, env, rawDb, bodyObj = nul
           tpV1IsValidSafeId(effectiveDeviceId)
         ) {
           if (typeof countD1Subrequest === "function") countD1Subrequest();
-          const gpRow = await rawDb
-            .prepare(
-              "SELECT pass_id, owner_user_hash, device_id, is_revoked, expires_at FROM guest_passes WHERE pass_id = ?1 AND owner_user_hash = ?2"
-            )
-            .bind(gpId, String(tok.uh))
-            .first();
+          let gpRow = null;
+          try {
+            gpRow = await rawDb
+              .prepare(
+                "SELECT pass_id, owner_user_hash, device_id, delivery_tg_hash, is_revoked, expires_at FROM guest_passes WHERE pass_id = ?1 AND owner_user_hash = ?2"
+              )
+              .bind(gpId, String(tok.uh))
+              .first();
+          } catch (gpColErr) {
+            const msg = String(gpColErr?.message || gpColErr || "").toLowerCase();
+            if (!msg.includes("no such column")) throw gpColErr;
+            if (typeof countD1Subrequest === "function") countD1Subrequest();
+            gpRow = await rawDb
+              .prepare(
+                "SELECT pass_id, owner_user_hash, device_id, is_revoked, expires_at FROM guest_passes WHERE pass_id = ?1 AND owner_user_hash = ?2"
+              )
+              .bind(gpId, String(tok.uh))
+              .first();
+          }
           if (
             gpRow &&
             Number(gpRow.is_revoked || 0) === 0 &&
@@ -872,7 +885,7 @@ async function tpV1ResolveAuthenticatedCaller(request, env, rawDb, bodyObj = nul
               guest_pass_id: gpId,
               forced_profile_id: "guest",
               device_id: effectiveDeviceId,
-              delivery_tg_hash: "",
+              delivery_tg_hash: String(gpRow.delivery_tg_hash || ""),
               current_key_version: Number(row.current_key_version || 1),
               min_write_key_version: Number(row.min_write_key_version || 1),
               db_epoch_id: String(row.db_epoch_id || ""),
@@ -1610,7 +1623,10 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
                 }
               : {
                   chat_id: chatId,
-                  text: "⚠️ Dieser Einladungslink ist ungültig, widerrufen oder bereits aufgebraucht.",
+                  text:
+                    redeemRes?.reason === "USER_REVOKED_OR_RESTRICTED"
+                      ? "⛔ Dein Zugang wurde gesperrt."
+                      : "⚠️ Dieser Einladungslink ist ungültig, widerrufen oder bereits aufgebraucht.",
                 };
             try {
               const sendRes = await fetch(`https://api.telegram.org/bot${botToken}/sendMessage`, {
@@ -1661,6 +1677,7 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
     pathname === "/api/community/proposals" ||
     pathname === "/api/v1/community/proposals" ||
     pathname === "/api/devices/self/delivery-target" ||
+    pathname === "/api/guest-pass/self/delivery-target" ||
     pathname === "/api/user/state" ||
     pathname === "/api/user/progress" ||
     pathname === "/api/user/watchlist" ||
@@ -1970,7 +1987,7 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
     };
 
     let row = await fetchAuthSummaryRow();
-    if ((!row || row.status !== "active") && candidateInviteToken) {
+    if (!row && candidateInviteToken) {
       const redeemRes = await tpV2RedeemInviteToken(rawDb, env, candidateInviteToken, verifiedTelegramId);
       if (redeemRes && redeemRes.ok) {
         row = await fetchAuthSummaryRow();
@@ -2172,9 +2189,10 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
         400
       );
     }
+    const allowedUserKeySizes = platform === "android_tv" ? [65] : [65, 97];
     if (
       typeof tpV14IsValidWrapEnvelope02B64u !== "function" ||
-      !tpV14IsValidWrapEnvelope02B64u(wrappedUserKey, [65, 97])
+      !tpV14IsValidWrapEnvelope02B64u(wrappedUserKey, allowedUserKeySizes)
     ) {
       return tpV1JsonResponse(
         request,
@@ -2221,13 +2239,20 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
     const now = Date.now();
     const thirtyDaysAgo = now - TP_V1_THIRTY_DAYS_MS;
     const isAdminFlag = caller.role === "admin" ? 1 : 0;
+    const effectiveDeviceTier =
+      platform === "android_tv"
+        ? "leaf"
+        : tpV14IsValidWrapEnvelope02B64u(wrappedUserKey, [97])
+          ? "trusted"
+          : "leaf";
 
     // Atomarer Day-0-Bootstrap: verhindert TOCTOU-Doppelregistrierung, erzwingt 30-Tage-Revocation-Churn-Limit,
+    // prueft globale device_revocations & Cross-User-device_id-Konflikte, setzt device_tier (TV = Leaf 0x01),
     // verhindert Fake-Key-v1-Envelopes bei bereits vorhandenem Katalog (catalog_revision_id > 0)
     // und blockiert defekte Sessions ohne reg_mac_b64u (TPKEY1) sobald ein Katalog existiert.
     const upsertBootstrapDevStmt = rawDb
       .prepare(
-        "INSERT INTO user_devices (user_hash, device_id, platform, device_name, device_pubkey_b64u, enc_pub_key, enc_key_sig_b64u, reg_mac_b64u, wrapped_user_key_b64u, revoked_at, last_seen_at, created_at) SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, NULL, ?10, ?10 WHERE ((SELECT COUNT(1) FROM user_devices WHERE user_hash = ?1 AND revoked_at IS NULL) = 0 OR (?11 = 1 AND (SELECT COUNT(1) FROM key_envelopes) = 0 AND COALESCE((SELECT catalog_revision_id FROM system_meta WHERE id = 1), 0) = 0) OR (?8 != '' AND EXISTS (SELECT 1 FROM user_devices WHERE user_hash = ?1 AND device_id = ?2 AND device_pubkey_b64u = ?5 AND enc_pub_key = ?6 AND revoked_at IS NULL))) AND (?8 != '' OR COALESCE((SELECT catalog_revision_id FROM system_meta WHERE id = 1), 0) = 0) AND (SELECT COUNT(1) FROM user_devices WHERE user_hash = ?1 AND revoked_at IS NOT NULL AND revoked_at > ?12 AND COALESCE(revoked_by_admin, 0) = 0) < ?13 AND NOT EXISTS (SELECT 1 FROM user_devices WHERE user_hash = ?1 AND device_id = ?2 AND revoked_at IS NOT NULL) ON CONFLICT(user_hash, device_id) DO UPDATE SET platform = excluded.platform, device_name = excluded.device_name, device_pubkey_b64u = excluded.device_pubkey_b64u, enc_pub_key = excluded.enc_pub_key, enc_key_sig_b64u = excluded.enc_key_sig_b64u, reg_mac_b64u = CASE WHEN excluded.reg_mac_b64u != '' THEN excluded.reg_mac_b64u ELSE user_devices.reg_mac_b64u END, wrapped_user_key_b64u = excluded.wrapped_user_key_b64u, last_seen_at = excluded.last_seen_at WHERE user_devices.revoked_at IS NULL"
+        "INSERT INTO user_devices (user_hash, device_id, platform, device_name, device_pubkey_b64u, enc_pub_key, enc_key_sig_b64u, reg_mac_b64u, wrapped_user_key_b64u, device_tier, revoked_at, last_seen_at, created_at) SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?14, NULL, ?10, ?10 WHERE ((SELECT COUNT(1) FROM user_devices WHERE user_hash = ?1 AND revoked_at IS NULL) = 0 OR (?11 = 1 AND (SELECT COUNT(1) FROM key_envelopes) = 0 AND COALESCE((SELECT catalog_revision_id FROM system_meta WHERE id = 1), 0) = 0) OR (?8 != '' AND EXISTS (SELECT 1 FROM user_devices WHERE user_hash = ?1 AND device_id = ?2 AND device_pubkey_b64u = ?5 AND enc_pub_key = ?6 AND revoked_at IS NULL))) AND (?8 != '' OR COALESCE((SELECT catalog_revision_id FROM system_meta WHERE id = 1), 0) = 0) AND (SELECT COUNT(1) FROM user_devices WHERE user_hash = ?1 AND revoked_at IS NOT NULL AND revoked_at > ?12 AND COALESCE(revoked_by_admin, 0) = 0) < ?13 AND NOT EXISTS (SELECT 1 FROM user_devices WHERE user_hash = ?1 AND device_id = ?2 AND revoked_at IS NOT NULL) AND NOT EXISTS (SELECT 1 FROM device_revocations WHERE device_id = ?2) AND NOT EXISTS (SELECT 1 FROM user_devices WHERE device_id = ?2 AND user_hash != ?1) AND EXISTS (SELECT 1 FROM allowed_users WHERE user_hash = ?1 AND status = 'active') ON CONFLICT(user_hash, device_id) DO UPDATE SET platform = excluded.platform, device_name = excluded.device_name, device_pubkey_b64u = excluded.device_pubkey_b64u, enc_pub_key = excluded.enc_pub_key, enc_key_sig_b64u = excluded.enc_key_sig_b64u, reg_mac_b64u = CASE WHEN excluded.reg_mac_b64u != '' THEN excluded.reg_mac_b64u ELSE user_devices.reg_mac_b64u END, wrapped_user_key_b64u = excluded.wrapped_user_key_b64u, device_tier = excluded.device_tier, last_seen_at = excluded.last_seen_at WHERE user_devices.revoked_at IS NULL"
       )
       .bind(
         caller.user_hash,
@@ -2242,7 +2267,8 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
         now,
         isAdminFlag,
         thirtyDaysAgo,
-        TP_V1_MAX_REVOCATIONS_30D
+        TP_V1_MAX_REVOCATIONS_30D,
+        effectiveDeviceTier
       );
 
     const stmts = [upsertBootstrapDevStmt];
@@ -2261,10 +2287,19 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
       if (typeof countD1Subrequest === "function") countD1Subrequest();
       const diag = await rawDb
         .prepare(
-          "SELECT (SELECT COUNT(1) FROM user_devices WHERE user_hash = ?1 AND revoked_at IS NOT NULL AND revoked_at > ?2 AND COALESCE(revoked_by_admin, 0) = 0) AS recent_revocations, (SELECT COUNT(1) FROM user_devices WHERE user_hash = ?1 AND device_id = ?3 AND revoked_at IS NOT NULL) AS same_dev_revoked"
+          "SELECT (SELECT COUNT(1) FROM user_devices WHERE user_hash = ?1 AND revoked_at IS NULL) AS active_dev_cnt, COALESCE((SELECT catalog_revision_id FROM system_meta WHERE id = 1), 0) AS catalog_rev, (SELECT COUNT(1) FROM user_devices WHERE user_hash = ?1 AND revoked_at IS NOT NULL AND revoked_at > ?2 AND COALESCE(revoked_by_admin, 0) = 0) AS recent_revocations, (SELECT COUNT(1) FROM user_devices WHERE user_hash = ?1 AND device_id = ?3 AND revoked_at IS NOT NULL) AS same_dev_revoked, (SELECT COUNT(1) FROM device_revocations WHERE device_id = ?3) AS global_rev, (SELECT COUNT(1) FROM user_devices WHERE device_id = ?3 AND user_hash != ?1) AS other_owner_cnt, (SELECT COUNT(1) FROM allowed_users WHERE user_hash = ?1 AND status = 'active') AS user_active"
         )
         .bind(caller.user_hash, thirtyDaysAgo, deviceId)
         .first();
+      if (Number(diag?.user_active || 0) === 0) {
+        return tpV1JsonResponse(
+          request,
+          url,
+          env,
+          { ok: false, error: "USER_NOT_AUTHORIZED" },
+          403
+        );
+      }
       if (Number(diag?.recent_revocations || 0) >= TP_V1_MAX_REVOCATIONS_30D) {
         return tpV1JsonResponse(
           request,
@@ -2280,6 +2315,39 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
           url,
           env,
           { ok: false, error: "DEVICE_ID_ALREADY_REVOKED" },
+          409
+        );
+      }
+      if (Number(diag?.global_rev || 0) > 0) {
+        return tpV1JsonResponse(
+          request,
+          url,
+          env,
+          { ok: false, error: "DEVICE_REVOKED" },
+          403
+        );
+      }
+      if (Number(diag?.other_owner_cnt || 0) > 0) {
+        return tpV1JsonResponse(
+          request,
+          url,
+          env,
+          { ok: false, error: "DEVICE_ID_CONFLICT" },
+          409
+        );
+      }
+      if (Number(diag?.active_dev_cnt || 0) === 0 && !regMac && Number(diag?.catalog_rev || 0) > 0) {
+        return tpV1JsonResponse(
+          request,
+          url,
+          env,
+          {
+            ok: false,
+            error: "BOOTSTRAP_ALREADY_COMPLETED",
+            reason: "BOOTSTRAP_INVITE_KEY_REQUIRED",
+            active_devices: 0,
+            requires_invite_key: true,
+          },
           409
         );
       }

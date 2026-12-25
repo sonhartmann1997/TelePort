@@ -10442,6 +10442,300 @@ async function testItem26K6ChaosRecoveryCrossLangAndSecurityAudit(): Promise<voi
   console.log('✓ Item 26: K6 Cross-Language TS↔Kotlin Parity, Live 2-Vault Self-Healing & K2–K5 Security Audit verified');
 }
 
+async function testItem27Paket4ClientKeyringSyncVaultAndSwHardening(): Promise<void> {
+  const origFetch = globalThis.fetch;
+  const origLocalStorage = (globalThis as unknown as { localStorage?: Storage }).localStorage;
+  const origSessionStorage = (globalThis as unknown as { sessionStorage?: Storage }).sessionStorage;
+
+  const makeMemoryStorage = (): Storage => {
+    const map = new Map<string, string>();
+    return {
+      get length() {
+        return map.size;
+      },
+      clear() {
+        map.clear();
+      },
+      getItem(k: string) {
+        return map.has(k) ? map.get(k)! : null;
+      },
+      key(i: number) {
+        return Array.from(map.keys())[i] ?? null;
+      },
+      removeItem(k: string) {
+        map.delete(k);
+      },
+      setItem(k: string, v: string) {
+        map.set(k, String(v));
+      },
+    };
+  };
+
+  try {
+    (globalThis as unknown as { localStorage: Storage }).localStorage = makeMemoryStorage();
+    (globalThis as unknown as { sessionStorage: Storage }).sessionStorage = makeMemoryStorage();
+
+    // 1. redeemGuestPass: auto-rotates device_id once on 403 DEVICE_REVOKED, succeeds on retry;
+    //    NEVER rotates on 403 GUEST_PASS_OWNER_REVOKED.
+    {
+      const kr = new TelePortClientKeyring();
+      await kr.init();
+      const seenDeviceIds: string[] = [];
+      const guestKeyBytes = webcrypto.getRandomValues(new Uint8Array(32));
+      const guestKeyB64u = bytesToBase64Url(guestKeyBytes);
+      let callCount = 0;
+
+      globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url === '/api/auth/guest-pass') {
+          const parsed = JSON.parse(String(init?.body || '{}')) as { device_id?: string };
+          seenDeviceIds.push(String(parsed.device_id || ''));
+          callCount++;
+          if (callCount === 1) {
+            return new Response(
+              JSON.stringify({ ok: false, error: 'DEVICE_REVOKED', device_revoked: true }),
+              { status: 403, headers: { 'Content-Type': 'application/json' } }
+            );
+          }
+          return new Response(
+            JSON.stringify({
+              ok: true,
+              pass_id: 'gp_test_1',
+              session_token: 'tp1s.guest_payload.sig',
+              is_guest: true,
+              label: 'Test-Gast',
+              expires_at: Date.now() + 3600_000,
+              wrapped_readonly_app_key_b64u: guestKeyB64u,
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+        return new Response(JSON.stringify({ ok: true }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }) as typeof fetch;
+
+      const gpRes = await kr.redeemGuestPass('tpgp_0123456789abcdef0123456789abcdef');
+      assert.equal(gpRes.ok, true, 'redeemGuestPass must auto-rotate revoked device_id and succeed on retry');
+      assert.equal(seenDeviceIds.length, 2, 'redeemGuestPass must retry exactly once after rotating device_id');
+      assert.notEqual(seenDeviceIds[0], seenDeviceIds[1], 'Rotated device_id must differ from revoked device_id');
+      assert.equal(kr.hasLiveAppKey(1), true, 'Guest-Pass liveAppKey v1 must be loaded');
+
+      // 2. bootstrapAndAuthenticate preserves persisted Guest-Pass session across reload (no pairing blocker)
+      globalThis.fetch = (async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url === '/health') {
+          return new Response(JSON.stringify({ ok: true, server_time_ms: Date.now() }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        if (url === '/api/v1/vault/config') {
+          return new Response(
+            JSON.stringify({ ok: true, db_epoch_id: 'epoch_gp_1', current_key_version: 1 }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+        return new Response(JSON.stringify({ ok: true }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }) as typeof fetch;
+
+      const bootRes = await kr.bootstrapAndAuthenticate();
+      assert.equal(bootRes.ok, true, 'Persisted Guest-Pass session must stay authenticated on reload');
+      assert.equal(bootRes.mode, 'standalone_apk');
+
+      // Verify GUEST_PASS_OWNER_REVOKED does NOT rotate device_id
+      const ownerRevokedIds: string[] = [];
+      globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url === '/api/auth/guest-pass') {
+          const parsed = JSON.parse(String(init?.body || '{}')) as { device_id?: string };
+          ownerRevokedIds.push(String(parsed.device_id || ''));
+          return new Response(
+            JSON.stringify({ ok: false, error: 'GUEST_PASS_OWNER_REVOKED' }),
+            { status: 403, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      }) as typeof fetch;
+
+      const ownerFail = await kr.redeemGuestPass('tpgp_fedcba9876543210fedcba9876543210');
+      assert.equal(ownerFail.ok, false);
+      assert.equal(ownerFail.errorCode, 'GUEST_PASS_OWNER_REVOKED');
+      assert.equal(ownerRevokedIds.length, 1, 'GUEST_PASS_OWNER_REVOKED must not trigger device rotation retry');
+    }
+
+    // 3. authenticateStandaloneChallengeResponse wipes local keys/session via handleDeviceRevoked on 403 DEVICE_REVOKED
+    {
+      const kr = new TelePortClientKeyring();
+      await kr.init();
+      (kr as unknown as { liveAppKeys: Map<number, Uint8Array>; deviceRegisteredOnServer: boolean | null }).liveAppKeys.set(
+        1,
+        webcrypto.getRandomValues(new Uint8Array(32))
+      );
+      (kr as unknown as { deviceRegisteredOnServer: boolean | null }).deviceRegisteredOnServer = true;
+      (kr as unknown as { setSessionToken: (t: string) => void }).setSessionToken('tp1s.active_tok.sig');
+
+      globalThis.fetch = (async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url === '/api/v1/auth/apk/challenge') {
+          return new Response(
+            JSON.stringify({ ok: false, error: 'DEVICE_REVOKED', device_revoked: true }),
+            { status: 403, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+        return new Response(JSON.stringify({ ok: false }), { status: 403 });
+      }) as typeof fetch;
+
+      const ok = await kr.authenticateStandaloneChallengeResponse({ force: true });
+      assert.equal(ok, false);
+      assert.equal(kr.isDeviceRevoked(), true, '403 DEVICE_REVOKED on /auth/apk/challenge must trigger handleDeviceRevoked');
+      assert.equal(kr.hasLiveAppKey(1), false, 'handleDeviceRevoked must wipe cached liveAppKeys');
+      assert.equal(kr.getSessionToken(), '', 'handleDeviceRevoked must wipe sessionToken');
+    }
+  } finally {
+    globalThis.fetch = origFetch;
+    if (origLocalStorage !== undefined) {
+      (globalThis as unknown as { localStorage: Storage }).localStorage = origLocalStorage;
+    } else {
+      delete (globalThis as unknown as { localStorage?: Storage }).localStorage;
+    }
+    if (origSessionStorage !== undefined) {
+      (globalThis as unknown as { sessionStorage: Storage }).sessionStorage = origSessionStorage;
+    } else {
+      delete (globalThis as unknown as { sessionStorage?: Storage }).sessionStorage;
+    }
+  }
+
+  // 4. Static regression guards across Paket 4 files
+  const keyringSrc = fs.readFileSync(path.join(process.cwd(), 'src/crypto/teleport-keyring.ts'), 'utf8');
+  assert.ok(
+    keyringSrc.includes("await this.handleDeviceRevoked('apk_challenge'") &&
+      keyringSrc.includes("await this.handleDeviceRevoked('apk_verify'") &&
+      keyringSrc.includes("errUpper !== 'USER_REVOKED'") &&
+      keyringSrc.includes("errUpper !== 'GUEST_PASS_OWNER_REVOKED'"),
+    'teleport-keyring.ts must handle 403 revocation wipe in challenge-response and rotate only DEVICE_REVOKED on welcome/club-card/guest-pass'
+  );
+
+  const catalogSyncSrc = fs.readFileSync(path.join(process.cwd(), 'src/catalog/teleport-catalog-sync.ts'), 'utf8');
+  assert.ok(
+    catalogSyncSrc.includes('pending_revision_id?: number') &&
+      catalogSyncSrc.includes('rec.pending_revision_id === expectedNextRev') &&
+      catalogSyncSrc.includes('wl.pending_revision_id === expectedNextRev') &&
+      catalogSyncSrc.includes('isR2EpochChange') &&
+      catalogSyncSrc.includes('SNAPSHOT_PART_SHA256_MISMATCH:'),
+    'teleport-catalog-sync.ts must track pending_revision_id for keepalive AAD safety, reset catalog on R2 epoch change, and verify Priority-2 snapshot SHA-256'
+  );
+
+  const tmaVaultSrc = fs.readFileSync(path.join(process.cwd(), 'src/mtproto/tma-vault.ts'), 'utf8');
+  assert.ok(
+    tmaVaultSrc.includes('assertSameOriginWorkerUrl') &&
+      tmaVaultSrc.includes('isVaultExplicitLogoutActive') &&
+      tmaVaultSrc.includes('omitInitDataIfKeyringManaged') &&
+      tmaVaultSrc.includes("krErr?.code === \"CROSS_ORIGIN_FORBIDDEN\""),
+    'tma-vault.ts must enforce same-origin checks, explicit-logout header suppression, and block cross-origin fallback'
+  );
+
+  const swSrc = fs.readFileSync(path.join(process.cwd(), 'public/sw.js'), 'utf8');
+  assert.ok(
+    swSrc.includes('let ivBytesSnapshot = null;') &&
+      swSrc.includes('ivBytesSnapshot = new Uint8Array(meta._ivBytes);') &&
+      swSrc.includes('ivBytesSnapshot.fill(0);') &&
+      swSrc.includes('url.searchParams.has("gp")') &&
+      swSrc.includes('url.searchParams.has("invite")') &&
+      swSrc.includes('url.searchParams.has("card")') &&
+      swSrc.includes('url.searchParams.has("claim")'),
+    'public/sw.js must snapshot and zeroize stream IV bytes per fetch and exclude gp/invite/card/claim from HTML cache'
+  );
+
+  const apiFetchSrc = fs.readFileSync(
+    path.join(process.cwd(), 'worker-modules/08e-1-tma-js-discover-provider-filters.js'),
+    'utf8'
+  );
+  assert.ok(
+    apiFetchSrc.includes('window.TelePortKeyring.handleDeviceRevoked("api_fetch"') &&
+      apiFetchSrc.includes('headers["X-Teleport-Session"] = nextV1Session;'),
+    '08e-1 must refresh X-Teleport-Session after silent 401 refresh and invoke handleDeviceRevoked on explicit 403 revocation'
+  );
+
+  console.log('✓ Item 27: Paket 4 Client Keyring, Catalog Sync, MTProto Vault, Service Worker & apiFetchJson Hardening verified');
+}
+
+function testItem28Paket5AndroidFireTvHardening(): void {
+  const androidDir = path.join(process.cwd(), 'android-app/app/src/main/java/com/teleport/app');
+  const readKt = (fileName: string) => fs.readFileSync(path.join(androidDir, fileName), 'utf8');
+
+  const errTranslatorSrc = readKt('TeleportErrorTranslator.kt');
+  assert.ok(
+    errTranslatorSrc.includes('"DEVICE_OR_USER_REVOKED"') &&
+      errTranslatorSrc.includes('"GUEST_PASS_OWNER_REVOKED"'),
+    'TeleportErrorTranslator.kt must map DEVICE_OR_USER_REVOKED and GUEST_PASS_OWNER_REVOKED to localized messages'
+  );
+
+  const authClientSrc = readKt('TeleportAuthClient.kt');
+  assert.ok(
+    authClientSrc.includes('private fun isRevokedAuthResponse(') &&
+      authClientSrc.includes('private fun isDeviceOnlyRevokedResponse(') &&
+      authClientSrc.includes('wrapped_app_key_b64u') &&
+      authClientSrc.includes('reqBuilder.header("X-Teleport-Session", bearerToken)') &&
+      authClientSrc.includes('isDeviceOnlyRevokedResponse(claimResp.statusCode, claimJson)') &&
+      authClientSrc.includes('isDeviceOnlyRevokedResponse(rawResp.statusCode, json)'),
+    'TeleportAuthClient.kt must unify revocation wiping, parse wrapped_app_key_b64u/envelopes, attach X-Teleport-Session for tp1s., and rotate only DEVICE_REVOKED on pairing/invite/club-card'
+  );
+
+  const mainActivitySrc = readKt('MainActivity.kt');
+  assert.ok(
+    mainActivitySrc.includes('cachedVipState = false') &&
+      mainActivitySrc.includes('val rowSeason = json.optInt("season", season).coerceAtLeast(0)') &&
+      mainActivitySrc.includes('TeleportCrypto.buildMediaSourcesAadV2(mediaId, rowSeason, rowEpisode, kv, revId.coerceAtLeast(0L))') &&
+      mainActivitySrc.includes('decObj.optJSONObject("packed_episodes")') &&
+      mainActivitySrc.includes('errCodeUpper == "GUEST_PASS_OWNER_REVOKED"'),
+    'MainActivity.kt must reset cachedVipState on revocation, unify revocation codes, and use rowSeason/rowEpisode AAD + packed_episodes extraction for playback sources'
+  );
+
+  const onboardingSrc = readKt('MainActivityOnboardingAndSetup.kt');
+  assert.ok(
+    onboardingSrc.includes('"pending_key_envelope" ->') &&
+      onboardingSrc.includes('resErrUpper == "GUEST_PASS_OWNER_REVOKED"') &&
+      onboardingSrc.includes('mainContentColumn.removeView(webView)') &&
+      onboardingSrc.includes('mainContentColumn.addView(freshWebView)') &&
+      onboardingSrc.includes('pill.nextFocusDownId = freshWebView.id'),
+    'MainActivityOnboardingAndSetup.kt must handle pending_key_envelope/revocation in initial sync overlay and re-mount crashed WebView inside mainContentColumn with updated D-Pad focus'
+  );
+
+  const localDbSrc = readKt('TeleportLocalCatalogDb.kt');
+  assert.ok(
+    localDbSrc.includes('private fun isRevokedWorkerErrorCode(') &&
+      localDbSrc.includes('snap.zeroizeSensitiveCopies()') &&
+      localDbSrc.includes('resetCatalogIfEpochChanged(snapEpoch)') &&
+      localDbSrc.includes('private suspend fun fetchStaticSnapshotPartBytes(') &&
+      localDbSrc.includes('val staticPartNameRegex = Regex("^tp-snap-\\\\d{4}\\\\.bin$")') &&
+      localDbSrc.includes('if ((!isEpochChange && snapRev <= currentLastRev) || snapRev <= 0L || parts.length() == 0) return null'),
+    'TeleportLocalCatalogDb.kt must zeroize fallback keystore snapshots, unify revocation codes, reset on R2/static epoch change, enforce anti-rollback, and stream static snapshot parts with SHA-256 verification'
+  );
+  const r2HydrateSlice = localDbSrc.slice(
+    localDbSrc.indexOf('internal suspend fun hydrateFromR2ManifestWithChunkFetcher'),
+    localDbSrc.indexOf('private suspend fun fetchStaticSnapshotPartBytes')
+  );
+  assert.strictEqual(
+    (r2HydrateSlice.match(/\bval snapEpoch\b/g) || []).length,
+    1,
+    'hydrateFromR2ManifestWithChunkFetcher must declare val snapEpoch exactly once (no Kotlin redeclaration error)'
+  );
+
+  const watchProgressSrc = readKt('WatchProgressSyncWorker.kt');
+  assert.ok(
+    watchProgressSrc.includes('val keyVersion = (latestLocal?.keyVersion ?: initialRow.keyVersion).coerceAtLeast(1)') &&
+      watchProgressSrc.includes('if (stateTs > 0L && (serverRowUpdatedAt <= 0L || stateTs > serverRowUpdatedAt))'),
+    'WatchProgressSyncWorker.kt must refresh keyVersion on OCC retries and prefer newer decrypted stateTs over serverRowUpdatedAt'
+  );
+
+  console.log('✓ Item 28: Paket 5 Android & Fire TV Auth, Playback AAD, Crash Recovery, R2/Static Snapshot & OCC Hardening verified');
+}
+
 async function main(): Promise<void> {
   await testCrossChunkAes256CtrTs();
   await testServiceWorkerCrossChunkAndSafari206Probe();
@@ -10485,6 +10779,8 @@ async function main(): Promise<void> {
   await testItem24K3OnboardingR2TurboAndRecoveryHardening();
   await testItem25K4R2SnapshotExporterAndVipCockpitHardening();
   await testItem26K6ChaosRecoveryCrossLangAndSecurityAudit();
+  await testItem27Paket4ClientKeyringSyncVaultAndSwHardening();
+  testItem28Paket5AndroidFireTvHardening();
   console.log('ALL TELEPORT HARDENING TS TESTS PASSED');
 }
 

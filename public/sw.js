@@ -959,7 +959,16 @@ function parseStreamByteRange(rangeHeader, totalSize) {
   return { valid: true, start, end, length: end - start + 1 };
 }
 
-async function fetchAndDecryptStreamSlice(event, streamId, meta, cryptoKey, sliceStart, sliceLen, signal) {
+async function fetchAndDecryptStreamSlice(
+  event,
+  streamId,
+  meta,
+  cryptoKey,
+  sliceStart,
+  sliceLen,
+  signal,
+  ivBytesSnapshot
+) {
   if (meta && meta.stream_enc === "aes-256-ctr-v2") {
     throw new Error(
       "UNVERIFIED_SLAB_CTR_V2_FORBIDDEN: aes-256-ctr-v2 erfordert Verify-before-Decrypt über Slab-Header & Slot-Hashes."
@@ -967,7 +976,11 @@ async function fetchAndDecryptStreamSlice(event, streamId, meta, cryptoKey, slic
   }
   let sliceBytes;
   if (meta.stream_enc === "aes-256-ctr") {
-    const { alignedOffset, intraBlockSkip } = deriveAes256CtrSeekParams(meta._ivBytes, sliceStart);
+    const effectiveIvBytes = ivBytesSnapshot || (meta && meta._ivBytes);
+    if (!effectiveIvBytes || effectiveIvBytes.byteLength !== 16) {
+      throw new Error("Fehlender Stream-IV für AES-256-CTR");
+    }
+    const { alignedOffset, intraBlockSkip } = deriveAes256CtrSeekParams(effectiveIvBytes, sliceStart);
     const alignedReadLength = intraBlockSkip + sliceLen;
     const alignedCipherBytes = await assembleRangeAcrossChunks(
       event,
@@ -979,7 +992,7 @@ async function fetchAndDecryptStreamSlice(event, streamId, meta, cryptoKey, slic
     );
     sliceBytes = await decryptAes256CtrAlignedSlice(
       cryptoKey,
-      meta._ivBytes,
+      effectiveIvBytes,
       alignedCipherBytes,
       sliceStart,
       sliceLen
@@ -1079,6 +1092,7 @@ async function handleTeleportStreamFetch(event, url) {
   let transferredToReadableStream = false;
   let idleGateTimer = null;
   let activeController = null;
+  let ivBytesSnapshot = null;
   const streamAbortCtrl = new AbortController();
 
   const clearIdleGateTimer = () => {
@@ -1121,6 +1135,12 @@ async function handleTeleportStreamFetch(event, url) {
     streamClosed = true;
     clearIdleGateTimer();
     cleanupAbortBridge();
+    if (ivBytesSnapshot) {
+      try {
+        ivBytesSnapshot.fill(0);
+      } catch (_zIvErr) {}
+      ivBytesSnapshot = null;
+    }
     unregisterActiveStreamHandle(rawStreamId, activeStreamHandle);
     releaseStreamGateIfHeld();
   };
@@ -1192,9 +1212,11 @@ async function handleTeleportStreamFetch(event, url) {
     const { start, end, length } = parsedRange;
     let cryptoKey = null;
     if (meta.stream_enc === "aes-256-ctr") {
-      if (!meta._ivBytes) {
+      if (!meta._ivBytes || meta._ivBytes.byteLength !== 16) {
         return new Response("Missing stream IV", { status: 502, headers: noStoreHeaders });
       }
+      // Snapshot der 16-Byte-IV pro Request gegen gleichzeitiges Zeroize durch TP_UNREGISTER_STREAM
+      ivBytesSnapshot = new Uint8Array(meta._ivBytes);
       cryptoKey = await getOrImportStreamCryptoKey(meta);
     }
 
@@ -1207,7 +1229,8 @@ async function handleTeleportStreamFetch(event, url) {
         cryptoKey,
         start,
         length,
-        streamAbortCtrl.signal
+        streamAbortCtrl.signal,
+        ivBytesSnapshot
       );
       const actualLength = outputBytes.byteLength;
       if (!(actualLength > 0)) {
@@ -1235,7 +1258,8 @@ async function handleTeleportStreamFetch(event, url) {
       cryptoKey,
       start,
       firstSliceLen,
-      streamAbortCtrl.signal
+      streamAbortCtrl.signal,
+      ivBytesSnapshot
     );
     if (!(firstSliceBytes.byteLength > 0)) {
       return new Response("Empty stream range", { status: 502, headers: noStoreHeaders });
@@ -1303,7 +1327,8 @@ async function handleTeleportStreamFetch(event, url) {
               cryptoKey,
               cursor,
               nextLen,
-              streamAbortCtrl.signal
+              streamAbortCtrl.signal,
+              ivBytesSnapshot
             );
             if (streamAbortCtrl.signal.aborted) {
               closeStreamGatePermanently();
@@ -1543,6 +1568,10 @@ self.addEventListener("fetch", (event) => {
         url.searchParams.has("secret") ||
         url.searchParams.has("tvPair") ||
         url.searchParams.has("code") ||
+        url.searchParams.has("gp") ||
+        url.searchParams.has("invite") ||
+        url.searchParams.has("card") ||
+        url.searchParams.has("claim") ||
         url.searchParams.has("tgWebAppData");
       const normalizedPath = url.pathname === "/index.html" ? "/" : url.pathname;
       const cacheKey = new Request(url.origin + normalizedPath);
@@ -1568,7 +1597,18 @@ self.addEventListener("fetch", (event) => {
           }
           return networkRes;
         } catch (_netErr) {
-          return cachedShell || Response.error();
+          if (cachedShell) return cachedShell;
+          if (isHtmlShell) {
+            const offlineHtml = `<!DOCTYPE html><html lang="de"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>TelePort — Offline</title><style>body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:#0b0f17;color:#e2e8f0;font-family:system-ui,-apple-system,sans-serif;padding:24px;box-sizing:border-box}.card{max-width:440px;width:100%;background:#131a26;border:1px solid rgba(148,163,184,.2);border-radius:16px;padding:28px;text-align:center}h1{margin:0 0 12px;font-size:20px;color:#f8fafc}p{margin:0 0 20px;font-size:14px;line-height:1.55;color:#94a3b8}button{min-height:44px;padding:10px 22px;border-radius:10px;border:0;background:#e50914;color:#fff;font-weight:600;font-size:14px;cursor:pointer}</style></head><body><main class="card"><h1>TelePort ist gerade nicht erreichbar</h1><p>Keine Verbindung zum Server und noch keine lokale Offline-Kopie im Browser gespeichert. Prüfe deine Internetverbindung und tippe auf „Erneut versuchen“.</p><button type="button" onclick="location.reload()">Erneut versuchen</button></main></body></html>`;
+            return new Response(offlineHtml, {
+              status: 503,
+              headers: {
+                "Content-Type": "text/html; charset=utf-8",
+                "Cache-Control": "no-store",
+              },
+            });
+          }
+          return Response.error();
         }
       })());
       return;

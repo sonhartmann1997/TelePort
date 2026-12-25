@@ -746,6 +746,9 @@
     if (!caller) {
       return tpV1AuthRejectedResponse(request, url, env);
     }
+    if (caller.shadow_quarantine || caller.status !== "active") {
+      return tpV1JsonResponse(request, url, env, { ok: false, error: "ACCOUNT_RESTRICTED" }, 403);
+    }
     if (caller.role !== "admin" && caller.role !== "trusted") {
       return tpV1JsonResponse(request, url, env, { ok: false, error: "CURATOR_ROLE_REQUIRED" }, 403);
     }
@@ -787,6 +790,17 @@
     if (!tpV1HasAnyAuthHeader(request)) {
       return tpV1JsonResponse(request, url, env, { ok: false, error: "UNAUTHORIZED" }, 401);
     }
+    const propIpRl = tpV1CheckIpRateLimit(request, "community_proposals", 20, 60000);
+    if (!propIpRl.ok) {
+      return tpV1JsonResponse(
+        request,
+        url,
+        env,
+        { ok: false, error: "RATE_LIMITED", retry_after_ms: propIpRl.retryAfterSec * 1000 },
+        429,
+        { "Retry-After": String(propIpRl.retryAfterSec) }
+      );
+    }
     const parsed = await tpV1ReadJsonBodyLimited(request, 65536);
     if (!parsed.ok) {
       return tpV1JsonResponse(request, url, env, { ok: false, error: parsed.error }, parsed.status);
@@ -808,6 +822,17 @@
     }
     if (!caller.device_id) {
       return tpV1JsonResponse(request, url, env, { ok: false, error: "DEVICE_ID_REQUIRED" }, 400);
+    }
+    const propUserRl = tpV1CheckScopedRateLimit(`proposals:${caller.user_hash}`, 10, 60 * 60 * 1000);
+    if (!propUserRl.ok) {
+      return tpV1JsonResponse(
+        request,
+        url,
+        env,
+        { ok: false, error: "RATE_LIMITED", retry_after_ms: propUserRl.retryAfterSec * 1000 },
+        429,
+        { "Retry-After": String(propUserRl.retryAfterSec) }
+      );
     }
     const kind = String(body?.kind || "").trim();
     const mediaId = String(body?.media_id || "").trim();
@@ -845,16 +870,20 @@
     }
     const encHashHex = await tpV1Sha256Hex(encProp);
     const sigMsg = `TP_PROPOSAL:${kind}:${mediaId}:${season}:${episode}:${encHashHex}`;
-    const sigOk = await tpV1VerifyEd25519B64u(String(devRow.device_pubkey_b64u), sigMsg, devSig);
+    const sigOk =
+      typeof tpV14VerifyEd25519StrictB64u === "function"
+        ? await tpV14VerifyEd25519StrictB64u(String(devRow.device_pubkey_b64u), sigMsg, devSig)
+        : false;
     if (!sigOk) {
       return tpV1JsonResponse(request, url, env, { ok: false, error: "INVALID_DEVICE_SIGNATURE" }, 401);
     }
     const proposalId = `prop_${tpV1BytesToHex(crypto.getRandomValues(new Uint8Array(10)))}`;
     const now = Date.now();
-    await d1BatchChunked(rawDb, [
+    const maxPendingProposalsPerUser = 25;
+    const propInsRes = await tpV1RunD1BatchWithRetry(rawDb, [
       rawDb
         .prepare(
-          "INSERT INTO mirror_proposals (proposal_id, submitter_user_hash, submitter_device_id, submitter_role, kind, media_id, season, episode, encrypted_proposal_b64u, device_sig_b64u, status, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 'pending', ?11, ?12)"
+          "INSERT INTO mirror_proposals (proposal_id, submitter_user_hash, submitter_device_id, submitter_role, kind, media_id, season, episode, encrypted_proposal_b64u, device_sig_b64u, status, created_at, updated_at) SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 'pending', ?11, ?12 WHERE (SELECT COUNT(1) FROM mirror_proposals WHERE submitter_user_hash = ?2 AND status = 'pending') < ?13"
         )
         .bind(
           proposalId,
@@ -868,9 +897,23 @@
           encProp,
           devSig,
           now,
-          now
+          now,
+          maxPendingProposalsPerUser
         ),
     ]);
+    if (Number(propInsRes?.[0]?.meta?.changes ?? 0) !== 1) {
+      return tpV1JsonResponse(
+        request,
+        url,
+        env,
+        {
+          ok: false,
+          error: "MAX_PENDING_PROPOSALS_REACHED",
+          max_pending_proposals: maxPendingProposalsPerUser,
+        },
+        429
+      );
+    }
     return tpV1JsonResponse(request, url, env, {
       ok: true,
       proposal_id: proposalId,
@@ -878,11 +921,15 @@
     });
   }
 
-  // 13. Second-Account Delivery Target (POST /api/devices/self/delivery-target)
+  // 13. Second-Account Delivery Target (POST /api/devices/self/delivery-target & guest-isolated /api/guest-pass/self/delivery-target)
+  const isGuestDeliveryTargetRoute =
+    pathname === "/api/guest-pass/self/delivery-target" ||
+    pathname === "/api/v1/guest-pass/self/delivery-target";
   if (
     method === "POST" &&
     (pathname === "/api/devices/self/delivery-target" ||
-      pathname === "/api/v1/devices/self/delivery-target")
+      pathname === "/api/v1/devices/self/delivery-target" ||
+      isGuestDeliveryTargetRoute)
   ) {
     const dtRl = tpV1CheckIpRateLimit(request, "delivery_target", 20, 60000);
     if (!dtRl.ok) {
@@ -926,15 +973,30 @@
     if (!caller) {
       return tpV1AuthRejectedResponse(request, url, env);
     }
-    if (caller.is_guest) {
-      return tpV1JsonResponse(request, url, env, { ok: false, error: "GUEST_ACCESS_FORBIDDEN" }, 403);
-    }
     if (caller.shadow_quarantine || caller.status === "shadow_quarantine") {
       return tpV1JsonResponse(
         request,
         url,
         env,
         { ok: false, error: "SHADOW_QUARANTINE" },
+        403
+      );
+    }
+    if (!isGuestDeliveryTargetRoute && caller.is_guest) {
+      return tpV1JsonResponse(
+        request,
+        url,
+        env,
+        { ok: false, error: "GUEST_ACCESS_FORBIDDEN" },
+        403
+      );
+    }
+    if (isGuestDeliveryTargetRoute && !caller.is_guest) {
+      return tpV1JsonResponse(
+        request,
+        url,
+        env,
+        { ok: false, error: "GUEST_SESSION_REQUIRED" },
         403
       );
     }
@@ -970,6 +1032,40 @@
     // Zero-Knowledge: compute HMAC-SHA256(USER_ID_PEPPER, String(delivery_tg_id)) in RAM & discard plaintext
     const deliveryTgHash = await tpV1ComputeUserHash(env, deliveryTgIdRaw);
     const now = Date.now();
+
+    if (isGuestDeliveryTargetRoute) {
+      const gpId = String(caller.guest_pass_id || "").trim();
+      const boundGuestDevId = String(caller.device_id || "").trim();
+      if (!gpId || !tpV1IsValidSafeId(gpId) || !boundGuestDevId) {
+        return tpV1JsonResponse(request, url, env, { ok: false, error: "GUEST_ACCESS_FORBIDDEN" }, 403);
+      }
+      if (typeof tpV14EnsureAdditiveSchema === "function") {
+        await tpV14EnsureAdditiveSchema(rawDb);
+      }
+      if (typeof countD1Subrequest === "function") countD1Subrequest();
+      const gpUpd = await rawDb
+        .prepare(
+          "UPDATE guest_passes SET delivery_tg_hash = ?1 WHERE pass_id = ?2 AND owner_user_hash = ?3 AND is_revoked = 0 AND expires_at > ?4 AND (device_id = '' OR device_id = ?5)"
+        )
+        .bind(deliveryTgHash, gpId, caller.user_hash, now, boundGuestDevId)
+        .run();
+      if (Number(gpUpd?.meta?.changes ?? 0) === 0) {
+        return tpV1JsonResponse(
+          request,
+          url,
+          env,
+          { ok: false, error: "INVALID_OR_EXPIRED_GUEST_PASS" },
+          403
+        );
+      }
+      return tpV1JsonResponse(request, url, env, {
+        ok: true,
+        guest_pass_id: gpId,
+        device_id: boundGuestDevId,
+        delivery_target_bound: true,
+      });
+    }
+
     const sameDeviceAndTarget =
       Boolean(caller.device_matched) &&
       String(caller.device_id || "") === deviceId &&
@@ -2088,7 +2184,10 @@ async function tpV15VerifyTpMeshEnvelope(rawText, env, rawDb) {
   if (!adminPub) return { ok: false, error: "ADMIN_PUBLIC_KEY_MISSING" };
 
   const signingInput = `TPMESH1.${seq}.${tsSec}.${nonce}.${shaHex}`;
-  const sigValid = await tpV1VerifyEd25519B64u(adminPub, signingInput, sigB64u);
+  const sigValid =
+    typeof tpV14VerifyEd25519StrictB64u === "function"
+      ? await tpV14VerifyEd25519StrictB64u(adminPub, signingInput, sigB64u)
+      : false;
   if (!sigValid) {
     return { ok: false, error: "TPMESH_SIGNATURE_INVALID" };
   }
@@ -2408,14 +2507,18 @@ async function tpV2RedeemInviteToken(rawDb, env, rawParam, tgUserId) {
     return { ok: false, reason: "INVALID_TG_ID" };
   }
   const userHash = await tpV1ComputeUserHash(env, cleanTgId);
-  // Already-active users silently ignore spent/revoked/expired invite links (0 writes to invite_tokens)
+  // Already-active users silently ignore spent/revoked/expired invite links (0 writes to invite_tokens).
+  // Revoked or shadow-quarantined users are rejected immediately without consuming invite uses.
   if (typeof countD1Subrequest === "function") countD1Subrequest();
   const existingUser = await rawDb
     .prepare("SELECT status FROM allowed_users WHERE user_hash = ?1")
     .bind(userHash)
     .first();
-  if (existingUser && existingUser.status === "active") {
-    return { ok: true, already_active: true, user_hash: userHash };
+  if (existingUser) {
+    if (existingUser.status === "active") {
+      return { ok: true, already_active: true, user_hash: userHash };
+    }
+    return { ok: false, reason: "USER_REVOKED_OR_RESTRICTED", user_hash: userHash };
   }
   const token = String(rawParam || "").trim();
   if (!/^inv_[A-Za-z0-9_-]{32}$/.test(token)) {
@@ -2426,11 +2529,22 @@ async function tpV2RedeemInviteToken(rawDb, env, rawParam, tgUserId) {
   if (typeof countD1Subrequest === "function") countD1Subrequest();
   const updRes = await rawDb
     .prepare(
-      "UPDATE invite_tokens SET used_count = used_count + 1 WHERE token_hash = ?1 AND is_revoked = 0 AND expires_at > ?2 AND used_count < max_uses"
+      "UPDATE invite_tokens SET used_count = used_count + 1 WHERE token_hash = ?1 AND is_revoked = 0 AND expires_at > ?2 AND used_count < max_uses AND NOT EXISTS (SELECT 1 FROM allowed_users WHERE user_hash = ?3)"
     )
-    .bind(tokenHash, now)
+    .bind(tokenHash, now, userHash)
     .run();
   if (Number(updRes?.meta?.changes || 0) !== 1) {
+    if (typeof countD1Subrequest === "function") countD1Subrequest();
+    const recheckUser = await rawDb
+      .prepare("SELECT status FROM allowed_users WHERE user_hash = ?1")
+      .bind(userHash)
+      .first();
+    if (recheckUser) {
+      if (recheckUser.status === "active") {
+        return { ok: true, already_active: true, user_hash: userHash };
+      }
+      return { ok: false, reason: "USER_REVOKED_OR_RESTRICTED", user_hash: userHash };
+    }
     return { ok: false, reason: "INVITE_EXHAUSTED_OR_REVOKED" };
   }
   await d1BatchChunked(rawDb, [

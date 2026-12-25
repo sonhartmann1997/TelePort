@@ -1543,6 +1543,7 @@ class MainActivity : Activity() {
         pairingPollJob = null
         cancelScheduledAutoRetry()
         cachedPairedKeyringState = false
+        cachedVipState = false
 
         // Wipe local film keys & session from RAM and AndroidKeyStore off the Main-Thread
         activityScope.launch(Dispatchers.IO) {
@@ -1553,6 +1554,7 @@ class MainActivity : Activity() {
                 if (isFinishing || isDestroyed) return@withContext
                 activePendingKeyRotationDialog?.let { dlg -> if (dlg.isShowing) dlg.dismiss() }
                 activePendingKeyRotationDialog = null
+                refreshStatusBarPills()
                 notifyWebViewNativeStatusChanged()
                 evaluateJsOnTrustedOrigin(
                     "(function(){try{window.dispatchEvent(new CustomEvent('tp:v1-device-revoked',{detail:{revoked:true,source:'native'}}));}catch(_e){}})();"
@@ -1741,7 +1743,11 @@ class MainActivity : Activity() {
                 }
                 val errCodeUpper = finalRes.errorCode?.trim()?.uppercase()
                 if (finalRes.status == "error" && finalRes.httpStatusCode == 403 &&
-                    (errCodeUpper == "DEVICE_REVOKED" || errCodeUpper == "DEVICE_OR_USER_REVOKED")
+                    (errCodeUpper == "DEVICE_REVOKED" ||
+                        errCodeUpper == "USER_REVOKED" ||
+                        errCodeUpper == "DEVICE_OR_USER_REVOKED" ||
+                        errCodeUpper == "USER_REVOKED_OR_INACTIVE" ||
+                        errCodeUpper == "GUEST_PASS_OWNER_REVOKED")
                 ) {
                     handleNativeDeviceRevoked(finalRes.errorMessage)
                     return@launch
@@ -1802,9 +1808,13 @@ class MainActivity : Activity() {
                     )
                 }
             } catch (e: Exception) {
+                val caughtCode = (e as? TeleportWorkerApiException)?.errorCode?.trim()?.uppercase()
                 if (e is TeleportWorkerApiException && e.statusCode == 403 &&
-                    (e.errorCode?.equals("DEVICE_REVOKED", ignoreCase = true) == true ||
-                        e.errorCode?.equals("DEVICE_OR_USER_REVOKED", ignoreCase = true) == true)
+                    (caughtCode == "DEVICE_REVOKED" ||
+                        caughtCode == "USER_REVOKED" ||
+                        caughtCode == "DEVICE_OR_USER_REVOKED" ||
+                        caughtCode == "USER_REVOKED_OR_INACTIVE" ||
+                        caughtCode == "GUEST_PASS_OWNER_REVOKED")
                 ) {
                     handleNativeDeviceRevoked(e.message)
                     return@launch
@@ -2481,12 +2491,13 @@ class MainActivity : Activity() {
                         val tmdbId = json.optInt("tmdb_id", 0)
                         val storageEmpty = json.optBoolean("storage_channels_empty", false)
 
+                        val rowSeason = json.optInt("season", season).coerceAtLeast(0)
                         val rowEpisode = json.optInt("episode", episode).coerceAtLeast(0)
                         if (encB64u.isNotEmpty()) {
                             catalogDb.upsertEncryptedMediaSourcesLocally(
                                 mediaId = mediaId,
                                 tmdbId = tmdbId,
-                                season = season,
+                                season = rowSeason,
                                 episode = rowEpisode,
                                 revisionId = revId,
                                 keyVersion = kv,
@@ -2499,11 +2510,14 @@ class MainActivity : Activity() {
                                 try {
                                     authClient.refreshStaleKeyEnvelopes(serverUrl = origin)
                                 } catch (apiErr: TeleportWorkerApiException) {
+                                    val apiCode = apiErr.errorCode?.trim()?.uppercase()
                                     if (
                                         apiErr.statusCode == 403 && (
-                                            apiErr.errorCode == "DEVICE_REVOKED" ||
-                                                apiErr.errorCode == "USER_REVOKED" ||
-                                                apiErr.errorCode == "DEVICE_OR_USER_REVOKED"
+                                            apiCode == "DEVICE_REVOKED" ||
+                                                apiCode == "USER_REVOKED" ||
+                                                apiCode == "DEVICE_OR_USER_REVOKED" ||
+                                                apiCode == "USER_REVOKED_OR_INACTIVE" ||
+                                                apiCode == "GUEST_PASS_OWNER_REVOKED"
                                             )
                                     ) {
                                         return NativePlaybackResolveOutcome(
@@ -2520,8 +2534,8 @@ class MainActivity : Activity() {
                             }
                             try {
                                 if (appKey != null) {
-                                    val aadV2 = TeleportCrypto.buildMediaSourcesAadV2(mediaId, season, episode, kv, revId.coerceAtLeast(0L))
-                                    val aadV1 = TeleportCrypto.buildMediaSourcesAad(mediaId, season, episode, kv)
+                                    val aadV2 = TeleportCrypto.buildMediaSourcesAadV2(mediaId, rowSeason, rowEpisode, kv, revId.coerceAtLeast(0L))
+                                    val aadV1 = TeleportCrypto.buildMediaSourcesAad(mediaId, rowSeason, rowEpisode, kv)
                                     val decJson = TeleportCrypto.decryptGcmEnvelopeAuto(
                                         envelopeB64u = encB64u,
                                         masterKey = appKey,
@@ -2532,7 +2546,14 @@ class MainActivity : Activity() {
                                     )
                                     val decObj = JSONObject(decJson)
                                     resolvedSchemaVersion = decObj.optInt("schema_version", 1)
-                                    resolvedSources = decObj.optJSONArray("sources") ?: JSONArray()
+                                    val packedMap = decObj.optJSONObject("packed_episodes")
+                                    resolvedSources = if (packedMap != null && episode > 0) {
+                                        packedMap.optJSONArray(episode.toString())
+                                            ?: decObj.optJSONArray("sources")
+                                            ?: JSONArray()
+                                    } else {
+                                        decObj.optJSONArray("sources") ?: JSONArray()
+                                    }
                                 } else {
                                     return NativePlaybackResolveOutcome(missingKeyVersion = kv)
                                 }

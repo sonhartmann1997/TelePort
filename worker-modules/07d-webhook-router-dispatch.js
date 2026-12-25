@@ -339,6 +339,11 @@
         if (text.startsWith("/start")) {
           const startParam = text.replace(/^\/start(?:@\w+)?/i, "").trim();
 
+          // Phase C1 Self-Healing: Sobald der Nutzer den Bot im 1:1-Chat startet, started_bots_mask sofort wieder freischalten (0 Klartext-chat_id in D1)
+          if (!isGroupChat && message.chat?.type === "private" && typeof tpV14MarkDeliveryBotStartedForTelegramUser === "function") {
+            await tpV14MarkDeliveryBotStartedForTelegramUser(env, message.from?.id || chatId, 0);
+          }
+
           // WICHTIG: Wenn ein Deep-Link / TextLink im Bot angeklickt wurde, den "/start ..." Befehl sofort aus dem Chat löschen!
           const isPrivateTopicRootMsg = Boolean(
             message.chat?.type === "private" &&
@@ -347,6 +352,14 @@
           );
           if (!isPrivateTopicRootMsg) {
             await deleteMessage(chatId, message.message_id);
+          }
+
+          if (startParam.toLowerCase() === "play" && !isGroupChat) {
+            await sendMessage(
+              chatId,
+              `✅ *Bot-Chat für Stream-Zustellung aktiviert!*\nDu kannst jetzt direkt zu TelePort zurückkehren — die Wiedergabe startet automatisch.`
+            );
+            return;
           }
 
           if (startParam.startsWith("webauth_")) {

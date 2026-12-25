@@ -218,6 +218,19 @@ internal fun MainActivity.handleOnboardingTranslatedError(
             showBootstrapAlreadyCompletedDialog(preferredOrigin = preferredOrigin)
             true
         }
+        TeleportErrorTranslator.CODE_BOOTSTRAP_INVITE_KEY_REQUIRED -> {
+            val targetOrigin = preferredOrigin ?: configuredServerOrigin
+            if (!targetOrigin.isNullOrBlank()) {
+                showNativeTvLivePairingOverlay(
+                    origin = targetOrigin,
+                    autoAdvanceToTdlibQr = true,
+                    autoAdvanceToInitialSync = true
+                )
+            } else {
+                showServerSetupScreen(canCancel = configuredServerOrigin != null)
+            }
+            true
+        }
         TeleportErrorTranslator.CODE_D1_DAILY_WRITE_LIMIT_EXCEEDED -> {
             showD1WriteLimitExceededDialog()
             true
@@ -1212,11 +1225,44 @@ internal fun MainActivity.showNativeTvLivePairingOverlay(
                 translated = translated,
                 preferredOrigin = origin,
                 onAfterTofuReset = {
-                    showNativeTvLivePairingOverlay(
-                        origin = origin,
-                        autoAdvanceToTdlibQr = autoAdvanceToTdlibQr,
-                        autoAdvanceToInitialSync = autoAdvanceToInitialSync
-                    )
+                    if (authClient.hasPendingLivePairingTofu()) {
+                        activityScope.launch {
+                            try {
+                                val approved = authClient.confirmPendingLivePairingTofu(serverUrl = origin)
+                                if (approved != null) {
+                                    cachedPairedKeyringState = true
+                                    cachedVipState = true
+                                    refreshStatusBarPills()
+                                    statusHintView.setTextColor(Color.parseColor("#34D399"))
+                                    statusHintView.text = "★ VIP-Kino freigeschaltet! Starte Katalog …"
+                                    delay(450L)
+                                    hidePairingOverlay()
+                                    if (autoAdvanceToInitialSync) {
+                                        showInitialCatalogSyncOverlay(
+                                            serverOrigin = origin,
+                                            offerTdlibAfterSync = autoAdvanceToTdlibQr
+                                        )
+                                    } else {
+                                        reloadOrLoadActiveUrl()
+                                    }
+                                    return@launch
+                                }
+                            } catch (_confirmErr: Exception) {
+                                authClient.clearPendingLivePairingTofu()
+                            }
+                            showNativeTvLivePairingOverlay(
+                                origin = origin,
+                                autoAdvanceToTdlibQr = autoAdvanceToTdlibQr,
+                                autoAdvanceToInitialSync = autoAdvanceToInitialSync
+                            )
+                        }
+                    } else {
+                        showNativeTvLivePairingOverlay(
+                            origin = origin,
+                            autoAdvanceToTdlibQr = autoAdvanceToTdlibQr,
+                            autoAdvanceToInitialSync = autoAdvanceToInitialSync
+                        )
+                    }
                 }
             )
             if (!handled) {
@@ -2079,8 +2125,32 @@ internal fun MainActivity.showInitialCatalogSyncOverlay(
                         backgroundContinueBtn.text = "Mediathek mit bisherigem Stand öffnen"
                         retrySyncBtn.requestFocus()
                     }
+                    "pending_key_envelope" -> {
+                        syncProgressBar.isIndeterminate = false
+                        phaseLabelView.setTextColor(Color.parseColor("#38BDF8"))
+                        phaseLabelView.text = "Warte auf Schlüssel-Freigabe"
+                        errorBannerView.text = res.errorMessage
+                            ?: "Der Katalog-Schlüssel wurde rotiert und wartet im Setup Studio auf Freigabe."
+                        errorBannerView.visibility = View.VISIBLE
+                        botStartBtn.visibility = View.GONE
+                        retrySyncBtn.visibility = View.VISIBLE
+                        backgroundContinueBtn.text = "Mediathek mit bisherigem Stand öffnen"
+                        showPendingKeyRotationDialog(res.missingKeyVersion)
+                    }
                     else -> {
                         syncProgressBar.isIndeterminate = false
+                        val resErrUpper = res.errorCode?.trim()?.uppercase()
+                        if (res.httpStatusCode == 403 &&
+                            (resErrUpper == "DEVICE_REVOKED" ||
+                                resErrUpper == "USER_REVOKED" ||
+                                resErrUpper == "DEVICE_OR_USER_REVOKED" ||
+                                resErrUpper == "USER_REVOKED_OR_INACTIVE" ||
+                                resErrUpper == "GUEST_PASS_OWNER_REVOKED")
+                        ) {
+                            hidePairingOverlay()
+                            handleNativeDeviceRevoked(res.errorMessage)
+                            break
+                        }
                         val translated = TeleportErrorTranslator.translateApiError(
                             statusCode = res.httpStatusCode,
                             errorCode = res.errorCode,
@@ -2126,6 +2196,18 @@ internal fun MainActivity.showInitialCatalogSyncOverlay(
             initialSyncActive = false
             updateKeepScreenOnFlag()
             syncProgressBar.isIndeterminate = false
+            val caughtCode = (e as? TeleportWorkerApiException)?.errorCode?.trim()?.uppercase()
+            if (e is TeleportWorkerApiException && e.statusCode == 403 &&
+                (caughtCode == "DEVICE_REVOKED" ||
+                    caughtCode == "USER_REVOKED" ||
+                    caughtCode == "DEVICE_OR_USER_REVOKED" ||
+                    caughtCode == "USER_REVOKED_OR_INACTIVE" ||
+                    caughtCode == "GUEST_PASS_OWNER_REVOKED")
+            ) {
+                hidePairingOverlay()
+                handleNativeDeviceRevoked(e.message)
+                return@launch
+            }
             val translated = TeleportErrorTranslator.translateThrowable(
                 throwable = e,
                 fallbackBotUsername = authClient.getCachedBotUsername()
@@ -2218,27 +2300,33 @@ internal fun MainActivity.recoverWebViewAfterRendererCrash() {
         } ?: ServerConfigStore.getActiveUrl(this) ?: savedOrigin
 
         try {
-            rootContainer.removeView(webView)
+            (webView.parent as? android.view.ViewGroup)?.removeView(webView)
+            mainContentColumn.removeView(webView)
             webView.stopLoading()
             webView.removeJavascriptInterface("TelePortNative")
             webView.destroy()
         } catch (_e: Exception) {}
 
         val freshWebView = WebView(this).apply {
+            id = View.generateViewId()
             setBackgroundColor(Color.parseColor("#060A14"))
             filterTouchesWhenObscured = true
-            layoutParams = FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.MATCH_PARENT,
-                FrameLayout.LayoutParams.MATCH_PARENT
-            ).apply {
-                setMargins(sysMarginLeft, sysMarginTop, sysMarginRight, sysMarginBottom)
-            }
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                0,
+                1f
+            )
             isFocusable = true
             isFocusableInTouchMode = true
         }
+        if (::statusProfilePill.isInitialized) {
+            listOf(statusProfilePill, statusVipPill, statusServerPill, statusTdlibPill, statusUploadPill, statusMenuPill).forEach { pill ->
+                pill.nextFocusDownId = freshWebView.id
+            }
+        }
         configureWebView(freshWebView)
         webView = freshWebView
-        rootContainer.addView(freshWebView, 0)
+        mainContentColumn.addView(freshWebView)
 
         if (!savedOrigin.isNullOrBlank()) {
             configuredServerOrigin = savedOrigin

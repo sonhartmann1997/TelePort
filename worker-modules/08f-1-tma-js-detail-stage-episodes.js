@@ -58,7 +58,7 @@
             }
           }
         }
-        const vipAllowed = isCurrentUserVip() || Boolean(v1CatalogHit);
+        const vipAllowed = (typeof canCurrentUserRequestBotStreamClient === "function" ? canCurrentUserRequestBotStreamClient() : isCurrentUserVip()) || Boolean(v1CatalogHit);
         const isSeedOnly = Boolean(d._isSeedStageOnly);
         const detailKey = type + "_" + (d.id || id);
 
@@ -1096,7 +1096,7 @@
         const v1HitNow = typeof window.lookupTelePortV1CatalogEntryClient === "function"
           ? window.lookupTelePortV1CatalogEntryClient("s", seriesId)
           : null;
-        const vipBit = (typeof isCurrentUserVip === "function" && isCurrentUserVip()) || Boolean(v1HitNow);
+        const vipBit = (typeof canCurrentUserRequestBotStreamClient === "function" ? canCurrentUserRequestBotStreamClient() : (typeof isCurrentUserVip === "function" && isCurrentUserVip())) || Boolean(v1HitNow);
         const sCacheKey = String(seriesId) + "_" + String(parsedS) + "_" + (vipBit ? "vip" : "std");
         const hasWarmSeasonCache = Boolean(
           (typeof clientSeasonCache !== "undefined" && clientSeasonCache instanceof Map && clientSeasonCache.has(sCacheKey)) ||
@@ -1385,7 +1385,7 @@
         if (typeof window.refreshTvSyncDevicesLazyClient === "function") {
           window.refreshTvSyncDevicesLazyClient(false);
         }
-        const vipAllowed = isCurrentUserVip() || Boolean(v1ImmediateHit);
+        const vipAllowed = (typeof canCurrentUserRequestBotStreamClient === "function" ? canCurrentUserRequestBotStreamClient() : isCurrentUserVip()) || Boolean(v1ImmediateHit);
         const cacheKey = type + "_" + id + "_" + (vipAllowed ? "vip" : "std");
         const cachedEntry = clientDetailsCache.get(cacheKey);
         const detailsTtlMs = (typeof CLIENT_DETAILS_TTL_MS === "number") ? CLIENT_DETAILS_TTL_MS : CLIENT_CACHE_TTL_MS;
@@ -1722,7 +1722,7 @@
           ? Array.from(panel.querySelectorAll("button, .btn, .season-tab-btn, .delivery-pill-btn")).indexOf(currentSpatialEl)
           : -1;
         const type = d.typeCode === "s" || Array.isArray(d.seasons) ? "s" : "m";
-        const vipAllowed = isCurrentUserVip() || isTelePortV1TitleObjClient(d, type, d?.id);
+        const vipAllowed = (typeof canCurrentUserRequestBotStreamClient === "function" ? canCurrentUserRequestBotStreamClient() : isCurrentUserVip()) || isTelePortV1TitleObjClient(d, type, d?.id);
         const isZeroWorkerVer = Boolean(
           (typeof isLocalZeroWorkerEnvironment === "function" && isLocalZeroWorkerEnvironment()) ||
           (window.TelePortCatalog &&
@@ -1879,6 +1879,10 @@
               const chosenSubs = Array.isArray(chosenFile.subtitles) ? chosenFile.subtitles : [];
               const epTitleStr = resolveClientEpisodeTitle(d.id, sn, en, chosenFile);
               const isChosenV1 = isTelePortV1StreamFileClient(chosenFile, d);
+              const chosenFidStr = String(chosenFile.telegram_file_id || chosenFile.file_id || "");
+              const isChosenBotSendable = Boolean(chosenFidStr && !chosenFidStr.startsWith("tpv1:") && !chosenFile._isTelePortV1Synthetic);
+              const hasLocalKeyAutoFill = typeof hasLocalLiveAppKeyClient === "function" ? hasLocalLiveAppKeyClient() : Boolean(window.TelePortNative);
+              const useAutoFillDirect = Boolean(isChosenV1 && hasLocalKeyAutoFill && (!isChosenBotSendable || Boolean(window.TelePortNative)));
 
               return '<div class="ep-row ' + (isFilledFromOther ? 'ep-autofilled' : '') + '" style="margin-bottom:5px;padding:8px 10px">' +
                 '<div class="ep-row-top">' +
@@ -1894,7 +1898,7 @@
                 '</div>' +
                 '<div class="ep-row-bottom">' +
                   '<div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;min-width:0">' +
-                    '<button type="button" class="btn-stream-clean" ' + (isChosenV1 ? 'data-tpv1-direct-play="1" ' : '') + 'data-fid="' + esc(chosenFile.telegram_file_id) + '" data-title="' + esc(d.title + ' ' + epCode + ' - ' + epTitleStr) + '" data-qual="' + esc(chosenQual) + '" data-sid="' + Number(d.id) + '" data-sn="' + sn + '" data-en="' + en + '" data-epname="' + esc(epTitleStr) + '" data-size="' + esc(chosenSize) + '" data-tags="' + esc(chosenVerLbl) + '" onclick="requestTelegramStreamFromBtn(this)">' + (isChosenV1 ? '▶ Direkt abspielen' : '▶ Stream') + ' · ' + esc(chosenQual) + (chosenSize ? (' · ' + esc(chosenSize)) : '') + (chosenSubs.length > 0 ? ' + UT' : '') + '</button>' +
+                    '<button type="button" class="btn-stream-clean" ' + (useAutoFillDirect ? 'data-tpv1-direct-play="1" data-delivery-mode="direct" ' : (isChosenBotSendable ? 'data-delivery-mode="bot" ' : '')) + 'data-fid="' + esc(chosenFidStr) + '" data-title="' + esc(d.title + ' ' + epCode + ' - ' + epTitleStr) + '" data-qual="' + esc(chosenQual) + '" data-sid="' + Number(d.id) + '" data-sn="' + sn + '" data-en="' + en + '" data-epname="' + esc(epTitleStr) + '" data-size="' + esc(chosenSize) + '" data-tags="' + esc(chosenVerLbl) + '" onclick="requestTelegramStreamFromBtn(this)">' + (useAutoFillDirect ? '▶ Direkt abspielen' : (isChosenBotSendable ? '▶ Senden' : '▶ Stream')) + ' · ' + esc(chosenQual) + (chosenSize ? (' · ' + esc(chosenSize)) : '') + (chosenSubs.length > 0 ? ' + UT' : '') + '</button>' +
                     (chosenSubs.length > 0 ? '<button type="button" class="btn-tool-quiet ui-inline" style="padding:4px 8px;font-size:11px" data-fid="' + esc(chosenFile.telegram_file_id) + '" data-title="' + esc(d.title + ' ' + epCode) + '" data-sid="' + Number(d.id) + '" data-sn="' + sn + '" data-en="' + en + '" onclick="requestTelegramSubtitleOnlyFromBtn(this)">' + uiIcoClient("chat", "ui-ico-xs") + 'UT (' + chosenSubs.length + ')</button>' : '') +
                     (isAdminUser && chosenFile.raw_filename ? '<span class="ui-inline" style="font-size:10.5px;color:var(--muted);font-family:monospace;max-width:260px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="' + esc(chosenFile.raw_filename) + '">' + uiIcoClient("file", "ui-ico-xs") + esc(chosenFile.raw_filename) + '</span>' : '') +
                   '</div>' +

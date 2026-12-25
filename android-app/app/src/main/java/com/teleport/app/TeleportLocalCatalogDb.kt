@@ -944,7 +944,7 @@ class TeleportLocalCatalogDb(
                     ensureKeyVersionsAvailable(itemsArr, sourcesArr, origin, serverCurrentKeyVersion)
                 } catch (revokedEx: TeleportWorkerApiException) {
                     val codeUpper = revokedEx.errorCode?.trim()?.uppercase()
-                    if (revokedEx.statusCode == 403 && (codeUpper == "DEVICE_REVOKED" || codeUpper == "DEVICE_OR_USER_REVOKED")) {
+                    if (revokedEx.statusCode == 403 && isRevokedWorkerErrorCode(codeUpper)) {
                         return@withContext DeltaSyncResult(
                             status = "error",
                             itemsUpserted = totalUpserted,
@@ -954,10 +954,10 @@ class TeleportLocalCatalogDb(
                             dbEpochId = getSyncMeta().dbEpochId,
                             cursor = CompositeCursor(cursorRev, cursorMediaId),
                             totalCatalogCount = getTotalActiveCatalogCount(),
-                            errorMessage = "Dieses Gerät wurde abgemeldet.",
+                            errorMessage = revokedEx.message ?: "Dieses Gerät wurde abgemeldet.",
                             hasMore = false,
                             httpStatusCode = 403,
-                            errorCode = "DEVICE_REVOKED"
+                            errorCode = codeUpper ?: "DEVICE_REVOKED"
                         )
                     }
                     KeyVersionCheckOutcome(attemptedRefresh = true)
@@ -1123,14 +1123,25 @@ class TeleportLocalCatalogDb(
         val botUsername: String? = null
     )
 
+    private fun isRevokedWorkerErrorCode(code: String?): Boolean {
+        return when (code?.trim()?.uppercase()) {
+            "DEVICE_REVOKED",
+            "DEVICE_ID_ALREADY_REVOKED",
+            "DEVICE_OR_USER_REVOKED",
+            "USER_REVOKED",
+            "USER_REVOKED_OR_INACTIVE",
+            "GUEST_PASS_OWNER_REVOKED" -> true
+            else -> false
+        }
+    }
+
     private fun isNonRetryableWorkerErrorCode(code: String?): Boolean {
+        if (isRevokedWorkerErrorCode(code)) return true
         return when (code?.trim()?.uppercase()) {
             TeleportErrorTranslator.CODE_D1_DAILY_WRITE_LIMIT_EXCEEDED,
             TeleportErrorTranslator.CODE_BOT_CHAT_NOT_STARTED,
             TeleportErrorTranslator.CODE_PROTECT_CONTENT_ENABLED,
-            TeleportErrorTranslator.CODE_BOT_MISSING_CHANNEL_ADMIN,
-            "DEVICE_REVOKED",
-            "USER_REVOKED" -> true
+            TeleportErrorTranslator.CODE_BOT_MISSING_CHANNEL_ADMIN -> true
             else -> false
         }
     }
@@ -1159,7 +1170,11 @@ class TeleportLocalCatalogDb(
         if (r2Result != null && r2Result.snapshotRevisionId > 0L) {
             return r2Result
         }
-        return tryHydrateFromStaticSnapshot(origin = origin, onProgress = onProgress)
+        return tryHydrateFromStaticSnapshot(
+            origin = origin,
+            currentLastRev = currentLastRev,
+            onProgress = onProgress
+        )
     }
 
     /**
@@ -1178,7 +1193,14 @@ class TeleportLocalCatalogDb(
         val rawR2Url = authClient.resolveR2SnapshotPublicUrlBestEffort(origin) ?: return null
         val r2Origin = TeleportCryptoV2.normalizePublicHttpsOriginUrl(rawR2Url) ?: return null
         val pinnedAdminPub = keystoreVault.getTofuConfig()?.adminEd25519PubkeyB64u?.trim()
-            ?: keystoreVault.getSnapshot().adminEd25519PubkeyB64u?.trim()
+            ?: run {
+                val snap = keystoreVault.getSnapshot()
+                try {
+                    snap.adminEd25519PubkeyB64u?.trim()
+                } finally {
+                    snap.zeroizeSensitiveCopies()
+                }
+            }
         if (pinnedAdminPub.isNullOrBlank()) return null
 
         var liveAppKeys = keystoreVault.getAllLiveAppKeys()
@@ -1288,6 +1310,11 @@ class TeleportLocalCatalogDb(
 
         val totalChunks = manifest.chunks.size
         val totalEstimate = manifest.totalItems ?: manifest.chunks.sumOf { it.count }
+        val snapEpoch = manifest.dbEpochId?.trim().orEmpty()
+        val existingEpoch = getSyncMeta().dbEpochId.trim()
+        if (existingEpoch.isNotEmpty() && snapEpoch.isNotEmpty() && existingEpoch != snapEpoch) {
+            resetCatalogIfEpochChanged(snapEpoch)
+        }
         var upsertedTotal = 0
 
         for (cIdx in 0 until totalChunks) {
@@ -1344,7 +1371,6 @@ class TeleportLocalCatalogDb(
         }
 
         // Commit snapshot revision ONLY after 100% of chunks were verified & written
-        val snapEpoch = manifest.dbEpochId?.trim().orEmpty()
         synchronized(dbLock) {
             val db = writableDatabase
             val cv = ContentValues().apply {
@@ -1525,16 +1551,138 @@ class TeleportLocalCatalogDb(
     }
 
     /**
+     * Streams a static snapshot part as raw bytes (avoiding UTF-8 corruption of binary `0x02` envelopes)
+     * and enforces optional constant-time SHA-256 verification (hex or Base64URL) and a hard byte cap.
+     */
+    private suspend fun fetchStaticSnapshotPartBytes(
+        url: String,
+        expectedSha: String?,
+        maxBytes: Long = 24L * 1024L * 1024L
+    ): ByteArray? {
+        val req = Request.Builder()
+            .url(url)
+            .get()
+            .build()
+
+        return suspendCancellableCoroutine { cont ->
+            val call = authClient.httpClient.newCall(req)
+            val resumed = AtomicBoolean(false)
+            cont.invokeOnCancellation {
+                try {
+                    call.cancel()
+                } catch (_: Throwable) {
+                }
+            }
+            call.enqueue(object : Callback {
+                override fun onFailure(call: Call, e: IOException) {
+                    if (resumed.compareAndSet(false, true) && cont.isActive) {
+                        cont.resume(null)
+                    }
+                }
+
+                override fun onResponse(call: Call, response: Response) {
+                    try {
+                        response.use { resp ->
+                            if (!resp.isSuccessful) {
+                                if (resumed.compareAndSet(false, true) && cont.isActive) {
+                                    cont.resume(null)
+                                }
+                                return
+                            }
+                            val body = resp.body
+                            if (body == null) {
+                                if (resumed.compareAndSet(false, true) && cont.isActive) {
+                                    cont.resume(null)
+                                }
+                                return
+                            }
+                            val contentLen = body.contentLength()
+                            if (contentLen > maxBytes) {
+                                if (resumed.compareAndSet(false, true) && cont.isActive) {
+                                    cont.resume(null)
+                                }
+                                return
+                            }
+                            val provider = TeleportCryptoV2.resolveSymmetricProvider()
+                            val md = if (provider != null) {
+                                MessageDigest.getInstance("SHA-256", provider)
+                            } else {
+                                MessageDigest.getInstance("SHA-256")
+                            }
+                            val baos = ByteArrayOutputStream(
+                                if (contentLen in 1L..(2L * 1024L * 1024L)) contentLen.toInt() else 256 * 1024
+                            )
+                            val buf = ByteArray(16 * 1024)
+                            var totalRead = 0L
+                            body.byteStream().use { input ->
+                                while (true) {
+                                    val n = input.read(buf)
+                                    if (n < 0) break
+                                    if (n == 0) continue
+                                    totalRead += n.toLong()
+                                    if (totalRead > maxBytes) {
+                                        if (resumed.compareAndSet(false, true) && cont.isActive) {
+                                            cont.resume(null)
+                                        }
+                                        return
+                                    }
+                                    md.update(buf, 0, n)
+                                    baos.write(buf, 0, n)
+                                }
+                            }
+                            if (totalRead <= 0L) {
+                                if (resumed.compareAndSet(false, true) && cont.isActive) {
+                                    cont.resume(null)
+                                }
+                                return
+                            }
+                            val cleanExpectedSha = expectedSha?.trim().orEmpty()
+                            if (cleanExpectedSha.isNotEmpty()) {
+                                val digest = md.digest()
+                                val actualHex = TeleportCryptoV2.bytesToHex(digest)
+                                val actualB64u = TeleportCryptoV2.encodeBase64Url(digest)
+                                val hexMatch = TeleportCryptoV2.constantTimeEquals(
+                                    actualHex.toByteArray(Charsets.US_ASCII),
+                                    cleanExpectedSha.lowercase().toByteArray(Charsets.US_ASCII)
+                                )
+                                val b64uMatch = TeleportCryptoV2.constantTimeEquals(
+                                    actualB64u.toByteArray(Charsets.US_ASCII),
+                                    cleanExpectedSha.toByteArray(Charsets.US_ASCII)
+                                )
+                                if (!hexMatch && !b64uMatch) {
+                                    if (resumed.compareAndSet(false, true) && cont.isActive) {
+                                        cont.resume(null)
+                                    }
+                                    return
+                                }
+                            }
+                            if (resumed.compareAndSet(false, true) && cont.isActive) {
+                                cont.resume(baos.toByteArray())
+                            }
+                        }
+                    } catch (err: Throwable) {
+                        if (resumed.compareAndSet(false, true) && cont.isActive) {
+                            cont.resumeWithException(err)
+                        }
+                    }
+                }
+            })
+        }
+    }
+
+    /**
      * Priority 2 Fallback: Attempts to hydrate an empty local catalog (`cursorRev == 0`) from the Worker's encrypted
      * Static-Asset Basis-Snapshot (`/assets/tp-snap-manifest.json` + `/assets/tp-snap-*.bin`).
      * Completely optional — returns null on 404, missing key, or network error so normal D1 sync runs seamlessly.
      */
     private suspend fun tryHydrateFromStaticSnapshot(
         origin: String,
+        currentLastRev: Long = 0L,
         onProgress: ((SyncProgressUpdate) -> Unit)?
     ): StaticSnapshotHydrateResult? {
         val liveAppKeys = keystoreVault.getAllLiveAppKeys()
         if (liveAppKeys.isEmpty()) return null
+        val staticPartNameRegex = Regex("^tp-snap-\\d{4}\\.bin$")
         try {
             val manifestReq = Request.Builder()
                 .url("$origin/assets/tp-snap-manifest.json")
@@ -1555,27 +1703,33 @@ class TeleportLocalCatalogDb(
             val snapEpoch = manifest.optString("db_epoch_id", "").trim()
             val totalEstimate = manifest.optInt("total_items", 0)
             val parts = manifest.optJSONArray("parts") ?: return null
-            if (snapRev <= 0L || parts.length() == 0) return null
+            val existingEpoch = getSyncMeta().dbEpochId.trim()
+            val isEpochChange = existingEpoch.isNotEmpty() && snapEpoch.isNotEmpty() && existingEpoch != snapEpoch
+            if ((!isEpochChange && snapRev <= currentLastRev) || snapRev <= 0L || parts.length() == 0) return null
 
             val appKey = liveAppKeys[snapKv] ?: return null
+            if (isEpochChange) {
+                resetCatalogIfEpochChanged(snapEpoch)
+            }
             var upsertedTotal = 0
 
             for (pIdx in 0 until parts.length()) {
-                val partObj = parts.optJSONObject(pIdx) ?: continue
+                val partObj = parts.optJSONObject(pIdx) ?: return null
                 val file = partObj.optString("file", "").trim()
-                if (file.isEmpty() || file.contains("/") || file.contains("..")) continue
-                val partReq = Request.Builder()
-                    .url("$origin/assets/${Uri.encode(file)}")
-                    .get()
-                    .build()
-                val partResp = authClient.executeCancellableCall(
-                    request = partReq,
-                    maxResponseBytes = 24 * 1024 * 1024
-                )
-                if (partResp.statusCode !in 200..299 || partResp.bodyText.isBlank()) {
-                    return null
+                if (!staticPartNameRegex.matches(file)) return null
+                val expectedSha = partObj.optString("sha256_b64u", "").trim()
+                    .ifEmpty { partObj.optString("sha256", "").trim() }
+                val rawBytes = fetchStaticSnapshotPartBytes(
+                    url = "$origin/assets/${Uri.encode(file)}",
+                    expectedSha = expectedSha.ifEmpty { null },
+                    maxBytes = 24L * 1024L * 1024L
+                ) ?: return null
+                val envB64u = if (rawBytes.isNotEmpty() && rawBytes[0] == TeleportCryptoV2.ENVELOPE_VERSION_V2) {
+                    TeleportCryptoV2.encodeBase64Url(rawBytes)
+                } else {
+                    String(rawBytes, Charsets.UTF_8).trim()
                 }
-                val envB64u = partResp.bodyText.trim()
+                if (envB64u.isEmpty()) return null
                 val aadV2 = "v2|catalog_snapshot|part:${pIdx + 1}|$snapKv|$snapRev"
                 val decJson = TeleportCrypto.decryptGcmEnvelopeAuto(
                     envelopeB64u = envB64u,
@@ -1827,7 +1981,7 @@ class TeleportLocalCatalogDb(
                 refreshed.values.forEach { Arrays.fill(it, 0.toByte()) }
             } catch (apiEx: TeleportWorkerApiException) {
                 val codeUpper = apiEx.errorCode?.trim()?.uppercase()
-                if (apiEx.statusCode == 403 && (codeUpper == "DEVICE_REVOKED" || codeUpper == "DEVICE_OR_USER_REVOKED")) {
+                if (apiEx.statusCode == 403 && isRevokedWorkerErrorCode(codeUpper)) {
                     throw apiEx
                 }
             } catch (_e: Exception) {}

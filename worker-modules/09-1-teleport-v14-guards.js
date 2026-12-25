@@ -276,6 +276,7 @@ async function tpV14EnsureAdditiveSchema(rawDb) {
       "pairing_sessions",
       "system_meta",
       "storage_channels",
+      "guest_passes",
     ];
     const inspectStmts = [
       rawDb.prepare("SELECT name, type, sql FROM sqlite_master WHERE type IN ('table', 'index')"),
@@ -470,6 +471,11 @@ async function tpV14EnsureAdditiveSchema(rawDb) {
         "system_meta",
         "catalog_root_sig_b64u",
         "ALTER TABLE system_meta ADD COLUMN catalog_root_sig_b64u TEXT NOT NULL DEFAULT ''",
+      ],
+      [
+        "guest_passes",
+        "delivery_tg_hash",
+        "ALTER TABLE guest_passes ADD COLUMN delivery_tg_hash TEXT NOT NULL DEFAULT ''",
       ],
       [
         "storage_channels",
@@ -1806,6 +1812,59 @@ async function tpV14HandleSourcesSync(request, url, env, ctx) {
 // 2. Delivery-Routing-Guard (POST /api/v1/stream/request-slab & slab_id mode)
 // ============================================================================
 
+const tpV14BotStartProbeCooldown = new Map();
+const TP_V14_BOT_START_PROBE_COOLDOWN_MS = 15_000;
+
+/**
+ * Restores a bot slot bit in `allowed_users.started_bots_mask` when a user interacts with
+ * the delivery bot (e.g. `/start` or `/start play` in a private chat).
+ * Zero-Knowledge: computes HMAC-SHA256 in RAM and NEVER stores plaintext chat_id in D1.
+ */
+async function tpV14MarkDeliveryBotStartedForTelegramUser(env, telegramUserId, botSlotIndex = 0) {
+  try {
+    const cleanTgId = String(telegramUserId ?? "").trim();
+    if (!tpV1IsValidTelegramUserId(cleanTgId)) return false;
+    const rawDb = typeof tpV1GetReadyDb === "function" ? await tpV1GetReadyDb(env) : null;
+    if (!rawDb) return false;
+    const slot = Number.isInteger(Number(botSlotIndex)) && Number(botSlotIndex) >= 0 && Number(botSlotIndex) <= 50
+      ? Number(botSlotIndex)
+      : 0;
+    const bitVal = Number(1n << BigInt(slot));
+    const tgHash = await tpV1ComputeUserHash(env, cleanTgId);
+    const now = Date.now();
+    const stmts = [
+      rawDb
+        .prepare(
+          "UPDATE allowed_users SET started_bots_mask = (COALESCE(started_bots_mask, 0) | ?1), updated_at = ?2 WHERE user_hash = ?3 AND (COALESCE(started_bots_mask, 0) & ?1) = 0"
+        )
+        .bind(bitVal, now, tgHash),
+      rawDb
+        .prepare(
+          "UPDATE allowed_users SET started_bots_mask = (COALESCE(started_bots_mask, 0) | ?1), updated_at = ?2 WHERE user_hash IN (SELECT DISTINCT user_hash FROM user_devices WHERE delivery_tg_hash = ?3 AND revoked_at IS NULL) AND (COALESCE(started_bots_mask, 0) & ?1) = 0"
+        )
+        .bind(bitVal, now, tgHash),
+    ];
+    try {
+      if (typeof tpV14EnsureAdditiveSchema === "function") {
+        await tpV14EnsureAdditiveSchema(rawDb);
+      }
+      stmts.push(
+        rawDb
+          .prepare(
+            "UPDATE allowed_users SET started_bots_mask = (COALESCE(started_bots_mask, 0) | ?1), updated_at = ?2 WHERE user_hash IN (SELECT DISTINCT owner_user_hash FROM guest_passes WHERE delivery_tg_hash = ?3 AND is_revoked = 0 AND expires_at > ?4) AND (COALESCE(started_bots_mask, 0) & ?1) = 0"
+          )
+          .bind(bitVal, now, tgHash, now)
+      );
+    } catch (_gpErr) {}
+    if (typeof countD1Subrequest === "function") countD1Subrequest();
+    await tpV1RunD1BatchWithRetry(rawDb, stmts);
+    return true;
+  } catch (err) {
+    console.warn("[tpV14Delivery] Failed to restore started_bots_mask from webhook:", err?.message || err);
+    return false;
+  }
+}
+
 async function tpV14HandleRequestSlab(request, url, env, ctx, preParsedBody = null) {
   if (!tpV1HasAnyAuthHeader(request)) {
     return tpV1JsonResponse(request, url, env, { ok: false, error: "UNAUTHORIZED" }, 401);
@@ -1921,27 +1980,44 @@ async function tpV14HandleRequestSlab(request, url, env, ctx, preParsedBody = nu
 
   // Zero-Knowledge target_chat_id binding check
   const targetChatHash = await tpV1ComputeUserHash(env, targetChatId);
-  const hasPreloadedDeliveryHash =
-    caller.delivery_tg_hash !== undefined &&
-    (!caller.device_id || caller.device_id === deviceId);
-  let deviceDeliveryHash = hasPreloadedDeliveryHash
-    ? String(caller.delivery_tg_hash ?? "")
-    : "";
-  if (!hasPreloadedDeliveryHash && deviceId !== "default") {
-    if (typeof countD1Subrequest === "function") countD1Subrequest();
-    const devRow = await rawDb
-      .prepare(
-        "SELECT delivery_tg_hash FROM user_devices WHERE user_hash = ?1 AND device_id = ?2 AND revoked_at IS NULL"
-      )
-      .bind(caller.user_hash, deviceId)
-      .first();
-    deviceDeliveryHash = String(devRow?.delivery_tg_hash || "");
-  }
-  const matchesPrimaryUser = tpV1TimingSafeEqualStr(targetChatHash, caller.user_hash);
-  const matchesDeliveryAccount =
-    Boolean(deviceDeliveryHash) && tpV1TimingSafeEqualStr(targetChatHash, deviceDeliveryHash);
-  if (!matchesPrimaryUser && !matchesDeliveryAccount) {
-    return tpV1JsonResponse(request, url, env, { ok: false, error: "TARGET_CHAT_MISMATCH" }, 403);
+  if (caller.is_guest) {
+    let guestDeliveryHash = String(caller.delivery_tg_hash || "");
+    if (!guestDeliveryHash && caller.guest_pass_id) {
+      if (typeof countD1Subrequest === "function") countD1Subrequest();
+      const gpRow = await rawDb
+        .prepare(
+          "SELECT delivery_tg_hash FROM guest_passes WHERE pass_id = ?1 AND owner_user_hash = ?2 AND is_revoked = 0 AND expires_at > ?3 AND (device_id = '' OR device_id = ?4)"
+        )
+        .bind(caller.guest_pass_id, caller.user_hash, Date.now(), deviceId)
+        .first();
+      guestDeliveryHash = String(gpRow?.delivery_tg_hash || "");
+    }
+    if (!guestDeliveryHash || !tpV1TimingSafeEqualStr(targetChatHash, guestDeliveryHash)) {
+      return tpV1JsonResponse(request, url, env, { ok: false, error: "TARGET_CHAT_MISMATCH" }, 403);
+    }
+  } else {
+    const hasPreloadedDeliveryHash =
+      caller.delivery_tg_hash !== undefined &&
+      (!caller.device_id || caller.device_id === deviceId);
+    let deviceDeliveryHash = hasPreloadedDeliveryHash
+      ? String(caller.delivery_tg_hash ?? "")
+      : "";
+    if (!hasPreloadedDeliveryHash && deviceId !== "default") {
+      if (typeof countD1Subrequest === "function") countD1Subrequest();
+      const devRow = await rawDb
+        .prepare(
+          "SELECT delivery_tg_hash FROM user_devices WHERE user_hash = ?1 AND device_id = ?2 AND revoked_at IS NULL"
+        )
+        .bind(caller.user_hash, deviceId)
+        .first();
+      deviceDeliveryHash = String(devRow?.delivery_tg_hash || "");
+    }
+    const matchesPrimaryUser = tpV1TimingSafeEqualStr(targetChatHash, caller.user_hash);
+    const matchesDeliveryAccount =
+      Boolean(deviceDeliveryHash) && tpV1TimingSafeEqualStr(targetChatHash, deviceDeliveryHash);
+    if (!matchesPrimaryUser && !matchesDeliveryAccount) {
+      return tpV1JsonResponse(request, url, env, { ok: false, error: "TARGET_CHAT_MISMATCH" }, 403);
+    }
   }
 
   // Authoritative Routing-Guard JOIN: ONLY data slabs on active storage channels
@@ -2027,32 +2103,93 @@ async function tpV14HandleRequestSlab(request, url, env, ctx, preParsedBody = nu
   let startedBotsMask = tpV14ParseBigIntMask(rawStartedBotsMask, 1n);
 
   const excludeBotNorm = tpV1NormalizeBotUsername(body?.exclude_bot_username || "");
+  const probeStartedRequested = body?.probe_started === true;
   const botPool = tpV14ResolveDeliveryBotPool(env);
-  const startedCandidatesRaw = botPool.filter(
+  let startedCandidatesRaw = botPool.filter(
     (b) => (startedBotsMask & (1n << BigInt(b.slot))) !== 0n
   );
+  const nowPre = Date.now();
+  let isBotStartRecoveryProbe = false;
+  if (startedCandidatesRaw.length === 0 && botPool.length > 0 && probeStartedRequested) {
+    const probeKey = `${caller.user_hash}:${targetChatHash}`;
+    const lastProbeAt = Number(tpV14BotStartProbeCooldown.get(probeKey) || 0);
+    if (nowPre - lastProbeAt >= 3_000) {
+      isBotStartRecoveryProbe = true;
+      if (tpV14BotStartProbeCooldown.size >= 1024) {
+        const firstKey = tpV14BotStartProbeCooldown.keys().next().value;
+        if (firstKey !== undefined) tpV14BotStartProbeCooldown.delete(firstKey);
+      }
+      tpV14BotStartProbeCooldown.set(probeKey, nowPre);
+      startedCandidatesRaw = [...botPool];
+    }
+  }
+
+  // Multi-bot health & FloodWait awareness: deprioritize flooded or missing_channel_admin bots
+  let healthRankedCandidates = startedCandidatesRaw;
+  if (startedCandidatesRaw.length > 1) {
+    try {
+      if (typeof countD1Subrequest === "function") countD1Subrequest();
+      const healthRowsRes = await rawDb
+        .prepare(
+          "SELECT LOWER(bot_username) AS u, health_status, flood_until, fail_count FROM delivery_bots WHERE is_active = 1"
+        )
+        .all();
+      const healthByUser = new Map();
+      for (const r of healthRowsRes?.results || []) {
+        const key = tpV1NormalizeBotUsername(r?.u || "");
+        if (key) healthByUser.set(key, r);
+      }
+      if (healthByUser.size > 0) {
+        const healthy = [];
+        const degraded = [];
+        for (const cand of startedCandidatesRaw) {
+          const normU = tpV1NormalizeBotUsername(cand.username || "");
+          const h = normU ? healthByUser.get(normU) : null;
+          const isFlooded = h && Number(h.flood_until || 0) > nowPre;
+          const isMissingAdmin = h && String(h.health_status || "") === "missing_channel_admin";
+          if (isFlooded || isMissingAdmin) {
+            degraded.push(cand);
+          } else {
+            healthy.push(cand);
+          }
+        }
+        healthRankedCandidates = healthy.length > 0 ? [...healthy, ...degraded] : degraded;
+      }
+    } catch (_healthErr) {
+      healthRankedCandidates = startedCandidatesRaw;
+    }
+  }
+
   // Failover ordering: move excluded bot to the back so healthy pool bots try first
   const startedCandidates =
-    excludeBotNorm && startedCandidatesRaw.length > 1
+    excludeBotNorm && healthRankedCandidates.length > 1
       ? [
-          ...startedCandidatesRaw.filter(
+          ...healthRankedCandidates.filter(
             (b) => tpV1NormalizeBotUsername(b.username || "") !== excludeBotNorm
           ),
-          ...startedCandidatesRaw.filter(
+          ...healthRankedCandidates.filter(
             (b) => tpV1NormalizeBotUsername(b.username || "") === excludeBotNorm
           ),
         ]
-      : startedCandidatesRaw;
-  const resolveSyncBotStartHint = () => {
-    const rawCandidate = String(
+      : healthRankedCandidates;
+
+  const resolveBotStartHint = async () => {
+    let rawCandidate = String(
       botPool[0]?.username ||
         env?.BOT_USERNAME ||
         env?.TELEGRAM_BOT_USERNAME ||
-        (typeof tpV1BotUsernameCache === "object" && tpV1BotUsernameCache?.value) ||
+        (typeof tpV1BotUsernameCache === "object" && tpV1BotUsernameCache?.username) ||
         ""
     )
       .trim()
       .replace(/^@+/, "");
+    if (!rawCandidate && typeof tpV1ResolveBotUsername === "function") {
+      try {
+        rawCandidate = String((await tpV1ResolveBotUsername(env)) || "")
+          .trim()
+          .replace(/^@+/, "");
+      } catch (_uErr) {}
+    }
     const cleanBot = /^[A-Za-z0-9_]{3,64}$/.test(rawCandidate) ? rawCandidate : "";
     return cleanBot
       ? {
@@ -2062,7 +2199,7 @@ async function tpV14HandleRequestSlab(request, url, env, ctx, preParsedBody = nu
       : {};
   };
 
-  if (startedBotsMask === 0n || startedCandidates.length === 0) {
+  if (startedCandidates.length === 0) {
     return tpV1JsonResponse(
       request,
       url,
@@ -2071,7 +2208,7 @@ async function tpV14HandleRequestSlab(request, url, env, ctx, preParsedBody = nu
         ok: false,
         error: "BOT_CHAT_NOT_STARTED",
         started_bots_mask: startedBotsMask.toString(),
-        ...resolveSyncBotStartHint(),
+        ...(await resolveBotStartHint()),
       },
       403
     );
@@ -2238,6 +2375,46 @@ async function tpV14HandleRequestSlab(request, url, env, ctx, preParsedBody = nu
         deliveredBotMsgId = Number(tgJson.result.message_id);
         chosenBot = candidate;
         chosenBotUsername = candidateUsername;
+        // Self-healing: restore started_bots_mask bit if this candidate succeeded after a prior 403
+        const candBit = 1n << BigInt(candidate.slot);
+        if ((startedBotsMask & candBit) === 0n || isBotStartRecoveryProbe) {
+          startedBotsMask = startedBotsMask | candBit;
+          const restorePromise = (async () => {
+            try {
+              if (typeof countD1Subrequest === "function") countD1Subrequest();
+              await rawDb
+                .prepare(
+                  "UPDATE allowed_users SET started_bots_mask = (COALESCE(started_bots_mask, 0) | ?1), updated_at = ?2 WHERE user_hash = ?3"
+                )
+                .bind(Number(candBit), Date.now(), caller.user_hash)
+                .run();
+            } catch (_restoreErr) {}
+          })();
+          if (ctx && typeof ctx.waitUntil === "function") {
+            ctx.waitUntil(restorePromise);
+          } else {
+            await restorePromise;
+          }
+        }
+        // Reset degraded delivery_bots health only if row was previously degraded (0 writes when healthy)
+        if (candidateUsername && botPool.length > 1) {
+          const clearHealthPromise = (async () => {
+            try {
+              if (typeof countD1Subrequest === "function") countD1Subrequest();
+              await rawDb
+                .prepare(
+                  "UPDATE delivery_bots SET health_status = 'healthy', flood_until = 0, fail_count = 0, last_used_at = ?1, updated_at = ?1 WHERE LOWER(bot_username) = ?2 AND (health_status != 'healthy' OR flood_until > 0 OR fail_count > 0)"
+                )
+                .bind(Date.now(), candidateUsername.toLowerCase())
+                .run();
+            } catch (_hErr) {}
+          })();
+          if (ctx && typeof ctx.waitUntil === "function") {
+            ctx.waitUntil(clearHealthPromise);
+          } else {
+            await clearHealthPromise;
+          }
+        }
         break;
       }
 
@@ -2406,7 +2583,7 @@ async function tpV14HandleRequestSlab(request, url, env, ctx, preParsedBody = nu
           ok: false,
           error: "BOT_CHAT_NOT_STARTED",
           started_bots_mask: startedBotsMask.toString(),
-          ...resolveSyncBotStartHint(),
+          ...(await resolveBotStartHint()),
         },
       };
     }
@@ -2803,7 +2980,7 @@ async function tpV14HandleTmaAuth(request, url, env) {
       403
     );
   }
-  if ((!row || row.status !== "active") && candidateInviteToken && typeof tpV2RedeemInviteToken === "function") {
+  if (!row && candidateInviteToken && typeof tpV2RedeemInviteToken === "function") {
     const redeemRes = await tpV2RedeemInviteToken(rawDb, env, candidateInviteToken, verifiedTelegramId);
     if (redeemRes && redeemRes.ok) {
       row = await fetchAuthSummaryRow();
@@ -3525,9 +3702,22 @@ async function tpV14HandlePairingCommit(request, url, env) {
 
   const thirtyDaysAgo = now - TP_V1_THIRTY_DAYS_MS;
   const wrappedAppKeysJson = JSON.stringify(sanitizedAppKeys);
+  const targetPlatformLower = String(session.platform || "").trim().toLowerCase();
+  if (
+    targetPlatformLower === "android_tv" &&
+    !tpV14IsValidWrapEnvelope02B64u(permanentWrappedUserKey, [65])
+  ) {
+    return tpV1JsonResponse(
+      request,
+      url,
+      env,
+      { ok: false, error: "INVALID_WRAPPED_USER_KEY_ENVELOPE" },
+      400
+    );
+  }
   const isPrimaryUserKeyEnvelope97 = tpV14IsValidWrapEnvelope02B64u(permanentWrappedUserKey, [97]);
   const effectiveDeviceTier =
-    String(session.platform || "").trim().toLowerCase() === "android_tv"
+    targetPlatformLower === "android_tv"
       ? "leaf"
       : isPrimaryUserKeyEnvelope97
         ? "trusted"

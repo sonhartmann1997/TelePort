@@ -1456,9 +1456,32 @@
           ((cleanApiPath.endsWith("/collections") || cleanApiPath.endsWith("/universes")) && !/[?&]id=/.test(urlStr));
         const isHeaderSafeStr = (v) => typeof v === "string" && v.length > 0 && !/[^\\x00-\\xFF]/.test(v);
         if (!isZeroAuthPublicRoute && !explicitLogoutNow) {
-          const isLegacyTmaApiRoute = cleanApiPath.includes("/api/tma/") && !cleanApiPath.includes("/api/tma/vault/");
-          if (isHeaderSafeStr(sessionToken) && (!isLegacyTmaApiRoute || !sessionToken.startsWith("tp1s."))) {
-            headers["Authorization"] = "Bearer " + sessionToken;
+          let v1KeyringTok = "";
+          let v1DeviceId = "";
+          try {
+            if (window.TelePortKeyring) {
+              if (typeof window.TelePortKeyring.getSessionToken === "function") {
+                v1KeyringTok = String(window.TelePortKeyring.getSessionToken() || "").trim();
+              }
+              if (typeof window.TelePortKeyring.getDeviceId === "function") {
+                v1DeviceId = String(window.TelePortKeyring.getDeviceId() || "").trim();
+              }
+            }
+          } catch (_krHdrErr) {}
+          const effectiveBearer = isHeaderSafeStr(sessionToken)
+            ? sessionToken
+            : (isHeaderSafeStr(v1KeyringTok) ? v1KeyringTok : "");
+          if (effectiveBearer) {
+            headers["Authorization"] = "Bearer " + effectiveBearer;
+          }
+          const explicitV1Session = isHeaderSafeStr(v1KeyringTok) && v1KeyringTok.startsWith("tp1s.")
+            ? v1KeyringTok
+            : (isHeaderSafeStr(sessionToken) && sessionToken.startsWith("tp1s.") ? sessionToken : "");
+          if (explicitV1Session) {
+            headers["X-Teleport-Session"] = explicitV1Session;
+          }
+          if (isHeaderSafeStr(v1DeviceId)) {
+            headers["X-Device-Id"] = v1DeviceId;
           }
           if (isHeaderSafeStr(rawInitData)) headers["X-Telegram-Init-Data"] = rawInitData;
           if (isHeaderSafeStr(rawLaunchToken)) {
@@ -1647,6 +1670,20 @@
                         throw new DOMException("Aborted", "AbortError");
                       }
                       headers["Authorization"] = "Bearer " + sessionToken;
+                      let refreshedV1Tok = "";
+                      try {
+                        if (window.TelePortKeyring && typeof window.TelePortKeyring.getSessionToken === "function") {
+                          refreshedV1Tok = String(window.TelePortKeyring.getSessionToken() || "").trim();
+                        }
+                      } catch (_rvErr) {}
+                      const nextV1Session = isHeaderSafeStr(refreshedV1Tok) && refreshedV1Tok.startsWith("tp1s.")
+                        ? refreshedV1Tok
+                        : (isHeaderSafeStr(sessionToken) && sessionToken.startsWith("tp1s.") ? sessionToken : "");
+                      if (nextV1Session) {
+                        headers["X-Teleport-Session"] = nextV1Session;
+                      } else {
+                        delete headers["X-Teleport-Session"];
+                      }
                       if (isHeaderSafeStr(rawInitData)) {
                         headers["X-Telegram-Init-Data"] = rawInitData;
                       } else {
@@ -1665,6 +1702,28 @@
                     authParsed = JSON.parse(text);
                   } catch (_parseErr) {
                     authParsed = null;
+                  }
+                  if (res.status === 403 && authParsed && typeof authParsed === "object") {
+                    const revokedCode = String(authParsed.error || authParsed.errorCode || "").trim().toUpperCase();
+                    const isRedemptionRoute =
+                      urlStr.includes("/auth/guest-pass") ||
+                      urlStr.includes("/welcome/claim") ||
+                      urlStr.includes("/club-card/claim") ||
+                      urlStr.includes("/live-pairing/open");
+                    const isExplicitRevoke =
+                      !isRedemptionRoute &&
+                      (Boolean(authParsed.device_revoked) ||
+                        revokedCode === "DEVICE_REVOKED" ||
+                        revokedCode === "USER_REVOKED");
+                    if (
+                      isExplicitRevoke &&
+                      window.TelePortKeyring &&
+                      typeof window.TelePortKeyring.handleDeviceRevoked === "function"
+                    ) {
+                      try {
+                        await window.TelePortKeyring.handleDeviceRevoked("api_fetch", revokedCode || "DEVICE_REVOKED");
+                      } catch (_revErr) {}
+                    }
                   }
                   const authResult = (authParsed && typeof authParsed === "object")
                     ? { ...authParsed }

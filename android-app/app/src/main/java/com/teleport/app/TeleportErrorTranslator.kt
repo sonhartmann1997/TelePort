@@ -42,6 +42,7 @@ object TeleportErrorTranslator {
     const val CODE_PROTECT_CONTENT_ENABLED = "PROTECT_CONTENT_ENABLED"
     const val CODE_BOT_MISSING_CHANNEL_ADMIN = "BOT_MISSING_CHANNEL_ADMIN"
     const val CODE_BOOTSTRAP_ALREADY_COMPLETED = "BOOTSTRAP_ALREADY_COMPLETED"
+    const val CODE_BOOTSTRAP_INVITE_KEY_REQUIRED = "BOOTSTRAP_INVITE_KEY_REQUIRED"
     const val CODE_TOFU_ADMIN_KEY_MISMATCH = "TOFU_" + "ADMIN_KEY_MISMATCH"
 
     const val MSG_D1_DAILY_WRITE_LIMIT_EXCEEDED =
@@ -65,14 +66,33 @@ object TeleportErrorTranslator {
         CODE_PROTECT_CONTENT_ENABLED,
         CODE_BOT_MISSING_CHANNEL_ADMIN,
         CODE_BOOTSTRAP_ALREADY_COMPLETED,
+        CODE_BOOTSTRAP_INVITE_KEY_REQUIRED,
         CODE_TOFU_ADMIN_KEY_MISMATCH,
+        "DEVICE_ID_CONFLICT",
+        "TICKET_ALREADY_CONSUMED",
+        "TICKET_EXPIRED",
+        "TMA_INIT_DATA_REPLAYED",
+        "INCOMPLETE_STAGED_ENVELOPES",
+        "INVITE_IN_USE",
+        "INVITE_ALREADY_USED",
+        "INVITE_EXPIRED",
+        "INVITE_BURNED",
+        "INVITE_REVOKED",
+        "INVITE_NOT_FOUND",
+        "CLUB_CARD_NOT_FOUND",
+        "CLUB_CARD_REVOKED",
+        "INVALID_CLAIM_TOKEN",
+        "INVALID_OR_EXPIRED_GUEST_PASS",
+        "GUEST_PASS_BOUND_OTHER_DEVICE",
         "RATE_LIMITED",
         "TOO_MANY_REQUESTS",
         "KEY_VERSION_STALE",
         "VERSION_CONFLICT",
         "CHUNK_SOURCE_MISSING",
         "DEVICE_ID_ALREADY_REVOKED",
+        "DEVICE_OR_USER_REVOKED",
         "DEVICE_REVOKED",
+        "GUEST_PASS_OWNER_REVOKED",
         "USER_REVOKED_OR_INACTIVE",
         "USER_REVOKED",
         "MAX_ACTIVE_DEVICES_REACHED",
@@ -239,6 +259,58 @@ object TeleportErrorTranslator {
                 errorCode = CODE_BOOTSTRAP_ALREADY_COMPLETED,
                 userMessage = MSG_BOOTSTRAP_ALREADY_COMPLETED
             )
+            CODE_BOOTSTRAP_INVITE_KEY_REQUIRED -> TranslatedError(
+                errorCode = CODE_BOOTSTRAP_INVITE_KEY_REQUIRED,
+                userMessage = "Dein Konto ist freigeschaltet, benötigt aber noch deinen Einladungs-Schlüssel (6-stelliger Setup-Studio-Code, Willkommens-Link oder TPKEY1)."
+            )
+            "DEVICE_ID_CONFLICT" -> TranslatedError(
+                errorCode = "DEVICE_ID_CONFLICT",
+                userMessage = "Diese Geräte-ID gehört bereits zu einem anderen Konto. Bitte starte die Kopplung neu — TelePort erzeugt dabei automatisch eine frische Geräte-ID."
+            )
+            "TICKET_ALREADY_CONSUMED", "TICKET_EXPIRED" -> TranslatedError(
+                errorCode = resolvedCode,
+                userMessage = "Dieser Verbindungscode ist abgelaufen oder bereits abgeschlossen. Bitte fordere bei Bedarf einfach einen neuen Code an."
+            )
+            "INVITE_IN_USE" -> TranslatedError(
+                errorCode = "INVITE_IN_USE",
+                userMessage = "Dieser Einladungslink wird gerade kurz auf einem anderen Gerät aktiviert (Sperre max. 90 s). Bitte warte einen Moment und versuche es erneut."
+            )
+            "INVITE_ALREADY_USED" -> TranslatedError(
+                errorCode = "INVITE_ALREADY_USED",
+                userMessage = "Dieser Einladungslink wurde bereits eingelöst. Bitte bitte um einen neuen Link oder nutze den 6-stelligen Live-Code."
+            )
+            "INVITE_EXPIRED" -> TranslatedError(
+                errorCode = "INVITE_EXPIRED",
+                userMessage = "Dieser Einladungslink ist leider abgelaufen. Bitte fordere einen neuen Link an."
+            )
+            "INVITE_BURNED", "INVITE_REVOKED", "CLUB_CARD_REVOKED" -> TranslatedError(
+                errorCode = resolvedCode,
+                userMessage = "Dieser Zugang wurde deaktiviert, gesperrt oder nach zu vielen Fehlversuchen verbrannt."
+            )
+            "INVITE_NOT_FOUND", "CLUB_CARD_NOT_FOUND" -> TranslatedError(
+                errorCode = resolvedCode,
+                userMessage = "Dieser Einladungslink oder diese Clubkarte wurde nicht gefunden. Bitte prüfe den Link."
+            )
+            "INVALID_CLAIM_TOKEN" -> TranslatedError(
+                errorCode = "INVALID_CLAIM_TOKEN",
+                userMessage = "Der Zugangscode stimmt leider nicht. Bitte prüfe alle Zeichen genau."
+            )
+            "INVALID_OR_EXPIRED_GUEST_PASS" -> TranslatedError(
+                errorCode = "INVALID_OR_EXPIRED_GUEST_PASS",
+                userMessage = "Dieser Gastpass ist abgelaufen, ungültig oder wurde widerrufen."
+            )
+            "GUEST_PASS_BOUND_OTHER_DEVICE" -> TranslatedError(
+                errorCode = "GUEST_PASS_BOUND_OTHER_DEVICE",
+                userMessage = "Dieser Gastpass ist bereits an ein anderes Gerät gebunden."
+            )
+            "TMA_INIT_DATA_REPLAYED" -> TranslatedError(
+                errorCode = "TMA_INIT_DATA_REPLAYED",
+                userMessage = "Die Anmeldedaten wurden bereits verarbeitet. Bitte schließe die Ansicht kurz und öffne sie erneut."
+            )
+            "INCOMPLETE_STAGED_ENVELOPES" -> TranslatedError(
+                errorCode = "INCOMPLETE_STAGED_ENVELOPES",
+                userMessage = "Die Schlüssel-Rotation war noch nicht für alle aktiven Geräte vorbereitet. Bitte im Setup Studio fortsetzen."
+            )
             CODE_TOFU_ADMIN_KEY_MISMATCH -> TranslatedError(
                 errorCode = CODE_TOFU_ADMIN_KEY_MISMATCH,
                 userMessage = MSG_TOFU_ADMIN_KEY_MISMATCH
@@ -259,12 +331,15 @@ object TeleportErrorTranslator {
                 errorCode = resolvedCode,
                 userMessage = "Die Mediendatei im Telegram-Speicherkanal wurde nicht gefunden."
             )
-            "DEVICE_REVOKED", "DEVICE_ID_ALREADY_REVOKED", "USER_REVOKED", "USER_REVOKED_OR_INACTIVE" -> TranslatedError(
+            "DEVICE_REVOKED", "DEVICE_ID_ALREADY_REVOKED", "DEVICE_OR_USER_REVOKED", "USER_REVOKED", "USER_REVOKED_OR_INACTIVE", "GUEST_PASS_OWNER_REVOKED" -> TranslatedError(
                 errorCode = resolvedCode,
-                userMessage = if (resolvedCode == "USER_REVOKED_OR_INACTIVE" || resolvedCode == "USER_REVOKED") {
-                    "Dieses Konto wurde gesperrt oder deaktiviert. Bitte im Setup Studio prüfen."
-                } else {
-                    "Dieses Gerät wurde gesperrt oder widerrufen. Bitte über dein Hauptgerät neu koppeln."
+                userMessage = when (resolvedCode) {
+                    "USER_REVOKED_OR_INACTIVE", "USER_REVOKED" ->
+                        "Dieses Konto wurde gesperrt oder deaktiviert. Bitte im Setup Studio prüfen."
+                    "GUEST_PASS_OWNER_REVOKED" ->
+                        "Dieser Gastpass wurde widerrufen. Bitte beim Besitzer nachfragen."
+                    else ->
+                        "Dieses Gerät wurde gesperrt oder widerrufen. Bitte über dein Hauptgerät neu koppeln."
                 }
             )
             "MAX_ACTIVE_DEVICES_REACHED" -> TranslatedError(

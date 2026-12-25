@@ -428,6 +428,7 @@ export interface WatchProgressRecord {
   // Pre-encrypted cache for synchronous keepalive flushes on pagehide/visibilitychange
   pending_encrypted_b64u?: string;
   pending_key_version?: number;
+  pending_revision_id?: number;
 }
 
 export interface WatchlistItemPayload {
@@ -455,6 +456,7 @@ export interface WatchlistRecord {
   idempotency_key: string;
   pending_encrypted_b64u?: string;
   pending_key_version?: number;
+  pending_revision_id?: number;
 }
 
 export interface SyncMetaRecord {
@@ -1788,6 +1790,12 @@ export class TelePortCatalogSyncEngine {
 
     if (this.isLocalZeroWorkerEnvironment()) {
       this.workerReachable = false;
+      let r2OfflineSync: CatalogSyncResult | undefined;
+      if (hasLocalKey && !isFreshWithinCooldown) {
+        try {
+          r2OfflineSync = await this.syncCatalogDelta({ forceFull: this.catalogMap.size === 0 });
+        } catch (_r2Err) {}
+      }
       return {
         ok: true,
         mode: 'local_offline',
@@ -1796,6 +1804,7 @@ export class TelePortCatalogSyncEngine {
         catalogCount: this.catalogMap.size,
         progressCount: this.progressMap.size,
         watchlistCount: this.getActiveWatchlist().length,
+        syncResult: r2OfflineSync,
       };
     }
 
@@ -1847,6 +1856,12 @@ export class TelePortCatalogSyncEngine {
     } else {
       const reachable = await this.probeWorkerReachability();
       if (!reachable) {
+        let r2FallbackSync: CatalogSyncResult | undefined;
+        if (hasLocalKey) {
+          try {
+            r2FallbackSync = await this.syncCatalogDelta({ forceFull: this.catalogMap.size === 0 });
+          } catch (_r2Err) {}
+        }
         return {
           ok: true,
           mode: 'local_offline',
@@ -1855,6 +1870,7 @@ export class TelePortCatalogSyncEngine {
           catalogCount: this.catalogMap.size,
           progressCount: this.progressMap.size,
           watchlistCount: this.getActiveWatchlist().length,
+          syncResult: r2FallbackSync,
         };
       }
     }
@@ -2257,12 +2273,13 @@ export class TelePortCatalogSyncEngine {
       });
     }
 
-    const resolveR2SnapshotPublicOrigin = (): string | null => {
+    const resolveR2SnapshotPublicOrigin = async (): Promise<string | null> => {
+      let liveOrigin: string | null = null;
       if (typeof this.keyring.getR2SnapshotPublicUrl === 'function') {
         const fromKeyring = this.keyring.getR2SnapshotPublicUrl();
-        if (fromKeyring) return fromKeyring;
+        if (fromKeyring) liveOrigin = fromKeyring;
       }
-      if (typeof window !== 'undefined') {
+      if (!liveOrigin && typeof window !== 'undefined') {
         try {
           const st = (
             window as unknown as {
@@ -2270,10 +2287,20 @@ export class TelePortCatalogSyncEngine {
             }
           )._tpServerTgApiConfigState;
           if (st?.r2_snapshot_public_url) {
-            return normalizePublicHttpsOriginUrl(st.r2_snapshot_public_url);
+            liveOrigin = normalizePublicHttpsOriginUrl(st.r2_snapshot_public_url);
           }
         } catch (_e) {}
       }
+      if (liveOrigin) {
+        // Persist R2 origin in IndexedDB meta so cold 0-Worker offline restarts can still fetch signed R2 snapshots
+        void this.setMetaValue('tp_r2_snapshot_public_url', liveOrigin).catch(() => {});
+        return liveOrigin;
+      }
+      try {
+        const persisted = await this.getMetaValue<string>('tp_r2_snapshot_public_url', '');
+        const normPersisted = persisted ? normalizePublicHttpsOriginUrl(persisted) : null;
+        if (normPersisted) return normPersisted;
+      } catch (_mErr) {}
       return null;
     };
 
@@ -2298,7 +2325,7 @@ export class TelePortCatalogSyncEngine {
     // Priority 2: Silent fallback to existing Workers Static-Assets (/assets/tp-snap-manifest.json) / KV snapshot.
     // Priority 3: Standard D1 Delta-Sync (always runs afterwards from snapshot_rev, or from cursorRev on fallback).
     let snapshotApplied = false;
-    const r2BaseOrigin = resolveR2SnapshotPublicOrigin();
+    const r2BaseOrigin = await resolveR2SnapshotPublicOrigin();
     const isColdStartOrEmpty = cursorRev === 0 || Boolean(opts.forceFull) || this.catalogMap.size === 0;
     const R2_LARGE_LAG_MIN_DELTA = 250;
     const shouldCheckR2Snapshot =
@@ -2350,11 +2377,15 @@ export class TelePortCatalogSyncEngine {
               const snapRev = Number(r2Manifest?.snapshot_rev || 0);
               const snapKv = Number(r2Manifest?.key_version || 0);
               const chunks = Array.isArray(r2Manifest?.chunks) ? r2Manifest.chunks : [];
+              const r2EpochId = String(r2Manifest?.db_epoch_id || '').trim();
+              const isR2EpochChange = Boolean(r2EpochId && dbEpochId && r2EpochId !== dbEpochId);
               const revDelta = snapRev - cursorRev;
-              const meetsRevThreshold = isColdStartOrEmpty
-                ? snapRev > cursorRev
-                : revDelta >= R2_LARGE_LAG_MIN_DELTA;
-              // Strict Ed25519 verification + Anti-Rollback (snapshot_rev > local cursorRev)
+              const meetsRevThreshold = isR2EpochChange
+                ? snapRev > 0
+                : isColdStartOrEmpty
+                  ? snapRev > cursorRev
+                  : revDelta >= R2_LARGE_LAG_MIN_DELTA;
+              // Strict Ed25519 verification + Anti-Rollback (snapshot_rev > local cursorRev, or full reset on epoch change)
               if (
                 sigValid &&
                 Number.isSafeInteger(snapRev) &&
@@ -2367,6 +2398,13 @@ export class TelePortCatalogSyncEngine {
                 manifestKeyUsed = new Uint8Array(keyringMap.getKey(snapKv));
                 const expectedChunkPaths = await deriveR2SnapshotPaths(manifestKeyUsed, snapRev);
                 if (expectedChunkPaths.chunkPrefix === r2Manifest.chunk_prefix) {
+                  if (isR2EpochChange) {
+                    await this.handleEpochChangeIfNeeded(r2EpochId);
+                    epochResetOccurred = true;
+                    cursorRev = 0;
+                    cursorId = '';
+                    dbEpochId = r2EpochId;
+                  }
                   let loadedChunks = 0;
                   for (let cIdx = 0; cIdx < chunks.length; cIdx++) {
                     const chunk = chunks[cIdx];
@@ -2555,7 +2593,25 @@ export class TelePortCatalogSyncEngine {
                           signal: opts.signal,
                         });
                   if (!partRes.ok) throw new Error(`SNAPSHOT_PART_HTTP_${partRes.status}`);
-                  const envB64u = (await partRes.text()).trim();
+                  const rawPartBytes = new Uint8Array(await partRes.arrayBuffer());
+                  const expectedSha = String(part.sha256 || '').trim();
+                  if (expectedSha) {
+                    const digestBytes = await sha256(rawPartBytes);
+                    const actualHex = Array.from(digestBytes)
+                      .map((b) => b.toString(16).padStart(2, '0'))
+                      .join('');
+                    const actualB64u = bytesToBase64Url(digestBytes);
+                    if (
+                      expectedSha.toLowerCase() !== actualHex &&
+                      expectedSha !== actualB64u
+                    ) {
+                      throw new Error(`SNAPSHOT_PART_SHA256_MISMATCH:${part.file}`);
+                    }
+                  }
+                  const envB64u =
+                    rawPartBytes.byteLength > 0 && rawPartBytes[0] === 0x02
+                      ? bytesToBase64Url(rawPartBytes)
+                      : new TextDecoder().decode(rawPartBytes).trim();
                   const aadV2 = `v2|catalog_snapshot|part:${pIdx + 1}|${snapKv}|${snapRev}`;
                   const itemsJson = await decryptGcmV2Envelope(
                     envB64u,
@@ -3231,17 +3287,18 @@ export class TelePortCatalogSyncEngine {
       return finalResult;
     } catch (err) {
       this.workerReachable = false;
+      const r2AppliedOffline = snapshotApplied && totalUpserted > 0;
       this.emitSyncProgress({
         active: false,
-        phase: 'offline',
+        phase: r2AppliedOffline ? 'done' : 'offline',
         loadedCount: this.catalogMap.size,
         upsertedInRun: totalUpserted,
         currentRev: cursorRev,
-        headRev: lastHeadRev,
-        percent: 0,
+        headRev: Math.max(lastHeadRev, cursorRev),
+        percent: r2AppliedOffline ? 100 : 0,
         isInitialSync,
       });
-      return {
+      const offlineResult: CatalogSyncResult = {
         ok: true,
         offline: true,
         notModified: false,
@@ -3252,8 +3309,13 @@ export class TelePortCatalogSyncEngine {
         totalLocal: this.catalogMap.size,
         cursorRev,
         cursorId,
+        headRev: Math.max(lastHeadRev, cursorRev),
         error: err instanceof Error ? err.message : 'Offline',
       };
+      if (r2AppliedOffline) {
+        this.dispatchCatalogSyncedEvent(offlineResult);
+      }
+      return offlineResult;
     }
   }
 
@@ -3730,7 +3792,7 @@ export class TelePortCatalogSyncEngine {
         try {
           keyBytes = this.keyring.getLiveAppKey(kv).keyBytes;
         } catch (_missingKey) {
-          await this.keyring.refreshSelfEnvelopes();
+          await this.keyring.refreshSelfEnvelopes({ force: true });
           keyBytes = this.keyring.getLiveAppKey(kv).keyBytes;
         }
 
@@ -4005,6 +4067,7 @@ export class TelePortCatalogSyncEngine {
           BUCKET_SIZE_USER_STATE
         );
         record.pending_key_version = kv;
+        record.pending_revision_id = nextRev;
       } catch (_encErr) {
         // Will encrypt on demand during sync
       }
@@ -4208,13 +4271,19 @@ export class TelePortCatalogSyncEngine {
 
     for (const rec of this.progressMap.values()) {
       if (!rec.dirty) continue;
-      if (rec.pending_encrypted_b64u && rec.pending_key_version) {
+      const expectedNextRev = Number(rec.revision_id || 0) + 1;
+      if (
+        rec.pending_encrypted_b64u &&
+        rec.pending_key_version &&
+        rec.pending_revision_id === expectedNextRev
+      ) {
         const body = JSON.stringify({
           profile_id: rec.profile_id,
           media_id: rec.media_id,
           season: rec.season,
           episode: rec.episode,
           base_revision_id: rec.revision_id,
+          expected_revision_id: rec.revision_id,
           key_version: rec.pending_key_version,
           encrypted_state_b64u: rec.pending_encrypted_b64u,
           updated_at: rec.updated_at,
@@ -4240,11 +4309,17 @@ export class TelePortCatalogSyncEngine {
 
     for (const wl of this.watchlistMap.values()) {
       if (!wl.dirty) continue;
-      if (wl.pending_encrypted_b64u && wl.pending_key_version) {
+      const expectedNextRev = Number(wl.revision_id || 0) + 1;
+      if (
+        wl.pending_encrypted_b64u &&
+        wl.pending_key_version &&
+        wl.pending_revision_id === expectedNextRev
+      ) {
         const body = JSON.stringify({
           profile_id: wl.profile_id,
           media_id: wl.media_id,
           base_revision_id: wl.revision_id,
+          expected_revision_id: wl.revision_id,
           key_version: wl.pending_key_version,
           is_deleted: wl.is_deleted,
           encrypted_item_b64u: wl.pending_encrypted_b64u,
@@ -4389,6 +4464,9 @@ export class TelePortCatalogSyncEngine {
         // Während des Netzwerklaufs wurde lokal ein neuerer Fortschritt gespeichert -> niemals überschreiben!
         latest.revision_id = Math.max(latest.revision_id, newRevisionId);
         latest.dirty = true;
+        latest.pending_encrypted_b64u = undefined;
+        latest.pending_key_version = undefined;
+        latest.pending_revision_id = undefined;
         this.progressMap.set(latest.progress_key, latest);
         await this.storage.put(CATALOG_IDB_STORES.WATCH_PROGRESS, latest);
         if (!opts.keepalive && conflictDepth < 2) {
@@ -4403,6 +4481,7 @@ export class TelePortCatalogSyncEngine {
       target.dirty = false;
       target.pending_encrypted_b64u = undefined;
       target.pending_key_version = undefined;
+      target.pending_revision_id = undefined;
       this.progressMap.set(target.progress_key, target);
       await this.storage.put(CATALOG_IDB_STORES.WATCH_PROGRESS, target);
       return true;
@@ -4410,7 +4489,7 @@ export class TelePortCatalogSyncEngine {
 
     // 409 KEY_VERSION_STALE -> Refresh envelopes and re-encrypt with updated key_version + AAD
     if (res.status === 409 && data?.error === 'KEY_VERSION_STALE' && conflictDepth < 2) {
-      await this.keyring.refreshSelfEnvelopes().catch(() => false);
+      await this.keyring.refreshSelfEnvelopes({ force: true }).catch(() => false);
       const latest = this.progressMap.get(currentRecord.progress_key) || currentRecord;
       const minServerKv = Number(
         (data as { min_write_key_version?: number; current_key_version?: number })
@@ -4421,6 +4500,9 @@ export class TelePortCatalogSyncEngine {
       if (Number.isInteger(minServerKv) && minServerKv > latest.key_version) {
         latest.key_version = minServerKv;
       }
+      latest.pending_encrypted_b64u = undefined;
+      latest.pending_key_version = undefined;
+      latest.pending_revision_id = undefined;
       latest.idempotency_key = generateIdempotencyKey();
       return this._executeSingleWatchProgressSync(latest, opts, conflictDepth + 1);
     }
@@ -4473,6 +4555,8 @@ export class TelePortCatalogSyncEngine {
             latestAfterDecrypt.key_version = Number(serverRow.key_version || kv);
             latestAfterDecrypt.dirty = false;
             latestAfterDecrypt.pending_encrypted_b64u = undefined;
+            latestAfterDecrypt.pending_key_version = undefined;
+            latestAfterDecrypt.pending_revision_id = undefined;
             this.progressMap.set(latestAfterDecrypt.progress_key, latestAfterDecrypt);
             await this.storage.put(CATALOG_IDB_STORES.WATCH_PROGRESS, latestAfterDecrypt);
             return true;
@@ -4480,6 +4564,9 @@ export class TelePortCatalogSyncEngine {
 
           // Local wins LWW -> rebase base_revision_id onto serverRow.revision_id and retry
           latestAfterDecrypt.revision_id = Number(serverRow.revision_id);
+          latestAfterDecrypt.pending_encrypted_b64u = undefined;
+          latestAfterDecrypt.pending_key_version = undefined;
+          latestAfterDecrypt.pending_revision_id = undefined;
           latestAfterDecrypt.idempotency_key = generateIdempotencyKey();
           return this._executeSingleWatchProgressSync(latestAfterDecrypt, opts, conflictDepth + 1);
         } catch (_mergeErr) {
@@ -4487,6 +4574,9 @@ export class TelePortCatalogSyncEngine {
         }
       } else if (typeof data.server_revision_id === 'number') {
         latest.revision_id = data.server_revision_id;
+        latest.pending_encrypted_b64u = undefined;
+        latest.pending_key_version = undefined;
+        latest.pending_revision_id = undefined;
         latest.idempotency_key = generateIdempotencyKey();
         return this._executeSingleWatchProgressSync(latest, opts, conflictDepth + 1);
       }
@@ -4611,6 +4701,7 @@ export class TelePortCatalogSyncEngine {
           BUCKET_SIZE_USER_STATE
         );
         record.pending_key_version = kv;
+        record.pending_revision_id = nextRev;
       } catch (_encErr) {}
     }
 
@@ -4788,6 +4879,9 @@ export class TelePortCatalogSyncEngine {
         // Während des Netzwerklaufs wurde lokal ein neuerer Watchlist-Stand gespeichert -> niemals überschreiben!
         latest.revision_id = Math.max(latest.revision_id, newRevisionId);
         latest.dirty = true;
+        latest.pending_encrypted_b64u = undefined;
+        latest.pending_key_version = undefined;
+        latest.pending_revision_id = undefined;
         this.watchlistMap.set(latest.watchlist_key, latest);
         await this.storage.put(CATALOG_IDB_STORES.WATCHLIST, latest);
         if (!opts.keepalive && conflictDepth < 2) {
@@ -4802,6 +4896,7 @@ export class TelePortCatalogSyncEngine {
       target.dirty = false;
       target.pending_encrypted_b64u = undefined;
       target.pending_key_version = undefined;
+      target.pending_revision_id = undefined;
       this.watchlistMap.set(target.watchlist_key, target);
       await this.storage.put(CATALOG_IDB_STORES.WATCHLIST, target);
       return true;
@@ -4809,7 +4904,7 @@ export class TelePortCatalogSyncEngine {
 
     // 409 KEY_VERSION_STALE -> Refresh envelopes and re-encrypt with updated key_version + AAD
     if (res.status === 409 && data?.error === 'KEY_VERSION_STALE' && conflictDepth < 2) {
-      await this.keyring.refreshSelfEnvelopes().catch(() => false);
+      await this.keyring.refreshSelfEnvelopes({ force: true }).catch(() => false);
       const latest = this.watchlistMap.get(currentRecord.watchlist_key) || currentRecord;
       const minServerKv = Number(
         (data as { min_write_key_version?: number; current_key_version?: number })
@@ -4820,6 +4915,9 @@ export class TelePortCatalogSyncEngine {
       if (Number.isInteger(minServerKv) && minServerKv > latest.key_version) {
         latest.key_version = minServerKv;
       }
+      latest.pending_encrypted_b64u = undefined;
+      latest.pending_key_version = undefined;
+      latest.pending_revision_id = undefined;
       latest.idempotency_key = generateIdempotencyKey();
       return this._executeSingleWatchlistSync(latest, opts, conflictDepth + 1);
     }
@@ -4868,6 +4966,8 @@ export class TelePortCatalogSyncEngine {
             latestAfterDecrypt.key_version = Number(serverRow.key_version || kv);
             latestAfterDecrypt.dirty = false;
             latestAfterDecrypt.pending_encrypted_b64u = undefined;
+            latestAfterDecrypt.pending_key_version = undefined;
+            latestAfterDecrypt.pending_revision_id = undefined;
             this.watchlistMap.set(latestAfterDecrypt.watchlist_key, latestAfterDecrypt);
             await this.storage.put(CATALOG_IDB_STORES.WATCHLIST, latestAfterDecrypt);
             this.emitWatchlistUpdatedEvent();
@@ -4875,6 +4975,9 @@ export class TelePortCatalogSyncEngine {
           }
 
           latestAfterDecrypt.revision_id = Number(serverRow.revision_id);
+          latestAfterDecrypt.pending_encrypted_b64u = undefined;
+          latestAfterDecrypt.pending_key_version = undefined;
+          latestAfterDecrypt.pending_revision_id = undefined;
           latestAfterDecrypt.idempotency_key = generateIdempotencyKey();
           return this._executeSingleWatchlistSync(latestAfterDecrypt, opts, conflictDepth + 1);
         } catch (_mergeErr) {
@@ -4882,6 +4985,9 @@ export class TelePortCatalogSyncEngine {
         }
       } else if (typeof data.server_revision_id === 'number') {
         latest.revision_id = data.server_revision_id;
+        latest.pending_encrypted_b64u = undefined;
+        latest.pending_key_version = undefined;
+        latest.pending_revision_id = undefined;
         latest.idempotency_key = generateIdempotencyKey();
         return this._executeSingleWatchlistSync(latest, opts, conflictDepth + 1);
       }

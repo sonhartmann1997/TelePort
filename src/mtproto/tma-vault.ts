@@ -1038,22 +1038,89 @@ function isLoggedInWithoutFilmKeyVaultGuard(): boolean {
   return false;
 }
 
-function buildAuthHeaders(path = ""): Record<string, string> {
+function assertSameOriginWorkerUrl(path: string): void {
+  const raw = String(path || "").trim();
+  if (!raw) {
+    const err: any = new Error("CROSS_ORIGIN_FORBIDDEN: Leere Worker-URL.");
+    err.code = "CROSS_ORIGIN_FORBIDDEN";
+    throw err;
+  }
+  if (raw.startsWith("//")) {
+    const err: any = new Error("CROSS_ORIGIN_FORBIDDEN: Protokoll-relative Fremd-URL blockiert.");
+    err.code = "CROSS_ORIGIN_FORBIDDEN";
+    throw err;
+  }
+  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(raw)) {
+    const baseOrigin =
+      typeof window !== "undefined" && window.location && window.location.origin
+        ? window.location.origin
+        : "";
+    if (!baseOrigin) {
+      const err: any = new Error("CROSS_ORIGIN_FORBIDDEN: Absolute Worker-URL ohne Origin blockiert.");
+      err.code = "CROSS_ORIGIN_FORBIDDEN";
+      throw err;
+    }
+    let parsedOrigin = "";
+    try {
+      parsedOrigin = new URL(raw).origin;
+    } catch (_urlErr) {
+      const err: any = new Error("CROSS_ORIGIN_FORBIDDEN: Ungültige Worker-URL.");
+      err.code = "CROSS_ORIGIN_FORBIDDEN";
+      throw err;
+    }
+    if (parsedOrigin !== baseOrigin) {
+      const err: any = new Error(`CROSS_ORIGIN_FORBIDDEN: Fremde Origin blockiert (${parsedOrigin}).`);
+      err.code = "CROSS_ORIGIN_FORBIDDEN";
+      throw err;
+    }
+  }
+}
+
+function isVaultExplicitLogoutActive(): boolean {
+  try {
+    const win = window as any;
+    if (win.TelePortKeyring && typeof win.TelePortKeyring.isExplicitLogoutActive === "function") {
+      if (win.TelePortKeyring.isExplicitLogoutActive()) return true;
+    }
+    if (typeof win.isExplicitLogoutActiveClient === "function" && win.isExplicitLogoutActiveClient()) {
+      return true;
+    }
+  } catch (_e) {}
+  return false;
+}
+
+function buildAuthHeaders(
+  path = "",
+  opts: { omitInitDataIfKeyringManaged?: boolean } = {}
+): Record<string, string> {
   const headers: Record<string, string> = { Accept: "application/json" };
+  if (isVaultExplicitLogoutActive()) {
+    return headers;
+  }
   try {
     const win = window as any;
     const isLegacyTmaRoute = String(path || "").startsWith("/api/tma/") && !String(path || "").startsWith("/api/tma/vault/");
     const legacyTokRaw = String(win.__TMA_SESSION_TOKEN__ || localStorage.getItem("tma_session_token") || "").trim();
     const legacyTok = legacyTokRaw && !legacyTokRaw.startsWith("tp1s.") ? legacyTokRaw : "";
+    const keyringTok =
+      win.TelePortKeyring && typeof win.TelePortKeyring.getSessionToken === "function"
+        ? String(win.TelePortKeyring.getSessionToken() || "").trim()
+        : "";
     const v1Tok = String(
+      keyringTok ||
       localStorage.getItem("tp_v1_session_token") ||
       localStorage.getItem("tp_v1_session") ||
       ""
     ).trim();
-    const token = isLegacyTmaRoute ? legacyTok : (v1Tok || legacyTok);
+    const token = isLegacyTmaRoute ? (legacyTok || v1Tok) : (v1Tok || legacyTok);
     if (token) headers["Authorization"] = "Bearer " + token;
-    const initData = win.Telegram?.WebApp?.initData || "";
-    if (initData) headers["X-Telegram-Init-Data"] = initData;
+    if (v1Tok && v1Tok.startsWith("tp1s.")) {
+      headers["X-Teleport-Session"] = v1Tok;
+    }
+    if (!opts.omitInitDataIfKeyringManaged && !v1Tok) {
+      const initData = win.Telegram?.WebApp?.initData || "";
+      if (initData) headers["X-Telegram-Init-Data"] = initData;
+    }
   } catch (_e) {}
   return headers;
 }
@@ -1250,10 +1317,15 @@ async function fetchWorkerJsonWithAuth(
   init: RequestInit = {},
   timeoutMs = WORKER_FETCH_TIMEOUT_MS
 ): Promise<any> {
+  assertSameOriginWorkerUrl(path);
   const win = window as any;
-  const mergedHeaders: Record<string, string> = {
-    ...buildAuthHeaders(path),
-    ...((init.headers as Record<string, string>) || {})
+  const hasKeyringFetch = Boolean(
+    win.TelePortKeyring && typeof win.TelePortKeyring.fetchWithKeyringAuth === "function"
+  );
+  const callerHeaders = (init.headers as Record<string, string>) || {};
+  const keyringManagedHeaders: Record<string, string> = {
+    ...buildAuthHeaders(path, { omitInitDataIfKeyringManaged: hasKeyringFetch }),
+    ...callerHeaders
   };
 
   const callerSignal = init.signal;
@@ -1281,17 +1353,17 @@ async function fetchWorkerJsonWithAuth(
         }, timeoutMs)
       : null;
 
-  const effectiveInit: RequestInit = {
+  const keyringInit: RequestInit = {
     ...init,
-    headers: mergedHeaders,
+    headers: keyringManagedHeaders,
     signal: timeoutCtrl.signal
   };
 
   try {
     // Bevorzuge TelePortKeyring.fetchWithKeyringAuth (Ed25519 + Session-Refresh + X-Device-Id)
-    if (win.TelePortKeyring && typeof win.TelePortKeyring.fetchWithKeyringAuth === "function") {
+    if (hasKeyringFetch) {
       try {
-        const krRes: Response = await win.TelePortKeyring.fetchWithKeyringAuth(path, effectiveInit);
+        const krRes: Response = await win.TelePortKeyring.fetchWithKeyringAuth(path, keyringInit);
         return await normalizeWorkerHttpResponse(krRes);
       } catch (krErr: any) {
         if (timedOut) {
@@ -1300,17 +1372,34 @@ async function fetchWorkerJsonWithAuth(
           timeoutErr.code = "NETWORK_TIMEOUT";
           throw timeoutErr;
         }
-        // Bei echtem Netzwerk-/Offline- oder Abort-Fehler nicht doppelt über Fallback-Fetch anfragen
-        if (krErr instanceof TypeError || krErr?.name === "AbortError") {
+        // Bei Sicherheits-/Origin-, Netzwerk-/Offline- oder Abort-Fehler niemals auf Fallback-Fetch durchfallen
+        const errMsg = String(krErr?.message || "").toUpperCase();
+        if (
+          krErr instanceof TypeError ||
+          krErr?.name === "AbortError" ||
+          krErr?.name === "TeleportSecurityError" ||
+          krErr?.code === "CROSS_ORIGIN_FORBIDDEN" ||
+          errMsg.includes("CROSS_ORIGIN") ||
+          errMsg.includes("SECURITY")
+        ) {
           throw krErr;
         }
         // Nur bei Keyring-Laufzeitfehler auf Standard-Fetch zurückfallen
       }
     }
 
+    const fallbackInit: RequestInit = {
+      ...init,
+      headers: {
+        ...buildAuthHeaders(path),
+        ...callerHeaders
+      },
+      signal: timeoutCtrl.signal
+    };
+
     if (typeof win.apiFetchJson === "function") {
       try {
-        return await win.apiFetchJson(path, effectiveInit);
+        return await win.apiFetchJson(path, fallbackInit);
       } catch (apiErr: any) {
         if (timedOut) {
           const timeoutErr: any = new Error(`Worker-Anfrage Timeout (${path})`);
@@ -1341,7 +1430,7 @@ async function fetchWorkerJsonWithAuth(
     }
 
     const httpRes = await fetch(path, {
-      ...effectiveInit,
+      ...fallbackInit,
       credentials: "same-origin"
     });
     return await normalizeWorkerHttpResponse(httpRes);
@@ -3178,6 +3267,12 @@ function sanitizeTelegramBotStartUrl(rawUrl: string | undefined, botUsername?: s
   return "";
 }
 
+let _pendingBotStartedProbeUntilMs = 0;
+
+function armBotStartedProbeWindow(windowMs = 90_000): void {
+  _pendingBotStartedProbeUntilMs = Math.max(_pendingBotStartedProbeUntilMs, Date.now() + windowMs);
+}
+
 function showBotChatNotStartedDialog(
   botStartUrl: string,
   botUsername?: string,
@@ -3279,6 +3374,7 @@ function showBotChatNotStartedDialog(
   const triggerRetry = () => {
     if (returnTriggered) return;
     returnTriggered = true;
+    armBotStartedProbeWindow(90_000);
     closeModal();
     if (typeof onRetryPlay === "function") {
       onRetryPlay();
@@ -3296,6 +3392,7 @@ function showBotChatNotStartedDialog(
   };
 
   const armAutoResumeOnReturn = () => {
+    armBotStartedProbeWindow(90_000);
     if (typeof onRetryPlay !== "function") {
       setTimeout(closeModal, 120);
       return;
@@ -3753,17 +3850,22 @@ async function requestWorkerChunkDeliveryWithRetry(bodyPayload: Record<string, a
   let deliveryTargetSynced = false;
 
   for (let attempt = 0; attempt < 3; attempt++) {
+    const effectiveBody =
+      Date.now() < _pendingBotStartedProbeUntilMs && bodyPayload.probe_started !== true
+        ? { ...bodyPayload, probe_started: true }
+        : bodyPayload;
     try {
       lastResponse = await fetchWorkerJsonWithAuth("/api/stream/request-chunk", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(bodyPayload)
+        body: JSON.stringify(effectiveBody)
       });
     } catch (_workerOfflineErr) {
       return null;
     }
 
     if (lastResponse && lastResponse.ok && lastResponse.correlation_tag) {
+      _pendingBotStartedProbeUntilMs = 0;
       return lastResponse;
     }
 
@@ -3775,11 +3877,18 @@ async function requestWorkerChunkDeliveryWithRetry(bodyPayload: Record<string, a
     ) {
       deliveryTargetSynced = true;
       try {
-        const regRes = await fetchWorkerJsonWithAuth("/api/devices/self/delivery-target", {
+        let regRes = await fetchWorkerJsonWithAuth("/api/devices/self/delivery-target", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ delivery_tg_id: String(bodyPayload.target_chat_id) })
         });
+        if (regRes?.error === "GUEST_ACCESS_FORBIDDEN") {
+          regRes = await fetchWorkerJsonWithAuth("/api/guest-pass/self/delivery-target", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ delivery_tg_id: String(bodyPayload.target_chat_id) })
+          });
+        }
         if (regRes && regRes.ok) {
           continue;
         }
@@ -3907,6 +4016,17 @@ export async function ensureChunkMessageResolved(
         botStartErr.bot_start_url = safeStartUrl;
         botStartErr.bot_username = botUser;
         throw botStartErr;
+      }
+      const raw403Code = String(workerResponse?.error || "").trim().toUpperCase();
+      if (raw403Code === "DEVICE_REVOKED" || raw403Code === "SHADOW_QUARANTINE") {
+        const revokedErr: any = new Error(
+          raw403Code === "DEVICE_REVOKED"
+            ? "Dieses Gerät wurde gesperrt oder entfernt. Bitte kopple das Gerät in deinem Konto neu."
+            : "Dieser Zugang befindet sich in Quarantäne. Bitte wende dich an den Administrator."
+        );
+        revokedErr.code = raw403Code;
+        revokedErr.httpStatus = 403;
+        throw revokedErr;
       }
     }
 

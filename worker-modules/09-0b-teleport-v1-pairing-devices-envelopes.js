@@ -402,7 +402,10 @@
       );
     }
 
-    // Atomares Device-Revoke + 30d-Churn-Limit + Envelope-Löschung in EINER D1-Transaktion
+    if (typeof tpV14EnsureAdditiveSchema === "function") {
+      await tpV14EnsureAdditiveSchema(rawDb);
+    }
+    // Atomares Device-Revoke + 30d-Churn-Limit + vollständiger Wipe aller Envelopes/Sessions/Chunks/Tombstones in EINER D1-Transaktion
     const revokeTx = await tpV1RunD1BatchWithRetry(rawDb, [
       rawDb
         .prepare(
@@ -412,6 +415,36 @@
       rawDb
         .prepare(
           "DELETE FROM key_envelopes WHERE user_hash = ?1 AND device_id = ?2 AND EXISTS (SELECT 1 FROM user_devices WHERE user_hash = ?1 AND device_id = ?2 AND revoked_at = ?3)"
+        )
+        .bind(caller.user_hash, targetDeviceId, now),
+      rawDb
+        .prepare(
+          "DELETE FROM curator_key_envelopes WHERE user_hash = ?1 AND device_id = ?2 AND EXISTS (SELECT 1 FROM user_devices WHERE user_hash = ?1 AND device_id = ?2 AND revoked_at = ?3)"
+        )
+        .bind(caller.user_hash, targetDeviceId, now),
+      rawDb
+        .prepare(
+          "UPDATE pairing_sessions SET status = 'expired', wrapped_app_keys_b64u = '', wrapped_user_key_b64u = '', wrapped_byo_tg_api_b64u = '' WHERE ((user_hash = ?1 AND (device_id = ?2 OR phone_device_id = ?2)) OR device_id = ?2) AND status != 'expired' AND EXISTS (SELECT 1 FROM user_devices WHERE user_hash = ?1 AND device_id = ?2 AND revoked_at = ?3)"
+        )
+        .bind(caller.user_hash, targetDeviceId, now),
+      rawDb
+        .prepare(
+          "UPDATE welcome_envelopes SET status = 'revoked', envelope_b64u = '', claim_lock_until_ms = 0 WHERE claimed_by_device_id = ?2 AND status = 'claimed_lock' AND EXISTS (SELECT 1 FROM user_devices WHERE user_hash = ?1 AND device_id = ?2 AND revoked_at = ?3)"
+        )
+        .bind(caller.user_hash, targetDeviceId, now),
+      rawDb
+        .prepare(
+          "UPDATE live_pairing_tickets SET status = 'expired', wrapped_welcome_b64u = '' WHERE device_id = ?2 AND status IN ('waiting', 'approved') AND EXISTS (SELECT 1 FROM user_devices WHERE user_hash = ?1 AND device_id = ?2 AND revoked_at = ?3)"
+        )
+        .bind(caller.user_hash, targetDeviceId, now),
+      rawDb
+        .prepare(
+          "DELETE FROM active_delivery_chunks WHERE user_hash = ?1 AND device_id = ?2 AND EXISTS (SELECT 1 FROM user_devices WHERE user_hash = ?1 AND device_id = ?2 AND revoked_at = ?3)"
+        )
+        .bind(caller.user_hash, targetDeviceId, now),
+      rawDb
+        .prepare(
+          "INSERT OR IGNORE INTO device_revocations (device_id, user_hash, revoked_by_seq, revoked_at) SELECT ?2, ?1, COALESCE((SELECT MAX(revoked_by_seq) FROM device_revocations), 0) + 1, ?3 WHERE EXISTS (SELECT 1 FROM user_devices WHERE user_hash = ?1 AND device_id = ?2 AND revoked_at = ?3)"
         )
         .bind(caller.user_hash, targetDeviceId, now),
     ]);
@@ -441,8 +474,8 @@
       );
     }
 
-    if (typeof tpV14RecordDeviceRevocation === "function") {
-      await tpV14RecordDeviceRevocation(rawDb, caller.user_hash, targetDeviceId, now);
+    if (typeof tpV14InvalidateDeviceRevocationCache === "function") {
+      tpV14InvalidateDeviceRevocationCache(targetDeviceId);
     }
     if (typeof tpV1InvalidateCatalogKeyVipCache === "function") {
       tpV1InvalidateCatalogKeyVipCache(rawDb, caller.user_hash);
@@ -836,6 +869,9 @@
       }
 
       const now = Date.now();
+      if (status === "revoked" && typeof tpV14EnsureAdditiveSchema === "function") {
+        await tpV14EnsureAdditiveSchema(rawDb);
+      }
       const stmts = [
         rawDb
           .prepare(
@@ -850,17 +886,44 @@
               "UPDATE user_devices SET revoked_at = ?1, revoked_by_admin = 1 WHERE user_hash = ?2 AND revoked_at IS NULL"
             )
             .bind(now, userHash),
-          rawDb.prepare("DELETE FROM key_envelopes WHERE user_hash = ?1").bind(userHash),
           rawDb
             .prepare(
-              "UPDATE pairing_sessions SET status = 'expired', wrapped_app_keys_b64u = '', wrapped_user_key_b64u = '' WHERE user_hash = ?1 AND status != 'expired'"
+              "INSERT OR IGNORE INTO device_revocations (device_id, user_hash, revoked_by_seq, revoked_at) SELECT d.device_id, d.user_hash, COALESCE((SELECT MAX(revoked_by_seq) FROM device_revocations), 0) + 1, ?2 FROM user_devices d WHERE d.user_hash = ?1"
             )
-            .bind(userHash)
+            .bind(userHash, now),
+          rawDb.prepare("DELETE FROM key_envelopes WHERE user_hash = ?1").bind(userHash),
+          rawDb.prepare("DELETE FROM curator_key_envelopes WHERE user_hash = ?1").bind(userHash),
+          rawDb
+            .prepare(
+              "UPDATE pairing_sessions SET status = 'expired', wrapped_app_keys_b64u = '', wrapped_user_key_b64u = '', wrapped_byo_tg_api_b64u = '' WHERE (user_hash = ?1 OR device_id IN (SELECT device_id FROM user_devices WHERE user_hash = ?1) OR phone_device_id IN (SELECT device_id FROM user_devices WHERE user_hash = ?1)) AND status != 'expired'"
+            )
+            .bind(userHash),
+          rawDb
+            .prepare(
+              "UPDATE guest_passes SET is_revoked = 1, wrapped_readonly_app_key_b64u = '' WHERE owner_user_hash = ?1 AND is_revoked = 0"
+            )
+            .bind(userHash),
+          rawDb
+            .prepare(
+              "UPDATE club_cards SET status = 'revoked', envelope_b64u = '' WHERE user_hash = ?1 AND status != 'revoked'"
+            )
+            .bind(userHash),
+          rawDb
+            .prepare(
+              "UPDATE welcome_envelopes SET status = 'revoked', envelope_b64u = '', claim_lock_until_ms = 0 WHERE (target_user_hash = ?1 OR claimed_by_device_id IN (SELECT device_id FROM user_devices WHERE user_hash = ?1)) AND status IN ('pending', 'claimed_lock')"
+            )
+            .bind(userHash),
+          rawDb
+            .prepare(
+              "UPDATE live_pairing_tickets SET status = 'expired', wrapped_welcome_b64u = '' WHERE (target_user_hash = ?1 OR device_id IN (SELECT device_id FROM user_devices WHERE user_hash = ?1)) AND status IN ('waiting', 'approved')"
+            )
+            .bind(userHash),
+          rawDb.prepare("DELETE FROM active_delivery_chunks WHERE user_hash = ?1").bind(userHash)
         );
       }
-      await d1BatchChunked(rawDb, stmts);
-      if (status === "revoked" && typeof tpV14RecordUserRevocations === "function") {
-        await tpV14RecordUserRevocations(rawDb, userHash, now);
+      await tpV1RunD1BatchWithRetry(rawDb, stmts);
+      if (status === "revoked" && typeof tpV14InvalidateDeviceRevocationCache === "function") {
+        tpV14InvalidateDeviceRevocationCache();
       }
       if (typeof tpV1InvalidateCatalogKeyVipCache === "function") {
         tpV1InvalidateCatalogKeyVipCache(rawDb, userHash);
@@ -890,6 +953,9 @@
           400
         );
       }
+      if (typeof tpV14EnsureAdditiveSchema === "function") {
+        await tpV14EnsureAdditiveSchema(rawDb);
+      }
       const now = Date.now();
       const stmts = [
         rawDb
@@ -901,14 +967,35 @@
           .prepare("DELETE FROM key_envelopes WHERE user_hash = ?1 AND device_id = ?2")
           .bind(userHash, deviceId),
         rawDb
+          .prepare("DELETE FROM curator_key_envelopes WHERE user_hash = ?1 AND device_id = ?2")
+          .bind(userHash, deviceId),
+        rawDb
           .prepare(
-            "UPDATE pairing_sessions SET status = 'expired', wrapped_app_keys_b64u = '', wrapped_user_key_b64u = '' WHERE user_hash = ?1 AND device_id = ?2 AND status != 'expired'"
+            "UPDATE pairing_sessions SET status = 'expired', wrapped_app_keys_b64u = '', wrapped_user_key_b64u = '', wrapped_byo_tg_api_b64u = '' WHERE ((user_hash = ?1 AND (device_id = ?2 OR phone_device_id = ?2)) OR device_id = ?2) AND status != 'expired'"
           )
           .bind(userHash, deviceId),
+        rawDb
+          .prepare(
+            "UPDATE welcome_envelopes SET status = 'revoked', envelope_b64u = '', claim_lock_until_ms = 0 WHERE claimed_by_device_id = ?1 AND status = 'claimed_lock'"
+          )
+          .bind(deviceId),
+        rawDb
+          .prepare(
+            "UPDATE live_pairing_tickets SET status = 'expired', wrapped_welcome_b64u = '' WHERE device_id = ?1 AND status IN ('waiting', 'approved')"
+          )
+          .bind(deviceId),
+        rawDb
+          .prepare("DELETE FROM active_delivery_chunks WHERE user_hash = ?1 AND device_id = ?2")
+          .bind(userHash, deviceId),
+        rawDb
+          .prepare(
+            "INSERT OR IGNORE INTO device_revocations (device_id, user_hash, revoked_by_seq, revoked_at) VALUES (?1, ?2, COALESCE((SELECT MAX(revoked_by_seq) FROM device_revocations), 0) + 1, ?3)"
+          )
+          .bind(deviceId, userHash, now),
       ];
-      await d1BatchChunked(rawDb, stmts);
-      if (typeof tpV14RecordDeviceRevocation === "function") {
-        await tpV14RecordDeviceRevocation(rawDb, userHash, deviceId, now);
+      await tpV1RunD1BatchWithRetry(rawDb, stmts);
+      if (typeof tpV14InvalidateDeviceRevocationCache === "function") {
+        tpV14InvalidateDeviceRevocationCache(deviceId);
       }
       if (typeof tpV1InvalidateCatalogKeyVipCache === "function") {
         tpV1InvalidateCatalogKeyVipCache(rawDb, userHash);
@@ -935,6 +1022,9 @@
           { ok: false, error: "ENVELOPES_ARRAY_REQUIRED" },
           400
         );
+      }
+      if (typeof tpV14EnsureAdditiveSchema === "function") {
+        await tpV14EnsureAdditiveSchema(rawDb);
       }
       const now = Date.now();
       const stmts = [];
@@ -976,7 +1066,7 @@
         stmts.push(
           rawDb
             .prepare(
-              "INSERT INTO key_envelopes (user_hash, device_id, key_version, status, wrapped_app_key_b64u, updated_at, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) ON CONFLICT(user_hash, device_id, key_version) DO UPDATE SET status = excluded.status, wrapped_app_key_b64u = excluded.wrapped_app_key_b64u, updated_at = excluded.updated_at"
+              "INSERT INTO key_envelopes (user_hash, device_id, key_version, status, wrapped_app_key_b64u, updated_at, created_at) SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7 WHERE EXISTS (SELECT 1 FROM user_devices d JOIN allowed_users u ON u.user_hash = d.user_hash WHERE d.user_hash = ?1 AND d.device_id = ?2 AND d.revoked_at IS NULL AND u.status = 'active') AND NOT EXISTS (SELECT 1 FROM device_revocations WHERE device_id = ?2) ON CONFLICT(user_hash, device_id, key_version) DO UPDATE SET status = excluded.status, wrapped_app_key_b64u = excluded.wrapped_app_key_b64u, updated_at = excluded.updated_at"
             )
             .bind(uh, did, kv, st, wrapped, now, now)
         );
@@ -990,7 +1080,11 @@
           400
         );
       }
-      await d1BatchChunked(rawDb, stmts);
+      const grantResults = await d1BatchChunked(rawDb, stmts);
+      let grantedCount = 0;
+      for (const r of grantResults) {
+        if (Number(r?.meta?.changes || 0) > 0) grantedCount += 1;
+      }
       if (typeof tpV1InvalidateCatalogKeyVipCache === "function") {
         for (const item of envelopes) {
           const uh = String(item?.user_hash || "").trim();
@@ -999,7 +1093,8 @@
       }
       return tpV1JsonResponse(request, url, env, {
         ok: true,
-        granted_count: stmts.length,
+        granted_count: grantedCount,
+        skipped_revoked_or_inactive: stmts.length - grantedCount,
       });
     }
 
@@ -1014,6 +1109,9 @@
           { ok: false, error: "INVALID_TARGET_KEY_VERSION" },
           400
         );
+      }
+      if (typeof tpV14EnsureAdditiveSchema === "function") {
+        await tpV14EnsureAdditiveSchema(rawDb);
       }
       const now = Date.now();
 
@@ -1063,7 +1161,7 @@
           stmts.push(
             rawDb
               .prepare(
-                "INSERT INTO key_envelopes (user_hash, device_id, key_version, status, wrapped_app_key_b64u, updated_at, created_at) VALUES (?1, ?2, ?3, 'staged', ?4, ?5, ?6) ON CONFLICT(user_hash, device_id, key_version) DO UPDATE SET status = 'staged', wrapped_app_key_b64u = excluded.wrapped_app_key_b64u, updated_at = excluded.updated_at"
+                "INSERT INTO key_envelopes (user_hash, device_id, key_version, status, wrapped_app_key_b64u, updated_at, created_at) SELECT ?1, ?2, ?3, 'staged', ?4, ?5, ?6 WHERE EXISTS (SELECT 1 FROM user_devices d JOIN allowed_users u ON u.user_hash = d.user_hash WHERE d.user_hash = ?1 AND d.device_id = ?2 AND d.revoked_at IS NULL AND u.status = 'active') AND NOT EXISTS (SELECT 1 FROM device_revocations WHERE device_id = ?2) ON CONFLICT(user_hash, device_id, key_version) DO UPDATE SET status = 'staged', wrapped_app_key_b64u = excluded.wrapped_app_key_b64u, updated_at = excluded.updated_at"
               )
               .bind(uh, did, targetKeyVersion, wrapped, now, now)
           );
@@ -1077,12 +1175,17 @@
             400
           );
         }
-        await d1BatchChunked(rawDb, stmts);
+        const stageResults = await d1BatchChunked(rawDb, stmts);
+        let stagedCount = 0;
+        for (const r of stageResults) {
+          if (Number(r?.meta?.changes || 0) > 0) stagedCount += 1;
+        }
         return tpV1JsonResponse(request, url, env, {
           ok: true,
           phase: "staged",
           key_version: targetKeyVersion,
-          staged_count: stmts.length,
+          staged_count: stagedCount,
+          skipped_revoked_or_inactive: stmts.length - stagedCount,
         });
       }
 
@@ -1104,25 +1207,30 @@
             400
           );
         }
-        // Atomarer 2-Phase-Commit: Vollständigkeitsprüfung + monotoner system_meta-Switch + Envelope-Aktivierung in EINER D1-Transaktion
+        // Atomarer 2-Phase-Commit: Bereinigung widerrufener Staged-Envelopes + Vollständigkeitsprüfung + monotoner system_meta-Switch + Aktivierung nur für aktive Geräte in EINER D1-Transaktion
         const rotTx = await tpV1RunD1BatchWithRetry(rawDb, [
           rawDb
             .prepare(
-              "UPDATE system_meta SET current_key_version = ?1, min_write_key_version = MAX(min_write_key_version, ?2), updated_at = ?3 WHERE id = 1 AND current_key_version <= ?1 AND (?4 = 1 OR NOT EXISTS (SELECT 1 FROM user_devices d JOIN allowed_users u ON u.user_hash = d.user_hash WHERE u.status = 'active' AND d.revoked_at IS NULL AND NOT EXISTS (SELECT 1 FROM key_envelopes k WHERE k.user_hash = d.user_hash AND (k.device_id = d.device_id OR k.device_id = '*') AND k.key_version = ?1)))"
+              "DELETE FROM key_envelopes WHERE key_version = ?1 AND status = 'staged' AND (NOT EXISTS (SELECT 1 FROM allowed_users u WHERE u.user_hash = key_envelopes.user_hash AND u.status = 'active') OR (key_envelopes.device_id != '*' AND (NOT EXISTS (SELECT 1 FROM user_devices d WHERE d.user_hash = key_envelopes.user_hash AND d.device_id = key_envelopes.device_id AND d.revoked_at IS NULL) OR EXISTS (SELECT 1 FROM device_revocations r WHERE r.device_id = key_envelopes.device_id))))"
+            )
+            .bind(targetKeyVersion),
+          rawDb
+            .prepare(
+              "UPDATE system_meta SET current_key_version = ?1, min_write_key_version = MAX(min_write_key_version, ?2), updated_at = ?3 WHERE id = 1 AND current_key_version <= ?1 AND (?4 = 1 OR NOT EXISTS (SELECT 1 FROM user_devices d JOIN allowed_users u ON u.user_hash = d.user_hash WHERE u.status = 'active' AND d.revoked_at IS NULL AND NOT EXISTS (SELECT 1 FROM device_revocations r WHERE r.device_id = d.device_id) AND NOT EXISTS (SELECT 1 FROM key_envelopes k WHERE k.user_hash = d.user_hash AND (k.device_id = d.device_id OR k.device_id = '*') AND k.key_version = ?1)))"
             )
             .bind(targetKeyVersion, minWriteVersion, now, forceCommit),
           rawDb
             .prepare(
-              "UPDATE key_envelopes SET status = 'active', updated_at = ?1 WHERE key_version = ?2 AND EXISTS (SELECT 1 FROM system_meta WHERE id = 1 AND current_key_version >= ?2)"
+              "UPDATE key_envelopes SET status = 'active', updated_at = ?1 WHERE key_version = ?2 AND EXISTS (SELECT 1 FROM system_meta WHERE id = 1 AND current_key_version >= ?2) AND EXISTS (SELECT 1 FROM allowed_users u WHERE u.user_hash = key_envelopes.user_hash AND u.status = 'active') AND (key_envelopes.device_id = '*' OR (EXISTS (SELECT 1 FROM user_devices d WHERE d.user_hash = key_envelopes.user_hash AND d.device_id = key_envelopes.device_id AND d.revoked_at IS NULL) AND NOT EXISTS (SELECT 1 FROM device_revocations r WHERE r.device_id = key_envelopes.device_id)))"
             )
             .bind(now, targetKeyVersion),
         ]);
 
-        if (Number(rotTx?.[0]?.meta?.changes ?? 0) !== 1) {
+        if (Number(rotTx?.[1]?.meta?.changes ?? 0) !== 1) {
           if (typeof countD1Subrequest === "function") countD1Subrequest();
           const diagRow = await rawDb
             .prepare(
-              "SELECT (SELECT current_key_version FROM system_meta WHERE id = 1) AS cur_kv, (SELECT COUNT(1) FROM user_devices d JOIN allowed_users u ON u.user_hash = d.user_hash WHERE u.status = 'active' AND d.revoked_at IS NULL AND NOT EXISTS (SELECT 1 FROM key_envelopes k WHERE k.user_hash = d.user_hash AND (k.device_id = d.device_id OR k.device_id = '*') AND k.key_version = ?1)) AS missing_cnt"
+              "SELECT (SELECT current_key_version FROM system_meta WHERE id = 1) AS cur_kv, (SELECT COUNT(1) FROM user_devices d JOIN allowed_users u ON u.user_hash = d.user_hash WHERE u.status = 'active' AND d.revoked_at IS NULL AND NOT EXISTS (SELECT 1 FROM device_revocations r WHERE r.device_id = d.device_id) AND NOT EXISTS (SELECT 1 FROM key_envelopes k WHERE k.user_hash = d.user_hash AND (k.device_id = d.device_id OR k.device_id = '*') AND k.key_version = ?1)) AS missing_cnt"
             )
             .bind(targetKeyVersion)
             .first();
@@ -1536,14 +1644,26 @@
       ) {
         return tpV1JsonResponse(request, url, env, { ok: false, error: "INVALID_CURATOR_WRAP_ENVELOPE" }, 400);
       }
+      if (typeof tpV14EnsureAdditiveSchema === "function") {
+        await tpV14EnsureAdditiveSchema(rawDb);
+      }
       const now = Date.now();
-      await d1BatchChunked(rawDb, [
+      const curatorGrantRes = await tpV1RunD1BatchWithRetry(rawDb, [
         rawDb
           .prepare(
-            "INSERT INTO curator_key_envelopes (user_hash, device_id, wrapped_ingest_priv_b64u, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5) ON CONFLICT(user_hash, device_id) DO UPDATE SET wrapped_ingest_priv_b64u = excluded.wrapped_ingest_priv_b64u, updated_at = excluded.updated_at"
+            "INSERT INTO curator_key_envelopes (user_hash, device_id, wrapped_ingest_priv_b64u, created_at, updated_at) SELECT ?1, ?2, ?3, ?4, ?5 WHERE EXISTS (SELECT 1 FROM user_devices d JOIN allowed_users u ON u.user_hash = d.user_hash WHERE d.user_hash = ?1 AND d.device_id = ?2 AND d.revoked_at IS NULL AND u.status = 'active' AND u.role IN ('admin', 'trusted')) AND NOT EXISTS (SELECT 1 FROM device_revocations WHERE device_id = ?2) ON CONFLICT(user_hash, device_id) DO UPDATE SET wrapped_ingest_priv_b64u = excluded.wrapped_ingest_priv_b64u, updated_at = excluded.updated_at"
           )
           .bind(targetUserHash, targetDeviceId, wrappedPriv, now, now),
       ]);
+      if (Number(curatorGrantRes?.[0]?.meta?.changes ?? 0) !== 1) {
+        return tpV1JsonResponse(
+          request,
+          url,
+          env,
+          { ok: false, error: "CURATOR_TARGET_NOT_ELIGIBLE" },
+          403
+        );
+      }
       return tpV1JsonResponse(request, url, env, {
         ok: true,
         user_hash: targetUserHash,

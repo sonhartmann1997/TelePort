@@ -3092,6 +3092,33 @@
       // =========================================================================
       // 0b. STATUS-AMPEL (SERVER / TELEGRAM / KATALOG-SCHLÜSSEL) & 1-KLICK CACHE-RELOAD
       // =========================================================================
+      function hasLocalLiveAppKeyClient() {
+        try {
+          if (window.TelePortKeyring) {
+            if (typeof window.TelePortKeyring.hasLiveAppKey === "function" && window.TelePortKeyring.hasLiveAppKey()) {
+              return true;
+            }
+            if (typeof window.TelePortKeyring.getAllLiveAppKeysMap === "function" && window.TelePortKeyring.getAllLiveAppKeysMap().size > 0) {
+              return true;
+            }
+          }
+        } catch (_e) {}
+        try {
+          let ns = null;
+          if (window.TelePortCatalog && typeof window.TelePortCatalog.getNativeConnectionStatus === "function") {
+            ns = window.TelePortCatalog.getNativeConnectionStatus();
+          } else if (window.TelePortNative && typeof window.TelePortNative.getNativeAuthStatus === "function") {
+            const raw = window.TelePortNative.getNativeAuthStatus();
+            ns = typeof raw === "string" ? JSON.parse(raw) : raw;
+          }
+          if (ns && (ns.has_app_key || ns.has_k_cat || ns.has_k_app || ns.paired)) {
+            return true;
+          }
+        } catch (_e) {}
+        return false;
+      }
+      window.hasLocalLiveAppKeyClient = hasLocalLiveAppKeyClient;
+
       function getTeleportSystemStatusClient() {
         let nativeStatus = null;
         try {
@@ -3170,7 +3197,8 @@
           }
         } catch (_e) {}
         const nativeHasKey = Boolean(nativeStatus && (nativeStatus.has_app_key || nativeStatus.has_k_cat || nativeStatus.has_k_app || nativeStatus.paired));
-        const keyReady = Boolean(nativeHasKey || webKeyMapSize > 0 || catalogItemsCount > 0);
+        const hasLocalLiveAppKey = Boolean(nativeHasKey || webKeyMapSize > 0);
+        const keyReady = hasLocalLiveAppKey;
 
         const loggedInAwaitingKey = Boolean(telegramConnected && !keyReady && !isNativeApk);
 
@@ -4654,6 +4682,26 @@
             fpRowHtml +
             '<div class="tp-onboard-conflict-actions">' +
               '<button type="button" class="btn danger tp-onboard-touch-btn" onclick="openLastTelePortTofuDiagnosisClient()">' + uiIcoClient("shield", "ui-ico-xs") + '<span>Diagnose &amp; Reparatur öffnen</span></button>' +
+            '</div>' +
+          '</div>';
+        }
+        if (errCode === "BOOTSTRAP_INVITE_KEY_REQUIRED") {
+          return '<div class="tp-onboard-conflict-card" id="tpOnboardBootstrapConflictCard" role="alert">' +
+            '<div class="tp-onboard-conflict-title">' + uiIcoClient("key", "ui-ico-xs") + '<span>Konto aktiv — Film-Schlüssel benötigt</span></div>' +
+            '<p class="tp-onboard-conflict-desc">Dein Konto ist freigeschaltet und hat noch kein gekoppeltes Gerät. Verbinde dich jetzt per 6-stelligem Setup-Studio-Code oder füge deinen Einladungs-Schlüssel (TPKEY1 / Willkommens-Link) ein.</p>' +
+            '<div class="tp-onboard-conflict-actions">' +
+              '<button type="button" class="btn blue tp-onboard-touch-btn" onclick="clearDeviceOnboardingConflictClient();startDeviceOnboardingSetupStudioLiveClient()">' + uiIcoClient("tv", "ui-ico-xs") + '<span>6-stelligen Setup-Studio-Code anzeigen</span></button>' +
+              '<button type="button" class="btn tp-onboard-touch-btn" onclick="clearDeviceOnboardingConflictClient();switchToOnboardingOption2InviteClient()">' + uiIcoClient("key", "ui-ico-xs") + '<span>Einladungs-Schlüssel eingeben</span></button>' +
+            '</div>' +
+          '</div>';
+        }
+        if (errCode === "DEVICE_ID_CONFLICT") {
+          return '<div class="tp-onboard-conflict-card" id="tpOnboardBootstrapConflictCard" role="alert">' +
+            '<div class="tp-onboard-conflict-title">' + uiIcoClient("shield", "ui-ico-xs") + '<span>Geräte-ID gehört zu einem anderen Konto</span></div>' +
+            '<p class="tp-onboard-conflict-desc">Dieser Browser war zuvor mit einem anderen TelePort-Konto verknüpft. Starte einfach den 6-stelligen Live-Code — TelePort erzeugt dabei automatisch eine frische Geräte-Identität.</p>' +
+            '<div class="tp-onboard-conflict-actions">' +
+              '<button type="button" class="btn blue tp-onboard-touch-btn" onclick="clearDeviceOnboardingConflictClient();startDeviceOnboardingSetupStudioLiveClient()">' + uiIcoClient("tv", "ui-ico-xs") + '<span>Frische Geräte-ID &amp; Live-Code starten</span></button>' +
+              '<button type="button" class="btn tp-onboard-touch-btn" onclick="clearDeviceOnboardingConflictClient();switchToOnboardingOption2InviteClient()">' + uiIcoClient("key", "ui-ico-xs") + '<span>Einladungslink / Clubkarte eingeben</span></button>' +
             '</div>' +
           '</div>';
         }
@@ -8191,6 +8239,9 @@
         if (/#inv=/i.test(clean)) {
           return { kind: "welcome_link", label: "VIP-Einladungslink erkannt", requiresPassphrase: false };
         }
+        if (/#gp=|\\btpgp_[A-Za-z0-9_-]{16,128}\\b/i.test(clean)) {
+          return { kind: "guest_pass", label: "Gast-Pass (tpgp_…) erkannt", requiresPassphrase: false };
+        }
         return { kind: "unknown", label: "", requiresPassphrase: false };
       }
 
@@ -8318,7 +8369,11 @@
             _tpK3OnboardingState.tofuCompare = null;
             _tpK3OnboardingState.feedback = res.message || "Dein VIP-Kino ist startklar!";
             _tpK3OnboardingState.feedbackKind = "ok";
-            showHudToast("★ VIP-Zugang aktiviert — Katalog startet im Turbo-Modus!");
+            showHudToast(
+              res.alreadyActive
+                ? "✓ Dein VIP-Zugang ist auf diesem Gerät bereits aktiv."
+                : "★ VIP-Zugang aktiviert — Katalog startet im Turbo-Modus!"
+            );
             void triggerK3CatalogTurboSyncAfterUnlockClient();
           } else {
             _tpK3OnboardingState.feedback = (res && res.message) || "Aktivierung fehlgeschlagen.";
@@ -8549,7 +8604,17 @@
                 } else if (ev.errorCode === "MAX_ACTIVE_DEVICES_REACHED") {
                   _tpK3OnboardingState.liveTicket = null;
                   _tpK3OnboardingState.liveStatusText = "";
-                  _tpK3OnboardingState.feedback = "Maximale Geräteanzahl für dieses Konto erreicht. Bitte zuerst ein altes Gerät entfernen.";
+                  _tpK3OnboardingState.feedback = "Maximale Geräteanzahl für dieses Konto erreicht. Bitte zuerst ein altes Gerät unter „Meine Geräte“ entfernen.";
+                  _tpK3OnboardingState.feedbackKind = "err";
+                } else if (ev.errorCode === "DEVICE_ID_CONFLICT") {
+                  _tpK3OnboardingState.liveTicket = null;
+                  _tpK3OnboardingState.liveStatusText = "";
+                  _tpK3OnboardingState.feedback = "Diese Geräte-ID gehört bereits zu einem anderen Konto. Bitte fordere einfach einen neuen Code an — TelePort erstellt dabei automatisch eine frische Geräte-ID.";
+                  _tpK3OnboardingState.feedbackKind = "err";
+                } else if (ev.errorCode === "TICKET_ALREADY_CONSUMED") {
+                  _tpK3OnboardingState.liveTicket = null;
+                  _tpK3OnboardingState.liveStatusText = "";
+                  _tpK3OnboardingState.feedback = "Dieser Verbindungscode wurde bereits vollständig abgeschlossen. Falls dein Katalog noch nicht sichtbar ist, fordere einfach einen neuen Code an.";
                   _tpK3OnboardingState.feedbackKind = "err";
                 } else if (ev.errorCode === "WELCOME_UNWRAP_FAILED") {
                   _tpK3OnboardingState.liveTicket = null;

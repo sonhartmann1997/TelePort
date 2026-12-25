@@ -543,6 +543,8 @@ class PlayerActivity : Activity() {
     private var userChangedTextTrackManually: Boolean = false
     private var pendingAudioFocusLossOsd: Boolean = false
     private var waitingForNetworkReconnect: Boolean = false
+    private var pendingBotStartAutoRetry: Boolean = false
+    private var activeBotStartDialog: AlertDialog? = null
     private var unregisterNetworkRestoredListener: (() -> Unit)? = null
 
     // Stufe 1.1 Wohnzimmer-Luxus: Nachtmodus (Dialog-Boost), 24p AFR & Binge-Preload
@@ -968,6 +970,15 @@ class PlayerActivity : Activity() {
         isActivityResumed = true
         configureFullscreenWindow()
         updateScreenSaverProtectionFlag()
+        if (pendingBotStartAutoRetry && !isFinishing && !isDestroyed && selectedSource != null) {
+            pendingBotStartAutoRetry = false
+            activeBotStartDialog?.dismiss()
+            activeBotStartDialog = null
+            SlabDataSource.armBotStartedProbe()
+            shouldPlayWhenReady = true
+            releaseMediaSessionAndPlayerInOnStop()
+            initializeExoPlayerAndMediaSession()
+        }
     }
 
     override fun onPause() {
@@ -1745,16 +1756,52 @@ class PlayerActivity : Activity() {
             text = messageText
             setTextColor(Color.parseColor("#CBD5E1"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, if (isTv) 15f else 14f)
-            setPadding(0, 0, 0, dp(16))
+            setPadding(0, 0, 0, dp(14))
         })
 
+        // Fire TV / Android TV: scannable QR code so the user can tap /start on their phone in 2 seconds
+        if (isTv && safeUrl.isNotEmpty()) {
+            val qrBmp = LanQrSetupServer.generateQrBitmap(safeUrl, dp(176))
+            if (qrBmp != null) {
+                val qrWrap = LinearLayout(this).apply {
+                    orientation = LinearLayout.VERTICAL
+                    gravity = Gravity.CENTER_HORIZONTAL
+                    setPadding(0, dp(4), 0, dp(14))
+                }
+                val qrFrame = FrameLayout(this).apply {
+                    setBackgroundColor(Color.WHITE)
+                    setPadding(dp(8), dp(8), dp(8), dp(8))
+                    layoutParams = LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT
+                    )
+                }
+                qrFrame.addView(ImageView(this).apply {
+                    setImageBitmap(qrBmp)
+                    layoutParams = FrameLayout.LayoutParams(dp(168), dp(168))
+                })
+                qrWrap.addView(qrFrame)
+                qrWrap.addView(TextView(this).apply {
+                    text = "Mit dem Handy scannen → in Telegram /start tippen → unten „Erneut versuchen“ wählen"
+                    setTextColor(Color.parseColor("#94A3B8"))
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+                    gravity = Gravity.CENTER_HORIZONTAL
+                    setPadding(0, dp(8), 0, 0)
+                })
+                card.addView(qrWrap)
+            }
+        }
+
         val buttons = mutableListOf<Button>()
-        if (safeUrl.isNotEmpty()) {
+        if (safeUrl.isNotEmpty() && !isTv) {
             val openBotBtn = createDpadFocusableButton("Bot öffnen & /start") {
+                pendingBotStartAutoRetry = true
+                SlabDataSource.armBotStartedProbe()
                 dialogRef?.dismiss()
                 try {
                     startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(safeUrl)))
                 } catch (_e: Exception) {
+                    pendingBotStartAutoRetry = false
                     Toast.makeText(
                         this,
                         "Bitte öffne $safeUrl manuell in Telegram und tippe auf /start.",
@@ -1772,6 +1819,8 @@ class PlayerActivity : Activity() {
         }
 
         val retryBtn = createDpadFocusableButton("Erneut versuchen") {
+            pendingBotStartAutoRetry = false
+            SlabDataSource.armBotStartedProbe()
             dialogRef?.dismiss()
             shouldPlayWhenReady = true
             releaseMediaSessionAndPlayerInOnStop()
@@ -1785,7 +1834,33 @@ class PlayerActivity : Activity() {
         card.addView(retryBtn)
         buttons.add(retryBtn)
 
+        if (safeUrl.isNotEmpty() && isTv) {
+            val openBotTvBtn = createDpadFocusableButton("Bot direkt auf TV öffnen") {
+                pendingBotStartAutoRetry = true
+                SlabDataSource.armBotStartedProbe()
+                dialogRef?.dismiss()
+                try {
+                    startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(safeUrl)))
+                } catch (_e: Exception) {
+                    pendingBotStartAutoRetry = false
+                    Toast.makeText(
+                        this,
+                        "Bitte scanne den QR-Code mit dem Handy oder öffne $safeUrl in Telegram.",
+                        Toast.LENGTH_LONG
+                    ).show()
+                }
+            }.apply {
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply { bottomMargin = dp(10) }
+            }
+            card.addView(openBotTvBtn)
+            buttons.add(openBotTvBtn)
+        }
+
         val closeBtn = createDpadFocusableButton("Schließen") {
+            pendingBotStartAutoRetry = false
             dialogRef?.dismiss()
         }.apply {
             layoutParams = LinearLayout.LayoutParams(
@@ -1801,13 +1876,18 @@ class PlayerActivity : Activity() {
             buttons[i].nextFocusDownId = if (i < buttons.lastIndex) buttons[i + 1].id else buttons[i].id
         }
 
+        activeBotStartDialog?.dismiss()
         val dlg = AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_NoActionBar)
             .setView(card)
             .setCancelable(true)
             .create()
         dialogRef = dlg
+        activeBotStartDialog = dlg
         dlg.window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
         dlg.setOnDismissListener {
+            if (activeBotStartDialog === dlg) {
+                activeBotStartDialog = null
+            }
             if (::playPauseButton.isInitialized && hudContainer.visibility == View.VISIBLE) {
                 playPauseButton.requestFocus()
             }
@@ -1815,7 +1895,7 @@ class PlayerActivity : Activity() {
         dlg.show()
         dlg.window?.let { win ->
             val maxW = (resources.displayMetrics.widthPixels - overscanH * 2).coerceAtLeast(dp(300))
-            val targetW = minOf(dp(540), maxW)
+            val targetW = minOf(dp(560), maxW)
             win.setLayout(targetW, ViewGroup.LayoutParams.WRAP_CONTENT)
             win.decorView.setPadding(0, overscanV, 0, overscanV)
         }

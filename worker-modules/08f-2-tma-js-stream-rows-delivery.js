@@ -1008,7 +1008,11 @@
           typeof window.TelePortCatalog.getLocalCatalogEntryByTmdb === "function" &&
           window.TelePortCatalog.getLocalCatalogEntryByTmdb(resolvedTid, resolvedTc === "s" ? "tv" : "movie")
         );
-        if (!isSubtitleOnly && !isArchiveDownload && !forceBotDelivery && (isExplicitTpV1 || Boolean(window.TelePortNative) || hasLocalV1Entry)) {
+        const hasLocalAppKeyNow = typeof hasLocalLiveAppKeyClient === "function"
+          ? hasLocalLiveAppKeyClient()
+          : Boolean(window.TelePortNative);
+        const isBotSendableFid = Boolean(fileId && !String(fileId).startsWith("tpv1:"));
+        if (!isSubtitleOnly && !isArchiveDownload && !forceBotDelivery && (isExplicitTpV1 || (hasLocalAppKeyNow && (Boolean(window.TelePortNative) || hasLocalV1Entry)))) {
           const tpV1LockKey = "tpv1::" + resolvedTc + "_" + String(resolvedTid || "") + "::" + Number(resolvedSeason || 0) + "_" + Number(resolvedEpisode || 0) + "::" + String(metaObj.preferredSourceId || quality || "");
           if (inFlightTelegramStreamKeys.has(tpV1LockKey)) {
             showHudToast("⏳ Stream wird bereits geladen...");
@@ -1062,7 +1066,11 @@
               });
               if (handled) return;
             }
-            if (isExplicitTpV1 || forceDirectPlay) {
+            const v1ErrStr = String((v1Res && (v1Res.error || v1Res.code || v1Res.message)) || "");
+            const isMissingAppKeyErr = /Live-App-Key|MISSING_APP_KEY|LIVE_APP_KEY|KEYRING/i.test(v1ErrStr);
+            if (!forceDirectPlay && isBotSendableFid && isMissingAppKeyErr) {
+              // Fallback: Bot-sendbare Datei vorhanden -> statt harter Keyring-Fehlermeldung nahtlos an Bot-Delivery übergeben.
+            } else if (isExplicitTpV1 || forceDirectPlay) {
               if (typeof window.renderTelePortStreamErrorCardClient === "function") {
                 window.renderTelePortStreamErrorCardClient(v1Res || { error: "NO_SOURCES_FOUND" }, {
                   title: cleanTitle,
@@ -1091,7 +1099,7 @@
         }
 
         if (!fileId || String(fileId).startsWith("tpv1:")) {
-          showHudToast("ℹ️ Diese Quelle ist nur für direktes Abspielen (mit Telegram API-Keys) hinterlegt.");
+          showHudToast("ℹ️ Diese Quelle ist nur für direktes Abspielen (mit lokalem Katalog-Schlüssel & Telegram API-Keys) hinterlegt.");
           return;
         }
         const v1StreamHit = Boolean(
@@ -1099,8 +1107,11 @@
           hasLocalV1Entry ||
           isTelePortV1TitleObjClient(state.activeDetails, resolvedTc, resolvedTid)
         );
-        if (!isCurrentUserVip() && !v1StreamHit) {
-          showHudToast("🔒 Streams & Qualitäten sind exklusiv für VIP-Mitglieder verfügbar.");
+        const canBotStreamNow = typeof canCurrentUserRequestBotStreamClient === "function"
+          ? canCurrentUserRequestBotStreamClient()
+          : isCurrentUserVip();
+        if (!canBotStreamNow && !v1StreamHit) {
+          showHudToast("🔒 Bitte melde dich an oder löse einen Einladungs-/Gast-Pass ein, um Dateien über Telegram anzufordern.");
           return;
         }
         if (
@@ -1549,8 +1560,9 @@
 
       async function sendAllArchiveDownloadsToTelegram() {
         const v1ArchiveHit = isTelePortV1TitleObjClient(state.activeDetails);
-        if (!isCurrentUserVip() && !v1ArchiveHit) {
-          showHudToast("🔒 Exklusiv für VIP-Mitglieder verfügbar.");
+        const canArchiveSend = typeof canCurrentUserRequestBotStreamClient === "function" ? canCurrentUserRequestBotStreamClient() : isCurrentUserVip();
+        if (!canArchiveSend && !v1ArchiveHit) {
+          showHudToast("🔒 Bitte melde dich an oder löse einen Einladungs-/Gast-Pass ein.");
           return;
         }
         if (
@@ -1981,6 +1993,7 @@
         const isFloodWait = httpSt === 429 || joinedUpper.includes("RATE_LIMITED") || joinedUpper.includes("FLOOD_WAIT") || joinedUpper.includes("TOO_MANY_REQUESTS");
         const isMissingAdmin = joinedUpper.includes("BOT_MISSING_CHANNEL_ADMIN");
         const isMsgNotFound = joinedUpper.includes("MESSAGE_NOT_FOUND") || joinedUpper.includes("CHUNK_SOURCE_MISSING") || httpSt === 410;
+        const isMissingLiveAppKey = joinedUpper.includes("LIVE-APP-KEY") || joinedUpper.includes("LIVE_APP_KEY") || joinedUpper.includes("MISSING_APP_KEY") || (joinedUpper.includes("KEYRING") && joinedUpper.includes("FEHLT"));
 
         let mount = document.getElementById("tpV1StreamErrorMount") || document.getElementById("tpV1EpisodeStreamErrorMount");
         if (!mount) {
@@ -2175,6 +2188,48 @@
           titleEl.textContent = "⚠️ Stream-Datei nicht gefunden (MESSAGE_NOT_FOUND)";
           descEl.textContent = "Die verknüpfte Nachricht existiert im Speicherkanal oder Bot-Chat nicht mehr. Wähle eine alternative Quelle oder melde das Problem.";
           addAltAndReportBtns();
+        } else if (isMissingLiveAppKey) {
+          titleEl.textContent = "🔑 Lokaler Katalog-Schlüssel (Live-App-Key) fehlt";
+          descEl.textContent = "Für verschlüsselte Direkt-Streams fehlt der lokale Live-App-Key im Keyring dieses Geräts. Synchronisiere deinen Schlüssel mit einem Klick oder öffne den Keyring zum Einfügen deines Einladungs-/Gast-Codes.";
+          const syncKeyBtn = document.createElement("button");
+          syncKeyBtn.type = "button";
+          syncKeyBtn.className = "btn green";
+          syncKeyBtn.style.cssText = "min-height:44px;padding:6px 14px;font-size:12px;font-weight:800";
+          syncKeyBtn.textContent = "🔑 Schlüssel jetzt synchronisieren";
+          syncKeyBtn.addEventListener("click", async function() {
+            syncKeyBtn.disabled = true;
+            syncKeyBtn.textContent = "Synchronisiere…";
+            try {
+              if (window.TelePortKeyring && typeof window.TelePortKeyring.refreshSelfEnvelopes === "function") {
+                await window.TelePortKeyring.refreshSelfEnvelopes({ force: true });
+              }
+              if (typeof hasLocalLiveAppKeyClient === "function" && hasLocalLiveAppKeyClient()) {
+                clearTelePortStreamErrorCardClient();
+                showHudToast("✅ Katalog-Schlüssel synchronisiert — starte Stream neu…");
+                if (typeof ctx.onRetry === "function") ctx.onRetry();
+                return;
+              }
+              showHudToast("⚠️ Noch kein Schlüssel im Keyring — bitte im Keyring-Dialog einfügen.");
+            } catch (_syncErr) {
+              showHudToast("⚠️ Schlüssel-Synchronisation fehlgeschlagen.");
+            } finally {
+              syncKeyBtn.disabled = false;
+              syncKeyBtn.textContent = "🔑 Schlüssel jetzt synchronisieren";
+            }
+          });
+          actionsRow.appendChild(syncKeyBtn);
+          if (typeof openTeleportV1KeyringModalClient === "function") {
+            const krBtn = document.createElement("button");
+            krBtn.type = "button";
+            krBtn.className = "btn blue";
+            krBtn.style.cssText = "min-height:44px;padding:6px 14px;font-size:12px;font-weight:800";
+            krBtn.textContent = "Keyring öffnen";
+            krBtn.addEventListener("click", function() {
+              clearTelePortStreamErrorCardClient();
+              void openTeleportV1KeyringModalClient();
+            });
+            actionsRow.appendChild(krBtn);
+          }
         } else {
           titleEl.textContent = "⚠️ Stream konnte nicht gestartet werden";
           const formatted = typeof window.formatTelePortWorkerErrorClient === "function"
@@ -2442,8 +2497,9 @@
       // Mehrteilige Filme (z.B. CD 1 bis CD 5) strikt aufsteigend (1 -> 2 -> 3 -> 4 -> 5) an das gewählte Ziel senden
       async function sendAllMoviePartsToTelegram(releaseGroupKey = "") {
         const v1PartsHit = isTelePortV1TitleObjClient(state.activeDetails, "m", state.activeDetails?.id);
-        if (!isCurrentUserVip() && !v1PartsHit) {
-          showHudToast("🔒 Exklusiv für VIP-Mitglieder verfügbar.");
+        const canPartsSend = typeof canCurrentUserRequestBotStreamClient === "function" ? canCurrentUserRequestBotStreamClient() : isCurrentUserVip();
+        if (!canPartsSend && !v1PartsHit) {
+          showHudToast("🔒 Bitte melde dich an oder löse einen Einladungs-/Gast-Pass ein.");
           return;
         }
         if (
@@ -2724,8 +2780,9 @@
 
       async function sendWholeSeasonToTelegram(seriesId, seasonNum) {
         const v1SeasonActionHit = isTelePortV1TitleObjClient(state.activeDetails, "s", seriesId || state.activeDetails?.id);
-        if (!isCurrentUserVip() && !v1SeasonActionHit) {
-          showHudToast("🔒 Exklusiv für VIP-Mitglieder verfügbar.");
+        const canSeasonSend = typeof canCurrentUserRequestBotStreamClient === "function" ? canCurrentUserRequestBotStreamClient() : isCurrentUserVip();
+        if (!canSeasonSend && !v1SeasonActionHit) {
+          showHudToast("🔒 Bitte melde dich an oder löse einen Einladungs-/Gast-Pass ein.");
           return;
         }
         if (
@@ -2998,7 +3055,7 @@
                   return ent ? { entry: ent, mediaId: String(ent.media_id || mid) } : null;
                 })()
               : null);
-        const vipAllowed = isCurrentUserVip() || Boolean(v1SeasonHit);
+        const vipAllowed = (typeof canCurrentUserRequestBotStreamClient === "function" ? canCurrentUserRequestBotStreamClient() : isCurrentUserVip()) || Boolean(v1SeasonHit);
         const v1EpIdx = v1SeasonHit?.entry?.meta?.episodes_index || state.activeDetails?.episodes_index || null;
         const buildV1IndexedSeasonFallbackClient = () => {
           const epIdx = v1EpIdx;
@@ -3061,7 +3118,7 @@
           typeof fetchLocalTmdbSeasonFallbackClient === "function" &&
           typeof shouldUseDirectLocalTmdbFastPathClient === "function" &&
           shouldUseDirectLocalTmdbFastPathClient({ respectOnlyVip: true }) &&
-          (!isCurrentUserVip() || Boolean(v1SeasonHit))
+          (!(typeof canCurrentUserRequestBotStreamClient === "function" ? canCurrentUserRequestBotStreamClient() : isCurrentUserVip()) || Boolean(v1SeasonHit))
         );
         if (shouldFastPathPureV1Season) {
           if (hasLocalTmdbSeason && typeof fetchLocalTmdbSeasonFallbackClient === "function") {

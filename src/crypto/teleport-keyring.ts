@@ -201,7 +201,7 @@ export interface TeleportSecurityErrorDetails {
 }
 
 export interface PendingMagicLinkPayload {
-  kind: 'welcome' | 'club_card';
+  kind: 'welcome' | 'club_card' | 'guest_pass';
   id: string;
   secretOrCode: string;
   rawFragment: string;
@@ -232,6 +232,7 @@ export type KeyImportKind =
   | 'empty'
   | 'welcome_link'
   | 'club_card'
+  | 'guest_pass'
   | 'tpkey1'
   | 'live_app_key'
   | 'recovery_code'
@@ -255,6 +256,7 @@ export interface K3VipUnlockResult {
   source:
     | 'welcome'
     | 'club_card'
+    | 'guest_pass'
     | 'live_pairing'
     | 'recovery_2vault'
     | 'legacy_tpkey1'
@@ -272,6 +274,8 @@ export interface K3VipUnlockResult {
   r2_snapshot_public_url?: string | null;
   highestKeyVersion?: number;
   ackSent?: boolean;
+  alreadyActive?: boolean;
+  retryAfterMs?: number;
   message?: string;
   errorCode?: string;
 }
@@ -411,6 +415,23 @@ export function parseMagicLinkFragment(rawHash: string): PendingMagicLinkPayload
     }
   };
 
+  const parseGuestPassToken = (rawVal: string): PendingMagicLinkPayload | null => {
+    const token = String(rawVal || '').trim().split(/[\s&]/)[0] || '';
+    if (!/^tpgp_[A-Za-z0-9_-]{16,128}$/.test(token)) return null;
+    return {
+      kind: 'guest_pass',
+      id: token.slice(0, 16),
+      secretOrCode: token,
+      rawFragment: `#gp=${token}`,
+      capturedAt: Date.now(),
+    };
+  };
+
+  if (/^gp=/i.test(clean)) {
+    const params = new URLSearchParams(clean.split(/\s+/)[0] || clean);
+    const val = String(params.get('gp') || '').trim();
+    return parseGuestPassToken(val);
+  }
   if (/^inv=/i.test(clean)) {
     const params = new URLSearchParams(clean.split(/\s+/)[0] || clean);
     const val = String(params.get('inv') || '').trim();
@@ -422,9 +443,11 @@ export function parseMagicLinkFragment(rawHash: string): PendingMagicLinkPayload
     const val = String(params.get('card') || '').trim();
     return parsePair(val, 'club_card');
   }
-  if (/(?:^|[&#?])(?:inv|card)=/i.test(clean)) {
-    const tokenMatch = clean.match(/(?:inv|card)=[^\s]+/i);
+  if (/(?:^|[&#?])(?:inv|card|gp)=/i.test(clean)) {
+    const tokenMatch = clean.match(/(?:inv|card|gp)=[^\s]+/i);
     const params = new URLSearchParams(tokenMatch ? tokenMatch[0] : clean);
+    const gpVal = String(params.get('gp') || '').trim();
+    if (gpVal) return parseGuestPassToken(gpVal);
     const invVal = String(params.get('inv') || '').trim();
     if (invVal) {
       if (/^TPCARD1:/i.test(invVal)) return parsePair(invVal, 'club_card');
@@ -600,11 +623,20 @@ export function classifyKeyImportInput(rawInput: string): ClassifiedKeyImportInp
     };
   }
 
-  // 3. Magic Link `#inv=...` or `#card=...` (even embedded inside a chat message)
+  // 3. Magic Link `#inv=...`, `#card=...` or `#gp=...` (even embedded inside a chat message)
   const hashIdx = clean.indexOf('#');
   if (hashIdx >= 0) {
     const parsedMagic = parseMagicLinkFragment(clean.slice(hashIdx));
     if (parsedMagic) {
+      if (parsedMagic.kind === 'guest_pass') {
+        return {
+          kind: 'guest_pass',
+          label: 'Gastpass-Link erkannt (zeitlich begrenzter Katalog-Zugang)',
+          normalizedValue: parsedMagic.secretOrCode,
+          requiresPassphrase: false,
+          inviteId: parsedMagic.id,
+        };
+      }
       if (parsedMagic.kind === 'club_card') {
         return {
           kind: 'club_card',
@@ -623,6 +655,18 @@ export function classifyKeyImportInput(rawInput: string): ClassifiedKeyImportInp
         code16: parsedMagic.secretOrCode,
       };
     }
+  }
+
+  // 3b. Direct or embedded Guest-Pass Token (`tpgp_...`)
+  const gpMatch = clean.match(/\b(tpgp_[A-Za-z0-9_-]{16,128})\b/);
+  if (gpMatch) {
+    return {
+      kind: 'guest_pass',
+      label: 'Gastpass-Code erkannt (zeitlich begrenzter Katalog-Zugang)',
+      normalizedValue: gpMatch[1],
+      requiresPassphrase: false,
+      inviteId: gpMatch[1].slice(0, 16),
+    };
   }
 
   // 4. Explicit Club Card (`TPCARD1:...` or `cc_<id>.<secret>`, even embedded in text)
@@ -1742,11 +1786,14 @@ export function translateDeviceErrorToGerman(errorCodeOrMessage: string): string
   ) {
     return 'Maximale Geräteanzahl (4 Geräte) erreicht. Bitte entferne zuerst ein altes Gerät unter „Meine Geräte“.';
   }
+  if (upper.includes('BOOTSTRAP_INVITE_KEY_REQUIRED')) {
+    return 'Dein Konto ist freigeschaltet, benötigt für die Ersteinrichtung aber noch deinen Einladungs-Schlüssel (TPKEY1, Willkommens-Link oder 6-stelligen Setup-Studio-Code).';
+  }
   if (upper.includes('BOOTSTRAP_ALREADY_COMPLETED')) {
     return 'Auf deinem Konto ist bereits ein anderes vertrauenswürdiges Gerät registriert.';
   }
   if (upper.includes('DEVICE_ID_CONFLICT')) {
-    return 'Diese Browser-Geräte-ID gehört bereits zu einem anderen Konto. Bitte setze die lokalen TelePort-Daten im Browser zurück und starte die Kopplung erneut.';
+    return 'Diese Geräte-ID gehört bereits zu einem anderen Konto. Erzeuge einfach eine frische Geräte-Identität und starte den Schritt erneut.';
   }
   if (upper.includes('DEVICE_ID_ALREADY_REVOKED')) {
     return 'Diese Geräte-ID wurde bereits widerrufen. Bitte setze das Gerät zurück oder kopple ein neues Gerät.';
@@ -1999,6 +2046,7 @@ export class TelePortClientKeyring {
   private lastSessionExpiredEmitAt = 0;
   private lastEnvelopesEtag = '';
   private lastEnvelopesDeviceId = '';
+  private lastEnvelopesHadKeys = false;
   private lastSelfEnvelopesResult: SelfEnvelopesCheckResult | null = null;
   private listDevicesInFlight: Promise<{
     devices: RegisteredDeviceItem[];
@@ -2049,6 +2097,7 @@ export class TelePortClientKeyring {
   private redeemMagicLinkInFlight: Promise<K3VipUnlockResult> | null = null;
   private activeLivePairingTicket: LivePairingTicketState | null = null;
   private pendingLivePairingTofuApproval: {
+    ticketCode: string;
     payload: WelcomeEnvelopePayloadV1;
     userHash: string;
     sessionToken: string;
@@ -2784,7 +2833,7 @@ export class TelePortClientKeyring {
    * so reload cannot silently re-authenticate the logged-out user via Ed25519 challenge-response
    * and switching accounts cannot bleed keys between users.
    */
-  public async clearUserSession(opts: { clearDeviceKeys?: boolean } = {}): Promise<void> {
+  public async clearUserSession(opts: { clearDeviceKeys?: boolean; preserveRevokedFlag?: boolean } = {}): Promise<void> {
     this.sessionMutationEpoch++;
     this.stopNewDevicePairingPoll();
     this.stopLivePairingPoll();
@@ -2793,11 +2842,15 @@ export class TelePortClientKeyring {
     this.activePairingLookup = null;
     this.activeTvPairingState = null;
     this.initDataExchanged = false;
-    this.deviceRegisteredOnServer = null;
+    this.deviceRegisteredOnServer = opts.preserveRevokedFlag ? false : null;
     this.deviceHasRegMacOnServer = null;
     this.activeDeviceCountOnServer = null;
-    this.deviceRevoked = false;
-    this.deviceRevokedInFlight = null;
+    if (!opts.preserveRevokedFlag) {
+      this.deviceRevoked = false;
+      this.deviceRevokedInFlight = null;
+    } else {
+      this.deviceRevoked = true;
+    }
     this.pendingKeyRotationVersion = 0;
     this.lastBootstrapError = null;
     this.lastSelfEnvelopesResult = null;
@@ -3217,9 +3270,14 @@ export class TelePortClientKeyring {
     this.meta.updated_at = Date.now();
 
     const tasks: Promise<void>[] = [
-      secureStorageSet(KEYRING_SECURE_KEYS.KEYRING, JSON.stringify(keyringObj)),
       deviceStorageSet(KEYRING_META_KEY, this.serializeSafeMetaForDeviceStorage()),
     ];
+    // Never overwrite persisted Live-App-Keys with an empty `{}` object during init/refresh races
+    // (secureStorageSet also cleans up IndexedDB backup copies when writing `{}`!).
+    // Explicit logout/revocation/wipe paths call secureStorageRemove(KEYRING_SECURE_KEYS.KEYRING) directly.
+    if (this.liveAppKeys.size > 0) {
+      tasks.push(secureStorageSet(KEYRING_SECURE_KEYS.KEYRING, JSON.stringify(keyringObj)));
+    }
 
     if (this.userPrivateKey && this.userPrivateKey.byteLength === 32) {
       tasks.push(
@@ -3857,11 +3915,13 @@ export class TelePortClientKeyring {
       this.pendingKeyRotationVersion = 0;
       this.deviceRegisteredOnServer = false;
       try {
-        await this.clearUserSession({ clearDeviceKeys: true });
+        await this.clearUserSession({ clearDeviceKeys: true, preserveRevokedFlag: true });
       } catch (_wipeErr) {
         this.zeroizeUserAndAppKeys();
         this.setSessionToken('');
       }
+      this.deviceRevoked = true;
+      this.deviceRegisteredOnServer = false;
       // Also wipe Telegram CloudStorage Part-B recovery slot on explicit revocation
       await this.removeTelegramRecoveryPartBFromCloudStorage().catch(() => {});
       this.broadcastKeyringSyncMessage('device_revoked');
@@ -4211,8 +4271,11 @@ export class TelePortClientKeyring {
     }
 
     // Standalone-PWA (ohne Telegram.WebApp.initData) oder bereits getauschte V1-Gerätesession:
-    // Prüfe, ob dieses Gerät bereits gepairt ist und sich per Ed25519 Challenge-Response einloggen kann
-    if (this.meta.user_hash && this.hasUserPrivateKey() && this.liveAppKeys.size > 0) {
+    // Prüfe, ob dieses Gerät bereits gepairt ist (inkl. Leaf-/Key-only-Geräte ohne userPrivateKey) und sich per Ed25519 Challenge-Response einloggen kann
+    if (
+      this.meta.user_hash &&
+      (this.hasUserPrivateKey() || this.liveAppKeys.size > 0 || this.deviceRegisteredOnServer === true)
+    ) {
       const challengeOk = await this.authenticateStandaloneChallengeResponse();
       if (this.isExplicitLogoutActive() || opEpoch !== this.sessionMutationEpoch) {
         return { ok: false, mode: 'unpaired_pwa', needs_pairing: true };
@@ -4280,6 +4343,27 @@ export class TelePortClientKeyring {
       if (webRes.ok) {
         return webRes;
       }
+    }
+
+    // Persistierte Gastpass-Session (tp1s.* + Live-App-Key ohne user_hash):
+    // Beim Page-Reload aktiv halten, damit kein Pairing-Blocker erscheint.
+    if (
+      !this.meta.user_hash &&
+      this.sessionToken &&
+      this.sessionToken.startsWith('tp1s.') &&
+      this.liveAppKeys.size > 0
+    ) {
+      await this.fetchVaultConfigAndPinTofu().catch((err) => {
+        if (isTeleportSecurityError(err)) throw err;
+      });
+      if (this.isExplicitLogoutActive() || this.isDeviceRevoked() || opEpoch !== this.sessionMutationEpoch) {
+        return { ok: false, mode: 'unpaired_pwa', needs_pairing: true };
+      }
+      return {
+        ok: true,
+        mode: 'standalone_apk',
+        role: this.meta.role || 'member',
+      };
     }
 
     return {
@@ -4950,21 +5034,32 @@ export class TelePortClientKeyring {
       if (!res.ok || !data || !data.ok) {
         const httpStatus = Number(res.status || 0);
         const rawErrCode = String(data?.error || '').trim();
-        const inferredErrCode =
-          rawErrCode ||
-          (httpStatus === 429
-            ? 'RATE_LIMITED'
-            : httpStatus === 503
-              ? 'D1_UNAVAILABLE'
-              : httpStatus === 401
-                ? 'UNAUTHORIZED'
-                : httpStatus === 403
-                  ? 'FORBIDDEN'
-                  : httpStatus === 409
-                    ? 'CONFLICT'
-                    : 'BOOTSTRAP_FAILED');
+        const isInviteKeyRequired =
+          rawErrCode === 'BOOTSTRAP_INVITE_KEY_REQUIRED' ||
+          (rawErrCode === 'BOOTSTRAP_ALREADY_COMPLETED' &&
+            ((data as any)?.requires_invite_key === true ||
+              String((data as any)?.reason || '').trim() === 'BOOTSTRAP_INVITE_KEY_REQUIRED'));
+        const inferredErrCode = isInviteKeyRequired
+          ? 'BOOTSTRAP_INVITE_KEY_REQUIRED'
+          : rawErrCode ||
+            (httpStatus === 429
+              ? 'RATE_LIMITED'
+              : httpStatus === 503
+                ? 'D1_UNAVAILABLE'
+                : httpStatus === 401
+                  ? 'UNAUTHORIZED'
+                  : httpStatus === 403
+                    ? 'FORBIDDEN'
+                    : httpStatus === 409
+                      ? 'CONFLICT'
+                      : 'BOOTSTRAP_FAILED');
 
-        if (inferredErrCode === 'BOOTSTRAP_ALREADY_COMPLETED') {
+        if (inferredErrCode === 'BOOTSTRAP_INVITE_KEY_REQUIRED') {
+          this.activeDeviceCountOnServer = 0;
+          if (this.deviceRegisteredOnServer !== true) {
+            this.deviceRegisteredOnServer = false;
+          }
+        } else if (inferredErrCode === 'BOOTSTRAP_ALREADY_COMPLETED') {
           if (reg_mac_b64u || this.activeDeviceCountOnServer !== 0) {
             this.activeDeviceCountOnServer = Math.max(1, Number(this.activeDeviceCountOnServer || 0));
           }
@@ -4972,6 +5067,9 @@ export class TelePortClientKeyring {
             this.deviceRegisteredOnServer = false;
           }
           this.clearPendingInviteBootstrap();
+        } else if (inferredErrCode === 'DEVICE_ID_CONFLICT' && this.deviceRegisteredOnServer !== true) {
+          this.deviceRegisteredOnServer = false;
+          this.deviceHasRegMacOnServer = false;
         } else if (inferredErrCode === 'DEVICE_ID_ALREADY_REVOKED') {
           this.deviceRegisteredOnServer = false;
           this.deviceHasRegMacOnServer = false;
@@ -5120,12 +5218,30 @@ export class TelePortClientKeyring {
     });
     const chalData = (await chalRes.json().catch(() => null)) as {
       ok?: boolean;
+      error?: string;
+      device_revoked?: boolean;
       challenge_token?: string;
     } | null;
     if (opEpoch !== this.sessionMutationEpoch || this.isExplicitLogoutActive()) {
       return false;
     }
     if (!chalRes.ok || !chalData?.ok || !chalData.challenge_token) {
+      const chalErrCode = String(chalData?.error || '').trim().toUpperCase();
+      const shouldWipeOnChal =
+        chalRes.status === 403 &&
+        (Boolean(chalData?.device_revoked) ||
+          chalErrCode === 'DEVICE_REVOKED' ||
+          chalErrCode === 'USER_REVOKED' ||
+          (chalErrCode === 'DEVICE_OR_USER_REVOKED' &&
+            (this.liveAppKeys.size > 0 || this.deviceRegisteredOnServer === true)));
+      if (shouldWipeOnChal) {
+        await this.handleDeviceRevoked('apk_challenge', chalErrCode || 'DEVICE_REVOKED');
+      } else if (
+        chalRes.status === 403 &&
+        (chalErrCode === 'DEVICE_OR_USER_REVOKED' || chalErrCode === 'DEVICE_NOT_REGISTERED')
+      ) {
+        this.deviceRegisteredOnServer = false;
+      }
       return false;
     }
 
@@ -5147,6 +5263,7 @@ export class TelePortClientKeyring {
     const verData = (await verRes.json().catch(() => null)) as {
       ok?: boolean;
       error?: string;
+      device_revoked?: boolean;
       session_token?: string;
       user_hash?: string;
       role?: UserRole;
@@ -5162,8 +5279,20 @@ export class TelePortClientKeyring {
       return false;
     }
     if (!verRes.ok || !verData?.ok || !verData.session_token) {
-      const errCode = String(verData?.error || '').toUpperCase();
-      if (verRes.status === 403 && (errCode === 'DEVICE_OR_USER_REVOKED' || errCode === 'DEVICE_NOT_REGISTERED')) {
+      const errCode = String(verData?.error || '').trim().toUpperCase();
+      const shouldWipeOnVerify =
+        verRes.status === 403 &&
+        (Boolean(verData?.device_revoked) ||
+          errCode === 'DEVICE_REVOKED' ||
+          errCode === 'USER_REVOKED' ||
+          (errCode === 'DEVICE_OR_USER_REVOKED' &&
+            (this.liveAppKeys.size > 0 || this.deviceRegisteredOnServer === true)));
+      if (shouldWipeOnVerify) {
+        await this.handleDeviceRevoked('apk_verify', errCode || 'DEVICE_REVOKED');
+      } else if (
+        verRes.status === 403 &&
+        (errCode === 'DEVICE_OR_USER_REVOKED' || errCode === 'DEVICE_NOT_REGISTERED')
+      ) {
         this.deviceRegisteredOnServer = false;
       }
       return false;
@@ -5419,9 +5548,14 @@ export class TelePortClientKeyring {
       typeof opts.ttlMs === 'number' && Number.isFinite(opts.ttlMs)
         ? Math.max(0, opts.ttlMs)
         : 0;
+    const hasExpectedHighestKey =
+      this.liveAppKeys.size > 0 &&
+      (this.meta.highest_seen_key_version <= 0 ||
+        this.liveAppKeys.has(this.meta.highest_seen_key_version));
     if (
       !opts.force &&
       ttlMs > 0 &&
+      (!this.lastEnvelopesHadKeys || hasExpectedHighestKey) &&
       this.envelopesTtlCache &&
       this.envelopesTtlCache.sessionToken === this.sessionToken &&
       this.deviceKeys?.device_id &&
@@ -5431,7 +5565,15 @@ export class TelePortClientKeyring {
       return this.envelopesTtlCache.ok;
     }
     if (this.refreshEnvelopesInFlight) {
-      return this.refreshEnvelopesInFlight;
+      const inFlightOk = await this.refreshEnvelopesInFlight;
+      if (
+        !opts.force ||
+        (this.liveAppKeys.size > 0 &&
+          (this.meta.highest_seen_key_version <= 0 ||
+            this.liveAppKeys.has(this.meta.highest_seen_key_version)))
+      ) {
+        return inFlightOk;
+      }
     }
     if (this.isExplicitLogoutActive()) {
       return false;
@@ -5443,8 +5585,15 @@ export class TelePortClientKeyring {
         return false;
       }
       const tgInitData = this.isExplicitLogoutActive() ? '' : (getTelegramWebApp()?.initData || '');
+      const hasCompleteLocalKeys =
+        this.liveAppKeys.size > 0 &&
+        (this.meta.highest_seen_key_version <= 0 ||
+          this.liveAppKeys.has(this.meta.highest_seen_key_version));
       const canSendEtag = Boolean(
-        this.lastEnvelopesEtag && this.lastEnvelopesDeviceId === dev.device_id
+        !opts.force &&
+          this.lastEnvelopesEtag &&
+          this.lastEnvelopesDeviceId === dev.device_id &&
+          (!this.lastEnvelopesHadKeys || hasCompleteLocalKeys)
       );
       const devAuthHdrs = this.buildPureBrowserDeviceAuthHeaders('GET', '/api/v1/envelopes/self');
       const res = await fetch(
@@ -5581,13 +5730,6 @@ export class TelePortClientKeyring {
         return false;
       }
       const respEtag = String(res.headers.get('ETag') || '').trim();
-      if (respEtag) {
-        this.lastEnvelopesEtag = respEtag;
-        this.lastEnvelopesDeviceId = dev.device_id;
-      } else {
-        this.lastEnvelopesEtag = '';
-        this.lastEnvelopesDeviceId = '';
-      }
       this.deviceRevoked = false;
       if (typeof data.device_registered === 'boolean') {
         this.deviceRegisteredOnServer = data.device_registered;
@@ -5657,6 +5799,21 @@ export class TelePortClientKeyring {
           timestamp: Date.now(),
         });
       }
+      const serverReportedEnvelopes = receivedCount > 0 || data.has_current_key_envelope === true;
+      const unwrappedCleanly = serverReportedEnvelopes
+        ? unwrapRes.errors === 0 &&
+          this.liveAppKeys.size > 0 &&
+          (serverCurrentKv <= 0 || this.liveAppKeys.has(serverCurrentKv))
+        : unwrapRes.errors === 0;
+      if (respEtag && unwrappedCleanly) {
+        this.lastEnvelopesEtag = respEtag;
+        this.lastEnvelopesDeviceId = dev.device_id;
+        this.lastEnvelopesHadKeys = serverReportedEnvelopes || this.liveAppKeys.size > 0;
+      } else {
+        this.lastEnvelopesEtag = '';
+        this.lastEnvelopesDeviceId = '';
+        this.lastEnvelopesHadKeys = false;
+      }
       await this.persistToHardwareStorage();
       const nowOk = Date.now();
       this.lastSelfEnvelopesResult = {
@@ -5671,12 +5828,14 @@ export class TelePortClientKeyring {
         retryAfterMs: 0,
         checkedAt: nowOk,
       };
-      this.envelopesTtlCache = {
-        fetchedAt: nowOk,
-        deviceId: dev.device_id,
-        sessionToken: this.sessionToken,
-        ok: true,
-      };
+      this.envelopesTtlCache = unwrappedCleanly
+        ? {
+            fetchedAt: nowOk,
+            deviceId: dev.device_id,
+            sessionToken: this.sessionToken,
+            ok: true,
+          }
+        : null;
       return true;
     })();
     this.refreshEnvelopesInFlight = task;
@@ -8018,29 +8177,16 @@ export class TelePortClientKeyring {
       await this.init();
       const inviteId = String(params.inviteId || '').trim();
       const normalizedCode = normalizeVipInviteCode16(params.code16);
-      const dev = await this.ensureDeviceKeypair();
-      const k2EncSig = this.signK2DeviceEncBind(dev);
+      let dev = await this.ensureDeviceKeypair();
       const derived = await deriveWelcomeEnvelopeKeys(normalizedCode, inviteId);
 
       try {
-        const claimHeaders = await this.buildOptionalAccountBindingHeaders(dev.device_id);
-        const claimRes = await fetch('/api/v1/welcome/claim', {
-          method: 'POST',
-          headers: claimHeaders,
-          body: JSON.stringify({
-            invite_id: inviteId,
-            claim_token_b64u: derived.claimTokenB64u,
-            device_id: dev.device_id,
-            device_pubkey_b64u: dev.ed25519_pub_b64u,
-            enc_pub_key: dev.x25519_pub_b64u,
-            enc_key_sig_b64u: k2EncSig,
-            platform: dev.platform,
-            device_name: dev.device_name,
-          }),
-        });
-        const claimData = (await claimRes.json().catch(() => null)) as {
+        type WelcomeClaimResp = {
           ok?: boolean;
           error?: string;
+          device_revoked?: boolean;
+          claimed_by_this_device?: boolean;
+          retry_after_ms?: number;
           envelope_b64u?: string;
           device_tier?: WelcomeDeviceTier;
           role?: 'vip';
@@ -8048,14 +8194,72 @@ export class TelePortClientKeyring {
           session_token?: string;
           attempts_remaining?: number;
         } | null;
+        let claimRes: Response | null = null;
+        let claimData: WelcomeClaimResp = null;
 
-        if (!claimRes.ok || !claimData || !claimData.ok || !claimData.envelope_b64u) {
-          const code = String(claimData?.error || `HTTP_${claimRes.status}`);
+        for (let attempt = 0; attempt < 2; attempt++) {
+          const k2EncSig = this.signK2DeviceEncBind(dev);
+          const claimHeaders = await this.buildOptionalAccountBindingHeaders(dev.device_id);
+          claimRes = await fetch('/api/v1/welcome/claim', {
+            method: 'POST',
+            headers: claimHeaders,
+            body: JSON.stringify({
+              invite_id: inviteId,
+              claim_token_b64u: derived.claimTokenB64u,
+              device_id: dev.device_id,
+              device_pubkey_b64u: dev.ed25519_pub_b64u,
+              enc_pub_key: dev.x25519_pub_b64u,
+              enc_key_sig_b64u: k2EncSig,
+              platform: dev.platform,
+              device_name: dev.device_name,
+            }),
+          });
+          claimData = (await claimRes.json().catch(() => null)) as WelcomeClaimResp;
+          const errUpper = String(claimData?.error || '').trim().toUpperCase();
+          const isDeviceRevoked =
+            claimRes.status === 403 &&
+            errUpper !== 'USER_REVOKED' &&
+            (Boolean(claimData?.device_revoked) || errUpper === 'DEVICE_REVOKED');
+          const isDeviceConflict =
+            claimRes.status === 409 && errUpper === 'DEVICE_ID_CONFLICT';
+          if ((isDeviceRevoked || isDeviceConflict) && attempt === 0) {
+            dev = await this.rotateRevokedLocalDeviceIdentityForRepairing();
+            continue;
+          }
+          break;
+        }
+
+        if (!claimRes || !claimRes.ok || !claimData || !claimData.ok || !claimData.envelope_b64u) {
+          const code = String(claimData?.error || `HTTP_${claimRes?.status || 0}`);
+          const codeUpper = code.trim().toUpperCase();
+          if (
+            codeUpper === 'INVITE_ALREADY_USED' &&
+            claimData?.claimed_by_this_device === true &&
+            this.hasLiveAppKey()
+          ) {
+            this.clearPendingMagicLink();
+            return {
+              ok: true,
+              alreadyActive: true,
+              source: 'welcome',
+              user_hash: this.meta.user_hash,
+              device_id: dev.device_id,
+              is_vip: true,
+              r2_snapshot_public_url: this.getR2SnapshotPublicUrl(),
+              highestKeyVersion: this.meta.highest_seen_key_version,
+              message: 'Dein VIP-Zugang ist auf diesem Gerät bereits aktiv!',
+            };
+          }
+          const retryMs =
+            typeof claimData?.retry_after_ms === 'number' && claimData.retry_after_ms > 0
+              ? claimData.retry_after_ms
+              : undefined;
           return {
             ok: false,
             source: 'welcome',
             errorCode: code,
-            message: this.translateK3OnboardingError(code, claimData?.attempts_remaining),
+            retryAfterMs: retryMs,
+            message: this.translateK3OnboardingError(code, claimData?.attempts_remaining, retryMs),
           };
         }
 
@@ -8077,34 +8281,45 @@ export class TelePortClientKeyring {
           allowTofuReplace: params.allowTofuReplace,
         });
 
-        // Only send ACK after durable persistence + read-back verification succeeded
+        // Only send ACK after durable persistence + read-back verification succeeded (with 1x transient retry)
         let ackSent = false;
         if (applied.readbackOk) {
-          try {
-            const ackBodyStr = JSON.stringify({
-              invite_id: inviteId,
-              device_id: dev.device_id,
-              claim_token_b64u: derived.claimTokenB64u,
-            });
-            const ackHdrs: Record<string, string> = {
-              'Content-Type': 'application/json',
-              'X-Device-Id': dev.device_id,
-              ...(claimData.session_token
-                ? {
-                    Authorization: `Bearer ${claimData.session_token}`,
-                    'X-Teleport-Session': claimData.session_token,
-                  }
-                : {}),
-              ...(this.buildPureBrowserDeviceAuthHeaders('POST', '/api/v1/welcome/ack', ackBodyStr) || {}),
-            };
-            const ackRes = await fetch('/api/v1/welcome/ack', {
-              method: 'POST',
-              headers: ackHdrs,
-              body: ackBodyStr,
-            });
-            ackSent = ackRes.ok;
-          } catch (_ackErr) {
-            ackSent = false;
+          const ackBodyStr = JSON.stringify({
+            invite_id: inviteId,
+            device_id: dev.device_id,
+            claim_token_b64u: derived.claimTokenB64u,
+          });
+          for (let ackAttempt = 0; ackAttempt < 2; ackAttempt++) {
+            try {
+              const ackHdrs: Record<string, string> = {
+                'Content-Type': 'application/json',
+                'X-Device-Id': dev.device_id,
+                ...(claimData.session_token
+                  ? {
+                      Authorization: `Bearer ${claimData.session_token}`,
+                      'X-Teleport-Session': claimData.session_token,
+                    }
+                  : {}),
+                ...(this.buildPureBrowserDeviceAuthHeaders('POST', '/api/v1/welcome/ack', ackBodyStr) || {}),
+              };
+              const ackRes = await fetch('/api/v1/welcome/ack', {
+                method: 'POST',
+                headers: ackHdrs,
+                body: ackBodyStr,
+              });
+              if (ackRes.ok) {
+                ackSent = true;
+                break;
+              }
+              if (ackRes.status >= 400 && ackRes.status < 500 && ackRes.status !== 429) {
+                break;
+              }
+            } catch (_ackErr) {
+              ackSent = false;
+            }
+            if (ackAttempt === 0) {
+              await new Promise((r) => setTimeout(r, 350));
+            }
           }
         }
 
@@ -8152,8 +8367,7 @@ export class TelePortClientKeyring {
         cleanInput = `TPCARD1:${cleanInput}`;
       }
       const parsedCard = parseClubCardPayloadV1(cleanInput);
-      const dev = await this.ensureDeviceKeypair();
-      const k2EncSig = this.signK2DeviceEncBind(dev);
+      let dev = await this.ensureDeviceKeypair();
       const derived =
         parsedCard.mode === 'secret256'
           ? await deriveClubCardKeysV1({
@@ -8168,33 +8382,53 @@ export class TelePortClientKeyring {
             });
 
       try {
-        const headers = await this.buildOptionalAccountBindingHeaders(dev.device_id);
-        const res = await fetch('/api/v1/club-card/claim', {
-          method: 'POST',
-          headers,
-          body: JSON.stringify({
-            card_id: parsedCard.cardId,
-            claim_token_b64u: derived.claimTokenB64u,
-            device_id: dev.device_id,
-            device_pubkey_b64u: dev.ed25519_pub_b64u,
-            enc_pub_key: dev.x25519_pub_b64u,
-            enc_key_sig_b64u: k2EncSig,
-            platform: dev.platform,
-            device_name: dev.device_name,
-          }),
-        });
-        const data = (await res.json().catch(() => null)) as {
+        type ClubCardClaimResp = {
           ok?: boolean;
           error?: string;
+          device_revoked?: boolean;
           envelope_b64u?: string;
           device_tier?: WelcomeDeviceTier;
           user_hash?: string;
           session_token?: string;
           attempts_remaining?: number;
         } | null;
+        let res: Response | null = null;
+        let data: ClubCardClaimResp = null;
 
-        if (!res.ok || !data || !data.ok || !data.envelope_b64u) {
-          const code = String(data?.error || `HTTP_${res.status}`);
+        for (let attempt = 0; attempt < 2; attempt++) {
+          const k2EncSig = this.signK2DeviceEncBind(dev);
+          const headers = await this.buildOptionalAccountBindingHeaders(dev.device_id);
+          res = await fetch('/api/v1/club-card/claim', {
+            method: 'POST',
+            headers,
+            body: JSON.stringify({
+              card_id: parsedCard.cardId,
+              claim_token_b64u: derived.claimTokenB64u,
+              device_id: dev.device_id,
+              device_pubkey_b64u: dev.ed25519_pub_b64u,
+              enc_pub_key: dev.x25519_pub_b64u,
+              enc_key_sig_b64u: k2EncSig,
+              platform: dev.platform,
+              device_name: dev.device_name,
+            }),
+          });
+          data = (await res.json().catch(() => null)) as ClubCardClaimResp;
+          const errUpper = String(data?.error || '').trim().toUpperCase();
+          const isDeviceRevoked =
+            res.status === 403 &&
+            errUpper !== 'USER_REVOKED' &&
+            (Boolean(data?.device_revoked) || errUpper === 'DEVICE_REVOKED');
+          const isDeviceConflict =
+            res.status === 409 && errUpper === 'DEVICE_ID_CONFLICT';
+          if ((isDeviceRevoked || isDeviceConflict) && attempt === 0) {
+            dev = await this.rotateRevokedLocalDeviceIdentityForRepairing();
+            continue;
+          }
+          break;
+        }
+
+        if (!res || !res.ok || !data || !data.ok || !data.envelope_b64u) {
+          const code = String(data?.error || `HTTP_${res?.status || 0}`);
           return {
             ok: false,
             source: 'club_card',
@@ -8250,6 +8484,209 @@ export class TelePortClientKeyring {
     }
   }
 
+  public async redeemGuestPass(rawToken: string): Promise<K3VipUnlockResult> {
+    if (this.redeemMagicLinkInFlight) {
+      return this.redeemMagicLinkInFlight;
+    }
+    const task = (async (): Promise<K3VipUnlockResult> => {
+      await this.init();
+      const cleaned = stripInvisibleKeyChars(rawToken).trim();
+      const tokenMatch = cleaned.match(/\b(tpgp_[A-Za-z0-9_-]{16,128})\b/);
+      const passToken = tokenMatch ? tokenMatch[1] : cleaned;
+      if (!/^tpgp_[A-Za-z0-9_-]{16,128}$/.test(passToken)) {
+        return {
+          ok: false,
+          source: 'guest_pass',
+          errorCode: 'INVALID_GUEST_PASS_FORMAT',
+          detectedKind: 'guest_pass',
+          message: 'Ungültiger Gastpass-Code (muss mit tpgp_ beginnen).',
+        };
+      }
+      let dev = await this.ensureDeviceKeypair();
+      type GuestPassClaimResp = {
+        ok?: boolean;
+        error?: string;
+        detail?: string;
+        device_revoked?: boolean;
+        pass_id?: string;
+        session_token?: string;
+        profile_id?: string;
+        is_guest?: boolean;
+        label?: string;
+        expires_at?: number;
+        wrapped_readonly_app_key_b64u?: string;
+      } | null;
+      let res: Response | null = null;
+      let data: GuestPassClaimResp = null;
+
+      for (let attempt = 0; attempt < 2; attempt++) {
+        res = await fetch('/api/auth/guest-pass', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Device-Id': dev.device_id,
+          },
+          body: JSON.stringify({
+            pass_token: passToken,
+            device_id: dev.device_id,
+          }),
+        });
+        data = (await res.json().catch(() => null)) as GuestPassClaimResp;
+        const errUpper = String(data?.error || '').trim().toUpperCase();
+        const isDeviceRevoked =
+          res.status === 403 &&
+          errUpper !== 'USER_REVOKED' &&
+          errUpper !== 'GUEST_PASS_OWNER_REVOKED' &&
+          (Boolean(data?.device_revoked) || errUpper === 'DEVICE_REVOKED');
+        if (isDeviceRevoked && attempt === 0) {
+          dev = await this.rotateRevokedLocalDeviceIdentityForRepairing();
+          continue;
+        }
+        break;
+      }
+
+      if (!res || !res.ok || !data || !data.ok || !data.session_token) {
+        const errCode = String(data?.error || `HTTP_${res?.status || 0}`);
+        let msg = 'Gastpass konnte nicht eingelöst werden.';
+        if (errCode === 'INVALID_OR_EXPIRED_GUEST_PASS') {
+          msg = 'Dieser Gastpass ist abgelaufen, ungültig oder wurde widerrufen.';
+        } else if (errCode === 'GUEST_PASS_BOUND_OTHER_DEVICE') {
+          msg = 'Dieser Gastpass wurde bereits auf einem anderen Gerät aktiviert.';
+        } else if (errCode === 'GUEST_PASS_OWNER_REVOKED') {
+          msg = 'Der Besitzer dieses Gastpasses ist derzeit gesperrt.';
+        } else if (errCode === 'DEVICE_REVOKED') {
+          msg = 'Dieses Gerät wurde abgemeldet oder gesperrt.';
+        } else if (errCode === 'RATE_LIMITED') {
+          msg = 'Zu viele Versuche. Bitte warte kurz und versuche es erneut.';
+        }
+        return {
+          ok: false,
+          source: 'guest_pass',
+          errorCode: errCode,
+          detectedKind: 'guest_pass',
+          message: msg,
+        };
+      }
+
+      const decodedKeys: Array<[number, Uint8Array]> = [];
+      const rawWrapped = String(data.wrapped_readonly_app_key_b64u || '').trim();
+      if (rawWrapped) {
+        // 1. Try direct 32-byte Live-App-Key in Base64URL
+        try {
+          const rawBytes = base64UrlToBytes(rawWrapped);
+          if (rawBytes.byteLength === 32) {
+            decodedKeys.push([1, rawBytes]);
+          } else if (rawBytes.byteLength > 2) {
+            // 2. Try UTF-8 JSON bundle encoded as Base64URL
+            const asText = new TextDecoder().decode(rawBytes).trim();
+            if (asText.startsWith('{') && asText.endsWith('}')) {
+              const parsed = JSON.parse(asText) as Record<string, unknown>;
+              const singleKey = String(
+                parsed.app_key_b64u || parsed.live_app_key_b64u || parsed.key_b64u || ''
+              ).trim();
+              const singleKv = Math.max(1, Number(parsed.key_version || parsed.kv || 1));
+              if (singleKey) {
+                const kb = base64UrlToBytes(singleKey);
+                if (kb.byteLength === 32) decodedKeys.push([singleKv, kb]);
+              }
+              const keyMapObj = (parsed.app_keys || parsed.live_app_keys) as
+                | Record<string, string>
+                | undefined;
+              if (keyMapObj && typeof keyMapObj === 'object') {
+                for (const [kStr, vStr] of Object.entries(keyMapObj)) {
+                  const kv = Number(kStr);
+                  if (!Number.isInteger(kv) || kv < 1 || typeof vStr !== 'string') continue;
+                  const kb = base64UrlToBytes(vStr.trim());
+                  if (kb.byteLength === 32) decodedKeys.push([kv, kb]);
+                }
+              }
+            }
+          }
+        } catch (_decErr) {
+          // 3. Try raw JSON text directly
+          if (rawWrapped.startsWith('{') && rawWrapped.endsWith('}')) {
+            try {
+              const parsed = JSON.parse(rawWrapped) as Record<string, unknown>;
+              const singleKey = String(
+                parsed.app_key_b64u || parsed.live_app_key_b64u || parsed.key_b64u || ''
+              ).trim();
+              const singleKv = Math.max(1, Number(parsed.key_version || parsed.kv || 1));
+              if (singleKey) {
+                const kb = base64UrlToBytes(singleKey);
+                if (kb.byteLength === 32) decodedKeys.push([singleKv, kb]);
+              }
+            } catch (_jsonErr) {}
+          }
+        }
+      }
+
+      const prevSuppress = this.suppressLiveAppKeyEmit;
+      this.suppressLiveAppKeyEmit = true;
+      try {
+        for (const [kv, kb] of decodedKeys) {
+          const prev = this.liveAppKeys.get(kv);
+          if (prev && prev !== kb) prev.fill(0);
+          this.liveAppKeys.set(kv, kb);
+          if (kv > this.meta.highest_seen_key_version) {
+            this.meta.highest_seen_key_version = kv;
+          }
+        }
+        if (decodedKeys.length > 0) {
+          this.liveAppKeyMutationEpoch++;
+        }
+        this.meta.device_tier = 'leaf';
+        this.setSessionToken(String(data.session_token));
+        this.deviceRegisteredOnServer = true;
+        this.deviceRevoked = false;
+        this.clearExplicitLogoutState();
+        await this.persistToHardwareStorage();
+      } finally {
+        this.suppressLiveAppKeyEmit = prevSuppress;
+      }
+
+      const hasKeyNow = this.hasLiveAppKey();
+      this.broadcastKeyringSyncMessage('keyring_updated');
+      if (hasKeyNow) {
+        this.emitLiveAppKeyAvailable('guest_pass');
+      }
+      emitKeyringWindowEvent('tp:v1-vip-unlocked', {
+        source: 'guest_pass',
+        is_guest: true,
+        is_vip: false,
+        pass_id: String(data.pass_id || ''),
+        label: String(data.label || ''),
+        expires_at: Number(data.expires_at || 0),
+        device_tier: 'leaf',
+        highestKeyVersion: this.meta.highest_seen_key_version,
+        hasLiveAppKey: hasKeyNow,
+        timestamp: Date.now(),
+      });
+
+      this.clearPendingMagicLink();
+      const labelText = data.label ? ` (${String(data.label)})` : '';
+      return {
+        ok: true,
+        source: 'guest_pass',
+        device_id: dev.device_id,
+        is_vip: false,
+        hasLiveAppKey: hasKeyNow,
+        device_tier: 'leaf',
+        detectedKind: 'guest_pass',
+        highestKeyVersion: this.meta.highest_seen_key_version,
+        message: `Gastpass${labelText} aktiviert — Katalog & Telegram-Versand sind bereit!`,
+      };
+    })();
+
+    this.redeemMagicLinkInFlight = task;
+    try {
+      return await task;
+    } finally {
+      if (this.redeemMagicLinkInFlight === task) {
+        this.redeemMagicLinkInFlight = null;
+      }
+    }
+  }
+
   public async redeemPendingMagicLink(opts?: {
     allowTofuReplace?: boolean;
   }): Promise<K3VipUnlockResult> {
@@ -8261,6 +8698,9 @@ export class TelePortClientKeyring {
         errorCode: 'NO_PENDING_MAGIC_LINK',
         message: 'Kein aktiver Einladungslink gefunden.',
       };
+    }
+    if (pending.kind === 'guest_pass') {
+      return this.redeemGuestPass(pending.secretOrCode);
     }
     if (pending.kind === 'club_card') {
       return this.redeemClubCard({
@@ -8424,6 +8864,16 @@ export class TelePortClientKeyring {
       };
     }
 
+    // 3b. Guest Pass (`#gp=tpgp_...` or `tpgp_...`)
+    if (classified.kind === 'guest_pass') {
+      const res = await this.redeemGuestPass(classified.normalizedValue);
+      return {
+        ...res,
+        hasLiveAppKey: res.hasLiveAppKey ?? this.hasLiveAppKey(),
+        detectedKind: 'guest_pass',
+      };
+    }
+
     // 4. VIP Club Card (`#card=...` / `TPCARD1:...` / `cc_...`)
     if (classified.kind === 'club_card') {
       const res = await this.redeemClubCard({
@@ -8501,30 +8951,47 @@ export class TelePortClientKeyring {
     };
   }
 
-  private translateK3OnboardingError(code: string, attemptsRemaining?: number): string {
-    const c = String(code || '').toUpperCase();
+  private translateK3OnboardingError(
+    code: string,
+    attemptsRemaining?: number,
+    retryAfterMs?: number
+  ): string {
+    const c = String(code || '').trim().toUpperCase();
     if (c === 'INVITE_NOT_FOUND' || c === 'CLUB_CARD_NOT_FOUND') {
       return 'Dieser Zugang wurde nicht gefunden. Bitte fordere einen neuen Einladungslink an.';
     }
     if (c === 'INVITE_EXPIRED') {
       return 'Dieser Einladungslink ist leider abgelaufen. Bitte bitte um einen neuen Link.';
     }
-    if (c === 'INVITE_ALREADY_CLAIMED' || c === 'INVITE_COMPLETED') {
-      return 'Dieser Einladungslink wurde bereits auf einem anderen Gerät genutzt.';
+    if (c === 'INVITE_ALREADY_USED' || c === 'INVITE_ALREADY_CLAIMED' || c === 'INVITE_COMPLETED') {
+      return 'Dieser Einladungslink wurde bereits auf einem Gerät eingelöst. Falls du dieses Gerät neu einrichtest, bitte um einen frischen Link oder einen 6-stelligen Live-Code.';
     }
-    if (c === 'INVITE_LOCKED_BY_OTHER_DEVICE') {
-      return 'Dieser Link wird gerade kurz auf einem anderen Gerät aktiviert. Bitte warte einen Moment.';
+    if (c === 'INVITE_IN_USE' || c === 'INVITE_LOCKED_BY_OTHER_DEVICE') {
+      const waitSec =
+        typeof retryAfterMs === 'number' && retryAfterMs > 0
+          ? Math.min(90, Math.max(5, Math.ceil(retryAfterMs / 1000)))
+          : 90;
+      return `Dieser Link wird gerade kurz auf einem anderen Gerät aktiviert (Sperre max. ${waitSec} s). Bitte warte kurz und versuche es gleich noch einmal.`;
     }
     if (c === 'INVITE_BURNED' || c === 'INVITE_REVOKED' || c === 'CLUB_CARD_REVOKED') {
-      return 'Dieser Zugang wurde deaktiviert oder gesperrt.';
+      return 'Dieser Zugang wurde deaktiviert, gesperrt oder nach zu vielen Fehlversuchen verbrannt.';
     }
     if (c === 'INVALID_CLAIM_TOKEN') {
       return typeof attemptsRemaining === 'number'
         ? `Der Zugangscode stimmt nicht (noch ${attemptsRemaining} Versuche).`
         : 'Der Zugangscode stimmt leider nicht. Bitte prüfe alle Zeichen.';
     }
-    if (c === 'DEVICE_REVOKED' || c === 'USER_REVOKED') {
-      return 'Dieses Gerät ist derzeit gesperrt. Bitte melde dich beim Gastgeber.';
+    if (c === 'DEVICE_ID_CONFLICT') {
+      return 'Diese Geräte-ID gehört bereits zu einem anderen Konto. Bitte versuche es einfach noch einmal — TelePort erstellt dann automatisch eine frische Geräte-ID.';
+    }
+    if (c === 'MAX_ACTIVE_DEVICES_REACHED') {
+      return 'Maximale Geräteanzahl (4 Geräte) für dieses Konto erreicht. Bitte entferne zuerst ein altes Gerät unter „Meine Geräte“.';
+    }
+    if (c === 'TICKET_ALREADY_CONSUMED' || c === 'TICKET_EXPIRED') {
+      return 'Dieser Verbindungscode ist abgelaufen oder bereits abgeschlossen. Bitte fordere einfach einen neuen Code an.';
+    }
+    if (c === 'DEVICE_REVOKED' || c === 'USER_REVOKED' || c === 'USER_REVOKED_OR_INACTIVE') {
+      return 'Dieses Gerät oder Konto ist derzeit gesperrt. Bitte melde dich beim Gastgeber.';
     }
     if (c === 'RATE_LIMITED') {
       return 'Zu viele Versuche in kurzer Zeit. Bitte warte kurz und probiere es gleich noch einmal.';
@@ -8583,12 +9050,14 @@ export class TelePortClientKeyring {
       lastStatus = res.status;
       data = (await res.json().catch(() => null)) as LivePairingOpenResp;
 
+      const errUpper = String(data?.error || '').trim().toUpperCase();
       const isRevokedErr =
         res.status === 403 &&
-        (Boolean(data?.device_revoked) ||
-          String(data?.error || '').trim().toUpperCase() === 'DEVICE_REVOKED');
-      if (isRevokedErr && attempt === 0) {
-        // Previously removed browser retains a permanently banned device_id in IndexedDB:
+        (Boolean(data?.device_revoked) || errUpper === 'DEVICE_REVOKED');
+      const isConflictErr =
+        res.status === 409 && errUpper === 'DEVICE_ID_CONFLICT';
+      if ((isRevokedErr || isConflictErr) && attempt === 0) {
+        // Previously removed or cross-account browser retains a conflicting/banned device_id in IndexedDB:
         // cleanly rotate the local device identity once and retry live-pairing.
         dev = await this.rotateRevokedLocalDeviceIdentityForRepairing();
         continue;
@@ -8689,6 +9158,53 @@ export class TelePortClientKeyring {
     }
   }
 
+  private async sendLivePairingAckWithRetry(
+    ticketCode: string,
+    deviceId: string,
+    sessionToken?: string
+  ): Promise<boolean> {
+    const cleanTicket = String(ticketCode || '').trim();
+    const cleanDevId = String(deviceId || '').trim();
+    if (!cleanTicket || !cleanDevId) return false;
+    const bodyStr = JSON.stringify({
+      ticket_code: cleanTicket,
+      device_id: cleanDevId,
+    });
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        const devAuthHdrs = this.buildPureBrowserDeviceAuthHeaders(
+          'POST',
+          '/api/v1/live-pairing/ack',
+          bodyStr
+        );
+        const hdrs: Record<string, string> = {
+          'Content-Type': 'application/json',
+          'X-Device-Id': cleanDevId,
+          ...(sessionToken
+            ? {
+                Authorization: `Bearer ${sessionToken}`,
+                'X-Teleport-Session': sessionToken,
+              }
+            : {}),
+          ...(devAuthHdrs || {}),
+        };
+        const res = await fetch('/api/v1/live-pairing/ack', {
+          method: 'POST',
+          headers: hdrs,
+          body: bodyStr,
+        });
+        if (res.ok) return true;
+        if (res.status >= 400 && res.status < 500 && res.status !== 429) return false;
+      } catch (_ackErr) {
+        // Retry once on transient network drop
+      }
+      if (attempt === 0) {
+        await new Promise((r) => setTimeout(r, 350));
+      }
+    }
+    return false;
+  }
+
   public async confirmPendingLivePairingTofu(): Promise<K3VipUnlockResult> {
     const pending = this.pendingLivePairingTofuApproval;
     if (!pending) {
@@ -8707,6 +9223,13 @@ export class TelePortClientKeyring {
       source: 'live_pairing',
       allowTofuReplace: true,
     });
+    const ackSent = applied.readbackOk
+      ? await this.sendLivePairingAckWithRetry(
+          pending.ticketCode,
+          pending.deviceId,
+          pending.sessionToken
+        )
+      : false;
     this.activeLivePairingTicket = null;
     return {
       ok: true,
@@ -8717,6 +9240,7 @@ export class TelePortClientKeyring {
       device_tier: pending.payload.device_tier,
       r2_snapshot_public_url: this.getR2SnapshotPublicUrl(),
       highestKeyVersion: applied.highestKeyVersion,
+      ackSent,
       message: 'Gerät erfolgreich als VIP verbunden!',
     };
   }
@@ -8831,6 +9355,9 @@ export class TelePortClientKeyring {
             sessionToken,
             source: 'live_pairing',
           });
+          const ackSent = applied.readbackOk
+            ? await this.sendLivePairingAckWithRetry(ticketCode, dev.device_id, sessionToken)
+            : false;
           this.pendingLivePairingTofuApproval = null;
           this.activeLivePairingTicket = null;
           return {
@@ -8844,12 +9371,14 @@ export class TelePortClientKeyring {
               device_tier: unwrapped.device_tier,
               r2_snapshot_public_url: this.getR2SnapshotPublicUrl(),
               highestKeyVersion: applied.highestKeyVersion,
+              ackSent,
               message: 'Gerät erfolgreich als VIP verbunden!',
             },
           };
         } catch (err) {
           if (err instanceof TofuViolationError) {
             this.pendingLivePairingTofuApproval = {
+              ticketCode,
               payload: unwrapped,
               userHash,
               sessionToken,

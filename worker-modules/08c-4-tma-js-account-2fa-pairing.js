@@ -1139,6 +1139,27 @@
         return false;
       }
 
+      // Alle aktiven, nicht gesperrten Katalog-Nutzer (VIP, Admin, Katalog-Key, Gast-Pass / V1-Sitzung) dürfen Bot-Delivery nutzen.
+      function canCurrentUserRequestBotStreamClient() {
+        if (state && state.authUser && state.authUser.isRevoked) {
+          return false;
+        }
+        if (isCurrentUserVip()) {
+          return true;
+        }
+        if (state && state.authUser && state.authUser.isGuestPass) {
+          return true;
+        }
+        try {
+          if (window.TelePortKeyring && typeof window.TelePortKeyring.getSessionToken === "function") {
+            const v1Tok = String(window.TelePortKeyring.getSessionToken() || "").trim();
+            if (v1Tok.startsWith("tp1s.")) return true;
+          }
+        } catch (_e) {}
+        return false;
+      }
+      window.canCurrentUserRequestBotStreamClient = canCurrentUserRequestBotStreamClient;
+
       // Sichtbarkeitsprüfung für das grüne VIP-Punkt-Icon:
       // Sichtbar für VIPs, Admins sowie jeden Nutzer, der den Katalog-Schlüssel (Live-App-Key) besitzt.
       function canDisplayVipGreenDotClient() {

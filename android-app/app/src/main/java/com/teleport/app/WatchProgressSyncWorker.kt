@@ -190,7 +190,7 @@ class WatchProgressSyncWorker(
             }
 
             // Contract V1.4-Final §1.2 / §4.1: watch_progress.key_version is user_key_version (independent of app_key_version)
-            val keyVersion = initialRow.keyVersion.coerceAtLeast(1)
+            val keyVersion = (latestLocal?.keyVersion ?: initialRow.keyVersion).coerceAtLeast(1)
             val stateJson = JSONObject().apply {
                 put("media_id", initialRow.mediaId)
                 put("season", initialRow.season)
@@ -325,7 +325,7 @@ class WatchProgressSyncWorker(
                             )
                             val parsedServerState = JSONObject(decryptedServerJson)
                             val stateTs = parsedServerState.optLong("updated_at", 0L)
-                            if (serverRowUpdatedAt <= 0L && stateTs > 0L) {
+                            if (stateTs > 0L && (serverRowUpdatedAt <= 0L || stateTs > serverRowUpdatedAt)) {
                                 serverUpdatedAt = stateTs
                             }
                             serverPosSec = parsedServerState.optInt("position_sec", serverPosSec)

@@ -229,9 +229,17 @@ def upsert_admin_contact_by_hash_0600(
         return False
 
 
+ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
+
+
+def strip_ansi_escapes(text: str) -> str:
+    """Removes ANSI terminal escape/color sequences from CLI output."""
+    return ANSI_ESCAPE_RE.sub("", text or "")
+
+
 def extract_json_object_from_output(out: str) -> dict:
-    """Safely extracts the last valid JSON object printed by a CLI tool (ignoring npx/npm preamble lines)."""
-    text = (out or "").strip()
+    """Safely extracts the last valid JSON object printed by a CLI tool (stripping ANSI codes & ignoring preamble/suffix)."""
+    text = strip_ansi_escapes(out).strip()
     if not text:
         raise ValueError("Empty CLI output")
     try:
@@ -258,6 +266,58 @@ def extract_json_object_from_output(out: str) -> dict:
     if last_obj is not None:
         return last_obj
     raise ValueError("No valid JSON object found in CLI output")
+
+
+def extract_json_array_from_output(out: str) -> list:
+    """Safely extracts the last valid JSON array printed by a CLI tool (stripping ANSI codes & ignoring [wrangler]/[WARNING] lines)."""
+    text = strip_ansi_escapes(out).strip()
+    if not text:
+        raise ValueError("Empty CLI output")
+    try:
+        arr = json.loads(text)
+        if isinstance(arr, list):
+            return arr
+    except Exception:
+        pass
+    dec = json.JSONDecoder()
+    last_arr: Optional[list] = None
+    idx = 0
+    n = len(text)
+    while idx < n:
+        pos = text.find("[", idx)
+        if pos < 0:
+            break
+        try:
+            cand, end_pos = dec.raw_decode(text, pos)
+            if isinstance(cand, list):
+                last_arr = cand
+            idx = max(pos + 1, end_pos)
+        except Exception:
+            idx = pos + 1
+    if last_arr is not None:
+        return last_arr
+    raise ValueError("No valid JSON array found in CLI output")
+
+
+def filter_active_lan_beam_keys(devices: List[dict]) -> Dict[str, str]:
+    """Builds the PC-LAN-Beam Ed25519 allowlist strictly excluding revoked devices and non-active users."""
+    allowed: Dict[str, str] = {}
+    for d in devices or []:
+        if not isinstance(d, dict):
+            continue
+        if d.get("is_revoked"):
+            continue
+        rev_at = d.get("revoked_at")
+        if rev_at not in (None, "", 0, "0", False):
+            continue
+        u_status = str(d.get("status") or d.get("user_status") or "active").strip().lower()
+        if u_status != "active":
+            continue
+        dev_id = str(d.get("device_id") or "").strip()
+        pub_key = str(d.get("device_pubkey_b64u") or "").strip()
+        if dev_id and pub_key:
+            allowed[dev_id] = pub_key
+    return allowed
 
 
 # --- Minimal Pure-Python QR Code Encoder (ISO/IEC 18004 Byte Mode, ECC-L, V1..V14) ---
@@ -2419,7 +2479,7 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
             err_msg = warn_info[1] if warn_info else "wrangler d1 execute fehlgeschlagen"
             return {"status": "error", "error": err_msg}
         try:
-            arr = json.loads(out[out.find("[") :])
+            arr = extract_json_array_from_output(out)
             row = (arr[0].get("results") or [{}])[0]
             size_bytes = int((arr[0].get("meta") or {}).get("size_after") or 0)
             return {
@@ -2682,7 +2742,7 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
             loaded_rows: Optional[List[dict]] = None
             if rc2 == 0 and "[" in out2:
                 try:
-                    loaded_rows = json.loads(out2[out2.find("[") :])[0].get("results") or []
+                    loaded_rows = extract_json_array_from_output(out2)[0].get("results") or []
                 except Exception:
                     loaded_rows = None
 
@@ -3310,10 +3370,16 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
             return -1, f"Zeitüberschreitung nach {int(timeout_sec or 0)}s."
         return rc, "\n".join(collected)
 
-    def _run_background(self, title: str, fn: Callable[[], Tuple[bool, str]]) -> None:
+    def _run_background(
+        self,
+        title: str,
+        fn: Callable[[], Tuple[bool, str]],
+        on_complete: Optional[Callable[[bool, str], None]] = None,
+    ) -> None:
         if self.running_task:
             self.show_toast("Es läuft bereits eine Aktion — bitte kurz warten.")
             return
+        self.running_task = True
         self._set_busy(True, f"{title}…")
         self.append_log(f"=== {title} ===")
 
@@ -3328,17 +3394,33 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
                 msg = str(exc)
             finally:
                 if ok:
-                    self._set_status(f"Fertig: {msg or title}", 1.0)
-                    self._set_busy(False)
                     self.append_log(f"=== Fertig: {msg or title} ===")
-                    GLib.idle_add(self.show_toast, msg or f"{title} erfolgreich!")
                 else:
-                    self._set_status(f"Hinweis/Fehler: {title}", 0.0)
-                    self._set_busy(False)
                     self.append_log(f"=== Abgebrochen: {msg or title} ===")
                     self._reveal_log_on_error()
-                    GLib.idle_add(self.show_toast, msg or f"{title} fehlgeschlagen — siehe Details.")
-                GLib.idle_add(self._refresh_autofill_status)
+
+                def _finish_on_main() -> bool:
+                    # Release busy lock strictly BEFORE firing follow-up callbacks (prevents Busy-Deadlocks)
+                    self.running_task = False
+                    self.spinner.stop()
+                    self.spinner.set_visible(False)
+                    if ok:
+                        self.progress_bar.set_text(f"Fertig: {msg or title}")
+                        self.progress_bar.set_fraction(1.0)
+                        self.show_toast(msg or f"{title} erfolgreich!")
+                    else:
+                        self.progress_bar.set_text(f"Hinweis/Fehler: {title}")
+                        self.progress_bar.set_fraction(0.0)
+                        self.show_toast(msg or f"{title} fehlgeschlagen — siehe Details.")
+                    self._refresh_autofill_status()
+                    if on_complete is not None:
+                        try:
+                            on_complete(ok, msg)
+                        except Exception as cb_exc:
+                            self.append_log(f"Folge-Aktion fehlgeschlagen: {cb_exc}")
+                    return False
+
+                GLib.idle_add(_finish_on_main)
 
         threading.Thread(target=worker, daemon=True).start()
 
@@ -4210,6 +4292,75 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
         self.vip_invites_exp.add_suffix(btn_vip_inv_load)
         grp_vip_cockpit.add(self.vip_invites_exp)
 
+        # Dauerhafte Kopier- & QR-Leiste für die zuletzt erstellte ★ VIP-Einladung
+        self._last_vip_invite: Dict[str, str] = {
+            "invite_id": "",
+            "name": "",
+            "magic_link": "",
+            "copyable_code": "",
+            "telegram_tma_link": "",
+            "telegram_bot_link": "",
+            "whatsapp_share_text": "",
+            "telegram_share_text": "",
+        }
+        self.vip_last_invite_exp = Adw.ExpanderRow(
+            title="Letzte ★ VIP-Einladung &amp; Kopier-Links",
+            subtitle="Noch keine ★ VIP-Einladung in dieser Sitzung erstellt — alle Links &amp; QR-Code bleiben hier abrufbar",
+        )
+        btn_vip_last_qr = Gtk.Button(label="QR-Code", valign=Gtk.Align.CENTER)
+        btn_vip_last_qr.set_tooltip_text("QR-Code &amp; Kopier-Dialog der letzten ★ VIP-Einladung erneut öffnen")
+        btn_vip_last_qr.connect("clicked", self._on_show_last_vip_invite_qr_dialog)
+        self.vip_last_invite_exp.add_suffix(btn_vip_last_qr)
+
+        def _make_vip_copy_row(title: str, key: str, toast_ok: str) -> Adw.ActionRow:
+            row = Adw.ActionRow(title=title, subtitle="Noch nicht erstellt")
+            btn = Gtk.Button(icon_name="edit-copy-symbolic", valign=Gtk.Align.CENTER)
+            btn.add_css_class("flat")
+            btn.set_tooltip_text(f"{title} kopieren")
+            btn.connect(
+                "clicked",
+                lambda _b, k=key, ok_msg=toast_ok: (
+                    self._copy_text_to_clipboard(self._last_vip_invite.get(k, ""), ok_msg)
+                    if self._last_vip_invite.get(k, "")
+                    else self.show_toast("Bitte zuerst oben eine ★ VIP-Einladung erstellen.")
+                ),
+            )
+            row.add_suffix(btn)
+            self.vip_last_invite_exp.add_row(row)
+            return row
+
+        self.vip_last_magic_row = _make_vip_copy_row(
+            "1-Klick-PWA-/Zauberlink (Browser)",
+            "magic_link",
+            "1-Klick-PWA-/Zauberlink kopiert!",
+        )
+        self.vip_last_code_row = _make_vip_copy_row(
+            "★ VIP-Zugangscode (zum Einfügen in der App)",
+            "copyable_code",
+            "★ VIP-Zugangscode kopiert!",
+        )
+        self.vip_last_tma_row = _make_vip_copy_row(
+            "Telegram Mini-App-Link",
+            "telegram_tma_link",
+            "Telegram Mini-App-Link kopiert!",
+        )
+        self.vip_last_bot_row = _make_vip_copy_row(
+            "Telegram Bot-Chat-Link (für Bot-Versand)",
+            "telegram_bot_link",
+            "Telegram Bot-Chat-Link kopiert!",
+        )
+        self.vip_last_wa_row = _make_vip_copy_row(
+            "WhatsApp / SMS / Browser-Nachricht",
+            "whatsapp_share_text",
+            "WhatsApp-/SMS-Nachricht kopiert!",
+        )
+        self.vip_last_tg_row = _make_vip_copy_row(
+            "Telegram-Nachricht (Link + Code)",
+            "telegram_share_text",
+            "Telegram-Nachricht kopiert!",
+        )
+        grp_vip_cockpit.add(self.vip_last_invite_exp)
+
         # 6-Ziffern-Freigabe-Karte (Telefon-Hilfe, Fire TV & verlorenes Handy)
         self.vip_live_code_row = Adw.EntryRow(title="6-Ziffern-Freigabe-Code (Telefon-Hilfe / Fire TV / neues Handy)")
         btn_live_lookup = Gtk.Button(label="Ticket prüfen", valign=Gtk.Align.CENTER)
@@ -4357,89 +4508,6 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
         u_btn_row.add_suffix(u_btn_box)
         grp_users.add(u_btn_row)
         body.append(grp_users)
-
-        grp_invites = Adw.PreferencesGroup(
-            title="1-Klick-Einladungslinks für Freunde (ohne ID-Tippen!)",
-            description="Erzeugt sichere Einladungslinks (Mini-App ?startapp=inv_… &amp; Bot-Chat ?start=inv_…). In der Datenbank landet nur ein SHA-256-Hash.",
-        )
-        self.inv_label_row = Adw.EntryRow(title="Name / Notiz (optional, z. B. Max)")
-        b_inv_new = Gtk.Button(label="Einladen + QR", valign=Gtk.Align.CENTER)
-        b_inv_new.add_css_class("suggested-action")
-        b_inv_new.set_tooltip_text("Erstellt sofort einen 1-Klick-Link + QR-Code mit automatischer Schlüssel-Zustellung")
-        b_inv_new.connect("clicked", self._on_admin_create_invite)
-        self.inv_label_row.add_suffix(b_inv_new)
-        grp_invites.add(self.inv_label_row)
-
-        self._adm_invite_rows: List[Gtk.Widget] = []
-        self.adm_invites_list_exp = Adw.ExpanderRow(
-            title="Aktive Einladungen &amp; Link-Optionen",
-            subtitle="Links laden, Gültigkeit ändern oder letzten Link erneut kopieren",
-        )
-        b_inv_list = Gtk.Button(label="Links laden", valign=Gtk.Align.CENTER)
-        b_inv_list.connect("clicked", lambda b: (self.adm_invites_list_exp.set_expanded(True), self._on_admin_list_invites(b)))
-        self.adm_invites_list_exp.add_suffix(b_inv_list)
-
-        self.inv_max_uses_row = Adw.EntryRow(title="Max. Nutzungen (Standard: 1)")
-        self.inv_max_uses_row.set_text("1")
-        self.inv_hours_row = Adw.EntryRow(title="Gültigkeit in Stunden (Standard: 72)")
-        self.inv_hours_row.set_text("72")
-
-        self.inv_last_pwa_row = Adw.ActionRow(
-            title="Letzter 1-Klick-PWA-Link",
-            subtitle="Noch kein Link erstellt",
-        )
-        self._last_inv_pwa_link = ""
-        b_cp_pwa = Gtk.Button(icon_name="edit-copy-symbolic", valign=Gtk.Align.CENTER)
-        b_cp_pwa.add_css_class("flat")
-        b_cp_pwa.set_tooltip_text("1-Klick-PWA-Link kopieren")
-        b_cp_pwa.connect("clicked", lambda _b: self._copy_text_to_clipboard(self._last_inv_pwa_link, "PWA-Einladungslink kopiert!") if self._last_inv_pwa_link else self.show_toast("Bitte zuerst eine Einladung erstellen."))
-        self.inv_last_pwa_row.add_suffix(b_cp_pwa)
-
-        self.inv_last_tpkey_row = Adw.ActionRow(
-            title="Letzter Sicherheits-Code (TPKEY1)",
-            subtitle="Noch kein Code erstellt",
-        )
-        self._last_inv_tpkey = ""
-        self._last_inv_label = ""
-        tpk_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4, valign=Gtk.Align.CENTER)
-        b_show_inv_qr = Gtk.Button(label="QR-Code")
-        b_show_inv_qr.add_css_class("suggested-action")
-        b_show_inv_qr.connect("clicked", self._on_show_last_invite_qr_dialog)
-        b_cp_tpk = Gtk.Button(icon_name="edit-copy-symbolic")
-        b_cp_tpk.add_css_class("flat")
-        b_cp_tpk.set_tooltip_text("TPKEY1-Sicherheits-Code kopieren")
-        b_cp_tpk.connect("clicked", lambda _b: self._copy_text_to_clipboard(self._last_inv_tpkey, "Sicherheits-Code (TPKEY1) kopiert!") if self._last_inv_tpkey else self.show_toast("Bitte zuerst eine Einladung erstellen."))
-        tpk_box.append(b_show_inv_qr)
-        tpk_box.append(b_cp_tpk)
-        self.inv_last_tpkey_row.add_suffix(tpk_box)
-
-        self.inv_last_mini_row = Adw.ActionRow(title="Telegram Mini-App-Link (?startapp=)", subtitle="Noch kein Link erstellt")
-        self._last_inv_mini_link = ""
-        b_cp_mini = Gtk.Button(icon_name="edit-copy-symbolic", valign=Gtk.Align.CENTER)
-        b_cp_mini.add_css_class("flat")
-        b_cp_mini.connect("clicked", lambda _b: self._copy_text_to_clipboard(self._last_inv_mini_link, "Telegram Mini-App-Link kopiert!") if self._last_inv_mini_link else None)
-        self.inv_last_mini_row.add_suffix(b_cp_mini)
-
-        self.inv_last_bot_row = Adw.ActionRow(title="Telegram Bot-Chat-Link (?start=)", subtitle="Noch kein Link erstellt")
-        self._last_inv_bot_link = ""
-        b_cp_bot = Gtk.Button(icon_name="edit-copy-symbolic", valign=Gtk.Align.CENTER)
-        b_cp_bot.add_css_class("flat")
-        b_cp_bot.connect("clicked", lambda _b: self._copy_text_to_clipboard(self._last_inv_bot_link, "Bot-Chat-Link kopiert!") if self._last_inv_bot_link else None)
-        self.inv_last_bot_row.add_suffix(b_cp_bot)
-
-        inv_opts_exp = Adw.ExpanderRow(
-            title="Einladungs-Optionen &amp; letzte Links",
-            subtitle="Max. Nutzungen (1), Gültigkeit (72 Std.) &amp; Kopier-Links",
-        )
-        inv_opts_exp.add_row(self.inv_max_uses_row)
-        inv_opts_exp.add_row(self.inv_hours_row)
-        inv_opts_exp.add_row(self.inv_last_pwa_row)
-        inv_opts_exp.add_row(self.inv_last_tpkey_row)
-        inv_opts_exp.add_row(self.inv_last_mini_row)
-        inv_opts_exp.add_row(self.inv_last_bot_row)
-        grp_invites.add(inv_opts_exp)
-        grp_invites.add(self.adm_invites_list_exp)
-        body.append(grp_invites)
 
         grp_dev = Adw.PreferencesGroup(
             title="Geräte &amp; Schlüssel",
@@ -4733,11 +4801,11 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
 
         grp_guest = Adw.PreferencesGroup(
             title="Gastpässe (24h / 7 Tage, widerrufbar)",
-            description="Zeigt alle aktiven, abgelaufenen und widerrufenen Read-Only-Gastpässe deiner Nutzer und erlaubt sofortigen Admin-Widerruf.",
+            description="Zeigt alle aktiven, abgelaufenen und widerrufenen Gastpässe (Lesezugriff + Bot-Versand, keine Admin-/Schreibrechte) und erlaubt sofortigen Admin-Widerruf.",
         )
         r_gp_act = Adw.ActionRow(
             title="Gastpässe aus der Cloud laden",
-            subtitle="Gastpässe sind strikt schreibgeschützt (keine Downloads/Wünsche) und jederzeit sperrbar",
+            subtitle="Gastpässe bieten Lesezugriff + Bot-Versand, keine Admin-/Schreibrechte und sind jederzeit sperrbar",
         )
         b_gp_load = Gtk.Button(label="Gastpässe laden", valign=Gtk.Align.CENTER)
         b_gp_load.connect("clicked", self._on_admin_list_guest_passes)
@@ -4823,9 +4891,9 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
         r_d1.add_suffix(b_box)
         grp_bkp.add(r_d1)
 
-        r_diag = Adw.ActionRow(
+        self.step6_diag_row = Adw.ActionRow(
             title="Diagnose &amp; Live-Server-Log",
-            subtitle="Prüft alle APIs oder schneidet 15 Sekunden echte Cloudflare-Worker-Logs mit",
+            subtitle="Prüft alle APIs (öffnet Live-Übersicht) oder schneidet 15 Sekunden echte Cloudflare-Worker-Logs mit",
         )
         d_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8, valign=Gtk.Align.CENTER)
         b_all_api = Gtk.Button(label="Alle APIs testen")
@@ -4834,8 +4902,8 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
         b_tail.connect("clicked", self._on_capture_live_logs)
         d_box.append(b_all_api)
         d_box.append(b_tail)
-        r_diag.add_suffix(d_box)
-        grp_bkp.add(r_diag)
+        self.step6_diag_row.add_suffix(d_box)
+        grp_bkp.add(self.step6_diag_row)
 
         self.worker_url_row = Adw.EntryRow(title="Deine Server-Adresse")
         self.worker_url_row.set_text(self.cfg["worker_url"])
@@ -5143,7 +5211,16 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
         self._refresh_autofill_status()
 
     def _on_worker_url_changed(self, row: Adw.EntryRow) -> None:
-        self.cfg["worker_url"] = row.get_text().strip()
+        if getattr(self, "_syncing_worker_url", False):
+            return
+        val = row.get_text().strip().rstrip("/")
+        self.cfg["worker_url"] = val
+        self._syncing_worker_url = True
+        try:
+            if hasattr(self, "cf_worker_url_row") and self.cf_worker_url_row.get_text().strip().rstrip("/") != val:
+                self.cf_worker_url_row.set_text(val)
+        finally:
+            self._syncing_worker_url = False
         save_config(self.cfg)
 
     def _on_github_repo_changed(self, row: Adw.EntryRow) -> None:
@@ -5289,7 +5366,7 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
         if rc != 0 or "[" not in out:
             return None
         try:
-            dbs = json.loads(out[out.find("[") :])
+            dbs = extract_json_array_from_output(out)
             for item in dbs:
                 if isinstance(item, dict) and str(item.get("name", "")).strip() == db_name:
                     uuid = str(item.get("uuid", "")).strip()
@@ -5316,7 +5393,7 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
             sec_names: List[str] = []
             if rc_sec == 0 and "[" in out_sec:
                 try:
-                    for item in json.loads(out_sec[out_sec.find("[") :]):
+                    for item in extract_json_array_from_output(out_sec):
                         if isinstance(item, dict) and item.get("name"):
                             sec_names.append(str(item["name"]))
                 except Exception:
@@ -5425,10 +5502,16 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
         self.append_log("Alle Zugangsdaten & Variablen lokal im 0600-Tresor gespeichert.")
 
     def _on_cf_worker_url_changed(self, row: Adw.EntryRow) -> None:
+        if getattr(self, "_syncing_worker_url", False):
+            return
         val = row.get_text().strip().rstrip("/")
         self.cfg["worker_url"] = val
-        if hasattr(self, "worker_url_row") and self.worker_url_row.get_text().strip().rstrip("/") != val:
-            self.worker_url_row.set_text(val)
+        self._syncing_worker_url = True
+        try:
+            if hasattr(self, "worker_url_row") and self.worker_url_row.get_text().strip().rstrip("/") != val:
+                self.worker_url_row.set_text(val)
+        finally:
+            self._syncing_worker_url = False
         save_config(self.cfg)
 
     def _collect_wrangler_vars(self, repo_dir: str) -> Dict[str, str]:
@@ -5452,21 +5535,27 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
         return {k: v for k, v in vars_map.items() if v != ""}
 
     def _on_autofill_all_vars(self, _btn: Gtk.Button) -> None:
+        # Capture ALL GTK widget values on the GTK main thread before starting worker thread
         repo_dir = self.repo_dir_row.get_text().strip()
         bot_token = self.bot_token_row.get_text().strip()
         delivery_tokens = self.delivery_tokens_row.get_text().strip()
-        storage_ids = self.storage_channels_row.get_text().strip()
+        cur_storage_ids = self.storage_channels_row.get_text().strip()
         cur_harvest = self.harvest_cache_row.get_text().strip()
         cur_bot_user = self.bot_username_row.get_text().strip()
         cur_deliv_users = self.delivery_usernames_row.get_text().strip()
         cur_origins = self.allowed_origins_row.get_text().strip()
         cur_worker = self.cf_worker_url_row.get_text().strip().rstrip("/")
-        cur_gh = self.github_repo_row.get_text().strip()
+        cur_gh = self.github_repo_row.get_text().strip().strip("/")
+        cur_rapidapi_host = self.rapidapi_host_row.get_text().strip()
+        cur_import_input = self.import_input_row.get_text().strip()
+        base_vars_map = self._collect_wrangler_vars(repo_dir)
 
         def task() -> Tuple[bool, str]:
             filled: List[str] = []
             proj = read_project_settings(repo_dir)
             w_url = cur_worker or proj["worker_url"]
+            eff_storage_ids = cur_storage_ids
+            eff_gh = cur_gh
             if w_url and not cur_worker:
                 GLib.idle_add(self.cf_worker_url_row.set_text, w_url)
                 filled.append("Worker-URL")
@@ -5477,24 +5566,24 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
             if apk_ver:
                 GLib.idle_add(self.apk_version_row.set_text, apk_ver)
                 filled.append(f"APK_VERSION={apk_ver}")
-            if not cur_gh and proj["github_repo"]:
-                GLib.idle_add(self.github_repo_row.set_text, proj["github_repo"])
+            if not eff_gh and proj["github_repo"]:
+                eff_gh = proj["github_repo"].strip("/")
+                GLib.idle_add(self.github_repo_row.set_text, eff_gh)
                 filled.append("APK_GITHUB_REPO")
-            if not self.rapidapi_host_row.get_text().strip():
+            if not cur_rapidapi_host:
                 GLib.idle_add(self.rapidapi_host_row.set_text, "movie-trailers-now.p.rapidapi.com")
                 filled.append("RAPIDAPI_TRAILERS_HOST")
-            if not storage_ids:
-                cat_file = self.import_input_row.get_text().strip()
-                if cat_file and os.path.isfile(cat_file):
+            if not eff_storage_ids:
+                if cur_import_input and os.path.isfile(cur_import_input):
                     self._set_status("Suche Kanal-IDs in lokaler Katalog-Datei…", 0.25)
-                    found_chs = scan_channel_ids_from_catalog(cat_file)
+                    found_chs = scan_channel_ids_from_catalog(cur_import_input)
                     if found_chs:
                         joined_chs = ",".join(cid for cid, _ in found_chs[:10])
-                        storage_ids = joined_chs
+                        eff_storage_ids = joined_chs
                         GLib.idle_add(self.storage_channels_row.set_text, joined_chs)
                         filled.append(f"STORAGE_CHANNEL_IDS({len(found_chs)})")
-            if not cur_harvest and storage_ids:
-                first_ch = storage_ids.split(",")[0].strip()
+            if not cur_harvest and eff_storage_ids:
+                first_ch = eff_storage_ids.split(",")[0].strip()
                 if first_ch:
                     GLib.idle_add(self.harvest_cache_row.set_text, first_ch)
                     filled.append("HARVEST_CACHE_CHAT_ID")
@@ -5515,12 +5604,17 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
                     GLib.idle_add(self.delivery_usernames_row.set_text, ",".join(names))
                     filled.append(f"DELIVERY_BOT_USERNAMES({len(names)})")
 
-            vars_map = self._collect_wrangler_vars(repo_dir)
+            vars_map = dict(base_vars_map)
             if w_url:
                 vars_map["WEBHOOK_URL"] = f"{w_url}/"
                 vars_map["WEBAPP_URL"] = w_url
                 if not cur_origins:
                     vars_map["ALLOWED_ORIGINS"] = w_url
+            if apk_ver:
+                vars_map["APK_VERSION"] = apk_ver
+            if eff_gh and "/" in eff_gh:
+                vars_map["APK_GITHUB_REPO"] = eff_gh
+                vars_map["APK_DOWNLOAD_URL"] = f"https://github.com/{eff_gh}/releases/latest/download/TelePort-Universal.apk"
             if sync_wrangler_vars(repo_dir, vars_map):
                 self.append_log("wrangler.jsonc automatisch aktualisiert: " + ", ".join(sorted(vars_map.keys())))
                 filled.append("wrangler.jsonc")
@@ -5636,8 +5730,12 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
                 else:
                     return False, "Datenbank-Tabellen konnten nicht vorbereitet werden."
 
-            self._set_status("Baue & starte TelePort-Server auf Cloudflare…", 0.65)
-            rc_d, _ = self._exec_sync_host(["bash", "-lc", "npm run build && npx -y wrangler deploy"], repo_dir)
+            self._set_status("Baue TelePort-Server (npm run build)…", 0.55)
+            rc_b, _ = self._exec_sync_host(["npm", "run", "build"], repo_dir)
+            if rc_b != 0:
+                return False, "Server-Build fehlgeschlagen — siehe Details."
+            self._set_status("Starte TelePort-Server auf Cloudflare (wrangler deploy)…", 0.80)
+            rc_d, _ = self._exec_sync_host(["npx", "-y", "wrangler", "deploy"], repo_dir)
             if rc_d != 0:
                 return False, "Server-Start fehlgeschlagen — siehe Details."
             GLib.idle_add(self._trigger_silent_vault_sync_check, False, True)
@@ -5698,7 +5796,11 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
     # --- Comprehensive Live API & Connection Checks ---
 
     def _on_run_api_checks(self, _btn: Gtk.Button) -> None:
+        if hasattr(self, "content_stack") and self.content_stack.get_visible_child_name() != "cf":
+            self._go_to_step("cf")
         self.api_check_expander.set_expanded(True)
+        if hasattr(self, "step6_diag_row"):
+            self.step6_diag_row.set_subtitle(GLib.markup_escape_text("Prüfe alle APIs & Verbindungen live…"))
         self._save_step2_fields_to_vault()
         repo_dir = self.repo_dir_row.get_text().strip()
         vault_dir = self.vault_dir_row.get_text().strip()
@@ -5903,6 +6005,8 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
 
             summary = f"Prüfung fertig: {ok_cnt} OK" + (f", {fail_cnt} Fehler" if fail_cnt else " (alles grün!)")
             GLib.idle_add(self.api_check_expander.set_subtitle, GLib.markup_escape_text(summary))
+            if hasattr(self, "step6_diag_row"):
+                GLib.idle_add(self.step6_diag_row.set_subtitle, GLib.markup_escape_text(summary))
             return fail_cnt == 0, summary
 
         self._run_background("Alle APIs & Verbindungen prüfen", task)
@@ -6566,18 +6670,142 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
         dlg.set_child(tv)
         dlg.present(self)
 
-    def _on_show_last_invite_qr_dialog(self, _btn: Gtk.Button) -> None:
-        if not self._last_inv_tpkey:
-            self.show_toast("Bitte zuerst oben eine Einladung erstellen.")
+    def _on_show_last_vip_invite_qr_dialog(self, _btn: Gtk.Button) -> None:
+        data = getattr(self, "_last_vip_invite", {}) or {}
+        magic_link = str(data.get("magic_link") or "").strip()
+        if not magic_link:
+            self.show_toast("Bitte zuerst oben eine ★ VIP-Einladung erstellen.")
             return
-        self._present_tpkey_qr_dialog(
-            "Einladung teilen (QR & Sicherheits-Code)",
-            self._last_inv_tpkey,
-            pwa_link=self._last_inv_pwa_link,
-            mini_link=self._last_inv_mini_link,
-            bot_link=self._last_inv_bot_link,
-            invite_label=getattr(self, "_last_inv_label", ""),
+        self._present_vip_invite_qr_dialog(data)
+
+    def _present_vip_invite_qr_dialog(self, data: Dict[str, str]) -> None:
+        magic_link = str(data.get("magic_link") or "").strip()
+        copyable_code = str(data.get("copyable_code") or "").strip()
+        tma_link = str(data.get("telegram_tma_link") or "").strip()
+        bot_link = str(data.get("telegram_bot_link") or "").strip()
+        wa_text = str(data.get("whatsapp_share_text") or magic_link).strip()
+        tg_text = str(data.get("telegram_share_text") or copyable_code or magic_link).strip()
+        vip_name = str(data.get("name") or "").strip()
+        inv_id = str(data.get("invite_id") or "").strip()
+
+        dlg = Adw.Dialog(
+            title=f"★ VIP-Einladung{f' für {vip_name}' if vip_name else ''} — QR & Kopier-Links",
+            content_width=560,
+            content_height=640,
         )
+        tv = Adw.ToolbarView()
+        tv.add_top_bar(Adw.HeaderBar())
+        sc = Gtk.ScrolledWindow()
+        sc.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        box.set_margin_top(14)
+        box.set_margin_bottom(16)
+        box.set_margin_start(16)
+        box.set_margin_end(16)
+
+        hdr = Gtk.Label(xalign=0.0, wrap=True)
+        hdr.set_markup(
+            f"<b>{GLib.markup_escape_text(f'★ VIP-Einladung für {vip_name}' if vip_name else '★ VIP-Einladung')}</b>"
+            + (f"\n<span alpha='70%'>{GLib.markup_escape_text(f'ID: {inv_id}')}</span>" if inv_id else "")
+        )
+        box.append(hdr)
+
+        if magic_link:
+            try:
+                qr_mat = encode_qr_matrix(magic_link)
+                qr_frame = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0, halign=Gtk.Align.CENTER)
+                qr_frame.add_css_class("tp-qr-frame")
+                qr_area = Gtk.DrawingArea()
+                qr_area.set_content_width(210)
+                qr_area.set_content_height(210)
+                qr_area.set_halign(Gtk.Align.CENTER)
+
+                def _draw_qr(_area: Gtk.DrawingArea, cr, width: int, height: int) -> None:
+                    n = len(qr_mat)
+                    quiet = 4
+                    side = min(width, height)
+                    mod = side / float(n + quiet * 2)
+                    ox = (width - side) / 2.0
+                    oy = (height - side) / 2.0
+                    cr.set_source_rgb(1.0, 1.0, 1.0)
+                    cr.rectangle(ox, oy, side, side)
+                    cr.fill()
+                    cr.set_source_rgb(0.05, 0.05, 0.08)
+                    for ri, rbits in enumerate(qr_mat):
+                        for ci, dark in enumerate(rbits):
+                            if dark:
+                                cr.rectangle(ox + (ci + quiet) * mod, oy + (ri + quiet) * mod, mod + 0.35, mod + 0.35)
+                    cr.fill()
+
+                qr_area.set_draw_func(_draw_qr)
+                qr_frame.append(qr_area)
+                box.append(qr_frame)
+            except Exception:
+                pass
+
+        grp = Adw.PreferencesGroup(title="Einzel-Links &amp; Nachrichtentexte kopieren")
+        for row_title, val, toast_msg in (
+            ("1-Klick-PWA-/Zauberlink (Browser)", magic_link, "1-Klick-PWA-/Zauberlink kopiert!"),
+            ("★ VIP-Zugangscode", copyable_code, "★ VIP-Zugangscode kopiert!"),
+            ("Telegram Mini-App-Link", tma_link, "Telegram Mini-App-Link kopiert!"),
+            ("Telegram Bot-Chat-Link", bot_link, "Telegram Bot-Chat-Link kopiert!"),
+            ("WhatsApp / SMS / Browser-Nachricht", wa_text, "WhatsApp-/SMS-Nachricht kopiert!"),
+            ("Telegram-Nachricht (Link + Code)", tg_text, "Telegram-Nachricht kopiert!"),
+        ):
+            preview = (f"{val[:62]}…" if len(val) > 62 else val) if val else "Nicht verfügbar (Bot-Name in Schritt 2 eintragen)"
+            r = Adw.ActionRow(
+                title=GLib.markup_escape_text(row_title),
+                subtitle=GLib.markup_escape_text(preview.replace("\n", " ")),
+            )
+            b = Gtk.Button(icon_name="edit-copy-symbolic", valign=Gtk.Align.CENTER)
+            b.add_css_class("flat")
+            b.set_sensitive(bool(val))
+            b.connect("clicked", lambda _b, v=val, tm=toast_msg: self._copy_text_to_clipboard(v, tm))
+            r.add_suffix(b)
+            grp.add(r)
+        box.append(grp)
+
+        btn_close = Gtk.Button(label="Schließen", halign=Gtk.Align.END)
+        btn_close.connect("clicked", lambda _b: dlg.close())
+        box.append(btn_close)
+
+        sc.set_child(box)
+        tv.set_content(sc)
+        dlg.set_child(tv)
+        dlg.present(self)
+
+    def _apply_last_vip_invite_to_cockpit(self, data: Dict[str, str]) -> None:
+        self._last_vip_invite = dict(data)
+        name = str(data.get("name") or "").strip()
+        inv_id = str(data.get("invite_id") or "").strip()
+        magic = str(data.get("magic_link") or "").strip()
+        code = str(data.get("copyable_code") or "").strip()
+        tma = str(data.get("telegram_tma_link") or "").strip()
+        botl = str(data.get("telegram_bot_link") or "").strip()
+        wa_txt = str(data.get("whatsapp_share_text") or "").strip()
+        tg_txt = str(data.get("telegram_share_text") or "").strip()
+
+        def _short(s: str, fallback: str) -> str:
+            one_line = s.replace("\n", " ").strip()
+            if not one_line:
+                return fallback
+            return f"{one_line[:64]}…" if len(one_line) > 64 else one_line
+
+        if hasattr(self, "vip_last_invite_exp"):
+            hdr_sub = f"★ VIP für {name or 'Gast'} ({inv_id}) — alle Links & Code jederzeit kopierbar"
+            self.vip_last_invite_exp.set_subtitle(GLib.markup_escape_text(hdr_sub))
+            self.vip_last_magic_row.set_subtitle(GLib.markup_escape_text(_short(magic, "Nicht verfügbar")))
+            self.vip_last_code_row.set_subtitle(GLib.markup_escape_text(_short(code, "Nicht verfügbar")))
+            self.vip_last_tma_row.set_subtitle(
+                GLib.markup_escape_text(_short(tma, "Bot-Name in Schritt 2 eintragen für vollen t.me-Link"))
+            )
+            self.vip_last_bot_row.set_subtitle(
+                GLib.markup_escape_text(_short(botl, "Bot-Name in Schritt 2 eintragen für Bot-Chat-Link"))
+            )
+            self.vip_last_wa_row.set_subtitle(GLib.markup_escape_text(_short(wa_txt, "Nicht verfügbar")))
+            self.vip_last_tg_row.set_subtitle(GLib.markup_escape_text(_short(tg_txt, "Nicht verfügbar")))
+            self.vip_last_invite_exp.set_expanded(True)
 
     def _on_admin_show_self_psk(self, _btn: Gtk.Button) -> None:
         repo_dir = self.repo_dir_row.get_text().strip()
@@ -7684,7 +7912,7 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
             if rc != 0 or "[" not in out:
                 return False, "Kanäle konnten nicht geladen werden."
             try:
-                rows = json.loads(out[out.find("[") :])[0].get("results") or []
+                rows = extract_json_array_from_output(out)[0].get("results") or []
                 GLib.idle_add(self._render_loaded_channels_ui, rows)
                 return True, f"{len(rows)} gespeicherte Kanäle geladen!"
             except Exception as exc:
@@ -7709,7 +7937,7 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
             )
             if rc2 == 0 and "[" in out2:
                 try:
-                    GLib.idle_add(self._render_loaded_channels_ui, json.loads(out2[out2.find("[") :])[0].get("results") or [])
+                    GLib.idle_add(self._render_loaded_channels_ui, extract_json_array_from_output(out2)[0].get("results") or [])
                 except Exception:
                     pass
             return True, f"Kanal {ch_id} {'aktiviert' if new_active else 'pausiert'}!"
@@ -7735,7 +7963,7 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
                 )
                 if rc2 == 0 and "[" in out2:
                     try:
-                        GLib.idle_add(self._render_loaded_channels_ui, json.loads(out2[out2.find("[") :])[0].get("results") or [])
+                        GLib.idle_add(self._render_loaded_channels_ui, extract_json_array_from_output(out2)[0].get("results") or [])
                     except Exception:
                         pass
                 return True, f"Kanal {ch_id} aus der Datenbank entfernt!"
@@ -7777,7 +8005,7 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
             )
             if rc2 == 0 and "[" in out2:
                 try:
-                    GLib.idle_add(self._render_loaded_channels_ui, json.loads(out2[out2.find("[") :])[0].get("results") or [])
+                    GLib.idle_add(self._render_loaded_channels_ui, extract_json_array_from_output(out2)[0].get("results") or [])
                 except Exception:
                     pass
             return True, f"Kanal {ch_id} als „{role}“ gespeichert!"
@@ -7808,13 +8036,19 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
         self._refresh_autofill_status()
         self.show_toast("Zurückgesetzt — nächster Upload überträgt alle Einträge.")
 
-    def _fetch_d1_head_sync(self, repo_dir: str, db_name: str) -> Tuple[int, int]:
-        """Auto-fetches (next_start_rev, key_version) from remote D1; falls back cleanly to UI values."""
+    def _fetch_d1_head_sync(
+        self,
+        repo_dir: str,
+        db_name: str,
+        fallback_rev: int = 1,
+        fallback_kv: int = 1,
+    ) -> Tuple[int, int]:
+        """Auto-fetches (next_start_rev, key_version) from remote D1; falls back cleanly to pre-captured UI values."""
         sql = "SELECT catalog_revision_id, current_key_version FROM system_meta WHERE id = 1"
         rc, out = self._exec_sync_host(["npx", "-y", "wrangler", "d1", "execute", db_name, "--remote", "--json", "--command", sql], repo_dir)
         if rc == 0 and "[" in out:
             try:
-                row = json.loads(out[out.find("[") :])[0]["results"][0]
+                row = extract_json_array_from_output(out)[0]["results"][0]
                 next_rev = int(row.get("catalog_revision_id", 0)) + 1
                 kv = max(1, int(row.get("current_key_version", 1)))
                 GLib.idle_add(self.start_rev_row.set_value, next_rev)
@@ -7822,29 +8056,45 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
                 return next_rev, kv
             except Exception:
                 pass
-        return int(self.start_rev_row.get_value()), int(self.key_version_row.get_value())
+        return max(1, int(fallback_rev)), max(1, int(fallback_kv))
 
-    def _build_encrypt_argv(self, dry_run: bool, start_rev: int, kv: int) -> List[str]:
-        fmt = self.format_model.get_string(self.format_row.get_selected()) or "auto"
+    def _collect_encrypt_opts(self) -> Dict[str, Any]:
+        """Snapshots all encryption/import GTK widget values on the GTK main thread."""
+        return {
+            "fmt": self.format_model.get_string(self.format_row.get_selected()) or "auto",
+            "input_file": self.import_input_row.get_text().strip(),
+            "chunks_dir": self.chunks_dir_row.get_text().strip(),
+            "delta_mode": bool(self.delta_mode_switch.get_active()),
+            "state_file": str(self.cfg["state_file"]),
+            "prune_missing": bool(getattr(self, "prune_missing_switch", None) and self.prune_missing_switch.get_active()),
+            "pack_seasons": bool(getattr(self, "pack_seasons_switch", None) and self.pack_seasons_switch.get_active()),
+            "app_key_file": self.app_key_file_row.get_text().strip(),
+            "map_invalid_ids": bool(self.map_invalid_ids_switch.get_active()),
+            "fallback_rev": int(self.start_rev_row.get_value()),
+            "fallback_kv": int(self.key_version_row.get_value()),
+        }
+
+    def _build_encrypt_argv(self, dry_run: bool, start_rev: int, kv: int, opts: Optional[Dict[str, Any]] = None) -> List[str]:
+        o = opts if opts is not None else self._collect_encrypt_opts()
         argv = [
             "npx", "tsx", "scripts/import-catalog-bulk.ts",
-            "--input", self.import_input_row.get_text().strip(),
-            "--format", fmt,
+            "--input", str(o["input_file"]),
+            "--format", str(o["fmt"]),
             "--key-version", str(kv),
             "--start-revision", str(start_rev),
-            "--out-dir", self.chunks_dir_row.get_text().strip(),
+            "--out-dir", str(o["chunks_dir"]),
         ]
-        if self.delta_mode_switch.get_active():
-            argv.extend(["--state-file", self.cfg["state_file"]])
-            if getattr(self, "prune_missing_switch", None) and self.prune_missing_switch.get_active():
+        if o["delta_mode"]:
+            argv.extend(["--state-file", str(o["state_file"])])
+            if o["prune_missing"]:
                 argv.append("--prune-missing")
-        if getattr(self, "pack_seasons_switch", None) and self.pack_seasons_switch.get_active():
+        if o["pack_seasons"]:
             argv.append("--pack-seasons")
         if dry_run:
             argv.append("--dry-run")
         else:
-            argv.extend(["--app-key-file", self.app_key_file_row.get_text().strip()])
-        if self.map_invalid_ids_switch.get_active():
+            argv.extend(["--app-key-file", str(o["app_key_file"])])
+        if o["map_invalid_ids"]:
             argv.append("--map-invalid-ids")
         return argv
 
@@ -7855,16 +8105,19 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
             return
         repo_dir = self.repo_dir_row.get_text().strip()
         db_name = self.db_name_row.get_text().strip()
+        enc_opts = self._collect_encrypt_opts()
 
         def task() -> Tuple[bool, str]:
             self._set_status("Lade aktuellen Stand aus der Cloud…", 0.2)
-            start_rev, kv = self._fetch_d1_head_sync(repo_dir, db_name)
+            start_rev, kv = self._fetch_d1_head_sync(
+                repo_dir, db_name, enc_opts["fallback_rev"], enc_opts["fallback_kv"]
+            )
             self._set_status("Prüfe Datei (Vorschau)…", 0.6)
-            rc, out = self._exec_sync_host(self._build_encrypt_argv(True, start_rev, kv), repo_dir)
+            rc, out = self._exec_sync_host(self._build_encrypt_argv(True, start_rev, kv, enc_opts), repo_dir)
             if rc != 0:
                 return False, "Datei hat Fehler — siehe Details unten."
             try:
-                summary = json.loads(out[out.find("{") :])["summary"]
+                summary = extract_json_object_from_output(out)["summary"]
                 cat = int(summary.get("catalogRows", 0))
                 src = int(summary.get("sourcesRows", 0))
                 tomb_cat = int(summary.get("tombstoneCatalogRows", 0))
@@ -8196,6 +8449,14 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
                 if "7500" in out or "daily row write limit" in out.lower():
                     return False, "Cloudflare D1 Tageslimit heute voll (Reset um 01:00 Uhr MEZ) — bitte danach erneut starten."
                 return False, "Katalog-Reset in D1 fehlgeschlagen — siehe Details."
+            # Clean orphaned active_stream_chunks (best-effort so older schemas without the table still succeed)
+            rc_c, out_c = self._exec_quiet_host(
+                ["npx", "-y", "wrangler", "d1", "execute", db_name, "--remote", "--command", "DELETE FROM active_stream_chunks;"],
+                repo_dir,
+                timeout=25,
+            )
+            if rc_c != 0 and "no such table" not in (out_c or "").lower():
+                self.append_log(f"Hinweis: active_stream_chunks konnte nicht geleert werden: {(out_c or '')[:160]}")
             # Clear local delta state & old checkpoints so master DB uploads cleanly from revision 1
             for p in (state_target, chunks_dir / "upload-checkpoint.json", chunks_dir / "pending-import-state.json"):
                 try:
@@ -8203,16 +8464,19 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
                         p.unlink()
                 except OSError:
                     pass
-            GLib.idle_add(self._refresh_autofill_status)
-            if mode == "snap":
-                GLib.idle_add(self._on_export_and_deploy_snapshot, None)
-            elif mode == "midnight":
-                GLib.idle_add(self._on_schedule_pre_midnight_upload, None)
-            else:
-                GLib.idle_add(self._on_one_click_encrypt_and_upload, None)
             return True, f"Katalog sauber geleert (neue Epoche {new_epoch}) — starte Upload deiner Master-DB!"
 
-        self._run_background("Master-Katalog sauber neu aufsetzen", task)
+        def _after_reset(ok: bool, _msg: str) -> None:
+            if not ok:
+                return
+            if mode == "snap":
+                self._on_export_and_deploy_snapshot(None)
+            elif mode == "midnight":
+                self._on_schedule_pre_midnight_upload(None)
+            else:
+                self._on_one_click_encrypt_and_upload(None)
+
+        self._run_background("Master-Katalog sauber neu aufsetzen", task, on_complete=_after_reset)
 
     def _on_merge_channel_files(self, _btn: Gtk.Button) -> None:
         dialog = Gtk.FileDialog(title="2 oder mehr Kanal-Dateien auswählen (.db, .ndjson, .json, .csv)")
@@ -8232,11 +8496,12 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
                 return
             repo_dir = self.repo_dir_row.get_text().strip()
             out_path = str(Path(self.chunks_dir_row.get_text().strip()).parent / "merged-master-catalog.ndjson")
+            map_invalid_ids = bool(self.map_invalid_ids_switch.get_active())
 
             def task() -> Tuple[bool, str]:
                 self._set_status(f"Führe {len(paths)} Kanal-Dateien lokal zusammen…", 0.3)
                 argv = ["npx", "tsx", "scripts/merge-catalog-sources.ts", "--output", out_path]
-                if self.map_invalid_ids_switch.get_active():
+                if map_invalid_ids:
                     argv.append("--map-invalid-ids")
                 for p in paths:
                     argv.extend(["--input", p])
@@ -8245,7 +8510,7 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
                     return False, "Zusammenführen fehlgeschlagen — siehe Details."
                 GLib.idle_add(self.import_input_row.set_text, out_path)
                 try:
-                    j = json.loads(out[out.rfind("{") :])
+                    j = extract_json_object_from_output(out)
                     u_cat = int(j.get("uniqueCatalogItems", 0))
                     u_src = int(j.get("mergedSourceEntries", 0))
                     return True, f"Master-Datei erstellt: {u_cat} Titel & {u_src} Quellen aus {len(paths)} Kanälen vereint!"
@@ -8255,10 +8520,12 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
             self._run_background("Kanäle zusammenführen", task)
         dialog.open_multiple(self, None, _on_done)
 
-    def _load_r2_snapshot_state(self) -> dict:
+    def _load_r2_snapshot_state(self, vault_dir: Optional[str] = None) -> dict:
         try:
-            vault_dir = self.vault_dir_row.get_text().strip() if hasattr(self, "vault_dir_row") else self.cfg.get("vault_dir", "")
-            p = Path(vault_dir) / "r2-snapshot-state.json"
+            vdir = vault_dir if vault_dir is not None else (
+                self.vault_dir_row.get_text().strip() if hasattr(self, "vault_dir_row") else self.cfg.get("vault_dir", "")
+            )
+            p = Path(vdir) / "r2-snapshot-state.json"
             if p.is_file():
                 data = json.loads(p.read_text(encoding="utf-8"))
                 if isinstance(data, dict):
@@ -8267,10 +8534,12 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
             pass
         return {}
 
-    def _save_r2_snapshot_state(self, state: dict) -> None:
+    def _save_r2_snapshot_state(self, state: dict, vault_dir: Optional[str] = None) -> None:
         try:
-            vault_dir = self.vault_dir_row.get_text().strip() if hasattr(self, "vault_dir_row") else self.cfg.get("vault_dir", "")
-            p = Path(vault_dir) / "r2-snapshot-state.json"
+            vdir = vault_dir if vault_dir is not None else (
+                self.vault_dir_row.get_text().strip() if hasattr(self, "vault_dir_row") else self.cfg.get("vault_dir", "")
+            )
+            p = Path(vdir) / "r2-snapshot-state.json"
             p.parent.mkdir(parents=True, exist_ok=True)
             tmp = Path(str(p) + ".tmp")
             tmp.write_text(json.dumps(state, indent=2) + "\n", encoding="utf-8")
@@ -8345,6 +8614,9 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
         vault_dir = self.vault_dir_row.get_text().strip()
         r2_bucket = "" if force_static else (self.r2_bucket_row.get_text().strip() if hasattr(self, "r2_bucket_row") else "")
         r2_public_url = self.r2_public_url_row.get_text().strip().rstrip("/") if hasattr(self, "r2_public_url_row") else ""
+        map_invalid_ids = bool(self.map_invalid_ids_switch.get_active())
+        fallback_rev = int(self.start_rev_row.get_value())
+        fallback_kv = int(self.key_version_row.get_value())
 
         if hasattr(self, "r2_snap_log_buf"):
             self.r2_snap_log_buf.set_text("")
@@ -8397,7 +8669,7 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
 
         def task() -> Tuple[bool, str]:
             self._set_status("1/3: Hole aktuellen Stand aus der Cloud…", 0.1)
-            start_rev, kv = self._fetch_d1_head_sync(repo_dir, db_name)
+            start_rev, kv = self._fetch_d1_head_sync(repo_dir, db_name, fallback_rev, fallback_kv)
             # _fetch_d1_head_sync returns next_start_rev (= d1_head + 1) for bulk imports.
             # The snapshot represents the CURRENT D1 head so the next delta at (d1_head + 1)
             # is never skipped by `WHERE revision_id > snapshot_rev`.
@@ -8432,7 +8704,7 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
                     "--key-version", str(kv),
                     "--snapshot-revision", str(snap_rev),
                 ]
-                if self.map_invalid_ids_switch.get_active():
+                if map_invalid_ids:
                     snap_argv.append("--map-invalid-ids")
                 rc_s, out_s = self._exec_sync_host(snap_argv, repo_dir, on_line=_handle_r2_line)
                 if rc_s != 0:
@@ -8460,7 +8732,7 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
                     "total_chunks": total_chunks,
                     "total_bytes": total_bytes,
                     "updated_at_ms": int(time.time() * 1000),
-                })
+                }, vault_dir=vault_dir)
                 GLib.idle_add(self._refresh_r2_snapshot_status_ui)
                 return True, f"0-Worker R2-Snapshot aktiv (Rev {snap_rev}, {total_chunks} Pakete — überlebt GitHub-Deploys)!"
 
@@ -8473,7 +8745,7 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
                 "--key-version", str(kv),
                 "--snapshot-revision", str(snap_rev),
             ]
-            if self.map_invalid_ids_switch.get_active():
+            if map_invalid_ids:
                 snap_argv.append("--map-invalid-ids")
             rc_s, _ = self._exec_sync_host(snap_argv, repo_dir, on_line=_handle_r2_line)
             if rc_s != 0:
@@ -8515,7 +8787,7 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
             self.show_toast("Bitte zuerst Schritt 2 (Cloudflare Worker-URL) einrichten.")
             return
 
-        dlg = Adw.Dialog(title="Neue ★ VIP-Einladung erstellen", content_width=580, content_height=620)
+        dlg = Adw.Dialog(title="Neue ★ VIP-Einladung erstellen", content_width=600, content_height=680)
         tb = Adw.ToolbarView()
         hb = Adw.HeaderBar()
         tb.add_top_bar(hb)
@@ -8542,7 +8814,7 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
 
         dlg.connect("closed", lambda _d: _stop_poll())
 
-        # --- Phase 1: Formular (nur Name als Pflichtfeld) ---
+        # --- Phase 1: Formular (Name + optionale Gültigkeit & Gerätestufe) ---
         form_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
         grp_form = Adw.PreferencesGroup(
             title="Wen möchtest du einladen?",
@@ -8557,6 +8829,12 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
         vip_badge.add_css_class("tp-pill-vip")
         role_row.add_suffix(vip_badge)
         grp_form.add(role_row)
+
+        exp_hours_row = Adw.SpinRow.new_with_range(1, 168, 1)
+        exp_hours_row.set_title("Gültigkeit in Stunden (1–168 Std.)")
+        exp_hours_row.set_subtitle("Standard: 72 Stunden — danach verfällt der ungenutzte Einladungslink automatisch")
+        exp_hours_row.set_value(72)
+        grp_form.add(exp_hours_row)
 
         exp_adv = Adw.ExpanderRow(
             title="Erweitert",
@@ -8592,7 +8870,7 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
         form_box.append(form_btns)
         root_box.append(form_box)
 
-        # --- Phase 2: Fertige Freigabe-Karte (WhatsApp, Telegram, QR, Live-Status, Not-Aus) ---
+        # --- Phase 2: Fertige Freigabe-Karte (WhatsApp, Telegram, Einzel-Links, QR, Live-Status, Not-Aus) ---
         share_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
         share_box.set_visible(False)
 
@@ -8617,6 +8895,49 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
         share_box.append(btn_wa)
         share_box.append(btn_tg)
 
+        share_payload: Dict[str, str] = {
+            "wa": "",
+            "tg": "",
+            "magic": "",
+            "code": "",
+            "tma": "",
+            "bot": "",
+            "invite_id": "",
+        }
+
+        grp_copy = Adw.PreferencesGroup(title="Einzel-Links &amp; Code direkt kopieren")
+
+        def _make_dlg_copy_row(title: str, key: str, toast_ok: str) -> Tuple[Adw.ActionRow, Gtk.Button]:
+            r = Adw.ActionRow(title=title, subtitle="—")
+            b = Gtk.Button(icon_name="edit-copy-symbolic", valign=Gtk.Align.CENTER)
+            b.add_css_class("flat")
+            b.set_tooltip_text(f"{title} kopieren")
+            b.connect(
+                "clicked",
+                lambda _b, k=key, tm=toast_ok: (
+                    self._copy_text_to_clipboard(share_payload.get(k, ""), tm)
+                    if share_payload.get(k, "")
+                    else self.show_toast("Link nicht verfügbar (ggf. Bot-Name in Schritt 2 eintragen).")
+                ),
+            )
+            r.add_suffix(b)
+            grp_copy.add(r)
+            return r, b
+
+        dlg_magic_row, dlg_magic_btn = _make_dlg_copy_row(
+            "Reiner 1-Klick-PWA-/Zauberlink", "magic", "1-Klick-PWA-/Zauberlink kopiert!"
+        )
+        dlg_code_row, dlg_code_btn = _make_dlg_copy_row(
+            "Reiner ★ VIP-Zugangscode", "code", "★ VIP-Zugangscode kopiert!"
+        )
+        dlg_tma_row, dlg_tma_btn = _make_dlg_copy_row(
+            "Telegram Mini-App-Link", "tma", "Telegram Mini-App-Link kopiert!"
+        )
+        dlg_bot_row, dlg_bot_btn = _make_dlg_copy_row(
+            "Telegram Bot-Chat-Link (Bot-Versand / Start)", "bot", "Telegram Bot-Chat-Link kopiert!"
+        )
+        share_box.append(grp_copy)
+
         code_hint_lbl = Gtk.Label(xalign=0.0, wrap=True, selectable=True)
         code_hint_lbl.add_css_class("dim-label")
         code_hint_lbl.add_css_class("caption")
@@ -8630,8 +8951,6 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
         share_box.append(panic_bar)
         root_box.append(share_box)
 
-        share_payload: Dict[str, str] = {"wa": "", "tg": "", "invite_id": ""}
-
         btn_wa.connect(
             "clicked",
             lambda _b: self._copy_text_to_clipboard(share_payload["wa"], "Zauberlink für WhatsApp / SMS / Browser kopiert!"),
@@ -8641,11 +8960,16 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
             lambda _b: self._copy_text_to_clipboard(share_payload["tg"], "Telegram-Text + Code kopiert!"),
         )
 
+        def _refresh_vip_list_if_idle() -> None:
+            if not self.running_task:
+                self._on_vip_list_invites()
+
         def _on_panic_revoke(_b: Gtk.Button) -> None:
             inv_id = share_payload.get("invite_id", "")
             if not inv_id:
                 return
             btn_panic.set_sensitive(False)
+
             def _rev_worker() -> None:
                 rc, _ = self._exec_sync_host(
                     [
@@ -8657,6 +8981,7 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
                     repo_dir,
                     log_output=False,
                 )
+
                 def _after() -> bool:
                     _stop_poll()
                     if rc == 0:
@@ -8665,11 +8990,14 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
                         live_status_pill.set_text("Abgebrochen")
                         live_status_pill.add_css_class("tp-pill-revoked")
                         self.show_toast("Einladung sofort abgebrochen und gesperrt!")
+                        _refresh_vip_list_if_idle()
                     else:
                         btn_panic.set_sensitive(True)
                         self.show_toast("Abbrechen fehlgeschlagen.")
                     return False
+
                 GLib.idle_add(_after)
+
             threading.Thread(target=_rev_worker, daemon=True).start()
 
         btn_panic.connect("clicked", _on_panic_revoke)
@@ -8686,6 +9014,7 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
                 return False
             poll_state["in_flight"] = True
             inv_id = str(poll_state["invite_id"])
+
             def _bg() -> None:
                 try:
                     rc, out = self._exec_sync_host(
@@ -8700,13 +9029,13 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
                     )
                     if rc != 0 or poll_state["closed"]:
                         return
-                    j_start = out.find("{")
-                    parsed = json.loads(out[j_start:]) if j_start >= 0 else {}
+                    parsed = extract_json_object_from_output(out)
                     invites = parsed.get("invites") or []
                     match = next((x for x in invites if isinstance(x, dict) and str(x.get("invite_id")) == inv_id), None)
                     if not match:
                         return
                     st = str(match.get("status") or "pending")
+
                     def _upd() -> bool:
                         if poll_state["closed"]:
                             return False
@@ -8718,6 +9047,7 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
                             btn_panic.set_sensitive(False)
                             _stop_poll()
                             self.show_toast("★ VIP-Einladung erfolgreich eingelöst!")
+                            _refresh_vip_list_if_idle()
                         elif st == "claimed_lock":
                             live_status_pill.set_text("Wird gerade eingerichtet…")
                             live_status_pill.add_css_class("tp-pill-waiting")
@@ -8729,11 +9059,13 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
                             live_status_pill.set_text("Wartet…")
                             live_status_pill.add_css_class("tp-pill-waiting")
                         return False
+
                     GLib.idle_add(_upd)
                 except Exception:
                     pass
                 finally:
                     poll_state["in_flight"] = False
+
             threading.Thread(target=_bg, daemon=True).start()
             return True
 
@@ -8748,8 +9080,13 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
             form_status_lbl.set_text("Verschlüssele ★ VIP-Willkommenspaket…")
             tier = "trusted" if sw_trusted.get_active() else "leaf"
             use_escrow = sw_escrow.get_active()
+            exp_hours = max(1, min(168, int(round(exp_hours_row.get_value()))))
             r2_url = self.r2_public_url_row.get_text().strip() if hasattr(self, "r2_public_url_row") else ""
-            bot_u = self.bot_username_row.get_text().strip() if hasattr(self, "bot_username_row") else self.cfg.get("bot_username", "")
+            bot_u = (
+                self.bot_username_row.get_text().strip().lstrip("@")
+                if hasattr(self, "bot_username_row")
+                else str(self.cfg.get("bot_username") or "").strip().lstrip("@")
+            )
 
             def _bg_create() -> None:
                 argv = [
@@ -8758,6 +9095,7 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
                     "--vault-dir", vault_dir,
                     "--name", vip_name,
                     "--tier", tier,
+                    "--expires-hours", str(exp_hours),
                 ]
                 if not use_escrow:
                     argv.append("--no-escrow")
@@ -8775,7 +9113,9 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
                         )
                         return False
                     try:
-                        parsed = json.loads(out[out.find("{") :])
+                        parsed = extract_json_object_from_output(out)
+                        if not parsed:
+                            raise ValueError("Leere Antwort")
                     except Exception:
                         btn_create.set_sensitive(True)
                         form_status_lbl.set_text("Antwort konnte nicht gelesen werden.")
@@ -8783,17 +9123,61 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
 
                     inv_id = str(parsed.get("invite_id") or "")
                     magic_link = str(parsed.get("magic_link") or "")
-                    share_payload["wa"] = str(parsed.get("whatsapp_share_text") or magic_link)
-                    share_payload["tg"] = str(parsed.get("telegram_share_text") or str(parsed.get("copyable_code") or ""))
+                    copyable_code = str(parsed.get("copyable_code") or "")
+                    tma_link = str(parsed.get("telegram_tma_link") or "").strip() or (
+                        f"https://t.me/{bot_u}/app" if bot_u else ""
+                    )
+                    bot_link = str(parsed.get("telegram_bot_link") or "").strip() or (
+                        f"https://t.me/{bot_u}" if bot_u else ""
+                    )
+                    wa_text = str(parsed.get("whatsapp_share_text") or magic_link)
+                    tg_text = str(parsed.get("telegram_share_text") or copyable_code or magic_link)
+
+                    share_payload["wa"] = wa_text
+                    share_payload["tg"] = tg_text
+                    share_payload["magic"] = magic_link
+                    share_payload["code"] = copyable_code
+                    share_payload["tma"] = tma_link
+                    share_payload["bot"] = bot_link
                     share_payload["invite_id"] = inv_id
                     poll_state["invite_id"] = inv_id
+
+                    def _short_sub(v: str, empty_hint: str) -> str:
+                        if not v:
+                            return empty_hint
+                        return f"{v[:62]}…" if len(v) > 62 else v
+
+                    dlg_magic_row.set_subtitle(GLib.markup_escape_text(_short_sub(magic_link, "Nicht verfügbar")))
+                    dlg_magic_btn.set_sensitive(bool(magic_link))
+                    dlg_code_row.set_subtitle(GLib.markup_escape_text(_short_sub(copyable_code, "Nicht verfügbar")))
+                    dlg_code_btn.set_sensitive(bool(copyable_code))
+                    dlg_tma_row.set_subtitle(
+                        GLib.markup_escape_text(_short_sub(tma_link, "Bot-Name in Schritt 2 eintragen"))
+                    )
+                    dlg_tma_btn.set_sensitive(bool(tma_link))
+                    dlg_bot_row.set_subtitle(
+                        GLib.markup_escape_text(_short_sub(bot_link, "Bot-Name in Schritt 2 eintragen"))
+                    )
+                    dlg_bot_btn.set_sensitive(bool(bot_link))
 
                     share_title_lbl.set_markup(
                         f"<b>{GLib.markup_escape_text(f'★ VIP-Einladung für {vip_name} ist bereit')}</b>"
                     )
                     code_hint_lbl.set_text(
-                        f"Einladungs-ID: {inv_id} · Ersatz-Code: {parsed.get('copyable_code') or ''}"
+                        f"Einladungs-ID: {inv_id} · Gültig: {exp_hours} Std. · Ersatz-Code: {copyable_code}"
                     )
+
+                    # Dauerhaft im Cockpit für späteres Kopieren / QR hinterlegen
+                    self._apply_last_vip_invite_to_cockpit({
+                        "invite_id": inv_id,
+                        "name": vip_name,
+                        "magic_link": magic_link,
+                        "copyable_code": copyable_code,
+                        "telegram_tma_link": tma_link,
+                        "telegram_bot_link": bot_link,
+                        "whatsapp_share_text": wa_text,
+                        "telegram_share_text": tg_text,
+                    })
 
                     # Render crisp vector QR for magic link
                     child = qr_holder.get_first_child()
@@ -8836,6 +9220,7 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
                     form_box.set_visible(False)
                     share_box.set_visible(True)
                     poll_state["timer_id"] = GLib.timeout_add_seconds(4, _poll_invite_status)
+                    _refresh_vip_list_if_idle()
                     return False
 
                 GLib.idle_add(_finish)
@@ -8871,7 +9256,7 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
             if rc != 0:
                 return False, "VIP-Einladungen konnten nicht geladen werden."
             try:
-                parsed = json.loads(out[out.find("{") :])
+                parsed = extract_json_object_from_output(out)
                 invites = parsed.get("invites") or []
             except Exception:
                 invites = []
@@ -8947,10 +9332,13 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
             )
             if rc != 0:
                 return False, "VIP-Einladung konnte nicht abgebrochen werden."
-            GLib.idle_add(self._on_vip_list_invites)
             return True, f"Einladung {invite_id} sofort abgebrochen!"
 
-        self._run_background("VIP-Einladung abbrechen", task)
+        self._run_background(
+            "VIP-Einladung abbrechen",
+            task,
+            on_complete=lambda ok, _m: self._on_vip_list_invites() if ok else None,
+        )
 
     def _clear_live_pairing_card(self) -> None:
         self._active_live_pairing_ticket = None
@@ -9014,7 +9402,7 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
             if rc != 0:
                 return False, f"Ticket {code6} nicht gefunden oder abgelaufen."
             try:
-                parsed = json.loads(out[out.find("{") :])
+                parsed = extract_json_object_from_output(out)
             except Exception:
                 return False, "Ticket-Antwort konnte nicht gelesen werden."
             ticket = parsed.get("ticket") or {}
@@ -9188,17 +9576,20 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
                 return False, "VIP-Clubkarte konnte nicht erstellt werden."
             html_file = out_html
             try:
-                parsed = json.loads(out[out.find("{") :])
+                parsed = extract_json_object_from_output(out)
                 if parsed.get("html_file"):
                     html_file = str(parsed["html_file"])
             except Exception:
                 pass
             GLib.idle_add(self.vip_club_name_row.set_text, "")
             GLib.idle_add(self._open_file_in_browser, html_file)
-            GLib.idle_add(self._on_vip_list_club_cards)
             return True, f"TelePort ★ VIP-Clubkarte für {name} erstellt & im Browser zum Drucken geöffnet!"
 
-        self._run_background("TelePort ★ VIP-Clubkarte erstellen", task)
+        self._run_background(
+            "TelePort ★ VIP-Clubkarte erstellen",
+            task,
+            on_complete=lambda ok, _m: self._on_vip_list_club_cards() if ok else None,
+        )
 
     def _on_vip_list_club_cards(self, _btn: Optional[Gtk.Button] = None) -> None:
         repo_dir = self.repo_dir_row.get_text().strip()
@@ -9221,7 +9612,7 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
             if rc != 0:
                 return False, "Clubkarten konnten nicht geladen werden."
             try:
-                parsed = json.loads(out[out.find("{") :])
+                parsed = extract_json_object_from_output(out)
                 cards = parsed.get("cards") or []
             except Exception:
                 cards = []
@@ -9294,7 +9685,7 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
                 return False, "Clubkarte konnte nicht exportiert werden."
             out_file = ""
             try:
-                parsed = json.loads(out[out.find("{") :])
+                parsed = extract_json_object_from_output(out)
                 out_file = str(parsed.get("out_file") or "")
             except Exception:
                 pass
@@ -9323,10 +9714,13 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
                 )
                 if rc != 0:
                     return False, "Clubkarte konnte nicht gesperrt werden."
-                GLib.idle_add(self._on_vip_list_club_cards)
                 return True, f"VIP-Clubkarte {card_id} ({holder_name}) sofort gesperrt!"
 
-            self._run_background("VIP-Clubkarte sperren", task)
+            self._run_background(
+                "VIP-Clubkarte sperren",
+                task,
+                on_complete=lambda ok, _m: self._on_vip_list_club_cards() if ok else None,
+            )
 
         self._confirm_action(
             "VIP-Clubkarte sofort sperren?",
@@ -9413,10 +9807,11 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
         use_quota_guard = (not bypass_quota_cap) and bool(
             getattr(self, "d1_quota_guard_switch", None) and self.d1_quota_guard_switch.get_active()
         )
+        enc_opts = self._collect_encrypt_opts()
 
         def task() -> Tuple[bool, str]:
             pending_state = Path(chunks_dir) / "pending-import-state.json"
-            state_target = Path(self.cfg["state_file"])
+            state_target = Path(enc_opts["state_file"])
             existing_ckpt = Path(chunks_dir) / "upload-checkpoint.json"
             existing_manifest = Path(chunks_dir) / "manifest.json"
 
@@ -9425,18 +9820,20 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
                 self.append_log("Unterbrochener Upload gefunden — setze Upload fort…")
             else:
                 self._set_status("1/3: Hole aktuellen Stand aus der Cloud…", 0.05)
-                start_rev, kv = self._fetch_d1_head_sync(repo_dir, db_name)
+                start_rev, kv = self._fetch_d1_head_sync(
+                    repo_dir, db_name, enc_opts["fallback_rev"], enc_opts["fallback_kv"]
+                )
 
                 self._set_status("2/3: Verschlüssele neue Einträge lokal…", 0.15)
-                enc_argv = self._build_encrypt_argv(False, start_rev, kv)
-                if self.delta_mode_switch.get_active():
+                enc_argv = self._build_encrypt_argv(False, start_rev, kv, enc_opts)
+                if enc_opts["delta_mode"]:
                     enc_argv.extend(["--pending-state-out", str(pending_state)])
                 rc_e, out_e = self._exec_sync_host(enc_argv, repo_dir)
                 if rc_e != 0:
                     return False, "Lokale Verschlüsselung fehlgeschlagen."
 
                 try:
-                    summary = json.loads(out_e[out_e.find("{") :])["summary"]
+                    summary = extract_json_object_from_output(out_e)["summary"]
                     if int(summary.get("chunkCount", 0)) == 0:
                         return True, "Alles schon aktuell — keine neuen Einträge hochzuladen!"
                 except Exception:
@@ -9457,12 +9854,10 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
                 rem_chunks = 1
                 reason = "D1_QUOTA_7500"
                 try:
-                    j_start = out_u.rfind("{")
-                    if j_start >= 0:
-                        j_obj = json.loads(out_u[j_start:])
-                        resume_ms = int(j_obj.get("resumeAfterMs", 0))
-                        rem_chunks = int(j_obj.get("remainingChunks", 1))
-                        reason = str(j_obj.get("pauseReason", reason))
+                    j_obj = extract_json_object_from_output(out_u)
+                    resume_ms = int(j_obj.get("resumeAfterMs", 0))
+                    rem_chunks = int(j_obj.get("remainingChunks", 1))
+                    reason = str(j_obj.get("pauseReason", reason))
                 except Exception:
                     pass
                 GLib.idle_add(self._schedule_upload_resume_timer, resume_ms, rem_chunks, reason)
@@ -9799,9 +10194,9 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
             rc3, out3 = self._exec_sync_host(["npx", "tsx", "scripts/admin-ops.ts", "replication-jobs", "--worker-url", worker_url, "--vault-dir", vault_dir], repo_dir)
             if rc1 != 0 or rc2 != 0 or rc3 != 0:
                 return False, "Community-Status konnte nicht vollständig geladen werden."
-            items = json.loads(out1[out1.find("{") :]).get("items") or []
-            props = json.loads(out2[out2.find("{") :]).get("proposals") or []
-            jobs = json.loads(out3[out3.find("{") :]).get("jobs") or []
+            items = extract_json_object_from_output(out1).get("items") or []
+            props = extract_json_object_from_output(out2).get("proposals") or []
+            jobs = extract_json_object_from_output(out3).get("jobs") or []
             GLib.idle_add(self._render_mesh_status_ui, items, props, jobs)
             return True, f"Geladen: {len(items)} Airlock, {len(props)} Vorschläge, {len(jobs)} Heilungs-Jobs"
 
@@ -9821,7 +10216,11 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
                 return False, "Bewertung fehlgeschlagen."
             return True, f"Vorschlag {proposal_id} wurde auf „{decision}“ gesetzt!"
 
-        self._run_background(f"Vorschlag {decision}", task)
+        self._run_background(
+            f"Vorschlag {decision}",
+            task,
+            on_complete=lambda ok, _m: self._on_admin_load_mesh_status() if ok else None,
+        )
 
     def _on_admin_replication_step(self, _btn: Gtk.Button) -> None:
         self.log_toggle_btn.set_active(True)
@@ -9868,7 +10267,7 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
             )
             if rc != 0:
                 return False, "Erzeugung der 2-aus-3 Codes fehlgeschlagen."
-            GLib.idle_add(self.shamir_out_row.set_subtitle, f"Gespeichert (chmod 0600): {out_path}")
+            GLib.idle_add(self.shamir_out_row.set_subtitle, GLib.markup_escape_text(f"Gespeichert (chmod 0600): {out_path}"))
             return True, f"3 Notfall-Codes (2-aus-3) erstellt unter {Path(out_path).name}!"
 
         self._run_background("Shamir 2-aus-3 Codes erzeugen", task)
@@ -9967,199 +10366,6 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
             lambda: (
                 lambda r: (r[0] == 0, f"Offline-Notfall-DB fertig: {out_path}" if r[0] == 0 else "Erzeugung fehlgeschlagen.")
             )(self._exec_sync_host(["npx", "tsx", "scripts/admin-ops.ts", "build-emergency-db", "--worker-url", worker_url, "--vault-dir", vault_dir, "--out", out_path], repo_dir)),
-        )
-
-    def _render_loaded_invites_ui(self, invites: List[dict]) -> bool:
-        self._last_loaded_invites = list(invites or [])
-        show_all = bool(getattr(self, "_show_inactive_invites", False))
-        for old in self._adm_invite_rows:
-            self.adm_invites_list_exp.remove(old)
-        self._adm_invite_rows.clear()
-        now_ms = int(time.time() * 1000)
-
-        def _is_inv_active(inv: dict) -> bool:
-            rev = int(inv.get("is_revoked") or 0) == 1
-            used = int(inv.get("used_count") or 0)
-            mx = int(inv.get("max_uses") or 1)
-            exp = int(inv.get("expires_at") or 0)
-            return (not rev) and (used < mx) and (exp == 0 or exp > now_ms)
-
-        active_invites = [i for i in invites if _is_inv_active(i)]
-        inactive_count = max(0, len(invites) - len(active_invites))
-        visible_invites = invites if show_all else active_invites
-        sub_txt = f"{len(active_invites)} aktiv"
-        if inactive_count > 0:
-            sub_txt += f" · {inactive_count} abgelaufen/widerrufen" + ("" if show_all else " ausgeblendet")
-        self.adm_invites_list_exp.set_subtitle(GLib.markup_escape_text(sub_txt))
-
-        if inactive_count > 0:
-            r_tog = Adw.ActionRow(
-                title=GLib.markup_escape_text("Inaktive Einladungen filtern"),
-                subtitle=GLib.markup_escape_text(
-                    "Zeigt gerade alle Einladungen inkl. abgelaufener/widerrufener."
-                    if show_all
-                    else f"{inactive_count} alte/abgelaufene Einladungen sind zur Übersicht ausgeblendet."
-                ),
-            )
-            b_tog = Gtk.Button(label="Nur aktive zeigen" if show_all else "Alle zeigen", valign=Gtk.Align.CENTER)
-            def _toggle_inv(_b: Gtk.Button) -> None:
-                self._show_inactive_invites = not bool(getattr(self, "_show_inactive_invites", False))
-                self._render_loaded_invites_ui(getattr(self, "_last_loaded_invites", []))
-            b_tog.connect("clicked", _toggle_inv)
-            r_tog.add_suffix(b_tog)
-            self.adm_invites_list_exp.add_row(r_tog)
-            self._adm_invite_rows.append(r_tog)
-
-        if not visible_invites:
-            r_empty = Adw.ActionRow(
-                title=GLib.markup_escape_text("Keine aktiven Einladungen offen"),
-                subtitle=GLib.markup_escape_text("Erstelle oben mit 1 Klick einen neuen Einladungslink."),
-            )
-            self.adm_invites_list_exp.add_row(r_empty)
-            self._adm_invite_rows.append(r_empty)
-        else:
-            for inv in visible_invites[:30]:
-                th = str(inv.get("token_hash") or "")
-                lbl = str(inv.get("label") or "").strip() or "Ohne Notiz"
-                used = int(inv.get("used_count") or 0)
-                mx = int(inv.get("max_uses") or 1)
-                rev = int(inv.get("is_revoked") or 0) == 1
-                pill_txt, pill_cls = invite_status_pill_info(inv, now_ms=now_ms)
-                row = Adw.ActionRow(
-                    title=GLib.markup_escape_text(f"{lbl} ({used}/{mx})"),
-                    subtitle=GLib.markup_escape_text(f"Hash: {th[:16]}…"),
-                )
-                sfx = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6, valign=Gtk.Align.CENTER)
-                sfx.append(self._make_status_pill(pill_txt, pill_cls))
-                if not rev:
-                    b_rev = Gtk.Button(label="Widerrufen", valign=Gtk.Align.CENTER)
-                    b_rev.add_css_class("destructive-action")
-                    b_rev.connect("clicked", lambda _b, h=th: self._on_admin_revoke_invite(h))
-                    sfx.append(b_rev)
-                row.add_suffix(sfx)
-                self.adm_invites_list_exp.add_row(row)
-                self._adm_invite_rows.append(row)
-        self.adm_invites_list_exp.set_expanded(True)
-        return False
-
-    def _show_created_invite_links(self, data: dict) -> bool:
-        mini = str(data.get("mini_app_link") or "")
-        botl = str(data.get("bot_chat_link") or "")
-        tok = str(data.get("token") or "")
-        tpkey = str(data.get("tpkey_code") or "")
-        pwa = str(data.get("pwa_invite_link") or "")
-        lbl = str(data.get("label") or "").strip()
-
-        self._last_inv_mini_link = mini or tok
-        self._last_inv_bot_link = botl or (f"/start {tok}" if tok else "")
-        self._last_inv_tpkey = tpkey
-        self._last_inv_pwa_link = pwa
-        self._last_inv_label = lbl
-
-        self.inv_last_pwa_row.set_subtitle(GLib.markup_escape_text(f"{pwa[:62]}…" if len(pwa) > 62 else (pwa or "Nicht verfügbar")))
-        self.inv_last_tpkey_row.set_subtitle(GLib.markup_escape_text(f"{tpkey[:52]}…" if len(tpkey) > 52 else (tpkey or "Nicht verfügbar")))
-        self.inv_last_mini_row.set_subtitle(GLib.markup_escape_text(mini or f"Token: {tok} (Bot-Name in Schritt 2 eintragen für vollen t.me-Link)"))
-        self.inv_last_bot_row.set_subtitle(GLib.markup_escape_text(botl or f"/start {tok}"))
-
-        copy_target = pwa or tpkey or mini or tok
-        if copy_target:
-            self._copy_text_to_clipboard(copy_target, "Einladungslink + Sicherheits-Code erstellt & kopiert!")
-        if tpkey:
-            title = f"Einladung für {lbl}" if lbl else "Neue Einladung (QR & Sicherheits-Code)"
-            self._present_tpkey_qr_dialog(
-                title,
-                tpkey,
-                pwa_link=pwa,
-                mini_link=mini,
-                bot_link=botl,
-                invite_label=lbl,
-            )
-        return False
-
-    def _on_admin_list_invites(self, _btn: Optional[Gtk.Button] = None) -> None:
-        repo_dir = self.repo_dir_row.get_text().strip()
-        vault_dir = self.vault_dir_row.get_text().strip()
-        worker_url = self.worker_url_row.get_text().strip()
-
-        def task() -> Tuple[bool, str]:
-            rc, out = self._exec_sync_host(
-                ["npx", "tsx", "scripts/admin-ops.ts", "list-invites", "--worker-url", worker_url, "--vault-dir", vault_dir],
-                repo_dir,
-            )
-            if rc != 0:
-                return False, "Einladungsliste konnte nicht geladen werden."
-            invites = extract_json_object_from_output(out).get("invites") or []
-            GLib.idle_add(self._render_loaded_invites_ui, invites)
-            return True, f"{len(invites)} Einladungslink(s) geladen!"
-
-        self._run_background("Einladungslinks laden", task)
-
-    def _on_admin_create_invite(self, _btn: Gtk.Button) -> None:
-        repo_dir = self.repo_dir_row.get_text().strip()
-        vault_dir = self.vault_dir_row.get_text().strip()
-        worker_url = self.worker_url_row.get_text().strip()
-        label = self.inv_label_row.get_text().strip()
-        max_uses = self.inv_max_uses_row.get_text().strip() or "1"
-        hours = self.inv_hours_row.get_text().strip() or "72"
-        bot_uname = self.bot_username_row.get_text().strip().lstrip("@")
-
-        def task() -> Tuple[bool, str]:
-            argv = [
-                "npx", "tsx", "scripts/admin-ops.ts", "create-invite",
-                "--worker-url", worker_url, "--vault-dir", vault_dir,
-                "--label", label, "--max-uses", max_uses, "--expires-hours", hours,
-            ]
-            if bot_uname:
-                argv.extend(["--bot-username", bot_uname])
-            rc, out = self._exec_sync_host(argv, repo_dir)
-            if rc != 0:
-                return False, "Einladungslink konnte nicht erstellt werden."
-            created = extract_json_object_from_output(out)
-            GLib.idle_add(self._show_created_invite_links, created)
-            rc2, out2 = self._exec_sync_host(
-                ["npx", "tsx", "scripts/admin-ops.ts", "list-invites", "--worker-url", worker_url, "--vault-dir", vault_dir],
-                repo_dir,
-            )
-            if rc2 == 0:
-                try:
-                    GLib.idle_add(self._render_loaded_invites_ui, extract_json_object_from_output(out2).get("invites") or [])
-                except Exception:
-                    pass
-            return True, "1-Klick-Einladung + QR-Code erstellt!"
-
-        self._run_background("1-Klick-Einladung + Sicherheits-Code erstellen", task)
-
-    def _on_admin_revoke_invite(self, token_hash: str) -> None:
-        repo_dir = self.repo_dir_row.get_text().strip()
-        vault_dir = self.vault_dir_row.get_text().strip()
-        worker_url = self.worker_url_row.get_text().strip()
-
-        def _do() -> None:
-            def task() -> Tuple[bool, str]:
-                rc, _ = self._exec_sync_host(
-                    ["npx", "tsx", "scripts/admin-ops.ts", "revoke-invite", "--worker-url", worker_url, "--vault-dir", vault_dir, "--token-hash", token_hash],
-                    repo_dir,
-                )
-                if rc != 0:
-                    return False, "Widerruf fehlgeschlagen."
-                rc2, out2 = self._exec_sync_host(
-                    ["npx", "tsx", "scripts/admin-ops.ts", "list-invites", "--worker-url", worker_url, "--vault-dir", vault_dir],
-                    repo_dir,
-                )
-                if rc2 == 0:
-                    try:
-                        GLib.idle_add(self._render_loaded_invites_ui, extract_json_object_from_output(out2).get("invites") or [])
-                    except Exception:
-                        pass
-                return True, "Einladungslink widerrufen!"
-
-            self._run_background("Einladungslink widerrufen", task)
-
-        self._confirm_action(
-            "Einladungslink wirklich widerrufen?",
-            f"Der Einladungslink ({token_hash[:16]}…) wird sofort ungültig und kann nicht mehr eingelöst werden.",
-            "Ja, widerrufen",
-            _do,
         )
 
     def _on_run_smoke_test(self, _btn: Gtk.Button) -> None:
@@ -10380,7 +10586,7 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
 
         self._confirm_action(
             "Gastpass wirklich widerrufen?",
-            f"Der Gastpass ({pass_id}) wird sofort gesperrt und verliert seinen Lesezugriff.",
+            f"Der Gastpass ({pass_id}) wird sofort gesperrt und verliert seinen Lesezugriff sowie Bot-Versand.",
             "Ja, widerrufen",
             _do,
         )
@@ -10416,7 +10622,9 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
         self.overview_offline_row.set_subtitle(
             GLib.markup_escape_text(f"🧳 {len(src_dirs)} Titel ({used_mb:.1f} MB) · {free_gb:.1f} GB frei{lan_txt}")
         )
-        self._sidebar_rows["offline"].set_subtitle("📡 LAN aktiv" if self._lan_bound_endpoint else f"🧳 {len(src_dirs)} Titel")
+        self._sidebar_rows["offline"].set_subtitle(
+            GLib.markup_escape_text("📡 LAN aktiv" if self._lan_bound_endpoint else f"🧳 {len(src_dirs)} Titel")
+        )
 
     def _on_check_antiban_status(self, _btn: Gtk.Button) -> None:
         repo_dir = self.repo_dir_row.get_text().strip()
@@ -10433,7 +10641,7 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
             )
             if rc != 0:
                 return False, "Bot-Status konnte nicht abgerufen werden."
-            bots = json.loads(out[out.find("{") :]).get("bots") or []
+            bots = extract_json_object_from_output(out).get("bots") or []
             now_ms = int(time.time() * 1000)
             paused = [b for b in bots if int(b.get("flood_until") or 0) > now_ms]
             msg = (
@@ -10492,9 +10700,13 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
     def _on_open_offline_vault_dir(self, _btn: Gtk.Button) -> None:
         DEFAULT_OFFLINE_VAULT_DIR.mkdir(parents=True, exist_ok=True)
         try:
-            subprocess.Popen(["xdg-open", str(DEFAULT_OFFLINE_VAULT_DIR)])
-        except Exception as exc:
-            self.show_toast(f"Ordner konnte nicht geöffnet werden: {exc}")
+            launcher = Gtk.UriLauncher.new(DEFAULT_OFFLINE_VAULT_DIR.resolve().as_uri())
+            launcher.launch(self, None, None)
+        except Exception:
+            try:
+                subprocess.Popen(["xdg-open", str(DEFAULT_OFFLINE_VAULT_DIR.resolve())])
+            except Exception as exc:
+                self.show_toast(f"Ordner konnte nicht geöffnet werden: {exc}")
 
     def _on_import_offline_chunks(self, _btn: Gtk.Button) -> None:
         dialog = Gtk.FileDialog(title="Film-Ordner mit chunk_*.bin für PC-LAN-Beam wählen (Ordnername = source_id)")
@@ -10647,14 +10859,13 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
             )
             if rc != 0:
                 return False, "Konnte erlaubte Geräte-Schlüssel nicht laden."
-            devs = json.loads(out[out.find("{") :]).get("devices") or []
-            allowed_keys = {
-                str(d.get("device_id") or "").strip(): str(d.get("device_pubkey_b64u") or "").strip()
-                for d in devs
-                if d.get("device_id") and d.get("device_pubkey_b64u")
-            }
+            devs = extract_json_object_from_output(out).get("devices") or []
+            allowed_keys = filter_active_lan_beam_keys(devs)
+            excluded_cnt = max(0, len([d for d in devs if isinstance(d, dict) and d.get("device_id")]) - len(allowed_keys))
+            if excluded_cnt > 0:
+                self.append_log(f"PC-LAN-Beam: {excluded_cnt} widerrufene(s) oder gesperrte(s) Gerät(e) strikt aus der Allowlist ausgeschlossen.")
             if not allowed_keys:
-                return False, "Noch keine gepairten Geräte mit Ed25519-Key — erst Gerät koppeln!"
+                return False, "Keine aktiven, nicht gesperrten Geräte mit Ed25519-Key gefunden — erst Gerät koppeln!"
 
             self._lan_allowed_keys = allowed_keys
             self._lan_stop_event.clear()

@@ -292,36 +292,57 @@ export function loadAppKeyringBundle(
 
   const liveKeyPath = path.join(resolvedVault, 'live_app_key.key');
   const liveBytes = readLocalKey32(liveKeyPath, 'live_app_key');
+  let needsHistoryPersist = false;
   try {
     const liveB64u = bytesToBase64Url(liveBytes);
     const existingNums = Object.keys(appKeys)
       .map((k) => Number(k))
       .filter((n) => Number.isSafeInteger(n) && n >= 1);
-    const maxKnown = existingNums.length > 0 ? Math.max(...existingNums) : 1;
-    let targetVer = Math.max(activeVer, maxKnown);
-    if (serverCurrentVersion && Number.isSafeInteger(serverCurrentVersion) && serverCurrentVersion >= 1) {
-      targetVer = Math.max(targetVer, serverCurrentVersion);
-    }
+    const maxKnown = existingNums.length > 0 ? Math.max(...existingNums) : 0;
     const existingVerForLive = Object.entries(appKeys).find(([, v]) => v === liveB64u)?.[0];
     if (existingVerForLive) {
-      activeVer = Math.max(Number(existingVerForLive), activeVer);
+      const matchedVer = Number(existingVerForLive);
+      activeVer = Math.max(matchedVer, activeVer);
       if (!appKeys[String(activeVer)]) {
         appKeys[String(activeVer)] = liveB64u;
+        needsHistoryPersist = true;
       }
-    } else {
-      activeVer = targetVer;
+    } else if (existingNums.length === 0) {
+      const initialVer =
+        serverCurrentVersion && Number.isSafeInteger(serverCurrentVersion) && serverCurrentVersion >= 1
+          ? Math.max(activeVer, serverCurrentVersion)
+          : Math.max(activeVer, 1);
+      activeVer = initialVer;
       appKeys[String(activeVer)] = liveB64u;
+      needsHistoryPersist = true;
+    } else {
+      // Never overwrite an existing historical key version in appKeys when live_app_key.key rotated
+      const healedVer =
+        serverCurrentVersion && Number.isSafeInteger(serverCurrentVersion) && serverCurrentVersion > maxKnown
+          ? Math.max(activeVer, serverCurrentVersion)
+          : Math.max(activeVer > maxKnown ? activeVer : maxKnown + 1, maxKnown + 1);
+      activeVer = healedVer;
+      appKeys[String(activeVer)] = liveB64u;
+      needsHistoryPersist = true;
     }
   } finally {
     liveBytes.fill(0);
   }
 
-  return {
+  const bundle: AppKeyringHistoryStore = {
     version: 1,
     active_app_key_version: activeVer,
     app_keys: appKeys,
     updated_at_ms: Date.now(),
   };
+  if (needsHistoryPersist && fs.existsSync(histPath)) {
+    try {
+      saveAppKeyringBundle(resolvedVault, bundle);
+    } catch {
+      // Non-fatal: keep in-memory healed bundle even if vault dir is read-only
+    }
+  }
+  return bundle;
 }
 
 export function saveAppKeyringBundle(vaultDir: string, bundle: AppKeyringHistoryStore): void {
@@ -2194,17 +2215,39 @@ async function main() {
           body: { phase: 'commit', key_version: nextKv, min_write_key_version: nextKv },
           adminPrivKey32: adminPriv,
         });
-        // Persist new live_app_key.key locally (0600) + keep archive copy of old key
+        // Persist new live_app_key.key locally (0600) + archive old key + sync keyring-history.json atomically
         const liveKeyPath = path.join(vaultDir, 'live_app_key.key');
+        let previousLiveB64u = '';
         if (fs.existsSync(liveKeyPath)) {
+          try {
+            const prevBytes = readLocalKey32(liveKeyPath, `live_app_key_v${nextKv - 1}`);
+            try {
+              previousLiveB64u = bytesToBase64Url(prevBytes);
+            } finally {
+              prevBytes.fill(0);
+            }
+          } catch {
+            previousLiveB64u = '';
+          }
           fs.copyFileSync(liveKeyPath, path.join(vaultDir, `live_app_key.v${nextKv - 1}.bak`));
           fs.chmodSync(path.join(vaultDir, `live_app_key.v${nextKv - 1}.bak`), 0o600);
         }
+        const existingHistory = fs.existsSync(liveKeyPath)
+          ? loadAppKeyringBundle(vaultDir, Math.max(1, nextKv - 1))
+          : { version: 1 as const, active_app_key_version: Math.max(1, nextKv - 1), app_keys: {} as Record<string, string>, updated_at_ms: Date.now() };
+        const newAppKeyB64u = bytesToBase64Url(newAppKey);
         const tmp = `${liveKeyPath}.tmp`;
-        fs.writeFileSync(tmp, `${bytesToBase64Url(newAppKey)}\n`, { mode: 0o600 });
+        fs.writeFileSync(tmp, `${newAppKeyB64u}\n`, { mode: 0o600 });
         fs.chmodSync(tmp, 0o600);
         fs.renameSync(tmp, liveKeyPath);
-        console.log(JSON.stringify({ ok: true, rotated_to_key_version: nextKv, devices_updated: staged.length, commit: commitRes.data }, null, 2));
+        if (nextKv > 1 && previousLiveB64u && !existingHistory.app_keys[String(nextKv - 1)]) {
+          existingHistory.app_keys[String(nextKv - 1)] = previousLiveB64u;
+        }
+        existingHistory.app_keys[String(nextKv)] = newAppKeyB64u;
+        existingHistory.active_app_key_version = nextKv;
+        existingHistory.updated_at_ms = Date.now();
+        saveAppKeyringBundle(vaultDir, existingHistory);
+        console.log(JSON.stringify({ ok: true, rotated_to_key_version: nextKv, devices_updated: staged.length, keyring_versions: Object.keys(existingHistory.app_keys).map(Number).sort((a, b) => a - b), commit: commitRes.data }, null, 2));
       } finally {
         newAppKey.fill(0);
       }
@@ -2782,6 +2825,7 @@ async function main() {
         const magicLink = `${cleanOrigin}/app${magicFragment}`;
         const resolvedBot = resolveConfiguredBotUsername(vaultDir, botUsername);
         const telegramTmaLink = resolvedBot ? `https://t.me/${resolvedBot}/app` : '';
+        const telegramBotLink = resolvedBot ? `https://t.me/${resolvedBot}` : '';
         const copyableCode = `${inviteId}.${formattedCode}`;
 
         const whatsappShareText =
@@ -2816,6 +2860,7 @@ async function main() {
               magic_fragment: magicFragment,
               magic_link: magicLink,
               telegram_tma_link: telegramTmaLink || null,
+              telegram_bot_link: telegramBotLink || null,
               whatsapp_share_text: whatsappShareText,
               telegram_share_text: telegramShareText,
               admin_pubkey_b64u: adminPubB64u,

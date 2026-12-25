@@ -2127,6 +2127,9 @@ class AesCtrMultiChunkDataSource(
                 forceRedeliver = effectiveForceRedeliver,
                 excludeBotUsername = activeExcludeBot
             )
+            if (SlabDataSource.isBotStartedProbeArmed()) {
+                payloadJson.put("probe_started", true)
+            }
             return runBlockingInterruptibly {
                 authClient.executeAuthenticatedRequestWithAutoRetry(
                     method = "POST",

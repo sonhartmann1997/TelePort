@@ -687,6 +687,21 @@ async function handleTeleportV20CommunityRequest(request, url, env, _ctx, method
     ) {
       return tpV1JsonResponse(request, url, env, { ok: false, error: "INVALID_ENCRYPTED_WISH" }, 400);
     }
+    const minWriteKeyVersion = Math.max(1, Number(caller.min_write_key_version || 1));
+    if (keyVersion < minWriteKeyVersion) {
+      return tpV1JsonResponse(
+        request,
+        url,
+        env,
+        {
+          ok: false,
+          error: "KEY_VERSION_STALE",
+          min_write_key_version: minWriteKeyVersion,
+          current_key_version: Number(caller.current_key_version || minWriteKeyVersion),
+        },
+        409
+      );
+    }
     const now = Date.now();
     const sevenDaysAgo = now - 7 * 24 * 3600 * 1000;
     const rawWishId = String(body?.wish_id || "").trim();
@@ -695,11 +710,31 @@ async function handleTeleportV20CommunityRequest(request, url, env, _ctx, method
     const insRes = await tpV1RunD1BatchWithRetry(rawDb, [
       rawDb
         .prepare(
-          "INSERT INTO media_wishes (wish_id, user_hash, key_version, status, encrypted_wish_b64u, created_at, updated_at) SELECT ?1, ?2, ?3, 'open', ?4, ?5, ?5 WHERE (SELECT COUNT(1) FROM media_wishes WHERE user_hash = ?2 AND status = 'open' AND created_at >= ?6) < 5"
+          "INSERT INTO media_wishes (wish_id, user_hash, key_version, status, encrypted_wish_b64u, created_at, updated_at) SELECT ?1, ?2, ?3, 'open', ?4, ?5, ?5 WHERE (SELECT COUNT(1) FROM media_wishes WHERE user_hash = ?2 AND status = 'open' AND created_at >= ?6) < 5 ON CONFLICT(wish_id) DO NOTHING"
         )
         .bind(wishId, caller.user_hash, keyVersion, encryptedWish, now, sevenDaysAgo),
     ]);
     if (Number(insRes?.[0]?.meta?.changes ?? 0) !== 1) {
+      if (typeof countD1Subrequest === "function") countD1Subrequest();
+      const existingWish = await rawDb
+        .prepare(
+          "SELECT wish_id, user_hash, key_version, status, created_at FROM media_wishes WHERE wish_id = ?1 LIMIT 1"
+        )
+        .bind(wishId)
+        .first();
+      if (existingWish) {
+        if (String(existingWish.user_hash || "") === caller.user_hash) {
+          return tpV1JsonResponse(request, url, env, {
+            ok: true,
+            wish_id: String(existingWish.wish_id),
+            status: String(existingWish.status || "open"),
+            key_version: Number(existingWish.key_version || keyVersion),
+            created_at: Number(existingWish.created_at || now),
+            idempotent: true,
+          });
+        }
+        return tpV1JsonResponse(request, url, env, { ok: false, error: "WISH_ID_CONFLICT" }, 409);
+      }
       return tpV1JsonResponse(
         request,
         url,
