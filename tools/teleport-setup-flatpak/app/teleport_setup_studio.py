@@ -801,6 +801,38 @@ def build_storage_channels_upsert_sql(
     return "\n".join(stmts), valid_ids
 
 
+def build_storage_channels_insert_ignore_sql(
+    channel_ids: List[str],
+    role: str = "storage",
+    zone: str = "eu-central",
+    now_ms: Optional[int] = None,
+) -> Tuple[str, List[str]]:
+    """Builds D1-safe INSERT OR IGNORE statements so auto-sync never overrides admin-disabled or airlock channels."""
+    safe_role = role if role in ("storage", "airlock", "admin") else "storage"
+    safe_zone = zone if re.match(r"^[a-zA-Z0-9_-]{1,32}$", str(zone or "")) else "eu-central"
+    ts_ms = int(time.time() * 1000) if now_ms is None else int(now_ms)
+    valid_ids: List[str] = []
+    seen = set()
+    for raw_cid in channel_ids:
+        norm = normalize_telegram_channel_id(raw_cid)
+        if not norm or not _RE_CHANNEL_ID_CANON.match(norm) or norm in seen:
+            continue
+        seen.add(norm)
+        valid_ids.append(norm)
+    if not valid_ids:
+        return "", []
+    tuples = [
+        f"('{cid}', '{safe_role}', '{safe_zone}', 1, 2, 1, 'healthy', 0, {ts_ms})"
+        for cid in valid_ids
+    ]
+    sql = (
+        "INSERT OR IGNORE INTO storage_channels "
+        "(channel_id, role, zone, account_slot, dc_id, is_active, health_status, fail_count, created_at) "
+        f"VALUES {', '.join(tuples)};"
+    )
+    return sql, valid_ids
+
+
 def detect_android_apk_version(repo_dir: str) -> str:
     gradle_path = Path(repo_dir) / "android-app" / "app" / "build.gradle.kts"
     if gradle_path.is_file():
@@ -5843,6 +5875,15 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
                     extra_env["TP_SETUP_DELIVERY_BOT_USERNAMES"] = joined
                     GLib.idle_add(self.delivery_usernames_row.set_text, joined)
                     self.append_log(f"Auto-Fill: DELIVERY_BOT_USERNAMES = {joined}")
+            if not extra_env.get("TP_SETUP_STORAGE_CHANNEL_IDS"):
+                cat_path = detect_catalog_ndjson_path(self.cfg.get("import_input", ""), repo_dir)
+                if cat_path:
+                    found_cat_chs = [cid for cid, _cnt in scan_channel_ids_from_catalog(cat_path)]
+                    if found_cat_chs:
+                        joined_cat_chs = ",".join(found_cat_chs)
+                        extra_env["TP_SETUP_STORAGE_CHANNEL_IDS"] = joined_cat_chs
+                        GLib.idle_add(self.storage_channels_row.set_text, joined_cat_chs)
+                        self.append_log(f"Auto-Fill aus {Path(cat_path).name}: STORAGE_CHANNEL_IDS = {joined_cat_chs}")
             if extra_env.get("TP_SETUP_STORAGE_CHANNEL_IDS") and not extra_env.get("TP_SETUP_HARVEST_CACHE_CHAT_ID"):
                 first_ch = extra_env["TP_SETUP_STORAGE_CHANNEL_IDS"].split(",")[0].strip()
                 if first_ch:
@@ -5864,6 +5905,62 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
             return False, "Übertragung fehlgeschlagen."
 
         self._run_background("Zugangsdaten senden", task)
+
+    def _auto_sync_catalog_channels_to_d1_sync(
+        self, repo_dir: str, db_name: str, input_file: str = ""
+    ) -> List[str]:
+        """Silently registers canonical -100... channel IDs from catalog.ndjson into D1 storage_channels via INSERT OR IGNORE."""
+        if not db_name or not repo_dir:
+            return []
+        cat_path = (
+            input_file.strip()
+            if input_file and os.path.isfile(input_file.strip())
+            else (detect_catalog_ndjson_path(self.cfg.get("import_input", ""), repo_dir) or "")
+        )
+        if not cat_path or not os.path.isfile(cat_path):
+            return []
+        found = scan_channel_ids_from_catalog(cat_path)
+        channel_ids = [cid for cid, _cnt in found]
+        sql_text, valid_ids = build_storage_channels_insert_ignore_sql(channel_ids, role="storage", zone="eu-central")
+        if not valid_ids or not sql_text:
+            return []
+        tmp_sql: Optional[Path] = None
+        try:
+            if len(valid_ids) <= 25:
+                rc, _ = self._exec_quiet_host(
+                    ["npx", "-y", "wrangler", "d1", "execute", db_name, "--remote", "--command", sql_text],
+                    repo_dir,
+                    timeout=25,
+                )
+            else:
+                tmp_sql = Path(f"/tmp/teleport-auto-channels-{os.getpid()}-{int(time.time() * 1000)}.sql")
+                tmp_sql.write_text(sql_text + "\n", encoding="utf-8")
+                rc, _ = self._exec_quiet_host(
+                    ["npx", "-y", "wrangler", "d1", "execute", db_name, "--remote", f"--file={tmp_sql}"],
+                    repo_dir,
+                    timeout=30,
+                )
+            if rc == 0:
+                self.append_log(
+                    f"Auto-Sync: {len(valid_ids)} Speicherkanal/-kanäle aus {Path(cat_path).name} in D1 (storage_channels) abgesichert."
+                )
+                csv_ids = ",".join(valid_ids)
+                def _upd_ui() -> bool:
+                    if hasattr(self, "storage_channels_row") and not self.storage_channels_row.get_text().strip():
+                        self.storage_channels_row.set_text(csv_ids)
+                    self._refresh_storage_channels_banner()
+                    return False
+                GLib.idle_add(_upd_ui)
+                return valid_ids
+        except Exception:
+            pass
+        finally:
+            if tmp_sql is not None:
+                try:
+                    tmp_sql.unlink(missing_ok=True)
+                except Exception:
+                    pass
+        return []
 
     def _on_migrate_and_deploy(self, _btn: Gtk.Button) -> None:
         """Applies D1 migration (gracefully recognizing already-applied columns!) and deploys worker in 1 click."""
@@ -5897,6 +5994,8 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
             rc_d, _ = self._exec_sync_host(["npx", "-y", "wrangler", "deploy"], repo_dir)
             if rc_d != 0:
                 return False, "Server-Start fehlgeschlagen — siehe Details."
+            self._set_status("Synchronisiere Speicherkanäle aus Katalog nach D1…", 0.92)
+            self._auto_sync_catalog_channels_to_d1_sync(repo_dir, db_name)
             GLib.idle_add(self._trigger_silent_vault_sync_check, False, True)
             return True, "Tabellen bereit & TelePort-Server erfolgreich gestartet!"
 
@@ -8139,6 +8238,7 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
                 if rc_s != 0:
                     return False, "0-Worker R2-Snapshot fehlgeschlagen — siehe Snapshot-Protokoll."
                 _align_empty_d1_meta_to_snap_rev()
+                self._auto_sync_catalog_channels_to_d1_sync(repo_dir, db_name, input_file)
                 total_bytes = 0
                 total_chunks = 0
                 manifest_path = ""
@@ -8180,6 +8280,7 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
             if rc_s != 0:
                 return False, "Static-Assets-Snapshot-Export fehlgeschlagen."
             _align_empty_d1_meta_to_snap_rev()
+            self._auto_sync_catalog_channels_to_d1_sync(repo_dir, db_name, input_file)
 
             self._set_status("3/3: Baue & deploye Worker inkl. Static-Assets-Snapshot…", 0.65)
             rc_b, _ = self._exec_sync_host(["npm", "run", "build"], repo_dir)

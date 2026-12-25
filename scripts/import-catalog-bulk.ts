@@ -1020,8 +1020,17 @@ class SqlChunkWriter {
     if (kind === 'sources') this.chunkSourcesRows += effectiveRows;
   }
 
-  finalizeWithSystemMeta(metaSql: string): void {
+  finalizeWithSystemMeta(metaSql: string, extraStatements: string[] = []): void {
     this.addStatement(metaSql, 'meta');
+    for (const extraSql of extraStatements) {
+      if (!extraSql || !extraSql.trim()) continue;
+      if (/^\s*(BEGIN|COMMIT|ROLLBACK)\b/i.test(extraSql)) {
+        throw new Error('D1_TRANSACTION_STATEMENT_FORBIDDEN');
+      }
+      const line = `${extraSql.trim()}\n`;
+      this.buffer.push(line);
+      this.bufferBytes += Buffer.byteLength(line, 'utf8');
+    }
     this.flush(true);
   }
 
@@ -1272,6 +1281,50 @@ export async function runBulkCatalogImport(opts: BulkImportOptions): Promise<Bul
     if (deltaState) deltaState.entries[stateKey] = rowHash;
   };
 
+const CANONICAL_TG_CHANNEL_RE = /-100\d{6,16}/g;
+const TME_PRIVATE_CHANNEL_RE = /t\.me\/c\/(\d{6,16})/gi;
+
+function collectCanonicalChannelIds(value: unknown, out: Set<string>): void {
+  if (!value) return;
+  if (typeof value === 'string') {
+    let m: RegExpExecArray | null;
+    CANONICAL_TG_CHANNEL_RE.lastIndex = 0;
+    while ((m = CANONICAL_TG_CHANNEL_RE.exec(value)) !== null) {
+      out.add(m[0]);
+    }
+    TME_PRIVATE_CHANNEL_RE.lastIndex = 0;
+    while ((m = TME_PRIVATE_CHANNEL_RE.exec(value)) !== null) {
+      out.add(`-100${m[1]}`);
+    }
+    return;
+  }
+  if (Array.isArray(value)) {
+    for (const item of value) collectCanonicalChannelIds(item, out);
+    return;
+  }
+  if (typeof value === 'object') {
+    for (const v of Object.values(value as Record<string, unknown>)) {
+      collectCanonicalChannelIds(v, out);
+    }
+  }
+}
+
+function buildStorageChannelsInsertOrIgnoreSql(channelIds: string[], nowMs: number): string {
+  const unique = Array.from(new Set(channelIds.filter((c) => /^-100\d{6,16}$/.test(c)))).sort();
+  if (unique.length === 0) return '';
+  const tuples = unique.map(
+    (cid) =>
+      `(${sqlQuoteString(cid)}, 'storage', 'eu-central', 1, 2, 1, 'healthy', 0, ${sqlSafeInt(nowMs, 'created_at')})`
+  );
+  return (
+    `INSERT OR IGNORE INTO storage_channels ` +
+    `(channel_id, role, zone, account_slot, dc_id, is_active, health_status, fail_count, created_at) VALUES ` +
+    `${tuples.join(', ')};`
+  );
+}
+
+  const discoveredStorageChannels = new Set<string>();
+
   try {
     for await (const rawRecord of streamInputRecords(inputPath, resolvedFormat, opts.sqliteTable)) {
       const normalized = normalizeRecord(rawRecord, sanitizer, nowMs, totalInputRecords);
@@ -1310,6 +1363,9 @@ export async function runBulkCatalogImport(opts: BulkImportOptions): Promise<Bul
       }
 
       for (const srcRow of normalized.sources) {
+        if (srcRow.isDeleted === 0) {
+          collectCanonicalChannelIds(srcRow.sourcesPayload, discoveredStorageChannels);
+        }
         if (opts.packSeasons && srcRow.season > 0 && srcRow.episode > 0 && srcRow.isDeleted === 0) {
           const packKey = `${srcRow.mediaId}::${srcRow.season}`;
           let bucket = packedSeasons.get(packKey);
@@ -1449,7 +1505,11 @@ export async function runBulkCatalogImport(opts: BulkImportOptions): Promise<Bul
     const totalEmittedRows = catalogRows + sourcesRows + tombstoneCatalogRows + tombstoneSourcesRows;
     const endRevision = totalEmittedRows > 0 ? nextRevision - 1 : opts.startRevision - 1;
     if (totalEmittedRows > 0) {
-      writer.finalizeWithSystemMeta(buildSystemMetaUpdateSql(endRevision, nowMs));
+      const storageChSql = buildStorageChannelsInsertOrIgnoreSql(Array.from(discoveredStorageChannels), nowMs);
+      writer.finalizeWithSystemMeta(
+        buildSystemMetaUpdateSql(endRevision, nowMs),
+        storageChSql ? [storageChSql] : []
+      );
     }
 
     const estimatedD1Writes = estimateD1RowWrites(
