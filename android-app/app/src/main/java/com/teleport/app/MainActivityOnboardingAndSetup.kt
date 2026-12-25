@@ -451,7 +451,7 @@ internal fun MainActivity.showBootstrapAlreadyCompletedDialog(preferredOrigin: S
     val msgView = TextView(this).apply {
         text = "${TeleportErrorTranslator.MSG_BOOTSTRAP_ALREADY_COMPLETED}\n\n" +
             "• Zweitgerät / Fire TV: Wähle „Per QR-/SAS-Code koppeln“ und gib dieses Gerät auf deinem Hauptgerät frei.\n" +
-            "• Altes Hauptgerät verloren? Lass deinen Admin das alte Gerät widerrufen oder einen neuen TPKEY1 ausstellen."
+            "• Altes Hauptgerät verloren? Verbinde dich per 6-stelligem Live-Code oder lass dir eine neue ★ VIP-Einladung ausstellen."
         setTextColor(Color.parseColor("#E2E8F0"))
         textSize = if (isTv) 15f else 14f
         setPadding(0, dp(10), 0, dp(14))
@@ -786,7 +786,7 @@ internal fun MainActivity.showNativeSasPairingOverlay(
                 autoAdvanceToInitialSync = autoAdvanceToInitialSync
             )
         }
-        val inviteCodeBtn = createCinemaButton("Einladungs-Code (TPKEY1) eingeben", primary = false) {
+        val inviteCodeBtn = createCinemaButton("★ VIP-Zugangscode / Link eingeben", primary = false) {
             showNativeInviteCodeDialog(preferredOrigin = origin)
         }
         liveCodeBtnRef = liveCodeBtn
@@ -1414,7 +1414,7 @@ internal fun MainActivity.showNativeInviteCodeDialog(preferredOrigin: String? = 
         }
     }
     val input = EditText(this).apply {
-        hint = "Einladungslink, VIP-Zugangscode, Clubkarte oder TPKEY1"
+        hint = "★ VIP-Einladungslink, Zugangscode oder Clubkarte"
         inputType = android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD
         setSingleLine(false)
         maxLines = 4
@@ -1435,7 +1435,7 @@ internal fun MainActivity.showNativeInviteCodeDialog(preferredOrigin: String? = 
     }
     val dialog = AlertDialog.Builder(this)
         .setTitle("★ VIP-Zugang aktivieren")
-        .setMessage("Füge deinen persönlichen Einladungslink, Zugangscode, deine VIP-Clubkarte oder deinen TPKEY1-Code ein. Das Format wird automatisch erkannt und sicher im geschützten Gerätespeicher abgelegt.")
+        .setMessage("Füge deinen persönlichen ★ VIP-Einladungslink, deinen Zugangscode oder deine VIP-Clubkarte ein. Das Format wird automatisch erkannt und sicher im geschützten Gerätespeicher abgelegt.")
         .setView(container)
         .setPositiveButton("Mein VIP-Kino jetzt starten") { _, _ ->
             val rawCode = input.text?.toString()?.trim().orEmpty()
@@ -1562,7 +1562,7 @@ internal fun MainActivity.showNativeApprovePairingDialog(
         if (!hasPrimaryUserPsk) {
             Toast.makeText(
                 this@showNativeApprovePairingDialog,
-                "Dieses Handy ist ohne Haupt-PSK (Leaf) gekoppelt. Für ein weiteres Gerät nutze den 6-stelligen Code im Setup Studio oder importiere deinen TPKEY1-Code.",
+                "Dieses Handy ist als Zweitgerät (Leaf) gekoppelt. Für ein weiteres Gerät nutze einfach den 6-stelligen Live-Code im Setup Studio oder eine neue ★ VIP-Einladung.",
                 Toast.LENGTH_LONG
             ).show()
             return@launch

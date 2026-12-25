@@ -1431,7 +1431,7 @@ class TeleportAuthClient(
                         bootstrapErrorMsg = when {
                             errCode == "BOOTSTRAP_INVITE_KEY_REQUIRED" ||
                                 (errCode == "BOOTSTRAP_ALREADY_COMPLETED" && requiresInviteKey) ->
-                                "Dein Konto ist freigeschaltet, benötigt für die Ersteinrichtung aber noch deinen Einladungs-Schlüssel (TPKEY1, Willkommens-Link oder Live-Kopplung)."
+                                "Dein Konto ist freigeschaltet, benötigt für die Ersteinrichtung aber noch deinen ★ VIP-Zugangscode (Einladungslink, Clubkarte oder Live-Kopplung)."
                             errCode == "BOOTSTRAP_ALREADY_COMPLETED" ->
                                 "Auf deinem Konto ist bereits ein anderes Gerät aktiv. Entferne das alte Gerät unter „Meine Geräte“ oder kopple dieses Gerät über dein Hauptgerät."
                             errCode == "DEVICE_ID_ALREADY_REVOKED" ->

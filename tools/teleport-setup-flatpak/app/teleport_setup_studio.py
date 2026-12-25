@@ -1045,6 +1045,20 @@ def load_config() -> Dict[str, str]:
                 defaults.update({k: str(v) for k, v in loaded.items() if isinstance(v, str)})
     except Exception:
         pass
+
+    # Auto-heal stale repo_dir (e.g. old non-git backup folder without node_modules) to active git repo
+    saved_repo = Path(defaults.get("repo_dir", ""))
+    default_repo_path = Path(repo_default)
+    if (
+        not (saved_repo / "package.json").is_file()
+        or (
+            not (saved_repo / ".git").exists()
+            and (default_repo_path / ".git").exists()
+            and (default_repo_path / "package.json").is_file()
+        )
+    ):
+        defaults["repo_dir"] = repo_default
+
     return defaults
 
 
@@ -1057,14 +1071,19 @@ def save_config(cfg: Dict[str, str]) -> None:
 
 
 def build_host_command(argv: List[str], cwd: str, extra_env: Optional[Dict[str, str]] = None) -> List[str]:
+    eff_argv = list(argv)
+    if len(eff_argv) >= 2 and eff_argv[0] == "npx" and eff_argv[1] == "tsx" and cwd:
+        local_tsx = os.path.join(cwd, "node_modules", ".bin", "tsx")
+        if os.path.isfile(local_tsx) and os.access(local_tsx, os.X_OK):
+            eff_argv = [local_tsx] + eff_argv[2:]
     if IN_FLATPAK:
         cmd = ["flatpak-spawn", "--host", f"--directory={cwd}"]
         if extra_env:
             for k, v in extra_env.items():
                 cmd.append(f"--env={k}={v}")
-        cmd.extend(argv)
+        cmd.extend(eff_argv)
         return cmd
-    return argv
+    return eff_argv
 
 
 def gh_binary() -> str:
@@ -1422,7 +1441,7 @@ def translate_teleport_cli_error(raw_output: str, fallback: str = "Aktion fehlge
         ),
         (
             "USER_PSK_REQUIRED_" + "FOR_PRIMARY",
-            "Hauptgeräte-Kopplung benötigt einen PSK (TPKEY1) oder die direkte 6-Ziffern-Freigabe hier im Setup Studio.",
+            "Hauptgeräte-Kopplung benötigt ein freigegebenes Hauptgerät (mit PSK) oder die direkte 6-Ziffern-Freigabe hier im Setup Studio.",
         ),
         (
             "ESCROW_NOT_FOUND",
@@ -4578,47 +4597,32 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
         self.vip_club_exp.add_suffix(btn_club_load)
         grp_vip_cockpit.add(self.vip_club_exp)
 
-        # Klassische TPKEY1-Einladungs-Tokens (Mehrfach-Einladungen verwalten)
-        self._classic_invites_rows: List[Gtk.Widget] = []
-        self.classic_invites_exp = Adw.ExpanderRow(
-            title="Klassische Einladungs-Links (TPKEY1 / Mehrfach-Einladung)",
-            subtitle="Optional: Klassische Einladungs-Tokens mit Nutzungslimit erstellen, anzeigen &amp; widerrufen",
-        )
-        classic_inv_btns = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6, valign=Gtk.Align.CENTER)
-        btn_classic_new = Gtk.Button(label="Neu erstellen")
-        btn_classic_new.connect("clicked", self._on_open_create_classic_invite_dialog)
-        btn_classic_load = Gtk.Button(label="Laden")
-        btn_classic_load.connect(
-            "clicked",
-            lambda b: (self.classic_invites_exp.set_expanded(True), self._on_admin_list_classic_invites(b)),
-        )
-        classic_inv_btns.append(btn_classic_new)
-        classic_inv_btns.append(btn_classic_load)
-        self.classic_invites_exp.add_suffix(classic_inv_btns)
-        grp_vip_cockpit.add(self.classic_invites_exp)
-
         body.append(grp_vip_cockpit)
 
         grp_users = Adw.PreferencesGroup(
-            title="Nutzer freischalten oder sofort sperren (lokal signiert)",
-            description="Jeder Befehl wird auf diesem PC mit deinem privaten Admin-Schlüssel signiert (X-Admin-Sig). So bleibt Cloudflare Zero-Knowledge.",
+            title="Rollen &amp; direkte Telegram-ID-Verwaltung (optional)",
+            description="Zum Einladen neuer Nutzer einfach oben das ★ VIP-Schlüssel-Cockpit verwenden. Hier kannst du bei Bedarf manuell Rollen ändern (z. B. Co-Admin / Uploader) oder eine Telegram-ID vorab sperren.",
+        )
+        adm_manual_exp = Adw.ExpanderRow(
+            title="Telegram-ID manuell bearbeiten (Rolle ändern / sofort sperren)",
+            subtitle="Lokal signiert mit deinem privaten Admin-Schlüssel (X-Admin-Sig)",
         )
         self.adm_tg_id_row = Adw.EntryRow(title="Telegram-Benutzer-ID (z. B. 123456789)")
-        grp_users.add(self.adm_tg_id_row)
+        adm_manual_exp.add_row(self.adm_tg_id_row)
 
         self.adm_tg_label_row = Adw.EntryRow(title="Spitzname / Notiz (optional — bleibt nur lokal auf diesem PC)")
         self._set_tip(self.adm_tg_label_row, "Wird nur lokal in deinem verschlüsselbaren 0600-Adressbuch (admin-contacts.json) gespeichert, damit du in der Liste sofort Namen & Telegram-IDs statt kryptischer Hashes siehst.")
-        grp_users.add(self.adm_tg_label_row)
+        adm_manual_exp.add_row(self.adm_tg_label_row)
 
         self.adm_role_row = Adw.ComboRow(title="Berechtigung (Rolle)")
         self.adm_role_codes = ["member", "trusted", "admin"]
         self.adm_role_model = Gtk.StringList.new([
-            "Mitglied (normaler Nutzer)",
+            "★ VIP-Mitglied (Standard)",
             "Vertrauenswürdig (darf hochladen)",
             "Admin (volle Rechte)",
         ])
         self.adm_role_row.set_model(self.adm_role_model)
-        grp_users.add(self.adm_role_row)
+        adm_manual_exp.add_row(self.adm_role_row)
 
         self.adm_status_row = Adw.ComboRow(title="Zugangs-Status")
         self.adm_status_codes = ["active", "revoked", "shadow_quarantine"]
@@ -4628,7 +4632,7 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
             "Schatten-Quarantäne (still blockiert)",
         ])
         self.adm_status_row.set_model(self.adm_status_model)
-        grp_users.add(self.adm_status_row)
+        adm_manual_exp.add_row(self.adm_status_row)
 
         u_btn_row = Adw.ActionRow(title="Aktion ausführen")
         u_btn_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8, valign=Gtk.Align.CENTER)
@@ -4642,7 +4646,8 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
         u_btn_box.append(btn_save_user)
         u_btn_box.append(btn_revoke_user)
         u_btn_row.add_suffix(u_btn_box)
-        grp_users.add(u_btn_row)
+        adm_manual_exp.add_row(u_btn_row)
+        grp_users.add(adm_manual_exp)
         body.append(grp_users)
 
         grp_dev = Adw.PreferencesGroup(
@@ -4653,14 +4658,14 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
             subtitle="Aktualisiert die Liste oder sendet den Film-Schlüssel an wartende Geräte",
         )
         dev_top_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6, valign=Gtk.Align.CENTER)
-        b_self_qr = Gtk.Button(label="Mein QR")
-        b_self_qr.set_tooltip_text("Zeigt deinen eigenen Admin-QR-Code zum Koppeln deines eigenen Handys")
-        b_self_qr.connect("clicked", self._on_admin_show_self_psk)
+        b_self_qr = Gtk.Button(label="Mein Handy koppeln")
+        b_self_qr.set_tooltip_text("Erstellt eine 1-Klick ★ VIP-Hauptgeräte-Einladung (QR & Link) für dein eigenes Admin-Gerät")
+        b_self_qr.connect("clicked", self._on_admin_invite_self_device)
         b_list = Gtk.Button(label="Aktualisieren")
         b_list.connect("clicked", self._on_admin_list_devices)
         b_grant = Gtk.Button(label="Schlüssel senden")
         b_grant.add_css_class("suggested-action")
-        b_grant.set_tooltip_text("Sendet den Film-Schlüssel an alle verifizierten Geräte")
+        b_grant.set_tooltip_text("Sendet den aktuellen Film-Schlüssel an wartende Hauptgeräte mit PSK")
         b_grant.connect("clicked", self._on_admin_grant_all)
         dev_top_box.append(b_self_qr)
         dev_top_box.append(b_list)
@@ -4670,24 +4675,17 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
 
         dev_maint_exp = Adw.ExpanderRow(
             title="Sicherheit &amp; Wartung",
-            subtitle="Schlüssel rotieren (Notfall) oder Bot-Webhook neu verbinden",
+            subtitle="Schlüsselbund-Epoche rotieren (Zero-Trust), Bot-Webhook &amp; Treuhänder-Schlüssel",
         )
         r_rot_epoch = Adw.ActionRow(
-            title="Schlüsselbund-Epoche rotieren (v+1 · ohne Neuverschlüsselung)",
-            subtitle="Fügt neuen App-Schlüssel v(N+1) hinzu; alte Katalogzeilen bleiben lesbar",
+            title="Schlüsselbund-Epoche rotieren (v+1 · Zero-Trust Standard)",
+            subtitle="Erzeugt neuen 256-Bit App-Schlüssel v(N+1) ohne Neuverschlüsselung; bestehende Titel bleiben über v1..vN lesbar",
         )
         b_rot_epoch = Gtk.Button(label="Epoche rotieren", valign=Gtk.Align.CENTER)
         b_rot_epoch.add_css_class("suggested-action")
         b_rot_epoch.connect("clicked", self._on_admin_rotate_keyring_epoch)
         r_rot_epoch.add_suffix(b_rot_epoch)
         dev_maint_exp.add_row(r_rot_epoch)
-
-        r_rot = Adw.ActionRow(title="Neuen Schlüssel rotieren (2-Phasen)", subtitle="Erstellt neue Key-Version für alle aktiven Geräte")
-        b_rot = Gtk.Button(label="Key rotieren", valign=Gtk.Align.CENTER)
-        b_rot.add_css_class("destructive-action")
-        b_rot.connect("clicked", self._on_admin_rotate_key)
-        r_rot.add_suffix(b_rot)
-        dev_maint_exp.add_row(r_rot)
 
         r_wh = Adw.ActionRow(title="Telegram-Bot-Webhook verbinden", subtitle="Verknüpft deinen Bot neu mit dem Cloudflare-Worker")
         b_wh = Gtk.Button(label="Webhook aktivieren", valign=Gtk.Align.CENTER)
@@ -6220,617 +6218,6 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
         except Exception as exc:
             return 1, str(exc)
 
-    def _present_tpkey_qr_dialog(
-        self,
-        heading: str,
-        tpkey_code: str,
-        pwa_link: str = "",
-        mini_link: str = "",
-        bot_link: str = "",
-        rotate_callback: Optional[Callable[[], None]] = None,
-        target_user_hash: str = "",
-        invite_label: str = "",
-    ) -> None:
-        """Shows a native Libadwaita modal with crisp QR code + side-by-side 3-step Invite Live Assistant."""
-        dlg = Adw.Dialog(title=heading)
-        dlg.set_content_width(720)
-        dlg.set_content_height(590)
-
-        tv = Adw.ToolbarView()
-        hb = Adw.HeaderBar()
-        tv.add_top_bar(hb)
-
-        sc = Gtk.ScrolledWindow()
-        sc.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.AUTOMATIC)
-        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
-        box.set_margin_top(12)
-        box.set_margin_bottom(14)
-        box.set_margin_start(14)
-        box.set_margin_end(14)
-
-        info_lbl = Gtk.Label(wrap=True, xalign=0.0)
-        info_lbl.set_markup(
-            GLib.markup_escape_text(
-                "Dieser Sicherheits-Code enthält den persönlichen user_psk und bleibt strikt offline (niemals in Cloudflare D1 oder ?startapp=). Scanne den QR-Code auf dem Zielgerät oder teile den 1-Klick-PWA-Link."
-            )
-        )
-        info_lbl.add_css_class("dim-label")
-        box.append(info_lbl)
-
-        # --- Side-by-side: QR Code (left) + 3-Step Invite Live Assistant (right) ---
-        top_split = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=14)
-        top_split.set_homogeneous(False)
-
-        qr_col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
-        qr_col.set_valign(Gtk.Align.START)
-        qr_col.set_halign(Gtk.Align.CENTER)
-
-        qr_payload = tpkey_code
-        try:
-            qr_mat = encode_qr_matrix(qr_payload)
-            qr_frame = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
-            qr_frame.add_css_class("tp-qr-frame")
-            qr_area = Gtk.DrawingArea()
-            qr_area.set_content_width(204)
-            qr_area.set_content_height(204)
-            qr_area.set_halign(Gtk.Align.CENTER)
-
-            def _draw_qr(_area: Gtk.DrawingArea, cr, width: int, height: int) -> None:
-                n = len(qr_mat)
-                quiet = 4
-                side = min(width, height)
-                mod = side / float(n + quiet * 2)
-                ox = (width - side) / 2.0
-                oy = (height - side) / 2.0
-                cr.set_source_rgb(1.0, 1.0, 1.0)
-                cr.rectangle(ox, oy, side, side)
-                cr.fill()
-                cr.set_source_rgb(0.05, 0.05, 0.08)
-                for r_i, row_bits in enumerate(qr_mat):
-                    for c_i, dark in enumerate(row_bits):
-                        if dark:
-                            cr.rectangle(ox + (c_i + quiet) * mod, oy + (r_i + quiet) * mod, mod + 0.35, mod + 0.35)
-                cr.fill()
-
-            qr_area.set_draw_func(_draw_qr)
-            qr_frame.append(qr_area)
-            qr_col.append(qr_frame)
-
-            qr_cap = Gtk.Label(wrap=True, xalign=0.5)
-            qr_cap.set_markup(GLib.markup_escape_text("Mit Handy / Android / Fire TV scannen"))
-            qr_cap.add_css_class("dim-label")
-            qr_col.append(qr_cap)
-        except Exception as exc:
-            err_lbl = Gtk.Label(wrap=True, xalign=0.0)
-            err_lbl.set_markup(GLib.markup_escape_text(f"QR-Rendering übersprungen: {exc}"))
-            err_lbl.add_css_class("dim-label")
-            qr_col.append(err_lbl)
-
-        top_split.append(qr_col)
-
-        # --- Right Column: 3-Step Live Assistant ---
-        assist_col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
-        assist_col.set_hexpand(True)
-        assist_col.set_valign(Gtk.Align.START)
-        assist_col.add_css_class("tp-assistant-card")
-
-        assist_hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-        assist_title = Gtk.Label(xalign=0.0)
-        assist_title.set_markup(f"<b>{GLib.markup_escape_text('Einladungs-Live-Assistent')}</b>")
-        assist_title.set_hexpand(True)
-        assist_spinner = Gtk.Spinner()
-        assist_spinner.set_visible(False)
-        assist_hdr.append(assist_title)
-        assist_hdr.append(assist_spinner)
-        assist_col.append(assist_hdr)
-
-        steps_list = Gtk.ListBox()
-        steps_list.add_css_class("boxed-list")
-        steps_list.set_selection_mode(Gtk.SelectionMode.NONE)
-
-        def _set_step_icon(img: Gtk.Image, icon_name: str, state_cls: str) -> None:
-            img.set_from_icon_name(icon_name)
-            for cls in ("tp-step-done", "tp-step-active", "tp-step-pending"):
-                img.remove_css_class(cls)
-            img.add_css_class(state_cls)
-
-        step1_icon = Gtk.Image.new_from_icon_name("go-next-symbolic")
-        step1_icon.add_css_class("tp-step-active")
-        step1_row = Adw.ActionRow(
-            title=GLib.markup_escape_text("1. QR-Code / TPKEY1-Link im Zielgerät öffnen"),
-            subtitle=GLib.markup_escape_text("QR scannen oder Link unten kopieren & auf dem Zielgerät öffnen"),
-        )
-        step1_row.add_prefix(step1_icon)
-        steps_list.append(step1_row)
-
-        step2_icon = Gtk.Image.new_from_icon_name("media-playback-pause-symbolic")
-        step2_icon.add_css_class("tp-step-pending")
-        step2_row = Adw.ActionRow(
-            title=GLib.markup_escape_text("2. Warte auf Geräte-Anmeldung"),
-            subtitle=GLib.markup_escape_text("Optional: 5-s-Auto-Check starten (max. 2 Min.) oder sofort prüfen"),
-        )
-        step2_row.add_prefix(step2_icon)
-        steps_list.append(step2_row)
-
-        step3_icon = Gtk.Image.new_from_icon_name("dialog-password-symbolic")
-        step3_icon.add_css_class("tp-step-pending")
-        step3_row = Adw.ActionRow(
-            title=GLib.markup_escape_text("3. Film-Schlüssel zustellen"),
-            subtitle=GLib.markup_escape_text("Wartet auf Geräte-Anmeldung…"),
-        )
-        step3_row.add_prefix(step3_icon)
-        steps_list.append(step3_row)
-
-        assist_col.append(steps_list)
-
-        # Auto-check controls (5s polling, max 2 min = 120s, with Pause & Abbrechen)
-        ctrl_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
-        btn_auto_toggle = Gtk.Button(label="Auto-Check (5 s)")
-        btn_auto_toggle.set_tooltip_text("Prüft alle 5 Sekunden automatisch (max. 2 Minuten), ob sich das Zielgerät angemeldet hat")
-        btn_check_now = Gtk.Button(label="Jetzt prüfen")
-        btn_check_now.add_css_class("flat")
-        btn_auto_cancel = Gtk.Button(label="Abbrechen")
-        btn_auto_cancel.add_css_class("flat")
-        btn_auto_cancel.set_sensitive(False)
-        ctrl_box.append(btn_auto_toggle)
-        ctrl_box.append(btn_check_now)
-        ctrl_box.append(btn_auto_cancel)
-        assist_col.append(ctrl_box)
-
-        # Auto-grant toggle (true 1-scan magic: automatically sends film key when device is detected)
-        auto_grant_chk = Gtk.CheckButton(label="Schlüssel bei Erkennung automatisch zustellen")
-        auto_grant_chk.set_active(True)
-        auto_grant_chk.set_tooltip_text(
-            "Sobald sich das Zielgerät über QR/Link anmeldet, wird der Film-Schlüssel (0x02) sofort automatisch zugestellt"
-        )
-        assist_col.append(auto_grant_chk)
-
-        # Primary key delivery CTA (highlighted as suggested-action once device is detected!)
-        btn_grant_now = Gtk.Button(label="Film-Schlüssel jetzt zustellen")
-        btn_grant_now.set_hexpand(True)
-        btn_grant_now.set_tooltip_text("Verteilt den verschlüsselten Film-Schlüssel (0x02) direkt an das erkannte Gerät")
-        assist_col.append(btn_grant_now)
-
-        top_split.append(assist_col)
-        box.append(top_split)
-
-        # --- Live Assistant State & Polling Engine ---
-        baseline_ids = set()
-        if isinstance(self._last_directory_data, dict):
-            for existing_d in self._last_directory_data.get("devices") or []:
-                if isinstance(existing_d, dict) and existing_d.get("device_id"):
-                    baseline_ids.add(str(existing_d.get("device_id")))
-
-        worker_url = self.worker_url_row.get_text().strip().rstrip("/")
-        repo_dir = self.repo_dir_row.get_text().strip()
-        vault_dir = self.vault_dir_row.get_text().strip()
-        has_worker = worker_url.startswith("https://")
-        if not has_worker:
-            btn_auto_toggle.set_sensitive(False)
-            btn_check_now.set_sensitive(False)
-            btn_grant_now.set_sensitive(False)
-            step2_row.set_subtitle(GLib.markup_escape_text("Keine Live-Worker-URL konfiguriert (Schritt 2 zuerst einrichten)."))
-
-        poll_state = {
-            "active": False,
-            "paused": False,
-            "closed": False,
-            "busy": False,
-            "remaining_sec": 120,
-            "elapsed_sec": 0,
-            "tick_id": 0,
-            "detected_uh": target_user_hash.strip(),
-            "detected_did": "",
-            "detected_name": "",
-            "detected_plat": "",
-            "detected": False,
-            "granted": False,
-            "step1_done": False,
-        }
-
-        def _stop_timer() -> None:
-            tid = int(poll_state["tick_id"] or 0)
-            if tid > 0:
-                try:
-                    GLib.source_remove(tid)
-                except Exception:
-                    pass
-                poll_state["tick_id"] = 0
-
-        def _mark_step1_done() -> None:
-            if poll_state["closed"]:
-                return
-            poll_state["step1_done"] = True
-            _set_step_icon(step1_icon, "emblem-ok-symbolic", "tp-step-done")
-            step1_row.set_subtitle(GLib.markup_escape_text("Code / Link bereitgestellt — auf Zielgerät öffnen"))
-
-        def _set_poll_spinner(spinning: bool) -> None:
-            if poll_state["closed"]:
-                return
-            assist_spinner.set_visible(spinning)
-            if spinning:
-                assist_spinner.start()
-            else:
-                assist_spinner.stop()
-
-        def _apply_detected(uh: str, did: str, dname: str, plat_lbl: str) -> None:
-            if poll_state["closed"]:
-                return
-            _stop_timer()
-            poll_state["active"] = False
-            poll_state["paused"] = False
-            poll_state["detected"] = True
-            poll_state["detected_uh"] = uh
-            poll_state["detected_did"] = did
-            poll_state["detected_name"] = dname
-            poll_state["detected_plat"] = plat_lbl
-            _set_poll_spinner(False)
-
-            _mark_step1_done()
-            _set_step_icon(step2_icon, "emblem-ok-symbolic", "tp-step-done")
-            step2_row.set_subtitle(
-                GLib.markup_escape_text(f"Gerät erkannt: {dname} ({plat_lbl})")
-            )
-            _set_step_icon(step3_icon, "dialog-password-symbolic", "tp-step-active")
-            step3_row.set_subtitle(
-                GLib.markup_escape_text("Gerät erkannt — jetzt Film-Schlüssel mit 1 Klick zustellen!")
-            )
-            btn_auto_toggle.set_label("Auto-Check (5 s)")
-            btn_auto_cancel.set_sensitive(False)
-            btn_grant_now.set_label("Film-Schlüssel jetzt zustellen")
-            btn_grant_now.add_css_class("suggested-action")
-            btn_grant_now.set_sensitive(True)
-            if auto_grant_chk.get_active() and not poll_state["granted"]:
-                GLib.idle_add(lambda: (btn_grant_now.emit("clicked"), False)[1])
-
-        def _find_matching_device(parsed: dict) -> Optional[dict]:
-            newly_bound = set(str(x) for x in (parsed.get("newly_bound_users") or []) if x)
-            devs = [d for d in (parsed.get("devices") or []) if isinstance(d, dict) and not d.get("is_revoked")]
-            users_by_uh = {
-                str(u.get("user_hash") or ""): u
-                for u in (parsed.get("users") or [])
-                if isinstance(u, dict) and u.get("user_hash")
-            }
-
-            # 1. Exact target user_hash waiting for key or newly added
-            if target_user_hash:
-                for d in devs:
-                    if str(d.get("user_hash") or "") == target_user_hash and d.get("ready_for_key_grant"):
-                        if not d.get("has_current_key_envelope") or str(d.get("device_id") or "") not in baseline_ids:
-                            return d
-
-            # 2. Newly bound invite user with a ready device
-            for d in devs:
-                if str(d.get("user_hash") or "") in newly_bound and d.get("ready_for_key_grant"):
-                    return d
-
-            # 3. Matching invite label with a device waiting for key
-            clean_lbl = invite_label.strip().lower()
-            if clean_lbl:
-                for d in devs:
-                    uh = str(d.get("user_hash") or "")
-                    u_lbl = str((users_by_uh.get(uh) or {}).get("local_label") or "").strip().lower()
-                    if u_lbl == clean_lbl and d.get("ready_for_key_grant") and not d.get("has_current_key_envelope"):
-                        return d
-
-            # 4. Any brand-new active ready device not in baseline
-            for d in devs:
-                did = str(d.get("device_id") or "")
-                if did and did not in baseline_ids and d.get("ready_for_key_grant") and not d.get("has_current_key_envelope"):
-                    return d
-
-            # 5. Fallback: any ready device currently waiting for key
-            for d in devs:
-                if d.get("ready_for_key_grant") and not d.get("has_current_key_envelope"):
-                    return d
-            return None
-
-        def _run_single_poll_async(manual: bool = False) -> None:
-            if poll_state["closed"] or poll_state["busy"] or not has_worker:
-                return
-            poll_state["busy"] = True
-            _set_poll_spinner(True)
-            if not poll_state["detected"]:
-                _set_step_icon(step2_icon, "view-refresh-symbolic", "tp-step-active")
-
-            def _bg() -> None:
-                rc, out = self._exec_quiet_host(
-                    ["npx", "tsx", "scripts/admin-ops.ts", "list-devices", "--worker-url", worker_url, "--vault-dir", vault_dir],
-                    repo_dir,
-                )
-                parsed_obj: Optional[dict] = None
-                err_warn = None if rc == 0 else classify_cli_http_warning(out)
-                if rc == 0:
-                    try:
-                        parsed_obj = extract_json_object_from_output(out)
-                    except Exception:
-                        parsed_obj = None
-
-                def _finish() -> bool:
-                    poll_state["busy"] = False
-                    if poll_state["closed"]:
-                        return False
-                    if parsed_obj is not None:
-                        self._render_loaded_users_ui(parsed_obj)
-                        match = _find_matching_device(parsed_obj)
-                        if match is not None:
-                            uh = str(match.get("user_hash") or "")
-                            did = str(match.get("device_id") or "")
-                            dname = str(match.get("device_name") or did or "Neues Gerät")
-                            _, plat_lbl = platform_icon_and_label(str(match.get("platform") or ""))
-                            _apply_detected(uh, did, dname, plat_lbl)
-                            return False
-                    elif err_warn is not None and not poll_state["detected"]:
-                        # Pause auto-check immediately on 404/429/401/403/503 to protect Cloudflare Free-Tier quota
-                        if poll_state["active"]:
-                            poll_state["paused"] = True
-                            btn_auto_toggle.set_label("Fortsetzen")
-                        _set_poll_spinner(False)
-                        _set_step_icon(step2_icon, "dialog-warning-symbolic", "tp-step-pending")
-                        step2_row.set_subtitle(GLib.markup_escape_text(err_warn[1]))
-                        return False
-                    if not poll_state["active"] or poll_state["paused"]:
-                        _set_poll_spinner(False)
-                    if manual and not poll_state["detected"]:
-                        if parsed_obj is None:
-                            step2_row.set_subtitle(GLib.markup_escape_text("Prüfung fehlgeschlagen — Verbindung/Server prüfen"))
-                        else:
-                            step2_row.set_subtitle(GLib.markup_escape_text(f"Noch kein neues Gerät erkannt ({time.strftime('%H:%M:%S')})"))
-                    return False
-
-                GLib.idle_add(_finish)
-
-            threading.Thread(target=_bg, daemon=True).start()
-
-        def _on_second_tick() -> bool:
-            if poll_state["closed"] or not poll_state["active"]:
-                poll_state["tick_id"] = 0
-                return False
-            if poll_state["paused"]:
-                return True
-            poll_state["remaining_sec"] -= 1
-            poll_state["elapsed_sec"] += 1
-            rem = max(0, int(poll_state["remaining_sec"]))
-            # Free-Tier Smart-Backoff: first 30s every 5s (instant QR feedback), then every 10s up to 120s
-            step_interval = 5 if poll_state["elapsed_sec"] <= 30 else 10
-            if not poll_state["detected"]:
-                step2_row.set_subtitle(
-                    GLib.markup_escape_text(f"Auto-Check läuft (alle {step_interval} s · noch {rem} s)")
-                )
-            if rem <= 0:
-                poll_state["active"] = False
-                poll_state["paused"] = False
-                poll_state["tick_id"] = 0
-                _set_poll_spinner(False)
-                btn_auto_toggle.set_label("Auto-Check (5 s)")
-                btn_auto_cancel.set_sensitive(False)
-                if not poll_state["detected"]:
-                    _set_step_icon(step2_icon, "alarm-symbolic", "tp-step-pending")
-                    step2_row.set_subtitle(
-                        GLib.markup_escape_text("Zeitlimit (2 Min.) erreicht — bei Bedarf erneut starten")
-                    )
-                return False
-            if poll_state["elapsed_sec"] % step_interval == 0 and not poll_state["detected"]:
-                _run_single_poll_async(manual=False)
-            return True
-
-        def _on_auto_toggle(_b: Gtk.Button) -> None:
-            if poll_state["closed"] or not has_worker:
-                return
-            if not poll_state["active"]:
-                poll_state["active"] = True
-                poll_state["paused"] = False
-                poll_state["remaining_sec"] = 120
-                poll_state["elapsed_sec"] = 0
-                btn_auto_toggle.set_label("Pause")
-                btn_auto_cancel.set_sensitive(True)
-                _set_step_icon(step2_icon, "view-refresh-symbolic", "tp-step-active")
-                step2_row.set_subtitle(GLib.markup_escape_text("Auto-Check läuft (alle 5 s · noch 120 s)"))
-                _stop_timer()
-                poll_state["tick_id"] = GLib.timeout_add_seconds(1, _on_second_tick)
-                _run_single_poll_async(manual=False)
-            elif not poll_state["paused"]:
-                poll_state["paused"] = True
-                _set_poll_spinner(False)
-                btn_auto_toggle.set_label("Fortsetzen")
-                _set_step_icon(step2_icon, "media-playback-pause-symbolic", "tp-step-pending")
-                step2_row.set_subtitle(
-                    GLib.markup_escape_text(f"Auto-Check pausiert (noch {poll_state['remaining_sec']} s)")
-                )
-            else:
-                poll_state["paused"] = False
-                btn_auto_toggle.set_label("Pause")
-                _set_step_icon(step2_icon, "view-refresh-symbolic", "tp-step-active")
-                cur_iv = 5 if poll_state["elapsed_sec"] <= 30 else 10
-                step2_row.set_subtitle(
-                    GLib.markup_escape_text(f"Auto-Check läuft (alle {cur_iv} s · noch {poll_state['remaining_sec']} s)")
-                )
-                _run_single_poll_async(manual=False)
-
-        def _on_auto_cancel(_b: Gtk.Button) -> None:
-            _stop_timer()
-            poll_state["active"] = False
-            poll_state["paused"] = False
-            poll_state["remaining_sec"] = 120
-            _set_poll_spinner(False)
-            btn_auto_toggle.set_label("Auto-Check (5 s)")
-            btn_auto_cancel.set_sensitive(False)
-            if not poll_state["detected"]:
-                _set_step_icon(step2_icon, "process-stop-symbolic", "tp-step-pending")
-                step2_row.set_subtitle(GLib.markup_escape_text("Auto-Check abgebrochen — jederzeit manuell prüfbar"))
-
-        def _on_grant_now_clicked(_b: Gtk.Button) -> None:
-            if poll_state["closed"] or poll_state["busy"] or not has_worker:
-                return
-            _stop_timer()
-            poll_state["active"] = False
-            poll_state["paused"] = False
-            poll_state["busy"] = True
-            btn_auto_toggle.set_label("Auto-Check (5 s)")
-            btn_auto_cancel.set_sensitive(False)
-            btn_grant_now.set_sensitive(False)
-            btn_grant_now.set_label("Stelle Film-Schlüssel zu…")
-            _set_poll_spinner(True)
-            step3_row.set_subtitle(GLib.markup_escape_text("Verschlüssele & übertrage Film-Schlüssel (0x02)…"))
-
-            uh_arg = str(poll_state["detected_uh"] or target_user_hash or "").strip()
-            did_arg = str(poll_state["detected_did"] or "").strip()
-
-            def _bg_grant() -> None:
-                argv = [
-                    "npx", "tsx", "scripts/admin-ops.ts", "grant-all-devices",
-                    "--worker-url", worker_url, "--vault-dir", vault_dir,
-                ]
-                if uh_arg:
-                    argv.extend(["--user-hash", uh_arg])
-                if did_arg:
-                    argv.extend(["--device-id", did_arg])
-                rc, out = self._exec_quiet_host(argv, repo_dir, timeout=40)
-                rc2, out2 = self._exec_quiet_host(
-                    ["npx", "tsx", "scripts/admin-ops.ts", "list-devices", "--worker-url", worker_url, "--vault-dir", vault_dir],
-                    repo_dir,
-                )
-                refreshed: Optional[dict] = None
-                if rc2 == 0:
-                    try:
-                        refreshed = extract_json_object_from_output(out2)
-                    except Exception:
-                        refreshed = None
-
-                def _done_grant() -> bool:
-                    poll_state["busy"] = False
-                    if refreshed is not None:
-                        self._render_loaded_users_ui(refreshed)
-                    if poll_state["closed"]:
-                        return False
-                    _set_poll_spinner(False)
-                    btn_grant_now.set_sensitive(True)
-                    if rc == 0:
-                        granted_cnt = 0
-                        try:
-                            granted_cnt = int(extract_json_object_from_output(out).get("granted_devices") or 0)
-                        except Exception:
-                            pass
-                        poll_state["granted"] = True
-                        _mark_step1_done()
-                        _set_step_icon(step2_icon, "emblem-ok-symbolic", "tp-step-done")
-                        _set_step_icon(step3_icon, "emblem-ok-symbolic", "tp-step-done")
-                        btn_grant_now.remove_css_class("suggested-action")
-                        btn_grant_now.set_label("✓ Film-Schlüssel zugestellt")
-                        step3_row.set_subtitle(
-                            GLib.markup_escape_text(
-                                f"Erfolgreich an {granted_cnt} Gerät(e) zugestellt — bereit zum Streamen!"
-                                if granted_cnt > 0
-                                else "Alle erkannten Geräte sind bereits mit dem aktuellen Schlüssel versorgt."
-                            )
-                        )
-                        self.show_toast("Film-Schlüssel erfolgreich zugestellt!")
-                    else:
-                        err_msg = "Noch kein verifiziertes Gerät gefunden — bitte erst QR/Code auf dem Zielgerät öffnen."
-                        try:
-                            data_err = extract_json_object_from_output(out)
-                            if data_err.get("message"):
-                                err_msg = str(data_err.get("message"))
-                        except Exception:
-                            pass
-                        btn_grant_now.set_label("Film-Schlüssel jetzt zustellen")
-                        step3_row.set_subtitle(GLib.markup_escape_text(err_msg))
-                        self.show_toast(err_msg)
-                    return False
-
-                GLib.idle_add(_done_grant)
-
-            threading.Thread(target=_bg_grant, daemon=True).start()
-
-        btn_auto_toggle.connect("clicked", _on_auto_toggle)
-        btn_check_now.connect("clicked", lambda _b: _run_single_poll_async(manual=True))
-        btn_auto_cancel.connect("clicked", _on_auto_cancel)
-        btn_grant_now.connect("clicked", _on_grant_now_clicked)
-
-        def _on_dlg_closed(_d: Adw.Dialog) -> None:
-            poll_state["closed"] = True
-            poll_state["active"] = False
-            _stop_timer()
-
-        dlg.connect("closed", _on_dlg_closed)
-        if has_worker:
-            GLib.timeout_add(
-                1000,
-                lambda: (_on_auto_toggle(btn_auto_toggle) if (not poll_state["closed"] and not poll_state["active"] and not poll_state["detected"]) else None, False)[1],
-            )
-
-        # --- Links & Copy Actions ---
-        grp = Adw.PreferencesGroup(title=GLib.markup_escape_text("Links & Sicherheits-Code zum Teilen"))
-        if pwa_link:
-            r_pwa = Adw.ActionRow(
-                title=GLib.markup_escape_text("1-Klick-PWA-Link (Browser — 0 Tippen)"),
-                subtitle=GLib.markup_escape_text(f"{pwa_link[:58]}…" if len(pwa_link) > 58 else pwa_link),
-            )
-            b_pwa = Gtk.Button(label="Kopieren", valign=Gtk.Align.CENTER)
-            b_pwa.add_css_class("suggested-action")
-            b_pwa.connect(
-                "clicked",
-                lambda _b: (self._copy_text_to_clipboard(pwa_link, "1-Klick-PWA-Link kopiert!"), _mark_step1_done()),
-            )
-            r_pwa.add_suffix(b_pwa)
-            grp.add(r_pwa)
-
-        r_code = Adw.ActionRow(
-            title=GLib.markup_escape_text("Sicherheits-Code (TPKEY1 — TMA & Android)"),
-            subtitle=GLib.markup_escape_text(f"{tpkey_code[:50]}…" if len(tpkey_code) > 50 else tpkey_code),
-        )
-        b_code = Gtk.Button(label="Kopieren", valign=Gtk.Align.CENTER)
-        b_code.connect(
-            "clicked",
-            lambda _b: (self._copy_text_to_clipboard(tpkey_code, "Sicherheits-Code (TPKEY1) kopiert!"), _mark_step1_done()),
-        )
-        r_code.add_suffix(b_code)
-        grp.add(r_code)
-
-        if mini_link:
-            r_mini = Adw.ActionRow(
-                title=GLib.markup_escape_text("Telegram Mini-App-Link (?startapp=)"),
-                subtitle=GLib.markup_escape_text(mini_link),
-            )
-            b_mini = Gtk.Button(label="Kopieren", valign=Gtk.Align.CENTER)
-            b_mini.connect(
-                "clicked",
-                lambda _b: (self._copy_text_to_clipboard(mini_link, "Telegram Mini-App-Link kopiert!"), _mark_step1_done()),
-            )
-            r_mini.add_suffix(b_mini)
-            grp.add(r_mini)
-
-        if bot_link:
-            r_bot = Adw.ActionRow(
-                title=GLib.markup_escape_text("Telegram Bot-Chat-Link (?start=)"),
-                subtitle=GLib.markup_escape_text(bot_link),
-            )
-            b_bot = Gtk.Button(label="Kopieren", valign=Gtk.Align.CENTER)
-            b_bot.connect(
-                "clicked",
-                lambda _b: (self._copy_text_to_clipboard(bot_link, "Bot-Chat-Link kopiert!"), _mark_step1_done()),
-            )
-            r_bot.add_suffix(b_bot)
-            grp.add(r_bot)
-
-        box.append(grp)
-
-        if rotate_callback is not None:
-            b_rot_psk = Gtk.Button(label="Neuen user_psk erzeugen (für Neukopplung)")
-            b_rot_psk.add_css_class("destructive-action")
-
-            def _do_rot(_b: Gtk.Button) -> None:
-                dlg.close()
-                rotate_callback()
-
-            b_rot_psk.connect("clicked", _do_rot)
-            box.append(b_rot_psk)
-
-        sc.set_child(box)
-        tv.set_content(sc)
-        dlg.set_child(tv)
-        dlg.present(self)
-
     def _on_show_last_vip_invite_qr_dialog(self, _btn: Gtk.Button) -> None:
         data = getattr(self, "_last_vip_invite", {}) or {}
         magic_link = str(data.get("magic_link") or "").strip()
@@ -6968,92 +6355,17 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
             self.vip_last_tg_row.set_subtitle(GLib.markup_escape_text(_short(tg_txt, "Nicht verfügbar")))
             self.vip_last_invite_exp.set_expanded(True)
 
-    def _on_admin_show_self_psk(self, _btn: Gtk.Button) -> None:
-        repo_dir = self.repo_dir_row.get_text().strip()
+    def _on_admin_invite_self_device(self, _btn: Gtk.Button) -> None:
         vault_dir = self.vault_dir_row.get_text().strip()
-        worker_url = self.worker_url_row.get_text().strip()
         raw_admins = [x.strip() for x in self.admin_ids_row.get_text().strip().split(",") if x.strip()]
         first_admin = raw_admins[0] if raw_admins else ""
-
-        def task() -> Tuple[bool, str]:
-            argv = [
-                "npx", "tsx", "scripts/admin-ops.ts", "get-user-psk-code",
-                "--vault-dir", vault_dir, "--admin-self", "--label", "Du (Admin)",
-            ]
-            if worker_url:
-                argv.extend(["--worker-url", worker_url])
-            if first_admin:
-                argv.extend(["--tg-id", first_admin])
-            rc, out = self._exec_sync_host(argv, repo_dir)
-            if rc != 0:
-                return False, "Admin-Code konnte nicht erzeugt werden."
-            data = extract_json_object_from_output(out)
-            code = str(data.get("tpkey_code") or "")
-            pwa = str(data.get("pwa_invite_link") or "")
-            uh = str(data.get("user_hash") or "")
-            GLib.idle_add(
-                self._present_tpkey_qr_dialog,
-                "Dein Admin-Sicherheits-Code (TPKEY1)",
-                code,
-                pwa,
-                "",
-                "",
-                None,
-                uh,
-                "Du (Admin)",
-            )
-            return True, "Admin-Sicherheits-Code geladen!"
-
-        self._run_background("Admin-Sicherheits-Code laden", task)
-
-    def _on_admin_show_user_psk(self, user_hash: str, label: str, rotate: bool = False) -> None:
-        repo_dir = self.repo_dir_row.get_text().strip()
-        vault_dir = self.vault_dir_row.get_text().strip()
-        worker_url = self.worker_url_row.get_text().strip()
-
-        def _exec_fetch() -> None:
-            def task() -> Tuple[bool, str]:
-                argv = [
-                    "npx", "tsx", "scripts/admin-ops.ts", "get-user-psk-code",
-                    "--vault-dir", vault_dir, "--user-hash", user_hash,
-                ]
-                if worker_url:
-                    argv.extend(["--worker-url", worker_url])
-                if label:
-                    argv.extend(["--label", label])
-                if rotate:
-                    argv.append("--rotate")
-                rc, out = self._exec_sync_host(argv, repo_dir)
-                if rc != 0:
-                    return False, "Nutzer-Sicherheits-Code konnte nicht geladen werden."
-                data = extract_json_object_from_output(out)
-                code = str(data.get("tpkey_code") or "")
-                pwa = str(data.get("pwa_invite_link") or "")
-                title = f"Sicherheits-Code für {label or user_hash[:12]}"
-                GLib.idle_add(
-                    self._present_tpkey_qr_dialog,
-                    title,
-                    code,
-                    pwa,
-                    "",
-                    "",
-                    lambda uh=user_hash, lb=label: self._on_admin_show_user_psk(uh, lb, rotate=True),
-                    user_hash,
-                    label,
-                )
-                return True, "Sicherheits-Code bereit!"
-
-            self._run_background("Nutzer-Sicherheits-Code laden", task)
-
-        if rotate:
-            self._confirm_action(
-                "Neuen user_psk für diesen Nutzer erzeugen?",
-                "Der Nutzer muss sein Erstgerät danach mit dem neuen Sicherheits-Code neu koppeln (bisherige Alt-Geräte erst widerrufen).",
-                "Ja, neuen PSK erzeugen",
-                _exec_fetch,
-            )
-        else:
-            _exec_fetch()
+        admin_uh = compute_user_hash_local(vault_dir, first_admin) if first_admin else None
+        self._on_open_create_vip_invite_dialog(
+            None,
+            prefill_name="Mein Admin-Gerät",
+            preselect_uh=admin_uh or "",
+            preselect_trusted=True,
+        )
 
     def _confirm_revoke_with_limit(
         self,
@@ -7404,11 +6716,17 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
                 vip_pill.add_css_class("tp-pill-vip")
                 u_hdr_box.append(vip_pill)
 
-            b_qr_u = Gtk.Button(label="Code/QR")
-            b_qr_u.add_css_class("flat")
-            b_qr_u.set_tooltip_text("Persönlichen TPKEY1-Code, QR & Live-Assistent öffnen")
-            b_qr_u.connect("clicked", lambda _b, h=uh, lb=local_lbl or who_txt: self._on_admin_show_user_psk(h, lb))
-            u_hdr_box.append(b_qr_u)
+            if u_status == "active":
+                b_qr_u = Gtk.Button(label="★ Gerät einladen")
+                b_qr_u.add_css_class("flat")
+                b_qr_u.set_tooltip_text("1-Klick ★ VIP-Einladung (QR & Link) für ein neues Gerät dieses Kontos ausstellen")
+                b_qr_u.connect(
+                    "clicked",
+                    lambda _b, h=uh, lb=local_lbl or who_txt: self._on_open_create_vip_invite_dialog(
+                        None, prefill_name=lb, preselect_uh=h
+                    ),
+                )
+                u_hdr_box.append(b_qr_u)
 
             if u_status != "active":
                 b_unban = Gtk.Button(label="Entsperren")
@@ -7559,7 +6877,7 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
                 no_dev_row = Adw.ActionRow(
                     title=GLib.markup_escape_text("Noch keine Geräte gekoppelt"),
                     subtitle=GLib.markup_escape_text(
-                        "Gerät ohne PSK erscheint erst nach Kopplung: Rechts „Code/QR“ (TPKEY1) senden — oder am PC/Handy/TV einen 6-Ziffern-Code erzeugen und oben freigeben."
+                        "Am einfachsten oben eine ★ VIP-Einladung senden oder am PC/Handy/TV einen 6-Ziffern-Code erzeugen und oben freigeben."
                     ),
                 )
                 no_dev_row.add_prefix(Gtk.Image.new_from_icon_name("dialog-information-symbolic"))
@@ -7774,8 +7092,8 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
             skipped_psk = len(data.get("skipped_missing_psk") or [])
             if granted == 0:
                 if skipped_psk > 0:
-                    return False, f"0 Geräte versorgt ({skipped_psk} ohne PSK) — nutze oben „6-Ziffern-Freigabe-Code“ oder sende rechts „Code/QR“ (TPKEY1)."
-                return False, f"Noch kein Gerät für {who_txt} in der Liste (ohne PSK unsichtbar). Nutze oben „6-Ziffern-Freigabe-Code“ oder sende rechts „Code/QR“ (TPKEY1)."
+                    return False, f"0 Geräte versorgt ({skipped_psk} ohne PSK) — nutze oben „6-Ziffern-Freigabe-Code“ oder erstelle eine ★ VIP-Einladung."
+                return False, f"Noch kein Gerät für {who_txt} gekoppelt. Nutze oben „Neue ★ VIP-Einladung erstellen“ oder den „6-Ziffern-Freigabe-Code“."
             return True, f"Film-Schlüssel an {granted} Gerät(e) von {who_txt} verteilt!"
 
         self._run_background(f"Schlüssel an {who_txt} senden", task)
@@ -7809,25 +7127,6 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
             if rc != 0:
                 return False, translate_teleport_cli_error(out, "Speichern fehlgeschlagen.")
             self._reload_devices_sync_and_render(repo_dir, worker_url, vault_dir)
-            try:
-                data = extract_json_object_from_output(out)
-                code = str(data.get("tpkey_code") or "")
-                pwa = str(data.get("pwa_invite_link") or "")
-                uh = str(data.get("user_hash") or "")
-                if code:
-                    GLib.idle_add(
-                        self._present_tpkey_qr_dialog,
-                        f"Sicherheits-Code für {label or tg_id}",
-                        code,
-                        pwa,
-                        "",
-                        "",
-                        None,
-                        uh,
-                        label or tg_id,
-                    )
-            except Exception:
-                pass
             return True, f"Nutzer {tg_id} als {role} ({status}) gespeichert!"
 
         self._run_background(f"Nutzer {tg_id} ({role}/{status}) speichern", task)
@@ -7899,36 +7198,6 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
                 return True, "Live-App-Key an alle verifizierten Geräte verteilt!"
 
         self._run_background("Film-Schlüssel an alle verifizierten Geräte verteilen", task)
-
-    def _on_admin_rotate_key(self, _btn: Gtk.Button) -> None:
-        repo_dir = self.repo_dir_row.get_text().strip()
-        vault_dir = self.vault_dir_row.get_text().strip()
-        worker_url = self.worker_url_row.get_text().strip()
-
-        def _do_rotate() -> None:
-            self.log_toggle_btn.set_active(True)
-
-            def task() -> Tuple[bool, str]:
-                rc, out = self._exec_sync_host(
-                    ["npx", "tsx", "scripts/admin-ops.ts", "rotate-key-version", "--worker-url", worker_url, "--vault-dir", vault_dir],
-                    repo_dir,
-                )
-                self._reload_devices_sync_and_render(repo_dir, worker_url, vault_dir)
-                if rc != 0:
-                    return False, translate_teleport_cli_error(
-                        out,
-                        "Rotation abgebrochen — prüfe unbestätigte Alt-Geräte in den Details.",
-                    )
-                return True, "Neuer Schlüssel aktiv! Denk an ein neues Tresor-Backup in Schritt 1."
-
-            self._run_background("2-Phasen-Key-Rotation durchführen", task)
-
-        self._confirm_action(
-            "Neuen Film-Schlüssel rotieren?",
-            "Es wird eine neue Schlüssel-Version erzeugt und atomar an alle verifizierten aktiven Geräte verteilt. Der alte Schlüssel bleibt als .bak gesichert. Erstelle danach unbedingt ein neues Backup in Schritt 1!",
-            "Ja, Schlüssel rotieren",
-            _do_rotate,
-        )
 
     def _on_admin_set_webhook(self, _btn: Optional[Gtk.Button] = None) -> None:
         bot_tok = self.bot_token_row.get_text().strip()
@@ -8939,7 +8208,13 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
             except Exception:
                 pass
 
-    def _on_open_create_vip_invite_dialog(self, _btn: Gtk.Button) -> None:
+    def _on_open_create_vip_invite_dialog(
+        self,
+        _btn: Optional[Gtk.Button] = None,
+        prefill_name: str = "",
+        preselect_uh: str = "",
+        preselect_trusted: bool = False,
+    ) -> None:
         repo_dir = self.repo_dir_row.get_text().strip()
         vault_dir = self.vault_dir_row.get_text().strip()
         worker_url = self.worker_url_row.get_text().strip().rstrip("/")
@@ -8981,6 +8256,8 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
             description="Rolle ist fest auf ★ VIP gesetzt. Der Name wird vor dem Speichern verschlüsselt.",
         )
         name_row = Adw.EntryRow(title="Name (Pflichtfeld, z. B. Oma)")
+        if prefill_name:
+            name_row.set_text(prefill_name)
         grp_form.add(name_row)
 
         role_row = Adw.ActionRow(title="Mitgliedschaft", subtitle="Automatisch mit Turbo-Katalog &amp; Schutzschild")
@@ -8998,14 +8275,60 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
 
         exp_adv = Adw.ExpanderRow(
             title="Erweitert",
-            subtitle="Standard: Sicheres VIP-Leaf-Gerät (0x01) + Admin-Treuhänder aktiv",
+            subtitle="Standard: Neues ★ VIP-Konto · Sicheres Leaf-Gerät (0x01) · Admin-Treuhänder aktiv",
         )
+        existing_acct_choices: List[Tuple[str, str]] = [("", "")]
+        existing_acct_labels: List[str] = ["Neues ★ VIP-Konto automatisch anlegen"]
+        initial_acct_idx = 0
+        try:
+            contacts_map = load_admin_contacts_0600(vault_dir)
+            dir_cached = getattr(self, "_last_directory_data", None) or {}
+            for u_entry in (dir_cached.get("users") or []):
+                if not isinstance(u_entry, dict) or u_entry.get("status") != "active":
+                    continue
+                uh_val = str(u_entry.get("user_hash") or "").strip()
+                if not uh_val:
+                    continue
+                c_name = str((contacts_map.get(uh_val) or {}).get("label") or u_entry.get("local_label") or uh_val[:12])
+                act_cnt = len([d for d in (u_entry.get("devices") or []) if isinstance(d, dict) and not d.get("is_revoked")])
+                r_tag = "Admin" if str(u_entry.get("role") or "") == "admin" else "★ VIP"
+                existing_acct_choices.append((uh_val, c_name))
+                existing_acct_labels.append(f"{r_tag} · {c_name} ({act_cnt}/4 Geräte)")
+                if preselect_uh and uh_val == preselect_uh:
+                    initial_acct_idx = len(existing_acct_choices) - 1
+            if preselect_uh and initial_acct_idx == 0:
+                fb_name = prefill_name or preselect_uh[:12]
+                existing_acct_choices.append((preselect_uh, fb_name))
+                existing_acct_labels.append(f"Zielkonto · {fb_name}")
+                initial_acct_idx = len(existing_acct_choices) - 1
+        except Exception:
+            pass
+
+        target_acct_combo = Adw.ComboRow(
+            title="Konto-Zuordnung",
+            subtitle="Optional: Einladung direkt für ein bestehendes Konto (z. B. Zweitgerät / neues Handy) ausstellen",
+        )
+        target_acct_combo.set_model(Gtk.StringList.new(existing_acct_labels))
+        target_acct_combo.set_selected(initial_acct_idx)
+
+        def _on_target_acct_changed(*_a) -> None:
+            idx_sel = int(target_acct_combo.get_selected())
+            if 0 < idx_sel < len(existing_acct_choices) and not name_row.get_text().strip():
+                _, suggested_name = existing_acct_choices[idx_sel]
+                if suggested_name:
+                    name_row.set_text(suggested_name)
+
+        target_acct_combo.connect("notify::selected", _on_target_acct_changed)
+        exp_adv.add_row(target_acct_combo)
+
         sw_trusted = Adw.SwitchRow(
             title="Vertrautes Hauptgerät (darf weitere Geräte koppeln)",
             subtitle="Standard AUS — sicherer VIP-Leaf-Modus ohne user_psk",
         )
-        sw_trusted.set_active(False)
+        sw_trusted.set_active(bool(preselect_trusted))
         exp_adv.add_row(sw_trusted)
+        if preselect_uh or preselect_trusted:
+            exp_adv.set_expanded(True)
 
         sw_escrow = Adw.SwitchRow(
             title="Admin-Treuhänder (Wiederherstellung bei Verlust)",
@@ -9241,6 +8564,12 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
             tier = "trusted" if sw_trusted.get_active() else "leaf"
             use_escrow = sw_escrow.get_active()
             exp_hours = max(1, min(168, int(round(exp_hours_row.get_value()))))
+            sel_acct_idx = int(target_acct_combo.get_selected())
+            selected_target_uh = (
+                existing_acct_choices[sel_acct_idx][0]
+                if 0 < sel_acct_idx < len(existing_acct_choices)
+                else ""
+            )
             r2_url = self.r2_public_url_row.get_text().strip() if hasattr(self, "r2_public_url_row") else ""
             bot_u = (
                 self.bot_username_row.get_text().strip().lstrip("@")
@@ -9257,6 +8586,8 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
                     "--tier", tier,
                     "--expires-hours", str(exp_hours),
                 ]
+                if selected_target_uh:
+                    argv.extend(["--target-user-hash", selected_target_uh])
                 if not use_escrow:
                     argv.append("--no-escrow")
                 if r2_url.startswith("https://"):
@@ -10043,206 +9374,6 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
             return True, f"Treuhänder-Schlüssel bereits vorhanden & geprüft ({pub_short}…)."
 
         self._run_background("Treuhänder-Schlüssel initialisieren", task)
-
-    def _on_open_create_classic_invite_dialog(self, _btn: Gtk.Button) -> None:
-        repo_dir = self.repo_dir_row.get_text().strip()
-        vault_dir = self.vault_dir_row.get_text().strip()
-        worker_url = self.worker_url_row.get_text().strip().rstrip("/")
-        if not worker_url.startswith("https://"):
-            self.show_toast("Bitte zuerst Worker-URL in Schritt 2 eintragen.")
-            return
-
-        dlg = Adw.Dialog()
-        dlg.set_title("Klassische Einladung (TPKEY1) erstellen")
-        dlg.set_content_width(480)
-
-        tv = Adw.ToolbarView()
-        hb = Adw.HeaderBar()
-        hb.set_show_end_title_buttons(True)
-        tv.add_top_bar(hb)
-
-        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
-        box.set_margin_top(14)
-        box.set_margin_bottom(16)
-        box.set_margin_start(16)
-        box.set_margin_end(16)
-
-        grp = Adw.PreferencesGroup(
-            title="Einladungs-Parameter",
-            description="Erzeugt einen klassischen TPKEY1-Einladungs-Code inkl. PWA-Link und Nutzungslimit.",
-        )
-        e_label = Adw.EntryRow(title="Bezeichnung (z. B. Familie / PC-Backup)")
-        e_uses = Adw.SpinRow.new_with_range(1, 50, 1)
-        e_uses.set_title("Maximale Nutzungen")
-        e_uses.set_value(1)
-        e_hours = Adw.SpinRow.new_with_range(1, 720, 12)
-        e_hours.set_title("Gültigkeit (Stunden)")
-        e_hours.set_value(72)
-        grp.add(e_label)
-        grp.add(e_uses)
-        grp.add(e_hours)
-        box.append(grp)
-
-        act_bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8, halign=Gtk.Align.END)
-        btn_cancel = Gtk.Button(label="Abbrechen")
-        btn_cancel.connect("clicked", lambda _b: dlg.close())
-        btn_create = Gtk.Button(label="Einladung erzeugen")
-        btn_create.add_css_class("suggested-action")
-        act_bar.append(btn_cancel)
-        act_bar.append(btn_create)
-        box.append(act_bar)
-
-        def _do_create(_b: Gtk.Button) -> None:
-            inv_label = e_label.get_text().strip() or "Einladung"
-            max_uses = max(1, int(e_uses.get_value()))
-            exp_hours = max(1, int(e_hours.get_value()))
-            dlg.close()
-
-            def task() -> Tuple[bool, str]:
-                argv = [
-                    "npx", "tsx", "scripts/admin-ops.ts", "create-invite",
-                    "--worker-url", worker_url,
-                    "--vault-dir", vault_dir,
-                    "--label", inv_label,
-                    "--max-uses", str(max_uses),
-                    "--expires-hours", str(exp_hours),
-                ]
-                rc, out = self._exec_sync_host(argv, repo_dir, log_output=False)
-                if rc != 0:
-                    return False, translate_teleport_cli_error(out, "Einladung konnte nicht erstellt werden.")
-                try:
-                    parsed = extract_json_object_from_output(out)
-                except Exception:
-                    return False, "Einladungs-Antwort konnte nicht gelesen werden."
-                tpkey = str(parsed.get("tpkey_code") or "").strip()
-                pwa_link = str(parsed.get("pwa_invite_link") or "").strip()
-                if tpkey:
-                    GLib.idle_add(
-                        self._present_tpkey_qr_dialog,
-                        f"Klassische Einladung: {inv_label}",
-                        tpkey,
-                        pwa_link,
-                        "",
-                        "",
-                        None,
-                        "",
-                        inv_label,
-                    )
-                return True, f"Klassische Einladung „{inv_label}“ erstellt ({max_uses}× · {exp_hours} h)!"
-
-            self._run_background(
-                "Klassische Einladung erstellen",
-                task,
-                on_complete=lambda ok, _m: self._on_admin_list_classic_invites() if ok else None,
-            )
-
-        btn_create.connect("clicked", _do_create)
-        tv.set_content(box)
-        dlg.set_child(tv)
-        dlg.present(self)
-
-    def _on_admin_list_classic_invites(self, _btn: Optional[Gtk.Button] = None) -> None:
-        repo_dir = self.repo_dir_row.get_text().strip()
-        vault_dir = self.vault_dir_row.get_text().strip()
-        worker_url = self.worker_url_row.get_text().strip().rstrip("/")
-        if not worker_url.startswith("https://"):
-            self.show_toast("Bitte zuerst Worker-URL in Schritt 2 eintragen.")
-            return
-
-        def task() -> Tuple[bool, str]:
-            rc, out = self._exec_sync_host(
-                [
-                    "npx", "tsx", "scripts/admin-ops.ts", "list-invites",
-                    "--worker-url", worker_url,
-                    "--vault-dir", vault_dir,
-                ],
-                repo_dir,
-                log_output=False,
-            )
-            if rc != 0:
-                return False, translate_teleport_cli_error(out, "Klassische Einladungen konnten nicht geladen werden.")
-            try:
-                parsed = extract_json_object_from_output(out)
-                invites = parsed.get("invites") or []
-            except Exception:
-                invites = []
-
-            def _render() -> bool:
-                for old in self._classic_invites_rows:
-                    try:
-                        self.classic_invites_exp.remove(old)
-                    except Exception:
-                        pass
-                self._classic_invites_rows.clear()
-                if not invites:
-                    r_empty = Adw.ActionRow(
-                        title=GLib.markup_escape_text("Keine klassischen Einladungs-Tokens vorhanden"),
-                        subtitle=GLib.markup_escape_text("Nutze „Neu erstellen“ für einen klassischen TPKEY1-Einladungs-Link."),
-                    )
-                    self.classic_invites_exp.add_row(r_empty)
-                    self._classic_invites_rows.append(r_empty)
-                    return False
-
-                for inv in invites[:40]:
-                    if not isinstance(inv, dict):
-                        continue
-                    th = str(inv.get("token_hash") or "").strip()
-                    lbl = str(inv.get("label") or "Einladung").strip()
-                    uses = int(inv.get("uses") or inv.get("used_count") or 0)
-                    max_u = int(inv.get("max_uses") or 1)
-                    revoked = bool(inv.get("is_revoked"))
-                    state_txt = "⛔ Widerrufen" if revoked else (f"⏳ Aktiv ({uses}/{max_u})" if uses < max_u else f"✅ Verbraucht ({uses}/{max_u})")
-                    row = Adw.ActionRow(
-                        title=GLib.markup_escape_text(f"{lbl} ({th[:10]}…)"),
-                        subtitle=GLib.markup_escape_text(state_txt),
-                    )
-                    if not revoked and th:
-                        b_rev = Gtk.Button(label="Widerrufen", valign=Gtk.Align.CENTER)
-                        b_rev.add_css_class("destructive-action")
-                        b_rev.connect("clicked", lambda _b, tok=th, nm=lbl: self._on_admin_revoke_classic_invite(tok, nm))
-                        row.add_suffix(b_rev)
-                    self.classic_invites_exp.add_row(row)
-                    self._classic_invites_rows.append(row)
-                return False
-
-            GLib.idle_add(_render)
-            return True, f"{len(invites)} klassische Einladung(en) geladen."
-
-        self._run_background("Klassische Einladungen laden", task)
-
-    def _on_admin_revoke_classic_invite(self, token_hash: str, label: str) -> None:
-        repo_dir = self.repo_dir_row.get_text().strip()
-        vault_dir = self.vault_dir_row.get_text().strip()
-        worker_url = self.worker_url_row.get_text().strip().rstrip("/")
-
-        def _do() -> None:
-            def task() -> Tuple[bool, str]:
-                rc, out = self._exec_sync_host(
-                    [
-                        "npx", "tsx", "scripts/admin-ops.ts", "revoke-invite",
-                        "--worker-url", worker_url,
-                        "--vault-dir", vault_dir,
-                        "--token-hash", token_hash,
-                    ],
-                    repo_dir,
-                    log_output=False,
-                )
-                if rc != 0:
-                    return False, translate_teleport_cli_error(out, "Einladung konnte nicht widerrufen werden.")
-                return True, f"Klassische Einladung „{label}“ sofort widerrufen!"
-
-            self._run_background(
-                "Klassische Einladung widerrufen",
-                task,
-                on_complete=lambda ok, _m: self._on_admin_list_classic_invites() if ok else None,
-            )
-
-        self._confirm_action(
-            "Klassische Einladung sofort widerrufen?",
-            f"Der Einladungs-Token „{label}“ ({token_hash[:12]}…) wird dauerhaft gesperrt und kann nicht mehr eingelöst werden.",
-            "Ja, widerrufen",
-            _do,
-        )
 
     def _on_schedule_pre_midnight_upload(self, _btn: Gtk.Button) -> None:
         input_file = self.import_input_row.get_text().strip()

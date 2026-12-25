@@ -1433,10 +1433,11 @@ if missing:
   );
   assert.ok(
     flatpakPySrc.includes('def _on_admin_init_escrow_key') &&
-      flatpakPySrc.includes('def _on_open_create_classic_invite_dialog') &&
-      flatpakPySrc.includes('def _on_admin_list_classic_invites') &&
-      flatpakPySrc.includes('def _on_admin_revoke_classic_invite'),
-    'Setup Studio must wire escrow-key init and classic invite management'
+      flatpakPySrc.includes('def _on_open_create_vip_invite_dialog') &&
+      flatpakPySrc.includes('def _on_vip_list_invites') &&
+      flatpakPySrc.includes('def _on_vip_revoke_invite') &&
+      !flatpakPySrc.includes('def _on_open_create_classic_invite_dialog'),
+    'Setup Studio must wire escrow-key init and unified VIP invite management without duplicate classic invite UI'
   );
   assert.ok(
     flatpakPySrc.includes('GLib.markup_escape_text(pub_file.read_text(encoding="utf-8").strip())') &&
@@ -1468,7 +1469,229 @@ if missing:
   assert.equal(pyErrOut, 'PY_ERR_TRANSLATOR_OK', 'translate_teleport_cli_error must translate all quota/churn/escrow/rotation/D1 codes');
   console.log('[PASS] 23. Flatpak named 4-device replacement picker, German CLI error translator & GTK4 markup/tooltip escaping verified');
 
-  console.log('ALL_AUDIT_2026_HARDENING_TESTS_PASSED (23/23)');
+  // 24. Zero-Trust Account Binding: expired Phase-1 `br_...` lock recovery, first-use Club Card rebind (+ fallback pair & hijack lock), and Setup Studio direct-tsx fast-path
+  assert.ok(
+    flatpakPySrc.includes('os.path.join(cwd, "node_modules", ".bin", "tsx")') &&
+      flatpakPySrc.includes('def _on_admin_invite_self_device') &&
+      !flatpakPySrc.includes('def _present_tpkey_qr_dialog') &&
+      !adminOpsSrc.includes("sub === 'get-user-psk-code'") &&
+      !adminOpsSrc.includes("sub === 'rotate-key-version'"),
+    'Setup Studio & admin-ops must enforce single Zero-Trust Welcome/Epoch paths and direct node_modules/.bin/tsx execution'
+  );
+
+  // Create a fresh authenticated member session via /api/tma/auth/init for clean 0-device quota testing
+  const ztUserTgId = 77889900;
+  const ztEntries: Record<string, string> = {
+    auth_date: String(Math.floor(Date.now() / 1000)),
+    user: JSON.stringify({ id: ztUserTgId, first_name: 'Oma', username: 'oma_vip' }),
+  };
+  const ztDcs = Object.keys(ztEntries)
+    .sort()
+    .map((k) => `${k}=${ztEntries[k]}`)
+    .join('\n');
+  const ztSecKey = crypto.createHmac('sha256', 'WebAppData').update(env.BOT_TOKEN).digest();
+  const ztHash = crypto.createHmac('sha256', ztSecKey).update(ztDcs).digest('hex');
+  const ztInitData = new URLSearchParams({ ...ztEntries, hash: ztHash }).toString();
+  // Pre-authorize ztUserTgId via /api/v1/welcome/claim? Or seed allowed_users via welcome invite first:
+  // Actually let's test Phase-1 unacked browser lock -> TMA initData claim directly!
+  const ztClaimRaw = new Uint8Array(crypto.randomBytes(32));
+  const ztClaimB64u = bytesToBase64Url(ztClaimRaw);
+  const ztClaimHash = bytesToBase64Url(new Uint8Array(crypto.createHash('sha256').update(ztClaimRaw).digest()));
+  const ztInviteId = 'inv_zt_phase1_br_fix';
+  sqlite
+    .prepare(
+      "INSERT INTO welcome_envelopes (invite_id, claim_token_hash_b64u, envelope_b64u, role, device_tier, label_hint_enc, target_user_hash, claimed_by_device_id, claim_lock_until_ms, failed_attempts, expires_at_ms, created_at_ms, status) VALUES (?, ?, 'dummy_zt_env', 'vip', 'leaf', '', '', '', 0, 0, ?, ?, 'pending')"
+    )
+    .run(ztInviteId, ztClaimHash, Date.now() + 3600_000, Date.now());
+
+  // Phase 1a: Disposable unauthenticated browser previews/claims without acking -> gets `br_...`
+  const ghostBrDev = genEd25519Device();
+  const ghostBrDevId = 'dev_ghost_inapp_br_1';
+  const ghostBrSig = signEd25519(
+    ghostBrDev.privKey,
+    `TP_ENC_BIND\n${ghostBrDevId}\n${ghostBrDev.encPubB64u}\n${ghostBrDev.pubB64u}`
+  );
+  const ghostClaimRes = await worker.fetch(
+    new Request('https://tp.example/api/v1/welcome/claim', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        invite_id: ztInviteId,
+        claim_token_b64u: ztClaimB64u,
+        device_id: ghostBrDevId,
+        device_pubkey_b64u: ghostBrDev.pubB64u,
+        enc_pub_key: ghostBrDev.encPubB64u,
+        enc_key_sig_b64u: ghostBrSig,
+        device_name: 'InApp Preview',
+        platform: 'web',
+      }),
+    }),
+    env,
+    ctx
+  );
+  assert.equal(ghostClaimRes.status, 200);
+  const ghostClaimJson = (await ghostClaimRes.json()) as any;
+  const ghostBrUh = String(ghostClaimJson.user_hash);
+  assert.ok(ghostBrUh.startsWith('br_'), 'Unauthenticated browser Phase-1 lock derives br_... hash');
+
+  // Simulate 90s lock expiry without welcome/ack, then real user claims in Telegram Mini-App (`X-Telegram-Init-Data`)
+  sqlite
+    .prepare("UPDATE welcome_envelopes SET claim_lock_until_ms = ? WHERE invite_id = ?")
+    .run(Date.now() - 1000, ztInviteId);
+
+  const realTmaDev = genEd25519Device();
+  const realTmaDevId = 'dev_real_tma_after_ghost';
+  const realTmaSig = signEd25519(
+    realTmaDev.privKey,
+    `TP_ENC_BIND\n${realTmaDevId}\n${realTmaDev.encPubB64u}\n${realTmaDev.pubB64u}`
+  );
+  const realTmaClaimRes = await worker.fetch(
+    new Request('https://tp.example/api/v1/welcome/claim', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Telegram-Init-Data': ztInitData,
+      },
+      body: JSON.stringify({
+        invite_id: ztInviteId,
+        claim_token_b64u: ztClaimB64u,
+        device_id: realTmaDevId,
+        device_pubkey_b64u: realTmaDev.pubB64u,
+        enc_pub_key: realTmaDev.encPubB64u,
+        enc_key_sig_b64u: realTmaSig,
+        device_name: 'Oma Telegram MiniApp',
+        platform: 'web',
+      }),
+    }),
+    env,
+    ctx
+  );
+  assert.equal(realTmaClaimRes.status, 200, 'TMA claim after expired Phase-1 browser lock must succeed');
+  const realTmaClaimJson = (await realTmaClaimRes.json()) as any;
+  const realTmaUh = String(realTmaClaimJson.user_hash);
+  const realTmaTok = String(realTmaClaimJson.session_token);
+  assert.ok(!realTmaUh.startsWith('br_'), 'TMA claim must bind to real Telegram user_hash, not stale br_...');
+  const ghostDevLeft = sqlite
+    .prepare('SELECT COUNT(1) AS cnt FROM user_devices WHERE device_id = ?')
+    .get(ghostBrDevId) as { cnt: number };
+  assert.equal(ghostDevLeft.cnt, 0, 'Phantom unacked Phase-1 browser device must be purged');
+
+  // Club Card first-use Zero-Trust rebind (primary + _fb sibling) + permanent owner lock
+  const ccPlaceholderUh = 'br_112233445566778899aabbcc';
+  const ccPrimRaw = new Uint8Array(crypto.randomBytes(32));
+  const ccPrimB64u = bytesToBase64Url(ccPrimRaw);
+  const ccPrimHash = bytesToBase64Url(new Uint8Array(crypto.createHash('sha256').update(ccPrimRaw).digest()));
+  const ccFbRaw = new Uint8Array(crypto.randomBytes(32));
+  const ccFbB64u = bytesToBase64Url(ccFbRaw);
+  const ccFbHash = bytesToBase64Url(new Uint8Array(crypto.createHash('sha256').update(ccFbRaw).digest()));
+  sqlite
+    .prepare("INSERT INTO allowed_users (user_hash, role, status, is_vip, created_at, updated_at) VALUES (?, 'member', 'active', 1, ?, ?)")
+    .run(ccPlaceholderUh, Date.now(), Date.now());
+  sqlite
+    .prepare(
+      "INSERT INTO club_cards (card_id, user_hash, claim_token_hash_b64u, envelope_b64u, device_tier, failed_attempts, status, created_at_ms, last_used_at_ms) VALUES (?, ?, ?, 'dummy_cc_env', 'leaf', 0, 'active', ?, 0)"
+    )
+    .run('cc_oma_card01', ccPlaceholderUh, ccPrimHash, Date.now());
+  sqlite
+    .prepare(
+      "INSERT INTO club_cards (card_id, user_hash, claim_token_hash_b64u, envelope_b64u, device_tier, failed_attempts, status, created_at_ms, last_used_at_ms) VALUES (?, ?, ?, 'dummy_cc_fb_env', 'leaf', 0, 'active', ?, 0)"
+    )
+    .run('cc_oma_card01_fb', ccPlaceholderUh, ccFbHash, Date.now());
+
+  const ccDev1 = genEd25519Device();
+  const ccDev1Id = 'dev_cc_tma_scan_1';
+  const ccDev1Sig = signEd25519(
+    ccDev1.privKey,
+    `TP_ENC_BIND\n${ccDev1Id}\n${ccDev1.encPubB64u}\n${ccDev1.pubB64u}`
+  );
+  const ccClaim1Res = await worker.fetch(
+    new Request('https://tp.example/api/v1/club-card/claim', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${realTmaTok}`,
+      },
+      body: JSON.stringify({
+        card_id: 'cc_oma_card01',
+        claim_token_b64u: ccPrimB64u,
+        device_id: ccDev1Id,
+        device_pubkey_b64u: ccDev1.pubB64u,
+        enc_pub_key: ccDev1.encPubB64u,
+        enc_key_sig_b64u: ccDev1Sig,
+        device_name: 'Oma Handy',
+        platform: 'web',
+      }),
+    }),
+    env,
+    ctx
+  );
+  assert.equal(ccClaim1Res.status, 200, 'First-use Club Card claim with authenticated session must succeed');
+  const ccClaim1Json = (await ccClaim1Res.json()) as any;
+  assert.equal(ccClaim1Json.user_hash, realTmaUh, 'Unbound Club Card must bind to real authenticated user_hash on first scan');
+
+  // 2nd scan using the fallback 16-char card (`cc_oma_card01_fb`) WITHOUT auth headers (e.g. tablet browser) must join the SAME realTmaUh!
+  const ccDev2 = genEd25519Device();
+  const ccDev2Id = 'dev_cc_tablet_unauth_2';
+  const ccDev2Sig = signEd25519(
+    ccDev2.privKey,
+    `TP_ENC_BIND\n${ccDev2Id}\n${ccDev2.encPubB64u}\n${ccDev2.pubB64u}`
+  );
+  const ccClaim2Res = await worker.fetch(
+    new Request('https://tp.example/api/v1/club-card/claim', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        card_id: 'cc_oma_card01_fb',
+        claim_token_b64u: ccFbB64u,
+        device_id: ccDev2Id,
+        device_pubkey_b64u: ccDev2.pubB64u,
+        enc_pub_key: ccDev2.encPubB64u,
+        enc_key_sig_b64u: ccDev2Sig,
+        device_name: 'Oma iPad Safari',
+        platform: 'web',
+      }),
+    }),
+    env,
+    ctx
+  );
+  assert.equal(ccClaim2Res.status, 200, 'Fallback Club Card claim from unauthenticated 2nd device must succeed');
+  const ccClaim2Json = (await ccClaim2Res.json()) as any;
+  assert.equal(ccClaim2Json.user_hash, realTmaUh, 'Sibling _fb Club Card must resolve to the exact same bound account');
+
+  // Stranger logged into a DIFFERENT account (`tgAdminSessionTok`) must NOT be able to rebind an already-bound Club Card
+  const ccStrangerDev = genEd25519Device();
+  const ccStrangerDevId = 'dev_cc_stranger_3';
+  const ccStrangerSig = signEd25519(
+    ccStrangerDev.privKey,
+    `TP_ENC_BIND\n${ccStrangerDevId}\n${ccStrangerDev.encPubB64u}\n${ccStrangerDev.pubB64u}`
+  );
+  const ccStrangerRes = await worker.fetch(
+    new Request('https://tp.example/api/v1/club-card/claim', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${tgAdminSessionTok}`,
+      },
+      body: JSON.stringify({
+        card_id: 'cc_oma_card01',
+        claim_token_b64u: ccPrimB64u,
+        device_id: ccStrangerDevId,
+        device_pubkey_b64u: ccStrangerDev.pubB64u,
+        enc_pub_key: ccStrangerDev.encPubB64u,
+        enc_key_sig_b64u: ccStrangerSig,
+        device_name: 'Foreign Session Browser',
+        platform: 'web',
+      }),
+    }),
+    env,
+    ctx
+  );
+  assert.equal(ccStrangerRes.status, 200);
+  const ccStrangerJson = (await ccStrangerRes.json()) as any;
+  assert.equal(ccStrangerJson.user_hash, realTmaUh, 'Already-bound Club Card must never rebind to a foreign caller session');
+  console.log('[PASS] 24. Zero-Trust account binding (expired Phase-1 br_ recovery, Club Card atomic pair rebind & hijack lock, direct-tsx fast-path) verified');
+
+  console.log('ALL_AUDIT_2026_HARDENING_TESTS_PASSED (24/24)');
 }
 
 runTests().catch((err) => {

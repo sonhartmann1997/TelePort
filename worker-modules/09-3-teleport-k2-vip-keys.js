@@ -193,6 +193,44 @@ async function tpK2DeriveBrowserUserHash(env, domainTag, stableSeed) {
   return `br_${tpV1BytesToHex(mac).slice(0, 32)}`;
 }
 
+function tpK2IsBrowserDerivedUserHash(uh) {
+  return /^br_[0-9a-f]{24,32}$/i.test(String(uh || "").trim());
+}
+
+async function tpK2ResolveOptionalAuthenticatedUserHash(request, env, rawDb, body) {
+  const initDataRaw = String(
+    request.headers.get("X-Telegram-Init-Data") || body?.initData || body?.init_data || ""
+  ).trim();
+  const botToken = env?.AUTH_BOT_TOKEN || env?.BOT_TOKEN || env?.TELEGRAM_BOT_TOKEN || "";
+  if (initDataRaw && botToken) {
+    const verifiedTg =
+      typeof tpV14VerifyTelegramInitDataStrict === "function"
+        ? await tpV14VerifyTelegramInitDataStrict(initDataRaw, botToken)
+        : await tpV1VerifyTelegramInitData(initDataRaw, botToken, 300);
+    if (verifiedTg && verifiedTg.ok !== false && verifiedTg.telegramId) {
+      return await tpV1ComputeUserHash(env, verifiedTg.telegramId);
+    }
+  }
+  if (typeof tpV1HasAnyAuthHeader === "function" && tpV1HasAnyAuthHeader(request)) {
+    try {
+      const caller = await tpV1ResolveAuthenticatedCaller(request, env, rawDb, body);
+      const callerUh = String(caller?.user_hash || "").trim();
+      if (
+        caller &&
+        !caller.is_guest &&
+        !caller.shadow_quarantine &&
+        tpV1IsValidSafeId(callerUh) &&
+        !tpK2IsBrowserDerivedUserHash(callerUh)
+      ) {
+        return callerUh;
+      }
+    } catch (_authErr) {
+      // Optional session hint only
+    }
+  }
+  return "";
+}
+
 async function tpK2IsDeviceRevokedAny(rawDb, deviceId) {
   if (!rawDb || !deviceId) return false;
   if (typeof tpV14EnsureAdditiveSchema === "function") {
@@ -1103,44 +1141,26 @@ async function handleTeleportK2Request(request, url, env, _ctx, method, pathname
       );
     }
 
-    // Resolve user_hash: target_user_hash > authenticated Web/TMA session > optional Telegram initData > deterministic browser-only user_hash
-    let userHash = String(row.target_user_hash || "").trim();
+    // Resolve user_hash: Admin-pinned target_user_hash > verified Telegram initData / non-br Web-Session > deterministic browser-only user_hash.
+    // Never let an unacknowledged/expired Phase-1 `br_...` browser lock permanently trap a subsequent Telegram Mini-App claim.
+    const rawTargetUh = String(row.target_user_hash || "").trim();
+    const adminPinnedTargetUh = !tpK2IsBrowserDerivedUserHash(rawTargetUh) ? rawTargetUh : "";
+    let userHash = adminPinnedTargetUh;
     if (!userHash) {
-      const initDataRaw = String(
-        request.headers.get("X-Telegram-Init-Data") || body?.initData || body?.init_data || ""
-      ).trim();
-      const botToken = env?.AUTH_BOT_TOKEN || env?.BOT_TOKEN || env?.TELEGRAM_BOT_TOKEN || "";
-      if (initDataRaw && botToken) {
-        const verifiedTg =
-          typeof tpV14VerifyTelegramInitDataStrict === "function"
-            ? await tpV14VerifyTelegramInitDataStrict(initDataRaw, botToken)
-            : await tpV1VerifyTelegramInitData(initDataRaw, botToken, 300);
-        if (verifiedTg && verifiedTg.ok !== false && verifiedTg.telegramId) {
-          userHash = await tpV1ComputeUserHash(env, verifiedTg.telegramId);
-        }
-      }
-    }
-    if (!userHash && typeof tpV1HasAnyAuthHeader === "function" && tpV1HasAnyAuthHeader(request)) {
-      try {
-        const caller = await tpV1ResolveAuthenticatedCaller(request, env, rawDb, body);
-        if (
-          caller &&
-          !caller.is_guest &&
-          !caller.shadow_quarantine &&
-          tpV1IsValidSafeId(String(caller.user_hash || ""))
-        ) {
-          userHash = String(caller.user_hash).trim();
-        }
-      } catch (_authErr) {
-        // Optional session hint only: fall back cleanly to browser-only hash
-      }
+      userHash = await tpK2ResolveOptionalAuthenticatedUserHash(request, env, rawDb, body);
     }
     if (!userHash) {
-      userHash = await tpK2DeriveBrowserUserHash(env, "welcome", inviteId);
+      userHash = rawTargetUh || (await tpK2DeriveBrowserUserHash(env, "welcome", inviteId));
     }
 
     const existingDeviceOwner = await tpK2FindDeviceOwner(rawDb, deviceId);
-    if (existingDeviceOwner && existingDeviceOwner !== userHash) {
+    const supersededSameDevTransientBr =
+      Boolean(existingDeviceOwner) &&
+      existingDeviceOwner !== userHash &&
+      activeLockHolder === deviceId &&
+      rawTargetUh === existingDeviceOwner &&
+      tpK2IsBrowserDerivedUserHash(existingDeviceOwner);
+    if (existingDeviceOwner && existingDeviceOwner !== userHash && !supersededSameDevTransientBr) {
       return tpV1JsonResponse(
         request,
         url,
@@ -1192,11 +1212,33 @@ async function handleTeleportK2Request(request, url, env, _ctx, method, pathname
       );
     }
 
+    // Clean up any stale unacknowledged Phase-1 phantom device/browser-account before acquiring new lock
+    if (
+      row.status === "claimed_lock" &&
+      activeLockHolder &&
+      rawTargetUh &&
+      (activeLockHolder !== deviceId || rawTargetUh !== userHash) &&
+      tpK2IsBrowserDerivedUserHash(rawTargetUh)
+    ) {
+      await tpV1RunD1BatchWithRetry(rawDb, [
+        rawDb
+          .prepare(
+            "DELETE FROM user_devices WHERE user_hash = ?1 AND device_id = ?2 AND wrapped_user_key_b64u = '' AND revoked_at IS NULL"
+          )
+          .bind(rawTargetUh, activeLockHolder),
+        rawDb
+          .prepare(
+            "DELETE FROM allowed_users WHERE user_hash = ?1 AND status = 'active' AND role != 'admin' AND NOT EXISTS (SELECT 1 FROM user_devices WHERE user_hash = ?1) AND NOT EXISTS (SELECT 1 FROM club_cards WHERE user_hash = ?1)"
+          )
+          .bind(rawTargetUh),
+      ]);
+    }
+
     // Atomic lock acquisition + VIP user grant + device registration (Leaf devices NEVER hit BOOTSTRAP_ALREADY_COMPLETED)
     const claimTx = await tpV1RunD1BatchWithRetry(rawDb, [
       rawDb
         .prepare(
-          "UPDATE welcome_envelopes SET status = 'claimed_lock', claimed_by_device_id = ?1, claim_lock_until_ms = ?2, target_user_hash = CASE WHEN target_user_hash = '' THEN ?3 ELSE target_user_hash END WHERE invite_id = ?4 AND (status = 'pending' OR (status = 'claimed_lock' AND (claimed_by_device_id = ?1 OR claim_lock_until_ms <= ?5))) AND expires_at_ms > ?5 AND failed_attempts < ?6 AND NOT EXISTS (SELECT 1 FROM allowed_users WHERE user_hash = ?3 AND status = 'revoked') AND NOT EXISTS (SELECT 1 FROM device_revocations WHERE device_id = ?1) AND NOT EXISTS (SELECT 1 FROM user_devices WHERE device_id = ?1 AND user_hash != ?3) AND NOT EXISTS (SELECT 1 FROM user_devices WHERE user_hash = ?3 AND device_id = ?1 AND revoked_at IS NOT NULL) AND (SELECT COUNT(1) FROM user_devices WHERE user_hash = ?3 AND revoked_at IS NULL AND device_id != ?1) < ?7"
+          "UPDATE welcome_envelopes SET status = 'claimed_lock', claimed_by_device_id = ?1, claim_lock_until_ms = ?2, target_user_hash = CASE WHEN target_user_hash = '' OR target_user_hash LIKE 'br_%' THEN ?3 ELSE target_user_hash END WHERE invite_id = ?4 AND (status = 'pending' OR (status = 'claimed_lock' AND (claimed_by_device_id = ?1 OR claim_lock_until_ms <= ?5))) AND expires_at_ms > ?5 AND failed_attempts < ?6 AND NOT EXISTS (SELECT 1 FROM allowed_users WHERE user_hash = ?3 AND status = 'revoked') AND NOT EXISTS (SELECT 1 FROM device_revocations WHERE device_id = ?1) AND NOT EXISTS (SELECT 1 FROM user_devices WHERE device_id = ?1 AND user_hash != ?3) AND NOT EXISTS (SELECT 1 FROM user_devices WHERE user_hash = ?3 AND device_id = ?1 AND revoked_at IS NOT NULL) AND (SELECT COUNT(1) FROM user_devices WHERE user_hash = ?3 AND revoked_at IS NULL AND device_id != ?1) < ?7"
         )
         .bind(
           deviceId,
@@ -2378,7 +2420,7 @@ async function handleTeleportK2Request(request, url, env, _ctx, method, pathname
     if (typeof countD1Subrequest === "function") countD1Subrequest();
     const row = await rawDb
       .prepare(
-        "SELECT c.card_id, c.user_hash, c.claim_token_hash_b64u, c.envelope_b64u, c.device_tier, c.failed_attempts, c.status, u.status AS user_status, u.role AS user_role FROM club_cards c LEFT JOIN allowed_users u ON u.user_hash = c.user_hash WHERE c.card_id = ?1"
+        "SELECT c.card_id, c.user_hash, c.claim_token_hash_b64u, c.envelope_b64u, c.device_tier, c.failed_attempts, c.status, c.last_used_at_ms, u.status AS user_status, u.role AS user_role FROM club_cards c LEFT JOIN allowed_users u ON u.user_hash = c.user_hash WHERE c.card_id = ?1"
       )
       .bind(cardId)
       .first();
@@ -2427,7 +2469,61 @@ async function handleTeleportK2Request(request, url, env, _ctx, method, pathname
       );
     }
 
-    const userHash = String(row.user_hash);
+    let userHash = String(row.user_hash || "").trim();
+    let effectiveUserStatus = String(row.user_status || "");
+    let effectiveUserRole = String(row.user_role || "");
+
+    // First-use Zero-Trust account binding for unbound `br_...` Club Cards:
+    // If the cardholder redeems an unused Club Card from Telegram Mini-App or an authenticated account,
+    // atomically bind both primary + fallback card rows to their real account (and block revoked users).
+    if (tpK2IsBrowserDerivedUserHash(userHash) && Number(row.last_used_at_ms || 0) === 0) {
+      const authUh = await tpK2ResolveOptionalAuthenticatedUserHash(request, env, rawDb, body);
+      if (authUh && authUh !== userHash) {
+        if (typeof countD1Subrequest === "function") countD1Subrequest();
+        const authUserRow = await rawDb
+          .prepare("SELECT status, role FROM allowed_users WHERE user_hash = ?1 LIMIT 1")
+          .bind(authUh)
+          .first();
+        if (authUserRow && String(authUserRow.status || "") === "revoked") {
+          return tpV1JsonResponse(request, url, env, { ok: false, error: "USER_REVOKED" }, 403);
+        }
+        if (typeof countD1Subrequest === "function") countD1Subrequest();
+        const placeholderDevCnt = await rawDb
+          .prepare("SELECT COUNT(1) AS cnt FROM user_devices WHERE user_hash = ?1")
+          .bind(userHash)
+          .first();
+        if (Number(placeholderDevCnt?.cnt || 0) === 0) {
+          const oldPlaceholderUh = userHash;
+          const siblingCardId = cardId.endsWith("_fb") ? cardId.slice(0, -3) : `${cardId}_fb`;
+          const prelimTier =
+            platform === "android_tv" ? "leaf" : tpK2NormalizeDeviceTier(row.device_tier, "leaf");
+          const prelimRole = prelimTier === "trusted" ? "trusted" : "member";
+          const rebindTx = await tpV1RunD1BatchWithRetry(rawDb, [
+            rawDb
+              .prepare(
+                "INSERT INTO allowed_users (user_hash, role, status, is_vip, created_at, updated_at) VALUES (?1, ?2, 'active', 1, ?3, ?3) ON CONFLICT(user_hash) DO UPDATE SET status = CASE WHEN allowed_users.status = 'revoked' THEN 'revoked' WHEN allowed_users.status = 'shadow_quarantine' THEN 'shadow_quarantine' ELSE 'active' END, is_vip = CASE WHEN allowed_users.status IN ('revoked', 'shadow_quarantine') THEN 0 ELSE 1 END, role = CASE WHEN allowed_users.role = 'admin' THEN 'admin' WHEN excluded.role = 'trusted' THEN 'trusted' ELSE allowed_users.role END, updated_at = excluded.updated_at"
+              )
+              .bind(authUh, prelimRole, now),
+            rawDb
+              .prepare(
+                "UPDATE club_cards SET user_hash = ?1 WHERE card_id IN (?2, ?3) AND user_hash = ?4 AND last_used_at_ms = 0 AND NOT EXISTS (SELECT 1 FROM allowed_users WHERE user_hash = ?1 AND status = 'revoked')"
+              )
+              .bind(authUh, cardId, siblingCardId, oldPlaceholderUh),
+            rawDb
+              .prepare(
+                "DELETE FROM allowed_users WHERE user_hash = ?1 AND status = 'active' AND role != 'admin' AND NOT EXISTS (SELECT 1 FROM user_devices WHERE user_hash = ?1) AND NOT EXISTS (SELECT 1 FROM club_cards WHERE user_hash = ?1)"
+              )
+              .bind(oldPlaceholderUh),
+          ]);
+          if (Number(rebindTx?.[1]?.meta?.changes ?? 0) >= 1) {
+            userHash = authUh;
+            effectiveUserStatus = authUserRow ? String(authUserRow.status || "active") : "active";
+            effectiveUserRole = authUserRow ? String(authUserRow.role || "") : prelimRole;
+          }
+        }
+      }
+    }
+
     const existingCardDevOwner = await tpK2FindDeviceOwner(rawDb, deviceId);
     if (existingCardDevOwner && existingCardDevOwner !== userHash) {
       return tpV1JsonResponse(
@@ -2438,12 +2534,12 @@ async function handleTeleportK2Request(request, url, env, _ctx, method, pathname
         409
       );
     }
-    const isQuarantinedUser = String(row.user_status || "") === "shadow_quarantine";
+    const isQuarantinedUser = effectiveUserStatus === "shadow_quarantine";
     // Hard Leaf-0x01 invariant: android_tv devices ALWAYS remain leaf
     const effectiveTier =
       platform === "android_tv" ? "leaf" : tpK2NormalizeDeviceTier(row.device_tier, "leaf");
     const targetRole = effectiveTier === "trusted" ? "trusted" : "member";
-    const sessionRole = String(row.user_role || "") === "admin" ? "admin" : targetRole;
+    const sessionRole = effectiveUserRole === "admin" ? "admin" : targetRole;
 
     // Enforce active device quota on club-card claims (prevents unbounded device sprawl from leaked cards)
     if (typeof countD1Subrequest === "function") countD1Subrequest();

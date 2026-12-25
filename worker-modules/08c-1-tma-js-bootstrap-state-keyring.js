@@ -4738,11 +4738,11 @@
         }
         if (errCode === "BOOTSTRAP_INVITE_KEY_REQUIRED") {
           return '<div class="tp-onboard-conflict-card" id="tpOnboardBootstrapConflictCard" role="alert">' +
-            '<div class="tp-onboard-conflict-title">' + uiIcoClient("key", "ui-ico-xs") + '<span>Konto aktiv — Film-Schlüssel benötigt</span></div>' +
-            '<p class="tp-onboard-conflict-desc">Dein Konto ist freigeschaltet und hat noch kein gekoppeltes Gerät. Verbinde dich jetzt per 6-stelligem Setup-Studio-Code oder füge deinen Einladungs-Schlüssel (TPKEY1 / Willkommens-Link) ein.</p>' +
+            '<div class="tp-onboard-conflict-title">' + uiIcoClient("key", "ui-ico-xs") + '<span>Konto aktiv — ★ VIP-Zugang benötigt</span></div>' +
+            '<p class="tp-onboard-conflict-desc">Dein Konto ist freigeschaltet und hat noch kein gekoppeltes Gerät. Verbinde dich jetzt per 6-stelligem Setup-Studio-Code oder füge deinen ★ VIP-Zugangscode bzw. Einladungslink ein.</p>' +
             '<div class="tp-onboard-conflict-actions">' +
               '<button type="button" class="btn blue tp-onboard-touch-btn" onclick="clearDeviceOnboardingConflictClient();startDeviceOnboardingSetupStudioLiveClient()">' + uiIcoClient("tv", "ui-ico-xs") + '<span>6-stelligen Setup-Studio-Code anzeigen</span></button>' +
-              '<button type="button" class="btn tp-onboard-touch-btn" onclick="clearDeviceOnboardingConflictClient();switchToOnboardingOption2InviteClient()">' + uiIcoClient("key", "ui-ico-xs") + '<span>Einladungs-Schlüssel eingeben</span></button>' +
+              '<button type="button" class="btn tp-onboard-touch-btn" onclick="clearDeviceOnboardingConflictClient();switchToOnboardingOption2InviteClient()">' + uiIcoClient("key", "ui-ico-xs") + '<span>★ VIP-Code / Link eingeben</span></button>' +
             '</div>' +
           '</div>';
         }
@@ -5240,7 +5240,7 @@
         _tpDeviceOnboardingState.importReveal = false;
         if (!rawKey) {
           _tpDeviceOnboardingState.importKind = "err";
-          _tpDeviceOnboardingState.importMsg = "Bitte füge einen Schlüssel, Einladungslink, TPKEY1-Code oder TPR1-Backup ein.";
+          _tpDeviceOnboardingState.importMsg = "Bitte füge einen ★ VIP-Einladungslink, Zugangscode, eine Clubkarte oder ein TPR1-Backup ein.";
           refreshTeleportStatusAmpelBannerClient();
           return;
         }
@@ -5450,7 +5450,7 @@
           const rawMsg = String(err?.message || "");
           _tpDeviceOnboardingState.importMsg = rawMsg && !/[A-Z0-9_]{6,}/.test(rawMsg)
             ? rawMsg
-            : "Der eingegebene Schlüssel konnte nicht gelesen werden. Unterstützt: Einladungslink, TPKEY1, 256-Bit Live-App-Key oder TPR1-Backup.";
+            : "Der eingegebene Code konnte nicht gelesen werden. Unterstützt: ★ VIP-Einladungslink, Zugangscode, Clubkarte, Live-App-Key oder TPR1-Backup.";
           refreshTeleportStatusAmpelBannerClient();
         }
       }
@@ -5605,7 +5605,7 @@
           } else if (envelopesReceived && detailed && detailed.unwrapErrors > 0) {
             _tpDeviceOnboardingState.waitMsg = "Schlüssel-Paket empfangen, konnte aber nicht mit diesem Geräteschlüssel entsperrt werden. Bitte im Setup Studio erneut verteilen.";
           } else if (devNeedsPskUpgrade) {
-            _tpDeviceOnboardingState.waitMsg = "Dieses Gerät ist angemeldet, aber der Sicherheits-Code (TPKEY1) fehlt noch. Füge deinen TPKEY1-Code oder Link ein — das Konto wird danach automatisch verknüpft.";
+            _tpDeviceOnboardingState.waitMsg = "Dieses Gerät ist angemeldet, aber der Film-Schlüssel fehlt noch. Füge deinen ★ VIP-Zugangscode bzw. Einladungslink ein — oder nutze den 6-stelligen Live-Code.";
           } else if (devReg === false) {
             _tpDeviceOnboardingState.waitMsg = "Noch kein Schlüssel hinterlegt. Verbinde dieses Gerät über Option 1 (Hauptgerät) oder importiere den Schlüssel über Option 2.";
           } else {
@@ -5825,7 +5825,7 @@
             ? ('<form class="tp-onboard-panel tp-key-dropzone" onsubmit="submitDeviceOnboardingManualKeyClient(event)" ondragover="handleOnboardManualKeyDragOverClient(event, this)" ondragleave="handleOnboardManualKeyDragLeaveClient(this)" ondrop="handleOnboardManualKeyDropClient(event, this)">' +
                 '<div class="tp-onboard-input-row">' +
                   '<div class="tp-k3-input-wrap" style="width:100%">' +
-                    '<input id="tpOnboardManualKeyInp" class="tp-onboard-input" style="min-height:44px;width:100%" type="text" autocomplete="off" spellcheck="false" oninput="onOnboardManualKeyInputChangeClient()" onpaste="handleDeviceOnboardingKeyPasteClient(event)" placeholder="Link, TPKEY1, Live-App-Key oder TPR1-… hier einfügen" aria-label="Schlüssel, Einladungslink, TPKEY1-Code oder TPR1-Backup einfügen" />' +
+                    '<input id="tpOnboardManualKeyInp" class="tp-onboard-input" style="min-height:44px;width:100%" type="text" autocomplete="off" spellcheck="false" oninput="onOnboardManualKeyInputChangeClient()" onpaste="handleDeviceOnboardingKeyPasteClient(event)" placeholder="★ VIP-Einladungslink, Zugangscode oder Clubkarte hier einfügen…" aria-label="VIP-Einladungslink, Zugangscode, Clubkarte oder TPR1-Backup einfügen" />' +
                     '<button type="button" id="tpOnboardEyeBtn" class="tp-k3-eye-btn" style="display:none" onclick="toggleOnboardManualKeyMaskClient()" title="Eingabe anzeigen" aria-label="Eingabe anzeigen">👁</button>' +
                   '</div>' +
                 '</div>' +
@@ -5836,10 +5836,10 @@
                   '<button type="button" class="btn ui-inline tp-onboard-touch-btn" style="min-height:44px" onclick="document.getElementById(\\'tpOnboardKeyFileInp\\').click()"' + (ob.importBusy ? ' disabled' : '') + '><span>📄 Datei</span></button>' +
                   (canScanQrOnboard ? ('<button type="button" class="btn blue ui-inline tp-onboard-touch-btn" style="min-height:44px" onclick="scanDeviceOnboardingInviteQrClient()"' + (ob.importBusy ? ' disabled' : '') + '>' + uiIcoClient("tv", "ui-ico-xs") + '<span>QR scannen</span></button>') : '') +
                   '<button type="submit" class="btn blue ui-inline tp-onboard-touch-btn" style="min-height:44px"' + (ob.importBusy ? ' disabled aria-busy="true"' : '') + '><span id="tpOnboardSubmitBtnLabel">Aktivieren</span></button>' +
-                  (isPrimary ? '<button type="button" class="btn ui-inline tp-onboard-touch-btn" style="min-height:44px" onclick="startDeviceOnboardingSetupStudioLiveClient()">' + uiIcoClient("shield", "ui-ico-xs") + '<span>Kein PSK? 6-Ziffern-Code</span></button>' : '') +
+                  (isPrimary ? '<button type="button" class="btn ui-inline tp-onboard-touch-btn" style="min-height:44px" onclick="startDeviceOnboardingSetupStudioLiveClient()">' + uiIcoClient("shield", "ui-ico-xs") + '<span>Oder 6-Ziffern-Live-Code</span></button>' : '') +
                   (!isPrimary ? '<button type="button" class="btn ui-inline tp-onboard-touch-btn" style="min-height:44px" onclick="toggleDeviceOnboardingImportClient()">Schließen</button>' : '') +
                 '</div>' +
-                '<div class="tp-k3-drop-hint" style="margin-top:6px">Unterstützt Einladungslink, TPKEY1, 256-Bit Live-App-Key, TPR1-Backup oder lokale .key/.txt/.json-Datei per Drag &amp; Drop · bleibt 100 % lokal.</div>' +
+                '<div class="tp-k3-drop-hint" style="margin-top:6px">Unterstützt ★ VIP-Einladungslink, Zugangscode, Clubkarte, TPR1-Backup oder Schlüssel-Datei per Drag &amp; Drop · bleibt 100 % lokal.</div>' +
                 (ob.importMsg ? ('<div class="tp-onboard-status-note ' + (ob.importKind === 'ok' ? 'is-ok' : (ob.importKind === 'err' ? 'is-err' : '')) + '">' + esc(ob.importMsg) + '</div>') : '') +
               '</form>')
             : (ob.importMsg ? ('<div class="tp-onboard-status-note ' + (ob.importKind === 'ok' ? 'is-ok' : (ob.importKind === 'err' ? 'is-err' : '')) + '">' + esc(ob.importMsg) + '</div>') : '');
@@ -5848,11 +5848,11 @@
               '<div class="tp-onboard-step-head">' +
                 '<span class="tp-onboard-step-num">2</span>' +
                 '<div>' +
-                  '<div class="tp-onboard-step-title">' + (isPrimary ? 'Sicherheits-Code (TPKEY1) eingeben oder scannen' : 'Schlüssel direkt lokal importieren') + '</div>' +
-                  '<div class="tp-onboard-step-tag">' + (isPrimary ? 'Automatische Format-Erkennung &amp; Live-Prüfung' : 'Option 2 · Link / TPKEY1 / Live-App-Key / Datei') + '</div>' +
+                  '<div class="tp-onboard-step-title">' + (isPrimary ? '★ VIP-Zugangscode oder Einladungslink eingeben' : '★ VIP-Zugangscode oder Schlüssel eingeben') + '</div>' +
+                  '<div class="tp-onboard-step-tag">' + (isPrimary ? 'Automatische Format-Erkennung &amp; sofortige Freischaltung' : 'Option 2 · VIP-Link / Zugangscode / Clubkarte / Backup') + '</div>' +
                 '</div>' +
               '</div>' +
-              (!isPrimary ? '<div class="tp-onboard-step-desc" style="margin-top:7px">Füge einen <b>Einladungslink</b>, <b>TPKEY1-Code</b>, <b>Live-App-Key</b> oder eine <b>.key-Datei</b> ein — das Format wird automatisch erkannt und verifiziert.</div>' : '') +
+              (!isPrimary ? '<div class="tp-onboard-step-desc" style="margin-top:7px">Füge deinen <b>★ VIP-Einladungslink</b>, <b>Zugangscode</b>, deine <b>Clubkarte</b> oder ein <b>TPR1-Backup</b> ein — das Format wird automatisch erkannt und sofort entschlüsselt.</div>' : '') +
               savedInviteQuickBtnHtml +
               importPanelHtml +
             '</div>' +
@@ -5933,17 +5933,17 @@
           secondaryCardsHtml = renderOption1CardHtml(false) + renderOption2CardHtml(false);
           moreSummaryLabel = "Andere Optionen (Hauptgerät koppeln / Schlüssel direkt importieren)";
         } else if (primaryMode === "option2") {
-          headerTitle = "✅ Dein Konto ist freigeschaltet!";
-          headerSubtitle = "Letzter Schritt: Füge deinen Sicherheits-Code (TPKEY1) ein — oder erzeuge ohne PSK direkt einen 6-stelligen Code für das Setup Studio.";
+          headerTitle = "✅ Dein Konto ist bereit!";
+          headerSubtitle = "Letzter Schritt: Füge deinen ★ VIP-Zugangscode oder Einladungslink ein — oder verbinde dich per 6-stelligem Live-Code.";
           mainCardHtml = renderOption2CardHtml(true);
           secondaryCardsHtml = renderOption3WaitingCardHtml(false) + renderOption1CardHtml(false);
-          moreSummaryLabel = "Weitere Optionen (6-Ziffern-Code für Setup Studio / Mit Hauptgerät koppeln)";
+          moreSummaryLabel = "Weitere Optionen (6-Ziffern-Live-Code / Mit Hauptgerät koppeln)";
         } else {
           headerTitle = "Dieses Gerät mit deinem Hauptgerät oder Setup Studio verbinden";
-          headerSubtitle = "Kopple diesen Browser per QR-Code mit deinem Hauptgerät – oder erzeuge ohne PSK einen 6-stelligen Live-Code für das Setup Studio.";
+          headerSubtitle = "Kopple diesen Browser per QR-Code mit deinem Hauptgerät – oder nutze einen 6-stelligen Live-Code für das Setup Studio.";
           mainCardHtml = renderOption1CardHtml(true);
           secondaryCardsHtml = renderOption3WaitingCardHtml(false) + renderOption2CardHtml(false);
-          moreSummaryLabel = "Weitere Optionen (6-Ziffern-Code für Setup Studio / TPKEY1 oder Schlüssel importieren)";
+          moreSummaryLabel = "Weitere Optionen (6-Ziffern-Code für Setup Studio / ★ VIP-Code oder Backup eingeben)";
         }
 
         const conflictCardHtml = ctx.conflict ? renderOnboardingBootstrapConflictCardHtmlClient(ctx.conflict) : "";
@@ -6773,9 +6773,9 @@
         if (mode === "unpaired") {
           const st = getTeleportSystemStatusClient();
           if (st.telegramConnected) {
-            return '<div class="tp-vip-empty-state-card is-warn" id="tpVipEmptyLibraryCard" role="region" aria-label="Sicherheits-Code einrichten">' +
-              '<div class="section-title"><span class="ui-inline">' + uiIcoClient("shield", "ui-ico") + '✅ Dein Konto ist freigeschaltet!</span></div>' +
-              '<p class="tp-vip-empty-state-desc">Letzter Schritt: Füge deinen Sicherheits-Code (TPKEY1) ein oder scanne den QR-Code vom Admin.</p>' +
+            return '<div class="tp-vip-empty-state-card is-warn" id="tpVipEmptyLibraryCard" role="region" aria-label="VIP-Zugangscode einrichten">' +
+              '<div class="section-title"><span class="ui-inline">' + uiIcoClient("shield", "ui-ico") + '✅ Dein Konto ist bereit!</span></div>' +
+              '<p class="tp-vip-empty-state-desc">Letzter Schritt: Füge deinen ★ VIP-Zugangscode oder Einladungslink ein — oder scanne den QR-Code deiner Einladung.</p>' +
               '<div class="tp-vip-empty-state-actions">' +
                 '<button type="button" class="btn green ui-inline tp-onboard-touch-btn" style="min-height:44px" onclick="pasteDeviceOnboardingInviteKeyClient()">' + uiIcoClient("key", "ui-ico-sm") + '<span>Aus Zwischenablage einfügen</span></button>' +
                 '<button type="button" class="btn blue ui-inline tp-onboard-touch-btn" style="min-height:44px" onclick="scanDeviceOnboardingInviteQrClient()">' + uiIcoClient("tv", "ui-ico-sm") + '<span>QR-Code scannen</span></button>' +
@@ -9227,7 +9227,7 @@
           "role": "tab",
           "aria-selected": activeTab === "pair" ? "true" : "false",
           "class": "tp-k3-seg-btn" + (activeTab === "pair" ? " is-active" : "")
-        }, [buildK3IconSvgClient("tv", 14), tpElClient("span", null, ["6-Stellen-Code"])]);
+        }, [buildK3IconSvgClient("tv", 14), tpElClient("span", null, [isTv ? "6-Stellen-Code" : "Gerät koppeln"])]);
         tabPairBtn.addEventListener("click", () => {
           scrubK3OnboardingSecretsClient();
           _tpK3OnboardingState.activeTab = "pair";
@@ -9295,12 +9295,12 @@
             "id": "tpK3AccessCodeInput",
             "type": initialMasked ? "password" : "text",
             "class": "tp-k3-code-input",
-            "placeholder": "Link, Code, TPKEY1, Live-App-Key oder TPR1-…",
+            "placeholder": "★ VIP-Einladungslink, Zugangscode, Clubkarte oder TPR1-…",
             "autocomplete": "off",
             "autocorrect": "off",
             "autocapitalize": "off",
             "spellcheck": "false",
-            "aria-label": "Schlüssel, Einladungslink oder Zugangscode"
+            "aria-label": "VIP-Einladungslink, Zugangscode oder Schlüssel"
           });
           inputEl.value = _tpK3OnboardingState.codeValue || "";
 
@@ -9467,7 +9467,7 @@
           const inputWrapEl = tpElClient("div", { "class": "tp-k3-input-wrap" }, [inputEl, eyeBtn]);
           const panelChildren = [
             tpElClient("p", { "class": "tp-k3-path-desc" }, [
-              "Füge deinen Link, TPKEY1-Code, Live-App-Key oder dein TPR1-Backup ein — oder ziehe eine .key/.txt-Datei direkt hierher."
+              "Füge deinen ★ VIP-Einladungslink, Zugangscode, deine Clubkarte oder dein TPR1-Backup ein — oder ziehe eine Schlüssel-Datei direkt hierher."
             ]),
             tpElClient("div", { "class": "tp-k3-code-row" }, [inputWrapEl]),
             tpElClient("div", { "class": "tp-k3-toolbar-row" }, toolbarChildren),

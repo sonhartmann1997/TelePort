@@ -777,7 +777,7 @@ export function classifyKeyImportInput(rawInput: string): ClassifiedKeyImportInp
     } else if (/^[A-Za-z0-9+/_-]{44,50}$/.test(b64NoPad)) {
       warningLabel = `Schlüssel hat zu viele Zeichen (${b64NoPad.length} statt 43) — evtl. Zusatzzeichen mitkopiert.`;
     } else if (clean.length >= 12) {
-      warningLabel = 'Format nicht erkannt — unterstützt: Einladungslink, TPKEY1, 256-Bit Live-App-Key oder TPR1-Backup.';
+      warningLabel = 'Format nicht erkannt — unterstützt: ★ VIP-Einladungslink, Zugangscode, Clubkarte, Live-App-Key oder TPR1-Backup.';
     }
   }
 
@@ -1787,7 +1787,7 @@ export function translateDeviceErrorToGerman(errorCodeOrMessage: string): string
     return 'Maximale Geräteanzahl (4 Geräte) erreicht. Bitte entferne zuerst ein altes Gerät unter „Meine Geräte“.';
   }
   if (upper.includes('BOOTSTRAP_INVITE_KEY_REQUIRED')) {
-    return 'Dein Konto ist freigeschaltet, benötigt für die Ersteinrichtung aber noch deinen Einladungs-Schlüssel (TPKEY1, Willkommens-Link oder 6-stelligen Setup-Studio-Code).';
+    return 'Dein Konto ist freigeschaltet, benötigt für die Ersteinrichtung aber noch deinen ★ VIP-Zugangscode (Einladungslink, Clubkarte oder 6-stelligen Setup-Studio-Code).';
   }
   if (upper.includes('BOOTSTRAP_ALREADY_COMPLETED')) {
     return 'Auf deinem Konto ist bereits ein anderes vertrauenswürdiges Gerät registriert.';
@@ -8952,7 +8952,7 @@ export class TelePortClientKeyring {
       detectedKind: 'unknown',
       message:
         classified.warningLabel ||
-        'Format nicht erkannt. Unterstützt: Einladungslink, TPKEY1-Code, 256-Bit Live-App-Key oder TPR1-Backup.',
+        'Format nicht erkannt. Unterstützt: ★ VIP-Einladungslink, Zugangscode, Clubkarte, Live-App-Key oder TPR1-Backup.',
     };
   }
 

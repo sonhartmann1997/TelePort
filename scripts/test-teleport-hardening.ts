@@ -7079,7 +7079,7 @@ async function testItem15UnpairedBrowserOnboardingAndCallSuppression(): Promise<
     coreSrc.includes('function isDeviceLoggedInWithoutFilmKeyClient()') &&
       coreSrc.includes('function renderDeviceKeyOnboardingCardHtmlClient(st)') &&
       coreSrc.includes('Mit deinem Hauptgerät verbinden') &&
-      coreSrc.includes('Schlüssel direkt lokal importieren') &&
+      coreSrc.includes('★ VIP-Zugangscode oder Schlüssel eingeben') &&
       coreSrc.includes('Auf Admin-Freigabe warten') &&
       coreSrc.includes('if (keyInp) keyInp.value = "";'),
     '08c must implement centralized awaiting-key detection and calm 1-2-3 start card with Options A/B/C and input clearing'
@@ -8990,9 +8990,9 @@ async function testItem22AutoPskBindingAndNoPskSelfHeal(): Promise<void> {
   assert.ok(
     mod08c1.includes('ctx.needsPskUpgrade && !ctx.hasLiveAppKey') &&
       mod08c1.includes('!ctx.needsPskUpgrade') &&
-      mod08c1.includes('Sicherheits-Code (TPKEY1) eingeben oder scannen') &&
+      mod08c1.includes('★ VIP-Zugangscode oder Einladungslink eingeben') &&
       mod08c1.includes('Mit gespeichertem Einladungs-Schlüssel jetzt verknüpfen'),
-    '08c-1 must unblock legacy no-PSK devices from the waiting deadlock and present Option 2 TPKEY1 binding'
+    '08c-1 must unblock legacy no-PSK devices from the waiting deadlock and present unified Option 2 VIP invite binding'
   );
   assert.ok(
     mod08c2.includes('if ((!v1Res || !v1Res.ok) && sessionToken && typeof window.TelePortKeyring.authenticateWebSession === "function")'),

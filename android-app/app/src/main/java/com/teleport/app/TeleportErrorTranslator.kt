@@ -265,7 +265,7 @@ object TeleportErrorTranslator {
             )
             CODE_BOOTSTRAP_INVITE_KEY_REQUIRED -> TranslatedError(
                 errorCode = CODE_BOOTSTRAP_INVITE_KEY_REQUIRED,
-                userMessage = "Dein Konto ist freigeschaltet, benötigt aber noch deinen Einladungs-Schlüssel (6-stelliger Setup-Studio-Code, Willkommens-Link oder TPKEY1)."
+                userMessage = "Dein Konto ist freigeschaltet, benötigt aber noch deinen ★ VIP-Zugangscode (Einladungslink, Clubkarte oder 6-stelliger Setup-Studio-Code)."
             )
             "DEVICE_ID_CONFLICT" -> TranslatedError(
                 errorCode = "DEVICE_ID_CONFLICT",

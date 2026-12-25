@@ -3376,15 +3376,15 @@
               const hasSavedPskInAccount = Boolean(obCtx.krState && obCtx.krState.hasUserPsk);
               accountOnboardingHtml = '<div class="tp-acc-card">' +
                 '<div class="tp-acc-card-head">' +
-                  '<div class="tp-acc-card-title">Film-Schlüssel einrichten · Schritt 1 von 2</div>' +
+                  '<div class="tp-acc-card-title">★ VIP-Zugang einrichten · Schritt 1 von 2</div>' +
                   '<p class="tp-acc-card-desc">' + (hasSavedPskInAccount
                     ? 'Einladungs-Schlüssel liegt lokal bereit — jetzt mit 1 Klick aktivieren.'
-                    : 'Importiere deinen Einladungs-Code (TPKEY1) oder kopple per 6-stelligem Code.') + '</p>' +
+                    : 'Füge deinen ★ VIP-Zugangscode bzw. Einladungslink ein oder kopple per 6-stelligem Code.') + '</p>' +
                 '</div>' +
                 '<div class="tp-acc-quick-grid">' +
                   (hasSavedPskInAccount
                     ? '<button type="button" class="btn green ui-inline" onclick="closeAccountModalClient(false);retryDeviceOnboardingBootstrapClient()">' + uiIcoClient("shield", "ui-ico-xs") + '<span>Jetzt aktivieren</span></button>'
-                    : '<button type="button" class="btn green ui-inline" onclick="switchToOnboardingOption2InviteClient()">' + uiIcoClient("key", "ui-ico-xs") + '<span>TPKEY1 importieren</span></button>') +
+                    : '<button type="button" class="btn green ui-inline" onclick="switchToOnboardingOption2InviteClient()">' + uiIcoClient("key", "ui-ico-xs") + '<span>★ VIP-Code eingeben</span></button>') +
                   '<button type="button" class="btn ui-inline" onclick="switchToOnboardingOption1CodeClient()">' + uiIcoClient("tv", "ui-ico-xs") + '<span>Per Code koppeln</span></button>' +
                 '</div>' +
               '</div>';

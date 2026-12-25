@@ -2666,7 +2666,7 @@
 
         if (!rawKey) {
           if (keyInp) keyInp.value = "";
-          showHudToast("⚠️ Bitte füge einen Schlüssel, Einladungslink, TPKEY1-Code oder TPR1-Backup ein.");
+          showHudToast("⚠️ Bitte füge einen ★ VIP-Einladungslink, Zugangscode, eine Clubkarte oder ein TPR1-Backup ein.");
           return;
         }
 
@@ -2859,7 +2859,7 @@
               (det.kind === "tpkey1" && String((res && res.message) || "").toLowerCase().includes("bereits"));
             _tpV1ModalState.recoveryNeedsPairingCta = Boolean(isBootstrapConflict);
             const errMsg = isBootstrapConflict
-              ? "Dieses Konto hat bereits ein registriertes Hauptgerät (z. B. deine Telegram MiniApp). TPKEY1 gilt nur für die Erst-Einrichtung — kopple diesen Browser stattdessen über „Code erzeugen“ oder einen 6-stelligen Setup-Studio-Code."
+              ? "Dieses Konto hat bereits ein registriertes Hauptgerät (z. B. deine Telegram MiniApp). Kopple diesen Browser stattdessen über „Code erzeugen“ oder über einen 6-stelligen Setup-Studio-Code."
               : ((res && res.message) || "Schlüssel konnte nicht importiert werden.");
             showHudToast("⚠️ " + errMsg);
             if (_tpV1ModalOpen && _tpV1ModalState.tab === "recovery") {
@@ -3046,12 +3046,12 @@
                         return '<div class="tp-keyring-section is-emerald" style="display:flex;flex-direction:column;gap:10px">' +
                           '<div style="font-size:13px;font-weight:800;color:#34d399">Konto ist bereit für dieses Gerät</div>' +
                           '<div style="font-size:12px;color:var(--text);line-height:1.45">' + (hasSavedPskNow
-                            ? 'Es ist kein anderes Gerät mehr registriert und dein Einladungs-Schlüssel (TPKEY1) liegt lokal bereit.'
-                            : 'Es ist kein Gerät mehr auf deinem Konto registriert. Du kannst dieses Gerät jetzt direkt mit deinem TPKEY1-Code einrichten.') + '</div>' +
+                            ? 'Es ist kein anderes Gerät mehr registriert und dein Einladungs-Schlüssel liegt lokal bereit.'
+                            : 'Es ist kein Gerät mehr auf deinem Konto registriert. Du kannst dieses Gerät jetzt direkt mit deinem ★ VIP-Zugangscode oder Einladungslink einrichten.') + '</div>' +
                           '<div style="display:flex;gap:8px;flex-wrap:wrap">' +
                             (hasSavedPskNow
-                              ? '<button type="button" class="btn green ui-inline tp-onboard-touch-btn" style="min-height:44px" onclick="closeTeleportV1KeyringModalClient(false);if(typeof retryDeviceOnboardingBootstrapClient===\\'function\\')retryDeviceOnboardingBootstrapClient()">' + uiIcoClient("shield", "ui-ico-xs") + '<span>Mit gespeichertem TPKEY1 jetzt registrieren</span></button>'
-                              : '<button type="button" class="btn green ui-inline tp-onboard-touch-btn" style="min-height:44px" onclick="if(typeof switchToOnboardingOption2InviteClient===\\'function\\')switchToOnboardingOption2InviteClient()">' + uiIcoClient("key", "ui-ico-xs") + '<span>Jetzt mit TPKEY1 einrichten (Option 2)</span></button>') +
+                              ? '<button type="button" class="btn green ui-inline tp-onboard-touch-btn" style="min-height:44px" onclick="closeTeleportV1KeyringModalClient(false);if(typeof retryDeviceOnboardingBootstrapClient===\\'function\\')retryDeviceOnboardingBootstrapClient()">' + uiIcoClient("shield", "ui-ico-xs") + '<span>Mit gespeichertem Schlüssel jetzt registrieren</span></button>'
+                              : '<button type="button" class="btn green ui-inline tp-onboard-touch-btn" style="min-height:44px" onclick="if(typeof switchToOnboardingOption2InviteClient===\\'function\\')switchToOnboardingOption2InviteClient()">' + uiIcoClient("key", "ui-ico-xs") + '<span>Jetzt mit ★ VIP-Code einrichten</span></button>') +
                           '</div>' +
                         '</div>';
                       })()
@@ -3181,10 +3181,10 @@
                   '</div>'
                 ) : '') +
                 '<div id="tpV1SmartKeyDropzone" class="tp-keyring-section is-emerald tp-key-dropzone" ondragover="handleTpV1SmartKeyDragOverClient(event,this)" ondragleave="handleTpV1SmartKeyDragLeaveClient(this)" ondrop="handleTpV1SmartKeyDropClient(event,this)" style="display:flex;flex-direction:column;gap:9px">' +
-                  '<div class="tp-keyring-section-title" style="color:#34d399">' + uiIcoClient("key", "ui-ico-xs") + '<span>Schlüssel oder Code importieren</span></div>' +
-                  '<div style="font-size:12px;color:var(--muted);line-height:1.45">Füge deinen <b>Live-App-Key</b> (Base64/Hex), <b>TPKEY1-Code</b>, <b>Einladungslink</b> oder dein <b>TPR1-Backup</b> ein — oder ziehe eine <code>.key</code>/<code>.txt</code>/<code>.json</code>-Datei direkt hierher.' + (isNativeBridge ? ' Hinweis: In der Android-APK verwaltet der native Hardware-Keystore die Film-Schlüssel getrennt von der WebView.' : '') + '</div>' +
+                  '<div class="tp-keyring-section-title" style="color:#34d399">' + uiIcoClient("key", "ui-ico-xs") + '<span>★ VIP-Code, Einladungslink oder Backup importieren</span></div>' +
+                  '<div style="font-size:12px;color:var(--muted);line-height:1.45">Füge deinen <b>★ VIP-Einladungslink</b>, <b>Zugangscode</b>, deine <b>Clubkarte</b>, ein <b>TPR1-Backup</b> oder deinen <b>Live-App-Key</b> ein — oder ziehe eine <code>.key</code>/<code>.txt</code>/<code>.json</code>-Datei direkt hierher.' + (isNativeBridge ? ' Hinweis: In der Android-APK verwaltet der native Hardware-Keystore die Film-Schlüssel getrennt von der WebView.' : '') + '</div>' +
                   '<div class="tp-k3-input-wrap">' +
-                    '<input id="tpV1SmartKeyImportInp" class="tma-input" type="text" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" placeholder="Link, TPKEY1, 256-Bit Live-App-Key oder TPR1-…" oninput="onTpV1SmartKeyInputChangeClient()" onkeydown="if(!event.isComposing&&event.keyCode!==229&&event.key===\\'Enter\\'){event.preventDefault();event.stopPropagation();importTpV1SmartKeyClient();}" style="flex:1;min-width:200px;min-height:44px;font-family:monospace;font-size:12px;padding:8px 11px" />' +
+                    '<input id="tpV1SmartKeyImportInp" class="tma-input" type="text" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" placeholder="★ VIP-Einladungslink, Zugangscode, Clubkarte oder TPR1-…" oninput="onTpV1SmartKeyInputChangeClient()" onkeydown="if(!event.isComposing&&event.keyCode!==229&&event.key===\\'Enter\\'){event.preventDefault();event.stopPropagation();importTpV1SmartKeyClient();}" style="flex:1;min-width:200px;min-height:44px;font-family:monospace;font-size:12px;padding:8px 11px" />' +
                     '<button type="button" id="tpV1SmartKeyEyeBtn" class="tp-k3-eye-btn" style="display:none" onclick="toggleTpV1SmartKeyMaskClient()" title="Eingabe anzeigen" aria-label="Eingabe anzeigen">👁</button>' +
                   '</div>' +
                   '<div class="tp-k3-toolbar-row">' +
