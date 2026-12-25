@@ -9348,6 +9348,73 @@ async function testItem23CatalogKeyVipAutomaticGrantAndRevocation(): Promise<voi
       'V1 Passthrough batch item must be either sent immediately or accepted into anti-spam queue'
     );
 
+    // 23.4b: Zero-Knowledge catalog.ndjson sources (not in movie_files/episode_files/slabs/active_stream_chunks)
+    //        MUST succeed for non-admin VIP users when the channel is an active storage channel (D1 storage_channels or env.STORAGE_CHANNEL_IDS).
+    const zkStreamRes = await worker.fetch(
+      new Request('https://teleport.example/api/tma/stream', {
+        method: 'POST',
+        headers: tmaHeaders('198.51.100.232', keyUserToken),
+        body: JSON.stringify({ fileId: 'tg_export_-1005556667778_12345', chatId: String(keyUserId), title: 'ZK Catalog Movie' }),
+      }),
+      workerEnv,
+      workerCtx
+    );
+    assert.strictEqual(zkStreamRes.status, 200, 'Non-admin VIP must succeed on /api/tma/stream for ZK catalog.ndjson source on active storage_channels');
+    const zkStreamJson = (await zkStreamRes.json()) as { ok: boolean };
+    assert.strictEqual(zkStreamJson.ok, true);
+
+    const zkBatchRes = await worker.fetch(
+      new Request('https://teleport.example/api/tma/stream-batch', {
+        method: 'POST',
+        headers: tmaHeaders('198.51.100.232', keyUserToken),
+        body: JSON.stringify({
+          chatId: String(keyUserId),
+          items: [{ fileId: 'tg_export_-1005556667778_12346', caption: 'ZK Catalog Batch' }],
+        }),
+      }),
+      workerEnv,
+      workerCtx
+    );
+    assert.strictEqual(zkBatchRes.status, 200, 'Non-admin VIP must succeed on /api/tma/stream-batch for ZK catalog.ndjson source on active storage_channels');
+    const zkBatchJson = (await zkBatchRes.json()) as { ok: boolean; sentCount?: number; queuedCount?: number };
+    assert.strictEqual(zkBatchJson.ok, true);
+    assert.strictEqual(
+      Number(zkBatchJson.sentCount || 0) + Number(zkBatchJson.queuedCount || 0),
+      1,
+      'ZK catalog.ndjson batch item must be sent or queued'
+    );
+
+    const zkEnvAllowlistRes = await worker.fetch(
+      new Request('https://teleport.example/api/tma/stream', {
+        method: 'POST',
+        headers: tmaHeaders('198.51.100.232', keyUserToken),
+        body: JSON.stringify({ fileId: 'tg_export_-1007778889991_54321', chatId: String(keyUserId), title: 'ZK Env Allowlist Movie' }),
+      }),
+      { ...workerEnv, STORAGE_CHANNEL_IDS: '-1007778889991' },
+      workerCtx
+    );
+    assert.strictEqual(zkEnvAllowlistRes.status, 200, 'Non-admin VIP must succeed on /api/tma/stream for ZK source in env.STORAGE_CHANNEL_IDS');
+
+    // Non-storage channel (e.g. airlock) MUST still be blocked with 403 even if active or listed in STORAGE_CHANNEL_IDS
+    sqlite
+      .prepare(
+        `INSERT INTO storage_channels (channel_id, role, zone, account_slot, dc_id, is_active, health_status, fail_count, created_at)
+         VALUES ('-1005556667780', 'airlock', 'eu-central', 1, 2, 1, 'healthy', 0, ?)`
+      )
+      .run(nowMs);
+    const airlockChRes = await worker.fetch(
+      new Request('https://teleport.example/api/tma/stream', {
+        method: 'POST',
+        headers: tmaHeaders('198.51.100.232', keyUserToken),
+        body: JSON.stringify({ fileId: 'tg_export_-1005556667780_10', chatId: String(keyUserId), title: 'Airlock Channel' }),
+      }),
+      { ...workerEnv, STORAGE_CHANNEL_IDS: '-1005556667780' },
+      workerCtx
+    );
+    assert.strictEqual(airlockChRes.status, 403, 'Non-storage (airlock) channel must be blocked with 403 FORBIDDEN_STREAM_SOURCE');
+    const airlockChJson = (await airlockChRes.json()) as { code?: string };
+    assert.strictEqual(airlockChJson.code, 'FORBIDDEN_STREAM_SOURCE');
+
     // 23.5: Negative oracle guard — unindexed source & inactive storage_channel STILL return 403 FORBIDDEN_STREAM_SOURCE
     const unindexedRes = await worker.fetch(
       new Request('https://teleport.example/api/tma/stream', {
