@@ -6120,6 +6120,190 @@ async function main() {
     assert.equal(listedReqTg.envelope_b64u, undefined);
 
     console.log('[PASS] 19. Club Cards Hardening (expires_at_ms 410 CLUB_CARD_EXPIRED, max_claims 410 CLUB_CARD_MAX_CLAIMS_REACHED, require_telegram 401 TELEGRAM_AUTH_REQUIRED, backwards-compat)');
+
+    // 20.1 require_telegram string "false"/"0" must NOT coerce to true
+    const tokBoolFalse = await makeClaimTok19(920);
+    const createFalseStr = await callWorker('POST', '/api/v1/admin/club-cards/create', {
+      adminSign: true,
+      body: {
+        card_id: 'cc_t20_strfalse',
+        user_hash: 'br_200000000000000000000000000001',
+        claim_token_hash_b64u: tokBoolFalse.hashB64u,
+        envelope_b64u: makeGcm02Envelope(1024, 920),
+        require_telegram: 'false',
+      },
+    });
+    assert.equal(createFalseStr.status, 200);
+    assert.equal(createFalseStr.json.require_telegram, false);
+
+    // 20.2 Idempotent re-claim by the same active device does not consume an extra max_claims slot
+    const tokIdem = await makeClaimTok19(921);
+    const createIdem = await callWorker('POST', '/api/v1/admin/club-cards/create', {
+      adminSign: true,
+      body: {
+        card_id: 'cc_t20_idem01',
+        user_hash: 'br_200000000000000000000000000002',
+        claim_token_hash_b64u: tokIdem.hashB64u,
+        envelope_b64u: makeGcm02Envelope(1024, 921),
+        max_claims: 1,
+      },
+    });
+    assert.equal(createIdem.status, 200);
+    const devIdem = await makeDev19('dev_t20_idem_01', 921);
+    const claimIdem1 = await callWorker('POST', '/api/v1/club-card/claim', {
+      ip: '198.51.100.246',
+      body: {
+        card_id: 'cc_t20_idem01',
+        claim_token_b64u: tokIdem.tokenB64u,
+        device_id: devIdem.deviceId,
+        device_pubkey_b64u: devIdem.kp.publicKeyB64u,
+        enc_pub_key: devIdem.encPub,
+        enc_key_sig_b64u: devIdem.bindSig,
+      },
+    });
+    assert.equal(claimIdem1.status, 200);
+    const claimIdem2 = await callWorker('POST', '/api/v1/club-card/claim', {
+      ip: '198.51.100.246',
+      body: {
+        card_id: 'cc_t20_idem01',
+        claim_token_b64u: tokIdem.tokenB64u,
+        device_id: devIdem.deviceId,
+        device_pubkey_b64u: devIdem.kp.publicKeyB64u,
+        enc_pub_key: devIdem.encPub,
+        enc_key_sig_b64u: devIdem.bindSig,
+      },
+    });
+    assert.equal(claimIdem2.status, 200, 'Idempotent retry from same active device must succeed');
+    const idemRow = sqlite.prepare('SELECT claims_count FROM club_cards WHERE card_id = ?').get('cc_t20_idem01') as { claims_count: number };
+    assert.equal(Number(idemRow.claims_count), 1, 'Idempotent retry must not increment claims_count');
+
+    // 20.3 Shared br_ placeholder (2 active devices + multi-claim card) blocks link-telegram hijack
+    const sharedBrUh = 'br_200000000000000000000000000003';
+    const tokShared = await makeClaimTok19(922);
+    const createShared = await callWorker('POST', '/api/v1/admin/club-cards/create', {
+      adminSign: true,
+      body: {
+        card_id: 'cc_t20_shared01',
+        user_hash: sharedBrUh,
+        claim_token_hash_b64u: tokShared.hashB64u,
+        envelope_b64u: makeGcm02Envelope(1024, 922),
+        max_claims: 0,
+      },
+    });
+    assert.equal(createShared.status, 200);
+    const devShared1 = await makeDev19('dev_t20_shared_01', 922);
+    const devShared2 = await makeDev19('dev_t20_shared_02', 923);
+    const cSh1 = await callWorker('POST', '/api/v1/club-card/claim', {
+      ip: '198.51.100.247',
+      body: {
+        card_id: 'cc_t20_shared01',
+        claim_token_b64u: tokShared.tokenB64u,
+        device_id: devShared1.deviceId,
+        device_pubkey_b64u: devShared1.kp.publicKeyB64u,
+        enc_pub_key: devShared1.encPub,
+        enc_key_sig_b64u: devShared1.bindSig,
+      },
+    });
+    assert.equal(cSh1.status, 200);
+    const cSh2 = await callWorker('POST', '/api/v1/club-card/claim', {
+      ip: '198.51.100.248',
+      body: {
+        card_id: 'cc_t20_shared01',
+        claim_token_b64u: tokShared.tokenB64u,
+        device_id: devShared2.deviceId,
+        device_pubkey_b64u: devShared2.kp.publicKeyB64u,
+        enc_pub_key: devShared2.encPub,
+        enc_key_sig_b64u: devShared2.bindSig,
+      },
+    });
+    assert.equal(cSh2.status, 200);
+    const hijackInit = await buildSignedInitData(
+      AUTH_BOT_TOKEN,
+      { id: 900209901, first_name: 'HijackTry' },
+      Math.floor(Date.now() / 1000)
+    );
+    const hijackBodyObj = { init_data: hijackInit };
+    const hijackBodyRaw = JSON.stringify(hijackBodyObj);
+    const hijackTs = String(Date.now());
+    const hijackBodySha = await sha256Hex(hijackBodyRaw);
+    const hijackSig = await devShared2.kp.sign(
+      `TP_DEV_AUTH_V2\nPOST\n/api/v1/account/link-telegram\n${devShared2.deviceId}\n${hijackTs}\n${hijackBodySha}`
+    );
+    const hijackDevHdrs = {
+      'X-Device-Id': devShared2.deviceId,
+      'X-TP-Timestamp': hijackTs,
+      'X-TP-Body-Sha256': hijackBodySha,
+      'X-TP-Signature': hijackSig,
+    };
+    const hijackRes = await callWorker('POST', '/api/v1/account/link-telegram', {
+      ip: '198.51.100.248',
+      headers: {
+        ...hijackDevHdrs,
+        'X-Telegram-Init-Data': hijackInit,
+      },
+      body: hijackBodyObj,
+    });
+    assert.equal(hijackRes.status, 409, `Shared br_ link-telegram must be blocked (got ${hijackRes.status}: ${hijackRes.text})`);
+    assert.equal(hijackRes.json.error, 'SHARED_PLACEHOLDER_ACCOUNT');
+
+    // 20.4 Prompt A: case-insensitive TG_EXPORT_ allowlist + parity slab 403 + isGuestPass 403 on privileged routes
+    const now20 = Date.now();
+    const vipInit20 = await buildSignedInitData(
+      AUTH_BOT_TOKEN,
+      { id: 900209902, first_name: 'VipPromptA' },
+      Math.floor(now20 / 1000)
+    );
+    const vipUh20 = bytesToB64u(await hmacSha256Bytes(USER_ID_PEPPER, '900209902'));
+    sqlite.prepare(
+      "INSERT OR REPLACE INTO allowed_users (user_hash, role, status, is_vip, started_bots_mask, created_at, updated_at) VALUES (?, 'member', 'active', 1, 1, ?, ?)"
+    ).run(vipUh20, now20, now20);
+    sqlite.prepare(
+      "INSERT OR REPLACE INTO storage_channels (channel_id, role, zone, account_slot, dc_id, msg_count, is_writable, is_active, health_status, fail_count, created_at) VALUES ('-1002000000099', 'storage', 'eu-central', 1, 4, 1, 1, 1, 'healthy', 0, ?)"
+    ).run(now20);
+    sqlite.prepare(
+      "INSERT OR REPLACE INTO slabs (slab_id, role, channel_id, bot_api_message_id, tdlib_message_id, byte_size, slab_root_hex, key_version, active_slots, stripe_id, stripe_pos, updated_at, created_at) VALUES ('a0b1c2d3e4f50123456789abcdef0099', 'parity', '-1002000000099', 88899, 93217357824, 201334784, ?, 1, 192, 'stripe_t20_p', 4, ?, ?)"
+    ).run('b'.repeat(64), now20, now20);
+    const ua20 = 'Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36';
+    const parityUpperRes = await callWorker('POST', '/api/tma/stream', {
+      ip: '198.51.100.249',
+      headers: { Origin: 'https://teleport.example.com', 'User-Agent': ua20, 'X-Telegram-Init-Data': vipInit20 },
+      body: { fileId: 'TG_EXPORT_-1002000000099_88899', title: 'Parity Bypass Attempt' },
+    });
+    assert.equal(parityUpperRes.status, 403, `Uppercase TG_EXPORT_ parity slab must return 403 (got ${parityUpperRes.status}: ${parityUpperRes.text})`);
+    assert.equal(parityUpperRes.json.code, 'FORBIDDEN_STREAM_SOURCE');
+
+    const gpTok20 = 'tpgp_item20_guest_guard_token_1234567890';
+    sqlite.prepare(
+      "INSERT OR REPLACE INTO guest_passes (pass_id, owner_user_hash, token_hash, device_id, label, wrapped_readonly_app_key_b64u, is_revoked, expires_at, created_at) VALUES ('gp_t20_01', ?, ?, '', 'Item20Guest', ?, 0, ?, ?)"
+    ).run(vipUh20, await sha256Hex(gpTok20), bytesToB64u(new Uint8Array(32).fill(0x44)), now20 + 86400000, now20);
+    const gpRed20 = await callWorker('POST', '/api/auth/guest-pass', {
+      ip: '198.51.100.250',
+      body: { pass_token: gpTok20, device_id: 'dev_t20_guest_01' },
+    });
+    assert.equal(gpRed20.status, 200);
+    const gpHdr20 = {
+      Origin: 'https://teleport.example.com',
+      'User-Agent': ua20,
+      'X-Teleport-Session': String(gpRed20.json.session_token),
+      'X-Device-Id': 'dev_t20_guest_01',
+    };
+    const gpTv = await callWorker('POST', '/api/tma/auth/tv-pair/approve', { headers: gpHdr20, body: { code: '123456' } });
+    assert.equal(gpTv.status, 403);
+    assert.equal(gpTv.json.code, 'GUEST_PASS_FORBIDDEN');
+    const gpRep = await callWorker('POST', '/api/tma/reports', { headers: gpHdr20, body: { reason: 'test' } });
+    assert.equal(gpRep.status, 403);
+    assert.equal(gpRep.json.code, 'GUEST_PASS_FORBIDDEN');
+    const gpAsq = await callWorker('GET', '/api/tma/anti-spam-queue', { headers: gpHdr20 });
+    assert.equal(gpAsq.status, 403);
+    assert.equal(gpAsq.json.code, 'GUEST_PASS_FORBIDDEN');
+    const gpSet = await callWorker('POST', '/api/tma/settings', {
+      headers: gpHdr20,
+      body: { action: 'save_delivery_config', deliveryConfig: { targetMode: 'dm' } },
+    });
+    assert.equal(gpSet.status, 403);
+    assert.equal(gpSet.json.code, 'GUEST_PASS_FORBIDDEN');
+
+    console.log('[PASS] 20. Post-Audit Fixes (Prompt A TG_EXPORT_ & parity & guest-pass 403, Club Card string-bool/idempotency, shared br_ hijack block)');
   }
 
   console.log('\nALL TELEPORT V1.4-FINAL + K2–K6 WORKER-GUARDS & CHAOS TESTS PASSED');

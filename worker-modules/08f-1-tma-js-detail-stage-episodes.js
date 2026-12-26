@@ -2614,36 +2614,44 @@
         return clean;
       }
 
-      function persistDeliveryPreferencesLocalClient(prefsObj) {
-        const cleanToken = String(prefsObj && prefsObj.customBotToken ? prefsObj.customBotToken : "").trim();
-        _tpCachedCustomBotTokenPlain = cleanToken;
-        const mutGen = ++_tpCustomBotTokenMutationGen;
-
+      function persistDeliveryPreferencesLocalClient(prefsObj, options = {}) {
+        const opts = (options && typeof options === "object") ? options : {};
+        const hasExplicitTokenField = Boolean(opts.explicitToken === true);
         let prevStored = {};
         try {
           const prevRaw = localStorage.getItem(TP_DELIVERY_PREFS_STORAGE_KEY);
           if (prevRaw) prevStored = JSON.parse(prevRaw) || {};
         } catch (_e) {}
 
+        const hadEncryptedBackup = Boolean(prevStored && prevStored.custom_bot_token_v === 2 && prevStored.has_custom_bot_token === true);
+        const cleanToken = String(prefsObj && prefsObj.customBotToken ? prefsObj.customBotToken : "").trim();
+        const preservePendingEncryptedToken = Boolean(!cleanToken && !hasExplicitTokenField && hadEncryptedBackup && !_tpCachedCustomBotTokenPlain);
+        if (!preservePendingEncryptedToken) {
+          _tpCachedCustomBotTokenPlain = cleanToken;
+        }
+        const mutGen = ++_tpCustomBotTokenMutationGen;
+
         const baseRecord = stripDeliveryPrefsEncMetaClient(prefsObj || {});
         // Niemals Klartext-customBotToken in localStorage schreiben
         delete baseRecord.customBotToken;
-        if (cleanToken) {
-          if (prevStored && prevStored.custom_bot_token_v === 2 && prevStored.has_custom_bot_token === true) {
-            baseRecord.custom_bot_token_v = 2;
-            baseRecord.has_custom_bot_token = true;
-            if (prevStored.custom_bot_token_enc_alg) baseRecord.custom_bot_token_enc_alg = prevStored.custom_bot_token_enc_alg;
-            if (prevStored.custom_bot_token_key_mode) baseRecord.custom_bot_token_key_mode = prevStored.custom_bot_token_key_mode;
-            if (prevStored.custom_bot_token_secure_storage) baseRecord.custom_bot_token_secure_storage = true;
-            if (prevStored.custom_bot_token_device_storage) baseRecord.custom_bot_token_device_storage = true;
-            if (typeof prevStored.encrypted_custom_bot_token_b64u === "string" && prevStored.encrypted_custom_bot_token_b64u) {
-              baseRecord.encrypted_custom_bot_token_b64u = prevStored.encrypted_custom_bot_token_b64u;
-            }
+        if (preservePendingEncryptedToken) {
+          baseRecord.custom_bot_token_v = 2;
+          baseRecord.has_custom_bot_token = true;
+          if (prevStored.custom_bot_token_enc_alg) baseRecord.custom_bot_token_enc_alg = prevStored.custom_bot_token_enc_alg;
+          if (prevStored.custom_bot_token_key_mode) baseRecord.custom_bot_token_key_mode = prevStored.custom_bot_token_key_mode;
+          if (prevStored.custom_bot_token_secure_storage) baseRecord.custom_bot_token_secure_storage = true;
+          if (prevStored.custom_bot_token_device_storage) baseRecord.custom_bot_token_device_storage = true;
+          if (typeof prevStored.encrypted_custom_bot_token_b64u === "string" && prevStored.encrypted_custom_bot_token_b64u) {
+            baseRecord.encrypted_custom_bot_token_b64u = prevStored.encrypted_custom_bot_token_b64u;
           }
         }
         try {
           localStorage.setItem(TP_DELIVERY_PREFS_STORAGE_KEY, JSON.stringify(baseRecord));
         } catch (_e) {}
+
+        if (preservePendingEncryptedToken) {
+          return;
+        }
 
         if (!cleanToken) {
           if (typeof tgSecureStorageRemoveClient === "function") {
@@ -2658,7 +2666,17 @@
         (async () => {
           try {
             const enc = await encryptCustomBotTokenEnvelopeClient(cleanToken);
-            if (!enc || !enc.cipherB64u || mutGen !== _tpCustomBotTokenMutationGen) return;
+            if (mutGen !== _tpCustomBotTokenMutationGen) return;
+            if (!enc || !enc.cipherB64u) {
+              // Verschlüsselung fehlgeschlagen: alten Ciphertext niemals still behalten
+              if (typeof tgSecureStorageRemoveClient === "function") {
+                await tgSecureStorageRemoveClient(TP_CUSTOM_BOT_TOKEN_SECURE_STORAGE_KEY).catch(() => {});
+              }
+              if (typeof tgDeviceStorageRemoveClient === "function") {
+                await tgDeviceStorageRemoveClient(TP_CUSTOM_BOT_TOKEN_SECURE_STORAGE_KEY).catch(() => {});
+              }
+              return;
+            }
             const storedInSecureStorage = typeof tgSecureStorageSetClient === "function"
               ? await tgSecureStorageSetClient(TP_CUSTOM_BOT_TOKEN_SECURE_STORAGE_KEY, enc.cipherB64u)
               : false;
@@ -2687,6 +2705,9 @@
               }
             } else if (storedInDeviceStorage) {
               nextStored.custom_bot_token_device_storage = true;
+              if (typeof tgSecureStorageRemoveClient === "function") {
+                await tgSecureStorageRemoveClient(TP_CUSTOM_BOT_TOKEN_SECURE_STORAGE_KEY).catch(() => {});
+              }
             } else {
               nextStored.encrypted_custom_bot_token_b64u = enc.cipherB64u;
             }
@@ -2697,7 +2718,16 @@
             if (enc.keyMode === "idb_non_extractable" && typeof cleanupLegacyVaultSeedIfSafeClient === "function") {
               cleanupLegacyVaultSeedIfSafeClient();
             }
-          } catch (_e) {}
+          } catch (_e) {
+            if (mutGen === _tpCustomBotTokenMutationGen) {
+              if (typeof tgSecureStorageRemoveClient === "function") {
+                tgSecureStorageRemoveClient(TP_CUSTOM_BOT_TOKEN_SECURE_STORAGE_KEY).catch(() => {});
+              }
+              if (typeof tgDeviceStorageRemoveClient === "function") {
+                tgDeviceStorageRemoveClient(TP_CUSTOM_BOT_TOKEN_SECURE_STORAGE_KEY).catch(() => {});
+              }
+            }
+          }
         })();
       }
 
@@ -2845,8 +2875,9 @@
       }
 
       function saveDeliveryPreferencesClient(partial, syncServer = true, debounceMs = 0) {
+        const hasExplicitToken = Boolean(partial && Object.prototype.hasOwnProperty.call(partial, "customBotToken"));
         const next = { ...getDeliveryPreferencesClient(), ...partial };
-        persistDeliveryPreferencesLocalClient(next);
+        persistDeliveryPreferencesLocalClient(next, { explicitToken: hasExplicitToken });
         if (!state.settings) state.settings = {};
         state.settings.deliveryConfig = next;
         const isLocalZeroWorker = Boolean(

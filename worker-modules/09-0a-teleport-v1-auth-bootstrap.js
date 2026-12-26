@@ -2408,12 +2408,27 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
     if (typeof countD1Subrequest === "function") countD1Subrequest();
     const quotaRow = await rawDb
       .prepare(
-        "SELECT (SELECT COUNT(1) FROM user_devices WHERE user_hash = ?1 AND revoked_at IS NULL) AS target_active, (SELECT COUNT(1) FROM user_devices WHERE user_hash = ?2 AND revoked_at IS NULL AND device_id NOT IN (SELECT device_id FROM user_devices WHERE user_hash = ?1 AND revoked_at IS NULL)) AS incoming_active"
+        "SELECT (SELECT COUNT(1) FROM user_devices WHERE user_hash = ?1 AND revoked_at IS NULL) AS target_active, (SELECT COUNT(1) FROM user_devices WHERE user_hash = ?2 AND revoked_at IS NULL AND device_id NOT IN (SELECT device_id FROM user_devices WHERE user_hash = ?1 AND revoked_at IS NULL)) AS incoming_active, (SELECT COUNT(1) FROM club_cards WHERE user_hash = ?2 AND status = 'active' AND (max_claims = 0 OR max_claims > 1)) AS multi_claim_cards, (SELECT COUNT(1) FROM user_devices WHERE user_hash = ?2 AND revoked_at IS NULL AND device_id != ?3) AS other_br_devices"
       )
-      .bind(tgUserHash, brUserHash)
+      .bind(tgUserHash, brUserHash, deviceId)
       .first();
     const targetActiveCnt = Number(quotaRow?.target_active || 0);
     const incomingActiveCnt = Number(quotaRow?.incoming_active || 0);
+    const otherBrDevicesCnt = Number(quotaRow?.other_br_devices || 0);
+    const multiClaimCardsCnt = Number(quotaRow?.multi_claim_cards || 0);
+    if (otherBrDevicesCnt > 0 && multiClaimCardsCnt > 0) {
+      return tpV1JsonResponse(
+        request,
+        url,
+        env,
+        {
+          ok: false,
+          error: "SHARED_PLACEHOLDER_ACCOUNT",
+          message: "Dieses Platzhalter-Konto wird von mehreren Geräten über eine geteilte Clubkarte genutzt und kann nicht von einem einzelnen Gerät übernommen werden.",
+        },
+        409
+      );
+    }
     if (targetActiveCnt + incomingActiveCnt > TP_V1_MAX_ACTIVE_DEVICES) {
       return tpV1JsonResponse(
         request,
@@ -2449,7 +2464,7 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
         ),
       rawDb
         .prepare(
-          "UPDATE user_devices SET user_hash = ?1, last_seen_at = CASE WHEN device_id = ?3 THEN ?4 ELSE last_seen_at END WHERE user_hash = ?2 AND EXISTS (SELECT 1 FROM allowed_users WHERE user_hash = ?1 AND status = 'active') AND EXISTS (SELECT 1 FROM allowed_users WHERE user_hash = ?2 AND status = 'active') AND EXISTS (SELECT 1 FROM user_devices WHERE user_hash = ?2 AND device_id = ?3 AND revoked_at IS NULL) AND NOT EXISTS (SELECT 1 FROM device_revocations WHERE device_id = ?3) AND ((SELECT COUNT(1) FROM user_devices WHERE user_hash = ?1 AND revoked_at IS NULL) + (SELECT COUNT(1) FROM user_devices WHERE user_hash = ?2 AND revoked_at IS NULL AND device_id NOT IN (SELECT device_id FROM user_devices WHERE user_hash = ?1 AND revoked_at IS NULL))) <= ?5"
+          "UPDATE user_devices SET user_hash = ?1, last_seen_at = CASE WHEN device_id = ?3 THEN ?4 ELSE last_seen_at END WHERE user_hash = ?2 AND EXISTS (SELECT 1 FROM allowed_users WHERE user_hash = ?1 AND status = 'active') AND EXISTS (SELECT 1 FROM allowed_users WHERE user_hash = ?2 AND status = 'active') AND EXISTS (SELECT 1 FROM user_devices WHERE user_hash = ?2 AND device_id = ?3 AND revoked_at IS NULL) AND NOT EXISTS (SELECT 1 FROM device_revocations WHERE device_id = ?3) AND NOT (EXISTS (SELECT 1 FROM user_devices WHERE user_hash = ?2 AND revoked_at IS NULL AND device_id != ?3) AND EXISTS (SELECT 1 FROM club_cards WHERE user_hash = ?2 AND status = 'active' AND (max_claims = 0 OR max_claims > 1))) AND ((SELECT COUNT(1) FROM user_devices WHERE user_hash = ?1 AND revoked_at IS NULL) + (SELECT COUNT(1) FROM user_devices WHERE user_hash = ?2 AND revoked_at IS NULL AND device_id NOT IN (SELECT device_id FROM user_devices WHERE user_hash = ?1 AND revoked_at IS NULL))) <= ?5"
         )
         .bind(tgUserHash, brUserHash, deviceId, now, TP_V1_MAX_ACTIVE_DEVICES),
       rawDb

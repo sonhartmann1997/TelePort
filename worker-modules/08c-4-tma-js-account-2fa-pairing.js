@@ -382,6 +382,16 @@
             cleanupTasks.push(Promise.resolve(window.TelePortCatalog.clearUserSessionState()).catch(() => {}));
           } catch (_e) {}
         }
+        if (typeof saveV1PreparedBatchesToIdbClient === "function") {
+          try {
+            cleanupTasks.push(Promise.resolve(saveV1PreparedBatchesToIdbClient(null)).catch(() => {}));
+          } catch (_e) {}
+        }
+        try {
+          if (typeof navigator !== "undefined" && navigator.serviceWorker && navigator.serviceWorker.controller) {
+            navigator.serviceWorker.controller.postMessage({ type: "TP_CLEAR_ALL_STREAMS" });
+          }
+        } catch (_e) {}
 
         if (typeof rerenderMountedTgApiCredsCardsClient === "function") {
           try { rerenderMountedTgApiCredsCardsClient(); } catch (_e) {}

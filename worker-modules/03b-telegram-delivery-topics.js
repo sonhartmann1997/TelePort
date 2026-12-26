@@ -578,6 +578,10 @@
                 }
                 return { ok: false, _throttled429: true, retryAfter: retrySec };
               }
+              if (res.status === 403) {
+                const err403Thread = await res.json().catch(() => ({}));
+                return { ok: false, guestOrBlocked: true, status: 403, error: String(err403Thread?.description || "Forbidden") };
+              }
               if (!res.ok) {
                 errJson = await res.json().catch(() => null);
                 errDesc = String(errJson?.description || "");
@@ -613,6 +617,10 @@
                   }
                   return { ok: false, _throttled429: true, retryAfter: retrySec };
                 }
+                if (res.status === 403) {
+                  const err403Plain = await res.json().catch(() => ({}));
+                  return { ok: false, guestOrBlocked: true, status: 403, error: String(err403Plain?.description || "Forbidden") };
+                }
               } else {
                 cancelResponseBody(res);
                 return null;
@@ -620,6 +628,10 @@
             }
           }
           if (!res.ok) {
+            if (res.status === 403) {
+              const err403Final = await res.json().catch(() => ({}));
+              return { ok: false, guestOrBlocked: true, status: 403, error: String(err403Final?.description || "Forbidden") };
+            }
             cancelResponseBody(res);
             return null;
           }
@@ -1051,6 +1063,17 @@
                 registerAntiSpam429FloodWait(retryAfter, targetChatId, activeToken);
                 return { ok: false, throttled429: true, retryAfter, copiedCount: copiedIds.length, messageIds: copiedIds, error: `Telegram 429 (${retryAfter}s)` };
               }
+              if (res.status === 403) {
+                const err403Batch = await res.json().catch(() => ({}));
+                return {
+                  ok: false,
+                  guestOrBlocked: true,
+                  status: 403,
+                  copiedCount: copiedIds.length,
+                  messageIds: copiedIds,
+                  error: String(err403Batch?.description || "Forbidden")
+                };
+              }
               let json = await res.json().catch(() => ({}));
               if (!res.ok && res.status === 400 && threadId && isTelegramThreadNotFoundError(String(json?.description || ""))) {
                 clearActiveChatThreadId(targetChatId);
@@ -1070,6 +1093,33 @@
                   registerAntiSpam429FloodWait(retryAfter, targetChatId, activeToken);
                   return { ok: false, throttled429: true, retryAfter, copiedCount: copiedIds.length, messageIds: copiedIds, error: `Telegram 429 (${retryAfter}s)` };
                 }
+                if (res.status === 403) {
+                  const err403Retry = await res.json().catch(() => ({}));
+                  return { ok: false, guestOrBlocked: true, status: 403, copiedCount: copiedIds.length, messageIds: copiedIds, error: String(err403Retry?.description || "Forbidden") };
+                }
+                json = await res.json().catch(() => ({}));
+              }
+              if (!res.ok && res.status === 400 && isTelegramParseOrEntityError(String(json?.description || ""))) {
+                const plainSingle = { ...singlePayload, caption: stripTelegramMarkupToPlainText(prepared.text || "", 1020) };
+                delete plainSingle.parse_mode;
+                if (threadId) plainSingle.message_thread_id = threadId;
+                else delete plainSingle.message_thread_id;
+                res = await fetchWithTimeout(`${apiBase}/copyMessage`, {
+                  method: "POST",
+                  headers: { "Content-Type": "application/json" },
+                  body: JSON.stringify(plainSingle),
+                  _criticalSubrequest: true
+                }, 10000);
+                if (res.status === 429) {
+                  const err429Plain = await res.json().catch(() => ({}));
+                  const retryAfter = Number(err429Plain?.parameters?.retry_after) || 5;
+                  registerAntiSpam429FloodWait(retryAfter, targetChatId, activeToken);
+                  return { ok: false, throttled429: true, retryAfter, copiedCount: copiedIds.length, messageIds: copiedIds, error: `Telegram 429 (${retryAfter}s)` };
+                }
+                if (res.status === 403) {
+                  const err403Plain = await res.json().catch(() => ({}));
+                  return { ok: false, guestOrBlocked: true, status: 403, copiedCount: copiedIds.length, messageIds: copiedIds, error: String(err403Plain?.description || "Forbidden") };
+                }
                 json = await res.json().catch(() => ({}));
               }
               if (res.ok && json?.ok && json?.result?.message_id) {
@@ -1078,6 +1128,7 @@
               } else {
                 return {
                   ok: false,
+                  guestOrBlocked: res.status === 403,
                   status: res.status,
                   copiedCount: copiedIds.length,
                   messageIds: copiedIds,
@@ -1224,6 +1275,11 @@
               return null;
             }
 
+            if (copyRes.status === 403) {
+              const err403Copy = await copyRes.json().catch(() => ({}));
+              return { ok: false, guestOrBlocked: true, status: 403, error: String(err403Copy?.description || "Forbidden") };
+            }
+
             if (!copyRes.ok) {
               const copyErrJson = await copyRes.json().catch(() => null);
               const copyErrDesc = String(copyErrJson?.description || "");
@@ -1243,6 +1299,10 @@
                   const err429CopyThread = await copyRes.json().catch(() => ({}));
                   registerAntiSpam429FloodWait(Number(err429CopyThread?.parameters?.retry_after) || 5, targetChatId, activeToken);
                   return null;
+                }
+                if (copyRes.status === 403) {
+                  const err403CopyThread = await copyRes.json().catch(() => ({}));
+                  return { ok: false, guestOrBlocked: true, status: 403, error: String(err403CopyThread?.description || "Forbidden") };
                 }
               }
             }
@@ -1268,6 +1328,10 @@
                 const err429Copy2 = await copyRes.json().catch(() => ({}));
                 registerAntiSpam429FloodWait(Number(err429Copy2?.parameters?.retry_after) || 5, targetChatId, activeToken);
                 return null;
+              }
+              if (copyRes.status === 403) {
+                const err403Copy2 = await copyRes.json().catch(() => ({}));
+                return { ok: false, guestOrBlocked: true, status: 403, error: String(err403Copy2?.description || "Forbidden") };
               }
             }
 
@@ -1410,6 +1474,10 @@
             registerAntiSpam429FloodWait(retrySec, targetChatId, activeToken);
             return null;
           }
+          if (res.status === 403) {
+            const err403Vid = await res.json().catch(() => ({}));
+            return { ok: false, guestOrBlocked: true, status: 403, error: String(err403Vid?.description || "Forbidden") };
+          }
           if (!res.ok && threadId) {
             const vidErrJson = await res.json().catch(() => null);
             const vidErrDesc = String(vidErrJson?.description || "");
@@ -1429,6 +1497,10 @@
                 registerAntiSpam429FloodWait(Number(err429ThreadVid?.parameters?.retry_after) || 5, targetChatId, activeToken);
                 return null;
               }
+              if (res.status === 403) {
+                const err403ThreadVid = await res.json().catch(() => ({}));
+                return { ok: false, guestOrBlocked: true, status: 403, error: String(err403ThreadVid?.description || "Forbidden") };
+              }
             }
           }
           // Falls Telegram das Cover-Bild ablehnt (z. B. temporärer Fetch-Fehler bei Bild-URL), versuche sendVideo ohne cover
@@ -1447,6 +1519,10 @@
               const err429Retry = await res.json().catch(() => ({}));
               registerAntiSpam429FloodWait(Number(err429Retry?.parameters?.retry_after) || 5, targetChatId, activeToken);
               return null;
+            }
+            if (res.status === 403) {
+              const err403VidRetry = await res.json().catch(() => ({}));
+              return { ok: false, guestOrBlocked: true, status: 403, error: String(err403VidRetry?.description || "Forbidden") };
             }
           }
           if (!res.ok) {
@@ -1469,6 +1545,10 @@
               const err429Doc = await res.json().catch(() => ({}));
               registerAntiSpam429FloodWait(Number(err429Doc?.parameters?.retry_after) || 5, targetChatId, activeToken);
               return null;
+            }
+            if (res.status === 403) {
+              const err403Doc = await res.json().catch(() => ({}));
+              return { ok: false, guestOrBlocked: true, status: 403, error: String(err403Doc?.description || "Forbidden") };
             }
           }
           if (!res.ok) {

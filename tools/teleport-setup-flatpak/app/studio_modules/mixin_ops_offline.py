@@ -1254,15 +1254,25 @@ class OpsOfflineMixin:
         need_refresh = False
         with keys_lock:
             age = now_mono - float(getattr(self, "_lan_keys_loaded_at", 0.0))
-            if age >= _LAN_KEYS_TTL_SEC and not getattr(self, "_lan_keys_refreshing", False):
+            next_retry_at = float(getattr(self, "_lan_keys_next_retry_at", 0.0))
+            if (
+                age >= _LAN_KEYS_TTL_SEC
+                and now_mono >= next_retry_at
+                and not getattr(self, "_lan_keys_refreshing", False)
+            ):
                 self._lan_keys_refreshing = True
                 need_refresh = True
         if need_refresh:
+            reloaded = None
             try:
-                self._reload_lan_allowed_keys(repo_dir, vault_dir, worker_url, quiet=True)
+                reloaded = self._reload_lan_allowed_keys(repo_dir, vault_dir, worker_url, quiet=True)
             finally:
                 with keys_lock:
                     self._lan_keys_refreshing = False
+                    if reloaded is None:
+                        self._lan_keys_next_retry_at = time.monotonic() + 15.0
+                    else:
+                        self._lan_keys_next_retry_at = 0.0
         with keys_lock:
             age_after = time.monotonic() - float(getattr(self, "_lan_keys_loaded_at", 0.0))
             if age_after > _LAN_KEYS_MAX_STALE_SEC:

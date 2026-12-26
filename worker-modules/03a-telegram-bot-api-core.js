@@ -1268,7 +1268,23 @@
               }
             }
             if (deferredSingleJobIds.length > 0) {
-              const nextWakeAt = Date.now() + ANTI_SPAM_LIMITS.SINGLE_CHAT_MIN_INTERVAL_MS;
+              const nowWakeMs = Date.now();
+              const deferredSet = new Set(deferredSingleJobIds);
+              let minScopedFloodWake = Infinity;
+              for (const qJob of dueJobs) {
+                if (!qJob || !deferredSet.has(String(qJob.id))) continue;
+                const qTok = getBotToken(env, qJob.customBotToken);
+                const qChat = String(qJob.chatId || "").trim();
+                const qFlood = getAntiSpamFloodWaitUntil(qTok, qChat, nowWakeMs);
+                if (qFlood > nowWakeMs && qFlood < minScopedFloodWake) {
+                  minScopedFloodWake = qFlood;
+                }
+              }
+              const maxWakeMs = nowWakeMs + ANTI_SPAM_LIMITS.MAX_RETRY_AFTER_SEC * 1000;
+              const defaultWakeMs = nowWakeMs + ANTI_SPAM_LIMITS.SINGLE_CHAT_MIN_INTERVAL_MS;
+              const nextWakeAt = Number.isFinite(minScopedFloodWake)
+                ? Math.min(maxWakeMs, Math.max(defaultWakeMs, minScopedFloodWake))
+                : defaultWakeMs;
               const DEF_CHUNK = 80;
               for (let off = 0; off < deferredSingleJobIds.length; off += DEF_CHUNK) {
                 const part = deferredSingleJobIds.slice(off, off + DEF_CHUNK);
@@ -2454,14 +2470,33 @@
           source: "forbidden_target"
         };
       }
-      if (typeof isHistorySystemBlockedChat === "function" && await isHistorySystemBlockedChat(env, cleanTargetChat)) {
+      const isBlockedHistory = typeof isHistorySystemBlockedChat === "function" && await isHistorySystemBlockedChat(env, cleanTargetChat);
+      const airlockId = String(env?.AIRLOCK_CHAT_ID || "").trim();
+      const beaconId = String(env?.BEACON_CHAT_ID || "").trim();
+      let isInternalTopicTarget = Boolean(
+        isBlockedHistory ||
+        (airlockId && cleanTargetChat === airlockId) ||
+        (beaconId && cleanTargetChat === beaconId) ||
+        (typeof tpV1GetConfiguredStorageChannelAllowlist === "function" &&
+          tpV1GetConfiguredStorageChannelAllowlist(env).has(cleanTargetChat))
+      );
+      if (!isInternalTopicTarget && typeof ensureD1Schema === "function") {
+        try {
+          const _tDb = await ensureD1Schema(env);
+          if (_tDb) {
+            const _tRow = await _tDb.prepare("SELECT 1 AS ok FROM storage_channels WHERE channel_id = ?1 LIMIT 1").bind(cleanTargetChat).first();
+            if (_tRow) isInternalTopicTarget = true;
+          }
+        } catch (_tErr) {}
+      }
+      if (isInternalTopicTarget) {
         return {
           topicId: "",
           topicName: desc.topicName,
           topicKey: desc.topicKey,
           mode,
           autoCreated: false,
-          fallbackReason: "Ziel-Chat ist als System-/Archiv-Kanal geschützt",
+          fallbackReason: "Ziel-Chat ist als System-/Speicher-/Archiv-Kanal geschützt",
           source: "blocked_target"
         };
       }
