@@ -1196,7 +1196,7 @@ class VipKeysMixin:
                 pub_short = str(parsed.get("admin_escrow_x25519_pubkey") or "")[:18]
             except Exception:
                 pass
-            GLib.idle_add(self._refresh_keys_status)
+            GLib.idle_add(self._refresh_autofill_status)
             if created:
                 return True, f"Treuhänder-Schlüssel (X25519) neu angelegt ({pub_short}…) — bitte Tresor-Backup aktualisieren!"
             return True, f"Treuhänder-Schlüssel bereits vorhanden & geprüft ({pub_short}…)."
