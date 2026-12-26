@@ -265,12 +265,16 @@ export async function mergeCatalogFiles(opts: MergeCatalogOptions): Promise<Merg
     }
   }
 
-  fs.mkdirSync(path.dirname(outputPath), { recursive: true });
+  fs.mkdirSync(path.dirname(outputPath), { recursive: true, mode: 0o700 });
   const tmpPath = path.join(
     path.dirname(outputPath),
     `.${path.basename(outputPath)}.tmp.${process.pid}.${crypto.randomBytes(6).toString('hex')}`
   );
   const outStream = fs.createWriteStream(tmpPath, { encoding: 'utf8', flags: 'wx', mode: 0o600 });
+  let streamError: Error | null = null;
+  outStream.on('error', (err) => {
+    streamError = err instanceof Error ? err : new Error(String(err));
+  });
 
   let mergedSourceEntries = 0;
   try {
@@ -306,8 +310,12 @@ export async function mergeCatalogFiles(opts: MergeCatalogOptions): Promise<Merg
       );
     }
     await new Promise<void>((resolve, reject) => {
-      outStream.on('error', reject);
-      outStream.end(() => resolve());
+      if (streamError) {
+        reject(streamError);
+        return;
+      }
+      outStream.once('error', reject);
+      outStream.end(() => (streamError ? reject(streamError) : resolve()));
     });
     fs.renameSync(tmpPath, outputPath);
   } catch (err) {

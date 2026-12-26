@@ -167,14 +167,38 @@ class ImportR2Mixin:
         if show_toast:
             self.show_toast("Upload-Timer (inkl. Hintergrund-Timer) abgebrochen.")
 
-    def _register_systemd_upload_timer(self, target_ms: int, bypass_quota_cap: bool) -> bool:
-        repo_dir = self.repo_dir_row.get_text().strip()
-        db_name = self.db_name_row.get_text().strip()
-        input_file = self.import_input_row.get_text().strip()
-        ak = self.app_key_file_row.get_text().strip()
-        chunks_dir = self.chunks_dir_row.get_text().strip()
-        backup_dir = self.backup_dir_row.get_text().strip()
-        state_file = self.cfg.get("state_file", "")
+    def _register_systemd_upload_timer(
+        self, target_ms: int, bypass_quota_cap: bool, snap: Optional[Dict[str, object]] = None
+    ) -> bool:
+        if snap is None:
+            snap = {
+                "repo_dir": self.repo_dir_row.get_text().strip(),
+                "db_name": self.db_name_row.get_text().strip(),
+                "input_file": self.import_input_row.get_text().strip(),
+                "ak": self.app_key_file_row.get_text().strip(),
+                "chunks_dir": self.chunks_dir_row.get_text().strip(),
+                "backup_dir": self.backup_dir_row.get_text().strip(),
+                "state_file": self.cfg.get("state_file", ""),
+                "delta_mode": bool(self.delta_mode_switch.get_active()),
+                "pack_seasons": bool(
+                    getattr(self, "pack_seasons_switch", None) and self.pack_seasons_switch.get_active()
+                ),
+                "has_pack_seasons": bool(getattr(self, "pack_seasons_switch", None)),
+                "prune_missing": bool(
+                    getattr(self, "prune_missing_switch", None) and self.prune_missing_switch.get_active()
+                ),
+                "map_invalid_ids": bool(self.map_invalid_ids_switch.get_active()),
+                "d1_quota_guard": bool(
+                    getattr(self, "d1_quota_guard_switch", None) and self.d1_quota_guard_switch.get_active()
+                ),
+            }
+        repo_dir = str(snap["repo_dir"])
+        db_name = str(snap["db_name"])
+        input_file = str(snap["input_file"])
+        ak = str(snap["ak"])
+        chunks_dir = str(snap["chunks_dir"])
+        backup_dir = str(snap["backup_dir"])
+        state_file = str(snap["state_file"])
         if not repo_dir or not os.path.isdir(repo_dir):
             return False
         # Format local calendar timestamp for systemd-run --on-calendar
@@ -199,15 +223,15 @@ class ImportR2Mixin:
         ]
         if state_file:
             argv.extend(["--state-file", state_file])
-        if not self.delta_mode_switch.get_active():
+        if not snap["delta_mode"]:
             argv.append("--no-delta")
-        if getattr(self, "pack_seasons_switch", None) and not self.pack_seasons_switch.get_active():
+        if snap["has_pack_seasons"] and not snap["pack_seasons"]:
             argv.append("--no-pack-seasons")
-        if getattr(self, "prune_missing_switch", None) and self.prune_missing_switch.get_active():
+        if snap["prune_missing"]:
             argv.append("--prune-missing")
-        if self.map_invalid_ids_switch.get_active():
+        if snap["map_invalid_ids"]:
             argv.append("--map-invalid-ids")
-        if (not bypass_quota_cap) and getattr(self, "d1_quota_guard_switch", None) and self.d1_quota_guard_switch.get_active():
+        if (not bypass_quota_cap) and snap["d1_quota_guard"]:
             argv.extend(["--max-daily-writes", "85000"])
         rc, _ = self._exec_quiet_host(argv, repo_dir, timeout=10)
         return rc == 0
@@ -223,9 +247,32 @@ class ImportR2Mixin:
         self._upload_resume_bypass_quota_cap = bool(bypass_quota_cap)
         self._upload_resume_systemd_active = False
 
+        # Snapshot all GTK4 widget values on the main thread before spawning the background thread!
+        widget_snap: Dict[str, object] = {
+            "repo_dir": self.repo_dir_row.get_text().strip(),
+            "db_name": self.db_name_row.get_text().strip(),
+            "input_file": self.import_input_row.get_text().strip(),
+            "ak": self.app_key_file_row.get_text().strip(),
+            "chunks_dir": self.chunks_dir_row.get_text().strip(),
+            "backup_dir": self.backup_dir_row.get_text().strip(),
+            "state_file": self.cfg.get("state_file", ""),
+            "delta_mode": bool(self.delta_mode_switch.get_active()),
+            "has_pack_seasons": bool(getattr(self, "pack_seasons_switch", None)),
+            "pack_seasons": bool(
+                getattr(self, "pack_seasons_switch", None) and self.pack_seasons_switch.get_active()
+            ),
+            "prune_missing": bool(
+                getattr(self, "prune_missing_switch", None) and self.prune_missing_switch.get_active()
+            ),
+            "map_invalid_ids": bool(self.map_invalid_ids_switch.get_active()),
+            "d1_quota_guard": bool(
+                getattr(self, "d1_quota_guard_switch", None) and self.d1_quota_guard_switch.get_active()
+            ),
+        }
+
         # Register persistent systemd --user timer on host so upload runs even if Flatpak is closed!
         def _reg_bg() -> None:
-            ok = self._register_systemd_upload_timer(target_ms, bypass_quota_cap)
+            ok = self._register_systemd_upload_timer(target_ms, bypass_quota_cap, snap=widget_snap)
             self._upload_resume_systemd_active = ok
         threading.Thread(target=_reg_bg, daemon=True).start()
 

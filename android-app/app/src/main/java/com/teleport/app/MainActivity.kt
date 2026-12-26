@@ -3751,6 +3751,8 @@ class MainActivity : Activity() {
                             .put("httpStatus", resp.statusCode)
                             .put("error", parsed?.optString("error", "HTTP_${resp.statusCode}") ?: "HTTP_${resp.statusCode}")
                     }
+                } catch (cancelErr: kotlinx.coroutines.CancellationException) {
+                    throw cancelErr
                 } catch (e: Exception) {
                     JSONObject()
                         .put("ok", false)

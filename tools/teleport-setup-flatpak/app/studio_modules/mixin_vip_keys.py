@@ -1147,6 +1147,8 @@ class VipKeysMixin:
                     argv.extend(["--max-claims", str(max_claims)])
                 if require_tg:
                     argv.append("--require-telegram")
+                elif not tg_val:
+                    argv.append("--allow-unbound-browser")
                 if r2_url.startswith("https://"):
                     argv.extend(["--r2-url", r2_url])
                 rc, out = self._exec_sync_host(argv, repo_dir, log_output=False)

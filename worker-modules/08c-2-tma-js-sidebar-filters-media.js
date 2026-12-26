@@ -477,7 +477,15 @@
             const parsedNative = JSON.parse(rawNativeRes || "{}");
             if (parsedNative && parsedNative.ok) {
               if (parsedNative.async && parsedNative.wish_id) {
-                window.__tpPendingNativeWish = { wishId: parsedNative.wish_id, query: cleanQuery, btnEl };
+                const _wMap = (window.__tpPendingNativeWishes instanceof Map)
+                  ? window.__tpPendingNativeWishes
+                  : (window.__tpPendingNativeWishes = new Map());
+                _wMap.set(String(parsedNative.wish_id), {
+                  wishId: String(parsedNative.wish_id),
+                  query: cleanQuery,
+                  btnEl,
+                  prevLabel: btnEl ? btnEl.textContent : ""
+                });
                 return parsedNative;
               }
               if (btnEl) {
@@ -1030,9 +1038,13 @@
           try {
             window.dispatchEvent(new CustomEvent("tp:native-wish-result", { detail: parsed || {} }));
           } catch (_e) {}
-          const pending = window.__tpPendingNativeWish;
-          if (pending && (!parsed || !parsed.wish_id || parsed.wish_id === pending.wishId)) {
-            window.__tpPendingNativeWish = null;
+          const _wMap = (window.__tpPendingNativeWishes instanceof Map) ? window.__tpPendingNativeWishes : null;
+          const _resWishId = (parsed && parsed.wish_id) ? String(parsed.wish_id) : "";
+          const pending = (_wMap && _resWishId && _wMap.has(_resWishId))
+            ? _wMap.get(_resWishId)
+            : ((_wMap && _wMap.size === 1 && !_resWishId) ? Array.from(_wMap.values())[0] : null);
+          if (pending) {
+            if (_wMap) _wMap.delete(pending.wishId);
             if (parsed && parsed.ok) {
               if (pending.btnEl) {
                 pending.btnEl.disabled = true;
@@ -1047,6 +1059,7 @@
                   tpSetButtonBusyClient(pending.btnEl, false);
                 } else {
                   pending.btnEl.disabled = false;
+                  if (pending.prevLabel) pending.btnEl.textContent = pending.prevLabel;
                 }
               }
               if (typeof showHudToast === "function") {

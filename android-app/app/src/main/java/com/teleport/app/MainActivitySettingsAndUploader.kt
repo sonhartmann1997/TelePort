@@ -1078,10 +1078,18 @@ internal fun MainActivity.openNativeProfilesAndFskDialog() {
     val guestBtn = createCinemaButton("🎟️ Gast-Modus aktivieren (24h · FSK 16 · Lese-Schutz)", primary = false) {
         val currentActive = HouseholdProfileStore.getActiveProfile(this)
         val currentPinUnlocked = HouseholdProfileStore.isActivePinUnlocked(this)
-        val guestDecision = if (currentActive.hasPin && !currentPinUnlocked && currentActive.maxFskAge < 16) {
-            HouseholdProfileStore.ProfileGuardDecision.RequirePin(currentActive)
-        } else {
-            HouseholdProfileStore.ProfileGuardDecision.Allowed
+        if (currentActive.isGuest) {
+            Toast.makeText(this, "Gast-Modus kann nicht selbst verlängert werden.", Toast.LENGTH_LONG).show()
+            return@createCinemaButton
+        }
+        val defaultAdminProfile = HouseholdProfileStore.listProfiles(this)
+            .firstOrNull { it.id == HouseholdProfileStore.DEFAULT_PROFILE_ID }
+        val guestDecision = when {
+            currentActive.maxFskAge < 16 && defaultAdminProfile != null && defaultAdminProfile.hasPin ->
+                HouseholdProfileStore.ProfileGuardDecision.RequirePin(defaultAdminProfile)
+            currentActive.hasPin && !currentPinUnlocked && currentActive.maxFskAge < 16 ->
+                HouseholdProfileStore.ProfileGuardDecision.RequirePin(currentActive)
+            else -> HouseholdProfileStore.ProfileGuardDecision.Allowed
         }
         enforceProfileGuard(guestDecision, "Gast-Modus (FSK 16)") {
             HouseholdProfileStore.activateLocalGuestMode(
@@ -1151,6 +1159,8 @@ internal suspend fun MainActivity.fetchHouseholdLanBeamAllowlist(): LanDirectP2p
             return@withContext LanDirectP2pServer.AllowlistRefreshResult.TransientError(
                 TeleportErrorTranslator.translateThrowable(apiEx).userMessage
             )
+        } catch (cancelErr: kotlinx.coroutines.CancellationException) {
+            throw cancelErr
         } catch (err: Exception) {
             return@withContext LanDirectP2pServer.AllowlistRefreshResult.TransientError(
                 TeleportErrorTranslator.translateThrowable(err).userMessage
