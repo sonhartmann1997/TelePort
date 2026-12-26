@@ -971,6 +971,79 @@ internal fun MainActivity.openNativeProfilesAndFskDialog() {
     (listContainer.getChildAt(0) ?: closeBtn).requestFocus()
 }
 
+private val LAN_BEAM_REVOKED_ERROR_CODES = setOf(
+    "DEVICE_REVOKED",
+    "DEVICE_OR_USER_REVOKED",
+    "USER_REVOKED",
+    "ACCOUNT_RESTRICTED",
+    "GUEST_ACCESS_FORBIDDEN"
+)
+
+internal suspend fun MainActivity.fetchHouseholdLanBeamAllowlist(): LanDirectP2pServer.AllowlistRefreshResult =
+    withContext(Dispatchers.IO) {
+        val userHash = keystoreVault.getUserHash()?.trim().orEmpty()
+        if (userHash.isEmpty()) {
+            return@withContext LanDirectP2pServer.AllowlistRefreshResult.TransientError(
+                "Gerät ist noch nicht gekoppelt (user_hash fehlt)."
+            )
+        }
+        val activeUrl = ServerConfigStore.getActiveUrl(this@fetchHouseholdLanBeamAllowlist)
+        if (ServerConfigStore.isOfflineOrigin(activeUrl)) {
+            return@withContext LanDirectP2pServer.AllowlistRefreshResult.TransientError(
+                "Offline-Modus aktiv — Server-Geräteliste nicht abrufbar."
+            )
+        }
+        val localDeviceId = runCatching {
+            val identity = keystoreVault.getOrCreateDeviceIdentity()
+            try {
+                identity.deviceId
+            } finally {
+                identity.zeroizeSensitiveCopies()
+            }
+        }.getOrNull()
+
+        val resp = try {
+            authClient.executeAuthenticatedRequestWithAutoRetry(
+                method = "GET",
+                path = "/api/v1/devices"
+            )
+        } catch (apiEx: TeleportWorkerApiException) {
+            val code = apiEx.errorCode.orEmpty().trim().uppercase()
+            if (apiEx.statusCode == 403 && code in LAN_BEAM_REVOKED_ERROR_CODES) {
+                return@withContext LanDirectP2pServer.AllowlistRefreshResult.Revoked(code)
+            }
+            return@withContext LanDirectP2pServer.AllowlistRefreshResult.TransientError(
+                TeleportErrorTranslator.translateThrowable(apiEx).userMessage
+            )
+        } catch (err: Exception) {
+            return@withContext LanDirectP2pServer.AllowlistRefreshResult.TransientError(
+                TeleportErrorTranslator.translateThrowable(err).userMessage
+            )
+        }
+
+        if (resp.statusCode == 403) {
+            val code = TeleportErrorTranslator.extractErrorCode(resp.bodyText, resp.json).orEmpty().trim().uppercase()
+            if (code in LAN_BEAM_REVOKED_ERROR_CODES || resp.json?.optBoolean("device_revoked", false) == true) {
+                return@withContext LanDirectP2pServer.AllowlistRefreshResult.Revoked(code.ifEmpty { "DEVICE_REVOKED" })
+            }
+            return@withContext LanDirectP2pServer.AllowlistRefreshResult.TransientError(
+                if (code.isNotEmpty()) "Zugriff verweigert ($code)" else "Zugriff verweigert (HTTP 403)"
+            )
+        }
+        val json = resp.json
+        if (!resp.isSuccessful || json == null) {
+            val code = TeleportErrorTranslator.extractErrorCode(resp.bodyText, json).orEmpty().trim()
+            return@withContext LanDirectP2pServer.AllowlistRefreshResult.TransientError(
+                if (code.isNotEmpty()) "$code (HTTP ${resp.statusCode})" else "HTTP ${resp.statusCode}"
+            )
+        }
+        LanDirectP2pServer.parseHouseholdDevicesJson(
+            json = json,
+            expectedUserHash = userHash,
+            localDeviceId = localDeviceId
+        )
+    }
+
 internal fun MainActivity.openNativeOfflineAndLanDialog() {
     val dialog = AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert).create()
     val scroll = ScrollView(this).apply { isFillViewport = true }
@@ -1004,7 +1077,7 @@ internal fun MainActivity.openNativeOfflineAndLanDialog() {
         setPadding(0, dp(6), 0, dp(10))
     }
     val explainView = TextView(this).apply {
-        text = "Alle Offline-Teile liegen AES-256-CTR-verschlüsselt mit SHA-256-Prüfung und 1-GiB-Speicherbremse in deinem App-Tresor. Der Heim-WLAN-Beam nutzt ein signiertes TPLAN1-Protokoll (nur privates WLAN, niemals ungeschütztes HTTP)."
+        text = "Alle Offline-Teile liegen AES-256-CTR-verschlüsselt mit SHA-256-Prüfung und 1-GiB-Speicherbremse in deinem App-Tresor. Der Heim-WLAN-Beam nutzt ein signiertes TPLAN1-Protokoll (nur privates WLAN, niemals ungeschütztes HTTP) und autorisiert automatisch alle aktiven, nicht-widerrufenen Haushaltsgeräte desselben Kontos mit TTL-Prüfung."
         setTextColor(Color.parseColor("#94A3B8"))
         textSize = 12f
         setPadding(0, 0, 0, dp(10))
@@ -1014,6 +1087,9 @@ internal fun MainActivity.openNativeOfflineAndLanDialog() {
     container.addView(explainView)
 
     var toggleLanBtnRef: Button? = null
+    var reloadAllowlistBtnRef: Button? = null
+    var previewAllowedDevicesCount: Int? = null
+
     fun refreshOfflineLanUi() {
         activityScope.launch {
             val stats = withContext(Dispatchers.IO) {
@@ -1025,15 +1101,32 @@ internal fun MainActivity.openNativeOfflineAndLanDialog() {
             if (isFinishing || isDestroyed || !dialog.isShowing) return@launch
             val srv = lanP2pServer
             val lanLine = if (srv != null && srv.isRunning()) {
-                "Heim-WLAN-Beam: AKTIV auf ${srv.boundHost}:${srv.boundPort} (TPLAN1)"
+                val snap = srv.getAllowlistSnapshot()
+                val excludedPart = if (snap.excludedDeviceCount > 0) {
+                    " · ${snap.excludedDeviceCount} gesperrt/ausgeschlossen"
+                } else {
+                    ""
+                }
+                val stateSuffix = when {
+                    snap.revokedReason != null -> " · ⛔ Widerrufen (Fail-Closed)"
+                    snap.isStaleFailClosed -> " · ⚠️ Allowlist abgelaufen (Fail-Closed)"
+                    else -> ""
+                }
+                "Heim-WLAN-Beam: AKTIV auf ${srv.boundHost}:${srv.boundPort} (TPLAN1 · ${snap.activeDeviceCount} Haushaltsgerät(e) autorisiert$excludedPart$stateSuffix)"
             } else {
-                "Heim-WLAN-Beam: Aus (Gefundene Heim-IP: ${stats.third ?: "Kein privates WLAN"})"
+                val previewSuffix = previewAllowedDevicesCount?.let { " · $it Haushaltsgerät(e) bereit" }.orEmpty()
+                "Heim-WLAN-Beam: Aus (Gefundene Heim-IP: ${stats.third ?: "Kein privates WLAN"}$previewSuffix)"
             }
             statusText.text = "Offline-Koffer belegt: ${stats.first} MB · 1-GiB-Schutzbremse: ${if (stats.second) "Genug Platz ✓" else "Unter 1 GiB (Download gestoppt!)"}\n$lanLine"
             toggleLanBtnRef?.text = if (srv != null && srv.isRunning()) {
                 "⏹️ Heim-WLAN-Beam stoppen"
             } else {
                 "📡 Heim-WLAN-Beam starten (RFC1918 + Ed25519)"
+            }
+            reloadAllowlistBtnRef?.text = if (srv != null && srv.isRunning()) {
+                "🔄 Haushaltsgeräte-Allowlist neu laden"
+            } else {
+                "🔄 Haushaltsgeräte prüfen / vorladen"
             }
         }
     }
@@ -1046,32 +1139,193 @@ internal fun MainActivity.openNativeOfflineAndLanDialog() {
             Toast.makeText(this, "Heim-WLAN-Beam gestoppt.", Toast.LENGTH_SHORT).show()
             refreshOfflineLanUi()
         } else {
+            toggleLanBtnRef?.isEnabled = false
             activityScope.launch {
-                val startedPair = withContext(Dispatchers.IO) {
-                    val allowMap = runCatching {
-                        val identity = keystoreVault.getOrCreateDeviceIdentity()
-                        try {
-                            mapOf(identity.deviceId to identity.devicePubkeyB64u)
-                        } finally {
-                            identity.zeroizeSensitiveCopies()
+                try {
+                    val startOutcome: Triple<Pair<String, Int>?, Int, String?> = withContext(Dispatchers.IO) {
+                        val lanIp = LanDirectP2pServer.findLocalLanIpv4()
+                            ?: return@withContext Triple(
+                                null,
+                                0,
+                                "Kein privates Heim-WLAN (RFC1918) gefunden."
+                            )
+                        val allowlistResult = fetchHouseholdLanBeamAllowlist()
+                        when (allowlistResult) {
+                            is LanDirectP2pServer.AllowlistRefreshResult.Revoked -> {
+                                Triple(
+                                    null,
+                                    0,
+                                    "Gerät oder Konto wurde widerrufen (${allowlistResult.reason}) — Heim-WLAN-Beam gesperrt."
+                                )
+                            }
+                            is LanDirectP2pServer.AllowlistRefreshResult.TransientError -> {
+                                Triple(
+                                    null,
+                                    0,
+                                    "Haushaltsgeräte konnten nicht geladen werden (${allowlistResult.message}) — LAN-Beam aus Sicherheitsgründen nicht gestartet."
+                                )
+                            }
+                            is LanDirectP2pServer.AllowlistRefreshResult.Success -> {
+                                val allowMap = allowlistResult.activeDevicePubKeysB64u
+                                if (allowMap.isEmpty()) {
+                                    Triple(
+                                        null,
+                                        0,
+                                        "Keine aktiven, nicht-widerrufenen Haushaltsgeräte mit Ed25519-Key gefunden — bitte zuerst Gerät koppeln."
+                                    )
+                                } else {
+                                    val newSrv = LanDirectP2pServer()
+                                    val bound = newSrv.start(
+                                        noBackupFilesDir = noBackupFilesDir,
+                                        allowedDevicePubKeysB64u = allowMap,
+                                        allowlistRefreshProvider = {
+                                            runBlocking(Dispatchers.IO) { fetchHouseholdLanBeamAllowlist() }
+                                        },
+                                        refreshOnStart = false,
+                                        onAllowlistUpdated = { snap ->
+                                            runOnUiThread {
+                                                if (snap.revokedReason != null && lanP2pServer === newSrv) {
+                                                    newSrv.stop()
+                                                    lanP2pServer = null
+                                                    Toast.makeText(
+                                                        this@openNativeOfflineAndLanDialog,
+                                                        "Widerruf erkannt (${snap.revokedReason}) — Heim-WLAN-Beam sofort gestoppt.",
+                                                        Toast.LENGTH_LONG
+                                                    ).show()
+                                                }
+                                                if (!isFinishing && !isDestroyed && dialog.isShowing) {
+                                                    refreshOfflineLanUi()
+                                                }
+                                            }
+                                        }
+                                    )
+                                    if (bound == null) {
+                                        newSrv.stop()
+                                        Triple(null, 0, "Heim-WLAN-Beam konnte auf $lanIp nicht gestartet werden.")
+                                    } else {
+                                        lanP2pServer = newSrv
+                                        Triple(bound, allowMap.size, null)
+                                    }
+                                }
+                            }
                         }
-                    }.getOrDefault(emptyMap())
-                    val newSrv = LanDirectP2pServer()
-                    val res = newSrv.start(noBackupFilesDir, allowMap)
-                    if (res == null) newSrv.stop() else lanP2pServer = newSrv
-                    res
+                    }
+                    if (isFinishing || isDestroyed) return@launch
+                    val startedPair = startOutcome.first
+                    if (startedPair != null) {
+                        previewAllowedDevicesCount = startOutcome.second
+                        Toast.makeText(
+                            this@openNativeOfflineAndLanDialog,
+                            "LAN-Beam aktiv: ${startedPair.first}:${startedPair.second} (${startOutcome.second} Haushaltsgerät(e) autorisiert) ✓",
+                            Toast.LENGTH_LONG
+                        ).show()
+                    } else {
+                        Toast.makeText(
+                            this@openNativeOfflineAndLanDialog,
+                            startOutcome.third ?: "Heim-WLAN-Beam konnte nicht gestartet werden.",
+                            Toast.LENGTH_LONG
+                        ).show()
+                    }
+                    refreshOfflineLanUi()
+                } finally {
+                    if (!isFinishing && !isDestroyed) {
+                        toggleLanBtnRef?.isEnabled = true
+                    }
                 }
-                if (isFinishing || isDestroyed) return@launch
-                if (startedPair != null) {
-                    Toast.makeText(this@openNativeOfflineAndLanDialog, "LAN-Beam aktiv: ${startedPair.first}:${startedPair.second} ✓", Toast.LENGTH_LONG).show()
-                } else {
-                    Toast.makeText(this@openNativeOfflineAndLanDialog, "Kein privates Heim-WLAN (RFC1918) gefunden.", Toast.LENGTH_LONG).show()
-                }
-                refreshOfflineLanUi()
             }
         }
     }
     toggleLanBtnRef = toggleLanBtn
+
+    val reloadAllowlistBtn = createCinemaButton("🔄 Haushaltsgeräte-Allowlist neu laden", primary = false) {
+        reloadAllowlistBtnRef?.isEnabled = false
+        activityScope.launch {
+            try {
+                val srv = lanP2pServer
+                if (srv != null && srv.isRunning()) {
+                    val res = withContext(Dispatchers.IO) { srv.refreshAllowlistNow() }
+                    if (isFinishing || isDestroyed) return@launch
+                    when (res) {
+                        is LanDirectP2pServer.AllowlistRefreshResult.Success -> {
+                            val activeCount = res.activeDevicePubKeysB64u.size
+                            previewAllowedDevicesCount = activeCount
+                            if (activeCount == 0) {
+                                srv.stop()
+                                lanP2pServer = null
+                                Toast.makeText(
+                                    this@openNativeOfflineAndLanDialog,
+                                    "Keine aktiven Haushaltsgeräte mehr vorhanden — Heim-WLAN-Beam sicherheitshalber gestoppt.",
+                                    Toast.LENGTH_LONG
+                                ).show()
+                            } else {
+                                val exclNote = if (res.excludedCount > 0) " (${res.excludedCount} widerrufen/ausgeschlossen)" else ""
+                                Toast.makeText(
+                                    this@openNativeOfflineAndLanDialog,
+                                    "Allowlist aktualisiert: $activeCount Haushaltsgerät(e) aktiv$exclNote ✓",
+                                    Toast.LENGTH_LONG
+                                ).show()
+                            }
+                        }
+                        is LanDirectP2pServer.AllowlistRefreshResult.Revoked -> {
+                            srv.stop()
+                            lanP2pServer = null
+                            previewAllowedDevicesCount = 0
+                            Toast.makeText(
+                                this@openNativeOfflineAndLanDialog,
+                                "Widerruf erkannt (${res.reason}) — Heim-WLAN-Beam sofort gestoppt!",
+                                Toast.LENGTH_LONG
+                            ).show()
+                        }
+                        is LanDirectP2pServer.AllowlistRefreshResult.TransientError -> {
+                            val stale = srv.getAllowlistSnapshot().isStaleFailClosed
+                            val msg = if (stale) {
+                                "Allowlist abgelaufen (Fail-Closed aktiv) — Neu-Laden fehlgeschlagen: ${res.message}"
+                            } else {
+                                "Neu-Laden fehlgeschlagen (${res.message}) — Cache noch innerhalb der TTL gültig."
+                            }
+                            Toast.makeText(this@openNativeOfflineAndLanDialog, msg, Toast.LENGTH_LONG).show()
+                        }
+                    }
+                } else {
+                    val res = fetchHouseholdLanBeamAllowlist()
+                    if (isFinishing || isDestroyed) return@launch
+                    when (res) {
+                        is LanDirectP2pServer.AllowlistRefreshResult.Success -> {
+                            val activeCount = res.activeDevicePubKeysB64u.size
+                            previewAllowedDevicesCount = activeCount
+                            val exclNote = if (res.excludedCount > 0) " · ${res.excludedCount} widerrufen" else ""
+                            Toast.makeText(
+                                this@openNativeOfflineAndLanDialog,
+                                "$activeCount aktive(s) Haushaltsgerät(e) bereit für Heim-WLAN-Beam$exclNote ✓",
+                                Toast.LENGTH_LONG
+                            ).show()
+                        }
+                        is LanDirectP2pServer.AllowlistRefreshResult.Revoked -> {
+                            previewAllowedDevicesCount = 0
+                            Toast.makeText(
+                                this@openNativeOfflineAndLanDialog,
+                                "Gerät/Konto widerrufen (${res.reason}) — Heim-WLAN-Beam gesperrt.",
+                                Toast.LENGTH_LONG
+                            ).show()
+                        }
+                        is LanDirectP2pServer.AllowlistRefreshResult.TransientError -> {
+                            Toast.makeText(
+                                this@openNativeOfflineAndLanDialog,
+                                "Geräteliste nicht erreichbar: ${res.message}",
+                                Toast.LENGTH_LONG
+                            ).show()
+                        }
+                    }
+                }
+                refreshOfflineLanUi()
+            } finally {
+                if (!isFinishing && !isDestroyed) {
+                    reloadAllowlistBtnRef?.isEnabled = true
+                }
+            }
+        }
+    }
+    reloadAllowlistBtnRef = reloadAllowlistBtn
 
     container.addView(
         TextView(this).apply {
@@ -1139,6 +1393,7 @@ internal fun MainActivity.openNativeOfflineAndLanDialog() {
 
     val closeBtn = createCinemaButton("Schließen", primary = false) { dialog.dismiss() }
     container.addView(toggleLanBtn, btnLp(dp(4)))
+    container.addView(reloadAllowlistBtn, btnLp(dp(6)))
     container.addView(peerIpInput, btnLp(dp(4)))
     container.addView(peerPortInput, btnLp(dp(6)))
     container.addView(connectPeerBtn, btnLp(dp(8)))

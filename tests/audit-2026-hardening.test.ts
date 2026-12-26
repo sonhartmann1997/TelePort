@@ -2454,7 +2454,381 @@ assert rejected, "Invalid env variable name must be rejected"
   }
   console.log('[PASS] 27. Service Worker stream-secret zeroize on reset & Android Keystore/Crypto/LAN-P2P hardening verified');
 
-  console.log('ALL_AUDIT_2026_HARDENING_TESTS_PASSED (27/27)');
+  // 28. Remote-D1 v2 migration fallback hardening (fail-closed None, *_v2 recovery, 0600 consolidated SQL, pre-DROP row verify, rc_m==0 verify)
+  {
+    const studioAppDir = path.join(REPO_ROOT, 'tools', 'teleport-setup-flatpak', 'app');
+    const setupActionsPath = path.join(studioAppDir, 'studio_modules', 'mixin_setup_actions.py');
+    const mig0002Path = path.join(REPO_ROOT, 'migrations', '0002_schema_v2_slabs_pq.sql');
+    const mig0002Sql = fs.readFileSync(mig0002Path, 'utf8');
+    const mig0002NoComments = mig0002Sql.replace(/--[^\n]*/g, '');
+
+    // 28a. migrations/0002_schema_v2_slabs_pq.sql must NEVER drop *_v2 staging tables or contain BEGIN/COMMIT
+    assert.equal(
+      /DROP\s+TABLE\s+IF\s+EXISTS\s+storage_channels_v2\b/i.test(mig0002NoComments),
+      false,
+      '0002_schema_v2_slabs_pq.sql must not blindly DROP TABLE IF EXISTS storage_channels_v2'
+    );
+    assert.equal(
+      /DROP\s+TABLE\s+IF\s+EXISTS\s+active_delivery_chunks_v2\b/i.test(mig0002NoComments),
+      false,
+      '0002_schema_v2_slabs_pq.sql must not blindly DROP TABLE IF EXISTS active_delivery_chunks_v2'
+    );
+    assert.equal(
+      /\bBEGIN\s+TRANSACTION\b|\bCOMMIT\s*;/i.test(mig0002NoComments),
+      false,
+      'Remote D1 migration SQL must not wrap statements in BEGIN TRANSACTION / COMMIT'
+    );
+
+    // 28b. AST & live Python/SQLite unit tests for _query_d1_schema_v2_state & _apply_d1_schema_v2_migration
+    const pyMigAuditScript = `
+import ast, json, os, re, sqlite3, stat, sys, types
+
+repo_root = sys.argv[1]
+studio_app_dir = sys.argv[2]
+setup_actions_path = os.path.join(studio_app_dir, "studio_modules", "mixin_setup_actions.py")
+
+# --- 1. AST checks on mixin_setup_actions.py ---
+src = open(setup_actions_path, "r", encoding="utf-8").read()
+tree = ast.parse(src, filename=setup_actions_path)
+
+assert "bool(state and state[" not in src, "Must never coerce None state to False for storage_v2_done / delivery_v2_done"
+assert "state is None or state[" not in src, "Must never assume empty DB when state is None"
+
+methods = {}
+for node in tree.body:
+    if isinstance(node, ast.ClassDef) and node.name == "SetupActionsMixin":
+        for item in node.body:
+            if isinstance(item, ast.FunctionDef):
+                methods[item.name] = item
+
+for req_fn in (
+    "_query_d1_schema_v2_state",
+    "_query_d1_table_row_count",
+    "_query_d1_expected_v2_row_count",
+    "_exec_d1_sql_file_0600",
+    "_recover_or_rebuild_v2_table",
+    "_apply_d1_schema_v2_migration",
+):
+    assert req_fn in methods, f"Missing method {req_fn} on SetupActionsMixin"
+
+# Verify rc_m == 0 fast-path calls self._query_d1_schema_v2_state
+apply_fn = methods["_apply_d1_schema_v2_migration"]
+found_fastpath_verify = False
+for node in ast.walk(apply_fn):
+    if isinstance(node, ast.If) and isinstance(node.test, ast.Compare):
+        if isinstance(node.test.left, ast.Name) and node.test.left.id == "rc_m":
+            for sub in ast.walk(ast.Module(body=node.body, type_ignores=[])):
+                if isinstance(sub, ast.Call) and isinstance(sub.func, ast.Attribute) and sub.func.attr == "_query_d1_schema_v2_state":
+                    found_fastpath_verify = True
+assert found_fastpath_verify, "rc_m == 0 fast-path must call self._query_d1_schema_v2_state for verification"
+
+# Verify _exec_d1_sql_file_0600 uses mkstemp + 0o600 + finally unlink
+exec_file_src = ast.get_source_segment(src, methods["_exec_d1_sql_file_0600"]) or ""
+assert "tempfile.mkstemp" in exec_file_src and "0o600" in exec_file_src and "unlink" in exec_file_src, (
+    "_exec_d1_sql_file_0600 must use mkstemp with 0600 and cleanup in finally"
+)
+
+# --- 2. Stub GTK/GI so we can import SetupActionsMixin directly in headless CI ---
+gi_mod = types.ModuleType("gi")
+gi_mod.require_version = lambda *a, **k: None
+gi_repo = types.ModuleType("gi.repository")
+for mod_name in ("Adw", "GLib", "Gdk", "Gtk"):
+    m = types.ModuleType(f"gi.repository.{mod_name}")
+    class _Dummy:
+        pass
+    for attr in ("EntryRow", "Button", "Editable"):
+        setattr(m, attr, _Dummy)
+    setattr(gi_repo, mod_name, m)
+sys.modules["gi"] = gi_mod
+sys.modules["gi.repository"] = gi_repo
+sys.path.insert(0, studio_app_dir)
+
+from studio_modules.mixin_setup_actions import SetupActionsMixin
+
+def init_v1_db(conn):
+    conn.executescript("""
+        CREATE TABLE system_meta (
+            id INTEGER PRIMARY KEY CHECK (id = 1),
+            schema_version INTEGER NOT NULL DEFAULT 1,
+            db_epoch_id TEXT NOT NULL,
+            current_key_version INTEGER NOT NULL DEFAULT 1,
+            min_write_key_version INTEGER NOT NULL DEFAULT 1,
+            catalog_revision_id INTEGER NOT NULL DEFAULT 0,
+            min_supported_app_version TEXT NOT NULL DEFAULT '1.0.0',
+            client_api_version INTEGER NOT NULL DEFAULT 1,
+            ingest_pub_key TEXT NOT NULL DEFAULT '',
+            beacon_chat_id TEXT NOT NULL DEFAULT '',
+            last_cleanup_at INTEGER NOT NULL DEFAULT 0,
+            updated_at INTEGER NOT NULL
+        );
+        INSERT INTO system_meta (id, schema_version, db_epoch_id, updated_at) VALUES (1, 1, 'ep_v1', 1000);
+        CREATE TABLE allowed_users (
+            user_hash TEXT PRIMARY KEY,
+            role TEXT NOT NULL DEFAULT 'member',
+            status TEXT NOT NULL DEFAULT 'active',
+            updated_at INTEGER NOT NULL DEFAULT 1000
+        );
+        INSERT INTO allowed_users (user_hash, role, status, updated_at) VALUES ('uh_1', 'member', 'active', 1000);
+        CREATE TABLE user_devices (
+            user_hash TEXT NOT NULL,
+            device_id TEXT PRIMARY KEY,
+            platform TEXT NOT NULL,
+            revoked_at INTEGER DEFAULT NULL,
+            last_seen_at INTEGER NOT NULL DEFAULT 1000
+        );
+        CREATE TABLE pairing_sessions (
+            pairing_code TEXT PRIMARY KEY,
+            device_id TEXT NOT NULL
+        );
+        CREATE TABLE storage_channels (
+            channel_id TEXT PRIMARY KEY,
+            role TEXT NOT NULL CHECK (role IN ('storage', 'admin', 'airlock')),
+            zone TEXT NOT NULL DEFAULT 'eu-central',
+            account_slot INTEGER NOT NULL DEFAULT 1,
+            dc_id INTEGER NOT NULL DEFAULT 2,
+            is_active INTEGER NOT NULL DEFAULT 1 CHECK (is_active IN (0, 1)),
+            health_status TEXT NOT NULL DEFAULT 'healthy',
+            fail_count INTEGER NOT NULL DEFAULT 0,
+            created_at INTEGER NOT NULL
+        );
+        INSERT INTO storage_channels (channel_id, role, created_at) VALUES ('-100111', 'storage', 1000), ('-100222', 'storage', 1001);
+        CREATE TABLE active_delivery_chunks (
+            user_hash TEXT NOT NULL,
+            device_id TEXT NOT NULL,
+            target_chat_hash TEXT NOT NULL,
+            source_id TEXT NOT NULL,
+            chunk_index INTEGER NOT NULL,
+            correlation_tag TEXT NOT NULL,
+            bot_username TEXT NOT NULL DEFAULT '',
+            delivered_bot_msg_id INTEGER NOT NULL,
+            last_used_at INTEGER NOT NULL,
+            created_at INTEGER NOT NULL,
+            PRIMARY KEY (user_hash, device_id, source_id, chunk_index)
+        );
+        INSERT INTO active_delivery_chunks VALUES
+            ('uh_1', 'dev_1', 'tch_1', 'src_a', 0, 'tp:1', 'bot1', 10, 1000, 1000),
+            ('uh_1', 'dev_1', 'tch_1', 'src_a', 1, 'tp:2', 'bot1', 11, 1001, 1001),
+            ('uh_orphan', 'dev_9', 'tch_9', 'src_x', 0, 'tp:9', 'bot1', 19, 1002, 1002);
+        CREATE TABLE media_catalog (revision_id INTEGER, media_id TEXT, tmdb_id INTEGER, media_type TEXT, key_version INTEGER, is_deleted INTEGER);
+        CREATE TABLE media_sources (tmdb_id INTEGER, season INTEGER, episode INTEGER, media_id TEXT, revision_id INTEGER, key_version INTEGER, is_deleted INTEGER);
+        CREATE TABLE watch_progress (media_id TEXT, user_hash TEXT, profile_id TEXT, season INTEGER, episode INTEGER, revision_id INTEGER, key_version INTEGER);
+        CREATE TABLE watchlist (media_id TEXT, user_hash TEXT, profile_id TEXT, revision_id INTEGER, key_version INTEGER, is_deleted INTEGER);
+        CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at INTEGER NOT NULL, checksum_sha256 TEXT NOT NULL);
+    """)
+
+class FakeStudio(SetupActionsMixin):
+    def __init__(self, conn):
+        self.conn = conn
+        self.logs = []
+        self.sync_calls = []
+        self.quiet_calls = []
+        self.tmp_files_seen = []
+        self.tmp_file_modes = []
+        self.tmp_file_contents = []
+        self.fail_quiet_on = None
+        self.force_fastpath_noop_rc0 = False
+
+    def append_log(self, text):
+        self.logs.append(text)
+
+    def _exec_quiet_host(self, argv, cwd, timeout=25):
+        self.quiet_calls.append(list(argv))
+        sql = argv[argv.index("--command") + 1]
+        if self.fail_quiet_on and self.fail_quiet_on(sql, len(self.quiet_calls)):
+            return 1, "Wrangler timeout / network error"
+        try:
+            cur = self.conn.execute(sql)
+            cols = [d[0] for d in (cur.description or [])]
+            rows = [dict(zip(cols, r)) for r in cur.fetchall()]
+            return 0, json.dumps([{"results": rows, "success": True}])
+        except Exception as exc:
+            return 1, str(exc)
+
+    def _exec_sync_host(self, argv, cwd, extra_env=None):
+        self.sync_calls.append(list(argv))
+        file_args = [a for a in argv if a.startswith("--file=")]
+        if file_args:
+            fpath = file_args[0].split("=", 1)[1]
+            full_path = fpath if os.path.isabs(fpath) else os.path.join(cwd, fpath)
+            if fpath.startswith("/tmp/"):
+                self.tmp_files_seen.append(fpath)
+                self.tmp_file_modes.append(stat.S_IMODE(os.stat(fpath).st_mode))
+                sql_txt = open(fpath, "r", encoding="utf-8").read()
+                self.tmp_file_contents.append(sql_txt)
+                assert not re.search(r"\\bBEGIN\\s+TRANSACTION\\b|\\bCOMMIT\\s*;", sql_txt, re.I), (
+                    f"Temp Remote-D1 SQL file must never contain BEGIN TRANSACTION/COMMIT: {sql_txt}"
+                )
+            else:
+                if self.force_fastpath_noop_rc0:
+                    return 0, "ok (simulated no-op)"
+                sql_txt = open(full_path, "r", encoding="utf-8").read()
+            try:
+                self.conn.executescript(sql_txt)
+                return 0, "ok"
+            except Exception as exc:
+                return 1, str(exc)
+        if "--command" in argv:
+            sql_cmd = argv[argv.index("--command") + 1]
+            # Assert fallback NEVER executes DROP TABLE or RENAME via loose --command calls
+            assert not re.search(r"\\bDROP\\s+TABLE\\b|\\bRENAME\\s+TO\\b", sql_cmd, re.I), (
+                f"Forbidden standalone DROP/RENAME via --command: {sql_cmd}"
+            )
+            try:
+                self.conn.executescript(sql_cmd)
+                return 0, "ok"
+            except Exception as exc:
+                return 1, str(exc)
+        return 1, "unexpected argv"
+
+# Test A: _query_d1_schema_v2_state returns None -> abort with German message, 0 sync writes
+conn_a = sqlite3.connect(":memory:")
+init_v1_db(conn_a)
+s_a = FakeStudio(conn_a)
+s_a.fail_quiet_on = lambda sql, n: True
+ok_a, err_a = s_a._apply_d1_schema_v2_migration(repo_root, "teleport_db")
+assert not ok_a and "Datenverlust" in err_a and len(s_a.sync_calls) == 0, f"Test A failed: {ok_a}, {err_a}, {s_a.sync_calls}"
+
+# Test B: schema_version query fails inside _query_d1_schema_v2_state -> returns None -> abort
+conn_b = sqlite3.connect(":memory:")
+init_v1_db(conn_b)
+s_b = FakeStudio(conn_b)
+s_b.fail_quiet_on = lambda sql, n: "schema_version" in sql
+assert s_b._query_d1_schema_v2_state(repo_root, "teleport_db") is None, "Failed schema_version query must return None"
+ok_b, err_b = s_b._apply_d1_schema_v2_migration(repo_root, "teleport_db")
+assert not ok_b and "Datenverlust" in err_b and len(s_b.sync_calls) == 0
+
+# Test C: rc_m == 0 fast-path calls _query_d1_schema_v2_state and rejects incomplete v2
+conn_c1 = sqlite3.connect(":memory:")
+init_v1_db(conn_c1)
+s_c1 = FakeStudio(conn_c1)
+s_c1.force_fastpath_noop_rc0 = True
+ok_c1, err_c1 = s_c1._apply_d1_schema_v2_migration(repo_root, "teleport_db")
+assert not ok_c1 and "Verifikation" in err_c1, f"Fake rc_m==0 must fail post-verification: {ok_c1}, {err_c1}"
+
+# Test C2: Genuine rc_m == 0 fast-path succeeds AND runs post-check
+conn_c2 = sqlite3.connect(":memory:")
+init_v1_db(conn_c2)
+s_c2 = FakeStudio(conn_c2)
+ok_c2, err_c2 = s_c2._apply_d1_schema_v2_migration(repo_root, "teleport_db")
+assert ok_c2 and err_c2 == "", f"Clean fast-path failed: {ok_c2}, {err_c2}"
+assert len(s_c2.quiet_calls) >= 4, "Fast-path must query state both before AND after rc_m == 0"
+assert conn_c2.execute("SELECT COUNT(1) FROM storage_channels").fetchone()[0] == 2
+assert conn_c2.execute("SELECT COUNT(1) FROM active_delivery_chunks").fetchone()[0] == 2
+
+# Test D: Crash recovery when storage_channels was dropped and rows survive in storage_channels_v2
+conn_d = sqlite3.connect(":memory:")
+init_v1_db(conn_d)
+conn_d.executescript("""
+    CREATE TABLE storage_channels_v2 (
+        channel_id TEXT PRIMARY KEY,
+        role TEXT NOT NULL CHECK (role IN ('storage', 'admin', 'airlock', 'parity')),
+        zone TEXT NOT NULL DEFAULT 'eu-central',
+        account_slot INTEGER NOT NULL DEFAULT 1,
+        dc_id INTEGER NOT NULL DEFAULT 2,
+        msg_count INTEGER NOT NULL DEFAULT 0 CHECK (msg_count >= 0),
+        is_writable INTEGER NOT NULL DEFAULT 1 CHECK (is_writable IN (0, 1)),
+        is_active INTEGER NOT NULL DEFAULT 1 CHECK (is_active IN (0, 1)),
+        health_status TEXT NOT NULL DEFAULT 'healthy',
+        fail_count INTEGER NOT NULL DEFAULT 0 CHECK (fail_count >= 0),
+        created_at INTEGER NOT NULL
+    );
+    INSERT INTO storage_channels_v2 (channel_id, role, msg_count, is_writable, is_active, created_at)
+    VALUES ('-100777', 'storage', 99, 1, 1, 2000), ('-100888', 'parity', 5, 1, 1, 2001);
+    DROP TABLE storage_channels;
+""")
+s_d = FakeStudio(conn_d)
+ok_d, err_d = s_d._apply_d1_schema_v2_migration(repo_root, "teleport_db")
+assert ok_d and err_d == "", f"Crash recovery Test D failed: {ok_d}, {err_d}"
+recovered_rows = sorted(conn_d.execute("SELECT channel_id, role, msg_count FROM storage_channels").fetchall())
+assert recovered_rows == [("-100777", "storage", 99), ("-100888", "parity", 5)], f"Recovered rows mismatch: {recovered_rows}"
+assert not any("DROP TABLE IF EXISTS storage_channels_v2" in c for c in s_d.tmp_file_contents)
+assert all(m == 0o600 for m in s_d.tmp_file_modes), f"Temp SQL files must be 0600: {s_d.tmp_file_modes}"
+assert all(not os.path.exists(p) for p in s_d.tmp_files_seen), "Temp SQL files must be deleted after execution"
+
+# Test E: Both V1 storage_channels AND populated storage_channels_v2 exist -> merge via INSERT OR IGNORE, never DROP *_v2
+conn_e = sqlite3.connect(":memory:")
+init_v1_db(conn_e)
+conn_e.executescript("""
+    CREATE TABLE storage_channels_v2 (
+        channel_id TEXT PRIMARY KEY,
+        role TEXT NOT NULL CHECK (role IN ('storage', 'admin', 'airlock', 'parity')),
+        zone TEXT NOT NULL DEFAULT 'eu-central',
+        account_slot INTEGER NOT NULL DEFAULT 1,
+        dc_id INTEGER NOT NULL DEFAULT 2,
+        msg_count INTEGER NOT NULL DEFAULT 0 CHECK (msg_count >= 0),
+        is_writable INTEGER NOT NULL DEFAULT 1 CHECK (is_writable IN (0, 1)),
+        is_active INTEGER NOT NULL DEFAULT 1 CHECK (is_active IN (0, 1)),
+        health_status TEXT NOT NULL DEFAULT 'healthy',
+        fail_count INTEGER NOT NULL DEFAULT 0 CHECK (fail_count >= 0),
+        created_at INTEGER NOT NULL
+    );
+    INSERT INTO storage_channels_v2 (channel_id, role, msg_count, is_writable, is_active, created_at)
+    VALUES ('-100111', 'storage', 42, 1, 1, 1000), ('-100333', 'parity', 7, 1, 1, 1005);
+""")
+s_e = FakeStudio(conn_e)
+ok_e, err_e = s_e._apply_d1_schema_v2_migration(repo_root, "teleport_db")
+assert ok_e and err_e == "", f"Merge recovery Test E failed: {ok_e}, {err_e}"
+merged_rows = sorted(conn_e.execute("SELECT channel_id, role, msg_count FROM storage_channels").fetchall())
+assert merged_rows == [("-100111", "storage", 42), ("-100222", "storage", 0), ("-100333", "parity", 7)], f"Merged rows mismatch: {merged_rows}"
+assert any("INSERT OR IGNORE INTO storage_channels_v2" in c for c in s_e.tmp_file_contents)
+assert any("DROP TABLE storage_channels;" in c and "ALTER TABLE storage_channels_v2 RENAME TO storage_channels;" in c for c in s_e.tmp_file_contents)
+
+# Test F: Partial V1->V2 DB with duplicate column name triggers fallback cleanly & preserves all rows + table allowlist
+conn_f = sqlite3.connect(":memory:")
+init_v1_db(conn_f)
+conn_f.execute("ALTER TABLE system_meta ADD COLUMN min_web_version TEXT NOT NULL DEFAULT '1.0.0';")
+s_f = FakeStudio(conn_f)
+ok_f, err_f = s_f._apply_d1_schema_v2_migration(repo_root, "teleport_db")
+assert ok_f and err_f == "", f"Duplicate column fallback Test F failed: {ok_f}, {err_f}"
+assert conn_f.execute("SELECT schema_version FROM system_meta WHERE id = 1").fetchone()[0] == 2
+assert conn_f.execute("SELECT COUNT(1) FROM storage_channels").fetchone()[0] == 2
+assert conn_f.execute("SELECT COUNT(1) FROM active_delivery_chunks").fetchone()[0] == 2
+assert all(m == 0o600 for m in s_f.tmp_file_modes)
+assert all(not os.path.exists(p) for p in s_f.tmp_files_seen)
+
+# Test G: Safety abort BEFORE DROP TABLE when *_v2 row count is lower than expected
+conn_g = sqlite3.connect(":memory:")
+init_v1_db(conn_g)
+s_g = FakeStudio(conn_g)
+orig_count_fn = s_g._query_d1_table_row_count
+def undercount_v2(rd, dbn, tbl):
+    if tbl == "storage_channels_v2":
+        return 1  # Simulate missing row in copy before DROP!
+    return orig_count_fn(rd, dbn, tbl)
+s_g._query_d1_table_row_count = undercount_v2
+st_g = s_g._query_d1_schema_v2_state(repo_root, "teleport_db")
+mig_stmts = s_g._split_migration_sql_statements(open(os.path.join(repo_root, "migrations/0002_schema_v2_slabs_pq.sql"), encoding="utf-8").read())
+storage_stmts = [x for x in mig_stmts if re.search(r"\\bstorage_channels_v2\\b|\\bDROP\\s+TABLE\\s+(?:IF\\s+EXISTS\\s+)?storage_channels\\b", x, re.I)]
+ok_g, err_g = s_g._recover_or_rebuild_v2_table(
+    repo_root, "teleport_db", "storage_channels", "storage_channels_v2", storage_stmts, st_g,
+    "storage_channels_v2", "has_storage_channels", "has_storage_channels_v2_tmp"
+)
+assert not ok_g and "Sicherheitsabbruch vor DROP" in err_g, f"Undercount guard failed: {ok_g}, {err_g}"
+assert conn_g.execute("SELECT COUNT(1) FROM storage_channels").fetchone()[0] == 2, "Original storage_channels must remain intact on pre-DROP abort!"
+
+# Test H: Re-query returning None after duplicate column fast-path error aborts without entering fallback
+conn_h = sqlite3.connect(":memory:")
+init_v1_db(conn_h)
+conn_h.execute("ALTER TABLE system_meta ADD COLUMN min_web_version TEXT NOT NULL DEFAULT '1.0.0';")
+s_h = FakeStudio(conn_h)
+s_h.fail_quiet_on = lambda sql, n: n > 2  # Allow initial state (2 queries), fail re-query before fallback!
+ok_h, err_h = s_h._apply_d1_schema_v2_migration(repo_root, "teleport_db")
+assert not ok_h and "Datenverlust" in err_h, f"Fallback re-query None guard failed: {ok_h}, {err_h}"
+assert len(s_h.tmp_files_seen) == 0, "Fallback must not execute any temp SQL when re-query returns None"
+
+# Test I: Table allowlist rejects non-allowlisted names
+rejected_tbl = False
+try:
+    s_f._query_d1_table_row_count(repo_root, "teleport_db", "users; DROP TABLE system_meta;--")
+except ValueError:
+    rejected_tbl = True
+assert rejected_tbl, "_query_d1_table_row_count must enforce strict table allowlist"
+`;
+    execFileSync('python3', ['-c', pyMigAuditScript, REPO_ROOT, studioAppDir], { stdio: 'pipe' });
+  }
+  console.log('[PASS] 28. Remote-D1 v2 migration fallback hardening (fail-closed None, *_v2 recovery, 0600 SQL, pre-DROP verify, rc_m==0 verify) verified');
+
+  console.log('ALL_AUDIT_2026_HARDENING_TESTS_PASSED (28/28)');
 }
 
 runTests().catch((err) => {

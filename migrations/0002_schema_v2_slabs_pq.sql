@@ -101,7 +101,8 @@ ALTER TABLE pairing_sessions ADD COLUMN phone_commit_sig_b64u TEXT NOT NULL DEFA
 -- 6. storage_channels: Add role 'parity' CHECK + 800k auto-sharding columns
 --    (SQLite table rebuild required to expand CHECK constraint safely)
 -- -----------------------------------------------------------------------------
-DROP TABLE IF EXISTS storage_channels_v2;
+-- Intentionally do not pre-drop storage_channels_v2: if a prior run
+-- crashed before RENAME, failing fast preserves recovery rows in *_v2.
 CREATE TABLE storage_channels_v2 (
   channel_id TEXT PRIMARY KEY,
   role TEXT NOT NULL CHECK (role IN ('storage', 'admin', 'airlock', 'parity')),
@@ -180,7 +181,8 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_slabs_stripe_pos_unique
 -- 8. active_delivery_chunks: Rebuild PRIMARY KEY onto slab_id (anti double-delivery)
 --    Legacy V1 rows are preserved with slab_id = "<source_id>:<chunk_index>".
 -- -----------------------------------------------------------------------------
-DROP TABLE IF EXISTS active_delivery_chunks_v2;
+-- Intentionally do not pre-drop active_delivery_chunks_v2: if a prior
+-- run crashed before RENAME, failing fast preserves recovery rows in *_v2.
 CREATE TABLE active_delivery_chunks_v2 (
   user_hash TEXT NOT NULL,
   device_id TEXT NOT NULL,

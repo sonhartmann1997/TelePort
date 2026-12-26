@@ -7,10 +7,21 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
+import java.net.InetAddress
+import java.net.InetSocketAddress
+import java.net.Socket
 import java.security.MessageDigest
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.io.path.createTempDirectory
 
 class OfflineVaultAndLanP2pTest {
+
+    private fun generateTestEd25519Pair(): Pair<ByteArray, String> {
+        val priv = TeleportCrypto.randomBytes(32)
+        val pub = TeleportCryptoV2.deriveEd25519PublicKeyRaw(priv)
+        return priv to TeleportCryptoV2.encodeBase64Url(pub)
+    }
 
     @Test
     fun offlineVaultManager_verifiesSha256AndDeletesCorruptedChunk() {
@@ -172,4 +183,405 @@ class OfflineVaultAndLanP2pTest {
             dir.deleteRecursively()
         }
     }
+
+    @Test
+    fun filterActiveHouseholdDeviceKeys_includesActiveHouseholdDevicesAndExcludesRevokedForeignOrInvalid() {
+        val (_, phonePub) = generateTestEd25519Pair()
+        val (_, fireTvPub) = generateTestEd25519Pair()
+        val (_, revokedPub) = generateTestEd25519Pair()
+        val (_, suspendedPub) = generateTestEd25519Pair()
+        val (_, foreignPub) = generateTestEd25519Pair()
+
+        val devices = listOf(
+            LanDirectP2pServer.HouseholdDeviceRecord(
+                deviceId = "dev_phone_primary",
+                devicePubkeyB64u = phonePub,
+                revokedAt = null
+            ),
+            LanDirectP2pServer.HouseholdDeviceRecord(
+                deviceId = "dev_firetv_stick_4k",
+                devicePubkeyB64u = fireTvPub,
+                revokedAt = 0L
+            ),
+            LanDirectP2pServer.HouseholdDeviceRecord(
+                deviceId = "dev_old_revoked_ts",
+                devicePubkeyB64u = revokedPub,
+                revokedAt = 1_760_000_000_000L
+            ),
+            LanDirectP2pServer.HouseholdDeviceRecord(
+                deviceId = "dev_old_revoked_flag",
+                devicePubkeyB64u = revokedPub,
+                isRevoked = true
+            ),
+            LanDirectP2pServer.HouseholdDeviceRecord(
+                deviceId = "dev_suspended_user",
+                devicePubkeyB64u = suspendedPub,
+                status = "suspended"
+            ),
+            LanDirectP2pServer.HouseholdDeviceRecord(
+                deviceId = "dev_other_household",
+                devicePubkeyB64u = foreignPub,
+                userHash = "uh_stranger_999"
+            ),
+            LanDirectP2pServer.HouseholdDeviceRecord(
+                deviceId = "../bad_id",
+                devicePubkeyB64u = fireTvPub
+            ),
+            LanDirectP2pServer.HouseholdDeviceRecord(
+                deviceId = "dev_bad_key",
+                devicePubkeyB64u = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" // all-zero small-order
+            )
+        )
+
+        val filtered = LanDirectP2pServer.filterActiveHouseholdDeviceKeys(
+            devices = devices,
+            responseUserHash = "uh_household_1",
+            expectedUserHash = "uh_household_1",
+            localDeviceId = "dev_phone_primary"
+        )
+        assertFalse(filtered.userHashMismatch)
+        assertFalse(filtered.localDeviceRevoked)
+        assertEquals(setOf("dev_phone_primary", "dev_firetv_stick_4k"), filtered.activeDevicePubKeysB64u.keys)
+        assertEquals(fireTvPub, filtered.activeDevicePubKeysB64u["dev_firetv_stick_4k"])
+        assertEquals(6, filtered.excludedCount)
+
+        // Mismatched top-level user_hash MUST fail closed
+        val mismatch = LanDirectP2pServer.filterActiveHouseholdDeviceKeys(
+            devices = devices,
+            responseUserHash = "uh_different_account",
+            expectedUserHash = "uh_household_1",
+            localDeviceId = "dev_phone_primary"
+        )
+        assertTrue(mismatch.userHashMismatch)
+        assertTrue(mismatch.activeDevicePubKeysB64u.isEmpty())
+
+        // Revoked local device MUST set localDeviceRevoked = true and exclude local device
+        val localRev = LanDirectP2pServer.filterActiveHouseholdDeviceKeys(
+            devices = listOf(
+                LanDirectP2pServer.HouseholdDeviceRecord(
+                    deviceId = "dev_phone_primary",
+                    devicePubkeyB64u = phonePub,
+                    revokedAt = 1_760_000_000_123L
+                ),
+                LanDirectP2pServer.HouseholdDeviceRecord(
+                    deviceId = "dev_firetv_stick_4k",
+                    devicePubkeyB64u = fireTvPub
+                )
+            ),
+            responseUserHash = "uh_household_1",
+            expectedUserHash = "uh_household_1",
+            localDeviceId = "dev_phone_primary"
+        )
+        assertTrue(localRev.localDeviceRevoked)
+        assertFalse(localRev.activeDevicePubKeysB64u.containsKey("dev_phone_primary"))
+    }
+
+    @Test
+    fun householdAllowlistCache_ttlRefreshBackoffAndFailClosedOnStaleOrRevocation() {
+        val (_, phonePub) = generateTestEd25519Pair()
+        val (_, fireTvPub) = generateTestEd25519Pair()
+        var nowMs = 10_000L
+        val fetchCount = AtomicInteger(0)
+        val nextFetchResult = AtomicReference<LanDirectP2pServer.AllowlistRefreshResult>(
+            LanDirectP2pServer.AllowlistRefreshResult.Success(
+                activeDevicePubKeysB64u = mapOf("dev_phone" to phonePub, "dev_firetv" to fireTvPub),
+                excludedCount = 0
+            )
+        )
+
+        val cache = LanDirectP2pServer.HouseholdAllowlistCache(
+            initialAllowedPubKeysB64u = mapOf("dev_phone" to phonePub, "dev_firetv" to fireTvPub),
+            refreshProvider = {
+                fetchCount.incrementAndGet()
+                nextFetchResult.get()
+            },
+            ttlMs = 60_000L,
+            maxStaleMs = 300_000L,
+            retryBackoffMs = 15_000L,
+            clockMs = { nowMs }
+        )
+
+        // Before TTL: served directly from cache (0 refreshes)
+        assertEquals(fireTvPub, cache.lookupAllowedPublicKey("dev_firetv"))
+        assertEquals(0, fetchCount.get())
+
+        // After TTL (60s): triggers refresh; Fire TV revoked on server -> evicted immediately
+        nextFetchResult.set(
+            LanDirectP2pServer.AllowlistRefreshResult.Success(
+                activeDevicePubKeysB64u = mapOf("dev_phone" to phonePub),
+                excludedCount = 1
+            )
+        )
+        nowMs += 61_000L
+        assertNull("Revoked Fire TV MUST be evicted after TTL refresh", cache.lookupAllowedPublicKey("dev_firetv"))
+        assertEquals(phonePub, cache.lookupAllowedPublicKey("dev_phone"))
+        assertEquals(1, fetchCount.get())
+        assertEquals(1, cache.snapshot().excludedDeviceCount)
+
+        // Transient error after next TTL: stays valid within maxStaleMs & respects retry backoff
+        nextFetchResult.set(LanDirectP2pServer.AllowlistRefreshResult.TransientError("OFFLINE"))
+        nowMs += 65_000L
+        assertEquals(phonePub, cache.lookupAllowedPublicKey("dev_phone"))
+        assertEquals(2, fetchCount.get())
+        // Lookup 5s later (inside 15s retry backoff) must NOT re-trigger refresh
+        nowMs += 5_000L
+        assertEquals(phonePub, cache.lookupAllowedPublicKey("dev_phone"))
+        assertEquals(2, fetchCount.get())
+
+        // Past maxStaleMs (300s from last successful load): MUST fail-closed!
+        nowMs += 240_000L
+        assertNull("Stale allowlist past maxStaleMs MUST fail-closed", cache.lookupAllowedPublicKey("dev_phone"))
+        assertTrue(cache.snapshot().isStaleFailClosed)
+        assertEquals(0, cache.snapshot().activeDeviceCount)
+
+        // Manual forceRefresh recovers when server is reachable again
+        nextFetchResult.set(
+            LanDirectP2pServer.AllowlistRefreshResult.Success(
+                activeDevicePubKeysB64u = mapOf("dev_phone" to phonePub, "dev_firetv" to fireTvPub)
+            )
+        )
+        val recovered = cache.forceRefresh()
+        assertTrue(recovered is LanDirectP2pServer.AllowlistRefreshResult.Success)
+        assertFalse(cache.snapshot().isStaleFailClosed)
+        assertEquals(fireTvPub, cache.lookupAllowedPublicKey("dev_firetv"))
+
+        // Explicit Revoked response MUST fail-closed immediately even at age=0
+        nextFetchResult.set(LanDirectP2pServer.AllowlistRefreshResult.Revoked("DEVICE_REVOKED"))
+        val revRes = cache.forceRefresh()
+        assertTrue(revRes is LanDirectP2pServer.AllowlistRefreshResult.Revoked)
+        assertTrue(cache.isRevokedFailClosed())
+        assertNull(cache.lookupAllowedPublicKey("dev_phone"))
+        assertNull(cache.lookupAllowedPublicKey("dev_firetv"))
+    }
+
+    @Test
+    fun lanDirectP2pServer_allowsHouseholdFireTvOnStartRefreshAndEvictsAfterManualReload() {
+        val dir = createTempDirectory("tp_lan_household_test_").toFile()
+        val server = LanDirectP2pServer()
+        try {
+            val (_, phonePub) = generateTestEd25519Pair()
+            val (fireTvPriv, fireTvPub) = generateTestEd25519Pair()
+
+            val chunkFile = OfflineVaultManager.resolveEncryptedChunkFile(dir, "src_household_4k", 0)
+            chunkFile.parentFile?.mkdirs()
+            val fullPayload = ByteArray(8192) { ((it * 13) and 0xFF).toByte() }
+            chunkFile.writeBytes(fullPayload)
+
+            val providerResult = AtomicReference<LanDirectP2pServer.AllowlistRefreshResult>(
+                LanDirectP2pServer.AllowlistRefreshResult.Success(
+                    activeDevicePubKeysB64u = mapOf(
+                        "dev_android_phone" to phonePub,
+                        "dev_firetv_livingroom" to fireTvPub
+                    ),
+                    excludedCount = 0
+                )
+            )
+
+            // Start with refreshOnStart = true (initial map only has phone; Fire TV arrives from refreshProvider)
+            val bound = server.start(
+                noBackupFilesDir = dir,
+                allowedDevicePubKeysB64u = mapOf("dev_android_phone" to phonePub),
+                bindHostOverride = "127.0.0.1",
+                allowlistRefreshProvider = { providerResult.get() },
+                refreshOnStart = true
+            )
+            assertNotNull(bound)
+            val (host, port) = bound!!
+            assertEquals(2, server.getAllowlistSnapshot().activeDeviceCount)
+
+            // Fire TV Stick MUST now be authorized to fetch encrypted chunks from Android host
+            val fireTvSlice = LanDirectP2pClient.fetchEncryptedChunkRange(
+                host = host,
+                port = port,
+                sourceId = "src_household_4k",
+                chunkIndex = 0,
+                offset = 512L,
+                length = 2048L,
+                deviceId = "dev_firetv_livingroom",
+                devicePrivSeed32 = fireTvPriv,
+                allowLoopbackForTest = true
+            )
+            assertNotNull("Household Fire TV Stick MUST be authorized by Android LAN-Beam", fireTvSlice)
+            assertTrue(fireTvSlice!!.contentEquals(fullPayload.copyOfRange(512, 2560)))
+
+            // Revoke Fire TV on server and trigger manual reload -> Fire TV MUST be rejected immediately
+            providerResult.set(
+                LanDirectP2pServer.AllowlistRefreshResult.Success(
+                    activeDevicePubKeysB64u = mapOf("dev_android_phone" to phonePub),
+                    excludedCount = 1
+                )
+            )
+            val reloadRes = server.refreshAllowlistNow()
+            assertTrue(reloadRes is LanDirectP2pServer.AllowlistRefreshResult.Success)
+            assertEquals(1, server.getAllowlistSnapshot().activeDeviceCount)
+
+            val deniedAfterRevoke = LanDirectP2pClient.fetchEncryptedChunkRange(
+                host = host,
+                port = port,
+                sourceId = "src_household_4k",
+                chunkIndex = 0,
+                offset = 0L,
+                length = 512L,
+                deviceId = "dev_firetv_livingroom",
+                devicePrivSeed32 = fireTvPriv,
+                allowLoopbackForTest = true
+            )
+            assertNull("Revoked Fire TV MUST be denied after allowlist reload", deniedAfterRevoke)
+
+            // Starting a new server with refreshOnStart = true when provider returns Revoked MUST fail-closed
+            val revokedServer = LanDirectP2pServer()
+            val revokedBound = revokedServer.start(
+                noBackupFilesDir = dir,
+                allowedDevicePubKeysB64u = mapOf("dev_android_phone" to phonePub),
+                bindHostOverride = "127.0.0.1",
+                allowlistRefreshProvider = { LanDirectP2pServer.AllowlistRefreshResult.Revoked("DEVICE_REVOKED") },
+                refreshOnStart = true
+            )
+            assertNull("Server MUST refuse to start when refreshOnStart detects revocation", revokedBound)
+            assertFalse(revokedServer.isRunning())
+        } finally {
+            server.stop()
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun lanDirectP2pServer_slowlorisTotalHeaderDeadlineDropsTrickledConnection() {
+        val dir = createTempDirectory("tp_lan_slowloris_test_").toFile()
+        val server = LanDirectP2pServer()
+        try {
+            val (_, pubB64u) = generateTestEd25519Pair()
+            val bound = server.start(
+                noBackupFilesDir = dir,
+                allowedDevicePubKeysB64u = mapOf("dev_firetv_1" to pubB64u),
+                bindHostOverride = "127.0.0.1",
+                headerReadDeadlineMs = 280L
+            )
+            assertNotNull(bound)
+            val (host, port) = bound!!
+
+            val startNs = System.nanoTime()
+            var serverClosedEarly = false
+            Socket().use { sock ->
+                sock.soTimeout = 1500
+                sock.connect(InetSocketAddress(host, port), 1000)
+                val out = sock.getOutputStream()
+                val input = sock.getInputStream()
+                // Trickle 1 byte every 75ms (< 280ms per-byte, but total > 280ms -> Slowloris!)
+                val probeBytes = "TPLAN1:src_603:0:0:512:dev_firetv_1:1760000000:nonce123456".toByteArray(Charsets.UTF_8)
+                for (b in probeBytes) {
+                    try {
+                        out.write(b.toInt())
+                        out.flush()
+                    } catch (_ioe: Exception) {
+                        serverClosedEarly = true
+                        break
+                    }
+                    Thread.sleep(75L)
+                    if ((System.nanoTime() - startNs) > 1_200_000_000L) break
+                }
+                if (!serverClosedEarly) {
+                    val respByte = try {
+                        input.read()
+                    } catch (_e: Exception) {
+                        -1
+                    }
+                    serverClosedEarly = respByte < 0
+                }
+            }
+            val elapsedMs = (System.nanoTime() - startNs) / 1_000_000L
+            assertTrue("Slowloris trickled connection MUST be terminated by total header deadline", serverClosedEarly)
+            assertTrue("Slowloris connection took too long ($elapsedMs ms) — per-byte soTimeout regression!", elapsedMs < 2_500L)
+        } finally {
+            server.stop()
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun lanDirectP2pServer_rfc1918PeerCheckAndRateLimitAuthFailLockout() {
+        // Strict RFC1918 peer check
+        assertTrue(LanDirectP2pServer.isAllowedLanPeerAddress(InetAddress.getByName("10.0.0.42"), allowLoopbackForTest = false))
+        assertTrue(LanDirectP2pServer.isAllowedLanPeerAddress(InetAddress.getByName("172.16.5.9"), allowLoopbackForTest = false))
+        assertTrue(LanDirectP2pServer.isAllowedLanPeerAddress(InetAddress.getByName("192.168.178.42"), allowLoopbackForTest = false))
+        assertFalse(LanDirectP2pServer.isAllowedLanPeerAddress(InetAddress.getByName("127.0.0.1"), allowLoopbackForTest = false))
+        assertTrue(LanDirectP2pServer.isAllowedLanPeerAddress(InetAddress.getByName("127.0.0.1"), allowLoopbackForTest = true))
+        assertFalse(LanDirectP2pServer.isAllowedLanPeerAddress(InetAddress.getByName("8.8.8.8"), allowLoopbackForTest = true))
+        assertFalse(LanDirectP2pServer.isAllowedLanPeerAddress(InetAddress.getByName("100.64.0.1"), allowLoopbackForTest = true))
+        assertFalse(LanDirectP2pServer.isAllowedLanPeerAddress(InetAddress.getByName("169.254.169.254"), allowLoopbackForTest = true))
+        assertFalse(LanDirectP2pServer.isAllowedLanPeerAddress(InetAddress.getByName("172.32.0.1"), allowLoopbackForTest = true))
+
+        // Unit test PeerRateLimiter sliding windows
+        var fakeClockMs = 1_000L
+        val limiter = LanDirectP2pServer.PeerRateLimiter(
+            rateWindowMs = 10_000L,
+            maxRequestsPerWindow = 3,
+            authFailWindowMs = 60_000L,
+            maxAuthFailsPerWindow = 2,
+            clockMs = { fakeClockMs }
+        )
+        assertTrue(limiter.allowConnection("192.168.1.50"))
+        assertTrue(limiter.allowConnection("192.168.1.50"))
+        assertTrue(limiter.allowConnection("192.168.1.50"))
+        assertFalse("4th request within 10s window MUST be rate-limited", limiter.allowConnection("192.168.1.50"))
+
+        // Advance past rateWindowMs -> allowed again
+        fakeClockMs += 11_000L
+        assertTrue(limiter.allowConnection("192.168.1.50"))
+
+        // 2 auth failures lock out peer IP for authFailWindowMs
+        limiter.recordAuthFailure("192.168.1.50")
+        limiter.recordAuthFailure("192.168.1.50")
+        assertFalse("Peer IP with 2 auth failures MUST be locked out", limiter.allowConnection("192.168.1.50"))
+        // Other LAN peer IP remains unaffected
+        assertTrue(limiter.allowConnection("192.168.1.51"))
+
+        // End-to-end socket lockout check on LanDirectP2pServer
+        val dir = createTempDirectory("tp_lan_rl_test_").toFile()
+        val tightLimiter = LanDirectP2pServer.PeerRateLimiter(
+            rateWindowMs = 10_000L,
+            maxRequestsPerWindow = 20,
+            authFailWindowMs = 60_000L,
+            maxAuthFailsPerWindow = 2
+        )
+        val server = LanDirectP2pServer(rateLimiter = tightLimiter)
+        try {
+            val (validPriv, validPub) = generateTestEd25519Pair()
+            val (badPriv, _) = generateTestEd25519Pair()
+            val chunkFile = OfflineVaultManager.resolveEncryptedChunkFile(dir, "src_rl_movie", 0)
+            chunkFile.parentFile?.mkdirs()
+            chunkFile.writeBytes(ByteArray(2048) { 0x5A })
+
+            val bound = server.start(
+                noBackupFilesDir = dir,
+                allowedDevicePubKeysB64u = mapOf("dev_firetv_1" to validPub),
+                bindHostOverride = "127.0.0.1"
+            )
+            assertNotNull(bound)
+            val (host, port) = bound!!
+
+            // 2 invalid-signature requests from 127.0.0.1 trigger auth-fail lockout
+            assertNull(
+                LanDirectP2pClient.fetchEncryptedChunkRange(
+                    host, port, "src_rl_movie", 0, 0L, 512L, "dev_firetv_1", badPriv, allowLoopbackForTest = true
+                )
+            )
+            assertNull(
+                LanDirectP2pClient.fetchEncryptedChunkRange(
+                    host, port, "src_rl_movie", 0, 0L, 512L, "dev_firetv_1", badPriv, allowLoopbackForTest = true
+                )
+            )
+            // 3rd request even with valid key MUST now be rejected by per-IP auth-fail lockout
+            assertNull(
+                "Locked-out peer IP MUST be dropped even with valid signature",
+                LanDirectP2pClient.fetchEncryptedChunkRange(
+                    host, port, "src_rl_movie", 0, 0L, 512L, "dev_firetv_1", validPriv, allowLoopbackForTest = true
+                )
+            )
+        } finally {
+            server.stop()
+            dir.deleteRecursively()
+        }
+    }
 }
+
