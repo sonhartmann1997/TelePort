@@ -431,6 +431,8 @@ class SetupActionsMixin:
         loaded_cnt = 0
         for key, row in self._step2_vault_field_map():
             val = saved.get(key, "").strip()
+            if not val and key == "BOT_TOKEN":
+                val = saved.get("TELEGRAM_BOT_TOKEN", "").strip()
             if val and not row.get_text().strip():
                 row.set_text(val)
                 loaded_cnt += 1
@@ -1510,7 +1512,7 @@ class SetupActionsMixin:
                     if wh_url:
                         msg = f"✅ @{uname} OK | Webhook aktiv ({wh_url})" + (f" | ⚠️ {wh_err}" if wh_err else "")
                     else:
-                        msg = f"✅ @{uname} OK | ⚠️ Webhook noch nicht gesetzt (Schritt 5 → Webhook aktivieren)"
+                        msg = f"✅ @{uname} OK | ⚠️ Webhook noch nicht gesetzt (Schritt 2E: Bot verbinden)"
                     ok_cnt += 1
                 else:
                     msg = f"❌ Bot-Token ungültig (HTTP {code_me}): {redact_sensitive_log_text(str(err_me or ''))}"
@@ -1537,7 +1539,7 @@ class SetupActionsMixin:
                     GLib.idle_add(self.chk_tmdb_row.set_subtitle, GLib.markup_escape_text("✅ TMDb-Schlüssel gültig (Filmposter & Infos funktionieren)"))
                     ok_cnt += 1
                 else:
-                    GLib.idle_add(self.chk_tmdb_row.set_subtitle, GLib.markup_escape_text(f"❌ TMDb abgelehnt (HTTP {c_tm}): {e_tm}"))
+                    GLib.idle_add(self.chk_tmdb_row.set_subtitle, GLib.markup_escape_text(f"❌ TMDb abgelehnt (HTTP {c_tm}): {redact_sensitive_log_text(str(e_tm or ''))}"))
                     fail_cnt += 1
             else:
                 GLib.idle_add(self.chk_tmdb_row.set_subtitle, GLib.markup_escape_text("⚪ Nicht im Feld (wenn schon auf Cloudflare gesendet, alles gut)"))
@@ -1634,7 +1636,7 @@ class SetupActionsMixin:
                 else:
                     GLib.idle_add(
                         self.chk_health_row.set_subtitle,
-                        GLib.markup_escape_text(f"❌ Server nicht erreichbar (HTTP {c_h}): {e_h}"),
+                        GLib.markup_escape_text(f"❌ Server nicht erreichbar (HTTP {c_h}): {redact_sensitive_log_text(str(e_h or ''))}"),
                     )
                     fail_cnt += 1
 

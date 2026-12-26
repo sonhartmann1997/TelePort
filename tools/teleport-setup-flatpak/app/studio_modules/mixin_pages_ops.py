@@ -432,7 +432,7 @@ class PagesOpsMixin:
         placeholder_grp = Adw.PreferencesGroup(title=GLib.markup_escape_text("Geladene Nutzer & Geräte"))
         placeholder_row = Adw.ActionRow(
             title=GLib.markup_escape_text("Noch keine Geräte geladen"),
-            subtitle=GLib.markup_escape_text("Wird automatisch geladen oder oben über „Liste laden“ aktualisiert."),
+            subtitle=GLib.markup_escape_text("Wird automatisch geladen oder oben über „Aktualisieren“ neu abgefragt."),
         )
         placeholder_row.add_prefix(Gtk.Image.new_from_icon_name("system-users-symbolic"))
         placeholder_grp.add(placeholder_row)
@@ -454,7 +454,7 @@ class PagesOpsMixin:
             "clicked",
             lambda _b: self._copy_text_to_clipboard(self._last_directory_raw_json, "Technisches JSON kopiert!")
             if self._last_directory_raw_json
-            else self.show_toast("Bitte zuerst oben „Liste laden“ klicken."),
+            else self.show_toast("Bitte zuerst oben „Aktualisieren“ klicken."),
         )
         self.adm_tech_details_exp.add_suffix(b_cp_json)
 

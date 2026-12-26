@@ -838,6 +838,8 @@ class VipKeysMixin:
             bind_ok = bool(parsed.get("enc_key_bind_valid"))
             if not bind_ok:
                 return False, "Warnung: Geräte-Schlüsselsignatur (TP_ENC_BIND) ungültig — nicht freigeben!"
+            if parsed.get("sas3_server_mismatch"):
+                return False, "Sicherheitswarnung: Vergleichssymbole (SAS3) weichen vom Server-Fingerprint ab — möglichen Angriff vermuten, NICHT freigeben!"
 
             def _show() -> bool:
                 self._active_live_pairing_ticket = parsed

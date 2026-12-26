@@ -340,7 +340,7 @@ class OpsOfflineMixin:
             argv = ["npx", "tsx", "scripts/admin-ops.ts", "bot-auto-setup", "--worker-url", worker_url, "--vault-dir", vault_dir]
             if standby_csv:
                 argv.extend(["--standby-urls", standby_csv])
-            rc_a, _ = self._exec_sync_host(argv, repo_dir)
+            rc_a, _ = self._exec_sync_host(argv, repo_dir, env_extra)
             if rc_a != 0:
                 return False, "Bot-Auto-Setup fehlgeschlagen (prüfe Bot-Token & Admin-Key)."
             return True, "Bot ist per Bot API 10.5 abgesichert, Webhook aktiv & Hydra-Anker gespeichert!"
@@ -449,6 +449,8 @@ class OpsOfflineMixin:
             rc, _ = self._exec_sync_host(argv, repo_dir, extra_env)
             if rc != 0:
                 return False, "Bot konnte nicht gespeichert werden (evtl. 5-Bot-pro-Kanal-Limit erreicht)."
+            if raw_tok:
+                GLib.idle_add(self.adm_bot_token_row.set_text, "")
             rc2, out2 = self._exec_sync_host(
                 ["npx", "tsx", "scripts/admin-ops.ts", "list-delivery-bots", "--worker-url", worker_url, "--vault-dir", vault_dir],
                 repo_dir,
@@ -1286,7 +1288,7 @@ class OpsOfflineMixin:
     def _on_toggle_lan_beam(self, _btn: Gtk.Button) -> None:
         if self._lan_server_socket is not None:
             self._stop_lan_beam_internal()
-            self.lan_toggle_btn.set_label("Beam starten")
+            self.lan_toggle_btn.set_label("Starten")
             self.lan_copy_btn.set_sensitive(False)
             self.lan_beam_status_row.set_subtitle("⚪ Gestoppt")
             self._refresh_offline_vault_summary_only()
@@ -1303,7 +1305,6 @@ class OpsOfflineMixin:
                 return False, "Keine private RFC1918 Heim-WLAN-IP (192.168.*/10.*) gefunden."
             if not worker_url.startswith("https://"):
                 return False, "Bitte erst Server-Adresse (https://…) konfigurieren."
-            self._lan_keys_lock = threading.Lock()
             self._lan_keys_refreshing = False
             allowed_keys = self._reload_lan_allowed_keys(repo_dir, vault_dir, worker_url, quiet=False)
             if allowed_keys is None:

@@ -46,14 +46,15 @@ FORBIDDEN_VAULT_CF_KEYS = {
 }
 
 _LOG_REDACT_PATTERNS: List[Tuple[re.Pattern, str]] = [
-    (re.compile(r"(#(?:inv|card)=)[A-Za-z0-9._-]{8,}"), r"\1[REDACTED]"),
-    (re.compile(r"\bTPKEY1:[A-Za-z0-9._-]{8,}"), "TPKEY1:[REDACTED]"),
+    (re.compile(r"(#(?:inv|card|tp_invite)=)[A-Za-z0-9._%-]{8,}"), r"\1[REDACTED]"),
+    (re.compile(r"\bTPKEY1(?::|%3[Aa])[A-Za-z0-9._%-]{8,}"), "TPKEY1:[REDACTED]"),
     (re.compile(r"\btpgp_[A-Za-z0-9_-]{8,}"), "tpgp_[REDACTED]"),
+    (re.compile(r"([?&](?:api_key|apikey)=)[^&\s\"']+", re.IGNORECASE), r"\1[REDACTED]"),
     (re.compile(r"(Bearer\s+)[A-Za-z0-9._-]{12,}", re.IGNORECASE), r"\1[REDACTED]"),
     (re.compile(r"\b\d{6,12}:[A-Za-z0-9_-]{25,}\b"), "[TG_BOT_TOKEN_REDACTED]"),
     (
         re.compile(
-            r'("(?:claim_token|magic_link|copyable_code|pass_token|user_psk|live_app_key|api_hash|private_key|admin_priv_key|session_token|whatsapp_share_text|telegram_share_text)"\s*:\s*")[^"]+(")',
+            r'("(?:claim_token|magic_link|copyable_code|pass_token|user_psk|live_app_key|api_hash|private_key|admin_priv_key|session_token|tpkey_code|pwa_invite_link|whatsapp_share_text|telegram_share_text)"\s*:\s*")[^"]+(")',
             re.IGNORECASE,
         ),
         r"\1[REDACTED]\2",

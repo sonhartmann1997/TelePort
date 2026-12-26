@@ -18,6 +18,7 @@ from gi.repository import Adw, GLib, Gtk  # noqa: E402
 from studio_modules.helpers_core import (
     extract_json_array_from_output,
     extract_json_object_from_output,
+    redact_sensitive_log_text,
     save_config,
     sync_wrangler_vars,
 )
@@ -25,10 +26,19 @@ from studio_modules.helpers_core import (
 class ImportR2Mixin:
     def _on_reset_delta_state(self, _btn: Gtk.Button) -> None:
         state_file = Path(self.cfg["state_file"])
-        if state_file.is_file():
-            state_file.unlink()
-        self._refresh_autofill_status()
-        self.show_toast("Zurückgesetzt — nächster Upload überträgt alle Einträge.")
+
+        def _do_reset() -> None:
+            if state_file.is_file():
+                state_file.unlink()
+            self._refresh_autofill_status()
+            self.show_toast("Zurückgesetzt — nächster Upload überträgt alle Einträge.")
+
+        self._confirm_action(
+            "Änderungs-Merker zurücksetzen?",
+            "Beim nächsten Upload werden alle Filme und Serien erneut komplett übertragen (auf dem Server wird nichts gelöscht).",
+            "Ja, zurücksetzen",
+            _do_reset,
+        )
 
     def _fetch_d1_head_sync(
         self,
@@ -447,7 +457,12 @@ class ImportR2Mixin:
 
             if rb_master.get_active():
                 mode = "snap" if rb_snap.get_active() else ("midnight" if rb_mid.get_active() else "direct")
-                self._run_clean_master_catalog_reset_and_upload(mode)
+                self._confirm_action(
+                    "Kompletten Live-Katalog vorher leeren?",
+                    "Alle vorhandenen Filme und Serien in der Online-Datenbank werden gelöscht und danach aus der ausgewählten Datei neu aufgebaut. Nutzer, Geräte und Schlüssel bleiben erhalten.",
+                    "Ja, leeren & neu aufbauen",
+                    lambda m=mode: self._run_clean_master_catalog_reset_and_upload(m),
+                )
                 return
 
             if rb_snap.get_active():
@@ -632,12 +647,10 @@ class ImportR2Mixin:
     def _append_r2_snap_log(self, text: str) -> None:
         if not hasattr(self, "r2_snap_log_buf"):
             return
-        # Never log secret material
-        if any(tok in text for tok in ("admin_ed25519_private", "live_app_key", "user_psk", "escrow_x25519_private")):
-            return
+        safe_text = redact_sensitive_log_text(text)
         def _do() -> bool:
             end_it = self.r2_snap_log_buf.get_end_iter()
-            self.r2_snap_log_buf.insert(end_it, text + "\n")
+            self.r2_snap_log_buf.insert(end_it, safe_text + "\n")
             return False
         GLib.idle_add(_do)
 

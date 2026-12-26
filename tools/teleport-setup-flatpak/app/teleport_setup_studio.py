@@ -164,6 +164,7 @@ class TelePortSetupWindow(
         self._lan_stop_event = threading.Event()
         self._lan_bound_endpoint: str = ""
         self._lan_allowed_keys: Dict[str, str] = {}
+        self._lan_keys_lock = threading.Lock()
         self.connect("close-request", self._on_window_close_cleanup)
         self._install_css_provider()
 

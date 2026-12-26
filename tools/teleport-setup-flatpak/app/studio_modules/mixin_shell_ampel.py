@@ -523,7 +523,7 @@ class ShellAmpelMixin:
         )
 
         dlg = Adw.AlertDialog(
-            heading="Kanäle aus catalog.ndjson übernehmen?",
+            heading=f"Kanäle aus {fname} übernehmen?",
             body="",
         )
         dlg.set_body_use_markup(True)
@@ -847,7 +847,7 @@ class ShellAmpelMixin:
                                 parts.append(f"{warn_c} Warnung(en)")
                             if err_c:
                                 parts.append(f"{err_c} Fehler")
-                            self.show_toast("Live-Check: " + " · ".join(parts) + " — klicke rechts auf „Jetzt beheben“.")
+                            self.show_toast("Live-Check: " + " · ".join(parts) + " — klicke rechts auf „Beheben“.")
                     return False
 
                 GLib.idle_add(_apply_all)

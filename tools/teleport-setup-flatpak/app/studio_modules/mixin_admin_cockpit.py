@@ -989,7 +989,10 @@ class AdminCockpitMixin:
                     return False, str(data_err.get("message") or f"Schlüssel für „{device_name}“ konnte nicht gesendet werden.")
                 except Exception:
                     return False, f"Schlüssel für „{device_name}“ konnte nicht gesendet werden (siehe Details)."
-            data = extract_json_object_from_output(out)
+            try:
+                data = extract_json_object_from_output(out)
+            except Exception:
+                return False, f"Antwort für „{device_name}“ konnte nicht gelesen werden — bitte Liste aktualisieren."
             granted = int(data.get("granted_devices") or 0)
             if granted > 0:
                 return True, f"Film-Schlüssel direkt an „{device_name}“ ({who_txt}) gesendet!"
@@ -1022,7 +1025,10 @@ class AdminCockpitMixin:
                 except Exception:
                     pass
                 return False, f"Schlüssel für {who_txt} konnte nicht verteilt werden (siehe Details)."
-            data = extract_json_object_from_output(out)
+            try:
+                data = extract_json_object_from_output(out)
+            except Exception:
+                return False, f"Antwort für {who_txt} konnte nicht gelesen werden — bitte Liste aktualisieren."
             granted = int(data.get("granted_devices") or 0)
             skipped_psk = len(data.get("skipped_missing_psk") or [])
             if granted == 0:
@@ -1042,7 +1048,6 @@ class AdminCockpitMixin:
         vault_dir = self.vault_dir_row.get_text().strip()
         worker_url = self.worker_url_row.get_text().strip()
         label = self.adm_tg_label_row.get_text().strip()
-        save_admin_contact_0600(vault_dir, tg_id, label)
         r_idx = self.adm_role_row.get_selected()
         s_idx = self.adm_status_row.get_selected()
         role = self.adm_role_codes[r_idx] if 0 <= r_idx < len(self.adm_role_codes) else "member"
@@ -1058,9 +1063,10 @@ class AdminCockpitMixin:
                 argv.extend(["--label", label])
             if status == "active":
                 argv.append("--ensure-psk")
-            rc, out = self._exec_sync_host(argv, repo_dir)
+            rc, out = self._exec_sync_host(argv, repo_dir, log_output=False)
             if rc != 0:
                 return False, translate_teleport_cli_error(out, "Speichern fehlgeschlagen.")
+            save_admin_contact_0600(vault_dir, tg_id, label)
             self._reload_devices_sync_and_render(repo_dir, worker_url, vault_dir)
             return True, f"Nutzer {tg_id} als {role} ({status}) gespeichert!"
 
@@ -1076,6 +1082,14 @@ class AdminCockpitMixin:
         worker_url = self.worker_url_row.get_text().strip()
         uh_local = compute_user_hash_local(vault_dir, tg_id) or ""
         used_30d, max_30d = self._lookup_cached_user_revocations_30d(uh_local)
+        existing_role = "member"
+        if uh_local and isinstance(self._last_directory_data, dict):
+            for u in self._last_directory_data.get("users") or []:
+                if isinstance(u, dict) and str(u.get("user_hash") or "") == uh_local:
+                    raw_role = str(u.get("role") or "").strip().lower()
+                    if raw_role in ("admin", "trusted", "member"):
+                        existing_role = raw_role
+                    break
 
         def _do_revoke() -> None:
             def task() -> Tuple[bool, str]:
@@ -1083,9 +1097,10 @@ class AdminCockpitMixin:
                     [
                         "npx", "tsx", "scripts/admin-ops.ts", "upsert-user",
                         "--worker-url", worker_url, "--vault-dir", vault_dir,
-                        "--tg-id", tg_id, "--role", "member", "--status", "revoked",
+                        "--tg-id", tg_id, "--role", existing_role, "--status", "revoked",
                     ],
                     repo_dir,
+                    log_output=False,
                 )
                 if rc != 0:
                     return False, translate_teleport_cli_error(out, "Sperren fehlgeschlagen.")
