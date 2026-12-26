@@ -2215,14 +2215,14 @@ def check_vault_pubkey_against_worker(
 
 
 STEPS = [
-    ("start", "Assistent &amp; Übersicht", "go-home-symbolic"),
-    ("import", "Filme &amp; Katalog", "document-send-symbolic"),
+    ("start", "Übersicht", "go-home-symbolic"),
+    ("import", "Filme &amp; Serien", "document-send-symbolic"),
     ("admin", "Freunde &amp; Geräte", "system-users-symbolic"),
-    ("keys", "Setup: Schlüssel &amp; Backup", "dialog-password-symbolic"),
-    ("cloudflare", "Setup: Cloudflare &amp; Bot", "network-server-symbolic"),
-    ("github", "Setup: Android-App", "software-update-available-symbolic"),
-    ("recovery", "Notfall &amp; Sicherung", "drive-harddisk-symbolic"),
-    ("offline", "Offline-Koffer &amp; LAN", "network-workgroup-symbolic"),
+    ("keys", "Einrichtung: Schlüssel", "dialog-password-symbolic"),
+    ("cloudflare", "Einrichtung: Server &amp; Bot", "network-server-symbolic"),
+    ("github", "Einrichtung: Handy-/TV-App", "software-update-available-symbolic"),
+    ("recovery", "Sicherung &amp; Notfall", "drive-harddisk-symbolic"),
+    ("offline", "Offline &amp; Heim-WLAN", "network-workgroup-symbolic"),
 ]
 
 SECONDARY_STEP_IDS = ("keys", "cloudflare", "github", "recovery", "offline")
@@ -2334,7 +2334,7 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
         content_toolbar.add_top_bar(content_header)
 
         self.vault_mismatch_banner = Adw.Banner()
-        self.vault_mismatch_banner.set_title(GLib.markup_escape_text("Vault-Schlüssel weicht vom Live-Worker ab"))
+        self.vault_mismatch_banner.set_title(GLib.markup_escape_text("Lokaler Schlüssel weicht vom Server ab"))
         self.vault_mismatch_banner.set_button_label("Jetzt abgleichen")
         self.vault_mismatch_banner.set_revealed(False)
         self.vault_mismatch_banner.connect("button-clicked", self._on_vault_mismatch_banner_clicked)
@@ -2342,9 +2342,9 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
 
         self.storage_channels_banner = Adw.Banner()
         self.storage_channels_banner.set_title(
-            GLib.markup_escape_text("0 Speicherkanäle in D1 (storage_channels) — Kanäle aus catalog.ndjson übernehmen")
+            GLib.markup_escape_text("Noch keine Film-Kanäle hinterlegt — aus deiner Katalog-Datei übernehmen")
         )
-        self.storage_channels_banner.set_button_label("Kanäle aus catalog.ndjson übernehmen")
+        self.storage_channels_banner.set_button_label("Kanäle übernehmen")
         self.storage_channels_banner.set_revealed(False)
         self.storage_channels_banner.connect("button-clicked", self._on_import_channels_from_catalog_banner_clicked)
         content_toolbar.add_top_bar(self.storage_channels_banner)
@@ -2705,20 +2705,20 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
                 more = len(self._cached_catalog_channels) - 3
                 extra = f" (+{more} weitere)" if more > 0 else ""
                 banner_txt = (
-                    f"Noch 0 Speicherkanäle in D1 — {len(self._cached_catalog_channels)} Kanal-ID(s) in "
-                    f"{Path(cat_path).name} erkannt: {preview_ids}{extra}"
+                    f"Noch keine Film-Kanäle hinterlegt — {len(self._cached_catalog_channels)} Kanal-ID(s) in "
+                    f"{Path(cat_path).name} gefunden: {preview_ids}{extra}"
                 )
             else:
                 banner_txt = (
-                    f"Noch 0 Speicherkanäle in D1 (storage_channels) — {Path(cat_path).name} gefunden"
+                    f"Noch keine Film-Kanäle hinterlegt — {Path(cat_path).name} gefunden"
                 )
                 if not self._catalog_scan_in_flight:
                     self._schedule_background_catalog_channel_preview(cat_path)
         else:
-            banner_txt = "Noch 0 Speicherkanäle in D1 (storage_channels) — Kanäle aus catalog.ndjson übernehmen"
+            banner_txt = "Noch keine Film-Kanäle hinterlegt — aus deiner Katalog-Datei übernehmen"
 
         self.storage_channels_banner.set_title(GLib.markup_escape_text(banner_txt))
-        self.storage_channels_banner.set_button_label("Kanäle aus catalog.ndjson übernehmen")
+        self.storage_channels_banner.set_button_label("Kanäle übernehmen")
         self.storage_channels_banner.set_revealed(True)
         return False
 
@@ -3730,7 +3730,7 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
         grp_more = Adw.PreferencesGroup()
         exp_check = Adw.ExpanderRow(
             title="Einrichtung &amp; Einstellungen",
-            subtitle="Checkliste (7 Schritte), Projekt-Ordner &amp; Datenbank-Name",
+            subtitle="Checkliste, Projekt-Ordner &amp; Datenbank-Name",
         )
         def _add_exp_overview_row(title: str, target_step: str) -> Adw.ActionRow:
             row = Adw.ActionRow(title=title, subtitle="Prüfe…")
@@ -3743,11 +3743,11 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
 
         self.overview_keys_row = _add_exp_overview_row("1. Eigene Schlüssel", "keys")
         self.overview_backup_row = _add_exp_overview_row("2. Schlüssel-Backup", "keys")
-        self.overview_bot_row = _add_exp_overview_row("3. Telegram-Bot &amp; API", "cloudflare")
-        self.overview_db_row = _add_exp_overview_row("4. Cloud-Datenbank", "cloudflare")
+        self.overview_bot_row = _add_exp_overview_row("3. Telegram-Bot", "cloudflare")
+        self.overview_db_row = _add_exp_overview_row("4. Server &amp; Datenbank", "cloudflare")
         self.overview_delta_row = _add_exp_overview_row("5. Filme &amp; Serien", "import")
-        self.overview_antiban_row = _add_exp_overview_row("6. Anti-Ban-Schutz", "offline")
-        self.overview_offline_row = _add_exp_overview_row("7. Offline-Koffer", "offline")
+        self.overview_antiban_row = _add_exp_overview_row("6. Spam-Schutz", "offline")
+        self.overview_offline_row = _add_exp_overview_row("7. Offline-Speicher", "offline")
 
         self.repo_dir_row = self._add_path_row(
             exp_check, "Projekt-Ordner", self.cfg["repo_dir"], True, self._on_repo_dir_changed
@@ -3781,15 +3781,15 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
         btn_gen_all.connect("clicked", self._on_generate_everything)
         grp_gen.add(btn_gen_all)
 
-        exp_opt = Adw.ExpanderRow(title="Profi-Optionen (Schlüssel neu erzeugen / Public Key kopieren)")
-        self.pubkey_row = Adw.ActionRow(title="Öffentlicher Admin-Key", subtitle="Noch nicht erstellt")
+        exp_opt = Adw.ExpanderRow(title="Weitere Optionen (Schlüssel anzeigen oder neu erstellen)")
+        self.pubkey_row = Adw.ActionRow(title="Öffentlicher Haupt-Schlüssel", subtitle="Noch nicht erstellt")
         btn_cp_pub = Gtk.Button(icon_name="edit-copy-symbolic", valign=Gtk.Align.CENTER)
         btn_cp_pub.add_css_class("flat")
         btn_cp_pub.connect("clicked", self._on_copy_pubkey)
         self.pubkey_row.add_suffix(btn_cp_pub)
         exp_opt.add_row(self.pubkey_row)
 
-        self.apk_fp_row = Adw.ActionRow(title="Android-App Fingerabdruck (SHA-256)", subtitle="Noch nicht erstellt")
+        self.apk_fp_row = Adw.ActionRow(title="Prüfwert der Handy-App", subtitle="Noch nicht erstellt")
         btn_cp_fp = Gtk.Button(icon_name="edit-copy-symbolic", valign=Gtk.Align.CENTER)
         btn_cp_fp.add_css_class("flat")
         btn_cp_fp.connect("clicked", self._on_copy_apk_fingerprint)
@@ -3856,29 +3856,29 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
         grp_in.add(self.bot_token_row)
 
         exp_bot_guide = Adw.ExpanderRow(
-            title="🤖 Anleitung: Telegram-Bot in 4 Schritten richtig einrichten",
-            subtitle="Kurz &amp; verständlich — hier aufklappen, wenn du deinen Bot zum ersten Mal verbindest",
+            title="🤖 Anleitung: Telegram-Bot in 4 Schritten einrichten",
+            subtitle="Kurz &amp; verständlich — hier aufklappen, wenn du deinen Bot neu verbindest",
         )
         for g_title, g_sub in (
-            ("1. Bot bei @BotFather anlegen", "Schreib in Telegram @BotFather an → sende /newbot → Name vergeben → den erhaltenen Bot-Token oben einfügen."),
-            ("2. Bot in deine privaten Film-Kanäle einladen", "Öffne jeden privaten Film-/Speicherkanal → Kanalinfo → Administratoren → Deinen Bot hinzufügen (Nachrichten posten &amp; löschen)."),
-            ("3. Optional fürs Freundes-Netzwerk (Bot-to-Bot)", "Nur wenn mehrere Bots sich automatisch abgleichen sollen: In @BotFather → /mybots → Bot Settings → Bot-to-Bot Communication aktivieren."),
-            ("4. Alles per 1-Klick verbinden &amp; absichern", "Unten Cloudflare (A–D) ausführen und danach Schritt E „Bot einrichten“ klicken — das setzt Webhook, Mini-App-Button &amp; Schutzsperre automatisch!"),
+            ("1. Bot bei @BotFather anlegen", "Schreib in Telegram @BotFather an → sende /newbot → Name vergeben → den erhaltenen Code oben einfügen."),
+            ("2. Bot in deine privaten Film-Kanäle einladen", "Öffne jeden privaten Film-Kanal → Kanalinfo → Administratoren → Deinen Bot hinzufügen (Nachrichten posten &amp; löschen)."),
+            ("3. Optional für Freunde", "Nur wenn mehrere Bots sich automatisch abgleichen sollen: In @BotFather → /mybots → Bot Settings → Bot-to-Bot Communication aktivieren."),
+            ("4. Alles per 1-Klick verbinden", "Unten A–D ausführen und danach Schritt E „Bot einrichten“ klicken — das verbindet Bot, Menü &amp; Datenschutz automatisch!"),
         ):
             exp_bot_guide.add_row(Adw.ActionRow(title=g_title, subtitle=g_sub))
         grp_in.add(exp_bot_guide)
 
         autofill_row = Adw.ActionRow(
-            title="Auto-Fill, Merken &amp; API-Test (1 Klick)",
-            subtitle="Alle Felder werden beim Start automatisch aus deinem lokalen Tresor geladen und beim Merken/Senden mitgesichert",
+            title="Automatisch ausfüllen, merken &amp; prüfen",
+            subtitle="Lädt gespeicherte Zugänge beim Start automatisch und sichert sie im Backup mit",
         )
         af_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6, valign=Gtk.Align.CENTER)
         btn_af = Gtk.Button(label="Auto-Fill")
         btn_af.connect("clicked", self._on_autofill_all_vars)
         btn_save_local = Gtk.Button(label="Lokal merken")
-        btn_save_local.set_tooltip_text("Speichert alle eingegebenen Tokens & Variablen lokal (chmod 0600) — wird beim nächsten Start automatisch geladen & im .tpvault.enc-Backup mitgesichert")
+        btn_save_local.set_tooltip_text("Speichert alle eingegebenen Daten sicher auf diesem PC — wird beim nächsten Start automatisch geladen & im Backup mitgesichert")
         btn_save_local.connect("clicked", self._on_save_step2_local)
-        btn_check = Gtk.Button(label="APIs testen")
+        btn_check = Gtk.Button(label="Verbindung testen")
         btn_check.add_css_class("suggested-action")
         btn_check.connect("clicked", self._on_run_api_checks)
         af_box.append(btn_af)
@@ -3888,15 +3888,15 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
         grp_in.add(autofill_row)
 
         self.api_check_expander = Adw.ExpanderRow(
-            title="Ergebnis der API- &amp; Verbindungs-Prüfung",
-            subtitle="Klicke oben auf „APIs testen“, um Telegram, TMDb, OMDb, Cloudflare &amp; Admin-Key live zu prüfen",
+            title="Ergebnis der Verbindungs-Prüfung",
+            subtitle="Klicke oben auf „Verbindung testen“, um Telegram, Poster-Dienst, Cloudflare &amp; Schlüssel zu prüfen",
         )
-        self.chk_tg_row = Adw.ActionRow(title="Telegram Bot &amp; Webhook", subtitle="Noch nicht geprüft")
+        self.chk_tg_row = Adw.ActionRow(title="Telegram-Bot &amp; Verbindung", subtitle="Noch nicht geprüft")
         self.chk_tmdb_row = Adw.ActionRow(title="TMDb (Filmposter &amp; Beschreibungen)", subtitle="Noch nicht geprüft")
         self.chk_extras_row = Adw.ActionRow(title="OMDb &amp; KinoCheck (Bewertungen &amp; Trailer)", subtitle="Noch nicht geprüft")
-        self.chk_cf_row = Adw.ActionRow(title="Cloudflare (Login, Datenbank D1 &amp; KV)", subtitle="Noch nicht geprüft")
-        self.chk_health_row = Adw.ActionRow(title="TelePort-Server (/health)", subtitle="Noch nicht geprüft")
-        self.chk_admin_sig_row = Adw.ActionRow(title="Admin-Signatur (lokaler Schlüssel ↔ Server)", subtitle="Noch nicht geprüft")
+        self.chk_cf_row = Adw.ActionRow(title="Cloudflare (Login &amp; Datenbank)", subtitle="Noch nicht geprüft")
+        self.chk_health_row = Adw.ActionRow(title="TelePort-Server erreichbar", subtitle="Noch nicht geprüft")
+        self.chk_admin_sig_row = Adw.ActionRow(title="Admin-Schlüssel (PC ↔ Server)", subtitle="Noch nicht geprüft")
         for r in (
             self.chk_tg_row,
             self.chk_tmdb_row,
@@ -4073,7 +4073,7 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
         r1.add_suffix(b1)
         grp_act.add(r1)
 
-        r2 = Adw.ActionRow(title="B. Cloud-Datenbank (D1) &amp; KV prüfen", subtitle="Prüft Datenbank „teleport-db“, KV „MOVIE_SAVED“ &amp; aktive Cloudflare-Secrets")
+        r2 = Adw.ActionRow(title="B. Datenbank &amp; Speicher prüfen", subtitle="Prüft deine Cloudflare-Datenbank, deinen Speicher &amp; aktive Zugänge")
         b2_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6, valign=Gtk.Align.CENTER)
         b2a = Gtk.Button(label="Prüfen")
         b2a.connect("clicked", self._on_list_d1_databases)
@@ -4085,25 +4085,25 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
         grp_act.add(r2)
 
         self.cf_remote_exp = Adw.ExpanderRow(
-            title="Live-Status auf Cloudflare (D1, KV &amp; gesetzte Secrets)",
-            subtitle="Klicke oben auf „Prüfen“, um zu sehen, was bereits auf Cloudflare aktiv ist",
+            title="Status auf Cloudflare (Datenbank, Speicher &amp; Zugänge)",
+            subtitle="Klicke oben auf „Prüfen“, um zu sehen, was bereits eingerichtet ist",
         )
-        self.cf_remote_d1_row = Adw.ActionRow(title="Cloud-Datenbank (D1)", subtitle="Noch nicht geprüft")
-        self.cf_remote_kv_row = Adw.ActionRow(title="KV-Speicher (Web-Login &amp; Sessions)", subtitle="Noch nicht geprüft")
-        self.cf_remote_sec_row = Adw.ActionRow(title="Aktive Secrets auf Cloudflare (nur Namen)", subtitle="Noch nicht geprüft")
+        self.cf_remote_d1_row = Adw.ActionRow(title="Datenbank", subtitle="Noch nicht geprüft")
+        self.cf_remote_kv_row = Adw.ActionRow(title="Anmelde-Speicher", subtitle="Noch nicht geprüft")
+        self.cf_remote_sec_row = Adw.ActionRow(title="Hinterlegte Zugangsdaten (nur Namen)", subtitle="Noch nicht geprüft")
         self.cf_remote_exp.add_row(self.cf_remote_d1_row)
         self.cf_remote_exp.add_row(self.cf_remote_kv_row)
         self.cf_remote_exp.add_row(self.cf_remote_sec_row)
         grp_act.add(self.cf_remote_exp)
 
-        r3 = Adw.ActionRow(title="C. Zugangsdaten an Cloudflare senden", subtitle="Überträgt Bot-Token, Admin-ID &amp; öffentliche Sicherheitsschlüssel")
+        r3 = Adw.ActionRow(title="C. Zugangsdaten an Cloudflare senden", subtitle="Überträgt Bot-Token, deine Telegram-ID &amp; Sicherheitsdaten")
         b3 = Gtk.Button(label="Senden", valign=Gtk.Align.CENTER)
         b3.add_css_class("suggested-action")
         b3.connect("clicked", self._on_push_cf_secrets)
         r3.add_suffix(b3)
         grp_act.add(r3)
 
-        r4 = Adw.ActionRow(title="D. Tabellen vorbereiten &amp; Server starten", subtitle="Richtet die Datenbank ein und startet deinen TelePort-Server")
+        r4 = Adw.ActionRow(title="D. Tabellen vorbereiten &amp; Server starten", subtitle="Richtet die Datenbank ein und startet deinen Server")
         b4 = Gtk.Button(label="Server starten", valign=Gtk.Align.CENTER)
         b4.add_css_class("suggested-action")
         b4.connect("clicked", self._on_migrate_and_deploy)
@@ -4111,8 +4111,8 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
         grp_act.add(r4)
 
         r5 = Adw.ActionRow(
-            title="E. Bot automatisch absichern &amp; einrichten (1-Klick)",
-            subtitle="Setzt Webhook, Mini-App-Button, Privatsphäre-Sperre (Bot API 10.5) &amp; Hydra-Notfall-Anker",
+            title="E. Bot automatisch einrichten &amp; absichern",
+            subtitle="Verbindet deinen Bot mit dem Server, setzt das Menü und aktiviert den Datenschutz",
         )
         b5 = Gtk.Button(label="Bot einrichten", valign=Gtk.Align.CENTER)
         b5.add_css_class("suggested-action")
@@ -4121,10 +4121,10 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
         grp_act.add(r5)
 
         r6 = Adw.ActionRow(
-            title="F. Live-Smoke-Test ausführen (Stufe 1–2)",
-            subtitle="Prüft /health, /sw.js, Sicherheits-Header &amp; Bot-Webhook direkt live auf dem Worker",
+            title="F. Verbindungstest starten",
+            subtitle="Prüft live, ob Server, Sicherheits-Einstellungen und Bot erreichbar sind",
         )
-        b6 = Gtk.Button(label="Smoke-Test", valign=Gtk.Align.CENTER)
+        b6 = Gtk.Button(label="Test starten", valign=Gtk.Align.CENTER)
         b6.connect("clicked", self._on_run_smoke_test)
         r6.add_suffix(b6)
         grp_act.add(r6)
@@ -4175,20 +4175,20 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
 
         grp_src = Adw.PreferencesGroup(
             title="Filme &amp; Serien aktualisieren",
-            description="Datei wählen und starten — Delta-Diff, Staffel-Packing (80–90 % weniger D1-Writes) und Multi-Row-Batching laufen automatisch im Hintergrund.",
+            description="Datei wählen und starten — nur geänderte Einträge werden hochgeladen, Staffeln automatisch zusammengefasst.",
         )
 
         self.import_input_row = self._add_path_row(
             grp_src, "Katalog-Datei (.db, .ndjson, .json, .csv)", self.cfg.get("import_input_file", ""), False, self._on_import_input_changed
         )
         btn_merge_inline = Gtk.Button(label="Kanäle vereinen…", valign=Gtk.Align.CENTER)
-        btn_merge_inline.set_tooltip_text("2+ Kanal-Dateien lokal zu einer Master-Datei zusammenführen (ohne doppelte Filme zu überschreiben)")
+        btn_merge_inline.set_tooltip_text("Mehrere Kanal-Dateien lokal zu einer einzigen Datei zusammenführen (ohne doppelte Filme zu verlieren)")
         btn_merge_inline.connect("clicked", self._on_merge_channel_files)
         self.import_input_row.add_suffix(btn_merge_inline)
 
         act_row = Adw.ActionRow(
             title="Katalog in die Cloud laden",
-            subtitle="Verschlüsselt lokal (Zero-Knowledge) &amp; erstellt vorab automatisch ein Cloud-Backup",
+            subtitle="Verschlüsselt lokal auf diesem PC &amp; erstellt vorher automatisch eine Sicherung",
         )
         act_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8, valign=Gtk.Align.CENTER)
         btn_prev = Gtk.Button(label="Vorschau")
@@ -4203,15 +4203,15 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
 
         self.import_preview_row = Adw.ActionRow(
             title="Status &amp; Vorschau",
-            subtitle="Klicke auf „Vorschau“ für genaue Anzahl, D1-Writes &amp; Uploadzeit — bei großen Updates erscheinen hier automatisch Smart-Optionen.",
+            subtitle="Klicke auf „Vorschau“ für Anzahl &amp; Dauer — bei großen Updates erscheinen hier passende Optionen.",
         )
         self._smart_big_update_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6, valign=Gtk.Align.CENTER)
         self._smart_big_update_box.set_visible(False)
-        btn_smart_snap = Gtk.Button(label="0-Worker R2-Snapshot")
-        btn_smart_snap.set_tooltip_text("Kompletten Katalog als 0-Worker R2-Snapshot packen & hochladen (überlebt GitHub-Deploys!)")
+        btn_smart_snap = Gtk.Button(label="Als Schnell-Paket (R2)")
+        btn_smart_snap.set_tooltip_text("Lädt den ganzen Katalog als verschlüsseltes Paket hoch (schneller & überlebt Updates auf GitHub)")
         btn_smart_snap.connect("clicked", self._on_export_and_deploy_snapshot)
-        btn_smart_midnight = Gtk.Button(label="Vor 00:00 UTC")
-        btn_smart_midnight.set_tooltip_text("Plant den Komplett-Upload kurz vor dem 00:00-UTC-Reset für minimale Sperrzeit")
+        btn_smart_midnight = Gtk.Button(label="Nachts planen")
+        btn_smart_midnight.set_tooltip_text("Plant den großen Upload kurz vor dem täglichen Reset (00:00 UTC)")
         btn_smart_midnight.connect("clicked", self._on_schedule_pre_midnight_upload)
         self._smart_big_update_box.append(btn_smart_snap)
         self._smart_big_update_box.append(btn_smart_midnight)
@@ -4241,8 +4241,8 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
 
         # Smart defaults active automatically; all fallbacks & expert switches tucked neatly away
         exp_adv = Adw.ExpanderRow(
-            title="Profi-Optionen &amp; Fallbacks",
-            subtitle="0-Worker R2-Snapshot, Vor-Mitternacht-Timer, Master-DB-Bereinigung, Delta-Reset &amp; Pfade",
+            title="Weitere Optionen",
+            subtitle="Cloud-Speicher (R2), Zeitplan, Bereinigung, Änderungen zurücksetzen &amp; Pfade",
         )
 
         self.import_target_row = Adw.ActionRow(title="Ziel-Datenbank", subtitle="Prüfe…")
@@ -4250,37 +4250,37 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
 
         # --- 0-Worker R2-Snapshot Status, Config & Live Progress ---
         self.r2_snap_status_row = Adw.ActionRow(
-            title="0-Worker R2-Snapshot deployen",
-            subtitle="Direkter R2-Abruf ohne Worker-Calls — überlebt jedes GitHub-Auto-Deploy",
+            title="Direkt-Speicher (R2) für große Kataloge",
+            subtitle="Direkter Abruf ohne Server-Last — bleibt auch nach App-Updates erhalten",
         )
-        self.r2_snap_pill = Gtk.Label(label="Fallback: Workers Static Assets", valign=Gtk.Align.CENTER)
+        self.r2_snap_pill = Gtk.Label(label="Standard: Server-Speicher", valign=Gtk.Align.CENTER)
         self.r2_snap_pill.add_css_class("tp-pill")
         self.r2_snap_pill.add_css_class("tp-pill-neutral")
         self.r2_snap_status_row.add_suffix(self.r2_snap_pill)
         exp_adv.add_row(self.r2_snap_status_row)
 
-        self.r2_bucket_row = Adw.EntryRow(title="R2-Bucket-Name (leer = Static-Assets-Fallback)")
+        self.r2_bucket_row = Adw.EntryRow(title="Speicher-Name (R2-Bucket, leer = Standard)")
         self.r2_bucket_row.set_text(self.cfg.get("r2_snapshot_bucket", ""))
         self.r2_bucket_row.connect("changed", lambda _e: self._on_r2_config_changed())
         exp_adv.add_row(self.r2_bucket_row)
 
-        self.r2_public_url_row = Adw.EntryRow(title="Öffentliche R2-URL (https://pub-….r2.dev oder Custom-Domain)")
+        self.r2_public_url_row = Adw.EntryRow(title="Öffentliche Speicher-Adresse (https://….r2.dev)")
         self.r2_public_url_row.set_text(self.cfg.get("r2_snapshot_public_url", ""))
         self.r2_public_url_row.connect("changed", lambda _e: self._on_r2_config_changed())
         exp_adv.add_row(self.r2_public_url_row)
 
         fallback_actions_row = Adw.ActionRow(
-            title="0-Worker R2-Snapshot &amp; große Updates",
-            subtitle="Packt Chunks (0x02 GCM), signiert Manifest (Ed25519) &amp; lädt atomar zu R2 hoch",
+            title="Schnell-Paket &amp; große Updates",
+            subtitle="Verschlüsselt den ganzen Katalog, signiert ihn und lädt ihn in einem Stück hoch",
         )
         fb_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6, valign=Gtk.Align.CENTER)
-        btn_snap_deploy = Gtk.Button(label="0-Worker R2-Snapshot packen & hochladen")
+        btn_snap_deploy = Gtk.Button(label="Paket packen & hochladen")
         btn_snap_deploy.add_css_class("suggested-action")
         btn_snap_deploy.connect("clicked", self._on_export_and_deploy_snapshot)
-        btn_snap_static = Gtk.Button(label="Static-Fallback")
-        btn_snap_static.set_tooltip_text("Erzwingt den klassischen Workers-Static-Assets-Snapshot ohne R2")
+        btn_snap_static = Gtk.Button(label="Ohne R2")
+        btn_snap_static.set_tooltip_text("Lädt den Katalog direkt über den Server-Speicher ohne extra R2-Bucket hoch")
         btn_snap_static.connect("clicked", lambda b: self._on_export_and_deploy_snapshot(b, force_static=True))
-        btn_pre_midnight = Gtk.Button(label="Vor 00:00 UTC")
+        btn_pre_midnight = Gtk.Button(label="Nachts planen")
         btn_pre_midnight.connect("clicked", self._on_schedule_pre_midnight_upload)
         fb_box.append(btn_snap_deploy)
         fb_box.append(btn_snap_static)
@@ -4294,7 +4294,7 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
         r2_prog_box.set_margin_start(12)
         r2_prog_box.set_margin_end(12)
         r2_prog_top = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-        self.r2_snap_prog_lbl = Gtk.Label(label="Bereit für 0-Worker R2-Snapshot", xalign=0.0, hexpand=True)
+        self.r2_snap_prog_lbl = Gtk.Label(label="Bereit für Paket-Upload", xalign=0.0, hexpand=True)
         self.r2_snap_prog_lbl.add_css_class("caption")
         self.r2_snap_size_lbl = Gtk.Label(label="", xalign=1.0)
         self.r2_snap_size_lbl.add_css_class("dim-label")
@@ -4325,20 +4325,20 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
         GLib.idle_add(self._refresh_r2_snapshot_status_ui)
 
         self.prune_missing_switch = Adw.SwitchRow(
-            title="Fehlende Titel als gelöscht markieren (nur komplette Master-DB!)",
-            subtitle="AUS lassen bei Dateien aus weiteren Kanälen — nur aktivieren, wenn diese Datei deinen gesamten Bestand enthält.",
+            title="Fehlende Titel als gelöscht markieren (nur bei vollständiger Datei!)",
+            subtitle="AUS lassen, wenn du nur einen einzelnen Kanal hochlädst — nur einschalten, wenn die Datei deinen gesamten Bestand enthält.",
         )
         self.prune_missing_switch.set_active(False)
         exp_adv.add_row(self.prune_missing_switch)
 
         self.delta_mode_switch = Adw.SwitchRow(
-            title="Delta-Modus (nur neue &amp; geänderte Einträge)",
+            title="Nur neue &amp; geänderte Einträge hochladen",
             subtitle="Standardmäßig aktiv — überspringt Unverändertes automatisch.",
         )
         self.delta_mode_switch.set_active(True)
         exp_adv.add_row(self.delta_mode_switch)
 
-        self.delta_status_row = Adw.ActionRow(title="Lokaler Delta-Stand", subtitle="Prüfe…")
+        self.delta_status_row = Adw.ActionRow(title="Stand des letzten Uploads", subtitle="Prüfe…")
         btn_reset = Gtk.Button(label="Zurücksetzen", valign=Gtk.Align.CENTER)
         btn_reset.set_tooltip_text("Erzwingt beim nächsten Mal einen kompletten Neu-Upload")
         btn_reset.connect("clicked", self._on_reset_delta_state)
@@ -4346,15 +4346,15 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
         exp_adv.add_row(self.delta_status_row)
 
         self.pack_seasons_switch = Adw.SwitchRow(
-            title="Staffel-Packing (spart 80–90 % D1-Writes)",
-            subtitle="Packt alle Episoden einer Staffel in 1 Zeile statt 1 Zeile pro Episode.",
+            title="Staffeln zusammenfassen (spart Schreib-Limit)",
+            subtitle="Speichert alle Folgen einer Staffel gebündelt statt einzeln.",
         )
         self.pack_seasons_switch.set_active(True)
         exp_adv.add_row(self.pack_seasons_switch)
 
         self.d1_quota_guard_switch = Adw.SwitchRow(
-            title="D1-Tageslimit-Puffer (85.000 Writes/Tag)",
-            subtitle="Lässt 15.000 Writes/Tag für Live-Logins &amp; Invites frei und pausiert bei Bedarf automatisch bis 00:05 UTC.",
+            title="Tageslimit-Schutz (pausiert automatisch bei Bedarf)",
+            subtitle="Lässt Platz für Live-Logins &amp; Einladungen und macht nach 00:05 UTC automatisch weiter.",
         )
         self.d1_quota_guard_switch.set_active(True)
         exp_adv.add_row(self.d1_quota_guard_switch)
@@ -4394,8 +4394,8 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
         _, body = self._make_step_page("admin", ("recovery", "Weiter zu Notfall & Sicherung →"))
 
         grp_stats = Adw.PreferencesGroup(
-            title="Live-Überblick (Ersatz für das Web-Admin-Dashboard)",
-            description="Liest deine Cloud-Datenbank direkt aus — verbraucht kein Schreib-Limit und entschlüsselt keine Filmtitel auf Cloudflare.",
+            title="Live-Überblick",
+            description="Liest den aktuellen Stand direkt aus deiner Datenbank — ohne Filmtitel auf Cloudflare zu entschlüsseln.",
         )
         self.adm_stats_row = Adw.ActionRow(
             title="Datenbank- &amp; Katalog-Stand abrufen",
@@ -4417,15 +4417,15 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
 
         # --- K4: 1-Klick-VIP-Schlüssel-Cockpit (Einladungen, 6-Ziffern-Freigabe & Clubkarte) ---
         grp_vip_cockpit = Adw.PreferencesGroup(
-            title="★ VIP-Schlüssel-Cockpit (1-Klick-Einladung, Telefon-Hilfe &amp; Clubkarte)",
-            description="Familie &amp; Freunde per Zauberlink, 6-Ziffern-Code (3 Alltags-Symbole) oder druckbarer Scheckkarte einladen — 100 % Zero-Knowledge.",
+            title="Einladungen, Code-Freigabe &amp; Clubkarte",
+            description="Familie &amp; Freunde per Link, 6-stelligem Code (3 Symbole vergleichen) oder druckbarer Karte einladen — alles verschlüsselt.",
         )
 
         vip_inv_row = Adw.ActionRow(
-            title="Neue ★ VIP-Einladung erstellen",
-            subtitle="Nur Namen eingeben (z. B. Oma) — erzeugt WhatsApp-/Telegram-Link, QR-Code &amp; Live-Status",
+            title="Neue Einladung erstellen",
+            subtitle="Einfach Namen eingeben (z. B. Oma) — erstellt Link, QR-Code &amp; fertige Nachricht",
         )
-        btn_vip_new = Gtk.Button(label="Neue ★ VIP-Einladung erstellen", valign=Gtk.Align.CENTER)
+        btn_vip_new = Gtk.Button(label="Neue Einladung erstellen", valign=Gtk.Align.CENTER)
         btn_vip_new.add_css_class("suggested-action")
         btn_vip_new.connect("clicked", self._on_open_create_vip_invite_dialog)
         vip_inv_row.add_suffix(btn_vip_new)
@@ -4433,8 +4433,8 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
 
         self._vip_invites_rows: List[Gtk.Widget] = []
         self.vip_invites_exp = Adw.ExpanderRow(
-            title="Offene ★ VIP-Einladungen",
-            subtitle="Live-Status prüfen oder Einladung per Not-Aus abbrechen",
+            title="Offene Einladungen",
+            subtitle="Status prüfen oder Einladung sofort abbrechen",
         )
         btn_vip_inv_load = Gtk.Button(label="Laden", valign=Gtk.Align.CENTER)
         btn_vip_inv_load.connect(
@@ -4558,13 +4558,13 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
         live_card_box.append(self.vip_live_quota_lbl)
 
         self.vip_live_trusted_chk = Gtk.CheckButton(
-            label="Als Hauptgerät inkl. PSK freigeben (für PC / Smartphone — bei TV automatisch aus)"
+            label="Als Hauptgerät freigeben (nur PC / Handy — bei TV automatisch aus)"
         )
         self.vip_live_trusted_chk.set_active(False)
         live_card_box.append(self.vip_live_trusted_chk)
 
         self.vip_live_replace_chk = Gtk.CheckButton(
-            label="Älteres Gerät gleichzeitig abmelden (unten wählbar, ohne 30-Tage-Abzug)"
+            label="Älteres Gerät gleichzeitig abmelden (unten wählbar)"
         )
         self.vip_live_replace_chk.set_active(False)
         live_card_box.append(self.vip_live_replace_chk)
@@ -4576,7 +4576,7 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
         live_card_box.append(self.vip_live_replace_combo)
 
         self.vip_live_escrow_chk = Gtk.CheckButton(
-            label="Merkliste & ‚Weiter schauen‘ wiederherstellen (Treuhänder)"
+            label="Merkliste & ‚Weiter schauen‘ wiederherstellen"
         )
         self.vip_live_escrow_chk.set_active(False)
         live_card_box.append(self.vip_live_escrow_chk)
@@ -4632,12 +4632,12 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
         body.append(grp_vip_cockpit)
 
         grp_users = Adw.PreferencesGroup(
-            title="Rollen &amp; direkte Telegram-ID-Verwaltung (optional)",
-            description="Zum Einladen neuer Nutzer einfach oben das ★ VIP-Schlüssel-Cockpit verwenden. Hier kannst du bei Bedarf manuell Rollen ändern (z. B. Co-Admin / Uploader) oder eine Telegram-ID vorab sperren.",
+            title="Rollen &amp; direkte Telegram-ID (optional)",
+            description="Zum Einladen einfach oben den Einladungs-Bereich nutzen. Hier kannst du bei Bedarf manuell Rollen ändern oder eine Telegram-ID sperren.",
         )
         adm_manual_exp = Adw.ExpanderRow(
             title="Telegram-ID manuell bearbeiten (Rolle ändern / sofort sperren)",
-            subtitle="Lokal signiert mit deinem privaten Admin-Schlüssel (X-Admin-Sig)",
+            subtitle="Änderungen werden sicher mit deinem lokalen Admin-Schlüssel bestätigt",
         )
         self.adm_tg_id_row = Adw.EntryRow(title="Telegram-Benutzer-ID (z. B. 123456789)")
         adm_manual_exp.add_row(self.adm_tg_id_row)
@@ -4707,27 +4707,27 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
 
         dev_maint_exp = Adw.ExpanderRow(
             title="Sicherheit &amp; Wartung",
-            subtitle="Schlüsselbund-Epoche rotieren (Zero-Trust), Bot-Webhook &amp; Treuhänder-Schlüssel",
+            subtitle="Film-Schlüssel wechseln, Bot-Verbindung &amp; Merklisten-Rettung",
         )
         r_rot_epoch = Adw.ActionRow(
-            title="Schlüsselbund-Epoche rotieren (v+1 · Zero-Trust Standard)",
-            subtitle="Erzeugt neuen 256-Bit App-Schlüssel v(N+1) ohne Neuverschlüsselung; bestehende Titel bleiben über v1..vN lesbar",
+            title="Neuen Film-Schlüssel ausgeben",
+            subtitle="Erstellt einen neuen Schlüssel für künftige Updates; bestehende Titel bleiben lesbar",
         )
-        b_rot_epoch = Gtk.Button(label="Epoche rotieren", valign=Gtk.Align.CENTER)
+        b_rot_epoch = Gtk.Button(label="Schlüssel wechseln", valign=Gtk.Align.CENTER)
         b_rot_epoch.add_css_class("suggested-action")
         b_rot_epoch.connect("clicked", self._on_admin_rotate_keyring_epoch)
         r_rot_epoch.add_suffix(b_rot_epoch)
         dev_maint_exp.add_row(r_rot_epoch)
 
-        r_wh = Adw.ActionRow(title="Telegram-Bot-Webhook verbinden", subtitle="Verknüpft deinen Bot neu mit dem Cloudflare-Worker")
-        b_wh = Gtk.Button(label="Webhook aktivieren", valign=Gtk.Align.CENTER)
+        r_wh = Adw.ActionRow(title="Telegram-Bot neu verbinden", subtitle="Verknüpft deinen Bot wieder mit dem Server")
+        b_wh = Gtk.Button(label="Verbinden", valign=Gtk.Align.CENTER)
         b_wh.connect("clicked", self._on_admin_set_webhook)
         r_wh.add_suffix(b_wh)
         dev_maint_exp.add_row(r_wh)
 
         self.escrow_key_row = Adw.ActionRow(
-            title="Treuhänder-Schlüssel (Merklisten-Rettung)",
-            subtitle="X25519-Schlüsselpaar für Zero-Knowledge-Merklisten-Wiederherstellung bei Handyverlust",
+            title="Merklisten-Rettungsschlüssel",
+            subtitle="Ermöglicht die Wiederherstellung von Merklisten, falls ein Handy verloren geht",
         )
         b_escrow_init = Gtk.Button(label="Initialisieren / Prüfen", valign=Gtk.Align.CENTER)
         b_escrow_init.connect("clicked", self._on_admin_init_escrow_key)
@@ -4832,8 +4832,8 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
         body.append(grp_tech)
 
         grp_ch = Adw.PreferencesGroup(
-            title="Speicher- &amp; Mirror-Kanäle verwalten (storage_channels)",
-            description="Registriere deine privaten Telegram-Kanäle (-100…) in der Datenbank, damit der Bot &amp; Cron-Job sie für Streams und Backups kennen.",
+            title="Film-Kanäle verwalten",
+            description="Trage deine privaten Telegram-Kanäle (-100…) ein, damit dein Bot Filme daraus senden darf.",
         )
         self.adm_channel_id_row = Adw.EntryRow(title="Telegram Kanal-ID (z. B. -1001234567890)")
         grp_ch.add(self.adm_channel_id_row)
@@ -4875,17 +4875,17 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
         body.append(grp_ch)
 
         grp_bots = Adw.PreferencesGroup(
-            title="Liefer-Bots &amp; Freundes-Mesh (Bot-Pool)",
-            description="Verteile Streams automatisch auf mehrere Bots (umgeht Telegram-Wartezeiten) oder verbinde Server von Freunden — ohne jemals Bot-Tokens zu tauschen!",
+            title="Zusatz-Bots &amp; Freunde verbinden",
+            description="Verteile Streams auf mehrere Bots (weniger Wartezeit) oder verbinde Server von Freunden — ohne Bot-Tokens zu tauschen.",
         )
-        self.adm_bot_id_row = Adw.EntryRow(title="Eindeutige Bot-ID (z. B. main_bot oder peer_max)")
+        self.adm_bot_id_row = Adw.EntryRow(title="Eindeutiger Kurzname (z. B. main_bot oder max)")
         self.adm_bot_user_row = Adw.EntryRow(title="Telegram Bot-Name ohne @ (z. B. mein_stream_bot)")
         self.adm_bot_mode_codes = ["delivery", "transfer", "federated_peer"]
-        self.adm_bot_mode_row = Adw.ComboRow(title="Bot-Aufgabe")
+        self.adm_bot_mode_row = Adw.ComboRow(title="Aufgabe")
         self.adm_bot_mode_row.set_model(Gtk.StringList.new([
-            "Auslieferungs-Bot (eigener Zusatz-Bot)",
-            "Zonen-Transfer-Bot (Airlock → Film-Tresor)",
-            "Freundes-Bot (federated_peer — 0 Token-Austausch!)",
+            "Eigener Zusatz-Bot (Versand)",
+            "Übertragungs-Bot (Eingang → Film-Kanal)",
+            "Freundes-Bot (ohne Token-Tausch)",
         ]))
         self.adm_bot_zone_row = Adw.EntryRow(title="Zone (Standard: eu-central)")
         self.adm_bot_zone_row.set_text("eu-central")
@@ -4924,8 +4924,8 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
         body.append(grp_bots)
 
         grp_mesh_heal = Adw.PreferencesGroup(
-            title="Community-Schleuse, Mirror-Vorschläge &amp; Selbstheilung",
-            description="Zeigt eingesandte Filme aus der Airlock-Schleuse, Mirror-Vorschläge von Freunden und automatische Reparatur-Jobs.",
+            title="Eingesandte Filme &amp; automatische Reparatur",
+            description="Zeigt eingesandte Filme, Vorschläge von Freunden und laufende Reparaturen.",
         )
         r_mesh_act = Adw.ActionRow(
             title="Warteschlange &amp; Reparatur-Status prüfen",
@@ -4954,12 +4954,12 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
         body.append(grp_mesh_heal)
 
         grp_wishes = Adw.PreferencesGroup(
-            title="Wunsch-Board (E2E-verschlüsselt, lokal entschlüsselt)",
-            description="Lädt Filmwünsche deiner Nutzer vom Server und entschlüsselt sie strikt lokal mit deinem live_app_key.key.",
+            title="Filmwünsche",
+            description="Lädt Filmwünsche deiner Nutzer vom Server und entschlüsselt sie nur auf diesem PC.",
         )
         r_wish_act = Adw.ActionRow(
             title="Offene &amp; bearbeitete Filmwünsche laden",
-            subtitle="Zero-Knowledge: Der Server sieht nur verschlüsselte 1024-B-Envelopes",
+            subtitle="Der Server sieht nur verschlüsselte Nachrichten",
         )
         b_wish_load = Gtk.Button(label="Wünsche laden", valign=Gtk.Align.CENTER)
         b_wish_load.connect("clicked", self._on_admin_list_wishes)
@@ -5008,15 +5008,15 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
         adm_more_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, halign=Gtk.Align.CENTER)
         adm_more_box.set_margin_top(6)
         self.adm_more_tools_btn = Gtk.ToggleButton(
-            label="Weitere Admin-Werkzeuge (Gastpässe, Wünsche, Kanäle, Bots, Manuelle ID) ▸"
+            label="Weitere Werkzeuge (Gastpässe, Wünsche, Kanäle, Bots) ▸"
         )
         self.adm_more_tools_btn.add_css_class("flat")
         def _on_adm_more_toggled(btn: Gtk.ToggleButton) -> None:
             show = btn.get_active()
             btn.set_label(
-                "Weitere Admin-Werkzeuge ausblenden ▾"
+                "Weitere Werkzeuge ausblenden ▾"
                 if show
-                else "Weitere Admin-Werkzeuge (Gastpässe, Wünsche, Kanäle, Bots, Manuelle ID) ▸"
+                else "Weitere Werkzeuge (Gastpässe, Wünsche, Kanäle, Bots) ▸"
             )
             for g in self.adm_expert_groups:
                 g.set_visible(show)
@@ -5048,8 +5048,8 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
         body.append(grp_res)
 
         grp_bkp = Adw.PreferencesGroup(
-            title="Cloud-Datenbank sichern, APIs prüfen &amp; Live-Logs",
-            description="Erstellt Sicherheitskopien deiner Datenbank, testet alle APIs oder zeichnet 15 Sekunden Live-Server-Logs auf (Ersatz für Diagnose-Logs).",
+            title="Datenbank sichern, Tests &amp; Protokolle",
+            description="Erstellt Sicherheitskopien deiner Datenbank, prüft alle Verbindungen oder zeichnet 15 Sekunden Server-Protokolle auf.",
         )
         self.backup_dir_row = self._add_path_row(
             grp_bkp, "Ordner für Sicherungen", self.cfg["backup_dir"], True, self._on_backup_dir_changed
@@ -5090,26 +5090,26 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
         body.append(grp_bkp)
 
         grp_hydra = Adw.PreferencesGroup(
-            title="Hydra-Failover &amp; Telegram-Notfall-Kanal (Beacon)",
-            description="Hinterlegt verschlüsselte Reserve-Server-Adressen in deiner Bot-Beschreibung (falls Cloudflare mal blockiert wird) und den Notfall-Beacon-Kanal.",
+            title="Reserve-Server &amp; Notfall-Kanal",
+            description="Hinterlegt verschlüsselte Ersatz-Adressen in deiner Bot-Beschreibung (falls dein Hauptserver nicht erreichbar ist).",
         )
         self.hydra_standby_row = self._bind_cfg_entry(
-            Adw.EntryRow(title="Standby-Server-Adressen (mit Komma trennen, z. B. https://backup.workers.dev)"),
+            Adw.EntryRow(title="Ersatz-Server-Adressen (mit Komma trennen, z. B. https://backup.workers.dev)"),
             "hydra_standby_urls",
         )
         grp_hydra.add(self.hydra_standby_row)
 
         r_hydra = Adw.ActionRow(
-            title="Hydra-Notfall-Anker (TP1.) im Telegram-Bot speichern",
-            subtitle="Signiert deine Server-Adressen lokal mit deinem Admin-Key &amp; trägt sie als Bot-Beschreibung ein",
+            title="Ersatz-Adressen im Telegram-Bot speichern",
+            subtitle="Bestätigt deine Server-Adressen mit deinem Schlüssel &amp; trägt sie in die Bot-Beschreibung ein",
         )
-        b_hydra = Gtk.Button(label="Signieren &amp; im Bot speichern", valign=Gtk.Align.CENTER)
+        b_hydra = Gtk.Button(label="Im Bot speichern", valign=Gtk.Align.CENTER)
         b_hydra.add_css_class("suggested-action")
         b_hydra.connect("clicked", self._on_bot_auto_setup)
         r_hydra.add_suffix(b_hydra)
         grp_hydra.add(r_hydra)
 
-        self.rec_beacon_row = Adw.EntryRow(title="Notfall-Beacon-Kanal-ID (-100… für Notfall-Katalog)")
+        self.rec_beacon_row = Adw.EntryRow(title="Notfall-Kanal-ID (-100…)")
         self.rec_beacon_row.set_text(self.cfg.get("beacon_chat_id", ""))
         b_beacon = Gtk.Button(label="Speichern", valign=Gtk.Align.CENTER)
         b_beacon.connect("clicked", self._on_save_beacon_config)
@@ -5118,12 +5118,12 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
         body.append(grp_hydra)
 
         grp_shamir = Adw.PreferencesGroup(
-            title="Notfall-Schlüssel teilen (Shamir 2-aus-3 für Vertraute)",
-            description="Teilt deine wichtigsten Tresor-Schlüssel mathematisch in 3 Notfall-Codes auf. Jeweils 2 beliebige Codes reichen zur vollen Rettung — 1 einzelner Code verrät nichts!",
+            title="Notfall-Codes aufteilen (2 von 3 für Vertraute)",
+            description="Teilt deinen Hauptschlüssel in 3 Notfall-Codes. Beliebige 2 davon reichen zur Rettung — 1 Code allein verrät nichts.",
         )
         r_sh = Adw.ActionRow(
-            title="2-aus-3 Notfall-Codes erzeugen oder wiederherstellen",
-            subtitle="Speichert 3 Text-Codes lokal mit chmod 0600 (jeweils 1 Code an 3 vertraute Personen geben)",
+            title="Notfall-Codes erstellen oder wiederherstellen",
+            subtitle="Speichert 3 Text-Codes geschützt auf diesem PC (jeweils 1 Code an 3 vertraute Personen geben)",
         )
         sh_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6, valign=Gtk.Align.CENTER)
         b_sh_split = Gtk.Button(label="2-aus-3 Codes erzeugen")
@@ -5143,16 +5143,16 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
         body.append(grp_shamir)
 
         grp_vault_db = Adw.PreferencesGroup(
-            title="Verschlüsselter Cloud-Tresor &amp; Offline-Notfall-DB (catalog.tpdb.bin)",
-            description="Exportiert alle 21 verschlüsselten Datenbank-Tabellen signiert in eine JSON-Datei, stellt sie per Knopfdruck wieder her oder baut die Offline-Notfall-Datei für Telegram.",
+            title="Komplett-Sicherung &amp; Offline-Notfall-Datei",
+            description="Sichert alle verschlüsselten Tabellen in einer Datei, spielt sie bei Bedarf zurück oder erstellt eine Notfall-Kopie für Telegram.",
         )
-        r_vdb = Adw.ActionRow(title="Voll-Tresor &amp; Notfall-Datei")
+        r_vdb = Adw.ActionRow(title="Komplett-Sicherung &amp; Notfall-Datei")
         v_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6, valign=Gtk.Align.CENTER)
-        b_vexp = Gtk.Button(label="Cloud-Tresor sichern")
+        b_vexp = Gtk.Button(label="Sicherung erstellen")
         b_vexp.connect("clicked", self._on_vault_export)
-        b_vres = Gtk.Button(label="Cloud-Tresor einspielen")
+        b_vres = Gtk.Button(label="Sicherung einspielen")
         b_vres.connect("clicked", self._on_vault_restore)
-        b_emg = Gtk.Button(label="Offline-DB (catalog.tpdb.bin)")
+        b_emg = Gtk.Button(label="Notfall-Datei bauen")
         b_emg.add_css_class("suggested-action")
         b_emg.connect("clicked", self._on_build_emergency_db)
         v_box.append(b_vexp)
@@ -5170,22 +5170,22 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
         _, body = self._make_step_page("offline", None)
 
         grp_guard = Adw.PreferencesGroup(
-            title="1. Telegram Anti-Ban &amp; FloodWait-Schutzschild",
-            description="Sichert deine Telegram-Accounts &amp; Bots automatisch gegen Spam-Sperren und Rate-Limits ab — ganz ohne Eingriff.",
+            title="1. Automatischer Spam- &amp; Sperrschutz",
+            description="Schützt deine Telegram-Konten &amp; Bots automatisch vor Wartezeiten und Sperren — ganz ohne dein Zutun.",
         )
         for g_title, g_sub in (
-            ("⏳ Automatische 429 FloodWait-Pause (+20% Puffer + 2s)", "Sobald Telegram retry_after meldet, stoppt der Worker sofort alle Transfers &amp; hält die exakte Cooldown-Zeit ein."),
-            ("⏱️ Pacing &amp; Anti-Loop-Breaker", "Cron-Replikator sendet max. 1 Element alle ≥3,5 s (0 Schlaf-Schleifen). Bot-Loop-Breaker &amp; Invite-Rate-Limit verhindern Ping-Pong &amp; Spam."),
-            ("🧢 Harte Kanal- &amp; Bot-Deckel", "Max. 5 Pool-Bots pro Speicher-Kanal &amp; max. 15 Mesh-Ziele pro Hop schützen vor Telegrams BOTS_TOO_MUCH-Sperre."),
+            ("⏳ Automatische Pause bei Telegram-Limits", "Wenn Telegram eine Pause verlangt, wartet der Server automatisch etwas länger ab."),
+            ("⏱️ Gleichmäßiges Sendetempo", "Größere Aufgaben werden ruhig nacheinander statt alle auf einmal versendet."),
+            ("🧢 Begrenzte Bot-Anzahl pro Kanal", "Verhindert, dass zu viele Bots in einem Kanal landen und blockiert werden."),
         ):
             grp_guard.add(Adw.ActionRow(title=g_title, subtitle=g_sub))
 
         r_ab_live = Adw.ActionRow(
-            title="Live-Schutzstatus &amp; Bot-Cooldowns prüfen",
-            subtitle="Prüft alle Delivery-/Mesh-Bots auf aktive 429-Pausen und testet deinen Server",
+            title="Schutzstatus prüfen",
+            subtitle="Prüft alle Bots auf aktive Wartezeiten und testet deinen Server",
         )
         self.ab_live_status_row = r_ab_live
-        b_ab = Gtk.Button(label="Live prüfen", valign=Gtk.Align.CENTER)
+        b_ab = Gtk.Button(label="Jetzt prüfen", valign=Gtk.Align.CENTER)
         b_ab.add_css_class("suggested-action")
         b_ab.connect("clicked", self._on_check_antiban_status)
         r_ab_live.add_suffix(b_ab)
@@ -5193,11 +5193,11 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
         body.append(grp_guard)
 
         grp_vault = Adw.PreferencesGroup(
-            title="2. PC-LAN-Beam Cache (Optional für Experten — 100 % AES-256-CTR)",
-            description="Nur für den PC→TV Heim-WLAN-Beam nötig (auf Handy &amp; Fire TV übernimmt die APK den Offline-Koffer direkt). Speichert verschlüsselte chunk_*.bin in ~/.local/share/teleport-setup/offline_vault/ mit 1-GB-StatFs-Notbremse.",
+            title="2. Lokaler Film-Speicher für den PC (optional)",
+            description="Nur nötig, wenn du Filme direkt vom PC ans Heim-WLAN senden willst. Handy &amp; Fire TV speichern Offline-Filme selbst.",
         )
         self.offline_space_row = Adw.ActionRow(
-            title="Speicherplatz &amp; 1-GB-Notbremse",
+            title="Freier Speicherplatz",
             subtitle="Wird berechnet…",
         )
         grp_vault.add(self.offline_space_row)
@@ -5209,14 +5209,14 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
         self.offline_disk_bar.set_margin_bottom(6)
         grp_vault.add(self.offline_disk_bar)
 
-        r_ov_act = Adw.ActionRow(title="Koffer-Aktionen", subtitle="Importiert einen Film-Ordner (chunk_*.bin), prüft SHA-256 oder öffnet den Cache-Ordner")
+        r_ov_act = Adw.ActionRow(title="Speicher-Aktionen", subtitle="Importiert einen Film-Ordner, prüft Dateien auf Fehler oder öffnet den Ordner")
         ov_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6, valign=Gtk.Align.CENTER)
         b_ov_imp = Gtk.Button(label="Ordner importieren")
         b_ov_imp.add_css_class("suggested-action")
         b_ov_imp.connect("clicked", self._on_import_offline_chunks)
         b_ov_ref = Gtk.Button(label="Aktualisieren")
         b_ov_ref.connect("clicked", self._on_refresh_offline_vault)
-        b_ov_sha = Gtk.Button(label="SHA-256 prüfen")
+        b_ov_sha = Gtk.Button(label="Dateien prüfen")
         b_ov_sha.connect("clicked", self._on_verify_offline_vault_sha256)
         b_ov_open = Gtk.Button(label="Ordner öffnen")
         b_ov_open.connect("clicked", self._on_open_offline_vault_dir)
@@ -5229,26 +5229,26 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
 
         self._offline_vault_rows: List[Gtk.Widget] = []
         self.offline_vault_list_exp = Adw.ExpanderRow(
-            title="Verschlüsselte Titel im Offline-Koffer",
-            subtitle="Klicke auf „Aktualisieren“, um gespeicherte Filme &amp; Chunks anzuzeigen",
+            title="Gespeicherte Offline-Filme",
+            subtitle="Klicke auf „Aktualisieren“, um gespeicherte Filme anzuzeigen",
         )
         grp_vault.add(self.offline_vault_list_exp)
         body.append(grp_vault)
 
         grp_lan = Adw.PreferencesGroup(
-            title="3. Heim-WLAN-Beam (PC → Fire TV / Android, 0 Telegram-Traffic!)",
-            description="Bindet einen verschlüsselten Raw-TCP-Socket (TPLAN1) strikt nur auf dein privates Heim-WLAN. Erlaubt ausschließlich deine gepairten Geräte (Ed25519 +/-30s).",
+            title="3. Direkt ans Heim-WLAN senden (PC → TV / Handy)",
+            description="Sendet lokal gespeicherte Filme verschlüsselt direkt über dein WLAN — nur an deine eigenen Geräte.",
         )
         self.lan_beam_status_row = Adw.ActionRow(
-            title="Heim-WLAN-Beam Status",
-            subtitle="⚪ Gestoppt — drücke „Beam starten“, um lokale verschlüsselte Chunks im WLAN bereitzustellen",
+            title="Status der WLAN-Übertragung",
+            subtitle="⚪ Gestoppt — drücke „Starten“, um Filme im Heim-WLAN freizugeben",
         )
         lan_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6, valign=Gtk.Align.CENTER)
         self.lan_copy_btn = Gtk.Button(icon_name="edit-copy-symbolic")
         self.lan_copy_btn.add_css_class("flat")
         self.lan_copy_btn.set_sensitive(False)
         self.lan_copy_btn.connect("clicked", self._on_copy_lan_beam_addr)
-        self.lan_toggle_btn = Gtk.Button(label="Beam starten")
+        self.lan_toggle_btn = Gtk.Button(label="Starten")
         self.lan_toggle_btn.add_css_class("suggested-action")
         self.lan_toggle_btn.connect("clicked", self._on_toggle_lan_beam)
         lan_box.append(self.lan_copy_btn)
@@ -5256,8 +5256,8 @@ class TelePortSetupWindow(Adw.ApplicationWindow):
         self.lan_beam_status_row.add_suffix(lan_box)
         grp_lan.add(self.lan_beam_status_row)
         r_lan_tv = Adw.ActionRow(
-            title="Empfang auf Fire TV &amp; Android TV (Stufe 5.5)",
-            subtitle="Öffne in der TV/Handy-App: ☰ Menü → 📦 Offline-Koffer &amp; Heim-WLAN-Beam → Empfänger-Modus und gib dort oben angezeigte IP:Port ein.",
+            title="Empfang auf TV oder Handy",
+            subtitle="Öffne in der App: ☰ Menü → 📦 Offline &amp; Heim-WLAN → Empfänger-Modus und gib die Adresse oben ein.",
         )
         grp_lan.add(r_lan_tv)
         body.append(grp_lan)
