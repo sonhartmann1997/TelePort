@@ -571,15 +571,15 @@ class TeleportKeystoreVaultTest {
         val allZero32 = ByteArray(32)
         try {
             IsolatedAndroidTestRuntime.invokeUnwrapping(vault, savePendingPairPsk, allZero32)
-            fail("Expected IllegalArgumentException for all-zero pendingPairPsk")
+            fail("Expected SecurityException for all-zero pendingPairPsk")
         } catch (t: Throwable) {
-            assertTrue("Expected IllegalArgumentException, got ${t.javaClass.name}", t is IllegalArgumentException)
+            assertTrue("Expected SecurityException, got ${t.javaClass.name}", t is SecurityException)
         }
         try {
             IsolatedAndroidTestRuntime.invokeUnwrapping(vault, saveLiveAppKeys, mapOf(2 to allZero32), 2, null, null, null)
-            fail("Expected IllegalArgumentException for all-zero Live-App-Key")
+            fail("Expected SecurityException for all-zero Live-App-Key")
         } catch (t: Throwable) {
-            assertTrue("Expected IllegalArgumentException, got ${t.javaClass.name}", t is IllegalArgumentException)
+            assertTrue("Expected SecurityException, got ${t.javaClass.name}", t is SecurityException)
         }
     }
 }

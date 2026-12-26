@@ -2056,7 +2056,16 @@ async function handleTeleportK2Request(request, url, env, _ctx, method, pathname
       if (String(userRoleRow?.role || "").trim().toLowerCase() === "admin") {
         effectiveRole = "admin";
       }
-    } catch (_roleErr) {}
+    } catch (_roleErr) {
+      return tpV1JsonResponse(
+        request,
+        url,
+        env,
+        { ok: false, error: "D1_UNAVAILABLE" },
+        503,
+        { "Cache-Control": "private, no-store" }
+      );
+    }
 
     const effectiveTier = tpK2NormalizeDeviceTier(row.device_tier, "leaf");
     const sessionExpiresAt = now + TP_V1_SESSION_TTL_MS;
@@ -2699,9 +2708,9 @@ async function handleTeleportK2Request(request, url, env, _ctx, method, pathname
       if (typeof countD1Subrequest === "function") countD1Subrequest();
       const sameActiveDev = await rawDb
         .prepare(
-          "SELECT 1 AS ok FROM user_devices WHERE user_hash = ?1 AND device_id = ?2 AND revoked_at IS NULL LIMIT 1"
+          "SELECT 1 AS ok FROM user_devices WHERE user_hash = ?1 AND device_id = ?2 AND revoked_at IS NULL AND device_pubkey_b64u = ?3 LIMIT 1"
         )
-        .bind(String(row.user_hash || "").trim(), deviceId)
+        .bind(String(row.user_hash || "").trim(), deviceId, devicePubKey)
         .first();
       if (!sameActiveDev) {
         return tpV1JsonResponse(
@@ -2810,12 +2819,12 @@ async function handleTeleportK2Request(request, url, env, _ctx, method, pathname
       const rebindTx = await tpV1RunD1BatchWithRetry(rawDb, [
         rawDb
           .prepare(
-            "INSERT INTO allowed_users (user_hash, role, status, is_vip, created_at, updated_at) VALUES (?1, ?2, 'active', 1, ?3, ?3) ON CONFLICT(user_hash) DO UPDATE SET status = CASE WHEN allowed_users.status = 'revoked' THEN 'revoked' WHEN allowed_users.status = 'shadow_quarantine' THEN 'shadow_quarantine' ELSE 'active' END, is_vip = CASE WHEN allowed_users.status IN ('revoked', 'shadow_quarantine') THEN 0 ELSE 1 END, role = CASE WHEN allowed_users.role = 'admin' THEN 'admin' WHEN excluded.role = 'trusted' THEN 'trusted' ELSE allowed_users.role END, updated_at = excluded.updated_at"
+            "INSERT INTO allowed_users (user_hash, role, status, is_vip, created_at, updated_at) SELECT ?1, ?2, 'active', 1, ?3, ?3 WHERE EXISTS (SELECT 1 FROM club_cards WHERE card_id IN (?4, ?5) AND user_hash = ?6 AND status = 'active' AND last_used_at_ms = 0 AND (expires_at_ms = 0 OR expires_at_ms > ?3)) AND NOT EXISTS (SELECT 1 FROM allowed_users WHERE user_hash = ?1 AND status = 'revoked') ON CONFLICT(user_hash) DO UPDATE SET status = CASE WHEN allowed_users.status = 'revoked' THEN 'revoked' WHEN allowed_users.status = 'shadow_quarantine' THEN 'shadow_quarantine' ELSE 'active' END, is_vip = CASE WHEN allowed_users.status IN ('revoked', 'shadow_quarantine') THEN 0 ELSE 1 END, role = CASE WHEN allowed_users.role = 'admin' THEN 'admin' WHEN excluded.role = 'trusted' THEN 'trusted' ELSE allowed_users.role END, updated_at = excluded.updated_at"
           )
-          .bind(authUh, prelimRole, now),
+          .bind(authUh, prelimRole, now, cardId, siblingCardId, oldPlaceholderUh),
         rawDb
           .prepare(
-            "UPDATE club_cards SET user_hash = ?1 WHERE card_id IN (?2, ?3) AND user_hash = ?4 AND last_used_at_ms = 0 AND (expires_at_ms = 0 OR expires_at_ms > ?5) AND NOT EXISTS (SELECT 1 FROM allowed_users WHERE user_hash = ?1 AND status = 'revoked')"
+            "UPDATE club_cards SET user_hash = ?1 WHERE card_id IN (?2, ?3) AND user_hash = ?4 AND status = 'active' AND last_used_at_ms = 0 AND (expires_at_ms = 0 OR expires_at_ms > ?5) AND NOT EXISTS (SELECT 1 FROM allowed_users WHERE user_hash = ?1 AND status = 'revoked')"
           )
           .bind(authUh, cardId, siblingCardId, oldPlaceholderUh, now),
         rawDb
@@ -2855,9 +2864,9 @@ async function handleTeleportK2Request(request, url, env, _ctx, method, pathname
     const cardClaimTx = await tpV1RunD1BatchWithRetry(rawDb, [
       rawDb
         .prepare(
-          "UPDATE club_cards SET last_used_at_ms = ?1, claims_count = CASE WHEN EXISTS (SELECT 1 FROM user_devices WHERE user_hash = ?5 AND device_id = ?4 AND revoked_at IS NULL) THEN claims_count ELSE claims_count + 1 END, failed_attempts = 0 WHERE card_id = ?2 AND status = 'active' AND failed_attempts < ?3 AND (expires_at_ms = 0 OR expires_at_ms > ?1) AND (max_claims = 0 OR claims_count < max_claims OR EXISTS (SELECT 1 FROM user_devices WHERE user_hash = ?5 AND device_id = ?4 AND revoked_at IS NULL)) AND (require_telegram = 0 OR user_hash NOT LIKE 'br_%') AND NOT EXISTS (SELECT 1 FROM allowed_users WHERE user_hash = ?5 AND status = 'revoked') AND NOT EXISTS (SELECT 1 FROM device_revocations WHERE device_id = ?4) AND NOT EXISTS (SELECT 1 FROM user_devices WHERE device_id = ?4 AND user_hash != ?5) AND NOT EXISTS (SELECT 1 FROM user_devices WHERE user_hash = ?5 AND device_id = ?4 AND revoked_at IS NOT NULL) AND (SELECT COUNT(1) FROM user_devices WHERE user_hash = ?5 AND revoked_at IS NULL AND device_id != ?4) < ?6"
+          "UPDATE club_cards SET last_used_at_ms = ?1, claims_count = CASE WHEN EXISTS (SELECT 1 FROM user_devices WHERE user_hash = ?5 AND device_id = ?4 AND revoked_at IS NULL AND device_pubkey_b64u = ?7) THEN claims_count ELSE claims_count + 1 END, failed_attempts = 0 WHERE card_id = ?2 AND status = 'active' AND failed_attempts < ?3 AND (expires_at_ms = 0 OR expires_at_ms > ?1) AND (max_claims = 0 OR claims_count < max_claims OR EXISTS (SELECT 1 FROM user_devices WHERE user_hash = ?5 AND device_id = ?4 AND revoked_at IS NULL AND device_pubkey_b64u = ?7)) AND (require_telegram = 0 OR user_hash NOT LIKE 'br_%') AND NOT EXISTS (SELECT 1 FROM allowed_users WHERE user_hash = ?5 AND status = 'revoked') AND NOT EXISTS (SELECT 1 FROM device_revocations WHERE device_id = ?4) AND NOT EXISTS (SELECT 1 FROM user_devices WHERE device_id = ?4 AND user_hash != ?5) AND NOT EXISTS (SELECT 1 FROM user_devices WHERE user_hash = ?5 AND device_id = ?4 AND revoked_at IS NOT NULL) AND NOT EXISTS (SELECT 1 FROM user_devices WHERE user_hash = ?5 AND device_id = ?4 AND revoked_at IS NULL AND device_pubkey_b64u != ?7) AND (SELECT COUNT(1) FROM user_devices WHERE user_hash = ?5 AND revoked_at IS NULL AND device_id != ?4) < ?6"
         )
-        .bind(now, cardId, TP_K2_MAX_FAILED_ATTEMPTS, deviceId, userHash, TP_V1_MAX_ACTIVE_DEVICES),
+        .bind(now, cardId, TP_K2_MAX_FAILED_ATTEMPTS, deviceId, userHash, TP_V1_MAX_ACTIVE_DEVICES, devicePubKey),
       rawDb
         .prepare(
           "INSERT INTO allowed_users (user_hash, role, status, is_vip, created_at, updated_at) SELECT ?1, ?2, 'active', 1, ?3, ?3 WHERE EXISTS (SELECT 1 FROM club_cards WHERE card_id = ?4 AND status = 'active' AND last_used_at_ms = ?3) AND NOT EXISTS (SELECT 1 FROM allowed_users WHERE user_hash = ?1 AND status = 'revoked') ON CONFLICT(user_hash) DO UPDATE SET status = CASE WHEN allowed_users.status = 'revoked' THEN 'revoked' WHEN allowed_users.status = 'shadow_quarantine' THEN 'shadow_quarantine' ELSE 'active' END, is_vip = CASE WHEN allowed_users.status IN ('revoked', 'shadow_quarantine') THEN 0 ELSE 1 END, role = CASE WHEN allowed_users.role = 'admin' THEN 'admin' WHEN excluded.role = 'trusted' THEN 'trusted' ELSE allowed_users.role END, updated_at = excluded.updated_at"
@@ -2865,7 +2874,7 @@ async function handleTeleportK2Request(request, url, env, _ctx, method, pathname
         .bind(userHash, targetRole, now, cardId),
       rawDb
         .prepare(
-          "INSERT INTO user_devices (user_hash, device_id, platform, device_name, device_pubkey_b64u, enc_pub_key, enc_key_sig_b64u, wrapped_user_key_b64u, device_tier, revoked_by_admin, revoked_at, last_seen_at, created_at) SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, '', ?8, 0, NULL, ?9, ?9 WHERE EXISTS (SELECT 1 FROM club_cards WHERE card_id = ?10 AND status = 'active' AND last_used_at_ms = ?9) AND NOT EXISTS (SELECT 1 FROM allowed_users WHERE user_hash = ?1 AND status = 'revoked') AND NOT EXISTS (SELECT 1 FROM device_revocations WHERE device_id = ?2) AND NOT EXISTS (SELECT 1 FROM user_devices WHERE device_id = ?2 AND user_hash != ?1) AND NOT EXISTS (SELECT 1 FROM user_devices WHERE user_hash = ?1 AND device_id = ?2 AND revoked_at IS NOT NULL) AND (SELECT COUNT(1) FROM user_devices WHERE user_hash = ?1 AND revoked_at IS NULL AND device_id != ?2) < ?11 ON CONFLICT(user_hash, device_id) DO UPDATE SET platform = excluded.platform, device_name = excluded.device_name, device_pubkey_b64u = excluded.device_pubkey_b64u, enc_pub_key = excluded.enc_pub_key, enc_key_sig_b64u = excluded.enc_key_sig_b64u, device_tier = excluded.device_tier, last_seen_at = excluded.last_seen_at WHERE user_devices.revoked_at IS NULL"
+          "INSERT INTO user_devices (user_hash, device_id, platform, device_name, device_pubkey_b64u, enc_pub_key, enc_key_sig_b64u, wrapped_user_key_b64u, device_tier, revoked_by_admin, revoked_at, last_seen_at, created_at) SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, '', ?8, 0, NULL, ?9, ?9 WHERE EXISTS (SELECT 1 FROM club_cards WHERE card_id = ?10 AND status = 'active' AND last_used_at_ms = ?9) AND NOT EXISTS (SELECT 1 FROM allowed_users WHERE user_hash = ?1 AND status = 'revoked') AND NOT EXISTS (SELECT 1 FROM device_revocations WHERE device_id = ?2) AND NOT EXISTS (SELECT 1 FROM user_devices WHERE device_id = ?2 AND user_hash != ?1) AND NOT EXISTS (SELECT 1 FROM user_devices WHERE user_hash = ?1 AND device_id = ?2 AND revoked_at IS NOT NULL) AND (SELECT COUNT(1) FROM user_devices WHERE user_hash = ?1 AND revoked_at IS NULL AND device_id != ?2) < ?11 ON CONFLICT(user_hash, device_id) DO UPDATE SET platform = excluded.platform, device_name = excluded.device_name, enc_pub_key = excluded.enc_pub_key, enc_key_sig_b64u = excluded.enc_key_sig_b64u, device_tier = excluded.device_tier, last_seen_at = excluded.last_seen_at WHERE user_devices.revoked_at IS NULL AND user_devices.device_pubkey_b64u = excluded.device_pubkey_b64u"
         )
         .bind(
           userHash,

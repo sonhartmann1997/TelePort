@@ -1162,7 +1162,26 @@
 
         // WICHTIG: Immer mit autoplay=1&mute=1 starten (100% Autoplay-Erlaubnis auf iOS/Android/Telegram WebView) und Ton sofort per JS-API zuschalten!
         const embedSrc = buildTrailerEmbedUrlClient(cleanKey, safeStartSec, detailBgTeaserCcMode, 2);
-        tpMountSafeTemplateClient(layer, '<iframe id="detailBgVideoIframe" class="detail-bg-video-frame" src="' + esc(embedSrc) + '" onload="onDetailBgYoutubeIframeLoadClient()" frameborder="0" allow="autoplay; encrypted-media; picture-in-picture" referrerpolicy="strict-origin-when-cross-origin" sandbox="allow-scripts allow-same-origin allow-presentation" playsinline="1" webkit-playsinline="1" tabindex="-1" aria-hidden="true"></iframe>');
+        layer.replaceChildren();
+        try {
+          const parsedEmbed = new URL(String(embedSrc || ""), window.location.origin);
+          if (parsedEmbed.protocol === "https:" && /(?:^|\\.)(?:youtube-nocookie\\.com|youtube\\.com|youtu\\.be|vimeo\\.com|dailymotion\\.com)$/i.test(parsedEmbed.hostname)) {
+            const ifr = document.createElement("iframe");
+            ifr.id = "detailBgVideoIframe";
+            ifr.className = "detail-bg-video-frame";
+            ifr.src = parsedEmbed.href;
+            ifr.addEventListener("load", () => { try { onDetailBgYoutubeIframeLoadClient(); } catch (_e) {} });
+            ifr.setAttribute("frameborder", "0");
+            ifr.setAttribute("allow", "autoplay; encrypted-media; picture-in-picture");
+            ifr.setAttribute("referrerpolicy", "strict-origin-when-cross-origin");
+            ifr.setAttribute("sandbox", "allow-scripts allow-same-origin allow-presentation");
+            ifr.setAttribute("playsinline", "1");
+            ifr.setAttribute("webkit-playsinline", "1");
+            ifr.tabIndex = -1;
+            ifr.setAttribute("aria-hidden", "true");
+            layer.appendChild(ifr);
+          }
+        } catch (_e) {}
 
         if (stageEl) {
           stageEl.classList.remove("is-cinema-paused", "is-cinema-ended");

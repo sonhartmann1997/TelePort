@@ -1149,6 +1149,15 @@ export class TelePortClientKeyring {
       secureStorageRemove(KEYRING_SECURE_KEYS.DEVICE_PSK),
       secureStorageRemove(KEYRING_SECURE_KEYS.USER_PSK),
     ]).catch(() => {});
+    if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function') {
+      try {
+        window.dispatchEvent(
+          new CustomEvent('tp:v1-account-switched', { detail: { nextUserHash: this.meta.user_hash } })
+        );
+      } catch {
+        // ignore
+      }
+    }
   }
 
   private async clearPendingPairPsk(): Promise<void> {
@@ -4401,6 +4410,10 @@ export class TelePortClientKeyring {
               }
               this.devicePsk = decoded.devicePsk32;
               if (decoded.kind === 'primary' && decoded.userPsk32) {
+                if (this.meta.device_tier === 'leaf' || this.deviceKeys?.platform === 'android_tv') {
+                  decoded.userPsk32.fill(0);
+                  throw new Error('LEAF_NO_USER_PSK: TV-/Leaf-Geräte dürfen keinen accountweiten user_psk speichern.');
+                }
                 if (this.userPsk && this.userPsk !== decoded.userPsk32) {
                   this.userPsk.fill(0);
                 }
@@ -5805,6 +5818,9 @@ export class TelePortClientKeyring {
       }
 
       if (payload.user_psk_b64u !== undefined && payload.user_psk_b64u !== '') {
+        if (this.meta.device_tier === 'leaf' || this.deviceKeys?.platform === 'android_tv') {
+          throw new Error('LEAF_NO_USER_PSK: TV-/Leaf-Geräte dürfen keinen accountweiten user_psk importieren.');
+        }
         if (typeof payload.user_psk_b64u !== 'string') {
           throw new Error('Recovery-Backup enthält einen ungültigen user_psk.');
         }
@@ -6003,6 +6019,15 @@ export class TelePortClientKeyring {
         }
         if (cleanupTasks.length > 0) {
           await Promise.all(cleanupTasks).catch(() => {});
+        }
+        if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function') {
+          try {
+            window.dispatchEvent(
+              new CustomEvent('tp:v1-account-switched', { detail: { nextUserHash: effectiveUserHash } })
+            );
+          } catch {
+            // ignore
+          }
         }
       }
 

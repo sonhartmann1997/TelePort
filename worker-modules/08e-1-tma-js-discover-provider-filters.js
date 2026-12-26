@@ -548,7 +548,7 @@
         }
         state.sort = sanitizeSortForCurrentContextClient(state.sort);
         try {
-          localStorage.setItem("tma_cached_settings", JSON.stringify(state.settings));
+          localStorage.removeItem("tma_cached_settings");
         } catch (e) {}
 
         const filterMount = document.getElementById("floatingFilterMount");
@@ -1996,7 +1996,7 @@
         state.sort = sanitizeSortForCurrentContextClient(state.sort);
 
         try {
-          localStorage.setItem("tma_cached_settings", JSON.stringify(state.settings));
+          localStorage.removeItem("tma_cached_settings");
         } catch (e) {}
 
         // Sofortiges lokales UI-Update (0 ms) für Pills & Sidebar-Buttons (#8)

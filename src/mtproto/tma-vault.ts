@@ -6975,6 +6975,42 @@ function openInAppWebStreamPlayerOverlay(payload: {
   });
 }
 
+export function clearAllActiveStreams(): void {
+  for (const src of _activeStreamSources.values()) {
+    try {
+      if (src && typeof src === "object") {
+        (src as { stream_key?: string; stream_iv?: string }).stream_key = "";
+        (src as { stream_key?: string; stream_iv?: string }).stream_iv = "";
+      }
+    } catch {
+      // ignore
+    }
+  }
+  _activeStreamSources.clear();
+  _resolvedChunksMap.clear();
+  _resolvedChunksSync.clear();
+  _chunkRefreshInFlight.clear();
+  for (const entry of _activeRangeAbortControllers.values()) {
+    try {
+      entry.ctrl.abort();
+    } catch {
+      // ignore
+    }
+  }
+  _activeRangeAbortControllers.clear();
+  for (const buf of _alignedBlockCache.values()) {
+    try {
+      buf.fill(0);
+    } catch {
+      // ignore
+    }
+  }
+  _alignedBlockCache.clear();
+  _inFlightBlockDownloads.clear();
+  _botMessageRingBuffer.clear();
+  _ringBufferWaiters.clear();
+}
+
 // Global exportieren für IIFE (`window.TelePortVault`)
 const TelePortVaultApi = {
   checkBrowserCanPlaySource,
@@ -6999,6 +7035,7 @@ const TelePortVaultApi = {
   plan1MbAlignedGetFileCalls,
   downloadChunkByteRange,
   bindServiceWorkerStreamBridge,
+  clearAllActiveStreams,
   unregisterStreamAndCleanupBotMessages,
   playWebStream
 };

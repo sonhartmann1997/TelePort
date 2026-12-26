@@ -125,6 +125,7 @@ export class TelePortCatalogSyncEngine {
   private focusTrackingBound = false;
   private cachedCatalogCursorRev = 0;
   private cachedDbEpochId = '';
+  private cachedUserStateUserHash = '';
 
   constructor(keyring: TelePortClientKeyring = TelePortKeyring) {
     this.keyring = keyring;
@@ -134,6 +135,17 @@ export class TelePortCatalogSyncEngine {
       });
     }
     if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+      window.addEventListener('tp:v1-account-switched', (ev: Event) => {
+        const detail = (ev as CustomEvent<{ nextUserHash?: string }>)?.detail;
+        const nextUh = String(detail?.nextUserHash || '').trim();
+        void this.clearUserSessionState()
+          .then(() => {
+            this.cachedUserStateUserHash = nextUh;
+            if (nextUh) return this.setMetaValue('user_state_user_hash', nextUh);
+            return null;
+          })
+          .catch(() => null);
+      });
       window.addEventListener('tp:v1-db-epoch-changed', (ev: Event) => {
         const detail = (ev as CustomEvent<{ newEpoch?: string; previousEpoch?: string }>)?.detail;
         const nextEpoch = String(detail?.newEpoch || '').trim();
@@ -212,6 +224,7 @@ export class TelePortCatalogSyncEngine {
   }
 
   public async clearUserSessionState(opts: { closeDb?: boolean } = {}): Promise<void> {
+    this.cachedUserStateUserHash = '';
     this.catalogMap.clear();
     this.progressMap.clear();
     this.watchlistMap.clear();
@@ -3255,7 +3268,9 @@ export class TelePortCatalogSyncEngine {
    */
   public flushPendingOnPageHideOrHidden(): void {
     if (this.workerReachable === false || this.isLocalZeroWorkerEnvironment()) return;
-    if (!this.keyring.hasUserPrivateKey() || !this.keyring.getMeta().user_hash) return;
+    const activeUh = String(this.keyring.getMeta().user_hash || '').trim();
+    if (!this.keyring.hasUserPrivateKey() || !activeUh) return;
+    if (this.cachedUserStateUserHash && this.cachedUserStateUserHash !== activeUh) return;
 
     for (const rec of this.progressMap.values()) {
       if (!rec.dirty) continue;
@@ -3381,6 +3396,8 @@ export class TelePortCatalogSyncEngine {
   ): Promise<boolean> {
     const userHash = this.keyring.getMeta().user_hash;
     if (!userHash || !this.keyring.hasUserPrivateKey()) return false;
+    const ownerUhProg = String(await this.getMetaValue<string>('user_state_user_hash', '')).trim();
+    if (ownerUhProg && ownerUhProg !== userHash) return false;
 
     const currentRecord = this.progressMap.get(record.progress_key) || record;
     const sentUpdatedAt = Number(currentRecord.updated_at || currentRecord.state.updated_at || 0);
@@ -3833,6 +3850,8 @@ export class TelePortCatalogSyncEngine {
   ): Promise<boolean> {
     const userHash = this.keyring.getMeta().user_hash;
     if (!userHash || !this.keyring.hasUserPrivateKey()) return false;
+    const ownerUhWl = String(await this.getMetaValue<string>('user_state_user_hash', '')).trim();
+    if (ownerUhWl && ownerUhWl !== userHash) return false;
 
     const currentRecord = this.watchlistMap.get(record.watchlist_key) || record;
     const sentUpdatedAt = Number(currentRecord.updated_at || currentRecord.item.updated_at || 0);
@@ -4060,6 +4079,7 @@ export class TelePortCatalogSyncEngine {
     }
 
     const savedStateUserHash = String(await this.getMetaValue<string>('user_state_user_hash', '')).trim();
+    this.cachedUserStateUserHash = savedStateUserHash || userHash;
     let cursorRev = Number(await this.getMetaValue<number>('user_state_cursor_rev', 0));
     let savedEtag = String(await this.getMetaValue<string>('user_state_etag', ''));
 

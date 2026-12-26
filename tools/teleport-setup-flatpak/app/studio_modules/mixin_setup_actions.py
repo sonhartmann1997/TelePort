@@ -3,6 +3,7 @@
 import json
 import os
 import re
+import tempfile
 import time
 import urllib.error
 import urllib.request
@@ -25,6 +26,7 @@ from studio_modules.helpers_core import (
     gh_binary,
     load_vault_secrets_0600,
     read_project_settings,
+    redact_sensitive_log_text,
     save_config,
     save_vault_secrets_0600,
     scan_channel_ids_from_catalog,
@@ -701,8 +703,14 @@ class SetupActionsMixin:
                     timeout=25,
                 )
             else:
-                tmp_sql = Path(f"/tmp/teleport-auto-channels-{os.getpid()}-{int(time.time() * 1000)}.sql")
-                tmp_sql.write_text(sql_text + "\n", encoding="utf-8")
+                fd_sql, tmp_sql_str = tempfile.mkstemp(prefix="teleport-auto-channels-", suffix=".sql", dir="/tmp")
+                tmp_sql = Path(tmp_sql_str)
+                try:
+                    os.fchmod(fd_sql, 0o600)
+                except OSError:
+                    pass
+                with os.fdopen(fd_sql, "w", encoding="utf-8") as fh:
+                    fh.write(sql_text + "\n")
                 rc, _ = self._exec_quiet_host(
                     ["npx", "-y", "wrangler", "d1", "execute", db_name, "--remote", f"--file={tmp_sql}"],
                     repo_dir,
@@ -1084,7 +1092,7 @@ class SetupActionsMixin:
                         msg = f"✅ @{uname} OK | ⚠️ Webhook noch nicht gesetzt (Schritt 5 → Webhook aktivieren)"
                     ok_cnt += 1
                 else:
-                    msg = f"❌ Bot-Token ungültig (HTTP {code_me}): {err_me}"
+                    msg = f"❌ Bot-Token ungültig (HTTP {code_me}): {redact_sensitive_log_text(str(err_me or ''))}"
                     fail_cnt += 1
             else:
                 msg = "⚪ Kein Bot-Token im Feld (bereits auf Cloudflare gespeichert — für Live-Test Token kurz einfügen)"

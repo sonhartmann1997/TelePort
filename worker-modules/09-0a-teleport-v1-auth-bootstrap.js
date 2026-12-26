@@ -2187,14 +2187,30 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
       if (candidateTp1s && candidateTp1s.startsWith("tp1s.")) {
         const verifiedSess = await tpV1VerifyToken(env, "tp1s", candidateTp1s);
         const sessUh = String(verifiedSess?.uh || "").trim();
+        const sessDid = String(verifiedSess?.did || "").trim();
         if (
           verifiedSess &&
           !verifiedSess.guest &&
           tpV1IsValidSafeId(sessUh) &&
           !isBrUserHash(sessUh)
         ) {
-          tgUserHash = sessUh;
-          tgAuthSource = "teleport_session";
+          let sessRevoked = false;
+          if (sessDid && rawDb) {
+            if (typeof countD1Subrequest === "function") countD1Subrequest();
+            const devRev = await rawDb
+              .prepare(
+                "SELECT (SELECT COUNT(1) FROM device_revocations WHERE device_id = ?1) AS g_rev, (SELECT revoked_at FROM user_devices WHERE user_hash = ?2 AND device_id = ?1 LIMIT 1) AS u_rev"
+              )
+              .bind(sessDid, sessUh)
+              .first();
+            if (Number(devRev?.g_rev || 0) > 0 || (devRev?.u_rev !== null && devRev?.u_rev !== undefined)) {
+              sessRevoked = true;
+            }
+          }
+          if (!sessRevoked) {
+            tgUserHash = sessUh;
+            tgAuthSource = "teleport_session";
+          }
         }
       }
     }
@@ -2408,7 +2424,7 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
     if (typeof countD1Subrequest === "function") countD1Subrequest();
     const quotaRow = await rawDb
       .prepare(
-        "SELECT (SELECT COUNT(1) FROM user_devices WHERE user_hash = ?1 AND revoked_at IS NULL) AS target_active, (SELECT COUNT(1) FROM user_devices WHERE user_hash = ?2 AND revoked_at IS NULL AND device_id NOT IN (SELECT device_id FROM user_devices WHERE user_hash = ?1 AND revoked_at IS NULL)) AS incoming_active, (SELECT COUNT(1) FROM club_cards WHERE user_hash = ?2 AND status = 'active' AND (max_claims = 0 OR max_claims > 1)) AS multi_claim_cards, (SELECT COUNT(1) FROM user_devices WHERE user_hash = ?2 AND revoked_at IS NULL AND device_id != ?3) AS other_br_devices"
+        "SELECT (SELECT COUNT(1) FROM user_devices WHERE user_hash = ?1 AND revoked_at IS NULL) AS target_active, (SELECT COUNT(1) FROM user_devices WHERE user_hash = ?2 AND revoked_at IS NULL AND device_id NOT IN (SELECT device_id FROM user_devices WHERE user_hash = ?1 AND revoked_at IS NULL)) AS incoming_active, (SELECT COUNT(1) FROM club_cards WHERE user_hash = ?2 AND status = 'active' AND (max_claims = 0 OR max_claims > 1)) AS multi_claim_cards, (SELECT COUNT(1) FROM club_cards WHERE user_hash = ?2 AND status = 'active' AND max_claims > 1) AS explicit_shared_cards, (SELECT COUNT(1) FROM user_devices WHERE user_hash = ?2 AND revoked_at IS NULL AND device_id != ?3) AS other_br_devices"
       )
       .bind(tgUserHash, brUserHash, deviceId)
       .first();
@@ -2416,7 +2432,8 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
     const incomingActiveCnt = Number(quotaRow?.incoming_active || 0);
     const otherBrDevicesCnt = Number(quotaRow?.other_br_devices || 0);
     const multiClaimCardsCnt = Number(quotaRow?.multi_claim_cards || 0);
-    if (otherBrDevicesCnt > 0 && multiClaimCardsCnt > 0) {
+    const explicitSharedCardsCnt = Number(quotaRow?.explicit_shared_cards || 0);
+    if (explicitSharedCardsCnt > 0 || (otherBrDevicesCnt > 0 && multiClaimCardsCnt > 0)) {
       return tpV1JsonResponse(
         request,
         url,
@@ -2424,7 +2441,7 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
         {
           ok: false,
           error: "SHARED_PLACEHOLDER_ACCOUNT",
-          message: "Dieses Platzhalter-Konto wird von mehreren Geräten über eine geteilte Clubkarte genutzt und kann nicht von einem einzelnen Gerät übernommen werden.",
+          message: "Dieses Platzhalter-Konto gehört zu einer geteilten Multi-Claim-Clubkarte und kann nicht auf ein persönliches Telegram-Konto übernommen werden.",
         },
         409
       );
@@ -2464,7 +2481,7 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
         ),
       rawDb
         .prepare(
-          "UPDATE user_devices SET user_hash = ?1, last_seen_at = CASE WHEN device_id = ?3 THEN ?4 ELSE last_seen_at END WHERE user_hash = ?2 AND EXISTS (SELECT 1 FROM allowed_users WHERE user_hash = ?1 AND status = 'active') AND EXISTS (SELECT 1 FROM allowed_users WHERE user_hash = ?2 AND status = 'active') AND EXISTS (SELECT 1 FROM user_devices WHERE user_hash = ?2 AND device_id = ?3 AND revoked_at IS NULL) AND NOT EXISTS (SELECT 1 FROM device_revocations WHERE device_id = ?3) AND NOT (EXISTS (SELECT 1 FROM user_devices WHERE user_hash = ?2 AND revoked_at IS NULL AND device_id != ?3) AND EXISTS (SELECT 1 FROM club_cards WHERE user_hash = ?2 AND status = 'active' AND (max_claims = 0 OR max_claims > 1))) AND ((SELECT COUNT(1) FROM user_devices WHERE user_hash = ?1 AND revoked_at IS NULL) + (SELECT COUNT(1) FROM user_devices WHERE user_hash = ?2 AND revoked_at IS NULL AND device_id NOT IN (SELECT device_id FROM user_devices WHERE user_hash = ?1 AND revoked_at IS NULL))) <= ?5"
+          "UPDATE user_devices SET user_hash = ?1, last_seen_at = CASE WHEN device_id = ?3 THEN ?4 ELSE last_seen_at END WHERE user_hash = ?2 AND EXISTS (SELECT 1 FROM allowed_users WHERE user_hash = ?1 AND status = 'active') AND EXISTS (SELECT 1 FROM allowed_users WHERE user_hash = ?2 AND status = 'active') AND EXISTS (SELECT 1 FROM user_devices WHERE user_hash = ?2 AND device_id = ?3 AND revoked_at IS NULL) AND NOT EXISTS (SELECT 1 FROM device_revocations WHERE device_id = ?3) AND NOT EXISTS (SELECT 1 FROM club_cards WHERE user_hash = ?2 AND status = 'active' AND max_claims > 1) AND NOT (EXISTS (SELECT 1 FROM user_devices WHERE user_hash = ?2 AND revoked_at IS NULL AND device_id != ?3) AND EXISTS (SELECT 1 FROM club_cards WHERE user_hash = ?2 AND status = 'active' AND (max_claims = 0 OR max_claims > 1))) AND ((SELECT COUNT(1) FROM user_devices WHERE user_hash = ?1 AND revoked_at IS NULL) + (SELECT COUNT(1) FROM user_devices WHERE user_hash = ?2 AND revoked_at IS NULL AND device_id NOT IN (SELECT device_id FROM user_devices WHERE user_hash = ?1 AND revoked_at IS NULL))) <= ?5"
         )
         .bind(tgUserHash, brUserHash, deviceId, now, TP_V1_MAX_ACTIVE_DEVICES),
       rawDb

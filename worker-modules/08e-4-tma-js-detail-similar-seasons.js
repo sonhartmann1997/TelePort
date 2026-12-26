@@ -1689,7 +1689,7 @@
           _tpV1DiscoverResultCache = { key: "", entries: [] };
           _tpV1SearchResultCache = { key: "", entries: [] };
           try {
-            localStorage.setItem("tma_cached_settings", JSON.stringify(state.settings));
+            localStorage.removeItem("tma_cached_settings");
           } catch (_lsErr) {}
           renderQuickFilterPillsBarClient();
           if (state.currentView === "settings" && typeof loadSettingsView === "function") {
@@ -2404,7 +2404,25 @@
         const embedUrl = d.trailers.embeds[activeKey] || d.trailers.embeds.youtube;
         const box = document.getElementById("trailerEmbedContainer");
         if (box) {
-          tpMountSafeTemplateClient(box, '<div class="embed-box"><iframe class="embed-frame" src="' + esc(embedUrl) + '" frameborder="0" allow="autoplay; encrypted-media; picture-in-picture" referrerpolicy="strict-origin-when-cross-origin" sandbox="allow-scripts allow-same-origin allow-presentation" playsinline="1" webkit-playsinline="1"></iframe></div>');
+          box.replaceChildren();
+          try {
+            const parsedEmbed = new URL(String(embedUrl || ""), window.location.origin);
+            if (parsedEmbed.protocol === "https:" && /(?:^|\\.)(?:youtube-nocookie\\.com|youtube\\.com|youtu\\.be|vimeo\\.com|dailymotion\\.com)$/i.test(parsedEmbed.hostname)) {
+              const wrap = document.createElement("div");
+              wrap.className = "embed-box";
+              const ifr = document.createElement("iframe");
+              ifr.className = "embed-frame";
+              ifr.src = parsedEmbed.href;
+              ifr.setAttribute("frameborder", "0");
+              ifr.setAttribute("allow", "autoplay; encrypted-media; picture-in-picture");
+              ifr.setAttribute("referrerpolicy", "strict-origin-when-cross-origin");
+              ifr.setAttribute("sandbox", "allow-scripts allow-same-origin allow-presentation");
+              ifr.setAttribute("playsinline", "1");
+              ifr.setAttribute("webkit-playsinline", "1");
+              wrap.appendChild(ifr);
+              box.appendChild(wrap);
+            }
+          } catch (_e) {}
           return;
         }
         const activeIframe = document.getElementById("detailBgVideoIframe");

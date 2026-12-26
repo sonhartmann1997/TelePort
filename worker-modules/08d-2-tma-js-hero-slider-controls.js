@@ -2399,7 +2399,7 @@
           if (prevGenreId !== "all" && state.settings && Array.isArray(state.settings.includedGenres) && state.settings.includedGenres.length > 0) {
             state.settings.includedGenres = [];
             try {
-              localStorage.setItem("tma_cached_settings", JSON.stringify(state.settings));
+              localStorage.removeItem("tma_cached_settings");
             } catch (e) {}
             syncTopBarFilterIndicatorsClient();
           }

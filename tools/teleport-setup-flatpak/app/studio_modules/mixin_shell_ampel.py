@@ -5,6 +5,7 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -560,8 +561,14 @@ class ShellAmpelMixin:
                         repo_dir,
                     )
                 else:
-                    tmp_sql_path = Path(f"/tmp/teleport-storage-channels-{os.getpid()}-{int(time.time() * 1000)}.sql")
-                    tmp_sql_path.write_text(sql_text + "\n", encoding="utf-8")
+                    fd_sql, tmp_sql_str = tempfile.mkstemp(prefix="teleport-storage-channels-", suffix=".sql", dir="/tmp")
+                    tmp_sql_path = Path(tmp_sql_str)
+                    try:
+                        os.fchmod(fd_sql, 0o600)
+                    except OSError:
+                        pass
+                    with os.fdopen(fd_sql, "w", encoding="utf-8") as fh:
+                        fh.write(sql_text + "\n")
                     rc, out = self._exec_sync_host(
                         ["npx", "-y", "wrangler", "d1", "execute", db_name, "--remote", f"--file={tmp_sql_path}"],
                         repo_dir,

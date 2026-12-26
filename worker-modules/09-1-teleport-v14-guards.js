@@ -2577,22 +2577,24 @@ async function tpV14HandleRequestSlab(request, url, env, ctx, preParsedBody = nu
         tgDesc.includes("chat not found") ||
         tgDesc.includes("initiate conversation")
       ) {
-        // Clear this bot slot bit in started_bots_mask using BigInt and failover to next started bot
-        const bit = 1n << BigInt(candidate.slot);
-        startedBotsMask = startedBotsMask & ~bit;
-        try {
-          if (typeof countD1Subrequest === "function") countD1Subrequest();
-          await rawDb
-            .prepare(
-              "UPDATE allowed_users SET started_bots_mask = CAST(?1 AS INTEGER), updated_at = ?2 WHERE user_hash = ?3"
-            )
-            .bind(startedBotsMask.toString(), Date.now(), caller.user_hash)
-            .run();
-        } catch (d1Err) {
-          if (typeof tpV1IsD1DailyWriteLimitError === "function" && tpV1IsD1DailyWriteLimitError(d1Err)) {
-            throw d1Err;
+        // Only clear the owner's started_bots_mask bit for non-guest deliveries (never let a guest pass disable owner's bots)
+        if (!caller.is_guest) {
+          const bit = 1n << BigInt(candidate.slot);
+          startedBotsMask = startedBotsMask & ~bit;
+          try {
+            if (typeof countD1Subrequest === "function") countD1Subrequest();
+            await rawDb
+              .prepare(
+                "UPDATE allowed_users SET started_bots_mask = CAST(?1 AS INTEGER), updated_at = ?2 WHERE user_hash = ?3"
+              )
+              .bind(startedBotsMask.toString(), Date.now(), caller.user_hash)
+              .run();
+          } catch (d1Err) {
+            if (typeof tpV1IsD1DailyWriteLimitError === "function" && tpV1IsD1DailyWriteLimitError(d1Err)) {
+              throw d1Err;
+            }
+            console.warn("[tpV14Delivery] Failed to persist allowed_users.started_bots_mask:", d1Err?.message || d1Err);
           }
-          console.warn("[tpV14Delivery] Failed to persist allowed_users.started_bots_mask:", d1Err?.message || d1Err);
         }
         continue;
       }

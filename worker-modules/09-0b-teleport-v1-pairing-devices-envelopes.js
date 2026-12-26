@@ -680,6 +680,39 @@
     if (!rawDb) {
       return tpV1JsonResponse(request, url, env, { ok: false, error: "D1_UNAVAILABLE" }, 503);
     }
+    // Pre-read Origin + header sanity & freshness check BEFORE buffering up to 16 MB in Isolate RAM
+    // (mirrors tpV1VerifyAdminEd25519Gate order, header names & formats exactly)
+    if (String(request.headers.get("Origin") || "").trim().toLowerCase() === "null") {
+      return tpV1JsonResponse(request, url, env, { ok: false, error: "FORBIDDEN_NULL_ORIGIN" }, 403);
+    }
+    const preAdminTsStr = String(
+      request.headers.get("X-Admin-Timestamp") ||
+        request.headers.get("X-TP-Timestamp") ||
+        ""
+    ).trim();
+    const preAdminNonce = String(request.headers.get("X-Admin-Nonce") || "").trim();
+    const preAdminSig = String(
+      request.headers.get("X-Admin-Sig") ||
+        request.headers.get("X-Admin-Signature") ||
+        request.headers.get("X-TP-Signature") ||
+        ""
+    ).trim();
+    const preAdminTs = Number(preAdminTsStr);
+    if (
+      !/^\d{10,16}$/.test(preAdminTsStr) ||
+      !Number.isFinite(preAdminTs) ||
+      Math.abs(Date.now() - preAdminTs) > 60_000 ||
+      !/^[A-Za-z0-9_.:-]{8,128}$/.test(preAdminNonce) ||
+      preAdminSig.length < 32
+    ) {
+      return tpV1JsonResponse(
+        request,
+        url,
+        env,
+        { ok: false, error: "MISSING_OR_INVALID_ADMIN_SIGNATURE_HEADERS" },
+        401
+      );
+    }
     const maxAdminBodyBytes =
       pathname === "/api/v1/admin/catalog/snapshot"
         ? 16 * 1024 * 1024
@@ -1818,20 +1851,21 @@
     // V1.5 (4.3): Cursor-Paginated D1 Backup Vault & 1-Click Standby Restore
     const TP_V15_VAULT_EXPORT_TABLES = {
       system_meta: ["id", "schema_version", "db_epoch_id", "current_key_version", "min_write_key_version", "catalog_revision_id", "min_supported_app_version", "client_api_version", "ingest_pub_key", "beacon_chat_id", "last_cleanup_at", "updated_at"],
-      allowed_users: ["user_hash", "role", "status", "is_vip", "created_at", "updated_at"],
+      allowed_users: ["user_hash", "role", "status", "is_vip", "started_bots_mask", "created_at", "updated_at"],
       user_devices: ["user_hash", "device_id", "platform", "device_name", "device_pubkey_b64u", "enc_pub_key", "enc_key_sig_b64u", "reg_mac_b64u", "wrapped_user_key_b64u", "delivery_tg_hash", "device_tier", "revoked_by_admin", "revoked_at", "last_seen_at", "created_at"],
       device_revocations: ["device_id", "user_hash", "revoked_by_seq", "revoked_at"],
       key_envelopes: ["user_hash", "device_id", "key_version", "status", "wrapped_app_key_b64u", "updated_at", "created_at"],
-      storage_channels: ["channel_id", "role", "zone", "account_slot", "dc_id", "is_active", "health_status", "fail_count", "created_at"],
+      storage_channels: ["channel_id", "role", "zone", "account_slot", "dc_id", "msg_count", "is_writable", "is_active", "health_status", "fail_count", "created_at"],
       media_catalog: ["media_id", "tmdb_id", "media_type", "revision_id", "key_version", "is_deleted", "deleted_at", "encrypted_meta_b64u", "updated_at"],
       media_sources: ["media_id", "tmdb_id", "season", "episode", "revision_id", "key_version", "is_deleted", "deleted_at", "encrypted_sources_b64u", "updated_at"],
       watch_progress: ["user_hash", "profile_id", "media_id", "season", "episode", "revision_id", "key_version", "encrypted_state_b64u", "updated_at"],
       watchlist: ["user_hash", "profile_id", "media_id", "revision_id", "key_version", "is_deleted", "encrypted_item_b64u", "updated_at"],
       user_profiles: ["user_hash", "profile_id", "key_version", "is_deleted", "encrypted_profile_b64u", "updated_at"],
-      guest_passes: ["pass_id", "owner_user_hash", "token_hash", "device_id", "label", "wrapped_readonly_app_key_b64u", "is_revoked", "expires_at", "created_at"],
+      guest_passes: ["pass_id", "owner_user_hash", "token_hash", "device_id", "delivery_tg_hash", "label", "wrapped_readonly_app_key_b64u", "is_revoked", "expires_at", "created_at"],
       media_wishes: ["wish_id", "user_hash", "key_version", "status", "encrypted_wish_b64u", "created_at", "updated_at"],
       user_state_revisions: ["user_hash", "profile_id", "head_revision_id", "updated_at"],
       active_stream_chunks: ["source_id", "chunk_index", "channel_id", "bot_api_message_id", "tdlib_message_id", "byte_offset", "byte_size", "sha256", "created_at"],
+      slabs: ["slab_id", "role", "channel_id", "bot_api_message_id", "tdlib_message_id", "byte_size", "slab_root_hex", "key_version", "active_slots", "stripe_id", "stripe_pos", "updated_at", "created_at"],
       community_ingest_queue: ["id", "airlock_chat_id", "airlock_msg_id", "msg_kind", "sealed_meta_b64u", "status", "target_replicas", "replicated_refs_json", "fail_count", "last_error", "created_at", "updated_at"],
       delivery_bots: ["bot_id", "bot_username", "zone", "mode", "encrypted_token_b64u", "peer_origin", "accessible_channels_json", "is_active", "health_status", "flood_until", "fail_count", "last_used_at", "created_at", "updated_at"],
       curator_key_envelopes: ["user_hash", "device_id", "wrapped_ingest_priv_b64u", "created_at", "updated_at"],
@@ -1840,7 +1874,7 @@
       invite_tokens: ["token_hash", "label", "max_uses", "used_count", "is_revoked", "expires_at", "created_at"],
       welcome_envelopes: ["invite_id", "claim_token_hash_b64u", "envelope_b64u", "role", "device_tier", "label_hint_enc", "target_user_hash", "strict_target", "claimed_by_device_id", "claim_lock_until_ms", "failed_attempts", "expires_at_ms", "created_at_ms", "status"],
       recovery_vaults: ["user_hash", "part_a_b64u", "vault_envelope_b64u", "escrow_user_key_b64u", "pin_token_hash_b64u", "pin_failed_attempts", "updated_at_ms"],
-      club_cards: ["card_id", "user_hash", "claim_token_hash_b64u", "envelope_b64u", "device_tier", "failed_attempts", "status", "created_at_ms", "last_used_at_ms"],
+      club_cards: ["card_id", "user_hash", "claim_token_hash_b64u", "envelope_b64u", "device_tier", "failed_attempts", "status", "created_at_ms", "last_used_at_ms", "expires_at_ms", "max_claims", "claims_count", "require_telegram"],
     };
 
     // V2 (5.1): Hardened 1-Click Invite Links (inv_<32> = 36 chars, SHA-256 only in D1)

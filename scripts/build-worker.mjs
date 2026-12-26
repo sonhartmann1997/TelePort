@@ -1149,17 +1149,23 @@ export function splitWorkerIntoModules(sourceCode) {
     return rawLines.findIndex((l) => l.trim() === anchorComment.trim());
   }
 
+  // Validate ALL department anchors BEFORE deleting anything in worker-modules/
+  const plannedSlices = [];
+  for (const dept of WORKER_DEPARTMENTS) {
+    const startIdx = dept.anchorStart ? findAnchorIndex(dept.anchorStart) : 0;
+    const endIdx = dept.anchorEnd ? findAnchorIndex(dept.anchorEnd) : rawLines.length;
+    if (startIdx === -1 || endIdx === -1 || endIdx < startIdx) {
+      throw new Error(`Missing or invalid anchor for ${dept.id}: start=${startIdx}, end=${endIdx}`);
+    }
+    plannedSlices.push({ dept, startIdx, endIdx });
+  }
+
   fs.mkdirSync(modulesDir, { recursive: true });
   for (const oldFile of fs.readdirSync(modulesDir)) {
     fs.rmSync(path.join(modulesDir, oldFile), { force: true });
   }
 
-  for (const dept of WORKER_DEPARTMENTS) {
-    const startIdx = dept.anchorStart ? findAnchorIndex(dept.anchorStart) : 0;
-    const endIdx = dept.anchorEnd ? findAnchorIndex(dept.anchorEnd) : rawLines.length;
-    if (startIdx === -1 || endIdx === -1) {
-      throw new Error(`Missing anchor for ${dept.id}: start=${startIdx}, end=${endIdx}`);
-    }
+  for (const { dept, startIdx, endIdx } of plannedSlices) {
     const slice = rawLines.slice(startIdx, endIdx);
     const cleaned = [];
     let blankRun = 0;

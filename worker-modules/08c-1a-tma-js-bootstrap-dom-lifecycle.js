@@ -686,6 +686,25 @@
       const _tpActiveStreamsMap = new Map();
       const _tpInFlightChunkAborts = new Map();
 
+      function clearAllActiveStreamsClient() {
+        for (const [, src] of _tpActiveStreamsMap.entries()) {
+          try {
+            if (src && typeof src === "object") {
+              src.stream_key = "";
+              src.stream_iv = "";
+            }
+          } catch (_e) {}
+        }
+        _tpActiveStreamsMap.clear();
+        for (const [, ctrl] of _tpInFlightChunkAborts.entries()) {
+          try { if (ctrl && typeof ctrl.abort === "function") ctrl.abort(); } catch (_e) {}
+        }
+        _tpInFlightChunkAborts.clear();
+      }
+      if (typeof window !== "undefined") {
+        window.tpClearAllActiveStreamsClient = clearAllActiveStreamsClient;
+      }
+
       function showTelePortBrowserStreamRequiredDialogClient() {
         const msg = "Verschlüsseltes Web-Streaming benötigt einen aktiven Service Worker, der in dieser eingeschränkten In-App-Ansicht (z. B. iOS Telegram Mini App) nicht verfügbar ist. Bitte öffne TelePort direkt im Browser.";
         try {

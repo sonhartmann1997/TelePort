@@ -242,7 +242,7 @@
         if (hadExcludedGenre) {
           s.excludedGenres = s.excludedGenres.filter(x => x !== gName);
           try {
-            localStorage.setItem("tma_cached_settings", JSON.stringify(state.settings));
+            localStorage.removeItem("tma_cached_settings");
           } catch (e) {}
         }
         syncSearchGenreSelectDom();
@@ -255,7 +255,7 @@
             s.includedGenres = [];
           }
           try {
-            localStorage.setItem("tma_cached_settings", JSON.stringify(state.settings));
+            localStorage.removeItem("tma_cached_settings");
           } catch (e) {}
           syncTopBarFilterIndicatorsClient();
           await runSearch(false);

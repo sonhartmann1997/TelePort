@@ -638,7 +638,7 @@ object TeleportCryptoV2 {
                 ext.slotStart < 0 ||
                 ext.slotStart >= SLAB_SLOTS_PER_SLAB ||
                 ext.slotCount < 1 ||
-                ext.slotStart + ext.slotCount > SLAB_SLOTS_PER_SLAB
+                ext.slotStart.toLong() + ext.slotCount.toLong() > SLAB_SLOTS_PER_SLAB.toLong()
             ) {
                 throw SecurityException("SLAB_EXTENT_SLOT_BOUNDS_INVALID")
             }

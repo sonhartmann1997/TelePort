@@ -353,6 +353,7 @@
         try { localStorage.removeItem("tma_recent_viewed"); } catch (e) {}
         try { localStorage.removeItem("tma_details_cache_v1"); } catch (e) {}
         try { localStorage.removeItem("tma_delivery_prefs_v1"); } catch (e) {}
+        try { localStorage.removeItem("tma_cached_settings"); } catch (e) {}
         try { localStorage.removeItem("tp_household_profile_v1"); } catch (e) {}
         try { localStorage.removeItem("tp_v1_guest_pass_session"); } catch (e) {}
         try { localStorage.removeItem("tp_v1_pending_invite_token"); } catch (e) {}
@@ -387,6 +388,16 @@
             cleanupTasks.push(Promise.resolve(saveV1PreparedBatchesToIdbClient(null)).catch(() => {}));
           } catch (_e) {}
         }
+        try {
+          if (typeof window.tpClearAllActiveStreamsClient === "function") {
+            window.tpClearAllActiveStreamsClient();
+          }
+        } catch (_e) {}
+        try {
+          if (window.TelePortVault && typeof window.TelePortVault.clearAllActiveStreams === "function") {
+            window.TelePortVault.clearAllActiveStreams();
+          }
+        } catch (_e) {}
         try {
           if (typeof navigator !== "undefined" && navigator.serviceWorker && navigator.serviceWorker.controller) {
             navigator.serviceWorker.controller.postMessage({ type: "TP_CLEAR_ALL_STREAMS" });

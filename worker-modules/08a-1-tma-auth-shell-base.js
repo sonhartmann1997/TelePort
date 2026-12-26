@@ -933,7 +933,9 @@
         hasCatalogAccess: true,
         authMethod: isGuestPass ? "v1_guest_pass" : "v1_session",
         hasInitData: false,
-        chatId: `v1:${String(resolvedV1Caller.user_hash || "").slice(0, 12)}`,
+        chatId: isGuestPass
+          ? `v1g:${String(resolvedV1Caller.guest_pass_id || resolvedV1Caller.device_id || "anon").slice(0, 24)}`
+          : `v1:${String(resolvedV1Caller.user_hash || "").slice(0, 12)}`,
         v1UserHash: String(resolvedV1Caller.user_hash || ""),
         v1DeviceId: String(resolvedV1Caller.device_id || ""),
         user: {

@@ -1486,6 +1486,8 @@ export async function verifyAndBindDirectory(opts: {
 
           let matched = false;
           for (const [tokHash, pend] of sortedPending) {
+            const pendTargetUh = String((pend as { target_user_hash?: string })?.target_user_hash || '').trim();
+            if (pendTargetUh && pendTargetUh !== uh) continue;
             const candPsk = base64UrlToBytes(pend.user_psk_b64u);
             try {
               const ok = await verifyInviteRegMacB64u({
@@ -3457,6 +3459,12 @@ async function main() {
         adminPrivKey32: adminPriv,
       });
       let fallbackRevoked = false;
+      let fallbackRevokeErr: string | null = null;
+      const hasLocalFallback = Boolean(
+        !cid.endsWith('_fb') &&
+          (loadClubCardsLocalStore(vaultDir)[cid]?.fallback_code16 ||
+            loadClubCardsLocalStore(vaultDir)[cid]?.fallback_payload_string)
+      );
       if (!cid.endsWith('_fb')) {
         try {
           const fbRes = await signedAdminFetch({
@@ -3467,12 +3475,15 @@ async function main() {
             adminPrivKey32: adminPriv,
           });
           fallbackRevoked = Boolean(fbRes.data.revoked);
-        } catch {
-          // Companion card may not exist for single-mode cards
+        } catch (err) {
+          const errMsg = err instanceof Error ? err.message : String(err);
+          if (hasLocalFallback || !/CARD_NOT_FOUND|404/i.test(errMsg)) {
+            fallbackRevokeErr = errMsg;
+          }
         }
       }
       const localCards = loadClubCardsLocalStore(vaultDir);
-      if (localCards[cid]) {
+      if (localCards[cid] && !fallbackRevokeErr) {
         localCards[cid] = {
           ...localCards[cid],
           status: 'revoked',
@@ -3482,6 +3493,11 @@ async function main() {
           fallback_payload_string: '',
         };
         saveClubCardsLocalStore(vaultDir, localCards);
+      }
+      if (fallbackRevokeErr) {
+        throw new Error(
+          `CLUB_CARD_FALLBACK_REVOKE_FAILED: Hauptkarte ${cid} gesperrt, aber Fallback ${cid}_fb konnte nicht gesperrt werden (${fallbackRevokeErr}). Bitte erneut ausführen!`
+        );
       }
       console.log(
         JSON.stringify(
