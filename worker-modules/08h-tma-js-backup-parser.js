@@ -3598,6 +3598,8 @@
         const catalogRecords = [];
         const sourceRecords = [];
         const activeStreamChunks = [];
+        const catalogPlainPayloads = {};
+        const sourcePlainPayloads = {};
         const storageChannelMap = new Map();
         storageChannelMap.set(normChannelId, storageChannelRecord);
         const seenActiveChunkKeys = new Set();
@@ -3712,8 +3714,10 @@
             if (seasonCount > 0) catPayload.number_of_seasons = Math.max(Number(catPayload.number_of_seasons || 0), seasonCount);
             if (epCount > 0) catPayload.number_of_episodes = Math.max(Number(catPayload.number_of_episodes || 0), epCount);
           }
+          const catPayloadJson = JSON.stringify(catPayload);
+          catalogPlainPayloads[mediaId] = catPayloadJson;
           const aadV2 = tpCrypto.buildCatalogAadV2(mediaId, keyVersion, targetRevisionId);
-          const encryptedMetaB64u = await encryptGcmV2Compat(keyBytes, JSON.stringify(catPayload), aadV2, catalogBucketSize);
+          const encryptedMetaB64u = await encryptGcmV2Compat(keyBytes, catPayloadJson, aadV2, catalogBucketSize);
           catalogRecords.push({
             media_id: mediaId,
             tmdb_id: Number(cat.tmdb_id),
@@ -3788,8 +3792,11 @@
           }
 
           const mediaId = String(sg.media_id || (sg.media_type === "tv" ? ("tv_" + Number(sg.tmdb_id)) : ("m_" + Number(sg.tmdb_id)))).trim().replace(/^s_(\\d+)$/, "tv_$1");
+          const manifestJson = JSON.stringify(manifest);
+          const sourcePlainKey = mediaId + ":" + String(Number(manifest.season || 0)) + ":" + String(Number(manifest.episode || 0));
+          sourcePlainPayloads[sourcePlainKey] = manifestJson;
           const aadV2 = tpCrypto.buildSourcesAadV2(mediaId, manifest.season, manifest.episode, keyVersion, targetRevisionId);
-          const encryptedSourcesB64u = await encryptGcmV2Compat(keyBytes, JSON.stringify(manifest), aadV2, catalogBucketSize);
+          const encryptedSourcesB64u = await encryptGcmV2Compat(keyBytes, manifestJson, aadV2, catalogBucketSize);
           sourceRecords.push({
             media_id: mediaId,
             tmdb_id: Number(sg.tmdb_id),
@@ -3819,36 +3826,161 @@
           catalogRecords,
           sourceRecords,
           activeStreamChunks,
+          plainPayloads: {
+            catalog: catalogPlainPayloads,
+            sources: sourcePlainPayloads
+          },
           createdAt: nowMs
+        };
+      }
+
+      async function encryptV1BatchForRevisionClient(batch, expectedCatalogRevisionId, options = {}) {
+        const tpCrypto = typeof window !== "undefined" ? window.TelePortCrypto : null;
+        const encryptGcmV2Compat =
+          tpCrypto && typeof tpCrypto.encryptGcmV2 === "function"
+            ? (kb, plaintextStr, aad, bucket) => tpCrypto.encryptGcmV2(kb, plaintextStr, aad, bucket)
+            : (tpCrypto && typeof tpCrypto.encryptGcmV2Envelope === "function"
+                ? (kb, plaintextStr, aad, bucket) => tpCrypto.encryptGcmV2Envelope(plaintextStr, kb, aad, bucket)
+                : null);
+        if (
+          !tpCrypto ||
+          !encryptGcmV2Compat ||
+          typeof tpCrypto.buildCatalogAadV2 !== "function" ||
+          typeof tpCrypto.buildSourcesAadV2 !== "function"
+        ) {
+          throw new Error("window.TelePortCrypto.encryptGcmV2 / encryptGcmV2Envelope ist nicht verfügbar.");
+        }
+        const prevRevNum = Number(expectedCatalogRevisionId);
+        const prevRev = Number.isSafeInteger(prevRevNum) && prevRevNum >= 0 ? prevRevNum : 0;
+        const nextRev = prevRev + 1;
+        const activeKey = options.keyBytes && options.keyVersion
+          ? { keyVersion: Number(options.keyVersion), keyBytes: options.keyBytes }
+          : getActiveLiveAppKeyForV1ImportClient();
+        const keyVersion = activeKey.keyVersion;
+        const keyBytes = activeKey.keyBytes;
+        const catalogBucketSize = 1024;
+        const maxBytes = Math.min(TP_V1_ADMIN_BATCH_MAX_BYTES, Math.max(16 * 1024, Number(options.maxBytes || TP_V1_ADMIN_BATCH_MAX_BYTES)));
+
+        const srcPayload = batch && batch.payload && typeof batch.payload === "object" ? batch.payload : {};
+        const plainCatalogMap = (batch && batch.plainCatalog && typeof batch.plainCatalog === "object")
+          ? batch.plainCatalog
+          : (options.plainPayloads && options.plainPayloads.catalog ? options.plainPayloads.catalog : {});
+        const plainSourcesMap = (batch && batch.plainSources && typeof batch.plainSources === "object")
+          ? batch.plainSources
+          : (options.plainPayloads && options.plainPayloads.sources ? options.plainPayloads.sources : {});
+
+        const nextCatalog = [];
+        const srcCatalog = Array.isArray(srcPayload.media_catalog) ? srcPayload.media_catalog : [];
+        for (let i = 0; i < srcCatalog.length; i++) {
+          const item = srcCatalog[i];
+          if (!item || typeof item !== "object") continue;
+          if (item.is_deleted === 1 || item.is_deleted === true) {
+            nextCatalog.push({ ...item, revision_id: nextRev, key_version: keyVersion });
+            continue;
+          }
+          const plainJson = Object.prototype.hasOwnProperty.call(plainCatalogMap, item.media_id)
+            ? plainCatalogMap[item.media_id]
+            : "";
+          if (!plainJson) {
+            throw new Error("Klartext-Vorlage für Batch-Revision #" + nextRev + " fehlt (" + String(item.media_id || "") + "). Bitte Checkpoint zurücksetzen und neu vorbereiten.");
+          }
+          const aadV2 = tpCrypto.buildCatalogAadV2(item.media_id, keyVersion, nextRev);
+          const encryptedMetaB64u = await encryptGcmV2Compat(keyBytes, plainJson, aadV2, catalogBucketSize);
+          nextCatalog.push({
+            ...item,
+            revision_id: nextRev,
+            key_version: keyVersion,
+            encrypted_meta_b64u: encryptedMetaB64u
+          });
+        }
+
+        const nextSources = [];
+        const srcSources = Array.isArray(srcPayload.media_sources) ? srcPayload.media_sources : [];
+        for (let i = 0; i < srcSources.length; i++) {
+          const src = srcSources[i];
+          if (!src || typeof src !== "object") continue;
+          if (src.is_deleted === 1 || src.is_deleted === true) {
+            nextSources.push({ ...src, revision_id: nextRev, key_version: keyVersion });
+            continue;
+          }
+          const sNum = Number(src.season || 0);
+          const eNum = Number(src.episode || 0);
+          const srcKey = String(src.media_id || "") + ":" + String(sNum) + ":" + String(eNum);
+          const plainJson = Object.prototype.hasOwnProperty.call(plainSourcesMap, srcKey)
+            ? plainSourcesMap[srcKey]
+            : "";
+          if (!plainJson) {
+            throw new Error("Klartext-Vorlage für Quellen-Revision #" + nextRev + " fehlt (" + srcKey + "). Bitte Checkpoint zurücksetzen und neu vorbereiten.");
+          }
+          const aadV2 = tpCrypto.buildSourcesAadV2(src.media_id, sNum, eNum, keyVersion, nextRev);
+          const encryptedSourcesB64u = await encryptGcmV2Compat(keyBytes, plainJson, aadV2, catalogBucketSize);
+          nextSources.push({
+            ...src,
+            revision_id: nextRev,
+            key_version: keyVersion,
+            encrypted_sources_b64u: encryptedSourcesB64u
+          });
+        }
+
+        const nextPayload = {
+          schema_version: Number(srcPayload.schema_version || 1),
+          key_version: keyVersion,
+          expected_catalog_revision_id: prevRev,
+          storage_channels: Array.isArray(srcPayload.storage_channels) ? srcPayload.storage_channels.slice() : [],
+          media_catalog: nextCatalog,
+          media_sources: nextSources,
+          active_stream_chunks: Array.isArray(srcPayload.active_stream_chunks) ? srcPayload.active_stream_chunks.slice() : []
+        };
+        const rawJson = JSON.stringify(nextPayload);
+        const byteLength = getUtf8ByteLengthClient(rawJson);
+        if (byteLength > maxBytes) {
+          throw new Error("Neu verschlüsselter Batch überschreitet 128 KB (" + byteLength + " Bytes).");
+        }
+        return {
+          ...batch,
+          payload: nextPayload,
+          rawJson: rawJson,
+          byteLength: byteLength,
+          expectedCatalogRevisionId: prevRev,
+          targetRevisionId: nextRev,
+          encryptedForRevision: nextRev
         };
       }
 
       // Harte Aufteilung auf max. 128 KB JSON-Body (ca. 25-35 Einträge pro Request) für Cloudflare Free-Tier 10ms CPU-Schutz
       function sliceV1AdminBatchPayloadsMax128Kb(encryptedData, options = {}) {
         const maxBytes = Math.min(TP_V1_ADMIN_BATCH_MAX_BYTES, Math.max(16 * 1024, Number(options.maxBytes || TP_V1_ADMIN_BATCH_MAX_BYTES)));
+        const sliceMaxBytes = Math.max(16 * 1024, maxBytes - 512);
         const maxItems = Math.min(35, Math.max(1, Number(options.maxItems || TP_V1_ADMIN_BATCH_MAX_ITEMS)));
         const keyVersion = Number(encryptedData.keyVersion || 1);
         const expectedCatalogRevisionId =
           Number.isSafeInteger(Number(encryptedData.expectedCatalogRevisionId)) && Number(encryptedData.expectedCatalogRevisionId) >= 0
             ? Number(encryptedData.expectedCatalogRevisionId)
             : Math.max(0, Number(encryptedData.revisionId || 1) - 1);
+        const encryptedForRevision =
+          Number.isSafeInteger(Number(encryptedData.revisionId)) && Number(encryptedData.revisionId) >= 1
+            ? Number(encryptedData.revisionId)
+            : (expectedCatalogRevisionId + 1);
         const storageChannelsList = Array.isArray(encryptedData.storageChannelRecords) && encryptedData.storageChannelRecords.length > 0
           ? encryptedData.storageChannelRecords
           : (encryptedData.storageChannelRecord ? [encryptedData.storageChannelRecord] : []);
         const catalogList = Array.isArray(encryptedData.catalogRecords) ? encryptedData.catalogRecords : [];
         const sourcesList = Array.isArray(encryptedData.sourceRecords) ? encryptedData.sourceRecords : [];
         const activeChunksList = Array.isArray(encryptedData.activeStreamChunks) ? encryptedData.activeStreamChunks : [];
+        const plainCatalogAll = encryptedData.plainPayloads && encryptedData.plainPayloads.catalog ? encryptedData.plainPayloads.catalog : null;
+        const plainSourcesAll = encryptedData.plainPayloads && encryptedData.plainPayloads.sources ? encryptedData.plainPayloads.sources : null;
 
         const batches = [];
-        let curBatch = {
+        const createEmptyBatch = (batchExpectedRev) => ({
           schema_version: 1,
           key_version: keyVersion,
-          expected_catalog_revision_id: expectedCatalogRevisionId,
+          expected_catalog_revision_id: batchExpectedRev,
           storage_channels: [],
           media_catalog: [],
           media_sources: [],
           active_stream_chunks: []
-        };
+        });
+        let curBatch = createEmptyBatch(expectedCatalogRevisionId);
 
         const countBatchItems = (b) =>
           b.storage_channels.length +
@@ -3857,38 +3989,56 @@
           b.active_stream_chunks.length;
         const flushBatch = () => {
           if (countBatchItems(curBatch) > 0) {
+            const batchExpectedRev = expectedCatalogRevisionId + batches.length;
+            curBatch.expected_catalog_revision_id = batchExpectedRev;
             const rawJson = JSON.stringify(curBatch);
             const byteLen = getUtf8ByteLengthClient(rawJson);
+            const batchPlainCatalog = {};
+            if (plainCatalogAll) {
+              for (let ci = 0; ci < curBatch.media_catalog.length; ci++) {
+                const mid = curBatch.media_catalog[ci].media_id;
+                if (Object.prototype.hasOwnProperty.call(plainCatalogAll, mid)) {
+                  batchPlainCatalog[mid] = plainCatalogAll[mid];
+                }
+              }
+            }
+            const batchPlainSources = {};
+            if (plainSourcesAll) {
+              for (let si = 0; si < curBatch.media_sources.length; si++) {
+                const sRec = curBatch.media_sources[si];
+                const sk = String(sRec.media_id || "") + ":" + String(Number(sRec.season || 0)) + ":" + String(Number(sRec.episode || 0));
+                if (Object.prototype.hasOwnProperty.call(plainSourcesAll, sk)) {
+                  batchPlainSources[sk] = plainSourcesAll[sk];
+                }
+              }
+            }
             batches.push({
               payload: curBatch,
               rawJson: rawJson,
               byteLength: byteLen,
+              expectedCatalogRevisionId: batchExpectedRev,
+              targetRevisionId: batchExpectedRev + 1,
+              encryptedForRevision: encryptedForRevision,
+              plainCatalog: batchPlainCatalog,
+              plainSources: batchPlainSources,
               catalogCount: curBatch.media_catalog.length,
               sourcesCount: curBatch.media_sources.length,
               channelsCount: curBatch.storage_channels.length,
               chunksCount: curBatch.active_stream_chunks.length
             });
           }
-          curBatch = {
-            schema_version: 1,
-            key_version: keyVersion,
-            expected_catalog_revision_id: expectedCatalogRevisionId,
-            storage_channels: [],
-            media_catalog: [],
-            media_sources: [],
-            active_stream_chunks: []
-          };
+          curBatch = createEmptyBatch(expectedCatalogRevisionId + batches.length);
         };
 
         const appendRecord = (bucketName, rec) => {
           const singleBytes = getUtf8ByteLengthClient(JSON.stringify(rec));
-          if (singleBytes + 512 > maxBytes) {
+          if (singleBytes + 512 > sliceMaxBytes) {
             throw new Error("Einzelner verschlüsselter Datensatz (" + singleBytes + " B) überschreitet das 128-KB-Batch-Limit!");
           }
           curBatch[bucketName].push(rec);
           const candidateBytes = getUtf8ByteLengthClient(JSON.stringify(curBatch));
           const candidateCount = countBatchItems(curBatch);
-          if (candidateBytes > maxBytes || candidateCount > maxItems) {
+          if (candidateBytes > sliceMaxBytes || candidateCount > maxItems) {
             curBatch[bucketName].pop();
             flushBatch();
             curBatch[bucketName].push(rec);
@@ -4166,6 +4316,7 @@
           createTeleportTmdbTokenBucketQueue,
           matchEntryWithLocalTmdbClient,
           buildEncryptedV1BatchRecordsClient,
+          encryptV1BatchForRevisionClient,
           sliceV1AdminBatchPayloadsMax128Kb,
           generateV1D1SqlExportMax80Kb
         };

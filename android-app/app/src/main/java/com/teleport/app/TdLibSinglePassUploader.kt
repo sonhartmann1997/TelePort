@@ -110,6 +110,47 @@ class TdLibSinglePassUploader(
             return "tp_${TeleportCrypto.bytesToHex(TeleportCrypto.randomBytes(16))}.bin"
         }
 
+        internal fun sanitizeJobId(jobId: String): String {
+            val safe = jobId.replace(Regex("[^A-Za-z0-9._-]"), "_")
+                .replace("..", "_")
+                .take(128)
+            return if (safe.isEmpty() || safe == "." || safe == "..") "job" else safe
+        }
+
+        internal fun resolveJobStagingDirectory(stagingRoot: File, jobId: String): File {
+            val safeJobId = sanitizeJobId(jobId)
+            val baseDir = stagingRoot.apply { if (!exists()) mkdirs() }.canonicalFile
+            val candidate = File(baseDir, safeJobId).canonicalFile
+            if (candidate.parentFile != baseDir) {
+                throw SecurityException("Ungültiger Staging-Pfad außerhalb des Staging-Verzeichnisses.")
+            }
+            if (!candidate.exists()) {
+                candidate.mkdirs()
+            }
+            return candidate
+        }
+
+        internal fun sweepOrphanStagingFilesInDirectory(
+            targetDir: File,
+            isActivePath: (File) -> Boolean,
+            onUnregister: (File) -> Unit = {}
+        ): Int {
+            val files = targetDir.listFiles() ?: return 0
+            var deleted = 0
+            for (f in files) {
+                if (f.isFile && f.name.endsWith(".bin")) {
+                    if (isActivePath(f)) {
+                        continue
+                    }
+                    onUnregister(f)
+                    if (f.delete()) {
+                        deleted++
+                    }
+                }
+            }
+            return deleted
+        }
+
         /**
          * Hard size + constant-time SHA-256 verification before Swarm community re-seeding
          * so poisoned or truncated local cache chunks can never enter backup channels.
@@ -1073,11 +1114,12 @@ class TdLibSinglePassUploader(
         }
     }
 
+    internal fun stagingDirectoryForJob(jobId: String): File {
+        return resolveJobStagingDirectory(stagingDirectory, jobId)
+    }
+
     private fun checkpointFileForJob(jobId: String): File {
-        val safeJobId = jobId.replace(Regex("[^A-Za-z0-9._-]"), "_")
-            .replace("..", "_")
-            .take(128)
-            .ifEmpty { "job" }
+        val safeJobId = sanitizeJobId(jobId)
         val baseDir = checkpointDirectory.canonicalFile
         val candidate = File(baseDir, "cp_${safeJobId}.enc").canonicalFile
         if (candidate.parentFile != baseDir) {
@@ -1237,6 +1279,7 @@ class TdLibSinglePassUploader(
             }
 
             var currentCheckpoint = checkpoint
+            val jobStagingDir = stagingDirectoryForJob(checkpoint.jobId)
 
             for (partIndex in 0 until totalParts) {
                 currentCoroutineContext().ensureActive()
@@ -1274,10 +1317,10 @@ class TdLibSinglePassUploader(
                     continue
                 }
 
-                // 1-Part Sliding Window: Ensure any leftover temporary .bin files in stagingDirectory are cleaned first
-                sweepOrphanStagingFiles()
+                // 1-Part Sliding Window: Ensure any leftover temporary .bin files in this job's staging directory are cleaned first
+                sweepOrphanStagingFiles(jobStagingDir)
 
-                val stagingFile = File(stagingDirectory, generateZeroKnowledgeStagingFilename())
+                val stagingFile = File(jobStagingDir, generateZeroKnowledgeStagingFilename())
                 tdLibManager.registerUploadStagingFile(stagingFile)
 
                 try {
@@ -1492,6 +1535,9 @@ class TdLibSinglePassUploader(
 
             // Delete encrypted checkpoint after successful POST /api/v1/admin/batch commit
             deleteCheckpoint(spec.jobId)
+            if (jobStagingDir.exists() && jobStagingDir.listFiles()?.isEmpty() == true) {
+                jobStagingDir.delete()
+            }
             commitResult
         } finally {
             Arrays.fill(streamKey, 0.toByte())
@@ -2537,14 +2583,11 @@ class TdLibSinglePassUploader(
         throw IOException("Dateigröße für SAF-URI konnte nicht bestimmt werden: $uri")
     }
 
-    private fun sweepOrphanStagingFiles() {
-        val dir = stagingDirectory
-        val files = dir.listFiles() ?: return
-        for (f in files) {
-            if (f.isFile && f.name.endsWith(".bin")) {
-                tdLibManager.unregisterUploadStagingFile(f)
-                f.delete()
-            }
-        }
+    private fun sweepOrphanStagingFiles(targetDir: File) {
+        sweepOrphanStagingFilesInDirectory(
+            targetDir = targetDir,
+            isActivePath = { file -> tdLibManager.isActiveUploadStagingPath(file) },
+            onUnregister = { file -> tdLibManager.unregisterUploadStagingFile(file) }
+        )
     }
 }

@@ -2,6 +2,7 @@
 
 import json
 import os
+import re
 import time
 import urllib.error
 import urllib.request
@@ -729,8 +730,231 @@ class SetupActionsMixin:
                     pass
         return []
 
+    @staticmethod
+    def _split_migration_sql_statements(sql_text: str) -> List[str]:
+        """Splits a SQLite migration script into individual statements, keeping CREATE TRIGGER ... BEGIN ... END; blocks intact."""
+        stmts: List[str] = []
+        buf: List[str] = []
+        i = 0
+        n = len(sql_text)
+        in_single = False
+        in_double = False
+        in_trigger_body = False
+        while i < n:
+            ch = sql_text[i]
+            if in_single:
+                buf.append(ch)
+                if ch == "'":
+                    if i + 1 < n and sql_text[i + 1] == "'":
+                        buf.append("'")
+                        i += 2
+                        continue
+                    in_single = False
+                i += 1
+                continue
+            if in_double:
+                buf.append(ch)
+                if ch == '"':
+                    if i + 1 < n and sql_text[i + 1] == '"':
+                        buf.append('"')
+                        i += 2
+                        continue
+                    in_double = False
+                i += 1
+                continue
+            if ch == "-" and i + 1 < n and sql_text[i + 1] == "-":
+                while i < n and sql_text[i] != "\n":
+                    i += 1
+                continue
+            if ch == "/" and i + 1 < n and sql_text[i + 1] == "*":
+                i += 2
+                while i + 1 < n and not (sql_text[i] == "*" and sql_text[i + 1] == "/"):
+                    i += 1
+                i = min(n, i + 2)
+                continue
+            if ch == "'":
+                in_single = True
+                buf.append(ch)
+                i += 1
+                continue
+            if ch == '"':
+                in_double = True
+                buf.append(ch)
+                i += 1
+                continue
+            if ch == ";":
+                candidate = "".join(buf).strip()
+                if not in_trigger_body:
+                    if re.match(r"^\s*CREATE\s+TRIGGER\b", candidate, re.I) and re.search(r"\bBEGIN\b", candidate, re.I):
+                        in_trigger_body = True
+                        buf.append(ch)
+                        i += 1
+                        continue
+                    if candidate:
+                        stmts.append(candidate + ";")
+                    buf = []
+                    i += 1
+                    continue
+                else:
+                    buf.append(ch)
+                    if re.search(r"\bEND\s*$", candidate, re.I):
+                        in_trigger_body = False
+                        full_stmt = "".join(buf).strip()
+                        if full_stmt:
+                            stmts.append(full_stmt)
+                        buf = []
+                    i += 1
+                    continue
+            buf.append(ch)
+            i += 1
+        tail = "".join(buf).strip()
+        if tail:
+            stmts.append(tail + (";" if not tail.endswith(";") else ""))
+        return stmts
+
+    def _query_d1_schema_v2_state(self, repo_dir: str, db_name: str) -> Optional[Dict[str, object]]:
+        """Inspects remote sqlite_master and system_meta.schema_version to verify v2 schema completeness."""
+        tbl_sql = (
+            "SELECT name, sql FROM sqlite_master "
+            "WHERE type = 'table' AND name IN "
+            "('system_meta', 'device_revocations', 'slabs', 'storage_channels', 'active_delivery_chunks', 'schema_migrations');"
+        )
+        rc, out = self._exec_quiet_host(
+            ["npx", "-y", "wrangler", "d1", "execute", db_name, "--remote", "--json", "--command", tbl_sql],
+            repo_dir,
+            timeout=25,
+        )
+        if rc != 0 or "[" not in out:
+            return None
+        try:
+            arr = extract_json_array_from_output(out)
+            rows = arr[0].get("results") or []
+        except Exception:
+            return None
+        tables: Dict[str, str] = {}
+        for row in rows:
+            if isinstance(row, dict) and row.get("name"):
+                tables[str(row["name"])] = str(row.get("sql") or "")
+        if "system_meta" not in tables:
+            return {
+                "empty": True,
+                "schema_version": 0,
+                "has_revocations": False,
+                "has_slabs": False,
+                "storage_channels_v2": False,
+                "active_delivery_v2": False,
+                "is_complete_v2": False,
+            }
+        schema_version = 0
+        rc_v, out_v = self._exec_quiet_host(
+            [
+                "npx",
+                "-y",
+                "wrangler",
+                "d1",
+                "execute",
+                db_name,
+                "--remote",
+                "--json",
+                "--command",
+                "SELECT schema_version FROM system_meta WHERE id = 1;",
+            ],
+            repo_dir,
+            timeout=25,
+        )
+        if rc_v == 0 and "[" in out_v:
+            try:
+                arr_v = extract_json_array_from_output(out_v)
+                v_rows = arr_v[0].get("results") or []
+                if v_rows and isinstance(v_rows[0], dict):
+                    schema_version = int(v_rows[0].get("schema_version") or 0)
+            except Exception:
+                schema_version = 0
+        has_revocations = "device_revocations" in tables
+        has_slabs = "slabs" in tables
+        storage_channels_v2 = "is_writable" in tables.get("storage_channels", "").lower()
+        active_delivery_v2 = "slab_id" in tables.get("active_delivery_chunks", "").lower()
+        return {
+            "empty": False,
+            "schema_version": schema_version,
+            "has_revocations": has_revocations,
+            "has_slabs": has_slabs,
+            "storage_channels_v2": storage_channels_v2,
+            "active_delivery_v2": active_delivery_v2,
+            "is_complete_v2": (
+                schema_version >= 2
+                and has_revocations
+                and has_slabs
+                and storage_channels_v2
+                and active_delivery_v2
+            ),
+        }
+
+    def _apply_d1_schema_v2_migration(self, repo_dir: str, db_name: str) -> Tuple[bool, str]:
+        """Applies migration 0002 safely without blindly skipping on 'duplicate column name'."""
+        state = self._query_d1_schema_v2_state(repo_dir, db_name)
+        if state is not None and state["empty"]:
+            self.append_log("Hinweis: Neue, leere Datenbank erkannt — der Server legt alle Tabellen beim ersten Start automatisch an.")
+            return True, ""
+        if state is not None and state["is_complete_v2"]:
+            self.append_log(
+                f"Hinweis: Datenbank ist bereits vollständig auf schema_version={state['schema_version']} (v2-Tabellen vorhanden) — Migration 0002 übersprungen."
+            )
+            return True, ""
+
+        migration_rel = "migrations/0002_schema_v2_slabs_pq.sql"
+        rc_m, out_m = self._exec_sync_host(
+            ["npx", "-y", "wrangler", "d1", "execute", db_name, "--remote", f"--file={migration_rel}"],
+            repo_dir,
+        )
+        if rc_m == 0:
+            return True, ""
+
+        low_m = out_m.lower()
+        if "no such table" in low_m and (state is None or state["empty"]):
+            self.append_log("Hinweis: Neue, leere Datenbank erkannt — der Server legt alle Tabellen beim ersten Start automatisch an.")
+            return True, ""
+
+        if "duplicate column name" not in low_m:
+            return False, "Datenbank-Tabellen konnten nicht vorbereitet werden."
+
+        # Partial v1->v2 DB: some ALTER TABLE ADD COLUMN already applied, so DO NOT skip the remaining migration statements!
+        migration_path = Path(repo_dir) / migration_rel
+        if not migration_path.is_file():
+            return False, f"Migrationsdatei fehlt: {migration_rel}"
+        self.append_log(
+            "Hinweis: Einzelne v2-Spalten existieren bereits (schema_version < 2 oder v2-Tabellen fehlen) — führe Migration 0002 idempotent Statement-für-Statement aus…"
+        )
+        stmts = self._split_migration_sql_statements(migration_path.read_text(encoding="utf-8"))
+        storage_v2_done = bool(state and state["storage_channels_v2"])
+        delivery_v2_done = bool(state and state["active_delivery_v2"])
+        for stmt in stmts:
+            if re.match(r"^\s*PRAGMA\b", stmt, re.I):
+                continue
+            if storage_v2_done and re.search(r"\bstorage_channels_v2\b|\bDROP\s+TABLE\s+storage_channels\b", stmt, re.I):
+                continue
+            if delivery_v2_done and re.search(r"\bactive_delivery_chunks_v2\b|\bDROP\s+TABLE\s+active_delivery_chunks\b", stmt, re.I):
+                continue
+            rc_s, out_s = self._exec_sync_host(
+                ["npx", "-y", "wrangler", "d1", "execute", db_name, "--remote", "--command", stmt],
+                repo_dir,
+            )
+            if rc_s != 0:
+                is_add_col = bool(re.match(r"^\s*ALTER\s+TABLE\s+\S+\s+ADD\s+COLUMN\b", stmt, re.I))
+                if is_add_col and "duplicate column name" in out_s.lower():
+                    continue
+                return False, "Datenbank-Migration fehlgeschlagen — siehe Details."
+
+        post_state = self._query_d1_schema_v2_state(repo_dir, db_name)
+        if not post_state or not post_state["is_complete_v2"]:
+            return False, "Datenbank-Migration unvollständig (schema_version < 2 oder v2-Tabellen fehlen)."
+        self.append_log(
+            f"Datenbank-Migration 0002 idempotent abgeschlossen & verifiziert (schema_version={post_state['schema_version']})."
+        )
+        return True, ""
+
     def _on_migrate_and_deploy(self, _btn: Gtk.Button) -> None:
-        """Applies D1 migration (gracefully recognizing already-applied columns!) and deploys worker in 1 click."""
+        """Applies D1 migration (verifying schema_version & idempotent completion) and deploys worker in 1 click."""
         repo_dir = self.repo_dir_row.get_text().strip()
         db_name = self.db_name_row.get_text().strip()
         vars_map = self._collect_wrangler_vars(repo_dir)
@@ -740,18 +964,9 @@ class SetupActionsMixin:
             sync_wrangler_vars(repo_dir, vars_map)
             self._sync_db_uuid_from_account(repo_dir, db_name)
             self._set_status("Prüfe Datenbank-Tabellen…", 0.30)
-            rc_m, out_m = self._exec_sync_host(
-                ["npx", "-y", "wrangler", "d1", "execute", db_name, "--remote", "--file=migrations/0002_schema_v2_slabs_pq.sql"],
-                repo_dir,
-            )
-            if rc_m != 0:
-                low_m = out_m.lower()
-                if "duplicate column name" in low_m:
-                    self.append_log("Hinweis: Tabellen sind bereits auf dem neuesten Stand (übersprungen).")
-                elif "no such table" in low_m:
-                    self.append_log("Hinweis: Neue, leere Datenbank erkannt — der Server legt alle Tabellen beim ersten Start automatisch an.")
-                else:
-                    return False, "Datenbank-Tabellen konnten nicht vorbereitet werden."
+            ok_m, err_m = self._apply_d1_schema_v2_migration(repo_dir, db_name)
+            if not ok_m:
+                return False, err_m
 
             self._set_status("Baue TelePort-Server (npm run build)…", 0.55)
             rc_b, _ = self._exec_sync_host(["npm", "run", "build"], repo_dir)

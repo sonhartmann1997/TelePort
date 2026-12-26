@@ -1875,10 +1875,10 @@
           const plTag = plObj ? ' <span style="color:var(--blue);font-size:10.5px">[' + esc(plObj.name) + ']</span>' : '';
           const thumbUrl = resolvePosterUrlClient(it.poster, 'w185', '');
           const epsList = Array.isArray(it.episodes) ? it.episodes : [];
-          const drawerId = 'wl_' + esc(it.uid || (targetId + '_' + idx));
+          const drawerId = 'wl_' + String(it.uid || (targetId + '_' + idx)).replace(/[^a-zA-Z0-9_-]/g, '_');
           const epPreviewCodes = epsList.slice(0, 3).map(e => e.code || ('S' + String(e.season !== undefined && e.season !== null ? e.season : 1).padStart(2, '0') + 'E' + String(e.episode || 1).padStart(2, '0'))).join(', ');
           const epSummaryBtnHtml = (isSer && epsList.length > 0)
-            ? ('<button type="button" class="btn ui-inline" aria-expanded="false" style="padding:3px 8px;font-size:11px;background:rgba(56,189,248,0.14);border-color:rgba(56,189,248,0.45);color:var(--blue)" onclick="toggleSeriesEpisodesDrawerClient(event,\\'' + drawerId + '\\')">' + uiIcoClient("tv", "ui-ico-xs") + '<span>' + epsList.length + ' Folge' + (epsList.length === 1 ? '' : 'n') + ' (' + esc(epPreviewCodes) + (epsList.length > 3 ? '…' : '') + ')</span><span id="epDrawerIcon_' + drawerId + '">▾</span></button>')
+            ? ('<button type="button" class="btn ui-inline" aria-expanded="false" data-drawer-id="' + esc(drawerId) + '" style="padding:3px 8px;font-size:11px;background:rgba(56,189,248,0.14);border-color:rgba(56,189,248,0.45);color:var(--blue)">' + uiIcoClient("tv", "ui-ico-xs") + '<span>' + epsList.length + ' Folge' + (epsList.length === 1 ? '' : 'n') + ' (' + esc(epPreviewCodes) + (epsList.length > 3 ? '…' : '') + ')</span><span id="epDrawerIcon_' + esc(drawerId) + '">▾</span></button>')
             : '';
           const defaultFolderVal = isSer ? "cat_series" : "cat_movies";
           const curFolderVal = (it.folderId && folderByIdMap.has(it.folderId)) ? it.folderId : defaultFolderVal;
@@ -1892,7 +1892,7 @@
             '</select>'
           ) : '';
           const epDrawerHtml = (isSer && epsList.length > 0)
-            ? ('<div id="epDrawer_' + drawerId + '" style="display:none;flex-direction:column;gap:4px;margin-top:6px;padding:8px;border-radius:8px;background:var(--surface);border:1px solid rgba(56,189,248,0.3)">' +
+            ? ('<div id="epDrawer_' + esc(drawerId) + '" style="display:none;flex-direction:column;gap:4px;margin-top:6px;padding:8px;border-radius:8px;background:var(--surface);border:1px solid rgba(56,189,248,0.3)">' +
                 epsList.map(ep => {
                   const sVal = (ep.season !== undefined && ep.season !== null) ? Number(ep.season) : 1;
                   const epCode = ep.code || ('S' + String(sVal).padStart(2, '0') + 'E' + String(ep.episode || 1).padStart(2, '0'));

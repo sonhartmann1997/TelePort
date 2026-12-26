@@ -1,18 +1,25 @@
 @import "tailwindcss";
 
 @theme {
-  --font-sans: 'Plus Jakarta Sans', system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
-  --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  --font-sans: system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+  --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
 }
 
-body {
-  font-family: var(--font-sans);
-  background-color: #0b0f17;
-  color: #f1f5f9;
-  -webkit-font-smoothing: antialiased;
+@layer base {
+  * {
+    scrollbar-width: thin;
+    scrollbar-color: rgba(148, 163, 184, 0.2) transparent;
+  }
+
+  body {
+    font-family: var(--font-sans);
+    background-color: #090c14;
+    color: #f1f5f9;
+    -webkit-font-smoothing: antialiased;
+  }
 }
 
-/* Custom scrollbars */
+/* Custom scrollbars (WebKit/Blink) */
 ::-webkit-scrollbar {
   width: 6px;
   height: 6px;
@@ -58,10 +65,10 @@ body {
 
 @keyframes tp-connector-flow {
   0% {
-    background-position: 200% 0;
+    transform: translate3d(-100%, 0, 0);
   }
   100% {
-    background-position: -200% 0;
+    transform: translate3d(100%, 0, 0);
   }
 }
 
@@ -85,13 +92,22 @@ body {
 }
 
 .tp-connector-active {
+  position: relative;
+  overflow: hidden;
+  background-color: rgba(14, 165, 233, 0.25);
+}
+
+.tp-connector-active::after {
+  content: '';
+  position: absolute;
+  inset: 0;
   background: linear-gradient(
     90deg,
-    rgba(14, 165, 233, 0.25) 0%,
+    transparent 0%,
     rgba(56, 189, 248, 0.95) 50%,
-    rgba(14, 165, 233, 0.25) 100%
+    transparent 100%
   );
-  background-size: 200% 100%;
+  will-change: transform;
   animation: tp-connector-flow 1.4s linear infinite;
 }
 
@@ -103,6 +119,7 @@ body {
   .tp-live-dot-ring,
   .tp-live-dot-breathe,
   .tp-connector-active,
+  .tp-connector-active::after,
   .tp-status-panel-enter {
     animation: none !important;
   }

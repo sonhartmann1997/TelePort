@@ -247,6 +247,7 @@ self.addEventListener("activate", (event) => {
 const _streamMetaMap = new Map();
 const _streamMetaEpochMap = new Map();
 const _activeStreamHandlesByStreamId = new Map();
+const _rehydrateInFlightMap = new Map();
 
 function registerActiveStreamHandle(streamId, handle) {
   if (!streamId || !handle) return;
@@ -309,6 +310,26 @@ function zeroizeStreamMetaSecrets(meta) {
   meta.stream_key = null;
   meta.stream_iv = null;
   meta._cryptoKeyPromise = null;
+}
+
+function clearAllStreamMetasAndAbort() {
+  const allStreamIds = new Set();
+  for (const streamId of _streamMetaMap.keys()) allStreamIds.add(streamId);
+  for (const streamId of _activeStreamHandlesByStreamId.keys()) allStreamIds.add(streamId);
+  for (const streamId of _rehydrateInFlightMap.keys()) allStreamIds.add(streamId);
+  _rehydrateInFlightMap.clear();
+  let clearedCount = 0;
+  for (const streamId of allStreamIds) {
+    bumpStreamMetaEpoch(streamId);
+    const meta = _streamMetaMap.get(streamId);
+    if (meta) {
+      zeroizeStreamMetaSecrets(meta);
+      _streamMetaMap.delete(streamId);
+      clearedCount++;
+    }
+    abortAllActiveStreamsForId(streamId);
+  }
+  return clearedCount;
 }
 
 function sanitizeStreamMimeType(rawMime) {
@@ -523,7 +544,16 @@ self.addEventListener("message", (event) => {
     return;
   }
 
+  if (data.type === "TP_CLEAR_ALL_STREAMS") {
+    const cleared = clearAllStreamMetasAndAbort();
+    if (event.ports && event.ports[0]) {
+      event.ports[0].postMessage({ ok: true, cleared });
+    }
+    return;
+  }
+
   if (data.type === "TP_CLEAR_UI_CACHE") {
+    clearAllStreamMetasAndAbort();
     for (const k of Object.keys(_swCacheHandles)) {
       delete _swCacheHandles[k];
     }
@@ -573,8 +603,6 @@ async function resolveStreamClient(event, streamId) {
     null
   );
 }
-
-const _rehydrateInFlightMap = new Map();
 
 function queryStreamRehydrationFromClient(client, streamId, timeoutMs) {
   const channel = new MessageChannel();

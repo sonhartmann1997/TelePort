@@ -11,8 +11,12 @@ import java.net.ServerSocket
 import java.net.Socket
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ExecutorService
-import java.util.concurrent.Executors
+import java.util.concurrent.SynchronousQueue
+import java.util.concurrent.ThreadFactory
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.abs
 
 /**
@@ -41,6 +45,8 @@ class LanDirectP2pServer {
         const val PROTOCOL_PREFIX = "TPLAN1"
         const val MAX_TIMESTAMP_SKEW_SEC = 30L
         const val MAX_CHUNK_RANGE_BYTES = 8L * 1024L * 1024L // 8 MiB per socket range read
+        const val MAX_CONCURRENT_CLIENTS = 6
+        const val MAX_SEEN_NONCES = 2048
         private val SAFE_ID_REGEX = Regex("^[a-zA-Z0-9_-]{1,64}$")
         private val SAFE_NONCE_REGEX = Regex("^[a-zA-Z0-9_-]{8,64}$")
         private val SAFE_SIG_REGEX = Regex("^[a-zA-Z0-9_-]{86}$")
@@ -167,6 +173,7 @@ class LanDirectP2pServer {
                 seenNonces.entries.removeIf { it.value < cutoff }
                 val nonceKey = "$deviceId:$nonce"
                 if (seenNonces.containsKey(nonceKey)) return null
+                if (seenNonces.size >= MAX_SEEN_NONCES) return null
                 seenNonces[nonceKey] = tsSec
             }
 
@@ -183,9 +190,19 @@ class LanDirectP2pServer {
     }
 
     private val running = AtomicBoolean(false)
+    private val activeClientCount = AtomicInteger(0)
     private var serverSocket: ServerSocket? = null
     private var acceptThread: Thread? = null
-    private val clientPool: ExecutorService = Executors.newCachedThreadPool()
+    private val clientPool: ExecutorService = ThreadPoolExecutor(
+        0,
+        MAX_CONCURRENT_CLIENTS,
+        30L,
+        TimeUnit.SECONDS,
+        SynchronousQueue(),
+        ThreadFactory { runnable ->
+            Thread(runnable, "TelePortLanP2pClient").apply { isDaemon = true }
+        }
+    )
     private val seenNonces = ConcurrentHashMap<String, Long>()
 
     @Volatile
@@ -222,8 +239,22 @@ class LanDirectP2pServer {
             while (running.get() && !sock.isClosed) {
                 try {
                     val client = sock.accept()
-                    clientPool.execute {
-                        handleClientSocket(client, noBackupFilesDir, allowedDevicePubKeysB64u)
+                    if (activeClientCount.incrementAndGet() > MAX_CONCURRENT_CLIENTS) {
+                        activeClientCount.decrementAndGet()
+                        try { client.close() } catch (_e: Exception) {}
+                        continue
+                    }
+                    try {
+                        clientPool.execute {
+                            try {
+                                handleClientSocket(client, noBackupFilesDir, allowedDevicePubKeysB64u)
+                            } finally {
+                                activeClientCount.decrementAndGet()
+                            }
+                        }
+                    } catch (_rejected: Exception) {
+                        activeClientCount.decrementAndGet()
+                        try { client.close() } catch (_e: Exception) {}
                     }
                 } catch (_e: Exception) {
                     if (!running.get()) break
@@ -247,6 +278,7 @@ class LanDirectP2pServer {
         serverSocket = null
         boundPort = 0
         boundHost = null
+        seenNonces.clear()
     }
 
     private fun handleClientSocket(
@@ -255,6 +287,14 @@ class LanDirectP2pServer {
         allowedDevicePubKeysB64u: Map<String, String>
     ) {
         socket.use { s ->
+            val remoteAddr = s.inetAddress
+            val remoteIp = remoteAddr?.hostAddress.orEmpty()
+            val isAllowedPeer = remoteAddr != null && (
+                remoteAddr.isLoopbackAddress ||
+                    remoteAddr.isSiteLocalAddress ||
+                    isPrivateRfc1918Ipv4(remoteIp)
+                )
+            if (!isAllowedPeer) return
             s.soTimeout = 5000
             val input = BufferedInputStream(s.getInputStream())
             val lineBuf = ByteArray(512)

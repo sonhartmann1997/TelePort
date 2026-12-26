@@ -228,6 +228,37 @@ class TeleportCryptoTest {
             )
         )
 
+        // Ed25519 == X25519 key reuse must be rejected even with a valid signature
+        val reuseSigB64u = TeleportCrypto.signDeviceEncKeyBinding(
+            ed25519PrivateKey32 = tvSignPair.privateKey,
+            deviceId = deviceId,
+            encPubKeyB64u = tvSignPair.publicKeyB64u
+        )
+        assertFalse(
+            TeleportCrypto.verifyDeviceEncKeyBinding(
+                ed25519PublicKeyB64u = tvSignPair.publicKeyB64u,
+                deviceId = deviceId,
+                encPubKeyB64u = tvSignPair.publicKeyB64u,
+                encKeySigB64u = reuseSigB64u
+            )
+        )
+
+        // All-zero X25519 public key must be rejected even with a valid signature
+        val zeroEncPubB64u = TeleportCrypto.encodeBase64Url(ByteArray(32))
+        val zeroBindSigB64u = TeleportCrypto.signDeviceEncKeyBinding(
+            ed25519PrivateKey32 = tvSignPair.privateKey,
+            deviceId = deviceId,
+            encPubKeyB64u = zeroEncPubB64u
+        )
+        assertFalse(
+            TeleportCrypto.verifyDeviceEncKeyBinding(
+                ed25519PublicKeyB64u = tvSignPair.publicKeyB64u,
+                deviceId = deviceId,
+                encPubKeyB64u = zeroEncPubB64u,
+                encKeySigB64u = zeroBindSigB64u
+            )
+        )
+
         // Wrap & Unwrap Live-App-Key (key_slot = "1") and User-Private-Key (key_slot = "user")
         val liveAppKeyV1 = TeleportCrypto.randomBytes(32)
         val userPrivateKey = TeleportCrypto.randomBytes(32)

@@ -11,6 +11,7 @@ import re
 import shlex
 import socket
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -861,6 +862,78 @@ def fetch_telegram_bot_username(token: str) -> Optional[str]:
     return None
 
 
+def _log_studio_warning(msg: str) -> None:
+    """Logs a redacted warning to studio.log (0600) and stderr without crashing callers."""
+    ts = time.strftime("%H:%M:%S")
+    safe_msg = redact_sensitive_log_text(msg)
+    line = f"[{ts}] [WARN] {safe_msg}\n"
+    try:
+        with _STUDIO_LOG_LOCK:
+            STUDIO_LOG_FILE.parent.mkdir(parents=True, exist_ok=True)
+            os.chmod(STUDIO_LOG_FILE.parent, 0o700)
+            fd = os.open(str(STUDIO_LOG_FILE), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(line)
+            os.chmod(STUDIO_LOG_FILE, 0o600)
+    except Exception:
+        pass
+    try:
+        sys.stderr.write(line)
+    except Exception:
+        pass
+
+
+_JSONC_STRING_OR_TRAILING_COMMA_RE = re.compile(r'("(?:\\.|[^"\\])*")|,\s*([}\]])')
+
+
+def strip_jsonc_comments(raw: str) -> str:
+    """Strips // and /* */ comments and trailing commas from JSONC without touching string literals (e.g. https:// URLs)."""
+    out: List[str] = []
+    i = 0
+    n = len(raw)
+    in_string = False
+    escaped = False
+    while i < n:
+        ch = raw[i]
+        if in_string:
+            out.append(ch)
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+            i += 1
+            continue
+        if ch == '"':
+            in_string = True
+            out.append(ch)
+            i += 1
+            continue
+        if ch == "/" and i + 1 < n:
+            nxt = raw[i + 1]
+            if nxt == "/":
+                i += 2
+                while i < n and raw[i] != "\n":
+                    i += 1
+                continue
+            if nxt == "*":
+                i += 2
+                while i + 1 < n and not (raw[i] == "*" and raw[i + 1] == "/"):
+                    if raw[i] == "\n":
+                        out.append("\n")
+                    i += 1
+                i = min(n, i + 2)
+                continue
+        out.append(ch)
+        i += 1
+    no_comments = "".join(out)
+    return _JSONC_STRING_OR_TRAILING_COMMA_RE.sub(
+        lambda m: m.group(1) if m.group(1) is not None else m.group(2),
+        no_comments,
+    )
+
+
 def read_project_settings(repo_dir: str) -> Dict[str, str]:
     info = {
         "db_name": "",
@@ -882,10 +955,10 @@ def read_project_settings(repo_dir: str) -> Dict[str, str]:
             continue
         try:
             raw = fpath.read_text(encoding="utf-8")
-            cleaned = re.sub(r"//[^\n]*", "", raw)
-            cleaned = re.sub(r"/\*.*?\*/", "", cleaned, flags=re.S)
-            cleaned = re.sub(r",\s*([}\]])", r"\1", cleaned)
+            cleaned = strip_jsonc_comments(raw)
             data = json.loads(cleaned)
+            if not isinstance(data, dict):
+                raise ValueError(f"{fname} root JSON must be an object")
             info["found"] = fname
             d1_list = data.get("d1_databases") or []
             if isinstance(d1_list, list) and len(d1_list) > 0 and isinstance(d1_list[0], dict):
@@ -917,8 +990,8 @@ def read_project_settings(repo_dir: str) -> Dict[str, str]:
                 if vars_obj.get("R2_SNAPSHOT_PUBLIC_URL"):
                     info["r2_snapshot_public_url"] = str(vars_obj["R2_SNAPSHOT_PUBLIC_URL"]).strip().rstrip("/")
             break
-        except Exception:
-            pass
+        except Exception as exc:
+            _log_studio_warning(f"read_project_settings: Fehler beim Parsen von {fpath}: {exc}")
     # Also support wrangler.toml if present for R2_SNAPSHOT_PUBLIC_URL / bucket_name
     toml_path = Path(repo_dir) / "wrangler.toml"
     if toml_path.is_file():
@@ -932,8 +1005,8 @@ def read_project_settings(repo_dir: str) -> Dict[str, str]:
                 m_bkt = re.search(r'^\s*(?:R2_SNAPSHOT_BUCKET|bucket_name)\s*=\s*"([^"]+)"', raw_toml, flags=re.M)
                 if m_bkt:
                     info["r2_snapshot_bucket"] = m_bkt.group(1).strip()
-        except Exception:
-            pass
+        except Exception as exc:
+            _log_studio_warning(f"read_project_settings: Fehler beim Lesen von {toml_path}: {exc}")
     if not info["allowed_origins"] and info["worker_url"]:
         info["allowed_origins"] = info["worker_url"]
     return info

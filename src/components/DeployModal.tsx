@@ -251,7 +251,7 @@ export const DeployModal: React.FC<DeployModalProps> = ({
                 {envVars.map((v) => (
                   <div
                     key={v.key}
-                    className="flex items-center justify-between p-2 rounded bg-slate-950 border border-slate-850 text-xs font-mono"
+                    className="flex items-center justify-between p-2 rounded bg-slate-950 border border-slate-800 text-xs font-mono"
                   >
                     <span className="text-emerald-400">{v.key}</span>
                     <span className="text-slate-400 truncate max-w-[200px]">
@@ -259,7 +259,7 @@ export const DeployModal: React.FC<DeployModalProps> = ({
                     </span>
                     <button
                       onClick={() => onRemoveEnvVar(v.key)}
-                      className="text-slate-500 hover:text-rose-400 text-xs px-1"
+                      className="text-slate-400 hover:text-rose-400 text-xs px-1"
                     >
                       Remove
                     </button>
@@ -294,7 +294,7 @@ export const DeployModal: React.FC<DeployModalProps> = ({
               </label>
               <button
                 type="submit"
-                className="px-3 py-1 bg-slate-800 hover:bg-slate-750 text-white rounded text-xs font-medium"
+                className="px-3 py-1 bg-slate-800 hover:bg-slate-700/80 text-white rounded text-xs font-medium"
               >
                 Add
               </button>
@@ -359,7 +359,7 @@ export const DeployModal: React.FC<DeployModalProps> = ({
                   cmd: 'npx wrangler tail',
                 },
               ].map((step) => (
-                <div key={step.id} className="p-2.5 rounded bg-slate-950 border border-slate-850">
+                <div key={step.id} className="p-2.5 rounded bg-slate-950 border border-slate-800">
                   <div className="flex items-center justify-between text-slate-400 mb-1">
                     <span className="font-medium text-slate-300">{step.title}</span>
                     <button

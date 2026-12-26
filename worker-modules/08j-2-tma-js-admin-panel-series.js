@@ -1029,13 +1029,13 @@
                     const qualDisplay = esc(it.allQualities || it.quality || "1080p");
                     const pImg = resolvePosterUrlClient(it.poster, "w185", "");
                     const epsList = Array.isArray(it.episodes) ? it.episodes : [];
-                    const drawerId = "adm_pl_" + esc(it.uid || (it.tmdbId + "_" + idx));
+                    const drawerId = "adm_pl_" + String(it.uid || (it.tmdbId + "_" + idx)).replace(/[^a-zA-Z0-9_-]/g, "_");
                     const epPreviewCodes = epsList.slice(0, 3).map(e => e.code || ("S" + String(e.season ?? 1).padStart(2, "0") + "E" + String(e.episode || 1).padStart(2, "0"))).join(", ");
                     const epDrawerToggleHtml = (tc === "s" && epsList.length > 0)
-                      ? ('<button type="button" class="btn" aria-expanded="false" style="padding:3px 8px;font-size:11px;background:rgba(56,189,248,0.16);border-color:rgba(56,189,248,0.45);color:#38bdf8" onclick="toggleSeriesEpisodesDrawerClient(event,\\'' + drawerId + '\\')" title="Importierte Serienfolgen auf-/zuklappen">📺 ' + epsList.length + ' Folge' + (epsList.length === 1 ? '' : 'n') + ' (' + esc(epPreviewCodes) + (epsList.length > 3 ? '…' : '') + ') <span id="epDrawerIcon_' + drawerId + '">▾</span></button>')
+                      ? ('<button type="button" class="btn" aria-expanded="false" data-drawer-id="' + esc(drawerId) + '" style="padding:3px 8px;font-size:11px;background:rgba(56,189,248,0.16);border-color:rgba(56,189,248,0.45);color:#38bdf8" title="Importierte Serienfolgen auf-/zuklappen">📺 ' + epsList.length + ' Folge' + (epsList.length === 1 ? '' : 'n') + ' (' + esc(epPreviewCodes) + (epsList.length > 3 ? '…' : '') + ') <span id="epDrawerIcon_' + esc(drawerId) + '">▾</span></button>')
                       : '';
                     const epDrawerBodyHtml = (tc === "s" && epsList.length > 0)
-                      ? ('<div id="epDrawer_' + drawerId + '" class="admin-sub-box" style="display:none;flex-direction:column;gap:4px;margin-top:6px;padding:8px;border-radius:8px;border-color:rgba(56,189,248,0.35)">' +
+                      ? ('<div id="epDrawer_' + esc(drawerId) + '" class="admin-sub-box" style="display:none;flex-direction:column;gap:4px;margin-top:6px;padding:8px;border-radius:8px;border-color:rgba(56,189,248,0.35)">' +
                           epsList.map(ep => {
                             const epSeasonNum = (ep.season !== undefined && ep.season !== null && Number.isFinite(Number(ep.season))) ? Number(ep.season) : 1;
                             const epCode = ep.code || ("S" + String(epSeasonNum).padStart(2, "0") + "E" + String(ep.episode || 1).padStart(2, "0"));

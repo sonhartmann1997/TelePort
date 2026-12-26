@@ -1661,8 +1661,37 @@
             ? String(curDeliv.targetGroupChatId).trim()
             : String(chatId).trim();
           const customBotToken = String(curDeliv.customBotToken || "").trim();
+          const mainBotToken = getBotToken(env);
+          const hasCustomBotToken = Boolean(
+            customBotToken &&
+            /^\d+:[A-Za-z0-9_-]{20,}$/.test(customBotToken) &&
+            customBotToken !== mainBotToken
+          );
+          const actorUserId = cq.from?.id ? String(cq.from.id).trim() : String(chatId).trim();
+          if (!hasCustomBotToken && (targetChat !== actorUserId || isGroupOrChannelChat(targetChat))) {
+            let denyReason = "";
+            if (!/^-\d+$/.test(targetChat)) {
+              denyReason = "Nur negative Gruppen-/Supergruppen-IDs für fremde Ziel-Chats erlaubt.";
+            } else if (typeof isHistorySystemBlockedChat === "function" && await isHistorySystemBlockedChat(env, targetChat)) {
+              denyReason = "Ziel-Chat ist als System-/Archiv-Kanal geschützt.";
+            } else if (!/^\d+$/.test(actorUserId)) {
+              denyReason = "Fehlende Benutzer-ID für Admin-Prüfung im Ziel-Chat.";
+            } else {
+              const member = await getChatMember(targetChat, actorUserId, { bypassCache: true });
+              const memberStatus = String(member?.status || "").toLowerCase();
+              if (memberStatus !== "administrator" && memberStatus !== "creator") {
+                denyReason = "Nur Gruppen-Administratoren dürfen Standard-Themen im Ziel-Chat anlegen.";
+              }
+            }
+            if (denyReason) {
+              await answerCallbackQuery(cq.id, `⛔ ${denyReason}`, true);
+              await showTopicsManagerMenu(env, chatId, msgId, `⛔ *Hinweis:* ${escapeMd(denyReason)}`);
+              return;
+            }
+          }
           const movieRes = await resolveOrCreateDeliveryTopic(env, {
             ownerChatId: chatId,
+            actorUserId,
             targetChatId: targetChat,
             savedDeliv: curDeliv,
             topicRoutingMode: "by_type",
@@ -1675,6 +1704,7 @@
           const afterMovDeliv = (afterMovSettings && afterMovSettings.deliveryConfig) ? afterMovSettings.deliveryConfig : curDeliv;
           const seriesRes = await resolveOrCreateDeliveryTopic(env, {
             ownerChatId: chatId,
+            actorUserId,
             targetChatId: targetChat,
             savedDeliv: afterMovDeliv,
             topicRoutingMode: "by_type",

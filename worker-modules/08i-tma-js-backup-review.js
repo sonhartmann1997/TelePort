@@ -3070,6 +3070,9 @@
           s.uploadedCatalogCount = Number(cp.uploadedCatalogCount || 0);
           s.uploadedSourcesCount = Number(cp.uploadedSourcesCount || 0);
           s.keyVersion = Number(cp.keyVersion || 0);
+          s.lastCatalogRevisionId = Number.isSafeInteger(Number(cp.lastCatalogRevisionId)) && Number(cp.lastCatalogRevisionId) >= 0
+            ? Number(cp.lastCatalogRevisionId)
+            : null;
           s.phase = s.batchCursor >= s.totalBatches ? "done" : "paused";
           pushV1E2eLogClient("📌 V1-Checkpoint erkannt: Batch " + s.batchCursor + "/" + s.totalBatches + " bereit zur Fortsetzung.");
         } else {
@@ -3080,6 +3083,7 @@
           s.lastBatchBytes = 0;
           s.uploadedCatalogCount = 0;
           s.uploadedSourcesCount = 0;
+          s.lastCatalogRevisionId = null;
         }
       }
 
@@ -3301,6 +3305,7 @@
         s.batchCursor = 0;
         s.uploadedCatalogCount = 0;
         s.uploadedSourcesCount = 0;
+        s.lastCatalogRevisionId = encryptedData.expectedCatalogRevisionId;
 
         if (!options.skipPersist) {
           await saveV1PreparedBatchesToIdbClient({
@@ -3323,6 +3328,7 @@
             sourcesCount: encryptedData.sourceRecords.length,
             uploadedCatalogCount: 0,
             uploadedSourcesCount: 0,
+            lastCatalogRevisionId: encryptedData.expectedCatalogRevisionId,
             updatedAt: Date.now()
           });
         }
@@ -3378,6 +3384,11 @@
                 s.uploadedCatalogCount = Number(cp.uploadedCatalogCount || 0);
                 s.uploadedSourcesCount = Number(cp.uploadedSourcesCount || 0);
                 s.keyVersion = Number(cp.keyVersion || idbSaved.keyVersion || 0);
+                s.lastCatalogRevisionId = Number.isSafeInteger(Number(cp.lastCatalogRevisionId)) && Number(cp.lastCatalogRevisionId) >= 0
+                  ? Number(cp.lastCatalogRevisionId)
+                  : (Number.isSafeInteger(Number(idbSaved.encryptedData?.expectedCatalogRevisionId))
+                      ? Number(idbSaved.encryptedData.expectedCatalogRevisionId)
+                      : null);
                 batches = idbSaved.batches;
                 pushV1E2eLogClient("▶️ Resume-Checkpoint aus IndexedDB geladen: ab Batch " + (s.batchCursor + 1) + "/" + s.totalBatches + ".");
               }
@@ -3386,6 +3397,7 @@
             s.batchCursor = 0;
             s.uploadedCatalogCount = 0;
             s.uploadedSourcesCount = 0;
+            s.lastCatalogRevisionId = null;
             s._preparedBatches = null;
             s._encryptedData = null;
             s._preparedSignature = "";
@@ -3397,8 +3409,22 @@
           }
 
           // Sequenzieller Upload an POST /api/v1/admin/batch (Ed25519-signiert, hart <= 128 KB pro Request)
+          // Jeder Batch wird mit der vom vorherigen Batch zurückgegebenen catalog_revision_id verschlüsselt (expected = prevRev, AAD = prevRev + 1)
+          const activeKey = getActiveLiveAppKeyForV1ImportClient();
+          const catalogStatusRev = Number(
+            (typeof window !== "undefined" && window.TelePortCatalog && typeof window.TelePortCatalog.getStatus === "function")
+              ? (window.TelePortCatalog.getStatus()?.last_revision_id || 0)
+              : 0
+          );
+          let currentCatalogRev =
+            Number.isSafeInteger(Number(s.lastCatalogRevisionId)) && Number(s.lastCatalogRevisionId) >= 0
+              ? Number(s.lastCatalogRevisionId)
+              : (Number.isSafeInteger(Number(s._encryptedData?.expectedCatalogRevisionId)) && Number(s._encryptedData.expectedCatalogRevisionId) >= 0
+                  ? Number(s._encryptedData.expectedCatalogRevisionId)
+                  : (Number.isSafeInteger(catalogStatusRev) && catalogStatusRev >= 0 ? catalogStatusRev : 0));
+
           s.phase = "uploading";
-          pushV1E2eLogClient("🚀 Phase 3/3: Starte Ed25519-signierten Upload (" + (s.batchCursor + 1) + ".." + batches.length + " Batches, max 128 KB/Req)...");
+          pushV1E2eLogClient("🚀 Phase 3/3: Starte Ed25519-signierten Upload (" + (s.batchCursor + 1) + ".." + batches.length + " Batches, Start-Rev " + currentCatalogRev + ", max 128 KB/Req)...");
           updateV1E2eImporterCardDom();
 
           for (let bi = s.batchCursor; bi < batches.length; bi++) {
@@ -3409,10 +3435,16 @@
             }
 
             const batch = batches[bi];
-            if (batch.byteLength > 128 * 1024) {
-              throw new Error("Batch #" + (bi + 1) + " überschreitet 128 KB (" + batch.byteLength + " Bytes) – Abbruch.");
+            let activeBatch = await encryptV1BatchForRevisionClient(batch, currentCatalogRev, {
+              keyVersion: activeKey.keyVersion,
+              keyBytes: activeKey.keyBytes,
+              plainPayloads: s._encryptedData ? s._encryptedData.plainPayloads : null,
+              maxBytes: 128 * 1024
+            });
+            if (activeBatch.byteLength > 128 * 1024) {
+              throw new Error("Batch #" + (bi + 1) + " überschreitet 128 KB (" + activeBatch.byteLength + " Bytes) – Abbruch.");
             }
-            s.lastBatchBytes = batch.byteLength;
+            s.lastBatchBytes = activeBatch.byteLength;
 
             let batchDone = false;
             const MAX_BATCH_RETRIES = 6;
@@ -3422,7 +3454,7 @@
               try {
                 res = await tpAdmin.fetchSignedAdminRequest("/api/v1/admin/batch", {
                   method: "POST",
-                  rawBody: batch.rawJson
+                  rawBody: activeBatch.rawJson
                 });
               } catch (netErr) {
                 if (attempt < MAX_BATCH_RETRIES - 1) {
@@ -3436,6 +3468,14 @@
               }
 
               if (res.ok) {
+                let okJson = null;
+                try { okJson = await res.clone().json(); } catch (_e) {}
+                const returnedRev = Number(okJson?.catalog_revision_id ?? okJson?.revision_id);
+                currentCatalogRev = Number.isSafeInteger(returnedRev) && returnedRev >= 0
+                  ? returnedRev
+                  : (currentCatalogRev + 1);
+                s.lastCatalogRevisionId = currentCatalogRev;
+                batches[bi] = activeBatch;
                 batchDone = true;
                 break;
               }
@@ -3457,6 +3497,26 @@
               if (res.status === 409) {
                 if (errCode === "KEY_VERSION_STALE") {
                   throw new Error("HTTP 409 KEY_VERSION_STALE: Live-App-Key ist veraltet. Bitte Keyring aktualisieren und neu verschlüsseln.");
+                }
+                const serverRev = Number(errJson?.server_revision_id);
+                if (
+                  errCode === "VERSION_CONFLICT" &&
+                  Number.isSafeInteger(serverRev) &&
+                  serverRev >= 0 &&
+                  attempt < MAX_BATCH_RETRIES - 1
+                ) {
+                  currentCatalogRev = serverRev;
+                  s.lastCatalogRevisionId = currentCatalogRev;
+                  activeBatch = await encryptV1BatchForRevisionClient(batch, currentCatalogRev, {
+                    keyVersion: activeKey.keyVersion,
+                    keyBytes: activeKey.keyBytes,
+                    plainPayloads: s._encryptedData ? s._encryptedData.plainPayloads : null,
+                    maxBytes: 128 * 1024
+                  });
+                  s.lastBatchBytes = activeBatch.byteLength;
+                  pushV1E2eLogClient("🔄 Revision-Sync Batch #" + (bi + 1) + " auf Server-Rev " + currentCatalogRev + " -> " + (currentCatalogRev + 1) + "...");
+                  updateV1E2eImporterCardDom();
+                  continue;
                 }
                 throw new Error("HTTP 409 " + (errCode || "VERSION_CONFLICT") + ": " + String(errJson?.error || "Konflikt bei Batch #" + (bi + 1)));
               }
@@ -3485,8 +3545,8 @@
             }
 
             s.batchCursor = bi + 1;
-            s.uploadedCatalogCount += Number(batch.catalogCount || 0);
-            s.uploadedSourcesCount += Number(batch.sourcesCount || 0);
+            s.uploadedCatalogCount += Number(activeBatch.catalogCount || 0);
+            s.uploadedSourcesCount += Number(activeBatch.sourcesCount || 0);
             saveV1E2eCheckpointClient({
               fileSignature: s.fileSignature,
               normalizedChannelId: s.normalizedChannelId,
@@ -3498,10 +3558,11 @@
               sourcesCount: s.sourcesCount,
               uploadedCatalogCount: s.uploadedCatalogCount,
               uploadedSourcesCount: s.uploadedSourcesCount,
+              lastCatalogRevisionId: currentCatalogRev,
               updatedAt: Date.now()
             });
             pushV1E2eLogClient(
-              "✅ Batch " + s.batchCursor + "/" + batches.length + " (" + (batch.byteLength / 1024).toFixed(1) + " KB · " + batch.catalogCount + " Kat / " + batch.sourcesCount + " Src" + (batch.channelsCount > 0 ? " / +storage" : "") + ") gespeichert."
+              "✅ Batch " + s.batchCursor + "/" + batches.length + " (Rev #" + currentCatalogRev + " · " + (activeBatch.byteLength / 1024).toFixed(1) + " KB · " + activeBatch.catalogCount + " Kat / " + activeBatch.sourcesCount + " Src" + (activeBatch.channelsCount > 0 ? " / +storage" : "") + (activeBatch.chunksCount > 0 ? (" / +" + activeBatch.chunksCount + " Chunks") : "") + ") gespeichert."
             );
             updateV1E2eImporterCardDom();
             await new Promise(r => setTimeout(r, 40));
@@ -3547,6 +3608,7 @@
         s.lastBatchBytes = 0;
         s.uploadedCatalogCount = 0;
         s.uploadedSourcesCount = 0;
+        s.lastCatalogRevisionId = null;
         s.catalogCount = 0;
         s.sourcesCount = 0;
         s.encryptedDone = 0;

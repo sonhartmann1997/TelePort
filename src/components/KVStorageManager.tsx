@@ -224,7 +224,7 @@ export const KVStorageManager: React.FC<KVStorageManagerProps> = ({
           <span className="text-xs font-mono text-slate-400 bg-slate-800 px-2 py-0.5 rounded">
             binding: env.MY_KV
           </span>
-          <span className="text-xs text-slate-500 tabular-nums">({items.length} keys)</span>
+          <span className="text-xs text-slate-400 tabular-nums">({items.length} keys)</span>
           {hasStoredBotToken && (
             <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-medium bg-emerald-500/15 text-emerald-300 border border-emerald-500/30">
               <ShieldCheck className="w-3 h-3" />
@@ -331,7 +331,7 @@ export const KVStorageManager: React.FC<KVStorageManagerProps> = ({
       {/* Search Bar */}
       <div className="p-3 bg-slate-950 border-b border-slate-800/80 flex items-center gap-3">
         <div className="relative flex-1">
-          <Search className="w-3.5 h-3.5 absolute left-3 top-2.5 text-slate-500" />
+          <Search className="w-3.5 h-3.5 absolute left-3 top-2.5 text-slate-400" />
           <input
             type="text"
             value={search}
@@ -345,10 +345,10 @@ export const KVStorageManager: React.FC<KVStorageManagerProps> = ({
       {/* Keys Table */}
       <div className="flex-1 overflow-auto">
         {filtered.length === 0 ? (
-          <div className="h-full flex flex-col items-center justify-center p-8 text-center text-slate-500">
-            <Database className="w-8 h-8 stroke-1 text-slate-600 mb-2" />
+          <div className="h-full flex flex-col items-center justify-center p-8 text-center text-slate-400">
+            <Database className="w-8 h-8 stroke-1 text-slate-400 mb-2" />
             <p className="text-sm font-medium text-slate-400">No KV Keys Found</p>
-            <p className="text-xs text-slate-500 mt-1 max-w-sm">
+            <p className="text-xs text-slate-400 mt-1 max-w-sm">
               Your worker code can write keys with{' '}
               <code>await env.MY_KV.put(&apos;key&apos;, &apos;value&apos;)</code> or you can
               configure Telegram credentials via <strong>Telegram Bot Settings</strong> above.
@@ -374,7 +374,7 @@ export const KVStorageManager: React.FC<KVStorageManagerProps> = ({
                       <div className="flex items-center gap-1.5">
                         <Key
                           className={`w-3 h-3 shrink-0 ${
-                            secret ? 'text-amber-400' : 'text-slate-500'
+                            secret ? 'text-amber-400' : 'text-slate-400'
                           }`}
                         />
                         <span>{item.key}</span>
@@ -414,7 +414,7 @@ export const KVStorageManager: React.FC<KVStorageManagerProps> = ({
                             <button
                               type="button"
                               onClick={() => toggleRevealKey(item.key)}
-                              className="p-1 text-slate-500 hover:text-slate-300 rounded"
+                              className="p-1 text-slate-400 hover:text-slate-300 rounded"
                               title={revealed ? 'Hide secret' : 'Reveal secret'}
                             >
                               {revealed ? (
@@ -435,7 +435,7 @@ export const KVStorageManager: React.FC<KVStorageManagerProps> = ({
                           <span>{item.expirationTtl}s</span>
                         </div>
                       ) : (
-                        <span className="text-slate-600">Permanent</span>
+                        <span className="text-slate-400">Permanent</span>
                       )}
                     </td>
 
@@ -446,14 +446,14 @@ export const KVStorageManager: React.FC<KVStorageManagerProps> = ({
                             setEditingKey(item.key);
                             setEditingValue(item.value);
                           }}
-                          className="p-1 text-slate-500 hover:text-slate-200 rounded hover:bg-slate-800 transition-colors"
+                          className="p-1 text-slate-400 hover:text-slate-200 rounded hover:bg-slate-800 transition-colors"
                           title="Edit Value"
                         >
                           <Edit3 className="w-3.5 h-3.5" />
                         </button>
                         <button
                           onClick={() => handleDelete(item.key)}
-                          className="p-1 text-slate-500 hover:text-rose-400 rounded hover:bg-rose-500/10 transition-colors"
+                          className="p-1 text-slate-400 hover:text-rose-400 rounded hover:bg-rose-500/10 transition-colors"
                           title="Delete Key"
                         >
                           <Trash2 className="w-3.5 h-3.5" />
@@ -540,7 +540,7 @@ export const KVStorageManager: React.FC<KVStorageManagerProps> = ({
                     <button
                       type="button"
                       onClick={() => setShowModalToken((prev) => !prev)}
-                      className="absolute right-2.5 top-2 text-slate-500 hover:text-slate-300"
+                      className="absolute right-2.5 top-2 text-slate-400 hover:text-slate-300"
                       title={showModalToken ? 'Hide Token' : 'Show Token'}
                     >
                       {showModalToken ? (

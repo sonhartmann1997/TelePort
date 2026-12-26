@@ -1,0 +1,374 @@
+package com.teleport.app
+
+import android.content.SharedPreferences
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.io.File
+import java.util.concurrent.ConcurrentHashMap
+
+class TdLibFloodWaitAndUploadStagingTest {
+
+    private class InMemorySharedPreferences : SharedPreferences {
+        private val data = LinkedHashMap<String, Any?>()
+
+        override fun getAll(): MutableMap<String, *> = LinkedHashMap(data)
+        override fun getString(key: String?, defValue: String?): String? =
+            (data[key] as? String) ?: defValue
+
+        @Suppress("UNCHECKED_CAST")
+        override fun getStringSet(key: String?, defValues: MutableSet<String>?): MutableSet<String>? =
+            (data[key] as? MutableSet<String>) ?: defValues
+
+        override fun getInt(key: String?, defValue: Int): Int = (data[key] as? Int) ?: defValue
+        override fun getLong(key: String?, defValue: Long): Long = (data[key] as? Long) ?: defValue
+        override fun getFloat(key: String?, defValue: Float): Float = (data[key] as? Float) ?: defValue
+        override fun getBoolean(key: String?, defValue: Boolean): Boolean =
+            (data[key] as? Boolean) ?: defValue
+
+        override fun contains(key: String?): Boolean = data.containsKey(key)
+
+        override fun edit(): SharedPreferences.Editor = object : SharedPreferences.Editor {
+            private val pending = LinkedHashMap<String, Any?>()
+            private val removals = LinkedHashSet<String>()
+            private var clearAll = false
+
+            override fun putString(key: String?, value: String?): SharedPreferences.Editor = apply {
+                if (key != null) {
+                    removals.remove(key)
+                    pending[key] = value
+                }
+            }
+
+            override fun putStringSet(key: String?, values: MutableSet<String>?): SharedPreferences.Editor = apply {
+                if (key != null) {
+                    removals.remove(key)
+                    pending[key] = values?.toMutableSet()
+                }
+            }
+
+            override fun putInt(key: String?, value: Int): SharedPreferences.Editor = apply {
+                if (key != null) {
+                    removals.remove(key)
+                    pending[key] = value
+                }
+            }
+
+            override fun putLong(key: String?, value: Long): SharedPreferences.Editor = apply {
+                if (key != null) {
+                    removals.remove(key)
+                    pending[key] = value
+                }
+            }
+
+            override fun putFloat(key: String?, value: Float): SharedPreferences.Editor = apply {
+                if (key != null) {
+                    removals.remove(key)
+                    pending[key] = value
+                }
+            }
+
+            override fun putBoolean(key: String?, value: Boolean): SharedPreferences.Editor = apply {
+                if (key != null) {
+                    removals.remove(key)
+                    pending[key] = value
+                }
+            }
+
+            override fun remove(key: String?): SharedPreferences.Editor = apply {
+                if (key != null) {
+                    pending.remove(key)
+                    removals.add(key)
+                }
+            }
+
+            override fun clear(): SharedPreferences.Editor = apply {
+                clearAll = true
+                pending.clear()
+                removals.clear()
+            }
+
+            override fun commit(): Boolean {
+                apply()
+                return true
+            }
+
+            override fun apply() {
+                if (clearAll) data.clear()
+                for (k in removals) data.remove(k)
+                for ((k, v) in pending) {
+                    if (v == null) data.remove(k) else data[k] = v
+                }
+            }
+        }
+
+        override fun registerOnSharedPreferenceChangeListener(
+            listener: SharedPreferences.OnSharedPreferenceChangeListener?
+        ) {}
+
+        override fun unregisterOnSharedPreferenceChangeListener(
+            listener: SharedPreferences.OnSharedPreferenceChangeListener?
+        ) {}
+    }
+
+    @Test
+    fun persistFloodWaits_doesNotPromoteMethodSpecificCooldownToGlobalAfterRestart() {
+        val loader = IsolatedAndroidTestRuntime.newIsolatedClassLoader()
+        val managerClass = loader.loadClass("com.teleport.app.TdLibManager")
+        val companion = IsolatedAndroidTestRuntime.getCompanion(managerClass)
+        val persistMethod = IsolatedAndroidTestRuntime.findMethod(
+            companion.javaClass,
+            "persistFloodWaitMapToPrefs",
+            3
+        )
+        val loadMethod = IsolatedAndroidTestRuntime.findMethod(
+            companion.javaClass,
+            "loadPersistedFloodWaitMapFromPrefs",
+            3
+        )
+        val remainingMethod = IsolatedAndroidTestRuntime.findMethod(
+            companion.javaClass,
+            "computeRemainingFloodWaitMs",
+            3
+        )
+
+        val prefs = InMemorySharedPreferences()
+        val now = 1_750_000_000_000L
+        val methodMap = ConcurrentHashMap<String, Long>().apply {
+            put("sendMessage", now + 120_000L)
+        }
+
+        IsolatedAndroidTestRuntime.invokeUnwrapping(companion, persistMethod, prefs, methodMap, now)
+
+        assertFalse(prefs.contains(TdLibManager.PREF_GLOBAL_FLOOD_WAIT_UNTIL_MS))
+        assertEquals(0L, prefs.getLong(TdLibManager.PREF_GLOBAL_FLOOD_WAIT_UNTIL_MS, 0L))
+
+        val reloaded = ConcurrentHashMap<String, Long>()
+        IsolatedAndroidTestRuntime.invokeUnwrapping(companion, loadMethod, prefs, reloaded, now + 1_000L)
+
+        val setParamsWait = IsolatedAndroidTestRuntime.invokeUnwrapping(
+            companion,
+            remainingMethod,
+            reloaded,
+            "setTdlibParameters",
+            now + 1_000L
+        ) as Long
+        val sendMsgWait = IsolatedAndroidTestRuntime.invokeUnwrapping(
+            companion,
+            remainingMethod,
+            reloaded,
+            "sendMessage",
+            now + 1_000L
+        ) as Long
+
+        assertEquals(0L, setParamsWait)
+        assertEquals(119_000L, sendMsgWait)
+    }
+
+    @Test
+    fun persistFloodWaits_persistsOnlyExplicitGlobalEntryAndClearsWhenExpired() {
+        val loader = IsolatedAndroidTestRuntime.newIsolatedClassLoader()
+        val managerClass = loader.loadClass("com.teleport.app.TdLibManager")
+        val companion = IsolatedAndroidTestRuntime.getCompanion(managerClass)
+        val persistMethod = IsolatedAndroidTestRuntime.findMethod(
+            companion.javaClass,
+            "persistFloodWaitMapToPrefs",
+            3
+        )
+        val loadMethod = IsolatedAndroidTestRuntime.findMethod(
+            companion.javaClass,
+            "loadPersistedFloodWaitMapFromPrefs",
+            3
+        )
+        val remainingMethod = IsolatedAndroidTestRuntime.findMethod(
+            companion.javaClass,
+            "computeRemainingFloodWaitMs",
+            3
+        )
+
+        val prefs = InMemorySharedPreferences()
+        val now = 1_750_000_000_000L
+        val floodMap = ConcurrentHashMap<String, Long>().apply {
+            put(TdLibManager.GLOBAL_FLOOD_WAIT_KEY, now + 15_000L)
+            put("sendMessage", now + 120_000L)
+        }
+
+        IsolatedAndroidTestRuntime.invokeUnwrapping(companion, persistMethod, prefs, floodMap, now)
+
+        assertEquals(now + 15_000L, prefs.getLong(TdLibManager.PREF_GLOBAL_FLOOD_WAIT_UNTIL_MS, 0L))
+
+        val reloadedActive = ConcurrentHashMap<String, Long>()
+        IsolatedAndroidTestRuntime.invokeUnwrapping(companion, loadMethod, prefs, reloadedActive, now + 5_000L)
+        assertEquals(
+            10_000L,
+            IsolatedAndroidTestRuntime.invokeUnwrapping(
+                companion,
+                remainingMethod,
+                reloadedActive,
+                "setTdlibParameters",
+                now + 5_000L
+            )
+        )
+        assertEquals(
+            115_000L,
+            IsolatedAndroidTestRuntime.invokeUnwrapping(
+                companion,
+                remainingMethod,
+                reloadedActive,
+                "sendMessage",
+                now + 5_000L
+            )
+        )
+
+        // Once the explicit global cooldown has expired, persisting removes PREF_GLOBAL_FLOOD_WAIT_UNTIL_MS
+        IsolatedAndroidTestRuntime.invokeUnwrapping(
+            companion,
+            persistMethod,
+            prefs,
+            reloadedActive,
+            now + 20_000L
+        )
+        assertFalse(prefs.contains(TdLibManager.PREF_GLOBAL_FLOOD_WAIT_UNTIL_MS))
+
+        val reloadedAfterExpiry = ConcurrentHashMap<String, Long>()
+        IsolatedAndroidTestRuntime.invokeUnwrapping(
+            companion,
+            loadMethod,
+            prefs,
+            reloadedAfterExpiry,
+            now + 20_000L
+        )
+        assertEquals(
+            0L,
+            IsolatedAndroidTestRuntime.invokeUnwrapping(
+                companion,
+                remainingMethod,
+                reloadedAfterExpiry,
+                "setTdlibParameters",
+                now + 20_000L
+            )
+        )
+        assertEquals(
+            100_000L,
+            IsolatedAndroidTestRuntime.invokeUnwrapping(
+                companion,
+                remainingMethod,
+                reloadedAfterExpiry,
+                "sendMessage",
+                now + 20_000L
+            )
+        )
+    }
+
+    @Test
+    fun loadPersistedFloodWaits_ignoresLegacyPollutedGlobalPrefWhenJsonLacksGlobalKey() {
+        val loader = IsolatedAndroidTestRuntime.newIsolatedClassLoader()
+        val managerClass = loader.loadClass("com.teleport.app.TdLibManager")
+        val companion = IsolatedAndroidTestRuntime.getCompanion(managerClass)
+        val loadMethod = IsolatedAndroidTestRuntime.findMethod(
+            companion.javaClass,
+            "loadPersistedFloodWaitMapFromPrefs",
+            3
+        )
+        val remainingMethod = IsolatedAndroidTestRuntime.findMethod(
+            companion.javaClass,
+            "computeRemainingFloodWaitMs",
+            3
+        )
+
+        val now = 1_750_000_000_000L
+        val prefs = InMemorySharedPreferences()
+        prefs.edit()
+            .putLong(TdLibManager.PREF_GLOBAL_FLOOD_WAIT_UNTIL_MS, now + 90_000L)
+            .putString(TdLibManager.PREF_FLOOD_WAIT_MAP_JSON, """{"sendMessage":${now + 90_000L}}""")
+            .apply()
+
+        val reloaded = ConcurrentHashMap<String, Long>()
+        IsolatedAndroidTestRuntime.invokeUnwrapping(companion, loadMethod, prefs, reloaded, now + 1_000L)
+
+        assertEquals(
+            0L,
+            IsolatedAndroidTestRuntime.invokeUnwrapping(
+                companion,
+                remainingMethod,
+                reloaded,
+                "setTdlibParameters",
+                now + 1_000L
+            )
+        )
+        assertEquals(
+            89_000L,
+            IsolatedAndroidTestRuntime.invokeUnwrapping(
+                companion,
+                remainingMethod,
+                reloaded,
+                "sendMessage",
+                now + 1_000L
+            )
+        )
+    }
+
+    @Test
+    fun stagingDirectoryIsolation_preventsParallelJobsFromDeletingEachOthersBinFiles() {
+        val tempRoot = IsolatedAndroidTestRuntime.createTempDir("tp_staging_isolation")
+        try {
+            val stagingRoot = File(tempRoot, "upload_staging")
+            val jobADir = TdLibSinglePassUploader.resolveJobStagingDirectory(stagingRoot, "job_alpha")
+            val jobBDir = TdLibSinglePassUploader.resolveJobStagingDirectory(stagingRoot, "job_beta")
+            val traversalDir = TdLibSinglePassUploader.resolveJobStagingDirectory(stagingRoot, "../evil/job")
+
+            assertTrue(jobADir.isDirectory)
+            assertTrue(jobBDir.isDirectory)
+            assertFalse(jobADir.canonicalPath == jobBDir.canonicalPath)
+            assertEquals(stagingRoot.canonicalFile, jobADir.parentFile)
+            assertEquals(stagingRoot.canonicalFile, jobBDir.parentFile)
+            assertEquals(stagingRoot.canonicalFile, traversalDir.parentFile)
+
+            val jobAActiveBin = File(jobADir, "tp_0001.bin").apply { writeBytes(byteArrayOf(1, 2, 3, 4)) }
+            val jobBOrphanBin = File(jobBDir, "tp_0002.bin").apply { writeBytes(byteArrayOf(5, 6, 7, 8)) }
+
+            val deletedInJobB = TdLibSinglePassUploader.sweepOrphanStagingFilesInDirectory(
+                targetDir = jobBDir,
+                isActivePath = { false }
+            )
+
+            assertEquals(1, deletedInJobB)
+            assertFalse(jobBOrphanBin.exists())
+            assertTrue("Parallel job A's staging .bin must never be deleted by job B", jobAActiveBin.exists())
+        } finally {
+            IsolatedAndroidTestRuntime.deleteRecursivelyQuietly(tempRoot)
+        }
+    }
+
+    @Test
+    fun sweepOrphanStagingFilesInDirectory_skipsActiveStagingPathsAndNonBinFiles() {
+        val tempRoot = IsolatedAndroidTestRuntime.createTempDir("tp_staging_active_guard")
+        try {
+            val jobDir = TdLibSinglePassUploader.resolveJobStagingDirectory(
+                File(tempRoot, "upload_staging"),
+                "job_same"
+            )
+            val activeBin = File(jobDir, "tp_active.bin").apply { writeBytes(byteArrayOf(1, 2, 3)) }
+            val orphanBin = File(jobDir, "tp_orphan.bin").apply { writeBytes(byteArrayOf(4, 5, 6)) }
+            val nonBinFile = File(jobDir, "marker.tmp").apply { writeText("keep") }
+
+            val activePaths = setOf(activeBin.absolutePath)
+            val unregistered = ArrayList<File>()
+
+            val deleted = TdLibSinglePassUploader.sweepOrphanStagingFilesInDirectory(
+                targetDir = jobDir,
+                isActivePath = { f -> f.absolutePath in activePaths },
+                onUnregister = { f -> unregistered.add(f) }
+            )
+
+            assertEquals(1, deleted)
+            assertTrue(activeBin.exists())
+            assertFalse(orphanBin.exists())
+            assertTrue(nonBinFile.exists())
+            assertEquals(listOf(orphanBin), unregistered)
+        } finally {
+            IsolatedAndroidTestRuntime.deleteRecursivelyQuietly(tempRoot)
+        }
+    }
+}

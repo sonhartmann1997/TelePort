@@ -955,50 +955,237 @@ class VipKeysMixin:
         self._run_background("Gerät als ★ VIP freigeben", task)
 
     def _on_vip_create_club_card(self, _btn: Gtk.Button) -> None:
-        name = self.vip_club_name_row.get_text().strip()
-        if not name:
-            self.show_toast("Bitte zuerst einen Namen für die VIP-Clubkarte eingeben (z. B. Oma).")
-            return
         repo_dir = self.repo_dir_row.get_text().strip()
         vault_dir = self.vault_dir_row.get_text().strip()
         worker_url = self.worker_url_row.get_text().strip().rstrip("/")
         if not worker_url.startswith("https://"):
             self.show_toast("Bitte zuerst Worker-URL in Schritt 2 eintragen.")
             return
+
+        prefill_name = self.vip_club_name_row.get_text().strip()
         r2_url = self.r2_public_url_row.get_text().strip() if hasattr(self, "r2_public_url_row") else ""
-        safe_slug = re.sub(r"[^a-zA-Z0-9_-]+", "_", name).strip("_")[:24] or "vip"
-        out_html = str(Path(vault_dir) / f"teleport-vip-clubkarte-{safe_slug}-{int(time.time())}.html")
 
-        def task() -> Tuple[bool, str]:
-            argv = [
-                "npx", "tsx", "scripts/admin-ops.ts", "create-club-card",
-                "--worker-url", worker_url,
-                "--vault-dir", vault_dir,
-                "--name", name,
-                "--tier", "leaf",
-                "--out", out_html,
-            ]
-            if r2_url.startswith("https://"):
-                argv.extend(["--r2-url", r2_url])
-            rc, out = self._exec_sync_host(argv, repo_dir, log_output=False)
-            if rc != 0:
-                return False, "VIP-Clubkarte konnte nicht erstellt werden."
-            html_file = out_html
-            try:
-                parsed = extract_json_object_from_output(out)
-                if parsed.get("html_file"):
-                    html_file = str(parsed["html_file"])
-            except Exception:
-                pass
-            GLib.idle_add(self.vip_club_name_row.set_text, "")
-            GLib.idle_add(self._open_file_in_browser, html_file)
-            return True, f"TelePort ★ VIP-Clubkarte für {name} erstellt & im Browser zum Drucken geöffnet!"
+        dlg = Adw.Dialog(title="Neue ★ VIP-Clubkarte erstellen", content_width=580, content_height=620)
+        tb = Adw.ToolbarView()
+        hb = Adw.HeaderBar()
+        tb.add_top_bar(hb)
 
-        self._run_background(
-            "TelePort ★ VIP-Clubkarte erstellen",
-            task,
-            on_complete=lambda ok, _m: self._on_vip_list_club_cards() if ok else None,
+        sc = Gtk.ScrolledWindow()
+        sc.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        root_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
+        root_box.set_margin_top(14)
+        root_box.set_margin_bottom(16)
+        root_box.set_margin_start(16)
+        root_box.set_margin_end(16)
+
+        grp_main = Adw.PreferencesGroup(
+            title=GLib.markup_escape_text("Clubkarten-Details & Kontobindung"),
+            description=GLib.markup_escape_text(
+                "Lege fest, ob die Clubkarte direkt an eine feste Telegram-ID gebunden oder ungebunden erstellt wird."
+            ),
         )
+
+        name_row = Adw.EntryRow(title="Name auf der Clubkarte (Pflichtfeld, z. B. Oma)")
+        if prefill_name:
+            name_row.set_text(prefill_name)
+        grp_main.add(name_row)
+
+        tg_id_row = Adw.EntryRow(title="Feste Telegram-ID (optional, z. B. 123456789)")
+        grp_main.add(tg_id_row)
+
+        binding_row = Adw.ActionRow(
+            title=GLib.markup_escape_text("Bindung: Ungebundene Clubkarte (br_-Platzhalter)"),
+            subtitle=GLib.markup_escape_text(
+                "Ungebunden erstellt — erste Einlösung erfordert gültige Telegram-Anmeldung."
+            ),
+        )
+        binding_pill = Gtk.Label(label="Ungebunden · TG-Pflicht", valign=Gtk.Align.CENTER)
+        binding_pill.add_css_class("tp-pill")
+        binding_pill.add_css_class("tp-pill-vip")
+        binding_row.add_suffix(binding_pill)
+        grp_main.add(binding_row)
+        root_box.append(grp_main)
+
+        grp_guard = Adw.PreferencesGroup(
+            title=GLib.markup_escape_text("Schutz & Gültigkeit (optional)"),
+            description=GLib.markup_escape_text(
+                "0 bei Ablauf/Einlösungen = unbegrenzt gültig (abwärtskompatibel)."
+            ),
+        )
+
+        sw_require_tg = Adw.SwitchRow(
+            title=GLib.markup_escape_text("Telegram-Anmeldung bei erster Einlösung erzwingen"),
+            subtitle=GLib.markup_escape_text(
+                "Verhindert bei ungebundenen Karten den dauerhaften br_-Fallback (401 TELEGRAM_AUTH_REQUIRED)"
+            ),
+        )
+        sw_require_tg.set_active(True)
+        grp_guard.add(sw_require_tg)
+
+        exp_days_row = Adw.SpinRow.new_with_range(0, 3650, 1)
+        exp_days_row.set_title(GLib.markup_escape_text("Ablauf nach Tagen (0 = unbegrenzt)"))
+        exp_days_row.set_subtitle(
+            GLib.markup_escape_text("Bei Ablauf wird die Karte mit 410 CLUB_CARD_EXPIRED abgelehnt")
+        )
+        exp_days_row.set_value(0)
+        grp_guard.add(exp_days_row)
+
+        max_claims_row = Adw.SpinRow.new_with_range(0, 1000, 1)
+        max_claims_row.set_title(GLib.markup_escape_text("Max. Einlösungen (0 = unbegrenzt)"))
+        max_claims_row.set_subtitle(
+            GLib.markup_escape_text("Begrenzt optional, wie oft die Karte insgesamt eingelöst werden darf")
+        )
+        max_claims_row.set_value(0)
+        grp_guard.add(max_claims_row)
+        root_box.append(grp_guard)
+
+        status_lbl = Gtk.Label(label="", xalign=0.0, wrap=True)
+        status_lbl.add_css_class("dim-label")
+        root_box.append(status_lbl)
+
+        btn_bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8, halign=Gtk.Align.END)
+        btn_cancel = Gtk.Button(label="Abbrechen")
+        btn_cancel.connect("clicked", lambda _b: dlg.close())
+        btn_submit = Gtk.Button(label="Clubkarte erstellen & drucken")
+        btn_submit.add_css_class("suggested-action")
+        btn_bar.append(btn_cancel)
+        btn_bar.append(btn_submit)
+        root_box.append(btn_bar)
+
+        def _update_binding_preview(*_args) -> None:
+            raw_tg = tg_id_row.get_text().strip()
+            for cls in ("tp-pill-active", "tp-pill-waiting", "tp-pill-vip", "tp-pill-revoked"):
+                binding_pill.remove_css_class(cls)
+            if raw_tg:
+                if re.match(r"^\d{3,20}$", raw_tg):
+                    binding_row.set_title(
+                        GLib.markup_escape_text("Bindung: Fest an Telegram-ID gebunden")
+                    )
+                    binding_row.set_subtitle(
+                        GLib.markup_escape_text(
+                            f"Diese Clubkarte wird direkt an Telegram-ID {raw_tg} gebunden (kein br_-Platzhalter)."
+                        )
+                    )
+                    binding_pill.set_text("Fest gebunden")
+                    binding_pill.add_css_class("tp-pill-active")
+                    sw_require_tg.set_sensitive(False)
+                    status_lbl.set_text("")
+                else:
+                    binding_row.set_title(
+                        GLib.markup_escape_text("Bindung: Ungültige Telegram-ID")
+                    )
+                    binding_row.set_subtitle(
+                        GLib.markup_escape_text(
+                            "Bitte nur Ziffern (3–20 Stellen) eingeben oder Feld für eine ungebundene Karte leer lassen."
+                        )
+                    )
+                    binding_pill.set_text("Ungültige ID")
+                    binding_pill.add_css_class("tp-pill-revoked")
+                    sw_require_tg.set_sensitive(False)
+            else:
+                sw_require_tg.set_sensitive(True)
+                req_tg = bool(sw_require_tg.get_active())
+                binding_row.set_title(
+                    GLib.markup_escape_text("Bindung: Ungebundene Clubkarte (br_-Platzhalter)")
+                )
+                if req_tg:
+                    binding_row.set_subtitle(
+                        GLib.markup_escape_text(
+                            "Wird ungebunden erstellt — erste Einlösung erfordert gültige Telegram-Anmeldung (kein br_-Fallback)."
+                        )
+                    )
+                    binding_pill.set_text("Ungebunden · TG-Pflicht")
+                    binding_pill.add_css_class("tp-pill-vip")
+                else:
+                    binding_row.set_subtitle(
+                        GLib.markup_escape_text(
+                            "Wird ungebunden erstellt — ohne Telegram-Pflicht kann die Karte dauerhaft an einem br_-Konto bleiben."
+                        )
+                    )
+                    binding_pill.set_text("Ungebunden")
+                    binding_pill.add_css_class("tp-pill-waiting")
+                status_lbl.set_text("")
+
+        tg_id_row.connect("changed", _update_binding_preview)
+        sw_require_tg.connect("notify::active", _update_binding_preview)
+        _update_binding_preview()
+
+        def _on_submit(_w: Gtk.Widget) -> None:
+            name = name_row.get_text().strip()
+            if not name:
+                status_lbl.set_markup(
+                    f"<span color='#e05d5d'>{GLib.markup_escape_text('Bitte zuerst einen Namen für die VIP-Clubkarte eingeben (z. B. Oma).')}</span>"
+                )
+                return
+            tg_val = tg_id_row.get_text().strip()
+            if tg_val and not re.match(r"^\d{3,20}$", tg_val):
+                status_lbl.set_markup(
+                    f"<span color='#e05d5d'>{GLib.markup_escape_text('Telegram-ID muss aus 3–20 Ziffern bestehen (oder leer lassen für ungebundene Karte).')}</span>"
+                )
+                return
+            exp_days = max(0, min(3650, int(round(exp_days_row.get_value()))))
+            max_claims = max(0, min(1000, int(round(max_claims_row.get_value()))))
+            require_tg = (not tg_val) and bool(sw_require_tg.get_active())
+            safe_slug = re.sub(r"[^a-zA-Z0-9_-]+", "_", name).strip("_")[:24] or "vip"
+            out_html = str(Path(vault_dir) / f"teleport-vip-clubkarte-{safe_slug}-{int(time.time())}.html")
+            dlg.close()
+
+            def task() -> Tuple[bool, str]:
+                argv = [
+                    "npx", "tsx", "scripts/admin-ops.ts", "create-club-card",
+                    "--worker-url", worker_url,
+                    "--vault-dir", vault_dir,
+                    "--name", name,
+                    "--tier", "leaf",
+                    "--out", out_html,
+                ]
+                if tg_val:
+                    argv.extend(["--tg-id", tg_val])
+                if exp_days > 0:
+                    argv.extend(["--expires-days", str(exp_days)])
+                if max_claims > 0:
+                    argv.extend(["--max-claims", str(max_claims)])
+                if require_tg:
+                    argv.append("--require-telegram")
+                if r2_url.startswith("https://"):
+                    argv.extend(["--r2-url", r2_url])
+                rc, out = self._exec_sync_host(argv, repo_dir, log_output=False)
+                if rc != 0:
+                    return False, translate_teleport_cli_error(
+                        out,
+                        "VIP-Clubkarte konnte nicht erstellt werden.",
+                    )
+                html_file = out_html
+                try:
+                    parsed = extract_json_object_from_output(out)
+                    if parsed.get("html_file"):
+                        html_file = str(parsed["html_file"])
+                except Exception:
+                    pass
+                GLib.idle_add(self.vip_club_name_row.set_text, "")
+                GLib.idle_add(self._open_file_in_browser, html_file)
+                if tg_val:
+                    bind_note = f"fest an Telegram-ID {tg_val} gebunden"
+                elif require_tg:
+                    bind_note = "ungebunden · Telegram-Pflicht bei Ersteinlösung"
+                else:
+                    bind_note = "ungebunden"
+                return True, f"TelePort ★ VIP-Clubkarte für {name} erstellt ({bind_note}) & im Browser zum Drucken geöffnet!"
+
+            self._run_background(
+                "TelePort ★ VIP-Clubkarte erstellen",
+                task,
+                on_complete=lambda ok, _m: self._on_vip_list_club_cards() if ok else None,
+            )
+
+        btn_submit.connect("clicked", _on_submit)
+        name_row.connect("entry-activated", _on_submit)
+        tg_id_row.connect("entry-activated", _on_submit)
+
+        sc.set_child(root_box)
+        tb.set_content(sc)
+        dlg.set_child(tb)
+        dlg.present(self)
 
     def _on_vip_list_club_cards(self, _btn: Optional[Gtk.Button] = None) -> None:
         repo_dir = self.repo_dir_row.get_text().strip()
@@ -1041,24 +1228,53 @@ class VipKeysMixin:
                     self.vip_club_exp.add_row(r_empty)
                     self._vip_club_rows.append(r_empty)
                     return False
+                now_ms = int(time.time() * 1000)
                 for card in cards[:40]:
                     if not isinstance(card, dict):
                         continue
                     cid = str(card.get("card_id") or "")
                     nm = str(card.get("name") or "VIP-Clubkarte")
                     st = str(card.get("status") or "active")
+                    uh = str(card.get("user_hash") or "")
+                    is_bound = bool(card.get("is_bound_account")) if "is_bound_account" in card else (
+                        not bool(re.match(r"^br_[0-9a-f]{24,32}$", uh, re.IGNORECASE))
+                    )
+                    req_tg = bool(int(card.get("require_telegram") or 0))
+                    exp_ms = int(card.get("expires_at_ms") or 0)
+                    max_claims = int(card.get("max_claims") or 0)
+                    claims_cnt = int(card.get("claims_count") or 0)
+                    is_expired = st == "active" and exp_ms > 0 and exp_ms <= now_ms
                     can_print = bool(card.get("has_local_print_data"))
+
+                    bind_txt = (
+                        "Fest an Telegram gebunden"
+                        if is_bound
+                        else ("Ungebunden (TG-Pflicht)" if req_tg else "Ungebunden")
+                    )
+                    sub_parts = [f"Karten-ID: {cid}", bind_txt]
+                    if exp_ms > 0:
+                        exp_str = time.strftime("%d.%m.%Y", time.localtime(exp_ms / 1000.0))
+                        sub_parts.append(f"{'Abgelaufen' if is_expired else 'Gültig bis'}: {exp_str}")
+                    if max_claims > 0:
+                        sub_parts.append(f"Einlösungen: {claims_cnt}/{max_claims}")
+
                     row = Adw.ActionRow(
                         title=GLib.markup_escape_text(f"TelePort ★ VIP-Clubkarte · {nm}"),
-                        subtitle=GLib.markup_escape_text(f"Karten-ID: {cid} · Status: {'Aktiv' if st == 'active' else 'Gesperrt'}"),
+                        subtitle=GLib.markup_escape_text(" · ".join(sub_parts)),
                     )
                     sfx = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6, valign=Gtk.Align.CENTER)
-                    pill = Gtk.Label(label="★ Aktiv" if st == "active" else "Gesperrt")
+                    if st != "active":
+                        pill_txt, pill_cls = "Gesperrt", "tp-pill-revoked"
+                    elif is_expired:
+                        pill_txt, pill_cls = "Abgelaufen", "tp-pill-revoked"
+                    else:
+                        pill_txt, pill_cls = "★ Aktiv", "tp-pill-vip"
+                    pill = Gtk.Label(label=pill_txt)
                     pill.add_css_class("tp-pill")
-                    pill.add_css_class("tp-pill-vip" if st == "active" else "tp-pill-revoked")
+                    pill.add_css_class(pill_cls)
                     sfx.append(pill)
                     if st == "active":
-                        if can_print:
+                        if can_print and not is_expired:
                             b_prn = Gtk.Button(label="Drucken")
                             b_prn.connect("clicked", lambda _b, x=cid: self._on_vip_export_club_card_html(x))
                             sfx.append(b_prn)

@@ -235,6 +235,10 @@ export interface ClubCardLocalRecord {
   fallback_code16: string;
   fallback_payload_string: string;
   created_at_ms: number;
+  expires_at_ms?: number;
+  max_claims?: number;
+  require_telegram?: boolean;
+  bound_telegram?: boolean;
 }
 
 export function ensureAdminEscrowKeypair(vaultDir: string): {
@@ -916,6 +920,16 @@ export function renderPrintableClubCardHtml(card: ClubCardLocalRecord): string {
       day: '2-digit',
     })
   );
+  const expiresDate =
+    card.expires_at_ms && Number(card.expires_at_ms) > 0
+      ? escapeHtmlStrict(
+          new Date(Number(card.expires_at_ms)).toLocaleDateString('de-DE', {
+            year: 'numeric',
+            month: '2-digit',
+            day: '2-digit',
+          })
+        )
+      : '';
 
   return `<!DOCTYPE html>
 <html lang="de">
@@ -1148,7 +1162,7 @@ export function renderPrintableClubCardHtml(card: ClubCardLocalRecord): string {
         <div class="front-bottom">
           <div>
             <div>Karten-ID: <span class="mono">${safeCardId}</span></div>
-            <div>Ausgestellt: ${createdDate}</div>
+            <div>Ausgestellt: ${createdDate}${expiresDate ? ` · Gültig bis: ${expiresDate}` : ''}</div>
           </div>
           <div style="text-align:right">
             <div>${safeOrigin}</div>
@@ -1765,6 +1779,10 @@ async function main() {
   let cardIdArg = '';
   let targetUserHashArg = '';
   let strictTargetFlag = false;
+  let expiresDaysArg = 0;
+  let expiresDaysExplicit = false;
+  let maxClaimsArg = 0;
+  let requireTelegramFlag = false;
 
   for (let i = 1; i < args.length; i++) {
     const a = args[i];
@@ -1814,6 +1832,20 @@ async function main() {
     else if (a === '--replace-device-id') replaceDeviceIdArg = args[++i] ?? '';
     else if (a === '--restore-escrow') restoreEscrowFlag = true;
     else if (a === '--card-id') cardIdArg = args[++i] ?? '';
+    else if (a === '--expires-days') {
+      const rawDays = Number(args[++i] ?? 0);
+      if (!Number.isFinite(rawDays) || rawDays < 0 || rawDays > 3650) {
+        throw new Error('INVALID_EXPIRES_DAYS: Pass --expires-days <0..3650>');
+      }
+      expiresDaysArg = rawDays;
+      expiresDaysExplicit = true;
+    } else if (a === '--max-claims') {
+      const rawMax = Number(args[++i] ?? 0);
+      if (!Number.isFinite(rawMax) || !Number.isInteger(rawMax) || rawMax < 0 || rawMax > 1000) {
+        throw new Error('INVALID_MAX_CLAIMS: Pass --max-claims <0..1000>');
+      }
+      maxClaimsArg = rawMax;
+    } else if (a === '--require-telegram') requireTelegramFlag = true;
     else if (a === '--max-uses') maxUses = Number(args[++i] ?? 1) || 1;
     else if (a === '--expires-hours') {
       expiresHours = Number(args[++i] ?? 72) || 72;
@@ -3227,6 +3259,13 @@ async function main() {
         deviceTierArg === 'trusted' ? resolveOrCreateTrustedUserPsk(vaultDir, resolvedUh) : null;
       const freshUserPsk = trustedPskRes?.userPskBytes ?? null;
 
+      const createdAtMs = Date.now();
+      const expiresAtMs =
+        expiresDaysExplicit && expiresDaysArg > 0
+          ? createdAtMs + Math.round(expiresDaysArg * 86400 * 1000)
+          : 0;
+      const isBoundAccount = !/^br_[0-9a-f]{24,32}$/i.test(resolvedUh);
+
       let primaryCard: Awaited<ReturnType<typeof generateClubCardPayloadV1>> | null = null;
       let fallbackCard: Awaited<ReturnType<typeof generateClubCardPayloadV1>> | null = null;
 
@@ -3270,6 +3309,9 @@ async function main() {
             claim_token_hash_b64u: sealedPrimary.claimTokenHashB64u,
             envelope_b64u: sealedPrimary.envelopeB64u,
             device_tier: deviceTierArg,
+            ...(expiresAtMs > 0 ? { expires_at_ms: expiresAtMs } : {}),
+            ...(maxClaimsArg > 0 ? { max_claims: maxClaimsArg } : {}),
+            ...(requireTelegramFlag ? { require_telegram: true } : {}),
           },
           adminPrivKey32: adminPriv,
         });
@@ -3285,6 +3327,9 @@ async function main() {
             claim_token_hash_b64u: sealedFallback.claimTokenHashB64u,
             envelope_b64u: sealedFallback.envelopeB64u,
             device_tier: deviceTierArg,
+            ...(expiresAtMs > 0 ? { expires_at_ms: expiresAtMs } : {}),
+            ...(maxClaimsArg > 0 ? { max_claims: maxClaimsArg } : {}),
+            ...(requireTelegramFlag ? { require_telegram: true } : {}),
           },
           adminPrivKey32: adminPriv,
         });
@@ -3312,7 +3357,11 @@ async function main() {
           payload_string: primaryCard.payloadString,
           fallback_code16: fallbackCard.code16Formatted || '',
           fallback_payload_string: fallbackCard.payloadString,
-          created_at_ms: Date.now(),
+          created_at_ms: createdAtMs,
+          expires_at_ms: expiresAtMs,
+          max_claims: maxClaimsArg,
+          require_telegram: requireTelegramFlag,
+          bound_telegram: isBoundAccount,
         };
 
         const localCards = loadClubCardsLocalStore(vaultDir);
@@ -3335,6 +3384,10 @@ async function main() {
               name: displayName,
               device_tier: deviceTierArg,
               status: 'active',
+              expires_at_ms: expiresAtMs,
+              max_claims: maxClaimsArg,
+              require_telegram: requireTelegramFlag,
+              bound_telegram: isBoundAccount,
               qr_fragment_url: cardRecord.qr_fragment_url,
               payload_string: cardRecord.payload_string,
               fallback_code16: cardRecord.fallback_code16,
@@ -3384,6 +3437,7 @@ async function main() {
             name: local?.name || contacts[uh]?.label || 'VIP-Clubkarte',
             fallback_card_id: local?.fallback_card_id || `${cid}_fb`,
             has_local_print_data: Boolean(local && local.status === 'active' && local.payload_string),
+            is_bound_account: !/^br_[0-9a-f]{24,32}$/i.test(uh),
           };
         });
       console.log(JSON.stringify({ ok: true, cards: visible }, null, 2));

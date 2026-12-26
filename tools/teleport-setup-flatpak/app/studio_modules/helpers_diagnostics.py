@@ -25,34 +25,20 @@ STUDIO_CSS = """
   font-weight: 700;
 }
 .tp-pill-active {
-  background-color: alpha(@success_color, 0.18);
-  color: @success_color;
+  background-color: color-mix(in srgb, var(--success-color) 16%, transparent);
+  color: color-mix(in srgb, var(--success-color) 75%, var(--window-fg-color));
 }
 .tp-pill-waiting {
-  background-color: alpha(@warning_color, 0.24);
-  color: @warning_color;
+  background-color: color-mix(in srgb, var(--warning-color) 18%, transparent);
+  color: color-mix(in srgb, var(--warning-color) 70%, var(--window-fg-color));
 }
 .tp-pill-revoked {
-  background-color: alpha(@error_color, 0.18);
-  color: @error_color;
+  background-color: color-mix(in srgb, var(--error-color) 16%, transparent);
+  color: color-mix(in srgb, var(--error-color) 65%, var(--window-fg-color));
 }
 .tp-pill-neutral {
-  background-color: alpha(@window_fg_color, 0.12);
-  color: @window_fg_color;
-}
-.tp-step-done {
-  color: @success_color;
-}
-.tp-step-active {
-  color: @accent_color;
-}
-.tp-step-pending {
-  opacity: 0.45;
-}
-.tp-assistant-card {
-  border-radius: 12px;
-  padding: 12px;
-  background-color: alpha(@card_bg_color, 0.85);
+  background-color: color-mix(in srgb, var(--window-fg-color) 12%, transparent);
+  color: var(--window-fg-color);
 }
 .tp-qr-frame {
   border-radius: 12px;
@@ -60,7 +46,7 @@ STUDIO_CSS = """
   background-color: #ffffff;
 }
 .tp-danger-text {
-  color: @error_color;
+  color: var(--error-color);
 }
 .tp-timestamp-lbl {
   font-size: 0.85em;
@@ -69,15 +55,34 @@ STUDIO_CSS = """
   padding: 6px 10px;
 }
 .tp-pill-vip {
-  background-color: rgba(229, 184, 75, 0.22);
-  color: #e5b84b;
-  border: 1px solid rgba(229, 184, 75, 0.45);
+  background-color: color-mix(in srgb, #f5c211 18%, transparent);
+  color: #f9d65c;
+  border: 1px solid color-mix(in srgb, #f5c211 45%, transparent);
+}
+@media (prefers-color-scheme: light) {
+  .tp-pill-active {
+    background-color: color-mix(in srgb, var(--success-color) 14%, transparent);
+    color: color-mix(in srgb, var(--success-color) 60%, var(--window-fg-color));
+  }
+  .tp-pill-waiting {
+    background-color: color-mix(in srgb, var(--warning-color) 16%, transparent);
+    color: color-mix(in srgb, var(--warning-color) 55%, var(--window-fg-color));
+  }
+  .tp-pill-revoked {
+    background-color: color-mix(in srgb, var(--error-color) 14%, transparent);
+    color: color-mix(in srgb, var(--error-color) 65%, var(--window-fg-color));
+  }
+  .tp-pill-vip {
+    background-color: color-mix(in srgb, #b8860b 14%, transparent);
+    color: #6e4b00;
+    border: 1px solid color-mix(in srgb, #9a6c00 42%, transparent);
+  }
 }
 .tp-sas-box {
   border-radius: 14px;
   padding: 14px 16px;
-  background-color: alpha(@accent_color, 0.12);
-  border: 1px solid alpha(@accent_color, 0.35);
+  background-color: color-mix(in srgb, var(--accent-color) 12%, transparent);
+  border: 1px solid color-mix(in srgb, var(--accent-color) 35%, transparent);
 }
 .tp-sas-symbol {
   font-size: 1.55em;

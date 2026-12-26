@@ -7,7 +7,8 @@
     GROUP_WINDOW_MS: 60000,
     GLOBAL_MAX_PER_SEC: 25,            // Max 25 Nachrichten pro Sek. global über alle Chats (Telegram-Limit: 30/Sek.)
     GLOBAL_WINDOW_MS: 1000,
-    RETRY_AFTER_BUFFER_MS: 1000
+    RETRY_AFTER_BUFFER_MS: 1000,
+    MAX_RETRY_AFTER_SEC: 120           // Obergrenze gegen DoS/Fehl-Header (max. 120s pro Scope)
   };
 
   const antiSpamState = {
@@ -15,7 +16,9 @@
     groupTimestampsMap: new Map(),     // Map<string, number[]>
     chatNextSlotMap: new Map(),        // Map<string, number> (nächster erlaubter Slot pro Chat inkl. Queue-Reservierung)
     chatLastSentMap: new Map(),        // Map<string, number> (tatsächlicher letzter Versand pro Chat)
-    floodWaitUntil: 0,                 // Globaler 429 Cooldown (ms)
+    mainBotId: "",                     // Numerische Bot-ID des Haupt-Bots für Scope-Auflösung
+    floodWaitMap: new Map(),           // Map<`${botId}:${chatId}`, number> (isolierter 429 Cooldown pro Bot & Chat)
+    floodWaitUntil: 0,                 // Nur Haupt-Bot-Anzeige für Legacy-Snapshot (niemals durch Custom-Bots gesetzt)
     lastRetryAfterSec: 0,
     totalEvaluated: 0,
     totalSentImmediate: 0,
@@ -26,6 +29,79 @@
     recentProcessed: [],               // Letzte 20 abgearbeitete Queue-Jobs für Grafik-Cockpit
     hydratedFromStorage: false
   };
+
+  function extractAntiSpamBotId(botTokenOrId = "") {
+    const raw = String(botTokenOrId || "").trim();
+    if (!raw) return antiSpamState.mainBotId || "main";
+    const colonIdx = raw.indexOf(":");
+    if (colonIdx > 0) {
+      const prefix = raw.slice(0, colonIdx).trim();
+      if (/^\d{5,20}$/.test(prefix)) return prefix;
+    }
+    if (/^\d{5,20}$/.test(raw)) return raw;
+    if (raw === "main" || raw === "default") return antiSpamState.mainBotId || "main";
+    return raw.slice(0, 32);
+  }
+
+  function setAntiSpamMainBotToken(botToken = "") {
+    const raw = String(botToken || "").trim();
+    if (!raw) return;
+    const colonIdx = raw.indexOf(":");
+    const prefix = colonIdx > 0 ? raw.slice(0, colonIdx).trim() : raw;
+    if (/^\d{5,20}$/.test(prefix)) {
+      antiSpamState.mainBotId = prefix;
+    }
+  }
+
+  function isMainAntiSpamBotId(botId) {
+    const clean = String(botId || "").trim();
+    return !clean || clean === "main" || (Boolean(antiSpamState.mainBotId) && clean === antiSpamState.mainBotId);
+  }
+
+  function buildFloodWaitScopeKey(botTokenOrId = "", chatId = "") {
+    const botId = extractAntiSpamBotId(botTokenOrId);
+    const cleanChat = String(chatId || "*").trim() || "*";
+    return `${botId}:${cleanChat}`;
+  }
+
+  function getAntiSpamFloodWaitUntil(botTokenOrId = "", chatId = "", nowMs = Date.now()) {
+    const botId = extractAntiSpamBotId(botTokenOrId);
+    const cleanChat = String(chatId || "").trim();
+    const botIdsToCheck = [botId];
+    if (isMainAntiSpamBotId(botId)) {
+      if (antiSpamState.mainBotId && !botIdsToCheck.includes(antiSpamState.mainBotId)) {
+        botIdsToCheck.push(antiSpamState.mainBotId);
+      }
+      if (!botIdsToCheck.includes("main")) {
+        botIdsToCheck.push("main");
+      }
+    }
+    let until = 0;
+    for (const bId of botIdsToCheck) {
+      if (cleanChat) {
+        const chatWait = Number(antiSpamState.floodWaitMap.get(`${bId}:${cleanChat}`) || 0);
+        if (chatWait > until) until = chatWait;
+      }
+      const botWildcardWait = Number(antiSpamState.floodWaitMap.get(`${bId}:*`) || 0);
+      if (botWildcardWait > until) until = botWildcardWait;
+    }
+    return until > nowMs ? until : 0;
+  }
+
+  function recomputeMainFloodWaitDisplay(nowMs = Date.now()) {
+    let maxMain = 0;
+    for (const [scopeKey, untilTs] of antiSpamState.floodWaitMap.entries()) {
+      const ts = Number(untilTs || 0);
+      if (!ts || ts <= nowMs) continue;
+      const sep = scopeKey.indexOf(":");
+      const scopeBotId = sep > 0 ? scopeKey.slice(0, sep) : "main";
+      if (isMainAntiSpamBotId(scopeBotId) && ts > maxMain) {
+        maxMain = ts;
+      }
+    }
+    antiSpamState.floodWaitUntil = maxMain;
+    return maxMain;
+  }
 
   function redactTelegramBotTokens(text, explicitToken = "") {
     let out = String(text ?? "");
@@ -76,30 +152,57 @@
       if (oldestKey === undefined) break;
       antiSpamState.chatNextSlotMap.delete(oldestKey);
     }
-    if (antiSpamState.floodWaitUntil > 0 && nowMs >= antiSpamState.floodWaitUntil) {
-      antiSpamState.floodWaitUntil = 0;
+    for (const [scopeKey, untilTs] of antiSpamState.floodWaitMap.entries()) {
+      if (!untilTs || nowMs >= untilTs) {
+        antiSpamState.floodWaitMap.delete(scopeKey);
+      }
     }
+    while (antiSpamState.floodWaitMap.size > 400) {
+      const oldestScope = antiSpamState.floodWaitMap.keys().next().value;
+      if (oldestScope === undefined) break;
+      antiSpamState.floodWaitMap.delete(oldestScope);
+    }
+    recomputeMainFloodWaitDisplay(nowMs);
   }
 
-  function registerAntiSpam429FloodWait(retryAfterSec = 5, chatId = "") {
+  function registerAntiSpam429FloodWait(retryAfterSec = 5, chatId = "", botTokenOrId = "") {
     const now = Date.now();
-    const sec = Math.max(1, Number(retryAfterSec) || 5);
+    const rawSec = Number(retryAfterSec);
+    const sec = Math.min(
+      ANTI_SPAM_LIMITS.MAX_RETRY_AFTER_SEC,
+      Math.max(1, Number.isFinite(rawSec) && rawSec > 0 ? Math.ceil(rawSec) : 5)
+    );
     const waitMs = (sec * 1000) + ANTI_SPAM_LIMITS.RETRY_AFTER_BUFFER_MS;
     const until = now + waitMs;
+    const botId = extractAntiSpamBotId(botTokenOrId);
+    const cleanChat = String(chatId || "*").trim() || "*";
+    const scopeKey = `${botId}:${cleanChat}`;
+    const isMainScope = isMainAntiSpamBotId(botId);
+
     antiSpamState.total429Hits += 1;
     antiSpamState.lastRetryAfterSec = sec;
-    if (until > antiSpamState.floodWaitUntil) {
-      antiSpamState.floodWaitUntil = until;
+    const prevScopeUntil = Number(antiSpamState.floodWaitMap.get(scopeKey) || 0);
+    antiSpamState.floodWaitMap.set(scopeKey, Math.max(prevScopeUntil, until));
+    while (antiSpamState.floodWaitMap.size > 400) {
+      const oldestScope = antiSpamState.floodWaitMap.keys().next().value;
+      if (oldestScope === undefined) break;
+      antiSpamState.floodWaitMap.delete(oldestScope);
     }
-    if (chatId) {
-      const key = String(chatId).trim();
-      const prevNext = antiSpamState.chatNextSlotMap.get(key) || 0;
-      antiSpamState.chatNextSlotMap.set(key, Math.max(prevNext, until));
+    // Haupt-Bot-Anzeige nur für Haupt-Bot-Scopes aktualisieren (Custom-Bots frieren den Haupt-Bot niemals ein)
+    if (isMainScope) {
+      recomputeMainFloodWaitDisplay(now);
     }
-    // Verschiebe alle wartenden Queue-Jobs mindestens hinter das Flood-Wait-Ende
+
+    // Verschiebe ausschließlich wartende Queue-Jobs desselben (botId, chatId)-Scopes
     let offset = 0;
     for (const item of antiSpamState.queue) {
-      if (item.status === "queued" && item.scheduledAt < until + offset) {
+      if (!item || item.status !== "queued") continue;
+      const itemBotId = item.customBotToken
+        ? extractAntiSpamBotId(item.customBotToken)
+        : (antiSpamState.mainBotId || "main");
+      const sameBot = itemBotId === botId || (isMainScope && isMainAntiSpamBotId(itemBotId));
+      const sameChat = cleanChat === "*" || String(item.chatId || "").trim() === cleanChat;
+      if (sameBot && sameChat && item.scheduledAt < until + offset) {
         item.scheduledAt = until + offset;
         item.waitMs = Math.max(0, item.scheduledAt - now);
         item.reasonCode = "flood_429";
@@ -107,10 +210,10 @@
         offset += ANTI_SPAM_LIMITS.SINGLE_CHAT_MIN_INTERVAL_MS;
       }
     }
-    return { retryAfterSec: sec, floodWaitUntil: until, waitMs };
+    return { retryAfterSec: sec, floodWaitUntil: until, waitMs, botId, chatId: cleanChat, scopeKey };
   }
 
-  function evaluateAntiSpamSlot(chatId, method = "sendVideo", reserveSlot = true) {
+  function evaluateAntiSpamSlot(chatId, method = "sendVideo", reserveSlot = true, botTokenOrId = "") {
     const now = Date.now();
     pruneAntiSpamSlidingWindows(now);
     const key = String(chatId || "default").trim() || "default";
@@ -121,11 +224,12 @@
     let reasonCode = "ok";
     let reason = "Sofort-Versand (innerhalb Telegram Anti-Spam-Limits)";
 
-    // 1. Prüfe aktiven HTTP 429 Flood-Wait
-    if (antiSpamState.floodWaitUntil > now) {
-      earliestAllowed = Math.max(earliestAllowed, antiSpamState.floodWaitUntil);
+    // 1. Prüfe aktiven HTTP 429 Flood-Wait isoliert pro (botId, chatId)
+    const scopedFloodUntil = getAntiSpamFloodWaitUntil(botTokenOrId, key, now);
+    if (scopedFloodUntil > now) {
+      earliestAllowed = Math.max(earliestAllowed, scopedFloodUntil);
       reasonCode = "flood_429";
-      const remSec = Math.ceil((antiSpamState.floodWaitUntil - now) / 1000);
+      const remSec = Math.ceil((scopedFloodUntil - now) / 1000);
       reason = `429 Too Many Requests aktiv (${remSec}s Cooldown)`;
     }
 
@@ -227,8 +331,17 @@
   }
 
   async function persistAntiSpamStateToStorage(env) {
+    const now = Date.now();
+    pruneAntiSpamSlidingWindows(now);
+    const floodWaitScopes = {};
+    for (const [scopeKey, untilTs] of antiSpamState.floodWaitMap.entries()) {
+      if (Number(untilTs) > now) {
+        floodWaitScopes[scopeKey] = Number(untilTs);
+      }
+    }
     const snapshot = {
-      updatedAt: Date.now(),
+      updatedAt: now,
+      floodWaitScopes,
       floodWaitUntil: antiSpamState.floodWaitUntil,
       lastRetryAfterSec: antiSpamState.lastRetryAfterSec,
       totalEvaluated: antiSpamState.totalEvaluated,
@@ -276,8 +389,17 @@
           antiSpamState.totalQueued = Math.max(antiSpamState.totalQueued, Number(parsed.totalQueued) || 0);
           antiSpamState.totalDrained = Math.max(antiSpamState.totalDrained, Number(parsed.totalDrained) || 0);
           antiSpamState.total429Hits = Math.max(antiSpamState.total429Hits, Number(parsed.total429Hits) || 0);
-          if (Number(parsed.floodWaitUntil) > Date.now()) {
-            antiSpamState.floodWaitUntil = Number(parsed.floodWaitUntil);
+          const nowHydrate = Date.now();
+          const maxCapUntil = nowHydrate + (ANTI_SPAM_LIMITS.MAX_RETRY_AFTER_SEC * 1000) + ANTI_SPAM_LIMITS.RETRY_AFTER_BUFFER_MS;
+          if (parsed.floodWaitScopes && typeof parsed.floodWaitScopes === "object") {
+            for (const [scopeKey, rawUntil] of Object.entries(parsed.floodWaitScopes)) {
+              const u = Math.min(maxCapUntil, Number(rawUntil) || 0);
+              if (u > nowHydrate && scopeKey.includes(":")) {
+                const prev = Number(antiSpamState.floodWaitMap.get(scopeKey) || 0);
+                antiSpamState.floodWaitMap.set(scopeKey, Math.max(prev, u));
+              }
+            }
+            recomputeMainFloodWaitDisplay(nowHydrate);
           }
         }
       } catch (e) {}
@@ -378,7 +500,10 @@
     }
     const chatPacingPct = Math.min(100, Math.round((chatCooldownMs / ANTI_SPAM_LIMITS.SINGLE_CHAT_MIN_INTERVAL_MS) * 100));
 
-    const floodWaitRemainingMs = Math.max(0, antiSpamState.floodWaitUntil - now);
+    const scopedSnapshotFlood = focusChatId
+      ? getAntiSpamFloodWaitUntil("", focusChatId, now)
+      : recomputeMainFloodWaitDisplay(now);
+    const floodWaitRemainingMs = Math.max(0, scopedSnapshotFlood - now);
     const nextDueInMs = activeQueue.length > 0
       ? Math.max(0, (activeQueue[0].scheduledAt || now) - now)
       : 0;
@@ -725,13 +850,20 @@
     let drainedCount = 0;
     try {
       const now = Date.now();
-      pruneAntiSpamSlidingWindows(now);
-      if (!forceImmediate && antiSpamState.floodWaitUntil > now) {
-        return { drainedCount: 0, snapshot: getAntiSpamSnapshot(env) };
+      const mainBotToken = getBotToken(env);
+      if (mainBotToken && !env?._isCustomBotWebhook) {
+        setAntiSpamMainBotToken(mainBotToken);
       }
+      pruneAntiSpamSlidingWindows(now);
 
       let dueJobs = antiSpamState.queue
-        .filter(q => q && q.status === "queued" && (forceImmediate || (q.scheduledAt || 0) <= Date.now()))
+        .filter(q => {
+          if (!q || q.status !== "queued") return false;
+          if (forceImmediate) return true;
+          const jobTok = getBotToken(env, q.customBotToken);
+          const jobFloodUntil = getAntiSpamFloodWaitUntil(jobTok, q.chatId, now);
+          return Math.max(q.scheduledAt || 0, jobFloodUntil) <= now;
+        })
         .sort((a, b) => (a.scheduledAt || 0) - (b.scheduledAt || 0))
         .slice(0, maxJobs);
 
@@ -783,15 +915,31 @@
       }
 
       // Moderne Telegram Bot API 7.0+ copyMessages-Bündelung für aufeinanderfolgende Quellgruppen-Jobs
-      // (gleicher Ziel-Chat, Topic, Bot-Token & Quell-Kanal mit strikt aufsteigenden message_ids -> 1 API-Call statt N!)
+      // NUR bündeln, wenn weder Custom-Caption noch Correlation-Tag noch Cover benötigt wird
+      // (sonst einzeln per copyMessage senden, damit keine Original-Quell-Captions geleakt werden).
+      const canBatchWithCopyMessages = (job) => {
+        if (!job) return false;
+        if (String(job.caption || "").trim().length > 0) return false;
+        if (String(job.correlationTag || job.correlation_tag || "").trim().length > 0) return false;
+        if (job.requireCustomCaption || job.posterUrl || job.backdropUrl || job.coverUrl) return false;
+        return true;
+      };
+
       const handledJobIds = new Set();
+      const floodHitScopes = new Set();
       let idx = 0;
-      let hitFloodWait429 = false;
       while (idx < dueJobs.length) {
         const firstJob = dueJobs[idx];
         const firstRef = parseTgExportRef(firstJob?.fileId, env, firstJob?.sourceBridgeChatId);
         const firstToken = getBotToken(env, firstJob?.customBotToken);
-        if (firstRef && firstToken && !String(firstJob.fileId || "").startsWith("sim_burst_")) {
+        const firstScopeKey = buildFloodWaitScopeKey(firstToken, firstJob?.chatId);
+        if (
+          firstRef &&
+          firstToken &&
+          !floodHitScopes.has(firstScopeKey) &&
+          canBatchWithCopyMessages(firstJob) &&
+          !String(firstJob.fileId || "").startsWith("sim_burst_")
+        ) {
           const group = [firstJob];
           const msgIds = [firstRef.messageId];
           let look = idx + 1;
@@ -801,6 +949,7 @@
             const nextToken = getBotToken(env, nextJob?.customBotToken);
             if (
               nextRef &&
+              canBatchWithCopyMessages(nextJob) &&
               nextToken === firstToken &&
               String(nextJob.chatId || "") === String(firstJob.chatId || "") &&
               String(nextJob.targetTopicId || "") === String(firstJob.targetTopicId || "") &&
@@ -822,7 +971,8 @@
             });
             const batchRes = await tgApi(env).copyMessagesBatch(firstJob.chatId, firstRef.fromChatId, msgIds, {
               customBotToken: firstJob.customBotToken,
-              messageThreadId: firstJob.targetTopicId
+              messageThreadId: firstJob.targetTopicId,
+              removeCaption: true
             }).catch(() => null);
             if (batchRes && batchRes.ok) {
               const delIds = new Set(group.map(j => j.id));
@@ -873,15 +1023,16 @@
               idx = look;
               continue;
             } else if (batchRes && batchRes.throttled429) {
-              const safeFloodUntil = Number.isFinite(Number(antiSpamState.floodWaitUntil)) ? Number(antiSpamState.floodWaitUntil) : 0;
-              const retryAfterMs = Math.max(2000, Number(batchRes.retryAfter || 5) * 1000);
+              const safeFloodUntil = getAntiSpamFloodWaitUntil(firstToken, firstJob.chatId, Date.now());
+              const cappedRetrySec = Math.min(ANTI_SPAM_LIMITS.MAX_RETRY_AFTER_SEC, Math.max(1, Number(batchRes.retryAfter || 5)));
+              const retryAfterMs = Math.max(2000, cappedRetrySec * 1000);
               const retryUntil = Math.max(Date.now() + retryAfterMs, safeFloodUntil);
               group.forEach(j => {
                 handledJobIds.add(j.id);
                 j.status = "queued";
                 j.attempts = Math.max(0, (j.attempts || 1) - 1);
                 j.scheduledAt = retryUntil;
-                j.reason = `429 retry_after (${batchRes.retryAfter || 5}s)`;
+                j.reason = `429 retry_after (${cappedRetrySec}s)`;
               });
               try {
                 const db = await ensureD1Schema(env);
@@ -901,8 +1052,9 @@
                   }
                 }
               } catch (_updBatch429Err) {}
-              hitFloodWait429 = true;
-              break;
+              floodHitScopes.add(firstScopeKey);
+              idx = look;
+              continue;
             } else {
               // Fallback: Einzeln versuchen (z. B. falls 1 gelöschte Nachricht im Batch war)
               group.forEach(j => {
@@ -916,7 +1068,7 @@
       }
 
       const MAX_SINGLE_JOBS_PER_DRAIN = 8; // Cloudflare Free Worker 50-Subrequest-Schutzbudget
-      const sentSingleChatIds = new Set();
+      const sentSingleScopeKeys = new Set();
       const deliveredSingleJobIds = [];
       const deferredSingleJobIds = [];
       let singleJobsAttempted = 0;
@@ -924,12 +1076,14 @@
       for (const job of dueJobs) {
         if (handledJobIds.has(job.id)) continue;
         const chatKey = String(job.chatId || "").trim();
-        const safeLoopFlood = Number.isFinite(Number(antiSpamState.floodWaitUntil)) ? Number(antiSpamState.floodWaitUntil) : 0;
+        const effectiveToken = getBotToken(env, job.customBotToken);
+        const jobScopeKey = buildFloodWaitScopeKey(effectiveToken, chatKey);
+        const safeLoopFlood = getAntiSpamFloodWaitUntil(effectiveToken, chatKey, Date.now());
         if (
-          hitFloodWait429 ||
+          floodHitScopes.has(jobScopeKey) ||
           (!forceImmediate && safeLoopFlood > Date.now()) ||
           singleJobsAttempted >= MAX_SINGLE_JOBS_PER_DRAIN ||
-          (!forceImmediate && chatKey && sentSingleChatIds.has(chatKey))
+          (!forceImmediate && chatKey && sentSingleScopeKeys.has(jobScopeKey))
         ) {
           if (job._d1Backed && !String(job.fileId || "").startsWith("sim_burst_")) {
             deferredSingleJobIds.push(String(job.id));
@@ -937,16 +1091,17 @@
           continue;
         }
         singleJobsAttempted += 1;
-        if (chatKey) sentSingleChatIds.add(chatKey);
+        if (chatKey) sentSingleScopeKeys.add(jobScopeKey);
         job.status = "sending";
         job.attempts = (job.attempts || 0) + 1;
         const startMs = Date.now();
         let deliveredOk = false;
         let simulated = false;
+        let permanentFail = false;
+        let jobHitFlood429 = false;
         let errorMsg = "";
 
         try {
-          const effectiveToken = getBotToken(env, job.customBotToken);
           const safeFileId = String(job.fileId || "");
           if (!effectiveToken || safeFileId.startsWith("sim_burst_")) {
             // Sandbox- oder Simulations-Job
@@ -954,17 +1109,36 @@
             deliveredOk = true;
             recordActualTelegramSendSlot(job.chatId);
           } else if (safeFileId.startsWith("tmdb_card_")) {
-            const msgRes = await tgApi({ ...env, TELEGRAM_BOT_TOKEN: effectiveToken, BOT_TOKEN: effectiveToken }).sendMessage(
+            const isJobCustomBot = Boolean(effectiveToken && mainBotToken && effectiveToken !== mainBotToken);
+            const msgRes = await tgApi({
+              ...env,
+              TELEGRAM_BOT_TOKEN: effectiveToken,
+              BOT_TOKEN: effectiveToken,
+              _isCustomBotWebhook: Boolean(env?._isCustomBotWebhook || isJobCustomBot)
+            }).sendMessage(
               job.chatId,
               job.caption || `🎬 *${escapeMd(job.title)}*`,
               job.targetTopicId && /^\d+$/.test(job.targetTopicId)
                 ? { message_thread_id: parseInt(job.targetTopicId, 10), _fromAntiSpamQueue: true }
                 : { _fromAntiSpamQueue: true }
             );
-            deliveredOk = Boolean(msgRes && !msgRes._throttled429);
+            const isForbidden403 = Boolean(
+              msgRes && (
+                msgRes.guestOrBlocked ||
+                Number(msgRes.status) === 403 ||
+                (msgRes.ok === false && /\b403\b|forbidden|blocked by the user|bot can't initiate/i.test(String(msgRes.error || msgRes.description || "")))
+              )
+            );
+            deliveredOk = Boolean(msgRes && msgRes.ok !== false && !msgRes._throttled429 && !isForbidden403);
             if (msgRes && msgRes._throttled429) {
               errorMsg = `429 retry_after (${msgRes.retryAfter || 5}s)`;
-              hitFloodWait429 = true;
+              jobHitFlood429 = true;
+              floodHitScopes.add(jobScopeKey);
+            } else if (isForbidden403) {
+              permanentFail = true;
+              errorMsg = redactTelegramBotTokens(msgRes.error || msgRes.description || "HTTP 403 Forbidden (Bot blockiert oder Chat nicht gestartet)", job.customBotToken).slice(0, 180);
+            } else if (msgRes && msgRes.ok === false) {
+              errorMsg = redactTelegramBotTokens(msgRes.error || msgRes.description || "sendMessage fehlgeschlagen", job.customBotToken).slice(0, 180);
             }
           } else {
             const sent = await tgApi(env).deliverMediaOrCopyFromSource(job.chatId, safeFileId, job.caption, {
@@ -980,12 +1154,18 @@
             });
             deliveredOk = Boolean(sent && sent.ok);
             if (!deliveredOk) {
-              const curFlood = Number.isFinite(Number(antiSpamState.floodWaitUntil)) ? Number(antiSpamState.floodWaitUntil) : 0;
-              if (curFlood > Date.now()) {
-                errorMsg = `429 retry_after (${antiSpamState.lastRetryAfterSec || 5}s)`;
-                hitFloodWait429 = true;
-              } else if (sent && (sent.error || sent.description)) {
-                errorMsg = redactTelegramBotTokens(sent.error || sent.description, job.customBotToken).slice(0, 180);
+              if (sent && (sent.guestOrBlocked || Number(sent.status) === 403)) {
+                permanentFail = true;
+                errorMsg = redactTelegramBotTokens(sent.error || sent.description || "HTTP 403 Forbidden", job.customBotToken).slice(0, 180);
+              } else {
+                const curFlood = getAntiSpamFloodWaitUntil(effectiveToken, chatKey, Date.now());
+                if (curFlood > Date.now()) {
+                  errorMsg = `429 retry_after (${Math.ceil((curFlood - Date.now()) / 1000)}s)`;
+                  jobHitFlood429 = true;
+                  floodHitScopes.add(jobScopeKey);
+                } else if (sent && (sent.error || sent.description)) {
+                  errorMsg = redactTelegramBotTokens(sent.error || sent.description, job.customBotToken).slice(0, 180);
+                }
               }
             }
           }
@@ -1029,13 +1209,13 @@
           }
         } else {
           // Bei 429 Flood-Wait niemals einen permanenten Fehlversuch abziehen (sonst werden gültige Lieferungen gelöscht!)
-          if (hitFloodWait429) {
+          if (jobHitFlood429) {
             job.attempts = Math.max(0, (job.attempts || 1) - 1);
           }
-          // Bei 429 oder temporärem Fehler erneut für später einplanen (max 3 echte Fehlversuche)
-          if (hitFloodWait429 || job.attempts < 3) {
+          // Bei permanentem HTTP 403 (guestOrBlocked) sofort als "failed" markieren (nie "delivered", kein Retry)
+          if (!permanentFail && (jobHitFlood429 || job.attempts < 3)) {
             job.status = "queued";
-            const safeFloodUntil = Number.isFinite(Number(antiSpamState.floodWaitUntil)) ? Number(antiSpamState.floodWaitUntil) : 0;
+            const safeFloodUntil = getAntiSpamFloodWaitUntil(effectiveToken, chatKey, Date.now());
             const floodDelta = Math.max(0, safeFloodUntil - Date.now());
             const extraWait = Math.max(2000, floodDelta, 1500 * Math.max(1, job.attempts));
             job.scheduledAt = Date.now() + extraWait;
@@ -1058,11 +1238,14 @@
               title: job.title,
               quality: job.quality,
               method: job.method,
-              reason: errorMsg || "Max. Versuche erreicht",
+              reason: errorMsg || (permanentFail ? "HTTP 403 Forbidden" : "Max. Versuche erreicht"),
               waitedMs: Math.max(0, Date.now() - (job.createdAt || startMs)),
               completedAt: Date.now(),
               status: "failed"
             });
+            if (antiSpamState.recentProcessed.length > 25) {
+              antiSpamState.recentProcessed = antiSpamState.recentProcessed.slice(0, 25);
+            }
             if (job._d1Backed) {
               deliveredSingleJobIds.push(String(job.id));
             }
@@ -1085,10 +1268,7 @@
               }
             }
             if (deferredSingleJobIds.length > 0) {
-              const nextWakeAt = Math.max(
-                Date.now() + ANTI_SPAM_LIMITS.SINGLE_CHAT_MIN_INTERVAL_MS,
-                Number(antiSpamState.floodWaitUntil || 0)
-              );
+              const nextWakeAt = Date.now() + ANTI_SPAM_LIMITS.SINGLE_CHAT_MIN_INTERVAL_MS;
               const DEF_CHUNK = 80;
               for (let off = 0; off < deferredSingleJobIds.length; off += DEF_CHUNK) {
                 const part = deferredSingleJobIds.slice(off, off + DEF_CHUNK);
@@ -1397,11 +1577,16 @@
   function parseTgExportRef(fileIdOrRef, env = null, sourceBridgeChatId = "") {
     const m = String(fileIdOrRef || "").trim().match(/^tg_export_(-?\d+)_(\d+)$/i);
     if (!m) return null;
-    const rawChannelId = m[1];
+    const rawChannelId = String(m[1] || "").trim();
     const messageId = parseInt(m[2], 10);
     if (!Number.isInteger(messageId) || messageId <= 0) return null;
-    const overrideBridge = String(sourceBridgeChatId || env?.SOURCE_GROUP_CHAT_ID || "").trim();
-    const fromChatId = overrideBridge || (rawChannelId.startsWith("-100") || rawChannelId.startsWith("-") ? rawChannelId : `-100${rawChannelId}`);
+    const explicitBridge = String(sourceBridgeChatId || "").trim();
+    const parsedChannelChatId = (rawChannelId && rawChannelId !== "0")
+      ? (rawChannelId.startsWith("-100") || rawChannelId.startsWith("-") ? rawChannelId : `-100${rawChannelId}`)
+      : "";
+    const fallbackEnvBridge = String(env?.SOURCE_GROUP_CHAT_ID || "").trim();
+    const fromChatId = explicitBridge || parsedChannelChatId || fallbackEnvBridge;
+    if (!fromChatId) return null;
     return { rawChannelId, fromChatId, messageId };
   }
 
@@ -2245,6 +2430,65 @@
         autoCreated: false,
         source: "cached_topic"
       };
+    }
+
+    const cleanCustomBotToken = String(customBotToken || "").trim();
+    const mainBotToken = getBotToken(env);
+    const hasCustomBotToken = Boolean(
+      cleanCustomBotToken &&
+      /^\d+:[A-Za-z0-9_-]{20,}$/.test(cleanCustomBotToken) &&
+      cleanCustomBotToken !== mainBotToken
+    );
+    const cleanOwnerChat = String(ownerChatId || "").trim();
+    const cleanActorId = String(opts?.actorUserId || cleanOwnerChat).trim();
+
+    if (!hasCustomBotToken && (cleanTargetChat !== cleanActorId || isGroupOrChannelChat(cleanTargetChat))) {
+      if (!/^-\d+$/.test(cleanTargetChat)) {
+        return {
+          topicId: "",
+          topicName: desc.topicName,
+          topicKey: desc.topicKey,
+          mode,
+          autoCreated: false,
+          fallbackReason: "Nur negative Gruppen-/Supergruppen-IDs für fremde Ziel-Chats erlaubt",
+          source: "forbidden_target"
+        };
+      }
+      if (typeof isHistorySystemBlockedChat === "function" && await isHistorySystemBlockedChat(env, cleanTargetChat)) {
+        return {
+          topicId: "",
+          topicName: desc.topicName,
+          topicKey: desc.topicKey,
+          mode,
+          autoCreated: false,
+          fallbackReason: "Ziel-Chat ist als System-/Archiv-Kanal geschützt",
+          source: "blocked_target"
+        };
+      }
+      if (!/^\d+$/.test(cleanActorId)) {
+        return {
+          topicId: "",
+          topicName: desc.topicName,
+          topicKey: desc.topicKey,
+          mode,
+          autoCreated: false,
+          fallbackReason: "Fehlende Benutzer-ID für Admin-Prüfung im Ziel-Chat",
+          source: "forbidden_target"
+        };
+      }
+      const member = await tgApi(env).getChatMember(cleanTargetChat, cleanActorId, { bypassCache: true });
+      const memberStatus = String(member?.status || "").toLowerCase();
+      if (memberStatus !== "administrator" && memberStatus !== "creator") {
+        return {
+          topicId: "",
+          topicName: desc.topicName,
+          topicKey: desc.topicKey,
+          mode,
+          autoCreated: false,
+          fallbackReason: "Nur Gruppen-Administratoren dürfen Themen im Ziel-Chat erstellen",
+          source: "forbidden_target"
+        };
+      }
     }
 
     const created = await tgApi(env).createForumTopic(cleanTargetChat, desc.topicName, {

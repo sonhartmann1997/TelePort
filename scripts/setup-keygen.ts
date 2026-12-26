@@ -321,60 +321,73 @@ export function generateApkSigningKeystore(opts: {
       `KEYSTORE_ALREADY_EXISTS: '${keystoreFile}' already exists. Pass --force to overwrite.`
     );
   }
-  if (alreadyExists && opts.forceOverwrite) {
-    fs.unlinkSync(keystoreFile);
-  }
 
   const keytool = resolveKeytoolBinary();
   // PKCS12 uses identical store & key password cleanly without keytool warnings
   const ksPassword = bytesToHex(new Uint8Array(crypto.randomBytes(24)));
   const childEnv = { ...process.env, TP_KS_PASS: ksPassword };
-
-  const genRes = spawnSync(
-    keytool,
-    [
-      '-genkeypair',
-      '-keystore',
-      keystoreFile,
-      '-storetype',
-      'PKCS12',
-      '-alias',
-      alias,
-      '-keyalg',
-      'RSA',
-      '-keysize',
-      '4096',
-      '-sigalg',
-      'SHA256withRSA',
-      '-validity',
-      String(validityDays),
-      '-dname',
-      `CN=${commonName}, OU=TelePort, O=TelePort, C=DE`,
-      '-storepass:env',
-      'TP_KS_PASS',
-      '-keypass:env',
-      'TP_KS_PASS',
-    ],
-    { env: childEnv, encoding: 'utf8' }
+  const tmpKeystoreFile = path.join(
+    resolvedVault,
+    `.teleport-release.jks.tmp.${process.pid}.${crypto.randomBytes(6).toString('hex')}`
   );
-  if (genRes.status !== 0) {
-    throw new Error(`KEYTOOL_GENKEYPAIR_FAILED: ${genRes.stderr || genRes.stdout || String(genRes.error)}`);
-  }
-  fs.chmodSync(keystoreFile, 0o600);
 
-  // Extract SHA-256 certificate fingerprint
-  const listRes = spawnSync(
-    keytool,
-    ['-list', '-v', '-keystore', keystoreFile, '-alias', alias, '-storepass:env', 'TP_KS_PASS'],
-    { env: childEnv, encoding: 'utf8' }
-  );
-  if (listRes.status !== 0) {
-    throw new Error(`KEYTOOL_LIST_FAILED: ${listRes.stderr || listRes.stdout}`);
-  }
-  const shaMatch = /SHA256:\s*([0-9A-Fa-f:]{95})/.exec(listRes.stdout || '');
-  const certSha256Fingerprint = shaMatch ? shaMatch[1].toUpperCase() : 'UNKNOWN';
+  let certSha256Fingerprint = 'UNKNOWN';
+  let keystoreB64 = '';
+  try {
+    const genRes = spawnSync(
+      keytool,
+      [
+        '-genkeypair',
+        '-keystore',
+        tmpKeystoreFile,
+        '-storetype',
+        'PKCS12',
+        '-alias',
+        alias,
+        '-keyalg',
+        'RSA',
+        '-keysize',
+        '4096',
+        '-sigalg',
+        'SHA256withRSA',
+        '-validity',
+        String(validityDays),
+        '-dname',
+        `CN=${commonName}, OU=TelePort, O=TelePort, C=DE`,
+        '-storepass:env',
+        'TP_KS_PASS',
+        '-keypass:env',
+        'TP_KS_PASS',
+      ],
+      { env: childEnv, encoding: 'utf8' }
+    );
+    if (genRes.status !== 0) {
+      throw new Error(`KEYTOOL_GENKEYPAIR_FAILED: ${genRes.stderr || genRes.stdout || String(genRes.error)}`);
+    }
+    fs.chmodSync(tmpKeystoreFile, 0o600);
 
-  const keystoreB64 = fs.readFileSync(keystoreFile).toString('base64');
+    // Extract SHA-256 certificate fingerprint before replacing any existing keystore
+    const listRes = spawnSync(
+      keytool,
+      ['-list', '-v', '-keystore', tmpKeystoreFile, '-alias', alias, '-storepass:env', 'TP_KS_PASS'],
+      { env: childEnv, encoding: 'utf8' }
+    );
+    if (listRes.status !== 0) {
+      throw new Error(`KEYTOOL_LIST_FAILED: ${listRes.stderr || listRes.stdout}`);
+    }
+    const shaMatch = /SHA256:\s*([0-9A-Fa-f:]{95})/.exec(listRes.stdout || '');
+    certSha256Fingerprint = shaMatch ? shaMatch[1].toUpperCase() : 'UNKNOWN';
+
+    keystoreB64 = fs.readFileSync(tmpKeystoreFile).toString('base64');
+    fs.renameSync(tmpKeystoreFile, keystoreFile);
+    fs.chmodSync(keystoreFile, 0o600);
+  } catch (err) {
+    try {
+      if (fs.existsSync(tmpKeystoreFile)) fs.unlinkSync(tmpKeystoreFile);
+    } catch {}
+    throw err;
+  }
+
   const ghSecrets = {
     ANDROID_KEYSTORE_BASE64: keystoreB64,
     ANDROID_KEYSTORE_PASSWORD: ksPassword,
@@ -522,10 +535,33 @@ export function restoreEncryptedVaultBackup(
   const nonce = Buffer.from(envObj.nonceB64 ?? '', 'base64');
   const tag = Buffer.from(envObj.tagB64 ?? '', 'base64');
   const ciphertext = Buffer.from(envObj.ciphertextB64 ?? '', 'base64');
+  if (salt.byteLength < 16 || salt.byteLength > 64 || nonce.byteLength !== 12 || tag.byteLength !== 16) {
+    throw new Error('VAULT_BACKUP_INVALID_ENVELOPE');
+  }
   const N = Number(envObj.kdfParams?.N ?? 65536);
   const r = Number(envObj.kdfParams?.r ?? 8);
   const p = Number(envObj.kdfParams?.p ?? 1);
-  const key = crypto.scryptSync(passphrase, salt, 32, { N, r, p, maxmem: 128 * 1024 * 1024 });
+  const SCRYPT_MIN_N = 16384;
+  const SCRYPT_MAX_N = 131072;
+  const SCRYPT_MAX_R = 16;
+  const SCRYPT_MAX_P = 4;
+  const SCRYPT_MAX_MEM_BYTES = 128 * 1024 * 1024;
+  const isPow2 = Number.isSafeInteger(N) && N > 0 && (N & (N - 1)) === 0;
+  if (
+    !isPow2 ||
+    N < SCRYPT_MIN_N ||
+    N > SCRYPT_MAX_N ||
+    !Number.isSafeInteger(r) ||
+    r < 1 ||
+    r > SCRYPT_MAX_R ||
+    !Number.isSafeInteger(p) ||
+    p < 1 ||
+    p > SCRYPT_MAX_P ||
+    128 * N * r > SCRYPT_MAX_MEM_BYTES
+  ) {
+    throw new Error(`VAULT_BACKUP_INVALID_KDF_PARAMS: Unsupported scrypt parameters (N=${N}, r=${r}, p=${p}).`);
+  }
+  const key = crypto.scryptSync(passphrase, salt, 32, { N, r, p, maxmem: SCRYPT_MAX_MEM_BYTES + 4 * 1024 * 1024 });
 
   try {
     const decipher = crypto.createDecipheriv('aes-256-gcm', key, nonce);
@@ -542,24 +578,36 @@ export function restoreEncryptedVaultBackup(
 
     const files = payload.files ?? {};
     const resolvedOut = path.resolve(outVaultDir);
-    fs.mkdirSync(resolvedOut, { recursive: true, mode: 0o700 });
 
+    // Pre-check ALL target file conflicts & types BEFORE creating directory or writing the first file
     const allowedSet = new Set(VAULT_BACKUP_FILES);
-    const restoredFiles: string[] = [];
+    const pendingRestores: Array<{ name: string; target: string; b64: string }> = [];
     for (const [name, b64] of Object.entries(files)) {
       if (!allowedSet.has(name)) continue;
+      if (typeof b64 !== 'string') {
+        throw new Error(`VAULT_BACKUP_INVALID_FILE_DATA: '${name}'`);
+      }
       const target = path.join(resolvedOut, name);
       if (fs.existsSync(target) && !forceOverwrite) {
         throw new Error(`VAULT_FILE_EXISTS: '${target}' already exists. Pass --force to overwrite.`);
       }
+      pendingRestores.push({ name, target, b64 });
+    }
+
+    fs.mkdirSync(resolvedOut, { recursive: true, mode: 0o700 });
+    const restoredFiles: string[] = [];
+    for (const { name, target, b64 } of pendingRestores) {
       const raw = Buffer.from(b64, 'base64');
       const tmp = `${target}.tmp`;
-      fs.writeFileSync(tmp, raw, { mode: 0o600 });
-      fs.chmodSync(tmp, 0o600);
-      fs.renameSync(tmp, target);
-      fs.chmodSync(target, 0o600);
-      raw.fill(0);
-      restoredFiles.push(name);
+      try {
+        fs.writeFileSync(tmp, raw, { mode: 0o600 });
+        fs.chmodSync(tmp, 0o600);
+        fs.renameSync(tmp, target);
+        fs.chmodSync(target, 0o600);
+        restoredFiles.push(name);
+      } finally {
+        raw.fill(0);
+      }
     }
 
     return {

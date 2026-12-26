@@ -97,6 +97,23 @@ class OfflineVaultAndLanP2pTest {
             devicePrivSeed32 = devPriv
         )
         assertNull(LanDirectP2pServer.verifyLanRequestHeader(unknownHdr, allowedDevices, seenNonces, nowSec))
+
+        // Nonce table cap (MAX_SEEN_NONCES) must reject fresh nonces when saturated with active entries
+        val fullNonces = mutableMapOf<String, Long>()
+        for (i in 0 until LanDirectP2pServer.MAX_SEEN_NONCES) {
+            fullNonces["dev_firetv_1:n_$i"] = nowSec
+        }
+        val capOverflowHdr = LanDirectP2pServer.buildLanRequestHeader(
+            sourceId = "src_603",
+            chunkIndex = 0,
+            offset = 0L,
+            length = 65536L,
+            deviceId = "dev_firetv_1",
+            timestampSec = nowSec,
+            nonce = "lan_nonce_overflow",
+            devicePrivSeed32 = devPriv
+        )
+        assertNull(LanDirectP2pServer.verifyLanRequestHeader(capOverflowHdr, allowedDevices, fullNonces, nowSec))
     }
 
     @Test

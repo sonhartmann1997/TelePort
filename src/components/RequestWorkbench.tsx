@@ -216,7 +216,7 @@ export const RequestWorkbench: React.FC<RequestWorkbenchProps> = ({
                 />
                 <button
                   onClick={() => handleRemoveHeader(key)}
-                  className="p-1 text-slate-500 hover:text-rose-400 rounded transition-colors"
+                  className="p-1 text-slate-400 hover:text-rose-400 rounded transition-colors"
                   title="Remove Header"
                 >
                   <Trash2 className="w-3.5 h-3.5" />
@@ -243,7 +243,7 @@ export const RequestWorkbench: React.FC<RequestWorkbenchProps> = ({
               className="w-full h-32 bg-slate-900 text-slate-200 border border-slate-800 rounded p-2.5 text-xs font-mono resize-none focus:outline-hidden focus:border-amber-500"
               spellCheck={false}
             />
-            <div className="flex items-center gap-2 mt-1 text-[11px] text-slate-500">
+            <div className="flex items-center gap-2 mt-1 text-[11px] text-slate-400">
               <span>Standard for POST / PUT payloads. Ignored for GET requests.</span>
             </div>
           </div>
@@ -263,7 +263,7 @@ export const RequestWorkbench: React.FC<RequestWorkbenchProps> = ({
                     className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded border text-left transition-colors ${
                       requestData.cf.colo === colo.code
                         ? 'bg-amber-500/15 border-amber-500 text-amber-300'
-                        : 'bg-slate-900 border-slate-800 text-slate-300 hover:bg-slate-850'
+                        : 'bg-slate-900 border-slate-800 text-slate-300 hover:bg-slate-800/80'
                     }`}
                   >
                     <span>{colo.flag}</span>

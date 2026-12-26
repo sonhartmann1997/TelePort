@@ -1,6 +1,7 @@
 package com.teleport.app
 
 import android.content.Context
+import android.content.SharedPreferences
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
@@ -99,8 +100,9 @@ class TdLibManager private constructor(
         private const val PREF_REPORTED_DELIVERY_TG_ID = "reported_delivery_tg_user_id"
         private const val PREF_REPORTED_DELIVERY_USER_HASH = "reported_delivery_user_hash"
         private const val PREF_DB_ENC_BLOB_B64U = "tdlib_db_enc_key_blob_b64u"
-        private const val PREF_GLOBAL_FLOOD_WAIT_UNTIL_MS = "flood_wait_global_until_ms"
-        private const val PREF_FLOOD_WAIT_MAP_JSON = "flood_wait_method_map_json"
+        internal const val PREF_GLOBAL_FLOOD_WAIT_UNTIL_MS = "flood_wait_global_until_ms"
+        internal const val PREF_FLOOD_WAIT_MAP_JSON = "flood_wait_method_map_json"
+        internal const val GLOBAL_FLOOD_WAIT_KEY = "global"
         private const val KEY_PREFER_QR_ON_LOGIN = "prefer_qr_on_login"
         private const val KEY_LAST_TDLIB_SESSION_API_ID = "tdlib_last_session_api_id"
 
@@ -158,6 +160,84 @@ class TdLibManager private constructor(
             pattern = "(?:FLOOD_WAIT_|Too Many Requests:\\s*retry after\\s*)(\\d+)",
             option = RegexOption.IGNORE_CASE
         )
+
+        internal fun persistFloodWaitMapToPrefs(
+            prefs: SharedPreferences,
+            floodWaitMap: ConcurrentHashMap<String, Long>,
+            nowMs: Long = System.currentTimeMillis()
+        ) {
+            val obj = JSONObject()
+            var globalUntil = 0L
+            for ((k, until) in floodWaitMap) {
+                if (until > nowMs) {
+                    obj.put(k, until)
+                    if (k == GLOBAL_FLOOD_WAIT_KEY && until > globalUntil) {
+                        globalUntil = until
+                    }
+                } else {
+                    floodWaitMap.remove(k, until)
+                }
+            }
+            val editor = prefs.edit()
+                .putString(PREF_FLOOD_WAIT_MAP_JSON, obj.toString())
+            if (globalUntil > nowMs) {
+                editor.putLong(PREF_GLOBAL_FLOOD_WAIT_UNTIL_MS, globalUntil)
+            } else {
+                editor.remove(PREF_GLOBAL_FLOOD_WAIT_UNTIL_MS)
+            }
+            editor.apply()
+        }
+
+        internal fun loadPersistedFloodWaitMapFromPrefs(
+            prefs: SharedPreferences,
+            floodWaitMap: ConcurrentHashMap<String, Long>,
+            nowMs: Long = System.currentTimeMillis()
+        ) {
+            val globalUntil = prefs.getLong(PREF_GLOBAL_FLOOD_WAIT_UNTIL_MS, 0L)
+            val rawJson = prefs.getString(PREF_FLOOD_WAIT_MAP_JSON, null)
+            if (rawJson == null) {
+                if (globalUntil > nowMs) {
+                    floodWaitMap[GLOBAL_FLOOD_WAIT_KEY] = globalUntil
+                }
+                return
+            }
+            try {
+                val obj = JSONObject(rawJson)
+                var hasGlobalEntry = false
+                val keys = obj.keys()
+                while (keys.hasNext()) {
+                    val k = keys.next()
+                    val until = obj.optLong(k, 0L)
+                    if (k == GLOBAL_FLOOD_WAIT_KEY) {
+                        hasGlobalEntry = true
+                    }
+                    if (until > nowMs) {
+                        floodWaitMap[k] = until
+                    }
+                }
+                if (hasGlobalEntry && globalUntil > nowMs) {
+                    val existing = floodWaitMap[GLOBAL_FLOOD_WAIT_KEY] ?: 0L
+                    if (globalUntil > existing) {
+                        floodWaitMap[GLOBAL_FLOOD_WAIT_KEY] = globalUntil
+                    }
+                }
+            } catch (_e: Exception) {
+                if (globalUntil > nowMs) {
+                    floodWaitMap[GLOBAL_FLOOD_WAIT_KEY] = globalUntil
+                }
+            }
+        }
+
+        internal fun computeRemainingFloodWaitMs(
+            floodWaitMap: Map<String, Long>,
+            methodKey: String,
+            nowMs: Long = System.currentTimeMillis()
+        ): Long {
+            val methodUntil = floodWaitMap[methodKey] ?: 0L
+            val globalUntil = floodWaitMap[GLOBAL_FLOOD_WAIT_KEY] ?: 0L
+            val effectiveUntil = maxOf(methodUntil, globalUntil)
+            return maxOf(0L, effectiveUntil - nowMs)
+        }
 
         @Volatile
         private var instance: TdLibManager? = null
@@ -2722,55 +2802,20 @@ class TdLibManager private constructor(
         val unblockAtMs = System.currentTimeMillis() + (bufferedSeconds * 1000L)
 
         floodWaitMap[methodKey] = unblockAtMs
-        persistFloodWaits(unblockAtMs)
+        persistFloodWaits()
         return unblockAtMs
     }
 
     private fun loadPersistedFloodWaits() {
-        val now = System.currentTimeMillis()
-        val globalUntil = prefs.getLong(PREF_GLOBAL_FLOOD_WAIT_UNTIL_MS, 0L)
-        if (globalUntil > now) {
-            floodWaitMap["global"] = globalUntil
-        }
-        val rawJson = prefs.getString(PREF_FLOOD_WAIT_MAP_JSON, null) ?: return
-        try {
-            val obj = JSONObject(rawJson)
-            val keys = obj.keys()
-            while (keys.hasNext()) {
-                val k = keys.next()
-                val until = obj.optLong(k, 0L)
-                if (until > now) {
-                    floodWaitMap[k] = until
-                }
-            }
-        } catch (_e: Exception) {
-        }
+        loadPersistedFloodWaitMapFromPrefs(prefs, floodWaitMap)
     }
 
-    private fun persistFloodWaits(latestUnblockMs: Long) {
-        val now = System.currentTimeMillis()
-        val obj = JSONObject()
-        var maxUntil = latestUnblockMs
-        for ((k, until) in floodWaitMap) {
-            if (until > now) {
-                obj.put(k, until)
-                if (until > maxUntil) maxUntil = until
-            } else {
-                floodWaitMap.remove(k, until)
-            }
-        }
-        prefs.edit()
-            .putLong(PREF_GLOBAL_FLOOD_WAIT_UNTIL_MS, maxUntil)
-            .putString(PREF_FLOOD_WAIT_MAP_JSON, obj.toString())
-            .apply()
+    private fun persistFloodWaits() {
+        persistFloodWaitMapToPrefs(prefs, floodWaitMap)
     }
 
     fun getRemainingFloodWaitMs(methodKey: String): Long {
-        val now = System.currentTimeMillis()
-        val methodUntil = floodWaitMap[methodKey] ?: 0L
-        val globalUntil = floodWaitMap["global"] ?: 0L
-        val effectiveUntil = maxOf(methodUntil, globalUntil)
-        return maxOf(0L, effectiveUntil - now)
+        return computeRemainingFloodWaitMs(floodWaitMap, methodKey)
     }
 
     // =========================================================================
@@ -2789,9 +2834,13 @@ class TdLibManager private constructor(
         activeUploadStagingPaths.remove(file.absolutePath)
     }
 
-    private fun isUploadStagingFile(file: File): Boolean {
+    fun isActiveUploadStagingPath(file: File): Boolean {
         val abs = file.absolutePath
-        if (activeUploadStagingPaths.any { abs == it || abs.startsWith("$it/") }) {
+        return activeUploadStagingPaths.any { abs == it || abs.startsWith("$it/") }
+    }
+
+    private fun isUploadStagingFile(file: File): Boolean {
+        if (isActiveUploadStagingPath(file)) {
             return true
         }
         val nameLower = file.name.lowercase(Locale.ROOT)

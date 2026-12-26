@@ -108,7 +108,14 @@ function createMockKeyring(params: {
     getHighestSeenKeyVersion: () => params.keyringMap.activeVersion,
     getR2SnapshotPublicUrl: () => params.r2PublicUrl,
     getPinnedAdminPubKey: () => params.adminPubB64u,
-    getKeyringMap: () => params.keyringMap,
+    getKeyringMap: () => {
+      if (params.keyringMap.size === 0) return null;
+      const cloned = new Map<number, Uint8Array>();
+      for (const ver of params.keyringMap.listVersions()) {
+        cloned.set(ver, params.keyringMap.getKey(ver));
+      }
+      return new KeyringMap(cloned, params.keyringMap.activeVersion);
+    },
     hasLiveAppKey: () => params.keyringMap.size > 0,
     getLiveAppKey: (version?: number) => {
       const targetVer =
@@ -325,7 +332,7 @@ async function main(): Promise<void> {
         if (urlStr === '/assets/tp-snap-manifest.json') {
           counters.staticManifestCalls++;
           if (!cfg.staticEnabled) return new Response('Not Found', { status: 404 });
-          return new Response(JSON.stringify(exported.legacyManifest), {
+          return new Response(JSON.stringify(exported.manifest), {
             status: 200,
             headers: { 'Content-Type': 'application/json' },
           });

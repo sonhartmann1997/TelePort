@@ -3,7 +3,7 @@
 const s=Number,_=String,$=Boolean,I=Array.isArray,A=Date.now,c=memoryFallback,M=ensureD1Schema,O=trackStat,K=getRawD1Binding,j=countD1Subrequest,ee=scoreTelegramFileIdValidity,Xe=normalizeExportFileIdChannel,Ie=extractExportMessageIdFromFileId,Ue=extractEpisodeVersionLabel,Nt=buildEpisodeVersionsArray,ge=enrichStreamFileRowMeta,re=normalizeCompareString,Le=formatUserRowForClient,De=setCachedTmdb,Be=getCachedTmdb,Fe=getEntityFromD1,xe=saveEntityToD1,yt=deleteEntityFromD1,Lt=getMovieFromD1,Rt=saveMovieToD1,At=getSeriesFromD1,lt=saveSeriesToD1,bs=getSeasonFromD1,Ns=saveSeasonToD1,ct=getEpisodeFilesFromD1,It=getMovieFilesFromD1,St=parseAndNormalizeTelegramChannelInput,ut=releaseExpiredChannelIngestLocksInD1;
 const d1SchemaPromiseByDb=new WeakMap;let Ee=null,ke=0,Re=0;
 const pt="20261201_v8",D1_MOVIE_TTL_MS=720*60*60*1e3,D1_SEARCH_TTL_MS=10080*60*1e3,Ne=D1_MOVIE_TTL_MS,et=D1_SEARCH_TTL_MS;
-const TELEPORT_V1_SCHEMA_VERSION=1,TELEPORT_V1_SCHEMA_CHECKSUM="v1_14_2026_teleport_k2_vip_keys_29_tables_parity";
+const TELEPORT_V1_SCHEMA_VERSION=1,TELEPORT_V1_SCHEMA_CHECKSUM="v1_14_2026_teleport_k2_vip_keys_29_tables_club_hardening";
 const TELEPORT_V1_DDL_STATEMENTS=[
   "PRAGMA foreign_keys = ON",
   "CREATE TABLE IF NOT EXISTS schema_migrations (version INTEGER PRIMARY KEY,name TEXT NOT NULL,applied_at INTEGER NOT NULL,checksum_sha256 TEXT NOT NULL)",
@@ -34,7 +34,7 @@ const TELEPORT_V1_DDL_STATEMENTS=[
   "CREATE TABLE IF NOT EXISTS welcome_envelopes (invite_id TEXT PRIMARY KEY,claim_token_hash_b64u TEXT NOT NULL,envelope_b64u TEXT NOT NULL,role TEXT NOT NULL DEFAULT 'vip' CHECK (role IN ('vip')),device_tier TEXT NOT NULL DEFAULT 'leaf' CHECK (device_tier IN ('leaf','trusted')),label_hint_enc TEXT NOT NULL DEFAULT '',target_user_hash TEXT NOT NULL DEFAULT '',strict_target INTEGER NOT NULL DEFAULT 0 CHECK (strict_target IN (0,1)),claimed_by_device_id TEXT NOT NULL DEFAULT '',claim_lock_until_ms INTEGER NOT NULL DEFAULT 0,failed_attempts INTEGER NOT NULL DEFAULT 0,expires_at_ms INTEGER NOT NULL,created_at_ms INTEGER NOT NULL,status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','claimed_lock','completed','revoked')))",
   "CREATE TABLE IF NOT EXISTS live_pairing_tickets (ticket_code TEXT PRIMARY KEY,device_id TEXT NOT NULL,device_pubkey_b64u TEXT NOT NULL,enc_pub_key TEXT NOT NULL,enc_key_sig_b64u TEXT NOT NULL,device_name TEXT NOT NULL DEFAULT '',platform TEXT NOT NULL DEFAULT 'android_tv',sas3_fingerprint TEXT NOT NULL DEFAULT '',role TEXT NOT NULL DEFAULT 'vip' CHECK (role IN ('vip')),device_tier TEXT NOT NULL DEFAULT 'leaf' CHECK (device_tier IN ('leaf','trusted')),wrapped_welcome_b64u TEXT NOT NULL DEFAULT '',target_user_hash TEXT NOT NULL DEFAULT '',expires_at_ms INTEGER NOT NULL,created_at_ms INTEGER NOT NULL DEFAULT 0,status TEXT NOT NULL DEFAULT 'waiting' CHECK (status IN ('waiting','approved','completed','expired')))",
   "CREATE TABLE IF NOT EXISTS recovery_vaults (user_hash TEXT PRIMARY KEY,part_a_b64u TEXT NOT NULL DEFAULT '',vault_envelope_b64u TEXT NOT NULL DEFAULT '',escrow_user_key_b64u TEXT NOT NULL DEFAULT '',pin_token_hash_b64u TEXT NOT NULL DEFAULT '',pin_failed_attempts INTEGER NOT NULL DEFAULT 0,updated_at_ms INTEGER NOT NULL,FOREIGN KEY (user_hash) REFERENCES allowed_users(user_hash) ON DELETE CASCADE)",
-  "CREATE TABLE IF NOT EXISTS club_cards (card_id TEXT PRIMARY KEY,user_hash TEXT NOT NULL,claim_token_hash_b64u TEXT NOT NULL,envelope_b64u TEXT NOT NULL,device_tier TEXT NOT NULL DEFAULT 'leaf' CHECK (device_tier IN ('leaf','trusted')),failed_attempts INTEGER NOT NULL DEFAULT 0,status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active','revoked')),created_at_ms INTEGER NOT NULL,last_used_at_ms INTEGER NOT NULL DEFAULT 0,FOREIGN KEY (user_hash) REFERENCES allowed_users(user_hash) ON DELETE CASCADE)",
+  "CREATE TABLE IF NOT EXISTS club_cards (card_id TEXT PRIMARY KEY,user_hash TEXT NOT NULL,claim_token_hash_b64u TEXT NOT NULL,envelope_b64u TEXT NOT NULL,device_tier TEXT NOT NULL DEFAULT 'leaf' CHECK (device_tier IN ('leaf','trusted')),failed_attempts INTEGER NOT NULL DEFAULT 0,status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active','revoked')),created_at_ms INTEGER NOT NULL,last_used_at_ms INTEGER NOT NULL DEFAULT 0,expires_at_ms INTEGER NOT NULL DEFAULT 0,max_claims INTEGER NOT NULL DEFAULT 0,claims_count INTEGER NOT NULL DEFAULT 0,require_telegram INTEGER NOT NULL DEFAULT 0 CHECK (require_telegram IN (0,1)),FOREIGN KEY (user_hash) REFERENCES allowed_users(user_hash) ON DELETE CASCADE)",
   "CREATE INDEX IF NOT EXISTS idx_welcome_envelopes_status_exp ON welcome_envelopes (status,expires_at_ms)",
   "CREATE INDEX IF NOT EXISTS idx_live_pairing_tickets_status_exp ON live_pairing_tickets (status,expires_at_ms)",
   "CREATE INDEX IF NOT EXISTS idx_club_cards_user_status ON club_cards (user_hash,status)",
@@ -254,7 +254,11 @@ async function ensureTeleportV1Schema(env){
     ["recovery_vaults","pin_token_hash_b64u","ALTER TABLE recovery_vaults ADD COLUMN pin_token_hash_b64u TEXT NOT NULL DEFAULT ''"],
     ["recovery_vaults","pin_failed_attempts","ALTER TABLE recovery_vaults ADD COLUMN pin_failed_attempts INTEGER NOT NULL DEFAULT 0"],
     ["welcome_envelopes","strict_target","ALTER TABLE welcome_envelopes ADD COLUMN strict_target INTEGER NOT NULL DEFAULT 0"],
-    ["club_cards","device_tier","ALTER TABLE club_cards ADD COLUMN device_tier TEXT NOT NULL DEFAULT 'leaf'"]
+    ["club_cards","device_tier","ALTER TABLE club_cards ADD COLUMN device_tier TEXT NOT NULL DEFAULT 'leaf'"],
+    ["club_cards","expires_at_ms","ALTER TABLE club_cards ADD COLUMN expires_at_ms INTEGER NOT NULL DEFAULT 0"],
+    ["club_cards","max_claims","ALTER TABLE club_cards ADD COLUMN max_claims INTEGER NOT NULL DEFAULT 0"],
+    ["club_cards","claims_count","ALTER TABLE club_cards ADD COLUMN claims_count INTEGER NOT NULL DEFAULT 0"],
+    ["club_cards","require_telegram","ALTER TABLE club_cards ADD COLUMN require_telegram INTEGER NOT NULL DEFAULT 0"]
   ];
   const uniqueAlterTables=[...new Set(alterColumns.map(x=>x[0]))];
   const inspectStmts=[

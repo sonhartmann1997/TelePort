@@ -11,7 +11,7 @@ import { testRound24DeepHardening, testRound25DeepHardening, testRound26DeepHard
 import { testItem8AndroidPreNtpCascadeAndBridgeHardening, testItem9WorkerBotFailoverAndBestEffortLogging, testItem10PreTryKeyWindowHardening, testItem11ServerSwitchTofuAndCheckpointPreNtpHardening, testItem12GitleaksEntropyCleanliness, testItem13BrowserSyncCursorGuardAndAutoResync, testItem14VipStreamsZeroKnowledgeAndFallbackHardening, testItem15UnpairedBrowserOnboardingAndCallSuppression, testItem16CalmStartupAndSettingsAmpelUx, testItem17ZeroLeakLocalCatalogSearchAndFts5Hardening } from './hardening/06-items8-17';
 import { testItem18OnboardingBootstrapErrorsAndContextAssistant, testItem19BootstrapRebindTofuByoRegressions, testItem20LongTermStabilityFskEpochLruDedup, testItem21LogoutAndFullSessionResetHardening } from './hardening/07-items18-21';
 import { testItem22AutoPskBindingAndNoPskSelfHeal, testItem23CatalogKeyVipAutomaticGrantAndRevocation, testItem24K3OnboardingR2TurboAndRecoveryHardening } from './hardening/08-items22-24';
-import { testItem25K4R2SnapshotExporterAndVipCockpitHardening, testItem26K6ChaosRecoveryCrossLangAndSecurityAudit, testItem27Paket4ClientKeyringSyncVaultAndSwHardening, testItem28Paket5AndroidFireTvHardening } from './hardening/09-items25-28';
+import { testItem25K4R2SnapshotExporterAndVipCockpitHardening, testItem26K6ChaosRecoveryCrossLangAndSecurityAudit, testItem27Paket4ClientKeyringSyncVaultAndSwHardening, testItem28Paket5AndroidFireTvHardening, testItem29TmaBatchXssLogoutSecretHygieneHardening } from './hardening/09-items25-28';
 
 async function main(): Promise<void> {
   await testCrossChunkAes256CtrTs();
@@ -58,6 +58,7 @@ async function main(): Promise<void> {
   await testItem26K6ChaosRecoveryCrossLangAndSecurityAudit();
   await testItem27Paket4ClientKeyringSyncVaultAndSwHardening();
   testItem28Paket5AndroidFireTvHardening();
+  await testItem29TmaBatchXssLogoutSecretHygieneHardening();
   console.log('ALL TELEPORT HARDENING TS TESTS PASSED');
 }
 

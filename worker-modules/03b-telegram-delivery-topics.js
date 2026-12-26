@@ -28,6 +28,9 @@
   // --- Telegram API Client (Nutzt stabiles HTML-Parsing gegen kaputte Links + 429 Anti-Spam Schutz!) ---
   function tgApi(env) {
     const resolvedBotToken = getBotToken(env);
+    if (resolvedBotToken && !env?._isCustomBotWebhook && typeof setAntiSpamMainBotToken === "function") {
+      setAntiSpamMainBotToken(resolvedBotToken);
+    }
     const TELEGRAM_API = `https://api.telegram.org/bot${resolvedBotToken}`;
 
     const normalizeLinkPreviewOptions = (rawOpts = {}, defaultDisabled = true) => {
@@ -519,7 +522,7 @@
           if (res.status === 429) {
             const errData = await res.json().catch(() => ({}));
             const retrySec = Number(errData?.parameters?.retry_after) || 5;
-            registerAntiSpam429FloodWait(retrySec, chatId);
+            registerAntiSpam429FloodWait(retrySec, chatId, resolvedBotToken);
             if (!_fromAntiSpamQueue) {
               await enqueueAntiSpamJob(env, {
                 chatId,
@@ -558,7 +561,7 @@
               if (res.status === 429) {
                 const err429Thread = await res.json().catch(() => ({}));
                 const retrySec = Number(err429Thread?.parameters?.retry_after) || 5;
-                registerAntiSpam429FloodWait(retrySec, chatId);
+                registerAntiSpam429FloodWait(retrySec, chatId, resolvedBotToken);
                 if (!_fromAntiSpamQueue) {
                   await enqueueAntiSpamJob(env, {
                     chatId,
@@ -593,7 +596,7 @@
                 if (res.status === 429) {
                   const err429Plain = await res.json().catch(() => ({}));
                   const retrySec = Number(err429Plain?.parameters?.retry_after) || 5;
-                  registerAntiSpam429FloodWait(retrySec, chatId);
+                  registerAntiSpam429FloodWait(retrySec, chatId, resolvedBotToken);
                   if (!_fromAntiSpamQueue) {
                     await enqueueAntiSpamJob(env, {
                       chatId,
@@ -680,7 +683,7 @@
           if (res.status === 429) {
             const err429 = await res.json().catch(() => ({}));
             const retrySec = Number(err429?.parameters?.retry_after) || 5;
-            registerAntiSpam429FloodWait(retrySec, chatId);
+            registerAntiSpam429FloodWait(retrySec, chatId, resolvedBotToken);
             return null;
           }
 
@@ -699,7 +702,7 @@
               if (res.status === 429) {
                 const err429Retry = await res.json().catch(() => ({}));
                 const retrySec = Number(err429Retry?.parameters?.retry_after) || 5;
-                registerAntiSpam429FloodWait(retrySec, chatId);
+                registerAntiSpam429FloodWait(retrySec, chatId, resolvedBotToken);
                 return null;
               }
               if (!res.ok) {
@@ -725,7 +728,7 @@
                 if (res.status === 429) {
                   const err429Fb = await res.json().catch(() => ({}));
                   const retrySec = Number(err429Fb?.parameters?.retry_after) || 5;
-                  registerAntiSpam429FloodWait(retrySec, chatId);
+                  registerAntiSpam429FloodWait(retrySec, chatId, resolvedBotToken);
                   return null;
                 }
               } else {
@@ -756,7 +759,7 @@
           }, 5000);
           if (res.status === 429) {
             const err429 = await res.json().catch(() => ({}));
-            registerAntiSpam429FloodWait(Number(err429?.parameters?.retry_after) || 5, chatId);
+            registerAntiSpam429FloodWait(Number(err429?.parameters?.retry_after) || 5, chatId, resolvedBotToken);
             return null;
           }
           if (!res.ok) {
@@ -790,7 +793,7 @@
           }, 5000);
           if (res.status === 429) {
             const err429 = await res.json().catch(() => ({}));
-            registerAntiSpam429FloodWait(Number(err429?.parameters?.retry_after) || 5, "");
+            registerAntiSpam429FloodWait(Number(err429?.parameters?.retry_after) || 5, "", resolvedBotToken);
             return null;
           }
           if (!res.ok) {
@@ -826,7 +829,7 @@
           if (res.status === 429) {
             const err429 = await res.json().catch(() => ({}));
             const retrySec = Number(err429?.parameters?.retry_after) || 5;
-            registerAntiSpam429FloodWait(retrySec, chatId);
+            registerAntiSpam429FloodWait(retrySec, chatId, resolvedBotToken);
             return null;
           }
           if (!res.ok) {
@@ -854,7 +857,7 @@
               if (res.status === 429) {
                 const err429EditFb = await res.json().catch(() => ({}));
                 const retrySec = Number(err429EditFb?.parameters?.retry_after) || 5;
-                registerAntiSpam429FloodWait(retrySec, chatId);
+                registerAntiSpam429FloodWait(retrySec, chatId, resolvedBotToken);
                 return null;
               }
             } else {
@@ -972,10 +975,20 @@
         return await this.deliverMediaOrCopyFromSource(chatId, telegramFileId, caption, options);
       },
 
-      // Telegram Bot API 7.0+: copyMessages kopiert bis zu 100 Nachrichten aus demselben Quell-Chat in 1 einzigen API-Aufruf
+      // Telegram Bot API 7.0+: copyMessages kopiert bis zu 100 Nachrichten aus demselben Quell-Chat in 1 einzigen API-Aufruf.
+      // Nur bündeln, wenn keine Custom-Caption / kein Correlation-Tag nötig ist — sonst einzeln per copyMessage senden
+      // (keine Original-Quell-Captions leaken).
       async copyMessagesBatch(targetChatId, fromChatId, messageIds, extraOpts = {}) {
         if (!targetChatId || !fromChatId || !Array.isArray(messageIds) || messageIds.length === 0) {
           return { ok: false, error: "Ungültige Parameter für copyMessages." };
+        }
+        const captionsArr = Array.isArray(extraOpts.captions) ? extraOpts.captions : null;
+        const captionByMsgId = new Map();
+        for (let i = 0; i < messageIds.length; i++) {
+          const parsedId = parseInt(String(messageIds[i]), 10);
+          if (Number.isInteger(parsedId) && parsedId > 0 && captionsArr && typeof captionsArr[i] === "string" && !captionByMsgId.has(parsedId)) {
+            captionByMsgId.set(parsedId, captionsArr[i]);
+          }
         }
         const cleanIds = Array.from(new Set(
           messageIds
@@ -991,18 +1004,110 @@
           return { ok: false, error: "Kein Bot-Token konfiguriert." };
         }
         const apiBase = `https://api.telegram.org/bot${activeToken}`;
-        const threadId = extraOpts.messageThreadId && /^\d+$/.test(String(extraOpts.messageThreadId).trim())
+        let threadId = extraOpts.messageThreadId && /^\d+$/.test(String(extraOpts.messageThreadId).trim())
           ? parseInt(String(extraOpts.messageThreadId).trim(), 10)
           : undefined;
+
+        const hasSingleCaption = typeof extraOpts.caption === "string" && extraOpts.caption.trim().length > 0;
+        const hasArrayCaptions = Boolean(captionsArr && captionsArr.some(c => typeof c === "string" && c.trim().length > 0));
+        const correlationTag = String(extraOpts.correlationTag || extraOpts.correlation_tag || "").trim();
+        const needsIndividualCopyMessage = Boolean(hasSingleCaption || hasArrayCaptions || correlationTag);
+
+        if (needsIndividualCopyMessage) {
+          const copiedIds = [];
+          const results = [];
+          let topicFallbackTriggered = false;
+          try {
+            for (const msgId of cleanIds) {
+              trackStat("telegramCalls");
+              recordActualTelegramSendSlot(targetChatId);
+              const baseCap = captionByMsgId.has(msgId)
+                ? String(captionByMsgId.get(msgId) || "")
+                : (hasSingleCaption ? String(extraOpts.caption || "") : "");
+              const combinedCap = correlationTag
+                ? (baseCap.includes(correlationTag) ? baseCap : (baseCap ? `${baseCap}\n${correlationTag}` : correlationTag))
+                : baseCap;
+              const prepared = prepareTelegramHtmlPayload(combinedCap, 1020);
+              const singlePayload = {
+                chat_id: targetChatId,
+                from_chat_id: fromChatId,
+                message_id: msgId,
+                caption: prepared.text,
+                parse_mode: prepared.parse_mode
+              };
+              if (threadId) singlePayload.message_thread_id = threadId;
+              if (extraOpts.disableNotification) singlePayload.disable_notification = true;
+              if (extraOpts.protectContent) singlePayload.protect_content = true;
+
+              let res = await fetchWithTimeout(`${apiBase}/copyMessage`, {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify(singlePayload),
+                _criticalSubrequest: true
+              }, 10000);
+              if (res.status === 429) {
+                const err429 = await res.json().catch(() => ({}));
+                const retryAfter = Number(err429?.parameters?.retry_after) || 5;
+                registerAntiSpam429FloodWait(retryAfter, targetChatId, activeToken);
+                return { ok: false, throttled429: true, retryAfter, copiedCount: copiedIds.length, messageIds: copiedIds, error: `Telegram 429 (${retryAfter}s)` };
+              }
+              let json = await res.json().catch(() => ({}));
+              if (!res.ok && res.status === 400 && threadId && isTelegramThreadNotFoundError(String(json?.description || ""))) {
+                clearActiveChatThreadId(targetChatId);
+                threadId = undefined;
+                topicFallbackTriggered = true;
+                const retryPayload = { ...singlePayload };
+                delete retryPayload.message_thread_id;
+                res = await fetchWithTimeout(`${apiBase}/copyMessage`, {
+                  method: "POST",
+                  headers: { "Content-Type": "application/json" },
+                  body: JSON.stringify(retryPayload),
+                  _criticalSubrequest: true
+                }, 10000);
+                if (res.status === 429) {
+                  const err429Retry = await res.json().catch(() => ({}));
+                  const retryAfter = Number(err429Retry?.parameters?.retry_after) || 5;
+                  registerAntiSpam429FloodWait(retryAfter, targetChatId, activeToken);
+                  return { ok: false, throttled429: true, retryAfter, copiedCount: copiedIds.length, messageIds: copiedIds, error: `Telegram 429 (${retryAfter}s)` };
+                }
+                json = await res.json().catch(() => ({}));
+              }
+              if (res.ok && json?.ok && json?.result?.message_id) {
+                copiedIds.push(Number(json.result.message_id));
+                results.push(json.result);
+              } else {
+                return {
+                  ok: false,
+                  status: res.status,
+                  copiedCount: copiedIds.length,
+                  messageIds: copiedIds,
+                  error: String(json?.description || `copyMessage HTTP ${res.status}`)
+                };
+              }
+            }
+            return {
+              ok: true,
+              copiedCount: copiedIds.length,
+              messageIds: copiedIds,
+              firstMessageId: copiedIds[0] || null,
+              topicFallbackTriggered,
+              usedSingleCopyMessage: true,
+              result: results
+            };
+          } catch (err) {
+            return { ok: false, error: redactTelegramBotTokens(err?.message || "copyMessage Netzwerkfehler", activeToken) };
+          }
+        }
+
         const payload = {
           chat_id: targetChatId,
           from_chat_id: fromChatId,
-          message_ids: cleanIds
+          message_ids: cleanIds,
+          remove_caption: extraOpts.removeCaption !== false
         };
         if (threadId) payload.message_thread_id = threadId;
         if (extraOpts.disableNotification) payload.disable_notification = true;
         if (extraOpts.protectContent) payload.protect_content = true;
-        if (extraOpts.removeCaption) payload.remove_caption = true;
 
         try {
           trackStat("telegramCalls");
@@ -1017,7 +1122,7 @@
           if (res.status === 429) {
             const err429 = await res.json().catch(() => ({}));
             const retryAfter = Number(err429?.parameters?.retry_after) || 5;
-            registerAntiSpam429FloodWait(retryAfter, targetChatId);
+            registerAntiSpam429FloodWait(retryAfter, targetChatId, activeToken);
             return { ok: false, throttled429: true, retryAfter, error: `Telegram 429 (${retryAfter}s)` };
           }
           let json = await res.json().catch(() => ({}));
@@ -1035,7 +1140,7 @@
             if (res.status === 429) {
               const err429Retry = await res.json().catch(() => ({}));
               const retryAfter = Number(err429Retry?.parameters?.retry_after) || 5;
-              registerAntiSpam429FloodWait(retryAfter, targetChatId);
+              registerAntiSpam429FloodWait(retryAfter, targetChatId, activeToken);
               return { ok: false, throttled429: true, retryAfter, error: `Telegram 429 (${retryAfter}s)` };
             }
             json = await res.json().catch(() => ({}));
@@ -1068,7 +1173,13 @@
         try {
           trackStat("telegramCalls");
           const customToken = String(extraOpts.customBotToken || "").trim();
-          const apiBase = (customToken && /^\d+:[A-Za-z0-9_-]{20,}$/.test(customToken))
+          const hasValidCustomToken = Boolean(customToken && /^\d+:[A-Za-z0-9_-]{20,}$/.test(customToken));
+          const activeToken = hasValidCustomToken ? customToken : resolvedBotToken;
+          const isCustomBotDelivery = Boolean(
+            env?._isCustomBotWebhook ||
+            (hasValidCustomToken && customToken !== resolvedBotToken)
+          );
+          const apiBase = hasValidCustomToken
             ? `https://api.telegram.org/bot${customToken}`
             : TELEGRAM_API;
           const preparedCap = prepareTelegramHtmlPayload(caption || "", 1020);
@@ -1084,13 +1195,11 @@
           const startTimestamp = Number(extraOpts.startTimestamp) > 0 ? Math.floor(Number(extraOpts.startTimestamp)) : undefined;
 
           // 1. Prüfe auf Quellgruppen-Referenz aus Telegram Desktop Chat-Backup (tg_export_<channelId>_<msgId>)
-          const exportMatch = String(fileIdOrExportRef).trim().match(/^tg_export_(-?\d+)_(\d+)$/i);
-          if (exportMatch) {
+          const parsedExport = parseTgExportRef(fileIdOrExportRef, env, extraOpts.sourceBridgeChatId);
+          if (parsedExport) {
             recordActualTelegramSendSlot(targetChatId);
-            const rawChannelId = exportMatch[1];
-            const sourceMsgId = parseInt(exportMatch[2], 10);
-            const overrideBridge = String(extraOpts.sourceBridgeChatId || env.SOURCE_GROUP_CHAT_ID || "").trim();
-            const fromChatId = overrideBridge || (rawChannelId.startsWith("-100") || rawChannelId.startsWith("-") ? rawChannelId : `-100${rawChannelId}`);
+            const sourceMsgId = parsedExport.messageId;
+            const fromChatId = parsedExport.fromChatId;
 
             // Versuch A: Kopiere Nachricht sauber per copyMessage (Hinweis: Telegram copyMessage unterstützt keinen cover-Parameter -> Cover wird direkt danach via editMessageMedia gesetzt!)
             const copyPayload = {
@@ -1111,7 +1220,7 @@
 
             if (copyRes.status === 429) {
               const err429Copy = await copyRes.json().catch(() => ({}));
-              registerAntiSpam429FloodWait(Number(err429Copy?.parameters?.retry_after) || 5, targetChatId);
+              registerAntiSpam429FloodWait(Number(err429Copy?.parameters?.retry_after) || 5, targetChatId, activeToken);
               return null;
             }
 
@@ -1132,7 +1241,7 @@
                 }, 7000);
                 if (copyRes.status === 429) {
                   const err429CopyThread = await copyRes.json().catch(() => ({}));
-                  registerAntiSpam429FloodWait(Number(err429CopyThread?.parameters?.retry_after) || 5, targetChatId);
+                  registerAntiSpam429FloodWait(Number(err429CopyThread?.parameters?.retry_after) || 5, targetChatId, activeToken);
                   return null;
                 }
               }
@@ -1157,7 +1266,7 @@
               }, 7000);
               if (copyRes.status === 429) {
                 const err429Copy2 = await copyRes.json().catch(() => ({}));
-                registerAntiSpam429FloodWait(Number(err429Copy2?.parameters?.retry_after) || 5, targetChatId);
+                registerAntiSpam429FloodWait(Number(err429Copy2?.parameters?.retry_after) || 5, targetChatId, activeToken);
                 return null;
               }
             }
@@ -1169,13 +1278,17 @@
               let harvestedIsVideo = false;
               let coverEmbedded = false;
 
-              // Automatisches File-ID Harvesting für dauerhaftes Bot API 8.3 Cover-Embedding ohne Re-Upload
+              // Automatisches File-ID Harvesting für dauerhaftes Bot API 8.3 Cover-Embedding ohne Re-Upload.
+              // Custom-Bot-Isolation: Bei customBotToken !== Haupt-Bot niemals nach HARVEST_CACHE_CHAT_ID
+              // forwarden und niemals replaceExportFileIdInD1() mit fremden Bot-File-IDs aufrufen.
               const videoInRes = copyData?.result?.video || copyData?.result?.document;
               if (videoInRes && videoInRes.file_id) {
                 harvestedFileId = videoInRes.file_id;
                 harvestedIsVideo = Boolean(copyData?.result?.video);
-                await replaceExportFileIdInD1(env, String(fileIdOrExportRef).trim(), harvestedFileId, videoInRes.file_unique_id || null);
-              } else if (extraOpts.autoHarvestFileId !== false) {
+                if (!isCustomBotDelivery) {
+                  await replaceExportFileIdInD1(env, String(fileIdOrExportRef).trim(), harvestedFileId, videoInRes.file_unique_id || null);
+                }
+              } else if (!isCustomBotDelivery && extraOpts.autoHarvestFileId !== false) {
                 // Datenschutz- & Anti-429-Schutz: NIEMALS per forwardMessage in den User-Chat (targetChatId) weiterleiten
                 // (würde privaten Quellkanalnamen leaken, Doppel-Nachrichten riskieren & 3 zusätzliche Telegram-API-Calls auslösen).
                 // File-ID Harvesting via forwardMessage läuft ausschließlich über einen dedizierten privaten Cache-Kanal (env.HARVEST_CACHE_CHAT_ID).
@@ -1200,7 +1313,7 @@
                     }, 6000);
                     if (fwdRes.status === 429) {
                       const err429Fwd = await fwdRes.json().catch(() => ({}));
-                      registerAntiSpam429FloodWait(Number(err429Fwd?.parameters?.retry_after) || 5, harvestTargetChat);
+                      registerAntiSpam429FloodWait(Number(err429Fwd?.parameters?.retry_after) || 5, harvestTargetChat, activeToken);
                     } else if (fwdRes.ok) {
                       const fwdJson = await fwdRes.json().catch(() => null);
                       const fwdMsgId = fwdJson?.result?.message_id;
@@ -1294,7 +1407,7 @@
           if (res.status === 429) {
             const err429 = await res.json().catch(() => ({}));
             const retrySec = Number(err429?.parameters?.retry_after) || 5;
-            registerAntiSpam429FloodWait(retrySec, targetChatId);
+            registerAntiSpam429FloodWait(retrySec, targetChatId, activeToken);
             return null;
           }
           if (!res.ok && threadId) {
@@ -1313,7 +1426,7 @@
               }, 8000);
               if (res.status === 429) {
                 const err429ThreadVid = await res.json().catch(() => ({}));
-                registerAntiSpam429FloodWait(Number(err429ThreadVid?.parameters?.retry_after) || 5, targetChatId);
+                registerAntiSpam429FloodWait(Number(err429ThreadVid?.parameters?.retry_after) || 5, targetChatId, activeToken);
                 return null;
               }
             }
@@ -1332,7 +1445,7 @@
             }, 8000);
             if (res.status === 429) {
               const err429Retry = await res.json().catch(() => ({}));
-              registerAntiSpam429FloodWait(Number(err429Retry?.parameters?.retry_after) || 5, targetChatId);
+              registerAntiSpam429FloodWait(Number(err429Retry?.parameters?.retry_after) || 5, targetChatId, activeToken);
               return null;
             }
           }
@@ -1354,7 +1467,7 @@
             }, 8000);
             if (res.status === 429) {
               const err429Doc = await res.json().catch(() => ({}));
-              registerAntiSpam429FloodWait(Number(err429Doc?.parameters?.retry_after) || 5, targetChatId);
+              registerAntiSpam429FloodWait(Number(err429Doc?.parameters?.retry_after) || 5, targetChatId, activeToken);
               return null;
             }
           }
@@ -1381,9 +1494,8 @@
         try {
           trackStat("telegramCalls");
           const customToken = String(options.customBotToken || "").trim();
-          const apiBase = (customToken && /^\d+:[A-Za-z0-9_-]{20,}$/.test(customToken))
-            ? `https://api.telegram.org/bot${customToken}`
-            : TELEGRAM_API;
+          const activeToken = (customToken && /^\d+:[A-Za-z0-9_-]{20,}$/.test(customToken)) ? customToken : resolvedBotToken;
+          const apiBase = `https://api.telegram.org/bot${activeToken}`;
           const cleanName = String(name).replace(/\s+/g, " ").trim().slice(0, 128);
           if (!cleanName) return { ok: false, error: "Leerer Themenname." };
           const body = { chat_id: chatId, name: cleanName };
@@ -1398,7 +1510,7 @@
           if (res.status === 429) {
             const err429 = await res.json().catch(() => ({}));
             const retryAfter = Number(err429?.parameters?.retry_after) || 5;
-            registerAntiSpam429FloodWait(retryAfter, chatId);
+            registerAntiSpam429FloodWait(retryAfter, chatId, activeToken);
             return { ok: false, throttled429: true, rateLimited: true, retryAfter, error: `Telegram 429 Rate-Limit (${retryAfter}s)` };
           }
           const json = await res.json().catch(() => ({}));
@@ -1426,9 +1538,8 @@
         try {
           trackStat("telegramCalls");
           const customToken = String(options.customBotToken || "").trim();
-          const apiBase = (customToken && /^\d+:[A-Za-z0-9_-]{20,}$/.test(customToken))
-            ? `https://api.telegram.org/bot${customToken}`
-            : TELEGRAM_API;
+          const activeToken = (customToken && /^\d+:[A-Za-z0-9_-]{20,}$/.test(customToken)) ? customToken : resolvedBotToken;
+          const apiBase = `https://api.telegram.org/bot${activeToken}`;
           const body = { chat_id: chatId, message_thread_id: tid };
           if (typeof options.name === "string" && options.name.trim()) {
             body.name = options.name.replace(/\s+/g, " ").trim().slice(0, 128);
@@ -1445,7 +1556,7 @@
           if (res.status === 429) {
             const err429 = await res.json().catch(() => ({}));
             const retryAfter = Number(err429?.parameters?.retry_after) || 5;
-            registerAntiSpam429FloodWait(retryAfter, chatId);
+            registerAntiSpam429FloodWait(retryAfter, chatId, activeToken);
             return { ok: false, status: 429, throttled429: true, rateLimited: true, retryAfter, error: `Telegram 429 Rate-Limit (${retryAfter}s)` };
           }
           const json = await res.json().catch(() => ({}));
@@ -1461,9 +1572,8 @@
         try {
           trackStat("telegramCalls");
           const customToken = String(options.customBotToken || "").trim();
-          const apiBase = (customToken && /^\d+:[A-Za-z0-9_-]{20,}$/.test(customToken))
-            ? `https://api.telegram.org/bot${customToken}`
-            : TELEGRAM_API;
+          const activeToken = (customToken && /^\d+:[A-Za-z0-9_-]{20,}$/.test(customToken)) ? customToken : resolvedBotToken;
+          const apiBase = `https://api.telegram.org/bot${activeToken}`;
           const res = await fetchWithTimeout(`${apiBase}/deleteForumTopic`, {
             method: "POST",
             headers: { "Content-Type": "application/json" },
@@ -1473,7 +1583,7 @@
           if (res.status === 429) {
             const err429 = await res.json().catch(() => ({}));
             const retryAfter = Number(err429?.parameters?.retry_after) || 5;
-            registerAntiSpam429FloodWait(retryAfter, chatId);
+            registerAntiSpam429FloodWait(retryAfter, chatId, activeToken);
             return { ok: false, status: 429, throttled429: true, rateLimited: true, retryAfter, error: `Telegram 429 Rate-Limit (${retryAfter}s)` };
           }
           const json = await res.json().catch(() => ({}));
@@ -1533,7 +1643,7 @@
           if (res.status === 429) {
             const err429 = await res.json().catch(() => ({}));
             const retryAfter = Math.max(1, Number(err429?.parameters?.retry_after || 5));
-            registerAntiSpam429FloodWait(retryAfter, target);
+            registerAntiSpam429FloodWait(retryAfter, target, resolvedBotToken);
             return { ok: false, status: 429, rateLimited: true, retryAfter, error: `Telegram Rate-Limit (${retryAfter}s)` };
           }
           const json = await res.json().catch(() => ({}));
@@ -1586,7 +1696,7 @@
           if (res.status === 429) {
             const err429 = await res.json().catch(() => ({}));
             const retryAfter = Math.max(1, Number(err429?.parameters?.retry_after || 5));
-            registerAntiSpam429FloodWait(retryAfter, tChat);
+            registerAntiSpam429FloodWait(retryAfter, tChat, resolvedBotToken);
             return {
               ok: false,
               status: 429,
@@ -1659,7 +1769,7 @@
             if (res.status === 429) {
               const err429 = await res.json().catch(() => ({}));
               retryAfter = Math.max(retryAfter, Number(err429?.parameters?.retry_after || 5));
-              registerAntiSpam429FloodWait(retryAfter, tChat);
+              registerAntiSpam429FloodWait(retryAfter, tChat, resolvedBotToken);
               rateLimited = true;
               remainingIds.push(...chunk);
               continue;
@@ -1718,7 +1828,7 @@
           if (res.status === 429) {
             const err429 = await res.json().catch(() => ({}));
             const retryAfter = Math.max(1, Number(err429?.parameters?.retry_after || 5));
-            registerAntiSpam429FloodWait(retryAfter, tChat);
+            registerAntiSpam429FloodWait(retryAfter, tChat, resolvedBotToken);
             return { ok: false, status: 429, rateLimited: true, retryAfter, error: `Telegram 429 Rate-Limit (${retryAfter}s)` };
           }
           const json = await res.json().catch(() => ({}));
@@ -1773,7 +1883,7 @@
           if (res.status === 429) {
             const err429 = await res.json().catch(() => ({}));
             const retryAfter = Math.max(1, Number(err429?.parameters?.retry_after || 5));
-            registerAntiSpam429FloodWait(retryAfter, tChat);
+            registerAntiSpam429FloodWait(retryAfter, tChat, resolvedBotToken);
             return { ok: false, status: 429, rateLimited: true, retryAfter, error: `Telegram 429 Rate-Limit (${retryAfter}s)` };
           }
           const json = await res.json().catch(() => ({}));
@@ -1859,7 +1969,7 @@
           if (res.status === 429) {
             const err429 = await res.json().catch(() => ({}));
             const retryAfter = Math.max(1, Number(err429?.parameters?.retry_after || 5));
-            registerAntiSpam429FloodWait(retryAfter, tChat);
+            registerAntiSpam429FloodWait(retryAfter, tChat, resolvedBotToken);
             return { ok: false, status: 429, rateLimited: true, retryAfter, error: `Telegram 429 Rate-Limit (${retryAfter}s)` };
           }
           const json = await res.json().catch(() => ({}));

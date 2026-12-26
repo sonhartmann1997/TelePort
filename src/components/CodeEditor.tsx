@@ -149,7 +149,7 @@ export const CodeEditor: React.FC<CodeEditorProps> = ({
         <div className="flex flex-wrap items-center gap-2">
           {/* Search in current department */}
           <div className="relative flex items-center">
-            <Search className="w-3.5 h-3.5 text-slate-500 absolute left-2.5 pointer-events-none" />
+            <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 pointer-events-none" />
             <input
               type="text"
               value={searchQuery}
@@ -230,7 +230,7 @@ export const CodeEditor: React.FC<CodeEditorProps> = ({
             </p>
           </button>
 
-          <div className="pt-1 pb-0.5 px-1 flex items-center justify-between text-[10px] font-semibold uppercase tracking-wider text-slate-500">
+          <div className="pt-1 pb-0.5 px-1 flex items-center justify-between text-[10px] font-semibold uppercase tracking-wider text-slate-400">
             <span>Worker-Abteilungen (1–{departments.length})</span>
             <span>Zeilen · Größe</span>
           </div>
@@ -260,7 +260,7 @@ export const CodeEditor: React.FC<CodeEditorProps> = ({
                 <p className="text-[10.5px] text-slate-400 mt-1 line-clamp-2 leading-snug">
                   {dept.description}
                 </p>
-                <div className="mt-1.5 flex items-center justify-between text-[10px] text-slate-500 font-mono">
+                <div className="mt-1.5 flex items-center justify-between text-[10px] text-slate-400 font-mono">
                   <span>
                     Zeile {dept.startLineInFull}–{dept.endLineInFull}
                   </span>
@@ -281,7 +281,7 @@ export const CodeEditor: React.FC<CodeEditorProps> = ({
                   <span className="text-xs font-bold text-white">
                     Abteilung {activeDepartment.number}: {activeDepartment.title}
                   </span>
-                  <span className="text-slate-600">·</span>
+                  <span className="text-slate-400">·</span>
                   <span className="text-[11px] font-mono text-sky-400">
                     worker-modules/{activeDepartment.id}.js
                   </span>
@@ -314,7 +314,7 @@ export const CodeEditor: React.FC<CodeEditorProps> = ({
             {/* Line Numbers Gutter */}
             <div
               ref={lineNumbersRef}
-              className="w-14 py-4 bg-slate-950/70 text-slate-600 text-right pr-3 select-none overflow-hidden border-r border-slate-800/80 leading-5 shrink-0"
+              className="w-14 py-4 bg-slate-950/70 text-slate-400 text-right pr-3 select-none overflow-hidden border-r border-slate-800/80 leading-5 shrink-0"
             >
               {Array.from({ length: renderedLineNumbersCount }).map((_, idx) => (
                 <div key={idx}>{startLineOffset + idx + 1}</div>
@@ -352,7 +352,7 @@ export const CodeEditor: React.FC<CodeEditorProps> = ({
                 </span>
               )}
             </div>
-            <div className="text-slate-500 font-mono text-[11px]">
+            <div className="text-slate-400 font-mono text-[11px]">
               {activeDepartment
                 ? `Abteilung ${activeDepartment.number} (${activeDepartment.lineCount.toLocaleString()} Zeilen) · Änderungen fließen direkt in worker.js ein`
                 : `Gesamter worker.js (${totalLines.toLocaleString()} Zeilen)`}

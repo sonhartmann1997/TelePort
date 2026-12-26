@@ -1000,7 +1000,7 @@ export const TestRunnerModal: React.FC<TestRunnerModalProps> = ({
                   type="button"
                   onClick={handleRunZeroMsChain}
                   disabled={!simReady || isDpadRunning || chainSequence.length === 0}
-                  className="flex items-center gap-1.5 px-3 py-1.5 bg-sky-600 hover:bg-sky-500 disabled:bg-slate-800 disabled:text-slate-500 text-white rounded text-xs font-semibold shadow-xs transition-colors"
+                  className="flex items-center gap-1.5 px-3 py-1.5 bg-sky-600 hover:bg-sky-500 disabled:bg-slate-800 disabled:text-slate-400 text-white rounded text-xs font-semibold shadow-xs transition-colors"
                 >
                   <Zap className="w-3.5 h-3.5 fill-current" />
                   <span>0ms-Kette starten ({chainSequence.length})</span>
@@ -1038,7 +1038,7 @@ export const TestRunnerModal: React.FC<TestRunnerModalProps> = ({
                 <div className="flex items-center gap-4">
                   <span className="text-emerald-400 font-semibold">{passCount} Passed</span>
                   {failCount > 0 && <span className="text-rose-400 font-semibold">{failCount} Failed</span>}
-                  <span className="text-slate-500">·</span>
+                  <span className="text-slate-400">·</span>
                   <span className="text-slate-400">{tests.length} Total Cases</span>
                 </div>
                 {dpadReport && (
@@ -1062,7 +1062,7 @@ export const TestRunnerModal: React.FC<TestRunnerModalProps> = ({
                 return (
                   <div
                     key={t.id}
-                    className="p-3 rounded bg-slate-900/60 border border-slate-850 flex items-center justify-between gap-3 text-xs"
+                    className="p-3 rounded bg-slate-900/60 border border-slate-800 flex items-center justify-between gap-3 text-xs"
                   >
                     <div className="flex items-center gap-3">
                       {res ? (
@@ -1101,7 +1101,7 @@ export const TestRunnerModal: React.FC<TestRunnerModalProps> = ({
                       </span>
 
                       {res && (
-                        <span className="text-slate-500 font-mono text-[11px] tabular-nums flex items-center gap-1">
+                        <span className="text-slate-400 font-mono text-[11px] tabular-nums flex items-center gap-1">
                           <Clock className="w-3 h-3" />
                           {res.durationMs}ms
                         </span>
@@ -1110,7 +1110,7 @@ export const TestRunnerModal: React.FC<TestRunnerModalProps> = ({
                       <button
                         type="button"
                         onClick={() => handleDeleteTest(t.id)}
-                        className="text-slate-500 hover:text-rose-400 p-1"
+                        className="text-slate-400 hover:text-rose-400 p-1"
                         title="Delete Test Case"
                       >
                         <Trash2 className="w-3.5 h-3.5" />
@@ -1334,7 +1334,7 @@ export const TestRunnerModal: React.FC<TestRunnerModalProps> = ({
                 {/* Visual Chain Queue */}
                 <div className="flex flex-wrap gap-1 max-h-24 overflow-auto p-2 bg-slate-950/80 border border-slate-800/80 rounded">
                   {chainSequence.length === 0 ? (
-                    <span className="text-[11px] text-slate-500">
+                    <span className="text-[11px] text-slate-400">
                       Kette leer — klicke oben auf Up / Down / Left / Right / Enter / Back oder wähle ein Preset.
                     </span>
                   ) : (
@@ -1346,7 +1346,7 @@ export const TestRunnerModal: React.FC<TestRunnerModalProps> = ({
                         className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-slate-900 hover:bg-rose-950/60 border border-slate-700 hover:border-rose-600 text-[11px] font-mono text-slate-200"
                         title="Klicken zum Entfernen aus der Kette"
                       >
-                        <span className="text-slate-500">{idx + 1}.</span>
+                        <span className="text-slate-400">{idx + 1}.</span>
                         <span className={k === 'Enter' ? 'text-emerald-300' : k === 'Back' ? 'text-amber-300' : 'text-sky-300'}>
                           {k}
                         </span>
@@ -1361,7 +1361,7 @@ export const TestRunnerModal: React.FC<TestRunnerModalProps> = ({
                     <div className="flex items-center gap-2 min-w-0">
                       <span className="text-slate-400 shrink-0">Aktueller Fokus:</span>
                       <span className="font-mono text-sky-300 truncate">{liveFocusSnapshot.label}</span>
-                      <span className="font-mono text-slate-500 truncate">({liveFocusSnapshot.selector})</span>
+                      <span className="font-mono text-slate-400 truncate">({liveFocusSnapshot.selector})</span>
                     </div>
                     <div className="flex items-center gap-2 shrink-0">
                       <span className="px-1.5 py-0.5 rounded bg-slate-900 border border-slate-700 text-slate-300 font-mono">
@@ -1385,7 +1385,7 @@ export const TestRunnerModal: React.FC<TestRunnerModalProps> = ({
               <div className="lg:col-span-5 flex flex-col gap-1.5">
                 <div className="flex items-center justify-between text-[11px] text-slate-400">
                   <span>Live TV-Viewport (1280×720 · Fire TV Mode)</span>
-                  <span className="font-mono text-slate-500">Delay: 0ms</span>
+                  <span className="font-mono text-slate-400">Delay: 0ms</span>
                 </div>
                 <div
                   className={`relative rounded-lg border border-slate-800 bg-black overflow-hidden ${
@@ -1465,21 +1465,21 @@ export const TestRunnerModal: React.FC<TestRunnerModalProps> = ({
                     <div className="text-sm font-mono font-semibold text-white mt-0.5">
                       {dpadReport.totalDurationMs}ms
                     </div>
-                    <div className="text-[10px] text-slate-500">{dpadReport.totalSteps} Events @ 0ms Delay</div>
+                    <div className="text-[10px] text-slate-400">{dpadReport.totalSteps} Events @ 0ms Delay</div>
                   </div>
                   <div className="p-2.5 rounded bg-slate-900/70 border border-slate-800">
                     <div className="text-[10px] uppercase tracking-wide text-slate-400">Ø / Max Latenz</div>
                     <div className="text-sm font-mono font-semibold text-sky-300 mt-0.5">
                       {dpadReport.avgStepLatencyMs}ms / {dpadReport.maxStepLatencyMs}ms
                     </div>
-                    <div className="text-[10px] text-slate-500">pro D-Pad-Schritt</div>
+                    <div className="text-[10px] text-slate-400">pro D-Pad-Schritt</div>
                   </div>
                   <div className="p-2.5 rounded bg-slate-900/70 border border-slate-800">
                     <div className="text-[10px] uppercase tracking-wide text-slate-400">Fokuswechsel</div>
                     <div className="text-sm font-mono font-semibold text-emerald-300 mt-0.5">
                       {dpadReport.focusTransitions} / {dpadReport.totalSteps}
                     </div>
-                    <div className="text-[10px] text-slate-500">{dpadReport.scopeTransitions} Ansichts-Wechsel</div>
+                    <div className="text-[10px] text-slate-400">{dpadReport.scopeTransitions} Ansichts-Wechsel</div>
                   </div>
                   <div className="p-2.5 rounded bg-slate-900/70 border border-slate-800">
                     <div className="text-[10px] uppercase tracking-wide text-slate-400">Sackgassen</div>
@@ -1490,7 +1490,7 @@ export const TestRunnerModal: React.FC<TestRunnerModalProps> = ({
                     >
                       {dpadReport.deadEnds}
                     </div>
-                    <div className="text-[10px] text-slate-500">
+                    <div className="text-[10px] text-slate-400">
                       {dpadReport.deadEnds === 0 ? 'Lückenlos stabil' : 'Fokus verloren!'}
                     </div>
                   </div>
@@ -1503,7 +1503,7 @@ export const TestRunnerModal: React.FC<TestRunnerModalProps> = ({
                     >
                       {dpadReport.totalSteps - dpadReport.missingFocusRings}/{dpadReport.totalSteps}
                     </div>
-                    <div className="text-[10px] text-slate-500">sichtbare Indikatoren</div>
+                    <div className="text-[10px] text-slate-400">sichtbare Indikatoren</div>
                   </div>
                 </div>
 
@@ -1534,7 +1534,7 @@ export const TestRunnerModal: React.FC<TestRunnerModalProps> = ({
                             key={step.stepIndex}
                             className={step.deadEnd ? 'bg-rose-950/35' : 'hover:bg-slate-900/50'}
                           >
-                            <td className="py-1.5 px-2.5 font-mono text-slate-500">{step.stepIndex}</td>
+                            <td className="py-1.5 px-2.5 font-mono text-slate-400">{step.stepIndex}</td>
                             <td className="py-1.5 px-2.5">
                               <span
                                 className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded font-mono ${
@@ -1553,7 +1553,7 @@ export const TestRunnerModal: React.FC<TestRunnerModalProps> = ({
                             </td>
                             <td className="py-1.5 px-2.5 font-mono text-slate-200 max-w-xs truncate">
                               <span className="text-slate-400">{step.beforeFocus?.label || '—'}</span>
-                              <span className="text-slate-600 mx-1">→</span>
+                              <span className="text-slate-400 mx-1">→</span>
                               <span className={step.focusChanged ? 'text-sky-300' : 'text-slate-300'}>
                                 {step.afterFocus?.label || 'NULL'}
                               </span>

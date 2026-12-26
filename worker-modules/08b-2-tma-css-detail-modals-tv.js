@@ -82,12 +82,19 @@
         box-shadow: 0 4px 12px rgba(0, 0, 0, 0.35);
         transition: background-color 0.16s ease, border-color 0.16s ease, color 0.16s ease, transform 0.16s ease, box-shadow 0.16s ease, opacity 0.16s ease;
       }
-      .return-last-detail-chip:hover,
       .return-last-detail-chip.spatial-focus {
         background: rgba(255, 255, 255, 0.18);
         border-color: #38bdf8;
         color: #ffffff;
         transform: translateY(-1px);
+      }
+      @media (hover: hover) {
+        .return-last-detail-chip:hover {
+          background: rgba(255, 255, 255, 0.18);
+          border-color: #38bdf8;
+          color: #ffffff;
+          transform: translateY(-1px);
+        }
       }
       body[data-theme="light"] .return-last-detail-chip {
         background: #e0f2fe;
@@ -95,7 +102,6 @@
         color: #075985;
         box-shadow: 0 2px 8px rgba(17, 20, 24, 0.08);
       }
-      body[data-theme="light"] .return-last-detail-chip:hover,
       body[data-theme="light"] .return-last-detail-chip.spatial-focus {
         background: #0284c7;
         border-color: #0369a1;
@@ -228,12 +234,6 @@
           display: none !important;
         }
       }
-      @media (max-height: 500px) {
-        .detail-sticky-mini-header {
-          min-height: 40px;
-          padding: 4px 14px;
-        }
-      }
       body[data-theme="light"] .detail-sticky-mini-header {
         background: rgba(255, 255, 255, 0.96);
         border-bottom-color: #cbd5e1;
@@ -242,29 +242,45 @@
       body[data-theme="light"] .detail-sticky-mini-title {
         color: #0f172a;
       }
-      body[data-theme="light"] .detail-sticky-mini-actions .detail-btn-glass,
-      body[data-theme="light"] .detail-sticky-mini-actions .detail-version-select {
+      body[data-theme="light"] :is(.detail-sticky-mini-actions .detail-btn-glass, .detail-sticky-mini-actions .detail-version-select) {
         background: #f1f5f9;
         border-color: #cbd5e1;
         color: #0f172a;
         box-shadow: none;
       }
-      body[data-theme="light"] .detail-sticky-mini-actions .detail-btn-glass:hover,
       body[data-theme="light"] .detail-sticky-mini-actions .detail-btn-glass.spatial-focus {
         background: #e0f2fe;
         border-color: #0284c7;
         color: #075985;
+      }
+      @media (hover: hover) {
+        body[data-theme="light"] .return-last-detail-chip:hover {
+          background: #0284c7;
+          border-color: #0369a1;
+          color: #ffffff;
+        }
+        body[data-theme="light"] .detail-sticky-mini-actions .detail-btn-glass:hover {
+          background: #e0f2fe;
+          border-color: #0284c7;
+          color: #075985;
+        }
       }
       body[data-theme="light"] .detail-sticky-mini-actions .detail-btn-glass.saved {
         background: #d1fae5;
         border-color: #10b981;
         color: #065f46;
       }
-      body[data-theme="light"] .detail-sticky-mini-actions .detail-btn-glass.saved:hover,
       body[data-theme="light"] .detail-sticky-mini-actions .detail-btn-glass.saved.spatial-focus {
         background: #a7f3d0;
         border-color: #059669;
         color: #064e3b;
+      }
+      @media (hover: hover) {
+        body[data-theme="light"] .detail-sticky-mini-actions .detail-btn-glass.saved:hover {
+          background: #a7f3d0;
+          border-color: #059669;
+          color: #064e3b;
+        }
       }
       body[data-theme="light"] .detail-sticky-mini-actions .detail-btn-play-white:not(.is-trailer-unavailable) {
         background: #0284c7;
@@ -272,12 +288,12 @@
         color: #ffffff;
         box-shadow: 0 2px 8px rgba(2, 132, 199, 0.25);
       }
-      body[data-theme="light"] .detail-sticky-mini-actions .detail-btn-play-white:not(.is-trailer-unavailable):hover,
-      body[data-theme="light"] .detail-sticky-mini-actions .detail-btn-play-white:not(.is-trailer-unavailable).spatial-focus,
-      body[data-theme="light"] .detail-sticky-mini-actions .detail-btn-play-white:not(.is-trailer-unavailable):focus-visible {
-        background: #0369a1 !important;
-        border-color: #0369a1 !important;
-        color: #ffffff !important;
+      @media (hover: hover) {
+        body[data-theme="light"] .detail-sticky-mini-actions .detail-btn-play-white:not(.is-trailer-unavailable):hover {
+          background: #0369a1 !important;
+          border-color: #0369a1 !important;
+          color: #ffffff !important;
+        }
       }
       /* 1:1 Vorhang-Hülle wie beim Haupt-Hero-Slider (.hero-curtain-shell) */
       .detail-curtain-shell {
@@ -332,20 +348,6 @@
         cursor: pointer;
         transition: opacity 0.18s ease;
       }
-      @media (max-width: 960px) {
-        .detail-hero-stage {
-          min-height: 100vh;
-          min-height: 100dvh;
-          height: 100dvh;
-          padding: calc(var(--sticky-header-height, 54px) + 10px) calc(14px + var(--tg-safe-right, env(safe-area-inset-right, 0px))) calc(12px + var(--tg-safe-bottom, env(safe-area-inset-bottom, 0px))) calc(14px + var(--tg-safe-left, env(safe-area-inset-left, 0px)));
-          border-radius: 0;
-        }
-      }
-      @media (max-height: 500px) {
-        .detail-hero-stage {
-          padding: calc(var(--sticky-header-height, 44px) + 6px) calc(16px + var(--tg-safe-right, env(safe-area-inset-right, 0px))) calc(8px + var(--tg-safe-bottom, env(safe-area-inset-bottom, 0px))) calc(16px + var(--tg-safe-left, env(safe-area-inset-left, 0px))) !important;
-        }
-      }
       body[data-theme="light"] .detail-hero-stage {
         background: #0b0c0f;
         border-bottom: 1px solid rgba(17, 20, 24, 0.14);
@@ -392,7 +394,7 @@
         position: absolute;
         inset: 0;
         z-index: 0;
-        background-image: var(--hero-bg-landscape);
+        background-image: var(--hero-bg-landscape, none);
         background-size: cover;
         background-position: center top;
         background-repeat: no-repeat !important;
@@ -400,18 +402,6 @@
         transform: translate3d(0, var(--detail-parallax-y, 0px), 0);
         backface-visibility: hidden;
         -webkit-backface-visibility: hidden;
-      }
-      @media (orientation: portrait) {
-        .detail-backdrop-layer {
-          background-image:
-            radial-gradient(circle at 50% 42%, rgba(2, 6, 18, 0) 22%, rgba(4, 7, 15, 0.76) 58%, rgba(4, 7, 15, 0.98) 88%),
-            var(--hero-bg-portrait, var(--hero-bg-landscape)),
-            radial-gradient(circle at 50% 42%, rgba(var(--ambi-1, 14, 165, 233), 0.34) 0%, rgba(var(--ambi-2, 37, 99, 235), 0.16) 46%, rgba(4, 7, 15, 0.98) 85%) !important;
-          background-position: center center, center top, center center !important;
-          background-size: 100% 100%, contain, 100% 100% !important;
-          background-repeat: no-repeat, no-repeat, no-repeat !important;
-          background-color: #04070f !important;
-        }
       }
       .detail-backdrop-layer.is-ken-burns-active {
         animation: none !important;
@@ -760,9 +750,13 @@
         pointer-events: none !important;
         transform: translate3d(0, 10px, 0) !important;
       }
-      .detail-cinema-player-dock:hover,
       .detail-cinema-player-dock:focus-within {
         background: linear-gradient(180deg, rgba(6, 10, 20, 0) 0%, rgba(6, 10, 20, 0.42) 26%, rgba(6, 10, 20, 0.92) 60%, #060a14 82%, #060a14 100%);
+      }
+      @media (hover: hover) {
+        .detail-cinema-player-dock:hover {
+          background: linear-gradient(180deg, rgba(6, 10, 20, 0) 0%, rgba(6, 10, 20, 0.42) 26%, rgba(6, 10, 20, 0.92) 60%, #060a14 82%, #060a14 100%);
+        }
       }
       /* Im Pause-Zustand deckt der nahtlose Bodenverlauf auch YouTubes "Weitere Videos"-Karten & Button blickdicht ab – ohne harte Kante! */
       .detail-hero-stage.is-trailer-foreground-mode.is-cinema-paused:not(.is-cinema-ended) .detail-cinema-player-dock,
@@ -838,33 +832,6 @@
         transform: translate3d(0, -10px, 0) !important;
         pointer-events: none !important;
       }
-      .cinema-top-hud-info {
-        min-width: 0;
-        display: flex;
-        flex-direction: column;
-        gap: 2px;
-        pointer-events: none;
-      }
-      .cinema-top-hud-title {
-        font-size: calc(16px * var(--scale-text));
-        font-weight: 800;
-        color: #f8fafc;
-        letter-spacing: 0.01em;
-        white-space: nowrap;
-        overflow: hidden;
-        text-overflow: ellipsis;
-        text-shadow: 0 2px 10px rgba(0, 0, 0, 0.72);
-      }
-      .cinema-top-hud-meta {
-        font-size: calc(12px * var(--scale-text));
-        font-weight: 600;
-        color: rgba(226, 232, 240, 0.84);
-        letter-spacing: 0.02em;
-        white-space: nowrap;
-        overflow: hidden;
-        text-overflow: ellipsis;
-        font-variant-numeric: tabular-nums;
-      }
       .cinema-top-hud-close {
         min-width: 44px;
         min-height: 44px;
@@ -887,9 +854,7 @@
         flex-shrink: 0;
         transition: background 0.18s ease, border-color 0.18s ease, transform 0.18s ease;
       }
-      .cinema-top-hud-close:hover,
-      .cinema-top-hud-close:focus-visible,
-      .cinema-top-hud-close.spatial-focus {
+      .cinema-top-hud-close:is(.spatial-focus, :focus-visible) {
         background: rgba(56, 189, 248, 0.24);
         border-color: rgba(56, 189, 248, 0.72);
         transform: scale(1.04);
@@ -975,19 +940,28 @@
         pointer-events: auto;
         transform: translate3d(-50%, -50%, 0) scale(1) !important;
       }
-      .detail-hero-stage.is-trailer-foreground-mode.is-cinema-paused:not(.is-cinema-ended) .cinema-pause-center-btn:hover,
-      .detail-hero-stage.is-trailer-foreground-mode.is-cinema-paused:not(.is-cinema-ended) .cinema-pause-center-btn:focus-visible,
-      .detail-hero-stage.is-trailer-foreground-mode.is-cinema-paused:not(.is-cinema-ended) .cinema-pause-center-btn.spatial-focus,
-      .hero.is-trailer-foreground-mode.is-cinema-paused:not(.is-cinema-ended) .cinema-pause-center-btn:hover,
-      .hero.is-trailer-foreground-mode.is-cinema-paused:not(.is-cinema-ended) .cinema-pause-center-btn:focus-visible,
-      .hero.is-trailer-foreground-mode.is-cinema-paused:not(.is-cinema-ended) .cinema-pause-center-btn.spatial-focus,
-      .cinema-pause-center-btn:hover,
-      .cinema-pause-center-btn:focus-visible,
-      .cinema-pause-center-btn.spatial-focus {
+      :is(.detail-hero-stage.is-trailer-foreground-mode.is-cinema-paused:not(.is-cinema-ended) .cinema-pause-center-btn, .hero.is-trailer-foreground-mode.is-cinema-paused:not(.is-cinema-ended) .cinema-pause-center-btn):is(.spatial-focus, :focus-visible),
+      .cinema-pause-center-btn:is(.spatial-focus, :focus-visible) {
         border-color: rgba(56, 189, 248, 0.95);
         background: #0f203d;
         transform: translate3d(-50%, -50%, 0) scale(1.06) !important;
         outline: none !important;
+      }
+      @media (hover: hover) {
+        .cinema-top-hud-close:hover {
+          background: rgba(56, 189, 248, 0.24);
+          border-color: rgba(56, 189, 248, 0.72);
+          transform: scale(1.04);
+          outline: none;
+        }
+        .detail-hero-stage.is-trailer-foreground-mode.is-cinema-paused:not(.is-cinema-ended) .cinema-pause-center-btn:hover,
+        .hero.is-trailer-foreground-mode.is-cinema-paused:not(.is-cinema-ended) .cinema-pause-center-btn:hover,
+        .cinema-pause-center-btn:hover {
+          border-color: rgba(56, 189, 248, 0.95);
+          background: #0f203d;
+          transform: translate3d(-50%, -50%, 0) scale(1.06) !important;
+          outline: none !important;
+        }
       }
       .cinema-pause-bottom-curtain {
         position: absolute;
@@ -1056,9 +1030,7 @@
         display: block;
         flex-shrink: 0;
       }
-      .cinema-overlay-btn:hover,
-      .cinema-overlay-btn:focus-visible,
-      .cinema-overlay-btn.spatial-focus {
+      .cinema-overlay-btn:is(.spatial-focus, :focus-visible) {
         background: rgba(56, 189, 248, 0.28);
         border-color: rgba(56, 189, 248, 0.92);
         color: #ffffff;
@@ -1066,26 +1038,30 @@
         box-shadow: 0 0 0 3px rgba(56, 189, 248, 0.92), 0 0 22px rgba(56, 189, 248, 0.45);
         outline: none;
       }
+      @media (hover: hover) {
+        .cinema-overlay-btn:hover {
+          background: rgba(56, 189, 248, 0.28);
+          border-color: rgba(56, 189, 248, 0.92);
+          color: #ffffff;
+          transform: translateY(-1px) scale(1.04);
+          box-shadow: 0 0 0 3px rgba(56, 189, 248, 0.92), 0 0 22px rgba(56, 189, 248, 0.45);
+          outline: none;
+        }
+      }
       .cinema-overlay-btn.is-primary {
         background: #f8fafc;
         border-color: #ffffff;
         color: #060a14;
         box-shadow: 0 10px 28px rgba(0, 0, 0, 0.52);
       }
-      .cinema-overlay-btn.is-primary:hover,
-      .cinema-overlay-btn.is-primary:focus-visible,
-      .cinema-overlay-btn.is-primary.spatial-focus {
+      .cinema-overlay-btn.is-primary:is(.spatial-focus, :focus-visible) {
         background: #e0f2fe;
         border-color: #38bdf8;
         color: #060a14;
         transform: translateY(-1px) scale(1.05);
         box-shadow: 0 0 0 3px rgba(56, 189, 248, 0.95), 0 0 24px rgba(56, 189, 248, 0.55);
       }
-      .cinema-dock-btn.spatial-focus,
-      .cinema-dock-scrubber.spatial-focus,
-      .cinema-vol-step-btn.spatial-focus,
-      .cinema-top-hud-close.spatial-focus,
-      .cinema-pause-center-btn.spatial-focus {
+      :is(.cinema-dock-btn, .cinema-dock-scrubber, .cinema-vol-step-btn, .cinema-top-hud-close, .cinema-pause-center-btn).spatial-focus {
         box-shadow: 0 0 0 3px rgba(56, 189, 248, 0.92), 0 0 18px rgba(56, 189, 248, 0.45) !important;
         border-color: rgba(56, 189, 248, 0.95) !important;
       }
@@ -1139,53 +1115,6 @@
         flex-wrap: wrap;
         gap: 12px;
         margin-top: 6px;
-      }
-      @media (max-width: 640px) {
-        .cinema-top-hud {
-          padding: calc(10px + var(--tg-safe-top, env(safe-area-inset-top, 0px))) calc(12px + var(--tg-safe-right, env(safe-area-inset-right, 0px))) 10px calc(12px + var(--tg-safe-left, env(safe-area-inset-left, 0px)));
-          gap: 10px;
-        }
-        .cinema-top-hud-title {
-          font-size: 14px;
-        }
-        .cinema-start-center-shield,
-        .detail-seek-ripple-badge.is-icon-circle {
-          width: 72px;
-          height: 72px;
-        }
-        .detail-seek-ripple-badge.is-icon-circle svg {
-          width: 28px;
-          height: 28px;
-        }
-        .cinema-pause-center-btn {
-          width: 72px;
-          height: 72px;
-        }
-        .cinema-pause-center-btn svg {
-          width: 28px;
-          height: 28px;
-        }
-        .cinema-pause-bottom-curtain {
-          bottom: calc(92px + var(--tg-safe-bottom, env(safe-area-inset-bottom, 0px)));
-          min-height: 0;
-          padding: 0 calc(12px + var(--tg-safe-right, env(safe-area-inset-right, 0px))) 0 calc(12px + var(--tg-safe-left, env(safe-area-inset-left, 0px)));
-        }
-        .cinema-overlay-btn {
-          min-height: 42px;
-          padding: 0 14px;
-          font-size: 12.5px;
-        }
-      }
-      @media (prefers-reduced-motion: reduce) {
-        .detail-bg-video-frame,
-        .cinema-top-hud,
-        .cinema-start-center-shield,
-        .cinema-start-bottom-shield,
-        .cinema-pause-center-btn,
-        .cinema-pause-bottom-curtain,
-        .cinema-end-overlay {
-          transition-duration: 0.01ms !important;
-        }
       }
       .cinema-dock-btn {
         height: 38px;
@@ -1286,7 +1215,6 @@
         top: 100%;
         height: 16px;
       }
-      .cinema-dock-vol-group:hover .cinema-vol-popover,
       .cinema-dock-vol-group:focus-within .cinema-vol-popover,
       .cinema-dock-vol-group.is-vol-popover-open .cinema-vol-popover {
         opacity: 1;
@@ -1321,7 +1249,6 @@
         height: 15px;
         display: block;
       }
-      .cinema-vol-step-btn:hover,
       .cinema-vol-step-btn.is-step-pulse {
         background: rgba(56, 189, 248, 0.34);
         border-color: #38bdf8;
@@ -1372,9 +1299,6 @@
         transform: translate(-50%, 50%);
         transition: bottom 0.1s ease-out, transform 0.14s ease;
       }
-      .cinema-vol-meter-hit:hover .cinema-vol-meter-thumb {
-        transform: translate(-50%, 50%) scale(1.16);
-      }
       .cinema-vol-kb-hint {
         font-size: 9.5px;
         font-weight: 800;
@@ -1401,13 +1325,43 @@
         font-size: calc(11.5px * var(--scale-text));
         font-variant-numeric: tabular-nums;
       }
-      .cinema-dock-btn:hover,
       .cinema-dock-btn.spatial-focus {
         background: rgba(56, 189, 248, 0.28) !important;
         border-color: #38bdf8 !important;
         color: #ffffff !important;
         box-shadow: 0 0 0 2px rgba(56, 189, 248, 0.36), 0 6px 16px rgba(14, 165, 233, 0.35);
         transform: translateY(-1px);
+      }
+      @media (hover: hover) {
+        .cinema-overlay-btn.is-primary:hover {
+          background: #e0f2fe;
+          border-color: #38bdf8;
+          color: #060a14;
+          transform: translateY(-1px) scale(1.05);
+          box-shadow: 0 0 0 3px rgba(56, 189, 248, 0.95), 0 0 24px rgba(56, 189, 248, 0.55);
+        }
+        .cinema-dock-vol-group:hover .cinema-vol-popover {
+          opacity: 1;
+          visibility: visible;
+          pointer-events: auto;
+          transform: translate3d(-50%, 0, 0) scale(1);
+        }
+        .cinema-vol-step-btn:hover {
+          background: rgba(56, 189, 248, 0.34);
+          border-color: #38bdf8;
+          color: #ffffff;
+          transform: scale(1.08);
+        }
+        .cinema-vol-meter-hit:hover .cinema-vol-meter-thumb {
+          transform: translate(-50%, 50%) scale(1.16);
+        }
+        .cinema-dock-btn:hover {
+          background: rgba(56, 189, 248, 0.28) !important;
+          border-color: #38bdf8 !important;
+          color: #ffffff !important;
+          box-shadow: 0 0 0 2px rgba(56, 189, 248, 0.36), 0 6px 16px rgba(14, 165, 233, 0.35);
+          transform: translateY(-1px);
+        }
       }
       .cinema-dock-btn.is-active-mode {
         background: rgba(255, 255, 255, 0.11);
@@ -1481,11 +1435,16 @@
         margin: 0;
         transition: height 0.15s ease, box-shadow 0.15s ease;
       }
-      .cinema-dock-scrubber:hover,
       .cinema-dock-scrubber:focus,
       .cinema-dock-scrubber.spatial-focus {
         height: 8px;
         box-shadow: 0 0 0 2px rgba(56, 189, 248, 0.42);
+      }
+      @media (hover: hover) {
+        .cinema-dock-scrubber:hover {
+          height: 8px;
+          box-shadow: 0 0 0 2px rgba(56, 189, 248, 0.42);
+        }
       }
       .cinema-dock-scrubber::-webkit-slider-thumb {
         -webkit-appearance: none;
@@ -1499,10 +1458,14 @@
         cursor: pointer;
         transition: transform 0.15s ease;
       }
-      .cinema-dock-scrubber:hover::-webkit-slider-thumb,
       .cinema-dock-scrubber:focus::-webkit-slider-thumb,
       .cinema-dock-scrubber.spatial-focus::-webkit-slider-thumb {
         transform: scale(1.24);
+      }
+      @media (hover: hover) {
+        .cinema-dock-scrubber:hover::-webkit-slider-thumb {
+          transform: scale(1.24);
+        }
       }
       .cinema-dock-scrubber::-moz-range-thumb {
         width: 14px;
@@ -1565,71 +1528,6 @@
           height: 7px;
         }
       }
-      @media (max-width: 640px) {
-        .detail-cinema-player-dock {
-          width: 100%;
-          bottom: 0;
-          min-height: 84px;
-          padding: 22px calc(12px + var(--tg-safe-right, env(safe-area-inset-right, 0px))) calc(12px + var(--tg-safe-bottom, env(safe-area-inset-bottom, 0px))) calc(12px + var(--tg-safe-left, env(safe-area-inset-left, 0px)));
-          gap: 7px;
-          border-radius: 0;
-        }
-        .cinema-dock-controls-row {
-          gap: 6px;
-          min-height: 38px;
-        }
-        .cinema-dock-controls-left,
-        .cinema-dock-controls-right {
-          gap: 5px;
-        }
-        .cinema-dock-brand {
-          display: none;
-        }
-        .cinema-teleport-watermark {
-          right: calc(4px + var(--tg-safe-right, env(safe-area-inset-right, 0px)));
-          bottom: calc(4px + var(--tg-safe-bottom, env(safe-area-inset-bottom, 0px)));
-          min-width: 124px;
-          min-height: 36px;
-          padding: 5px 12px 5px 10px;
-          font-size: 11px;
-        }
-        .cinema-dock-btn {
-          height: 38px;
-          min-width: 38px;
-          padding: 0 9px;
-          font-size: calc(11.5px * var(--scale-text));
-        }
-        #heroCinemaPlayBtn,
-        #heroCinemaRestartBtn,
-        #detailCinemaPlayBtn,
-        #detailCinemaRestartBtn {
-          width: 38px;
-          height: 38px;
-          min-width: 38px;
-          padding: 0;
-        }
-        #heroCinemaMuteBtn,
-        #detailCinemaMuteBtn {
-          height: 38px;
-          min-width: 38px;
-          padding: 0 9px;
-        }
-        .cinema-vol-mini-pct {
-          display: none;
-        }
-        .cinema-dock-btn svg {
-          width: 15px;
-          height: 15px;
-        }
-        .cinema-dock-time {
-          font-size: calc(11px * var(--scale-text));
-          padding-left: 2px;
-        }
-        #heroCinemaModeBtn span,
-        #detailCinemaModeBtn span {
-          display: none;
-        }
-      }
       .detail-kicker-link {
         display: inline-flex;
         align-items: center;
@@ -1647,57 +1545,17 @@
         letter-spacing: 0.3px;
         transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease, transform 0.15s ease, box-shadow 0.15s ease, opacity 0.15s ease;
       }
-      .detail-kicker-link:hover, .detail-kicker-link.spatial-focus {
+      .detail-kicker-link.spatial-focus {
         background: rgba(56, 189, 248, 0.24);
         border-color: #38bdf8;
         color: #ffffff;
         transform: translateY(-1px);
       }
-      .detail-monumental-title {
-        margin: 0;
-        font-size: var(--cinema-title-size);
-        font-weight: 900;
-        line-height: 1.05;
-        letter-spacing: -0.02em;
-        text-transform: uppercase;
-        text-wrap: balance;
-        color: #ffffff;
-        text-shadow: 0 4px 20px rgba(0, 0, 0, 0.92), 0 1px 4px rgba(0, 0, 0, 0.9);
-        cursor: pointer;
-        word-break: break-word;
-      }
-      .detail-monumental-title:hover {
-        color: #38bdf8;
-      }
-      .detail-unboxed-meta {
-        display: flex;
-        align-items: center;
-        flex-wrap: wrap;
-        gap: 7px;
-        font-size: var(--cinema-meta-size);
-        font-weight: 700;
-        font-variant-numeric: tabular-nums;
-        color: #f8fafc;
-        margin-bottom: 4px;
-        text-shadow: 0 2px 8px rgba(0, 0, 0, 0.95);
-      }
-      .detail-meta-rating {
-        color: #fbbf24;
-        font-weight: 900;
-        font-variant-numeric: tabular-nums;
-        display: inline-flex;
-        align-items: center;
-        gap: 4px;
-      }
-      .detail-meta-dot {
-        color: rgba(255, 255, 255, 0.5);
-        user-select: none;
-      }
       .detail-meta-link {
         color: #e2e8f0;
         cursor: pointer;
       }
-      .detail-meta-link:hover, .detail-meta-link.spatial-focus {
+      .detail-meta-link.spatial-focus {
         color: #38bdf8;
         text-decoration: underline;
       }
@@ -1780,19 +1638,12 @@
         box-shadow: 0 6px 20px rgba(0, 0, 0, 0.6);
         transition: transform 0.15s ease, background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease, box-shadow 0.15s ease;
       }
-      .detail-btn-play-white:not(.is-trailer-unavailable):hover,
-      .detail-btn-play-white:not(.is-trailer-unavailable).spatial-focus,
-      .detail-btn-play-white:not(.is-trailer-unavailable):focus-visible {
+      .detail-btn-play-white:not(.is-trailer-unavailable):is(.spatial-focus, :focus-visible) {
         background: #38bdf8;
         color: #090d16;
         border-color: #7dd3fc;
         transform: translateY(-1px) scale(1.03);
         box-shadow: 0 0 0 3px rgba(56, 189, 248, 0.42), 0 8px 22px rgba(0, 0, 0, 0.72);
-      }
-      .detail-version-select-wrap {
-        position: relative;
-        display: inline-flex;
-        align-items: center;
       }
       .detail-version-select {
         appearance: none;
@@ -1807,23 +1658,18 @@
         font-weight: 700;
         cursor: pointer;
         backdrop-filter: blur(12px);
+        -webkit-backdrop-filter: blur(12px);
         max-width: min(360px, 84vw);
         text-overflow: ellipsis;
         white-space: nowrap;
         overflow: hidden;
         transition: border-color 0.15s ease, background 0.15s ease;
       }
-      .detail-version-select:hover, .detail-version-select:focus, .detail-version-select.spatial-focus {
+      .detail-version-select:focus,
+      .detail-version-select.spatial-focus {
         border-color: #38bdf8;
         background: rgba(34, 38, 47, 0.95);
         outline: none;
-      }
-      .detail-version-select-caret {
-        position: absolute;
-        right: 12px;
-        pointer-events: none;
-        font-size: 11px;
-        color: #9ca3af;
       }
       .detail-btn-glass {
         display: inline-flex;
@@ -1844,22 +1690,58 @@
         text-decoration: none;
         transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease, transform 0.15s ease, box-shadow 0.15s ease, opacity 0.15s ease;
       }
-      .detail-btn-glass:hover, .detail-btn-glass.spatial-focus {
+      .detail-btn-glass.spatial-focus {
         background: rgba(34, 38, 47, 0.92);
         border-color: rgba(255, 255, 255, 0.52);
         color: #ffffff;
         transform: translateY(-1px) scale(1.03);
+      }
+      @media (hover: hover) {
+        .detail-kicker-link:hover {
+          background: rgba(56, 189, 248, 0.24);
+          border-color: #38bdf8;
+          color: #ffffff;
+          transform: translateY(-1px);
+        }
+        .detail-meta-link:hover {
+          color: #38bdf8;
+          text-decoration: underline;
+        }
+        .detail-btn-play-white:not(.is-trailer-unavailable):hover {
+          background: #38bdf8;
+          color: #090d16;
+          border-color: #7dd3fc;
+          transform: translateY(-1px) scale(1.03);
+          box-shadow: 0 0 0 3px rgba(56, 189, 248, 0.42), 0 8px 22px rgba(0, 0, 0, 0.72);
+        }
+        .detail-version-select:hover {
+          border-color: #38bdf8;
+          background: rgba(34, 38, 47, 0.95);
+          outline: none;
+        }
+        .detail-btn-glass:hover {
+          background: rgba(34, 38, 47, 0.92);
+          border-color: rgba(255, 255, 255, 0.52);
+          color: #ffffff;
+          transform: translateY(-1px) scale(1.03);
+        }
       }
       .detail-btn-glass.saved {
         background: rgba(16, 185, 129, 0.24);
         border-color: rgba(52, 211, 153, 0.72);
         color: #ecfdf5;
       }
-      .detail-btn-glass.saved:hover,
       .detail-btn-glass.saved.spatial-focus {
         background: rgba(16, 185, 129, 0.38);
         border-color: rgba(52, 211, 153, 0.92);
         color: #ffffff;
+      }
+      @media (hover: hover) {
+        .detail-btn-glass.saved:hover {
+          background: rgba(16, 185, 129, 0.38);
+          border-color: rgba(52, 211, 153, 0.92);
+          color: #ffffff;
+        }
       }
       .detail-btn-glass.teaser-active {
         border-color: rgba(56, 189, 248, 0.68);
@@ -1872,20 +1754,11 @@
         border: 1px solid rgba(255, 255, 255, 0.18) !important;
         box-shadow: 0 4px 14px rgba(0, 0, 0, 0.42);
       }
-      .detail-btn-glass.is-trailer-unavailable:hover,
-      .detail-btn-glass.is-trailer-unavailable.spatial-focus,
-      .detail-btn-glass.is-trailer-unavailable:focus-visible,
-      .detail-btn-play-white.is-trailer-unavailable:hover,
-      .detail-btn-play-white.is-trailer-unavailable.spatial-focus,
-      .detail-btn-play-white.is-trailer-unavailable:focus-visible {
+      :is(.detail-btn-glass.is-trailer-unavailable, .detail-btn-play-white.is-trailer-unavailable):is(.spatial-focus, :focus-visible) {
         background: rgba(34, 38, 47, 0.92) !important;
         color: #ffffff !important;
         border-color: rgba(255, 255, 255, 0.48) !important;
         transform: translateY(-1px) scale(1.03);
-      }
-      .detail-overview-wrap {
-        max-width: min(68ch, 100%);
-        margin-bottom: 10px;
       }
       /* Untere Sektionen im Fullscreen-App-View (Zusatz-Infos, Episoden/Teile, Cast-Karten, Filmreihe & Ähnliche Titel) – 1:1 Vorhang-Übergang & Hauptseiten-Farben */
       .detail-content-body {
@@ -1902,12 +1775,6 @@
         gap: calc(24px * var(--scale-all));
         transform: translate3d(0, var(--detail-body-rubber-y, 0px), 0);
         transition: opacity 0.18s cubic-bezier(0.22, 1, 0.36, 1), transform 0.24s cubic-bezier(0.22, 1, 0.36, 1);
-      }
-      @media (max-height: 500px) {
-        .detail-content-body {
-          padding: calc(var(--sticky-header-height, 44px) + 16px) calc(16px + var(--tg-safe-right, env(safe-area-inset-right, 0px))) calc(40px + var(--tg-safe-bottom, env(safe-area-inset-bottom, 0px))) calc(16px + var(--tg-safe-left, env(safe-area-inset-left, 0px)));
-          gap: 16px;
-        }
       }
       .detail-content-body.is-rubber-dragging {
         transition: opacity 0.32s cubic-bezier(0.22, 1, 0.36, 1), transform 0.05s linear;
@@ -1984,10 +1851,8 @@
         user-select: none;
         white-space: nowrap;
       }
-      body.kb-nav-active .detail-info-focus-box.spatial-focus .detail-focus-box-hint,
-      body[data-device="tv"] .detail-info-focus-box.spatial-focus .detail-focus-box-hint,
-      body.kb-nav-active .detail-info-focus-box.is-focus-group-active .detail-focus-box-hint,
-      body[data-device="tv"] .detail-info-focus-box.is-focus-group-active .detail-focus-box-hint {
+      body.kb-nav-active :is(.detail-info-focus-box.spatial-focus .detail-focus-box-hint, .detail-info-focus-box.is-focus-group-active .detail-focus-box-hint),
+      body[data-device="tv"] :is(.detail-info-focus-box.spatial-focus .detail-focus-box-hint, .detail-info-focus-box.is-focus-group-active .detail-focus-box-hint) {
         display: inline-flex;
       }
       .detail-credits-drawer-panel {
@@ -2120,12 +1985,6 @@
         background: rgba(19, 21, 26, 0.78);
         border: 1px solid rgba(255, 255, 255, 0.08);
       }
-      .detail-credit-sep {
-        color: rgba(156, 163, 175, 0.42);
-        font-size: calc(12px * var(--scale-text));
-        padding: 0 3px;
-        user-select: none;
-      }
       .detail-credit-pill,
       .detail-credit-static {
         display: inline-flex;
@@ -2178,43 +2037,41 @@
         color: #9ca3af;
         font-weight: 600;
       }
-      .detail-credit-pill:hover, .detail-credit-pill.spatial-focus {
+      @media (hover: hover) {
+        .detail-btn-glass.is-trailer-unavailable:hover,
+        .detail-btn-play-white.is-trailer-unavailable:hover {
+          background: rgba(34, 38, 47, 0.92) !important;
+          color: #ffffff !important;
+          border-color: rgba(255, 255, 255, 0.48) !important;
+          transform: translateY(-1px) scale(1.03);
+        }
+        .detail-credit-pill:hover {
+          background: rgba(56, 189, 248, 0.16);
+          border-color: rgba(56, 189, 248, 0.6);
+          color: #38bdf8;
+        }
+      }
+      .detail-credit-pill.spatial-focus {
         background: rgba(56, 189, 248, 0.16);
         border-color: rgba(56, 189, 248, 0.6);
         color: #38bdf8;
-      }
-      .detail-credit-pill.spatial-focus {
         outline: 2px solid #38bdf8 !important;
         outline-offset: 1px !important;
         box-shadow: 0 4px 14px rgba(14, 165, 233, 0.22) !important;
       }
-      .detail-credit-pill.detail-provider-launch-btn:hover,
       .detail-credit-pill.detail-provider-launch-btn.spatial-focus {
         background: rgba(14, 165, 233, 0.24);
         border-color: #38bdf8 !important;
         color: #ffffff;
       }
-      @media (max-width: 640px) {
-        .detail-facts-grid {
-          grid-template-columns: repeat(2, minmax(0, 1fr));
-          gap: 10px 12px;
-        }
-        .detail-fact-cell.is-directors-cell,
-        .detail-fact-cell.is-streaming-cell {
-          grid-column: span 2;
-        }
-        .detail-credit-pill {
-          min-height: 44px;
-          padding: 8px 10px;
-          margin-left: -4px;
-        }
-        .detail-credit-pill.detail-provider-launch-btn {
-          min-height: 44px;
-          padding: 8px 12px;
+      @media (hover: hover) {
+        .detail-credit-pill.detail-provider-launch-btn:hover {
+          background: rgba(14, 165, 233, 0.24);
+          border-color: #38bdf8 !important;
+          color: #ffffff;
         }
       }
-      body[data-theme="light"] .detail-credits-drawer,
-      body[data-theme="light"] .detail-credits-glass-strip {
+      body[data-theme="light"] :is(.detail-credits-drawer, .detail-credits-glass-strip) {
         background: #ffffff;
         border-color: #cbd5e1;
         box-shadow: 0 2px 12px rgba(15, 23, 42, 0.06);
@@ -2223,9 +2080,7 @@
         background: #f8fafc;
         border-bottom-color: #e2e8f0;
       }
-      body[data-theme="light"] .detail-facts-title,
-      body[data-theme="light"] .detail-fact-label,
-      body[data-theme="light"] .detail-credits-launch-label {
+      body[data-theme="light"] :is(.detail-facts-title, .detail-fact-label, .detail-credits-launch-label) {
         color: #475569;
       }
       body[data-theme="light"] .detail-fact-avatar {
@@ -2264,11 +2119,7 @@
       body[data-theme="light"] .detail-credits-launch-row {
         border-top-color: #e2e8f0;
       }
-      body[data-theme="light"] .detail-credit-sep {
-        color: #94a3b8;
-      }
-      body[data-theme="light"] .detail-credit-pill,
-      body[data-theme="light"] .detail-credit-static {
+      body[data-theme="light"] :is(.detail-credit-pill, .detail-credit-static) {
         color: #0f172a;
       }
       body[data-theme="light"] .detail-credit-pill.detail-provider-launch-btn {
@@ -2276,21 +2127,23 @@
         border-color: #cbd5e1;
         color: #0f172a;
       }
-      body[data-theme="light"] .detail-credit-pill b,
-      body[data-theme="light"] .detail-credit-static b {
+      body[data-theme="light"] :is(.detail-credit-pill b, .detail-credit-static b) {
         color: #475569;
       }
-      body[data-theme="light"] .detail-credit-pill:hover,
+      @media (hover: hover) {
+        body[data-theme="light"] .detail-credit-pill:hover {
+          background: #e0f2fe;
+          border-color: #0284c7;
+          color: #0369a1;
+        }
+      }
       body[data-theme="light"] .detail-credit-pill.spatial-focus {
         background: #e0f2fe;
         border-color: #0284c7;
         color: #0369a1;
-      }
-      body[data-theme="light"] .detail-credit-pill.spatial-focus {
         outline: 2px solid #0284c7 !important;
         box-shadow: 0 4px 12px rgba(2, 132, 199, 0.2) !important;
       }
-      body[data-theme="light"] .detail-credit-pill.detail-provider-launch-btn:hover,
       body[data-theme="light"] .detail-credit-pill.detail-provider-launch-btn.spatial-focus {
         background: #e0f2fe;
         border-color: #0284c7 !important;
@@ -2319,11 +2172,6 @@
         display: inline-flex;
         align-items: center;
         gap: 8px;
-      }
-      .detail-header-nav-group {
-        display: inline-flex;
-        align-items: center;
-        gap: 6px;
       }
       .detail-section-heading {
         display: inline-flex;
@@ -2414,18 +2262,6 @@
       .detail-cast-card.spatial-focus .detail-cast-photo {
         transform: scale(1.05);
       }
-      @media (hover: hover) and (pointer: fine) {
-        body:not(.kb-nav-active):not(.touch-nav-active) .detail-cast-card:hover {
-          transform: translateY(-2px);
-          border-color: #38bdf8 !important;
-          outline: 2px solid #38bdf8 !important;
-          outline-offset: -2px !important;
-          box-shadow: inset 0 0 0 1px rgba(56, 189, 248, 0.55), 0 12px 24px rgba(0, 0, 0, 0.82) !important;
-        }
-        body:not(.kb-nav-active):not(.touch-nav-active) .detail-cast-card:hover .detail-cast-photo {
-          transform: scale(1.05);
-        }
-      }
       .detail-cast-info {
         position: absolute;
         inset: auto 0 0 0;
@@ -2487,15 +2323,22 @@
         contain-intrinsic-size: auto 190px;
         transition: transform 0.18s ease, border-color 0.18s ease, box-shadow 0.18s ease;
       }
-      .detail-sim-card.spatial-focus,
-      .detail-sim-card:hover {
-        content-visibility: visible;
+      @media (hover: hover) {
+        body[data-theme="light"] .detail-credit-pill.detail-provider-launch-btn:hover {
+          background: #e0f2fe;
+          border-color: #0284c7 !important;
+          color: #0c4a6e;
+        }
+        .detail-sim-card:hover {
+          content-visibility: visible;
+        }
       }
       .detail-sim-card.is-current-part {
         border-color: #38bdf8;
         box-shadow: 0 0 0 2px rgba(56, 189, 248, 0.45), 0 10px 24px rgba(0, 0, 0, 0.75);
       }
       .detail-sim-card.spatial-focus {
+        content-visibility: visible;
         transform: translateY(-2px);
         border-color: #38bdf8 !important;
         outline: 2px solid #38bdf8 !important;
@@ -2503,6 +2346,16 @@
         box-shadow: inset 0 0 0 1px rgba(56, 189, 248, 0.55), 0 12px 24px rgba(0, 0, 0, 0.82) !important;
       }
       @media (hover: hover) and (pointer: fine) {
+        body:not(.kb-nav-active):not(.touch-nav-active) .detail-cast-card:hover {
+          transform: translateY(-2px);
+          border-color: #38bdf8 !important;
+          outline: 2px solid #38bdf8 !important;
+          outline-offset: -2px !important;
+          box-shadow: inset 0 0 0 1px rgba(56, 189, 248, 0.55), 0 12px 24px rgba(0, 0, 0, 0.82) !important;
+        }
+        body:not(.kb-nav-active):not(.touch-nav-active) .detail-cast-card:hover .detail-cast-photo {
+          transform: scale(1.05);
+        }
         body:not(.kb-nav-active):not(.touch-nav-active) .detail-sim-card:hover {
           transform: translateY(-2px);
           border-color: #38bdf8 !important;
@@ -2581,11 +2434,13 @@
         transition: background 0.16s ease, border-color 0.16s ease, color 0.16s ease, opacity 0.18s ease, transform 0.14s ease, box-shadow 0.16s ease;
         user-select: none;
       }
-      .detail-carousel-side-btn:hover {
-        background: rgba(34, 38, 47, 0.96);
-        border-color: var(--accent-primary);
-        color: #ffffff;
-        box-shadow: 0 8px 20px rgba(0, 0, 0, 0.56);
+      @media (hover: hover) {
+        .detail-carousel-side-btn:hover {
+          background: rgba(34, 38, 47, 0.96);
+          border-color: var(--accent-primary);
+          color: #ffffff;
+          box-shadow: 0 8px 20px rgba(0, 0, 0, 0.56);
+        }
       }
       .detail-carousel-side-btn:active {
         transform: scale(0.97);
@@ -2595,8 +2450,7 @@
         cursor: default;
         pointer-events: none;
       }
-      body[data-theme="light"] .detail-cast-card,
-      body[data-theme="light"] .detail-sim-card {
+      body[data-theme="light"] :is(.detail-cast-card, .detail-sim-card) {
         background: #e2e8f0;
         border-color: rgba(15, 23, 42, 0.14);
         box-shadow: 0 5px 14px rgba(15, 23, 42, 0.12);
@@ -2606,20 +2460,6 @@
         border-color: #cbd5e1;
         color: #0f172a;
         box-shadow: 0 4px 12px rgba(15, 23, 42, 0.08);
-      }
-      body[data-theme="light"] .detail-carousel-side-btn:hover {
-        background: #e0f2fe;
-        border-color: #0284c7;
-        color: #0369a1;
-        box-shadow: 0 6px 16px rgba(2, 132, 199, 0.18);
-      }
-      @media (max-width: 640px) {
-        .detail-carousel-side-btn {
-          flex: 0 0 24px;
-          width: 24px;
-          font-size: 16px;
-          border-radius: 8px;
-        }
       }
       /* Schauspieler- & Regie-Spotlight-Overlay (Mini-Filmografie direkt über der Detailansicht) */
       .person-spotlight-backdrop {
@@ -2739,8 +2579,8 @@
       /* Live-Zoom-Badge (oben rechts bei L2/R2 oder +/-) & Controller-HUD (PlayStation / Xbox) */
       #liveZoomBadgeEl {
         position: fixed;
-        top: calc(var(--sticky-header-height, 54px) + 12px);
-        right: 18px;
+        top: calc(var(--sticky-header-height, 54px) + 12px + var(--tg-safe-top, env(safe-area-inset-top, 0px)));
+        right: calc(18px + var(--tg-safe-right, env(safe-area-inset-right, 0px)));
         z-index: 1650;
         background: rgba(17, 19, 24, 0.94);
         backdrop-filter: blur(16px);
@@ -2769,8 +2609,9 @@
       }
       #controllerHudBar {
         position: fixed;
-        bottom: 12px;
-        right: 14px;
+        bottom: calc(12px + var(--tg-safe-bottom, env(safe-area-inset-bottom, 0px)));
+        right: calc(14px + var(--tg-safe-right, env(safe-area-inset-right, 0px)));
+        max-width: calc(100vw - 28px - var(--tg-safe-left, env(safe-area-inset-left, 0px)) - var(--tg-safe-right, env(safe-area-inset-right, 0px)));
         z-index: 155;
         display: none;
         align-items: center;
@@ -2929,19 +2770,29 @@
         cursor: pointer;
         transition: background 0.14s ease, color 0.14s ease, border-color 0.14s ease;
       }
-      .cfi-hint-btn:hover {
-        background: rgba(56, 189, 248, 0.14);
-        border-color: rgba(56, 189, 248, 0.35);
-        color: #ffffff;
+      @media (hover: hover) {
+        body[data-theme="light"] .detail-carousel-side-btn:hover {
+          background: #e0f2fe;
+          border-color: #0284c7;
+          color: #0369a1;
+          box-shadow: 0 6px 16px rgba(2, 132, 199, 0.18);
+        }
+        .cfi-hint-btn:hover {
+          background: rgba(56, 189, 248, 0.14);
+          border-color: rgba(56, 189, 248, 0.35);
+          color: #ffffff;
+        }
       }
       .cfi-hint-btn.is-static {
         cursor: default;
         opacity: 0.82;
       }
-      .cfi-hint-btn.is-static:hover {
-        background: transparent;
-        border-color: transparent;
-        color: #cbd5e1;
+      @media (hover: hover) {
+        .cfi-hint-btn.is-static:hover {
+          background: transparent;
+          border-color: transparent;
+          color: #cbd5e1;
+        }
       }
       .cfi-hint-btn kbd {
         font-family: inherit;
@@ -2963,41 +2814,6 @@
           max-width: 54vw;
         }
       }
-      @media (max-width: 640px) {
-        .detail-content-body {
-          padding: calc(var(--sticky-header-height, 54px) + 58px) calc(16px + var(--tg-safe-right, env(safe-area-inset-right, 0px))) calc(56px + var(--tg-safe-bottom, env(safe-area-inset-bottom, 0px))) calc(16px + var(--tg-safe-left, env(safe-area-inset-left, 0px)));
-        }
-        #controllerHudBar {
-          display: none !important;
-        }
-        body:not(.kb-nav-active) .catalog-focus-info-bar {
-          display: none !important;
-        }
-      }
-      .ep-icon-btn {
-        padding: 4px 7px !important;
-        font-size: calc(11px * var(--scale-text)) !important;
-        border-radius: 6px;
-        background: rgba(255,255,255,0.04);
-        border: 1px solid rgba(255,255,255,0.1);
-        color: #94a3b8;
-        transition: background-color 0.14s ease, border-color 0.14s ease, color 0.14s ease, transform 0.14s ease, box-shadow 0.14s ease, opacity 0.14s ease;
-      }
-      .ep-icon-btn:hover {
-        background: rgba(255,255,255,0.14);
-        color: #fff;
-      }
-      body[data-theme="light"] .ep-icon-btn {
-        background: #f1f5f9;
-        border-color: #cbd5e1;
-        color: #334155;
-      }
-      body[data-theme="light"] .ep-icon-btn:hover,
-      body[data-theme="light"] .ep-icon-btn.spatial-focus {
-        background: #e2e8f0;
-        border-color: #94a3b8;
-        color: #0f172a;
-      }
       /* Sub-Modal für "Folgen korrigieren" & "Fehler melden" */
       .submodal-backdrop {
         position: fixed;
@@ -3005,6 +2821,7 @@
         z-index: 240;
         background: rgba(2, 6, 23, 0.84);
         backdrop-filter: blur(6px);
+        -webkit-backdrop-filter: blur(6px);
         display: flex;
         align-items: center;
         justify-content: center;
@@ -3024,28 +2841,6 @@
         box-sizing: border-box;
       }
       .modal-body { padding: 14px 18px 20px; }
-      .detail-meta-grid {
-        display: grid;
-        grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
-        gap: 8px;
-        margin: 10px 0;
-        background: rgba(255,255,255,0.03);
-        border: 1px solid rgba(255,255,255,0.08);
-        border-radius: 10px;
-        padding: 10px;
-      }
-      .detail-meta-row {
-        display: flex;
-        flex-direction: column;
-        gap: 4px;
-      }
-      .detail-meta-label {
-        font-size: calc(10.5px * var(--scale-text));
-        font-weight: 800;
-        color: #94a3b8;
-        text-transform: uppercase;
-        letter-spacing: 0.4px;
-      }
       /* Flache Serien-Staffel-Leiste & ruhige Trennlinien-Liste ohne verschachtelte Karten */
       .season-toolbar-row {
         display: flex;
@@ -3078,11 +2873,17 @@
         gap: 5px;
         transition: background-color 0.16s ease, border-color 0.16s ease, color 0.16s ease;
       }
-      .season-tab-btn:hover,
       .season-tab-btn.spatial-focus {
         background: rgba(255, 255, 255, 0.12);
         border-color: var(--accent-primary);
         color: #ffffff;
+      }
+      @media (hover: hover) {
+        .season-tab-btn:hover {
+          background: rgba(255, 255, 255, 0.12);
+          border-color: var(--accent-primary);
+          color: #ffffff;
+        }
       }
       .season-tab-btn.active {
         background: #f3f4f6;
@@ -3094,26 +2895,42 @@
         border-color: #d4d8e0;
         color: #343a46;
       }
-      body[data-theme="light"] .season-tab-btn:not(.active):hover,
       body[data-theme="light"] .season-tab-btn:not(.active).spatial-focus {
         background: #e6e9ef;
         border-color: #98a2b3;
         color: #111418;
       }
+      @media (hover: hover) {
+        body[data-theme="light"] .season-tab-btn:not(.active):hover {
+          background: #e6e9ef;
+          border-color: #98a2b3;
+          color: #111418;
+        }
+      }
       body[data-theme="light"] .season-tab-btn.active,
-      body[data-theme="light"] .season-tab-btn.active:hover,
       body[data-theme="light"] .season-tab-btn.active.spatial-focus {
         background: #111418;
         border-color: #111418;
         color: #ffffff;
       }
+      @media (hover: hover) {
+        body[data-theme="light"] .season-tab-btn.active:hover {
+          background: #111418;
+          border-color: #111418;
+          color: #ffffff;
+        }
+      }
       .season-tab-btn.is-season-unavailable:not(.active) {
         opacity: 0.56;
         border-style: dashed;
       }
-      .season-tab-btn.is-season-unavailable:not(.active):hover,
       .season-tab-btn.is-season-unavailable:not(.active).spatial-focus {
         opacity: 0.88;
+      }
+      @media (hover: hover) {
+        .season-tab-btn.is-season-unavailable:not(.active):hover {
+          opacity: 0.88;
+        }
       }
       .season-unavailable-banner {
         display: flex;
@@ -3133,39 +2950,31 @@
         border-color: #cbd5e1;
         color: #475569;
       }
-      .ep-row {
-        display: flex;
-        flex-direction: column;
-        align-items: stretch;
-        justify-content: center;
-        padding: calc(10px * var(--scale-menu)) calc(8px * var(--scale-menu));
-        background: transparent;
-        content-visibility: auto;
-        contain-intrinsic-size: 0 58px;
-        border-radius: 0;
-        margin-bottom: 0;
-        gap: 2px;
-        border: none;
-        border-bottom: 1px solid rgba(255, 255, 255, 0.07);
-        box-shadow: none;
-        transition: background-color 0.14s ease;
-      }
-      button, .btn, .detail-btn-glass, .detail-btn-play-white, .cinema-dock-btn, .season-tab-btn, .mode-pill, .f-pill, .recent-chip {
+      button, .btn, .detail-btn-glass, .detail-btn-play-white, .cinema-dock-btn, .season-tab-btn, .f-pill, .recent-chip {
         touch-action: manipulation;
         -webkit-tap-highlight-color: transparent;
       }
-      .ep-row:hover,
       .ep-row:focus-within {
         background: rgba(255, 255, 255, 0.035);
         border-radius: 8px;
+      }
+      @media (hover: hover) {
+        .ep-row:hover {
+          background: rgba(255, 255, 255, 0.035);
+          border-radius: 8px;
+        }
       }
       body[data-theme="light"] .ep-row {
         background: transparent;
         border-bottom-color: rgba(17, 20, 24, 0.08);
       }
-      body[data-theme="light"] .ep-row:hover,
       body[data-theme="light"] .ep-row:focus-within {
         background: #f2f4f7;
+      }
+      @media (hover: hover) {
+        body[data-theme="light"] .ep-row:hover {
+          background: #f2f4f7;
+        }
       }
       .ep-row.ep-watched {
         background: transparent;
@@ -3174,29 +2983,42 @@
         opacity: 0.56;
         cursor: default;
       }
-      .ep-row.ep-unavailable:hover,
       .ep-row.ep-unavailable:focus-within {
         background: transparent;
         border-radius: 0;
       }
-      body[data-theme="light"] .ep-row.ep-unavailable:hover,
+      @media (hover: hover) {
+        .ep-row.ep-unavailable:hover {
+          background: transparent;
+          border-radius: 0;
+        }
+      }
       body[data-theme="light"] .ep-row.ep-unavailable:focus-within {
         background: transparent;
+      }
+      @media (hover: hover) {
+        body[data-theme="light"] .ep-row.ep-unavailable:hover {
+          background: transparent;
+        }
       }
       .ep-row.ep-unavailable .ep-title {
         cursor: default;
         color: #94a3b8;
       }
-      .ep-row.ep-unavailable .ep-title:hover,
       .ep-row.ep-unavailable .ep-title.spatial-focus {
         color: #94a3b8;
         background: transparent;
       }
+      @media (hover: hover) {
+        .ep-row.ep-unavailable .ep-title:hover {
+          color: #94a3b8;
+          background: transparent;
+        }
+      }
       .ep-row.ep-unavailable .ep-name-text {
         color: #94a3b8;
       }
-      body[data-theme="light"] .ep-row.ep-unavailable .ep-title,
-      body[data-theme="light"] .ep-row.ep-unavailable .ep-name-text {
+      body[data-theme="light"] :is(.ep-row.ep-unavailable .ep-title, .ep-row.ep-unavailable .ep-name-text) {
         color: #64748b;
       }
       .ep-unavailable-badge {
@@ -3225,6 +3047,8 @@
       }
       body[data-theme="light"] .ep-row.ep-next-up {
         background: rgba(2, 132, 199, 0.06);
+        border-color: rgba(2, 132, 199, 0.32);
+        color: #0f172a;
       }
       .ep-row.ep-autofilled {
         border-left: none;
@@ -3237,15 +3061,6 @@
         width: 100%;
         min-width: 0;
         flex-wrap: nowrap;
-      }
-      @media (max-width: 640px) {
-        .ep-row-top {
-          gap: 8px;
-        }
-        .stream-more-btn,
-        .btn-stream-clean {
-          min-height: 38px;
-        }
       }
       .ep-title {
         font-size: calc(13.5px * var(--scale-text));
@@ -3267,18 +3082,31 @@
       body[data-theme="light"] .ep-title {
         color: #111418;
       }
-      .ep-title.spatial-focus,
-      .ep-title:hover {
+      .ep-title.spatial-focus {
         color: #38bdf8;
         background: rgba(56, 189, 248, 0.10);
       }
-      .ep-title:hover .ep-name-text,
+      @media (hover: hover) {
+        .ep-title:hover {
+          color: #38bdf8;
+          background: rgba(56, 189, 248, 0.10);
+        }
+      }
       .ep-title.spatial-focus .ep-name-text {
         color: #38bdf8;
       }
-      body[data-theme="light"] .ep-title:hover .ep-name-text,
+      @media (hover: hover) {
+        .ep-title:hover .ep-name-text {
+          color: #38bdf8;
+        }
+      }
       body[data-theme="light"] .ep-title.spatial-focus .ep-name-text {
         color: #0284c7;
+      }
+      @media (hover: hover) {
+        body[data-theme="light"] .ep-title:hover .ep-name-text {
+          color: #0284c7;
+        }
       }
       .ep-code-badge {
         display: inline-flex;
@@ -3290,9 +3118,6 @@
         font-variant-numeric: tabular-nums;
         letter-spacing: 0.2px;
         flex-shrink: 0;
-      }
-      body[data-theme="light"] .ep-code-badge {
-        color: #475569;
       }
       .ep-row.ep-next-up .ep-code-badge {
         color: #38bdf8;
@@ -3356,66 +3181,102 @@
         gap: 5px;
         transition: background-color 0.14s ease, border-color 0.14s ease, color 0.14s ease;
       }
-      .btn-stream-clean:hover,
       .btn-stream-clean.spatial-focus {
         background: #0284c7;
         border-color: #38bdf8;
         color: #ffffff;
+      }
+      @media (hover: hover) {
+        .btn-stream-clean:hover {
+          background: #0284c7;
+          border-color: #38bdf8;
+          color: #ffffff;
+        }
       }
       body[data-theme="light"] .btn-stream-clean {
         background: #f2f4f7;
         border-color: #d4d8e0;
         color: #111418;
       }
-      body[data-theme="light"] .btn-stream-clean:hover,
       body[data-theme="light"] .btn-stream-clean.spatial-focus {
         background: #0284c7;
         border-color: #0284c7;
         color: #ffffff;
+      }
+      @media (hover: hover) {
+        body[data-theme="light"] .btn-stream-clean:hover {
+          background: #0284c7;
+          border-color: #0284c7;
+          color: #ffffff;
+        }
       }
       .btn-stream-clean.prerelease {
         background: rgba(245, 158, 11, 0.14);
         border-color: rgba(245, 158, 11, 0.42);
         color: #fde68a;
       }
-      .btn-stream-clean.prerelease:hover,
       .btn-stream-clean.prerelease.spatial-focus {
         background: #d97706;
         border-color: #fbbf24;
         color: #ffffff;
+      }
+      @media (hover: hover) {
+        .btn-stream-clean.prerelease:hover {
+          background: #d97706;
+          border-color: #fbbf24;
+          color: #ffffff;
+        }
       }
       body[data-theme="light"] .btn-stream-clean.prerelease {
         background: #fef3c7;
         border-color: #f59e0b;
         color: #92400e;
       }
-      body[data-theme="light"] .btn-stream-clean.prerelease:hover,
       body[data-theme="light"] .btn-stream-clean.prerelease.spatial-focus {
         background: #d97706;
         border-color: #b45309;
         color: #ffffff;
+      }
+      @media (hover: hover) {
+        body[data-theme="light"] .btn-stream-clean.prerelease:hover {
+          background: #d97706;
+          border-color: #b45309;
+          color: #ffffff;
+        }
       }
       .btn-stream-clean.is-direct-play {
         background: rgba(56, 189, 248, 0.14);
         border-color: rgba(56, 189, 248, 0.38);
         color: #e0f2fe;
       }
-      .btn-stream-clean.is-direct-play:hover,
       .btn-stream-clean.is-direct-play.spatial-focus {
         background: #0284c7;
         border-color: #38bdf8;
         color: #ffffff;
+      }
+      @media (hover: hover) {
+        .btn-stream-clean.is-direct-play:hover {
+          background: #0284c7;
+          border-color: #38bdf8;
+          color: #ffffff;
+        }
       }
       body[data-theme="light"] .btn-stream-clean.is-direct-play {
         background: #e0f2fe;
         border-color: #7dd3fc;
         color: #0369a1;
       }
-      body[data-theme="light"] .btn-stream-clean.is-direct-play:hover,
       body[data-theme="light"] .btn-stream-clean.is-direct-play.spatial-focus {
         background: #0284c7;
         border-color: #0284c7;
         color: #ffffff;
+      }
+      @media (hover: hover) {
+        body[data-theme="light"] .btn-stream-clean.is-direct-play:hover {
+          background: #0284c7;
+          border-color: #0284c7;
+          color: #ffffff;
+        }
       }
       .btn-stream-clean.is-direct-needs-key {
         opacity: 0.78;
@@ -3430,9 +3291,7 @@
         cursor: not-allowed !important;
         opacity: 0.92;
       }
-      body[data-theme="light"] .btn-stream-clean.is-cooldown,
-      body[data-theme="light"] .tp-binge-next-btn.is-cooldown,
-      body[data-theme="light"] .btn-cd-part.is-cooldown {
+      body[data-theme="light"] :is(.btn-stream-clean.is-cooldown, .tp-binge-next-btn.is-cooldown, .btn-cd-part.is-cooldown) {
         background: #fef3c7 !important;
         border-color: #f59e0b !important;
         color: #92400e !important;
@@ -3573,7 +3432,6 @@
         white-space: nowrap;
         transition: background-color 0.14s ease, border-color 0.14s ease;
       }
-      .tp-delivery-confirm-open-btn:hover,
       .tp-delivery-confirm-open-btn.spatial-focus {
         background: #047857;
         border-color: #34d399;
@@ -3591,10 +3449,19 @@
         cursor: pointer;
         opacity: 0.8;
       }
-      .tp-delivery-confirm-close-btn:hover,
       .tp-delivery-confirm-close-btn.spatial-focus {
         opacity: 1;
         background: rgba(255, 255, 255, 0.14);
+      }
+      @media (hover: hover) {
+        .tp-delivery-confirm-open-btn:hover {
+          background: #047857;
+          border-color: #34d399;
+        }
+        .tp-delivery-confirm-close-btn:hover {
+          opacity: 1;
+          background: rgba(255, 255, 255, 0.14);
+        }
       }
       body[data-theme="light"] .tp-delivery-confirm-close-btn {
         background: rgba(0, 0, 0, 0.04);
@@ -3620,18 +3487,23 @@
         overflow: hidden;
         transition: background-color 0.14s ease, border-color 0.14s ease, color 0.14s ease;
       }
-      .tp-binge-next-btn:hover,
       .tp-binge-next-btn.spatial-focus {
         background: #059669;
         border-color: #34d399;
         color: #ffffff;
+      }
+      @media (hover: hover) {
+        .tp-binge-next-btn:hover {
+          background: #059669;
+          border-color: #34d399;
+          color: #ffffff;
+        }
       }
       body[data-theme="light"] .tp-binge-next-btn {
         background: #d1fae5;
         border-color: #34d399;
         color: #065f46;
       }
-      body[data-theme="light"] .tp-binge-next-btn:hover,
       body[data-theme="light"] .tp-binge-next-btn.spatial-focus {
         background: #059669;
         border-color: #047857;
@@ -3647,17 +3519,6 @@
         text-overflow: ellipsis;
         white-space: nowrap;
         min-width: 0;
-      }
-      @media (pointer: coarse) {
-        .tp-delivery-confirm-open-btn,
-        .tp-binge-next-btn {
-          min-height: 44px;
-          padding: 8px 12px;
-        }
-        .tp-delivery-confirm-close-btn {
-          width: 44px;
-          height: 44px;
-        }
       }
       .ep-ghost-btn {
         background: rgba(255, 255, 255, 0.05);
@@ -3680,24 +3541,46 @@
         border-color: rgba(56, 189, 248, 0.35);
         color: #7dd3fc;
       }
-      .ep-ghost-btn.admin-remap-btn:hover,
       .ep-ghost-btn.admin-remap-btn.spatial-focus {
         background: #0284c7;
         border-color: #38bdf8;
         color: #ffffff;
       }
-      .ep-row:hover .ep-ghost-btn,
+      @media (hover: hover) {
+        body[data-theme="light"] .tp-binge-next-btn:hover {
+          background: #059669;
+          border-color: #047857;
+          color: #ffffff;
+        }
+        .ep-ghost-btn.admin-remap-btn:hover {
+          background: #0284c7;
+          border-color: #38bdf8;
+          color: #ffffff;
+        }
+      }
       .ep-row:focus-within .ep-ghost-btn,
-      .ep-ghost-btn:hover,
       .ep-ghost-btn.spatial-focus {
         opacity: 1;
       }
-      .ep-ghost-btn:hover,
+      @media (hover: hover) {
+        .ep-row:hover .ep-ghost-btn,
+        .ep-ghost-btn:hover {
+          opacity: 1;
+        }
+      }
       .ep-ghost-btn.spatial-focus {
         opacity: 1;
         background: rgba(255, 255, 255, 0.14);
         border-color: rgba(255, 255, 255, 0.28);
         color: #ffffff;
+      }
+      @media (hover: hover) {
+        .ep-ghost-btn:hover {
+          opacity: 1;
+          background: rgba(255, 255, 255, 0.14);
+          border-color: rgba(255, 255, 255, 0.28);
+          color: #ffffff;
+        }
       }
       .ep-ghost-btn.saved {
         opacity: 1;
@@ -3711,46 +3594,44 @@
         color: #343a46;
         opacity: 0.94;
       }
-      body[data-theme="light"] .ep-ghost-btn:hover,
       body[data-theme="light"] .ep-ghost-btn.spatial-focus {
         background: #e6e9ef;
         border-color: #98a2b3;
         color: #111418;
+      }
+      @media (hover: hover) {
+        body[data-theme="light"] .ep-ghost-btn:hover {
+          background: #e6e9ef;
+          border-color: #98a2b3;
+          color: #111418;
+        }
       }
       body[data-theme="light"] .ep-ghost-btn.admin-remap-btn {
         background: #e0f2fe;
         border-color: #38bdf8;
         color: #0369a1;
       }
-      body[data-theme="light"] .ep-ghost-btn.admin-remap-btn:hover,
       body[data-theme="light"] .ep-ghost-btn.admin-remap-btn.spatial-focus {
         background: #0284c7;
         border-color: #0284c7;
         color: #ffffff;
+      }
+      @media (hover: hover) {
+        body[data-theme="light"] .ep-ghost-btn.admin-remap-btn:hover {
+          background: #0284c7;
+          border-color: #0284c7;
+          color: #ffffff;
+        }
       }
       body[data-theme="light"] .ep-ghost-btn.saved {
         background: #d1fae5;
         border-color: #10b981;
         color: #065f46;
       }
-      body[data-theme="light"] .ep-ghost-btn.saved:hover,
       body[data-theme="light"] .ep-ghost-btn.saved.spatial-focus {
         background: #a7f3d0;
         border-color: #059669;
         color: #064e3b;
-      }
-      .ep-version-switcher-box {
-        display: inline-flex;
-        gap: 3px;
-        align-items: center;
-        background: rgba(15, 23, 42, 0.65);
-        padding: 2px 4px;
-        border-radius: 7px;
-        border: 1px solid rgba(148, 163, 184, 0.22);
-      }
-      body[data-theme="light"] .ep-version-switcher-box {
-        background: #f1f5f9;
-        border-color: #cbd5e1;
       }
       .ep-quick-search-wrap {
         display: inline-flex;
@@ -3764,22 +3645,6 @@
       body[data-theme="light"] .ep-quick-search-wrap {
         background: #ffffff;
         border-color: #cbd5e1;
-      }
-      .ep-season-send-btn {
-        padding: 5px 10px;
-        font-size: 11.5px;
-        border-color: rgba(56, 189, 248, 0.45);
-        color: #7dd3fc;
-      }
-      body[data-theme="light"] .ep-season-send-btn {
-        background: #e0f2fe;
-        border-color: #38bdf8;
-        color: #075985;
-      }
-      body[data-theme="light"] .ep-season-send-btn:hover {
-        background: #0284c7;
-        border-color: #0369a1;
-        color: #ffffff;
       }
       .ep-story-body-box {
         font-size: 13px;
@@ -3797,20 +3662,14 @@
         border-color: #cbd5e1;
         color: #0f172a;
       }
-      body[data-theme="light"] .ep-name-text,
-      body[data-theme="light"] .inline-marquee-text {
+      body[data-theme="light"] :is(.ep-name-text, .inline-marquee-text) {
         color: #0f172a;
       }
       /* Kino-Titel im Hero-Slider & Detail-Hero bleiben im Light Mode immer strahlend weiß auf dunklem Szenenbild */
       body[data-theme="light"] .hero-title-text,
-      body[data-theme="light"] .detail-monumental-title,
-      body[data-theme="light"] .hero .inline-marquee-text,
-      body[data-theme="light"] .detail-hero-stage .inline-marquee-text {
+      body[data-theme="light"] :is(.hero .inline-marquee-text, .detail-hero-stage .inline-marquee-text) {
         color: #ffffff !important;
         text-shadow: 0 4px 20px rgba(0, 0, 0, 0.92), 0 1px 4px rgba(0, 0, 0, 0.9) !important;
-      }
-      body[data-theme="light"] .detail-monumental-title:hover {
-        color: #7dd3fc !important;
       }
       body[data-theme="light"] .ep-code-badge {
         background: #e0f2fe;
@@ -3824,15 +3683,6 @@
         gap: 8px;
         align-items: stretch;
         margin-bottom: 12px;
-      }
-      @media (max-width: 540px) {
-        .ep-remap-compare-grid {
-          grid-template-columns: 1fr;
-        }
-        .ep-remap-compare-arrow {
-          transform: rotate(90deg);
-          margin: -2px auto;
-        }
       }
       .ep-remap-card {
         padding: 10px 11px;
@@ -3960,9 +3810,9 @@
       .embed-frame { width: 100%; aspect-ratio: 16/9; border: 0; display: block; background: #000; }
       .chip-grid { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 12px; }
       .panel-box { background: #16181f; border: 1px solid rgba(255, 255, 255, 0.09); border-radius: 12px; padding: 14px; margin-bottom: 12px; }
-      .lightbox-backdrop { position: fixed; inset: 0; z-index: 1700; background: rgba(7, 8, 11, 0.95); backdrop-filter: blur(10px); display: flex; flex-direction: column; align-items: center; justify-content: center; padding: calc(14px + var(--tg-safe-top, env(safe-area-inset-top, 0px))) calc(14px + var(--tg-safe-right, env(safe-area-inset-right, 0px))) calc(14px + var(--tg-safe-bottom, env(safe-area-inset-bottom, 0px))) calc(14px + var(--tg-safe-left, env(safe-area-inset-left, 0px))); overflow: hidden; }
+      .lightbox-backdrop { position: fixed; inset: 0; z-index: 1700; background: rgba(7, 8, 11, 0.95); backdrop-filter: blur(10px); -webkit-backdrop-filter: blur(10px); display: flex; flex-direction: column; align-items: center; justify-content: center; padding: calc(14px + var(--tg-safe-top, env(safe-area-inset-top, 0px))) calc(14px + var(--tg-safe-right, env(safe-area-inset-right, 0px))) calc(14px + var(--tg-safe-bottom, env(safe-area-inset-bottom, 0px))) calc(14px + var(--tg-safe-left, env(safe-area-inset-left, 0px))); overflow: hidden; }
       .lightbox-toolbar { position: relative; z-index: 5; display: flex; justify-content: space-between; align-items: center; width: 100%; max-width: 720px; margin-bottom: 12px; gap: 12px; padding: 10px 14px; border-radius: 14px; background: rgba(19, 21, 26, 0.92); border: 1px solid rgba(255, 255, 255, 0.14); box-shadow: 0 8px 24px rgba(0, 0, 0, 0.65); }
-      .lightbox-img { position: relative; z-index: 1; max-width: 96vw; max-height: 78vh; object-fit: contain; border-radius: 10px; box-shadow: 0 14px 44px rgba(0,0,0,0.92); transition: transform 0.22s cubic-bezier(0.16, 1, 0.3, 1); cursor: zoom-in; }
+      .lightbox-img { position: relative; z-index: 1; max-width: 96vw; max-height: 78dvh; object-fit: contain; border-radius: 10px; box-shadow: 0 14px 44px rgba(0,0,0,0.92); transition: transform 0.22s cubic-bezier(0.16, 1, 0.3, 1); cursor: zoom-in; }
       .lightbox-img.zoomed { transform: scale(1.62); cursor: zoom-out; }
       a.link { color: #38bdf8; text-decoration: none; font-weight: 600; }
       body[data-theme="light"] a.link { color: #0284c7; }
@@ -3976,7 +3826,6 @@
         max-width: min(calc(100vw - 20px - var(--tg-safe-left, env(safe-area-inset-left, 0px)) - var(--tg-safe-right, env(safe-area-inset-right, 0px))), 580px);
         text-align: center;
         background: #16181f;
-        backdrop-filter: blur(12px);
         border: 1px solid rgba(255, 255, 255, 0.16);
         color: #f3f4f6;
         padding: 9px 16px;
@@ -4009,7 +3858,14 @@
         cursor: pointer;
         white-space: nowrap;
       }
-      .hud-toast-action-btn:hover { background: #0369a1; }
+      @media (hover: hover) {
+        body[data-theme="light"] .ep-ghost-btn.saved:hover {
+          background: #a7f3d0;
+          border-color: #059669;
+          color: #064e3b;
+        }
+        .hud-toast-action-btn:hover { background: #0369a1; }
+      }
       @keyframes fadeIn { from { opacity: 0; transform: translateY(-4px); } to { opacity: 1; transform: translateY(0); } }
       /* Minimalistischer, textfreier Kino-Portal Boot-Splashscreen in exakten Hauptseiten-Farben */
       #tmaBootSplashscreen {
@@ -4090,104 +3946,30 @@
       body[data-perf="lite"] .tp-portal-glow {
         animation: none !important;
       }
-      @media (prefers-reduced-motion: reduce) {
-        #tmaBootSplashscreen { transition: opacity 0.16s linear; transform: none !important; }
-        .tp-portal-ring-outer,
-        .tp-portal-ring-inner,
-        .tp-portal-core,
-        .tp-portal-glow,
-        .cinema-start-center-shield::after,
-        .detail-seek-ripple-badge.is-loading-pulse,
-        .card-quick-save.quick-save-pop,
-        .ep-name-wrap.is-marquee-overflow .ep-name-text,
-        .inline-marquee-wrap.is-marquee-overflow .inline-marquee-text {
-          animation: none !important;
-          will-change: auto !important;
-        }
-      }
       /* Tastatur-/Controller-Modus aktiv: Am Ende des Stylesheets alle Kind-Elemente (inkl. pointer-events: auto !important) zuverlässig vom Maus-Hover entkoppeln */
-      body.kb-nav-active #appRoot,
-      body.kb-nav-active #appRoot *,
-      body.kb-nav-active header,
-      body.kb-nav-active header *,
-      body.kb-nav-active #filterSidebarDrawer,
-      body.kb-nav-active #filterSidebarDrawer *,
-      body.kb-nav-active #tvQuickJumpElevator,
-      body.kb-nav-active #tvQuickJumpElevator *,
-      body.kb-nav-active #modalRoot,
-      body.kb-nav-active #modalRoot *,
-      body.kb-nav-active #pageJumpModalRoot,
-      body.kb-nav-active #pageJumpModalRoot *,
-      body.kb-nav-active #customDialogRoot,
-      body.kb-nav-active #customDialogRoot *,
-      body.kb-nav-active #personSpotlightOverlayRoot,
-      body.kb-nav-active #personSpotlightOverlayRoot *,
-      body.kb-nav-active #searchGenreDropdownOverlay,
-      body.kb-nav-active #searchGenreDropdownOverlay *,
-      body.kb-nav-active #smartPageIndicatorBtn,
-      body.kb-nav-active #smartPageIndicatorBtn *,
-      body.kb-nav-active #catalogBackToTopFab,
-      body.kb-nav-active #catalogBackToTopFab *,
-      body.kb-nav-active .catalog-edge-trigger-left,
-      body.kb-nav-active .catalog-edge-trigger-left *,
-      body.kb-nav-active .catalog-edge-trigger-right,
-      body.kb-nav-active .catalog-edge-trigger-right * {
+      body.kb-nav-active :is(#appRoot, #appRoot *, #filterSidebarDrawer, #filterSidebarDrawer *, #tvQuickJumpElevator, #tvQuickJumpElevator *, #modalRoot, #modalRoot *, #pageJumpModalRoot, #pageJumpModalRoot *, #customDialogRoot, #customDialogRoot *, #personSpotlightOverlayRoot, #personSpotlightOverlayRoot *, #searchGenreDropdownOverlay, #searchGenreDropdownOverlay *, #smartPageIndicatorBtn, #smartPageIndicatorBtn *, #catalogBackToTopFab, #catalogBackToTopFab *),
+      body.kb-nav-active :is(header, header *),
+      body.kb-nav-active :is(.catalog-edge-trigger-left, .catalog-edge-trigger-left *, .catalog-edge-trigger-right, .catalog-edge-trigger-right *) {
         pointer-events: none !important;
       }
       /* Harmonischer Dual-Kontrast Fokusrahmen (Cinema Sky #38bdf8 mit dunklem Kontrast-Abstand, Light Mode #0284c7 mit weißem Abstand) */
-      body .hero-btn-play.is-trailer-unavailable.spatial-focus,
-      body .hero-btn-play.is-trailer-unavailable:focus-visible,
-      body .detail-btn-play-white.is-trailer-unavailable.spatial-focus,
-      body .detail-btn-play-white.is-trailer-unavailable:focus-visible,
-      body #heroCinemaPlayBtn.spatial-focus,
-      body #heroCinemaPlayBtn:focus-visible,
-      body #detailCinemaPlayBtn.spatial-focus,
-      body #detailCinemaPlayBtn:focus-visible,
+      body :is(.hero-btn-play.is-trailer-unavailable, .detail-btn-play-white.is-trailer-unavailable, .btn.blue, .btn.red, .btn.primary, .btn.active):is(.spatial-focus, :focus-visible),
+      body :is(#heroCinemaPlayBtn, #detailCinemaPlayBtn, #detailTrailerBtn):is(.spatial-focus, :focus-visible),
       body .cinema-pause-center-btn.spatial-focus,
-      body #detailTrailerBtn.spatial-focus,
-      body #detailTrailerBtn:focus-visible,
-      body .cinema-overlay-btn.is-primary.spatial-focus,
-      body .cinema-dock-btn.is-primary.spatial-focus,
-      body .btn.blue.spatial-focus,
-      body .btn.blue:focus-visible,
-      body .btn.red.spatial-focus,
-      body .btn.red:focus-visible,
-      body .btn.primary.spatial-focus,
-      body .btn.primary:focus-visible,
-      body .btn.active.spatial-focus,
-      body .btn.active:focus-visible,
-      body .btn.hero-primary.spatial-focus,
-      body .page-jump-btn.primary.spatial-focus,
-      body .page-jump-btn.active.spatial-focus,
-      body .media-mode-tab.active-movie.spatial-focus,
-      body .media-mode-tab.active-series.spatial-focus {
+      body :is(.cinema-overlay-btn.is-primary, .cinema-dock-btn.is-primary, .page-jump-btn.primary, .page-jump-btn.active, .media-mode-tab.active-movie, .media-mode-tab.active-series).spatial-focus {
         outline: 3px solid #38bdf8 !important;
         outline-offset: 2px !important;
         border-color: #7dd3fc !important;
         box-shadow: 0 0 0 2px #080c14, 0 0 0 5px #38bdf8, 0 6px 20px rgba(0, 0, 0, 0.62) !important;
         z-index: 30;
       }
-      body .media-mode-tab.active-movie.spatial-focus,
-      body .media-mode-tab.active-series.spatial-focus {
+      body :is(.media-mode-tab.active-movie, .media-mode-tab.active-series).spatial-focus {
         outline-offset: -1px !important;
         box-shadow: inset 0 0 0 1px rgba(224, 242, 254, 0.85), 0 0 0 2px #38bdf8 !important;
       }
-      body[data-theme="light"] .hero-btn-play.is-trailer-unavailable.spatial-focus,
-      body[data-theme="light"] .hero-btn-play.is-trailer-unavailable:focus-visible,
-      body[data-theme="light"] .detail-btn-play-white.is-trailer-unavailable.spatial-focus,
-      body[data-theme="light"] .detail-btn-play-white.is-trailer-unavailable:focus-visible,
-      body[data-theme="light"] #detailTrailerBtn.spatial-focus,
-      body[data-theme="light"] #detailTrailerBtn:focus-visible,
-      body[data-theme="light"] .detail-sticky-mini-actions .detail-btn-play-white.spatial-focus,
-      body[data-theme="light"] .detail-sticky-mini-actions .detail-btn-play-white:focus-visible,
-      body[data-theme="light"] .btn.blue.spatial-focus,
-      body[data-theme="light"] .btn.red.spatial-focus,
-      body[data-theme="light"] .btn.primary.spatial-focus,
-      body[data-theme="light"] .btn.active.spatial-focus,
-      body[data-theme="light"] .page-jump-btn.primary.spatial-focus,
-      body[data-theme="light"] .page-jump-btn.active.spatial-focus,
-      body[data-theme="light"] .media-mode-tab.active-movie.spatial-focus,
-      body[data-theme="light"] .media-mode-tab.active-series.spatial-focus {
+      body[data-theme="light"] :is(.hero-btn-play.is-trailer-unavailable, .detail-btn-play-white.is-trailer-unavailable, .detail-sticky-mini-actions .detail-btn-play-white):is(.spatial-focus, :focus-visible),
+      body[data-theme="light"] #detailTrailerBtn:is(.spatial-focus, :focus-visible),
+      body[data-theme="light"] :is(.btn.blue, .btn.red, .btn.primary, .btn.active, .page-jump-btn.primary, .page-jump-btn.active, .media-mode-tab.active-movie, .media-mode-tab.active-series).spatial-focus {
         outline: 3px solid #0284c7 !important;
         outline-offset: 2px !important;
         border-color: #0284c7 !important;
@@ -4199,15 +3981,16 @@
         background: rgba(14, 165, 233, 0.16) !important;
         color: #e0f2fe !important;
       }
-      .detail-btn-tv-cast:hover {
-        background: rgba(14, 165, 233, 0.28) !important;
+      @media (hover: hover) {
+        .detail-btn-tv-cast:hover {
+          background: rgba(14, 165, 233, 0.28) !important;
+        }
       }
       body[data-theme="light"] .detail-btn-tv-cast {
         border-color: #0284c7 !important;
         background: #e0f2fe !important;
         color: #075985 !important;
       }
-      body[data-theme="light"] .detail-btn-tv-cast:hover,
       body[data-theme="light"] .detail-btn-tv-cast.spatial-focus {
         background: #0284c7 !important;
         border-color: #0369a1 !important;
@@ -4286,9 +4069,9 @@
       }
       #tvSofaRemoteDock {
         position: fixed;
-        left: 10px;
-        right: 10px;
-        bottom: max(8px, env(safe-area-inset-bottom, 0px));
+        left: calc(10px + var(--tg-safe-left, env(safe-area-inset-left, 0px)));
+        right: calc(10px + var(--tg-safe-right, env(safe-area-inset-right, 0px)));
+        bottom: max(8px, var(--tg-safe-bottom, env(safe-area-inset-bottom, 0px)));
         z-index: 440;
         display: none;
         align-items: center;
@@ -4379,94 +4162,19 @@
       }
       /* Android TV / Fire TV Lite-GPU Performance-Profil: deaktiviert teure Blur-Ebenen gezielt (ohne Universal-Selektor * für 0ms Style-Recalc!) */
       body[data-device="tv"] header,
-      body[data-device="tv"] .sidebar-drawer,
-      body[data-device="tv"] .sidebar-right-subpanel,
-      body[data-device="tv"] .sidebar-backdrop,
-      body[data-device="tv"] .sidebar-section,
-      body[data-device="tv"] .floating-filter-bar,
-      body[data-device="tv"] .catalog-focus-info-bar,
-      body[data-device="tv"] .catalog-back-to-top-fab,
-      body[data-device="tv"] .catalog-edge-trigger-left,
-      body[data-device="tv"] .catalog-edge-trigger-right,
-      body[data-device="tv"] .modal-backdrop,
-      body[data-device="tv"] .submodal-backdrop,
-      body[data-device="tv"] .lightbox-backdrop,
-      body[data-device="tv"] .elevator-backdrop,
-      body[data-device="tv"] .page-jump-modal-backdrop,
-      body[data-device="tv"] .person-spotlight-backdrop,
-      body[data-device="tv"] .tv-quick-jump-elevator,
-      body[data-device="tv"] #tvSofaRemoteDock,
-      body[data-device="tv"] #controllerHudBar,
-      body[data-device="tv"] #hudToast,
-      body[data-device="tv"] #liveZoomBadgeEl,
-      body[data-device="tv"] #smartPageIndicatorBtn,
-      body[data-device="tv"] .hero-btn-info,
-      body[data-device="tv"] .hero-btn-wishlist,
-      body[data-device="tv"] .hero-circle-arrow,
-      body[data-device="tv"] .hero-scroll-down-hint,
-      body[data-device="tv"] .detail-btn-glass,
-      body[data-device="tv"] .detail-carousel-side-btn,
-      body[data-device="tv"] .detail-cinema-player-dock,
-      body[data-device="tv"] .detail-credits-glass-strip,
-      body[data-device="tv"] .detail-kicker-link,
-      body[data-device="tv"] .detail-seek-ripple-badge,
-      body[data-device="tv"] .detail-sticky-mini-header,
-      body[data-device="tv"] .detail-delivery-popover,
-      body[data-device="tv"] .detail-version-select,
-      body[data-device="tv"] .cinema-dock-btn,
-      body[data-device="tv"] .cinema-end-overlay,
-      body[data-device="tv"] .cinema-overlay-btn,
-      body[data-device="tv"] .cinema-pause-bottom-curtain,
-      body[data-device="tv"] .cinema-top-hud-close,
-      body[data-device="tv"] .cinema-vol-popover,
-      body[data-device="tv"] .expandable-desc-box.is-expanded,
-      body[data-device="tv"] .search-autocomplete-box,
-      body[data-device="tv"] .search-genre-dropdown-overlay,
-      body[data-device="tv"] .season-toolbar-row,
-      body[data-device="tv"] .tp-status-ampel-banner,
-      body[data-device="tv"] .tp-status-ampel-item,
-      body[data-device="tv"] .tp-device-onboarding-card,
-      body[data-device="tv"] .tp-k3-onboard-card,
-      body[data-device="tv"] .tp-vip-empty-state-card,
-      body[data-device="tv"] .tp-overlay-backdrop,
-      body[data-device="tv"] .tp-overlay-card,
-      body[data-device="tv"] .tp-vault-banner,
-      body[data-device="tv"] .tp-antispam-hud-card,
-      body[data-device="tv"] .tp-kb-help-backdrop,
-      body[data-device="tv"] #tpMtprotoLoginModalOverlay,
-      body[data-device="tv"] #tpEmergencyVaultConfigOverlay,
-      body[data-device="tv"] #tpBotNotStartedModal,
-      body[data-device="tv"] #tpVaultOpenBrowserModal,
-      body[data-device="tv"] #tpWebCodecHintOverlay,
-      body[data-device="tv"] #tpV1KeyringModalOverlay,
-      body[data-device="tv"] #manualNoTmdbConfirmModalOverlay,
-      body[data-device="tv"] #tpSecureContextGuardModal {
+      body[data-device="tv"] :is(.sidebar-drawer, .sidebar-right-subpanel, .sidebar-backdrop, .sidebar-section, .floating-filter-bar, .catalog-focus-info-bar, .catalog-edge-trigger-left, .catalog-edge-trigger-right, .modal-backdrop, .submodal-backdrop, .lightbox-backdrop, .elevator-backdrop, .page-jump-modal-backdrop, .person-spotlight-backdrop, .tv-quick-jump-elevator, .hero-btn-info, .hero-btn-wishlist, .hero-circle-arrow, .hero-scroll-down-hint, .detail-btn-glass, .detail-carousel-side-btn, .detail-cinema-player-dock, .detail-credits-glass-strip, .detail-kicker-link, .detail-seek-ripple-badge, .detail-sticky-mini-header, .detail-delivery-popover, .detail-version-select, .cinema-dock-btn, .cinema-end-overlay, .cinema-overlay-btn, .cinema-pause-bottom-curtain, .cinema-top-hud-close, .cinema-vol-popover, .search-autocomplete-box, .search-genre-dropdown-overlay, .season-toolbar-row, .tp-status-ampel-banner, .tp-status-ampel-item, .tp-device-onboarding-card, .tp-k3-onboard-card, .tp-vip-empty-state-card, .tp-overlay-backdrop, .tp-overlay-card, .tp-vault-banner, .tp-antispam-hud-card, .tp-kb-help-backdrop),
+      body[data-device="tv"] :is(#tvSofaRemoteDock, #controllerHudBar, #hudToast, #liveZoomBadgeEl, #smartPageIndicatorBtn, #tpMtprotoLoginModalOverlay, #tpEmergencyVaultConfigOverlay, #tpBotNotStartedModal, #tpVaultOpenBrowserModal, #tpWebCodecHintOverlay, #tpV1KeyringModalOverlay, #manualNoTmdbConfirmModalOverlay, #tpSecureContextGuardModal),
+      body[data-device="tv"] .expandable-desc-box.is-expanded {
         backdrop-filter: none !important;
         -webkit-backdrop-filter: none !important;
       }
       body[data-device="tv"]:not([data-theme="light"]) header,
-      body[data-device="tv"]:not([data-theme="light"]) .sidebar-drawer,
-      body[data-device="tv"]:not([data-theme="light"]) .sidebar-right-subpanel,
-      body[data-device="tv"]:not([data-theme="light"]) .floating-filter-bar,
-      body[data-device="tv"]:not([data-theme="light"]) .catalog-focus-info-bar,
-      body[data-device="tv"]:not([data-theme="light"]) .lightbox-backdrop,
-      body[data-device="tv"]:not([data-theme="light"]) .tv-quick-jump-elevator,
-      body[data-device="tv"]:not([data-theme="light"]) .tv-elevator-subpanel,
-      body[data-device="tv"]:not([data-theme="light"]) #tvSofaRemoteDock,
-      body[data-device="tv"]:not([data-theme="light"]) .tp-status-ampel-banner,
-      body[data-device="tv"]:not([data-theme="light"]) .tp-device-onboarding-card,
-      body[data-device="tv"]:not([data-theme="light"]) .tp-k3-onboard-card,
-      body[data-device="tv"]:not([data-theme="light"]) .tp-overlay-card,
-      body[data-device="tv"]:not([data-theme="light"]) .tp-vault-banner,
-      body[data-device="tv"]:not([data-theme="light"]) .tp-antispam-hud-card,
-      body[data-device="tv"]:not([data-theme="light"]) .search-autocomplete-box,
-      body[data-device="tv"]:not([data-theme="light"]) .search-genre-dropdown-overlay,
-      body[data-device="tv"]:not([data-theme="light"]) .detail-sticky-mini-header {
+      body[data-device="tv"]:not([data-theme="light"]) :is(.sidebar-drawer, .sidebar-right-subpanel, .floating-filter-bar, .catalog-focus-info-bar, .lightbox-backdrop, .tv-quick-jump-elevator, .tv-elevator-subpanel, .tp-status-ampel-banner, .tp-device-onboarding-card, .tp-k3-onboard-card, .tp-overlay-card, .tp-vault-banner, .tp-antispam-hud-card, .search-autocomplete-box, .search-genre-dropdown-overlay, .detail-sticky-mini-header),
+      body[data-device="tv"]:not([data-theme="light"]) #tvSofaRemoteDock {
         background-color: rgba(19, 21, 26, 0.98);
         box-shadow: none !important;
       }
-      body[data-device="tv"] .modal-backdrop,
-      body[data-device="tv"] .tp-overlay-backdrop,
+      body[data-device="tv"] :is(.modal-backdrop, .tp-overlay-backdrop),
       body[data-device="tv"] #manualNoTmdbConfirmModalOverlay {
         background-color: rgba(11, 12, 15, 0.94) !important;
       }
@@ -4475,67 +4183,19 @@
         background-color: rgba(15, 23, 42, 0.72) !important;
       }
       body[data-device="tv"][data-theme="light"] header,
-      body[data-device="tv"][data-theme="light"] .sidebar-drawer,
-      body[data-device="tv"][data-theme="light"] .sidebar-right-subpanel,
-      body[data-device="tv"][data-theme="light"] .floating-filter-bar,
-      body[data-device="tv"][data-theme="light"] .catalog-focus-info-bar,
-      body[data-device="tv"][data-theme="light"] .tv-quick-jump-elevator,
-      body[data-device="tv"][data-theme="light"] .tv-elevator-subpanel,
-      body[data-device="tv"][data-theme="light"] #tvSofaRemoteDock,
-      body[data-device="tv"][data-theme="light"] .tp-status-ampel-banner,
-      body[data-device="tv"][data-theme="light"] .tp-device-onboarding-card,
-      body[data-device="tv"][data-theme="light"] .tp-k3-onboard-card,
-      body[data-device="tv"][data-theme="light"] .tp-overlay-card,
-      body[data-device="tv"][data-theme="light"] .tp-vault-banner,
-      body[data-device="tv"][data-theme="light"] .tp-antispam-hud-card,
-      body[data-device="tv"][data-theme="light"] .search-autocomplete-box,
-      body[data-device="tv"][data-theme="light"] .search-genre-dropdown-overlay,
-      body[data-device="tv"][data-theme="light"] .detail-sticky-mini-header {
+      body[data-device="tv"][data-theme="light"] :is(.sidebar-drawer, .sidebar-right-subpanel, .floating-filter-bar, .catalog-focus-info-bar, .tv-quick-jump-elevator, .tv-elevator-subpanel, .tp-status-ampel-banner, .tp-device-onboarding-card, .tp-k3-onboard-card, .tp-overlay-card, .tp-vault-banner, .tp-antispam-hud-card, .search-autocomplete-box, .search-genre-dropdown-overlay, .detail-sticky-mini-header),
+      body[data-device="tv"][data-theme="light"] #tvSofaRemoteDock {
         background-color: rgba(255, 255, 255, 0.98);
         box-shadow: none !important;
       }
-      body[data-device="tv"] .sidebar-drawer,
-      body[data-device="tv"] .sidebar-right-subpanel,
-      body[data-device="tv"] .sidebar-backdrop,
-      body[data-device="tv"] .direct-filter-card,
-      body[data-device="tv"] .df-btn,
-      body[data-device="tv"] .genre-overlay-chip,
-      body[data-device="tv"] .worlds-portal-tray,
-      body[data-device="tv"] .world-portal-card,
-      body[data-device="tv"] .tv-quick-jump-elevator,
-      body[data-device="tv"] .tv-elevator-subpanel,
-      body[data-device="tv"] .elevator-backdrop,
-      body[data-device="tv"] .tp-status-ampel-banner,
-      body[data-device="tv"] .tp-device-onboarding-card,
-      body[data-device="tv"] .tp-k3-onboard-card,
-      body[data-device="tv"] .tp-k3-primary-btn,
-      body[data-device="tv"] .tp-k3-secondary-btn,
-      body[data-device="tv"] .tp-k3-util-btn,
-      body[data-device="tv"] .tp-onboard-step,
-      body[data-device="tv"] .tp-overlay-card,
-      body[data-device="tv"] .tp-admin-primary-tab,
-      body[data-device="tv"] .search-autocomplete-box,
-      body[data-device="tv"] .search-genre-dropdown-overlay,
-      body[data-device="tv"] .ac-item,
-      body[data-device="tv"] .detail-sticky-mini-header,
-      body[data-device="tv"] .detail-delivery-popover,
-      body[data-device="tv"] .person-spotlight-backdrop,
-      body[data-device="tv"] .person-spotlight-card,
-      body[data-device="tv"] .submodal-backdrop,
-      body[data-device="tv"] .submodal-box,
-      body[data-device="tv"] .ep-row {
+      body[data-device="tv"] :is(.sidebar-drawer, .sidebar-right-subpanel, .sidebar-backdrop, .direct-filter-card, .df-btn, .genre-overlay-chip, .worlds-portal-tray, .world-portal-card, .tv-quick-jump-elevator, .tv-elevator-subpanel, .elevator-backdrop, .tp-status-ampel-banner, .tp-device-onboarding-card, .tp-k3-onboard-card, .tp-k3-primary-btn, .tp-k3-secondary-btn, .tp-k3-util-btn, .tp-onboard-step, .tp-overlay-card, .tp-admin-primary-tab, .search-autocomplete-box, .search-genre-dropdown-overlay, .ac-item, .detail-sticky-mini-header, .detail-delivery-popover, .person-spotlight-backdrop, .person-spotlight-card, .submodal-backdrop, .submodal-box, .ep-row) {
         transition: none !important;
         animation: none !important;
       }
-      body[data-device="tv"] .detail-delivery-popover,
-      body[data-device="tv"] .person-spotlight-card,
-      body[data-device="tv"] .person-spotlight-avatar,
-      body[data-device="tv"] .submodal-box {
+      body[data-device="tv"] :is(.detail-delivery-popover, .person-spotlight-card, .person-spotlight-avatar, .submodal-box) {
         box-shadow: none !important;
       }
-      body[data-device="tv"] .search-autocomplete-box,
-      body[data-device="tv"] .search-genre-dropdown-overlay,
-      body[data-device="tv"] .ep-row {
+      body[data-device="tv"] :is(.search-autocomplete-box, .search-genre-dropdown-overlay, .ep-row) {
         contain: layout style;
       }
       body[data-device="tv"] .ac-item.spatial-focus,
@@ -4561,19 +4221,26 @@
         animation: none !important;
         transition: none !important;
       }
-      body[data-device="tv"] .grid .card,
-      body[data-device="tv"] .carousel .card {
+      body[data-device="tv"] :is(.grid .card, .carousel .card) {
         content-visibility: auto;
         contain: layout style;
         contain-intrinsic-size: auto 220px;
       }
       /* Niemals content-visibility oder z-index beim Fokuswechsel umschalten (verhindert sofortigen Layout-Reflow auf Fire TV / Android TV!) */
-      body[data-device="tv"] .grid .card.spatial-focus,
-      body[data-device="tv"] .grid .card:hover,
-      body[data-device="tv"] .carousel .card.spatial-focus,
-      body[data-device="tv"] .carousel .card:hover {
+      body[data-device="tv"] :is(.grid .card, .carousel .card).spatial-focus {
         content-visibility: auto !important;
         z-index: auto !important;
+      }
+      @media (hover: hover) {
+        body[data-theme="light"] .detail-btn-tv-cast:hover {
+          background: #0284c7 !important;
+          border-color: #0369a1 !important;
+          color: #ffffff !important;
+        }
+        body[data-device="tv"] :is(.grid .card, .carousel .card):hover {
+          content-visibility: auto !important;
+          z-index: auto !important;
+        }
       }
       body[data-device="tv"] .card-poster-wrap {
         background: var(--card, #1a1d24) !important;
@@ -4594,32 +4261,17 @@
       body[data-device="tv"] .card.spatial-focus .card-poster-wrap img {
         transform: none !important;
       }
-      body[data-device="tv"] .btn,
-      body[data-device="tv"] .f-pill,
-      body[data-device="tv"] .sidebar-menu-row,
-      body[data-device="tv"] .tv-elevator-btn,
-      body[data-device="tv"] .hero-btn-play,
-      body[data-device="tv"] .hero-btn-info,
-      body[data-device="tv"] .hero-btn-wishlist,
-      body[data-device="tv"] .hero-dot,
-      body[data-device="tv"] .hero-circle-arrow,
-      body[data-device="tv"] .media-mode-tab {
+      body[data-device="tv"] :is(.btn, .f-pill, .sidebar-menu-row, .tv-elevator-btn, .hero-btn-play, .hero-btn-info, .hero-btn-wishlist, .hero-dot, .hero-circle-arrow, .media-mode-tab) {
         transition: none !important;
       }
-      body[data-device="tv"] .hero-title-logo,
       body[data-device="tv"] .hero-title {
         filter: none !important;
       }
-      body[data-device="tv"] .hero-curtain-shell,
-      body[data-device="tv"] #heroBannerSlot + .section,
-      body[data-device="tv"] .hero-scroll-dim-overlay,
-      body[data-device="tv"] .hero-backdrop-layer,
-      body[data-device="tv"] .hero-inner,
-      body[data-device="tv"] .detail-backdrop-layer {
+      body[data-device="tv"] :is(.hero-curtain-shell, .hero-scroll-dim-overlay, .hero-backdrop-layer, .hero-inner, .detail-backdrop-layer),
+      body[data-device="tv"] #heroBannerSlot + .section {
         will-change: auto !important;
       }
-      body[data-device="tv"] .hero-curtain-shell,
-      body[data-device="tv"] .detail-curtain-shell {
+      body[data-device="tv"] :is(.hero-curtain-shell, .detail-curtain-shell) {
         transition: none !important;
       }
       body[data-device="tv"] #heroBannerSlot + .section {
@@ -4633,18 +4285,15 @@
       body[data-device="tv"] .hero-scroll-down-chevron {
         animation: none !important;
       }
-      body[data-device="tv"] .detail-cast-track,
-      body[data-device="tv"] .detail-similar-track {
+      body[data-device="tv"] :is(.detail-cast-track, .detail-similar-track) {
         scroll-behavior: auto !important;
       }
-      body[data-device="tv"] .detail-cast-card,
-      body[data-device="tv"] .detail-sim-card {
+      body[data-device="tv"] :is(.detail-cast-card, .detail-sim-card) {
         box-shadow: none !important;
         transition: none !important;
         transform: none !important;
       }
-      body[data-device="tv"] .detail-cast-card.spatial-focus,
-      body[data-device="tv"] .detail-sim-card.spatial-focus {
+      body[data-device="tv"] :is(.detail-cast-card, .detail-sim-card).spatial-focus {
         content-visibility: auto !important;
         box-shadow: none !important;
         transform: none !important;
@@ -4657,6 +4306,19 @@
         transform: none !important;
       }
       .ep-row {
+        display: flex;
+        flex-direction: column;
+        align-items: stretch;
+        justify-content: center;
+        padding: calc(10px * var(--scale-menu)) calc(8px * var(--scale-menu));
+        background: transparent;
+        border-radius: 0;
+        margin-bottom: 0;
+        gap: 2px;
+        border: none;
+        border-bottom: 1px solid rgba(255, 255, 255, 0.07);
+        box-shadow: none;
+        transition: background-color 0.14s ease;
         content-visibility: auto;
         contain-intrinsic-size: auto 74px;
       }
@@ -4669,44 +4331,22 @@
         transform: none !important;
       }
       /* TV-GPU-Lite (60fps auf Mi Box / Fire TV): Teure Blend-Ebenen, Detail-Schatten & Transitions abschalten */
-      body[data-device="tv"] .detail-ambilight-glow,
-      body[data-device="tv"] .detail-scroll-dim-overlay {
+      body[data-device="tv"] :is(.detail-ambilight-glow, .detail-scroll-dim-overlay) {
         display: none !important;
       }
       body[data-device="tv"] .modal-backdrop,
-      body[data-device="tv"] .detail-morph-enter .detail-hero-content,
-      body[data-device="tv"] .detail-morph-enter .detail-content-body {
+      body[data-device="tv"] :is(.detail-morph-enter .detail-hero-content, .detail-morph-enter .detail-content-body) {
         animation: none !important;
       }
-      body[data-device="tv"] .detail-hero-stage,
-      body[data-device="tv"] .detail-hero-stage .hero-inner,
-      body[data-device="tv"] .detail-content-body,
-      body[data-device="tv"] .detail-sticky-mini-header,
-      body[data-device="tv"] .detail-stage-transitioning .detail-hero-stage,
-      body[data-device="tv"] .detail-stage-transitioning .detail-content-body {
+      body[data-device="tv"] :is(.detail-hero-stage, .detail-content-body, .detail-sticky-mini-header),
+      body[data-device="tv"] :is(.detail-hero-stage .hero-inner, .detail-stage-transitioning .detail-hero-stage, .detail-stage-transitioning .detail-content-body) {
         transition: none !important;
         transform: none !important;
       }
       body[data-device="tv"] .detail-sticky-mini-header {
         box-shadow: none !important;
       }
-      body[data-device="tv"] .detail-btn-play-white,
-      body[data-device="tv"] .detail-btn-glass,
-      body[data-device="tv"] .detail-kicker-link,
-      body[data-device="tv"] .detail-meta-link,
-      body[data-device="tv"] .detail-meta-studio,
-      body[data-device="tv"] .detail-version-select,
-      body[data-device="tv"] .detail-credit-pill,
-      body[data-device="tv"] .detail-info-focus-box,
-      body[data-device="tv"] .expandable-desc-box,
-      body[data-device="tv"] .season-tab-btn,
-      body[data-device="tv"] .season-options-toggle-btn,
-      body[data-device="tv"] .btn-stream-clean,
-      body[data-device="tv"] .stream-more-btn,
-      body[data-device="tv"] .ep-ghost-btn,
-      body[data-device="tv"] .tp-delivery-confirm-open-btn,
-      body[data-device="tv"] .tp-binge-next-btn,
-      body[data-device="tv"] .tp-delivery-confirm-close-btn {
+      body[data-device="tv"] :is(.detail-btn-play-white, .detail-btn-glass, .detail-kicker-link, .detail-meta-link, .detail-meta-studio, .detail-version-select, .detail-credit-pill, .detail-info-focus-box, .expandable-desc-box, .season-tab-btn, .season-options-toggle-btn, .btn-stream-clean, .stream-more-btn, .ep-ghost-btn, .tp-delivery-confirm-open-btn, .tp-binge-next-btn, .tp-delivery-confirm-close-btn) {
         transition: none !important;
         box-shadow: none !important;
       }
@@ -4715,22 +4355,19 @@
         opacity: 0.78 !important;
         outline-color: #ffffff !important;
       }
-      body[data-device="tv"] .hero-btn-play:hover,
-      body[data-device="tv"] .hero-btn-play.spatial-focus,
-      body[data-device="tv"] .hero-btn-info:hover,
-      body[data-device="tv"] .hero-btn-info.spatial-focus,
-      body[data-device="tv"] .hero-btn-wishlist:hover,
-      body[data-device="tv"] .hero-btn-wishlist.spatial-focus,
-      body[data-device="tv"] .detail-btn-play-white:hover,
-      body[data-device="tv"] .detail-btn-play-white.spatial-focus,
-      body[data-device="tv"] .detail-btn-glass:hover,
-      body[data-device="tv"] .detail-btn-glass.spatial-focus,
-      body[data-device="tv"] .detail-kicker-link:hover,
-      body[data-device="tv"] .detail-kicker-link.spatial-focus {
+      body[data-device="tv"] :is(.hero-btn-play, .hero-btn-info, .hero-btn-wishlist, .detail-btn-play-white, .detail-btn-glass, .detail-kicker-link).spatial-focus {
         transform: none !important;
         box-shadow: none !important;
         outline: 3px solid var(--tp-focus-ring, #38bdf8) !important;
         outline-offset: 2px !important;
+      }
+      @media (hover: hover) {
+        body[data-device="tv"] :is(.hero-btn-play, .hero-btn-info, .hero-btn-wishlist, .detail-btn-play-white, .detail-btn-glass, .detail-kicker-link):hover {
+          transform: none !important;
+          box-shadow: none !important;
+          outline: 3px solid var(--tp-focus-ring, #38bdf8) !important;
+          outline-offset: 2px !important;
+        }
       }
       body[data-device="tv"] .detail-section-heading::before {
         box-shadow: none !important;
@@ -4743,13 +4380,10 @@
       body[data-device="tv"]:not([data-theme="light"]) .floating-filter-bar {
         background: rgba(8, 13, 24, 0.94);
       }
-      body[data-device="tv"]:not([data-theme="light"]) .sidebar-drawer,
-      body[data-device="tv"]:not([data-theme="light"]) .tv-quick-jump-elevator {
+      body[data-device="tv"]:not([data-theme="light"]) :is(.sidebar-drawer, .tv-quick-jump-elevator) {
         background: rgba(10, 16, 30, 0.97);
       }
-      body[data-device="tv"]:not([data-theme="light"]) .sidebar-backdrop,
-      body[data-device="tv"]:not([data-theme="light"]) .elevator-backdrop,
-      body[data-device="tv"]:not([data-theme="light"]) .submodal-backdrop {
+      body[data-device="tv"]:not([data-theme="light"]) :is(.sidebar-backdrop, .elevator-backdrop, .submodal-backdrop) {
         background: rgba(2, 6, 18, 0.84);
       }
       body[data-device="tv"] .hero-btn-info,
@@ -4761,25 +4395,8 @@
         will-change: auto;
       }
       /* Klarer Fokusrahmen für neu per Tastatur/TV erreichbare Detail-, Episoden- & Ziel-Buttons (Desktop + Mobile-Tastatur) */
-      .btn-action-glass.spatial-focus,
-      .btn-tool-quiet.spatial-focus,
-      .btn-cd-part.spatial-focus,
-      .delivery-pill-btn.spatial-focus,
-      .tp-delivery-confirm-open-btn.spatial-focus,
-      .tp-binge-next-btn.spatial-focus,
-      .tp-delivery-confirm-close-btn.spatial-focus,
-      .tma-input.spatial-focus,
-      .tma-select.spatial-focus,
-      .tma-textarea.spatial-focus,
-      .backup-select.spatial-focus,
-      .inp.spatial-focus,
-      #seasonEpQuickSearchInp.spatial-focus,
-      #seasonEpQuickSearchClearBtn.spatial-focus,
-      #worldsSearchClearBtn.spatial-focus,
-      #wishlistSearchClearBtn.spatial-focus,
-      .rm-year-clear-btn.spatial-focus,
-      .detail-meta-studio.spatial-focus,
-      .person-spotlight-bio.spatial-focus {
+      :is(.btn-action-glass, .btn-tool-quiet, .btn-cd-part, .delivery-pill-btn, .tp-delivery-confirm-open-btn, .tp-binge-next-btn, .tp-delivery-confirm-close-btn, .tma-input, .tma-select, .tma-textarea, .backup-select, .inp, .rm-year-clear-btn, .detail-meta-studio, .person-spotlight-bio).spatial-focus,
+      :is(#seasonEpQuickSearchInp, #seasonEpQuickSearchClearBtn, #worldsSearchClearBtn, #wishlistSearchClearBtn).spatial-focus {
         outline: 2.5px solid #38bdf8 !important;
         outline-offset: 2px !important;
       }
@@ -4788,22 +4405,20 @@
         border-radius: 10px !important;
       }
       body[data-device="tv"] header .search-bar.has-spatial-input-focus,
-      body[data-device="tv"] header .search-bar:has(#searchInput.spatial-focus),
-      body[data-device="tv"] header .search-bar:has(#searchInput:focus) {
+      body[data-device="tv"] header :is(.search-bar:has(#searchInput:is(.spatial-focus, :focus-visible)), .search-bar:has(#searchInput:focus)) {
         border-color: #38bdf8 !important;
         outline: 2.5px solid #38bdf8 !important;
         outline-offset: 1px !important;
         background: rgba(19, 21, 26, 0.98) !important;
       }
       body[data-device="tv"][data-theme="light"] header .search-bar.has-spatial-input-focus,
-      body[data-device="tv"][data-theme="light"] header .search-bar:has(#searchInput.spatial-focus),
-      body[data-device="tv"][data-theme="light"] header .search-bar:has(#searchInput:focus) {
+      body[data-device="tv"][data-theme="light"] header :is(.search-bar:has(#searchInput:is(.spatial-focus, :focus-visible)), .search-bar:has(#searchInput:focus)) {
         border-color: #0284c7 !important;
         outline: 2.5px solid #0284c7 !important;
         outline-offset: 1px !important;
         background: #ffffff !important;
       }
-      body[data-device="tv"] header #searchInput.spatial-focus,
+      body[data-device="tv"] header #searchInput:is(.spatial-focus, :focus-visible),
       body[data-device="tv"] header .search-input-wrap.has-spatial-input-focus {
         outline: 2.5px solid #38bdf8 !important;
         outline-offset: -2px !important;
@@ -4811,92 +4426,33 @@
         background: rgba(14, 165, 233, 0.22) !important;
         border-radius: 7px !important;
       }
-      body[data-device="tv"] header #searchInput:focus {
+      body[data-device="tv"] header #searchInput:focus:not(:focus-visible) {
         outline: none !important;
       }
-      body[data-device="tv"] header .search-genre-trigger-btn.spatial-focus,
-      body[data-device="tv"] header .search-submit-btn.spatial-focus,
-      body[data-device="tv"] header .search-clear-btn.spatial-focus {
-        outline: none !important;
+      body[data-device="tv"] header :is(.search-scope-select, .search-genre-trigger-btn, .search-submit-btn, .search-clear-btn):is(.spatial-focus, :focus-visible) {
+        outline: 2px solid #38bdf8 !important;
+        outline-offset: -2px !important;
         border-radius: 7px !important;
         box-shadow: inset 0 0 0 2px #38bdf8 !important;
         background: rgba(14, 165, 233, 0.24) !important;
         color: #ffffff !important;
       }
-      body[data-device="tv"][data-theme="light"] header .search-genre-trigger-btn.spatial-focus,
-      body[data-device="tv"][data-theme="light"] header .search-submit-btn.spatial-focus,
-      body[data-device="tv"][data-theme="light"] header .search-clear-btn.spatial-focus {
+      body[data-device="tv"][data-theme="light"] header :is(.search-scope-select, .search-genre-trigger-btn, .search-submit-btn, .search-clear-btn):is(.spatial-focus, :focus-visible) {
+        outline-color: #0284c7 !important;
         box-shadow: inset 0 0 0 2px #0284c7 !important;
         background: #e0f2fe !important;
         color: #075985 !important;
       }
       /* Klarer 10-Foot-Fokusrahmen auf dem TV (aus 3–4 m Entfernung sofort erkennbar, 0ms GPU-Kosten ohne Blur-Shadow) */
-      body[data-device="tv"] header .btn.spatial-focus,
-      body[data-device="tv"] header .media-mode-tab.spatial-focus,
-      body[data-device="tv"] header .brand-logo.spatial-focus,
-      body[data-device="tv"] header .hero-hide-btn.spatial-focus,
-      body[data-device="tv"] .ac-close-mini-btn.spatial-focus,
-      body[data-device="tv"] .genre-overlay-close-btn.spatial-focus,
-      body[data-device="tv"] .genre-overlay-reset-btn.spatial-focus,
-      body[data-device="tv"] .search-entities-toggle-btn.spatial-focus,
-      body[data-device="tv"] .return-last-detail-chip.spatial-focus,
-      body[data-device="tv"] .ff-tab-btn.spatial-focus,
-      body[data-device="tv"] .f-pill.spatial-focus,
-      body[data-device="tv"] .sort-chip.spatial-focus,
-      body[data-device="tv"] .sort-select.spatial-focus,
-      body[data-device="tv"] .mode-filter-select.spatial-focus,
-      body[data-device="tv"] .new-filter-select.spatial-focus,
-      body[data-device="tv"] .sidebar-menu-row.spatial-focus,
-      body[data-device="tv"] .tv-elevator-btn.spatial-focus,
-      body[data-device="tv"] .df-btn.spatial-focus,
-      body[data-device="tv"] .hero-btn-play.spatial-focus,
-      body[data-device="tv"] .hero-btn-info.spatial-focus,
-      body[data-device="tv"] .hero-btn-wishlist.spatial-focus,
-      body[data-device="tv"] .detail-btn-play-white.spatial-focus,
-      body[data-device="tv"] .detail-btn-glass.spatial-focus,
-      body[data-device="tv"] .detail-version-select.spatial-focus,
-      body[data-device="tv"] .detail-info-focus-box.spatial-focus,
-      body[data-device="tv"] .detail-credits-drawer-toggle.spatial-focus,
-      body[data-device="tv"] .detail-credit-pill.spatial-focus,
-      body[data-device="tv"] .detail-kicker-link.spatial-focus,
-      body[data-device="tv"] .detail-meta-link.spatial-focus,
-      body[data-device="tv"] .detail-meta-studio.spatial-focus,
-      body[data-device="tv"] .hero-meta-year.spatial-focus,
-      body[data-device="tv"] .hero-meta-genre.spatial-focus,
-      body[data-device="tv"] .expandable-desc-box.spatial-focus,
-      body[data-device="tv"] .season-tab-btn.spatial-focus,
-      body[data-device="tv"] .season-options-toggle-btn.spatial-focus,
-      body[data-device="tv"] .btn-stream-clean.spatial-focus,
-      body[data-device="tv"] .stream-more-btn.spatial-focus,
-      body[data-device="tv"] .btn-action-glass.spatial-focus,
-      body[data-device="tv"] .btn-tool-quiet.spatial-focus,
-      body[data-device="tv"] .btn-cd-part.spatial-focus,
-      body[data-device="tv"] .ep-title.spatial-focus,
-      body[data-device="tv"] .ep-ghost-btn.spatial-focus,
-      body[data-device="tv"] .delivery-pill-btn.spatial-focus,
-      body[data-device="tv"] .tp-delivery-confirm-open-btn.spatial-focus,
-      body[data-device="tv"] .tp-binge-next-btn.spatial-focus,
-      body[data-device="tv"] .tp-delivery-confirm-close-btn.spatial-focus,
-      body[data-device="tv"] .tma-input.spatial-focus,
-      body[data-device="tv"] .tma-select.spatial-focus,
-      body[data-device="tv"] .tma-textarea.spatial-focus,
-      body[data-device="tv"] .backup-select.spatial-focus,
-      body[data-device="tv"] .inp.spatial-focus,
-      body[data-device="tv"] #seasonEpQuickSearchInp.spatial-focus,
-      body[data-device="tv"] #seasonEpQuickSearchClearBtn.spatial-focus,
-      body[data-device="tv"] #worldsSearchClearBtn.spatial-focus,
-      body[data-device="tv"] #wishlistSearchClearBtn.spatial-focus,
-      body[data-device="tv"] .rm-year-clear-btn.spatial-focus,
-      body[data-device="tv"] .person-spotlight-bio.spatial-focus {
+      body[data-device="tv"] header :is(.btn, .media-mode-tab, .brand-logo, .hero-hide-btn).spatial-focus,
+      body[data-device="tv"] :is(.ac-close-mini-btn, .genre-overlay-close-btn, .genre-overlay-reset-btn, .search-entities-toggle-btn, .return-last-detail-chip, .ff-tab-btn, .f-pill, .sort-chip, .sidebar-menu-row, .tv-elevator-btn, .df-btn, .hero-btn-play, .hero-btn-info, .hero-btn-wishlist, .detail-btn-play-white, .detail-btn-glass, .detail-version-select, .detail-info-focus-box, .detail-credits-drawer-toggle, .detail-credit-pill, .detail-kicker-link, .detail-meta-link, .detail-meta-studio, .hero-meta-year, .hero-meta-genre, .expandable-desc-box, .season-tab-btn, .season-options-toggle-btn, .btn-stream-clean, .stream-more-btn, .btn-action-glass, .btn-tool-quiet, .btn-cd-part, .ep-title, .ep-ghost-btn, .delivery-pill-btn, .tp-delivery-confirm-open-btn, .tp-binge-next-btn, .tp-delivery-confirm-close-btn, .tma-input, .tma-select, .tma-textarea, .backup-select, .inp, .rm-year-clear-btn, .person-spotlight-bio).spatial-focus,
+      body[data-device="tv"] :is(.sort-select, .mode-filter-select, .new-filter-select):is(.spatial-focus, :focus-visible),
+      body[data-device="tv"] :is(#seasonEpQuickSearchInp, #seasonEpQuickSearchClearBtn, #worldsSearchClearBtn, #wishlistSearchClearBtn).spatial-focus {
         box-shadow: none !important;
         outline: 3px solid #38bdf8 !important;
         outline-offset: 2px !important;
       }
-      #detailMetaCleanEl .hero-meta-year.spatial-focus,
-      #detailMetaCleanEl .hero-meta-genre.spatial-focus,
-      #detailMetaCleanEl .detail-meta-link.spatial-focus,
-      #heroMetaCleanEl .hero-meta-year.spatial-focus,
-      #heroMetaCleanEl .hero-meta-genre.spatial-focus {
+      :is(#detailMetaCleanEl .hero-meta-year, #detailMetaCleanEl .hero-meta-genre, #detailMetaCleanEl .detail-meta-link, #heroMetaCleanEl .hero-meta-year, #heroMetaCleanEl .hero-meta-genre).spatial-focus {
         color: #ffffff !important;
         background: rgba(14, 165, 233, 0.36) !important;
         border-color: #38bdf8 !important;
@@ -4920,14 +4476,8 @@
         z-index: 12;
       }
       /* 1:1 Cyan-Fill Fokus & Hover für primäre Abspielen-/Trailer-Buttons in Hero-Slider & Detailansicht (Desktop, Mobile & TV) */
-      body .hero-btn-play:not(.is-trailer-unavailable).spatial-focus,
-      body .hero-btn-play:not(.is-trailer-unavailable):focus-visible,
-      body .detail-btn-play-white:not(.is-trailer-unavailable).spatial-focus,
-      body .detail-btn-play-white:not(.is-trailer-unavailable):focus-visible,
-      body[data-device="tv"] .hero-btn-play:not(.is-trailer-unavailable):hover,
-      body[data-device="tv"] .hero-btn-play:not(.is-trailer-unavailable).spatial-focus,
-      body[data-device="tv"] .detail-btn-play-white:not(.is-trailer-unavailable):hover,
-      body[data-device="tv"] .detail-btn-play-white:not(.is-trailer-unavailable).spatial-focus {
+      body :is(.hero-btn-play:not(.is-trailer-unavailable), .detail-btn-play-white:not(.is-trailer-unavailable)):is(.spatial-focus, :focus-visible),
+      body[data-device="tv"] :is(.hero-btn-play:not(.is-trailer-unavailable), .detail-btn-play-white:not(.is-trailer-unavailable)).spatial-focus {
         background: #38bdf8 !important;
         color: #090d16 !important;
         border-color: #ffffff !important;
@@ -4936,8 +4486,18 @@
         box-shadow: 0 8px 22px rgba(0, 0, 0, 0.65) !important;
         z-index: 30;
       }
-      body[data-theme="light"] .detail-sticky-mini-actions .detail-btn-play-white:not(.is-trailer-unavailable).spatial-focus,
-      body[data-theme="light"] .detail-sticky-mini-actions .detail-btn-play-white:not(.is-trailer-unavailable):focus-visible {
+      @media (hover: hover) {
+        body[data-device="tv"] :is(.hero-btn-play:not(.is-trailer-unavailable), .detail-btn-play-white:not(.is-trailer-unavailable)):hover {
+          background: #38bdf8 !important;
+          color: #090d16 !important;
+          border-color: #ffffff !important;
+          outline: 3px solid #ffffff !important;
+          outline-offset: 2px !important;
+          box-shadow: 0 8px 22px rgba(0, 0, 0, 0.65) !important;
+          z-index: 30;
+        }
+      }
+      body[data-theme="light"] .detail-sticky-mini-actions .detail-btn-play-white:not(.is-trailer-unavailable):is(.spatial-focus, :focus-visible) {
         background: #0369a1 !important;
         color: #ffffff !important;
         border-color: #0369a1 !important;
@@ -4945,8 +4505,7 @@
         outline-offset: 2px !important;
         box-shadow: 0 0 0 2px #ffffff, 0 0 0 5px #0284c7 !important;
       }
-      body[data-device="tv"] .hero-btn-play:not(.is-trailer-unavailable).spatial-focus,
-      body[data-device="tv"] .detail-btn-play-white:not(.is-trailer-unavailable).spatial-focus {
+      body[data-device="tv"] :is(.hero-btn-play:not(.is-trailer-unavailable), .detail-btn-play-white:not(.is-trailer-unavailable)).spatial-focus {
         box-shadow: none !important;
       }
       .btn-stream-clean.spatial-focus,
@@ -5004,19 +4563,42 @@
         right: var(--tv-os-x, 0px);
       }
       body[data-tv-overscan]:not([data-tv-overscan="0"]) .sidebar-drawer.open {
-        padding-left: var(--tv-os-x, 0px);
-        padding-top: var(--tv-os-y, 0px);
-        padding-bottom: var(--tv-os-y, 0px);
+        padding-left: calc(var(--tg-safe-left, env(safe-area-inset-left, 0px)) + var(--tv-os-x, 0px));
+        padding-top: calc(var(--tg-safe-top, env(safe-area-inset-top, 0px)) + var(--tv-os-y, 0px));
+        padding-bottom: calc(var(--tg-safe-bottom, env(safe-area-inset-bottom, 0px)) + var(--tv-os-y, 0px));
       }
       body[data-tv-overscan]:not([data-tv-overscan="0"]) .tv-quick-jump-elevator.is-visible,
       body[data-tv-overscan]:not([data-tv-overscan="0"]) .tv-quick-jump-elevator.has-subpanel,
       body[data-tv-overscan]:not([data-tv-overscan="0"]) .tv-quick-jump-elevator.is-hover-expanded {
-        padding-right: var(--tv-os-x, 0px);
-        padding-top: var(--tv-os-y, 0px);
-        padding-bottom: var(--tv-os-y, 0px);
+        padding-right: calc(var(--tg-safe-right, env(safe-area-inset-right, 0px)) + var(--tv-os-x, 0px));
+        padding-top: calc(var(--tg-safe-top, env(safe-area-inset-top, 0px)) + var(--tv-os-y, 0px));
+        padding-bottom: calc(var(--tg-safe-bottom, env(safe-area-inset-bottom, 0px)) + var(--tv-os-y, 0px));
       }
       body[data-tv-overscan]:not([data-tv-overscan="0"]) #hudToast {
-        bottom: calc(18px + var(--tv-os-y, 0px));
+        bottom: calc(18px + var(--tg-safe-bottom, env(safe-area-inset-bottom, 0px)) + var(--tv-os-y, 0px));
+      }
+      body[data-tv-overscan]:not([data-tv-overscan="0"]) #liveZoomBadgeEl {
+        top: calc(var(--sticky-header-height, 54px) + 12px + var(--tg-safe-top, env(safe-area-inset-top, 0px)) + var(--tv-os-y, 0px));
+        right: calc(18px + var(--tg-safe-right, env(safe-area-inset-right, 0px)) + var(--tv-os-x, 0px));
+      }
+      body[data-tv-overscan]:not([data-tv-overscan="0"]) #controllerHudBar {
+        bottom: calc(12px + var(--tg-safe-bottom, env(safe-area-inset-bottom, 0px)) + var(--tv-os-y, 0px));
+        right: calc(14px + var(--tg-safe-right, env(safe-area-inset-right, 0px)) + var(--tv-os-x, 0px));
+      }
+      body[data-tv-overscan]:not([data-tv-overscan="0"]) #tvSofaRemoteDock {
+        left: calc(10px + var(--tg-safe-left, env(safe-area-inset-left, 0px)) + var(--tv-os-x, 0px));
+        right: calc(10px + var(--tg-safe-right, env(safe-area-inset-right, 0px)) + var(--tv-os-x, 0px));
+        bottom: calc(max(8px, var(--tg-safe-bottom, env(safe-area-inset-bottom, 0px))) + var(--tv-os-y, 0px));
+      }
+      body[data-tv-overscan]:not([data-tv-overscan="0"]) #tvSofaRemoteDock.is-collapsed {
+        left: auto;
+        right: calc(12px + var(--tg-safe-right, env(safe-area-inset-right, 0px)) + var(--tv-os-x, 0px));
+      }
+      body[data-tv-overscan]:not([data-tv-overscan="0"]) .tp-overlay-backdrop {
+        padding: calc(14px + var(--tg-safe-top, env(safe-area-inset-top, 0px)) + var(--tv-os-y, 0px)) calc(12px + var(--tg-safe-right, env(safe-area-inset-right, 0px)) + var(--tv-os-x, 0px)) calc(14px + var(--tg-safe-bottom, env(safe-area-inset-bottom, 0px)) + var(--tv-os-y, 0px)) calc(12px + var(--tg-safe-left, env(safe-area-inset-left, 0px)) + var(--tv-os-x, 0px));
+      }
+      body[data-tv-overscan]:not([data-tv-overscan="0"]) .tp-overlay-card {
+        max-height: calc(100dvh - 28px - var(--tg-safe-top, env(safe-area-inset-top, 0px)) - var(--tg-safe-bottom, env(safe-area-inset-bottom, 0px)) - (2 * var(--tv-os-y, 0px)));
       }
       body[data-tv-overscan]:not([data-tv-overscan="0"]) #smartPageIndicatorBtn {
         right: calc(14px + var(--tv-os-x, 0px));

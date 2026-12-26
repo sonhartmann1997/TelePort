@@ -863,8 +863,11 @@ async function handleTeleportK2AdminRequest(request, url, env, rawDb, method, pa
     );
   }
 
-  // 6. POST /api/v1/admin/club-cards
-  if (method === "POST" && pathname === "/api/v1/admin/club-cards") {
+  // 6. POST /api/v1/admin/club-cards (alias /api/v1/admin/club-cards/create)
+  if (
+    method === "POST" &&
+    (pathname === "/api/v1/admin/club-cards" || pathname === "/api/v1/admin/club-cards/create")
+  ) {
     const rawCardId = String(body?.card_id || "").trim();
     const cardId = rawCardId || `cc_${tpV1RandomHex(8)}`;
     if (!TP_K2_CARD_ID_RE.test(cardId)) {
@@ -901,6 +904,40 @@ async function handleTeleportK2AdminRequest(request, url, env, rawDb, method, pa
       return tpV1JsonResponse(request, url, env, { ok: false, error: "INVALID_DEVICE_TIER" }, 400);
     }
     const now = Date.now();
+    let expiresAtMs = 0;
+    if (body?.expires_at_ms !== undefined && body?.expires_at_ms !== null && body?.expires_at_ms !== "") {
+      const rawExp = Number(body.expires_at_ms);
+      if (!Number.isFinite(rawExp) || !Number.isInteger(rawExp) || rawExp < 0) {
+        return tpV1JsonResponse(request, url, env, { ok: false, error: "INVALID_EXPIRES_AT" }, 400);
+      }
+      if (rawExp > 0 && rawExp <= now) {
+        return tpV1JsonResponse(request, url, env, { ok: false, error: "INVALID_EXPIRES_AT" }, 400);
+      }
+      expiresAtMs = rawExp > 0 ? Math.min(rawExp, now + 3650 * 86400 * 1000) : 0;
+    } else if (
+      (body?.expires_days !== undefined && body?.expires_days !== null && body?.expires_days !== "") ||
+      (body?.expires_in_days !== undefined && body?.expires_in_days !== null && body?.expires_in_days !== "")
+    ) {
+      const rawDays = Number(body?.expires_days ?? body?.expires_in_days);
+      if (!Number.isFinite(rawDays) || rawDays < 0 || rawDays > 3650) {
+        return tpV1JsonResponse(request, url, env, { ok: false, error: "INVALID_EXPIRES_DAYS" }, 400);
+      }
+      expiresAtMs = rawDays > 0 ? now + Math.round(rawDays * 86400 * 1000) : 0;
+    }
+    let maxClaims = 0;
+    if (body?.max_claims !== undefined && body?.max_claims !== null && body?.max_claims !== "") {
+      const rawMaxClaims = Number(body.max_claims);
+      if (
+        !Number.isFinite(rawMaxClaims) ||
+        !Number.isInteger(rawMaxClaims) ||
+        rawMaxClaims < 0 ||
+        rawMaxClaims > 1000
+      ) {
+        return tpV1JsonResponse(request, url, env, { ok: false, error: "INVALID_MAX_CLAIMS" }, 400);
+      }
+      maxClaims = rawMaxClaims;
+    }
+    const requireTelegramInt = body?.require_telegram ? 1 : 0;
     const targetRole = deviceTierRaw === "trusted" ? "trusted" : "member";
     if (typeof countD1Subrequest === "function") countD1Subrequest();
     const existingCardUser = await rawDb
@@ -919,9 +956,19 @@ async function handleTeleportK2AdminRequest(request, url, env, rawDb, method, pa
           .bind(userHash, targetRole, now),
         rawDb
           .prepare(
-            "INSERT INTO club_cards (card_id, user_hash, claim_token_hash_b64u, envelope_b64u, device_tier, failed_attempts, status, created_at_ms, last_used_at_ms) SELECT ?1, ?2, ?3, ?4, ?5, 0, 'active', ?6, 0 WHERE EXISTS (SELECT 1 FROM allowed_users WHERE user_hash = ?2 AND status != 'revoked')"
+            "INSERT INTO club_cards (card_id, user_hash, claim_token_hash_b64u, envelope_b64u, device_tier, failed_attempts, status, created_at_ms, last_used_at_ms, expires_at_ms, max_claims, claims_count, require_telegram) SELECT ?1, ?2, ?3, ?4, ?5, 0, 'active', ?6, 0, ?7, ?8, 0, ?9 WHERE EXISTS (SELECT 1 FROM allowed_users WHERE user_hash = ?2 AND status != 'revoked')"
           )
-          .bind(cardId, userHash, claimTokenHash, envelopeB64u, deviceTierRaw, now),
+          .bind(
+            cardId,
+            userHash,
+            claimTokenHash,
+            envelopeB64u,
+            deviceTierRaw,
+            now,
+            expiresAtMs,
+            maxClaims,
+            requireTelegramInt
+          ),
       ]);
       if (Number(cardCreateRes?.[1]?.meta?.changes ?? 0) !== 1) {
         return tpV1JsonResponse(request, url, env, { ok: false, error: "USER_REVOKED" }, 403);
@@ -943,6 +990,10 @@ async function handleTeleportK2AdminRequest(request, url, env, rawDb, method, pa
       device_tier: deviceTierRaw,
       status: "active",
       created_at_ms: now,
+      expires_at_ms: expiresAtMs,
+      max_claims: maxClaims,
+      claims_count: 0,
+      require_telegram: requireTelegramInt === 1,
     });
   }
 
@@ -1026,7 +1077,7 @@ async function handleTeleportK2AdminRequest(request, url, env, rawDb, method, pa
     if (typeof countD1Subrequest === "function") countD1Subrequest();
     const res = await rawDb
       .prepare(
-        "SELECT card_id, user_hash, device_tier, failed_attempts, status, created_at_ms, last_used_at_ms FROM club_cards ORDER BY created_at_ms DESC LIMIT 200"
+        "SELECT card_id, user_hash, device_tier, failed_attempts, status, created_at_ms, last_used_at_ms, expires_at_ms, max_claims, claims_count, require_telegram FROM club_cards ORDER BY created_at_ms DESC LIMIT 200"
       )
       .all();
     return tpV1JsonResponse(
@@ -2564,7 +2615,7 @@ async function handleTeleportK2Request(request, url, env, _ctx, method, pathname
     if (typeof countD1Subrequest === "function") countD1Subrequest();
     const row = await rawDb
       .prepare(
-        "SELECT c.card_id, c.user_hash, c.claim_token_hash_b64u, c.envelope_b64u, c.device_tier, c.failed_attempts, c.status, c.last_used_at_ms, u.status AS user_status, u.role AS user_role FROM club_cards c LEFT JOIN allowed_users u ON u.user_hash = c.user_hash WHERE c.card_id = ?1"
+        "SELECT c.card_id, c.user_hash, c.claim_token_hash_b64u, c.envelope_b64u, c.device_tier, c.failed_attempts, c.status, c.last_used_at_ms, c.expires_at_ms, c.max_claims, c.claims_count, c.require_telegram, u.status AS user_status, u.role AS user_role FROM club_cards c LEFT JOIN allowed_users u ON u.user_hash = c.user_hash WHERE c.card_id = ?1"
       )
       .bind(cardId)
       .first();
@@ -2576,6 +2627,16 @@ async function handleTeleportK2Request(request, url, env, _ctx, method, pathname
     }
     if (row.user_status === "revoked") {
       return tpV1JsonResponse(request, url, env, { ok: false, error: "USER_REVOKED" }, 403);
+    }
+    const expiresAtMs = Number(row.expires_at_ms || 0);
+    if (expiresAtMs > 0 && expiresAtMs <= now) {
+      return tpV1JsonResponse(
+        request,
+        url,
+        env,
+        { ok: false, error: "CLUB_CARD_EXPIRED", expires_at_ms: expiresAtMs },
+        410
+      );
     }
     if (Number(row.failed_attempts || 0) >= TP_K2_MAX_FAILED_ATTEMPTS) {
       await tpV1RunD1BatchWithRetry(rawDb, [
@@ -2613,17 +2674,46 @@ async function handleTeleportK2Request(request, url, env, _ctx, method, pathname
       );
     }
 
+    const maxClaims = Number(row.max_claims || 0);
+    const claimsCount = Number(row.claims_count || 0);
+    if (maxClaims > 0 && claimsCount >= maxClaims) {
+      return tpV1JsonResponse(
+        request,
+        url,
+        env,
+        {
+          ok: false,
+          error: "CLUB_CARD_MAX_CLAIMS_REACHED",
+          max_claims: maxClaims,
+          claims_count: claimsCount,
+        },
+        410
+      );
+    }
+
     let userHash = String(row.user_hash || "").trim();
     let effectiveUserStatus = String(row.user_status || "");
     let effectiveUserRole = String(row.user_role || "");
+    const requireTelegram = Number(row.require_telegram || 0) === 1;
 
     // First-use Zero-Trust account binding for unused Club Cards:
     // When valid Telegram initData or an authenticated non-br_ session is present on an unused Club Card,
     // NEVER fall back to a br_ placeholder — atomically bind primary + fallback card rows to the real Telegram account
     // (preserving admin role and blocking revoked users; shadow_quarantine remains quarantined without VIP).
-    if (Number(row.last_used_at_ms || 0) === 0) {
+    // When require_telegram = 1 on an unbound br_ card, a valid Telegram initData or real non-br_ account is mandatory.
+    if (Number(row.last_used_at_ms || 0) === 0 || (requireTelegram && tpK2IsBrowserDerivedUserHash(userHash))) {
       const resolvedAuth = await tpK2ResolveOptionalAuthenticatedUser(request, env, rawDb, body);
       const authUh = resolvedAuth ? String(resolvedAuth.user_hash || "").trim() : "";
+      if (requireTelegram && tpK2IsBrowserDerivedUserHash(userHash) && !authUh) {
+        return tpV1JsonResponse(
+          request,
+          url,
+          env,
+          { ok: false, error: "TELEGRAM_AUTH_REQUIRED" },
+          401,
+          { "Cache-Control": "private, no-store" }
+        );
+      }
       if (authUh && authUh !== userHash && tpK2IsBrowserDerivedUserHash(userHash)) {
         if (typeof countD1Subrequest === "function") countD1Subrequest();
         const authUserRow = await rawDb
@@ -2646,9 +2736,9 @@ async function handleTeleportK2Request(request, url, env, _ctx, method, pathname
             .bind(authUh, prelimRole, now),
           rawDb
             .prepare(
-              "UPDATE club_cards SET user_hash = ?1 WHERE card_id IN (?2, ?3) AND user_hash = ?4 AND last_used_at_ms = 0 AND NOT EXISTS (SELECT 1 FROM allowed_users WHERE user_hash = ?1 AND status = 'revoked')"
+              "UPDATE club_cards SET user_hash = ?1 WHERE card_id IN (?2, ?3) AND user_hash = ?4 AND last_used_at_ms = 0 AND (expires_at_ms = 0 OR expires_at_ms > ?5) AND NOT EXISTS (SELECT 1 FROM allowed_users WHERE user_hash = ?1 AND status = 'revoked')"
             )
-            .bind(authUh, cardId, siblingCardId, oldPlaceholderUh),
+            .bind(authUh, cardId, siblingCardId, oldPlaceholderUh, now),
           rawDb
             .prepare(
               "DELETE FROM allowed_users WHERE user_hash = ?1 AND user_hash LIKE 'br_%' AND status = 'active' AND role != 'admin' AND NOT EXISTS (SELECT 1 FROM user_devices WHERE user_hash = ?1) AND NOT EXISTS (SELECT 1 FROM club_cards WHERE user_hash = ?1)"
@@ -2664,6 +2754,16 @@ async function handleTeleportK2Request(request, url, env, _ctx, method, pathname
             tpV1InvalidateCatalogKeyVipCache(rawDb, authUh);
           }
         }
+      }
+      if (requireTelegram && tpK2IsBrowserDerivedUserHash(userHash)) {
+        return tpV1JsonResponse(
+          request,
+          url,
+          env,
+          { ok: false, error: "TELEGRAM_AUTH_REQUIRED" },
+          401,
+          { "Cache-Control": "private, no-store" }
+        );
       }
     }
 
@@ -2709,7 +2809,7 @@ async function handleTeleportK2Request(request, url, env, _ctx, method, pathname
     const cardClaimTx = await tpV1RunD1BatchWithRetry(rawDb, [
       rawDb
         .prepare(
-          "UPDATE club_cards SET last_used_at_ms = ?1, failed_attempts = 0 WHERE card_id = ?2 AND status = 'active' AND failed_attempts < ?3 AND NOT EXISTS (SELECT 1 FROM allowed_users WHERE user_hash = ?5 AND status = 'revoked') AND NOT EXISTS (SELECT 1 FROM device_revocations WHERE device_id = ?4) AND NOT EXISTS (SELECT 1 FROM user_devices WHERE device_id = ?4 AND user_hash != ?5) AND NOT EXISTS (SELECT 1 FROM user_devices WHERE user_hash = ?5 AND device_id = ?4 AND revoked_at IS NOT NULL) AND (SELECT COUNT(1) FROM user_devices WHERE user_hash = ?5 AND revoked_at IS NULL AND device_id != ?4) < ?6"
+          "UPDATE club_cards SET last_used_at_ms = ?1, claims_count = claims_count + 1, failed_attempts = 0 WHERE card_id = ?2 AND status = 'active' AND failed_attempts < ?3 AND (expires_at_ms = 0 OR expires_at_ms > ?1) AND (max_claims = 0 OR claims_count < max_claims) AND (require_telegram = 0 OR user_hash NOT LIKE 'br_%') AND NOT EXISTS (SELECT 1 FROM allowed_users WHERE user_hash = ?5 AND status = 'revoked') AND NOT EXISTS (SELECT 1 FROM device_revocations WHERE device_id = ?4) AND NOT EXISTS (SELECT 1 FROM user_devices WHERE device_id = ?4 AND user_hash != ?5) AND NOT EXISTS (SELECT 1 FROM user_devices WHERE user_hash = ?5 AND device_id = ?4 AND revoked_at IS NOT NULL) AND (SELECT COUNT(1) FROM user_devices WHERE user_hash = ?5 AND revoked_at IS NULL AND device_id != ?4) < ?6"
         )
         .bind(now, cardId, TP_K2_MAX_FAILED_ATTEMPTS, deviceId, userHash, TP_V1_MAX_ACTIVE_DEVICES),
       rawDb
@@ -2740,7 +2840,7 @@ async function handleTeleportK2Request(request, url, env, _ctx, method, pathname
       if (typeof countD1Subrequest === "function") countD1Subrequest();
       const cardDiag = await rawDb
         .prepare(
-          "SELECT (SELECT COUNT(1) FROM device_revocations WHERE device_id = ?1) AS global_rev, (SELECT COUNT(1) FROM user_devices WHERE user_hash = ?2 AND device_id = ?1 AND revoked_at IS NOT NULL) AS same_rev, (SELECT status FROM allowed_users WHERE user_hash = ?2 LIMIT 1) AS user_status, (SELECT COUNT(1) FROM user_devices WHERE device_id = ?1 AND user_hash != ?2) AS other_owner_cnt, (SELECT COUNT(1) FROM user_devices WHERE user_hash = ?2 AND revoked_at IS NULL AND device_id != ?1) AS active_cnt, (SELECT status FROM club_cards WHERE card_id = ?3 LIMIT 1) AS card_status"
+          "SELECT (SELECT COUNT(1) FROM device_revocations WHERE device_id = ?1) AS global_rev, (SELECT COUNT(1) FROM user_devices WHERE user_hash = ?2 AND device_id = ?1 AND revoked_at IS NOT NULL) AS same_rev, (SELECT status FROM allowed_users WHERE user_hash = ?2 LIMIT 1) AS user_status, (SELECT COUNT(1) FROM user_devices WHERE device_id = ?1 AND user_hash != ?2) AS other_owner_cnt, (SELECT COUNT(1) FROM user_devices WHERE user_hash = ?2 AND revoked_at IS NULL AND device_id != ?1) AS active_cnt, (SELECT status FROM club_cards WHERE card_id = ?3 LIMIT 1) AS card_status, (SELECT expires_at_ms FROM club_cards WHERE card_id = ?3 LIMIT 1) AS card_expires_at_ms, (SELECT max_claims FROM club_cards WHERE card_id = ?3 LIMIT 1) AS card_max_claims, (SELECT claims_count FROM club_cards WHERE card_id = ?3 LIMIT 1) AS card_claims_count, (SELECT require_telegram FROM club_cards WHERE card_id = ?3 LIMIT 1) AS card_require_telegram, (SELECT user_hash FROM club_cards WHERE card_id = ?3 LIMIT 1) AS card_user_hash"
         )
         .bind(deviceId, userHash, cardId)
         .first();
@@ -2755,6 +2855,52 @@ async function handleTeleportK2Request(request, url, env, _ctx, method, pathname
       }
       if (String(cardDiag?.user_status || "") === "revoked") {
         return tpV1JsonResponse(request, url, env, { ok: false, error: "USER_REVOKED" }, 403);
+      }
+      if (
+        Number(cardDiag?.card_expires_at_ms || 0) > 0 &&
+        Number(cardDiag?.card_expires_at_ms || 0) <= now
+      ) {
+        return tpV1JsonResponse(
+          request,
+          url,
+          env,
+          {
+            ok: false,
+            error: "CLUB_CARD_EXPIRED",
+            expires_at_ms: Number(cardDiag.card_expires_at_ms),
+          },
+          410
+        );
+      }
+      if (
+        Number(cardDiag?.card_max_claims || 0) > 0 &&
+        Number(cardDiag?.card_claims_count || 0) >= Number(cardDiag?.card_max_claims || 0)
+      ) {
+        return tpV1JsonResponse(
+          request,
+          url,
+          env,
+          {
+            ok: false,
+            error: "CLUB_CARD_MAX_CLAIMS_REACHED",
+            max_claims: Number(cardDiag.card_max_claims),
+            claims_count: Number(cardDiag.card_claims_count),
+          },
+          410
+        );
+      }
+      if (
+        Number(cardDiag?.card_require_telegram || 0) === 1 &&
+        tpK2IsBrowserDerivedUserHash(String(cardDiag?.card_user_hash || ""))
+      ) {
+        return tpV1JsonResponse(
+          request,
+          url,
+          env,
+          { ok: false, error: "TELEGRAM_AUTH_REQUIRED" },
+          401,
+          { "Cache-Control": "private, no-store" }
+        );
       }
       if (Number(cardDiag?.other_owner_cnt || 0) > 0) {
         return tpV1JsonResponse(request, url, env, { ok: false, error: "DEVICE_ID_CONFLICT" }, 409);
@@ -2804,6 +2950,9 @@ async function handleTeleportK2Request(request, url, env, _ctx, method, pathname
         envelope_b64u: String(row.envelope_b64u),
         session_token: sessionToken,
         expires_at: sessionExpiresAt,
+        expires_at_ms: expiresAtMs,
+        max_claims: maxClaims,
+        claims_count: claimsCount + 1,
       },
       200,
       { "Cache-Control": "private, no-store" }

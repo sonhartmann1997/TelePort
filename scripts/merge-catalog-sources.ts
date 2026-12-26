@@ -82,6 +82,8 @@ export async function mergeCatalogFiles(opts: MergeCatalogOptions): Promise<Merg
       season: number;
       episode: number;
       updated_at: number;
+      is_deleted: 0 | 1;
+      deleted_at: number;
       seenKeys: Set<string>;
       sources: unknown[];
     }
@@ -101,7 +103,7 @@ export async function mergeCatalogFiles(opts: MergeCatalogOptions): Promise<Merg
       const normalized = normalizeRecord(rawRecord, sanitizer, nowMs, fileRecIdx++);
       totalInputRecords++;
 
-      if (normalized.catalog && normalized.catalog.isDeleted === 0) {
+      if (normalized.catalog) {
         const c = normalized.catalog;
         const existing = catalogMap.get(c.mediaId);
         if (!existing) {
@@ -110,22 +112,35 @@ export async function mergeCatalogFiles(opts: MergeCatalogOptions): Promise<Merg
             tmdb_id: c.tmdbId,
             media_type: c.mediaType,
             updated_at: c.updatedAt,
-            is_deleted: 0,
-            deleted_at: 0,
+            is_deleted: c.isDeleted,
+            deleted_at: c.isDeleted === 1 ? c.deletedAt : 0,
             meta: { ...c.meta },
           });
-        } else {
-          const mergedMeta =
-            c.updatedAt >= existing.updated_at
-              ? { ...existing.meta, ...c.meta }
-              : { ...c.meta, ...existing.meta };
-          existing.meta = mergedMeta;
-          existing.updated_at = Math.max(existing.updated_at, c.updatedAt);
+        } else if (c.updatedAt > existing.updated_at) {
+          existing.tmdb_id = c.tmdbId;
+          existing.media_type = c.mediaType;
+          existing.updated_at = c.updatedAt;
+          existing.is_deleted = c.isDeleted;
+          existing.deleted_at = c.isDeleted === 1 ? c.deletedAt : 0;
+          existing.meta = c.isDeleted === 0 ? { ...existing.meta, ...c.meta } : { ...c.meta };
+        } else if (c.updatedAt === existing.updated_at) {
+          if (c.isDeleted === 1) {
+            existing.tmdb_id = c.tmdbId;
+            existing.media_type = c.mediaType;
+            existing.is_deleted = 1;
+            existing.deleted_at = Math.max(existing.deleted_at, c.deletedAt);
+            existing.meta = { ...c.meta };
+          } else if (existing.is_deleted === 0) {
+            existing.tmdb_id = c.tmdbId;
+            existing.media_type = c.mediaType;
+            existing.meta = { ...existing.meta, ...c.meta };
+          }
+        } else if (existing.is_deleted === 0 && c.isDeleted === 0) {
+          existing.meta = { ...c.meta, ...existing.meta };
         }
       }
 
       for (const srcRow of normalized.sources) {
-        if (srcRow.isDeleted === 1) continue;
         const sKey = `${srcRow.mediaId}::${srcRow.season}::${srcRow.episode}`;
         let bucket = sourcesMap.get(sKey);
         if (!bucket) {
@@ -135,12 +150,39 @@ export async function mergeCatalogFiles(opts: MergeCatalogOptions): Promise<Merg
             season: srcRow.season,
             episode: srcRow.episode,
             updated_at: srcRow.updatedAt,
+            is_deleted: srcRow.isDeleted,
+            deleted_at: srcRow.isDeleted === 1 ? srcRow.deletedAt : 0,
             seenKeys: new Set<string>(),
             sources: [],
           };
           sourcesMap.set(sKey, bucket);
+        } else if (srcRow.isDeleted === 1) {
+          if (srcRow.updatedAt >= bucket.updated_at) {
+            bucket.tmdb_id = srcRow.tmdbId;
+            bucket.updated_at = srcRow.updatedAt;
+            bucket.is_deleted = 1;
+            bucket.deleted_at = Math.max(bucket.deleted_at, srcRow.deletedAt);
+            bucket.seenKeys.clear();
+            bucket.sources = [];
+          }
+          continue;
+        } else if (bucket.is_deleted === 1) {
+          if (srcRow.updatedAt > bucket.updated_at) {
+            bucket.tmdb_id = srcRow.tmdbId;
+            bucket.updated_at = srcRow.updatedAt;
+            bucket.is_deleted = 0;
+            bucket.deleted_at = 0;
+            bucket.seenKeys.clear();
+            bucket.sources = [];
+          } else {
+            continue;
+          }
+        } else if (srcRow.updatedAt >= bucket.updated_at) {
+          bucket.tmdb_id = srcRow.tmdbId;
+          bucket.updated_at = srcRow.updatedAt;
         }
-        if (srcRow.updatedAt > bucket.updated_at) bucket.updated_at = srcRow.updatedAt;
+
+        if (srcRow.isDeleted === 1) continue;
         const rawArr = Array.isArray((srcRow.sourcesPayload as { sources?: unknown[] }).sources)
           ? ((srcRow.sourcesPayload as { sources?: unknown[] }).sources as unknown[])
           : [];
@@ -177,6 +219,8 @@ export async function mergeCatalogFiles(opts: MergeCatalogOptions): Promise<Merg
           season: b.season,
           episode: b.episode,
           updated_at: b.updated_at,
+          is_deleted: b.is_deleted,
+          deleted_at: b.deleted_at,
           sources: b.sources,
         })}\n`
       );

@@ -692,7 +692,22 @@ object TeleportCrypto {
     ): Boolean {
         return try {
             val pub = decodeBase64Url(ed25519PublicKeyB64u)
+            val encPub = decodeBase64Url(encPubKeyB64u)
             val sig = decodeBase64Url(encKeySigB64u)
+            if (pub.size != KEY_BYTES_256 || encPub.size != KEY_BYTES_256 || sig.size != ED25519_SIG_BYTES) {
+                return false
+            }
+            // Reject Ed25519 == X25519 key reuse and RFC 7748 §6.1 all-zero X25519 public keys
+            if (MessageDigest.isEqual(pub, encPub)) {
+                return false
+            }
+            var encOr = 0
+            for (b in encPub) {
+                encOr = encOr or (b.toInt() and 0xFF)
+            }
+            if (encOr == 0) {
+                return false
+            }
             val payload = buildEncKeyBindPayload(deviceId, encPubKeyB64u)
             verifyEd25519(pub, payload, sig)
         } catch (_e: Exception) {

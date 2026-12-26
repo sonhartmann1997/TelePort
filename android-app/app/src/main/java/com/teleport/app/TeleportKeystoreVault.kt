@@ -592,9 +592,24 @@ class TeleportKeystoreVault(context: Context) {
         }
     }
 
+    private fun isAllZeroBytes(bytes: ByteArray): Boolean {
+        var acc = 0
+        for (b in bytes) {
+            acc = acc or (b.toInt() and 0xFF)
+        }
+        return acc == 0
+    }
+
+    private fun requireValidKey32(bytes: ByteArray, label: String) {
+        require(bytes.size == TeleportCrypto.KEY_BYTES_256) { "$label must be 32 bytes" }
+        if (isAllZeroBytes(bytes)) {
+            throw SecurityException("$label must not be all-zero")
+        }
+    }
+
     fun savePendingPairPsk(pairPsk32: ByteArray) {
         synchronized(lock) {
-            require(pairPsk32.size == TeleportCrypto.KEY_BYTES_256) { "pair_psk must be 32 bytes" }
+            requireValidKey32(pairPsk32, "pair_psk")
             val current = getSnapshotLocked()
             val copy = pairPsk32.copyOf()
             try {
@@ -751,24 +766,32 @@ class TeleportKeystoreVault(context: Context) {
                 newlyAllocated.add(userKeyBytes)
 
                 // Strictly forbid user_psk persistence on Leaf/TV devices (CONTRACT.md §5.2 #4)
-                val userPskBytes: ByteArray? = if (!isLeafTvDevice && validated.deviceTier == "trusted" && validated.userPskB64u != null) {
+                val isLeafTarget = isLeafTvDevice || validated.deviceTier == "leaf"
+                val userPskBytes: ByteArray? = if (!isLeafTarget && validated.deviceTier == "trusted" && validated.userPskB64u != null) {
                     TeleportCryptoV2.decodeRawPublicKey32(validated.userPskB64u, "welcome_user_psk")
                         .also { newlyAllocated.add(it) }
                 } else {
                     null
                 }
-                val devicePskBytes: ByteArray? = if (userPskBytes != null) {
-                    TeleportCryptoV2.deriveDevicePsk(userPskBytes, userHash, current.deviceId)
+                val devicePskBytes: ByteArray? = when {
+                    isLeafTarget -> null
+                    userPskBytes != null -> TeleportCryptoV2.deriveDevicePsk(userPskBytes, userHash, current.deviceId)
                         .also { newlyAllocated.add(it) }
-                } else if (isSameUser) {
-                    current.devicePsk
-                } else {
-                    null
+                    isSameUser -> current.devicePsk
+                    else -> null
                 }
 
                 val effectiveKv = maxOf(validated.activeAppKeyVersion, mergedAppKeys.keys.maxOrNull() ?: 1)
-                val effectiveR2Url = validated.r2SnapshotPublicUrl ?: current.r2SnapshotPublicUrl
-                val effectiveEscrow = validated.adminEscrowX25519Pubkey ?: current.adminEscrowX25519PubkeyB64u
+                val effectiveR2Url = if (isSameUser) {
+                    validated.r2SnapshotPublicUrl ?: current.r2SnapshotPublicUrl
+                } else {
+                    validated.r2SnapshotPublicUrl
+                }
+                val effectiveEscrow = if (isSameUser) {
+                    validated.adminEscrowX25519Pubkey ?: current.adminEscrowX25519PubkeyB64u
+                } else {
+                    validated.adminEscrowX25519Pubkey
+                }
 
                 val updated = current.copy(
                     userHash = userHash,
@@ -805,6 +828,10 @@ class TeleportKeystoreVault(context: Context) {
                 overwrittenKeys.forEach { Arrays.fill(it, 0.toByte()) }
                 if (isLeafTvDevice || validated.deviceTier == "leaf") {
                     current.userPsk?.let { Arrays.fill(it, 0.toByte()) }
+                    current.devicePsk?.let { Arrays.fill(it, 0.toByte()) }
+                } else if (validated.deviceTier == "trusted" && validated.userPskB64u != null) {
+                    current.userPsk?.let { Arrays.fill(it, 0.toByte()) }
+                    current.devicePsk?.let { Arrays.fill(it, 0.toByte()) }
                 }
             }
             current.userPrivateKey?.let { Arrays.fill(it, 0.toByte()) }
@@ -953,17 +980,16 @@ class TeleportKeystoreVault(context: Context) {
     ) {
         synchronized(lock) {
             require(userHash.isNotBlank()) { "userHash must not be blank" }
-            require(unwrappedUserPrivateKey.size == TeleportCrypto.KEY_BYTES_256) {
-                "User-Private-Key must be 32 bytes"
-            }
+            requireValidKey32(unwrappedUserPrivateKey, "User-Private-Key")
             if (devicePsk != null) {
-                require(devicePsk.size == TeleportCrypto.KEY_BYTES_256) { "device_psk must be 32 bytes" }
+                requireValidKey32(devicePsk, "device_psk")
             }
             if (userPsk != null) {
-                require(userPsk.size == TeleportCrypto.KEY_BYTES_256) { "user_psk must be 32 bytes" }
+                requireValidKey32(userPsk, "user_psk")
             }
             val current = getSnapshotLocked()
             val isSameUser = current.userHash.isNullOrBlank() || current.userHash == userHash
+            val isLeafReparing = devicePsk != null && userPsk == null
             val baselineHighest = if (isSameUser) current.highestSeenKeyVersion else 0
             if (baselineHighest > 0 && currentKeyVersion in 1 until baselineHighest) {
                 throw SecurityException(
@@ -976,9 +1002,7 @@ class TeleportKeystoreVault(context: Context) {
             try {
                 for ((kv, keyBytes) in unwrappedAppKeys) {
                     require(kv >= 1) { "Invalid key_version: $kv" }
-                    require(keyBytes.size == TeleportCrypto.KEY_BYTES_256) {
-                        "Live-App-Key v$kv must be 32 bytes"
-                    }
+                    requireValidKey32(keyBytes, "Live-App-Key v$kv")
                     if (isSameUser) {
                         current.liveAppKeys[kv]?.let { overwrittenKeys.add(it) }
                     }
@@ -995,6 +1019,7 @@ class TeleportKeystoreVault(context: Context) {
                 }
                 val copiedUserPsk = when {
                     userPsk != null -> userPsk.copyOf().also { newlyCopiedKeys.add(it) }
+                    isLeafReparing -> null
                     isSameUser -> current.userPsk
                     else -> null
                 }
@@ -1015,7 +1040,10 @@ class TeleportKeystoreVault(context: Context) {
                     dbEpochId = if (isSameUser) current.dbEpochId else null,
                     devicePsk = copiedDevicePsk,
                     userPsk = copiedUserPsk,
-                    pendingPairPsk = null // Always delete ephemeral pair_psk atomically after approval
+                    pendingPairPsk = null, // Always delete ephemeral pair_psk atomically after approval
+                    r2SnapshotPublicUrl = if (isSameUser) current.r2SnapshotPublicUrl else null,
+                    adminEscrowX25519PubkeyB64u = if (isSameUser) current.adminEscrowX25519PubkeyB64u else null,
+                    isVip = if (isSameUser) (current.isVip || mergedAppKeys.isNotEmpty()) else mergedAppKeys.isNotEmpty()
                 )
                 persistSnapshotLocked(updated)
             } catch (err: Throwable) {
@@ -1029,7 +1057,7 @@ class TeleportKeystoreVault(context: Context) {
             } else {
                 overwrittenKeys.forEach { Arrays.fill(it, 0.toByte()) }
                 if (devicePsk != null) current.devicePsk?.let { Arrays.fill(it, 0.toByte()) }
-                if (userPsk != null) current.userPsk?.let { Arrays.fill(it, 0.toByte()) }
+                if (userPsk != null || isLeafReparing) current.userPsk?.let { Arrays.fill(it, 0.toByte()) }
             }
             current.userPrivateKey?.let { Arrays.fill(it, 0.toByte()) }
             current.pendingPairPsk?.let { Arrays.fill(it, 0.toByte()) }
@@ -1055,9 +1083,8 @@ class TeleportKeystoreVault(context: Context) {
             val newlyCopiedKeys = mutableListOf<ByteArray>()
             try {
                 for ((kv, keyBytes) in newAppKeys) {
-                    require(kv >= 1 && keyBytes.size == TeleportCrypto.KEY_BYTES_256) {
-                        "Invalid Live-App-Key for version $kv"
-                    }
+                    require(kv >= 1) { "Invalid key_version: $kv" }
+                    requireValidKey32(keyBytes, "Live-App-Key v$kv")
                     val prevKey = current.liveAppKeys[kv]
                     if (prevKey != null) {
                         overwrittenKeys.add(prevKey)
@@ -1067,23 +1094,21 @@ class TeleportKeystoreVault(context: Context) {
                     merged[kv] = copy
                 }
                 val copiedUserKey = if (unwrappedUserPrivateKey != null) {
-                    require(unwrappedUserPrivateKey.size == TeleportCrypto.KEY_BYTES_256) {
-                        "User-Private-Key must be 32 bytes"
-                    }
+                    requireValidKey32(unwrappedUserPrivateKey, "User-Private-Key")
                     current.userPrivateKey?.let { overwrittenKeys.add(it) }
                     unwrappedUserPrivateKey.copyOf().also { newlyCopiedKeys.add(it) }
                 } else {
                     current.userPrivateKey
                 }
                 val copiedDevicePsk = if (devicePsk != null) {
-                    require(devicePsk.size == TeleportCrypto.KEY_BYTES_256) { "device_psk must be 32 bytes" }
+                    requireValidKey32(devicePsk, "device_psk")
                     current.devicePsk?.let { overwrittenKeys.add(it) }
                     devicePsk.copyOf().also { newlyCopiedKeys.add(it) }
                 } else {
                     current.devicePsk
                 }
                 val copiedUserPsk = if (userPsk != null) {
-                    require(userPsk.size == TeleportCrypto.KEY_BYTES_256) { "user_psk must be 32 bytes" }
+                    requireValidKey32(userPsk, "user_psk")
                     current.userPsk?.let { overwrittenKeys.add(it) }
                     userPsk.copyOf().also { newlyCopiedKeys.add(it) }
                 } else {

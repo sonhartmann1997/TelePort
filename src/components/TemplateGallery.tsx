@@ -116,7 +116,7 @@ export const TemplateGallery: React.FC<TemplateGalleryProps> = ({
                   </p>
 
                   {/* Target Endpoint Info */}
-                  <div className="p-2 rounded bg-slate-950/80 border border-slate-850 font-mono text-[11px] text-slate-300 mb-4 flex items-center justify-between">
+                  <div className="p-2 rounded bg-slate-950/80 border border-slate-800 font-mono text-[11px] text-slate-300 mb-4 flex items-center justify-between">
                     <span className="text-amber-400 font-bold">{template.recommendedMethod}</span>
                     <span className="text-slate-400 truncate max-w-[180px]">
                       {template.recommendedPath}

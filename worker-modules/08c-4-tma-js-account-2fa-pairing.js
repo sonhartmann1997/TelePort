@@ -325,6 +325,16 @@
         window._adminBackupPlaylistsByChatId = {};
         if (typeof stopFloatingImportStatusPolling === "function") stopFloatingImportStatusPolling();
         if (typeof updateFloatingImportStatusBarDom === "function") updateFloatingImportStatusBarDom();
+        if (typeof resetDeliveryPreferencesStateOnLogoutClient === "function") {
+          try { resetDeliveryPreferencesStateOnLogoutClient(false); } catch (_e) {}
+        } else if (state && state.settings && typeof state.settings === "object") {
+          state.settings.deliveryConfig = null;
+        }
+        if (typeof resetHouseholdProfileStateClient === "function") {
+          try { resetHouseholdProfileStateClient(); } catch (_e) {}
+        } else if (typeof _tpHouseholdProfileState !== "undefined") {
+          _tpHouseholdProfileState = null;
+        }
         clearClientMediaCaches();
         window._tpPendingDeltaSyncBadgeState = { upserted: 0, deleted: 0 };
       }
@@ -342,10 +352,14 @@
         try { localStorage.removeItem("tma_recent_sent_v1"); } catch (e) {}
         try { localStorage.removeItem("tma_recent_viewed"); } catch (e) {}
         try { localStorage.removeItem("tma_details_cache_v1"); } catch (e) {}
+        try { localStorage.removeItem("tma_delivery_prefs_v1"); } catch (e) {}
         try { localStorage.removeItem("tp_household_profile_v1"); } catch (e) {}
         try { localStorage.removeItem("tp_v1_guest_pass_session"); } catch (e) {}
         try { localStorage.removeItem("tp_v1_pending_invite_token"); } catch (e) {}
         try { localStorage.removeItem("tp_v1_pending_invite_bootstrap"); } catch (e) {}
+        if (typeof resetDeliveryPreferencesStateOnLogoutClient === "function") {
+          try { resetDeliveryPreferencesStateOnLogoutClient(true); } catch (_e) {}
+        }
         try { sessionStorage.removeItem("tma_launch_token"); } catch (e) {}
         try { sessionStorage.removeItem("tp_v1_pending_invite_token"); } catch (e) {}
         try { sessionStorage.removeItem("tp_v1_pending_invite_bootstrap"); } catch (e) {}
@@ -3338,21 +3352,39 @@
       }
 
       // Klappt die Episodenliste (S01E01 – Titel) einer Serie in Playlisten / Merkliste / Admin-Editor auf oder zu
-      function toggleSeriesEpisodesDrawerClient(ev, drawerId) {
+      function toggleSeriesEpisodesDrawerClient(ev, drawerId, triggerEl) {
         if (ev && typeof ev.stopPropagation === "function") ev.stopPropagation();
-        const box = document.getElementById("epDrawer_" + drawerId);
-        const icon = document.getElementById("epDrawerIcon_" + drawerId);
+        const safeDrawerId = String(drawerId || "").replace(/[^a-zA-Z0-9_-]/g, "_");
+        if (!safeDrawerId) return;
+        const box = document.getElementById("epDrawer_" + safeDrawerId);
+        const icon = document.getElementById("epDrawerIcon_" + safeDrawerId);
         if (!box) return;
         const isHidden = box.style.display === "none";
         box.style.display = isHidden ? "flex" : "none";
         if (icon) icon.textContent = isHidden ? "▴" : "▾";
-        const triggerBtn = ev && ev.currentTarget && typeof ev.currentTarget.setAttribute === "function"
-          ? ev.currentTarget
-          : (icon && icon.closest ? icon.closest("button") : null);
+        const triggerBtn = (triggerEl && typeof triggerEl.setAttribute === "function")
+          ? triggerEl
+          : (ev && ev.currentTarget && typeof ev.currentTarget.setAttribute === "function"
+              ? ev.currentTarget
+              : (icon && icon.closest ? icon.closest("button") : null));
         if (triggerBtn) triggerBtn.setAttribute("aria-expanded", isHidden ? "true" : "false");
         if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
           invalidateSpatialVisibleFocusablesCache();
         }
+      }
+
+      if (typeof document !== "undefined" && !window._tpSeriesDrawerDelegatedBound) {
+        window._tpSeriesDrawerDelegatedBound = true;
+        document.addEventListener("click", function(ev) {
+          const target = ev && ev.target && typeof ev.target.closest === "function"
+            ? ev.target.closest("[data-drawer-id]")
+            : null;
+          if (!target) return;
+          const drawerId = target.getAttribute("data-drawer-id");
+          if (drawerId) {
+            toggleSeriesEpisodesDrawerClient(ev, drawerId, target);
+          }
+        });
       }
 
       // Live-Synchronisation des Favoriten-Badges (🔖 / ✓) zwischen Detail-Modal, Hintergrund-Grid & Cache (#6)

@@ -1,5 +1,8 @@
 """TelePort Setup Studio — OpsOfflineMixin: D1 backup/status, health/bot setup, bots/mesh/beacon/shamir/vault/emergency DB/smoke test, wishes, guest passes, offline vault & LAN beam."""
 
+import base64
+import ctypes
+import ctypes.util
 import hashlib
 import hmac
 import json
@@ -12,8 +15,9 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from collections import deque
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Deque, Dict, List, Optional, Tuple
 
 import gi
 
@@ -37,6 +41,209 @@ from studio_modules.helpers_diagnostics import (
     proposal_status_pill_info,
     wish_status_pill_info,
 )
+
+# LAN-Beam hardening constants
+_LAN_MAX_CONCURRENT_CLIENTS = 16
+_LAN_RATE_WINDOW_SEC = 10.0
+_LAN_RATE_MAX_REQS_PER_IP = 120
+_LAN_AUTH_FAIL_WINDOW_SEC = 60.0
+_LAN_AUTH_FAIL_MAX_PER_IP = 20
+_LAN_NONCE_RETENTION_SEC = 65
+_LAN_MAX_SEEN_NONCES = 16384
+_LAN_KEYS_TTL_SEC = 60.0
+_LAN_KEYS_MAX_STALE_SEC = 300.0
+
+_LIBCRYPTO_LOCK = threading.Lock()
+_LIBCRYPTO_HANDLE: Optional[ctypes.CDLL] = None
+_LIBCRYPTO_CHECKED = False
+
+
+def _get_libcrypto() -> Optional[ctypes.CDLL]:
+    """Lazily loads OpenSSL libcrypto for native in-process Ed25519 verification."""
+    global _LIBCRYPTO_HANDLE, _LIBCRYPTO_CHECKED
+    if _LIBCRYPTO_CHECKED:
+        return _LIBCRYPTO_HANDLE
+    with _LIBCRYPTO_LOCK:
+        if _LIBCRYPTO_CHECKED:
+            return _LIBCRYPTO_HANDLE
+        candidates = []
+        found = ctypes.util.find_library("crypto")
+        if found:
+            candidates.append(found)
+        candidates.extend(["libcrypto.so.3", "libcrypto.so.1.1", "libcrypto.dylib"])
+        for name in candidates:
+            try:
+                lib = ctypes.CDLL(name)
+                lib.EVP_PKEY_new_raw_public_key.argtypes = [
+                    ctypes.c_int,
+                    ctypes.c_void_p,
+                    ctypes.c_char_p,
+                    ctypes.c_size_t,
+                ]
+                lib.EVP_PKEY_new_raw_public_key.restype = ctypes.c_void_p
+                lib.EVP_PKEY_free.argtypes = [ctypes.c_void_p]
+                lib.EVP_PKEY_free.restype = None
+                lib.EVP_MD_CTX_new.argtypes = []
+                lib.EVP_MD_CTX_new.restype = ctypes.c_void_p
+                lib.EVP_MD_CTX_free.argtypes = [ctypes.c_void_p]
+                lib.EVP_MD_CTX_free.restype = None
+                lib.EVP_DigestVerifyInit.argtypes = [
+                    ctypes.c_void_p,
+                    ctypes.c_void_p,
+                    ctypes.c_void_p,
+                    ctypes.c_void_p,
+                    ctypes.c_void_p,
+                ]
+                lib.EVP_DigestVerifyInit.restype = ctypes.c_int
+                lib.EVP_DigestVerify.argtypes = [
+                    ctypes.c_void_p,
+                    ctypes.c_char_p,
+                    ctypes.c_size_t,
+                    ctypes.c_char_p,
+                    ctypes.c_size_t,
+                ]
+                lib.EVP_DigestVerify.restype = ctypes.c_int
+                _LIBCRYPTO_HANDLE = lib
+                break
+            except Exception:
+                continue
+        _LIBCRYPTO_CHECKED = True
+        return _LIBCRYPTO_HANDLE
+
+
+# Pure-Python RFC 8032 Ed25519 verification fallback (used only if neither cryptography nor libcrypto is available)
+_ED_P = (1 << 255) - 19
+_ED_L = (1 << 252) + 27742317777372353535851937790883648493
+_ED_D = (-121665 * pow(121666, _ED_P - 2, _ED_P)) % _ED_P
+_ED_I = pow(2, (_ED_P - 1) // 4, _ED_P)
+_ED_BY = (4 * pow(5, _ED_P - 2, _ED_P)) % _ED_P
+
+
+def _ed_recover_x(y: int, sign: int) -> Optional[int]:
+    if y >= _ED_P:
+        return None
+    x2 = ((y * y - 1) * pow(_ED_D * y * y + 1, _ED_P - 2, _ED_P)) % _ED_P
+    if x2 == 0:
+        return None if sign else 0
+    x = pow(x2, (_ED_P + 3) // 8, _ED_P)
+    if (x * x - x2) % _ED_P != 0:
+        x = (x * _ED_I) % _ED_P
+    if (x * x - x2) % _ED_P != 0:
+        return None
+    if (x & 1) != sign:
+        x = _ED_P - x
+    return x
+
+
+def _ed_point_decompress(raw: bytes) -> Optional[Tuple[int, int, int, int]]:
+    if len(raw) != 32:
+        return None
+    y = int.from_bytes(raw, "little")
+    sign = y >> 255
+    y &= (1 << 255) - 1
+    x = _ed_recover_x(y, sign)
+    if x is None:
+        return None
+    return (x, y, 1, (x * y) % _ED_P)
+
+
+def _ed_point_add(
+    p1: Tuple[int, int, int, int], p2: Tuple[int, int, int, int]
+) -> Tuple[int, int, int, int]:
+    x1, y1, z1, t1 = p1
+    x2, y2, z2, t2 = p2
+    a = ((y1 - x1) * (y2 - x2)) % _ED_P
+    b = ((y1 + x1) * (y2 + x2)) % _ED_P
+    c = (t1 * 2 * _ED_D * t2) % _ED_P
+    d = (z1 * 2 * z2) % _ED_P
+    e = (b - a) % _ED_P
+    f = (d - c) % _ED_P
+    g = (d + c) % _ED_P
+    h = (b + a) % _ED_P
+    return ((e * f) % _ED_P, (g * h) % _ED_P, (f * g) % _ED_P, (e * h) % _ED_P)
+
+
+def _ed_point_mul(s: int, pt: Tuple[int, int, int, int]) -> Tuple[int, int, int, int]:
+    res = (0, 1, 1, 0)
+    addend = pt
+    while s > 0:
+        if s & 1:
+            res = _ed_point_add(res, addend)
+        addend = _ed_point_add(addend, addend)
+        s >>= 1
+    return res
+
+
+def _ed_point_equal(p1: Tuple[int, int, int, int], p2: Tuple[int, int, int, int]) -> bool:
+    return (p1[0] * p2[2] - p2[0] * p1[2]) % _ED_P == 0 and (p1[1] * p2[2] - p2[1] * p1[2]) % _ED_P == 0
+
+
+_ED_BX = _ed_recover_x(_ED_BY, 0)
+_ED_BASE: Tuple[int, int, int, int] = (_ED_BX or 0, _ED_BY, 1, ((_ED_BX or 0) * _ED_BY) % _ED_P)
+
+
+def _verify_ed25519_pure_python(pub_bytes: bytes, message: bytes, sig_bytes: bytes) -> bool:
+    if len(pub_bytes) != 32 or len(sig_bytes) != 64:
+        return False
+    a_pt = _ed_point_decompress(pub_bytes)
+    r_pt = _ed_point_decompress(sig_bytes[:32])
+    if a_pt is None or r_pt is None:
+        return False
+    s = int.from_bytes(sig_bytes[32:], "little")
+    if s >= _ED_L:
+        return False
+    h = hashlib.sha512(sig_bytes[:32] + pub_bytes + message).digest()
+    k = int.from_bytes(h, "little") % _ED_L
+    lhs = _ed_point_mul(s, _ED_BASE)
+    rhs = _ed_point_add(r_pt, _ed_point_mul(k, a_pt))
+    return _ed_point_equal(lhs, rhs)
+
+
+def verify_ed25519_in_process(pub_b64u: str, message: bytes, sig_b64u: str) -> bool:
+    """Verifies a raw 32-byte Ed25519 signature strictly in-process (no node subprocess)."""
+    try:
+        pub_bytes = base64.urlsafe_b64decode(pub_b64u + "=" * (-len(pub_b64u) % 4))
+        sig_bytes = base64.urlsafe_b64decode(sig_b64u + "=" * (-len(sig_b64u) % 4))
+    except Exception:
+        return False
+    if len(pub_bytes) != 32 or len(sig_bytes) != 64:
+        return False
+
+    try:
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey  # type: ignore
+
+        Ed25519PublicKey.from_public_bytes(pub_bytes).verify(sig_bytes, message)
+        return True
+    except ImportError:
+        pass
+    except Exception:
+        return False
+
+    lib = _get_libcrypto()
+    if lib is not None:
+        pkey = None
+        ctx = None
+        try:
+            # OpenSSL EVP_PKEY_ED25519 == 1087
+            pkey = lib.EVP_PKEY_new_raw_public_key(1087, None, pub_bytes, 32)
+            if not pkey:
+                return False
+            ctx = lib.EVP_MD_CTX_new()
+            if not ctx:
+                return False
+            if lib.EVP_DigestVerifyInit(ctx, None, None, None, pkey) != 1:
+                return False
+            return lib.EVP_DigestVerify(ctx, sig_bytes, 64, message, len(message)) == 1
+        except Exception:
+            return False
+        finally:
+            if ctx:
+                lib.EVP_MD_CTX_free(ctx)
+            if pkey:
+                lib.EVP_PKEY_free(pkey)
+
+    return _verify_ed25519_pure_python(pub_bytes, message, sig_bytes)
+
 
 class OpsOfflineMixin:
     def _on_create_d1_backup(self, _btn: Gtk.Button) -> None:
@@ -979,11 +1186,88 @@ class OpsOfflineMixin:
         sock = self._lan_server_socket
         self._lan_server_socket = None
         self._lan_bound_endpoint = ""
+        keys_lock = getattr(self, "_lan_keys_lock", None)
+        if keys_lock is not None:
+            with keys_lock:
+                self._lan_allowed_keys = {}
+                self._lan_keys_loaded_at = 0.0
+        else:
+            self._lan_allowed_keys = {}
+            self._lan_keys_loaded_at = 0.0
         if sock is not None:
             try:
                 sock.close()
             except Exception:
                 pass
+
+    def _reload_lan_allowed_keys(self, repo_dir: str, vault_dir: str, worker_url: str, quiet: bool = True) -> Optional[Dict[str, str]]:
+        """Reloads active, non-revoked device Ed25519 public keys from the server."""
+        cmd = ["npx", "tsx", "scripts/admin-ops.ts", "list-devices", "--worker-url", worker_url, "--vault-dir", vault_dir]
+        if quiet:
+            rc, out = self._exec_quiet_host(cmd, repo_dir, timeout=20)
+        else:
+            rc, out = self._exec_sync_host(cmd, repo_dir)
+        if rc != 0:
+            return None
+        try:
+            devs = extract_json_object_from_output(out).get("devices") or []
+        except Exception:
+            return None
+        allowed_keys = filter_active_lan_beam_keys(devs)
+        excluded_cnt = max(0, len([d for d in devs if isinstance(d, dict) and d.get("device_id")]) - len(allowed_keys))
+        keys_lock = getattr(self, "_lan_keys_lock", None)
+        if keys_lock is None:
+            keys_lock = threading.Lock()
+            self._lan_keys_lock = keys_lock
+        with keys_lock:
+            prev_keys = dict(self._lan_allowed_keys)
+            self._lan_allowed_keys = allowed_keys
+            self._lan_keys_loaded_at = time.monotonic()
+        if not quiet and excluded_cnt > 0:
+            self.append_log(
+                f"PC-LAN-Beam: {excluded_cnt} widerrufene(s) oder gesperrte(s) Gerät(e) strikt aus der Allowlist ausgeschlossen."
+            )
+        elif quiet and prev_keys != allowed_keys:
+            self.append_log(
+                f"PC-LAN-Beam: Geräte-Allowlist per TTL aktualisiert ({len(allowed_keys)} aktive(s) Gerät(e), {excluded_cnt} ausgeschlossen)."
+            )
+            endpoint = self._lan_bound_endpoint
+            if endpoint and not self._lan_stop_event.is_set():
+                def _upd_subtitle() -> bool:
+                    if not self._lan_stop_event.is_set() and self._lan_bound_endpoint:
+                        self.lan_beam_status_row.set_subtitle(
+                            GLib.markup_escape_text(
+                                f"🟢 Aktiv auf {self._lan_bound_endpoint} ({len(allowed_keys)} Gerät(e) autorisiert, TPLAN1)"
+                            )
+                        )
+                    return False
+                GLib.idle_add(_upd_subtitle)
+        return allowed_keys
+
+    def _lookup_lan_allowed_key(self, dev_id: str, repo_dir: str, vault_dir: str, worker_url: str) -> Optional[str]:
+        """Returns the Ed25519 key for dev_id, refreshing the allowlist when TTL has expired (fail-closed if too stale)."""
+        keys_lock = getattr(self, "_lan_keys_lock", None)
+        if keys_lock is None:
+            keys_lock = threading.Lock()
+            self._lan_keys_lock = keys_lock
+        now_mono = time.monotonic()
+        need_refresh = False
+        with keys_lock:
+            age = now_mono - float(getattr(self, "_lan_keys_loaded_at", 0.0))
+            if age >= _LAN_KEYS_TTL_SEC and not getattr(self, "_lan_keys_refreshing", False):
+                self._lan_keys_refreshing = True
+                need_refresh = True
+        if need_refresh:
+            try:
+                self._reload_lan_allowed_keys(repo_dir, vault_dir, worker_url, quiet=True)
+            finally:
+                with keys_lock:
+                    self._lan_keys_refreshing = False
+        with keys_lock:
+            age_after = time.monotonic() - float(getattr(self, "_lan_keys_loaded_at", 0.0))
+            if age_after > _LAN_KEYS_MAX_STALE_SEC:
+                return None
+            return self._lan_allowed_keys.get(dev_id)
 
     def _on_copy_lan_beam_addr(self, _btn: Gtk.Button) -> None:
         if self._lan_bound_endpoint:
@@ -1009,21 +1293,14 @@ class OpsOfflineMixin:
                 return False, "Keine private RFC1918 Heim-WLAN-IP (192.168.*/10.*) gefunden."
             if not worker_url.startswith("https://"):
                 return False, "Bitte erst Server-Adresse (https://…) konfigurieren."
-            rc, out = self._exec_sync_host(
-                ["npx", "tsx", "scripts/admin-ops.ts", "list-devices", "--worker-url", worker_url, "--vault-dir", vault_dir],
-                repo_dir,
-            )
-            if rc != 0:
+            self._lan_keys_lock = threading.Lock()
+            self._lan_keys_refreshing = False
+            allowed_keys = self._reload_lan_allowed_keys(repo_dir, vault_dir, worker_url, quiet=False)
+            if allowed_keys is None:
                 return False, "Konnte erlaubte Geräte-Schlüssel nicht laden."
-            devs = extract_json_object_from_output(out).get("devices") or []
-            allowed_keys = filter_active_lan_beam_keys(devs)
-            excluded_cnt = max(0, len([d for d in devs if isinstance(d, dict) and d.get("device_id")]) - len(allowed_keys))
-            if excluded_cnt > 0:
-                self.append_log(f"PC-LAN-Beam: {excluded_cnt} widerrufene(s) oder gesperrte(s) Gerät(e) strikt aus der Allowlist ausgeschlossen.")
             if not allowed_keys:
                 return False, "Keine aktiven, nicht gesperrten Geräte mit Ed25519-Key gefunden — erst Gerät koppeln!"
 
-            self._lan_allowed_keys = allowed_keys
             self._lan_stop_event.clear()
             srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
             srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -1035,21 +1312,66 @@ class OpsOfflineMixin:
             self._lan_bound_endpoint = f"{lan_ip}:{port}"
             seen_nonces: Dict[str, int] = {}
             nonce_lock = threading.Lock()
+            conn_sem = threading.BoundedSemaphore(_LAN_MAX_CONCURRENT_CLIENTS)
+            rate_lock = threading.Lock()
+            ip_req_times: Dict[str, Deque[float]] = {}
+            ip_fail_times: Dict[str, Deque[float]] = {}
+
+            def _ttl_refresh_loop() -> None:
+                while not self._lan_stop_event.wait(_LAN_KEYS_TTL_SEC):
+                    with self._lan_keys_lock:
+                        if self._lan_keys_refreshing:
+                            continue
+                        self._lan_keys_refreshing = True
+                    try:
+                        refreshed = self._reload_lan_allowed_keys(repo_dir, vault_dir, worker_url, quiet=True)
+                        if refreshed is None:
+                            self.append_log("PC-LAN-Beam: Warnung — periodischer Allowlist-Refresh fehlgeschlagen.")
+                    finally:
+                        with self._lan_keys_lock:
+                            self._lan_keys_refreshing = False
 
             def _serve_loop() -> None:
                 while not self._lan_stop_event.is_set():
                     try:
-                        conn, _addr = srv.accept()
+                        conn, addr = srv.accept()
                     except socket.timeout:
                         continue
                     except Exception:
                         break
-                    threading.Thread(
-                        target=self._handle_lan_beam_client,
-                        args=(conn, repo_dir, allowed_keys, seen_nonces, nonce_lock),
-                        daemon=True,
-                    ).start()
+                    if not conn_sem.acquire(blocking=False):
+                        try:
+                            conn.close()
+                        except Exception:
+                            pass
+                        continue
+                    peer_ip = str(addr[0]) if isinstance(addr, tuple) and addr else "unknown"
+                    try:
+                        threading.Thread(
+                            target=self._handle_lan_beam_client,
+                            args=(
+                                conn,
+                                peer_ip,
+                                repo_dir,
+                                vault_dir,
+                                worker_url,
+                                seen_nonces,
+                                nonce_lock,
+                                conn_sem,
+                                rate_lock,
+                                ip_req_times,
+                                ip_fail_times,
+                            ),
+                            daemon=True,
+                        ).start()
+                    except Exception:
+                        conn_sem.release()
+                        try:
+                            conn.close()
+                        except Exception:
+                            pass
 
+            threading.Thread(target=_ttl_refresh_loop, daemon=True).start()
             threading.Thread(target=_serve_loop, daemon=True).start()
 
             def _ui_up() -> bool:
@@ -1066,15 +1388,71 @@ class OpsOfflineMixin:
 
         self._run_background("Heim-WLAN-Beam starten", task)
 
+    @staticmethod
+    def _lan_check_and_record_rate(
+        peer_ip: str,
+        rate_lock: threading.Lock,
+        ip_req_times: Dict[str, Deque[float]],
+        ip_fail_times: Dict[str, Deque[float]],
+    ) -> bool:
+        """Enforces sliding-window request & auth-failure rate limits per peer IP."""
+        now_m = time.monotonic()
+        with rate_lock:
+            if len(ip_req_times) > 256:
+                stale_ips = [ip for ip, dq in ip_req_times.items() if not dq or now_m - dq[-1] > _LAN_AUTH_FAIL_WINDOW_SEC]
+                for ip in stale_ips:
+                    ip_req_times.pop(ip, None)
+                    ip_fail_times.pop(ip, None)
+            fails = ip_fail_times.get(peer_ip)
+            if fails is not None:
+                while fails and now_m - fails[0] > _LAN_AUTH_FAIL_WINDOW_SEC:
+                    fails.popleft()
+                if len(fails) >= _LAN_AUTH_FAIL_MAX_PER_IP:
+                    return False
+            reqs = ip_req_times.get(peer_ip)
+            if reqs is None:
+                reqs = deque()
+                ip_req_times[peer_ip] = reqs
+            while reqs and now_m - reqs[0] > _LAN_RATE_WINDOW_SEC:
+                reqs.popleft()
+            if len(reqs) >= _LAN_RATE_MAX_REQS_PER_IP:
+                return False
+            reqs.append(now_m)
+            return True
+
+    @staticmethod
+    def _lan_record_auth_failure(
+        peer_ip: str,
+        rate_lock: threading.Lock,
+        ip_fail_times: Dict[str, Deque[float]],
+    ) -> None:
+        now_m = time.monotonic()
+        with rate_lock:
+            fails = ip_fail_times.get(peer_ip)
+            if fails is None:
+                fails = deque()
+                ip_fail_times[peer_ip] = fails
+            while fails and now_m - fails[0] > _LAN_AUTH_FAIL_WINDOW_SEC:
+                fails.popleft()
+            fails.append(now_m)
+
     def _handle_lan_beam_client(
         self,
         conn: socket.socket,
+        peer_ip: str,
         repo_dir: str,
-        allowed_keys: Dict[str, str],
+        vault_dir: str,
+        worker_url: str,
         seen_nonces: Dict[str, int],
         nonce_lock: threading.Lock,
+        conn_sem: threading.BoundedSemaphore,
+        rate_lock: threading.Lock,
+        ip_req_times: Dict[str, Deque[float]],
+        ip_fail_times: Dict[str, Deque[float]],
     ) -> None:
         try:
+            if not self._lan_check_and_record_rate(peer_ip, rate_lock, ip_req_times, ip_fail_times):
+                return
             conn.settimeout(5.0)
             line_bytes = b""
             while len(line_bytes) < 512:
@@ -1084,46 +1462,57 @@ class OpsOfflineMixin:
                 line_bytes += ch
             parts = line_bytes.decode("utf-8", "strict").strip().split(":")
             if len(parts) != 9 or parts[0] != "TPLAN1":
+                self._lan_record_auth_failure(peer_ip, rate_lock, ip_fail_times)
                 return
             src_id, idx_s, off_s, len_s, dev_id, ts_s, nonce, sig_b64u = parts[1:]
             if not re.match(r"^[a-zA-Z0-9_-]{1,64}$", src_id) or not re.match(r"^[a-zA-Z0-9_-]{1,64}$", dev_id):
+                self._lan_record_auth_failure(peer_ip, rate_lock, ip_fail_times)
                 return
             if not re.match(r"^[a-zA-Z0-9_-]{8,64}$", nonce) or not re.match(r"^[A-Za-z0-9_-]{86}$", sig_b64u):
-                return
-            pub_b64u = allowed_keys.get(dev_id)
-            if not pub_b64u:
+                self._lan_record_auth_failure(peer_ip, rate_lock, ip_fail_times)
                 return
             cidx, offset, req_len, ts_sec = int(idx_s), int(off_s), int(len_s), int(ts_s)
             now_sec = int(time.time())
             if cidx < 0 or offset < 0 or not (1 <= req_len <= 8 * 1024 * 1024) or abs(now_sec - ts_sec) > 30:
+                self._lan_record_auth_failure(peer_ip, rate_lock, ip_fail_times)
                 return
 
-            signing_input = f"TPLAN1:{src_id}:{cidx}:{offset}:{req_len}:{dev_id}:{ts_sec}:{nonce}"
-            # Verify raw 32-byte Ed25519 signature cleanly via Node's native WebCrypto/node:crypto
-            verify_js = (
-                "const c=require('node:crypto');"
-                "const p=Buffer.from(process.argv[1],'base64url');"
-                "const spki=Buffer.concat([Buffer.from('302a300506032b6570032100','hex'),p]);"
-                "const k=c.createPublicKey({key:spki,format:'der',type:'spki'});"
-                "const ok=c.verify(null,Buffer.from(process.argv[2],'utf8'),k,Buffer.from(process.argv[3],'base64url'));"
-                "process.exit(ok?0:1);"
-            )
-            cmd = build_host_command(["node", "-e", verify_js, pub_b64u, signing_input, sig_b64u], repo_dir)
-            vr = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=3)
-            if vr.returncode != 0:
-                return
-
+            # Fast pre-check against seen_nonces BEFORE Ed25519 verification to drop replays cheaply
+            nk = f"{dev_id}:{nonce}"
             with nonce_lock:
-                cutoff = now_sec - 60
+                cutoff = now_sec - _LAN_NONCE_RETENTION_SEC
                 for k in [k for k, v in seen_nonces.items() if v < cutoff]:
                     del seen_nonces[k]
-                nk = f"{dev_id}:{nonce}"
+                if nk in seen_nonces:
+                    self._lan_record_auth_failure(peer_ip, rate_lock, ip_fail_times)
+                    return
+
+            pub_b64u = self._lookup_lan_allowed_key(dev_id, repo_dir, vault_dir, worker_url)
+            if not pub_b64u:
+                self._lan_record_auth_failure(peer_ip, rate_lock, ip_fail_times)
+                return
+
+            signing_input = f"TPLAN1:{src_id}:{cidx}:{offset}:{req_len}:{dev_id}:{ts_sec}:{nonce}".encode("utf-8")
+            if not verify_ed25519_in_process(pub_b64u, signing_input, sig_b64u):
+                self._lan_record_auth_failure(peer_ip, rate_lock, ip_fail_times)
+                return
+
+            # Commit nonce AFTER signature verification (double-checked under nonce_lock against concurrent replay race)
+            with nonce_lock:
+                now_commit = int(time.time())
+                cutoff = now_commit - _LAN_NONCE_RETENTION_SEC
+                for k in [k for k, v in seen_nonces.items() if v < cutoff]:
+                    del seen_nonces[k]
                 if nk in seen_nonces:
                     return
-                seen_nonces[nk] = ts_sec
+                if len(seen_nonces) >= _LAN_MAX_SEEN_NONCES:
+                    oldest_key = min(seen_nonces, key=seen_nonces.__getitem__)
+                    del seen_nonces[oldest_key]
+                seen_nonces[nk] = now_commit
 
-            chunk_file = DEFAULT_OFFLINE_VAULT_DIR / src_id / f"chunk_{cidx}.bin"
-            if not chunk_file.is_file():
+            vault_root = DEFAULT_OFFLINE_VAULT_DIR.resolve()
+            chunk_file = (vault_root / src_id / f"chunk_{cidx}.bin").resolve()
+            if vault_root not in chunk_file.parents or not chunk_file.is_file():
                 return
             fsize = chunk_file.stat().st_size
             if offset >= fsize:
@@ -1146,3 +1535,4 @@ class OpsOfflineMixin:
                 conn.close()
             except Exception:
                 pass
+            conn_sem.release()

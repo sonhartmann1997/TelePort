@@ -217,6 +217,7 @@ function loadWorkerFetch(mockFetch: typeof fetch) {
       'getTeleportReadOnlyConfigCached',
       sandbox
     ) as (env: Record<string, any>, forceRefresh?: boolean) => Promise<any>,
+    evalInSandbox: <T = any>(expr: string): T => vm.runInContext(expr, sandbox),
   };
 }
 
@@ -5025,6 +5026,1100 @@ async function main() {
     assert.ok(sqlite.prepare('SELECT 1 FROM allowed_users WHERE user_hash = ?').get(tgUh16a), 'Telegram account must NOT be deleted');
 
     console.log('[PASS] 16. Unified Telegram Identity (link-telegram atomic migration, admin role preservation, revoked/quarantine/4-device guards, strict_target & orphan cleanup)');
+  }
+
+  // ==========================================================================
+  // TEST 17: 8 High-Severity Bot / Delivery / Parser / Crypto Regression Guards
+  // ==========================================================================
+  {
+    const t17TelegramCalls: Array<{ url: string; body: any }> = [];
+    let t17CopyReturnsVideo = false;
+    let t17SendMessageStatus = 200;
+    let t17ChatMemberStatus = 'member';
+    let t17NextMsgId = 8100;
+
+    const t17MockFetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const urlStr = String(input);
+      const parsedBody = init?.body ? JSON.parse(String(init.body)) : null;
+      t17TelegramCalls.push({ url: urlStr, body: parsedBody });
+
+      if (urlStr.includes('/getChatAdministrators')) {
+        return new Response(
+          JSON.stringify({ ok: true, result: [{ status: 'administrator', user: { id: 123456789 } }] }),
+          { status: 200 }
+        );
+      }
+      if (urlStr.includes('/getChatMember')) {
+        return new Response(
+          JSON.stringify({ ok: true, result: { status: t17ChatMemberStatus, user: { id: parsedBody?.user_id } } }),
+          { status: 200 }
+        );
+      }
+      if (urlStr.includes('/createForumTopic')) {
+        return new Response(
+          JSON.stringify({ ok: true, result: { message_thread_id: 777, name: parsedBody?.name || 'Topic' } }),
+          { status: 200 }
+        );
+      }
+      if (urlStr.includes('/copyMessages')) {
+        const ids = Array.isArray(parsedBody?.message_ids) ? parsedBody.message_ids : [];
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            result: ids.map(() => ({ message_id: ++t17NextMsgId })),
+          }),
+          { status: 200 }
+        );
+      }
+      if (urlStr.includes('/copyMessage')) {
+        const resultObj: Record<string, any> = { message_id: ++t17NextMsgId };
+        if (t17CopyReturnsVideo) {
+          resultObj.video = { file_id: 'CUSTOM_FOREIGN_FILE_ID_999', file_unique_id: 'uniq_foreign_999' };
+        }
+        return new Response(JSON.stringify({ ok: true, result: resultObj }), { status: 200 });
+      }
+      if (urlStr.includes('/forwardMessage')) {
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            result: {
+              message_id: ++t17NextMsgId,
+              video: { file_id: 'HARVESTED_MAIN_FILE_ID', file_unique_id: 'uniq_harvest_1' },
+            },
+          }),
+          { status: 200 }
+        );
+      }
+      if (urlStr.includes('/deleteMessage')) {
+        return new Response(JSON.stringify({ ok: true, result: true }), { status: 200 });
+      }
+      if (urlStr.includes('/sendMessage')) {
+        if (t17SendMessageStatus === 403) {
+          return new Response(
+            JSON.stringify({ ok: false, error_code: 403, description: 'Forbidden: bot was blocked by the user' }),
+            { status: 403 }
+          );
+        }
+        return new Response(JSON.stringify({ ok: true, result: { message_id: ++t17NextMsgId } }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ ok: true, result: {} }), { status: 200 });
+    }) as typeof fetch;
+
+    const t17Worker = loadWorkerFetch(t17MockFetch);
+    const t17Sqlite = new DatabaseSync(':memory:');
+    const t17D1 = new SqliteD1Adapter(t17Sqlite);
+    const t17MainToken = '111222333:MAIN_BOT_TOKEN_TEST_SECRET_ABCDE';
+    const t17CustomToken = '999888777:CUSTOM_BOT_TOKEN_TEST_SECRET_VWXYZ';
+    const t17Env: Record<string, any> = {
+      DB: t17D1,
+      TELEGRAM_BOT_TOKEN: t17MainToken,
+      ADMIN_CHAT_ID: '123456789',
+      HARVEST_CACHE_CHAT_ID: '-100999888777',
+      SOURCE_GROUP_CHAT_ID: '-100444555666',
+      USER_ID_PEPPER: 't17-pepper-secret-0123456789abcdef',
+      TELEPORT_SESSION_SECRET: 't17-session-secret-0123456789abcdef',
+    };
+
+    const tgApiFn = t17Worker.evalInSandbox('tgApi') as (e: any) => any;
+    const parseTgExportRefFn = t17Worker.evalInSandbox('parseTgExportRef') as (ref: string, e?: any, bridge?: string) => any;
+    const resolveHistoryChatAdminContextFn = t17Worker.evalInSandbox('resolveHistoryChatAdminContext') as (
+      e: any,
+      msg: any,
+      opts?: any
+    ) => Promise<any>;
+    const verifyChannelAutoIngestAdminAccessFn = t17Worker.evalInSandbox('verifyChannelAutoIngestAdminAccess') as (
+      e: any,
+      chatId: string
+    ) => Promise<boolean>;
+    const resolveBotAdminIdForChannelChatFn = t17Worker.evalInSandbox('resolveBotAdminIdForChannelChat') as (
+      e: any,
+      chatId: string
+    ) => Promise<string>;
+    const resolveOrCreateDeliveryTopicFn = t17Worker.evalInSandbox('resolveOrCreateDeliveryTopic') as (
+      e: any,
+      opts: any
+    ) => Promise<any>;
+    const registerAntiSpam429FloodWaitFn = t17Worker.evalInSandbox('registerAntiSpam429FloodWait') as (
+      sec?: number,
+      chatId?: string,
+      botToken?: string
+    ) => any;
+    const evaluateAntiSpamSlotFn = t17Worker.evalInSandbox('evaluateAntiSpamSlot') as (
+      chatId: string,
+      method?: string,
+      reserve?: boolean,
+      botToken?: string
+    ) => any;
+    const enqueueAntiSpamJobFn = t17Worker.evalInSandbox('enqueueAntiSpamJob') as (e: any, job: any) => Promise<any>;
+    const drainAntiSpamQueueFn = t17Worker.evalInSandbox('drainAntiSpamQueue') as (
+      e: any,
+      maxJobs?: number,
+      forceImmediate?: boolean
+    ) => Promise<any>;
+    const antiSpamStateRef = t17Worker.evalInSandbox('antiSpamState') as any;
+    const d1EncryptAtRestTextFn = t17Worker.evalInSandbox('d1EncryptAtRestText') as (
+      e: any,
+      val: string,
+      aad?: string
+    ) => Promise<string>;
+    const d1DecryptAtRestTextFn = t17Worker.evalInSandbox('d1DecryptAtRestText') as (
+      e: any,
+      val: string,
+      aad?: string
+    ) => Promise<string>;
+    const ensureD1SchemaFn = t17Worker.evalInSandbox('ensureD1Schema') as (e: any) => Promise<any>;
+    await ensureD1SchemaFn(t17Env);
+
+    // 17.1 Custom-Bot-Isolation: never forward to HARVEST_CACHE_CHAT_ID and never call replaceExportFileIdInD1
+    const exportRef17 = 'tg_export_555111222_42';
+    t17Sqlite
+      .prepare(
+        `INSERT INTO movie_files (movie_id, telegram_file_id, updated_at)
+         VALUES (917001, ?, ?)`
+      )
+      .run(exportRef17, Date.now());
+    t17TelegramCalls.length = 0;
+    t17CopyReturnsVideo = false;
+    const customDeliv1 = await tgApiFn(t17Env).deliverMediaOrCopyFromSource('777001', exportRef17, 'Custom Cap', {
+      customBotToken: t17CustomToken,
+      autoHarvestFileId: true,
+    });
+    assert.equal(customDeliv1?.ok, true);
+    assert.equal(
+      t17TelegramCalls.some((c) => c.url.includes('/forwardMessage')),
+      false,
+      'Custom bot must NEVER forward to HARVEST_CACHE_CHAT_ID'
+    );
+    t17CopyReturnsVideo = true;
+    const customDeliv2 = await tgApiFn(t17Env).deliverMediaOrCopyFromSource('777001', exportRef17, 'Custom Cap', {
+      customBotToken: t17CustomToken,
+    });
+    assert.equal(customDeliv2?.ok, true);
+    const mediaRowAfterCustom = t17Sqlite
+      .prepare(`SELECT telegram_file_id FROM movie_files WHERE movie_id = 917001`)
+      .get() as { telegram_file_id: string };
+    assert.equal(
+      mediaRowAfterCustom.telegram_file_id,
+      exportRef17,
+      'Custom bot must NEVER replace D1 export file_id with foreign bot file_id'
+    );
+    t17CopyReturnsVideo = false;
+
+    // 17.2 Co-Admin Escalation closed: reject channel_post, 1087968824, sender_chat, non-admin; allow explicit Bot Admin
+    assert.equal(await verifyChannelAutoIngestAdminAccessFn(t17Env, '-100123456'), false);
+    assert.equal(await resolveBotAdminIdForChannelChatFn(t17Env, '-100123456'), '');
+    assert.equal(
+      (
+        await resolveHistoryChatAdminContextFn(
+          t17Env,
+          { chat: { id: -100123456, type: 'channel' }, message_id: 10 },
+          { isChannelPost: true }
+        )
+      ).authorized,
+      false,
+      'channel_post must never be authorized for global admin commands'
+    );
+    assert.equal(
+      (
+        await resolveHistoryChatAdminContextFn(t17Env, {
+          chat: { id: -100123456, type: 'supergroup' },
+          from: { id: 1087968824, is_bot: true },
+          message_id: 11,
+        })
+      ).authorized,
+      false,
+      'Anonymous group admin (1087968824) must never be authorized'
+    );
+    assert.equal(
+      (
+        await resolveHistoryChatAdminContextFn(t17Env, {
+          chat: { id: -100123456, type: 'supergroup' },
+          sender_chat: { id: -100123456 },
+          from: { id: 123456789 },
+          message_id: 12,
+        })
+      ).authorized,
+      false,
+      'Group message sent on behalf of chat (sender_chat === chatId) must not be authorized'
+    );
+    assert.equal(
+      (
+        await resolveHistoryChatAdminContextFn(t17Env, {
+          chat: { id: -100123456, type: 'supergroup' },
+          from: { id: 987654321 },
+          message_id: 13,
+        })
+      ).authorized,
+      false,
+      'Non-admin user must not be authorized'
+    );
+    const validAdminCtx = await resolveHistoryChatAdminContextFn(t17Env, {
+      chat: { id: -100123456, type: 'supergroup', title: 'Admin Group' },
+      from: { id: 123456789 },
+      message_id: 14,
+    });
+    assert.equal(validAdminCtx.authorized, true);
+    assert.equal(validAdminCtx.adminDmId, '123456789');
+
+    // 17.3 createForumTopic (resolveOrCreateDeliveryTopic): enforce negative ID, blocklist, and getChatMember admin/creator
+    t17TelegramCalls.length = 0;
+    const topicForeignPos = await resolveOrCreateDeliveryTopicFn(t17Env, {
+      ownerChatId: '555000111',
+      targetChatId: '666000222',
+      topicRoutingMode: 'by_type',
+      typeCode: 'm',
+      title: 'Filme',
+    });
+    assert.equal(topicForeignPos.topicId, '');
+    assert.equal(topicForeignPos.source, 'forbidden_target');
+    assert.equal(t17TelegramCalls.some((c) => c.url.includes('/createForumTopic')), false);
+
+    // Blocked system chat (registered in history_index_channels)
+    t17Sqlite
+      .prepare(
+        `INSERT INTO history_index_channels (channel_id, label, role, enabled, updated_at)
+         VALUES ('-100999888777', 'System Harvest Index', 'probe_index', 1, ?)`
+      )
+      .run(Date.now());
+    t17TelegramCalls.length = 0;
+    t17ChatMemberStatus = 'creator';
+    const topicBlockedChat = await resolveOrCreateDeliveryTopicFn(t17Env, {
+      ownerChatId: '555000111',
+      targetChatId: '-100999888777',
+      topicRoutingMode: 'by_type',
+      typeCode: 'm',
+      title: 'Filme',
+    });
+    assert.equal(topicBlockedChat.topicId, '');
+    assert.equal(topicBlockedChat.source, 'blocked_target');
+    assert.equal(t17TelegramCalls.some((c) => c.url.includes('/createForumTopic')), false);
+
+    // Non-admin member in non-blocked negative group -> rejected
+    t17TelegramCalls.length = 0;
+    t17ChatMemberStatus = 'member';
+    const topicNonAdmin = await resolveOrCreateDeliveryTopicFn(t17Env, {
+      ownerChatId: '555000111',
+      targetChatId: '-100777666555',
+      topicRoutingMode: 'by_type',
+      typeCode: 'm',
+      title: 'Filme',
+    });
+    assert.equal(topicNonAdmin.topicId, '');
+    assert.equal(topicNonAdmin.source, 'forbidden_target');
+    assert.equal(t17TelegramCalls.some((c) => c.url.includes('/createForumTopic')), false);
+
+    // Administrator in non-blocked negative group -> allowed
+    t17TelegramCalls.length = 0;
+    t17ChatMemberStatus = 'administrator';
+    const topicAdminOk = await resolveOrCreateDeliveryTopicFn(t17Env, {
+      ownerChatId: '555000111',
+      targetChatId: '-100777666555',
+      topicRoutingMode: 'by_type',
+      typeCode: 'm',
+      title: 'Filme',
+    });
+    assert.equal(topicAdminOk.topicId, '777');
+    assert.equal(topicAdminOk.autoCreated, true);
+    assert.equal(t17TelegramCalls.some((c) => c.url.includes('/createForumTopic')), true);
+
+    // 17.4 drainAntiSpamQueue: HTTP 403 / guestOrBlocked immediately marked "failed" (never "delivered", never retried)
+    antiSpamStateRef.queue = [];
+    antiSpamStateRef.recentProcessed = [];
+    t17SendMessageStatus = 403;
+    await enqueueAntiSpamJobFn(t17Env, {
+      id: 'job_t17_403',
+      chatId: '444000111',
+      title: 'Blocked User Card',
+      fileId: 'tmdb_card_403',
+      caption: 'Test 403',
+      scheduledAt: Date.now() - 1000,
+    });
+    const drain403 = await drainAntiSpamQueueFn(t17Env, 4, true);
+    assert.equal(drain403.drainedCount, 0, 'HTTP 403 must never count as delivered');
+    assert.equal(
+      antiSpamStateRef.queue.some((q: any) => q.id === 'job_t17_403'),
+      false,
+      'HTTP 403 job must not remain queued for retries'
+    );
+    assert.equal(antiSpamStateRef.recentProcessed[0]?.id, 'job_t17_403');
+    assert.equal(antiSpamStateRef.recentProcessed[0]?.status, 'failed');
+    t17SendMessageStatus = 200;
+
+    // 17.5 FloodWait isolated per (botId, chatId) & retryAfterSec capped (custom bot never freezes main bot)
+    const fwCustom = registerAntiSpam429FloodWaitFn(999999, '111222', t17CustomToken);
+    assert.ok(fwCustom.retryAfterSec <= 120, 'retryAfterSec must be capped to <= 120s');
+    assert.equal(
+      evaluateAntiSpamSlotFn('111222', 'sendVideo', false, t17CustomToken).canSendNow,
+      false,
+      'Custom bot must be throttled on the affected chat'
+    );
+    assert.equal(
+      evaluateAntiSpamSlotFn('333444', 'sendVideo', false, t17CustomToken).canSendNow,
+      true,
+      'Custom bot on a different chat must NOT be throttled'
+    );
+    assert.equal(
+      evaluateAntiSpamSlotFn('111222', 'sendVideo', false, t17MainToken).canSendNow,
+      true,
+      'Main bot on the same chat must NEVER be frozen by custom bot FloodWait'
+    );
+    assert.equal(
+      evaluateAntiSpamSlotFn('111222', 'sendVideo', false).canSendNow,
+      true,
+      'Default main-bot slot evaluation must NEVER be frozen by custom bot FloodWait'
+    );
+    // Main-bot queue job drains normally even while custom bot has active FloodWait on the exact same chat
+    antiSpamStateRef.queue = [];
+    t17Sqlite.prepare(`DELETE FROM tg_anti_spam_queue`).run();
+    await enqueueAntiSpamJobFn(t17Env, {
+      id: 'job_t17_custom_fw',
+      chatId: '111222',
+      title: 'Custom Bot Blocked Job',
+      fileId: 'tmdb_card_custom_fw',
+      caption: 'Should stay queued',
+      customBotToken: t17CustomToken,
+    });
+    await enqueueAntiSpamJobFn(t17Env, {
+      id: 'job_t17_main_ok',
+      chatId: '111222',
+      title: 'Main Bot Job',
+      fileId: 'tmdb_card_main_ok',
+      caption: 'Hello main',
+    });
+    const pastTs = Date.now() - 1000;
+    for (const q of antiSpamStateRef.queue) q.scheduledAt = pastTs;
+    t17Sqlite.prepare(`UPDATE tg_anti_spam_queue SET scheduled_at = ?`).run(pastTs);
+    const drainMain = await drainAntiSpamQueueFn(t17Env, 4, false);
+    assert.equal(drainMain.drainedCount, 1, 'Main bot queue must drain while custom bot is in FloodWait');
+    assert.equal(
+      antiSpamStateRef.queue.some((q: any) => q.id === 'job_t17_custom_fw'),
+      true,
+      'Custom bot job must stay queued during its own FloodWait'
+    );
+    assert.equal(
+      antiSpamStateRef.queue.some((q: any) => q.id === 'job_t17_main_ok'),
+      false,
+      'Main bot job must be drained despite custom bot FloodWait'
+    );
+
+    // 17.6 copyMessagesBatch: only bundle without custom caption / correlationTag; otherwise individual copyMessage
+    t17TelegramCalls.length = 0;
+    const batchWithCap = await tgApiFn(t17Env).copyMessagesBatch('777002', '-100555111222', [10, 11], {
+      caption: 'Saubere Custom-Caption',
+    });
+    assert.equal(batchWithCap.ok, true);
+    assert.equal(batchWithCap.usedSingleCopyMessage, true);
+    assert.equal(t17TelegramCalls.filter((c) => c.url.includes('/copyMessages')).length, 0);
+    assert.equal(t17TelegramCalls.filter((c) => c.url.includes('/copyMessage')).length, 2);
+
+    t17TelegramCalls.length = 0;
+    const batchWithCorr = await tgApiFn(t17Env).copyMessagesBatch('777002', '-100555111222', [12, 13], {
+      correlationTag: 'tp:0123456789abcdef',
+    });
+    assert.equal(batchWithCorr.ok, true);
+    assert.equal(t17TelegramCalls.filter((c) => c.url.includes('/copyMessages')).length, 0);
+    assert.ok(
+      t17TelegramCalls
+        .filter((c) => c.url.includes('/copyMessage'))
+        .every((c) => String(c.body?.caption || '').includes('tp:0123456789abcdef'))
+    );
+
+    t17TelegramCalls.length = 0;
+    const batchPlain = await tgApiFn(t17Env).copyMessagesBatch('777002', '-100555111222', [14, 15], {});
+    assert.equal(batchPlain.ok, true);
+    const copyMessagesCalls = t17TelegramCalls.filter((c) => c.url.includes('/copyMessages'));
+    assert.equal(copyMessagesCalls.length, 1);
+    assert.equal(copyMessagesCalls[0].body?.remove_caption, true, 'copyMessages must strip original source captions by default');
+
+    // Queue drain with custom captions must NOT batch into copyMessages
+    t17TelegramCalls.length = 0;
+    antiSpamStateRef.queue = [];
+    await enqueueAntiSpamJobFn(t17Env, {
+      id: 'job_t17_cap_1',
+      chatId: '777003',
+      title: 'Ep 1',
+      fileId: 'tg_export_555111222_20',
+      caption: 'Custom Ep 1',
+      scheduledAt: Date.now() - 2000,
+    });
+    await enqueueAntiSpamJobFn(t17Env, {
+      id: 'job_t17_cap_2',
+      chatId: '777003',
+      title: 'Ep 2',
+      fileId: 'tg_export_555111222_21',
+      caption: 'Custom Ep 2',
+      scheduledAt: Date.now() - 1000,
+    });
+    const drainCapRes = await drainAntiSpamQueueFn(t17Env, 4, true);
+    assert.equal(drainCapRes.drainedCount, 2);
+    assert.equal(
+      t17TelegramCalls.filter((c) => c.url.includes('/copyMessages')).length,
+      0,
+      'drainAntiSpamQueue must not bundle jobs with custom captions via copyMessages'
+    );
+    assert.equal(t17TelegramCalls.filter((c) => c.url.includes('/copyMessage')).length, 2);
+
+    // 17.7 SOURCE_GROUP_CHAT_ID priority: explicit sourceBridgeChatId > parsed rawChannelId > env.SOURCE_GROUP_CHAT_ID fallback
+    const refParsedWins = parseTgExportRefFn('tg_export_123456789_55', t17Env);
+    assert.equal(refParsedWins.fromChatId, '-100123456789', 'Parsed rawChannelId must take priority over env.SOURCE_GROUP_CHAT_ID');
+    const refExplicitWins = parseTgExportRefFn('tg_export_123456789_55', t17Env, '-100888777666');
+    assert.equal(refExplicitWins.fromChatId, '-100888777666', 'Explicit sourceBridgeChatId must take priority');
+    const refFallbackUsed = parseTgExportRefFn('tg_export_0_55', t17Env);
+    assert.equal(refFallbackUsed.fromChatId, '-100444555666', 'env.SOURCE_GROUP_CHAT_ID must only apply as fallback when channel ID is missing/0');
+
+    // 17.8 d1EncryptAtRestText: supports env.TELEGRAM_BOT_TOKEN and fails closed when no key is configured
+    const encWithTgTok = await d1EncryptAtRestTextFn({ TELEGRAM_BOT_TOKEN: t17MainToken }, 'secret-payload', 'test.aad');
+    assert.ok(encWithTgTok.startsWith('tp1enc:'), 'd1EncryptAtRestText must encrypt using env.TELEGRAM_BOT_TOKEN');
+    const decWithTgTok = await d1DecryptAtRestTextFn({ TELEGRAM_BOT_TOKEN: t17MainToken }, encWithTgTok, 'test.aad');
+    assert.equal(decWithTgTok, 'secret-payload');
+    await assert.rejects(
+      () => d1EncryptAtRestTextFn({}, 'must-not-be-plaintext', 'test.aad'),
+      /D1_AT_REST_KEY_MISSING/,
+      'd1EncryptAtRestText must fail closed when no encryption secret is configured'
+    );
+
+    console.log('[PASS] 17. 8 Bot/Delivery/Parser/Crypto Security Regressions (Custom-Bot isolation, Co-Admin closed, createForumTopic guards, 403 failed, FloodWait isolation, copyMessagesBatch caption guard, SOURCE_GROUP_CHAT_ID priority, fail-closed D1 encryption)');
+  }
+
+  // ==========================================================================
+  // TEST 18: TMA Frontend/Worker Regressions (active_stream_chunks CAS,
+  //          Multi-Batch Sequential Revisions, move_item_folder Folder Validation)
+  // ==========================================================================
+  {
+    const meta18 = sqlite
+      .prepare('SELECT catalog_revision_id, db_epoch_id, current_key_version, min_write_key_version FROM system_meta WHERE id = 1')
+      .get() as {
+      catalog_revision_id: number;
+      db_epoch_id: string;
+      current_key_version: number;
+      min_write_key_version: number;
+    };
+    const startRev18 = Number(meta18.catalog_revision_id || 0);
+    const keyVer18 = Math.max(Number(meta18.current_key_version || 1), Number(meta18.min_write_key_version || 1));
+
+    // 18.1a Valid active_stream_chunks CAS upsert via POST /api/v1/admin/batch
+    const chunkChan18 = '-1001888777666';
+    const chunkMsgId18 = 4201;
+    const chunkTdlibId18 = Number(BigInt(chunkMsgId18) << 20n);
+    const batch1Res = await callWorker('POST', '/api/v1/admin/batch', {
+      adminSign: true,
+      body: {
+        db_epoch_id: meta18.db_epoch_id,
+        expected_catalog_revision_id: startRev18,
+        key_version: keyVer18,
+        storage_channels: [
+          { channel_id: chunkChan18, role: 'storage', zone: 'eu-central', account_slot: 1, dc_id: 2, is_active: 1 },
+        ],
+        media_catalog: [
+          {
+            media_id: 'm_18001',
+            tmdb_id: 18001,
+            media_type: 'movie',
+            key_version: keyVer18,
+            encrypted_meta_b64u: makeGcm02Envelope(1024, 81),
+          },
+        ],
+        active_stream_chunks: [
+          {
+            source_id: 'src_test18_chunk01',
+            chunk_index: 0,
+            channel_id: chunkChan18,
+            bot_api_message_id: chunkMsgId18,
+            tdlib_message_id: chunkTdlibId18,
+            byte_offset: 0,
+            byte_size: 2097152,
+            sha256: 'a'.repeat(64),
+          },
+        ],
+      },
+    });
+    assert.equal(batch1Res.status, 200, `Batch 1 with active_stream_chunks must succeed, got ${batch1Res.status} ${JSON.stringify(batch1Res.json)}`);
+    assert.equal(batch1Res.json.catalog_revision_id, startRev18 + 1);
+    assert.equal(batch1Res.json.active_stream_chunks_upserted, 1);
+
+    const storedChunk18 = sqlite
+      .prepare('SELECT source_id, chunk_index, channel_id, bot_api_message_id, tdlib_message_id, byte_offset, byte_size, sha256 FROM active_stream_chunks WHERE source_id = ? AND chunk_index = 0')
+      .get('src_test18_chunk01') as any;
+    assert.ok(storedChunk18, 'active_stream_chunks row must be persisted in D1');
+    assert.equal(storedChunk18.channel_id, chunkChan18);
+    assert.equal(Number(storedChunk18.bot_api_message_id), chunkMsgId18);
+    assert.equal(Number(storedChunk18.tdlib_message_id), chunkTdlibId18);
+    assert.equal(Number(storedChunk18.byte_size), 2097152);
+    assert.equal(storedChunk18.sha256, 'a'.repeat(64));
+
+    // 18.1b Stale expected_catalog_revision_id MUST fail with 409 and write 0 active_stream_chunks rows
+    const staleChunkRes = await callWorker('POST', '/api/v1/admin/batch', {
+      adminSign: true,
+      body: {
+        db_epoch_id: meta18.db_epoch_id,
+        expected_catalog_revision_id: startRev18,
+        key_version: keyVer18,
+        active_stream_chunks: [
+          {
+            source_id: 'src_test18_stale_never',
+            chunk_index: 0,
+            channel_id: chunkChan18,
+            bot_api_message_id: 4202,
+            tdlib_message_id: Number(BigInt(4202) << 20n),
+            byte_offset: 0,
+            byte_size: 1024,
+            sha256: '',
+          },
+        ],
+      },
+    });
+    assert.equal(staleChunkRes.status, 409);
+    assert.equal(staleChunkRes.json.error, 'VERSION_CONFLICT');
+    assert.equal(staleChunkRes.json.server_revision_id, startRev18 + 1);
+    assert.equal(
+      sqlite.prepare('SELECT 1 FROM active_stream_chunks WHERE source_id = ?').get('src_test18_stale_never'),
+      undefined,
+      'Stale CAS batch must write 0 rows to active_stream_chunks'
+    );
+
+    // 18.1c Invalid active_stream_chunks (bad tdlib_message_id bitshift) -> 400 INVALID_ACTIVE_STREAM_CHUNK
+    const badChunkRes = await callWorker('POST', '/api/v1/admin/batch', {
+      adminSign: true,
+      body: {
+        db_epoch_id: meta18.db_epoch_id,
+        expected_catalog_revision_id: startRev18 + 1,
+        key_version: keyVer18,
+        active_stream_chunks: [
+          {
+            source_id: 'src_test18_bad_shift',
+            chunk_index: 0,
+            channel_id: chunkChan18,
+            bot_api_message_id: 4203,
+            tdlib_message_id: 4203, // Missing << 20 bitshift
+            byte_offset: 0,
+            byte_size: 1024,
+            sha256: '',
+          },
+        ],
+      },
+    });
+    assert.equal(badChunkRes.status, 400);
+    assert.equal(badChunkRes.json.error, 'INVALID_ACTIVE_STREAM_CHUNK');
+
+    // 18.1d Multi-batch sequential progression using previous batch's catalog_revision_id
+    const batch2Res = await callWorker('POST', '/api/v1/admin/batch', {
+      adminSign: true,
+      body: {
+        db_epoch_id: meta18.db_epoch_id,
+        expected_catalog_revision_id: Number(batch1Res.json.catalog_revision_id),
+        key_version: keyVer18,
+        media_catalog: [
+          {
+            media_id: 'm_18002',
+            tmdb_id: 18002,
+            media_type: 'movie',
+            key_version: keyVer18,
+            encrypted_meta_b64u: makeGcm02Envelope(1024, 82),
+          },
+        ],
+        active_stream_chunks: [
+          {
+            source_id: 'src_test18_chunk02',
+            chunk_index: 0,
+            channel_id: chunkChan18,
+            bot_api_message_id: 4204,
+            tdlib_message_id: Number(BigInt(4204) << 20n),
+            byte_offset: 0,
+            byte_size: 4096,
+            sha256: '',
+          },
+        ],
+      },
+    });
+    assert.equal(batch2Res.status, 200);
+    assert.equal(batch2Res.json.catalog_revision_id, startRev18 + 2);
+    assert.equal(batch2Res.json.active_stream_chunks_upserted, 1);
+
+    // 18.2 Server-side targetFolderId validation in POST /api/tma/wishlist (move_item_folder)
+    const tgUser18 = 918000018;
+    const initData18 = await buildSignedInitData(AUTH_BOT_TOKEN, { id: tgUser18, first_name: 'Tester18' }, Math.floor(Date.now() / 1000));
+    const tmaHdrs18 = {
+      Origin: 'https://teleport.example.com',
+      'User-Agent': 'Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36',
+      'X-Telegram-Init-Data': initData18,
+    };
+
+    // Add an item to wishlist
+    const addWl18 = await callWorker('POST', '/api/tma/wishlist', {
+      ip: '198.51.100.241',
+      headers: tmaHdrs18,
+      body: {
+        action: 'toggle_item',
+        type: 'm',
+        id: '18001',
+        meta: { title: 'Test Movie 18', year: '2026', rating: 8.1, poster_path: '/p18.jpg', genres: 'Drama' },
+      },
+    });
+    assert.equal(addWl18.status, 200, `toggle_item must succeed, got ${addWl18.status} ${JSON.stringify(addWl18.json)}`);
+    assert.equal(addWl18.json.saved, true);
+
+    // Query GET /api/tma/wishlist to obtain the real saved item uid (e.g. m_18001_cat_movies)
+    const getWl18 = await callWorker('GET', '/api/tma/wishlist', {
+      ip: '198.51.100.241',
+      headers: tmaHdrs18,
+    });
+    assert.equal(getWl18.status, 200);
+    const savedItem18 = (getWl18.json?.items || []).find((it: any) => String(it.tmdbId) === '18001');
+    assert.ok(savedItem18 && savedItem18.uid, `Saved item 18001 must exist in wishlist, got ${JSON.stringify(getWl18.json?.items)}`);
+    const savedUid18 = String(savedItem18.uid);
+
+    // Create one legitimate custom folder
+    const createFld18 = await callWorker('POST', '/api/tma/wishlist', {
+      ip: '198.51.100.241',
+      headers: tmaHdrs18,
+      body: { action: 'create_folder', name: 'Meine Liste 18', isPlaylist: true },
+    });
+    assert.equal(createFld18.status, 200);
+    const validFolderId18 = String(createFld18.json?.folder?.id || '');
+    assert.ok(validFolderId18.length > 0, 'Created folder must have a valid ID');
+
+    // Attempt move_item_folder with injected XSS / non-existent targetFolderId -> MUST be rejected with 400
+    const xssMove18 = await callWorker('POST', '/api/tma/wishlist', {
+      ip: '198.51.100.241',
+      headers: tmaHdrs18,
+      body: {
+        action: 'move_item_folder',
+        uid: savedUid18,
+        targetFolderId: "evil'alert(1)'",
+      },
+    });
+    assert.equal(xssMove18.status, 400, `Injected/non-existent targetFolderId MUST be rejected with HTTP 400, got ${xssMove18.status} ${JSON.stringify(xssMove18.json)}`);
+    assert.match(String(xssMove18.json?.error || ''), /Ziel-Ordner/i);
+
+    const unknownMove18 = await callWorker('POST', '/api/tma/wishlist', {
+      ip: '198.51.100.241',
+      headers: tmaHdrs18,
+      body: {
+        action: 'move_item_folder',
+        uid: savedUid18,
+        targetFolderId: 'f_does_not_exist_999',
+      },
+    });
+    assert.equal(unknownMove18.status, 400, `Unknown targetFolderId MUST be rejected with HTTP 400, got ${unknownMove18.status} ${JSON.stringify(unknownMove18.json)}`);
+    assert.match(String(unknownMove18.json?.error || ''), /Ziel-Ordner/i);
+
+    // Moving to a valid folder returned by getFolders() MUST succeed (200)
+    const validMove18 = await callWorker('POST', '/api/tma/wishlist', {
+      ip: '198.51.100.241',
+      headers: tmaHdrs18,
+      body: {
+        action: 'move_item_folder',
+        uid: savedUid18,
+        targetFolderId: validFolderId18,
+      },
+    });
+    assert.equal(validMove18.status, 200, `Moving to valid folder must succeed, got ${validMove18.status} ${JSON.stringify(validMove18.json)}`);
+    assert.equal(validMove18.json.folderId, validFolderId18);
+
+    // Moving back to default category ("root") MUST succeed (200)
+    const rootMove18 = await callWorker('POST', '/api/tma/wishlist', {
+      ip: '198.51.100.241',
+      headers: tmaHdrs18,
+      body: {
+        action: 'move_item_folder',
+        uid: String(validMove18.json.uid),
+        targetFolderId: 'root',
+      },
+    });
+    assert.equal(rootMove18.status, 200, `Moving back to root must succeed, got ${rootMove18.status} ${JSON.stringify(rootMove18.json)}`);
+    assert.equal(rootMove18.json.folderId, 'cat_movies');
+
+    console.log('[PASS] 18. TMA Batch/Security Regressions (active_stream_chunks CAS upsert/validation, sequential multi-batch revisions, move_item_folder server-side getFolders validation)');
+  }
+
+  // ==========================================================================
+  // TEST 19: Club Cards Hardening (expires_at_ms -> 410 CLUB_CARD_EXPIRED,
+  //          max_claims -> 410 CLUB_CARD_MAX_CLAIMS_REACHED,
+  //          require_telegram -> 401 TELEGRAM_AUTH_REQUIRED on unbound br_ cards)
+  // ==========================================================================
+  {
+    const makeClaimTok19 = async (seed: number) => {
+      const tok = new Uint8Array(32);
+      for (let i = 0; i < 32; i++) tok[i] = ((seed * 41 + i * 19 + 5) & 0xff) || 9;
+      const hashBuf = new Uint8Array(await webcrypto.subtle.digest('SHA-256', tok));
+      return { tokenB64u: bytesToB64u(tok), hashB64u: bytesToB64u(hashBuf) };
+    };
+    const signEncBind19 = async (
+      kp: Awaited<ReturnType<typeof genEd25519>>,
+      deviceId: string,
+      encPub: string
+    ) => kp.sign(`TP_ENC_BIND\n${deviceId}\n${encPub}\n${kp.publicKeyB64u}`);
+
+    const makeDev19 = async (deviceId: string, seed: number) => {
+      const kp = await genEd25519();
+      const encPub = makeValidX25519Pub(seed);
+      const bindSig = await signEncBind19(kp, deviceId, encPub);
+      return { kp, deviceId, encPub, bindSig };
+    };
+
+    // 19.1 Input validation on POST /api/v1/admin/club-cards/create (alias)
+    const tokBad19 = await makeClaimTok19(901);
+    const badExpPast = await callWorker('POST', '/api/v1/admin/club-cards/create', {
+      adminSign: true,
+      body: {
+        card_id: 'cc_t19_badexp01',
+        user_hash: 'br_190000000000000000000000000001',
+        claim_token_hash_b64u: tokBad19.hashB64u,
+        envelope_b64u: makeGcm02Envelope(1024, 901),
+        expires_at_ms: Date.now() - 5000,
+      },
+    });
+    assert.equal(badExpPast.status, 400);
+    assert.equal(badExpPast.json.error, 'INVALID_EXPIRES_AT');
+
+    const badExpDays = await callWorker('POST', '/api/v1/admin/club-cards/create', {
+      adminSign: true,
+      body: {
+        card_id: 'cc_t19_badexp02',
+        user_hash: 'br_190000000000000000000000000001',
+        claim_token_hash_b64u: tokBad19.hashB64u,
+        envelope_b64u: makeGcm02Envelope(1024, 901),
+        expires_days: -5,
+      },
+    });
+    assert.equal(badExpDays.status, 400);
+    assert.equal(badExpDays.json.error, 'INVALID_EXPIRES_DAYS');
+
+    const badMaxClaims = await callWorker('POST', '/api/v1/admin/club-cards/create', {
+      adminSign: true,
+      body: {
+        card_id: 'cc_t19_badmax01',
+        user_hash: 'br_190000000000000000000000000001',
+        claim_token_hash_b64u: tokBad19.hashB64u,
+        envelope_b64u: makeGcm02Envelope(1024, 901),
+        max_claims: -1,
+      },
+    });
+    assert.equal(badMaxClaims.status, 400);
+    assert.equal(badMaxClaims.json.error, 'INVALID_MAX_CLAIMS');
+
+    // 19.2 Backwards compatibility: expires_at_ms=0, max_claims=0, require_telegram=false claims on br_ without Telegram auth
+    const brCompatUh = 'br_190000000000000000000000000010';
+    const tokCompat19 = await makeClaimTok19(902);
+    const createCompat = await callWorker('POST', '/api/v1/admin/club-cards', {
+      adminSign: true,
+      body: {
+        card_id: 'cc_t19_compat01',
+        user_hash: brCompatUh,
+        claim_token_hash_b64u: tokCompat19.hashB64u,
+        envelope_b64u: makeGcm02Envelope(1024, 902),
+        device_tier: 'leaf',
+      },
+    });
+    assert.equal(createCompat.status, 200);
+    assert.equal(createCompat.json.expires_at_ms, 0);
+    assert.equal(createCompat.json.max_claims, 0);
+    assert.equal(createCompat.json.claims_count, 0);
+    assert.equal(createCompat.json.require_telegram, false);
+
+    const devCompat = await makeDev19('dev_t19_compat_01', 902);
+    const claimCompat = await callWorker('POST', '/api/v1/club-card/claim', {
+      ip: '198.51.100.242',
+      body: {
+        card_id: 'cc_t19_compat01',
+        claim_token_b64u: tokCompat19.tokenB64u,
+        device_id: devCompat.deviceId,
+        device_pubkey_b64u: devCompat.kp.publicKeyB64u,
+        enc_pub_key: devCompat.encPub,
+        enc_key_sig_b64u: devCompat.bindSig,
+      },
+    });
+    assert.equal(claimCompat.status, 200, `Unlimited club card must claim cleanly, got ${claimCompat.status}`);
+    assert.equal(claimCompat.json.user_hash, brCompatUh);
+    assert.equal(claimCompat.json.claims_count, 1);
+    const brCompatSessionToken = String(claimCompat.json.session_token || '');
+    assert.ok(brCompatSessionToken.startsWith('tp1s.'));
+
+    // 19.3 Optional expiration (expires_at_ms > 0): valid before expiry, rejected with 410 CLUB_CARD_EXPIRED after expiry
+    const brExpUh = 'br_190000000000000000000000000011';
+    const tokExp19 = await makeClaimTok19(903);
+    const futureExpMs = Date.now() + 3600 * 1000;
+    const createExp = await callWorker('POST', '/api/v1/admin/club-cards/create', {
+      adminSign: true,
+      body: {
+        card_id: 'cc_t19_exp01',
+        user_hash: brExpUh,
+        claim_token_hash_b64u: tokExp19.hashB64u,
+        envelope_b64u: makeGcm02Envelope(1024, 903),
+        device_tier: 'leaf',
+        expires_at_ms: futureExpMs,
+      },
+    });
+    assert.equal(createExp.status, 200);
+    assert.equal(createExp.json.expires_at_ms, futureExpMs);
+
+    const devExp1 = await makeDev19('dev_t19_exp_01', 903);
+    const claimExpOk = await callWorker('POST', '/api/v1/club-card/claim', {
+      ip: '198.51.100.242',
+      body: {
+        card_id: 'cc_t19_exp01',
+        claim_token_b64u: tokExp19.tokenB64u,
+        device_id: devExp1.deviceId,
+        device_pubkey_b64u: devExp1.kp.publicKeyB64u,
+        enc_pub_key: devExp1.encPub,
+        enc_key_sig_b64u: devExp1.bindSig,
+      },
+    });
+    assert.equal(claimExpOk.status, 200);
+    assert.equal(claimExpOk.json.claims_count, 1);
+
+    // Expire card in D1 -> next claim MUST return 410 CLUB_CARD_EXPIRED and not create device
+    sqlite
+      .prepare('UPDATE club_cards SET expires_at_ms = ? WHERE card_id = ?')
+      .run(Date.now() - 1000, 'cc_t19_exp01');
+    const devExp2 = await makeDev19('dev_t19_exp_02', 904);
+    const claimExpExpired = await callWorker('POST', '/api/v1/club-card/claim', {
+      ip: '198.51.100.242',
+      body: {
+        card_id: 'cc_t19_exp01',
+        claim_token_b64u: tokExp19.tokenB64u,
+        device_id: devExp2.deviceId,
+        device_pubkey_b64u: devExp2.kp.publicKeyB64u,
+        enc_pub_key: devExp2.encPub,
+        enc_key_sig_b64u: devExp2.bindSig,
+      },
+    });
+    assert.equal(claimExpExpired.status, 410);
+    assert.equal(claimExpExpired.json.error, 'CLUB_CARD_EXPIRED');
+    assert.equal(
+      sqlite.prepare('SELECT 1 FROM user_devices WHERE device_id = ?').get(devExp2.deviceId),
+      undefined,
+      'Expired club card claim must never insert user_devices row'
+    );
+    const expRowAfter = sqlite
+      .prepare('SELECT claims_count FROM club_cards WHERE card_id = ?')
+      .get('cc_t19_exp01') as { claims_count: number };
+    assert.equal(expRowAfter.claims_count, 1, 'Expired claim must not increment claims_count');
+
+    // 19.4 Optional max_claims guard: max_claims=1 succeeds once, second claim returns 410 CLUB_CARD_MAX_CLAIMS_REACHED
+    const brMaxUh = 'br_190000000000000000000000000012';
+    const tokMax19 = await makeClaimTok19(905);
+    const createMax = await callWorker('POST', '/api/v1/admin/club-cards/create', {
+      adminSign: true,
+      body: {
+        card_id: 'cc_t19_max01',
+        user_hash: brMaxUh,
+        claim_token_hash_b64u: tokMax19.hashB64u,
+        envelope_b64u: makeGcm02Envelope(1024, 905),
+        device_tier: 'leaf',
+        max_claims: 1,
+      },
+    });
+    assert.equal(createMax.status, 200);
+    assert.equal(createMax.json.max_claims, 1);
+
+    const devMax1 = await makeDev19('dev_t19_max_01', 905);
+    const claimMax1 = await callWorker('POST', '/api/v1/club-card/claim', {
+      ip: '198.51.100.243',
+      body: {
+        card_id: 'cc_t19_max01',
+        claim_token_b64u: tokMax19.tokenB64u,
+        device_id: devMax1.deviceId,
+        device_pubkey_b64u: devMax1.kp.publicKeyB64u,
+        enc_pub_key: devMax1.encPub,
+        enc_key_sig_b64u: devMax1.bindSig,
+      },
+    });
+    assert.equal(claimMax1.status, 200);
+    assert.equal(claimMax1.json.claims_count, 1);
+
+    const devMax2 = await makeDev19('dev_t19_max_02', 906);
+    const claimMax2 = await callWorker('POST', '/api/v1/club-card/claim', {
+      ip: '198.51.100.243',
+      body: {
+        card_id: 'cc_t19_max01',
+        claim_token_b64u: tokMax19.tokenB64u,
+        device_id: devMax2.deviceId,
+        device_pubkey_b64u: devMax2.kp.publicKeyB64u,
+        enc_pub_key: devMax2.encPub,
+        enc_key_sig_b64u: devMax2.bindSig,
+      },
+    });
+    assert.equal(claimMax2.status, 410);
+    assert.equal(claimMax2.json.error, 'CLUB_CARD_MAX_CLAIMS_REACHED');
+    assert.equal(
+      sqlite.prepare('SELECT 1 FROM user_devices WHERE device_id = ?').get(devMax2.deviceId),
+      undefined,
+      'Exhausted max_claims club card must not insert user_devices row'
+    );
+
+    // 19.5 require_telegram=true on unbound br_ club card (+ _fb sibling)
+    const brReqTgUh = 'br_190000000000000000000000000013';
+    const tokReqTg19 = await makeClaimTok19(907);
+    const tokReqTgFb19 = await makeClaimTok19(908);
+    const createReqTg = await callWorker('POST', '/api/v1/admin/club-cards/create', {
+      adminSign: true,
+      body: {
+        card_id: 'cc_t19_reqtg01',
+        user_hash: brReqTgUh,
+        claim_token_hash_b64u: tokReqTg19.hashB64u,
+        envelope_b64u: makeGcm02Envelope(1024, 907),
+        device_tier: 'leaf',
+        expires_days: 30,
+        require_telegram: true,
+      },
+    });
+    assert.equal(createReqTg.status, 200);
+    assert.equal(createReqTg.json.require_telegram, true);
+    assert.ok(createReqTg.json.expires_at_ms > Date.now());
+
+    const createReqTgFb = await callWorker('POST', '/api/v1/admin/club-cards/create', {
+      adminSign: true,
+      body: {
+        card_id: 'cc_t19_reqtg01_fb',
+        user_hash: brReqTgUh,
+        claim_token_hash_b64u: tokReqTgFb19.hashB64u,
+        envelope_b64u: makeGcm02Envelope(1024, 908),
+        device_tier: 'leaf',
+        expires_days: 30,
+        require_telegram: true,
+      },
+    });
+    assert.equal(createReqTgFb.status, 200);
+
+    // 19.5a Claim without Telegram auth -> 401 TELEGRAM_AUTH_REQUIRED (card remains unused on br_)
+    const devReqNoAuth = await makeDev19('dev_t19_reqtg_01', 907);
+    const claimNoAuth = await callWorker('POST', '/api/v1/club-card/claim', {
+      ip: '198.51.100.244',
+      body: {
+        card_id: 'cc_t19_reqtg01',
+        claim_token_b64u: tokReqTg19.tokenB64u,
+        device_id: devReqNoAuth.deviceId,
+        device_pubkey_b64u: devReqNoAuth.kp.publicKeyB64u,
+        enc_pub_key: devReqNoAuth.encPub,
+        enc_key_sig_b64u: devReqNoAuth.bindSig,
+      },
+    });
+    assert.equal(claimNoAuth.status, 401);
+    assert.equal(claimNoAuth.json.error, 'TELEGRAM_AUTH_REQUIRED');
+
+    // 19.5b Claim with a br_-derived session token -> MUST ALSO be rejected with 401 TELEGRAM_AUTH_REQUIRED
+    const claimWithBrSession = await callWorker('POST', '/api/v1/club-card/claim', {
+      ip: '198.51.100.244',
+      headers: { Authorization: `Bearer ${brCompatSessionToken}` },
+      body: {
+        card_id: 'cc_t19_reqtg01',
+        claim_token_b64u: tokReqTg19.tokenB64u,
+        device_id: devReqNoAuth.deviceId,
+        device_pubkey_b64u: devReqNoAuth.kp.publicKeyB64u,
+        enc_pub_key: devReqNoAuth.encPub,
+        enc_key_sig_b64u: devReqNoAuth.bindSig,
+      },
+    });
+    assert.equal(claimWithBrSession.status, 401);
+    assert.equal(claimWithBrSession.json.error, 'TELEGRAM_AUTH_REQUIRED');
+
+    const reqCardStateUnclaimed = sqlite
+      .prepare('SELECT user_hash, last_used_at_ms, claims_count FROM club_cards WHERE card_id = ?')
+      .get('cc_t19_reqtg01') as { user_hash: string; last_used_at_ms: number; claims_count: number };
+    assert.equal(reqCardStateUnclaimed.user_hash, brReqTgUh);
+    assert.equal(reqCardStateUnclaimed.last_used_at_ms, 0);
+    assert.equal(reqCardStateUnclaimed.claims_count, 0);
+    assert.equal(
+      sqlite.prepare('SELECT 1 FROM user_devices WHERE device_id = ?').get(devReqNoAuth.deviceId),
+      undefined
+    );
+
+    // 19.5c First claim WITH valid Telegram initData -> 200 OK, rebinds card + _fb sibling, removes empty br_ placeholder
+    const tgId19a = 919000001;
+    const tgUh19a = bytesToB64u(await hmacSha256Bytes(USER_ID_PEPPER, String(tgId19a)));
+    const initData19a = await buildSignedInitData(
+      AUTH_BOT_TOKEN,
+      { id: tgId19a, first_name: 'Club19A' },
+      Math.floor(Date.now() / 1000)
+    );
+    const claimWithTg = await callWorker('POST', '/api/v1/club-card/claim', {
+      ip: '198.51.100.244',
+      headers: { 'X-Telegram-Init-Data': initData19a },
+      body: {
+        card_id: 'cc_t19_reqtg01',
+        claim_token_b64u: tokReqTg19.tokenB64u,
+        device_id: devReqNoAuth.deviceId,
+        device_pubkey_b64u: devReqNoAuth.kp.publicKeyB64u,
+        enc_pub_key: devReqNoAuth.encPub,
+        enc_key_sig_b64u: devReqNoAuth.bindSig,
+      },
+    });
+    assert.equal(claimWithTg.status, 200, `Valid Telegram initData must claim require_telegram card, got ${claimWithTg.status} ${JSON.stringify(claimWithTg.json)}`);
+    assert.equal(claimWithTg.json.user_hash, tgUh19a);
+    assert.equal(claimWithTg.json.claims_count, 1);
+    const tgSessionToken19a = String(claimWithTg.json.session_token || '');
+    assert.ok(tgSessionToken19a.startsWith('tp1s.'));
+    assert.equal(
+      sqlite.prepare('SELECT 1 FROM allowed_users WHERE user_hash = ?').get(brReqTgUh),
+      undefined,
+      'Old empty br_ placeholder must be deleted after Telegram rebind'
+    );
+    const fbCardAfter = sqlite
+      .prepare('SELECT user_hash FROM club_cards WHERE card_id = ?')
+      .get('cc_t19_reqtg01_fb') as { user_hash: string };
+    assert.equal(fbCardAfter.user_hash, tgUh19a, '_fb sibling card must also be rebound to real Telegram user_hash');
+
+    // 19.5d Subsequent claim on now-bound card (e.g. TV without Telegram initData) succeeds cleanly
+    const devReqTv = await makeDev19('dev_t19_reqtg_tv', 909);
+    const claimTvAfterBind = await callWorker('POST', '/api/v1/club-card/claim', {
+      ip: '198.51.100.244',
+      body: {
+        card_id: 'cc_t19_reqtg01',
+        claim_token_b64u: tokReqTg19.tokenB64u,
+        device_id: devReqTv.deviceId,
+        device_pubkey_b64u: devReqTv.kp.publicKeyB64u,
+        enc_pub_key: devReqTv.encPub,
+        enc_key_sig_b64u: devReqTv.bindSig,
+        platform: 'android_tv',
+      },
+    });
+    assert.equal(claimTvAfterBind.status, 200);
+    assert.equal(claimTvAfterBind.json.user_hash, tgUh19a);
+    assert.equal(claimTvAfterBind.json.claims_count, 2);
+
+    // 19.5e Unbound br_ card with require_telegram=true claimed via real non-br_ Bearer tp1s. session succeeds
+    const brReqSessUh = 'br_190000000000000000000000000014';
+    const tokReqSess19 = await makeClaimTok19(910);
+    const createReqSess = await callWorker('POST', '/api/v1/admin/club-cards/create', {
+      adminSign: true,
+      body: {
+        card_id: 'cc_t19_reqsess01',
+        user_hash: brReqSessUh,
+        claim_token_hash_b64u: tokReqSess19.hashB64u,
+        envelope_b64u: makeGcm02Envelope(1024, 910),
+        require_telegram: true,
+      },
+    });
+    assert.equal(createReqSess.status, 200);
+    const devReqSess = await makeDev19('dev_t19_reqsess_01', 910);
+    const claimWithRealSession = await callWorker('POST', '/api/v1/club-card/claim', {
+      ip: '198.51.100.245',
+      headers: { Authorization: `Bearer ${tgSessionToken19a}` },
+      body: {
+        card_id: 'cc_t19_reqsess01',
+        claim_token_b64u: tokReqSess19.tokenB64u,
+        device_id: devReqSess.deviceId,
+        device_pubkey_b64u: devReqSess.kp.publicKeyB64u,
+        enc_pub_key: devReqSess.encPub,
+        enc_key_sig_b64u: devReqSess.bindSig,
+      },
+    });
+    assert.equal(claimWithRealSession.status, 200);
+    assert.equal(claimWithRealSession.json.user_hash, tgUh19a);
+
+    // 19.6 Admin list exposes expires_at_ms, max_claims, claims_count, require_telegram (never envelope_b64u)
+    const list19 = await callWorker('GET', '/api/v1/admin/club-cards', { adminSign: true });
+    assert.equal(list19.status, 200);
+    const listedReqTg = (list19.json.cards || []).find((c: any) => c.card_id === 'cc_t19_reqtg01');
+    assert.ok(listedReqTg, 'cc_t19_reqtg01 must be returned by GET /api/v1/admin/club-cards');
+    assert.equal(Number(listedReqTg.require_telegram), 1);
+    assert.equal(Number(listedReqTg.claims_count), 2);
+    assert.equal(Number(listedReqTg.max_claims), 0);
+    assert.ok(Number(listedReqTg.expires_at_ms) > Date.now());
+    assert.equal(listedReqTg.envelope_b64u, undefined);
+
+    console.log('[PASS] 19. Club Cards Hardening (expires_at_ms 410 CLUB_CARD_EXPIRED, max_claims 410 CLUB_CARD_MAX_CLAIMS_REACHED, require_telegram 401 TELEGRAM_AUTH_REQUIRED, backwards-compat)');
   }
 
   console.log('\nALL TELEPORT V1.4-FINAL + K2–K6 WORKER-GUARDS & CHAOS TESTS PASSED');

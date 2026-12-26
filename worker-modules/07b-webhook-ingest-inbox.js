@@ -1360,23 +1360,15 @@
     };
   }
 
-  async function resolveBotAdminIdForChannelChat(env, chatId) {
-    try {
-      const admins = await tgApi(env).getChatAdministrators(chatId);
-      if (!Array.isArray(admins) || admins.length === 0) return "";
-      for (const adm of admins) {
-        const uid = adm?.user?.id;
-        if (uid && await isTelegramBotAdmin(env, uid)) {
-          return String(uid);
-        }
-      }
-    } catch (_e) {}
+  // Co-Admin-Eskalationsschutz: channel_post / anonyme Kanal-Beiträge besitzen keine
+  // verifizierbare menschliche Absender-ID (tgMsg.from.id). Ein Chat-Admin-Abgleich über
+  // getChatAdministrators würde jedem Co-Admin globale Bot-Admin-Rechte gewähren -> fail-closed.
+  async function resolveBotAdminIdForChannelChat(_env, _chatId) {
     return "";
   }
 
-  async function verifyChannelAutoIngestAdminAccess(env, chatId) {
-    const matchedAdminId = await resolveBotAdminIdForChannelChat(env, chatId);
-    return Boolean(matchedAdminId);
+  async function verifyChannelAutoIngestAdminAccess(_env, _chatId) {
+    return false;
   }
 
   // =========================================================================
@@ -1994,38 +1986,31 @@
     }
     const chatId = String(tgMsg.chat.id);
     const isGroupOrChannel = isChannelPost || isGroupOrChannelChat(tgMsg.chat.id);
-    const actorId = tgMsg.from?.id ? String(tgMsg.from.id) : "";
-    const isAnonymousGroupAdmin = Boolean(
-      isGroupOrChannel &&
-      !isChannelPost &&
-      (
-        actorId === "1087968824" ||
-        (tgMsg.sender_chat?.id && String(tgMsg.sender_chat.id) === chatId) ||
-        !actorId
-      )
+    const actorId = tgMsg.from?.id ? String(tgMsg.from.id).trim() : "";
+    const isAnonymousOrSystemActor = Boolean(
+      isChannelPost ||
+      !actorId ||
+      !/^\d{5,20}$/.test(actorId) ||
+      actorId === "1087968824" ||
+      actorId === "777000" ||
+      tgMsg.from?.is_bot === true ||
+      (isGroupOrChannel && tgMsg.sender_chat?.id && String(tgMsg.sender_chat.id) === chatId)
     );
 
-    let adminDmId = "";
-    if (!isGroupOrChannel) {
-      if (actorId && await isTelegramBotAdmin(env, actorId)) {
-        adminDmId = actorId;
-      }
-    } else if (!isChannelPost && !isAnonymousGroupAdmin && actorId) {
-      if (await isTelegramBotAdmin(env, actorId)) {
-        adminDmId = actorId;
-      }
-    } else {
-      adminDmId = await resolveBotAdminIdForChannelChat(env, chatId);
-    }
-
-    if (!adminDmId) {
+    if (isAnonymousOrSystemActor) {
       return { authorized: false };
     }
+
+    const isBotAdmin = await isTelegramBotAdmin(env, actorId);
+    if (!isBotAdmin) {
+      return { authorized: false };
+    }
+
     return {
       authorized: true,
-      adminDmId,
+      adminDmId: actorId,
       isGroupOrChannel,
-      isChannelPost,
+      isChannelPost: false,
       sourceChatId: chatId,
       sourceTitle: String(tgMsg.chat.title || tgMsg.chat.username || chatId),
       messageId: Number(tgMsg.message_id || 0),

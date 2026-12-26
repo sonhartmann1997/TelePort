@@ -479,6 +479,109 @@ class TeleportKeystoreVaultTest {
             assertTrue("Expected SecurityException, got ${t.javaClass.name}", t is SecurityException)
         }
     }
+
+    @Test
+    fun testWelcomeAccountSwitchLeafDowngradeAndAllZeroKeyRejection() {
+        val cl = IsolatedAndroidTestRuntime.newIsolatedClassLoader()
+        val vaultClass = cl.loadClass("com.teleport.app.TeleportKeystoreVault")
+        val cryptoV2Class = cl.loadClass("com.teleport.app.TeleportCryptoV2")
+        val payloadClass = cl.loadClass("com.teleport.app.TeleportCryptoV2\$WelcomeEnvelopePayloadV1")
+        val cryptoV2Inst = cryptoV2Class.getDeclaredField("INSTANCE").get(null)
+
+        val deriveEdPub = IsolatedAndroidTestRuntime.findMethod(cryptoV2Class, "deriveEd25519PublicKeyRaw", 1)
+        val encB64u = IsolatedAndroidTestRuntime.findMethod(cryptoV2Class, "encodeBase64Url", 1)
+
+        val adminSeed = ByteArray(32) { (it + 31).toByte() }
+        val adminPubRaw = IsolatedAndroidTestRuntime.invokeUnwrapping(cryptoV2Inst, deriveEdPub, adminSeed) as ByteArray
+        val adminPubB64u = IsolatedAndroidTestRuntime.invokeUnwrapping(cryptoV2Inst, encB64u, adminPubRaw) as String
+        val escrowPubB64u = IsolatedAndroidTestRuntime.invokeUnwrapping(cryptoV2Inst, encB64u, ByteArray(32) { 0x55 }) as String
+
+        val keyV1B64u = IsolatedAndroidTestRuntime.invokeUnwrapping(cryptoV2Inst, encB64u, ByteArray(32) { 0x12 }) as String
+        val userKeyB64u = IsolatedAndroidTestRuntime.invokeUnwrapping(cryptoV2Inst, encB64u, ByteArray(32) { 0x34 }) as String
+        val userPskB64u = IsolatedAndroidTestRuntime.invokeUnwrapping(cryptoV2Inst, encB64u, ByteArray(32) { 0x45 }) as String
+
+        val payloadCtor = payloadClass.constructors.first { it.parameterCount == 11 }
+        val trustedPayload = payloadCtor.newInstance(
+            1,
+            "vip",
+            "trusted",
+            mapOf(1 to keyV1B64u),
+            1,
+            userKeyB64u,
+            userPskB64u,
+            adminPubB64u,
+            escrowPubB64u,
+            "https://pub-r2-acct-a.example.com",
+            "Handy A"
+        )
+        val leafDowngradePayload = payloadCtor.newInstance(
+            1,
+            "vip",
+            "leaf",
+            mapOf(1 to keyV1B64u),
+            1,
+            userKeyB64u,
+            null,
+            adminPubB64u,
+            null,
+            "https://pub-r2-acct-a.example.com",
+            "Leaf Downgrade"
+        )
+        val acctBPayload = payloadCtor.newInstance(
+            1,
+            "vip",
+            "leaf",
+            mapOf(1 to keyV1B64u),
+            1,
+            userKeyB64u,
+            null,
+            adminPubB64u,
+            null,
+            null,
+            "Konto B"
+        )
+
+        val vault = vaultClass.getConstructor(Context::class.java).newInstance(fakeContext)
+        val saveWelcome = IsolatedAndroidTestRuntime.findMethod(vaultClass, "saveWelcomeEnvelopeMaterial", 5)
+        val getUserPsk = IsolatedAndroidTestRuntime.findMethod(vaultClass, "getUserPsk", 0)
+        val getDevicePsk = IsolatedAndroidTestRuntime.findMethod(vaultClass, "getDevicePsk", 0)
+        val getR2Url = IsolatedAndroidTestRuntime.findMethod(vaultClass, "getR2SnapshotPublicUrl", 0)
+        val getEscrow = IsolatedAndroidTestRuntime.findMethod(vaultClass, "getAdminEscrowX25519PubkeyB64u", 0)
+        val savePendingPairPsk = IsolatedAndroidTestRuntime.findMethod(vaultClass, "savePendingPairPsk", 1)
+        val saveLiveAppKeys = IsolatedAndroidTestRuntime.findMethod(vaultClass, "saveLiveAppKeys", 5)
+
+        // 1. Trusted Welcome stores userPsk + derived devicePsk + R2 URL + Escrow pubkey
+        IsolatedAndroidTestRuntime.invokeUnwrapping(vault, saveWelcome, trustedPayload, "usr_acct_a", "sess_a", false, false)
+        assertTrue(IsolatedAndroidTestRuntime.invokeUnwrapping(vault, getUserPsk) != null)
+        assertTrue(IsolatedAndroidTestRuntime.invokeUnwrapping(vault, getDevicePsk) != null)
+        assertEquals("https://pub-r2-acct-a.example.com", IsolatedAndroidTestRuntime.invokeUnwrapping(vault, getR2Url))
+        assertEquals(escrowPubB64u, IsolatedAndroidTestRuntime.invokeUnwrapping(vault, getEscrow))
+
+        // 2. Downgrading the same user to Leaf tier must clear BOTH userPsk and devicePsk
+        IsolatedAndroidTestRuntime.invokeUnwrapping(vault, saveWelcome, leafDowngradePayload, "usr_acct_a", "sess_a2", false, false)
+        assertEquals(null, IsolatedAndroidTestRuntime.invokeUnwrapping(vault, getUserPsk))
+        assertEquals(null, IsolatedAndroidTestRuntime.invokeUnwrapping(vault, getDevicePsk))
+
+        // 3. Switching to a different userHash with null R2/Escrow must NOT inherit account A's values
+        IsolatedAndroidTestRuntime.invokeUnwrapping(vault, saveWelcome, acctBPayload, "usr_acct_b", "sess_b", false, false)
+        assertEquals(null, IsolatedAndroidTestRuntime.invokeUnwrapping(vault, getR2Url))
+        assertEquals(null, IsolatedAndroidTestRuntime.invokeUnwrapping(vault, getEscrow))
+
+        // 4. All-zero 32-byte keys must be rejected by savePendingPairPsk and saveLiveAppKeys
+        val allZero32 = ByteArray(32)
+        try {
+            IsolatedAndroidTestRuntime.invokeUnwrapping(vault, savePendingPairPsk, allZero32)
+            fail("Expected IllegalArgumentException for all-zero pendingPairPsk")
+        } catch (t: Throwable) {
+            assertTrue("Expected IllegalArgumentException, got ${t.javaClass.name}", t is IllegalArgumentException)
+        }
+        try {
+            IsolatedAndroidTestRuntime.invokeUnwrapping(vault, saveLiveAppKeys, mapOf(2 to allZero32), 2, null, null, null)
+            fail("Expected IllegalArgumentException for all-zero Live-App-Key")
+        } catch (t: Throwable) {
+            assertTrue("Expected IllegalArgumentException, got ${t.javaClass.name}", t is IllegalArgumentException)
+        }
+    }
 }
 
 

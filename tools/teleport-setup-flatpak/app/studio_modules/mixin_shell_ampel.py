@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 import subprocess
+import sys
 import threading
 import time
 from pathlib import Path
@@ -44,12 +45,33 @@ from studio_modules.helpers_diagnostics import (
 )
 
 class ShellAmpelMixin:
+    def _on_css_parsing_error(
+        self,
+        _provider: Gtk.CssProvider,
+        section: Gtk.CssSection,
+        error: GLib.Error,
+    ) -> None:
+        loc = ""
+        try:
+            start = section.get_start_location() if section is not None else None
+            if start is not None:
+                loc = f" (Zeile {start.lines + 1}, Spalte {start.line_chars + 1})"
+        except Exception:
+            pass
+        msg = f"GTK4-CSS-Parsefehler{loc}: {getattr(error, 'message', error)}"
+        print(f"[TelePort CSS] {msg}", file=sys.stderr)
+        try:
+            self.append_log(msg)
+        except Exception:
+            pass
+
     def _install_css_provider(self) -> None:
         try:
             display = Gdk.Display.get_default()
             if not display:
                 return
             provider = Gtk.CssProvider()
+            provider.connect("parsing-error", self._on_css_parsing_error)
             if hasattr(provider, "load_from_string"):
                 provider.load_from_string(STUDIO_CSS)
             else:
@@ -59,8 +81,13 @@ class ShellAmpelMixin:
                 provider,
                 Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION,
             )
-        except Exception:
-            pass
+        except Exception as exc:
+            msg = f"GTK4-CSS-Provider konnte nicht geladen werden: {exc}"
+            print(f"[TelePort CSS] {msg}", file=sys.stderr)
+            try:
+                self.append_log(msg)
+            except Exception:
+                pass
 
     def _make_status_pill(self, text: str, css_class: str) -> Gtk.Label:
         lbl = Gtk.Label()

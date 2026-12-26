@@ -1026,6 +1026,9 @@ async function tpV14HandleAdminBatchCas(request, url, env) {
       : [];
   const channelItems = Array.isArray(body?.storage_channels) ? body.storage_channels : [];
   const slabItems = Array.isArray(body?.slabs) ? body.slabs : [];
+  const activeChunkItems = Array.isArray(body?.active_stream_chunks)
+    ? body.active_stream_chunks
+    : [];
   const merkleObj = body?.merkle && typeof body.merkle === "object" ? body.merkle : null;
 
   // No legacy V1 fallthrough: every POST /api/v1/admin/batch MUST use atomic V1.4 CAS
@@ -1130,6 +1133,7 @@ async function tpV14HandleAdminBatchCas(request, url, env) {
   let slabsUpserted = 0;
   let catalogUpserted = 0;
   let sourcesUpserted = 0;
+  let activeChunksUpserted = 0;
 
   for (const ch of channelItems) {
     if (!ch || typeof ch !== "object") continue;
@@ -1457,6 +1461,74 @@ async function tpV14HandleAdminBatchCas(request, url, env) {
     sourcesUpserted += 1;
   }
 
+  for (const ch of activeChunkItems) {
+    if (!ch || typeof ch !== "object") continue;
+    const sourceId = String(ch.source_id || "").trim();
+    const chunkIndex = tpV1ParseNonNegInt(ch.chunk_index, -1);
+    const channelId = tpV1NormalizeStorageChannelId(ch.channel_id);
+    const botApiMsgId = Number(ch.bot_api_message_id ?? 0);
+    const expectedTdlibMsgId =
+      Number.isSafeInteger(botApiMsgId) && botApiMsgId > 0
+        ? Number(BigInt(botApiMsgId) << 20n)
+        : 0;
+    const tdlibMsgId =
+      ch.tdlib_message_id !== undefined ? Number(ch.tdlib_message_id) : expectedTdlibMsgId;
+    const byteOffset = tpV1ParseNonNegInt(ch.byte_offset, 0);
+    const byteSize = tpV1ParseNonNegInt(ch.byte_size, 0);
+    const sha256 = String(ch.sha256 || "").trim().toLowerCase();
+
+    if (
+      !sourceId ||
+      !tpV14IsValidSafeId(sourceId) ||
+      chunkIndex === null ||
+      chunkIndex < 0 ||
+      !channelId.startsWith("-100") ||
+      !Number.isSafeInteger(botApiMsgId) ||
+      botApiMsgId <= 0 ||
+      tdlibMsgId !== expectedTdlibMsgId ||
+      byteOffset === null ||
+      byteSize === null ||
+      (sha256 !== "" && !tpV14IsValidHex64(sha256))
+    ) {
+      return tpV1JsonResponse(
+        request,
+        url,
+        env,
+        { ok: false, error: "INVALID_ACTIVE_STREAM_CHUNK", source_id: sourceId.slice(0, 64) },
+        400
+      );
+    }
+    if (configuredAllowlist.size > 0 && !configuredAllowlist.has(channelId)) {
+      return tpV1JsonResponse(
+        request,
+        url,
+        env,
+        { ok: false, error: "FORBIDDEN_SOURCE_CHANNEL", channel_id: channelId },
+        403
+      );
+    }
+
+    casWriteStmts.push(
+      rawDb
+        .prepare(
+          "INSERT INTO active_stream_chunks (source_id, chunk_index, channel_id, bot_api_message_id, tdlib_message_id, byte_offset, byte_size, sha256, created_at) SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9 WHERE EXISTS (SELECT 1 FROM system_meta WHERE id = 1 AND catalog_revision_id = ?10) ON CONFLICT(source_id, chunk_index) DO UPDATE SET channel_id = excluded.channel_id, bot_api_message_id = excluded.bot_api_message_id, tdlib_message_id = excluded.tdlib_message_id, byte_offset = excluded.byte_offset, byte_size = excluded.byte_size, sha256 = excluded.sha256, created_at = excluded.created_at WHERE EXISTS (SELECT 1 FROM system_meta WHERE id = 1 AND catalog_revision_id = ?10)"
+        )
+        .bind(
+          sourceId,
+          chunkIndex,
+          channelId,
+          botApiMsgId,
+          tdlibMsgId,
+          byteOffset,
+          byteSize,
+          sha256,
+          now,
+          expectedRev
+        )
+    );
+    activeChunksUpserted += 1;
+  }
+
   if (casWriteStmts.length > TP_V14_MAX_CAS_WRITE_STMTS) {
     return tpV1JsonResponse(
       request,
@@ -1598,6 +1670,7 @@ async function tpV14HandleAdminBatchCas(request, url, env) {
     sources_upserted: sourcesUpserted,
     slabs_upserted: slabsUpserted,
     channels_upserted: channelsUpserted,
+    active_stream_chunks_upserted: activeChunksUpserted,
   });
 }
 

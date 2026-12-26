@@ -2076,6 +2076,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
       env.D1_ENCRYPTION_KEY,
       env.USER_ID_PEPPER,
       env.TELEPORT_SESSION_SECRET,
+      env.TELEGRAM_BOT_TOKEN,
       env.BOT_TOKEN
     ];
     const seen = new Set();
@@ -2120,7 +2121,9 @@ import { AsyncLocalStorage } from "node:async_hooks";
     const str = String(value);
     if (!str || str.startsWith(D1_AT_REST_PREFIX)) return str;
     const secrets = d1AtRestGetCandidateSecrets(env);
-    if (secrets.length === 0) return str;
+    if (secrets.length === 0) {
+      throw new Error("D1_AT_REST_KEY_MISSING");
+    }
     try {
       const key = await d1AtRestDeriveKeyFromSecret(secrets[0]);
       if (!key) throw new Error("D1_AT_REST_KEY_DERIVE_FAILED");

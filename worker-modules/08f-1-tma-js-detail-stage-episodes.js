@@ -2548,7 +2548,231 @@
       // =========================================================================
       // VERSAND-ZIEL & CUSTOM-BOT KONFIGURATION (Privat-Chat vs. Eigene Gruppe vs. Eigener Bot)
       // =========================================================================
+      const TP_DELIVERY_PREFS_STORAGE_KEY = "tma_delivery_prefs_v1";
+      const TP_CUSTOM_BOT_TOKEN_SECURE_STORAGE_KEY = "tp_custom_bot_token_enc_v2";
+      const TP_CUSTOM_BOT_TOKEN_AAD = "tp-v1-custom-bot-token-v2";
       let modalDeliveryConfigExpanded = false;
+      let _tpCachedCustomBotTokenPlain = "";
+      let _tpCustomBotTokenMutationGen = 0;
+      let _tpCustomBotTokenHydratePromise = null;
+
+      async function encryptCustomBotTokenEnvelopeClient(cleanToken) {
+        if (!cleanToken || typeof resolveLocalVaultAesKeyClient !== "function" || typeof crypto === "undefined" || !crypto.subtle) {
+          return null;
+        }
+        const resolved = await resolveLocalVaultAesKeyClient();
+        if (!resolved || !resolved.key) return null;
+        const iv = crypto.getRandomValues(new Uint8Array(12));
+        const plain = new TextEncoder().encode(JSON.stringify({ custom_bot_token: cleanToken }));
+        const aad = new TextEncoder().encode(TP_CUSTOM_BOT_TOKEN_AAD);
+        const cipherBuf = await crypto.subtle.encrypt({ name: "AES-GCM", iv: iv, additionalData: aad }, resolved.key, plain);
+        const combined = new Uint8Array(12 + cipherBuf.byteLength);
+        combined.set(iv, 0);
+        combined.set(new Uint8Array(cipherBuf), 12);
+        let bin = "";
+        for (let i = 0; i < combined.length; i++) bin += String.fromCharCode(combined[i]);
+        return {
+          cipherB64u: btoa(bin).replace(/\\+/g, "-").replace(/\\//g, "_").replace(/=+$/, ""),
+          keyMode: resolved.keyMode
+        };
+      }
+
+      async function decryptCustomBotTokenEnvelopeClient(cipherB64u) {
+        if (!cipherB64u || typeof getOrCreateNonExtractableWrapKeyClient !== "function" || typeof crypto === "undefined" || !crypto.subtle) {
+          return "";
+        }
+        try {
+          const b64 = String(cipherB64u).replace(/-/g, "+").replace(/_/g, "/");
+          const padLen = (4 - (b64.length % 4)) % 4;
+          const bin = atob(b64 + "=".repeat(padLen));
+          const bytes = new Uint8Array(bin.length);
+          for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i) & 0xff;
+          if (bytes.length <= 16) return "";
+          const iv = bytes.slice(0, 12);
+          const cipher = bytes.slice(12);
+          const aad = new TextEncoder().encode(TP_CUSTOM_BOT_TOKEN_AAD);
+          const idbKey = await getOrCreateNonExtractableWrapKeyClient();
+          if (!idbKey) return "";
+          const plainBuf = await crypto.subtle.decrypt({ name: "AES-GCM", iv: iv, additionalData: aad }, idbKey, cipher);
+          const parsed = JSON.parse(new TextDecoder().decode(plainBuf));
+          return String(parsed && parsed.custom_bot_token ? parsed.custom_bot_token : "").trim();
+        } catch (_e) {
+          return "";
+        }
+      }
+
+      function stripDeliveryPrefsEncMetaClient(obj) {
+        const clean = { ...obj };
+        delete clean.resetTopicMap;
+        delete clean.custom_bot_token_v;
+        delete clean.has_custom_bot_token;
+        delete clean.custom_bot_token_enc_alg;
+        delete clean.custom_bot_token_key_mode;
+        delete clean.custom_bot_token_secure_storage;
+        delete clean.custom_bot_token_device_storage;
+        delete clean.encrypted_custom_bot_token_b64u;
+        return clean;
+      }
+
+      function persistDeliveryPreferencesLocalClient(prefsObj) {
+        const cleanToken = String(prefsObj && prefsObj.customBotToken ? prefsObj.customBotToken : "").trim();
+        _tpCachedCustomBotTokenPlain = cleanToken;
+        const mutGen = ++_tpCustomBotTokenMutationGen;
+
+        let prevStored = {};
+        try {
+          const prevRaw = localStorage.getItem(TP_DELIVERY_PREFS_STORAGE_KEY);
+          if (prevRaw) prevStored = JSON.parse(prevRaw) || {};
+        } catch (_e) {}
+
+        const baseRecord = stripDeliveryPrefsEncMetaClient(prefsObj || {});
+        // Niemals Klartext-customBotToken in localStorage schreiben
+        delete baseRecord.customBotToken;
+        if (cleanToken) {
+          if (prevStored && prevStored.custom_bot_token_v === 2 && prevStored.has_custom_bot_token === true) {
+            baseRecord.custom_bot_token_v = 2;
+            baseRecord.has_custom_bot_token = true;
+            if (prevStored.custom_bot_token_enc_alg) baseRecord.custom_bot_token_enc_alg = prevStored.custom_bot_token_enc_alg;
+            if (prevStored.custom_bot_token_key_mode) baseRecord.custom_bot_token_key_mode = prevStored.custom_bot_token_key_mode;
+            if (prevStored.custom_bot_token_secure_storage) baseRecord.custom_bot_token_secure_storage = true;
+            if (prevStored.custom_bot_token_device_storage) baseRecord.custom_bot_token_device_storage = true;
+            if (typeof prevStored.encrypted_custom_bot_token_b64u === "string" && prevStored.encrypted_custom_bot_token_b64u) {
+              baseRecord.encrypted_custom_bot_token_b64u = prevStored.encrypted_custom_bot_token_b64u;
+            }
+          }
+        }
+        try {
+          localStorage.setItem(TP_DELIVERY_PREFS_STORAGE_KEY, JSON.stringify(baseRecord));
+        } catch (_e) {}
+
+        if (!cleanToken) {
+          if (typeof tgSecureStorageRemoveClient === "function") {
+            tgSecureStorageRemoveClient(TP_CUSTOM_BOT_TOKEN_SECURE_STORAGE_KEY).catch(() => {});
+          }
+          if (typeof tgDeviceStorageRemoveClient === "function") {
+            tgDeviceStorageRemoveClient(TP_CUSTOM_BOT_TOKEN_SECURE_STORAGE_KEY).catch(() => {});
+          }
+          return;
+        }
+
+        (async () => {
+          try {
+            const enc = await encryptCustomBotTokenEnvelopeClient(cleanToken);
+            if (!enc || !enc.cipherB64u || mutGen !== _tpCustomBotTokenMutationGen) return;
+            const storedInSecureStorage = typeof tgSecureStorageSetClient === "function"
+              ? await tgSecureStorageSetClient(TP_CUSTOM_BOT_TOKEN_SECURE_STORAGE_KEY, enc.cipherB64u)
+              : false;
+            const storedInDeviceStorage = storedInSecureStorage
+              ? false
+              : (typeof tgDeviceStorageSetClient === "function"
+                  ? await tgDeviceStorageSetClient(TP_CUSTOM_BOT_TOKEN_SECURE_STORAGE_KEY, enc.cipherB64u)
+                  : false);
+            if (mutGen !== _tpCustomBotTokenMutationGen) return;
+
+            let latestStored = {};
+            try {
+              const latestRaw = localStorage.getItem(TP_DELIVERY_PREFS_STORAGE_KEY);
+              if (latestRaw) latestStored = JSON.parse(latestRaw) || {};
+            } catch (_e) {}
+            const nextStored = stripDeliveryPrefsEncMetaClient({ ...baseRecord, ...latestStored });
+            delete nextStored.customBotToken;
+            nextStored.custom_bot_token_v = 2;
+            nextStored.has_custom_bot_token = true;
+            nextStored.custom_bot_token_enc_alg = "AES-256-GCM";
+            nextStored.custom_bot_token_key_mode = enc.keyMode;
+            if (storedInSecureStorage) {
+              nextStored.custom_bot_token_secure_storage = true;
+              if (typeof tgDeviceStorageRemoveClient === "function") {
+                await tgDeviceStorageRemoveClient(TP_CUSTOM_BOT_TOKEN_SECURE_STORAGE_KEY);
+              }
+            } else if (storedInDeviceStorage) {
+              nextStored.custom_bot_token_device_storage = true;
+            } else {
+              nextStored.encrypted_custom_bot_token_b64u = enc.cipherB64u;
+            }
+            if (mutGen !== _tpCustomBotTokenMutationGen) return;
+            try {
+              localStorage.setItem(TP_DELIVERY_PREFS_STORAGE_KEY, JSON.stringify(nextStored));
+            } catch (_e) {}
+            if (enc.keyMode === "idb_non_extractable" && typeof cleanupLegacyVaultSeedIfSafeClient === "function") {
+              cleanupLegacyVaultSeedIfSafeClient();
+            }
+          } catch (_e) {}
+        })();
+      }
+
+      async function hydrateCustomBotTokenFromStorageClient() {
+        if (_tpCachedCustomBotTokenPlain) return _tpCachedCustomBotTokenPlain;
+        if (_tpCustomBotTokenHydratePromise) return _tpCustomBotTokenHydratePromise;
+        const startGen = _tpCustomBotTokenMutationGen;
+        _tpCustomBotTokenHydratePromise = (async () => {
+          try {
+            let parsed = null;
+            try {
+              const raw = localStorage.getItem(TP_DELIVERY_PREFS_STORAGE_KEY);
+              if (raw) parsed = JSON.parse(raw);
+            } catch (_e) {}
+            if (!parsed || typeof parsed !== "object") return "";
+            if (typeof parsed.customBotToken === "string" && parsed.customBotToken.trim()) {
+              const legacyToken = parsed.customBotToken.trim();
+              if (startGen !== _tpCustomBotTokenMutationGen) return "";
+              persistDeliveryPreferencesLocalClient({ ...parsed, customBotToken: legacyToken });
+              return legacyToken;
+            }
+            if (parsed.custom_bot_token_v !== 2 || parsed.has_custom_bot_token !== true) return "";
+            let cipherB64u = typeof parsed.encrypted_custom_bot_token_b64u === "string"
+              ? parsed.encrypted_custom_bot_token_b64u.trim()
+              : "";
+            if (!cipherB64u && parsed.custom_bot_token_secure_storage && typeof tgSecureStorageGetClient === "function") {
+              cipherB64u = await tgSecureStorageGetClient(TP_CUSTOM_BOT_TOKEN_SECURE_STORAGE_KEY);
+            }
+            if (!cipherB64u && parsed.custom_bot_token_device_storage && typeof tgDeviceStorageGetClient === "function") {
+              cipherB64u = await tgDeviceStorageGetClient(TP_CUSTOM_BOT_TOKEN_SECURE_STORAGE_KEY);
+            }
+            if (!cipherB64u || startGen !== _tpCustomBotTokenMutationGen) return "";
+            const decrypted = await decryptCustomBotTokenEnvelopeClient(cipherB64u);
+            if (!decrypted || startGen !== _tpCustomBotTokenMutationGen) return "";
+            _tpCachedCustomBotTokenPlain = decrypted;
+            if (state && state.settings && state.settings.deliveryConfig && typeof state.settings.deliveryConfig === "object") {
+              state.settings.deliveryConfig = { ...state.settings.deliveryConfig, customBotToken: decrypted };
+            }
+            if (typeof refreshModalDeliveryTargetUiClient === "function" && document.getElementById("detailDeliveryChipBtn")) {
+              try { refreshModalDeliveryTargetUiClient(); } catch (_e) {}
+            }
+            return decrypted;
+          } catch (_e) {
+            return "";
+          } finally {
+            _tpCustomBotTokenHydratePromise = null;
+          }
+        })();
+        return _tpCustomBotTokenHydratePromise;
+      }
+
+      let deliveryPrefsSyncTimer = null;
+
+      function resetDeliveryPreferencesStateOnLogoutClient(clearStorage = true) {
+        _tpCustomBotTokenMutationGen += 1;
+        _tpCachedCustomBotTokenPlain = "";
+        _tpCustomBotTokenHydratePromise = null;
+        modalDeliveryConfigExpanded = false;
+        if (deliveryPrefsSyncTimer) {
+          clearTimeout(deliveryPrefsSyncTimer);
+          deliveryPrefsSyncTimer = null;
+        }
+        if (typeof state !== "undefined" && state && state.settings && typeof state.settings === "object") {
+          state.settings.deliveryConfig = null;
+        }
+        if (clearStorage) {
+          try { localStorage.removeItem(TP_DELIVERY_PREFS_STORAGE_KEY); } catch (_e) {}
+          if (typeof tgSecureStorageRemoveClient === "function") {
+            tgSecureStorageRemoveClient(TP_CUSTOM_BOT_TOKEN_SECURE_STORAGE_KEY).catch(() => {});
+          }
+          if (typeof tgDeviceStorageRemoveClient === "function") {
+            tgDeviceStorageRemoveClient(TP_CUSTOM_BOT_TOKEN_SECURE_STORAGE_KEY).catch(() => {});
+          }
+        }
+      }
 
       function getDeliveryPreferencesClient() {
         const defaults = {
@@ -2564,14 +2788,39 @@
           retentionDays: 30 // 7 | 30 | 90 Tage KV Retention Policy
         };
         let local = {};
+        let legacyPlainToken = "";
+        let hasEncryptedTokenBacking = false;
         try {
-          const raw = localStorage.getItem("tma_delivery_prefs_v1");
-          if (raw) local = JSON.parse(raw) || {};
+          const raw = localStorage.getItem(TP_DELIVERY_PREFS_STORAGE_KEY);
+          if (raw) {
+            const parsed = JSON.parse(raw) || {};
+            if (parsed && typeof parsed === "object") {
+              if (typeof parsed.customBotToken === "string" && parsed.customBotToken.trim()) {
+                legacyPlainToken = parsed.customBotToken.trim();
+                const scrubbed = { ...parsed };
+                delete scrubbed.customBotToken;
+                try {
+                  localStorage.setItem(TP_DELIVERY_PREFS_STORAGE_KEY, JSON.stringify(scrubbed));
+                } catch (_scrubErr) {}
+              }
+              hasEncryptedTokenBacking = Boolean(parsed.custom_bot_token_v === 2 && parsed.has_custom_bot_token === true);
+              local = stripDeliveryPrefsEncMetaClient(parsed);
+              delete local.customBotToken;
+            }
+          }
         } catch (e) {}
+        if (legacyPlainToken) {
+          if (!_tpCachedCustomBotTokenPlain) _tpCachedCustomBotTokenPlain = legacyPlainToken;
+          persistDeliveryPreferencesLocalClient({ ...local, customBotToken: _tpCachedCustomBotTokenPlain });
+        } else if (hasEncryptedTokenBacking && !_tpCachedCustomBotTokenPlain) {
+          hydrateCustomBotTokenFromStorageClient().catch(() => {});
+        }
         const fromServer = (state.settings && state.settings.deliveryConfig && typeof state.settings.deliveryConfig === "object")
           ? state.settings.deliveryConfig
           : {};
         const merged = { ...defaults, ...fromServer, ...local };
+        const serverToken = typeof fromServer.customBotToken === "string" ? fromServer.customBotToken.trim() : "";
+        merged.customBotToken = _tpCachedCustomBotTokenPlain || serverToken || "";
         // Server-side topicMap ist autoritativ (wird bei Auto-Erstellung im Worker aktualisiert)
         if (fromServer.topicMap && typeof fromServer.topicMap === "object" && Object.keys(fromServer.topicMap).length > 0) {
           merged.topicMap = fromServer.topicMap;
@@ -2587,13 +2836,17 @@
         return merged;
       }
 
-      let deliveryPrefsSyncTimer = null;
+      if (typeof window !== "undefined") {
+        try {
+          if (localStorage.getItem(TP_DELIVERY_PREFS_STORAGE_KEY)) {
+            hydrateCustomBotTokenFromStorageClient().catch(() => {});
+          }
+        } catch (_e) {}
+      }
 
       function saveDeliveryPreferencesClient(partial, syncServer = true, debounceMs = 0) {
         const next = { ...getDeliveryPreferencesClient(), ...partial };
-        try {
-          localStorage.setItem("tma_delivery_prefs_v1", JSON.stringify(next));
-        } catch (e) {}
+        persistDeliveryPreferencesLocalClient(next);
         if (!state.settings) state.settings = {};
         state.settings.deliveryConfig = next;
         const isLocalZeroWorker = Boolean(
@@ -2907,11 +3160,9 @@
 
       function resetDeliveryTopicMapClient(reloadSettings = false) {
         const next = { ...getDeliveryPreferencesClient(), topicMap: {}, resetTopicMap: true };
-        try {
-          const toStore = { ...next };
-          delete toStore.resetTopicMap;
-          localStorage.setItem("tma_delivery_prefs_v1", JSON.stringify(toStore));
-        } catch (e) {}
+        const toStore = { ...next };
+        delete toStore.resetTopicMap;
+        persistDeliveryPreferencesLocalClient(toStore);
         if (!state.settings) state.settings = {};
         state.settings.deliveryConfig = { ...next, resetTopicMap: undefined };
         const isOfflineZeroWorkerReset = Boolean(

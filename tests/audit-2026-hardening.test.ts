@@ -6,6 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
+import vm from 'node:vm';
 import {
   loadUserPskStore,
   persistTrustedUserPskIfAbsent,
@@ -2267,7 +2268,193 @@ assert rejected, "Invalid env variable name must be rejected"
   }
   console.log('[PASS] 26. Setup Studio & Admin-CLI 4-fix hardening (0600 envfile, trusted PSK reuse, strict rotation force guard, D1 meta align) verified');
 
-  console.log('ALL_AUDIT_2026_HARDENING_TESTS_PASSED (26/26)');
+  // 27. Service Worker stream-secret zeroize on reset (TP_CLEAR_ALL_STREAMS / TP_CLEAR_UI_CACHE) + Android Keystore, Crypto & LAN P2P hardening
+  {
+    // 27a. Execute public/sw.js in an isolated VM context and verify stream secrets + active handles are wiped on reset
+    const swSrc = fs.readFileSync(path.join(REPO_ROOT, 'public', 'sw.js'), 'utf8');
+    const swListeners: Record<string, Array<(ev: any) => void>> = {};
+    const fakeCacheKeys = new Set<string>(['tp-ui-v1', 'tp-img-v1']);
+    const swSandbox: Record<string, any> = {
+      console,
+      URL,
+      Map,
+      Set,
+      Uint8Array,
+      TextEncoder,
+      TextDecoder,
+      Headers,
+      Request,
+      Response,
+      ReadableStream,
+      MessageChannel,
+      atob,
+      btoa,
+      setTimeout,
+      clearTimeout,
+      crypto: webcrypto,
+      location: new URL('https://tp.example/sw.js'),
+      caches: {
+        keys: async () => Array.from(fakeCacheKeys),
+        delete: async (k: string) => fakeCacheKeys.delete(k),
+        open: async () => ({
+          match: async () => undefined,
+          put: async () => undefined,
+          keys: async () => [],
+          delete: async () => false,
+        }),
+      },
+      clients: {
+        claim: async () => undefined,
+        get: async () => null,
+        matchAll: async () => [],
+      },
+      skipWaiting: async () => undefined,
+      addEventListener(type: string, fn: (ev: any) => void) {
+        if (!swListeners[type]) swListeners[type] = [];
+        swListeners[type].push(fn);
+      },
+    };
+    swSandbox.self = swSandbox;
+    const swCtx = vm.createContext(swSandbox);
+    vm.runInContext(
+      `${swSrc}\n;globalThis.__swTestInspect = () => ({ metaMap: _streamMetaMap, activeMap: _activeStreamHandlesByStreamId, registerHandle: registerActiveStreamHandle });`,
+      swCtx
+    );
+    const swInspect = swSandbox.__swTestInspect() as {
+      metaMap: Map<string, any>;
+      activeMap: Map<string, Set<any>>;
+      registerHandle: (streamId: string, handle: { abortAndClose: () => void }) => void;
+    };
+    const dispatchSwMessage = async (data: Record<string, unknown>) => {
+      let reply: any = null;
+      const waitPromises: Promise<unknown>[] = [];
+      const event = {
+        data,
+        source: { id: 'client_tab_1' },
+        ports: [{ postMessage: (msg: any) => { reply = msg; } }],
+        waitUntil: (p: Promise<unknown>) => { waitPromises.push(Promise.resolve(p)); },
+      };
+      for (const fn of swListeners.message || []) {
+        fn(event);
+      }
+      await Promise.all(waitPromises);
+      return reply;
+    };
+
+    const keyB64u = bytesToBase64Url(new Uint8Array(32).fill(0x5a));
+    const ivB64u = bytesToBase64Url(new Uint8Array(16).fill(0x3c));
+    const reg1 = await dispatchSwMessage({
+      type: 'TP_REGISTER_STREAM',
+      streamId: 'src_sw_wipe_1',
+      source: {
+        stream_enc: 'aes-256-ctr',
+        stream_key: keyB64u,
+        stream_iv: ivB64u,
+        total_size: 4096,
+        chunks: [{ index: 0, offset: 0, size: 4096, message_id: 101 }],
+      },
+    });
+    const reg2 = await dispatchSwMessage({
+      type: 'TP_REGISTER_STREAM',
+      streamId: 'src_sw_wipe_2',
+      source: {
+        stream_enc: 'aes-256-ctr',
+        stream_key: keyB64u,
+        stream_iv: ivB64u,
+        total_size: 8192,
+        chunks: [{ index: 0, offset: 0, size: 8192, message_id: 102 }],
+      },
+    });
+    assert.equal(reg1?.ok, true);
+    assert.equal(reg2?.ok, true);
+    assert.equal(swInspect.metaMap.size, 2);
+
+    const meta1Ref = swInspect.metaMap.get('src_sw_wipe_1');
+    const iv1Ref = meta1Ref._ivBytes as Uint8Array;
+    assert.ok(iv1Ref instanceof Uint8Array && iv1Ref.some((b) => b !== 0));
+    let abortedCount = 0;
+    swInspect.registerHandle('src_sw_wipe_1', { abortAndClose: () => { abortedCount++; } });
+
+    const clearAllReply = await dispatchSwMessage({ type: 'TP_CLEAR_ALL_STREAMS' });
+    assert.equal(clearAllReply?.ok, true);
+    assert.equal(clearAllReply?.cleared, 2);
+    assert.equal(swInspect.metaMap.size, 0, 'TP_CLEAR_ALL_STREAMS must empty _streamMetaMap');
+    assert.equal(swInspect.activeMap.size, 0, 'TP_CLEAR_ALL_STREAMS must clear active stream handles');
+    assert.equal(abortedCount, 1, 'TP_CLEAR_ALL_STREAMS must abort active stream handles');
+    assert.equal(meta1Ref.stream_key, null, 'stream_key must be nulled on wipe');
+    assert.equal(meta1Ref.stream_iv, null, 'stream_iv must be nulled on wipe');
+    assert.ok(iv1Ref.every((b) => b === 0), '_ivBytes must be zeroized in-place on wipe');
+
+    // Re-register and verify TP_CLEAR_UI_CACHE wipes both caches AND stream secrets
+    const reg3 = await dispatchSwMessage({
+      type: 'TP_REGISTER_STREAM',
+      streamId: 'src_sw_wipe_3',
+      source: {
+        stream_enc: 'aes-256-ctr',
+        stream_key: keyB64u,
+        stream_iv: ivB64u,
+        total_size: 4096,
+        chunks: [{ index: 0, offset: 0, size: 4096, message_id: 103 }],
+      },
+    });
+    assert.equal(reg3?.ok, true);
+    const meta3Ref = swInspect.metaMap.get('src_sw_wipe_3');
+    const iv3Ref = meta3Ref._ivBytes as Uint8Array;
+    swInspect.registerHandle('src_sw_wipe_3', { abortAndClose: () => { abortedCount++; } });
+
+    const clearUiReply = await dispatchSwMessage({ type: 'TP_CLEAR_UI_CACHE' });
+    assert.equal(clearUiReply?.ok, true);
+    assert.equal(fakeCacheKeys.size, 0, 'TP_CLEAR_UI_CACHE must clear CacheStorage entries');
+    assert.equal(swInspect.metaMap.size, 0, 'TP_CLEAR_UI_CACHE must also wipe _streamMetaMap');
+    assert.equal(abortedCount, 2, 'TP_CLEAR_UI_CACHE must abort active streams');
+    assert.equal(meta3Ref.stream_key, null);
+    assert.ok(iv3Ref.every((b) => b === 0));
+
+    // 27b. Android Keystore, Crypto & LAN P2P Server hardening invariants
+    const androidMainDir = path.join(REPO_ROOT, 'android-app', 'app', 'src', 'main', 'java', 'com', 'teleport', 'app');
+    const androidTestDir = path.join(REPO_ROOT, 'android-app', 'app', 'src', 'test', 'java', 'com', 'teleport', 'app');
+    const vaultKt = fs.readFileSync(path.join(androidMainDir, 'TeleportKeystoreVault.kt'), 'utf8');
+    const cryptoKt = fs.readFileSync(path.join(androidMainDir, 'TeleportCrypto.kt'), 'utf8');
+    const lanP2pKt = fs.readFileSync(path.join(androidMainDir, 'LanDirectP2pServer.kt'), 'utf8');
+
+    assert.ok(
+      vaultKt.includes('private fun isAllZeroBytes(') &&
+        vaultKt.includes('private fun requireValidKey32(') &&
+        vaultKt.includes('val isLeafTarget = isLeafTvDevice || validated.deviceTier == "leaf"') &&
+        vaultKt.includes('val isLeafReparing = devicePsk != null && userPsk == null') &&
+        vaultKt.includes('r2SnapshotPublicUrl = if (isSameUser) current.r2SnapshotPublicUrl else null') &&
+        vaultKt.includes('adminEscrowX25519PubkeyB64u = if (isSameUser) current.adminEscrowX25519PubkeyB64u else null'),
+      'TeleportKeystoreVault.kt must reject all-zero keys, clear PSKs on leaf downgrade/re-pairing, and isolate R2/escrow across account switches'
+    );
+    assert.ok(
+      cryptoKt.includes('if (MessageDigest.isEqual(pub, encPub))') &&
+        cryptoKt.includes('if (encOr == 0)'),
+      'TeleportCrypto.verifyDeviceEncKeyBinding must reject Ed25519==X25519 key reuse and all-zero X25519 public keys'
+    );
+    assert.ok(
+      !lanP2pKt.includes('newCachedThreadPool') &&
+        lanP2pKt.includes('const val MAX_CONCURRENT_CLIENTS = 6') &&
+        lanP2pKt.includes('const val MAX_SEEN_NONCES = 2048') &&
+        lanP2pKt.includes('if (seenNonces.size >= MAX_SEEN_NONCES) return null') &&
+        lanP2pKt.includes('seenNonces.clear()') &&
+        lanP2pKt.includes('isPrivateRfc1918Ipv4(remoteIp)'),
+      'LanDirectP2pServer.kt must bound concurrent clients and seenNonces, clear nonces on stop, and enforce private/loopback peers'
+    );
+
+    const vaultTestKt = fs.readFileSync(path.join(androidTestDir, 'TeleportKeystoreVaultTest.kt'), 'utf8');
+    const cryptoTestKt = fs.readFileSync(path.join(androidTestDir, 'TeleportCryptoTest.kt'), 'utf8');
+    const lanTestKt = fs.readFileSync(path.join(androidTestDir, 'OfflineVaultAndLanP2pTest.kt'), 'utf8');
+    assert.ok(
+      vaultTestKt.includes('fun testWelcomeAccountSwitchLeafDowngradeAndAllZeroKeyRejection()') &&
+        cryptoTestKt.includes('reuseSigB64u') &&
+        cryptoTestKt.includes('zeroEncPubB64u') &&
+        lanTestKt.includes('LanDirectP2pServer.MAX_SEEN_NONCES'),
+      'Android JVM unit tests must cover leaf downgrade, cross-account isolation, all-zero/key-reuse rejection, and LAN nonce cap'
+    );
+  }
+  console.log('[PASS] 27. Service Worker stream-secret zeroize on reset & Android Keystore/Crypto/LAN-P2P hardening verified');
+
+  console.log('ALL_AUDIT_2026_HARDENING_TESTS_PASSED (27/27)');
 }
 
 runTests().catch((err) => {

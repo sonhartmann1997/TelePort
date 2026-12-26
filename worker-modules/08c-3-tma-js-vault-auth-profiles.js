@@ -3427,6 +3427,10 @@
         return st;
       }
 
+      function resetHouseholdProfileStateClient() {
+        _tpHouseholdProfileState = null;
+      }
+
       function getActiveHouseholdProfileClient() {
         return loadHouseholdProfileStateClient();
       }

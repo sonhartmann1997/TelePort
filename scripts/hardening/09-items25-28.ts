@@ -1182,3 +1182,271 @@ export function testItem28Paket5AndroidFireTvHardening(): void {
   console.log('✓ Item 28: Paket 5 Android & Fire TV Auth, Playback AAD, Crash Recovery, R2/Static Snapshot & OCC Hardening verified');
 }
 
+export async function testItem29TmaBatchXssLogoutSecretHygieneHardening(): Promise<void> {
+  const cryptoMod = await import('../../src/crypto/teleport-crypto');
+  const cryptoV2Mod = await import('../../src/crypto/teleport-crypto-v2');
+  const parserSrc = fs.readFileSync(path.join(process.cwd(), 'worker-modules/08h-tma-js-backup-parser.js'), 'utf8');
+  const reviewSrc = fs.readFileSync(path.join(process.cwd(), 'worker-modules/08i-tma-js-backup-review.js'), 'utf8');
+  const guardsSrc = fs.readFileSync(path.join(process.cwd(), 'worker-modules/09-1-teleport-v14-guards.js'), 'utf8');
+  const wishlistSrc = fs.readFileSync(path.join(process.cwd(), 'worker-modules/08g-tma-js-corrections-wishlist.js'), 'utf8');
+  const adminSeriesSrc = fs.readFileSync(path.join(process.cwd(), 'worker-modules/08j-2-tma-js-admin-panel-series.js'), 'utf8');
+  const accountSrc = fs.readFileSync(path.join(process.cwd(), 'worker-modules/08c-4-tma-js-account-2fa-pairing.js'), 'utf8');
+  const profilesSrc = fs.readFileSync(path.join(process.cwd(), 'worker-modules/08c-3-tma-js-vault-auth-profiles.js'), 'utf8');
+  const episodesSrc = fs.readFileSync(path.join(process.cwd(), 'worker-modules/08f-1-tma-js-detail-stage-episodes.js'), 'utf8');
+  const exportSrc = fs.readFileSync(path.join(process.cwd(), 'worker-modules/09-tma-api-worker-export.js'), 'utf8');
+
+  // 29.1 Multi-batch revision progression & per-batch GCM-v2 AAD encryption (08h + 08i)
+  assert.ok(
+    parserSrc.includes('async function encryptV1BatchForRevisionClient(') &&
+      parserSrc.includes('const batchExpectedRev = expectedCatalogRevisionId + batches.length;') &&
+      parserSrc.includes('encryptV1BatchForRevisionClient,'),
+    '08h must define and export encryptV1BatchForRevisionClient and advance expected_catalog_revision_id across sliced batches'
+  );
+  assert.ok(
+    reviewSrc.includes('await encryptV1BatchForRevisionClient(batch, currentCatalogRev') &&
+      reviewSrc.includes('okJson?.catalog_revision_id ?? okJson?.revision_id') &&
+      reviewSrc.includes('errCode === "VERSION_CONFLICT"') &&
+      reviewSrc.includes('lastCatalogRevisionId: currentCatalogRev'),
+    '08i must re-encrypt each batch with previous batch catalog_revision_id (expected = prevRev, AAD = prevRev + 1) and handle 409 VERSION_CONFLICT'
+  );
+
+  // Runtime verification of encryptV1BatchForRevisionClient with real AES-256-GCM v2 AAD
+  const encFnStart = parserSrc.indexOf('async function encryptV1BatchForRevisionClient(');
+  const encFnEnd = parserSrc.indexOf('// Harte Aufteilung auf max. 128 KB', encFnStart);
+  assert.ok(encFnStart > 0 && encFnEnd > encFnStart, 'Must locate encryptV1BatchForRevisionClient body in 08h');
+  const encFnBody = parserSrc.slice(encFnStart, encFnEnd).replace(/\\\\/g, '\\');
+  const appKey32 = new Uint8Array(32);
+  for (let i = 0; i < 32; i++) appKey32[i] = (i * 17 + 5) & 0xff;
+
+  const batchSandbox: Record<string, any> = {
+    TP_V1_ADMIN_BATCH_MAX_BYTES: 128 * 1024,
+    getUtf8ByteLengthClient: (str: string) => Buffer.byteLength(String(str), 'utf8'),
+    getActiveLiveAppKeyForV1ImportClient: () => ({ keyVersion: 2, keyBytes: appKey32 }),
+    window: {
+      TelePortCrypto: {
+        encryptGcmV2: (kb: Uint8Array, pt: string, aad: string, bucket: number) =>
+          cryptoMod.encryptGcmV2(kb, pt, aad, bucket),
+        buildCatalogAadV2: (mid: string, kv: number, rev: number) =>
+          cryptoMod.buildCatalogAadV2(mid, kv, rev),
+        buildSourcesAadV2: (mid: string, s: number, e: number, kv: number, rev: number) =>
+          cryptoMod.buildSourcesAadV2(mid, s, e, kv, rev),
+      },
+    },
+  };
+  vm.runInNewContext(`${encFnBody}\nthis.encryptV1BatchForRevisionClient = encryptV1BatchForRevisionClient;`, batchSandbox);
+  const encryptBatchFn = batchSandbox.encryptV1BatchForRevisionClient as (
+    batch: any,
+    expectedRev: number,
+    opts?: any
+  ) => Promise<any>;
+
+  const samplePlainCat1 = JSON.stringify({ media_id: 'm_901', title: 'Batch One Film' });
+  const samplePlainCat2 = JSON.stringify({ media_id: 'm_902', title: 'Batch Two Film' });
+  const samplePlainSrc2 = JSON.stringify({ media_id: 'm_902', season: 0, episode: 0, sources: [] });
+
+  const b1 = await encryptBatchFn(
+    {
+      payload: {
+        schema_version: 1,
+        key_version: 2,
+        expected_catalog_revision_id: 10,
+        storage_channels: [],
+        media_catalog: [{ media_id: 'm_901', tmdb_id: 901, media_type: 'movie', revision_id: 11, key_version: 2, is_deleted: 0, encrypted_meta_b64u: '' }],
+        media_sources: [],
+        active_stream_chunks: [],
+      },
+      plainCatalog: { m_901: samplePlainCat1 },
+      plainSources: {},
+    },
+    10
+  );
+  assert.strictEqual(b1.payload.expected_catalog_revision_id, 10);
+  assert.strictEqual(b1.payload.media_catalog[0].revision_id, 11);
+  assert.ok(!b1.rawJson.includes('Batch One Film'), 'Wire rawJson must never contain plaintext catalog metadata');
+  const decB1 = await cryptoV2Mod.decryptGcmV2Envelope(
+    b1.payload.media_catalog[0].encrypted_meta_b64u,
+    appKey32,
+    cryptoMod.buildCatalogAadV2('m_901', 2, 11),
+    1024
+  );
+  assert.strictEqual(JSON.parse(decB1).title, 'Batch One Film');
+
+  const b2 = await encryptBatchFn(
+    {
+      payload: {
+        schema_version: 1,
+        key_version: 2,
+        expected_catalog_revision_id: 10,
+        storage_channels: [],
+        media_catalog: [{ media_id: 'm_902', tmdb_id: 902, media_type: 'movie', revision_id: 11, key_version: 2, is_deleted: 0, encrypted_meta_b64u: '' }],
+        media_sources: [{ media_id: 'm_902', tmdb_id: 902, season: 0, episode: 0, revision_id: 11, key_version: 2, is_deleted: 0, encrypted_sources_b64u: '' }],
+        active_stream_chunks: [],
+      },
+      plainCatalog: { m_902: samplePlainCat2 },
+      plainSources: { 'm_902:0:0': samplePlainSrc2 },
+    },
+    11
+  );
+  assert.strictEqual(b2.payload.expected_catalog_revision_id, 11);
+  assert.strictEqual(b2.payload.media_catalog[0].revision_id, 12);
+  assert.strictEqual(b2.payload.media_sources[0].revision_id, 12);
+  const decB2Cat = await cryptoV2Mod.decryptGcmV2Envelope(
+    b2.payload.media_catalog[0].encrypted_meta_b64u,
+    appKey32,
+    cryptoMod.buildCatalogAadV2('m_902', 2, 12),
+    1024
+  );
+  assert.strictEqual(JSON.parse(decB2Cat).title, 'Batch Two Film');
+  const decB2Src = await cryptoV2Mod.decryptGcmV2Envelope(
+    b2.payload.media_sources[0].encrypted_sources_b64u,
+    appKey32,
+    cryptoMod.buildSourcesAadV2('m_902', 0, 0, 2, 12),
+    1024
+  );
+  assert.strictEqual(JSON.parse(decB2Src).media_id, 'm_902');
+  await assert.rejects(
+    () =>
+      cryptoV2Mod.decryptGcmV2Envelope(
+        b2.payload.media_catalog[0].encrypted_meta_b64u,
+        appKey32,
+        cryptoMod.buildCatalogAadV2('m_902', 2, 11),
+        1024
+      ),
+    'Batch 2 ciphertext MUST NOT decrypt with frozen Batch 1 AAD revision 11'
+  );
+
+  // 29.2 active_stream_chunks CAS handling in 09-1-teleport-v14-guards.js
+  assert.ok(
+    guardsSrc.includes('const activeChunkItems = Array.isArray(body?.active_stream_chunks)') &&
+      guardsSrc.includes('INSERT INTO active_stream_chunks (source_id, chunk_index, channel_id, bot_api_message_id, tdlib_message_id, byte_offset, byte_size, sha256, created_at) SELECT') &&
+      guardsSrc.includes('INVALID_ACTIVE_STREAM_CHUNK') &&
+      guardsSrc.includes('active_stream_chunks_upserted: activeChunksUpserted'),
+    '09-1 tpV14HandleAdminBatchCas must validate and CAS-upsert active_stream_chunks'
+  );
+
+  // 29.3 Stored XSS elimination in 08g / 08j-2 + delegated data-drawer-id listener in 08c-4 + move_item_folder server check
+  assert.ok(
+    !wishlistSrc.includes("onclick=\"toggleSeriesEpisodesDrawerClient(event") &&
+      !adminSeriesSrc.includes("onclick=\"toggleSeriesEpisodesDrawerClient(event") &&
+      wishlistSrc.includes('data-drawer-id="') &&
+      adminSeriesSrc.includes('data-drawer-id="') &&
+      wishlistSrc.includes("replace(/[^a-zA-Z0-9_-]/g, '_')") &&
+      adminSeriesSrc.includes('replace(/[^a-zA-Z0-9_-]/g, "_")'),
+    '08g and 08j-2 must replace inline onclick drawer handlers with sanitized data-drawer-id attributes'
+  );
+  assert.ok(
+    accountSrc.includes('ev.target.closest("[data-drawer-id]")') &&
+      accountSrc.includes('const safeDrawerId = String(drawerId || "").replace(/[^a-zA-Z0-9_-]/g, "_")'),
+    '08c-4 must bind delegated [data-drawer-id] click listener and sanitize drawerId'
+  );
+  assert.ok(
+    exportSrc.includes('if(y){const _f=await Ro(e,o);if(!W(_f)||!_f.some(S=>S&&i(S.id)===m))return E({ok:!1,[k]:"Ziel-Ordner nicht gefunden."},400,n)}'),
+    '09-tma-api-worker-export.js must validate move_item_folder targetFolderId against getFolders() (Ro)'
+  );
+
+  // 29.4 Logout cleanup & non-extractable AES-256-GCM encryption for customBotToken
+  assert.ok(
+    accountSrc.includes('localStorage.removeItem("tma_delivery_prefs_v1")') &&
+      accountSrc.includes('resetDeliveryPreferencesStateOnLogoutClient(true)') &&
+      accountSrc.includes('resetHouseholdProfileStateClient()') &&
+      profilesSrc.includes('function resetHouseholdProfileStateClient()'),
+    'Logout must clear tma_delivery_prefs_v1, state.settings.deliveryConfig, and _tpHouseholdProfileState'
+  );
+  assert.ok(
+    episodesSrc.includes('async function encryptCustomBotTokenEnvelopeClient(') &&
+      episodesSrc.includes('async function decryptCustomBotTokenEnvelopeClient(') &&
+      episodesSrc.includes('delete baseRecord.customBotToken;') &&
+      episodesSrc.includes('function resetDeliveryPreferencesStateOnLogoutClient('),
+    '08f-1 must encrypt customBotToken with non-extractable IDB wrap key and never write plaintext customBotToken to localStorage'
+  );
+
+  // Runtime test of encrypted customBotToken storage, hydration, legacy migration, and logout reset
+  const delivStart = episodesSrc.indexOf('const TP_DELIVERY_PREFS_STORAGE_KEY = "tma_delivery_prefs_v1";');
+  const delivEnd = episodesSrc.indexOf('function getActiveDeliveryButtonLabelClient()', delivStart);
+  assert.ok(delivStart > 0 && delivEnd > delivStart, 'Must locate delivery prefs block in 08f-1');
+  const delivCode = episodesSrc.slice(delivStart, delivEnd).replace(/\\\\/g, '\\');
+
+  const wrapKey = await webcrypto.subtle.generateKey({ name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']);
+  const mockLs = new Map<string, string>();
+  const mockStorage = {
+    getItem: (k: string) => (mockLs.has(k) ? mockLs.get(k)! : null),
+    setItem: (k: string, v: string) => { mockLs.set(k, String(v)); },
+    removeItem: (k: string) => { mockLs.delete(k); },
+  };
+  const delivSandbox: Record<string, any> = {
+    crypto: webcrypto,
+    TextEncoder,
+    TextDecoder,
+    Uint8Array,
+    btoa: (s: string) => Buffer.from(s, 'binary').toString('base64'),
+    atob: (s: string) => Buffer.from(s, 'base64').toString('binary'),
+    localStorage: mockStorage,
+    window: { _tpLastWorkerOffline: true },
+    document: { getElementById: () => null },
+    state: { isAuthenticated: false, settings: {} },
+    chatId: 'guest',
+    API_BASE: '/api/tma',
+    setTimeout,
+    clearTimeout,
+    resolveLocalVaultAesKeyClient: async () => ({ key: wrapKey, keyMode: 'idb_non_extractable' }),
+    getOrCreateNonExtractableWrapKeyClient: async () => wrapKey,
+    tgSecureStorageSetClient: async () => false,
+    tgSecureStorageGetClient: async () => '',
+    tgSecureStorageRemoveClient: async () => {},
+    tgDeviceStorageSetClient: async () => false,
+    tgDeviceStorageGetClient: async () => '',
+    tgDeviceStorageRemoveClient: async () => {},
+    cleanupLegacyVaultSeedIfSafeClient: () => {},
+  };
+  vm.runInNewContext(
+    `${delivCode}
+    this.getDeliveryPreferencesClient = getDeliveryPreferencesClient;
+    this.saveDeliveryPreferencesClient = saveDeliveryPreferencesClient;
+    this.hydrateCustomBotTokenFromStorageClient = hydrateCustomBotTokenFromStorageClient;
+    this.resetDeliveryPreferencesStateOnLogoutClient = resetDeliveryPreferencesStateOnLogoutClient;
+    this.clearRamTokenForTest = () => { _tpCachedCustomBotTokenPlain = ""; };`,
+    delivSandbox
+  );
+
+  const testBotTok = '123456:test_custom_bot_token_for_unit_test_0000';
+  delivSandbox.saveDeliveryPreferencesClient({ targetMode: 'custom_bot', customBotToken: testBotTok }, false);
+  // Wait for async AES-GCM encryption microtask
+  await new Promise((r) => setTimeout(r, 30));
+
+  const storedRaw = mockLs.get('tma_delivery_prefs_v1') || '';
+  assert.ok(storedRaw.length > 0, 'Delivery preferences must be stored in localStorage');
+  assert.ok(!storedRaw.includes(testBotTok), 'Plaintext customBotToken MUST NEVER appear in localStorage');
+  const storedJson = JSON.parse(storedRaw);
+  assert.strictEqual(storedJson.customBotToken, undefined);
+  assert.strictEqual(storedJson.custom_bot_token_v, 2);
+  assert.strictEqual(storedJson.has_custom_bot_token, true);
+  assert.strictEqual(storedJson.custom_bot_token_enc_alg, 'AES-256-GCM');
+  assert.ok(typeof storedJson.encrypted_custom_bot_token_b64u === 'string' && storedJson.encrypted_custom_bot_token_b64u.length > 24);
+
+  // Clear RAM & re-hydrate from encrypted localStorage
+  delivSandbox.clearRamTokenForTest();
+  delivSandbox.state.settings.deliveryConfig = null;
+  const hydratedTok = await delivSandbox.hydrateCustomBotTokenFromStorageClient();
+  assert.strictEqual(hydratedTok, testBotTok, 'Encrypted customBotToken must decrypt cleanly via non-extractable wrap key');
+  assert.strictEqual(delivSandbox.getDeliveryPreferencesClient().customBotToken, testBotTok);
+
+  // Logout reset must wipe storage, state.settings.deliveryConfig, and RAM cache
+  delivSandbox.resetDeliveryPreferencesStateOnLogoutClient(true);
+  assert.strictEqual(mockLs.has('tma_delivery_prefs_v1'), false, 'Logout must remove tma_delivery_prefs_v1 from localStorage');
+  assert.strictEqual(delivSandbox.state.settings.deliveryConfig, null, 'Logout must reset state.settings.deliveryConfig');
+  assert.strictEqual(delivSandbox.getDeliveryPreferencesClient().customBotToken, '', 'Logout must clear in-memory customBotToken');
+
+  // Legacy plaintext migration: reading legacy record scrubs plaintext immediately and re-encrypts
+  const legacyTok = '654321:legacy_bot_token_for_migration_test_0000';
+  mockLs.set('tma_delivery_prefs_v1', JSON.stringify({ targetMode: 'custom_bot', customBotToken: legacyTok }));
+  const migratedPrefs = delivSandbox.getDeliveryPreferencesClient();
+  assert.strictEqual(migratedPrefs.customBotToken, legacyTok);
+  await new Promise((r) => setTimeout(r, 30));
+  const afterMigRaw = mockLs.get('tma_delivery_prefs_v1') || '';
+  assert.ok(!afterMigRaw.includes(legacyTok), 'Legacy plaintext customBotToken must be scrubbed from localStorage on first read');
+  assert.strictEqual(JSON.parse(afterMigRaw).custom_bot_token_v, 2);
+
+  console.log('✓ Item 29: Multi-batch Revision AAD Sync, active_stream_chunks CAS, Stored XSS Drawer Fix & Logout/customBotToken Encryption verified');
+}
+
+

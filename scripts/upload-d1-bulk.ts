@@ -160,6 +160,29 @@ function queryRemoteJsonRow(
   return extractFirstRowFromWranglerJson(res.stdout);
 }
 
+export function resolveSafeChunkPath(chunksDir: string, entryFile: string): string {
+  if (typeof entryFile !== 'string' || entryFile.length === 0) {
+    throw new Error('INVALID_CHUNK_FILE_PATH: chunk filename must be a non-empty string');
+  }
+  if (
+    entryFile.includes('\0') ||
+    entryFile.includes('/') ||
+    entryFile.includes('\\') ||
+    entryFile === '.' ||
+    entryFile === '..' ||
+    path.isAbsolute(entryFile) ||
+    path.basename(entryFile) !== entryFile
+  ) {
+    throw new Error(`INVALID_CHUNK_FILE_PATH: '${entryFile}' contains forbidden path separators or traversal`);
+  }
+  const resolvedBase = path.resolve(chunksDir);
+  const resolvedChunk = path.resolve(resolvedBase, entryFile);
+  if (!resolvedChunk.startsWith(resolvedBase + path.sep)) {
+    throw new Error(`INVALID_CHUNK_FILE_PATH: '${entryFile}' escapes chunksDir`);
+  }
+  return resolvedChunk;
+}
+
 export function runUploadD1Bulk(opts: UploadD1BulkOptions): UploadD1BulkResult {
   if (!DB_NAME_RE.test(opts.dbName)) {
     throw new Error(`INVALID_DB_NAME: '${opts.dbName}' must match ^[a-zA-Z0-9_-]{1,64}$`);
@@ -176,13 +199,18 @@ export function runUploadD1Bulk(opts: UploadD1BulkOptions): UploadD1BulkResult {
     throw new Error('MANIFEST_EMPTY: manifest.json contains 0 SQL chunks');
   }
 
-  // Verify every chunk file exists, matches its SHA-256, and contains NO transaction statements
+  // Verify every chunk file path stays strictly inside chunksDir, exists, matches SHA-256, and contains NO transaction statements
   for (const entry of manifest.chunks) {
-    const chunkPath = path.join(chunksDir, entry.file);
+    const chunkPath = resolveSafeChunkPath(chunksDir, entry.file);
     if (!fs.existsSync(chunkPath)) {
       throw new Error(`CHUNK_FILE_MISSING: ${chunkPath}`);
     }
-    const content = fs.readFileSync(chunkPath, 'utf8');
+    const realBase = fs.realpathSync(chunksDir);
+    const realChunk = fs.realpathSync(chunkPath);
+    if (!realChunk.startsWith(realBase + path.sep)) {
+      throw new Error(`INVALID_CHUNK_FILE_PATH: '${entry.file}' resolves outside chunksDir`);
+    }
+    const content = fs.readFileSync(realChunk, 'utf8');
     const actualSha = crypto.createHash('sha256').update(content, 'utf8').digest('hex');
     if (actualSha !== entry.sha256) {
       throw new Error(`CHUNK_SHA256_MISMATCH (${entry.file}): expected ${entry.sha256}, got ${actualSha}`);
@@ -339,8 +367,13 @@ export function runUploadD1Bulk(opts: UploadD1BulkOptions): UploadD1BulkResult {
       pctStart,
       `Lade Chunk ${doneBefore + 1}/${totalChunks} (${entry.file}, ${entry.statements} Statements)...`
     );
-    const chunkPath = path.join(chunksDir, entry.file);
-    const res = exec('npx', ['-y', 'wrangler', 'd1', 'execute', opts.dbName, '--remote', `--file=${chunkPath}`], cwd);
+    const chunkPath = resolveSafeChunkPath(chunksDir, entry.file);
+    const realBase = fs.realpathSync(chunksDir);
+    const realChunk = fs.realpathSync(chunkPath);
+    if (!realChunk.startsWith(realBase + path.sep)) {
+      throw new Error(`INVALID_CHUNK_FILE_PATH: '${entry.file}' resolves outside chunksDir`);
+    }
+    const res = exec('npx', ['-y', 'wrangler', 'd1', 'execute', opts.dbName, '--remote', `--file=${realChunk}`], cwd);
     if (res.status !== 0) {
       const combinedErr = `${res.stderr || ''}\n${res.stdout || ''}`;
       if (isD1DailyWriteQuotaError(combinedErr)) {

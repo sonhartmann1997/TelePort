@@ -267,6 +267,257 @@ focusFirstResultCard.__tpSpatialStub = true;
 `;
 }
 
+function escapeForJsTemplateLiteral(str) {
+  return String(str).replace(/\\/g, '\\\\').replace(/`/g, '\\`').replace(/\$\{/g, '\\${');
+}
+
+function parseCssTopLevelNodes(css) {
+  const nodes = [];
+  let i = 0;
+  const n = css.length;
+  while (i < n) {
+    while (i < n && /\s/.test(css[i])) i++;
+    if (i >= n) break;
+    if (css[i] === '/' && css[i + 1] === '*') {
+      const end = css.indexOf('*/', i + 2);
+      i = end === -1 ? n : end + 2;
+      continue;
+    }
+    const start = i;
+    if (css[i] === '@') {
+      let inStr = null;
+      while (i < n) {
+        const c = css[i];
+        if (inStr) {
+          if (c === '\\') i += 2;
+          else {
+            if (c === inStr) inStr = null;
+            i++;
+          }
+          continue;
+        }
+        if (c === '"' || c === "'") {
+          inStr = c;
+          i++;
+          continue;
+        }
+        if (c === '/' && css[i + 1] === '*') {
+          const e = css.indexOf('*/', i + 2);
+          i = e === -1 ? n : e + 2;
+          continue;
+        }
+        if (c === '{' || c === ';') break;
+        i++;
+      }
+      const header = css.slice(start, i).trim().replace(/\s+/g, ' ');
+      if (css[i] === ';') {
+        i++;
+        nodes.push({ type: 'at-stmt', text: css.slice(start, i) });
+        continue;
+      }
+      if (i >= n) break;
+      i++; // {
+      const bStart = i;
+      let depth = 1;
+      let inStr2 = null;
+      while (i < n && depth > 0) {
+        const c = css[i];
+        if (inStr2) {
+          if (c === '\\') i += 2;
+          else {
+            if (c === inStr2) inStr2 = null;
+            i++;
+          }
+          continue;
+        }
+        if (c === '"' || c === "'") {
+          inStr2 = c;
+          i++;
+          continue;
+        }
+        if (c === '/' && css[i + 1] === '*') {
+          const e = css.indexOf('*/', i + 2);
+          i = e === -1 ? n : e + 2;
+          continue;
+        }
+        if (c === '{') depth++;
+        else if (c === '}') depth--;
+        i++;
+      }
+      nodes.push({ type: 'at-block', header, body: css.slice(bStart, i - 1), text: css.slice(start, i) });
+    } else {
+      let inStr = null;
+      while (i < n) {
+        const c = css[i];
+        if (inStr) {
+          if (c === '\\') i += 2;
+          else {
+            if (c === inStr) inStr = null;
+            i++;
+          }
+          continue;
+        }
+        if (c === '"' || c === "'") {
+          inStr = c;
+          i++;
+          continue;
+        }
+        if (c === '/' && css[i + 1] === '*') {
+          const e = css.indexOf('*/', i + 2);
+          i = e === -1 ? n : e + 2;
+          continue;
+        }
+        if (c === '{') break;
+        i++;
+      }
+      if (i >= n) break;
+      const selector = css.slice(start, i).trim();
+      i++; // {
+      const bStart = i;
+      let depth = 1;
+      let inStr2 = null;
+      while (i < n && depth > 0) {
+        const c = css[i];
+        if (inStr2) {
+          if (c === '\\') i += 2;
+          else {
+            if (c === inStr2) inStr2 = null;
+            i++;
+          }
+          continue;
+        }
+        if (c === '"' || c === "'") {
+          inStr2 = c;
+          i++;
+          continue;
+        }
+        if (c === '/' && css[i + 1] === '*') {
+          const e = css.indexOf('*/', i + 2);
+          i = e === -1 ? n : e + 2;
+          continue;
+        }
+        if (c === '{') depth++;
+        else if (c === '}') depth--;
+        i++;
+      }
+      nodes.push({ type: 'rule', selector, body: css.slice(bStart, i - 1), text: css.slice(start, i) });
+    }
+  }
+  return nodes;
+}
+
+function splitCssSelectorBranches(sel) {
+  const parts = [];
+  let cur = '';
+  let paren = 0;
+  let brack = 0;
+  let inStr = null;
+  for (let i = 0; i < sel.length; i++) {
+    const c = sel[i];
+    if (inStr) {
+      cur += c;
+      if (c === '\\') cur += sel[++i] || '';
+      else if (c === inStr) inStr = null;
+      continue;
+    }
+    if (c === '"' || c === "'") {
+      inStr = c;
+      cur += c;
+      continue;
+    }
+    if (c === '(') paren++;
+    else if (c === ')') paren--;
+    else if (c === '[') brack++;
+    else if (c === ']') brack--;
+    if (c === ',' && paren === 0 && brack === 0) {
+      if (cur.trim()) parts.push(cur.trim());
+      cur = '';
+      continue;
+    }
+    cur += c;
+  }
+  if (cur.trim()) parts.push(cur.trim());
+  return parts;
+}
+
+function classifyCssSelectorMode(sel) {
+  const withoutNot = sel.replace(/:not\([^()]*\)/g, '');
+  const isLight = /\[data-theme\s*=\s*["']?light["']?\]/.test(withoutNot);
+  const isTv = /\[data-device\s*=\s*["']?tv["']?\]/.test(withoutNot);
+  // Combined [data-device="tv"][data-theme="light"] rules stay in light bundle (higher specificity than both)
+  if (isLight) return 'light';
+  if (isTv) return 'tv';
+  return 'base';
+}
+
+function splitTmaCssByMode(rawCss) {
+  const buckets = { base: [], light: [], tv: [] };
+
+  function pushToBucket(bucketName, entry) {
+    const arr = buckets[bucketName];
+    const key = entry.wrappers.join(' || ');
+    // Merge directly adjacent identical @media / @supports wrappers without altering cascade order
+    if (key && arr.length > 0 && arr[arr.length - 1].key === key) {
+      arr[arr.length - 1].rules.push(...entry.rules);
+    } else {
+      arr.push({ key, wrappers: entry.wrappers, rules: entry.rules });
+    }
+  }
+
+  function routeNodes(nodes, wrappers = []) {
+    for (const node of nodes) {
+      if (node.type === 'rule') {
+        const grouped = { base: [], light: [], tv: [] };
+        for (const s of splitCssSelectorBranches(node.selector)) {
+          grouped[classifyCssSelectorMode(s)].push(s);
+        }
+        for (const mode of ['base', 'light', 'tv']) {
+          if (grouped[mode].length > 0) {
+            pushToBucket(mode, {
+              wrappers,
+              rules: [`${grouped[mode].join(',')} {${node.body}}`],
+            });
+          }
+        }
+      } else if (node.type === 'at-block') {
+        if (/^@(-webkit-)?keyframes\b/i.test(node.header)) {
+          pushToBucket('base', { wrappers: [], rules: [node.text] });
+        } else {
+          routeNodes(parseCssTopLevelNodes(node.body), [...wrappers, node.header]);
+        }
+      } else if (node.type === 'at-stmt') {
+        pushToBucket('base', { wrappers: [], rules: [node.text] });
+      }
+    }
+  }
+
+  routeNodes(parseCssTopLevelNodes(rawCss));
+
+  function serializeBucket(entries) {
+    return entries
+      .map((e) => {
+        let content = e.rules.join('\n');
+        for (let i = e.wrappers.length - 1; i >= 0; i--) {
+          content = `${e.wrappers[i]} {\n${content}\n}`;
+        }
+        return content;
+      })
+      .join('\n');
+  }
+
+  return {
+    baseCss: serializeBucket(buckets.base),
+    lightCss: serializeBucket(buckets.light),
+    tvCss: serializeBucket(buckets.tv),
+  };
+}
+
+function buildModeCssLoaderScript(lightPublicPath, tvPublicPath) {
+  const lightJson = JSON.stringify(lightPublicPath || '');
+  const tvJson = JSON.stringify(tvPublicPath || '');
+  return `(function(){var l=${lightJson},t=${tvJson},h=document.head;if(!h)return;function ensure(id,href,beforeId){if(!href||document.getElementById(id))return;var el=document.createElement("link");el.id=id;el.rel="stylesheet";el.href=href;var ref=beforeId?document.getElementById(beforeId):null;if(ref&&ref.parentNode===h)h.insertBefore(el,ref);else h.appendChild(el);}function isTvHint(){try{var n=window.TelePortNative;if(n&&typeof n.getPlatform==="function"&&String(n.getPlatform()||"").toLowerCase().indexOf("tv")!==-1)return true;var u=String(navigator.userAgent||"").toLowerCase();if(/firetv|androidtv|fire\\s?tv|android.*tv|smart-?tv|googletv|bravia|webos|tizen|crkey|playstation|xbox|nintendo/.test(u)||/(^|[^a-z0-9])aft[a-z0-9]{1,5}([^a-z0-9]|$)/.test(u))return true;if(u.indexOf("android")!==-1&&u.indexOf("mobile")===-1&&Number(navigator.maxTouchPoints||0)===0&&(window.innerWidth||0)>=900)return true;}catch(_e){}return false;}function sync(){var b=document.body;var isLight=b&&b.getAttribute("data-theme")==="light";var isTv=b&&b.getAttribute("data-device")==="tv";if(!b){try{isLight=localStorage.getItem("tma_theme")==="light";}catch(_e){}isTv=isTvHint();}if(isLight)ensure("tpThemeLightCss",l,"tpDeviceTvCss");if(isTv)ensure("tpDeviceTvCss",t,null);}window.__TMA_THEME_LIGHT_CSS_URL__=l;window.__TMA_DEVICE_TV_CSS_URL__=t;window.__tpSyncModeStylesheets=sync;sync();function watch(){var b=document.body;if(!b)return;sync();if(typeof MutationObserver==="function"){new MutationObserver(sync).observe(b,{attributes:true,attributeFilter:["data-theme","data-device"]});}}if(document.body)watch();else document.addEventListener("DOMContentLoaded",watch,{once:true});})();`;
+}
+
 export function unescapeTemplateLiteralSlice(rawSlice, label) {
   // Security/integrity check: extracted static blocks must contain ZERO unescaped ${...} interpolations or raw backticks
   const unescapedInterpRe = /(?<!\\)(?:\\\\)*\$\{/g;
@@ -562,12 +813,67 @@ export async function extractStaticTmaAssets(assembledCode, { minify = true, min
       rawJs.slice(spatialEndIdx + TMA_STATIC_MARKERS.spatialJsEnd.length);
   }
 
-  const cssTransformed = await esbuildTransform(rawCss, {
+  const { baseCss, lightCss, tvCss } = splitTmaCssByMode(rawCss);
+
+  const cssTransformed = await esbuildTransform(baseCss, {
     loader: 'css',
     minify,
     sourcefile: 'tma-style.css',
-    logLevel: 'silent',
+    logLevel: 'warning',
   });
+  let lightCssFileName = '';
+  let lightCssPublicPath = '';
+  let lightCssRawBytes = 0;
+  let lightCssBytes = 0;
+  if (lightCss.trim()) {
+    const lightTransformed = await esbuildTransform(lightCss, {
+      loader: 'css',
+      minify,
+      sourcefile: 'tma-theme-light.css',
+      logLevel: 'warning',
+    });
+    const lightOutput = lightTransformed.code;
+    const lightHash = crypto.createHash('sha256').update(lightOutput).digest('hex').slice(0, 10);
+    lightCssFileName = `tma-theme-light.${lightHash}.css`;
+    lightCssPublicPath = `/assets/${lightCssFileName}`;
+    lightCssRawBytes = Buffer.byteLength(lightCss, 'utf8');
+    lightCssBytes = Buffer.byteLength(lightOutput, 'utf8');
+    extraLazyAssets.push({
+      fileName: lightCssFileName,
+      publicPath: lightCssPublicPath,
+      content: lightOutput,
+      rawBytes: lightCssRawBytes,
+      bytes: lightCssBytes,
+      type: 'css',
+    });
+  }
+  let tvCssFileName = '';
+  let tvCssPublicPath = '';
+  let tvCssRawBytes = 0;
+  let tvCssBytes = 0;
+  if (tvCss.trim()) {
+    const tvTransformed = await esbuildTransform(tvCss, {
+      loader: 'css',
+      minify,
+      sourcefile: 'tma-device-tv.css',
+      logLevel: 'warning',
+    });
+    const tvOutput = tvTransformed.code;
+    const tvHash = crypto.createHash('sha256').update(tvOutput).digest('hex').slice(0, 10);
+    tvCssFileName = `tma-device-tv.${tvHash}.css`;
+    tvCssPublicPath = `/assets/${tvCssFileName}`;
+    tvCssRawBytes = Buffer.byteLength(tvCss, 'utf8');
+    tvCssBytes = Buffer.byteLength(tvOutput, 'utf8');
+    extraLazyAssets.push({
+      fileName: tvCssFileName,
+      publicPath: tvCssPublicPath,
+      content: tvOutput,
+      rawBytes: tvCssRawBytes,
+      bytes: tvCssBytes,
+      type: 'css',
+    });
+  }
+
   const jsTransformed = await esbuildTransform(rawJs, {
     loader: 'js',
     target: 'es2022',
@@ -608,7 +914,11 @@ export async function extractStaticTmaAssets(assembledCode, { minify = true, min
   const cryptoFileName = `tma-crypto.${cryptoHash}.js`;
   const jsFileName = `tma-app.${jsHash}.js`;
 
-  const cssReplacement = `<link rel="stylesheet" href="/assets/${cssFileName}" /><link rel="preload" as="script" href="/assets/${cryptoFileName}" /><link rel="preload" as="script" href="/assets/${jsFileName}" />`;
+  const modeCssLoaderTag =
+    lightCssPublicPath || tvCssPublicPath
+      ? `<script>${escapeForJsTemplateLiteral(buildModeCssLoaderScript(lightCssPublicPath, tvCssPublicPath))}</script>`
+      : '';
+  const cssReplacement = `<link rel="stylesheet" href="/assets/${cssFileName}" />${modeCssLoaderTag}<link rel="preload" as="script" href="/assets/${cryptoFileName}" /><link rel="preload" as="script" href="/assets/${jsFileName}" />`;
   const jsReplacement = `<script defer src="/assets/${cryptoFileName}"></script><script defer src="/assets/${jsFileName}"></script>`;
 
   // Splice from end to start so indices remain exact
@@ -648,7 +958,7 @@ export async function extractStaticTmaAssets(assembledCode, { minify = true, min
   const savedBytes = Math.max(0, originalWorkerBytes - slimWorkerBytes);
   const savedPercent = originalWorkerBytes > 0 ? Number(((savedBytes / originalWorkerBytes) * 100).toFixed(1)) : 0;
 
-  const cssRawBytes = Buffer.byteLength(rawCss, 'utf8');
+  const cssRawBytes = Buffer.byteLength(baseCss, 'utf8');
   const cssBytes = Buffer.byteLength(cssOutput, 'utf8');
   const cryptoRawBytes = Buffer.byteLength(cryptoRawSource, 'utf8');
   const cryptoBytes = Buffer.byteLength(cryptoOutput, 'utf8');
@@ -702,6 +1012,8 @@ export async function extractStaticTmaAssets(assembledCode, { minify = true, min
       savedPercent,
       workerMinified: Boolean(minifyWorker),
       cssFileName,
+      lightCssFileName,
+      tvCssFileName,
       cryptoFileName,
       jsFileName,
       vaultFileName,
@@ -709,6 +1021,10 @@ export async function extractStaticTmaAssets(assembledCode, { minify = true, min
       spatialFileName,
       cssRawBytes,
       cssBytes,
+      lightCssRawBytes,
+      lightCssBytes,
+      tvCssRawBytes,
+      tvCssBytes,
       cryptoRawBytes,
       cryptoBytes,
       jsRawBytes,
@@ -955,6 +1271,12 @@ if (process.argv[1] && process.argv[1].endsWith('build-worker.mjs')) {
         const distAssetsDir = path.join(rootDir, 'dist', 'assets');
         fs.mkdirSync(distAssetsDir, { recursive: true });
         fs.mkdirSync(path.dirname(workerPath), { recursive: true });
+        const nextAssetNames = new Set(assets.map((a) => a.fileName));
+        for (const existing of fs.readdirSync(distAssetsDir)) {
+          if (/^tma-[a-z0-9-]+\.[a-f0-9]{8,16}\.(css|js)$/i.test(existing) && !nextAssetNames.has(existing)) {
+            fs.rmSync(path.join(distAssetsDir, existing), { force: true });
+          }
+        }
         for (const asset of assets) {
           fs.writeFileSync(path.join(distAssetsDir, asset.fileName), asset.content, 'utf8');
         }
