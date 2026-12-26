@@ -17,6 +17,8 @@ modules:
     buildsystem: simple
     build-commands:
       - install -Dm755 app/teleport_setup_studio.py /app/bin/teleport-setup-studio
+      - install -d /app/bin/studio_modules
+      - install -Dm644 app/studio_modules/*.py /app/bin/studio_modules/
       - install -Dm644 io.teleport.SetupStudio.desktop /app/share/applications/io.teleport.SetupStudio.desktop
       - install -Dm644 io.teleport.SetupStudio.svg /app/share/icons/hicolor/scalable/apps/io.teleport.SetupStudio.svg
       - install -Dm644 io.teleport.SetupStudio.metainfo.xml /app/share/metainfo/io.teleport.SetupStudio.metainfo.xml

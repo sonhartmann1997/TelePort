@@ -27,6 +27,8 @@ EOF
 fi
 
 install -Dm755 "${SCRIPT_DIR}/app/teleport_setup_studio.py" "${BUILD_DIR}/files/bin/teleport-setup-studio"
+mkdir -p "${BUILD_DIR}/files/bin/studio_modules"
+install -Dm644 "${SCRIPT_DIR}/app/studio_modules/"*.py "${BUILD_DIR}/files/bin/studio_modules/"
 install -Dm644 "${SCRIPT_DIR}/io.teleport.SetupStudio.desktop" "${BUILD_DIR}/files/share/applications/${APP_ID}.desktop"
 install -Dm644 "${SCRIPT_DIR}/io.teleport.SetupStudio.svg" "${BUILD_DIR}/files/share/icons/hicolor/scalable/apps/${APP_ID}.svg"
 install -Dm644 "${SCRIPT_DIR}/io.teleport.SetupStudio.metainfo.xml" "${BUILD_DIR}/files/share/metainfo/${APP_ID}.metainfo.xml"

@@ -1,0 +1,1331 @@
+"""TelePort Setup Studio — AdminCockpitMixin: DB stats, quiet host runner, VIP QR dialog helpers, cockpit search/filter/render, user/device/channel actions, live logs."""
+
+import json
+import os
+import re
+import subprocess
+import threading
+import time
+from pathlib import Path
+from typing import Callable, Dict, List, Optional, Tuple
+
+import gi
+
+gi.require_version("Gtk", "4.0")
+gi.require_version("Adw", "1")
+from gi.repository import Adw, GLib, Gdk, Gtk  # noqa: E402
+
+from studio_modules.helpers_core import (
+    IN_FLATPAK,
+    build_host_command,
+    build_storage_channels_upsert_sql,
+    compute_user_hash_local,
+    encode_qr_matrix,
+    extract_json_array_from_output,
+    extract_json_object_from_output,
+    load_admin_contacts_0600,
+    load_vault_secrets_0600,
+    normalize_telegram_channel_id,
+    save_admin_contact_0600,
+    scan_channel_ids_from_catalog,
+    upsert_admin_contact_by_hash_0600,
+)
+
+from studio_modules.helpers_diagnostics import (
+    channel_status_pill_info,
+    check_telegram_webhook_live,
+    count_user_revocations_30d,
+    device_status_bucket,
+    device_status_pill_info,
+    filter_cockpit_users_and_devices,
+    format_relative_last_seen,
+    platform_icon_and_label,
+    translate_teleport_cli_error,
+)
+
+class AdminCockpitMixin:
+    def _on_admin_load_db_stats(self, _btn: Gtk.Button) -> None:
+        repo_dir = self.repo_dir_row.get_text().strip()
+        db_name = self.db_name_row.get_text().strip()
+
+        def task() -> Tuple[bool, str]:
+            stats = self._fetch_d1_live_overview_quiet(repo_dir, db_name)
+            if stats.get("status") != "ok":
+                return False, f"Datenbank-Überblick konnte nicht geladen werden ({stats.get('error') or 'unbekannt'})."
+            self._last_d1_stats = stats
+
+            def _apply_stats() -> bool:
+                self._apply_d1_stats_to_admin_rows(stats)
+                self._refresh_start_live_ampel()
+                return False
+
+            GLib.idle_add(_apply_stats)
+            return True, "Datenbank-Überblick aktualisiert!"
+
+        self._run_background("Datenbank-Überblick laden", task)
+
+    def _exec_quiet_host(
+        self,
+        argv: List[str],
+        cwd: str,
+        extra_env: Optional[Dict[str, str]] = None,
+        timeout: int = 25,
+    ) -> Tuple[int, str]:
+        """Runs a host CLI command quietly in a background thread without blocking self.running_task or spamming logs."""
+        cmd = build_host_command(argv, cwd, extra_env)
+        env = os.environ.copy()
+        if not IN_FLATPAK and extra_env:
+            env.update(extra_env)
+        try:
+            res = subprocess.run(
+                cmd,
+                cwd=None if IN_FLATPAK else cwd,
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                timeout=timeout,
+            )
+            return res.returncode, res.stdout or ""
+        except Exception as exc:
+            return 1, str(exc)
+
+    def _on_show_last_vip_invite_qr_dialog(self, _btn: Gtk.Button) -> None:
+        data = getattr(self, "_last_vip_invite", {}) or {}
+        magic_link = str(data.get("magic_link") or "").strip()
+        if not magic_link:
+            self.show_toast("Bitte zuerst oben eine ★ VIP-Einladung erstellen.")
+            return
+        self._present_vip_invite_qr_dialog(data)
+
+    def _present_vip_invite_qr_dialog(self, data: Dict[str, str]) -> None:
+        magic_link = str(data.get("magic_link") or "").strip()
+        copyable_code = str(data.get("copyable_code") or "").strip()
+        tma_link = str(data.get("telegram_tma_link") or "").strip()
+        bot_link = str(data.get("telegram_bot_link") or "").strip()
+        wa_text = str(data.get("whatsapp_share_text") or magic_link).strip()
+        tg_text = str(data.get("telegram_share_text") or copyable_code or magic_link).strip()
+        vip_name = str(data.get("name") or "").strip()
+        inv_id = str(data.get("invite_id") or "").strip()
+
+        dlg = Adw.Dialog(
+            title=f"★ VIP-Einladung{f' für {vip_name}' if vip_name else ''} — QR & Kopier-Links",
+            content_width=560,
+            content_height=640,
+        )
+        tv = Adw.ToolbarView()
+        tv.add_top_bar(Adw.HeaderBar())
+        sc = Gtk.ScrolledWindow()
+        sc.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        box.set_margin_top(14)
+        box.set_margin_bottom(16)
+        box.set_margin_start(16)
+        box.set_margin_end(16)
+
+        hdr = Gtk.Label(xalign=0.0, wrap=True)
+        hdr.set_markup(
+            f"<b>{GLib.markup_escape_text(f'★ VIP-Einladung für {vip_name}' if vip_name else '★ VIP-Einladung')}</b>"
+            + (f"\n<span alpha='70%'>{GLib.markup_escape_text(f'ID: {inv_id}')}</span>" if inv_id else "")
+        )
+        box.append(hdr)
+
+        if magic_link:
+            try:
+                qr_mat = encode_qr_matrix(magic_link)
+                qr_frame = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0, halign=Gtk.Align.CENTER)
+                qr_frame.add_css_class("tp-qr-frame")
+                qr_area = Gtk.DrawingArea()
+                qr_area.set_content_width(210)
+                qr_area.set_content_height(210)
+                qr_area.set_halign(Gtk.Align.CENTER)
+
+                def _draw_qr(_area: Gtk.DrawingArea, cr, width: int, height: int) -> None:
+                    n = len(qr_mat)
+                    quiet = 4
+                    side = min(width, height)
+                    mod = side / float(n + quiet * 2)
+                    ox = (width - side) / 2.0
+                    oy = (height - side) / 2.0
+                    cr.set_source_rgb(1.0, 1.0, 1.0)
+                    cr.rectangle(ox, oy, side, side)
+                    cr.fill()
+                    cr.set_source_rgb(0.05, 0.05, 0.08)
+                    for ri, rbits in enumerate(qr_mat):
+                        for ci, dark in enumerate(rbits):
+                            if dark:
+                                cr.rectangle(ox + (ci + quiet) * mod, oy + (ri + quiet) * mod, mod + 0.35, mod + 0.35)
+                    cr.fill()
+
+                qr_area.set_draw_func(_draw_qr)
+                qr_frame.append(qr_area)
+                box.append(qr_frame)
+            except Exception:
+                pass
+
+        grp = Adw.PreferencesGroup(title="Einzel-Links &amp; Nachrichtentexte kopieren")
+        for row_title, val, toast_msg in (
+            ("1-Klick-PWA-/Zauberlink (Browser)", magic_link, "1-Klick-PWA-/Zauberlink kopiert!"),
+            ("★ VIP-Zugangscode", copyable_code, "★ VIP-Zugangscode kopiert!"),
+            ("Telegram Mini-App-Link", tma_link, "Telegram Mini-App-Link kopiert!"),
+            ("Telegram Bot-Chat-Link", bot_link, "Telegram Bot-Chat-Link kopiert!"),
+            ("WhatsApp / SMS / Browser-Nachricht", wa_text, "WhatsApp-/SMS-Nachricht kopiert!"),
+            ("Telegram-Nachricht (Link + Code)", tg_text, "Telegram-Nachricht kopiert!"),
+        ):
+            preview = (f"{val[:62]}…" if len(val) > 62 else val) if val else "Nicht verfügbar (Bot-Name in Schritt 2 eintragen)"
+            r = Adw.ActionRow(
+                title=GLib.markup_escape_text(row_title),
+                subtitle=GLib.markup_escape_text(preview.replace("\n", " ")),
+            )
+            b = Gtk.Button(icon_name="edit-copy-symbolic", valign=Gtk.Align.CENTER)
+            b.add_css_class("flat")
+            b.set_sensitive(bool(val))
+            b.connect("clicked", lambda _b, v=val, tm=toast_msg: self._copy_text_to_clipboard(v, tm))
+            r.add_suffix(b)
+            grp.add(r)
+        box.append(grp)
+
+        btn_close = Gtk.Button(label="Schließen", halign=Gtk.Align.END)
+        btn_close.connect("clicked", lambda _b: dlg.close())
+        box.append(btn_close)
+
+        sc.set_child(box)
+        tv.set_content(sc)
+        dlg.set_child(tv)
+        dlg.present(self)
+
+    def _apply_last_vip_invite_to_cockpit(self, data: Dict[str, str]) -> None:
+        self._last_vip_invite = dict(data)
+        name = str(data.get("name") or "").strip()
+        inv_id = str(data.get("invite_id") or "").strip()
+        magic = str(data.get("magic_link") or "").strip()
+        code = str(data.get("copyable_code") or "").strip()
+        tma = str(data.get("telegram_tma_link") or "").strip()
+        botl = str(data.get("telegram_bot_link") or "").strip()
+        wa_txt = str(data.get("whatsapp_share_text") or "").strip()
+        tg_txt = str(data.get("telegram_share_text") or "").strip()
+
+        def _short(s: str, fallback: str) -> str:
+            one_line = s.replace("\n", " ").strip()
+            if not one_line:
+                return fallback
+            return f"{one_line[:64]}…" if len(one_line) > 64 else one_line
+
+        if hasattr(self, "vip_last_invite_exp"):
+            hdr_sub = f"★ VIP für {name or 'Gast'} ({inv_id}) — alle Links & Code jederzeit kopierbar"
+            self.vip_last_invite_exp.set_subtitle(GLib.markup_escape_text(hdr_sub))
+            self.vip_last_magic_row.set_subtitle(GLib.markup_escape_text(_short(magic, "Nicht verfügbar")))
+            self.vip_last_code_row.set_subtitle(GLib.markup_escape_text(_short(code, "Nicht verfügbar")))
+            self.vip_last_tma_row.set_subtitle(
+                GLib.markup_escape_text(_short(tma, "Bot-Name in Schritt 2 eintragen für vollen t.me-Link"))
+            )
+            self.vip_last_bot_row.set_subtitle(
+                GLib.markup_escape_text(_short(botl, "Bot-Name in Schritt 2 eintragen für Bot-Chat-Link"))
+            )
+            self.vip_last_wa_row.set_subtitle(GLib.markup_escape_text(_short(wa_txt, "Nicht verfügbar")))
+            self.vip_last_tg_row.set_subtitle(GLib.markup_escape_text(_short(tg_txt, "Nicht verfügbar")))
+            self.vip_last_invite_exp.set_expanded(True)
+
+    def _on_admin_invite_self_device(self, _btn: Gtk.Button) -> None:
+        vault_dir = self.vault_dir_row.get_text().strip()
+        raw_admins = [x.strip() for x in self.admin_ids_row.get_text().strip().split(",") if x.strip()]
+        first_admin = raw_admins[0] if raw_admins else ""
+        admin_uh = compute_user_hash_local(vault_dir, first_admin) if first_admin else None
+        self._on_open_create_vip_invite_dialog(
+            None,
+            prefill_name="Mein Admin-Gerät",
+            preselect_uh=admin_uh or "",
+            preselect_trusted=True,
+        )
+
+    def _confirm_revoke_with_limit(
+        self,
+        heading: str,
+        detail_text: str,
+        who_txt: str,
+        used_30d: int,
+        max_30d: int,
+        confirm_label: str,
+        on_confirm: Callable[[], None],
+    ) -> None:
+        """Shows a clean Adw.AlertDialog with the 30-day revocation limit before any revocation."""
+        dlg = Adw.AlertDialog(heading=heading, body="")
+        dlg.set_body_use_markup(True)
+        remaining = max(0, max_30d - used_30d)
+        limit_str = f"{used_30d} von {max_30d} Selbst-Widerrufen verbraucht"
+        if used_30d >= max_30d:
+            limit_note = "Limit erreicht: Der Nutzer kann erst nach Ablauf des 30-Tage-Fensters wieder selbst ein Gerät tauschen."
+        elif used_30d + 1 >= max_30d:
+            limit_note = f"Nach diesem Widerruf ist das 30-Tage-Limit ausgeschöpft (aktuell noch {remaining} frei)."
+        else:
+            limit_note = f"Aktuell noch {remaining} von {max_30d} im 30-Tage-Fenster verfügbar."
+        body_markup = (
+            f"{GLib.markup_escape_text(detail_text)}\n\n"
+            f"<b>{GLib.markup_escape_text(f'30-Tage-Revocation-Limit ({who_txt}):')}</b>\n"
+            f"<b>{GLib.markup_escape_text(limit_str)}</b>\n"
+            f"{GLib.markup_escape_text(limit_note)}"
+        )
+        dlg.set_body(body_markup)
+        dlg.add_response("cancel", "Abbrechen")
+        dlg.add_response("confirm", confirm_label)
+        dlg.set_response_appearance("confirm", Adw.ResponseAppearance.DESTRUCTIVE)
+        dlg.set_default_response("cancel")
+        dlg.set_close_response("cancel")
+
+        def _on_resp(_d: Adw.AlertDialog, resp: str) -> None:
+            if resp == "confirm":
+                on_confirm()
+
+        dlg.connect("response", _on_resp)
+        dlg.present(self)
+
+    def _lookup_cached_user_revocations_30d(self, user_hash: str) -> Tuple[int, int]:
+        if user_hash and isinstance(self._last_directory_data, dict):
+            for u in self._last_directory_data.get("users") or []:
+                if isinstance(u, dict) and str(u.get("user_hash") or "") == user_hash:
+                    return count_user_revocations_30d(u)
+        return 0, 2
+
+    def _maybe_trigger_admin_autoload(self) -> None:
+        if self._adm_auto_loaded or self._adm_auto_loading or self.running_task:
+            return
+        repo_dir = self.repo_dir_row.get_text().strip()
+        vault_dir = self.vault_dir_row.get_text().strip()
+        worker_url = self.worker_url_row.get_text().strip().rstrip("/")
+        if not worker_url.startswith("https://"):
+            return
+        if not (Path(vault_dir) / "admin_ed25519_private.key").is_file():
+            return
+        self._adm_auto_loading = True
+        if hasattr(self, "adm_autoload_spinner"):
+            self.adm_autoload_spinner.set_visible(True)
+            self.adm_autoload_spinner.start()
+
+        def _bg() -> None:
+            parsed_obj: Optional[dict] = None
+            try:
+                rc, out = self._exec_quiet_host(
+                    ["npx", "tsx", "scripts/admin-ops.ts", "list-devices", "--worker-url", worker_url, "--vault-dir", vault_dir],
+                    repo_dir,
+                    timeout=25,
+                )
+                if rc == 0:
+                    parsed_obj = extract_json_object_from_output(out)
+            except Exception:
+                parsed_obj = None
+
+            def _finish() -> bool:
+                self._adm_auto_loading = False
+                if hasattr(self, "adm_autoload_spinner"):
+                    self.adm_autoload_spinner.stop()
+                    self.adm_autoload_spinner.set_visible(False)
+                if parsed_obj is not None:
+                    self._render_loaded_users_ui(parsed_obj)
+                return False
+
+            GLib.idle_add(_finish)
+
+        threading.Thread(target=_bg, daemon=True).start()
+
+    def _on_cockpit_search_changed(self, entry: Gtk.SearchEntry) -> None:
+        self._adm_search_query = entry.get_text().strip()
+        if isinstance(self._last_directory_data, dict):
+            self._render_loaded_users_ui(self._last_directory_data)
+
+    def _on_cockpit_filter_toggled(self, btn: Gtk.ToggleButton, status_key: str) -> None:
+        if self._adm_filter_updating:
+            return
+        if not btn.get_active():
+            if self._adm_filter_status == status_key:
+                self._adm_filter_updating = True
+                btn.set_active(True)
+                self._adm_filter_updating = False
+            return
+        self._adm_filter_updating = True
+        self._adm_filter_status = status_key
+        for k, other in self.adm_filter_btns.items():
+            if k != status_key and other.get_active():
+                other.set_active(False)
+        self._adm_filter_updating = False
+        if isinstance(self._last_directory_data, dict):
+            self._render_loaded_users_ui(self._last_directory_data)
+
+    def _reset_cockpit_filters(self) -> None:
+        self._adm_filter_updating = True
+        self._adm_filter_status = "all"
+        self._adm_search_query = ""
+        for k, tb in self.adm_filter_btns.items():
+            tb.set_active(k == "all")
+        self._adm_filter_updating = False
+        if hasattr(self, "adm_search_entry"):
+            self.adm_search_entry.set_text("")
+        if isinstance(self._last_directory_data, dict):
+            self._render_loaded_users_ui(self._last_directory_data)
+
+    def _on_admin_edit_nickname(self, user_hash: str, current_label: str, tg_id: str = "") -> None:
+        dlg = Adw.AlertDialog(heading="Spitznamen bearbeiten", body="")
+        dlg.set_body_use_markup(True)
+        id_hint = f"TG-ID {tg_id}" if tg_id else f"Hash {user_hash[:14]}…"
+        dlg.set_body(
+            f"{GLib.markup_escape_text(f'Lokal gespeicherter Spitzname für {id_hint} (verlässt niemals deinen PC).')}"
+        )
+        entry = Gtk.Entry()
+        entry.set_placeholder_text("z. B. Wohnzimmer TV, Anna, Max…")
+        entry.set_text(current_label)
+        entry.set_hexpand(True)
+        dlg.set_extra_child(entry)
+        dlg.add_response("cancel", "Abbrechen")
+        dlg.add_response("save", "Speichern")
+        dlg.set_response_appearance("save", Adw.ResponseAppearance.SUGGESTED)
+        dlg.set_default_response("save")
+        dlg.set_close_response("cancel")
+
+        def _commit_save() -> None:
+            new_lbl = entry.get_text().strip()
+            vault_dir = self.vault_dir_row.get_text().strip()
+            ok = upsert_admin_contact_by_hash_0600(
+                vault_dir,
+                user_hash,
+                new_lbl,
+                tg_id=tg_id if tg_id else None,
+            )
+            if not ok:
+                self.show_toast("Spitzname konnte lokal nicht gespeichert werden.")
+                return
+            if isinstance(self._last_directory_data, dict):
+                for u_item in self._last_directory_data.get("users") or []:
+                    if isinstance(u_item, dict) and str(u_item.get("user_hash") or "") == user_hash:
+                        u_item["local_label"] = new_lbl
+                self._render_loaded_users_ui(self._last_directory_data)
+            self.show_toast(
+                f"Spitzname „{new_lbl}“ lokal gespeichert."
+                if new_lbl
+                else "Spitzname lokal zurückgesetzt."
+            )
+
+        def _on_resp(_d: Adw.AlertDialog, resp: str) -> None:
+            if resp == "save":
+                _commit_save()
+
+        entry.connect("activate", lambda _e: (dlg.close(), _commit_save()))
+        dlg.connect("response", _on_resp)
+        dlg.present(self)
+
+    def _render_loaded_users_ui(self, parsed: dict) -> bool:
+        is_fresh_data = parsed is not self._last_directory_data
+        self._last_directory_data = parsed
+        if is_fresh_data or not self._last_directory_loaded_clock:
+            self._last_directory_loaded_clock = time.strftime("%H:%M")
+        self._adm_auto_loaded = True
+        try:
+            self._last_directory_raw_json = json.dumps(parsed, indent=2, ensure_ascii=False)
+        except Exception:
+            self._last_directory_raw_json = "{}"
+        self.adm_raw_json_buffer.set_text(self._last_directory_raw_json)
+        self.adm_tech_details_exp.set_subtitle(
+            GLib.markup_escape_text(
+                f"Rohes Verzeichnis-JSON ({len(self._last_directory_raw_json):,} Zeichen · eingeklappt)".replace(",", ".")
+            )
+        )
+        self.adm_tech_details_exp.set_expanded(False)
+
+        for old_grp in self._adm_cockpit_groups:
+            self.adm_cockpit_box.remove(old_grp)
+        self._adm_cockpit_groups.clear()
+
+        users = parsed.get("users") or []
+        devs = parsed.get("devices") or []
+        kv = parsed.get("current_key_version", 1)
+        newly_bound = parsed.get("newly_bound_users") or []
+        with_key = sum(1 for d in devs if d.get("has_current_key_envelope"))
+        ready_cnt = sum(1 for d in devs if d.get("ready_for_key_grant"))
+        active_users = sum(1 for u in users if u.get("status") == "active")
+        blocked_users = len(users) - active_users
+
+        # Update filter chip counters across all user devices (active + revoked)
+        all_user_devs = [
+            d
+            for u in users
+            if isinstance(u, dict)
+            for d in (u.get("devices") or [])
+            if isinstance(d, dict)
+        ]
+        waiting_cnt = sum(1 for d in all_user_devs if device_status_bucket(d) == "waiting")
+        active_dev_cnt = sum(1 for d in all_user_devs if device_status_bucket(d) == "active")
+        revoked_dev_cnt = sum(1 for d in all_user_devs if device_status_bucket(d) == "revoked")
+        ready_waiting_cnt = sum(
+            1
+            for d in all_user_devs
+            if device_status_bucket(d) == "waiting" and bool(d.get("ready_for_key_grant"))
+        )
+        if hasattr(self, "adm_filter_btns"):
+            self.adm_filter_btns["all"].set_label(f"Alle ({len(all_user_devs)})")
+            self.adm_filter_btns["waiting"].set_label(f"Wartet ({waiting_cnt})")
+            self.adm_filter_btns["active"].set_label(f"Aktiv ({active_dev_cnt})")
+            self.adm_filter_btns["revoked"].set_label(f"Widerrufen ({revoked_dev_cnt})")
+        if hasattr(self, "adm_grant_waiting_btn"):
+            self.adm_grant_waiting_btn.set_visible(ready_waiting_cnt > 0)
+            self.adm_grant_waiting_btn.set_label(
+                f"Alle {ready_waiting_cnt} Wartenden versorgen"
+                if ready_waiting_cnt > 1
+                else "Wartendes Gerät versorgen"
+            )
+
+        bound_hint = f" · 🎉 {len(newly_bound)} Einladung(en) neu zugeordnet!" if newly_bound else ""
+        clock_hint = f" · Stand: {self._last_directory_loaded_clock}" if self._last_directory_loaded_clock else ""
+        self.adm_devices_row.set_subtitle(
+            GLib.markup_escape_text(
+                f"✅ {active_users} aktiv, {blocked_users} gesperrt/Quarantäne · {len(devs)} aktive Geräte ({ready_cnt} PSK-bereit, {with_key} mit Key v{kv}){bound_hint}{clock_hint}"
+            )
+        )
+        self._refresh_start_live_ampel()
+
+        role_badge = {"admin": "Admin", "trusted": "Vertrauenswürdig", "member": "Mitglied"}
+        status_badge = {
+            "active": "Aktiv",
+            "revoked": "Gesperrt",
+            "shadow_quarantine": "Quarantäne",
+        }
+
+        vault_dir = self.vault_dir_row.get_text().strip()
+        contacts = load_admin_contacts_0600(vault_dir)
+        raw_admin_ids = self.admin_ids_row.get_text().strip()
+        if raw_admin_ids:
+            for aid in [x.strip() for x in raw_admin_ids.split(",") if x.strip()]:
+                auh = compute_user_hash_local(vault_dir, aid)
+                if auh and auh not in contacts:
+                    contacts[auh] = {"tg_id": aid, "label": "Du (Admin)"}
+
+        if not users:
+            empty_grp = Adw.PreferencesGroup(title=GLib.markup_escape_text("Geladene Nutzer & Geräte"))
+            empty_row = Adw.ActionRow(
+                title=GLib.markup_escape_text("Keine Nutzer gefunden"),
+                subtitle=GLib.markup_escape_text("Erstelle oben eine 1-Klick-Einladung oder trage eine Telegram-ID ein."),
+            )
+            empty_row.add_prefix(Gtk.Image.new_from_icon_name("system-users-symbolic"))
+            empty_grp.add(empty_row)
+            self.adm_cockpit_box.append(empty_grp)
+            self._adm_cockpit_groups.append(empty_grp)
+            return False
+
+        filtered_entries = filter_cockpit_users_and_devices(
+            users,
+            contacts,
+            status_filter=self._adm_filter_status,
+            query=self._adm_search_query,
+        )
+        if not filtered_entries:
+            no_match_grp = Adw.PreferencesGroup(title=GLib.markup_escape_text("Keine Treffer im Cockpit"))
+            filter_names = {
+                "all": "Alle",
+                "waiting": "Wartet auf Schlüssel",
+                "active": "Aktiv",
+                "revoked": "Widerrufen",
+            }
+            cur_f = filter_names.get(self._adm_filter_status, self._adm_filter_status)
+            q_hint = f" · Suche: „{self._adm_search_query}“" if self._adm_search_query else ""
+            no_match_row = Adw.ActionRow(
+                title=GLib.markup_escape_text("Keine passenden Nutzer oder Geräte gefunden"),
+                subtitle=GLib.markup_escape_text(f"Aktiver Filter: {cur_f}{q_hint}"),
+            )
+            no_match_row.add_prefix(Gtk.Image.new_from_icon_name("edit-find-symbolic"))
+            b_reset = Gtk.Button(label="Filter zurücksetzen", valign=Gtk.Align.CENTER)
+            b_reset.add_css_class("suggested-action")
+            b_reset.connect("clicked", lambda _b: self._reset_cockpit_filters())
+            no_match_row.add_suffix(b_reset)
+            no_match_grp.add(no_match_row)
+            self.adm_cockpit_box.append(no_match_grp)
+            self._adm_cockpit_groups.append(no_match_grp)
+            return False
+
+        for u, visible_devs in filtered_entries:
+            uh = str(u.get("user_hash") or "")
+            u_role = str(u.get("role") or "member")
+            u_status = str(u.get("status") or "active")
+            role_lbl = role_badge.get(u_role, u_role)
+            st_lbl = status_badge.get(u_status, u_status)
+            contact = contacts.get(uh) or {}
+            local_lbl = str(contact.get("label") or u.get("local_label") or "").strip()
+            tg_id_str = str(contact.get("tg_id") or "").strip()
+            if local_lbl and tg_id_str:
+                who_txt = f"{local_lbl} (TG-ID: {tg_id_str})"
+            elif local_lbl:
+                who_txt = f"{local_lbl} ({uh[:10]}…)"
+            elif tg_id_str:
+                who_txt = f"TG-ID: {tg_id_str}"
+            else:
+                who_txt = f"Hash: {uh[:14]}…"
+
+            has_psk = bool(u.get("has_user_psk"))
+            psk_ver = bool(u.get("psk_verified"))
+            if psk_ver:
+                psk_txt = "PSK verifiziert"
+            elif has_psk:
+                psk_txt = "PSK lokal hinterlegt"
+            else:
+                psk_txt = "Kein user_psk im Tresor"
+
+            used_30d, max_30d = count_user_revocations_30d(u)
+            all_u_devs = u.get("devices") or []
+            active_u_devs = [d for d in all_u_devs if not d.get("is_revoked")]
+            u_desc = f"{st_lbl} · {psk_txt} · {len(active_u_devs)} aktiv · {used_30d} von {max_30d} Selbst-Widerrufen verbraucht"
+
+            u_grp = Adw.PreferencesGroup(
+                title=GLib.markup_escape_text(f"{who_txt} ({role_lbl})"),
+                description=GLib.markup_escape_text(u_desc),
+            )
+
+            # User-level calm GNOME HIG header suffix: ★ VIP badge + Code/QR (+ Entsperren if blocked) + compact "⋯" MenuButton
+            u_hdr_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4, valign=Gtk.Align.CENTER)
+
+            is_vip_user = bool(u.get("is_vip")) or (
+                u_status == "active" and any(bool(d.get("has_current_key_envelope")) for d in active_u_devs)
+            )
+            if is_vip_user and u_status == "active":
+                vip_pill = Gtk.Label(label="★ VIP", valign=Gtk.Align.CENTER)
+                vip_pill.add_css_class("tp-pill")
+                vip_pill.add_css_class("tp-pill-vip")
+                u_hdr_box.append(vip_pill)
+
+            if u_status == "active":
+                b_qr_u = Gtk.Button(label="★ Gerät einladen")
+                b_qr_u.add_css_class("flat")
+                b_qr_u.set_tooltip_text("1-Klick ★ VIP-Einladung (QR & Link) für ein neues Gerät dieses Kontos ausstellen")
+                b_qr_u.connect(
+                    "clicked",
+                    lambda _b, h=uh, lb=local_lbl or who_txt: self._on_open_create_vip_invite_dialog(
+                        None, prefill_name=lb, preselect_uh=h
+                    ),
+                )
+                u_hdr_box.append(b_qr_u)
+
+            if u_status != "active":
+                b_unban = Gtk.Button(label="Entsperren")
+                b_unban.add_css_class("suggested-action")
+                b_unban.set_tooltip_text("Nutzer wieder aktivieren (Status = active)")
+                b_unban.connect(
+                    "clicked",
+                    lambda _b, h=uh, r=u_role, w=who_txt, u30=used_30d, m30=max_30d: self._on_admin_toggle_user_status(
+                        h, r, "active", w, u30, m30
+                    ),
+                )
+                u_hdr_box.append(b_unban)
+
+            u_menu_btn = Gtk.MenuButton()
+            u_menu_btn.set_icon_name("view-more-symbolic")
+            u_menu_btn.add_css_class("flat")
+            u_menu_btn.set_tooltip_text("Weitere Nutzer-Aktionen (Spitzname, Hash, Sperren)")
+            u_pop = Gtk.Popover()
+            u_pop_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+            u_pop_box.add_css_class("tp-popover-menu")
+
+            def _make_menu_item(icon_name: str, text: str, cb: Callable[[], None], danger: bool = False) -> Gtk.Button:
+                btn_m = Gtk.Button()
+                btn_m.add_css_class("flat")
+                row_m = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+                ic_m = Gtk.Image.new_from_icon_name(icon_name)
+                lb_m = Gtk.Label(xalign=0.0)
+                lb_m.set_markup(GLib.markup_escape_text(text))
+                if danger:
+                    ic_m.add_css_class("tp-danger-text")
+                    lb_m.add_css_class("tp-danger-text")
+                row_m.append(ic_m)
+                row_m.append(lb_m)
+                btn_m.set_child(row_m)
+
+                def _on_click(_b: Gtk.Button) -> None:
+                    u_pop.popdown()
+                    cb()
+
+                btn_m.connect("clicked", _on_click)
+                return btn_m
+
+            u_pop_box.append(
+                _make_menu_item(
+                    "document-edit-symbolic",
+                    "Spitzname bearbeiten…",
+                    lambda h=uh, lbl=local_lbl, tid=tg_id_str: self._on_admin_edit_nickname(h, lbl, tid),
+                )
+            )
+            u_pop_box.append(
+                _make_menu_item(
+                    "edit-copy-symbolic",
+                    "user_hash kopieren",
+                    lambda h=uh: self._copy_text_to_clipboard(h, "user_hash kopiert."),
+                )
+            )
+            if u_status == "active":
+                u_pop_box.append(Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL))
+                u_pop_box.append(
+                    _make_menu_item(
+                        "action-unavailable-symbolic",
+                        "Nutzer sperren…",
+                        lambda h=uh, r=u_role, w=who_txt, u30=used_30d, m30=max_30d: self._on_admin_toggle_user_status(
+                            h, r, "revoked", w, u30, m30
+                        ),
+                        danger=True,
+                    )
+                )
+            u_pop.set_child(u_pop_box)
+            u_menu_btn.set_popover(u_pop)
+            u_hdr_box.append(u_menu_btn)
+
+            u_grp.set_header_suffix(u_hdr_box)
+
+            def _build_device_card_row(dev: dict) -> Adw.ActionRow:
+                did = str(dev.get("device_id") or "")
+                plat_icon, plat_lbl = platform_icon_and_label(str(dev.get("platform") or ""))
+                d_name = str(dev.get("device_name") or did or "Unbenanntes Gerät")
+                is_rev = bool(dev.get("is_revoked"))
+                seen_str = format_relative_last_seen(int(dev.get("last_seen_at") or 0))
+                pill_txt, pill_cls = device_status_pill_info(dev)
+
+                if is_rev:
+                    rev_str = format_relative_last_seen(int(dev.get("revoked_at") or 0))
+                    detail_hint = f"Widerrufen: {rev_str}"
+                else:
+                    issue = str(dev.get("verification_issue") or "")
+                    if dev.get("has_current_key_envelope") and not issue:
+                        detail_hint = f"Key v{kv} · {'MAC verifiziert' if dev.get('reg_mac_verified') else 'Sig OK'}"
+                    elif issue == "MISSING_USER_PSK":
+                        detail_hint = "user_psk fehlt — über Code/QR koppeln"
+                    elif issue == "REG_MAC_MISMATCH":
+                        detail_hint = "Falscher PSK — widerrufen & neu koppeln"
+                    elif issue == "INVALID_TP_ENC_BIND_SIG":
+                        detail_hint = "Ungültige Gerätesignatur"
+                    elif issue:
+                        detail_hint = issue
+                    else:
+                        detail_hint = f"Bereit für Key v{kv}"
+
+                d_row = Adw.ActionRow(
+                    title=GLib.markup_escape_text(d_name),
+                    subtitle=GLib.markup_escape_text(f"{plat_lbl} · Zuletzt aktiv: {seen_str} · {detail_hint}"),
+                )
+                p_img = Gtk.Image.new_from_icon_name(plat_icon)
+                p_img.set_tooltip_text(plat_lbl)
+                d_row.add_prefix(p_img)
+
+                suffix_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6, valign=Gtk.Align.CENTER)
+                suffix_box.append(self._make_status_pill(pill_txt, pill_cls))
+
+                if not is_rev:
+                    if u_status == "active":
+                        b_send_key = Gtk.Button(label="Schlüssel senden")
+                        if pill_txt == "Wartet auf Schlüssel" and bool(dev.get("ready_for_key_grant")):
+                            b_send_key.add_css_class("suggested-action")
+                        else:
+                            b_send_key.add_css_class("flat")
+                        b_send_key.set_tooltip_text(
+                            f"Film-Schlüssel (Key v{kv}) mit 1 Klick gezielt an „{d_name}“ senden"
+                        )
+                        b_send_key.connect(
+                            "clicked",
+                            lambda _b, h=uh, dev_id=did, dn=d_name, w=who_txt: self._on_admin_grant_device(
+                                h, dev_id, dn, w
+                            ),
+                        )
+                        suffix_box.append(b_send_key)
+
+                    b_rev_dev = Gtk.Button(label="Widerrufen")
+                    b_rev_dev.add_css_class("flat")
+                    b_rev_dev.add_css_class("tp-danger-text")
+                    b_rev_dev.set_tooltip_text(
+                        "Nur dieses Gerät dauerhaft widerrufen & seine Schlüsselhüllen löschen"
+                    )
+                    b_rev_dev.connect(
+                        "clicked",
+                        lambda _b, h=uh, dev_id=did, dn=d_name, u30=used_30d, m30=max_30d, w=who_txt: self._on_admin_revoke_single_device(
+                            h, dev_id, dn, u30, m30, w
+                        ),
+                    )
+                    suffix_box.append(b_rev_dev)
+
+                d_row.add_suffix(suffix_box)
+                return d_row
+
+            if not visible_devs:
+                no_dev_row = Adw.ActionRow(
+                    title=GLib.markup_escape_text("Noch keine Geräte gekoppelt"),
+                    subtitle=GLib.markup_escape_text(
+                        "Am einfachsten oben eine ★ VIP-Einladung senden oder am PC/Handy/TV einen 6-Ziffern-Code erzeugen und oben freigeben."
+                    ),
+                )
+                no_dev_row.add_prefix(Gtk.Image.new_from_icon_name("dialog-information-symbolic"))
+                u_grp.add(no_dev_row)
+            else:
+                active_visible = [d for d in visible_devs if not d.get("is_revoked")]
+                revoked_visible = [d for d in visible_devs if d.get("is_revoked")]
+                for d in active_visible:
+                    u_grp.add(_build_device_card_row(d))
+
+                if revoked_visible:
+                    if self._adm_filter_status == "all" and not self._adm_search_query:
+                        rev_title = (
+                            "1 widerrufenes Gerät"
+                            if len(revoked_visible) == 1
+                            else f"{len(revoked_visible)} widerrufene Geräte"
+                        )
+                        rev_exp = Adw.ExpanderRow(
+                            title=GLib.markup_escape_text(rev_title),
+                            subtitle=GLib.markup_escape_text("Aufklappen, um ältere widerrufene Geräte anzuzeigen"),
+                        )
+                        rev_exp.add_prefix(Gtk.Image.new_from_icon_name("action-unavailable-symbolic"))
+                        rev_exp.set_expanded(False)
+                        for rd in revoked_visible:
+                            rev_exp.add_row(_build_device_card_row(rd))
+                        u_grp.add(rev_exp)
+                    else:
+                        for rd in revoked_visible:
+                            u_grp.add(_build_device_card_row(rd))
+
+            self.adm_cockpit_box.append(u_grp)
+            self._adm_cockpit_groups.append(u_grp)
+
+        return False
+
+    def _copy_text_to_clipboard(self, text: str, toast_msg: str) -> None:
+        d = Gdk.Display.get_default()
+        if d:
+            d.get_clipboard().set(text)
+            self.show_toast(toast_msg)
+
+    def _reload_devices_sync_and_render(self, repo_dir: str, worker_url: str, vault_dir: str) -> Optional[dict]:
+        rc, out = self._exec_sync_host(
+            ["npx", "tsx", "scripts/admin-ops.ts", "list-devices", "--worker-url", worker_url, "--vault-dir", vault_dir],
+            repo_dir,
+        )
+        if rc != 0:
+            return None
+        parsed = extract_json_object_from_output(out)
+        GLib.idle_add(self._render_loaded_users_ui, parsed)
+        return parsed
+
+    def _on_admin_list_devices(self, _btn: Optional[Gtk.Button] = None) -> None:
+        repo_dir = self.repo_dir_row.get_text().strip()
+        vault_dir = self.vault_dir_row.get_text().strip()
+        worker_url = self.worker_url_row.get_text().strip()
+
+        def task() -> Tuple[bool, str]:
+            parsed = self._reload_devices_sync_and_render(repo_dir, worker_url, vault_dir)
+            if parsed is None:
+                return False, "Abfrage fehlgeschlagen."
+            newly = len(parsed.get("newly_bound_users") or [])
+            extra = f" ({newly} Einladung(en) automatisch verifiziert!)" if newly else ""
+            return True, f"{len(parsed.get('users') or [])} Nutzer & {len(parsed.get('devices') or [])} aktive Geräte geladen!{extra}"
+
+        self._run_background("Alle Nutzer & Geräte laden", task)
+
+    def _on_admin_toggle_user_status(
+        self,
+        user_hash: str,
+        role: str,
+        target_status: str,
+        who_txt: str,
+        used_30d: Optional[int] = None,
+        max_30d: Optional[int] = None,
+    ) -> None:
+        repo_dir = self.repo_dir_row.get_text().strip()
+        vault_dir = self.vault_dir_row.get_text().strip()
+        worker_url = self.worker_url_row.get_text().strip()
+
+        def _do() -> None:
+            def task() -> Tuple[bool, str]:
+                rc, out = self._exec_sync_host(
+                    [
+                        "npx", "tsx", "scripts/admin-ops.ts", "upsert-user",
+                        "--worker-url", worker_url, "--vault-dir", vault_dir,
+                        "--user-hash", user_hash, "--role", role, "--status", target_status,
+                    ],
+                    repo_dir,
+                )
+                if rc != 0:
+                    return False, translate_teleport_cli_error(out, "Status-Änderung fehlgeschlagen.")
+                self._reload_devices_sync_and_render(repo_dir, worker_url, vault_dir)
+                return True, f"{who_txt} ist jetzt {target_status}!"
+
+            self._run_background(f"Nutzerstatus auf {target_status} setzen", task)
+
+        if target_status == "revoked":
+            if used_30d is None or max_30d is None:
+                used_30d, max_30d = self._lookup_cached_user_revocations_30d(user_hash)
+            self._confirm_revoke_with_limit(
+                f"{who_txt} wirklich sofort sperren?",
+                "Alle Geräte dieses Nutzers werden dauerhaft widerrufen und sämtliche Schlüssel-Hüllen auf dem Server gelöscht.",
+                who_txt,
+                int(used_30d),
+                int(max_30d),
+                "Ja, sofort sperren",
+                _do,
+            )
+        else:
+            _do()
+
+    def _on_admin_revoke_single_device(
+        self,
+        user_hash: str,
+        device_id: str,
+        device_name: str,
+        used_30d: Optional[int] = None,
+        max_30d: Optional[int] = None,
+        who_txt: str = "",
+    ) -> None:
+        repo_dir = self.repo_dir_row.get_text().strip()
+        vault_dir = self.vault_dir_row.get_text().strip()
+        worker_url = self.worker_url_row.get_text().strip()
+        if used_30d is None or max_30d is None:
+            used_30d, max_30d = self._lookup_cached_user_revocations_30d(user_hash)
+        owner_lbl = who_txt or f"Hash {user_hash[:10]}…"
+
+        def _do() -> None:
+            def task() -> Tuple[bool, str]:
+                rc, out = self._exec_sync_host(
+                    [
+                        "npx", "tsx", "scripts/admin-ops.ts", "revoke-device",
+                        "--worker-url", worker_url, "--vault-dir", vault_dir,
+                        "--user-hash", user_hash, "--device-id", device_id,
+                    ],
+                    repo_dir,
+                )
+                if rc != 0:
+                    return False, translate_teleport_cli_error(out, "Geräte-Widerruf fehlgeschlagen.")
+                self._reload_devices_sync_and_render(repo_dir, worker_url, vault_dir)
+                return True, f"Gerät „{device_name}“ dauerhaft widerrufen!"
+
+            self._run_background(f"Gerät {device_name} widerrufen", task)
+
+        self._confirm_revoke_with_limit(
+            f"Gerät „{device_name}“ wirklich widerrufen?",
+            f"Das Gerät ({device_id}) wird sofort gesperrt und aus der Schlüsselverteilung entfernt. Der Nutzer selbst bleibt aktiv.",
+            owner_lbl,
+            int(used_30d),
+            int(max_30d),
+            "Ja, Gerät widerrufen",
+            _do,
+        )
+
+    def _on_admin_grant_device(self, user_hash: str, device_id: str, device_name: str, who_txt: str) -> None:
+        repo_dir = self.repo_dir_row.get_text().strip()
+        vault_dir = self.vault_dir_row.get_text().strip()
+        worker_url = self.worker_url_row.get_text().strip()
+
+        def task() -> Tuple[bool, str]:
+            rc, out = self._exec_sync_host(
+                [
+                    "npx", "tsx", "scripts/admin-ops.ts", "grant-all-devices",
+                    "--worker-url", worker_url, "--vault-dir", vault_dir,
+                    "--user-hash", user_hash, "--device-id", device_id,
+                ],
+                repo_dir,
+            )
+            self._reload_devices_sync_and_render(repo_dir, worker_url, vault_dir)
+            if rc != 0:
+                try:
+                    data_err = extract_json_object_from_output(out)
+                    return False, str(data_err.get("message") or f"Schlüssel für „{device_name}“ konnte nicht gesendet werden.")
+                except Exception:
+                    return False, f"Schlüssel für „{device_name}“ konnte nicht gesendet werden (siehe Details)."
+            data = extract_json_object_from_output(out)
+            granted = int(data.get("granted_devices") or 0)
+            if granted > 0:
+                return True, f"Film-Schlüssel direkt an „{device_name}“ ({who_txt}) gesendet!"
+            return True, f"„{device_name}“ ist bereits versorgt."
+
+        self._run_background(f"Schlüssel an „{device_name}“ senden", task)
+
+    def _on_admin_grant_user(self, user_hash: str, who_txt: str) -> None:
+        self.log_toggle_btn.set_active(True)
+        repo_dir = self.repo_dir_row.get_text().strip()
+        vault_dir = self.vault_dir_row.get_text().strip()
+        worker_url = self.worker_url_row.get_text().strip()
+
+        def task() -> Tuple[bool, str]:
+            rc, out = self._exec_sync_host(
+                [
+                    "npx", "tsx", "scripts/admin-ops.ts", "grant-all-devices",
+                    "--worker-url", worker_url, "--vault-dir", vault_dir,
+                    "--user-hash", user_hash,
+                ],
+                repo_dir,
+            )
+            self._reload_devices_sync_and_render(repo_dir, worker_url, vault_dir)
+            if rc != 0:
+                try:
+                    data_err = extract_json_object_from_output(out)
+                    msg = str(data_err.get("message") or "").strip()
+                    if msg:
+                        return False, f"{msg} Tipp: Am PC/Handy/TV einen 6-Ziffern-Code erzeugen und oben per Live-Kopplung freigeben."
+                except Exception:
+                    pass
+                return False, f"Schlüssel für {who_txt} konnte nicht verteilt werden (siehe Details)."
+            data = extract_json_object_from_output(out)
+            granted = int(data.get("granted_devices") or 0)
+            skipped_psk = len(data.get("skipped_missing_psk") or [])
+            if granted == 0:
+                if skipped_psk > 0:
+                    return False, f"0 Geräte versorgt ({skipped_psk} ohne PSK) — nutze oben „6-Ziffern-Freigabe-Code“ oder erstelle eine ★ VIP-Einladung."
+                return False, f"Noch kein Gerät für {who_txt} gekoppelt. Nutze oben „Neue ★ VIP-Einladung erstellen“ oder den „6-Ziffern-Freigabe-Code“."
+            return True, f"Film-Schlüssel an {granted} Gerät(e) von {who_txt} verteilt!"
+
+        self._run_background(f"Schlüssel an {who_txt} senden", task)
+
+    def _on_admin_upsert_user(self, _btn: Gtk.Button) -> None:
+        tg_id = self.adm_tg_id_row.get_text().strip()
+        if not tg_id:
+            self.show_toast("Bitte zuerst eine Telegram-Benutzer-ID eintragen.")
+            return
+        repo_dir = self.repo_dir_row.get_text().strip()
+        vault_dir = self.vault_dir_row.get_text().strip()
+        worker_url = self.worker_url_row.get_text().strip()
+        label = self.adm_tg_label_row.get_text().strip()
+        save_admin_contact_0600(vault_dir, tg_id, label)
+        r_idx = self.adm_role_row.get_selected()
+        s_idx = self.adm_status_row.get_selected()
+        role = self.adm_role_codes[r_idx] if 0 <= r_idx < len(self.adm_role_codes) else "member"
+        status = self.adm_status_codes[s_idx] if 0 <= s_idx < len(self.adm_status_codes) else "active"
+
+        def task() -> Tuple[bool, str]:
+            argv = [
+                "npx", "tsx", "scripts/admin-ops.ts", "upsert-user",
+                "--worker-url", worker_url, "--vault-dir", vault_dir,
+                "--tg-id", tg_id, "--role", role, "--status", status,
+            ]
+            if label:
+                argv.extend(["--label", label])
+            if status == "active":
+                argv.append("--ensure-psk")
+            rc, out = self._exec_sync_host(argv, repo_dir)
+            if rc != 0:
+                return False, translate_teleport_cli_error(out, "Speichern fehlgeschlagen.")
+            self._reload_devices_sync_and_render(repo_dir, worker_url, vault_dir)
+            return True, f"Nutzer {tg_id} als {role} ({status}) gespeichert!"
+
+        self._run_background(f"Nutzer {tg_id} ({role}/{status}) speichern", task)
+
+    def _on_admin_revoke_user_quick(self, _btn: Gtk.Button) -> None:
+        tg_id = self.adm_tg_id_row.get_text().strip()
+        if not tg_id:
+            self.show_toast("Bitte zuerst die Telegram-Benutzer-ID eintragen, die gesperrt werden soll.")
+            return
+        repo_dir = self.repo_dir_row.get_text().strip()
+        vault_dir = self.vault_dir_row.get_text().strip()
+        worker_url = self.worker_url_row.get_text().strip()
+        uh_local = compute_user_hash_local(vault_dir, tg_id) or ""
+        used_30d, max_30d = self._lookup_cached_user_revocations_30d(uh_local)
+
+        def _do_revoke() -> None:
+            def task() -> Tuple[bool, str]:
+                rc, out = self._exec_sync_host(
+                    [
+                        "npx", "tsx", "scripts/admin-ops.ts", "upsert-user",
+                        "--worker-url", worker_url, "--vault-dir", vault_dir,
+                        "--tg-id", tg_id, "--role", "member", "--status", "revoked",
+                    ],
+                    repo_dir,
+                )
+                if rc != 0:
+                    return False, translate_teleport_cli_error(out, "Sperren fehlgeschlagen.")
+                self._reload_devices_sync_and_render(repo_dir, worker_url, vault_dir)
+                return True, f"Nutzer {tg_id} gesperrt & alle Geräte widerrufen!"
+
+            self._run_background(f"Nutzer {tg_id} sofort sperren", task)
+
+        self._confirm_revoke_with_limit(
+            f"Nutzer {tg_id} wirklich sofort sperren?",
+            "Alle Geräte dieses Nutzers werden sofort widerrufen und seine Schlüssel-Hüllen auf dem Server gelöscht.",
+            f"TG-ID {tg_id}",
+            used_30d,
+            max_30d,
+            "Ja, sofort sperren",
+            _do_revoke,
+        )
+
+    def _on_admin_grant_all(self, _btn: Gtk.Button) -> None:
+        self.log_toggle_btn.set_active(True)
+        repo_dir = self.repo_dir_row.get_text().strip()
+        vault_dir = self.vault_dir_row.get_text().strip()
+        worker_url = self.worker_url_row.get_text().strip()
+
+        def task() -> Tuple[bool, str]:
+            rc, out = self._exec_sync_host(
+                ["npx", "tsx", "scripts/admin-ops.ts", "grant-all-devices", "--worker-url", worker_url, "--vault-dir", vault_dir],
+                repo_dir,
+            )
+            self._reload_devices_sync_and_render(repo_dir, worker_url, vault_dir)
+            if rc != 0:
+                return False, translate_teleport_cli_error(out, "Verteilung fehlgeschlagen (PSK/Signatur fehlt).")
+            try:
+                data = extract_json_object_from_output(out)
+                granted = int(data.get("granted_devices") or 0)
+                skipped = (
+                    len(data.get("skipped_missing_psk") or [])
+                    + len(data.get("skipped_invalid_sig") or [])
+                    + len(data.get("skipped_mac_mismatch") or [])
+                )
+                if skipped > 0:
+                    return True, f"Key an {granted} Gerät(e) verteilt ({skipped} übersprungen — siehe Liste/Details)."
+                return True, f"Live-App-Key an {granted} verifizierte(s) Gerät(e) verteilt!"
+            except Exception:
+                return True, "Live-App-Key an alle verifizierten Geräte verteilt!"
+
+        self._run_background("Film-Schlüssel an alle verifizierten Geräte verteilen", task)
+
+    def _on_admin_set_webhook(self, _btn: Optional[Gtk.Button] = None) -> None:
+        bot_tok = self.bot_token_row.get_text().strip()
+        repo_dir = self.repo_dir_row.get_text().strip()
+        vault_dir = self.vault_dir_row.get_text().strip()
+        worker_url = self.worker_url_row.get_text().strip().rstrip("/")
+        sec_local = load_vault_secrets_0600(vault_dir)
+        eff_tok = (bot_tok or sec_local.get("BOT_TOKEN") or sec_local.get("TELEGRAM_BOT_TOKEN") or "").strip()
+        env_extra = {"TP_SETUP_BOT_TOKEN": bot_tok} if bot_tok else None
+
+        def task() -> Tuple[bool, str]:
+            rc, _ = self._exec_sync_host(
+                ["npx", "tsx", "scripts/admin-ops.ts", "set-webhook", "--worker-url", worker_url, "--vault-dir", vault_dir],
+                repo_dir,
+                env_extra,
+            )
+            if rc != 0:
+                return False, "Webhook-Aktivierung fehlgeschlagen."
+            if eff_tok and worker_url.startswith("https://"):
+                self._last_telegram_webhook_result = check_telegram_webhook_live(eff_tok, worker_url, timeout=5.0)
+                GLib.idle_add(self._refresh_start_live_ampel)
+            return True, "Telegram-Webhook erfolgreich verbunden!"
+
+        self._run_background("Telegram-Webhook aktivieren", task)
+
+    def _render_loaded_channels_ui(self, rows: List[dict]) -> bool:
+        for old in self._adm_channel_rows:
+            self.adm_channels_list_exp.remove(old)
+        self._adm_channel_rows.clear()
+
+        role_lbl_map = {"storage": "Film-Tresor", "airlock": "Eingangs-Schleuse", "admin": "Admin-Log"}
+        self.adm_channels_list_exp.set_subtitle(
+            GLib.markup_escape_text(f"{len(rows)} Kanal/Kanäle in der Cloud-Datenbank gespeichert")
+        )
+        if not rows:
+            empty_row = Adw.ActionRow(
+                title=GLib.markup_escape_text("Noch keine Kanäle eingetragen"),
+                subtitle=GLib.markup_escape_text("Trage oben eine Kanal-ID (-100…) ein und klicke auf „Kanal speichern“."),
+            )
+            self.adm_channels_list_exp.add_row(empty_row)
+            self._adm_channel_rows.append(empty_row)
+        else:
+            for item in rows:
+                cid = str(item.get("channel_id") or "")
+                role = str(item.get("role") or "storage")
+                zone = str(item.get("zone") or "eu-central")
+                active = int(item.get("is_active") or 0) == 1
+                health = str(item.get("health_status") or "healthy")
+                fails = int(item.get("fail_count") or 0)
+                pill_txt, pill_cls = channel_status_pill_info(item)
+                h_txt = "Gesund" if health == "healthy" else health
+                if fails > 0:
+                    h_txt += f" · Fehler: {fails}"
+
+                row = Adw.ActionRow(
+                    title=GLib.markup_escape_text(f"{role_lbl_map.get(role, role)} · {cid}"),
+                    subtitle=GLib.markup_escape_text(f"{h_txt} · Zone: {zone}"),
+                )
+                act_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6, valign=Gtk.Align.CENTER)
+                act_box.append(self._make_status_pill(pill_txt, pill_cls))
+                btn_tog = Gtk.Button(label="Pausieren" if active else "Aktivieren")
+                btn_tog.add_css_class("flat")
+                btn_tog.connect("clicked", lambda _b, ch=cid, nxt=(0 if active else 1): self._on_admin_toggle_channel(ch, nxt))
+                btn_del = Gtk.Button(icon_name="user-trash-symbolic")
+                btn_del.add_css_class("flat")
+                btn_del.set_tooltip_text(f"Kanal {cid} aus der Datenbank entfernen")
+                btn_del.connect("clicked", lambda _b, ch=cid: self._on_admin_delete_channel(ch))
+                act_box.append(btn_tog)
+                act_box.append(btn_del)
+                row.add_suffix(act_box)
+                self.adm_channels_list_exp.add_row(row)
+                self._adm_channel_rows.append(row)
+
+        self.adm_channels_list_exp.set_expanded(True)
+        ch_total = len(rows)
+        ch_active = sum(1 for item in rows if int(item.get("is_active") or 0) == 1)
+        if isinstance(self._last_d1_stats, dict) and self._last_d1_stats.get("status") == "ok":
+            self._last_d1_stats["ch_total"] = ch_total
+            self._last_d1_stats["ch_active"] = ch_active
+        else:
+            self._last_d1_stats = {
+                "status": "ok",
+                "catalog_loaded": False,
+                "bots_loaded": False,
+                "rev": 0,
+                "kv": 1,
+                "catalog_cnt": 0,
+                "sources_cnt": 0,
+                "users_cnt": 0,
+                "devices_cnt": 0,
+                "env_cnt": 0,
+                "ch_total": ch_total,
+                "ch_active": ch_active,
+                "bots_total": 0,
+                "bots_active": 0,
+                "bots_flood": 0,
+                "size_bytes": 0,
+            }
+        self._refresh_start_live_ampel()
+        return False
+
+    def _on_admin_scan_channels_from_file(self, _btn: Gtk.Button) -> None:
+        cat_file = self.import_input_row.get_text().strip()
+        if not cat_file or not os.path.isfile(cat_file):
+            self.show_toast("Bitte zuerst in Schritt 4 deine Katalog-Datei (catalog.ndjson) auswählen.")
+            return
+
+        def task() -> Tuple[bool, str]:
+            self._set_status("Durchsuche lokale Katalog-Datei nach Telegram-Kanälen…", 0.4)
+            found = scan_channel_ids_from_catalog(cat_file)
+            if not found:
+                return False, "Keine Telegram-Kanal-IDs (-100…) in der Datei gefunden."
+            top_cid, top_cnt = found[0]
+            all_ids = ",".join(cid for cid, _ in found[:10])
+            details = ", ".join(f"{cid} ({cnt:,} Treffer)".replace(",", ".") for cid, cnt in found[:10])
+            self.append_log(f"Erkannte Kanäle in {Path(cat_file).name}: {details}")
+
+            def _apply() -> bool:
+                self.adm_channel_id_row.set_text(top_cid)
+                if not self.storage_channels_row.get_text().strip():
+                    self.storage_channels_row.set_text(all_ids)
+                if not self.harvest_cache_row.get_text().strip():
+                    self.harvest_cache_row.set_text(top_cid)
+                self._save_step2_fields_to_vault()
+                return False
+
+            GLib.idle_add(_apply)
+            return True, f"Gefunden: {top_cid} ({top_cnt:,} Treffer) — oben eingetragen, jetzt einfach „Kanal speichern“ klicken!".replace(",", ".")
+
+        self._run_background("Kanäle aus Katalog-Datei erkennen", task)
+
+    def _on_admin_list_storage_channels(self, _btn: Optional[Gtk.Button] = None) -> None:
+        repo_dir = self.repo_dir_row.get_text().strip()
+        db_name = self.db_name_row.get_text().strip()
+
+        def task() -> Tuple[bool, str]:
+            rc, out = self._exec_sync_host(
+                ["npx", "-y", "wrangler", "d1", "execute", db_name, "--remote", "--json", "--command", "SELECT channel_id, role, zone, is_active, health_status, fail_count FROM storage_channels ORDER BY role, channel_id;"],
+                repo_dir,
+            )
+            if rc != 0 or "[" not in out:
+                return False, "Kanäle konnten nicht geladen werden."
+            try:
+                rows = extract_json_array_from_output(out)[0].get("results") or []
+                GLib.idle_add(self._render_loaded_channels_ui, rows)
+                return True, f"{len(rows)} gespeicherte Kanäle geladen!"
+            except Exception as exc:
+                return False, f"Antwort konnte nicht gelesen werden: {exc}"
+
+        self._run_background("Speicher-Kanäle laden", task)
+
+    def _on_admin_toggle_channel(self, ch_id: str, new_active: int) -> None:
+        if not re.match(r"^-100\d{5,20}$", ch_id):
+            return
+        repo_dir = self.repo_dir_row.get_text().strip()
+        db_name = self.db_name_row.get_text().strip()
+        sql = f"UPDATE storage_channels SET is_active = {1 if new_active else 0} WHERE channel_id = '{ch_id}';"
+
+        def task() -> Tuple[bool, str]:
+            rc, _ = self._exec_sync_host(["npx", "-y", "wrangler", "d1", "execute", db_name, "--remote", "--command", sql], repo_dir)
+            if rc != 0:
+                return False, "Status konnte nicht geändert werden."
+            rc2, out2 = self._exec_sync_host(
+                ["npx", "-y", "wrangler", "d1", "execute", db_name, "--remote", "--json", "--command", "SELECT channel_id, role, zone, is_active, health_status, fail_count FROM storage_channels ORDER BY role, channel_id;"],
+                repo_dir,
+            )
+            if rc2 == 0 and "[" in out2:
+                try:
+                    GLib.idle_add(self._render_loaded_channels_ui, extract_json_array_from_output(out2)[0].get("results") or [])
+                except Exception:
+                    pass
+            return True, f"Kanal {ch_id} {'aktiviert' if new_active else 'pausiert'}!"
+
+        self._run_background(f"Kanal {ch_id} umschalten", task)
+
+    def _on_admin_delete_channel(self, ch_id: str) -> None:
+        if not re.match(r"^-100\d{5,20}$", ch_id):
+            return
+        repo_dir = self.repo_dir_row.get_text().strip()
+        db_name = self.db_name_row.get_text().strip()
+
+        def _do_del() -> None:
+            sql = f"DELETE FROM storage_channels WHERE channel_id = '{ch_id}';"
+
+            def task() -> Tuple[bool, str]:
+                rc, _ = self._exec_sync_host(["npx", "-y", "wrangler", "d1", "execute", db_name, "--remote", "--command", sql], repo_dir)
+                if rc != 0:
+                    return False, "Kanal konnte nicht gelöscht werden."
+                rc2, out2 = self._exec_sync_host(
+                    ["npx", "-y", "wrangler", "d1", "execute", db_name, "--remote", "--json", "--command", "SELECT channel_id, role, zone, is_active, health_status, fail_count FROM storage_channels ORDER BY role, channel_id;"],
+                    repo_dir,
+                )
+                if rc2 == 0 and "[" in out2:
+                    try:
+                        GLib.idle_add(self._render_loaded_channels_ui, extract_json_array_from_output(out2)[0].get("results") or [])
+                    except Exception:
+                        pass
+                return True, f"Kanal {ch_id} aus der Datenbank entfernt!"
+
+            self._run_background(f"Kanal {ch_id} entfernen", task)
+
+        self._confirm_action(
+            f"Kanal {ch_id} wirklich entfernen?",
+            "Der Kanal wird nur aus der TelePort-Datenbank entfernt (dein Telegram-Kanal selbst bleibt natürlich erhalten).",
+            "Ja, entfernen",
+            _do_del,
+        )
+
+    def _on_admin_add_storage_channel(self, _btn: Gtk.Button) -> None:
+        raw_ch_id = self.adm_channel_id_row.get_text().strip()
+        ch_id = normalize_telegram_channel_id(raw_ch_id) or ""
+        if not re.match(r"^-100\d{5,20}$", ch_id):
+            self.show_toast("Bitte eine gültige Kanal-ID eingeben (beginnt mit -100… oder positive Kanal-ID).")
+            return
+        if ch_id != raw_ch_id:
+            self.adm_channel_id_row.set_text(ch_id)
+        c_idx = self.adm_channel_role_row.get_selected()
+        role = self.adm_channel_role_codes[c_idx] if 0 <= c_idx < len(self.adm_channel_role_codes) else "storage"
+        repo_dir = self.repo_dir_row.get_text().strip()
+        db_name = self.db_name_row.get_text().strip()
+        sql, _ = build_storage_channels_upsert_sql([ch_id], role=role, zone="eu-central")
+
+        def task() -> Tuple[bool, str]:
+            rc, _ = self._exec_sync_host(["npx", "-y", "wrangler", "d1", "execute", db_name, "--remote", "--command", sql], repo_dir)
+            if rc != 0:
+                return False, "Speichern fehlgeschlagen."
+            rc2, out2 = self._exec_quiet_host(
+                [
+                    "npx", "-y", "wrangler", "d1", "execute", db_name, "--remote", "--json", "--command",
+                    "SELECT channel_id, role, zone, is_active, health_status, fail_count FROM storage_channels ORDER BY role, channel_id;",
+                ],
+                repo_dir,
+                timeout=20,
+            )
+            if rc2 == 0 and "[" in out2:
+                try:
+                    GLib.idle_add(self._render_loaded_channels_ui, extract_json_array_from_output(out2)[0].get("results") or [])
+                except Exception:
+                    pass
+            return True, f"Kanal {ch_id} als „{role}“ gespeichert!"
+
+        self._run_background(f"Kanal {ch_id} ({role}) speichern", task)
+
+    def _on_capture_live_logs(self, _btn: Gtk.Button) -> None:
+        self.log_toggle_btn.set_active(True)
+        repo_dir = self.repo_dir_row.get_text().strip()
+
+        def task() -> Tuple[bool, str]:
+            self.append_log("Zeichne 15 Sekunden Live-Logs vom Cloudflare-Server auf (rufe jetzt deine App/Bot auf)…")
+            rc, _ = self._exec_sync_host(
+                ["timeout", "15", "npx", "-y", "wrangler", "tail", "--format=pretty"],
+                repo_dir,
+            )
+            # timeout exits with 124 after 15 seconds — that is expected success!
+            if rc in (0, 124):
+                return True, "15 Sekunden Live-Logs aufgezeichnet (siehe Details unten)."
+            return False, "Live-Log-Aufzeichnung fehlgeschlagen (Cloudflare-Login prüfen)."
+
+        self._run_background("Live-Server-Log (15s) aufzeichnen", task)

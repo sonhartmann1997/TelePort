@@ -664,32 +664,40 @@ async function runTests(): Promise<void> {
   );
   console.log('[PASS] 8. Android Kotlin SlabDataSource.readBytes & expression-body synchronized guard verified');
 
-  // 9. Admin Setup Studio Flatpak AST integrity: all self._* method calls on TelePortSetupWindow must exist
+  // 9. Admin Setup Studio Flatpak AST integrity: all self._* method calls on TelePortSetupWindow (incl. mixins) must exist
   const flatpakPy = path.join(REPO_ROOT, 'tools', 'teleport-setup-flatpak', 'app', 'teleport_setup_studio.py');
   const pyCheckScript = `
-import ast, sys
-src = open(sys.argv[1], 'r', encoding='utf-8').read()
-tree = ast.parse(src, filename=sys.argv[1])
-cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == 'TelePortSetupWindow')
+import ast, glob, os, sys
+entry = sys.argv[1]
+paths = [entry] + sorted(glob.glob(os.path.join(os.path.dirname(entry), 'studio_modules', '*.py')))
+classes = []
+for p in paths:
+    src = open(p, 'r', encoding='utf-8').read()
+    tree = ast.parse(src, filename=p)
+    for n in tree.body:
+        if isinstance(n, ast.ClassDef) and (n.name == 'TelePortSetupWindow' or n.name.endswith('Mixin')):
+            classes.append((p, n))
 defined = set()
-for n in cls.body:
-    if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)):
-        defined.add(n.name)
-for n in ast.walk(cls):
-    if isinstance(n, ast.Assign):
-        for t in n.targets:
+for _, cls in classes:
+    for n in cls.body:
+        if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            defined.add(n.name)
+    for n in ast.walk(cls):
+        if isinstance(n, ast.Assign):
+            for t in n.targets:
+                if isinstance(t, ast.Attribute) and isinstance(t.value, ast.Name) and t.value.id == 'self':
+                    defined.add(t.attr)
+        elif isinstance(n, ast.AnnAssign):
+            t = n.target
             if isinstance(t, ast.Attribute) and isinstance(t.value, ast.Name) and t.value.id == 'self':
                 defined.add(t.attr)
-    elif isinstance(n, ast.AnnAssign):
-        t = n.target
-        if isinstance(t, ast.Attribute) and isinstance(t.value, ast.Name) and t.value.id == 'self':
-            defined.add(t.attr)
 missing = []
-for n in ast.walk(cls):
-    if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute):
-        if isinstance(n.func.value, ast.Name) and n.func.value.id == 'self' and n.func.attr.startswith('_'):
-            if n.func.attr not in defined:
-                missing.append((n.lineno, n.func.attr))
+for p, cls in classes:
+    for n in ast.walk(cls):
+        if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute):
+            if isinstance(n.func.value, ast.Name) and n.func.value.id == 'self' and n.func.attr.startswith('_'):
+                if n.func.attr not in defined:
+                    missing.append((os.path.basename(p), n.lineno, n.func.attr))
 if missing:
     print('MISSING_METHODS:', missing, file=sys.stderr)
     sys.exit(1)
@@ -1354,7 +1362,15 @@ if missing:
   const { execFileSync: cp5ExecFileSync } = await import('node:child_process');
   const adminOpsSrc = fsMod.readFileSync('scripts/admin-ops.ts', 'utf8');
   const flatpakPyPath = 'tools/teleport-setup-flatpak/app/teleport_setup_studio.py';
-  const flatpakPySrc = fsMod.readFileSync(flatpakPyPath, 'utf8');
+  const flatpakModDir = path.join(REPO_ROOT, 'tools', 'teleport-setup-flatpak', 'app', 'studio_modules');
+  const flatpakPySrc = [
+    fsMod.readFileSync(flatpakPyPath, 'utf8'),
+    ...fsMod
+      .readdirSync(flatpakModDir)
+      .filter((f) => f.endsWith('.py'))
+      .sort()
+      .map((f) => fsMod.readFileSync(path.join(flatpakModDir, f), 'utf8')),
+  ].join('\n');
 
   // 22a. admin-ops.ts approve-live-pairing forces Leaf-0x01 for android_tv tickets even when --tier trusted is passed
   const approveLiveIdx = adminOpsSrc.indexOf("if (sub === 'approve-live-pairing')");
@@ -1366,19 +1382,21 @@ if missing:
     'admin-ops.ts approve-live-pairing must force effectiveDeviceTier=leaf for android_tv tickets'
   );
 
-  // 22b. Python syntax, AST self-method integrity, 100% admin-ops command & flag parity
+  // 22b. Python syntax, AST self-method integrity, 100% admin-ops command & flag parity (entrypoint + studio_modules/*)
   const cp5PyCheckScript = [
-    'import ast, json, py_compile, re, sys',
-    'py_compile.compile(sys.argv[1], doraise=True)',
-    'with open(sys.argv[1], "r", encoding="utf-8") as f: py_src = f.read()',
+    'import ast, glob, json, os, py_compile, re, sys',
+    'entry = sys.argv[1]',
+    'paths = [entry] + sorted(glob.glob(os.path.join(os.path.dirname(entry), "studio_modules", "*.py")))',
+    'for p in paths: py_compile.compile(p, doraise=True)',
     'with open(sys.argv[2], "r", encoding="utf-8") as f: admin_src = f.read()',
-    'tree = ast.parse(py_src)',
+    'trees = [(p, ast.parse(open(p, "r", encoding="utf-8").read(), filename=p)) for p in paths]',
     'admin_cmds = set(re.findall(r"if\\s*\\(\\s*sub\\s*===\\s*\'([a-z0-9-]+)\'", admin_src))',
     'admin_cmds |= set(re.findall(r"sub\\s*===\\s*\'([a-z0-9-]+)\'", admin_src))',
     'admin_flags = set(re.findall(r"a\\s*===\\s*\'(--[a-z0-9-]+)\'", admin_src))',
     'called_cmds = set()',
     'bad_flags = []',
-    'for node in ast.walk(tree):',
+    'for p, tree in trees:',
+    '  for node in ast.walk(tree):',
     '    if isinstance(node, ast.List):',
     '        elts = [e.value if isinstance(e, ast.Constant) and isinstance(e.value, str) else "<expr>" for e in node.elts]',
     '        if "scripts/admin-ops.ts" in elts:',
@@ -1387,11 +1405,31 @@ if missing:
     '                called_cmds.add(elts[idx + 1])',
     '            for fl in elts[idx + 2:]:',
     '                if fl.startswith("--") and fl not in admin_flags:',
-    '                    bad_flags.append((node.lineno, elts[idx + 1], fl))',
+    '                    bad_flags.append((os.path.basename(p), node.lineno, elts[idx + 1], fl))',
     'missing_self = []',
     'gtk_base = {"set_title","set_default_size","set_content","present","close","destroy","add_toast","get_application","get_display","get_clipboard","connect","set_resizable","add_controller","get_native","activate","run","quit","add_window","get_active_window","set_accels_for_action","add_action","set_visible","get_visible","queue_draw","set_sensitive"}',
-    'for cls in tree.body:',
-    '    if isinstance(cls, ast.ClassDef):',
+    'win_defs = set()',
+    'win_attrs = set()',
+    'win_classes = []',
+    'for p, tree in trees:',
+    '  for cls in tree.body:',
+    '    if isinstance(cls, ast.ClassDef) and (cls.name == "TelePortSetupWindow" or cls.name.endswith("Mixin")):',
+    '        win_classes.append((cls.name, cls))',
+    '        win_defs |= {it.name for it in cls.body if isinstance(it, (ast.FunctionDef, ast.AsyncFunctionDef))}',
+    '        for sub in ast.walk(cls):',
+    '            if isinstance(sub, ast.Assign):',
+    '                for t in sub.targets:',
+    '                    if isinstance(t, ast.Attribute) and isinstance(t.value, ast.Name) and t.value.id == "self": win_attrs.add(t.attr)',
+    '            elif isinstance(sub, ast.AnnAssign) and isinstance(sub.target, ast.Attribute) and isinstance(sub.target.value, ast.Name) and sub.target.value.id == "self":',
+    '                win_attrs.add(sub.target.attr)',
+    'for cname, cls in win_classes:',
+    '    for sub in ast.walk(cls):',
+    '        if isinstance(sub, ast.Call) and isinstance(sub.func, ast.Attribute) and isinstance(sub.func.value, ast.Name) and sub.func.value.id == "self":',
+    '            if sub.func.attr not in win_defs and sub.func.attr not in win_attrs and sub.func.attr not in gtk_base:',
+    '                missing_self.append((cname, sub.lineno, sub.func.attr))',
+    'for p, tree in trees:',
+    '  for cls in tree.body:',
+    '    if isinstance(cls, ast.ClassDef) and cls.name != "TelePortSetupWindow" and not cls.name.endswith("Mixin"):',
     '        defs = {it.name for it in cls.body if isinstance(it, (ast.FunctionDef, ast.AsyncFunctionDef))}',
     '        attrs = set()',
     '        for sub in ast.walk(cls):',
@@ -1447,16 +1485,18 @@ if missing:
     'Setup Studio must escape dynamic GTK4 row subtitles and keep plain-text tooltips free of raw &amp; entities'
   );
 
-  // Execute translate_teleport_cli_error directly via Python to verify German translations
+  // Execute translate_teleport_cli_error directly via Python to verify German translations (entrypoint + studio_modules)
   const cp5PyErrTestScript = [
-    'import ast, json, re, sys',
+    'import ast, glob, json, os, re, sys',
     'from typing import Optional, Tuple',
-    'with open(sys.argv[1], "r", encoding="utf-8") as f: src = f.read()',
-    'tree = ast.parse(src)',
-    'ns = {"re": re, "json": json, "Optional": Optional, "Tuple": Tuple}',
-    'for node in tree.body:',
-    '    if isinstance(node, ast.FunctionDef) and node.name in ("extract_json_object_from_output", "classify_cli_http_warning", "translate_teleport_cli_error"):',
-    '        exec(compile(ast.Module(body=[node], type_ignores=[]), "<t>", "exec"), ns)',
+    'entry = sys.argv[1]',
+    'paths = [entry] + sorted(glob.glob(os.path.join(os.path.dirname(entry), "studio_modules", "helpers_*.py")))',
+    'ns = {"re": re, "json": json, "Optional": Optional, "Tuple": Tuple, "ANSI_ESCAPE_RE": re.compile(r"\\x1b\\[[0-9;?]*[ -/]*[@-~]")}',
+    'for p in paths:',
+    '    tree = ast.parse(open(p, "r", encoding="utf-8").read(), filename=p)',
+    '    for node in tree.body:',
+    '        if isinstance(node, ast.FunctionDef) and node.name in ("strip_ansi_escapes", "extract_json_object_from_output", "classify_cli_http_warning", "translate_teleport_cli_error"):',
+    '            exec(compile(ast.Module(body=[node], type_ignores=[]), "<t>", "exec"), ns)',
     'fn = ns["translate_teleport_cli_error"]',
     'assert "4/4" in fn("ADMIN_API_ERROR (HTTP 403): {\\"error\\":\\"MAX_ACTIVE_" + "DEVICES_REACHED\\"}")',
     'assert "30-Tage" in fn("HTTP 429 REVOCATION_CHURN_" + "LIMIT_EXCEEDED")',

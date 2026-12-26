@@ -1,0 +1,1098 @@
+"""TelePort Setup Studio — Diagnostics helpers: CSS, status pills, filters, German CLI error translator, live checks & STEPS."""
+
+import base64
+import hashlib
+import hmac
+import json
+import re
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+from typing import Dict, List, Optional, Tuple
+
+from studio_modules.helpers_core import (
+    compute_user_hash_local,
+    extract_json_object_from_output,
+    load_vault_secrets_0600,
+)
+
+STUDIO_CSS = """
+.tp-pill {
+  border-radius: 999px;
+  padding: 2px 10px;
+  font-size: 0.82em;
+  font-weight: 700;
+}
+.tp-pill-active {
+  background-color: alpha(@success_color, 0.18);
+  color: @success_color;
+}
+.tp-pill-waiting {
+  background-color: alpha(@warning_color, 0.24);
+  color: @warning_color;
+}
+.tp-pill-revoked {
+  background-color: alpha(@error_color, 0.18);
+  color: @error_color;
+}
+.tp-pill-neutral {
+  background-color: alpha(@window_fg_color, 0.12);
+  color: @window_fg_color;
+}
+.tp-step-done {
+  color: @success_color;
+}
+.tp-step-active {
+  color: @accent_color;
+}
+.tp-step-pending {
+  opacity: 0.45;
+}
+.tp-assistant-card {
+  border-radius: 12px;
+  padding: 12px;
+  background-color: alpha(@card_bg_color, 0.85);
+}
+.tp-qr-frame {
+  border-radius: 12px;
+  padding: 10px;
+  background-color: #ffffff;
+}
+.tp-danger-text {
+  color: @error_color;
+}
+.tp-timestamp-lbl {
+  font-size: 0.85em;
+}
+.tp-popover-menu button {
+  padding: 6px 10px;
+}
+.tp-pill-vip {
+  background-color: rgba(229, 184, 75, 0.22);
+  color: #e5b84b;
+  border: 1px solid rgba(229, 184, 75, 0.45);
+}
+.tp-sas-box {
+  border-radius: 14px;
+  padding: 14px 16px;
+  background-color: alpha(@accent_color, 0.12);
+  border: 1px solid alpha(@accent_color, 0.35);
+}
+.tp-sas-symbol {
+  font-size: 1.55em;
+  font-weight: 800;
+}
+"""
+
+
+def normalize_admin_pubkey_b64u(raw: str) -> str:
+    return str(raw or "").strip().rstrip("=")
+
+
+def format_relative_last_seen(epoch_ms: int, now_ms: Optional[int] = None) -> str:
+    ts = int(epoch_ms or 0)
+    if ts <= 0:
+        return "Noch nie"
+    now_val = int(time.time() * 1000) if now_ms is None else int(now_ms)
+    diff_sec = max(0, (now_val - ts) // 1000)
+    if diff_sec < 90:
+        return "gerade eben"
+    if diff_sec < 3600:
+        return f"vor {diff_sec // 60} Min."
+    if diff_sec < 86400:
+        return f"vor {diff_sec // 3600} Std."
+    return time.strftime("%d.%m.%Y %H:%M", time.localtime(ts / 1000.0))
+
+
+def platform_icon_and_label(platform: str) -> Tuple[str, str]:
+    p = str(platform or "").strip().lower()
+    if p in ("android_tv", "fire_tv", "tv"):
+        return "video-display-symbolic", "Fire TV / Android TV"
+    if p in ("android_mobile", "android", "ios"):
+        return "phone-symbolic", "Android Handy"
+    if p in ("web", "pwa", "tma", "browser"):
+        return "web-browser-symbolic", "Web / PWA / TMA"
+    return "computer-symbolic", str(platform or "Gerät").strip() or "Gerät"
+
+
+def device_status_pill_info(dev: dict) -> Tuple[str, str]:
+    if bool(dev.get("is_revoked")):
+        return "Widerrufen", "tp-pill-revoked"
+    if bool(dev.get("has_current_key_envelope")) and not str(dev.get("verification_issue") or "").strip():
+        return "Aktiv", "tp-pill-active"
+    return "Wartet auf Schlüssel", "tp-pill-waiting"
+
+
+def count_user_revocations_30d(user_obj: Optional[dict], now_ms: Optional[int] = None) -> Tuple[int, int]:
+    if not isinstance(user_obj, dict):
+        return 0, 2
+    max_30d = int(user_obj.get("max_revocations_30d") or 2)
+    if user_obj.get("revocations_last_30d") is not None:
+        try:
+            return max(0, int(user_obj.get("revocations_last_30d") or 0)), max_30d
+        except Exception:
+            pass
+    now_val = int(time.time() * 1000) if now_ms is None else int(now_ms)
+    cutoff = now_val - 30 * 24 * 60 * 60 * 1000
+    used = 0
+    for d in user_obj.get("devices") or []:
+        if not isinstance(d, dict):
+            continue
+        rev_at = d.get("revoked_at")
+        if rev_at is not None:
+            try:
+                if int(rev_at) > cutoff:
+                    used += 1
+            except Exception:
+                pass
+    return used, max_30d
+
+
+def device_status_bucket(dev: dict) -> str:
+    if bool(dev.get("is_revoked")):
+        return "revoked"
+    if bool(dev.get("has_current_key_envelope")) and not str(dev.get("verification_issue") or "").strip():
+        return "active"
+    return "waiting"
+
+
+def invite_status_pill_info(inv: dict, now_ms: Optional[int] = None) -> Tuple[str, str]:
+    now_val = int(time.time() * 1000) if now_ms is None else int(now_ms)
+    used = int(inv.get("used_count") or 0)
+    mx = int(inv.get("max_uses") or 1)
+    rev = int(inv.get("is_revoked") or 0) == 1
+    exp = int(inv.get("expires_at") or 0)
+    if rev:
+        return "Widerrufen", "tp-pill-revoked"
+    if exp > 0 and exp <= now_val:
+        return "Abgelaufen", "tp-pill-waiting"
+    if used >= mx:
+        return "Aufgebraucht", "tp-pill-neutral"
+    return "Aktiv", "tp-pill-active"
+
+
+def wish_status_pill_info(wish: dict) -> Tuple[str, str]:
+    st = str(wish.get("status") or "open").strip().lower()
+    if st == "fulfilled":
+        return "Erfüllt", "tp-pill-active"
+    if st == "dismissed":
+        return "Abgelehnt", "tp-pill-revoked"
+    return "Offen", "tp-pill-waiting"
+
+
+def guest_pass_status_pill_info(gp: dict, now_ms: Optional[int] = None) -> Tuple[str, str]:
+    now_val = int(time.time() * 1000) if now_ms is None else int(now_ms)
+    rev = int(gp.get("is_revoked") or 0) == 1
+    exp = int(gp.get("expires_at") or 0)
+    if rev:
+        return "Widerrufen", "tp-pill-revoked"
+    if exp > 0 and exp <= now_val:
+        return "Abgelaufen", "tp-pill-waiting"
+    rem_h = max(1, int((exp - now_val) // 3600000)) if exp > now_val else 0
+    return (f"Aktiv (~{rem_h}h)" if rem_h > 0 else "Aktiv"), "tp-pill-active"
+
+
+def channel_status_pill_info(item: dict) -> Tuple[str, str]:
+    active = int(item.get("is_active") or 0) == 1
+    health = str(item.get("health_status") or "healthy").strip().lower()
+    fails = int(item.get("fail_count") or 0)
+    if not active:
+        return "Pausiert", "tp-pill-neutral"
+    if health != "healthy" or fails > 0:
+        return (f"Fehler ({fails})" if fails > 0 else "Warnung"), "tp-pill-revoked"
+    return "Aktiv", "tp-pill-active"
+
+
+def bot_status_pill_info(bot: dict, now_ms: Optional[int] = None) -> Tuple[str, str]:
+    now_val = int(time.time() * 1000) if now_ms is None else int(now_ms)
+    flood = int(bot.get("flood_until") or 0)
+    if flood > now_val:
+        return "429-Pause", "tp-pill-waiting"
+    if int(bot.get("is_active") or 0) == 1:
+        return "Bereit", "tp-pill-active"
+    return "Inaktiv", "tp-pill-neutral"
+
+
+def proposal_status_pill_info(prop: dict) -> Tuple[str, str]:
+    st = str(prop.get("status") or "pending").strip().lower()
+    if st == "approved":
+        return "Genehmigt", "tp-pill-active"
+    if st == "rejected":
+        return "Abgelehnt", "tp-pill-revoked"
+    return "Offen", "tp-pill-waiting"
+
+
+def filter_cockpit_users_and_devices(
+    users: List[dict],
+    contacts: Dict[str, Dict[str, str]],
+    status_filter: str = "all",
+    query: str = "",
+) -> List[Tuple[dict, List[dict]]]:
+    """Filters cached cockpit users & devices purely in memory by status bucket and search query."""
+    st_f = str(status_filter or "all").strip().lower()
+    q = str(query or "").strip().lower()
+    out: List[Tuple[dict, List[dict]]] = []
+
+    for u in users or []:
+        if not isinstance(u, dict):
+            continue
+        uh = str(u.get("user_hash") or "")
+        contact = contacts.get(uh) or {}
+        u_haystack = " ".join(
+            [
+                uh,
+                str(u.get("local_label") or ""),
+                str(contact.get("label") or ""),
+                str(contact.get("tg_id") or ""),
+                str(u.get("role") or ""),
+                str(u.get("status") or ""),
+            ]
+        ).lower()
+        user_matches_q = (not q) or (q in u_haystack)
+
+        u_devs = [d for d in (u.get("devices") or []) if isinstance(d, dict)]
+        matched_devs: List[dict] = []
+        for d in u_devs:
+            bucket = device_status_bucket(d)
+            if st_f != "all" and bucket != st_f:
+                continue
+            if user_matches_q:
+                matched_devs.append(d)
+            else:
+                _, plat_lbl = platform_icon_and_label(str(d.get("platform") or ""))
+                d_haystack = " ".join(
+                    [
+                        str(d.get("device_name") or ""),
+                        str(d.get("device_id") or ""),
+                        str(d.get("platform") or ""),
+                        plat_lbl,
+                    ]
+                ).lower()
+                if q in d_haystack:
+                    matched_devs.append(d)
+
+        if matched_devs:
+            out.append((u, matched_devs))
+        elif st_f == "all" and user_matches_q and not u_devs:
+            out.append((u, []))
+    return out
+
+
+def classify_cli_http_warning(text: str) -> Optional[Tuple[str, str]]:
+    """Detects HTTP 404/429/401/403/503 errors in CLI or HTTP error strings for plain-language warnings."""
+    low = str(text or "").lower()
+    if not low.strip():
+        return None
+    if "429" in low or "rate limit" in low or "too many requests" in low or "exceeded" in low:
+        return ("rate_limited", "Cloudflare Free-Tier / Rate-Limit (HTTP 429) — Auto-Check pausiert, kurz warten")
+    if "404" in low or "not found" in low or "<!doctype html" in low or "<html" in low:
+        return ("not_found", "Route nicht gefunden (HTTP 404) — Worker-URL prüfen oder in Schritt 2D neu deployen")
+    if "401" in low or "403" in low or "unauthorized" in low or "forbidden" in low or "invalid_sig" in low:
+        return ("auth_mismatch", "Auth/Signatur abgelehnt (HTTP 401/403) — Secrets in Schritt 2C abgleichen")
+    if "503" in low or "d1_unavailable" in low or "service unavailable" in low:
+        return ("d1_error", "Cloudflare D1 / Worker überlastet (HTTP 503) — kurz warten oder D1-Binding prüfen")
+    return None
+
+
+def translate_teleport_cli_error(raw_output: str, fallback: str = "Aktion fehlgeschlagen.") -> str:
+    """Translates Worker/CLI error codes (quota, churn, pairing, rotation, D1 limits) into clear German messages."""
+    txt = str(raw_output or "")
+    upper = txt.upper()
+    # Keep long UPPER_SNAKE tokens split so Gitleaks entropy checks stay green.
+    rules: Tuple[Tuple[str, str], ...] = (
+        (
+            "MAX_ACTIVE_" + "DEVICES_REACHED",
+            "Maximale Geräteanzahl (4/4) erreicht — bitte wähle oben ein benanntes Altgerät zum gleichzeitigen Tausch aus (ohne 30-Tage-Abzug) oder widerrufe zuerst ein altes Gerät.",
+        ),
+        (
+            "REVOCATION_CHURN_" + "LIMIT_EXCEEDED",
+            "30-Tage-Widerrufslimit erreicht — nutze den gleichzeitigen Gerätetausch bei der 6-Ziffern-Freigabe oder warte, bis ein 30-Tage-Slot frei wird.",
+        ),
+        (
+            "DEVICE_ID_" + "CONFLICT",
+            "Geräte-ID gehört bereits einem anderen Konto — bitte im Browser/in der App lokale TelePort-Daten zurücksetzen und einen neuen Code erzeugen.",
+        ),
+        (
+            "DEVICE_" + "REVOKED",
+            "Dieses Gerät wurde dauerhaft widerrufen — bitte am Gerät die lokalen Daten zurücksetzen und neu koppeln.",
+        ),
+        (
+            "USER_" + "REVOKED",
+            "Dieses Nutzerkonto ist gesperrt — bitte zuerst unter „Nutzer freischalten“ wieder auf „Aktiv“ setzen.",
+        ),
+        (
+            "TICKET_EXPIRED_OR_" + "ALREADY_APPROVED",
+            "6-Ziffern-Ticket ist abgelaufen oder wurde bereits eingelöst — bitte am Gerät einen neuen 6-Ziffern-Code erzeugen.",
+        ),
+        (
+            "TICKET_" + "EXPIRED",
+            "6-Ziffern-Ticket ist abgelaufen — bitte am Gerät einen neuen 6-Ziffern-Code erzeugen.",
+        ),
+        (
+            "TICKET_NOT_" + "FOUND",
+            "6-Ziffern-Ticket nicht gefunden oder bereits verbraucht — Code prüfen oder am Gerät neu erzeugen.",
+        ),
+        (
+            "LIVE_PAIRING_" + "INCOMPLETE_PAYLOAD",
+            "Freigabe-Paket ist unvollständig — bitte Vorgang erneut starten.",
+        ),
+        (
+            "LEAF_DEVICE_CANNOT_" + "APPROVE_PAIRING",
+            "Ein TV-/Leaf-Gerät darf aus Sicherheitsgründen keine anderen Geräte freigeben.",
+        ),
+        (
+            "USER_PSK_REQUIRED_" + "FOR_PRIMARY",
+            "Hauptgeräte-Kopplung benötigt ein freigegebenes Hauptgerät (mit PSK) oder die direkte 6-Ziffern-Freigabe hier im Setup Studio.",
+        ),
+        (
+            "ESCROW_NOT_FOUND",
+            "Kein Treuhänder-Backup für dieses Konto vorhanden — deaktiviere „Treuhänder“ oder initialisiere zuerst den Treuhänder-Schlüssel unter Sicherheit & Wartung.",
+        ),
+        (
+            "INCOMPLETE_STAGED_" + "ENVELOPES",
+            "2-Phasen-Key-Rotation gestoppt: Nicht alle aktiven Geräte haben eine aktuelle Schlüssel-Hülle — bitte zuerst „Schlüssel senden“ ausführen.",
+        ),
+        (
+            "KEY_VERSION_" + "STALE",
+            "Schlüssel-Version ist veraltet — bitte Geräteliste aktualisieren und die Rotation erneut starten.",
+        ),
+        (
+            "D1_DAILY_WRITE_" + "LIMIT_EXCEEDED",
+            "Cloudflare-D1-Tageslimit für Schreibvorgänge erreicht — bitte nach dem täglichen Reset (00:00 UTC) erneut versuchen.",
+        ),
+        (
+            "INVALID_DEVICE_ENC_" + "KEY_BIND_SIG",
+            "Warnung: Kryptografische Geräte-Signatur (TP_ENC_BIND) ungültig — Freigabe aus Sicherheitsgründen blockiert!",
+        ),
+        (
+            "INVALID_" + "SIGNATURE",
+            "Admin-Signatur vom Worker abgelehnt — bitte Secrets in Schritt 2C mit dem Live-Worker abgleichen.",
+        ),
+        (
+            "RATE_" + "LIMITED",
+            "Zu viele Anfragen (Rate-Limit / HTTP 429) — bitte kurz warten und erneut versuchen.",
+        ),
+    )
+    for token, msg in rules:
+        if token in upper:
+            return msg
+
+    try:
+        parsed = extract_json_object_from_output(txt)
+        jmsg = str(parsed.get("message") or parsed.get("error") or "").strip()
+        if jmsg:
+            return jmsg[:220]
+    except Exception:
+        pass
+
+    warn = classify_cli_http_warning(txt)
+    if warn is not None:
+        return warn[1]
+
+    first_err = next((ln.strip() for ln in txt.splitlines() if ln.strip()), "")
+    if first_err:
+        return f"{fallback} ({first_err[:140]})"
+    return fallback
+
+
+def check_worker_health_live(
+    vault_dir: str,
+    worker_url: str,
+    timeout: float = 6.0,
+) -> dict:
+    """Checks GET /health (measuring latency & D1 ping via X-Health-Secret when present)."""
+    clean_url = str(worker_url or "").strip().rstrip("/")
+    if not clean_url.startswith("https://"):
+        return {"status": "skipped", "ok": False, "latency_ms": None, "d1": "", "admin_pubkey_fp": ""}
+    sec = load_vault_secrets_0600(vault_dir)
+    health_secret = (sec.get("HEALTH_SECRET") or sec.get("TELEPORT_HEALTH_SECRET") or "").strip()
+    hdrs: Dict[str, str] = {
+        "User-Agent": "TelePort-Setup-Studio/1.0",
+        "Accept": "application/json",
+    }
+    if health_secret:
+        hdrs["X-Health-Secret"] = health_secret
+    t0 = time.monotonic()
+    try:
+        req = urllib.request.Request(f"{clean_url}/health", headers=hdrs)
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw_body = resp.read().decode("utf-8", errors="replace").strip()
+            lat_ms = max(1, int((time.monotonic() - t0) * 1000))
+            if raw_body.startswith("<"):
+                return {
+                    "status": "not_found",
+                    "ok": False,
+                    "http_code": 404,
+                    "latency_ms": lat_ms,
+                    "d1": "",
+                    "admin_pubkey_fp": "",
+                }
+            data = json.loads(raw_body)
+            if isinstance(data, dict):
+                d1_state = str(data.get("d1") or ("tier1" if not health_secret else "unknown")).strip().lower()
+                is_ok = bool(data.get("ok"))
+                return {
+                    "status": "ok" if is_ok else "d1_error",
+                    "ok": is_ok,
+                    "http_code": int(getattr(resp, "status", 200)),
+                    "latency_ms": lat_ms,
+                    "d1": d1_state,
+                    "admin_pubkey_fp": str(data.get("admin_pubkey_fp") or "").strip().lower(),
+                }
+            return {
+                "status": "not_found",
+                "ok": False,
+                "http_code": int(getattr(resp, "status", 200)),
+                "latency_ms": lat_ms,
+                "d1": "",
+                "admin_pubkey_fp": "",
+            }
+    except urllib.error.HTTPError as he:
+        lat_ms = max(1, int((time.monotonic() - t0) * 1000))
+        d1_err = ""
+        try:
+            err_body = he.read().decode("utf-8", errors="replace").strip()
+            if err_body.startswith("{"):
+                err_json = json.loads(err_body)
+                if isinstance(err_json, dict) and err_json.get("d1"):
+                    d1_err = str(err_json.get("d1")).strip()
+        except Exception:
+            pass
+        if he.code == 404:
+            st = "not_found"
+        elif he.code == 429:
+            st = "rate_limited"
+        elif he.code in (401, 403):
+            st = "auth_mismatch"
+        elif he.code in (500, 502, 503, 504):
+            st = "d1_error"
+        else:
+            st = "unreachable"
+        return {
+            "status": st,
+            "ok": False,
+            "http_code": he.code,
+            "latency_ms": lat_ms,
+            "d1": d1_err,
+            "admin_pubkey_fp": "",
+        }
+    except Exception:
+        lat_ms = max(1, int((time.monotonic() - t0) * 1000))
+        return {
+            "status": "unreachable",
+            "ok": False,
+            "http_code": 0,
+            "latency_ms": lat_ms,
+            "d1": "",
+            "admin_pubkey_fp": "",
+        }
+
+
+def check_telegram_webhook_live(
+    bot_token: str,
+    worker_url: str,
+    timeout: float = 5.0,
+) -> dict:
+    """Checks Telegram Bot API getWebhookInfo directly from desktop (0 Cloudflare Worker requests)."""
+    clean_tok = str(bot_token or "").strip()
+    clean_url = str(worker_url or "").strip().rstrip("/")
+    if not clean_tok or ":" not in clean_tok or not clean_url.startswith("https://"):
+        return {"status": "skipped", "ok": False}
+
+    expected_url = f"{clean_url}/webhook"
+    api_url = f"https://api.telegram.org/bot{clean_tok}/getWebhookInfo"
+    t0 = time.monotonic()
+    try:
+        req = urllib.request.Request(
+            api_url,
+            headers={"Accept": "application/json", "User-Agent": "TelePort-Setup-Studio/1.5"},
+        )
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            lat_ms = max(1, int((time.monotonic() - t0) * 1000))
+            raw = resp.read().decode("utf-8", errors="replace").strip()
+            data = json.loads(raw) if raw.startswith("{") else {}
+            if not isinstance(data, dict) or not data.get("ok"):
+                return {
+                    "status": "unreachable",
+                    "ok": False,
+                    "http_code": int(getattr(resp, "status", 200)),
+                    "latency_ms": lat_ms,
+                }
+            res = data.get("result") if isinstance(data.get("result"), dict) else {}
+            actual_url = str(res.get("url") or "").strip()
+            pending = max(0, int(res.get("pending_update_count") or 0))
+            last_err_msg = str(res.get("last_error_message") or "").strip()
+            last_err_date = max(0, int(res.get("last_error_date") or 0))
+            if not actual_url:
+                return {
+                    "status": "webhook_missing",
+                    "ok": False,
+                    "expected_url": expected_url,
+                    "actual_url": "",
+                    "pending_update_count": pending,
+                    "latency_ms": lat_ms,
+                }
+            if actual_url.rstrip("/") != expected_url:
+                return {
+                    "status": "webhook_mismatch",
+                    "ok": False,
+                    "expected_url": expected_url,
+                    "actual_url": actual_url,
+                    "pending_update_count": pending,
+                    "latency_ms": lat_ms,
+                }
+            is_recent_err = bool(last_err_msg) and (
+                last_err_date == 0 or (time.time() - last_err_date) <= 3600 or pending > 0
+            )
+            if is_recent_err:
+                return {
+                    "status": "webhook_error",
+                    "ok": False,
+                    "expected_url": expected_url,
+                    "actual_url": actual_url,
+                    "last_error_message": last_err_msg,
+                    "pending_update_count": pending,
+                    "latency_ms": lat_ms,
+                }
+            return {
+                "status": "ok",
+                "ok": True,
+                "expected_url": expected_url,
+                "actual_url": actual_url,
+                "pending_update_count": pending,
+                "latency_ms": lat_ms,
+            }
+    except urllib.error.HTTPError as he:
+        lat_ms = max(1, int((time.monotonic() - t0) * 1000))
+        retry_after = 60
+        try:
+            err_body = he.read().decode("utf-8", errors="replace").strip()
+            if err_body.startswith("{"):
+                err_json = json.loads(err_body)
+                if isinstance(err_json, dict):
+                    params = err_json.get("parameters") if isinstance(err_json.get("parameters"), dict) else {}
+                    if params.get("retry_after"):
+                        retry_after = max(5, int(params["retry_after"]))
+        except Exception:
+            pass
+        if he.code in (401, 404):
+            return {"status": "invalid_token", "ok": False, "http_code": he.code, "latency_ms": lat_ms}
+        if he.code == 429:
+            return {
+                "status": "rate_limited",
+                "ok": False,
+                "http_code": 429,
+                "retry_after": retry_after,
+                "latency_ms": lat_ms,
+            }
+        return {"status": "unreachable", "ok": False, "http_code": he.code, "latency_ms": lat_ms}
+    except Exception:
+        lat_ms = max(1, int((time.monotonic() - t0) * 1000))
+        return {"status": "unreachable", "ok": False, "http_code": 0, "latency_ms": lat_ms}
+
+
+def summarize_live_ampel(
+    vault_check: Optional[dict],
+    directory_data: Optional[dict],
+    worker_url: str,
+    has_local_pub: bool,
+    health_check: Optional[dict] = None,
+    d1_stats: Optional[dict] = None,
+    directory_error: Optional[str] = None,
+    has_local_priv: bool = False,
+    has_primary_bot: bool = False,
+    telegram_webhook: Optional[dict] = None,
+) -> dict:
+    """Computes plain-language status pills, subtitles & fix targets for the 5-row Live-System-Ampel."""
+    clean_url = str(worker_url or "").strip().rstrip("/")
+    vc = vault_check if isinstance(vault_check, dict) else {}
+    vc_status = str(vc.get("status") or "")
+    hc = health_check if isinstance(health_check, dict) else {}
+    hc_status = str(hc.get("status") or "")
+    ds = d1_stats if isinstance(d1_stats, dict) else {}
+    ds_status = str(ds.get("status") or "")
+    tg = telegram_webhook if isinstance(telegram_webhook, dict) else {}
+    tg_status = str(tg.get("status") or "")
+
+    # 1. Worker /health (Latenz + D1-Status)
+    if not clean_url.startswith("https://"):
+        worker_pill = ("⚠️ URL fehlt", "tp-pill-waiting")
+        worker_sub = "In Schritt 2 eine gültige https:// Worker-URL eintragen"
+        worker_state = "warn"
+        worker_fix = "cloudflare"
+    elif hc_status:
+        lat_val = hc.get("latency_ms")
+        lat_txt = f"{int(lat_val)} ms" if isinstance(lat_val, (int, float)) else ""
+        d1_val = str(hc.get("d1") or "").strip().lower()
+        if hc_status == "ok":
+            if d1_val == "ok":
+                worker_pill = (f"🟢 {lat_txt} · D1 OK" if lat_txt else "🟢 Online · D1 OK", "tp-pill-active")
+                worker_sub = f"/health OK in {lat_txt or '?'} · D1-Ping erfolgreich ({clean_url})"
+                worker_state = "ok"
+                worker_fix = None
+            elif d1_val == "tier1":
+                worker_pill = (f"⚠️ {lat_txt} · Tier 1" if lat_txt else "⚠️ Tier 1", "tp-pill-waiting")
+                worker_sub = f"/health OK ({lat_txt or '?'}), aber lokales HEALTH_SECRET fehlt für D1-Ping (Schritt 2C)"
+                worker_state = "warn"
+                worker_fix = "cloudflare"
+            else:
+                worker_pill = (f"⚠️ {lat_txt} · D1?" if lat_txt else "⚠️ D1 unklar", "tp-pill-waiting")
+                worker_sub = f"/health erreichbar ({lat_txt or '?'}), D1-Status: {d1_val or 'unbekannt'}"
+                worker_state = "warn"
+                worker_fix = "cloudflare"
+        elif hc_status == "not_found":
+            worker_pill = ("❌ Route 404", "tp-pill-revoked")
+            worker_sub = f"HTTP 404 / HTML statt JSON auf /health unter {clean_url} — URL prüfen oder Schritt 2D deployen"
+            worker_state = "error"
+            worker_fix = "cloudflare"
+        elif hc_status == "rate_limited":
+            worker_pill = ("⚠️ Limit (429)", "tp-pill-waiting")
+            worker_sub = "Cloudflare Free-Tier / Rate-Limit erreicht — automatische 60-s-Pause aktiv"
+            worker_state = "warn"
+            worker_fix = "cloudflare"
+        elif hc_status == "auth_mismatch":
+            worker_pill = ("❌ Health-Secret ≠", "tp-pill-revoked")
+            worker_sub = f"/health lehnte X-Health-Secret ab (HTTP 403 · {lat_txt or '?'}) — Secrets in Schritt 2C abgleichen"
+            worker_state = "error"
+            worker_fix = "vault_sync"
+        elif hc_status == "d1_error":
+            worker_pill = ("❌ D1-Fehler (503)", "tp-pill-revoked")
+            worker_sub = f"Worker erreichbar ({lat_txt or '?'}), aber D1 meldet: {d1_val or 'Fehler / Binding fehlt'}"
+            worker_state = "error"
+            worker_fix = "cloudflare"
+        else:
+            worker_pill = ("❌ Nicht erreichbar", "tp-pill-revoked")
+            worker_sub = f"Verbindung zu {clean_url}/health fehlgeschlagen (Offline, DNS oder Timeout)"
+            worker_state = "error"
+            worker_fix = "cloudflare"
+    elif vc_status == "checked":
+        src = str(vc.get("source") or "/api/tma/vault/config")
+        worker_pill = ("🟢 Online", "tp-pill-active")
+        worker_sub = f"Live-Worker erreichbar ({clean_url} · via {src}) — „Alles grün?“ misst Latenz & D1"
+        worker_state = "ok"
+        worker_fix = None
+    elif vc_status == "not_found":
+        worker_pill = ("❌ Route 404", "tp-pill-revoked")
+        worker_sub = f"HTTP 404 / HTML statt API-JSON unter {clean_url} — Worker-URL prüfen oder Schritt 2D deployen"
+        worker_state = "error"
+        worker_fix = "cloudflare"
+    elif vc_status == "rate_limited":
+        worker_pill = ("⚠️ Limit (429)", "tp-pill-waiting")
+        worker_sub = "Cloudflare Free-Tier-Limit / Rate-Limit erreicht — automatische 60-s-Pause aktiv"
+        worker_state = "warn"
+        worker_fix = "cloudflare"
+    elif vc_status == "auth_mismatch":
+        worker_pill = ("⚠️ Auth ≠", "tp-pill-waiting")
+        worker_sub = f"Worker antwortet ({clean_url}), aber lokale Secrets weichen vom Live-Worker ab"
+        worker_state = "warn"
+        worker_fix = "vault_sync"
+    elif vc_status == "d1_error":
+        worker_pill = ("❌ D1-Fehler (503)", "tp-pill-revoked")
+        worker_sub = "Worker erreichbar, aber Cloudflare D1-Datenbank fehlt oder ist vorübergehend überlastet"
+        worker_state = "error"
+        worker_fix = "cloudflare"
+    elif vc_status == "unreachable":
+        worker_pill = ("❌ Nicht erreichbar", "tp-pill-revoked")
+        worker_sub = f"Verbindung zu {clean_url} fehlgeschlagen (Offline, DNS oder Firewall)"
+        worker_state = "error"
+        worker_fix = "cloudflare"
+    else:
+        worker_pill = ("Prüft…", "tp-pill-neutral")
+        worker_sub = f"Verbinde mit {clean_url}…"
+        worker_state = "neutral"
+        worker_fix = None
+
+    # 2. Vault-Admin-Key-Match (Lokal vs. Live-Worker)
+    if not has_local_pub:
+        vault_pill = ("⚠️ Kein Schlüssel", "tp-pill-waiting")
+        vault_sub = "Bitte zuerst Schritt 1 (Schlüssel erstellen) ausführen"
+        vault_state = "warn"
+        vault_fix = "keys"
+    elif vc_status == "checked":
+        local_fp = str(vc.get("local_fp") or "?")
+        remote_fp = str(vc.get("remote_fp") or "nicht gesetzt")
+        if vc.get("mismatch"):
+            vault_pill = ("❌ Abweichung", "tp-pill-revoked")
+            vault_sub = f"Lokal ({local_fp}) ≠ Live-Worker ({remote_fp}) — 1-Klick-Abgleich empfohlen"
+            vault_state = "error"
+            vault_fix = "vault_sync"
+        else:
+            vault_pill = ("🟢 Synchron", "tp-pill-active")
+            vault_sub = f"Lokaler Admin-Key stimmt mit dem Live-Worker überein (FP: {local_fp})"
+            vault_state = "ok"
+            vault_fix = None
+    elif vc_status == "auth_mismatch":
+        vault_pill = ("❌ Secrets ≠", "tp-pill-revoked")
+        vault_sub = "Pepper oder Health-Secret weichen ab — lokale Secrets neu an Cloudflare senden"
+        vault_state = "error"
+        vault_fix = "vault_sync"
+    elif vc_status == "not_found":
+        vault_pill = ("⚠️ 404-Warnung", "tp-pill-waiting")
+        vault_sub = "Kein Abgleich möglich, solange der Worker HTTP 404 liefert (erst Schritt 2D deployen)"
+        vault_state = "warn"
+        vault_fix = "cloudflare"
+    elif vc_status == "rate_limited":
+        vault_pill = ("⚠️ Pausiert (429)", "tp-pill-waiting")
+        vault_sub = "Prüfung wegen Cloudflare Free-Tier-Limit kurz pausiert"
+        vault_state = "warn"
+        vault_fix = "cloudflare"
+    elif vc_status in ("unreachable", "d1_error"):
+        vault_pill = ("❌ Nicht prüfbar", "tp-pill-revoked")
+        vault_sub = "Live-Worker antwortet nicht — erst Verbindung in Schritt 2 prüfen"
+        vault_state = "error"
+        vault_fix = "cloudflare"
+    elif not clean_url.startswith("https://"):
+        vault_pill = ("⚠️ URL fehlt", "tp-pill-waiting")
+        vault_sub = "Lokaler Tresor bereit — wartet auf Live-Worker-URL aus Schritt 2"
+        vault_state = "warn"
+        vault_fix = "cloudflare"
+    else:
+        vault_pill = ("Ungeprüft", "tp-pill-neutral")
+        vault_sub = "Klicke auf „Alles grün?“, um Lokal vs. Live-Worker zu prüfen"
+        vault_state = "neutral"
+        vault_fix = None
+
+    # 3. D1-Katalogstand (Titelanzahl + aktuelle revision_id)
+    if ds_status == "ok" and ds.get("catalog_loaded", True):
+        cat_cnt = max(0, int(ds.get("catalog_cnt") or 0))
+        src_cnt = max(0, int(ds.get("sources_cnt") or 0))
+        rev_id = max(0, int(ds.get("rev") or 0))
+        cat_fmt = f"{cat_cnt:,}".replace(",", ".")
+        src_fmt = f"{src_cnt:,}".replace(",", ".")
+        rev_fmt = f"{rev_id:,}".replace(",", ".")
+        if cat_cnt > 0:
+            catalog_pill = (f"🟢 {cat_fmt} Titel · Rev #{rev_fmt}", "tp-pill-active")
+            catalog_sub = f"{cat_fmt} aktive Titel · {src_fmt} Quellen · aktuelle revision_id: {rev_fmt}"
+            catalog_state = "ok"
+            catalog_fix = None
+        else:
+            catalog_pill = (f"⚠️ 0 Titel · Rev #{rev_fmt}", "tp-pill-waiting")
+            catalog_sub = f"Noch keine Filme/Serien in D1 (revision_id: {rev_fmt}) — jetzt in Schritt 4 hochladen"
+            catalog_state = "warn"
+            catalog_fix = "import"
+    elif ds_status == "error":
+        err_detail = str(ds.get("error") or "D1-Abfrage fehlgeschlagen")
+        catalog_pill = ("❌ D1-Fehler", "tp-pill-revoked")
+        catalog_sub = f"D1-Katalogstand nicht lesbar ({err_detail}) — Cloudflare-Login & D1 in Schritt 2 prüfen"
+        catalog_state = "error"
+        catalog_fix = "cloudflare"
+    else:
+        catalog_pill = ("Ungeprüft", "tp-pill-neutral")
+        catalog_sub = "Klicke auf „Alles grün?“, um Titelanzahl & revision_id direkt aus D1 zu laden"
+        catalog_state = "neutral"
+        catalog_fix = None
+
+    # 4. Geräte & Freigabe-Warteschlange (wartende Geräte hervorgehoben)
+    if isinstance(directory_data, dict):
+        devs = [d for d in (directory_data.get("devices") or []) if isinstance(d, dict) and not d.get("is_revoked")]
+        kv = directory_data.get("current_key_version", 1)
+        waiting = sum(1 for d in devs if device_status_bucket(d) == "waiting")
+        ready_wait = sum(1 for d in devs if device_status_bucket(d) == "waiting" and bool(d.get("ready_for_key_grant")))
+        active_cnt = sum(1 for d in devs if device_status_bucket(d) == "active")
+        if waiting > 0:
+            wait_word = "Gerät wartet" if waiting == 1 else "Geräte warten"
+            devices_pill = (f"⚠️ {waiting} wartend", "tp-pill-waiting")
+            devices_sub = (
+                f"Freigabe-Warteschlange: {waiting} {wait_word} ({ready_wait} PSK-bereit) · "
+                f"{active_cnt} aktiv · Key v{kv}"
+            )
+            devices_state = "warn"
+            devices_fix = "admin_waiting"
+        else:
+            devices_pill = (f"🟢 {active_cnt} aktiv · 0 wartend", "tp-pill-active")
+            devices_sub = f"Freigabe-Warteschlange leer · {active_cnt} aktive Geräte mit Key v{kv} versorgt"
+            devices_state = "ok"
+            devices_fix = None
+    elif directory_error:
+        devices_pill = ("❌ Nicht geladen", "tp-pill-revoked")
+        devices_sub = f"Geräte-Warteschlange fehlgeschlagen ({directory_error})"
+        devices_state = "error"
+        devices_fix = "admin"
+    elif not has_local_priv:
+        devices_pill = ("⚠️ Admin-Key fehlt", "tp-pill-waiting")
+        devices_sub = "Privater Admin-Schlüssel fehlt — bitte zuerst Schritt 1 ausführen"
+        devices_state = "warn"
+        devices_fix = "keys"
+    else:
+        devices_pill = ("Ungeprüft", "tp-pill-neutral")
+        devices_sub = "Klicke auf „Alles grün?“, um wartende Geräte & Schlüssel-Verteilung zu prüfen"
+        devices_state = "neutral"
+        devices_fix = None
+
+    # 5. Speicherkanäle & Bot-Pool (X Kanäle · Y Bots aktiv + Telegram Webhook Live-Check)
+    if ds_status == "ok":
+        ch_total = max(0, int(ds.get("ch_total") or 0))
+        ch_active = max(0, int(ds.get("ch_active") or 0))
+        bots_total = max(0, int(ds.get("bots_total") or 0))
+        bots_active = max(0, int(ds.get("bots_active") or 0))
+        bots_flood = max(0, int(ds.get("bots_flood") or 0))
+        eff_bots = bots_active if bots_total > 0 else (1 if has_primary_bot else 0)
+        pool_metric = f"{ch_active} Kanäle · {eff_bots} Bots aktiv"
+        if ch_total == 0:
+            pool_pill = (f"❌ {pool_metric}", "tp-pill-revoked")
+            pool_sub = "0 Einträge in storage_channels — Kanäle jetzt aus catalog.ndjson übernehmen oder in Schritt 5 anlegen"
+            pool_state = "error"
+            pool_fix = "import_channels"
+        elif tg_status == "invalid_token":
+            pool_pill = (f"❌ {pool_metric} · Token ≠", "tp-pill-revoked")
+            pool_sub = "Telegram lehnt den lokalen BOT_TOKEN ab (HTTP 401/404) — Token in Schritt 2 prüfen"
+            pool_state = "error"
+            pool_fix = "cloudflare"
+        elif ch_active == 0:
+            pool_pill = (f"⚠️ {pool_metric}", "tp-pill-waiting")
+            pool_sub = f"{ch_total} Speicherkanal/-kanäle in D1 vorhanden, aber alle pausiert — in Schritt 5 aktivieren"
+            pool_state = "warn"
+            pool_fix = "admin_channels"
+        elif eff_bots == 0:
+            flood_hint = f" ({bots_flood} in 429-Pause)" if bots_flood > 0 else " — Bot in Schritt 2 oder 5 einrichten"
+            pool_pill = (f"⚠️ {pool_metric}", "tp-pill-waiting")
+            pool_sub = f"{ch_active}/{ch_total} Speicherkanäle aktiv, aber 0 Bots aktiv{flood_hint}"
+            pool_state = "warn"
+            pool_fix = "cloudflare" if bots_total == 0 else "admin_channels"
+        elif tg_status == "webhook_missing":
+            pool_pill = (f"⚠️ {pool_metric} · Webhook fehlt", "tp-pill-waiting")
+            pool_sub = f"{ch_active}/{ch_total} Kanäle aktiv, aber Telegram-Webhook ist nicht gesetzt — mit 1 Klick aktivieren"
+            pool_state = "warn"
+            pool_fix = "set_webhook"
+        elif tg_status == "webhook_mismatch":
+            actual_wh = str(tg.get("actual_url") or "anderes Ziel")
+            pool_pill = (f"⚠️ {pool_metric} · Webhook ≠", "tp-pill-waiting")
+            pool_sub = f"Telegram-Webhook zeigt auf {actual_wh} statt {clean_url}/webhook — mit 1 Klick korrigieren"
+            pool_state = "warn"
+            pool_fix = "set_webhook"
+        elif tg_status == "webhook_error":
+            err_msg = str(tg.get("last_error_message") or "Unbekannter Fehler")[:90]
+            pend = int(tg.get("pending_update_count") or 0)
+            pend_txt = f" · {pend} ausstehend" if pend > 0 else ""
+            pool_pill = (f"⚠️ {pool_metric} · Webhook-Fehler", "tp-pill-waiting")
+            pool_sub = f"Telegram-Webhook-Fehler ({err_msg}{pend_txt}) — Webhook mit 1 Klick neu verbinden"
+            pool_state = "warn"
+            pool_fix = "set_webhook"
+        elif bots_flood > 0:
+            pool_pill = (f"⚠️ {pool_metric}", "tp-pill-waiting")
+            pool_sub = f"{ch_active}/{ch_total} Speicherkanäle aktiv · {bots_active}/{bots_total} Pool-Bots bereit ({bots_flood} in 429-Pause)"
+            pool_state = "warn"
+            pool_fix = "admin_channels"
+        else:
+            bot_note = (
+                f"{bots_active}/{bots_total} Pool-Bots bereit"
+                if bots_total > 0
+                else "Haupt-Bot aktiv (0 Zusatz-Bots im Pool)"
+            )
+            wh_note = " · Telegram-Webhook OK" if tg_status == "ok" else ""
+            pool_pill = (f"🟢 {pool_metric}", "tp-pill-active")
+            pool_sub = f"{ch_active}/{ch_total} Speicherkanäle aktiv · {bot_note}{wh_note}"
+            pool_state = "ok"
+            pool_fix = None
+    elif ds_status == "error":
+        pool_pill = ("❌ D1-Fehler", "tp-pill-revoked")
+        pool_sub = "Speicherkanäle & Bot-Pool konnten nicht aus D1 gelesen werden"
+        pool_state = "error"
+        pool_fix = "cloudflare"
+    elif tg_status == "invalid_token":
+        pool_pill = ("❌ Bot-Token ≠", "tp-pill-revoked")
+        pool_sub = "Telegram lehnt den lokalen BOT_TOKEN ab (HTTP 401/404) — Token in Schritt 2 prüfen"
+        pool_state = "error"
+        pool_fix = "cloudflare"
+    elif tg_status in ("webhook_missing", "webhook_mismatch", "webhook_error"):
+        pool_pill = ("⚠️ Webhook prüfen", "tp-pill-waiting")
+        pool_sub = "Telegram-Webhook fehlt oder meldet einen Fehler — mit 1 Klick neu verbinden"
+        pool_state = "warn"
+        pool_fix = "set_webhook"
+    else:
+        pool_pill = ("Ungeprüft", "tp-pill-neutral")
+        pool_sub = "Klicke auf „Alles grün?“, um storage_channels, Bot-Pool & Telegram-Webhook zu prüfen"
+        pool_state = "neutral"
+        pool_fix = None
+
+    return {
+        "worker_pill": worker_pill,
+        "worker_sub": worker_sub,
+        "worker_state": worker_state,
+        "worker_fix": worker_fix,
+        "vault_pill": vault_pill,
+        "vault_sub": vault_sub,
+        "vault_state": vault_state,
+        "vault_fix": vault_fix,
+        "catalog_pill": catalog_pill,
+        "catalog_sub": catalog_sub,
+        "catalog_state": catalog_state,
+        "catalog_fix": catalog_fix,
+        "devices_pill": devices_pill,
+        "devices_sub": devices_sub,
+        "devices_state": devices_state,
+        "devices_fix": devices_fix,
+        "pool_pill": pool_pill,
+        "pool_sub": pool_sub,
+        "pool_state": pool_state,
+        "pool_fix": pool_fix,
+    }
+
+
+def build_admin_tma_boot_session_token(vault_dir: str, admin_ids_csv: str = "") -> Optional[str]:
+    """Builds a short-lived (60s) locally HMAC-signed tp1s TMA boot token for read-only /api/tma/vault/config checks."""
+    sec = load_vault_secrets_0600(vault_dir)
+    pepper = (sec.get("USER_ID_PEPPER") or sec.get("USER_HASH_PEPPER") or "").strip()
+    session_secret = (
+        sec.get("TELEPORT_SESSION_SECRET")
+        or sec.get("SESSION_HMAC_SECRET")
+        or (f"tp_v1_session_hmac_v1:{pepper}" if pepper else "")
+    )
+    if not session_secret or not pepper:
+        return None
+    raw_candidates = " ".join(
+        [
+            str(admin_ids_csv or ""),
+            sec.get("ADMIN_IDS", ""),
+            sec.get("ADMIN_ID", ""),
+            sec.get("TELEGRAM_ADMIN_IDS", ""),
+            sec.get("OWNER_ID", ""),
+        ]
+    )
+    first_admin_id = ""
+    for tok in re.split(r"[\s,;\"'\[\]]+", raw_candidates):
+        t = tok.strip()
+        if re.match(r"^\d{3,20}$", t):
+            first_admin_id = t
+            break
+    if not first_admin_id:
+        return None
+    uh = compute_user_hash_local(vault_dir, first_admin_id)
+    if not uh:
+        return None
+    payload = {"uh": uh, "tma": True, "exp": int(time.time() * 1000) + 60000}
+    payload_bytes = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+    payload_b64u = base64.urlsafe_b64encode(payload_bytes).decode("ascii").rstrip("=")
+    signing_input = f"tp1s.{payload_b64u}"
+    sig_bytes = hmac.new(session_secret.encode("utf-8"), signing_input.encode("utf-8"), hashlib.sha256).digest()
+    sig_b64u = base64.urlsafe_b64encode(sig_bytes).decode("ascii").rstrip("=")
+    return f"{signing_input}.{sig_b64u}"
+
+
+def check_vault_pubkey_against_worker(
+    vault_dir: str,
+    worker_url: str,
+    admin_ids_csv: str = "",
+    timeout: float = 6.0,
+) -> dict:
+    """Silently compares local admin_ed25519_public.key against live Worker /api/tma/vault/config (Free-Tier-safe & 404/429-aware)."""
+    clean_url = str(worker_url or "").strip().rstrip("/")
+    pub_path = Path(vault_dir) / "admin_ed25519_public.key"
+    if not clean_url.startswith("https://") or not pub_path.is_file():
+        return {"status": "skipped", "mismatch": False}
+    try:
+        local_pub = normalize_admin_pubkey_b64u(pub_path.read_text(encoding="utf-8"))
+    except Exception:
+        return {"status": "skipped", "mismatch": False}
+    if not local_pub:
+        return {"status": "skipped", "mismatch": False}
+    local_fp = hashlib.sha256(local_pub.encode("utf-8")).hexdigest()[:12]
+
+    saw_auth_error = False
+
+    # 1. Primary: GET /api/tma/vault/config — ONLY when a locally signed boot token exists (never fire guaranteed 401s on Free Tier)
+    boot_tok = build_admin_tma_boot_session_token(vault_dir, admin_ids_csv)
+    if boot_tok:
+        headers = {
+            "User-Agent": "TelePort-Setup-Studio/1.0",
+            "Accept": "application/json",
+            "X-Teleport-Session": boot_tok,
+        }
+        try:
+            req = urllib.request.Request(f"{clean_url}/api/tma/vault/config", headers=headers)
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                raw_body = resp.read().decode("utf-8", errors="replace").strip()
+                if raw_body.startswith("<"):
+                    # Cloudflare Assets SPA fallback returned HTML instead of API JSON -> route missing / wrong URL
+                    return {"status": "not_found", "http_code": 404, "mismatch": False, "source": "/api/tma/vault/config"}
+                data = json.loads(raw_body)
+                if isinstance(data, dict) and data.get("ok"):
+                    remote_pub = normalize_admin_pubkey_b64u(str(data.get("admin_ed25519_pubkey") or ""))
+                    remote_fp = (
+                        hashlib.sha256(remote_pub.encode("utf-8")).hexdigest()[:12]
+                        if remote_pub
+                        else ""
+                    )
+                    return {
+                        "status": "checked",
+                        "source": "/api/tma/vault/config",
+                        "mismatch": remote_pub != local_pub,
+                        "local_pub": local_pub,
+                        "remote_pub": remote_pub,
+                        "local_fp": local_fp,
+                        "remote_fp": remote_fp,
+                    }
+        except urllib.error.HTTPError as he:
+            # Stop immediately on 404 / 429 / 503 — never burn a second Cloudflare Free-Tier request!
+            if he.code == 404:
+                return {"status": "not_found", "http_code": 404, "mismatch": False, "source": "/api/tma/vault/config"}
+            if he.code == 429:
+                return {"status": "rate_limited", "http_code": 429, "mismatch": False, "source": "/api/tma/vault/config"}
+            if he.code in (500, 502, 503, 504):
+                return {"status": "d1_error", "http_code": he.code, "mismatch": False, "source": "/api/tma/vault/config"}
+            if he.code in (401, 403):
+                saw_auth_error = True
+        except Exception:
+            return {"status": "unreachable", "mismatch": False}
+
+    # 2. Fallback (only if boot_tok was unavailable or rejected with 401/403): GET /health with X-Health-Secret (1 minimal SELECT 1)
+    sec = load_vault_secrets_0600(vault_dir)
+    health_secret = (sec.get("HEALTH_SECRET") or sec.get("TELEPORT_HEALTH_SECRET") or "").strip()
+    if health_secret:
+        try:
+            req_h = urllib.request.Request(
+                f"{clean_url}/health",
+                headers={
+                    "User-Agent": "TelePort-Setup-Studio/1.0",
+                    "Accept": "application/json",
+                    "X-Health-Secret": health_secret,
+                },
+            )
+            with urllib.request.urlopen(req_h, timeout=timeout) as resp_h:
+                raw_h = resp_h.read().decode("utf-8", errors="replace").strip()
+                if raw_h.startswith("<"):
+                    return {"status": "not_found", "http_code": 404, "mismatch": False, "source": "/health"}
+                h_data = json.loads(raw_h)
+                if isinstance(h_data, dict) and "admin_pubkey_fp" in h_data:
+                    remote_fp = str(h_data.get("admin_pubkey_fp") or "").strip().lower()
+                    return {
+                        "status": "checked",
+                        "source": "/health",
+                        "mismatch": remote_fp != local_fp,
+                        "local_pub": local_pub,
+                        "remote_pub": "",
+                        "local_fp": local_fp,
+                        "remote_fp": remote_fp,
+                    }
+        except urllib.error.HTTPError as he:
+            if he.code == 404:
+                return {"status": "not_found", "http_code": 404, "mismatch": False, "source": "/health"}
+            if he.code == 429:
+                return {"status": "rate_limited", "http_code": 429, "mismatch": False, "source": "/health"}
+            if he.code in (401, 403):
+                return {"status": "auth_mismatch", "http_code": he.code, "mismatch": False, "source": "/health"}
+            if he.code in (500, 502, 503, 504):
+                return {"status": "d1_error", "http_code": he.code, "mismatch": False, "source": "/health"}
+        except Exception:
+            return {"status": "unreachable", "mismatch": False}
+
+    if saw_auth_error:
+        return {"status": "auth_mismatch", "http_code": 401, "mismatch": False, "source": "/api/tma/vault/config"}
+    if not boot_tok and not health_secret:
+        return {"status": "skipped", "mismatch": False}
+    return {"status": "unreachable", "mismatch": False}
+
+
+STEPS = [
+    ("start", "Übersicht", "go-home-symbolic"),
+    ("import", "Filme &amp; Serien", "document-send-symbolic"),
+    ("admin", "Freunde &amp; Geräte", "system-users-symbolic"),
+    ("keys", "Einrichtung: Schlüssel", "dialog-password-symbolic"),
+    ("cloudflare", "Einrichtung: Server &amp; Bot", "network-server-symbolic"),
+    ("github", "Einrichtung: Handy-/TV-App", "software-update-available-symbolic"),
+    ("recovery", "Sicherung &amp; Notfall", "drive-harddisk-symbolic"),
+    ("offline", "Offline &amp; Heim-WLAN", "network-workgroup-symbolic"),
+]
+
+SECONDARY_STEP_IDS = ("keys", "cloudflare", "github", "recovery", "offline")

@@ -244,11 +244,13 @@ function runContractSuite(): void {
   // ---------------------------------------------------------------------------
   const flatpakPyPath = 'tools/teleport-setup-flatpak/app/teleport_setup_studio.py';
   const pyAuditScript = [
-    'import ast, json, os, py_compile, re, sys',
+    'import ast, glob, json, os, py_compile, re, sys',
     'py_path = sys.argv[1]',
-    'py_compile.compile(py_path, doraise=True)',
-    'py_src = open(py_path, encoding="utf-8").read()',
-    'tree = ast.parse(py_src)',
+    'mod_paths = sorted(glob.glob(os.path.join(os.path.dirname(py_path), "studio_modules", "*.py")))',
+    'all_py_paths = [py_path] + mod_paths',
+    'for p in all_py_paths: py_compile.compile(p, doraise=True)',
+    'py_src = "\\n".join(open(p, encoding="utf-8").read() for p in all_py_paths)',
+    'trees = [ast.parse(open(p, encoding="utf-8").read(), filename=p) for p in all_py_paths]',
     'admin_src = open("scripts/admin-ops.ts", encoding="utf-8").read()',
     'admin_cmds = set(re.findall(r"sub\\s*===\\s*\'([a-z0-9-]+)\'", admin_src))',
     'admin_flags = set(re.findall(r"a\\s*===\\s*\'(--[a-z0-9-]+)\'", admin_src))',
@@ -257,7 +259,8 @@ function runContractSuite(): void {
     'missing_scripts = []',
     'for s in set(re.findall(r"scripts/[a-zA-Z0-9_.-]+\\.(?:ts|mjs|js)", py_src)):',
     '    if not os.path.exists(s): missing_scripts.append(s)',
-    'for node in ast.walk(tree):',
+    'for tree in trees:',
+    '  for node in ast.walk(tree):',
     '    if isinstance(node, ast.List):',
     '        elts = [e.value if isinstance(e, ast.Constant) and isinstance(e.value, str) else "<expr>" for e in node.elts]',
     '        if "scripts/admin-ops.ts" in elts:',
@@ -294,7 +297,15 @@ function runContractSuite(): void {
   // 6. Cross-Platform Security Invariants (TV Leaf-0x01 Lock & Safe DOM)
   // ---------------------------------------------------------------------------
   const adminOpsSrc = readText('scripts/admin-ops.ts');
-  const flatpakSrc = readText(flatpakPyPath);
+  const flatpakModDir = path.join(process.cwd(), 'tools/teleport-setup-flatpak/app/studio_modules');
+  const flatpakSrc = [
+    readText(flatpakPyPath),
+    ...fs
+      .readdirSync(flatpakModDir)
+      .filter((f) => f.endsWith('.py'))
+      .sort()
+      .map((f) => fs.readFileSync(path.join(flatpakModDir, f), 'utf8')),
+  ].join('\n');
   const k2WorkerSrc = readText('worker-modules/09-3-teleport-k2-vip-keys.js');
 
   assert.ok(
