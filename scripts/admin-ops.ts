@@ -83,11 +83,179 @@ function writeFileAtomic0600(filePath: string, content: string): void {
   } catch {
     // Ignore on filesystems without POSIX chmod support
   }
-  const tmp = `${resolved}.tmp`;
-  fs.writeFileSync(tmp, content, { encoding: 'utf8', mode: 0o600 });
-  fs.chmodSync(tmp, 0o600);
-  fs.renameSync(tmp, resolved);
-  fs.chmodSync(resolved, 0o600);
+  const tmp = path.join(
+    dir,
+    `.${path.basename(resolved)}.tmp.${process.pid}.${crypto.randomBytes(8).toString('hex')}`
+  );
+  const flags =
+    fs.constants.O_WRONLY |
+    fs.constants.O_CREAT |
+    fs.constants.O_EXCL |
+    (fs.constants.O_NOFOLLOW ?? 0);
+  let fd: number | null = null;
+  try {
+    fd = fs.openSync(tmp, flags, 0o600);
+    fs.writeFileSync(fd, content, { encoding: 'utf8' });
+    fs.fchmodSync(fd, 0o600);
+    fs.closeSync(fd);
+    fd = null;
+    fs.renameSync(tmp, resolved);
+    fs.chmodSync(resolved, 0o600);
+  } catch (err) {
+    if (fd !== null) {
+      try {
+        fs.closeSync(fd);
+      } catch {}
+    }
+    try {
+      fs.unlinkSync(tmp);
+    } catch {}
+    throw err;
+  }
+}
+
+const STRICT_B64U_KEY32_RE = /^[A-Za-z0-9_-]{43}$/;
+
+export interface ValidatedShamirKeys {
+  adminPrivB64u: string;
+  adminPubB64u: string;
+  liveAppKeyB64u: string;
+  userPskB64u: string;
+}
+
+export function validateAndParseShamirBundle(recoveredBytes: Uint8Array): ValidatedShamirKeys {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(recoveredBytes));
+  } catch {
+    throw new Error('RECOVERED_PAYLOAD_INVALID_JSON');
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error('RECOVERED_PAYLOAD_INCOMPLETE');
+  }
+  const obj = parsed as Record<string, unknown>;
+  const rawA = typeof obj.a === 'string' ? obj.a.trim() : '';
+  const rawL = typeof obj.l === 'string' ? obj.l.trim() : '';
+  const rawP = typeof obj.p === 'string' ? obj.p.trim() : '';
+  if (!rawA || !rawL || !rawP) {
+    throw new Error('RECOVERED_PAYLOAD_INCOMPLETE');
+  }
+
+  const validateKey32 = (raw: string, label: string): Uint8Array => {
+    if (!STRICT_B64U_KEY32_RE.test(raw)) {
+      throw new Error(`RECOVERED_KEY_INVALID_FORMAT (${label}): expected 43-char Base64URL`);
+    }
+    const bytes = base64UrlToBytes(raw);
+    try {
+      assertRawKeyBytes32(bytes, label);
+      if (!bytes.some((b) => b !== 0)) {
+        throw new Error(`RECOVERED_KEY_ALL_ZERO (${label})`);
+      }
+      return bytes;
+    } catch (err) {
+      bytes.fill(0);
+      throw err;
+    }
+  };
+
+  let adminPrivBytes: Uint8Array | null = null;
+  let liveAppBytes: Uint8Array | null = null;
+  let userPskBytes: Uint8Array | null = null;
+  try {
+    adminPrivBytes = validateKey32(rawA, 'admin_ed25519_private');
+    liveAppBytes = validateKey32(rawL, 'live_app_key');
+    userPskBytes = validateKey32(rawP, 'user_psk');
+    const adminPubBytes = ed25519.getPublicKey(adminPrivBytes);
+    assertRawKeyBytes32(adminPubBytes, 'admin_ed25519_public');
+    const adminPubB64u = bytesToBase64Url(adminPubBytes);
+    if (!STRICT_B64U_KEY32_RE.test(adminPubB64u)) {
+      throw new Error('RECOVERED_ADMIN_PUB_INVALID');
+    }
+    return {
+      adminPrivB64u: rawA,
+      adminPubB64u,
+      liveAppKeyB64u: rawL,
+      userPskB64u: rawP,
+    };
+  } finally {
+    adminPrivBytes?.fill(0);
+    liveAppBytes?.fill(0);
+    userPskBytes?.fill(0);
+  }
+}
+
+export function writeShamirRecoveredVaultFiles(vaultDir: string, keys: ValidatedShamirKeys): string[] {
+  const resolvedVault = path.resolve(vaultDir);
+  const files: Array<{ name: string; value: string }> = [
+    { name: 'admin_ed25519_private.key', value: `${keys.adminPrivB64u}\n` },
+    { name: 'admin_ed25519_public.key', value: `${keys.adminPubB64u}\n` },
+    { name: 'live_app_key.key', value: `${keys.liveAppKeyB64u}\n` },
+    { name: 'user_psk.key', value: `${keys.userPskB64u}\n` },
+  ];
+  // Pre-check target directory & file types BEFORE touching any file on disk
+  try {
+    const dirStat = fs.lstatSync(resolvedVault);
+    if (!dirStat.isDirectory()) {
+      throw new Error(`VAULT_TARGET_NOT_DIRECTORY: '${resolvedVault}'`);
+    }
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') throw err;
+  }
+  for (const f of files) {
+    const target = path.join(resolvedVault, f.name);
+    try {
+      if (fs.lstatSync(target).isDirectory()) {
+        throw new Error(`VAULT_TARGET_IS_DIRECTORY: '${target}'`);
+      }
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') throw err;
+    }
+  }
+  fs.mkdirSync(resolvedVault, { recursive: true, mode: 0o700 });
+  for (const f of files) {
+    writeFileAtomic0600(path.join(resolvedVault, f.name), f.value);
+  }
+  return files.map((f) => f.name);
+}
+
+export function resolveDeliveryBotToken(
+  cliRawToken: string,
+  envToken: string | undefined,
+  warn: (msg: string) => void = console.error
+): string {
+  const fromCli = cliRawToken.trim();
+  const fromEnv = (envToken ?? '').trim();
+  if (fromCli) {
+    warn(
+      '[admin-ops] SECURITY WARNING: Passing --raw-token on the command line exposes the bot token in process listings (ps aux / /proc). Prefer setting the TP_DELIVERY_BOT_TOKEN environment variable instead.'
+    );
+  }
+  return fromEnv || fromCli;
+}
+
+export async function publishClubCardPairWithRollback(opts: {
+  primaryCardId: string;
+  fallbackCardId: string;
+  primaryBody: Record<string, unknown>;
+  fallbackBody: Record<string, unknown>;
+  postCard: (body: Record<string, unknown>) => Promise<unknown>;
+  revokeCard: (cardId: string) => Promise<unknown>;
+}): Promise<void> {
+  await opts.postCard(opts.primaryBody);
+  try {
+    await opts.postCard(opts.fallbackBody);
+  } catch (fallbackErr) {
+    let rollbackStatus = 'revoked';
+    try {
+      await opts.revokeCard(opts.primaryCardId);
+    } catch (revokeErr) {
+      rollbackStatus = `revoke_failed:${revokeErr instanceof Error ? revokeErr.message : String(revokeErr)}`;
+    }
+    const origMsg = fallbackErr instanceof Error ? fallbackErr.message : String(fallbackErr);
+    throw new Error(
+      `CLUB_CARD_FALLBACK_CREATE_FAILED (primary=${opts.primaryCardId}, fallback=${opts.fallbackCardId}, rollback=${rollbackStatus}): ${origMsg}`
+    );
+  }
 }
 
 function writeJsonFile0600(filePath: string, obj: unknown): void {
@@ -1784,7 +1952,7 @@ async function main() {
   let expiresDaysArg = 0;
   let expiresDaysExplicit = false;
   let maxClaimsArg = 0;
-  let requireTelegramFlag = false;
+  let requireTelegramFlag = true;
 
   for (let i = 1; i < args.length; i++) {
     const a = args[i];
@@ -1848,6 +2016,7 @@ async function main() {
       }
       maxClaimsArg = rawMax;
     } else if (a === '--require-telegram') requireTelegramFlag = true;
+    else if (a === '--allow-unbound-browser') requireTelegramFlag = false;
     else if (a === '--max-uses') maxUses = Number(args[++i] ?? 1) || 1;
     else if (a === '--expires-hours') {
       expiresHours = Number(args[++i] ?? 72) || 72;
@@ -1914,10 +2083,7 @@ async function main() {
     try {
       const shares = await splitSecretShamirGf256(bundleBytes, sharesCount, thresholdCount);
       if (outFile) {
-        const dest = path.resolve(outFile);
-        fs.mkdirSync(path.dirname(dest), { recursive: true });
-        fs.writeFileSync(dest, shares.join('\n') + '\n', { mode: 0o600 });
-        fs.chmodSync(dest, 0o600);
+        writeFileAtomic0600(path.resolve(outFile), shares.join('\n') + '\n');
       }
       console.log(
         JSON.stringify(
@@ -1949,24 +2115,9 @@ async function main() {
       .filter((l) => l.startsWith('TPSHAMIR1.'));
     const recovered = await combineSecretShamirGf256(rawLines);
     try {
-      const parsed = JSON.parse(new TextDecoder().decode(recovered)) as { a?: string; l?: string; p?: string };
-      if (!parsed.a || !parsed.l || !parsed.p) {
-        throw new Error('RECOVERED_PAYLOAD_INCOMPLETE');
-      }
-      fs.mkdirSync(vaultDir, { recursive: true, mode: 0o700 });
-      const write0600 = (name: string, val: string) => {
-        const target = path.join(vaultDir, name);
-        const tmp = `${target}.tmp`;
-        fs.writeFileSync(tmp, `${val.trim()}\n`, { mode: 0o600 });
-        fs.chmodSync(tmp, 0o600);
-        fs.renameSync(tmp, target);
-      };
-      write0600('admin_ed25519_private.key', parsed.a);
-      write0600('live_app_key.key', parsed.l);
-      write0600('user_psk.key', parsed.p);
-      const adminPubBytes = ed25519.getPublicKey(base64UrlToBytes(parsed.a));
-      write0600('admin_ed25519_public.key', bytesToBase64Url(adminPubBytes));
-      console.log(JSON.stringify({ ok: true, vault_dir: vaultDir, restored_files: ['admin_ed25519_private.key', 'admin_ed25519_public.key', 'live_app_key.key', 'user_psk.key'] }, null, 2));
+      const validated = validateAndParseShamirBundle(recovered);
+      const restoredFiles = writeShamirRecoveredVaultFiles(vaultDir, validated);
+      console.log(JSON.stringify({ ok: true, vault_dir: vaultDir, restored_files: restoredFiles }, null, 2));
     } finally {
       recovered.fill(0);
     }
@@ -2286,7 +2437,7 @@ async function main() {
         .split(/[,\s]+/)
         .map((c) => c.trim())
         .filter(Boolean);
-      const tokenVal = rawToken || (process.env.TP_DELIVERY_BOT_TOKEN ?? '').trim();
+      const tokenVal = resolveDeliveryBotToken(rawToken, process.env.TP_DELIVERY_BOT_TOKEN);
       const res = await signedAdminFetch({
         workerUrl,
         method: 'POST',
@@ -3300,11 +3451,10 @@ async function main() {
         const sealedPrimary = await sealClubCardEnvelopeV1({ card: primaryCard, payload });
         const sealedFallback = await sealClubCardEnvelopeV1({ card: fallbackCard, payload });
 
-        await signedAdminFetch({
-          workerUrl,
-          method: 'POST',
-          apiPath: '/api/v1/admin/club-cards',
-          body: {
+        await publishClubCardPairWithRollback({
+          primaryCardId,
+          fallbackCardId,
+          primaryBody: {
             card_id: primaryCardId,
             user_hash: resolvedUh,
             ...(tgId.trim() ? { tg_user_id: tgId.trim() } : {}),
@@ -3315,14 +3465,7 @@ async function main() {
             ...(maxClaimsArg > 0 ? { max_claims: maxClaimsArg } : {}),
             ...(requireTelegramFlag ? { require_telegram: true } : {}),
           },
-          adminPrivKey32: adminPriv,
-        });
-
-        await signedAdminFetch({
-          workerUrl,
-          method: 'POST',
-          apiPath: '/api/v1/admin/club-cards',
-          body: {
+          fallbackBody: {
             card_id: fallbackCardId,
             user_hash: resolvedUh,
             ...(tgId.trim() ? { tg_user_id: tgId.trim() } : {}),
@@ -3333,7 +3476,22 @@ async function main() {
             ...(maxClaimsArg > 0 ? { max_claims: maxClaimsArg } : {}),
             ...(requireTelegramFlag ? { require_telegram: true } : {}),
           },
-          adminPrivKey32: adminPriv,
+          postCard: (body) =>
+            signedAdminFetch({
+              workerUrl,
+              method: 'POST',
+              apiPath: '/api/v1/admin/club-cards',
+              body,
+              adminPrivKey32: adminPriv,
+            }),
+          revokeCard: (cardId) =>
+            signedAdminFetch({
+              workerUrl,
+              method: 'POST',
+              apiPath: '/api/v1/admin/club-cards/revoke',
+              body: { card_id: cardId },
+              adminPrivKey32: adminPriv,
+            }),
         });
 
         if (freshUserPsk) {

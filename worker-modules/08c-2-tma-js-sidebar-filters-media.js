@@ -476,6 +476,10 @@
             const rawNativeRes = window.TelePortNative.submitEncryptedWish(cleanQuery, mediaType);
             const parsedNative = JSON.parse(rawNativeRes || "{}");
             if (parsedNative && parsedNative.ok) {
+              if (parsedNative.async && parsedNative.wish_id) {
+                window.__tpPendingNativeWish = { wishId: parsedNative.wish_id, query: cleanQuery, btnEl };
+                return parsedNative;
+              }
               if (btnEl) {
                 btnEl.disabled = true;
                 btnEl.textContent = "✅ Aufs ❤️ Wunsch-Board gesetzt!";
@@ -1010,6 +1014,46 @@
                 showHudToast("⚠️ Modus-B Fehler: " + errMsg);
               }
             } catch (_e) {}
+          }
+        };
+        const _prevTpOnNativeWishResult = window.__tpOnNativeWishResult;
+        window.__tpOnNativeWishResult = function(resultPayload) {
+          if (typeof _prevTpOnNativeWishResult === "function") {
+            try { _prevTpOnNativeWishResult(resultPayload); } catch (_e) {}
+          }
+          let parsed = null;
+          if (resultPayload && typeof resultPayload === "object") {
+            parsed = resultPayload;
+          } else if (typeof resultPayload === "string" && resultPayload.trim()) {
+            try { parsed = JSON.parse(resultPayload); } catch (_pe) {}
+          }
+          try {
+            window.dispatchEvent(new CustomEvent("tp:native-wish-result", { detail: parsed || {} }));
+          } catch (_e) {}
+          const pending = window.__tpPendingNativeWish;
+          if (pending && (!parsed || !parsed.wish_id || parsed.wish_id === pending.wishId)) {
+            window.__tpPendingNativeWish = null;
+            if (parsed && parsed.ok) {
+              if (pending.btnEl) {
+                pending.btnEl.disabled = true;
+                pending.btnEl.textContent = "✅ Aufs ❤️ Wunsch-Board gesetzt!";
+              }
+              if (typeof showHudToast === "function") {
+                try { showHudToast("❤️ „" + pending.query + "“ wurde E2E-verschlüsselt aufs Wunsch-Board gesetzt!"); } catch (_e) {}
+              }
+            } else {
+              if (pending.btnEl) {
+                if (typeof tpSetButtonBusyClient === "function") {
+                  tpSetButtonBusyClient(pending.btnEl, false);
+                } else {
+                  pending.btnEl.disabled = false;
+                }
+              }
+              if (typeof showHudToast === "function") {
+                const errMsg = String((parsed && (parsed.error || parsed.message)) || "WISH_SUBMIT_FAILED").slice(0, 120);
+                try { showHudToast("⚠️ Wunsch fehlgeschlagen: " + errMsg); } catch (_e) {}
+              }
+            }
           }
         };
         setTimeout(() => {

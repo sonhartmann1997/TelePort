@@ -3,10 +3,15 @@ package com.teleport.app
 import android.content.Context
 import org.json.JSONArray
 import org.json.JSONObject
+import java.nio.CharBuffer
 import java.security.MessageDigest
+import java.security.NoSuchAlgorithmException
 import java.security.SecureRandom
+import java.util.Arrays
+import javax.crypto.Mac
 import javax.crypto.SecretKeyFactory
 import javax.crypto.spec.PBEKeySpec
+import javax.crypto.spec.SecretKeySpec
 
 /**
  * Local Household Profile, FSK-PIN (PBKDF2-HMAC-SHA256) & Guest-Session Store (Stage 3 Step 5.4).
@@ -77,6 +82,12 @@ object HouseholdProfileStore {
         val updatedProfile: HouseholdProfile
     )
 
+    sealed class ProfileGuardDecision {
+        object Allowed : ProfileGuardDecision()
+        object BlockedGuest : ProfileGuardDecision()
+        data class RequirePin(val guardProfile: HouseholdProfile) : ProfileGuardDecision()
+    }
+
     fun sanitizeProfileId(raw: String): String {
         val trimmed = raw.trim()
         require(SAFE_ID_REGEX.matches(trimmed)) { "INVALID_PROFILE_ID" }
@@ -87,6 +98,62 @@ object HouseholdProfileStore {
         return PIN_REGEX.matches(pin.trim())
     }
 
+    internal fun pbkdf2HmacSha256Fallback32(
+        passwordChars: CharArray,
+        salt: ByteArray,
+        iterations: Int
+    ): ByteArray {
+        require(iterations > 0) { "PBKDF2 iterations must be positive" }
+        var passwordBytes: ByteArray? = null
+        var saltBlock: ByteArray? = null
+        var u: ByteArray? = null
+        var out: ByteArray? = null
+        var completed = false
+        try {
+            val bb = Charsets.UTF_8.encode(CharBuffer.wrap(passwordChars))
+            try {
+                val pw = ByteArray(bb.remaining())
+                passwordBytes = pw
+                bb.get(pw)
+            } finally {
+                if (bb.hasArray()) {
+                    Arrays.fill(bb.array(), 0.toByte())
+                }
+            }
+            val sb = ByteArray(salt.size + 4)
+            saltBlock = sb
+            System.arraycopy(salt, 0, sb, 0, salt.size)
+            sb[salt.size + 3] = 1.toByte() // RFC 2898 block index 1 (32-byte DK = 1 SHA-256 block)
+
+            val prov = TeleportCryptoV2.resolveSymmetricProvider()
+            val mac = if (prov != null) Mac.getInstance("HmacSHA256", prov) else Mac.getInstance("HmacSHA256")
+            check(mac.provider.name != "BC") { "Forbidden BouncyCastle provider for HmacSHA256" }
+            mac.init(SecretKeySpec(passwordBytes!!, "HmacSHA256"))
+            var prev = mac.doFinal(sb)
+            u = prev
+            val acc = prev.copyOf()
+            out = acc
+            for (iter in 2..iterations) {
+                val next = mac.doFinal(prev)
+                Arrays.fill(prev, 0.toByte())
+                prev = next
+                u = next
+                for (j in acc.indices) {
+                    acc[j] = (acc[j].toInt() xor next[j].toInt()).toByte()
+                }
+            }
+            completed = true
+            return acc
+        } finally {
+            u?.let { Arrays.fill(it, 0.toByte()) }
+            if (!completed) {
+                out?.let { Arrays.fill(it, 0.toByte()) }
+            }
+            passwordBytes?.let { Arrays.fill(it, 0.toByte()) }
+            saltBlock?.let { Arrays.fill(it, 0.toByte()) }
+        }
+    }
+
     fun hashPinPbkdf2(pin: String, saltBytesInput: ByteArray? = null): PinHashPair {
         val normalized = pin.trim()
         require(isValidPinFormat(normalized)) { "FSK-PIN muss genau 4 Ziffern haben." }
@@ -95,8 +162,13 @@ object HouseholdProfileStore {
         val chars = normalized.toCharArray()
         val spec = PBEKeySpec(chars, salt, PBKDF2_ITERATIONS, 256)
         return try {
-            val skf = SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256")
-            val derived = skf.generateSecret(spec).encoded
+            val derived = try {
+                val skf = SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256")
+                skf.generateSecret(spec).encoded
+            } catch (_: NoSuchAlgorithmException) {
+                // Android API 24/25 (Fire OS 6) lacks PBKDF2WithHmacSHA256 in SecretKeyFactory.
+                pbkdf2HmacSha256Fallback32(chars, salt, PBKDF2_ITERATIONS)
+            }
             try {
                 PinHashPair(
                     saltHex = salt.joinToString("") { "%02x".format(it) },
@@ -188,6 +260,72 @@ object HouseholdProfileStore {
         val safeId = runCatching { sanitizeProfileId(newId) }.getOrNull() ?: return false
         if (existingProfiles.any { it.id == safeId }) return true
         return existingProfiles.size < MAX_HOUSEHOLD_PROFILES
+    }
+
+    fun evaluateProfileSwitchGuard(
+        profiles: List<HouseholdProfile>,
+        activeProfile: HouseholdProfile,
+        targetProfile: HouseholdProfile,
+        isActivePinUnlocked: Boolean,
+        guestExpiresAtMs: Long = 0L,
+        nowMs: Long = System.currentTimeMillis()
+    ): ProfileGuardDecision {
+        if (targetProfile.id == activeProfile.id) {
+            return ProfileGuardDecision.Allowed
+        }
+        val defaultProfile = profiles.firstOrNull { it.id == DEFAULT_PROFILE_ID }
+
+        if (activeProfile.isGuest) {
+            val pinHolder = targetProfile.takeIf { it.hasPin }
+                ?: defaultProfile?.takeIf { it.hasPin }
+                ?: profiles.firstOrNull { !it.isGuest && it.hasPin }
+            if (pinHolder != null) {
+                return ProfileGuardDecision.RequirePin(pinHolder)
+            }
+            if (guestExpiresAtMs <= 0L || guestExpiresAtMs > nowMs) {
+                return ProfileGuardDecision.BlockedGuest
+            }
+            return ProfileGuardDecision.Allowed
+        }
+
+        if (activeProfile.hasPin && !isActivePinUnlocked) {
+            return ProfileGuardDecision.RequirePin(activeProfile)
+        }
+
+        if (targetProfile.hasPin) {
+            return ProfileGuardDecision.RequirePin(targetProfile)
+        }
+
+        val elevatesToAdminOrHigherFsk =
+            targetProfile.id == DEFAULT_PROFILE_ID || targetProfile.maxFskAge > activeProfile.maxFskAge
+        if (elevatesToAdminOrHigherFsk && defaultProfile != null && defaultProfile.hasPin) {
+            return ProfileGuardDecision.RequirePin(defaultProfile)
+        }
+
+        return ProfileGuardDecision.Allowed
+    }
+
+    fun evaluateProfileEditGuard(
+        profiles: List<HouseholdProfile>,
+        activeProfile: HouseholdProfile,
+        targetProfileId: String,
+        isActivePinUnlocked: Boolean
+    ): ProfileGuardDecision {
+        if (activeProfile.isGuest) {
+            return ProfileGuardDecision.BlockedGuest
+        }
+        if (activeProfile.hasPin && !isActivePinUnlocked) {
+            return ProfileGuardDecision.RequirePin(activeProfile)
+        }
+        val targetExisting = profiles.firstOrNull { it.id == targetProfileId }
+        if (targetExisting != null && targetExisting.hasPin && !(targetExisting.id == activeProfile.id && isActivePinUnlocked)) {
+            return ProfileGuardDecision.RequirePin(targetExisting)
+        }
+        val defaultProfile = profiles.firstOrNull { it.id == DEFAULT_PROFILE_ID }
+        if (defaultProfile != null && defaultProfile.hasPin && !(activeProfile.id == defaultProfile.id && isActivePinUnlocked)) {
+            return ProfileGuardDecision.RequirePin(defaultProfile)
+        }
+        return ProfileGuardDecision.Allowed
     }
 
     private fun hexToBytes(hex: String): ByteArray? {
@@ -359,6 +497,25 @@ object HouseholdProfileStore {
                 .edit()
                 .putLong(PREF_ADULT_UNLOCKED_UNTIL_MS, now + 30L * 60L * 1000L)
                 .apply()
+        }
+        return res
+    }
+
+    fun verifyProfilePin(context: Context, profileId: String, candidatePin: String): PinCheckResult {
+        val list = listProfiles(context).toMutableList()
+        val target = list.firstOrNull { it.id == profileId }
+            ?: return PinCheckResult(
+                success = false,
+                cooldownRemainingMs = 0L,
+                failedAttempts = 0,
+                updatedProfile = getActiveProfile(context)
+            )
+        val now = System.currentTimeMillis()
+        val res = evaluatePinAttempt(target, candidatePin, now)
+        val idx = list.indexOfFirst { it.id == target.id }
+        if (idx >= 0) {
+            list[idx] = res.updatedProfile
+            saveProfiles(context, list)
         }
         return res
     }

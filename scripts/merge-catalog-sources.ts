@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -58,7 +59,9 @@ export async function mergeCatalogFiles(opts: MergeCatalogOptions): Promise<Merg
     throw new Error('MISSING_INPUTS: Provide at least one input file to merge');
   }
   const outputPath = path.resolve(opts.outputPath);
-  const nowMs = opts.nowMs ?? Date.now();
+  // Never silently stamp missing updated_at with nowMs (Date.now()):
+  // untimestamped legacy exports must stay at 0 so they cannot overwrite or resurrect newer timestamped records.
+  const missingTimestampSentinel = 0;
   const sanitizer = new MediaIdSanitizer(Boolean(opts.mapInvalidIds));
 
   const catalogMap = new Map<
@@ -70,7 +73,9 @@ export async function mergeCatalogFiles(opts: MergeCatalogOptions): Promise<Merg
       updated_at: number;
       is_deleted: 0 | 1;
       deleted_at: number;
+      max_tombstone_at: number;
       meta: Record<string, unknown>;
+      meta_field_ts: Record<string, number>;
     }
   >();
 
@@ -84,8 +89,8 @@ export async function mergeCatalogFiles(opts: MergeCatalogOptions): Promise<Merg
       updated_at: number;
       is_deleted: 0 | 1;
       deleted_at: number;
-      seenKeys: Set<string>;
-      sources: unknown[];
+      max_tombstone_at: number;
+      sourcesByKey: Map<string, { ts: number; item: unknown }>;
     }
   >();
 
@@ -100,47 +105,99 @@ export async function mergeCatalogFiles(opts: MergeCatalogOptions): Promise<Merg
     const fmt = detectInputFormat(absInput, opts.format ?? 'auto');
     let fileRecIdx = 0;
     for await (const rawRecord of streamInputRecords(absInput, fmt)) {
-      const normalized = normalizeRecord(rawRecord, sanitizer, nowMs, fileRecIdx++);
+      const normalized = normalizeRecord(rawRecord, sanitizer, missingTimestampSentinel, fileRecIdx++);
       totalInputRecords++;
 
       if (normalized.catalog) {
         const c = normalized.catalog;
+        const cDeletedAt = c.isDeleted === 1 ? (c.deletedAt > 0 ? c.deletedAt : c.updatedAt) : 0;
+        const cTs = Math.max(c.updatedAt, cDeletedAt);
         const existing = catalogMap.get(c.mediaId);
         if (!existing) {
+          const metaFieldTs: Record<string, number> = {};
+          for (const k of Object.keys(c.meta)) {
+            metaFieldTs[k] = cTs;
+          }
           catalogMap.set(c.mediaId, {
             media_id: c.mediaId,
             tmdb_id: c.tmdbId,
             media_type: c.mediaType,
-            updated_at: c.updatedAt,
+            updated_at: cTs,
             is_deleted: c.isDeleted,
-            deleted_at: c.isDeleted === 1 ? c.deletedAt : 0,
+            deleted_at: cDeletedAt,
+            max_tombstone_at: c.isDeleted === 1 ? cTs : -1,
             meta: { ...c.meta },
+            meta_field_ts: metaFieldTs,
           });
-        } else if (c.updatedAt > existing.updated_at) {
+        } else if (c.isDeleted === 1) {
+          existing.max_tombstone_at = Math.max(existing.max_tombstone_at, cTs);
+          const existingTs = Math.max(existing.updated_at, existing.deleted_at);
+          if (cTs >= existingTs) {
+            existing.tmdb_id = c.tmdbId;
+            existing.media_type = c.mediaType;
+            existing.updated_at = cTs;
+            existing.is_deleted = 1;
+            existing.deleted_at = Math.max(existing.deleted_at, cDeletedAt);
+            existing.meta = { ...c.meta };
+            existing.meta_field_ts = {};
+            for (const k of Object.keys(c.meta)) {
+              existing.meta_field_ts[k] = cTs;
+            }
+          } else {
+            // Older tombstone arriving after a newer resurrected live record:
+            // prune any meta fields that originated at or before max_tombstone_at.
+            for (const k of Object.keys(existing.meta)) {
+              if ((existing.meta_field_ts[k] ?? 0) <= existing.max_tombstone_at) {
+                delete existing.meta[k];
+                delete existing.meta_field_ts[k];
+              }
+            }
+          }
+        } else if (cTs <= existing.max_tombstone_at) {
+          // Live record at or before a known tombstone must not resurrect or inject stale metadata.
+        } else if (existing.is_deleted === 1) {
+          // Resurrection over a tombstone (cTs > existing.max_tombstone_at >= existingTs):
+          // replace metadata cleanly without carrying over stale tombstone/deleted fields.
           existing.tmdb_id = c.tmdbId;
           existing.media_type = c.mediaType;
-          existing.updated_at = c.updatedAt;
-          existing.is_deleted = c.isDeleted;
-          existing.deleted_at = c.isDeleted === 1 ? c.deletedAt : 0;
-          existing.meta = c.isDeleted === 0 ? { ...existing.meta, ...c.meta } : { ...c.meta };
-        } else if (c.updatedAt === existing.updated_at) {
-          if (c.isDeleted === 1) {
-            existing.tmdb_id = c.tmdbId;
-            existing.media_type = c.mediaType;
-            existing.is_deleted = 1;
-            existing.deleted_at = Math.max(existing.deleted_at, c.deletedAt);
-            existing.meta = { ...c.meta };
-          } else if (existing.is_deleted === 0) {
-            existing.tmdb_id = c.tmdbId;
-            existing.media_type = c.mediaType;
-            existing.meta = { ...existing.meta, ...c.meta };
+          existing.updated_at = cTs;
+          existing.is_deleted = 0;
+          existing.deleted_at = 0;
+          existing.meta = { ...c.meta };
+          existing.meta_field_ts = {};
+          for (const k of Object.keys(c.meta)) {
+            existing.meta_field_ts[k] = cTs;
           }
-        } else if (existing.is_deleted === 0 && c.isDeleted === 0) {
-          existing.meta = { ...c.meta, ...existing.meta };
+        } else if (cTs > existing.updated_at) {
+          existing.tmdb_id = c.tmdbId;
+          existing.media_type = c.mediaType;
+          existing.updated_at = cTs;
+          for (const [k, v] of Object.entries(c.meta)) {
+            existing.meta[k] = v;
+            existing.meta_field_ts[k] = cTs;
+          }
+        } else if (cTs === existing.updated_at) {
+          existing.tmdb_id = c.tmdbId;
+          existing.media_type = c.mediaType;
+          for (const [k, v] of Object.entries(c.meta)) {
+            existing.meta[k] = v;
+            existing.meta_field_ts[k] = Math.max(existing.meta_field_ts[k] ?? -1, cTs);
+          }
+        } else {
+          // Older live record strictly after any tombstone: backfill missing meta fields only.
+          for (const [k, v] of Object.entries(c.meta)) {
+            if (!(k in existing.meta)) {
+              existing.meta[k] = v;
+              existing.meta_field_ts[k] = cTs;
+            }
+          }
         }
       }
 
       for (const srcRow of normalized.sources) {
+        const srcDeletedAt =
+          srcRow.isDeleted === 1 ? (srcRow.deletedAt > 0 ? srcRow.deletedAt : srcRow.updatedAt) : 0;
+        const srcTs = Math.max(srcRow.updatedAt, srcDeletedAt);
         const sKey = `${srcRow.mediaId}::${srcRow.season}::${srcRow.episode}`;
         let bucket = sourcesMap.get(sKey);
         if (!bucket) {
@@ -149,37 +206,41 @@ export async function mergeCatalogFiles(opts: MergeCatalogOptions): Promise<Merg
             tmdb_id: srcRow.tmdbId,
             season: srcRow.season,
             episode: srcRow.episode,
-            updated_at: srcRow.updatedAt,
+            updated_at: srcTs,
             is_deleted: srcRow.isDeleted,
-            deleted_at: srcRow.isDeleted === 1 ? srcRow.deletedAt : 0,
-            seenKeys: new Set<string>(),
-            sources: [],
+            deleted_at: srcDeletedAt,
+            max_tombstone_at: srcRow.isDeleted === 1 ? srcTs : -1,
+            sourcesByKey: new Map<string, { ts: number; item: unknown }>(),
           };
           sourcesMap.set(sKey, bucket);
         } else if (srcRow.isDeleted === 1) {
-          if (srcRow.updatedAt >= bucket.updated_at) {
+          bucket.max_tombstone_at = Math.max(bucket.max_tombstone_at, srcTs);
+          const bucketTs = Math.max(bucket.updated_at, bucket.deleted_at);
+          if (srcTs >= bucketTs) {
             bucket.tmdb_id = srcRow.tmdbId;
-            bucket.updated_at = srcRow.updatedAt;
+            bucket.updated_at = srcTs;
             bucket.is_deleted = 1;
-            bucket.deleted_at = Math.max(bucket.deleted_at, srcRow.deletedAt);
-            bucket.seenKeys.clear();
-            bucket.sources = [];
+            bucket.deleted_at = Math.max(bucket.deleted_at, srcDeletedAt);
+            bucket.sourcesByKey.clear();
+          } else {
+            for (const [k, entry] of bucket.sourcesByKey) {
+              if (entry.ts <= bucket.max_tombstone_at) {
+                bucket.sourcesByKey.delete(k);
+              }
+            }
           }
           continue;
+        } else if (srcTs <= bucket.max_tombstone_at) {
+          continue;
         } else if (bucket.is_deleted === 1) {
-          if (srcRow.updatedAt > bucket.updated_at) {
-            bucket.tmdb_id = srcRow.tmdbId;
-            bucket.updated_at = srcRow.updatedAt;
-            bucket.is_deleted = 0;
-            bucket.deleted_at = 0;
-            bucket.seenKeys.clear();
-            bucket.sources = [];
-          } else {
-            continue;
-          }
-        } else if (srcRow.updatedAt >= bucket.updated_at) {
           bucket.tmdb_id = srcRow.tmdbId;
-          bucket.updated_at = srcRow.updatedAt;
+          bucket.updated_at = srcTs;
+          bucket.is_deleted = 0;
+          bucket.deleted_at = 0;
+          bucket.sourcesByKey.clear();
+        } else if (srcTs >= bucket.updated_at) {
+          bucket.tmdb_id = srcRow.tmdbId;
+          bucket.updated_at = srcTs;
         }
 
         if (srcRow.isDeleted === 1) continue;
@@ -189,28 +250,47 @@ export async function mergeCatalogFiles(opts: MergeCatalogOptions): Promise<Merg
         for (let i = 0; i < rawArr.length; i++) {
           const item = rawArr[i];
           const dk = sourceDedupeKey(item, i);
-          if (bucket.seenKeys.has(dk)) {
+          const prev = bucket.sourcesByKey.get(dk);
+          if (prev) {
             deduplicatedSources++;
+            if (srcTs > prev.ts) {
+              prev.ts = srcTs;
+              prev.item = item;
+            }
             continue;
           }
-          bucket.seenKeys.add(dk);
-          bucket.sources.push(item);
+          bucket.sourcesByKey.set(dk, { ts: srcTs, item });
         }
       }
     }
   }
 
   fs.mkdirSync(path.dirname(outputPath), { recursive: true });
-  const tmpPath = `${outputPath}.tmp`;
-  const outStream = fs.createWriteStream(tmpPath, { encoding: 'utf8' });
+  const tmpPath = path.join(
+    path.dirname(outputPath),
+    `.${path.basename(outputPath)}.tmp.${process.pid}.${crypto.randomBytes(6).toString('hex')}`
+  );
+  const outStream = fs.createWriteStream(tmpPath, { encoding: 'utf8', flags: 'wx', mode: 0o600 });
 
   let mergedSourceEntries = 0;
   try {
     for (const c of catalogMap.values()) {
-      outStream.write(`${JSON.stringify({ kind: 'catalog', ...c })}\n`);
+      outStream.write(
+        `${JSON.stringify({
+          kind: 'catalog',
+          media_id: c.media_id,
+          tmdb_id: c.tmdb_id,
+          media_type: c.media_type,
+          updated_at: c.updated_at,
+          is_deleted: c.is_deleted,
+          deleted_at: c.deleted_at,
+          meta: c.meta,
+        })}\n`
+      );
     }
     for (const b of sourcesMap.values()) {
-      mergedSourceEntries += b.sources.length;
+      const mergedSources = Array.from(b.sourcesByKey.values()).map((entry) => entry.item);
+      mergedSourceEntries += mergedSources.length;
       outStream.write(
         `${JSON.stringify({
           kind: 'sources',
@@ -221,7 +301,7 @@ export async function mergeCatalogFiles(opts: MergeCatalogOptions): Promise<Merg
           updated_at: b.updated_at,
           is_deleted: b.is_deleted,
           deleted_at: b.deleted_at,
-          sources: b.sources,
+          sources: mergedSources,
         })}\n`
       );
     }

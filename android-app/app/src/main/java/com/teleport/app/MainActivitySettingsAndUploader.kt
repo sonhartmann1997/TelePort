@@ -75,6 +75,7 @@ import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayInputStream
+import java.security.NoSuchAlgorithmException
 import java.text.NumberFormat
 import java.text.SimpleDateFormat
 import java.util.Arrays
@@ -808,6 +809,100 @@ internal fun MainActivity.openNativeProfilesAndFskDialog() {
     val listContainer = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
     container.addView(listContainer, btnLp(0))
 
+    fun enforceProfileGuard(
+        decision: HouseholdProfileStore.ProfileGuardDecision,
+        actionLabel: String,
+        onAuthorized: () -> Unit
+    ) {
+        when (decision) {
+            is HouseholdProfileStore.ProfileGuardDecision.Allowed -> onAuthorized()
+            is HouseholdProfileStore.ProfileGuardDecision.BlockedGuest -> {
+                Toast.makeText(
+                    this,
+                    "Im Gast-Modus gesperrt ($actionLabel nicht erlaubt).",
+                    Toast.LENGTH_LONG
+                ).show()
+            }
+            is HouseholdProfileStore.ProfileGuardDecision.RequirePin -> {
+                val guardProfile = decision.guardProfile
+                val pinDialog = AlertDialog.Builder(this).create()
+                val pinWrap = LinearLayout(this).apply {
+                    orientation = LinearLayout.VERTICAL
+                    background = GradientDrawable().apply {
+                        cornerRadius = dp(18).toFloat()
+                        setColor(Color.parseColor("#0D1528"))
+                        setStroke(dp(1), Color.parseColor("#38BDF8"))
+                    }
+                    setPadding(dp(18), dp(16), dp(18), dp(16))
+                }
+                pinWrap.addView(
+                    TextView(this).apply {
+                        text = "🔒 FSK-PIN erforderlich"
+                        setTextColor(Color.WHITE)
+                        textSize = 17f
+                        typeface = Typeface.DEFAULT_BOLD
+                    }
+                )
+                pinWrap.addView(
+                    TextView(this).apply {
+                        text = "Für $actionLabel bitte die 4-stellige PIN von «${guardProfile.name}» eingeben."
+                        setTextColor(Color.parseColor("#94A3B8"))
+                        textSize = 13f
+                        setPadding(0, dp(6), 0, dp(10))
+                    }
+                )
+                val guardPinInput = EditText(this).apply {
+                    hint = "4-stellige PIN"
+                    setTextColor(Color.WHITE)
+                    setHintTextColor(Color.parseColor("#64748B"))
+                    isSingleLine = true
+                    isFocusable = true
+                    isFocusableInTouchMode = true
+                    minimumHeight = dp(48)
+                    inputType = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_VARIATION_PASSWORD
+                    background = createFocusCardDrawable("#060A14", "#334155")
+                    setPadding(dp(12), dp(10), dp(12), dp(10))
+                }
+                val confirmPinBtn = createCinemaButton("🔓 PIN prüfen & fortfahren", primary = true) {
+                    val pin = guardPinInput.text?.toString().orEmpty()
+                    val check = try {
+                        HouseholdProfileStore.verifyProfilePin(this, guardProfile.id, pin)
+                    } catch (_e: NoSuchAlgorithmException) {
+                        Toast.makeText(
+                            this,
+                            "FSK-PIN-Prüfung auf diesem Gerät nicht verfügbar (Krypto-Algorithmus fehlt).",
+                            Toast.LENGTH_LONG
+                        ).show()
+                        return@createCinemaButton
+                    }
+                    if (check.success) {
+                        guardPinInput.setText("")
+                        pinDialog.dismiss()
+                        onAuthorized()
+                    } else if (check.cooldownRemainingMs > 0L) {
+                        val sec = (check.cooldownRemainingMs / 1000L).coerceAtLeast(1L)
+                        Toast.makeText(this, "Zu viele Fehlversuche — bitte $sec Sek. warten.", Toast.LENGTH_LONG).show()
+                    } else {
+                        Toast.makeText(
+                            this,
+                            "Falsche PIN (${check.failedAttempts}/${HouseholdProfileStore.MAX_PIN_ATTEMPTS}).",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    }
+                }
+                val cancelPinBtn = createCinemaButton("Abbrechen", primary = false) { pinDialog.dismiss() }
+                pinWrap.addView(guardPinInput, btnLp(0))
+                pinWrap.addView(confirmPinBtn, btnLp(dp(10)))
+                pinWrap.addView(cancelPinBtn, btnLp(dp(6)))
+                pinDialog.setView(pinWrap)
+                pinDialog.window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+                pinDialog.show()
+                configureResponsiveDialogWindow(pinDialog)
+                guardPinInput.requestFocus()
+            }
+        }
+    }
+
     fun rebuildProfileList() {
         listContainer.removeAllViews()
         val profiles = HouseholdProfileStore.listProfiles(this)
@@ -828,13 +923,25 @@ internal fun MainActivity.openNativeProfilesAndFskDialog() {
                 badgeText = badge,
                 primary = isAct
             ) {
-                val switched = HouseholdProfileStore.setActiveProfileId(this, p.id)
-                if (switched != null) {
-                    lastPlayedProfileId = switched.id
-                    refreshStatusBarPills()
-                    notifyWebViewNativeStatusChanged()
-                    Toast.makeText(this, "Profil gewechselt: ${switched.avatarEmoji} ${switched.name}", Toast.LENGTH_SHORT).show()
-                    rebuildProfileList()
+                val currentProfiles = HouseholdProfileStore.listProfiles(this)
+                val currentActive = HouseholdProfileStore.getActiveProfile(this)
+                val currentPinUnlocked = HouseholdProfileStore.isActivePinUnlocked(this)
+                val decision = HouseholdProfileStore.evaluateProfileSwitchGuard(
+                    profiles = currentProfiles,
+                    activeProfile = currentActive,
+                    targetProfile = p,
+                    isActivePinUnlocked = currentPinUnlocked,
+                    guestExpiresAtMs = HouseholdProfileStore.getGuestExpiresAtMs(this)
+                )
+                enforceProfileGuard(decision, "Profilwechsel zu «${p.name}»") {
+                    val switched = HouseholdProfileStore.setActiveProfileId(this, p.id)
+                    if (switched != null) {
+                        lastPlayedProfileId = switched.id
+                        refreshStatusBarPills()
+                        notifyWebViewNativeStatusChanged()
+                        Toast.makeText(this, "Profil gewechselt: ${switched.avatarEmoji} ${switched.name}", Toast.LENGTH_SHORT).show()
+                        rebuildProfileList()
+                    }
                 }
             }
             listContainer.addView(card, btnLp(dp(6)))
@@ -854,7 +961,16 @@ internal fun MainActivity.openNativeProfilesAndFskDialog() {
             }
             val unlockBtn = createCinemaButton("🔓 FSK-PIN prüfen & 30 Min. entsperren", primary = true) {
                 val pin = pinInput.text?.toString().orEmpty()
-                val check = HouseholdProfileStore.verifyAndUnlockActivePin(this, pin)
+                val check = try {
+                    HouseholdProfileStore.verifyAndUnlockActivePin(this, pin)
+                } catch (_e: NoSuchAlgorithmException) {
+                    Toast.makeText(
+                        this,
+                        "FSK-PIN-Prüfung auf diesem Gerät nicht verfügbar (Krypto-Algorithmus fehlt).",
+                        Toast.LENGTH_LONG
+                    ).show()
+                    return@createCinemaButton
+                }
                 if (check.success) {
                     pinInput.setText("")
                     refreshStatusBarPills()
@@ -924,23 +1040,34 @@ internal fun MainActivity.openNativeProfilesAndFskDialog() {
             Toast.makeText(this, "Die FSK-PIN muss genau 4 Ziffern haben.", Toast.LENGTH_SHORT).show()
             return@createCinemaButton
         }
-        val res = HouseholdProfileStore.upsertProfile(
-            context = this,
-            id = safeId,
-            name = rawName,
-            avatarEmoji = if (fskVal <= 12) "🧒" else "👤",
-            maxFskAge = fskVal,
-            newPinOrNull = pinVal.ifEmpty { null }
+        val currentProfiles = HouseholdProfileStore.listProfiles(this)
+        val currentActive = HouseholdProfileStore.getActiveProfile(this)
+        val currentPinUnlocked = HouseholdProfileStore.isActivePinUnlocked(this)
+        val editDecision = HouseholdProfileStore.evaluateProfileEditGuard(
+            profiles = currentProfiles,
+            activeProfile = currentActive,
+            targetProfileId = safeId,
+            isActivePinUnlocked = currentPinUnlocked
         )
-        if (res.isSuccess) {
-            nameIn.setText("")
-            newPinIn.setText("")
-            refreshStatusBarPills()
-            notifyWebViewNativeStatusChanged()
-            Toast.makeText(this, "Profil «$rawName» (FSK $fskVal) gespeichert ✓", Toast.LENGTH_SHORT).show()
-            rebuildProfileList()
-        } else {
-            Toast.makeText(this, res.exceptionOrNull()?.localizedMessage ?: "Fehler", Toast.LENGTH_LONG).show()
+        enforceProfileGuard(editDecision, "Profil-/FSK-/PIN-Bearbeitung") {
+            val res = HouseholdProfileStore.upsertProfile(
+                context = this,
+                id = safeId,
+                name = rawName,
+                avatarEmoji = if (fskVal <= 12) "🧒" else "👤",
+                maxFskAge = fskVal,
+                newPinOrNull = pinVal.ifEmpty { null }
+            )
+            if (res.isSuccess) {
+                nameIn.setText("")
+                newPinIn.setText("")
+                refreshStatusBarPills()
+                notifyWebViewNativeStatusChanged()
+                Toast.makeText(this, "Profil «$rawName» (FSK $fskVal) gespeichert ✓", Toast.LENGTH_SHORT).show()
+                rebuildProfileList()
+            } else {
+                Toast.makeText(this, res.exceptionOrNull()?.localizedMessage ?: "Fehler", Toast.LENGTH_LONG).show()
+            }
         }
     }
     container.addView(nameIn, btnLp(dp(4)))
@@ -949,15 +1076,24 @@ internal fun MainActivity.openNativeProfilesAndFskDialog() {
     container.addView(saveProfileBtn, btnLp(dp(8)))
 
     val guestBtn = createCinemaButton("🎟️ Gast-Modus aktivieren (24h · FSK 16 · Lese-Schutz)", primary = false) {
-        HouseholdProfileStore.activateLocalGuestMode(
-            context = this,
-            label = "Gast (24h)",
-            expiresAtMs = System.currentTimeMillis() + 24L * 3600L * 1000L
-        )
-        refreshStatusBarPills()
-        notifyWebViewNativeStatusChanged()
-        Toast.makeText(this, "Gast-Modus aktiviert (FSK 16, kein Zugriff auf Merkliste/Keys) ✓", Toast.LENGTH_LONG).show()
-        rebuildProfileList()
+        val currentActive = HouseholdProfileStore.getActiveProfile(this)
+        val currentPinUnlocked = HouseholdProfileStore.isActivePinUnlocked(this)
+        val guestDecision = if (currentActive.hasPin && !currentPinUnlocked && currentActive.maxFskAge < 16) {
+            HouseholdProfileStore.ProfileGuardDecision.RequirePin(currentActive)
+        } else {
+            HouseholdProfileStore.ProfileGuardDecision.Allowed
+        }
+        enforceProfileGuard(guestDecision, "Gast-Modus (FSK 16)") {
+            HouseholdProfileStore.activateLocalGuestMode(
+                context = this,
+                label = "Gast (24h)",
+                expiresAtMs = System.currentTimeMillis() + 24L * 3600L * 1000L
+            )
+            refreshStatusBarPills()
+            notifyWebViewNativeStatusChanged()
+            Toast.makeText(this, "Gast-Modus aktiviert (FSK 16, kein Zugriff auf Merkliste/Keys) ✓", Toast.LENGTH_LONG).show()
+            rebuildProfileList()
+        }
     }
     container.addView(guestBtn, btnLp(dp(10)))
 

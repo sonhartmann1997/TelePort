@@ -71,7 +71,6 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
@@ -3729,37 +3728,56 @@ class MainActivity : Activity() {
                 .put("key_version", keyVersion)
                 .put("encrypted_wish_b64u", encryptedWishB64u)
                 .toString()
-            return try {
-                val resp = kotlinx.coroutines.runBlocking(Dispatchers.IO) {
-                    authClient.executeAuthenticatedRequestWithAutoRetry(
+            activityScope.launch(Dispatchers.IO) {
+                val resultJson = try {
+                    val resp = authClient.executeAuthenticatedRequestWithAutoRetry(
                         method = "POST",
                         path = "/api/wishes",
                         bodyJson = reqBody,
                         serverUrl = origin
                     )
-                }
-                val parsed = resp.json ?: resp.bodyText.takeIf { it.isNotBlank() }?.let {
-                    try { JSONObject(it) } catch (_e: Exception) { null }
-                }
-                if (resp.isSuccessful && (parsed == null || parsed.optBoolean("ok", true))) {
-                    JSONObject()
-                        .put("ok", true)
-                        .put("wish_id", wishId)
-                        .put("key_version", keyVersion)
-                        .toString()
-                } else {
+                    val parsed = resp.json ?: resp.bodyText.takeIf { it.isNotBlank() }?.let {
+                        try { JSONObject(it) } catch (_e: Exception) { null }
+                    }
+                    if (resp.isSuccessful && (parsed == null || parsed.optBoolean("ok", true))) {
+                        JSONObject()
+                            .put("ok", true)
+                            .put("wish_id", wishId)
+                            .put("key_version", keyVersion)
+                    } else {
+                        JSONObject()
+                            .put("ok", false)
+                            .put("wish_id", wishId)
+                            .put("httpStatus", resp.statusCode)
+                            .put("error", parsed?.optString("error", "HTTP_${resp.statusCode}") ?: "HTTP_${resp.statusCode}")
+                    }
+                } catch (e: Exception) {
                     JSONObject()
                         .put("ok", false)
-                        .put("httpStatus", resp.statusCode)
-                        .put("error", parsed?.optString("error", "HTTP_${resp.statusCode}") ?: "HTTP_${resp.statusCode}")
-                        .toString()
+                        .put("wish_id", wishId)
+                        .put("error", e.message ?: "WISH_SUBMIT_FAILED")
                 }
-            } catch (e: Exception) {
-                JSONObject()
-                    .put("ok", false)
-                    .put("error", e.message ?: "WISH_SUBMIT_FAILED")
-                    .toString()
+                val safeResultJson = escapeJsonForJs(resultJson.toString())
+                withContext(Dispatchers.Main) {
+                    evaluateJsOnTrustedOrigin(
+                        "if(typeof window.__tpOnNativeWishResult==='function'){window.__tpOnNativeWishResult($safeResultJson);}"
+                    )
+                    if (!resultJson.optBoolean("ok", false) && !isFinishing && !isDestroyed) {
+                        val errMsg = resultJson.optString("error", "WISH_SUBMIT_FAILED")
+                        Toast.makeText(
+                            this@MainActivity,
+                            "Wunsch konnte nicht gesendet werden ($errMsg).",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    }
+                }
             }
+            return JSONObject()
+                .put("ok", true)
+                .put("async", true)
+                .put("wish_id", wishId)
+                .put("key_version", keyVersion)
+                .toString()
         }
 
         @JavascriptInterface

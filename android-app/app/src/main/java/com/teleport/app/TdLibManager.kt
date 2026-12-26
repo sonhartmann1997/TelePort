@@ -116,6 +116,8 @@ class TdLibManager private constructor(
         private const val DEFAULT_TAG_AWAIT_TIMEOUT_MS = 3_500L
         private const val DEFAULT_RPC_TIMEOUT_MS = 20_000L
         private const val STALE_CACHE_FILE_MAX_AGE_MS = 15 * 60 * 1000L // 15 minutes
+        internal const val ORPHAN_UPLOAD_STAGING_MAX_AGE_MS = 24L * 60L * 60L * 1000L // 24 hours
+        internal const val UNSOLICITED_FLOOD_WAIT_METHOD = "update_err"
         const val BOT_API_MSG_ID_SHIFT = 20
         val PROPAGATION_RETRY_DELAYS_MS = longArrayOf(250L, 600L, 1200L)
 
@@ -237,6 +239,180 @@ class TdLibManager private constructor(
             val globalUntil = floodWaitMap[GLOBAL_FLOOD_WAIT_KEY] ?: 0L
             val effectiveUntil = maxOf(methodUntil, globalUntil)
             return maxOf(0L, effectiveUntil - nowMs)
+        }
+
+        internal fun resolveGlobalErrorFloodWaitKey(message: String): String {
+            val lower = message.lowercase(Locale.ROOT)
+            return when {
+                lower.contains("sendmessage") || lower.contains("send_message") -> "sendMessage"
+                lower.contains("searchpublicchat") || lower.contains("resolveusername") -> "SearchPublicChat"
+                lower.contains("downloadfile") -> "DownloadFile"
+                lower.contains("getchathistory") -> "GetChatHistory"
+                lower.contains("auth") || lower.contains("sendcode") || lower.contains("phone") -> "SetAuthenticationPhoneNumber"
+                else -> UNSOLICITED_FLOOD_WAIT_METHOD
+            }
+        }
+
+        internal fun recordFloodWaitIntoMap(
+            floodWaitMap: ConcurrentHashMap<String, Long>,
+            methodKey: String,
+            code: Int,
+            message: String,
+            nowMs: Long = System.currentTimeMillis()
+        ): Long {
+            val match = FLOOD_WAIT_REGEX.find(message)
+            if (code != 429 && match == null) return 0L
+
+            val rawSeconds = match?.groupValues?.getOrNull(1)?.toLongOrNull() ?: 5L
+            val bufferedSeconds = maxOf(1L, ceil(rawSeconds.toDouble() * 1.20).toLong())
+            val unblockAtMs = nowMs + (bufferedSeconds * 1000L)
+
+            floodWaitMap[methodKey] = unblockAtMs
+            return unblockAtMs
+        }
+
+        internal fun isDatabaseBrokenError(code: Int, message: String): Boolean {
+            val msg = message.trim().uppercase(Locale.ROOT)
+            if (msg.isEmpty()) return false
+            if (msg.contains("DATABASE_BROKEN")) return true
+
+            val isTransientStorageOrLockError =
+                msg.contains("LOCK") ||
+                    msg.contains("BUSY") ||
+                    msg.contains("DISK FULL") ||
+                    msg.contains("DISK_FULL") ||
+                    msg.contains("DISK IS FULL") ||
+                    msg.contains("NO SPACE") ||
+                    msg.contains("ENOSPC") ||
+                    msg.contains("EDQUOT") ||
+                    msg.contains("TIMEOUT") ||
+                    msg.contains("TIMED OUT") ||
+                    msg.contains("READONLY") ||
+                    msg.contains("READ-ONLY") ||
+                    msg.contains("PERMISSION")
+            if (isTransientStorageOrLockError) return false
+
+            return msg.contains("DATABASE_CORRUPT") ||
+                msg.contains("DATABASE IS CORRUPT") ||
+                msg.contains("DATABASE DISK IMAGE IS MALFORMED") ||
+                msg.contains("SQLITE_CORRUPT") ||
+                msg.contains("SQLITE_NOTADB") ||
+                msg.contains("FILE IS NOT A DATABASE") ||
+                msg.contains("FILE IS ENCRYPTED OR IS NOT A DATABASE") ||
+                (msg.contains("BINLOG") && (
+                    msg.contains("CORRUPT") ||
+                        msg.contains("BROKEN") ||
+                        msg.contains("MALFORMED") ||
+                        msg.contains("WRONG KEY") ||
+                        msg.contains("INVALID")
+                    ))
+        }
+
+        internal fun sweepOrphanUploadStagingDirectories(
+            stagingRoot: File,
+            checkpointDir: File?,
+            nowMs: Long = System.currentTimeMillis(),
+            maxAgeMs: Long = ORPHAN_UPLOAD_STAGING_MAX_AGE_MS,
+            isActivePath: (File) -> Boolean = { false }
+        ): Int {
+            if (!stagingRoot.exists() || !stagingRoot.isDirectory) return 0
+            val canonicalRoot = try {
+                stagingRoot.canonicalFile
+            } catch (_e: Exception) {
+                return 0
+            }
+            val children = canonicalRoot.listFiles() ?: return 0
+            var deletedCount = 0
+
+            fun hasCheckpointForJob(safeJobId: String): Boolean {
+                val cpDir = checkpointDir ?: return false
+                if (!cpDir.exists() || !cpDir.isDirectory) return false
+                return File(cpDir, "cp_${safeJobId}.enc").exists() ||
+                    File(cpDir, "cp_${safeJobId}.enc.tmp").exists()
+            }
+
+            fun hasAnyCheckpoint(): Boolean {
+                val cpDir = checkpointDir ?: return false
+                if (!cpDir.exists() || !cpDir.isDirectory) return false
+                return cpDir.listFiles()?.any {
+                    it.isFile && it.name.startsWith("cp_") &&
+                        (it.name.endsWith(".enc") || it.name.endsWith(".enc.tmp"))
+                } == true
+            }
+
+            fun latestModifiedAndActiveCheck(dir: File): Pair<Long, Boolean> {
+                var latest = dir.lastModified()
+                if (isActivePath(dir)) return Pair(latest, true)
+                val stack = ArrayDeque<File>()
+                stack.add(dir)
+                while (stack.isNotEmpty()) {
+                    val current = stack.removeLast()
+                    val sub = current.listFiles() ?: continue
+                    for (entry in sub) {
+                        if (isActivePath(entry)) {
+                            return Pair(latest, true)
+                        }
+                        val lm = entry.lastModified()
+                        if (lm > latest) latest = lm
+                        if (entry.isDirectory) {
+                            stack.add(entry)
+                        }
+                    }
+                }
+                return Pair(latest, false)
+            }
+
+            fun countFiles(file: File): Int {
+                if (file.isFile) return 1
+                var count = 0
+                val stack = ArrayDeque<File>()
+                stack.add(file)
+                while (stack.isNotEmpty()) {
+                    val cur = stack.removeLast()
+                    val sub = cur.listFiles() ?: continue
+                    for (entry in sub) {
+                        if (entry.isFile) count++
+                        else if (entry.isDirectory) stack.add(entry)
+                    }
+                }
+                return count.coerceAtLeast(1)
+            }
+
+            for (child in children) {
+                val canonicalChild = try {
+                    child.canonicalFile
+                } catch (_e: Exception) {
+                    continue
+                }
+                if (canonicalChild.parentFile != canonicalRoot) continue
+
+                if (canonicalChild.isDirectory) {
+                    val jobIdName = canonicalChild.name
+                    if (hasCheckpointForJob(jobIdName)) {
+                        continue
+                    }
+                    val (latestModMs, hasActive) = latestModifiedAndActiveCheck(canonicalChild)
+                    if (hasActive) {
+                        continue
+                    }
+                    if (nowMs - latestModMs >= maxAgeMs) {
+                        val fileCount = countFiles(canonicalChild)
+                        if (canonicalChild.deleteRecursively()) {
+                            deletedCount += fileCount
+                        }
+                    }
+                } else if (canonicalChild.isFile) {
+                    if (isActivePath(canonicalChild) || hasAnyCheckpoint()) {
+                        continue
+                    }
+                    if (nowMs - canonicalChild.lastModified() >= maxAgeMs) {
+                        if (canonicalChild.delete()) {
+                            deletedCount++
+                        }
+                    }
+                }
+            }
+            return deletedCount
         }
 
         @Volatile
@@ -2478,10 +2654,7 @@ class TdLibManager private constructor(
     }
 
     private fun isDatabaseBrokenError(code: Int, message: String): Boolean {
-        val msg = message.uppercase(Locale.ROOT)
-        return msg.contains("DATABASE_BROKEN") ||
-            msg.contains("BINLOG") && (msg.contains("CORRUPT") || msg.contains("BROKEN") || msg.contains("FAILED")) ||
-            (code == 500 && msg.contains("DATABASE"))
+        return Companion.isDatabaseBrokenError(code, message)
     }
 
     /**
@@ -2600,8 +2773,10 @@ class TdLibManager private constructor(
     }
 
     private fun handleGlobalTdLibError(error: TdApi.Error) {
-        RecordFloodWaitIfApplicable("global", error.code, error.message.orEmpty())
-        if (isDatabaseBrokenError(error.code, error.message.orEmpty())) {
+        val msg = error.message.orEmpty()
+        val floodKey = resolveGlobalErrorFloodWaitKey(msg)
+        RecordFloodWaitIfApplicable(floodKey, error.code, msg)
+        if (isDatabaseBrokenError(error.code, msg)) {
             scope.launch {
                 recoverFromBrokenDatabaseAndRestart()
             }
@@ -2794,15 +2969,15 @@ class TdLibManager private constructor(
      * applies a **+20% safety buffer** (`ceil(seconds * 1.20)`), and persists the unlock timestamp.
      */
     private fun RecordFloodWaitIfApplicable(methodKey: String, code: Int, message: String): Long {
-        val match = FLOOD_WAIT_REGEX.find(message)
-        if (code != 429 && match == null) return 0L
-
-        val rawSeconds = match?.groupValues?.getOrNull(1)?.toLongOrNull() ?: 5L
-        val bufferedSeconds = maxOf(1L, ceil(rawSeconds.toDouble() * 1.20).toLong())
-        val unblockAtMs = System.currentTimeMillis() + (bufferedSeconds * 1000L)
-
-        floodWaitMap[methodKey] = unblockAtMs
-        persistFloodWaits()
+        val unblockAtMs = recordFloodWaitIntoMap(
+            floodWaitMap = floodWaitMap,
+            methodKey = methodKey,
+            code = code,
+            message = message
+        )
+        if (unblockAtMs > 0L) {
+            persistFloodWaits()
+        }
         return unblockAtMs
     }
 
@@ -2898,6 +3073,18 @@ class TdLibManager private constructor(
 
         try {
             sweepDirectory(rootDir)
+        } catch (_e: Exception) {
+        }
+        try {
+            val stagingRoot = File(rootDir, TdLibSinglePassUploader.STAGING_SUBDIR_NAME)
+            val checkpointDir = File(appContext.noBackupFilesDir, TdLibSinglePassUploader.CHECKPOINT_DIR_NAME)
+            deletedCount += sweepOrphanUploadStagingDirectories(
+                stagingRoot = stagingRoot,
+                checkpointDir = checkpointDir,
+                nowMs = now,
+                maxAgeMs = ORPHAN_UPLOAD_STAGING_MAX_AGE_MS,
+                isActivePath = { f -> isActiveUploadStagingPath(f) }
+            )
         } catch (_e: Exception) {
         }
         return deletedCount

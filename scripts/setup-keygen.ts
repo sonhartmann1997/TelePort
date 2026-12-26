@@ -81,13 +81,57 @@ export interface GenerateVaultResult {
   overwroteExisting: boolean;
 }
 
-function writeSecretFile0600(filePath: string, content: string): void {
-  fs.mkdirSync(path.dirname(filePath), { recursive: true, mode: 0o700 });
-  const tmpPath = `${filePath}.tmp`;
-  fs.writeFileSync(tmpPath, content, { encoding: 'utf8', mode: 0o600 });
-  fs.chmodSync(tmpPath, 0o600);
-  fs.renameSync(tmpPath, filePath);
-  fs.chmodSync(filePath, 0o600);
+function createExclusiveTempPath(targetPath: string, suffix = 'tmp'): string {
+  const resolved = path.resolve(targetPath);
+  const dir = path.dirname(resolved);
+  const base = path.basename(resolved);
+  return path.join(dir, `.${base}.${suffix}.${process.pid}.${crypto.randomBytes(8).toString('hex')}`);
+}
+
+function writeExclusiveFile0600(filePath: string, content: string | Buffer): void {
+  const flags =
+    fs.constants.O_WRONLY |
+    fs.constants.O_CREAT |
+    fs.constants.O_EXCL |
+    (fs.constants.O_NOFOLLOW ?? 0);
+  let fd: number | null = null;
+  try {
+    fd = fs.openSync(filePath, flags, 0o600);
+    if (typeof content === 'string') {
+      fs.writeFileSync(fd, content, { encoding: 'utf8' });
+    } else {
+      fs.writeFileSync(fd, content);
+    }
+    fs.fchmodSync(fd, 0o600);
+    fs.closeSync(fd);
+    fd = null;
+  } catch (err) {
+    if (fd !== null) {
+      try {
+        fs.closeSync(fd);
+      } catch {}
+    }
+    try {
+      fs.unlinkSync(filePath);
+    } catch {}
+    throw err;
+  }
+}
+
+function writeSecretFile0600(filePath: string, content: string | Buffer): void {
+  const resolved = path.resolve(filePath);
+  fs.mkdirSync(path.dirname(resolved), { recursive: true, mode: 0o700 });
+  const tmpPath = createExclusiveTempPath(resolved, 'tmp');
+  try {
+    writeExclusiveFile0600(tmpPath, content);
+    fs.renameSync(tmpPath, resolved);
+    fs.chmodSync(resolved, 0o600);
+  } catch (err) {
+    try {
+      fs.unlinkSync(tmpPath);
+    } catch {}
+    throw err;
+  }
 }
 
 export async function generateInitialVault(
@@ -457,9 +501,31 @@ export function exportEncryptedVaultBackup(
   const includedFiles: string[] = [];
   for (const name of VAULT_BACKUP_FILES) {
     const full = path.join(resolvedVault, name);
-    if (fs.existsSync(full) && fs.statSync(full).isFile()) {
-      filesMap[name] = fs.readFileSync(full).toString('base64');
+    let st: fs.Stats;
+    try {
+      st = fs.lstatSync(full);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') continue;
+      throw err;
+    }
+    if (st.isSymbolicLink() || !st.isFile()) {
+      continue;
+    }
+    const openFlags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0);
+    const fd = fs.openSync(full, openFlags);
+    let fileBuf: Buffer;
+    try {
+      const fstat = fs.fstatSync(fd);
+      if (!fstat.isFile()) continue;
+      fileBuf = fs.readFileSync(fd);
+    } finally {
+      fs.closeSync(fd);
+    }
+    try {
+      filesMap[name] = fileBuf.toString('base64');
       includedFiles.push(name);
+    } finally {
+      fileBuf.fill(0);
     }
   }
   if (includedFiles.length === 0) {
@@ -481,9 +547,14 @@ export function exportEncryptedVaultBackup(
       }),
       'utf8'
     );
-    const ciphertext = Buffer.concat([cipher.update(plaintext), cipher.final()]);
-    const tag = cipher.getAuthTag();
-    plaintext.fill(0);
+    let ciphertext: Buffer;
+    let tag: Buffer;
+    try {
+      ciphertext = Buffer.concat([cipher.update(plaintext), cipher.final()]);
+      tag = cipher.getAuthTag();
+    } finally {
+      plaintext.fill(0);
+    }
 
     const envelope = {
       format: 'teleport-vault-backup-v1',
@@ -573,48 +644,194 @@ export function restoreEncryptedVaultBackup(
     } catch {
       throw new Error('VAULT_BACKUP_DECRYPT_FAILED: Wrong passphrase or corrupted backup file.');
     }
-    const payload = JSON.parse(plaintext.toString('utf8')) as { files?: Record<string, string> };
-    plaintext.fill(0);
+    let payload: { files?: Record<string, string> };
+    try {
+      payload = JSON.parse(plaintext.toString('utf8')) as { files?: Record<string, string> };
+    } finally {
+      plaintext.fill(0);
+    }
 
+    if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+      throw new Error('VAULT_BACKUP_INVALID_PAYLOAD');
+    }
     const files = payload.files ?? {};
+    if (!files || typeof files !== 'object' || Array.isArray(files)) {
+      throw new Error('VAULT_BACKUP_INVALID_PAYLOAD');
+    }
     const resolvedOut = path.resolve(outVaultDir);
+
+    // Pre-check output directory itself (must not be a regular file or symlink to non-directory)
+    try {
+      const outStat = fs.lstatSync(resolvedOut);
+      if (!outStat.isDirectory()) {
+        throw new Error(`VAULT_TARGET_NOT_DIRECTORY: '${resolvedOut}' exists and is not a directory.`);
+      }
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') throw err;
+    }
 
     // Pre-check ALL target file conflicts & types BEFORE creating directory or writing the first file
     const allowedSet = new Set(VAULT_BACKUP_FILES);
-    const pendingRestores: Array<{ name: string; target: string; b64: string }> = [];
+    const pendingRestores: Array<{
+      name: string;
+      target: string;
+      b64: string;
+      existingKind: 'none' | 'file' | 'symlink';
+      existingMode: number | null;
+      existingLinkTarget: string | null;
+    }> = [];
     for (const [name, b64] of Object.entries(files)) {
       if (!allowedSet.has(name)) continue;
       if (typeof b64 !== 'string') {
         throw new Error(`VAULT_BACKUP_INVALID_FILE_DATA: '${name}'`);
       }
       const target = path.join(resolvedOut, name);
-      if (fs.existsSync(target) && !forceOverwrite) {
-        throw new Error(`VAULT_FILE_EXISTS: '${target}' already exists. Pass --force to overwrite.`);
+      let existingKind: 'none' | 'file' | 'symlink' = 'none';
+      let existingMode: number | null = null;
+      let existingLinkTarget: string | null = null;
+      try {
+        const targetStat = fs.lstatSync(target);
+        if (targetStat.isDirectory()) {
+          throw new Error(
+            `VAULT_TARGET_IS_DIRECTORY: '${target}' is a directory and cannot be overwritten by restore.`
+          );
+        }
+        if (!forceOverwrite) {
+          throw new Error(`VAULT_FILE_EXISTS: '${target}' already exists. Pass --force to overwrite.`);
+        }
+        if (targetStat.isSymbolicLink()) {
+          existingKind = 'symlink';
+          existingLinkTarget = fs.readlinkSync(target);
+        } else if (targetStat.isFile()) {
+          existingKind = 'file';
+          existingMode = targetStat.mode & 0o777;
+        } else {
+          throw new Error(`VAULT_TARGET_UNSUPPORTED_TYPE: '${target}' cannot be overwritten.`);
+        }
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') throw err;
       }
-      pendingRestores.push({ name, target, b64 });
+      pendingRestores.push({ name, target, b64, existingKind, existingMode, existingLinkTarget });
     }
 
     fs.mkdirSync(resolvedOut, { recursive: true, mode: 0o700 });
-    const restoredFiles: string[] = [];
-    for (const { name, target, b64 } of pendingRestores) {
-      const raw = Buffer.from(b64, 'base64');
-      const tmp = `${target}.tmp`;
-      try {
-        fs.writeFileSync(tmp, raw, { mode: 0o600 });
-        fs.chmodSync(tmp, 0o600);
-        fs.renameSync(tmp, target);
-        fs.chmodSync(target, 0o600);
-        restoredFiles.push(name);
-      } finally {
-        raw.fill(0);
-      }
-    }
 
-    return {
-      vaultDir: resolvedOut,
-      restoredCount: restoredFiles.length,
-      restoredFiles,
-    };
+    const staged: Array<{
+      name: string;
+      target: string;
+      tmpPath: string;
+      backupPath: string | null;
+      existingKind: 'none' | 'file' | 'symlink';
+      existingMode: number | null;
+      existingLinkTarget: string | null;
+      committed: boolean;
+    }> = [];
+
+    try {
+      // Phase 1: Create 0600 rollback backups of existing regular files and stage ALL new files with O_EXCL
+      for (const entry of pendingRestores) {
+        let backupPath: string | null = null;
+        if (entry.existingKind === 'file') {
+          backupPath = createExclusiveTempPath(entry.target, 'bak');
+          const openFlags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0);
+          const fd = fs.openSync(entry.target, openFlags);
+          let existingBuf: Buffer;
+          try {
+            existingBuf = fs.readFileSync(fd);
+          } finally {
+            fs.closeSync(fd);
+          }
+          try {
+            writeExclusiveFile0600(backupPath, existingBuf);
+          } finally {
+            existingBuf.fill(0);
+          }
+        }
+
+        const tmpPath = createExclusiveTempPath(entry.target, 'tmp');
+        const raw = Buffer.from(entry.b64, 'base64');
+        try {
+          writeExclusiveFile0600(tmpPath, raw);
+        } catch (stageErr) {
+          if (backupPath) {
+            try {
+              fs.unlinkSync(backupPath);
+            } catch {}
+          }
+          throw stageErr;
+        } finally {
+          raw.fill(0);
+        }
+
+        staged.push({
+          name: entry.name,
+          target: entry.target,
+          tmpPath,
+          backupPath,
+          existingKind: entry.existingKind,
+          existingMode: entry.existingMode,
+          existingLinkTarget: entry.existingLinkTarget,
+          committed: false,
+        });
+      }
+
+      // Phase 2: Atomically commit every staged file into place
+      const restoredFiles: string[] = [];
+      for (const item of staged) {
+        fs.renameSync(item.tmpPath, item.target);
+        item.committed = true;
+        fs.chmodSync(item.target, 0o600);
+        restoredFiles.push(item.name);
+      }
+
+      // Phase 3: Remove rollback backup copies after full multi-file commit succeeded
+      for (const item of staged) {
+        if (item.backupPath) {
+          try {
+            fs.unlinkSync(item.backupPath);
+          } catch {}
+        }
+      }
+
+      return {
+        vaultDir: resolvedOut,
+        restoredCount: restoredFiles.length,
+        restoredFiles,
+      };
+    } catch (restoreErr) {
+      // Roll back committed files in reverse order & clean up any remaining .tmp / .bak files
+      for (let i = staged.length - 1; i >= 0; i--) {
+        const item = staged[i];
+        if (!item.committed) {
+          try {
+            fs.unlinkSync(item.tmpPath);
+          } catch {}
+        } else {
+          try {
+            if (item.existingKind === 'file' && item.backupPath) {
+              fs.renameSync(item.backupPath, item.target);
+              item.backupPath = null;
+              fs.chmodSync(item.target, item.existingMode ?? 0o600);
+            } else if (item.existingKind === 'symlink' && item.existingLinkTarget !== null) {
+              try {
+                fs.unlinkSync(item.target);
+              } catch {}
+              fs.symlinkSync(item.existingLinkTarget, item.target);
+            } else if (item.existingKind === 'none') {
+              fs.unlinkSync(item.target);
+            }
+          } catch {
+            // Best-effort rollback for remaining files
+          }
+        }
+        if (item.backupPath) {
+          try {
+            fs.unlinkSync(item.backupPath);
+          } catch {}
+        }
+      }
+      throw restoreErr;
+    }
   } finally {
     key.fill(0);
   }

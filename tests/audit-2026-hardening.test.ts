@@ -11,10 +11,21 @@ import {
   loadUserPskStore,
   persistTrustedUserPskIfAbsent,
   planKeyringEpochRotation,
+  publishClubCardPairWithRollback,
+  resolveDeliveryBotToken,
   resolveOrCreateTrustedUserPsk,
   saveUserPskStore,
+  validateAndParseShamirBundle,
+  writeShamirRecoveredVaultFiles,
   type VerifiedDirectoryDevice,
 } from '../scripts/admin-ops';
+import { mergeCatalogFiles } from '../scripts/merge-catalog-sources';
+import {
+  exportEncryptedVaultBackup,
+  generateInitialVault,
+  restoreEncryptedVaultBackup,
+} from '../scripts/setup-keygen';
+import { splitSecretShamirGf256 } from '../src/crypto/teleport-v15-recovery';
 import {
   bytesToBase64Url,
   bytesToHex,
@@ -2437,7 +2448,8 @@ assert rejected, "Invalid env variable name must be rejected"
         lanP2pKt.includes('const val MAX_SEEN_NONCES = 2048') &&
         lanP2pKt.includes('if (seenNonces.size >= MAX_SEEN_NONCES) return null') &&
         lanP2pKt.includes('seenNonces.clear()') &&
-        lanP2pKt.includes('isPrivateRfc1918Ipv4(remoteIp)'),
+        (lanP2pKt.includes('isPrivateRfc1918Ipv4(remoteIp)') ||
+          lanP2pKt.includes('isPrivateRfc1918Ipv4(remoteAddr.hostAddress.orEmpty())')),
       'LanDirectP2pServer.kt must bound concurrent clients and seenNonces, clear nonces on stop, and enforce private/loopback peers'
     );
 
@@ -2828,7 +2840,443 @@ assert rejected_tbl, "_query_d1_table_row_count must enforce strict table allowl
   }
   console.log('[PASS] 28. Remote-D1 v2 migration fallback hardening (fail-closed None, *_v2 recovery, 0600 SQL, pre-DROP verify, rc_m==0 verify) verified');
 
-  console.log('ALL_AUDIT_2026_HARDENING_TESTS_PASSED (28/28)');
+  // 29. setup-keygen.ts hardening: random O_EXCL 0600 .tmp, lstatSync symlink skip on export, try/finally plaintext.fill(0), dir checks & multi-file restore rollback
+  {
+    const setupKeygenSrc = fs.readFileSync(path.join(REPO_ROOT, 'scripts', 'setup-keygen.ts'), 'utf8');
+    assert.ok(setupKeygenSrc.includes('fs.constants.O_EXCL'), 'setup-keygen.ts must create temp files with O_EXCL');
+    assert.ok(setupKeygenSrc.includes('fs.lstatSync('), 'setup-keygen.ts must use lstatSync instead of statSync');
+    assert.ok(
+      !setupKeygenSrc.includes('`${filePath}.tmp`') && !setupKeygenSrc.includes('`${target}.tmp`'),
+      'setup-keygen.ts must not use predictable .tmp filenames'
+    );
+    assert.match(
+      setupKeygenSrc,
+      /try\s*\{\s*payload\s*=\s*JSON\.parse\(plaintext\.toString\('utf8'\)\)[\s\S]*?\}\s*finally\s*\{\s*plaintext\.fill\(0\);/,
+      'restoreEncryptedVaultBackup must zeroize plaintext buffer in try/finally around JSON.parse'
+    );
+
+    const tmp29 = fs.mkdtempSync(path.join(os.tmpdir(), 'tp-audit29-keygen-'));
+    try {
+      const vaultSrc = path.join(tmp29, 'vault-src');
+      await generateInitialVault(vaultSrc, true);
+
+      // 29a. Symlink inside vault MUST NOT be followed/exported
+      const outsideSecret = path.join(tmp29, 'outside-secret.txt');
+      fs.writeFileSync(outsideSecret, 'TOP_SECRET_OUTSIDE_VAULT\n', { mode: 0o600 });
+      fs.symlinkSync(outsideSecret, path.join(vaultSrc, 'admin-contacts.json'));
+
+      const bkpFile = path.join(tmp29, 'vault.tpvault.enc');
+      const expRes = exportEncryptedVaultBackup(vaultSrc, bkpFile, 'Audit29-Passphrase!');
+      assert.equal(
+        expRes.includedFiles.includes('admin-contacts.json'),
+        false,
+        'Symlinked file inside vault must never be exported'
+      );
+
+      // 29b. Target-is-directory check MUST abort before overwriting any existing file
+      const dirCollisionVault = path.join(tmp29, 'vault-dir-collision');
+      fs.mkdirSync(dirCollisionVault, { recursive: true, mode: 0o700 });
+      const origPrivPath = path.join(dirCollisionVault, 'admin_ed25519_private.key');
+      fs.writeFileSync(origPrivPath, 'KEEP_ORIGINAL_ADMIN_PRIV\n', { mode: 0o600 });
+      fs.mkdirSync(path.join(dirCollisionVault, 'live_app_key.key'), { mode: 0o700 });
+
+      assert.throws(
+        () => restoreEncryptedVaultBackup(bkpFile, dirCollisionVault, 'Audit29-Passphrase!', true),
+        /VAULT_TARGET_IS_DIRECTORY/,
+        'Restore must abort when any target file path is a directory'
+      );
+      assert.equal(
+        fs.readFileSync(origPrivPath, 'utf8'),
+        'KEEP_ORIGINAL_ADMIN_PRIV\n',
+        'Existing files must remain untouched when target-is-directory pre-check aborts'
+      );
+
+      // Output vault path itself is a regular file -> VAULT_TARGET_NOT_DIRECTORY
+      const regularFileOut = path.join(tmp29, 'not-a-dir');
+      fs.writeFileSync(regularFileOut, 'file', { mode: 0o600 });
+      assert.throws(
+        () => restoreEncryptedVaultBackup(bkpFile, regularFileOut, 'Audit29-Passphrase!', true),
+        /VAULT_TARGET_NOT_DIRECTORY/
+      );
+
+      // 29c. Mid-restore failure MUST roll back already-committed files & remove newly-created files and temp/bak files
+      const rollbackVault = path.join(tmp29, 'vault-rollback');
+      fs.mkdirSync(rollbackVault, { recursive: true, mode: 0o700 });
+      const rbPriv = path.join(rollbackVault, 'admin_ed25519_private.key');
+      const rbLive = path.join(rollbackVault, 'live_app_key.key');
+      fs.writeFileSync(rbPriv, 'ORIGINAL_PRIV_BEFORE_RESTORE\n', { mode: 0o600 });
+      fs.writeFileSync(rbLive, 'ORIGINAL_LIVE_BEFORE_RESTORE\n', { mode: 0o600 });
+
+      const origRenameSync = fs.renameSync;
+      let commitRenameCount = 0;
+      (fs as any).renameSync = (oldPath: fs.PathLike, newPath: fs.PathLike) => {
+        if (String(oldPath).includes('.tmp.')) {
+          commitRenameCount++;
+          if (commitRenameCount === 2) {
+            throw new Error('SIMULATED_RENAME_FAILURE_ON_FILE_2');
+          }
+        }
+        return origRenameSync(oldPath, newPath);
+      };
+      try {
+        assert.throws(
+          () => restoreEncryptedVaultBackup(bkpFile, rollbackVault, 'Audit29-Passphrase!', true),
+          /SIMULATED_RENAME_FAILURE_ON_FILE_2/
+        );
+      } finally {
+        (fs as any).renameSync = origRenameSync;
+      }
+
+      assert.equal(
+        fs.readFileSync(rbPriv, 'utf8'),
+        'ORIGINAL_PRIV_BEFORE_RESTORE\n',
+        'Already-overwritten file must be restored from backup copy on rollback'
+      );
+      assert.equal(
+        fs.readFileSync(rbLive, 'utf8'),
+        'ORIGINAL_LIVE_BEFORE_RESTORE\n',
+        'Untouched existing file must stay intact on rollback'
+      );
+      assert.equal(
+        fs.existsSync(path.join(rollbackVault, 'user_psk.key')),
+        false,
+        'Newly created files must be cleaned up on rollback'
+      );
+      const leftoverEntries = fs
+        .readdirSync(rollbackVault)
+        .filter((f) => f.includes('.tmp.') || f.includes('.bak.'));
+      assert.deepEqual(leftoverEntries, [], 'No .tmp or .bak files may remain after rollback');
+    } finally {
+      fs.rmSync(tmp29, { recursive: true, force: true });
+    }
+  }
+  console.log('[PASS] 29. setup-keygen.ts O_EXCL/0600 tmp, lstatSync symlink guard, try/finally zeroize & restore rollback verified');
+
+  // 30. admin-ops.ts hardening: O_EXCL tmp, default require-telegram + --allow-unbound-browser, fallback revoke, Shamir pre-validation & --raw-token ps warning
+  {
+    const adminOpsSrc = fs.readFileSync(path.join(REPO_ROOT, 'scripts', 'admin-ops.ts'), 'utf8');
+    assert.ok(adminOpsSrc.includes('fs.constants.O_EXCL'), 'admin-ops.ts must create temp files with O_EXCL');
+    assert.ok(
+      !adminOpsSrc.includes('`${resolved}.tmp`') && !adminOpsSrc.includes('`${target}.tmp`'),
+      'admin-ops.ts must not use predictable .tmp filenames'
+    );
+    assert.ok(
+      adminOpsSrc.includes('let requireTelegramFlag = true;') &&
+        adminOpsSrc.includes("a === '--allow-unbound-browser'"),
+      'create-club-card must default --require-telegram to true and support --allow-unbound-browser'
+    );
+
+    // 30a. Fallback create failure MUST immediately revoke primaryCardId
+    const postedIds: string[] = [];
+    const revokedIds: string[] = [];
+    await assert.rejects(
+      () =>
+        publishClubCardPairWithRollback({
+          primaryCardId: 'cc_audit30_primary',
+          fallbackCardId: 'cc_audit30_primary_fb',
+          primaryBody: { card_id: 'cc_audit30_primary', require_telegram: true },
+          fallbackBody: { card_id: 'cc_audit30_primary_fb', require_telegram: true },
+          postCard: async (body) => {
+            const cid = String(body.card_id);
+            postedIds.push(cid);
+            if (cid.endsWith('_fb')) {
+              throw new Error('HTTP 500 D1_TIMEOUT');
+            }
+            return { ok: true };
+          },
+          revokeCard: async (cardId) => {
+            revokedIds.push(cardId);
+            return { ok: true };
+          },
+        }),
+      /CLUB_CARD_FALLBACK_CREATE_FAILED.*rollback=revoked/
+    );
+    assert.deepEqual(postedIds, ['cc_audit30_primary', 'cc_audit30_primary_fb']);
+    assert.deepEqual(revokedIds, ['cc_audit30_primary'], 'Primary card must be revoked immediately when fallback create fails');
+
+    // 30b. --raw-token emits clear ps warning and prefers TP_DELIVERY_BOT_TOKEN
+    const warnings1: string[] = [];
+    const tokCliOnly = resolveDeliveryBotToken('123456:CLI_SECRET', undefined, (m) => warnings1.push(m));
+    assert.equal(tokCliOnly, '123456:CLI_SECRET');
+    assert.equal(warnings1.length, 1);
+    assert.match(warnings1[0], /--raw-token.*ps.*TP_DELIVERY_BOT_TOKEN/i);
+
+    const warnings2: string[] = [];
+    const tokBoth = resolveDeliveryBotToken('123456:CLI_SECRET', '999999:ENV_SECRET', (m) => warnings2.push(m));
+    assert.equal(tokBoth, '999999:ENV_SECRET', 'TP_DELIVERY_BOT_TOKEN env var must take precedence over --raw-token');
+    assert.equal(warnings2.length, 1, 'Warning must still be emitted when --raw-token was passed on CLI');
+
+    const warnings3: string[] = [];
+    const tokEnvOnly = resolveDeliveryBotToken('', '999999:ENV_SECRET', (m) => warnings3.push(m));
+    assert.equal(tokEnvOnly, '999999:ENV_SECRET');
+    assert.equal(warnings3.length, 0, 'Env-only delivery bot token must not emit CLI ps warning');
+
+    // 30c. shamir-recover validates ALL keys/Base64/lengths BEFORE overwriting existing vault files
+    const validKeyA = bytesToBase64Url(new Uint8Array(crypto.randomBytes(32)));
+    const validKeyL = bytesToBase64Url(new Uint8Array(crypto.randomBytes(32)));
+    const validKeyP = bytesToBase64Url(new Uint8Array(crypto.randomBytes(32)));
+    const zeroKey = bytesToBase64Url(new Uint8Array(32));
+
+    assert.throws(
+      () => validateAndParseShamirBundle(utf8ToBytes(JSON.stringify({ a: 'not-valid-b64!', l: validKeyL, p: validKeyP }))),
+      /RECOVERED_KEY_INVALID_FORMAT/
+    );
+    assert.throws(
+      () => validateAndParseShamirBundle(utf8ToBytes(JSON.stringify({ a: validKeyA, l: 'short', p: validKeyP }))),
+      /RECOVERED_KEY_INVALID_FORMAT/
+    );
+    assert.throws(
+      () => validateAndParseShamirBundle(utf8ToBytes(JSON.stringify({ a: validKeyA, l: validKeyL, p: zeroKey }))),
+      /RECOVERED_KEY_ALL_ZERO/
+    );
+
+    const validatedShamir = validateAndParseShamirBundle(
+      utf8ToBytes(JSON.stringify({ a: validKeyA, l: validKeyL, p: validKeyP }))
+    );
+    assert.equal(validatedShamir.adminPrivB64u, validKeyA);
+    assert.equal(validatedShamir.adminPubB64u.length, 43);
+
+    const tmp30 = fs.mkdtempSync(path.join(os.tmpdir(), 'tp-audit30-shamir-'));
+    try {
+      const existingVault = path.join(tmp30, 'vault');
+      fs.mkdirSync(existingVault, { recursive: true, mode: 0o700 });
+      fs.writeFileSync(path.join(existingVault, 'admin_ed25519_private.key'), 'KEEP_ADMIN\n', { mode: 0o600 });
+      fs.writeFileSync(path.join(existingVault, 'live_app_key.key'), 'KEEP_LIVE\n', { mode: 0o600 });
+      fs.writeFileSync(path.join(existingVault, 'user_psk.key'), 'KEEP_PSK\n', { mode: 0o600 });
+
+      // Real CLI shamir-recover with corrupted key 'a' MUST fail WITHOUT touching any existing file!
+      const badPayload = utf8ToBytes(JSON.stringify({ a: 'BAD_KEY_NOT_32B', l: validKeyL, p: validKeyP }));
+      const badShares = await splitSecretShamirGf256(badPayload, 3, 2);
+      const sharesFile = path.join(tmp30, 'bad-shares.txt');
+      fs.writeFileSync(sharesFile, `${badShares.slice(0, 2).join('\n')}\n`, { mode: 0o600 });
+
+      let cliFailed = false;
+      try {
+        execFileSync(
+          'npx',
+          ['tsx', 'scripts/admin-ops.ts', 'shamir-recover', '--shares-file', sharesFile, '--vault-dir', existingVault],
+          { cwd: REPO_ROOT, stdio: 'pipe' }
+        );
+      } catch {
+        cliFailed = true;
+      }
+      assert.equal(cliFailed, true, 'shamir-recover CLI must fail on invalid recovered key material');
+      assert.equal(fs.readFileSync(path.join(existingVault, 'admin_ed25519_private.key'), 'utf8'), 'KEEP_ADMIN\n');
+      assert.equal(fs.readFileSync(path.join(existingVault, 'live_app_key.key'), 'utf8'), 'KEEP_LIVE\n');
+      assert.equal(fs.readFileSync(path.join(existingVault, 'user_psk.key'), 'utf8'), 'KEEP_PSK\n');
+
+      // Valid writeShamirRecoveredVaultFiles writes all 4 files with 0600 mode
+      const cleanVault = path.join(tmp30, 'vault-clean');
+      const written = writeShamirRecoveredVaultFiles(cleanVault, validatedShamir);
+      assert.deepEqual(written, [
+        'admin_ed25519_private.key',
+        'admin_ed25519_public.key',
+        'live_app_key.key',
+        'user_psk.key',
+      ]);
+      for (const f of written) {
+        assert.equal(fs.statSync(path.join(cleanVault, f)).mode & 0o777, 0o600);
+      }
+    } finally {
+      fs.rmSync(tmp30, { recursive: true, force: true });
+    }
+  }
+  console.log('[PASS] 30. admin-ops.ts O_EXCL tmp, default require-telegram, fallback revoke, Shamir pre-validation & --raw-token ps warning verified');
+
+  // 31. merge-catalog-sources.ts hardening: clean resurrection over tombstone, sourcesMap max(updated_at, deleted_at)/maxTombstoneAt, no silent nowMs for missing updated_at
+  {
+    const tmp31 = fs.mkdtempSync(path.join(os.tmpdir(), 'tp-audit31-merge-'));
+    try {
+      const fileTombstone = path.join(tmp31, 'tombstone.ndjson');
+      const fileResurrect = path.join(tmp31, 'resurrect.ndjson');
+      const fileStale = path.join(tmp31, 'stale.ndjson');
+      const fileUntimestamped = path.join(tmp31, 'untimestamped.ndjson');
+
+      fs.writeFileSync(
+        fileTombstone,
+        [
+          JSON.stringify({
+            kind: 'catalog',
+            media_id: 'm_701',
+            tmdb_id: 701,
+            media_type: 'movie',
+            is_deleted: 1,
+            updated_at: 1000,
+            deleted_at: 2000,
+            meta: { deleted: true, deleted_reason: 'dmca', title: '' },
+          }),
+          JSON.stringify({
+            kind: 'sources',
+            media_id: 'm_701',
+            tmdb_id: 701,
+            season: 0,
+            episode: 0,
+            is_deleted: 1,
+            updated_at: 1000,
+            deleted_at: 5000,
+            sources: [],
+          }),
+          JSON.stringify({
+            kind: 'catalog',
+            media_id: 'm_702',
+            tmdb_id: 702,
+            media_type: 'movie',
+            is_deleted: 1,
+            updated_at: 1700000005000,
+            deleted_at: 1700000005000,
+            meta: { deleted: true },
+          }),
+          JSON.stringify({
+            kind: 'sources',
+            media_id: 'm_702',
+            tmdb_id: 702,
+            season: 0,
+            episode: 0,
+            is_deleted: 1,
+            deleted_at: 1700000005000,
+            sources: [],
+          }),
+        ].join('\n') + '\n',
+        'utf8'
+      );
+
+      fs.writeFileSync(
+        fileResurrect,
+        [
+          JSON.stringify({
+            kind: 'catalog',
+            media_id: 'm_701',
+            tmdb_id: 701,
+            media_type: 'movie',
+            is_deleted: 0,
+            updated_at: 3000,
+            meta: { title: 'Resurrected Movie', year: 2026 },
+          }),
+          JSON.stringify({
+            kind: 'sources',
+            media_id: 'm_701',
+            tmdb_id: 701,
+            season: 0,
+            episode: 0,
+            is_deleted: 0,
+            updated_at: 6000,
+            sources: [{ source_id: 'src_fresh_6000' }],
+          }),
+        ].join('\n') + '\n',
+        'utf8'
+      );
+
+      fs.writeFileSync(
+        fileStale,
+        [
+          JSON.stringify({
+            kind: 'catalog',
+            media_id: 'm_701',
+            tmdb_id: 701,
+            media_type: 'movie',
+            is_deleted: 0,
+            updated_at: 1500,
+            meta: { title: 'Pre-Tombstone Title', stale_field: 'must_not_appear' },
+          }),
+          JSON.stringify({
+            kind: 'sources',
+            media_id: 'm_701',
+            tmdb_id: 701,
+            season: 0,
+            episode: 0,
+            is_deleted: 0,
+            updated_at: 3000, // > tombstone.updated_at (1000) but <= tombstone.deleted_at (5000)!
+            sources: [{ source_id: 'src_stale_3000' }],
+          }),
+        ].join('\n') + '\n',
+        'utf8'
+      );
+
+      fs.writeFileSync(
+        fileUntimestamped,
+        [
+          // Missing updated_at MUST NOT default to nowMs and resurrect m_702!
+          JSON.stringify({
+            kind: 'catalog',
+            media_id: 'm_702',
+            tmdb_id: 702,
+            media_type: 'movie',
+            meta: { title: 'Legacy Untimestamped Resurrect Attempt' },
+          }),
+          JSON.stringify({
+            kind: 'sources',
+            media_id: 'm_702',
+            tmdb_id: 702,
+            season: 0,
+            episode: 0,
+            sources: [{ source_id: 'src_untimestamped_legacy' }],
+          }),
+          JSON.stringify({
+            kind: 'catalog',
+            media_id: 'm_703',
+            tmdb_id: 703,
+            media_type: 'movie',
+            meta: { title: 'Untimestamped Only Movie' },
+          }),
+        ].join('\n') + '\n',
+        'utf8'
+      );
+
+      const orders = [
+        [fileTombstone, fileResurrect, fileStale, fileUntimestamped],
+        [fileResurrect, fileStale, fileUntimestamped, fileTombstone],
+      ];
+
+      for (let idx = 0; idx < orders.length; idx++) {
+        const outPath = path.join(tmp31, `merged-${idx}.ndjson`);
+        await mergeCatalogFiles({ inputs: orders[idx], outputPath: outPath, nowMs: 1999999999000 });
+        const rows = fs
+          .readFileSync(outPath, 'utf8')
+          .trim()
+          .split('\n')
+          .map((l) => JSON.parse(l) as Record<string, any>);
+
+        const cat701 = rows.find((r) => r.kind === 'catalog' && r.media_id === 'm_701');
+        assert.ok(cat701, `order ${idx}: m_701 catalog missing`);
+        assert.equal(cat701.is_deleted, 0);
+        assert.equal(cat701.deleted_at, 0);
+        assert.equal(cat701.updated_at, 3000);
+        assert.equal(cat701.meta.title, 'Resurrected Movie');
+        assert.equal('deleted' in cat701.meta, false, `order ${idx}: resurrected catalog must not inherit meta.deleted`);
+        assert.equal('deleted_reason' in cat701.meta, false, `order ${idx}: resurrected catalog must not inherit meta.deleted_reason`);
+        assert.equal('stale_field' in cat701.meta, false, `order ${idx}: pre-tombstone meta must not backfill after resurrection`);
+        assert.equal('max_tombstone_at' in cat701, false, 'Internal max_tombstone_at must not leak into output');
+
+        const src701 = rows.find((r) => r.kind === 'sources' && r.media_id === 'm_701');
+        assert.ok(src701, `order ${idx}: m_701 sources missing`);
+        assert.equal(src701.is_deleted, 0);
+        assert.equal(src701.updated_at, 6000);
+        assert.deepEqual(
+          src701.sources.map((s: any) => s.source_id),
+          ['src_fresh_6000'],
+          `order ${idx}: pre-tombstone source (3000 <= deleted_at 5000) must be excluded even after resurrection`
+        );
+
+        const cat702 = rows.find((r) => r.kind === 'catalog' && r.media_id === 'm_702');
+        assert.ok(cat702, `order ${idx}: m_702 catalog missing`);
+        assert.equal(cat702.is_deleted, 1, `order ${idx}: untimestamped record must not resurrect timestamped tombstone`);
+
+        const src702 = rows.find((r) => r.kind === 'sources' && r.media_id === 'm_702');
+        assert.ok(src702, `order ${idx}: m_702 sources missing`);
+        assert.equal(src702.is_deleted, 1, `order ${idx}: untimestamped source must not resurrect timestamped source tombstone`);
+        assert.deepEqual(src702.sources, []);
+
+        const cat703 = rows.find((r) => r.kind === 'catalog' && r.media_id === 'm_703');
+        assert.ok(cat703, `order ${idx}: m_703 catalog missing`);
+        assert.equal(cat703.updated_at, 0, `order ${idx}: missing updated_at must stay 0 instead of silently defaulting to nowMs`);
+      }
+    } finally {
+      fs.rmSync(tmp31, { recursive: true, force: true });
+    }
+  }
+  console.log('[PASS] 31. merge-catalog-sources.ts resurrection cleanup, sourcesMap maxTombstoneAt & missing updated_at=0 verified');
+
+  console.log('ALL_AUDIT_2026_HARDENING_TESTS_PASSED (31/31)');
 }
 
 runTests().catch((err) => {

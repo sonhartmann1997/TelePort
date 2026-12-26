@@ -371,4 +371,210 @@ class TdLibFloodWaitAndUploadStagingTest {
             IsolatedAndroidTestRuntime.deleteRecursivelyQuietly(tempRoot)
         }
     }
+
+    @Test
+    fun isDatabaseBrokenError_rejectsTransientLockAndDiskFullErrorsAndAcceptsRealCorruption() {
+        assertFalse(TdLibManager.isDatabaseBrokenError(500, "Database is locked"))
+        assertFalse(TdLibManager.isDatabaseBrokenError(500, "SQLITE_BUSY: database is locked"))
+        assertFalse(TdLibManager.isDatabaseBrokenError(500, "database or disk is full"))
+        assertFalse(TdLibManager.isDatabaseBrokenError(500, "Failed to write binlog: ENOSPC no space left on device"))
+        assertFalse(TdLibManager.isDatabaseBrokenError(500, "Internal database timeout"))
+        assertFalse(TdLibManager.isDatabaseBrokenError(500, "Temporary database error"))
+        assertFalse(TdLibManager.isDatabaseBrokenError(500, "Failed to open binlog: permission denied"))
+
+        assertTrue(TdLibManager.isDatabaseBrokenError(500, "DATABASE_BROKEN"))
+        assertTrue(TdLibManager.isDatabaseBrokenError(500, "SQLITE_CORRUPT: database disk image is malformed"))
+        assertTrue(TdLibManager.isDatabaseBrokenError(500, "Binlog is corrupted"))
+        assertTrue(TdLibManager.isDatabaseBrokenError(500, "Binlog broken during recovery"))
+        assertTrue(TdLibManager.isDatabaseBrokenError(500, "file is encrypted or is not a database"))
+    }
+
+    @Test
+    fun globalErrorFloodWait_doesNotLockGlobalKeyOrUnrelatedMethods() {
+        val loader = IsolatedAndroidTestRuntime.newIsolatedClassLoader()
+        val managerClass = loader.loadClass("com.teleport.app.TdLibManager")
+        val companion = IsolatedAndroidTestRuntime.getCompanion(managerClass)
+        val resolveKeyMethod = IsolatedAndroidTestRuntime.findMethod(companion.javaClass, "resolveGlobalErrorFloodWaitKey", 1)
+        val recordMethod = IsolatedAndroidTestRuntime.findMethod(companion.javaClass, "recordFloodWaitIntoMap", 5)
+        val persistMethod = IsolatedAndroidTestRuntime.findMethod(companion.javaClass, "persistFloodWaitMapToPrefs", 3)
+        val remainingMethod = IsolatedAndroidTestRuntime.findMethod(companion.javaClass, "computeRemainingFloodWaitMs", 3)
+
+        val now = 1_750_000_000_000L
+        val floodMap = ConcurrentHashMap<String, Long>()
+        val prefs = InMemorySharedPreferences()
+
+        val genericKey = IsolatedAndroidTestRuntime.invokeUnwrapping(
+            companion,
+            resolveKeyMethod,
+            "Too Many Requests: retry after 600"
+        ) as String
+        assertFalse("Unsolicited 429 must never map to global key", genericKey == TdLibManager.GLOBAL_FLOOD_WAIT_KEY)
+        IsolatedAndroidTestRuntime.invokeUnwrapping(
+            companion,
+            recordMethod,
+            floodMap,
+            genericKey,
+            429,
+            "Too Many Requests: retry after 600",
+            now
+        )
+
+        val sendMsgKey = IsolatedAndroidTestRuntime.invokeUnwrapping(
+            companion,
+            resolveKeyMethod,
+            "Too Many Requests: retry after 120 (sendMessage)"
+        ) as String
+        assertEquals("sendMessage", sendMsgKey)
+        IsolatedAndroidTestRuntime.invokeUnwrapping(
+            companion,
+            recordMethod,
+            floodMap,
+            sendMsgKey,
+            429,
+            "Too Many Requests: retry after 120 (sendMessage)",
+            now
+        )
+
+        IsolatedAndroidTestRuntime.invokeUnwrapping(companion, persistMethod, prefs, floodMap, now)
+        assertFalse(
+            "Global flood-wait pref must not be polluted by unsolicited 429s",
+            prefs.contains(TdLibManager.PREF_GLOBAL_FLOOD_WAIT_UNTIL_MS)
+        )
+        assertEquals(
+            0L,
+            IsolatedAndroidTestRuntime.invokeUnwrapping(companion, remainingMethod, floodMap, "setTdlibParameters", now + 1_000L)
+        )
+        assertEquals(
+            0L,
+            IsolatedAndroidTestRuntime.invokeUnwrapping(companion, remainingMethod, floodMap, "DownloadFile", now + 1_000L)
+        )
+        val sendMsgRemaining = IsolatedAndroidTestRuntime.invokeUnwrapping(
+            companion,
+            remainingMethod,
+            floodMap,
+            "sendMessage",
+            now + 1_000L
+        ) as Long
+        assertTrue(sendMsgRemaining > 100_000L)
+    }
+
+    @Test
+    fun startupJanitor_deletesOnlyOrphanUploadStagingDirsOlderThan24hAndPreservesActiveAndCheckpointed() {
+        val tempRoot = IsolatedAndroidTestRuntime.createTempDir("tp_janitor_staging")
+        try {
+            val stagingRoot = File(tempRoot, "upload_staging").apply { mkdirs() }
+            val checkpointDir = File(tempRoot, "upload_checkpoints_v1").apply { mkdirs() }
+            val now = 1_760_000_000_000L
+            val oldTime = now - (25L * 60L * 60L * 1000L)
+            val recentTime = now - (2L * 60L * 60L * 1000L)
+
+            // 1. Orphan older than 24h -> must be deleted
+            val orphanOldDir = TdLibSinglePassUploader.resolveJobStagingDirectory(stagingRoot, "job_orphan_old")
+            val orphanOldBin = File(orphanOldDir, "tp_old.bin").apply {
+                writeBytes(byteArrayOf(1, 2, 3))
+                setLastModified(oldTime)
+            }
+            orphanOldDir.setLastModified(oldTime)
+
+            // 2. Orphan newer than 24h -> must be preserved
+            val orphanRecentDir = TdLibSinglePassUploader.resolveJobStagingDirectory(stagingRoot, "job_orphan_recent")
+            val orphanRecentBin = File(orphanRecentDir, "tp_recent.bin").apply {
+                writeBytes(byteArrayOf(4, 5, 6))
+                setLastModified(recentTime)
+            }
+            orphanRecentDir.setLastModified(recentTime)
+
+            // 3. Checkpointed dir older than 24h -> must be preserved
+            val checkpointedDir = TdLibSinglePassUploader.resolveJobStagingDirectory(stagingRoot, "job_with_cp")
+            val checkpointedBin = File(checkpointedDir, "tp_cp.bin").apply {
+                writeBytes(byteArrayOf(7, 8, 9))
+                setLastModified(oldTime)
+            }
+            checkpointedDir.setLastModified(oldTime)
+            File(checkpointDir, "cp_job_with_cp.enc").writeBytes(byteArrayOf(0x01, 0x02))
+
+            // 4. Active dir older than 24h without checkpoint -> must be preserved
+            val activeDir = TdLibSinglePassUploader.resolveJobStagingDirectory(stagingRoot, "job_active")
+            val activeBin = File(activeDir, "tp_active.bin").apply {
+                writeBytes(byteArrayOf(10, 11, 12))
+                setLastModified(oldTime)
+            }
+            activeDir.setLastModified(oldTime)
+
+            val deleted = TdLibManager.sweepOrphanUploadStagingDirectories(
+                stagingRoot = stagingRoot,
+                checkpointDir = checkpointDir,
+                nowMs = now,
+                isActivePath = { f -> f.canonicalPath == activeBin.canonicalPath }
+            )
+
+            assertEquals(1, deleted)
+            assertFalse("Orphaned staging dir older than 24h must be deleted", orphanOldDir.exists())
+            assertFalse(orphanOldBin.exists())
+            assertTrue("Recent orphan dir (<24h) must be spared", orphanRecentBin.exists())
+            assertTrue("Checkpointed staging dir must be spared", checkpointedBin.exists())
+            assertTrue("Active staging dir must be spared", activeBin.exists())
+        } finally {
+            IsolatedAndroidTestRuntime.deleteRecursivelyQuietly(tempRoot)
+        }
+    }
+
+    @Test
+    fun deleteCheckpointFilesAndStaging_removesCheckpointAndJobStagingDirectory() {
+        val tempRoot = IsolatedAndroidTestRuntime.createTempDir("tp_delete_cp_staging")
+        try {
+            val checkpointDir = File(tempRoot, "upload_checkpoints_v1").apply { mkdirs() }
+            val stagingRoot = File(tempRoot, "upload_staging").apply { mkdirs() }
+
+            val cpFile = File(checkpointDir, "cp_job_cleanup.enc").apply { writeBytes(byteArrayOf(1, 2, 3)) }
+            val cpTmp = File(checkpointDir, "cp_job_cleanup.enc.tmp").apply { writeBytes(byteArrayOf(4, 5)) }
+            val jobStagingDir = TdLibSinglePassUploader.resolveJobStagingDirectory(stagingRoot, "job_cleanup")
+            val jobStagingBin = File(jobStagingDir, "tp_chunk.bin").apply { writeBytes(byteArrayOf(9, 8, 7)) }
+
+            val siblingStagingDir = TdLibSinglePassUploader.resolveJobStagingDirectory(stagingRoot, "job_sibling")
+            val siblingBin = File(siblingStagingDir, "tp_keep.bin").apply { writeBytes(byteArrayOf(6, 5, 4)) }
+
+            val unregistered = ArrayList<File>()
+            TdLibSinglePassUploader.deleteCheckpointFilesAndStaging(
+                checkpointDir = checkpointDir,
+                stagingRoot = stagingRoot,
+                jobId = "job_cleanup",
+                isActivePath = { false },
+                onUnregister = { f -> unregistered.add(f) }
+            )
+
+            assertFalse(cpFile.exists())
+            assertFalse(cpTmp.exists())
+            assertFalse(jobStagingBin.exists())
+            assertFalse("deleteCheckpoint must remove upload_staging/<jobId>/", jobStagingDir.exists())
+            assertTrue("Sibling job staging directory must stay untouched", siblingBin.exists())
+            assertTrue(unregistered.isNotEmpty())
+        } finally {
+            IsolatedAndroidTestRuntime.deleteRecursivelyQuietly(tempRoot)
+        }
+    }
+
+    @Test
+    fun uploadWorker_clockNotSyncedRetryIsCappedAtMaxAttempts() {
+        assertEquals(
+            androidx.work.ListenableWorker.Result.retry(),
+            TdLibUploadWorker.resolveClockNotSyncedResult(0)
+        )
+        assertEquals(
+            androidx.work.ListenableWorker.Result.retry(),
+            TdLibUploadWorker.resolveClockNotSyncedResult(TdLibUploadWorker.MAX_CLOCK_SYNC_RETRY_ATTEMPTS - 1)
+        )
+        val capped = TdLibUploadWorker.resolveClockNotSyncedResult(
+            TdLibUploadWorker.MAX_CLOCK_SYNC_RETRY_ATTEMPTS,
+            "Clock unsynced"
+        )
+        val expectedFailure = androidx.work.ListenableWorker.Result.failure(
+            androidx.work.Data.Builder().putString("error", "Clock unsynced").build()
+        )
+        assertEquals(
+            "ClockNotSyncedException must stop retrying once runAttemptCount reaches cap",
+            expectedFailure,
+            capped
+        )
+    }
 }

@@ -94,4 +94,127 @@ class HouseholdProfileStoreTest {
         assertFalse("Adding a 6th profile must be rejected", HouseholdProfileStore.canAddProfile(fiveProfiles, "p_6"))
         assertFalse("Unsafe profile_id must be rejected", HouseholdProfileStore.canAddProfile(emptyList(), "../bad"))
     }
+
+    @Test
+    fun pbkdf2Fallback32_matchesStandardSecretKeyFactoryByteForByte() {
+        val salt = ByteArray(16) { idx -> (idx * 17 + 5).toByte() }
+        val stdPair = HouseholdProfileStore.hashPinPbkdf2("4829", salt)
+        val fallbackBytes = HouseholdProfileStore.pbkdf2HmacSha256Fallback32(
+            passwordChars = "4829".toCharArray(),
+            salt = salt,
+            iterations = HouseholdProfileStore.PBKDF2_ITERATIONS
+        )
+        val fallbackHex = fallbackBytes.joinToString("") { "%02x".format(it) }
+        assertEquals("API-24/25 HMAC-SHA256 PBKDF2 fallback must match SecretKeyFactory output exactly", stdPair.hashHex, fallbackHex)
+        assertTrue(HouseholdProfileStore.verifyPinPbkdf2("4829", stdPair.saltHex, fallbackHex))
+        assertFalse(HouseholdProfileStore.verifyPinPbkdf2("1234", stdPair.saltHex, fallbackHex))
+    }
+
+    @Test
+    fun profileSwitchAndEditGuards_blockGuestAndRequirePinForAdminAndFskEdits() {
+        val adminPin = HouseholdProfileStore.hashPinPbkdf2("1111")
+        val kidsPin = HouseholdProfileStore.hashPinPbkdf2("2222")
+
+        val adminNoPin = HouseholdProfileStore.HouseholdProfile(
+            id = HouseholdProfileStore.DEFAULT_PROFILE_ID,
+            name = "Standard (Admin)",
+            maxFskAge = 18
+        )
+        val adminWithPin = adminNoPin.copy(pinSaltHex = adminPin.saltHex, pinHashHex = adminPin.hashHex)
+        val kidsWithPin = HouseholdProfileStore.HouseholdProfile(
+            id = "kids",
+            name = "Kinder",
+            maxFskAge = 6,
+            pinSaltHex = kidsPin.saltHex,
+            pinHashHex = kidsPin.hashHex
+        )
+        val kidsNoPin = HouseholdProfileStore.HouseholdProfile(
+            id = "kids_open",
+            name = "Kinder Offen",
+            maxFskAge = 6
+        )
+        val guest = HouseholdProfileStore.HouseholdProfile(
+            id = HouseholdProfileStore.GUEST_PROFILE_ID,
+            name = "Gast",
+            maxFskAge = 16,
+            isGuest = true
+        )
+        val now = 1_760_000_000_000L
+        val guestFutureExp = now + 3_600_000L
+
+        // 1. Locked Kids profile cannot switch to Admin without Kids PIN
+        val switchFromLockedKids = HouseholdProfileStore.evaluateProfileSwitchGuard(
+            profiles = listOf(adminNoPin, kidsWithPin),
+            activeProfile = kidsWithPin,
+            targetProfile = adminNoPin,
+            isActivePinUnlocked = false
+        )
+        assertEquals(HouseholdProfileStore.ProfileGuardDecision.RequirePin(kidsWithPin), switchFromLockedKids)
+
+        // 2. Un-PINned Kids profile cannot switch to Admin when Admin has PIN
+        val switchToPinnedAdmin = HouseholdProfileStore.evaluateProfileSwitchGuard(
+            profiles = listOf(adminWithPin, kidsNoPin),
+            activeProfile = kidsNoPin,
+            targetProfile = adminWithPin,
+            isActivePinUnlocked = false
+        )
+        assertEquals(HouseholdProfileStore.ProfileGuardDecision.RequirePin(adminWithPin), switchToPinnedAdmin)
+
+        // 3. Active Guest cannot switch to Admin without Admin PIN (if PIN exists) or is blocked (if no PIN exists)
+        val guestSwitchWithAdminPin = HouseholdProfileStore.evaluateProfileSwitchGuard(
+            profiles = listOf(adminWithPin, guest),
+            activeProfile = guest,
+            targetProfile = adminWithPin,
+            isActivePinUnlocked = false,
+            guestExpiresAtMs = guestFutureExp,
+            nowMs = now
+        )
+        assertEquals(HouseholdProfileStore.ProfileGuardDecision.RequirePin(adminWithPin), guestSwitchWithAdminPin)
+
+        val guestSwitchNoPin = HouseholdProfileStore.evaluateProfileSwitchGuard(
+            profiles = listOf(adminNoPin, guest),
+            activeProfile = guest,
+            targetProfile = adminNoPin,
+            isActivePinUnlocked = false,
+            guestExpiresAtMs = guestFutureExp,
+            nowMs = now
+        )
+        assertEquals(HouseholdProfileStore.ProfileGuardDecision.BlockedGuest, guestSwitchNoPin)
+
+        // 4. Guest can never edit/create profiles or change FSK/PIN
+        val guestEdit = HouseholdProfileStore.evaluateProfileEditGuard(
+            profiles = listOf(adminNoPin, guest),
+            activeProfile = guest,
+            targetProfileId = "kids",
+            isActivePinUnlocked = false
+        )
+        assertEquals(HouseholdProfileStore.ProfileGuardDecision.BlockedGuest, guestEdit)
+
+        // 5. Locked Kids profile cannot edit itself or create new FSK-18 profile without PIN
+        val lockedKidsEdit = HouseholdProfileStore.evaluateProfileEditGuard(
+            profiles = listOf(adminNoPin, kidsWithPin),
+            activeProfile = kidsWithPin,
+            targetProfileId = "kids",
+            isActivePinUnlocked = false
+        )
+        assertEquals(HouseholdProfileStore.ProfileGuardDecision.RequirePin(kidsWithPin), lockedKidsEdit)
+
+        // 6. Un-PINned Kids profile cannot edit/create profiles when Admin has PIN
+        val unpinnedKidsEditWithAdminPin = HouseholdProfileStore.evaluateProfileEditGuard(
+            profiles = listOf(adminWithPin, kidsNoPin),
+            activeProfile = kidsNoPin,
+            targetProfileId = "new_adult",
+            isActivePinUnlocked = false
+        )
+        assertEquals(HouseholdProfileStore.ProfileGuardDecision.RequirePin(adminWithPin), unpinnedKidsEditWithAdminPin)
+
+        // 7. Unlocked Admin can edit profiles freely
+        val unlockedAdminEdit = HouseholdProfileStore.evaluateProfileEditGuard(
+            profiles = listOf(adminWithPin, kidsNoPin),
+            activeProfile = adminWithPin,
+            targetProfileId = "kids_open",
+            isActivePinUnlocked = true
+        )
+        assertEquals(HouseholdProfileStore.ProfileGuardDecision.Allowed, unlockedAdminEdit)
+    }
 }

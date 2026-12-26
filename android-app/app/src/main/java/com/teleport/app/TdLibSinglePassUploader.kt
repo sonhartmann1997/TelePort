@@ -87,8 +87,8 @@ class TdLibSinglePassUploader(
         private const val ANDROID_KEYSTORE = "AndroidKeyStore"
         private const val CHECKPOINT_VAULT_ALIAS = "teleport_v1_upload_checkpoint_aes256gcm"
         private const val CHECKPOINT_MAGIC_V1: Byte = 0x01
-        private const val CHECKPOINT_DIR_NAME = "upload_checkpoints_v1"
-        private const val STAGING_SUBDIR_NAME = "upload_staging"
+        internal const val CHECKPOINT_DIR_NAME = "upload_checkpoints_v1"
+        internal const val STAGING_SUBDIR_NAME = "upload_staging"
 
         private const val ADMIN_VAULT_FILE_NAME = "admin_ed25519_local_passphrase_vault_v1.enc"
         private const val ADMIN_VAULT_MAGIC_V1: Byte = 0x01
@@ -149,6 +149,68 @@ class TdLibSinglePassUploader(
                 }
             }
             return deleted
+        }
+
+        internal fun deleteJobStagingDirectory(
+            stagingRoot: File,
+            jobId: String,
+            isActivePath: (File) -> Boolean = { false },
+            onUnregister: (File) -> Unit = {}
+        ): Boolean {
+            if (!stagingRoot.exists()) return false
+            val safeJobId = sanitizeJobId(jobId)
+            val baseDir = stagingRoot.canonicalFile
+            val candidate = File(baseDir, safeJobId).canonicalFile
+            if (candidate.parentFile != baseDir || !candidate.exists()) {
+                return false
+            }
+            if (isActivePath(candidate)) {
+                return false
+            }
+            var allRemoved = true
+            candidate.listFiles()?.forEach { child ->
+                if (isActivePath(child)) {
+                    allRemoved = false
+                } else {
+                    onUnregister(child)
+                    if (!child.deleteRecursively()) {
+                        allRemoved = false
+                    }
+                }
+            }
+            if (!allRemoved) {
+                return false
+            }
+            onUnregister(candidate)
+            return candidate.delete()
+        }
+
+        internal fun deleteCheckpointFilesAndStaging(
+            checkpointDir: File,
+            stagingRoot: File,
+            jobId: String,
+            isActivePath: (File) -> Boolean = { false },
+            onUnregister: (File) -> Unit = {}
+        ) {
+            val safeJobId = sanitizeJobId(jobId)
+            val baseCpDir = checkpointDir.apply { if (!exists()) mkdirs() }.canonicalFile
+            val target = File(baseCpDir, "cp_${safeJobId}.enc").canonicalFile
+            if (target.parentFile != baseCpDir) {
+                throw SecurityException("Ungültiger Checkpoint-Pfad außerhalb des Checkpoint-Verzeichnisses.")
+            }
+            val tmp = File(target.parentFile, "${target.name}.tmp")
+            if (tmp.exists()) tmp.delete()
+            if (target.exists()) target.delete()
+            try {
+                deleteJobStagingDirectory(
+                    stagingRoot = stagingRoot,
+                    jobId = jobId,
+                    isActivePath = isActivePath,
+                    onUnregister = onUnregister
+                )
+            } catch (_e: Exception) {
+                // Best-effort staging cleanup; never break checkpoint deletion
+            }
         }
 
         /**
@@ -1199,10 +1261,14 @@ class TdLibSinglePassUploader(
     }
 
     fun deleteCheckpoint(jobId: String) {
-        val target = checkpointFileForJob(jobId)
-        val tmp = File(target.parentFile, "${target.name}.tmp")
-        if (tmp.exists()) tmp.delete()
-        if (target.exists()) target.delete()
+        val stagingRoot = File(tdLibManager.tdlibFilesDirectory, STAGING_SUBDIR_NAME)
+        deleteCheckpointFilesAndStaging(
+            checkpointDir = checkpointDirectory,
+            stagingRoot = stagingRoot,
+            jobId = jobId,
+            isActivePath = { f -> tdLibManager.isActiveUploadStagingPath(f) },
+            onUnregister = { f -> tdLibManager.unregisterUploadStagingFile(f) }
+        )
     }
 
     fun listActiveCheckpoints(): List<UploadResumeCheckpoint> {

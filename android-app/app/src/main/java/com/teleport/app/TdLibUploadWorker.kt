@@ -18,6 +18,7 @@ import androidx.work.CoroutineWorker
 import androidx.work.Data
 import androidx.work.ExistingWorkPolicy
 import androidx.work.ForegroundInfo
+import androidx.work.ListenableWorker
 import androidx.work.NetworkType
 import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.OutOfQuotaPolicy
@@ -63,6 +64,25 @@ class TdLibUploadWorker(
         private const val PREFS_NAME = "teleport_v1_upload_worker_prefs"
         private const val PREF_REQUIRE_UNMETERED_WIFI = "require_unmetered_wifi_default_true"
         private const val PREF_UPLOAD_RATE_LIMIT_KBPS = "upload_rate_limit_kbps"
+        internal const val MAX_CLOCK_SYNC_RETRY_ATTEMPTS = 8
+
+        internal fun resolveClockNotSyncedResult(
+            runAttemptCount: Int,
+            errorMessage: String? = null
+        ): ListenableWorker.Result {
+            return if (runAttemptCount < MAX_CLOCK_SYNC_RETRY_ATTEMPTS) {
+                ListenableWorker.Result.retry()
+            } else {
+                ListenableWorker.Result.failure(
+                    Data.Builder()
+                        .putString(
+                            "error",
+                            errorMessage ?: "Geräteuhr nach mehreren Versuchen nicht synchronisiert (NTP-Zeit fehlt)."
+                        )
+                        .build()
+                )
+            }
+        }
 
         const val KEY_JOB_ID = "job_id"
         const val KEY_SOURCE_MODE = "source_mode"
@@ -368,8 +388,8 @@ class TdLibUploadWorker(
         val uploader = TdLibSinglePassUploader(applicationContext)
         val checkpoint = try {
             uploader.loadEncryptedCheckpoint(jobId)
-        } catch (_clockErr: TeleportKeystoreVault.Companion.ClockNotSyncedException) {
-            return Result.retry()
+        } catch (clockErr: TeleportKeystoreVault.Companion.ClockNotSyncedException) {
+            return resolveClockNotSyncedResult(runAttemptCount, clockErr.localizedMessage)
         } ?: return Result.failure(
             Data.Builder().putString("error", "Verschlüsselter Upload-Checkpoint für Job '$jobId' nicht gefunden.").build()
         )
@@ -397,6 +417,8 @@ class TdLibUploadWorker(
                     progressPercent = 0
                 )
             )
+        } catch (cancelErr: CancellationException) {
+            throw cancelErr
         } catch (_e: Exception) {
             // Continue even if system momentarily defers foreground promotion
         }
@@ -432,6 +454,8 @@ class TdLibUploadWorker(
                                 progressPercent = progress.percent
                             )
                         )
+                    } catch (cancelErr: CancellationException) {
+                        throw cancelErr
                     } catch (_e: Exception) {
                     }
                 }
@@ -472,10 +496,10 @@ class TdLibUploadWorker(
                     .build()
             )
         } catch (cancelErr: CancellationException) {
-            // Android 15 (API 35) dataSync FGS timeout or network constraint change:
-            // Encrypted resume checkpoint in context.noBackupFilesDir is already persisted after each 200-MB part,
-            // so Result.retry() seamlessly continues from the next unconfirmed 200-MB part!
-            Result.retry()
+            // Structured concurrency: always rethrow CancellationException so WorkManager
+            // honors explicit job cancellations and handles system stops cleanly.
+            // Encrypted resume checkpoint in context.noBackupFilesDir remains persisted after each 200-MB part.
+            throw cancelErr
         } catch (floodErr: TdLibManager.TdLibFloodWaitException) {
             if (runAttemptCount < 20) {
                 Result.retry()
@@ -492,7 +516,7 @@ class TdLibUploadWorker(
                 e is IllegalArgumentException ||
                 e is IllegalStateException
             if (e is TeleportKeystoreVault.Companion.ClockNotSyncedException) {
-                Result.retry()
+                resolveClockNotSyncedResult(runAttemptCount, e.localizedMessage)
             } else if (isPermanentError) {
                 Result.failure(
                     Data.Builder()
@@ -503,8 +527,8 @@ class TdLibUploadWorker(
                 // If at least one part was already confirmed in noBackupFilesDir checkpoint, retry up to 8 attempts
                 val existingCp = try {
                     uploader.loadEncryptedCheckpoint(spec.jobId)
-                } catch (_clockErr: TeleportKeystoreVault.Companion.ClockNotSyncedException) {
-                    return Result.retry()
+                } catch (clockErr: TeleportKeystoreVault.Companion.ClockNotSyncedException) {
+                    return resolveClockNotSyncedResult(runAttemptCount, clockErr.localizedMessage)
                 }
                 if (existingCp != null && existingCp.confirmedChunks.isNotEmpty() && runAttemptCount < 8) {
                     Result.retry()
@@ -636,6 +660,8 @@ class TeleportUploadForegroundService : Service() {
                     )
                 } catch (_notifyErr: Exception) {
                 }
+            } catch (cancelErr: CancellationException) {
+                throw cancelErr
             } catch (_e: Exception) {
                 // Checkpoint remains safely encrypted in noBackupFilesDir
             } finally {
