@@ -1957,8 +1957,25 @@
         await tpV14EnsureAdditiveSchema(rawDb);
       }
       if (typeof countD1Subrequest === "function") countD1Subrequest();
+      const infoRes = await rawDb.prepare(`PRAGMA table_info(${table})`).all();
+      const existingCols = new Set(
+        (Array.isArray(infoRes?.results) ? infoRes.results : [])
+          .map((r) => String(r?.name || ""))
+          .filter(Boolean)
+      );
+      const selectCols = allowedCols.filter((c) => existingCols.has(c));
+      if (existingCols.size === 0 || selectCols.length === 0) {
+        return tpV1JsonResponse(request, url, env, {
+          ok: true,
+          table,
+          rows: [],
+          next_cursor: cursor,
+          has_more: false,
+        });
+      }
+      if (typeof countD1Subrequest === "function") countD1Subrequest();
       const qRes = await rawDb
-        .prepare(`SELECT rowid AS _rowid, ${allowedCols.join(", ")} FROM ${table} WHERE rowid > ?1 ORDER BY rowid ASC LIMIT ?2`)
+        .prepare(`SELECT rowid AS _rowid, ${selectCols.join(", ")} FROM ${table} WHERE rowid > ?1 ORDER BY rowid ASC LIMIT ?2`)
         .bind(cursor, limit)
         .all();
       const rows = Array.isArray(qRes?.results) ? qRes.results : [];
@@ -1993,7 +2010,20 @@
       if (!rows || rows.length === 0 || rows.length > 400) {
         return tpV1JsonResponse(request, url, env, { ok: false, error: "INVALID_VAULT_RESTORE_ROWS" }, 400);
       }
-      const allowedSet = new Set(allowedCols);
+      if (table === "device_revocations" && typeof tpV14EnsureAdditiveSchema === "function") {
+        await tpV14EnsureAdditiveSchema(rawDb);
+      }
+      if (typeof countD1Subrequest === "function") countD1Subrequest();
+      const infoRes = await rawDb.prepare(`PRAGMA table_info(${table})`).all();
+      const existingCols = new Set(
+        (Array.isArray(infoRes?.results) ? infoRes.results : [])
+          .map((r) => String(r?.name || ""))
+          .filter(Boolean)
+      );
+      if (existingCols.size === 0) {
+        return tpV1JsonResponse(request, url, env, { ok: false, error: "VAULT_TABLE_MISSING" }, 400);
+      }
+      const allowedSet = new Set(allowedCols.filter((c) => existingCols.has(c)));
       const isConflictProtected =
         table === "watch_progress" ||
         table === "watchlist" ||
@@ -2016,9 +2046,6 @@
       }
       if (stmts.length === 0) {
         return tpV1JsonResponse(request, url, env, { ok: false, error: "NO_VALID_COLUMNS_IN_ROWS" }, 400);
-      }
-      if (table === "device_revocations" && typeof tpV14EnsureAdditiveSchema === "function") {
-        await tpV14EnsureAdditiveSchema(rawDb);
       }
       await d1BatchChunked(rawDb, stmts);
       if (table === "system_meta" || table === "media_catalog") {
