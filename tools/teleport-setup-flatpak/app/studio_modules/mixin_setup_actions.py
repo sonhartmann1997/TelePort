@@ -643,7 +643,7 @@ class SetupActionsMixin:
                     GLib.idle_add(self.delivery_usernames_row.set_text, joined)
                     self.append_log(f"Auto-Fill: DELIVERY_BOT_USERNAMES = {joined}")
             if not extra_env.get("TP_SETUP_STORAGE_CHANNEL_IDS"):
-                cat_path = detect_catalog_ndjson_path(self.cfg.get("import_input", ""), repo_dir)
+                cat_path = detect_catalog_ndjson_path(self.cfg.get("import_input_file", ""), repo_dir)
                 if cat_path:
                     found_cat_chs = [cid for cid, _cnt in scan_channel_ids_from_catalog(cat_path)]
                     if found_cat_chs:
@@ -682,7 +682,7 @@ class SetupActionsMixin:
         cat_path = (
             input_file.strip()
             if input_file and os.path.isfile(input_file.strip())
-            else (detect_catalog_ndjson_path(self.cfg.get("import_input", ""), repo_dir) or "")
+            else (detect_catalog_ndjson_path(self.cfg.get("import_input_file", ""), repo_dir) or "")
         )
         if not cat_path or not os.path.isfile(cat_path):
             return []
@@ -819,8 +819,8 @@ class SetupActionsMixin:
         self._run_background("Android-App-Bau starten", task)
 
     def _on_run_api_checks(self, _btn: Gtk.Button) -> None:
-        if hasattr(self, "content_stack") and self.content_stack.get_visible_child_name() != "cf":
-            self._go_to_step("cf")
+        if hasattr(self, "stack") and self.stack.get_visible_child_name() != "cloudflare":
+            self._go_to_step("cloudflare")
         self.api_check_expander.set_expanded(True)
         if hasattr(self, "step6_diag_row"):
             self.step6_diag_row.set_subtitle(GLib.markup_escape_text("Prüfe alle APIs & Verbindungen live…"))

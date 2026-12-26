@@ -340,7 +340,7 @@
           const startParam = text.replace(/^\/start(?:@\w+)?/i, "").trim();
 
           // Phase C1 Self-Healing: Sobald der Nutzer den Bot im 1:1-Chat startet, started_bots_mask sofort wieder freischalten (0 Klartext-chat_id in D1)
-          if (!isGroupChat && message.chat?.type === "private" && typeof tpV14MarkDeliveryBotStartedForTelegramUser === "function") {
+          if (!isGroupChat && message.chat?.type === "private" && !env?._isCustomBotWebhook && typeof tpV14MarkDeliveryBotStartedForTelegramUser === "function") {
             await tpV14MarkDeliveryBotStartedForTelegramUser(env, message.from?.id || chatId, 0);
           }
 
@@ -1420,7 +1420,7 @@
             const tp = testRes?.testProbe || null;
             let probeNote = "";
             if (tp && tp.ok) {
-              probeNote = `✅ *1-ID-Testprobe (#${formatDeInt(curDraft.endMsgId)}) erfolgreich!*\n   Typ: \`${escapeMd(tp.kind || "nachricht")}\`${tp.deleted ? " · 🧹 Probe sauber gelöscht" : ""}`;
+              probeNote = `✅ *1-ID-Testprobe (#${formatDeInt(curDraft.endMsgId)}) erfolgreich!*\n   Typ: \`${escapeMd(tp.kind || "nachricht")}\`${tp.cleanedUp || tp.deleted ? " · 🧹 Probe sauber gelöscht" : ""}`;
             } else if (testRes?.ok) {
               probeNote = `⚠️ *Quelle erreichbar, aber ID #${formatDeInt(curDraft.endMsgId)}:* ${escapeMd(tp?.error || "Nachricht nicht vorhanden / gelöscht")}`;
             } else {
