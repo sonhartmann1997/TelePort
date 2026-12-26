@@ -1,20 +1,23 @@
 """TelePort Setup Studio — Core helpers: constants, 0600 vault/contacts, QR encoder, channel scanner, wrangler & config."""
 
 import base64
+import contextlib
 import hashlib
 import hmac
 import ipaddress
 import json
 import os
 import re
+import shlex
 import socket
 import subprocess
+import tempfile
 import threading
 import time
 import urllib.error
 import urllib.request
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, Iterator, List, Optional, Tuple
 
 APP_ID = "io.teleport.SetupStudio"
 APP_NAME = "TelePort Setup Studio"
@@ -1082,7 +1085,72 @@ def save_config(cfg: Dict[str, str]) -> None:
         pass
 
 
-def build_host_command(argv: List[str], cwd: str, extra_env: Optional[Dict[str, str]] = None) -> List[str]:
+_HOST_ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_HOST_ENV_WRAPPER = (
+    'f="$1"; shift; . "$f"; rc=$?; rm -f "$f"; unset f; '
+    '[ "$rc" -eq 0 ] || exit "$rc"; unset rc; exec "$@"'
+)
+
+
+def _secure_remove_env_file(path: str) -> None:
+    if not path:
+        return
+    try:
+        if os.path.isfile(path):
+            size = os.path.getsize(path)
+            if size > 0:
+                with open(path, "r+b") as fh:
+                    fh.write(b"\x00" * size)
+                    fh.flush()
+            os.unlink(path)
+    except OSError:
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+
+
+def _create_secret_env_file(extra_env: Dict[str, str]) -> str:
+    env_dir = DEFAULT_VAULT_DIR.parent / ".env-tmp"
+    env_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(env_dir, 0o700)
+    except OSError:
+        pass
+    fd, path = tempfile.mkstemp(prefix="tp-env-", suffix=".sh", dir=str(env_dir))
+    try:
+        os.fchmod(fd, 0o600)
+        lines: List[str] = []
+        for k, v in extra_env.items():
+            key = str(k)
+            if not _HOST_ENV_KEY_RE.fullmatch(key):
+                raise ValueError(f"Invalid environment variable name: {key!r}")
+            val = str(v)
+            if "\x00" in val:
+                raise ValueError(f"NUL byte not allowed in environment variable: {key!r}")
+            lines.append(f"export {key}={shlex.quote(val)}\n")
+        payload = "".join(lines).encode("utf-8")
+        with os.fdopen(fd, "wb") as fh:
+            fd = -1
+            fh.write(payload)
+            fh.flush()
+    except Exception:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        _secure_remove_env_file(path)
+        raise
+    return path
+
+
+def build_host_command(
+    argv: List[str],
+    cwd: str,
+    extra_env: Optional[Dict[str, str]] = None,
+    cleanup_paths: Optional[List[str]] = None,
+) -> List[str]:
     eff_argv = list(argv)
     if len(eff_argv) >= 2 and eff_argv[0] == "npx" and eff_argv[1] == "tsx" and cwd:
         local_tsx = os.path.join(cwd, "node_modules", ".bin", "tsx")
@@ -1091,11 +1159,27 @@ def build_host_command(argv: List[str], cwd: str, extra_env: Optional[Dict[str, 
     if IN_FLATPAK:
         cmd = ["flatpak-spawn", "--host", f"--directory={cwd}"]
         if extra_env:
-            for k, v in extra_env.items():
-                cmd.append(f"--env={k}={v}")
+            env_file = _create_secret_env_file(extra_env)
+            if cleanup_paths is not None:
+                cleanup_paths.append(env_file)
+            cmd.extend(["--", "/bin/sh", "-c", _HOST_ENV_WRAPPER, "_", env_file])
         cmd.extend(eff_argv)
         return cmd
     return eff_argv
+
+
+@contextlib.contextmanager
+def host_command_context(
+    argv: List[str],
+    cwd: str,
+    extra_env: Optional[Dict[str, str]] = None,
+) -> Iterator[List[str]]:
+    cleanup_paths: List[str] = []
+    try:
+        yield build_host_command(argv, cwd, extra_env, cleanup_paths=cleanup_paths)
+    finally:
+        for p in cleanup_paths:
+            _secure_remove_env_file(p)
 
 
 def gh_binary() -> str:

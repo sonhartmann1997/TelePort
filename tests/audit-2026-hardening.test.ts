@@ -2,9 +2,18 @@ import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
+import {
+  loadUserPskStore,
+  persistTrustedUserPskIfAbsent,
+  planKeyringEpochRotation,
+  resolveOrCreateTrustedUserPsk,
+  saveUserPskStore,
+  type VerifiedDirectoryDevice,
+} from '../scripts/admin-ops';
 import {
   bytesToBase64Url,
   bytesToHex,
@@ -14,6 +23,13 @@ import {
   utf8ToBytes,
   wrapKeyEnvelopeV2,
 } from '../src/crypto/teleport-crypto-v2';
+import {
+  generateEd25519Keypair,
+  generateX25519Keypair,
+  signDeviceEncKeyBind,
+  verifyDeviceEncKeyBind,
+} from '../src/crypto/teleport-crypto';
+import { TelePortClientKeyring, TP_TG_RECOVERY_PART_B_SLOT } from '../src/crypto/teleport-keyring';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -1253,7 +1269,12 @@ if missing:
 
   // 18. Checkpoint 2: Dual SW message listener deduplication & tma-vault fallback TP_DEV_AUTH_V2 contract
   const fsMod = await import('node:fs');
-  const shell08c1Src = fsMod.readFileSync('worker-modules/08c-1-tma-js-bootstrap-state-keyring.js', 'utf8');
+  const shell08c1Src = fsMod
+    .readdirSync('worker-modules')
+    .filter((f) => f.startsWith('08c-1') && f.endsWith('.js'))
+    .sort()
+    .map((f) => fsMod.readFileSync(path.join('worker-modules', f), 'utf8'))
+    .join('\n');
   const tmaVaultSrc = fsMod.readFileSync('src/mtproto/tma-vault.ts', 'utf8');
   assert.ok(
     shell08c1Src.includes('__tpSwMessageClaimed') && tmaVaultSrc.includes('__tpSwMessageClaimed'),
@@ -1731,7 +1752,522 @@ if missing:
   assert.equal(ccStrangerJson.user_hash, realTmaUh, 'Already-bound Club Card must never rebind to a foreign caller session');
   console.log('[PASS] 24. Zero-Trust account binding (expired Phase-1 br_ recovery, Club Card atomic pair rebind & hijack lock, direct-tsx fast-path) verified');
 
-  console.log('ALL_AUDIT_2026_HARDENING_TESTS_PASSED (24/24)');
+  // 25. Crypto & Keyring 6-Fix Security Audit Regressions (account-switch isolation, tp_rec_b preservation, strict verifyDeviceEncKeyBind, Leaf-0x01 isolation, 2-vault sync 4xx-only rollback, all-zero rejection & keyringMap.destroy)
+  {
+    // 25a. verifyDeviceEncKeyBind must reject Ed25519==X25519 reuse and small-order/all-zero X25519 keys (no ed25519Verify fallback)
+    const edKp = generateEd25519Keypair();
+    const xKp = generateX25519Keypair();
+    const goodSig = signDeviceEncKeyBind(edKp.privateKeyBytes, 'dev_audit_bind_1', xKp.publicKeyB64u);
+    assert.equal(verifyDeviceEncKeyBind(edKp.publicKeyB64u, 'dev_audit_bind_1', xKp.publicKeyB64u, goodSig), true);
+    const sameKeySig = signDeviceEncKeyBind(edKp.privateKeyBytes, 'dev_audit_bind_2', edKp.publicKeyB64u);
+    assert.equal(
+      verifyDeviceEncKeyBind(edKp.publicKeyB64u, 'dev_audit_bind_2', edKp.publicKeyB64u, sameKeySig),
+      false,
+      'verifyDeviceEncKeyBind must reject Ed25519==X25519 key reuse'
+    );
+    const zeroPub = bytesToBase64Url(new Uint8Array(32));
+    const zeroSig = signDeviceEncKeyBind(edKp.privateKeyBytes, 'dev_audit_bind_3', zeroPub);
+    assert.equal(
+      verifyDeviceEncKeyBind(edKp.publicKeyB64u, 'dev_audit_bind_3', zeroPub, zeroSig),
+      false,
+      'verifyDeviceEncKeyBind must reject all-zero X25519 key'
+    );
+
+    const prevLs = (globalThis as unknown as { localStorage?: Storage }).localStorage;
+    const prevWin = (globalThis as Record<string, unknown>).window;
+    const prevFetchAudit = globalThis.fetch;
+    const memMap = new Map<string, string>();
+    const memStorage: Storage = {
+      get length() {
+        return memMap.size;
+      },
+      clear() {
+        memMap.clear();
+      },
+      getItem(k: string) {
+        return memMap.has(k) ? memMap.get(k)! : null;
+      },
+      key(i: number) {
+        return Array.from(memMap.keys())[i] ?? null;
+      },
+      removeItem(k: string) {
+        memMap.delete(k);
+      },
+      setItem(k: string, v: string) {
+        memMap.set(k, String(v));
+      },
+    };
+
+    try {
+      (globalThis as unknown as { localStorage: Storage }).localStorage = memStorage;
+      const cloudStore = new Map<string, string>();
+      const secStore = new Map<string, string>();
+      const devStore = new Map<string, string>();
+      (globalThis as Record<string, unknown>).window = {
+        location: { origin: 'https://tp.example', hash: '', pathname: '/app', search: '' },
+        dispatchEvent: () => true,
+        Telegram: {
+          WebApp: {
+            version: '9.0',
+            isVersionAtLeast: () => true,
+            SecureStorage: {
+              getItem: (k: string, cb: (err: unknown, val?: string | null) => void) =>
+                cb(null, secStore.has(k) ? secStore.get(k)! : null),
+              setItem: (k: string, v: string, cb?: (err: unknown, stored?: boolean) => void) => {
+                secStore.set(k, v);
+                cb?.(null, true);
+              },
+              removeItem: (k: string, cb?: (err: unknown, removed?: boolean) => void) => {
+                secStore.delete(k);
+                cb?.(null, true);
+              },
+            },
+            DeviceStorage: {
+              getItem: (k: string, cb: (err: unknown, val?: string | null) => void) =>
+                cb(null, devStore.has(k) ? devStore.get(k)! : null),
+              setItem: (k: string, v: string, cb?: (err: unknown, stored?: boolean) => void) => {
+                devStore.set(k, v);
+                cb?.(null, true);
+              },
+              removeItem: (k: string, cb?: (err: unknown, removed?: boolean) => void) => {
+                devStore.delete(k);
+                cb?.(null, true);
+              },
+            },
+            CloudStorage: {
+              getItem: (k: string, cb: (err: unknown, val?: string) => void) => cb(null, cloudStore.get(k) || ''),
+              setItem: (k: string, v: string, cb?: (err: unknown, stored?: boolean) => void) => {
+                cloudStore.set(k, v);
+                cb?.(null, true);
+              },
+              removeItem: (k: string, cb?: (err: unknown, removed?: boolean) => void) => {
+                cloudStore.delete(k);
+                cb?.(null, true);
+              },
+            },
+          },
+        },
+      };
+
+      // 25b. loadFromHardwareStorage rejects all-zero persisted secrets while loading valid ones
+      const validV2Key = new Uint8Array(crypto.randomBytes(32));
+      secStore.set(
+        'tp_keyring',
+        JSON.stringify({
+          '1': bytesToBase64Url(new Uint8Array(32)),
+          '2': bytesToBase64Url(validV2Key),
+        })
+      );
+      secStore.set('tp_user_key', bytesToBase64Url(new Uint8Array(32)));
+      secStore.set('tp_device_psk', bytesToBase64Url(new Uint8Array(32)));
+      secStore.set('tp_user_psk', bytesToBase64Url(new Uint8Array(32)));
+      const krZeroLoad = new TelePortClientKeyring();
+      await krZeroLoad.init();
+      assert.equal(krZeroLoad.hasLiveAppKey(1), false, 'loadFromHardwareStorage must reject all-zero liveAppKey v1');
+      assert.equal(krZeroLoad.hasLiveAppKey(2), true, 'loadFromHardwareStorage must still load valid non-zero liveAppKey v2');
+      assert.equal(krZeroLoad.hasUserPrivateKey(), false, 'loadFromHardwareStorage must reject all-zero userPrivateKey');
+      assert.equal(krZeroLoad.getUserPsk(), null, 'loadFromHardwareStorage must reject all-zero userPsk');
+      assert.equal(
+        (krZeroLoad as unknown as { devicePsk: Uint8Array | null }).devicePsk,
+        null,
+        'loadFromHardwareStorage must reject all-zero devicePsk'
+      );
+
+      // 25c. unwrapReceivedEnvelopes rejects all-zero wrapped app key
+      secStore.clear();
+      devStore.clear();
+      const krUnwrap = new TelePortClientKeyring();
+      await krUnwrap.init();
+      const unwrapDev = await krUnwrap.ensureDeviceKeypair();
+      const unwrapPsk = new Uint8Array(crypto.randomBytes(32));
+      (krUnwrap as unknown as { meta: { user_hash: string }; devicePsk: Uint8Array }).meta.user_hash = 'uh_unwrap_zero';
+      (krUnwrap as unknown as { devicePsk: Uint8Array }).devicePsk = unwrapPsk;
+      const zeroAppEnv = await wrapKeyEnvelopeV2({
+        plaintextKeyBytes: new Uint8Array(32),
+        recipientEncPubB64u: unwrapDev.x25519_pub_b64u,
+        activePsk32: unwrapPsk,
+        userHash: 'uh_unwrap_zero',
+        deviceId: unwrapDev.device_id,
+        keySlot: '1',
+      });
+      const unwrapRes = await (
+        krUnwrap as unknown as {
+          unwrapReceivedEnvelopes: (
+            u?: string,
+            e?: Array<{ key_version: number; wrapped_app_key_b64u: string }>
+          ) => Promise<{ errors: number; appKeysUnwrapped: number }>;
+        }
+      ).unwrapReceivedEnvelopes(undefined, [{ key_version: 1, wrapped_app_key_b64u: zeroAppEnv }]);
+      assert.equal(unwrapRes.appKeysUnwrapped, 0, 'unwrapReceivedEnvelopes must reject all-zero app key');
+      assert.equal(unwrapRes.errors, 1);
+      assert.equal(krUnwrap.hasLiveAppKey(1), false);
+
+      // 25d. Account-switch isolation in refreshSelfEnvelopes + tp_rec_b preservation on handleDeviceRevoked & network error in 2-vault sync
+      secStore.clear();
+      devStore.clear();
+      const krSwitch = new TelePortClientKeyring();
+      await krSwitch.init();
+      await krSwitch.ensureDeviceKeypair();
+      krSwitch.setMonotonicLiveAppKey(3, new Uint8Array(crypto.randomBytes(32)));
+      (krSwitch as unknown as { userPrivateKey: Uint8Array; userPsk: Uint8Array; devicePsk: Uint8Array }).userPrivateKey =
+        new Uint8Array(crypto.randomBytes(32));
+      (krSwitch as unknown as { userPsk: Uint8Array }).userPsk = new Uint8Array(crypto.randomBytes(32));
+      (krSwitch as unknown as { devicePsk: Uint8Array }).devicePsk = new Uint8Array(crypto.randomBytes(32));
+      (krSwitch as unknown as { meta: Record<string, unknown> }).meta.user_hash = 'uh_acct_old';
+      (krSwitch as unknown as { meta: Record<string, unknown> }).meta.role = 'admin';
+      (krSwitch as unknown as { meta: Record<string, unknown> }).meta.is_vip = true;
+      (krSwitch as unknown as { meta: Record<string, unknown> }).meta.db_epoch_id = 'ep_old';
+      (krSwitch as unknown as { meta: Record<string, unknown> }).meta.r2_snapshot_public_url = 'https://old.r2.dev';
+      (krSwitch as unknown as { meta: Record<string, unknown> }).meta.admin_escrow_x25519_pubkey = xKp.publicKeyB64u;
+      (krSwitch as unknown as { meta: Record<string, unknown> }).meta.pinned_admin_ed25519_pubkey = edKp.publicKeyB64u;
+      await krSwitch.persistToHardwareStorage();
+      assert.ok(secStore.has('tp_keyring') && secStore.has('tp_user_key') && secStore.has('tp_device_psk') && secStore.has('tp_user_psk'));
+
+      // Network error during 2-vault sync must NOT roll back newly written tp_rec_b
+      const oldPartB = bytesToBase64Url(new Uint8Array(crypto.randomBytes(32)));
+      cloudStore.set(TP_TG_RECOVERY_PART_B_SLOT, oldPartB);
+      globalThis.fetch = (async () => {
+        throw new Error('ECONNRESET');
+      }) as typeof fetch;
+      const netSyncOk = await krSwitch.syncTelegramTwoVaultRecoveryIfPossible();
+      assert.equal(netSyncOk, false);
+      const afterNetPartB = cloudStore.get(TP_TG_RECOVERY_PART_B_SLOT);
+      assert.ok(afterNetPartB && afterNetPartB !== oldPartB, 'Network drop during 2-vault sync must keep new tp_rec_b');
+
+      // refreshSelfEnvelopes switching to uh_acct_new must isolate all Account Old keys/metadata & remove SecureStorage slots
+      globalThis.fetch = (async () =>
+        new Response(
+          JSON.stringify({
+            ok: true,
+            user_hash: 'uh_acct_new',
+            is_vip: false,
+            device_tier: 'leaf',
+            current_key_version: 1,
+            envelopes: [],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        )) as typeof fetch;
+      await krSwitch.refreshSelfEnvelopes({ force: true });
+      assert.equal(krSwitch.getMeta().user_hash, 'uh_acct_new');
+      assert.equal(krSwitch.getMeta().role, 'member');
+      assert.equal(krSwitch.getMeta().is_vip, false);
+      assert.equal(krSwitch.getMeta().db_epoch_id, '');
+      assert.equal(krSwitch.getMeta().r2_snapshot_public_url, undefined);
+      assert.equal(krSwitch.getMeta().admin_escrow_x25519_pubkey, undefined);
+      assert.equal(krSwitch.hasLiveAppKey(), false);
+      assert.equal(krSwitch.hasUserPrivateKey(), false);
+      assert.equal(krSwitch.getUserPsk(), null);
+      assert.equal((krSwitch as unknown as { devicePsk: Uint8Array | null }).devicePsk, null);
+      assert.equal(secStore.has('tp_user_key'), false, 'Account switch must delete tp_user_key from SecureStorage');
+      assert.equal(secStore.has('tp_device_psk'), false, 'Account switch must delete tp_device_psk from SecureStorage');
+      assert.equal(secStore.has('tp_user_psk'), false, 'Account switch must delete tp_user_psk from SecureStorage');
+
+      // handleDeviceRevoked must NOT wipe account-wide tp_rec_b
+      await krSwitch.handleDeviceRevoked('audit_revoke');
+      assert.equal(cloudStore.get(TP_TG_RECOVERY_PART_B_SLOT), afterNetPartB, 'handleDeviceRevoked must not delete tp_rec_b');
+
+      // Static verification of keyringMap?.destroy() in R2 sync finally block & removal of ed25519Verify fallback
+      const cryptoSrc = fs.readFileSync(path.join(REPO_ROOT, 'src', 'crypto', 'teleport-crypto.ts'), 'utf8');
+      const verifyBindFn = cryptoSrc.slice(
+        cryptoSrc.indexOf('export function verifyDeviceEncKeyBind('),
+        cryptoSrc.indexOf('export function buildDeviceChallengeString(')
+      );
+      assert.ok(
+        verifyBindFn.includes('verifyDeviceEncKeyBindSig(') && !verifyBindFn.includes('ed25519Verify('),
+        'verifyDeviceEncKeyBind must exclusively delegate to verifyDeviceEncKeyBindSig without ed25519Verify fallback'
+      );
+      const syncSrc = fs.readFileSync(path.join(REPO_ROOT, 'src', 'catalog', 'teleport-catalog-sync.ts'), 'utf8');
+      assert.ok(syncSrc.includes('keyringMap?.destroy()'), 'R2 snapshot sync must call keyringMap?.destroy() in finally');
+    } finally {
+      globalThis.fetch = prevFetchAudit;
+      if (prevLs !== undefined) {
+        (globalThis as unknown as { localStorage: Storage }).localStorage = prevLs;
+      } else {
+        delete (globalThis as unknown as { localStorage?: Storage }).localStorage;
+      }
+      if (prevWin !== undefined) {
+        (globalThis as Record<string, unknown>).window = prevWin;
+      } else {
+        delete (globalThis as Record<string, unknown>).window;
+      }
+    }
+  }
+  console.log('[PASS] 25. Crypto & Keyring 6-fix security hardening (account switch, tp_rec_b, strict bind, Leaf-0x01, 2-vault sync, zero-key/destroy hygiene) verified');
+
+  // 26. Setup Studio & Admin-CLI 4-fix security hardening (Flatpak envfile isolation, PSK reuse, rotate-keyring-epoch guard, D1 meta align)
+  {
+    // 26a. helpers_core.py: secrets passed via 0600 temp envfile, never flatpak-spawn --env=KEY=VAL, cleaned up in finally
+    const studioAppDir = path.join(REPO_ROOT, 'tools', 'teleport-setup-flatpak', 'app');
+    const pyFlatpakEnvCheck = `
+import json, os, stat, subprocess, sys
+sys.path.insert(0, sys.argv[1])
+import studio_modules.helpers_core as hc
+
+hc.IN_FLATPAK = True
+secrets_env = {
+    "TP_VAULT_PASSPHRASE": "p@ss'with$quote&space",
+    "TP_SETUP_BOT_TOKEN": "123456789:TEST_SECRET_TOKEN_VALUE",
+    "TG_API_HASH": "0123456789abcdef0123456789abcdef",
+    "HEALTH_SECRET": "health_super_secret_val",
+}
+
+# 1. Verify no --env= or secret leaks on CLI, 0600 permissions, real /bin/sh wrapper delivery + self-unlink
+env_file_seen = None
+with hc.host_command_context(["python3", "-c", "import json, os; print(json.dumps({k: os.environ.get(k) for k in ['TP_VAULT_PASSPHRASE','TP_SETUP_BOT_TOKEN','TG_API_HASH','HEALTH_SECRET']}))"], "/tmp", secrets_env) as cmd:
+    assert cmd[0] == "flatpak-spawn"
+    assert not any(a.startswith("--env=") for a in cmd), f"Found forbidden --env= in cmd: {cmd}"
+    joined = "\\n".join(cmd)
+    for k, v in secrets_env.items():
+        assert v not in joined, f"Secret value for {k} leaked into flatpak-spawn cmdline!"
+    sep_idx = cmd.index("--")
+    sh_cmd = cmd[sep_idx + 1:]
+    assert sh_cmd[0] == "/bin/sh" and sh_cmd[1] == "-c"
+    env_file_seen = sh_cmd[4]
+    assert os.path.isfile(env_file_seen), "Temp envfile must exist inside context"
+    assert stat.S_IMODE(os.stat(env_file_seen).st_mode) == 0o600, "Temp envfile must be chmod 0600"
+    assert stat.S_IMODE(os.stat(os.path.dirname(env_file_seen)).st_mode) == 0o700, "Temp env dir must be chmod 0700"
+    out = subprocess.check_output(sh_cmd, text=True)
+    got = json.loads(out)
+    assert got == secrets_env, f"Env mismatch: {got} != {secrets_env}"
+    assert not os.path.exists(env_file_seen), "Wrapper must unlink envfile before exec"
+
+# 2. Verify finally cleanup deletes envfile even when command is never executed / raises
+env_file_err = None
+try:
+    with hc.host_command_context(["echo", "hi"], "/tmp", {"HEALTH_SECRET": "never_exec_secret"}) as cmd2:
+        env_file_err = cmd2[cmd2.index("--") + 5]
+        assert os.path.isfile(env_file_err)
+        raise RuntimeError("boom")
+except RuntimeError:
+    pass
+assert env_file_err and not os.path.exists(env_file_err), "host_command_context must delete temp envfile in finally on exception"
+
+# 3. Verify invalid env key names are rejected
+rejected = False
+try:
+    hc._create_secret_env_file({"BAD;INJECT": "val"})
+except ValueError:
+    rejected = True
+assert rejected, "Invalid env variable name must be rejected"
+`;
+    execFileSync('python3', ['-c', pyFlatpakEnvCheck, studioAppDir], { stdio: 'pipe' });
+    const helpersCoreSrc = fs.readFileSync(path.join(studioAppDir, 'studio_modules', 'helpers_core.py'), 'utf8');
+    assert.equal(helpersCoreSrc.includes('--env='), false, 'helpers_core.py must never build --env=KEY=VALUE arguments');
+    const shellAmpelSrc = fs.readFileSync(path.join(studioAppDir, 'studio_modules', 'mixin_shell_ampel.py'), 'utf8');
+    const adminCockpitSrc = fs.readFileSync(path.join(studioAppDir, 'studio_modules', 'mixin_admin_cockpit.py'), 'utf8');
+    assert.ok(shellAmpelSrc.includes('with host_command_context('), '_exec_sync_host must use host_command_context');
+    assert.ok(adminCockpitSrc.includes('with host_command_context('), '_exec_quiet_host must use host_command_context');
+
+    // 26b. admin-ops.ts: create-vip-invite & create-club-card reuse existing user_psk for trusted tier instead of overwriting
+    const tmpVault26 = fs.mkdtempSync(path.join(os.tmpdir(), 'tp-audit26-vault-'));
+    try {
+      const existingPskBytes = new Uint8Array(crypto.randomBytes(32));
+      const existingPskB64u = bytesToBase64Url(existingPskBytes);
+      saveUserPskStore(tmpVault26, {
+        version: 1,
+        users: {
+          uh_existing_trusted: {
+            user_psk_b64u: existingPskB64u,
+            label: 'Existing VIP',
+            bound_at: 1700000000000,
+            source: 'live_pairing_trusted',
+          },
+        },
+        pending_invites: {},
+      });
+
+      const resolvedExisting = resolveOrCreateTrustedUserPsk(tmpVault26, 'uh_existing_trusted');
+      assert.equal(resolvedExisting.reused, true, 'Existing trusted user_hash must reuse stored user_psk');
+      assert.equal(bytesToBase64Url(resolvedExisting.userPskBytes), existingPskB64u);
+
+      const decoyPsk = new Uint8Array(crypto.randomBytes(32));
+      const wroteExisting = persistTrustedUserPskIfAbsent(
+        tmpVault26,
+        'uh_existing_trusted',
+        decoyPsk,
+        'Overwritten Name',
+        'vip_welcome_trusted'
+      );
+      assert.equal(wroteExisting, false, 'persistTrustedUserPskIfAbsent must not overwrite existing user_psk');
+      const storeAfterExisting = loadUserPskStore(tmpVault26);
+      assert.equal(storeAfterExisting.users.uh_existing_trusted.user_psk_b64u, existingPskB64u);
+      assert.equal(storeAfterExisting.users.uh_existing_trusted.source, 'live_pairing_trusted');
+
+      const resolvedNew = resolveOrCreateTrustedUserPsk(tmpVault26, 'uh_brand_new');
+      assert.equal(resolvedNew.reused, false, 'New trusted user_hash must generate fresh 32-byte user_psk');
+      assert.equal(resolvedNew.userPskBytes.byteLength, 32);
+      const wroteNew = persistTrustedUserPskIfAbsent(
+        tmpVault26,
+        'uh_brand_new',
+        resolvedNew.userPskBytes,
+        'New VIP',
+        'vip_club_card_trusted'
+      );
+      assert.equal(wroteNew, true);
+      assert.equal(
+        loadUserPskStore(tmpVault26).users.uh_brand_new.user_psk_b64u,
+        bytesToBase64Url(resolvedNew.userPskBytes)
+      );
+    } finally {
+      fs.rmSync(tmpVault26, { recursive: true, force: true });
+    }
+
+    // 26c. admin-ops.ts: rotate-keyring-epoch separates Leaf TVs from invalid Trusted devices and never auto-sets force: true
+    const pskStore26 = {
+      version: 1 as const,
+      users: {
+        uh_ok: { user_psk_b64u: bytesToBase64Url(new Uint8Array(crypto.randomBytes(32))), label: 'Ok', bound_at: now, source: 'test' },
+        uh_bad_sig: { user_psk_b64u: bytesToBase64Url(new Uint8Array(crypto.randomBytes(32))), label: 'BadSig', bound_at: now, source: 'test' },
+        uh_bad_mac: { user_psk_b64u: bytesToBase64Url(new Uint8Array(crypto.randomBytes(32))), label: 'BadMac', bound_at: now, source: 'test' },
+      },
+      pending_invites: {},
+    };
+    const mkDev = (overrides: Partial<VerifiedDirectoryDevice>): VerifiedDirectoryDevice => ({
+      user_hash: 'uh_ok',
+      role: 'member',
+      status: 'active',
+      device_id: 'dev_default',
+      platform: 'web',
+      device_tier: 'trusted',
+      device_name: 'Test Dev',
+      device_pubkey_b64u: 'A'.repeat(43),
+      enc_pub_key: 'B'.repeat(43),
+      enc_key_sig_b64u: 'C'.repeat(86),
+      last_seen_at: now,
+      created_at: now,
+      enc_sig_valid: true,
+      reg_mac_present: false,
+      reg_mac_verified: false,
+      has_user_psk: true,
+      ready_for_key_grant: true,
+      verification_issue: '',
+      ...overrides,
+    });
+    const mixedDevices: VerifiedDirectoryDevice[] = [
+      mkDev({ device_id: 'dev_trusted_ok', user_hash: 'uh_ok', platform: 'web', device_tier: 'trusted' }),
+      mkDev({ device_id: 'dev_fire_tv_leaf', user_hash: 'uh_ok', platform: 'android_tv', device_tier: 'leaf' }),
+      mkDev({ device_id: 'dev_web_leaf', user_hash: 'uh_ok', platform: 'web', device_tier: 'leaf' }),
+      mkDev({ device_id: 'dev_trusted_badsig', user_hash: 'uh_bad_sig', platform: 'android_mobile', device_tier: 'trusted', enc_sig_valid: false }),
+      mkDev({ device_id: 'dev_trusted_nopsk', user_hash: 'uh_no_psk', platform: 'web', device_tier: 'trusted', has_user_psk: false }),
+      mkDev({ device_id: 'dev_trusted_badmac', user_hash: 'uh_bad_mac', platform: 'web', device_tier: 'trusted', reg_mac_present: true, reg_mac_verified: false }),
+    ];
+
+    const planNoForce = planKeyringEpochRotation({
+      devices: mixedDevices,
+      pskStore: pskStore26,
+      forceFlag: false,
+      nextKeyVersion: 3,
+    });
+    assert.equal(planNoForce.commitForce, false, 'rotate-keyring-epoch must NEVER auto-enable force: true');
+    assert.deepEqual(
+      planNoForce.eligibleTrustedDevices.map((d) => d.device_id),
+      ['dev_trusted_ok'],
+      'Only valid non-leaf trusted devices should receive staged envelopes'
+    );
+    assert.deepEqual(
+      planNoForce.leafDevicesNeedingRepair.map((d) => d.device_id),
+      ['dev_fire_tv_leaf', 'dev_web_leaf'],
+      'Leaf devices must be tracked separately from invalid trusted devices'
+    );
+    assert.deepEqual(
+      planNoForce.invalidTrustedDevices.map((d) => `${d.device_id}:${d.reason}`),
+      [
+        'dev_trusted_badsig:INVALID_TP_ENC_BIND_SIG',
+        'dev_trusted_nopsk:MISSING_USER_PSK',
+        'dev_trusted_badmac:REG_MAC_MISMATCH',
+      ]
+    );
+    assert.ok(
+      planNoForce.warnings.some((w) => w.includes('dev_fire_tv_leaf') && w.includes('neu gekoppelt')),
+      'Rotation plan must warn explicitly when Leaf TVs require re-pairing'
+    );
+
+    const planLeafOnlyNoForce = planKeyringEpochRotation({
+      devices: [mkDev({ device_id: 'tv_only_1', platform: 'android_tv' })],
+      pskStore: pskStore26,
+      forceFlag: false,
+      nextKeyVersion: 2,
+    });
+    assert.equal(planLeafOnlyNoForce.commitForce, false, 'Leaf-TV-only directory must not auto-set force: true');
+
+    const planEmptyNoForce = planKeyringEpochRotation({
+      devices: [],
+      pskStore: pskStore26,
+      forceFlag: false,
+      nextKeyVersion: 2,
+    });
+    assert.equal(planEmptyNoForce.commitForce, false, 'Empty directory must not auto-set force: true');
+
+    const planExplicitForce = planKeyringEpochRotation({
+      devices: mixedDevices,
+      pskStore: pskStore26,
+      forceFlag: true,
+      nextKeyVersion: 3,
+    });
+    assert.equal(planExplicitForce.commitForce, true, 'Explicit --force must set commitForce = true');
+
+    const adminOpsSrc = fs.readFileSync(path.join(REPO_ROOT, 'scripts', 'admin-ops.ts'), 'utf8');
+    assert.ok(
+      adminOpsSrc.includes('resolveOrCreateTrustedUserPsk(vaultDir, resolvedTargetUh)') &&
+        adminOpsSrc.includes('resolveOrCreateTrustedUserPsk(vaultDir, resolvedUh)'),
+      'Both create-vip-invite and create-club-card must reuse existing trusted user_psk'
+    );
+    assert.ok(
+      adminOpsSrc.includes('INCOMPLETE_TRUSTED_ENVELOPES') &&
+        adminOpsSrc.includes('force: plan.commitForce') &&
+        !adminOpsSrc.includes('force: forceFlag || leafWithoutPsk.length > 0'),
+      'rotate-keyring-epoch must guard missing trusted envelopes unless --force and never auto-set force: true'
+    );
+
+    // 26d. mixin_import_r2.py: _align_empty_d1_meta_to_snap_rev uses min_write_key_version, valid db_epoch_id, and checks _exec_quiet_host rc
+    const importR2Src = fs.readFileSync(path.join(studioAppDir, 'studio_modules', 'mixin_import_r2.py'), 'utf8');
+    assert.equal(
+      importR2Src.includes('min_supported_key_version'),
+      false,
+      'mixin_import_r2.py must not reference non-existent column min_supported_key_version'
+    );
+    assert.ok(
+      importR2Src.includes('INSERT INTO system_meta (id, db_epoch_id, catalog_revision_id, current_key_version, min_write_key_version, updated_at)'),
+      '_align_empty_d1_meta_to_snap_rev must insert db_epoch_id and min_write_key_version'
+    );
+    assert.ok(
+      importR2Src.includes('rc_m, out_m = self._exec_quiet_host(') && importR2Src.includes('if rc_m != 0:'),
+      '_align_empty_d1_meta_to_snap_rev must evaluate return code from _exec_quiet_host'
+    );
+
+    // Execute the exact SQL against an isolated SQLite DB matching D1 system_meta schema
+    const metaTestDb = new DatabaseSync(':memory:');
+    metaTestDb.exec(
+      "CREATE TABLE system_meta (id INTEGER PRIMARY KEY CHECK (id = 1),schema_version INTEGER NOT NULL DEFAULT 1,db_epoch_id TEXT NOT NULL,current_key_version INTEGER NOT NULL DEFAULT 1,min_write_key_version INTEGER NOT NULL DEFAULT 1,catalog_revision_id INTEGER NOT NULL DEFAULT 0,min_supported_app_version TEXT NOT NULL DEFAULT '1.0.0',client_api_version INTEGER NOT NULL DEFAULT 1,ingest_pub_key TEXT NOT NULL DEFAULT '',beacon_chat_id TEXT NOT NULL DEFAULT '',last_cleanup_at INTEGER NOT NULL DEFAULT 0,updated_at INTEGER NOT NULL)"
+    );
+    const alignSql =
+      "INSERT INTO system_meta (id, db_epoch_id, catalog_revision_id, current_key_version, min_write_key_version, updated_at) " +
+      "VALUES (1, 'ep_2026_12_26_a1b2c3', 1, 1, 1, (CAST(strftime('%s','now') AS INTEGER) * 1000)) " +
+      "ON CONFLICT(id) DO UPDATE SET " +
+      "catalog_revision_id = MAX(catalog_revision_id, 1), " +
+      "db_epoch_id = CASE WHEN TRIM(COALESCE(db_epoch_id, '')) = '' THEN excluded.db_epoch_id ELSE db_epoch_id END, " +
+      "updated_at = excluded.updated_at";
+    metaTestDb.exec(alignSql);
+    const insertedMeta = metaTestDb
+      .prepare('SELECT db_epoch_id, catalog_revision_id, current_key_version, min_write_key_version FROM system_meta WHERE id = 1')
+      .get() as { db_epoch_id: string; catalog_revision_id: number; current_key_version: number; min_write_key_version: number };
+    assert.equal(insertedMeta.db_epoch_id, 'ep_2026_12_26_a1b2c3');
+    assert.equal(insertedMeta.catalog_revision_id, 1);
+    assert.equal(insertedMeta.min_write_key_version, 1);
+
+    // Conflict update must preserve non-empty db_epoch_id and bump catalog_revision_id=0 -> 1
+    metaTestDb.prepare('UPDATE system_meta SET catalog_revision_id = 0 WHERE id = 1').run();
+    const alignSql2 = alignSql.replace('ep_2026_12_26_a1b2c3', 'ep_2026_12_26_ffffff');
+    metaTestDb.exec(alignSql2);
+    const updatedMeta = metaTestDb
+      .prepare('SELECT db_epoch_id, catalog_revision_id FROM system_meta WHERE id = 1')
+      .get() as { db_epoch_id: string; catalog_revision_id: number };
+    assert.equal(updatedMeta.db_epoch_id, 'ep_2026_12_26_a1b2c3', 'ON CONFLICT must preserve existing non-empty db_epoch_id');
+    assert.equal(updatedMeta.catalog_revision_id, 1, 'ON CONFLICT must bump empty catalog_revision_id to 1');
+  }
+  console.log('[PASS] 26. Setup Studio & Admin-CLI 4-fix hardening (0600 envfile, trusted PSK reuse, strict rotation force guard, D1 meta align) verified');
+
+  console.log('ALL_AUDIT_2026_HARDENING_TESTS_PASSED (26/26)');
 }
 
 runTests().catch((err) => {

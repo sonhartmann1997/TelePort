@@ -25,6 +25,7 @@ from studio_modules.helpers_core import (
     detect_catalog_ndjson_path,
     extract_json_array_from_output,
     extract_json_object_from_output,
+    host_command_context,
     load_vault_secrets_0600,
     redact_sensitive_log_text,
     save_config,
@@ -1112,77 +1113,77 @@ class ShellAmpelMixin:
         timeout_sec: Optional[float] = None,
     ) -> Tuple[int, str]:
         """Runs a host command synchronously inside a background worker thread, streaming live output."""
-        cmd = build_host_command(argv, cwd, extra_env)
-        env = os.environ.copy()
-        if not IN_FLATPAK and extra_env:
-            env.update(extra_env)
-        collected: List[str] = []
-        try:
-            proc = subprocess.Popen(
-                cmd,
-                cwd=None if IN_FLATPAK else cwd,
-                env=env,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                text=True,
-                bufsize=1,
-            )
-        except OSError as exc:
-            err_msg = f"Befehl konnte nicht gestartet werden: {exc}"
-            if log_output:
-                self.append_log(err_msg)
-            return -1, err_msg
-        timed_out = threading.Event()
-        watchdog: Optional[threading.Timer] = None
-        if timeout_sec is not None and timeout_sec > 0:
-            def _on_timeout() -> None:
-                timed_out.set()
-                try:
-                    proc.terminate()
-                except Exception:
-                    pass
-                try:
-                    proc.wait(timeout=2)
-                except Exception:
-                    try:
-                        proc.kill()
-                    except Exception:
-                        pass
-            watchdog = threading.Timer(timeout_sec, _on_timeout)
-            watchdog.daemon = True
-            watchdog.start()
-        try:
-            assert proc.stdout is not None
-            for raw_line in proc.stdout:
-                line = raw_line.rstrip("\r\n")
-                if line.startswith("PROGRESS_JSON:"):
-                    try:
-                        ev = json.loads(line[len("PROGRESS_JSON:") :])
-                        pct = float(ev.get("percent", 0)) / 100.0
-                        msg = str(ev.get("message", ""))
-                        self._has_exact_progress = True
-                        self._set_status(f"{msg} ({int(pct * 100)}%)", pct)
-                        self.append_log(f"[{int(pct * 100)}%] {msg}")
-                        if on_line is not None:
-                            on_line(line)
-                        continue
-                    except Exception:
-                        pass
-                collected.append(line)
-                if on_line is not None:
-                    try:
-                        on_line(line)
-                    except Exception:
-                        pass
+        with host_command_context(argv, cwd, extra_env) as cmd:
+            env = os.environ.copy()
+            if not IN_FLATPAK and extra_env:
+                env.update(extra_env)
+            collected: List[str] = []
+            try:
+                proc = subprocess.Popen(
+                    cmd,
+                    cwd=None if IN_FLATPAK else cwd,
+                    env=env,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    text=True,
+                    bufsize=1,
+                )
+            except OSError as exc:
+                err_msg = f"Befehl konnte nicht gestartet werden: {exc}"
                 if log_output:
-                    self.append_log(line)
-            rc = proc.wait()
-        finally:
-            if watchdog is not None:
-                watchdog.cancel()
-        if timed_out.is_set():
-            return -1, f"Zeitüberschreitung nach {int(timeout_sec or 0)}s."
-        return rc, "\n".join(collected)
+                    self.append_log(err_msg)
+                return -1, err_msg
+            timed_out = threading.Event()
+            watchdog: Optional[threading.Timer] = None
+            if timeout_sec is not None and timeout_sec > 0:
+                def _on_timeout() -> None:
+                    timed_out.set()
+                    try:
+                        proc.terminate()
+                    except Exception:
+                        pass
+                    try:
+                        proc.wait(timeout=2)
+                    except Exception:
+                        try:
+                            proc.kill()
+                        except Exception:
+                            pass
+                watchdog = threading.Timer(timeout_sec, _on_timeout)
+                watchdog.daemon = True
+                watchdog.start()
+            try:
+                assert proc.stdout is not None
+                for raw_line in proc.stdout:
+                    line = raw_line.rstrip("\r\n")
+                    if line.startswith("PROGRESS_JSON:"):
+                        try:
+                            ev = json.loads(line[len("PROGRESS_JSON:") :])
+                            pct = float(ev.get("percent", 0)) / 100.0
+                            msg = str(ev.get("message", ""))
+                            self._has_exact_progress = True
+                            self._set_status(f"{msg} ({int(pct * 100)}%)", pct)
+                            self.append_log(f"[{int(pct * 100)}%] {msg}")
+                            if on_line is not None:
+                                on_line(line)
+                            continue
+                        except Exception:
+                            pass
+                    collected.append(line)
+                    if on_line is not None:
+                        try:
+                            on_line(line)
+                        except Exception:
+                            pass
+                    if log_output:
+                        self.append_log(line)
+                rc = proc.wait()
+            finally:
+                if watchdog is not None:
+                    watchdog.cancel()
+            if timed_out.is_set():
+                return -1, f"Zeitüberschreitung nach {int(timeout_sec or 0)}s."
+            return rc, "\n".join(collected)
 
     def _run_background(
         self,

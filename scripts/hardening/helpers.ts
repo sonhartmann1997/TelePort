@@ -47,3 +47,28 @@ export function readMainActivityKtGroup(baseDir: string = process.cwd()): string
   }
   return files.map((f) => fs.readFileSync(path.join(ktDir, f), 'utf8')).join('\n\n');
 }
+
+function readTsEntryWithSubdir(entryRel: string, subdirRel: string, baseDir: string = process.cwd()): string {
+  const entryAbs = path.resolve(baseDir, entryRel);
+  const subAbs = path.resolve(baseDir, subdirRel);
+  const subFiles = fs.existsSync(subAbs)
+    ? fs
+        .readdirSync(subAbs)
+        .filter((f) => f.endsWith('.ts') || f.endsWith('.tsx'))
+        .sort()
+        .map((f) => path.join(subAbs, f))
+    : [];
+  return [entryAbs, ...subFiles].map((p) => fs.readFileSync(p, 'utf8')).join('\n\n');
+}
+
+export function readKeyringSource(baseDir: string = process.cwd()): string {
+  return readTsEntryWithSubdir('src/crypto/teleport-keyring.ts', 'src/crypto/keyring', baseDir);
+}
+
+export function readCatalogSyncSource(baseDir: string = process.cwd()): string {
+  return readTsEntryWithSubdir('src/catalog/teleport-catalog-sync.ts', 'src/catalog/sync', baseDir);
+}
+
+export function readTmaVaultSource(baseDir: string = process.cwd()): string {
+  return readTsEntryWithSubdir('src/mtproto/tma-vault.ts', 'src/mtproto/vault', baseDir);
+}

@@ -154,6 +154,54 @@ export function saveUserPskStore(vaultDir: string, store: UserPskStore): void {
   writeJsonFile0600(path.join(path.resolve(vaultDir), 'user-psks.json'), store);
 }
 
+export function resolveOrCreateTrustedUserPsk(
+  vaultDir: string,
+  targetUserHash: string
+): { userPskBytes: Uint8Array; reused: boolean } {
+  const uh = targetUserHash.trim();
+  if (uh) {
+    const pskStore = loadUserPskStore(vaultDir);
+    const existingB64u = String(pskStore.users[uh]?.user_psk_b64u || '').trim();
+    if (existingB64u) {
+      const existingBytes = base64UrlToBytes(existingB64u);
+      const isNonZero = existingBytes.byteLength === 32 && existingBytes.some((b) => b !== 0);
+      if (isNonZero) {
+        return { userPskBytes: existingBytes, reused: true };
+      }
+      existingBytes.fill(0);
+    }
+  }
+  return { userPskBytes: new Uint8Array(crypto.randomBytes(32)), reused: false };
+}
+
+export function persistTrustedUserPskIfAbsent(
+  vaultDir: string,
+  targetUserHash: string,
+  userPskBytes: Uint8Array,
+  label: string,
+  source: string
+): boolean {
+  const uh = targetUserHash.trim();
+  if (!uh) return false;
+  const pskStore = loadUserPskStore(vaultDir);
+  const existing = pskStore.users[uh];
+  if (existing && String(existing.user_psk_b64u || '').trim()) {
+    if (!existing.label && label.trim()) {
+      existing.label = label.trim();
+      saveUserPskStore(vaultDir, pskStore);
+    }
+    return false;
+  }
+  pskStore.users[uh] = {
+    user_psk_b64u: bytesToBase64Url(userPskBytes),
+    label: label.trim(),
+    bound_at: Date.now(),
+    source,
+  };
+  saveUserPskStore(vaultDir, pskStore);
+  return true;
+}
+
 // ============================================================================
 // K4 Helpers: X25519 Escrow, Keyring History, Live Pairing & Printable Club Card
 // ============================================================================
@@ -1212,6 +1260,7 @@ interface RawDirectoryDevice {
   status?: string;
   device_id: string;
   platform: string;
+  device_tier?: string;
   device_name: string;
   device_pubkey_b64u: string;
   enc_pub_key: string;
@@ -1242,6 +1291,112 @@ export interface VerifiedDirectoryDevice extends RawDirectoryDevice {
   has_user_psk: boolean;
   ready_for_key_grant: boolean;
   verification_issue: string;
+}
+
+export interface KeyringRotationPlan {
+  eligibleTrustedDevices: VerifiedDirectoryDevice[];
+  leafDevicesNeedingRepair: Array<{
+    user_hash: string;
+    device_id: string;
+    platform: string;
+    device_name: string;
+  }>;
+  invalidTrustedDevices: Array<{
+    user_hash: string;
+    device_id: string;
+    platform: string;
+    device_name: string;
+    reason: string;
+  }>;
+  commitForce: boolean;
+  warnings: string[];
+}
+
+export function isLeafDirectoryDevice(
+  dev: Pick<VerifiedDirectoryDevice, 'platform' | 'device_tier'>
+): boolean {
+  const tier = String(dev.device_tier || '').trim().toLowerCase();
+  if (tier === 'leaf') return true;
+  const platform = String(dev.platform || '').trim().toLowerCase();
+  return platform === 'android_tv';
+}
+
+export function planKeyringEpochRotation(opts: {
+  devices: VerifiedDirectoryDevice[];
+  pskStore: UserPskStore;
+  forceFlag: boolean;
+  nextKeyVersion: number;
+}): KeyringRotationPlan {
+  const eligibleTrustedDevices: VerifiedDirectoryDevice[] = [];
+  const leafDevicesNeedingRepair: KeyringRotationPlan['leafDevicesNeedingRepair'] = [];
+  const invalidTrustedDevices: KeyringRotationPlan['invalidTrustedDevices'] = [];
+
+  for (const dev of opts.devices) {
+    if (isLeafDirectoryDevice(dev)) {
+      leafDevicesNeedingRepair.push({
+        user_hash: dev.user_hash,
+        device_id: dev.device_id,
+        platform: dev.platform,
+        device_name: dev.device_name || '',
+      });
+      continue;
+    }
+    if (!dev.enc_sig_valid) {
+      invalidTrustedDevices.push({
+        user_hash: dev.user_hash,
+        device_id: dev.device_id,
+        platform: dev.platform,
+        device_name: dev.device_name || '',
+        reason: 'INVALID_TP_ENC_BIND_SIG',
+      });
+      continue;
+    }
+    const rec = opts.pskStore.users[dev.user_hash];
+    if (!rec || !String(rec.user_psk_b64u || '').trim()) {
+      invalidTrustedDevices.push({
+        user_hash: dev.user_hash,
+        device_id: dev.device_id,
+        platform: dev.platform,
+        device_name: dev.device_name || '',
+        reason: 'MISSING_USER_PSK',
+      });
+      continue;
+    }
+    if (dev.reg_mac_present && !dev.reg_mac_verified) {
+      invalidTrustedDevices.push({
+        user_hash: dev.user_hash,
+        device_id: dev.device_id,
+        platform: dev.platform,
+        device_name: dev.device_name || '',
+        reason: 'REG_MAC_MISMATCH',
+      });
+      continue;
+    }
+    eligibleTrustedDevices.push(dev);
+  }
+
+  const warnings: string[] = [];
+  if (leafDevicesNeedingRepair.length > 0) {
+    const leafIds = leafDevicesNeedingRepair.map((d) => d.device_id).join(', ');
+    warnings.push(
+      `WARNUNG: ${leafDevicesNeedingRepair.length} Leaf-/TV-Gerät(e) (${leafIds}) besitzen keinen user_psk und erhalten kein v${opts.nextKeyVersion}-Envelope — diese Leaf-TVs müssen für neue Inhalte ab v${opts.nextKeyVersion} neu gekoppelt werden` +
+        (opts.forceFlag ? '.' : ' (Commit ohne Leaf-Envelopes erfordert explizites --force).')
+    );
+  }
+  if (invalidTrustedDevices.length > 0) {
+    const invSummary = invalidTrustedDevices.map((d) => `${d.device_id}:${d.reason}`).join(', ');
+    warnings.push(
+      `WARNUNG: ${invalidTrustedDevices.length} ungültige(s) Trusted-Gerät(e) können kein v${opts.nextKeyVersion}-Envelope erhalten (${invSummary}).`
+    );
+  }
+
+  return {
+    eligibleTrustedDevices,
+    leafDevicesNeedingRepair,
+    invalidTrustedDevices,
+    commitForce: Boolean(opts.forceFlag),
+    warnings,
+  };
 }
 
 export async function verifyAndBindDirectory(opts: {
@@ -1609,6 +1764,7 @@ async function main() {
   let restoreEscrowFlag = false;
   let cardIdArg = '';
   let targetUserHashArg = '';
+  let strictTargetFlag = false;
 
   for (let i = 1; i < args.length; i++) {
     const a = args[i];
@@ -1617,6 +1773,7 @@ async function main() {
     else if (a === '--tg-id') tgId = args[++i] ?? '';
     else if (a === '--user-hash') userHashArg = args[++i] ?? '';
     else if (a === '--target-user-hash') targetUserHashArg = args[++i] ?? '';
+    else if (a === '--strict-target') strictTargetFlag = true;
     else if (a === '--device-id') deviceIdArg = args[++i] ?? '';
     else if (a === '--role') role = args[++i] ?? 'member';
     else if (a === '--status') {
@@ -2434,6 +2591,18 @@ async function main() {
     // K4: 1-Click VIP Key Cockpit (Welcome-Envelopes, Live-Pairing, Rotation, Club Cards)
     // ========================================================================
 
+    if (sub === 'cleanup-orphan-placeholders') {
+      const res = await signedAdminFetch({
+        workerUrl,
+        method: 'POST',
+        apiPath: '/api/v1/admin/users/cleanup-orphans',
+        body: {},
+        adminPrivKey32: adminPriv,
+      });
+      console.log(JSON.stringify(res.data, null, 2));
+      return;
+    }
+
     if (sub === 'create-vip-invite') {
       const displayName = (vipNameArg || inviteLabel).trim();
       if (!displayName) {
@@ -2453,7 +2622,9 @@ async function main() {
       const inviteId = `inv_${bytesToHex(new Uint8Array(crypto.randomBytes(8)))}`;
       const code16 = generateVipInviteCode16();
       const freshUserKey = new Uint8Array(crypto.randomBytes(32));
-      const freshUserPsk = deviceTierArg === 'trusted' ? new Uint8Array(crypto.randomBytes(32)) : null;
+      const trustedPskRes =
+        deviceTierArg === 'trusted' ? resolveOrCreateTrustedUserPsk(vaultDir, resolvedTargetUh) : null;
+      const freshUserPsk = trustedPskRes?.userPskBytes ?? null;
       const liveAppKeyBytes = base64UrlToBytes(keyringBundle.app_keys[String(keyringBundle.active_app_key_version)]);
 
       try {
@@ -2498,20 +2669,20 @@ async function main() {
             device_tier: deviceTierArg,
             label_hint_enc: labelHintEnc,
             ...(resolvedTargetUh ? { target_user_hash: resolvedTargetUh } : {}),
+            ...(strictTargetFlag && resolvedTargetUh ? { strict_target: true } : {}),
             expires_in_hours: Math.max(1, Math.min(168, inviteHours)),
           },
           adminPrivKey32: adminPriv,
         });
 
         if (freshUserPsk && resolvedTargetUh) {
-          const pskStore = loadUserPskStore(vaultDir);
-          pskStore.users[resolvedTargetUh] = {
-            user_psk_b64u: bytesToBase64Url(freshUserPsk),
-            label: displayName,
-            bound_at: Date.now(),
-            source: 'vip_welcome_trusted',
-          };
-          saveUserPskStore(vaultDir, pskStore);
+          persistTrustedUserPskIfAbsent(
+            vaultDir,
+            resolvedTargetUh,
+            freshUserPsk,
+            displayName,
+            'vip_welcome_trusted'
+          );
         }
 
         const metaStore = loadVipInvitesMetaStore(vaultDir);
@@ -2924,19 +3095,26 @@ async function main() {
       try {
         const pskStore = loadUserPskStore(vaultDir);
         const devices = verified.activeVerifiedDevices;
-        const staged: Array<{ user_hash: string; device_id: string; wrapped_app_key_b64u: string }> = [];
-        const leafWithoutPsk: string[] = [];
+        const plan = planKeyringEpochRotation({
+          devices,
+          pskStore,
+          forceFlag,
+          nextKeyVersion: nextKv,
+        });
+        for (const w of plan.warnings) {
+          console.warn(w);
+        }
+        if (plan.invalidTrustedDevices.length > 0 && !forceFlag) {
+          const details = plan.invalidTrustedDevices.map((d) => `${d.device_id}:${d.reason}`).join(', ');
+          throw new Error(
+            `INCOMPLETE_TRUSTED_ENVELOPES: ${plan.invalidTrustedDevices.length} Trusted-Gerät(e) können kein v${nextKv}-Envelope erhalten (${details}). Behebe die betroffenen Geräte oder übergebe explizit --force.`
+          );
+        }
 
-        for (const dev of devices) {
-          if (!dev.enc_sig_valid) {
-            leafWithoutPsk.push(dev.device_id);
-            continue;
-          }
+        const staged: Array<{ user_hash: string; device_id: string; wrapped_app_key_b64u: string }> = [];
+        for (const dev of plan.eligibleTrustedDevices) {
           const rec = pskStore.users[dev.user_hash];
-          if (!rec || (dev.reg_mac_present && !dev.reg_mac_verified)) {
-            leafWithoutPsk.push(dev.device_id);
-            continue;
-          }
+          if (!rec) continue;
           const userPskBytes = base64UrlToBytes(rec.user_psk_b64u);
           let devPsk: Uint8Array | null = null;
           try {
@@ -2979,7 +3157,7 @@ async function main() {
             phase: 'commit',
             key_version: nextKv,
             min_write_key_version: nextKv,
-            force: forceFlag || leafWithoutPsk.length > 0 || devices.length === 0,
+            force: plan.commitForce,
           },
           adminPrivKey32: adminPriv,
         });
@@ -3008,7 +3186,11 @@ async function main() {
                 .map((k) => Number(k))
                 .sort((a, b) => a - b),
               envelopes_staged: staged.length,
-              leaf_devices_kept_on_keyring: leafWithoutPsk.length,
+              leaf_devices_kept_on_keyring: plan.leafDevicesNeedingRepair.length,
+              leaf_devices_needing_repair: plan.leafDevicesNeedingRepair,
+              invalid_trusted_devices: plan.invalidTrustedDevices,
+              warnings: plan.warnings,
+              force_used: plan.commitForce,
               reencrypted_rows: 0,
               commit: commitRes.data,
             },
@@ -3041,7 +3223,9 @@ async function main() {
       const primaryCardId = `cc_${bytesToHex(new Uint8Array(crypto.randomBytes(8)))}`;
       const fallbackCardId = `${primaryCardId}_fb`;
       const freshUserKey = new Uint8Array(crypto.randomBytes(32));
-      const freshUserPsk = deviceTierArg === 'trusted' ? new Uint8Array(crypto.randomBytes(32)) : null;
+      const trustedPskRes =
+        deviceTierArg === 'trusted' ? resolveOrCreateTrustedUserPsk(vaultDir, resolvedUh) : null;
+      const freshUserPsk = trustedPskRes?.userPskBytes ?? null;
 
       let primaryCard: Awaited<ReturnType<typeof generateClubCardPayloadV1>> | null = null;
       let fallbackCard: Awaited<ReturnType<typeof generateClubCardPayloadV1>> | null = null;
@@ -3106,14 +3290,13 @@ async function main() {
         });
 
         if (freshUserPsk) {
-          const pskStore = loadUserPskStore(vaultDir);
-          pskStore.users[resolvedUh] = {
-            user_psk_b64u: bytesToBase64Url(freshUserPsk),
-            label: displayName,
-            bound_at: Date.now(),
-            source: 'vip_club_card_trusted',
-          };
-          saveUserPskStore(vaultDir, pskStore);
+          persistTrustedUserPskIfAbsent(
+            vaultDir,
+            resolvedUh,
+            freshUserPsk,
+            displayName,
+            'vip_club_card_trusted'
+          );
         }
         saveAdminContactLabel(vaultDir, resolvedUh, displayName, tgId.trim());
 

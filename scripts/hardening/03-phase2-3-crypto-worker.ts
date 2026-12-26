@@ -50,6 +50,8 @@ import {
   readWorkerModuleGroup,
   readSetupStudioSource,
   readMainActivityKtGroup,
+  readKeyringSource,
+  readTmaVaultSource,
 } from './helpers';
 
 export async function testPhase2ZeroKnowledgeCryptoAndPairingHardening(): Promise<void> {
@@ -502,7 +504,7 @@ export async function testPhase2ZeroKnowledgeCryptoAndPairingHardening(): Promis
 
   // 5. Static Audit Guards for Non-Extractable IDB Wrap Key, No Hardcoded Seed, and Android 600k PBKDF2
   {
-    const vaultSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/mtproto/tma-vault.ts'), 'utf8');
+    const vaultSrc = readTmaVaultSource();
     assert.ok(
       !vaultSrc.includes('"teleport-v1-local-vault"'),
       'Hardcoded fallback seed "teleport-v1-local-vault" must be completely removed from tma-vault.ts'
@@ -523,7 +525,7 @@ export async function testPhase2ZeroKnowledgeCryptoAndPairingHardening(): Promis
         adminClientSrc.includes('AdminSignerWorkerHost'),
       'teleport-admin-client.ts must enforce X-Admin-Sig, local 127.0.0.1 origin, isolated WebWorker signer, and <=40 envelope pagination'
     );
-    const keyringSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/crypto/teleport-keyring.ts'), 'utf8');
+    const keyringSrc = readKeyringSource();
     assert.ok(
       !keyringSrc.includes('idb_fallback_') &&
         !keyringSrc.includes('admin_idb_') &&

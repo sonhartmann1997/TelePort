@@ -49,7 +49,7 @@ class WatchProgressSyncWorker(
         const val KEY_EPISODE = "episode"
 
         private const val WORK_NAME_PREFIX = "tp_watch_progress_sync_"
-        private const val MAX_OCC_CONFLICT_DEPTH = 3
+        private const val MAX_OCC_CONFLICT_DEPTH = 6
 
         /**
          * Enqueues a `OneTimeWorkRequest` in `WorkManager` to upload the latest local SQLite
@@ -169,6 +169,7 @@ class WatchProgressSyncWorker(
         initialRow: TeleportLocalCatalogDb.WatchProgressRow
     ): SyncOutcome {
         var baseRevisionId = initialRow.revisionId
+        var targetAadRevisionId: Long? = null
         var positionSec = initialRow.positionSec
         var durationSec = initialRow.durationSec
         var updatedAt = initialRow.updatedAt
@@ -200,7 +201,7 @@ class WatchProgressSyncWorker(
                 put("updated_at", updatedAt)
             }.toString()
 
-            val nextRevisionId = baseRevisionId + 1L
+            val nextRevisionId = (targetAadRevisionId ?: (baseRevisionId + 1L)).coerceAtLeast(baseRevisionId + 1L)
             val aadV2 = TeleportCrypto.buildWatchProgressAadV2(
                 userHash = userHash,
                 profileId = initialRow.profileId,
@@ -226,6 +227,7 @@ class WatchProgressSyncWorker(
                     put("episode", initialRow.episode)
                     put("base_revision_id", baseRevisionId)
                     put("expected_revision_id", baseRevisionId)
+                    put("aad_revision_id", nextRevisionId)
                     put("key_version", kv)
                     put("encrypted_state_b64u", enc)
                     put("updated_at", updatedAt)
@@ -280,12 +282,24 @@ class WatchProgressSyncWorker(
                 }
                 // User scrubbed locally while HTTP POST was in flight -> rebase onto newRevisionId and sync newer state
                 baseRevisionId = maxOf(baseRevisionId, newRevisionId)
+                targetAadRevisionId = null
                 idempotencyKey = "wp_${UUID.randomUUID()}"
                 continue
             }
 
+            // 409 AAD_REVISION_MISMATCH -> Re-encrypt with server's exact next_revision_id and retry
+            if (response.statusCode == 409 && respJson?.optString("error") == "AAD_REVISION_MISMATCH") {
+                val serverNextRev = respJson.optLong("next_revision_id", -1L)
+                if (serverNextRev >= 1L) {
+                    targetAadRevisionId = serverNextRev
+                    idempotencyKey = "wp_${UUID.randomUUID()}"
+                    continue
+                }
+            }
+
             // OCC 409 VERSION_CONFLICT -> Automatic LWW-Merge over server_row
             if (response.statusCode == 409 && respJson?.optString("error") == "VERSION_CONFLICT") {
+                val serverNextRev = respJson.optLong("next_revision_id", -1L)
                 val serverRow = respJson.optJSONObject("server_row")
                 if (serverRow != null) {
                     val serverRevId = serverRow.optLong("revision_id", baseRevisionId)
@@ -355,11 +369,13 @@ class WatchProgressSyncWorker(
                             return SyncOutcome.SUCCESS
                         }
                         baseRevisionId = serverRevId
+                        targetAadRevisionId = if (serverNextRev > serverRevId) serverNextRev else null
                         idempotencyKey = "wp_${UUID.randomUUID()}"
                         continue
                     } else {
                         // Local wins LWW -> rebase base_revision_id onto serverRow.revision_id and retry
                         baseRevisionId = serverRevId
+                        targetAadRevisionId = if (serverNextRev > serverRevId) serverNextRev else null
                         idempotencyKey = "wp_${UUID.randomUUID()}"
                         continue
                     }
@@ -367,6 +383,7 @@ class WatchProgressSyncWorker(
                     val fallbackServerRev = respJson.optLong("server_revision_id", -1L)
                     if (fallbackServerRev >= 0L) {
                         baseRevisionId = fallbackServerRev
+                        targetAadRevisionId = if (serverNextRev > fallbackServerRev) serverNextRev else null
                         idempotencyKey = "wp_${UUID.randomUUID()}"
                         continue
                     }

@@ -1838,7 +1838,7 @@
       mirror_proposals: ["proposal_id", "submitter_user_hash", "submitter_device_id", "submitter_role", "kind", "media_id", "season", "episode", "encrypted_proposal_b64u", "device_sig_b64u", "status", "created_at", "updated_at"],
       replication_jobs: ["job_id", "source_channel_id", "source_msg_id", "target_channel_id", "media_id", "status", "fail_count", "last_error", "created_at", "updated_at"],
       invite_tokens: ["token_hash", "label", "max_uses", "used_count", "is_revoked", "expires_at", "created_at"],
-      welcome_envelopes: ["invite_id", "claim_token_hash_b64u", "envelope_b64u", "role", "device_tier", "label_hint_enc", "target_user_hash", "claimed_by_device_id", "claim_lock_until_ms", "failed_attempts", "expires_at_ms", "created_at_ms", "status"],
+      welcome_envelopes: ["invite_id", "claim_token_hash_b64u", "envelope_b64u", "role", "device_tier", "label_hint_enc", "target_user_hash", "strict_target", "claimed_by_device_id", "claim_lock_until_ms", "failed_attempts", "expires_at_ms", "created_at_ms", "status"],
       recovery_vaults: ["user_hash", "part_a_b64u", "vault_envelope_b64u", "escrow_user_key_b64u", "pin_token_hash_b64u", "pin_failed_attempts", "updated_at_ms"],
       club_cards: ["card_id", "user_hash", "claim_token_hash_b64u", "envelope_b64u", "device_tier", "failed_attempts", "status", "created_at_ms", "last_used_at_ms"],
     };

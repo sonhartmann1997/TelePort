@@ -20,6 +20,7 @@ from studio_modules.helpers_core import (
 )
 
 from studio_modules.helpers_diagnostics import (
+    is_orphan_br_placeholder,
     platform_icon_and_label,
     translate_teleport_cli_error,
 )
@@ -116,6 +117,8 @@ class VipKeysMixin:
                     continue
                 uh_val = str(u_entry.get("user_hash") or "").strip()
                 if not uh_val:
+                    continue
+                if is_orphan_br_placeholder(u_entry) and uh_val != preselect_uh:
                     continue
                 c_name = str((contacts_map.get(uh_val) or {}).get("label") or u_entry.get("local_label") or uh_val[:12])
                 act_cnt = len([d for d in (u_entry.get("devices") or []) if isinstance(d, dict) and not d.get("is_revoked")])
@@ -772,6 +775,8 @@ class VipKeysMixin:
                 continue
             uh = str(u.get("user_hash") or "")
             if not uh:
+                continue
+            if is_orphan_br_placeholder(u) and uh != ticket_target_uh:
                 continue
             c_lbl = str((contacts.get(uh) or {}).get("label") or u.get("local_label") or uh[:12])
             act_dev_choices = self._format_live_pairing_device_choices(u)

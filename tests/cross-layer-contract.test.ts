@@ -143,9 +143,12 @@ function runContractSuite(): void {
   // 3. Web/TMA <-> TS Keyring / Catalog / StreamBridge / SW Contract
   // ---------------------------------------------------------------------------
   const webBlob = webTmaWorkerFiles.map(readText).join('\n');
-  const keyringSrc = readText('src/crypto/teleport-keyring.ts');
-  const catalogSrc = readText('src/catalog/teleport-catalog-sync.ts');
-  const vaultSrc = readText('src/mtproto/tma-vault.ts');
+  const keyringFiles = ['src/crypto/teleport-keyring.ts', ...listFiles('src/crypto/keyring', (n) => n.endsWith('.ts'))];
+  const catalogFiles = ['src/catalog/teleport-catalog-sync.ts', ...listFiles('src/catalog/sync', (n) => n.endsWith('.ts'))];
+  const vaultFiles = ['src/mtproto/tma-vault.ts', ...listFiles('src/mtproto/vault', (n) => n.endsWith('.ts'))];
+  const keyringSrc = keyringFiles.map(readText).join('\n');
+  const catalogSrc = catalogFiles.map(readText).join('\n');
+  const vaultSrc = vaultFiles.map(readText).join('\n');
   const swSrc = readText('public/sw.js');
 
   const checkWindowApiMethods = (globalName: string, implSources: string[]) => {
@@ -156,7 +159,7 @@ function runContractSuite(): void {
     }
     const combinedImpl = implSources.join('\n');
     const missing = [...called].filter((fn) => {
-      const defRx = new RegExp(`(?:\\b(?:public|async)\\s+)*\\b${fn}\\s*\\(|\\b${fn}\\s*:\\s*(?:async\\s*)?\\(`);
+      const defRx = new RegExp(`(?:\\b(?:export|public|async)\\s+)*(?:function\\s+)?\\b${fn}\\s*\\(|\\b${fn}\\s*:\\s*(?:async\\s*)?\\(`);
       return !defRx.test(combinedImpl);
     });
     assert.deepEqual(
@@ -169,7 +172,8 @@ function runContractSuite(): void {
 
   const keyringCallCount = checkWindowApiMethods('TelePortKeyring', [keyringSrc]);
   const catalogCallCount = checkWindowApiMethods('TelePortCatalog', [catalogSrc]);
-  const streamBridgeCallCount = checkWindowApiMethods('TelePortStreamBridge', [vaultSrc]);
+  const vaultCallCount = checkWindowApiMethods('TelePortVault', [vaultSrc]);
+  assert.ok(vaultCallCount >= 5, `Expected >=5 TelePortVault methods called from Web TMA, found ${vaultCallCount}`);
 
   // SW <-> Vault/08c-1 message contract + dual-listener deduplication
   for (const swMsg of [
@@ -186,7 +190,7 @@ function runContractSuite(): void {
     'Both tma-vault.ts and 08c-1 must deduplicate SW message handling via __tpSwMessageClaimed'
   );
   console.log(
-    `[PASS] 3. Web <-> TS API & SW contract (Keyring:${keyringCallCount}, Catalog:${catalogCallCount}, StreamBridge:${streamBridgeCallCount} methods + SW dedupe)`
+    `[PASS] 3. Web <-> TS API & SW contract (Keyring:${keyringCallCount}, Catalog:${catalogCallCount}, Vault:${vaultCallCount} methods + SW dedupe)`
   );
 
   // ---------------------------------------------------------------------------
@@ -316,7 +320,7 @@ function runContractSuite(): void {
       flatpakSrc.includes('plat != "android_tv"'),
     'TV Leaf-0x01 isolation must be enforced end-to-end across Edge Worker, admin-ops CLI, and Flatpak Setup Studio'
   );
-  for (const safeFile of ['src/mtproto/tma-vault.ts', 'src/crypto/teleport-keyring.ts', 'src/catalog/teleport-catalog-sync.ts']) {
+  for (const safeFile of [...vaultFiles, ...keyringFiles, ...catalogFiles]) {
     const s = readText(safeFile);
     assert.ok(
       !/\.innerHTML\s*=|\.outerHTML\s*=|insertAdjacentHTML\(|document\.write\(/.test(s),

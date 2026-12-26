@@ -223,11 +223,28 @@ def proposal_status_pill_info(prop: dict) -> Tuple[str, str]:
     return "Offen", "tp-pill-waiting"
 
 
+def is_orphan_br_placeholder(user_obj: dict) -> bool:
+    """Returns True for empty browser-derived br_... placeholder accounts without active devices (non-admin, non-revoked)."""
+    if not isinstance(user_obj, dict):
+        return False
+    uh = str(user_obj.get("user_hash") or "").strip()
+    if not re.match(r"^br_[0-9a-f]{24,32}$", uh, re.IGNORECASE):
+        return False
+    if str(user_obj.get("role") or "").strip().lower() == "admin":
+        return False
+    if str(user_obj.get("status") or "").strip().lower() == "revoked":
+        return False
+    devs = [d for d in (user_obj.get("devices") or []) if isinstance(d, dict)]
+    active_devs = [d for d in devs if not bool(d.get("is_revoked"))]
+    return len(active_devs) == 0
+
+
 def filter_cockpit_users_and_devices(
     users: List[dict],
     contacts: Dict[str, Dict[str, str]],
     status_filter: str = "all",
     query: str = "",
+    show_orphans: bool = False,
 ) -> List[Tuple[dict, List[dict]]]:
     """Filters cached cockpit users & devices purely in memory by status bucket and search query."""
     st_f = str(status_filter or "all").strip().lower()
@@ -237,6 +254,13 @@ def filter_cockpit_users_and_devices(
     for u in users or []:
         if not isinstance(u, dict):
             continue
+        is_orphan = is_orphan_br_placeholder(u)
+        if st_f == "orphans":
+            if not is_orphan:
+                continue
+        elif is_orphan and not show_orphans:
+            continue
+
         uh = str(u.get("user_hash") or "")
         contact = contacts.get(uh) or {}
         u_haystack = " ".join(
@@ -255,7 +279,7 @@ def filter_cockpit_users_and_devices(
         matched_devs: List[dict] = []
         for d in u_devs:
             bucket = device_status_bucket(d)
-            if st_f != "all" and bucket != st_f:
+            if st_f not in ("all", "orphans") and bucket != st_f:
                 continue
             if user_matches_q:
                 matched_devs.append(d)
@@ -274,7 +298,7 @@ def filter_cockpit_users_and_devices(
 
         if matched_devs:
             out.append((u, matched_devs))
-        elif st_f == "all" and user_matches_q and not u_devs:
+        elif st_f in ("all", "orphans") and user_matches_q and not u_devs:
             out.append((u, []))
     return out
 

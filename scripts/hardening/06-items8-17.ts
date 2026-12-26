@@ -50,6 +50,9 @@ import {
   readWorkerModuleGroup,
   readSetupStudioSource,
   readMainActivityKtGroup,
+  readKeyringSource,
+  readCatalogSyncSource,
+  readTmaVaultSource,
 } from './helpers';
 
 export function testItem8AndroidPreNtpCascadeAndBridgeHardening(): void {
@@ -519,7 +522,7 @@ export async function testItem9WorkerBotFailoverAndBestEffortLogging(): Promise<
 
 export async function testItem10PreTryKeyWindowHardening(): Promise<void> {
   const rootDir = path.resolve(process.cwd());
-  const keyringSrc = fs.readFileSync(path.join(rootDir, 'src', 'crypto', 'teleport-keyring.ts'), 'utf8');
+  const keyringSrc = readKeyringSource(rootDir);
   const uploaderSrc = fs.readFileSync(
     path.join(
       rootDir,
@@ -840,8 +843,8 @@ export function testItem12GitleaksEntropyCleanliness(): void {
 
 export async function testItem13BrowserSyncCursorGuardAndAutoResync(): Promise<void> {
   const rootDir = path.resolve(process.cwd());
-  const keyringSrc = fs.readFileSync(path.join(rootDir, 'src', 'crypto', 'teleport-keyring.ts'), 'utf8');
-  const syncSrc = fs.readFileSync(path.join(rootDir, 'src', 'catalog', 'teleport-catalog-sync.ts'), 'utf8');
+  const keyringSrc = readKeyringSource(rootDir);
+  const syncSrc = readCatalogSyncSource(rootDir);
   const coreCatalogJs = readWorkerModuleGroup('08c', rootDir);
   const diagJs = readWorkerModuleGroup('08j', rootDir);
 
@@ -1365,7 +1368,7 @@ export async function testItem15UnpairedBrowserOnboardingAndCallSuppression(): P
   const authShellSrc = readWorkerModuleGroup('08a');
   const spatialSrc = readWorkerModuleGroup('08k');
   const adminDiagSrc = readWorkerModuleGroup('08j');
-  const vaultSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/mtproto/tma-vault.ts'), 'utf8');
+  const vaultSrc = readTmaVaultSource();
 
   assert.ok(
     coreSrc.includes('function isDeviceLoggedInWithoutFilmKeyClient()') &&
@@ -1429,7 +1432,7 @@ export async function testItem16CalmStartupAndSettingsAmpelUx(): Promise<void> {
   const coreSrc = readWorkerModuleGroup('08c');
   const streamsSrc = readWorkerModuleGroup('08f');
   const settingsSrc = readWorkerModuleGroup('08g');
-  const vaultSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/mtproto/tma-vault.ts'), 'utf8');
+  const vaultSrc = readTmaVaultSource();
 
   // 1. No unsolicited TMDB-Fallback modal on startup / detail open
   assert.ok(

@@ -83,1889 +83,75 @@ import {
   type WelcomeEnvelopePayloadV1,
 } from './teleport-crypto-v2';
 
-export const KEYRING_SECURE_KEYS = {
-  KEYRING: 'tp_keyring',
-  USER_KEY: 'tp_user_key',
-  DEVICE_KEYS: 'tp_device_keys',
-  DEVICE_PSK: 'tp_device_psk',
-  USER_PSK: 'tp_user_psk',
-  PENDING_PAIR_PSK: 'tp_pending_pair_psk',
-} as const;
-
-export const KEYRING_META_KEY = 'tp_v1_meta';
-export const KEYRING_SESSION_KEY = 'tp_v1_session';
-export const VAULT_CLOUD_BACKUP_SLOT = 'tp_v1_encrypted_backup';
-export const TP_TG_RECOVERY_PART_B_SLOT = 'tp_rec_b';
-export const TP_TAB_SYNC_CHANNEL_NAME = 'teleport-keyring-sync-v1';
-export const VAULT_IDB_NAME = 'teleport_v1_keyring_db';
-export const KEYRING_IDB_STORE = 'kv';
-
-export type DevicePlatform = 'web' | 'android_tv' | 'android_mobile';
-export type UserRole = 'admin' | 'trusted' | 'member';
-
-export interface TeleportDeviceKeys {
-  device_id: string;
-  platform: DevicePlatform;
-  device_name: string;
-  ed25519_pub_b64u: string;
-  x25519_pub_b64u: string;
-  enc_key_sig_b64u: string;
-  created_at: number;
-}
-
-export interface TeleportKeyringMeta {
-  db_epoch_id: string;
-  highest_seen_key_version: number;
-  user_key_version: number;
-  pinned_admin_ed25519_pubkey: string;
-  user_hash: string;
-  role: UserRole;
-  is_vip?: boolean;
-  device_tier?: WelcomeDeviceTier;
-  admin_escrow_x25519_pubkey?: string;
-  r2_snapshot_public_url?: string;
-  beacon_chat_id: string;
-  api_id: number;
-  api_hash: string;
-  active_bot_username: string;
-  origins: string[];
-  updated_at: number;
-}
-
-export interface TeleportRecoveryPayload {
-  schema: 'teleport-v1-recovery';
-  exported_at: number;
-  user_hash: string;
-  highest_seen_key_version: number;
-  user_key_version?: number;
-  admin_ed25519_pubkey: string;
-  live_app_keys: Record<string, string>;
-  user_private_key_b64u: string;
-  user_psk_b64u?: string;
-  beacon_chat_id?: string;
-  api_id?: number;
-  api_hash?: string;
-  origins?: string[];
-}
-
-export interface PairingLookupResult {
-  ok: boolean;
-  pairing_code: string;
-  status: string;
-  device_id: string;
-  device_name: string;
-  platform: DevicePlatform;
-  device_pubkey_b64u: string;
-  device_enc_pub_key: string;
-  enc_key_sig_b64u: string;
-  user_hash: string;
-  current_key_version: number;
-  sas_code: string;
-  phone_enc_priv_b64u: string;
-  phone_enc_pub_b64u: string;
-  qr_fp_verified?: boolean;
-  has_pair_psk?: boolean;
-}
-
-export interface PairingQrFragmentPayload {
-  pairing_code: string;
-  pair_psk_b64u?: string;
-  device_id?: string;
-  qr_fp_hex?: string;
-}
-
-export interface PairingStartState {
-  pairing_code: string;
-  qr_url: string;
-  expires_at: number;
-  ttl_seconds: number;
-  device_id: string;
-  status: 'pending' | 'sas_ready' | 'approved' | 'expired';
-  sas_code?: string;
-  byo_tg_api_transferred?: boolean;
-}
-
-export interface TeleportSecurityErrorDetails {
-  reason?: 'TOFU_ADMIN_KEY_MISMATCH' | 'INVITE_ADMIN_KEY_OUTDATED' | 'TOFU_BEACON_MISMATCH' | string;
-  pinnedFingerprint?: string;
-  incomingFingerprint?: string;
-  pinnedAdminPubKeyB64u?: string;
-  incomingAdminPubKeyB64u?: string;
-  pinnedSas3?: VisualSas3Result;
-  incomingSas3?: VisualSas3Result;
-  serverAdminPubKeyB64u?: string;
-  serverFingerprint?: string;
-  codeAdminPubKeyB64u?: string;
-  codeFingerprint?: string;
-  source?: 'server' | 'invite' | 'recovery' | string;
-}
-
-export interface PendingMagicLinkPayload {
-  kind: 'welcome' | 'club_card' | 'guest_pass';
-  id: string;
-  secretOrCode: string;
-  rawFragment: string;
-  capturedAt: number;
-}
-
-export interface DisposableInAppBrowserInfo {
-  isDisposableInApp: boolean;
-  appName: string;
-  isIos: boolean;
-  isAndroid: boolean;
-  guideText: string;
-}
-
-export interface LivePairingTicketState {
-  ticket_code: string;
-  device_id: string;
-  sas3_fingerprint: string;
-  sas3: VisualSas3Result;
-  role: 'vip';
-  device_tier: WelcomeDeviceTier;
-  status: 'waiting' | 'approved' | 'expired' | 'completed';
-  expires_at_ms: number;
-  ttl_seconds: number;
-}
-
-export type KeyImportKind =
-  | 'empty'
-  | 'welcome_link'
-  | 'club_card'
-  | 'guest_pass'
-  | 'tpkey1'
-  | 'live_app_key'
-  | 'recovery_code'
-  | 'access_code_16'
-  | 'pairing_link'
-  | 'unknown';
-
-export interface ClassifiedKeyImportInput {
-  kind: KeyImportKind;
-  label: string;
-  warningLabel?: string;
-  normalizedValue: string;
-  requiresPassphrase: boolean;
-  keyVersionHint?: number;
-  inviteId?: string;
-  code16?: string;
-}
-
-export interface K3VipUnlockResult {
-  ok: boolean;
-  source:
-    | 'welcome'
-    | 'club_card'
-    | 'guest_pass'
-    | 'live_pairing'
-    | 'recovery_2vault'
-    | 'legacy_tpkey1'
-    | 'manual_key'
-    | 'recovery_code';
-  user_hash?: string;
-  device_id?: string;
-  is_vip?: boolean;
-  hasLiveAppKey?: boolean;
-  bootstrapped?: boolean;
-  requiresPassphrase?: boolean;
-  detectedKind?: KeyImportKind;
-  importedKeyVersion?: number;
-  device_tier?: WelcomeDeviceTier;
-  r2_snapshot_public_url?: string | null;
-  highestKeyVersion?: number;
-  ackSent?: boolean;
-  alreadyActive?: boolean;
-  retryAfterMs?: number;
-  message?: string;
-  errorCode?: string;
-}
-
-export function formatVisualSas3Line(sas: VisualSas3Result | null | undefined): string {
-  if (!sas || !Array.isArray(sas.symbols)) return '';
-  return sas.symbols.map((s) => `${s.emoji} ${s.word}`).join(' · ');
-}
-
-export function detectDisposableInAppBrowser(
-  userAgent?: string,
-  opts?: { hasTelegramWebApp?: boolean; hasNativeBridge?: boolean }
-): DisposableInAppBrowserInfo {
-  const ua = String(
-    userAgent !== undefined
-      ? userAgent
-      : typeof navigator !== 'undefined'
-        ? navigator.userAgent || ''
-        : ''
-  );
-  const isIos = /iPhone|iPad|iPod/i.test(ua);
-  const isAndroid = /Android/i.test(ua);
-
-  const hasNativeBridge =
-    opts?.hasNativeBridge !== undefined
-      ? Boolean(opts.hasNativeBridge)
-      : typeof window !== 'undefined' &&
-        Boolean((window as unknown as { TelePortNative?: unknown }).TelePortNative);
-  if (hasNativeBridge) {
-    return { isDisposableInApp: false, appName: '', isIos, isAndroid, guideText: '' };
-  }
-
-  const hasTelegramWebApp =
-    opts?.hasTelegramWebApp !== undefined
-      ? Boolean(opts.hasTelegramWebApp)
-      : typeof window !== 'undefined' &&
-        Boolean(
-          (
-            window as unknown as {
-              Telegram?: { WebApp?: { initData?: string; platform?: string } };
-            }
-          ).Telegram?.WebApp?.initData
-        );
-  if (hasTelegramWebApp || /\bTelegram\b/i.test(ua)) {
-    return { isDisposableInApp: false, appName: '', isIos, isAndroid, guideText: '' };
-  }
-
-  let appName = '';
-  if (/WhatsApp/i.test(ua)) {
-    appName = 'WhatsApp';
-  } else if (/Instagram/i.test(ua)) {
-    appName = 'Instagram';
-  } else if (/FBAN|FBAV|FB_IAB|FBIOS|FB4A|Messenger/i.test(ua)) {
-    appName = 'Facebook';
-  } else if (
-    /\b(GSA\/|Outlook-iOS|Outlook-Android|SamsungEmail|Mail\/|Thunderbird|YahooMail|BlueMail|SparkMail|ProtonMail|GMXMail|WebDeMail)\b/i.test(
-      ua
-    ) ||
-    (/Line\//i.test(ua) || /Snapchat/i.test(ua) || /TikTok|BytedanceWebview/i.test(ua))
-  ) {
-    appName = /Outlook|Mail|GSA/i.test(ua) ? 'Mail' : 'In-App-Browser';
-  }
-
-  if (!appName) {
-    return { isDisposableInApp: false, appName: '', isIos, isAndroid, guideText: '' };
-  }
-
-  const guideText = isIos
-    ? 'Tippe unten oder oben auf das Safari-Symbol (bzw. ⋮) und wähle „In Safari öffnen“, damit dein VIP-Zugang dauerhaft gespeichert bleibt.'
-    : 'Tippe oben auf ⋮ und wähle „In Chrome / Safari öffnen“, damit dein VIP-Zugang dauerhaft gespeichert bleibt.';
-
-  return {
-    isDisposableInApp: true,
-    appName,
-    isIos,
-    isAndroid,
-    guideText,
-  };
-}
-
-export function parseMagicLinkFragment(rawHash: string): PendingMagicLinkPayload | null {
-  let clean = stripInvisibleKeyChars(rawHash).trim();
-  if (!clean) return null;
-  const hashPos = clean.indexOf('#');
-  if (hashPos >= 0) {
-    clean = clean.slice(hashPos + 1).trim();
-  }
-  if (!clean) return null;
-  // Stop at trailing chat text after whitespace/newlines while keeping single-fragment params intact
-  const firstToken = clean.split(/[\r\n]+/)[0]?.trim() || '';
-  clean = firstToken;
-
-  const parsePair = (rawVal: string, kind: 'welcome' | 'club_card'): PendingMagicLinkPayload | null => {
-    let val = String(rawVal || '').trim();
-    if (!val) return null;
-    if (kind === 'club_card' && /^TPCARD1:/i.test(val)) {
-      val = val.slice('TPCARD1:'.length);
-    }
-    const dotIdx = val.indexOf('.');
-    if (dotIdx <= 0 || dotIdx >= val.length - 1) return null;
-    const id = val.slice(0, dotIdx).trim();
-    let secretOrCode = val.slice(dotIdx + 1).trim();
-    if (!/^[a-zA-Z0-9_-]{1,64}$/.test(id) || !secretOrCode) return null;
-    if (kind === 'welcome') {
-      if (!/^[a-zA-Z0-9_-]{8,32}$/.test(id)) return null;
-      // Strip trailing non-code chat text after whitespace (e.g. "...ABCD-EFGH-2345-6789 Viel Spaß!")
-      const codePrefixMatch = secretOrCode.match(/^([A-Za-z0-9\u2010-\u2015\u2212-]{16,24})(?:\s|$)/);
-      if (codePrefixMatch) {
-        secretOrCode = codePrefixMatch[1];
-      }
-      try {
-        const normalizedCode = normalizeVipInviteCode16(secretOrCode);
-        return {
-          kind: 'welcome',
-          id,
-          secretOrCode: normalizedCode,
-          rawFragment: `#inv=${id}.${formatVipInviteCode16(normalizedCode)}`,
-          capturedAt: Date.now(),
-        };
-      } catch {
-        return null;
-      }
-    }
-    secretOrCode = secretOrCode.split(/[\s&]/)[0] || secretOrCode;
-    try {
-      const parsedCard = parseClubCardPayloadV1(`TPCARD1:${id}.${secretOrCode}`);
-      if (parsedCard.secret32) parsedCard.secret32.fill(0);
-      return {
-        kind: 'club_card',
-        id: parsedCard.cardId,
-        secretOrCode,
-        rawFragment: `#card=${parsedCard.cardId}.${secretOrCode}`,
-        capturedAt: Date.now(),
-      };
-    } catch {
-      return null;
-    }
-  };
-
-  const parseGuestPassToken = (rawVal: string): PendingMagicLinkPayload | null => {
-    const token = String(rawVal || '').trim().split(/[\s&]/)[0] || '';
-    if (!/^tpgp_[A-Za-z0-9_-]{16,128}$/.test(token)) return null;
-    return {
-      kind: 'guest_pass',
-      id: token.slice(0, 16),
-      secretOrCode: token,
-      rawFragment: `#gp=${token}`,
-      capturedAt: Date.now(),
-    };
-  };
-
-  if (/^gp=/i.test(clean)) {
-    const params = new URLSearchParams(clean.split(/\s+/)[0] || clean);
-    const val = String(params.get('gp') || '').trim();
-    return parseGuestPassToken(val);
-  }
-  if (/^inv=/i.test(clean)) {
-    const params = new URLSearchParams(clean.split(/\s+/)[0] || clean);
-    const val = String(params.get('inv') || '').trim();
-    if (/^TPCARD1:/i.test(val)) return parsePair(val, 'club_card');
-    return parsePair(val, 'welcome');
-  }
-  if (/^card=/i.test(clean)) {
-    const params = new URLSearchParams(clean.split(/\s+/)[0] || clean);
-    const val = String(params.get('card') || '').trim();
-    return parsePair(val, 'club_card');
-  }
-  if (/(?:^|[&#?])(?:inv|card|gp)=/i.test(clean)) {
-    const tokenMatch = clean.match(/(?:inv|card|gp)=[^\s]+/i);
-    const params = new URLSearchParams(tokenMatch ? tokenMatch[0] : clean);
-    const gpVal = String(params.get('gp') || '').trim();
-    if (gpVal) return parseGuestPassToken(gpVal);
-    const invVal = String(params.get('inv') || '').trim();
-    if (invVal) {
-      if (/^TPCARD1:/i.test(invVal)) return parsePair(invVal, 'club_card');
-      return parsePair(invVal, 'welcome');
-    }
-    const cardVal = String(params.get('card') || '').trim();
-    if (cardVal) return parsePair(cardVal, 'club_card');
-  }
-  return null;
-}
-
-/**
- * Parses a raw 256-bit Live-App-Key from Base64URL (43 chars), standard Base64 (43-44 chars),
- * or Hex (64 chars, optional `0x` prefix), tolerating line breaks/spaces and optional `vN:` / `KEY=` labels.
- * Returns normalized canonical Base64URL or Hex string (caller zeroes decoded bytes if needed).
- */
-export function parseManualLiveAppKeyCandidate(rawInput: string): {
-  bytes: Uint8Array;
-  normalizedB64u: string;
-  keyVersionHint?: number;
-} | null {
-  let text = stripInvisibleKeyChars(rawInput).trim();
-  if (!text || text.length > 512) return null;
-
-  let keyVersionHint: number | undefined;
-  // Strip common optional label / shell .env prefixes (e.g. "export TELEPORT_LIVE_APP_KEY=...", "LIVE_APP_KEY=...", "v2:...")
-  text = text
-    .replace(/^export\s+/i, '')
-    .replace(/^(?:(?:TELEPORT|TP)_)?(?:LIVE_APP_KEY|APP_KEY|FILM_KEY|CATALOG_KEY|KEY)\s*[:=]\s*/i, '')
-    .trim()
-    .replace(/\s*[;,]+$/, '')
-    .trim()
-    .replace(/^["'`]+|["'`]+$/g, '')
-    .trim();
-  const verMatch = text.match(/^v([1-9]\d{0,4})\s*[:=]\s*(.+)$/i);
-  if (verMatch) {
-    const parsedVer = Number(verMatch[1]);
-    if (Number.isSafeInteger(parsedVer) && parsedVer >= 1) {
-      keyVersionHint = parsedVer;
-      text = verMatch[2].trim();
-    }
-  }
-  // Remove any inner quotes (e.g. v2:"..."), trailing punctuation, and internal whitespace/newlines
-  text = text.replace(/\s*[;,]+$/, '').trim().replace(/^["'`]+|["'`]+$/g, '').replace(/\s+/g, '');
-  if (!text) return null;
-
-  // 1. Hex (64 hex chars, optional 0x prefix or colons/hyphens between byte groups)
-  const hexCandidate = text.replace(/^0x/i, '').replace(/[:-]/g, '');
-  if (/^[0-9a-fA-F]{64}$/.test(hexCandidate)) {
-    const decoded = new Uint8Array(32);
-    for (let i = 0; i < 32; i++) {
-      decoded[i] = parseInt(hexCandidate.slice(i * 2, i * 2 + 2), 16);
-    }
-    if (isAllZeroBytes(decoded)) {
-      decoded.fill(0);
-      return null;
-    }
-    return {
-      bytes: decoded,
-      normalizedB64u: bytesToBase64Url(decoded),
-      keyVersionHint,
-    };
-  }
-
-  // 2. Base64URL or Standard Base64 (43 chars + optional '=' padding)
-  if (/^[A-Za-z0-9+/_-]{43}=?$/.test(text)) {
-    const b64uNoPad = text.replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
-    if (b64uNoPad.length !== 43) return null;
-    try {
-      const decoded = base64UrlToBytes(b64uNoPad);
-      if (decoded.byteLength !== 32 || bytesToBase64Url(decoded) !== b64uNoPad || isAllZeroBytes(decoded)) {
-        decoded.fill(0);
-        return null;
-      }
-      return {
-        bytes: decoded,
-        normalizedB64u: b64uNoPad,
-        keyVersionHint,
-      };
-    } catch {
-      return null;
-    }
-  }
-
-  return null;
-}
-
-/**
- * Extracts a contiguous or line-wrapped `TPR1-...` payload without swallowing trailing
- * chat prose lines (e.g. `"Passwort: ..."` or `"Viel Spaß!"`).
- */
-export function extractWrappedTpr1Payload(rawInput: string): string | null {
-  const clean = stripInvisibleKeyChars(rawInput).trim();
-  const prefixMatch = clean.match(/TPR1-/i);
-  if (!prefixMatch || prefixMatch.index === undefined) return null;
-  const afterPrefix = clean.slice(prefixMatch.index + prefixMatch[0].length);
-  const directMatch = afterPrefix.match(/^([A-Za-z0-9_-]+={0,2})/);
-  if (!directMatch || !directMatch[1]) return null;
-
-  const lines = afterPrefix.split(/\r?\n/);
-  let payload = directMatch[1];
-  if (lines.length > 1) {
-    const firstLineRest = lines[0].slice(directMatch[1].length).trim();
-    if (!firstLineRest) {
-      const chunks = [directMatch[1]];
-      for (let i = 1; i < lines.length; i++) {
-        const ln = lines[i].trim();
-        if (!ln) continue;
-        if (/^[A-Za-z0-9_-]+={0,2}$/.test(ln)) {
-          chunks.push(ln);
-          if (ln.endsWith('=')) break;
-        } else {
-          break;
-        }
-      }
-      payload = chunks.join('');
-    }
-  }
-  return payload.length >= 40 && /^[A-Za-z0-9_-]+={0,2}$/.test(payload) ? payload : null;
-}
-
-/**
- * Classifies any pasted or typed TelePort key/invite/backup string so both UI and keyring
- * can provide instant format feedback and route every format through one simple flow.
- */
-export function classifyKeyImportInput(rawInput: string): ClassifiedKeyImportInput {
-  const clean = stripInvisibleKeyChars(rawInput).trim();
-  if (!clean) {
-    return {
-      kind: 'empty',
-      label: '',
-      normalizedValue: '',
-      requiresPassphrase: false,
-    };
-  }
-
-  // 0. Pasted structured JSON object (e.g. admin-ops.ts output or exported key JSON) — unwrap before regex matchers
-  if (clean.startsWith('{') && clean.endsWith('}')) {
-    const jsonExtracted = extractStructuredKeyFromJsonText(clean);
-    if (jsonExtracted) {
-      return jsonExtracted;
-    }
-  }
-
-  // 1. Encrypted Recovery Backup (`TPR1-...`, tolerates line breaks without swallowing trailing prose)
-  const tprPayload = extractWrappedTpr1Payload(clean);
-  if (tprPayload) {
-    return {
-      kind: 'recovery_code',
-      label: 'Verschlüsseltes Backup (TPR1) erkannt — Passwort erforderlich',
-      normalizedValue: `TPR1-${tprPayload}`,
-      requiresPassphrase: true,
-    };
-  }
-
-  // 2. Legacy / Admin `TPKEY1:...` bundle or `#tp_invite=TPKEY1:...`
-  if (/TPKEY1(?::|%3A)/i.test(clean) || /(?:^|[#&?])tp_invite=/i.test(clean)) {
-    return {
-      kind: 'tpkey1',
-      label: 'Sicherheits-Code (TPKEY1) erkannt',
-      normalizedValue: clean,
-      requiresPassphrase: false,
-    };
-  }
-
-  // 2b. V1.4 TV/2nd-Device Pairing Link (`#c=CODE&p=PSK...`) — route cleanly to "TV freigeben"
-  if (/(?:^|[#&?])c=[A-Za-z0-9]{6,12}&p=[A-Za-z0-9_-]{16,}/i.test(clean)) {
-    return {
-      kind: 'pairing_link',
-      label: 'TV-Kopplungslink erkannt — wird unter „TV freigeben“ geöffnet',
-      normalizedValue: clean,
-      requiresPassphrase: false,
-    };
-  }
-
-  // 3. Magic Link `#inv=...`, `#card=...` or `#gp=...` (even embedded inside a chat message)
-  const hashIdx = clean.indexOf('#');
-  if (hashIdx >= 0) {
-    const parsedMagic = parseMagicLinkFragment(clean.slice(hashIdx));
-    if (parsedMagic) {
-      if (parsedMagic.kind === 'guest_pass') {
-        return {
-          kind: 'guest_pass',
-          label: 'Gastpass-Link erkannt (zeitlich begrenzter Katalog-Zugang)',
-          normalizedValue: parsedMagic.secretOrCode,
-          requiresPassphrase: false,
-          inviteId: parsedMagic.id,
-        };
-      }
-      if (parsedMagic.kind === 'club_card') {
-        return {
-          kind: 'club_card',
-          label: 'VIP-Clubkarte erkannt',
-          normalizedValue: `TPCARD1:${parsedMagic.id}.${parsedMagic.secretOrCode}`,
-          requiresPassphrase: false,
-          inviteId: parsedMagic.id,
-        };
-      }
-      return {
-        kind: 'welcome_link',
-        label: 'VIP-Einladungslink erkannt',
-        normalizedValue: `${parsedMagic.id}.${parsedMagic.secretOrCode}`,
-        requiresPassphrase: false,
-        inviteId: parsedMagic.id,
-        code16: parsedMagic.secretOrCode,
-      };
-    }
-  }
-
-  // 3b. Direct or embedded Guest-Pass Token (`tpgp_...`)
-  const gpMatch = clean.match(/\b(tpgp_[A-Za-z0-9_-]{16,128})\b/);
-  if (gpMatch) {
-    return {
-      kind: 'guest_pass',
-      label: 'Gastpass-Code erkannt (zeitlich begrenzter Katalog-Zugang)',
-      normalizedValue: gpMatch[1],
-      requiresPassphrase: false,
-      inviteId: gpMatch[1].slice(0, 16),
-    };
-  }
-
-  // 4. Explicit Club Card (`TPCARD1:...` or `cc_<id>.<secret>`, even embedded in text)
-  const cardMatch = clean.match(/(?:TPCARD1:)?(cc_[a-zA-Z0-9_-]{4,60}\.[A-Za-z0-9_-]{16,128})/i);
-  if (cardMatch) {
-    return {
-      kind: 'club_card',
-      label: 'VIP-Clubkarte erkannt',
-      normalizedValue: `TPCARD1:${cardMatch[1]}`,
-      requiresPassphrase: false,
-    };
-  }
-  if (/TPCARD1:/i.test(clean)) {
-    const rawCardMatch = clean.match(/TPCARD1:([^\s]+)/i);
-    if (rawCardMatch) {
-      return {
-        kind: 'club_card',
-        label: 'VIP-Clubkarte erkannt',
-        normalizedValue: `TPCARD1:${rawCardMatch[1]}`,
-        requiresPassphrase: false,
-      };
-    }
-  }
-
-  // 5. `<inviteId>.<code16>` pair (even embedded inside a copied message)
-  const pairMatch = clean.match(/\b([a-zA-Z0-9_-]{8,32})\.([A-Za-z0-9\u2010-\u2015\u2212-]{16,24})\b/);
-  if (pairMatch) {
-    try {
-      const normalizedCode = normalizeVipInviteCode16(pairMatch[2]);
-      return {
-        kind: 'welcome_link',
-        label: 'VIP-Zugangscode mit Einladungs-ID erkannt',
-        normalizedValue: `${pairMatch[1]}.${normalizedCode}`,
-        requiresPassphrase: false,
-        inviteId: pairMatch[1],
-        code16: normalizedCode,
-      };
-    } catch {
-      // Fall through to other detectors
-    }
-  }
-
-  // 6. Raw 256-bit Live-App-Key (43 Base64URL / 44 Base64 / 64 Hex, optional `vN:` prefix, even in chat lines)
-  let manualKey = parseManualLiveAppKeyCandidate(clean);
-  if (!manualKey && /[\r\n]/.test(clean)) {
-    const lines = clean.split(/\r?\n/);
-    for (const line of lines) {
-      const trimmedLine = line.trim();
-      if (!trimmedLine || trimmedLine.length < 43) continue;
-      const lineCand = parseManualLiveAppKeyCandidate(trimmedLine);
-      if (lineCand) {
-        manualKey = lineCand;
-        break;
-      }
-    }
-  }
-  if (manualKey) {
-    manualKey.bytes.fill(0);
-    return {
-      kind: 'live_app_key',
-      label: manualKey.keyVersionHint
-        ? `Film-Schlüssel (256-Bit, v${manualKey.keyVersionHint}) erkannt`
-        : 'Film-Schlüssel (256-Bit Live-App-Key) erkannt',
-      normalizedValue: manualKey.normalizedB64u,
-      requiresPassphrase: false,
-      keyVersionHint: manualKey.keyVersionHint,
-    };
-  }
-
-  // 7. Bare 16-char Crockford Base32 code (`XXXX-XXXX-XXXX-XXXX`)
-  const strippedCode = clean.replace(/[\s\u2010-\u2015\u2212-]+/g, '');
-  if (strippedCode.length === 16 && /^[0-9A-Za-z]{16}$/.test(strippedCode)) {
-    try {
-      const normalizedCode = normalizeVipInviteCode16(strippedCode);
-      return {
-        kind: 'access_code_16',
-        label: '16-stelliger Zugangscode erkannt',
-        normalizedValue: normalizedCode,
-        requiresPassphrase: false,
-        code16: normalizedCode,
-      };
-    } catch {
-      // Not a valid Crockford code
-    }
-  }
-
-  let warningLabel: string | undefined;
-  if (clean.length >= 8) {
-    const compact = clean
-      .replace(/^(?:LIVE_APP_KEY|APP_KEY|FILM_KEY|CATALOG_KEY|KEY)\s*[:=]\s*/i, '')
-      .replace(/^v[1-9]\d{0,4}\s*[:=]\s*/i, '')
-      .replace(/^["'`]+|["'`]+$/g, '')
-      .replace(/\s+/g, '');
-    const hexNoPrefix = compact.replace(/^0x/i, '').replace(/[:-]/g, '');
-    const b64NoPad = compact.replace(/=+$/, '');
-    if (/TPR1-/i.test(clean)) {
-      warningLabel = 'Backup-Code (TPR1) wirkt unvollständig — bitte komplett kopieren.';
-    } else if (/^TPKEY1/i.test(clean)) {
-      warningLabel = 'TPKEY1-Code wirkt unvollständig — bitte inklusive „TPKEY1:“ komplett kopieren.';
-    } else if (/^https?:\/\//i.test(clean)) {
-      warningLabel = 'Link enthält keinen TelePort-Zugang (#inv=, #card=, #tp_invite= oder #c=).';
-    } else if (/^[0-9a-fA-F]{48,63}$/.test(hexNoPrefix)) {
-      warningLabel = `Hex-Schlüssel zu kurz (${hexNoPrefix.length} statt 64 Zeichen) — bitte vollständig kopieren.`;
-    } else if (/^[0-9a-fA-F]{65,72}$/.test(hexNoPrefix)) {
-      warningLabel = `Hex-Schlüssel hat zu viele Zeichen (${hexNoPrefix.length} statt 64) — evtl. Zusatzzeichen mitkopiert.`;
-    } else if (/^[A-Za-z0-9+/_-]{32,42}$/.test(b64NoPad)) {
-      warningLabel = `Schlüssel wirkt gekürzt (${b64NoPad.length} statt 43 Zeichen) — bitte vollständig kopieren.`;
-    } else if (/^[A-Za-z0-9+/_-]{44,50}$/.test(b64NoPad)) {
-      warningLabel = `Schlüssel hat zu viele Zeichen (${b64NoPad.length} statt 43) — evtl. Zusatzzeichen mitkopiert.`;
-    } else if (clean.length >= 12) {
-      warningLabel = 'Format nicht erkannt — unterstützt: ★ VIP-Einladungslink, Zugangscode, Clubkarte, Live-App-Key oder TPR1-Backup.';
-    }
-  }
-
-  return {
-    kind: 'unknown',
-    label: '',
-    warningLabel,
-    normalizedValue: clean,
-    requiresPassphrase: false,
-  };
-}
-
-export const KEY_IMPORT_MAX_FILE_BYTES = 64 * 1024;
-
-/**
- * Extracts a recognized TelePort key, invite, or TPR1 backup from a JSON object string
- * (shared between direct paste classification and local `.json` file import).
- */
-function extractStructuredKeyFromJsonText(cleaned: string): ClassifiedKeyImportInput | null {
-  if (!cleaned.startsWith('{') || !cleaned.endsWith('}') || cleaned.length > KEY_IMPORT_MAX_FILE_BYTES) {
-    return null;
-  }
-  try {
-    const parsed = JSON.parse(cleaned) as Record<string, unknown>;
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-      return null;
-    }
-    const explicitVerRaw = Number(parsed.key_version ?? parsed.version ?? 0);
-    const explicitVer =
-      Number.isSafeInteger(explicitVerRaw) && explicitVerRaw >= 1 && explicitVerRaw <= 10000
-        ? explicitVerRaw
-        : undefined;
-
-    const priorityFields = [
-      'recovery_code',
-      'recovery',
-      'tpr1',
-      'tpkey1',
-      'tpkey_code',
-      'pwa_invite_link',
-      'invite_link',
-      'magic_link',
-      'invite',
-      'club_card',
-      'live_app_key',
-      'live_app_key_b64u',
-      'app_key',
-      'film_key',
-      'key',
-    ];
-    for (const field of priorityFields) {
-      const val = parsed[field];
-      if (typeof val !== 'string' || !val.trim()) continue;
-      // Avoid infinite recursion if a JSON field itself contains a JSON string
-      if (val.trim().startsWith('{')) continue;
-      const fieldDet = classifyKeyImportInput(val);
-      if (fieldDet.kind !== 'empty' && fieldDet.kind !== 'unknown') {
-        if (fieldDet.kind === 'live_app_key' && !fieldDet.keyVersionHint && explicitVer) {
-          return {
-            ...fieldDet,
-            keyVersionHint: explicitVer,
-            label: `Film-Schlüssel (256-Bit, v${explicitVer}) erkannt`,
-          };
-        }
-        return fieldDet;
-      }
-    }
-
-    const mapObj = parsed.live_app_keys;
-    if (mapObj && typeof mapObj === 'object' && !Array.isArray(mapObj)) {
-      const entries = Object.entries(mapObj as Record<string, unknown>)
-        .map(([k, v]) => ({ ver: Number(k), val: typeof v === 'string' ? v : '' }))
-        .filter((item) => Number.isSafeInteger(item.ver) && item.ver >= 1 && item.val.trim().length > 0)
-        .sort((a, b) => b.ver - a.ver);
-      for (const item of entries) {
-        const keyCand = parseManualLiveAppKeyCandidate(item.val);
-        if (keyCand) {
-          keyCand.bytes.fill(0);
-          return {
-            kind: 'live_app_key',
-            label: `Film-Schlüssel (256-Bit, v${item.ver}) erkannt`,
-            normalizedValue: keyCand.normalizedB64u,
-            requiresPassphrase: false,
-            keyVersionHint: item.ver,
-          };
-        }
-      }
-    }
-  } catch {
-    return null;
-  }
-  return null;
-}
-
-/**
- * Extracts a recognized TelePort key, invite, or TPR1 backup strictly client-side in RAM
- * from an uploaded or dropped local file (`.key`, `.txt`, `.json`, `.env`).
- * Supports raw 32-byte binary key files (Setup Studio `live_app_key.key`), UTF-8 text/notes,
- * and structured JSON exports. Always zeroes temporary byte buffers.
- */
-export function extractKeyImportTextFromFileBytes(
-  rawBytes: Uint8Array
-): { text: string; detected: ClassifiedKeyImportInput } | null {
-  if (!(rawBytes instanceof Uint8Array) || rawBytes.byteLength === 0) return null;
-  if (rawBytes.byteLength > KEY_IMPORT_MAX_FILE_BYTES) return null;
-
-  const workingCopy = new Uint8Array(rawBytes.byteLength);
-  workingCopy.set(rawBytes);
-
-  try {
-    const formatCandidateText = (det: ClassifiedKeyImportInput): string => {
-      if (det.kind === 'live_app_key' && det.keyVersionHint && det.keyVersionHint >= 1) {
-        return `v${det.keyVersionHint}:${det.normalizedValue}`;
-      }
-      return det.normalizedValue;
-    };
-
-    const tryClassifyText = (
-      rawText: string
-    ): { text: string; detected: ClassifiedKeyImportInput } | null => {
-      const cleaned = stripInvisibleKeyChars(rawText).trim();
-      if (!cleaned) return null;
-
-      const direct = classifyKeyImportInput(cleaned);
-      if (direct.kind !== 'empty' && direct.kind !== 'unknown') {
-        return { text: formatCandidateText(direct), detected: direct };
-      }
-
-      // Line-by-line scan for .env / Setup Studio notes files
-      const lines = cleaned.split(/\r?\n/);
-      if (lines.length > 1) {
-        for (const line of lines) {
-          const trimmedLine = line.trim();
-          if (!trimmedLine || (trimmedLine.startsWith('#') && !/^#(?:inv|card|tp_invite|TPKEY1)/i.test(trimmedLine))) {
-            continue;
-          }
-          const lineDet = classifyKeyImportInput(trimmedLine);
-          if (lineDet.kind !== 'empty' && lineDet.kind !== 'unknown') {
-            return { text: formatCandidateText(lineDet), detected: lineDet };
-          }
-        }
-      }
-
-      return null;
-    };
-
-    // 1. Exact 32-byte file: check if printable text matches a known token first, otherwise raw 256-bit binary key
-    if (workingCopy.byteLength === 32) {
-      let isPrintableAscii = true;
-      for (let i = 0; i < workingCopy.byteLength; i++) {
-        const b = workingCopy[i];
-        if (b !== 0x09 && b !== 0x0a && b !== 0x0d && (b < 0x20 || b > 0x7e)) {
-          isPrintableAscii = false;
-          break;
-        }
-      }
-      if (isPrintableAscii) {
-        const text32 = new TextDecoder('utf-8', { fatal: false }).decode(workingCopy);
-        const textHit = tryClassifyText(text32);
-        if (textHit) return textHit;
-      }
-      if (isAllZeroBytes(workingCopy)) {
-        return null;
-      }
-      const b64u = bytesToBase64Url(workingCopy);
-      const det: ClassifiedKeyImportInput = {
-        kind: 'live_app_key',
-        label: 'Film-Schlüssel (256-Bit Binärdatei) erkannt',
-        normalizedValue: b64u,
-        requiresPassphrase: false,
-      };
-      return { text: b64u, detected: det };
-    }
-
-    // 2. Reject binary files containing NUL bytes (not UTF-8 key text/JSON)
-    for (let i = 0; i < workingCopy.byteLength; i++) {
-      if (workingCopy[i] === 0x00) return null;
-    }
-
-    const decodedText = new TextDecoder('utf-8', { fatal: false }).decode(workingCopy);
-    return tryClassifyText(decodedText);
-  } finally {
-    workingCopy.fill(0);
-  }
-}
-
-export function formatAccessCodeInputValue(rawInput: string): string {
-  const trimmed = stripInvisibleKeyChars(rawInput).trim();
-  if (!trimmed) return '';
-  // Preserve any structured key, link, backup, Base64/Hex Live-App-Key, or longer paste untouched!
-  if (
-    /TPKEY1|TPCARD1|TPR1-/i.test(trimmed) ||
-    trimmed.includes('://') ||
-    trimmed.includes('#') ||
-    trimmed.includes('.') ||
-    trimmed.includes(':') ||
-    trimmed.includes('=') ||
-    trimmed.includes('_') ||
-    trimmed.includes('/') ||
-    trimmed.includes('+') ||
-    /^0x[0-9a-fA-F]/i.test(trimmed)
-  ) {
-    return trimmed;
-  }
-  const stripped = trimmed.replace(/[\s\u2010-\u2015\u2212-]+/g, '');
-  // Never truncate or mutate 43-char Base64URL keys, 64-char Hex keys, or multi-word pastes
-  if (stripped.length > 16) {
-    return trimmed;
-  }
-  const upper = stripped
-    .toUpperCase()
-    .replace(/O/g, '0')
-    .replace(/[IL]/g, '1')
-    .replace(/[^0-9A-HJKMNP-TV-Z]/g, '')
-    .slice(0, 16);
-  const groups: string[] = [];
-  for (let i = 0; i < upper.length; i += 4) {
-    groups.push(upper.slice(i, i + 4));
-  }
-  return groups.join('-');
-}
-
-export function formatAdminPubKeyShortFingerprint(pubKeyB64u: string): string {
-  const clean = String(pubKeyB64u || '').trim();
-  if (!clean) return '—';
-  return clean.length > 8 ? `${clean.slice(0, 8)}…` : clean;
-}
-
-export class TeleportSecurityError extends Error {
-  public readonly code: string;
-  public readonly details?: TeleportSecurityErrorDetails;
-  constructor(code: string, message: string, details?: TeleportSecurityErrorDetails) {
-    super(message);
-    this.name = 'TeleportSecurityError';
-    this.code = code;
-    if (details) {
-      this.details = details;
-    }
-  }
-}
-
-export class TofuViolationError extends TeleportSecurityError {
-  constructor(
-    message: string,
-    code = 'TOFU_VIOLATION',
-    details?: TeleportSecurityErrorDetails
-  ) {
-    super(code, message, details);
-    this.name = 'TofuViolationError';
-  }
-}
-
-export class KeyVersionRollbackError extends TeleportSecurityError {
-  constructor(message: string) {
-    super('KEY_VERSION_ROLLBACK', message);
-    this.name = 'KeyVersionRollbackError';
-  }
-}
-
-export function isTeleportSecurityError(err: unknown): err is TeleportSecurityError {
-  return err instanceof TeleportSecurityError;
-}
-
-export interface RegisteredDeviceItem {
-  device_id: string;
-  platform: DevicePlatform;
-  device_name: string;
-  device_pubkey_b64u: string;
-  enc_pub_key: string;
-  last_seen_at: number;
-  created_at: number;
-  revoked_at: number | null;
-  is_current?: boolean;
-}
-
-export interface SelfEnvelopesCheckResult {
-  ok: boolean;
-  notModified: boolean;
-  status: number;
-  receivedCount: number;
-  unwrappedCount: number;
-  unwrapErrors: number;
-  hasLiveAppKey: boolean;
-  deviceRegistered: boolean | null;
-  retryAfterMs: number;
-  checkedAt: number;
-}
-
-interface TelegramStorageCallback {
-  (err: Error | string | null, value?: string | null): void;
-}
-
-interface TelegramRestoreCallback {
-  (err: Error | string | null, restored?: boolean): void;
-}
-
-interface TelegramWebAppSecureStorage {
-  setItem(key: string, value: string, callback?: (err: Error | string | null, stored?: boolean) => void): void;
-  getItem(key: string, callback: TelegramStorageCallback): void;
-  restoreItem?(key: string, callback: TelegramRestoreCallback): void;
-  removeItem(key: string, callback?: (err: Error | string | null, removed?: boolean) => void): void;
-  clear?(callback?: (err: Error | string | null) => void): void;
-}
-
-interface TelegramWebAppDeviceStorage {
-  setItem(key: string, value: string, callback?: (err: Error | string | null, stored?: boolean) => void): void;
-  getItem(key: string, callback: TelegramStorageCallback): void;
-  removeItem(key: string, callback?: (err: Error | string | null, removed?: boolean) => void): void;
-  clear?(callback?: (err: Error | string | null) => void): void;
-}
-
-interface TelegramWebAppCloudStorage {
-  setItem(key: string, value: string, callback?: (err: Error | string | null, stored?: boolean) => void): void;
-  getItem(key: string, callback: TelegramStorageCallback): void;
-  removeItem(key: string, callback?: (err: Error | string | null, removed?: boolean) => void): void;
-}
-
-interface TelegramWebAppGlobal {
-  initData?: string;
-  version?: string;
-  platform?: string;
-  isVersionAtLeast?: (version: string) => boolean;
-  SecureStorage?: TelegramWebAppSecureStorage;
-  DeviceStorage?: TelegramWebAppDeviceStorage;
-  CloudStorage?: TelegramWebAppCloudStorage;
-  showScanQrPopup?: (params: { text?: string }, callback?: (text: string) => boolean | void) => void;
-  closeScanQrPopup?: () => void;
-}
-
-function getTelegramWebApp(): TelegramWebAppGlobal | null {
-  if (typeof window === 'undefined') return null;
-  const w = window as unknown as { Telegram?: { WebApp?: TelegramWebAppGlobal } };
-  return w.Telegram?.WebApp ?? null;
-}
-
-export function isBotApi90SecureStorageAvailable(): boolean {
-  const tg = getTelegramWebApp();
-  if (!tg || !tg.SecureStorage) return false;
-  if (typeof tg.isVersionAtLeast === 'function') {
-    try {
-      return Boolean(tg.isVersionAtLeast('9.0'));
-    } catch (_err) {
-      return false;
-    }
-  }
-  return false;
-}
-
-export function isBotApi90DeviceStorageAvailable(): boolean {
-  const tg = getTelegramWebApp();
-  if (!tg || !tg.DeviceStorage) return false;
-  if (typeof tg.isVersionAtLeast === 'function') {
-    try {
-      return Boolean(tg.isVersionAtLeast('9.0'));
-    } catch (_err) {
-      return false;
-    }
-  }
-  return false;
-}
-
-// ============================================================================
-// 1. Hardware-backed Storage Adapters (SecureStorage + DeviceStorage + IDB)
-// ============================================================================
-
-let idbPromise: Promise<IDBDatabase | null> | null = null;
-
-function openKeyringIdb(): Promise<IDBDatabase | null> {
-  if (typeof indexedDB === 'undefined') return Promise.resolve(null);
-  if (idbPromise) return idbPromise;
-  idbPromise = new Promise((resolve) => {
-    try {
-      const req = indexedDB.open(VAULT_IDB_NAME, 1);
-      req.onupgradeneeded = () => {
-        const db = req.result;
-        if (!db.objectStoreNames.contains(KEYRING_IDB_STORE)) {
-          db.createObjectStore(KEYRING_IDB_STORE);
-        }
-      };
-      req.onsuccess = () => {
-        const db = req.result;
-        db.onclose = () => {
-          idbPromise = null;
-        };
-        db.onversionchange = () => {
-          try {
-            db.close();
-          } catch (_e) {}
-          idbPromise = null;
-        };
-        resolve(db);
-      };
-      req.onerror = () => {
-        if (isQuotaExceededStorageError(req.error)) {
-          emitStorageQuotaExceededEvent('keyring_idb_open', req.error);
-        }
-        idbPromise = null;
-        resolve(null);
-      };
-      req.onblocked = () => {
-        idbPromise = null;
-        resolve(null);
-      };
-    } catch (err) {
-      if (isQuotaExceededStorageError(err)) {
-        emitStorageQuotaExceededEvent('keyring_idb_open_catch', err);
-      }
-      idbPromise = null;
-      resolve(null);
-    }
-  });
-  return idbPromise;
-}
-
-async function idbGet(key: string): Promise<string | null> {
-  const db = await openKeyringIdb();
-  if (!db) {
-    return null;
-  }
-  return new Promise((resolve) => {
-    try {
-      const tx = db.transaction(KEYRING_IDB_STORE, 'readonly');
-      const store = tx.objectStore(KEYRING_IDB_STORE);
-      const req = store.get(key);
-      req.onsuccess = () => {
-        const val = typeof req.result === 'string' ? req.result : null;
-        resolve(val);
-      };
-      req.onerror = () => resolve(null);
-    } catch (_err) {
-      resolve(null);
-    }
-  });
-}
-
-let _lastStorageQuotaEventAt = 0;
-
-function isQuotaExceededStorageError(err: unknown): boolean {
-  if (!err || typeof err !== 'object') return false;
-  const e = err as { name?: unknown; code?: unknown; message?: unknown };
-  const name = String(e.name || '');
-  const code = Number(e.code || 0);
-  const msg = String(e.message || '');
-  return (
-    name === 'QuotaExceededError' ||
-    name === 'NS_ERROR_DOM_QUOTA_REACHED' ||
-    code === 22 ||
-    code === 1014 ||
-    /quota|storage.*full|private.*brows/i.test(msg)
-  );
-}
-
-function emitKeyringWindowEvent(eventName: string, detail: Record<string, unknown>): void {
-  if (typeof window === 'undefined' || typeof window.dispatchEvent !== 'function') return;
-  try {
-    window.dispatchEvent(new CustomEvent(eventName, { detail }));
-  } catch (_e) {}
-}
-
-function emitStorageQuotaExceededEvent(source: string, err?: unknown): void {
-  const now = Date.now();
-  if (now - _lastStorageQuotaEventAt < 5000) return;
-  _lastStorageQuotaEventAt = now;
-  emitKeyringWindowEvent('tp:v1-storage-quota-exceeded', {
-    source,
-    name: err && typeof err === 'object' ? String((err as { name?: unknown }).name || 'QuotaExceededError') : 'QuotaExceededError',
-    timestamp: now,
-  });
-}
-
-async function idbSet(key: string, value: string): Promise<void> {
-  const db = await openKeyringIdb();
-  if (!db) {
-    // Plaintext localStorage key fallbacks are strictly forbidden (CONTRACT.md §6.2)
-    return;
-  }
-  await new Promise<void>((resolve) => {
-    try {
-      const tx = db.transaction(KEYRING_IDB_STORE, 'readwrite');
-      const store = tx.objectStore(KEYRING_IDB_STORE);
-      const req = store.put(value, key);
-      req.onerror = () => {
-        if (isQuotaExceededStorageError(req.error || tx.error)) {
-          emitStorageQuotaExceededEvent('keyring_idb_put', req.error || tx.error);
-        }
-      };
-      tx.oncomplete = () => resolve();
-      tx.onerror = () => {
-        if (isQuotaExceededStorageError(tx.error)) {
-          emitStorageQuotaExceededEvent('keyring_idb', tx.error);
-        }
-        resolve();
-      };
-      tx.onabort = () => {
-        if (isQuotaExceededStorageError(tx.error)) {
-          emitStorageQuotaExceededEvent('keyring_idb_abort', tx.error);
-        }
-        resolve();
-      };
-    } catch (err) {
-      if (isQuotaExceededStorageError(err)) {
-        emitStorageQuotaExceededEvent('keyring_idb_catch', err);
-      }
-      resolve();
-    }
-  });
-}
-
-async function idbRemove(key: string): Promise<void> {
-  const db = await openKeyringIdb();
-  if (!db) return;
-  return new Promise((resolve) => {
-    try {
-      const tx = db.transaction(KEYRING_IDB_STORE, 'readwrite');
-      const store = tx.objectStore(KEYRING_IDB_STORE);
-      store.delete(key);
-      tx.oncomplete = () => resolve();
-      tx.onerror = () => resolve();
-    } catch (_err) {
-      resolve();
-    }
-  });
-}
-
-async function secureStorageGet(key: string): Promise<string | null> {
-  if (isBotApi90SecureStorageAvailable()) {
-    const tg = getTelegramWebApp()!;
-    const ss = tg.SecureStorage!;
-    const val = await new Promise<string | null>((resolve) => {
-      try {
-        ss.getItem(key, (err, res) => {
-          if (err || !res) resolve(null);
-          else resolve(String(res));
-        });
-      } catch (_e) {
-        resolve(null);
-      }
-    });
-    if (val) return val;
-    if (typeof ss.restoreItem === 'function') {
-      const restored = await new Promise<boolean>((resolve) => {
-        try {
-          ss.restoreItem!(key, (err, ok) => resolve(!err && Boolean(ok)));
-        } catch (_e) {
-          resolve(false);
-        }
-      });
-      if (restored) {
-        const afterRestore = await new Promise<string | null>((resolve) => {
-          try {
-            ss.getItem(key, (err, res) => resolve(err || !res ? null : String(res)));
-          } catch (_e) {
-            resolve(null);
-          }
-        });
-        if (afterRestore) return afterRestore;
-      }
-    }
-  }
-  return idbGet(`sec_${key}`);
-}
-
-async function secureStorageSet(key: string, value: string): Promise<void> {
-  if (isBotApi90SecureStorageAvailable()) {
-    const tg = getTelegramWebApp()!;
-    const storedSecurely = await new Promise<boolean>((resolve) => {
-      try {
-        tg.SecureStorage!.setItem(key, value, (err) => resolve(!err));
-      } catch (_e) {
-        resolve(false);
-      }
-    });
-    if (storedSecurely) {
-      // Do not keep plaintext copies in IndexedDB/localStorage when hardware-backed SecureStorage succeeded
-      await idbRemove(`sec_${key}`);
-      return;
-    }
-  }
-  await idbSet(`sec_${key}`, value);
-}
-
-async function secureStorageRemove(key: string): Promise<void> {
-  await idbRemove(`sec_${key}`);
-  if (isBotApi90SecureStorageAvailable()) {
-    const tg = getTelegramWebApp()!;
-    await new Promise<void>((resolve) => {
-      let settled = false;
-      const done = () => {
-        if (settled) return;
-        settled = true;
-        resolve();
-      };
-      const timer = setTimeout(done, 400);
-      try {
-        tg.SecureStorage!.removeItem(key, () => {
-          clearTimeout(timer);
-          done();
-        });
-      } catch (_e) {
-        clearTimeout(timer);
-        done();
-      }
-    });
-  }
-}
-
-async function deviceStorageGet(key: string): Promise<string | null> {
-  if (isBotApi90DeviceStorageAvailable()) {
-    const tg = getTelegramWebApp()!;
-    const val = await new Promise<string | null>((resolve) => {
-      try {
-        tg.DeviceStorage!.getItem(key, (err, res) => resolve(err || !res ? null : String(res)));
-      } catch (_e) {
-        resolve(null);
-      }
-    });
-    if (val) return val;
-  }
-  return idbGet(`dev_${key}`);
-}
-
-async function deviceStorageSet(key: string, value: string): Promise<void> {
-  await idbSet(`dev_${key}`, value);
-  if (isBotApi90DeviceStorageAvailable()) {
-    const tg = getTelegramWebApp()!;
-    await new Promise<void>((resolve) => {
-      try {
-        tg.DeviceStorage!.setItem(key, value, () => resolve());
-      } catch (_e) {
-        resolve();
-      }
-    });
-  }
-}
-
-async function deviceStorageRemove(key: string): Promise<void> {
-  await idbRemove(`dev_${key}`);
-  if (isBotApi90DeviceStorageAvailable()) {
-    const tg = getTelegramWebApp()!;
-    await new Promise<void>((resolve) => {
-      let settled = false;
-      const done = () => {
-        if (settled) return;
-        settled = true;
-        resolve();
-      };
-      const timer = setTimeout(done, 400);
-      try {
-        tg.DeviceStorage!.removeItem(key, () => {
-          clearTimeout(timer);
-          done();
-        });
-      } catch (_e) {
-        clearTimeout(timer);
-        done();
-      }
-    });
-  }
-}
-
-async function closeKeyringIdb(): Promise<void> {
-  if (!idbPromise) return;
-  const pending = idbPromise;
-  idbPromise = null;
-  try {
-    const db = await pending;
-    if (db) {
-      try {
-        db.close();
-      } catch (_e) {}
-    }
-  } catch (_e) {}
-}
-
-// ============================================================================
-// 2. Passphrase / Recovery-Code PBKDF2 Encryption (CloudStorage & Backup)
-// ============================================================================
-
-const RECOVERY_WRAP_AAD = utf8ToBytes('tp-v1-recovery-backup-pbkdf2-sha256-v1');
-const RECOVERY_WRAP_V2_AAD = utf8ToBytes('tp-v2-recovery-backup-pbkdf2-sha256-v2');
-const RECOVERY_BUCKET_SIZE = BUCKET_SIZE_CATALOG; // 1024 B (CONTRACT §4.2, fits comfortably under 4096-char Telegram CloudStorage limit)
-const TELEGRAM_CLOUD_STORAGE_MAX_LEN = 4096;
-const CONTRACT_ID_REGEX = /^[a-zA-Z0-9_-]{1,64}$/;
-
-function isAllZeroBytes(bytes: Uint8Array): boolean {
-  let acc = 0;
-  for (let i = 0; i < bytes.byteLength; i++) {
-    acc |= bytes[i];
-  }
-  return acc === 0;
-}
-
-function normalizeSafeRecoveryOrigin(rawOrigin: unknown): string | null {
-  if (typeof rawOrigin !== 'string') return null;
-  const trimmed = rawOrigin.trim();
-  if (!trimmed || trimmed.length > 256) return null;
-  try {
-    const u = new URL(trimmed);
-    const isHttps = u.protocol === 'https:';
-    const isLoopbackHttp =
-      u.protocol === 'http:' && (u.hostname === '127.0.0.1' || u.hostname === 'localhost');
-    if (!isHttps && !isLoopbackHttp) return null;
-    return u.origin;
-  } catch {
-    return null;
-  }
-}
-
-function padRecoveryPlaintext(rawBytes: Uint8Array, bucketSize = RECOVERY_BUCKET_SIZE): Uint8Array {
-  const minTotal = 4 + rawBytes.byteLength;
-  const paddedLen = Math.max(bucketSize, Math.ceil(minTotal / bucketSize) * bucketSize);
-  const out = new Uint8Array(paddedLen);
-  const view = new DataView(out.buffer, out.byteOffset, out.byteLength);
-  view.setUint32(0, rawBytes.byteLength, false);
-  out.set(rawBytes, 4);
-  return out;
-}
-
-function unpadRecoveryPlaintext(
-  paddedBytes: Uint8Array,
-  bucketSize = RECOVERY_BUCKET_SIZE
-): Uint8Array {
-  if (paddedBytes.byteLength < bucketSize || paddedBytes.byteLength % bucketSize !== 0) {
-    throw new Error('Ungültiges Recovery-Backup-Padding.');
-  }
-  const view = new DataView(paddedBytes.buffer, paddedBytes.byteOffset, paddedBytes.byteLength);
-  const rawLen = view.getUint32(0, false);
-  if (4 + rawLen > paddedBytes.byteLength) {
-    throw new Error('Ungültige Recovery-Backup-Nutzdatenlänge.');
-  }
-  let padOr = 0;
-  for (let i = 4 + rawLen; i < paddedBytes.byteLength; i++) {
-    padOr |= paddedBytes[i];
-  }
-  if (padOr !== 0) {
-    throw new Error('Ungültige Padding-Bytes im Recovery-Backup.');
-  }
-  return paddedBytes.slice(4, 4 + rawLen);
-}
-
-async function withExactSecretBuffer<T>(
-  secretBytes: Uint8Array,
-  fn: (buf: ArrayBuffer) => Promise<T>
-): Promise<T> {
-  const buf = toExactArrayBuffer(secretBytes);
-  try {
-    return await fn(buf);
-  } finally {
-    new Uint8Array(buf).fill(0);
-  }
-}
-
-async function deriveRecoveryAesGcmKey(
-  passphrase: string,
-  salt: Uint8Array,
-  usages: KeyUsage[],
-  iterations = ADMIN_PBKDF2_ITERATIONS,
-  minLength = 10
-): Promise<CryptoKey> {
-  const clean = String(passphrase || '').trim();
-  if (clean.length < minLength) {
-    throw new Error(`Recovery-Passwort/Code muss mindestens ${minLength} Zeichen lang sein.`);
-  }
-  let passBytes: Uint8Array | null = null;
-  try {
-    passBytes = utf8ToBytes(clean);
-    const baseKey = await withExactSecretBuffer(passBytes, (passBuf) =>
-      crypto.subtle.importKey('raw', passBuf, 'PBKDF2', false, ['deriveKey'])
-    );
-    return await crypto.subtle.deriveKey(
-      {
-        name: 'PBKDF2',
-        hash: 'SHA-256',
-        salt: toExactArrayBuffer(salt),
-        iterations,
-      },
-      baseKey,
-      { name: 'AES-GCM', length: 256 },
-      false,
-      usages
-    );
-  } finally {
-    passBytes?.fill(0);
-  }
-}
-
-async function deriveRecoveryV2KeyAndCommitment(
-  passphrase: string,
-  salt: Uint8Array,
-  usages: KeyUsage[],
-  iterations = ADMIN_PBKDF2_ITERATIONS,
-  minLength = 10
-): Promise<{ aesKey: CryptoKey; kcommit: Uint8Array }> {
-  const clean = String(passphrase || '').trim();
-  if (clean.length < minLength) {
-    throw new Error(`Recovery-Passwort/Code muss mindestens ${minLength} Zeichen lang sein.`);
-  }
-  let passBytes: Uint8Array | null = null;
-  let pbkdf2Master: Uint8Array | null = null;
-  let okm: Uint8Array | null = null;
-  try {
-    passBytes = utf8ToBytes(clean);
-    const baseKey = await withExactSecretBuffer(passBytes, (passBuf) =>
-      crypto.subtle.importKey('raw', passBuf, 'PBKDF2', false, ['deriveBits'])
-    );
-    const masterBits = await crypto.subtle.deriveBits(
-      {
-        name: 'PBKDF2',
-        hash: 'SHA-256',
-        salt: toExactArrayBuffer(salt),
-        iterations,
-      },
-      baseKey,
-      256
-    );
-    pbkdf2Master = new Uint8Array(masterBits);
-    okm = await hkdfSha256Bytes(pbkdf2Master, salt, RECOVERY_WRAP_V2_AAD, 48);
-    const subkey = okm.subarray(0, 32);
-    const kcommit = okm.slice(32, 48);
-    const aesKey = await withExactSecretBuffer(subkey, (subkeyBuf) =>
-      crypto.subtle.importKey('raw', subkeyBuf, { name: 'AES-GCM' }, false, usages)
-    );
-    return { aesKey, kcommit };
-  } finally {
-    passBytes?.fill(0);
-    pbkdf2Master?.fill(0);
-    okm?.fill(0);
-  }
-}
-
-export async function encryptRecoveryBundleWithPassphrase(
-  payload: TeleportRecoveryPayload,
-  passphrase: string
-): Promise<string> {
-  const salt = randomBytes(16);
-  const iv = randomBytes(12);
-  let kcommit: Uint8Array | null = null;
-  let rawPlainBytes: Uint8Array | null = null;
-  let plainBytes: Uint8Array | null = null;
-  try {
-    const derived = await deriveRecoveryV2KeyAndCommitment(
-      passphrase,
-      salt,
-      ['encrypt'],
-      ADMIN_PBKDF2_ITERATIONS,
-      10
-    );
-    kcommit = derived.kcommit;
-    rawPlainBytes = utf8ToBytes(JSON.stringify(payload));
-    plainBytes = padRecoveryPlaintext(rawPlainBytes, RECOVERY_BUCKET_SIZE);
-    const cipherBuf = await withExactSecretBuffer(plainBytes, (plainBuf) =>
-      crypto.subtle.encrypt(
-        {
-          name: 'AES-GCM',
-          iv: toExactArrayBuffer(iv),
-          additionalData: toExactArrayBuffer(RECOVERY_WRAP_V2_AAD),
-          tagLength: 128,
-        },
-        derived.aesKey,
-        plainBuf
-      )
-    );
-    const cipherBytes = new Uint8Array(cipherBuf);
-    const env = new Uint8Array(1 + 16 + 12 + 16 + cipherBytes.byteLength);
-    env[0] = ENVELOPE_VERSION_V2;
-    env.set(salt, 1);
-    env.set(iv, 17);
-    env.set(kcommit, 29);
-    env.set(cipherBytes, 45);
-    return 'TPR1-' + bytesToBase64Url(env);
-  } finally {
-    rawPlainBytes?.fill(0);
-    plainBytes?.fill(0);
-    kcommit?.fill(0);
-  }
-}
-
-export async function decryptRecoveryBundleWithPassphrase(
-  recoveryCode: string,
-  passphrase: string
-): Promise<TeleportRecoveryPayload> {
-  const trimmedInput = String(recoveryCode || '').trim();
-  const extracted = extractWrappedTpr1Payload(trimmedInput);
-  const raw = extracted || trimmedInput.replace(/^TPR1-/i, '').replace(/\s+/g, '');
-  if (!raw || !/^[A-Za-z0-9_-]+={0,2}$/.test(raw)) {
-    throw new Error('Ungültiges Recovery-Code-Format (erwartet TPR1-Base64URL).');
-  }
-  let env: Uint8Array;
-  try {
-    env = base64UrlToBytes(raw);
-  } catch {
-    throw new Error('Ungültiges Recovery-Code-Format (Base64URL-Dekodierung fehlgeschlagen).');
-  }
-  if (env.byteLength < 1 + 16 + 12 + 16) {
-    throw new Error('Ungültiger Recovery-Code (zu kurz).');
-  }
-  const version = env[0];
-  if (version === ENVELOPE_VERSION_V2) {
-    if (env.byteLength < 1 + 16 + 12 + 16 + 16) {
-      throw new Error('Ungültiger Recovery-Code (zu kurz).');
-    }
-    const salt = env.subarray(1, 17);
-    const iv = env.subarray(17, 29);
-    const envKcommit = env.subarray(29, 45);
-    const cipherWithTag = env.subarray(45);
-    let derivedKcommit: Uint8Array | null = null;
-    let paddedBytes: Uint8Array | null = null;
-    let unpaddedBytes: Uint8Array | null = null;
-    try {
-      const derived = await deriveRecoveryV2KeyAndCommitment(
-        passphrase,
-        salt,
-        ['decrypt'],
-        ADMIN_PBKDF2_ITERATIONS,
-        10
-      );
-      derivedKcommit = derived.kcommit;
-      if (!timingSafeEqualBytes(envKcommit, derivedKcommit)) {
-        throw new Error('Backup-Passwort falsch oder Recovery-Code beschädigt.');
-      }
-      let plainBuf: ArrayBuffer;
-      try {
-        plainBuf = await crypto.subtle.decrypt(
-          {
-            name: 'AES-GCM',
-            iv: toExactArrayBuffer(iv),
-            additionalData: toExactArrayBuffer(RECOVERY_WRAP_V2_AAD),
-            tagLength: 128,
-          },
-          derived.aesKey,
-          toExactArrayBuffer(cipherWithTag)
-        );
-      } catch {
-        throw new Error('Backup-Passwort falsch oder Recovery-Code beschädigt.');
-      }
-      paddedBytes = new Uint8Array(plainBuf);
-      unpaddedBytes = unpadRecoveryPlaintext(paddedBytes, RECOVERY_BUCKET_SIZE);
-      const parsed = JSON.parse(bytesToUtf8(unpaddedBytes)) as TeleportRecoveryPayload;
-      if (!parsed || parsed.schema !== 'teleport-v1-recovery') {
-        throw new Error('Ungültiges Recovery-Backup-Format.');
-      }
-      return parsed;
-    } finally {
-      derivedKcommit?.fill(0);
-      paddedBytes?.fill(0);
-      unpaddedBytes?.fill(0);
-    }
-  }
-  if (version !== TELEPORT_ENVELOPE_VERSION) {
-    throw new Error('Nicht unterstützte Recovery-Code-Version.');
-  }
-  const salt = env.subarray(1, 17);
-  const iv = env.subarray(17, 29);
-  const cipherWithTag = env.subarray(29);
-  const aesKey = await deriveRecoveryAesGcmKey(passphrase, salt, ['decrypt'], ADMIN_PBKDF2_ITERATIONS, 6);
-  let plainBuf: ArrayBuffer;
-  try {
-    plainBuf = await crypto.subtle.decrypt(
-      {
-        name: 'AES-GCM',
-        iv: toExactArrayBuffer(iv),
-        additionalData: toExactArrayBuffer(RECOVERY_WRAP_AAD),
-        tagLength: 128,
-      },
-      aesKey,
-      toExactArrayBuffer(cipherWithTag)
-    );
-  } catch {
-    throw new Error('Backup-Passwort falsch oder Recovery-Code beschädigt.');
-  }
-  const plainBytes = new Uint8Array(plainBuf);
-  try {
-    const parsed = JSON.parse(bytesToUtf8(plainBytes)) as TeleportRecoveryPayload;
-    if (!parsed || parsed.schema !== 'teleport-v1-recovery') {
-      throw new Error('Ungültiges Recovery-Backup-Format.');
-    }
-    return parsed;
-  } finally {
-    plainBytes.fill(0);
-  }
-}
-
-// ============================================================================
-// 3. German Error Messages & Helpers
-// ============================================================================
-
-export function translateDeviceErrorToGerman(errorCodeOrMessage: string): string {
-  const code = String(errorCodeOrMessage || '').trim();
-  const upper = code.toUpperCase();
-  if (upper.includes('D1_DAILY_WRITE_LIMIT_EXCEEDED')) {
-    return 'Tages-Schreiblimit der Datenbank (Cloudflare D1 Free Tier) erreicht. Der Zähler wird um 00:00 UTC (01:00 MEZ) automatisch zurückgesetzt – Lesezugriffe funktionieren weiter, Schreibvorgänge bitte später erneut versuchen.';
-  }
-  if (upper.includes('PROTECT_CONTENT_ENABLED')) {
-    return 'Im Telegram-Speicherkanal ist „Inhalt schützen“ (protect_content) aktiviert. Bitte deaktiviere diese Option in den Kanaleinstellungen („Kanal verwalten → Kanaltyp“), damit der Bot Streams zustellen darf.';
-  }
-  if (upper.includes('BOT_MISSING_CHANNEL_ADMIN')) {
-    return 'Dem Liefer-Bot fehlen Administrator-Rechte im Telegram-Speicherkanal. Bitte füge den Bot dort als Admin hinzu (ohne Recht zum Löschen von Nachrichten) und versuche es erneut.';
-  }
-  if (upper.includes('BOT_CHAT_NOT_STARTED')) {
-    return 'Der TelePort-Bot-Chat wurde noch nicht gestartet. Bitte öffne den Bot in Telegram, tippe einmalig auf „Starten“ (/start) und versuche es erneut.';
-  }
-  if (
-    upper.includes('MAX_ACTIVE_DEVICES_REACHED') ||
-    upper.includes('MAX_DEVICES_REACHED') ||
-    upper.includes('DEVICE_LIMIT')
-  ) {
-    return 'Maximale Geräteanzahl (4 Geräte) erreicht. Bitte entferne zuerst ein altes Gerät unter „Meine Geräte“.';
-  }
-  if (upper.includes('BOOTSTRAP_INVITE_KEY_REQUIRED')) {
-    return 'Dein Konto ist freigeschaltet, benötigt für die Ersteinrichtung aber noch deinen ★ VIP-Zugangscode (Einladungslink, Clubkarte oder 6-stelligen Setup-Studio-Code).';
-  }
-  if (upper.includes('BOOTSTRAP_ALREADY_COMPLETED')) {
-    return 'Auf deinem Konto ist bereits ein anderes vertrauenswürdiges Gerät registriert.';
-  }
-  if (upper.includes('DEVICE_ID_CONFLICT')) {
-    return 'Diese Geräte-ID gehört bereits zu einem anderen Konto. Erzeuge einfach eine frische Geräte-Identität und starte den Schritt erneut.';
-  }
-  if (upper.includes('DEVICE_ID_ALREADY_REVOKED')) {
-    return 'Diese Geräte-ID wurde bereits widerrufen. Bitte setze das Gerät zurück oder kopple ein neues Gerät.';
-  }
-  if (upper.includes('REVOCATION_LIMIT') || upper.includes('CHURN_LIMIT') || upper.includes('MAX_REVOCATIONS')) {
-    return 'Gerätewechsel-Limit erreicht (maximal 2 Geräte-Entfernungen innerhalb von 30 Tagen).';
-  }
-  if (upper.includes('POW_ALREADY_USED')) {
-    return 'Kopplungs-Anfrage wurde bereits verarbeitet (409). Bitte kurz warten und bei Bedarf einmalig neu starten.';
-  }
-  if (upper.includes('KEY_VERSION_STALE')) {
-    return 'Schlüsselversion veraltet (409). Neuer Sicherheitsschlüssel wird automatisch geladen…';
-  }
-  if (upper.includes('VERSION_CONFLICT')) {
-    return 'Versionskonflikt (409). Daten wurden auf einem anderen Gerät aktualisiert.';
-  }
-  if (upper.includes('PAIRING_EXPIRED') || upper.includes('EXPIRED')) {
-    return 'Der Kopplungscode ist abgelaufen (120s). Bitte starte die Kopplung neu.';
-  }
-  if (upper.includes('INVITE_ADMIN_KEY_OUTDATED')) {
-    return 'Dieser QR-/TPKEY1-Code ist veraltet und passt nicht zum aktuellen Server. Bitte im Setup Studio eine neue Einladung erstellen.';
-  }
-  if (upper.includes('TOFU_ADMIN_KEY_MISMATCH')) {
-    return 'TOFU-Sicherheitsalarm: Der lokal gespeicherte Admin-Schlüssel stimmt nicht mit dem aktuellen Server überein.';
-  }
-  if (upper.includes('ENC_BIND_INVALID') || upper.includes('SIGNATURE_INVALID')) {
-    return 'Sicherheitswarnung: Die kryptografische Gerätesignatur (TP_ENC_BIND) ist ungültig!';
-  }
-  if (upper.includes('STORAGE_CHANNELS_EMPTY') || upper.includes('NO_ACTIVE_STORAGE_CHANNELS')) {
-    return 'Es sind aktuell keine aktiven Speicherkanäle (storage_channels) konfiguriert. Bitte im Setup Studio mindestens einen Speicherkanal aktivieren.';
-  }
-  if (upper.includes('CHUNK_SOURCE_MISSING') || upper.includes('MESSAGE_NOT_FOUND')) {
-    return 'Diese Stream-Datei wurde im Speicherkanal nicht gefunden. Bitte eine alternative Quelle wählen oder das Problem melden.';
-  }
-  if (upper.includes('RATE_LIMIT') || upper.includes('FLOOD_WAIT') || upper.includes('TOO_MANY_REQUESTS')) {
-    return 'Zu viele Anfragen (429 FloodWait). Bitte warte kurz, bis der Countdown abgelaufen ist.';
-  }
-  if (upper === 'DEVICE_REVOKED') {
-    return 'Dieses Gerät wurde abgemeldet. Bitte kopple es neu, um wieder auf deine Bibliothek zuzugreifen.';
-  }
-  if (upper.includes('DEVICE_OR_USER_REVOKED') || upper.includes('DEVICE_NOT_REGISTERED')) {
-    return 'Dieses Gerät ist noch nicht für den Film-Schlüssel freigegeben. Verbinde es mit deinem Hauptgerät oder importiere deinen Film-Schlüssel lokal.';
-  }
-  if (upper.includes('USER_NOT_AUTHORIZED')) {
-    return 'Dein Telegram-Konto ist für diese Mediathek noch nicht freigeschaltet. Bitte wende dich kurz an den Administrator.';
-  }
-  if (upper.includes('UNAUTHORIZED')) {
-    return 'Anmeldung abgelaufen oder noch nicht abgeschlossen. Bitte melde dich kurz erneut an.';
-  }
-  if (upper.includes('SHADOW_QUARANTINE') || upper.includes('REVOKED') || upper.includes('FORBIDDEN')) {
-    return 'Zugriff für dieses Konto oder Gerät ist aktuell nicht freigegeben.';
-  }
-  return code || 'Unbekannter Fehler bei der Geräte-Operation.';
-}
-
-const LEGACY_GENERIC_DEVICE_NAME_SET = new Set([
-  '',
-  'browser',
-  'web client',
-  'web-browser / pwa',
-  'android app / pwa',
-  'fire tv / smart tv',
-  'primary device',
-  'fernseher / gerät',
-  'unknown',
-]);
-
-export function isGenericLegacyDeviceName(name: string | null | undefined): boolean {
-  const clean = String(name || '').trim();
-  if (!clean) return true;
-  if (LEGACY_GENERIC_DEVICE_NAME_SET.has(clean.toLowerCase())) return true;
-  if (/^Telegram\s*\([^)]+\)$/i.test(clean)) return true;
-  return false;
-}
-
-function detectClientOsLabel(ua: string, tgPlat?: string): string {
-  const platLower = String(tgPlat || '').trim().toLowerCase();
-  if (platLower === 'android') return 'Android';
-  if (platLower === 'ios') return 'iOS';
-  if (platLower === 'macos') return 'macOS';
-  if (platLower === 'linux') return 'Linux';
-  if (platLower === 'windows' || platLower === 'win') return 'Windows';
-
-  const navAny = typeof navigator !== 'undefined' ? (navigator as unknown as {
-    userAgentData?: { platform?: string };
-    platform?: string;
-    maxTouchPoints?: number;
-  }) : null;
-  const uaDataPlat = String(navAny?.userAgentData?.platform || '').trim();
-  const navPlat = String(navAny?.platform || '').trim();
-  const touchPoints = Number(navAny?.maxTouchPoints || 0);
-
-  if (/iPad|iPhone|iPod/i.test(ua) || (/Macintosh|MacIntel/i.test(ua + ' ' + navPlat) && touchPoints > 1)) {
-    return 'iOS';
-  }
-  if (/Android/i.test(ua) || /^Android$/i.test(uaDataPlat)) return 'Android';
-  if (/CrOS/i.test(ua) || /Chrome OS/i.test(uaDataPlat)) return 'ChromeOS';
-  if (/Windows|Win32|Win64/i.test(ua + ' ' + uaDataPlat + ' ' + navPlat)) return 'Windows';
-  if (/Macintosh|Mac OS X|macOS|MacIntel/i.test(ua + ' ' + uaDataPlat + ' ' + navPlat)) return 'macOS';
-  if (/Linux|X11/i.test(ua + ' ' + uaDataPlat + ' ' + navPlat)) return 'Linux';
-
-  if (platLower === 'tdesktop') return 'Desktop';
-  if (platLower === 'weba' || platLower === 'webk' || platLower === 'web') return 'Web';
-  return '';
-}
-
-function detectClientBrowserLabel(ua: string): string {
-  if (/EdgA?\/|EdgiOS\//i.test(ua)) return 'Edge';
-  if (/OPR\/|Opera/i.test(ua)) return 'Opera';
-  if (/SamsungBrowser\//i.test(ua)) return 'Samsung Internet';
-  if (/Vivaldi\//i.test(ua)) return 'Vivaldi';
-  if (/Firefox\/|FxiOS\//i.test(ua)) return 'Firefox';
-  const navAny = typeof navigator !== 'undefined' ? (navigator as unknown as { brave?: unknown }) : null;
-  if (/Brave/i.test(ua) || Boolean(navAny?.brave)) return 'Brave';
-  if (/Chrome\/|CriOS\//i.test(ua)) return 'Chrome';
-  if (/Safari\//i.test(ua)) return 'Safari';
-  return 'Browser';
-}
-
-export function detectClientPlatform(): { platform: DevicePlatform; deviceName: string } {
-  if (typeof navigator === 'undefined') {
-    return { platform: 'web', deviceName: 'Browser' };
-  }
-  const ua = navigator.userAgent || '';
-  if (/AFT|FireTV/i.test(ua)) {
-    return { platform: 'android_tv', deviceName: 'Fire TV' };
-  }
-  if (/Android TV|BRAVIA|MIBOX|SHIELD/i.test(ua)) {
-    return { platform: 'android_tv', deviceName: 'Android TV' };
-  }
-  if (/Tizen/i.test(ua)) {
-    return { platform: 'android_tv', deviceName: 'Samsung Smart TV' };
-  }
-  if (/Web0S|WebOS/i.test(ua)) {
-    return { platform: 'android_tv', deviceName: 'LG Smart TV' };
-  }
-  if (/SmartTV/i.test(ua)) {
-    return { platform: 'android_tv', deviceName: 'Smart TV' };
-  }
-
-  const hasNativeBridge = typeof window !== 'undefined' && Boolean((window as unknown as { TelePortNative?: unknown }).TelePortNative);
-  if (hasNativeBridge) {
-    return { platform: 'android_mobile', deviceName: 'TelePort App (Android)' };
-  }
-
-  const tgWebApp = getTelegramWebApp();
-  const tgPlat = String(tgWebApp?.platform || '').trim();
-  const isTelegramMiniApp = Boolean(tgWebApp?.initData) || Boolean(tgPlat && tgPlat !== 'unknown');
-  if (isTelegramMiniApp) {
-    const osLabel = detectClientOsLabel(ua, tgPlat);
-    return {
-      platform: 'web',
-      deviceName: osLabel ? `Telegram Mini-App (${osLabel})` : 'Telegram Mini-App',
-    };
-  }
-
-  if (/Android/i.test(ua) && /;\s*wv\)/i.test(ua)) {
-    return { platform: 'android_mobile', deviceName: 'Android App' };
-  }
-
-  const browserLabel = detectClientBrowserLabel(ua);
-  const osLabel = detectClientOsLabel(ua);
-  const readableName = osLabel ? `${browserLabel} (${osLabel})` : browserLabel;
-  return { platform: 'web', deviceName: readableName };
-}
-
-function generateDeviceUuid(): string {
-  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
-    return 'dev_' + crypto.randomUUID().replace(/-/g, '');
-  }
-  return 'dev_' + bytesToBase64Url(randomBytes(16));
-}
+import {
+  KEYRING_SECURE_KEYS,
+  KEYRING_META_KEY,
+  KEYRING_SESSION_KEY,
+  VAULT_CLOUD_BACKUP_SLOT,
+  TP_TG_RECOVERY_PART_B_SLOT,
+  TP_TAB_SYNC_CHANNEL_NAME,
+  formatVisualSas3Line,
+  detectDisposableInAppBrowser,
+  parseMagicLinkFragment,
+  parseManualLiveAppKeyCandidate,
+  classifyKeyImportInput,
+  extractKeyImportTextFromFileBytes,
+  formatAdminPubKeyShortFingerprint,
+  TeleportSecurityError,
+  TofuViolationError,
+  KeyVersionRollbackError,
+  isTeleportSecurityError,
+  isAllZeroBytes,
+  type DevicePlatform,
+  type UserRole,
+  type TeleportDeviceKeys,
+  type TeleportKeyringMeta,
+  type TeleportRecoveryPayload,
+  type PairingLookupResult,
+  type PairingQrFragmentPayload,
+  type PairingStartState,
+  type TeleportSecurityErrorDetails,
+  type PendingMagicLinkPayload,
+  type DisposableInAppBrowserInfo,
+  type LivePairingTicketState,
+  type ClassifiedKeyImportInput,
+  type K3VipUnlockResult,
+  type RegisteredDeviceItem,
+  type SelfEnvelopesCheckResult,
+} from './keyring/types-and-parsers';
+import {
+  getTelegramWebApp,
+  isQuotaExceededStorageError,
+  emitKeyringWindowEvent,
+  emitStorageQuotaExceededEvent,
+  secureStorageGet,
+  secureStorageSet,
+  secureStorageRemove,
+  deviceStorageGet,
+  deviceStorageSet,
+  deviceStorageRemove,
+  closeKeyringIdb,
+  TELEGRAM_CLOUD_STORAGE_MAX_LEN,
+  CONTRACT_ID_REGEX,
+  normalizeSafeRecoveryOrigin,
+  encryptRecoveryBundleWithPassphrase,
+  decryptRecoveryBundleWithPassphrase,
+  translateDeviceErrorToGerman,
+  isGenericLegacyDeviceName,
+  detectClientPlatform,
+  generateDeviceUuid,
+} from './keyring/storage-and-recovery';
+
+export * from './keyring/types-and-parsers';
+export {
+  isBotApi90SecureStorageAvailable,
+  isBotApi90DeviceStorageAvailable,
+  encryptRecoveryBundleWithPassphrase,
+  decryptRecoveryBundleWithPassphrase,
+  translateDeviceErrorToGerman,
+  isGenericLegacyDeviceName,
+  detectClientPlatform,
+} from './keyring/storage-and-recovery';
 
 // ============================================================================
 // 4. TelePortClientKeyring Class
@@ -2759,6 +945,159 @@ export class TelePortClientKeyring {
     }
   }
 
+  private isBrowserPlaceholderUserHash(userHash: string | null | undefined): boolean {
+    return /^br_[0-9a-f]{24,32}$/i.test(String(userHash || '').trim());
+  }
+
+  private parseTp1sTokenPayload(
+    token: string
+  ): { uh?: string; role?: string; exp?: number; guest?: boolean } | null {
+    const clean = String(token || '').trim();
+    if (!clean.startsWith('tp1s.')) return null;
+    const parts = clean.split('.');
+    if (parts.length !== 3 || !parts[1]) return null;
+    try {
+      const jsonStr = new TextDecoder().decode(base64UrlToBytes(parts[1]));
+      const parsed = JSON.parse(jsonStr) as {
+        uh?: string;
+        role?: string;
+        exp?: number;
+        guest?: boolean;
+      };
+      return parsed && typeof parsed === 'object' ? parsed : null;
+    } catch {
+      return null;
+    }
+  }
+
+  private hasValidNonBrSessionToken(): boolean {
+    const payload = this.parseTp1sTokenPayload(this.sessionToken);
+    if (!payload || payload.guest) return false;
+    const uh = String(payload.uh || '').trim();
+    if (!uh || this.isBrowserPlaceholderUserHash(uh)) return false;
+    const exp = Number(payload.exp || 0);
+    return Number.isFinite(exp) && exp > this.getServerNowMs() + 30_000;
+  }
+
+  public async linkBrowserAccountToTelegram(params: {
+    initData?: string;
+    webSessionToken?: string;
+    sessionToken?: string;
+  }): Promise<{
+    ok: boolean;
+    linked?: boolean;
+    already_linked?: boolean;
+    previous_user_hash?: string;
+    user_hash?: string;
+    role?: UserRole;
+    session_token?: string;
+    status?: number;
+    error?: string;
+  }> {
+    if (!this.isBrowserPlaceholderUserHash(this.meta.user_hash)) {
+      return { ok: false, error: 'LOCAL_ACCOUNT_NOT_BROWSER_PLACEHOLDER' };
+    }
+    const dev = await this.ensureDeviceKeypair();
+    const initData = String(params.initData || '').trim();
+    const webSessionToken = String(params.webSessionToken || '').trim();
+    const nonBrSessionToken = String(params.sessionToken || '').trim();
+    if (!initData && !webSessionToken && !nonBrSessionToken) {
+      return { ok: false, error: 'MISSING_TELEGRAM_PROOF' };
+    }
+
+    const bodyObj: Record<string, string> = {};
+    if (initData) bodyObj.init_data = initData;
+    if (webSessionToken && !webSessionToken.startsWith('tp1s.')) {
+      bodyObj.tma_session_token = webSessionToken;
+    }
+    if (nonBrSessionToken && nonBrSessionToken.startsWith('tp1s.')) {
+      bodyObj.session_token = nonBrSessionToken;
+    }
+    const bodyStr = JSON.stringify(bodyObj);
+    const devAuthHdrs = this.buildPureBrowserDeviceAuthHeaders(
+      'POST',
+      '/api/v1/account/link-telegram',
+      bodyStr
+    );
+    if (!devAuthHdrs) {
+      return { ok: false, error: 'MISSING_DEVICE_SIGNING_KEY' };
+    }
+
+    const hdrs: Record<string, string> = {
+      'Content-Type': 'application/json',
+      ...devAuthHdrs,
+      'X-Device-Id': dev.device_id,
+    };
+    if (initData) {
+      hdrs['X-Telegram-Init-Data'] = initData;
+    }
+    if (webSessionToken && !webSessionToken.startsWith('tp1s.')) {
+      hdrs['X-TMA-Session'] = webSessionToken;
+    }
+    if (nonBrSessionToken && nonBrSessionToken.startsWith('tp1s.')) {
+      hdrs['Authorization'] = `Bearer ${nonBrSessionToken}`;
+      hdrs['X-Teleport-Session'] = nonBrSessionToken;
+    }
+
+    const res = await fetch('/api/v1/account/link-telegram', {
+      method: 'POST',
+      headers: hdrs,
+      body: bodyStr,
+    });
+    const data = (await res.json().catch(() => null)) as {
+      ok?: boolean;
+      linked?: boolean;
+      already_linked?: boolean;
+      previous_user_hash?: string;
+      user_hash?: string;
+      role?: UserRole;
+      is_vip?: boolean;
+      session_token?: string;
+      error?: string;
+    } | null;
+
+    if (!res.ok || !data || !data.ok || !data.user_hash) {
+      return {
+        ok: false,
+        status: res.status,
+        error: String(data?.error || 'LINK_TELEGRAM_FAILED'),
+      };
+    }
+
+    const previousUserHash = this.meta.user_hash;
+    this.meta.user_hash = data.user_hash;
+    if (data.role) {
+      this.meta.role = data.role;
+    }
+    if (typeof data.is_vip === 'boolean') {
+      this.meta.is_vip = data.is_vip;
+    }
+    this.deviceRegisteredOnServer = true;
+    this.listDevicesCache = null;
+    this.vaultConfigCache = null;
+    this.envelopesTtlCache = null;
+    if (data.session_token) {
+      this.setSessionToken(data.session_token);
+    }
+    await this.persistToHardwareStorage();
+    emitKeyringWindowEvent('tp:account-linked-telegram', {
+      previous_user_hash: previousUserHash,
+      user_hash: data.user_hash,
+      role: this.meta.role,
+    });
+
+    return {
+      ok: true,
+      linked: Boolean(data.linked),
+      already_linked: Boolean(data.already_linked),
+      previous_user_hash: previousUserHash,
+      user_hash: data.user_hash,
+      role: this.meta.role,
+      session_token: data.session_token,
+      status: res.status,
+    };
+  }
+
   private zeroizeUserAndAppKeys(): void {
     this.lastEnvelopesEtag = '';
     this.lastEnvelopesDeviceId = '';
@@ -2789,6 +1128,27 @@ export class TelePortClientKeyring {
       bytes.fill(0);
     }
     this.liveAppKeys.clear();
+  }
+
+  private async resetKeysForAccountSwitch(nextUserHash = ''): Promise<void> {
+    this.zeroizeUserAndAppKeys();
+    this.meta.user_hash = String(nextUserHash || '').trim();
+    this.meta.role = 'member';
+    this.meta.is_vip = false;
+    this.meta.device_tier = undefined;
+    this.meta.highest_seen_key_version = 0;
+    this.meta.user_key_version = 1;
+    this.meta.db_epoch_id = '';
+    this.meta.r2_snapshot_public_url = undefined;
+    this.meta.admin_escrow_x25519_pubkey = undefined;
+    this.pendingKeyRotationVersion = 0;
+    this.commitPendingManualImport();
+    await Promise.all([
+      secureStorageRemove(KEYRING_SECURE_KEYS.KEYRING),
+      secureStorageRemove(KEYRING_SECURE_KEYS.USER_KEY),
+      secureStorageRemove(KEYRING_SECURE_KEYS.DEVICE_PSK),
+      secureStorageRemove(KEYRING_SECURE_KEYS.USER_PSK),
+    ]).catch(() => {});
   }
 
   private async clearPendingPairPsk(): Promise<void> {
@@ -3122,7 +1482,7 @@ export class TelePortClientKeyring {
           const kv = Number(kvStr);
           if (Number.isSafeInteger(kv) && kv >= 1 && typeof keyB64u === 'string') {
             const bytes = base64UrlToBytes(keyB64u);
-            if (bytes.byteLength === 32) {
+            if (bytes.byteLength === 32 && !isAllZeroBytes(bytes)) {
               const prev = this.liveAppKeys.get(kv);
               if (prev && prev !== bytes) prev.fill(0);
               this.liveAppKeys.set(kv, bytes);
@@ -3140,7 +1500,7 @@ export class TelePortClientKeyring {
     if (rawUserKeyB64u) {
       try {
         const uBytes = base64UrlToBytes(rawUserKeyB64u);
-        if (uBytes.byteLength === 32) {
+        if (uBytes.byteLength === 32 && !isAllZeroBytes(uBytes)) {
           if (this.userPrivateKey && this.userPrivateKey !== uBytes) {
             this.userPrivateKey.fill(0);
           }
@@ -3154,7 +1514,7 @@ export class TelePortClientKeyring {
     if (rawDevicePskB64u) {
       try {
         const pskBytes = base64UrlToBytes(rawDevicePskB64u);
-        if (pskBytes.byteLength === 32) {
+        if (pskBytes.byteLength === 32 && !isAllZeroBytes(pskBytes)) {
           if (this.devicePsk && this.devicePsk !== pskBytes) this.devicePsk.fill(0);
           this.devicePsk = pskBytes;
         } else {
@@ -3166,7 +1526,7 @@ export class TelePortClientKeyring {
     if (rawUserPskB64u) {
       try {
         const uPskBytes = base64UrlToBytes(rawUserPskB64u);
-        if (uPskBytes.byteLength === 32) {
+        if (uPskBytes.byteLength === 32 && !isAllZeroBytes(uPskBytes)) {
           if (this.userPsk && this.userPsk !== uPskBytes) this.userPsk.fill(0);
           this.userPsk = uPskBytes;
         } else {
@@ -3178,7 +1538,7 @@ export class TelePortClientKeyring {
     if (rawPendingPairPskB64u) {
       try {
         const pairBytes = base64UrlToBytes(rawPendingPairPskB64u);
-        if (pairBytes.byteLength === 32) {
+        if (pairBytes.byteLength === 32 && !isAllZeroBytes(pairBytes)) {
           if (this.pendingPairPsk && this.pendingPairPsk !== pairBytes) this.pendingPairPsk.fill(0);
           this.pendingPairPsk = pairBytes;
         } else {
@@ -3208,7 +1568,12 @@ export class TelePortClientKeyring {
           try {
             edPriv = base64UrlToBytes(parsedDev.ed25519_priv_b64u);
             xPriv = base64UrlToBytes(parsedDev.x25519_priv_b64u);
-            if (edPriv.byteLength === 32 && xPriv.byteLength === 32) {
+            if (
+              edPriv.byteLength === 32 &&
+              !isAllZeroBytes(edPriv) &&
+              xPriv.byteLength === 32 &&
+              !isAllZeroBytes(xPriv)
+            ) {
               if (this.deviceEd25519PrivKey && this.deviceEd25519PrivKey !== edPriv) {
                 this.deviceEd25519PrivKey.fill(0);
               }
@@ -3403,6 +1768,9 @@ export class TelePortClientKeyring {
       bytes = isStringInput ? base64UrlToBytes(keyBytes) : keyBytes;
       if (bytes.byteLength !== 32) {
         throw new Error(`Ungültige Live-App-Key-Länge (${bytes.byteLength} Bytes).`);
+      }
+      if (isAllZeroBytes(bytes)) {
+        throw new Error('Ungültiger Live-App-Key (All-Zero-Bytes abgelehnt).');
       }
       const prev = this.liveAppKeys.get(keyVersion);
       if (prev && prev !== bytes) {
@@ -3927,8 +2295,7 @@ export class TelePortClientKeyring {
       }
       this.deviceRevoked = true;
       this.deviceRegisteredOnServer = false;
-      // Also wipe Telegram CloudStorage Part-B recovery slot on explicit revocation
-      await this.removeTelegramRecoveryPartBFromCloudStorage().catch(() => {});
+      // Never delete account-wide Telegram CloudStorage tp_rec_b when a single device is revoked
       this.broadcastKeyringSyncMessage('device_revoked');
       emitKeyringWindowEvent('tp:v1-device-revoked', {
         revoked: true,
@@ -4507,12 +2874,59 @@ export class TelePortClientKeyring {
       return { ok: false, mode: 'tma' };
     }
     if (!res.ok || !data || !data.ok) {
+      // Browser-Link zuerst -> danach Telegram-Login:
+      // Falls dieser Browser ein aktives br_-Konto besitzt, atomar auf die Telegram-Identität migrieren.
+      if (this.isBrowserPlaceholderUserHash(this.meta.user_hash) && initData) {
+        const linkRes = await this.linkBrowserAccountToTelegram({ initData }).catch(() => null);
+        if (opEpoch !== this.sessionMutationEpoch || this.isExplicitLogoutActive()) {
+          return { ok: false, mode: 'tma' };
+        }
+        if (linkRes && linkRes.ok && linkRes.user_hash) {
+          this.initDataExchanged = true;
+          this.clearPendingInviteToken();
+          await this.fetchVaultConfigAndPinTofu({ force: true }).catch((err) => {
+            if (isTeleportSecurityError(err)) throw err;
+          });
+          await this.persistToHardwareStorage();
+          return {
+            ok: true,
+            mode: 'tma',
+            user_hash: this.meta.user_hash,
+            role: this.meta.role,
+            bootstrapped_tag0: false,
+            bootstrap_error_code: null,
+          };
+        }
+      }
       return { ok: false, mode: 'tma' };
     }
     this.clearPendingInviteToken();
 
     const token = data.session_token || data.sessionToken || '';
-    if (token) {
+    let linkedFromBr = false;
+    if (
+      data.user_hash &&
+      this.isBrowserPlaceholderUserHash(this.meta.user_hash) &&
+      !this.isBrowserPlaceholderUserHash(data.user_hash)
+    ) {
+      const linkRes = await this.linkBrowserAccountToTelegram({
+        initData,
+        sessionToken: token || undefined,
+      }).catch(() => null);
+      if (opEpoch !== this.sessionMutationEpoch || this.isExplicitLogoutActive()) {
+        return { ok: false, mode: 'tma' };
+      }
+      if (linkRes && linkRes.ok && linkRes.user_hash) {
+        linkedFromBr = true;
+        if (linkRes.role) {
+          data.role = linkRes.role;
+        }
+        data.device_registered = true;
+        data.needs_bootstrap = false;
+      }
+    }
+
+    if (token && !linkedFromBr) {
       this.setSessionToken(token);
     }
     this.listDevicesCache = null;
@@ -4529,13 +2943,12 @@ export class TelePortClientKeyring {
     ) {
       this.activeDeviceCountOnServer = Math.floor(data.active_device_count);
     }
-    if (data.user_hash) {
+    if (data.user_hash && !linkedFromBr) {
       if (this.meta.user_hash && this.meta.user_hash !== data.user_hash) {
-        this.zeroizeUserAndAppKeys();
-        this.meta.highest_seen_key_version = 0;
-        this.meta.user_key_version = 1;
+        await this.resetKeysForAccountSwitch(data.user_hash);
+      } else {
+        this.meta.user_hash = data.user_hash;
       }
-      this.meta.user_hash = data.user_hash;
     }
     if (data.role) {
       this.meta.role = data.role;
@@ -4721,12 +3134,61 @@ export class TelePortClientKeyring {
       return { ok: false, mode: 'tma' };
     }
     if (!res.ok || !data || !data.ok) {
+      // Browser-Link zuerst -> danach Telegram-Web-Login:
+      // Falls dieser Browser ein aktives br_-Konto besitzt, atomar auf die Telegram-Identität migrieren.
+      if (this.isBrowserPlaceholderUserHash(this.meta.user_hash) && cleanTok) {
+        const linkRes = await this.linkBrowserAccountToTelegram({
+          webSessionToken: cleanTok,
+        }).catch(() => null);
+        if (opEpoch !== this.sessionMutationEpoch || this.isExplicitLogoutActive()) {
+          return { ok: false, mode: 'tma' };
+        }
+        if (linkRes && linkRes.ok && linkRes.user_hash) {
+          this.initDataExchanged = true;
+          this.clearPendingInviteToken();
+          await this.fetchVaultConfigAndPinTofu({ force: true }).catch((err) => {
+            if (isTeleportSecurityError(err)) throw err;
+          });
+          await this.persistToHardwareStorage();
+          return {
+            ok: true,
+            mode: 'tma',
+            user_hash: this.meta.user_hash,
+            role: this.meta.role,
+            bootstrapped_tag0: false,
+            bootstrap_error_code: null,
+          };
+        }
+      }
       return { ok: false, mode: 'tma' };
     }
     this.clearPendingInviteToken();
 
     const token = data.session_token || data.sessionToken || '';
-    if (token) {
+    let linkedFromBr = false;
+    if (
+      data.user_hash &&
+      this.isBrowserPlaceholderUserHash(this.meta.user_hash) &&
+      !this.isBrowserPlaceholderUserHash(data.user_hash)
+    ) {
+      const linkRes = await this.linkBrowserAccountToTelegram({
+        webSessionToken: cleanTok,
+        sessionToken: token || undefined,
+      }).catch(() => null);
+      if (opEpoch !== this.sessionMutationEpoch || this.isExplicitLogoutActive()) {
+        return { ok: false, mode: 'tma' };
+      }
+      if (linkRes && linkRes.ok && linkRes.user_hash) {
+        linkedFromBr = true;
+        if (linkRes.role) {
+          data.role = linkRes.role;
+        }
+        data.device_registered = true;
+        data.needs_bootstrap = false;
+      }
+    }
+
+    if (token && !linkedFromBr) {
       this.setSessionToken(token);
     }
     this.listDevicesCache = null;
@@ -4743,13 +3205,12 @@ export class TelePortClientKeyring {
     ) {
       this.activeDeviceCountOnServer = Math.floor(data.active_device_count);
     }
-    if (data.user_hash) {
+    if (data.user_hash && !linkedFromBr) {
       if (this.meta.user_hash && this.meta.user_hash !== data.user_hash) {
-        this.zeroizeUserAndAppKeys();
-        this.meta.highest_seen_key_version = 0;
-        this.meta.user_key_version = 1;
+        await this.resetKeysForAccountSwitch(data.user_hash);
+      } else {
+        this.meta.user_hash = data.user_hash;
       }
-      this.meta.user_hash = data.user_hash;
     }
     if (data.role) {
       this.meta.role = data.role;
@@ -5103,6 +3564,10 @@ export class TelePortClientKeyring {
         return errResult;
       }
 
+      if (data.user_hash && this.meta.user_hash && this.meta.user_hash !== data.user_hash) {
+        await this.resetKeysForAccountSwitch(data.user_hash);
+      }
+
       const prevUserKey = this.userPrivateKey;
       const prevUserPsk = this.userPsk;
       const prevDevicePsk = this.devicePsk;
@@ -5306,7 +3771,13 @@ export class TelePortClientKeyring {
     this.deviceRegisteredOnServer = true;
     this.clearPendingInviteToken();
     this.setSessionToken(verData.session_token);
-    if (verData.user_hash) this.meta.user_hash = verData.user_hash;
+    if (verData.user_hash) {
+      if (this.meta.user_hash && this.meta.user_hash !== verData.user_hash) {
+        await this.resetKeysForAccountSwitch(verData.user_hash);
+      } else {
+        this.meta.user_hash = verData.user_hash;
+      }
+    }
     if (verData.role) this.meta.role = verData.role;
     if (verData.db_epoch_id) this.handleDbEpochCheck(verData.db_epoch_id);
     if (typeof verData.current_key_version === 'number') {
@@ -5742,11 +4213,31 @@ export class TelePortClientKeyring {
       if (typeof data.device_has_reg_mac === 'boolean') {
         this.deviceHasRegMacOnServer = data.device_has_reg_mac;
       }
-      if (data.user_hash) this.meta.user_hash = data.user_hash;
+      if (data.user_hash) {
+        if (this.meta.user_hash && this.meta.user_hash !== data.user_hash) {
+          await this.resetKeysForAccountSwitch(data.user_hash);
+        } else {
+          this.meta.user_hash = data.user_hash;
+        }
+      }
       if (typeof data.is_vip === 'boolean') {
         this.meta.is_vip = data.is_vip;
       }
       if (data.device_tier === 'leaf' || data.device_tier === 'trusted') {
+        if (data.device_tier === 'leaf' && this.meta.device_tier === 'trusted') {
+          if (this.userPsk) {
+            this.userPsk.fill(0);
+            this.userPsk = null;
+          }
+          if (this.devicePsk) {
+            this.devicePsk.fill(0);
+            this.devicePsk = null;
+          }
+          await Promise.all([
+            secureStorageRemove(KEYRING_SECURE_KEYS.USER_PSK),
+            secureStorageRemove(KEYRING_SECURE_KEYS.DEVICE_PSK),
+          ]).catch(() => {});
+        }
         this.meta.device_tier = data.device_tier;
       }
       const prevMaxLocalKv =
@@ -5887,25 +4378,40 @@ export class TelePortClientKeyring {
         if (unwrapped.version === 2) {
           try {
             const decoded = decodeWrappedUserKeyPayload(unwrapped.plaintext);
-            if (this.userPrivateKey && this.userPrivateKey !== decoded.userPrivateKey32) {
-              this.userPrivateKey.fill(0);
-            }
-            this.userPrivateKey = decoded.userPrivateKey32;
-            if (this.devicePsk && this.devicePsk !== decoded.devicePsk32) {
-              this.devicePsk.fill(0);
-            }
-            this.devicePsk = decoded.devicePsk32;
-            if (decoded.kind === 'primary' && decoded.userPsk32) {
-              if (this.userPsk && this.userPsk !== decoded.userPsk32) {
-                this.userPsk.fill(0);
+            const invalidUserKey =
+              decoded.userPrivateKey32.byteLength !== 32 || isAllZeroBytes(decoded.userPrivateKey32);
+            const invalidDevicePsk =
+              decoded.devicePsk32.byteLength !== 32 || isAllZeroBytes(decoded.devicePsk32);
+            const invalidUserPsk =
+              decoded.kind === 'primary' &&
+              decoded.userPsk32 !== undefined &&
+              (decoded.userPsk32.byteLength !== 32 || isAllZeroBytes(decoded.userPsk32));
+            if (invalidUserKey || invalidDevicePsk || invalidUserPsk) {
+              decoded.userPrivateKey32.fill(0);
+              decoded.devicePsk32.fill(0);
+              decoded.userPsk32?.fill(0);
+              result.errors++;
+            } else {
+              if (this.userPrivateKey && this.userPrivateKey !== decoded.userPrivateKey32) {
+                this.userPrivateKey.fill(0);
               }
-              this.userPsk = decoded.userPsk32;
+              this.userPrivateKey = decoded.userPrivateKey32;
+              if (this.devicePsk && this.devicePsk !== decoded.devicePsk32) {
+                this.devicePsk.fill(0);
+              }
+              this.devicePsk = decoded.devicePsk32;
+              if (decoded.kind === 'primary' && decoded.userPsk32) {
+                if (this.userPsk && this.userPsk !== decoded.userPsk32) {
+                  this.userPsk.fill(0);
+                }
+                this.userPsk = decoded.userPsk32;
+              }
+              result.userKeyUnwrapped = true;
             }
-            result.userKeyUnwrapped = true;
           } finally {
             unwrapped.plaintext.fill(0);
           }
-        } else if (unwrapped.plaintext.byteLength === 32) {
+        } else if (unwrapped.plaintext.byteLength === 32 && !isAllZeroBytes(unwrapped.plaintext)) {
           if (this.userPrivateKey && this.userPrivateKey !== unwrapped.plaintext) {
             this.userPrivateKey.fill(0);
           }
@@ -5933,7 +4439,7 @@ export class TelePortClientKeyring {
         });
         let transferred = false;
         try {
-          if (unwrapped.plaintext.byteLength === 32) {
+          if (unwrapped.plaintext.byteLength === 32 && !isAllZeroBytes(unwrapped.plaintext)) {
             this.setMonotonicLiveAppKey(kv, unwrapped.plaintext);
             transferred = true;
             result.appKeysUnwrapped++;
@@ -6421,10 +4927,10 @@ export class TelePortClientKeyring {
         if (data.user_hash) {
           if (this.meta.user_hash && this.meta.user_hash !== data.user_hash) {
             touchedUserOrAppKeys = true;
-            this.zeroizeUserAndAppKeys();
-            this.meta.highest_seen_key_version = 0;
+            await this.resetKeysForAccountSwitch(data.user_hash);
+          } else {
+            this.meta.user_hash = data.user_hash;
           }
-          this.meta.user_hash = data.user_hash;
         }
         if (typeof data.current_key_version === 'number') {
           this.verifyAndUpdateMonotonicKeyVersion(data.current_key_version);
@@ -7382,7 +5888,14 @@ export class TelePortClientKeyring {
         }
 
         if (accountSwitched) {
+          this.meta.role = 'member';
+          this.meta.is_vip = false;
+          this.meta.device_tier = undefined;
           this.meta.user_key_version = 1;
+          this.meta.db_epoch_id = '';
+          this.meta.r2_snapshot_public_url = undefined;
+          this.meta.admin_escrow_x25519_pubkey = undefined;
+          this.pendingKeyRotationVersion = 0;
           this.devicePsk = null;
           this.userPsk = null;
           this.setSessionToken('');
@@ -7477,11 +5990,20 @@ export class TelePortClientKeyring {
       if (prevUserPsk && prevUserPsk !== this.userPsk) {
         prevUserPsk.fill(0);
       }
-      if (accountSwitched && !decodedUserPsk) {
-        await Promise.all([
-          secureStorageRemove(KEYRING_SECURE_KEYS.DEVICE_PSK),
-          secureStorageRemove(KEYRING_SECURE_KEYS.USER_PSK),
-        ]).catch(() => {});
+      if (accountSwitched) {
+        const cleanupTasks: Promise<void>[] = [];
+        if (!decodedUserPsk) {
+          cleanupTasks.push(
+            secureStorageRemove(KEYRING_SECURE_KEYS.DEVICE_PSK),
+            secureStorageRemove(KEYRING_SECURE_KEYS.USER_PSK)
+          );
+        }
+        if (decodedLiveAppKeys.length === 0) {
+          cleanupTasks.push(secureStorageRemove(KEYRING_SECURE_KEYS.KEYRING));
+        }
+        if (cleanupTasks.length > 0) {
+          await Promise.all(cleanupTasks).catch(() => {});
+        }
       }
 
       if (decodedLiveAppKeys.length > 0) {
@@ -7977,7 +6499,7 @@ export class TelePortClientKeyring {
         const kv = Number(kvStr);
         if (!Number.isSafeInteger(kv) || kv < 1) continue;
         const kb = base64UrlToBytes(keyB64u);
-        if (kb.byteLength !== 32) {
+        if (kb.byteLength !== 32 || isAllZeroBytes(kb)) {
           kb.fill(0);
           throw new Error(`Ungültige Schlüssellänge für v${kv}.`);
         }
@@ -7988,15 +6510,31 @@ export class TelePortClientKeyring {
       }
 
       decodedUserKey = base64UrlToBytes(payload.user_key_b64u);
-      if (decodedUserKey.byteLength !== 32) {
+      if (decodedUserKey.byteLength !== 32 || isAllZeroBytes(decodedUserKey)) {
         throw new Error('Ungültige Länge für persönlichen Schlüssel.');
       }
 
       const dev = await this.ensureDeviceKeypair();
+      // Leaf 0x01 isolation: android_tv devices must never accept trusted tier or user_psk
+      if (
+        dev.platform === 'android_tv' &&
+        (payload.device_tier === 'trusted' || Boolean(payload.user_psk_b64u))
+      ) {
+        throw new TeleportSecurityError(
+          'LEAF_NO_USER_PSK',
+          'Sicherheitsalarm: TV-Geräte (Leaf 0x01) dürfen niemals Trusted-Status oder user_psk annehmen.'
+        );
+      }
+      if (payload.device_tier === 'leaf' && payload.user_psk_b64u) {
+        throw new TeleportSecurityError(
+          'LEAF_NO_USER_PSK',
+          'Sicherheitsalarm: Leaf-Einladung darf keinen user_psk enthalten.'
+        );
+      }
       // Leaf 0x01 isolation: never persist user_psk on leaf devices
       if (payload.device_tier === 'trusted' && payload.user_psk_b64u) {
         decodedUserPsk = base64UrlToBytes(payload.user_psk_b64u);
-        if (decodedUserPsk.byteLength !== 32) {
+        if (decodedUserPsk.byteLength !== 32 || isAllZeroBytes(decodedUserPsk)) {
           throw new Error('Ungültige PSK-Länge.');
         }
         derivedDevicePsk = await deriveDevicePsk(decodedUserPsk, userHash, dev.device_id);
@@ -8005,7 +6543,9 @@ export class TelePortClientKeyring {
       const prevSuppress = this.suppressLiveAppKeyEmit;
       this.suppressLiveAppKeyEmit = true;
       try {
-        if (userHash) {
+        if (userHash && this.meta.user_hash && this.meta.user_hash !== userHash) {
+          await this.resetKeysForAccountSwitch(userHash);
+        } else if (userHash) {
           this.meta.user_hash = userHash;
         }
         this.meta.is_vip = true;
@@ -8033,7 +6573,14 @@ export class TelePortClientKeyring {
             this.userPsk.fill(0);
             this.userPsk = null;
           }
-          await secureStorageRemove(KEYRING_SECURE_KEYS.USER_PSK).catch(() => {});
+          if (this.devicePsk) {
+            this.devicePsk.fill(0);
+            this.devicePsk = null;
+          }
+          await Promise.all([
+            secureStorageRemove(KEYRING_SECURE_KEYS.USER_PSK),
+            secureStorageRemove(KEYRING_SECURE_KEYS.DEVICE_PSK),
+          ]).catch(() => {});
         } else if (decodedUserPsk) {
           if (this.userPsk && this.userPsk !== decodedUserPsk) {
             this.userPsk.fill(0);
@@ -8113,20 +6660,55 @@ export class TelePortClientKeyring {
       'Content-Type': 'application/json',
       'X-Device-Id': deviceId,
     };
-    const tgInitData = this.isExplicitLogoutActive() ? '' : getTelegramWebApp()?.initData || '';
+    if (this.isExplicitLogoutActive()) {
+      return hdrs;
+    }
+
+    const tgInitData = String(getTelegramWebApp()?.initData || '').trim();
+    let legacyWebTok = '';
+    try {
+      legacyWebTok = String(localStorage.getItem('tma_session_token') || '').trim();
+    } catch (_e) {
+      legacyWebTok = '';
+    }
+    if (legacyWebTok.startsWith('tp1s.')) {
+      legacyWebTok = '';
+    }
+
+    // Ensure a valid non-br_ session (via /api/tma/auth/me + session exchange) BEFORE sending invite/club-card claims,
+    // so an expired initData (>300s) never causes a silent br_ placeholder fallback.
+    if (!this.hasValidNonBrSessionToken()) {
+      if (legacyWebTok) {
+        let webSessionValid = false;
+        try {
+          const meRes = await fetch('/api/tma/auth/me', {
+            method: 'GET',
+            headers: {
+              Authorization: `Bearer ${legacyWebTok}`,
+              'X-TMA-Session': legacyWebTok,
+            },
+          });
+          if (meRes.ok) {
+            webSessionValid = true;
+          }
+        } catch (_meErr) {
+          // Network hiccup: still allow authenticateWebSession / X-TMA-Session fallback below
+          webSessionValid = true;
+        }
+        if (webSessionValid) {
+          await this.authenticateWebSession(legacyWebTok).catch(() => null);
+          hdrs['X-TMA-Session'] = legacyWebTok;
+        }
+      }
+      if (!this.hasValidNonBrSessionToken() && tgInitData) {
+        await this.authenticateTmaSession(tgInitData).catch(() => null);
+      }
+    } else if (legacyWebTok) {
+      hdrs['X-TMA-Session'] = legacyWebTok;
+    }
+
     if (tgInitData) {
       hdrs['X-Telegram-Init-Data'] = tgInitData;
-    }
-    if (!this.sessionToken && !this.isExplicitLogoutActive()) {
-      let legacyWebTok = '';
-      try {
-        legacyWebTok = String(localStorage.getItem('tma_session_token') || '').trim();
-      } catch (_e) {
-        legacyWebTok = '';
-      }
-      if (legacyWebTok && !legacyWebTok.startsWith('tp1s.')) {
-        await this.authenticateWebSession(legacyWebTok).catch(() => null);
-      }
     }
     if (this.sessionToken) {
       hdrs['Authorization'] = `Bearer ${this.sessionToken}`;
@@ -8270,6 +6852,12 @@ export class TelePortClientKeyring {
 
         const expectedTier: WelcomeDeviceTier =
           claimData.device_tier === 'trusted' ? 'trusted' : 'leaf';
+        if (dev.platform === 'android_tv' && expectedTier === 'trusted') {
+          throw new TeleportSecurityError(
+            'LEAF_NO_USER_PSK',
+            'Sicherheitsalarm: TV-Geräte (Leaf 0x01) dürfen niemals Trusted-Status oder user_psk annehmen.'
+          );
+        }
         const opened = await openWelcomeEnvelopeV1({
           envelopeB64u: claimData.envelope_b64u,
           code16: normalizedCode,
@@ -8444,6 +7032,12 @@ export class TelePortClientKeyring {
 
         const expectedTier: WelcomeDeviceTier =
           data.device_tier === 'trusted' ? 'trusted' : 'leaf';
+        if (dev.platform === 'android_tv' && expectedTier === 'trusted') {
+          throw new TeleportSecurityError(
+            'LEAF_NO_USER_PSK',
+            'Sicherheitsalarm: TV-Geräte (Leaf 0x01) dürfen niemals Trusted-Status oder user_psk annehmen.'
+          );
+        }
         const opened = await openClubCardEnvelopeV1({
           envelopeB64u: data.envelope_b64u,
           card: parsedCard,
@@ -8574,13 +7168,22 @@ export class TelePortClientKeyring {
       }
 
       const decodedKeys: Array<[number, Uint8Array]> = [];
+      let rejectedAllZeroKey = false;
+      const pushValidatedGuestKey = (kv: number, kb: Uint8Array): void => {
+        if (kb.byteLength === 32 && !isAllZeroBytes(kb)) {
+          decodedKeys.push([kv, kb]);
+        } else {
+          if (kb.byteLength === 32) rejectedAllZeroKey = true;
+          kb.fill(0);
+        }
+      };
       const rawWrapped = String(data.wrapped_readonly_app_key_b64u || '').trim();
       if (rawWrapped) {
         // 1. Try direct 32-byte Live-App-Key in Base64URL
         try {
           const rawBytes = base64UrlToBytes(rawWrapped);
           if (rawBytes.byteLength === 32) {
-            decodedKeys.push([1, rawBytes]);
+            pushValidatedGuestKey(1, rawBytes);
           } else if (rawBytes.byteLength > 2) {
             // 2. Try UTF-8 JSON bundle encoded as Base64URL
             const asText = new TextDecoder().decode(rawBytes).trim();
@@ -8591,8 +7194,7 @@ export class TelePortClientKeyring {
               ).trim();
               const singleKv = Math.max(1, Number(parsed.key_version || parsed.kv || 1));
               if (singleKey) {
-                const kb = base64UrlToBytes(singleKey);
-                if (kb.byteLength === 32) decodedKeys.push([singleKv, kb]);
+                pushValidatedGuestKey(singleKv, base64UrlToBytes(singleKey));
               }
               const keyMapObj = (parsed.app_keys || parsed.live_app_keys) as
                 | Record<string, string>
@@ -8601,8 +7203,7 @@ export class TelePortClientKeyring {
                 for (const [kStr, vStr] of Object.entries(keyMapObj)) {
                   const kv = Number(kStr);
                   if (!Number.isInteger(kv) || kv < 1 || typeof vStr !== 'string') continue;
-                  const kb = base64UrlToBytes(vStr.trim());
-                  if (kb.byteLength === 32) decodedKeys.push([kv, kb]);
+                  pushValidatedGuestKey(kv, base64UrlToBytes(vStr.trim()));
                 }
               }
             }
@@ -8617,13 +7218,24 @@ export class TelePortClientKeyring {
               ).trim();
               const singleKv = Math.max(1, Number(parsed.key_version || parsed.kv || 1));
               if (singleKey) {
-                const kb = base64UrlToBytes(singleKey);
-                if (kb.byteLength === 32) decodedKeys.push([singleKv, kb]);
+                pushValidatedGuestKey(singleKv, base64UrlToBytes(singleKey));
               }
             } catch (_jsonErr) {}
           }
         }
       }
+
+      if (rejectedAllZeroKey && decodedKeys.length === 0) {
+        return {
+          ok: false,
+          source: 'guest_pass',
+          errorCode: 'INVALID_GUEST_PASS_KEY',
+          detectedKind: 'guest_pass',
+          message: 'Gastpass enthält keinen gültigen Katalog-Schlüssel.',
+        };
+      }
+
+      await this.resetKeysForAccountSwitch('');
 
       const prevSuppress = this.suppressLiveAppKeyEmit;
       this.suppressLiveAppKeyEmit = true;
@@ -9100,7 +7712,12 @@ export class TelePortClientKeyring {
       sas3_fingerprint: fpStr,
       sas3,
       role: 'vip',
-      device_tier: data.device_tier === 'trusted' ? 'trusted' : 'leaf',
+      device_tier:
+        dev.platform === 'android_tv'
+          ? 'leaf'
+          : data.device_tier === 'trusted'
+            ? 'trusted'
+            : 'leaf',
       status: 'waiting',
       expires_at_ms: Number(data.expires_at_ms || Date.now() + 600_000),
       ttl_seconds: Number(data.ttl_seconds || 600),
@@ -9334,8 +7951,9 @@ export class TelePortClientKeyring {
 
     if (data.status === 'approved') {
       this.stopLivePairingPoll();
-      if (this.activeLivePairingTicket) {
-        this.activeLivePairingTicket.status = 'approved';
+      const activeTicket = this.activeLivePairingTicket;
+      if (activeTicket) {
+        activeTicket.status = 'approved';
       }
       const userHash = String(data.user_hash || '');
       const sessionToken = String(data.session_token || '');
@@ -9353,6 +7971,23 @@ export class TelePortClientKeyring {
       }
 
       if (unwrapped) {
+        if (
+          dev.platform === 'android_tv' &&
+          (unwrapped.device_tier === 'trusted' || Boolean(unwrapped.user_psk_b64u))
+        ) {
+          this.activeLivePairingTicket = null;
+          return {
+            status: 'error',
+            errorCode: 'LEAF_NO_USER_PSK',
+          };
+        }
+        if (activeTicket && unwrapped.device_tier !== activeTicket.device_tier) {
+          this.activeLivePairingTicket = null;
+          return {
+            status: 'error',
+            errorCode: 'DEVICE_TIER_MISMATCH',
+          };
+        }
         try {
           const applied = await this.applyWelcomeEnvelopePayloadV1({
             payload: unwrapped,
@@ -9395,6 +8030,13 @@ export class TelePortClientKeyring {
               tofuDetails: err.details,
             };
           }
+          if (err instanceof TeleportSecurityError) {
+            this.activeLivePairingTicket = null;
+            return {
+              status: 'error',
+              errorCode: err.code || 'WELCOME_APPLY_FAILED',
+            };
+          }
           return {
             status: 'error',
             errorCode: err instanceof Error ? err.message : 'WELCOME_APPLY_FAILED',
@@ -9403,8 +8045,46 @@ export class TelePortClientKeyring {
       }
 
       // Fallback when server returned no wrapped_welcome_b64u: fetch self envelopes via sessionToken
-      if (userHash) this.meta.user_hash = userHash;
+      if (dev.platform === 'android_tv' && data.device_tier === 'trusted') {
+        this.activeLivePairingTicket = null;
+        return {
+          status: 'error',
+          errorCode: 'LEAF_NO_USER_PSK',
+        };
+      }
+      if (
+        activeTicket &&
+        (data.device_tier === 'leaf' || data.device_tier === 'trusted') &&
+        data.device_tier !== activeTicket.device_tier
+      ) {
+        this.activeLivePairingTicket = null;
+        return {
+          status: 'error',
+          errorCode: 'DEVICE_TIER_MISMATCH',
+        };
+      }
+      if (userHash) {
+        if (this.meta.user_hash && this.meta.user_hash !== userHash) {
+          await this.resetKeysForAccountSwitch(userHash);
+        } else {
+          this.meta.user_hash = userHash;
+        }
+      }
       if (data.device_tier === 'leaf' || data.device_tier === 'trusted') {
+        if (data.device_tier === 'leaf' && this.meta.device_tier === 'trusted') {
+          if (this.userPsk) {
+            this.userPsk.fill(0);
+            this.userPsk = null;
+          }
+          if (this.devicePsk) {
+            this.devicePsk.fill(0);
+            this.devicePsk = null;
+          }
+          await Promise.all([
+            secureStorageRemove(KEYRING_SECURE_KEYS.USER_PSK),
+            secureStorageRemove(KEYRING_SECURE_KEYS.DEVICE_PSK),
+          ]).catch(() => {});
+        }
         this.meta.device_tier = data.device_tier;
       }
       if (sessionToken) this.setSessionToken(sessionToken);
@@ -9471,7 +8151,9 @@ export class TelePortClientKeyring {
         c === 'DEVICE_REVOKED' ||
         c === 'WELCOME_UNWRAP_FAILED' ||
         c === 'TOFU_ADMIN_KEY_MISMATCH' ||
-        c === 'WELCOME_APPLY_FAILED'
+        c === 'WELCOME_APPLY_FAILED' ||
+        c === 'LEAF_NO_USER_PSK' ||
+        c === 'DEVICE_TIER_MISMATCH'
       );
     };
 
@@ -9658,6 +8340,7 @@ export class TelePortClientKeyring {
       if (!cloudSaved) return false;
 
       let syncOk = false;
+      let syncStatus = 0;
       try {
         const syncRes = await this.fetchWithKeyringAuth('/api/v1/recovery/sync', {
           method: 'POST',
@@ -9668,15 +8351,23 @@ export class TelePortClientKeyring {
             ...(escrowEnvelopeB64u ? { escrow_user_key_b64u: escrowEnvelopeB64u } : {}),
           }),
         });
+        syncStatus = Number(syncRes.status || 0);
         syncOk = syncRes.ok;
       } catch (_syncErr) {
+        syncStatus = 0;
         syncOk = false;
       }
       if (!syncOk) {
-        if (prevPartBB64u) {
-          await this.setTelegramRecoveryPartBInCloudStorage(prevPartBB64u).catch(() => {});
-        } else {
-          await this.removeTelegramRecoveryPartBFromCloudStorage().catch(() => {});
+        // Roll back tp_rec_b ONLY on definitive 4xx rejections (excluding 408 timeout)
+        // where D1 is guaranteed not to have committed. Never roll back on ambiguous network/timeout/5xx errors.
+        const isDefinitive4xxWithoutCommit =
+          syncStatus >= 400 && syncStatus < 500 && syncStatus !== 408;
+        if (isDefinitive4xxWithoutCommit) {
+          if (prevPartBB64u) {
+            await this.setTelegramRecoveryPartBInCloudStorage(prevPartBB64u).catch(() => {});
+          } else {
+            await this.removeTelegramRecoveryPartBFromCloudStorage().catch(() => {});
+          }
         }
         return false;
       }
@@ -9747,14 +8438,16 @@ export class TelePortClientKeyring {
         vaultVersion: 1,
       });
 
+      const dev = await this.ensureDeviceKeypair();
+      const allowTrusted = dev.platform !== 'android_tv' && Boolean(opened.user_psk_b64u);
       const asWelcomePayload: WelcomeEnvelopePayloadV1 = {
         schema: 1,
         role: 'vip',
-        device_tier: opened.user_psk_b64u ? 'trusted' : 'leaf',
+        device_tier: allowTrusted ? 'trusted' : 'leaf',
         app_keys: opened.app_keys,
         active_app_key_version: opened.active_app_key_version,
         user_key_b64u: opened.user_key_b64u,
-        ...(opened.user_psk_b64u ? { user_psk_b64u: opened.user_psk_b64u } : {}),
+        ...(allowTrusted && opened.user_psk_b64u ? { user_psk_b64u: opened.user_psk_b64u } : {}),
         admin_ed25519_pubkey: opened.admin_ed25519_pubkey,
         ...(opened.admin_escrow_x25519_pubkey
           ? { admin_escrow_x25519_pubkey: opened.admin_escrow_x25519_pubkey }

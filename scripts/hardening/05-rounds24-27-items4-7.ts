@@ -50,6 +50,8 @@ import {
   readWorkerModuleGroup,
   readSetupStudioSource,
   readMainActivityKtGroup,
+  readKeyringSource,
+  readTmaVaultSource,
 } from './helpers';
 
 export async function testRound24DeepHardening(): Promise<void> {
@@ -125,7 +127,7 @@ export async function testRound24DeepHardening(): Promise<void> {
     assert.ok(d08.includes('toSafeCssUrlTokenClient('), '08d must sanitize CSS url() tokens');
     assert.ok(f08.includes('toSafeCssUrlTokenClient('), '08f must sanitize detail modal CSS url() tokens');
 
-    const vaultSrc = fs.readFileSync(path.join(rootDir, 'src/mtproto/tma-vault.ts'), 'utf8');
+    const vaultSrc = readTmaVaultSource(rootDir);
     assert.ok(
       !vaultSrc.includes('escapeHtml(existingCustom.custom_tg_api_hash)'),
       'tma-vault promptCustomTgApiCredentialsModal must not prefill custom_tg_api_hash into DOM value'
@@ -334,7 +336,7 @@ export async function testRound25DeepHardening(): Promise<void> {
     assert.ok(cryptoTs.includes('if (processedBytesToZero) processedBytesToZero.fill(0);'), 'xcryptCtrChunkAtOffset must zeroize processedBytesToZero');
     assert.ok(cryptoTs.includes('if (hkdfBytes) hkdfBytes.fill(0);'), 'derivePairingSasCode must zeroize hkdfBytes');
 
-    const keyringTs = fs.readFileSync(path.join(rootDir, 'src/crypto/teleport-keyring.ts'), 'utf8');
+    const keyringTs = readKeyringSource(rootDir);
     assert.ok(
       keyringTs.includes("if (legacySess && legacySess.startsWith('tp1s.')) {\n        localStorage.removeItem('tma_session_token');"),
       'clearUserSession must clear legacy tp1s session token from localStorage'
@@ -523,7 +525,7 @@ export async function testRound26DeepHardening(): Promise<void> {
 
   // 2. Static TMA Vault memory-hygiene & SW chunk-range validation invariants
   {
-    const vaultTs = fs.readFileSync(path.join(rootDir, 'src/mtproto/tma-vault.ts'), 'utf8');
+    const vaultTs = readTmaVaultSource(rootDir);
     assert.ok(vaultTs.includes('rand.fill(0);'), 'getOrCreateStableEmergencySeed must zeroize rand buffer');
     assert.ok(vaultTs.includes('if (seedBytes) seedBytes.fill(0);'), 'deriveLegacySeedEmergencyAesKey must zeroize seedBytes');
     assert.ok(vaultTs.includes('if (hashView) hashView.fill(0);'), 'deriveLegacySeedEmergencyAesKey must zeroize SHA-256 hashView');
@@ -839,7 +841,7 @@ export async function testRound27TmaIosErrorAndSecurityHardening(): Promise<void
     for (let i = startLineIdx; i < lines.length; i++) {
       const line = lines[i];
       if (!/(?<!\\)(?:\\\\)*\$\{/.test(line)) continue;
-      if ((file === '08c-tma-js-core-catalog.js' || file.startsWith('08c-1-')) && i <= 14) {
+      if ((file === '08c-tma-js-core-catalog.js' || file.startsWith('08c-1-') || file.startsWith('08c-1a-')) && i <= 14) {
         assert.ok(
           line.includes('replace(/</g'),
           `08c bootstrap interpolation on line ${i + 1} must escape "<" against </script> breakout`
@@ -850,10 +852,10 @@ export async function testRound27TmaIosErrorAndSecurityHardening(): Promise<void
     }
   }
 
-  const vaultTsRaw = fs.readFileSync(path.join(rootDir, 'src/mtproto/tma-vault.ts'), 'utf8');
+  const vaultTsRaw = readTmaVaultSource(rootDir);
   assert.ok(
     !forbiddenDomSinkRe.test(stripJsComments(vaultTsRaw)),
-    'src/mtproto/tma-vault.ts must contain ZERO .innerHTML/.outerHTML/.insertAdjacentHTML/document.write calls'
+    'src/mtproto/tma-vault.ts (+ vault submodules) must contain ZERO .innerHTML/.outerHTML/.insertAdjacentHTML/document.write calls'
   );
 
   const mod08a = readWorkerModuleGroup('08a', rootDir);

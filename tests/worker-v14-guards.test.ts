@@ -207,6 +207,16 @@ function loadWorkerFetch(mockFetch: typeof fetch) {
       ctx: { waitUntil: (p: Promise<unknown>) => void }
     ) => Promise<void>,
     ensureSchema: sandbox.ensureTeleportV1Schema as (db: unknown) => Promise<void>,
+    tpV2RedeemInviteToken: sandbox.tpV2RedeemInviteToken as (
+      rawDb: unknown,
+      env: Record<string, any>,
+      rawParam: string,
+      tgUserId: string
+    ) => Promise<any>,
+    getTeleportReadOnlyConfigCached: vm.runInContext(
+      'getTeleportReadOnlyConfigCached',
+      sandbox
+    ) as (env: Record<string, any>, forceRefresh?: boolean) => Promise<any>,
   };
 }
 
@@ -298,7 +308,13 @@ async function main() {
     return new Response(JSON.stringify({ ok: false }), { status: 404 });
   }) as typeof fetch;
 
-  const { fetch: workerFetch, scheduled: workerScheduled, ensureSchema } = loadWorkerFetch(mockFetch);
+  const {
+    fetch: workerFetch,
+    scheduled: workerScheduled,
+    ensureSchema,
+    tpV2RedeemInviteToken,
+    getTeleportReadOnlyConfigCached,
+  } = loadWorkerFetch(mockFetch);
   const adminKp = await genEd25519();
 
   const AUTH_BOT_TOKEN = '111111:AUTH_BOT_TOKEN_SECRET_XYZ';
@@ -4334,6 +4350,681 @@ async function main() {
     }
 
     console.log('[PASS] 14. Paket 3 Security, Auth, Revocation & Key-Rotation Regressions (Nr. 7–14, 23 + Zusatz-Audit)');
+  }
+
+  // ==========================================================================
+  // TEST 15: High Backend/D1 Audit Fixes (vault/config + catalog/sync guards,
+  //          storage_channels parity rebuild, atomic invite batch, Ud config)
+  // ==========================================================================
+  {
+    const t15Now = Date.now();
+    const prevApiId = env.TG_API_ID;
+    const prevApiHash = env.TG_API_HASH;
+    const prevBeacon = env.BEACON_CHAT_ID;
+    env.TG_API_ID = '24681357';
+    env.TG_API_HASH = '0123456789abcdef0123456789abcdef';
+    env.BEACON_CHAT_ID = '-1009998887776';
+    try {
+      // 15a. Guest caller -> GET /api/tma/vault/config & /api/v1/tma/vault/config must return 403
+      //      and NEVER leak api_id, api_hash, or beacon_chat_id
+      const gpOwnerUh = bytesToB64u(await hmacSha256Bytes(USER_ID_PEPPER, '900400001'));
+      sqlite
+        .prepare(
+          `INSERT OR REPLACE INTO allowed_users (user_hash, role, status, is_vip, created_at, updated_at)
+           VALUES (?, 'member', 'active', 1, ?, ?)`
+        )
+        .run(gpOwnerUh, t15Now, t15Now);
+      const gpTok = 'tpgp_t15_guest_vault_block_token_12345678';
+      const gpTokHash = await sha256Hex(gpTok);
+      sqlite
+        .prepare(
+          `INSERT OR REPLACE INTO guest_passes (pass_id, owner_user_hash, token_hash, device_id, label, wrapped_readonly_app_key_b64u, is_revoked, expires_at, created_at)
+           VALUES ('gp_t15_vault_01', ?, ?, '', 'T15Guest', ?, 0, ?, ?)`
+        )
+        .run(gpOwnerUh, gpTokHash, bytesToB64u(new Uint8Array(32).fill(0x41)), t15Now + 86_400_000, t15Now);
+      const gpRedeem = await callWorker('POST', '/api/auth/guest-pass', {
+        ip: '198.51.100.211',
+        body: { pass_token: gpTok, device_id: 'dev_t15_guest_01' },
+      });
+      assert.equal(gpRedeem.status, 200);
+      const gpSession = String(gpRedeem.json.session_token || '');
+      assert.ok(gpSession.startsWith('tp1s.'));
+
+      for (const cfgPath of ['/api/tma/vault/config', '/api/v1/tma/vault/config']) {
+        const guestCfg = await callWorker('GET', cfgPath, {
+          ip: '198.51.100.212',
+          headers: { Authorization: `Bearer ${gpSession}` },
+        });
+        assert.equal(guestCfg.status, 403, `Guest must receive 403 on ${cfgPath}`);
+        assert.equal(guestCfg.json.error, 'GUEST_ACCESS_FORBIDDEN');
+        assert.equal(guestCfg.json.api_id, undefined);
+        assert.equal(guestCfg.json.api_hash, undefined);
+        assert.equal(guestCfg.json.beacon_chat_id, undefined);
+      }
+
+      // 15b. shadow_quarantine caller -> 403 SHADOW_QUARANTINE on vault/config AND catalog/sync
+      const sqUh = bytesToB64u(await hmacSha256Bytes(USER_ID_PEPPER, '900400002'));
+      const sqKp = await genEd25519();
+      const sqDevId = 'dev_t15_sq_01';
+      sqlite
+        .prepare(
+          `INSERT OR REPLACE INTO allowed_users (user_hash, role, status, is_vip, created_at, updated_at)
+           VALUES (?, 'member', 'shadow_quarantine', 0, ?, ?)`
+        )
+        .run(sqUh, t15Now, t15Now);
+      sqlite
+        .prepare(
+          `INSERT OR REPLACE INTO user_devices (user_hash, device_id, platform, device_name, device_pubkey_b64u, enc_pub_key, enc_key_sig_b64u, wrapped_user_key_b64u, device_tier, revoked_by_admin, revoked_at, last_seen_at, created_at)
+           VALUES (?, ?, 'web', 'SQDev', ?, ?, 'sig', 'wuk', 'leaf', 0, NULL, ?, ?)`
+        )
+        .run(sqUh, sqDevId, sqKp.publicKeyB64u, makeValidX25519Pub(120), t15Now, t15Now);
+      const sqToken = await signSession(sqUh, sqDevId);
+
+      for (const blockedPath of [
+        '/api/tma/vault/config',
+        '/api/v1/tma/vault/config',
+        '/api/catalog/sync?since_revision=0',
+        '/api/v1/catalog/sync?since_revision=0',
+      ]) {
+        const sqRes = await callWorker('GET', blockedPath, {
+          ip: '198.51.100.213',
+          headers: { Authorization: `Bearer ${sqToken}` },
+        });
+        assert.equal(sqRes.status, 403, `shadow_quarantine must receive 403 on ${blockedPath}`);
+        assert.equal(sqRes.json.error, 'SHADOW_QUARANTINE');
+        assert.equal(sqRes.json.api_id, undefined);
+        assert.equal(sqRes.json.api_hash, undefined);
+        assert.equal(sqRes.json.beacon_chat_id, undefined);
+        assert.equal(sqRes.json.items, undefined);
+      }
+
+      // 15c. Ud / getTeleportReadOnlyConfigCached queries valid storage_channels columns and omits api_hash
+      const roCfg = await getTeleportReadOnlyConfigCached(env, true);
+      assert.ok(roCfg && typeof roCfg === 'object');
+      assert.equal(roCfg.api_id, 24681357);
+      assert.equal('api_hash' in roCfg, false, 'getTeleportReadOnlyConfigCached must never expose api_hash');
+      assert.equal(roCfg.api_hash, undefined);
+      assert.ok(Array.isArray(roCfg.storage_channels) && roCfg.storage_channels.length >= 1);
+      const firstCh = roCfg.storage_channels[0];
+      assert.ok(typeof firstCh.channel_id === 'string' && firstCh.channel_id.length > 0);
+      assert.ok('role' in firstCh && 'zone' in firstCh && 'account_slot' in firstCh && 'dc_id' in firstCh);
+      assert.ok('is_active' in firstCh && 'health_status' in firstCh && 'fail_count' in firstCh && 'created_at' in firstCh);
+    } finally {
+      if (prevApiId === undefined) delete env.TG_API_ID;
+      else env.TG_API_ID = prevApiId;
+      if (prevApiHash === undefined) delete env.TG_API_HASH;
+      else env.TG_API_HASH = prevApiHash;
+      if (prevBeacon === undefined) delete env.BEACON_CHAT_ID;
+      else env.BEACON_CHAT_ID = prevBeacon;
+    }
+
+    // 15d. storage_channels CHECK constraint allows 'parity' on fresh schema AND rebuilds legacy schema
+    {
+      const legacySqlite = new DatabaseSync(':memory:');
+      legacySqlite.exec(
+        `CREATE TABLE storage_channels (
+          channel_id TEXT PRIMARY KEY,
+          role TEXT NOT NULL CHECK (role IN ('storage','admin','airlock')),
+          zone TEXT NOT NULL DEFAULT 'eu-central',
+          account_slot INTEGER NOT NULL DEFAULT 1,
+          dc_id INTEGER NOT NULL DEFAULT 2,
+          msg_count INTEGER NOT NULL DEFAULT 0,
+          is_writable INTEGER NOT NULL DEFAULT 1,
+          is_active INTEGER NOT NULL DEFAULT 1 CHECK (is_active IN (0,1)),
+          health_status TEXT NOT NULL DEFAULT 'healthy',
+          fail_count INTEGER NOT NULL DEFAULT 0,
+          created_at INTEGER NOT NULL
+        );`
+      );
+      legacySqlite
+        .prepare(
+          `INSERT INTO storage_channels (channel_id, role, zone, account_slot, dc_id, msg_count, is_writable, is_active, health_status, fail_count, created_at)
+           VALUES ('-1003000000001', 'storage', 'eu-central', 1, 2, 77, 1, 1, 'healthy', 0, ?)`
+        )
+        .run(t15Now);
+      const legacyD1 = new SqliteD1Adapter(legacySqlite);
+      await ensureSchema({ DB: legacyD1 });
+
+      const rebuiltSqlRow = legacySqlite
+        .prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='storage_channels'")
+        .get() as { sql: string };
+      assert.match(rebuiltSqlRow.sql, /parity/i, 'Legacy storage_channels must be rebuilt with parity in CHECK');
+
+      const preservedRow = legacySqlite
+        .prepare("SELECT channel_id, role, msg_count, is_writable FROM storage_channels WHERE channel_id = '-1003000000001'")
+        .get() as { channel_id: string; role: string; msg_count: number; is_writable: number };
+      assert.equal(preservedRow.role, 'storage');
+      assert.equal(preservedRow.msg_count, 77);
+      assert.equal(preservedRow.is_writable, 1);
+
+      legacySqlite
+        .prepare(
+          `INSERT INTO storage_channels (channel_id, role, zone, account_slot, dc_id, is_active, health_status, fail_count, created_at)
+           VALUES ('-1003000000002', 'parity', 'eu-central', 1, 2, 1, 'healthy', 0, ?)`
+        )
+        .run(t15Now);
+      const parityRow = legacySqlite
+        .prepare("SELECT role FROM storage_channels WHERE channel_id = '-1003000000002'")
+        .get() as { role: string };
+      assert.equal(parityRow.role, 'parity');
+    }
+
+    // 15e. tpV2RedeemInviteToken runs UPDATE invite_tokens + INSERT allowed_users in one atomic DB.batch
+    {
+      const invToken = 'inv_AtomicBatchRollbackTest012345678';
+      const invTokenHash = await sha256Hex(invToken);
+      sqlite
+        .prepare(
+          `INSERT OR REPLACE INTO invite_tokens (token_hash, label, max_uses, used_count, is_revoked, expires_at, created_at)
+           VALUES (?, 'AtomicTest', 1, 0, 0, ?, ?)`
+        )
+        .run(invTokenHash, t15Now + 86_400_000, t15Now);
+
+      // Force INSERT into allowed_users to fail via SQLite trigger -> whole batch must roll back, burning 0 slots!
+      const failTgId = '900400099';
+      const failUh = bytesToB64u(await hmacSha256Bytes(USER_ID_PEPPER, failTgId));
+      sqlite.exec(
+        `CREATE TEMP TRIGGER trg_t15_abort_allowed_users
+         BEFORE INSERT ON allowed_users
+         WHEN NEW.user_hash = '${failUh}'
+         BEGIN
+           SELECT RAISE(ABORT, 'SIMULATED_ALLOWED_USERS_INSERT_FAILURE');
+         END;`
+      );
+      try {
+        await assert.rejects(
+          () => tpV2RedeemInviteToken(d1, env, invToken, failTgId),
+          /SIMULATED_ALLOWED_USERS_INSERT_FAILURE/
+        );
+      } finally {
+        sqlite.exec('DROP TRIGGER IF EXISTS temp.trg_t15_abort_allowed_users');
+      }
+
+      const invAfterFail = sqlite
+        .prepare('SELECT used_count FROM invite_tokens WHERE token_hash = ?')
+        .get(invTokenHash) as { used_count: number };
+      assert.equal(invAfterFail.used_count, 0, 'Failed batch must roll back invite_tokens.used_count to 0');
+      assert.equal(
+        sqlite.prepare('SELECT 1 FROM allowed_users WHERE user_hash = ?').get(failUh),
+        undefined
+      );
+
+      // Now normal redemption succeeds cleanly (used_count: 0 -> 1, user inserted)
+      const okTgId = '900400100';
+      const okUh = bytesToB64u(await hmacSha256Bytes(USER_ID_PEPPER, okTgId));
+      const redeemOk = await tpV2RedeemInviteToken(d1, env, invToken, okTgId);
+      assert.equal(redeemOk.ok, true);
+      assert.equal(redeemOk.user_hash, okUh);
+      const invAfterOk = sqlite
+        .prepare('SELECT used_count FROM invite_tokens WHERE token_hash = ?')
+        .get(invTokenHash) as { used_count: number };
+      assert.equal(invAfterOk.used_count, 1);
+      const userAfterOk = sqlite
+        .prepare('SELECT status FROM allowed_users WHERE user_hash = ?')
+        .get(okUh) as { status: string };
+      assert.equal(userAfterOk.status, 'active');
+
+      // Exhausted token MUST NOT insert another user into allowed_users!
+      const secondTgId = '900400101';
+      const secondUh = bytesToB64u(await hmacSha256Bytes(USER_ID_PEPPER, secondTgId));
+      const redeemExhausted = await tpV2RedeemInviteToken(d1, env, invToken, secondTgId);
+      assert.equal(redeemExhausted.ok, false);
+      assert.equal(redeemExhausted.reason, 'INVITE_EXHAUSTED_OR_REVOKED');
+      assert.equal(
+        sqlite.prepare('SELECT 1 FROM allowed_users WHERE user_hash = ?').get(secondUh),
+        undefined,
+        'Exhausted invite token MUST NEVER insert into allowed_users'
+      );
+    }
+
+    console.log('[PASS] 15. High Backend/D1 Audit Fixes (vault/config + catalog/sync guards, storage_channels parity rebuild, atomic invite batch, Ud config)');
+  }
+
+  // ---------------------------------------------------------------------------
+  // 16. Unified Telegram Identity: Priority over br_, Atomic POST /api/v1/account/link-telegram,
+  //     Admin Role Preservation, Revoked/Quarantine/4-Device Guards, strict_target & Orphan Cleanup
+  // ---------------------------------------------------------------------------
+  {
+    const t16Now = Date.now();
+    const makeClaimTok16 = async (seed: number) => {
+      const tok = new Uint8Array(32);
+      for (let i = 0; i < 32; i++) tok[i] = ((seed * 37 + i * 17 + 3) & 0xff) || 7;
+      const hashBuf = new Uint8Array(await webcrypto.subtle.digest('SHA-256', tok));
+      return { tokenB64u: bytesToB64u(tok), hashB64u: bytesToB64u(hashBuf) };
+    };
+    const signEncBind16 = async (kp: Awaited<ReturnType<typeof genEd25519>>, deviceId: string, encPub: string) =>
+      kp.sign(`TP_ENC_BIND\n${deviceId}\n${encPub}\n${kp.publicKeyB64u}`);
+    const signDevAuthV2 = async (
+      kp: Awaited<ReturnType<typeof genEd25519>>,
+      pathname: string,
+      deviceId: string,
+      bodyRaw: string
+    ): Promise<Record<string, string>> => {
+      const ts = String(Date.now());
+      const bodySha = await sha256Hex(bodyRaw);
+      const sig = await kp.sign(`TP_DEV_AUTH_V2\nPOST\n${pathname}\n${deviceId}\n${ts}\n${bodySha}`);
+      return {
+        'X-Device-Id': deviceId,
+        'X-TP-Timestamp': ts,
+        'X-TP-Body-Sha256': bodySha,
+        'X-TP-Signature': sig,
+      };
+    };
+
+    // 16a. Browser-Link zuerst -> danach Telegram-Login = genau 1 Konto, 0 br_-Leiche, Devices/Envelopes/Club-Cards migriert
+    const inv16aTok = await makeClaimTok16(601);
+    const inv16aCreate = await callWorker('POST', '/api/v1/admin/welcome-invites', {
+      adminSign: true,
+      body: {
+        invite_id: 'inv_t16_brfirst01',
+        claim_token_hash_b64u: inv16aTok.hashB64u,
+        envelope_b64u: makeGcm02Envelope(1024, 601),
+        role: 'vip',
+        device_tier: 'leaf',
+      },
+    });
+    assert.equal(inv16aCreate.status, 200);
+
+    const dev16aKp = await genEd25519();
+    const dev16aId = 'dev_t16_brfirst_01';
+    const dev16aEnc = makeValidX25519Pub(601);
+    const dev16aBind = await signEncBind16(dev16aKp, dev16aId, dev16aEnc);
+
+    const claim16a = await callWorker('POST', '/api/v1/welcome/claim', {
+      ip: '198.51.100.231',
+      body: {
+        invite_id: 'inv_t16_brfirst01',
+        claim_token_b64u: inv16aTok.tokenB64u,
+        device_id: dev16aId,
+        device_pubkey_b64u: dev16aKp.publicKeyB64u,
+        enc_pub_key: dev16aEnc,
+        enc_key_sig_b64u: dev16aBind,
+        platform: 'web',
+        device_name: 'Browser First 16a',
+      },
+    });
+    assert.equal(claim16a.status, 200, 'Browser welcome/claim must succeed');
+    const brUh16a = String(claim16a.json.user_hash || '');
+    assert.match(brUh16a, /^br_[0-9a-f]{24,32}$/i, 'Browser-only claim must start on br_ placeholder');
+
+    // Seed key_envelopes & club_cards on br_ account to verify atomic transfer
+    sqlite
+      .prepare(
+        `INSERT OR REPLACE INTO key_envelopes (user_hash, device_id, key_version, status, wrapped_app_key_b64u, updated_at, created_at)
+         VALUES (?, ?, 1, 'active', ?, ?, ?)`
+      )
+      .run(brUh16a, dev16aId, makeGcm02Envelope(1024, 602), t16Now, t16Now);
+    const cc16aTok = await makeClaimTok16(602);
+    sqlite
+      .prepare(
+        `INSERT OR REPLACE INTO club_cards (card_id, user_hash, claim_token_hash_b64u, envelope_b64u, device_tier, failed_attempts, status, created_at_ms, last_used_at_ms)
+         VALUES ('cc_t16_mig01', ?, ?, ?, 'leaf', 0, 'active', ?, ?)`
+      )
+      .run(brUh16a, cc16aTok.hashB64u, makeGcm02Envelope(1024, 603), t16Now, t16Now);
+
+    const tgId16a = 916000001;
+    const tgUh16a = bytesToB64u(await hmacSha256Bytes(USER_ID_PEPPER, String(tgId16a)));
+    const initData16a = await buildSignedInitData(
+      AUTH_BOT_TOKEN,
+      { id: tgId16a, username: 't16_user_a' },
+      Math.floor(Date.now() / 1000)
+    );
+    const link16aBodyObj = { init_data: initData16a };
+    const link16aBodyRaw = JSON.stringify(link16aBodyObj);
+    const link16aDevHdrs = await signDevAuthV2(dev16aKp, '/api/v1/account/link-telegram', dev16aId, link16aBodyRaw);
+
+    const link16aRes = await callWorker('POST', '/api/v1/account/link-telegram', {
+      ip: '198.51.100.231',
+      headers: {
+        ...link16aDevHdrs,
+        'X-Telegram-Init-Data': initData16a,
+      },
+      body: link16aBodyObj,
+    });
+    assert.equal(link16aRes.status, 200, `link-telegram must return 200, got ${link16aRes.status}: ${JSON.stringify(link16aRes.json)}`);
+    assert.equal(link16aRes.json.ok, true);
+    assert.equal(link16aRes.json.linked, true);
+    assert.equal(link16aRes.json.previous_user_hash, brUh16a);
+    assert.equal(link16aRes.json.user_hash, tgUh16a);
+    assert.equal(link16aRes.json.br_account_deleted, true);
+    assert.equal(link16aRes.json.migrated_devices, 1);
+    assert.equal(link16aRes.json.migrated_envelopes, 1);
+    assert.equal(link16aRes.json.migrated_club_cards, 1);
+    assert.ok(String(link16aRes.json.session_token || '').startsWith('tp1s.'));
+
+    // Exactly 1 account (Telegram user_hash), 0 br_ corpse!
+    assert.equal(
+      sqlite.prepare('SELECT 1 FROM allowed_users WHERE user_hash = ?').get(brUh16a),
+      undefined,
+      'Empty br_ account MUST be deleted from allowed_users'
+    );
+    const tgUser16a = sqlite
+      .prepare('SELECT user_hash, status, is_vip FROM allowed_users WHERE user_hash = ?')
+      .get(tgUh16a) as { user_hash: string; status: string; is_vip: number };
+    assert.equal(tgUser16a.status, 'active');
+    assert.equal(tgUser16a.is_vip, 1);
+    const devOwner16a = sqlite
+      .prepare('SELECT user_hash FROM user_devices WHERE device_id = ?')
+      .get(dev16aId) as { user_hash: string };
+    assert.equal(devOwner16a.user_hash, tgUh16a, 'Device must be migrated to Telegram user_hash');
+    const envOwner16a = sqlite
+      .prepare('SELECT user_hash FROM key_envelopes WHERE device_id = ? AND key_version = 1')
+      .get(dev16aId) as { user_hash: string };
+    assert.equal(envOwner16a.user_hash, tgUh16a, 'key_envelopes must be migrated to Telegram user_hash');
+    const ccOwner16a = sqlite
+      .prepare("SELECT user_hash FROM club_cards WHERE card_id = 'cc_t16_mig01'")
+      .get() as { user_hash: string };
+    assert.equal(ccOwner16a.user_hash, tgUh16a, 'club_cards must be migrated to Telegram user_hash');
+
+    // Replay of identical TP_DEV_AUTH_V2 signature must be rejected with 409
+    const link16aReplay = await callWorker('POST', '/api/v1/account/link-telegram', {
+      ip: '198.51.100.231',
+      headers: {
+        ...link16aDevHdrs,
+        'X-Telegram-Init-Data': initData16a,
+      },
+      body: link16aBodyObj,
+    });
+    assert.equal(link16aReplay.status, 409, 'Replayed TP_DEV_AUTH_V2 signature on link-telegram must return 409');
+
+    // 16b. Admin role preservation when linking br_ browser device onto existing Telegram admin account
+    const adminTgId16b = 916000002;
+    const adminUh16b = bytesToB64u(await hmacSha256Bytes(USER_ID_PEPPER, String(adminTgId16b)));
+    sqlite
+      .prepare(
+        `INSERT OR REPLACE INTO allowed_users (user_hash, role, status, is_vip, created_at, updated_at)
+         VALUES (?, 'admin', 'active', 1, ?, ?)`
+      )
+      .run(adminUh16b, t16Now, t16Now);
+
+    const inv16bTok = await makeClaimTok16(604);
+    await callWorker('POST', '/api/v1/admin/welcome-invites', {
+      adminSign: true,
+      body: {
+        invite_id: 'inv_t16_admin01',
+        claim_token_hash_b64u: inv16bTok.hashB64u,
+        envelope_b64u: makeGcm02Envelope(1024, 604),
+        role: 'vip',
+        device_tier: 'leaf',
+      },
+    });
+    const dev16bKp = await genEd25519();
+    const dev16bId = 'dev_t16_admin_01';
+    const dev16bEnc = makeValidX25519Pub(604);
+    const dev16bBind = await signEncBind16(dev16bKp, dev16bId, dev16bEnc);
+    const claim16b = await callWorker('POST', '/api/v1/welcome/claim', {
+      ip: '198.51.100.232',
+      body: {
+        invite_id: 'inv_t16_admin01',
+        claim_token_b64u: inv16bTok.tokenB64u,
+        device_id: dev16bId,
+        device_pubkey_b64u: dev16bKp.publicKeyB64u,
+        enc_pub_key: dev16bEnc,
+        enc_key_sig_b64u: dev16bBind,
+      },
+    });
+    assert.equal(claim16b.status, 200);
+    const brUh16b = String(claim16b.json.user_hash || '');
+    assert.match(brUh16b, /^br_/);
+
+    const initData16b = await buildSignedInitData(
+      AUTH_BOT_TOKEN,
+      { id: adminTgId16b, username: 't16_admin' },
+      Math.floor(Date.now() / 1000)
+    );
+    const link16bBody = { init_data: initData16b };
+    const link16bHdrs = await signDevAuthV2(dev16bKp, '/api/v1/account/link-telegram', dev16bId, JSON.stringify(link16bBody));
+    const link16bRes = await callWorker('POST', '/api/v1/account/link-telegram', {
+      ip: '198.51.100.232',
+      headers: { ...link16bHdrs, 'X-Telegram-Init-Data': initData16b },
+      body: link16bBody,
+    });
+    assert.equal(link16bRes.status, 200);
+    assert.equal(link16bRes.json.role, 'admin', 'Admin role MUST be preserved on link-telegram');
+    assert.equal(link16bRes.json.br_account_deleted, true);
+    const adminRowAfter16b = sqlite
+      .prepare('SELECT role, status FROM allowed_users WHERE user_hash = ?')
+      .get(adminUh16b) as { role: string; status: string };
+    assert.equal(adminRowAfter16b.role, 'admin');
+    assert.equal(sqlite.prepare('SELECT 1 FROM allowed_users WHERE user_hash = ?').get(brUh16b), undefined);
+
+    // 16c. Revoked & shadow_quarantine targets MUST be blocked on link-telegram (403)
+    const revTgId16c = 916000003;
+    const revUh16c = bytesToB64u(await hmacSha256Bytes(USER_ID_PEPPER, String(revTgId16c)));
+    sqlite
+      .prepare(
+        `INSERT OR REPLACE INTO allowed_users (user_hash, role, status, is_vip, created_at, updated_at)
+         VALUES (?, 'member', 'revoked', 0, ?, ?)`
+      )
+      .run(revUh16c, t16Now, t16Now);
+
+    const quarTgId16c = 916000004;
+    const quarUh16c = bytesToB64u(await hmacSha256Bytes(USER_ID_PEPPER, String(quarTgId16c)));
+    sqlite
+      .prepare(
+        `INSERT OR REPLACE INTO allowed_users (user_hash, role, status, is_vip, created_at, updated_at)
+         VALUES (?, 'member', 'shadow_quarantine', 0, ?, ?)`
+      )
+      .run(quarUh16c, t16Now, t16Now);
+
+    const inv16cTok = await makeClaimTok16(605);
+    await callWorker('POST', '/api/v1/admin/welcome-invites', {
+      adminSign: true,
+      body: {
+        invite_id: 'inv_t16_guard01',
+        claim_token_hash_b64u: inv16cTok.hashB64u,
+        envelope_b64u: makeGcm02Envelope(1024, 605),
+        role: 'vip',
+        device_tier: 'leaf',
+      },
+    });
+    const dev16cKp = await genEd25519();
+    const dev16cId = 'dev_t16_guard_01';
+    const dev16cEnc = makeValidX25519Pub(605);
+    const dev16cBind = await signEncBind16(dev16cKp, dev16cId, dev16cEnc);
+    const claim16c = await callWorker('POST', '/api/v1/welcome/claim', {
+      ip: '198.51.100.233',
+      body: {
+        invite_id: 'inv_t16_guard01',
+        claim_token_b64u: inv16cTok.tokenB64u,
+        device_id: dev16cId,
+        device_pubkey_b64u: dev16cKp.publicKeyB64u,
+        enc_pub_key: dev16cEnc,
+        enc_key_sig_b64u: dev16cBind,
+      },
+    });
+    assert.equal(claim16c.status, 200);
+    const brUh16c = String(claim16c.json.user_hash || '');
+
+    const revInit16c = await buildSignedInitData(AUTH_BOT_TOKEN, { id: revTgId16c }, Math.floor(Date.now() / 1000));
+    const revBody16c = { init_data: revInit16c };
+    const revHdrs16c = await signDevAuthV2(dev16cKp, '/api/v1/account/link-telegram', dev16cId, JSON.stringify(revBody16c));
+    const linkRevRes = await callWorker('POST', '/api/v1/account/link-telegram', {
+      ip: '198.51.100.233',
+      headers: { ...revHdrs16c, 'X-Telegram-Init-Data': revInit16c },
+      body: revBody16c,
+    });
+    assert.equal(linkRevRes.status, 403, 'Revoked target must return 403 on link-telegram');
+    assert.equal(linkRevRes.json.error, 'USER_REVOKED');
+
+    const quarInit16c = await buildSignedInitData(AUTH_BOT_TOKEN, { id: quarTgId16c }, Math.floor(Date.now() / 1000));
+    const quarBody16c = { init_data: quarInit16c };
+    const quarHdrs16c = await signDevAuthV2(dev16cKp, '/api/v1/account/link-telegram', dev16cId, JSON.stringify(quarBody16c));
+    const linkQuarRes = await callWorker('POST', '/api/v1/account/link-telegram', {
+      ip: '198.51.100.233',
+      headers: { ...quarHdrs16c, 'X-Telegram-Init-Data': quarInit16c },
+      body: quarBody16c,
+    });
+    assert.equal(linkQuarRes.status, 403, 'shadow_quarantine target must return 403 on link-telegram');
+    assert.equal(linkQuarRes.json.error, 'ACCOUNT_RESTRICTED');
+    assert.ok(sqlite.prepare('SELECT 1 FROM allowed_users WHERE user_hash = ?').get(brUh16c), 'Failed link must not delete br_ account');
+
+    // 16d. 4-Device Limit -> 403 MAX_ACTIVE_DEVICES_REACHED (no silent duplication)
+    const fullTgId16d = 916000005;
+    const fullUh16d = bytesToB64u(await hmacSha256Bytes(USER_ID_PEPPER, String(fullTgId16d)));
+    sqlite
+      .prepare(
+        `INSERT OR REPLACE INTO allowed_users (user_hash, role, status, is_vip, created_at, updated_at)
+         VALUES (?, 'member', 'active', 1, ?, ?)`
+      )
+      .run(fullUh16d, t16Now, t16Now);
+    for (let i = 1; i <= 4; i++) {
+      const k = await genEd25519();
+      sqlite
+        .prepare(
+          `INSERT OR REPLACE INTO user_devices (user_hash, device_id, platform, device_name, device_pubkey_b64u, enc_pub_key, enc_key_sig_b64u, wrapped_user_key_b64u, device_tier, revoked_by_admin, revoked_at, last_seen_at, created_at)
+           VALUES (?, ?, 'web', 'Slot', ?, ?, '', '', 'leaf', 0, NULL, ?, ?)`
+        )
+        .run(fullUh16d, `dev_t16_full_${i}`, k.publicKeyB64u, makeValidX25519Pub(610 + i), t16Now, t16Now);
+    }
+    const fullInit16d = await buildSignedInitData(AUTH_BOT_TOKEN, { id: fullTgId16d }, Math.floor(Date.now() / 1000));
+    const fullBody16d = { init_data: fullInit16d };
+    const fullHdrs16d = await signDevAuthV2(dev16cKp, '/api/v1/account/link-telegram', dev16cId, JSON.stringify(fullBody16d));
+    const linkFullRes = await callWorker('POST', '/api/v1/account/link-telegram', {
+      ip: '198.51.100.234',
+      headers: { ...fullHdrs16d, 'X-Telegram-Init-Data': fullInit16d },
+      body: fullBody16d,
+    });
+    assert.equal(linkFullRes.status, 403, 'Target with 4 active devices MUST reject link-telegram with 403');
+    assert.equal(linkFullRes.json.error, 'MAX_ACTIVE_DEVICES_REACHED');
+    const fullCntAfter = sqlite
+      .prepare('SELECT COUNT(1) AS cnt FROM user_devices WHERE user_hash = ? AND revoked_at IS NULL')
+      .get(fullUh16d) as { cnt: number };
+    assert.equal(fullCntAfter.cnt, 4, 'Target must remain at 4 active devices');
+
+    // 16e. Telegram identity priority on Welcome Invites (non-strict vs --strict-target) & unused Club Cards
+    const tgId16e = 916000006;
+    const tgUh16e = bytesToB64u(await hmacSha256Bytes(USER_ID_PEPPER, String(tgId16e)));
+    const initData16e = await buildSignedInitData(AUTH_BOT_TOKEN, { id: tgId16e }, Math.floor(Date.now() / 1000));
+
+    // Non-strict invite with pre-set target_user_hash: valid Telegram initData MUST take priority
+    const inv16eNonStrictTok = await makeClaimTok16(620);
+    await callWorker('POST', '/api/v1/admin/welcome-invites', {
+      adminSign: true,
+      body: {
+        invite_id: 'inv_t16_nonstrict',
+        target_user_hash: 'br_0123456789abcdef0123456789abcdef',
+        claim_token_hash_b64u: inv16eNonStrictTok.hashB64u,
+        envelope_b64u: makeGcm02Envelope(1024, 620),
+        role: 'vip',
+        device_tier: 'leaf',
+      },
+    });
+    const dev16eKp = await genEd25519();
+    const dev16eId = 'dev_t16_prio_01';
+    const dev16eEnc = makeValidX25519Pub(620);
+    const dev16eBind = await signEncBind16(dev16eKp, dev16eId, dev16eEnc);
+    const claim16eNonStrict = await callWorker('POST', '/api/v1/welcome/claim', {
+      ip: '198.51.100.235',
+      headers: { 'X-Telegram-Init-Data': initData16e },
+      body: {
+        invite_id: 'inv_t16_nonstrict',
+        claim_token_b64u: inv16eNonStrictTok.tokenB64u,
+        device_id: dev16eId,
+        device_pubkey_b64u: dev16eKp.publicKeyB64u,
+        enc_pub_key: dev16eEnc,
+        enc_key_sig_b64u: dev16eBind,
+      },
+    });
+    assert.equal(claim16eNonStrict.status, 200);
+    assert.equal(claim16eNonStrict.json.user_hash, tgUh16e, 'Valid Telegram initData MUST override non-strict target_user_hash');
+
+    // Strict invite (--strict-target): foreign Telegram initData MUST be rejected with 403 INVITE_STRICT_TARGET_MISMATCH
+    const strictTargetUh = bytesToB64u(await hmacSha256Bytes(USER_ID_PEPPER, '916000099'));
+    const inv16eStrictTok = await makeClaimTok16(621);
+    const createStrict = await callWorker('POST', '/api/v1/admin/welcome-invites', {
+      adminSign: true,
+      body: {
+        invite_id: 'inv_t16_strict01',
+        target_user_hash: strictTargetUh,
+        strict_target: true,
+        claim_token_hash_b64u: inv16eStrictTok.hashB64u,
+        envelope_b64u: makeGcm02Envelope(1024, 621),
+        role: 'vip',
+        device_tier: 'leaf',
+      },
+    });
+    assert.equal(createStrict.status, 200);
+    assert.equal(createStrict.json.strict_target, true);
+
+    const dev16eStrictKp = await genEd25519();
+    const dev16eStrictId = 'dev_t16_strict_01';
+    const dev16eStrictEnc = makeValidX25519Pub(621);
+    const dev16eStrictBind = await signEncBind16(dev16eStrictKp, dev16eStrictId, dev16eStrictEnc);
+    const claimStrictMismatch = await callWorker('POST', '/api/v1/welcome/claim', {
+      ip: '198.51.100.236',
+      headers: { 'X-Telegram-Init-Data': initData16e },
+      body: {
+        invite_id: 'inv_t16_strict01',
+        claim_token_b64u: inv16eStrictTok.tokenB64u,
+        device_id: dev16eStrictId,
+        device_pubkey_b64u: dev16eStrictKp.publicKeyB64u,
+        enc_pub_key: dev16eStrictEnc,
+        enc_key_sig_b64u: dev16eStrictBind,
+      },
+    });
+    assert.equal(claimStrictMismatch.status, 403);
+    assert.equal(claimStrictMismatch.json.error, 'INVITE_STRICT_TARGET_MISMATCH');
+
+    // Unused br_ Club Card claimed with valid Telegram initData -> binds to Telegram user_hash & removes empty br_ placeholder
+    const orphanCardBrUh = 'br_deadbeefdeadbeefdeadbeef000016';
+    const cc16eTok = await makeClaimTok16(622);
+    const cc16eCreate = await callWorker('POST', '/api/v1/admin/club-cards', {
+      adminSign: true,
+      body: {
+        card_id: 'cc_t16_unused01',
+        user_hash: orphanCardBrUh,
+        claim_token_hash_b64u: cc16eTok.hashB64u,
+        envelope_b64u: makeGcm02Envelope(1024, 622),
+        device_tier: 'leaf',
+      },
+    });
+    assert.equal(cc16eCreate.status, 200);
+    const dev16eCardKp = await genEd25519();
+    const dev16eCardId = 'dev_t16_card_01';
+    const dev16eCardEnc = makeValidX25519Pub(622);
+    const dev16eCardBind = await signEncBind16(dev16eCardKp, dev16eCardId, dev16eCardEnc);
+    const cc16eClaim = await callWorker('POST', '/api/v1/club-card/claim', {
+      ip: '198.51.100.237',
+      headers: { 'X-Telegram-Init-Data': initData16e },
+      body: {
+        card_id: 'cc_t16_unused01',
+        claim_token_b64u: cc16eTok.tokenB64u,
+        device_id: dev16eCardId,
+        device_pubkey_b64u: dev16eCardKp.publicKeyB64u,
+        enc_pub_key: dev16eCardEnc,
+        enc_key_sig_b64u: dev16eCardBind,
+      },
+    });
+    assert.equal(cc16eClaim.status, 200);
+    assert.equal(cc16eClaim.json.user_hash, tgUh16e, 'Unused Club Card MUST bind to Telegram user_hash, never stay on br_');
+    assert.equal(
+      sqlite.prepare('SELECT 1 FROM allowed_users WHERE user_hash = ?').get(orphanCardBrUh),
+      undefined,
+      'Old empty br_ club card placeholder must be deleted on Telegram rebind'
+    );
+
+    // 16f. Admin orphan cleanup endpoint deletes empty br_ placeholders while keeping active br_ and Telegram accounts
+    const orphanBrEmpty = 'br_aabbccddeeff00112233445566778899';
+    sqlite
+      .prepare(
+        `INSERT OR REPLACE INTO allowed_users (user_hash, role, status, is_vip, created_at, updated_at)
+         VALUES (?, 'member', 'active', 1, ?, ?)`
+      )
+      .run(orphanBrEmpty, t16Now, t16Now);
+
+    const cleanupRes = await callWorker('POST', '/api/v1/admin/users/cleanup-orphans', {
+      adminSign: true,
+      body: {},
+    });
+    assert.equal(cleanupRes.status, 200);
+    assert.equal(cleanupRes.json.ok, true);
+    assert.ok(Array.isArray(cleanupRes.json.deleted_user_hashes) && cleanupRes.json.deleted_user_hashes.includes(orphanBrEmpty));
+    assert.equal(sqlite.prepare('SELECT 1 FROM allowed_users WHERE user_hash = ?').get(orphanBrEmpty), undefined);
+    assert.ok(sqlite.prepare('SELECT 1 FROM allowed_users WHERE user_hash = ?').get(brUh16c), 'Active br_ account with device must NOT be deleted');
+    assert.ok(sqlite.prepare('SELECT 1 FROM allowed_users WHERE user_hash = ?').get(tgUh16a), 'Telegram account must NOT be deleted');
+
+    console.log('[PASS] 16. Unified Telegram Identity (link-telegram atomic migration, admin role preservation, revoked/quarantine/4-device guards, strict_target & orphan cleanup)');
   }
 
   console.log('\nALL TELEPORT V1.4-FINAL + K2–K6 WORKER-GUARDS & CHAOS TESTS PASSED');

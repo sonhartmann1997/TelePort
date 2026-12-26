@@ -670,19 +670,35 @@ class ImportR2Mixin:
             d1_head = max(0, int(start_rev) - 1)
             snap_rev = d1_head if d1_head >= 1 else 1
 
-            def _align_empty_d1_meta_to_snap_rev() -> None:
+            def _align_empty_d1_meta_to_snap_rev() -> Tuple[bool, str]:
                 if d1_head != 0 or not db_name:
-                    return
+                    return True, ""
+                init_epoch = f"ep_{time.strftime('%Y_%m_%d')}_{secrets.token_hex(3)}"
+                safe_kv = max(1, int(kv))
                 bump_sql = (
-                    "INSERT INTO system_meta (id, catalog_revision_id, current_key_version, min_supported_key_version, updated_at) "
-                    "VALUES (1, 1, 1, 1, strftime('%s','now') * 1000) "
-                    "ON CONFLICT(id) DO UPDATE SET catalog_revision_id = MAX(catalog_revision_id, 1)"
+                    "INSERT INTO system_meta (id, db_epoch_id, catalog_revision_id, current_key_version, min_write_key_version, updated_at) "
+                    f"VALUES (1, '{init_epoch}', {int(snap_rev)}, {safe_kv}, {safe_kv}, (CAST(strftime('%s','now') AS INTEGER) * 1000)) "
+                    f"ON CONFLICT(id) DO UPDATE SET "
+                    f"catalog_revision_id = MAX(catalog_revision_id, {int(snap_rev)}), "
+                    "db_epoch_id = CASE WHEN TRIM(COALESCE(db_epoch_id, '')) = '' THEN excluded.db_epoch_id ELSE db_epoch_id END, "
+                    "updated_at = excluded.updated_at"
                 )
-                self._exec_quiet_host(
+                rc_m, out_m = self._exec_quiet_host(
                     ["npx", "-y", "wrangler", "d1", "execute", db_name, "--remote", "--command", bump_sql],
                     repo_dir,
                     timeout=20,
                 )
+                if rc_m != 0:
+                    err_excerpt = (out_m or "").strip()[:240]
+                    msg = (
+                        f"D1 system_meta konnte nicht auf Snapshot-Revision {snap_rev} "
+                        f"abgeglichen werden (Exit {rc_m})"
+                        + (f": {err_excerpt}" if err_excerpt else ".")
+                    )
+                    self._append_r2_snap_log(f"FEHLER: {msg}")
+                    self.append_log(f"FEHLER: {msg}")
+                    return False, msg
+                return True, ""
 
             if r2_bucket:
                 if r2_public_url.startswith("https://"):
@@ -703,7 +719,9 @@ class ImportR2Mixin:
                 rc_s, out_s = self._exec_sync_host(snap_argv, repo_dir, on_line=_handle_r2_line)
                 if rc_s != 0:
                     return False, "0-Worker R2-Snapshot fehlgeschlagen — siehe Snapshot-Protokoll."
-                _align_empty_d1_meta_to_snap_rev()
+                ok_meta, meta_err = _align_empty_d1_meta_to_snap_rev()
+                if not ok_meta:
+                    return False, meta_err
                 self._auto_sync_catalog_channels_to_d1_sync(repo_dir, db_name, input_file)
                 total_bytes = 0
                 total_chunks = 0
@@ -745,7 +763,9 @@ class ImportR2Mixin:
             rc_s, _ = self._exec_sync_host(snap_argv, repo_dir, on_line=_handle_r2_line)
             if rc_s != 0:
                 return False, "Static-Assets-Snapshot-Export fehlgeschlagen."
-            _align_empty_d1_meta_to_snap_rev()
+            ok_meta, meta_err = _align_empty_d1_meta_to_snap_rev()
+            if not ok_meta:
+                return False, meta_err
             self._auto_sync_catalog_channels_to_d1_sync(repo_dir, db_name, input_file)
 
             self._set_status("3/3: Baue & deploye Worker inkl. Static-Assets-Snapshot…", 0.65)

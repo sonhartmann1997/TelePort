@@ -2823,18 +2823,18 @@ class TeleportAuthClient(
                         isLeafTvDevice = isTv,
                         allowTofuReplace = allowTofuReplace
                     )
-                } catch (tofuOrSaveErr: SecurityException) {
-                    if (tofuOrSaveErr.message.orEmpty().contains("TOFU_ADMIN_KEY_MISMATCH", ignoreCase = true)) {
-                        pendingLivePairingTofu = PendingLivePairingTofu(
-                            ticketCode = cleanTicket,
-                            serverUrl = origin,
-                            payload = payload,
-                            userHash = userHash,
-                            sessionToken = sessionToken,
-                            isTv = isTv
-                        )
-                    }
-                    throw tofuOrSaveErr
+                } catch (tofuErr: TeleportKeystoreVault.Companion.TofuAdminKeyMismatchException) {
+                    pendingLivePairingTofu = PendingLivePairingTofu(
+                        ticketCode = cleanTicket,
+                        serverUrl = origin,
+                        payload = payload,
+                        userHash = userHash,
+                        sessionToken = sessionToken,
+                        isTv = isTv
+                    )
+                    throw tofuErr
+                } catch (saveErr: SecurityException) {
+                    throw saveErr
                 }
                 pendingLivePairingTofu = null
                 val activeKeyB64u = payload.appKeys[payload.activeAppKeyVersion]

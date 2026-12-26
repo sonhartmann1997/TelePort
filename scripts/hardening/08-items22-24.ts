@@ -50,6 +50,8 @@ import {
   readWorkerModuleGroup,
   readSetupStudioSource,
   readMainActivityKtGroup,
+  readKeyringSource,
+  readCatalogSyncSource,
 } from './helpers';
 
 export async function testItem22AutoPskBindingAndNoPskSelfHeal(): Promise<void> {
@@ -433,7 +435,7 @@ export async function testItem22AutoPskBindingAndNoPskSelfHeal(): Promise<void> 
   }
 
   // 22.6: Static UI, TMA->WebSession fallback, logout cleanup & Android TPKEY1 parity regression guards
-  const mod08c1 = fs.readFileSync(path.join(process.cwd(), 'worker-modules', '08c-1-tma-js-bootstrap-state-keyring.js'), 'utf8');
+  const mod08c1 = readWorkerModuleGroup('08c-1');
   const mod08c2 = fs.readFileSync(path.join(process.cwd(), 'worker-modules', '08c-2-tma-js-sidebar-filters-media.js'), 'utf8');
   const mod08c4 = fs.readFileSync(path.join(process.cwd(), 'worker-modules', '08c-4-tma-js-account-2fa-pairing.js'), 'utf8');
   const mod08j3 = fs.readFileSync(path.join(process.cwd(), 'worker-modules', '08j-3-tma-js-admin-history-tools.js'), 'utf8');
@@ -975,7 +977,7 @@ export async function testItem23CatalogKeyVipAutomaticGrantAndRevocation(): Prom
 
   // 23.8: Static guards for WeakMap cache and frontend VIP recognition
   const mod08a1 = fs.readFileSync(path.join(process.cwd(), 'worker-modules', '08a-1-tma-auth-shell-base.js'), 'utf8');
-  const mod08c1 = fs.readFileSync(path.join(process.cwd(), 'worker-modules', '08c-1-tma-js-bootstrap-state-keyring.js'), 'utf8');
+  const mod08c1 = readWorkerModuleGroup('08c-1');
   const mod08c2 = fs.readFileSync(path.join(process.cwd(), 'worker-modules', '08c-2-tma-js-sidebar-filters-media.js'), 'utf8');
   const mod08c4 = fs.readFileSync(path.join(process.cwd(), 'worker-modules', '08c-4-tma-js-account-2fa-pairing.js'), 'utf8');
   const mod08f1 = fs.readFileSync(path.join(process.cwd(), 'worker-modules', '08f-1-tma-js-detail-stage-episodes.js'), 'utf8');
@@ -1380,11 +1382,11 @@ export async function testItem24K3OnboardingR2TurboAndRecoveryHardening(): Promi
   assert.strictEqual(sas3, '☀️ Sonne · 🚲 Fahrrad · 🌲 Baum');
 
   // 24.3: Static Guards for 0-Worker-R2 3-Tier Snapshot Sync, 2-Vault Recovery & Pure-DOM K3 UI
-  const syncSrc = fs.readFileSync(path.join(process.cwd(), 'src', 'catalog', 'teleport-catalog-sync.ts'), 'utf8');
-  const krSrc = fs.readFileSync(path.join(process.cwd(), 'src', 'crypto', 'teleport-keyring.ts'), 'utf8');
+  const syncSrc = readCatalogSyncSource();
+  const krSrc = readKeyringSource();
   const mod08b1 = fs.readFileSync(path.join(process.cwd(), 'worker-modules', '08b-1-tma-css-hero-player.js'), 'utf8');
   const mod08b3 = fs.readFileSync(path.join(process.cwd(), 'worker-modules', '08b-3-tma-css-polish-body-shell.js'), 'utf8');
-  const mod08c1 = fs.readFileSync(path.join(process.cwd(), 'worker-modules', '08c-1-tma-js-bootstrap-state-keyring.js'), 'utf8');
+  const mod08c1 = readWorkerModuleGroup('08c-1');
   const mod08c2 = fs.readFileSync(path.join(process.cwd(), 'worker-modules', '08c-2-tma-js-sidebar-filters-media.js'), 'utf8');
   const mod08c3 = fs.readFileSync(path.join(process.cwd(), 'worker-modules', '08c-3-tma-js-vault-auth-profiles.js'), 'utf8');
   const mod08j3 = fs.readFileSync(path.join(process.cwd(), 'worker-modules', '08j-3-tma-js-admin-history-tools.js'), 'utf8');

@@ -20,6 +20,8 @@ import {
   generateEd25519Keypair,
   generateX25519Keypair,
   hexToBytes,
+  signDeviceEncKeyBind,
+  verifyDeviceEncKeyBind,
   xcryptCtrChunkAtOffset,
 } from '../../src/crypto/teleport-crypto';
 import {
@@ -50,6 +52,9 @@ import {
   readWorkerModuleGroup,
   readSetupStudioSource,
   readMainActivityKtGroup,
+  readKeyringSource,
+  readCatalogSyncSource,
+  readTmaVaultSource,
 } from './helpers';
 
 export async function testItem25K4R2SnapshotExporterAndVipCockpitHardening(): Promise<void> {
@@ -454,8 +459,13 @@ export async function testItem26K6ChaosRecoveryCrossLangAndSecurityAudit(): Prom
   // 26.3: K2–K5 Security Audit (Zero innerHTML in K3 Web/TMA, Zero #inv= in fetch/logs, WeakMap D1 init, Zero Android Log.d leaks)
   const noInnerHtmlFiles = [
     'src/crypto/teleport-keyring.ts',
+    'src/crypto/keyring/types-and-parsers.ts',
+    'src/crypto/keyring/storage-and-recovery.ts',
     'src/catalog/teleport-catalog-sync.ts',
-    'worker-modules/08c-1-tma-js-bootstrap-state-keyring.js',
+    'src/catalog/sync/types-and-helpers.ts',
+    'src/catalog/sync/idb-storage.ts',
+    'src/mtproto/vault/types-and-errors.ts',
+    ...listWorkerModuleGroupFiles('08c-1').map((p) => path.relative(process.cwd(), p)),
     'worker-modules/08c-3-tma-js-vault-auth-profiles.js',
     'worker-modules/08c-4-tma-js-account-2fa-pairing.js',
   ];
@@ -491,7 +501,7 @@ export async function testItem26K6ChaosRecoveryCrossLangAndSecurityAudit(): Prom
 
   // Leaf-device pairing isolation, symmetric Web->Device BYO transfer, TPR1 BYO sync,
   // account-switch user-state cursor reset, and Android #c=&p= deep-link intent handling
-  const keyringSrc = fs.readFileSync(path.join(process.cwd(), 'src/crypto/teleport-keyring.ts'), 'utf8');
+  const keyringSrc = readKeyringSource();
   assert.ok(
     !keyringSrc.includes('ensurePrimaryUserAndDevicePsk('),
     'teleport-keyring.ts must not contain ensurePrimaryUserAndDevicePsk (Leaf devices must never fabricate userPsk)'
@@ -505,7 +515,7 @@ export async function testItem26K6ChaosRecoveryCrossLangAndSecurityAudit(): Prom
     'teleport-keyring.ts must support symmetric E2EE BYO-API transfer on Web->Device pairing commit'
   );
 
-  const catalogSyncSrc = fs.readFileSync(path.join(process.cwd(), 'src/catalog/teleport-catalog-sync.ts'), 'utf8');
+  const catalogSyncSrc = readCatalogSyncSource();
   assert.ok(
     catalogSyncSrc.includes('clearUserStateOnly') && catalogSyncSrc.includes("'user_state_user_hash'"),
     'teleport-catalog-sync.ts must isolate user_state_user_hash and clear stale watch_progress/watchlist on account switch'
@@ -536,7 +546,7 @@ export async function testItem26K6ChaosRecoveryCrossLangAndSecurityAudit(): Prom
       keyringSrc.includes('this.clearExplicitLogoutState();'),
     'teleport-keyring.ts must send optional Bearer session token on openLivePairingTicket and clear explicit logout on welcome envelope apply'
   );
-  const onboardJsSrc = fs.readFileSync(path.join(process.cwd(), 'worker-modules/08c-1-tma-js-bootstrap-state-keyring.js'), 'utf8');
+  const onboardJsSrc = readWorkerModuleGroup('08c-1');
   assert.ok(
     onboardJsSrc.includes('startDeviceOnboardingSetupStudioLiveClient') &&
       onboardJsSrc.includes('renderSetupStudioLivePanelHtml') &&
@@ -725,6 +735,307 @@ export async function testItem27Paket4ClientKeyringSyncVaultAndSwHardening(): Pr
       assert.equal(kr.hasLiveAppKey(1), false, 'handleDeviceRevoked must wipe cached liveAppKeys');
       assert.equal(kr.getSessionToken(), '', 'handleDeviceRevoked must wipe sessionToken');
     }
+
+    // 3b. Crypto & Keyring 6-Fix Hardening Regressions
+    {
+      // Fix 3: verifyDeviceEncKeyBind rejects Ed25519==X25519 key reuse & all-zero X25519 key (no ed25519Verify fallback)
+      const bindEd = generateEd25519Keypair();
+      const bindX = generateX25519Keypair();
+      const validBindSig = signDeviceEncKeyBind(bindEd.privateKeyBytes, 'dev_bind_ok_1', bindX.publicKeyB64u);
+      assert.equal(
+        verifyDeviceEncKeyBind(bindEd.publicKeyB64u, 'dev_bind_ok_1', bindX.publicKeyB64u, validBindSig),
+        true,
+        'verifyDeviceEncKeyBind must accept valid separate Ed25519/X25519 binding'
+      );
+      const reusedKeySig = signDeviceEncKeyBind(bindEd.privateKeyBytes, 'dev_bind_reuse_1', bindEd.publicKeyB64u);
+      assert.equal(
+        verifyDeviceEncKeyBind(bindEd.publicKeyB64u, 'dev_bind_reuse_1', bindEd.publicKeyB64u, reusedKeySig),
+        false,
+        'verifyDeviceEncKeyBind must reject Ed25519==X25519 key reuse without ed25519Verify fallback'
+      );
+      const zeroXPubB64u = bytesToBase64Url(new Uint8Array(32));
+      const zeroXSig = signDeviceEncKeyBind(bindEd.privateKeyBytes, 'dev_bind_zero_1', zeroXPubB64u);
+      assert.equal(
+        verifyDeviceEncKeyBind(bindEd.publicKeyB64u, 'dev_bind_zero_1', zeroXPubB64u, zeroXSig),
+        false,
+        'verifyDeviceEncKeyBind must reject all-zero X25519 public key without ed25519Verify fallback'
+      );
+
+      // Fix 1 & 6: Account-switch isolation (before redeemGuestPass & on leaf downgrade) + isAllZeroBytes rejections
+      const krIso = new TelePortClientKeyring();
+      await krIso.init();
+      const adminEd = generateEd25519Keypair();
+      const escrowKp = generateAdminEscrowX25519KeyPair();
+      const acctAKey = webcrypto.getRandomValues(new Uint8Array(32));
+      const acctAUserKey = webcrypto.getRandomValues(new Uint8Array(32));
+      const acctAPsk = webcrypto.getRandomValues(new Uint8Array(32));
+      await (
+        krIso as unknown as {
+          applyWelcomeEnvelopePayloadV1: (p: Record<string, unknown>) => Promise<unknown>;
+        }
+      ).applyWelcomeEnvelopePayloadV1({
+        payload: {
+          schema: 1,
+          role: 'vip',
+          device_tier: 'trusted',
+          app_keys: { '5': bytesToBase64Url(acctAKey) },
+          active_app_key_version: 5,
+          user_key_b64u: bytesToBase64Url(acctAUserKey),
+          user_psk_b64u: bytesToBase64Url(acctAPsk),
+          admin_ed25519_pubkey: adminEd.publicKeyB64u,
+          admin_escrow_x25519_pubkey: escrowKp.publicKeyB64u,
+          r2_snapshot_public_url: 'https://acct-a.r2.dev',
+        },
+        userHash: 'u_iso_acct_a',
+        sessionToken: 'tp1s.acct_a.sig',
+        source: 'welcome',
+      });
+      (krIso as unknown as { meta: { role: string; db_epoch_id: string } }).meta.role = 'admin';
+      (krIso as unknown as { meta: { db_epoch_id: string } }).meta.db_epoch_id = 'ep_acct_a';
+      assert.ok((krIso as unknown as { devicePsk: Uint8Array | null }).devicePsk, 'Trusted account must have devicePsk');
+
+      // Downgrade same account to leaf -> must delete both userPsk and devicePsk
+      await (
+        krIso as unknown as {
+          applyWelcomeEnvelopePayloadV1: (p: Record<string, unknown>) => Promise<unknown>;
+        }
+      ).applyWelcomeEnvelopePayloadV1({
+        payload: {
+          schema: 1,
+          role: 'vip',
+          device_tier: 'leaf',
+          app_keys: { '5': bytesToBase64Url(acctAKey) },
+          active_app_key_version: 5,
+          user_key_b64u: bytesToBase64Url(acctAUserKey),
+          admin_ed25519_pubkey: adminEd.publicKeyB64u,
+        },
+        userHash: 'u_iso_acct_a',
+        sessionToken: 'tp1s.acct_a_leaf.sig',
+        source: 'welcome',
+      });
+      assert.equal(krIso.getUserPsk(), null, 'Downgrade to leaf must wipe userPsk');
+      assert.equal((krIso as unknown as { devicePsk: Uint8Array | null }).devicePsk, null, 'Downgrade to leaf must wipe devicePsk');
+
+      // Switch to Guest Pass -> must wipe all Account A metadata & keys first
+      const gpKey = webcrypto.getRandomValues(new Uint8Array(32));
+      globalThis.fetch = (async (input: RequestInfo | URL) => {
+        if (String(input) === '/api/auth/guest-pass') {
+          return new Response(
+            JSON.stringify({
+              ok: true,
+              pass_id: 'gp_iso_1',
+              session_token: 'tp1s.guest_iso.sig',
+              is_guest: true,
+              label: 'Iso Guest',
+              expires_at: Date.now() + 3600_000,
+              wrapped_readonly_app_key_b64u: bytesToBase64Url(gpKey),
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      }) as typeof fetch;
+      const gpIsoRes = await krIso.redeemGuestPass('tpgp_iso0123456789abcdef01234567');
+      assert.equal(gpIsoRes.ok, true);
+      assert.equal(krIso.getMeta().user_hash, '', 'redeemGuestPass must clear prior user_hash');
+      assert.equal(krIso.getMeta().role, 'member', 'redeemGuestPass must reset prior admin role');
+      assert.equal(krIso.getMeta().is_vip, false, 'redeemGuestPass must reset prior is_vip');
+      assert.equal(krIso.getMeta().db_epoch_id, '', 'redeemGuestPass must reset prior db_epoch_id');
+      assert.equal(krIso.getMeta().r2_snapshot_public_url, undefined, 'redeemGuestPass must reset prior r2_snapshot_public_url');
+      assert.equal(krIso.getMeta().admin_escrow_x25519_pubkey, undefined, 'redeemGuestPass must reset prior escrow pubkey');
+      assert.equal(krIso.hasLiveAppKey(5), false, 'redeemGuestPass must wipe prior account v5 app key');
+      assert.equal(krIso.hasUserPrivateKey(), false, 'redeemGuestPass must wipe prior userPrivateKey');
+
+      // Fix 6: setMonotonicLiveAppKey & redeemGuestPass reject all-zero 32-byte keys
+      assert.throws(
+        () => krIso.setMonotonicLiveAppKey(1, new Uint8Array(32)),
+        /All-Zero/i,
+        'setMonotonicLiveAppKey must reject all-zero 32-byte key'
+      );
+      globalThis.fetch = (async () =>
+        new Response(
+          JSON.stringify({
+            ok: true,
+            pass_id: 'gp_zero',
+            session_token: 'tp1s.guest_zero.sig',
+            is_guest: true,
+            wrapped_readonly_app_key_b64u: bytesToBase64Url(new Uint8Array(32)),
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        )) as typeof fetch;
+      const gpZeroRes = await krIso.redeemGuestPass('tpgp_zero123456789abcdef01234567');
+      assert.equal(gpZeroRes.ok, false, 'redeemGuestPass must reject all-zero 32-byte key');
+      assert.equal(gpZeroRes.errorCode, 'INVALID_GUEST_PASS_KEY');
+
+      // Fix 2 & 5: handleDeviceRevoked preserves tp_rec_b; 2-Vault sync keeps new tp_rec_b on 5xx/network error and rolls back only on 4xx
+      const prevWinRec = (globalThis as Record<string, unknown>).window;
+      try {
+        const prevPartB = bytesToBase64Url(webcrypto.getRandomValues(new Uint8Array(32)));
+        const cloudStore = new Map<string, string>([[TP_TG_RECOVERY_PART_B_SLOT, prevPartB]]);
+        (globalThis as Record<string, unknown>).window = {
+          location: { origin: 'https://kino.example.org', hash: '', pathname: '/app', search: '' },
+          dispatchEvent: () => true,
+          Telegram: {
+            WebApp: {
+              CloudStorage: {
+                getItem: (k: string, cb: (err: unknown, val?: string) => void) => cb(null, cloudStore.get(k) || ''),
+                setItem: (k: string, v: string, cb?: (err: unknown, stored?: boolean) => void) => {
+                  cloudStore.set(k, v);
+                  cb?.(null, true);
+                },
+                removeItem: (k: string, cb?: (err: unknown, removed?: boolean) => void) => {
+                  cloudStore.delete(k);
+                  cb?.(null, true);
+                },
+              },
+            },
+          },
+        };
+
+        const krRec = new TelePortClientKeyring();
+        await krRec.init();
+        await (
+          krRec as unknown as {
+            applyWelcomeEnvelopePayloadV1: (p: Record<string, unknown>) => Promise<unknown>;
+          }
+        ).applyWelcomeEnvelopePayloadV1({
+          payload: {
+            schema: 1,
+            role: 'vip',
+            device_tier: 'leaf',
+            app_keys: { '1': bytesToBase64Url(webcrypto.getRandomValues(new Uint8Array(32))) },
+            active_app_key_version: 1,
+            user_key_b64u: bytesToBase64Url(webcrypto.getRandomValues(new Uint8Array(32))),
+            admin_ed25519_pubkey: adminEd.publicKeyB64u,
+          },
+          userHash: 'u_rec_sync_test',
+          sessionToken: 'tp1s.rec.sig',
+          source: 'welcome',
+        });
+
+        // 503 ambiguous error -> must NOT roll back tp_rec_b
+        cloudStore.set(TP_TG_RECOVERY_PART_B_SLOT, prevPartB);
+        (krRec as unknown as { fetchWithKeyringAuth: () => Promise<Response> }).fetchWithKeyringAuth = async () =>
+          new Response(JSON.stringify({ ok: false, error: 'D1_UNAVAILABLE' }), { status: 503 });
+        const sync503 = await krRec.syncTelegramTwoVaultRecoveryIfPossible();
+        assert.equal(sync503, false);
+        assert.notEqual(
+          cloudStore.get(TP_TG_RECOVERY_PART_B_SLOT),
+          prevPartB,
+          '2-Vault sync must NOT roll back tp_rec_b on ambiguous 5xx failure'
+        );
+
+        // 403 definitive client rejection -> MUST roll back tp_rec_b to previous share
+        const before403 = cloudStore.get(TP_TG_RECOVERY_PART_B_SLOT)!;
+        (krRec as unknown as { fetchWithKeyringAuth: () => Promise<Response> }).fetchWithKeyringAuth = async () =>
+          new Response(JSON.stringify({ ok: false, error: 'FORBIDDEN' }), { status: 403 });
+        const sync403 = await krRec.syncTelegramTwoVaultRecoveryIfPossible();
+        assert.equal(sync403, false);
+        assert.equal(
+          cloudStore.get(TP_TG_RECOVERY_PART_B_SLOT),
+          before403,
+          '2-Vault sync must roll back tp_rec_b on definitive 4xx rejection'
+        );
+
+        // handleDeviceRevoked must NEVER delete account-wide tp_rec_b
+        await krRec.handleDeviceRevoked('single_device_revoke');
+        assert.equal(
+          cloudStore.get(TP_TG_RECOVERY_PART_B_SLOT),
+          before403,
+          'handleDeviceRevoked must preserve account-wide tp_rec_b in Telegram CloudStorage'
+        );
+      } finally {
+        if (prevWinRec === undefined) {
+          delete (globalThis as Record<string, unknown>).window;
+        } else {
+          (globalThis as Record<string, unknown>).window = prevWinRec;
+        }
+      }
+
+      // Fix 4: Leaf-0x01 isolation on android_tv + pollLivePairingTicketOnce tier mismatch rejection
+      const krTv = new TelePortClientKeyring();
+      await krTv.init();
+      const tvDev = await krTv.ensureDeviceKeypair();
+      (tvDev as { platform: string }).platform = 'android_tv';
+      await assert.rejects(
+        async () =>
+          (
+            krTv as unknown as {
+              applyWelcomeEnvelopePayloadV1: (p: Record<string, unknown>) => Promise<unknown>;
+            }
+          ).applyWelcomeEnvelopePayloadV1({
+            payload: {
+              schema: 1,
+              role: 'vip',
+              device_tier: 'trusted',
+              app_keys: { '1': bytesToBase64Url(webcrypto.getRandomValues(new Uint8Array(32))) },
+              active_app_key_version: 1,
+              user_key_b64u: bytesToBase64Url(webcrypto.getRandomValues(new Uint8Array(32))),
+              user_psk_b64u: bytesToBase64Url(webcrypto.getRandomValues(new Uint8Array(32))),
+              admin_ed25519_pubkey: adminEd.publicKeyB64u,
+            },
+            userHash: 'u_tv_leaf_guard',
+            sessionToken: 'tp1s.tv.sig',
+            source: 'welcome',
+          }),
+        (err: unknown) => (err as { code?: string })?.code === 'LEAF_NO_USER_PSK',
+        'applyWelcomeEnvelopePayloadV1 must reject trusted/user_psk on android_tv with LEAF_NO_USER_PSK'
+      );
+
+      const adminOpsMod = await import('../admin-ops');
+      const sealedTvTrusted = await adminOpsMod.sealLivePairingWelcomeEnvelope({
+        payload: {
+          schema: 1,
+          role: 'vip',
+          device_tier: 'trusted',
+          admin_ed25519_pubkey: adminEd.publicKeyB64u,
+          active_app_key_version: 1,
+          app_keys: { '1': bytesToBase64Url(webcrypto.getRandomValues(new Uint8Array(32))) },
+          user_key_b64u: bytesToBase64Url(webcrypto.getRandomValues(new Uint8Array(32))),
+          user_psk_b64u: bytesToBase64Url(webcrypto.getRandomValues(new Uint8Array(32))),
+        },
+        recipientEncPubB64u: tvDev.x25519_pub_b64u,
+        ticketCode: '123456',
+        deviceId: tvDev.device_id,
+      });
+      (krTv as unknown as { activeLivePairingTicket: Record<string, unknown> }).activeLivePairingTicket = {
+        ticket_code: '123456',
+        device_id: tvDev.device_id,
+        device_tier: 'leaf',
+        status: 'waiting',
+      };
+      globalThis.fetch = (async () =>
+        new Response(
+          JSON.stringify({
+            ok: true,
+            status: 'approved',
+            user_hash: 'u_tv_live_1',
+            device_tier: 'trusted',
+            wrapped_welcome_b64u: sealedTvTrusted,
+            session_token: 'tp1s.tv_live.sig',
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        )) as typeof fetch;
+      const tvPollRes = await krTv.pollLivePairingTicketOnce('123456');
+      assert.equal(tvPollRes.status, 'error');
+      assert.equal(tvPollRes.errorCode, 'LEAF_NO_USER_PSK', 'pollLivePairingTicketOnce must reject trusted payload on android_tv');
+
+      // Non-TV browser with leaf ticket receiving trusted payload -> DEVICE_TIER_MISMATCH
+      (tvDev as { platform: string }).platform = 'web';
+      (krTv as unknown as { activeLivePairingTicket: Record<string, unknown> }).activeLivePairingTicket = {
+        ticket_code: '123456',
+        device_id: tvDev.device_id,
+        device_tier: 'leaf',
+        status: 'waiting',
+      };
+      const webTierMismatchRes = await krTv.pollLivePairingTicketOnce('123456');
+      assert.equal(webTierMismatchRes.status, 'error');
+      assert.equal(
+        webTierMismatchRes.errorCode,
+        'DEVICE_TIER_MISMATCH',
+        'pollLivePairingTicketOnce must enforce unwrapped.device_tier === ticket.device_tier'
+      );
+    }
   } finally {
     globalThis.fetch = origFetch;
     if (origLocalStorage !== undefined) {
@@ -740,26 +1051,31 @@ export async function testItem27Paket4ClientKeyringSyncVaultAndSwHardening(): Pr
   }
 
   // 4. Static regression guards across Paket 4 files
-  const keyringSrc = fs.readFileSync(path.join(process.cwd(), 'src/crypto/teleport-keyring.ts'), 'utf8');
+  const keyringSrc = readKeyringSource();
   assert.ok(
     keyringSrc.includes("await this.handleDeviceRevoked('apk_challenge'") &&
       keyringSrc.includes("await this.handleDeviceRevoked('apk_verify'") &&
       keyringSrc.includes("errUpper !== 'USER_REVOKED'") &&
-      keyringSrc.includes("errUpper !== 'GUEST_PASS_OWNER_REVOKED'"),
-    'teleport-keyring.ts must handle 403 revocation wipe in challenge-response and rotate only DEVICE_REVOKED on welcome/club-card/guest-pass'
+      keyringSrc.includes("errUpper !== 'GUEST_PASS_OWNER_REVOKED'") &&
+      keyringSrc.includes('private async resetKeysForAccountSwitch(') &&
+      keyringSrc.includes("errorCode: 'LEAF_NO_USER_PSK'") &&
+      keyringSrc.includes("errorCode: 'DEVICE_TIER_MISMATCH'") &&
+      keyringSrc.includes('isDefinitive4xxWithoutCommit'),
+    'teleport-keyring.ts must handle 403 revocation wipe, account-switch isolation, Leaf-0x01 guards, and safe 2-vault sync rollback'
   );
 
-  const catalogSyncSrc = fs.readFileSync(path.join(process.cwd(), 'src/catalog/teleport-catalog-sync.ts'), 'utf8');
+  const catalogSyncSrc = readCatalogSyncSource();
   assert.ok(
     catalogSyncSrc.includes('pending_revision_id?: number') &&
       catalogSyncSrc.includes('rec.pending_revision_id === expectedNextRev') &&
       catalogSyncSrc.includes('wl.pending_revision_id === expectedNextRev') &&
       catalogSyncSrc.includes('isR2EpochChange') &&
-      catalogSyncSrc.includes('SNAPSHOT_PART_SHA256_MISMATCH:'),
-    'teleport-catalog-sync.ts must track pending_revision_id for keepalive AAD safety, reset catalog on R2 epoch change, and verify Priority-2 snapshot SHA-256'
+      catalogSyncSrc.includes('SNAPSHOT_PART_SHA256_MISMATCH:') &&
+      catalogSyncSrc.includes('keyringMap?.destroy()'),
+    'teleport-catalog-sync.ts must track pending_revision_id, reset catalog on R2 epoch change, verify Priority-2 SHA-256, and destroy keyringMap in R2 finally'
   );
 
-  const tmaVaultSrc = fs.readFileSync(path.join(process.cwd(), 'src/mtproto/tma-vault.ts'), 'utf8');
+  const tmaVaultSrc = readTmaVaultSource();
   assert.ok(
     tmaVaultSrc.includes('assertSameOriginWorkerUrl') &&
       tmaVaultSrc.includes('isVaultExplicitLogoutActive') &&

@@ -98,6 +98,7 @@ from studio_modules.helpers_diagnostics import (  # noqa: E402, F401
     format_relative_last_seen,
     guest_pass_status_pill_info,
     invite_status_pill_info,
+    is_orphan_br_placeholder,
     normalize_admin_pubkey_b64u,
     platform_icon_and_label,
     proposal_status_pill_info,
@@ -143,6 +144,7 @@ class TelePortSetupWindow(
         self._last_d1_stats: Optional[dict] = None
         self._last_telegram_webhook_result: Optional[dict] = None
         self._adm_filter_status: str = "all"
+        self._adm_show_orphans: bool = False
         self._adm_search_query: str = ""
         self._adm_auto_loaded: bool = False
         self._adm_auto_loading: bool = False

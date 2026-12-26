@@ -1,0 +1,314 @@
+import {
+  CATALOG_IDB_NAME,
+  CATALOG_IDB_STORES,
+  CATALOG_IDB_VERSION,
+  type DecryptedCatalogEntry,
+  type SyncMetaRecord,
+  type WatchProgressRecord,
+  type WatchlistRecord,
+} from './types-and-helpers';
+
+// ============================================================================
+// 5. IndexedDB Wrapper (with safe RAM fallback if IndexedDB is unavailable)
+// ============================================================================
+
+export class CatalogIdbStorage {
+  private dbPromise: Promise<IDBDatabase | null> | null = null;
+  private ramCatalog = new Map<string, DecryptedCatalogEntry>();
+  private ramProgress = new Map<string, WatchProgressRecord>();
+  private ramWatchlist = new Map<string, WatchlistRecord>();
+  private ramMeta = new Map<string, SyncMetaRecord>();
+
+  public open(): Promise<IDBDatabase | null> {
+    if (typeof indexedDB === 'undefined') return Promise.resolve(null);
+    if (this.dbPromise) return this.dbPromise;
+    this.dbPromise = new Promise((resolve) => {
+      try {
+        const req = indexedDB.open(CATALOG_IDB_NAME, CATALOG_IDB_VERSION);
+        req.onupgradeneeded = () => {
+          const db = req.result;
+          if (!db.objectStoreNames.contains(CATALOG_IDB_STORES.MEDIA_CATALOG)) {
+            const cat = db.createObjectStore(CATALOG_IDB_STORES.MEDIA_CATALOG, {
+              keyPath: 'media_id',
+            });
+            cat.createIndex('tmdb_id', 'tmdb_id', { unique: false });
+            cat.createIndex('media_type', 'media_type', { unique: false });
+            cat.createIndex('revision_id', 'revision_id', { unique: false });
+            cat.createIndex('updated_at', 'updated_at', { unique: false });
+          }
+          if (!db.objectStoreNames.contains(CATALOG_IDB_STORES.WATCH_PROGRESS)) {
+            const prog = db.createObjectStore(CATALOG_IDB_STORES.WATCH_PROGRESS, {
+              keyPath: 'progress_key',
+            });
+            prog.createIndex('media_id', 'media_id', { unique: false });
+            prog.createIndex('updated_at', 'updated_at', { unique: false });
+          }
+          if (!db.objectStoreNames.contains(CATALOG_IDB_STORES.WATCHLIST)) {
+            const wl = db.createObjectStore(CATALOG_IDB_STORES.WATCHLIST, {
+              keyPath: 'watchlist_key',
+            });
+            wl.createIndex('media_id', 'media_id', { unique: false });
+            wl.createIndex('updated_at', 'updated_at', { unique: false });
+          }
+          if (!db.objectStoreNames.contains(CATALOG_IDB_STORES.SYNC_META)) {
+            db.createObjectStore(CATALOG_IDB_STORES.SYNC_META, { keyPath: 'key' });
+          }
+        };
+        req.onsuccess = () => {
+          const db = req.result;
+          db.onclose = () => {
+            this.dbPromise = null;
+          };
+          db.onversionchange = () => {
+            try {
+              db.close();
+            } catch (_e) {}
+            this.dbPromise = null;
+          };
+          resolve(db);
+        };
+        req.onerror = () => {
+          this.dbPromise = null;
+          resolve(null);
+        };
+        req.onblocked = () => {
+          this.dbPromise = null;
+          resolve(null);
+        };
+      } catch (_err) {
+        this.dbPromise = null;
+        resolve(null);
+      }
+    });
+    return this.dbPromise;
+  }
+
+  public async getAll<T>(storeName: string): Promise<T[]> {
+    const db = await this.open();
+    if (!db) {
+      if (storeName === CATALOG_IDB_STORES.MEDIA_CATALOG) {
+        return Array.from(this.ramCatalog.values()) as unknown as T[];
+      }
+      if (storeName === CATALOG_IDB_STORES.WATCH_PROGRESS) {
+        return Array.from(this.ramProgress.values()) as unknown as T[];
+      }
+      if (storeName === CATALOG_IDB_STORES.WATCHLIST) {
+        return Array.from(this.ramWatchlist.values()) as unknown as T[];
+      }
+      return Array.from(this.ramMeta.values()) as unknown as T[];
+    }
+    return new Promise((resolve) => {
+      try {
+        const tx = db.transaction(storeName, 'readonly');
+        const store = tx.objectStore(storeName);
+        const req = store.getAll();
+        req.onsuccess = () => resolve(Array.isArray(req.result) ? (req.result as T[]) : []);
+        req.onerror = () => resolve([]);
+      } catch (_err) {
+        resolve([]);
+      }
+    });
+  }
+
+  public async get<T>(storeName: string, key: string): Promise<T | null> {
+    const db = await this.open();
+    if (!db) {
+      if (storeName === CATALOG_IDB_STORES.MEDIA_CATALOG) {
+        return (this.ramCatalog.get(key) as unknown as T) ?? null;
+      }
+      if (storeName === CATALOG_IDB_STORES.WATCH_PROGRESS) {
+        return (this.ramProgress.get(key) as unknown as T) ?? null;
+      }
+      if (storeName === CATALOG_IDB_STORES.WATCHLIST) {
+        return (this.ramWatchlist.get(key) as unknown as T) ?? null;
+      }
+      return (this.ramMeta.get(key) as unknown as T) ?? null;
+    }
+    return new Promise((resolve) => {
+      try {
+        const tx = db.transaction(storeName, 'readonly');
+        const store = tx.objectStore(storeName);
+        const req = store.get(key);
+        req.onsuccess = () => resolve((req.result as T | undefined) ?? null);
+        req.onerror = () => resolve(null);
+      } catch (_err) {
+        resolve(null);
+      }
+    });
+  }
+
+  public async put<T>(storeName: string, record: T): Promise<void> {
+    if (storeName === CATALOG_IDB_STORES.MEDIA_CATALOG) {
+      const r = record as unknown as DecryptedCatalogEntry;
+      this.ramCatalog.set(r.media_id, r);
+    } else if (storeName === CATALOG_IDB_STORES.WATCH_PROGRESS) {
+      const r = record as unknown as WatchProgressRecord;
+      this.ramProgress.set(r.progress_key, r);
+    } else if (storeName === CATALOG_IDB_STORES.WATCHLIST) {
+      const r = record as unknown as WatchlistRecord;
+      this.ramWatchlist.set(r.watchlist_key, r);
+    } else if (storeName === CATALOG_IDB_STORES.SYNC_META) {
+      const r = record as unknown as SyncMetaRecord;
+      this.ramMeta.set(r.key, r);
+    }
+
+    const db = await this.open();
+    if (!db) return;
+    return new Promise((resolve) => {
+      try {
+        const tx = db.transaction(storeName, 'readwrite');
+        tx.objectStore(storeName).put(record);
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => resolve();
+      } catch (_err) {
+        resolve();
+      }
+    });
+  }
+
+  public async delete(storeName: string, key: string): Promise<void> {
+    if (storeName === CATALOG_IDB_STORES.MEDIA_CATALOG) {
+      this.ramCatalog.delete(key);
+    } else if (storeName === CATALOG_IDB_STORES.WATCH_PROGRESS) {
+      this.ramProgress.delete(key);
+    } else if (storeName === CATALOG_IDB_STORES.WATCHLIST) {
+      this.ramWatchlist.delete(key);
+    } else if (storeName === CATALOG_IDB_STORES.SYNC_META) {
+      this.ramMeta.delete(key);
+    }
+
+    const db = await this.open();
+    if (!db) return;
+    return new Promise((resolve) => {
+      try {
+        const tx = db.transaction(storeName, 'readwrite');
+        tx.objectStore(storeName).delete(key);
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => resolve();
+      } catch (_err) {
+        resolve();
+      }
+    });
+  }
+
+  public async applyCatalogBatch(
+    upserts: DecryptedCatalogEntry[],
+    deletes: string[]
+  ): Promise<void> {
+    for (const item of upserts) {
+      this.ramCatalog.set(item.media_id, item);
+    }
+    for (const id of deletes) {
+      this.ramCatalog.delete(id);
+    }
+
+    const db = await this.open();
+    if (!db) return;
+    return new Promise((resolve) => {
+      try {
+        const tx = db.transaction(CATALOG_IDB_STORES.MEDIA_CATALOG, 'readwrite');
+        const store = tx.objectStore(CATALOG_IDB_STORES.MEDIA_CATALOG);
+        for (const item of upserts) {
+          store.put(item);
+        }
+        for (const id of deletes) {
+          store.delete(id);
+        }
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => resolve();
+      } catch (_err) {
+        resolve();
+      }
+    });
+  }
+
+  /**
+   * Epoch Protection: Clears ONLY the specified store (used exclusively for `media_catalog`).
+   * Never touches `watch_progress` or `watchlist`.
+   */
+  public async clearMediaCatalogOnly(): Promise<void> {
+    this.ramCatalog.clear();
+    const db = await this.open();
+    if (!db) return;
+    return new Promise((resolve) => {
+      try {
+        const tx = db.transaction(CATALOG_IDB_STORES.MEDIA_CATALOG, 'readwrite');
+        tx.objectStore(CATALOG_IDB_STORES.MEDIA_CATALOG).clear();
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => resolve();
+      } catch (_err) {
+        resolve();
+      }
+    });
+  }
+
+  /**
+   * Account-Switch Protection: Clears ONLY `watch_progress` and `watchlist` (never touches `media_catalog`).
+   */
+  public async clearUserStateOnly(): Promise<void> {
+    this.ramProgress.clear();
+    this.ramWatchlist.clear();
+    const db = await this.open();
+    if (!db) return;
+    return new Promise((resolve) => {
+      try {
+        const storeNames = [
+          CATALOG_IDB_STORES.WATCH_PROGRESS,
+          CATALOG_IDB_STORES.WATCHLIST,
+        ];
+        const tx = db.transaction(storeNames, 'readwrite');
+        for (const name of storeNames) {
+          tx.objectStore(name).clear();
+        }
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => resolve();
+      } catch (_err) {
+        resolve();
+      }
+    });
+  }
+
+  /**
+   * Explicit Logout Wipe: Clears catalog, watch progress, watchlist, and sync cursors
+   * so no decrypted titles or personal user state remain accessible after sign-out.
+   */
+  public async clearAllStores(): Promise<void> {
+    this.ramCatalog.clear();
+    this.ramProgress.clear();
+    this.ramWatchlist.clear();
+    this.ramMeta.clear();
+    const db = await this.open();
+    if (!db) return;
+    return new Promise((resolve) => {
+      try {
+        const storeNames = [
+          CATALOG_IDB_STORES.MEDIA_CATALOG,
+          CATALOG_IDB_STORES.WATCH_PROGRESS,
+          CATALOG_IDB_STORES.WATCHLIST,
+          CATALOG_IDB_STORES.SYNC_META,
+        ];
+        const tx = db.transaction(storeNames, 'readwrite');
+        for (const name of storeNames) {
+          tx.objectStore(name).clear();
+        }
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => resolve();
+      } catch (_err) {
+        resolve();
+      }
+    });
+  }
+
+  public async close(): Promise<void> {
+    const pending = this.dbPromise;
+    this.dbPromise = null;
+    if (!pending) return;
+    try {
+      const db = await pending;
+      if (db) {
+        db.close();
+      }
+    } catch (_err) {}
+  }
+}
+

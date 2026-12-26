@@ -277,6 +277,7 @@ async function tpV14EnsureAdditiveSchema(rawDb) {
       "system_meta",
       "storage_channels",
       "guest_passes",
+      "welcome_envelopes",
     ];
     const inspectStmts = [
       rawDb.prepare("SELECT name, type, sql FROM sqlite_master WHERE type IN ('table', 'index')"),
@@ -412,6 +413,11 @@ async function tpV14EnsureAdditiveSchema(rawDb) {
     }
 
     const additiveAlters = [
+      [
+        "welcome_envelopes",
+        "strict_target",
+        "ALTER TABLE welcome_envelopes ADD COLUMN strict_target INTEGER NOT NULL DEFAULT 0",
+      ],
       [
         "allowed_users",
         "started_bots_mask",

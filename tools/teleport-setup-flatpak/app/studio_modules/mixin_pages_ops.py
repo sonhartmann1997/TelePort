@@ -226,14 +226,20 @@ class PagesOpsMixin:
         self.vip_live_card_row.set_child(live_card_box)
         grp_vip_cockpit.add(self.vip_live_card_row)
 
-        # Druckbare TelePort ★ VIP-Clubkarte (85,6 × 54 mm)
+        # Optionale Einladungs-Optionen (eingeklappt): Druckbare TelePort ★ VIP-Clubkarten
+        self.vip_more_invite_opts_exp = Adw.ExpanderRow(
+            title=GLib.markup_escape_text("Weitere Einladungs-Optionen"),
+            subtitle=GLib.markup_escape_text("Druckbare ★ VIP-Clubkarten (optional — nur bei Bedarf ausklappen)"),
+        )
+        self.vip_more_invite_opts_exp.set_expanded(False)
+
         self.vip_club_name_row = Adw.EntryRow(title="Druckbare „TelePort ★ VIP-Clubkarte“ — Name (z. B. Oma)")
         btn_club_create = Gtk.Button(label="Clubkarte erstellen & drucken", valign=Gtk.Align.CENTER)
         btn_club_create.add_css_class("suggested-action")
         btn_club_create.set_tooltip_text("Erzeugt eine 85,6 × 54 mm Scheckkarte (HTML/SVG) mit 256-Bit-QR & 16-Zeichen-Notfallcode")
         btn_club_create.connect("clicked", self._on_vip_create_club_card)
         self.vip_club_name_row.add_suffix(btn_club_create)
-        grp_vip_cockpit.add(self.vip_club_name_row)
+        self.vip_more_invite_opts_exp.add_row(self.vip_club_name_row)
 
         self._vip_club_rows: List[Gtk.Widget] = []
         self.vip_club_exp = Adw.ExpanderRow(
@@ -246,7 +252,8 @@ class PagesOpsMixin:
             lambda b: (self.vip_club_exp.set_expanded(True), self._on_vip_list_club_cards(b)),
         )
         self.vip_club_exp.add_suffix(btn_club_load)
-        grp_vip_cockpit.add(self.vip_club_exp)
+        self.vip_more_invite_opts_exp.add_row(self.vip_club_exp)
+        grp_vip_cockpit.add(self.vip_more_invite_opts_exp)
 
         body.append(grp_vip_cockpit)
 
@@ -380,6 +387,7 @@ class PagesOpsMixin:
         filter_sc.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.NEVER)
         filter_sc.set_propagate_natural_height(True)
         filter_sc.set_propagate_natural_width(False)
+        filter_bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
         filter_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=0)
         filter_row.add_css_class("linked")
         self.adm_filter_btns: Dict[str, Gtk.ToggleButton] = {}
@@ -394,7 +402,27 @@ class PagesOpsMixin:
             tb.connect("toggled", self._on_cockpit_filter_toggled, f_key)
             self.adm_filter_btns[f_key] = tb
             filter_row.append(tb)
-        filter_sc.set_child(filter_row)
+        filter_bar.append(filter_row)
+
+        self.adm_orphans_toggle = Gtk.ToggleButton(label="Verwaiste Platzhalter (0)")
+        self.adm_orphans_toggle.set_active(False)
+        self.adm_orphans_toggle.set_visible(False)
+        self.adm_orphans_toggle.set_tooltip_text(
+            "Leere Browser-Platzhalter (br_…) ohne aktive Geräte ein- oder ausblenden"
+        )
+        self.adm_orphans_toggle.connect("toggled", self._on_cockpit_orphans_toggled)
+        filter_bar.append(self.adm_orphans_toggle)
+
+        self.adm_cleanup_orphans_btn = Gtk.Button(label="Platzhalter bereinigen")
+        self.adm_cleanup_orphans_btn.add_css_class("destructive-action")
+        self.adm_cleanup_orphans_btn.set_visible(False)
+        self.adm_cleanup_orphans_btn.set_tooltip_text(
+            "1-Klick-Bereinigung: Entfernt alle leeren br_-Platzhalter ohne aktive Geräte und ohne aktive Clubkarten aus D1"
+        )
+        self.adm_cleanup_orphans_btn.connect("clicked", self._on_admin_cleanup_orphan_placeholders)
+        filter_bar.append(self.adm_cleanup_orphans_btn)
+
+        filter_sc.set_child(filter_bar)
         cockpit_ctrl_box.append(filter_sc)
         body.append(cockpit_ctrl_box)
 

@@ -50,6 +50,7 @@ import {
   readWorkerModuleGroup,
   readSetupStudioSource,
   readMainActivityKtGroup,
+  readTmaVaultSource,
 } from './helpers';
 
 export async function testPhase4WebTmaSwAndStudioUiHardening(): Promise<void> {
@@ -279,7 +280,7 @@ export async function testPhase4WebTmaSwAndStudioUiHardening(): Promise<void> {
       'startTmdbAuth must validate TMDB authUrl protocol and hostname'
     );
 
-    const vaultSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/mtproto/tma-vault.ts'), 'utf8');
+    const vaultSrc = readTmaVaultSource();
     assert.ok(vaultSrc.includes('.replace(/\'/g, "&#39;")'), 'tma-vault escapeHtml must escape single quotes');
 
     const simSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/components/NetflixTmaSimulator.tsx'), 'utf8');

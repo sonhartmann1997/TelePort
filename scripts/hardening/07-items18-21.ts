@@ -50,6 +50,7 @@ import {
   readWorkerModuleGroup,
   readSetupStudioSource,
   readMainActivityKtGroup,
+  readKeyringSource,
 } from './helpers';
 
 export async function testItem18OnboardingBootstrapErrorsAndContextAssistant(): Promise<void> {
@@ -298,7 +299,7 @@ export async function testItem18OnboardingBootstrapErrorsAndContextAssistant(): 
   const mod090a = fs.readFileSync(path.resolve(process.cwd(), 'worker-modules/09-0a-teleport-v1-auth-bootstrap.js'), 'utf8');
   const mod090b = fs.readFileSync(path.resolve(process.cwd(), 'worker-modules/09-0b-teleport-v1-pairing-devices-envelopes.js'), 'utf8');
   const mod090c = fs.readFileSync(path.resolve(process.cwd(), 'worker-modules/09-0c-teleport-v1-catalog-admin-scheduled.js'), 'utf8');
-  const krSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/crypto/teleport-keyring.ts'), 'utf8');
+  const krSrc = readKeyringSource();
 
   assert.ok(
     mod08c.includes('Auf deinem Konto ist bereits ein anderes vertrauenswürdiges Gerät registriert.') &&
@@ -1284,7 +1285,7 @@ export async function testItem21LogoutAndFullSessionResetHardening(): Promise<vo
   // Static regression assertions across worker-modules/08*
   const readMod = (name: string) =>
     fs.readFileSync(path.join(process.cwd(), 'worker-modules', name), 'utf8');
-  const mod08c1 = readMod('08c-1-tma-js-bootstrap-state-keyring.js');
+  const mod08c1 = readWorkerModuleGroup('08c-1');
   const mod08c2 = readMod('08c-2-tma-js-sidebar-filters-media.js');
   const mod08c4 = readMod('08c-4-tma-js-account-2fa-pairing.js');
   const mod08e1 = readMod('08e-1-tma-js-discover-provider-filters.js');

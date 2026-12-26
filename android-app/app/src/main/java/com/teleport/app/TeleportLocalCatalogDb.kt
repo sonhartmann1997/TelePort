@@ -1737,7 +1737,7 @@ class TeleportLocalCatalogDb(
                     aadV2 = aadV2,
                     aadV1 = aadV2,
                     bucketSize = 4096,
-                    maxBytes = 32 * 1024 * 1024
+                    maxBytes = TeleportCrypto.INFLATE_MAX_SNAPSHOT_CHUNK_BYTES
                 )
                 val itemsArr = JSONArray(decJson)
                 upsertedTotal += commitSnapshotItemsBatch(itemsArr, snapRev, snapKv)

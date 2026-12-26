@@ -64,7 +64,7 @@ jobs:
         run: npm run build
 
       - name: Verify Flatpak Setup Studio Python Syntax
-        run: python3 -m py_compile tools/teleport-setup-flatpak/app/teleport_setup_studio.py
+        run: python3 -m py_compile tools/teleport-setup-flatpak/app/teleport_setup_studio.py tools/teleport-setup-flatpak/app/studio_modules/*.py
 
       - name: Run Cross-Layer Contract Suite (All 4 Platforms)
         run: npx tsx tests/cross-layer-contract.test.ts

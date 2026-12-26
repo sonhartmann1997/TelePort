@@ -23,6 +23,7 @@ from studio_modules.helpers_core import (
     encode_qr_matrix,
     extract_json_array_from_output,
     extract_json_object_from_output,
+    host_command_context,
     load_admin_contacts_0600,
     load_vault_secrets_0600,
     normalize_telegram_channel_id,
@@ -39,6 +40,7 @@ from studio_modules.helpers_diagnostics import (
     device_status_pill_info,
     filter_cockpit_users_and_devices,
     format_relative_last_seen,
+    is_orphan_br_placeholder,
     platform_icon_and_label,
     translate_teleport_cli_error,
 )
@@ -72,23 +74,23 @@ class AdminCockpitMixin:
         timeout: int = 25,
     ) -> Tuple[int, str]:
         """Runs a host CLI command quietly in a background thread without blocking self.running_task or spamming logs."""
-        cmd = build_host_command(argv, cwd, extra_env)
-        env = os.environ.copy()
-        if not IN_FLATPAK and extra_env:
-            env.update(extra_env)
-        try:
-            res = subprocess.run(
-                cmd,
-                cwd=None if IN_FLATPAK else cwd,
-                env=env,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                text=True,
-                timeout=timeout,
-            )
-            return res.returncode, res.stdout or ""
-        except Exception as exc:
-            return 1, str(exc)
+        with host_command_context(argv, cwd, extra_env) as cmd:
+            env = os.environ.copy()
+            if not IN_FLATPAK and extra_env:
+                env.update(extra_env)
+            try:
+                res = subprocess.run(
+                    cmd,
+                    cwd=None if IN_FLATPAK else cwd,
+                    env=env,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    text=True,
+                    timeout=timeout,
+                )
+                return res.returncode, res.stdout or ""
+            except Exception as exc:
+                return 1, str(exc)
 
     def _on_show_last_vip_invite_qr_dialog(self, _btn: Gtk.Button) -> None:
         data = getattr(self, "_last_vip_invite", {}) or {}
@@ -351,12 +353,58 @@ class AdminCockpitMixin:
         if isinstance(self._last_directory_data, dict):
             self._render_loaded_users_ui(self._last_directory_data)
 
+    def _on_cockpit_orphans_toggled(self, btn: Gtk.ToggleButton) -> None:
+        if self._adm_filter_updating:
+            return
+        self._adm_show_orphans = bool(btn.get_active())
+        if isinstance(self._last_directory_data, dict):
+            self._render_loaded_users_ui(self._last_directory_data)
+
+    def _on_admin_cleanup_orphan_placeholders(self, _btn: Gtk.Button) -> None:
+        repo_dir = self.repo_dir_row.get_text().strip()
+        vault_dir = self.vault_dir_row.get_text().strip()
+        worker_url = self.worker_url_row.get_text().strip().rstrip("/")
+        if not worker_url.startswith("https://"):
+            self.show_toast("Bitte zuerst Schritt 2 (Cloudflare Worker-URL) einrichten.")
+            return
+
+        def task() -> Tuple[bool, str]:
+            rc, out = self._exec_sync_host(
+                [
+                    "npx",
+                    "tsx",
+                    "scripts/admin-ops.ts",
+                    "cleanup-orphan-placeholders",
+                    "--worker-url",
+                    worker_url,
+                    "--vault-dir",
+                    vault_dir,
+                ],
+                repo_dir,
+                timeout=30,
+            )
+            if rc != 0:
+                return False, translate_teleport_cli_error(out)
+            parsed = extract_json_object_from_output(out) or {}
+            deleted_cnt = int(parsed.get("deleted_count") or 0)
+            self._reload_devices_sync_and_render(repo_dir, worker_url, vault_dir)
+            if deleted_cnt == 0:
+                return True, "Keine bereinigbaren leeren br_-Platzhalter gefunden."
+            if deleted_cnt == 1:
+                return True, "1 verwaister br_-Platzhalter wurde sauber aus D1 entfernt."
+            return True, f"{deleted_cnt} verwaiste br_-Platzhalter wurden sauber aus D1 entfernt."
+
+        self._run_background("Verwaiste Platzhalter bereinigen", task)
+
     def _reset_cockpit_filters(self) -> None:
         self._adm_filter_updating = True
         self._adm_filter_status = "all"
+        self._adm_show_orphans = False
         self._adm_search_query = ""
         for k, tb in self.adm_filter_btns.items():
             tb.set_active(k == "all")
+        if hasattr(self, "adm_orphans_toggle"):
+            self.adm_orphans_toggle.set_active(False)
         self._adm_filter_updating = False
         if hasattr(self, "adm_search_entry"):
             self.adm_search_entry.set_text("")
@@ -440,8 +488,11 @@ class AdminCockpitMixin:
         newly_bound = parsed.get("newly_bound_users") or []
         with_key = sum(1 for d in devs if d.get("has_current_key_envelope"))
         ready_cnt = sum(1 for d in devs if d.get("ready_for_key_grant"))
-        active_users = sum(1 for u in users if u.get("status") == "active")
-        blocked_users = len(users) - active_users
+        orphan_users = [u for u in users if is_orphan_br_placeholder(u)]
+        orphan_cnt = len(orphan_users)
+        visible_pool_users = [u for u in users if not is_orphan_br_placeholder(u)]
+        active_users = sum(1 for u in visible_pool_users if u.get("status") == "active")
+        blocked_users = len(visible_pool_users) - active_users
 
         # Update filter chip counters across all user devices (active + revoked)
         all_user_devs = [
@@ -464,6 +515,12 @@ class AdminCockpitMixin:
             self.adm_filter_btns["waiting"].set_label(f"Wartet ({waiting_cnt})")
             self.adm_filter_btns["active"].set_label(f"Aktiv ({active_dev_cnt})")
             self.adm_filter_btns["revoked"].set_label(f"Widerrufen ({revoked_dev_cnt})")
+        if hasattr(self, "adm_orphans_toggle"):
+            self.adm_orphans_toggle.set_label(f"Verwaiste Platzhalter ({orphan_cnt})")
+            self.adm_orphans_toggle.set_visible(orphan_cnt > 0 or bool(self._adm_show_orphans))
+        if hasattr(self, "adm_cleanup_orphans_btn"):
+            self.adm_cleanup_orphans_btn.set_label(f"Platzhalter bereinigen ({orphan_cnt})")
+            self.adm_cleanup_orphans_btn.set_visible(orphan_cnt > 0)
         if hasattr(self, "adm_grant_waiting_btn"):
             self.adm_grant_waiting_btn.set_visible(ready_waiting_cnt > 0)
             self.adm_grant_waiting_btn.set_label(
@@ -472,11 +529,16 @@ class AdminCockpitMixin:
                 else "Wartendes Gerät versorgen"
             )
 
+        orphan_hint = (
+            f" · {orphan_cnt} verwaiste Platzhalter ausgeblendet"
+            if orphan_cnt > 0 and not self._adm_show_orphans
+            else ""
+        )
         bound_hint = f" · 🎉 {len(newly_bound)} Einladung(en) neu zugeordnet!" if newly_bound else ""
         clock_hint = f" · Stand: {self._last_directory_loaded_clock}" if self._last_directory_loaded_clock else ""
         self.adm_devices_row.set_subtitle(
             GLib.markup_escape_text(
-                f"✅ {active_users} aktiv, {blocked_users} gesperrt/Quarantäne · {len(devs)} aktive Geräte ({ready_cnt} PSK-bereit, {with_key} mit Key v{kv}){bound_hint}{clock_hint}"
+                f"✅ {active_users} aktiv, {blocked_users} gesperrt/Quarantäne · {len(devs)} aktive Geräte ({ready_cnt} PSK-bereit, {with_key} mit Key v{kv}){orphan_hint}{bound_hint}{clock_hint}"
             )
         )
         self._refresh_start_live_ampel()
@@ -514,6 +576,7 @@ class AdminCockpitMixin:
             contacts,
             status_filter=self._adm_filter_status,
             query=self._adm_search_query,
+            show_orphans=bool(self._adm_show_orphans),
         )
         if not filtered_entries:
             no_match_grp = Adw.PreferencesGroup(title=GLib.markup_escape_text("Keine Treffer im Cockpit"))

@@ -2,7 +2,7 @@
 // @ANCHOR: TMA_BACKEND_API
 
 const TP_V1_CORS_ALLOW_HEADERS =
-  "Content-Type, Authorization, X-Telegram-Init-Data, X-Teleport-Session, X-Device-Id, X-TP-Device-Id, X-Device-Ts, X-Device-Sig, X-TP-User-Hash, X-Recovery-Pin-Token, X-Admin-Timestamp, X-Admin-Nonce, X-Admin-Sig, X-Admin-Signature, X-TP-Timestamp, X-TP-Signature, X-TP-Body-Sha256, X-Client-Timestamp, X-Health-Secret, X-Teleport-Health-Secret, If-None-Match, X-Idempotency-Key, X-TP-Idempotency-Key";
+  "Content-Type, Authorization, X-Telegram-Init-Data, X-Teleport-Session, X-TMA-Session, X-Device-Id, X-TP-Device-Id, X-Device-Ts, X-Device-Sig, X-TP-User-Hash, X-Recovery-Pin-Token, X-Admin-Timestamp, X-Admin-Nonce, X-Admin-Sig, X-Admin-Signature, X-TP-Timestamp, X-TP-Signature, X-TP-Body-Sha256, X-Client-Timestamp, X-Health-Secret, X-Teleport-Health-Secret, If-None-Match, X-Idempotency-Key, X-TP-Idempotency-Key";
 const TP_V1_CORS_EXPOSE_HEADERS = "Date, Retry-After, ETag";
 const TP_V1_BASE32_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
 const TP_V1_PAIRING_TTL_MS = 120 * 1000;
@@ -2061,6 +2061,512 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
       has_key_version_1: hasKeyVersion1,
       needs_bootstrap: needsBootstrap,
     });
+  }
+
+  // 4b. Atomic Zero-Trust Browser-to-Telegram Account Link (POST /api/v1/account/link-telegram)
+  // Requires BOTH:
+  //   (a) Valid Ed25519 TP_DEV_AUTH_V2 signature (with body SHA-256 + replay guard) of an active device on a br_... account
+  //   (b) Freshly verified Telegram initData OR authenticated non-br_ session (tp1s. or verified legacy web tma_session_token)
+  if (method === "POST" && pathname === "/api/v1/account/link-telegram") {
+    const linkRl = tpV1CheckIpRateLimit(request, "account_link_telegram", 15, 60000);
+    if (!linkRl.ok) {
+      return tpV1JsonResponse(
+        request,
+        url,
+        env,
+        { ok: false, error: "RATE_LIMITED", retry_after_ms: linkRl.retryAfterSec * 1000 },
+        429,
+        { "Retry-After": String(linkRl.retryAfterSec) }
+      );
+    }
+
+    const parsedBody = await tpV1ReadJsonBodyLimited(request);
+    if (!parsedBody.ok) {
+      return tpV1JsonResponse(
+        request,
+        url,
+        env,
+        { ok: false, error: parsedBody.error, max_bytes: parsedBody.maxBytes },
+        parsedBody.status
+      );
+    }
+    const body = parsedBody.body;
+
+    // Proof (a): Strict Ed25519 TP_DEV_AUTH_V2 headers (no V1 downgrade on mutating POST)
+    const deviceId = String(
+      request.headers.get("X-Device-Id") || request.headers.get("X-TP-Device-Id") || ""
+    ).trim();
+    const devSigRaw = String(
+      request.headers.get("X-TP-Signature") || request.headers.get("X-Device-Sig") || ""
+    ).trim();
+    const devTsRaw = String(
+      request.headers.get("X-TP-Timestamp") || request.headers.get("X-Device-Ts") || ""
+    ).trim();
+    const reqBodySha256Raw = String(request.headers.get("X-TP-Body-Sha256") || "")
+      .trim()
+      .toLowerCase();
+
+    if (
+      !deviceId ||
+      deviceId === "*" ||
+      !tpV1IsValidSafeId(deviceId) ||
+      !/^[A-Za-z0-9_-]{86}$/.test(devSigRaw) ||
+      !/^\d{10,16}$/.test(devTsRaw) ||
+      !/^[0-9a-f]{64}$/.test(reqBodySha256Raw)
+    ) {
+      return tpV1JsonResponse(
+        request,
+        url,
+        env,
+        { ok: false, error: "MISSING_OR_INVALID_DEVICE_AUTH_V2" },
+        401
+      );
+    }
+
+    const tsNum = Number(devTsRaw);
+    const tsMs = devTsRaw.length <= 11 ? tsNum * 1000 : tsNum;
+    const now = Date.now();
+    if (!Number.isFinite(tsMs) || Math.abs(now - tsMs) > 120 * 1000) {
+      return tpV1JsonResponse(
+        request,
+        url,
+        env,
+        { ok: false, error: "DEVICE_AUTH_TIMESTAMP_SKEW" },
+        401
+      );
+    }
+
+    const actualBodyHash = await tpV1ComputeRequestBodySha256Hex(request);
+    if (!actualBodyHash || !tpV1TimingSafeEqualStr(reqBodySha256Raw, actualBodyHash)) {
+      return tpV1JsonResponse(
+        request,
+        url,
+        env,
+        { ok: false, error: "DEVICE_AUTH_BODY_HASH_MISMATCH" },
+        401
+      );
+    }
+
+    const isBrUserHash = (uh) =>
+      typeof tpK2IsBrowserDerivedUserHash === "function"
+        ? tpK2IsBrowserDerivedUserHash(uh)
+        : /^br_[0-9a-f]{24,32}$/i.test(String(uh || "").trim());
+
+    // Proof (b): Fresh Telegram initData OR authenticated non-br_ session (tp1s. or verified web tma_session_token)
+    let tgUserHash = "";
+    let verifiedTelegramId = "";
+    let tgAuthSource = "";
+    const initDataRaw = String(
+      request.headers.get("X-Telegram-Init-Data") ||
+        body?.initData ||
+        body?.init_data ||
+        ""
+    ).trim();
+    const botToken = env?.AUTH_BOT_TOKEN || env?.BOT_TOKEN || env?.TELEGRAM_BOT_TOKEN || "";
+    if (initDataRaw && botToken) {
+      const verifiedTg =
+        typeof tpV14VerifyTelegramInitDataStrict === "function"
+          ? await tpV14VerifyTelegramInitDataStrict(initDataRaw, botToken)
+          : await tpV1VerifyTelegramInitData(initDataRaw, botToken, 300);
+      if (verifiedTg && verifiedTg.ok !== false && verifiedTg.telegramId) {
+        verifiedTelegramId = String(verifiedTg.telegramId);
+        tgUserHash = await tpV1ComputeUserHash(env, verifiedTelegramId);
+        tgAuthSource = "telegram_init_data";
+      }
+    }
+
+    if (!tgUserHash) {
+      const authHdr = String(request.headers.get("Authorization") || "").trim();
+      const bearerTok = authHdr.toLowerCase().startsWith("bearer ") ? authHdr.slice(7).trim() : "";
+      const candidateTp1s = String(
+        request.headers.get("X-Teleport-Session") ||
+          (bearerTok.startsWith("tp1s.") ? bearerTok : "") ||
+          body?.session_token ||
+          ""
+      ).trim();
+      if (candidateTp1s && candidateTp1s.startsWith("tp1s.")) {
+        const verifiedSess = await tpV1VerifyToken(env, "tp1s", candidateTp1s);
+        const sessUh = String(verifiedSess?.uh || "").trim();
+        if (
+          verifiedSess &&
+          !verifiedSess.guest &&
+          tpV1IsValidSafeId(sessUh) &&
+          !isBrUserHash(sessUh)
+        ) {
+          tgUserHash = sessUh;
+          tgAuthSource = "teleport_session";
+        }
+      }
+    }
+
+    if (!tgUserHash && typeof verifyTmaSessionToken === "function") {
+      const authHdr = String(request.headers.get("Authorization") || "").trim();
+      const bearerTok = authHdr.toLowerCase().startsWith("bearer ") ? authHdr.slice(7).trim() : "";
+      const webTok = String(
+        request.headers.get("X-TMA-Session") ||
+          body?.tma_session_token ||
+          body?.web_session_token ||
+          (!bearerTok.startsWith("tp1s.") ? bearerTok : "") ||
+          ""
+      ).trim();
+      if (webTok && !webTok.startsWith("tp1s.")) {
+        const verifiedWeb = await verifyTmaSessionToken(webTok, env);
+        if (verifiedWeb && /^\d{1,20}$/.test(String(verifiedWeb.telegramId || ""))) {
+          verifiedTelegramId = String(verifiedWeb.telegramId);
+          tgUserHash = await tpV1ComputeUserHash(env, verifiedTelegramId);
+          tgAuthSource = "tma_session_token";
+        }
+      }
+    }
+
+    if (!tgUserHash || !tpV1IsValidSafeId(tgUserHash) || isBrUserHash(tgUserHash)) {
+      return tpV1JsonResponse(
+        request,
+        url,
+        env,
+        { ok: false, error: "INVALID_TELEGRAM_AUTH" },
+        401
+      );
+    }
+
+    const rawDb = await tpV1GetReadyDb(env);
+    if (!rawDb) {
+      return tpV1JsonResponse(request, url, env, { ok: false, error: "D1_UNAVAILABLE" }, 503);
+    }
+    if (typeof tpV14EnsureAdditiveSchema === "function") {
+      await tpV14EnsureAdditiveSchema(rawDb);
+    }
+
+    // Check global device revocation before signature lookup
+    if (
+      typeof tpV14IsDeviceRevoked === "function" &&
+      (await tpV14IsDeviceRevoked(rawDb, deviceId))
+    ) {
+      return tpV1JsonResponse(
+        request,
+        url,
+        env,
+        { ok: false, error: "DEVICE_REVOKED", device_revoked: true },
+        403
+      );
+    }
+
+    if (typeof countD1Subrequest === "function") countD1Subrequest();
+    const devRow = await rawDb
+      .prepare(
+        "SELECT d.user_hash, d.device_id, d.device_pubkey_b64u, d.revoked_at, u.role AS user_role, u.status AS user_status, u.is_vip AS user_is_vip FROM user_devices d JOIN allowed_users u ON u.user_hash = d.user_hash WHERE d.device_id = ?1 ORDER BY (d.revoked_at IS NULL) DESC, d.created_at DESC LIMIT 1"
+      )
+      .bind(deviceId)
+      .first();
+
+    if (!devRow || !devRow.device_pubkey_b64u) {
+      return tpV1JsonResponse(request, url, env, { ok: false, error: "DEVICE_NOT_FOUND" }, 401);
+    }
+    if (devRow.revoked_at !== null) {
+      return tpV1JsonResponse(
+        request,
+        url,
+        env,
+        { ok: false, error: "DEVICE_REVOKED", device_revoked: true },
+        403
+      );
+    }
+
+    const sigPayloadV2 = `TP_DEV_AUTH_V2\nPOST\n${pathname}\n${deviceId}\n${devTsRaw}\n${reqBodySha256Raw}`;
+    const sigOk =
+      typeof tpV14VerifyEd25519StrictB64u === "function"
+        ? await tpV14VerifyEd25519StrictB64u(
+            String(devRow.device_pubkey_b64u),
+            sigPayloadV2,
+            devSigRaw
+          )
+        : false;
+    if (!sigOk) {
+      return tpV1JsonResponse(
+        request,
+        url,
+        env,
+        { ok: false, error: "INVALID_DEVICE_SIGNATURE" },
+        401
+      );
+    }
+
+    const replayKey = `${deviceId}:POST:${pathname}:${devSigRaw}`;
+    if (!tpV1CheckAndRememberDevSigReplay(replayKey, now)) {
+      return tpV1JsonResponse(
+        request,
+        url,
+        env,
+        { ok: false, error: "DEVICE_SIGNATURE_REPLAYED" },
+        409
+      );
+    }
+
+    const sourceStatus = String(devRow.user_status || "");
+    if (sourceStatus === "revoked") {
+      return tpV1JsonResponse(request, url, env, { ok: false, error: "USER_REVOKED" }, 403);
+    }
+    if (sourceStatus === "shadow_quarantine") {
+      return tpV1JsonResponse(
+        request,
+        url,
+        env,
+        { ok: false, error: "ACCOUNT_RESTRICTED" },
+        403
+      );
+    }
+
+    const brUserHash = String(devRow.user_hash || "").trim();
+    if (brUserHash === tgUserHash) {
+      const expiresAt = now + TP_V1_SESSION_TTL_MS;
+      const effectiveRole = String(devRow.user_role || "member");
+      const sessionToken = await tpV1SignToken(env, "tp1s", {
+        uh: tgUserHash,
+        role: effectiveRole,
+        vip: Number(devRow.user_is_vip || 0) === 1 || effectiveRole === "admin" || effectiveRole === "trusted" ? 1 : 0,
+        did: deviceId,
+        tma: 1,
+        exp: expiresAt,
+      });
+      return tpV1JsonResponse(
+        request,
+        url,
+        env,
+        {
+          ok: true,
+          linked: false,
+          already_linked: true,
+          previous_user_hash: brUserHash,
+          user_hash: tgUserHash,
+          role: effectiveRole,
+          device_id: deviceId,
+          auth_source: tgAuthSource,
+          session_token: sessionToken,
+          expires_at: expiresAt,
+        },
+        200,
+        { "Cache-Control": "private, no-store" }
+      );
+    }
+
+    if (!isBrUserHash(brUserHash)) {
+      return tpV1JsonResponse(
+        request,
+        url,
+        env,
+        { ok: false, error: "SOURCE_NOT_BROWSER_ACCOUNT" },
+        409
+      );
+    }
+
+    if (typeof countD1Subrequest === "function") countD1Subrequest();
+    const targetUserRow = await rawDb
+      .prepare("SELECT user_hash, role, status, is_vip FROM allowed_users WHERE user_hash = ?1 LIMIT 1")
+      .bind(tgUserHash)
+      .first();
+    if (targetUserRow && String(targetUserRow.status || "") === "revoked") {
+      return tpV1JsonResponse(request, url, env, { ok: false, error: "USER_REVOKED" }, 403);
+    }
+    if (targetUserRow && String(targetUserRow.status || "") === "shadow_quarantine") {
+      return tpV1JsonResponse(
+        request,
+        url,
+        env,
+        { ok: false, error: "ACCOUNT_RESTRICTED" },
+        403
+      );
+    }
+
+    const adminIdSet =
+      typeof getConfiguredAdminIdSet === "function"
+        ? getConfiguredAdminIdSet(env)
+        : new Set(
+            [env?.ADMIN_IDS, env?.ADMIN_ID, env?.TELEGRAM_ADMIN_IDS, env?.TELEGRAM_ADMIN_ID, env?.OWNER_ID]
+              .filter((v) => v != null)
+              .flatMap((v) => String(v).replace(/[\[\]"']/g, " ").split(/[\s,;]+/))
+              .map((s) => s.trim())
+              .filter(Boolean)
+          );
+    const isConfiguredAdmin = Boolean(verifiedTelegramId && adminIdSet.has(verifiedTelegramId));
+    const targetRoleExisting = String(targetUserRow?.role || "");
+    const sourceRole = String(devRow.user_role || "member");
+    const effectiveRole =
+      targetRoleExisting === "admin" || sourceRole === "admin" || isConfiguredAdmin
+        ? "admin"
+        : targetRoleExisting === "trusted" || sourceRole === "trusted"
+          ? "trusted"
+          : targetRoleExisting || sourceRole || "member";
+    const effectiveIsVip =
+      Number(targetUserRow?.is_vip || 0) === 1 ||
+      Number(devRow.user_is_vip || 0) === 1 ||
+      effectiveRole === "admin" ||
+      effectiveRole === "trusted"
+        ? 1
+        : 0;
+
+    // Enforce 4-device limit before and inside atomic D1 batch
+    if (typeof countD1Subrequest === "function") countD1Subrequest();
+    const quotaRow = await rawDb
+      .prepare(
+        "SELECT (SELECT COUNT(1) FROM user_devices WHERE user_hash = ?1 AND revoked_at IS NULL) AS target_active, (SELECT COUNT(1) FROM user_devices WHERE user_hash = ?2 AND revoked_at IS NULL AND device_id NOT IN (SELECT device_id FROM user_devices WHERE user_hash = ?1 AND revoked_at IS NULL)) AS incoming_active"
+      )
+      .bind(tgUserHash, brUserHash)
+      .first();
+    const targetActiveCnt = Number(quotaRow?.target_active || 0);
+    const incomingActiveCnt = Number(quotaRow?.incoming_active || 0);
+    if (targetActiveCnt + incomingActiveCnt > TP_V1_MAX_ACTIVE_DEVICES) {
+      return tpV1JsonResponse(
+        request,
+        url,
+        env,
+        {
+          ok: false,
+          error: "MAX_ACTIVE_DEVICES_REACHED",
+          max_active_devices: TP_V1_MAX_ACTIVE_DEVICES,
+          current_active_devices: targetActiveCnt,
+          incoming_active_devices: incomingActiveCnt,
+        },
+        403
+      );
+    }
+
+    // Single atomic DB.batch([...]): ensure target allowed_users (preserving admin role),
+    // migrate user_devices + key_envelopes + club_cards + welcome_envelopes target_user_hash,
+    // and delete empty br_ placeholder from allowed_users.
+    const linkTx = await tpV1RunD1BatchWithRetry(rawDb, [
+      rawDb
+        .prepare(
+          "INSERT INTO allowed_users (user_hash, role, status, is_vip, created_at, updated_at) SELECT ?1, ?2, 'active', ?3, ?4, ?4 WHERE EXISTS (SELECT 1 FROM allowed_users WHERE user_hash = ?5 AND status = 'active') AND EXISTS (SELECT 1 FROM user_devices WHERE user_hash = ?5 AND device_id = ?6 AND revoked_at IS NULL) AND NOT EXISTS (SELECT 1 FROM device_revocations WHERE device_id = ?6) AND NOT EXISTS (SELECT 1 FROM allowed_users WHERE user_hash = ?1 AND status IN ('revoked', 'shadow_quarantine')) AND ((SELECT COUNT(1) FROM user_devices WHERE user_hash = ?1 AND revoked_at IS NULL) + (SELECT COUNT(1) FROM user_devices WHERE user_hash = ?5 AND revoked_at IS NULL AND device_id NOT IN (SELECT device_id FROM user_devices WHERE user_hash = ?1 AND revoked_at IS NULL))) <= ?7 ON CONFLICT(user_hash) DO UPDATE SET role = CASE WHEN allowed_users.role = 'admin' OR excluded.role = 'admin' THEN 'admin' WHEN allowed_users.role = 'trusted' OR excluded.role = 'trusted' THEN 'trusted' ELSE allowed_users.role END, is_vip = CASE WHEN allowed_users.status IN ('revoked', 'shadow_quarantine') THEN 0 WHEN allowed_users.is_vip = 1 OR excluded.is_vip = 1 THEN 1 ELSE allowed_users.is_vip END, updated_at = excluded.updated_at WHERE allowed_users.status NOT IN ('revoked', 'shadow_quarantine')"
+        )
+        .bind(
+          tgUserHash,
+          effectiveRole,
+          effectiveIsVip,
+          now,
+          brUserHash,
+          deviceId,
+          TP_V1_MAX_ACTIVE_DEVICES
+        ),
+      rawDb
+        .prepare(
+          "UPDATE user_devices SET user_hash = ?1, last_seen_at = CASE WHEN device_id = ?3 THEN ?4 ELSE last_seen_at END WHERE user_hash = ?2 AND EXISTS (SELECT 1 FROM allowed_users WHERE user_hash = ?1 AND status = 'active') AND EXISTS (SELECT 1 FROM allowed_users WHERE user_hash = ?2 AND status = 'active') AND EXISTS (SELECT 1 FROM user_devices WHERE user_hash = ?2 AND device_id = ?3 AND revoked_at IS NULL) AND NOT EXISTS (SELECT 1 FROM device_revocations WHERE device_id = ?3) AND ((SELECT COUNT(1) FROM user_devices WHERE user_hash = ?1 AND revoked_at IS NULL) + (SELECT COUNT(1) FROM user_devices WHERE user_hash = ?2 AND revoked_at IS NULL AND device_id NOT IN (SELECT device_id FROM user_devices WHERE user_hash = ?1 AND revoked_at IS NULL))) <= ?5"
+        )
+        .bind(tgUserHash, brUserHash, deviceId, now, TP_V1_MAX_ACTIVE_DEVICES),
+      rawDb
+        .prepare(
+          "INSERT INTO key_envelopes (user_hash, device_id, key_version, status, wrapped_app_key_b64u, updated_at, created_at) SELECT ?1, k.device_id, k.key_version, k.status, k.wrapped_app_key_b64u, ?3, k.created_at FROM key_envelopes k WHERE k.user_hash = ?2 AND EXISTS (SELECT 1 FROM user_devices WHERE user_hash = ?1 AND device_id = ?4 AND revoked_at IS NULL) ON CONFLICT(user_hash, device_id, key_version) DO UPDATE SET status = excluded.status, wrapped_app_key_b64u = excluded.wrapped_app_key_b64u, updated_at = excluded.updated_at"
+        )
+        .bind(tgUserHash, brUserHash, now, deviceId),
+      rawDb
+        .prepare(
+          "DELETE FROM key_envelopes WHERE user_hash = ?2 AND EXISTS (SELECT 1 FROM user_devices WHERE user_hash = ?1 AND device_id = ?3 AND revoked_at IS NULL)"
+        )
+        .bind(tgUserHash, brUserHash, deviceId),
+      rawDb
+        .prepare(
+          "UPDATE club_cards SET user_hash = ?1 WHERE user_hash = ?2 AND EXISTS (SELECT 1 FROM allowed_users WHERE user_hash = ?1 AND status = 'active') AND EXISTS (SELECT 1 FROM user_devices WHERE user_hash = ?1 AND device_id = ?3 AND revoked_at IS NULL)"
+        )
+        .bind(tgUserHash, brUserHash, deviceId),
+      rawDb
+        .prepare(
+          "UPDATE welcome_envelopes SET target_user_hash = ?1 WHERE target_user_hash = ?2 AND EXISTS (SELECT 1 FROM user_devices WHERE user_hash = ?1 AND device_id = ?3 AND revoked_at IS NULL)"
+        )
+        .bind(tgUserHash, brUserHash, deviceId),
+      rawDb
+        .prepare(
+          "DELETE FROM allowed_users WHERE user_hash = ?1 AND user_hash LIKE 'br_%' AND role != 'admin' AND NOT EXISTS (SELECT 1 FROM user_devices WHERE user_hash = ?1) AND NOT EXISTS (SELECT 1 FROM club_cards WHERE user_hash = ?1)"
+        )
+        .bind(brUserHash),
+    ]);
+
+    const migratedDevices = Number(linkTx?.[1]?.meta?.changes ?? 0);
+    if (migratedDevices < 1) {
+      if (typeof countD1Subrequest === "function") countD1Subrequest();
+      const diag = await rawDb
+        .prepare(
+          "SELECT (SELECT status FROM allowed_users WHERE user_hash = ?1 LIMIT 1) AS tgt_status, (SELECT status FROM allowed_users WHERE user_hash = ?2 LIMIT 1) AS src_status, (SELECT COUNT(1) FROM user_devices WHERE user_hash = ?1 AND revoked_at IS NULL) AS tgt_cnt, (SELECT COUNT(1) FROM user_devices WHERE user_hash = ?2 AND revoked_at IS NULL) AS src_cnt"
+        )
+        .bind(tgUserHash, brUserHash)
+        .first();
+      if (String(diag?.tgt_status || "") === "revoked" || String(diag?.src_status || "") === "revoked") {
+        return tpV1JsonResponse(request, url, env, { ok: false, error: "USER_REVOKED" }, 403);
+      }
+      if (
+        String(diag?.tgt_status || "") === "shadow_quarantine" ||
+        String(diag?.src_status || "") === "shadow_quarantine"
+      ) {
+        return tpV1JsonResponse(
+          request,
+          url,
+          env,
+          { ok: false, error: "ACCOUNT_RESTRICTED" },
+          403
+        );
+      }
+      if (Number(diag?.tgt_cnt || 0) + Number(diag?.src_cnt || 0) > TP_V1_MAX_ACTIVE_DEVICES) {
+        return tpV1JsonResponse(
+          request,
+          url,
+          env,
+          {
+            ok: false,
+            error: "MAX_ACTIVE_DEVICES_REACHED",
+            max_active_devices: TP_V1_MAX_ACTIVE_DEVICES,
+          },
+          403
+        );
+      }
+      return tpV1JsonResponse(
+        request,
+        url,
+        env,
+        { ok: false, error: "ACCOUNT_LINK_CONFLICT" },
+        409
+      );
+    }
+
+    const migratedEnvelopes = Number(linkTx?.[2]?.meta?.changes ?? 0);
+    const migratedClubCards = Number(linkTx?.[4]?.meta?.changes ?? 0);
+    const brAccountDeleted = Number(linkTx?.[6]?.meta?.changes ?? 0) > 0;
+
+    if (typeof tpV1InvalidateCatalogKeyVipCache === "function") {
+      tpV1InvalidateCatalogKeyVipCache(rawDb, brUserHash);
+      tpV1InvalidateCatalogKeyVipCache(rawDb, tgUserHash);
+    }
+
+    const expiresAt = now + TP_V1_SESSION_TTL_MS;
+    const sessionToken = await tpV1SignToken(env, "tp1s", {
+      uh: tgUserHash,
+      role: effectiveRole,
+      vip: effectiveIsVip,
+      did: deviceId,
+      tma: 1,
+      exp: expiresAt,
+    });
+
+    return tpV1JsonResponse(
+      request,
+      url,
+      env,
+      {
+        ok: true,
+        linked: true,
+        previous_user_hash: brUserHash,
+        user_hash: tgUserHash,
+        role: effectiveRole,
+        is_vip: effectiveIsVip === 1,
+        device_id: deviceId,
+        auth_source: tgAuthSource,
+        session_token: sessionToken,
+        expires_at: expiresAt,
+        migrated_devices: migratedDevices,
+        migrated_envelopes: migratedEnvelopes,
+        migrated_club_cards: migratedClubCards,
+        br_account_deleted: brAccountDeleted,
+      },
+      200,
+      { "Cache-Control": "private, no-store" }
+    );
   }
 
   // 5. Day-0 First-Device & Admin Bootstrap (POST /api/v1/auth/bootstrap-device)
