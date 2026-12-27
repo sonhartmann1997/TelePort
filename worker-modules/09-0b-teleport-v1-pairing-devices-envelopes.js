@@ -444,6 +444,11 @@
         .bind(caller.user_hash, targetDeviceId, now),
       rawDb
         .prepare(
+          "UPDATE guest_passes SET is_revoked = 1, wrapped_readonly_app_key_b64u = '' WHERE owner_user_hash = ?1 AND device_id = ?2 AND is_revoked = 0 AND EXISTS (SELECT 1 FROM user_devices WHERE user_hash = ?1 AND device_id = ?2 AND revoked_at = ?3)"
+        )
+        .bind(caller.user_hash, targetDeviceId, now),
+      rawDb
+        .prepare(
           "INSERT OR IGNORE INTO device_revocations (device_id, user_hash, revoked_by_seq, revoked_at) SELECT ?2, ?1, COALESCE((SELECT MAX(revoked_by_seq) FROM device_revocations), 0) + 1, ?3 WHERE EXISTS (SELECT 1 FROM user_devices WHERE user_hash = ?1 AND device_id = ?2 AND revoked_at = ?3)"
         )
         .bind(caller.user_hash, targetDeviceId, now),
@@ -1022,6 +1027,11 @@
           .bind(userHash, deviceId),
         rawDb
           .prepare(
+            "UPDATE guest_passes SET is_revoked = 1, wrapped_readonly_app_key_b64u = '' WHERE owner_user_hash = ?1 AND device_id = ?2"
+          )
+          .bind(userHash, deviceId),
+        rawDb
+          .prepare(
             "INSERT OR IGNORE INTO device_revocations (device_id, user_hash, revoked_by_seq, revoked_at) VALUES (?1, ?2, COALESCE((SELECT MAX(revoked_by_seq) FROM device_revocations), 0) + 1, ?3)"
           )
           .bind(deviceId, userHash, now),
@@ -1338,12 +1348,12 @@
         stFilter === "all"
           ? await rawDb
               .prepare(
-                "SELECT job_id, source_channel_id, source_msg_id, target_channel_id, media_id, status, fail_count, last_error, created_at, updated_at FROM replication_jobs ORDER BY created_at DESC LIMIT 100"
+                "SELECT job_id, source_channel_id, source_msg_id, target_channel_id, media_id, replicated_msg_id, status, fail_count, last_error, created_at, updated_at FROM replication_jobs ORDER BY created_at DESC LIMIT 100"
               )
               .all()
           : await rawDb
               .prepare(
-                "SELECT job_id, source_channel_id, source_msg_id, target_channel_id, media_id, status, fail_count, last_error, created_at, updated_at FROM replication_jobs WHERE status = ?1 ORDER BY created_at ASC LIMIT 100"
+                "SELECT job_id, source_channel_id, source_msg_id, target_channel_id, media_id, replicated_msg_id, status, fail_count, last_error, created_at, updated_at FROM replication_jobs WHERE status = ?1 ORDER BY created_at ASC LIMIT 100"
               )
               .bind(stFilter)
               .all();
@@ -1870,7 +1880,7 @@
       delivery_bots: ["bot_id", "bot_username", "zone", "mode", "encrypted_token_b64u", "peer_origin", "accessible_channels_json", "is_active", "health_status", "flood_until", "fail_count", "last_used_at", "created_at", "updated_at"],
       curator_key_envelopes: ["user_hash", "device_id", "wrapped_ingest_priv_b64u", "created_at", "updated_at"],
       mirror_proposals: ["proposal_id", "submitter_user_hash", "submitter_device_id", "submitter_role", "kind", "media_id", "season", "episode", "encrypted_proposal_b64u", "device_sig_b64u", "status", "created_at", "updated_at"],
-      replication_jobs: ["job_id", "source_channel_id", "source_msg_id", "target_channel_id", "media_id", "status", "fail_count", "last_error", "created_at", "updated_at"],
+      replication_jobs: ["job_id", "source_channel_id", "source_msg_id", "target_channel_id", "media_id", "replicated_msg_id", "status", "fail_count", "last_error", "created_at", "updated_at"],
       invite_tokens: ["token_hash", "label", "max_uses", "used_count", "is_revoked", "expires_at", "created_at"],
       welcome_envelopes: ["invite_id", "claim_token_hash_b64u", "envelope_b64u", "role", "device_tier", "label_hint_enc", "target_user_hash", "strict_target", "claimed_by_device_id", "claim_lock_until_ms", "failed_attempts", "expires_at_ms", "created_at_ms", "status"],
       recovery_vaults: ["user_hash", "part_a_b64u", "vault_envelope_b64u", "escrow_user_key_b64u", "pin_token_hash_b64u", "pin_failed_attempts", "updated_at_ms"],

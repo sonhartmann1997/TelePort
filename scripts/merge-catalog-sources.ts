@@ -244,9 +244,55 @@ export async function mergeCatalogFiles(opts: MergeCatalogOptions): Promise<Merg
         }
 
         if (srcRow.isDeleted === 1) continue;
-        const rawArr = Array.isArray((srcRow.sourcesPayload as { sources?: unknown[] }).sources)
-          ? ((srcRow.sourcesPayload as { sources?: unknown[] }).sources as unknown[])
-          : [];
+        const payloadObj = srcRow.sourcesPayload as {
+          sources?: unknown;
+          packed_episodes?: Record<string, unknown>;
+        };
+        const packed = payloadObj?.packed_episodes;
+        if (packed && typeof packed === 'object' && !Array.isArray(packed)) {
+          for (const [epKeyRaw, epVal] of Object.entries(packed)) {
+            const epNum = Math.floor(Number(epKeyRaw));
+            if (!Number.isFinite(epNum) || epNum <= 0 || !Array.isArray(epVal)) continue;
+            const epBucketKey = `${srcRow.mediaId}::${srcRow.season}::${epNum}`;
+            let epBucket = sourcesMap.get(epBucketKey);
+            if (!epBucket) {
+              epBucket = {
+                media_id: srcRow.mediaId,
+                tmdb_id: srcRow.tmdbId,
+                season: srcRow.season,
+                episode: epNum,
+                updated_at: srcTs,
+                is_deleted: 0,
+                deleted_at: 0,
+                max_tombstone_at: 0,
+                sourcesByKey: new Map(),
+              };
+              sourcesMap.set(epBucketKey, epBucket);
+            } else if (srcTs < epBucket.max_tombstone_at) {
+              continue;
+            } else if (srcTs >= epBucket.updated_at) {
+              epBucket.tmdb_id = srcRow.tmdbId;
+              epBucket.updated_at = srcTs;
+              epBucket.is_deleted = 0;
+            }
+            for (let i = 0; i < epVal.length; i++) {
+              const item = epVal[i];
+              const dk = sourceDedupeKey(item, i);
+              const prev = epBucket.sourcesByKey.get(dk);
+              if (prev) {
+                deduplicatedSources++;
+                if (srcTs > prev.ts) {
+                  prev.ts = srcTs;
+                  prev.item = item;
+                }
+                continue;
+              }
+              epBucket.sourcesByKey.set(dk, { ts: srcTs, item });
+            }
+          }
+          continue;
+        }
+        const rawArr = Array.isArray(payloadObj?.sources) ? payloadObj.sources : [];
         for (let i = 0; i < rawArr.length; i++) {
           const item = rawArr[i];
           const dk = sourceDedupeKey(item, i);

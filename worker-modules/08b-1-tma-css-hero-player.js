@@ -1512,7 +1512,8 @@
       .card-poster-wrap img.lazy-cover-img.is-loaded {
         opacity: 1;
       }
-      .card-poster-wrap img.is-poster-broken {
+      .card-poster-wrap img.is-poster-broken,
+      .card-poster-wrap img.lazy-cover-img:not([src]) {
         opacity: 0 !important;
       }
       .card-poster-wrap.has-poster-fallback {

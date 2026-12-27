@@ -587,7 +587,7 @@
           setResetFeedback("✅ Alles lokal zurückgesetzt — lade TelePort sauber neu…");
           setTimeout(() => {
             const curPath = String(window.location.pathname || "/");
-            const basePath = curPath.startsWith("/app") ? "/app" : "/";
+            const basePath = curPath.startsWith("/shell/") ? curPath : (curPath.startsWith("/app") ? "/app" : "/");
             // Einzigartiger Query-Parameter erzwingt einen echten Voll-Reload (verhindert Same-Document-Hash-No-Op in Browser/WebView)
             const nextUrl = window.location.origin + basePath + "?tp_reset=" + Date.now();
             try {

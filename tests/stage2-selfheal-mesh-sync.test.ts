@@ -361,6 +361,32 @@ async function runTests() {
     assert.equal(copyMessageCalls.length, 1);
     assert.equal(copyMessageCalls[0].caption, '');
     assert.equal(copyMessageCalls[0].chat_id, '-1002222222222');
+
+    // Verify replicated_msg_id is durably persisted in D1 and returned by admin jobs API
+    const persistedJob = sqlite
+      .prepare('SELECT status, replicated_msg_id, last_error FROM replication_jobs WHERE job_id = ?')
+      .get(healJson.job_id) as { status: string; replicated_msg_id: number; last_error: string };
+    assert.equal(persistedJob.status, 'done');
+    assert.equal(persistedJob.replicated_msg_id, 7711);
+    assert.equal(persistedJob.last_error, '');
+
+    const jobsH = await signAdminHeaders('GET', '/api/v1/admin/replication/jobs?status=done', '', adminKp.privateKey);
+    const jobsRes = await worker.fetch(
+      new Request('https://teleport.example.test/api/v1/admin/replication/jobs?status=done', {
+        method: 'GET',
+        headers: jobsH,
+      }),
+      env,
+      ctx
+    );
+    assert.equal(jobsRes.status, 200);
+    const jobsJson = (await jobsRes.json()) as {
+      ok: boolean;
+      jobs: Array<{ job_id: string; replicated_msg_id: number }>;
+    };
+    assert.equal(jobsJson.jobs.length, 1);
+    assert.equal(jobsJson.jobs[0].job_id, healJson.job_id);
+    assert.equal(jobsJson.jobs[0].replicated_msg_id, 7711);
     console.log('[PASS] 3. Self-Heal replication_jobs + paced copyMessage verified');
 
     // 4. Vault export-page includes replication_jobs
@@ -379,10 +405,13 @@ async function runTests() {
       ctx
     );
     assert.equal(expRes.status, 200);
-    const expJson = (await expRes.json()) as { rows: Array<{ job_id: string; status: string }> };
+    const expJson = (await expRes.json()) as {
+      rows: Array<{ job_id: string; status: string; replicated_msg_id: number }>;
+    };
     assert.equal(expJson.rows.length, 1);
     assert.equal(expJson.rows[0].job_id, healJson.job_id);
     assert.equal(expJson.rows[0].status, 'done');
+    assert.equal(expJson.rows[0].replicated_msg_id, 7711);
     console.log('[PASS] 4. Vault export-page for replication_jobs verified');
 
     // 5. Anti-Ban FloodWait guard: 429 on 1st peer aborts immediately before 2nd peer

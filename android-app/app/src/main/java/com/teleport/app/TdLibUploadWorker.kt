@@ -112,8 +112,23 @@ class TdLibUploadWorker(
 
         internal val sharedRateLimiter = TdLibSinglePassUploader.TokenBucketRateLimiter(0)
 
+        private val activeUploadCount = AtomicInteger(0)
         private val _liveProgressFlow = MutableStateFlow<TdLibSinglePassUploader.UploadProgressStatus?>(null)
         val liveProgressFlow: StateFlow<TdLibSinglePassUploader.UploadProgressStatus?> = _liveProgressFlow.asStateFlow()
+
+        fun isUploadActive(): Boolean = activeUploadCount.get() > 0
+
+        internal fun markUploadStarted() {
+            activeUploadCount.incrementAndGet()
+        }
+
+        internal fun markUploadFinished() {
+            val remaining = activeUploadCount.decrementAndGet()
+            if (remaining <= 0) {
+                activeUploadCount.compareAndSet(remaining, 0)
+                _liveProgressFlow.value = null
+            }
+        }
 
         internal fun publishLiveProgress(status: TdLibSinglePassUploader.UploadProgressStatus?) {
             _liveProgressFlow.value = status
@@ -210,6 +225,7 @@ class TdLibUploadWorker(
                 .setInputData(inputData)
                 .setExpedited(OutOfQuotaPolicy.RUN_AS_NON_EXPEDITED_WORK_REQUEST)
                 .addTag("tdlib_upload_$cleanJobId")
+                .addTag("tp_tdlib_upload")
                 .build()
 
             WorkManager.getInstance(appCtx).enqueueUniqueWork(
@@ -424,6 +440,7 @@ class TdLibUploadWorker(
         }
 
         val (wakeLock, wifiLock) = acquireUploadWakeAndWifiLocks(applicationContext, spec.jobId)
+        markUploadStarted()
 
         return try {
             var lastForegroundUpdateMs = 0L
@@ -541,6 +558,7 @@ class TdLibUploadWorker(
                 }
             }
         } finally {
+            markUploadFinished()
             releaseWakeAndWifiLocks(wakeLock, wifiLock)
         }
     }
@@ -611,6 +629,7 @@ class TeleportUploadForegroundService : Service() {
 
         activeJob?.cancel()
         activeJob = serviceScope.launch {
+            TdLibUploadWorker.markUploadStarted()
             try {
                 val uploader = TdLibSinglePassUploader(this@TeleportUploadForegroundService)
                 val existingCp = uploader.loadEncryptedCheckpoint(jobId)
@@ -665,6 +684,7 @@ class TeleportUploadForegroundService : Service() {
             } catch (_e: Exception) {
                 // Checkpoint remains safely encrypted in noBackupFilesDir
             } finally {
+                TdLibUploadWorker.markUploadFinished()
                 if (!isStoppingOnTimeout.get() && activeStartId.get() == startId) {
                     stopForegroundAndSelf(startId)
                 }

@@ -72,6 +72,43 @@ class TeleportOfflineShellManager(
 
     private val appContext = context.applicationContext
     private val fileLock = Any()
+    @Volatile
+    private var forceBuiltinOfflineGuiMode: Boolean = false
+    private val bundledAssetExistsCache = java.util.concurrent.ConcurrentHashMap<String, Boolean>()
+
+    fun setForceBuiltinOfflineGui(forceBuiltin: Boolean) {
+        forceBuiltinOfflineGuiMode = forceBuiltin
+    }
+
+    private fun hasBundledTmaAsset(assetName: String): Boolean {
+        if (!assetName.startsWith("tma-") || assetName.startsWith("tma-vault")) return false
+        if (assetName.contains('/') || assetName.contains('\\') || assetName.contains("..")) return false
+        return bundledAssetExistsCache.getOrPut(assetName) {
+            try {
+                appContext.assets.open(assetName).use { true }
+            } catch (_e: Exception) {
+                false
+            }
+        }
+    }
+
+    private fun readBundledKinoShellHtmlOrNull(configuredServerOrigin: String?): String? {
+        return try {
+            val raw = appContext.assets.open("shell/index.html").use { input ->
+                input.readBytes().toString(Charsets.UTF_8)
+            }
+            if (raw.length < 64 || !raw.contains("<html", ignoreCase = true)) return null
+            val effectiveOrigin = resolveEffectiveSecureOrigin(configuredServerOrigin)
+            val safeOrigin = if (effectiveOrigin.matches(Regex("^https://[A-Za-z0-9._:-]+$"))) {
+                effectiveOrigin
+            } else {
+                DEFAULT_OFFLINE_HTTPS_ORIGIN
+            }
+            raw.replace("__TP_WORKER_ORIGIN__", safeOrigin)
+        } catch (_e: Exception) {
+            null
+        }
+    }
 
     fun resolveEffectiveSecureOrigin(configuredServerOrigin: String?): String {
         return ServerConfigStore.extractOrigin(configuredServerOrigin) ?: DEFAULT_OFFLINE_HTTPS_ORIGIN
@@ -98,7 +135,11 @@ class TeleportOfflineShellManager(
             val target = File(dir, MIRRORED_INDEX_FILE)
             if (forceBuiltinOfflineGui || !target.exists() || target.length() < 64L) {
                 val baseOrigin = resolveEffectiveSecureOrigin(configuredServerOrigin)
-                val html = buildEmbeddedOfflineCinemaGuiHtml(baseOrigin)
+                val html = if (forceBuiltinOfflineGui) {
+                    buildEmbeddedOfflineCinemaGuiHtml(baseOrigin)
+                } else {
+                    readBundledKinoShellHtmlOrNull(baseOrigin) ?: buildEmbeddedOfflineCinemaGuiHtml(baseOrigin)
+                }
                 val tmp = File(dir, "$MIRRORED_INDEX_FILE.tmp")
                 try {
                     TeleportKeystoreVault.atomicWriteBytes(
@@ -269,6 +310,46 @@ class TeleportOfflineShellManager(
                 bytes = "window.TelePortVault={};window.ensureTelePortVaultLoaded=function(){return Promise.resolve(false);};"
                     .toByteArray(Charsets.UTF_8)
             )
+        }
+
+        // 2b. Serve bundled, signed local Kino UI shell directly from APK assets (Option A — zero remote HTML)
+        if (request.isForMainFrame && isLocalAssetOrigin && path == "/shell/index.html") {
+            val html = if (forceBuiltinOfflineGuiMode) {
+                buildEmbeddedOfflineCinemaGuiHtml(effectiveOrigin)
+            } else {
+                readBundledKinoShellHtmlOrNull(configuredServerOrigin)
+                    ?: getMirroredHtmlShellOrNull()
+                    ?: buildEmbeddedOfflineCinemaGuiHtml(effectiveOrigin)
+            }
+            val safeOriginCsp = if (effectiveOrigin != DEFAULT_OFFLINE_HTTPS_ORIGIN &&
+                effectiveOrigin.matches(Regex("^https://[A-Za-z0-9._:-]+$"))
+            ) {
+                " $effectiveOrigin"
+            } else {
+                ""
+            }
+            return WebResourceResponse(
+                "text/html",
+                "UTF-8",
+                200,
+                "OK",
+                mapOf(
+                    "Cache-Control" to "no-store",
+                    "X-Content-Type-Options" to "nosniff",
+                    "Referrer-Policy" to "no-referrer",
+                    "Content-Security-Policy" to
+                        "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; worker-src 'self' blob:; media-src 'self' blob:; img-src 'self' data: blob: https://image.tmdb.org https://i.ytimg.com https://img.youtube.com; connect-src 'self'$safeOriginCsp https://api.themoviedb.org; frame-src 'self' https://www.youtube.com https://www.youtube-nocookie.com; object-src 'none'; base-uri 'self'"
+                ),
+                ByteArrayInputStream(html.toByteArray(Charsets.UTF_8))
+            )
+        }
+
+        // 2c. Serve bundled APK /assets/tma-* directly via WebViewAssetLoader (never hit network or stale disk cache)
+        if (isLocalAssetOrigin && path.startsWith("/assets/")) {
+            val assetName = sanitizeAssetFileName(path)
+            if (assetName != null && hasBundledTmaAsset(assetName)) {
+                return null
+            }
         }
 
         // 3. Strict Cache-First for content-hashed `/assets/*` (`readMirroredAssetOrNull` before network!)

@@ -710,18 +710,23 @@ class VipKeysMixin:
         if 0 <= sel_idx < len(choices):
             target_uh, act_dev_choices, _ = choices[sel_idx]
 
-        user_changed = target_uh != getattr(self, "_live_pairing_last_user_uh", None)
-        self._live_pairing_last_user_uh = target_uh
-        self._live_pairing_replace_devices = list(act_dev_choices)
+        ticket_info = (getattr(self, "_active_live_pairing_ticket", None) or {}).get("ticket") or {}
+        ticket_did = str(ticket_info.get("device_id") or "").strip()
+        replaceable_choices = [
+            (did, lbl) for did, lbl in act_dev_choices if not ticket_did or did != ticket_did
+        ]
+        user_changed = (target_uh, ticket_did) != getattr(self, "_live_pairing_last_user_uh", None)
+        self._live_pairing_last_user_uh = (target_uh, ticket_did)
+        self._live_pairing_replace_devices = list(replaceable_choices)
 
-        has_replaceable = bool(target_uh and act_dev_choices)
+        has_replaceable = bool(target_uh and replaceable_choices)
         at_device_quota = bool(target_uh and len(act_dev_choices) >= 4)
 
         if hasattr(self, "vip_live_replace_combo") and user_changed:
-            if act_dev_choices:
-                self.vip_live_replace_model = Gtk.StringList.new([lbl for _, lbl in act_dev_choices])
+            if replaceable_choices:
+                self.vip_live_replace_model = Gtk.StringList.new([lbl for _, lbl in replaceable_choices])
             else:
-                self.vip_live_replace_model = Gtk.StringList.new(["Kein aktives Altgerät vorhanden"])
+                self.vip_live_replace_model = Gtk.StringList.new(["Kein anderes Altgerät zum Ersetzen"])
             self.vip_live_replace_combo.set_model(self.vip_live_replace_model)
             self.vip_live_replace_combo.set_selected(0)
 
@@ -901,13 +906,17 @@ class VipKeysMixin:
 
         selected_replace_did = ""
         selected_replace_lbl = ""
-        replace_old = bool(self.vip_live_replace_chk.get_active()) and bool(act_dev_choices)
+        ticket_did = str(ticket.get("device_id") or "").strip()
+        replaceable_choices = [
+            (did, lbl) for did, lbl in act_dev_choices if not ticket_did or did != ticket_did
+        ]
+        replace_old = bool(self.vip_live_replace_chk.get_active()) and bool(replaceable_choices)
         if replace_old:
             rep_idx = int(self.vip_live_replace_combo.get_selected()) if hasattr(self, "vip_live_replace_combo") else 0
-            if 0 <= rep_idx < len(act_dev_choices):
-                selected_replace_did, selected_replace_lbl = act_dev_choices[rep_idx]
+            if 0 <= rep_idx < len(replaceable_choices):
+                selected_replace_did, selected_replace_lbl = replaceable_choices[rep_idx]
             else:
-                selected_replace_did, selected_replace_lbl = act_dev_choices[0]
+                selected_replace_did, selected_replace_lbl = replaceable_choices[0]
 
         restore_escrow = bool(self.vip_live_escrow_chk.get_active())
 

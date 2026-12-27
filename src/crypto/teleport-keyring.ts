@@ -951,7 +951,7 @@ export class TelePortClientKeyring {
 
   private parseTp1sTokenPayload(
     token: string
-  ): { uh?: string; role?: string; exp?: number; guest?: boolean } | null {
+  ): { uh?: string; role?: string; exp?: number; guest?: boolean; is_guest?: boolean; gp?: string } | null {
     const clean = String(token || '').trim();
     if (!clean.startsWith('tp1s.')) return null;
     const parts = clean.split('.');
@@ -963,6 +963,8 @@ export class TelePortClientKeyring {
         role?: string;
         exp?: number;
         guest?: boolean;
+        is_guest?: boolean;
+        gp?: string;
       };
       return parsed && typeof parsed === 'object' ? parsed : null;
     } catch {
@@ -972,7 +974,8 @@ export class TelePortClientKeyring {
 
   private hasValidNonBrSessionToken(): boolean {
     const payload = this.parseTp1sTokenPayload(this.sessionToken);
-    if (!payload || payload.guest) return false;
+    if (!payload || payload.guest || payload.is_guest) return false;
+    if (typeof payload.gp === 'string' && payload.gp.trim().length > 0) return false;
     const uh = String(payload.uh || '').trim();
     if (!uh || this.isBrowserPlaceholderUserHash(uh)) return false;
     const exp = Number(payload.exp || 0);
@@ -2954,6 +2957,10 @@ export class TelePortClientKeyring {
     }
     if (data.user_hash && !linkedFromBr) {
       if (this.meta.user_hash && this.meta.user_hash !== data.user_hash) {
+        if (this.isBrowserPlaceholderUserHash(this.meta.user_hash) && !this.isBrowserPlaceholderUserHash(data.user_hash)) {
+          // Do NOT silently wipe working br_ keys when automatic link-telegram failed (e.g. 409 shared card or 403 quota)
+          return { ok: false, mode: 'tma', bootstrap_error_code: 'LINK_TELEGRAM_FAILED' };
+        }
         await this.resetKeysForAccountSwitch(data.user_hash);
       } else {
         this.meta.user_hash = data.user_hash;
@@ -3216,6 +3223,10 @@ export class TelePortClientKeyring {
     }
     if (data.user_hash && !linkedFromBr) {
       if (this.meta.user_hash && this.meta.user_hash !== data.user_hash) {
+        if (this.isBrowserPlaceholderUserHash(this.meta.user_hash) && !this.isBrowserPlaceholderUserHash(data.user_hash)) {
+          // Do NOT silently wipe working br_ keys when automatic link-telegram failed (e.g. 409 shared card or 403 quota)
+          return { ok: false, mode: 'tma', bootstrap_error_code: 'LINK_TELEGRAM_FAILED' };
+        }
         await this.resetKeysForAccountSwitch(data.user_hash);
       } else {
         this.meta.user_hash = data.user_hash;
@@ -4356,7 +4367,7 @@ export class TelePortClientKeyring {
   private async unwrapReceivedEnvelopes(
     wrappedUserKeyB64u?: string,
     envelopes?: Array<{ key_version: number; wrapped_app_key_b64u: string }> | Record<string, string>,
-    opts?: { pairPsk?: Uint8Array | null; userKeySlot?: 'user' | 'pair-user' }
+    opts?: { pairPsk?: Uint8Array | null; userKeySlot?: 'user' | 'pair-user'; requireV2?: boolean }
   ): Promise<{ userKeyUnwrapped: boolean; appKeysUnwrapped: number; errors: number }> {
     const result = { userKeyUnwrapped: false, appKeysUnwrapped: 0, errors: 0 };
     const dev = await this.ensureDeviceKeypair();
@@ -4380,6 +4391,7 @@ export class TelePortClientKeyring {
           wrappedKeyB64u: wrappedUserKeyB64u,
           recipientEncPrivKey: this.getDeviceX25519PrivKey(),
           activePsk: activePskForUser,
+          requireV2: Boolean(opts?.requireV2 || (activePskForUser && activePskForUser.byteLength === 32)),
           userHash,
           deviceId: dev.device_id,
           keySlot: userSlot,
@@ -4445,6 +4457,7 @@ export class TelePortClientKeyring {
           wrappedKeyB64u: wrapped,
           recipientEncPrivKey: this.getDeviceX25519PrivKey(),
           activePsk: this.devicePsk,
+          requireV2: Boolean(opts?.requireV2 || (this.devicePsk && this.devicePsk.byteLength === 32)),
           userHash,
           deviceId: dev.device_id,
           keySlot: String(kv),
@@ -4742,6 +4755,14 @@ export class TelePortClientKeyring {
         nextDelay = computeNextPollDelayMs(pollRes.status);
       } catch (err) {
         if (isTeleportSecurityError(err)) {
+          const expiredState: PairingStartState = {
+            ...(this.activeTvPairingState || stateObj),
+            status: 'expired',
+          };
+          this.activeTvPairingState = expiredState;
+          if (onStatusChange) {
+            onStatusChange({ ...expiredState });
+          }
           this.stopNewDevicePairingPoll();
           return;
         }
@@ -4925,8 +4946,18 @@ export class TelePortClientKeyring {
       // Take an isolated copy of pendingPairPsk for this terminal 'approved' handling path
       // and guarantee zeroization + removal of both local copy and persisted slot on every exit.
       const pairPskForUnwrap = this.pendingPairPsk ? new Uint8Array(this.pendingPairPsk) : null;
-      const prevUserHash = this.meta.user_hash;
-      const prevHighestKeyVersion = this.meta.highest_seen_key_version;
+      const prevMetaSnapshot = { ...this.meta };
+      const prevPendingKeyRotationVersion = this.pendingKeyRotationVersion;
+      const prevUserPrivateKey = this.userPrivateKey ? new Uint8Array(this.userPrivateKey) : null;
+      const prevDevicePsk = this.devicePsk ? new Uint8Array(this.devicePsk) : null;
+      const prevUserPsk = this.userPsk ? new Uint8Array(this.userPsk) : null;
+      const prevLiveAppKeys = new Map<number, Uint8Array>();
+      for (const [kv, kBytes] of this.liveAppKeys.entries()) {
+        prevLiveAppKeys.set(kv, new Uint8Array(kBytes));
+      }
+      const isAccountSwitch = Boolean(
+        data.user_hash && prevMetaSnapshot.user_hash && prevMetaSnapshot.user_hash !== data.user_hash
+      );
       let touchedUserOrAppKeys = false;
       let unwrapAndPersistSucceeded = false;
 
@@ -4938,9 +4969,23 @@ export class TelePortClientKeyring {
           );
         }
         if (data.user_hash) {
-          if (this.meta.user_hash && this.meta.user_hash !== data.user_hash) {
+          if (isAccountSwitch) {
+            // Defer wiping secure storage until new envelopes unwrap + validate + persist cleanly.
             touchedUserOrAppKeys = true;
-            await this.resetKeysForAccountSwitch(data.user_hash);
+            this.userPrivateKey = null;
+            this.devicePsk = null;
+            this.userPsk = null;
+            this.liveAppKeys.clear();
+            this.meta.user_hash = data.user_hash;
+            this.meta.role = 'member';
+            this.meta.is_vip = false;
+            this.meta.device_tier = undefined;
+            this.meta.highest_seen_key_version = 0;
+            this.meta.user_key_version = 1;
+            this.meta.db_epoch_id = '';
+            this.meta.r2_snapshot_public_url = undefined;
+            this.meta.admin_escrow_x25519_pubkey = undefined;
+            this.pendingKeyRotationVersion = 0;
           } else {
             this.meta.user_hash = data.user_hash;
           }
@@ -4961,12 +5006,18 @@ export class TelePortClientKeyring {
           appKeysMap = data.wrapped_app_keys;
         }
 
-        const pairingUserEnv = data.pairing_wrapped_user_key_b64u || data.wrapped_user_key_b64u;
-        const userSlot: 'pair-user' | 'user' = data.pairing_wrapped_user_key_b64u ? 'pair-user' : 'user';
+        const pairingUserEnv = data.pairing_wrapped_user_key_b64u;
+        if (!pairingUserEnv || typeof pairingUserEnv !== 'string') {
+          throw new TeleportSecurityError(
+            'PAIRING_V2_ENVELOPE_REQUIRED',
+            'Kopplung abgelehnt: Authentifizierter 0x02-Pairing-Schlüsselumschlag fehlt.'
+          );
+        }
         touchedUserOrAppKeys = true;
         const unwrapRes = await this.unwrapReceivedEnvelopes(pairingUserEnv, appKeysMap, {
           pairPsk: pairPskForUnwrap,
-          userKeySlot: userSlot,
+          userKeySlot: 'pair-user',
+          requireV2: true,
         });
         if (
           !unwrapRes.userKeyUnwrapped ||
@@ -5018,6 +5069,18 @@ export class TelePortClientKeyring {
           }
         }
         await this.persistToHardwareStorage();
+        if (isAccountSwitch) {
+          this.commitPendingManualImport();
+          if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function') {
+            try {
+              window.dispatchEvent(
+                new CustomEvent('tp:v1-account-switched', { detail: { nextUserHash: this.meta.user_hash } })
+              );
+            } catch {
+              // ignore
+            }
+          }
+        }
         this.deviceRegisteredOnServer = true;
         this.lastEnvelopesEtag = '';
         this.listDevicesCache = null;
@@ -5033,8 +5096,20 @@ export class TelePortClientKeyring {
           if (touchedUserOrAppKeys) {
             this.zeroizeUserAndAppKeys();
           }
-          this.meta.user_hash = prevUserHash;
-          this.meta.highest_seen_key_version = prevHighestKeyVersion;
+          this.userPrivateKey = prevUserPrivateKey;
+          this.devicePsk = prevDevicePsk;
+          this.userPsk = prevUserPsk;
+          this.liveAppKeys = prevLiveAppKeys;
+          this.meta = prevMetaSnapshot;
+          this.pendingKeyRotationVersion = prevPendingKeyRotationVersion;
+        } else {
+          prevUserPrivateKey?.fill(0);
+          prevDevicePsk?.fill(0);
+          prevUserPsk?.fill(0);
+          for (const oldBytes of prevLiveAppKeys.values()) {
+            oldBytes.fill(0);
+          }
+          prevLiveAppKeys.clear();
         }
         await this.clearPendingPairPsk();
       }

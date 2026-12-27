@@ -158,7 +158,11 @@
               if (aLow === "srcdoc") continue;
               if (aLow === "href" || aLow === "src" || aLow === "xlink:href" || aLow === "action" || aLow === "formaction") {
                 const normalizedScheme = aVal.replace(/[\\u0000-\\u0020\\u007f]+/g, "").toLowerCase();
-                if (/^(javascript|vbscript|data):/i.test(normalizedScheme)) continue;
+                if (/^(javascript|vbscript):/i.test(normalizedScheme)) continue;
+                if (normalizedScheme.startsWith("data:")) {
+                  const allowImgDataUri = aLow === "src" && tag === "img" && !isSvgCtx && /^data:image\\/(svg\\+xml|png|jpe?g|webp|gif)(;|,)/i.test(normalizedScheme);
+                  if (!allowImgDataUri) continue;
+                }
               }
               if (isSvgCtx && aLow.startsWith("on")) continue;
               out.setAttribute(aName, aVal);
@@ -2109,7 +2113,8 @@
             offsetMs = Number((res && res.offsetMs) || 0);
           } else {
             const t0 = Date.now();
-            const r = await fetch("/health", { method: "GET", cache: "no-store" });
+            const healthOriginBase = String((typeof __TMA_BOOT !== "undefined" && __TMA_BOOT && __TMA_BOOT.workerOrigin) || (typeof location !== "undefined" ? location.origin : "")).replace(/\\/+$/, "");
+            const r = await fetch(healthOriginBase + "/health", { method: "GET", cache: "no-store" });
             const t1 = Date.now();
             const d = await r.json().catch(() => null);
             if (d && typeof d.server_time_ms === "number" && Number.isFinite(d.server_time_ms)) {

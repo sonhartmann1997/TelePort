@@ -1279,6 +1279,7 @@ export async function unwrapKeyForDeviceX25519Auto(params: {
   wrappedKeyB64u: string;
   recipientEncPrivKey: Uint8Array | string;
   activePsk?: Uint8Array | null;
+  requireV2?: boolean;
   userHash: string;
   deviceId: string;
   keySlot: string | number;
@@ -1312,6 +1313,9 @@ export async function unwrapKeyForDeviceX25519Auto(params: {
     }
   }
   if (version === TELEPORT_ENVELOPE_VERSION) {
+    if (params.requireV2 || (params.activePsk && params.activePsk.byteLength === 32)) {
+      throw new Error('ENVELOPE_DOWNGRADE_REJECTED: 0x01 key envelope rejected when V2 PSK authentication is required');
+    }
     const plaintext = await unwrapKeyForDeviceX25519({
       wrappedKeyB64u: params.wrappedKeyB64u,
       recipientEncPrivKey: params.recipientEncPrivKey,

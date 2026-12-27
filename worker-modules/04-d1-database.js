@@ -3,7 +3,7 @@
 const s=Number,_=String,$=Boolean,I=Array.isArray,A=Date.now,c=memoryFallback,M=ensureD1Schema,O=trackStat,K=getRawD1Binding,j=countD1Subrequest,ee=scoreTelegramFileIdValidity,Xe=normalizeExportFileIdChannel,Ie=extractExportMessageIdFromFileId,Ue=extractEpisodeVersionLabel,Nt=buildEpisodeVersionsArray,ge=enrichStreamFileRowMeta,re=normalizeCompareString,Le=formatUserRowForClient,De=setCachedTmdb,Be=getCachedTmdb,Fe=getEntityFromD1,xe=saveEntityToD1,yt=deleteEntityFromD1,Lt=getMovieFromD1,Rt=saveMovieToD1,At=getSeriesFromD1,lt=saveSeriesToD1,bs=getSeasonFromD1,Ns=saveSeasonToD1,ct=getEpisodeFilesFromD1,It=getMovieFilesFromD1,St=parseAndNormalizeTelegramChannelInput,ut=releaseExpiredChannelIngestLocksInD1;
 const d1SchemaPromiseByDb=new WeakMap;let Ee=null,ke=0,Re=0;
 const pt="20261201_v8",D1_MOVIE_TTL_MS=720*60*60*1e3,D1_SEARCH_TTL_MS=10080*60*1e3,Ne=D1_MOVIE_TTL_MS,et=D1_SEARCH_TTL_MS;
-const TELEPORT_V1_SCHEMA_VERSION=1,TELEPORT_V1_SCHEMA_CHECKSUM="v1_14_2026_teleport_k2_vip_keys_29_tables_club_hardening";
+const TELEPORT_V1_SCHEMA_VERSION=1,TELEPORT_V1_SCHEMA_CHECKSUM="v1_15_2026_teleport_replication_replicated_msg_id";
 const TELEPORT_V1_DDL_STATEMENTS=[
   "PRAGMA foreign_keys = ON",
   "CREATE TABLE IF NOT EXISTS schema_migrations (version INTEGER PRIMARY KEY,name TEXT NOT NULL,applied_at INTEGER NOT NULL,checksum_sha256 TEXT NOT NULL)",
@@ -26,7 +26,7 @@ const TELEPORT_V1_DDL_STATEMENTS=[
   "CREATE TABLE IF NOT EXISTS delivery_bots (bot_id TEXT PRIMARY KEY,bot_username TEXT NOT NULL DEFAULT '',zone TEXT NOT NULL DEFAULT 'eu-central',mode TEXT NOT NULL DEFAULT 'delivery' CHECK (mode IN ('delivery','transfer','federated_peer')),encrypted_token_b64u TEXT NOT NULL DEFAULT '',peer_origin TEXT NOT NULL DEFAULT '',accessible_channels_json TEXT NOT NULL DEFAULT '[]',is_active INTEGER NOT NULL DEFAULT 1 CHECK (is_active IN (0,1)),health_status TEXT NOT NULL DEFAULT 'healthy',flood_until INTEGER NOT NULL DEFAULT 0,fail_count INTEGER NOT NULL DEFAULT 0,last_used_at INTEGER NOT NULL DEFAULT 0,created_at INTEGER NOT NULL,updated_at INTEGER NOT NULL)",
   "CREATE TABLE IF NOT EXISTS curator_key_envelopes (user_hash TEXT NOT NULL,device_id TEXT NOT NULL,wrapped_ingest_priv_b64u TEXT NOT NULL,created_at INTEGER NOT NULL,updated_at INTEGER NOT NULL,PRIMARY KEY (user_hash,device_id),FOREIGN KEY (user_hash) REFERENCES allowed_users(user_hash) ON DELETE CASCADE)",
   "CREATE TABLE IF NOT EXISTS mirror_proposals (proposal_id TEXT PRIMARY KEY,submitter_user_hash TEXT NOT NULL,submitter_device_id TEXT NOT NULL,submitter_role TEXT NOT NULL,kind TEXT NOT NULL CHECK (kind IN ('airlock_match','crypted_mirror')),media_id TEXT NOT NULL,season INTEGER NOT NULL DEFAULT 0,episode INTEGER NOT NULL DEFAULT 0,encrypted_proposal_b64u TEXT NOT NULL,device_sig_b64u TEXT NOT NULL,status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','approved','rejected')),created_at INTEGER NOT NULL,updated_at INTEGER NOT NULL)",
-  "CREATE TABLE IF NOT EXISTS replication_jobs (job_id TEXT PRIMARY KEY,source_channel_id TEXT NOT NULL,source_msg_id INTEGER NOT NULL,target_channel_id TEXT NOT NULL,media_id TEXT NOT NULL DEFAULT '',status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','done','failed')),fail_count INTEGER NOT NULL DEFAULT 0,last_error TEXT NOT NULL DEFAULT '',created_at INTEGER NOT NULL,updated_at INTEGER NOT NULL)",
+  "CREATE TABLE IF NOT EXISTS replication_jobs (job_id TEXT PRIMARY KEY,source_channel_id TEXT NOT NULL,source_msg_id INTEGER NOT NULL,target_channel_id TEXT NOT NULL,media_id TEXT NOT NULL DEFAULT '',replicated_msg_id INTEGER NOT NULL DEFAULT 0,status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','done','failed')),fail_count INTEGER NOT NULL DEFAULT 0,last_error TEXT NOT NULL DEFAULT '',created_at INTEGER NOT NULL,updated_at INTEGER NOT NULL)",
   "CREATE TABLE IF NOT EXISTS invite_tokens (token_hash TEXT PRIMARY KEY,label TEXT NOT NULL DEFAULT '',max_uses INTEGER NOT NULL DEFAULT 1 CHECK (max_uses BETWEEN 1 AND 10),used_count INTEGER NOT NULL DEFAULT 0,is_revoked INTEGER NOT NULL DEFAULT 0 CHECK (is_revoked IN (0,1)),expires_at INTEGER NOT NULL,created_at INTEGER NOT NULL)",
   "CREATE TABLE IF NOT EXISTS user_profiles (user_hash TEXT NOT NULL,profile_id TEXT NOT NULL,key_version INTEGER NOT NULL,is_deleted INTEGER NOT NULL DEFAULT 0 CHECK (is_deleted IN (0,1)),encrypted_profile_b64u TEXT NOT NULL,updated_at INTEGER NOT NULL,PRIMARY KEY (user_hash,profile_id),FOREIGN KEY (user_hash) REFERENCES allowed_users(user_hash) ON DELETE CASCADE)",
   "CREATE TABLE IF NOT EXISTS guest_passes (pass_id TEXT PRIMARY KEY,owner_user_hash TEXT NOT NULL,token_hash TEXT NOT NULL UNIQUE,device_id TEXT NOT NULL DEFAULT '',delivery_tg_hash TEXT NOT NULL DEFAULT '',label TEXT NOT NULL DEFAULT '',wrapped_readonly_app_key_b64u TEXT NOT NULL,is_revoked INTEGER NOT NULL DEFAULT 0 CHECK (is_revoked IN (0,1)),expires_at INTEGER NOT NULL,created_at INTEGER NOT NULL,FOREIGN KEY (owner_user_hash) REFERENCES allowed_users(user_hash) ON DELETE CASCADE)",
@@ -258,7 +258,8 @@ async function ensureTeleportV1Schema(env){
     ["club_cards","expires_at_ms","ALTER TABLE club_cards ADD COLUMN expires_at_ms INTEGER NOT NULL DEFAULT 0"],
     ["club_cards","max_claims","ALTER TABLE club_cards ADD COLUMN max_claims INTEGER NOT NULL DEFAULT 0"],
     ["club_cards","claims_count","ALTER TABLE club_cards ADD COLUMN claims_count INTEGER NOT NULL DEFAULT 0"],
-    ["club_cards","require_telegram","ALTER TABLE club_cards ADD COLUMN require_telegram INTEGER NOT NULL DEFAULT 0"]
+    ["club_cards","require_telegram","ALTER TABLE club_cards ADD COLUMN require_telegram INTEGER NOT NULL DEFAULT 0"],
+    ["replication_jobs","replicated_msg_id","ALTER TABLE replication_jobs ADD COLUMN replicated_msg_id INTEGER NOT NULL DEFAULT 0"]
   ];
   const uniqueAlterTables=[...new Set(alterColumns.map(x=>x[0]))];
   const inspectStmts=[
@@ -381,7 +382,7 @@ async function ensureTeleportV1Schema(env){
   await d1BatchChunked(rawDb,[
     ...indexDdlStmts,
     rawDb.prepare("INSERT INTO schema_migrations (version,name,applied_at,checksum_sha256) VALUES (?1,?2,?3,?4) ON CONFLICT(version) DO UPDATE SET name = excluded.name,applied_at = excluded.applied_at,checksum_sha256 = excluded.checksum_sha256").bind(TELEPORT_V1_SCHEMA_VERSION,"teleport_v1_5e_full_idempotent_alter",now,TELEPORT_V1_SCHEMA_CHECKSUM),
-    rawDb.prepare("INSERT INTO system_meta (id,schema_version,db_epoch_id,current_key_version,min_write_key_version,catalog_revision_id,updated_at) VALUES (1,?1,?2,1,1,0,?3) ON CONFLICT(id) DO UPDATE SET schema_version = excluded.schema_version,updated_at = excluded.updated_at").bind(TELEPORT_V1_SCHEMA_VERSION,epoch,now)
+    rawDb.prepare("INSERT INTO system_meta (id,schema_version,db_epoch_id,current_key_version,min_write_key_version,catalog_revision_id,updated_at) VALUES (1,?1,?2,1,1,0,?3) ON CONFLICT(id) DO UPDATE SET schema_version = MAX(system_meta.schema_version, excluded.schema_version),updated_at = excluded.updated_at").bind(TELEPORT_V1_SCHEMA_VERSION,epoch,now)
   ]);
   try{j();await rawDb.prepare("PRAGMA optimize").run();}catch{}
   return!0;

@@ -4,7 +4,14 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import type { BulkImportManifest } from './import-catalog-bulk';
+import {
+  type BulkImportManifest,
+  assertNotSymlinkOrForeignFile,
+  ensurePrivateDir0700,
+  getDefaultOutDir,
+  validatePrivateDir,
+  writePrivateFileAtomic0600,
+} from './import-catalog-bulk';
 
 /**
  * TelePort V1.4-Final — Cloudflare D1 Bulk Chunk Upload Runner (§4.4).
@@ -123,10 +130,54 @@ function defaultExecCommand(cmd: string, args: string[], cwd: string): CommandEx
 }
 
 function atomicWriteJson(filePath: string, data: unknown): void {
-  fs.mkdirSync(path.dirname(filePath), { recursive: true });
-  const tmpPath = `${filePath}.tmp`;
-  fs.writeFileSync(tmpPath, `${JSON.stringify(data, null, 2)}\n`, 'utf8');
-  fs.renameSync(tmpPath, filePath);
+  writePrivateFileAtomic0600(filePath, `${JSON.stringify(data, null, 2)}\n`, 'checkpoint');
+}
+
+function safeUnlinkRegularFile(filePath: string): void {
+  try {
+    const st = fs.lstatSync(filePath);
+    if (!st.isSymbolicLink() && st.isFile()) {
+      fs.unlinkSync(filePath);
+    }
+  } catch {}
+}
+
+function verifyAndLockBackupFile0600(tmpBackupFile: string, finalBackupFile: string): void {
+  const flags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0);
+  let fd: number | null = null;
+  try {
+    fd = fs.openSync(tmpBackupFile, flags);
+    const st = fs.fstatSync(fd);
+    if (!st.isFile()) {
+      throw new Error(`BACKUP_GATE_NOT_A_FILE: ${tmpBackupFile}`);
+    }
+    const currentUid = typeof process.getuid === 'function' ? process.getuid() : null;
+    if (currentUid !== null && st.uid !== currentUid) {
+      throw new Error(
+        `BACKUP_GATE_WRONG_OWNER: '${tmpBackupFile}' is owned by uid ${st.uid}, expected ${currentUid}`
+      );
+    }
+    if (st.size === 0) {
+      throw new Error(`BACKUP_GATE_EMPTY_FILE: ${finalBackupFile}`);
+    }
+    fs.fchmodSync(fd, 0o600);
+    fs.closeSync(fd);
+    fd = null;
+  } catch (err) {
+    if (fd !== null) {
+      try {
+        fs.closeSync(fd);
+      } catch {}
+    }
+    safeUnlinkRegularFile(tmpBackupFile);
+    if ((err as NodeJS.ErrnoException).code === 'ELOOP') {
+      throw new Error(`PRIVATE_FILE_SYMLINK_FORBIDDEN (backupFile): '${tmpBackupFile}' must not be a symlink`);
+    }
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
+      throw new Error(`BACKUP_GATE_EMPTY_FILE: ${finalBackupFile}`);
+    }
+    throw err;
+  }
 }
 
 function extractFirstRowFromWranglerJson(stdout: string): Record<string, unknown> {
@@ -188,8 +239,13 @@ export function runUploadD1Bulk(opts: UploadD1BulkOptions): UploadD1BulkResult {
     throw new Error(`INVALID_DB_NAME: '${opts.dbName}' must match ^[a-zA-Z0-9_-]{1,64}$`);
   }
 
-  const chunksDir = path.resolve(opts.chunksDir);
+  const dryRun = Boolean(opts.dryRun);
+  const chunksDir = validatePrivateDir(opts.chunksDir, 'chunksDir', {
+    enforceMode0700: !dryRun,
+    createIfMissing: false,
+  });
   const manifestPath = path.join(chunksDir, 'manifest.json');
+  assertNotSymlinkOrForeignFile(manifestPath, 'manifest');
   if (!fs.existsSync(manifestPath)) {
     throw new Error(`MANIFEST_NOT_FOUND: ${manifestPath}`);
   }
@@ -202,6 +258,7 @@ export function runUploadD1Bulk(opts: UploadD1BulkOptions): UploadD1BulkResult {
   // Verify every chunk file path stays strictly inside chunksDir, exists, matches SHA-256, and contains NO transaction statements
   for (const entry of manifest.chunks) {
     const chunkPath = resolveSafeChunkPath(chunksDir, entry.file);
+    assertNotSymlinkOrForeignFile(chunkPath, 'chunkFile');
     if (!fs.existsSync(chunkPath)) {
       throw new Error(`CHUNK_FILE_MISSING: ${chunkPath}`);
     }
@@ -225,8 +282,8 @@ export function runUploadD1Bulk(opts: UploadD1BulkOptions): UploadD1BulkResult {
   const cwd = path.resolve(opts.cwd ?? process.cwd());
   const nowMs = opts.nowMs ?? Date.now();
   const exec = opts.execCommand ?? defaultExecCommand;
-  const dryRun = Boolean(opts.dryRun);
 
+  assertNotSymlinkOrForeignFile(checkpointPath, 'checkpoint');
   let checkpoint: UploadCheckpoint | null = null;
   if (fs.existsSync(checkpointPath)) {
     const loaded = JSON.parse(fs.readFileSync(checkpointPath, 'utf8')) as UploadCheckpoint;
@@ -298,16 +355,32 @@ export function runUploadD1Bulk(opts: UploadD1BulkOptions): UploadD1BulkResult {
   }
 
   // 2. Mandatory Pre-Flight Remote Backup Gate before chunk 1
-  if (!checkpoint || !checkpoint.backupFile || !fs.existsSync(checkpoint.backupFile)) {
+  let hasVerifiedExistingBackup = false;
+  if (checkpoint?.backupFile) {
+    assertNotSymlinkOrForeignFile(checkpoint.backupFile, 'backupFile');
+    hasVerifiedExistingBackup = fs.existsSync(checkpoint.backupFile);
+  }
+  if (!checkpoint || !hasVerifiedExistingBackup) {
     emit('backup', 0, manifest.chunks.length, 10, `Backup-Gate: Exportiere '${opts.dbName}' vor Upload...`);
-    fs.mkdirSync(backupDir, { recursive: true });
+    ensurePrivateDir0700(backupDir, 'backupDir');
     backupFile = path.join(backupDir, `${opts.dbName}-backup-${nowMs}.sql`);
-    const backupRes = exec('npx', ['-y', 'wrangler', 'd1', 'export', opts.dbName, '--remote', `--output=${backupFile}`], cwd);
+    assertNotSymlinkOrForeignFile(backupFile, 'backupFile');
+    const tmpBackupFile = path.join(
+      backupDir,
+      `.${path.basename(backupFile)}.bkp.${process.pid}.${crypto.randomBytes(8).toString('hex')}`
+    );
+    const backupRes = exec('npx', ['-y', 'wrangler', 'd1', 'export', opts.dbName, '--remote', `--output=${tmpBackupFile}`], cwd);
     if (backupRes.status !== 0) {
+      safeUnlinkRegularFile(tmpBackupFile);
       throw new Error(`BACKUP_GATE_FAILED (exit ${backupRes.status}): ${backupRes.stderr || backupRes.stdout}`);
     }
-    if (!fs.existsSync(backupFile) || fs.statSync(backupFile).size === 0) {
-      throw new Error(`BACKUP_GATE_EMPTY_FILE: ${backupFile}`);
+    verifyAndLockBackupFile0600(tmpBackupFile, backupFile);
+    try {
+      assertNotSymlinkOrForeignFile(backupFile, 'backupFile');
+      fs.renameSync(tmpBackupFile, backupFile);
+    } catch (err) {
+      safeUnlinkRegularFile(tmpBackupFile);
+      throw err;
     }
     checkpoint = {
       dbName: opts.dbName,
@@ -469,7 +542,7 @@ export function runUploadD1Bulk(opts: UploadD1BulkOptions): UploadD1BulkResult {
 
 function parseUploadCliArgs(argv: string[]): UploadD1BulkOptions {
   let dbName = '';
-  let chunksDir = '/tmp/teleport-import/chunks';
+  let chunksDir = getDefaultOutDir();
   let backupDir: string | undefined;
   let checkpointPath: string | undefined;
   let dryRun = false;
@@ -505,7 +578,7 @@ function parseUploadCliArgs(argv: string[]): UploadD1BulkOptions {
           '',
           'Options:',
           '  --db <name>                Cloudflare D1 database name (e.g. teleport-db)',
-          '  --chunks-dir <dir>         Directory containing manifest.json & 0001.sql..',
+          `  --chunks-dir <dir>         Directory containing manifest.json & 0001.sql.. (default: ${getDefaultOutDir()})`,
           '  --backup-dir <dir>         Directory for mandatory pre-flight D1 export backup',
           '  --checkpoint <path>        Resume checkpoint JSON file path',
           '  --max-daily-writes <N>     Safety pause before exceeding N estimated D1 row writes (e.g. 85000)',

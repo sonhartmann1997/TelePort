@@ -41,6 +41,7 @@ object HouseholdProfileStore {
 
     private val SAFE_ID_REGEX = Regex("^[a-zA-Z0-9_-]{1,64}$")
     private val PIN_REGEX = Regex("^\\d{4}$")
+    private val storeLock = Any()
 
     data class HouseholdProfile(
         val id: String,
@@ -354,37 +355,52 @@ object HouseholdProfileStore {
     }
 
     fun listProfiles(context: Context): List<HouseholdProfile> {
-        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        val raw = prefs.getString(KEY_PROFILES_JSON, null) ?: return defaultSeedProfiles()
-        return try {
-            val arr = JSONArray(raw)
-            val out = mutableListOf<HouseholdProfile>()
-            for (i in 0 until arr.length()) {
-                val obj = arr.optJSONObject(i) ?: continue
-                val id = obj.optString("id", "").trim()
-                if (!SAFE_ID_REGEX.matches(id)) continue
-                out.add(
-                    HouseholdProfile(
-                        id = id,
-                        name = obj.optString("name", id).ifBlank { id },
-                        avatarEmoji = obj.optString("avatarEmoji", "👤").ifBlank { "👤" },
-                        maxFskAge = obj.optInt("maxFskAge", 18).coerceIn(0, 18),
-                        isGuest = obj.optBoolean("isGuest", id == GUEST_PROFILE_ID),
-                        pinSaltHex = obj.optString("pinSaltHex", ""),
-                        pinHashHex = obj.optString("pinHashHex", ""),
-                        failedPinAttempts = obj.optInt("failedPinAttempts", 0).coerceAtLeast(0),
-                        lockedUntilMs = obj.optLong("lockedUntilMs", 0L).coerceAtLeast(0L),
-                        updatedAt = obj.optLong("updatedAt", System.currentTimeMillis())
+        synchronized(storeLock) {
+            val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            val raw = prefs.getString(KEY_PROFILES_JSON, null) ?: return defaultSeedProfiles()
+            return try {
+                val arr = JSONArray(raw)
+                val out = mutableListOf<HouseholdProfile>()
+                for (i in 0 until arr.length()) {
+                    val obj = arr.optJSONObject(i) ?: continue
+                    val id = obj.optString("id", "").trim()
+                    if (!SAFE_ID_REGEX.matches(id)) continue
+                    out.add(
+                        HouseholdProfile(
+                            id = id,
+                            name = obj.optString("name", id).ifBlank { id },
+                            avatarEmoji = obj.optString("avatarEmoji", "👤").ifBlank { "👤" },
+                            maxFskAge = obj.optInt("maxFskAge", 18).coerceIn(0, 18),
+                            isGuest = obj.optBoolean("isGuest", id == GUEST_PROFILE_ID),
+                            pinSaltHex = obj.optString("pinSaltHex", ""),
+                            pinHashHex = obj.optString("pinHashHex", ""),
+                            failedPinAttempts = obj.optInt("failedPinAttempts", 0).coerceAtLeast(0),
+                            lockedUntilMs = obj.optLong("lockedUntilMs", 0L).coerceAtLeast(0L),
+                            updatedAt = obj.optLong("updatedAt", System.currentTimeMillis())
+                        )
                     )
-                )
+                }
+                if (out.isEmpty()) failClosedCorruptProfileList() else out.take(MAX_HOUSEHOLD_PROFILES)
+            } catch (_e: Exception) {
+                failClosedCorruptProfileList()
             }
-            if (out.isEmpty()) defaultSeedProfiles() else out.take(MAX_HOUSEHOLD_PROFILES)
-        } catch (_e: Exception) {
-            defaultSeedProfiles()
         }
     }
 
-    private fun saveProfiles(context: Context, profiles: List<HouseholdProfile>) {
+    private fun failClosedCorruptProfileList(): List<HouseholdProfile> {
+        return listOf(
+            HouseholdProfile(
+                id = GUEST_PROFILE_ID,
+                name = "Eingeschränkt (Profilfehler)",
+                avatarEmoji = "🔒",
+                maxFskAge = 0,
+                isGuest = true,
+                updatedAt = System.currentTimeMillis()
+            )
+        )
+    }
+
+    private fun saveProfiles(context: Context, profiles: List<HouseholdProfile>): Boolean {
         val arr = JSONArray()
         profiles.take(MAX_HOUSEHOLD_PROFILES).forEach { p ->
             arr.put(
@@ -402,39 +418,55 @@ object HouseholdProfileStore {
                 }
             )
         }
-        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        return context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .edit()
             .putString(KEY_PROFILES_JSON, arr.toString())
-            .apply()
+            .commit()
     }
 
     fun getActiveProfile(context: Context): HouseholdProfile {
-        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        val guestExp = prefs.getLong(KEY_GUEST_EXPIRES_AT, 0L)
-        val list = listProfiles(context)
-        val activeId = prefs.getString(PREF_ACTIVE_PROFILE_ID, DEFAULT_PROFILE_ID) ?: DEFAULT_PROFILE_ID
-        if (activeId == GUEST_PROFILE_ID && guestExp > 0L && System.currentTimeMillis() > guestExp) {
-            // Guest pass expired automatically -> revert cleanly to default profile
-            prefs.edit()
-                .putString(PREF_ACTIVE_PROFILE_ID, DEFAULT_PROFILE_ID)
-                .remove(KEY_GUEST_EXPIRES_AT)
-                .remove(KEY_GUEST_LABEL)
-                .apply()
-            return list.firstOrNull { it.id == DEFAULT_PROFILE_ID } ?: list.first()
+        synchronized(storeLock) {
+            val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            val guestExp = prefs.getLong(KEY_GUEST_EXPIRES_AT, 0L)
+            val list = listProfiles(context)
+            val activeId = prefs.getString(PREF_ACTIVE_PROFILE_ID, DEFAULT_PROFILE_ID) ?: DEFAULT_PROFILE_ID
+            if (activeId == GUEST_PROFILE_ID && guestExp > 0L && System.currentTimeMillis() > guestExp) {
+                // Guest pass expired automatically -> revert cleanly to default profile
+                prefs.edit()
+                    .putString(PREF_ACTIVE_PROFILE_ID, DEFAULT_PROFILE_ID)
+                    .remove(KEY_GUEST_EXPIRES_AT)
+                    .remove(KEY_GUEST_LABEL)
+                    .remove(PREF_ADULT_UNLOCKED_UNTIL_MS)
+                    .commit()
+                return list.firstOrNull { it.id == DEFAULT_PROFILE_ID } ?: list.first()
+            }
+            if (activeId == GUEST_PROFILE_ID) {
+                return list.firstOrNull { it.id == GUEST_PROFILE_ID }
+                    ?: HouseholdProfile(
+                        id = GUEST_PROFILE_ID,
+                        name = "Gast (Lese-Modus)",
+                        avatarEmoji = "🎟️",
+                        maxFskAge = 16,
+                        isGuest = true,
+                        updatedAt = System.currentTimeMillis()
+                    )
+            }
+            return list.firstOrNull { it.id == activeId } ?: list.first()
         }
-        return list.firstOrNull { it.id == activeId } ?: list.first()
     }
 
     fun setActiveProfileId(context: Context, rawProfileId: String): HouseholdProfile? {
         val safeId = runCatching { sanitizeProfileId(rawProfileId) }.getOrNull() ?: return null
-        val list = listProfiles(context)
-        val target = list.firstOrNull { it.id == safeId } ?: return null
-        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            .edit()
-            .putString(PREF_ACTIVE_PROFILE_ID, target.id)
-            .remove(PREF_ADULT_UNLOCKED_UNTIL_MS)
-            .apply()
-        return target
+        synchronized(storeLock) {
+            val list = listProfiles(context)
+            val target = list.firstOrNull { it.id == safeId } ?: return null
+            context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .edit()
+                .putString(PREF_ACTIVE_PROFILE_ID, target.id)
+                .remove(PREF_ADULT_UNLOCKED_UNTIL_MS)
+                .commit()
+            return target
+        }
     }
 
     fun upsertProfile(
@@ -450,99 +482,119 @@ object HouseholdProfileStore {
         val safeId = runCatching { sanitizeProfileId(id) }.getOrElse { return Result.failure(it) }
         val cleanName = name.trim().take(32).ifBlank { safeId }
         val cleanEmoji = avatarEmoji.trim().take(4).ifBlank { "👤" }
-        val current = listProfiles(context).toMutableList()
-        if (!canAddProfile(current, safeId)) {
-            return Result.failure(IllegalStateException("Maximal $MAX_HOUSEHOLD_PROFILES Profile pro Haushalt erlaubt."))
-        }
-        val existing = current.firstOrNull { it.id == safeId }
-        val pinPair = when {
-            clearPin -> PinHashPair("", "")
-            !newPinOrNull.isNullOrBlank() -> {
-                runCatching { hashPinPbkdf2(newPinOrNull) }.getOrElse { return Result.failure(it) }
+        synchronized(storeLock) {
+            val current = listProfiles(context).toMutableList()
+            if (!canAddProfile(current, safeId)) {
+                return Result.failure(IllegalStateException("Maximal $MAX_HOUSEHOLD_PROFILES Profile pro Haushalt erlaubt."))
             }
-            existing != null -> PinHashPair(existing.pinSaltHex, existing.pinHashHex)
-            else -> PinHashPair("", "")
+            val existing = current.firstOrNull { it.id == safeId }
+            val pinPair = when {
+                clearPin -> PinHashPair("", "")
+                !newPinOrNull.isNullOrBlank() -> {
+                    runCatching { hashPinPbkdf2(newPinOrNull) }.getOrElse { return Result.failure(it) }
+                }
+                existing != null -> PinHashPair(existing.pinSaltHex, existing.pinHashHex)
+                else -> PinHashPair("", "")
+            }
+            val updated = HouseholdProfile(
+                id = safeId,
+                name = cleanName,
+                avatarEmoji = cleanEmoji,
+                maxFskAge = maxFskAge.coerceIn(0, 18),
+                isGuest = isGuest || safeId == GUEST_PROFILE_ID,
+                pinSaltHex = pinPair.saltHex,
+                pinHashHex = pinPair.hashHex,
+                failedPinAttempts = 0,
+                lockedUntilMs = 0L,
+                updatedAt = System.currentTimeMillis()
+            )
+            val idx = current.indexOfFirst { it.id == safeId }
+            if (idx >= 0) current[idx] = updated else current.add(updated)
+            if (!saveProfiles(context, current)) {
+                return Result.failure(IllegalStateException("Profil konnte nicht gespeichert werden."))
+            }
+            return Result.success(updated)
         }
-        val updated = HouseholdProfile(
-            id = safeId,
-            name = cleanName,
-            avatarEmoji = cleanEmoji,
-            maxFskAge = maxFskAge.coerceIn(0, 18),
-            isGuest = isGuest || safeId == GUEST_PROFILE_ID,
-            pinSaltHex = pinPair.saltHex,
-            pinHashHex = pinPair.hashHex,
-            failedPinAttempts = 0,
-            lockedUntilMs = 0L,
-            updatedAt = System.currentTimeMillis()
-        )
-        val idx = current.indexOfFirst { it.id == safeId }
-        if (idx >= 0) current[idx] = updated else current.add(updated)
-        saveProfiles(context, current)
-        return Result.success(updated)
     }
 
     fun verifyAndUnlockActivePin(context: Context, candidatePin: String): PinCheckResult {
-        val list = listProfiles(context).toMutableList()
-        val active = getActiveProfile(context)
-        val now = System.currentTimeMillis()
-        val res = evaluatePinAttempt(active, candidatePin, now)
-        val idx = list.indexOfFirst { it.id == active.id }
-        if (idx >= 0) {
-            list[idx] = res.updatedProfile
-            saveProfiles(context, list)
+        synchronized(storeLock) {
+            val list = listProfiles(context).toMutableList()
+            val active = getActiveProfile(context)
+            val now = System.currentTimeMillis()
+            val res = evaluatePinAttempt(active, candidatePin, now)
+            val idx = list.indexOfFirst { it.id == active.id }
+            if (idx >= 0) {
+                list[idx] = res.updatedProfile
+                saveProfiles(context, list)
+            }
+            if (res.success) {
+                // Unlock FSK override for 30 minutes
+                context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                    .edit()
+                    .putLong(PREF_ADULT_UNLOCKED_UNTIL_MS, now + 30L * 60L * 1000L)
+                    .commit()
+            }
+            return res
         }
-        if (res.success) {
-            // Unlock FSK override for 30 minutes
-            context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-                .edit()
-                .putLong(PREF_ADULT_UNLOCKED_UNTIL_MS, now + 30L * 60L * 1000L)
-                .apply()
-        }
-        return res
     }
 
     fun verifyProfilePin(context: Context, profileId: String, candidatePin: String): PinCheckResult {
-        val list = listProfiles(context).toMutableList()
-        val target = list.firstOrNull { it.id == profileId }
-            ?: return PinCheckResult(
-                success = false,
-                cooldownRemainingMs = 0L,
-                failedAttempts = 0,
-                updatedProfile = getActiveProfile(context)
-            )
-        val now = System.currentTimeMillis()
-        val res = evaluatePinAttempt(target, candidatePin, now)
-        val idx = list.indexOfFirst { it.id == target.id }
-        if (idx >= 0) {
-            list[idx] = res.updatedProfile
-            saveProfiles(context, list)
+        synchronized(storeLock) {
+            val list = listProfiles(context).toMutableList()
+            val target = list.firstOrNull { it.id == profileId }
+                ?: return PinCheckResult(
+                    success = false,
+                    cooldownRemainingMs = 0L,
+                    failedAttempts = 0,
+                    updatedProfile = getActiveProfile(context)
+                )
+            val now = System.currentTimeMillis()
+            val res = evaluatePinAttempt(target, candidatePin, now)
+            val idx = list.indexOfFirst { it.id == target.id }
+            if (idx >= 0) {
+                list[idx] = res.updatedProfile
+                saveProfiles(context, list)
+            }
+            return res
         }
-        return res
     }
 
     fun isActivePinUnlocked(context: Context): Boolean {
-        val active = getActiveProfile(context)
-        if (!active.hasPin) return false
-        val until = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            .getLong(PREF_ADULT_UNLOCKED_UNTIL_MS, 0L)
-        return until > System.currentTimeMillis()
+        synchronized(storeLock) {
+            val active = getActiveProfile(context)
+            if (!active.hasPin) return false
+            val until = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .getLong(PREF_ADULT_UNLOCKED_UNTIL_MS, 0L)
+            return until > System.currentTimeMillis()
+        }
     }
 
-    fun activateLocalGuestMode(context: Context, label: String, expiresAtMs: Long) {
-        upsertProfile(
-            context = context,
-            id = GUEST_PROFILE_ID,
-            name = label.trim().ifBlank { "Gast (Lese-Modus)" },
-            avatarEmoji = "🎟️",
-            maxFskAge = 16,
-            isGuest = true
-        )
-        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            .edit()
-            .putString(PREF_ACTIVE_PROFILE_ID, GUEST_PROFILE_ID)
-            .putLong(KEY_GUEST_EXPIRES_AT, expiresAtMs)
-            .putString(KEY_GUEST_LABEL, label.trim())
-            .apply()
+    fun activateLocalGuestMode(context: Context, label: String, expiresAtMs: Long): Result<HouseholdProfile> {
+        synchronized(storeLock) {
+            val guestRes = upsertProfile(
+                context = context,
+                id = GUEST_PROFILE_ID,
+                name = label.trim().ifBlank { "Gast (Lese-Modus)" },
+                avatarEmoji = "🎟️",
+                maxFskAge = 16,
+                isGuest = true
+            )
+            if (guestRes.isFailure) {
+                return guestRes
+            }
+            val saved = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .edit()
+                .putString(PREF_ACTIVE_PROFILE_ID, GUEST_PROFILE_ID)
+                .putLong(KEY_GUEST_EXPIRES_AT, expiresAtMs)
+                .putString(KEY_GUEST_LABEL, label.trim())
+                .remove(PREF_ADULT_UNLOCKED_UNTIL_MS)
+                .commit()
+            if (!saved) {
+                return Result.failure(IllegalStateException("Gast-Modus konnte nicht gespeichert werden."))
+            }
+            return guestRes
+        }
     }
 
     fun getGuestExpiresAtMs(context: Context): Long {
@@ -553,13 +605,18 @@ object HouseholdProfileStore {
     fun deleteProfile(context: Context, rawProfileId: String): Boolean {
         val safeId = runCatching { sanitizeProfileId(rawProfileId) }.getOrNull() ?: return false
         if (safeId == DEFAULT_PROFILE_ID) return false
-        val current = listProfiles(context).filterNot { it.id == safeId }
-        saveProfiles(context, current.ifEmpty { defaultSeedProfiles() })
-        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        if (prefs.getString(PREF_ACTIVE_PROFILE_ID, DEFAULT_PROFILE_ID) == safeId) {
-            prefs.edit().putString(PREF_ACTIVE_PROFILE_ID, DEFAULT_PROFILE_ID).apply()
+        synchronized(storeLock) {
+            val current = listProfiles(context).filterNot { it.id == safeId }
+            saveProfiles(context, current.ifEmpty { defaultSeedProfiles() })
+            val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            if (prefs.getString(PREF_ACTIVE_PROFILE_ID, DEFAULT_PROFILE_ID) == safeId) {
+                prefs.edit()
+                    .putString(PREF_ACTIVE_PROFILE_ID, DEFAULT_PROFILE_ID)
+                    .remove(PREF_ADULT_UNLOCKED_UNTIL_MS)
+                    .commit()
+            }
+            return true
         }
-        return true
     }
 
     fun buildActiveProfileJsonString(context: Context): String {

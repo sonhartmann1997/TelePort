@@ -251,13 +251,23 @@ class OpsOfflineMixin:
         db_name = self.db_name_row.get_text().strip()
         bkp_dir = Path(self.backup_dir_row.get_text().strip())
         bkp_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            os.chmod(bkp_dir, 0o700)
+        except OSError:
+            pass
         out_file = str(bkp_dir / f"{db_name}-backup-{time.strftime('%Y%m%d-%H%M%S')}.sql")
-        self._run_background(
-            "Cloud-Datenbank sichern",
-            lambda: (
-                lambda r: (r[0] == 0, f"Sicherung gespeichert: {Path(out_file).name}" if r[0] == 0 else "Sicherung fehlgeschlagen.")
-            )(self._exec_sync_host(["npx", "-y", "wrangler", "d1", "export", db_name, "--remote", f"--output={out_file}"], repo_dir)),
-        )
+
+        def _do_backup():
+            r = self._exec_sync_host(["npx", "-y", "wrangler", "d1", "export", db_name, "--remote", f"--output={out_file}"], repo_dir)
+            if r[0] == 0:
+                try:
+                    os.chmod(out_file, 0o600)
+                except OSError:
+                    pass
+                return True, f"Sicherung gespeichert: {Path(out_file).name}"
+            return False, "Sicherung fehlgeschlagen."
+
+        self._run_background("Cloud-Datenbank sichern", _do_backup)
 
     def _on_query_d1_status(self, _btn: Gtk.Button) -> None:
         self.log_toggle_btn.set_active(True)

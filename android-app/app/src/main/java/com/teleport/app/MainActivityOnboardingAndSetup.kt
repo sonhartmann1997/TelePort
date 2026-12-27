@@ -862,6 +862,7 @@ internal fun MainActivity.showNativeSasPairingOverlay(
                         statusHintView.text = "2. Handy erkannt! Bitte bestätige auf dem Handy, dass der 5-stellige SAS-Code exakt übereinstimmt."
                     }
                     is TeleportAuthClient.PairingPollState.Approved -> {
+                        lanP2pDisposed = false
                         cachedPairedKeyringState = true
                         sasBadgeView.text = "✓ GEKOPPELT"
                         statusHintView.setTextColor(Color.parseColor("#34D399"))
@@ -1187,6 +1188,7 @@ internal fun MainActivity.showNativeTvLivePairingOverlay(
                         }
                     }
                     is TeleportAuthClient.LivePairingPollState.Approved -> {
+                        lanP2pDisposed = false
                         cachedPairedKeyringState = true
                         cachedVipState = true
                         refreshStatusBarPills()
@@ -1326,6 +1328,7 @@ internal fun MainActivity.showMagicLinkWelcomeConfirmDialog(magic: TeleportCrypt
                             configuredServerOrigin = ServerConfigStore.extractOrigin(saved)
                         }
                     }
+                    lanP2pDisposed = false
                     cachedPairedKeyringState = true
                     cachedVipState = true
                     refreshStatusBarPills()
@@ -1457,6 +1460,7 @@ internal fun MainActivity.showNativeInviteCodeDialog(preferredOrigin: String? = 
                             configuredServerOrigin = ServerConfigStore.extractOrigin(saved)
                         }
                     }
+                    lanP2pDisposed = false
                     cachedPairedKeyringState = true
                     cachedVipState = true
                     refreshStatusBarPills()
@@ -2204,6 +2208,7 @@ internal fun MainActivity.showInitialCatalogSyncOverlay(
             backgroundContinueBtn.text = "Mediathek mit bisherigem Stand öffnen"
             retrySyncBtn.requestFocus()
         } catch (e: Exception) {
+            android.util.Log.e("TelePortSync", "Initial delta sync failed", e)
             if (!isActive || isFinishing || isDestroyed) return@launch
             initialSyncActive = false
             updateKeepScreenOnFlag()
@@ -2257,6 +2262,7 @@ internal fun MainActivity.showNativeTdlibQrOverlay(customQrLink: String? = null)
     hidePairingOverlay()
     activeTdLibLoginDialog?.dismiss()
 
+    var createdDialog: TdLibLoginDialog? = null
     val loginDialog = TdLibLoginDialog(
         activity = this,
         onAuthenticated = { tgUserId ->
@@ -2285,11 +2291,15 @@ internal fun MainActivity.showNativeTdlibQrOverlay(customQrLink: String? = null)
             }
         },
         onDismissed = {
-            pendingPlaybackPayloadAfterTdlibAuth = null
-            notifyWebViewNativeStatusChanged()
-            restoreFocusAfterNativeOverlay()
+            if (createdDialog != null && activeTdLibLoginDialog === createdDialog) {
+                activeTdLibLoginDialog = null
+                pendingPlaybackPayloadAfterTdlibAuth = null
+                notifyWebViewNativeStatusChanged()
+                restoreFocusAfterNativeOverlay()
+            }
         }
     )
+    createdDialog = loginDialog
     activeTdLibLoginDialog = loginDialog
     loginDialog.show()
 }

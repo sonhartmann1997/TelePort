@@ -110,6 +110,12 @@ class TdLibSinglePassUploader(
             return "tp_${TeleportCrypto.bytesToHex(TeleportCrypto.randomBytes(16))}.bin"
         }
 
+        internal val jobExecutionMutexes = java.util.concurrent.ConcurrentHashMap<String, kotlinx.coroutines.sync.Mutex>()
+
+        internal fun mutexForJob(jobId: String): kotlinx.coroutines.sync.Mutex {
+            return jobExecutionMutexes.computeIfAbsent(sanitizeJobId(jobId)) { kotlinx.coroutines.sync.Mutex() }
+        }
+
         internal fun sanitizeJobId(jobId: String): String {
             val safe = jobId.replace(Regex("[^A-Za-z0-9._-]"), "_")
                 .replace("..", "_")
@@ -1191,7 +1197,7 @@ class TdLibSinglePassUploader(
     }
 
     private fun checkpointAadForJob(jobId: String): ByteArray {
-        return "tp-v1-upload-checkpoint|$jobId".toByteArray(Charsets.UTF_8)
+        return "tp-v1-upload-checkpoint|${sanitizeJobId(jobId)}".toByteArray(Charsets.UTF_8)
     }
 
     /**
@@ -1320,6 +1326,9 @@ class TdLibSinglePassUploader(
             "Speicher-/Mirror-Kanal muss eine Supergroup-/Kanal-ID (-100...) sein (erhalten: ${spec.targetChannelId})."
         }
 
+        val jobLock = mutexForJob(spec.jobId)
+        jobLock.lock()
+        try {
         // Ensure TDLib user session is started and ready (do NOT block Telegram part uploads if Admin Vault is locked!)
         tdLibManager.ensureStarted()
         val authState = tdLibManager.authUiState.value
@@ -1608,6 +1617,9 @@ class TdLibSinglePassUploader(
         } finally {
             Arrays.fill(streamKey, 0.toByte())
             Arrays.fill(streamIv, 0.toByte())
+        }
+        } finally {
+            jobLock.unlock()
         }
     }
 
@@ -1917,7 +1929,8 @@ class TdLibSinglePassUploader(
             val rowEpisode = rowObj.optInt("episode", episode).coerceAtLeast(0)
             val rowRevId = rowObj.optLong("revision_id", 0L).coerceAtLeast(0L)
             val rowKv = rowObj.optInt("key_version", max(1, keystoreVault.getCurrentKeyVersion())).coerceAtLeast(1)
-            val appKey = keystoreVault.getLiveAppKey(rowKv) ?: return
+            val appKey = keystoreVault.getLiveAppKey(rowKv)
+                ?: throw IllegalStateException("Fehlender App-Key (v$rowKv) beim Zusammenführen bestehender Quellen für $mediaId.")
             try {
                 val aadV2Primary = TeleportCrypto.buildMediaSourcesAadV2(rowMediaId, rowSeason, rowEpisode, rowKv, rowRevId)
                 val aadV1Primary = TeleportCrypto.buildMediaSourcesAad(rowMediaId, rowSeason, rowEpisode, rowKv)
@@ -1930,7 +1943,7 @@ class TdLibSinglePassUploader(
                         bucketSize = TeleportCryptoV2.BUCKET_SIZE_CATALOG,
                         maxBytes = TeleportCrypto.INFLATE_MAX_CATALOG_BYTES
                     )
-                } catch (_e: Exception) {
+                } catch (decErr: Exception) {
                     if (rowMediaId != mediaId) {
                         val aadV2Alt = TeleportCrypto.buildMediaSourcesAadV2(mediaId, rowSeason, rowEpisode, rowKv, rowRevId)
                         val aadV1Alt = TeleportCrypto.buildMediaSourcesAad(mediaId, rowSeason, rowEpisode, rowKv)
@@ -1943,51 +1956,52 @@ class TdLibSinglePassUploader(
                             maxBytes = TeleportCrypto.INFLATE_MAX_CATALOG_BYTES
                         )
                     } else {
-                        return
+                        throw decErr
                     }
                 }
                 val parsed = JSONObject(plain)
                 absorbSourcesArray(parsed.optJSONArray("sources"))
-            } catch (_e: Exception) {
-                // Skip unreadable envelope; fallback below will still merge local/checkpoint sources
             } finally {
                 Arrays.fill(appKey, 0.toByte())
             }
         }
 
-        // 1. Primary: Fetch authoritative existing media_sources from Worker
-        try {
-            val activeBaseUrl = ServerConfigStore.getActiveUrl(appContext)?.trim().orEmpty()
-            val origin = ServerConfigStore.extractOrigin(activeBaseUrl)
-            if (!origin.isNullOrBlank() && !ServerConfigStore.isOfflineOrigin(origin)) {
-                val url = "$origin/api/media/${Uri.encode(mediaId)}/sources?season=${max(0, season)}&episode=${max(0, episode)}"
-                val resp = authClient.executeAuthenticatedRequestWithAutoRetry(
+        // 1. Primary: Fetch authoritative existing media_sources from Worker (fail closed on non-404 errors)
+        val activeBaseUrl = ServerConfigStore.getActiveUrl(appContext)?.trim().orEmpty()
+        val origin = ServerConfigStore.extractOrigin(activeBaseUrl)
+        if (!origin.isNullOrBlank() && !ServerConfigStore.isOfflineOrigin(origin)) {
+            val url = "$origin/api/media/${Uri.encode(mediaId)}/sources?season=${max(0, season)}&episode=${max(0, episode)}"
+            val resp = try {
+                authClient.executeAuthenticatedRequestWithAutoRetry(
                     method = "GET",
                     url = url,
                     payload = null
                 )
-                if (resp.isSuccessful && resp.json != null) {
-                    val root = resp.json
-                    val topEnc = root.optString("encrypted_sources_b64u", "").trim()
-                    if (topEnc.isNotEmpty()) {
-                        decryptRowAndAbsorb(root)
-                    } else {
-                        val rowsArr = root.optJSONArray("items") ?: root.optJSONArray("sources")
-                        if (rowsArr != null) {
-                            for (i in 0 until rowsArr.length()) {
-                                val item = rowsArr.optJSONObject(i) ?: continue
-                                if (item.has("encrypted_sources_b64u")) {
-                                    decryptRowAndAbsorb(item)
-                                } else if (item.has("source_id") || item.has("chunks")) {
-                                    absorbSourcesArray(JSONArray().put(item))
-                                }
+            } catch (apiEx: TeleportWorkerApiException) {
+                if (apiEx.statusCode == 404) null else throw apiEx
+            }
+            if (resp != null && !resp.isSuccessful && resp.statusCode != 404) {
+                throw IOException("Bestehende Quellen konnten nicht geladen werden (HTTP ${resp.statusCode}) — Commit abgebrochen, um Datenverlust zu verhindern.")
+            }
+            if (resp != null && resp.isSuccessful && resp.json != null) {
+                val root = resp.json
+                val topEnc = root.optString("encrypted_sources_b64u", "").trim()
+                if (topEnc.isNotEmpty()) {
+                    decryptRowAndAbsorb(root)
+                } else {
+                    val rowsArr = root.optJSONArray("items") ?: root.optJSONArray("sources")
+                    if (rowsArr != null) {
+                        for (i in 0 until rowsArr.length()) {
+                            val item = rowsArr.optJSONObject(i) ?: continue
+                            if (item.has("encrypted_sources_b64u")) {
+                                decryptRowAndAbsorb(item)
+                            } else if (item.has("source_id") || item.has("chunks")) {
+                                absorbSourcesArray(JSONArray().put(item))
                             }
                         }
                     }
                 }
             }
-        } catch (_e: Exception) {
-            // Fall through to local catalogDb fallback
         }
 
         // 2. Fallback / Supplement: Merge cached decrypted media_sources from local catalogDb
@@ -2397,7 +2411,6 @@ class TdLibSinglePassUploader(
 
             var retried401 = false
             var retriedKeyVersionStale = false
-            var retriedVersionConflict = false
             var statusCode: Int
             var respBody: String
 
@@ -2450,18 +2463,11 @@ class TdLibSinglePassUploader(
                             )
                             continue
                         }
-                    } else if (errCode == "VERSION_CONFLICT" && !retriedVersionConflict) {
-                        val serverRevId = errJson?.optLong("server_revision_id", -1L) ?: -1L
-                        if (serverRevId >= 0L) {
-                            retriedVersionConflict = true
-                            activeClientBaseRevisionId = serverRevId
-                            rawBodyBytes = buildEncryptedBatchBodyBytes(
-                                kv = activeKeyVersion,
-                                appKey = activeLiveAppKey!!,
-                                baseRevId = activeClientBaseRevisionId
-                            )
-                            continue
-                        }
+                    } else if (errCode == "VERSION_CONFLICT") {
+                        // Fail closed instead of blindly rebasing stale catalog/sources over a newer server revision.
+                        throw IOException(
+                            "VERSION_CONFLICT auf Server (neuere Revision vorhanden) — bitte Upload-Commit erneut ausführen, damit aktuelle Quellen neu zusammengeführt werden."
+                        )
                     }
                 }
                 break

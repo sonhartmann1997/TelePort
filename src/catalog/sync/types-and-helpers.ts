@@ -81,6 +81,13 @@ export interface TelePortNativeBridgeApi {
   isPaired?: () => boolean;
   isTdlibAuthorized?: () => boolean;
   getLocalCatalogPage?: (mediaType: string, limit: number, offset: number) => string;
+  getLocalCatalogSortedPage?: (
+    mediaType: string,
+    sortMode: string,
+    limit: number,
+    offset: number
+  ) => string;
+  getLocalCatalogCount?: (mediaType: string) => number;
   getLocalMediaDetail?: (mediaId: string) => string;
   getLocalMediaSources?: (mediaId: string, season: number, episode: number) => string;
   searchLocalCatalog?: (query: string, limit: number) => string;

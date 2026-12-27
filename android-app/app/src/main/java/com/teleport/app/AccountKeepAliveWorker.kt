@@ -324,7 +324,7 @@ class AccountKeepAliveWorker(
                 .keystoreVault
                 .resolveEffectiveTdLibCredentials()
         } catch (_clockErr: TeleportKeystoreVault.Companion.ClockNotSyncedException) {
-            return@withContext Result.retry()
+            return@withContext if (runAttemptCount < 8) Result.retry() else Result.failure()
         } ?: return@withContext Result.retry()
 
         val fmt = SimpleDateFormat("dd.MM.yyyy HH:mm", Locale.GERMANY)
@@ -340,7 +340,7 @@ class AccountKeepAliveWorker(
             val wokenOk = try {
                 wakeSingleSlotSequentially(slot.slotId, slotDir, creds.apiId, creds.apiHash)
             } catch (_clockErr: TeleportKeystoreVault.Companion.ClockNotSyncedException) {
-                return@withContext Result.retry()
+                return@withContext if (runAttemptCount < 8) Result.retry() else Result.failure()
             } catch (_e: Exception) {
                 false
             }
@@ -368,9 +368,14 @@ class AccountKeepAliveWorker(
     }
 
     private fun checkSafetyGateNow(): Boolean {
+        val activeTdLibClient = try {
+            TelePortApplication.tdLibManager(applicationContext).hasActiveClient()
+        } catch (_e: Exception) {
+            false
+        }
         return evaluateSafetyGate(
             playerActive = isPlayerPlaybackActive(applicationContext),
-            uploadActive = TdLibUploadWorker.liveProgressFlow.value != null,
+            uploadActive = TdLibUploadWorker.isUploadActive() || activeTdLibClient,
             unmeteredWifi = isUnmeteredWifiConnected(applicationContext)
         )
     }
@@ -387,29 +392,37 @@ class AccountKeepAliveWorker(
         return try {
             val readyDeferred = CompletableDeferred<Boolean>()
             val closedDeferred = CompletableDeferred<Boolean>()
-            var clientRef: Client? = null
+            val clientRef = java.util.concurrent.atomic.AtomicReference<Client?>(null)
+            val waitParamsPending = java.util.concurrent.atomic.AtomicBoolean(false)
+            val buildParams: () -> TdApi.SetTdlibParameters = {
+                TdApi.SetTdlibParameters().apply {
+                    useTestDc = false
+                    databaseDirectory = dbDir.absolutePath
+                    filesDirectory = filesDir.absolutePath
+                    databaseEncryptionKey = encKey
+                    useFileDatabase = false
+                    useChatInfoDatabase = false
+                    useMessageDatabase = false
+                    useSecretChats = false
+                    this.apiId = apiId
+                    this.apiHash = apiHash
+                    systemLanguageCode = Locale.getDefault().language.ifEmpty { "de" }
+                    deviceModel = (Build.MODEL ?: "").ifEmpty { "TelePort KeepAlive" }
+                    systemVersion = (Build.VERSION.RELEASE ?: "").ifEmpty { Build.VERSION.SDK_INT.toString() }
+                    applicationVersion = BuildConfig.VERSION_NAME
+                }
+            }
 
             val updatesHandler = Client.ResultHandler { obj ->
                 if (obj is TdApi.UpdateAuthorizationState) {
                     when (obj.authorizationState) {
                         is TdApi.AuthorizationStateWaitTdlibParameters -> {
-                            val params = TdApi.SetTdlibParameters().apply {
-                                useTestDc = false
-                                databaseDirectory = dbDir.absolutePath
-                                filesDirectory = filesDir.absolutePath
-                                databaseEncryptionKey = encKey
-                                useFileDatabase = false
-                                useChatInfoDatabase = false
-                                useMessageDatabase = false
-                                useSecretChats = false
-                                this.apiId = apiId
-                                this.apiHash = apiHash
-                                systemLanguageCode = Locale.getDefault().language.ifEmpty { "de" }
-                                deviceModel = (Build.MODEL ?: "").ifEmpty { "TelePort KeepAlive" }
-                                systemVersion = (Build.VERSION.RELEASE ?: "").ifEmpty { Build.VERSION.SDK_INT.toString() }
-                                applicationVersion = BuildConfig.VERSION_NAME
+                            val active = clientRef.get()
+                            if (active != null) {
+                                active.send(buildParams(), {}, {})
+                            } else {
+                                waitParamsPending.set(true)
                             }
-                            clientRef?.send(params, {}, {})
                         }
 
                         is TdApi.AuthorizationStateReady -> {
@@ -429,7 +442,10 @@ class AccountKeepAliveWorker(
             val errHandler = Client.ExceptionHandler { }
 
             val client = Client.create(updatesHandler, errHandler, errHandler)
-            clientRef = client
+            clientRef.set(client)
+            if (waitParamsPending.compareAndSet(true, false)) {
+                client.send(buildParams(), {}, {})
+            }
             val isReady = withTimeoutOrNull(10_000L) { readyDeferred.await() } ?: false
             if (isReady) {
                 val getMeDone = CompletableDeferred<Boolean>()

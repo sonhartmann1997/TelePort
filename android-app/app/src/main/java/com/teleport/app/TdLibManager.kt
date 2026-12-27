@@ -235,7 +235,8 @@ class TdLibManager private constructor(
             methodKey: String,
             nowMs: Long = System.currentTimeMillis()
         ): Long {
-            val methodUntil = floodWaitMap[methodKey] ?: 0L
+            val normKey = if (methodKey == GLOBAL_FLOOD_WAIT_KEY) GLOBAL_FLOOD_WAIT_KEY else methodKey.trim().lowercase(Locale.ROOT)
+            val methodUntil = maxOf(floodWaitMap[methodKey] ?: 0L, floodWaitMap[normKey] ?: 0L)
             val globalUntil = floodWaitMap[GLOBAL_FLOOD_WAIT_KEY] ?: 0L
             val effectiveUntil = maxOf(methodUntil, globalUntil)
             return maxOf(0L, effectiveUntil - nowMs)
@@ -267,8 +268,9 @@ class TdLibManager private constructor(
             val bufferedSeconds = maxOf(1L, ceil(rawSeconds.toDouble() * 1.20).toLong())
             val unblockAtMs = nowMs + (bufferedSeconds * 1000L)
 
-            floodWaitMap[methodKey] = unblockAtMs
-            return unblockAtMs
+            val normKey = if (methodKey == GLOBAL_FLOOD_WAIT_KEY) GLOBAL_FLOOD_WAIT_KEY else methodKey.trim().lowercase(Locale.ROOT)
+            floodWaitMap.merge(normKey, unblockAtMs) { old, new -> maxOf(old, new) }
+            return floodWaitMap[normKey] ?: unblockAtMs
         }
 
         internal fun isDatabaseBrokenError(code: Int, message: String): Boolean {
@@ -522,6 +524,14 @@ class TdLibManager private constructor(
     @Volatile
     private var tdClient: Client? = null
 
+    fun hasActiveClient(): Boolean = tdClient != null
+
+    private val handoverLockGuard = Any()
+    private var handoverLockStream: java.io.RandomAccessFile? = null
+    private var handoverFileLock: java.nio.channels.FileLock? = null
+
+    private val clientClosedDeferreds = ConcurrentHashMap<Client, CompletableDeferred<Unit>>()
+
     @Volatile
     private var dynamicConfig: TeleportAuthClient.TdLibDynamicConfig? = null
 
@@ -719,9 +729,58 @@ class TdLibManager private constructor(
      * lock on `noBackupFilesDir/tdlib_db` is released before handing off to / returning from the
      * isolated `:player` process (never cloning `tdlib/`).
      */
+    private fun acquireHandoverLock(timeoutMs: Long = 4_500L): Boolean {
+        val lockFile = File(appContext.noBackupFilesDir, "tdlib_db.handover.lock")
+        val deadlineNanos = System.nanoTime() + timeoutMs * 1_000_000L
+        while (true) {
+            synchronized(handoverLockGuard) {
+                if (handoverFileLock?.isValid == true) {
+                    return true
+                }
+                try {
+                    val raf = handoverLockStream ?: java.io.RandomAccessFile(lockFile, "rw").also {
+                        handoverLockStream = it
+                    }
+                    val fl = raf.channel.tryLock()
+                    if (fl != null) {
+                        handoverFileLock = fl
+                        return true
+                    }
+                } catch (_ovl: java.nio.channels.OverlappingFileLockException) {
+                    return true
+                } catch (_io: Exception) {
+                    return false
+                }
+            }
+            if (System.nanoTime() >= deadlineNanos) {
+                return false
+            }
+            try {
+                Thread.sleep(100L)
+            } catch (_ie: InterruptedException) {
+                Thread.currentThread().interrupt()
+                return false
+            }
+        }
+    }
+
+    private fun releaseHandoverLock() {
+        synchronized(handoverLockGuard) {
+            try {
+                handoverFileLock?.release()
+            } catch (_e: Exception) {}
+            handoverFileLock = null
+            try {
+                handoverLockStream?.close()
+            } catch (_e: Exception) {}
+            handoverLockStream = null
+        }
+    }
+
     suspend fun suspendForProcessHandover(timeoutMs: Long = 5_000L): Boolean = clientMutex.withLock {
         val current = tdClient
         if (current == null) {
+            releaseHandoverLock()
             if (_authUiState.value !is AuthUiState.Closed) {
                 _authUiState.value = AuthUiState.Closed
             }
@@ -737,6 +796,7 @@ class TdLibManager private constructor(
             } ?: false
         } finally {
             tdClient = null
+            releaseHandoverLock()
             if (_authUiState.value !is AuthUiState.Closed) {
                 _authUiState.value = AuthUiState.Closed
             }
@@ -1056,6 +1116,10 @@ class TdLibManager private constructor(
     }
 
     private fun createAndBindTdClientLocked() {
+        if (!acquireHandoverLock(timeoutMs = 4_500L)) {
+            _authUiState.value = AuthUiState.Closed
+            return
+        }
         try {
             Client.execute(TdApi.SetLogVerbosityLevel(1))
         } catch (_e: Throwable) {
@@ -1064,14 +1128,23 @@ class TdLibManager private constructor(
 
         _authUiState.value = AuthUiState.InitializingParameters
 
+        val clientHolder = arrayOfNulls<Client>(1)
         val updatesHandler = Client.ResultHandler { obj ->
-            handleIncomingTdLibObject(obj)
+            handleIncomingTdLibObject(obj, clientHolder[0])
         }
         val exceptionHandler = Client.ExceptionHandler { err ->
             handleTdLibException(err)
         }
 
-        tdClient = Client.create(updatesHandler, exceptionHandler, exceptionHandler)
+        val created = try {
+            Client.create(updatesHandler, exceptionHandler, exceptionHandler)
+        } catch (err: Throwable) {
+            releaseHandoverLock()
+            throw err
+        }
+        clientHolder[0] = created
+        clientClosedDeferreds[created] = CompletableDeferred()
+        tdClient = created
         applyCurrentNetworkTypeToTdLib()
     }
 
@@ -1079,11 +1152,21 @@ class TdLibManager private constructor(
     // 4. TDLib Update & Authorization State Machine
     // =========================================================================
 
-    private fun handleIncomingTdLibObject(obj: TdApi.Object?) {
-        when (obj) {
-            is TdApi.UpdateAuthorizationState -> {
-                handleAuthorizationState(obj.authorizationState)
+    private fun handleIncomingTdLibObject(obj: TdApi.Object?, sourceClient: Client? = null) {
+        if (obj is TdApi.UpdateAuthorizationState) {
+            if (obj.authorizationState is TdApi.AuthorizationStateClosed && sourceClient != null) {
+                clientClosedDeferreds.remove(sourceClient)?.complete(Unit)
             }
+            if (sourceClient != null && sourceClient !== tdClient) {
+                return
+            }
+            handleAuthorizationState(obj.authorizationState)
+            return
+        }
+        if (sourceClient != null && sourceClient !== tdClient) {
+            return
+        }
+        when (obj) {
 
             is TdApi.UpdateConnectionState -> {
                 val prev = latestConnectionState
@@ -1173,6 +1256,7 @@ class TdLibManager private constructor(
             is TdApi.AuthorizationStateClosed -> {
                 _authUiState.value = AuthUiState.Closed
                 tdClient = null
+                releaseHandoverLock()
             }
         }
     }
@@ -2229,6 +2313,7 @@ class TdLibManager private constructor(
         val errCode = error?.code ?: 500
         val errMsg = error?.message ?: "UpdateMessageSendFailed (chatId=${message?.chatId ?: 0L})"
         RecordFloodWaitIfApplicable("sendMessage", errCode, errMsg)
+        RecordFloodWaitIfApplicable("sendMessageDocument", errCode, errMsg)
         val rpcErr = TdLibRpcException(code = errCode, message = errMsg)
         recentFailedMessagesByOldId[oldMessageId] = Pair(rpcErr, now)
         evictStaleMessageSendCaches(now)
@@ -2515,6 +2600,9 @@ class TdLibManager private constructor(
             "Ungültiger TDLib-Auth-Snapshot-Header"
         }
         val ivLen = blob[1].toInt() and 0xFF
+        require(ivLen in 12..16 && 2 + ivLen + 16 < blob.size) {
+            "Ungültige TDLib-Auth-Snapshot-IV-Länge: $ivLen"
+        }
         val iv = blob.copyOfRange(2, 2 + ivLen)
         val cipherWithTag = blob.copyOfRange(2 + ivLen, blob.size)
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
@@ -2525,6 +2613,7 @@ class TdLibManager private constructor(
 
     private fun getOrCreateDatabaseEncryptionKey(): ByteArray {
         val savedB64u = prefs.getString(PREF_DB_ENC_BLOB_B64U, null)
+        var mustResetCorruptDb = false
         if (!savedB64u.isNullOrBlank()) {
             var lastTransientErr: Exception? = null
             var isPermanentCorruption = false
@@ -2548,7 +2637,8 @@ class TdLibManager private constructor(
                     }
                     val permanent = e is AEADBadTagException ||
                         e is KeyPermanentlyInvalidatedException ||
-                        e is IllegalArgumentException
+                        e is IllegalArgumentException ||
+                        e is IndexOutOfBoundsException
                     if (permanent) {
                         isPermanentCorruption = true
                         break
@@ -2567,6 +2657,7 @@ class TdLibManager private constructor(
             if (!isPermanentCorruption && lastTransientErr != null) {
                 throw lastTransientErr
             }
+            mustResetCorruptDb = isPermanentCorruption
         }
         val freshKey = TeleportCrypto.randomBytes(32)
         try {
@@ -2576,6 +2667,16 @@ class TdLibManager private constructor(
                 .commit()
             if (!saved) {
                 throw IOException("Konnte TDLib-Datenbankschlüssel nicht persistent speichern.")
+            }
+            if (mustResetCorruptDb) {
+                try {
+                    tdlibDatabaseDirectory.listFiles()?.forEach { file ->
+                        if (file.name != authSnapshotFile.name) {
+                            file.deleteRecursively()
+                        }
+                    }
+                } catch (_e: Exception) {
+                }
             }
         } catch (e: TeleportKeystoreVault.Companion.ClockNotSyncedException) {
             java.util.Arrays.fill(freshKey, 0.toByte())
@@ -2676,12 +2777,23 @@ class TdLibManager private constructor(
         val oldClient = tdClient
         tdClient = null
         if (oldClient != null) {
+            val closedSignal = clientClosedDeferreds[oldClient]
             try {
                 withTimeoutOrNull(4_000L) {
                     sendOnClientSuspend(oldClient, TdApi.Close())
                 }
             } catch (_e: Exception) {
                 // Best-effort close of the broken native client before touching tdlib_db
+            }
+            if (closedSignal != null) {
+                try {
+                    withTimeoutOrNull(4_000L) {
+                        closedSignal.await()
+                    }
+                } catch (_e: Exception) {
+                } finally {
+                    clientClosedDeferreds.remove(oldClient, closedSignal)
+                }
             }
         }
         val dbDir = tdlibDatabaseDirectory
@@ -3001,17 +3113,24 @@ class TdLibManager private constructor(
      * Marks a file or directory inside `cacheDir/tdlib_files` as an active upload-staging path
      * so the Startup-Janitor never deletes it.
      */
+    private fun normalizeStagingPath(file: File): String =
+        try {
+            file.canonicalPath
+        } catch (_e: Exception) {
+            file.absolutePath
+        }
+
     fun registerUploadStagingFile(file: File) {
-        activeUploadStagingPaths.add(file.absolutePath)
+        activeUploadStagingPaths.add(normalizeStagingPath(file))
     }
 
     fun unregisterUploadStagingFile(file: File) {
-        activeUploadStagingPaths.remove(file.absolutePath)
+        activeUploadStagingPaths.remove(normalizeStagingPath(file))
     }
 
     fun isActiveUploadStagingPath(file: File): Boolean {
-        val abs = file.absolutePath
-        return activeUploadStagingPaths.any { abs == it || abs.startsWith("$it/") }
+        val candidate = normalizeStagingPath(file)
+        return activeUploadStagingPaths.any { candidate == it || candidate.startsWith("$it/") }
     }
 
     private fun isUploadStagingFile(file: File): Boolean {

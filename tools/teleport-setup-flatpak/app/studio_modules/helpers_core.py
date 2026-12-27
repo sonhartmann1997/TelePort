@@ -10,6 +10,7 @@ import os
 import re
 import shlex
 import socket
+import stat
 import subprocess
 import sys
 import tempfile
@@ -33,8 +34,122 @@ DEFAULT_STATE_FILE = HOME / ".local" / "share" / "teleport-setup" / "import-stat
 DEFAULT_OFFLINE_VAULT_DIR = HOME / ".local" / "share" / "teleport-setup" / "offline_vault"
 OFFLINE_MIN_FREE_BYTES = 1024 * 1024 * 1024
 STUDIO_LOG_FILE = HOME / ".local" / "share" / "teleport-setup" / "studio.log"
-DEFAULT_CHUNKS_DIR = Path("/tmp/teleport-import/chunks")
+
+
+def _default_import_base_dir() -> Path:
+    """Returns the user-private teleport-import base dir shared between host CLI and Flatpak.
+
+    Flatpak overrides XDG_STATE_HOME to ~/.var/app/<app-id>/.local/state, which would diverge
+    from host scripts invoked via `flatpak-spawn --host`. Because the manifest grants
+    `--filesystem=home`, ~/.local/state/teleport-import matches identically across both contexts.
+    """
+    if not IN_FLATPAK:
+        xdg = os.environ.get("XDG_STATE_HOME", "").strip()
+        if xdg and "\x00" not in xdg and os.path.isabs(xdg):
+            return Path(xdg) / "teleport-import"
+    return HOME / ".local" / "state" / "teleport-import"
+
+
+DEFAULT_IMPORT_BASE_DIR = _default_import_base_dir()
+DEFAULT_CHUNKS_DIR = DEFAULT_IMPORT_BASE_DIR / "chunks"
 LOCAL_GH_BIN = str(HOME / ".local" / "bin" / "gh")
+
+
+def _is_same_or_child_path(candidate: Path, base: Path) -> bool:
+    try:
+        candidate.relative_to(base)
+        return True
+    except ValueError:
+        return False
+
+
+def ensure_private_dir_0700(
+    target_dir: "Path | str",
+    label: str = "dir",
+    *,
+    enforce_mode_0700: bool = True,
+    create_if_missing: bool = True,
+    skip_chmod_if_home: bool = False,
+) -> Path:
+    """Validates a target directory via os.lstat (no symlinks, current-user owner, mode 0700)."""
+    resolved = Path(os.path.abspath(str(target_dir)))
+    current_uid = os.getuid() if hasattr(os, "getuid") else None
+    base_dir = Path(os.path.abspath(str(_default_import_base_dir())))
+    is_home_dir = resolved == Path(os.path.abspath(str(HOME)))
+
+    if resolved != base_dir and _is_same_or_child_path(resolved, base_dir):
+        ensure_private_dir_0700(
+            base_dir,
+            "importBaseDir",
+            enforce_mode_0700=enforce_mode_0700,
+            create_if_missing=create_if_missing,
+        )
+
+    exists = False
+    try:
+        st = os.lstat(str(resolved))
+        if stat.S_ISLNK(st.st_mode):
+            raise PermissionError(f"PRIVATE_DIR_SYMLINK_FORBIDDEN ({label}): '{resolved}' must not be a symlink")
+        if not stat.S_ISDIR(st.st_mode):
+            raise NotADirectoryError(f"PRIVATE_DIR_NOT_A_DIRECTORY ({label}): '{resolved}' must be a directory")
+        if current_uid is not None and st.st_uid != current_uid:
+            raise PermissionError(
+                f"PRIVATE_DIR_WRONG_OWNER ({label}): '{resolved}' is owned by uid {st.st_uid}, expected {current_uid}"
+            )
+        exists = True
+    except FileNotFoundError:
+        pass
+
+    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+
+    def _verify_and_chmod(path_obj: Path, allow_skip_chmod: bool = False) -> None:
+        fd = -1
+        try:
+            fd = os.open(str(path_obj), dir_flags)
+            fst = os.fstat(fd)
+            if not stat.S_ISDIR(fst.st_mode):
+                raise NotADirectoryError(f"PRIVATE_DIR_NOT_A_DIRECTORY ({label}): '{path_obj}' must be a directory")
+            if current_uid is not None and fst.st_uid != current_uid:
+                raise PermissionError(
+                    f"PRIVATE_DIR_WRONG_OWNER ({label}): '{path_obj}' is owned by uid {fst.st_uid}, expected {current_uid}"
+                )
+            if enforce_mode_0700 and not (allow_skip_chmod and is_home_dir) and stat.S_IMODE(fst.st_mode) != 0o700:
+                os.fchmod(fd, 0o700)
+        except OSError as exc:
+            if exc.errno == getattr(os, "ELOOP", 40) or exc.errno == 40:
+                raise PermissionError(
+                    f"PRIVATE_DIR_SYMLINK_FORBIDDEN ({label}): '{path_obj}' must not be a symlink"
+                ) from exc
+            raise
+        finally:
+            if fd >= 0:
+                os.close(fd)
+
+    if not exists:
+        if not create_if_missing:
+            raise FileNotFoundError(f"PRIVATE_DIR_NOT_FOUND ({label}): '{resolved}'")
+        missing: List[Path] = []
+        cursor = resolved
+        while True:
+            missing.append(cursor)
+            parent = cursor.parent
+            if parent == cursor:
+                break
+            try:
+                os.lstat(str(parent))
+                break
+            except FileNotFoundError:
+                cursor = parent
+        for seg in reversed(missing):
+            try:
+                os.mkdir(str(seg), 0o700)
+            except FileExistsError:
+                pass
+            _verify_and_chmod(seg, allow_skip_chmod=False)
+        return resolved
+
+    _verify_and_chmod(resolved, allow_skip_chmod=skip_chmod_if_home)
+    return resolved
 
 FORBIDDEN_VAULT_CF_KEYS = {
     "ADMIN_ED25519_PRIVATE_KEY",
@@ -51,7 +166,7 @@ _LOG_REDACT_PATTERNS: List[Tuple[re.Pattern, str]] = [
     (re.compile(r"\btpgp_[A-Za-z0-9_-]{8,}"), "tpgp_[REDACTED]"),
     (re.compile(r"([?&](?:api_key|apikey)=)[^&\s\"']+", re.IGNORECASE), r"\1[REDACTED]"),
     (re.compile(r"(Bearer\s+)[A-Za-z0-9._-]{12,}", re.IGNORECASE), r"\1[REDACTED]"),
-    (re.compile(r"\b\d{6,12}:[A-Za-z0-9_-]{25,}\b"), "[TG_BOT_TOKEN_REDACTED]"),
+    (re.compile(r"(?i)(?<=bot)\d{6,12}:[A-Za-z0-9_-]{25,}\b|\b\d{6,12}:[A-Za-z0-9_-]{25,}\b"), "[TG_BOT_TOKEN_REDACTED]"),
     (
         re.compile(
             r'("(?:claim_token|magic_link|copyable_code|pass_token|user_psk|live_app_key|api_hash|private_key|admin_priv_key|session_token|tpkey_code|pwa_invite_link|whatsapp_share_text|telegram_share_text)"\s*:\s*")[^"]+(")',
@@ -63,6 +178,52 @@ _LOG_REDACT_PATTERNS: List[Tuple[re.Pattern, str]] = [
 
 
 _STUDIO_LOG_LOCK = threading.Lock()
+_VAULT_JSON_STORE_LOCK = threading.Lock()
+
+
+def _atomic_write_json_0600(target_path: Path, payload: object) -> None:
+    """Atomically writes JSON using mkstemp (O_EXCL|O_NOFOLLOW semantics) + fchmod(0600) + os.replace."""
+    parent = target_path.parent
+    parent.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(parent, 0o700)
+    except OSError:
+        pass
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{target_path.name}.tmp.", dir=str(parent))
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fd = -1
+            fh.write(json.dumps(payload, indent=2) + "\n")
+        os.replace(tmp_name, str(target_path))
+        try:
+            os.chmod(str(target_path), 0o600)
+        except OSError:
+            pass
+    except Exception:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def _load_json_dict_strict(p: Path) -> Optional[dict]:
+    """Returns {} if missing, parsed dict if valid, or None if existing file is unreadable/corrupt."""
+    if not p.is_file():
+        return {}
+    try:
+        raw = json.loads(p.read_text(encoding="utf-8"))
+        if isinstance(raw, dict):
+            return raw
+    except Exception:
+        pass
+    return None
 
 
 def redact_sensitive_log_text(text: str) -> str:
@@ -76,44 +237,42 @@ def redact_sensitive_log_text(text: str) -> str:
 def load_vault_secrets_0600(vault_dir: str) -> Dict[str, str]:
     """Reads locally saved Cloudflare Worker secrets/tokens from the 0600 vault file."""
     p = Path(vault_dir) / "cloudflare-worker-secrets.json"
-    if not p.is_file():
+    raw = _load_json_dict_strict(p)
+    if not raw:
         return {}
-    try:
-        raw = json.loads(p.read_text(encoding="utf-8"))
-        if isinstance(raw, dict):
-            return {str(k).strip(): str(v).strip() for k, v in raw.items() if isinstance(v, str) and v.strip()}
-    except Exception:
-        pass
-    return {}
+    return {str(k).strip(): str(v).strip() for k, v in raw.items() if isinstance(v, str) and v.strip()}
 
 
 def save_vault_secrets_0600(vault_dir: str, updates: Dict[str, str]) -> bool:
     """Merges non-empty user fields atomically (chmod 0600) into cloudflare-worker-secrets.json."""
     try:
-        vdir = Path(vault_dir)
-        vdir.mkdir(parents=True, exist_ok=True)
-        os.chmod(vdir, 0o700)
-        p = vdir / "cloudflare-worker-secrets.json"
-        existing = load_vault_secrets_0600(vault_dir)
-        changed = False
-        for k, v in updates.items():
-            clean_k = str(k).strip()
-            clean_v = str(v).strip()
-            if not clean_k or not clean_v or clean_k in FORBIDDEN_VAULT_CF_KEYS:
-                continue
-            if existing.get(clean_k) != clean_v:
-                existing[clean_k] = clean_v
-                changed = True
-        if not changed and p.is_file():
-            return False
-        tmp = vdir / "cloudflare-worker-secrets.json.tmp"
-        fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fh.write(json.dumps(existing, indent=2) + "\n")
-        os.chmod(tmp, 0o600)
-        os.replace(tmp, p)
-        os.chmod(p, 0o600)
-        return True
+        with _VAULT_JSON_STORE_LOCK:
+            vdir = Path(vault_dir)
+            vdir.mkdir(parents=True, exist_ok=True)
+            os.chmod(vdir, 0o700)
+            p = vdir / "cloudflare-worker-secrets.json"
+            raw_existing = _load_json_dict_strict(p)
+            if raw_existing is None:
+                # Fail closed: never wipe an existing unreadable/corrupt secrets file!
+                return False
+            existing = {
+                str(k).strip(): str(v).strip()
+                for k, v in raw_existing.items()
+                if isinstance(v, str) and v.strip()
+            }
+            changed = False
+            for k, v in updates.items():
+                clean_k = str(k).strip()
+                clean_v = str(v).strip()
+                if not clean_k or not clean_v or clean_k in FORBIDDEN_VAULT_CF_KEYS:
+                    continue
+                if existing.get(clean_k) != clean_v:
+                    existing[clean_k] = clean_v
+                    changed = True
+            if not changed and p.is_file():
+                return False
+            _atomic_write_json_0600(p, existing)
+            return True
     except Exception:
         return False
 
@@ -134,22 +293,17 @@ def compute_user_hash_local(vault_dir: str, tg_id: str) -> Optional[str]:
 def load_admin_contacts_0600(vault_dir: str) -> Dict[str, Dict[str, str]]:
     """Loads local-only user_hash -> {tg_id, label} mapping (never sent to Cloudflare)."""
     p = Path(vault_dir) / "admin-contacts.json"
-    if not p.is_file():
+    raw = _load_json_dict_strict(p)
+    if not raw:
         return {}
-    try:
-        raw = json.loads(p.read_text(encoding="utf-8"))
-        if isinstance(raw, dict):
-            out: Dict[str, Dict[str, str]] = {}
-            for k, v in raw.items():
-                if isinstance(v, dict):
-                    out[str(k)] = {
-                        "tg_id": str(v.get("tg_id") or "").strip(),
-                        "label": str(v.get("label") or "").strip(),
-                    }
-            return out
-    except Exception:
-        pass
-    return {}
+    out: Dict[str, Dict[str, str]] = {}
+    for k, v in raw.items():
+        if isinstance(v, dict):
+            out[str(k)] = {
+                "tg_id": str(v.get("tg_id") or "").strip(),
+                "label": str(v.get("label") or "").strip(),
+            }
+    return out
 
 
 def save_admin_contact_0600(vault_dir: str, tg_id: str, label: str = "") -> Optional[str]:
@@ -158,24 +312,29 @@ def save_admin_contact_0600(vault_dir: str, tg_id: str, label: str = "") -> Opti
     if not uh:
         return None
     try:
-        vdir = Path(vault_dir)
-        vdir.mkdir(parents=True, exist_ok=True)
-        os.chmod(vdir, 0o700)
-        contacts = load_admin_contacts_0600(vault_dir)
-        prev = contacts.get(uh, {})
-        contacts[uh] = {
-            "tg_id": tg_id.strip(),
-            "label": label.strip() or prev.get("label", ""),
-        }
-        p = vdir / "admin-contacts.json"
-        tmp = vdir / "admin-contacts.json.tmp"
-        fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fh.write(json.dumps(contacts, indent=2) + "\n")
-        os.chmod(tmp, 0o600)
-        os.replace(tmp, p)
-        os.chmod(p, 0o600)
-        return uh
+        with _VAULT_JSON_STORE_LOCK:
+            vdir = Path(vault_dir)
+            vdir.mkdir(parents=True, exist_ok=True)
+            os.chmod(vdir, 0o700)
+            p = vdir / "admin-contacts.json"
+            raw_existing = _load_json_dict_strict(p)
+            if raw_existing is None:
+                return None
+            contacts: Dict[str, Dict[str, str]] = {
+                str(k): {
+                    "tg_id": str(v.get("tg_id") or "").strip(),
+                    "label": str(v.get("label") or "").strip(),
+                }
+                for k, v in raw_existing.items()
+                if isinstance(v, dict)
+            }
+            prev = contacts.get(uh, {})
+            contacts[uh] = {
+                "tg_id": tg_id.strip(),
+                "label": label.strip() or prev.get("label", ""),
+            }
+            _atomic_write_json_0600(p, contacts)
+            return uh
     except Exception:
         return None
 
@@ -191,25 +350,30 @@ def upsert_admin_contact_by_hash_0600(
     if not clean_uh or not re.match(r"^[a-zA-Z0-9_-]{1,128}$", clean_uh):
         return False
     try:
-        vdir = Path(vault_dir)
-        vdir.mkdir(parents=True, exist_ok=True)
-        os.chmod(vdir, 0o700)
-        contacts = load_admin_contacts_0600(vault_dir)
-        prev = contacts.get(clean_uh, {})
-        next_tg_id = prev.get("tg_id", "") if tg_id is None else str(tg_id).strip()
-        contacts[clean_uh] = {
-            "tg_id": next_tg_id,
-            "label": str(label or "").strip(),
-        }
-        p = vdir / "admin-contacts.json"
-        tmp = vdir / "admin-contacts.json.tmp"
-        fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fh.write(json.dumps(contacts, indent=2) + "\n")
-        os.chmod(tmp, 0o600)
-        os.replace(tmp, p)
-        os.chmod(p, 0o600)
-        return True
+        with _VAULT_JSON_STORE_LOCK:
+            vdir = Path(vault_dir)
+            vdir.mkdir(parents=True, exist_ok=True)
+            os.chmod(vdir, 0o700)
+            p = vdir / "admin-contacts.json"
+            raw_existing = _load_json_dict_strict(p)
+            if raw_existing is None:
+                return False
+            contacts: Dict[str, Dict[str, str]] = {
+                str(k): {
+                    "tg_id": str(v.get("tg_id") or "").strip(),
+                    "label": str(v.get("label") or "").strip(),
+                }
+                for k, v in raw_existing.items()
+                if isinstance(v, dict)
+            }
+            prev = contacts.get(clean_uh, {})
+            next_tg_id = prev.get("tg_id", "") if tg_id is None else str(tg_id).strip()
+            contacts[clean_uh] = {
+                "tg_id": next_tg_id,
+                "label": str(label or "").strip(),
+            }
+            _atomic_write_json_0600(p, contacts)
+            return True
     except Exception:
         return False
 
@@ -1013,6 +1177,33 @@ def read_project_settings(repo_dir: str) -> Dict[str, str]:
     return info
 
 
+def _atomic_write_text_preserve_mode(fpath: Path, content: str) -> None:
+    mode = None
+    try:
+        mode = stat.S_IMODE(fpath.stat().st_mode)
+    except OSError:
+        pass
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{fpath.name}.tmp.", dir=str(fpath.parent))
+    try:
+        if mode is not None:
+            os.fchmod(fd, mode)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fd = -1
+            fh.write(content)
+        os.replace(tmp_name, str(fpath))
+    except Exception:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
 def sync_wrangler_vars(repo_dir: str, vars_map: Dict[str, str]) -> bool:
     """Safely updates or inserts public keys inside the 'vars' block of wrangler.jsonc."""
     for fname in ("wrangler.jsonc", "wrangler.json"):
@@ -1024,11 +1215,11 @@ def sync_wrangler_vars(repo_dir: str, vars_map: Dict[str, str]) -> bool:
         missing_entries: List[str] = []
         for k, v in vars_map.items():
             escaped_val = json.dumps(str(v))
-            pattern = re.compile(rf'("{re.escape(k)}"\s*:\s*)"[^"]*"')
+            pattern = re.compile(rf'("{re.escape(k)}"\s*:\s*)"(?:\\.|[^"\\])*"')
             if pattern.search(updated):
-                updated = pattern.sub(rf"\g<1>{escaped_val}", updated, count=1)
+                updated = pattern.sub(lambda m, ev=escaped_val: m.group(1) + ev, updated, count=1)
             else:
-                missing_entries.append(f'    "{k}": {escaped_val}')
+                missing_entries.append(f'    {json.dumps(str(k))}: {escaped_val}')
         if missing_entries:
             vars_block = re.search(r'("vars"\s*:\s*\{)([^}]*)(\})', updated, flags=re.S)
             if vars_block:
@@ -1037,32 +1228,34 @@ def sync_wrangler_vars(repo_dir: str, vars_map: Dict[str, str]) -> bool:
                 insertion = f"{inner}{sep}\n" + ",\n".join(missing_entries) + "\n  "
                 updated = updated[: vars_block.start(2)] + insertion + updated[vars_block.end(2) :]
         if updated != raw:
-            fpath.write_text(updated, encoding="utf-8")
+            _atomic_write_text_preserve_mode(fpath, updated)
             return True
     return False
 
 
 def sync_wrangler_d1_id(repo_dir: str, db_name: str, uuid: str) -> bool:
     """Automatically updates database_name & database_id inside wrangler.jsonc so users never edit JSON manually."""
+    name_json = json.dumps(str(db_name))
+    uuid_json = json.dumps(str(uuid))
     for fname in ("wrangler.jsonc", "wrangler.json"):
         fpath = Path(repo_dir) / fname
         if not fpath.is_file():
             continue
         raw = fpath.read_text(encoding="utf-8")
         updated = re.sub(
-            r'("database_name"\s*:\s*")[^"]*(")',
-            rf"\g<1>{db_name}\g<2>",
+            r'("database_name"\s*:\s*)"(?:\\.|[^"\\])*"',
+            lambda m: m.group(1) + name_json,
             raw,
             count=1,
         )
         updated = re.sub(
-            r'("database_id"\s*:\s*")[^"]*(")',
-            rf"\g<1>{uuid}\g<2>",
+            r'("database_id"\s*:\s*)"(?:\\.|[^"\\])*"',
+            lambda m: m.group(1) + uuid_json,
             updated,
             count=1,
         )
         if updated != raw:
-            fpath.write_text(updated, encoding="utf-8")
+            _atomic_write_text_preserve_mode(fpath, updated)
             return True
     return False
 
@@ -1073,25 +1266,27 @@ def sync_wrangler_github_apk_vars(repo_dir: str, github_repo: str) -> bool:
     if not clean or "/" not in clean:
         return False
     dl_url = f"https://github.com/{clean}/releases/latest/download/TelePort-Universal.apk"
+    clean_json = json.dumps(clean)
+    dl_json = json.dumps(dl_url)
     for fname in ("wrangler.jsonc", "wrangler.json"):
         fpath = Path(repo_dir) / fname
         if not fpath.is_file():
             continue
         raw = fpath.read_text(encoding="utf-8")
         updated = re.sub(
-            r'("APK_GITHUB_REPO"\s*:\s*")[^"]*(")',
-            rf"\g<1>{clean}\g<2>",
+            r'("APK_GITHUB_REPO"\s*:\s*)"(?:\\.|[^"\\])*"',
+            lambda m: m.group(1) + clean_json,
             raw,
             count=1,
         )
         updated = re.sub(
-            r'("APK_DOWNLOAD_URL"\s*:\s*")[^"]*(")',
-            rf"\g<1>{dl_url}\g<2>",
+            r'("APK_DOWNLOAD_URL"\s*:\s*)"(?:\\.|[^"\\])*"',
+            lambda m: m.group(1) + dl_json,
             updated,
             count=1,
         )
         if updated != raw:
-            fpath.write_text(updated, encoding="utf-8")
+            _atomic_write_text_preserve_mode(fpath, updated)
             return True
     return False
 
@@ -1147,6 +1342,11 @@ def load_config() -> Dict[str, str]:
         )
     ):
         defaults["repo_dir"] = repo_default
+
+    # Auto-heal stale legacy predictable /tmp/teleport-import/chunks default to private 0700 state dir
+    saved_chunks = str(defaults.get("chunks_dir", "")).strip()
+    if not saved_chunks or saved_chunks.rstrip("/") == "/tmp/teleport-import/chunks":
+        defaults["chunks_dir"] = str(DEFAULT_CHUNKS_DIR)
 
     return defaults
 

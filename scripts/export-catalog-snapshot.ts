@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
@@ -190,6 +191,57 @@ function emitProgressLine(payload: Record<string, unknown>): void {
   process.stderr.write(`[R2_PROGRESS] ${JSON.stringify(payload)}\n`);
 }
 
+function assertSafeSnapshotDir(dir: string): void {
+  const resolved = path.resolve(dir);
+  let exists = false;
+  try {
+    const st = fs.lstatSync(resolved);
+    if (st.isSymbolicLink() || !st.isDirectory()) {
+      throw new Error(`UNSAFE_SNAPSHOT_DIR: '${resolved}' must be a real directory (not a symlink)`);
+    }
+    if (typeof process.getuid === 'function' && st.uid !== process.getuid()) {
+      throw new Error(`UNSAFE_SNAPSHOT_DIR_OWNER: '${resolved}' is owned by uid ${st.uid}`);
+    }
+    exists = true;
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') throw err;
+  }
+  if (!exists) {
+    fs.mkdirSync(resolved, { recursive: true, mode: 0o700 });
+  }
+  try {
+    fs.chmodSync(resolved, 0o700);
+  } catch {}
+}
+
+function writeSnapshotFileAtomic0600(filePath: string, content: string): void {
+  const resolved = path.resolve(filePath);
+  const dir = path.dirname(resolved);
+  const tmp = path.join(dir, `.${path.basename(resolved)}.tmp.${process.pid}.${crypto.randomBytes(8).toString('hex')}`);
+  const flags =
+    fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | (fs.constants.O_NOFOLLOW ?? 0);
+  let fd: number | null = null;
+  try {
+    fd = fs.openSync(tmp, flags, 0o600);
+    fs.writeFileSync(fd, content, { encoding: 'utf8' });
+    fs.fchmodSync(fd, 0o600);
+    fs.closeSync(fd);
+    fd = null;
+    fs.renameSync(tmp, resolved);
+    fs.chmodSync(resolved, 0o600);
+  } catch (err) {
+    if (fd !== null) {
+      try {
+        fs.closeSync(fd);
+      } catch {}
+    }
+    try {
+      fs.unlinkSync(tmp);
+    } catch {}
+    throw err;
+  }
+}
+
 async function packEncryptedCatalogChunks(
   opts: ExportSnapshotOptions,
   appKey: Uint8Array,
@@ -200,12 +252,17 @@ async function packEncryptedCatalogChunks(
   if (!fs.existsSync(inputPath)) {
     throw new Error(`INPUT_FILE_NOT_FOUND: ${inputPath}`);
   }
-  fs.mkdirSync(outDir, { recursive: true });
+  assertSafeSnapshotDir(outDir);
 
   // Clean old snapshot parts in outDir
   for (const existing of fs.readdirSync(outDir)) {
     if (SNAPSHOT_CHUNK_FILE_RE.test(existing) || existing === 'tp-snap-manifest.json') {
-      fs.unlinkSync(path.join(outDir, existing));
+      const p = path.join(outDir, existing);
+      const st = fs.lstatSync(p);
+      if (st.isSymbolicLink() || st.isDirectory()) {
+        throw new Error(`UNSAFE_STALE_SNAPSHOT_ENTRY: '${p}'`);
+      }
+      fs.unlinkSync(p);
     }
   }
 
@@ -227,7 +284,7 @@ async function packEncryptedCatalogChunks(
     const aad = buildSnapshotPartAadV2(partIndex, opts.keyVersion, opts.snapshotRevisionId);
     const enc = await encryptGcmV2Envelope(JSON.stringify(buffer), appKey, aad, 4096);
     const outPath = path.join(outDir, file);
-    fs.writeFileSync(outPath, enc, 'utf8');
+    writeSnapshotFileAtomic0600(outPath, enc);
     const encBuf = Buffer.from(enc, 'utf8');
     const bytes = encBuf.byteLength;
     const shaDigest = crypto.createHash('sha256').update(encBuf).digest();
@@ -318,7 +375,10 @@ export async function exportCatalogSnapshotR2(opts: ExportSnapshotOptions): Prom
       chunks: r2Chunks,
     };
     const signedManifest = signR2SnapshotManifest(unsignedManifest, adminSeed);
-    fs.writeFileSync(path.join(outDir, 'tp-snap-manifest.json'), `${JSON.stringify(signedManifest, null, 2)}\n`, 'utf8');
+    writeSnapshotFileAtomic0600(
+      path.join(outDir, 'tp-snap-manifest.json'),
+      `${JSON.stringify(signedManifest, null, 2)}\n`
+    );
 
     const legacyManifest: CatalogSnapshotManifest = {
       version: 1,
@@ -401,17 +461,28 @@ export function uploadSnapshotDirToWranglerR2(
   };
 
   // Phase 1: Upload ALL immutable chunks first (never publish manifest until every chunk is live!)
+  const realDir = fs.realpathSync(resolvedDir);
   for (let i = 0; i < totalChunks; i++) {
     const chunk = manifest.chunks[i];
     if (!SNAPSHOT_CHUNK_FILE_RE.test(chunk.file)) {
       throw new Error(`INVALID_SNAPSHOT_PART_FILE: ${chunk.file}`);
     }
     const localChunkPath = path.join(resolvedDir, chunk.file);
-    if (!fs.existsSync(localChunkPath)) {
-      throw new Error(`SNAPSHOT_CHUNK_MISSING: ${localChunkPath}`);
+    const st = fs.lstatSync(localChunkPath);
+    if (st.isSymbolicLink() || !st.isFile()) {
+      throw new Error(`UNSAFE_SNAPSHOT_CHUNK: ${localChunkPath}`);
+    }
+    const realChunk = fs.realpathSync(localChunkPath);
+    if (path.dirname(realChunk) !== realDir) {
+      throw new Error(`SNAPSHOT_CHUNK_ESCAPE: ${localChunkPath}`);
+    }
+    const chunkBytes = fs.readFileSync(realChunk);
+    const actualShaB64u = bytesToBase64Url(new Uint8Array(crypto.createHash('sha256').update(chunkBytes).digest()));
+    if (chunk.sha256_b64u && actualShaB64u !== chunk.sha256_b64u) {
+      throw new Error(`SNAPSHOT_CHUNK_SHA256_MISMATCH: ${chunk.file}`);
     }
     const objectKey = `${r2Paths.chunkPrefix}${chunk.file}`;
-    runR2Put(objectKey, localChunkPath, 'application/octet-stream', 'public, max-age=31536000, immutable');
+    runR2Put(objectKey, realChunk, 'application/octet-stream', 'public, max-age=31536000, immutable');
     uploadedChunks.push(objectKey);
     totalBytes += chunk.bytes;
     opts?.onProgress?.({
@@ -425,10 +496,15 @@ export function uploadSnapshotDirToWranglerR2(
 
   // Phase 2: Atomic switchover — publish signed manifest ONLY after 100% chunk success
   const manifestLocalPath = path.join(resolvedDir, 'tp-snap-manifest.json');
-  if (!fs.existsSync(manifestLocalPath)) {
-    throw new Error(`SNAPSHOT_MANIFEST_MISSING: ${manifestLocalPath}`);
+  const manStat = fs.lstatSync(manifestLocalPath);
+  if (manStat.isSymbolicLink() || !manStat.isFile()) {
+    throw new Error(`UNSAFE_SNAPSHOT_MANIFEST: ${manifestLocalPath}`);
   }
-  runR2Put(r2Paths.manifestPath, manifestLocalPath, 'application/json', 'public, max-age=60');
+  const realManifest = fs.realpathSync(manifestLocalPath);
+  if (path.dirname(realManifest) !== realDir) {
+    throw new Error(`SNAPSHOT_MANIFEST_ESCAPE: ${manifestLocalPath}`);
+  }
+  runR2Put(r2Paths.manifestPath, realManifest, 'application/json', 'public, max-age=60');
   opts?.onProgress?.({
     phase: 'upload_manifest',
     current: totalChunks,
@@ -529,7 +605,10 @@ if (isDirectExecution) {
     process.exit(1);
   }
   if (!outDir) {
-    outDir = target === 'r2' ? '/tmp/teleport-snapshot-r2' : path.resolve('public/assets');
+    outDir =
+      target === 'r2'
+        ? path.join(os.homedir(), '.local', 'share', 'teleport-setup', 'snapshot-r2')
+        : path.resolve('public/assets');
   }
 
   const onProgress: ExportSnapshotOptions['onProgress'] = (ev) => {

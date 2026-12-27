@@ -1289,7 +1289,19 @@ async function tpV14HandleAdminBatchCas(request, url, env) {
   for (const item of catalogItems) {
     if (!item || typeof item !== "object") continue;
     const tmdbId = Number(item.tmdb_id || 0);
-    const mediaType = item.media_type === "tv" ? "tv" : "movie";
+    const rawMediaType = item.media_type === undefined || item.media_type === null || item.media_type === ""
+      ? (String(item.media_id || "").startsWith("tv_") ? "tv" : (String(item.media_id || "").startsWith("m_") ? "movie" : ""))
+      : String(item.media_type).trim().toLowerCase();
+    if (rawMediaType !== "movie" && rawMediaType !== "tv") {
+      return tpV1JsonResponse(
+        request,
+        url,
+        env,
+        { ok: false, error: "INVALID_MEDIA_TYPE", media_type: rawMediaType.slice(0, 32) },
+        400
+      );
+    }
+    const mediaType = rawMediaType;
     const mediaId = String(
       item.media_id || (mediaType === "tv" ? `tv_${tmdbId}` : `m_${tmdbId}`)
     ).trim();
@@ -2952,45 +2964,6 @@ async function tpV14HandleTmaAuth(request, url, env) {
   }
 
   const now = Date.now();
-  if (initDataRaw) {
-    const tmaReplayNonce = `tma:${await tpV1Sha256Hex(initDataRaw)}`;
-    try {
-      if (typeof countD1Subrequest === "function") countD1Subrequest();
-      await rawDb
-        .prepare(
-          "INSERT INTO admin_nonces (nonce, admin_user_hash, expires_at, created_at) VALUES (?1, 'tma', ?2, ?3)"
-        )
-        .bind(tmaReplayNonce, now + 360000, now)
-        .run();
-    } catch (err) {
-      if (typeof tpV1IsD1DailyWriteLimitError === "function" && tpV1IsD1DailyWriteLimitError(err)) {
-        return tpV1D1DailyWriteLimitResponse(request, url, env);
-      }
-      const errMsg = String(err?.message || err?.cause?.message || err || "");
-      if (
-        typeof tpV1IsD1UniqueConstraintError === "function"
-          ? tpV1IsD1UniqueConstraintError(err)
-          : /UNIQUE constraint failed/i.test(errMsg)
-      ) {
-        return tpV1JsonResponse(
-          request,
-          url,
-          env,
-          { ok: false, error: "TMA_INIT_DATA_REPLAYED" },
-          409
-        );
-      }
-      return tpV1JsonResponse(
-        request,
-        url,
-        env,
-        { ok: false, error: "D1_UNAVAILABLE" },
-        503,
-        { "Retry-After": "5" }
-      );
-    }
-  }
-
   const reqDeviceId = String(
     body?.device_id ||
       request.headers.get("X-Device-Id") ||
@@ -3111,6 +3084,47 @@ async function tpV14HandleTmaAuth(request, url, env) {
       { ok: false, error: "USER_NOT_AUTHORIZED", user_hash: userHash },
       403
     );
+  }
+
+  // Burn initData replay nonce ONLY after device_id, allowed_users & invite authorization succeeded,
+  // so an unauthorized launch before TPKEY1/inv_ import or transient D1 error never locks the user out.
+  if (initDataRaw) {
+    const tmaReplayNonce = `tma:${await tpV1Sha256Hex(initDataRaw)}`;
+    try {
+      if (typeof countD1Subrequest === "function") countD1Subrequest();
+      await rawDb
+        .prepare(
+          "INSERT INTO admin_nonces (nonce, admin_user_hash, expires_at, created_at) VALUES (?1, 'tma', ?2, ?3)"
+        )
+        .bind(tmaReplayNonce, now + 360000, now)
+        .run();
+    } catch (err) {
+      if (typeof tpV1IsD1DailyWriteLimitError === "function" && tpV1IsD1DailyWriteLimitError(err)) {
+        return tpV1D1DailyWriteLimitResponse(request, url, env);
+      }
+      const errMsg = String(err?.message || err?.cause?.message || err || "");
+      if (
+        typeof tpV1IsD1UniqueConstraintError === "function"
+          ? tpV1IsD1UniqueConstraintError(err)
+          : /UNIQUE constraint failed/i.test(errMsg)
+      ) {
+        return tpV1JsonResponse(
+          request,
+          url,
+          env,
+          { ok: false, error: "TMA_INIT_DATA_REPLAYED" },
+          409
+        );
+      }
+      return tpV1JsonResponse(
+        request,
+        url,
+        env,
+        { ok: false, error: "D1_UNAVAILABLE" },
+        503,
+        { "Retry-After": "5" }
+      );
+    }
   }
 
   const activeDevices = Number(row.active_device_count || 0);

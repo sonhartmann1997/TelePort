@@ -380,7 +380,7 @@
                 typeof window.apiFetchJson === "function"
               ) {
                 try {
-                  const apiData = await window.apiFetchJson("/api/tma/vault/config", {
+                  const apiData = await window.apiFetchJson(API_BASE + "/vault/config", {
                     method: "GET",
                     headers: { "Accept": "application/json" }
                   });
@@ -399,7 +399,7 @@
                   const initData = window.Telegram && window.Telegram.WebApp && window.Telegram.WebApp.initData;
                   if (initData) headers["X-Telegram-Init-Data"] = String(initData);
                 } catch (_e) {}
-                const resp = await fetch("/api/tma/vault/config", {
+                const resp = await fetch(API_BASE + "/vault/config", {
                   method: "GET",
                   credentials: "include",
                   headers
@@ -455,11 +455,17 @@
               window._tpLastWorkerOffline = false;
               st.auth_required = true;
             } else if (httpStatus === 0 || httpStatus >= 502) {
-              window._tpLastWorkerOffline = true;
+              const isEmbeddedShellOnline = typeof location !== "undefined" && location.hostname === "appassets.androidplatform.net" && typeof navigator !== "undefined" && navigator.onLine !== false;
+              if (!(httpStatus === 0 && isEmbeddedShellOnline)) {
+                window._tpLastWorkerOffline = true;
+              }
             }
           } catch (_e) {
             // Offline / Worker nicht erreichbar
-            window._tpLastWorkerOffline = true;
+            const isEmbeddedShellOnline = typeof location !== "undefined" && location.hostname === "appassets.androidplatform.net" && typeof navigator !== "undefined" && navigator.onLine !== false;
+            if (!isEmbeddedShellOnline) {
+              window._tpLastWorkerOffline = true;
+            }
           } finally {
             st.fetching = false;
             window._tpServerTgApiConfigState = st;

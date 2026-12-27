@@ -743,7 +743,7 @@
           (nativeStatus.tdlib_state === "WaitingForApiCredentials" || nativeStatus.tg_api_source === "none")
         );
         const telegramConnected = isNativeApk
-          ? tdlibAuthorized
+          ? Boolean(tdlibAuthorized || (nativeStatus && nativeStatus.paired))
           : Boolean(
               !isExplicitLogoutActiveClient() && (
                 (state && state.isAuthenticated && state.authUser) ||

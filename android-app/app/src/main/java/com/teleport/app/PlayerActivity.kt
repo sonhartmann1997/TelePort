@@ -499,6 +499,17 @@ class PlayerActivity : Activity() {
     private val hardwarePauseReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             val action = intent?.action ?: return
+            if (action == PlaybackSessionBridgeService.ACTION_DEVICE_REVOKED) {
+                shouldPlayWhenReady = false
+                savedInstancePlayWhenReadyOverride = false
+                exoPlayer?.pause()
+                preparedNextEpisodePayloadJson = null
+                zeroizeCandidates(sourcesList)
+                sourcesList = emptyList()
+                selectedSource = null
+                finish()
+                return
+            }
             val hdmiState = intent.getIntExtra("state", 1)
             if (shouldPauseForHardwareBroadcast(action, hdmiState, isInitialStickyBroadcast)) {
                 shouldPlayWhenReady = false
@@ -1073,6 +1084,7 @@ class PlayerActivity : Activity() {
             addAction(Intent.ACTION_SCREEN_OFF)
             addAction(AudioManager.ACTION_HDMI_AUDIO_PLUG)
             addAction(AudioManager.ACTION_AUDIO_BECOMING_NOISY)
+            addAction(PlaybackSessionBridgeService.ACTION_DEVICE_REVOKED)
         }
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -3381,6 +3393,17 @@ class PlayerActivity : Activity() {
             val mTitle = mediaTitle
             progressIoExecutor.execute {
                 try {
+                    val activeProfile = HouseholdProfileStore.getActiveProfile(this@PlayerActivity)
+                    val pinUnlocked = HouseholdProfileStore.isActivePinUnlocked(this@PlayerActivity)
+                    val dbFskAge = try { catalogDb.resolveMediaFskAge(mId) } catch (_: Exception) { null }
+                    val fskBlocked = if (dbFskAge != null) {
+                        !HouseholdProfileStore.isContentAllowed(dbFskAge, activeProfile, pinUnlocked)
+                    } else {
+                        (activeProfile.isGuest || activeProfile.maxFskAge < 18) && !pinUnlocked
+                    }
+                    if (fskBlocked) {
+                        return@execute
+                    }
                     val nextJsonStr = catalogDb.getMediaSourcesJson(mId, targetSeason, targetEp)
                     val nextObj = JSONObject(nextJsonStr)
                     if (nextObj.optBoolean("ok", false)) {
@@ -3393,6 +3416,7 @@ class PlayerActivity : Activity() {
                                 put("season", targetSeason)
                                 put("episode", targetEp)
                                 put("title", mTitle)
+                                if (dbFskAge != null) put("fsk_age", dbFskAge)
                                 put("resume_position_sec", 0)
                                 put("start_from_beginning", true)
                                 put("sources", nextSources)
@@ -3452,6 +3476,21 @@ class PlayerActivity : Activity() {
         nextEpisodeLookupDone = false
         bingeDismissedForEpisode = false
         preparedNextEpisodePayloadJson = null
+        val activeProfileNow = HouseholdProfileStore.getActiveProfile(this)
+        val pinUnlockedNow = HouseholdProfileStore.isActivePinUnlocked(this)
+        val nextFsk = try {
+            val obj = JSONObject(nextPayload)
+            if (obj.has("fsk_age") && !obj.isNull("fsk_age")) obj.optInt("fsk_age", -1).takeIf { it >= 0 } else null
+        } catch (_: Exception) { null }
+        val nextFskBlocked = if (nextFsk != null) {
+            !HouseholdProfileStore.isContentAllowed(nextFsk, activeProfileNow, pinUnlockedNow)
+        } else {
+            (activeProfileNow.isGuest || activeProfileNow.maxFskAge < 18) && !pinUnlockedNow
+        }
+        if (nextFskBlocked) {
+            finish()
+            return
+        }
         val parsed = parsePlayPayloadJson(nextPayload)
         if (parsed != null) {
             currentPositionMs = 0L

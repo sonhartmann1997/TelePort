@@ -74,14 +74,25 @@ function readLocalKey32(filePath: string, label: string): Uint8Array {
   return bytes;
 }
 
-function writeFileAtomic0600(filePath: string, content: string): void {
-  const resolved = path.resolve(filePath);
+function writeTempFile0600(targetPath: string, content: string | Uint8Array): string {
+  const resolved = path.resolve(targetPath);
   const dir = path.dirname(resolved);
+  const existedBefore = fs.existsSync(dir);
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-  try {
-    fs.chmodSync(dir, 0o700);
-  } catch {
-    // Ignore on filesystems without POSIX chmod support
+  const homeDir = path.resolve(os.homedir());
+  const tmpDir = path.resolve(os.tmpdir());
+  const isSharedOrHomeDir =
+    dir === homeDir ||
+    dir === tmpDir ||
+    dir === '/tmp' ||
+    dir === '/var/tmp' ||
+    dir === path.dirname(dir);
+  if (!existedBefore && !isSharedOrHomeDir) {
+    try {
+      fs.chmodSync(dir, 0o700);
+    } catch {
+      // Ignore on filesystems without POSIX chmod support
+    }
   }
   const tmp = path.join(
     dir,
@@ -95,18 +106,35 @@ function writeFileAtomic0600(filePath: string, content: string): void {
   let fd: number | null = null;
   try {
     fd = fs.openSync(tmp, flags, 0o600);
-    fs.writeFileSync(fd, content, { encoding: 'utf8' });
+    if (typeof content === 'string') {
+      fs.writeFileSync(fd, content, { encoding: 'utf8' });
+    } else {
+      fs.writeFileSync(fd, content);
+    }
     fs.fchmodSync(fd, 0o600);
     fs.closeSync(fd);
     fd = null;
-    fs.renameSync(tmp, resolved);
-    fs.chmodSync(resolved, 0o600);
+    return tmp;
   } catch (err) {
     if (fd !== null) {
       try {
         fs.closeSync(fd);
       } catch {}
     }
+    try {
+      fs.unlinkSync(tmp);
+    } catch {}
+    throw err;
+  }
+}
+
+function writeFileAtomic0600(filePath: string, content: string | Uint8Array): void {
+  const resolved = path.resolve(filePath);
+  const tmp = writeTempFile0600(resolved, content);
+  try {
+    fs.renameSync(tmp, resolved);
+    fs.chmodSync(resolved, 0o600);
+  } catch (err) {
     try {
       fs.unlinkSync(tmp);
     } catch {}
@@ -201,21 +229,169 @@ export function writeShamirRecoveredVaultFiles(vaultDir: string, keys: Validated
   } catch (err) {
     if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') throw err;
   }
-  for (const f of files) {
-    const target = path.join(resolvedVault, f.name);
+  const staged = files.map((f) => {
+    const targetPath = path.join(resolvedVault, f.name);
+    let existed = false;
+    let symlinkTarget: string | null = null;
     try {
-      if (fs.lstatSync(target).isDirectory()) {
-        throw new Error(`VAULT_TARGET_IS_DIRECTORY: '${target}'`);
+      const st = fs.lstatSync(targetPath);
+      if (st.isDirectory()) {
+        throw new Error(`VAULT_TARGET_IS_DIRECTORY: '${targetPath}'`);
+      }
+      existed = true;
+      if (st.isSymbolicLink()) {
+        symlinkTarget = fs.readlinkSync(targetPath);
       }
     } catch (err) {
       if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') throw err;
     }
-  }
+    return {
+      name: f.name,
+      value: f.value,
+      targetPath,
+      existed,
+      symlinkTarget,
+      tmpPath: null as string | null,
+      bakPath: null as string | null,
+      committed: false,
+    };
+  });
+
   fs.mkdirSync(resolvedVault, { recursive: true, mode: 0o700 });
-  for (const f of files) {
-    writeFileAtomic0600(path.join(resolvedVault, f.name), f.value);
+  try {
+    fs.chmodSync(resolvedVault, 0o700);
+  } catch {
+    // Ignore on filesystems without POSIX chmod support
   }
-  return files.map((f) => f.name);
+
+  const runToken = `${process.pid}.${crypto.randomBytes(8).toString('hex')}`;
+  const bakFlags =
+    fs.constants.O_WRONLY |
+    fs.constants.O_CREAT |
+    fs.constants.O_EXCL |
+    (fs.constants.O_NOFOLLOW ?? 0);
+
+  const cleanupTmpFiles = () => {
+    for (const entry of staged) {
+      if (entry.tmpPath) {
+        try {
+          fs.unlinkSync(entry.tmpPath);
+        } catch {}
+        entry.tmpPath = null;
+      }
+    }
+  };
+  const cleanupBakFiles = () => {
+    for (const entry of staged) {
+      if (entry.bakPath) {
+        try {
+          fs.unlinkSync(entry.bakPath);
+        } catch {}
+        entry.bakPath = null;
+      }
+    }
+  };
+
+  try {
+    // Phase 1: Stage all 4 new vault files atomically (O_EXCL|O_NOFOLLOW, 0600)
+    for (const entry of staged) {
+      entry.tmpPath = writeTempFile0600(entry.targetPath, entry.value);
+    }
+
+    // Phase 2: Snapshot existing regular vault files into 0600 .bak files before any rename
+    for (const entry of staged) {
+      if (!entry.existed || entry.symlinkTarget !== null) continue;
+      const bakPath = path.join(resolvedVault, `.${entry.name}.bak.${runToken}`);
+      let existingBytes: Buffer | null = null;
+      let fd: number | null = null;
+      try {
+        existingBytes = fs.readFileSync(entry.targetPath);
+        fd = fs.openSync(bakPath, bakFlags, 0o600);
+        entry.bakPath = bakPath;
+        fs.writeFileSync(fd, existingBytes);
+        fs.fchmodSync(fd, 0o600);
+        fs.closeSync(fd);
+        fd = null;
+      } catch (err) {
+        if (fd !== null) {
+          try {
+            fs.closeSync(fd);
+          } catch {}
+        }
+        throw err;
+      } finally {
+        existingBytes?.fill(0);
+      }
+    }
+  } catch (err) {
+    cleanupTmpFiles();
+    cleanupBakFiles();
+    throw err;
+  }
+
+  // Phase 3: Commit all 4 renames; roll back all committed files on partial failure
+  try {
+    for (const entry of staged) {
+      fs.renameSync(entry.tmpPath!, entry.targetPath);
+      entry.tmpPath = null;
+      entry.committed = true;
+      fs.chmodSync(entry.targetPath, 0o600);
+    }
+  } catch (commitErr) {
+    const rollbackErrors: string[] = [];
+    for (let i = staged.length - 1; i >= 0; i--) {
+      const entry = staged[i];
+      if (!entry.committed) continue;
+      try {
+        if (entry.symlinkTarget !== null) {
+          const restoreLink = path.join(resolvedVault, `.${entry.name}.rollback.${runToken}`);
+          try {
+            fs.symlinkSync(entry.symlinkTarget, restoreLink);
+            fs.renameSync(restoreLink, entry.targetPath);
+          } catch (symErr) {
+            try {
+              fs.unlinkSync(restoreLink);
+            } catch {}
+            throw symErr;
+          }
+        } else if (entry.existed && entry.bakPath) {
+          fs.renameSync(entry.bakPath, entry.targetPath);
+          entry.bakPath = null;
+          fs.chmodSync(entry.targetPath, 0o600);
+        } else {
+          fs.unlinkSync(entry.targetPath);
+        }
+      } catch (rbErr) {
+        rollbackErrors.push(
+          `${entry.name}${entry.bakPath ? ` (backup kept at ${entry.bakPath})` : ''}: ${(rbErr as Error).message}`
+        );
+      }
+    }
+    cleanupTmpFiles();
+    if (rollbackErrors.length === 0) {
+      cleanupBakFiles();
+      throw commitErr;
+    }
+    const retained = new Set(
+      staged
+        .filter((e) => e.bakPath && rollbackErrors.some((msg) => msg.includes(e.bakPath!)))
+        .map((e) => e.bakPath)
+    );
+    for (const entry of staged) {
+      if (entry.bakPath && !retained.has(entry.bakPath)) {
+        try {
+          fs.unlinkSync(entry.bakPath);
+        } catch {}
+        entry.bakPath = null;
+      }
+    }
+    throw new Error(
+      `SHAMIR_VAULT_COMMIT_FAILED (${(commitErr as Error).message}); ROLLBACK_ERRORS: ${rollbackErrors.join('; ')}`
+    );
+  }
+
+  cleanupBakFiles();
+  return staged.map((f) => f.name);
 }
 
 export function resolveDeliveryBotToken(
@@ -313,8 +489,8 @@ export function loadUserPskStore(vaultDir: string): UserPskStore {
       }
     }
     return { version: 1, users, pending_invites: pending };
-  } catch {
-    return empty;
+  } catch (err) {
+    throw new Error(`USER_PSK_STORE_CORRUPT: Refuse to overwrite unreadable '${p}': ${(err as Error).message}`);
   }
 }
 
@@ -623,10 +799,13 @@ function loadVipInvitesMetaStore(vaultDir: string): Record<string, VipInviteLoca
   const p = path.join(path.resolve(vaultDir), 'vip-invites-meta.json');
   if (!fs.existsSync(p)) return {};
   try {
-    const parsed = JSON.parse(fs.readFileSync(p, 'utf8')) as Record<string, VipInviteLocalMeta>;
-    return parsed && typeof parsed === 'object' ? parsed : {};
-  } catch {
-    return {};
+    const parsed = JSON.parse(fs.readFileSync(p, 'utf8')) as unknown;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw new Error('Expected JSON object');
+    }
+    return parsed as Record<string, VipInviteLocalMeta>;
+  } catch (err) {
+    throw new Error(`VIP_INVITES_META_CORRUPT: Refuse to overwrite unreadable '${p}': ${(err as Error).message}`);
   }
 }
 
@@ -638,10 +817,13 @@ function loadClubCardsLocalStore(vaultDir: string): Record<string, ClubCardLocal
   const p = path.join(path.resolve(vaultDir), 'vip-club-cards.json');
   if (!fs.existsSync(p)) return {};
   try {
-    const parsed = JSON.parse(fs.readFileSync(p, 'utf8')) as Record<string, ClubCardLocalRecord>;
-    return parsed && typeof parsed === 'object' ? parsed : {};
-  } catch {
-    return {};
+    const parsed = JSON.parse(fs.readFileSync(p, 'utf8')) as unknown;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw new Error('Expected JSON object');
+    }
+    return parsed as Record<string, ClubCardLocalRecord>;
+  } catch (err) {
+    throw new Error(`CLUB_CARDS_STORE_CORRUPT: Refuse to overwrite unreadable '${p}': ${(err as Error).message}`);
   }
 }
 
@@ -1373,21 +1555,22 @@ function loadAdminContactsMap(vaultDir: string): Record<string, { tg_id: string;
   const p = path.join(path.resolve(vaultDir), 'admin-contacts.json');
   if (!fs.existsSync(p)) return {};
   try {
-    const raw = JSON.parse(fs.readFileSync(p, 'utf8')) as Record<string, { tg_id?: string; label?: string }>;
+    const raw = JSON.parse(fs.readFileSync(p, 'utf8')) as unknown;
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+      throw new Error('Expected JSON object');
+    }
     const out: Record<string, { tg_id: string; label: string }> = {};
-    if (raw && typeof raw === 'object') {
-      for (const [uh, v] of Object.entries(raw)) {
-        if (v && typeof v === 'object') {
-          out[uh] = {
-            tg_id: String(v.tg_id || '').trim(),
-            label: String(v.label || '').trim(),
-          };
-        }
+    for (const [uh, v] of Object.entries(raw as Record<string, { tg_id?: string; label?: string }>)) {
+      if (v && typeof v === 'object') {
+        out[uh] = {
+          tg_id: String(v.tg_id || '').trim(),
+          label: String(v.label || '').trim(),
+        };
       }
     }
     return out;
-  } catch {
-    return {};
+  } catch (err) {
+    throw new Error(`ADMIN_CONTACTS_CORRUPT: Refuse to overwrite unreadable '${p}': ${(err as Error).message}`);
   }
 }
 
@@ -2610,9 +2793,7 @@ async function main() {
             adminPrivKey32: adminPriv,
           });
           const dest = path.resolve(outFile || path.join(vaultDir, 'catalog.tpdb.bin'));
-          fs.mkdirSync(path.dirname(dest), { recursive: true });
-          fs.writeFileSync(dest, snapBytes, { mode: 0o600 });
-          fs.chmodSync(dest, 0o600);
+          writeFileAtomic0600(dest, snapBytes);
           console.log(
             JSON.stringify(
               {
@@ -2635,9 +2816,7 @@ async function main() {
       }
 
       const dest = path.resolve(outFile || path.join(vaultDir, `d1-vault-export-${Date.now()}.json`));
-      fs.mkdirSync(path.dirname(dest), { recursive: true });
-      fs.writeFileSync(dest, JSON.stringify({ exported_at: Date.now(), tables: tablesOut }, null, 2), { mode: 0o600 });
-      fs.chmodSync(dest, 0o600);
+      writeFileAtomic0600(dest, JSON.stringify({ exported_at: Date.now(), tables: tablesOut }, null, 2));
       const summary = Object.fromEntries(Object.entries(tablesOut).map(([k, v]) => [k, v.length]));
       console.log(JSON.stringify({ ok: true, out_file: dest, row_counts: summary }, null, 2));
       return;
@@ -2796,7 +2975,14 @@ async function main() {
       const cleanOrigin = workerUrl.trim().replace(/\/+$/, '');
       const r2PublicUrl = resolveConfiguredR2PublicUrl(vaultDir, r2UrlArg);
       const escrowInfo = noEscrowFlag ? null : ensureAdminEscrowKeypair(vaultDir);
-      const keyringBundle = loadAppKeyringBundle(vaultDir);
+      const serverDirForKv = await signedAdminFetch({
+        workerUrl,
+        method: 'GET',
+        apiPath: '/api/v1/admin/devices-directory',
+        adminPrivKey32: adminPriv,
+      });
+      const serverCurrentKv = Math.max(1, Number(serverDirForKv.data.current_key_version ?? 1));
+      const keyringBundle = loadAppKeyringBundle(vaultDir, serverCurrentKv);
       saveAppKeyringBundle(vaultDir, keyringBundle);
 
       let resolvedTargetUh = (targetUserHashArg || userHashArg).trim();
@@ -3112,7 +3298,14 @@ async function main() {
 
       const escrowInfo = noEscrowFlag ? null : ensureAdminEscrowKeypair(vaultDir);
       const r2PublicUrl = resolveConfiguredR2PublicUrl(vaultDir, r2UrlArg);
-      const keyringBundle = loadAppKeyringBundle(vaultDir);
+      const serverDirForKv = await signedAdminFetch({
+        workerUrl,
+        method: 'GET',
+        apiPath: '/api/v1/admin/devices-directory',
+        adminPrivKey32: adminPriv,
+      });
+      const serverCurrentKv = Math.max(1, Number(serverDirForKv.data.current_key_version ?? 1));
+      const keyringBundle = loadAppKeyringBundle(vaultDir, serverCurrentKv);
       saveAppKeyringBundle(vaultDir, keyringBundle);
 
       let userKeyBytes: Uint8Array | null = null;
@@ -3151,9 +3344,8 @@ async function main() {
 
       let trustedPskBytes: Uint8Array | null = null;
       if (effectiveDeviceTier === 'trusted') {
-        const pskStore = loadUserPskStore(vaultDir);
-        const existingPsk = resolvedUserHash ? pskStore.users[resolvedUserHash]?.user_psk_b64u : '';
-        trustedPskBytes = existingPsk ? base64UrlToBytes(existingPsk) : new Uint8Array(crypto.randomBytes(32));
+        const res = resolveOrCreateTrustedUserPsk(vaultDir, resolvedUserHash);
+        trustedPskBytes = res.userPskBytes;
       }
 
       try {
@@ -3228,14 +3420,13 @@ async function main() {
 
         const finalUh = String(approveRes.data.user_hash || resolvedUserHash || '').trim();
         if (finalUh && trustedPskBytes) {
-          const pskStore = loadUserPskStore(vaultDir);
-          pskStore.users[finalUh] = {
-            user_psk_b64u: bytesToBase64Url(trustedPskBytes),
-            label: displayHint || pskStore.users[finalUh]?.label || '',
-            bound_at: Date.now(),
-            source: 'live_pairing_trusted',
-          };
-          saveUserPskStore(vaultDir, pskStore);
+          persistTrustedUserPskIfAbsent(
+            vaultDir,
+            finalUh,
+            trustedPskBytes,
+            displayHint,
+            'live_pairing_trusted'
+          );
         }
         if (finalUh && (vipNameArg.trim() || inviteLabel.trim() || tgId.trim())) {
           saveAdminContactLabel(vaultDir, finalUh, (vipNameArg || inviteLabel).trim(), tgId.trim());
@@ -3350,8 +3541,12 @@ async function main() {
         const liveKeyPath = path.join(vaultDir, 'live_app_key.key');
         if (fs.existsSync(liveKeyPath)) {
           const bakPath = path.join(vaultDir, `live_app_key.v${currentKv}.bak`);
-          fs.copyFileSync(liveKeyPath, bakPath);
-          fs.chmodSync(bakPath, 0o600);
+          const prevLiveKeyBytes = fs.readFileSync(liveKeyPath);
+          try {
+            writeFileAtomic0600(bakPath, prevLiveKeyBytes);
+          } finally {
+            prevLiveKeyBytes.fill(0);
+          }
         }
         const newKeyB64u = bytesToBase64Url(newAppKey);
         writeFileAtomic0600(liveKeyPath, `${newKeyB64u}\n`);
@@ -3402,7 +3597,14 @@ async function main() {
 
       const escrowInfo = noEscrowFlag ? null : ensureAdminEscrowKeypair(vaultDir);
       const r2PublicUrl = resolveConfiguredR2PublicUrl(vaultDir, r2UrlArg);
-      const keyringBundle = loadAppKeyringBundle(vaultDir);
+      const serverDirForKv = await signedAdminFetch({
+        workerUrl,
+        method: 'GET',
+        apiPath: '/api/v1/admin/devices-directory',
+        adminPrivKey32: adminPriv,
+      });
+      const serverCurrentKv = Math.max(1, Number(serverDirForKv.data.current_key_version ?? 1));
+      const keyringBundle = loadAppKeyringBundle(vaultDir, serverCurrentKv);
       saveAppKeyringBundle(vaultDir, keyringBundle);
 
       const primaryCardId = `cc_${bytesToHex(new Uint8Array(crypto.randomBytes(8)))}`;

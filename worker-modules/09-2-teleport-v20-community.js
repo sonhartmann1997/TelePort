@@ -650,11 +650,29 @@ async function handleTeleportV20CommunityRequest(request, url, env, _ctx, method
               )
               .bind(filterStatus === "fulfilled" || filterStatus === "dismissed" ? filterStatus : "open")
               .all();
+      const callerIsAdmin = Boolean(caller && caller.role === "admin");
+      const rawWishes = Array.isArray(wishesRes?.results) ? wishesRes.results : [];
+      const sanitizedWishes = rawWishes.map((w) => {
+        if (!w || typeof w !== "object") return w;
+        const out = {
+          wish_id: w.wish_id,
+          key_version: w.key_version,
+          status: w.status,
+          encrypted_wish_b64u: w.encrypted_wish_b64u,
+          created_at: w.created_at,
+          updated_at: w.updated_at,
+          is_mine: Boolean(caller.user_hash && w.user_hash === caller.user_hash),
+        };
+        if (callerIsAdmin) {
+          out.user_hash = w.user_hash;
+        }
+        return out;
+      });
       return tpV1JsonResponse(
         request,
         url,
         env,
-        { ok: true, wishes: Array.isArray(wishesRes?.results) ? wishesRes.results : [] },
+        { ok: true, wishes: sanitizedWishes },
         200,
         { "Cache-Control": "private, no-store" }
       );

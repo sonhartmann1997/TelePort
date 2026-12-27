@@ -1484,6 +1484,40 @@ async function main() {
       delete env.TG_API_ID;
       delete env.TG_API_HASH;
     }
+
+    // 7d. Rotating TG_API_HASH with the same TG_API_ID must change vaultCfgEtag and bust stale 304 cache
+    env.TG_API_ID = '123456';
+    env.TG_API_HASH = '11111111222222223333333344444444';
+    try {
+      const cfgHash1 = await callWorker('GET', '/api/tma/vault/config', {
+        headers: { Authorization: `Bearer ${phoneToken}` },
+      });
+      assert.equal(cfgHash1.status, 200);
+      assert.equal(cfgHash1.json.tg_api_configured, true);
+      assert.equal(cfgHash1.json.api_id, 123456);
+      assert.equal(cfgHash1.json.api_hash, '11111111222222223333333344444444');
+      const etag1 = String(cfgHash1.headers.get('ETag') || '');
+      assert.ok(etag1.startsWith('"tp-vcfg-'), 'vault/config must emit tp-vcfg ETag');
+      assert.equal(etag1.includes('11111111222222223333333344444444'), false, 'ETag must not contain plaintext api_hash');
+
+      const cfg304 = await callWorker('GET', '/api/tma/vault/config', {
+        headers: { Authorization: `Bearer ${phoneToken}`, 'If-None-Match': etag1 },
+      });
+      assert.equal(cfg304.status, 304, 'Unchanged api_hash must return 304 Not Modified');
+
+      env.TG_API_HASH = 'aaaabbbbccccddddeeeeffff00001111';
+      const cfgHash2 = await callWorker('GET', '/api/tma/vault/config', {
+        headers: { Authorization: `Bearer ${phoneToken}`, 'If-None-Match': etag1 },
+      });
+      assert.equal(cfgHash2.status, 200, 'Rotated api_hash with identical api_id must NOT return stale 304');
+      assert.equal(cfgHash2.json.api_hash, 'aaaabbbbccccddddeeeeffff00001111');
+      const etag2 = String(cfgHash2.headers.get('ETag') || '');
+      assert.notEqual(etag2, etag1, 'ETag must change when api_hash rotates');
+      assert.equal(etag2.includes('aaaabbbbccccddddeeeeffff00001111'), false, 'ETag must not contain plaintext rotated api_hash');
+    } finally {
+      delete env.TG_API_ID;
+      delete env.TG_API_HASH;
+    }
     console.log('[PASS] 7. BYO Config (/api/tma/vault/config returns 200 OK with tg_api_configured: false, api_id: null, api_hash: null)');
   }
 

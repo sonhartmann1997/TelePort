@@ -11,6 +11,8 @@ import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.Socket
 import java.security.MessageDigest
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.io.path.createTempDirectory
@@ -274,6 +276,65 @@ class OfflineVaultAndLanP2pTest {
         )
         assertTrue(localRev.localDeviceRevoked)
         assertFalse(localRev.activeDevicePubKeysB64u.containsKey("dev_phone_primary"))
+
+        // Inactive user_status MUST exclude device even if device status is "active"
+        val userRevoked = LanDirectP2pServer.filterActiveHouseholdDeviceKeys(
+            devices = listOf(
+                LanDirectP2pServer.HouseholdDeviceRecord(
+                    deviceId = "dev_active_but_user_revoked",
+                    devicePubkeyB64u = fireTvPub,
+                    status = "active",
+                    userStatus = "revoked"
+                )
+            ),
+            responseUserHash = "uh_household_1",
+            expectedUserHash = "uh_household_1",
+            localDeviceId = "dev_phone_primary"
+        )
+        assertTrue(userRevoked.activeDevicePubKeysB64u.isEmpty())
+        assertEquals(1, userRevoked.excludedCount)
+
+        // Boolean revoked_by_admin: true MUST be treated as revoked (executed via IsolatedAndroidTestRuntime for org.json fake)
+        val loader = IsolatedAndroidTestRuntime.newIsolatedClassLoader()
+        val jsonClass = loader.loadClass("org.json.JSONObject")
+        val boolRevJson = jsonClass.getConstructor(String::class.java).newInstance(
+            """
+            {
+              "ok": true,
+              "user_hash": "uh_household_1",
+              "devices": [
+                {
+                  "device_id": "dev_bool_revoked",
+                  "device_pubkey_b64u": "$fireTvPub",
+                  "revoked_by_admin": true
+                }
+              ]
+            }
+            """.trimIndent()
+        )
+        val serverClass = loader.loadClass("com.teleport.app.LanDirectP2pServer")
+        val companion = IsolatedAndroidTestRuntime.getCompanion(serverClass)
+        val parseMethod = IsolatedAndroidTestRuntime.findMethod(
+            companion.javaClass,
+            "parseHouseholdDevicesJson",
+            3
+        )
+        val parsedBoolRev = IsolatedAndroidTestRuntime.invokeUnwrapping(
+            companion,
+            parseMethod,
+            boolRevJson,
+            "uh_household_1",
+            "dev_phone_primary"
+        )!!
+        assertEquals(
+            "com.teleport.app.LanDirectP2pServer\$AllowlistRefreshResult\$Success",
+            parsedBoolRev.javaClass.name
+        )
+        @Suppress("UNCHECKED_CAST")
+        val activeMap = parsedBoolRev.javaClass
+            .getMethod("getActiveDevicePubKeysB64u")
+            .invoke(parsedBoolRev) as Map<String, String>
+        assertTrue("Boolean revoked_by_admin: true MUST exclude device", activeMap.isEmpty())
     }
 
     @Test
@@ -581,6 +642,237 @@ class OfflineVaultAndLanP2pTest {
         } finally {
             server.stop()
             dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun peerRateLimiter_hardEvictsOldestIpsAndPreservesActiveAuthFailLockout() {
+        var nowMs = 1_000L
+        val limiter = LanDirectP2pServer.PeerRateLimiter(
+            rateWindowMs = 60_000L,
+            maxRequestsPerWindow = 1,
+            authFailWindowMs = 60_000L,
+            maxAuthFailsPerWindow = 1,
+            maxTrackedIps = 3,
+            clockMs = { nowMs }
+        )
+
+        // Track 4 distinct active IPs within rateWindowMs -> oldest ("10.0.0.1") MUST be evicted
+        assertTrue(limiter.allowConnection("10.0.0.1"))
+        nowMs += 100L
+        assertTrue(limiter.allowConnection("10.0.0.2"))
+        nowMs += 100L
+        assertTrue(limiter.allowConnection("10.0.0.3"))
+        nowMs += 100L
+        assertTrue(limiter.allowConnection("10.0.0.4"))
+
+        val reqMapField = limiter.javaClass.getDeclaredField("ipReqTimes").apply { isAccessible = true }
+        val authMapField = limiter.javaClass.getDeclaredField("ipAuthFailTimes").apply { isAccessible = true }
+        @Suppress("UNCHECKED_CAST")
+        val reqMap = reqMapField.get(limiter) as Map<String, *>
+        @Suppress("UNCHECKED_CAST")
+        val authMap = authMapField.get(limiter) as Map<String, *>
+
+        assertTrue("ipReqTimes size must stay <= maxTrackedIps", reqMap.size <= 3)
+        assertFalse("Oldest IP must be evicted when exceeding maxTrackedIps", reqMap.containsKey("10.0.0.1"))
+        assertTrue(reqMap.containsKey("10.0.0.2"))
+        assertTrue(reqMap.containsKey("10.0.0.3"))
+        assertTrue(reqMap.containsKey("10.0.0.4"))
+        // Still tracked IP remains rate-limited
+        assertFalse(limiter.allowConnection("10.0.0.4"))
+
+        // Active auth-fail lockout MUST survive ipReqTimes overflow
+        nowMs += 100L
+        limiter.recordAuthFailure("10.0.0.9")
+        for (i in 10..15) {
+            nowMs += 10L
+            assertTrue(limiter.allowConnection("10.0.0.$i"))
+        }
+        assertFalse("Active auth-fail lockout must survive request-map eviction", limiter.allowConnection("10.0.0.9"))
+        assertTrue("ipReqTimes size must remain <= maxTrackedIps", reqMap.size <= 3)
+
+        // Auth-fail map itself MUST also hard-cap at <= maxTrackedIps
+        for (i in 20..24) {
+            nowMs += 10L
+            limiter.recordAuthFailure("10.0.0.$i")
+        }
+        assertTrue("ipAuthFailTimes size must stay <= maxTrackedIps", authMap.size <= 3)
+        assertFalse("Oldest auth-fail entry must be evicted", authMap.containsKey("10.0.0.9"))
+        assertTrue(authMap.containsKey("10.0.0.24"))
+    }
+
+    @Test
+    fun householdAllowlistCache_ignoresInFlightRefreshAfterClear() {
+        val (_, pub) = generateTestEd25519Pair()
+        val (_, freshPub) = generateTestEd25519Pair()
+        val refreshStarted = CountDownLatch(1)
+        val allowFinish = CountDownLatch(1)
+        val onUpdatedCalls = AtomicInteger(0)
+        val providerCalls = AtomicInteger(0)
+
+        val cache = LanDirectP2pServer.HouseholdAllowlistCache(
+            initialAllowedPubKeysB64u = emptyMap(),
+            refreshProvider = {
+                val callNum = providerCalls.incrementAndGet()
+                if (callNum == 1) {
+                    refreshStarted.countDown()
+                    allowFinish.await(5, TimeUnit.SECONDS)
+                    LanDirectP2pServer.AllowlistRefreshResult.Success(mapOf("dev_stale" to pub))
+                } else {
+                    LanDirectP2pServer.AllowlistRefreshResult.Success(mapOf("dev_fresh" to freshPub))
+                }
+            },
+            onUpdated = { onUpdatedCalls.incrementAndGet() }
+        )
+
+        val worker = Thread { cache.forceRefresh() }
+        worker.start()
+        assertTrue("Refresh provider must have started", refreshStarted.await(5, TimeUnit.SECONDS))
+
+        cache.clear()
+        allowFinish.countDown()
+        worker.join(5_000L)
+        assertFalse("Refresh thread must have finished", worker.isAlive)
+
+        // Snapshot immediately after clear() + stale completion must stay empty & fail-closed
+        val snap = cache.snapshot()
+        assertEquals(0, snap.activeDeviceCount)
+        assertEquals(0L, snap.loadedAtMs)
+        assertTrue(snap.isStaleFailClosed)
+        assertEquals(0, onUpdatedCalls.get())
+
+        // Subsequent lookup starts a fresh epoch fetch and must never see dev_stale
+        assertNull("Stale refresh result after clear() must NOT be committed", cache.lookupAllowedPublicKey("dev_stale"))
+        assertEquals(2, providerCalls.get())
+        assertEquals(freshPub, cache.lookupAllowedPublicKey("dev_fresh"))
+        assertEquals(1, onUpdatedCalls.get())
+    }
+
+    @Test
+    fun lanDirectP2pServer_emptySuccessStopsRefreshThreadAndStopStartIsolatesOldSession() {
+        val dir = createTempDirectory("tp_lan_session_test_").toFile()
+        val server = LanDirectP2pServer()
+        try {
+            val (_, pub) = generateTestEd25519Pair()
+
+            // Part A: Success with empty map stops refreshThread cleanly (Fail-Closed)
+            val emptyHits = AtomicInteger(0)
+            val firstEmptyDone = CountDownLatch(1)
+            val boundA = server.start(
+                noBackupFilesDir = dir,
+                allowedDevicePubKeysB64u = mapOf("dev_phone" to pub),
+                bindHostOverride = "127.0.0.1",
+                allowlistRefreshProvider = {
+                    emptyHits.incrementAndGet()
+                    firstEmptyDone.countDown()
+                    LanDirectP2pServer.AllowlistRefreshResult.Success(emptyMap())
+                },
+                allowlistTtlMs = 250L
+            )
+            assertNotNull(boundA)
+            assertTrue("Expected initial periodic refresh", firstEmptyDone.await(2, TimeUnit.SECONDS))
+            Thread.sleep(500L)
+            assertEquals("refreshThread must stop after empty Success (Fail-Closed)", 1, emptyHits.get())
+            assertEquals(0, server.getAllowlistSnapshot().activeDeviceCount)
+
+            // Part B: Fast stop() + start() must NOT keep old session's refreshThread alive
+            val oldHits = AtomicInteger(0)
+            val oldEntered = CountDownLatch(1)
+            val oldRelease = CountDownLatch(1)
+            val newHits = AtomicInteger(0)
+            val newEntered = CountDownLatch(1)
+
+            server.stop()
+            val boundOld = server.start(
+                noBackupFilesDir = dir,
+                allowedDevicePubKeysB64u = mapOf("dev_phone" to pub),
+                bindHostOverride = "127.0.0.1",
+                allowlistRefreshProvider = {
+                    oldHits.incrementAndGet()
+                    oldEntered.countDown()
+                    oldRelease.await(5, TimeUnit.SECONDS)
+                    LanDirectP2pServer.AllowlistRefreshResult.Success(mapOf("dev_phone" to pub))
+                },
+                allowlistTtlMs = 250L
+            )
+            assertNotNull(boundOld)
+            assertTrue("Old refreshThread must enter refreshProvider", oldEntered.await(2, TimeUnit.SECONDS))
+
+            server.stop()
+            val boundNew = server.start(
+                noBackupFilesDir = dir,
+                allowedDevicePubKeysB64u = mapOf("dev_phone" to pub),
+                bindHostOverride = "127.0.0.1",
+                allowlistRefreshProvider = {
+                    newHits.incrementAndGet()
+                    newEntered.countDown()
+                    LanDirectP2pServer.AllowlistRefreshResult.Success(mapOf("dev_phone" to pub))
+                },
+                allowlistTtlMs = 250L
+            )
+            assertNotNull(boundNew)
+
+            oldRelease.countDown()
+            assertTrue("New session refreshThread must run", newEntered.await(2, TimeUnit.SECONDS))
+            Thread.sleep(450L)
+            assertEquals("Old refreshThread must exit immediately after stop()+start()", 1, oldHits.get())
+            assertTrue("New refreshThread must continue running", newHits.get() >= 1)
+        } finally {
+            server.stop()
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun tdLibUploadWorker_activeCountResetsLiveProgressFlowToNull() {
+        TdLibUploadWorker.markUploadStarted()
+        TdLibUploadWorker.markUploadStarted()
+        TdLibUploadWorker.publishLiveProgress(
+            TdLibSinglePassUploader.UploadProgressStatus(
+                jobId = "job_r2_test",
+                sourceMode = TdLibSinglePassUploader.SourceMode.MODE_A_LOCAL_SAF,
+                currentPartIndex = 1,
+                totalParts = 2,
+                bytesProcessedGlobal = 1024L,
+                totalBytesGlobal = 2048L,
+                phase = "Test upload",
+                rateLimitKbps = 0
+            )
+        )
+        assertTrue(TdLibUploadWorker.isUploadActive())
+        assertNotNull(TdLibUploadWorker.liveProgressFlow.value)
+
+        // First worker finishes while second is still active -> progress remains non-null
+        TdLibUploadWorker.markUploadFinished()
+        assertTrue(TdLibUploadWorker.isUploadActive())
+        assertNotNull(TdLibUploadWorker.liveProgressFlow.value)
+
+        // Second (last) worker finishes -> active flag false AND progress flow reset to null
+        TdLibUploadWorker.markUploadFinished()
+        assertFalse(TdLibUploadWorker.isUploadActive())
+        assertNull(TdLibUploadWorker.liveProgressFlow.value)
+    }
+
+    @Test
+    fun lanQrSetupServer_stopClosesActiveClientSockets() {
+        val srv = LanQrSetupServer {}
+        val ss = java.net.ServerSocket(0, 1, java.net.InetAddress.getByName("127.0.0.1"))
+        val client = java.net.Socket("127.0.0.1", ss.localPort)
+        val serverSide = ss.accept()
+        try {
+            val field = LanQrSetupServer::class.java.getDeclaredField("activeClientSockets")
+            field.isAccessible = true
+            @Suppress("UNCHECKED_CAST")
+            val tracked = field.get(srv) as MutableSet<java.net.Socket>
+            tracked.add(serverSide)
+            assertFalse(serverSide.isClosed)
+            srv.stop()
+            assertTrue("stop() MUST close tracked client sockets immediately", serverSide.isClosed)
+            assertTrue("activeClientSockets MUST be cleared on stop()", tracked.isEmpty())
+        } finally {
+            try { client.close() } catch (_e: Exception) {}
+            try { serverSide.close() } catch (_e: Exception) {}
+            try { ss.close() } catch (_e: Exception) {}
         }
     }
 }

@@ -151,7 +151,10 @@ class TeleportLocalCatalogDb(
     private val maintenanceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val startupMaintenanceScheduled = AtomicBoolean(false)
     @Volatile
+    private var ftsRowidBackfilled = false
+    @Volatile
     private var supportOpenHelper: SupportSQLiteOpenHelper? = null
+    private var activeDbKeyBytes: ByteArray? = null
 
     private fun purgeLegacyPlaintextDbFiles() {
         val dir = appContext.noBackupFilesDir
@@ -176,7 +179,11 @@ class TeleportLocalCatalogDb(
             }
             val dbFile = File(dir, DB_FILE_NAME)
             val dbKeyBytes = keystoreVault.getOrCreateLocalDbKey()
+            var createdHelper: SupportSQLiteOpenHelper? = null
+            var helperReady = false
             val helper = try {
+                // Keep dbKeyBytes alive until close() because sqlcipher-android SupportOpenHelperFactory
+                // stores the byte[] reference in SQLiteOpenHelper.mPassword without copying.
                 val factory = SupportOpenHelperFactory(dbKeyBytes)
                 val callback = object : SupportSQLiteOpenHelper.Callback(DB_SCHEMA_VERSION) {
                     override fun onConfigure(db: SupportSQLiteDatabase) {
@@ -199,10 +206,24 @@ class TeleportLocalCatalogDb(
                     .name(dbFile.absolutePath)
                     .callback(callback)
                     .build()
-                factory.create(config)
+                val h = factory.create(config)
+                createdHelper = h
+                // Force immediate SQLCipher open & schema creation before exposing helper.
+                h.writableDatabase
+                helperReady = true
+                h
+            } catch (err: Throwable) {
+                try {
+                    createdHelper?.close()
+                } catch (_closeErr: Exception) {}
+                throw err
             } finally {
-                Arrays.fill(dbKeyBytes, 0.toByte())
+                if (!helperReady) {
+                    Arrays.fill(dbKeyBytes, 0.toByte())
+                }
             }
+            activeDbKeyBytes?.let { Arrays.fill(it, 0.toByte()) }
+            activeDbKeyBytes = dbKeyBytes
             supportOpenHelper = helper
             return helper
         }
@@ -218,7 +239,10 @@ class TeleportLocalCatalogDb(
                 supportOpenHelper?.close()
             } catch (_e: Exception) {}
             supportOpenHelper = null
+            activeDbKeyBytes?.let { Arrays.fill(it, 0.toByte()) }
+            activeDbKeyBytes = null
             startupMaintenanceScheduled.set(false)
+            ftsRowidBackfilled = false
         }
     }
 
@@ -253,7 +277,27 @@ class TeleportLocalCatalogDb(
                 return
             }
             try {
-                db.query("PRAGMA quick_check").use { it.moveToFirst() }
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS local_db_meta (
+                        meta_key TEXT PRIMARY KEY,
+                        meta_value TEXT NOT NULL
+                    );
+                    """.trimIndent()
+                )
+                val nowMs = System.currentTimeMillis()
+                val lastQcMs = db.query(
+                    "SELECT meta_value FROM local_db_meta WHERE meta_key = ? LIMIT 1",
+                    arrayOf("last_quick_check_at")
+                ).use { c -> if (c.moveToFirst()) c.getString(0)?.toLongOrNull() ?: 0L else 0L }
+                if (nowMs - lastQcMs >= 24L * 60L * 60L * 1000L) {
+                    db.query("PRAGMA quick_check(1)").use { it.moveToFirst() }
+                    val cv = ContentValues().apply {
+                        put("meta_key", "last_quick_check_at")
+                        put("meta_value", nowMs.toString())
+                    }
+                    db.insert("local_db_meta", SQLiteDatabase.CONFLICT_REPLACE, cv)
+                }
             } catch (_e: Exception) {}
 
             if (!db.isReadOnly) {
@@ -264,9 +308,76 @@ class TeleportLocalCatalogDb(
                             ON media_catalog (is_deleted, media_type, release_year, updated_at DESC);
                         """.trimIndent()
                     )
+                    db.execSQL(
+                        """
+                        CREATE INDEX IF NOT EXISTS idx_local_media_catalog_active_updated
+                            ON media_catalog (is_deleted, updated_at DESC, revision_id DESC);
+                        """.trimIndent()
+                    )
+                    db.execSQL(
+                        """
+                        CREATE INDEX IF NOT EXISTS idx_local_media_catalog_active_type_updated
+                            ON media_catalog (is_deleted, media_type, updated_at DESC, revision_id DESC);
+                        """.trimIndent()
+                    )
+                } catch (_e: Exception) {}
+                try {
+                    ensureFtsRowidMapLocked(db)
                 } catch (_e: Exception) {}
                 runLegacyPlaintextSourcesCleanupOnce(db)
             }
+        }
+    }
+
+    private fun ensureFtsRowidMapLocked(db: SupportSQLiteDatabase) {
+        if (ftsRowidBackfilled) return
+        val tableExists = db.query(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'media_catalog_fts_rowid' LIMIT 1",
+            emptyArray()
+        ).use { it.moveToFirst() }
+        if (!tableExists) {
+            db.execSQL(
+                """
+                CREATE TABLE IF NOT EXISTS media_catalog_fts_rowid (
+                    media_id TEXT PRIMARY KEY,
+                    fts_rowid INTEGER NOT NULL
+                );
+                """.trimIndent()
+            )
+        }
+        val hasRowsInMap = if (tableExists) {
+            db.query("SELECT 1 FROM media_catalog_fts_rowid LIMIT 1", emptyArray()).use { it.moveToFirst() }
+        } else {
+            false
+        }
+        if (!hasRowsInMap) {
+            val hasRowsInFts = db.query("SELECT 1 FROM media_catalog_fts LIMIT 1", emptyArray()).use { it.moveToFirst() }
+            if (hasRowsInFts) {
+                db.execSQL(
+                    """
+                    INSERT OR REPLACE INTO media_catalog_fts_rowid (media_id, fts_rowid)
+                    SELECT media_id, rowid FROM media_catalog_fts;
+                    """.trimIndent()
+                )
+            }
+        }
+        ftsRowidBackfilled = true
+    }
+
+    private fun deleteCatalogFtsEntry(db: SupportSQLiteDatabase, mediaId: String) {
+        ensureFtsRowidMapLocked(db)
+        var oldRowId: Long? = null
+        db.query(
+            "SELECT fts_rowid FROM media_catalog_fts_rowid WHERE media_id = ? LIMIT 1",
+            arrayOf(mediaId)
+        ).use { cursor ->
+            if (cursor.moveToFirst()) {
+                oldRowId = cursor.getLong(0)
+            }
+        }
+        if (oldRowId != null) {
+            db.delete("media_catalog_fts", "rowid = ?", arrayOf(oldRowId.toString()))
+            db.delete("media_catalog_fts_rowid", "media_id = ?", arrayOf(mediaId))
         }
     }
 
@@ -308,7 +419,7 @@ class TeleportLocalCatalogDb(
         } catch (_e: Exception) {}
     }
 
-    private fun onCreateDb(db: SupportSQLiteDatabase) {
+    private fun onCreateDb(db: SupportSQLiteDatabase, isUpgrade: Boolean = false) {
         db.execSQL(
             """
             CREATE TABLE IF NOT EXISTS local_db_meta (
@@ -385,6 +496,20 @@ class TeleportLocalCatalogDb(
             """.trimIndent()
         )
 
+        db.execSQL(
+            """
+            CREATE INDEX IF NOT EXISTS idx_local_media_catalog_active_updated
+                ON media_catalog (is_deleted, updated_at DESC, revision_id DESC);
+            """.trimIndent()
+        )
+
+        db.execSQL(
+            """
+            CREATE INDEX IF NOT EXISTS idx_local_media_catalog_active_type_updated
+                ON media_catalog (is_deleted, media_type, updated_at DESC, revision_id DESC);
+            """.trimIndent()
+        )
+
         // Primary FTS5 virtual table with unicode61 and remove_diacritics 2 for Umlaut-tolerant TV search
         try {
             db.execSQL(
@@ -415,6 +540,18 @@ class TeleportLocalCatalogDb(
                 );
                 """.trimIndent()
             )
+        }
+
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS media_catalog_fts_rowid (
+                media_id TEXT PRIMARY KEY,
+                fts_rowid INTEGER NOT NULL
+            );
+            """.trimIndent()
+        )
+        if (!isUpgrade) {
+            ftsRowidBackfilled = true
         }
 
         db.execSQL(
@@ -482,7 +619,8 @@ class TeleportLocalCatalogDb(
     }
 
     private fun onUpgradeDb(db: SupportSQLiteDatabase, oldVersion: Int, newVersion: Int) {
-        onCreateDb(db)
+        onCreateDb(db, isUpgrade = true)
+        ftsRowidBackfilled = false
         try {
             db.execSQL("UPDATE media_sources SET decrypted_sources_json = '' WHERE decrypted_sources_json != '';")
         } catch (_e: Exception) {}
@@ -561,6 +699,16 @@ class TeleportLocalCatalogDb(
                 // Explicitly clear ONLY catalog + FTS5 + media_sources; NEVER touch watch_progress or watchlist
                 db.execSQL("DELETE FROM media_catalog;")
                 db.execSQL("DELETE FROM media_catalog_fts;")
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS media_catalog_fts_rowid (
+                        media_id TEXT PRIMARY KEY,
+                        fts_rowid INTEGER NOT NULL
+                    );
+                    """.trimIndent()
+                )
+                db.execSQL("DELETE FROM media_catalog_fts_rowid;")
+                ftsRowidBackfilled = true
                 db.execSQL("DELETE FROM media_sources;")
 
                 val cv = ContentValues().apply {
@@ -571,7 +719,7 @@ class TeleportLocalCatalogDb(
                     put("last_etag", "")
                     put("updated_at", System.currentTimeMillis())
                 }
-                db.update("local_sync_meta", SQLiteDatabase.CONFLICT_NONE, cv, "id = 1", null)
+                db.update("local_sync_meta", SQLiteDatabase.CONFLICT_NONE, cv, "id = 1", emptyArray())
                 db.setTransactionSuccessful()
             } finally {
                 db.endTransaction()
@@ -605,7 +753,7 @@ class TeleportLocalCatalogDb(
             }
             put("updated_at", System.currentTimeMillis())
         }
-        db.update("local_sync_meta", SQLiteDatabase.CONFLICT_NONE, cv, "id = 1", null)
+        db.update("local_sync_meta", SQLiteDatabase.CONFLICT_NONE, cv, "id = 1", emptyArray())
     }
 
     // =========================================================================
@@ -1049,6 +1197,24 @@ class TeleportLocalCatalogDb(
                     missingKeyVersion = missingKv
                 )
             }
+            if (batchOutcome.blockedByDecryptError) {
+                currentEtag = ""
+                val heldMeta = getSyncMeta()
+                return@withContext DeltaSyncResult(
+                    status = "error",
+                    itemsUpserted = totalUpserted,
+                    itemsDeleted = totalDeleted,
+                    sourcesUpserted = totalSourcesUpserted,
+                    epochResetTriggered = epochResetOccurred,
+                    dbEpochId = heldMeta.dbEpochId,
+                    cursor = CompositeCursor(heldMeta.lastRevisionId, heldMeta.lastMediaId),
+                    totalCatalogCount = getTotalActiveCatalogCount(),
+                    errorMessage = "Entschlüsselung fehlgeschlagen (${batchOutcome.decryptFailedCount} Titel) — Cursor gestoppt, bitte Schlüssel/Voll-Sync prüfen.",
+                    hasMore = true,
+                    errorCode = "BATCH_DECRYPT_FAILED",
+                    rotatedToKeyVersion = rotatedToKeyVersion
+                )
+            }
             if (batchOutcome.savedEtag.isNotBlank()) {
                 currentEtag = batchOutcome.savedEtag
             }
@@ -1379,7 +1545,7 @@ class TeleportLocalCatalogDb(
                 if (snapEpoch.isNotEmpty()) put("db_epoch_id", snapEpoch)
                 put("updated_at", System.currentTimeMillis())
             }
-            db.update("local_sync_meta", SQLiteDatabase.CONFLICT_NONE, cv, "id = 1", null)
+            db.update("local_sync_meta", SQLiteDatabase.CONFLICT_NONE, cv, "id = 1", emptyArray())
         }
         return StaticSnapshotHydrateResult(snapshotRevisionId = snapRev, itemsUpserted = upsertedTotal)
     }
@@ -1708,68 +1874,87 @@ class TeleportLocalCatalogDb(
             if ((!isEpochChange && snapRev <= currentLastRev) || snapRev <= 0L || parts.length() == 0) return null
 
             val appKey = liveAppKeys[snapKv] ?: return null
-            if (isEpochChange) {
-                resetCatalogIfEpochChanged(snapEpoch)
-            }
-            var upsertedTotal = 0
-
-            for (pIdx in 0 until parts.length()) {
-                val partObj = parts.optJSONObject(pIdx) ?: return null
-                val file = partObj.optString("file", "").trim()
-                if (!staticPartNameRegex.matches(file)) return null
-                val expectedSha = partObj.optString("sha256_b64u", "").trim()
-                    .ifEmpty { partObj.optString("sha256", "").trim() }
-                val rawBytes = fetchStaticSnapshotPartBytes(
-                    url = "$origin/assets/${Uri.encode(file)}",
-                    expectedSha = expectedSha.ifEmpty { null },
-                    maxBytes = 24L * 1024L * 1024L
-                ) ?: return null
-                val envB64u = if (rawBytes.isNotEmpty() && rawBytes[0] == TeleportCryptoV2.ENVELOPE_VERSION_V2) {
-                    TeleportCryptoV2.encodeBase64Url(rawBytes)
-                } else {
-                    String(rawBytes, Charsets.UTF_8).trim()
-                }
-                if (envB64u.isEmpty()) return null
-                val aadV2 = "v2|catalog_snapshot|part:${pIdx + 1}|$snapKv|$snapRev"
-                val decJson = TeleportCrypto.decryptGcmEnvelopeAuto(
-                    envelopeB64u = envB64u,
-                    masterKey = appKey,
-                    aadV2 = aadV2,
-                    aadV1 = aadV2,
-                    bucketSize = 4096,
-                    maxBytes = TeleportCrypto.INFLATE_MAX_SNAPSHOT_CHUNK_BYTES
-                )
-                val itemsArr = JSONArray(decJson)
-                upsertedTotal += commitSnapshotItemsBatch(itemsArr, snapRev, snapKv)
-
-                val pct = (((pIdx + 1).toDouble() / parts.length().toDouble()) * 90.0).toInt().coerceIn(5, 95)
-                onProgress?.invoke(
-                    SyncProgressUpdate(
-                        syncedItemsCount = upsertedTotal,
-                        estimatedTotalItems = maxOf(totalEstimate, upsertedTotal),
-                        percent = pct,
-                        pageNumber = pIdx + 1,
-                        currentRevisionId = snapRev,
-                        serverHeadRevisionId = snapRev,
-                        hasMore = true,
-                        snapshotMode = "static",
-                        chunkIndex = pIdx + 1,
-                        totalChunks = parts.length()
+            val stageDir = File(appContext.cacheDir, "tp_snap_stage_${System.nanoTime()}")
+            val stagedPartFiles = ArrayList<File>(parts.length())
+            try {
+                if (!stageDir.mkdirs()) return null
+                // Phase 1: Download, require SHA-256 verification, AES-GCM decrypt, and validate JSON for ALL parts
+                // BEFORE wiping the existing local catalog on epoch change.
+                for (pIdx in 0 until parts.length()) {
+                    val partObj = parts.optJSONObject(pIdx) ?: return null
+                    val file = partObj.optString("file", "").trim()
+                    if (!staticPartNameRegex.matches(file)) return null
+                    val expectedSha = partObj.optString("sha256_b64u", "").trim()
+                        .ifEmpty { partObj.optString("sha256", "").trim() }
+                    if (expectedSha.isEmpty()) return null
+                    val rawBytes = fetchStaticSnapshotPartBytes(
+                        url = "$origin/assets/${Uri.encode(file)}",
+                        expectedSha = expectedSha,
+                        maxBytes = 24L * 1024L * 1024L
+                    ) ?: return null
+                    val envB64u = if (rawBytes.isNotEmpty() && rawBytes[0] == TeleportCryptoV2.ENVELOPE_VERSION_V2) {
+                        TeleportCryptoV2.encodeBase64Url(rawBytes)
+                    } else {
+                        String(rawBytes, Charsets.UTF_8).trim()
+                    }
+                    if (envB64u.isEmpty()) return null
+                    val aadV2 = "v2|catalog_snapshot|part:${pIdx + 1}|$snapKv|$snapRev"
+                    val decJson = TeleportCrypto.decryptGcmEnvelopeAuto(
+                        envelopeB64u = envB64u,
+                        masterKey = appKey,
+                        aadV2 = aadV2,
+                        aadV1 = aadV2,
+                        bucketSize = 4096,
+                        maxBytes = TeleportCrypto.INFLATE_MAX_SNAPSHOT_CHUNK_BYTES
                     )
-                )
-            }
-
-            synchronized(dbLock) {
-                val db = writableDatabase
-                val cv = ContentValues().apply {
-                    put("last_revision_id", snapRev)
-                    put("last_media_id", "")
-                    if (snapEpoch.isNotEmpty()) put("db_epoch_id", snapEpoch)
-                    put("updated_at", System.currentTimeMillis())
+                    // Structural JSON validation prior to epoch reset
+                    JSONArray(decJson)
+                    val stagedFile = File(stageDir, "part_$pIdx.json")
+                    stagedFile.writeText(decJson, Charsets.UTF_8)
+                    stagedPartFiles.add(stagedFile)
                 }
-                db.update("local_sync_meta", SQLiteDatabase.CONFLICT_NONE, cv, "id = 1", null)
+
+                // Phase 2: All parts verified & decrypted — now safe to switch epoch & commit batches
+                if (isEpochChange) {
+                    resetCatalogIfEpochChanged(snapEpoch)
+                }
+                var upsertedTotal = 0
+                for ((pIdx, stagedFile) in stagedPartFiles.withIndex()) {
+                    val itemsArr = JSONArray(stagedFile.readText(Charsets.UTF_8))
+                    upsertedTotal += commitSnapshotItemsBatch(itemsArr, snapRev, snapKv)
+                    stagedFile.delete()
+
+                    val pct = (((pIdx + 1).toDouble() / parts.length().toDouble()) * 90.0).toInt().coerceIn(5, 95)
+                    onProgress?.invoke(
+                        SyncProgressUpdate(
+                            syncedItemsCount = upsertedTotal,
+                            estimatedTotalItems = maxOf(totalEstimate, upsertedTotal),
+                            percent = pct,
+                            pageNumber = pIdx + 1,
+                            currentRevisionId = snapRev,
+                            serverHeadRevisionId = snapRev,
+                            hasMore = true,
+                            snapshotMode = "static",
+                            chunkIndex = pIdx + 1,
+                            totalChunks = parts.length()
+                        )
+                    )
+                }
+
+                synchronized(dbLock) {
+                    val db = writableDatabase
+                    val cv = ContentValues().apply {
+                        put("last_revision_id", snapRev)
+                        put("last_media_id", "")
+                        if (snapEpoch.isNotEmpty()) put("db_epoch_id", snapEpoch)
+                        put("updated_at", System.currentTimeMillis())
+                    }
+                    db.update("local_sync_meta", SQLiteDatabase.CONFLICT_NONE, cv, "id = 1", emptyArray())
+                }
+                return StaticSnapshotHydrateResult(snapshotRevisionId = snapRev, itemsUpserted = upsertedTotal)
+            } finally {
+                try { stageDir.deleteRecursively() } catch (_cleanErr: Exception) {}
             }
-            return StaticSnapshotHydrateResult(snapshotRevisionId = snapRev, itemsUpserted = upsertedTotal)
         } catch (_e: Exception) {
             return null
         } finally {
@@ -2010,7 +2195,9 @@ class TeleportLocalCatalogDb(
         val nextSourcesRev: Long,
         val savedEtag: String,
         val blockedByMissingKey: Boolean = false,
-        val missingKeyVersion: Int? = null
+        val missingKeyVersion: Int? = null,
+        val decryptFailedCount: Int = 0,
+        val blockedByDecryptError: Boolean = false
     )
 
     private fun applySyncBatchTransaction(
@@ -2035,6 +2222,7 @@ class TeleportLocalCatalogDb(
         var maxSourcesRev = previousSourcesRev
         var blockedByMissingKey = false
         var missingKeyVersion: Int? = null
+        var decryptFailedCount = 0
 
         val db = writableDatabase
         db.beginTransaction()
@@ -2060,7 +2248,7 @@ class TeleportLocalCatalogDb(
                 if (isDeleted == 1) {
                     // Tombstone (is_deleted / deleted_at): delete from local catalog + FTS5 + media_sources
                     db.delete("media_catalog", "media_id = ?", arrayOf(mediaId))
-                    db.delete("media_catalog_fts", "media_id = ?", arrayOf(mediaId))
+                    deleteCatalogFtsEntry(db, mediaId)
                     db.delete("media_sources", "media_id = ?", arrayOf(mediaId))
                     deleted++
                     if (revisionId > maxRev || (revisionId == maxRev && mediaId > maxMediaIdAtRev)) {
@@ -2120,8 +2308,15 @@ class TeleportLocalCatalogDb(
                     posterPath = TeleportImageCache.pickRawPosterFromJson(metaJson)
                     backdropPath = TeleportImageCache.pickRawBackdropFromJson(metaJson)
                     rating = metaJson.optDouble("vote_average", metaJson.optDouble("rating", 0.0))
-                } catch (_decErr: Exception) {
-                    // Skip corrupted/unauthenticated row without crashing sync
+                } catch (decErr: Exception) {
+                    // Track failed rows loudly so mass-decrypt errors never silently advance the cursor past missing items
+                    decryptFailedCount++
+                    if (decryptFailedCount <= 5) {
+                        android.util.Log.w(
+                            "TelePortSync",
+                            "Catalog decrypt failed for $mediaId (rev=$revisionId, kv=$keyVersion): ${decErr.javaClass.simpleName}"
+                        )
+                    }
                     continue
                 }
 
@@ -2222,8 +2417,15 @@ class TeleportLocalCatalogDb(
                 }
             }
 
-            val nextCursor = if (blockedByMissingKey) {
-                CompositeCursor(maxRev, maxMediaIdAtRev)
+            val blockedByDecryptError = decryptFailedCount > 0 && itemsArr.length() > 0
+            if (decryptFailedCount > 5) {
+                android.util.Log.w(
+                    "TelePortSync",
+                    "Batch decrypt failures total=$decryptFailedCount (upserted=$upserted, deleted=$deleted, items=${itemsArr.length()})"
+                )
+            }
+            val nextCursor = if (blockedByMissingKey || blockedByDecryptError) {
+                if (blockedByDecryptError) previousCursor else CompositeCursor(maxRev, maxMediaIdAtRev)
             } else {
                 val nextRev = if (explicitNextCursorObj != null && explicitNextCursorObj.has("revision_id")) {
                     explicitNextCursorObj.optLong("revision_id", maxRev)
@@ -2243,7 +2445,7 @@ class TeleportLocalCatalogDb(
             } else {
                 nextCursor.revisionId
             }
-            val effectiveEtag = if (blockedByMissingKey) {
+            val effectiveEtag = if (blockedByMissingKey || blockedByDecryptError) {
                 ""
             } else if (!hasMore && serverEpochId.isNotEmpty()) {
                 "W/\"tp1-$serverEpochId-$catalogHeadRev-head\""
@@ -2251,14 +2453,16 @@ class TeleportLocalCatalogDb(
                 responseEtag
             }
 
-            updateSyncCursorAndEtag(
-                db = db,
-                dbEpochId = serverEpochId,
-                lastRevisionId = nextCursor.revisionId,
-                lastMediaId = nextCursor.mediaId,
-                lastSourcesRevisionId = maxSourcesRev,
-                lastEtag = if (blockedByMissingKey) "" else effectiveEtag.ifBlank { null }
-            )
+            if (!blockedByDecryptError) {
+                updateSyncCursorAndEtag(
+                    db = db,
+                    dbEpochId = serverEpochId,
+                    lastRevisionId = nextCursor.revisionId,
+                    lastMediaId = nextCursor.mediaId,
+                    lastSourcesRevisionId = maxSourcesRev,
+                    lastEtag = if (blockedByMissingKey) "" else effectiveEtag.ifBlank { null }
+                )
+            }
 
             db.setTransactionSuccessful()
             return BatchApplyOutcome(
@@ -2269,7 +2473,9 @@ class TeleportLocalCatalogDb(
                 nextSourcesRev = maxSourcesRev,
                 savedEtag = effectiveEtag,
                 blockedByMissingKey = blockedByMissingKey,
-                missingKeyVersion = missingKeyVersion
+                missingKeyVersion = missingKeyVersion,
+                decryptFailedCount = decryptFailedCount,
+                blockedByDecryptError = blockedByDecryptError
             )
         } finally {
             db.endTransaction()
@@ -2300,7 +2506,20 @@ class TeleportLocalCatalogDb(
         rating: Double,
         updatedAt: Long
     ) {
-        // Remove conflicting (tmdb_id, media_type) if media_id was re-keyed
+        // Remove conflicting (tmdb_id, media_type) if media_id was re-keyed (and clean its FTS row)
+        val staleIds = mutableListOf<String>()
+        db.query(
+            "SELECT media_id FROM media_catalog WHERE tmdb_id = ? AND media_type = ? AND media_id != ?",
+            arrayOf(tmdbId.toString(), mediaType, mediaId)
+        ).use { c ->
+            while (c.moveToNext()) {
+                val oldId = c.getString(0)
+                if (!oldId.isNullOrBlank()) staleIds.add(oldId)
+            }
+        }
+        for (oldId in staleIds) {
+            deleteCatalogFtsEntry(db, oldId)
+        }
         db.delete(
             "media_catalog",
             "tmdb_id = ? AND media_type = ? AND media_id != ?",
@@ -2329,8 +2548,8 @@ class TeleportLocalCatalogDb(
         }
         db.insert("media_catalog", SQLiteDatabase.CONFLICT_REPLACE, cv)
 
-        // Update FTS5 index
-        db.delete("media_catalog_fts", "media_id = ?", arrayOf(mediaId))
+        // Update FTS5/FTS4 index via indexed rowid map (avoids O(N) scan on UNINDEXED media_id)
+        deleteCatalogFtsEntry(db, mediaId)
         if (
             title.isNotEmpty() ||
             originalTitle.isNotEmpty() ||
@@ -2346,7 +2565,14 @@ class TeleportLocalCatalogDb(
                 put("genres_text", genresText)
                 put("cast_text", castText)
             }
-            db.insert("media_catalog_fts", SQLiteDatabase.CONFLICT_NONE, ftsCv)
+            val newFtsRowId = db.insert("media_catalog_fts", SQLiteDatabase.CONFLICT_NONE, ftsCv)
+            if (newFtsRowId >= 0L) {
+                val mapCv = ContentValues().apply {
+                    put("media_id", mediaId)
+                    put("fts_rowid", newFtsRowId)
+                }
+                db.insert("media_catalog_fts_rowid", SQLiteDatabase.CONFLICT_REPLACE, mapCv)
+            }
         }
     }
 
@@ -2626,11 +2852,30 @@ class TeleportLocalCatalogDb(
         mediaType: String? = null,
         limit: Int = 60,
         offset: Int = 0
+    ): String = getCatalogPageSortedJson(mediaType = mediaType, sortMode = "default", limit = limit, offset = offset)
+
+    fun getCatalogPageSortedJson(
+        mediaType: String? = null,
+        sortMode: String? = "default",
+        limit: Int = 60,
+        offset: Int = 0
     ): String {
         return synchronized(dbLock) {
         val safeLimit = limit.coerceIn(1, 250)
         val safeOffset = offset.coerceAtLeast(0)
-        val cleanType = mediaType?.trim()?.lowercase()?.takeIf { it == "movie" || it == "tv" }
+        val cleanType = when (mediaType?.trim()?.lowercase()) {
+            "movie", "m" -> "movie"
+            "tv", "s", "series" -> "tv"
+            else -> null
+        }
+        val orderBySql = when (sortMode?.trim()?.lowercase()) {
+            "rating_desc", "vote_desc", "top" -> "rating DESC, updated_at DESC, revision_id DESC"
+            "year_desc" -> "release_year DESC, updated_at DESC, revision_id DESC"
+            "year_asc" -> "CASE WHEN release_year > 0 THEN release_year ELSE 9999 END ASC, updated_at DESC, revision_id DESC"
+            "title_asc" -> "title COLLATE NOCASE ASC, revision_id DESC"
+            "title_desc" -> "title COLLATE NOCASE DESC, revision_id DESC"
+            else -> "updated_at DESC, revision_id DESC"
+        }
         val db = writableDatabase
         val results = JSONArray()
 
@@ -2643,7 +2888,7 @@ class TeleportLocalCatalogDb(
                        decrypted_meta_json, updated_at
                 FROM media_catalog
                 WHERE is_deleted = 0 AND media_type = ?
-                ORDER BY updated_at DESC, revision_id DESC
+                ORDER BY $orderBySql
                 LIMIT ? OFFSET ?
                 """.trimIndent(),
                 arrayOf<Any>(cleanType, safeLimit.toString(), safeOffset.toString())
@@ -2657,7 +2902,7 @@ class TeleportLocalCatalogDb(
                        decrypted_meta_json, updated_at
                 FROM media_catalog
                 WHERE is_deleted = 0
-                ORDER BY updated_at DESC, revision_id DESC
+                ORDER BY $orderBySql
                 LIMIT ? OFFSET ?
                 """.trimIndent(),
                 arrayOf<Any>(safeLimit.toString(), safeOffset.toString())
@@ -2670,6 +2915,45 @@ class TeleportLocalCatalogDb(
             }
         }
         return results.toString()
+        }
+    }
+
+    fun getCatalogCountByType(mediaType: String? = null): Int {
+        return synchronized(dbLock) {
+            val cleanType = when (mediaType?.trim()?.lowercase()) {
+                "movie", "m" -> "movie"
+                "tv", "s", "series" -> "tv"
+                else -> null
+            }
+            val db = writableDatabase
+            val (sql, args) = if (cleanType != null) {
+                Pair("SELECT COUNT(*) FROM media_catalog WHERE is_deleted = 0 AND media_type = ?", arrayOf<Any>(cleanType))
+            } else {
+                Pair("SELECT COUNT(*) FROM media_catalog WHERE is_deleted = 0", emptyArray<Any>())
+            }
+            db.query(sql, args).use { cursor ->
+                if (cursor.moveToFirst()) return cursor.getInt(0)
+            }
+            0
+        }
+    }
+
+    /**
+     * Self-healing cursor reset: rewinds ONLY `local_sync_meta` (`last_revision_id = 0`, `last_etag = ''`)
+     * without wiping `media_catalog`, `watch_progress`, or `watchlist`. Next `runDeltaSync()` replays
+     * from revision 0 and upserts any missing or previously skipped entries while keeping offline browsing intact.
+     */
+    fun resetCatalogCursorForFullResync() {
+        synchronized(dbLock) {
+            val db = writableDatabase
+            val cv = ContentValues().apply {
+                put("last_revision_id", 0L)
+                put("last_media_id", "")
+                put("last_sources_revision_id", 0L)
+                put("last_etag", "")
+                put("updated_at", System.currentTimeMillis())
+            }
+            db.update("local_sync_meta", SQLiteDatabase.CONFLICT_NONE, cv, "id = 1", emptyArray())
         }
     }
 
@@ -2790,6 +3074,44 @@ class TeleportLocalCatalogDb(
         root.put("ok", itemObj != null)
         root.put("episodes_sources", episodesSourcesArr)
         return root.toString()
+        }
+    }
+
+    /**
+     * Native-only FSK age lookup from encrypted-at-rest `media_catalog.decrypted_meta_json`.
+     * Checks `fsk_age`, `fsk`, `certification`, and `age_rating`; returns `null` if unknown/unspecified.
+     */
+    internal fun resolveMediaFskAge(mediaId: String?): Int? {
+        val cleanId = (mediaId ?: "").trim()
+        if (cleanId.isEmpty()) return null
+        return synchronized(dbLock) {
+            val db = writableDatabase
+            val rawMeta = db.query(
+                "SELECT decrypted_meta_json FROM media_catalog WHERE media_id = ? AND is_deleted = 0 LIMIT 1",
+                arrayOf(cleanId)
+            ).use { cursor ->
+                if (cursor.moveToFirst()) cursor.getString(0).orEmpty() else ""
+            }
+            if (rawMeta.isBlank() || !rawMeta.trimStart().startsWith("{")) return null
+            val obj = try { JSONObject(rawMeta) } catch (_e: Exception) { return null }
+            if (obj.has("fsk_age") && !obj.isNull("fsk_age")) {
+                val num = obj.optInt("fsk_age", -1)
+                if (num in 0..18) return num
+            }
+            val regex = Regex("(?i)(?:fsk|ab)?\\s*(18|16|12|6|0)\\b")
+            for (field in arrayOf("fsk", "certification", "age_rating")) {
+                if (!obj.has(field) || obj.isNull(field)) continue
+                val raw = obj.optString(field, "").trim()
+                if (raw.isEmpty()) continue
+                val lower = raw.lowercase(java.util.Locale.ROOT)
+                if (lower.contains("keine angabe") || lower == "k. a." || lower == "k.a." || lower == "n/a") {
+                    continue
+                }
+                val match = regex.find(raw)
+                val parsed = match?.groupValues?.getOrNull(1)?.toIntOrNull()
+                if (parsed != null && parsed in 0..18) return parsed
+            }
+            null
         }
     }
 

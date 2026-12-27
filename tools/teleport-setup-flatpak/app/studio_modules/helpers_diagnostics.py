@@ -339,6 +339,10 @@ def translate_teleport_cli_error(raw_output: str, fallback: str = "Aktion fehlge
             "30-Tage-Widerrufslimit erreicht — nutze den gleichzeitigen Gerätetausch bei der 6-Ziffern-Freigabe oder warte, bis ein 30-Tage-Slot frei wird.",
         ),
         (
+            "REPLACE_DEVICE_ID_" + "EQUALS_NEW_DEVICE",
+            "Dieses Gerät ist bereits angemeldet — deaktiviere ‚Altes Gerät ersetzen‘, um es ohne Ersatz erneut zu koppeln, oder wähle ein anderes Altgerät.",
+        ),
+        (
             "DEVICE_ID_" + "CONFLICT",
             "Geräte-ID gehört bereits einem anderen Konto — bitte im Browser/in der App lokale TelePort-Daten zurücksetzen und einen neuen Code erzeugen.",
         ),

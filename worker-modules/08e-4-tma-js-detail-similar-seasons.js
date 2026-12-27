@@ -1216,7 +1216,99 @@
         const safePage = Math.max(1, Number(pageNum) || 1);
         const safePageSize = Math.max(1, Number(pageSize) || TELEPORT_V1_PAGE_SIZE);
         const emptyRes = { items: [], totalResults: 0, totalPages: 1, hasMore: false, pageNum: safePage, pageSize: safePageSize };
-        if (typeof window === "undefined" || !window.TelePortCatalog) return emptyRes;
+        if (typeof window === "undefined") return emptyRes;
+        const targetTc = type === "s" ? "s" : "m";
+        const targetType = targetTc === "s" ? "tv" : "movie";
+        const activeGenreIdStr = String(genreId || "all").trim();
+        const requirePlayableSources = Boolean(
+          (opts && opts.onlyPlayableSources) ||
+          (!bypass && state && state.settings && state.settings.onlyVipStreams)
+        );
+        const sObj = (!bypass && state && state.settings && typeof state.settings === "object") ? state.settings : null;
+        const fOn = Boolean(sObj && sObj.filtersActive !== false);
+        const hasTombstonesSet = window._tpDeletedMediaIdsSet instanceof Set && window._tpDeletedMediaIdsSet.size > 0;
+        const kidsActive = Boolean(typeof window.isKidsProfileActiveClient === "function" && window.isKidsProfileActiveClient());
+        const hasComplexNativeBypassFilter = Boolean(
+          !bypass && (
+            activeGenreIdStr !== "all" ||
+            requirePlayableSources ||
+            kidsActive ||
+            hasTombstonesSet ||
+            (sObj && (sObj.quickFilter4k || sObj.quickFilterDe || !sObj.showUnreleased)) ||
+            (fOn && (
+              (Array.isArray(sObj.includedGenres) && sObj.includedGenres.length > 0) ||
+              (Array.isArray(sObj.excludedGenres) && sObj.excludedGenres.length > 0) ||
+              (Array.isArray(sObj.includedEras) && sObj.includedEras.length > 0) ||
+              (Array.isArray(sObj.excludedEras) && sObj.excludedEras.length > 0) ||
+              (Array.isArray(sObj.includedFsk) && sObj.includedFsk.length > 0) ||
+              (Array.isArray(sObj.excludedFsk) && sObj.excludedFsk.length > 0) ||
+              (Array.isArray(sObj.includedStudios) && sObj.includedStudios.length > 0) ||
+              (Array.isArray(sObj.excludedStudios) && sObj.excludedStudios.length > 0) ||
+              (Array.isArray(sObj.includedPlatforms) && sObj.includedPlatforms.length > 0) ||
+              (Array.isArray(sObj.excludedPlatforms) && sObj.excludedPlatforms.length > 0)
+            ))
+          )
+        );
+        if (
+          !hasComplexNativeBypassFilter &&
+          window.TelePortNative &&
+          typeof window.TelePortNative.getLocalCatalogSortedPage === "function" &&
+          typeof window.TelePortNative.getLocalCatalogCount === "function"
+        ) {
+          try {
+            const totalNative = Number(window.TelePortNative.getLocalCatalogCount(targetType) || 0);
+            if (Number.isFinite(totalNative) && totalNative > 0) {
+              const totalPagesNative = Math.max(1, Math.ceil(totalNative / safePageSize));
+              const startIdxNative = (safePage - 1) * safePageSize;
+              if (startIdxNative >= totalNative) {
+                return { items: [], totalResults: totalNative, totalPages: totalPagesNative, hasMore: false, pageNum: safePage, pageSize: safePageSize };
+              }
+              const rawPageJson = window.TelePortNative.getLocalCatalogSortedPage(
+                targetType,
+                String(sort || "default"),
+                safePageSize,
+                startIdxNative
+              );
+              const parsedRows = JSON.parse(rawPageJson || "[]");
+              if (Array.isArray(parsedRows) && parsedRows.length > 0) {
+                const uiItemsNative = parsedRows
+                  .filter(r => r && typeof r === "object" && Number(r.tmdb_id || (r.meta && r.meta.tmdb_id) || 0) > 0)
+                  .map(r => {
+                    const metaObj = (r.meta && typeof r.meta === "object") ? { ...r.meta } : {};
+                    if (!metaObj.title && r.title) metaObj.title = r.title;
+                    if (!metaObj.original_title && r.original_title) metaObj.original_title = r.original_title;
+                    if (!metaObj.overview && r.overview) metaObj.overview = r.overview;
+                    if (!metaObj.poster_path && r.poster_path) metaObj.poster_path = r.poster_path;
+                    if (!metaObj.backdrop_path && r.backdrop_path) metaObj.backdrop_path = r.backdrop_path;
+                    if (!metaObj.genres && r.genres_text) metaObj.genres = r.genres_text;
+                    if (!metaObj.year && Number(r.release_year || 0) > 0) metaObj.year = Number(r.release_year);
+                    if (metaObj.vote_average === undefined && Number(r.rating || 0) > 0) metaObj.vote_average = Number(r.rating);
+                    return convertTelePortV1CatalogEntryToUiItemClient({
+                      media_id: String(r.media_id || ""),
+                      tmdb_id: Number(r.tmdb_id || metaObj.tmdb_id || 0),
+                      media_type: String(r.media_type || targetType),
+                      revision_id: Number(r.revision_id || 0),
+                      key_version: Number(r.key_version || 1),
+                      updated_at: Number(r.updated_at || 0),
+                      meta: metaObj
+                    }, safePage);
+                  })
+                  .filter(Boolean);
+                if (uiItemsNative.length > 0) {
+                  return {
+                    items: uiItemsNative,
+                    totalResults: totalNative,
+                    totalPages: totalPagesNative,
+                    hasMore: (startIdxNative + parsedRows.length) < totalNative,
+                    pageNum: safePage,
+                    pageSize: safePageSize
+                  };
+                }
+              }
+            }
+          } catch (_natPageErr) {}
+        }
+        if (!window.TelePortCatalog) return emptyRes;
         const getAllFn =
           typeof window.TelePortCatalog.getAllCatalogItems === "function"
             ? window.TelePortCatalog.getAllCatalogItems.bind(window.TelePortCatalog)
@@ -1226,14 +1318,7 @@
         if (!getAllFn) return emptyRes;
         const rawEntries = getAllFn() || [];
         if (!Array.isArray(rawEntries) || rawEntries.length === 0) return emptyRes;
-        const targetTc = type === "s" ? "s" : "m";
-        const targetType = targetTc === "s" ? "tv" : "movie";
-        const activeGenreIdStr = String(genreId || "all").trim();
         const activeGenreNum = activeGenreIdStr !== "all" ? Number(activeGenreIdStr) : 0;
-        const requirePlayableSources = Boolean(
-          (opts && opts.onlyPlayableSources) ||
-          (!bypass && state && state.settings && state.settings.onlyVipStreams)
-        );
         const curViewMode = String((state && state.mode) || "trend").toLowerCase();
         const curProfileTag = typeof window.getActiveProfileCacheTagClient === "function"
           ? window.getActiveProfileCacheTagClient()
@@ -2427,7 +2512,12 @@
         }
         const activeIframe = document.getElementById("detailBgVideoIframe");
         if (activeIframe && embedUrl) {
-          activeIframe.src = embedUrl;
+          try {
+            const parsedActive = new URL(String(embedUrl || ""), window.location.origin);
+            if (parsedActive.protocol === "https:" && /(?:^|\\.)(?:youtube-nocookie\\.com|youtube\\.com|youtu\\.be|vimeo\\.com|dailymotion\\.com)$/i.test(parsedActive.hostname)) {
+              activeIframe.src = parsedActive.href;
+            }
+          } catch (_e) {}
         }
       }
 

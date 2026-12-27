@@ -645,7 +645,9 @@
               } else {
                 try { localStorage.clear(); } catch (_e) {}
                 try { sessionStorage.clear(); } catch (_e) {}
-                window.location.replace(window.location.origin + "/");
+                const curPathReset = String(window.location.pathname || "/");
+                const resetTarget = curPathReset.startsWith("/shell/") ? curPathReset : "/";
+                window.location.replace(window.location.origin + resetTarget);
               }
             } catch (resetErr) {
               _tpTofuResetInProgress = false;
@@ -953,7 +955,7 @@
             if (typeof sessionToken !== "undefined" && sessionToken) {
               headers["X-TMA-Session"] = sessionToken;
             }
-            const res = await fetch("/api/tma/auth/tv-pair/approve", {
+            const res = await fetch(API_BASE + "/auth/tv-pair/approve", {
               method: "POST",
               headers,
               body: JSON.stringify({ code: compactCode })

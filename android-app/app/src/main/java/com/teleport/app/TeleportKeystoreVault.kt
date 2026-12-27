@@ -631,6 +631,18 @@ class TeleportKeystoreVault(context: Context) {
         }
     }
 
+    fun clearPendingPairPskIfMatches(expectedPairPsk32: ByteArray) {
+        synchronized(lock) {
+            val current = getSnapshotLocked()
+            val old = current.pendingPairPsk ?: return
+            if (!java.security.MessageDigest.isEqual(old, expectedPairPsk32)) {
+                return
+            }
+            persistSnapshotLocked(current.copy(pendingPairPsk = null))
+            Arrays.fill(old, 0.toByte())
+        }
+    }
+
     fun getSessionToken(): String? {
         return synchronized(lock) {
             getSnapshotLocked().sessionToken
@@ -1208,6 +1220,60 @@ class TeleportKeystoreVault(context: Context) {
                 apiId = nextServerApiId,
                 apiHash = nextServerApiHash
             )
+        }
+    }
+
+    /**
+     * Rotates ONLY the device identity (`deviceId`, Ed25519/X25519 keypairs) and clears session/app keys,
+     * strictly preserving `localDbKey` (SQLCipher catalog), `adminEd25519PubkeyB64u`/`beaconChatId` (TOFU pin),
+     * server API config, and user-supplied BYO Telegram credentials.
+     */
+    fun rotateDeviceIdentityOnly() {
+        synchronized(lock) {
+            val current = getSnapshotLocked()
+            val edPair = TeleportCrypto.generateEd25519KeyPair()
+            val xPair = TeleportCrypto.generateX25519KeyPair()
+            val rotated = VaultSnapshot(
+                deviceId = "dev_" + UUID.randomUUID().toString().replace("-", ""),
+                ed25519PrivateKey = edPair.privateKey,
+                ed25519PublicKey = edPair.publicKey,
+                x25519PrivateKey = xPair.privateKey,
+                x25519PublicKey = xPair.publicKey,
+                liveAppKeys = emptyMap(),
+                currentKeyVersion = 1,
+                highestSeenKeyVersion = 0,
+                userPrivateKey = null,
+                sessionToken = null,
+                userHash = null,
+                adminEd25519PubkeyB64u = current.adminEd25519PubkeyB64u,
+                beaconChatId = current.beaconChatId,
+                serverApiId = current.serverApiId,
+                serverApiHash = current.serverApiHash,
+                customApiId = current.customApiId,
+                customApiHash = current.customApiHash,
+                dbEpochId = null,
+                devicePsk = null,
+                userPsk = null,
+                pendingPairPsk = null,
+                localDbKey = current.localDbKey,
+                r2SnapshotPublicUrl = current.r2SnapshotPublicUrl,
+                adminEscrowX25519PubkeyB64u = current.adminEscrowX25519PubkeyB64u,
+                isVip = false
+            )
+            try {
+                persistSnapshotLocked(rotated)
+            } catch (err: Throwable) {
+                Arrays.fill(edPair.privateKey, 0.toByte())
+                Arrays.fill(xPair.privateKey, 0.toByte())
+                throw err
+            }
+            Arrays.fill(current.ed25519PrivateKey, 0.toByte())
+            Arrays.fill(current.x25519PrivateKey, 0.toByte())
+            current.liveAppKeys.values.forEach { Arrays.fill(it, 0.toByte()) }
+            current.userPrivateKey?.let { Arrays.fill(it, 0.toByte()) }
+            current.devicePsk?.let { Arrays.fill(it, 0.toByte()) }
+            current.userPsk?.let { Arrays.fill(it, 0.toByte()) }
+            current.pendingPairPsk?.let { Arrays.fill(it, 0.toByte()) }
         }
     }
 

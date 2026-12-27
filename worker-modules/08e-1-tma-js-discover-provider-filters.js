@@ -2468,6 +2468,12 @@
         }
 
         // 0ms-Fast-Path für 0-Worker-Offline-Modus, Direktmodus & Worker-Offline-Zustand
+        const isNativeBundledShellDiscover = Boolean(
+          window.TelePortNative &&
+          typeof window.location !== "undefined" &&
+          window.location.origin === "https://appassets.androidplatform.net"
+        );
+        const isNativeLocalCatalogFastPath = Boolean(isNativeBundledShellDiscover && localV1CatalogCount > 0);
         const isOfflineZeroWorkerDiscover = Boolean(
           (typeof isLocalZeroWorkerEnvironment === "function" && isLocalZeroWorkerEnvironment()) ||
           (window.TelePortCatalog && typeof window.TelePortCatalog.isLocalZeroWorkerEnvironment === "function" && window.TelePortCatalog.isLocalZeroWorkerEnvironment())
@@ -2493,7 +2499,7 @@
           typeof shouldUseDirectLocalTmdbFastPathClient === "function" &&
           shouldUseDirectLocalTmdbFastPathClient({ respectOnlyVip: true })
         );
-        if (isOfflineZeroWorkerDiscover || useDirectLocalDiscover) {
+        if (isNativeLocalCatalogFastPath || isOfflineZeroWorkerDiscover || useDirectLocalDiscover) {
           const offlineV1Page = getV1DiscoverPageClient();
           if (hasLocalTmdbDiscover && typeof fetchLocalTmdbDiscoverFallbackClient === "function") {
             setBusyState(true, "⏳ Lade " + (type === "s" ? "Serien" : "Filme") + " direkt über lokalen TMDB-Key...");
@@ -2509,7 +2515,7 @@
               if (myReqSeq === catalogViewReqSeq) setBusyState(false);
             }
           }
-          if (isOfflineZeroWorkerDiscover) {
+          if (isNativeLocalCatalogFastPath || isOfflineZeroWorkerDiscover) {
             state._v1OnlyDiscoverMode = true;
             applyDiscoverResponseToDom({
               ok: true,
@@ -2518,7 +2524,10 @@
               totalResults: offlineV1Page.totalResults,
               hasMore: offlineV1Page.hasMore
             }, jumpToCards, offlineV1Page);
-            if (!isOnlyVipDiscover && !hasLocalTmdbDiscover && typeof maybePromptLocalTmdbFallbackModalClient === "function") {
+            if (isNativeLocalCatalogFastPath && typeof dismissBootSplashscreen === "function") {
+              dismissBootSplashscreen();
+            }
+            if (!isNativeLocalCatalogFastPath && !isOnlyVipDiscover && !hasLocalTmdbDiscover && typeof maybePromptLocalTmdbFallbackModalClient === "function") {
               maybePromptLocalTmdbFallbackModalClient({
                 reason: "offline",
                 onSaved: () => loadDiscover(type, genreId, mode, sort, bypass, jumpToCards, pageNum)
@@ -2635,7 +2644,7 @@
           const isMissingTmdbErr = /tmdb_api_key|kein tmdb|no tmdb/i.test(errMsgStr);
           if (isMissingTmdbErr) {
             window._tpServerTmdbConfigState = { fetched: true, tmdb_configured: false };
-          } else if (errStatusNum === 0 || errStatusNum >= 502) {
+          } else if ((errStatusNum === 0 && !(isNativeBundledShellDiscover && (typeof navigator === "undefined" || navigator.onLine !== false))) || errStatusNum >= 502) {
             window._tpLastWorkerOffline = true;
             if (typeof refreshTeleportStatusAmpelBannerClient === "function") refreshTeleportStatusAmpelBannerClient();
             if (typeof rerenderMountedLocalTmdbCardsClient === "function") rerenderMountedLocalTmdbCardsClient();

@@ -1176,7 +1176,13 @@
                 return "";
               }
             };
+            const isNativeAppAssetsCoverHeal = Boolean(
+              window.TelePortNative &&
+              typeof window.location !== "undefined" &&
+              window.location.origin === "https://appassets.androidplatform.net"
+            );
             const isOfflineCoverHeal = Boolean(
+              isNativeAppAssetsCoverHeal ||
               (typeof isLocalZeroWorkerEnvironment === "function" && isLocalZeroWorkerEnvironment()) ||
               (window.TelePortCatalog && typeof window.TelePortCatalog.isLocalZeroWorkerEnvironment === "function" && window.TelePortCatalog.isLocalZeroWorkerEnvironment()) ||
               window._tpLastWorkerOffline ||
@@ -1318,7 +1324,10 @@
               if (img.getAttribute("src") !== healedUrl) {
                 img.src = healedUrl;
               }
-            } else if (reason !== "missing" && img.getAttribute("src") !== healedUrl) {
+            } else if (
+              (reason !== "missing" && img.getAttribute("src") !== healedUrl) ||
+              (reason === "missing" && (!img.getAttribute("src") || img.getAttribute("src") === LAZY_POSTER_PLACEHOLDER_SVG))
+            ) {
               applyGracefulPosterSvgFallbackClient(img, meta);
             }
           });

@@ -345,7 +345,12 @@ export class TelePortCatalogSyncEngine {
     const loadedMap = new Map<string, DecryptedCatalogEntry>();
     const pageSize = 200;
     let offset = 0;
-    const maxPages = 50;
+    // When native SQLCipher pagination is available, hydrate a lean recent window into JS RAM
+    // (1-GB Fire TV RAM safety + fast boot) while discover/search query all 34k+ rows directly from SQLCipher.
+    const hasNativePagedBrowse =
+      typeof bridge.getLocalCatalogSortedPage === 'function' &&
+      typeof bridge.getLocalCatalogCount === 'function';
+    const maxPages = hasNativePagedBrowse ? 10 : 50;
     let readSucceeded = false;
     for (let page = 0; page < maxPages; page++) {
       let arr: unknown[] = [];
@@ -668,7 +673,7 @@ export class TelePortCatalogSyncEngine {
     this.mountResilienceUiBanners(features);
 
     const nativeStatus = this.getNativeConnectionStatus();
-    if (this.isNativeBridgeActive() && nativeStatus?.paired) {
+    if (this.isNativeBridgeActive() && nativeStatus?.paired && this.catalogMap.size === 0) {
       this.hydrateFromNativeBridge();
     }
 

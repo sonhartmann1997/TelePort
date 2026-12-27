@@ -4,6 +4,7 @@ import json
 import os
 import secrets
 import shutil
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -409,7 +410,7 @@ class ImportR2Mixin:
         grp_check.add(r_chk_r2)
 
         grp_q2 = Adw.PreferencesGroup(title="Frage 2: Wie soll hochgeladen werden?")
-        rb_std = Gtk.CheckButton(label="Direkt hochladen (Delta + Staffel-Packing + 85k-Puffer)")
+        rb_std = Gtk.CheckButton(label="Direkt hochladen (Delta + 85k-Puffer; Staffel-Packing nur bei Master-DB)")
         rb_std.set_active(True)
         rb_snap = Gtk.CheckButton(
             label=(
@@ -452,7 +453,9 @@ class ImportR2Mixin:
                 return
 
             self.delta_mode_switch.set_active(True)
-            self.pack_seasons_switch.set_active(True)
+            # Only pack whole seasons during a clean master DB rebuild; additive multi-channel imports
+            # must NOT overwrite existing episodes of the same season via D1 ON CONFLICT.
+            self.pack_seasons_switch.set_active(bool(rb_master.get_active()))
             self.prune_missing_switch.set_active(False)
 
             if rb_master.get_active():
@@ -597,11 +600,32 @@ class ImportR2Mixin:
             )
             p = Path(vdir) / "r2-snapshot-state.json"
             p.parent.mkdir(parents=True, exist_ok=True)
-            tmp = Path(str(p) + ".tmp")
-            tmp.write_text(json.dumps(state, indent=2) + "\n", encoding="utf-8")
-            os.chmod(tmp, 0o600)
-            os.replace(tmp, p)
-            os.chmod(p, 0o600)
+            try:
+                os.chmod(p.parent, 0o700)
+            except OSError:
+                pass
+            fd, tmp_name = tempfile.mkstemp(prefix=f".{p.name}.tmp.", dir=str(p.parent))
+            try:
+                os.fchmod(fd, 0o600)
+                with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    fd = -1
+                    fh.write(json.dumps(state, indent=2) + "\n")
+                os.replace(tmp_name, str(p))
+                try:
+                    os.chmod(str(p), 0o600)
+                except OSError:
+                    pass
+            except Exception:
+                if fd >= 0:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
+                try:
+                    os.unlink(tmp_name)
+                except OSError:
+                    pass
+                raise
         except Exception:
             pass
 
@@ -939,13 +963,37 @@ class ImportR2Mixin:
             if rc_u != 0:
                 return False, "Upload unterbrochen — einfach erneut klicken zum Fortsetzen."
 
-            # Promote pending delta state ONLY after remote D1 upload & verification succeeded!
-            # Cross-device safe (/tmp tmpfs -> /home): copy to target dir temp file, then atomic os.replace!
-            if pending_state.is_file():
+            # Promote pending delta state ONLY when delta_mode was active and remote D1 upload succeeded!
+            # Cross-device safe (/tmp tmpfs -> /home): mkstemp (0600) in target dir, then atomic os.replace!
+            if enc_opts["delta_mode"] and pending_state.is_file() and not pending_state.is_symlink():
                 state_target.parent.mkdir(parents=True, exist_ok=True)
-                tmp_target = state_target.with_suffix(state_target.suffix + ".tmp")
-                shutil.copy2(str(pending_state), str(tmp_target))
-                os.replace(str(tmp_target), str(state_target))
+                try:
+                    os.chmod(state_target.parent, 0o700)
+                except OSError:
+                    pass
+                data = pending_state.read_bytes()
+                fd, tmp_target = tempfile.mkstemp(prefix=f".{state_target.name}.tmp.", dir=str(state_target.parent))
+                try:
+                    os.fchmod(fd, 0o600)
+                    with os.fdopen(fd, "wb") as fh:
+                        fd = -1
+                        fh.write(data)
+                    os.replace(tmp_target, str(state_target))
+                    try:
+                        os.chmod(str(state_target), 0o600)
+                    except OSError:
+                        pass
+                except Exception:
+                    if fd >= 0:
+                        try:
+                            os.close(fd)
+                        except OSError:
+                            pass
+                    try:
+                        os.unlink(tmp_target)
+                    except OSError:
+                        pass
+                    raise
                 try:
                     pending_state.unlink()
                 except OSError:

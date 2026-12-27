@@ -150,7 +150,11 @@ export async function generateInitialVault(
   const cloudflareSecretsFile = path.join(resolvedVault, 'cloudflare-worker-secrets.json');
 
   const alreadyExists =
-    fs.existsSync(adminPrivateKeyFile) || fs.existsSync(liveAppKeyFile);
+    fs.existsSync(adminPrivateKeyFile) ||
+    fs.existsSync(liveAppKeyFile) ||
+    fs.existsSync(userPskFile) ||
+    fs.existsSync(adminEscrowPrivateKeyFile) ||
+    fs.existsSync(cloudflareSecretsFile);
   if (alreadyExists && !forceOverwrite) {
     throw new Error(
       `VAULT_ALREADY_INITIALIZED: Existing key files found in '${resolvedVault}'. Pass --force to overwrite.`
@@ -423,6 +427,18 @@ export function generateApkSigningKeystore(opts: {
     certSha256Fingerprint = shaMatch ? shaMatch[1].toUpperCase() : 'UNKNOWN';
 
     keystoreB64 = fs.readFileSync(tmpKeystoreFile).toString('base64');
+
+    const ghSecrets = {
+      ANDROID_KEYSTORE_BASE64: keystoreB64,
+      ANDROID_KEYSTORE_PASSWORD: ksPassword,
+      ANDROID_KEY_ALIAS: alias,
+      ANDROID_KEY_PASSWORD: ksPassword,
+    };
+    // Write secrets + fingerprint BEFORE replacing the existing keystore so a write error
+    // never destroys the previous keystore or loses the new random password.
+    writeSecretFile0600(githubSecretsFile, `${JSON.stringify(ghSecrets, null, 2)}\n`);
+    writeSecretFile0600(fingerprintFile, `${certSha256Fingerprint}\n`);
+
     fs.renameSync(tmpKeystoreFile, keystoreFile);
     fs.chmodSync(keystoreFile, 0o600);
   } catch (err) {
@@ -431,15 +447,6 @@ export function generateApkSigningKeystore(opts: {
     } catch {}
     throw err;
   }
-
-  const ghSecrets = {
-    ANDROID_KEYSTORE_BASE64: keystoreB64,
-    ANDROID_KEYSTORE_PASSWORD: ksPassword,
-    ANDROID_KEY_ALIAS: alias,
-    ANDROID_KEY_PASSWORD: ksPassword,
-  };
-  writeSecretFile0600(githubSecretsFile, `${JSON.stringify(ghSecrets, null, 2)}\n`);
-  writeSecretFile0600(fingerprintFile, `${certSha256Fingerprint}\n`);
 
   return {
     vaultDir: resolvedVault,

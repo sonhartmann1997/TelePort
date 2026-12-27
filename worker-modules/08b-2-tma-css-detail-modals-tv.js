@@ -566,7 +566,8 @@
       .hero.is-trailer-foreground-mode.is-cinema-paused:not(.is-cinema-ended) .detail-bg-video-layer.is-playing {
         filter: brightness(0.76) contrast(1.02);
       }
-      body:has(.is-trailer-foreground-mode) #floatingImportStatusWidget {
+      body:has(.is-trailer-foreground-mode) #floatingImportStatusWidget,
+      body:has(.is-trailer-foreground-mode) header#topUnifiedBar {
         opacity: 0 !important;
         pointer-events: none !important;
         visibility: hidden !important;

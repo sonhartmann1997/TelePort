@@ -2991,7 +2991,24 @@
         .hero,
         .detail-hero-stage { min-height: 100vh; min-height: 100dvh; height: 100dvh; padding: calc(var(--sticky-header-height, 54px) + 10px) calc(14px + var(--tg-safe-right, env(safe-area-inset-right, 0px))) calc(12px + var(--tg-safe-bottom, env(safe-area-inset-bottom, 0px))) calc(14px + var(--tg-safe-left, env(safe-area-inset-left, 0px))); border-radius: 0; }
         .hero-inner { min-height: clamp(320px, 64dvh, 540px); gap: 8px; }
-        .hero-title-text { font-size: clamp(24px, 7vw, 34px); }
+        .hero-title-text {
+          font-size: clamp(20px, 6.2vw, 32px);
+          white-space: normal !important;
+          overflow-wrap: break-word;
+          transform: none !important;
+          animation: none !important;
+        }
+        body[data-device="mobile"]:not(.kb-nav-active) header#topUnifiedBar :is(#sidebarToggleBtn, #topBarBackBtn, #navBtnWishlist, .brand-logo, .top-adj-nav-btn, .hero-hide-btn):focus-visible:not(.spatial-focus) {
+          background: rgba(11, 12, 15, 0.56) !important;
+          color: #f3f4f6 !important;
+          border-color: rgba(255, 255, 255, 0.20) !important;
+          outline: none !important;
+          box-shadow: 0 2px 10px rgba(0, 0, 0, 0.30) !important;
+        }
+        body[data-device="mobile"]:not(.kb-nav-active) header#topUnifiedBar #sidebarToggleBtn:focus-visible:not(.spatial-focus) .top-btn-icon,
+        body[data-device="mobile"]:not(.kb-nav-active) header#topUnifiedBar :is(.brand-logo, .media-mode-tab):focus-visible:not(.spatial-focus) * {
+          color: #f3f4f6 !important;
+        }
         .hero-desc { font-size: 12.5px; margin-bottom: 8px; }
         .hero-desc:not(.is-expanded) .expandable-desc-scroll { -webkit-line-clamp: 2; }
         .hero-desc.is-expanded .expandable-desc-scroll { max-height: 112px; }
@@ -3698,7 +3715,7 @@
     <div id="customDialogRoot"></div>
 
     <div id="tpStatusAmpelBannerMount" class="tp-status-ampel-banner-mount" aria-live="polite"></div>
-    <div id="appRoot"><div class="section" data-initial-skeleton="1" aria-busy="true"><div class="grid"><div class="skeleton-card"><div class="skeleton-poster"></div><div class="skeleton-body"><div class="skeleton-line"></div><div class="skeleton-line short"></div></div></div><div class="skeleton-card"><div class="skeleton-poster"></div><div class="skeleton-body"><div class="skeleton-line"></div><div class="skeleton-line short"></div></div></div><div class="skeleton-card"><div class="skeleton-poster"></div><div class="skeleton-body"><div class="skeleton-line"></div><div class="skeleton-line short"></div></div></div><div class="skeleton-card"><div class="skeleton-poster"></div><div class="skeleton-body"><div class="skeleton-line"></div><div class="skeleton-line short"></div></div></div><div class="skeleton-card"><div class="skeleton-poster"></div><div class="skeleton-body"><div class="skeleton-line"></div><div class="skeleton-line short"></div></div></div><div class="skeleton-card"><div class="skeleton-poster"></div><div class="skeleton-body"><div class="skeleton-line"></div><div class="skeleton-line short"></div></div></div><div class="skeleton-card"><div class="skeleton-poster"></div><div class="skeleton-body"><div class="skeleton-line"></div><div class="skeleton-line short"></div></div></div><div class="skeleton-card"><div class="skeleton-poster"></div><div class="skeleton-body"><div class="skeleton-line"></div><div class="skeleton-line short"></div></div></div><div class="skeleton-card"><div class="skeleton-poster"></div><div class="skeleton-body"><div class="skeleton-line"></div><div class="skeleton-line short"></div></div></div><div class="skeleton-card"><div class="skeleton-poster"></div><div class="skeleton-body"><div class="skeleton-line"></div><div class="skeleton-line short"></div></div></div><div class="skeleton-card"><div class="skeleton-poster"></div><div class="skeleton-body"><div class="skeleton-line"></div><div class="skeleton-line short"></div></div></div><div class="skeleton-card"><div class="skeleton-poster"></div><div class="skeleton-body"><div class="skeleton-line"></div><div class="skeleton-line short"></div></div></div></div></div></div>
+    <div id="appRoot"><div class="section" data-initial-skeleton="1" aria-busy="true"><div class="carousel"><div class="skeleton-card"><div class="skeleton-poster"></div><div class="skeleton-body"><div class="skeleton-line"></div><div class="skeleton-line short"></div></div></div><div class="skeleton-card"><div class="skeleton-poster"></div><div class="skeleton-body"><div class="skeleton-line"></div><div class="skeleton-line short"></div></div></div><div class="skeleton-card"><div class="skeleton-poster"></div><div class="skeleton-body"><div class="skeleton-line"></div><div class="skeleton-line short"></div></div></div><div class="skeleton-card"><div class="skeleton-poster"></div><div class="skeleton-body"><div class="skeleton-line"></div><div class="skeleton-line short"></div></div></div><div class="skeleton-card"><div class="skeleton-poster"></div><div class="skeleton-body"><div class="skeleton-line"></div><div class="skeleton-line short"></div></div></div><div class="skeleton-card"><div class="skeleton-poster"></div><div class="skeleton-body"><div class="skeleton-line"></div><div class="skeleton-line short"></div></div></div><div class="skeleton-card"><div class="skeleton-poster"></div><div class="skeleton-body"><div class="skeleton-line"></div><div class="skeleton-line short"></div></div></div><div class="skeleton-card"><div class="skeleton-poster"></div><div class="skeleton-body"><div class="skeleton-line"></div><div class="skeleton-line short"></div></div></div><div class="skeleton-card"><div class="skeleton-poster"></div><div class="skeleton-body"><div class="skeleton-line"></div><div class="skeleton-line short"></div></div></div><div class="skeleton-card"><div class="skeleton-poster"></div><div class="skeleton-body"><div class="skeleton-line"></div><div class="skeleton-line short"></div></div></div><div class="skeleton-card"><div class="skeleton-poster"></div><div class="skeleton-body"><div class="skeleton-line"></div><div class="skeleton-line short"></div></div></div><div class="skeleton-card"><div class="skeleton-poster"></div><div class="skeleton-body"><div class="skeleton-line"></div><div class="skeleton-line short"></div></div></div></div></div></div>
     <div id="modalRoot"></div>
     <div id="lightboxRoot"></div>
 

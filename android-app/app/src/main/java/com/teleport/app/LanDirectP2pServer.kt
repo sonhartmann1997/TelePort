@@ -104,8 +104,8 @@ class LanDirectP2pServer(
         private val maxTrackedIps: Int = MAX_TRACKED_RATE_IPS,
         private val clockMs: () -> Long = { System.nanoTime() / 1_000_000L }
     ) {
-        private val ipReqTimes = HashMap<String, ArrayDeque<Long>>()
-        private val ipAuthFailTimes = HashMap<String, ArrayDeque<Long>>()
+        private val ipReqTimes = LinkedHashMap<String, ArrayDeque<Long>>()
+        private val ipAuthFailTimes = LinkedHashMap<String, ArrayDeque<Long>>()
 
         fun allowConnection(peerIp: String): Boolean {
             val cleanIp = peerIp.trim().ifEmpty { "unknown" }
@@ -131,6 +131,10 @@ class LanDirectP2pServer(
                     return false
                 }
                 reqs.addLast(now)
+                val limit = maxTrackedIps.coerceAtLeast(1)
+                if (ipReqTimes.size > limit) {
+                    evictOldestToLimit(ipReqTimes, limit, cleanIp)
+                }
                 return true
             }
         }
@@ -146,6 +150,10 @@ class LanDirectP2pServer(
                     if (now - oldest > authFailWindowMs) fails.pollFirst() else break
                 }
                 fails.addLast(now)
+                val limit = maxTrackedIps.coerceAtLeast(1)
+                if (ipAuthFailTimes.size > limit) {
+                    evictOldestToLimit(ipAuthFailTimes, limit, cleanIp)
+                }
             }
         }
 
@@ -157,20 +165,48 @@ class LanDirectP2pServer(
         }
 
         private fun pruneTrackedIpsLocked(now: Long) {
-            if (ipReqTimes.size <= maxTrackedIps && ipAuthFailTimes.size <= maxTrackedIps) return
+            val limit = maxTrackedIps.coerceAtLeast(1)
+            if (ipReqTimes.size <= limit && ipAuthFailTimes.size <= limit) return
             val staleWindow = maxOf(rateWindowMs, authFailWindowMs)
-            val staleIps = HashSet<String>()
+            val staleReqIps = ArrayList<String>()
             for ((ip, dq) in ipReqTimes) {
                 val newest = dq.peekLast()
-                if (newest == null || now - newest > staleWindow) staleIps.add(ip)
+                if (newest == null || now - newest > staleWindow) staleReqIps.add(ip)
             }
+            for (ip in staleReqIps) {
+                ipReqTimes.remove(ip)
+            }
+            val staleAuthIps = ArrayList<String>()
             for ((ip, dq) in ipAuthFailTimes) {
                 val newest = dq.peekLast()
-                if (newest == null || now - newest > staleWindow) staleIps.add(ip)
+                if (newest == null || now - newest > staleWindow) staleAuthIps.add(ip)
             }
-            for (ip in staleIps) {
-                ipReqTimes.remove(ip)
+            for (ip in staleAuthIps) {
                 ipAuthFailTimes.remove(ip)
+            }
+            evictOldestToLimit(ipReqTimes, limit, protectedIp = null)
+            evictOldestToLimit(ipAuthFailTimes, limit, protectedIp = null)
+        }
+
+        private fun evictOldestToLimit(
+            map: LinkedHashMap<String, ArrayDeque<Long>>,
+            limit: Int,
+            protectedIp: String?
+        ) {
+            if (map.size <= limit) return
+            val entriesByAge = ArrayList<Pair<String, Long>>(map.size)
+            for ((ip, dq) in map) {
+                if (protectedIp != null && ip == protectedIp) continue
+                val newest = dq.peekLast() ?: Long.MIN_VALUE
+                entriesByAge.add(ip to newest)
+            }
+            entriesByAge.sortBy { it.second }
+            var toRemove = map.size - limit
+            var idx = 0
+            while (toRemove > 0 && idx < entriesByAge.size) {
+                map.remove(entriesByAge[idx].first)
+                toRemove--
+                idx++
             }
         }
     }
@@ -199,12 +235,14 @@ class LanDirectP2pServer(
         private var loadedAtMs: Long = if (hasLoadedOnce) clockMs() else 0L
         private var nextRetryAtMs: Long = 0L
         private var refreshing: Boolean = false
+        private var clearEpoch: Long = 0L
         private var revokedReason: String? = null
         private var lastError: String? = null
 
         fun lookupAllowedPublicKey(deviceId: String): String? {
             if (!SAFE_ID_REGEX.matches(deviceId)) return null
             var triggerRefresh = false
+            var claimedClearEpoch = 0L
             val now = clockMs()
             synchronized(stateLock) {
                 if (revokedReason != null) return null
@@ -214,11 +252,12 @@ class LanDirectP2pServer(
                 val ageMs = if (hasLoadedOnce) (now - loadedAtMs).coerceAtLeast(0L) else Long.MAX_VALUE
                 if ((!hasLoadedOnce || ageMs >= ttlMs) && now >= nextRetryAtMs && !refreshing) {
                     refreshing = true
+                    claimedClearEpoch = clearEpoch
                     triggerRefresh = true
                 }
             }
             if (triggerRefresh) {
-                executeRefreshInternal(alreadyClaimedRefreshing = true)
+                executeRefreshInternal(alreadyClaimedRefreshing = true, expectedClearEpoch = claimedClearEpoch)
             }
             val nowAfter = clockMs()
             synchronized(stateLock) {
@@ -237,7 +276,7 @@ class LanDirectP2pServer(
                     excludedCount = snap.excludedDeviceCount
                 )
             }
-            return executeRefreshInternal(alreadyClaimedRefreshing = false)
+            return executeRefreshInternal(alreadyClaimedRefreshing = false, expectedClearEpoch = null)
         }
 
         fun snapshot(): AllowlistSnapshot {
@@ -263,6 +302,7 @@ class LanDirectP2pServer(
 
         fun clear() {
             synchronized(stateLock) {
+                clearEpoch++
                 allowedKeys = emptyMap()
                 excludedCount = 0
                 hasLoadedOnce = false
@@ -274,15 +314,25 @@ class LanDirectP2pServer(
             }
         }
 
-        private fun executeRefreshInternal(alreadyClaimedRefreshing: Boolean): AllowlistRefreshResult {
+        private fun executeRefreshInternal(
+            alreadyClaimedRefreshing: Boolean,
+            expectedClearEpoch: Long?
+        ): AllowlistRefreshResult {
             val provider = refreshProvider
                 ?: return AllowlistRefreshResult.TransientError("NO_REFRESH_PROVIDER")
             var updatedSnapshot: AllowlistSnapshot? = null
             val result = synchronized(refreshMutex) {
-                if (!alreadyClaimedRefreshing) {
-                    synchronized(stateLock) {
+                val startClearEpoch = synchronized(stateLock) {
+                    if (expectedClearEpoch != null && clearEpoch != expectedClearEpoch) {
+                        return@synchronized null
+                    }
+                    if (!alreadyClaimedRefreshing) {
                         refreshing = true
                     }
+                    clearEpoch
+                }
+                if (startClearEpoch == null) {
+                    return@synchronized AllowlistRefreshResult.TransientError("CACHE_CLEARED")
                 }
                 try {
                     val fetched = try {
@@ -292,6 +342,9 @@ class LanDirectP2pServer(
                     }
                     val now = clockMs()
                     synchronized(stateLock) {
+                        if (clearEpoch != startClearEpoch) {
+                            return@synchronized fetched
+                        }
                         when (fetched) {
                             is AllowlistRefreshResult.Success -> {
                                 allowedKeys = sanitizeAllowlistMap(fetched.activeDevicePubKeysB64u)
@@ -329,7 +382,9 @@ class LanDirectP2pServer(
                     fetched
                 } finally {
                     synchronized(stateLock) {
-                        refreshing = false
+                        if (clearEpoch == startClearEpoch) {
+                            refreshing = false
+                        }
                     }
                 }
             }
@@ -472,8 +527,11 @@ class LanDirectP2pServer(
                     continue
                 }
                 val isRowRevoked = dev.isRevoked || isRevokedTimestampValue(dev.revokedAt)
-                val effectiveStatus = dev.status?.trim().orEmpty().ifEmpty { dev.userStatus?.trim().orEmpty() }
-                val isInactiveStatus = effectiveStatus.isNotEmpty() && !effectiveStatus.equals("active", ignoreCase = true)
+                val devStatus = dev.status?.trim().orEmpty()
+                val usrStatus = dev.userStatus?.trim().orEmpty()
+                val isInactiveStatus =
+                    (devStatus.isNotEmpty() && !devStatus.equals("active", ignoreCase = true)) ||
+                        (usrStatus.isNotEmpty() && !usrStatus.equals("active", ignoreCase = true))
                 if (isRowRevoked || isInactiveStatus) {
                     if (cleanLocalDev.isNotEmpty() && devId == cleanLocalDev) {
                         localRevoked = true
@@ -529,7 +587,8 @@ class LanDirectP2pServer(
                 }
                 val isRevokedFlag = ((obj.has("is_revoked") && !obj.isNull("is_revoked")) &&
                     (obj.optBoolean("is_revoked", false) || obj.optInt("is_revoked", 0) != 0)) ||
-                    (obj.has("revoked_by_admin") && !obj.isNull("revoked_by_admin") && obj.optInt("revoked_by_admin", 0) != 0)
+                    ((obj.has("revoked_by_admin") && !obj.isNull("revoked_by_admin")) &&
+                        (obj.optBoolean("revoked_by_admin", false) || obj.optInt("revoked_by_admin", 0) != 0))
                 records.add(
                     HouseholdDeviceRecord(
                         deviceId = obj.optString("device_id", ""),
@@ -762,7 +821,9 @@ class LanDirectP2pServer(
     }
 
     private val running = AtomicBoolean(false)
+    private var activeSessionRunning: AtomicBoolean? = null
     private val activeClientCount = AtomicInteger(0)
+    private val activeClientSockets = ConcurrentHashMap.newKeySet<Socket>()
     private var serverSocket: ServerSocket? = null
     private var acceptThread: Thread? = null
     private var refreshThread: Thread? = null
@@ -860,6 +921,8 @@ class LanDirectP2pServer(
         }
 
         val sock = ServerSocket(0, 16, InetAddress.getByName(lanIp))
+        val sessionRunning = AtomicBoolean(true)
+        activeSessionRunning = sessionRunning
         serverSocket = sock
         allowlistCache = cache
         activeHeaderReadDeadlineMs = headerReadDeadlineMs.coerceAtLeast(100L)
@@ -870,16 +933,21 @@ class LanDirectP2pServer(
         if (allowlistRefreshProvider != null) {
             val sleepMs = allowlistTtlMs.coerceAtLeast(250L)
             refreshThread = Thread {
-                while (running.get()) {
+                while (sessionRunning.get()) {
                     try {
                         Thread.sleep(sleepMs)
                     } catch (_ie: InterruptedException) {
-                        if (!running.get()) break
+                        if (!sessionRunning.get()) break
                     }
-                    if (!running.get()) break
+                    if (!sessionRunning.get()) break
                     try {
                         val refreshed = cache.forceRefresh()
-                        if (refreshed is AllowlistRefreshResult.Revoked) {
+                        if (refreshed is AllowlistRefreshResult.Revoked ||
+                            (refreshed is AllowlistRefreshResult.Success &&
+                                (refreshed.activeDevicePubKeysB64u.isEmpty() ||
+                                    cache.snapshot().activeDeviceCount <= 0))
+                        ) {
+                            closeAllActiveClientSockets()
                             break
                         }
                     } catch (_e: Exception) {
@@ -893,7 +961,7 @@ class LanDirectP2pServer(
         }
 
         acceptThread = Thread {
-            while (running.get() && !sock.isClosed) {
+            while (sessionRunning.get() && !sock.isClosed) {
                 try {
                     val client = sock.accept()
                     if (activeClientCount.incrementAndGet() > MAX_CONCURRENT_CLIENTS) {
@@ -914,7 +982,7 @@ class LanDirectP2pServer(
                         try { client.close() } catch (_e: Exception) {}
                     }
                 } catch (_e: Exception) {
-                    if (!running.get()) break
+                    if (!sessionRunning.get()) break
                 }
             }
         }.apply {
@@ -928,6 +996,8 @@ class LanDirectP2pServer(
     @Synchronized
     fun stop() {
         running.set(false)
+        activeSessionRunning?.set(false)
+        activeSessionRunning = null
         try {
             refreshThread?.interrupt()
         } catch (_e: Exception) {
@@ -940,10 +1010,21 @@ class LanDirectP2pServer(
         serverSocket = null
         boundPort = 0
         boundHost = null
+        closeAllActiveClientSockets()
         allowlistCache?.clear()
         allowlistCache = null
         seenNonces.clear()
         rateLimiter.clear()
+    }
+
+    private fun closeAllActiveClientSockets() {
+        for (client in activeClientSockets) {
+            try {
+                client.close()
+            } catch (_e: Exception) {
+            }
+        }
+        activeClientSockets.clear()
     }
 
     private fun handleClientSocket(
@@ -951,7 +1032,9 @@ class LanDirectP2pServer(
         noBackupFilesDir: File,
         cache: HouseholdAllowlistCache
     ) {
-        socket.use { s ->
+        activeClientSockets.add(socket)
+        try {
+            socket.use { s ->
             val remoteAddr = s.inetAddress
             val allowLoopback = boundHost == "127.0.0.1"
             if (!isAllowedLanPeerAddress(remoteAddr, allowLoopbackForTest = allowLoopback)) return
@@ -1004,6 +1087,9 @@ class LanDirectP2pServer(
                 }
             }
             out.flush()
+        }
+        } finally {
+            activeClientSockets.remove(socket)
         }
     }
 }

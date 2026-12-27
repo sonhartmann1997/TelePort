@@ -221,7 +221,7 @@
       epochMatchesClient &&
       catalogHeadRev > 0 &&
       ((sinceRevision >= catalogHeadRev && !rawCursorId) ||
-        (rawCursorRev >= catalogHeadRev && (!rawCursorId || rawCursorRev > catalogHeadRev)));
+        (rawCursorRev > catalogHeadRev));
 
     if (matchesHeadOrPageEtag || clientAlreadyOnHead) {
       return new Response(null, {
@@ -718,6 +718,9 @@
       min_supported_app_version: String(meta?.min_supported_app_version || "1.0.0"),
       current_key_version: Number(meta?.current_key_version || caller.current_key_version || 1),
     };
+    const apiHashDigest = vaultConfigPayload.api_hash
+      ? await tpV1Sha256Hex(`tp-vcfg-api-hash:${vaultConfigPayload.api_hash}`)
+      : "";
     const vaultCfgEtag = `"tp-vcfg-${(
       await tpV1Sha256Hex(
         [
@@ -725,6 +728,7 @@
           vaultConfigPayload.tg_api_configured ? "1" : "0",
           vaultConfigPayload.tmdb_configured ? "1" : "0",
           String(vaultConfigPayload.api_id || ""),
+          apiHashDigest,
           vaultConfigPayload.active_bot_username,
           vaultConfigPayload.admin_ed25519_pubkey,
           vaultConfigPayload.beacon_chat_id,
@@ -2112,7 +2116,7 @@ async function tpV15RunAirlockReplicationStep(rawDb, env, options = {}) {
   if (typeof countD1Subrequest === "function") countD1Subrequest();
   const item = await rawDb
     .prepare(
-      "SELECT id, airlock_chat_id, airlock_msg_id, target_replicas, fail_count FROM community_ingest_queue WHERE status = 'pending_clone' ORDER BY created_at ASC LIMIT 1"
+      "SELECT id, airlock_chat_id, airlock_msg_id, target_replicas, replicated_refs_json, fail_count FROM community_ingest_queue WHERE status = 'pending_clone' ORDER BY created_at ASC LIMIT 1"
     )
     .first();
   if (!item) {
@@ -2132,18 +2136,52 @@ async function tpV15RunAirlockReplicationStep(rawDb, env, options = {}) {
     )
     .bind(targetCount)
     .all();
-  const targetChannels = (chRes?.results || [])
-    .map((r) => tpV1NormalizeStorageChannelId(r.channel_id))
-    .filter(Boolean);
+  const targetChannels = [
+    ...new Set(
+      (chRes?.results || [])
+        .map((r) => tpV1NormalizeStorageChannelId(r.channel_id))
+        .filter(Boolean)
+    ),
+  ];
   if (targetChannels.length === 0) {
     return { processed: false, reason: "NO_ACTIVE_STORAGE_CHANNELS", item_id: item.id };
   }
 
-  tpV15LastReplicationAtMs = now;
   const replicas = [];
+  const replicatedChannelIds = new Set();
+  if (item.replicated_refs_json) {
+    try {
+      const parsedRefs = JSON.parse(String(item.replicated_refs_json));
+      if (Array.isArray(parsedRefs)) {
+        for (const ref of parsedRefs) {
+          const normCh = tpV1NormalizeStorageChannelId(ref?.channel_id || "");
+          const msgId = Number(ref?.bot_api_msg_id || 0);
+          if (normCh && Number.isSafeInteger(msgId) && msgId > 0 && !replicatedChannelIds.has(normCh)) {
+            replicatedChannelIds.add(normCh);
+            replicas.push({
+              channel_id: normCh,
+              bot_api_msg_id: msgId,
+              tg_uri: String(ref?.tg_uri || `tg://${normCh}/${msgId}`),
+            });
+          }
+        }
+      }
+    } catch (parseErr) {
+      console.warn(
+        "[tpV15Airlock] Failed to parse replicated_refs_json:",
+        item.id,
+        tpV1RedactBotToken(String(parseErr?.message || parseErr), botToken)
+      );
+    }
+  }
+
+  tpV15LastReplicationAtMs = now;
   let lastErr = "";
   let hitFloodWait = false;
   for (const destCh of targetChannels) {
+    if (replicatedChannelIds.has(destCh)) {
+      continue;
+    }
     try {
       const resp = await fetch(`https://api.telegram.org/bot${botToken}/copyMessage`, {
         method: "POST",
@@ -2164,10 +2202,12 @@ async function tpV15RunAirlockReplicationStep(rawDb, env, options = {}) {
         break;
       }
       if (resp.ok && data?.ok && data?.result?.message_id) {
+        const copiedMsgId = Number(data.result.message_id);
+        replicatedChannelIds.add(destCh);
         replicas.push({
           channel_id: destCh,
-          bot_api_msg_id: Number(data.result.message_id),
-          tg_uri: `tg://${destCh}/${Number(data.result.message_id)}`,
+          bot_api_msg_id: copiedMsgId,
+          tg_uri: `tg://${destCh}/${copiedMsgId}`,
         });
       } else {
         lastErr = tpV1RedactBotToken(
@@ -2192,8 +2232,10 @@ async function tpV15RunAirlockReplicationStep(rawDb, env, options = {}) {
     };
   }
 
-  if (replicas.length > 0) {
-    // Best-effort delete of intermediate airlock message so airlock stays clean
+  const allTargetsReplicated =
+    !hitFloodWait && targetChannels.every((ch) => replicatedChannelIds.has(ch));
+  if (allTargetsReplicated && replicas.length >= targetChannels.length) {
+    // Best-effort delete of intermediate airlock message only after every target channel succeeded
     try {
       const delRes = await fetch(`https://api.telegram.org/bot${botToken}/deleteMessage`, {
         method: "POST",
@@ -2221,6 +2263,49 @@ async function tpV15RunAirlockReplicationStep(rawDb, env, options = {}) {
         .bind(JSON.stringify(replicas), Date.now(), item.id),
     ]);
     return { processed: true, item_id: item.id, status: "ready_for_match", replicas };
+  }
+
+  if (replicas.length > 0) {
+    const partialErr = lastErr || "INCOMPLETE_REPLICATION";
+    if (hitFloodWait) {
+      const keepFails = Number(item.fail_count || 0);
+      await d1BatchChunked(rawDb, [
+        rawDb
+          .prepare(
+            "UPDATE community_ingest_queue SET status = 'pending_clone', replicated_refs_json = ?1, last_error = ?2, updated_at = ?3 WHERE id = ?4"
+          )
+          .bind(JSON.stringify(replicas), partialErr, Date.now(), item.id),
+      ]);
+      return {
+        processed: false,
+        item_id: item.id,
+        status: "pending_clone",
+        fail_count: keepFails,
+        partial: true,
+        reason: "TELEGRAM_FLOOD_WAIT_ACTIVE",
+        retry_after_ms: Math.max(0, tpV15ReplicationFloodUntilMs - Date.now()),
+        replicas,
+        error: partialErr,
+      };
+    }
+    const nextFails = Number(item.fail_count || 0) + 1;
+    const nextStatus = nextFails >= 5 ? "failed" : "pending_clone";
+    await d1BatchChunked(rawDb, [
+      rawDb
+        .prepare(
+          "UPDATE community_ingest_queue SET status = ?1, replicated_refs_json = ?2, fail_count = ?3, last_error = ?4, updated_at = ?5 WHERE id = ?6"
+        )
+        .bind(nextStatus, JSON.stringify(replicas), nextFails, partialErr, Date.now(), item.id),
+    ]);
+    return {
+      processed: false,
+      item_id: item.id,
+      status: nextStatus,
+      fail_count: nextFails,
+      partial: true,
+      replicas,
+      error: partialErr,
+    };
   }
 
   const nextFails = Number(item.fail_count || 0) + 1;
@@ -2581,11 +2666,32 @@ async function tpV15RunSelfHealReplicationStep(rawDb, env, options = {}) {
   }
 
   if (newMsgId > 0) {
-    await d1BatchChunked(rawDb, [
-      rawDb
-        .prepare("UPDATE replication_jobs SET status = 'done', last_error = '', updated_at = ?1 WHERE job_id = ?2")
-        .bind(Date.now(), job.job_id),
-    ]);
+    const doneAt = Date.now();
+    try {
+      await d1BatchChunked(rawDb, [
+        rawDb
+          .prepare(
+            "UPDATE replication_jobs SET status = 'done', replicated_msg_id = ?1, last_error = '', updated_at = ?2 WHERE job_id = ?3"
+          )
+          .bind(newMsgId, doneAt, job.job_id),
+      ]);
+    } catch (persistErr) {
+      const errMsg = String(persistErr?.message || persistErr?.cause?.message || persistErr || "");
+      if (!/no such column|has no column named/i.test(errMsg)) {
+        throw persistErr;
+      }
+      console.warn(
+        "[tpV15SelfHeal] replication_jobs.replicated_msg_id missing; persisting marker in last_error:",
+        job.job_id
+      );
+      await d1BatchChunked(rawDb, [
+        rawDb
+          .prepare(
+            "UPDATE replication_jobs SET status = 'done', last_error = ?1, updated_at = ?2 WHERE job_id = ?3"
+          )
+          .bind(`replicated_msg_id:${newMsgId}`, doneAt, job.job_id),
+      ]);
+    }
     return {
       processed: true,
       job_id: job.job_id,

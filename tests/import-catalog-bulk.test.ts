@@ -28,8 +28,12 @@ import {
 import { buildCatalogAadV2, buildSourcesAadV2 } from '../src/crypto/teleport-crypto';
 import { assembleWorkerFromModules } from '../scripts/build-worker.mjs';
 import {
+  ensurePrivateDir0700,
+  getDefaultIdMapOut,
+  getDefaultOutDir,
   parseBulkImportCliArgs,
   runBulkCatalogImport,
+  writeExclusiveFile0600,
 } from '../scripts/import-catalog-bulk';
 import {
   type CommandExecResult,
@@ -1004,6 +1008,302 @@ async function main() {
     assert.equal(dupUploadRes.verification?.expectedMinSourcesRows, 2);
     dupDb.close();
     console.log('[PASS] 7. Duplicate-key deduplication (uniqueCatalogRows/uniqueSourcesRows) prevents false POST_IMPORT_VERIFICATION_FAILED');
+
+    // ========================================================================
+    // 8. CWE-377 / CWE-732 Hardening: Private 0700 Dirs, 0600 Files, Symlink & Owner Guards
+    // ========================================================================
+    const prevXdgState = process.env.XDG_STATE_HOME;
+    try {
+      // 8a. Default paths never point into predictable /tmp/teleport-import and honor XDG_STATE_HOME
+      delete process.env.XDG_STATE_HOME;
+      const defaultOutNoXdg = getDefaultOutDir();
+      const defaultMapNoXdg = getDefaultIdMapOut();
+      const expectedHomeBase = path.join(os.homedir(), '.local', 'state', 'teleport-import');
+      assert.equal(defaultOutNoXdg, path.join(expectedHomeBase, 'chunks'));
+      assert.equal(defaultMapNoXdg, path.join(expectedHomeBase, 'id-mapping.ndjson'));
+      assert.ok(!defaultOutNoXdg.startsWith('/tmp/teleport-import'));
+      assert.ok(!defaultMapNoXdg.startsWith('/tmp/teleport-import'));
+
+      const fakeXdgState = path.join(tmpBase, 'xdg-state');
+      process.env.XDG_STATE_HOME = fakeXdgState;
+      const cliDefaults = parseBulkImportCliArgs(
+        ['--input', ndjsonPath, '--key-version', '1', '--start-revision', '1'],
+        process.cwd()
+      );
+      assert.equal(cliDefaults.outDir, path.join(fakeXdgState, 'teleport-import', 'chunks'));
+      assert.equal(getDefaultIdMapOut(), path.join(fakeXdgState, 'teleport-import', 'id-mapping.ndjson'));
+
+      // Explicit overrides + repo-out guard still work
+      const explicitOut = path.join(tmpBase, 'explicit-override-chunks');
+      const explicitMap = path.join(tmpBase, 'explicit-override-id-map.ndjson');
+      const cliExplicit = parseBulkImportCliArgs(
+        ['--input', ndjsonPath, '--key-version', '1', '--start-revision', '1', '--out-dir', explicitOut, '--id-map-out', explicitMap],
+        process.cwd()
+      );
+      assert.equal(cliExplicit.outDir, explicitOut);
+      assert.equal(cliExplicit.idMapOutPath, explicitMap);
+      await assert.rejects(
+        () =>
+          runBulkCatalogImport({
+            inputPath: ndjsonPath,
+            format: 'ndjson',
+            outDir: path.join(process.cwd(), 'tmp-forbidden-repo-out'),
+            keyVersion: 1,
+            startRevision: 1,
+            dryRun: false,
+            mapInvalidIds: false,
+            maxRowsPerChunk: 500,
+            maxChunkBytes: 9_500_000,
+            appKeyBytes: appKey,
+            repoRoot: process.cwd(),
+          }),
+        /OUTPUT_INSIDE_REPO_FORBIDDEN/
+      );
+
+      // 8b. Pre-existing open 0755 dirs are tightened to 0700; all generated files get 0600
+      const openOutDir = path.join(tmpBase, 'open-chunks');
+      const openBackupDir = path.join(tmpBase, 'open-backups');
+      const openMapDir = path.join(tmpBase, 'open-map-dir');
+      const openStateDir = path.join(tmpBase, 'open-state-dir');
+      fs.mkdirSync(openOutDir, { mode: 0o755 });
+      fs.chmodSync(openOutDir, 0o755);
+      fs.mkdirSync(openBackupDir, { mode: 0o755 });
+      fs.chmodSync(openBackupDir, 0o755);
+      fs.mkdirSync(openMapDir, { mode: 0o755 });
+      fs.chmodSync(openMapDir, 0o755);
+      fs.mkdirSync(openStateDir, { mode: 0o755 });
+      fs.chmodSync(openStateDir, 0o755);
+      const permMapPath = path.join(openMapDir, 'id-mapping.ndjson');
+      const permStatePath = path.join(openStateDir, 'import-state.json');
+
+      const permImportRes = await runBulkCatalogImport({
+        inputPath: badIdPath,
+        format: 'ndjson',
+        outDir: openOutDir,
+        keyVersion: 1,
+        startRevision: 1,
+        dryRun: false,
+        mapInvalidIds: true,
+        idMapOutPath: permMapPath,
+        stateFilePath: permStatePath,
+        maxRowsPerChunk: 500,
+        maxChunkBytes: 9_500_000,
+        appKeyBytes: appKey,
+        repoRoot: process.cwd(),
+      });
+      assert.equal(fs.lstatSync(openOutDir).mode & 0o777, 0o700, 'outDir must be tightened to 0700');
+      assert.equal(fs.lstatSync(openMapDir).mode & 0o777, 0o700, 'idMap parent dir must be tightened to 0700');
+      assert.equal(fs.lstatSync(openStateDir).mode & 0o777, 0o700, 'stateFile parent dir must be tightened to 0700');
+      for (const ch of permImportRes.manifest.chunks) {
+        assert.equal(
+          fs.lstatSync(path.join(openOutDir, ch.file)).mode & 0o777,
+          0o600,
+          `SQL chunk ${ch.file} must have mode 0600`
+        );
+      }
+      assert.equal(fs.lstatSync(permImportRes.manifestPath!).mode & 0o777, 0o600, 'manifest.json must have mode 0600');
+      assert.equal(fs.lstatSync(permMapPath).mode & 0o777, 0o600, 'id-mapping.ndjson must have mode 0600');
+      assert.equal(fs.lstatSync(permStatePath).mode & 0o777, 0o600, 'state file must have mode 0600');
+
+      const permCheckpoint = path.join(openOutDir, 'upload-checkpoint.json');
+      const permUploadRes = runUploadD1Bulk({
+        dbName: 'teleport-perm-test',
+        chunksDir: openOutDir,
+        backupDir: openBackupDir,
+        checkpointPath: permCheckpoint,
+        skipPreflight: true,
+        nowMs: 1700000099000,
+        execCommand: (_cmd, args) => {
+          if (args.includes('export')) {
+            const outArg = args.find((a) => a.startsWith('--output='))!;
+            const outFile = outArg.slice('--output='.length);
+            fs.writeFileSync(outFile, '-- mock world-readable dump\nSELECT 1;\n', { encoding: 'utf8', mode: 0o644 });
+            fs.chmodSync(outFile, 0o644);
+            return { status: 0, stdout: 'ok', stderr: '' };
+          }
+          if (args.includes('--command')) {
+            return {
+              status: 0,
+              stdout: JSON.stringify([{ results: [{ catalog_count: 10, sources_count: 10, catalog_revision_id: 999 }] }]),
+              stderr: '',
+            };
+          }
+          return { status: 0, stdout: 'ok', stderr: '' };
+        },
+      });
+      assert.equal(fs.lstatSync(openBackupDir).mode & 0o777, 0o700, 'backupDir must be tightened to 0700');
+      assert.equal(fs.lstatSync(permUploadRes.backupFile).mode & 0o777, 0o600, 'D1 backup file must be locked to 0600');
+      assert.equal(fs.lstatSync(permCheckpoint).mode & 0o777, 0o600, 'upload-checkpoint.json must have mode 0600');
+
+      // writeExclusiveFile0600 refuses to overwrite an existing file (O_EXCL)
+      const exclPath = path.join(openOutDir, 'excl-test.sql');
+      writeExclusiveFile0600(exclPath, 'SELECT 1;\n');
+      assert.equal(fs.lstatSync(exclPath).mode & 0o777, 0o600);
+      assert.throws(() => writeExclusiveFile0600(exclPath, 'OVERWRITE;\n'), (err: NodeJS.ErrnoException) => err.code === 'EEXIST');
+      assert.equal(fs.readFileSync(exclPath, 'utf8'), 'SELECT 1;\n');
+
+      // 8c. Symlink rejection (fail-closed) across import & upload paths
+      const victimDir = path.join(tmpBase, 'victim-dir');
+      fs.mkdirSync(victimDir, { mode: 0o700 });
+      const victimManifest = path.join(victimDir, 'manifest.json');
+      fs.writeFileSync(victimManifest, '{"keep":true}\n', 'utf8');
+      const symOutDir = path.join(tmpBase, 'sym-out-dir');
+      fs.symlinkSync(victimDir, symOutDir);
+      await assert.rejects(
+        () =>
+          runBulkCatalogImport({
+            inputPath: ndjsonPath,
+            format: 'ndjson',
+            outDir: symOutDir,
+            keyVersion: 1,
+            startRevision: 1,
+            dryRun: false,
+            mapInvalidIds: false,
+            maxRowsPerChunk: 500,
+            maxChunkBytes: 9_500_000,
+            appKeyBytes: appKey,
+          }),
+        /PRIVATE_DIR_SYMLINK_FORBIDDEN/
+      );
+      assert.equal(fs.existsSync(victimManifest), true, 'Symlink target must never be modified or unlinked');
+
+      const danglingOutDir = path.join(tmpBase, 'dangling-out-dir');
+      fs.symlinkSync(path.join(tmpBase, 'does-not-exist-target'), danglingOutDir);
+      await assert.rejects(
+        () =>
+          runBulkCatalogImport({
+            inputPath: ndjsonPath,
+            format: 'ndjson',
+            outDir: danglingOutDir,
+            keyVersion: 1,
+            startRevision: 1,
+            dryRun: false,
+            mapInvalidIds: false,
+            maxRowsPerChunk: 500,
+            maxChunkBytes: 9_500_000,
+            appKeyBytes: appKey,
+          }),
+        /PRIVATE_DIR_SYMLINK_FORBIDDEN/
+      );
+
+      // Symlinked id-mapping.ndjson & stateFile & stale 0001.sql
+      const victimFile = path.join(tmpBase, 'victim-file.txt');
+      fs.writeFileSync(victimFile, 'DO_NOT_TOUCH\n', 'utf8');
+      const symIdMap = path.join(tmpBase, 'sym-id-map.ndjson');
+      fs.symlinkSync(victimFile, symIdMap);
+      await assert.rejects(
+        () =>
+          runBulkCatalogImport({
+            inputPath: badIdPath,
+            format: 'ndjson',
+            outDir: path.join(tmpBase, 'sym-map-out'),
+            keyVersion: 1,
+            startRevision: 1,
+            dryRun: false,
+            mapInvalidIds: true,
+            idMapOutPath: symIdMap,
+            maxRowsPerChunk: 500,
+            maxChunkBytes: 9_500_000,
+            appKeyBytes: appKey,
+          }),
+        /PRIVATE_FILE_SYMLINK_FORBIDDEN/
+      );
+      assert.equal(fs.readFileSync(victimFile, 'utf8'), 'DO_NOT_TOUCH\n');
+
+      const symState = path.join(tmpBase, 'sym-state.json');
+      fs.symlinkSync(victimFile, symState);
+      await assert.rejects(
+        () =>
+          runBulkCatalogImport({
+            inputPath: ndjsonPath,
+            format: 'ndjson',
+            outDir: path.join(tmpBase, 'sym-state-out'),
+            keyVersion: 1,
+            startRevision: 1,
+            dryRun: false,
+            mapInvalidIds: false,
+            stateFilePath: symState,
+            maxRowsPerChunk: 500,
+            maxChunkBytes: 9_500_000,
+            appKeyBytes: appKey,
+          }),
+        /PRIVATE_FILE_SYMLINK_FORBIDDEN/
+      );
+
+      const staleSymDir = path.join(tmpBase, 'stale-sym-dir');
+      fs.mkdirSync(staleSymDir, { mode: 0o700 });
+      fs.symlinkSync(victimFile, path.join(staleSymDir, '0001.sql'));
+      await assert.rejects(
+        () =>
+          runBulkCatalogImport({
+            inputPath: ndjsonPath,
+            format: 'ndjson',
+            outDir: staleSymDir,
+            keyVersion: 1,
+            startRevision: 1,
+            dryRun: false,
+            mapInvalidIds: false,
+            maxRowsPerChunk: 500,
+            maxChunkBytes: 9_500_000,
+            appKeyBytes: appKey,
+          }),
+        /PRIVATE_FILE_SYMLINK_FORBIDDEN/
+      );
+
+      // Symlinked chunksDir, backupDir, and backupFile rejected by upload-d1-bulk
+      assert.throws(
+        () =>
+          runUploadD1Bulk({
+            dbName: 'teleport-sym-test',
+            chunksDir: symOutDir,
+            skipPreflight: true,
+          }),
+        /PRIVATE_DIR_SYMLINK_FORBIDDEN/
+      );
+
+      const symBackupDir = path.join(tmpBase, 'sym-backup-dir');
+      fs.symlinkSync(victimDir, symBackupDir);
+      assert.throws(
+        () =>
+          runUploadD1Bulk({
+            dbName: 'teleport-sym-bkp',
+            chunksDir: openOutDir,
+            backupDir: symBackupDir,
+            checkpointPath: path.join(tmpBase, 'sym-bkp-ckpt.json'),
+            skipPreflight: true,
+          }),
+        /PRIVATE_DIR_SYMLINK_FORBIDDEN/
+      );
+
+      const symBackupFileDir = path.join(tmpBase, 'sym-bkp-file-dir');
+      fs.mkdirSync(symBackupFileDir, { mode: 0o700 });
+      fs.symlinkSync(victimFile, path.join(symBackupFileDir, 'teleport-sym-bkp2-backup-1700000000000.sql'));
+      assert.throws(
+        () =>
+          runUploadD1Bulk({
+            dbName: 'teleport-sym-bkp2',
+            chunksDir: openOutDir,
+            backupDir: symBackupFileDir,
+            checkpointPath: path.join(tmpBase, 'sym-bkp2-ckpt.json'),
+            skipPreflight: true,
+            nowMs: 1700000000000,
+          }),
+        /PRIVATE_FILE_SYMLINK_FORBIDDEN/
+      );
+
+      // Wrong-owner guard (when running non-root, /tmp is owned by uid 0)
+      if (typeof process.getuid === 'function' && process.getuid() !== 0) {
+        assert.throws(() => ensurePrivateDir0700(os.tmpdir(), 'tmpRoot'), /PRIVATE_DIR_WRONG_OWNER/);
+      }
+
+      console.log('[PASS] 8. CWE-377/CWE-732 hardening (private 0700 dirs, 0600 files, O_EXCL/O_NOFOLLOW, symlink & owner guards)');
+    } finally {
+      if (prevXdgState === undefined) {
+        delete process.env.XDG_STATE_HOME;
+      } else {
+        process.env.XDG_STATE_HOME = prevXdgState;
+      }
+    }
 
     console.log('\nALL PAKET 4 BULK IMPORT & D1 UPLOAD TESTS PASSED');
   } finally {

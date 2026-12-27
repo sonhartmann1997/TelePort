@@ -503,7 +503,8 @@
         window.syncNativeKeepScreenOnClient = syncNativeKeepScreenOnClient;
 
         function openApkUpdateDownloadClient() {
-          const url = location.origin + "/download/teleport.apk";
+          const workerBase = String((typeof __TMA_BOOT !== "undefined" && __TMA_BOOT && __TMA_BOOT.workerOrigin) || (typeof location !== "undefined" ? location.origin : "")).replace(/\\/+$/, "");
+          const url = workerBase + "/download/teleport.apk";
           try {
             if (window.TelePortNative && typeof window.TelePortNative.openExternalUrl === "function") {
               window.TelePortNative.openExternalUrl(url);
@@ -556,7 +557,8 @@
             }
           } catch (_e) {}
           try {
-            const res = await fetch("/api/apk/version", { method: "GET" });
+            const apkOriginBase = String((typeof __TMA_BOOT !== "undefined" && __TMA_BOOT && __TMA_BOOT.workerOrigin) || (typeof location !== "undefined" ? location.origin : "")).replace(/\\/+$/, "");
+            const res = await fetch(apkOriginBase + "/api/apk/version", { method: "GET" });
             if (!res.ok) return;
             const data = await res.json();
             if (!data || !data.ok) return;

@@ -102,6 +102,8 @@ private data class NativeStatusAmpelData(
     val tdlibStateLabel: String,
     val tgApiSourceLabel: String,
     val catalogCount: Int,
+    val movieCount: Int = 0,
+    val seriesCount: Int = 0,
     val lastRevisionId: Long,
     val dbEpochId: String,
     val lastSyncUpdatedAt: Long
@@ -223,6 +225,10 @@ internal fun MainActivity.openNativeStatusAmpelDialog() {
         dialog.dismiss()
         triggerBackgroundCatalogDeltaSync(showFeedbackOnError = true)
     }
+    val repairSyncBtn = createCinemaButton("🛠️ Voll-Sync (Self-Heal / Lücken schließen)", primary = false) {
+        dialog.dismiss()
+        triggerFullCatalogRepairSync()
+    }
     val tdlibByoBtn = createCinemaButton("⚡ Telegram / BYO-API-Daten verwalten", primary = false) {
         suppressFocusRestoreOnDismiss = true
         dialog.dismiss()
@@ -243,11 +249,12 @@ internal fun MainActivity.openNativeStatusAmpelDialog() {
     }
 
     container.addView(syncNowBtn, lpFull(dp(14)))
+    container.addView(repairSyncBtn, lpFull(dp(8)))
     container.addView(tdlibByoBtn, lpFull(dp(8)))
     container.addView(pairBtn, lpFull(dp(8)))
     container.addView(serverBtn, lpFull(dp(8)))
     container.addView(closeBtn, lpFull(dp(8)))
-    chainVerticalFocusOrder(listOf(syncNowBtn, tdlibByoBtn, pairBtn, serverBtn, closeBtn))
+    chainVerticalFocusOrder(listOf(syncNowBtn, repairSyncBtn, tdlibByoBtn, pairBtn, serverBtn, closeBtn))
 
     dialog.setOnDismissListener {
         if (!suppressFocusRestoreOnDismiss) {
@@ -319,6 +326,8 @@ internal fun MainActivity.openNativeStatusAmpelDialog() {
                     }
                     val syncMeta = runCatching { catalogDb.getSyncMeta() }.getOrNull()
                     val count = runCatching { catalogDb.getTotalActiveCatalogCount() }.getOrDefault(0)
+                    val movieCnt = runCatching { catalogDb.getCatalogCountByType("movie") }.getOrDefault(0)
+                    val seriesCnt = runCatching { catalogDb.getCatalogCountByType("tv") }.getOrDefault(0)
                     NativeStatusAmpelData(
                         clockNotSynced = false,
                         paired = !snap.userHash.isNullOrBlank() && snap.liveAppKeys.isNotEmpty(),
@@ -337,6 +346,8 @@ internal fun MainActivity.openNativeStatusAmpelDialog() {
                         tdlibStateLabel = tdStateLabel,
                         tgApiSourceLabel = apiLabel,
                         catalogCount = count,
+                        movieCount = movieCnt,
+                        seriesCount = seriesCnt,
                         lastRevisionId = syncMeta?.lastRevisionId ?: 0L,
                         dbEpochId = syncMeta?.dbEpochId?.ifBlank { "—" } ?: "—",
                         lastSyncUpdatedAt = syncMeta?.updatedAt ?: 0L
@@ -435,7 +446,12 @@ internal fun MainActivity.openNativeStatusAmpelDialog() {
         } else {
             "Noch kein Sync abgeschlossen"
         }
-        val p4Body = "SQLCipher-Katalog: ${formatCountDe(statusData.catalogCount)} Filme/Serien · Revision #${statusData.lastRevisionId}\n" +
+        val splitSuffix = if (statusData.movieCount > 0 || statusData.seriesCount > 0) {
+            " (${formatCountDe(statusData.movieCount)} Filme · ${formatCountDe(statusData.seriesCount)} Serien)"
+        } else {
+            ""
+        }
+        val p4Body = "SQLCipher-Katalog: ${formatCountDe(statusData.catalogCount)} Titel$splitSuffix · Rev #${statusData.lastRevisionId}\n" +
             "Letzter Sync: $syncTimeStr · Epoche: ${statusData.dbEpochId.take(12)}"
         cardsHost.addView(buildStatusPointCard("4. Lokaler Katalog & Sync", p4Badge.first, p4Badge.second, p4Body), lpFull(dp(8)))
 
@@ -863,31 +879,62 @@ internal fun MainActivity.openNativeProfilesAndFskDialog() {
                     background = createFocusCardDrawable("#060A14", "#334155")
                     setPadding(dp(12), dp(10), dp(12), dp(10))
                 }
-                val confirmPinBtn = createCinemaButton("🔓 PIN prüfen & fortfahren", primary = true) {
+                val confirmPinLabel = "🔓 PIN prüfen & fortfahren"
+                lateinit var confirmPinBtn: Button
+                confirmPinBtn = createCinemaButton(confirmPinLabel, primary = true) {
+                    if (!confirmPinBtn.isEnabled) return@createCinemaButton
                     val pin = guardPinInput.text?.toString().orEmpty()
-                    val check = try {
-                        HouseholdProfileStore.verifyProfilePin(this, guardProfile.id, pin)
-                    } catch (_e: NoSuchAlgorithmException) {
-                        Toast.makeText(
-                            this,
-                            "FSK-PIN-Prüfung auf diesem Gerät nicht verfügbar (Krypto-Algorithmus fehlt).",
-                            Toast.LENGTH_LONG
-                        ).show()
-                        return@createCinemaButton
-                    }
-                    if (check.success) {
-                        guardPinInput.setText("")
-                        pinDialog.dismiss()
-                        onAuthorized()
-                    } else if (check.cooldownRemainingMs > 0L) {
-                        val sec = (check.cooldownRemainingMs / 1000L).coerceAtLeast(1L)
-                        Toast.makeText(this, "Zu viele Fehlversuche — bitte $sec Sek. warten.", Toast.LENGTH_LONG).show()
-                    } else {
-                        Toast.makeText(
-                            this,
-                            "Falsche PIN (${check.failedAttempts}/${HouseholdProfileStore.MAX_PIN_ATTEMPTS}).",
-                            Toast.LENGTH_SHORT
-                        ).show()
+                    val appCtx = applicationContext
+                    confirmPinBtn.isEnabled = false
+                    confirmPinBtn.text = "⏳ PIN wird geprüft…"
+                    activityScope.launch {
+                        val checkResult = withContext(Dispatchers.IO) {
+                            try {
+                                Result.success(HouseholdProfileStore.verifyProfilePin(appCtx, guardProfile.id, pin))
+                            } catch (e: NoSuchAlgorithmException) {
+                                Result.failure(e)
+                            }
+                        }
+                        runOnUiThread {
+                            if (isFinishing || isDestroyed) return@runOnUiThread
+                            confirmPinBtn.isEnabled = true
+                            confirmPinBtn.text = confirmPinLabel
+                            val check = checkResult.getOrElse { err ->
+                                if (err is NoSuchAlgorithmException) {
+                                    Toast.makeText(
+                                        this@openNativeProfilesAndFskDialog,
+                                        "FSK-PIN-Prüfung auf diesem Gerät nicht verfügbar (Krypto-Algorithmus fehlt).",
+                                        Toast.LENGTH_LONG
+                                    ).show()
+                                } else {
+                                    Toast.makeText(
+                                        this@openNativeProfilesAndFskDialog,
+                                        err.localizedMessage ?: "Fehler bei der PIN-Prüfung.",
+                                        Toast.LENGTH_LONG
+                                    ).show()
+                                }
+                                return@runOnUiThread
+                            }
+                            if (check.success) {
+                                guardPinInput.setText("")
+                                if (!pinDialog.isShowing) return@runOnUiThread
+                                pinDialog.dismiss()
+                                onAuthorized()
+                            } else if (check.cooldownRemainingMs > 0L) {
+                                val sec = (check.cooldownRemainingMs / 1000L).coerceAtLeast(1L)
+                                Toast.makeText(
+                                    this@openNativeProfilesAndFskDialog,
+                                    "Zu viele Fehlversuche — bitte $sec Sek. warten.",
+                                    Toast.LENGTH_LONG
+                                ).show()
+                            } else {
+                                Toast.makeText(
+                                    this@openNativeProfilesAndFskDialog,
+                                    "Falsche PIN (${check.failedAttempts}/${HouseholdProfileStore.MAX_PIN_ATTEMPTS}).",
+                                    Toast.LENGTH_SHORT
+                                ).show()
+                            }
+                        }
                     }
                 }
                 val cancelPinBtn = createCinemaButton("Abbrechen", primary = false) { pinDialog.dismiss() }
@@ -959,29 +1006,69 @@ internal fun MainActivity.openNativeProfilesAndFskDialog() {
                 background = createFocusCardDrawable("#060A14", "#334155")
                 setPadding(dp(12), dp(10), dp(12), dp(10))
             }
-            val unlockBtn = createCinemaButton("🔓 FSK-PIN prüfen & 30 Min. entsperren", primary = true) {
+            val unlockLabel = "🔓 FSK-PIN prüfen & 30 Min. entsperren"
+            lateinit var unlockBtn: Button
+            unlockBtn = createCinemaButton(unlockLabel, primary = true) {
+                if (!unlockBtn.isEnabled) return@createCinemaButton
                 val pin = pinInput.text?.toString().orEmpty()
-                val check = try {
-                    HouseholdProfileStore.verifyAndUnlockActivePin(this, pin)
-                } catch (_e: NoSuchAlgorithmException) {
-                    Toast.makeText(
-                        this,
-                        "FSK-PIN-Prüfung auf diesem Gerät nicht verfügbar (Krypto-Algorithmus fehlt).",
-                        Toast.LENGTH_LONG
-                    ).show()
-                    return@createCinemaButton
-                }
-                if (check.success) {
-                    pinInput.setText("")
-                    refreshStatusBarPills()
-                    notifyWebViewNativeStatusChanged()
-                    Toast.makeText(this, "FSK-Sperre für 30 Min. entsperrt ✓", Toast.LENGTH_SHORT).show()
-                    rebuildProfileList()
-                } else if (check.cooldownRemainingMs > 0L) {
-                    val sec = (check.cooldownRemainingMs / 1000L).coerceAtLeast(1L)
-                    Toast.makeText(this, "Zu viele Fehlversuche — bitte $sec Sek. warten.", Toast.LENGTH_LONG).show()
-                } else {
-                    Toast.makeText(this, "Falsche PIN (${check.failedAttempts}/${HouseholdProfileStore.MAX_PIN_ATTEMPTS}).", Toast.LENGTH_SHORT).show()
+                val appCtx = applicationContext
+                unlockBtn.isEnabled = false
+                unlockBtn.text = "⏳ PIN wird geprüft…"
+                activityScope.launch {
+                    val checkResult = withContext(Dispatchers.IO) {
+                        try {
+                            Result.success(HouseholdProfileStore.verifyAndUnlockActivePin(appCtx, pin))
+                        } catch (e: NoSuchAlgorithmException) {
+                            Result.failure(e)
+                        }
+                    }
+                    runOnUiThread {
+                        if (isFinishing || isDestroyed) return@runOnUiThread
+                        unlockBtn.isEnabled = true
+                        unlockBtn.text = unlockLabel
+                        val check = checkResult.getOrElse { err ->
+                            if (err is NoSuchAlgorithmException) {
+                                Toast.makeText(
+                                    this@openNativeProfilesAndFskDialog,
+                                    "FSK-PIN-Prüfung auf diesem Gerät nicht verfügbar (Krypto-Algorithmus fehlt).",
+                                    Toast.LENGTH_LONG
+                                ).show()
+                            } else {
+                                Toast.makeText(
+                                    this@openNativeProfilesAndFskDialog,
+                                    err.localizedMessage ?: "Fehler bei der PIN-Prüfung.",
+                                    Toast.LENGTH_LONG
+                                ).show()
+                            }
+                            return@runOnUiThread
+                        }
+                        if (check.success) {
+                            pinInput.setText("")
+                            refreshStatusBarPills()
+                            notifyWebViewNativeStatusChanged()
+                            Toast.makeText(
+                                this@openNativeProfilesAndFskDialog,
+                                "FSK-Sperre für 30 Min. entsperrt ✓",
+                                Toast.LENGTH_SHORT
+                            ).show()
+                            if (dialog.isShowing) {
+                                rebuildProfileList()
+                            }
+                        } else if (check.cooldownRemainingMs > 0L) {
+                            val sec = (check.cooldownRemainingMs / 1000L).coerceAtLeast(1L)
+                            Toast.makeText(
+                                this@openNativeProfilesAndFskDialog,
+                                "Zu viele Fehlversuche — bitte $sec Sek. warten.",
+                                Toast.LENGTH_LONG
+                            ).show()
+                        } else {
+                            Toast.makeText(
+                                this@openNativeProfilesAndFskDialog,
+                                "Falsche PIN (${check.failedAttempts}/${HouseholdProfileStore.MAX_PIN_ATTEMPTS}).",
+                                Toast.LENGTH_SHORT
+                            ).show()
+                        }
+                    }
                 }
             }
             listContainer.addView(pinInput, btnLp(dp(10)))
@@ -1023,7 +1110,10 @@ internal fun MainActivity.openNativeProfilesAndFskDialog() {
     val nameIn = field("Profilname (z. B. Kinder oder Wohnzimmer)")
     val fskIn = field("Max. FSK-Alter (0, 6, 12, 16 oder 18)", "6", num = true)
     val newPinIn = field("Optional: 4-stellige FSK-PIN", "", num = true, pass = true)
-    val saveProfileBtn = createCinemaButton("➕ Profil speichern (max. 5)", primary = false) {
+    val saveLabel = "➕ Profil speichern (max. 5)"
+    lateinit var saveProfileBtn: Button
+    saveProfileBtn = createCinemaButton(saveLabel, primary = false) {
+        if (!saveProfileBtn.isEnabled) return@createCinemaButton
         val rawName = nameIn.text?.toString()?.trim().orEmpty()
         if (rawName.isEmpty()) {
             Toast.makeText(this, "Bitte einen Profilnamen eingeben.", Toast.LENGTH_SHORT).show()
@@ -1050,23 +1140,46 @@ internal fun MainActivity.openNativeProfilesAndFskDialog() {
             isActivePinUnlocked = currentPinUnlocked
         )
         enforceProfileGuard(editDecision, "Profil-/FSK-/PIN-Bearbeitung") {
-            val res = HouseholdProfileStore.upsertProfile(
-                context = this,
-                id = safeId,
-                name = rawName,
-                avatarEmoji = if (fskVal <= 12) "🧒" else "👤",
-                maxFskAge = fskVal,
-                newPinOrNull = pinVal.ifEmpty { null }
-            )
-            if (res.isSuccess) {
-                nameIn.setText("")
-                newPinIn.setText("")
-                refreshStatusBarPills()
-                notifyWebViewNativeStatusChanged()
-                Toast.makeText(this, "Profil «$rawName» (FSK $fskVal) gespeichert ✓", Toast.LENGTH_SHORT).show()
-                rebuildProfileList()
-            } else {
-                Toast.makeText(this, res.exceptionOrNull()?.localizedMessage ?: "Fehler", Toast.LENGTH_LONG).show()
+            if (!saveProfileBtn.isEnabled) return@enforceProfileGuard
+            val appCtx = applicationContext
+            saveProfileBtn.isEnabled = false
+            saveProfileBtn.text = "⏳ Profil wird gespeichert…"
+            activityScope.launch {
+                val res = withContext(Dispatchers.IO) {
+                    HouseholdProfileStore.upsertProfile(
+                        context = appCtx,
+                        id = safeId,
+                        name = rawName,
+                        avatarEmoji = if (fskVal <= 12) "🧒" else "👤",
+                        maxFskAge = fskVal,
+                        newPinOrNull = pinVal.ifEmpty { null }
+                    )
+                }
+                runOnUiThread {
+                    if (isFinishing || isDestroyed) return@runOnUiThread
+                    saveProfileBtn.isEnabled = true
+                    saveProfileBtn.text = saveLabel
+                    if (res.isSuccess) {
+                        nameIn.setText("")
+                        newPinIn.setText("")
+                        refreshStatusBarPills()
+                        notifyWebViewNativeStatusChanged()
+                        Toast.makeText(
+                            this@openNativeProfilesAndFskDialog,
+                            "Profil «$rawName» (FSK $fskVal) gespeichert ✓",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                        if (dialog.isShowing) {
+                            rebuildProfileList()
+                        }
+                    } else {
+                        Toast.makeText(
+                            this@openNativeProfilesAndFskDialog,
+                            res.exceptionOrNull()?.localizedMessage ?: "Fehler",
+                            Toast.LENGTH_LONG
+                        ).show()
+                    }
+                }
             }
         }
     }
@@ -1092,15 +1205,23 @@ internal fun MainActivity.openNativeProfilesAndFskDialog() {
             else -> HouseholdProfileStore.ProfileGuardDecision.Allowed
         }
         enforceProfileGuard(guestDecision, "Gast-Modus (FSK 16)") {
-            HouseholdProfileStore.activateLocalGuestMode(
+            val guestRes = HouseholdProfileStore.activateLocalGuestMode(
                 context = this,
                 label = "Gast (24h)",
                 expiresAtMs = System.currentTimeMillis() + 24L * 3600L * 1000L
             )
-            refreshStatusBarPills()
-            notifyWebViewNativeStatusChanged()
-            Toast.makeText(this, "Gast-Modus aktiviert (FSK 16, kein Zugriff auf Merkliste/Keys) ✓", Toast.LENGTH_LONG).show()
-            rebuildProfileList()
+            if (guestRes.isSuccess) {
+                refreshStatusBarPills()
+                notifyWebViewNativeStatusChanged()
+                Toast.makeText(this, "Gast-Modus aktiviert (FSK 16, kein Zugriff auf Merkliste/Keys) ✓", Toast.LENGTH_LONG).show()
+                rebuildProfileList()
+            } else {
+                Toast.makeText(
+                    this,
+                    guestRes.exceptionOrNull()?.localizedMessage ?: "Gast-Modus konnte nicht aktiviert werden.",
+                    Toast.LENGTH_LONG
+                ).show()
+            }
         }
     }
     container.addView(guestBtn, btnLp(dp(10)))
@@ -1127,9 +1248,13 @@ internal suspend fun MainActivity.fetchHouseholdLanBeamAllowlist(): LanDirectP2p
     withContext(Dispatchers.IO) {
         val userHash = keystoreVault.getUserHash()?.trim().orEmpty()
         if (userHash.isEmpty()) {
-            return@withContext LanDirectP2pServer.AllowlistRefreshResult.TransientError(
-                "Gerät ist noch nicht gekoppelt (user_hash fehlt)."
-            )
+            return@withContext if (lanP2pServer?.isRunning() == true) {
+                LanDirectP2pServer.AllowlistRefreshResult.Revoked("UNPAIRED_OR_REVOKED")
+            } else {
+                LanDirectP2pServer.AllowlistRefreshResult.TransientError(
+                    "Gerät ist noch nicht gekoppelt (user_hash fehlt)."
+                )
+            }
         }
         val activeUrl = ServerConfigStore.getActiveUrl(this@fetchHouseholdLanBeamAllowlist)
         if (ServerConfigStore.isOfflineOrigin(activeUrl)) {
@@ -1280,10 +1405,16 @@ internal fun MainActivity.openNativeOfflineAndLanDialog() {
     val toggleLanBtn = createCinemaButton("📡 Heim-WLAN-Beam starten", primary = true) {
         val srv = lanP2pServer
         if (srv != null && srv.isRunning()) {
-            srv.stop()
             lanP2pServer = null
-            Toast.makeText(this, "Heim-WLAN-Beam gestoppt.", Toast.LENGTH_SHORT).show()
-            refreshOfflineLanUi()
+            toggleLanBtnRef?.isEnabled = false
+            activityScope.launch {
+                withContext(Dispatchers.IO) { runCatching { srv.stop() } }
+                if (!isFinishing && !isDestroyed) {
+                    toggleLanBtnRef?.isEnabled = true
+                    Toast.makeText(this@openNativeOfflineAndLanDialog, "Heim-WLAN-Beam gestoppt.", Toast.LENGTH_SHORT).show()
+                    refreshOfflineLanUi()
+                }
+            }
         } else {
             toggleLanBtnRef?.isEnabled = false
             activityScope.launch {
@@ -1331,8 +1462,8 @@ internal fun MainActivity.openNativeOfflineAndLanDialog() {
                                         onAllowlistUpdated = { snap ->
                                             runOnUiThread {
                                                 if (snap.revokedReason != null && lanP2pServer === newSrv) {
-                                                    newSrv.stop()
                                                     lanP2pServer = null
+                                                    activityScope.launch(Dispatchers.IO) { runCatching { newSrv.stop() } }
                                                     Toast.makeText(
                                                         this@openNativeOfflineAndLanDialog,
                                                         "Widerruf erkannt (${snap.revokedReason}) — Heim-WLAN-Beam sofort gestoppt.",
@@ -1348,7 +1479,11 @@ internal fun MainActivity.openNativeOfflineAndLanDialog() {
                                     if (bound == null) {
                                         newSrv.stop()
                                         Triple(null, 0, "Heim-WLAN-Beam konnte auf $lanIp nicht gestartet werden.")
+                                    } else if (isFinishing || isDestroyed || lanP2pDisposed || cachedPairedKeyringState == false) {
+                                        newSrv.stop()
+                                        Triple(null, 0, "Heim-WLAN-Beam abgebrochen (Sitzung beendet).")
                                     } else {
+                                        lanP2pServer?.stop()
                                         lanP2pServer = newSrv
                                         Triple(bound, allowMap.size, null)
                                     }
@@ -1396,8 +1531,9 @@ internal fun MainActivity.openNativeOfflineAndLanDialog() {
                             val activeCount = res.activeDevicePubKeysB64u.size
                             previewAllowedDevicesCount = activeCount
                             if (activeCount == 0) {
-                                srv.stop()
                                 lanP2pServer = null
+                                withContext(Dispatchers.IO) { runCatching { srv.stop() } }
+                                if (isFinishing || isDestroyed) return@launch
                                 Toast.makeText(
                                     this@openNativeOfflineAndLanDialog,
                                     "Keine aktiven Haushaltsgeräte mehr vorhanden — Heim-WLAN-Beam sicherheitshalber gestoppt.",
@@ -1413,8 +1549,9 @@ internal fun MainActivity.openNativeOfflineAndLanDialog() {
                             }
                         }
                         is LanDirectP2pServer.AllowlistRefreshResult.Revoked -> {
-                            srv.stop()
                             lanP2pServer = null
+                            withContext(Dispatchers.IO) { runCatching { srv.stop() } }
+                            if (isFinishing || isDestroyed) return@launch
                             previewAllowedDevicesCount = 0
                             Toast.makeText(
                                 this@openNativeOfflineAndLanDialog,
@@ -1561,6 +1698,10 @@ internal fun MainActivity.openNativeOfflineAndLanDialog() {
  * 4. Configure Wi-Fi requirement (`NetworkType.UNMETERED`) & Upload rate-limiter (`KB/s`) and inspect/resume open checkpoints.
  */
 internal fun MainActivity.openNativeAdminUploaderAndVaultDialog() {
+    if (HouseholdProfileStore.getActiveProfile(this).isGuest) {
+        Toast.makeText(this, "Im Gast-Modus nicht verfügbar.", Toast.LENGTH_SHORT).show()
+        return
+    }
     val dialog = AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert).create()
     val scroll = ScrollView(this).apply {
         isFillViewport = true
@@ -2186,14 +2327,7 @@ internal suspend fun MainActivity.fetchAndDecryptRemoteSourcesForModeB(
             val rowEpisode = rowObj.optInt("episode", episode).coerceAtLeast(0)
             val encB64u = rowObj.optString("encrypted_sources_b64u", "").trim()
             if (encB64u.isEmpty()) {
-                val plainSources = rowObj.optJSONArray("sources")
-                if (plainSources != null && plainSources.length() > 0) {
-                    outEpisodeRows.put(JSONObject().apply {
-                        put("season", rowSeason)
-                        put("episode", rowEpisode)
-                        put("sources", plainSources)
-                    })
-                }
+                // Zero-knowledge contract: never trust unencrypted server-supplied sources in Mode B
                 return
             }
             val rowRevId = rowObj.optLong("revision_id", 0L).coerceAtLeast(0L)
@@ -2416,9 +2550,22 @@ internal suspend fun MainActivity.enqueueModeBMirrorJobFromInputs(
                 }
             }
 
-            val localEpisodeRowsArr = detailObj.optJSONArray("episodes_sources")
-                ?: detailObj.optJSONArray("sources")
-                ?: JSONArray()
+            val rawLocalSourcesStr = runCatching {
+                catalogDb.getMediaSourcesJson(mediaId, requestedSeason, requestedEpisode)
+            }.getOrDefault("{}")
+            val rawLocalSourcesObj = runCatching { JSONObject(rawLocalSourcesStr) }.getOrNull()
+            val rawLocalSourcesArr = rawLocalSourcesObj?.optJSONArray("sources") ?: JSONArray()
+            val localEpisodeRowsArr = if (rawLocalSourcesArr.length() > 0) {
+                JSONArray().put(JSONObject().apply {
+                    put("season", requestedSeason)
+                    put("episode", requestedEpisode)
+                    put("sources", rawLocalSourcesArr)
+                })
+            } else {
+                detailObj.optJSONArray("episodes_sources")
+                    ?: detailObj.optJSONArray("sources")
+                    ?: JSONArray()
+            }
             if (localEpisodeRowsArr.length() > 0) {
                 absorbFromEpisodeRows(localEpisodeRowsArr, enforceSeasonEpisodeMatch = true)
                 if (legacyChunks.isEmpty() && requestedSeason == 0 && requestedEpisode == 0) {

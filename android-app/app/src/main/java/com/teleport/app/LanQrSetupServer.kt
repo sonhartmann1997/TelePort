@@ -17,6 +17,7 @@ import java.net.URLDecoder
 import java.security.MessageDigest
 import java.security.SecureRandom
 import java.util.Arrays
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
@@ -33,6 +34,7 @@ class LanQrSetupServer(
     private val running = AtomicBoolean(false)
     private val failedAttempts = AtomicInteger(0)
     private val activeClientCount = AtomicInteger(0)
+    private val activeClientSockets = ConcurrentHashMap.newKeySet<Socket>()
     private val pinLock = Any()
     private val random = SecureRandom()
 
@@ -80,10 +82,12 @@ class LanQrSetupServer(
                         try { client.close() } catch (_e: Exception) {}
                         continue
                     }
+                    activeClientSockets.add(client)
                     Thread({
                         try {
                             handleClient(client)
                         } finally {
+                            activeClientSockets.remove(client)
                             activeClientCount.decrementAndGet()
                         }
                     }, "LanQrSetupClient").apply {
@@ -106,6 +110,10 @@ class LanQrSetupServer(
         running.set(false)
         try { serverSocket?.close() } catch (_e: Exception) {}
         serverSocket = null
+        for (sock in activeClientSockets.toList()) {
+            try { sock.close() } catch (_e: Exception) {}
+        }
+        activeClientSockets.clear()
         acceptThread = null
         sessionToken = ""
         pinCode = ""
@@ -129,6 +137,7 @@ class LanQrSetupServer(
                     )
                 if (!isAllowedPeer) return
 
+                val readDeadlineNanos = System.nanoTime() + 8_000_000_000L
                 sock.soTimeout = 5000
                 val input = BufferedInputStream(sock.getInputStream())
                 val rawBuf = java.io.ByteArrayOutputStream()
@@ -138,6 +147,10 @@ class LanQrSetupServer(
                 var invalidContentLength = false
                 var contentLength = 0
                 while (rawBuf.size() < MAX_HEADER_BYTES + 4 + MAX_BODY_BYTES) {
+                    if (!running.get()) return
+                    val remainingMs = (readDeadlineNanos - System.nanoTime()) / 1_000_000L
+                    if (remainingMs <= 0L) return
+                    sock.soTimeout = remainingMs.coerceIn(1L, 5000L).toInt()
                     val n = input.read(chunk)
                     if (n <= 0) break
                     rawBuf.write(chunk, 0, n)

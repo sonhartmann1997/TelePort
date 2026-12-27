@@ -520,6 +520,12 @@ const TP_V1_RAW_BODY_BYTES_MAP = new WeakMap();
 const TP_V1_DEV_SIG_REPLAY_MAP = new Map();
 const TP_V1_DEV_SIG_REPLAY_MAX = 4096;
 const TP_V1_DEV_SIG_REPLAY_TTL_MS = 240 * 1000;
+const TP_V1_DURABLE_DEVSIG_REPLAY_PATHS = new Set([
+  "/api/v1/account/link-telegram",
+  "/api/v1/devices/remove",
+  "/api/v1/pairing/commit",
+  "/api/v1/recovery/sync",
+]);
 
 function tpV1CheckAndRememberDevSigReplay(sigKey, nowMs) {
   if (!sigKey) return false;
@@ -537,6 +543,25 @@ function tpV1CheckAndRememberDevSigReplay(sigKey, nowMs) {
   }
   TP_V1_DEV_SIG_REPLAY_MAP.set(sigKey, nowMs + TP_V1_DEV_SIG_REPLAY_TTL_MS);
   return true;
+}
+
+async function tpV1ConsumeDurableDevSigReplay(rawDb, sigKey, actorUserHash, nowMs) {
+  if (!tpV1CheckAndRememberDevSigReplay(sigKey, nowMs)) {
+    return false;
+  }
+  if (!rawDb) return false;
+  const digest = await tpV1Sha256Hex(sigKey);
+  const nonceKey = `devsig:${digest}`;
+  const expiresAt = nowMs + TP_V1_DEV_SIG_REPLAY_TTL_MS;
+  const owner = String(actorUserHash || "device").slice(0, 128);
+  const res = await tpV1RunD1BatchWithRetry(rawDb, [
+    rawDb
+      .prepare(
+        "INSERT OR IGNORE INTO admin_nonces (nonce, admin_user_hash, expires_at, created_at) VALUES (?1, ?2, ?3, ?4)"
+      )
+      .bind(nonceKey, owner, expiresAt, nowMs),
+  ]);
+  return Number(res?.[0]?.meta?.changes ?? 0) === 1;
 }
 
 const TP_V1_MAX_HASHED_BODY_BYTES = 2 * 1024 * 1024;
@@ -1092,7 +1117,10 @@ async function tpV1ResolveAuthenticatedCaller(request, env, rawDb, bodyObj = nul
         }
         if (sigOk && isMutatingMethod) {
           const replayKey = `${reqDeviceId}:${reqMethod}:${reqPath}:${devSigRaw}`;
-          if (!tpV1CheckAndRememberDevSigReplay(replayKey, nowMs)) {
+          const replayOk = TP_V1_DURABLE_DEVSIG_REPLAY_PATHS.has(reqPath)
+            ? await tpV1ConsumeDurableDevSigReplay(rawDb, replayKey, devRow.user_hash, nowMs)
+            : tpV1CheckAndRememberDevSigReplay(replayKey, nowMs);
+          if (!replayOk) {
             sigOk = false;
           }
         }
@@ -2175,6 +2203,7 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
       }
     }
 
+    let rawDb = null;
     if (!tgUserHash) {
       const authHdr = String(request.headers.get("Authorization") || "").trim();
       const bearerTok = authHdr.toLowerCase().startsWith("bearer ") ? authHdr.slice(7).trim() : "";
@@ -2188,24 +2217,51 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
         const verifiedSess = await tpV1VerifyToken(env, "tp1s", candidateTp1s);
         const sessUh = String(verifiedSess?.uh || "").trim();
         const sessDid = String(verifiedSess?.did || "").trim();
+        const isGuestSess = Boolean(
+          verifiedSess?.guest ||
+            verifiedSess?.is_guest ||
+            (typeof verifiedSess?.gp === "string" && verifiedSess.gp.trim().length > 0)
+        );
         if (
           verifiedSess &&
-          !verifiedSess.guest &&
+          !isGuestSess &&
           tpV1IsValidSafeId(sessUh) &&
           !isBrUserHash(sessUh)
         ) {
+          if (!rawDb) rawDb = await tpV1GetReadyDb(env);
+          if (!rawDb) {
+            return tpV1JsonResponse(request, url, env, { ok: false, error: "D1_UNAVAILABLE" }, 503);
+          }
+          if (typeof tpV14EnsureAdditiveSchema === "function") {
+            await tpV14EnsureAdditiveSchema(rawDb);
+          }
           let sessRevoked = false;
-          if (sessDid && rawDb) {
+          if (typeof countD1Subrequest === "function") countD1Subrequest();
+          const uRow = await rawDb
+            .prepare("SELECT status FROM allowed_users WHERE user_hash = ?1 LIMIT 1")
+            .bind(sessUh)
+            .first();
+          const uStatus = String(uRow?.status || "").trim().toLowerCase();
+          if (uStatus !== "active") {
+            sessRevoked = true;
+          }
+          if (!sessRevoked && sessDid) {
             if (typeof countD1Subrequest === "function") countD1Subrequest();
             const devRev = await rawDb
               .prepare(
-                "SELECT (SELECT COUNT(1) FROM device_revocations WHERE device_id = ?1) AS g_rev, (SELECT revoked_at FROM user_devices WHERE user_hash = ?2 AND device_id = ?1 LIMIT 1) AS u_rev"
+                "SELECT (SELECT COUNT(1) FROM device_revocations WHERE device_id = ?1) AS g_rev, (SELECT COUNT(1) FROM user_devices WHERE user_hash = ?2 AND device_id = ?1) AS u_exists, (SELECT revoked_at FROM user_devices WHERE user_hash = ?2 AND device_id = ?1 LIMIT 1) AS u_rev"
               )
               .bind(sessDid, sessUh)
               .first();
-            if (Number(devRev?.g_rev || 0) > 0 || (devRev?.u_rev !== null && devRev?.u_rev !== undefined)) {
+            if (
+              Number(devRev?.g_rev || 0) > 0 ||
+              Number(devRev?.u_exists || 0) <= 0 ||
+              (devRev?.u_rev !== null && devRev?.u_rev !== undefined)
+            ) {
               sessRevoked = true;
             }
+          } else if (!sessRevoked && !verifiedSess.tma) {
+            sessRevoked = true;
           }
           if (!sessRevoked) {
             tgUserHash = sessUh;
@@ -2245,7 +2301,7 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
       );
     }
 
-    const rawDb = await tpV1GetReadyDb(env);
+    if (!rawDb) rawDb = await tpV1GetReadyDb(env);
     if (!rawDb) {
       return tpV1JsonResponse(request, url, env, { ok: false, error: "D1_UNAVAILABLE" }, 503);
     }
@@ -2308,7 +2364,7 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
     }
 
     const replayKey = `${deviceId}:POST:${pathname}:${devSigRaw}`;
-    if (!tpV1CheckAndRememberDevSigReplay(replayKey, now)) {
+    if (!(await tpV1ConsumeDurableDevSigReplay(rawDb, replayKey, devRow.user_hash, now))) {
       return tpV1JsonResponse(
         request,
         url,
@@ -2506,6 +2562,51 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
         .bind(tgUserHash, brUserHash, deviceId),
       rawDb
         .prepare(
+          "UPDATE OR IGNORE watch_progress SET user_hash = ?1 WHERE user_hash = ?2 AND EXISTS (SELECT 1 FROM user_devices WHERE user_hash = ?1 AND device_id = ?3 AND revoked_at IS NULL)"
+        )
+        .bind(tgUserHash, brUserHash, deviceId),
+      rawDb
+        .prepare(
+          "UPDATE OR IGNORE watchlist SET user_hash = ?1 WHERE user_hash = ?2 AND EXISTS (SELECT 1 FROM user_devices WHERE user_hash = ?1 AND device_id = ?3 AND revoked_at IS NULL)"
+        )
+        .bind(tgUserHash, brUserHash, deviceId),
+      rawDb
+        .prepare(
+          "UPDATE OR IGNORE user_state_revisions SET user_hash = ?1 WHERE user_hash = ?2 AND EXISTS (SELECT 1 FROM user_devices WHERE user_hash = ?1 AND device_id = ?3 AND revoked_at IS NULL)"
+        )
+        .bind(tgUserHash, brUserHash, deviceId),
+      rawDb
+        .prepare(
+          "UPDATE OR IGNORE user_profiles SET user_hash = ?1 WHERE user_hash = ?2 AND EXISTS (SELECT 1 FROM user_devices WHERE user_hash = ?1 AND device_id = ?3 AND revoked_at IS NULL)"
+        )
+        .bind(tgUserHash, brUserHash, deviceId),
+      rawDb
+        .prepare(
+          "UPDATE OR IGNORE active_delivery_chunks SET user_hash = ?1 WHERE user_hash = ?2 AND EXISTS (SELECT 1 FROM user_devices WHERE user_hash = ?1 AND device_id = ?3 AND revoked_at IS NULL)"
+        )
+        .bind(tgUserHash, brUserHash, deviceId),
+      rawDb
+        .prepare(
+          "UPDATE OR IGNORE curator_key_envelopes SET user_hash = ?1 WHERE user_hash = ?2 AND EXISTS (SELECT 1 FROM user_devices WHERE user_hash = ?1 AND device_id = ?3 AND revoked_at IS NULL)"
+        )
+        .bind(tgUserHash, brUserHash, deviceId),
+      rawDb
+        .prepare(
+          "UPDATE OR IGNORE recovery_vaults SET user_hash = ?1 WHERE user_hash = ?2 AND EXISTS (SELECT 1 FROM user_devices WHERE user_hash = ?1 AND device_id = ?3 AND revoked_at IS NULL)"
+        )
+        .bind(tgUserHash, brUserHash, deviceId),
+      rawDb
+        .prepare(
+          "UPDATE guest_passes SET owner_user_hash = ?1 WHERE owner_user_hash = ?2 AND EXISTS (SELECT 1 FROM user_devices WHERE user_hash = ?1 AND device_id = ?3 AND revoked_at IS NULL)"
+        )
+        .bind(tgUserHash, brUserHash, deviceId),
+      rawDb
+        .prepare(
+          "UPDATE media_wishes SET user_hash = ?1 WHERE user_hash = ?2 AND EXISTS (SELECT 1 FROM user_devices WHERE user_hash = ?1 AND device_id = ?3 AND revoked_at IS NULL)"
+        )
+        .bind(tgUserHash, brUserHash, deviceId),
+      rawDb
+        .prepare(
           "DELETE FROM allowed_users WHERE user_hash = ?1 AND user_hash LIKE 'br_%' AND role != 'admin' AND NOT EXISTS (SELECT 1 FROM user_devices WHERE user_hash = ?1) AND NOT EXISTS (SELECT 1 FROM club_cards WHERE user_hash = ?1)"
         )
         .bind(brUserHash),
@@ -2559,7 +2660,7 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
 
     const migratedEnvelopes = Number(linkTx?.[2]?.meta?.changes ?? 0);
     const migratedClubCards = Number(linkTx?.[4]?.meta?.changes ?? 0);
-    const brAccountDeleted = Number(linkTx?.[6]?.meta?.changes ?? 0) > 0;
+    const brAccountDeleted = Number(linkTx?.[linkTx.length - 1]?.meta?.changes ?? 0) > 0;
 
     if (typeof tpV1InvalidateCatalogKeyVipCache === "function") {
       tpV1InvalidateCatalogKeyVipCache(rawDb, brUserHash);

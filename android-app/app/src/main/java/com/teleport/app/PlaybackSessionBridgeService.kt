@@ -27,6 +27,7 @@ class PlaybackSessionBridgeService : Service() {
 
     companion object {
         const val DESCRIPTOR = "com.teleport.app.IPlaybackSessionBridge"
+        const val ACTION_DEVICE_REVOKED = "com.teleport.app.action.DEVICE_REVOKED"
         const val TRANSACTION_OPEN_PAYLOAD_PIPE = IBinder.FIRST_CALL_TRANSACTION + 1
         const val TRANSACTION_CLEAR_PAYLOAD = IBinder.FIRST_CALL_TRANSACTION + 2
         const val MAX_PAYLOAD_BYTES = 256 * 1024 // 256 KiB hard cap

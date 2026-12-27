@@ -3077,6 +3077,48 @@ assert rejected_tbl, "_query_d1_table_row_count must enforce strict table allowl
       for (const f of written) {
         assert.equal(fs.statSync(path.join(cleanVault, f)).mode & 0o777, 0o600);
       }
+
+      // Partial commit failure in writeShamirRecoveredVaultFiles MUST roll back all committed files via .bak
+      const rollbackVault = path.join(tmp30, 'vault-rollback');
+      fs.mkdirSync(rollbackVault, { recursive: true, mode: 0o700 });
+      fs.writeFileSync(path.join(rollbackVault, 'admin_ed25519_private.key'), 'ORIG_ADMIN\n', { mode: 0o600 });
+      fs.writeFileSync(path.join(rollbackVault, 'live_app_key.key'), 'ORIG_LIVE\n', { mode: 0o600 });
+      fs.writeFileSync(path.join(rollbackVault, 'user_psk.key'), 'ORIG_PSK\n', { mode: 0o600 });
+
+      const origRenameSync = fs.renameSync;
+      let renameCall = 0;
+      fs.renameSync = ((oldPath: fs.PathLike, newPath: fs.PathLike) => {
+        renameCall += 1;
+        if (renameCall === 3) {
+          const eio = new Error('SIMULATED_RENAME_EIO') as NodeJS.ErrnoException;
+          eio.code = 'EIO';
+          throw eio;
+        }
+        return origRenameSync(oldPath, newPath);
+      }) as typeof fs.renameSync;
+      try {
+        assert.throws(() => writeShamirRecoveredVaultFiles(rollbackVault, validatedShamir), /SIMULATED_RENAME_EIO/);
+      } finally {
+        fs.renameSync = origRenameSync;
+      }
+      assert.equal(fs.readFileSync(path.join(rollbackVault, 'admin_ed25519_private.key'), 'utf8'), 'ORIG_ADMIN\n');
+      assert.equal(fs.readFileSync(path.join(rollbackVault, 'live_app_key.key'), 'utf8'), 'ORIG_LIVE\n');
+      assert.equal(fs.readFileSync(path.join(rollbackVault, 'user_psk.key'), 'utf8'), 'ORIG_PSK\n');
+      assert.equal(fs.existsSync(path.join(rollbackVault, 'admin_ed25519_public.key')), false);
+      for (const f of ['admin_ed25519_private.key', 'live_app_key.key', 'user_psk.key']) {
+        assert.equal(fs.statSync(path.join(rollbackVault, f)).mode & 0o777, 0o600);
+      }
+      assert.deepEqual(
+        fs.readdirSync(rollbackVault).sort(),
+        ['admin_ed25519_private.key', 'live_app_key.key', 'user_psk.key'],
+        'Rollback must not leave .tmp or .bak files behind'
+      );
+
+      // Corrupt user-psks.json MUST fail closed instead of silently returning empty store
+      const corruptVault = path.join(tmp30, 'vault-corrupt');
+      fs.mkdirSync(corruptVault, { recursive: true, mode: 0o700 });
+      fs.writeFileSync(path.join(corruptVault, 'user-psks.json'), '{not-valid-json', { mode: 0o600 });
+      assert.throws(() => loadUserPskStore(corruptVault), /USER_PSK_STORE_CORRUPT/);
     } finally {
       fs.rmSync(tmp30, { recursive: true, force: true });
     }

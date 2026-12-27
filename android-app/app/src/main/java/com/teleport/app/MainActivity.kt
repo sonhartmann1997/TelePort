@@ -38,6 +38,7 @@ import android.view.WindowManager
 import android.view.inputmethod.EditorInfo
 import android.window.OnBackInvokedCallback
 import android.window.OnBackInvokedDispatcher
+import android.webkit.ConsoleMessage
 import android.webkit.CookieManager
 import android.webkit.JavascriptInterface
 import android.webkit.PermissionRequest
@@ -180,7 +181,10 @@ class MainActivity : Activity() {
     internal var currentWebViewOrigin: String? = null
 
     internal var lanQrSetupServer: LanQrSetupServer? = null
+    @Volatile
     internal var lanP2pServer: LanDirectP2pServer? = null
+    @Volatile
+    internal var lanP2pDisposed: Boolean = false
     internal var latestUploadProgress: TdLibSinglePassUploader.UploadProgressStatus? = null
     internal var uploadDialogProgressBar: ProgressBar? = null
     internal var uploadDialogProgressText: TextView? = null
@@ -994,6 +998,11 @@ class MainActivity : Activity() {
                     if (errorOverlay.visibility == View.VISIBLE) {
                         errorOverlay.visibility = View.GONE
                     }
+                    if (url == LOCAL_SHELL_INDEX_URL) {
+                        evaluateJsOnTrustedOrigin(
+                            "if(typeof window.__tpOnNativeStatusChanged==='function'){try{window.__tpOnNativeStatusChanged();}catch(_e){}}"
+                        )
+                    }
                 }
             }
 
@@ -1044,28 +1053,32 @@ class MainActivity : Activity() {
 
             override fun onReceivedError(view: WebView?, request: WebResourceRequest?, error: WebResourceError?) {
                 if (request?.isForMainFrame == true) {
-                    if (::offlineShellManager.isInitialized) {
+                    val failedUrl = request.url?.toString() ?: ""
+                    val isAlreadyLocalShell = failedUrl.startsWith(LOCAL_SHELL_INDEX_URL)
+                    if (::offlineShellManager.isInitialized && !isAlreadyLocalShell) {
                         mainFrameHadError = false
                         loadLocalOfflineShellGui(forceBuiltinOfflineGui = true)
                         return
                     }
                     mainFrameHadError = true
                     val desc = error?.description?.toString() ?: "Verbindung fehlgeschlagen"
-                    showErrorOverlay("TelePort konnte nicht geladen werden:\n$desc", allowAutoRetry = true)
+                    showErrorOverlay("TelePort konnte nicht geladen werden:\n$desc", allowAutoRetry = !isAlreadyLocalShell)
                 }
             }
 
             override fun onReceivedHttpError(view: WebView?, request: WebResourceRequest?, errorResponse: WebResourceResponse?) {
                 if (request?.isForMainFrame == true) {
                     val code = errorResponse?.statusCode ?: 0
-                    if (code >= 500 && ::offlineShellManager.isInitialized) {
+                    val failedUrl = request.url?.toString() ?: ""
+                    val isAlreadyLocalShell = failedUrl.startsWith(LOCAL_SHELL_INDEX_URL)
+                    if (code >= 500 && ::offlineShellManager.isInitialized && !isAlreadyLocalShell) {
                         mainFrameHadError = false
                         loadLocalOfflineShellGui(forceBuiltinOfflineGui = true)
                         return
                     }
                     if (code >= 400) {
                         mainFrameHadError = true
-                        val transientServerErr = (code >= 500 || code == 429)
+                        val transientServerErr = !isAlreadyLocalShell && (code >= 500 || code == 429)
                         showErrorOverlay(
                             "Server antwortete mit Fehler HTTP $code.\nBitte Verbindung oder Server-URL prüfen.",
                             allowAutoRetry = transientServerErr
@@ -1111,6 +1124,20 @@ class MainActivity : Activity() {
             override fun onPermissionRequest(request: PermissionRequest?) {
                 // Kamera/Mikrofon werden nicht benötigt und strikt verweigert
                 request?.deny()
+            }
+
+            override fun onConsoleMessage(consoleMessage: ConsoleMessage?): Boolean {
+                if (consoleMessage != null) {
+                    val msg = consoleMessage.message().orEmpty().take(300)
+                    val src = consoleMessage.sourceId().orEmpty().substringAfterLast('/').take(80)
+                    val line = consoleMessage.lineNumber()
+                    when (consoleMessage.messageLevel()) {
+                        ConsoleMessage.MessageLevel.ERROR -> android.util.Log.e("TelePortWeb", "$msg ($src:$line)")
+                        ConsoleMessage.MessageLevel.WARNING -> android.util.Log.w("TelePortWeb", "$msg ($src:$line)")
+                        else -> Unit
+                    }
+                }
+                return super.onConsoleMessage(consoleMessage)
             }
         }
     }
@@ -1173,6 +1200,7 @@ class MainActivity : Activity() {
 
         shellLoadJob?.cancel()
         shellLoadJob = activityScope.launch {
+            offlineShellManager.setForceBuiltinOfflineGui(false)
             // Strictly offload local shell index write (atomicWriteBytes + fos.fd.sync()) and Keystore keyring check to Dispatchers.IO
             val (pairingState, localCatalogCount) = withContext(Dispatchers.IO) {
                 offlineShellManager.ensureLocalShellIndexFile(
@@ -1254,6 +1282,7 @@ class MainActivity : Activity() {
 
         shellLoadJob?.cancel()
         shellLoadJob = activityScope.launch {
+            offlineShellManager.setForceBuiltinOfflineGui(forceBuiltinOfflineGui)
             withContext(Dispatchers.IO) {
                 offlineShellManager.ensureLocalShellIndexFile(
                     configuredServerOrigin = targetOrigin,
@@ -1529,6 +1558,19 @@ class MainActivity : Activity() {
         recheckBtn.requestFocus()
     }
 
+    internal fun isNativeRevocationCode(code: String?, deviceRevokedFlag: Boolean = false): Boolean {
+        if (deviceRevokedFlag) return true
+        return when (code?.trim()?.uppercase()) {
+            "DEVICE_REVOKED",
+            "DEVICE_ID_ALREADY_REVOKED",
+            "USER_REVOKED",
+            "DEVICE_OR_USER_REVOKED",
+            "USER_REVOKED_OR_INACTIVE",
+            "GUEST_PASS_OWNER_REVOKED" -> true
+            else -> false
+        }
+    }
+
     internal fun handleNativeDeviceRevoked(detail: String? = null) {
         // Stop all active background sync & polling jobs immediately
         deltaSyncJob?.cancel()
@@ -1540,9 +1582,24 @@ class MainActivity : Activity() {
         pendingClockSyncBootstrapJob = null
         pairingPollJob?.cancel()
         pairingPollJob = null
+        pendingPlaybackPayloadAfterTdlibAuth = null
+        PlaybackSessionBridgeService.clearPlaybackPayload(null)
         cancelScheduledAutoRetry()
         cachedPairedKeyringState = false
         cachedVipState = false
+        lanP2pDisposed = true
+        lanP2pServer?.stop()
+        lanP2pServer = null
+        runCatching {
+            val wm = androidx.work.WorkManager.getInstance(applicationContext)
+            wm.cancelAllWorkByTag("tp_tdlib_upload")
+            wm.cancelAllWorkByTag("tp_watch_progress")
+        }
+        runCatching {
+            sendBroadcast(
+                Intent(PlaybackSessionBridgeService.ACTION_DEVICE_REVOKED).setPackage(packageName)
+            )
+        }
 
         // Wipe local film keys & session from RAM and AndroidKeyStore off the Main-Thread
         activityScope.launch(Dispatchers.IO) {
@@ -1701,6 +1758,29 @@ class MainActivity : Activity() {
         retryBtn.requestFocus()
     }
 
+    internal fun triggerFullCatalogRepairSync() {
+        if (deltaSyncJob?.isActive == true) {
+            Toast.makeText(this, "Sync läuft bereits — bitte kurz warten.", Toast.LENGTH_SHORT).show()
+            return
+        }
+        Toast.makeText(this, "Starte Voll-Sync (Self-Heal) ab Revision 0 …", Toast.LENGTH_SHORT).show()
+        deltaSyncJob = activityScope.launch {
+            val myJob = coroutineContext[kotlinx.coroutines.Job]
+            try {
+                withContext(Dispatchers.IO) {
+                    runCatching { catalogDb.resetCatalogCursorForFullResync() }
+                }
+            } finally {
+                if (deltaSyncJob === myJob) {
+                    deltaSyncJob = null
+                }
+            }
+            if (!isFinishing && !isDestroyed) {
+                triggerBackgroundCatalogDeltaSync(showFeedbackOnError = true)
+            }
+        }
+    }
+
     internal fun triggerBackgroundCatalogDeltaSync(showFeedbackOnError: Boolean = false) {
         if (deltaSyncJob?.isActive == true) return
         deltaSyncJob = activityScope.launch {
@@ -1708,6 +1788,7 @@ class MainActivity : Activity() {
                 var lastRes: TeleportLocalCatalogDb.DeltaSyncResult? = null
                 var highestRotatedKv: Int? = null
                 var loops = 0
+                var lastJsCatalogNotifyMs = 0L
                 while (isActive && loops < 20) {
                     loops++
                     val res = catalogDb.runDeltaSync(
@@ -1720,9 +1801,13 @@ class MainActivity : Activity() {
                         highestRotatedKv = maxOf(highestRotatedKv ?: 0, res.rotatedToKeyVersion)
                     }
                     if (res.status == "synced") {
-                        evaluateJsOnTrustedOrigin(
-                            "if(typeof window.__tpOnCatalogSynced==='function'){window.__tpOnCatalogSynced(${res.totalCatalogCount});}"
-                        )
+                        val nowMs = System.currentTimeMillis()
+                        if (loops == 1 || !res.hasMore || (nowMs - lastJsCatalogNotifyMs) >= 5_000L) {
+                            lastJsCatalogNotifyMs = nowMs
+                            evaluateJsOnTrustedOrigin(
+                                "if(typeof window.__tpOnCatalogSynced==='function'){window.__tpOnCatalogSynced(${res.totalCatalogCount});}"
+                            )
+                        }
                     }
                     if (res.status == "synced" && res.hasMore) {
                         continue
@@ -1742,11 +1827,7 @@ class MainActivity : Activity() {
                 }
                 val errCodeUpper = finalRes.errorCode?.trim()?.uppercase()
                 if (finalRes.status == "error" && finalRes.httpStatusCode == 403 &&
-                    (errCodeUpper == "DEVICE_REVOKED" ||
-                        errCodeUpper == "USER_REVOKED" ||
-                        errCodeUpper == "DEVICE_OR_USER_REVOKED" ||
-                        errCodeUpper == "USER_REVOKED_OR_INACTIVE" ||
-                        errCodeUpper == "GUEST_PASS_OWNER_REVOKED")
+                    isNativeRevocationCode(finalRes.errorCode)
                 ) {
                     handleNativeDeviceRevoked(finalRes.errorMessage)
                     return@launch
@@ -1913,24 +1994,26 @@ class MainActivity : Activity() {
     }
 
     internal fun createStatusPillView(initialText: String, accentHex: String, onClick: () -> Unit): TextView {
+        val isTv = isTvPlatform()
         return TextView(this).apply {
             text = initialText
             setTextColor(Color.WHITE)
-            textSize = if (isTvPlatform()) 12.5f else 11.5f
+            textSize = if (isTv) 12.5f else 11f
             typeface = Typeface.DEFAULT_BOLD
             isSingleLine = true
             isFocusable = true
             isClickable = true
             gravity = Gravity.CENTER_VERTICAL
-            minimumHeight = dp(if (isTvPlatform()) 38 else 44)
-            minimumWidth = dp(44)
+            minimumHeight = dp(if (isTv) 38 else 36)
+            minimumWidth = dp(if (isTv) 44 else 36)
             background = createFocusCardDrawable(
                 fillHex = "#162033",
                 borderHex = accentHex,
                 cornerDp = 16,
                 strokeDp = 1
             )
-            setPadding(dp(11), dp(4), dp(11), dp(4))
+            val padH = dp(if (isTv) 11 else 8)
+            setPadding(padH, dp(4), padH, dp(4))
             setOnClickListener { onClick() }
         }
     }
@@ -1954,11 +2037,12 @@ class MainActivity : Activity() {
             gravity = Gravity.CENTER_VERTICAL
             setPadding(dp(10), dp(6), dp(10), dp(6))
         }
+        val isTv = isTvPlatform()
         val pillLp = {
             LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { rightMargin = dp(8) }
+            ).apply { rightMargin = dp(if (isTv) 8 else 5) }
         }
 
         statusProfilePill = createStatusPillView("🎬 Standard", "#38BDF8") {
@@ -1970,9 +2054,17 @@ class MainActivity : Activity() {
             visibility = View.GONE
         }
         statusServerPill = createStatusPillView("🟢 Status", "#34D399") {
+            if (HouseholdProfileStore.getActiveProfile(this).isGuest) {
+                Toast.makeText(this, "Gast-Profil: Status-Einstellungen gesperrt.", Toast.LENGTH_SHORT).show()
+                return@createStatusPillView
+            }
             openNativeStatusAmpelDialog()
         }
         statusTdlibPill = createStatusPillView("⚪ TDLib", "#64748B") {
+            if (HouseholdProfileStore.getActiveProfile(this).isGuest) {
+                Toast.makeText(this, "Gast-Profil: TDLib-Setup gesperrt.", Toast.LENGTH_SHORT).show()
+                return@createStatusPillView
+            }
             showNativeTdlibQrOverlay()
         }
         statusUploadPill = createStatusPillView("⬆️ Upload", "#FB7185") {
@@ -1981,7 +2073,13 @@ class MainActivity : Activity() {
             visibility = View.GONE
         }
         statusMenuPill = createStatusPillView("☰ Menü", "#0EA5E9") {
+            if (HouseholdProfileStore.getActiveProfile(this).isGuest) {
+                Toast.makeText(this, "Gast-Profil: Menü gesperrt.", Toast.LENGTH_SHORT).show()
+                return@createStatusPillView
+            }
             openNativeOptionsDialog()
+        }.apply {
+            gravity = Gravity.CENTER
         }
 
         val barPills = listOf(statusProfilePill, statusVipPill, statusServerPill, statusTdlibPill, statusUploadPill, statusMenuPill)
@@ -2058,28 +2156,52 @@ class MainActivity : Activity() {
         if (!::statusBarContainer.isInitialized || isFinishing || isDestroyed) return
         val activeProfile = runCatching { HouseholdProfileStore.getActiveProfile(this) }.getOrNull()
         val pinUnlocked = runCatching { HouseholdProfileStore.isActivePinUnlocked(this) }.getOrDefault(false)
+        val isTv = isTvPlatform()
         if (activeProfile != null) {
             lastPlayedProfileId = activeProfile.id
             val lockIcon = when {
-                activeProfile.isGuest -> " (Gast)"
+                activeProfile.isGuest -> if (isTv) " (Gast)" else " Gast"
                 activeProfile.hasPin && pinUnlocked -> " 🔓"
                 activeProfile.hasPin -> " 🔒"
                 else -> ""
             }
-            statusProfilePill.text = "${activeProfile.avatarEmoji} ${activeProfile.name} · FSK ${activeProfile.maxFskAge}$lockIcon"
+            statusProfilePill.text = if (isTv) {
+                "${activeProfile.avatarEmoji} ${activeProfile.name} · FSK ${activeProfile.maxFskAge}$lockIcon"
+            } else {
+                val shortName = activeProfile.name
+                    .replace(" (Admin)", "")
+                    .trim()
+                    .take(10)
+                    .ifEmpty { "Profil" }
+                "${activeProfile.avatarEmoji} $shortName · ${activeProfile.maxFskAge}$lockIcon"
+            }
         }
 
         val isOfflineOrigin = configuredServerOrigin == null || ServerConfigStore.isOfflineOrigin(configuredServerOrigin)
-        statusServerPill.text = if (isOfflineOrigin) "🟡 Offline-GUI" else "🟢 Server aktiv"
+        statusServerPill.text = if (isTv) {
+            if (isOfflineOrigin) "🟡 Offline-GUI" else "🟢 Server aktiv"
+        } else {
+            if (isOfflineOrigin) "🟡 Offline" else "🟢 Online"
+        }
 
         val tdReady = isTdlibSessionReady
         val tdState = TelePortApplication.tdLibManager(this).authUiState.value
-        statusTdlibPill.text = when {
-            tdReady -> "⚡ TDLib Bereit"
-            tdState is TdLibManager.AuthUiState.WaitingForApiCredentials -> "🔑 BYO-API nötig"
-            tdState is TdLibManager.AuthUiState.WaitQrCode -> "📷 QR scannen"
-            else -> "⚪ TDLib Login"
+        statusTdlibPill.text = if (isTv) {
+            when {
+                tdReady -> "⚡ TDLib Bereit"
+                tdState is TdLibManager.AuthUiState.WaitingForApiCredentials -> "🔑 BYO-API nötig"
+                tdState is TdLibManager.AuthUiState.WaitQrCode -> "📷 QR scannen"
+                else -> "⚪ TDLib Login"
+            }
+        } else {
+            when {
+                tdReady -> "⚡ TDLib"
+                tdState is TdLibManager.AuthUiState.WaitingForApiCredentials -> "🔑 API"
+                tdState is TdLibManager.AuthUiState.WaitQrCode -> "📷 QR"
+                else -> "⚪ Login"
+            }
         }
+        statusMenuPill.text = if (isTv) "☰ Menü" else "☰"
 
         val showVipBadge = cachedVipState || cachedPairedKeyringState == true
         statusVipPill.visibility = if (showVipBadge) View.VISIBLE else View.GONE
@@ -2217,7 +2339,27 @@ class MainActivity : Activity() {
                 TeleportCryptoV2.requireValidContractId(preferredSourceId, "source_id")
             }
 
-            val profileId = parsed.optString("profile_id", "default").trim().ifEmpty { "default" }
+            val activeProfile = HouseholdProfileStore.getActiveProfile(this)
+            val profileId = activeProfile.id
+            val pinUnlockedNow = HouseholdProfileStore.isActivePinUnlocked(this)
+            val payloadFskAge = if (parsed.has("fsk_age") && !parsed.isNull("fsk_age")) {
+                parsed.optInt("fsk_age", -1).takeIf { it in 0..18 }
+            } else {
+                null
+            }
+            if (payloadFskAge != null && !HouseholdProfileStore.isContentAllowed(
+                    fskAge = payloadFskAge,
+                    profile = activeProfile,
+                    isPinTemporarilyUnlocked = pinUnlockedNow
+                )
+            ) {
+                Toast.makeText(
+                    this,
+                    "FSK $payloadFskAge ist für Profil «${activeProfile.name}» (max. FSK ${activeProfile.maxFskAge}) gesperrt.",
+                    Toast.LENGTH_LONG
+                ).show()
+                return
+            }
             val season = parsed.optInt("season", 0).coerceAtLeast(0)
             val episode = parsed.optInt("episode", 0).coerceAtLeast(0)
             val title = parsed.optString("title", "").trim()
@@ -2235,6 +2377,9 @@ class MainActivity : Activity() {
                 put("episode_title", episodeTitle)
                 put("resume_position_sec", resumePositionSec)
                 put("start_from_beginning", startFromBeginning)
+                if (payloadFskAge != null) {
+                    put("fsk_age", payloadFskAge)
+                }
                 if (preferredSourceId.isNotEmpty()) {
                     put("preferred_source_id", preferredSourceId)
                 }
@@ -2255,6 +2400,31 @@ class MainActivity : Activity() {
             }
 
             activityScope.launch(Dispatchers.IO) {
+                val dbFskAge = try { catalogDb.resolveMediaFskAge(mediaId) } catch (_: Exception) { null }
+                val effectiveFsk = listOfNotNull(payloadFskAge, dbFskAge).maxOrNull()
+                val blockedByFsk = if (effectiveFsk != null) {
+                    !HouseholdProfileStore.isContentAllowed(
+                        fskAge = effectiveFsk,
+                        profile = activeProfile,
+                        isPinTemporarilyUnlocked = HouseholdProfileStore.isActivePinUnlocked(this@MainActivity)
+                    )
+                } else {
+                    (activeProfile.isGuest || activeProfile.maxFskAge < 18) &&
+                        !HouseholdProfileStore.isActivePinUnlocked(this@MainActivity)
+                }
+                if (blockedByFsk) {
+                    withContext(Dispatchers.Main) {
+                        if (!isFinishing && !isDestroyed) {
+                            val msg = if (effectiveFsk != null) {
+                                "FSK $effectiveFsk ist für Profil «${activeProfile.name}» (max. FSK ${activeProfile.maxFskAge}) gesperrt."
+                            } else {
+                                "Altersfreigabe unbekannt – für Profil «${activeProfile.name}» (max. FSK ${activeProfile.maxFskAge}) gesperrt."
+                            }
+                            Toast.makeText(this@MainActivity, msg, Toast.LENGTH_LONG).show()
+                        }
+                    }
+                    return@launch
+                }
                 val outcome = resolveNativePlaybackSourcesOutcome(
                     mediaId = mediaId,
                     profileId = profileId,
@@ -2444,13 +2614,8 @@ class MainActivity : Activity() {
 
                     if (!resp.isSuccessful) {
                         val errCode = TeleportErrorTranslator.extractErrorCode(resp.bodyText, parsedJson)
-                        if (
-                            resp.statusCode == 403 && (
-                                errCode == "DEVICE_REVOKED" ||
-                                    errCode == "USER_REVOKED" ||
-                                    errCode == "DEVICE_OR_USER_REVOKED" ||
-                                    parsedJson?.optBoolean("device_revoked", false) == true
-                                )
+                        if (resp.statusCode == 403 &&
+                            isNativeRevocationCode(errCode, parsedJson?.optBoolean("device_revoked", false) == true)
                         ) {
                             return NativePlaybackResolveOutcome(
                                 deviceRevoked = true,
@@ -2565,13 +2730,7 @@ class MainActivity : Activity() {
                     }
                 } catch (apiErr: TeleportWorkerApiException) {
                     val errCode = apiErr.errorCode?.trim()?.uppercase()
-                    if (
-                        apiErr.statusCode == 403 && (
-                            errCode == "DEVICE_REVOKED" ||
-                                errCode == "USER_REVOKED" ||
-                                errCode == "DEVICE_OR_USER_REVOKED"
-                            )
-                    ) {
+                    if (apiErr.statusCode == 403 && isNativeRevocationCode(errCode)) {
                         return NativePlaybackResolveOutcome(
                             deviceRevoked = true,
                             errorMessage = apiErr.message
@@ -2705,6 +2864,10 @@ class MainActivity : Activity() {
 
         if (event.action == KeyEvent.ACTION_DOWN) {
             if (code == KeyEvent.KEYCODE_MENU) {
+                if (HouseholdProfileStore.getActiveProfile(this).isGuest) {
+                    Toast.makeText(this, "Gast-Profil: Menü gesperrt.", Toast.LENGTH_SHORT).show()
+                    return true
+                }
                 openNativeOptionsDialog()
                 return true
             }
@@ -2897,7 +3060,8 @@ class MainActivity : Activity() {
             evaluateJsOnTrustedOrigin("window.__restoreLastFocus&&window.__restoreLastFocus();")
             if (wasReturningFromPlayer) {
                 activityScope.launch(Dispatchers.IO) {
-                    kotlinx.coroutines.delay(400L)
+                    // TdLibManager coordinates cross-process release of tdlib_db via FileLock.
+                    kotlinx.coroutines.delay(50L)
                     TelePortApplication.tdLibManager(this@MainActivity).ensureStartedAsync(configuredServerOrigin)
                 }
             }
@@ -3006,6 +3170,7 @@ class MainActivity : Activity() {
             backInvokedCallback = null
         }
         stopLanQrSetupServer()
+        lanP2pDisposed = true
         lanP2pServer?.stop()
         lanP2pServer = null
         uploadDialogProgressBar = null
@@ -3142,6 +3307,9 @@ class MainActivity : Activity() {
         @JavascriptInterface
         fun setCustomTgApiCredentials(apiId: String?, apiHash: String?): String {
             if (!isTrustedBridgeOrigin()) return "{}"
+            if (HouseholdProfileStore.getActiveProfile(this@MainActivity).isGuest) {
+                return JSONObject().put("ok", false).put("error", "Im Gast-Modus gesperrt.").toString()
+            }
             if (!keystoreVault.isClockSyncedForKeystore()) {
                 scheduleClockSyncBootstrapRetry()
                 return clockNotSyncedBridgeJson()
@@ -3206,6 +3374,9 @@ class MainActivity : Activity() {
         @JavascriptInterface
         fun clearCustomTgApiCredentials(): String {
             if (!isTrustedBridgeOrigin()) return "{}"
+            if (HouseholdProfileStore.getActiveProfile(this@MainActivity).isGuest) {
+                return JSONObject().put("ok", false).put("error", "Im Gast-Modus gesperrt.").toString()
+            }
             if (!keystoreVault.isClockSyncedForKeystore()) {
                 scheduleClockSyncBootstrapRetry()
                 return clockNotSyncedBridgeJson()
@@ -3286,6 +3457,7 @@ class MainActivity : Activity() {
         @JavascriptInterface
         fun openNativeSasPairingOverlay() {
             if (!isTrustedBridgeOrigin()) return
+            if (HouseholdProfileStore.getActiveProfile(this@MainActivity).isGuest) return
             mainHandler.post {
                 if (isFinishing || isDestroyed) return@post
                 showNativeSasPairingOverlay(autoAdvanceToTdlibQr = true)
@@ -3298,6 +3470,7 @@ class MainActivity : Activity() {
         @JavascriptInterface
         fun openNativeInviteCodeDialog() {
             if (!isTrustedBridgeOrigin() || isTvPlatform()) return
+            if (HouseholdProfileStore.getActiveProfile(this@MainActivity).isGuest) return
             mainHandler.post {
                 if (isFinishing || isDestroyed) return@post
                 showNativeInviteCodeDialog(preferredOrigin = configuredServerOrigin)
@@ -3310,6 +3483,7 @@ class MainActivity : Activity() {
         @JavascriptInterface
         fun openNativeApprovePairingDialog() {
             if (!isTrustedBridgeOrigin() || isTvPlatform()) return
+            if (HouseholdProfileStore.getActiveProfile(this@MainActivity).isGuest) return
             mainHandler.post {
                 if (isFinishing || isDestroyed) return@post
                 showNativeApprovePairingDialog(preferredOrigin = configuredServerOrigin)
@@ -3319,6 +3493,7 @@ class MainActivity : Activity() {
         @JavascriptInterface
         fun openNativeApprovePairingDialogWithLink(initialPairingLink: String?) {
             if (!isTrustedBridgeOrigin() || isTvPlatform()) return
+            if (HouseholdProfileStore.getActiveProfile(this@MainActivity).isGuest) return
             val safeLink = initialPairingLink?.trim()?.takeIf { it.isNotEmpty() && it.length <= 2048 }
             mainHandler.post {
                 if (isFinishing || isDestroyed) return@post
@@ -3335,6 +3510,7 @@ class MainActivity : Activity() {
         @JavascriptInterface
         fun openNativeTdlibQrLogin() {
             if (!isTrustedBridgeOrigin()) return
+            if (HouseholdProfileStore.getActiveProfile(this@MainActivity).isGuest) return
             mainHandler.post {
                 if (isFinishing || isDestroyed) return@post
                 showNativeTdlibQrOverlay()
@@ -3347,6 +3523,7 @@ class MainActivity : Activity() {
         @JavascriptInterface
         fun openAdminUploaderDialog() {
             if (!isTrustedBridgeOrigin()) return
+            if (HouseholdProfileStore.getActiveProfile(this@MainActivity).isGuest) return
             mainHandler.post {
                 if (isFinishing || isDestroyed) return@post
                 openNativeAdminUploaderAndVaultDialog()
@@ -3360,6 +3537,9 @@ class MainActivity : Activity() {
         @JavascriptInterface
         fun getAdminUploaderStatusJson(): String {
             if (!isTrustedBridgeOrigin()) return "{}"
+            if (HouseholdProfileStore.getActiveProfile(this@MainActivity).isGuest) {
+                return JSONObject().put("ok", false).put("error", "Im Gast-Modus gesperrt.").toString()
+            }
             if (!keystoreVault.isClockSyncedForKeystore()) {
                 scheduleClockSyncBootstrapRetry()
                 return clockNotSyncedBridgeJson()
@@ -3404,6 +3584,7 @@ class MainActivity : Activity() {
         @JavascriptInterface
         fun lockAdminVault(): Boolean {
             if (!isTrustedBridgeOrigin()) return false
+            if (HouseholdProfileStore.getActiveProfile(this@MainActivity).isGuest) return false
             TdLibSinglePassUploader.AdminLocalPassphraseVault.lockAndZeroize()
             return true
         }
@@ -3411,6 +3592,7 @@ class MainActivity : Activity() {
         @JavascriptInterface
         fun setUploadWifiOnly(wifiOnly: Boolean): Boolean {
             if (!isTrustedBridgeOrigin()) return false
+            if (HouseholdProfileStore.getActiveProfile(this@MainActivity).isGuest) return false
             TdLibUploadWorker.setWifiOnlyRequired(this@MainActivity, wifiOnly)
             return TdLibUploadWorker.isWifiOnlyRequired(this@MainActivity)
         }
@@ -3418,6 +3600,7 @@ class MainActivity : Activity() {
         @JavascriptInterface
         fun setUploadRateLimitKbps(kbps: Int): Int {
             if (!isTrustedBridgeOrigin()) return 0
+            if (HouseholdProfileStore.getActiveProfile(this@MainActivity).isGuest) return 0
             TdLibUploadWorker.setUploadRateLimitKbps(this@MainActivity, kbps.coerceAtLeast(0))
             return TdLibUploadWorker.getUploadRateLimitKbps(this@MainActivity)
         }
@@ -3425,6 +3608,7 @@ class MainActivity : Activity() {
         @JavascriptInterface
         fun pickSafVideoForModeA() {
             if (!isTrustedBridgeOrigin()) return
+            if (HouseholdProfileStore.getActiveProfile(this@MainActivity).isGuest) return
             mainHandler.post {
                 if (isFinishing || isDestroyed) return@post
                 launchSafVideoDocumentPicker()
@@ -3437,6 +3621,9 @@ class MainActivity : Activity() {
         @JavascriptInterface
         fun startModeASafUpload(specJson: String?): String {
             if (!isTrustedBridgeOrigin()) return "{}"
+            if (HouseholdProfileStore.getActiveProfile(this@MainActivity).isGuest) {
+                return JSONObject().put("ok", false).put("error", "Im Gast-Modus gesperrt.").toString()
+            }
             return try {
                 val rawSpec = (specJson ?: "{}").trim()
                 if (rawSpec.length > 256 * 1024) {
@@ -3484,7 +3671,7 @@ class MainActivity : Activity() {
                     ?: JSONObject().put("tmdb_id", tmdbId).put("media_type", mediaType).toString()
                 val jobId = spec.optString("job_id", "").trim()
                     .ifEmpty { "saf_${mediaType}_${tmdbId}_s${season}e${episode}_${System.currentTimeMillis()}" }
-                if (jobId.length > 128 || jobId.contains("..") || jobId.contains('/') || jobId.contains('\\')) {
+                if (!Regex("^[A-Za-z0-9._-]{1,128}$").matches(jobId) || jobId.contains("..")) {
                     return JSONObject().put("ok", false).put("error", "Ungültige job_id.").toString()
                 }
                 val wifiOnly = spec.optBoolean("wifi_only", TdLibUploadWorker.isWifiOnlyRequired(this@MainActivity))
@@ -3533,6 +3720,9 @@ class MainActivity : Activity() {
         @JavascriptInterface
         fun startModeBMirrorUpload(specJson: String?): String {
             if (!isTrustedBridgeOrigin()) return "{}"
+            if (HouseholdProfileStore.getActiveProfile(this@MainActivity).isGuest) {
+                return JSONObject().put("ok", false).put("error", "Im Gast-Modus gesperrt.").toString()
+            }
             return try {
                 val rawSpec = (specJson ?: "{}").trim()
                 if (rawSpec.length > 256 * 1024) {
@@ -3588,6 +3778,9 @@ class MainActivity : Activity() {
         @JavascriptInterface
         fun resumeUploadCheckpoint(jobId: String?): String {
             if (!isTrustedBridgeOrigin()) return "{}"
+            if (HouseholdProfileStore.getActiveProfile(this@MainActivity).isGuest) {
+                return JSONObject().put("ok", false).put("error", "Im Gast-Modus gesperrt.").toString()
+            }
             val id = (jobId ?: "").trim()
             if (id.isEmpty() || id.length > 128 || id.contains("..") || id.contains('/') || id.contains('\\')) {
                 return JSONObject().put("ok", false).put("error", "Ungültige job_id").toString()
@@ -3666,6 +3859,9 @@ class MainActivity : Activity() {
         fun submitEncryptedWish(title: String?, mediaType: String?): String {
             if (!isTrustedBridgeOrigin()) {
                 return JSONObject().put("ok", false).put("error", "UNTRUSTED_ORIGIN").toString()
+            }
+            if (HouseholdProfileStore.getActiveProfile(this@MainActivity).isGuest) {
+                return JSONObject().put("ok", false).put("error", "GUEST_MODE_RESTRICTED").toString()
             }
             if (!keystoreVault.isClockSyncedForKeystore()) {
                 scheduleClockSyncBootstrapRetry()
@@ -3800,6 +3996,40 @@ class MainActivity : Activity() {
         }
 
         @JavascriptInterface
+        fun getLocalCatalogSortedPage(mediaType: String?, sortMode: String?, limit: Int, offset: Int): String {
+            if (!isTrustedBridgeOrigin()) return "[]"
+            if (!keystoreVault.isClockSyncedForKeystore()) {
+                scheduleClockSyncBootstrapRetry()
+                return "[]"
+            }
+            return try {
+                catalogDb.getCatalogPageSortedJson(mediaType, sortMode, limit, offset)
+            } catch (_clockErr: TeleportKeystoreVault.Companion.ClockNotSyncedException) {
+                scheduleClockSyncBootstrapRetry()
+                "[]"
+            } catch (_e: Exception) {
+                JSONArray().toString()
+            }
+        }
+
+        @JavascriptInterface
+        fun getLocalCatalogCount(mediaType: String?): Int {
+            if (!isTrustedBridgeOrigin()) return 0
+            if (!keystoreVault.isClockSyncedForKeystore()) {
+                scheduleClockSyncBootstrapRetry()
+                return 0
+            }
+            return try {
+                catalogDb.getCatalogCountByType(mediaType)
+            } catch (_clockErr: TeleportKeystoreVault.Companion.ClockNotSyncedException) {
+                scheduleClockSyncBootstrapRetry()
+                0
+            } catch (_e: Exception) {
+                0
+            }
+        }
+
+        @JavascriptInterface
         fun getLocalMediaDetail(mediaId: String?): String {
             if (!isTrustedBridgeOrigin()) return "{}"
             if (!keystoreVault.isClockSyncedForKeystore()) {
@@ -3844,7 +4074,11 @@ class MainActivity : Activity() {
         @JavascriptInterface
         fun openServerSettings() {
             if (!isTrustedBridgeOrigin()) return
-            mainHandler.post { openNativeOptionsDialog() }
+            if (HouseholdProfileStore.getActiveProfile(this@MainActivity).isGuest) return
+            mainHandler.post {
+                if (isFinishing || isDestroyed) return@post
+                openNativeOptionsDialog()
+            }
         }
 
         @JavascriptInterface
@@ -3873,7 +4107,10 @@ class MainActivity : Activity() {
             }
             val parsedHost = try { (Uri.parse(target).host ?: "").lowercase() } catch (_e: Exception) { "" }
             val isTg = target.startsWith("tg://", ignoreCase = true) || parsedHost == "t.me" || parsedHost.endsWith(".t.me")
-            mainHandler.post { openSafeExternalIntent(target, isTelegram = isTg, isOtpAuth = isOtpAuth) }
+            mainHandler.post {
+                if (isFinishing || isDestroyed) return@post
+                openSafeExternalIntent(target, isTelegram = isTg, isOtpAuth = isOtpAuth)
+            }
         }
 
         @JavascriptInterface
@@ -3889,6 +4126,7 @@ class MainActivity : Activity() {
         @JavascriptInterface
         fun addKeepAliveSlot(slotId: String?, label: String?): Boolean {
             if (!isTrustedBridgeOrigin()) return false
+            if (HouseholdProfileStore.getActiveProfile(this@MainActivity).isGuest) return false
             val id = (slotId ?: "").trim()
             if (id.isEmpty()) return false
             return try {
@@ -3902,6 +4140,7 @@ class MainActivity : Activity() {
         @JavascriptInterface
         fun removeKeepAliveSlot(slotId: String?): Boolean {
             if (!isTrustedBridgeOrigin()) return false
+            if (HouseholdProfileStore.getActiveProfile(this@MainActivity).isGuest) return false
             val id = (slotId ?: "").trim()
             if (id.isEmpty()) return false
             return try {
@@ -3925,13 +4164,20 @@ class MainActivity : Activity() {
         @JavascriptInterface
         fun openProfilesDialog() {
             if (!isTrustedBridgeOrigin()) return
-            mainHandler.post { openNativeProfilesAndFskDialog() }
+            mainHandler.post {
+                if (isFinishing || isDestroyed) return@post
+                openNativeProfilesAndFskDialog()
+            }
         }
 
         @JavascriptInterface
         fun openUploadCenterDialog() {
             if (!isTrustedBridgeOrigin()) return
-            mainHandler.post { openNativeAdminUploaderAndVaultDialog() }
+            if (HouseholdProfileStore.getActiveProfile(this@MainActivity).isGuest) return
+            mainHandler.post {
+                if (isFinishing || isDestroyed) return@post
+                openNativeAdminUploaderAndVaultDialog()
+            }
         }
 
         @JavascriptInterface
@@ -3947,6 +4193,7 @@ class MainActivity : Activity() {
         fun setStatusBarVisible(visible: Boolean) {
             if (!isTrustedBridgeOrigin()) return
             mainHandler.post {
+                if (isFinishing || isDestroyed) return@post
                 statusBarUserHidden = !visible
                 updateStatusBarVisibility()
             }

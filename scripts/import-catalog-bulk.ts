@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import readline from 'node:readline';
 import { fileURLToPath } from 'node:url';
@@ -133,11 +134,269 @@ interface NormalizedBatchItem {
 const CONTRACT_ID_RE = /^[a-zA-Z0-9_-]{1,64}$/;
 const B64U_STRICT_RE = /^[A-Za-z0-9_-]+$/;
 const LEGACY_SERIES_ID_RE = /^s_([0-9]+)$/;
-const DEFAULT_OUT_DIR = '/tmp/teleport-import/chunks';
-const DEFAULT_ID_MAP_OUT = '/tmp/teleport-import/id-mapping.ndjson';
 const HARD_MAX_ROWS_PER_CHUNK = 500;
 const HARD_MAX_CHUNK_BYTES = 10_000_000; // 10 MB hard ceiling for D1 remote file upload
 const DEFAULT_MAX_CHUNK_BYTES = 9_500_000;
+
+// ============================================================================
+// 0. Private Directory & File Hardening (CWE-377 / CWE-732)
+// ============================================================================
+
+/**
+ * Resolves the user-private base directory shared with Setup Studio (Flatpak `--filesystem=home`):
+ * `$XDG_STATE_HOME/teleport-import` (if absolute) -> `~/.local/state/teleport-import`
+ * -> `<tmpdir>/teleport-import-<uid>` fallback.
+ */
+export function getDefaultImportBaseDir(): string {
+  const xdgStateHome = (process.env.XDG_STATE_HOME ?? '').trim();
+  if (xdgStateHome && !xdgStateHome.includes('\0') && path.isAbsolute(xdgStateHome)) {
+    return path.join(xdgStateHome, 'teleport-import');
+  }
+  const homeDir = (os.homedir() ?? '').trim();
+  if (homeDir && path.isAbsolute(homeDir)) {
+    return path.join(homeDir, '.local', 'state', 'teleport-import');
+  }
+  const uid = typeof process.getuid === 'function' ? process.getuid() : 'user';
+  return path.join(os.tmpdir(), `teleport-import-${uid}`);
+}
+
+export function getDefaultOutDir(): string {
+  return path.join(getDefaultImportBaseDir(), 'chunks');
+}
+
+export function getDefaultIdMapOut(): string {
+  return path.join(getDefaultImportBaseDir(), 'id-mapping.ndjson');
+}
+
+export const DEFAULT_OUT_DIR = getDefaultOutDir();
+export const DEFAULT_ID_MAP_OUT = getDefaultIdMapOut();
+
+function isSameOrChildPath(candidate: string, base: string): boolean {
+  const rel = path.relative(path.resolve(base), path.resolve(candidate));
+  return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
+}
+
+function createExclusiveTempPath(targetPath: string, suffix = 'tmp'): string {
+  const resolved = path.resolve(targetPath);
+  const dir = path.dirname(resolved);
+  const base = path.basename(resolved);
+  return path.join(dir, `.${base}.${suffix}.${process.pid}.${crypto.randomBytes(8).toString('hex')}`);
+}
+
+/**
+ * Validates an existing directory (no symlinks, regular directory, owned by current user).
+ * When `enforceMode0700` is true, also creates missing segments with `0o700` and tightens
+ * the target directory's permissions to `0o700` via an `O_DIRECTORY | O_NOFOLLOW` descriptor.
+ */
+export function validatePrivateDir(
+  dirPath: string,
+  label = 'dir',
+  options: { enforceMode0700?: boolean; createIfMissing?: boolean; skipChmodIfHome?: boolean } = {}
+): string {
+  const enforceMode0700 = options.enforceMode0700 ?? true;
+  const createIfMissing = options.createIfMissing ?? true;
+  const skipChmodIfHome = options.skipChmodIfHome ?? false;
+  const resolvedDir = path.resolve(dirPath);
+  const currentUid = typeof process.getuid === 'function' ? process.getuid() : null;
+  const baseDir = path.resolve(getDefaultImportBaseDir());
+  const isHomeDir = (() => {
+    const h = (os.homedir() ?? '').trim();
+    return Boolean(h) && path.isAbsolute(h) && resolvedDir === path.resolve(h);
+  })();
+
+  if (resolvedDir !== baseDir && isSameOrChildPath(resolvedDir, baseDir)) {
+    validatePrivateDir(baseDir, 'importBaseDir', { enforceMode0700, createIfMissing });
+  }
+
+  let exists = false;
+  try {
+    const st = fs.lstatSync(resolvedDir);
+    if (st.isSymbolicLink()) {
+      throw new Error(`PRIVATE_DIR_SYMLINK_FORBIDDEN (${label}): '${resolvedDir}' must not be a symlink`);
+    }
+    if (!st.isDirectory()) {
+      throw new Error(`PRIVATE_DIR_NOT_A_DIRECTORY (${label}): '${resolvedDir}' must be a directory`);
+    }
+    if (currentUid !== null && st.uid !== currentUid) {
+      throw new Error(
+        `PRIVATE_DIR_WRONG_OWNER (${label}): '${resolvedDir}' is owned by uid ${st.uid}, expected ${currentUid}`
+      );
+    }
+    exists = true;
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== 'ENOENT') {
+      throw err;
+    }
+  }
+
+  if (!exists) {
+    if (!createIfMissing) {
+      throw new Error(`PRIVATE_DIR_NOT_FOUND (${label}): '${resolvedDir}'`);
+    }
+    const missingSegments: string[] = [];
+    let cursor = resolvedDir;
+    while (true) {
+      missingSegments.push(cursor);
+      const parent = path.dirname(cursor);
+      if (parent === cursor) break;
+      try {
+        fs.lstatSync(parent);
+        break;
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== 'ENOENT') {
+          throw err;
+        }
+        cursor = parent;
+      }
+    }
+    for (let i = missingSegments.length - 1; i >= 0; i--) {
+      const seg = missingSegments[i];
+      try {
+        fs.mkdirSync(seg, { mode: 0o700 });
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== 'EEXIST') {
+          throw err;
+        }
+      }
+      const segFlags = fs.constants.O_RDONLY | (fs.constants.O_DIRECTORY ?? 0) | (fs.constants.O_NOFOLLOW ?? 0);
+      let segFd: number | null = null;
+      try {
+        segFd = fs.openSync(seg, segFlags);
+        const segStat = fs.fstatSync(segFd);
+        if (!segStat.isDirectory()) {
+          throw new Error(`PRIVATE_DIR_NOT_A_DIRECTORY (${label}): '${seg}' must be a directory`);
+        }
+        if (currentUid !== null && segStat.uid !== currentUid) {
+          throw new Error(
+            `PRIVATE_DIR_WRONG_OWNER (${label}): '${seg}' is owned by uid ${segStat.uid}, expected ${currentUid}`
+          );
+        }
+        if (enforceMode0700 && (segStat.mode & 0o777) !== 0o700) {
+          fs.fchmodSync(segFd, 0o700);
+        }
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code === 'ELOOP') {
+          throw new Error(`PRIVATE_DIR_SYMLINK_FORBIDDEN (${label}): '${seg}' must not be a symlink`);
+        }
+        throw err;
+      } finally {
+        if (segFd !== null) {
+          fs.closeSync(segFd);
+        }
+      }
+    }
+    return resolvedDir;
+  }
+
+  const openFlags = fs.constants.O_RDONLY | (fs.constants.O_DIRECTORY ?? 0) | (fs.constants.O_NOFOLLOW ?? 0);
+  let fd: number | null = null;
+  try {
+    fd = fs.openSync(resolvedDir, openFlags);
+    const fstat = fs.fstatSync(fd);
+    if (!fstat.isDirectory()) {
+      throw new Error(`PRIVATE_DIR_NOT_A_DIRECTORY (${label}): '${resolvedDir}' must be a directory`);
+    }
+    if (currentUid !== null && fstat.uid !== currentUid) {
+      throw new Error(
+        `PRIVATE_DIR_WRONG_OWNER (${label}): '${resolvedDir}' is owned by uid ${fstat.uid}, expected ${currentUid}`
+      );
+    }
+    if (enforceMode0700 && !(skipChmodIfHome && isHomeDir) && (fstat.mode & 0o777) !== 0o700) {
+      fs.fchmodSync(fd, 0o700);
+    }
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ELOOP') {
+      throw new Error(`PRIVATE_DIR_SYMLINK_FORBIDDEN (${label}): '${resolvedDir}' must not be a symlink`);
+    }
+    throw err;
+  } finally {
+    if (fd !== null) {
+      fs.closeSync(fd);
+    }
+  }
+
+  return resolvedDir;
+}
+
+export function ensurePrivateDir0700(
+  dirPath: string,
+  label = 'dir',
+  options: { skipChmodIfHome?: boolean } = {}
+): string {
+  return validatePrivateDir(dirPath, label, {
+    enforceMode0700: true,
+    createIfMissing: true,
+    skipChmodIfHome: options.skipChmodIfHome,
+  });
+}
+
+export function assertNotSymlinkOrForeignFile(filePath: string, label = 'file'): void {
+  const resolved = path.resolve(filePath);
+  let st: fs.Stats;
+  try {
+    st = fs.lstatSync(resolved);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
+      return;
+    }
+    throw err;
+  }
+  if (st.isSymbolicLink()) {
+    throw new Error(`PRIVATE_FILE_SYMLINK_FORBIDDEN (${label}): '${resolved}' must not be a symlink`);
+  }
+  if (!st.isFile()) {
+    throw new Error(`PRIVATE_FILE_NOT_A_FILE (${label}): '${resolved}' must be a regular file`);
+  }
+  const currentUid = typeof process.getuid === 'function' ? process.getuid() : null;
+  if (currentUid !== null && st.uid !== currentUid) {
+    throw new Error(
+      `PRIVATE_FILE_WRONG_OWNER (${label}): '${resolved}' is owned by uid ${st.uid}, expected ${currentUid}`
+    );
+  }
+}
+
+export function writeExclusiveFile0600(filePath: string, content: string): void {
+  const resolved = path.resolve(filePath);
+  const flags =
+    fs.constants.O_WRONLY |
+    fs.constants.O_CREAT |
+    fs.constants.O_EXCL |
+    (fs.constants.O_NOFOLLOW ?? 0);
+  let fd: number | null = null;
+  try {
+    fd = fs.openSync(resolved, flags, 0o600);
+    fs.writeFileSync(fd, content, { encoding: 'utf8' });
+    fs.fchmodSync(fd, 0o600);
+    fs.closeSync(fd);
+    fd = null;
+  } catch (err) {
+    if (fd !== null) {
+      try {
+        fs.closeSync(fd);
+      } catch {}
+      try {
+        fs.unlinkSync(resolved);
+      } catch {}
+    }
+    throw err;
+  }
+}
+
+export function writePrivateFileAtomic0600(filePath: string, content: string, label = 'file'): void {
+  const resolved = path.resolve(filePath);
+  ensurePrivateDir0700(path.dirname(resolved), `${label}Dir`, { skipChmodIfHome: true });
+  assertNotSymlinkOrForeignFile(resolved, label);
+  const tmpPath = createExclusiveTempPath(resolved, 'tmp');
+  try {
+    writeExclusiveFile0600(tmpPath, content);
+    fs.renameSync(tmpPath, resolved);
+  } catch (err) {
+    try {
+      fs.unlinkSync(tmpPath);
+    } catch {}
+    throw err;
+  }
+}
 
 // ============================================================================
 // 1. Key Parsing & Zeroization (§4.1)
@@ -424,9 +683,8 @@ export class MediaIdSanitizer {
   }
 
   writeMappingFile(filePath: string): void {
-    fs.mkdirSync(path.dirname(filePath), { recursive: true });
     const lines = this.mappedEntries.map((entry) => JSON.stringify(entry)).join('\n');
-    fs.writeFileSync(filePath, lines.length > 0 ? `${lines}\n` : '', 'utf8');
+    writePrivateFileAtomic0600(filePath, lines.length > 0 ? `${lines}\n` : '', 'idMapOutPath');
   }
 }
 
@@ -991,7 +1249,7 @@ class SqlChunkWriter {
     private readonly maxChunkBytes: number
   ) {
     if (!this.dryRun) {
-      fs.mkdirSync(this.outDir, { recursive: true });
+      ensurePrivateDir0700(this.outDir, 'outDir');
     }
   }
 
@@ -1043,7 +1301,7 @@ class SqlChunkWriter {
     const sha256 = crypto.createHash('sha256').update(content, 'utf8').digest('hex');
 
     if (!this.dryRun) {
-      fs.writeFileSync(path.join(this.outDir, fileName), content, 'utf8');
+      writeExclusiveFile0600(path.join(this.outDir, fileName), content);
     }
 
     this.entries.push({
@@ -1075,7 +1333,7 @@ function assertPathOutsideRepo(targetPath: string, repoRoot: string | undefined,
   const rel = path.relative(resolvedRepo, resolvedTarget);
   if (rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel))) {
     throw new Error(
-      `OUTPUT_INSIDE_REPO_FORBIDDEN (${label}): '${resolvedTarget}' is inside repo '${resolvedRepo}'. Use an external path like /tmp/teleport-import/ (or pass --allow-repo-out).`
+      `OUTPUT_INSIDE_REPO_FORBIDDEN (${label}): '${resolvedTarget}' is inside repo '${resolvedRepo}'. Use an external private path like ${getDefaultImportBaseDir()}/ (or pass --allow-repo-out).`
     );
   }
 }
@@ -1099,6 +1357,7 @@ interface LocalDeltaState {
 }
 
 function loadLocalDeltaState(stateFilePath: string): LocalDeltaState {
+  assertNotSymlinkOrForeignFile(stateFilePath, 'stateFile');
   if (!fs.existsSync(stateFilePath)) {
     return { version: 1, updatedAtMs: 0, entries: {} };
   }
@@ -1111,10 +1370,7 @@ function loadLocalDeltaState(stateFilePath: string): LocalDeltaState {
 }
 
 function saveLocalDeltaState(stateFilePath: string, state: LocalDeltaState): void {
-  fs.mkdirSync(path.dirname(stateFilePath), { recursive: true, mode: 0o700 });
-  const tmpPath = `${stateFilePath}.tmp`;
-  fs.writeFileSync(tmpPath, `${JSON.stringify(state, null, 2)}\n`, { encoding: 'utf8', mode: 0o600 });
-  fs.renameSync(tmpPath, stateFilePath);
+  writePrivateFileAtomic0600(stateFilePath, `${JSON.stringify(state, null, 2)}\n`, 'stateFile');
 }
 
 export async function runBulkCatalogImport(opts: BulkImportOptions): Promise<BulkImportResult> {
@@ -1145,8 +1401,8 @@ export async function runBulkCatalogImport(opts: BulkImportOptions): Promise<Bul
   }
 
   const resolvedFormat = detectInputFormat(inputPath, opts.format);
-  const outDir = path.resolve(opts.outDir || DEFAULT_OUT_DIR);
-  const idMapOutPath = opts.mapInvalidIds ? path.resolve(opts.idMapOutPath || DEFAULT_ID_MAP_OUT) : null;
+  const outDir = path.resolve(opts.outDir || getDefaultOutDir());
+  const idMapOutPath = opts.mapInvalidIds ? path.resolve(opts.idMapOutPath || getDefaultIdMapOut()) : null;
   const stateFilePath = opts.stateFilePath ? path.resolve(opts.stateFilePath) : null;
   const pendingStateOutPath = opts.pendingStateOutPath ? path.resolve(opts.pendingStateOutPath) : null;
 
@@ -1161,20 +1417,39 @@ export async function runBulkCatalogImport(opts: BulkImportOptions): Promise<Bul
     if (pendingStateOutPath) {
       assertPathOutsideRepo(pendingStateOutPath, opts.repoRoot, 'pendingStateOutPath', Boolean(opts.allowRepoOut));
     }
-    // Clean stale SQL chunks and upload-checkpoint.json from any prior run in outDir
-    if (fs.existsSync(outDir)) {
-      for (const existing of fs.readdirSync(outDir)) {
-        if (/^\d{4}\.sql$/.test(existing) || existing === 'upload-checkpoint.json' || existing === 'manifest.json') {
-          fs.unlinkSync(path.join(outDir, existing));
-        }
-      }
-    }
   }
-
-  // In dry-run mode we don't even require app_key if not provided, unless caller supplied one
+  // Validate app_key BEFORE deleting any existing resumable chunks/checkpoints in outDir!
   let appKey: Uint8Array | null = null;
   if (!opts.dryRun || opts.appKeyBytes || opts.appKeyFile || opts.appKeyStdin || process.env.TELEPORT_APP_KEY) {
     appKey = await resolveAppKeyBytes(opts);
+  }
+
+  if (!opts.dryRun) {
+    // Validate existing outDir (no symlinks, owner match, 0700) before cleaning stale chunk files
+    let outDirExists = false;
+    try {
+      fs.lstatSync(outDir);
+      outDirExists = true;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== 'ENOENT') {
+        throw err;
+      }
+    }
+    if (outDirExists) {
+      ensurePrivateDir0700(outDir, 'outDir');
+      for (const existing of fs.readdirSync(outDir)) {
+        if (
+          /^\d{4}\.sql$/.test(existing) ||
+          existing === 'upload-checkpoint.json' ||
+          existing === 'manifest.json' ||
+          existing === 'pending-import-state.json'
+        ) {
+          const existingPath = path.join(outDir, existing);
+          assertNotSymlinkOrForeignFile(existingPath, 'staleOutput');
+          fs.unlinkSync(existingPath);
+        }
+      }
+    }
   }
 
   const sanitizer = new MediaIdSanitizer(opts.mapInvalidIds);
@@ -1366,8 +1641,26 @@ function buildStorageChannelsInsertOrIgnoreSql(channelIds: string[], nowMs: numb
         if (srcRow.isDeleted === 0) {
           collectCanonicalChannelIds(srcRow.sourcesPayload, discoveredStorageChannels);
         }
-        if (opts.packSeasons && srcRow.season > 0 && srcRow.episode > 0 && srcRow.isDeleted === 0) {
+        if (opts.packSeasons && srcRow.season > 0 && srcRow.episode > 0) {
           const packKey = `${srcRow.mediaId}::${srcRow.season}`;
+          const epKey = String(srcRow.episode);
+          if (srcRow.isDeleted === 1) {
+            // Prevent stale earlier live rows in packedSeasons from resurrecting a deleted episode!
+            const existingBucket = packedSeasons.get(packKey);
+            if (existingBucket) {
+              delete existingBucket.episodes[epKey];
+              if (Object.keys(existingBucket.episodes).length === 0) {
+                packedSeasons.delete(packKey);
+              }
+            }
+            await emitSourcesRow(srcRow);
+            continue;
+          }
+          const rawSources = (srcRow.sourcesPayload as { sources?: unknown }).sources;
+          if (!Array.isArray(rawSources)) {
+            await emitSourcesRow(srcRow);
+            continue;
+          }
           let bucket = packedSeasons.get(packKey);
           if (!bucket) {
             bucket = {
@@ -1380,12 +1673,8 @@ function buildStorageChannelsInsertOrIgnoreSql(channelIds: string[], nowMs: numb
             packedSeasons.set(packKey, bucket);
           }
           if (srcRow.updatedAt > bucket.updatedAt) bucket.updatedAt = srcRow.updatedAt;
-          const epKey = String(srcRow.episode);
-          const srcArr = Array.isArray((srcRow.sourcesPayload as { sources?: unknown[] }).sources)
-            ? ((srcRow.sourcesPayload as { sources?: unknown[] }).sources as unknown[])
-            : [];
           if (!bucket.episodes[epKey]) bucket.episodes[epKey] = [];
-          bucket.episodes[epKey].push(...srcArr);
+          bucket.episodes[epKey].push(...rawSources);
           continue;
         }
         await emitSourcesRow(srcRow);
@@ -1544,7 +1833,7 @@ function buildStorageChannelsInsertOrIgnoreSql(channelIds: string[], nowMs: numb
     let manifestPath: string | null = null;
     if (!opts.dryRun) {
       manifestPath = path.join(outDir, 'manifest.json');
-      fs.writeFileSync(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`, 'utf8');
+      writePrivateFileAtomic0600(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`, 'manifest');
       if (idMapOutPath && sanitizer.getMappedCount() > 0) {
         sanitizer.writeMappingFile(idMapOutPath);
       }
@@ -1575,7 +1864,7 @@ function buildStorageChannelsInsertOrIgnoreSql(channelIds: string[], nowMs: numb
 export function parseBulkImportCliArgs(argv: string[], repoRoot: string): BulkImportOptions {
   let inputPath = '';
   let format: InputFormat = 'auto';
-  let outDir = DEFAULT_OUT_DIR;
+  let outDir = getDefaultOutDir();
   let keyVersion = NaN;
   let startRevision = NaN;
   let dryRun = false;
@@ -1650,10 +1939,10 @@ export function parseBulkImportCliArgs(argv: string[], repoRoot: string): BulkIm
           '',
           'Options:',
           '  --format auto|ndjson|json-array|csv|sqlite   Input adapter (default: auto)',
-          '  --out-dir <dir>                              Chunk output dir outside repo (default: /tmp/teleport-import/chunks)',
+          `  --out-dir <dir>                              Chunk output dir outside repo (default: ${getDefaultOutDir()})`,
           '  --dry-run                                    Validate only; write 0 .sql files',
           '  --map-invalid-ids                            Deterministically map invalid legacy IDs (default: strict abort)',
-          '  --id-map-out <path>                          ID mapping log outside repo (default: /tmp/teleport-import/id-mapping.ndjson)',
+          `  --id-map-out <path>                          ID mapping log outside repo (default: ${getDefaultIdMapOut()})`,
           '  --max-rows <1..500>                          Max SQL statements per chunk (default: 500)',
           '  --max-bytes <1024..10000000>                 Max bytes per chunk (default: 9500000)',
           '  --sqlite-table <name>                        Specific SQLite table to stream',

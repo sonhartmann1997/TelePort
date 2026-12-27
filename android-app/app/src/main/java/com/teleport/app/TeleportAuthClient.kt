@@ -554,13 +554,16 @@ class TeleportAuthClient(
                         )
                     }
                 )
+            } catch (cancelErr: kotlinx.coroutines.CancellationException) {
+                pairPsk?.let { keystoreVault.clearPendingPairPskIfMatches(it) }
+                throw cancelErr
             } catch (err: Exception) {
-                keystoreVault.clearPendingPairPsk()
+                pairPsk?.let { keystoreVault.clearPendingPairPskIfMatches(it) }
                 throw err
             }
 
             if (!resp.isSuccessful || resp.json == null) {
-                keystoreVault.clearPendingPairPsk()
+                pairPsk?.let { keystoreVault.clearPendingPairPskIfMatches(it) }
                 throw buildWorkerApiException(resp)
             }
             val pairingCode = resp.json.getString("pairing_code").trim().uppercase()
@@ -600,6 +603,7 @@ class TeleportAuthClient(
         syncServerClockOffset(serverUrl = serverUrl, force = false)
         val origin = resolveOriginOrThrow(serverUrl)
         val identity = keystoreVault.getOrCreateDeviceIdentity()
+        val pollSessionPairPsk = keystoreVault.getPendingPairPsk()
         try {
             val cleanCode = pairingCode.trim().uppercase()
 
@@ -625,7 +629,7 @@ class TeleportAuthClient(
             )
 
             if (resp.statusCode == 404 || resp.statusCode == 410) {
-                keystoreVault.clearPendingPairPsk()
+                pollSessionPairPsk?.let { keystoreVault.clearPendingPairPskIfMatches(it) }
                 return@withContext PairingPollState.Expired
             }
             if (!resp.isSuccessful || resp.json == null) {
@@ -642,26 +646,19 @@ class TeleportAuthClient(
                 "sas_ready" -> {
                     val phoneEncPubB64u = json.getString("phone_enc_pub_key").trim()
                     val phoneEncPubBytes = TeleportCrypto.decodeBase64Url(phoneEncPubB64u)
-                    val pairPsk = keystoreVault.getPendingPairPsk()
+                    val pairPsk = pollSessionPairPsk?.copyOf() ?: keystoreVault.getPendingPairPsk()
                     val sasCode = try {
-                        if (pairPsk != null && pairPsk.size == TeleportCrypto.KEY_BYTES_256) {
-                            TeleportCrypto.computeSasCodeV2(
-                                myEncPrivateKey32 = identity.x25519PrivateKey,
-                                peerEncPublicKey32 = phoneEncPubBytes,
-                                pairPsk32 = pairPsk,
-                                pairingCode = cleanCode,
-                                deviceEncPubB64u = identity.deviceEncPubKeyB64u,
-                                phoneEncPubB64u = phoneEncPubB64u
-                            )
-                        } else {
-                            TeleportCrypto.computeSasCode(
-                                myEncPrivateKey32 = identity.x25519PrivateKey,
-                                peerEncPublicKey32 = phoneEncPubBytes,
-                                pairingCode = cleanCode,
-                                deviceEncPubB64u = identity.deviceEncPubKeyB64u,
-                                phoneEncPubB64u = phoneEncPubB64u
-                            )
+                        if (pairPsk == null || pairPsk.size != TeleportCrypto.KEY_BYTES_256) {
+                            throw SecurityException("PAIR_PSK_MISSING_FOR_SAS_V2")
                         }
+                        TeleportCrypto.computeSasCodeV2(
+                            myEncPrivateKey32 = identity.x25519PrivateKey,
+                            peerEncPublicKey32 = phoneEncPubBytes,
+                            pairPsk32 = pairPsk,
+                            pairingCode = cleanCode,
+                            deviceEncPubB64u = identity.deviceEncPubKeyB64u,
+                            phoneEncPubB64u = phoneEncPubB64u
+                        )
                     } finally {
                         pairPsk?.let { Arrays.fill(it, 0.toByte()) }
                     }
@@ -680,14 +677,11 @@ class TeleportAuthClient(
                     }
                     val currentKeyVersion = json.optInt("current_key_version", 1)
                     val pairingWrappedUserKey = json.optString("pairing_wrapped_user_key_b64u", "").trim()
-                    val legacyWrappedUserKey = json.optString("wrapped_user_key_b64u", "").trim()
-                    val effectiveWrappedUserKey = pairingWrappedUserKey.ifEmpty { legacyWrappedUserKey }
-                    require(effectiveWrappedUserKey.isNotEmpty()) {
-                        "approved poll response missing pairing_wrapped_user_key_b64u"
+                    if (pairingWrappedUserKey.isEmpty()) {
+                        throw SecurityException("PAIRING_V2_ENVELOPE_REQUIRED")
                     }
 
-                    val pairPsk = keystoreVault.getPendingPairPsk()
-                    var fallbackDevicePsk: ByteArray? = null
+                    val pairPsk = pollSessionPairPsk?.copyOf() ?: keystoreVault.getPendingPairPsk()
                     var unwrappedUserPrivateKey: ByteArray? = null
                     var extractedDevicePsk: ByteArray? = null
                     var extractedUserPsk: ByteArray? = null
@@ -695,46 +689,34 @@ class TeleportAuthClient(
                     val unwrappedVersions: Set<Int>
                     var byoCredentialsImported = false
                     try {
-                        val rawUserEnv = TeleportCrypto.decodeBase64Url(effectiveWrappedUserKey)
+                        if (pairPsk == null || pairPsk.size != TeleportCrypto.KEY_BYTES_256) {
+                            throw SecurityException("PAIR_PSK_MISSING_FOR_V2_UNWRAP")
+                        }
+                        val rawUserEnv = TeleportCrypto.decodeBase64Url(pairingWrappedUserKey)
                         require(rawUserEnv.isNotEmpty()) { "Empty wrapped user key envelope" }
-                        if (rawUserEnv[0] == TeleportCryptoV2.ENVELOPE_VERSION_V2) {
-                            val activePsk = if (pairingWrappedUserKey.isNotEmpty()) {
-                                pairPsk ?: throw SecurityException("PAIR_PSK_MISSING_FOR_V2_UNWRAP")
+                        if (rawUserEnv[0] != TeleportCryptoV2.ENVELOPE_VERSION_V2) {
+                            throw SecurityException("PAIRING_V2_ENVELOPE_REQUIRED")
+                        }
+                        val rawPayload = TeleportCryptoV2.unwrapKeyEnvelopeV2(
+                            envelopeB64u = pairingWrappedUserKey,
+                            recipientEncPriv32 = identity.x25519PrivateKey,
+                            activePsk32 = pairPsk,
+                            userHash = userHash,
+                            deviceId = identity.deviceId,
+                            keySlot = "pair-user"
+                        )
+                        try {
+                            val decoded = TeleportCryptoV2.decodeWrappedUserKeyPayload(rawPayload)
+                            unwrappedUserPrivateKey = decoded.userPrivateKey32
+                            extractedDevicePsk = decoded.devicePsk32
+                            // Leaf (Fire TV) must NEVER store user_psk even if misconfigured
+                            if (contractPlatformValue() != "android_tv") {
+                                extractedUserPsk = decoded.userPsk32
                             } else {
-                                pairPsk ?: keystoreVault.getDevicePsk()?.also { fallbackDevicePsk = it }
-                                    ?: throw SecurityException("PSK_MISSING_FOR_V2_UNWRAP")
+                                decoded.userPsk32?.let { Arrays.fill(it, 0.toByte()) }
                             }
-                            val slot = if (pairingWrappedUserKey.isNotEmpty()) "pair-user" else TeleportCrypto.KEY_SLOT_USER
-                            val rawPayload = TeleportCryptoV2.unwrapKeyEnvelopeV2(
-                                envelopeB64u = effectiveWrappedUserKey,
-                                recipientEncPriv32 = identity.x25519PrivateKey,
-                                activePsk32 = activePsk,
-                                userHash = userHash,
-                                deviceId = identity.deviceId,
-                                keySlot = slot
-                            )
-                            try {
-                                val decoded = TeleportCryptoV2.decodeWrappedUserKeyPayload(rawPayload)
-                                unwrappedUserPrivateKey = decoded.userPrivateKey32
-                                extractedDevicePsk = decoded.devicePsk32
-                                // Leaf (Fire TV) must NEVER store user_psk even if misconfigured
-                                if (contractPlatformValue() != "android_tv") {
-                                    extractedUserPsk = decoded.userPsk32
-                                } else {
-                                    decoded.userPsk32?.let { Arrays.fill(it, 0.toByte()) }
-                                }
-                            } finally {
-                                Arrays.fill(rawPayload, 0.toByte())
-                            }
-                        } else {
-                            // Legacy 0x01 dual-read compatibility
-                            unwrappedUserPrivateKey = TeleportCrypto.unwrapKeyX25519(
-                                wrappedEnvelopeB64u = effectiveWrappedUserKey,
-                                myEncPrivateKey32 = identity.x25519PrivateKey,
-                                userHash = userHash,
-                                deviceId = identity.deviceId,
-                                keySlot = TeleportCrypto.KEY_SLOT_USER
-                            )
+                        } finally {
+                            Arrays.fill(rawPayload, 0.toByte())
                         }
 
                         // Unwrap all Live-App-Keys with key_slot = String(kv) (dual 0x02 + 0x01)
@@ -793,7 +775,6 @@ class TeleportAuthClient(
                         )
                     } finally {
                         pairPsk?.let { Arrays.fill(it, 0.toByte()) }
-                        fallbackDevicePsk?.let { Arrays.fill(it, 0.toByte()) }
                         unwrappedUserPrivateKey?.let { Arrays.fill(it, 0.toByte()) }
                         extractedDevicePsk?.let { Arrays.fill(it, 0.toByte()) }
                         extractedUserPsk?.let { Arrays.fill(it, 0.toByte()) }
@@ -804,10 +785,11 @@ class TeleportAuthClient(
                     // (also triggers server-side cleanup of pairing_sessions blobs)
                     val finalSessionToken = authenticateWithEd25519Challenge(serverUrl = serverUrl).sessionToken
 
-                    // Best-effort TOFU config sync (`GET /api/tma/vault/config`) — NEVER swallow TOFU/rollback SecurityException
+                    // Verify TOFU config (`GET /api/tma/vault/config`) — roll back newly saved keys on TOFU mismatch!
                     try {
                         fetchAndPinTofuVaultConfig(serverUrl = serverUrl)
                     } catch (se: SecurityException) {
+                        runCatching { keystoreVault.clearSessionAndKeys(preserveDeviceIdentity = true) }
                         throw se
                     } catch (_e: Exception) {
                         // Transient network failure: may be fetched lazily before TDLib starts
@@ -824,12 +806,13 @@ class TeleportAuthClient(
                 }
 
                 "expired" -> {
-                    keystoreVault.clearPendingPairPsk()
+                    pollSessionPairPsk?.let { keystoreVault.clearPendingPairPskIfMatches(it) }
                     PairingPollState.Expired
                 }
                 else -> throw IOException("Unbekannter Pairing-Status: $status")
             }
         } finally {
+            pollSessionPairPsk?.let { Arrays.fill(it, 0.toByte()) }
             zeroizeIdentityKeys(identity)
         }
     }
@@ -2683,10 +2666,11 @@ class TeleportAuthClient(
                 } catch (_: Exception) {
                     null
                 }
-                if ((isDeviceOnlyRevokedResponse(rawResp.statusCode, json) || isDeviceIdConflictResponse(rawResp.statusCode, json)) && attempt == 0) {
-                    // Previously removed or cross-account device retains a banned/conflicting device_id:
-                    // wipe stale local identity once and retry with a fresh keypair.
-                    keystoreVault.clearSessionAndKeys(preserveDeviceIdentity = false)
+                if (attempt == 0 && (isDeviceIdConflictResponse(rawResp.statusCode, json) ||
+                        (rawResp.statusCode == 403 && json?.optString("error", "")?.trim()?.uppercase() == "DEVICE_ID_ALREADY_REVOKED"))
+                ) {
+                    // Rotate ONLY device identity (preserving localDbKey, TOFU pin, and BYO creds)
+                    keystoreVault.rotateDeviceIdentityOnly()
                     continue
                 }
                 if (!rawResp.isSuccessful || json == null || !json.optBoolean("ok", false)) {
@@ -2702,15 +2686,23 @@ class TeleportAuthClient(
                 if (ticketCode.length < 6) {
                     throw IOException("Ungültiger 6-stelliger Pairing-Code vom Server.")
                 }
-                val serverSasFp = json.optString("sas3_fingerprint", "").trim()
+                val serverSasFp = json.optString("sas3_fingerprint", "").trim().lowercase(java.util.Locale.US)
                 val expectedFp = TeleportCryptoV2.bytesToHex(
                     TeleportCryptoV2.sha256(
                         "TP_LIVE_PAIR_V1:$ticketCode:${identity.deviceId}:${identity.devicePubkeyB64u}:${identity.deviceEncPubKeyB64u}"
                             .toByteArray(Charsets.UTF_8)
                     )
-                ).substring(0, 32)
-                // Always verify server fingerprint matches our own Ed25519/X25519 keys (MITM protection)
-                val verifiedFp = if (serverSasFp.equals(expectedFp, ignoreCase = true)) serverSasFp else expectedFp
+                ).substring(0, 32).lowercase(java.util.Locale.US)
+                // Strict constant-time verification that server fingerprint matches our Ed25519/X25519 keys (MITM protection)
+                if (serverSasFp.length != 32 ||
+                    !java.security.MessageDigest.isEqual(
+                        serverSasFp.toByteArray(Charsets.US_ASCII),
+                        expectedFp.toByteArray(Charsets.US_ASCII)
+                    )
+                ) {
+                    throw SecurityException("LIVE_PAIRING_SAS_FINGERPRINT_MISMATCH")
+                }
+                val verifiedFp = expectedFp
                 val visualSas = TeleportCryptoV2.deriveVisualSas3(verifiedFp)
                 val formatted = if (ticketCode.length == 6) {
                     "${ticketCode.substring(0, 3)} ${ticketCode.substring(3, 6)}"
@@ -2921,10 +2913,11 @@ class TeleportAuthClient(
                     } catch (_: Exception) {
                         null
                     }
-                    if (attempt == 0 && (isDeviceOnlyRevokedResponse(claimResp.statusCode, claimJson) || isDeviceIdConflictResponse(claimResp.statusCode, claimJson))) {
-                        // Previously removed or cross-account device retains a banned/conflicting device_id:
-                        // rotate local device identity once and retry claim with fresh keys.
-                        keystoreVault.clearSessionAndKeys(preserveDeviceIdentity = false)
+                    if (attempt == 0 && (isDeviceIdConflictResponse(claimResp.statusCode, claimJson) ||
+                            (claimResp.statusCode == 403 && claimJson?.optString("error", "")?.trim()?.uppercase() == "DEVICE_ID_ALREADY_REVOKED"))
+                    ) {
+                        // Rotate ONLY device identity (preserving localDbKey, TOFU pin, and BYO creds)
+                        keystoreVault.rotateDeviceIdentityOnly()
                         continue
                     }
                     if (!claimResp.isSuccessful || claimJson == null || !claimJson.optBoolean("ok", false)) {
@@ -3086,10 +3079,11 @@ class TeleportAuthClient(
                     } catch (_: Exception) {
                         null
                     }
-                    if (attempt == 0 && (isDeviceOnlyRevokedResponse(claimResp.statusCode, claimJson) || isDeviceIdConflictResponse(claimResp.statusCode, claimJson))) {
-                        // Previously removed or cross-account device retains a banned/conflicting device_id:
-                        // rotate local device identity once and retry club-card claim with fresh keys.
-                        keystoreVault.clearSessionAndKeys(preserveDeviceIdentity = false)
+                    if (attempt == 0 && (isDeviceIdConflictResponse(claimResp.statusCode, claimJson) ||
+                            (claimResp.statusCode == 403 && claimJson?.optString("error", "")?.trim()?.uppercase() == "DEVICE_ID_ALREADY_REVOKED"))
+                    ) {
+                        // Rotate ONLY device identity (preserving localDbKey, TOFU pin, and BYO creds)
+                        keystoreVault.rotateDeviceIdentityOnly()
                         continue
                     }
                     if (!claimResp.isSuccessful || claimJson == null || !claimJson.optBoolean("ok", false)) {

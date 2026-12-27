@@ -362,6 +362,230 @@ async function runTests() {
   assert.equal(b6Json.limit, 5);
   console.log('[PASS] 4. Hard 5-Bot-Per-Storage-Channel cap enforced (6th bot -> 409)');
 
+  // 5. Partial Airlock replication (HTTP 500 on 2nd channel): must NOT delete source, persist refs, skip on retry
+  {
+    const partialItemId = 'air_partial_http500_01';
+    const partialMsgId = 101;
+    const t0 = Date.now();
+    sqlite
+      .prepare(
+        "INSERT INTO community_ingest_queue (id, airlock_chat_id, airlock_msg_id, msg_kind, sealed_meta_b64u, status, target_replicas, replicated_refs_json, fail_count, last_error, created_at, updated_at) VALUES (?, ?, ?, 'media', 'AgTEST', 'pending_clone', 3, '[]', 0, '', ?, ?)"
+      )
+      .run(partialItemId, '-1009990001', partialMsgId, t0, t0);
+
+    const calls5: Array<{ method: string; chatId: string }> = [];
+    let failSecond = true;
+    const origFetch5 = globalThis.fetch;
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const u = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (u.includes('api.telegram.org/bot')) {
+        const m = u.split('/').pop() ?? '';
+        const bodyObj = JSON.parse(String(init?.body || '{}')) as Record<string, unknown>;
+        calls5.push({ method: m, chatId: String(bodyObj.chat_id || '') });
+        if (m === 'copyMessage') {
+          if (bodyObj.chat_id === '-1009990003' && failSecond) {
+            return new Response(JSON.stringify({ ok: false, error_code: 500, description: 'Internal error' }), {
+              status: 500,
+            });
+          }
+          const msgId = bodyObj.chat_id === '-1009990002' ? 8102 : 8103;
+          return new Response(JSON.stringify({ ok: true, result: { message_id: msgId } }), { status: 200 });
+        }
+        if (m === 'deleteMessage') {
+          return new Response(JSON.stringify({ ok: true, result: true }), { status: 200 });
+        }
+      }
+      return origFetch5(input as any, init);
+    }) as typeof fetch;
+
+    try {
+      const stepBody = JSON.stringify({ force: true });
+      const stepH1 = await signAdminHeaders('POST', '/api/v1/admin/replication/step', stepBody, adminKp.privateKey);
+      const stepR1 = await worker.fetch(
+        new Request('https://teleport.example.test/api/v1/admin/replication/step', {
+          method: 'POST',
+          headers: stepH1,
+          body: stepBody,
+        }),
+        env,
+        ctx
+      );
+      assert.equal(stepR1.status, 200);
+      const j1 = (await stepR1.json()) as {
+        processed: boolean;
+        status: string;
+        fail_count: number;
+        partial?: boolean;
+      };
+      assert.equal(j1.processed, false);
+      assert.equal(j1.status, 'pending_clone');
+      assert.equal(j1.fail_count, 1);
+      assert.equal(j1.partial, true);
+      assert.equal(calls5.filter((c) => c.method === 'deleteMessage').length, 0, 'Must NOT delete airlock msg on partial failure');
+
+      const midRow = sqlite
+        .prepare('SELECT status, fail_count, replicated_refs_json, last_error FROM community_ingest_queue WHERE id = ?')
+        .get(partialItemId) as Record<string, unknown>;
+      assert.equal(midRow.status, 'pending_clone');
+      assert.equal(midRow.fail_count, 1);
+      assert.ok(String(midRow.last_error || '').length > 0);
+      const midRefs = JSON.parse(String(midRow.replicated_refs_json)) as Array<{ channel_id: string; bot_api_msg_id: number }>;
+      assert.equal(midRefs.length, 1);
+      assert.equal(midRefs[0].channel_id, '-1009990002');
+      assert.equal(midRefs[0].bot_api_msg_id, 8102);
+
+      // Retry: must skip -1009990002 and only copy -1009990003, then deleteMessage once
+      calls5.length = 0;
+      failSecond = false;
+      const stepH2 = await signAdminHeaders('POST', '/api/v1/admin/replication/step', stepBody, adminKp.privateKey);
+      const stepR2 = await worker.fetch(
+        new Request('https://teleport.example.test/api/v1/admin/replication/step', {
+          method: 'POST',
+          headers: stepH2,
+          body: stepBody,
+        }),
+        env,
+        ctx
+      );
+      assert.equal(stepR2.status, 200);
+      const j2 = (await stepR2.json()) as { processed: boolean; status: string };
+      assert.equal(j2.processed, true);
+      assert.equal(j2.status, 'ready_for_match');
+      assert.deepEqual(
+        calls5.filter((c) => c.method === 'copyMessage').map((c) => c.chatId),
+        ['-1009990003'],
+        'Retry must skip already replicated channel -1009990002'
+      );
+      assert.equal(calls5.filter((c) => c.method === 'deleteMessage').length, 1);
+
+      const finalRow = sqlite
+        .prepare('SELECT status, replicated_refs_json, last_error FROM community_ingest_queue WHERE id = ?')
+        .get(partialItemId) as Record<string, unknown>;
+      assert.equal(finalRow.status, 'ready_for_match');
+      assert.equal(finalRow.last_error, '');
+      const finalRefs = JSON.parse(String(finalRow.replicated_refs_json)) as Array<{ channel_id: string }>;
+      assert.deepEqual(
+        finalRefs.map((r) => r.channel_id),
+        ['-1009990002', '-1009990003']
+      );
+    } finally {
+      globalThis.fetch = origFetch5;
+    }
+  }
+  console.log('[PASS] 5. Partial Airlock HTTP 500 keeps source, persists refs, and skips copied channel on retry');
+
+  // 6. Partial Airlock FloodWait (429 on 2nd channel): must NOT delete source, persist refs, keep fail_count = 0
+  {
+    const floodItemId = 'air_partial_flood_01';
+    const floodMsgId = 102;
+    const t0 = Date.now();
+    sqlite
+      .prepare(
+        "INSERT INTO community_ingest_queue (id, airlock_chat_id, airlock_msg_id, msg_kind, sealed_meta_b64u, status, target_replicas, replicated_refs_json, fail_count, last_error, created_at, updated_at) VALUES (?, ?, ?, 'media', 'AgTEST', 'pending_clone', 3, '[]', 0, '', ?, ?)"
+      )
+      .run(floodItemId, '-1009990001', floodMsgId, t0, t0);
+
+    const calls6: Array<{ method: string; chatId: string }> = [];
+    let triggerFlood = true;
+    const origFetch6 = globalThis.fetch;
+    const origDateNow = Date.now;
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const u = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (u.includes('api.telegram.org/bot')) {
+        const m = u.split('/').pop() ?? '';
+        const bodyObj = JSON.parse(String(init?.body || '{}')) as Record<string, unknown>;
+        calls6.push({ method: m, chatId: String(bodyObj.chat_id || '') });
+        if (m === 'copyMessage') {
+          if (bodyObj.chat_id === '-1009990003' && triggerFlood) {
+            return new Response(
+              JSON.stringify({
+                ok: false,
+                error_code: 429,
+                description: 'Too Many Requests: retry after 5',
+                parameters: { retry_after: 5 },
+              }),
+              { status: 429 }
+            );
+          }
+          const msgId = bodyObj.chat_id === '-1009990002' ? 8202 : 8203;
+          return new Response(JSON.stringify({ ok: true, result: { message_id: msgId } }), { status: 200 });
+        }
+        if (m === 'deleteMessage') {
+          return new Response(JSON.stringify({ ok: true, result: true }), { status: 200 });
+        }
+      }
+      return origFetch6(input as any, init);
+    }) as typeof fetch;
+
+    try {
+      const stepBody = JSON.stringify({ force: true });
+      const stepH1 = await signAdminHeaders('POST', '/api/v1/admin/replication/step', stepBody, adminKp.privateKey);
+      const stepR1 = await worker.fetch(
+        new Request('https://teleport.example.test/api/v1/admin/replication/step', {
+          method: 'POST',
+          headers: stepH1,
+          body: stepBody,
+        }),
+        env,
+        ctx
+      );
+      assert.equal(stepR1.status, 200);
+      const j1 = (await stepR1.json()) as {
+        processed: boolean;
+        status: string;
+        fail_count: number;
+        reason: string;
+      };
+      assert.equal(j1.processed, false);
+      assert.equal(j1.status, 'pending_clone');
+      assert.equal(j1.fail_count, 0, 'FloodWait must NOT increment fail_count');
+      assert.equal(j1.reason, 'TELEGRAM_FLOOD_WAIT_ACTIVE');
+      assert.equal(calls6.filter((c) => c.method === 'deleteMessage').length, 0);
+
+      const midRow = sqlite
+        .prepare('SELECT status, fail_count, replicated_refs_json, last_error FROM community_ingest_queue WHERE id = ?')
+        .get(floodItemId) as Record<string, unknown>;
+      assert.equal(midRow.status, 'pending_clone');
+      assert.equal(midRow.fail_count, 0);
+      assert.ok(String(midRow.last_error || '').includes('FLOOD_WAIT'));
+      const midRefs = JSON.parse(String(midRow.replicated_refs_json)) as Array<{ channel_id: string }>;
+      assert.deepEqual(
+        midRefs.map((r) => r.channel_id),
+        ['-1009990002']
+      );
+
+      // Advance clock past FloodWait cooldown without sleeping and retry
+      calls6.length = 0;
+      triggerFlood = false;
+      const jumpedNow = origDateNow() + 60_000;
+      Date.now = () => jumpedNow;
+      const stepH2 = await signAdminHeaders('POST', '/api/v1/admin/replication/step', stepBody, adminKp.privateKey);
+      const stepR2 = await worker.fetch(
+        new Request('https://teleport.example.test/api/v1/admin/replication/step', {
+          method: 'POST',
+          headers: stepH2,
+          body: stepBody,
+        }),
+        env,
+        ctx
+      );
+      assert.equal(stepR2.status, 200);
+      const j2 = (await stepR2.json()) as { processed: boolean; status: string };
+      assert.equal(j2.processed, true);
+      assert.equal(j2.status, 'ready_for_match');
+      assert.deepEqual(
+        calls6.filter((c) => c.method === 'copyMessage').map((c) => c.chatId),
+        ['-1009990003'],
+        'FloodWait retry must skip already replicated channel -1009990002'
+      );
+      assert.equal(calls6.filter((c) => c.method === 'deleteMessage').length, 1);
+    } finally {
+      Date.now = origDateNow;
+      globalThis.fetch = origFetch6;
+    }
+  }
+  console.log('[PASS] 6. Partial Airlock FloodWait keeps source, preserves fail_count=0, and resumes cleanly');
+
   console.log('\nALL STAGE 2 (4.1) AIRLOCK, SEALED-BOX, CRON & DELIVERY-BOT TESTS PASSED');
 }
 
