@@ -2348,6 +2348,14 @@ export class TelePortClientKeyring {
       if (!parsed.hostname || parsed.hostname === 'appassets.androidplatform.net') {
         return null;
       }
+      const pinnedWorkerOrigins = Array.isArray(this.meta?.origins)
+        ? this.meta.origins.filter(
+            (o) => typeof o === 'string' && o.startsWith('https://') && o !== 'https://appassets.androidplatform.net'
+          )
+        : [];
+      if (pinnedWorkerOrigins.length > 0 && !pinnedWorkerOrigins.includes(parsed.origin)) {
+        return null;
+      }
       return parsed.origin;
     } catch {
       return null;
@@ -2402,13 +2410,15 @@ export class TelePortClientKeyring {
 
     const allowedWorkerOrigin = this.resolveAllowedAndroidWorkerOrigin();
     let effectiveUrl = url;
+    let isCrossOriginReq = false;
     if (typeof window !== 'undefined' && window.location?.origin) {
       if (allowedWorkerOrigin && url.startsWith('/') && !url.startsWith('//')) {
         effectiveUrl = new URL(url, allowedWorkerOrigin).toString();
       }
       const resolvedUrl = new URL(effectiveUrl, window.location.origin);
+      isCrossOriginReq = resolvedUrl.origin !== window.location.origin;
       const isAllowedOrigin =
-        resolvedUrl.origin === window.location.origin ||
+        !isCrossOriginReq ||
         (Boolean(allowedWorkerOrigin) && resolvedUrl.origin === allowedWorkerOrigin);
       if (!isAllowedOrigin) {
         throw new Error(
@@ -2462,7 +2472,10 @@ export class TelePortClientKeyring {
       headers.set('X-Telegram-Init-Data', tgInitData);
     }
 
-    const res = await fetch(effectiveUrl, { ...init, headers });
+    const fetchOpts: RequestInit = isCrossOriginReq
+      ? { ...init, headers, credentials: 'omit' }
+      : { ...init, headers };
+    const res = await fetch(effectiveUrl, fetchOpts);
     if (opEpoch !== this.sessionMutationEpoch || this.isExplicitLogoutActive()) {
       return res;
     }

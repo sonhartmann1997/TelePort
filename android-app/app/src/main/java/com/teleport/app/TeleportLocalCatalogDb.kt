@@ -3075,18 +3075,21 @@ class TeleportLocalCatalogDb(
                             val parsed = JSONObject(decJson)
                             val packedMap = parsed.optJSONObject("packed_episodes")
                             if (packedMap != null && episode == 0 && packedMap.length() > 0) {
-                                val epNums = ArrayList<Int>(packedMap.length())
+                                val epByNum = linkedMapOf<Int, String>()
                                 val keysIter = packedMap.keys()
                                 while (keysIter.hasNext()) {
-                                    val k = keysIter.next()
-                                    val epNum = k.toIntOrNull()
+                                    val rawKey = keysIter.next()
+                                    val epNum = rawKey.toIntOrNull()
                                     if (epNum != null && epNum > 0) {
-                                        epNums.add(epNum)
+                                        val existingKey = epByNum[epNum]
+                                        if (existingKey == null || rawKey == epNum.toString()) {
+                                            epByNum[epNum] = rawKey
+                                        }
                                     }
                                 }
-                                epNums.sort()
-                                for (epNum in epNums) {
-                                    val rawEpSources = packedMap.optJSONArray(epNum.toString()) ?: JSONArray()
+                                val sortedEps = epByNum.entries.sortedBy { it.key }
+                                for ((epNum, rawKey) in sortedEps) {
+                                    val rawEpSources = packedMap.optJSONArray(rawKey) ?: JSONArray()
                                     val packedEntry = JSONObject().apply {
                                         put("season", season)
                                         put("episode", epNum)

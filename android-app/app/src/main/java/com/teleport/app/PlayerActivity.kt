@@ -725,7 +725,13 @@ class PlayerActivity : Activity() {
                         // Activity finished while TDLib was booting: immediately release exclusive tdlib_db lock
                         try {
                             kotlinx.coroutines.runBlocking {
-                                tdLibManager.suspendForProcessHandover(timeoutMs = 3_500L)
+                                var released = tdLibManager.suspendForProcessHandover(timeoutMs = 3_500L)
+                                if (!released) {
+                                    released = tdLibManager.suspendForProcessHandover(timeoutMs = 4_000L)
+                                }
+                                if (!released) {
+                                    android.util.Log.w("TelePortPlayer", "TDLib handover release timed out after boot abort")
+                                }
                             }
                         } catch (_e: Exception) {}
                         return@Thread
@@ -1170,7 +1176,13 @@ class PlayerActivity : Activity() {
         Thread({
             try {
                 kotlinx.coroutines.runBlocking {
-                    tdLibManager.suspendForProcessHandover(timeoutMs = 3_500L)
+                    var released = tdLibManager.suspendForProcessHandover(timeoutMs = 3_500L)
+                    if (!released) {
+                        released = tdLibManager.suspendForProcessHandover(timeoutMs = 4_000L)
+                    }
+                    if (!released) {
+                        android.util.Log.w("TelePortPlayer", "TDLib handover release timed out in onDestroy")
+                    }
                 }
             } catch (_e: Exception) {}
         }, "tp-player-tdlib-close").start()

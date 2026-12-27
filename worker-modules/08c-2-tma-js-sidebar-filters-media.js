@@ -2438,7 +2438,7 @@
                   '</button>'
                 ) : '')
               ) : (
-                '<a id="sidebarApkDownloadBtn" class="btn" href="/apk" target="_blank" rel="noopener noreferrer" onclick="closeFilterSidebar();if(isRealTelegramMiniAppClient()&&tg&&typeof tg.openLink===\\'function\\'){event.preventDefault();tg.openLink(window.location.origin+\\'/apk\\');}" title="TelePort Universal-APK für Android, Android TV & Fire TV Stick laden" style="text-decoration:none">' +
+                '<a id="sidebarApkDownloadBtn" class="btn" href="' + esc(String((typeof __TMA_BOOT !== "undefined" && __TMA_BOOT && __TMA_BOOT.workerOrigin && !String(__TMA_BOOT.workerOrigin).includes("__TP_WORKER_ORIGIN__")) ? __TMA_BOOT.workerOrigin : "").replace(/\\/+$/, "")) + '/apk" target="_blank" rel="noopener noreferrer" onclick="closeFilterSidebar();if(isRealTelegramMiniAppClient()&&tg&&typeof tg.openLink===\\'function\\'){event.preventDefault();const apkBase=String((typeof __TMA_BOOT!==\\"undefined\\"&&__TMA_BOOT&&__TMA_BOOT.workerOrigin&&!String(__TMA_BOOT.workerOrigin).includes(\\"__TP_WORKER_ORIGIN__\\"))?__TMA_BOOT.workerOrigin:window.location.origin).replace(/\\/+$/,\\"\\");tg.openLink(apkBase+\\'/apk\\');}" title="TelePort Universal-APK für Android, Android TV & Fire TV Stick laden" style="text-decoration:none">' +
                   '<svg class="ui-ico ui-ico-sm" viewBox="0 0 24 24" aria-hidden="true"><rect x="6" y="2" width="12" height="20" rx="2"/><path d="M12 18h.01"/></svg>Android / TV APK' +
                 '</a>'
               )) +

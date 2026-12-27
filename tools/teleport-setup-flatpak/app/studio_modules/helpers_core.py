@@ -181,17 +181,18 @@ NON_SECRET_CONFIG_VAULT_KEYS: Dict[str, str] = {
 
 _LOG_REDACT_PATTERNS: List[Tuple[re.Pattern, str]] = [
     (re.compile(r"(#(?:inv|card|tp_invite)=)[A-Za-z0-9._%-]{8,}"), r"\1[REDACTED]"),
-    (re.compile(r"\bTPKEY1(?::|%3[Aa])[A-Za-z0-9._%-]{8,}"), "TPKEY1:[REDACTED]"),
+    (re.compile(r"\bTPKEY1(?::|%3[Aa])[A-Za-z0-9._%-]{8,}", re.IGNORECASE), "TPKEY1:[REDACTED]"),
+    (re.compile(r"\bTPSHAMIR1\.[A-Za-z0-9._-]+", re.IGNORECASE), "TPSHAMIR1.[REDACTED]"),
     (re.compile(r"\btpgp_[A-Za-z0-9_-]{8,}"), "tpgp_[REDACTED]"),
-    (re.compile(r"([?&](?:api_key|apikey)=)[^&\s\"']+", re.IGNORECASE), r"\1[REDACTED]"),
+    (re.compile(r"([?&](?:api_key|apikey|token|access_token|secret|auth|sig|invite|botToken)=)[^&\s\"']+", re.IGNORECASE), r"\1[REDACTED]"),
     (re.compile(r"(Bearer\s+)[A-Za-z0-9._-]{12,}", re.IGNORECASE), r"\1[REDACTED]"),
-    (re.compile(r"(?i)(?<=bot)\d{6,12}:[A-Za-z0-9_-]{25,}\b|\b\d{6,12}:[A-Za-z0-9_-]{25,}\b"), "[TG_BOT_TOKEN_REDACTED]"),
+    (re.compile(r"(?i)(?<=bot)\d{6,12}:[A-Za-z0-9_-]{25,}\b|(?<![A-Za-z0-9])\d{6,12}:[A-Za-z0-9_-]{25,}\b"), "[TG_BOT_TOKEN_REDACTED]"),
     (
         re.compile(
-            r'("(?:claim_token|magic_link|copyable_code|pass_token|user_psk|live_app_key|api_hash|private_key|admin_priv_key|session_token|tpkey_code|pwa_invite_link|whatsapp_share_text|telegram_share_text)"\s*:\s*")[^"]+(")',
+            r'("(?:claim_token|magic_link|copyable_code|pass_token|user_psk|live_app_key|api_hash|private_key|admin_priv_key|admin_escrow_x25519_priv|session_token|tpkey_code|fallback_code16|qr_fragment_url|pwa_invite_link|whatsapp_share_text|telegram_share_text|bot_token|auth_bot_token|delivery_bot_tokens|tmdb_bearer_token|tmdb_api_key|omdb_api_key|kinocheck_api_key|rapidapi_trailers_key|telegraph_access_token|tdlib_api_hash|health_secret|user_id_pepper|user_hash_pepper|webhook_secret)"\s*:\s*")((?:\\.|[^"\\])*)(")',
             re.IGNORECASE,
         ),
-        r"\1[REDACTED]\2",
+        r"\1[REDACTED]\3",
     ),
 ]
 
@@ -1428,10 +1429,14 @@ def _log_studio_warning(msg: str) -> None:
         with _STUDIO_LOG_LOCK:
             STUDIO_LOG_FILE.parent.mkdir(parents=True, exist_ok=True)
             os.chmod(STUDIO_LOG_FILE.parent, 0o700)
-            fd = os.open(str(STUDIO_LOG_FILE), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+            fd = os.open(
+                str(STUDIO_LOG_FILE),
+                os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0),
+                0o600,
+            )
             with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                os.fchmod(fh.fileno(), 0o600)
                 fh.write(line)
-            os.chmod(STUDIO_LOG_FILE, 0o600)
     except Exception:
         pass
     try:

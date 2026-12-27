@@ -1919,6 +1919,7 @@ export class TelePortCatalogSyncEngine {
 
         const upserts: DecryptedCatalogEntry[] = [];
         const deletes: string[] = [];
+        const latestDeleteRevById = new Map<string, number>();
         let blockedByMissingKey = false;
         let missingKeyVersion = 0;
         let decryptFailureCount = 0;
@@ -1971,9 +1972,15 @@ export class TelePortCatalogSyncEngine {
             // RAM (catalogMap) is mutated ONLY after storage.applyCatalogBatch succeeds!
             deletes.push(mediaId);
             pageDeletedIds.push(mediaId);
+            if (revId >= (latestDeleteRevById.get(mediaId) ?? -1)) {
+              latestDeleteRevById.set(mediaId, revId);
+            }
             const legacyAliasId = getLegacySeriesAliasMediaId(mediaId);
             if (legacyAliasId && legacyAliasId !== mediaId) {
               deletes.push(legacyAliasId);
+              if (revId >= (latestDeleteRevById.get(legacyAliasId) ?? -1)) {
+                latestDeleteRevById.set(legacyAliasId, revId);
+              }
               if (this.catalogMap.has(legacyAliasId)) {
                 pageDeletedIds.push(legacyAliasId);
               }
@@ -2016,6 +2023,9 @@ export class TelePortCatalogSyncEngine {
               const legacyAliasId = getLegacySeriesAliasMediaId(mediaId);
               if (legacyAliasId && legacyAliasId !== mediaId && this.catalogMap.has(legacyAliasId)) {
                 deletes.push(legacyAliasId);
+                if (revId >= (latestDeleteRevById.get(legacyAliasId) ?? -1)) {
+                  latestDeleteRevById.set(legacyAliasId, revId);
+                }
               }
               rowProcessedSafely = true;
             } catch (decryptErr) {
@@ -2136,18 +2146,43 @@ export class TelePortCatalogSyncEngine {
         }
 
         if (upserts.length > 0 || deletes.length > 0) {
-          await this.storage.applyCatalogBatch(upserts, deletes);
-          // Mutate in-memory catalogMap ONLY after IndexedDB persistence succeeded!
-          for (const delId of deletes) {
+          // Ensure RAM mutation matches CatalogIdbStorage.applyCatalogBatch ordering identically (upserts then deletes)
+          // and resolve any ID present in both arrays on the same page by latest revision_id (tombstone wins ties).
+          const latestUpsertById = new Map<string, DecryptedCatalogEntry>();
+          for (const entry of upserts) {
+            const prev = latestUpsertById.get(entry.media_id);
+            if (!prev || entry.revision_id >= prev.revision_id) {
+              latestUpsertById.set(entry.media_id, entry);
+            }
+          }
+          const safeUpserts: DecryptedCatalogEntry[] = [];
+          for (const [id, entry] of latestUpsertById.entries()) {
+            const delRev = latestDeleteRevById.get(id);
+            if (delRev === undefined || entry.revision_id > delRev) {
+              safeUpserts.push(entry);
+            }
+          }
+          const finalUpsertIds = new Set(safeUpserts.map((e) => e.media_id));
+          const appliedDeletes: string[] = [];
+          for (const delId of new Set(deletes)) {
+            if (!finalUpsertIds.has(delId)) {
+              appliedDeletes.push(delId);
+            }
+          }
+          await this.storage.applyCatalogBatch(safeUpserts, appliedDeletes);
+          // Mutate in-memory catalogMap ONLY after IndexedDB persistence succeeded, in exact same order!
+          for (const entry of safeUpserts) {
+            this.catalogMap.set(entry.media_id, entry);
+            totalUpserted++;
+          }
+          for (const delId of appliedDeletes) {
             this.catalogMap.delete(delId);
           }
           for (const delId of pageDeletedIds) {
-            allDeletedMediaIds.push(delId);
-            totalDeleted++;
-          }
-          for (const entry of upserts) {
-            this.catalogMap.set(entry.media_id, entry);
-            totalUpserted++;
+            if (!finalUpsertIds.has(delId)) {
+              allDeletedMediaIds.push(delId);
+              totalDeleted++;
+            }
           }
         }
 
@@ -3260,6 +3295,9 @@ export class TelePortCatalogSyncEngine {
           BUCKET_SIZE_USER_STATE
         );
         if (this.progressWriteSeq.get(progressKey) !== writeSeq) {
+          if (shouldDeleteLegacy) {
+            await this.storage.delete(CATALOG_IDB_STORES.WATCH_PROGRESS, legacyKey);
+          }
           return this.progressMap.get(progressKey) || record;
         }
         record.pending_encrypted_b64u = enc;
@@ -3271,6 +3309,9 @@ export class TelePortCatalogSyncEngine {
     }
 
     if (this.progressWriteSeq.get(progressKey) !== writeSeq) {
+      if (shouldDeleteLegacy) {
+        await this.storage.delete(CATALOG_IDB_STORES.WATCH_PROGRESS, legacyKey);
+      }
       return this.progressMap.get(progressKey) || record;
     }
 
@@ -3473,10 +3514,43 @@ export class TelePortCatalogSyncEngine {
     if (!this.keyring.hasUserPrivateKey() || !activeUh) return;
     if (this.cachedUserStateUserHash && this.cachedUserStateUserHash !== activeUh) return;
 
+    const resolveKeepaliveUrl = (relPath: string): { url: string; crossOrigin: boolean } | null => {
+      if (typeof window === 'undefined' || window.location?.origin !== 'https://appassets.androidplatform.net') {
+        return { url: relPath, crossOrigin: false };
+      }
+      const w = window as unknown as {
+        __TMA_BOOTSTRAP__?: { workerOrigin?: string };
+        __TMA_BOOT?: { workerOrigin?: string };
+      };
+      const rawOrigin = String(w.__TMA_BOOTSTRAP__?.workerOrigin || w.__TMA_BOOT?.workerOrigin || '').trim();
+      if (!rawOrigin || rawOrigin.includes('__TP_WORKER_ORIGIN__') || rawOrigin.includes('tp-export.invalid')) {
+        return null;
+      }
+      try {
+        const parsed = new URL(rawOrigin);
+        if (parsed.protocol !== 'https:' || parsed.username || parsed.password || parsed.hostname === 'appassets.androidplatform.net') {
+          return null;
+        }
+        const pinnedOrigins = Array.isArray(this.keyring.getMeta().origins)
+          ? this.keyring.getMeta().origins.filter(
+              (o) => typeof o === 'string' && o.startsWith('https://') && o !== 'https://appassets.androidplatform.net'
+            )
+          : [];
+        if (pinnedOrigins.length > 0 && !pinnedOrigins.includes(parsed.origin)) {
+          return null;
+        }
+        return { url: `${parsed.origin}${relPath}`, crossOrigin: true };
+      } catch {
+        return null;
+      }
+    };
+
     for (const rec of this.progressMap.values()) {
       if (!rec.dirty) continue;
       const expectedNextRev = Number(rec.revision_id || 0) + 1;
+      const target = resolveKeepaliveUrl('/api/user/progress');
       if (
+        target &&
         rec.pending_encrypted_b64u &&
         rec.pending_key_version &&
         rec.pending_revision_id === expectedNextRev
@@ -3500,11 +3574,12 @@ export class TelePortCatalogSyncEngine {
           body
         );
         try {
-          void fetch('/api/user/progress', {
+          void fetch(target.url, {
             method: 'POST',
             headers: progressHeaders,
             body,
             keepalive: true,
+            ...(target.crossOrigin ? { credentials: 'omit' as RequestCredentials } : {}),
           }).catch(() => {});
         } catch (_e) {}
       } else {
@@ -3515,7 +3590,9 @@ export class TelePortCatalogSyncEngine {
     for (const wl of this.watchlistMap.values()) {
       if (!wl.dirty) continue;
       const expectedNextRev = Number(wl.revision_id || 0) + 1;
+      const target = resolveKeepaliveUrl('/api/user/watchlist');
       if (
+        target &&
         wl.pending_encrypted_b64u &&
         wl.pending_key_version &&
         wl.pending_revision_id === expectedNextRev
@@ -3538,11 +3615,12 @@ export class TelePortCatalogSyncEngine {
           body
         );
         try {
-          void fetch('/api/user/watchlist', {
+          void fetch(target.url, {
             method: 'POST',
             headers: watchlistHeaders,
             body,
             keepalive: true,
+            ...(target.crossOrigin ? { credentials: 'omit' as RequestCredentials } : {}),
           }).catch(() => {});
         } catch (_e) {}
       } else {
@@ -3958,6 +4036,9 @@ export class TelePortCatalogSyncEngine {
           BUCKET_SIZE_USER_STATE
         );
         if (this.watchlistWriteSeq.get(key) !== writeSeq) {
+          if (shouldDeleteLegacy) {
+            await this.storage.delete(CATALOG_IDB_STORES.WATCHLIST, legacyKey);
+          }
           return this.watchlistMap.get(key) || record;
         }
         record.pending_encrypted_b64u = enc;
@@ -3967,6 +4048,9 @@ export class TelePortCatalogSyncEngine {
     }
 
     if (this.watchlistWriteSeq.get(key) !== writeSeq) {
+      if (shouldDeleteLegacy) {
+        await this.storage.delete(CATALOG_IDB_STORES.WATCHLIST, legacyKey);
+      }
       return this.watchlistMap.get(key) || record;
     }
 
@@ -4300,6 +4384,23 @@ export class TelePortCatalogSyncEngine {
         } catch (_mergeErr) {
           return false;
         }
+      } else if (
+        serverRow &&
+        (Number(serverRow.is_deleted) === 1 || serverRow.is_deleted === true) &&
+        !serverRow.encrypted_item_b64u &&
+        Number(serverRow.updated_at || 0) >= Number(latest.item.updated_at || latest.updated_at || 0)
+      ) {
+        latest.is_deleted = 1;
+        latest.updated_at = Number(serverRow.updated_at || latest.updated_at || Date.now());
+        latest.revision_id = Number(serverRow.revision_id || data.server_revision_id || latest.revision_id);
+        latest.dirty = false;
+        latest.pending_encrypted_b64u = undefined;
+        latest.pending_key_version = undefined;
+        latest.pending_revision_id = undefined;
+        this.watchlistMap.set(latest.watchlist_key, latest);
+        await this.storage.put(CATALOG_IDB_STORES.WATCHLIST, latest);
+        this.emitWatchlistUpdatedEvent();
+        return true;
       } else if (typeof data.server_revision_id === 'number') {
         latest.revision_id = data.server_revision_id;
         latest.pending_encrypted_b64u = undefined;
@@ -4759,7 +4860,7 @@ export class TelePortCatalogSyncEngine {
     if (watchlistMerged > 0) {
       this.emitWatchlistUpdatedEvent();
     }
-    return { ok: completedAllPages || decryptFailureCount > 0, progressMerged, watchlistMerged };
+    return { ok: completedAllPages && decryptFailureCount === 0, progressMerged, watchlistMerged };
   }
 
   // --------------------------------------------------------------------------

@@ -1840,7 +1840,8 @@ class AdminCockpitMixin:
 
             repo_dir = self.repo_dir_row.get_text().strip()
             db_name = self.db_name_row.get_text().strip()
-            sql, count_valid = build_storage_channels_upsert_sql(sel, role=role, zone=zone)
+            sql, valid_ids = build_storage_channels_upsert_sql(sel, role=role, zone=zone)
+            count_valid = len(valid_ids)
             if not sql or count_valid == 0:
                 self.show_toast("Keine gültigen Kanal-IDs zum Speichern.")
                 return

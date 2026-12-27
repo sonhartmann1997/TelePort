@@ -709,6 +709,11 @@ internal fun MainActivity.openNativeOptionsDialog() {
 }
 
 internal fun MainActivity.openNativeAppUpdateDialog() {
+    if (isFinishing || isDestroyed) return
+    if (HouseholdProfileStore.getActiveProfile(this).isGuest) {
+        Toast.makeText(this, "Gast-Profil: App-Updates sind gesperrt.", Toast.LENGTH_SHORT).show()
+        return
+    }
     rememberFocusBeforeNativeOverlay()
     activeApkUpdateJob?.cancel()
     val dialog = AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert).create()
@@ -909,8 +914,7 @@ internal fun MainActivity.openNativeAppUpdateDialog() {
                         context = applicationContext,
                         apkFile = dl.apkFile,
                         expectedSha256Hex = info.expectedSha256Hex,
-                        expectedMinVersionCode = info.remoteVersionCode,
-                        precomputedSha256Hex = dl.actualSha256Hex
+                        expectedMinVersionCode = info.remoteVersionCode
                     )
                     Pair(dl, verify)
                 }

@@ -15,7 +15,9 @@
     <!-- @TMA_STATIC_JS_START -->
     <script>
       const __TMA_BOOT = (typeof window !== "undefined" && window.__TMA_BOOTSTRAP__) || {};
-      const API_BASE = (__TMA_BOOT.workerOrigin || (typeof location !== "undefined" ? location.origin : "")) + "/api/tma";
+      const _rawBootWorkerOrigin = String((__TMA_BOOT && __TMA_BOOT.workerOrigin) || "").trim();
+      const _safeBootWorkerOrigin = (_rawBootWorkerOrigin && !_rawBootWorkerOrigin.includes("__TP_WORKER_ORIGIN__")) ? _rawBootWorkerOrigin.replace(/\\/+$/, "") : "";
+      const API_BASE = (_safeBootWorkerOrigin || (typeof location !== "undefined" ? location.origin : "")) + "/api/tma";
       const tg = window.Telegram && window.Telegram.WebApp ? window.Telegram.WebApp : null;
       window._tmaHomeScreenStatus = "unknown";
       window._tmaAppDeactivated = false;

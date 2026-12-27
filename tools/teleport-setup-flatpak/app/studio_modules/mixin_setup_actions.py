@@ -666,6 +666,9 @@ class SetupActionsMixin:
             return
         cur_bearer = self.tmdb_bearer_row.get_text().strip()
         if not cur_bearer or cur_bearer == jwt_tok:
+            pending_v = getattr(self, "_pending_vault_updates", None)
+            if isinstance(pending_v, dict):
+                pending_v.pop("TMDB_API_KEY", None)
             self._replace_row_text_safe(row, "")
             if cur_bearer != jwt_tok:
                 self.tmdb_bearer_row.set_text(jwt_tok)
@@ -2940,7 +2943,8 @@ class SetupActionsMixin:
                 sec_p = Path(vault_dir) / "cloudflare-worker-secrets.json"
                 if sec_p.is_file():
                     try:
-                        hs = str(json.loads(sec_p.read_text(encoding="utf-8")).get("HEALTH_SECRET") or "").strip()
+                        sec_obj = json.loads(sec_p.read_text(encoding="utf-8"))
+                        hs = str(sec_obj.get("HEALTH_SECRET") or sec_obj.get("TELEPORT_HEALTH_SECRET") or "").strip()
                         if hs:
                             h_headers["X-Health-Secret"] = hs
                     except Exception:

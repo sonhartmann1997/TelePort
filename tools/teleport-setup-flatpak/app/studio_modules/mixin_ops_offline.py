@@ -833,13 +833,7 @@ class OpsOfflineMixin:
 
         channels = raw_channels
         if raw_channels:
-            sanitized = sanitize_channel_ids_input(raw_channels)
-            if sanitized:
-                channels = sanitized
-                if sanitized != raw_channels:
-                    self.adm_bot_channels_row.set_text(sanitized)
-            parts = [p.strip() for p in re.split(r"[\s,;]+", channels) if p.strip()]
-            invalid_ch = [p for p in parts if not re.match(r"^-100\d{5,}$", p)]
+            replacement, valid_ids, invalid_ch = sanitize_channel_ids_input(raw_channels, multi=True)
             if invalid_ch:
                 self._set_entry_validation_state(
                     self.adm_bot_channels_row,
@@ -848,6 +842,9 @@ class OpsOfflineMixin:
                 )
                 self.show_toast(f"Ungültige Kanal-ID(s) ({', '.join(invalid_ch[:3])}) — alle IDs müssen mit -100 beginnen.")
                 return
+            if replacement is not None and replacement != raw_channels:
+                self.adm_bot_channels_row.set_text(replacement)
+            channels = ",".join(valid_ids)
             channels = ",".join(parts)
 
         repo_dir = self.repo_dir_row.get_text().strip()
@@ -1613,14 +1610,32 @@ class OpsOfflineMixin:
                 return False, "Zu wenig Speicherplatz (1-GB-StatFs-Notbremse verhindert Import)."
             dest_dir = DEFAULT_OFFLINE_VAULT_DIR / source_id
             self._ensure_private_dir_0700(dest_dir)
+            def _copy_nofollow_0600(src_file: Path, dst_file: Path) -> None:
+                if src_file.is_symlink():
+                    raise ValueError(f"Symlink aus Sicherheitsgründen blockiert: {src_file.name}")
+                in_fd = os.open(str(src_file), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+                try:
+                    out_fd = os.open(
+                        str(dst_file),
+                        os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0),
+                        0o600,
+                    )
+                    try:
+                        os.fchmod(out_fd, 0o600)
+                        with os.fdopen(in_fd, "rb", closefd=False) as inf, os.fdopen(out_fd, "wb", closefd=False) as outf:
+                            shutil.copyfileobj(inf, outf, length=1024 * 1024)
+                    finally:
+                        os.close(out_fd)
+                finally:
+                    os.close(in_fd)
+
             for cf in chunks:
-                dst = dest_dir / cf.name
-                shutil.copy2(cf, dst)
-                self._chmod_file_0600(dst)
+                if cf.is_symlink():
+                    return False, f"Import abgebrochen: Symlink „{cf.name}“ ist nicht erlaubt."
+                _copy_nofollow_0600(cf, dest_dir / cf.name)
             mf = src_dir / "manifest.json"
-            if mf.is_file():
-                shutil.copy2(mf, dest_dir / "manifest.json")
-                self._chmod_file_0600(dest_dir / "manifest.json")
+            if mf.is_file() and not mf.is_symlink():
+                _copy_nofollow_0600(mf, dest_dir / "manifest.json")
             GLib.idle_add(self._render_offline_vault_list)
             return True, f"{len(chunks)} verschlüsselte Chunks für „{source_id}“ importiert!"
 

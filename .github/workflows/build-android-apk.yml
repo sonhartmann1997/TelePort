@@ -178,7 +178,21 @@ jobs:
             } | LC_ALL=C sort -z | xargs -0 sha256sum | sha256sum | awk '{print $1}'
           )"
 
-          PREV_JSON="$(curl -fsSL "https://github.com/${REPO}/releases/download/latest-apk/apk-version.json" 2>/dev/null || true)"
+          GH_TOKEN="${{ github.token }}"
+          export GH_TOKEN
+          PREV_HTTP="$(curl -sS -o /tmp/prev-apk-version.json -w '%{http_code}' -L \
+            -H "Authorization: Bearer ${GH_TOKEN}" \
+            -H "Accept: application/vnd.github+json" \
+            "https://github.com/${REPO}/releases/download/latest-apk/apk-version.json" || echo "000")"
+          PREV_JSON=""
+          if [ "$PREV_HTTP" = "200" ]; then
+            PREV_JSON="$(cat /tmp/prev-apk-version.json)"
+          elif [ "$PREV_HTTP" != "404" ]; then
+            echo "::error::Konnte vorheriges apk-version.json nicht laden (HTTP ${PREV_HTTP}) — Abbruch statt versionCode-Reset auf 101."
+            rm -f /tmp/prev-apk-version.json
+            exit 1
+          fi
+          rm -f /tmp/prev-apk-version.json
           PREV_VER=""
           PREV_CODE="100"
           PREV_HASH=""

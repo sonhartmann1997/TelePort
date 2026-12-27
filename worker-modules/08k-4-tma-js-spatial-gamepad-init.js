@@ -503,7 +503,8 @@
         window.syncNativeKeepScreenOnClient = syncNativeKeepScreenOnClient;
 
         function openApkUpdateDownloadClient() {
-          const workerBase = String((typeof __TMA_BOOT !== "undefined" && __TMA_BOOT && __TMA_BOOT.workerOrigin) || (typeof location !== "undefined" ? location.origin : "")).replace(/\\/+$/, "");
+          const rawWBase = String((typeof __TMA_BOOT !== "undefined" && __TMA_BOOT && __TMA_BOOT.workerOrigin) || (typeof location !== "undefined" ? location.origin : "")).trim();
+          const workerBase = (rawWBase && !rawWBase.includes("__TP_WORKER_ORIGIN__") ? rawWBase : (typeof location !== "undefined" ? location.origin : "")).replace(/\\/+$/, "");
           const url = workerBase + "/download/teleport.apk";
           try {
             if (window.TelePortNative && typeof window.TelePortNative.openExternalUrl === "function") {
@@ -528,9 +529,13 @@
         async function runQuietApkUpdateCheckClient() {
           if (!isRunningInTelePortApkClient()) return;
           let localVer = "1.0.0";
+          let localVerCode = 0;
           try {
             if (window.TelePortNative && typeof window.TelePortNative.getAppVersion === "function") {
               localVer = String(window.TelePortNative.getAppVersion() || "1.0.0").trim();
+            }
+            if (window.TelePortNative && typeof window.TelePortNative.getAppVersionCode === "function") {
+              localVerCode = Number(window.TelePortNative.getAppVersionCode() || 0);
             }
           } catch (_e) {}
           const now = Date.now();
@@ -557,12 +562,15 @@
             }
           } catch (_e) {}
           try {
-            const apkOriginBase = String((typeof __TMA_BOOT !== "undefined" && __TMA_BOOT && __TMA_BOOT.workerOrigin) || (typeof location !== "undefined" ? location.origin : "")).replace(/\\/+$/, "");
+            const rawApkOrigin = String((typeof __TMA_BOOT !== "undefined" && __TMA_BOOT && __TMA_BOOT.workerOrigin) || (typeof location !== "undefined" ? location.origin : "")).trim();
+            const apkOriginBase = (rawApkOrigin && !rawApkOrigin.includes("__TP_WORKER_ORIGIN__") ? rawApkOrigin : "").replace(/\\/+$/, "");
+            if (!apkOriginBase || apkOriginBase === "https://appassets.androidplatform.net") return;
             const res = await fetch(apkOriginBase + "/api/apk/version", { method: "GET" });
             if (!res.ok) return;
             const data = await res.json();
             if (!data || !data.ok) return;
-            const hasUpdate = Boolean(data.configured && data.version && compareSemverClient(data.version, localVer) > 0);
+            const remoteCode = Number(data.versionCode || 0);
+            const hasUpdate = Boolean(data.configured && data.version && (compareSemverClient(data.version, localVer) > 0 || (compareSemverClient(data.version, localVer) === 0 && remoteCode > 0 && localVerCode > 0 && remoteCode > localVerCode)));
             const info = { checkedAt: now, localVersion: localVer, latestVersion: data.version || localVer, hasUpdate };
             window._teleportApkUpdateInfo = info;
             try { localStorage.setItem(APK_UPDATE_CACHE_KEY, JSON.stringify(info)); } catch (_e) {}

@@ -530,7 +530,7 @@ class ImportR2Mixin:
 
         r2_bkt_cur = self.r2_bucket_row.get_text().strip() if hasattr(self, "r2_bucket_row") else ""
         r2_url_cur = self.r2_public_url_row.get_text().strip() if hasattr(self, "r2_public_url_row") else ""
-        r2_url_ok = bool(r2_url_cur) and validate_https_url(r2_url_cur)
+        r2_url_ok = bool(r2_url_cur) and validate_https_url(r2_url_cur)[0] is True
         r2_ready = bool(r2_bkt_cur) and r2_url_ok
         r2_missing_url = bool(r2_bkt_cur) and not r2_url_ok
         if r2_missing_url:
@@ -803,7 +803,7 @@ class ImportR2Mixin:
             return False
         bucket = self.r2_bucket_row.get_text().strip() if hasattr(self, "r2_bucket_row") else ""
         r2_url = self.r2_public_url_row.get_text().strip() if hasattr(self, "r2_public_url_row") else ""
-        url_valid = bool(r2_url) and validate_https_url(r2_url)
+        url_valid = bool(r2_url) and validate_https_url(r2_url)[0] is True
         st = self._load_r2_snapshot_state()
         rev = int(st.get("snapshot_rev") or 0)
         tot_bytes = int(st.get("total_bytes") or 0)
@@ -890,7 +890,7 @@ class ImportR2Mixin:
         fallback_rev = int(self.start_rev_row.get_value())
         fallback_kv = int(self.key_version_row.get_value())
 
-        if r2_bucket and not validate_https_url(r2_public_url):
+        if r2_bucket and validate_https_url(r2_public_url)[0] is not True:
             self._refresh_r2_snapshot_status_ui()
             self.show_toast(
                 "⚠️ R2-Bucket gesetzt, aber Öffentliche R2-URL fehlt oder ist kein https:// — bitte ergänzen!"
@@ -974,11 +974,11 @@ class ImportR2Mixin:
 
         def _refresh_cockpit_and_ampel_after_snapshot() -> None:
             stats = self._fetch_d1_live_overview_quiet(repo_dir, db_name)
-            if stats.get("ok"):
+            if stats.get("status") == "ok":
                 self._last_d1_stats = stats
 
             def _ui_sync() -> bool:
-                if stats.get("ok") and hasattr(self, "_apply_d1_stats_to_admin_rows"):
+                if stats.get("status") == "ok" and hasattr(self, "_apply_d1_stats_to_admin_rows"):
                     self._apply_d1_stats_to_admin_rows(stats)
                 self._refresh_r2_snapshot_status_ui()
                 if hasattr(self, "_refresh_start_live_ampel"):
@@ -1026,7 +1026,7 @@ class ImportR2Mixin:
                 return True, ""
 
             if r2_bucket:
-                if validate_https_url(r2_public_url):
+                if validate_https_url(r2_public_url)[0] is True:
                     sync_wrangler_vars(repo_dir, {"R2_SNAPSHOT_PUBLIC_URL": r2_public_url})
                 else:
                     self._append_r2_snap_log(
@@ -1372,11 +1372,11 @@ class ImportR2Mixin:
                     except OSError:
                         pass
                 stats = self._fetch_d1_live_overview_quiet(repo_dir, db_name)
-                if stats.get("ok"):
+                if stats.get("status") == "ok":
                     self._last_d1_stats = stats
 
                 def _post_upload_ui() -> bool:
-                    if stats.get("ok") and hasattr(self, "_apply_d1_stats_to_admin_rows"):
+                    if stats.get("status") == "ok" and hasattr(self, "_apply_d1_stats_to_admin_rows"):
                         self._apply_d1_stats_to_admin_rows(stats)
                     if hasattr(self, "_refresh_start_live_ampel"):
                         self._refresh_start_live_ampel()

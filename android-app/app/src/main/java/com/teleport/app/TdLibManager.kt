@@ -135,8 +135,8 @@ class TdLibManager private constructor(
             maxEntries: Int = FILE_STATE_MAX_ENTRIES,
             protectedFileIdsProvider: () -> Set<Int> = { emptySet() }
         ) {
-            map[fileId] = value
             synchronized(lruLock) {
+                map[fileId] = value
                 order.remove(fileId)
                 order.add(fileId)
                 if (order.size > maxEntries) {
@@ -714,15 +714,15 @@ class TdLibManager private constructor(
     }
 
     private fun removeFileState(fileId: Int) {
-        fileStateById.remove(fileId)
         synchronized(fileStateLruLock) {
+            fileStateById.remove(fileId)
             fileStateOrder.remove(fileId)
         }
     }
 
     private fun clearFileStateCache() {
-        fileStateById.clear()
         synchronized(fileStateLruLock) {
+            fileStateById.clear()
             fileStateOrder.clear()
         }
     }
@@ -784,6 +784,24 @@ class TdLibManager private constructor(
             curState !is AuthUiState.WaitingForApiCredentials
         ) {
             return@withLock
+        }
+
+        val existingClient = tdClient
+        if (existingClient != null) {
+            val closed = closeClientAndAwaitClosed(
+                targetClient = existingClient,
+                timeoutMs = 4_000L,
+                onConfirmedClosed = {
+                    if (tdClient === existingClient) {
+                        tdClient = null
+                    }
+                    releaseHandoverLock()
+                }
+            )
+            if (!closed) {
+                _authUiState.value = AuthUiState.FatalError("Vorheriger TDLib-Client wird noch geschlossen — bitte kurz erneut versuchen.")
+                return@withLock
+            }
         }
 
         // Best-effort refresh of server vault config (active_bot_username + serverApiId/serverApiHash)
@@ -1039,8 +1057,6 @@ class TdLibManager private constructor(
             val isDifferentActiveHash = tdClient != null && !isDifferentActiveApiId &&
                 activeTdLibApiHash != validHash
 
-            keystoreVault.setCustomTgApiCredentials(apiId, validHash)
-
             if (isDifferentActiveApiId) {
                 if (!logoutAndResetSessionLocked()) {
                     closeFailureError = "TDLib-Client konnte vor dem Wechsel der API-ID nicht rechtzeitig geschlossen werden. Bitte erneut versuchen."
@@ -1068,6 +1084,8 @@ class TdLibManager private constructor(
                 }
                 activeTdLibApiHash = ""
             }
+
+            keystoreVault.setCustomTgApiCredentials(apiId, validHash)
 
             if (wasWaitingForCreds && preferPhoneLogin) {
                 // Proceed directly to phone number login after SetTdlibParameters (QR remains 1-click available)
@@ -1141,11 +1159,10 @@ class TdLibManager private constructor(
         clientMutex.withLock {
             val prevSessionApiId = activeTdLibApiId.takeIf { it > 0 }
                 ?: prefs.getInt(KEY_LAST_TDLIB_SESSION_API_ID, 0)
-            keystoreVault.clearCustomTgApiCredentials()
-            nextResolved = keystoreVault.resolveEffectiveTdLibCredentials()
-            val nextApiId = nextResolved?.apiId ?: 0
-            val needsReset = (prevSessionApiId > 0 && prevSessionApiId != nextApiId) ||
-                (tdClient != null && nextResolved == null)
+            val fallbackServerCreds = keystoreVault.getServerTdLibCredentials()
+            val nextApiIdPreview = fallbackServerCreds?.apiId ?: 0
+            val needsReset = (prevSessionApiId > 0 && prevSessionApiId != nextApiIdPreview) ||
+                (tdClient != null && fallbackServerCreds == null)
 
             if (needsReset) {
                 if (!logoutAndResetSessionLocked()) {
@@ -1154,6 +1171,8 @@ class TdLibManager private constructor(
                 }
                 didResetSession = true
             }
+            keystoreVault.clearCustomTgApiCredentials()
+            nextResolved = keystoreVault.resolveEffectiveTdLibCredentials()
             if (nextResolved == null) {
                 _authUiState.value = AuthUiState.WaitingForApiCredentials()
             }
@@ -1302,9 +1321,19 @@ class TdLibManager private constructor(
 
         _authUiState.value = AuthUiState.InitializingParameters
 
-        val clientHolder = arrayOfNulls<Client>(1)
+        val bindLock = Any()
+        var boundClient: Client? = null
+        val preBindQueue = java.util.ArrayDeque<TdApi.Object>()
         val updatesHandler = Client.ResultHandler { obj ->
-            handleIncomingTdLibObject(obj, clientHolder[0])
+            val src = synchronized(bindLock) {
+                val c = boundClient
+                if (c == null) {
+                    if (obj != null) preBindQueue.addLast(obj)
+                    return@ResultHandler
+                }
+                c
+            }
+            handleIncomingTdLibObject(obj, src)
         }
         val exceptionHandler = Client.ExceptionHandler { err ->
             handleTdLibException(err)
@@ -1316,9 +1345,18 @@ class TdLibManager private constructor(
             releaseHandoverLock()
             throw err
         }
-        clientHolder[0] = created
-        clientClosedDeferreds[created] = CompletableDeferred()
-        tdClient = created
+        val drained = mutableListOf<TdApi.Object>()
+        synchronized(bindLock) {
+            clientClosedDeferreds[created] = CompletableDeferred()
+            tdClient = created
+            boundClient = created
+            while (preBindQueue.isNotEmpty()) {
+                drained.add(preBindQueue.removeFirst())
+            }
+        }
+        for (queued in drained) {
+            handleIncomingTdLibObject(queued, created)
+        }
         applyCurrentNetworkTypeToTdLib()
     }
 
@@ -1529,7 +1567,7 @@ class TdLibManager private constructor(
                 activeTdLibApiHash = ""
                 clientMutex.withLock {
                     val failedClient = tdClient
-                    if (failedClient != null) {
+                    val closed = if (failedClient != null) {
                         closeClientAndAwaitClosed(
                             targetClient = failedClient,
                             timeoutMs = 4_000L,
@@ -1542,10 +1580,17 @@ class TdLibManager private constructor(
                         )
                     } else {
                         releaseHandoverLock()
+                        true
                     }
-                    _authUiState.value = AuthUiState.WaitingForApiCredentials(
-                        errorHint = "Telegram lehnt API-ID oder API-Hash ab (${e.message}). Bitte Eingabe prüfen."
-                    )
+                    if (closed) {
+                        _authUiState.value = AuthUiState.WaitingForApiCredentials(
+                            errorHint = "Telegram lehnt API-ID oder API-Hash ab (${e.message}). Bitte Eingabe prüfen."
+                        )
+                    } else {
+                        _authUiState.value = AuthUiState.FatalError(
+                            "Telegram lehnt API-Daten ab (${e.message}), und der TDLib-Client wird noch geschlossen."
+                        )
+                    }
                 }
             } else {
                 _authUiState.value = AuthUiState.FatalError("TDLib-Parameter-Fehler: ${e.message}")
@@ -2883,17 +2928,7 @@ class TdLibManager private constructor(
                 throw IOException("Konnte TDLib-Datenbankschlüssel nicht persistent speichern.")
             }
             if (mustResetCorruptDb) {
-                try {
-                    authSnapshotFile.delete()
-                    authSnapshotTmpFile.delete()
-                } catch (_e: Exception) {
-                }
-                try {
-                    tdlibDatabaseDirectory.listFiles()?.forEach { file ->
-                        file.deleteRecursively()
-                    }
-                } catch (_e: Exception) {
-                }
+                wipeLocalTdLibDatabaseLocked()
             }
         } catch (e: TeleportKeystoreVault.Companion.ClockNotSyncedException) {
             java.util.Arrays.fill(freshKey, 0.toByte())

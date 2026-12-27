@@ -4,6 +4,7 @@ import org.json.JSONObject
 import java.io.BufferedInputStream
 import java.io.BufferedOutputStream
 import java.io.File
+import java.io.IOException
 import java.io.RandomAccessFile
 import java.net.Inet4Address
 import java.net.InetAddress
@@ -826,7 +827,8 @@ class LanDirectP2pServer(
     private var activeSessionRunning: AtomicBoolean? = null
     private val activeClientCount = AtomicInteger(0)
     private val activeClientSockets = ConcurrentHashMap.newKeySet<Socket>()
-    private val activeWriteLastProgressNanos = ConcurrentHashMap<Socket, AtomicLong>()
+    @Volatile
+    private var activeWriteProgressMap: ConcurrentHashMap<Socket, AtomicLong>? = null
     private var serverSocket: ServerSocket? = null
     private var acceptThread: Thread? = null
     private var refreshThread: Thread? = null
@@ -930,7 +932,9 @@ class LanDirectP2pServer(
 
         val sock = ServerSocket(0, 16, InetAddress.getByName(lanIp))
         val sessionRunning = AtomicBoolean(true)
+        val sessionWriteProgress = ConcurrentHashMap<Socket, AtomicLong>()
         activeSessionRunning = sessionRunning
+        activeWriteProgressMap = sessionWriteProgress
         serverSocket = sock
         allowlistCache = cache
         activeHeaderReadDeadlineMs = headerReadDeadlineMs.coerceAtLeast(100L)
@@ -949,11 +953,11 @@ class LanDirectP2pServer(
                     if (!sessionRunning.get()) break
                 }
                 if (!sessionRunning.get()) break
-                if (activeWriteLastProgressNanos.isEmpty()) continue
+                if (sessionWriteProgress.isEmpty()) continue
                 val nowNanos = System.nanoTime()
-                for ((clientSock, lastProgress) in activeWriteLastProgressNanos.entries) {
+                for ((clientSock, lastProgress) in sessionWriteProgress.entries) {
                     if ((nowNanos - lastProgress.get()) > watchdogTimeoutNanos) {
-                        activeWriteLastProgressNanos.remove(clientSock, lastProgress)
+                        sessionWriteProgress.remove(clientSock, lastProgress)
                         try {
                             clientSock.close()
                         } catch (_e: Exception) {
@@ -1009,7 +1013,9 @@ class LanDirectP2pServer(
                     try {
                         clientPool.execute {
                             try {
-                                handleClientSocket(client, noBackupFilesDir, cache)
+                                handleClientSocket(client, noBackupFilesDir, cache, sessionWriteProgress)
+                            } catch (_io: IOException) {
+                                // Peer disconnected, timed out, or closed by write-stall watchdog
                             } finally {
                                 activeClientCount.decrementAndGet()
                             }
@@ -1042,10 +1048,14 @@ class LanDirectP2pServer(
         refreshThread = null
         try {
             writeWatchdogThread?.interrupt()
+            if (writeWatchdogThread !== Thread.currentThread()) {
+                writeWatchdogThread?.join(200L)
+            }
         } catch (_e: Exception) {
         }
         writeWatchdogThread = null
-        activeWriteLastProgressNanos.clear()
+        activeWriteProgressMap?.clear()
+        activeWriteProgressMap = null
         try {
             serverSocket?.close()
         } catch (_e: Exception) {
@@ -1073,7 +1083,8 @@ class LanDirectP2pServer(
     private fun handleClientSocket(
         socket: Socket,
         noBackupFilesDir: File,
-        cache: HouseholdAllowlistCache
+        cache: HouseholdAllowlistCache,
+        sessionWriteProgress: ConcurrentHashMap<Socket, AtomicLong>
     ) {
         activeClientSockets.add(socket)
         try {
@@ -1116,7 +1127,7 @@ class LanDirectP2pServer(
 
             s.soTimeout = RESPONSE_SOCKET_TIMEOUT_MS
             val writeProgressNanos = AtomicLong(System.nanoTime())
-            activeWriteLastProgressNanos[s] = writeProgressNanos
+            sessionWriteProgress[s] = writeProgressNanos
             try {
                 val out = BufferedOutputStream(s.getOutputStream())
                 writeProgressNanos.set(System.nanoTime())
@@ -1139,12 +1150,14 @@ class LanDirectP2pServer(
                 writeProgressNanos.set(System.nanoTime())
                 out.flush()
                 writeProgressNanos.set(System.nanoTime())
+            } catch (_io: IOException) {
+                // Socket closed by peer or write-stall watchdog; clean shutdown without crashing process
             } finally {
-                activeWriteLastProgressNanos.remove(s, writeProgressNanos)
+                sessionWriteProgress.remove(s, writeProgressNanos)
             }
         }
         } finally {
-            activeWriteLastProgressNanos.remove(socket)
+            sessionWriteProgress.remove(socket)
             activeClientSockets.remove(socket)
         }
     }

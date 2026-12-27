@@ -245,6 +245,9 @@ function tpV1ResolveCorsOrigin(request, url, env) {
   if (allowedList.includes(reqOrigin)) {
     return reqOrigin;
   }
+  if (reqOrigin === "https://appassets.androidplatform.net") {
+    return reqOrigin;
+  }
   try {
     const parsed = new URL(reqOrigin);
     const isHttps = parsed.protocol === "https:";
@@ -568,13 +571,19 @@ async function tpV1ConsumeDurableDevSigReplay(rawDb, sigKey, actorUserHash, nowM
   const nonceKey = `devsig:${digest}`;
   const expiresAt = nowMs + TP_V1_DEV_SIG_REPLAY_TTL_MS;
   const owner = String(actorUserHash || "device").slice(0, 128);
-  const res = await tpV1RunD1BatchWithRetry(rawDb, [
-    rawDb
-      .prepare(
-        "INSERT OR IGNORE INTO admin_nonces (nonce, admin_user_hash, expires_at, created_at) VALUES (?1, ?2, ?3, ?4)"
-      )
-      .bind(nonceKey, owner, expiresAt, nowMs),
-  ]);
+  let res;
+  try {
+    res = await tpV1RunD1BatchWithRetry(rawDb, [
+      rawDb
+        .prepare(
+          "INSERT OR IGNORE INTO admin_nonces (nonce, admin_user_hash, expires_at, created_at) VALUES (?1, ?2, ?3, ?4)"
+        )
+        .bind(nonceKey, owner, expiresAt, nowMs),
+    ]);
+  } catch (err) {
+    TP_V1_DEV_SIG_REPLAY_MAP.delete(sigKey);
+    throw err;
+  }
   return Number(res?.[0]?.meta?.changes ?? 0) === 1;
 }
 

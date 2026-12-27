@@ -1160,15 +1160,19 @@ class ShellAmpelMixin:
             with _STUDIO_LOG_LOCK:
                 STUDIO_LOG_FILE.parent.mkdir(parents=True, exist_ok=True)
                 os.chmod(STUDIO_LOG_FILE.parent, 0o700)
-                if STUDIO_LOG_FILE.is_file() and STUDIO_LOG_FILE.stat().st_size > 2 * 1024 * 1024:
-                    tail_bytes = STUDIO_LOG_FILE.read_bytes()[-(512 * 1024) :]
-                    trim_fd = os.open(str(STUDIO_LOG_FILE), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+                nofollow = getattr(os, "O_NOFOLLOW", 0)
+                if STUDIO_LOG_FILE.is_file() and not STUDIO_LOG_FILE.is_symlink() and STUDIO_LOG_FILE.stat().st_size > 2 * 1024 * 1024:
+                    rfd = os.open(str(STUDIO_LOG_FILE), os.O_RDONLY | nofollow)
+                    with os.fdopen(rfd, "rb") as rfh:
+                        tail_bytes = rfh.read()[-(512 * 1024) :]
+                    trim_fd = os.open(str(STUDIO_LOG_FILE), os.O_WRONLY | os.O_CREAT | os.O_TRUNC | nofollow, 0o600)
                     with os.fdopen(trim_fd, "wb") as tfh:
+                        os.fchmod(tfh.fileno(), 0o600)
                         tfh.write(tail_bytes)
-                fd = os.open(str(STUDIO_LOG_FILE), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+                fd = os.open(str(STUDIO_LOG_FILE), os.O_WRONLY | os.O_CREAT | os.O_APPEND | nofollow, 0o600)
                 with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    os.fchmod(fh.fileno(), 0o600)
                     fh.write(line)
-                os.chmod(STUDIO_LOG_FILE, 0o600)
         except Exception:
             pass
 

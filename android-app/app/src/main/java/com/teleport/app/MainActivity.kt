@@ -1160,7 +1160,15 @@ class MainActivity : Activity() {
                 val pathLower = (uri.path ?: "").lowercase()
                 val reqOrigin = ServerConfigStore.extractOrigin(uri.toString())
 
-                // APK-Download-Links immer an den System-Browser / Paket-Installer übergeben
+                // APK-Download-Links immer über den verifizierten nativen Updater (oder Gast-Sperre) routen
+                if (scheme == "https" && pathLower == "/download/teleport.apk") {
+                    if (HouseholdProfileStore.getActiveProfile(this@MainActivity).isGuest) {
+                        Toast.makeText(this@MainActivity, "Gast-Profil: App-Updates sind gesperrt.", Toast.LENGTH_SHORT).show()
+                        return true
+                    }
+                    openNativeAppUpdateDialog()
+                    return true
+                }
                 if (scheme == "https" && (pathLower.endsWith(".apk") || pathLower.startsWith("/download/"))) {
                     openSafeExternalIntent(uri.toString())
                     return true
@@ -3201,11 +3209,32 @@ class MainActivity : Activity() {
             awaitingUnknownSourcesPermissionForApkInstall = false
             val stagedApk = pendingVerifiedUpdateApkFile?.takeIf { it.isFile }
             if (stagedApk != null && TeleportAppUpdater.canRequestPackageInstalls(this)) {
-                mainHandler.post {
+                activityScope.launch {
+                    val reVerify = withContext(Dispatchers.IO) {
+                        TeleportAppUpdater.verifyDownloadedApk(
+                            context = applicationContext,
+                            apkFile = stagedApk,
+                            expectedSha256Hex = null,
+                            expectedMinVersionCode = null
+                        )
+                    }
                     if (!isFinishing && !isDestroyed) {
-                        launchVerifiedApkInstallFlow(stagedApk)
+                        if (reVerify.ok) {
+                            launchVerifiedApkInstallFlow(stagedApk)
+                        } else {
+                            TeleportAppUpdater.cleanupStagedApks(applicationContext)
+                            pendingVerifiedUpdateApkFile = null
+                            Toast.makeText(
+                                this@MainActivity,
+                                "Update-Prüfung fehlgeschlagen: ${reVerify.reason ?: "Unbekannt"}",
+                                Toast.LENGTH_LONG
+                            ).show()
+                        }
                     }
                 }
+            } else if (stagedApk != null) {
+                TeleportAppUpdater.cleanupStagedApks(applicationContext)
+                pendingVerifiedUpdateApkFile = null
             }
         }
         if (::setupOverlay.isInitialized && setupOverlay.visibility == View.VISIBLE && !isInitialSyncOverlayVisible && lanQrSetupServer == null) {
@@ -3375,6 +3404,7 @@ class MainActivity : Activity() {
         @JavascriptInterface
         fun checkAndInstallAppUpdate() {
             if (!isTrustedBridgeOrigin()) return
+            if (HouseholdProfileStore.getActiveProfile(this@MainActivity).isGuest) return
             mainHandler.post {
                 if (isFinishing || isDestroyed) return@post
                 openNativeAppUpdateDialog()
@@ -3516,13 +3546,7 @@ class MainActivity : Activity() {
                 val prevActiveApiId = beforeStatus.optInt("active_session_api_id", 0)
                 val willResetSession = prevActiveApiId > 0 && prevActiveApiId != parsedId
 
-                // Persist immediately so subsequent JS status reads reflect the new BYO credentials
-                keystoreVault.setCustomTgApiCredentials(parsedId, validHash)
-                if (willResetSession) {
-                    setTdlibNativeAuthorized(false)
-                }
-
-                // Perform clean TDLib LogOut/reset (if needed) and restart asynchronously off the bridge thread
+                // Persist & reset TDLib atomically inside TdLibManager.clientMutex off the bridge thread
                 tdManager.applyCustomApiCredentialsAsync(
                     apiId = parsedId,
                     apiHash = validHash,
@@ -3530,6 +3554,13 @@ class MainActivity : Activity() {
                 ) { res ->
                     if (res.sessionReset) {
                         setTdlibNativeAuthorized(false)
+                    }
+                    if (!res.ok && !res.error.isNullOrBlank()) {
+                        mainHandler.post {
+                            if (!isFinishing && !isDestroyed) {
+                                Toast.makeText(this@MainActivity, res.error, Toast.LENGTH_LONG).show()
+                            }
+                        }
                     }
                     notifyWebViewNativeStatusChanged()
                 }
@@ -3577,8 +3608,14 @@ class MainActivity : Activity() {
 
                 // Perform vault deletion + TDLib LogOut/reset atomically inside TdLibManager.clientMutex
                 tdManager.clearCustomApiCredentialsAsync { res ->
-                    if (res.sessionReset || res.waitingForCredentials) {
+                    if (res.ok && (res.sessionReset || res.waitingForCredentials)) {
                         setTdlibNativeAuthorized(false)
+                    } else if (!res.ok && !res.error.isNullOrBlank()) {
+                        mainHandler.post {
+                            if (!isFinishing && !isDestroyed) {
+                                Toast.makeText(this@MainActivity, res.error, Toast.LENGTH_LONG).show()
+                            }
+                        }
                     }
                     notifyWebViewNativeStatusChanged()
                 }
@@ -4292,9 +4329,8 @@ class MainActivity : Activity() {
             val parsedPath = (parsedUri?.path ?: "").lowercase(Locale.ROOT)
             // Intercept WebView APK download requests (including from offline appassets origin)
             // and route them through the native verified HTTPS updater against configuredServerOrigin.
-            if (target.startsWith("https://", ignoreCase = true) &&
-                (parsedPath == "/download/teleport.apk" || parsedPath.endsWith("/download/teleport.apk"))
-            ) {
+            if (target.startsWith("https://", ignoreCase = true) && parsedPath == "/download/teleport.apk") {
+                if (HouseholdProfileStore.getActiveProfile(this@MainActivity).isGuest) return
                 mainHandler.post {
                     if (isFinishing || isDestroyed) return@post
                     openNativeAppUpdateDialog()

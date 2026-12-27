@@ -899,7 +899,7 @@ class OfflineVaultAndLanP2pTest {
             assertNotNull(bound)
             val (host, port) = bound!!
 
-            val writeMapField = LanDirectP2pServer::class.java.getDeclaredField("activeWriteLastProgressNanos")
+            val writeMapField = LanDirectP2pServer::class.java.getDeclaredField("activeWriteProgressMap")
             writeMapField.isAccessible = true
             @Suppress("UNCHECKED_CAST")
             val activeWrites = writeMapField.get(server) as java.util.concurrent.ConcurrentHashMap<Socket, java.util.concurrent.atomic.AtomicLong>
@@ -914,7 +914,7 @@ class OfflineVaultAndLanP2pTest {
                 Thread.sleep(25L)
             }
             assertTrue("Write-timeout watchdog MUST forcibly close stalled socket", stalledServerSide.isClosed)
-            assertFalse("Stalled socket MUST be evicted from activeWriteLastProgressNanos", activeWrites.containsKey(stalledServerSide))
+            assertFalse("Stalled socket MUST be evicted from activeWriteProgressMap", activeWrites.containsKey(stalledServerSide))
 
             // Healthy client transfer continues unaffected
             val slice = LanDirectP2pClient.fetchEncryptedChunkRange(

@@ -2321,7 +2321,16 @@
           const adminPub = tpV1NormalizeAdminPubKeyB64u(
             env?.ADMIN_ED25519_PUBLIC_KEY || env?.TELEPORT_ADMIN_PUBKEY || ""
           );
-          if (adminPub && typeof tpV14VerifyEd25519StrictB64u === "function") {
+          if (!adminPub || typeof tpV14VerifyEd25519StrictB64u !== "function") {
+            return tpV1JsonResponse(
+              request,
+              url,
+              env,
+              { ok: false, error: "ADMIN_SIGNATURE_VERIFIER_UNAVAILABLE" },
+              503
+            );
+          }
+          {
             const encLenField = (val) => {
               const utf8 = tpV1Utf8Bytes(String(val));
               const out = new Uint8Array(4 + utf8.byteLength);

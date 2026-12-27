@@ -1,9 +1,9 @@
 {
   "version": 1,
-  "index_sha256": "27cd91d2685c7457a429739a7fe76aa5ae50da50645b408d213bb1b6a745d3af",
+  "index_sha256": "f442fc53179a7ac2113b4a9f7286dbae1cd1278eff0e80f99a8eea7364fcdbca",
   "assets": {
-    "tma-app.52ca167655.js": "52ca16765536757d804accbcaf5bcf33241933a11f18c3d99f4707703b8535c1",
-    "tma-crypto.bf874c46a8.js": "bf874c46a8aef7b485ad4a8c0c9d17827bf67c9c128b2ae7311ed79b4116ecc9",
+    "tma-app.7c6aaffd35.js": "7c6aaffd358e7e50fa9cc6604e266523038fdb2338c19f3a40cc294d2d314f72",
+    "tma-crypto.fe041957a1.js": "fe041957a1d63ed86e890651660ca80bb9ce34d32dff0f565273985cad87f7d6",
     "tma-device-tv.f96b6b5944.css": "f96b6b59441af8159074f44066f821a6a185cf0afa94f96d58fbc1a71b63f6a6",
     "tma-modals.9fe40d7e5c.js": "9fe40d7e5ca1c73c9853c598897895176f1c568c18a59b10e3bba051d48cdb5a",
     "tma-spatial.85185c1667.js": "85185c16677fcb80ff564e6285bf40f8e9c70fb53d5aa2f8ce73a69091c329b9",

@@ -902,6 +902,27 @@ class TeleportKeystoreVault(context: Context) {
     }
 
     /**
+     * Returns ONLY server-provided Telegram API credentials (ignoring custom BYO credentials),
+     * used to preview the fallback target before atomically clearing custom credentials.
+     */
+    fun getServerTdLibCredentials(): ResolvedTdLibCredentials? {
+        return synchronized(lock) {
+            val s = getSnapshotLocked()
+            val serverId = s.serverApiId
+            val validServerHash = normalizeValidTgApiHash(s.serverApiHash)
+            if (serverId != null && isValidTgApiId(serverId) && validServerHash != null) {
+                ResolvedTdLibCredentials(
+                    apiId = serverId,
+                    apiHash = validServerHash,
+                    source = TdLibCredentialSource.SERVER
+                )
+            } else {
+                null
+            }
+        }
+    }
+
+    /**
      * Returns ONLY user-supplied BYO Telegram API credentials (`customApiId`/`customApiHash`),
      * or `null` if none are stored. Never returns server-provided credentials.
      */

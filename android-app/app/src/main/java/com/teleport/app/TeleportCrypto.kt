@@ -390,7 +390,7 @@ object TeleportCrypto {
         require(maxBytes in 1..INFLATE_MAX_SNAPSHOT_CHUNK_BYTES) {
             "Invalid maxBytes ($maxBytes): must be in 1..$INFLATE_MAX_SNAPSHOT_CHUNK_BYTES"
         }
-        require(offset >= 0 && length >= 0 && offset + length <= deflated.size) {
+        require(offset >= 0 && length >= 0 && length <= deflated.size - offset) {
             "Invalid deflate slice bounds"
         }
         if (length == 0) {

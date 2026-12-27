@@ -15,6 +15,7 @@ import android.provider.Settings
 import androidx.core.content.FileProvider
 import androidx.core.content.IntentCompat
 import androidx.core.content.pm.PackageInfoCompat
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONObject
@@ -22,10 +23,12 @@ import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.IOException
+import java.net.InetAddress
 import java.net.URI
 import java.net.URL
 import java.security.MessageDigest
 import java.util.Locale
+import java.util.UUID
 import java.util.concurrent.TimeUnit
 
 /**
@@ -114,13 +117,25 @@ object TeleportAppUpdater {
         } catch (_e: Exception) {
             return null
         }
+        val httpUrl = trimmed.toHttpUrlOrNull() ?: return null
         val scheme = uri.scheme?.lowercase(Locale.ROOT) ?: return null
-        if (scheme != "https") return null
-        if (!uri.rawUserInfo.isNullOrEmpty()) return null
+        if (scheme != "https" || httpUrl.scheme != "https") return null
+        if (!uri.rawUserInfo.isNullOrEmpty() || httpUrl.username.isNotEmpty() || httpUrl.password.isNotEmpty()) return null
         val host = uri.host?.lowercase(Locale.ROOT)?.trim() ?: return null
-        if (host.isEmpty() || !host.contains(".") || host.endsWith(".")) return null
+        val canonHost = httpUrl.host.lowercase(Locale.ROOT).trim().removePrefix("[").removeSuffix("]")
+        if (host.isEmpty() || canonHost.isEmpty() || !canonHost.contains(".") && !canonHost.contains(":") || canonHost.endsWith(".")) return null
 
-        val cleanHost = host.removePrefix("[").removeSuffix("]")
+        val cleanHost = canonHost
+        if (cleanHost.matches(Regex("^\\d{1,3}(?:\\.\\d{1,3}){3}$")) || cleanHost.contains(':')) {
+            val ipAddr = try {
+                InetAddress.getByName(cleanHost)
+            } catch (_e: Exception) {
+                return null
+            }
+            if (TeleportAuthClient.isNonPublicIpAddress(ipAddr)) {
+                return null
+            }
+        }
         if (cleanHost.equals("appassets.androidplatform.net", ignoreCase = true) ||
             cleanHost.endsWith(".androidplatform.net")
         ) {
@@ -334,6 +349,21 @@ object TeleportAppUpdater {
         )
     }
 
+    private fun JSONObject.optCleanString(key: String): String {
+        if (!has(key) || isNull(key)) return ""
+        return optString(key, "").trim()
+    }
+
+    private fun isAllowedRedirectHost(targetHost: String, originHost: String): Boolean {
+        val h = targetHost.lowercase(Locale.ROOT)
+        val o = originHost.lowercase(Locale.ROOT)
+        return h == o ||
+            h == "github.com" ||
+            h == "objects.githubusercontent.com" ||
+            h == "release-assets.githubusercontent.com" ||
+            h.endsWith(".githubusercontent.com")
+    }
+
     fun parseUpdateMetadataJson(
         origin: String,
         bodyJson: String,
@@ -343,19 +373,19 @@ object TeleportAppUpdater {
         val obj = JSONObject(bodyJson)
         val ok = obj.optBoolean("ok", false)
         val configured = ok && obj.optBoolean("configured", false)
-        val remoteVer = obj.optString("version", "").trim()
-        val remoteCodeRaw = obj.optLong("versionCode", -1L)
+        val remoteVer = obj.optCleanString("version")
+        val remoteCodeRaw = if (obj.has("versionCode") && !obj.isNull("versionCode")) obj.optLong("versionCode", -1L) else -1L
         val remoteCode = remoteCodeRaw.takeIf { it > 0L }
-        val rawSha = obj.optString("sha256", "").trim()
-            .ifEmpty { obj.optString("apkSha256", "").trim() }
-            .ifEmpty { obj.optString("sha256_hex", "").trim() }
+        val rawSha = obj.optCleanString("sha256")
+            .ifEmpty { obj.optCleanString("apkSha256") }
+            .ifEmpty { obj.optCleanString("sha256_hex") }
         val expectedSha = if (rawSha.isNotEmpty()) {
             normalizeOptionalSha256Hex(rawSha)
                 ?: throw SecurityException("Server lieferte einen ungültigen APK-SHA-256-Wert.")
         } else {
             null
         }
-        val downloadPath = normalizeSafeDownloadPath(obj.optString("downloadPath", DEFAULT_DOWNLOAD_PATH))
+        val downloadPath = normalizeSafeDownloadPath(obj.optCleanString("downloadPath").ifEmpty { DEFAULT_DOWNLOAD_PATH })
         val hasUpdate = configured && isRemoteVersionNewer(
             remoteVersionName = remoteVer,
             remoteVersionCode = remoteCode,
@@ -487,8 +517,12 @@ object TeleportAppUpdater {
                     } catch (_e: Exception) {
                         throw SecurityException("Ungültiges Weiterleitungsziel beim APK-Download.")
                     }
-                    if (validateHttpsPublicUrl(resolvedNext) == null) {
-                        throw SecurityException("Weiterleitung auf unsichere oder nicht-öffentliche Adresse blockiert.")
+                    val nextUri = validateHttpsPublicUrl(resolvedNext)
+                        ?: throw SecurityException("Weiterleitung auf unsichere oder nicht-öffentliche Adresse blockiert.")
+                    val originHost = validateHttpsPublicUrl(origin)?.host.orEmpty()
+                    val nextHost = nextUri.host.orEmpty()
+                    if (!isAllowedRedirectHost(nextHost, originHost)) {
+                        throw SecurityException("Weiterleitung auf nicht freigegebenen Host ($nextHost) blockiert.")
                     }
                     currentUrl = resolvedNext
                     redirects++
@@ -509,9 +543,9 @@ object TeleportAppUpdater {
                 }
 
                 val updatesDir = getUpdatesCacheDir(context)
-                val tmpFile = File(updatesDir, "teleport-update.apk.tmp")
-                val finalFile = File(updatesDir, "teleport-update.apk")
-                if (tmpFile.exists()) tmpFile.delete()
+                val dlToken = UUID.randomUUID().toString().replace("-", "").take(16)
+                val tmpFile = File(updatesDir, "teleport-update-$dlToken.apk.tmp")
+                val finalFile = File(updatesDir, "teleport-update-$dlToken.apk")
 
                 val md = MessageDigest.getInstance("SHA-256")
                 val buf = ByteArray(IO_BUFFER_BYTES)
@@ -521,6 +555,9 @@ object TeleportAppUpdater {
                     body.byteStream().use { input ->
                         FileOutputStream(tmpFile).use { fos ->
                             while (true) {
+                                if (Thread.currentThread().isInterrupted) {
+                                    throw IOException("APK-Download abgebrochen.")
+                                }
                                 val n = input.read(buf)
                                 if (n <= 0) break
                                 totalRead += n.toLong()
@@ -564,12 +601,9 @@ object TeleportAppUpdater {
     private fun extractSigningCertSha256Set(packageInfo: PackageInfo?): Set<String> {
         if (packageInfo == null) return emptySet()
         val rawSignatures: Array<Signature>? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-            val signingInfo = packageInfo.signingInfo
-            when {
-                signingInfo != null && signingInfo.hasMultipleSigners() -> signingInfo.apkContentsSigners
-                signingInfo != null -> signingInfo.signingCertificateHistory ?: signingInfo.apkContentsSigners
-                else -> packageInfo.signatures
-            }
+            val signingInfo = packageInfo.signingInfo ?: return emptySet()
+            if (signingInfo.hasMultipleSigners()) signingInfo.apkContentsSigners
+            else signingInfo.signingCertificateHistory ?: signingInfo.apkContentsSigners
         } else {
             packageInfo.signatures
         }
@@ -604,20 +638,13 @@ object TeleportAppUpdater {
         val pm = context.packageManager
         val path = apkFile.absolutePath
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            val info = pm.getPackageArchiveInfo(
+            return pm.getPackageArchiveInfo(
                 path,
                 PackageManager.PackageInfoFlags.of(PackageManager.GET_SIGNING_CERTIFICATES.toLong())
             )
-            if (info?.signingInfo != null) return info
-            return pm.getPackageArchiveInfo(
-                path,
-                PackageManager.PackageInfoFlags.of((PackageManager.GET_SIGNING_CERTIFICATES or PackageManager.GET_SIGNATURES).toLong())
-            ) ?: info
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-            val info = pm.getPackageArchiveInfo(path, PackageManager.GET_SIGNING_CERTIFICATES)
-            if (info?.signingInfo != null) return info
-            return pm.getPackageArchiveInfo(path, PackageManager.GET_SIGNATURES) ?: info
+            return pm.getPackageArchiveInfo(path, PackageManager.GET_SIGNING_CERTIFICATES)
         }
         return pm.getPackageArchiveInfo(path, PackageManager.GET_SIGNATURES)
     }

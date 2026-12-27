@@ -2544,7 +2544,7 @@ assert "tempfile.mkstemp" in exec_file_src and "0o600" in exec_file_src and "unl
 gi_mod = types.ModuleType("gi")
 gi_mod.require_version = lambda *a, **k: None
 gi_repo = types.ModuleType("gi.repository")
-for mod_name in ("Adw", "GLib", "Gdk", "Gtk"):
+for mod_name in ("Adw", "GLib", "Gdk", "Gio", "Gtk"):
     m = types.ModuleType(f"gi.repository.{mod_name}")
     class _Dummy:
         pass

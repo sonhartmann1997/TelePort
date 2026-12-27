@@ -22,6 +22,7 @@
     addOrigin(selfOrigin);
     addOrigin(env?.WEBAPP_URL);
     addOrigin(env?.WEBHOOK_URL);
+    allowedOrigins.add("https://appassets.androidplatform.net");
     if (env?.ALLOWED_ORIGINS) {
       String(env.ALLOWED_ORIGINS).split(",").forEach(addOrigin);
     }

@@ -380,11 +380,11 @@ def translate_teleport_cli_error(raw_output: str, fallback: str = "Aktion fehlge
         ),
         (
             "ESCROW_NOT_FOUND",
-            "Kein Rettungsschlüssel-Backup für dieses Konto vorhanden — deaktiviere „Rettungsschlüssel“ oder richte ihn zuerst unter „Freunde & Geräte“ → Sicherheit & Wartung ein.",
+            "Kein Rettungsschlüssel-Backup (Treuhänder) für dieses Konto vorhanden — deaktiviere „Rettungsschlüssel“ oder richte ihn zuerst unter „Freunde & Geräte“ → Sicherheit & Wartung ein.",
         ),
         (
             "INCOMPLETE_STAGED_" + "ENVELOPES",
-            "Schlüssel-Erneuerung gestoppt: Nicht alle aktiven Geräte haben den neuen Film-Schlüssel erhalten — bitte zuerst „Schlüssel senden“ ausführen.",
+            "2-Phasen-Schlüssel-Erneuerung gestoppt: Nicht alle aktiven Geräte haben den neuen Film-Schlüssel erhalten — bitte zuerst „Schlüssel senden“ ausführen.",
         ),
         (
             "KEY_VERSION_" + "STALE",

@@ -736,7 +736,7 @@ object TeleportCryptoV2 {
     ): ByteArray {
         require(subkey32.size == RAW_KEY_BYTES) { "Invalid GCM subkey length" }
         require(nonce12.size == GCM_NONCE_BYTES) { "Invalid GCM nonce length" }
-        require(offset >= 0 && length >= 0 && offset + length <= input.size) {
+        require(offset >= 0 && length >= 0 && length <= input.size - offset) {
             "Invalid GCM ciphertext slice bounds"
         }
         if (length < GCM_TAG_BYTES) {
