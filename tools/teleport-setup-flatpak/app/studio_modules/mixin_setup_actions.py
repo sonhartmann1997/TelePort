@@ -3,7 +3,9 @@
 import json
 import os
 import re
+import subprocess
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -14,29 +16,49 @@ import gi
 
 gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
-from gi.repository import Adw, GLib, Gdk, Gtk  # noqa: E402
+from gi.repository import Adw, GLib, Gdk, Gio, Gtk  # noqa: E402
 
 from studio_modules.helpers_core import (
+    MAX_AUTO_DETECTED_CHANNELS,
+    NON_SECRET_CONFIG_VAULT_KEYS,
     build_storage_channels_insert_ignore_sql,
     detect_android_apk_version,
     detect_catalog_ndjson_path,
     extract_json_array_from_output,
     extract_json_object_from_output,
+    extract_kv_namespace_id_from_output,
+    extract_telegram_bot_token,
+    extract_telegram_bot_tokens,
+    extract_tmdb_jwt_bearer,
+    extract_workers_dev_url_from_output,
+    fetch_telegram_bot_updates_chats,
     fetch_telegram_bot_username,
     gh_binary,
+    is_valid_github_repo,
+    is_valid_telegram_bot_token,
     load_vault_secrets_0600,
+    merge_bot_usernames_csv,
+    normalize_github_repo,
     read_project_settings,
     redact_sensitive_log_text,
+    sanitize_channel_ids_input,
+    sanitize_delivery_bot_tokens_input,
     save_config,
     save_vault_secrets_0600,
     scan_channel_ids_from_catalog,
     sync_wrangler_d1_id,
     sync_wrangler_github_apk_vars,
+    sync_wrangler_kv_id,
     sync_wrangler_vars,
+    validate_admin_ids_csv,
+    validate_allowed_origins_csv,
+    validate_https_url,
 )
 
 from studio_modules.helpers_diagnostics import (
     classify_cli_http_warning,
+    device_status_bucket,
+    translate_teleport_cli_error,
 )
 
 class SetupActionsMixin:
@@ -56,12 +78,12 @@ class SetupActionsMixin:
         elif has_priv and has_app:
             k_txt = "✅ TelePort-Schlüssel vorhanden (Android-Signatur fehlt noch)"
         else:
-            k_txt = "⚪ Noch nicht erstellt — bitte Schritt 1 ausführen"
+            k_txt = "⚪ Noch nicht erstellt — bitte unter „Einrichtung: Schlüssel“ anlegen"
         self.overview_keys_row.set_subtitle(k_txt)
         self.keys_status_row.set_subtitle(k_txt)
 
         self.overview_backup_row.set_subtitle(
-            "✅ Verschlüsseltes Backup vorhanden" if has_vault_bkp else "⚠️ Noch kein Backup — bitte in Schritt 1 sichern!"
+            "✅ Verschlüsseltes Backup vorhanden" if has_vault_bkp else "⚠️ Noch kein Backup — bitte unter „Einrichtung: Schlüssel“ sichern!"
         )
 
         pub_file = vault_path / "admin_ed25519_public.key"
@@ -82,7 +104,7 @@ class SetupActionsMixin:
             if esc_pub_file.is_file() and esc_priv_file.is_file():
                 esc_pub_txt = esc_pub_file.read_text(encoding="utf-8").strip()
                 self.escrow_key_row.set_subtitle(
-                    GLib.markup_escape_text(f"✅ Treuhänder-Schlüssel aktiv ({esc_pub_txt[:18]}…)")
+                    GLib.markup_escape_text(f"✅ Rettungsschlüssel aktiv ({esc_pub_txt[:18]}…)")
                 )
             else:
                 self.escrow_key_row.set_subtitle(
@@ -91,6 +113,21 @@ class SetupActionsMixin:
 
         proj = read_project_settings(repo_dir)
         self._proj_info = proj
+        repo_path = Path(repo_dir) if repo_dir else Path("")
+        repo_no_git_warn = bool(
+            repo_dir
+            and (repo_path / "package.json").is_file()
+            and not (repo_path / ".git").exists()
+        )
+        if hasattr(self, "repo_dir_row"):
+            if repo_no_git_warn:
+                self.repo_dir_row.set_tooltip_text(
+                    "Hinweis: Dieser Projekt-Ordner enthält kein .git-Verzeichnis (z. B. ZIP-Download). "
+                    "Lokale Builds funktionieren, GitHub-Repo wird aber nicht automatisch aus .git erkannt."
+                )
+            else:
+                self.repo_dir_row.set_tooltip_text("Projekt-Ordner deiner lokalen TelePort-Installation")
+
         if proj["db_name"]:
             if cur_db and cur_db != proj["db_name"]:
                 db_msg = f"⚠️ Achtung: Eingestellt ist „{cur_db}“, im Projekt ist aber „{proj['db_name']}“ hinterlegt"
@@ -98,7 +135,8 @@ class SetupActionsMixin:
                 db_msg = f"✅ Verbunden mit „{proj['db_name']}“"
         else:
             db_msg = f"Aktuell gewählt: „{cur_db or 'nicht eingestellt'}“"
-        self.overview_db_row.set_subtitle(GLib.markup_escape_text(db_msg))
+        overview_db_msg = f"{db_msg} · ⚠️ Kein .git-Ordner" if repo_no_git_warn else db_msg
+        self.overview_db_row.set_subtitle(GLib.markup_escape_text(overview_db_msg))
         self.import_target_row.set_subtitle(GLib.markup_escape_text(db_msg))
 
         state_file = Path(self.cfg["state_file"])
@@ -120,38 +158,807 @@ class SetupActionsMixin:
         if self.admin_ids_row.get_text().strip() and self.bot_token_row.get_text().strip():
             bot_msg = "✅ Telegram-ID & Bot-Token lokal gemerkt"
         elif has_bot_cfg:
-            bot_msg = "⚠️ Teilweise ausgefüllt — bitte in Schritt 2 prüfen"
+            bot_msg = "⚠️ Teilweise ausgefüllt — bitte unter „Einrichtung: Server & Bot“ prüfen"
         else:
-            bot_msg = "⚪ Noch nicht lokal gespeichert — in Schritt 2 eintragen & merken"
+            bot_msg = "⚪ Noch nicht lokal gespeichert — unter „Einrichtung: Server & Bot“ eintragen"
         self.overview_bot_row.set_subtitle(GLib.markup_escape_text(bot_msg))
 
-        # Auto-fill catalog.ndjson if found next to or inside repo_dir
+        # Auto-fill local catalog file (.ndjson/.db/.json/.csv) via unified detector
         if not self.import_input_row.get_text().strip():
-            for cand in (
-                Path(repo_dir).parent / "catalog.ndjson",
-                Path(repo_dir) / "catalog.ndjson",
-            ):
-                if cand.is_file():
-                    self.import_input_row.set_text(str(cand))
-                    break
+            detected_cat = detect_catalog_ndjson_path(str(self.cfg.get("import_input_file", "") or ""), repo_dir)
+            if detected_cat:
+                self.import_input_row.set_text(detected_cat)
 
         # Update sidebar live progress subtitles
         self._sidebar_rows["keys"].set_subtitle(GLib.markup_escape_text("✅ Bereit" if (has_priv and has_app and has_vault_bkp) else "⚠️ Offen"))
-        self._sidebar_rows["cloudflare"].set_subtitle(GLib.markup_escape_text("✅ Verbunden" if proj["db_name"] else "⚪ Einrichten"))
+        self._update_cloudflare_sidebar_badge(proj)
         self._sidebar_rows["github"].set_subtitle(GLib.markup_escape_text("✅ Verknüpft" if self.github_repo_row.get_text().strip() else "Optional"))
         self._sidebar_rows["import"].set_subtitle(GLib.markup_escape_text("✅ Synchron" if has_delta else "⚪ Bereit"))
+        self._refresh_github_secrets_status_ui()
+        self._refresh_start_page_mode()
+        self._validate_all_setup_entries()
         self._refresh_offline_vault_summary_only()
         self._refresh_start_live_ampel()
+
+    def _refresh_start_page_mode(self) -> None:
+        """Shows a calm fresh-setup card when worker_url or keys are missing, and updates the waiting-devices badge."""
+        vault_dir = self.vault_dir_row.get_text().strip() if hasattr(self, "vault_dir_row") else ""
+        vault_path = Path(vault_dir) if vault_dir else Path("")
+        has_priv = (vault_path / "admin_ed25519_private.key").is_file()
+        has_app = (vault_path / "live_app_key.key").is_file()
+        worker_url = (
+            self.cf_worker_url_row.get_text().strip()
+            if hasattr(self, "cf_worker_url_row")
+            else str(self.cfg.get("worker_url") or "").strip()
+        )
+        has_worker = worker_url.startswith("https://")
+        is_fresh = (not has_worker) or (not has_priv) or (not has_app)
+
+        if hasattr(self, "grp_fresh_setup") and hasattr(self, "grp_daily"):
+            self.grp_fresh_setup.set_visible(is_fresh)
+            self.grp_daily.set_visible(not is_fresh)
+            if is_fresh and hasattr(self, "fresh_setup_row"):
+                if not has_priv or not has_app:
+                    self._fresh_setup_target_step = "keys"
+                    self.fresh_setup_row.set_title(GLib.markup_escape_text("Ersteinrichtung starten"))
+                    self.fresh_setup_row.set_subtitle(
+                        GLib.markup_escape_text("Eigene Verschlüsselungs-Schlüssel lokal erstellen")
+                    )
+                    self.fresh_setup_btn.set_label("Schlüssel erstellen →")
+                else:
+                    self._fresh_setup_target_step = "cloudflare"
+                    self.fresh_setup_row.set_title(GLib.markup_escape_text("Server & Bot verbinden"))
+                    self.fresh_setup_row.set_subtitle(
+                        GLib.markup_escape_text("Schlüssel sind bereit — weiter mit „Einrichtung: Server & Bot“")
+                    )
+                    self.fresh_setup_btn.set_label("Server & Bot öffnen →")
+
+        # Update b_q_grant sensitivity & waiting counter badge
+        if hasattr(self, "start_grant_btn") and hasattr(self, "start_grant_badge"):
+            dir_data = self._last_directory_data if isinstance(getattr(self, "_last_directory_data", None), dict) else None
+            ready_waiting_cnt = 0
+            total_waiting_cnt = 0
+            if dir_data is not None:
+                users = dir_data.get("users") or []
+                all_devs = [
+                    d
+                    for u in users
+                    if isinstance(u, dict)
+                    for d in (u.get("devices") or [])
+                    if isinstance(d, dict)
+                ]
+                for d in all_devs:
+                    if device_status_bucket(d) == "waiting":
+                        total_waiting_cnt += 1
+                        if bool(d.get("ready_for_key_grant")):
+                            ready_waiting_cnt += 1
+            if ready_waiting_cnt > 0:
+                self.start_grant_btn.set_sensitive(True)
+                self.start_grant_btn.add_css_class("suggested-action")
+                self._update_status_pill(self.start_grant_badge, f"{ready_waiting_cnt} bereit", "tp-pill-waiting")
+                self.start_grant_row.set_subtitle(
+                    GLib.markup_escape_text(
+                        f"{ready_waiting_cnt} neues Gerät wartet auf Schlüssel-Freigabe"
+                        if ready_waiting_cnt == 1
+                        else f"{ready_waiting_cnt} neue Geräte warten auf Schlüssel-Freigabe"
+                    )
+                )
+            else:
+                self.start_grant_btn.set_sensitive(False)
+                self.start_grant_btn.remove_css_class("suggested-action")
+                if total_waiting_cnt > 0:
+                    self._update_status_pill(self.start_grant_badge, f"{total_waiting_cnt} offen", "tp-pill-neutral")
+                    self.start_grant_row.set_subtitle(
+                        GLib.markup_escape_text("Geräte koppeln noch — Freigabe wird automatisch aktiv sobald bereit")
+                    )
+                else:
+                    self._update_status_pill(self.start_grant_badge, "0 wartend", "tp-pill-neutral")
+                    self.start_grant_row.set_subtitle(
+                        GLib.markup_escape_text("Aktuell warten keine neuen Geräte auf Schlüssel")
+                    )
+
+    def _validate_all_setup_entries(self) -> None:
+        """Runs inline error/success validation across all key setup inputs."""
+        if hasattr(self, "admin_ids_row"):
+            val = self.admin_ids_row.get_text().strip()
+            if not val:
+                self._set_entry_validation_state(self.admin_ids_row, "neutral")
+            else:
+                ok_id, tip_id = validate_admin_ids_csv(val)
+                self._set_entry_validation_state(self.admin_ids_row, "success" if ok_id else "error", tip_id)
+
+        self._validate_step2_urls()
+
+        if hasattr(self, "r2_public_url_row"):
+            has_r2_bkt = bool(hasattr(self, "r2_bucket_row") and self.r2_bucket_row.get_text().strip())
+            r2_url_val = self.r2_public_url_row.get_text().strip()
+            ok_r2, tip_r2 = validate_https_url(r2_url_val, required=has_r2_bkt)
+            if has_r2_bkt and not r2_url_val:
+                tip_r2 = "R2-Bucket gesetzt, aber öffentliche https://-URL fehlt — Apps können den Snapshot sonst nicht laden!"
+            self._set_entry_validation_state(
+                self.r2_public_url_row,
+                "neutral" if ok_r2 is None else ("success" if ok_r2 else "error"),
+                tip_r2,
+            )
+
+        if hasattr(self, "github_repo_row"):
+            gh_val = self.github_repo_row.get_text().strip()
+            if not gh_val:
+                self._set_entry_validation_state(self.github_repo_row, "neutral")
+            elif is_valid_github_repo(gh_val):
+                self._set_entry_validation_state(self.github_repo_row, "success", f"Gültiges GitHub-Projekt: {gh_val}")
+            else:
+                self._set_entry_validation_state(
+                    self.github_repo_row,
+                    "error",
+                    "Format: owner/repo (z. B. meinname/TelePort oder GitHub-URL einfügen)",
+                )
+            if hasattr(self, "gh_actions_btn"):
+                self.gh_actions_btn.set_visible(is_valid_github_repo(gh_val))
+
+        if hasattr(self, "repo_dir_row"):
+            rdir = self.repo_dir_row.get_text().strip()
+            if not rdir:
+                self._set_entry_validation_state(self.repo_dir_row, "error", "Bitte den TelePort Projekt-Ordner auswählen")
+            elif (Path(rdir) / "package.json").is_file():
+                self._set_entry_validation_state(self.repo_dir_row, "success", "TelePort Projekt-Ordner erkannt")
+            else:
+                self._set_entry_validation_state(
+                    self.repo_dir_row, "error", "In diesem Ordner fehlt package.json — bitte TelePort-Projekt wählen"
+                )
+
+        if hasattr(self, "vault_dir_row"):
+            vdir = self.vault_dir_row.get_text().strip()
+            vpath = Path(vdir) if vdir else Path("")
+            if not vdir:
+                self._set_entry_validation_state(self.vault_dir_row, "error", "Bitte einen Tresor-Ordner angeben")
+            elif vpath.is_dir() or (vpath.parent != vpath and vpath.parent.is_dir()):
+                self._set_entry_validation_state(self.vault_dir_row, "success", "Tresor-Ordner bereit")
+            else:
+                self._set_entry_validation_state(self.vault_dir_row, "error", "Übergeordneter Ordner existiert nicht")
+
+        if hasattr(self, "import_input_row"):
+            imp = self.import_input_row.get_text().strip()
+            if not imp:
+                self._set_entry_validation_state(self.import_input_row, "neutral")
+            elif os.path.isfile(imp):
+                self._set_entry_validation_state(self.import_input_row, "success", f"Katalog-Datei gefunden: {Path(imp).name}")
+            else:
+                self._set_entry_validation_state(self.import_input_row, "error", "Datei wurde nicht gefunden — bitte Pfad prüfen")
+
+        for ch_attr, is_multi in (
+            ("storage_channels_row", True),
+            ("source_group_row", False),
+            ("harvest_cache_row", False),
+            ("beacon_chat_row", False),
+        ):
+            if hasattr(self, ch_attr):
+                self._validate_channel_row_visual(getattr(self, ch_attr), multi=is_multi)
+
+    def _validate_step2_urls(self) -> None:
+        if hasattr(self, "cf_worker_url_row"):
+            ok_w, tip_w = validate_https_url(self.cf_worker_url_row.get_text().strip(), required=False)
+            self._set_entry_validation_state(
+                self.cf_worker_url_row,
+                "neutral" if ok_w is None else ("success" if ok_w else "error"),
+                tip_w,
+            )
+        if hasattr(self, "allowed_origins_row"):
+            ok_o, tip_o = validate_allowed_origins_csv(self.allowed_origins_row.get_text().strip())
+            self._set_entry_validation_state(
+                self.allowed_origins_row,
+                "neutral" if ok_o is None else ("success" if ok_o else "error"),
+                tip_o,
+            )
+
+    def _validate_channel_row_visual(self, row: Adw.EntryRow, *, multi: bool) -> None:
+        raw = row.get_text().strip()
+        if not raw:
+            self._set_entry_validation_state(row, "neutral")
+            return
+        _, valid_ids, invalid_tokens = sanitize_channel_ids_input(raw, multi=multi)
+        if invalid_tokens:
+            has_bare_pos = any(re.fullmatch(r"\d{5,20}", t) for t in invalid_tokens)
+            if has_bare_pos:
+                tip = (
+                    "Positive Zahl erkannt — zum Schutz vor Verwechslung mit deiner User-ID wird sie nicht blind mit -100 ergänzt. "
+                    "Bitte vollständige Kanal-ID (-100…) oder t.me/c/…-Link nutzen."
+                )
+            else:
+                tip = "Ungültige Kanal-ID — Format: -100… oder t.me/c/…-Link"
+            self._set_entry_validation_state(row, "error", tip)
+        elif valid_ids:
+            self._set_entry_validation_state(row, "success", f"{len(valid_ids)} gültige Kanal-ID(s)")
+        else:
+            self._set_entry_validation_state(row, "neutral")
+
+    def _on_step1_backup_password_changed(self, _row: Adw.PasswordEntryRow) -> None:
+        p1 = self.vault_bkp_pass_row.get_text()
+        p2 = self.vault_bkp_pass2_row.get_text()
+        if not p1:
+            self._set_entry_validation_state(self.vault_bkp_pass_row, "neutral", show_icon=False)
+            self.vault_bkp_pass_pill.set_visible(False)
+        elif len(p1) < 10:
+            self._set_entry_validation_state(
+                self.vault_bkp_pass_row, "error", f"Noch {10 - len(p1)} Zeichen bis zum Minimum (10)", show_icon=False
+            )
+            self._update_status_pill(self.vault_bkp_pass_pill, f"{len(p1)}/10", "tp-pill-revoked")
+            self.vault_bkp_pass_pill.set_visible(True)
+        else:
+            self._set_entry_validation_state(self.vault_bkp_pass_row, "success", "Passwortlänge ausreichend (≥ 10)", show_icon=False)
+            self._update_status_pill(self.vault_bkp_pass_pill, "✓ ≥10", "tp-pill-active")
+            self.vault_bkp_pass_pill.set_visible(True)
+
+        if not p2:
+            self._set_entry_validation_state(self.vault_bkp_pass2_row, "neutral", show_icon=False)
+            self.vault_bkp_pass2_pill.set_visible(False)
+        elif p2 != p1:
+            self._set_entry_validation_state(self.vault_bkp_pass2_row, "error", "Passwörter stimmen nicht überein", show_icon=False)
+            self._update_status_pill(self.vault_bkp_pass2_pill, "Weicht ab", "tp-pill-revoked")
+            self.vault_bkp_pass2_pill.set_visible(True)
+        elif len(p1) >= 10:
+            self._set_entry_validation_state(self.vault_bkp_pass2_row, "success", "Passwörter stimmen überein", show_icon=False)
+            self._update_status_pill(self.vault_bkp_pass2_pill, "✓ Passt", "tp-pill-active")
+            self.vault_bkp_pass2_pill.set_visible(True)
+        else:
+            self._set_entry_validation_state(self.vault_bkp_pass2_row, "error", "Mindestens 10 Zeichen nötig", show_icon=False)
+            self._update_status_pill(self.vault_bkp_pass2_pill, "Zu kurz", "tp-pill-waiting")
+            self.vault_bkp_pass2_pill.set_visible(True)
+
+    def _on_r2_public_url_entry_changed(self, _row: Adw.EntryRow) -> None:
+        self._on_r2_config_changed()
+        ok_r2, tip_r2 = validate_https_url(self.r2_public_url_row.get_text().strip(), required=False)
+        self._set_entry_validation_state(
+            self.r2_public_url_row,
+            "neutral" if ok_r2 is None else ("success" if ok_r2 else "error"),
+            tip_r2,
+        )
+
+    def _on_pow_diff_changed(self, row: Adw.SpinRow, _pspec: object) -> None:
+        val = str(max(8, min(24, int(row.get_value()))))
+        self.cfg["pairing_pow_difficulty"] = val
+        self._schedule_debounced_config_save("pairing_pow_difficulty", delay_ms=300)
+
+    def _on_admin_ids_changed(self, row: Adw.EntryRow) -> None:
+        val = row.get_text().strip()
+        if not val:
+            self._set_entry_validation_state(row, "neutral")
+            return
+        ok_id, tip_id = validate_admin_ids_csv(val)
+        self._set_entry_validation_state(row, "success" if ok_id else "error", tip_id)
+
+    def _replace_row_text_safe(self, row: Gtk.Editable, new_text: str) -> None:
+        guard = getattr(self, "_sanitizing_widgets", None)
+        if guard is None:
+            guard = set()
+            self._sanitizing_widgets = guard
+        wid = id(row)
+        if wid in guard:
+            return
+        guard.add(wid)
+        try:
+            row.set_text(new_text)
+        finally:
+            guard.discard(wid)
+
+    def _on_bot_token_changed(self, row: Adw.PasswordEntryRow) -> None:
+        guard = getattr(self, "_sanitizing_widgets", None)
+        if guard and id(row) in guard:
+            return
+        raw = row.get_text()
+        extracted = extract_telegram_bot_token(raw)
+        if extracted and extracted != raw:
+            was_prose = len(raw.strip()) - len(extracted) > 4
+            self._replace_row_text_safe(row, extracted)
+            if was_prose and not getattr(self, "_loading_from_vault", False):
+                self.show_toast("Bot-Token automatisch aus @BotFather-Nachricht extrahiert!")
+            raw = extracted
+
+        tok = raw.strip()
+        old_tid = getattr(self, "_bot_getme_debounce_id", None)
+        if old_tid is not None:
+            try:
+                GLib.source_remove(old_tid)
+            except Exception:
+                pass
+            self._bot_getme_debounce_id = None
+
+        gen = getattr(self, "_bot_getme_gen", 0) + 1
+        self._bot_getme_gen = gen
+
+        if not tok:
+            self.bot_token_status_pill.set_visible(False)
+            self._set_entry_validation_state(row, "neutral", show_icon=False)
+            return
+
+        if not is_valid_telegram_bot_token(tok):
+            self._update_status_pill(self.bot_token_status_pill, "Format prüfen", "tp-pill-revoked")
+            self.bot_token_status_pill.set_visible(True)
+            self._set_entry_validation_state(row, "error", "Bot-Token hat das Format 123456789:ABCdef…", show_icon=False)
+            return
+
+        if tok == getattr(self, "_last_verified_bot_token", "") and getattr(self, "_last_verified_bot_username", ""):
+            uname = str(self._last_verified_bot_username)
+            self._update_status_pill(self.bot_token_status_pill, f"✓ @{uname}", "tp-pill-active")
+            self.bot_token_status_pill.set_visible(True)
+            self._set_entry_validation_state(row, "success", f"Bot verifiziert: @{uname}", show_icon=False)
+            return
+
+        self._update_status_pill(self.bot_token_status_pill, "Prüfe…", "tp-pill-neutral")
+        self.bot_token_status_pill.set_visible(True)
+        self._set_entry_validation_state(row, "neutral", show_icon=False)
+
+        def _kick_getme() -> bool:
+            self._bot_getme_debounce_id = None
+            if getattr(self, "_bot_getme_gen", 0) != gen:
+                return False
+
+            def _bg() -> None:
+                uname = fetch_telegram_bot_username(tok)
+
+                def _apply() -> bool:
+                    if getattr(self, "_bot_getme_gen", 0) != gen:
+                        return False
+                    if self.bot_token_row.get_text().strip() != tok:
+                        return False
+                    if uname:
+                        prev_tok = str(getattr(self, "_last_bot_token_for_username", "") or "")
+                        self._last_verified_bot_token = tok
+                        self._last_verified_bot_username = uname
+                        self._update_status_pill(self.bot_token_status_pill, f"✓ @{uname}", "tp-pill-active")
+                        self.bot_token_status_pill.set_visible(True)
+                        self._set_entry_validation_state(
+                            self.bot_token_row, "success", f"Telegram getMe OK: @{uname}", show_icon=False
+                        )
+                        cur_uname = self.bot_username_row.get_text().strip().lstrip("@")
+                        token_changed = bool(prev_tok and prev_tok != tok)
+                        if not cur_uname or token_changed:
+                            if cur_uname != uname:
+                                self.bot_username_row.set_text(uname)
+                        self._last_bot_token_for_username = tok
+                    else:
+                        self._update_status_pill(self.bot_token_status_pill, "✗ Ungültig", "tp-pill-revoked")
+                        self.bot_token_status_pill.set_visible(True)
+                        self._set_entry_validation_state(
+                            self.bot_token_row,
+                            "error",
+                            "Telegram lehnt diesen Bot-Token ab (oder keine Internetverbindung)",
+                            show_icon=False,
+                        )
+                    return False
+
+                GLib.idle_add(_apply)
+
+            threading.Thread(target=_bg, daemon=True).start()
+            return False
+
+        self._bot_getme_debounce_id = GLib.timeout_add(500, _kick_getme)
+
+    def _on_auth_bot_token_changed(self, row: Adw.PasswordEntryRow) -> None:
+        guard = getattr(self, "_sanitizing_widgets", None)
+        if guard and id(row) in guard:
+            return
+        raw = row.get_text()
+        extracted = extract_telegram_bot_token(raw)
+        if extracted and extracted != raw:
+            was_prose = len(raw.strip()) - len(extracted) > 4
+            self._replace_row_text_safe(row, extracted)
+            if was_prose and not getattr(self, "_loading_from_vault", False):
+                self.show_toast("Auth-Bot-Token automatisch bereinigt!")
+            raw = extracted
+        tok = raw.strip()
+        if not tok:
+            self._set_entry_validation_state(row, "neutral")
+        elif is_valid_telegram_bot_token(tok):
+            self._set_entry_validation_state(row, "success", "Gültiges Bot-Token-Format")
+        else:
+            self._set_entry_validation_state(row, "error", "Bot-Token hat das Format 123456789:ABCdef…")
+
+    def _on_delivery_tokens_changed(self, row: Adw.PasswordEntryRow) -> None:
+        guard = getattr(self, "_sanitizing_widgets", None)
+        if guard and id(row) in guard:
+            return
+        raw = row.get_text()
+        cleaned = sanitize_delivery_bot_tokens_input(raw)
+        if cleaned is not None:
+            self._replace_row_text_safe(row, cleaned)
+            if not getattr(self, "_loading_from_vault", False):
+                self.show_toast("Delivery-Bot-Tokens automatisch bereinigt!")
+            raw = cleaned
+
+        tokens = extract_telegram_bot_tokens(raw)
+        old_tid = getattr(self, "_delivery_getme_debounce_id", None)
+        if old_tid is not None:
+            try:
+                GLib.source_remove(old_tid)
+            except Exception:
+                pass
+            self._delivery_getme_debounce_id = None
+
+        gen = getattr(self, "_delivery_getme_gen", 0) + 1
+        self._delivery_getme_gen = gen
+
+        if not raw.strip():
+            self.delivery_tokens_status_pill.set_visible(False)
+            self._set_entry_validation_state(row, "neutral", show_icon=False)
+            return
+
+        if not tokens:
+            self._update_status_pill(self.delivery_tokens_status_pill, "Format prüfen", "tp-pill-revoked")
+            self.delivery_tokens_status_pill.set_visible(True)
+            self._set_entry_validation_state(row, "error", "Kein gültiger Bot-Token erkannt", show_icon=False)
+            return
+
+        self._update_status_pill(self.delivery_tokens_status_pill, f"Prüfe {len(tokens)}…", "tp-pill-neutral")
+        self.delivery_tokens_status_pill.set_visible(True)
+        self._set_entry_validation_state(row, "neutral", show_icon=False)
+
+        def _kick_delivery_getme() -> bool:
+            self._delivery_getme_debounce_id = None
+            if getattr(self, "_delivery_getme_gen", 0) != gen:
+                return False
+
+            def _bg() -> None:
+                cache = getattr(self, "_delivery_token_username_cache", None)
+                if cache is None:
+                    cache = {}
+                    self._delivery_token_username_cache = cache
+                resolved: List[str] = []
+                ok_cnt = 0
+                for tok in tokens:
+                    if tok in cache:
+                        u = cache[tok]
+                    else:
+                        u = fetch_telegram_bot_username(tok)
+                        if u:
+                            cache[tok] = u
+                    if u:
+                        ok_cnt += 1
+                        resolved.append(u)
+
+                def _apply() -> bool:
+                    if getattr(self, "_delivery_getme_gen", 0) != gen:
+                        return False
+                    if ok_cnt == len(tokens):
+                        self._update_status_pill(self.delivery_tokens_status_pill, f"✓ {ok_cnt}/{len(tokens)} OK", "tp-pill-active")
+                        self._set_entry_validation_state(
+                            self.delivery_tokens_row, "success", f"Alle {ok_cnt} Delivery-Bots verifiziert", show_icon=False
+                        )
+                    elif ok_cnt > 0:
+                        self._update_status_pill(
+                            self.delivery_tokens_status_pill, f"⚠️ {ok_cnt}/{len(tokens)} OK", "tp-pill-waiting"
+                        )
+                        self._set_entry_validation_state(
+                            self.delivery_tokens_row,
+                            "error",
+                            f"{ok_cnt} von {len(tokens)} Delivery-Bot-Tokens gültig",
+                            show_icon=False,
+                        )
+                    else:
+                        self._update_status_pill(self.delivery_tokens_status_pill, "✗ Ungültig", "tp-pill-revoked")
+                        self._set_entry_validation_state(
+                            self.delivery_tokens_row, "error", "Keiner der Delivery-Bot-Tokens wurde akzeptiert", show_icon=False
+                        )
+                    self.delivery_tokens_status_pill.set_visible(True)
+                    if resolved:
+                        existing = self.delivery_usernames_row.get_text().strip()
+                        merged = merge_bot_usernames_csv(existing, resolved)
+                        if merged != existing:
+                            self.delivery_usernames_row.set_text(merged)
+                    return False
+
+                GLib.idle_add(_apply)
+
+            threading.Thread(target=_bg, daemon=True).start()
+            return False
+
+        self._delivery_getme_debounce_id = GLib.timeout_add(500, _kick_delivery_getme)
+
+    def _on_tmdb_key_changed(self, row: Adw.PasswordEntryRow) -> None:
+        guard = getattr(self, "_sanitizing_widgets", None)
+        if guard and id(row) in guard:
+            return
+        if getattr(self, "_loading_from_vault", False):
+            return
+        raw = row.get_text().strip()
+        jwt_tok = extract_tmdb_jwt_bearer(raw)
+        if not jwt_tok:
+            return
+        cur_bearer = self.tmdb_bearer_row.get_text().strip()
+        if not cur_bearer or cur_bearer == jwt_tok:
+            self._replace_row_text_safe(row, "")
+            if cur_bearer != jwt_tok:
+                self.tmdb_bearer_row.set_text(jwt_tok)
+            self._schedule_debounced_config_save(
+                "vault:TMDB_BEARER_TOKEN", delay_ms=300, vault_update=("TMDB_BEARER_TOKEN", jwt_tok)
+            )
+            self.show_toast("TMDb-Lesetoken (eyJ…) automatisch ins richtige Feld „TMDb Lesetoken“ verschoben!")
+        else:
+            dlg = Adw.AlertDialog(
+                heading="TMDb-Lesetoken (eyJ…) erkannt",
+                body="",
+            )
+            dlg.set_body_use_markup(True)
+            dlg.set_body(
+                GLib.markup_escape_text(
+                    "Du hast ein eyJ…-JWT in das v3-Kurzschlüssel-Feld eingefügt, aber oben steht bereits ein anderes TMDb-Lesetoken. "
+                    "Möchtest du das bestehende Lesetoken ersetzen?"
+                )
+            )
+            dlg.add_response("keep", "Bestehendes behalten")
+            dlg.add_response("replace", "Nach oben verschieben")
+            dlg.set_response_appearance("replace", Adw.ResponseAppearance.SUGGESTED)
+            dlg.set_default_response("replace")
+            dlg.set_close_response("keep")
+
+            def _on_resp(_d: Adw.AlertDialog, resp: str) -> None:
+                if resp == "replace":
+                    self._replace_row_text_safe(self.tmdb_key_row, "")
+                    self.tmdb_bearer_row.set_text(jwt_tok)
+                    self.show_toast("TMDb-Lesetoken nach oben verschoben!")
+
+            dlg.connect("response", _on_resp)
+            dlg.present(self)
+
+    def _on_channel_entry_changed(self, row: Adw.EntryRow, *, multi: bool, cfg_key: str) -> None:
+        guard = getattr(self, "_sanitizing_widgets", None)
+        if guard and id(row) in guard:
+            return
+        raw = row.get_text()
+        replacement, _valid_ids, _invalid = sanitize_channel_ids_input(raw, multi=multi)
+        if replacement is not None and replacement != raw:
+            self._replace_row_text_safe(row, replacement)
+            self.cfg[cfg_key] = replacement
+            if not getattr(self, "_loading_from_vault", False):
+                self.show_toast("Telegram-Kanal-Link automatisch auf -100… normalisiert!")
+        self._validate_channel_row_visual(row, multi=multi)
+
+    def _on_detect_telegram_id_from_updates(self, mode: str = "admin") -> None:
+        """Reads Telegram getUpdates in background, shows candidates in a confirmation dialog, and applies only after click."""
+        bot_token = extract_telegram_bot_token(self.bot_token_row.get_text())
+        if not bot_token:
+            self.show_toast("Bitte zuerst deinen gültigen Bot-Token eingeben (und deinem Bot kurz /start schreiben).")
+            return
+        self.show_toast("Frage letzte Telegram-Nachrichten an deinen Bot ab…", timeout=2)
+
+        def _bg() -> None:
+            data, err = fetch_telegram_bot_updates_chats(bot_token)
+            GLib.idle_add(self._present_telegram_updates_detect_dialog, mode, data, err)
+
+        threading.Thread(target=_bg, daemon=True).start()
+
+    def _present_telegram_updates_detect_dialog(
+        self,
+        mode: str,
+        data: Optional[Dict[str, List[Dict[str, str]]]],
+        err: Optional[str],
+    ) -> bool:
+        bot_uname = self.bot_username_row.get_text().strip().lstrip("@")
+        bot_hint = f"@{bot_uname}" if bot_uname else "deinem Bot"
+
+        if err == "WEBHOOK_ACTIVE":
+            dlg = Adw.AlertDialog(
+                heading="Webhook bereits aktiv",
+                body="",
+            )
+            dlg.set_body_use_markup(True)
+            dlg.set_body(
+                GLib.markup_escape_text(
+                    "Telegram erlaubt getUpdates nicht, solange bereits ein Live-Webhook auf diesem Bot aktiv ist. "
+                    "Alternativ kannst du deine ID kurz über @userinfobot in Telegram abrufen."
+                )
+            )
+            dlg.add_response("close", "Verstanden")
+            dlg.set_close_response("close")
+            dlg.present(self)
+            return False
+
+        if err or not isinstance(data, dict):
+            self.show_toast(f"Erkennung fehlgeschlagen: {err or 'Unbekannter Fehler'}")
+            return False
+
+        items = data.get("users", []) if mode == "admin" else data.get("channels", [])
+        if not items:
+            heading = "Keine /start-Nachricht gefunden" if mode == "admin" else "Kein Kanal oder keine Gruppe erkannt"
+            hint = (
+                f"Öffne {bot_hint} in Telegram, sende dort einmal „/start“ und klicke anschließend erneut auf „Erkennen“."
+                if mode == "admin"
+                else f"Füge {bot_hint} als Admin in deinen privaten Film-Kanal hinzu, poste dort kurz eine Test-Nachricht und klicke erneut auf „Erkennen“."
+            )
+            dlg = Adw.AlertDialog(heading=heading, body="")
+            dlg.set_body_use_markup(True)
+            dlg.set_body(GLib.markup_escape_text(hint))
+            dlg.add_response("close", "OK")
+            dlg.set_close_response("close")
+            dlg.present(self)
+            return False
+
+        top_items = items[:4]
+        lines: List[str] = []
+        for idx, it in enumerate(top_items, start=1):
+            if mode == "admin":
+                uname_s = f" (@{it['username']})" if it.get("username") else ""
+                lines.append(f"{idx}. {it.get('name', '?')}{uname_s} — ID: {it['id']} ({it.get('note', '')})")
+            else:
+                lines.append(f"{idx}. {it.get('title', '?')} — ID: {it['id']} ({it.get('type', 'channel')})")
+
+        heading = "Deine Telegram-ID übernehmen?" if mode == "admin" else "Erkannte Kanal-ID übernehmen?"
+        intro = (
+            "Folgende Telegram-Nutzer haben deinem Bot kürzlich geschrieben:"
+            if mode == "admin"
+            else "Folgende Kanäle/Gruppen wurden in den letzten Bot-Updates erkannt:"
+        )
+        body_markup = (
+            f"{GLib.markup_escape_text(intro)}\n\n"
+            f"<tt>{GLib.markup_escape_text(chr(10).join(lines))}</tt>"
+        )
+        dlg = Adw.AlertDialog(heading=heading, body="")
+        dlg.set_body_use_markup(True)
+        dlg.set_body(body_markup)
+        dlg.add_response("cancel", "Abbrechen")
+        for idx, it in enumerate(top_items):
+            lbl = (
+                f"ID {it['id']} übernehmen"
+                if len(top_items) == 1
+                else f"#{idx + 1}: {it['id']}"
+            )
+            dlg.add_response(f"pick_{idx}", lbl)
+        dlg.set_response_appearance("pick_0", Adw.ResponseAppearance.SUGGESTED)
+        dlg.set_default_response("pick_0")
+        dlg.set_close_response("cancel")
+
+        def _on_resp(_d: Adw.AlertDialog, resp: str) -> None:
+            if not resp.startswith("pick_"):
+                return
+            try:
+                p_idx = int(resp.split("_", 1)[1])
+                chosen = top_items[p_idx]
+            except Exception:
+                return
+            chosen_id = str(chosen["id"]).strip()
+            if mode == "admin":
+                cur_val = self.admin_ids_row.get_text().strip()
+                existing_ids = [t.strip() for t in re.split(r"[\s,;]+", cur_val) if t.strip()]
+                if chosen_id not in existing_ids:
+                    existing_ids.append(chosen_id)
+                self.admin_ids_row.set_text(",".join(existing_ids))
+                self.show_toast(f"Telegram-ID {chosen_id} übernommen!")
+            else:
+                cur_val = self.storage_channels_row.get_text().strip()
+                existing_chs = [t.strip() for t in re.split(r"[\s,;]+", cur_val) if t.strip()]
+                if chosen_id not in existing_chs:
+                    existing_chs.append(chosen_id)
+                self.storage_channels_row.set_text(",".join(existing_chs))
+                if not self.harvest_cache_row.get_text().strip():
+                    self.harvest_cache_row.set_text(chosen_id)
+                self.show_toast(f"Kanal-ID {chosen_id} übernommen!")
+
+        dlg.connect("response", _on_resp)
+        dlg.present(self)
+        return False
+
+    def _update_cloudflare_sidebar_badge(self, proj: Optional[Dict[str, str]] = None) -> None:
+        row = self._sidebar_rows.get("cloudflare") if hasattr(self, "_sidebar_rows") else None
+        if row is None:
+            return
+        eff_proj = (
+            proj
+            if isinstance(proj, dict)
+            else (self._proj_info if isinstance(getattr(self, "_proj_info", None), dict) else {})
+        )
+        h_res = (
+            self._last_health_check_result
+            if isinstance(getattr(self, "_last_health_check_result", None), dict)
+            else {}
+        )
+        d1_res = self._last_d1_stats if isinstance(getattr(self, "_last_d1_stats", None), dict) else {}
+        live_verified = bool(
+            getattr(self, "_cf_live_verified", False)
+            or (h_res.get("status") == "ok" and h_res.get("ok", True))
+            or (d1_res.get("status") == "ok")
+        )
+        if live_verified:
+            badge_txt = "✅ Verbunden"
+        elif eff_proj.get("db_name") or eff_proj.get("found"):
+            badge_txt = "Lokales Projekt erkannt"
+        else:
+            badge_txt = "⚪ Einrichten"
+        row.set_subtitle(GLib.markup_escape_text(badge_txt))
+
+    def _schedule_debounced_config_save(
+        self,
+        key: str = "config",
+        delay_ms: int = 300,
+        *,
+        refresh_autofill: bool = False,
+        vault_update: Optional[Tuple[str, str]] = None,
+    ) -> None:
+        del key
+        old_id = getattr(self, "_config_save_debounce_id", None)
+        if old_id is not None:
+            try:
+                GLib.source_remove(old_id)
+            except Exception:
+                pass
+            self._config_save_debounce_id = None
+        if refresh_autofill:
+            self._pending_debounce_refresh = True
+        if vault_update is not None:
+            pending_v = getattr(self, "_pending_vault_updates", None)
+            if pending_v is None:
+                pending_v = {}
+                self._pending_vault_updates = pending_v
+            pending_v[vault_update[0]] = vault_update[1]
+
+        def _flush() -> bool:
+            self._config_save_debounce_id = None
+            do_refresh = bool(getattr(self, "_pending_debounce_refresh", False))
+            self._pending_debounce_refresh = False
+            save_config(self.cfg)
+            pending_v = getattr(self, "_pending_vault_updates", None)
+            if pending_v:
+                updates = dict(pending_v)
+                pending_v.clear()
+                vault_dir = (
+                    self.vault_dir_row.get_text().strip()
+                    if hasattr(self, "vault_dir_row")
+                    else str(self.cfg.get("vault_dir", "") or "").strip()
+                )
+                if vault_dir:
+                    save_vault_secrets_0600(vault_dir, updates)
+            if do_refresh:
+                self._refresh_autofill_status()
+            return False
+
+        self._config_save_debounce_id = GLib.timeout_add(delay_ms, _flush)
+
+    def _autoselect_latest_backup(self, *, force: bool = False) -> Optional[str]:
+        """Auto-selects the newest *.tpvault.enc in backup_dir into self.restore_file_row."""
+        if not hasattr(self, "backup_dir_row") or not hasattr(self, "restore_file_row"):
+            return None
+        cur_restore = self.restore_file_row.get_text().strip()
+        if cur_restore and not force and os.path.isfile(cur_restore):
+            return cur_restore
+        bkp_str = self.backup_dir_row.get_text().strip()
+        if not bkp_str:
+            if force and cur_restore:
+                self.restore_file_row.set_text("")
+            return None
+        bkp_dir = Path(bkp_str)
+        if not bkp_dir.is_dir():
+            if force and cur_restore:
+                self.restore_file_row.set_text("")
+            return None
+        try:
+            backups = sorted(bkp_dir.glob("*.tpvault.enc"), key=lambda p: p.stat().st_mtime, reverse=True)
+        except OSError:
+            backups = []
+        if backups:
+            latest = str(backups[0])
+            if cur_restore != latest:
+                self.restore_file_row.set_text(latest)
+            return latest
+        if force and cur_restore:
+            self.restore_file_row.set_text("")
+        return None
 
     def _on_import_input_changed(self, val: str) -> None:
         self.cfg["import_input_file"] = val
         save_config(self.cfg)
         self._cached_catalog_channels = []
         self._cached_catalog_channels_path = ""
+        if hasattr(self, "import_input_row"):
+            if not val:
+                self._set_entry_validation_state(self.import_input_row, "neutral")
+            elif os.path.isfile(val):
+                self._set_entry_validation_state(self.import_input_row, "success", f"Katalog-Datei gefunden: {Path(val).name}")
+            else:
+                self._set_entry_validation_state(self.import_input_row, "error", "Datei wurde nicht gefunden — bitte Pfad prüfen")
         self._refresh_storage_channels_banner()
 
     def _on_repo_dir_changed(self, val: str) -> None:
         self.cfg["repo_dir"] = val
+        self._cf_live_verified = False
         save_config(self.cfg)
         self._refresh_autofill_status()
 
@@ -159,11 +966,13 @@ class SetupActionsMixin:
         self.cfg["vault_dir"] = val
         save_config(self.cfg)
         self.app_key_file_row.set_text(str(Path(val) / "live_app_key.key"))
+        self._load_all_fields_from_vault()
         self._refresh_autofill_status()
 
     def _on_backup_dir_changed(self, val: str) -> None:
         self.cfg["backup_dir"] = val
         save_config(self.cfg)
+        self._autoselect_latest_backup(force=True)
         self._refresh_autofill_status()
 
     def _on_chunks_dir_changed(self, val: str) -> None:
@@ -172,25 +981,100 @@ class SetupActionsMixin:
 
     def _on_db_name_changed(self, row: Adw.EntryRow) -> None:
         self.cfg["db_name"] = row.get_text().strip()
-        save_config(self.cfg)
-        self._refresh_autofill_status()
+        self._cf_live_verified = False
+        self._schedule_debounced_config_save("db_name", delay_ms=300, refresh_autofill=True)
 
-    def _on_worker_url_changed(self, row: Adw.EntryRow) -> None:
+    def _sync_worker_url(self, raw_text: str, source: str) -> None:
         if getattr(self, "_syncing_worker_url", False):
             return
-        val = row.get_text().strip().rstrip("/")
+        prev_url = str(self.cfg.get("worker_url") or "").strip().rstrip("/")
+        val = raw_text.strip().rstrip("/")
         self.cfg["worker_url"] = val
+        if val != prev_url:
+            self._cf_live_verified = False
         self._syncing_worker_url = True
         try:
-            if hasattr(self, "cf_worker_url_row") and self.cf_worker_url_row.get_text().strip().rstrip("/") != val:
-                self.cf_worker_url_row.set_text(val)
+            if source != "step2" and hasattr(self, "cf_worker_url_row"):
+                if self.cf_worker_url_row.get_text().strip().rstrip("/") != val:
+                    self.cf_worker_url_row.set_text(val)
+            if source != "step6" and hasattr(self, "worker_url_row"):
+                if self.worker_url_row.get_text().strip().rstrip("/") != val:
+                    self.worker_url_row.set_text(val)
+            if hasattr(self, "allowed_origins_row"):
+                cur_origins = self.allowed_origins_row.get_text().strip().rstrip("/")
+                if not cur_origins or (prev_url and cur_origins == prev_url):
+                    if self.allowed_origins_row.get_text().strip().rstrip("/") != val:
+                        self.allowed_origins_row.set_text(val)
+                    self.cfg["allowed_origins"] = val
         finally:
             self._syncing_worker_url = False
-        save_config(self.cfg)
+        self._validate_step2_urls()
+        self._refresh_start_page_mode()
+        self._schedule_debounced_config_save("worker_url", delay_ms=300)
+
+    def _on_worker_url_changed(self, row: Adw.EntryRow) -> None:
+        self._sync_worker_url(row.get_text(), source="step6")
+
+    def _sync_beacon_chat_id(self, val: str, source: str) -> None:
+        if getattr(self, "_syncing_beacon_chat", False):
+            return
+        self._syncing_beacon_chat = True
+        try:
+            self.cfg["beacon_chat_id"] = val
+            if source != "step2" and hasattr(self, "beacon_chat_row"):
+                if self.beacon_chat_row.get_text().strip() != val:
+                    self.beacon_chat_row.set_text(val)
+            if source != "step6" and hasattr(self, "rec_beacon_row"):
+                if self.rec_beacon_row.get_text().strip() != val:
+                    self.rec_beacon_row.set_text(val)
+        finally:
+            self._syncing_beacon_chat = False
+        self._schedule_debounced_config_save(
+            "beacon_chat_id",
+            delay_ms=300,
+            vault_update=("BEACON_CHAT_ID", val),
+        )
+
+    def _on_beacon_chat_changed(self, row: Adw.EntryRow) -> None:
+        guard = getattr(self, "_sanitizing_widgets", None)
+        if not (guard and id(row) in guard):
+            raw = row.get_text()
+            replacement, _valid, _inv = sanitize_channel_ids_input(raw, multi=False)
+            if replacement is not None and replacement != raw:
+                self._replace_row_text_safe(row, replacement)
+                if not getattr(self, "_loading_from_vault", False):
+                    self.show_toast("Beacon-Kanal-Link automatisch auf -100… normalisiert!")
+        self._validate_channel_row_visual(row, multi=False)
+        self._sync_beacon_chat_id(row.get_text().strip(), source="step2")
+
+    def _on_rec_beacon_changed(self, row: Adw.EntryRow) -> None:
+        self._sync_beacon_chat_id(row.get_text().strip(), source="step6")
 
     def _on_github_repo_changed(self, row: Adw.EntryRow) -> None:
-        self.cfg["github_repo"] = row.get_text().strip()
-        save_config(self.cfg)
+        guard = getattr(self, "_sanitizing_widgets", None)
+        raw = row.get_text()
+        if not (guard and id(row) in guard):
+            norm = normalize_github_repo(raw)
+            if norm and norm != raw and is_valid_github_repo(norm) and (
+                "github.com" in raw.lower() or raw.strip().endswith(".git")
+            ):
+                self._replace_row_text_safe(row, norm)
+                if not getattr(self, "_loading_from_vault", False):
+                    self.show_toast(f"GitHub-Projekt automatisch auf {norm} normalisiert!")
+                raw = norm
+        clean = raw.strip()
+        self.cfg["github_repo"] = clean
+        if not clean:
+            self._set_entry_validation_state(row, "neutral")
+        elif is_valid_github_repo(clean):
+            self._set_entry_validation_state(row, "success", f"Gültiges GitHub-Projekt: {clean}")
+        else:
+            self._set_entry_validation_state(
+                row, "error", "Format: owner/repo (z. B. meinname/TelePort oder GitHub-Link einfügen)"
+            )
+        if hasattr(self, "gh_actions_btn"):
+            self.gh_actions_btn.set_visible(is_valid_github_repo(clean))
+        self._schedule_debounced_config_save("github_repo", delay_ms=300)
 
     def _on_copy_pubkey(self, _btn: Gtk.Button) -> None:
         pub = self.pubkey_row.get_subtitle() or ""
@@ -270,11 +1154,12 @@ class SetupActionsMixin:
         repo_dir = self.repo_dir_row.get_text().strip()
         vault_dir = self.vault_dir_row.get_text().strip()
         bkp_dir = Path(self.backup_dir_row.get_text().strip())
-        bkp_dir.mkdir(parents=True, exist_ok=True)
-        out_file = str(bkp_dir / f"teleport-keys-backup-{time.strftime('%Y%m%d-%H%M%S')}.tpvault.enc")
+        self._ensure_private_dir_0700(bkp_dir)
+        out_path = bkp_dir / f"teleport-keys-backup-{time.strftime('%Y%m%d-%H%M%S')}.tpvault.enc"
+        out_file = str(out_path)
 
         def task() -> Tuple[bool, str]:
-            rc, _ = self._exec_sync_host(
+            rc, out = self._exec_sync_host(
                 ["npx", "tsx", "scripts/setup-keygen.ts", "export-vault-backup", "--vault-dir", vault_dir, "--out", out_file],
                 repo_dir,
                 {"TP_VAULT_PASSPHRASE": p1},
@@ -282,10 +1167,16 @@ class SetupActionsMixin:
             GLib.idle_add(self.vault_bkp_pass_row.set_text, "")
             GLib.idle_add(self.vault_bkp_pass2_row.set_text, "")
             if rc != 0:
-                return False, "Backup konnte nicht erstellt werden."
-            return True, f"Gesichert in: {Path(out_file).name}"
+                return False, translate_teleport_cli_error(out, "Backup konnte nicht erstellt werden.")
+            self._chmod_file_0600(out_path)
+            meta = self._format_file_meta(out_path)
+            return True, f"Gesichert in: {out_path.name} ({meta})"
 
-        self._run_background("Schlüssel verschlüsselt sichern", task)
+        self._run_background(
+            "Schlüssel verschlüsselt sichern",
+            task,
+            success_toast_action=("Ordner öffnen", lambda d=bkp_dir: self._open_path_in_file_manager(d)),
+        )
 
     def _on_restore_vault_backup(self, _btn: Gtk.Button) -> None:
         bkp_file = self.restore_file_row.get_text().strip()
@@ -377,6 +1268,9 @@ class SetupActionsMixin:
                     GLib.markup_escape_text(f"D1: {'✅' if uuid else '❌'} · KV: {'✅' if has_kv else '⚠️'} · {len(sec_names)} Secrets live")
                 )
                 self.cf_remote_exp.set_expanded(True)
+                if uuid:
+                    self._cf_live_verified = True
+                    self._update_cloudflare_sidebar_badge()
                 return False
 
             GLib.idle_add(_apply_ui)
@@ -429,19 +1323,26 @@ class SetupActionsMixin:
         vault_dir = self.vault_dir_row.get_text().strip()
         saved = load_vault_secrets_0600(vault_dir)
         loaded_cnt = 0
-        for key, row in self._step2_vault_field_map():
-            val = saved.get(key, "").strip()
-            if not val and key == "BOT_TOKEN":
-                val = saved.get("TELEGRAM_BOT_TOKEN", "").strip()
-            if val and not row.get_text().strip():
-                row.set_text(val)
-                loaded_cnt += 1
-        # Also auto-select newest .tpvault.enc in Step 6 so backup restore is 1 click + password
-        bkp_dir = Path(self.backup_dir_row.get_text().strip())
-        if bkp_dir.is_dir() and not self.restore_file_row.get_text().strip():
-            backups = sorted(bkp_dir.glob("*.tpvault.enc"), key=lambda p: p.stat().st_mtime, reverse=True)
-            if backups:
-                self.restore_file_row.set_text(str(backups[0]))
+        self._loading_from_vault = True
+        try:
+            for key, row in self._step2_vault_field_map():
+                val = saved.get(key, "").strip()
+                if not val and key == "BOT_TOKEN":
+                    val = saved.get("TELEGRAM_BOT_TOKEN", "").strip()
+                if val and not row.get_text().strip():
+                    row.set_text(val)
+                    loaded_cnt += 1
+            # Track initially loaded bot token so startup getMe never overwrites a custom bot_username
+            self._last_bot_token_for_username = self.bot_token_row.get_text().strip()
+            # Keep Step 6 beacon row synced if Step 2 beacon row was populated from vault
+            if hasattr(self, "beacon_chat_row") and hasattr(self, "rec_beacon_row"):
+                b_val = self.beacon_chat_row.get_text().strip()
+                if b_val and self.rec_beacon_row.get_text().strip() != b_val:
+                    self._sync_beacon_chat_id(b_val, source="step2")
+            # Also auto-select newest .tpvault.enc in Step 6 so backup restore is 1 click + password
+            self._autoselect_latest_backup(force=False)
+        finally:
+            self._loading_from_vault = False
         return loaded_cnt
 
     def _save_step2_fields_to_vault(self) -> bool:
@@ -453,7 +1354,7 @@ class SetupActionsMixin:
                 val = val.lstrip("@")
             elif key == "DELIVERY_BOT_USERNAMES" and val:
                 val = ",".join(u.strip().lstrip("@") for u in val.split(",") if u.strip())
-            if val:
+            if val or key in NON_SECRET_CONFIG_VAULT_KEYS:
                 updates[key] = val
         return save_vault_secrets_0600(vault_dir, updates)
 
@@ -465,25 +1366,18 @@ class SetupActionsMixin:
         self.append_log("Alle Zugangsdaten & Variablen lokal im 0600-Tresor gespeichert.")
 
     def _on_cf_worker_url_changed(self, row: Adw.EntryRow) -> None:
-        if getattr(self, "_syncing_worker_url", False):
-            return
-        val = row.get_text().strip().rstrip("/")
-        self.cfg["worker_url"] = val
-        self._syncing_worker_url = True
-        try:
-            if hasattr(self, "worker_url_row") and self.worker_url_row.get_text().strip().rstrip("/") != val:
-                self.worker_url_row.set_text(val)
-        finally:
-            self._syncing_worker_url = False
-        save_config(self.cfg)
+        self._sync_worker_url(row.get_text(), source="step2")
 
     def _collect_wrangler_vars(self, repo_dir: str) -> Dict[str, str]:
         w_url = (self.cf_worker_url_row.get_text().strip() or self.cfg.get("worker_url", "")).rstrip("/")
         origins = self.allowed_origins_row.get_text().strip() or w_url
-        env_val = self.environment_row.get_text().strip() or "production"
+        env_val = str(self.cfg.get("environment") or "production").strip() or "production"
         apk_ver = self.apk_version_row.get_text().strip() or detect_android_apk_version(repo_dir)
-        pow_diff = self.pow_diff_row.get_text().strip() or "16"
-        gh_repo = self.github_repo_row.get_text().strip().strip("/")
+        if hasattr(self, "pow_diff_row") and hasattr(self.pow_diff_row, "get_value"):
+            pow_diff = str(max(8, min(24, int(self.pow_diff_row.get_value()))))
+        else:
+            pow_diff = str(self.cfg.get("pairing_pow_difficulty") or "16").strip() or "16"
+        gh_repo = normalize_github_repo(self.github_repo_row.get_text().strip())
         vars_map: Dict[str, str] = {
             "WEBHOOK_URL": f"{w_url}/" if w_url else "",
             "WEBAPP_URL": w_url,
@@ -492,80 +1386,165 @@ class SetupActionsMixin:
             "APK_VERSION": apk_ver,
             "PAIRING_POW_DIFFICULTY": pow_diff,
         }
-        if gh_repo and "/" in gh_repo:
+        if is_valid_github_repo(gh_repo):
             vars_map["APK_GITHUB_REPO"] = gh_repo
             vars_map["APK_DOWNLOAD_URL"] = f"https://github.com/{gh_repo}/releases/latest/download/TelePort-Universal.apk"
         return {k: v for k, v in vars_map.items() if v != ""}
 
+    def _detect_github_repo_via_gh_quiet(self, repo_dir: str) -> str:
+        """Fallback: resolves owner/repo via `gh repo view --json nameWithOwner`."""
+        if not repo_dir or not os.path.isdir(repo_dir):
+            return ""
+        rc, out = self._exec_quiet_host(
+            [gh_binary(), "repo", "view", "--json", "nameWithOwner"],
+            repo_dir,
+            timeout=10,
+        )
+        if rc == 0 and "{" in out:
+            try:
+                obj = extract_json_object_from_output(out)
+                cand = normalize_github_repo(str(obj.get("nameWithOwner") or ""))
+                if is_valid_github_repo(cand):
+                    return cand
+            except Exception:
+                pass
+        return ""
+
     def _on_autofill_all_vars(self, _btn: Gtk.Button) -> None:
         # Capture ALL GTK widget values on the GTK main thread before starting worker thread
         repo_dir = self.repo_dir_row.get_text().strip()
-        bot_token = self.bot_token_row.get_text().strip()
+        bot_token = extract_telegram_bot_token(self.bot_token_row.get_text()) or ""
         delivery_tokens = self.delivery_tokens_row.get_text().strip()
         cur_storage_ids = self.storage_channels_row.get_text().strip()
         cur_harvest = self.harvest_cache_row.get_text().strip()
-        cur_bot_user = self.bot_username_row.get_text().strip()
+        cur_bot_user = self.bot_username_row.get_text().strip().lstrip("@")
         cur_deliv_users = self.delivery_usernames_row.get_text().strip()
         cur_origins = self.allowed_origins_row.get_text().strip()
         cur_worker = self.cf_worker_url_row.get_text().strip().rstrip("/")
-        cur_gh = self.github_repo_row.get_text().strip().strip("/")
+        cur_gh = normalize_github_repo(self.github_repo_row.get_text().strip())
         cur_rapidapi_host = self.rapidapi_host_row.get_text().strip()
         cur_import_input = self.import_input_row.get_text().strip()
+        cur_db_name = self.db_name_row.get_text().strip()
+        cur_r2_bucket = self.r2_bucket_row.get_text().strip() if hasattr(self, "r2_bucket_row") else ""
+        cur_r2_url = self.r2_public_url_row.get_text().strip() if hasattr(self, "r2_public_url_row") else ""
+        cur_apk_ver = self.apk_version_row.get_text().strip()
         base_vars_map = self._collect_wrangler_vars(repo_dir)
 
         def task() -> Tuple[bool, str]:
             filled: List[str] = []
+            conflicts: List[Tuple[str, str, str, str]] = []  # (field_key, label, current, detected)
             proj = read_project_settings(repo_dir)
             w_url = cur_worker or proj["worker_url"]
             eff_storage_ids = cur_storage_ids
-            eff_gh = cur_gh
+            eff_gh = cur_gh if is_valid_github_repo(cur_gh) else ""
+            eff_apk_ver = cur_apk_ver
+
+            if not cur_db_name:
+                det_db = proj["db_name"]
+                if not det_db:
+                    self._set_status("Suche D1-Datenbanken im Cloudflare-Konto…", 0.12)
+                    rc_d1, out_d1 = self._exec_quiet_host(
+                        ["npx", "-y", "wrangler", "d1", "list", "--json"],
+                        repo_dir,
+                        timeout=15,
+                    )
+                    if rc_d1 == 0 and "[" in out_d1:
+                        try:
+                            dbs = extract_json_array_from_output(out_d1)
+                            names = [
+                                str(it.get("name") or "").strip()
+                                for it in dbs
+                                if isinstance(it, dict) and str(it.get("name") or "").strip()
+                            ]
+                            tp_names = [n for n in names if "teleport" in n.lower()]
+                            det_db = (tp_names or names)[0] if names else ""
+                        except Exception:
+                            det_db = ""
+                if det_db:
+                    GLib.idle_add(self.db_name_row.set_text, det_db)
+                    filled.append(f"D1={det_db}")
+
+            if not cur_r2_bucket and proj.get("r2_snapshot_bucket") and hasattr(self, "r2_bucket_row"):
+                GLib.idle_add(self.r2_bucket_row.set_text, proj["r2_snapshot_bucket"])
+                filled.append("R2-Bucket")
+            if not cur_r2_url and proj.get("r2_snapshot_public_url") and hasattr(self, "r2_public_url_row"):
+                GLib.idle_add(self.r2_public_url_row.set_text, proj["r2_snapshot_public_url"])
+                filled.append("R2-Public-URL")
+
             if w_url and not cur_worker:
                 GLib.idle_add(self.cf_worker_url_row.set_text, w_url)
                 filled.append("Worker-URL")
             if w_url and not cur_origins:
                 GLib.idle_add(self.allowed_origins_row.set_text, w_url)
                 filled.append("ALLOWED_ORIGINS")
-            apk_ver = detect_android_apk_version(repo_dir)
-            if apk_ver:
-                GLib.idle_add(self.apk_version_row.set_text, apk_ver)
-                filled.append(f"APK_VERSION={apk_ver}")
-            if not eff_gh and proj["github_repo"]:
-                eff_gh = proj["github_repo"].strip("/")
-                GLib.idle_add(self.github_repo_row.set_text, eff_gh)
-                filled.append("APK_GITHUB_REPO")
+
+            det_apk_ver = detect_android_apk_version(repo_dir)
+            if det_apk_ver:
+                if not cur_apk_ver:
+                    eff_apk_ver = det_apk_ver
+                    GLib.idle_add(self.apk_version_row.set_text, det_apk_ver)
+                    filled.append(f"APK_VERSION={det_apk_ver}")
+                elif cur_apk_ver != det_apk_ver:
+                    conflicts.append(("apk_version", "Android-App-Version", cur_apk_ver, det_apk_ver))
+
+            if not eff_gh:
+                cand_gh = normalize_github_repo(proj.get("github_repo") or "")
+                if not is_valid_github_repo(cand_gh):
+                    self._set_status("Erkenne GitHub-Projekt via gh CLI…", 0.22)
+                    cand_gh = self._detect_github_repo_via_gh_quiet(repo_dir)
+                if is_valid_github_repo(cand_gh):
+                    eff_gh = cand_gh
+                    GLib.idle_add(self.github_repo_row.set_text, eff_gh)
+                    filled.append("APK_GITHUB_REPO")
+
             if not cur_rapidapi_host:
                 GLib.idle_add(self.rapidapi_host_row.set_text, "movie-trailers-now.p.rapidapi.com")
                 filled.append("RAPIDAPI_TRAILERS_HOST")
-            if not eff_storage_ids:
-                if cur_import_input and os.path.isfile(cur_import_input):
-                    self._set_status("Suche Kanal-IDs in lokaler Katalog-Datei…", 0.25)
-                    found_chs = scan_channel_ids_from_catalog(cur_import_input)
-                    if found_chs:
-                        joined_chs = ",".join(cid for cid, _ in found_chs[:10])
-                        eff_storage_ids = joined_chs
-                        GLib.idle_add(self.storage_channels_row.set_text, joined_chs)
-                        filled.append(f"STORAGE_CHANNEL_IDS({len(found_chs)})")
+
+            det_cat_path = detect_catalog_ndjson_path(cur_import_input, repo_dir)
+            if det_cat_path and not cur_import_input:
+                GLib.idle_add(self.import_input_row.set_text, det_cat_path)
+                filled.append(f"Katalog({Path(det_cat_path).name})")
+
+            if not eff_storage_ids and det_cat_path and os.path.isfile(det_cat_path):
+                self._set_status("Suche Kanal-IDs in lokaler Katalog-Datei…", 0.35)
+                found_chs = scan_channel_ids_from_catalog(det_cat_path)
+                if found_chs:
+                    joined_chs = ",".join(cid for cid, _ in found_chs[:MAX_AUTO_DETECTED_CHANNELS])
+                    eff_storage_ids = joined_chs
+                    GLib.idle_add(self.storage_channels_row.set_text, joined_chs)
+                    filled.append(f"STORAGE_CHANNEL_IDS({min(len(found_chs), MAX_AUTO_DETECTED_CHANNELS)})")
+
             if not cur_harvest and eff_storage_ids:
                 first_ch = eff_storage_ids.split(",")[0].strip()
                 if first_ch:
                     GLib.idle_add(self.harvest_cache_row.set_text, first_ch)
                     filled.append("HARVEST_CACHE_CHAT_ID")
-            if bot_token and not cur_bot_user:
-                self._set_status("Frage Bot-Benutzername bei Telegram ab…", 0.4)
+
+            if bot_token:
+                self._set_status("Frage Bot-Benutzername bei Telegram ab…", 0.55)
                 uname = fetch_telegram_bot_username(bot_token)
                 if uname:
-                    GLib.idle_add(self.bot_username_row.set_text, uname)
-                    filled.append(f"BOT_USERNAME=@{uname}")
-            if delivery_tokens and not cur_deliv_users:
-                self._set_status("Frage Delivery-Bot-Namen bei Telegram ab…", 0.7)
-                names: List[str] = []
-                for tok in [t.strip() for t in delivery_tokens.split(",") if t.strip()]:
-                    u = fetch_telegram_bot_username(tok)
-                    if u:
-                        names.append(u)
-                if names:
-                    GLib.idle_add(self.delivery_usernames_row.set_text, ",".join(names))
-                    filled.append(f"DELIVERY_BOT_USERNAMES({len(names)})")
+                    if not cur_bot_user:
+                        GLib.idle_add(self.bot_username_row.set_text, uname)
+                        filled.append(f"BOT_USERNAME=@{uname}")
+                    elif cur_bot_user.lower() != uname.lower():
+                        conflicts.append(("bot_username", "Bot-Benutzername", f"@{cur_bot_user}", f"@{uname}"))
+
+            if delivery_tokens:
+                deliv_tok_list = extract_telegram_bot_tokens(delivery_tokens)
+                if deliv_tok_list:
+                    self._set_status("Frage Delivery-Bot-Namen bei Telegram ab…", 0.75)
+                    names: List[str] = []
+                    for tok in deliv_tok_list:
+                        u = fetch_telegram_bot_username(tok)
+                        if u:
+                            names.append(u)
+                    if names:
+                        merged = merge_bot_usernames_csv(cur_deliv_users, names)
+                        if merged != cur_deliv_users:
+                            GLib.idle_add(self.delivery_usernames_row.set_text, merged)
+                            filled.append(f"DELIVERY_BOT_USERNAMES({len(names)})")
 
             vars_map = dict(base_vars_map)
             if w_url:
@@ -573,28 +1552,60 @@ class SetupActionsMixin:
                 vars_map["WEBAPP_URL"] = w_url
                 if not cur_origins:
                     vars_map["ALLOWED_ORIGINS"] = w_url
-            if apk_ver:
-                vars_map["APK_VERSION"] = apk_ver
-            if eff_gh and "/" in eff_gh:
+            if eff_apk_ver:
+                vars_map["APK_VERSION"] = eff_apk_ver
+            if is_valid_github_repo(eff_gh):
                 vars_map["APK_GITHUB_REPO"] = eff_gh
                 vars_map["APK_DOWNLOAD_URL"] = f"https://github.com/{eff_gh}/releases/latest/download/TelePort-Universal.apk"
             if sync_wrangler_vars(repo_dir, vars_map):
                 self.append_log("wrangler.jsonc automatisch aktualisiert: " + ", ".join(sorted(vars_map.keys())))
                 filled.append("wrangler.jsonc")
 
-            summary = ", ".join(filled) if filled else "Alle Felder sind bereits optimal ausgefüllt"
             GLib.idle_add(self._save_step2_fields_to_vault)
+            if conflicts:
+                GLib.idle_add(self._present_autofill_conflicts_dialog, conflicts)
+            summary = ", ".join(filled) if filled else "Alle leeren Felder sind bereits optimal ausgefüllt"
+            if conflicts:
+                summary += f" ({len(conflicts)} abweichende manuelle Werte zur Prüfung)"
             return True, f"Auto-Fill fertig: {summary}"
 
         self._run_background("Variablen automatisch ausfüllen", task)
 
-    def _on_push_cf_secrets(self, _btn: Optional[Gtk.Button] = None) -> None:
-        repo_dir = self.repo_dir_row.get_text().strip()
-        secrets_file = str(Path(self.vault_dir_row.get_text().strip()) / "cloudflare-worker-secrets.json")
-        if not os.path.isfile(secrets_file):
-            self.show_toast("Bitte zuerst Schritt 1 (Schlüssel erstellen) ausführen.")
-            return
-        self._save_step2_fields_to_vault()
+    def _present_autofill_conflicts_dialog(self, conflicts: List[Tuple[str, str, str, str]]) -> bool:
+        """Asks before overwriting manually set apk_version or bot_username values during Auto-Fill."""
+        lines = [f"• {lbl}: aktuell „{cur}“ → erkannt „{det}“" for _k, lbl, cur, det in conflicts]
+        dlg = Adw.AlertDialog(
+            heading="Abweichende Werte erkannt",
+            body="",
+        )
+        dlg.set_body_use_markup(True)
+        dlg.set_body(
+            f"{GLib.markup_escape_text('Auto-Fill überschreibt deine manuell gesetzten Werte niemals ungefragt:')}\n\n"
+            f"<tt>{GLib.markup_escape_text(chr(10).join(lines))}</tt>\n\n"
+            f"{GLib.markup_escape_text('Möchtest du die erkannten Werte übernehmen?')}"
+        )
+        dlg.add_response("keep", "Eigene behalten")
+        dlg.add_response("apply", "Erkannte übernehmen")
+        dlg.set_response_appearance("apply", Adw.ResponseAppearance.SUGGESTED)
+        dlg.set_default_response("keep")
+        dlg.set_close_response("keep")
+
+        def _on_resp(_d: Adw.AlertDialog, resp: str) -> None:
+            if resp != "apply":
+                return
+            for key, _lbl, _cur, det in conflicts:
+                if key == "apk_version":
+                    self.apk_version_row.set_text(det)
+                elif key == "bot_username":
+                    self.bot_username_row.set_text(det.lstrip("@"))
+            self._save_step2_fields_to_vault()
+            self.show_toast("Erkannte Werte übernommen!")
+
+        dlg.connect("response", _on_resp)
+        dlg.present(self)
+        return False
+
+    def _build_step2_push_extra_env(self) -> Dict[str, str]:
         extra_env: Dict[str, str] = {}
         field_map = [
             ("TP_SETUP_ADMIN_IDS", self.admin_ids_row),
@@ -626,43 +1637,58 @@ class SetupActionsMixin:
             extra_env["TP_SETUP_DELIVERY_BOT_USERNAMES"] = ",".join(
                 u.strip().lstrip("@") for u in self.delivery_usernames_row.get_text().split(",") if u.strip()
             )
-        vars_map = self._collect_wrangler_vars(repo_dir)
+        return extra_env
 
-        def task() -> Tuple[bool, str]:
-            # Auto-Fill missing usernames via Telegram getMe & fallback cache channel before pushing
-            if extra_env.get("TP_SETUP_BOT_TOKEN") and not extra_env.get("TP_SETUP_BOT_USERNAME"):
-                uname = fetch_telegram_bot_username(extra_env["TP_SETUP_BOT_TOKEN"])
-                if uname:
-                    extra_env["TP_SETUP_BOT_USERNAME"] = uname
-                    GLib.idle_add(self.bot_username_row.set_text, uname)
-                    self.append_log(f"Auto-Fill: BOT_USERNAME = {uname}")
-            if extra_env.get("TP_SETUP_DELIVERY_BOT_TOKENS") and not extra_env.get("TP_SETUP_DELIVERY_BOT_USERNAMES"):
+    def _enrich_push_extra_env_bg(self, extra_env: Dict[str, str], repo_dir: str) -> None:
+        """Populates missing usernames & catalog channels before pushing secrets (never deletes existing entries)."""
+        if extra_env.get("TP_SETUP_BOT_TOKEN") and not extra_env.get("TP_SETUP_BOT_USERNAME"):
+            uname = fetch_telegram_bot_username(extra_env["TP_SETUP_BOT_TOKEN"])
+            if uname:
+                extra_env["TP_SETUP_BOT_USERNAME"] = uname
+                GLib.idle_add(self.bot_username_row.set_text, uname)
+                self.append_log(f"Auto-Fill: BOT_USERNAME = {uname}")
+        if extra_env.get("TP_SETUP_DELIVERY_BOT_TOKENS"):
+            deliv_toks = extract_telegram_bot_tokens(extra_env["TP_SETUP_DELIVERY_BOT_TOKENS"])
+            if deliv_toks:
                 names: List[str] = []
-                for tok in [t.strip() for t in extra_env["TP_SETUP_DELIVERY_BOT_TOKENS"].split(",") if t.strip()]:
+                for tok in deliv_toks:
                     u = fetch_telegram_bot_username(tok)
                     if u:
                         names.append(u)
                 if names:
-                    joined = ",".join(names)
-                    extra_env["TP_SETUP_DELIVERY_BOT_USERNAMES"] = joined
-                    GLib.idle_add(self.delivery_usernames_row.set_text, joined)
-                    self.append_log(f"Auto-Fill: DELIVERY_BOT_USERNAMES = {joined}")
-            if not extra_env.get("TP_SETUP_STORAGE_CHANNEL_IDS"):
-                cat_path = detect_catalog_ndjson_path(self.cfg.get("import_input_file", ""), repo_dir)
-                if cat_path:
-                    found_cat_chs = [cid for cid, _cnt in scan_channel_ids_from_catalog(cat_path)]
-                    if found_cat_chs:
-                        joined_cat_chs = ",".join(found_cat_chs)
-                        extra_env["TP_SETUP_STORAGE_CHANNEL_IDS"] = joined_cat_chs
-                        GLib.idle_add(self.storage_channels_row.set_text, joined_cat_chs)
-                        self.append_log(f"Auto-Fill aus {Path(cat_path).name}: STORAGE_CHANNEL_IDS = {joined_cat_chs}")
-            if extra_env.get("TP_SETUP_STORAGE_CHANNEL_IDS") and not extra_env.get("TP_SETUP_HARVEST_CACHE_CHAT_ID"):
-                first_ch = extra_env["TP_SETUP_STORAGE_CHANNEL_IDS"].split(",")[0].strip()
-                if first_ch:
-                    extra_env["TP_SETUP_HARVEST_CACHE_CHAT_ID"] = first_ch
-                    GLib.idle_add(self.harvest_cache_row.set_text, first_ch)
-                    self.append_log(f"Auto-Fill: HARVEST_CACHE_CHAT_ID = {first_ch}")
+                    merged = merge_bot_usernames_csv(extra_env.get("TP_SETUP_DELIVERY_BOT_USERNAMES", ""), names)
+                    if merged != extra_env.get("TP_SETUP_DELIVERY_BOT_USERNAMES", ""):
+                        extra_env["TP_SETUP_DELIVERY_BOT_USERNAMES"] = merged
+                        GLib.idle_add(self.delivery_usernames_row.set_text, merged)
+                        self.append_log(f"Auto-Fill: DELIVERY_BOT_USERNAMES = {merged}")
+        if not extra_env.get("TP_SETUP_STORAGE_CHANNEL_IDS"):
+            cat_path = detect_catalog_ndjson_path(self.cfg.get("import_input_file", ""), repo_dir)
+            if cat_path:
+                found_cat_chs = [cid for cid, _cnt in scan_channel_ids_from_catalog(cat_path)[:MAX_AUTO_DETECTED_CHANNELS]]
+                if found_cat_chs:
+                    joined_cat_chs = ",".join(found_cat_chs)
+                    extra_env["TP_SETUP_STORAGE_CHANNEL_IDS"] = joined_cat_chs
+                    GLib.idle_add(self.storage_channels_row.set_text, joined_cat_chs)
+                    self.append_log(f"Auto-Fill aus {Path(cat_path).name}: STORAGE_CHANNEL_IDS = {joined_cat_chs}")
+        if extra_env.get("TP_SETUP_STORAGE_CHANNEL_IDS") and not extra_env.get("TP_SETUP_HARVEST_CACHE_CHAT_ID"):
+            first_ch = extra_env["TP_SETUP_STORAGE_CHANNEL_IDS"].split(",")[0].strip()
+            if first_ch:
+                extra_env["TP_SETUP_HARVEST_CACHE_CHAT_ID"] = first_ch
+                GLib.idle_add(self.harvest_cache_row.set_text, first_ch)
+                self.append_log(f"Auto-Fill: HARVEST_CACHE_CHAT_ID = {first_ch}")
 
+    def _on_push_cf_secrets(self, _btn: Optional[Gtk.Button] = None) -> None:
+        repo_dir = self.repo_dir_row.get_text().strip()
+        secrets_file = str(Path(self.vault_dir_row.get_text().strip()) / "cloudflare-worker-secrets.json")
+        if not os.path.isfile(secrets_file):
+            self.show_toast("Bitte zuerst Schritt 1 (Schlüssel erstellen) ausführen.")
+            return
+        self._save_step2_fields_to_vault()
+        extra_env = self._build_step2_push_extra_env()
+        vars_map = self._collect_wrangler_vars(repo_dir)
+
+        def task() -> Tuple[bool, str]:
+            self._enrich_push_extra_env_bg(extra_env, repo_dir)
             if sync_wrangler_vars(repo_dir, vars_map):
                 self.append_log("Öffentliche Server-Variablen automatisch in wrangler.jsonc gespeichert.")
 
@@ -722,10 +1748,8 @@ class SetupActionsMixin:
                 self.append_log(
                     f"Auto-Sync: {len(valid_ids)} Speicherkanal/-kanäle aus {Path(cat_path).name} in D1 (storage_channels) abgesichert."
                 )
-                csv_ids = ",".join(valid_ids)
                 def _upd_ui() -> bool:
-                    if hasattr(self, "storage_channels_row") and not self.storage_channels_row.get_text().strip():
-                        self.storage_channels_row.set_text(csv_ids)
+                    self._sync_detected_channels_to_ui(valid_ids, persist_vault=True)
                     self._refresh_storage_channels_banner()
                     return False
                 GLib.idle_add(_upd_ui)
@@ -1384,6 +2408,223 @@ class SetupActionsMixin:
         )
         return True, ""
 
+    def _apply_deployed_worker_url_on_main(self, deployed_url: str, repo_dir: str) -> bool:
+        """Applies an extracted https://*.workers.dev deploy URL if empty, or asks before overwriting a custom URL."""
+        clean_new = str(deployed_url or "").strip().rstrip("/")
+        if not clean_new.startswith("https://"):
+            return False
+        cur_url = self.cf_worker_url_row.get_text().strip().rstrip("/")
+        if not cur_url:
+            self.cf_worker_url_row.set_text(clean_new)
+            sync_wrangler_vars(repo_dir, self._collect_wrangler_vars(repo_dir))
+            self.show_toast(f"Live-Server-URL automatisch übernommen: {clean_new}")
+            return False
+        if cur_url.lower() == clean_new.lower():
+            return False
+
+        dlg = Adw.AlertDialog(
+            heading="Neue Live-Server-URL übernehmen?",
+            body="",
+        )
+        dlg.set_body_use_markup(True)
+        dlg.set_body(
+            f"{GLib.markup_escape_text('wrangler deploy hat eine abweichende Live-URL gemeldet:')}\n\n"
+            f"<b>{GLib.markup_escape_text(f'Aktuell: {cur_url}')}</b>\n"
+            f"<b>{GLib.markup_escape_text(f'Neu:     {clean_new}')}</b>\n\n"
+            f"{GLib.markup_escape_text('Möchtest du die neue URL in TelePort & wrangler.jsonc übernehmen?')}"
+        )
+        dlg.add_response("keep", "Aktuelle behalten")
+        dlg.add_response("apply", "Neue URL übernehmen")
+        dlg.set_response_appearance("apply", Adw.ResponseAppearance.SUGGESTED)
+        dlg.set_default_response("apply")
+        dlg.set_close_response("keep")
+
+        def _on_resp(_d: Adw.AlertDialog, resp: str) -> None:
+            if resp == "apply":
+                self.cf_worker_url_row.set_text(clean_new)
+                sync_wrangler_vars(repo_dir, self._collect_wrangler_vars(repo_dir))
+                self.show_toast(f"Live-Server-URL aktualisiert: {clean_new}")
+
+        dlg.connect("response", _on_resp)
+        dlg.present(self)
+        return False
+
+    def _ensure_kv_movie_saved_sync(self, repo_dir: str) -> Tuple[bool, Optional[str], str]:
+        """Ensures Cloudflare KV namespace MOVIE_SAVED exists and syncs its ID into wrangler.jsonc."""
+        rc_list, out_list = self._exec_sync_host(["npx", "-y", "wrangler", "kv", "namespace", "list"], repo_dir)
+        kv_id = extract_kv_namespace_id_from_output(out_list, "MOVIE_SAVED") if rc_list == 0 else None
+        if not kv_id:
+            self.append_log("KV-Speicher MOVIE_SAVED fehlt noch — wird jetzt automatisch angelegt…")
+            rc_cr, out_cr = self._exec_sync_host(
+                ["npx", "-y", "wrangler", "kv", "namespace", "create", "MOVIE_SAVED"],
+                repo_dir,
+            )
+            kv_id = extract_kv_namespace_id_from_output(out_cr, "MOVIE_SAVED")
+            if not kv_id:
+                rc_l2, out_l2 = self._exec_sync_host(["npx", "-y", "wrangler", "kv", "namespace", "list"], repo_dir)
+                if rc_l2 == 0:
+                    kv_id = extract_kv_namespace_id_from_output(out_l2, "MOVIE_SAVED")
+            if rc_cr != 0 and not kv_id:
+                return False, None, "KV-Namespace MOVIE_SAVED konnte nicht angelegt werden"
+        if kv_id and sync_wrangler_kv_id(repo_dir, "MOVIE_SAVED", kv_id):
+            self.append_log(f"KV-Namespace MOVIE_SAVED automatisch verknüpft (ID: {kv_id[:8]}…).")
+        return True, kv_id, ""
+
+    def _on_setup_cloudflare_all_in_one(self, _btn: Gtk.Button) -> None:
+        """Runs D1 -> KV (MOVIE_SAVED) -> Secrets -> Migration -> Deploy -> Webhook -> Smoke-Test in one guided flow."""
+        repo_dir = self.repo_dir_row.get_text().strip()
+        vault_dir = self.vault_dir_row.get_text().strip()
+        secrets_file = str(Path(vault_dir) / "cloudflare-worker-secrets.json")
+
+        # 1. Auto-save Step 2 fields to 0600 vault BEFORE checks & push
+        self._save_step2_fields_to_vault()
+        saved_sec = load_vault_secrets_0600(vault_dir)
+
+        # 2. Pflichtfeld-Check before starting background flow
+        if not os.path.isfile(secrets_file):
+            self.show_toast("Stopp vor Start: Bitte zuerst Schritt 1 (Eigene Schlüssel erstellen) ausführen.")
+            return
+        admin_ids_eff = self.admin_ids_row.get_text().strip() or saved_sec.get("ADMIN_IDS", "").strip()
+        ok_adm, adm_err = validate_admin_ids_csv(admin_ids_eff)
+        if not ok_adm:
+            self._set_entry_validation_state(self.admin_ids_row, "error", adm_err)
+            self.show_toast(f"Pflichtfeld fehlt (Telegram-ID): {adm_err}")
+            return
+        bot_tok_eff = (
+            extract_telegram_bot_token(self.bot_token_row.get_text())
+            or extract_telegram_bot_token(saved_sec.get("BOT_TOKEN", "") or saved_sec.get("TELEGRAM_BOT_TOKEN", ""))
+            or ""
+        )
+        if not bot_tok_eff:
+            self._set_entry_validation_state(self.bot_token_row, "error", "Pflichtfeld: Gültigen Bot-Token eingeben", show_icon=False)
+            self.show_toast("Pflichtfeld fehlt: Bitte zuerst deinen gültigen Telegram-Bot-Token eingeben.")
+            return
+
+        db_name = self.db_name_row.get_text().strip() or read_project_settings(repo_dir).get("db_name") or "teleport-db"
+        cur_worker = self.cf_worker_url_row.get_text().strip().rstrip("/")
+        standby_csv = self.hydra_standby_row.get_text().strip() if hasattr(self, "hydra_standby_row") else ""
+        extra_env = self._build_step2_push_extra_env()
+        vars_map = self._collect_wrangler_vars(repo_dir)
+
+        def task() -> Tuple[bool, str]:
+            # Check A: Cloudflare Login
+            self._set_status("Prüfe Cloudflare-Login (Schritt A)…", 0.08)
+            rc_who, out_who = self._exec_sync_host(["npx", "-y", "wrangler", "whoami"], repo_dir)
+            if rc_who != 0 or "not authenticated" in out_who.lower():
+                return False, "Stopp bei Schritt A (Cloudflare-Login): Bitte zuerst oben auf „Anmelden“ klicken."
+
+            # Step B1: D1 Database (sync or create)
+            self._set_status(f"Schritt B (1/2): Prüfe/erstelle D1-Datenbank „{db_name}“…", 0.18)
+            uuid = self._sync_db_uuid_from_account(repo_dir, db_name)
+            if not uuid:
+                self.append_log(f"D1-Datenbank „{db_name}“ nicht gefunden — wird jetzt automatisch angelegt…")
+                rc_d1c, _ = self._exec_sync_host(["npx", "-y", "wrangler", "d1", "create", db_name], repo_dir)
+                uuid = self._sync_db_uuid_from_account(repo_dir, db_name)
+                if not uuid and rc_d1c != 0:
+                    return False, f"Stopp bei Schritt B (D1-Datenbank „{db_name}“): Konnte weder gefunden noch angelegt werden."
+
+            # Step B2: KV Namespace MOVIE_SAVED (check or create directly)
+            self._set_status("Schritt B (2/2): Prüfe/erstelle KV-Speicher MOVIE_SAVED…", 0.28)
+            ok_kv, _kv_id, kv_err = self._ensure_kv_movie_saved_sync(repo_dir)
+            if not ok_kv:
+                return False, f"Stopp bei Schritt B (KV-Speicher MOVIE_SAVED): {kv_err}"
+
+            # Step C: Secrets & Public Vars
+            self._set_status("Schritt C: Übertrage Zugangsdaten & Secrets an Cloudflare…", 0.42)
+            self._enrich_push_extra_env_bg(extra_env, repo_dir)
+            if sync_wrangler_vars(repo_dir, vars_map):
+                self.append_log("Öffentliche Server-Variablen automatisch in wrangler.jsonc gespeichert.")
+            rc_sec, _ = self._exec_sync_host(
+                ["npx", "tsx", "scripts/setup-keygen.ts", "push-cloudflare-secrets", "--secrets-file", secrets_file],
+                repo_dir,
+                extra_env,
+            )
+            if rc_sec != 0:
+                return False, "Stopp bei Schritt C (Secrets senden): Übertragung an Cloudflare fehlgeschlagen — siehe Details."
+
+            # Step D: D1 Migration, Build & Deploy
+            self._set_status("Schritt D (1/3): Prüfe & migriere Datenbank-Tabellen…", 0.54)
+            ok_m, err_m = self._apply_d1_schema_v2_migration(repo_dir, db_name)
+            if not ok_m:
+                return False, f"Stopp bei Schritt D (Datenbank-Migration): {err_m}"
+
+            self._set_status("Schritt D (2/3): Baue TelePort-Server (npm run build)…", 0.64)
+            rc_b, _ = self._exec_sync_host(["npm", "run", "build"], repo_dir)
+            if rc_b != 0:
+                return False, "Stopp bei Schritt D (Server-Build): npm run build fehlgeschlagen — siehe Details."
+
+            self._set_status("Schritt D (3/3): Starte Server auf Cloudflare (wrangler deploy)…", 0.74)
+            rc_d, out_d = self._exec_sync_host(["npx", "-y", "wrangler", "deploy"], repo_dir)
+            if rc_d != 0:
+                return False, "Stopp bei Schritt D (Server-Deploy): wrangler deploy fehlgeschlagen — siehe Details."
+
+            deployed_url = extract_workers_dev_url_from_output(out_d)
+            eff_worker_url = cur_worker
+            if deployed_url:
+                self.append_log(f"Live-Deploy-URL erkannt: {deployed_url}")
+                if not cur_worker:
+                    eff_worker_url = deployed_url
+                    sync_wrangler_vars(
+                        repo_dir,
+                        {
+                            "WEBHOOK_URL": f"{deployed_url}/",
+                            "WEBAPP_URL": deployed_url,
+                            "ALLOWED_ORIGINS": deployed_url,
+                        },
+                    )
+                GLib.idle_add(self._apply_deployed_worker_url_on_main, deployed_url, repo_dir)
+
+            self._auto_sync_catalog_channels_to_d1_sync(repo_dir, db_name)
+
+            # Step E: Webhook & Bot API 10.5 Auto-Setup
+            if not eff_worker_url.startswith("https://"):
+                return (
+                    False,
+                    "Stopp bei Schritt E (Bot-Webhook): Keine gültige https:// Server-URL erkannt — bitte unter „Erweitert“ prüfen.",
+                )
+            self._set_status("Schritt E: Verbinde Telegram-Webhook & Bot-Schutzsperre…", 0.85)
+            bot_env = {"TP_SETUP_BOT_TOKEN": bot_tok_eff} if bot_tok_eff else None
+            rc_wh, _ = self._exec_sync_host(
+                ["npx", "tsx", "scripts/admin-ops.ts", "set-webhook", "--worker-url", eff_worker_url, "--vault-dir", vault_dir],
+                repo_dir,
+                bot_env,
+            )
+            if rc_wh != 0:
+                return False, "Stopp bei Schritt E (Telegram-Webhook): Webhook konnte nicht gesetzt werden — siehe Details."
+
+            argv_bot = [
+                "npx",
+                "tsx",
+                "scripts/admin-ops.ts",
+                "bot-auto-setup",
+                "--worker-url",
+                eff_worker_url,
+                "--vault-dir",
+                vault_dir,
+            ]
+            if standby_csv:
+                argv_bot.extend(["--standby-urls", standby_csv])
+            rc_bot, _ = self._exec_sync_host(argv_bot, repo_dir, bot_env)
+            if rc_bot != 0:
+                return False, "Stopp bei Schritt E (Bot-Auto-Setup): Bot-Einrichtung fehlgeschlagen — siehe Details."
+
+            # Step F: Smoke-Test
+            self._set_status("Schritt F: Starte Live-Verbindungstest…", 0.94)
+            health_secret = load_vault_secrets_0600(vault_dir).get("HEALTH_SECRET", "").strip()
+            smoke_env = {"HEALTH_SECRET": health_secret} if health_secret else None
+            rc_f, out_f = self._exec_sync_host(["node", "scripts/smoke-test-live.mjs", eff_worker_url], repo_dir, smoke_env)
+            pass_cnt = len(re.findall(r"^PASS:", out_f, flags=re.MULTILINE))
+            fail_cnt = len(re.findall(r"^FAIL:", out_f, flags=re.MULTILINE))
+            GLib.idle_add(self._trigger_silent_vault_sync_check, False, True)
+            if rc_f != 0:
+                return (
+                    False,
+                    f"Stopp bei Schritt F (Verbindungstest): {pass_cnt} OK, {fail_cnt} Fehler — Server & Bot sind aber bereits gestartet.",
+                )
+            return True, f"Alles fertig eingerichtet (B–F)! Live unter {eff_worker_url} ({pass_cnt} Tests OK)."
+
+        self._run_background("Cloudflare komplett einrichten (B–F)", task)
+
     def _on_migrate_and_deploy(self, _btn: Gtk.Button) -> None:
         """Applies D1 migration (verifying schema_version & idempotent completion) and deploys worker in 1 click."""
         repo_dir = self.repo_dir_row.get_text().strip()
@@ -1404,31 +2645,125 @@ class SetupActionsMixin:
             if rc_b != 0:
                 return False, "Server-Build fehlgeschlagen — siehe Details."
             self._set_status("Starte TelePort-Server auf Cloudflare (wrangler deploy)…", 0.80)
-            rc_d, _ = self._exec_sync_host(["npx", "-y", "wrangler", "deploy"], repo_dir)
+            rc_d, out_d = self._exec_sync_host(["npx", "-y", "wrangler", "deploy"], repo_dir)
             if rc_d != 0:
                 return False, "Server-Start fehlgeschlagen — siehe Details."
+            deployed_url = extract_workers_dev_url_from_output(out_d)
+            if deployed_url:
+                self.append_log(f"Live-Deploy-URL erkannt: {deployed_url}")
+                GLib.idle_add(self._apply_deployed_worker_url_on_main, deployed_url, repo_dir)
             self._set_status("Synchronisiere Speicherkanäle aus Katalog nach D1…", 0.92)
             self._auto_sync_catalog_channels_to_d1_sync(repo_dir, db_name)
             GLib.idle_add(self._trigger_silent_vault_sync_check, False, True)
+            if deployed_url:
+                return True, f"Tabellen bereit & Server gestartet ({deployed_url})!"
             return True, "Tabellen bereit & TelePort-Server erfolgreich gestartet!"
 
         self._run_background("Tabellen prüfen & Server starten", task)
 
+    def _refresh_github_secrets_status_ui(self) -> None:
+        if not hasattr(self, "gh_secrets_status_row"):
+            return
+        vault_dir = self.vault_dir_row.get_text().strip()
+        sec_path = Path(vault_dir) / "github-apk-secrets.json"
+        if sec_path.is_file():
+            self.gh_secrets_status_row.set_subtitle(
+                GLib.markup_escape_text("✅ github-apk-secrets.json liegt lokal im Tresor bereit")
+            )
+            self._update_status_pill(self.gh_secrets_status_pill, "Bereit", "tp-pill-active")
+        else:
+            self.gh_secrets_status_row.set_subtitle(
+                GLib.markup_escape_text("⚠️ github-apk-secrets.json fehlt — zuerst Schritt 1 („Alle Schlüssel erstellen“) ausführen")
+            )
+            self._update_status_pill(self.gh_secrets_status_pill, "Fehlt", "tp-pill-waiting")
+
+    def _refresh_github_step_status(self, force: bool = False) -> None:
+        """Checks gh CLI login status & optionally resolves owner/repo via `gh repo view` in background."""
+        self._refresh_github_secrets_status_ui()
+        if not hasattr(self, "gh_status_row"):
+            return
+        if getattr(self, "_gh_status_in_flight", False):
+            return
+        if not force and getattr(self, "_gh_status_checked_once", False):
+            return
+        self._gh_status_in_flight = True
+        repo_dir = self.repo_dir_row.get_text().strip()
+        cur_gh = self.github_repo_row.get_text().strip()
+
+        def _bg() -> None:
+            try:
+                rc, out = self._exec_quiet_host([gh_binary(), "auth", "status"], repo_dir, timeout=10)
+                logged_in = rc == 0 and "logged in" in out.lower()
+                acct_m = re.search(r"account\s+([A-Za-z0-9_.-]+)", out, re.IGNORECASE)
+                acct = acct_m.group(1) if acct_m else ""
+                detected_repo = ""
+                if logged_in and not cur_gh:
+                    detected_repo = self._detect_github_repo_via_gh_quiet(repo_dir)
+
+                def _apply() -> bool:
+                    self._gh_status_checked_once = True
+                    if logged_in:
+                        who = f" als {acct}" if acct else ""
+                        self.gh_status_row.set_subtitle(GLib.markup_escape_text(f"✅ Mit GitHub verbunden{who}"))
+                        self._update_status_pill(self.gh_status_pill, "Angemeldet", "tp-pill-active")
+                    elif rc == -1:
+                        self.gh_status_row.set_subtitle(
+                            GLib.markup_escape_text("⚠️ GitHub CLI (gh) nicht gefunden — optional installieren oder Schritt 1 testen")
+                        )
+                        self._update_status_pill(self.gh_status_pill, "Fehlt", "tp-pill-revoked")
+                    else:
+                        self.gh_status_row.set_subtitle(
+                            GLib.markup_escape_text("⚪ Noch nicht angemeldet — klicke unten auf „Anmelden“")
+                        )
+                        self._update_status_pill(self.gh_status_pill, "Nicht angemeldet", "tp-pill-neutral")
+                    if detected_repo and not self.github_repo_row.get_text().strip():
+                        self.github_repo_row.set_text(detected_repo)
+                    return False
+
+                GLib.idle_add(_apply)
+            finally:
+                self._gh_status_in_flight = False
+
+        threading.Thread(target=_bg, daemon=True).start()
+
+    def _on_open_github_actions(self, _btn: Gtk.Button) -> None:
+        gh_repo = normalize_github_repo(self.github_repo_row.get_text().strip())
+        if not is_valid_github_repo(gh_repo):
+            self.show_toast("Bitte zuerst ein gültiges GitHub-Projekt (owner/repo) eintragen.")
+            return
+        url = f"https://github.com/{gh_repo}/actions"
+        try:
+            launcher = Gtk.UriLauncher.new(url)
+            launcher.launch(self, None, None)
+        except Exception:
+            try:
+                Gio.AppInfo.launch_default_for_uri(url, None)
+            except Exception:
+                try:
+                    subprocess.Popen(["xdg-open", url])
+                except Exception:
+                    self.show_toast(f"Öffne im Browser: {url}")
+
     def _on_gh_auth_login(self, _btn: Gtk.Button) -> None:
-        self.log_toggle_btn.set_active(True)
         repo_dir = self.repo_dir_row.get_text().strip()
         self._run_background(
             "Mit GitHub verbinden",
             lambda: (
                 lambda r: (r[0] == 0, "Mit GitHub verbunden!" if r[0] == 0 else "GitHub-Login abgebrochen.")
-            )(self._exec_sync_host([gh_binary(), "auth", "login", "--web", "--git-protocol", "https", "--hostname", "github.com"], repo_dir)),
+            )(
+                self._exec_sync_host(
+                    [gh_binary(), "auth", "login", "--web", "--git-protocol", "https", "--hostname", "github.com"],
+                    repo_dir,
+                )
+            ),
+            on_complete=lambda _ok, _msg: self._refresh_github_step_status(force=True),
         )
 
     def _on_push_github_apk_secrets(self, _btn: Gtk.Button) -> None:
         repo_dir = self.repo_dir_row.get_text().strip()
-        gh_repo = self.github_repo_row.get_text().strip()
+        gh_repo = normalize_github_repo(self.github_repo_row.get_text().strip())
         sec_file = str(Path(self.vault_dir_row.get_text().strip()) / "github-apk-secrets.json")
-        if not gh_repo or "/" not in gh_repo:
+        if not is_valid_github_repo(gh_repo):
             self.show_toast("Bitte zuerst dein GitHub-Projekt eintragen (z. B. meinname/TelePort).")
             return
         if not os.path.isfile(sec_file):
@@ -1450,8 +2785,8 @@ class SetupActionsMixin:
 
     def _on_trigger_github_apk_workflow(self, _btn: Gtk.Button) -> None:
         repo_dir = self.repo_dir_row.get_text().strip()
-        gh_repo = self.github_repo_row.get_text().strip()
-        if not gh_repo or "/" not in gh_repo:
+        gh_repo = normalize_github_repo(self.github_repo_row.get_text().strip())
+        if not is_valid_github_repo(gh_repo):
             self.show_toast("Bitte zuerst dein GitHub-Projekt eintragen.")
             return
 
@@ -1460,14 +2795,21 @@ class SetupActionsMixin:
             rc, _ = self._exec_sync_host([gh_binary(), "workflow", "run", "build-android-apk.yml", "--repo", gh_repo], repo_dir)
             if rc != 0:
                 return False, "Konnte Bau nicht starten — siehe Details."
-            return True, "App-Bau auf GitHub gestartet! (Dauer ca. 3 Min.)"
+
+            def _highlight_actions() -> bool:
+                if hasattr(self, "gh_actions_btn"):
+                    self.gh_actions_btn.set_visible(True)
+                    self.gh_actions_btn.add_css_class("suggested-action")
+                return False
+
+            GLib.idle_add(_highlight_actions)
+            return True, "App-Bau auf GitHub gestartet! Klicke auf „Build-Fortschritt öffnen“ (Dauer ca. 3 Min.)."
 
         self._run_background("Android-App-Bau starten", task)
 
     def _on_run_api_checks(self, _btn: Gtk.Button) -> None:
-        if hasattr(self, "stack") and self.stack.get_visible_child_name() != "cloudflare":
-            self._go_to_step("cloudflare")
-        self.api_check_expander.set_expanded(True)
+        if hasattr(self, "api_check_expander"):
+            self.api_check_expander.set_expanded(True)
         if hasattr(self, "step6_diag_row"):
             self.step6_diag_row.set_subtitle(GLib.markup_escape_text("Prüfe alle APIs & Verbindungen live…"))
         self._save_step2_fields_to_vault()
@@ -1475,7 +2817,8 @@ class SetupActionsMixin:
         vault_dir = self.vault_dir_row.get_text().strip()
         db_name = self.db_name_row.get_text().strip()
         worker_url = (self.cf_worker_url_row.get_text().strip() or self.worker_url_row.get_text().strip()).rstrip("/")
-        bot_token = self.bot_token_row.get_text().strip()
+        bot_token = extract_telegram_bot_token(self.bot_token_row.get_text()) or self.bot_token_row.get_text().strip()
+        cur_bot_username = self.bot_username_row.get_text().strip()
         tmdb_bearer = self.tmdb_bearer_row.get_text().strip()
         tmdb_key = self.tmdb_key_row.get_text().strip()
         omdb_key = self.omdb_key_row.get_text().strip()
@@ -1505,7 +2848,8 @@ class SetupActionsMixin:
                 code_me, data_me, err_me = _http_json(f"https://api.telegram.org/bot{bot_token}/getMe")
                 if code_me == 200 and isinstance(data_me, dict) and data_me.get("ok"):
                     uname = data_me.get("result", {}).get("username", "?")
-                    GLib.idle_add(self.bot_username_row.set_text, str(uname))
+                    if not cur_bot_username and uname and uname != "?":
+                        GLib.idle_add(self.bot_username_row.set_text, str(uname))
                     _, data_wh, _ = _http_json(f"https://api.telegram.org/bot{bot_token}/getWebhookInfo")
                     wh_url = (data_wh or {}).get("result", {}).get("url", "")
                     wh_err = (data_wh or {}).get("result", {}).get("last_error_message", "")
@@ -1604,10 +2948,12 @@ class SetupActionsMixin:
                 c_h, d_h, e_h = _http_json(f"{worker_url}/health", h_headers)
                 if c_h == 200 and isinstance(d_h, dict) and d_h.get("ok"):
                     d1_tag = f", D1={d_h.get('d1')}" if d_h.get("d1") else ""
-                    GLib.idle_add(
-                        self.chk_health_row.set_subtitle,
-                        GLib.markup_escape_text(f"✅ Server online ({worker_url}, status={d_h.get('status', 'ok')}{d1_tag})"),
-                    )
+                    def _mark_health_ok(msg: str = f"✅ Server online ({worker_url}, status={d_h.get('status', 'ok')}{d1_tag})") -> bool:
+                        self.chk_health_row.set_subtitle(GLib.markup_escape_text(msg))
+                        self._cf_live_verified = True
+                        self._update_cloudflare_sidebar_badge()
+                        return False
+                    GLib.idle_add(_mark_health_ok)
                     ok_cnt += 1
                 elif c_h == 404 or (c_h == 200 and d_h is None and str(e_h or "").lstrip().startswith("<")):
                     GLib.idle_add(
@@ -1624,13 +2970,13 @@ class SetupActionsMixin:
                 elif c_h in (401, 403):
                     GLib.idle_add(
                         self.chk_health_row.set_subtitle,
-                        GLib.markup_escape_text("⚠️ HEALTH_SECRET weicht vom Live-Worker ab (HTTP 403) — Schritt 2C ausführen"),
+                        GLib.markup_escape_text("⚠️ Prüf-Schlüssel weicht vom Server ab (HTTP 403) — Zugangsdaten unter „Einrichtung: Server & Bot“ erneut senden"),
                     )
                     fail_cnt += 1
                 elif c_h == 503:
                     GLib.idle_add(
                         self.chk_health_row.set_subtitle,
-                        GLib.markup_escape_text("❌ D1-Datenbank nicht verfügbar (HTTP 503) — Schritt 2D (Migration & Deploy) prüfen"),
+                        GLib.markup_escape_text("❌ Cloud-Datenbank nicht verfügbar (HTTP 503) — unter „Einrichtung: Server & Bot“ prüfen"),
                     )
                     fail_cnt += 1
                 else:
@@ -1641,9 +2987,9 @@ class SetupActionsMixin:
                     fail_cnt += 1
 
             # 6. Admin-Signatur (X-Admin-Sig) — füllt bei Erfolg auch das Cockpit-Cache kostenlos mit
-            self._set_status("6/6 Prüfe lokale Admin-Signatur gegen Server…", 0.92)
+            self._set_status("6/6 Prüfe Tresor-Schlüssel gegen Server…", 0.92)
             if not worker_url.startswith("https://"):
-                GLib.idle_add(self.chk_admin_sig_row.set_subtitle, GLib.markup_escape_text("⚪ Wartet auf gültige https:// Worker-URL"))
+                GLib.idle_add(self.chk_admin_sig_row.set_subtitle, GLib.markup_escape_text("⚪ Wartet auf gültige https:// Server-Adresse"))
             elif (Path(vault_dir) / "admin_ed25519_private.key").is_file():
                 rc_a, out_a = self._exec_sync_host(
                     ["npx", "tsx", "scripts/admin-ops.ts", "list-devices", "--worker-url", worker_url, "--vault-dir", vault_dir],
@@ -1658,19 +3004,19 @@ class SetupActionsMixin:
                         GLib.idle_add(
                             self.chk_admin_sig_row.set_subtitle,
                             GLib.markup_escape_text(
-                                f"✅ Admin-Signatur akzeptiert ({u_cnt} Nutzer, {d_cnt} Geräte, Key v{parsed.get('current_key_version', 1)})"
+                                f"✅ Tresor-Schlüssel akzeptiert ({u_cnt} Nutzer, {d_cnt} Geräte, Schlüssel v{parsed.get('current_key_version', 1)})"
                             ),
                         )
                     except Exception:
-                        GLib.idle_add(self.chk_admin_sig_row.set_subtitle, GLib.markup_escape_text("✅ Admin-Signatur akzeptiert!"))
+                        GLib.idle_add(self.chk_admin_sig_row.set_subtitle, GLib.markup_escape_text("✅ Tresor-Schlüssel akzeptiert!"))
                     ok_cnt += 1
                 else:
                     warn_info = classify_cli_http_warning(out_a)
-                    err_txt = f"❌ {warn_info[1]}" if warn_info else "❌ Admin-Signatur abgelehnt — bitte in Schritt 2C „Senden“ ausführen"
+                    err_txt = f"❌ {warn_info[1]}" if warn_info else "❌ Tresor-Schlüssel abgelehnt — bitte Zugangsdaten unter „Einrichtung: Server & Bot“ erneut senden"
                     GLib.idle_add(self.chk_admin_sig_row.set_subtitle, GLib.markup_escape_text(err_txt))
                     fail_cnt += 1
             else:
-                GLib.idle_add(self.chk_admin_sig_row.set_subtitle, GLib.markup_escape_text("⚪ Noch kein lokaler Admin-Schlüssel (Schritt 1 ausführen)"))
+                GLib.idle_add(self.chk_admin_sig_row.set_subtitle, GLib.markup_escape_text("⚪ Noch kein lokaler Tresor-Schlüssel (unter „Einrichtung: Schlüssel“ erstellen)"))
 
             summary = f"Prüfung fertig: {ok_cnt} OK" + (f", {fail_cnt} Fehler" if fail_cnt else " (alles grün!)")
             GLib.idle_add(self.api_check_expander.set_subtitle, GLib.markup_escape_text(summary))

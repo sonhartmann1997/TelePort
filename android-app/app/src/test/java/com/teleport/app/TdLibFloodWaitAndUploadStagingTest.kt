@@ -1,12 +1,17 @@
 package com.teleport.app
 
 import android.content.SharedPreferences
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 
 class TdLibFloodWaitAndUploadStagingTest {
 
@@ -576,5 +581,131 @@ class TdLibFloodWaitAndUploadStagingTest {
             expectedFailure,
             capped
         )
+    }
+
+    @Test
+    fun handoverCloseGuard_preservesLockAndClientOnTimeoutAndReleasesOnlyOnConfirmedClose() = runBlocking {
+        // 1. Timeout path: tdClient & handoverFileLock MUST remain held (onConfirmedClosed NOT called)
+        val neverClosed = CompletableDeferred<Unit>()
+        val sendCloseInvoked = AtomicBoolean(false)
+        val releasedOnTimeout = AtomicBoolean(false)
+
+        val closedOnTimeout = TdLibManager.awaitClientCloseWithLockGuard(
+            timeoutMs = 80L,
+            sendClose = { sendCloseInvoked.set(true) },
+            awaitClosed = { neverClosed.await() },
+            onConfirmedClosed = { releasedOnTimeout.set(true) }
+        )
+
+        assertTrue("sendClose must have been called before awaiting close", sendCloseInvoked.get())
+        assertFalse("Handover close guard MUST return false on timeout", closedOnTimeout)
+        assertFalse(
+            "onConfirmedClosed (lock/client release or DB wipe) MUST NOT run when AuthorizationStateClosed times out",
+            releasedOnTimeout.get()
+        )
+
+        // 2. Confirmed close path: lock/client release runs once AuthorizationStateClosed arrives in time
+        val timelyClosed = CompletableDeferred<Unit>()
+        val releasedOnSuccess = AtomicBoolean(false)
+
+        val closedInTime = TdLibManager.awaitClientCloseWithLockGuard(
+            timeoutMs = 1_500L,
+            sendClose = {
+                launch {
+                    delay(20L)
+                    timelyClosed.complete(Unit)
+                }
+            },
+            awaitClosed = { timelyClosed.await() },
+            onConfirmedClosed = { releasedOnSuccess.set(true) }
+        )
+
+        assertTrue("Handover close guard must return true when closed before timeout", closedInTime)
+        assertTrue("onConfirmedClosed must execute once TDLib confirms AuthorizationStateClosed", releasedOnSuccess.get())
+
+        // 3. sendClose throws (e.g. already closing), yet AuthorizationStateClosed still completes -> releases cleanly
+        val alreadyClosingDeferred = CompletableDeferred<Unit>()
+        alreadyClosingDeferred.complete(Unit)
+        val releasedAfterSendError = AtomicBoolean(false)
+
+        val closedAfterSendError = TdLibManager.awaitClientCloseWithLockGuard(
+            timeoutMs = 500L,
+            sendClose = { throw IllegalStateException("Client already closing") },
+            awaitClosed = { alreadyClosingDeferred.await() },
+            onConfirmedClosed = { releasedAfterSendError.set(true) }
+        )
+
+        assertTrue(closedAfterSendError)
+        assertTrue(releasedAfterSendError.get())
+    }
+
+    @Test
+    fun fileStateLruEviction_capsAt512EntriesAndProtectsActiveRingBufferAndListeners() {
+        val map = ConcurrentHashMap<Int, String>()
+        val order = LinkedHashSet<Int>()
+        val lruLock = Any()
+        val protectedIds = setOf(1, 2, 10)
+
+        assertEquals(512, TdLibManager.FILE_STATE_MAX_ENTRIES)
+
+        // Fill up to capacity (1..512)
+        for (id in 1..TdLibManager.FILE_STATE_MAX_ENTRIES) {
+            TdLibManager.putBoundedLruEntry(
+                map = map,
+                order = order,
+                lruLock = lruLock,
+                fileId = id,
+                value = "file_$id",
+                maxEntries = TdLibManager.FILE_STATE_MAX_ENTRIES,
+                protectedFileIdsProvider = { protectedIds }
+            )
+        }
+        assertEquals(512, map.size)
+        assertEquals(512, order.size)
+
+        // Refresh unprotected fileId=3 so it moves to MRU and survives subsequent evictions
+        TdLibManager.putBoundedLruEntry(
+            map = map,
+            order = order,
+            lruLock = lruLock,
+            fileId = 3,
+            value = "file_3_refreshed",
+            maxEntries = TdLibManager.FILE_STATE_MAX_ENTRIES,
+            protectedFileIdsProvider = { protectedIds }
+        )
+
+        // Insert 88 more entries (513..600) to force 88 LRU evictions
+        for (id in 513..600) {
+            TdLibManager.putBoundedLruEntry(
+                map = map,
+                order = order,
+                lruLock = lruLock,
+                fileId = id,
+                value = "file_$id",
+                maxEntries = TdLibManager.FILE_STATE_MAX_ENTRIES,
+                protectedFileIdsProvider = { protectedIds }
+            )
+        }
+
+        assertEquals(TdLibManager.FILE_STATE_MAX_ENTRIES, map.size)
+        assertEquals(TdLibManager.FILE_STATE_MAX_ENTRIES, order.size)
+
+        // Active ring-buffer & download-listener file IDs MUST never be evicted
+        for (protectedId in protectedIds) {
+            assertTrue("Protected fileId=$protectedId must not be evicted", map.containsKey(protectedId))
+            assertTrue("Protected fileId=$protectedId must stay in LRU order", order.contains(protectedId))
+        }
+
+        // Refreshed MRU entry must survive
+        assertEquals("file_3_refreshed", map[3])
+
+        // Oldest unprotected entries (4..9, 11..90) must have been evicted
+        assertFalse("Oldest unprotected fileId=4 must be evicted", map.containsKey(4))
+        assertFalse("Oldest unprotected fileId=9 must be evicted", map.containsKey(9))
+        assertFalse("Oldest unprotected fileId=11 must be evicted", map.containsKey(11))
+
+        // Most recent entries must be retained
+        assertEquals("file_513", map[513])
+        assertEquals("file_600", map[600])
     }
 }

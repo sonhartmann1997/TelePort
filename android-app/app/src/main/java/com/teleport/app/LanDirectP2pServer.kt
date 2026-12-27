@@ -20,6 +20,7 @@ import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.abs
 
 /**
@@ -407,6 +408,7 @@ class LanDirectP2pServer(
         const val HEADER_READ_DEADLINE_MS = 5_000L
         const val MAX_HEADER_LINE_BYTES = 512
         const val RESPONSE_SOCKET_TIMEOUT_MS = 5_000
+        const val WRITE_STALL_TIMEOUT_MS = 10_000L
         const val RATE_WINDOW_MS = 10_000L
         const val RATE_MAX_REQS_PER_IP = 120
         const val AUTH_FAIL_WINDOW_MS = 60_000L
@@ -824,9 +826,11 @@ class LanDirectP2pServer(
     private var activeSessionRunning: AtomicBoolean? = null
     private val activeClientCount = AtomicInteger(0)
     private val activeClientSockets = ConcurrentHashMap.newKeySet<Socket>()
+    private val activeWriteLastProgressNanos = ConcurrentHashMap<Socket, AtomicLong>()
     private var serverSocket: ServerSocket? = null
     private var acceptThread: Thread? = null
     private var refreshThread: Thread? = null
+    private var writeWatchdogThread: Thread? = null
     private val clientPool: ExecutorService = ThreadPoolExecutor(
         0,
         MAX_CONCURRENT_CLIENTS,
@@ -844,6 +848,9 @@ class LanDirectP2pServer(
 
     @Volatile
     private var activeHeaderReadDeadlineMs: Long = HEADER_READ_DEADLINE_MS
+
+    @Volatile
+    private var activeWriteStallTimeoutMs: Long = WRITE_STALL_TIMEOUT_MS
 
     @Volatile
     var boundHost: String? = null
@@ -884,6 +891,7 @@ class LanDirectP2pServer(
         allowlistMaxStaleMs: Long = ALLOWLIST_MAX_STALE_MS,
         allowlistRetryBackoffMs: Long = ALLOWLIST_RETRY_BACKOFF_MS,
         headerReadDeadlineMs: Long = HEADER_READ_DEADLINE_MS,
+        writeStallTimeoutMs: Long = WRITE_STALL_TIMEOUT_MS,
         clockMs: () -> Long = { System.nanoTime() / 1_000_000L },
         onAllowlistUpdated: ((AllowlistSnapshot) -> Unit)? = null
     ): Pair<String, Int>? {
@@ -926,9 +934,38 @@ class LanDirectP2pServer(
         serverSocket = sock
         allowlistCache = cache
         activeHeaderReadDeadlineMs = headerReadDeadlineMs.coerceAtLeast(100L)
+        activeWriteStallTimeoutMs = writeStallTimeoutMs.coerceAtLeast(100L)
         boundHost = lanIp
         boundPort = sock.localPort
         running.set(true)
+
+        val watchdogTimeoutNanos = activeWriteStallTimeoutMs * 1_000_000L
+        val watchdogPollMs = minOf(250L, maxOf(25L, activeWriteStallTimeoutMs / 4L))
+        writeWatchdogThread = Thread {
+            while (sessionRunning.get()) {
+                try {
+                    Thread.sleep(watchdogPollMs)
+                } catch (_ie: InterruptedException) {
+                    if (!sessionRunning.get()) break
+                }
+                if (!sessionRunning.get()) break
+                if (activeWriteLastProgressNanos.isEmpty()) continue
+                val nowNanos = System.nanoTime()
+                for ((clientSock, lastProgress) in activeWriteLastProgressNanos.entries) {
+                    if ((nowNanos - lastProgress.get()) > watchdogTimeoutNanos) {
+                        activeWriteLastProgressNanos.remove(clientSock, lastProgress)
+                        try {
+                            clientSock.close()
+                        } catch (_e: Exception) {
+                        }
+                    }
+                }
+            }
+        }.apply {
+            isDaemon = true
+            name = "TelePortLanP2pWriteWatchdog"
+            start()
+        }
 
         if (allowlistRefreshProvider != null) {
             val sleepMs = allowlistTtlMs.coerceAtLeast(250L)
@@ -1004,6 +1041,12 @@ class LanDirectP2pServer(
         }
         refreshThread = null
         try {
+            writeWatchdogThread?.interrupt()
+        } catch (_e: Exception) {
+        }
+        writeWatchdogThread = null
+        activeWriteLastProgressNanos.clear()
+        try {
             serverSocket?.close()
         } catch (_e: Exception) {
         }
@@ -1072,23 +1115,36 @@ class LanDirectP2pServer(
             if (toSend <= 0L) return
 
             s.soTimeout = RESPONSE_SOCKET_TIMEOUT_MS
-            val out = BufferedOutputStream(s.getOutputStream())
-            out.write("OK $toSend\n".toByteArray(Charsets.UTF_8))
-            val copyBuf = ByteArray(65536)
-            var remaining = toSend
-            RandomAccessFile(file, "r").use { raf ->
-                raf.seek(req.offset)
-                while (remaining > 0L) {
-                    val want = minOf(copyBuf.size.toLong(), remaining).toInt()
-                    val n = raf.read(copyBuf, 0, want)
-                    if (n <= 0) break
-                    out.write(copyBuf, 0, n)
-                    remaining -= n.toLong()
+            val writeProgressNanos = AtomicLong(System.nanoTime())
+            activeWriteLastProgressNanos[s] = writeProgressNanos
+            try {
+                val out = BufferedOutputStream(s.getOutputStream())
+                writeProgressNanos.set(System.nanoTime())
+                out.write("OK $toSend\n".toByteArray(Charsets.UTF_8))
+                writeProgressNanos.set(System.nanoTime())
+                val copyBuf = ByteArray(65536)
+                var remaining = toSend
+                RandomAccessFile(file, "r").use { raf ->
+                    raf.seek(req.offset)
+                    while (remaining > 0L) {
+                        val want = minOf(copyBuf.size.toLong(), remaining).toInt()
+                        val n = raf.read(copyBuf, 0, want)
+                        if (n <= 0) break
+                        writeProgressNanos.set(System.nanoTime())
+                        out.write(copyBuf, 0, n)
+                        writeProgressNanos.set(System.nanoTime())
+                        remaining -= n.toLong()
+                    }
                 }
+                writeProgressNanos.set(System.nanoTime())
+                out.flush()
+                writeProgressNanos.set(System.nanoTime())
+            } finally {
+                activeWriteLastProgressNanos.remove(s, writeProgressNanos)
             }
-            out.flush()
         }
         } finally {
+            activeWriteLastProgressNanos.remove(socket)
             activeClientSockets.remove(socket)
         }
     }

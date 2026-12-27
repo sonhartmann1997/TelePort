@@ -12,12 +12,19 @@ val keyAliasEnv = System.getenv("KEY_ALIAS")?.trim().orEmpty()
 val keyPass = System.getenv("KEY_PASSWORD")?.trim().orEmpty()
 val hasReleaseSigning = keystorePath.isNotEmpty() && keystorePass.isNotEmpty() && keyAliasEnv.isNotEmpty() && keyPass.isNotEmpty() && file(keystorePath).exists()
 val requireReleaseSigning = findProperty("requireReleaseSigning")?.toString()?.equals("true", ignoreCase = true) == true
-if (!hasReleaseSigning) {
-    if (requireReleaseSigning) {
-        throw GradleException("Release-Signing erforderlich (-PrequireReleaseSigning=true), aber KEYSTORE_FILE/KEYSTORE_PASSWORD/KEY_ALIAS/KEY_PASSWORD fehlen oder Keystore existiert nicht.")
+val allowUnsignedRelease = findProperty("allowUnsignedRelease")?.toString()?.equals("true", ignoreCase = true) == true
+if (!hasReleaseSigning && requireReleaseSigning) {
+    throw GradleException("Release-Signing erforderlich (-PrequireReleaseSigning=true), aber KEYSTORE_FILE/KEYSTORE_PASSWORD/KEY_ALIAS/KEY_PASSWORD fehlen oder Keystore existiert nicht.")
+}
+gradle.taskGraph.whenReady {
+    val requestsReleaseTask = allTasks.any { task ->
+        task.project == project && task.name.contains("Release", ignoreCase = false)
     }
-    if (System.getenv("GITHUB_ACTIONS") == "true") {
-        logger.warn("WARNUNG: GitHub Actions Build ohne Release-Signing-Konfiguration – Release-Build fällt auf Debug-Signatur zurück! Nutze -PrequireReleaseSigning=true zum Erzwingen.")
+    if (requestsReleaseTask && !hasReleaseSigning && !allowUnsignedRelease) {
+        throw GradleException(
+            "Release-Build blockiert: Release-Keystore-Konfiguration (KEYSTORE_FILE, KEYSTORE_PASSWORD, KEY_ALIAS, KEY_PASSWORD) fehlt oder existiert nicht. " +
+                "Stiller Debug-Signing-Fallback ist deaktiviert. Nutze für Debug-Tests 'assembleDebug' oder explizit '-PallowUnsignedRelease=true' für unsignierte lokale Test-Builds."
+        )
     }
 }
 
@@ -63,10 +70,8 @@ android {
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
             )
-            signingConfig = if (hasReleaseSigning) {
-                signingConfigs.getByName("release")
-            } else {
-                signingConfigs.getByName("debug")
+            if (hasReleaseSigning) {
+                signingConfig = signingConfigs.getByName("release")
             }
         }
     }

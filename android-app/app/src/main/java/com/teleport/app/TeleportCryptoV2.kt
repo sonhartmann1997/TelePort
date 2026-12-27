@@ -717,10 +717,29 @@ object TeleportCryptoV2 {
         nonce12: ByteArray,
         aadUtf8: String,
         ciphertextWithTag: ByteArray
+    ): ByteArray = decryptGcmV2RawSlice(
+        subkey32 = subkey32,
+        nonce12 = nonce12,
+        aadUtf8 = aadUtf8,
+        input = ciphertextWithTag,
+        offset = 0,
+        length = ciphertextWithTag.size
+    )
+
+    private fun decryptGcmV2RawSlice(
+        subkey32: ByteArray,
+        nonce12: ByteArray,
+        aadUtf8: String,
+        input: ByteArray,
+        offset: Int,
+        length: Int
     ): ByteArray {
         require(subkey32.size == RAW_KEY_BYTES) { "Invalid GCM subkey length" }
         require(nonce12.size == GCM_NONCE_BYTES) { "Invalid GCM nonce length" }
-        if (ciphertextWithTag.size < GCM_TAG_BYTES) {
+        require(offset >= 0 && length >= 0 && offset + length <= input.size) {
+            "Invalid GCM ciphertext slice bounds"
+        }
+        if (length < GCM_TAG_BYTES) {
             throw SecurityException("GCM_V2_CIPHERTEXT_TOO_SHORT")
         }
         val cipher = newAesCipher("AES/GCM/NoPadding")
@@ -730,7 +749,7 @@ object TeleportCryptoV2 {
             GCMParameterSpec(GCM_TAG_BITS, nonce12)
         )
         cipher.updateAAD(aadUtf8.toByteArray(Charsets.UTF_8))
-        return cipher.doFinal(ciphertextWithTag)
+        return cipher.doFinal(input, offset, length)
     }
 
     fun packBucketPaddedDeflate(plaintextUtf8: ByteArray, bucketSize: Int): ByteArray {
@@ -880,29 +899,44 @@ object TeleportCryptoV2 {
         bucketSize: Int,
         maxInflateBytes: Int = 512 * 1024
     ): String {
+        val raw = decodeBase64Url(envelopeB64u)
+        return decryptGcmV2Envelope(
+            envelopeBytes = raw,
+            masterKey32 = masterKey32,
+            aadUtf8 = aadUtf8,
+            bucketSize = bucketSize,
+            maxInflateBytes = maxInflateBytes
+        )
+    }
+
+    fun decryptGcmV2Envelope(
+        envelopeBytes: ByteArray,
+        masterKey32: ByteArray,
+        aadUtf8: String,
+        bucketSize: Int,
+        maxInflateBytes: Int = 512 * 1024
+    ): String {
         require(bucketSize == BUCKET_SIZE_CATALOG || bucketSize == BUCKET_SIZE_USER_STATE) {
             "Invalid bucketSize: $bucketSize"
         }
         require(maxInflateBytes > 0) {
             "Invalid maxInflateBytes: $maxInflateBytes"
         }
-        val raw = decodeBase64Url(envelopeB64u)
         val minHeaderAndTag = 1 + GCM_SALT_BYTES + GCM_NONCE_BYTES + GCM_KCOMMIT_BYTES + GCM_TAG_BYTES
-        if (raw.size < minHeaderAndTag) {
+        if (envelopeBytes.size < minHeaderAndTag) {
             throw SecurityException("GCM_V2_ENVELOPE_TOO_SHORT")
         }
-        if (raw[0] != ENVELOPE_VERSION_V2) {
-            throw SecurityException("GCM_V2_UNEXPECTED_VERSION:${raw[0]}")
+        if (envelopeBytes[0] != ENVELOPE_VERSION_V2) {
+            throw SecurityException("GCM_V2_UNEXPECTED_VERSION:${envelopeBytes[0]}")
         }
         // Pre-crypto ciphertext bucket-alignment guard (blocks unaligned envelopes before HKDF/GCM)
-        val ctPayloadLen = raw.size - minHeaderAndTag
+        val ctPayloadLen = envelopeBytes.size - minHeaderAndTag
         if (ctPayloadLen < bucketSize || ctPayloadLen % bucketSize != 0) {
             throw SecurityException("GCM_V2_ENVELOPE_UNALIGNED")
         }
-        val salt16 = raw.copyOfRange(1, 17)
-        val nonce12 = raw.copyOfRange(17, 29)
-        val envKcommit = raw.copyOfRange(29, 45)
-        val ctWithTag = raw.copyOfRange(45, raw.size)
+        val salt16 = envelopeBytes.copyOfRange(1, 17)
+        val nonce12 = envelopeBytes.copyOfRange(17, 29)
+        val envKcommit = envelopeBytes.copyOfRange(29, 45)
 
         val mat = deriveGcmV2KeyMaterial(masterKey32, salt16, aadUtf8)
         var padded: ByteArray? = null
@@ -911,7 +945,14 @@ object TeleportCryptoV2 {
             if (!constantTimeEquals(envKcommit, mat.kcommit)) {
                 throw SecurityException("GCM_V2_KCOMMIT_MISMATCH")
             }
-            padded = decryptGcmV2Raw(mat.subkey, nonce12, aadUtf8, ctWithTag)
+            padded = decryptGcmV2RawSlice(
+                subkey32 = mat.subkey,
+                nonce12 = nonce12,
+                aadUtf8 = aadUtf8,
+                input = envelopeBytes,
+                offset = 45,
+                length = envelopeBytes.size - 45
+            )
             inflated = unpackBucketPaddedDeflate(padded, bucketSize, maxInflateBytes)
             return decodeUtf8Strict(inflated)
         } finally {

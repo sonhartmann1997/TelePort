@@ -22,9 +22,136 @@ from studio_modules.helpers_core import (
     redact_sensitive_log_text,
     save_config,
     sync_wrangler_vars,
+    validate_https_url,
 )
+from studio_modules.helpers_diagnostics import translate_teleport_cli_error
+
 
 class ImportR2Mixin:
+    def _get_import_state_lock(self) -> threading.RLock:
+        lock = getattr(self, "_import_state_lock", None)
+        if lock is None:
+            lock = threading.RLock()
+            self._import_state_lock = lock
+        return lock
+
+    def _ensure_import_dir_0700(self, path: Path) -> None:
+        path.mkdir(parents=True, exist_ok=True)
+        try:
+            os.chmod(str(path), 0o700)
+        except OSError:
+            pass
+
+    def _chmod_import_file_0600(self, path: Path) -> None:
+        try:
+            if path.is_file() and not path.is_symlink():
+                os.chmod(str(path), 0o600)
+        except OSError:
+            pass
+
+    def _format_eta_seconds(self, seconds: float) -> str:
+        sec = max(1, int(round(seconds)))
+        if sec < 60:
+            return f"~{sec} Sek."
+        mins, rem_s = divmod(sec, 60)
+        if mins < 60:
+            return f"~{mins} Min. {rem_s:02d} Sek." if mins < 10 else f"~{mins} Min."
+        hrs, rem_m = divmod(mins, 60)
+        return f"~{hrs} Std. {rem_m:02d} Min."
+
+    def _write_upload_source_meta(self, chunks_dir: Path, input_file: str, db_name: str) -> None:
+        try:
+            self._ensure_import_dir_0700(chunks_dir)
+            resolved = Path(input_file).resolve()
+            st = resolved.stat()
+            meta = {
+                "input_file": str(resolved),
+                "input_size": int(st.st_size),
+                "input_mtime_ns": int(st.st_mtime_ns),
+                "db_name": db_name,
+                "saved_at_ms": int(time.time() * 1000),
+            }
+            target = chunks_dir / "studio-upload-source.json"
+            fd, tmp_name = tempfile.mkstemp(prefix=".studio-upload-source.tmp.", dir=str(chunks_dir))
+            try:
+                os.fchmod(fd, 0o600)
+                with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    fd = -1
+                    fh.write(json.dumps(meta, indent=2) + "\n")
+                os.replace(tmp_name, str(target))
+                self._chmod_import_file_0600(target)
+            except Exception:
+                if fd >= 0:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
+                try:
+                    os.unlink(tmp_name)
+                except OSError:
+                    pass
+                raise
+        except Exception:
+            pass
+
+    def _check_upload_checkpoint_mismatch(
+        self, chunks_dir: Path, input_file: str, db_name: str
+    ) -> Tuple[bool, str]:
+        ckpt_path = chunks_dir / "upload-checkpoint.json"
+        manifest_path = chunks_dir / "manifest.json"
+        if not (ckpt_path.is_file() and manifest_path.is_file()):
+            return False, ""
+        try:
+            ckpt_data = json.loads(ckpt_path.read_text(encoding="utf-8"))
+            if isinstance(ckpt_data, dict):
+                ckpt_db = str(ckpt_data.get("dbName") or "").strip()
+                if ckpt_db and db_name and ckpt_db != db_name:
+                    return (
+                        True,
+                        f"Der gespeicherte Upload-Checkpoint gehört zur Datenbank „{ckpt_db}“, aktuell ist „{db_name}“ gewählt.",
+                    )
+        except Exception:
+            return (
+                True,
+                "Der gespeicherte Upload-Checkpoint konnte nicht gelesen werden und ist möglicherweise beschädigt.",
+            )
+
+        meta_path = chunks_dir / "studio-upload-source.json"
+        if not meta_path.is_file():
+            return (
+                True,
+                "Der vorhandene Upload-Checkpoint stammt aus einer früheren Sitzung ohne gespeicherte Quelldatei-Zuordnung.",
+            )
+        try:
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            if not isinstance(meta, dict):
+                return True, "Die Quelldatei-Zuordnung des Checkpoints ist ungültig."
+            cur_resolved = Path(input_file).resolve()
+            cur_stat = cur_resolved.stat()
+            saved_path = str(meta.get("input_file") or "")
+            saved_size = int(meta.get("input_size") or -1)
+            saved_mtime = int(meta.get("input_mtime_ns") or -1)
+            saved_db = str(meta.get("db_name") or "").strip()
+            if saved_db and db_name and saved_db != db_name:
+                return (
+                    True,
+                    f"Der Checkpoint wurde für Datenbank „{saved_db}“ erstellt, aktuell ist „{db_name}“ gewählt.",
+                )
+            if saved_path != str(cur_resolved):
+                saved_name = os.path.basename(saved_path) if saved_path else "unbekannt"
+                return (
+                    True,
+                    f"Der vorhandene Checkpoint gehört zu „{saved_name}“, aktuell ausgewählt ist aber „{cur_resolved.name}“.",
+                )
+            if saved_size != int(cur_stat.st_size) or saved_mtime != int(cur_stat.st_mtime_ns):
+                return (
+                    True,
+                    f"Die Quelldatei „{cur_resolved.name}“ wurde seit Erstellung des Upload-Checkpoints verändert.",
+                )
+        except Exception:
+            return True, "Die Quelldatei konnte nicht mit dem Upload-Checkpoint abgeglichen werden."
+        return False, ""
+
     def _on_reset_delta_state(self, _btn: Gtk.Button) -> None:
         state_file = Path(self.cfg["state_file"])
 
@@ -111,6 +238,7 @@ class ImportR2Mixin:
         repo_dir = self.repo_dir_row.get_text().strip()
         db_name = self.db_name_row.get_text().strip()
         enc_opts = self._collect_encrypt_opts()
+        resolved_input = str(Path(input_file).resolve())
 
         def task() -> Tuple[bool, str]:
             self._set_status("Lade aktuellen Stand aus der Cloud…", 0.2)
@@ -120,7 +248,7 @@ class ImportR2Mixin:
             self._set_status("Prüfe Datei (Vorschau)…", 0.6)
             rc, out = self._exec_sync_host(self._build_encrypt_argv(True, start_rev, kv, enc_opts), repo_dir)
             if rc != 0:
-                return False, "Datei hat Fehler — siehe Details unten."
+                return False, translate_teleport_cli_error(out, "Datei hat Fehler — siehe Details unten.")
             try:
                 summary = extract_json_object_from_output(out)["summary"]
                 cat = int(summary.get("catalogRows", 0))
@@ -132,22 +260,24 @@ class ImportR2Mixin:
                 neu = cat + src
                 skip = int(summary.get("skippedUnchangedRows", 0))
                 chunks = int(summary.get("chunkCount", 0))
-                self._last_preview_chunks = chunks
+                with self._get_import_state_lock():
+                    self._last_preview_chunks = chunks
+                    self._last_preview_input_file = resolved_input
                 est_sec = max(5, chunks * 3)
                 est_dur = f"~{est_sec} Sek." if est_sec < 90 else f"~{max(1, round(est_sec / 60))} Min."
                 tomb_txt = f" · {tomb_total:,} gelöschte Alt-Einträge" if tomb_total > 0 else ""
                 quota_txt = (
-                    " · ⚠️ Über 85k-Tagespuffer (wird automatisch pausiert & nach 00:05 UTC fortgesetzt)"
+                    " · ⚠️ Über 85k-Tagespuffer (wird automatisch pausiert & ab 01:05 Uhr MEZ / 02:05 Uhr MESZ fortgesetzt)"
                     if est_writes > 85000
                     else ""
                 )
                 p_txt = (
                     f"✅ {neu:,} neue/geänderte Einträge ({cat:,} Titel + {src:,} Quellen{tomb_txt}, {chunks} Pakete, {est_dur}) · "
-                    f"~{est_writes:,} D1-Writes · {skip:,} unverändert übersprungen{quota_txt}"
+                    f"~{est_writes:,} Datenbank-Einträge · {skip:,} unverändert übersprungen{quota_txt}"
                 ).replace(",", ".")
                 GLib.idle_add(self.import_preview_row.set_subtitle, GLib.markup_escape_text(p_txt))
                 GLib.idle_add(self._smart_big_update_box.set_visible, est_writes > 50000)
-                return True, f"Vorschau OK: {neu} Einträge (+{tomb_total} gelöscht, ~{est_writes} D1-Writes, {est_dur})."
+                return True, f"Vorschau OK: {neu} Einträge (+{tomb_total} gelöscht, ~{est_writes} Datenbank-Einträge, {est_dur})."
             except Exception:
                 return True, "Vorschau erfolgreich!"
 
@@ -163,7 +293,9 @@ class ImportR2Mixin:
             self._upload_resume_timer_id = None
         self._upload_resume_target_ms = 0
         self._upload_resume_remaining_chunks = 0
-        self._upload_resume_systemd_active = False
+        with self._get_import_state_lock():
+            self._upload_resume_reg_gen = int(getattr(self, "_upload_resume_reg_gen", 0)) + 1
+            self._upload_resume_systemd_active = False
         # Also stop any persistent host systemd --user timer if active
         repo_dir = self.repo_dir_row.get_text().strip() if hasattr(self, "repo_dir_row") else ""
         if repo_dir and os.path.isdir(repo_dir):
@@ -256,7 +388,10 @@ class ImportR2Mixin:
         self._upload_resume_target_ms = target_ms
         self._upload_resume_remaining_chunks = max(1, int(remaining_chunks or 1))
         self._upload_resume_bypass_quota_cap = bool(bypass_quota_cap)
-        self._upload_resume_systemd_active = False
+        with self._get_import_state_lock():
+            self._upload_resume_reg_gen = int(getattr(self, "_upload_resume_reg_gen", 0)) + 1
+            my_gen = self._upload_resume_reg_gen
+            self._upload_resume_systemd_active = False
 
         # Snapshot all GTK4 widget values on the main thread before spawning the background thread!
         widget_snap: Dict[str, object] = {
@@ -284,7 +419,9 @@ class ImportR2Mixin:
         # Register persistent systemd --user timer on host so upload runs even if Flatpak is closed!
         def _reg_bg() -> None:
             ok = self._register_systemd_upload_timer(target_ms, bypass_quota_cap, snap=widget_snap)
-            self._upload_resume_systemd_active = ok
+            with self._get_import_state_lock():
+                if self._upload_resume_reg_gen == my_gen:
+                    self._upload_resume_systemd_active = ok
         threading.Thread(target=_reg_bg, daemon=True).start()
 
         dt_local = time.localtime(target_ms / 1000.0)
@@ -309,12 +446,14 @@ class ImportR2Mixin:
             secs = rem_sec % 60
             cd = f"{hrs:02d}:{mins:02d}:{secs:02d}" if hrs > 0 else f"{mins:02d}:{secs:02d}"
             if reason == "PRE_MIDNIGHT_FULL":
-                reason_label = "Komplett-Upload vor 00:00 UTC"
+                reason_label = "Komplett-Upload vor 01:00 Uhr MEZ / 02:00 Uhr MESZ"
             elif reason == "DAILY_BUDGET_GUARD":
                 reason_label = "85k-Reserve-Puffer"
             else:
-                reason_label = "D1-Tageslimit (code 7500)"
-            bg_note = " · läuft auch bei geschlossener App (systemd-Timer)" if getattr(self, "_upload_resume_systemd_active", False) else ""
+                reason_label = "Datenbank-Tageslimit erreicht"
+            with self._get_import_state_lock():
+                systemd_active = bool(getattr(self, "_upload_resume_systemd_active", False))
+            bg_note = " · läuft auch bei geschlossener App (systemd-Timer)" if systemd_active else ""
             sub = (
                 f"⏳ Startet in {cd} (um {clock_str}) · "
                 f"{self._upload_resume_remaining_chunks} Pakete (~{est_min} Min.) · {reason_label}{bg_note}"
@@ -346,8 +485,8 @@ class ImportR2Mixin:
 
         grp_check = Adw.PreferencesGroup(title="Automatischer Vorab-Check")
         r_chk_key = Adw.ActionRow(
-            title="Schlüssel bereit" if key_ok else "Schlüssel fehlt noch",
-            subtitle="✅ Lokaler App-Schlüssel gefunden" if key_ok else "⚠️ Bitte zuerst Schritt 1 (Schlüssel erstellen) ausführen",
+            title="Film-Schlüssel bereit" if key_ok else "Film-Schlüssel fehlt noch",
+            subtitle="✅ Lokaler Film-Schlüssel gefunden" if key_ok else "⚠️ Bitte zuerst unter „Einrichtung: Schlüssel“ erstellen",
         )
         grp_check.add(r_chk_key)
         r_chk_file = Adw.ActionRow(
@@ -375,7 +514,7 @@ class ImportR2Mixin:
         grp_q1 = Adw.PreferencesGroup(title="Frage 1: Was möchtest du tun?")
         rb_add = Gtk.CheckButton(label="Normales Update oder Datei aus weiterem Kanal (löscht nichts Bestehendes)")
         rb_add.set_active(True)
-        rb_master = Gtk.CheckButton(label="Einzig wahre Master-DB sauber neu einspielen (entfernt alte falsche TMDB-Einträge; Nutzer &amp; Keys bleiben erhalten!)")
+        rb_master = Gtk.CheckButton(label="Einzig wahre Master-DB sauber neu einspielen (entfernt alte falsche TMDB-Einträge; Nutzer & Keys bleiben erhalten!)")
         rb_master.set_group(rb_add)
         rb_merge = Gtk.CheckButton(label="Erst 2 oder mehr Kanal-Dateien lokal zu einer Master-Datei zusammenführen")
         rb_merge.set_group(rb_add)
@@ -391,36 +530,46 @@ class ImportR2Mixin:
 
         r2_bkt_cur = self.r2_bucket_row.get_text().strip() if hasattr(self, "r2_bucket_row") else ""
         r2_url_cur = self.r2_public_url_row.get_text().strip() if hasattr(self, "r2_public_url_row") else ""
-        r2_ready = bool(r2_bkt_cur)
+        r2_url_ok = bool(r2_url_cur) and validate_https_url(r2_url_cur)
+        r2_ready = bool(r2_bkt_cur) and r2_url_ok
+        r2_missing_url = bool(r2_bkt_cur) and not r2_url_ok
+        if r2_missing_url:
+            r2_sub = f"⚠️ Bucket „{r2_bkt_cur}“ gesetzt, aber Öffentliche R2-URL fehlt oder startet nicht mit https://!"
+            r2_pill_txt = "⚠️ R2-URL fehlt/ungültig"
+            r2_pill_cls = "tp-pill-revoked"
+        elif r2_ready:
+            r2_sub = f"Bucket: {r2_bkt_cur} ({r2_url_cur})"
+            r2_pill_txt = "R2-Speicher bereit"
+            r2_pill_cls = "tp-pill-active"
+        else:
+            r2_sub = "Kein R2-Speicher eingerichtet — nutzt automatisch den Server-Speicher"
+            r2_pill_txt = "Server-Speicher"
+            r2_pill_cls = "tp-pill-neutral"
         r_chk_r2 = Adw.ActionRow(
-            title="0-Worker R2-Snapshot",
-            subtitle=GLib.markup_escape_text(
-                f"Bucket: {r2_bkt_cur} ({r2_url_cur or 'URL in Profi-Optionen ergänzen'})"
-                if r2_ready
-                else "Kein R2-Bucket gesetzt — nutzt automatisch Static-Assets-Fallback"
-            ),
+            title="Direkt-Katalogpaket (R2 / Server-Speicher)",
+            subtitle=GLib.markup_escape_text(r2_sub),
         )
         r2_wiz_pill = Gtk.Label(
-            label="0-Worker R2 bereit" if r2_ready else "Fallback: Static Assets",
+            label=r2_pill_txt,
             valign=Gtk.Align.CENTER,
         )
         r2_wiz_pill.add_css_class("tp-pill")
-        r2_wiz_pill.add_css_class("tp-pill-active" if r2_ready else "tp-pill-neutral")
+        r2_wiz_pill.add_css_class(r2_pill_cls)
         r_chk_r2.add_suffix(r2_wiz_pill)
         grp_check.add(r_chk_r2)
 
         grp_q2 = Adw.PreferencesGroup(title="Frage 2: Wie soll hochgeladen werden?")
-        rb_std = Gtk.CheckButton(label="Direkt hochladen (Delta + 85k-Puffer; Staffel-Packing nur bei Master-DB)")
+        rb_std = Gtk.CheckButton(label="Direkt hochladen (nur Änderungen + 85k-Tagespuffer)")
         rb_std.set_active(True)
         rb_snap = Gtk.CheckButton(
             label=(
-                "Als 0-Worker R2-Snapshot deployen (0 Worker-Calls, überlebt GitHub-Deploys!)"
+                "Als Direkt-Paket auf R2 veröffentlichen (ohne Datenbank-Limit, bleibt bei Updates erhalten)"
                 if r2_ready
-                else "Als 0-Worker R2-Snapshot / Static-Assets-Fallback deployen (0 D1-Writes!)"
+                else "Als Direkt-Paket im Server-Speicher veröffentlichen (ohne Datenbank-Limit)"
             )
         )
         rb_snap.set_group(rb_std)
-        rb_mid = Gtk.CheckButton(label="Komplett-Upload kurz vor 00:00 UTC planen (minimale Sperrzeit)")
+        rb_mid = Gtk.CheckButton(label="Komplett-Upload kurz vor 01:00 Uhr MEZ / 02:00 Uhr MESZ planen (minimale Pause)")
         rb_mid.set_group(rb_std)
         for rb in (rb_std, rb_snap, rb_mid):
             r = Adw.ActionRow()
@@ -446,7 +595,7 @@ class ImportR2Mixin:
                 return
             if not key_ok:
                 self._go_to_step("keys")
-                self.show_toast("Bitte zuerst Schritt 1 (Schlüssel erstellen) abschließen.")
+                self.show_toast("Bitte zuerst unter „Einrichtung: Schlüssel“ deine Schlüssel erstellen.")
                 return
             if not self.import_input_row.get_text().strip() or not os.path.isfile(self.import_input_row.get_text().strip()):
                 self.show_toast("Bitte zuerst eine Katalog-Datei auswählen.")
@@ -505,9 +654,7 @@ class ImportR2Mixin:
                 repo_dir,
             )
             if rc != 0:
-                if "7500" in out or "daily row write limit" in out.lower():
-                    return False, "Cloudflare D1 Tageslimit heute voll (Reset um 01:00 Uhr MEZ) — bitte danach erneut starten."
-                return False, "Katalog-Reset in D1 fehlgeschlagen — siehe Details."
+                return False, translate_teleport_cli_error(out, "Katalog-Reset in D1 fehlgeschlagen — siehe Details.")
             # Clean orphaned active_stream_chunks (best-effort so older schemas without the table still succeed)
             rc_c, out_c = self._exec_quiet_host(
                 ["npx", "-y", "wrangler", "d1", "execute", db_name, "--remote", "--command", "DELETE FROM active_stream_chunks;"],
@@ -517,7 +664,12 @@ class ImportR2Mixin:
             if rc_c != 0 and "no such table" not in (out_c or "").lower():
                 self.append_log(f"Hinweis: active_stream_chunks konnte nicht geleert werden: {(out_c or '')[:160]}")
             # Clear local delta state & old checkpoints so master DB uploads cleanly from revision 1
-            for p in (state_target, chunks_dir / "upload-checkpoint.json", chunks_dir / "pending-import-state.json"):
+            for p in (
+                state_target,
+                chunks_dir / "upload-checkpoint.json",
+                chunks_dir / "pending-import-state.json",
+                chunks_dir / "studio-upload-source.json",
+            ):
                 try:
                     if p.is_file():
                         p.unlink()
@@ -539,6 +691,7 @@ class ImportR2Mixin:
 
     def _on_merge_channel_files(self, _btn: Gtk.Button) -> None:
         dialog = Gtk.FileDialog(title="2 oder mehr Kanal-Dateien auswählen (.db, .ndjson, .json, .csv)")
+
         def _on_done(dlg, res):
             try:
                 files = dlg.open_multiple_finish(res)
@@ -554,29 +707,44 @@ class ImportR2Mixin:
                 self.show_toast("Bitte mindestens 2 Kanal-Dateien zum Zusammenführen auswählen.")
                 return
             repo_dir = self.repo_dir_row.get_text().strip()
-            out_path = str(Path(self.chunks_dir_row.get_text().strip()).parent / "merged-master-catalog.ndjson")
+            out_path_obj = Path(self.chunks_dir_row.get_text().strip()).parent / "merged-master-catalog.ndjson"
+            out_path = str(out_path_obj)
             map_invalid_ids = bool(self.map_invalid_ids_switch.get_active())
 
-            def task() -> Tuple[bool, str]:
-                self._set_status(f"Führe {len(paths)} Kanal-Dateien lokal zusammen…", 0.3)
-                argv = ["npx", "tsx", "scripts/merge-catalog-sources.ts", "--output", out_path]
-                if map_invalid_ids:
-                    argv.append("--map-invalid-ids")
-                for p in paths:
-                    argv.extend(["--input", p])
-                rc, out = self._exec_sync_host(argv, repo_dir)
-                if rc != 0:
-                    return False, "Zusammenführen fehlgeschlagen — siehe Details."
-                GLib.idle_add(self.import_input_row.set_text, out_path)
-                try:
-                    j = extract_json_object_from_output(out)
-                    u_cat = int(j.get("uniqueCatalogItems", 0))
-                    u_src = int(j.get("mergedSourceEntries", 0))
-                    return True, f"Master-Datei erstellt: {u_cat} Titel & {u_src} Quellen aus {len(paths)} Kanälen vereint!"
-                except Exception:
-                    return True, f"Master-Datei gespeichert: {out_path}"
+            def _start_merge() -> None:
+                def task() -> Tuple[bool, str]:
+                    self._ensure_import_dir_0700(out_path_obj.parent)
+                    self._set_status(f"Führe {len(paths)} Kanal-Dateien lokal zusammen…", 0.3)
+                    argv = ["npx", "tsx", "scripts/merge-catalog-sources.ts", "--output", out_path]
+                    if map_invalid_ids:
+                        argv.append("--map-invalid-ids")
+                    for p in paths:
+                        argv.extend(["--input", p])
+                    rc, out = self._exec_sync_host(argv, repo_dir)
+                    if rc != 0:
+                        return False, translate_teleport_cli_error(out, "Zusammenführen fehlgeschlagen — siehe Details.")
+                    self._chmod_import_file_0600(out_path_obj)
+                    GLib.idle_add(self.import_input_row.set_text, out_path)
+                    try:
+                        j = extract_json_object_from_output(out)
+                        u_cat = int(j.get("uniqueCatalogItems", 0))
+                        u_src = int(j.get("mergedSourceEntries", 0))
+                        return True, f"Master-Datei erstellt: {u_cat} Titel & {u_src} Quellen aus {len(paths)} Kanälen vereint!"
+                    except Exception:
+                        return True, f"Master-Datei gespeichert: {out_path}"
 
-            self._run_background("Kanäle zusammenführen", task)
+                self._run_background("Kanäle zusammenführen", task)
+
+            if out_path_obj.is_file():
+                self._confirm_action(
+                    "Vorhandene Master-Datei überschreiben?",
+                    f"Die Datei „{out_path_obj.name}“ existiert bereits im Arbeitsordner. Soll sie mit den {len(paths)} ausgewählten Kanal-Dateien überschrieben werden?",
+                    "Ja, überschreiben",
+                    _start_merge,
+                )
+            else:
+                _start_merge()
+
         dialog.open_multiple(self, None, _on_done)
 
     def _load_r2_snapshot_state(self, vault_dir: Optional[str] = None) -> dict:
@@ -599,11 +767,7 @@ class ImportR2Mixin:
                 self.vault_dir_row.get_text().strip() if hasattr(self, "vault_dir_row") else self.cfg.get("vault_dir", "")
             )
             p = Path(vdir) / "r2-snapshot-state.json"
-            p.parent.mkdir(parents=True, exist_ok=True)
-            try:
-                os.chmod(p.parent, 0o700)
-            except OSError:
-                pass
+            self._ensure_import_dir_0700(p.parent)
             fd, tmp_name = tempfile.mkstemp(prefix=f".{p.name}.tmp.", dir=str(p.parent))
             try:
                 os.fchmod(fd, 0o600)
@@ -611,10 +775,7 @@ class ImportR2Mixin:
                     fd = -1
                     fh.write(json.dumps(state, indent=2) + "\n")
                 os.replace(tmp_name, str(p))
-                try:
-                    os.chmod(str(p), 0o600)
-                except OSError:
-                    pass
+                self._chmod_import_file_0600(p)
             except Exception:
                 if fd >= 0:
                     try:
@@ -642,29 +803,60 @@ class ImportR2Mixin:
             return False
         bucket = self.r2_bucket_row.get_text().strip() if hasattr(self, "r2_bucket_row") else ""
         r2_url = self.r2_public_url_row.get_text().strip() if hasattr(self, "r2_public_url_row") else ""
+        url_valid = bool(r2_url) and validate_https_url(r2_url)
         st = self._load_r2_snapshot_state()
         rev = int(st.get("snapshot_rev") or 0)
         tot_bytes = int(st.get("total_bytes") or 0)
+
+        if hasattr(self, "r2_public_url_row") and hasattr(self, "_set_entry_validation_state"):
+            if bucket and not url_valid:
+                self._set_entry_validation_state(
+                    self.r2_public_url_row,
+                    "error",
+                    "R2-Bucket ist gesetzt — bitte eine gültige öffentliche https://-URL eintragen.",
+                )
+            elif r2_url and not url_valid:
+                self._set_entry_validation_state(
+                    self.r2_public_url_row,
+                    "error",
+                    "Öffentliche R2-URL muss mit https:// beginnen.",
+                )
+            elif url_valid:
+                self._set_entry_validation_state(
+                    self.r2_public_url_row,
+                    "success",
+                    "Gültige öffentliche R2-HTTPS-URL",
+                )
+            else:
+                self._set_entry_validation_state(self.r2_public_url_row, "clear")
+
         for cls in ("tp-pill-active", "tp-pill-waiting", "tp-pill-revoked", "tp-pill-neutral"):
             self.r2_snap_pill.remove_css_class(cls)
-        if bucket and rev > 0:
-            self.r2_snap_pill.set_text(f"0-Worker R2 aktiv · Rev {rev} · überlebt GitHub-Deploys")
+        if bucket and not url_valid:
+            self.r2_snap_pill.set_text("⚠️ R2-URL fehlt oder ungültig")
+            self.r2_snap_pill.add_css_class("tp-pill-revoked")
+        elif bucket and rev > 0:
+            self.r2_snap_pill.set_text(f"R2-Paket aktiv · Stand #{rev}")
             self.r2_snap_pill.add_css_class("tp-pill-active")
             if tot_bytes > 0 and hasattr(self, "r2_snap_size_lbl"):
                 mb = tot_bytes / (1024.0 * 1024.0)
                 self.r2_snap_size_lbl.set_text(f"{mb:.2f} MiB ({int(st.get('total_chunks') or 0)} Pakete)")
         elif bucket:
-            self.r2_snap_pill.set_text(f"0-Worker R2 bereit ({bucket})")
+            self.r2_snap_pill.set_text(f"R2-Speicher bereit ({bucket})")
             self.r2_snap_pill.add_css_class("tp-pill-waiting")
         else:
-            self.r2_snap_pill.set_text("Fallback: Workers Static Assets")
+            self.r2_snap_pill.set_text("Server-Speicher aktiv")
             self.r2_snap_pill.add_css_class("tp-pill-neutral")
         if hasattr(self, "r2_snap_status_row"):
-            sub = (
-                f"Bucket: {bucket} · Öffentliche URL: {r2_url or 'noch nicht gesetzt'}"
-                if bucket
-                else "Kein R2-Bucket konfiguriert — nutzt lautlos Workers Static Assets → D1"
-            )
+            if bucket and not url_valid:
+                sub = (
+                    f"⚠️ Warnung: Bucket „{bucket}“ gesetzt, aber öffentliche R2-URL ist leer oder beginnt nicht mit https:// — "
+                    "Geräte können das Katalogpaket sonst nicht laden!"
+                )
+            elif bucket:
+                sub = f"Bucket: {bucket} · Öffentliche URL: {r2_url}"
+            else:
+                sub = "Kein R2-Speicher eingerichtet — nutzt automatisch den Server-Speicher"
             self.r2_snap_status_row.set_subtitle(GLib.markup_escape_text(sub))
         return False
 
@@ -672,20 +864,22 @@ class ImportR2Mixin:
         if not hasattr(self, "r2_snap_log_buf"):
             return
         safe_text = redact_sensitive_log_text(text)
+
         def _do() -> bool:
             end_it = self.r2_snap_log_buf.get_end_iter()
             self.r2_snap_log_buf.insert(end_it, safe_text + "\n")
             return False
+
         GLib.idle_add(_do)
 
-    def _on_export_and_deploy_snapshot(self, _btn: Gtk.Button, force_static: bool = False) -> None:
+    def _on_export_and_deploy_snapshot(self, _btn: Optional[Gtk.Button], force_static: bool = False) -> None:
         input_file = self.import_input_row.get_text().strip()
         if not input_file or not os.path.isfile(input_file):
             self.show_toast("Bitte zuerst deine Film-/Serien-Datei auswählen.")
             return
         ak = self.app_key_file_row.get_text().strip()
         if not ak or not os.path.isfile(ak):
-            self.show_toast("Bitte zuerst Schritt 1 (Schlüssel erstellen) ausführen.")
+            self.show_toast("Bitte zuerst unter „Einrichtung: Schlüssel“ deine Schlüssel erstellen.")
             return
         repo_dir = self.repo_dir_row.get_text().strip()
         db_name = self.db_name_row.get_text().strip()
@@ -696,12 +890,32 @@ class ImportR2Mixin:
         fallback_rev = int(self.start_rev_row.get_value())
         fallback_kv = int(self.key_version_row.get_value())
 
+        if r2_bucket and not validate_https_url(r2_public_url):
+            self._refresh_r2_snapshot_status_ui()
+            self.show_toast(
+                "⚠️ R2-Bucket gesetzt, aber Öffentliche R2-URL fehlt oder ist kein https:// — bitte ergänzen!"
+            )
+
         if hasattr(self, "r2_snap_log_buf"):
             self.r2_snap_log_buf.set_text("")
         if hasattr(self, "r2_snap_progress"):
             self.r2_snap_progress.set_fraction(0.05)
         if hasattr(self, "r2_snap_prog_lbl"):
-            self.r2_snap_prog_lbl.set_text("Starte Snapshot-Export…")
+            self.r2_snap_prog_lbl.set_text("1/3: Starte Snapshot-Export…")
+
+        def _set_r2_prog(frac: float, lbl: str, size_txt: str = "") -> None:
+            def _upd() -> bool:
+                if hasattr(self, "r2_snap_progress"):
+                    self.r2_snap_progress.set_fraction(min(1.0, max(0.0, frac)))
+                if hasattr(self, "r2_snap_prog_lbl"):
+                    self.r2_snap_prog_lbl.set_text(lbl)
+                if size_txt and hasattr(self, "r2_snap_size_lbl"):
+                    self.r2_snap_size_lbl.set_text(size_txt)
+                return False
+
+            GLib.idle_add(_upd)
+
+        upload_metrics: Dict[str, Any] = {"t0": None}
 
         def _handle_r2_line(line: str) -> None:
             if line.startswith("[R2_PROGRESS] "):
@@ -713,40 +927,69 @@ class ImportR2Mixin:
                     tot_b = int(ev.get("total_bytes") or 0)
                     fname = str(ev.get("file") or "")
                     if phase == "packing":
-                        frac = 0.1 + 0.35 * (cur / float(tot))
-                        lbl = f"Packe verschlüsselte Chunks: Paket {cur} / {tot}"
+                        if r2_bucket:
+                            frac = 0.10 + 0.32 * (cur / float(tot))
+                        else:
+                            frac = 0.12 + 0.46 * (cur / float(tot))
+                        lbl = f"2/3: Packe verschlüsselte Chunks: Paket {cur} / {tot}"
                     elif phase == "uploading_chunk":
-                        frac = 0.45 + 0.45 * (cur / float(tot))
-                        lbl = f"Lade zu R2 hoch: Paket {cur} / {tot} ({fname})"
+                        now_m = time.monotonic()
+                        if upload_metrics["t0"] is None:
+                            upload_metrics["t0"] = now_m
+                        elapsed = max(0.25, now_m - float(upload_metrics["t0"]))
+                        speed_txt = ""
+                        if cur > 0:
+                            rate_cpm = (cur / elapsed) * 60.0
+                            if cur < tot:
+                                eta_str = self._format_eta_seconds(((tot - cur) / float(cur)) * elapsed)
+                                speed_txt = f" · {rate_cpm:.1f} Pak./Min. · ETA {eta_str}"
+                            else:
+                                speed_txt = f" · {rate_cpm:.1f} Pak./Min."
+                            if tot_b > 0 and elapsed >= 0.5:
+                                mib_s = ((tot_b * (cur / float(tot))) / (1024.0 * 1024.0)) / elapsed
+                                speed_txt = f" · {mib_s:.2f} MiB/s{speed_txt}"
+                        frac = 0.42 + 0.48 * (cur / float(tot))
+                        lbl = f"2/3: Lade zu R2 hoch: Paket {cur} / {tot} ({fname}){speed_txt}"
                     elif phase == "uploading_manifest":
-                        frac = 0.94
-                        lbl = "Veröffentliche Ed25519-signiertes Manifest (atomarer Umschaltpunkt)…"
+                        frac = 0.93
+                        lbl = "2/3: Veröffentliche geprüftes Katalog-Verzeichnis…"
                     elif phase == "done":
-                        frac = 1.0
-                        lbl = f"0-Worker R2-Snapshot live · {tot} Pakete hochgeladen"
+                        frac = 0.95 if r2_bucket else 0.60
+                        lbl = (
+                            f"2/3: R2-Upload fertig ({tot} Pakete) — schließe Schritt 3/3 ab…"
+                            if r2_bucket
+                            else f"2/3: Server-Paket gepackt ({tot} Pakete) — starte Schritt 3/3…"
+                        )
                     else:
                         frac = 0.5
                         lbl = f"Paket {cur} / {tot}"
                     size_txt = f"{tot_b / (1024.0 * 1024.0):.2f} MiB" if tot_b > 0 else ""
-
-                    def _upd() -> bool:
-                        if hasattr(self, "r2_snap_progress"):
-                            self.r2_snap_progress.set_fraction(min(1.0, max(0.0, frac)))
-                        if hasattr(self, "r2_snap_prog_lbl"):
-                            self.r2_snap_prog_lbl.set_text(lbl)
-                        if size_txt and hasattr(self, "r2_snap_size_lbl"):
-                            self.r2_snap_size_lbl.set_text(size_txt)
-                        return False
-
-                    GLib.idle_add(_upd)
+                    _set_r2_prog(frac, lbl, size_txt)
+                    self._set_status(lbl, frac)
                     self._append_r2_snap_log(lbl)
                 except Exception:
                     pass
             elif line.strip():
                 self._append_r2_snap_log(line.strip())
 
+        def _refresh_cockpit_and_ampel_after_snapshot() -> None:
+            stats = self._fetch_d1_live_overview_quiet(repo_dir, db_name)
+            if stats.get("ok"):
+                self._last_d1_stats = stats
+
+            def _ui_sync() -> bool:
+                if stats.get("ok") and hasattr(self, "_apply_d1_stats_to_admin_rows"):
+                    self._apply_d1_stats_to_admin_rows(stats)
+                self._refresh_r2_snapshot_status_ui()
+                if hasattr(self, "_refresh_start_live_ampel"):
+                    self._refresh_start_live_ampel()
+                return False
+
+            GLib.idle_add(_ui_sync)
+
         def task() -> Tuple[bool, str]:
-            self._set_status("1/3: Hole aktuellen Stand aus der Cloud…", 0.1)
+            _set_r2_prog(0.08, "1/3: Hole aktuellen Stand aus der Cloud…")
+            self._set_status("1/3: Hole aktuellen Stand aus der Cloud…", 0.08)
             start_rev, kv = self._fetch_d1_head_sync(repo_dir, db_name, fallback_rev, fallback_kv)
             # _fetch_d1_head_sync returns next_start_rev (= d1_head + 1) for bulk imports.
             # The snapshot represents the CURRENT D1 head so the next delta at (d1_head + 1)
@@ -773,11 +1016,9 @@ class ImportR2Mixin:
                     timeout=20,
                 )
                 if rc_m != 0:
-                    err_excerpt = (out_m or "").strip()[:240]
-                    msg = (
-                        f"D1 system_meta konnte nicht auf Snapshot-Revision {snap_rev} "
-                        f"abgeglichen werden (Exit {rc_m})"
-                        + (f": {err_excerpt}" if err_excerpt else ".")
+                    msg = translate_teleport_cli_error(
+                        out_m,
+                        f"D1 system_meta konnte nicht auf Snapshot-Revision {snap_rev} abgeglichen werden (Exit {rc_m}).",
                     )
                     self._append_r2_snap_log(f"FEHLER: {msg}")
                     self.append_log(f"FEHLER: {msg}")
@@ -785,9 +1026,15 @@ class ImportR2Mixin:
                 return True, ""
 
             if r2_bucket:
-                if r2_public_url.startswith("https://"):
+                if validate_https_url(r2_public_url):
                     sync_wrangler_vars(repo_dir, {"R2_SNAPSHOT_PUBLIC_URL": r2_public_url})
-                self._set_status(f"2/3: Packe & lade 0-Worker R2-Snapshot (Rev {snap_rev}) hoch…", 0.3)
+                else:
+                    self._append_r2_snap_log(
+                        "⚠️ Hinweis: Öffentliche R2-URL fehlt oder startet nicht mit https:// — "
+                        "wrangler.toml wurde nicht mit R2_SNAPSHOT_PUBLIC_URL aktualisiert."
+                    )
+                _set_r2_prog(0.12, f"2/3: Packe & lade R2-Katalogpaket (Stand #{snap_rev}) hoch…")
+                self._set_status(f"2/3: Packe & lade R2-Katalogpaket (Stand #{snap_rev}) hoch…", 0.12)
                 snap_argv = [
                     "npx", "tsx", "scripts/export-catalog-snapshot.ts",
                     "--target", "r2",
@@ -802,9 +1049,16 @@ class ImportR2Mixin:
                     snap_argv.append("--map-invalid-ids")
                 rc_s, out_s = self._exec_sync_host(snap_argv, repo_dir, on_line=_handle_r2_line)
                 if rc_s != 0:
-                    return False, "0-Worker R2-Snapshot fehlgeschlagen — siehe Snapshot-Protokoll."
+                    err_txt = translate_teleport_cli_error(
+                        out_s, "R2-Katalogpaket fehlgeschlagen — siehe Protokoll."
+                    )
+                    _set_r2_prog(0.0, f"❌ {err_txt}")
+                    return False, err_txt
+                _set_r2_prog(0.96, "3/3: Gleiche Stand, Kanäle & Live-Status ab…")
+                self._set_status("3/3: Gleiche Stand, Kanäle & Live-Status ab…", 0.96)
                 ok_meta, meta_err = _align_empty_d1_meta_to_snap_rev()
                 if not ok_meta:
+                    _set_r2_prog(0.0, f"❌ {meta_err}")
                     return False, meta_err
                 self._auto_sync_catalog_channels_to_d1_sync(repo_dir, db_name, input_file)
                 total_bytes = 0
@@ -830,10 +1084,12 @@ class ImportR2Mixin:
                     "total_bytes": total_bytes,
                     "updated_at_ms": int(time.time() * 1000),
                 }, vault_dir=vault_dir)
-                GLib.idle_add(self._refresh_r2_snapshot_status_ui)
-                return True, f"0-Worker R2-Snapshot aktiv (Rev {snap_rev}, {total_chunks} Pakete — überlebt GitHub-Deploys)!"
+                _set_r2_prog(1.0, f"3/3: R2-Katalogpaket live · Stand #{snap_rev} ({total_chunks} Pakete)")
+                _refresh_cockpit_and_ampel_after_snapshot()
+                return True, f"R2-Katalogpaket aktiv (Stand #{snap_rev}, {total_chunks} Pakete — bleibt bei Updates erhalten)!"
 
-            self._set_status("2/3: Erzeuge verschlüsselten Static-Asset-Snapshot (Fallback, 0 D1-Writes)…", 0.35)
+            _set_r2_prog(0.12, "2/3: Erzeuge verschlüsseltes Server-Katalogpaket (ohne Datenbank-Limit)…")
+            self._set_status("2/3: Erzeuge verschlüsseltes Server-Katalogpaket (ohne Datenbank-Limit)…", 0.12)
             snap_argv = [
                 "npx", "tsx", "scripts/export-catalog-snapshot.ts",
                 "--target", "static",
@@ -844,49 +1100,108 @@ class ImportR2Mixin:
             ]
             if map_invalid_ids:
                 snap_argv.append("--map-invalid-ids")
-            rc_s, _ = self._exec_sync_host(snap_argv, repo_dir, on_line=_handle_r2_line)
+            rc_s, out_s = self._exec_sync_host(snap_argv, repo_dir, on_line=_handle_r2_line)
             if rc_s != 0:
-                return False, "Static-Assets-Snapshot-Export fehlgeschlagen."
+                err_txt = translate_teleport_cli_error(out_s, "Katalogpaket-Export fehlgeschlagen.")
+                _set_r2_prog(0.0, f"❌ {err_txt}")
+                return False, err_txt
+            _set_r2_prog(0.64, "3/3: Gleiche Stand & Kanäle ab…")
+            self._set_status("3/3: Gleiche Stand & Kanäle ab…", 0.64)
             ok_meta, meta_err = _align_empty_d1_meta_to_snap_rev()
             if not ok_meta:
+                _set_r2_prog(0.0, f"❌ {meta_err}")
                 return False, meta_err
             self._auto_sync_catalog_channels_to_d1_sync(repo_dir, db_name, input_file)
 
-            self._set_status("3/3: Baue & deploye Worker inkl. Static-Assets-Snapshot…", 0.65)
-            rc_b, _ = self._exec_sync_host(["npm", "run", "build"], repo_dir)
+            _set_r2_prog(0.72, "3/3: Bereite Server-Paket vor…")
+            self._set_status("3/3: Bereite Server-Paket vor…", 0.72)
+            rc_b, out_b = self._exec_sync_host(["npm", "run", "build"], repo_dir)
             if rc_b != 0:
-                return False, "Worker-Build fehlgeschlagen."
-            rc_d, _ = self._exec_sync_host(["npx", "-y", "wrangler", "deploy"], repo_dir)
+                err_txt = translate_teleport_cli_error(out_b, "Server-Build fehlgeschlagen.")
+                _set_r2_prog(0.0, f"❌ {err_txt}")
+                return False, err_txt
+            _set_r2_prog(0.86, "3/3: Veröffentliche Server inkl. Katalogpaket…")
+            self._set_status("3/3: Veröffentliche Server inkl. Katalogpaket…", 0.86)
+            rc_d, out_d = self._exec_sync_host(["npx", "-y", "wrangler", "deploy"], repo_dir)
             if rc_d != 0:
-                return False, "Worker-Deploy fehlgeschlagen."
-            GLib.idle_add(self._refresh_r2_snapshot_status_ui)
-            return True, "Static-Assets-Snapshot (Fallback, 0 D1-Writes) erfolgreich live deployed!"
+                err_txt = translate_teleport_cli_error(out_d, "Server-Veröffentlichung fehlgeschlagen.")
+                _set_r2_prog(0.0, f"❌ {err_txt}")
+                return False, err_txt
+            _set_r2_prog(1.0, f"3/3: Server-Katalogpaket live (Stand #{snap_rev})!")
+            _refresh_cockpit_and_ampel_after_snapshot()
+            return True, "Katalogpaket im Server-Speicher (ohne Datenbank-Limit) erfolgreich veröffentlicht!"
 
-        self._run_background("0-Worker R2-Snapshot deployen" if r2_bucket else "Static-Assets-Snapshot deployen", task)
+        self._run_background("R2-Katalogpaket veröffentlichen" if r2_bucket else "Server-Katalogpaket veröffentlichen", task)
 
-    def _on_schedule_pre_midnight_upload(self, _btn: Gtk.Button) -> None:
+    def _on_schedule_pre_midnight_upload(self, _btn: Optional[Gtk.Button]) -> None:
         input_file = self.import_input_row.get_text().strip()
         if not input_file or not os.path.isfile(input_file):
             self.show_toast("Bitte zuerst deine Film-/Serien-Datei auswählen.")
             return
-        chunks = max(1, int(getattr(self, "_last_preview_chunks", 0) or 200))
-        est_upload_sec = max(60, chunks * 3)
-        lead_sec = est_upload_sec + 180  # Uploadzeit + 3 Min. Puffer vor 00:00 UTC Reset
+        resolved_input = str(Path(input_file).resolve())
 
-        now_sec = int(time.time())
-        utc_now = time.gmtime(now_sec)
-        # Next 00:00 UTC midnight
-        sec_since_utc_midnight = utc_now.tm_hour * 3600 + utc_now.tm_min * 60 + utc_now.tm_sec
-        sec_until_utc_midnight = 86400 - sec_since_utc_midnight
-        if sec_until_utc_midnight <= lead_sec:
-            # Already inside the pre-midnight window -> start in 15 seconds (finishes right around reset)
-            target_ms = (now_sec + 15) * 1000
-        else:
-            target_ms = (now_sec + sec_until_utc_midnight - lead_sec) * 1000
+        def _schedule_with_chunk_count(chunks: int) -> None:
+            safe_chunks = max(1, int(chunks))
+            est_upload_sec = max(60, safe_chunks * 3)
+            lead_sec = est_upload_sec + 180  # Uploadzeit + 3 Min. Puffer vor 00:00 UTC Reset
 
-        self._schedule_upload_resume_timer(target_ms, chunks, "PRE_MIDNIGHT_FULL", bypass_quota_cap=True)
-        clock_str = time.strftime("%H:%M Uhr", time.localtime(target_ms / 1000.0))
-        self.show_toast(f"⏰ Vor-Mitternacht-Upload für {clock_str} geplant (inkl. ~{max(1, round(est_upload_sec / 60))} Min. Uploadzeit)!")
+            now_sec = int(time.time())
+            utc_now = time.gmtime(now_sec)
+            sec_since_utc_midnight = utc_now.tm_hour * 3600 + utc_now.tm_min * 60 + utc_now.tm_sec
+            sec_until_utc_midnight = 86400 - sec_since_utc_midnight
+            if sec_until_utc_midnight <= lead_sec:
+                # Already inside the pre-midnight window -> start in 15 seconds (finishes right around reset)
+                target_ms = (now_sec + 15) * 1000
+            else:
+                target_ms = (now_sec + sec_until_utc_midnight - lead_sec) * 1000
+
+            self._schedule_upload_resume_timer(target_ms, safe_chunks, "PRE_MIDNIGHT_FULL", bypass_quota_cap=True)
+            clock_str = time.strftime("%H:%M Uhr", time.localtime(target_ms / 1000.0))
+            self.show_toast(
+                f"⏰ Vor-Mitternacht-Upload für {clock_str} geplant ({safe_chunks} Pakete, ~{max(1, round(est_upload_sec / 60))} Min.)!"
+            )
+
+        with self._get_import_state_lock():
+            cached_chunks = int(getattr(self, "_last_preview_chunks", 0) or 0)
+            cached_input = str(getattr(self, "_last_preview_input_file", "") or "")
+        if cached_chunks > 0 and cached_input == resolved_input:
+            _schedule_with_chunk_count(cached_chunks)
+            return
+
+        repo_dir = self.repo_dir_row.get_text().strip()
+        db_name = self.db_name_row.get_text().strip()
+        enc_opts = self._collect_encrypt_opts()
+        computed: Dict[str, int] = {"chunks": 0}
+
+        def task() -> Tuple[bool, str]:
+            self._set_status("Berechne Paket-Anzahl für Mitternachts-Upload…", 0.25)
+            start_rev, kv = self._fetch_d1_head_sync(
+                repo_dir, db_name, enc_opts["fallback_rev"], enc_opts["fallback_kv"]
+            )
+            self._set_status("Analysiere Katalog-Datei (Vorschau)…", 0.65)
+            rc, out = self._exec_sync_host(self._build_encrypt_argv(True, start_rev, kv, enc_opts), repo_dir)
+            if rc != 0:
+                return False, translate_teleport_cli_error(
+                    out, "Paket-Anzahl konnte nicht berechnet werden — siehe Details."
+                )
+            try:
+                summary = extract_json_object_from_output(out)["summary"]
+                chunks = int(summary.get("chunkCount", 0))
+            except Exception:
+                return False, "Vorschau lieferte keine gültige Paket-Anzahl."
+            with self._get_import_state_lock():
+                self._last_preview_chunks = chunks
+                self._last_preview_input_file = resolved_input
+            computed["chunks"] = chunks
+            if chunks == 0:
+                return True, "Alles schon aktuell — kein Nacht-Upload erforderlich."
+            return True, f"{chunks} Pakete berechnet — plane Startzeit vor 01:00 Uhr MEZ / 02:00 Uhr MESZ…"
+
+        def _after_calc(ok: bool, _msg: str) -> None:
+            if ok and computed["chunks"] > 0:
+                _schedule_with_chunk_count(computed["chunks"])
+
+        self._run_background("Paket-Anzahl berechnen", task, on_complete=_after_calc)
 
     def _on_one_click_encrypt_and_upload(self, _btn: Optional[Gtk.Button], bypass_quota_cap: bool = False) -> None:
         self._cancel_upload_resume_timer(show_toast=False)
@@ -896,7 +1211,7 @@ class ImportR2Mixin:
             return
         ak = self.app_key_file_row.get_text().strip()
         if not ak or not os.path.isfile(ak):
-            self.show_toast("Bitte zuerst Schritt 1 (Schlüssel erstellen) ausführen.")
+            self.show_toast("Bitte zuerst unter „Einrichtung: Schlüssel“ deine Schlüssel erstellen.")
             return
         repo_dir = self.repo_dir_row.get_text().strip()
         db_name = self.db_name_row.get_text().strip()
@@ -906,101 +1221,198 @@ class ImportR2Mixin:
             getattr(self, "d1_quota_guard_switch", None) and self.d1_quota_guard_switch.get_active()
         )
         enc_opts = self._collect_encrypt_opts()
+        chunks_dir_path = Path(chunks_dir)
 
-        def task() -> Tuple[bool, str]:
-            pending_state = Path(chunks_dir) / "pending-import-state.json"
-            state_target = Path(enc_opts["state_file"])
-            existing_ckpt = Path(chunks_dir) / "upload-checkpoint.json"
-            existing_manifest = Path(chunks_dir) / "manifest.json"
-
-            # Resume interrupted upload directly without re-encrypting 140k+ rows
-            if existing_ckpt.is_file() and existing_manifest.is_file():
-                self.append_log("Unterbrochener Upload gefunden — setze Upload fort…")
-            else:
-                self._set_status("1/3: Hole aktuellen Stand aus der Cloud…", 0.05)
-                start_rev, kv = self._fetch_d1_head_sync(
-                    repo_dir, db_name, enc_opts["fallback_rev"], enc_opts["fallback_kv"]
-                )
-
-                self._set_status("2/3: Verschlüssele neue Einträge lokal…", 0.15)
-                enc_argv = self._build_encrypt_argv(False, start_rev, kv, enc_opts)
-                if enc_opts["delta_mode"]:
-                    enc_argv.extend(["--pending-state-out", str(pending_state)])
-                rc_e, out_e = self._exec_sync_host(enc_argv, repo_dir)
-                if rc_e != 0:
-                    return False, "Lokale Verschlüsselung fehlgeschlagen."
-
-                try:
-                    summary = extract_json_object_from_output(out_e)["summary"]
-                    if int(summary.get("chunkCount", 0)) == 0:
-                        return True, "Alles schon aktuell — keine neuen Einträge hochzuladen!"
-                except Exception:
-                    pass
-
-            self._set_status("3/3: Lade verschlüsselt zu Cloudflare hoch…", 0.25)
-            upload_argv = [
-                "npx", "tsx", "scripts/upload-d1-bulk.ts",
-                "--db", db_name,
-                "--chunks-dir", chunks_dir,
-                "--backup-dir", backup_dir,
-            ]
-            if use_quota_guard:
-                upload_argv.extend(["--max-daily-writes", "85000"])
-            rc_u, out_u = self._exec_sync_host(upload_argv, repo_dir)
-            if rc_u == 42:
-                resume_ms = 0
-                rem_chunks = 1
-                reason = "D1_QUOTA_7500"
-                try:
-                    j_obj = extract_json_object_from_output(out_u)
-                    resume_ms = int(j_obj.get("resumeAfterMs", 0))
-                    rem_chunks = int(j_obj.get("remainingChunks", 1))
-                    reason = str(j_obj.get("pauseReason", reason))
-                except Exception:
-                    pass
-                GLib.idle_add(self._schedule_upload_resume_timer, resume_ms, rem_chunks, reason)
-                return True, f"Upload sicher pausiert ({rem_chunks} Pakete offen) — Auto-Timer für 00:05 UTC gesetzt!"
-            if rc_u != 0:
-                return False, "Upload unterbrochen — einfach erneut klicken zum Fortsetzen."
-
-            # Promote pending delta state ONLY when delta_mode was active and remote D1 upload succeeded!
-            # Cross-device safe (/tmp tmpfs -> /home): mkstemp (0600) in target dir, then atomic os.replace!
-            if enc_opts["delta_mode"] and pending_state.is_file() and not pending_state.is_symlink():
-                state_target.parent.mkdir(parents=True, exist_ok=True)
-                try:
-                    os.chmod(state_target.parent, 0o700)
-                except OSError:
-                    pass
-                data = pending_state.read_bytes()
-                fd, tmp_target = tempfile.mkstemp(prefix=f".{state_target.name}.tmp.", dir=str(state_target.parent))
-                try:
-                    os.fchmod(fd, 0o600)
-                    with os.fdopen(fd, "wb") as fh:
-                        fd = -1
-                        fh.write(data)
-                    os.replace(tmp_target, str(state_target))
+        def _start_upload_job(discard_existing_checkpoint: bool = False) -> None:
+            if discard_existing_checkpoint:
+                for p in (
+                    chunks_dir_path / "upload-checkpoint.json",
+                    chunks_dir_path / "pending-import-state.json",
+                    chunks_dir_path / "studio-upload-source.json",
+                ):
                     try:
-                        os.chmod(str(state_target), 0o600)
+                        if p.is_file():
+                            p.unlink()
                     except OSError:
                         pass
-                except Exception:
-                    if fd >= 0:
+
+            def task() -> Tuple[bool, str]:
+                self._ensure_import_dir_0700(chunks_dir_path)
+                if backup_dir:
+                    self._ensure_import_dir_0700(Path(backup_dir))
+                pending_state = chunks_dir_path / "pending-import-state.json"
+                state_target = Path(enc_opts["state_file"])
+                existing_ckpt = chunks_dir_path / "upload-checkpoint.json"
+                existing_manifest = chunks_dir_path / "manifest.json"
+                source_meta = chunks_dir_path / "studio-upload-source.json"
+
+                # Resume interrupted upload directly without re-encrypting 140k+ rows
+                if (not discard_existing_checkpoint) and existing_ckpt.is_file() and existing_manifest.is_file():
+                    self.append_log("Unterbrochener Upload gefunden — setze Upload fort…")
+                else:
+                    self._set_status("1/3: Hole aktuellen Stand aus der Cloud…", 0.05)
+                    start_rev, kv = self._fetch_d1_head_sync(
+                        repo_dir, db_name, enc_opts["fallback_rev"], enc_opts["fallback_kv"]
+                    )
+
+                    self._set_status("2/3: Verschlüssele neue Einträge lokal…", 0.15)
+                    enc_argv = self._build_encrypt_argv(False, start_rev, kv, enc_opts)
+                    if enc_opts["delta_mode"]:
+                        enc_argv.extend(["--pending-state-out", str(pending_state)])
+                    rc_e, out_e = self._exec_sync_host(enc_argv, repo_dir)
+                    if rc_e != 0:
+                        return False, translate_teleport_cli_error(out_e, "Lokale Verschlüsselung fehlgeschlagen.")
+
+                    self._chmod_import_file_0600(pending_state)
+                    self._chmod_import_file_0600(existing_manifest)
+                    try:
+                        summary = extract_json_object_from_output(out_e)["summary"]
+                        if int(summary.get("chunkCount", 0)) == 0:
+                            return True, "Alles schon aktuell — keine neuen Einträge hochzuladen!"
+                    except Exception:
+                        pass
+                    self._write_upload_source_meta(chunks_dir_path, input_file, db_name)
+
+                self._set_status("3/3: Lade verschlüsselt zu Cloudflare hoch…", 0.25)
+                upload_argv = [
+                    "npx", "tsx", "scripts/upload-d1-bulk.ts",
+                    "--db", db_name,
+                    "--chunks-dir", chunks_dir,
+                    "--backup-dir", backup_dir,
+                ]
+                if use_quota_guard:
+                    upload_argv.extend(["--max-daily-writes", "85000"])
+
+                up_metrics: Dict[str, Any] = {"t0": None, "start_cur": None}
+
+                def _handle_upload_line(line: str) -> None:
+                    if not line.startswith("PROGRESS_JSON:"):
+                        return
+                    try:
+                        ev = json.loads(line[len("PROGRESS_JSON:") :])
+                        cur = int(ev.get("current") or 0)
+                        tot = int(ev.get("total") or 0)
+                        pct = max(0.0, min(1.0, float(ev.get("percent", 0)) / 100.0))
+                        msg = str(ev.get("message") or "Lade hoch…")
+                        if tot > 0 and cur > 0:
+                            now_m = time.monotonic()
+                            if up_metrics["t0"] is None:
+                                up_metrics["t0"] = now_m
+                                up_metrics["start_cur"] = max(0, cur - 1)
+                            done_since = max(1, cur - int(up_metrics["start_cur"]))
+                            elapsed = max(0.3, now_m - float(up_metrics["t0"]))
+                            rate_cpm = (done_since / elapsed) * 60.0
+                            if cur < tot:
+                                rem_sec = ((tot - cur) / float(done_since)) * elapsed
+                                eta_txt = self._format_eta_seconds(rem_sec)
+                                self._set_status(
+                                    f"3/3: {msg} ({int(pct * 100)}%) · {rate_cpm:.1f} Pak./Min. · ETA {eta_txt}",
+                                    pct,
+                                )
+                            else:
+                                self._set_status(
+                                    f"3/3: {msg} ({int(pct * 100)}%) · {rate_cpm:.1f} Pak./Min.",
+                                    pct,
+                                )
+                    except Exception:
+                        pass
+
+                rc_u, out_u = self._exec_sync_host(upload_argv, repo_dir, on_line=_handle_upload_line)
+                self._chmod_import_file_0600(existing_ckpt)
+                if rc_u == 42:
+                    resume_ms = 0
+                    rem_chunks = 1
+                    reason = "D1_QUOTA_7500"
+                    try:
+                        j_obj = extract_json_object_from_output(out_u)
+                        resume_ms = int(j_obj.get("resumeAfterMs", 0))
+                        rem_chunks = int(j_obj.get("remainingChunks", 1))
+                        reason = str(j_obj.get("pauseReason", reason))
+                    except Exception:
+                        pass
+                    GLib.idle_add(self._schedule_upload_resume_timer, resume_ms, rem_chunks, reason)
+                    return True, f"Upload sicher pausiert ({rem_chunks} Pakete offen) — Auto-Timer für 01:05 Uhr MEZ / 02:05 Uhr MESZ gesetzt!"
+                if rc_u != 0:
+                    return False, translate_teleport_cli_error(
+                        out_u, "Upload unterbrochen — einfach erneut klicken zum Fortsetzen."
+                    )
+
+                # Promote pending delta state ONLY when delta_mode was active and remote D1 upload succeeded!
+                # Cross-device safe (/tmp tmpfs -> /home): mkstemp (0600) in target dir, then atomic os.replace!
+                if enc_opts["delta_mode"] and pending_state.is_file() and not pending_state.is_symlink():
+                    self._ensure_import_dir_0700(state_target.parent)
+                    data = pending_state.read_bytes()
+                    fd, tmp_target = tempfile.mkstemp(prefix=f".{state_target.name}.tmp.", dir=str(state_target.parent))
+                    try:
+                        os.fchmod(fd, 0o600)
+                        with os.fdopen(fd, "wb") as fh:
+                            fd = -1
+                            fh.write(data)
+                        os.replace(tmp_target, str(state_target))
+                        self._chmod_import_file_0600(state_target)
+                    except Exception:
+                        if fd >= 0:
+                            try:
+                                os.close(fd)
+                            except OSError:
+                                pass
                         try:
-                            os.close(fd)
+                            os.unlink(tmp_target)
                         except OSError:
                             pass
+                        raise
                     try:
-                        os.unlink(tmp_target)
+                        pending_state.unlink()
                     except OSError:
                         pass
-                    raise
-                try:
-                    pending_state.unlink()
-                except OSError:
-                    pass
-            if existing_ckpt.is_file():
-                existing_ckpt.unlink()
-            GLib.idle_add(self._trigger_silent_vault_sync_check, False, True)
-            return True, "Alle neuen Filme & Serien sicher verschlüsselt hochgeladen!"
+                for stale_f in (existing_ckpt, source_meta):
+                    try:
+                        if stale_f.is_file():
+                            stale_f.unlink()
+                    except OSError:
+                        pass
+                stats = self._fetch_d1_live_overview_quiet(repo_dir, db_name)
+                if stats.get("ok"):
+                    self._last_d1_stats = stats
 
-        self._run_background("Verschlüsseln & Hochladen", task)
+                def _post_upload_ui() -> bool:
+                    if stats.get("ok") and hasattr(self, "_apply_d1_stats_to_admin_rows"):
+                        self._apply_d1_stats_to_admin_rows(stats)
+                    if hasattr(self, "_refresh_start_live_ampel"):
+                        self._refresh_start_live_ampel()
+                    self._trigger_silent_vault_sync_check(False, True)
+                    return False
+
+                GLib.idle_add(_post_upload_ui)
+                return True, "Alle neuen Filme & Serien sicher verschlüsselt hochgeladen!"
+
+            self._run_background("Verschlüsseln & Hochladen", task)
+
+        mismatch, mismatch_reason = self._check_upload_checkpoint_mismatch(chunks_dir_path, input_file, db_name)
+        if mismatch:
+            dlg = Adw.AlertDialog(
+                heading="Vorhandener Upload-Checkpoint passt nicht",
+                body=(
+                    f"{mismatch_reason}\n\n"
+                    "Möchtest du den alten Checkpoint verwerfen und mit der aktuellen Datei neu verschlüsseln, "
+                    "oder den alten Upload fortsetzen?"
+                ),
+            )
+            dlg.add_response("cancel", "Abbrechen")
+            dlg.add_response("resume", "Alten Upload fortsetzen")
+            dlg.add_response("discard", "Verwerfen & neu starten")
+            dlg.set_response_appearance("discard", Adw.ResponseAppearance.DESTRUCTIVE)
+            dlg.set_default_response("discard")
+            dlg.set_close_response("cancel")
+
+            def _on_ckpt_choice(_d: Adw.AlertDialog, resp: str) -> None:
+                if resp == "discard":
+                    _start_upload_job(discard_existing_checkpoint=True)
+                elif resp == "resume":
+                    _start_upload_job(discard_existing_checkpoint=False)
+
+            dlg.connect("response", _on_ckpt_choice)
+            dlg.present(self)
+            return
+
+        _start_upload_job(discard_existing_checkpoint=False)

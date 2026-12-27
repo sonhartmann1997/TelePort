@@ -29,16 +29,26 @@ from studio_modules.helpers_core import (
     DEFAULT_OFFLINE_VAULT_DIR,
     OFFLINE_MIN_FREE_BYTES,
     build_host_command,
+    extract_json_array_from_output,
     extract_json_object_from_output,
+    extract_telegram_bot_token,
+    fetch_telegram_bot_username,
     filter_active_lan_beam_keys,
     find_local_lan_ipv4,
+    is_valid_telegram_bot_token,
+    load_vault_secrets_0600,
+    sanitize_channel_ids_input,
     save_config,
+    validate_https_url,
 )
 
 from studio_modules.helpers_diagnostics import (
     bot_status_pill_info,
+    check_telegram_webhook_live,
+    check_worker_health_live,
     guest_pass_status_pill_info,
     proposal_status_pill_info,
+    translate_teleport_cli_error,
     wish_status_pill_info,
 )
 
@@ -246,128 +256,489 @@ def verify_ed25519_in_process(pub_b64u: str, message: bytes, sig_b64u: str) -> b
 
 
 class OpsOfflineMixin:
+    @staticmethod
+    def _ensure_private_dir_0700(path: Path) -> None:
+        path.mkdir(parents=True, exist_ok=True)
+        try:
+            os.chmod(path, 0o700)
+        except OSError:
+            pass
+
+    @staticmethod
+    def _chmod_file_0600(path: object) -> None:
+        try:
+            p = Path(str(path))
+            if p.is_file():
+                os.chmod(p, 0o600)
+        except OSError:
+            pass
+
+    @staticmethod
+    def _format_file_size(num_bytes: int) -> str:
+        n = max(0, int(num_bytes or 0))
+        if n >= 1024 * 1024 * 1024:
+            return f"{n / (1024.0 ** 3):.2f} GB"
+        if n >= 1024 * 1024:
+            return f"{n / (1024.0 ** 2):.2f} MB"
+        if n >= 1024:
+            return f"{n / 1024.0:.1f} KB"
+        return f"{n} B"
+
+    def _format_file_meta(self, path: Path) -> str:
+        try:
+            st = path.stat()
+            dt_str = time.strftime("%d.%m.%Y %H:%M", time.localtime(st.st_mtime))
+            return f"{dt_str} · {self._format_file_size(st.st_size)}"
+        except OSError:
+            return time.strftime("%d.%m.%Y %H:%M")
+
+    def _open_path_in_file_manager(self, path: Path) -> None:
+        target = path if path.is_dir() else path.parent
+        self._ensure_private_dir_0700(target)
+        try:
+            launcher = Gtk.UriLauncher.new(target.resolve().as_uri())
+            launcher.launch(self, None, None)
+        except Exception:
+            try:
+                subprocess.Popen(["xdg-open", str(target.resolve())])
+            except Exception as exc:
+                self.show_toast(f"Ordner konnte nicht geöffnet werden: {exc}")
+
+    def _on_open_backup_dir(self, _btn: Optional[Gtk.Button] = None) -> None:
+        raw_dir = self.backup_dir_row.get_text().strip() if hasattr(self, "backup_dir_row") else str(self.cfg.get("backup_dir") or "")
+        if not raw_dir:
+            self.show_toast("Kein Sicherungs-Ordner konfiguriert.")
+            return
+        self._open_path_in_file_manager(Path(raw_dir))
+
+    @staticmethod
+    def _configure_file_dialog_initial(
+        dialog: Gtk.FileDialog,
+        initial_dir: Path,
+        glob_patterns: Tuple[str, ...] = (),
+        *,
+        newest_subdir_with_chunks: bool = False,
+    ) -> None:
+        try:
+            if not initial_dir.is_dir():
+                return
+            if newest_subdir_with_chunks:
+                cand_dirs = [
+                    p
+                    for p in initial_dir.iterdir()
+                    if p.is_dir() and any(p.glob("chunk_*.bin"))
+                ]
+                target_dir = max(cand_dirs, key=lambda p: p.stat().st_mtime) if cand_dirs else initial_dir
+                dialog.set_initial_folder(Gio.File.new_for_path(str(target_dir.resolve())))
+                return
+            dialog.set_initial_folder(Gio.File.new_for_path(str(initial_dir.resolve())))
+            for pat in glob_patterns:
+                matches = [p for p in initial_dir.glob(pat) if p.is_file()]
+                if matches:
+                    newest = max(matches, key=lambda p: p.stat().st_mtime)
+                    dialog.set_initial_file(Gio.File.new_for_path(str(newest.resolve())))
+                    break
+        except Exception:
+            pass
+
+    def _get_lan_state_lock(self) -> threading.Lock:
+        lock = getattr(self, "_lan_state_lock", None)
+        if lock is None:
+            lock = threading.Lock()
+            self._lan_state_lock = lock
+        return lock
+
     def _on_create_d1_backup(self, _btn: Gtk.Button) -> None:
         repo_dir = self.repo_dir_row.get_text().strip()
         db_name = self.db_name_row.get_text().strip()
         bkp_dir = Path(self.backup_dir_row.get_text().strip())
-        bkp_dir.mkdir(parents=True, exist_ok=True)
-        try:
-            os.chmod(bkp_dir, 0o700)
-        except OSError:
-            pass
-        out_file = str(bkp_dir / f"{db_name}-backup-{time.strftime('%Y%m%d-%H%M%S')}.sql")
+        self._ensure_private_dir_0700(bkp_dir)
+        out_path = bkp_dir / f"{db_name}-backup-{time.strftime('%Y%m%d-%H%M%S')}.sql"
+        out_file = str(out_path)
 
-        def _do_backup():
-            r = self._exec_sync_host(["npx", "-y", "wrangler", "d1", "export", db_name, "--remote", f"--output={out_file}"], repo_dir)
-            if r[0] == 0:
-                try:
-                    os.chmod(out_file, 0o600)
-                except OSError:
-                    pass
-                return True, f"Sicherung gespeichert: {Path(out_file).name}"
-            return False, "Sicherung fehlgeschlagen."
+        def _do_backup() -> Tuple[bool, str]:
+            rc, out = self._exec_sync_host(
+                ["npx", "-y", "wrangler", "d1", "export", db_name, "--remote", f"--output={out_file}"],
+                repo_dir,
+            )
+            if rc != 0:
+                return False, translate_teleport_cli_error(out, "Cloud-Datenbank-Sicherung fehlgeschlagen.")
+            self._chmod_file_0600(out_path)
+            meta = self._format_file_meta(out_path)
 
-        self._run_background("Cloud-Datenbank sichern", _do_backup)
+            def _upd_ui() -> bool:
+                if hasattr(self, "d1_last_backup_row"):
+                    self.d1_last_backup_row.set_subtitle(
+                        GLib.markup_escape_text(f"{out_path.name} · {meta} (geschützt gespeichert)")
+                    )
+                    self.d1_last_backup_row.set_visible(True)
+                return False
+
+            GLib.idle_add(_upd_ui)
+            return True, f"Sicherung gespeichert: {out_path.name} ({meta})"
+
+        self._run_background(
+            "Cloud-Datenbank sichern",
+            _do_backup,
+            success_toast_action=("Ordner öffnen", lambda d=bkp_dir: self._open_path_in_file_manager(d)),
+        )
 
     def _on_query_d1_status(self, _btn: Gtk.Button) -> None:
         self.log_toggle_btn.set_active(True)
         repo_dir = self.repo_dir_row.get_text().strip()
         db_name = self.db_name_row.get_text().strip()
-        sql = "SELECT (SELECT COUNT(*) FROM media_catalog) AS filme_serien, (SELECT COUNT(*) FROM media_sources) AS quellen, catalog_revision_id FROM system_meta WHERE id = 1"
-        self._run_background(
-            "Einträge zählen",
-            lambda: (
-                lambda r: (r[0] == 0, "Status im Protokoll angezeigt." if r[0] == 0 else "Abfrage fehlgeschlagen.")
-            )(self._exec_sync_host(["npx", "-y", "wrangler", "d1", "execute", db_name, "--remote", "--json", "--command", sql], repo_dir)),
-        )
+
+        def task() -> Tuple[bool, str]:
+            now_ms = int(time.time() * 1000)
+            sql_full = (
+                "SELECT "
+                "(SELECT catalog_revision_id FROM system_meta WHERE id = 1) AS rev, "
+                "(SELECT current_key_version FROM system_meta WHERE id = 1) AS kv, "
+                "(SELECT COUNT(*) FROM media_catalog WHERE is_deleted = 0) AS catalog_cnt, "
+                "(SELECT COUNT(*) FROM media_sources WHERE is_deleted = 0) AS sources_cnt, "
+                "(SELECT COUNT(*) FROM allowed_users WHERE status = 'active') AS users_cnt, "
+                "(SELECT COUNT(*) FROM user_devices WHERE revoked_at IS NULL) AS devices_cnt, "
+                "(SELECT COUNT(*) FROM key_envelopes WHERE status = 'active') AS env_cnt, "
+                "(SELECT COUNT(*) FROM storage_channels) AS ch_total, "
+                "(SELECT COUNT(*) FROM storage_channels WHERE is_active = 1) AS ch_active, "
+                "(SELECT COUNT(*) FROM delivery_bots) AS bots_total, "
+                f"(SELECT COUNT(*) FROM delivery_bots WHERE is_active = 1 AND (flood_until IS NULL OR flood_until <= {now_ms})) AS bots_active, "
+                f"(SELECT COUNT(*) FROM delivery_bots WHERE is_active = 1 AND flood_until > {now_ms}) AS bots_flood;"
+            )
+            rc, out = self._exec_sync_host(
+                ["npx", "-y", "wrangler", "d1", "execute", db_name, "--remote", "--json", "--command", sql_full],
+                repo_dir,
+            )
+            if (rc != 0 or "[" not in out) and "no such table" in out.lower():
+                sql_compat = (
+                    "SELECT "
+                    "(SELECT catalog_revision_id FROM system_meta WHERE id = 1) AS rev, "
+                    "(SELECT current_key_version FROM system_meta WHERE id = 1) AS kv, "
+                    "(SELECT COUNT(*) FROM media_catalog WHERE is_deleted = 0) AS catalog_cnt, "
+                    "(SELECT COUNT(*) FROM media_sources WHERE is_deleted = 0) AS sources_cnt, "
+                    "(SELECT COUNT(*) FROM allowed_users WHERE status = 'active') AS users_cnt, "
+                    "(SELECT COUNT(*) FROM user_devices WHERE revoked_at IS NULL) AS devices_cnt, "
+                    "(SELECT COUNT(*) FROM key_envelopes WHERE status = 'active') AS env_cnt, "
+                    "(SELECT COUNT(*) FROM storage_channels) AS ch_total, "
+                    "(SELECT COUNT(*) FROM storage_channels WHERE is_active = 1) AS ch_active;"
+                )
+                rc, out = self._exec_sync_host(
+                    ["npx", "-y", "wrangler", "d1", "execute", db_name, "--remote", "--json", "--command", sql_compat],
+                    repo_dir,
+                )
+            if rc != 0 or "[" not in out:
+                err_txt = translate_teleport_cli_error(out, "D1-Statusabfrage fehlgeschlagen.")
+                self._last_d1_stats = {"status": "error", "error": err_txt}
+                GLib.idle_add(self._refresh_start_live_ampel)
+                return False, err_txt
+            try:
+                arr = extract_json_array_from_output(out)
+                row = (arr[0].get("results") or [{}])[0]
+                size_bytes = int((arr[0].get("meta") or {}).get("size_after") or 0)
+                stats = {
+                    "status": "ok",
+                    "catalog_loaded": True,
+                    "bots_loaded": True,
+                    "rev": int(row.get("rev") or 0),
+                    "kv": max(1, int(row.get("kv") or 1)),
+                    "catalog_cnt": int(row.get("catalog_cnt") or 0),
+                    "sources_cnt": int(row.get("sources_cnt") or 0),
+                    "users_cnt": int(row.get("users_cnt") or 0),
+                    "devices_cnt": int(row.get("devices_cnt") or 0),
+                    "env_cnt": int(row.get("env_cnt") or 0),
+                    "ch_total": int(row.get("ch_total") or 0),
+                    "ch_active": int(row.get("ch_active") or 0),
+                    "bots_total": int(row.get("bots_total") or 0),
+                    "bots_active": int(row.get("bots_active") or 0),
+                    "bots_flood": int(row.get("bots_flood") or 0),
+                    "size_bytes": size_bytes,
+                }
+                self._last_d1_stats = stats
+
+                def _apply_stats() -> bool:
+                    self._mirror_d1_rev_kv_to_import_rows(stats["rev"], stats["kv"])
+                    self._apply_d1_stats_to_admin_rows(stats)
+                    self._refresh_start_live_ampel()
+                    return False
+
+                GLib.idle_add(_apply_stats)
+                summary = (
+                    f"{stats['catalog_cnt']:,} Titel · {stats['sources_cnt']:,} Quellen · "
+                    f"Rev #{stats['rev']:,} · {stats['ch_active']}/{stats['ch_total']} Kanäle"
+                ).replace(",", ".")
+                return True, f"D1-Status geladen: {summary}"
+            except Exception as exc:
+                return False, f"D1-Antwort konnte nicht gelesen werden ({exc})."
+
+        self._run_background("Einträge zählen", task)
 
     def _on_check_health(self, _btn: Gtk.Button) -> None:
         base_url = self.worker_url_row.get_text().strip().rstrip("/")
         if not base_url.startswith("https://"):
-            self.show_toast("Adresse muss mit https:// beginnen.")
+            self.show_toast(
+                "Server-Adresse muss mit https:// beginnen.",
+                timeout=6,
+                button_label="Server & Bot öffnen",
+                on_button_clicked=lambda: self._go_to_step("cloudflare"),
+            )
             return
         self.log_toggle_btn.set_active(True)
-        secrets_file = Path(self.vault_dir_row.get_text().strip()) / "cloudflare-worker-secrets.json"
-        health_secret = ""
-        try:
-            if secrets_file.is_file():
-                health_secret = str(json.loads(secrets_file.read_text(encoding="utf-8")).get("HEALTH_SECRET", "")).strip()
-        except Exception:
-            pass
+        vault_dir = self.vault_dir_row.get_text().strip()
 
         def task() -> Tuple[bool, str]:
-            hdrs: Dict[str, str] = {"User-Agent": "TelePort-Setup-Studio/1.0", "Accept": "application/json"}
-            if health_secret:
-                hdrs["X-Health-Secret"] = health_secret
-            req = urllib.request.Request(f"{base_url}/health", headers=hdrs)
-            try:
-                with urllib.request.urlopen(req, timeout=10) as resp:
-                    body = resp.read().decode("utf-8", "replace").strip()
-                    self.append_log(f"Server-/Datenbank-Test [{resp.status}]: {body[:400]}")
-                    if body.startswith("<"):
-                        return False, "HTTP 404 / HTML statt JSON — Worker-URL prüfen oder Schritt 2D (Deploy) ausführen."
-                    return True, "Dein TelePort-Server ist online & erreichbar (1 Request)!"
-            except urllib.error.HTTPError as he:
-                self.append_log(f"Server-Test Fehler [HTTP {he.code}]: {he}")
-                if he.code == 404:
-                    return False, "HTTP 404: Route /health nicht gefunden — Worker-URL prüfen oder neu deployen."
-                if he.code == 429:
-                    return False, "HTTP 429: Cloudflare Free-Tier-Limit / Rate-Limit erreicht — bitte kurz warten."
-                if he.code in (401, 403):
-                    return False, "HTTP 403: HEALTH_SECRET weicht ab — bitte in Schritt 2C Secrets abgleichen."
-                if he.code == 503:
-                    return False, "HTTP 503: Cloudflare D1 nicht verbunden oder überlastet."
-                return False, f"Server-Fehler (HTTP {he.code})."
-            except Exception as exc:
-                self.append_log(f"Server-Test fehlgeschlagen: {exc}")
-                return False, "TelePort-Server aktuell nicht erreichbar (Offline / DNS / Timeout)."
+            res = check_worker_health_live(vault_dir, base_url, timeout=10.0)
+            self._last_health_check_result = res
+            self._vault_check_clock_str = time.strftime("%H:%M:%S")
+            self.append_log(
+                f"Server-/Datenbank-Test [{res.get('http_code', 0)}]: status={res.get('status')} "
+                f"latenz={res.get('latency_ms')}ms d1={res.get('d1') or '-'}"
+            )
+            GLib.idle_add(self._refresh_start_live_ampel)
 
-        self._run_background("Verbindung testen", task)
+            st = str(res.get("status") or "")
+            lat_ms = res.get("latency_ms")
+            lat_txt = f"{int(lat_ms)} ms" if isinstance(lat_ms, (int, float)) else "?"
+            d1_state = str(res.get("d1") or "").strip().lower()
+            if res.get("ok"):
+                if d1_state == "ok":
+                    return True, f"Dein TelePort-Server ist online ({lat_txt}) & Datenbank erreichbar!"
+                if d1_state == "tier1":
+                    return True, f"Server erreichbar ({lat_txt}) — Tipp: Zugangsdaten unter „Einrichtung: Server & Bot“ senden für vollständige Datenbank-Prüfung."
+                return True, f"Server erreichbar ({lat_txt}, Datenbank: {d1_state or 'ok'})."
+            if st == "not_found":
+                return False, "HTTP 404: Server-Prüfadresse nicht gefunden — Adresse unter „Einrichtung: Server & Bot“ prüfen oder neu veröffentlichen."
+            if st == "rate_limited":
+                return False, "HTTP 429: Cloudflare-Tageslimit erreicht — bitte kurz warten."
+            if st == "auth_mismatch":
+                return False, "HTTP 403: Prüf-Schlüssel weicht ab — bitte Zugangsdaten unter „Einrichtung: Server & Bot“ erneut senden."
+            if st == "d1_error":
+                return False, f"HTTP {res.get('http_code') or 503}: Cloud-Datenbank nicht verbunden oder überlastet ({d1_state or 'Fehler'})."
+            return False, "TelePort-Server aktuell nicht erreichbar (Offline, DNS oder Zeitüberschreitung — Adresse unter „Einrichtung: Server & Bot“ prüfen)."
+
+        self._run_background(
+            "Verbindung testen",
+            task,
+            error_toast_action=("Server & Bot öffnen", lambda: self._go_to_step("cloudflare")),
+        )
 
     def _on_bot_auto_setup(self, _btn: Gtk.Button) -> None:
         self.log_toggle_btn.set_active(True)
         repo_dir = self.repo_dir_row.get_text().strip()
         vault_dir = self.vault_dir_row.get_text().strip()
-        worker_url = self.worker_url_row.get_text().strip()
+        worker_url = self.worker_url_row.get_text().strip().rstrip("/")
         standby_csv = self.hydra_standby_row.get_text().strip()
         bot_tok = self.bot_token_row.get_text().strip()
         if not worker_url.startswith("https://"):
-            self.show_toast("Bitte zuerst in Schritt 2 oder 6 eine gültige https:// Server-Adresse eintragen.")
+            self.show_toast(
+                "Bitte zuerst unter „Einrichtung: Server & Bot“ eine gültige https:// Server-Adresse eintragen.",
+                timeout=6,
+                button_label="Server & Bot öffnen",
+                on_button_clicked=lambda: self._go_to_step("cloudflare"),
+            )
             return
 
         def task() -> Tuple[bool, str]:
             self._set_status("1/2: Verbinde Telegram-Webhook…", 0.35)
             env_extra = {"TP_SETUP_BOT_TOKEN": bot_tok} if bot_tok else None
-            rc_w, _ = self._exec_sync_host(
+            rc_w, out_w = self._exec_sync_host(
                 ["npx", "tsx", "scripts/admin-ops.ts", "set-webhook", "--worker-url", worker_url, "--vault-dir", vault_dir],
                 repo_dir,
                 env_extra,
             )
+            sec_local = load_vault_secrets_0600(vault_dir)
+            eff_tok = (bot_tok or sec_local.get("BOT_TOKEN") or sec_local.get("TELEGRAM_BOT_TOKEN") or "").strip()
             if rc_w != 0:
-                return False, "Webhook konnte nicht aktiviert werden (erst Cloudflare Schritt C & D ausführen)."
+                if eff_tok:
+                    self._last_telegram_webhook_result = check_telegram_webhook_live(eff_tok, worker_url, timeout=5.0)
+                else:
+                    self._last_telegram_webhook_result = {"status": "webhook_error", "ok": False, "last_error_message": "set-webhook fehlgeschlagen"}
+                GLib.idle_add(self._refresh_start_live_ampel)
+                return False, translate_teleport_cli_error(
+                    out_w, "Webhook konnte nicht aktiviert werden (zuerst Server & Bot fertig einrichten)."
+                )
 
-            self._set_status("2/2: Bot API 10.5 Schutzsperre & Hydra-Anker setzen…", 0.75)
+            self._set_status("2/2: Bot-Datenschutz & Ersatz-Adressen einrichten…", 0.75)
             argv = ["npx", "tsx", "scripts/admin-ops.ts", "bot-auto-setup", "--worker-url", worker_url, "--vault-dir", vault_dir]
             if standby_csv:
                 argv.extend(["--standby-urls", standby_csv])
-            rc_a, _ = self._exec_sync_host(argv, repo_dir, env_extra)
+            rc_a, out_a = self._exec_sync_host(argv, repo_dir, env_extra)
+            if eff_tok:
+                wh_live = check_telegram_webhook_live(eff_tok, worker_url, timeout=5.0)
+                if wh_live.get("status") != "skipped":
+                    self._last_telegram_webhook_result = wh_live
+                else:
+                    self._last_telegram_webhook_result = {
+                        "status": "ok",
+                        "ok": True,
+                        "expected_url": f"{worker_url}/webhook",
+                        "actual_url": f"{worker_url}/webhook",
+                    }
+            else:
+                self._last_telegram_webhook_result = {
+                    "status": "ok",
+                    "ok": True,
+                    "expected_url": f"{worker_url}/webhook",
+                    "actual_url": f"{worker_url}/webhook",
+                }
+            self._vault_check_clock_str = time.strftime("%H:%M:%S")
+            GLib.idle_add(self._refresh_start_live_ampel)
             if rc_a != 0:
-                return False, "Bot-Auto-Setup fehlgeschlagen (prüfe Bot-Token & Admin-Key)."
-            return True, "Bot ist per Bot API 10.5 abgesichert, Webhook aktiv & Hydra-Anker gespeichert!"
+                return False, translate_teleport_cli_error(
+                    out_a, "Bot-Einrichtung fehlgeschlagen (prüfe Bot-Token & Tresor-Schlüssel)."
+                )
+            return True, "Bot ist geschützt eingerichtet, Webhook aktiv & Ersatz-Adressen gespeichert!"
 
-        self._run_background("Bot automatisch einrichten (Bot API 10.5)", task)
+        self._run_background("Bot automatisch einrichten", task)
 
-    def _render_loaded_bots_ui(self, bots: List[dict]) -> bool:
+    def _on_adm_bot_mode_changed(self, *_args: object) -> None:
+        if not hasattr(self, "adm_bot_mode_row"):
+            return
+        idx = self.adm_bot_mode_row.get_selected()
+        mode = self.adm_bot_mode_codes[idx] if 0 <= idx < len(self.adm_bot_mode_codes) else "delivery"
+        is_peer = mode == "federated_peer"
+        if hasattr(self, "adm_bot_peer_origin_row"):
+            self.adm_bot_peer_origin_row.set_visible(is_peer)
+        if hasattr(self, "adm_bot_token_row"):
+            self.adm_bot_token_row.set_visible(not is_peer)
+
+    def _on_adm_bot_peer_origin_changed(self, row: Adw.EntryRow) -> None:
+        val = row.get_text().strip()
+        ok, tip = validate_https_url(val, required=False)
+        self._set_entry_validation_state(
+            row,
+            "neutral" if ok is None else ("success" if ok else "error"),
+            tip,
+        )
+
+    def _on_adm_bot_channels_changed(self, row: Adw.EntryRow) -> None:
+        raw = row.get_text().strip()
+        if not raw:
+            self._set_entry_validation_state(row, "neutral")
+            return
+        parts = [p.strip() for p in re.split(r"[\s,;]+", raw) if p.strip()]
+        invalid = [p for p in parts if not re.match(r"^-100\d{5,}$", p)]
+        if invalid:
+            self._set_entry_validation_state(
+                row,
+                "error",
+                f"Ungültige Kanal-ID(s): {', '.join(invalid[:3])} — Format muss -100… sein",
+            )
+        else:
+            self._set_entry_validation_state(
+                row,
+                "success",
+                f"{len(parts)} gültige Kanal-ID(s) (-100…)",
+            )
+
+    def _on_adm_bot_token_changed(self, row: Adw.PasswordEntryRow) -> None:
+        guard = getattr(self, "_sanitizing_widgets", None)
+        if guard and id(row) in guard:
+            return
+        raw = row.get_text()
+        extracted = extract_telegram_bot_token(raw)
+        if extracted and extracted != raw:
+            was_prose = len(raw.strip()) - len(extracted) > 4
+            self._replace_row_text_safe(row, extracted)
+            if was_prose:
+                self.show_toast("Zusatz-Bot-Token automatisch bereinigt!")
+            raw = extracted
+
+        old_tid = getattr(self, "_adm_bot_lookup_timer_id", None)
+        if old_tid is not None:
+            try:
+                GLib.source_remove(old_tid)
+            except Exception:
+                pass
+            self._adm_bot_lookup_timer_id = None
+
+        gen = int(getattr(self, "_adm_bot_lookup_gen", 0)) + 1
+        self._adm_bot_lookup_gen = gen
+        tok = raw.strip()
+
+        if not tok:
+            if hasattr(self, "adm_bot_token_status_pill"):
+                self.adm_bot_token_status_pill.set_visible(False)
+            self._set_entry_validation_state(row, "neutral", show_icon=False)
+            return
+
+        if not is_valid_telegram_bot_token(tok):
+            if hasattr(self, "adm_bot_token_status_pill"):
+                self._update_status_pill(self.adm_bot_token_status_pill, "Format prüfen", "tp-pill-revoked")
+                self.adm_bot_token_status_pill.set_visible(True)
+            self._set_entry_validation_state(
+                row, "error", "Bot-Token hat das Format 123456789:ABCdef…", show_icon=False
+            )
+            return
+
+        if hasattr(self, "adm_bot_token_status_pill"):
+            self._update_status_pill(self.adm_bot_token_status_pill, "Prüfe…", "tp-pill-neutral")
+            self.adm_bot_token_status_pill.set_visible(True)
+        self._set_entry_validation_state(row, "neutral", show_icon=False)
+
+        def _kick_lookup() -> bool:
+            self._adm_bot_lookup_timer_id = None
+            if int(getattr(self, "_adm_bot_lookup_gen", 0)) != gen:
+                return False
+
+            def _bg() -> None:
+                uname = fetch_telegram_bot_username(tok)
+
+                def _apply() -> bool:
+                    if int(getattr(self, "_adm_bot_lookup_gen", 0)) != gen:
+                        return False
+                    if uname:
+                        if hasattr(self, "adm_bot_token_status_pill"):
+                            self._update_status_pill(self.adm_bot_token_status_pill, f"✓ @{uname}", "tp-pill-active")
+                            self.adm_bot_token_status_pill.set_visible(True)
+                        self._set_entry_validation_state(
+                            self.adm_bot_token_row, "success", f"Bot @{uname} von Telegram bestätigt", show_icon=False
+                        )
+                        last_auto_u = str(getattr(self, "_adm_bot_last_auto_user", "") or "")
+                        last_auto_id = str(getattr(self, "_adm_bot_last_auto_id", "") or "")
+                        cur_u = self.adm_bot_user_row.get_text().strip()
+                        cur_id = self.adm_bot_id_row.get_text().strip()
+                        suggested_id = re.sub(r"[^a-zA-Z0-9_-]", "_", uname.lower()).strip("_-")[:32] or "bot_1"
+                        if not cur_u or cur_u == last_auto_u:
+                            self.adm_bot_user_row.set_text(uname)
+                            self._adm_bot_last_auto_user = uname
+                        if not cur_id or cur_id == last_auto_id:
+                            self.adm_bot_id_row.set_text(suggested_id)
+                            self._adm_bot_last_auto_id = suggested_id
+                    else:
+                        if hasattr(self, "adm_bot_token_status_pill"):
+                            self._update_status_pill(self.adm_bot_token_status_pill, "✗ Ungültig", "tp-pill-revoked")
+                            self.adm_bot_token_status_pill.set_visible(True)
+                        self._set_entry_validation_state(
+                            self.adm_bot_token_row,
+                            "error",
+                            "Telegram lehnt diesen Bot-Token ab (oder keine Internetverbindung)",
+                            show_icon=False,
+                        )
+                    return False
+
+                GLib.idle_add(_apply)
+
+            threading.Thread(target=_bg, daemon=True).start()
+            return False
+
+        self._adm_bot_lookup_timer_id = GLib.timeout_add(500, _kick_lookup)
+
+    def _render_loaded_bots_ui(self, bots: List[dict], expand: bool = True) -> bool:
         for old in self._adm_bot_rows:
             self.adm_bots_list_exp.remove(old)
         self._adm_bot_rows.clear()
         self.adm_bots_list_exp.set_subtitle(
-            GLib.markup_escape_text(f"{len(bots)} Bot(s) im Delivery-/Mesh-Pool")
+            GLib.markup_escape_text(f"{len(bots)} Bot(s) im Bot-Pool")
         )
+        mode_lbl_map = {
+            "delivery": "Zusatz-Bot",
+            "transfer": "Übertragungs-Bot",
+            "federated_peer": "Freundes-Bot",
+        }
         if not bots:
             r_empty = Adw.ActionRow(
                 title=GLib.markup_escape_text("Noch keine Zusatz-Bots im Pool"),
-                subtitle=GLib.markup_escape_text("Trage oben einen eigenen Zusatz-Bot oder Freundes-Bot (federated_peer) ein."),
+                subtitle=GLib.markup_escape_text("Trage oben einen eigenen Zusatz-Bot oder einen Freundes-Bot ein."),
             )
             self.adm_bots_list_exp.add_row(r_empty)
             self._adm_bot_rows.append(r_empty)
@@ -379,9 +750,9 @@ class OpsOfflineMixin:
                 mode = str(b.get("mode") or "delivery")
                 zone = str(b.get("zone") or "eu-central")
                 pill_txt, pill_cls = bot_status_pill_info(b, now_ms=now_ms)
-                sub = f"Modus: {mode} · Zone: {zone}"
+                sub = f"Aufgabe: {mode_lbl_map.get(mode, mode)} · Zone: {zone}"
                 if b.get("peer_origin"):
-                    sub += f" · Peer: {b.get('peer_origin')}"
+                    sub += f" · Freundes-Server: {b.get('peer_origin')}"
                 row = Adw.ActionRow(
                     title=GLib.markup_escape_text(f"@{uname} ({bid})"),
                     subtitle=GLib.markup_escape_text(sub),
@@ -396,17 +767,23 @@ class OpsOfflineMixin:
                 row.add_suffix(sfx)
                 self.adm_bots_list_exp.add_row(row)
                 self._adm_bot_rows.append(row)
-        self.adm_bots_list_exp.set_expanded(True)
+        if expand:
+            self.adm_bots_list_exp.set_expanded(True)
+        now_ms_b = int(time.time() * 1000)
+        bots_total = len(bots)
+        bots_active = sum(
+            1 for b in bots if int(b.get("is_active") or 0) == 1 and int(b.get("flood_until") or 0) <= now_ms_b
+        )
+        bots_flood = sum(
+            1 for b in bots if int(b.get("is_active") or 0) == 1 and int(b.get("flood_until") or 0) > now_ms_b
+        )
         if isinstance(self._last_d1_stats, dict) and self._last_d1_stats.get("status") == "ok":
-            now_ms_b = int(time.time() * 1000)
-            self._last_d1_stats["bots_total"] = len(bots)
-            self._last_d1_stats["bots_active"] = sum(
-                1 for b in bots if int(b.get("is_active") or 0) == 1 and int(b.get("flood_until") or 0) <= now_ms_b
-            )
-            self._last_d1_stats["bots_flood"] = sum(
-                1 for b in bots if int(b.get("is_active") or 0) == 1 and int(b.get("flood_until") or 0) > now_ms_b
-            )
-            self._refresh_start_live_ampel()
+            self._last_d1_stats["bots_total"] = bots_total
+            self._last_d1_stats["bots_active"] = bots_active
+            self._last_d1_stats["bots_flood"] = bots_flood
+            self._last_d1_stats["bots_loaded"] = True
+            self._apply_d1_stats_to_admin_rows(self._last_d1_stats)
+        self._refresh_start_live_ampel()
         return False
 
     def _on_admin_list_bots(self, _btn: Optional[Gtk.Button] = None) -> None:
@@ -420,7 +797,7 @@ class OpsOfflineMixin:
                 repo_dir,
             )
             if rc != 0:
-                return False, "Bot-Pool konnte nicht geladen werden."
+                return False, translate_teleport_cli_error(out, "Bot-Pool konnte nicht geladen werden.")
             parsed = extract_json_object_from_output(out)
             bots = parsed.get("bots") or []
             GLib.idle_add(self._render_loaded_bots_ui, bots)
@@ -432,14 +809,46 @@ class OpsOfflineMixin:
         bid = self.adm_bot_id_row.get_text().strip()
         uname = self.adm_bot_user_row.get_text().strip().lstrip("@")
         if not bid or not uname:
-            self.show_toast("Bitte Bot-ID und Telegram Bot-Namen ausfüllen.")
+            self.show_toast("Bitte Bot-Kurzname und Telegram Bot-Namen ausfüllen.")
             return
         idx = self.adm_bot_mode_row.get_selected()
         mode = self.adm_bot_mode_codes[idx] if 0 <= idx < len(self.adm_bot_mode_codes) else "delivery"
         zone = self.adm_bot_zone_row.get_text().strip() or "eu-central"
-        channels = self.adm_bot_channels_row.get_text().strip()
-        peer_origin = self.adm_bot_peer_origin_row.get_text().strip()
-        raw_tok = self.adm_bot_token_row.get_text().strip()
+        raw_channels = self.adm_bot_channels_row.get_text().strip()
+        peer_origin = self.adm_bot_peer_origin_row.get_text().strip() if mode == "federated_peer" else ""
+        raw_tok = self.adm_bot_token_row.get_text().strip() if mode != "federated_peer" else ""
+
+        if mode == "federated_peer":
+            ok_peer, tip_peer = validate_https_url(peer_origin, required=True)
+            if not ok_peer:
+                self._set_entry_validation_state(self.adm_bot_peer_origin_row, "error", tip_peer)
+                self.show_toast(f"Freundes-Server-Adresse ungültig: {tip_peer}")
+                return
+        elif raw_tok and not is_valid_telegram_bot_token(raw_tok):
+            self._set_entry_validation_state(
+                self.adm_bot_token_row, "error", "Bot-Token hat das Format 123456789:ABCdef…", show_icon=False
+            )
+            self.show_toast("Bot-Token ungültig — erwartetes Format: 123456789:ABCdef…")
+            return
+
+        channels = raw_channels
+        if raw_channels:
+            sanitized = sanitize_channel_ids_input(raw_channels)
+            if sanitized:
+                channels = sanitized
+                if sanitized != raw_channels:
+                    self.adm_bot_channels_row.set_text(sanitized)
+            parts = [p.strip() for p in re.split(r"[\s,;]+", channels) if p.strip()]
+            invalid_ch = [p for p in parts if not re.match(r"^-100\d{5,}$", p)]
+            if invalid_ch:
+                self._set_entry_validation_state(
+                    self.adm_bot_channels_row,
+                    "error",
+                    f"Ungültige Kanal-ID(s): {', '.join(invalid_ch[:3])} (erwartet: -100…)",
+                )
+                self.show_toast(f"Ungültige Kanal-ID(s) ({', '.join(invalid_ch[:3])}) — alle IDs müssen mit -100 beginnen.")
+                return
+            channels = ",".join(parts)
 
         repo_dir = self.repo_dir_row.get_text().strip()
         vault_dir = self.vault_dir_row.get_text().strip()
@@ -456,9 +865,11 @@ class OpsOfflineMixin:
             if peer_origin:
                 argv.extend(["--peer-origin", peer_origin])
             extra_env = {"TP_DELIVERY_BOT_TOKEN": raw_tok} if raw_tok else None
-            rc, _ = self._exec_sync_host(argv, repo_dir, extra_env)
+            rc, out = self._exec_sync_host(argv, repo_dir, extra_env)
             if rc != 0:
-                return False, "Bot konnte nicht gespeichert werden (evtl. 5-Bot-pro-Kanal-Limit erreicht)."
+                return False, translate_teleport_cli_error(
+                    out, "Bot konnte nicht gespeichert werden (evtl. 5-Bot-pro-Kanal-Limit erreicht)."
+                )
             if raw_tok:
                 GLib.idle_add(self.adm_bot_token_row.set_text, "")
             rc2, out2 = self._exec_sync_host(
@@ -470,7 +881,12 @@ class OpsOfflineMixin:
                     GLib.idle_add(self._render_loaded_bots_ui, extract_json_object_from_output(out2).get("bots") or [])
                 except Exception:
                     pass
-            return True, f"Bot @{uname} ({mode}) im Pool gespeichert!"
+            mode_de = {
+                "delivery": "Zusatz-Bot",
+                "transfer": "Übertragungs-Bot",
+                "federated_peer": "Freundes-Bot",
+            }.get(mode, mode)
+            return True, f"Bot @{uname} ({mode_de}) im Pool gespeichert!"
 
         self._run_background(f"Bot @{uname} speichern", task)
 
@@ -481,12 +897,12 @@ class OpsOfflineMixin:
 
         def _do() -> None:
             def task() -> Tuple[bool, str]:
-                rc, _ = self._exec_sync_host(
+                rc, out = self._exec_sync_host(
                     ["npx", "tsx", "scripts/admin-ops.ts", "delete-delivery-bot", "--worker-url", worker_url, "--vault-dir", vault_dir, "--bot-id", bot_id],
                     repo_dir,
                 )
                 if rc != 0:
-                    return False, "Bot konnte nicht entfernt werden."
+                    return False, translate_teleport_cli_error(out, "Bot konnte nicht entfernt werden.")
                 rc2, out2 = self._exec_sync_host(
                     ["npx", "tsx", "scripts/admin-ops.ts", "list-delivery-bots", "--worker-url", worker_url, "--vault-dir", vault_dir],
                     repo_dir,
@@ -513,7 +929,7 @@ class OpsOfflineMixin:
         pending_heal = sum(1 for j in rep_jobs if j.get("status") == "pending")
         self.adm_airlock_row.set_subtitle(
             GLib.markup_escape_text(
-                f"Airlock: {pending_air} warten auf Klon · {ready_air} bereit zum Abgleich · Selbstheilung: {pending_heal} offen"
+                f"Eingangs-Prüfung: {pending_air} warten auf Kopie · {ready_air} bereit zum Abgleich · Reparaturen: {pending_heal} offen"
             )
         )
         for old in self._adm_proposal_rows:
@@ -523,10 +939,11 @@ class OpsOfflineMixin:
         self.adm_proposals_exp.set_subtitle(
             GLib.markup_escape_text(f"{len(pending_props)} offen ({len(proposals)} gesamt)")
         )
+        role_de_map = {"admin": "Admin", "trusted": "Vertrauenswürdig", "member": "Mitglied"}
         if not proposals:
             empty_r = Adw.ActionRow(
-                title=GLib.markup_escape_text("Keine Mirror-Vorschläge vorhanden"),
-                subtitle=GLib.markup_escape_text("Sobald Freunde Mirrors oder Airlock-Treffer einreichen, erscheinen sie hier."),
+                title=GLib.markup_escape_text("Keine Vorschläge vorhanden"),
+                subtitle=GLib.markup_escape_text("Sobald Freunde neue Quellen oder Vorschläge einreichen, erscheinen sie hier."),
             )
             self.adm_proposals_exp.add_row(empty_r)
             self._adm_proposal_rows.append(empty_r)
@@ -536,10 +953,11 @@ class OpsOfflineMixin:
                 kind = str(p.get("kind") or "")
                 mid = str(p.get("media_id") or "")
                 pst = str(p.get("status") or "pending")
+                s_role = str(p.get("submitter_role") or "trusted")
                 pill_txt, pill_cls = proposal_status_pill_info(p)
                 row = Adw.ActionRow(
                     title=GLib.markup_escape_text(f"{mid} ({kind})"),
-                    subtitle=GLib.markup_escape_text(f"ID: {pid} · Rolle: {p.get('submitter_role') or 'trusted'}"),
+                    subtitle=GLib.markup_escape_text(f"ID: {pid} · Rolle: {role_de_map.get(s_role, s_role)}"),
                 )
                 bx = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6, valign=Gtk.Align.CENTER)
                 bx.append(self._make_status_pill(pill_txt, pill_cls))
@@ -568,31 +986,33 @@ class OpsOfflineMixin:
             rc2, out2 = self._exec_sync_host(["npx", "tsx", "scripts/admin-ops.ts", "list-proposals", "--worker-url", worker_url, "--vault-dir", vault_dir], repo_dir)
             rc3, out3 = self._exec_sync_host(["npx", "tsx", "scripts/admin-ops.ts", "replication-jobs", "--worker-url", worker_url, "--vault-dir", vault_dir], repo_dir)
             if rc1 != 0 or rc2 != 0 or rc3 != 0:
-                return False, "Community-Status konnte nicht vollständig geladen werden."
+                first_bad = out1 if rc1 != 0 else (out2 if rc2 != 0 else out3)
+                return False, translate_teleport_cli_error(first_bad, "Community-Status konnte nicht vollständig geladen werden.")
             items = extract_json_object_from_output(out1).get("items") or []
             props = extract_json_object_from_output(out2).get("proposals") or []
             jobs = extract_json_object_from_output(out3).get("jobs") or []
             GLib.idle_add(self._render_mesh_status_ui, items, props, jobs)
-            return True, f"Geladen: {len(items)} Airlock, {len(props)} Vorschläge, {len(jobs)} Heilungs-Jobs"
+            return True, f"Geladen: {len(items)} Eingänge, {len(props)} Vorschläge, {len(jobs)} Reparatur-Aufträge"
 
-        self._run_background("Community- & Heilungs-Status laden", task)
+        self._run_background("Eingänge & Reparaturen laden", task)
 
     def _on_admin_review_proposal(self, proposal_id: str, decision: str) -> None:
         repo_dir = self.repo_dir_row.get_text().strip()
         vault_dir = self.vault_dir_row.get_text().strip()
         worker_url = self.worker_url_row.get_text().strip()
+        dec_de = {"approved": "genehmigt", "rejected": "abgelehnt"}.get(decision, decision)
 
         def task() -> Tuple[bool, str]:
-            rc, _ = self._exec_sync_host(
+            rc, out = self._exec_sync_host(
                 ["npx", "tsx", "scripts/admin-ops.ts", "review-proposal", "--worker-url", worker_url, "--vault-dir", vault_dir, "--proposal-id", proposal_id, "--decision", decision],
                 repo_dir,
             )
             if rc != 0:
-                return False, "Bewertung fehlgeschlagen."
-            return True, f"Vorschlag {proposal_id} wurde auf „{decision}“ gesetzt!"
+                return False, translate_teleport_cli_error(out, "Bewertung fehlgeschlagen.")
+            return True, f"Vorschlag {proposal_id} wurde {dec_de}!"
 
         self._run_background(
-            f"Vorschlag {decision}",
+            f"Vorschlag {dec_de}",
             task,
             on_complete=lambda ok, _m: self._on_admin_load_mesh_status() if ok else None,
         )
@@ -602,11 +1022,20 @@ class OpsOfflineMixin:
         repo_dir = self.repo_dir_row.get_text().strip()
         vault_dir = self.vault_dir_row.get_text().strip()
         worker_url = self.worker_url_row.get_text().strip()
+
+        def task() -> Tuple[bool, str]:
+            rc, out = self._exec_sync_host(
+                ["npx", "tsx", "scripts/admin-ops.ts", "replication-step", "--force", "--worker-url", worker_url, "--vault-dir", vault_dir],
+                repo_dir,
+            )
+            if rc != 0:
+                return False, translate_teleport_cli_error(out, "Replikations-/Heilungs-Schritt fehlgeschlagen.")
+            return True, "1 Replikations-/Heilungs-Schritt ausgeführt — aktualisiere Status…"
+
         self._run_background(
             "Replikations-/Heilungs-Schritt ausführen",
-            lambda: (
-                lambda r: (r[0] == 0, "1 Replikations-/Heilungs-Schritt ausgeführt (Details im Log)." if r[0] == 0 else "Schritt fehlgeschlagen.")
-            )(self._exec_sync_host(["npx", "tsx", "scripts/admin-ops.ts", "replication-step", "--force", "--worker-url", worker_url, "--vault-dir", vault_dir], repo_dir)),
+            task,
+            on_complete=lambda ok, _m: self._on_admin_load_mesh_status() if ok else None,
         )
 
     def _on_save_beacon_config(self, _btn: Gtk.Button) -> None:
@@ -621,34 +1050,50 @@ class OpsOfflineMixin:
         repo_dir = self.repo_dir_row.get_text().strip()
         vault_dir = self.vault_dir_row.get_text().strip()
         worker_url = self.worker_url_row.get_text().strip()
-        self._run_background(
-            "Beacon-Kanal speichern",
-            lambda: (
-                lambda r: (r[0] == 0, f"Beacon-Kanal {bid} gespeichert!" if r[0] == 0 else "Speichern fehlgeschlagen.")
-            )(self._exec_sync_host(["npx", "tsx", "scripts/admin-ops.ts", "set-beacon-config", "--worker-url", worker_url, "--vault-dir", vault_dir, "--beacon-chat-id", bid], repo_dir)),
-        )
+
+        def task() -> Tuple[bool, str]:
+            rc, out = self._exec_sync_host(
+                ["npx", "tsx", "scripts/admin-ops.ts", "set-beacon-config", "--worker-url", worker_url, "--vault-dir", vault_dir, "--beacon-chat-id", bid],
+                repo_dir,
+            )
+            if rc != 0:
+                return False, translate_teleport_cli_error(out, "Beacon-Kanal konnte nicht gespeichert werden.")
+            return True, f"Beacon-Kanal {bid} gespeichert!"
+
+        self._run_background("Beacon-Kanal speichern", task)
 
     def _on_shamir_split(self, _btn: Gtk.Button) -> None:
         repo_dir = self.repo_dir_row.get_text().strip()
         vault_dir = self.vault_dir_row.get_text().strip()
         bkp_dir = Path(self.backup_dir_row.get_text().strip())
-        bkp_dir.mkdir(parents=True, exist_ok=True)
-        out_path = str(bkp_dir / f"shamir-2of3-{time.strftime('%Y%m%d-%H%M%S')}.txt")
+        self._ensure_private_dir_0700(bkp_dir)
+        out_path = bkp_dir / f"shamir-2of3-{time.strftime('%Y%m%d-%H%M%S')}.txt"
 
         def task() -> Tuple[bool, str]:
-            rc, _ = self._exec_sync_host(
-                ["npx", "tsx", "scripts/admin-ops.ts", "shamir-split", "--shares", "3", "--threshold", "2", "--vault-dir", vault_dir, "--out", out_path],
+            rc, out = self._exec_sync_host(
+                ["npx", "tsx", "scripts/admin-ops.ts", "shamir-split", "--shares", "3", "--threshold", "2", "--vault-dir", vault_dir, "--out", str(out_path)],
                 repo_dir,
             )
             if rc != 0:
-                return False, "Erzeugung der 2-aus-3 Codes fehlgeschlagen."
-            GLib.idle_add(self.shamir_out_row.set_subtitle, GLib.markup_escape_text(f"Gespeichert (chmod 0600): {out_path}"))
-            return True, f"3 Notfall-Codes (2-aus-3) erstellt unter {Path(out_path).name}!"
+                return False, translate_teleport_cli_error(out, "Erzeugung der 2-aus-3 Codes fehlgeschlagen.")
+            self._chmod_file_0600(out_path)
+            meta = self._format_file_meta(out_path)
+            GLib.idle_add(
+                self.shamir_out_row.set_subtitle,
+                GLib.markup_escape_text(f"{out_path.name} · {meta} (geschützt gespeichert)"),
+            )
+            return True, f"3 Notfall-Codes (2-aus-3) erstellt: {out_path.name} ({meta})"
 
-        self._run_background("Shamir 2-aus-3 Codes erzeugen", task)
+        self._run_background(
+            "2-aus-3-Notfall-Codes erzeugen",
+            task,
+            success_toast_action=("Ordner öffnen", lambda d=bkp_dir: self._open_path_in_file_manager(d)),
+        )
 
     def _on_shamir_recover(self, _btn: Gtk.Button) -> None:
-        dialog = Gtk.FileDialog(title="Datei mit mindestens 2 TPSHAMIR1-Codes wählen")
+        dialog = Gtk.FileDialog(title="Datei mit mindestens 2 Notfall-Codes wählen")
+        bkp_dir = Path(self.backup_dir_row.get_text().strip() or str(self.cfg.get("backup_dir") or ""))
+        self._configure_file_dialog_initial(dialog, bkp_dir, ("shamir-2of3-*.txt", "*.txt"))
 
         def _on_picked(dlg: Gtk.FileDialog, res: Gio.AsyncResult) -> None:
             try:
@@ -663,16 +1108,18 @@ class OpsOfflineMixin:
 
             def _do_rec() -> None:
                 def task() -> Tuple[bool, str]:
-                    rc, _ = self._exec_sync_host(
+                    rc, out = self._exec_sync_host(
                         ["npx", "tsx", "scripts/admin-ops.ts", "shamir-recover", "--shares-file", chosen, "--vault-dir", vault_dir],
                         repo_dir,
                     )
                     if rc != 0:
-                        return False, "Wiederherstellung fehlgeschlagen (mind. 2 gültige TPSHAMIR1-Zeilen nötig)."
+                        return False, translate_teleport_cli_error(
+                            out, "Wiederherstellung fehlgeschlagen (mind. 2 gültige 2-aus-3-Notfall-Codes nötig)."
+                        )
                     GLib.idle_add(self._refresh_autofill_status)
-                    return True, "Alle Root-Schlüssel aus den 2-aus-3 Codes wiederhergestellt!"
+                    return True, "Alle Tresor-Schlüssel aus den 2-aus-3-Notfall-Codes wiederhergestellt!"
 
-                self._run_background("Schlüssel aus Shamir-Codes retten", task)
+                self._run_background("Schlüssel aus Notfall-Codes retten", task)
 
             self._confirm_action(
                 "Tresor-Schlüssel aus Notfall-Codes wiederherstellen?",
@@ -688,17 +1135,41 @@ class OpsOfflineMixin:
         vault_dir = self.vault_dir_row.get_text().strip()
         worker_url = self.worker_url_row.get_text().strip()
         bkp_dir = Path(self.backup_dir_row.get_text().strip())
-        bkp_dir.mkdir(parents=True, exist_ok=True)
-        out_path = str(bkp_dir / f"d1-vault-export-{time.strftime('%Y%m%d-%H%M%S')}.json")
+        self._ensure_private_dir_0700(bkp_dir)
+        out_path = bkp_dir / f"d1-vault-export-{time.strftime('%Y%m%d-%H%M%S')}.json"
+
+        def task() -> Tuple[bool, str]:
+            rc, out = self._exec_sync_host(
+                ["npx", "tsx", "scripts/admin-ops.ts", "vault-export", "--worker-url", worker_url, "--vault-dir", vault_dir, "--out", str(out_path)],
+                repo_dir,
+            )
+            if rc != 0:
+                return False, translate_teleport_cli_error(out, "Cloud-Tresor-Export fehlgeschlagen.")
+            self._chmod_file_0600(out_path)
+            meta = self._format_file_meta(out_path)
+
+            def _upd() -> bool:
+                if hasattr(self, "vault_db_last_row"):
+                    self.vault_db_last_row.set_title(GLib.markup_escape_text("Letzte Komplett-Sicherung"))
+                    self.vault_db_last_row.set_subtitle(
+                        GLib.markup_escape_text(f"{out_path.name} · {meta} (geschützt gespeichert)")
+                    )
+                    self.vault_db_last_row.set_visible(True)
+                return False
+
+            GLib.idle_add(_upd)
+            return True, f"Cloud-Tresor gesichert: {out_path.name} ({meta})"
+
         self._run_background(
             "Cloud-Tresor sichern",
-            lambda: (
-                lambda r: (r[0] == 0, f"Cloud-Tresor gesichert: {Path(out_path).name}" if r[0] == 0 else "Export fehlgeschlagen.")
-            )(self._exec_sync_host(["npx", "tsx", "scripts/admin-ops.ts", "vault-export", "--worker-url", worker_url, "--vault-dir", vault_dir, "--out", out_path], repo_dir)),
+            task,
+            success_toast_action=("Ordner öffnen", lambda d=bkp_dir: self._open_path_in_file_manager(d)),
         )
 
     def _on_vault_restore(self, _btn: Gtk.Button) -> None:
         dialog = Gtk.FileDialog(title="Cloud-Tresor-Backup (d1-vault-export-*.json) wählen")
+        bkp_dir = Path(self.backup_dir_row.get_text().strip() or str(self.cfg.get("backup_dir") or ""))
+        self._configure_file_dialog_initial(dialog, bkp_dir, ("d1-vault-export-*.json", "*.json"))
 
         def _on_picked(dlg: Gtk.FileDialog, res: Gio.AsyncResult) -> None:
             try:
@@ -713,16 +1184,20 @@ class OpsOfflineMixin:
             worker_url = self.worker_url_row.get_text().strip()
 
             def _do_restore() -> None:
-                self._run_background(
-                    "Cloud-Tresor wiederherstellen",
-                    lambda: (
-                        lambda r: (r[0] == 0, "Cloud-Tresor sauber auf den Server eingespielt!" if r[0] == 0 else "Restore fehlgeschlagen.")
-                    )(self._exec_sync_host(["npx", "tsx", "scripts/admin-ops.ts", "vault-restore", "--worker-url", worker_url, "--vault-dir", vault_dir, "--in", chosen], repo_dir)),
-                )
+                def task() -> Tuple[bool, str]:
+                    rc, out = self._exec_sync_host(
+                        ["npx", "tsx", "scripts/admin-ops.ts", "vault-restore", "--worker-url", worker_url, "--vault-dir", vault_dir, "--in", chosen],
+                        repo_dir,
+                    )
+                    if rc != 0:
+                        return False, translate_teleport_cli_error(out, "Cloud-Tresor-Restore fehlgeschlagen.")
+                    return True, "Cloud-Tresor sauber auf den Server eingespielt!"
+
+                self._run_background("Cloud-Tresor wiederherstellen", task)
 
             self._confirm_action(
                 "Cloud-Tresor auf Server einspielen?",
-                f"Spielt {Path(chosen).name} in <=96-KB-Paketen ein (Fortschritt & Merkliste werden dank ON CONFLICT DO NOTHING nicht überschrieben).",
+                f"Spielt {Path(chosen).name} sicher in kleinen Paketen ein (bestehende Merklisten & Fortschritte bleiben erhalten).",
                 "Ja, einspielen",
                 _do_restore,
             )
@@ -734,13 +1209,35 @@ class OpsOfflineMixin:
         vault_dir = self.vault_dir_row.get_text().strip()
         worker_url = self.worker_url_row.get_text().strip()
         bkp_dir = Path(self.backup_dir_row.get_text().strip())
-        bkp_dir.mkdir(parents=True, exist_ok=True)
-        out_path = str(bkp_dir / "catalog.tpdb.bin")
+        self._ensure_private_dir_0700(bkp_dir)
+        out_path = bkp_dir / "catalog.tpdb.bin"
+
+        def task() -> Tuple[bool, str]:
+            rc, out = self._exec_sync_host(
+                ["npx", "tsx", "scripts/admin-ops.ts", "build-emergency-db", "--worker-url", worker_url, "--vault-dir", vault_dir, "--out", str(out_path)],
+                repo_dir,
+            )
+            if rc != 0:
+                return False, translate_teleport_cli_error(out, "Offline-Notfall-DB konnte nicht erzeugt werden.")
+            self._chmod_file_0600(out_path)
+            meta = self._format_file_meta(out_path)
+
+            def _upd() -> bool:
+                if hasattr(self, "vault_db_last_row"):
+                    self.vault_db_last_row.set_title(GLib.markup_escape_text("Letzte Offline-Notfall-DB"))
+                    self.vault_db_last_row.set_subtitle(
+                        GLib.markup_escape_text(f"{out_path.name} · {meta} (geschützt gespeichert)")
+                    )
+                    self.vault_db_last_row.set_visible(True)
+                return False
+
+            GLib.idle_add(_upd)
+            return True, f"Offline-Notfall-DB fertig: {out_path.name} ({meta})"
+
         self._run_background(
-            "Signierte Offline-Notfall-DB (catalog.tpdb.bin) bauen",
-            lambda: (
-                lambda r: (r[0] == 0, f"Offline-Notfall-DB fertig: {out_path}" if r[0] == 0 else "Erzeugung fehlgeschlagen.")
-            )(self._exec_sync_host(["npx", "tsx", "scripts/admin-ops.ts", "build-emergency-db", "--worker-url", worker_url, "--vault-dir", vault_dir, "--out", out_path], repo_dir)),
+            "Offline-Notfall-Datenbank bauen",
+            task,
+            success_toast_action=("Ordner öffnen", lambda d=bkp_dir: self._open_path_in_file_manager(d)),
         )
 
     def _on_run_smoke_test(self, _btn: Gtk.Button) -> None:
@@ -748,16 +1245,11 @@ class OpsOfflineMixin:
         vault_dir = self.vault_dir_row.get_text().strip()
         worker_url = self.worker_url_row.get_text().strip().rstrip("/")
         if not worker_url.startswith("https://"):
-            self.show_toast("Bitte zuerst in Schritt 2 eine gültige https:// Server-Adresse eintragen.")
+            self.show_toast("Bitte zuerst unter „Einrichtung: Server & Bot“ eine gültige https:// Server-Adresse eintragen.")
             return
         self.log_toggle_btn.set_active(True)
-        secrets_file = Path(vault_dir) / "cloudflare-worker-secrets.json"
-        health_secret = ""
-        try:
-            if secrets_file.is_file():
-                health_secret = str(json.loads(secrets_file.read_text(encoding="utf-8")).get("HEALTH_SECRET", "")).strip()
-        except Exception:
-            pass
+        sec_local = load_vault_secrets_0600(vault_dir)
+        health_secret = (sec_local.get("HEALTH_SECRET") or sec_local.get("TELEPORT_HEALTH_SECRET") or "").strip()
 
         def task() -> Tuple[bool, str]:
             extra_env = {"HEALTH_SECRET": health_secret} if health_secret else None
@@ -770,7 +1262,9 @@ class OpsOfflineMixin:
             fail_cnt = len(re.findall(r"^FAIL:", out, flags=re.MULTILINE))
             if rc == 0:
                 return True, f"Live-Smoke-Test bestanden ({pass_cnt} Checks OK)!"
-            return False, f"Live-Smoke-Test fehlgeschlagen ({pass_cnt} PASS, {fail_cnt} FAIL)."
+            return False, translate_teleport_cli_error(
+                out, f"Live-Smoke-Test fehlgeschlagen ({pass_cnt} PASS, {fail_cnt} FAIL)."
+            )
 
         self._run_background("Live-Smoke-Test", task)
 
@@ -804,7 +1298,7 @@ class OpsOfflineMixin:
                     err_txt = str(w.get("decrypt_error") or "Schlüssel-Version prüfen")
                     title_txt = f"Verschlüsselt ({wid})"
                     note_txt = f"Lokal nicht entschlüsselt: {err_txt}"
-                sub_parts = [p for p in [note_txt, f"ID: {wid}", f"Key v{w.get('key_version', 1)}"] if p]
+                sub_parts = [p for p in [note_txt, f"ID: {wid}", f"Schlüssel v{w.get('key_version', 1)}"] if p]
                 row = Adw.ActionRow(
                     title=GLib.markup_escape_text(title_txt),
                     subtitle=GLib.markup_escape_text(" · ".join(sub_parts)),
@@ -843,7 +1337,7 @@ class OpsOfflineMixin:
                 repo_dir,
             )
             if rc != 0:
-                return False, "Wunsch-Board konnte nicht geladen werden."
+                return False, translate_teleport_cli_error(out, "Wunsch-Board konnte nicht geladen werden.")
             wishes = extract_json_object_from_output(out).get("wishes") or []
             GLib.idle_add(self._render_loaded_wishes_ui, wishes)
             return True, f"{len(wishes)} Filmwunsch/Wünsche geladen!"
@@ -856,12 +1350,12 @@ class OpsOfflineMixin:
         worker_url = self.worker_url_row.get_text().strip()
 
         def task() -> Tuple[bool, str]:
-            rc, _ = self._exec_sync_host(
+            rc, out = self._exec_sync_host(
                 ["npx", "tsx", "scripts/admin-ops.ts", "set-wish-status", "--worker-url", worker_url, "--vault-dir", vault_dir, "--wish-id", wish_id, "--status", new_status],
                 repo_dir,
             )
             if rc != 0:
-                return False, "Wunsch-Status konnte nicht aktualisiert werden."
+                return False, translate_teleport_cli_error(out, "Wunsch-Status konnte nicht aktualisiert werden.")
             rc2, out2 = self._exec_sync_host(
                 ["npx", "tsx", "scripts/admin-ops.ts", "list-wishes", "--worker-url", worker_url, "--vault-dir", vault_dir],
                 repo_dir,
@@ -871,7 +1365,8 @@ class OpsOfflineMixin:
                     GLib.idle_add(self._render_loaded_wishes_ui, extract_json_object_from_output(out2).get("wishes") or [])
                 except Exception:
                     pass
-            return True, f"Wunsch {wish_id} → {new_status}"
+            st_de = {"fulfilled": "Erfüllt", "dismissed": "Abgelehnt", "open": "Offen"}.get(new_status, new_status)
+            return True, f"Wunsch {wish_id} → {st_de}"
 
         self._run_background("Wunsch-Status ändern", task)
 
@@ -926,7 +1421,7 @@ class OpsOfflineMixin:
                 repo_dir,
             )
             if rc != 0:
-                return False, "Gastpässe konnten nicht geladen werden."
+                return False, translate_teleport_cli_error(out, "Gastpässe konnten nicht geladen werden.")
             passes = extract_json_object_from_output(out).get("guest_passes") or []
             GLib.idle_add(self._render_loaded_guest_passes_ui, passes)
             return True, f"{len(passes)} Gastpass/Pässe geladen!"
@@ -940,12 +1435,12 @@ class OpsOfflineMixin:
 
         def _do() -> None:
             def task() -> Tuple[bool, str]:
-                rc, _ = self._exec_sync_host(
+                rc, out = self._exec_sync_host(
                     ["npx", "tsx", "scripts/admin-ops.ts", "revoke-guest-pass", "--worker-url", worker_url, "--vault-dir", vault_dir, "--pass-id", pass_id],
                     repo_dir,
                 )
                 if rc != 0:
-                    return False, "Gastpass-Widerruf fehlgeschlagen."
+                    return False, translate_teleport_cli_error(out, "Gastpass-Widerruf fehlgeschlagen.")
                 rc2, out2 = self._exec_sync_host(
                     ["npx", "tsx", "scripts/admin-ops.ts", "list-guest-passes", "--worker-url", worker_url, "--vault-dir", vault_dir],
                     repo_dir,
@@ -971,11 +1466,7 @@ class OpsOfflineMixin:
         return False
 
     def _refresh_offline_vault_summary_only(self) -> None:
-        DEFAULT_OFFLINE_VAULT_DIR.mkdir(parents=True, exist_ok=True)
-        try:
-            os.chmod(DEFAULT_OFFLINE_VAULT_DIR, 0o700)
-        except Exception:
-            pass
+        self._ensure_private_dir_0700(DEFAULT_OFFLINE_VAULT_DIR)
         usage = shutil.disk_usage(str(DEFAULT_OFFLINE_VAULT_DIR))
         free_gb = usage.free / (1024.0 ** 3)
         used_ratio = min(1.0, max(0.0, usage.used / float(usage.total or 1)))
@@ -992,13 +1483,15 @@ class OpsOfflineMixin:
         self.offline_space_row.set_subtitle(
             GLib.markup_escape_text(f"{len(src_dirs)} Titel ({used_mb:.1f} MB verschlüsselt) · {free_gb:.1f} GB frei · {brake_txt}")
         )
-        self.overview_antiban_row.set_subtitle("✅ Aktiv — 429-Auto-Pause (+20%), ≥3,5s Takt, Loop-Breaker &amp; Invite-RL")
-        lan_txt = f" · 📡 LAN {self._lan_bound_endpoint}" if self._lan_bound_endpoint else ""
+        self.overview_antiban_row.set_subtitle("✅ Aktiv — Automatische Sendepausen, gleichmäßiges Tempo &amp; Einladungs-Schutz")
+        with self._get_lan_state_lock():
+            bound_ep = self._lan_bound_endpoint
+        lan_txt = f" · 📡 LAN {bound_ep}" if bound_ep else ""
         self.overview_offline_row.set_subtitle(
             GLib.markup_escape_text(f"🧳 {len(src_dirs)} Titel ({used_mb:.1f} MB) · {free_gb:.1f} GB frei{lan_txt}")
         )
         self._sidebar_rows["offline"].set_subtitle(
-            GLib.markup_escape_text("📡 LAN aktiv" if self._lan_bound_endpoint else f"🧳 {len(src_dirs)} Titel")
+            GLib.markup_escape_text("📡 LAN aktiv" if bound_ep else f"🧳 {len(src_dirs)} Titel")
         )
 
     def _on_check_antiban_status(self, _btn: Gtk.Button) -> None:
@@ -1006,7 +1499,12 @@ class OpsOfflineMixin:
         vault_dir = self.vault_dir_row.get_text().strip()
         worker_url = self.worker_url_row.get_text().strip()
         if not worker_url.startswith("https://"):
-            self.show_toast("Bitte erst eine gültige Server-Adresse eintragen.")
+            self.show_toast(
+                "Bitte erst eine gültige Server-Adresse eintragen.",
+                timeout=6,
+                button_label="Server & Bot öffnen",
+                on_button_clicked=lambda: self._go_to_step("cloudflare"),
+            )
             return
 
         def task() -> Tuple[bool, str]:
@@ -1015,19 +1513,25 @@ class OpsOfflineMixin:
                 repo_dir,
             )
             if rc != 0:
-                return False, "Bot-Status konnte nicht abgerufen werden."
+                return False, translate_teleport_cli_error(out, "Bot-Status konnte nicht abgerufen werden.")
             bots = extract_json_object_from_output(out).get("bots") or []
             now_ms = int(time.time() * 1000)
             paused = [b for b in bots if int(b.get("flood_until") or 0) > now_ms]
             msg = (
-                f"⚠️ {len(paused)} von {len(bots)} Bots aktuell in automatischer 429-Schutzpause"
+                f"⚠️ {len(paused)} von {len(bots)} Bots aktuell in automatischer Sendepause"
                 if paused
-                else f"✅ Alle {len(bots)} Pool-Bots frei (0 aktive 429-Pausen, Anti-Ban aktiv)"
+                else f"✅ Alle {len(bots)} Pool-Bots frei (0 aktive Sendepausen, Kontoschutz aktiv)"
             )
-            GLib.idle_add(self.ab_live_status_row.set_subtitle, GLib.markup_escape_text(msg))
+
+            def _apply_ab() -> bool:
+                self.ab_live_status_row.set_subtitle(GLib.markup_escape_text(msg))
+                self._render_loaded_bots_ui(bots, expand=False)
+                return False
+
+            GLib.idle_add(_apply_ab)
             return True, msg
 
-        self._run_background("Anti-Ban & FloodWait-Check", task)
+        self._run_background("Sendepausen-Status prüfen", task)
 
     def _render_offline_vault_list(self) -> bool:
         self._refresh_offline_vault_summary_only()
@@ -1044,7 +1548,7 @@ class OpsOfflineMixin:
         if not src_dirs:
             r_empty = Adw.ActionRow(
                 title="Noch keine Offline-Titel auf diesem PC",
-                subtitle="Lege verschlüsselte .bin-Chunks unter ~/.local/share/teleport-setup/offline_vault/<sourceId>/ ab.",
+                subtitle="Lege verschlüsselte Film-Ordner im lokalen Offline-Speicher ab.",
             )
             self.offline_vault_list_exp.add_row(r_empty)
             self._offline_vault_rows.append(r_empty)
@@ -1073,18 +1577,13 @@ class OpsOfflineMixin:
         self.show_toast("Offline-Koffer aktualisiert.")
 
     def _on_open_offline_vault_dir(self, _btn: Gtk.Button) -> None:
-        DEFAULT_OFFLINE_VAULT_DIR.mkdir(parents=True, exist_ok=True)
-        try:
-            launcher = Gtk.UriLauncher.new(DEFAULT_OFFLINE_VAULT_DIR.resolve().as_uri())
-            launcher.launch(self, None, None)
-        except Exception:
-            try:
-                subprocess.Popen(["xdg-open", str(DEFAULT_OFFLINE_VAULT_DIR.resolve())])
-            except Exception as exc:
-                self.show_toast(f"Ordner konnte nicht geöffnet werden: {exc}")
+        self._open_path_in_file_manager(DEFAULT_OFFLINE_VAULT_DIR)
 
     def _on_import_offline_chunks(self, _btn: Gtk.Button) -> None:
         dialog = Gtk.FileDialog(title="Film-Ordner mit chunk_*.bin für PC-LAN-Beam wählen (Ordnername = source_id)")
+        raw_chunks = self.chunks_dir_row.get_text().strip() if hasattr(self, "chunks_dir_row") else str(self.cfg.get("chunks_dir") or "")
+        if raw_chunks:
+            self._configure_file_dialog_initial(dialog, Path(raw_chunks), newest_subdir_with_chunks=True)
         dialog.select_folder(self, None, self._on_import_offline_folder_selected)
 
     def _on_import_offline_folder_selected(self, dialog: Gtk.FileDialog, result: Gio.AsyncResult) -> None:
@@ -1107,22 +1606,21 @@ class OpsOfflineMixin:
             return
 
         def task() -> Tuple[bool, str]:
-            DEFAULT_OFFLINE_VAULT_DIR.mkdir(parents=True, exist_ok=True)
+            self._ensure_private_dir_0700(DEFAULT_OFFLINE_VAULT_DIR)
             needed = sum(c.stat().st_size for c in chunks)
             free_after = shutil.disk_usage(str(DEFAULT_OFFLINE_VAULT_DIR)).free - needed
             if free_after < OFFLINE_MIN_FREE_BYTES:
                 return False, "Zu wenig Speicherplatz (1-GB-StatFs-Notbremse verhindert Import)."
             dest_dir = DEFAULT_OFFLINE_VAULT_DIR / source_id
-            dest_dir.mkdir(parents=True, exist_ok=True)
-            os.chmod(dest_dir, 0o700)
+            self._ensure_private_dir_0700(dest_dir)
             for cf in chunks:
                 dst = dest_dir / cf.name
                 shutil.copy2(cf, dst)
-                os.chmod(dst, 0o600)
+                self._chmod_file_0600(dst)
             mf = src_dir / "manifest.json"
             if mf.is_file():
                 shutil.copy2(mf, dest_dir / "manifest.json")
-                os.chmod(dest_dir / "manifest.json", 0o600)
+                self._chmod_file_0600(dest_dir / "manifest.json")
             GLib.idle_add(self._render_offline_vault_list)
             return True, f"{len(chunks)} verschlüsselte Chunks für „{source_id}“ importiert!"
 
@@ -1149,11 +1647,45 @@ class OpsOfflineMixin:
             _do_del,
         )
 
+    def _prompt_delete_corrupt_offline_chunks(self, corrupt_files: List[Path]) -> bool:
+        if not corrupt_files:
+            return False
+        preview_names = [f"• {p.parent.name}/{p.name}" for p in corrupt_files[:10]]
+        if len(corrupt_files) > 10:
+            preview_names.append(f"… und {len(corrupt_files) - 10} weitere Datei(en)")
+        body = (
+            f"Es wurden {len(corrupt_files)} beschädigte Chunk-Datei(en) mit abweichender SHA-256-Prüfsumme erkannt:\n\n"
+            + "\n".join(preview_names)
+            + "\n\nSollen diese beschädigten Dateien jetzt gelöscht werden?"
+        )
+
+        def _do_delete_corrupt() -> None:
+            deleted = 0
+            for fp in corrupt_files:
+                try:
+                    fp.unlink(missing_ok=True)
+                    deleted += 1
+                    self.append_log(f"🗑️ Bestätigt gelöscht: {fp.parent.name}/{fp.name}")
+                except OSError as exc:
+                    self.append_log(f"Löschen fehlgeschlagen ({fp.name}): {exc}")
+            self._render_offline_vault_list()
+            self.show_toast(f"{deleted} beschädigte Chunk-Datei(en) entfernt.")
+
+        self._confirm_action(
+            f"{len(corrupt_files)} beschädigte Chunk-Datei(en) löschen?",
+            body,
+            "Ja, defekte Chunks löschen",
+            _do_delete_corrupt,
+        )
+        return False
+
     def _on_verify_offline_vault_sha256(self, _btn: Gtk.Button) -> None:
+        corrupt_files: List[Path] = []
+
         def task() -> Tuple[bool, str]:
-            DEFAULT_OFFLINE_VAULT_DIR.mkdir(parents=True, exist_ok=True)
+            self._ensure_private_dir_0700(DEFAULT_OFFLINE_VAULT_DIR)
             checked = 0
-            failed = 0
+            manifest_errors = 0
             no_manifest = 0
             for sd in DEFAULT_OFFLINE_VAULT_DIR.iterdir():
                 if not sd.is_dir() or not re.match(r"^[a-zA-Z0-9_-]{1,64}$", sd.name):
@@ -1180,24 +1712,67 @@ class OpsOfflineMixin:
                                 h.update(buf)
                         checked += 1
                         if not hmac.compare_digest(h.hexdigest().lower(), exp_sha):
-                            failed += 1
-                            cfile.unlink(missing_ok=True)
-                            self.append_log(f"⚠️ Korrupter Offline-Chunk entfernt: {sd.name}/chunk_{idx}.bin")
+                            corrupt_files.append(cfile)
+                            self.append_log(f"⚠️ Korrupter Offline-Chunk erkannt (noch nicht gelöscht): {sd.name}/chunk_{idx}.bin")
                 except Exception as exc:
                     self.append_log(f"Manifest-Fehler ({sd.name}): {exc}")
-                    failed += 1
+                    manifest_errors += 1
             GLib.idle_add(self._render_offline_vault_list)
-            if failed > 0:
-                return False, f"{failed} beschädigte(r) Chunk(s) erkannt & gelöscht ({checked} geprüft)."
+            if corrupt_files or manifest_errors > 0:
+                parts: List[str] = []
+                if corrupt_files:
+                    parts.append(f"{len(corrupt_files)} beschädigte(r) Chunk(s) erkannt")
+                if manifest_errors:
+                    parts.append(f"{manifest_errors} Manifest-Fehler")
+                return False, f"{' · '.join(parts)} ({checked} geprüft) — noch nichts gelöscht."
             return True, f"SHA-256 OK: {checked} Chunk(s) intakt (Titel ohne Manifest: {no_manifest})."
 
-        self._run_background("Offline-Koffer SHA-256 prüfen", task)
+        def _after_verify(_ok: bool, _msg: str) -> None:
+            if corrupt_files:
+                self._prompt_delete_corrupt_offline_chunks(list(corrupt_files))
+
+        self._run_background("Offline-Koffer SHA-256 prüfen", task, on_complete=_after_verify)
+
+    def _clear_lan_qr_widget(self) -> None:
+        if hasattr(self, "lan_qr_box"):
+            child = self.lan_qr_box.get_first_child()
+            while child is not None:
+                nxt = child.get_next_sibling()
+                self.lan_qr_box.remove(child)
+                child = nxt
+        if hasattr(self, "lan_qr_display_row"):
+            self.lan_qr_display_row.set_visible(False)
+
+    def _show_lan_qr_widget(self, endpoint: str) -> None:
+        self._clear_lan_qr_widget()
+        if not endpoint or not hasattr(self, "lan_qr_box"):
+            return
+        qr_widget = self._build_qr_widget(endpoint, size_px=196) if hasattr(self, "_build_qr_widget") else None
+        if qr_widget is not None:
+            self.lan_qr_box.append(qr_widget)
+            if hasattr(self, "lan_qr_caption_lbl"):
+                self.lan_qr_caption_lbl.set_text(f"QR-Code scannen oder eintippen: {endpoint}")
+            if hasattr(self, "lan_qr_display_row"):
+                self.lan_qr_display_row.set_visible(True)
+
+    def _on_lan_port_changed(self, row: Adw.EntryRow) -> None:
+        raw = row.get_text().strip()
+        self.cfg["lan_beam_port"] = raw
+        save_config(self.cfg)
+        if not raw:
+            self._set_entry_validation_state(row, "neutral")
+            return
+        if raw.isdigit() and 1024 <= int(raw) <= 65535:
+            self._set_entry_validation_state(row, "success", f"Fester TCP-Port {raw} wird verwendet")
+        else:
+            self._set_entry_validation_state(row, "error", "Bitte freien Port zwischen 1024 und 65535 eingeben (oder leer lassen)")
 
     def _stop_lan_beam_internal(self) -> None:
         self._lan_stop_event.set()
-        sock = self._lan_server_socket
-        self._lan_server_socket = None
-        self._lan_bound_endpoint = ""
+        with self._get_lan_state_lock():
+            sock = self._lan_server_socket
+            self._lan_server_socket = None
+            self._lan_bound_endpoint = ""
         keys_lock = getattr(self, "_lan_keys_lock", None)
         if keys_lock is not None:
             with keys_lock:
@@ -1220,10 +1795,14 @@ class OpsOfflineMixin:
         else:
             rc, out = self._exec_sync_host(cmd, repo_dir)
         if rc != 0:
+            self._lan_last_key_reload_error = translate_teleport_cli_error(
+                out, "Konnte erlaubte Geräte-Schlüssel nicht laden."
+            )
             return None
         try:
             devs = extract_json_object_from_output(out).get("devices") or []
-        except Exception:
+        except Exception as exc:
+            self._lan_last_key_reload_error = f"Geräteliste konnte nicht gelesen werden ({exc})."
             return None
         allowed_keys = filter_active_lan_beam_keys(devs)
         excluded_cnt = max(0, len([d for d in devs if isinstance(d, dict) and d.get("device_id")]) - len(allowed_keys))
@@ -1243,13 +1822,16 @@ class OpsOfflineMixin:
             self.append_log(
                 f"PC-LAN-Beam: Geräte-Allowlist per TTL aktualisiert ({len(allowed_keys)} aktive(s) Gerät(e), {excluded_cnt} ausgeschlossen)."
             )
-            endpoint = self._lan_bound_endpoint
+            with self._get_lan_state_lock():
+                endpoint = self._lan_bound_endpoint
             if endpoint and not self._lan_stop_event.is_set():
-                def _upd_subtitle() -> bool:
-                    if not self._lan_stop_event.is_set() and self._lan_bound_endpoint:
+                def _upd_subtitle(ep: str = endpoint, cnt: int = len(allowed_keys)) -> bool:
+                    with self._get_lan_state_lock():
+                        cur_ep = self._lan_bound_endpoint
+                    if not self._lan_stop_event.is_set() and cur_ep == ep:
                         self.lan_beam_status_row.set_subtitle(
                             GLib.markup_escape_text(
-                                f"🟢 Aktiv auf {self._lan_bound_endpoint} ({len(allowed_keys)} Gerät(e) autorisiert, TPLAN1)"
+                                f"🟢 Aktiv auf {cur_ep} ({cnt} Gerät(e) berechtigt, verschlüsselt)"
                             )
                         )
                     return False
@@ -1292,18 +1874,31 @@ class OpsOfflineMixin:
             return self._lan_allowed_keys.get(dev_id)
 
     def _on_copy_lan_beam_addr(self, _btn: Gtk.Button) -> None:
-        if self._lan_bound_endpoint:
-            self._copy_text_to_clipboard(self._lan_bound_endpoint, "Heim-WLAN-Beam-Adresse kopiert!")
+        with self._get_lan_state_lock():
+            endpoint = self._lan_bound_endpoint
+        if endpoint:
+            self._copy_text_to_clipboard(endpoint, "Heim-WLAN-Beam-Adresse kopiert!")
 
     def _on_toggle_lan_beam(self, _btn: Gtk.Button) -> None:
-        if self._lan_server_socket is not None:
+        with self._get_lan_state_lock():
+            is_running = self._lan_server_socket is not None
+        if is_running:
             self._stop_lan_beam_internal()
             self.lan_toggle_btn.set_label("Starten")
             self.lan_copy_btn.set_sensitive(False)
             self.lan_beam_status_row.set_subtitle("⚪ Gestoppt")
+            self._clear_lan_qr_widget()
             self._refresh_offline_vault_summary_only()
             self.show_toast("Heim-WLAN-Beam gestoppt.")
             return
+
+        raw_port = self.lan_port_row.get_text().strip() if hasattr(self, "lan_port_row") else ""
+        bind_port = 0
+        if raw_port:
+            if not raw_port.isdigit() or not (1024 <= int(raw_port) <= 65535):
+                self.show_toast("Ungültiger fester Port — bitte 1024 bis 65535 eingeben oder Feld leer lassen.")
+                return
+            bind_port = int(raw_port)
 
         repo_dir = self.repo_dir_row.get_text().strip()
         vault_dir = self.vault_dir_row.get_text().strip()
@@ -1312,25 +1907,36 @@ class OpsOfflineMixin:
         def task() -> Tuple[bool, str]:
             lan_ip = find_local_lan_ipv4()
             if not lan_ip:
-                return False, "Keine private RFC1918 Heim-WLAN-IP (192.168.*/10.*) gefunden."
+                return False, "Keine lokale Heim-WLAN-Adresse (z. B. 192.168.x.x) gefunden."
             if not worker_url.startswith("https://"):
                 return False, "Bitte erst Server-Adresse (https://…) konfigurieren."
             self._lan_keys_refreshing = False
             allowed_keys = self._reload_lan_allowed_keys(repo_dir, vault_dir, worker_url, quiet=False)
             if allowed_keys is None:
-                return False, "Konnte erlaubte Geräte-Schlüssel nicht laden."
+                return False, str(getattr(self, "_lan_last_key_reload_error", "") or "Konnte erlaubte Geräte-Schlüssel nicht laden.")
             if not allowed_keys:
-                return False, "Keine aktiven, nicht gesperrten Geräte mit Ed25519-Key gefunden — erst Gerät koppeln!"
+                return False, "Keine aktiven gekoppelten Geräte gefunden — bitte zuerst ein Gerät koppeln!"
 
             self._lan_stop_event.clear()
             srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
             srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             srv.settimeout(1.0)
-            srv.bind((lan_ip, 0))
-            srv.listen(16)
-            self._lan_server_socket = srv
+            try:
+                srv.bind((lan_ip, bind_port))
+                srv.listen(16)
+            except OSError as bind_exc:
+                try:
+                    srv.close()
+                except Exception:
+                    pass
+                port_hint = f"Port {bind_port}" if bind_port else "automatischer Port"
+                return False, f"Heim-WLAN-Socket konnte nicht auf {lan_ip} ({port_hint}) gebunden werden: {bind_exc}"
+
             port = srv.getsockname()[1]
-            self._lan_bound_endpoint = f"{lan_ip}:{port}"
+            endpoint = f"{lan_ip}:{port}"
+            with self._get_lan_state_lock():
+                self._lan_server_socket = srv
+                self._lan_bound_endpoint = endpoint
             seen_nonces: Dict[str, int] = {}
             nonce_lock = threading.Lock()
             conn_sem = threading.BoundedSemaphore(_LAN_MAX_CONCURRENT_CLIENTS)
@@ -1395,17 +2001,18 @@ class OpsOfflineMixin:
             threading.Thread(target=_ttl_refresh_loop, daemon=True).start()
             threading.Thread(target=_serve_loop, daemon=True).start()
 
-            def _ui_up() -> bool:
+            def _ui_up(ep: str = endpoint, cnt: int = len(allowed_keys)) -> bool:
                 self.lan_toggle_btn.set_label("Stoppen")
                 self.lan_copy_btn.set_sensitive(True)
                 self.lan_beam_status_row.set_subtitle(
-                    GLib.markup_escape_text(f"🟢 Aktiv auf {self._lan_bound_endpoint} ({len(allowed_keys)} Gerät(e) autorisiert, TPLAN1)")
+                    GLib.markup_escape_text(f"🟢 Aktiv auf {ep} ({cnt} Gerät(e) berechtigt, verschlüsselt)")
                 )
+                self._show_lan_qr_widget(ep)
                 self._refresh_offline_vault_summary_only()
                 return False
 
             GLib.idle_add(_ui_up)
-            return True, f"Heim-WLAN-Beam aktiv auf {self._lan_bound_endpoint}!"
+            return True, f"Heim-WLAN-Beam aktiv auf {endpoint}!"
 
         self._run_background("Heim-WLAN-Beam starten", task)
 
@@ -1477,10 +2084,14 @@ class OpsOfflineMixin:
             conn.settimeout(5.0)
             line_bytes = b""
             while len(line_bytes) < 512:
-                ch = conn.recv(1)
-                if not ch or ch == b"\n":
+                chunk = conn.recv(512 - len(line_bytes))
+                if not chunk:
                     break
-                line_bytes += ch
+                nl_idx = chunk.find(b"\n")
+                if nl_idx != -1:
+                    line_bytes += chunk[:nl_idx]
+                    break
+                line_bytes += chunk
             parts = line_bytes.decode("utf-8", "strict").strip().split(":")
             if len(parts) != 9 or parts[0] != "TPLAN1":
                 self._lan_record_auth_failure(peer_ip, rate_lock, ip_fail_times)

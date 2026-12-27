@@ -19,6 +19,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { assembleWorkerFromModules } from '../scripts/build-worker.mjs';
 import { loadAppKeyringBundle, saveAppKeyringBundle } from '../scripts/admin-ops';
+import { computeZkSourceAllowlistHash } from '../scripts/import-catalog-bulk';
 import { buildCatalogAadV2 } from '../src/crypto/teleport-crypto';
 import {
   combineRecoverySecret2of2,
@@ -253,6 +254,7 @@ async function main() {
   let forceProtectContent400 = false;
   let forceBot0NoAdmin400 = false;
   let forceAllBotsNoAdmin400 = false;
+  let mockChatMemberHandler: ((chatId: string, userId: string) => { ok: boolean; result?: any; description?: string }) | null = null;
 
   const mockFetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     const urlStr = String(input);
@@ -262,6 +264,21 @@ async function main() {
     if (urlStr.includes('/getMe')) {
       const botName = urlStr.includes('POOL_BOT_1') ? 'PoolBotOne' : 'AuthMainBot';
       return new Response(JSON.stringify({ ok: true, result: { username: botName } }), { status: 200 });
+    }
+    if (urlStr.includes('/getChatMember')) {
+      const cid = String(parsedBody?.chat_id ?? '');
+      const uid = String(parsedBody?.user_id ?? '');
+      const resPayload = mockChatMemberHandler
+        ? mockChatMemberHandler(cid, uid)
+        : { ok: true, result: { status: 'member', is_member: true, can_send_messages: true } };
+      return new Response(JSON.stringify(resPayload), { status: resPayload.ok ? 200 : 400 });
+    }
+    if (urlStr.includes('/sendVideo') || urlStr.includes('/sendDocument')) {
+      nextDeliveredMsgId += 1;
+      return new Response(
+        JSON.stringify({ ok: true, result: { message_id: nextDeliveredMsgId } }),
+        { status: 200 }
+      );
     }
     if (urlStr.includes('/copyMessage')) {
       if (forceProtectContent400) {
@@ -315,6 +332,7 @@ async function main() {
     ensureSchema,
     tpV2RedeemInviteToken,
     getTeleportReadOnlyConfigCached,
+    evalInSandbox,
   } = loadWorkerFetch(mockFetch);
   const adminKp = await genEd25519();
 
@@ -367,6 +385,7 @@ async function main() {
       headers?: Record<string, string>;
       ip?: string;
       adminSign?: boolean;
+      envOverride?: Record<string, any>;
     } = {}
   ) => {
     const headers = new Headers(opts.headers || {});
@@ -391,7 +410,8 @@ async function main() {
       headers,
       body: opts.body !== undefined ? rawBody : undefined,
     });
-    const res = await workerFetch(req, env, ctx);
+    const effectiveEnv = opts.envOverride ? { ...env, ...opts.envOverride } : env;
+    const res = await workerFetch(req, effectiveEnv, ctx);
     const text = await res.text();
     let json: any = null;
     try {
@@ -3812,24 +3832,22 @@ async function main() {
       'User-Agent': 'Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36',
     };
 
-    // Browser-only Guest-Pass without numeric target chat -> 400 TELEGRAM_CHAT_TARGET_REQUIRED
+    // Guest-Pass (both browser-only AND combined with Telegram initData) MUST be strictly isolated (403 GUEST_PASS_FORBIDDEN)
     const gpBrowserOnlyRes = await callWorker('POST', '/api/tma/stream', {
       ip: '198.51.100.241',
       headers: { ...tmaBaseHeaders, 'X-Teleport-Session': p1GuestSession, 'X-Device-Id': 'dev_paket1_guest_01' },
       body: { fileId: `tg_export_${p1ChunkCh}_${p1ChunkMsgId}`, title: 'Paket1 Guest Movie' },
     });
-    assert.equal(gpBrowserOnlyRes.status, 400, `Expected 400, got ${gpBrowserOnlyRes.status}: ${gpBrowserOnlyRes.text}`);
-    assert.equal(gpBrowserOnlyRes.json.code, 'TELEGRAM_CHAT_TARGET_REQUIRED');
+    assert.equal(gpBrowserOnlyRes.status, 403, `Guest-Pass must receive 403 on /api/tma/stream (got ${gpBrowserOnlyRes.status}: ${gpBrowserOnlyRes.text})`);
+    assert.equal(gpBrowserOnlyRes.json.code, 'GUEST_PASS_FORBIDDEN');
 
-    // Guest-Pass opened inside Telegram (initData of a non-VIP Telegram user + X-Teleport-Session of active Guest-Pass)
-    // -> MUST be allowed (200) on BOTH /api/tma/stream (incl. active_stream_chunks!) and /api/tma/stream-batch
     const guestTgUserId = 900119900;
     const guestInitData = await buildSignedInitData(
       AUTH_BOT_TOKEN,
       { id: guestTgUserId, first_name: 'GuestViewer' },
       Math.floor(Date.now() / 1000)
     );
-    const gpStreamOk = await callWorker('POST', '/api/tma/stream', {
+    const gpStreamBlocked = await callWorker('POST', '/api/tma/stream', {
       ip: '198.51.100.242',
       headers: {
         ...tmaBaseHeaders,
@@ -3839,10 +3857,10 @@ async function main() {
       },
       body: { fileId: `tg_export_${p1ChunkCh}_${p1ChunkMsgId}`, title: 'Paket1 Chunk Delivery' },
     });
-    assert.equal(gpStreamOk.status, 200, `Active guest pass inside Telegram must be allowed to request Bot-Delivery (got ${gpStreamOk.status}: ${gpStreamOk.text})`);
-    assert.equal(gpStreamOk.json.ok, true);
+    assert.equal(gpStreamBlocked.status, 403, `Guest-Pass inside Telegram must be blocked with 403 on /api/tma/stream (got ${gpStreamBlocked.status}: ${gpStreamBlocked.text})`);
+    assert.equal(gpStreamBlocked.json.code, 'GUEST_PASS_FORBIDDEN');
 
-    const gpBatchOk = await callWorker('POST', '/api/tma/stream-batch', {
+    const gpBatchBlocked = await callWorker('POST', '/api/tma/stream-batch', {
       ip: '198.51.100.242',
       headers: {
         ...tmaBaseHeaders,
@@ -3854,8 +3872,55 @@ async function main() {
         items: [{ fileId: `tg_export_${p1ChunkCh}_${p1ChunkMsgId}`, title: 'Paket1 Batch Chunk' }],
       },
     });
-    assert.equal(gpBatchOk.status, 200, `Active guest pass inside Telegram must be allowed on /api/tma/stream-batch (got ${gpBatchOk.status}: ${gpBatchOk.text})`);
-    assert.equal(gpBatchOk.json.ok, true);
+    assert.equal(gpBatchBlocked.status, 403, `Guest-Pass inside Telegram must be blocked with 403 on /api/tma/stream-batch (got ${gpBatchBlocked.status}: ${gpBatchBlocked.text})`);
+    assert.equal(gpBatchBlocked.json.code, 'GUEST_PASS_FORBIDDEN');
+
+    // Active non-guest V1 member (host with active session + Telegram initData) MUST still succeed (200) on BOTH /api/tma/stream (incl. active_stream_chunks!) and /api/tma/stream-batch
+    const p1MemberInit = await buildSignedInitData(
+      AUTH_BOT_TOKEN,
+      { id: 777000111, first_name: 'Paket1Member' },
+      Math.floor(Date.now() / 1000)
+    );
+    const p1MemberPayloadB64 = bytesToB64u(
+      new TextEncoder().encode(
+        JSON.stringify({
+          user_hash: userHash,
+          device_id: phoneDeviceId,
+          role: 'member',
+          exp: p1Now + 3600_000,
+        })
+      )
+    );
+    const p1MemberSigB64 = bytesToB64u(await hmacSha256Bytes(SESSION_SECRET, `tp1s.${p1MemberPayloadB64}`));
+    const p1MemberSession = `tp1s.${p1MemberPayloadB64}.${p1MemberSigB64}`;
+
+    const memberStreamOk = await callWorker('POST', '/api/tma/stream', {
+      ip: '198.51.100.242',
+      headers: {
+        ...tmaBaseHeaders,
+        'X-Telegram-Init-Data': p1MemberInit,
+        'X-Teleport-Session': p1MemberSession,
+        'X-Device-Id': phoneDeviceId,
+      },
+      body: { fileId: `tg_export_${p1ChunkCh}_${p1ChunkMsgId}`, title: 'Paket1 Chunk Delivery' },
+    });
+    assert.equal(memberStreamOk.status, 200, `Active V1 member must be allowed to request active_stream_chunks Bot-Delivery (got ${memberStreamOk.status}: ${memberStreamOk.text})`);
+    assert.equal(memberStreamOk.json.ok, true);
+
+    const memberBatchOk = await callWorker('POST', '/api/tma/stream-batch', {
+      ip: '198.51.100.242',
+      headers: {
+        ...tmaBaseHeaders,
+        'X-Telegram-Init-Data': p1MemberInit,
+        'X-Teleport-Session': p1MemberSession,
+        'X-Device-Id': phoneDeviceId,
+      },
+      body: {
+        items: [{ fileId: `tg_export_${p1ChunkCh}_${p1ChunkMsgId}`, title: 'Paket1 Batch Chunk' }],
+      },
+    });
+    assert.equal(memberBatchOk.status, 200, `Active V1 member must be allowed on /api/tma/stream-batch (got ${memberBatchOk.status}: ${memberBatchOk.text})`);
+    assert.equal(memberBatchOk.json.ok, true);
 
     // Uninvited Telegram stranger WITHOUT VIP, WITHOUT catalog key, WITHOUT guest pass -> 403 on BOTH endpoints
     const strangerStream = await callWorker('POST', '/api/tma/stream', {
@@ -6280,7 +6345,7 @@ async function main() {
     assert.equal(hijackRes.status, 409, `Shared br_ link-telegram must be blocked (got ${hijackRes.status}: ${hijackRes.text})`);
     assert.equal(hijackRes.json.error, 'SHARED_PLACEHOLDER_ACCOUNT');
 
-    // 20.4 Prompt A: case-insensitive TG_EXPORT_ allowlist + parity slab 403 + isGuestPass 403 on privileged routes
+    // 20.4 Prompt A: case-insensitive TG_EXPORT_ allowlist + parity slab 403 + subtitles hardening + fail-closed D1 + ZK allowlist hash + group target hardening + complete Guest-Pass isolation
     const now20 = Date.now();
     const vipInit20 = await buildSignedInitData(
       AUTH_BOT_TOKEN,
@@ -6298,14 +6363,259 @@ async function main() {
       "INSERT OR REPLACE INTO slabs (slab_id, role, channel_id, bot_api_message_id, tdlib_message_id, byte_size, slab_root_hex, key_version, active_slots, stripe_id, stripe_pos, updated_at, created_at) VALUES ('a0b1c2d3e4f50123456789abcdef0099', 'parity', '-1002000000099', 88899, 93217357824, 201334784, ?, 1, 192, 'stripe_t20_p', 4, ?, ?)"
     ).run('b'.repeat(64), now20, now20);
     const ua20 = 'Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36';
+    const vipHdr20 = { Origin: 'https://teleport.example.com', 'User-Agent': ua20, 'X-Telegram-Init-Data': vipInit20 };
+
+    // (1) Case-insensitive TG_EXPORT_ parity slab -> 403 on BOTH /api/tma/stream AND /api/tma/stream-batch
     const parityUpperRes = await callWorker('POST', '/api/tma/stream', {
       ip: '198.51.100.249',
-      headers: { Origin: 'https://teleport.example.com', 'User-Agent': ua20, 'X-Telegram-Init-Data': vipInit20 },
+      headers: vipHdr20,
       body: { fileId: 'TG_EXPORT_-1002000000099_88899', title: 'Parity Bypass Attempt' },
     });
     assert.equal(parityUpperRes.status, 403, `Uppercase TG_EXPORT_ parity slab must return 403 (got ${parityUpperRes.status}: ${parityUpperRes.text})`);
     assert.equal(parityUpperRes.json.code, 'FORBIDDEN_STREAM_SOURCE');
 
+    const parityBatchUpperRes = await callWorker('POST', '/api/tma/stream-batch', {
+      ip: '198.51.100.249',
+      headers: vipHdr20,
+      body: { items: [{ fileId: 'Tg_Export_-1002000000099_88899', title: 'Parity Batch Bypass' }] },
+    });
+    assert.equal(parityBatchUpperRes.status, 403, `Mixed-case Tg_Export_ parity slab in batch must return 403 (got ${parityBatchUpperRes.status}: ${parityBatchUpperRes.text})`);
+    assert.equal(parityBatchUpperRes.json.code, 'FORBIDDEN_STREAM_SOURCE');
+
+    // (2) Subtitles hardening: non-admin main-bot body.subtitles[].file_id MUST be ignored
+    const movieRef20 = 'tg_export_-1002000000099_77701';
+    sqlite.prepare(
+      `INSERT OR REPLACE INTO movie_files (movie_id, telegram_file_id, telegram_unique_id, quality, file_size, raw_filename, subtitles_json, updated_at)
+       VALUES (99201, ?, 'uniq_99201', '1080p', 123456, 'SafeMovie.mkv', ?, ?)`
+    ).run(movieRef20, JSON.stringify([{ file_id: 'BQAC_TRUSTED_SUB_FROM_D1', file_name: 'de.srt' }]), now20);
+    const tgBeforeSub = telegramCalls.length;
+    const subInjectRes = await callWorker('POST', '/api/tma/stream', {
+      ip: '198.51.100.249',
+      headers: vipHdr20,
+      body: {
+        fileId: 'TG_EXPORT_-1002000000099_77701',
+        title: 'SafeMovie',
+        subtitles: [{ file_id: 'tg_export_-1009999999999_1337', file_name: 'evil.srt' }],
+      },
+    });
+    assert.equal(subInjectRes.status, 200, `Verified movie_files source must succeed (got ${subInjectRes.status}: ${subInjectRes.text})`);
+    const subCalls = telegramCalls.slice(tgBeforeSub);
+    assert.equal(
+      subCalls.some((c) => JSON.stringify(c.body || {}).includes('-1009999999999') || JSON.stringify(c.body || {}).includes('evil.srt')),
+      false,
+      'Non-admin body.subtitles[].file_id must NEVER be forwarded to Telegram'
+    );
+    assert.equal(
+      subCalls.some((c) => JSON.stringify(c.body || {}).includes('BQAC_TRUSTED_SUB_FROM_D1')),
+      true,
+      'Trusted D1 subtitles_json entry must be loaded and delivered for verified fileId'
+    );
+
+    // subtitleOnly with attacker body.subtitles on a movie without D1 subtitles -> 404 (no attacker subtitle delivered)
+    const vipInit20Sub = await buildSignedInitData(
+      AUTH_BOT_TOKEN,
+      { id: 900209903, first_name: 'VipPromptASub' },
+      Math.floor(now20 / 1000)
+    );
+    const vipUh20Sub = bytesToB64u(await hmacSha256Bytes(USER_ID_PEPPER, '900209903'));
+    sqlite.prepare(
+      "INSERT OR REPLACE INTO allowed_users (user_hash, role, status, is_vip, started_bots_mask, created_at, updated_at) VALUES (?, 'member', 'active', 1, 1, ?, ?)"
+    ).run(vipUh20Sub, now20, now20);
+    const vipHdr20Sub = { Origin: 'https://teleport.example.com', 'User-Agent': ua20, 'X-Telegram-Init-Data': vipInit20Sub };
+    const movieNoSubRef20 = 'tg_export_-1002000000099_77702';
+    sqlite.prepare(
+      `INSERT OR REPLACE INTO movie_files (movie_id, telegram_file_id, telegram_unique_id, quality, file_size, raw_filename, subtitles_json, updated_at)
+       VALUES (99202, ?, 'uniq_99202', '1080p', 123456, 'NoSubMovie.mkv', '[]', ?)`
+    ).run(movieNoSubRef20, now20);
+    const tgBeforeSubOnly = telegramCalls.length;
+    const subOnlyInjectRes = await callWorker('POST', '/api/tma/stream', {
+      ip: '198.51.100.249',
+      headers: vipHdr20Sub,
+      body: {
+        fileId: movieNoSubRef20,
+        title: 'NoSubMovie',
+        subtitleOnly: true,
+        subtitles: [{ file_id: 'BQAC_EVIL_SUB_ONLY', file_name: 'evil.srt' }],
+      },
+    });
+    assert.equal(subOnlyInjectRes.status, 404, `subtitleOnly with only untrusted body.subtitles must return 404 (got ${subOnlyInjectRes.status}: ${subOnlyInjectRes.text})`);
+    assert.equal(
+      telegramCalls.slice(tgBeforeSubOnly).some((c) => JSON.stringify(c.body || {}).includes('BQAC_EVIL_SUB_ONLY')),
+      false,
+      'subtitleOnly must NEVER deliver untrusted body.subtitles'
+    );
+
+    // (3) Fail-Closed (DB null -> 503) & opaque zk_source_allowlist HMAC hash & STORAGE_CHANNEL_IDS intersection
+    const vipNoDbInit20 = await buildSignedInitData(
+      AUTH_BOT_TOKEN,
+      { id: 900209904, first_name: 'VipNoDbGuard' },
+      Math.floor(now20 / 1000)
+    );
+    const vipNoDbUh20 = bytesToB64u(await hmacSha256Bytes(USER_ID_PEPPER, '900209904'));
+    sqlite.prepare(
+      "INSERT OR REPLACE INTO allowed_users (user_hash, role, status, is_vip, started_bots_mask, created_at, updated_at) VALUES (?, 'member', 'active', 1, 1, ?, ?)"
+    ).run(vipNoDbUh20, now20, now20);
+    sqlite.prepare(
+      "INSERT OR REPLACE INTO users (telegram_id, tg_username, first_name, is_admin, is_vip, created_at, last_seen_at) VALUES ('900209904', 'vip_nodb', 'VipNoDbGuard', 0, 1, ?, ?)"
+    ).run(now20, now20);
+    const vipBearer20 = await (async () => {
+      const r = await callWorker('POST', '/api/tma/auth/init', {
+        ip: '198.51.100.249',
+        headers: { Origin: 'https://teleport.example.com', 'User-Agent': ua20 },
+        body: { initData: vipNoDbInit20 },
+      });
+      assert.equal(r.status, 200);
+      return String(r.json.sessionToken || '');
+    })();
+    const vipBearerHdr20 = {
+      Origin: 'https://teleport.example.com',
+      'User-Agent': ua20,
+      Authorization: `Bearer ${vipBearer20}`,
+    };
+
+    const failClosedStream = await callWorker('POST', '/api/tma/stream', {
+      ip: '198.51.100.249',
+      headers: vipBearerHdr20,
+      body: { fileId: 'tg_export_-1002000000099_1111', title: 'No DB Stream' },
+      envOverride: { DB: null, MOVIE_DB: null },
+    });
+    assert.equal(failClosedStream.status, 503, `Missing D1 on /api/tma/stream tg_export_ must fail closed with 503 (got ${failClosedStream.status}: ${failClosedStream.text})`);
+    assert.equal(failClosedStream.json.code, 'D1_UNAVAILABLE');
+
+    const failClosedBatch = await callWorker('POST', '/api/tma/stream-batch', {
+      ip: '198.51.100.249',
+      headers: vipBearerHdr20,
+      body: { items: [{ fileId: 'tg_export_-1002000000099_1111', title: 'No DB Batch' }] },
+      envOverride: { DB: null, MOVIE_DB: null },
+    });
+    assert.equal(failClosedBatch.status, 503, `Missing D1 on /api/tma/stream-batch tg_export_ must fail closed with 503 (got ${failClosedBatch.status}: ${failClosedBatch.text})`);
+    assert.equal(failClosedBatch.json.code, 'D1_UNAVAILABLE');
+
+    // STORAGE_CHANNEL_IDS intersection: active storage_channels entry NOT in STORAGE_CHANNEL_IDS -> 403
+    const notInEnvAllow = await callWorker('POST', '/api/tma/stream', {
+      ip: '198.51.100.249',
+      headers: vipHdr20,
+      body: { fileId: 'tg_export_-1002000000099_4444', title: 'Not In STORAGE_CHANNEL_IDS' },
+      envOverride: { STORAGE_CHANNEL_IDS: '-1002000000088' },
+    });
+    assert.equal(notInEnvAllow.status, 403, `Active storage channel outside STORAGE_CHANNEL_IDS must return 403 (got ${notInEnvAllow.status}: ${notInEnvAllow.text})`);
+    assert.equal(notInEnvAllow.json.code, 'FORBIDDEN_STREAM_SOURCE');
+
+    // Opaque zk_source_allowlist HMAC hash: once populated for a channel, ONLY hashed source_refs succeed
+    const zkAllowedRef = 'tg_export_-1002000000099_1111';
+    const zkAllowedHash = computeZkSourceAllowlistHash(USER_ID_PEPPER, zkAllowedRef);
+    sqlite.prepare(
+      'INSERT OR REPLACE INTO zk_source_allowlist (ref_hash, channel_id, created_at) VALUES (?, ?, ?)'
+    ).run(zkAllowedHash, '-1002000000099', now20);
+
+    const zkHashedOk = await callWorker('POST', '/api/tma/stream', {
+      ip: '198.51.100.249',
+      headers: vipHdr20,
+      body: { fileId: 'TG_EXPORT_-1002000000099_1111', title: 'Hashed ZK Allowed' },
+    });
+    assert.equal(zkHashedOk.status, 200, `Exact HMAC-hashed ZK source must succeed (got ${zkHashedOk.status}: ${zkHashedOk.text})`);
+
+    const zkArbitraryBlocked = await callWorker('POST', '/api/tma/stream', {
+      ip: '198.51.100.249',
+      headers: vipHdr20,
+      body: { fileId: 'tg_export_-1002000000099_2222', title: 'Arbitrary Unhashed MsgId' },
+    });
+    assert.equal(zkArbitraryBlocked.status, 403, `Unhashed arbitrary msgId in zk_source_allowlist channel must return 403 (got ${zkArbitraryBlocked.status}: ${zkArbitraryBlocked.text})`);
+    assert.equal(zkArbitraryBlocked.json.code, 'FORBIDDEN_STREAM_SOURCE');
+
+    // (4) targetMode === "group": block internal channels + verify cached getChatMember permissions
+    sqlite.prepare("UPDATE system_meta SET beacon_chat_id = '-1002000000777' WHERE id = 1").run();
+    sqlite.prepare(
+      "INSERT OR REPLACE INTO history_index_channels (channel_id, role, label, enabled, updated_at) VALUES ('-1002000000666', 'probe_index', 'ProbeCh', 1, ?)"
+    ).run(now20);
+
+    for (const [label, blockedChatId, extraEnv] of [
+      ['storage_channels', '-1002000000099', {}],
+      ['storage_channels short alias', '-2000000099', {}],
+      ['AIRLOCK_CHAT_ID', '-1002000000555', { AIRLOCK_CHAT_ID: '-1002000000555' }],
+      ['history_index_channels', '-1002000000666', {}],
+      ['system_meta.beacon_chat_id', '-1002000000777', {}],
+      ['beacon short alias', '-2000000777', {}],
+    ] as Array<[string, string, Record<string, any>]>) {
+      const grpBlocked = await callWorker('POST', '/api/tma/stream', {
+        ip: '198.51.100.249',
+        headers: vipHdr20,
+        body: {
+          fileId: zkAllowedRef,
+          title: `Group Block ${label}`,
+          targetMode: 'group',
+          targetGroupChatId: blockedChatId,
+        },
+        envOverride: extraEnv,
+      });
+      assert.equal(grpBlocked.status, 403, `Group target ${label} (${blockedChatId}) must be blocked with 403 (got ${grpBlocked.status}: ${grpBlocked.text})`);
+      assert.equal(grpBlocked.json.code, 'FORBIDDEN_TARGET_CHAT');
+    }
+
+    // Group target with missing D1 -> 503 D1_UNAVAILABLE
+    const grpNoDb = await callWorker('POST', '/api/tma/stream', {
+      ip: '198.51.100.249',
+      headers: vipBearerHdr20,
+      body: {
+        fileId: 'BQAC_PLAIN_FILE_ID',
+        title: 'Group No DB',
+        targetMode: 'group',
+        targetGroupChatId: '-1003334445556',
+      },
+      envOverride: { DB: null, MOVIE_DB: null },
+    });
+    assert.equal(grpNoDb.status, 503, `Group target without D1 must fail closed with 503 (got ${grpNoDb.status}: ${grpNoDb.text})`);
+    assert.equal(grpNoDb.json.code, 'D1_UNAVAILABLE');
+
+    // Group target getChatMember permission enforcement + caching
+    try {
+      mockChatMemberHandler = () => ({ ok: true, result: { status: 'left' } });
+      const grpLeft = await callWorker('POST', '/api/tma/stream', {
+        ip: '198.51.100.249',
+        headers: vipHdr20,
+        body: { fileId: zkAllowedRef, title: 'Group Left', targetMode: 'group', targetGroupChatId: '-1003334445551' },
+      });
+      assert.equal(grpLeft.status, 403, `Non-member (left) must be rejected on group delivery (got ${grpLeft.status}: ${grpLeft.text})`);
+      assert.equal(grpLeft.json.code, 'FORBIDDEN_TARGET_CHAT');
+
+      mockChatMemberHandler = () => ({ ok: true, result: { status: 'restricted', is_member: true, can_send_messages: false } });
+      const grpRestricted = await callWorker('POST', '/api/tma/stream', {
+        ip: '198.51.100.249',
+        headers: vipHdr20,
+        body: { fileId: zkAllowedRef, title: 'Group Restricted', targetMode: 'group', targetGroupChatId: '-1003334445552' },
+      });
+      assert.equal(grpRestricted.status, 403, `Restricted user without send rights must be rejected (got ${grpRestricted.status}: ${grpRestricted.text})`);
+      assert.equal(grpRestricted.json.code, 'FORBIDDEN_TARGET_CHAT');
+
+      let memberLookups = 0;
+      mockChatMemberHandler = () => {
+        memberLookups += 1;
+        return { ok: true, result: { status: 'member', is_member: true } };
+      };
+      const grpOk1 = await callWorker('POST', '/api/tma/stream', {
+        ip: '198.51.100.249',
+        headers: vipHdr20,
+        body: { fileId: zkAllowedRef, title: 'Group Member 1', targetMode: 'group', targetGroupChatId: '-1003334445553' },
+      });
+      assert.equal(grpOk1.status, 200, `Verified group member must succeed (got ${grpOk1.status}: ${grpOk1.text})`);
+      assert.equal(memberLookups, 1, 'First group delivery must call getChatMember once');
+
+      const grpOk2 = await callWorker('POST', '/api/tma/stream-batch', {
+        ip: '198.51.100.249',
+        headers: vipHdr20,
+        body: {
+          items: [{ fileId: zkAllowedRef, title: 'Group Member Batch' }],
+          targetMode: 'group',
+          targetGroupChatId: '-1003334445553',
+        },
+      });
+      assert.equal(grpOk2.status, 200, `Second group delivery via batch must succeed (got ${grpOk2.status}: ${grpOk2.text})`);
+      assert.equal(memberLookups, 1, 'Second group delivery to same chat+user must reuse cached getChatMember result');
+    } finally {
+      mockChatMemberHandler = null;
+    }
+
+    // (5) Complete Guest-Pass isolation across ALL privileged TMA routes + hasCatalogAccess === false
     const gpTok20 = 'tpgp_item20_guest_guard_token_1234567890';
     sqlite.prepare(
       "INSERT OR REPLACE INTO guest_passes (pass_id, owner_user_hash, token_hash, device_id, label, wrapped_readonly_app_key_b64u, is_revoked, expires_at, created_at) VALUES ('gp_t20_01', ?, ?, '', 'Item20Guest', ?, 0, ?, ?)"
@@ -6321,23 +6631,36 @@ async function main() {
       'X-Teleport-Session': String(gpRed20.json.session_token),
       'X-Device-Id': 'dev_t20_guest_01',
     };
-    const gpTv = await callWorker('POST', '/api/tma/auth/tv-pair/approve', { headers: gpHdr20, body: { code: '123456' } });
-    assert.equal(gpTv.status, 403);
-    assert.equal(gpTv.json.code, 'GUEST_PASS_FORBIDDEN');
-    const gpRep = await callWorker('POST', '/api/tma/reports', { headers: gpHdr20, body: { reason: 'test' } });
-    assert.equal(gpRep.status, 403);
-    assert.equal(gpRep.json.code, 'GUEST_PASS_FORBIDDEN');
-    const gpAsq = await callWorker('GET', '/api/tma/anti-spam-queue', { headers: gpHdr20 });
-    assert.equal(gpAsq.status, 403);
-    assert.equal(gpAsq.json.code, 'GUEST_PASS_FORBIDDEN');
-    const gpSet = await callWorker('POST', '/api/tma/settings', {
-      headers: gpHdr20,
-      body: { action: 'save_delivery_config', deliveryConfig: { targetMode: 'dm' } },
-    });
-    assert.equal(gpSet.status, 403);
-    assert.equal(gpSet.json.code, 'GUEST_PASS_FORBIDDEN');
 
-    console.log('[PASS] 20. Post-Audit Fixes (Prompt A TG_EXPORT_ & parity & guest-pass 403, Club Card string-bool/idempotency, shared br_ hijack block)');
+    // Verify resolveTmaAuthContext sets isGuestPass=true and hasCatalogAccess=false
+    const resolveTmaAuthContextFn = evalInSandbox<(req: Request, envObj: Record<string, any>) => Promise<any>>(
+      'resolveTmaAuthContext'
+    );
+    const gpAuthCtx = await resolveTmaAuthContextFn(
+      new Request('https://teleport.example.com/api/tma/details?type=m&id=603', { headers: gpHdr20 }),
+      env
+    );
+    assert.equal(gpAuthCtx.isGuestPass, true, 'Guest-Pass must set isGuestPass=true in resolveTmaAuthContext');
+    assert.equal(gpAuthCtx.hasCatalogAccess, false, 'Guest-Pass must set hasCatalogAccess=false in resolveTmaAuthContext');
+
+    const gpChecks: Array<[string, string, unknown?]> = [
+      ['POST', '/api/tma/stream', { fileId: zkAllowedRef, title: 'Guest Blocked Stream' }],
+      ['POST', '/api/tma/stream-batch', { items: [{ fileId: zkAllowedRef, title: 'Guest Blocked Batch' }] }],
+      ['GET', '/api/tma/details?type=m&id=603'],
+      ['GET', '/api/tma/season?seriesId=1399&season=1'],
+      ['POST', '/api/tma/reports', { reason: 'test' }],
+      ['GET', '/api/tma/anti-spam-queue'],
+      ['GET', '/api/tma/settings'],
+      ['POST', '/api/tma/settings', { action: 'save_delivery_config', deliveryConfig: { targetMode: 'dm' } }],
+      ['POST', '/api/tma/auth/tv-pair/approve', { code: '123456' }],
+    ];
+    for (const [m, p, b] of gpChecks) {
+      const r = await callWorker(m, p, { headers: gpHdr20, body: b });
+      assert.equal(r.status, 403, `Guest-Pass must receive 403 on ${m} ${p} (got ${r.status}: ${r.text})`);
+      assert.equal(r.json.code, 'GUEST_PASS_FORBIDDEN', `Guest-Pass must receive GUEST_PASS_FORBIDDEN on ${m} ${p}`);
+    }
+
+    console.log('[PASS] 20. Post-Audit Fixes (TG_EXPORT_ CI guard, subtitles D1-only, fail-closed D1, ZK allowlist hash, group target hardening, complete Guest-Pass isolation, Club Card, shared br_ hijack block)');
   }
 
   console.log('\nALL TELEPORT V1.4-FINAL + K2–K6 WORKER-GUARDS & CHAOS TESTS PASSED');

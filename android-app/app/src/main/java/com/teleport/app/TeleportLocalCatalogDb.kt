@@ -1478,9 +1478,8 @@ class TeleportLocalCatalogDb(
         val totalEstimate = manifest.totalItems ?: manifest.chunks.sumOf { it.count }
         val snapEpoch = manifest.dbEpochId?.trim().orEmpty()
         val existingEpoch = getSyncMeta().dbEpochId.trim()
-        if (existingEpoch.isNotEmpty() && snapEpoch.isNotEmpty() && existingEpoch != snapEpoch) {
-            resetCatalogIfEpochChanged(snapEpoch)
-        }
+        val isEpochChange = existingEpoch.isNotEmpty() && snapEpoch.isNotEmpty() && existingEpoch != snapEpoch
+        var epochResetApplied = false
         var upsertedTotal = 0
 
         for (cIdx in 0 until totalChunks) {
@@ -1502,21 +1501,36 @@ class TeleportLocalCatalogDb(
                 return null
             }
 
-            val envB64u = if (rawBytes.isNotEmpty() && rawBytes[0] == TeleportCryptoV2.ENVELOPE_VERSION_V2) {
-                TeleportCryptoV2.encodeBase64Url(rawBytes)
-            } else {
-                String(rawBytes, Charsets.UTF_8).trim()
-            }
             val aadV2 = "v2|catalog_snapshot|part:${cIdx + 1}|$snapKv|$snapRev"
-            val decJson = TeleportCrypto.decryptGcmEnvelopeAuto(
-                envelopeB64u = envB64u,
-                masterKey = appKey,
-                aadV2 = aadV2,
-                aadV1 = aadV2,
-                bucketSize = 4096,
-                maxBytes = TeleportCrypto.INFLATE_MAX_SNAPSHOT_CHUNK_BYTES
-            )
+            val decJson = if (rawBytes.isNotEmpty() &&
+                (rawBytes[0] == TeleportCryptoV2.ENVELOPE_VERSION_V2 || rawBytes[0] == TeleportCrypto.ENVELOPE_VERSION_V1)
+            ) {
+                TeleportCrypto.decryptGcmEnvelopeAuto(
+                    envelopeBytes = rawBytes,
+                    masterKey = appKey,
+                    aadV2 = aadV2,
+                    aadV1 = aadV2,
+                    bucketSize = 4096,
+                    maxBytes = TeleportCrypto.INFLATE_MAX_SNAPSHOT_CHUNK_BYTES
+                )
+            } else {
+                val envB64u = String(rawBytes, Charsets.UTF_8).trim()
+                if (envB64u.isEmpty()) return null
+                TeleportCrypto.decryptGcmEnvelopeAuto(
+                    envelopeB64u = envB64u,
+                    masterKey = appKey,
+                    aadV2 = aadV2,
+                    aadV1 = aadV2,
+                    bucketSize = 4096,
+                    maxBytes = TeleportCrypto.INFLATE_MAX_SNAPSHOT_CHUNK_BYTES
+                )
+            }
             val itemsArr = JSONArray(decJson)
+            // Defer destructive epoch wipe until Chunk-0 has passed download, SHA-256, GCM decrypt, and JSON validation
+            if (isEpochChange && !epochResetApplied) {
+                resetCatalogIfEpochChanged(snapEpoch)
+                epochResetApplied = true
+            }
             upsertedTotal += commitSnapshotItemsBatch(itemsArr, snapRev, snapKv)
 
             val pct = (((cIdx + 1).toDouble() / totalChunks.toDouble()) * 95.0).toInt().coerceIn(5, 95)
@@ -1892,21 +1906,30 @@ class TeleportLocalCatalogDb(
                         expectedSha = expectedSha,
                         maxBytes = 24L * 1024L * 1024L
                     ) ?: return null
-                    val envB64u = if (rawBytes.isNotEmpty() && rawBytes[0] == TeleportCryptoV2.ENVELOPE_VERSION_V2) {
-                        TeleportCryptoV2.encodeBase64Url(rawBytes)
-                    } else {
-                        String(rawBytes, Charsets.UTF_8).trim()
-                    }
-                    if (envB64u.isEmpty()) return null
                     val aadV2 = "v2|catalog_snapshot|part:${pIdx + 1}|$snapKv|$snapRev"
-                    val decJson = TeleportCrypto.decryptGcmEnvelopeAuto(
-                        envelopeB64u = envB64u,
-                        masterKey = appKey,
-                        aadV2 = aadV2,
-                        aadV1 = aadV2,
-                        bucketSize = 4096,
-                        maxBytes = TeleportCrypto.INFLATE_MAX_SNAPSHOT_CHUNK_BYTES
-                    )
+                    val decJson = if (rawBytes.isNotEmpty() &&
+                        (rawBytes[0] == TeleportCryptoV2.ENVELOPE_VERSION_V2 || rawBytes[0] == TeleportCrypto.ENVELOPE_VERSION_V1)
+                    ) {
+                        TeleportCrypto.decryptGcmEnvelopeAuto(
+                            envelopeBytes = rawBytes,
+                            masterKey = appKey,
+                            aadV2 = aadV2,
+                            aadV1 = aadV2,
+                            bucketSize = 4096,
+                            maxBytes = TeleportCrypto.INFLATE_MAX_SNAPSHOT_CHUNK_BYTES
+                        )
+                    } else {
+                        val envB64u = String(rawBytes, Charsets.UTF_8).trim()
+                        if (envB64u.isEmpty()) return null
+                        TeleportCrypto.decryptGcmEnvelopeAuto(
+                            envelopeB64u = envB64u,
+                            masterKey = appKey,
+                            aadV2 = aadV2,
+                            aadV1 = aadV2,
+                            bucketSize = 4096,
+                            maxBytes = TeleportCrypto.INFLATE_MAX_SNAPSHOT_CHUNK_BYTES
+                        )
+                    }
                     // Structural JSON validation prior to epoch reset
                     JSONArray(decJson)
                     val stagedFile = File(stageDir, "part_$pIdx.json")
@@ -3007,7 +3030,7 @@ class TeleportLocalCatalogDb(
         }
 
         val root = itemObj ?: JSONObject().put("media_id", cleanId)
-        val episodesSourcesArr = JSONArray()
+        val entriesByKey = LinkedHashMap<Pair<Int, Int>, JSONObject>()
         val liveAppKeys = keystoreVault.getAllLiveAppKeys()
         try {
             db.query(
@@ -3046,30 +3069,78 @@ class TeleportLocalCatalogDb(
                         }
                     }
 
-                    val entry = JSONObject().apply {
-                        put("season", season)
-                        put("episode", episode)
-                        put("revision_id", revId)
-                        put("key_version", kv)
-                        put("updated_at", updatedAt)
-                        if (decJson.isNotEmpty()) {
-                            try {
-                                val parsed = JSONObject(decJson)
+                    var expandedPacked = false
+                    if (decJson.isNotEmpty()) {
+                        try {
+                            val parsed = JSONObject(decJson)
+                            val packedMap = parsed.optJSONObject("packed_episodes")
+                            if (packedMap != null && episode == 0 && packedMap.length() > 0) {
+                                val epNums = ArrayList<Int>(packedMap.length())
+                                val keysIter = packedMap.keys()
+                                while (keysIter.hasNext()) {
+                                    val k = keysIter.next()
+                                    val epNum = k.toIntOrNull()
+                                    if (epNum != null && epNum > 0) {
+                                        epNums.add(epNum)
+                                    }
+                                }
+                                epNums.sort()
+                                for (epNum in epNums) {
+                                    val rawEpSources = packedMap.optJSONArray(epNum.toString()) ?: JSONArray()
+                                    val packedEntry = JSONObject().apply {
+                                        put("season", season)
+                                        put("episode", epNum)
+                                        put("revision_id", revId)
+                                        put("key_version", kv)
+                                        put("updated_at", updatedAt)
+                                        put("sources", sanitizeSourcesForWebView(rawEpSources))
+                                    }
+                                    entriesByKey[season to epNum] = packedEntry
+                                    expandedPacked = true
+                                }
+                            }
+                            if (!expandedPacked) {
                                 val rawSources = parsed.optJSONArray("sources") ?: JSONArray()
-                                put("sources", sanitizeSourcesForWebView(rawSources))
-                            } catch (_e: Exception) {
+                                val entry = JSONObject().apply {
+                                    put("season", season)
+                                    put("episode", episode)
+                                    put("revision_id", revId)
+                                    put("key_version", kv)
+                                    put("updated_at", updatedAt)
+                                    put("sources", sanitizeSourcesForWebView(rawSources))
+                                }
+                                entriesByKey[season to episode] = entry
+                            }
+                        } catch (_e: Exception) {
+                            entriesByKey[season to episode] = JSONObject().apply {
+                                put("season", season)
+                                put("episode", episode)
+                                put("revision_id", revId)
+                                put("key_version", kv)
+                                put("updated_at", updatedAt)
                                 put("sources", JSONArray())
                             }
-                        } else {
+                        }
+                    } else {
+                        entriesByKey[season to episode] = JSONObject().apply {
+                            put("season", season)
+                            put("episode", episode)
+                            put("revision_id", revId)
+                            put("key_version", kv)
+                            put("updated_at", updatedAt)
                             put("sources", JSONArray())
                         }
                     }
-                    episodesSourcesArr.put(entry)
                 }
             }
         } finally {
             liveAppKeys.values.forEach { java.util.Arrays.fill(it, 0.toByte()) }
         }
+
+        val episodesSourcesArr = JSONArray()
+        entriesByKey.entries
+            .sortedWith(compareBy({ it.key.first }, { it.key.second }))
+            .forEach { (_, entry) -> episodesSourcesArr.put(entry) }
 
         root.put("ok", itemObj != null)
         root.put("episodes_sources", episodesSourcesArr)

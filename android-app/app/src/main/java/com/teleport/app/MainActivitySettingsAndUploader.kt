@@ -635,6 +635,17 @@ internal fun MainActivity.openNativeOptionsDialog() {
         dialog.dismiss()
         loadLocalOfflineShellGui(forceBuiltinOfflineGui = true)
     }
+    val updateCard = createActionCardButton(
+        emoji = "⬇️",
+        title = "App-Update prüfen & installieren",
+        subtitle = "Prüft deinen Server auf neue TelePort-APKs inkl. SHA-256- & Signatur-Verifikation",
+        badgeText = "v${BuildConfig.VERSION_NAME}",
+        primary = false
+    ) {
+        suppressFocusRestoreOnDismiss = true
+        dialog.dismiss()
+        openNativeAppUpdateDialog()
+    }
     val cacheCard = createActionCardButton(
         emoji = "🧹",
         title = "Bild- & Browser-Cache leeren",
@@ -651,6 +662,7 @@ internal fun MainActivity.openNativeOptionsDialog() {
     }
     container.addView(reloadCard, cardLp(0))
     container.addView(offlineGuiCard, cardLp(dp(8)))
+    container.addView(updateCard, cardLp(dp(8)))
     container.addView(cacheCard, cardLp(dp(8)))
 
     val closeBtn = createCinemaButton("Schließen", primary = false) {
@@ -669,6 +681,7 @@ internal fun MainActivity.openNativeOptionsDialog() {
             setupCard,
             reloadCard,
             offlineGuiCard,
+            updateCard,
             cacheCard,
             closeBtn
         )
@@ -692,6 +705,254 @@ internal fun MainActivity.openNativeOptionsDialog() {
         if (!isFinishing && !isDestroyed && dialog.isShowing) {
             subtitleView.text = "v${BuildConfig.VERSION_NAME} · $platformName · Katalog: ${formatCountDe(count)} Filme/Serien\nProfil: ${activeProfile.avatarEmoji} ${activeProfile.name} · Telegram (TDLib): ${if (tdReady) "Verbunden" else "Nicht angemeldet"}"
         }
+    }
+}
+
+internal fun MainActivity.openNativeAppUpdateDialog() {
+    rememberFocusBeforeNativeOverlay()
+    activeApkUpdateJob?.cancel()
+    val dialog = AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert).create()
+
+    val scroll = ScrollView(this).apply { isFillViewport = true }
+    val container = LinearLayout(this).apply {
+        orientation = LinearLayout.VERTICAL
+        background = GradientDrawable().apply {
+            setColor(Color.parseColor("#0F172A"))
+            cornerRadius = dp(16).toFloat()
+            setStroke(dp(1), Color.parseColor("#38BDF8"))
+        }
+        setPadding(dp(18), dp(16), dp(18), dp(16))
+    }
+    scroll.addView(container)
+
+    val validatedOrigin = resolveValidatedUpdateOrigin()
+    val titleView = TextView(this).apply {
+        text = "⬇️ TelePort App-Update"
+        setTextColor(Color.WHITE)
+        textSize = if (isTvPlatform()) 20f else 18f
+        typeface = Typeface.DEFAULT_BOLD
+    }
+    val metaView = TextView(this).apply {
+        text = "Installiert: v${BuildConfig.VERSION_NAME} (Build #${BuildConfig.VERSION_CODE}) · $platformName\nUpdate-Server: ${validatedOrigin ?: "Nicht konfiguriert (Offline-Modus)"}"
+        setTextColor(Color.parseColor("#94A3B8"))
+        textSize = 12.5f
+        setPadding(0, dp(4), 0, dp(10))
+    }
+    val statusView = TextView(this).apply {
+        text = if (validatedOrigin != null) {
+            "Prüfe $validatedOrigin/api/apk/version …"
+        } else {
+            "Kein HTTPS-Worker-Server konfiguriert. Bitte zuerst unter \"Server-Adresse & QR-Setup\" deine TelePort-URL eintragen (appassets.androidplatform.net wird für Updates blockiert)."
+        }
+        setTextColor(Color.parseColor("#E2E8F0"))
+        textSize = 13.5f
+        setPadding(dp(12), dp(10), dp(12), dp(10))
+        background = GradientDrawable().apply {
+            setColor(Color.parseColor("#1E293B"))
+            cornerRadius = dp(10).toFloat()
+        }
+    }
+    val progressBar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
+        max = 100
+        progress = 0
+        isIndeterminate = validatedOrigin != null
+        visibility = if (validatedOrigin != null) View.VISIBLE else View.GONE
+    }
+    container.addView(titleView)
+    container.addView(metaView)
+    container.addView(statusView)
+    container.addView(
+        progressBar,
+        LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+            topMargin = dp(10)
+        }
+    )
+
+    var latestCheckInfo: TeleportAppUpdater.UpdateCheckInfo? = null
+    var downloadInFlight = false
+
+    val installBtn = createCinemaButton("⬇️ Herunterladen & verifizieren", primary = true) { }
+    installBtn.visibility = View.GONE
+    val recheckBtn = createCinemaButton("🔄 Erneut prüfen", primary = false) { }
+    val closeBtn = createCinemaButton("Schließen", primary = false) {
+        activeApkUpdateJob?.cancel()
+        dialog.dismiss()
+    }
+
+    val btnLp = { topGap: Int ->
+        LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+            topMargin = topGap
+        }
+    }
+    container.addView(installBtn, btnLp(dp(12)))
+    container.addView(recheckBtn, btnLp(dp(8)))
+    container.addView(closeBtn, btnLp(dp(8)))
+
+    fun refreshFocusChain() {
+        val focusables = mutableListOf<View>()
+        if (installBtn.visibility == View.VISIBLE && installBtn.isEnabled) focusables.add(installBtn)
+        if (recheckBtn.visibility == View.VISIBLE && recheckBtn.isEnabled) focusables.add(recheckBtn)
+        focusables.add(closeBtn)
+        chainVerticalFocusOrder(focusables)
+    }
+
+    fun startCheck() {
+        val origin = resolveValidatedUpdateOrigin()
+        if (origin == null) {
+            progressBar.visibility = View.GONE
+            installBtn.visibility = View.GONE
+            statusView.text = "Kein öffentlicher HTTPS-Server konfiguriert. Im 0-Worker-Offline-Modus sind APK-Updates deaktiviert."
+            refreshFocusChain()
+            return
+        }
+        activeApkUpdateJob?.cancel()
+        downloadInFlight = false
+        installBtn.visibility = View.GONE
+        recheckBtn.isEnabled = false
+        progressBar.visibility = View.VISIBLE
+        progressBar.isIndeterminate = true
+        statusView.text = "Prüfe $origin/api/apk/version …"
+
+        activeApkUpdateJob = activityScope.launch {
+            val result = withContext(Dispatchers.IO) {
+                runCatching {
+                    TeleportAppUpdater.checkForUpdate(
+                        context = applicationContext,
+                        configuredServerOrigin = origin
+                    )
+                }
+            }
+            if (isFinishing || isDestroyed || !dialog.isShowing) return@launch
+            progressBar.visibility = View.GONE
+            recheckBtn.isEnabled = true
+
+            result.onSuccess { info ->
+                latestCheckInfo = info
+                if (!info.configured) {
+                    statusView.text = "Auf deinem Server ist noch kein APK-Download konfiguriert (APK_DOWNLOAD_URL / GITHUB_REPO fehlt)."
+                    installBtn.visibility = View.GONE
+                } else if (info.hasUpdate) {
+                    val codeLabel = info.remoteVersionCode?.let { " (Build #$it)" } ?: ""
+                    val shaLabel = if (info.expectedSha256Hex != null) {
+                        "SHA-256 vom Server bereitgestellt + Signatur-Zertifikat wird geprüft."
+                    } else {
+                        "Signatur-Zertifikat, Paketname & Build-Nummer werden strikt gegen die installierte App geprüft."
+                    }
+                    statusView.text = "Neue Version verfügbar: v${info.remoteVersionName}$codeLabel\n$shaLabel"
+                    installBtn.text = "⬇️ v${info.remoteVersionName} laden & installieren"
+                    installBtn.isEnabled = true
+                    installBtn.visibility = View.VISIBLE
+                    installBtn.requestFocus()
+                } else {
+                    val codeLabel = info.remoteVersionCode?.let { " (Build #$it)" } ?: ""
+                    statusView.text = "TelePort ist aktuell (Installiert: v${info.localVersionName}, Server: v${info.remoteVersionName}$codeLabel)."
+                    installBtn.text = "⬇️ Aktuelle APK erneut laden & prüfen"
+                    installBtn.isEnabled = true
+                    installBtn.visibility = View.VISIBLE
+                }
+                refreshFocusChain()
+            }.onFailure { err ->
+                installBtn.visibility = View.GONE
+                statusView.text = "Update-Prüfung fehlgeschlagen: ${err.localizedMessage ?: "Netzwerkfehler"}"
+                refreshFocusChain()
+            }
+        }
+    }
+
+    installBtn.setOnClickListener {
+        val info = latestCheckInfo ?: return@setOnClickListener
+        if (downloadInFlight) return@setOnClickListener
+        downloadInFlight = true
+        installBtn.isEnabled = false
+        recheckBtn.isEnabled = false
+        progressBar.visibility = View.VISIBLE
+        progressBar.isIndeterminate = true
+        statusView.text = "Lade APK über HTTPS von ${info.origin}${info.downloadPath} …"
+
+        activeApkUpdateJob?.cancel()
+        activeApkUpdateJob = activityScope.launch {
+            val outcome = withContext(Dispatchers.IO) {
+                runCatching {
+                    val dl = TeleportAppUpdater.downloadApkToCache(
+                        context = applicationContext,
+                        updateInfo = info,
+                        onProgress = { downloaded, total ->
+                            mainHandler.post {
+                                if (!isFinishing && !isDestroyed && dialog.isShowing) {
+                                    if (total > 0L) {
+                                        progressBar.isIndeterminate = false
+                                        progressBar.progress = ((downloaded * 100L) / total).toInt().coerceIn(0, 100)
+                                        val dlMb = downloaded / (1024.0 * 1024.0)
+                                        val totMb = total / (1024.0 * 1024.0)
+                                        statusView.text = String.format(
+                                            Locale.GERMAN,
+                                            "Lade Update … %.1f / %.1f MB",
+                                            dlMb,
+                                            totMb
+                                        )
+                                    } else {
+                                        progressBar.isIndeterminate = true
+                                        val dlMb = downloaded / (1024.0 * 1024.0)
+                                        statusView.text = String.format(Locale.GERMAN, "Lade Update … %.1f MB", dlMb)
+                                    }
+                                }
+                            }
+                        }
+                    )
+                    mainHandler.post {
+                        if (!isFinishing && !isDestroyed && dialog.isShowing) {
+                            progressBar.isIndeterminate = true
+                            statusView.text = "Prüfe SHA-256 & Signatur-Zertifikat gegen installierte App …"
+                        }
+                    }
+                    val verify = TeleportAppUpdater.verifyDownloadedApk(
+                        context = applicationContext,
+                        apkFile = dl.apkFile,
+                        expectedSha256Hex = info.expectedSha256Hex,
+                        expectedMinVersionCode = info.remoteVersionCode,
+                        precomputedSha256Hex = dl.actualSha256Hex
+                    )
+                    Pair(dl, verify)
+                }
+            }
+            if (isFinishing || isDestroyed || !dialog.isShowing) return@launch
+            downloadInFlight = false
+            progressBar.visibility = View.GONE
+            recheckBtn.isEnabled = true
+
+            outcome.onSuccess { (dl, verify) ->
+                if (!verify.ok) {
+                    installBtn.isEnabled = true
+                    statusView.text = "Update blockiert (Verifikation fehlgeschlagen):\n${verify.reason ?: "Unbekannter Fehler"}"
+                    refreshFocusChain()
+                    return@onSuccess
+                }
+                pendingVerifiedUpdateApkFile = dl.apkFile
+                dialog.dismiss()
+                launchVerifiedApkInstallFlow(dl.apkFile)
+            }.onFailure { err ->
+                installBtn.isEnabled = true
+                statusView.text = "Download abgebrochen: ${err.localizedMessage ?: "Unbekannter Fehler"}"
+                refreshFocusChain()
+            }
+        }
+    }
+
+    recheckBtn.setOnClickListener {
+        startCheck()
+    }
+
+    dialog.setOnDismissListener {
+        activeApkUpdateJob?.cancel()
+        restoreFocusAfterNativeOverlay()
+    }
+    dialog.setView(scroll)
+    dialog.show()
+    configureResponsiveDialogWindow(dialog)
+    refreshFocusChain()
+    closeBtn.requestFocus()
+    if (validatedOrigin != null) {
+        startCheck()
     }
 }
 

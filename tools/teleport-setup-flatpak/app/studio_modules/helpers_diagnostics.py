@@ -117,7 +117,7 @@ def platform_icon_and_label(platform: str) -> Tuple[str, str]:
     if p in ("android_mobile", "android", "ios"):
         return "phone-symbolic", "Android Handy"
     if p in ("web", "pwa", "tma", "browser"):
-        return "web-browser-symbolic", "Web / PWA / TMA"
+        return "web-browser-symbolic", "Browser / Telegram"
     return "computer-symbolic", str(platform or "Gerät").strip() or "Gerät"
 
 
@@ -213,7 +213,7 @@ def bot_status_pill_info(bot: dict, now_ms: Optional[int] = None) -> Tuple[str, 
     now_val = int(time.time() * 1000) if now_ms is None else int(now_ms)
     flood = int(bot.get("flood_until") or 0)
     if flood > now_val:
-        return "429-Pause", "tp-pill-waiting"
+        return "Kurze Pause", "tp-pill-waiting"
     if int(bot.get("is_active") or 0) == 1:
         return "Bereit", "tp-pill-active"
     return "Inaktiv", "tp-pill-neutral"
@@ -372,39 +372,115 @@ def translate_teleport_cli_error(raw_output: str, fallback: str = "Aktion fehlge
         ),
         (
             "LEAF_DEVICE_CANNOT_" + "APPROVE_PAIRING",
-            "Ein TV-/Leaf-Gerät darf aus Sicherheitsgründen keine anderen Geräte freigeben.",
+            "Ein Abspielgerät darf aus Sicherheitsgründen keine anderen Geräte freigeben.",
         ),
         (
             "USER_PSK_REQUIRED_" + "FOR_PRIMARY",
-            "Hauptgeräte-Kopplung benötigt ein freigegebenes Hauptgerät (mit PSK) oder die direkte 6-Ziffern-Freigabe hier im Setup Studio.",
+            "Die Hauptgeräte-Kopplung benötigt ein freigegebenes Hauptgerät (mit Film-Schlüssel) oder die direkte 6-Ziffern-Freigabe hier im Setup Studio.",
         ),
         (
             "ESCROW_NOT_FOUND",
-            "Kein Treuhänder-Backup für dieses Konto vorhanden — deaktiviere „Treuhänder“ oder initialisiere zuerst den Treuhänder-Schlüssel unter Sicherheit & Wartung.",
+            "Kein Rettungsschlüssel-Backup für dieses Konto vorhanden — deaktiviere „Rettungsschlüssel“ oder richte ihn zuerst unter „Freunde & Geräte“ → Sicherheit & Wartung ein.",
         ),
         (
             "INCOMPLETE_STAGED_" + "ENVELOPES",
-            "2-Phasen-Key-Rotation gestoppt: Nicht alle aktiven Geräte haben eine aktuelle Schlüssel-Hülle — bitte zuerst „Schlüssel senden“ ausführen.",
+            "Schlüssel-Erneuerung gestoppt: Nicht alle aktiven Geräte haben den neuen Film-Schlüssel erhalten — bitte zuerst „Schlüssel senden“ ausführen.",
         ),
         (
             "KEY_VERSION_" + "STALE",
-            "Schlüssel-Version ist veraltet — bitte Geräteliste aktualisieren und die Rotation erneut starten.",
+            "Die Schlüssel-Version ist veraltet — bitte Geräteliste aktualisieren und den Vorgang erneut starten.",
         ),
         (
             "D1_DAILY_WRITE_" + "LIMIT_EXCEEDED",
-            "Cloudflare-D1-Tageslimit für Schreibvorgänge erreicht — bitte nach dem täglichen Reset (00:00 UTC) erneut versuchen.",
+            "Cloudflare-Tageslimit für Datenbank-Änderungen erreicht — bitte nach dem täglichen Reset (01:00 Uhr MEZ / 02:00 Uhr MESZ) erneut versuchen.",
+        ),
+        (
+            "DAILY ROW WRITE " + "LIMIT",
+            "Cloudflare-Tageslimit (kostenlos 100.000 Einträge/Tag) erreicht — bitte nach 01:00 Uhr MEZ / 02:00 Uhr MESZ fortsetzen oder den Nacht-Timer nutzen.",
+        ),
+        (
+            "CODE: 7500",
+            "Cloudflare-Tageslimit erreicht (Fehlercode 7500) — bitte nach dem täglichen Reset (01:00 Uhr MEZ / 02:00 Uhr MESZ) fortsetzen.",
+        ),
+        (
+            "MAX_BOTS_PER_" + "CHANNEL",
+            "Bot-Pool-Limit erreicht: Maximal 5 aktive Bots pro Film-Kanal zulässig — bitte zuerst einen alten Bot entfernen oder deaktivieren.",
+        ),
+        (
+            "CHECKPOINT_" + "MISMATCH",
+            "Zwischenstand passt nicht mehr zur aktuellen Katalog-Datei oder Datenbank — bitte Zwischenstand verwerfen und neu verschlüsseln.",
+        ),
+        (
+            "MANIFEST_NOT_" + "FOUND",
+            "Kein verschlüsseltes Upload-Paket im Ziel-Ordner gefunden — bitte zuerst lokal verschlüsseln.",
+        ),
+        (
+            "MANIFEST_" + "EMPTY",
+            "Das Upload-Paket enthält keine Einträge — bitte Katalog-Datei prüfen und neu verschlüsseln.",
+        ),
+        (
+            "INPUT_FILE_NOT_" + "FOUND",
+            "Die gewählte Katalog-Datei wurde nicht gefunden — bitte Dateipfad unter „Filme & Serien“ prüfen.",
+        ),
+        (
+            "MISSING_ADMIN_" + "PRIVATE_KEY",
+            "Lokaler Admin-Schlüssel (admin_ed25519_private.key) fehlt im Tresor — bitte zuerst unter „Einrichtung: Schlüssel“ erstellen oder unter „Sicherung & Notfall“ wiederherstellen.",
+        ),
+        (
+            "NO SUCH " + "TABLE",
+            "Datenbank-Tabelle fehlt noch auf dem Server — bitte unter „Einrichtung: Server & Bot“ zuerst die Datenbank einrichten bzw. den Server starten.",
+        ),
+        (
+            "NO SUCH " + "BUCKET",
+            "Der konfigurierte Cloud-Speicher (R2) existiert nicht — bitte Namen unter „Filme & Serien“ oder bei Cloudflare prüfen.",
+        ),
+        (
+            "SPECIFIED BUCKET DOES NOT " + "EXIST",
+            "Der konfigurierte Cloud-Speicher (R2) existiert nicht — bitte Namen prüfen oder zuerst bei Cloudflare anlegen.",
+        ),
+        (
+            "NOT " + "AUTHENTICATED",
+            "Nicht bei Cloudflare angemeldet — bitte unter „Einrichtung: Server & Bot“ auf „Anmelden“ klicken.",
+        ),
+        (
+            "AUTHENTICATION " + "ERROR",
+            "Cloudflare-Anmeldung abgelaufen oder ungültig — bitte unter „Einrichtung: Server & Bot“ erneut anmelden.",
+        ),
+        (
+            "YOU ARE NOT " + "LOGGED IN",
+            "Nicht bei Cloudflare angemeldet — bitte unter „Einrichtung: Server & Bot“ zuerst auf „Anmelden“ klicken.",
         ),
         (
             "INVALID_DEVICE_ENC_" + "KEY_BIND_SIG",
-            "Warnung: Kryptografische Geräte-Signatur (TP_ENC_BIND) ungültig — Freigabe aus Sicherheitsgründen blockiert!",
+            "Warnung: Geräte-Signatur (TP_ENC_BIND) ungültig — Freigabe aus Sicherheitsgründen blockiert!",
         ),
         (
             "INVALID_" + "SIGNATURE",
-            "Admin-Signatur vom Worker abgelehnt — bitte Secrets in Schritt 2C mit dem Live-Worker abgleichen.",
+            "Admin-Signatur vom Server abgelehnt — bitte Zugangsdaten unter „Einrichtung: Server & Bot“ erneut senden.",
+        ),
+        (
+            "INVALID_" + "SHARE",
+            "Mindestens ein 2-aus-3-Notfall-Code ist ungültig oder beschädigt — bitte die vollständigen Zeilen prüfen.",
+        ),
+        (
+            "DUPLICATE_" + "SHARE",
+            "Du hast zweimal denselben Notfall-Code ausgewählt — zur Wiederherstellung werden 2 unterschiedliche Codes benötigt.",
         ),
         (
             "RATE_" + "LIMITED",
-            "Zu viele Anfragen (Rate-Limit / HTTP 429) — bitte kurz warten und erneut versuchen.",
+            "Zu viele Anfragen (HTTP 429) — bitte kurz warten und erneut versuchen.",
+        ),
+        (
+            "ECONNREFUSED",
+            "Verbindung verweigert — ist der Ziel-Server erreichbar und die https://-Adresse unter „Einrichtung: Server & Bot“ korrekt?",
+        ),
+        (
+            "ENOTFOUND",
+            "Server-Adresse nicht auflösbar (DNS) — bitte Internetverbindung und Server-Adresse unter „Einrichtung: Server & Bot“ prüfen.",
+        ),
+        (
+            "ETIMEDOUT",
+            "Zeitüberschreitung bei der Server-Antwort — bitte Internetverbindung prüfen und erneut versuchen.",
         ),
     )
     for token, msg in rules:
@@ -648,10 +724,10 @@ def summarize_live_ampel(
     tg = telegram_webhook if isinstance(telegram_webhook, dict) else {}
     tg_status = str(tg.get("status") or "")
 
-    # 1. Worker /health (Latenz + D1-Status)
+    # 1. Server-Erreichbarkeit & Datenbank-Verbindung
     if not clean_url.startswith("https://"):
-        worker_pill = ("⚠️ URL fehlt", "tp-pill-waiting")
-        worker_sub = "In Schritt 2 eine gültige https:// Worker-URL eintragen"
+        worker_pill = ("⚠️ Adresse fehlt", "tp-pill-waiting")
+        worker_sub = "Unter „Einrichtung: Server & Bot“ eine gültige https:// Server-Adresse eintragen"
         worker_state = "warn"
         worker_fix = "cloudflare"
     elif hc_status:
@@ -660,69 +736,68 @@ def summarize_live_ampel(
         d1_val = str(hc.get("d1") or "").strip().lower()
         if hc_status == "ok":
             if d1_val == "ok":
-                worker_pill = (f"🟢 {lat_txt} · D1 OK" if lat_txt else "🟢 Online · D1 OK", "tp-pill-active")
-                worker_sub = f"/health OK in {lat_txt or '?'} · D1-Ping erfolgreich ({clean_url})"
+                worker_pill = (f"🟢 {lat_txt} · Datenbank OK" if lat_txt else "🟢 Online · Datenbank OK", "tp-pill-active")
+                worker_sub = f"Server antwortet in {lat_txt or '?'} · Datenbank verbunden ({clean_url})"
                 worker_state = "ok"
                 worker_fix = None
             elif d1_val == "tier1":
-                worker_pill = (f"⚠️ {lat_txt} · Tier 1" if lat_txt else "⚠️ Tier 1", "tp-pill-waiting")
-                worker_sub = f"/health OK ({lat_txt or '?'}), aber lokales HEALTH_SECRET fehlt für D1-Ping (Schritt 2C)"
+                worker_pill = (f"⚠️ {lat_txt} · Basis-Check" if lat_txt else "⚠️ Basis-Check", "tp-pill-waiting")
+                worker_sub = f"Server erreichbar ({lat_txt or '?'}), aber der lokale Prüf-Schlüssel fehlt für die Datenbank-Prüfung"
                 worker_state = "warn"
                 worker_fix = "cloudflare"
             else:
-                worker_pill = (f"⚠️ {lat_txt} · D1?" if lat_txt else "⚠️ D1 unklar", "tp-pill-waiting")
-                worker_sub = f"/health erreichbar ({lat_txt or '?'}), D1-Status: {d1_val or 'unbekannt'}"
+                worker_pill = (f"⚠️ {lat_txt} · Datenbank?" if lat_txt else "⚠️ Datenbank unklar", "tp-pill-waiting")
+                worker_sub = f"Server erreichbar ({lat_txt or '?'}), Datenbank-Status: {d1_val or 'unbekannt'}"
                 worker_state = "warn"
                 worker_fix = "cloudflare"
         elif hc_status == "not_found":
-            worker_pill = ("❌ Route 404", "tp-pill-revoked")
-            worker_sub = f"HTTP 404 / HTML statt JSON auf /health unter {clean_url} — URL prüfen oder Schritt 2D deployen"
+            worker_pill = ("❌ Nicht gefunden (404)", "tp-pill-revoked")
+            worker_sub = f"HTTP 404 auf {clean_url}/health — Server-Adresse prüfen oder Server neu starten"
             worker_state = "error"
             worker_fix = "cloudflare"
         elif hc_status == "rate_limited":
-            worker_pill = ("⚠️ Limit (429)", "tp-pill-waiting")
-            worker_sub = "Cloudflare Free-Tier / Rate-Limit erreicht — automatische 60-s-Pause aktiv"
+            worker_pill = ("⚠️ Pause (429)", "tp-pill-waiting")
+            worker_sub = "Cloudflare-Anfragelimit erreicht — automatische 60-Sekunden-Pause aktiv"
             worker_state = "warn"
             worker_fix = "cloudflare"
         elif hc_status == "auth_mismatch":
-            worker_pill = ("❌ Health-Secret ≠", "tp-pill-revoked")
-            worker_sub = f"/health lehnte X-Health-Secret ab (HTTP 403 · {lat_txt or '?'}) — Secrets in Schritt 2C abgleichen"
+            worker_pill = ("❌ Prüf-Schlüssel ≠", "tp-pill-revoked")
+            worker_sub = f"Server lehnte den Prüf-Schlüssel ab (HTTP 403 · {lat_txt or '?'}) — Zugangsdaten abgleichen"
             worker_state = "error"
             worker_fix = "vault_sync"
         elif hc_status == "d1_error":
-            worker_pill = ("❌ D1-Fehler (503)", "tp-pill-revoked")
-            worker_sub = f"Worker erreichbar ({lat_txt or '?'}), aber D1 meldet: {d1_val or 'Fehler / Binding fehlt'}"
+            worker_pill = ("❌ Datenbank-Fehler (503)", "tp-pill-revoked")
+            worker_sub = f"Server erreichbar ({lat_txt or '?'}), aber die Datenbank meldet: {d1_val or 'Fehler / fehlt'}"
             worker_state = "error"
             worker_fix = "cloudflare"
         else:
             worker_pill = ("❌ Nicht erreichbar", "tp-pill-revoked")
-            worker_sub = f"Verbindung zu {clean_url}/health fehlgeschlagen (Offline, DNS oder Timeout)"
+            worker_sub = f"Verbindung zu {clean_url} fehlgeschlagen (Offline, DNS oder Zeitüberschreitung)"
             worker_state = "error"
             worker_fix = "cloudflare"
     elif vc_status == "checked":
-        src = str(vc.get("source") or "/api/tma/vault/config")
         worker_pill = ("🟢 Online", "tp-pill-active")
-        worker_sub = f"Live-Worker erreichbar ({clean_url} · via {src}) — „Alles grün?“ misst Latenz & D1"
+        worker_sub = f"Server erreichbar ({clean_url}) — „Prüfen“ misst Antwortzeit & Datenbank"
         worker_state = "ok"
         worker_fix = None
     elif vc_status == "not_found":
-        worker_pill = ("❌ Route 404", "tp-pill-revoked")
-        worker_sub = f"HTTP 404 / HTML statt API-JSON unter {clean_url} — Worker-URL prüfen oder Schritt 2D deployen"
+        worker_pill = ("❌ Nicht gefunden (404)", "tp-pill-revoked")
+        worker_sub = f"HTTP 404 unter {clean_url} — Server-Adresse prüfen oder Server neu starten"
         worker_state = "error"
         worker_fix = "cloudflare"
     elif vc_status == "rate_limited":
-        worker_pill = ("⚠️ Limit (429)", "tp-pill-waiting")
-        worker_sub = "Cloudflare Free-Tier-Limit / Rate-Limit erreicht — automatische 60-s-Pause aktiv"
+        worker_pill = ("⚠️ Pause (429)", "tp-pill-waiting")
+        worker_sub = "Cloudflare-Anfragelimit erreicht — automatische 60-Sekunden-Pause aktiv"
         worker_state = "warn"
         worker_fix = "cloudflare"
     elif vc_status == "auth_mismatch":
-        worker_pill = ("⚠️ Auth ≠", "tp-pill-waiting")
-        worker_sub = f"Worker antwortet ({clean_url}), aber lokale Secrets weichen vom Live-Worker ab"
+        worker_pill = ("⚠️ Schlüssel ≠", "tp-pill-waiting")
+        worker_sub = f"Server antwortet ({clean_url}), aber die lokalen Zugangsdaten weichen ab"
         worker_state = "warn"
         worker_fix = "vault_sync"
     elif vc_status == "d1_error":
-        worker_pill = ("❌ D1-Fehler (503)", "tp-pill-revoked")
-        worker_sub = "Worker erreichbar, aber Cloudflare D1-Datenbank fehlt oder ist vorübergehend überlastet"
+        worker_pill = ("❌ Datenbank-Fehler (503)", "tp-pill-revoked")
+        worker_sub = "Server erreichbar, aber die Cloudflare-Datenbank fehlt oder ist vorübergehend überlastet"
         worker_state = "error"
         worker_fix = "cloudflare"
     elif vc_status == "unreachable":
@@ -736,10 +811,10 @@ def summarize_live_ampel(
         worker_state = "neutral"
         worker_fix = None
 
-    # 2. Vault-Admin-Key-Match (Lokal vs. Live-Worker)
+    # 2. Tresor-Abgleich (Lokal vs. Server)
     if not has_local_pub:
         vault_pill = ("⚠️ Kein Schlüssel", "tp-pill-waiting")
-        vault_sub = "Bitte zuerst Schritt 1 (Schlüssel erstellen) ausführen"
+        vault_sub = "Bitte zuerst unter „Einrichtung: Schlüssel“ deine eigenen Schlüssel erstellen"
         vault_state = "warn"
         vault_fix = "keys"
     elif vc_status == "checked":
@@ -747,46 +822,46 @@ def summarize_live_ampel(
         remote_fp = str(vc.get("remote_fp") or "nicht gesetzt")
         if vc.get("mismatch"):
             vault_pill = ("❌ Abweichung", "tp-pill-revoked")
-            vault_sub = f"Lokal ({local_fp}) ≠ Live-Worker ({remote_fp}) — 1-Klick-Abgleich empfohlen"
+            vault_sub = f"Tresor ({local_fp}) ≠ Server ({remote_fp}) — 1-Klick-Abgleich empfohlen"
             vault_state = "error"
             vault_fix = "vault_sync"
         else:
             vault_pill = ("🟢 Synchron", "tp-pill-active")
-            vault_sub = f"Lokaler Admin-Key stimmt mit dem Live-Worker überein (FP: {local_fp})"
+            vault_sub = f"Lokaler Tresor stimmt mit deinem Server überein (Prüfsumme: {local_fp})"
             vault_state = "ok"
             vault_fix = None
     elif vc_status == "auth_mismatch":
-        vault_pill = ("❌ Secrets ≠", "tp-pill-revoked")
-        vault_sub = "Pepper oder Health-Secret weichen ab — lokale Secrets neu an Cloudflare senden"
+        vault_pill = ("❌ Zugangsdaten ≠", "tp-pill-revoked")
+        vault_sub = "Zugangsdaten weichen vom Server ab — Tresor-Daten neu an Cloudflare senden"
         vault_state = "error"
         vault_fix = "vault_sync"
     elif vc_status == "not_found":
         vault_pill = ("⚠️ 404-Warnung", "tp-pill-waiting")
-        vault_sub = "Kein Abgleich möglich, solange der Worker HTTP 404 liefert (erst Schritt 2D deployen)"
+        vault_sub = "Kein Abgleich möglich, solange der Server HTTP 404 liefert (erst Server starten)"
         vault_state = "warn"
         vault_fix = "cloudflare"
     elif vc_status == "rate_limited":
         vault_pill = ("⚠️ Pausiert (429)", "tp-pill-waiting")
-        vault_sub = "Prüfung wegen Cloudflare Free-Tier-Limit kurz pausiert"
+        vault_sub = "Prüfung wegen Cloudflare-Anfragelimit kurz pausiert"
         vault_state = "warn"
         vault_fix = "cloudflare"
     elif vc_status in ("unreachable", "d1_error"):
         vault_pill = ("❌ Nicht prüfbar", "tp-pill-revoked")
-        vault_sub = "Live-Worker antwortet nicht — erst Verbindung in Schritt 2 prüfen"
+        vault_sub = "Server antwortet nicht — erst Verbindung unter „Einrichtung: Server & Bot“ prüfen"
         vault_state = "error"
         vault_fix = "cloudflare"
     elif not clean_url.startswith("https://"):
-        vault_pill = ("⚠️ URL fehlt", "tp-pill-waiting")
-        vault_sub = "Lokaler Tresor bereit — wartet auf Live-Worker-URL aus Schritt 2"
+        vault_pill = ("⚠️ Adresse fehlt", "tp-pill-waiting")
+        vault_sub = "Lokaler Tresor bereit — wartet auf die Server-Adresse"
         vault_state = "warn"
         vault_fix = "cloudflare"
     else:
         vault_pill = ("Ungeprüft", "tp-pill-neutral")
-        vault_sub = "Klicke auf „Alles grün?“, um Lokal vs. Live-Worker zu prüfen"
+        vault_sub = "Klicke auf „Prüfen“, um Tresor und Server abzugleichen"
         vault_state = "neutral"
         vault_fix = None
 
-    # 3. D1-Katalogstand (Titelanzahl + aktuelle revision_id)
+    # 3. Katalogstand (Titelanzahl + aktueller Stand)
     if ds_status == "ok" and ds.get("catalog_loaded", True):
         cat_cnt = max(0, int(ds.get("catalog_cnt") or 0))
         src_cnt = max(0, int(ds.get("sources_cnt") or 0))
@@ -795,24 +870,24 @@ def summarize_live_ampel(
         src_fmt = f"{src_cnt:,}".replace(",", ".")
         rev_fmt = f"{rev_id:,}".replace(",", ".")
         if cat_cnt > 0:
-            catalog_pill = (f"🟢 {cat_fmt} Titel · Rev #{rev_fmt}", "tp-pill-active")
-            catalog_sub = f"{cat_fmt} aktive Titel · {src_fmt} Quellen · aktuelle revision_id: {rev_fmt}"
+            catalog_pill = (f"🟢 {cat_fmt} Titel · Stand #{rev_fmt}", "tp-pill-active")
+            catalog_sub = f"{cat_fmt} aktive Titel · {src_fmt} Quellen · Katalog-Stand #{rev_fmt}"
             catalog_state = "ok"
             catalog_fix = None
         else:
-            catalog_pill = (f"⚠️ 0 Titel · Rev #{rev_fmt}", "tp-pill-waiting")
-            catalog_sub = f"Noch keine Filme/Serien in D1 (revision_id: {rev_fmt}) — jetzt in Schritt 4 hochladen"
+            catalog_pill = (f"⚠️ 0 Titel · Stand #{rev_fmt}", "tp-pill-waiting")
+            catalog_sub = f"Noch keine Filme oder Serien hochgeladen (Stand #{rev_fmt}) — jetzt unter „Filme & Serien“ starten"
             catalog_state = "warn"
             catalog_fix = "import"
     elif ds_status == "error":
-        err_detail = str(ds.get("error") or "D1-Abfrage fehlgeschlagen")
-        catalog_pill = ("❌ D1-Fehler", "tp-pill-revoked")
-        catalog_sub = f"D1-Katalogstand nicht lesbar ({err_detail}) — Cloudflare-Login & D1 in Schritt 2 prüfen"
+        err_detail = str(ds.get("error") or "Datenbank-Abfrage fehlgeschlagen")
+        catalog_pill = ("❌ Datenbank-Fehler", "tp-pill-revoked")
+        catalog_sub = f"Katalogstand nicht lesbar ({err_detail}) — Cloudflare-Login & Datenbank prüfen"
         catalog_state = "error"
         catalog_fix = "cloudflare"
     else:
         catalog_pill = ("Ungeprüft", "tp-pill-neutral")
-        catalog_sub = "Klicke auf „Alles grün?“, um Titelanzahl & revision_id direkt aus D1 zu laden"
+        catalog_sub = "Klicke auf „Prüfen“, um die aktuelle Titelanzahl vom Server zu laden"
         catalog_state = "neutral"
         catalog_fix = None
 
@@ -827,33 +902,33 @@ def summarize_live_ampel(
             wait_word = "Gerät wartet" if waiting == 1 else "Geräte warten"
             devices_pill = (f"⚠️ {waiting} wartend", "tp-pill-waiting")
             devices_sub = (
-                f"Freigabe-Warteschlange: {waiting} {wait_word} ({ready_wait} PSK-bereit) · "
-                f"{active_cnt} aktiv · Key v{kv}"
+                f"Freigabe-Warteschlange: {waiting} {wait_word} ({ready_wait} bereit für Film-Schlüssel) · "
+                f"{active_cnt} aktiv · Schlüssel-Version {kv}"
             )
             devices_state = "warn"
             devices_fix = "admin_waiting"
         else:
             devices_pill = (f"🟢 {active_cnt} aktiv · 0 wartend", "tp-pill-active")
-            devices_sub = f"Freigabe-Warteschlange leer · {active_cnt} aktive Geräte mit Key v{kv} versorgt"
+            devices_sub = f"Keine wartenden Geräte · {active_cnt} aktive Geräte mit aktuellem Film-Schlüssel (v{kv})"
             devices_state = "ok"
             devices_fix = None
     elif directory_error:
         devices_pill = ("❌ Nicht geladen", "tp-pill-revoked")
-        devices_sub = f"Geräte-Warteschlange fehlgeschlagen ({directory_error})"
+        devices_sub = f"Geräteliste konnte nicht geladen werden ({directory_error})"
         devices_state = "error"
         devices_fix = "admin"
     elif not has_local_priv:
-        devices_pill = ("⚠️ Admin-Key fehlt", "tp-pill-waiting")
-        devices_sub = "Privater Admin-Schlüssel fehlt — bitte zuerst Schritt 1 ausführen"
+        devices_pill = ("⚠️ Schlüssel fehlt", "tp-pill-waiting")
+        devices_sub = "Lokaler Admin-Schlüssel fehlt im Tresor — bitte zuerst unter „Einrichtung: Schlüssel“ erstellen"
         devices_state = "warn"
         devices_fix = "keys"
     else:
         devices_pill = ("Ungeprüft", "tp-pill-neutral")
-        devices_sub = "Klicke auf „Alles grün?“, um wartende Geräte & Schlüssel-Verteilung zu prüfen"
+        devices_sub = "Klicke auf „Prüfen“, um wartende Geräte & Film-Schlüssel zu prüfen"
         devices_state = "neutral"
         devices_fix = None
 
-    # 5. Speicherkanäle & Bot-Pool (X Kanäle · Y Bots aktiv + Telegram Webhook Live-Check)
+    # 5. Film-Kanäle & Bots (X Kanäle · Y Bots aktiv + Telegram-Verbindung)
     if ds_status == "ok":
         ch_total = max(0, int(ds.get("ch_total") or 0))
         ch_active = max(0, int(ds.get("ch_active") or 0))
@@ -864,78 +939,78 @@ def summarize_live_ampel(
         pool_metric = f"{ch_active} Kanäle · {eff_bots} Bots aktiv"
         if ch_total == 0:
             pool_pill = (f"❌ {pool_metric}", "tp-pill-revoked")
-            pool_sub = "0 Einträge in storage_channels — Kanäle jetzt aus catalog.ndjson übernehmen oder in Schritt 5 anlegen"
+            pool_sub = "Noch keine Film-Kanäle gespeichert — aus deiner Katalog-Datei übernehmen oder unter „Freunde & Geräte“ anlegen"
             pool_state = "error"
             pool_fix = "import_channels"
         elif tg_status == "invalid_token":
             pool_pill = (f"❌ {pool_metric} · Token ≠", "tp-pill-revoked")
-            pool_sub = "Telegram lehnt den lokalen BOT_TOKEN ab (HTTP 401/404) — Token in Schritt 2 prüfen"
+            pool_sub = "Telegram lehnt den gespeicherten Bot-Token ab (HTTP 401/404) — Token unter „Einrichtung: Server & Bot“ prüfen"
             pool_state = "error"
             pool_fix = "cloudflare"
         elif ch_active == 0:
             pool_pill = (f"⚠️ {pool_metric}", "tp-pill-waiting")
-            pool_sub = f"{ch_total} Speicherkanal/-kanäle in D1 vorhanden, aber alle pausiert — in Schritt 5 aktivieren"
+            pool_sub = f"{ch_total} Film-Kanal/-Kanäle vorhanden, aber alle pausiert — unter „Freunde & Geräte“ aktivieren"
             pool_state = "warn"
             pool_fix = "admin_channels"
         elif eff_bots == 0:
-            flood_hint = f" ({bots_flood} in 429-Pause)" if bots_flood > 0 else " — Bot in Schritt 2 oder 5 einrichten"
+            flood_hint = f" ({bots_flood} kurz pausiert)" if bots_flood > 0 else " — Bot unter „Einrichtung: Server & Bot“ prüfen"
             pool_pill = (f"⚠️ {pool_metric}", "tp-pill-waiting")
-            pool_sub = f"{ch_active}/{ch_total} Speicherkanäle aktiv, aber 0 Bots aktiv{flood_hint}"
+            pool_sub = f"{ch_active}/{ch_total} Film-Kanäle aktiv, aber 0 Bots aktiv{flood_hint}"
             pool_state = "warn"
             pool_fix = "cloudflare" if bots_total == 0 else "admin_channels"
         elif tg_status == "webhook_missing":
-            pool_pill = (f"⚠️ {pool_metric} · Webhook fehlt", "tp-pill-waiting")
-            pool_sub = f"{ch_active}/{ch_total} Kanäle aktiv, aber Telegram-Webhook ist nicht gesetzt — mit 1 Klick aktivieren"
+            pool_pill = (f"⚠️ {pool_metric} · Bot getrennt", "tp-pill-waiting")
+            pool_sub = f"{ch_active}/{ch_total} Kanäle aktiv, aber der Telegram-Bot ist noch nicht mit dem Server verbunden — mit 1 Klick aktivieren"
             pool_state = "warn"
             pool_fix = "set_webhook"
         elif tg_status == "webhook_mismatch":
             actual_wh = str(tg.get("actual_url") or "anderes Ziel")
-            pool_pill = (f"⚠️ {pool_metric} · Webhook ≠", "tp-pill-waiting")
-            pool_sub = f"Telegram-Webhook zeigt auf {actual_wh} statt {clean_url}/webhook — mit 1 Klick korrigieren"
+            pool_pill = (f"⚠️ {pool_metric} · Ziel ≠", "tp-pill-waiting")
+            pool_sub = f"Telegram-Bot zeigt auf {actual_wh} statt {clean_url}/webhook — mit 1 Klick korrigieren"
             pool_state = "warn"
             pool_fix = "set_webhook"
         elif tg_status == "webhook_error":
             err_msg = str(tg.get("last_error_message") or "Unbekannter Fehler")[:90]
             pend = int(tg.get("pending_update_count") or 0)
             pend_txt = f" · {pend} ausstehend" if pend > 0 else ""
-            pool_pill = (f"⚠️ {pool_metric} · Webhook-Fehler", "tp-pill-waiting")
-            pool_sub = f"Telegram-Webhook-Fehler ({err_msg}{pend_txt}) — Webhook mit 1 Klick neu verbinden"
+            pool_pill = (f"⚠️ {pool_metric} · Bot-Fehler", "tp-pill-waiting")
+            pool_sub = f"Telegram-Verbindungsfehler ({err_msg}{pend_txt}) — mit 1 Klick neu verbinden"
             pool_state = "warn"
             pool_fix = "set_webhook"
         elif bots_flood > 0:
             pool_pill = (f"⚠️ {pool_metric}", "tp-pill-waiting")
-            pool_sub = f"{ch_active}/{ch_total} Speicherkanäle aktiv · {bots_active}/{bots_total} Pool-Bots bereit ({bots_flood} in 429-Pause)"
+            pool_sub = f"{ch_active}/{ch_total} Film-Kanäle aktiv · {bots_active}/{bots_total} Bots bereit ({bots_flood} kurz pausiert)"
             pool_state = "warn"
             pool_fix = "admin_channels"
         else:
             bot_note = (
-                f"{bots_active}/{bots_total} Pool-Bots bereit"
+                f"{bots_active}/{bots_total} Bots bereit"
                 if bots_total > 0
-                else "Haupt-Bot aktiv (0 Zusatz-Bots im Pool)"
+                else "Haupt-Bot aktiv (keine Zusatz-Bots)"
             )
-            wh_note = " · Telegram-Webhook OK" if tg_status == "ok" else ""
+            wh_note = " · Telegram verbunden" if tg_status == "ok" else ""
             pool_pill = (f"🟢 {pool_metric}", "tp-pill-active")
-            pool_sub = f"{ch_active}/{ch_total} Speicherkanäle aktiv · {bot_note}{wh_note}"
+            pool_sub = f"{ch_active}/{ch_total} Film-Kanäle aktiv · {bot_note}{wh_note}"
             pool_state = "ok"
             pool_fix = None
     elif ds_status == "error":
-        pool_pill = ("❌ D1-Fehler", "tp-pill-revoked")
-        pool_sub = "Speicherkanäle & Bot-Pool konnten nicht aus D1 gelesen werden"
+        pool_pill = ("❌ Datenbank-Fehler", "tp-pill-revoked")
+        pool_sub = "Film-Kanäle & Bots konnten nicht aus der Datenbank gelesen werden"
         pool_state = "error"
         pool_fix = "cloudflare"
     elif tg_status == "invalid_token":
         pool_pill = ("❌ Bot-Token ≠", "tp-pill-revoked")
-        pool_sub = "Telegram lehnt den lokalen BOT_TOKEN ab (HTTP 401/404) — Token in Schritt 2 prüfen"
+        pool_sub = "Telegram lehnt den gespeicherten Bot-Token ab (HTTP 401/404) — Token unter „Einrichtung: Server & Bot“ prüfen"
         pool_state = "error"
         pool_fix = "cloudflare"
     elif tg_status in ("webhook_missing", "webhook_mismatch", "webhook_error"):
-        pool_pill = ("⚠️ Webhook prüfen", "tp-pill-waiting")
-        pool_sub = "Telegram-Webhook fehlt oder meldet einen Fehler — mit 1 Klick neu verbinden"
+        pool_pill = ("⚠️ Bot prüfen", "tp-pill-waiting")
+        pool_sub = "Telegram-Bot ist nicht verbunden oder meldet einen Fehler — mit 1 Klick neu verbinden"
         pool_state = "warn"
         pool_fix = "set_webhook"
     else:
         pool_pill = ("Ungeprüft", "tp-pill-neutral")
-        pool_sub = "Klicke auf „Alles grün?“, um storage_channels, Bot-Pool & Telegram-Webhook zu prüfen"
+        pool_sub = "Klicke auf „Prüfen“, um Film-Kanäle, Bots & Telegram-Verbindung zu prüfen"
         pool_state = "neutral"
         pool_fix = None
 

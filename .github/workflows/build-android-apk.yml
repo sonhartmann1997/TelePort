@@ -147,6 +147,18 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Setup Node.js 24 & Export Bundled Android Offline Shell
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: "24"
+
+      - name: Build Slim Worker & Export Android Offline Shell Assets
+        shell: bash
+        run: |
+          set -euo pipefail
+          npm ci --ignore-scripts
+          node scripts/build-worker.mjs --bundle-slim && node scripts/export-android-shell.mjs
+
       - name: Detect Android App Changes & Resolve Version
         id: apkver
         shell: bash
@@ -308,8 +320,9 @@ jobs:
             "$GRADLE_CMD" assembleDebug "${GRADLE_ARGS[@]}"
             cp app/build/outputs/apk/debug/app-debug.apk ../TelePort-Universal.apk
           fi
-          printf '{"version":"%s","versionCode":%s,"sourceHash":"%s","builtAt":"%s"}\n' \
-            "${APK_VERSION_NAME}" "${APK_VERSION_CODE}" "${APK_SOURCE_HASH}" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+          APK_SHA256="$(sha256sum ../TelePort-Universal.apk | awk '{print $1}')"
+          printf '{"version":"%s","versionCode":%s,"sha256":"%s","sourceHash":"%s","builtAt":"%s"}\n' \
+            "${APK_VERSION_NAME}" "${APK_VERSION_CODE}" "${APK_SHA256}" "${APK_SOURCE_HASH}" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
             > ../apk-version.json
           ls -lh ../TelePort-Universal.apk ../apk-version.json
 

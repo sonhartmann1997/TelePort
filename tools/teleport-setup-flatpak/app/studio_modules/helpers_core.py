@@ -19,7 +19,12 @@ import time
 import urllib.error
 import urllib.request
 from pathlib import Path
-from typing import Dict, Iterator, List, Optional, Tuple
+from typing import Any, Dict, Iterable, Iterator, List, Optional, Tuple
+
+try:
+    import tomllib
+except ImportError:  # pragma: no cover
+    tomllib = None  # type: ignore[assignment]
 
 APP_ID = "io.teleport.SetupStudio"
 APP_NAME = "TelePort Setup Studio"
@@ -160,6 +165,20 @@ FORBIDDEN_VAULT_CF_KEYS = {
     "USER_PRIVATE_KEY",
 }
 
+# Non-secret fields whose leading source of truth is config.json; intentionally clearing them
+# must also remove stale copies from cloudflare-worker-secrets.json so they do not jump back.
+NON_SECRET_CONFIG_VAULT_KEYS: Dict[str, str] = {
+    "ADMIN_IDS": "admin_ids",
+    "BOT_USERNAME": "bot_username",
+    "RAPIDAPI_TRAILERS_HOST": "rapidapi_host",
+    "TDLIB_API_ID": "tdlib_api_id",
+    "STORAGE_CHANNEL_IDS": "storage_channel_ids",
+    "SOURCE_GROUP_CHAT_ID": "source_group_chat_id",
+    "HARVEST_CACHE_CHAT_ID": "harvest_cache_chat_id",
+    "BEACON_CHAT_ID": "beacon_chat_id",
+    "DELIVERY_BOT_USERNAMES": "delivery_bot_usernames",
+}
+
 _LOG_REDACT_PATTERNS: List[Tuple[re.Pattern, str]] = [
     (re.compile(r"(#(?:inv|card|tp_invite)=)[A-Za-z0-9._%-]{8,}"), r"\1[REDACTED]"),
     (re.compile(r"\bTPKEY1(?::|%3[Aa])[A-Za-z0-9._%-]{8,}"), "TPKEY1:[REDACTED]"),
@@ -243,8 +262,18 @@ def load_vault_secrets_0600(vault_dir: str) -> Dict[str, str]:
     return {str(k).strip(): str(v).strip() for k, v in raw.items() if isinstance(v, str) and v.strip()}
 
 
-def save_vault_secrets_0600(vault_dir: str, updates: Dict[str, str]) -> bool:
-    """Merges non-empty user fields atomically (chmod 0600) into cloudflare-worker-secrets.json."""
+def save_vault_secrets_0600(
+    vault_dir: str,
+    updates: Dict[str, str],
+    *,
+    remove_empty_keys: Optional[Iterable[str]] = None,
+) -> bool:
+    """Merges user fields atomically via mkstemp (chmod 0600) into cloudflare-worker-secrets.json.
+
+    Secret keys ignore empty strings to prevent accidental wipes, while deliberately cleared
+    non-secret config keys (or keys listed in remove_empty_keys) are removed so config.json
+    remains the leading source of truth across restarts.
+    """
     try:
         with _VAULT_JSON_STORE_LOCK:
             vdir = Path(vault_dir)
@@ -260,16 +289,26 @@ def save_vault_secrets_0600(vault_dir: str, updates: Dict[str, str]) -> bool:
                 for k, v in raw_existing.items()
                 if isinstance(v, str) and v.strip()
             }
+            removable = {str(k).strip() for k in (remove_empty_keys or ()) if str(k).strip()}
             changed = False
             for k, v in updates.items():
                 clean_k = str(k).strip()
                 clean_v = str(v).strip()
-                if not clean_k or not clean_v or clean_k in FORBIDDEN_VAULT_CF_KEYS:
+                if not clean_k or clean_k in FORBIDDEN_VAULT_CF_KEYS:
+                    continue
+                if not clean_v:
+                    if (clean_k in NON_SECRET_CONFIG_VAULT_KEYS or clean_k in removable) and clean_k in existing:
+                        del existing[clean_k]
+                        changed = True
                     continue
                 if existing.get(clean_k) != clean_v:
                     existing[clean_k] = clean_v
                     changed = True
-            if not changed and p.is_file():
+            for rem_k in removable:
+                if rem_k not in FORBIDDEN_VAULT_CF_KEYS and rem_k not in updates and rem_k in existing:
+                    del existing[rem_k]
+                    changed = True
+            if not changed and (p.is_file() or not existing):
                 return False
             _atomic_write_json_0600(p, existing)
             return True
@@ -792,6 +831,8 @@ def detect_default_repo_dir() -> str:
     return str(candidates[0])
 
 
+MAX_AUTO_DETECTED_CHANNELS = 20
+
 _CATALOG_CHANNEL_KEYS = {
     "channel_id",
     "chat_id",
@@ -805,18 +846,207 @@ _CATALOG_CHANNEL_KEYS = {
 _CATALOG_URI_KEYS = {"uri", "url", "link", "tg_uri", "source_uri"}
 _RE_CHANNEL_ID_CANON = re.compile(r"^-100\d{5,20}$")
 _RE_TME_PRIV_LINK = re.compile(r"t\.me/c/(\d{5,18})", re.IGNORECASE)
+_RE_TG_PRIVATEPOST = re.compile(r"tg://privatepost\?[^#\s]*\bchannel=(\d{5,18})\b", re.IGNORECASE)
 _RE_TG_URI_CHANNEL = re.compile(r"tg://(-?\d{5,20})(?:/\d+)?", re.IGNORECASE)
 _RE_RAW_SCAN_COMBINED = re.compile(
     r'(?P<tme>t\.me/c/\d{5,18})'
-    r'|(?P<tg>tg://-?\d{5,20}(?:/\d+)?)'
+    r'|(?P<tg>tg://(?:privatepost\?[^#\s"\']*channel=\d{5,18}|-?\d{5,20}(?:/\d+)?))'
     r'|(?:"(?:channel_id|chat_id|tg_channel_id|tg_chat_id|storage_channel_id|supergroup_id|migrate_to_chat_id|migrated_to_chat_id)"\s*:\s*"?(?P<kv>-?\d{5,18})"?)'
     r'|(?P<neg100>-100\d{5,18})',
     re.IGNORECASE,
 )
 
+BOT_TOKEN_RE = re.compile(r"\b\d{6,12}:[A-Za-z0-9_-]{25,}\b")
+TMDB_JWT_RE = re.compile(r"^eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}$")
+GITHUB_REPO_FULL_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+_RE_GITHUB_REPO_URLS = (
+    re.compile(r"^https?://(?:www\.)?github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+?)(?:\.git)?(?:/.*)?$", re.IGNORECASE),
+    re.compile(r"^(?:ssh://)?git@github\.com[:/]([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+?)(?:\.git)?/?$", re.IGNORECASE),
+    re.compile(r"^(?:www\.)?github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+?)(?:\.git)?(?:/.*)?$", re.IGNORECASE),
+)
+_RE_WORKERS_DEV_URL = re.compile(
+    r"https://([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*\.workers\.dev)(?:/|\b)",
+    re.IGNORECASE,
+)
+_RE_HTTPS_URL = re.compile(r"^https://([A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+)(?::\d{1,5})?(?:/[^\s]*)?$")
 
-def normalize_telegram_channel_id(raw_val: object) -> Optional[str]:
-    """Normalizes Telegram channel/export IDs, t.me/c/... links, or tg:// URIs to canonical -100<digits>."""
+
+def extract_telegram_bot_token(raw: object) -> Optional[str]:
+    """Extracts the first valid Telegram Bot token from whitespace or full @BotFather messages."""
+    s = str(raw or "")
+    m = BOT_TOKEN_RE.search(s)
+    return m.group(0) if m else None
+
+
+def extract_telegram_bot_tokens(raw: object) -> List[str]:
+    """Extracts all unique valid Telegram Bot tokens in order from CSV, whitespace, or @BotFather messages."""
+    s = str(raw or "")
+    seen = set()
+    out: List[str] = []
+    for tok in BOT_TOKEN_RE.findall(s):
+        if tok not in seen:
+            seen.add(tok)
+            out.append(tok)
+    return out
+
+
+def is_valid_telegram_bot_token(raw: object) -> bool:
+    """Returns True if the stripped input is a single valid Telegram Bot token."""
+    return bool(BOT_TOKEN_RE.fullmatch(str(raw or "").strip()))
+
+
+def sanitize_delivery_bot_tokens_input(raw: str) -> Optional[str]:
+    """Cleans pasted @BotFather prose or whitespace around delivery bot tokens without breaking live typing."""
+    if not raw:
+        return None
+    has_prose_or_newline = bool("\n" in raw or "\r" in raw or re.search(r"[^A-Za-z0-9_:,\s-]", raw))
+    tokens = extract_telegram_bot_tokens(raw)
+    if not tokens:
+        return None
+    if has_prose_or_newline:
+        cleaned = ",".join(tokens)
+        return cleaned if cleaned != raw else None
+    # No prose/newlines: only clean up whitespace/duplicates when every chunk is already a full token
+    # and the user is not in the middle of typing a trailing comma/token.
+    if raw.rstrip().endswith(","):
+        return None
+    chunks = [c for c in re.split(r"[\s,]+", raw.strip()) if c]
+    if chunks and all(BOT_TOKEN_RE.fullmatch(c) for c in chunks):
+        cleaned = ",".join(tokens)
+        return cleaned if cleaned != raw else None
+    return None
+
+
+def extract_tmdb_jwt_bearer(raw: object) -> Optional[str]:
+    """Returns a clean TMDb v4 JWT Bearer token (eyJ...) if present, stripping optional 'Bearer ' prefix."""
+    s = str(raw or "").strip()
+    if s.lower().startswith("bearer "):
+        s = s[7:].strip()
+    if TMDB_JWT_RE.match(s):
+        return s
+    return None
+
+
+def is_tmdb_jwt_bearer(raw: object) -> bool:
+    """Returns True if the value is a TMDb v4 eyJ... JWT read access token."""
+    return extract_tmdb_jwt_bearer(raw) is not None
+
+
+def normalize_github_repo(raw: object) -> str:
+    """Normalizes https://github.com/owner/repo(.git) or git@github.com:owner/repo.git to owner/repo."""
+    s = str(raw or "").strip()
+    if not s:
+        return ""
+    for pat in _RE_GITHUB_REPO_URLS:
+        m = pat.match(s)
+        if m:
+            cand = m.group(1).strip().strip("/")
+            if cand.lower().endswith(".git"):
+                cand = cand[:-4]
+            if GITHUB_REPO_FULL_RE.fullmatch(cand):
+                return cand
+    cleaned = s.strip("/")
+    if cleaned.lower().endswith(".git"):
+        cleaned = cleaned[:-4]
+    if GITHUB_REPO_FULL_RE.fullmatch(cleaned):
+        return cleaned
+    return s
+
+
+def is_valid_github_repo(raw: object) -> bool:
+    """Returns True if the stripped string matches canonical owner/repo."""
+    return bool(GITHUB_REPO_FULL_RE.fullmatch(str(raw or "").strip()))
+
+
+def extract_workers_dev_url_from_output(out: str) -> Optional[str]:
+    """Parses the deployed https://*.workers.dev URL from wrangler deploy stdout/stderr."""
+    text = strip_ansi_escapes(out or "")
+    if not text:
+        return None
+    candidates: List[str] = []
+    for m in _RE_WORKERS_DEV_URL.finditer(text):
+        host = m.group(1).strip().lower()
+        if not host:
+            continue
+        url = f"https://{host}"
+        if url not in candidates:
+            candidates.append(url)
+    if not candidates:
+        return None
+    preferred = [
+        u for u in candidates
+        if not u.endswith("://example.workers.dev") and not u.endswith("://your-worker.workers.dev")
+    ]
+    return (preferred or candidates)[-1]
+
+
+def merge_bot_usernames_csv(existing_csv: str, discovered: Iterable[str]) -> str:
+    """Merges newly discovered bot usernames into an existing CSV list without ever deleting existing entries."""
+    result: List[str] = []
+    seen_lower = set()
+    for part in str(existing_csv or "").split(","):
+        u = part.strip().lstrip("@")
+        if u and u.lower() not in seen_lower:
+            seen_lower.add(u.lower())
+            result.append(u)
+    for raw_u in discovered or ():
+        u = str(raw_u or "").strip().lstrip("@")
+        if u and u.lower() not in seen_lower:
+            seen_lower.add(u.lower())
+            result.append(u)
+    return ",".join(result)
+
+
+def validate_admin_ids_csv(raw: str) -> Tuple[bool, str]:
+    """Validates ADMIN_IDS CSV (only positive numeric Telegram user IDs, never -100... channels)."""
+    s = str(raw or "").strip()
+    if not s:
+        return False, "Pflichtfeld: Deine persönliche Telegram-Zahlen-ID (z. B. 123456789)"
+    tokens = [t.strip() for t in re.split(r"[\s,;]+", s) if t.strip()]
+    if not tokens:
+        return False, "Pflichtfeld: Deine persönliche Telegram-Zahlen-ID eingeben"
+    for tok in tokens:
+        if tok.startswith("-"):
+            return False, "Das sieht nach einer Kanal-ID (-100…) aus — hier gehört deine persönliche User-ID hinein"
+        if not re.fullmatch(r"\d{3,20}", tok):
+            return False, "Nur Ziffern erlaubt (mehrere Admin-IDs mit Komma trennen)"
+    return True, f"{len(tokens)} Admin-ID(s) gültig"
+
+
+def validate_https_url(raw: str, *, required: bool = False) -> Tuple[Optional[bool], str]:
+    """Validates an https:// URL. Returns (None, '') when empty and optional."""
+    s = str(raw or "").strip()
+    if not s:
+        return (False, "Pflichtfeld: Gültige https:// Adresse eingeben") if required else (None, "")
+    if _RE_HTTPS_URL.fullmatch(s):
+        return True, "Gültige HTTPS-Adresse"
+    return False, "Muss mit https:// beginnen und eine gültige Domain enthalten"
+
+
+def validate_allowed_origins_csv(raw: str) -> Tuple[Optional[bool], str]:
+    """Validates comma-separated ALLOWED_ORIGINS entries."""
+    s = str(raw or "").strip()
+    if not s:
+        return None, ""
+    parts = [p.strip() for p in s.split(",") if p.strip()]
+    if not parts:
+        return None, ""
+    for part in parts:
+        if _RE_HTTPS_URL.fullmatch(part):
+            continue
+        if re.fullmatch(r"http://(?:localhost|127\.0\.0\.1)(?::\d{1,5})?", part):
+            continue
+        return False, f"Ungültige Origin: {part} (muss mit https:// beginnen)"
+    return True, f"{len(parts)} Origin(s) gültig"
+
+
+def normalize_telegram_channel_id(raw_val: object, *, allow_bare_positive: bool = False) -> Optional[str]:
+    """Normalizes explicit Telegram channel links (t.me/c/..., tg://...) or confirmed -100... channel IDs.
+
+    Bare positive digits are NEVER blindly prefixed with -100 unless allow_bare_positive=True
+    (reserved strictly for explicit export JSON keys like channel_id/storage_channel_id), so
+    personal Telegram user IDs cannot be misclassified as channels.
+    """
     if raw_val is None or isinstance(raw_val, bool):
         return None
     s = str(raw_val).strip()
@@ -826,16 +1056,72 @@ def normalize_telegram_channel_id(raw_val: object) -> Optional[str]:
     if m_tme:
         cand = f"-100{m_tme.group(1)}"
         return cand if _RE_CHANNEL_ID_CANON.match(cand) else None
+    m_priv = _RE_TG_PRIVATEPOST.search(s)
+    if m_priv:
+        cand = f"-100{m_priv.group(1)}"
+        return cand if _RE_CHANNEL_ID_CANON.match(cand) else None
     m_tg = _RE_TG_URI_CHANNEL.search(s)
     if m_tg:
-        s = m_tg.group(1)
+        tg_num = m_tg.group(1).strip()
+        if _RE_CHANNEL_ID_CANON.match(tg_num):
+            return tg_num
+        if re.fullmatch(r"\d{5,18}", tg_num):
+            cand = f"-100{tg_num}"
+            return cand if _RE_CHANNEL_ID_CANON.match(cand) else None
+        return None
     if _RE_CHANNEL_ID_CANON.match(s):
         return s
-    clean_digits = s.lstrip("+-")
-    if re.match(r"^\d{5,18}$", clean_digits):
-        cand = f"-100{clean_digits}"
+    if allow_bare_positive and re.fullmatch(r"\d{5,18}", s):
+        cand = f"-100{s}"
         return cand if _RE_CHANNEL_ID_CANON.match(cand) else None
     return None
+
+
+def sanitize_channel_ids_input(raw: str, *, multi: bool = False) -> Tuple[Optional[str], List[str], List[str]]:
+    """Normalizes pasted t.me/c/... and tg://... links inside channel fields without altering bare positive IDs.
+
+    Returns (replacement_text_or_None, valid_channel_ids, invalid_or_bare_positive_tokens).
+    """
+    s = str(raw or "")
+    stripped = s.strip()
+    if not stripped:
+        return None, [], []
+    raw_tokens = [t.strip() for t in re.split(r"[\s,;]+", stripped) if t.strip()]
+    if not multi and len(raw_tokens) > 1:
+        # Single-channel field: try normalizing the whole string first (e.g. a link with surrounding text)
+        whole_norm = normalize_telegram_channel_id(stripped, allow_bare_positive=False)
+        if whole_norm:
+            return (whole_norm if whole_norm != s else None), [whole_norm], []
+
+    out_tokens: List[str] = []
+    valid_ids: List[str] = []
+    invalid_tokens: List[str] = []
+    seen_valid = set()
+    converted_explicit = False
+    for tok in raw_tokens:
+        norm = normalize_telegram_channel_id(tok, allow_bare_positive=False)
+        if norm:
+            if norm != tok:
+                converted_explicit = True
+            if norm not in seen_valid:
+                seen_valid.add(norm)
+                valid_ids.append(norm)
+                out_tokens.append(norm)
+        else:
+            invalid_tokens.append(tok)
+            out_tokens.append(tok)
+
+    if not multi and len(valid_ids) == 1 and not invalid_tokens:
+        cand = valid_ids[0]
+        if converted_explicit or s != cand:
+            return cand, valid_ids, invalid_tokens
+        return None, valid_ids, invalid_tokens
+
+    if multi and valid_ids and (converted_explicit or (not invalid_tokens and bool(re.search(r"[\s;]", stripped)))):
+        cand = ",".join(out_tokens)
+        if cand != s:
+            return cand, valid_ids, invalid_tokens
+    return None, valid_ids, invalid_tokens
 
 
 def _collect_channel_ids_from_json_obj(obj: object, counts: Dict[str, int]) -> None:
@@ -844,19 +1130,20 @@ def _collect_channel_ids_from_json_obj(obj: object, counts: Dict[str, int]) -> N
         for k, v in obj.items():
             k_low = str(k or "").strip().lower()
             if k_low in _CATALOG_CHANNEL_KEYS:
-                norm = normalize_telegram_channel_id(v)
+                norm = normalize_telegram_channel_id(v, allow_bare_positive=True)
                 if norm:
                     counts[norm] = counts.get(norm, 0) + 1
             elif k_low in _CATALOG_URI_KEYS and isinstance(v, str):
-                norm = normalize_telegram_channel_id(v)
+                norm = normalize_telegram_channel_id(v, allow_bare_positive=False)
                 if norm:
                     counts[norm] = counts.get(norm, 0) + 1
             elif isinstance(v, (dict, list)):
                 _collect_channel_ids_from_json_obj(v, counts)
             elif isinstance(v, str) and ("-100" in v or "t.me/c/" in v or "tg://" in v):
                 for m in _RE_RAW_SCAN_COMBINED.finditer(v):
+                    is_kv = bool(m.group("kv"))
                     raw_tok = m.group("tme") or m.group("tg") or m.group("kv") or m.group("neg100")
-                    norm = normalize_telegram_channel_id(raw_tok)
+                    norm = normalize_telegram_channel_id(raw_tok, allow_bare_positive=is_kv)
                     if norm:
                         counts[norm] = counts.get(norm, 0) + 1
     elif isinstance(obj, list):
@@ -865,8 +1152,9 @@ def _collect_channel_ids_from_json_obj(obj: object, counts: Dict[str, int]) -> N
                 _collect_channel_ids_from_json_obj(item, counts)
             elif isinstance(item, str) and ("-100" in item or "t.me/c/" in item or "tg://" in item):
                 for m in _RE_RAW_SCAN_COMBINED.finditer(item):
+                    is_kv = bool(m.group("kv"))
                     raw_tok = m.group("tme") or m.group("tg") or m.group("kv") or m.group("neg100")
-                    norm = normalize_telegram_channel_id(raw_tok)
+                    norm = normalize_telegram_channel_id(raw_tok, allow_bare_positive=is_kv)
                     if norm:
                         counts[norm] = counts.get(norm, 0) + 1
 
@@ -893,8 +1181,9 @@ def scan_channel_ids_from_catalog(file_path: str) -> List[Tuple[str, int]]:
                     _collect_channel_ids_from_json_obj(parsed_json, counts)
                     continue
                 for m in _RE_RAW_SCAN_COMBINED.finditer(stripped):
+                    is_kv = bool(m.group("kv"))
                     raw_tok = m.group("tme") or m.group("tg") or m.group("kv") or m.group("neg100")
-                    norm = normalize_telegram_channel_id(raw_tok)
+                    norm = normalize_telegram_channel_id(raw_tok, allow_bare_positive=is_kv)
                     if norm:
                         counts[norm] = counts.get(norm, 0) + 1
     except Exception:
@@ -903,15 +1192,19 @@ def scan_channel_ids_from_catalog(file_path: str) -> List[Tuple[str, int]]:
 
 
 def detect_catalog_ndjson_path(configured_path: str, repo_dir: str) -> Optional[str]:
-    """Finds an existing local catalog.ndjson (or configured catalog file) without scanning external dirs."""
+    """Finds an existing local catalog file (.ndjson/.db/.json/.csv) without scanning external dirs."""
     candidates: List[Path] = []
     if configured_path and configured_path.strip():
         candidates.append(Path(configured_path.strip()))
+    search_dirs: List[Path] = []
     if repo_dir and repo_dir.strip():
         r = Path(repo_dir.strip())
-        candidates.append(r.parent / "catalog.ndjson")
-        candidates.append(r / "catalog.ndjson")
-    candidates.append(DEFAULT_VAULT_DIR.parent / "catalog.ndjson")
+        search_dirs.extend([r.parent, r])
+    search_dirs.append(DEFAULT_VAULT_DIR.parent)
+    catalog_names = ("catalog.ndjson", "catalog.db", "catalog.json", "catalog.csv")
+    for base_dir in search_dirs:
+        for fname in catalog_names:
+            candidates.append(base_dir / fname)
     for cand in candidates:
         try:
             if cand.is_file():
@@ -1009,7 +1302,7 @@ def detect_github_repo_from_git(repo_dir: str) -> str:
 
 
 def fetch_telegram_bot_username(token: str) -> Optional[str]:
-    clean = token.strip()
+    clean = extract_telegram_bot_token(token) or token.strip()
     if not clean or ":" not in clean:
         return None
     try:
@@ -1025,6 +1318,105 @@ def fetch_telegram_bot_username(token: str) -> Optional[str]:
     except Exception:
         pass
     return None
+
+
+def fetch_telegram_bot_updates_chats(
+    token: str,
+    timeout: float = 8.0,
+) -> Tuple[Optional[Dict[str, List[Dict[str, str]]]], Optional[str]]:
+    """Reads recent Telegram getUpdates entries to propose user IDs (/start) and channel/group IDs."""
+    clean = extract_telegram_bot_token(token)
+    if not clean:
+        return None, "INVALID_TOKEN"
+    try:
+        req = urllib.request.Request(
+            f"https://api.telegram.org/bot{clean}/getUpdates?limit=25",
+            headers={"User-Agent": "TelePort-Setup-Studio/1.0"},
+        )
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            data = json.loads(resp.read().decode("utf-8", errors="replace"))
+    except urllib.error.HTTPError as he:
+        if he.code == 409:
+            return None, "WEBHOOK_ACTIVE"
+        if he.code in (401, 404):
+            return None, "INVALID_TOKEN"
+        return None, f"HTTP {he.code}"
+    except Exception as exc:
+        return None, redact_sensitive_log_text(str(exc))
+
+    if not isinstance(data, dict) or not data.get("ok"):
+        return None, "Telegram hat die Abfrage abgelehnt"
+
+    users_by_id: Dict[str, Dict[str, str]] = {}
+    channels_by_id: Dict[str, Dict[str, str]] = {}
+
+    def _record_user(user_obj: object, text_preview: str = "") -> None:
+        if not isinstance(user_obj, dict) or user_obj.get("is_bot"):
+            return
+        uid = str(user_obj.get("id") or "").strip()
+        if not re.fullmatch(r"\d{3,20}", uid):
+            return
+        name = " ".join(
+            p for p in (str(user_obj.get("first_name") or "").strip(), str(user_obj.get("last_name") or "").strip()) if p
+        )
+        uname = str(user_obj.get("username") or "").strip().lstrip("@")
+        is_start = text_preview.strip().lower().startswith("/start")
+        prev = users_by_id.get(uid)
+        if prev is None or is_start:
+            users_by_id[uid] = {
+                "id": uid,
+                "name": name or (f"@{uname}" if uname else f"Nutzer {uid}"),
+                "username": uname,
+                "note": "/start gesendet" if is_start else (text_preview.strip()[:40] or "Nachricht an Bot"),
+            }
+
+    def _record_chat(chat_obj: object, note: str = "") -> None:
+        if not isinstance(chat_obj, dict):
+            return
+        ctype = str(chat_obj.get("type") or "").strip().lower()
+        cid = str(chat_obj.get("id") or "").strip()
+        if ctype == "private":
+            _record_user(chat_obj, note)
+            return
+        if ctype in ("channel", "supergroup", "group"):
+            norm = normalize_telegram_channel_id(cid, allow_bare_positive=False)
+            if not norm:
+                return
+            title = str(chat_obj.get("title") or "").strip() or norm
+            uname = str(chat_obj.get("username") or "").strip().lstrip("@")
+            channels_by_id[norm] = {
+                "id": norm,
+                "title": title,
+                "username": uname,
+                "type": ctype,
+                "note": note or ctype,
+            }
+
+    for upd in reversed(data.get("result") or []):
+        if not isinstance(upd, dict):
+            continue
+        for msg_key in ("message", "edited_message", "channel_post", "edited_channel_post"):
+            msg = upd.get(msg_key)
+            if isinstance(msg, dict):
+                txt = str(msg.get("text") or msg.get("caption") or "").strip()
+                if msg.get("from"):
+                    _record_user(msg.get("from"), txt)
+                if msg.get("chat"):
+                    _record_chat(msg.get("chat"), "Kanal-Post" if "channel" in msg_key else txt[:40])
+        for mem_key in ("my_chat_member", "chat_member"):
+            mem = upd.get(mem_key)
+            if isinstance(mem, dict):
+                if mem.get("from"):
+                    _record_user(mem.get("from"), "Bot hinzugefügt")
+                if mem.get("chat"):
+                    _record_chat(mem.get("chat"), "Bot-Mitgliedschaft")
+
+    users_list = sorted(
+        users_by_id.values(),
+        key=lambda u: (0 if u.get("note") == "/start gesendet" else 1, u.get("id", "")),
+    )
+    channels_list = list(channels_by_id.values())
+    return {"users": users_list, "channels": channels_list}, None
 
 
 def _log_studio_warning(msg: str) -> None:
@@ -1114,6 +1506,11 @@ def read_project_settings(repo_dir: str) -> Dict[str, str]:
         "r2_snapshot_public_url": "",
         "found": "",
     }
+    has_json_env = False
+    has_json_apk_ver = False
+    has_json_gh_repo = False
+    has_json_pow = False
+
     for fname in ("wrangler.jsonc", "wrangler.json"):
         fpath = Path(repo_dir) / fname
         if not fpath.is_file():
@@ -1144,12 +1541,17 @@ def read_project_settings(repo_dir: str) -> Dict[str, str]:
                     info["allowed_origins"] = str(vars_obj["ALLOWED_ORIGINS"]).strip()
                 if vars_obj.get("ENVIRONMENT"):
                     info["environment"] = str(vars_obj["ENVIRONMENT"]).strip()
-                if vars_obj.get("APK_VERSION"):
-                    info["apk_version"] = str(vars_obj["APK_VERSION"]).strip()
+                    has_json_env = True
+                apk_v = str(vars_obj.get("APK_VERSION") or vars_obj.get("APP_LATEST_VERSION") or "").strip()
+                if apk_v:
+                    info["apk_version"] = apk_v
+                    has_json_apk_ver = True
                 if vars_obj.get("APK_GITHUB_REPO"):
                     info["github_repo"] = str(vars_obj["APK_GITHUB_REPO"]).strip()
+                    has_json_gh_repo = True
                 if vars_obj.get("PAIRING_POW_DIFFICULTY") is not None:
                     info["pairing_pow_difficulty"] = str(vars_obj["PAIRING_POW_DIFFICULTY"]).strip()
+                    has_json_pow = True
                 if vars_obj.get("R2_SNAPSHOT_BUCKET"):
                     info["r2_snapshot_bucket"] = str(vars_obj["R2_SNAPSHOT_BUCKET"]).strip()
                 if vars_obj.get("R2_SNAPSHOT_PUBLIC_URL"):
@@ -1157,21 +1559,109 @@ def read_project_settings(repo_dir: str) -> Dict[str, str]:
             break
         except Exception as exc:
             _log_studio_warning(f"read_project_settings: Fehler beim Parsen von {fpath}: {exc}")
-    # Also support wrangler.toml if present for R2_SNAPSHOT_PUBLIC_URL / bucket_name
+
+    # Also support wrangler.toml (database_name, WEBAPP_URL/WEBHOOK_URL, APK_GITHUB_REPO, APP_LATEST_VERSION & R2 fields)
     toml_path = Path(repo_dir) / "wrangler.toml"
     if toml_path.is_file():
         try:
             raw_toml = toml_path.read_text(encoding="utf-8")
+            if not info["found"]:
+                info["found"] = "wrangler.toml"
+            toml_data: Optional[dict] = None
+            if tomllib is not None:
+                try:
+                    parsed_toml = tomllib.loads(raw_toml)
+                    if isinstance(parsed_toml, dict):
+                        toml_data = parsed_toml
+                except Exception:
+                    toml_data = None
+
+            def _toml_regex_str(key_pattern: str) -> str:
+                m = re.search(rf'^\s*(?:{key_pattern})\s*=\s*(?:"([^"]*)"|\'([^\']*)\')', raw_toml, flags=re.M)
+                if not m:
+                    return ""
+                return (m.group(1) if m.group(1) is not None else (m.group(2) or "")).strip()
+
+            toml_vars: Dict[str, Any] = {}
+            if isinstance(toml_data, dict):
+                d1_list = toml_data.get("d1_databases") or []
+                if isinstance(d1_list, list) and len(d1_list) > 0 and isinstance(d1_list[0], dict):
+                    if not info["db_name"]:
+                        info["db_name"] = str(d1_list[0].get("database_name") or "").strip()
+                    if not info["db_binding"]:
+                        info["db_binding"] = str(d1_list[0].get("binding") or "DB").strip()
+                    if not info["db_id"]:
+                        info["db_id"] = str(d1_list[0].get("database_id") or "").strip()
+                r2_list = toml_data.get("r2_buckets") or []
+                if isinstance(r2_list, list) and len(r2_list) > 0 and isinstance(r2_list[0], dict):
+                    bname = str(r2_list[0].get("bucket_name") or "").strip()
+                    if bname and not info["r2_snapshot_bucket"]:
+                        info["r2_snapshot_bucket"] = bname
+                if isinstance(toml_data.get("vars"), dict):
+                    toml_vars = toml_data["vars"]
+
+            if not info["db_name"]:
+                db_re = _toml_regex_str("database_name")
+                if db_re:
+                    info["db_name"] = db_re
+            if not info["db_binding"] and info["db_name"]:
+                info["db_binding"] = _toml_regex_str("binding") or "DB"
+            if not info["db_id"]:
+                db_id_re = _toml_regex_str("database_id")
+                if db_id_re:
+                    info["db_id"] = db_id_re
+
+            def _toml_var_val(*keys: str) -> str:
+                for k in keys:
+                    if k in toml_vars and toml_vars[k] is not None:
+                        val = str(toml_vars[k]).strip()
+                        if val:
+                            return val
+                for k in keys:
+                    val = _toml_regex_str(re.escape(k))
+                    if val:
+                        return val
+                return ""
+
+            if not info["worker_url"]:
+                w_url = _toml_var_val("WEBAPP_URL", "WEBHOOK_URL").rstrip("/")
+                if w_url:
+                    info["worker_url"] = w_url
+            if not info["allowed_origins"]:
+                ao = _toml_var_val("ALLOWED_ORIGINS")
+                if ao:
+                    info["allowed_origins"] = ao
+            if not has_json_env:
+                env_val = _toml_var_val("ENVIRONMENT")
+                if env_val:
+                    info["environment"] = env_val
+            if not has_json_pow:
+                pow_val = _toml_var_val("PAIRING_POW_DIFFICULTY")
+                if not pow_val:
+                    m_pow = re.search(r'^\s*PAIRING_POW_DIFFICULTY\s*=\s*(\d+)', raw_toml, flags=re.M)
+                    if m_pow:
+                        pow_val = m_pow.group(1).strip()
+                if pow_val:
+                    info["pairing_pow_difficulty"] = pow_val
+            if not has_json_gh_repo:
+                gh_val = _toml_var_val("APK_GITHUB_REPO")
+                if gh_val:
+                    info["github_repo"] = gh_val
+            if not has_json_apk_ver:
+                apk_val = _toml_var_val("APP_LATEST_VERSION", "APK_VERSION")
+                if apk_val:
+                    info["apk_version"] = apk_val
             if not info["r2_snapshot_public_url"]:
-                m_url = re.search(r'^\s*R2_SNAPSHOT_PUBLIC_URL\s*=\s*"([^"]+)"', raw_toml, flags=re.M)
-                if m_url:
-                    info["r2_snapshot_public_url"] = m_url.group(1).strip().rstrip("/")
+                r2_url = _toml_var_val("R2_SNAPSHOT_PUBLIC_URL").rstrip("/")
+                if r2_url:
+                    info["r2_snapshot_public_url"] = r2_url
             if not info["r2_snapshot_bucket"]:
-                m_bkt = re.search(r'^\s*(?:R2_SNAPSHOT_BUCKET|bucket_name)\s*=\s*"([^"]+)"', raw_toml, flags=re.M)
-                if m_bkt:
-                    info["r2_snapshot_bucket"] = m_bkt.group(1).strip()
+                r2_bkt = _toml_var_val("R2_SNAPSHOT_BUCKET") or _toml_regex_str("bucket_name")
+                if r2_bkt:
+                    info["r2_snapshot_bucket"] = r2_bkt
         except Exception as exc:
             _log_studio_warning(f"read_project_settings: Fehler beim Lesen von {toml_path}: {exc}")
+
     if not info["allowed_origins"] and info["worker_url"]:
         info["allowed_origins"] = info["worker_url"]
     return info
@@ -1204,29 +1694,172 @@ def _atomic_write_text_preserve_mode(fpath: Path, content: str) -> None:
         raise
 
 
+def _find_jsonc_object_block(raw: str, key: str) -> Optional[Tuple[int, int]]:
+    """Finds the brace-balanced (open_brace_idx, close_brace_idx) for a top-level JSONC object property."""
+    n = len(raw)
+    i = 0
+    depth = 0
+    target_literal = json.dumps(str(key))
+
+    def _skip_ws_and_comments(pos: int) -> int:
+        while pos < n:
+            ch = raw[pos]
+            if ch in " \t\r\n":
+                pos += 1
+            elif ch == "/" and pos + 1 < n and raw[pos + 1] == "/":
+                pos += 2
+                while pos < n and raw[pos] != "\n":
+                    pos += 1
+            elif ch == "/" and pos + 1 < n and raw[pos + 1] == "*":
+                pos += 2
+                while pos + 1 < n and not (raw[pos] == "*" and raw[pos + 1] == "/"):
+                    pos += 1
+                pos = min(n, pos + 2)
+            else:
+                break
+        return pos
+
+    def _scan_string_end(pos: int) -> int:
+        pos += 1
+        esc = False
+        while pos < n:
+            ch = raw[pos]
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == '"':
+                return pos + 1
+            pos += 1
+        return n
+
+    while i < n:
+        i = _skip_ws_and_comments(i)
+        if i >= n:
+            break
+        ch = raw[i]
+        if ch == '"':
+            end_s = _scan_string_end(i)
+            if depth == 1 and raw[i:end_s] == target_literal:
+                j = _skip_ws_and_comments(end_s)
+                if j < n and raw[j] == ":":
+                    k = _skip_ws_and_comments(j + 1)
+                    if k < n and raw[k] == "{":
+                        open_idx = k
+                        sub_depth = 1
+                        p = k + 1
+                        while p < n and sub_depth > 0:
+                            p = _skip_ws_and_comments(p)
+                            if p >= n:
+                                break
+                            c2 = raw[p]
+                            if c2 == '"':
+                                p = _scan_string_end(p)
+                            elif c2 == "{":
+                                sub_depth += 1
+                                p += 1
+                            elif c2 == "}":
+                                sub_depth -= 1
+                                if sub_depth == 0:
+                                    return (open_idx, p)
+                                p += 1
+                            else:
+                                p += 1
+                        return None
+            i = end_s
+        elif ch == "{":
+            depth += 1
+            i += 1
+        elif ch == "}":
+            depth = max(0, depth - 1)
+            i += 1
+        else:
+            i += 1
+    return None
+
+
+def _insert_entries_into_jsonc_object_inner(inner: str, entries: List[str]) -> str:
+    """Inserts JSONC key-value lines into an object interior while respecting comments, strings, and commas."""
+    n = len(inner)
+    i = 0
+    last_code_idx = -1
+    while i < n:
+        ch = inner[i]
+        if ch in " \t\r\n":
+            i += 1
+        elif ch == "/" and i + 1 < n and inner[i + 1] == "/":
+            i += 2
+            while i < n and inner[i] != "\n":
+                i += 1
+        elif ch == "/" and i + 1 < n and inner[i + 1] == "*":
+            i += 2
+            while i + 1 < n and not (inner[i] == "*" and inner[i + 1] == "/"):
+                i += 1
+            i = min(n, i + 2)
+        elif ch == '"':
+            i += 1
+            esc = False
+            while i < n:
+                c2 = inner[i]
+                if esc:
+                    esc = False
+                elif c2 == "\\":
+                    esc = True
+                elif c2 == '"':
+                    last_code_idx = i
+                    i += 1
+                    break
+                i += 1
+        else:
+            last_code_idx = i
+            i += 1
+
+    if last_code_idx < 0:
+        return "\n" + ",\n".join(entries) + "\n  "
+
+    prefix = inner
+    if inner[last_code_idx] != ",":
+        prefix = inner[: last_code_idx + 1] + "," + inner[last_code_idx + 1 :]
+    prefix = prefix.rstrip()
+    return f"{prefix}\n" + ",\n".join(entries) + "\n  "
+
+
 def sync_wrangler_vars(repo_dir: str, vars_map: Dict[str, str]) -> bool:
-    """Safely updates or inserts public keys inside the 'vars' block of wrangler.jsonc."""
+    """Safely updates or inserts public keys inside the brace-balanced 'vars' block of wrangler.jsonc."""
+    if not vars_map:
+        return False
     for fname in ("wrangler.jsonc", "wrangler.json"):
         fpath = Path(repo_dir) / fname
         if not fpath.is_file():
             continue
         raw = fpath.read_text(encoding="utf-8")
         updated = raw
-        missing_entries: List[str] = []
-        for k, v in vars_map.items():
-            escaped_val = json.dumps(str(v))
-            pattern = re.compile(rf'("{re.escape(k)}"\s*:\s*)"(?:\\.|[^"\\])*"')
-            if pattern.search(updated):
-                updated = pattern.sub(lambda m, ev=escaped_val: m.group(1) + ev, updated, count=1)
-            else:
-                missing_entries.append(f'    {json.dumps(str(k))}: {escaped_val}')
-        if missing_entries:
-            vars_block = re.search(r'("vars"\s*:\s*\{)([^}]*)(\})', updated, flags=re.S)
-            if vars_block:
-                inner = vars_block.group(2).rstrip()
-                sep = "," if inner.strip() and not inner.rstrip().endswith(",") else ""
-                insertion = f"{inner}{sep}\n" + ",\n".join(missing_entries) + "\n  "
-                updated = updated[: vars_block.start(2)] + insertion + updated[vars_block.end(2) :]
+        vars_span = _find_jsonc_object_block(updated, "vars")
+        if vars_span is not None:
+            open_idx, close_idx = vars_span
+            inner = updated[open_idx + 1 : close_idx]
+            missing_entries: List[str] = []
+            for k, v in vars_map.items():
+                key_json = json.dumps(str(k))
+                escaped_val = json.dumps(str(v))
+                pattern = re.compile(rf'({re.escape(key_json)}\s*:\s*)"(?:\\.|[^"\\])*"')
+                if pattern.search(inner):
+                    inner = pattern.sub(lambda m, ev=escaped_val: m.group(1) + ev, inner, count=1)
+                else:
+                    missing_entries.append(f"    {key_json}: {escaped_val}")
+            if missing_entries:
+                inner = _insert_entries_into_jsonc_object_inner(inner, missing_entries)
+            updated = updated[: open_idx + 1] + inner + updated[close_idx:]
+        else:
+            # No "vars" block yet: insert a new "vars" object before the closing root brace.
+            root_close = updated.rfind("}")
+            if root_close > 0:
+                entries = [f"    {json.dumps(str(k))}: {json.dumps(str(v))}" for k, v in vars_map.items()]
+                vars_entry = '  "vars": {\n' + ",\n".join(entries) + "\n  }"
+                root_open = updated.find("{")
+                if root_open >= 0 and root_open < root_close:
+                    new_inner = _insert_entries_into_jsonc_object_inner(updated[root_open + 1 : root_close], [vars_entry])
+                    updated = updated[: root_open + 1] + new_inner.rstrip() + "\n" + updated[root_close:]
         if updated != raw:
             _atomic_write_text_preserve_mode(fpath, updated)
             return True
@@ -1234,7 +1867,7 @@ def sync_wrangler_vars(repo_dir: str, vars_map: Dict[str, str]) -> bool:
 
 
 def sync_wrangler_d1_id(repo_dir: str, db_name: str, uuid: str) -> bool:
-    """Automatically updates database_name & database_id inside wrangler.jsonc so users never edit JSON manually."""
+    """Automatically updates database_name & database_id inside wrangler.jsonc atomically."""
     name_json = json.dumps(str(db_name))
     uuid_json = json.dumps(str(uuid))
     for fname in ("wrangler.jsonc", "wrangler.json"):
@@ -1260,47 +1893,84 @@ def sync_wrangler_d1_id(repo_dir: str, db_name: str, uuid: str) -> bool:
     return False
 
 
-def sync_wrangler_github_apk_vars(repo_dir: str, github_repo: str) -> bool:
-    """Automatically sets APK_GITHUB_REPO & APK_DOWNLOAD_URL inside wrangler.jsonc."""
-    clean = github_repo.strip().strip("/")
-    if not clean or "/" not in clean:
+def extract_kv_namespace_id_from_output(out: str, binding: str = "MOVIE_SAVED") -> Optional[str]:
+    """Extracts a Cloudflare KV namespace ID from `wrangler kv namespace list` or `create` output."""
+    text = strip_ansi_escapes(out or "").strip()
+    if not text:
+        return None
+    target_low = str(binding or "MOVIE_SAVED").strip().lower()
+    if "[" in text:
+        try:
+            arr = extract_json_array_from_output(text)
+            for item in arr:
+                if not isinstance(item, dict):
+                    continue
+                title = str(item.get("title") or "").strip().lower()
+                kv_id = str(item.get("id") or "").strip()
+                if kv_id and re.fullmatch(r"[0-9a-f]{32}", kv_id, re.I):
+                    if title == target_low or title.endswith(f"-{target_low}") or title.endswith(f"_{target_low}") or target_low in title:
+                        return kv_id
+        except Exception:
+            pass
+    m_id = re.search(r'"id"\s*:\s*"([0-9a-f]{32})"', text, re.IGNORECASE)
+    if m_id:
+        return m_id.group(1)
+    m_toml = re.search(r'\bid\s*=\s*"([0-9a-f]{32})"', text, re.IGNORECASE)
+    if m_toml:
+        return m_toml.group(1)
+    return None
+
+
+def sync_wrangler_kv_id(repo_dir: str, binding: str, kv_id: str) -> bool:
+    """Atomically updates the KV namespace id for a given binding inside wrangler.jsonc/wrangler.json."""
+    clean_binding = str(binding or "").strip()
+    clean_id = str(kv_id or "").strip()
+    if not clean_binding or not re.fullmatch(r"[0-9a-f]{32}", clean_id, re.I):
         return False
-    dl_url = f"https://github.com/{clean}/releases/latest/download/TelePort-Universal.apk"
-    clean_json = json.dumps(clean)
-    dl_json = json.dumps(dl_url)
+    id_json = json.dumps(clean_id)
+    binding_json = re.escape(json.dumps(clean_binding))
+    pat = re.compile(
+        rf'("binding"\s*:\s*{binding_json}[^{{}}]*?"id"\s*:\s*)"(?:\\.|[^"\\])*"',
+        re.DOTALL,
+    )
     for fname in ("wrangler.jsonc", "wrangler.json"):
         fpath = Path(repo_dir) / fname
         if not fpath.is_file():
             continue
         raw = fpath.read_text(encoding="utf-8")
-        updated = re.sub(
-            r'("APK_GITHUB_REPO"\s*:\s*)"(?:\\.|[^"\\])*"',
-            lambda m: m.group(1) + clean_json,
-            raw,
-            count=1,
-        )
-        updated = re.sub(
-            r'("APK_DOWNLOAD_URL"\s*:\s*)"(?:\\.|[^"\\])*"',
-            lambda m: m.group(1) + dl_json,
-            updated,
-            count=1,
-        )
+        updated = pat.sub(lambda m: m.group(1) + id_json, raw, count=1)
         if updated != raw:
             _atomic_write_text_preserve_mode(fpath, updated)
             return True
     return False
 
 
-def load_config() -> Dict[str, str]:
+def sync_wrangler_github_apk_vars(repo_dir: str, github_repo: str) -> bool:
+    """Automatically sets APK_GITHUB_REPO & APK_DOWNLOAD_URL inside the brace-balanced 'vars' block of wrangler.jsonc."""
+    clean = normalize_github_repo(github_repo)
+    if not is_valid_github_repo(clean):
+        return False
+    dl_url = f"https://github.com/{clean}/releases/latest/download/TelePort-Universal.apk"
+    return sync_wrangler_vars(
+        repo_dir,
+        {
+            "APK_GITHUB_REPO": clean,
+            "APK_DOWNLOAD_URL": dl_url,
+        },
+    )
+
+
+def load_config() -> Dict[str, Any]:
     repo_default = detect_default_repo_dir()
     proj = read_project_settings(repo_default)
-    worker_default = proj["worker_url"] or "https://teleport.sonhartmann-1997.workers.dev"
-    defaults = {
+    worker_default = proj["worker_url"] or ""
+    defaults: Dict[str, Any] = {
         "repo_dir": repo_default,
         "vault_dir": str(DEFAULT_VAULT_DIR),
         "backup_dir": str(DEFAULT_BACKUP_DIR),
         "chunks_dir": str(DEFAULT_CHUNKS_DIR),
         "state_file": str(DEFAULT_STATE_FILE),
+        "import_input_file": "",
         "db_name": proj["db_name"] or "teleport-db",
         "worker_url": worker_default,
         "allowed_origins": proj["allowed_origins"] or worker_default,
@@ -1308,6 +1978,7 @@ def load_config() -> Dict[str, str]:
         "apk_version": proj["apk_version"] or "1.0.0",
         "github_repo": proj["github_repo"] or "",
         "pairing_pow_difficulty": proj["pairing_pow_difficulty"] or "16",
+        "expert_mode": False,
         # Non-secret IDs & usernames persisted for Auto-Fill (NEVER secrets/tokens!)
         "admin_ids": "",
         "bot_username": "",
@@ -1321,27 +1992,41 @@ def load_config() -> Dict[str, str]:
         "hydra_standby_urls": "",
         "r2_snapshot_bucket": proj.get("r2_snapshot_bucket", ""),
         "r2_snapshot_public_url": proj.get("r2_snapshot_public_url", ""),
+        "lan_beam_port": "",
     }
     try:
         if CONFIG_FILE.is_file():
             loaded = json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
             if isinstance(loaded, dict):
-                defaults.update({k: str(v) for k, v in loaded.items() if isinstance(v, str)})
+                for k, v in loaded.items():
+                    if isinstance(v, bool):
+                        defaults[k] = v
+                    elif isinstance(v, int):
+                        defaults[k] = v
+                    elif isinstance(v, str):
+                        if k == "expert_mode":
+                            defaults[k] = v.strip().lower() in ("1", "true", "yes", "on")
+                        else:
+                            defaults[k] = v
     except Exception:
         pass
 
-    # Auto-heal stale repo_dir (e.g. old non-git backup folder without node_modules) to active git repo
-    saved_repo = Path(defaults.get("repo_dir", ""))
+    # Only fall back to repo_default if saved repo_dir is empty or lacks package.json.
+    # Never silently override a deliberately chosen non-git TelePort directory (warn in UI instead).
+    saved_repo_str = str(defaults.get("repo_dir") or "").strip()
+    saved_repo = Path(saved_repo_str) if saved_repo_str else Path("")
     default_repo_path = Path(repo_default)
-    if (
-        not (saved_repo / "package.json").is_file()
-        or (
-            not (saved_repo / ".git").exists()
-            and (default_repo_path / ".git").exists()
-            and (default_repo_path / "package.json").is_file()
-        )
-    ):
-        defaults["repo_dir"] = repo_default
+    if not saved_repo_str or not (saved_repo / "package.json").is_file():
+        if not saved_repo_str or (default_repo_path / "package.json").is_file():
+            defaults["repo_dir"] = repo_default
+
+    # Fill empty R2 snapshot settings from wrangler.jsonc/wrangler.toml even when config.json already exists
+    active_repo_str = str(defaults.get("repo_dir") or "").strip()
+    eff_proj = proj if active_repo_str == repo_default else read_project_settings(active_repo_str)
+    if not str(defaults.get("r2_snapshot_bucket") or "").strip() and eff_proj.get("r2_snapshot_bucket"):
+        defaults["r2_snapshot_bucket"] = eff_proj["r2_snapshot_bucket"]
+    if not str(defaults.get("r2_snapshot_public_url") or "").strip() and eff_proj.get("r2_snapshot_public_url"):
+        defaults["r2_snapshot_public_url"] = eff_proj["r2_snapshot_public_url"]
 
     # Auto-heal stale legacy predictable /tmp/teleport-import/chunks default to private 0700 state dir
     saved_chunks = str(defaults.get("chunks_dir", "")).strip()
@@ -1351,10 +2036,14 @@ def load_config() -> Dict[str, str]:
     return defaults
 
 
-def save_config(cfg: Dict[str, str]) -> None:
+def save_config(cfg: Dict[str, Any]) -> None:
     try:
         CONFIG_DIR.mkdir(parents=True, exist_ok=True)
-        CONFIG_FILE.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+        try:
+            os.chmod(CONFIG_DIR, 0o700)
+        except OSError:
+            pass
+        _atomic_write_json_0600(CONFIG_FILE, cfg)
     except Exception:
         pass
 

@@ -113,6 +113,7 @@ class TdLibManager private constructor(
 
         const val RING_BUFFER_TTL_MS = 60_000L
         private const val RING_BUFFER_MAX_ENTRIES = 256
+        internal const val FILE_STATE_MAX_ENTRIES = 512
         private const val DEFAULT_TAG_AWAIT_TIMEOUT_MS = 3_500L
         private const val DEFAULT_RPC_TIMEOUT_MS = 20_000L
         private const val STALE_CACHE_FILE_MAX_AGE_MS = 15 * 60 * 1000L // 15 minutes
@@ -120,6 +121,64 @@ class TdLibManager private constructor(
         internal const val UNSOLICITED_FLOOD_WAIT_METHOD = "update_err"
         const val BOT_API_MSG_ID_SHIFT = 20
         val PROPAGATION_RETRY_DELAYS_MS = longArrayOf(250L, 600L, 1200L)
+
+        /**
+         * Inserts/refreshes a file state entry with bounded LRU eviction while protecting
+         * actively referenced ring-buffer and download-listener file IDs from eviction.
+         */
+        internal fun <V> putBoundedLruEntry(
+            map: ConcurrentHashMap<Int, V>,
+            order: LinkedHashSet<Int>,
+            lruLock: Any,
+            fileId: Int,
+            value: V,
+            maxEntries: Int = FILE_STATE_MAX_ENTRIES,
+            protectedFileIdsProvider: () -> Set<Int> = { emptySet() }
+        ) {
+            map[fileId] = value
+            synchronized(lruLock) {
+                order.remove(fileId)
+                order.add(fileId)
+                if (order.size > maxEntries) {
+                    val protectedIds = protectedFileIdsProvider()
+                    val iter = order.iterator()
+                    while (order.size > maxEntries && iter.hasNext()) {
+                        val candidateId = iter.next()
+                        if (candidateId == fileId || candidateId in protectedIds) {
+                            continue
+                        }
+                        iter.remove()
+                        map.remove(candidateId)
+                    }
+                }
+            }
+        }
+
+        /**
+         * Sends TDLib Close() and awaits AuthorizationStateClosed within [timeoutMs].
+         * Invokes [onConfirmedClosed] ONLY when close actually completed before timeout,
+         * preventing premature tdClient/handoverFileLock release or DB wipes while TDLib is still closing.
+         */
+        internal suspend fun awaitClientCloseWithLockGuard(
+            timeoutMs: Long,
+            sendClose: suspend () -> Unit,
+            awaitClosed: suspend () -> Unit,
+            onConfirmedClosed: () -> Unit
+        ): Boolean {
+            val closed = withTimeoutOrNull(timeoutMs) {
+                try {
+                    sendClose()
+                } catch (_e: Exception) {
+                    // Client may already be closing/closed; still await AuthorizationStateClosed
+                }
+                awaitClosed()
+                true
+            } ?: false
+            if (closed) {
+                onConfirmedClosed()
+            }
+            return closed
+        }
 
         /**
          * Converts a Bot-API `message_id` into TDLib's internal 20-bit shifted message ID (`botApiMsgId shl 20`).
@@ -624,7 +683,49 @@ class TdLibManager private constructor(
     private val ringBufferOrder = LinkedHashSet<String>()
     private val pendingTagWaiters = ConcurrentHashMap<String, CompletableDeferred<ResolvedChunkMessage>>()
     private val fileStateById = ConcurrentHashMap<Int, TdApi.File>()
+    private val fileStateLruLock = Any()
+    private val fileStateOrder = LinkedHashSet<Int>()
     private val fileProgressListeners = ConcurrentHashMap<Int, MutableSet<(TdApi.File) -> Unit>>()
+
+    private fun collectProtectedFileStateIds(): Set<Int> {
+        val protectedIds = HashSet<Int>()
+        for (entry in chunkRingBuffer.values) {
+            protectedIds.add(entry.file.id)
+        }
+        for ((id, listeners) in fileProgressListeners) {
+            val hasListeners = synchronized(listeners) { listeners.isNotEmpty() }
+            if (hasListeners) {
+                protectedIds.add(id)
+            }
+        }
+        return protectedIds
+    }
+
+    private fun putFileState(file: TdApi.File) {
+        putBoundedLruEntry(
+            map = fileStateById,
+            order = fileStateOrder,
+            lruLock = fileStateLruLock,
+            fileId = file.id,
+            value = file,
+            maxEntries = FILE_STATE_MAX_ENTRIES,
+            protectedFileIdsProvider = ::collectProtectedFileStateIds
+        )
+    }
+
+    private fun removeFileState(fileId: Int) {
+        fileStateById.remove(fileId)
+        synchronized(fileStateLruLock) {
+            fileStateOrder.remove(fileId)
+        }
+    }
+
+    private fun clearFileStateCache() {
+        fileStateById.clear()
+        synchronized(fileStateLruLock) {
+            fileStateOrder.clear()
+        }
+    }
 
     // Tracking for SendMessage -> UpdateMessageSendSucceeded(message, oldMessageId)
     private val pendingMessageSendWaiters = ConcurrentHashMap<Long, CompletableDeferred<TdApi.Message>>()
@@ -777,6 +878,32 @@ class TdLibManager private constructor(
         }
     }
 
+    private suspend fun closeClientAndAwaitClosed(
+        targetClient: Client,
+        timeoutMs: Long = 4_000L,
+        onConfirmedClosed: () -> Unit = {}
+    ): Boolean {
+        val closedSignal = clientClosedDeferreds[targetClient]
+        if (closedSignal == null) {
+            onConfirmedClosed()
+            return true
+        }
+        if (closedSignal.isCompleted) {
+            clientClosedDeferreds.remove(targetClient, closedSignal)
+            onConfirmedClosed()
+            return true
+        }
+        return awaitClientCloseWithLockGuard(
+            timeoutMs = timeoutMs,
+            sendClose = { sendOnClientSuspend(targetClient, TdApi.Close()) },
+            awaitClosed = { closedSignal.await() },
+            onConfirmedClosed = {
+                clientClosedDeferreds.remove(targetClient, closedSignal)
+                onConfirmedClosed()
+            }
+        )
+    }
+
     suspend fun suspendForProcessHandover(timeoutMs: Long = 5_000L): Boolean = clientMutex.withLock {
         val current = tdClient
         if (current == null) {
@@ -784,28 +911,27 @@ class TdLibManager private constructor(
             if (_authUiState.value !is AuthUiState.Closed) {
                 _authUiState.value = AuthUiState.Closed
             }
+            clearTransientRuntimeStateForHandover()
             return@withLock true
         }
-        return@withLock try {
-            withTimeoutOrNull(timeoutMs) {
-                try {
-                    sendOnClientSuspend(current, TdApi.Close())
-                } catch (_e: Exception) {}
-                _authUiState.first { it is AuthUiState.Closed || it is AuthUiState.FatalError }
-                true
-            } ?: false
-        } finally {
-            tdClient = null
-            releaseHandoverLock()
-            if (_authUiState.value !is AuthUiState.Closed) {
-                _authUiState.value = AuthUiState.Closed
+        return@withLock closeClientAndAwaitClosed(
+            targetClient = current,
+            timeoutMs = timeoutMs,
+            onConfirmedClosed = {
+                if (tdClient === current) {
+                    tdClient = null
+                }
+                releaseHandoverLock()
+                if (_authUiState.value !is AuthUiState.Closed) {
+                    _authUiState.value = AuthUiState.Closed
+                }
+                clearTransientRuntimeStateForHandover()
             }
-            clearTransientRuntimeStateForHandover()
-        }
+        )
     }
 
     private fun clearTransientRuntimeStateForHandover() {
-        fileStateById.clear()
+        clearFileStateCache()
         chunkRingBuffer.clear()
         synchronized(ringBufferLruLock) {
             ringBufferOrder.clear()
@@ -903,6 +1029,7 @@ class TdLibManager private constructor(
         }
 
         var didResetSession = false
+        var closeFailureError: String? = null
         clientMutex.withLock {
             val prevSessionApiId = activeTdLibApiId.takeIf { it > 0 }
                 ?: prefs.getInt(KEY_LAST_TDLIB_SESSION_API_ID, 0)
@@ -915,19 +1042,29 @@ class TdLibManager private constructor(
             keystoreVault.setCustomTgApiCredentials(apiId, validHash)
 
             if (isDifferentActiveApiId) {
-                logoutAndResetSessionLocked()
+                if (!logoutAndResetSessionLocked()) {
+                    closeFailureError = "TDLib-Client konnte vor dem Wechsel der API-ID nicht rechtzeitig geschlossen werden. Bitte erneut versuchen."
+                    return@withLock
+                }
                 didResetSession = true
             } else if (isDifferentActiveHash) {
-                // Same api_id, updated/corrected api_hash -> close active TDLib instance so ensureStarted() re-applies SetTdlibParameters
+                // Same api_id, updated/corrected api_hash -> cleanly close & await AuthorizationStateClosed before restarting
                 val existingClient = tdClient
                 if (existingClient != null) {
-                    try {
-                        withTimeoutOrNull(3_000L) {
-                            sendOnClientSuspend(existingClient, TdApi.Close())
+                    val closed = closeClientAndAwaitClosed(
+                        targetClient = existingClient,
+                        timeoutMs = 4_000L,
+                        onConfirmedClosed = {
+                            if (tdClient === existingClient) {
+                                tdClient = null
+                            }
+                            releaseHandoverLock()
                         }
-                    } catch (_e: Exception) {
+                    )
+                    if (!closed) {
+                        closeFailureError = "TDLib-Client konnte vor dem Aktualisieren des API-Hash nicht rechtzeitig geschlossen werden. Bitte erneut versuchen."
+                        return@withLock
                     }
-                    tdClient = null
                 }
                 activeTdLibApiHash = ""
             }
@@ -936,6 +1073,17 @@ class TdLibManager private constructor(
                 // Proceed directly to phone number login after SetTdlibParameters (QR remains 1-click available)
                 setPreferQrAuthentication(false)
             }
+        }
+
+        if (closeFailureError != null) {
+            return ApiCredentialChangeResult(
+                ok = false,
+                sessionReset = false,
+                source = TeleportKeystoreVault.TdLibCredentialSource.CUSTOM.wireName,
+                effectiveApiId = apiId,
+                waitingForCredentials = _authUiState.value is AuthUiState.WaitingForApiCredentials,
+                error = closeFailureError
+            )
         }
 
         ensureStarted(serverUrl)
@@ -988,6 +1136,7 @@ class TdLibManager private constructor(
     ): ApiCredentialChangeResult {
         var didResetSession = false
         var nextResolved: TeleportKeystoreVault.ResolvedTdLibCredentials? = null
+        var closeFailureError: String? = null
 
         clientMutex.withLock {
             val prevSessionApiId = activeTdLibApiId.takeIf { it > 0 }
@@ -999,12 +1148,27 @@ class TdLibManager private constructor(
                 (tdClient != null && nextResolved == null)
 
             if (needsReset) {
-                logoutAndResetSessionLocked()
+                if (!logoutAndResetSessionLocked()) {
+                    closeFailureError = "TDLib-Client konnte vor dem Zurücksetzen nicht rechtzeitig geschlossen werden. Bitte erneut versuchen."
+                    return@withLock
+                }
                 didResetSession = true
             }
             if (nextResolved == null) {
                 _authUiState.value = AuthUiState.WaitingForApiCredentials()
             }
+        }
+
+        if (closeFailureError != null) {
+            val resolvedNow = keystoreVault.resolveEffectiveTdLibCredentials()
+            return ApiCredentialChangeResult(
+                ok = false,
+                sessionReset = false,
+                source = resolvedNow?.source?.wireName ?: "none",
+                effectiveApiId = resolvedNow?.apiId,
+                waitingForCredentials = resolvedNow == null,
+                error = closeFailureError
+            )
         }
 
         if (nextResolved != null) {
@@ -1043,10 +1207,11 @@ class TdLibManager private constructor(
     }
 
     /**
-     * Performs a clean TDLib `LogOut` + `Close` and wipes the local TDLib session database
-     * before switching to a different `api_id`.
+     * Performs a clean TDLib `LogOut` + `Close`, awaits `AuthorizationStateClosed` via
+     * `clientClosedDeferreds`, and ONLY wipes the local TDLib session database + releases
+     * `handoverFileLock` once the native client is confirmed closed.
      */
-    private suspend fun logoutAndResetSessionLocked() {
+    private suspend fun logoutAndResetSessionLocked(): Boolean {
         val existingClient = tdClient
         if (existingClient != null) {
             _authUiState.value = AuthUiState.LoggingOut
@@ -1056,18 +1221,27 @@ class TdLibManager private constructor(
                 }
             } catch (_e: Exception) {
             }
-            try {
-                withTimeoutOrNull(3_000L) {
-                    sendOnClientSuspend(existingClient, TdApi.Close())
+            val closed = closeClientAndAwaitClosed(
+                targetClient = existingClient,
+                timeoutMs = 4_000L,
+                onConfirmedClosed = {
+                    if (tdClient === existingClient) {
+                        tdClient = null
+                    }
+                    releaseHandoverLock()
                 }
-            } catch (_e: Exception) {
+            )
+            if (!closed) {
+                return false
             }
-            tdClient = null
+        } else {
+            releaseHandoverLock()
         }
         loggedInTgUserId.set(0L)
         activeTdLibApiId = 0
         activeTdLibApiHash = ""
         wipeLocalTdLibDatabaseLocked()
+        return true
     }
 
     private fun wipeLocalTdLibDatabaseLocked() {
@@ -1155,12 +1329,19 @@ class TdLibManager private constructor(
     private fun handleIncomingTdLibObject(obj: TdApi.Object?, sourceClient: Client? = null) {
         if (obj is TdApi.UpdateAuthorizationState) {
             if (obj.authorizationState is TdApi.AuthorizationStateClosed && sourceClient != null) {
-                clientClosedDeferreds.remove(sourceClient)?.complete(Unit)
+                clientClosedDeferreds[sourceClient]?.complete(Unit)
+                if (clientClosedDeferreds.size > 16) {
+                    for ((clientKey, deferred) in clientClosedDeferreds.entries) {
+                        if (clientKey !== tdClient && clientKey !== sourceClient && deferred.isCompleted) {
+                            clientClosedDeferreds.remove(clientKey, deferred)
+                        }
+                    }
+                }
             }
             if (sourceClient != null && sourceClient !== tdClient) {
                 return
             }
-            handleAuthorizationState(obj.authorizationState)
+            handleAuthorizationState(obj.authorizationState, sourceClient)
             return
         }
         if (sourceClient != null && sourceClient !== tdClient) {
@@ -1201,7 +1382,7 @@ class TdLibManager private constructor(
         }
     }
 
-    private fun handleAuthorizationState(state: TdApi.AuthorizationState?) {
+    private fun handleAuthorizationState(state: TdApi.AuthorizationState?, sourceClient: Client? = null) {
         when (state) {
             is TdApi.AuthorizationStateWaitTdlibParameters -> {
                 scope.launch {
@@ -1239,9 +1420,10 @@ class TdLibManager private constructor(
             }
 
             is TdApi.AuthorizationStateReady -> {
+                val expectedClient = sourceClient ?: tdClient
                 recoveryAttemptCount.set(0)
                 scope.launch {
-                    onAuthorizationStateReady()
+                    onAuthorizationStateReady(expectedClient)
                 }
             }
 
@@ -1254,9 +1436,11 @@ class TdLibManager private constructor(
             }
 
             is TdApi.AuthorizationStateClosed -> {
-                _authUiState.value = AuthUiState.Closed
-                tdClient = null
-                releaseHandoverLock()
+                if (sourceClient == null || tdClient === sourceClient) {
+                    _authUiState.value = AuthUiState.Closed
+                    tdClient = null
+                    releaseHandoverLock()
+                }
             }
         }
     }
@@ -1343,19 +1527,26 @@ class TdLibManager private constructor(
             } else if (isInvalidApiCreds) {
                 activeTdLibApiId = 0
                 activeTdLibApiHash = ""
-                val failedClient = tdClient
-                if (failedClient != null) {
-                    try {
-                        withTimeoutOrNull(2_000L) {
-                            sendOnClientSuspend(failedClient, TdApi.Close())
-                        }
-                    } catch (_closeErr: Exception) {
+                clientMutex.withLock {
+                    val failedClient = tdClient
+                    if (failedClient != null) {
+                        closeClientAndAwaitClosed(
+                            targetClient = failedClient,
+                            timeoutMs = 4_000L,
+                            onConfirmedClosed = {
+                                if (tdClient === failedClient) {
+                                    tdClient = null
+                                }
+                                releaseHandoverLock()
+                            }
+                        )
+                    } else {
+                        releaseHandoverLock()
                     }
-                    tdClient = null
+                    _authUiState.value = AuthUiState.WaitingForApiCredentials(
+                        errorHint = "Telegram lehnt API-ID oder API-Hash ab (${e.message}). Bitte Eingabe prüfen."
+                    )
                 }
-                _authUiState.value = AuthUiState.WaitingForApiCredentials(
-                    errorHint = "Telegram lehnt API-ID oder API-Hash ab (${e.message}). Bitte Eingabe prüfen."
-                )
             } else {
                 _authUiState.value = AuthUiState.FatalError("TDLib-Parameter-Fehler: ${e.message}")
             }
@@ -1366,18 +1557,24 @@ class TdLibManager private constructor(
         }
     }
 
-    private suspend fun closeClientWithoutWipeForClockSync() {
+    private suspend fun closeClientWithoutWipeForClockSync() = clientMutex.withLock {
         val currentClient = tdClient
-        tdClient = null
         if (currentClient != null) {
-            try {
-                withTimeoutOrNull(2_000L) {
-                    sendOnClientSuspend(currentClient, TdApi.Close())
+            closeClientAndAwaitClosed(
+                targetClient = currentClient,
+                timeoutMs = 4_000L,
+                onConfirmedClosed = {
+                    if (tdClient === currentClient) {
+                        tdClient = null
+                    }
+                    releaseHandoverLock()
+                    _authUiState.value = AuthUiState.Uninitialized
                 }
-            } catch (_e: Exception) {
-            }
+            )
+        } else {
+            releaseHandoverLock()
+            _authUiState.value = AuthUiState.Uninitialized
         }
-        _authUiState.value = AuthUiState.Uninitialized
     }
 
     // =========================================================================
@@ -1534,25 +1731,39 @@ class TdLibManager private constructor(
         me.id
     }
 
-    private suspend fun onAuthorizationStateReady() {
+    private suspend fun onAuthorizationStateReady(expectedClient: Client?) {
+        if (expectedClient == null || tdClient !== expectedClient) {
+            return
+        }
         try {
             val me = executeTdFunction<TdApi.User>(TdApi.GetMe(), methodKey = "getMe")
+            if (tdClient !== expectedClient) {
+                return
+            }
             loggedInTgUserId.set(me.id)
             _authUiState.value = AuthUiState.Ready(tgUserId = me.id)
 
             // 1. Report GetMe().id once to POST /api/devices/self/delivery-target
             registerSecondaryAccountDeliveryTargetOnce(me.id)
 
+            if (tdClient !== expectedClient) {
+                return
+            }
             // 2. Save encrypted minimal auth-session snapshot in noBackupFilesDir/tdlib_db for DATABASE_BROKEN recovery
             saveEncryptedAuthSnapshot()
 
             // 3. Bot-DM cleanup is owned exclusively by the Cloudflare Worker's active_delivery_chunks LRU-3
             //    eviction & cross-device refcounting (never revoke active 36h tp:* messages on app startup).
 
+            if (tdClient !== expectedClient) {
+                return
+            }
             // 4. Cap TDLib file cache (~350 MB) via OptimizeStorage so Fire TV Sticks never hit ENOSPC
             optimizeStorageForFireTv()
         } catch (_e: Exception) {
-            _authUiState.value = AuthUiState.Ready(tgUserId = loggedInTgUserId.get())
+            if (tdClient === expectedClient) {
+                _authUiState.value = AuthUiState.Ready(tgUserId = loggedInTgUserId.get())
+            }
         }
     }
 
@@ -1818,12 +2029,15 @@ class TdLibManager private constructor(
         }
 
         val extracted = extractPolymorphicMedia(msg.content) ?: return
-        fileStateById[extracted.file.id] = extracted.file
-
         val trimmedCaption = extracted.captionText.trim()
         if (!trimmedCaption.startsWith("tp:")) {
+            if (cachedBotChat == 0L) {
+                return
+            }
+            putFileState(extracted.file)
             return
         }
+        putFileState(extracted.file)
 
         val resolved = ResolvedChunkMessage(
             correlationTag = trimmedCaption,
@@ -1977,7 +2191,7 @@ class TdLibManager private constructor(
                 for (msg in messages) {
                     if (msg == null) continue
                     val extracted = extractPolymorphicMedia(msg.content) ?: continue
-                    fileStateById[extracted.file.id] = extracted.file
+                    putFileState(extracted.file)
                     val cap = extracted.captionText.trim()
                     if (cap.startsWith("tp:")) {
                         val entry = ResolvedChunkMessage(
@@ -2020,7 +2234,7 @@ class TdLibManager private constructor(
 
     private fun handleUpdateFile(file: TdApi.File?) {
         if (file == null) return
-        fileStateById[file.id] = file
+        putFileState(file)
 
         // Update matching file references inside the 60s RAM ring buffer
         for ((tag, existing) in chunkRingBuffer) {
@@ -2081,7 +2295,7 @@ class TdLibManager private constructor(
             TdApi.DownloadFile(fileId, priority, offset, limit, synchronous),
             methodKey = "downloadFile"
         )
-        fileStateById[file.id] = file
+        putFileState(file)
         return file
     }
 
@@ -2125,7 +2339,7 @@ class TdLibManager private constructor(
             TdApi.GetFile(fileId),
             methodKey = "getFile"
         )
-        fileStateById[file.id] = file
+        putFileState(file)
         return file
     }
 
@@ -2142,7 +2356,7 @@ class TdLibManager private constructor(
             )
         } catch (_e: Exception) {
         } finally {
-            fileStateById.remove(fileId)
+            removeFileState(fileId)
             val staleTags = mutableListOf<String>()
             for ((tag, entry) in chunkRingBuffer) {
                 if (entry.file.id == fileId && chunkRingBuffer.remove(tag, entry)) {
@@ -2247,7 +2461,7 @@ class TdLibManager private constructor(
                 "Kanal-Nachricht ($sourceChatId / botMsgId=$botApiMsgId / tdlibMsgId=$tdlibMsgId) enthält keine unterstützte Mediendatei."
             )
 
-        fileStateById[extracted.file.id] = extracted.file
+        putFileState(extracted.file)
         ResolvedChunkMessage(
             correlationTag = "direct:$sourceChatId:$botApiMsgId",
             chatId = sourceChatId,
@@ -2273,7 +2487,7 @@ class TdLibManager private constructor(
             ?: throw IOException("Nachricht ($chatId / $localMsgId) bei FILE_REFERENCE_EXPIRED-Erneuerung ohne Medieninhalt.")
 
         val freshFile = extracted.file
-        fileStateById[freshFile.id] = freshFile
+        putFileState(freshFile)
 
         // Update matching entry in 60s ring buffer if present
         for ((tag, existing) in chunkRingBuffer) {
@@ -2296,7 +2510,7 @@ class TdLibManager private constructor(
         if (message == null || oldMessageId == 0L) return
         val now = System.currentTimeMillis()
         extractPolymorphicMedia(message.content)?.let { extracted ->
-            fileStateById[extracted.file.id] = extracted.file
+            putFileState(extracted.file)
         }
         recentSucceededMessagesByOldId[oldMessageId] = Pair(message, now)
         evictStaleMessageSendCaches(now)
@@ -2670,10 +2884,13 @@ class TdLibManager private constructor(
             }
             if (mustResetCorruptDb) {
                 try {
+                    authSnapshotFile.delete()
+                    authSnapshotTmpFile.delete()
+                } catch (_e: Exception) {
+                }
+                try {
                     tdlibDatabaseDirectory.listFiles()?.forEach { file ->
-                        if (file.name != authSnapshotFile.name) {
-                            file.deleteRecursively()
-                        }
+                        file.deleteRecursively()
                     }
                 } catch (_e: Exception) {
                 }
@@ -2775,26 +2992,25 @@ class TdLibManager private constructor(
         }
 
         val oldClient = tdClient
-        tdClient = null
         if (oldClient != null) {
-            val closedSignal = clientClosedDeferreds[oldClient]
-            try {
-                withTimeoutOrNull(4_000L) {
-                    sendOnClientSuspend(oldClient, TdApi.Close())
-                }
-            } catch (_e: Exception) {
-                // Best-effort close of the broken native client before touching tdlib_db
-            }
-            if (closedSignal != null) {
-                try {
-                    withTimeoutOrNull(4_000L) {
-                        closedSignal.await()
+            val closed = closeClientAndAwaitClosed(
+                targetClient = oldClient,
+                timeoutMs = 4_000L,
+                onConfirmedClosed = {
+                    if (tdClient === oldClient) {
+                        tdClient = null
                     }
-                } catch (_e: Exception) {
-                } finally {
-                    clientClosedDeferreds.remove(oldClient, closedSignal)
+                    releaseHandoverLock()
                 }
+            )
+            if (!closed) {
+                _authUiState.value = AuthUiState.FatalError(
+                    "TDLib-Client konnte vor dem Datenbank-Recovery nicht rechtzeitig geschlossen werden."
+                )
+                return@withLock
             }
+        } else {
+            releaseHandoverLock()
         }
         val dbDir = tdlibDatabaseDirectory
         val maxEncryptedSnapshotBytes = 16L * 1024L * 1024L

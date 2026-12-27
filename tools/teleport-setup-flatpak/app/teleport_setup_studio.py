@@ -35,6 +35,7 @@ from studio_modules.helpers_core import (  # noqa: E402, F401
     ANSI_ESCAPE_RE,
     APP_ID,
     APP_NAME,
+    BOT_TOKEN_RE,
     CONFIG_DIR,
     CONFIG_FILE,
     DEFAULT_BACKUP_DIR,
@@ -43,11 +44,14 @@ from studio_modules.helpers_core import (  # noqa: E402, F401
     DEFAULT_STATE_FILE,
     DEFAULT_VAULT_DIR,
     FORBIDDEN_VAULT_CF_KEYS,
+    GITHUB_REPO_FULL_RE,
     HOME,
     IN_FLATPAK,
     LOCAL_GH_BIN,
+    MAX_AUTO_DETECTED_CHANNELS,
     OFFLINE_MIN_FREE_BYTES,
     STUDIO_LOG_FILE,
+    TMDB_JWT_RE,
     _RE_CHANNEL_ID_CANON,
     build_host_command,
     build_storage_channels_insert_ignore_sql,
@@ -60,16 +64,29 @@ from studio_modules.helpers_core import (  # noqa: E402, F401
     encode_qr_matrix,
     extract_json_array_from_output,
     extract_json_object_from_output,
+    extract_kv_namespace_id_from_output,
+    extract_telegram_bot_token,
+    extract_telegram_bot_tokens,
+    extract_tmdb_jwt_bearer,
+    extract_workers_dev_url_from_output,
+    fetch_telegram_bot_updates_chats,
     fetch_telegram_bot_username,
     filter_active_lan_beam_keys,
     find_local_lan_ipv4,
     gh_binary,
+    is_tmdb_jwt_bearer,
+    is_valid_github_repo,
+    is_valid_telegram_bot_token,
     load_admin_contacts_0600,
     load_config,
     load_vault_secrets_0600,
+    merge_bot_usernames_csv,
+    normalize_github_repo,
     normalize_telegram_channel_id,
     read_project_settings,
     redact_sensitive_log_text,
+    sanitize_channel_ids_input,
+    sanitize_delivery_bot_tokens_input,
     save_admin_contact_0600,
     save_config,
     save_vault_secrets_0600,
@@ -77,8 +94,12 @@ from studio_modules.helpers_core import (  # noqa: E402, F401
     strip_ansi_escapes,
     sync_wrangler_d1_id,
     sync_wrangler_github_apk_vars,
+    sync_wrangler_kv_id,
     sync_wrangler_vars,
     upsert_admin_contact_by_hash_0600,
+    validate_admin_ids_csv,
+    validate_allowed_origins_csv,
+    validate_https_url,
 )
 from studio_modules.helpers_diagnostics import (  # noqa: E402, F401
     SECONDARY_STEP_IDS,
@@ -165,6 +186,14 @@ class TelePortSetupWindow(
         self._lan_bound_endpoint: str = ""
         self._lan_allowed_keys: Dict[str, str] = {}
         self._lan_keys_lock = threading.Lock()
+        self._lan_state_lock = threading.Lock()
+        self._import_state_lock = threading.Lock()
+        self._last_preview_chunks: Optional[int] = None
+        self._last_preview_input_file: str = ""
+        self._upload_resume_systemd_active: bool = False
+        self._upload_resume_reg_gen: int = 0
+        self._adm_bot_lookup_timer_id: Optional[int] = None
+        self._adm_bot_lookup_gen: int = 0
         self.connect("close-request", self._on_window_close_cleanup)
         self._install_css_provider()
 
@@ -209,7 +238,7 @@ class TelePortSetupWindow(
         self.sidebar_tools_btn.set_margin_start(8)
         self.sidebar_tools_btn.set_margin_end(8)
         self.sidebar_tools_btn.set_margin_bottom(8)
-        self.sidebar_tools_btn.set_tooltip_text("Ersteinrichtung (Schlüssel, Cloudflare, Android-App) & Notfall-Werkzeuge ein-/ausblenden")
+        self.sidebar_tools_btn.set_tooltip_text("Einrichtung (Schlüssel, Server & Bot, App) & Notfall-Werkzeuge ein-/ausblenden")
         self.sidebar_tools_btn.connect("toggled", self._on_toggle_sidebar_tools)
         sidebar_box.append(self.sidebar_tools_btn)
 
@@ -219,15 +248,18 @@ class TelePortSetupWindow(
         # --- Right Content Pane ---
         content_toolbar = Adw.ToolbarView()
         content_header = Adw.HeaderBar()
-        self.content_title = Adw.WindowTitle(title="Willkommen", subtitle="Schritt-für-Schritt-Einrichtung")
+        self.content_title = Adw.WindowTitle(title="Übersicht", subtitle="Dein aktueller Status auf einen Blick")
         content_header.set_title_widget(self.content_title)
         self.header_all_green_btn = Gtk.Button(label="Prüfen")
         self.header_all_green_btn.set_visible(False)
         self.header_all_green_btn.connect("clicked", self._on_header_all_green_clicked)
-        self.expert_mode_btn = Gtk.ToggleButton(label="Experten-Modus")
-        self.expert_mode_btn.set_visible(False)
-        self.expert_mode_btn.set_active(False)
+        init_expert = bool(self.cfg.get("expert_mode", False))
+        self.expert_mode_btn = Gtk.ToggleButton(label="Erweitert")
+        self.expert_mode_btn.add_css_class("flat")
+        self.expert_mode_btn.set_tooltip_text("Zeigt oder versteckt Profi-Werkzeuge")
+        self.expert_mode_btn.set_active(init_expert)
         self.expert_mode_btn.connect("toggled", self._on_toggle_expert_mode)
+        content_header.pack_end(self.expert_mode_btn)
         self.spinner = Gtk.Spinner()
         self.spinner.set_visible(False)
         content_header.pack_end(self.spinner)
@@ -269,8 +301,8 @@ class TelePortSetupWindow(
         root_box.append(Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL))
         root_box.append(self._build_status_and_log_bar())
 
-        # Always open in calm 3-tab everyday mode; user can expand Setup & Werkzeuge with 1 click anytime
-        self._apply_expert_mode(False)
+        # Restore saved expert_mode preference (defaults to calm everyday view)
+        self._apply_expert_mode(init_expert)
         self.sidebar_list.select_row(self._sidebar_rows["start"])
         self._load_all_fields_from_vault()
         self._refresh_autofill_status()

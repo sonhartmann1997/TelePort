@@ -569,8 +569,32 @@ object TeleportCrypto {
         }
     }
 
+    fun decryptGcmEnvelope(
+        envelopeBytes: ByteArray,
+        masterKey: ByteArray,
+        aad: String,
+        maxBytes: Int = INFLATE_MAX_CATALOG_BYTES
+    ): String {
+        val bytes = decryptGcmEnvelopeBytes(envelopeBytes, masterKey, aad, maxBytes)
+        return try {
+            String(bytes, Charsets.UTF_8)
+        } finally {
+            Arrays.fill(bytes, 0.toByte())
+        }
+    }
+
     fun decryptGcmEnvelopeBytes(
         envelopeB64u: String,
+        masterKey: ByteArray,
+        aad: String,
+        maxBytes: Int = INFLATE_MAX_CATALOG_BYTES
+    ): ByteArray {
+        val envelope = decodeBase64Url(envelopeB64u)
+        return decryptGcmEnvelopeBytes(envelope, masterKey, aad, maxBytes)
+    }
+
+    fun decryptGcmEnvelopeBytes(
+        envelope: ByteArray,
         masterKey: ByteArray,
         aad: String,
         maxBytes: Int = INFLATE_MAX_CATALOG_BYTES
@@ -579,7 +603,6 @@ object TeleportCrypto {
         require(maxBytes in 1..INFLATE_MAX_SNAPSHOT_CHUNK_BYTES) {
             "Invalid maxBytes ($maxBytes): must be in 1..$INFLATE_MAX_SNAPSHOT_CHUNK_BYTES"
         }
-        val envelope = decodeBase64Url(envelopeB64u)
         val headerLen = 1 + GCM_SALT_BYTES + GCM_IV_BYTES
         require(envelope.size >= headerLen + GCM_PADDING_BLOCK_BYTES + GCM_TAG_BYTES) {
             "GCM envelope too short (${envelope.size} bytes)"
@@ -590,7 +613,6 @@ object TeleportCrypto {
 
         val salt = envelope.copyOfRange(1, 1 + GCM_SALT_BYTES)
         val iv = envelope.copyOfRange(1 + GCM_SALT_BYTES, headerLen)
-        val cipherWithTag = envelope.copyOfRange(headerLen, envelope.size)
         val aadBytes = aad.toByteArray(Charsets.UTF_8)
 
         val subkey = hkdfSha256(ikm = masterKey, salt = salt, info = aadBytes, length = KEY_BYTES_256)
@@ -598,7 +620,7 @@ object TeleportCrypto {
             val cipher = newAesCipher("AES/GCM/NoPadding")
             cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(subkey, "AES"), GCMParameterSpec(GCM_TAG_BITS, iv))
             cipher.updateAAD(aadBytes)
-            val paddedFrame = cipher.doFinal(cipherWithTag)
+            val paddedFrame = cipher.doFinal(envelope, headerLen, envelope.size - headerLen)
             try {
                 return unpackDeflated256Block(paddedFrame, maxBytes)
             } finally {
@@ -606,6 +628,42 @@ object TeleportCrypto {
             }
         } finally {
             Arrays.fill(subkey, 0.toByte())
+        }
+    }
+
+    /**
+     * Dual-version GCM Read (0x02 + legacy 0x01) from raw binary envelope bytes with explicit decompression cap.
+     * Avoids redundant Binary -> Base64URL -> Binary allocations on 1-GB Fire TV Sticks.
+     */
+    fun decryptGcmEnvelopeAuto(
+        envelopeBytes: ByteArray,
+        masterKey: ByteArray,
+        aadV2: String,
+        aadV1: String,
+        bucketSize: Int,
+        maxBytes: Int
+    ): String {
+        require(maxBytes in 1..INFLATE_MAX_SNAPSHOT_CHUNK_BYTES) {
+            "Invalid maxBytes ($maxBytes): must be in 1..$INFLATE_MAX_SNAPSHOT_CHUNK_BYTES"
+        }
+        require(envelopeBytes.size >= 2) { "GCM envelope too short (${envelopeBytes.size} bytes)" }
+        return when (envelopeBytes[0]) {
+            TeleportCryptoV2.ENVELOPE_VERSION_V2 -> TeleportCryptoV2.decryptGcmV2Envelope(
+                envelopeBytes = envelopeBytes,
+                masterKey32 = masterKey,
+                aadUtf8 = aadV2,
+                bucketSize = bucketSize,
+                maxInflateBytes = maxBytes
+            )
+            ENVELOPE_VERSION_V1 -> decryptGcmEnvelope(
+                envelopeBytes = envelopeBytes,
+                masterKey = masterKey,
+                aad = aadV1,
+                maxBytes = maxBytes
+            )
+            else -> throw IllegalArgumentException(
+                "Unsupported GCM envelope version: 0x${String.format("%02x", envelopeBytes[0])}"
+            )
         }
     }
 
@@ -620,24 +678,15 @@ object TeleportCrypto {
         bucketSize: Int,
         maxBytes: Int
     ): String {
-        require(maxBytes in 1..INFLATE_MAX_SNAPSHOT_CHUNK_BYTES) {
-            "Invalid maxBytes ($maxBytes): must be in 1..$INFLATE_MAX_SNAPSHOT_CHUNK_BYTES"
-        }
         val raw = decodeBase64Url(envelopeB64u)
-        require(raw.size >= 2) { "GCM envelope too short (${raw.size} bytes)" }
-        return when (raw[0]) {
-            TeleportCryptoV2.ENVELOPE_VERSION_V2 -> TeleportCryptoV2.decryptGcmV2Envelope(
-                envelopeB64u = envelopeB64u,
-                masterKey32 = masterKey,
-                aadUtf8 = aadV2,
-                bucketSize = bucketSize,
-                maxInflateBytes = maxBytes
-            )
-            ENVELOPE_VERSION_V1 -> decryptGcmEnvelope(envelopeB64u, masterKey, aadV1, maxBytes)
-            else -> throw IllegalArgumentException(
-                "Unsupported GCM envelope version: 0x${String.format("%02x", raw[0])}"
-            )
-        }
+        return decryptGcmEnvelopeAuto(
+            envelopeBytes = raw,
+            masterKey = masterKey,
+            aadV2 = aadV2,
+            aadV1 = aadV1,
+            bucketSize = bucketSize,
+            maxBytes = maxBytes
+        )
     }
 
     // =========================================================================

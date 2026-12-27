@@ -875,5 +875,68 @@ class OfflineVaultAndLanP2pTest {
             try { ss.close() } catch (_e: Exception) {}
         }
     }
+
+    @Test
+    fun lanDirectP2pServer_writeTimeoutWatchdogClosesStalledSocketAndKeepsPoolResponsive() {
+        val dir = createTempDirectory("tp_lan_write_watchdog_test_").toFile()
+        val server = LanDirectP2pServer()
+        val dummySs = java.net.ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"))
+        val dummyClient = Socket("127.0.0.1", dummySs.localPort)
+        val stalledServerSide = dummySs.accept()
+        try {
+            val (devPriv, pubB64u) = generateTestEd25519Pair()
+            val chunkFile = OfflineVaultManager.resolveEncryptedChunkFile(dir, "src_watchdog", 0)
+            chunkFile.parentFile?.mkdirs()
+            val payload = ByteArray(4096) { ((it * 13) and 0xFF).toByte() }
+            chunkFile.writeBytes(payload)
+
+            val bound = server.start(
+                noBackupFilesDir = dir,
+                allowedDevicePubKeysB64u = mapOf("dev_firetv_1" to pubB64u),
+                bindHostOverride = "127.0.0.1",
+                writeStallTimeoutMs = 200L
+            )
+            assertNotNull(bound)
+            val (host, port) = bound!!
+
+            val writeMapField = LanDirectP2pServer::class.java.getDeclaredField("activeWriteLastProgressNanos")
+            writeMapField.isAccessible = true
+            @Suppress("UNCHECKED_CAST")
+            val activeWrites = writeMapField.get(server) as java.util.concurrent.ConcurrentHashMap<Socket, java.util.concurrent.atomic.AtomicLong>
+
+            // Simulate a client socket whose out.write() has stalled beyond the 200ms watchdog timeout
+            activeWrites[stalledServerSide] = java.util.concurrent.atomic.AtomicLong(
+                System.nanoTime() - TimeUnit.MILLISECONDS.toNanos(500L)
+            )
+
+            val deadline = System.currentTimeMillis() + 2_000L
+            while (!stalledServerSide.isClosed && System.currentTimeMillis() < deadline) {
+                Thread.sleep(25L)
+            }
+            assertTrue("Write-timeout watchdog MUST forcibly close stalled socket", stalledServerSide.isClosed)
+            assertFalse("Stalled socket MUST be evicted from activeWriteLastProgressNanos", activeWrites.containsKey(stalledServerSide))
+
+            // Healthy client transfer continues unaffected
+            val slice = LanDirectP2pClient.fetchEncryptedChunkRange(
+                host = host,
+                port = port,
+                sourceId = "src_watchdog",
+                chunkIndex = 0,
+                offset = 0L,
+                length = 1024L,
+                deviceId = "dev_firetv_1",
+                devicePrivSeed32 = devPriv,
+                allowLoopbackForTest = true
+            )
+            assertNotNull(slice)
+            assertTrue(slice!!.contentEquals(payload.copyOfRange(0, 1024)))
+        } finally {
+            server.stop()
+            try { dummyClient.close() } catch (_e: Exception) {}
+            try { stalledServerSide.close() } catch (_e: Exception) {}
+            try { dummySs.close() } catch (_e: Exception) {}
+            dir.deleteRecursively()
+        }
+    }
 }
 

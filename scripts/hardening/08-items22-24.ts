@@ -44,6 +44,7 @@ import { TelePortClientKeyring, TelePortKeyring, TP_TG_RECOVERY_PART_B_SLOT } fr
 // eslint-disable-next-line @typescript-eslint/ban-ts-comment
 // @ts-ignore - ESM build script
 import { assembleWorkerFromModules, extractStaticTmaAssets } from '../build-worker.mjs';
+import { computeZkSourceAllowlistHash, runBulkCatalogImport } from '../import-catalog-bulk';
 import {
   CHUNK_200MB,
   listWorkerModuleGroupFiles,
@@ -871,6 +872,195 @@ export async function testItem23CatalogKeyVipAutomaticGrantAndRevocation(): Prom
     assert.strictEqual(airlockChRes.status, 403, 'Non-storage (airlock) channel must be blocked with 403 FORBIDDEN_STREAM_SOURCE');
     const airlockChJson = (await airlockChRes.json()) as { code?: string };
     assert.strictEqual(airlockChJson.code, 'FORBIDDEN_STREAM_SOURCE');
+
+    // 23.4c: Opaque HMAC zk_source_allowlist emitted by bulk import + case-insensitive TG_EXPORT_ parity block + non-admin subtitles block + fail-closed D1 503
+    {
+      const tmpBulkDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tp-zk-allow-'));
+      try {
+        const ndjsonPath = path.join(tmpBulkDir, 'catalog.ndjson');
+        const outDir = path.join(tmpBulkDir, 'sql-out');
+        const appKeyBytes = webcrypto.getRandomValues(new Uint8Array(32));
+        fs.writeFileSync(
+          ndjsonPath,
+          JSON.stringify({
+            tmdb_id: 99001,
+            media_id: 'm_99001',
+            media_type: 'movie',
+            title: 'ZK Secret Movie',
+            sources: [
+              { file_id: 'tg_export_-1005556667778_12345', role: 'data' },
+              { file_id: 'tg_export_-1005556667778_55555', role: 'parity' },
+            ],
+          }) + '\n',
+          'utf8'
+        );
+        const bulkRes = await runBulkCatalogImport({
+          inputPath: ndjsonPath,
+          format: 'ndjson',
+          outDir,
+          keyVersion: 1,
+          startRevision: 1,
+          dryRun: false,
+          mapInvalidIds: false,
+          maxRowsPerChunk: 500,
+          maxChunkBytes: 5 * 1024 * 1024,
+          appKeyBytes,
+          userIdPepper: userPepper,
+          nowMs,
+        });
+        const generatedSql = bulkRes.manifest.chunks
+          .map((c) => fs.readFileSync(path.join(outDir, c.file), 'utf8'))
+          .join('\n');
+        const allowLines = generatedSql
+          .split('\n')
+          .filter((ln) => ln.includes('zk_source_allowlist'));
+        assert.ok(allowLines.length >= 2, 'Bulk import with userIdPepper must emit zk_source_allowlist statements');
+        const expectedHash = computeZkSourceAllowlistHash(userPepper, 'tg_export_-1005556667778_12345');
+        const parityHash = computeZkSourceAllowlistHash(userPepper, 'tg_export_-1005556667778_55555');
+        assert.ok(generatedSql.includes(expectedHash), 'Bulk import SQL must contain opaque HMAC hash for data source');
+        assert.ok(!generatedSql.includes(parityHash), 'Bulk import SQL must NOT include parity slab in zk_source_allowlist');
+        assert.ok(
+          !allowLines.some((ln) => ln.includes('12345') || ln.includes('ZK Secret Movie')),
+          'zk_source_allowlist SQL must remain zero-knowledge (no plaintext message_id or title)'
+        );
+
+        // Apply only the zk_source_allowlist statements to our in-memory SQLite D1
+        for (const ln of allowLines) sqlite.exec(ln);
+
+        // Exact hashed source succeeds (even with uppercase TG_EXPORT_)
+        const zkHashedStreamRes = await worker.fetch(
+          new Request('https://teleport.example/api/tma/stream', {
+            method: 'POST',
+            headers: tmaHeaders('198.51.100.232', keyUserToken),
+            body: JSON.stringify({ fileId: 'TG_EXPORT_-1005556667778_12345', chatId: String(keyUserId), title: 'ZK Hashed OK' }),
+          }),
+          workerEnv,
+          workerCtx
+        );
+        assert.strictEqual(zkHashedStreamRes.status, 200, 'Hashed ZK catalog source must succeed (case-insensitive TG_EXPORT_)');
+
+        // Arbitrary unhashed msgId on the SAME active storage channel MUST now be blocked with 403
+        const zkUnhashedStreamRes = await worker.fetch(
+          new Request('https://teleport.example/api/tma/stream', {
+            method: 'POST',
+            headers: tmaHeaders('198.51.100.232', keyUserToken),
+            body: JSON.stringify({ fileId: 'TG_EXPORT_-1005556667778_99999', chatId: String(keyUserId), title: 'ZK Arbitrary Blocked' }),
+          }),
+          workerEnv,
+          workerCtx
+        );
+        assert.strictEqual(zkUnhashedStreamRes.status, 403, 'Arbitrary unhashed msgId in zk_source_allowlist channel must return 403');
+        assert.strictEqual(((await zkUnhashedStreamRes.json()) as { code?: string }).code, 'FORBIDDEN_STREAM_SOURCE');
+
+        const zkUnhashedBatchRes = await worker.fetch(
+          new Request('https://teleport.example/api/tma/stream-batch', {
+            method: 'POST',
+            headers: tmaHeaders('198.51.100.232', keyUserToken),
+            body: JSON.stringify({
+              chatId: String(keyUserId),
+              items: [{ fileId: 'TG_EXPORT_-1005556667778_55555', caption: 'Parity Batch Blocked' }],
+            }),
+          }),
+          workerEnv,
+          workerCtx
+        );
+        assert.strictEqual(zkUnhashedBatchRes.status, 403, 'Uppercase TG_EXPORT_ parity/unhashed batch item must return 403');
+        assert.strictEqual(((await zkUnhashedBatchRes.json()) as { code?: string }).code, 'FORBIDDEN_STREAM_SOURCE');
+
+        // Non-admin body.subtitles[].file_id must be ignored on main bot (dedicated VIP user to avoid single-chat pacing)
+        const subVipUserId = 888009;
+        const subVipUserHash = await computeUserHash(subVipUserId);
+        sqlite
+          .prepare(`INSERT OR REPLACE INTO allowed_users (user_hash, role, status, is_vip, created_at, updated_at) VALUES (?, 'member', 'active', 1, ?, ?)`)
+          .run(subVipUserHash, nowMs, nowMs);
+        const subVipInitData = await makeSignedInitData(subVipUserId, 'sub_vip_user', 'q_item23_sub');
+        const subVipAuthRes = await worker.fetch(
+          new Request('https://teleport.example/api/tma/auth/init', {
+            method: 'POST',
+            headers: tmaHeaders('198.51.100.235'),
+            body: JSON.stringify({ initData: subVipInitData }),
+          }),
+          workerEnv,
+          workerCtx
+        );
+        assert.strictEqual(subVipAuthRes.status, 200);
+        const subVipToken = ((await subVipAuthRes.json()) as { sessionToken: string }).sessionToken;
+        const tgBeforeSub = tgApiCalls.length;
+        const subInjectRes = await worker.fetch(
+          new Request('https://teleport.example/api/tma/stream', {
+            method: 'POST',
+            headers: tmaHeaders('198.51.100.235', subVipToken),
+            body: JSON.stringify({
+              fileId: 'tg_export_-1005556667778_12345',
+              chatId: String(subVipUserId),
+              title: 'Sub Inject Check',
+              subtitleOnly: true,
+              subtitles: [{ file_id: 'tg_export_-1009999999999_42', file_name: 'injected.srt' }],
+            }),
+          }),
+          workerEnv,
+          workerCtx
+        );
+        assert.strictEqual(subInjectRes.status, 404, 'Untrusted body.subtitles must be ignored on main bot (subtitleOnly -> 404)');
+        assert.strictEqual(
+          tgApiCalls.slice(tgBeforeSub).some((c) => JSON.stringify(c.body || {}).includes('-1009999999999')),
+          false,
+          'Untrusted body.subtitles[].file_id must never reach Telegram API'
+        );
+
+        // Fail-closed 503 when DB is null (even if VIP flag is cached from legacy users.is_vip=1 / signed Bearer token)
+        const noDbVipUserId = 888010;
+        const noDbVipUserHash = await computeUserHash(noDbVipUserId);
+        sqlite
+          .prepare(`INSERT OR REPLACE INTO allowed_users (user_hash, role, status, is_vip, created_at, updated_at) VALUES (?, 'member', 'active', 1, ?, ?)`)
+          .run(noDbVipUserHash, nowMs, nowMs);
+        sqlite
+          .prepare(`INSERT OR REPLACE INTO users (telegram_id, tg_username, first_name, is_admin, is_vip, created_at, last_seen_at) VALUES (?, 'nodb_vip', 'NoDbVip', 0, 1, ?, ?)`)
+          .run(String(noDbVipUserId), nowMs, nowMs);
+        const noDbVipInit = await makeSignedInitData(noDbVipUserId, 'nodb_vip', 'q_item23_nodb');
+        const noDbAuthRes = await worker.fetch(
+          new Request('https://teleport.example/api/tma/auth/init', {
+            method: 'POST',
+            headers: tmaHeaders('198.51.100.236'),
+            body: JSON.stringify({ initData: noDbVipInit }),
+          }),
+          workerEnv,
+          workerCtx
+        );
+        assert.strictEqual(noDbAuthRes.status, 200);
+        const noDbVipToken = ((await noDbAuthRes.json()) as { sessionToken: string }).sessionToken;
+
+        const noDbEnv = { ...workerEnv, DB: null, MOVIE_DB: null };
+        const noDbStreamRes = await worker.fetch(
+          new Request('https://teleport.example/api/tma/stream', {
+            method: 'POST',
+            headers: tmaHeaders('198.51.100.236', noDbVipToken),
+            body: JSON.stringify({ fileId: 'tg_export_-1005556667778_12345', chatId: String(noDbVipUserId), title: 'NoDB' }),
+          }),
+          noDbEnv,
+          workerCtx
+        );
+        assert.strictEqual(noDbStreamRes.status, 503, 'Missing D1 must fail closed with 503 on /api/tma/stream');
+        assert.strictEqual(((await noDbStreamRes.json()) as { code?: string }).code, 'D1_UNAVAILABLE');
+
+        const noDbBatchRes = await worker.fetch(
+          new Request('https://teleport.example/api/tma/stream-batch', {
+            method: 'POST',
+            headers: tmaHeaders('198.51.100.236', noDbVipToken),
+            body: JSON.stringify({
+              chatId: String(noDbVipUserId),
+              items: [{ fileId: 'tg_export_-1005556667778_12345', caption: 'NoDB Batch' }],
+            }),
+          }),
+          noDbEnv,
+          workerCtx
+        );
+        assert.strictEqual(noDbBatchRes.status, 503, 'Missing D1 must fail closed with 503 on /api/tma/stream-batch');
+        assert.strictEqual(((await noDbBatchRes.json()) as { code?: string }).code, 'D1_UNAVAILABLE');
+      } finally {
+        fs.rmSync(tmpBulkDir, { recursive: true, force: true });
+      }
+    }
 
     // 23.5: Negative oracle guard — unindexed source & inactive storage_channel STILL return 403 FORBIDDEN_STREAM_SOURCE
     const unindexedRes = await worker.fetch(

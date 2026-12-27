@@ -63,6 +63,8 @@ export interface BulkImportOptions {
   /** Optional repo root guard to prevent accidental writes into git tree. */
   repoRoot?: string;
   allowRepoOut?: boolean;
+  /** Optional USER_ID_PEPPER (or env USER_ID_PEPPER/USER_HASH_PEPPER) to emit opaque HMAC zk_source_allowlist rows. */
+  userIdPepper?: string;
 }
 
 export interface ChunkManifestEntry {
@@ -1350,6 +1352,21 @@ function computeLocalDeltaHash(parts: unknown): string {
   return crypto.createHash('sha256').update(stableStringify(parts), 'utf8').digest('hex');
 }
 
+export function computeZkSourceAllowlistHash(pepper: string, canonicalRef: string): string {
+  const cleanPepper = String(pepper || '').trim();
+  const cleanRef = String(canonicalRef || '').trim().replace(/^tg_export_/i, 'tg_export_');
+  if (!cleanPepper || !cleanRef) {
+    throw new Error('INVALID_ZK_ALLOWLIST_HASH_INPUT');
+  }
+  return crypto
+    .createHmac('sha256', cleanPepper)
+    .update(`tp_zk_src_allow_v1:${cleanRef}`, 'utf8')
+    .digest('base64')
+    .replace(/\+/g, '-')
+    .replace(/\//g, '_')
+    .replace(/=+$/g, '');
+}
+
 interface LocalDeltaState {
   version: 1;
   updatedAtMs: number;
@@ -1598,7 +1615,83 @@ function buildStorageChannelsInsertOrIgnoreSql(channelIds: string[], nowMs: numb
   );
 }
 
+const CANONICAL_TG_EXPORT_REF_RE = /^tg_export_(-100\d{6,16}|\d{6,16})_(\d{1,12})$/i;
+
+function normalizeCanonicalTgExportSourceRef(raw: string): { canonicalRef: string; channelId: string } | null {
+  const m = CANONICAL_TG_EXPORT_REF_RE.exec(String(raw || '').trim());
+  if (!m) return null;
+  const ch = m[1].startsWith('-100') ? m[1] : `-100${m[1]}`;
+  const mid = Number(m[2]);
+  if (!Number.isSafeInteger(mid) || mid <= 0) return null;
+  return { canonicalRef: `tg_export_${ch}_${mid}`, channelId: ch };
+}
+
+function collectZkAllowlistSourceRefs(value: unknown, out: Map<string, string>): void {
+  if (!value) return;
+  if (typeof value === 'string') {
+    const parsed = normalizeCanonicalTgExportSourceRef(value);
+    if (parsed) out.set(parsed.canonicalRef, parsed.channelId);
+    return;
+  }
+  if (Array.isArray(value)) {
+    for (const item of value) collectZkAllowlistSourceRefs(item, out);
+    return;
+  }
+  if (typeof value === 'object') {
+    const rec = value as Record<string, unknown>;
+    const roleStr = String(rec.role ?? '').trim().toLowerCase();
+    if (roleStr && roleStr !== 'data' && roleStr !== 'storage') {
+      return;
+    }
+    const rawCh = String(rec.channel_id ?? rec.chat_id ?? '').trim();
+    const rawMid = Number(rec.bot_api_message_id ?? rec.message_id ?? 0);
+    if (rawCh && Number.isSafeInteger(rawMid) && rawMid > 0) {
+      const normCh = /^-100\d{6,16}$/.test(rawCh)
+        ? rawCh
+        : /^\d{6,16}$/.test(rawCh)
+          ? `-100${rawCh}`
+          : '';
+      if (normCh) {
+        out.set(`tg_export_${normCh}_${rawMid}`, normCh);
+      }
+    }
+    for (const v of Object.values(rec)) {
+      collectZkAllowlistSourceRefs(v, out);
+    }
+  }
+}
+
+function buildZkSourceAllowlistSqlStatements(
+  sourceRefs: Map<string, string>,
+  pepper: string,
+  nowMs: number,
+  batchSize = 200
+): string[] {
+  const cleanPepper = String(pepper || '').trim();
+  if (!cleanPepper || sourceRefs.size === 0) return [];
+  const entries = Array.from(sourceRefs.entries()).sort(([a], [b]) => a.localeCompare(b));
+  const stmts: string[] = [
+    `CREATE TABLE IF NOT EXISTS zk_source_allowlist (ref_hash TEXT PRIMARY KEY, channel_id TEXT NOT NULL, created_at INTEGER NOT NULL);`,
+    `CREATE INDEX IF NOT EXISTS idx_zk_source_allowlist_ch ON zk_source_allowlist (channel_id);`,
+  ];
+  for (let i = 0; i < entries.length; i += batchSize) {
+    const slice = entries.slice(i, i + batchSize);
+    const tuples = slice.map(([canonicalRef, channelId]) => {
+      const refHash = computeZkSourceAllowlistHash(cleanPepper, canonicalRef);
+      return `(${sqlSafeB64u(refHash, 'ref_hash')}, ${sqlQuoteString(channelId)}, ${sqlSafeInt(nowMs, 'created_at')})`;
+    });
+    stmts.push(
+      `INSERT OR IGNORE INTO zk_source_allowlist (ref_hash, channel_id, created_at) VALUES ${tuples.join(', ')};`
+    );
+  }
+  return stmts;
+}
+
   const discoveredStorageChannels = new Set<string>();
+  const discoveredZkSourceRefs = new Map<string, string>();
+  const zkAllowlistPepper = String(
+    opts.userIdPepper ?? process.env.USER_ID_PEPPER ?? process.env.USER_HASH_PEPPER ?? ''
+  ).trim();
 
   try {
     for await (const rawRecord of streamInputRecords(inputPath, resolvedFormat, opts.sqliteTable)) {
@@ -1640,6 +1733,7 @@ function buildStorageChannelsInsertOrIgnoreSql(channelIds: string[], nowMs: numb
       for (const srcRow of normalized.sources) {
         if (srcRow.isDeleted === 0) {
           collectCanonicalChannelIds(srcRow.sourcesPayload, discoveredStorageChannels);
+          collectZkAllowlistSourceRefs(srcRow.sourcesPayload, discoveredZkSourceRefs);
         }
         if (opts.packSeasons && srcRow.season > 0 && srcRow.episode > 0) {
           const packKey = `${srcRow.mediaId}::${srcRow.season}`;
@@ -1795,6 +1889,14 @@ function buildStorageChannelsInsertOrIgnoreSql(channelIds: string[], nowMs: numb
     const endRevision = totalEmittedRows > 0 ? nextRevision - 1 : opts.startRevision - 1;
     if (totalEmittedRows > 0) {
       const storageChSql = buildStorageChannelsInsertOrIgnoreSql(Array.from(discoveredStorageChannels), nowMs);
+      const zkAllowlistStmts = buildZkSourceAllowlistSqlStatements(
+        discoveredZkSourceRefs,
+        zkAllowlistPepper,
+        nowMs
+      );
+      for (const zSql of zkAllowlistStmts) {
+        writer.addStatement(zSql, 'meta');
+      }
       writer.finalizeWithSystemMeta(
         buildSystemMetaUpdateSql(endRevision, nowMs),
         storageChSql ? [storageChSql] : []

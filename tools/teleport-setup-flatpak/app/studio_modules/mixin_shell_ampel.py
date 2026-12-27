@@ -20,6 +20,7 @@ from gi.repository import Adw, GLib, Gdk, Gio, Gtk  # noqa: E402
 from studio_modules.helpers_core import (
     APP_NAME,
     IN_FLATPAK,
+    MAX_AUTO_DETECTED_CHANNELS,
     STUDIO_LOG_FILE,
     _STUDIO_LOG_LOCK,
     build_host_command,
@@ -110,19 +111,19 @@ class ShellAmpelMixin:
         local_fp = str(res.get("local_fp") or "?")
         remote_fp = str(res.get("remote_fp") or "nicht gesetzt")
         dlg = Adw.AlertDialog(
-            heading="Vault-Schlüssel mit Live-Worker abgleichen?",
+            heading="Tresor-Schlüssel mit Server abgleichen?",
             body="",
         )
         dlg.set_body_use_markup(True)
         body_markup = (
-            f"{GLib.markup_escape_text('Der lokale Admin-Schlüssel im Tresor weicht vom laufenden Cloudflare Worker ab.')}\n\n"
-            f"<b>{GLib.markup_escape_text(f'Lokal: {local_fp}  ≠  Live-Worker: {remote_fp}')}</b>\n\n"
-            f"{GLib.markup_escape_text('Mit „Secrets jetzt abgleichen“ werden deine lokal gespeicherten Cloudflare-Secrets inkl. aktuellem Admin-Public-Key direkt an den Live-Worker gesendet.')}"
+            f"{GLib.markup_escape_text('Der lokale Schlüssel in deinem Tresor weicht vom laufenden TelePort-Server ab.')}\n\n"
+            f"<b>{GLib.markup_escape_text(f'Tresor: {local_fp}  ≠  Server: {remote_fp}')}</b>\n\n"
+            f"{GLib.markup_escape_text('Mit „Jetzt abgleichen“ werden deine lokal gespeicherten Zugangsdaten inkl. aktuellem Admin-Schlüssel direkt an Cloudflare gesendet.')}"
         )
         dlg.set_body(body_markup)
         dlg.add_response("cancel", "Abbrechen")
-        dlg.add_response("step2", "Zu Schritt 2 springen")
-        dlg.add_response("sync", "Secrets jetzt abgleichen")
+        dlg.add_response("step2", "Zu Server & Bot")
+        dlg.add_response("sync", "Jetzt abgleichen")
         dlg.set_response_appearance("sync", Adw.ResponseAppearance.SUGGESTED)
         dlg.set_default_response("sync")
         dlg.set_close_response("cancel")
@@ -132,7 +133,7 @@ class ShellAmpelMixin:
                 self._on_push_cf_secrets(None)
             elif resp == "step2":
                 self._go_to_step("cloudflare")
-                self.show_toast("In Schritt 2 auf „C. Zugangsdaten an Cloudflare senden“ klicken, um den Live-Worker abzugleichen.")
+                self.show_toast("Klicke unter „Einrichtung: Server & Bot“ auf „C. Zugangsdaten an Cloudflare senden“.")
 
         dlg.connect("response", _on_resp)
         dlg.present(self)
@@ -212,26 +213,33 @@ class ShellAmpelMixin:
 
         # Update collapsed 1-line System-Status summary on Start page automatically!
         if hasattr(self, "ampel_expander"):
-            states = [
-                summary.get("worker_state"),
-                summary.get("vault_state"),
-                summary.get("catalog_state"),
-                summary.get("devices_state"),
-                summary.get("pool_state"),
-            ]
-            issues = sum(1 for st in states if st in ("warn", "error"))
-            d1_s = self._last_d1_stats if isinstance(self._last_d1_stats, dict) else {}
-            cat_cnt = int(d1_s.get("catalog_cnt") or 0) if d1_s.get("status") == "ok" else 0
-            cat_part = f" · {cat_cnt:,} Titel".replace(",", ".") if cat_cnt > 0 else ""
-            if issues == 0 and any(st == "ok" for st in states):
-                self.ampel_expander.set_subtitle(
-                    GLib.markup_escape_text(f"✅ Alles bereit{cat_part} · Aufklappen für Details")
-                )
-            elif issues > 0:
-                self.ampel_expander.set_subtitle(
-                    GLib.markup_escape_text(f"⚠️ {issues} Hinweis(e){cat_part} — aufklappen für 1-Klick-Lösung")
-                )
+            if getattr(self, "_live_check_in_flight", False):
+                self.ampel_expander.set_subtitle(GLib.markup_escape_text("Prüfung läuft…"))
+            else:
+                states = [
+                    summary.get("worker_state"),
+                    summary.get("vault_state"),
+                    summary.get("catalog_state"),
+                    summary.get("devices_state"),
+                    summary.get("pool_state"),
+                ]
+                issues = sum(1 for st in states if st in ("warn", "error"))
+                d1_s = self._last_d1_stats if isinstance(self._last_d1_stats, dict) else {}
+                cat_cnt = int(d1_s.get("catalog_cnt") or 0) if d1_s.get("status") == "ok" else 0
+                cat_part = f" · {cat_cnt:,} Titel".replace(",", ".") if cat_cnt > 0 else ""
+                if issues == 0 and any(st == "ok" for st in states):
+                    self.ampel_expander.set_subtitle(
+                        GLib.markup_escape_text(f"✅ Alles bereit{cat_part} · Aufklappen für Details")
+                    )
+                elif issues > 0:
+                    self.ampel_expander.set_subtitle(
+                        GLib.markup_escape_text(f"⚠️ {issues} Hinweis(e){cat_part} — aufklappen für 1-Klick-Lösung")
+                    )
 
+        if hasattr(self, "_update_cloudflare_sidebar_badge"):
+            self._update_cloudflare_sidebar_badge()
+        if hasattr(self, "_refresh_start_page_mode"):
+            self._refresh_start_page_mode()
         self._refresh_storage_channels_banner()
         return False
 
@@ -246,6 +254,11 @@ class ShellAmpelMixin:
             self.ampel_refresh_btn.set_sensitive(not running)
         if hasattr(self, "header_all_green_btn"):
             self.header_all_green_btn.set_sensitive(not running)
+        if hasattr(self, "ampel_expander"):
+            if running:
+                self.ampel_expander.set_subtitle(GLib.markup_escape_text("Prüfung läuft…"))
+            else:
+                self._refresh_start_live_ampel()
         return False
 
     def _on_header_all_green_clicked(self, _btn: Gtk.Button) -> None:
@@ -274,7 +287,7 @@ class ShellAmpelMixin:
             self._go_to_step("admin")
             if hasattr(self, "adm_channels_list_exp"):
                 self.adm_channels_list_exp.set_expanded(True)
-            self.show_toast("In Schritt 5 unten Speicherkanäle & Bot-Pool prüfen oder aktivieren.")
+            self.show_toast("Unter „Freunde & Geräte“ unten die Film-Kanäle & Bots prüfen oder aktivieren.")
         elif target in ("keys", "cloudflare", "github", "import", "admin", "recovery", "offline"):
             self._go_to_step(target)
 
@@ -329,7 +342,7 @@ class ShellAmpelMixin:
             arr = extract_json_array_from_output(out)
             row = (arr[0].get("results") or [{}])[0]
             size_bytes = int((arr[0].get("meta") or {}).get("size_after") or 0)
-            return {
+            res = {
                 "status": "ok",
                 "catalog_loaded": True,
                 "bots_loaded": True,
@@ -347,8 +360,55 @@ class ShellAmpelMixin:
                 "bots_flood": int(row.get("bots_flood") or 0),
                 "size_bytes": size_bytes,
             }
+            GLib.idle_add(self._mirror_d1_rev_kv_to_import_rows, res["rev"], res["kv"])
+            return res
         except Exception as exc:
             return {"status": "error", "error": f"JSON-Parsefehler: {exc}"}
+
+    def _on_start_rev_manual_changed(self, _row: Adw.SpinRow, _pspec: object) -> None:
+        if not getattr(self, "_programmatic_rev_kv_update", False):
+            self._start_rev_user_modified = True
+
+    def _on_key_version_manual_changed(self, _row: Adw.SpinRow, _pspec: object) -> None:
+        if not getattr(self, "_programmatic_rev_kv_update", False):
+            self._key_version_user_modified = True
+
+    def _mirror_d1_rev_kv_to_import_rows(self, rev: int, kv: int) -> bool:
+        """Mirrors live D1 catalog revision (rev + 1) and key version into Step 4 SpinRows unless manually edited."""
+        next_rev = max(1, int(rev) + 1)
+        safe_kv = max(1, int(kv))
+        self._programmatic_rev_kv_update = True
+        try:
+            if hasattr(self, "start_rev_row") and not getattr(self, "_start_rev_user_modified", False):
+                if int(self.start_rev_row.get_value()) != next_rev:
+                    self.start_rev_row.set_value(next_rev)
+            if hasattr(self, "key_version_row") and not getattr(self, "_key_version_user_modified", False):
+                if int(self.key_version_row.get_value()) != safe_kv:
+                    self.key_version_row.set_value(safe_kv)
+        finally:
+            self._programmatic_rev_kv_update = False
+        return False
+
+    def _sync_detected_channels_to_ui(self, valid_ids: List[str], *, persist_vault: bool = True) -> bool:
+        """Consistently populates empty channel fields across Step 2 & Step 5 without overwriting manual values."""
+        if not valid_ids:
+            return False
+        all_csv = ",".join(valid_ids[:MAX_AUTO_DETECTED_CHANNELS])
+        first_id = valid_ids[0]
+        changed_step2 = False
+        if hasattr(self, "storage_channels_row") and not self.storage_channels_row.get_text().strip():
+            self.storage_channels_row.set_text(all_csv)
+            changed_step2 = True
+        if hasattr(self, "harvest_cache_row") and not self.harvest_cache_row.get_text().strip():
+            self.harvest_cache_row.set_text(first_id)
+            changed_step2 = True
+        if hasattr(self, "adm_channel_id_row") and not self.adm_channel_id_row.get_text().strip():
+            self.adm_channel_id_row.set_text(first_id)
+        if hasattr(self, "adm_bot_channels_row") and not self.adm_bot_channels_row.get_text().strip():
+            self.adm_bot_channels_row.set_text(all_csv)
+        if persist_vault and changed_step2 and hasattr(self, "_save_step2_fields_to_vault"):
+            self._save_step2_fields_to_vault()
+        return False
 
     def _apply_d1_stats_to_admin_rows(self, stats: dict) -> bool:
         if not isinstance(stats, dict) or stats.get("status") != "ok":
@@ -480,12 +540,12 @@ class ShellAmpelMixin:
             dlg_empty.set_body_use_markup(True)
             dlg_empty.set_body(
                 GLib.markup_escape_text(
-                    f"In „{fname}“ wurden keine Telegram-Kanal-IDs (-100…, t.me/c/… oder channel_id/chat_id) gefunden. "
-                    "Du kannst deinen Speicherkanal in Schritt 5 manuell eintragen."
+                    f"In „{fname}“ wurden keine Telegram-Kanal-IDs (-100… oder t.me/c/…) gefunden. "
+                    "Du kannst deinen Film-Kanal unter „Freunde & Geräte“ manuell eintragen."
                 )
             )
             dlg_empty.add_response("close", "Schließen")
-            dlg_empty.add_response("admin", "Zu Schritt 5 springen")
+            dlg_empty.add_response("admin", "Zu Freunde & Geräte")
             dlg_empty.set_response_appearance("admin", Adw.ResponseAppearance.SUGGESTED)
             dlg_empty.set_default_response("admin")
             dlg_empty.set_close_response("close")
@@ -509,12 +569,10 @@ class ShellAmpelMixin:
             preview_lines.append(f"… und {len(found) - 12} weitere Kanal-IDs")
 
         intro = (
-            f"Aus „{fname}“ wurden {len(found)} eindeutige Telegram-Kanal-ID(s) erkannt "
-            "und auf das kanonische -100…-Format normalisiert:"
+            f"Aus „{fname}“ wurden {len(found)} Telegram-Kanal-ID(s) erkannt:"
         )
         footer = (
-            "Alle oben gezeigten Kanäle werden als aktive Speicherkanäle (role = 'storage') "
-            "in Cloudflare D1 (storage_channels) gespeichert."
+            "Alle oben gezeigten Kanäle werden als aktive Film-Kanäle in deiner Datenbank gespeichert."
         )
         body_markup = (
             f"{GLib.markup_escape_text(intro)}\n\n"
@@ -529,7 +587,7 @@ class ShellAmpelMixin:
         dlg.set_body_use_markup(True)
         dlg.set_body(body_markup)
         dlg.add_response("cancel", "Abbrechen")
-        confirm_lbl = f"In D1 speichern ({len(channel_ids)} Kanal)" if len(channel_ids) == 1 else f"In D1 speichern ({len(channel_ids)} Kanäle)"
+        confirm_lbl = f"Speichern ({len(channel_ids)} Kanal)" if len(channel_ids) == 1 else f"Speichern ({len(channel_ids)} Kanäle)"
         dlg.add_response("confirm", confirm_lbl)
         dlg.set_response_appearance("confirm", Adw.ResponseAppearance.SUGGESTED)
         dlg.set_default_response("confirm")
@@ -600,14 +658,7 @@ class ShellAmpelMixin:
                     loaded_rows = None
 
             def _apply_ui() -> bool:
-                all_csv = ",".join(valid_ids[:20])
-                if hasattr(self, "adm_channel_id_row") and valid_ids:
-                    self.adm_channel_id_row.set_text(valid_ids[0])
-                if hasattr(self, "storage_channels_row") and not self.storage_channels_row.get_text().strip():
-                    self.storage_channels_row.set_text(all_csv)
-                if hasattr(self, "harvest_cache_row") and not self.harvest_cache_row.get_text().strip():
-                    self.harvest_cache_row.set_text(valid_ids[0])
-                self._save_step2_fields_to_vault()
+                self._sync_detected_channels_to_ui(valid_ids, persist_vault=True)
                 if loaded_rows is not None and hasattr(self, "adm_channels_list_exp"):
                     self._render_loaded_channels_ui(loaded_rows)
                     if isinstance(self._last_d1_stats, dict) and self._last_d1_stats.get("catalog_loaded", True):
@@ -620,9 +671,9 @@ class ShellAmpelMixin:
                 return False
 
             GLib.idle_add(_apply_ui)
-            return True, f"✅ {len(valid_ids)} Speicherkanal/-kanäle erfolgreich in D1 übernommen!"
+            return True, f"✅ {len(valid_ids)} Film-Kanal/-Kanäle erfolgreich übernommen!"
 
-        self._run_background("Speicherkanäle aus catalog.ndjson übernehmen", task)
+        self._run_background("Film-Kanäle aus Katalog-Datei übernehmen", task)
 
     def _on_run_all_green_live_check(
         self,
@@ -632,18 +683,18 @@ class ShellAmpelMixin:
     ) -> None:
         if self._live_check_in_flight or self._vault_check_in_flight:
             if notify_toast:
-                self.show_toast("Live-Check läuft bereits…")
+                self.show_toast("Prüfung läuft bereits…")
             return
         now_mono = time.monotonic()
         if not force and now_mono < self._vault_check_backoff_until:
             if not silent_startup and notify_toast:
                 rem_b = max(1, int(self._vault_check_backoff_until - now_mono))
-                self.show_toast(f"Cloudflare Free-Tier Schutzpause noch {rem_b} s aktiv.")
+                self.show_toast(f"Kurze Schutzpause noch {rem_b} s aktiv.")
             return
         min_gap = 3.0 if notify_toast else 25.0
         if not force and self._vault_check_last_ts > 0 and (now_mono - self._vault_check_last_ts) < min_gap:
             if notify_toast:
-                self.show_toast("Live-Status wurde gerade erst geprüft (Free-Tier-Schutz aktiv).")
+                self.show_toast("Status wurde gerade erst geprüft — bitte kurz warten.")
             return
 
         vault_dir = self.vault_dir_row.get_text().strip()
@@ -840,14 +891,14 @@ class ShellAmpelMixin:
                         warn_c = sum(1 for s in states if s == "warn")
                         err_c = sum(1 for s in states if s == "error")
                         if ok_c == 5:
-                            self.show_toast("🟢 Alles grün! Alle 5 Live-Prüfungen bestanden.")
+                            self.show_toast("🟢 Alles grün! Alle 5 Prüfungen bestanden.")
                         else:
                             parts = [f"{ok_c}/5 grün"]
                             if warn_c:
-                                parts.append(f"{warn_c} Warnung(en)")
+                                parts.append(f"{warn_c} Hinweis(e)")
                             if err_c:
                                 parts.append(f"{err_c} Fehler")
-                            self.show_toast("Live-Check: " + " · ".join(parts) + " — klicke rechts auf „Beheben“.")
+                            self.show_toast("Status: " + " · ".join(parts) + " — klicke rechts auf „Beheben“.")
                     return False
 
                 GLib.idle_add(_apply_all)
@@ -883,11 +934,15 @@ class ShellAmpelMixin:
                 row.set_visible(show_all)
 
     def _on_toggle_expert_mode(self, btn: Gtk.ToggleButton) -> None:
-        enabled = btn.get_active()
-        self.cfg["expert_mode"] = "1" if enabled else "0"
+        enabled = bool(btn.get_active())
+        self.cfg["expert_mode"] = enabled
         save_config(self.cfg)
         self._apply_expert_mode(enabled)
-        self.show_toast("Experten-Modus aktiviert — alle Profi-Werkzeuge sichtbar." if enabled else "Alltags-Modus aktiv — nur die 3 wichtigsten Bereiche sichtbar.")
+        self.show_toast(
+            "Erweiterte Ansicht aktiv — alle Profi-Werkzeuge sind sichtbar."
+            if enabled
+            else "Alltags-Ansicht aktiv — nur die wichtigsten Bereiche sind sichtbar."
+        )
 
     def _apply_expert_mode(self, enabled: bool) -> None:
         if hasattr(self, "sidebar_tools_btn"):
@@ -902,6 +957,8 @@ class ShellAmpelMixin:
                 row.set_visible(show_secondary)
         for grp in getattr(self, "adm_expert_groups", []):
             grp.set_visible(enabled)
+        if hasattr(self, "adm_more_tools_btn") and self.adm_more_tools_btn.get_active() != enabled:
+            self.adm_more_tools_btn.set_active(enabled)
         if not show_secondary and hasattr(self, "stack") and self.stack.get_visible_child_name() in SECONDARY_STEP_IDS:
             self._go_to_step("start")
 
@@ -918,14 +975,14 @@ class ShellAmpelMixin:
         step_id = row.get_name()
         self.stack.set_visible_child_name(step_id)
         titles = {
-            "start": ("Willkommen bei TelePort", "Dein aktueller Einrichtungs-Status"),
-            "keys": ("Schritt 1: Eigene Schlüssel & Backup", "Einmalig erstellen und sicher abspeichern"),
-            "cloudflare": ("Schritt 2: Cloudflare & Telegram-Bot", "Server verbinden und starten"),
-            "github": ("Schritt 3: Android-App bauen (GitHub)", "Optional — für Handy & Fire TV"),
-            "import": ("Schritt 4: Filme & Serien hochladen", "Erst lokal verschlüsseln, dann hochladen"),
-            "admin": ("Schritt 5: Admin-Verwaltung", "Einladungen, Nutzer, Wunsch-Board & Gastpässe (lokal signiert)"),
-            "recovery": ("Schritt 6: Notfall & Sicherungen", "Schlüssel wiederherstellen, Tresor-Backup & Live-Logs"),
-            "offline": ("Schritt 7: PC-Heimserver & Anti-Ban", "Optional für Experten: Verschlüsselte .bin-Chunks per WLAN-Beam an Fire TV"),
+            "start": ("Übersicht", "Dein aktueller Status auf einen Blick"),
+            "import": ("Filme & Serien", "Erst lokal verschlüsseln, dann hochladen"),
+            "admin": ("Freunde & Geräte", "Einladungen, Mitglieder, Wünsche & Gastpässe"),
+            "keys": ("Einrichtung: Schlüssel", "Einmalig erstellen und sicher im Tresor speichern"),
+            "cloudflare": ("Einrichtung: Server & Bot", "Cloudflare-Server und Telegram-Bot verbinden"),
+            "github": ("Einrichtung: Handy-/TV-App", "Optional — für Android-Handy & Fire TV"),
+            "recovery": ("Sicherung & Notfall", "Schlüssel wiederherstellen, Tresor-Sicherung & Diagnose"),
+            "offline": ("Offline & Heim-WLAN", "Offline-Koffer verwalten & Filme im Heim-WLAN übertragen"),
         }
         t, s = titles.get(step_id, (APP_NAME, ""))
         self.content_title.set_title(t)
@@ -934,10 +991,31 @@ class ShellAmpelMixin:
             self._maybe_trigger_admin_autoload()
         elif step_id == "start":
             self._refresh_start_live_ampel()
+        elif step_id == "github":
+            if hasattr(self, "_refresh_github_step_status"):
+                self._refresh_github_step_status()
+        elif step_id == "offline":
+            if hasattr(self, "_render_offline_vault_list"):
+                self._render_offline_vault_list()
 
-    def show_toast(self, message: str, timeout: int = 4) -> None:
-        toast = Adw.Toast.new(GLib.markup_escape_text(str(message)))
+    def show_toast(
+        self,
+        message: str,
+        timeout: int = 4,
+        button_label: Optional[str] = None,
+        on_button_clicked: Optional[Callable[[], None]] = None,
+    ) -> None:
+        raw_msg = str(message)
+        toast = Adw.Toast.new("")
+        if hasattr(toast, "set_use_markup"):
+            toast.set_use_markup(False)
+            toast.set_title(raw_msg)
+        else:
+            toast.set_title(GLib.markup_escape_text(raw_msg))
         toast.set_timeout(timeout)
+        if button_label and on_button_clicked is not None:
+            toast.set_button_label(str(button_label))
+            toast.connect("button-clicked", lambda _t, cb=on_button_clicked: cb())
         self.toast_overlay.add_toast(toast)
 
     def _make_step_page(self, name: str, next_step: Optional[Tuple[str, str]] = None) -> Tuple[Gtk.Box, Gtk.Box]:
@@ -1224,6 +1302,9 @@ class ShellAmpelMixin:
         title: str,
         fn: Callable[[], Tuple[bool, str]],
         on_complete: Optional[Callable[[bool, str], None]] = None,
+        *,
+        error_toast_action: Optional[Tuple[str, Callable[[], None]]] = None,
+        success_toast_action: Optional[Tuple[str, Callable[[], None]]] = None,
     ) -> None:
         if self.running_task:
             self.show_toast("Es läuft bereits eine Aktion — bitte kurz warten.")
@@ -1256,11 +1337,27 @@ class ShellAmpelMixin:
                     if ok:
                         self.progress_bar.set_text(f"Fertig: {msg or title}")
                         self.progress_bar.set_fraction(1.0)
-                        self.show_toast(msg or f"{title} erfolgreich!")
+                        if success_toast_action is not None:
+                            self.show_toast(
+                                msg or f"{title} erfolgreich!",
+                                timeout=6,
+                                button_label=success_toast_action[0],
+                                on_button_clicked=success_toast_action[1],
+                            )
+                        else:
+                            self.show_toast(msg or f"{title} erfolgreich!")
                     else:
                         self.progress_bar.set_text(f"Hinweis/Fehler: {title}")
                         self.progress_bar.set_fraction(0.0)
-                        self.show_toast(msg or f"{title} fehlgeschlagen — siehe Details.")
+                        if error_toast_action is not None:
+                            self.show_toast(
+                                msg or f"{title} fehlgeschlagen — siehe Details.",
+                                timeout=7,
+                                button_label=error_toast_action[0],
+                                on_button_clicked=error_toast_action[1],
+                            )
+                        else:
+                            self.show_toast(msg or f"{title} fehlgeschlagen — siehe Details.")
                     self._refresh_autofill_status()
                     if on_complete is not None:
                         try:

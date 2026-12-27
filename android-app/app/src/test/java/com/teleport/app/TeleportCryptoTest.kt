@@ -206,6 +206,170 @@ class TeleportCryptoTest {
     }
 
     @Test
+    fun testDecryptGcmEnvelopeAutoByteArrayOverloadMatchesStringForV1AndV2AndRejectsTampering() {
+        IsolatedAndroidTestRuntime.ensureConscryptInstalled()
+        val masterKey = TeleportCrypto.hexToBytes("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f")
+
+        // 1. V2 (0x02) catalog chunk binary envelope (1024-byte bucket)
+        val v2Aad = "v2|snapshot_chunk|0|1|1700000000000"
+        val v2Plain = """[{"id":"m_603","title":"Matrix","year":1999},{"id":"tv_1396","title":"Breaking Bad","year":2008}]"""
+        val v2B64u = TeleportCryptoV2.encryptGcmV2Envelope(
+            plaintextUtf8 = v2Plain,
+            masterKey32 = masterKey,
+            aadUtf8 = v2Aad,
+            bucketSize = TeleportCryptoV2.BUCKET_SIZE_CATALOG
+        )
+        val v2RawBytes = TeleportCryptoV2.decodeBase64Url(v2B64u)
+        assertEquals(TeleportCryptoV2.ENVELOPE_VERSION_V2, v2RawBytes[0])
+
+        val v2FromBytes = TeleportCrypto.decryptGcmEnvelopeAuto(
+            envelopeBytes = v2RawBytes,
+            masterKey = masterKey,
+            aadV2 = v2Aad,
+            aadV1 = v2Aad,
+            bucketSize = TeleportCryptoV2.BUCKET_SIZE_CATALOG,
+            maxBytes = TeleportCrypto.INFLATE_MAX_SNAPSHOT_CHUNK_BYTES
+        )
+        val v2FromString = TeleportCrypto.decryptGcmEnvelopeAuto(
+            envelopeB64u = v2B64u,
+            masterKey = masterKey,
+            aadV2 = v2Aad,
+            aadV1 = v2Aad,
+            bucketSize = TeleportCryptoV2.BUCKET_SIZE_CATALOG,
+            maxBytes = TeleportCrypto.INFLATE_MAX_SNAPSHOT_CHUNK_BYTES
+        )
+        assertEquals(v2Plain, v2FromBytes)
+        assertEquals(v2FromString, v2FromBytes)
+
+        // V2 4096-byte snapshot/user-state bucket via ByteArray overload
+        val v2UserAad = "v2|watch_progress|uh_1:default:m_603:0:0|1|5"
+        val v2UserPlain = """{"position_sec":1420,"duration_sec":8160}"""
+        val v2UserRaw = TeleportCryptoV2.decodeBase64Url(
+            TeleportCryptoV2.encryptGcmV2Envelope(
+                plaintextUtf8 = v2UserPlain,
+                masterKey32 = masterKey,
+                aadUtf8 = v2UserAad,
+                bucketSize = TeleportCryptoV2.BUCKET_SIZE_USER_STATE
+            )
+        )
+        assertEquals(
+            v2UserPlain,
+            TeleportCrypto.decryptGcmEnvelopeAuto(
+                envelopeBytes = v2UserRaw,
+                masterKey = masterKey,
+                aadV2 = v2UserAad,
+                aadV1 = v2UserAad,
+                bucketSize = TeleportCryptoV2.BUCKET_SIZE_USER_STATE,
+                maxBytes = TeleportCrypto.INFLATE_MAX_CATALOG_BYTES
+            )
+        )
+
+        // V2 wrong AAD must fail KCOMMIT before decryption
+        try {
+            TeleportCrypto.decryptGcmEnvelopeAuto(
+                envelopeBytes = v2RawBytes,
+                masterKey = masterKey,
+                aadV2 = "v2|snapshot_chunk|1|1|1700000000000",
+                aadV1 = "v2|snapshot_chunk|1|1|1700000000000",
+                bucketSize = TeleportCryptoV2.BUCKET_SIZE_CATALOG,
+                maxBytes = TeleportCrypto.INFLATE_MAX_SNAPSHOT_CHUNK_BYTES
+            )
+            fail("Expected SecurityException for mismatched V2 AAD on ByteArray overload")
+        } catch (expected: SecurityException) {
+            assertEquals("GCM_V2_KCOMMIT_MISMATCH", expected.message)
+        }
+
+        // V2 tampered ciphertext/tag byte must fail GCM authentication
+        val v2Tampered = v2RawBytes.copyOf().apply {
+            this[size - 1] = (this[size - 1].toInt() xor 0x01).toByte()
+        }
+        try {
+            TeleportCrypto.decryptGcmEnvelopeAuto(
+                envelopeBytes = v2Tampered,
+                masterKey = masterKey,
+                aadV2 = v2Aad,
+                aadV1 = v2Aad,
+                bucketSize = TeleportCryptoV2.BUCKET_SIZE_CATALOG,
+                maxBytes = TeleportCrypto.INFLATE_MAX_SNAPSHOT_CHUNK_BYTES
+            )
+            fail("Expected authentication failure on tampered V2 ByteArray envelope")
+        } catch (_expected: Exception) {
+            // Expected AEADBadTagException / GeneralSecurityException
+        }
+
+        // 2. V1 (0x01) legacy binary envelope via ByteArray overload
+        val v1Aad = TeleportCrypto.buildMediaCatalogAad("m_603", 1)
+        val v1Plain = """{"schema_version":1,"id":"m_603","title":"Matrix"}"""
+        val v1B64u = TeleportCrypto.encryptGcmEnvelope(v1Plain, masterKey, v1Aad)
+        val v1RawBytes = TeleportCrypto.decodeBase64Url(v1B64u)
+        assertEquals(TeleportCrypto.ENVELOPE_VERSION_V1, v1RawBytes[0])
+
+        val v1FromBytes = TeleportCrypto.decryptGcmEnvelopeAuto(
+            envelopeBytes = v1RawBytes,
+            masterKey = masterKey,
+            aadV2 = v2Aad,
+            aadV1 = v1Aad,
+            bucketSize = TeleportCryptoV2.BUCKET_SIZE_CATALOG,
+            maxBytes = TeleportCrypto.INFLATE_MAX_CATALOG_BYTES
+        )
+        val v1FromString = TeleportCrypto.decryptGcmEnvelopeAuto(
+            envelopeB64u = v1B64u,
+            masterKey = masterKey,
+            aadV2 = v2Aad,
+            aadV1 = v1Aad,
+            bucketSize = TeleportCryptoV2.BUCKET_SIZE_CATALOG,
+            maxBytes = TeleportCrypto.INFLATE_MAX_CATALOG_BYTES
+        )
+        assertEquals(v1Plain, v1FromBytes)
+        assertEquals(v1FromString, v1FromBytes)
+
+        // V1 wrong AAD must fail
+        try {
+            TeleportCrypto.decryptGcmEnvelopeAuto(
+                envelopeBytes = v1RawBytes,
+                masterKey = masterKey,
+                aadV2 = v2Aad,
+                aadV1 = TeleportCrypto.buildMediaCatalogAad("m_603", 2),
+                bucketSize = TeleportCryptoV2.BUCKET_SIZE_CATALOG,
+                maxBytes = TeleportCrypto.INFLATE_MAX_CATALOG_BYTES
+            )
+            fail("Expected GCM failure on wrong V1 AAD")
+        } catch (_expected: Exception) {
+            // Expected
+        }
+
+        // 3. Unsupported version byte (0x03) and empty ByteArray must be rejected cleanly
+        val badVer = v2RawBytes.copyOf().apply { this[0] = 0x03 }
+        try {
+            TeleportCrypto.decryptGcmEnvelopeAuto(
+                envelopeBytes = badVer,
+                masterKey = masterKey,
+                aadV2 = v2Aad,
+                aadV1 = v1Aad,
+                bucketSize = TeleportCryptoV2.BUCKET_SIZE_CATALOG,
+                maxBytes = TeleportCrypto.INFLATE_MAX_CATALOG_BYTES
+            )
+            fail("Expected IllegalArgumentException for unsupported envelope version 0x03")
+        } catch (expected: IllegalArgumentException) {
+            assertTrue(expected.message?.contains("Unsupported GCM envelope version") == true)
+        }
+
+        try {
+            TeleportCrypto.decryptGcmEnvelopeAuto(
+                envelopeBytes = ByteArray(0),
+                masterKey = masterKey,
+                aadV2 = v2Aad,
+                aadV1 = v1Aad,
+                bucketSize = TeleportCryptoV2.BUCKET_SIZE_CATALOG,
+                maxBytes = TeleportCrypto.INFLATE_MAX_CATALOG_BYTES
+            )
+            fail("Expected IllegalArgumentException for empty envelope ByteArray")
+        } catch (_expected: IllegalArgumentException) {
+            // Expected
+        }
+    }
+
+    @Test
     fun testX25519KeyWrapUnwrapAndSmallSubgroupRejection() {
         val tvEncPair = TeleportCrypto.generateX25519KeyPair()
         val tvSignPair = TeleportCrypto.generateEd25519KeyPair()

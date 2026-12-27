@@ -76,6 +76,7 @@ import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayInputStream
+import java.io.File
 import java.text.NumberFormat
 import java.util.Arrays
 import java.util.Locale
@@ -223,6 +224,9 @@ class MainActivity : Activity() {
     internal var activePendingKeyRotationDialog: AlertDialog? = null
     internal var lastNotifiedRotatedKeyVersion: Int = 0
     internal var lastClockSkewPromptedAtMs: Long = 0L
+    internal var pendingVerifiedUpdateApkFile: File? = null
+    internal var awaitingUnknownSourcesPermissionForApkInstall: Boolean = false
+    internal var activeApkUpdateJob: Job? = null
 
     internal fun rememberFocusBeforeNativeOverlay() {
         val focused = currentFocus ?: return
@@ -845,9 +849,152 @@ class MainActivity : Activity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
+        if (handleApkInstallResultIntent(intent)) return
         if (!maybeHandleIncomingVipMagicLinkIntent(intent)) {
             maybeHandleIncomingPairingQrIntent(intent)
         }
+    }
+
+    internal fun resolveValidatedUpdateOrigin(): String? {
+        val primary = TeleportAppUpdater.resolveValidatedUpdateOrigin(configuredServerOrigin)
+        if (primary != null) return primary
+        val storedOrigin = ServerConfigStore.extractOrigin(ServerConfigStore.getActiveUrl(this))
+        return TeleportAppUpdater.resolveValidatedUpdateOrigin(storedOrigin)
+    }
+
+    internal fun handleApkInstallResultIntent(incomingIntent: Intent?): Boolean {
+        val outcome = TeleportAppUpdater.parsePackageInstallerCallback(incomingIntent) ?: return false
+        when (outcome) {
+            is TeleportAppUpdater.InstallCallbackOutcome.PendingUserAction -> {
+                mainHandler.post {
+                    if (isFinishing || isDestroyed) return@post
+                    try {
+                        startActivity(outcome.confirmIntent)
+                    } catch (_e: Exception) {
+                        val fallbackFile = pendingVerifiedUpdateApkFile?.takeIf { it.isFile }
+                        if (fallbackFile != null) {
+                            when (val fb = TeleportAppUpdater.launchFileProviderInstaller(this, fallbackFile)) {
+                                is TeleportAppUpdater.InstallLaunchResult.Failed -> {
+                                    Toast.makeText(this, fb.message, Toast.LENGTH_LONG).show()
+                                }
+                                else -> Unit
+                            }
+                        } else {
+                            Toast.makeText(
+                                this,
+                                "System-Installationsdialog konnte nicht geöffnet werden.",
+                                Toast.LENGTH_LONG
+                            ).show()
+                        }
+                    }
+                }
+            }
+            is TeleportAppUpdater.InstallCallbackOutcome.Success -> {
+                pendingVerifiedUpdateApkFile = null
+                awaitingUnknownSourcesPermissionForApkInstall = false
+                activityScope.launch(Dispatchers.IO) {
+                    TeleportAppUpdater.cleanupStagedApks(applicationContext)
+                }
+                mainHandler.post {
+                    if (!isFinishing && !isDestroyed) {
+                        Toast.makeText(this, "TelePort-Update erfolgreich installiert.", Toast.LENGTH_LONG).show()
+                    }
+                }
+            }
+            is TeleportAppUpdater.InstallCallbackOutcome.Failure -> {
+                val fallbackFile = if (outcome.allowFileProviderFallback) {
+                    pendingVerifiedUpdateApkFile?.takeIf { it.isFile }
+                } else {
+                    null
+                }
+                mainHandler.post {
+                    if (isFinishing || isDestroyed) return@post
+                    if (fallbackFile != null) {
+                        when (val fb = TeleportAppUpdater.launchFileProviderInstaller(this, fallbackFile)) {
+                            is TeleportAppUpdater.InstallLaunchResult.Failed -> {
+                                Toast.makeText(this, "${outcome.message} (${fb.message})", Toast.LENGTH_LONG).show()
+                            }
+                            else -> Unit
+                        }
+                    } else {
+                        Toast.makeText(this, outcome.message, Toast.LENGTH_LONG).show()
+                    }
+                }
+            }
+        }
+        return true
+    }
+
+    internal fun launchVerifiedApkInstallFlow(verifiedApkFile: File) {
+        if (isFinishing || isDestroyed) return
+        if (!verifiedApkFile.isFile || verifiedApkFile.length() <= 0L) {
+            Toast.makeText(this, "Verifizierte APK-Datei nicht mehr vorhanden.", Toast.LENGTH_LONG).show()
+            return
+        }
+        if (!TeleportAppUpdater.canRequestPackageInstalls(this)) {
+            pendingVerifiedUpdateApkFile = verifiedApkFile
+            showUnknownSourcesPermissionPrompt()
+            return
+        }
+        pendingVerifiedUpdateApkFile = verifiedApkFile
+        awaitingUnknownSourcesPermissionForApkInstall = false
+        activityScope.launch {
+            val result = withContext(Dispatchers.IO) {
+                TeleportAppUpdater.commitPackageInstallerSession(applicationContext, verifiedApkFile)
+            }
+            if (isFinishing || isDestroyed) return@launch
+            when (result) {
+                is TeleportAppUpdater.InstallLaunchResult.SessionCommitted -> {
+                    Toast.makeText(
+                        this@MainActivity,
+                        "Update verifiziert — System-Installer wird geöffnet …",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                }
+                is TeleportAppUpdater.InstallLaunchResult.NeedsFileProviderFallback -> {
+                    when (val fb = TeleportAppUpdater.launchFileProviderInstaller(this@MainActivity, verifiedApkFile)) {
+                        is TeleportAppUpdater.InstallLaunchResult.Failed -> {
+                            Toast.makeText(this@MainActivity, fb.message, Toast.LENGTH_LONG).show()
+                        }
+                        else -> Unit
+                    }
+                }
+                is TeleportAppUpdater.InstallLaunchResult.NeedsUnknownSourcesPermission -> {
+                    showUnknownSourcesPermissionPrompt()
+                }
+                is TeleportAppUpdater.InstallLaunchResult.Failed -> {
+                    Toast.makeText(this@MainActivity, result.message, Toast.LENGTH_LONG).show()
+                }
+                is TeleportAppUpdater.InstallLaunchResult.FallbackChooserLaunched -> Unit
+            }
+        }
+    }
+
+    private fun showUnknownSourcesPermissionPrompt() {
+        if (isFinishing || isDestroyed) return
+        val hintText = if (isTvPlatform()) {
+            "Bitte erlaube für TelePort in den Android TV / Fire TV-Einstellungen die Option \"Unbekannte Apps installieren\". Danach wird das bereits verifizierte Update automatisch fortgesetzt."
+        } else {
+            "Bitte erlaube für TelePort einmalig \"Unbekannte Apps installieren\". Nach der Rückkehr startet die Installation des verifizierten Updates automatisch."
+        }
+        AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+            .setTitle("App-Installation freigeben")
+            .setMessage(hintText)
+            .setPositiveButton("Einstellungen öffnen") { _, _ ->
+                awaitingUnknownSourcesPermissionForApkInstall = true
+                if (!TeleportAppUpdater.launchUnknownAppSourcesSettings(this)) {
+                    awaitingUnknownSourcesPermissionForApkInstall = false
+                    Toast.makeText(
+                        this,
+                        "Einstellungen konnten nicht geöffnet werden — bitte manuell \"Unbekannte Apps installieren\" für TelePort aktivieren.",
+                        Toast.LENGTH_LONG
+                    ).show()
+                }
+            }
+            .setNegativeButton("Abbrechen") { _, _ ->
+                awaitingUnknownSourcesPermissionForApkInstall = false
+            }
+            .show()
     }
 
     internal fun maybeHandleIncomingVipMagicLinkIntent(incomingIntent: Intent?): Boolean {
@@ -2437,9 +2584,15 @@ class MainActivity : Activity() {
                     preferredSourceId = preferredSourceId
                 )
                 val resolvedNativePayload = outcome.payloadJson
+                var handoverSucceeded = true
                 if (!resolvedNativePayload.isNullOrBlank()) {
                     // Release main-process exclusive TDLib lock on `noBackupFilesDir/tdlib_db` before `:player` opens it
-                    TelePortApplication.tdLibManager(this@MainActivity).suspendForProcessHandover(timeoutMs = 5_000L)
+                    val tdManager = TelePortApplication.tdLibManager(this@MainActivity)
+                    handoverSucceeded = tdManager.suspendForProcessHandover(timeoutMs = 5_000L)
+                    if (!handoverSucceeded) {
+                        delay(350L)
+                        handoverSucceeded = tdManager.suspendForProcessHandover(timeoutMs = 3_000L)
+                    }
                 }
                 withContext(Dispatchers.Main) {
                     if (isFinishing || isDestroyed) return@withContext
@@ -2490,6 +2643,14 @@ class MainActivity : Activity() {
                         Toast.makeText(
                             this@MainActivity,
                             outcome.errorMessage ?: "Stream-Quellen konnten nativ nicht entschlüsselt werden.",
+                            Toast.LENGTH_LONG
+                        ).show()
+                        return@withContext
+                    }
+                    if (!handoverSucceeded) {
+                        Toast.makeText(
+                            this@MainActivity,
+                            "Telegram-Engine schließt noch – bitte Stream in einem Moment erneut starten.",
                             Toast.LENGTH_LONG
                         ).show()
                         return@withContext
@@ -3036,6 +3197,17 @@ class MainActivity : Activity() {
             webView.resumeTimers()
             webView.onResume()
         }
+        if (awaitingUnknownSourcesPermissionForApkInstall) {
+            awaitingUnknownSourcesPermissionForApkInstall = false
+            val stagedApk = pendingVerifiedUpdateApkFile?.takeIf { it.isFile }
+            if (stagedApk != null && TeleportAppUpdater.canRequestPackageInstalls(this)) {
+                mainHandler.post {
+                    if (!isFinishing && !isDestroyed) {
+                        launchVerifiedApkInstallFlow(stagedApk)
+                    }
+                }
+            }
+        }
         if (::setupOverlay.isInitialized && setupOverlay.visibility == View.VISIBLE && !isInitialSyncOverlayVisible && lanQrSetupServer == null) {
             // Eingetippte URL im Eingabefeld behalten und nur den LAN-QR-Server lokal neu binden
             if (setupQrHostRef != null && setupUrlReceivedHandler != null) {
@@ -3147,6 +3319,7 @@ class MainActivity : Activity() {
         pairingPollJob?.cancel()
         deltaSyncJob?.cancel()
         initialSyncJob?.cancel()
+        activeApkUpdateJob?.cancel()
         initialSyncActive = false
         isInitialSyncOverlayVisible = false
         activeTdLibLoginDialog?.dismiss()
@@ -3195,6 +3368,18 @@ class MainActivity : Activity() {
 
         @JavascriptInterface
         fun getAppVersion(): String = BuildConfig.VERSION_NAME
+
+        @JavascriptInterface
+        fun getAppVersionCode(): Int = BuildConfig.VERSION_CODE
+
+        @JavascriptInterface
+        fun checkAndInstallAppUpdate() {
+            if (!isTrustedBridgeOrigin()) return
+            mainHandler.post {
+                if (isFinishing || isDestroyed) return@post
+                openNativeAppUpdateDialog()
+            }
+        }
 
         /**
          * Step 2.6 Handover Hook:
@@ -3385,17 +3570,14 @@ class MainActivity : Activity() {
                 val tdManager = TelePortApplication.tdLibManager(this@MainActivity)
                 val beforeStatus = tdManager.getTgApiCredentialStatusJson()
                 val prevActiveApiId = beforeStatus.optInt("active_session_api_id", 0)
+                val hasServer = beforeStatus.optBoolean("server_configured", false)
+                val serverApiId = beforeStatus.optInt("server_api_id", 0).takeIf { hasServer && it > 0 }
+                val willResetSession = (prevActiveApiId > 0 && prevActiveApiId != (serverApiId ?: 0)) ||
+                    (prevActiveApiId > 0 && !hasServer)
 
-                keystoreVault.clearCustomTgApiCredentials()
-                val nextResolved = keystoreVault.resolveEffectiveTdLibCredentials()
-                val nextApiId = nextResolved?.apiId ?: 0
-                val willResetSession = prevActiveApiId > 0 && prevActiveApiId != nextApiId
-                if (willResetSession) {
-                    setTdlibNativeAuthorized(false)
-                }
-
+                // Perform vault deletion + TDLib LogOut/reset atomically inside TdLibManager.clientMutex
                 tdManager.clearCustomApiCredentialsAsync { res ->
-                    if (res.sessionReset) {
+                    if (res.sessionReset || res.waitingForCredentials) {
                         setTdlibNativeAuthorized(false)
                     }
                     notifyWebViewNativeStatusChanged()
@@ -3404,9 +3586,9 @@ class MainActivity : Activity() {
                 JSONObject().apply {
                     put("ok", true)
                     put("session_reset", willResetSession)
-                    put("source", nextResolved?.source?.wireName ?: "none")
-                    put("effective_api_id", nextResolved?.apiId ?: JSONObject.NULL)
-                    put("waiting_for_credentials", nextResolved == null)
+                    put("source", if (hasServer) TeleportKeystoreVault.TdLibCredentialSource.SERVER.wireName else "none")
+                    put("effective_api_id", serverApiId ?: JSONObject.NULL)
+                    put("waiting_for_credentials", !hasServer)
                 }.toString()
             } catch (_clockErr: TeleportKeystoreVault.Companion.ClockNotSyncedException) {
                 scheduleClockSyncBootstrapRetry()
@@ -4105,7 +4287,20 @@ class MainActivity : Activity() {
             if (!target.startsWith("https://", ignoreCase = true) && !target.startsWith("tg://", ignoreCase = true) && !isOtpAuth) {
                 return
             }
-            val parsedHost = try { (Uri.parse(target).host ?: "").lowercase() } catch (_e: Exception) { "" }
+            val parsedUri = try { Uri.parse(target) } catch (_e: Exception) { null }
+            val parsedHost = (parsedUri?.host ?: "").lowercase(Locale.ROOT)
+            val parsedPath = (parsedUri?.path ?: "").lowercase(Locale.ROOT)
+            // Intercept WebView APK download requests (including from offline appassets origin)
+            // and route them through the native verified HTTPS updater against configuredServerOrigin.
+            if (target.startsWith("https://", ignoreCase = true) &&
+                (parsedPath == "/download/teleport.apk" || parsedPath.endsWith("/download/teleport.apk"))
+            ) {
+                mainHandler.post {
+                    if (isFinishing || isDestroyed) return@post
+                    openNativeAppUpdateDialog()
+                }
+                return
+            }
             val isTg = target.startsWith("tg://", ignoreCase = true) || parsedHost == "t.me" || parsedHost.endsWith(".t.me")
             mainHandler.post {
                 if (isFinishing || isDestroyed) return@post

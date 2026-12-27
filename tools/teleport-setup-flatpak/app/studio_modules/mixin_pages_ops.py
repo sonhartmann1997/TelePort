@@ -10,38 +10,52 @@ from gi.repository import Adw, GLib, Gtk  # noqa: E402
 
 class PagesOpsMixin:
     def _build_step_admin(self) -> None:
-        _, body = self._make_step_page("admin", ("recovery", "Weiter zu Notfall & Sicherung →"))
+        _, body = self._make_step_page("admin", ("recovery", "Weiter zu Sicherung & Notfall →"))
+
+        self._adm_exp_loaded: Dict[str, bool] = {}
+        self._adm_stats_refresh_in_flight: bool = False
+        self._last_directory_loaded_mono: float = 0.0
+        self._last_vip_invites_data: List[dict] = []
+        self._last_vip_club_cards_data: List[dict] = []
+        self._adm_manual_tg_updating: bool = False
+        self._adm_manual_tg_contacts: List[Tuple[str, str, str]] = []
+
+        def _make_refresh_icon_btn(tooltip_txt: str, cb) -> Gtk.Button:
+            btn = Gtk.Button(icon_name="view-refresh-symbolic", valign=Gtk.Align.CENTER)
+            btn.add_css_class("flat")
+            btn.set_tooltip_text(tooltip_txt)
+            btn.connect("clicked", cb)
+            return btn
 
         grp_stats = Adw.PreferencesGroup(
             title="Live-Überblick",
             description="Liest den aktuellen Stand direkt aus deiner Datenbank — ohne Filmtitel auf Cloudflare zu entschlüsseln.",
         )
         self.adm_stats_row = Adw.ActionRow(
-            title="Datenbank- &amp; Katalog-Stand abrufen",
-            subtitle="Klicke rechts auf „Überblick laden“, um alle Kennzahlen übersichtlich anzuzeigen",
+            title="Datenbank- &amp; Katalog-Stand",
+            subtitle="Wird beim Öffnen automatisch im Hintergrund geladen",
         )
-        b_stats = Gtk.Button(label="Überblick laden", valign=Gtk.Align.CENTER)
-        b_stats.add_css_class("suggested-action")
-        b_stats.connect("clicked", self._on_admin_load_db_stats)
-        self.adm_stats_row.add_suffix(b_stats)
+        self.adm_stats_row.add_suffix(
+            _make_refresh_icon_btn("Datenbank-Überblick jetzt aktualisieren", self._on_admin_load_db_stats)
+        )
         grp_stats.add(self.adm_stats_row)
 
-        self.adm_stat_catalog_row = Adw.ActionRow(title="🎬 Katalog &amp; Stream-Quellen", subtitle="Noch nicht geladen")
-        self.adm_stat_users_row = Adw.ActionRow(title="👥 Nutzer, Geräte &amp; Schlüssel", subtitle="Noch nicht geladen")
-        self.adm_stat_channels_row = Adw.ActionRow(title="📡 Speicher-Kanäle &amp; Datenbank-Größe", subtitle="Noch nicht geladen")
+        self.adm_stat_catalog_row = Adw.ActionRow(title="🎬 Katalog &amp; Stream-Quellen", subtitle="Wird geladen…")
+        self.adm_stat_users_row = Adw.ActionRow(title="👥 Nutzer, Geräte &amp; Schlüssel", subtitle="Wird geladen…")
+        self.adm_stat_channels_row = Adw.ActionRow(title="📡 Speicher-Kanäle &amp; Datenbank-Größe", subtitle="Wird geladen…")
         grp_stats.add(self.adm_stat_catalog_row)
         grp_stats.add(self.adm_stat_users_row)
         grp_stats.add(self.adm_stat_channels_row)
         body.append(grp_stats)
 
-        # --- K4: 1-Klick-VIP-Schlüssel-Cockpit (Einladungen, 6-Ziffern-Freigabe & Clubkarte) ---
+        # --- Alltag: Neue Einladung, 6-Ziffern-Code prüfen & eingeklappte Weitere Zugangsarten ---
         grp_vip_cockpit = Adw.PreferencesGroup(
-            title="Einladungen, Code-Freigabe &amp; Clubkarte",
-            description="Familie &amp; Freunde per Link, 6-stelligem Code (3 Symbole vergleichen) oder druckbarer Karte einladen — alles verschlüsselt.",
+            title="Freunde einladen &amp; 6-Ziffern-Code prüfen",
+            description="Familie &amp; Freunde per 1-Klick-Einladung oder 6-stelligem Live-Code (3 Symbole vergleichen) freischalten.",
         )
 
         vip_inv_row = Adw.ActionRow(
-            title="Neue Einladung erstellen",
+            title="Neue Einladung",
             subtitle="Einfach Namen eingeben (z. B. Oma) — erstellt Link, QR-Code &amp; fertige Nachricht",
         )
         btn_vip_new = Gtk.Button(label="Neue Einladung erstellen", valign=Gtk.Align.CENTER)
@@ -50,20 +64,7 @@ class PagesOpsMixin:
         vip_inv_row.add_suffix(btn_vip_new)
         grp_vip_cockpit.add(vip_inv_row)
 
-        self._vip_invites_rows: List[Gtk.Widget] = []
-        self.vip_invites_exp = Adw.ExpanderRow(
-            title="Offene Einladungen",
-            subtitle="Status prüfen oder Einladung sofort abbrechen",
-        )
-        btn_vip_inv_load = Gtk.Button(label="Laden", valign=Gtk.Align.CENTER)
-        btn_vip_inv_load.connect(
-            "clicked",
-            lambda b: (self.vip_invites_exp.set_expanded(True), self._on_vip_list_invites(b)),
-        )
-        self.vip_invites_exp.add_suffix(btn_vip_inv_load)
-        grp_vip_cockpit.add(self.vip_invites_exp)
-
-        # Dauerhafte Kopier- & QR-Leiste für die zuletzt erstellte ★ VIP-Einladung
+        # Kopier- & QR-Leiste für die zuletzt erstellte ★ VIP-Einladung (erst sichtbar nach Erstellung in dieser Sitzung)
         self._last_vip_invite: Dict[str, str] = {
             "invite_id": "",
             "name": "",
@@ -75,16 +76,28 @@ class PagesOpsMixin:
             "telegram_share_text": "",
         }
         self.vip_last_invite_exp = Adw.ExpanderRow(
-            title="Letzte ★ VIP-Einladung &amp; Kopier-Links",
-            subtitle="Noch keine ★ VIP-Einladung in dieser Sitzung erstellt — alle Links &amp; QR-Code bleiben hier abrufbar",
+            title="Letzte Einladung &amp; Kopier-Links",
+            subtitle="Nur in dieser Sitzung sichtbar",
         )
+        self.vip_last_invite_exp.set_visible(False)
         btn_vip_last_qr = Gtk.Button(label="QR-Code", valign=Gtk.Align.CENTER)
-        btn_vip_last_qr.set_tooltip_text("QR-Code & Kopier-Dialog der letzten ★ VIP-Einladung erneut öffnen")
+        btn_vip_last_qr.set_tooltip_text("QR-Code & Kopier-Dialog der letzten Einladung erneut öffnen")
         btn_vip_last_qr.connect("clicked", self._on_show_last_vip_invite_qr_dialog)
         self.vip_last_invite_exp.add_suffix(btn_vip_last_qr)
 
-        def _make_vip_copy_row(title: str, key: str, toast_ok: str) -> Adw.ActionRow:
-            row = Adw.ActionRow(title=GLib.markup_escape_text(title), subtitle="Noch nicht erstellt")
+        def _make_vip_copy_row(
+            title: str, key: str, toast_ok: str, *, with_step2_btn: bool = False
+        ) -> Tuple[Adw.ActionRow, Gtk.Button, Optional[Gtk.Button]]:
+            row = Adw.ActionRow(title=GLib.markup_escape_text(title), subtitle="—")
+            sfx = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4, valign=Gtk.Align.CENTER)
+            step2_btn: Optional[Gtk.Button] = None
+            if with_step2_btn:
+                step2_btn = Gtk.Button(label="Server & Bot öffnen", valign=Gtk.Align.CENTER)
+                step2_btn.add_css_class("flat")
+                step2_btn.set_tooltip_text("Öffnet „Einrichtung: Server & Bot“, um den Bot-Namen zu ergänzen")
+                step2_btn.set_visible(False)
+                step2_btn.connect("clicked", lambda _b: self._go_to_step("cloudflare"))
+                sfx.append(step2_btn)
             btn = Gtk.Button(icon_name="edit-copy-symbolic", valign=Gtk.Align.CENTER)
             btn.add_css_class("flat")
             btn.set_tooltip_text(f"{title} kopieren")
@@ -93,48 +106,66 @@ class PagesOpsMixin:
                 lambda _b, k=key, ok_msg=toast_ok: (
                     self._copy_text_to_clipboard(self._last_vip_invite.get(k, ""), ok_msg)
                     if self._last_vip_invite.get(k, "")
-                    else self.show_toast("Bitte zuerst oben eine ★ VIP-Einladung erstellen.")
+                    else self.show_toast("Bitte zuerst oben eine Einladung erstellen.")
                 ),
             )
-            row.add_suffix(btn)
+            sfx.append(btn)
+            row.add_suffix(sfx)
             self.vip_last_invite_exp.add_row(row)
-            return row
+            return row, btn, step2_btn
 
-        self.vip_last_magic_row = _make_vip_copy_row(
-            "1-Klick-PWA-/Zauberlink (Browser)",
+        self.vip_last_magic_row, _, _ = _make_vip_copy_row(
+            "1-Klick-Zauberlink (Browser)",
             "magic_link",
-            "1-Klick-PWA-/Zauberlink kopiert!",
+            "1-Klick-Zauberlink kopiert!",
         )
-        self.vip_last_code_row = _make_vip_copy_row(
-            "★ VIP-Zugangscode (zum Einfügen in der App)",
+        self.vip_last_code_row, _, _ = _make_vip_copy_row(
+            "Zugangscode (zum Einfügen in der App)",
             "copyable_code",
-            "★ VIP-Zugangscode kopiert!",
+            "Zugangscode kopiert!",
         )
-        self.vip_last_tma_row = _make_vip_copy_row(
+        self.vip_last_tma_row, self.vip_last_tma_copy_btn, self.vip_last_tma_step2_btn = _make_vip_copy_row(
             "Telegram Mini-App-Link",
             "telegram_tma_link",
             "Telegram Mini-App-Link kopiert!",
+            with_step2_btn=True,
         )
-        self.vip_last_bot_row = _make_vip_copy_row(
+        self.vip_last_bot_row, self.vip_last_bot_copy_btn, self.vip_last_bot_step2_btn = _make_vip_copy_row(
             "Telegram Bot-Chat-Link (für Bot-Versand)",
             "telegram_bot_link",
             "Telegram Bot-Chat-Link kopiert!",
+            with_step2_btn=True,
         )
-        self.vip_last_wa_row = _make_vip_copy_row(
+        self.vip_last_wa_row, _, _ = _make_vip_copy_row(
             "WhatsApp / SMS / Browser-Nachricht",
             "whatsapp_share_text",
             "WhatsApp-/SMS-Nachricht kopiert!",
         )
-        self.vip_last_tg_row = _make_vip_copy_row(
+        self.vip_last_tg_row, _, _ = _make_vip_copy_row(
             "Telegram-Nachricht (Link + Code)",
             "telegram_share_text",
             "Telegram-Nachricht kopiert!",
         )
         grp_vip_cockpit.add(self.vip_last_invite_exp)
 
-        # 6-Ziffern-Freigabe-Karte (Telefon-Hilfe, Fire TV & verlorenes Handy)
-        self.vip_live_code_row = Adw.EntryRow(title="6-Ziffern-Freigabe-Code (Telefon-Hilfe / Fire TV / neues Handy)")
-        btn_live_lookup = Gtk.Button(label="Ticket prüfen", valign=Gtk.Align.CENTER)
+        self._vip_invites_rows: List[Gtk.Widget] = []
+        self.vip_invites_exp = Adw.ExpanderRow(
+            title="Offene Einladungen",
+            subtitle="Aufklappen, um Status zu prüfen oder eine Einladung abzubrechen",
+        )
+        self.vip_invites_exp.add_suffix(
+            _make_refresh_icon_btn(
+                "Offene Einladungen aktualisieren",
+                lambda b: (self.vip_invites_exp.set_expanded(True), self._on_vip_list_invites(b)),
+            )
+        )
+        self._bind_expander_autoload(self.vip_invites_exp, "vip_invites", lambda: self._on_vip_list_invites())
+        grp_vip_cockpit.add(self.vip_invites_exp)
+
+        # 6-Ziffern-Code prüfen (Telefon-Hilfe, Fire TV & verlorenes Handy)
+        self.vip_live_code_row = Adw.EntryRow(title="6-Ziffern-Code prüfen (Telefon-Hilfe / Fire TV / neues Handy)")
+        self.vip_live_code_row.connect("entry-activated", self._on_vip_lookup_live_pairing)
+        btn_live_lookup = Gtk.Button(label="Code prüfen", valign=Gtk.Align.CENTER)
         btn_live_lookup.add_css_class("suggested-action")
         btn_live_lookup.connect("clicked", self._on_vip_lookup_live_pairing)
         self.vip_live_code_row.add_suffix(btn_live_lookup)
@@ -143,7 +174,7 @@ class PagesOpsMixin:
         self._active_live_pairing_ticket: Optional[dict] = None
         self._live_pairing_target_choices: List[Tuple[str, List[Tuple[str, str]], str]] = []
         self._live_pairing_replace_devices: List[Tuple[str, str]] = []
-        self._live_pairing_last_user_uh: Optional[str] = None
+        self._live_pairing_last_user_uh: Optional[Tuple[str, str]] = None
         self.vip_live_card_row = Adw.ActionRow()
         self.vip_live_card_row.set_visible(False)
         live_card_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
@@ -166,8 +197,11 @@ class PagesOpsMixin:
         sas_frame.append(self.vip_live_sas_lbl)
         live_card_box.append(sas_frame)
 
-        self.vip_live_user_combo = Adw.ComboRow(title="Bestehendem ★ VIP-Konto zuordnen (optional)")
-        self.vip_live_user_model = Gtk.StringList.new(["Neues VIP-Konto automatisch anlegen"])
+        self.vip_live_name_row = Adw.EntryRow(title="Geräte- / Kontaktname (optional — z. B. Wohnzimmer TV)")
+        live_card_box.append(self.vip_live_name_row)
+
+        self.vip_live_user_combo = Adw.ComboRow(title="Bestehendem Konto zuordnen (optional)")
+        self.vip_live_user_model = Gtk.StringList.new(["Neues Mitglieds-Konto automatisch anlegen"])
         self.vip_live_user_combo.set_model(self.vip_live_user_model)
         live_card_box.append(self.vip_live_user_combo)
 
@@ -216,7 +250,7 @@ class PagesOpsMixin:
         live_act_bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8, halign=Gtk.Align.END)
         btn_live_clear = Gtk.Button(label="Verwerfen")
         btn_live_clear.connect("clicked", lambda _b: self._clear_live_pairing_card())
-        self.vip_live_approve_btn = Gtk.Button(label="Symbole stimmen — als ★ VIP freigeben")
+        self.vip_live_approve_btn = Gtk.Button(label="Symbole stimmen — Gerät freigeben")
         self.vip_live_approve_btn.add_css_class("suggested-action")
         self.vip_live_approve_btn.connect("clicked", self._on_vip_approve_live_pairing)
         live_act_bar.append(btn_live_clear)
@@ -226,61 +260,83 @@ class PagesOpsMixin:
         self.vip_live_card_row.set_child(live_card_box)
         grp_vip_cockpit.add(self.vip_live_card_row)
 
-        # Optionale Einladungs-Optionen (eingeklappt): Druckbare TelePort ★ VIP-Clubkarten
-        self.vip_more_invite_opts_exp = Adw.ExpanderRow(
-            title=GLib.markup_escape_text("Weitere Einladungs-Optionen"),
-            subtitle=GLib.markup_escape_text("Druckbare ★ VIP-Clubkarten (optional — nur bei Bedarf ausklappen)"),
+        # Eingeklappt: Weitere Zugangsarten (Clubkarte, Manuelle Telegram-ID, Gastpässe)
+        self.adm_more_access_exp = Adw.ExpanderRow(
+            title=GLib.markup_escape_text("Weitere Zugangsarten"),
+            subtitle=GLib.markup_escape_text("Clubkarte (druckbar), manuelle Telegram-ID & Gastpässe"),
         )
-        self.vip_more_invite_opts_exp.set_expanded(False)
+        self.adm_more_access_exp.set_expanded(False)
 
-        self.vip_club_name_row = Adw.EntryRow(title="Druckbare „TelePort ★ VIP-Clubkarte“ — Name (z. B. Oma)")
+        # 1) Clubkarte (druckbar)
+        club_create_row = Adw.ActionRow(
+            title=GLib.markup_escape_text("Clubkarte (druckbar)"),
+            subtitle=GLib.markup_escape_text("Scheckkarte (85,6 × 54 mm) zum Ausdrucken mit QR-Code & 16-Zeichen-Code"),
+        )
         btn_club_create = Gtk.Button(label="Clubkarte erstellen & drucken", valign=Gtk.Align.CENTER)
         btn_club_create.add_css_class("suggested-action")
-        btn_club_create.set_tooltip_text("Erzeugt eine 85,6 × 54 mm Scheckkarte (HTML/SVG) mit 256-Bit-QR & 16-Zeichen-Notfallcode")
+        btn_club_create.set_tooltip_text(
+            "Öffnet den Clubkarten-Dialog für eine druckbare Scheckkarte mit QR-Code & 16-Zeichen-Code"
+        )
         btn_club_create.connect("clicked", self._on_vip_create_club_card)
-        self.vip_club_name_row.add_suffix(btn_club_create)
-        self.vip_more_invite_opts_exp.add_row(self.vip_club_name_row)
+        club_create_row.add_suffix(btn_club_create)
+        self.adm_more_access_exp.add_row(club_create_row)
 
         self._vip_club_rows: List[Gtk.Widget] = []
         self.vip_club_exp = Adw.ExpanderRow(
-            title="Aktive TelePort ★ VIP-Clubkarten",
-            subtitle="Druckdatei erneut öffnen oder verlorene Karte mit 1 Klick sperren",
+            title="Aktive Clubkarten",
+            subtitle="Aufklappen, um Druckdatei erneut zu öffnen oder verlorene Karte zu sperren",
         )
-        btn_club_load = Gtk.Button(label="Karten laden", valign=Gtk.Align.CENTER)
-        btn_club_load.connect(
-            "clicked",
-            lambda b: (self.vip_club_exp.set_expanded(True), self._on_vip_list_club_cards(b)),
+        self.vip_club_exp.add_suffix(
+            _make_refresh_icon_btn(
+                "Clubkarten aktualisieren",
+                lambda b: (self.vip_club_exp.set_expanded(True), self._on_vip_list_club_cards(b)),
+            )
         )
-        self.vip_club_exp.add_suffix(btn_club_load)
-        self.vip_more_invite_opts_exp.add_row(self.vip_club_exp)
-        grp_vip_cockpit.add(self.vip_more_invite_opts_exp)
+        self._bind_expander_autoload(self.vip_club_exp, "vip_club", lambda: self._on_vip_list_club_cards())
+        self.adm_more_access_exp.add_row(self.vip_club_exp)
 
-        body.append(grp_vip_cockpit)
-
-        grp_users = Adw.PreferencesGroup(
-            title="Rollen &amp; direkte Telegram-ID (optional)",
-            description="Zum Einladen einfach oben den Einladungs-Bereich nutzen. Hier kannst du bei Bedarf manuell Rollen ändern oder eine Telegram-ID sperren.",
+        # 2) Manuelle Telegram-ID
+        self.adm_manual_tg_exp = Adw.ExpanderRow(
+            title="Manuelle Telegram-ID",
+            subtitle="Rolle ändern, Mitglied mit Film-Schlüssel anlegen oder sofort sperren",
         )
-        adm_manual_exp = Adw.ExpanderRow(
-            title="Telegram-ID manuell bearbeiten (Rolle ändern / sofort sperren)",
-            subtitle="Änderungen werden sicher mit deinem lokalen Admin-Schlüssel bestätigt",
+        self.adm_manual_tg_exp.set_expanded(False)
+        self.adm_manual_tg_exp.connect(
+            "notify::expanded",
+            lambda r, _p: self._refresh_manual_tg_contacts_picker() if r.get_expanded() else None,
         )
-        self.adm_tg_id_row = Adw.EntryRow(title="Telegram-Benutzer-ID (z. B. 123456789)")
-        adm_manual_exp.add_row(self.adm_tg_id_row)
 
-        self.adm_tg_label_row = Adw.EntryRow(title="Spitzname / Notiz (optional — bleibt nur lokal auf diesem PC)")
-        self._set_tip(self.adm_tg_label_row, "Wird nur lokal in deinem verschlüsselbaren 0600-Adressbuch (admin-contacts.json) gespeichert, damit du in der Liste sofort Namen & Telegram-IDs statt kryptischer Hashes siehst.")
-        adm_manual_exp.add_row(self.adm_tg_label_row)
+        self.adm_tg_contact_combo = Adw.ComboRow(
+            title="Aus Adressbuch / Verzeichnis wählen (optional)",
+            subtitle="Füllt Telegram-ID, Spitzname, Rolle &amp; Status automatisch vor",
+        )
+        self.adm_tg_contact_combo.set_model(Gtk.StringList.new(["— Manuell eingeben —"]))
+        self.adm_tg_contact_combo.connect("notify::selected", self._on_manual_tg_contact_selected)
+        self.adm_manual_tg_exp.add_row(self.adm_tg_contact_combo)
+
+        self.adm_tg_id_row = Adw.EntryRow(title="Telegram-Benutzer-ID (nur Ziffern, z. B. 123456789)")
+        self.adm_tg_id_status_pill = Gtk.Label(label="", valign=Gtk.Align.CENTER, visible=False)
+        self.adm_tg_id_status_pill.add_css_class("tp-pill")
+        self.adm_tg_id_row.add_suffix(self.adm_tg_id_status_pill)
+        self.adm_tg_id_row.connect("changed", self._on_manual_tg_id_changed)
+        self.adm_manual_tg_exp.add_row(self.adm_tg_id_row)
+
+        self.adm_tg_label_row = Adw.EntryRow(title="Spitzname / Notiz (bleibt nur lokal auf diesem PC)")
+        self._set_tip(
+            self.adm_tg_label_row,
+            "Wird nur lokal in deinem geschützten Tresor-Adressbuch gespeichert, damit du in der Liste sofort Namen statt Nummern siehst.",
+        )
+        self.adm_manual_tg_exp.add_row(self.adm_tg_label_row)
 
         self.adm_role_row = Adw.ComboRow(title="Berechtigung (Rolle)")
         self.adm_role_codes = ["member", "trusted", "admin"]
         self.adm_role_model = Gtk.StringList.new([
-            "★ VIP-Mitglied (Standard)",
+            "Mitglied (Standard)",
             "Vertrauenswürdig (darf hochladen)",
             "Admin (volle Rechte)",
         ])
         self.adm_role_row.set_model(self.adm_role_model)
-        adm_manual_exp.add_row(self.adm_role_row)
+        self.adm_manual_tg_exp.add_row(self.adm_role_row)
 
         self.adm_status_row = Adw.ComboRow(title="Zugangs-Status")
         self.adm_status_codes = ["active", "revoked", "shadow_quarantine"]
@@ -290,7 +346,7 @@ class PagesOpsMixin:
             "Schatten-Quarantäne (still blockiert)",
         ])
         self.adm_status_row.set_model(self.adm_status_model)
-        adm_manual_exp.add_row(self.adm_status_row)
+        self.adm_manual_tg_exp.add_row(self.adm_status_row)
 
         u_btn_row = Adw.ActionRow(title="Aktion ausführen")
         u_btn_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8, valign=Gtk.Align.CENTER)
@@ -304,36 +360,51 @@ class PagesOpsMixin:
         u_btn_box.append(btn_save_user)
         u_btn_box.append(btn_revoke_user)
         u_btn_row.add_suffix(u_btn_box)
-        adm_manual_exp.add_row(u_btn_row)
-        grp_users.add(adm_manual_exp)
-        body.append(grp_users)
+        self.adm_manual_tg_exp.add_row(u_btn_row)
+        self.adm_more_access_exp.add_row(self.adm_manual_tg_exp)
 
+        # 3) Gastpässe (24h / 7 Tage, widerrufbar)
+        self._adm_guest_pass_rows: List[Gtk.Widget] = []
+        self.adm_guest_passes_list_exp = Adw.ExpanderRow(
+            title="Gastpässe (24h / 7 Tage, widerrufbar)",
+            subtitle="Aufklappen, um aktive &amp; vergangene Gastpässe zu laden oder sofort zu sperren",
+        )
+        self.adm_guest_passes_list_exp.add_suffix(
+            _make_refresh_icon_btn(
+                "Gastpässe aktualisieren",
+                lambda b: (self.adm_guest_passes_list_exp.set_expanded(True), self._on_admin_list_guest_passes(b)),
+            )
+        )
+        self._bind_expander_autoload(
+            self.adm_guest_passes_list_exp, "guest_passes", lambda: self._on_admin_list_guest_passes()
+        )
+        self.adm_more_access_exp.add_row(self.adm_guest_passes_list_exp)
+
+        grp_vip_cockpit.add(self.adm_more_access_exp)
+        body.append(grp_vip_cockpit)
+
+        # --- Nutzer-/Geräteliste (standardmäßig offen) ---
         grp_dev = Adw.PreferencesGroup(
-            title="Geräte &amp; Schlüssel",
+            title="Nutzer- &amp; Geräteliste",
         )
         self.adm_devices_row = Adw.ActionRow(
             title="Alle Nutzer &amp; Geräte",
-            subtitle="Aktualisiert die Liste oder sendet den Film-Schlüssel an wartende Geräte",
+            subtitle="Wird beim Öffnen automatisch geladen",
         )
         dev_top_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6, valign=Gtk.Align.CENTER)
         b_self_qr = Gtk.Button(label="Mein Handy koppeln")
-        b_self_qr.set_tooltip_text("Erstellt eine 1-Klick ★ VIP-Hauptgeräte-Einladung (QR & Link) für dein eigenes Admin-Gerät")
+        b_self_qr.set_tooltip_text("Erstellt eine 1-Klick-Hauptgeräte-Einladung (QR & Link) für dein eigenes Admin-Gerät")
         b_self_qr.connect("clicked", self._on_admin_invite_self_device)
         b_list = Gtk.Button(label="Aktualisieren")
         b_list.connect("clicked", self._on_admin_list_devices)
-        b_grant = Gtk.Button(label="Schlüssel senden")
-        b_grant.add_css_class("suggested-action")
-        b_grant.set_tooltip_text("Sendet den aktuellen Film-Schlüssel an wartende Hauptgeräte mit PSK")
-        b_grant.connect("clicked", self._on_admin_grant_all)
         dev_top_box.append(b_self_qr)
         dev_top_box.append(b_list)
-        dev_top_box.append(b_grant)
         self.adm_devices_row.add_suffix(dev_top_box)
         grp_dev.add(self.adm_devices_row)
 
         dev_maint_exp = Adw.ExpanderRow(
             title="Sicherheit &amp; Wartung",
-            subtitle="Film-Schlüssel wechseln, Bot-Verbindung &amp; Merklisten-Rettung",
+            subtitle="Film-Schlüssel wechseln, Bot-Verbindung &amp; Rettungsschlüssel",
         )
         r_rot_epoch = Adw.ActionRow(
             title="Neuen Film-Schlüssel ausgeben",
@@ -352,7 +423,7 @@ class PagesOpsMixin:
         dev_maint_exp.add_row(r_wh)
 
         self.escrow_key_row = Adw.ActionRow(
-            title="Merklisten-Rettungsschlüssel",
+            title="Rettungsschlüssel",
             subtitle="Ermöglicht die Wiederherstellung von Merklisten, falls ein Handy verloren geht",
         )
         b_escrow_init = Gtk.Button(label="Initialisieren / Prüfen", valign=Gtk.Align.CENTER)
@@ -366,7 +437,7 @@ class PagesOpsMixin:
         cockpit_ctrl_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
         search_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
         self.adm_search_entry = Gtk.SearchEntry()
-        self.adm_search_entry.set_placeholder_text("Nach Spitzname, Gerät, Plattform, TG-ID oder Hash suchen…")
+        self.adm_search_entry.set_placeholder_text("Nach Spitzname, Gerät, Plattform oder Telegram-ID suchen…")
         self.adm_search_entry.set_hexpand(True)
         self.adm_search_entry.connect("search-changed", self._on_cockpit_search_changed)
         search_row.append(self.adm_search_entry)
@@ -408,7 +479,7 @@ class PagesOpsMixin:
         self.adm_orphans_toggle.set_active(False)
         self.adm_orphans_toggle.set_visible(False)
         self.adm_orphans_toggle.set_tooltip_text(
-            "Leere Browser-Platzhalter (br_…) ohne aktive Geräte ein- oder ausblenden"
+            "Leere Browser-Konten ohne aktive Geräte ein- oder ausblenden"
         )
         self.adm_orphans_toggle.connect("toggled", self._on_cockpit_orphans_toggled)
         filter_bar.append(self.adm_orphans_toggle)
@@ -417,7 +488,7 @@ class PagesOpsMixin:
         self.adm_cleanup_orphans_btn.add_css_class("destructive-action")
         self.adm_cleanup_orphans_btn.set_visible(False)
         self.adm_cleanup_orphans_btn.set_tooltip_text(
-            "1-Klick-Bereinigung: Entfernt alle leeren br_-Platzhalter ohne aktive Geräte und ohne aktive Clubkarten aus D1"
+            "Entfernt alle leeren Browser-Konten ohne aktive Geräte und ohne aktive Clubkarten aus der Datenbank"
         )
         self.adm_cleanup_orphans_btn.connect("clicked", self._on_admin_cleanup_orphan_placeholders)
         filter_bar.append(self.adm_cleanup_orphans_btn)
@@ -444,7 +515,7 @@ class PagesOpsMixin:
         grp_tech = Adw.PreferencesGroup()
         self.adm_tech_details_exp = Adw.ExpanderRow(
             title=GLib.markup_escape_text("Technische Details"),
-            subtitle=GLib.markup_escape_text("Rohes Verzeichnis-JSON (eingeklappt)"),
+            subtitle=GLib.markup_escape_text("Rohes Verzeichnis-JSON"),
         )
         self.adm_tech_details_exp.set_expanded(False)
         b_cp_json = Gtk.Button(icon_name="edit-copy-symbolic", valign=Gtk.Align.CENTER)
@@ -488,27 +559,24 @@ class PagesOpsMixin:
         self.adm_channel_role_row = Adw.ComboRow(title="Aufgabe des Kanals")
         self.adm_channel_role_codes = ["storage", "airlock", "admin"]
         self.adm_channel_role_model = Gtk.StringList.new([
-            "Film-Tresor (storage — speichert Filme)",
-            "Community-Schleuse (airlock — nimmt Freundes-Weiterleitungen an)",
-            "Admin-Log (admin)",
+            "Film-Speicher (speichert Filme)",
+            "Freundes-Eingang (nimmt Weiterleitungen an)",
+            "Admin-Protokoll",
         ])
         self.adm_channel_role_row.set_model(self.adm_channel_role_model)
         grp_ch.add(self.adm_channel_role_row)
 
         r_ch_act = Adw.ActionRow(
-            title="Kanäle verwalten oder aus Katalog-Datei erkennen",
-            subtitle="Liest alle -100… Kanal-IDs lokal aus deiner catalog.ndjson aus (auf Cloudflare sind sie verschlüsselt)",
+            title="Kanäle erkennen oder speichern",
+            subtitle="Liest alle -100… Kanal-IDs lokal aus deiner Katalog-Datei aus (auf Cloudflare sind sie verschlüsselt)",
         )
         ch_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6, valign=Gtk.Align.CENTER)
         b_ch_scan = Gtk.Button(label="Aus Datei erkennen")
         b_ch_scan.connect("clicked", self._on_admin_scan_channels_from_file)
-        b_ch_list = Gtk.Button(label="Kanäle anzeigen")
-        b_ch_list.connect("clicked", self._on_admin_list_storage_channels)
         b_ch_add = Gtk.Button(label="Kanal speichern")
         b_ch_add.add_css_class("suggested-action")
         b_ch_add.connect("clicked", self._on_admin_add_storage_channel)
         ch_box.append(b_ch_scan)
-        ch_box.append(b_ch_list)
         ch_box.append(b_ch_add)
         r_ch_act.add_suffix(ch_box)
         grp_ch.add(r_ch_act)
@@ -516,7 +584,16 @@ class PagesOpsMixin:
         self._adm_channel_rows: List[Gtk.Widget] = []
         self.adm_channels_list_exp = Adw.ExpanderRow(
             title="Gespeicherte Kanäle in der Cloud",
-            subtitle="Noch nicht geladen — klicke oben auf „Kanäle anzeigen“",
+            subtitle="Wird automatisch geladen — zum Anzeigen aufklappen",
+        )
+        self.adm_channels_list_exp.add_suffix(
+            _make_refresh_icon_btn(
+                "Gespeicherte Kanäle aktualisieren",
+                lambda b: (self.adm_channels_list_exp.set_expanded(True), self._on_admin_list_storage_channels(b)),
+            )
+        )
+        self._bind_expander_autoload(
+            self.adm_channels_list_exp, "channels", lambda: self._on_admin_list_storage_channels(), requires_d1=True
         )
         grp_ch.add(self.adm_channels_list_exp)
         body.append(grp_ch)
@@ -525,8 +602,6 @@ class PagesOpsMixin:
             title="Zusatz-Bots &amp; Freunde verbinden",
             description="Verteile Streams auf mehrere Bots (weniger Wartezeit) oder verbinde Server von Freunden — ohne Bot-Tokens zu tauschen.",
         )
-        self.adm_bot_id_row = Adw.EntryRow(title="Eindeutiger Kurzname (z. B. main_bot oder max)")
-        self.adm_bot_user_row = Adw.EntryRow(title="Telegram Bot-Name ohne @ (z. B. mein_stream_bot)")
         self.adm_bot_mode_codes = ["delivery", "transfer", "federated_peer"]
         self.adm_bot_mode_row = Adw.ComboRow(title="Aufgabe")
         self.adm_bot_mode_row.set_model(Gtk.StringList.new([
@@ -534,39 +609,63 @@ class PagesOpsMixin:
             "Übertragungs-Bot (Eingang → Film-Kanal)",
             "Freundes-Bot (ohne Token-Tausch)",
         ]))
+        self.adm_bot_mode_row.connect("notify::selected", self._on_adm_bot_mode_changed)
+
+        self.adm_bot_token_row = Adw.PasswordEntryRow(title="Bot-Token (prüft automatisch Name &amp; Kurzname)")
+        self.adm_bot_token_status_pill = self._make_status_pill("", "tp-pill-neutral")
+        self.adm_bot_token_status_pill.set_visible(False)
+        self.adm_bot_token_row.add_suffix(self.adm_bot_token_status_pill)
+        self.adm_bot_token_row.connect("changed", self._on_adm_bot_token_changed)
+
+        self.adm_bot_peer_origin_row = Adw.EntryRow(title="Server-Adresse des Freundes (https://…)")
+        self.adm_bot_peer_origin_row.connect("changed", self._on_adm_bot_peer_origin_changed)
+
+        self.adm_bot_id_row = Adw.EntryRow(title="Eindeutiger Kurzname (z. B. main_bot oder max)")
+        self.adm_bot_user_row = Adw.EntryRow(title="Telegram Bot-Name ohne @ (z. B. mein_stream_bot)")
+        self.adm_bot_channels_row = Adw.EntryRow(title="Erlaubte Kanal-IDs (mit Komma trennen, z. B. -100…)")
+        self.adm_bot_channels_row.connect("changed", self._on_adm_bot_channels_changed)
+
         self.adm_bot_zone_row = Adw.EntryRow(title="Zone (Standard: eu-central)")
         self.adm_bot_zone_row.set_text("eu-central")
-        self.adm_bot_channels_row = Adw.EntryRow(title="Erlaubte Kanal-IDs (mit Komma trennen, z. B. -100…)")
-        self.adm_bot_peer_origin_row = Adw.EntryRow(title="[Nur Freundes-Bot] Server-Adresse des Freundes (https://…)")
-        self.adm_bot_token_row = Adw.PasswordEntryRow(title="[Nur eigener Zusatz-Bot] Bot-Token (wird im Server verschlüsselt)")
+        self.adm_bot_adv_exp = Adw.ExpanderRow(
+            title="Erweitert",
+            subtitle="Region/Zone für Bot-Routing (Standard: eu-central)",
+        )
+        self.adm_bot_adv_exp.set_expanded(False)
+        self.adm_bot_adv_exp.add_row(self.adm_bot_zone_row)
+
         for br in (
+            self.adm_bot_mode_row,
+            self.adm_bot_token_row,
+            self.adm_bot_peer_origin_row,
             self.adm_bot_id_row,
             self.adm_bot_user_row,
-            self.adm_bot_mode_row,
-            self.adm_bot_zone_row,
             self.adm_bot_channels_row,
-            self.adm_bot_peer_origin_row,
-            self.adm_bot_token_row,
+            self.adm_bot_adv_exp,
         ):
             grp_bots.add(br)
 
-        r_bot_act = Adw.ActionRow(title="Bot-Pool verwalten", subtitle="Max. 5 Bots pro Speicher-Kanal · weicht bei Telegram-429 automatisch aus")
-        bot_act_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6, valign=Gtk.Align.CENTER)
-        b_bots_load = Gtk.Button(label="Bots laden")
-        b_bots_load.connect("clicked", self._on_admin_list_bots)
-        b_bot_save = Gtk.Button(label="Bot speichern")
+        self._on_adm_bot_mode_changed()
+
+        r_bot_act = Adw.ActionRow(title="Bot-Pool verwalten", subtitle="Max. 5 Bots pro Film-Kanal · weicht bei Telegram-Sendepausen automatisch aus")
+        b_bot_save = Gtk.Button(label="Bot speichern", valign=Gtk.Align.CENTER)
         b_bot_save.add_css_class("suggested-action")
         b_bot_save.connect("clicked", self._on_admin_upsert_bot)
-        bot_act_box.append(b_bots_load)
-        bot_act_box.append(b_bot_save)
-        r_bot_act.add_suffix(bot_act_box)
+        r_bot_act.add_suffix(b_bot_save)
         grp_bots.add(r_bot_act)
 
         self._adm_bot_rows: List[Gtk.Widget] = []
         self.adm_bots_list_exp = Adw.ExpanderRow(
             title="Geladene Bots im Pool",
-            subtitle="Noch nicht geladen — klicke oben auf „Bots laden“",
+            subtitle="Aufklappen, um Bots im Pool zu laden",
         )
+        self.adm_bots_list_exp.add_suffix(
+            _make_refresh_icon_btn(
+                "Bot-Pool aktualisieren",
+                lambda b: (self.adm_bots_list_exp.set_expanded(True), self._on_admin_list_bots(b)),
+            )
+        )
+        self._bind_expander_autoload(self.adm_bots_list_exp, "bots", lambda: self._on_admin_list_bots())
         grp_bots.add(self.adm_bots_list_exp)
         body.append(grp_bots)
 
@@ -575,28 +674,30 @@ class PagesOpsMixin:
             description="Zeigt eingesandte Filme, Vorschläge von Freunden und laufende Reparaturen.",
         )
         r_mesh_act = Adw.ActionRow(
-            title="Warteschlange &amp; Reparatur-Status prüfen",
-            subtitle="Lädt Airlock-Einträge, Vorschläge &amp; Selbstheilungs-Jobs vom Server",
+            title="Reparatur- &amp; Kopier-Schritt",
+            subtitle="Führt bei Bedarf sofort einen Reparatur-Schritt auf dem Server aus",
         )
-        mesh_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6, valign=Gtk.Align.CENTER)
-        b_mesh_load = Gtk.Button(label="Status laden")
-        b_mesh_load.connect("clicked", self._on_admin_load_mesh_status)
-        b_mesh_step = Gtk.Button(label="1 Schritt ausführen")
+        b_mesh_step = Gtk.Button(label="1 Schritt ausführen", valign=Gtk.Align.CENTER)
         b_mesh_step.add_css_class("suggested-action")
         b_mesh_step.connect("clicked", self._on_admin_replication_step)
-        mesh_box.append(b_mesh_load)
-        mesh_box.append(b_mesh_step)
-        r_mesh_act.add_suffix(mesh_box)
+        r_mesh_act.add_suffix(b_mesh_step)
         grp_mesh_heal.add(r_mesh_act)
 
-        self.adm_airlock_row = Adw.ActionRow(title="Airlock &amp; Selbstheilungs-Jobs", subtitle="Noch nicht geladen")
+        self.adm_airlock_row = Adw.ActionRow(title="Eingangs-Prüfung &amp; Reparatur-Aufträge", subtitle="Wird beim Aufklappen unten geladen")
         grp_mesh_heal.add(self.adm_airlock_row)
 
         self._adm_proposal_rows: List[Gtk.Widget] = []
         self.adm_proposals_exp = Adw.ExpanderRow(
-            title="Eingereichte Mirror-Vorschläge von Freunden",
-            subtitle="Noch nicht geladen — klicke oben auf „Status laden“",
+            title="Vorschläge von Freunden",
+            subtitle="Aufklappen, um Eingangs-Prüfung, Vorschläge &amp; Reparaturen zu laden",
         )
+        self.adm_proposals_exp.add_suffix(
+            _make_refresh_icon_btn(
+                "Eingangs-Prüfung, Vorschläge & Reparaturen aktualisieren",
+                lambda b: (self.adm_proposals_exp.set_expanded(True), self._on_admin_load_mesh_status(b)),
+            )
+        )
+        self._bind_expander_autoload(self.adm_proposals_exp, "proposals", lambda: self._on_admin_load_mesh_status())
         grp_mesh_heal.add(self.adm_proposals_exp)
         body.append(grp_mesh_heal)
 
@@ -604,50 +705,25 @@ class PagesOpsMixin:
             title="Filmwünsche",
             description="Lädt Filmwünsche deiner Nutzer vom Server und entschlüsselt sie nur auf diesem PC.",
         )
-        r_wish_act = Adw.ActionRow(
-            title="Offene &amp; bearbeitete Filmwünsche laden",
-            subtitle="Der Server sieht nur verschlüsselte Nachrichten",
-        )
-        b_wish_load = Gtk.Button(label="Wünsche laden", valign=Gtk.Align.CENTER)
-        b_wish_load.connect("clicked", self._on_admin_list_wishes)
-        r_wish_act.add_suffix(b_wish_load)
-        grp_wishes.add(r_wish_act)
-
         self._adm_wish_rows: List[Gtk.Widget] = []
         self.adm_wishes_list_exp = Adw.ExpanderRow(
             title="Geladene Filmwünsche",
-            subtitle="Noch nicht geladen — klicke oben auf „Wünsche laden“",
+            subtitle="Aufklappen, um Filmwünsche lokal entschlüsselt zu laden",
         )
+        self.adm_wishes_list_exp.add_suffix(
+            _make_refresh_icon_btn(
+                "Filmwünsche aktualisieren",
+                lambda b: (self.adm_wishes_list_exp.set_expanded(True), self._on_admin_list_wishes(b)),
+            )
+        )
+        self._bind_expander_autoload(self.adm_wishes_list_exp, "wishes", lambda: self._on_admin_list_wishes())
         grp_wishes.add(self.adm_wishes_list_exp)
         body.append(grp_wishes)
 
-        grp_guest = Adw.PreferencesGroup(
-            title="Gastpässe (24h / 7 Tage, widerrufbar)",
-            description="Zeigt alle aktiven, abgelaufenen und widerrufenen Gastpässe (Lesezugriff + Bot-Versand, keine Admin-/Schreibrechte) und erlaubt sofortigen Admin-Widerruf.",
-        )
-        r_gp_act = Adw.ActionRow(
-            title="Gastpässe aus der Cloud laden",
-            subtitle="Gastpässe bieten Lesezugriff + Bot-Versand, keine Admin-/Schreibrechte und sind jederzeit sperrbar",
-        )
-        b_gp_load = Gtk.Button(label="Gastpässe laden", valign=Gtk.Align.CENTER)
-        b_gp_load.connect("clicked", self._on_admin_list_guest_passes)
-        r_gp_act.add_suffix(b_gp_load)
-        grp_guest.add(r_gp_act)
-
-        self._adm_guest_pass_rows: List[Gtk.Widget] = []
-        self.adm_guest_passes_list_exp = Adw.ExpanderRow(
-            title="Aktive &amp; vergangene Gastpässe",
-            subtitle="Noch nicht geladen — klicke oben auf „Gastpässe laden“",
-        )
-        grp_guest.add(self.adm_guest_passes_list_exp)
-        body.append(grp_guest)
-
         self.adm_expert_groups = [
             grp_stats,
-            grp_users,
             grp_tech,
             grp_wishes,
-            grp_guest,
             grp_ch,
             grp_bots,
             grp_mesh_heal,
@@ -655,7 +731,7 @@ class PagesOpsMixin:
         adm_more_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, halign=Gtk.Align.CENTER)
         adm_more_box.set_margin_top(6)
         self.adm_more_tools_btn = Gtk.ToggleButton(
-            label="Weitere Werkzeuge (Gastpässe, Wünsche, Kanäle, Bots) ▸"
+            label="Weitere Werkzeuge (Überblick, Wünsche, Kanäle, Bots) ▸"
         )
         self.adm_more_tools_btn.add_css_class("flat")
         def _on_adm_more_toggled(btn: Gtk.ToggleButton) -> None:
@@ -663,7 +739,7 @@ class PagesOpsMixin:
             btn.set_label(
                 "Weitere Werkzeuge ausblenden ▾"
                 if show
-                else "Weitere Werkzeuge (Gastpässe, Wünsche, Kanäle, Bots) ▸"
+                else "Weitere Werkzeuge (Überblick, Wünsche, Kanäle, Bots) ▸"
             )
             for g in self.adm_expert_groups:
                 g.set_visible(show)
@@ -672,15 +748,15 @@ class PagesOpsMixin:
         body.append(adm_more_box)
 
     def _build_step_recovery(self) -> None:
-        _, body = self._make_step_page("recovery", None)
+        _, body = self._make_step_page("recovery", ("offline", "Weiter zu Offline & Heim-WLAN →"))
 
         grp_res = Adw.PreferencesGroup(
-            title="Schlüssel aus Notfall-Backup wiederherstellen",
-            description="Wenn du einen neuen PC hast: Backup-Datei wählen, Passwort eingeben und alle Schlüssel (inkl. Android-App-Signatur) sind wieder da.",
+            title="Tresor-Backup wiederherstellen",
+            description="Wenn du einen neuen PC hast: Backup-Datei wählen, Passwort eingeben und alle Schlüssel (inkl. Android-App-Signatur) sind wieder im Tresor.",
         )
         self.restore_file_row = self._add_path_row(grp_res, "Backup-Datei (.tpvault.enc)", "", False)
         self.restore_pass_row = Adw.PasswordEntryRow(title="Backup-Passwort")
-        self.restore_force_switch = Adw.SwitchRow(title="Vorhandene Schlüssel überschreiben")
+        self.restore_force_switch = Adw.SwitchRow(title="Vorhandene Schlüssel im Tresor überschreiben")
         grp_res.add(self.restore_pass_row)
         grp_res.add(self.restore_force_switch)
 
@@ -691,8 +767,8 @@ class PagesOpsMixin:
         body.append(grp_res)
 
         grp_bkp = Adw.PreferencesGroup(
-            title="Datenbank sichern, Tests &amp; Protokolle",
-            description="Erstellt Sicherheitskopien deiner Datenbank, prüft alle Verbindungen oder zeichnet 15 Sekunden Server-Protokolle auf.",
+            title="Datenbank sichern &amp; Verbindung prüfen",
+            description="Erstellt Sicherheitskopien deiner Datenbank, prüft Verbindungen oder zeichnet 15 Sekunden Server-Protokolle auf.",
         )
         self.backup_dir_row = self._add_path_row(
             grp_bkp, "Ordner für Sicherungen", self.cfg["backup_dir"], True, self._on_backup_dir_changed
@@ -709,14 +785,25 @@ class PagesOpsMixin:
         r_d1.add_suffix(b_box)
         grp_bkp.add(r_d1)
 
+        self.d1_last_backup_row = Adw.ActionRow(
+            title="Letzte Datenbank-Sicherung",
+            subtitle="Noch keine Sicherung in dieser Sitzung erstellt",
+        )
+        self.d1_last_backup_row.set_visible(False)
+        b_d1_open_dir = Gtk.Button(label="Ordner öffnen", valign=Gtk.Align.CENTER)
+        b_d1_open_dir.add_css_class("flat")
+        b_d1_open_dir.connect("clicked", self._on_open_backup_dir)
+        self.d1_last_backup_row.add_suffix(b_d1_open_dir)
+        grp_bkp.add(self.d1_last_backup_row)
+
         self.step6_diag_row = Adw.ActionRow(
-            title="Diagnose &amp; Live-Server-Log",
-            subtitle="Prüft alle APIs (öffnet Live-Übersicht) oder schneidet 15 Sekunden echte Cloudflare-Worker-Logs mit",
+            title="Diagnose &amp; Live-Server-Protokoll",
+            subtitle="Prüft alle Verbindungen oder zeichnet 15 Sekunden Live-Meldungen deines Servers auf",
         )
         d_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8, valign=Gtk.Align.CENTER)
-        b_all_api = Gtk.Button(label="Alle APIs testen")
+        b_all_api = Gtk.Button(label="Verbindungen prüfen")
         b_all_api.connect("clicked", self._on_run_api_checks)
-        b_tail = Gtk.Button(label="Live-Log (15s)")
+        b_tail = Gtk.Button(label="Live-Protokoll (15s)")
         b_tail.connect("clicked", self._on_capture_live_logs)
         d_box.append(b_all_api)
         d_box.append(b_tail)
@@ -732,15 +819,19 @@ class PagesOpsMixin:
         grp_bkp.add(self.worker_url_row)
         body.append(grp_bkp)
 
-        grp_hydra = Adw.PreferencesGroup(
-            title="Reserve-Server &amp; Notfall-Kanal",
-            description="Hinterlegt verschlüsselte Ersatz-Adressen in deiner Bot-Beschreibung (falls dein Hauptserver nicht erreichbar ist).",
+        grp_adv = Adw.PreferencesGroup()
+        self.recovery_adv_exp = Adw.ExpanderRow(
+            title=GLib.markup_escape_text("Erweitert: Reserve-Server, 2-aus-3-Codes & Offline-Notfall-DB"),
+            subtitle=GLib.markup_escape_text("Optional für Notfall-Vorsorge: Ersatz-Server, 2-aus-3-Notfall-Codes, Komplett-Sicherung & Notfall-DB"),
         )
+        self.recovery_adv_exp.set_expanded(False)
+
+        # Reserve-Server & Notfall-Kanal
         self.hydra_standby_row = self._bind_cfg_entry(
             Adw.EntryRow(title="Ersatz-Server-Adressen (mit Komma trennen, z. B. https://backup.workers.dev)"),
             "hydra_standby_urls",
         )
-        grp_hydra.add(self.hydra_standby_row)
+        self.recovery_adv_exp.add_row(self.hydra_standby_row)
 
         r_hydra = Adw.ActionRow(
             title="Ersatz-Adressen im Telegram-Bot speichern",
@@ -750,23 +841,28 @@ class PagesOpsMixin:
         b_hydra.add_css_class("suggested-action")
         b_hydra.connect("clicked", self._on_bot_auto_setup)
         r_hydra.add_suffix(b_hydra)
-        grp_hydra.add(r_hydra)
+        self.recovery_adv_exp.add_row(r_hydra)
 
         self.rec_beacon_row = Adw.EntryRow(title="Notfall-Kanal-ID (-100…)")
-        self.rec_beacon_row.set_text(self.cfg.get("beacon_chat_id", ""))
+        self.rec_beacon_row.set_text(str(self.cfg.get("beacon_chat_id", "") or ""))
+        self.rec_beacon_row.connect("changed", self._on_rec_beacon_changed)
+        if hasattr(self, "beacon_chat_row") and not getattr(self, "_beacon_sync_connected", False):
+            self._beacon_sync_connected = True
+            self.beacon_chat_row.connect("changed", self._on_beacon_chat_changed)
+        if hasattr(self, "start_rev_row") and not getattr(self, "_rev_kv_signals_connected", False):
+            self._rev_kv_signals_connected = True
+            self.start_rev_row.connect("notify::value", self._on_start_rev_manual_changed)
+            if hasattr(self, "key_version_row"):
+                self.key_version_row.connect("notify::value", self._on_key_version_manual_changed)
         b_beacon = Gtk.Button(label="Speichern", valign=Gtk.Align.CENTER)
         b_beacon.connect("clicked", self._on_save_beacon_config)
         self.rec_beacon_row.add_suffix(b_beacon)
-        grp_hydra.add(self.rec_beacon_row)
-        body.append(grp_hydra)
+        self.recovery_adv_exp.add_row(self.rec_beacon_row)
 
-        grp_shamir = Adw.PreferencesGroup(
-            title="Notfall-Codes aufteilen (2 von 3 für Vertraute)",
-            description="Teilt deinen Hauptschlüssel in 3 Notfall-Codes. Beliebige 2 davon reichen zur Rettung — 1 Code allein verrät nichts.",
-        )
+        # 2-aus-3 Notfall-Codes
         r_sh = Adw.ActionRow(
-            title="Notfall-Codes erstellen oder wiederherstellen",
-            subtitle="Speichert 3 Text-Codes geschützt auf diesem PC (jeweils 1 Code an 3 vertraute Personen geben)",
+            title="2-aus-3-Notfall-Codes",
+            subtitle="Teilt deinen Hauptschlüssel in 3 Codes — beliebige 2 reichen zur Rettung (1 Code allein verrät nichts)",
         )
         sh_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6, valign=Gtk.Align.CENTER)
         b_sh_split = Gtk.Button(label="2-aus-3 Codes erzeugen")
@@ -777,19 +873,23 @@ class PagesOpsMixin:
         sh_box.append(b_sh_split)
         sh_box.append(b_sh_rec)
         r_sh.add_suffix(sh_box)
-        grp_shamir.add(r_sh)
+        self.recovery_adv_exp.add_row(r_sh)
+
         self.shamir_out_row = Adw.ActionRow(
             title="Letzte erzeugte Notfall-Codes",
             subtitle="Noch nicht erzeugt",
         )
-        grp_shamir.add(self.shamir_out_row)
-        body.append(grp_shamir)
+        b_sh_open = Gtk.Button(label="Ordner öffnen", valign=Gtk.Align.CENTER)
+        b_sh_open.add_css_class("flat")
+        b_sh_open.connect("clicked", self._on_open_backup_dir)
+        self.shamir_out_row.add_suffix(b_sh_open)
+        self.recovery_adv_exp.add_row(self.shamir_out_row)
 
-        grp_vault_db = Adw.PreferencesGroup(
-            title="Komplett-Sicherung &amp; Offline-Notfall-Datei",
-            description="Sichert alle verschlüsselten Tabellen in einer Datei, spielt sie bei Bedarf zurück oder erstellt eine Notfall-Kopie für Telegram.",
+        # Komplett-Sicherung & Offline-Notfall-DB
+        r_vdb = Adw.ActionRow(
+            title="Komplett-Sicherung &amp; Offline-Notfall-DB",
+            subtitle="Exportiert/restauriert verschlüsselte Tabellen oder baut eine Offline-Notfall-Datei für Telegram",
         )
-        r_vdb = Adw.ActionRow(title="Komplett-Sicherung &amp; Notfall-Datei")
         v_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6, valign=Gtk.Align.CENTER)
         b_vexp = Gtk.Button(label="Sicherung erstellen")
         b_vexp.connect("clicked", self._on_vault_export)
@@ -802,33 +902,42 @@ class PagesOpsMixin:
         v_box.append(b_vres)
         v_box.append(b_emg)
         r_vdb.add_suffix(v_box)
-        grp_vault_db.add(r_vdb)
-        body.append(grp_vault_db)
+        self.recovery_adv_exp.add_row(r_vdb)
+
+        self.vault_db_last_row = Adw.ActionRow(
+            title="Letzte Komplett-Sicherung / Notfall-DB",
+            subtitle="Noch keine Datei in dieser Sitzung erstellt",
+        )
+        self.vault_db_last_row.set_visible(False)
+        b_vdb_open = Gtk.Button(label="Ordner öffnen", valign=Gtk.Align.CENTER)
+        b_vdb_open.add_css_class("flat")
+        b_vdb_open.connect("clicked", self._on_open_backup_dir)
+        self.vault_db_last_row.add_suffix(b_vdb_open)
+        self.recovery_adv_exp.add_row(self.vault_db_last_row)
+
+        grp_adv.add(self.recovery_adv_exp)
+        body.append(grp_adv)
 
     def _build_step_offline_central(self) -> None:
-        _, body = self._make_step_page("offline", None)
+        _, body = self._make_step_page("offline", ("start", "Zurück zur Übersicht"))
 
-        grp_guard = Adw.PreferencesGroup(
+        grp_guard = Adw.PreferencesGroup()
+        self.ab_live_status_row = Adw.ExpanderRow(
             title="1. Automatischer Spam- &amp; Sperrschutz",
-            description="Schützt deine Telegram-Konten &amp; Bots automatisch vor Wartezeiten und Sperren — ganz ohne dein Zutun.",
+            subtitle="Aktiv — prüft Bots auf Sendepausen · Aufklappen für Erklärung",
         )
+        self.ab_live_status_row.set_expanded(False)
+        b_ab = Gtk.Button(label="Jetzt prüfen", valign=Gtk.Align.CENTER)
+        b_ab.add_css_class("suggested-action")
+        b_ab.connect("clicked", self._on_check_antiban_status)
+        self.ab_live_status_row.add_suffix(b_ab)
         for g_title, g_sub in (
             ("⏳ Automatische Pause bei Telegram-Limits", "Wenn Telegram eine Pause verlangt, wartet der Server automatisch etwas länger ab."),
             ("⏱️ Gleichmäßiges Sendetempo", "Größere Aufgaben werden ruhig nacheinander statt alle auf einmal versendet."),
             ("🧢 Begrenzte Bot-Anzahl pro Kanal", "Verhindert, dass zu viele Bots in einem Kanal landen und blockiert werden."),
         ):
-            grp_guard.add(Adw.ActionRow(title=g_title, subtitle=g_sub))
-
-        r_ab_live = Adw.ActionRow(
-            title="Schutzstatus prüfen",
-            subtitle="Prüft alle Bots auf aktive Wartezeiten und testet deinen Server",
-        )
-        self.ab_live_status_row = r_ab_live
-        b_ab = Gtk.Button(label="Jetzt prüfen", valign=Gtk.Align.CENTER)
-        b_ab.add_css_class("suggested-action")
-        b_ab.connect("clicked", self._on_check_antiban_status)
-        r_ab_live.add_suffix(b_ab)
-        grp_guard.add(r_ab_live)
+            self.ab_live_status_row.add_row(Adw.ActionRow(title=g_title, subtitle=g_sub))
+        grp_guard.add(self.ab_live_status_row)
         body.append(grp_guard)
 
         grp_vault = Adw.PreferencesGroup(
@@ -869,7 +978,7 @@ class PagesOpsMixin:
         self._offline_vault_rows: List[Gtk.Widget] = []
         self.offline_vault_list_exp = Adw.ExpanderRow(
             title="Gespeicherte Offline-Filme",
-            subtitle="Klicke auf „Aktualisieren“, um gespeicherte Filme anzuzeigen",
+            subtitle="Wird beim Öffnen automatisch geladen",
         )
         grp_vault.add(self.offline_vault_list_exp)
         body.append(grp_vault)
@@ -878,6 +987,12 @@ class PagesOpsMixin:
             title="3. Direkt ans Heim-WLAN senden (PC → TV / Handy)",
             description="Sendet lokal gespeicherte Filme verschlüsselt direkt über dein WLAN — nur an deine eigenen Geräte.",
         )
+        self.lan_port_row = Adw.EntryRow(title="Fester Port (optional, leer = automatisch)")
+        self.lan_port_row.set_text(str(self.cfg.get("lan_beam_port", "") or ""))
+        self.lan_port_row.set_tooltip_text("Optionaler fester TCP-Port (1024 bis 65535), z. B. für Router- oder Firewall-Regeln. Leer lassen für automatischen freien Port.")
+        self.lan_port_row.connect("changed", self._on_lan_port_changed)
+        grp_lan.add(self.lan_port_row)
+
         self.lan_beam_status_row = Adw.ActionRow(
             title="Status der WLAN-Übertragung",
             subtitle="⚪ Gestoppt — drücke „Starten“, um Filme im Heim-WLAN freizugeben",
@@ -885,6 +1000,7 @@ class PagesOpsMixin:
         lan_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6, valign=Gtk.Align.CENTER)
         self.lan_copy_btn = Gtk.Button(icon_name="edit-copy-symbolic")
         self.lan_copy_btn.add_css_class("flat")
+        self.lan_copy_btn.set_tooltip_text("WLAN-Adresse kopieren")
         self.lan_copy_btn.set_sensitive(False)
         self.lan_copy_btn.connect("clicked", self._on_copy_lan_beam_addr)
         self.lan_toggle_btn = Gtk.Button(label="Starten")
@@ -894,9 +1010,27 @@ class PagesOpsMixin:
         lan_box.append(self.lan_toggle_btn)
         self.lan_beam_status_row.add_suffix(lan_box)
         grp_lan.add(self.lan_beam_status_row)
+
+        self.lan_qr_display_row = Adw.PreferencesRow()
+        self.lan_qr_display_row.set_activatable(False)
+        self.lan_qr_display_row.set_visible(False)
+        lan_qr_outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8, halign=Gtk.Align.CENTER)
+        lan_qr_outer.set_margin_top(12)
+        lan_qr_outer.set_margin_bottom(12)
+        lan_qr_outer.set_margin_start(12)
+        lan_qr_outer.set_margin_end(12)
+        self.lan_qr_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, halign=Gtk.Align.CENTER)
+        lan_qr_outer.append(self.lan_qr_box)
+        self.lan_qr_caption_lbl = Gtk.Label(xalign=0.5)
+        self.lan_qr_caption_lbl.add_css_class("dim-label")
+        self.lan_qr_caption_lbl.set_selectable(True)
+        lan_qr_outer.append(self.lan_qr_caption_lbl)
+        self.lan_qr_display_row.set_child(lan_qr_outer)
+        grp_lan.add(self.lan_qr_display_row)
+
         r_lan_tv = Adw.ActionRow(
             title="Empfang auf TV oder Handy",
-            subtitle="Öffne in der App: ☰ Menü → 📦 Offline &amp; Heim-WLAN → Empfänger-Modus und gib die Adresse oben ein.",
+            subtitle="Öffne in der App: ☰ Menü → 📦 Offline &amp; Heim-WLAN → Empfänger-Modus und scanne den QR-Code oben (oder gib die Adresse ein).",
         )
         grp_lan.add(r_lan_tv)
         body.append(grp_lan)
