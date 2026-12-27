@@ -3781,13 +3781,13 @@ class MainActivity : Activity() {
             if (HouseholdProfileStore.getActiveProfile(this@MainActivity).isGuest) {
                 return JSONObject().put("ok", false).put("error", "Im Gast-Modus gesperrt.").toString()
             }
-            val id = (jobId ?: "").trim()
-            if (id.isEmpty() || id.length > 128 || id.contains("..") || id.contains('/') || id.contains('\\')) {
-                return JSONObject().put("ok", false).put("error", "Ungültige job_id").toString()
-            }
             if (!keystoreVault.isClockSyncedForKeystore()) {
                 scheduleClockSyncBootstrapRetry()
                 return clockNotSyncedBridgeJson()
+            }
+            val id = (jobId ?: "").trim()
+            if (id.isEmpty() || id.length > 128 || id.contains("..") || id.contains('/') || id.contains('\\')) {
+                return JSONObject().put("ok", false).put("error", "Ungültige job_id").toString()
             }
             return when (resumeUploadCheckpointById(id)) {
                 CheckpointResumeResult.RESUMED ->

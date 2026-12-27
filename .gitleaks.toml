@@ -29,7 +29,7 @@ regexes = [
   '''escrow_user_key_b64u:\s*escrowEnvelopeB64u''',
   '''record\.encrypted_key_b64u\s*=\s*enc\.cipherB64u;''',
   '''nextStored\.encrypted_custom_bot_token_b64u\s*=\s*enc\.cipherB64u;''',
-  '''const TP_DELIVERY_PREFS_STORAGE_KEY\s*=\s*"tma_delivery_prefs_v1";''',
+  '''TP_DELIVERY_PREFS_STORAGE_KEY\s*=\s*"tma_delivery_prefs_v1"''',
   '''wrapped_app_keys:\s*wrappedAppKeysForD1''',
 ]
 

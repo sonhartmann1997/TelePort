@@ -1127,9 +1127,11 @@ export function testItem28Paket5AndroidFireTvHardening(): void {
       authClientSrc.includes('private fun isDeviceOnlyRevokedResponse(') &&
       authClientSrc.includes('wrapped_app_key_b64u') &&
       authClientSrc.includes('reqBuilder.header("X-Teleport-Session", bearerToken)') &&
-      authClientSrc.includes('isDeviceOnlyRevokedResponse(claimResp.statusCode, claimJson)') &&
-      authClientSrc.includes('isDeviceOnlyRevokedResponse(rawResp.statusCode, json)'),
-    'TeleportAuthClient.kt must unify revocation wiping, parse wrapped_app_key_b64u/envelopes, attach X-Teleport-Session for tp1s., and rotate only DEVICE_REVOKED on pairing/invite/club-card'
+      authClientSrc.includes('isDeviceIdConflictResponse(claimResp.statusCode, claimJson)') &&
+      authClientSrc.includes('isDeviceIdConflictResponse(rawResp.statusCode, json)') &&
+      authClientSrc.includes('DEVICE_ID_ALREADY_REVOKED') &&
+      authClientSrc.includes('keystoreVault.rotateDeviceIdentityOnly()'),
+    'TeleportAuthClient.kt must unify revocation wiping, parse wrapped_app_key_b64u/envelopes, attach X-Teleport-Session for tp1s., and rotate only device identity on DEVICE_ID_CONFLICT / DEVICE_ID_ALREADY_REVOKED'
   );
 
   const mainActivitySrc = readKt('MainActivity.kt');
@@ -1138,7 +1140,7 @@ export function testItem28Paket5AndroidFireTvHardening(): void {
       mainActivitySrc.includes('val rowSeason = json.optInt("season", season).coerceAtLeast(0)') &&
       mainActivitySrc.includes('TeleportCrypto.buildMediaSourcesAadV2(mediaId, rowSeason, rowEpisode, kv, revId.coerceAtLeast(0L))') &&
       mainActivitySrc.includes('decObj.optJSONObject("packed_episodes")') &&
-      mainActivitySrc.includes('errCodeUpper == "GUEST_PASS_OWNER_REVOKED"'),
+      mainActivitySrc.includes('apiCode == "GUEST_PASS_OWNER_REVOKED"'),
     'MainActivity.kt must reset cachedVipState on revocation, unify revocation codes, and use rowSeason/rowEpisode AAD + packed_episodes extraction for playback sources'
   );
 

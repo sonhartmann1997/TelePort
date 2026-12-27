@@ -957,12 +957,34 @@ export async function testPhase1AuthAndSessionHardening(): Promise<void> {
       );
       assert.equal(validRes.json.error, 'USER_NOT_AUTHORIZED');
 
-      // Replaying the exact same Telegram initData must be rejected with 409 TMA_INIT_DATA_REPLAYED
+      // Unauthorized launch must NOT burn the replay nonce yet, so retrying after invite/TPKEY1 import works
+      const unauthRetryRes = await call('POST', '/api/v1/auth/tma', {
+        ip: '198.51.100.97',
+        body: { initData: currentInitData },
+      });
+      assert.equal(unauthRetryRes.status, 403, 'Unauthorized initData retry must still reach allowlist check (403)');
+      assert.equal(unauthRetryRes.json.error, 'USER_NOT_AUTHORIZED');
+
+      // Once user 880005 is authorized, first successful login burns the nonce and replay MUST return 409 TMA_INIT_DATA_REPLAYED
+      const nowMsAuth = Date.now();
+      const uh880005 = bytesToBase64Url(await hmacSha256(USER_ID_PEPPER, '880005'));
+      sqlite
+        .prepare(
+          `INSERT OR IGNORE INTO allowed_users (user_hash, role, status, created_at, updated_at)
+           VALUES (?, 'member', 'active', ?, ?)`
+        )
+        .run(uh880005, nowMsAuth, nowMsAuth);
+      const authOkRes = await call('POST', '/api/v1/auth/tma', {
+        ip: '198.51.100.97',
+        body: { initData: currentInitData },
+      });
+      assert.equal(authOkRes.status, 200, `Authorized initData must succeed (200), got ${authOkRes.status}`);
+
       const replayRes = await call('POST', '/api/v1/auth/tma', {
         ip: '198.51.100.97',
         body: { initData: currentInitData },
       });
-      assert.equal(replayRes.status, 409, 'Replayed Telegram initData must be rejected (409)');
+      assert.equal(replayRes.status, 409, 'Replayed authorized Telegram initData must be rejected (409)');
       assert.equal(replayRes.json.error, 'TMA_INIT_DATA_REPLAYED');
 
       // Stale Telegram initData (>300s old) must be rejected on /api/v1/auth/tma (401)
