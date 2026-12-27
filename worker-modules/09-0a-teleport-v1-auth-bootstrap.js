@@ -525,6 +525,20 @@ const TP_V1_DURABLE_DEVSIG_REPLAY_PATHS = new Set([
   "/api/v1/devices/remove",
   "/api/v1/pairing/commit",
   "/api/v1/recovery/sync",
+  "/api/wishes",
+  "/api/v1/wishes",
+  "/api/community/proposals",
+  "/api/v1/community/proposals",
+  "/api/user/guest-pass/create",
+  "/api/v1/user/guest-pass/create",
+  "/api/user/guest-pass/revoke",
+  "/api/v1/user/guest-pass/revoke",
+  "/api/user/profiles",
+  "/api/v1/user/profiles",
+  "/api/devices/self/delivery-target",
+  "/api/v1/devices/self/delivery-target",
+  "/api/guest-pass/self/delivery-target",
+  "/api/v1/guest-pass/self/delivery-target",
 ]);
 
 function tpV1CheckAndRememberDevSigReplay(sigKey, nowMs) {
@@ -1595,12 +1609,15 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
           return new Response("OK", { status: 200 });
         }
         const meshDb = await tpV1GetReadyDb(env);
+        const hasMeshDoc = Boolean(upd.message.document && upd.message.document.file_id);
         const meshRes = meshDb
-          ? await tpV15VerifyTpMeshEnvelope(msgTxt, env, meshDb)
+          ? await tpV15VerifyTpMeshEnvelope(msgTxt, env, meshDb, {
+              deferNonceConsume: hasMeshDoc,
+            })
           : { ok: false };
         if (meshRes.ok) {
           let ingestRes = { ingested: false, reason: "NO_DOCUMENT" };
-          if (upd.message.document && upd.message.document.file_id && meshDb) {
+          if (hasMeshDoc && meshDb) {
             ingestRes = await tpV15IngestTpMeshDocument(env, meshDb, upd.message.document, meshRes);
           }
           return tpV1JsonResponse(

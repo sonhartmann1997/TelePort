@@ -2199,21 +2199,41 @@
             400
           );
         }
-        const version = Number(rawManifest.version);
+        const hasSchema1 = Number(rawManifest.schema) === 1;
+        const hasVersion1 = Number(rawManifest.version) === 1;
         const keyVersion = Number(rawManifest.key_version);
-        const snapshotRevisionId = Number(rawManifest.snapshot_revision_id);
-        const totalItems = Number(rawManifest.total_items || 0);
+        const snapshotRevisionId = Number(
+          rawManifest.snapshot_rev ?? rawManifest.snapshot_revision_id
+        );
+        const hasTotalItems =
+          rawManifest.total_items !== undefined && rawManifest.total_items !== null;
+        const totalItems = hasTotalItems ? Number(rawManifest.total_items) : 0;
+        const hasCreatedAtMs =
+          rawManifest.created_at_ms !== undefined && rawManifest.created_at_ms !== null;
+        const createdAtMs = hasCreatedAtMs ? Number(rawManifest.created_at_ms) : undefined;
         const dbEpochId = String(rawManifest.db_epoch_id || "").trim();
+        const chunkPrefix = String(rawManifest.chunk_prefix || "").trim();
+        const adminSigB64u = String(rawManifest.admin_sig_b64u || "").trim();
+        const rawChunks = Array.isArray(rawManifest.chunks) ? rawManifest.chunks : [];
         const rawParts = Array.isArray(rawManifest.parts) ? rawManifest.parts : [];
+        const entries = rawChunks.length > 0 ? rawChunks : rawParts;
+        const envelopeVer = String(rawManifest.envelope_version || "0x02");
+
         if (
-          version !== 1 ||
-          String(rawManifest.envelope_version || "") !== "0x02" ||
+          (!hasSchema1 && !hasVersion1) ||
+          (!hasSchema1 && envelopeVer !== "0x02") ||
           !Number.isInteger(keyVersion) ||
           keyVersion < 1 ||
           !Number.isInteger(snapshotRevisionId) ||
           snapshotRevisionId < 1 ||
-          rawParts.length === 0 ||
-          rawParts.length > 100
+          (hasTotalItems && (!Number.isSafeInteger(totalItems) || totalItems < 0)) ||
+          (hasCreatedAtMs && (!Number.isSafeInteger(createdAtMs) || createdAtMs < 0)) ||
+          dbEpochId.length > 128 ||
+          /[\x00-\x1f\x7f]/.test(dbEpochId) ||
+          (chunkPrefix && !/^s\/[0-9a-f]{32}\/$/.test(chunkPrefix)) ||
+          (adminSigB64u && !/^[A-Za-z0-9_-]{86}$/.test(adminSigB64u)) ||
+          entries.length === 0 ||
+          entries.length > 100
         ) {
           return tpV1JsonResponse(
             request,
@@ -2223,13 +2243,40 @@
             400
           );
         }
+
+        const hexToB64u = (hexStr) => {
+          const out = new Uint8Array(32);
+          for (let i = 0; i < 32; i++) {
+            out[i] = parseInt(hexStr.slice(i * 2, i * 2 + 2), 16);
+          }
+          return tpV1BytesToB64u(out);
+        };
+        const b64uToHex = (b64uStr) => {
+          const raw = tpV1B64uToBytes(b64uStr);
+          if (raw.byteLength !== 32) return "";
+          return tpV1BytesToHex(raw);
+        };
+
+        const seenFiles = new Set();
+        const cleanChunks = [];
         const cleanParts = [];
-        for (const p of rawParts) {
-          const f = String(p?.file || "").trim();
-          const sha = String(p?.sha256 || "").trim().toLowerCase();
-          const bytes = Number(p?.bytes || 0);
-          const itemCount = Number(p?.item_count || 0);
-          if (!SNAP_PART_RE.test(f) || !/^[0-9a-f]{64}$/.test(sha) || itemCount < 0) {
+        for (const entry of entries) {
+          const f = String(entry?.file || "").trim();
+          const rawShaHex = String(entry?.sha256 || "").trim().toLowerCase();
+          const rawShaB64u = String(entry?.sha256_b64u || "").trim();
+          const bytes = Number(entry?.bytes || 0);
+          const itemCount = Number(entry?.count ?? entry?.item_count ?? 0);
+          const hasHex = /^[0-9a-f]{64}$/.test(rawShaHex);
+          const hasB64u = /^[A-Za-z0-9_-]{43}$/.test(rawShaB64u);
+          if (
+            !SNAP_PART_RE.test(f) ||
+            seenFiles.has(f) ||
+            (!hasHex && !hasB64u) ||
+            !Number.isSafeInteger(bytes) ||
+            bytes < 0 ||
+            !Number.isSafeInteger(itemCount) ||
+            itemCount < 0
+          ) {
             return tpV1JsonResponse(
               request,
               url,
@@ -2238,25 +2285,119 @@
               400
             );
           }
-          cleanParts.push({ file: f, sha256: sha, bytes, item_count: itemCount });
+          seenFiles.add(f);
+          const shaHex = hasHex ? rawShaHex : b64uToHex(rawShaB64u);
+          const shaB64u = hasB64u ? rawShaB64u : hexToB64u(rawShaHex);
+          if (!shaHex || !shaB64u) {
+            return tpV1JsonResponse(
+              request,
+              url,
+              env,
+              { ok: false, error: "INVALID_SNAPSHOT_MANIFEST_PART" },
+              400
+            );
+          }
+          cleanChunks.push({ file: f, sha256_b64u: shaB64u, bytes, count: itemCount });
+          cleanParts.push({
+            file: f,
+            sha256: shaHex,
+            sha256_b64u: shaB64u,
+            bytes,
+            item_count: itemCount,
+          });
         }
+
+        // If admin_sig_b64u is provided, verify canonical Ed25519 signature (bit-identical to verifyR2SnapshotManifest)
+        if (adminSigB64u) {
+          if (!chunkPrefix || cleanChunks.some((c) => c.bytes <= 0)) {
+            return tpV1JsonResponse(
+              request,
+              url,
+              env,
+              { ok: false, error: "INVALID_SNAPSHOT_MANIFEST_SIGNATURE" },
+              400
+            );
+          }
+          const adminPub = tpV1NormalizeAdminPubKeyB64u(
+            env?.ADMIN_ED25519_PUBLIC_KEY || env?.TELEPORT_ADMIN_PUBKEY || ""
+          );
+          if (adminPub && typeof tpV14VerifyEd25519StrictB64u === "function") {
+            const encLenField = (val) => {
+              const utf8 = tpV1Utf8Bytes(String(val));
+              const out = new Uint8Array(4 + utf8.byteLength);
+              new DataView(out.buffer).setUint32(0, utf8.byteLength, false);
+              out.set(utf8, 4);
+              return out;
+            };
+            const segs = [
+              tpV1Utf8Bytes("teleport:v1:sig:r2-snap-manifest:"),
+              encLenField("1"),
+              encLenField(String(snapshotRevisionId)),
+              encLenField(String(keyVersion)),
+              encLenField(chunkPrefix),
+              encLenField(dbEpochId),
+              encLenField(hasTotalItems ? String(Math.floor(totalItems)) : ""),
+              encLenField(hasCreatedAtMs ? String(createdAtMs) : ""),
+              encLenField(String(cleanChunks.length)),
+            ];
+            for (const ch of cleanChunks) {
+              segs.push(
+                encLenField(ch.file),
+                encLenField(ch.sha256_b64u),
+                encLenField(String(ch.bytes)),
+                encLenField(String(ch.count))
+              );
+            }
+            const totalLen = segs.reduce((acc, s) => acc + s.byteLength, 0);
+            const signingBytes = new Uint8Array(totalLen);
+            let off = 0;
+            for (const s of segs) {
+              signingBytes.set(s, off);
+              off += s.byteLength;
+            }
+            const sigOk = await tpV14VerifyEd25519StrictB64u(adminPub, signingBytes, adminSigB64u);
+            if (!sigOk) {
+              return tpV1JsonResponse(
+                request,
+                url,
+                env,
+                { ok: false, error: "INVALID_SNAPSHOT_MANIFEST_SIGNATURE" },
+                400
+              );
+            }
+          }
+        }
+
         const cleanManifest = {
+          schema: 1,
           version: 1,
           envelope_version: "0x02",
           generated_at: String(rawManifest.generated_at || new Date().toISOString()),
           uploaded_at: new Date().toISOString(),
           key_version: keyVersion,
+          snapshot_rev: snapshotRevisionId,
           snapshot_revision_id: snapshotRevisionId,
-          db_epoch_id: dbEpochId,
-          total_items: Math.max(0, Math.floor(totalItems)),
+          ...(chunkPrefix ? { chunk_prefix: chunkPrefix } : {}),
+          ...(dbEpochId ? { db_epoch_id: dbEpochId } : { db_epoch_id: "" }),
+          ...(hasTotalItems
+            ? { total_items: Math.max(0, Math.floor(totalItems)) }
+            : !adminSigB64u
+              ? { total_items: 0 }
+              : {}),
+          ...(hasCreatedAtMs ? { created_at_ms: createdAtMs } : {}),
+          chunks: cleanChunks,
           parts: cleanParts,
+          ...(adminSigB64u ? { admin_sig_b64u: adminSigB64u } : {}),
         };
         await kvBinding.put(SNAP_MANIFEST_KV_ENTRY, JSON.stringify(cleanManifest));
         return tpV1JsonResponse(request, url, env, {
           ok: true,
           kind: "manifest",
+          snapshot_rev: snapshotRevisionId,
           snapshot_revision_id: snapshotRevisionId,
           parts_count: cleanParts.length,
+          chunks_count: cleanChunks.length,
+          signed: Boolean(adminSigB64u),
         });
       }
 
@@ -2266,10 +2407,21 @@
           const prevRaw = await kvBinding.get(SNAP_MANIFEST_KV_ENTRY);
           if (prevRaw) {
             const prevManifest = JSON.parse(prevRaw);
-            const prevParts = Array.isArray(prevManifest?.parts) ? prevManifest.parts : [];
-            for (const p of prevParts) {
-              const f = String(p?.file || "").trim();
-              if (SNAP_PART_RE.test(f) && typeof kvBinding.delete === "function") {
+            const prevFiles = new Set();
+            if (Array.isArray(prevManifest?.parts)) {
+              for (const p of prevManifest.parts) {
+                const f = String(p?.file || "").trim();
+                if (SNAP_PART_RE.test(f)) prevFiles.add(f);
+              }
+            }
+            if (Array.isArray(prevManifest?.chunks)) {
+              for (const c of prevManifest.chunks) {
+                const f = String(c?.file || "").trim();
+                if (SNAP_PART_RE.test(f)) prevFiles.add(f);
+              }
+            }
+            for (const f of prevFiles) {
+              if (typeof kvBinding.delete === "function") {
                 await kvBinding.delete(`tp_catalog_snapshot_v1:part:${f}`);
                 deletedParts += 1;
               }

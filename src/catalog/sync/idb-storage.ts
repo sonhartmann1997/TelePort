@@ -12,12 +12,52 @@ import {
 // 5. IndexedDB Wrapper (with safe RAM fallback if IndexedDB is unavailable)
 // ============================================================================
 
+export class CatalogIdbError extends Error {
+  public readonly isCatalogIdbError = true;
+  public readonly operation: string;
+  public readonly causeName: string;
+
+  constructor(operation: string, cause?: unknown) {
+    const causeName =
+      cause && typeof cause === 'object' && 'name' in cause && typeof (cause as { name?: unknown }).name === 'string'
+        ? (cause as { name: string }).name
+        : 'UnknownError';
+    const causeMsg =
+      cause instanceof Error
+        ? cause.message
+        : cause && typeof cause === 'object' && 'message' in cause && typeof (cause as { message?: unknown }).message === 'string'
+          ? (cause as { message: string }).message
+          : String(cause || causeName);
+    super(`CatalogIdbStorage.${operation} failed (${causeName}): ${causeMsg}`);
+    this.name = causeName === 'QuotaExceededError' ? 'QuotaExceededError' : 'CatalogIdbError';
+    this.operation = operation;
+    this.causeName = causeName;
+  }
+}
+
+export function isCatalogIdbError(err: unknown): err is CatalogIdbError {
+  if (!err || typeof err !== 'object') return false;
+  const rec = err as { isCatalogIdbError?: unknown; name?: unknown; causeName?: unknown };
+  return (
+    rec.isCatalogIdbError === true ||
+    rec.name === 'QuotaExceededError' ||
+    rec.causeName === 'QuotaExceededError'
+  );
+}
+
 export class CatalogIdbStorage {
   private dbPromise: Promise<IDBDatabase | null> | null = null;
   private ramCatalog = new Map<string, DecryptedCatalogEntry>();
   private ramProgress = new Map<string, WatchProgressRecord>();
   private ramWatchlist = new Map<string, WatchlistRecord>();
   private ramMeta = new Map<string, SyncMetaRecord>();
+
+  private clearRamFallbackMaps(): void {
+    this.ramCatalog.clear();
+    this.ramProgress.clear();
+    this.ramWatchlist.clear();
+    this.ramMeta.clear();
+  }
 
   public open(): Promise<IDBDatabase | null> {
     if (typeof indexedDB === 'undefined') return Promise.resolve(null);
@@ -56,6 +96,8 @@ export class CatalogIdbStorage {
         };
         req.onsuccess = () => {
           const db = req.result;
+          // Once IndexedDB is open, never retain duplicate RAM copies (1-GB Fire TV / WebView protection)
+          this.clearRamFallbackMaps();
           db.onclose = () => {
             this.dbPromise = null;
           };
@@ -98,14 +140,22 @@ export class CatalogIdbStorage {
       return Array.from(this.ramMeta.values()) as unknown as T[];
     }
     return new Promise((resolve) => {
+      let settled = false;
+      const done = (val: T[]) => {
+        if (settled) return;
+        settled = true;
+        resolve(val);
+      };
       try {
         const tx = db.transaction(storeName, 'readonly');
         const store = tx.objectStore(storeName);
         const req = store.getAll();
-        req.onsuccess = () => resolve(Array.isArray(req.result) ? (req.result as T[]) : []);
-        req.onerror = () => resolve([]);
+        req.onsuccess = () => done(Array.isArray(req.result) ? (req.result as T[]) : []);
+        req.onerror = () => done([]);
+        tx.onerror = () => done([]);
+        tx.onabort = () => done([]);
       } catch (_err) {
-        resolve([]);
+        done([]);
       }
     });
   }
@@ -125,68 +175,100 @@ export class CatalogIdbStorage {
       return (this.ramMeta.get(key) as unknown as T) ?? null;
     }
     return new Promise((resolve) => {
+      let settled = false;
+      const done = (val: T | null) => {
+        if (settled) return;
+        settled = true;
+        resolve(val);
+      };
       try {
         const tx = db.transaction(storeName, 'readonly');
         const store = tx.objectStore(storeName);
         const req = store.get(key);
-        req.onsuccess = () => resolve((req.result as T | undefined) ?? null);
-        req.onerror = () => resolve(null);
+        req.onsuccess = () => done((req.result as T | undefined) ?? null);
+        req.onerror = () => done(null);
+        tx.onerror = () => done(null);
+        tx.onabort = () => done(null);
       } catch (_err) {
-        resolve(null);
+        done(null);
       }
     });
   }
 
   public async put<T>(storeName: string, record: T): Promise<void> {
-    if (storeName === CATALOG_IDB_STORES.MEDIA_CATALOG) {
-      const r = record as unknown as DecryptedCatalogEntry;
-      this.ramCatalog.set(r.media_id, r);
-    } else if (storeName === CATALOG_IDB_STORES.WATCH_PROGRESS) {
-      const r = record as unknown as WatchProgressRecord;
-      this.ramProgress.set(r.progress_key, r);
-    } else if (storeName === CATALOG_IDB_STORES.WATCHLIST) {
-      const r = record as unknown as WatchlistRecord;
-      this.ramWatchlist.set(r.watchlist_key, r);
-    } else if (storeName === CATALOG_IDB_STORES.SYNC_META) {
-      const r = record as unknown as SyncMetaRecord;
-      this.ramMeta.set(r.key, r);
-    }
-
     const db = await this.open();
-    if (!db) return;
-    return new Promise((resolve) => {
+    if (!db) {
+      if (storeName === CATALOG_IDB_STORES.MEDIA_CATALOG) {
+        const r = record as unknown as DecryptedCatalogEntry;
+        this.ramCatalog.set(r.media_id, r);
+      } else if (storeName === CATALOG_IDB_STORES.WATCH_PROGRESS) {
+        const r = record as unknown as WatchProgressRecord;
+        this.ramProgress.set(r.progress_key, r);
+      } else if (storeName === CATALOG_IDB_STORES.WATCHLIST) {
+        const r = record as unknown as WatchlistRecord;
+        this.ramWatchlist.set(r.watchlist_key, r);
+      } else if (storeName === CATALOG_IDB_STORES.SYNC_META) {
+        const r = record as unknown as SyncMetaRecord;
+        this.ramMeta.set(r.key, r);
+      }
+      return;
+    }
+    return new Promise((resolve, reject) => {
+      let settled = false;
+      const fail = (cause?: unknown) => {
+        if (settled) return;
+        settled = true;
+        reject(new CatalogIdbError(`put(${storeName})`, cause));
+      };
       try {
         const tx = db.transaction(storeName, 'readwrite');
         tx.objectStore(storeName).put(record);
-        tx.oncomplete = () => resolve();
-        tx.onerror = () => resolve();
-      } catch (_err) {
-        resolve();
+        tx.oncomplete = () => {
+          if (settled) return;
+          settled = true;
+          resolve();
+        };
+        tx.onerror = () => fail(tx.error);
+        tx.onabort = () => fail(tx.error || new Error('TransactionAborted'));
+      } catch (err) {
+        fail(err);
       }
     });
   }
 
   public async delete(storeName: string, key: string): Promise<void> {
-    if (storeName === CATALOG_IDB_STORES.MEDIA_CATALOG) {
-      this.ramCatalog.delete(key);
-    } else if (storeName === CATALOG_IDB_STORES.WATCH_PROGRESS) {
-      this.ramProgress.delete(key);
-    } else if (storeName === CATALOG_IDB_STORES.WATCHLIST) {
-      this.ramWatchlist.delete(key);
-    } else if (storeName === CATALOG_IDB_STORES.SYNC_META) {
-      this.ramMeta.delete(key);
-    }
-
     const db = await this.open();
-    if (!db) return;
-    return new Promise((resolve) => {
+    if (!db) {
+      if (storeName === CATALOG_IDB_STORES.MEDIA_CATALOG) {
+        this.ramCatalog.delete(key);
+      } else if (storeName === CATALOG_IDB_STORES.WATCH_PROGRESS) {
+        this.ramProgress.delete(key);
+      } else if (storeName === CATALOG_IDB_STORES.WATCHLIST) {
+        this.ramWatchlist.delete(key);
+      } else if (storeName === CATALOG_IDB_STORES.SYNC_META) {
+        this.ramMeta.delete(key);
+      }
+      return;
+    }
+    return new Promise((resolve, reject) => {
+      let settled = false;
+      const fail = (cause?: unknown) => {
+        if (settled) return;
+        settled = true;
+        reject(new CatalogIdbError(`delete(${storeName})`, cause));
+      };
       try {
         const tx = db.transaction(storeName, 'readwrite');
         tx.objectStore(storeName).delete(key);
-        tx.oncomplete = () => resolve();
-        tx.onerror = () => resolve();
-      } catch (_err) {
-        resolve();
+        tx.oncomplete = () => {
+          if (settled) return;
+          settled = true;
+          resolve();
+        };
+        tx.onerror = () => fail(tx.error);
+        tx.onabort = () => fail(tx.error || new Error('TransactionAborted'));
+      } catch (err) {
+        fail(err);
       }
     });
   }
@@ -195,16 +277,23 @@ export class CatalogIdbStorage {
     upserts: DecryptedCatalogEntry[],
     deletes: string[]
   ): Promise<void> {
-    for (const item of upserts) {
-      this.ramCatalog.set(item.media_id, item);
-    }
-    for (const id of deletes) {
-      this.ramCatalog.delete(id);
-    }
-
     const db = await this.open();
-    if (!db) return;
-    return new Promise((resolve) => {
+    if (!db) {
+      for (const item of upserts) {
+        this.ramCatalog.set(item.media_id, item);
+      }
+      for (const id of deletes) {
+        this.ramCatalog.delete(id);
+      }
+      return;
+    }
+    return new Promise((resolve, reject) => {
+      let settled = false;
+      const fail = (cause?: unknown) => {
+        if (settled) return;
+        settled = true;
+        reject(new CatalogIdbError('applyCatalogBatch', cause));
+      };
       try {
         const tx = db.transaction(CATALOG_IDB_STORES.MEDIA_CATALOG, 'readwrite');
         const store = tx.objectStore(CATALOG_IDB_STORES.MEDIA_CATALOG);
@@ -214,10 +303,15 @@ export class CatalogIdbStorage {
         for (const id of deletes) {
           store.delete(id);
         }
-        tx.oncomplete = () => resolve();
-        tx.onerror = () => resolve();
-      } catch (_err) {
-        resolve();
+        tx.oncomplete = () => {
+          if (settled) return;
+          settled = true;
+          resolve();
+        };
+        tx.onerror = () => fail(tx.error);
+        tx.onabort = () => fail(tx.error || new Error('TransactionAborted'));
+      } catch (err) {
+        fail(err);
       }
     });
   }
@@ -227,17 +321,30 @@ export class CatalogIdbStorage {
    * Never touches `watch_progress` or `watchlist`.
    */
   public async clearMediaCatalogOnly(): Promise<void> {
-    this.ramCatalog.clear();
     const db = await this.open();
-    if (!db) return;
-    return new Promise((resolve) => {
+    if (!db) {
+      this.ramCatalog.clear();
+      return;
+    }
+    return new Promise((resolve, reject) => {
+      let settled = false;
+      const fail = (cause?: unknown) => {
+        if (settled) return;
+        settled = true;
+        reject(new CatalogIdbError('clearMediaCatalogOnly', cause));
+      };
       try {
         const tx = db.transaction(CATALOG_IDB_STORES.MEDIA_CATALOG, 'readwrite');
         tx.objectStore(CATALOG_IDB_STORES.MEDIA_CATALOG).clear();
-        tx.oncomplete = () => resolve();
-        tx.onerror = () => resolve();
-      } catch (_err) {
-        resolve();
+        tx.oncomplete = () => {
+          if (settled) return;
+          settled = true;
+          resolve();
+        };
+        tx.onerror = () => fail(tx.error);
+        tx.onabort = () => fail(tx.error || new Error('TransactionAborted'));
+      } catch (err) {
+        fail(err);
       }
     });
   }
@@ -246,11 +353,19 @@ export class CatalogIdbStorage {
    * Account-Switch Protection: Clears ONLY `watch_progress` and `watchlist` (never touches `media_catalog`).
    */
   public async clearUserStateOnly(): Promise<void> {
-    this.ramProgress.clear();
-    this.ramWatchlist.clear();
     const db = await this.open();
-    if (!db) return;
-    return new Promise((resolve) => {
+    if (!db) {
+      this.ramProgress.clear();
+      this.ramWatchlist.clear();
+      return;
+    }
+    return new Promise((resolve, reject) => {
+      let settled = false;
+      const fail = (cause?: unknown) => {
+        if (settled) return;
+        settled = true;
+        reject(new CatalogIdbError('clearUserStateOnly', cause));
+      };
       try {
         const storeNames = [
           CATALOG_IDB_STORES.WATCH_PROGRESS,
@@ -260,10 +375,15 @@ export class CatalogIdbStorage {
         for (const name of storeNames) {
           tx.objectStore(name).clear();
         }
-        tx.oncomplete = () => resolve();
-        tx.onerror = () => resolve();
-      } catch (_err) {
-        resolve();
+        tx.oncomplete = () => {
+          if (settled) return;
+          settled = true;
+          resolve();
+        };
+        tx.onerror = () => fail(tx.error);
+        tx.onabort = () => fail(tx.error || new Error('TransactionAborted'));
+      } catch (err) {
+        fail(err);
       }
     });
   }
@@ -273,13 +393,16 @@ export class CatalogIdbStorage {
    * so no decrypted titles or personal user state remain accessible after sign-out.
    */
   public async clearAllStores(): Promise<void> {
-    this.ramCatalog.clear();
-    this.ramProgress.clear();
-    this.ramWatchlist.clear();
-    this.ramMeta.clear();
+    this.clearRamFallbackMaps();
     const db = await this.open();
     if (!db) return;
-    return new Promise((resolve) => {
+    return new Promise((resolve, reject) => {
+      let settled = false;
+      const fail = (cause?: unknown) => {
+        if (settled) return;
+        settled = true;
+        reject(new CatalogIdbError('clearAllStores', cause));
+      };
       try {
         const storeNames = [
           CATALOG_IDB_STORES.MEDIA_CATALOG,
@@ -291,10 +414,15 @@ export class CatalogIdbStorage {
         for (const name of storeNames) {
           tx.objectStore(name).clear();
         }
-        tx.oncomplete = () => resolve();
-        tx.onerror = () => resolve();
-      } catch (_err) {
-        resolve();
+        tx.oncomplete = () => {
+          if (settled) return;
+          settled = true;
+          resolve();
+        };
+        tx.onerror = () => fail(tx.error);
+        tx.onabort = () => fail(tx.error || new Error('TransactionAborted'));
+      } catch (err) {
+        fail(err);
       }
     });
   }

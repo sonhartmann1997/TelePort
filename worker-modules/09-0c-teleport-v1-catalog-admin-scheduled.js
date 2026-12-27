@@ -116,7 +116,8 @@
         404
       );
     }
-    const manifestEtag = `"tp-snap-v1-${Number(manifestObj?.snapshot_revision_id || 0)}-${Number(manifestObj?.key_version || 1)}"`;
+    const manifestRev = Number(manifestObj?.snapshot_rev ?? manifestObj?.snapshot_revision_id ?? 0);
+    const manifestEtag = `"tp-snap-v1-${manifestRev}-${Number(manifestObj?.key_version || 1)}"`;
     if (ifNoneMatch && ifNoneMatch === manifestEtag) {
       return new Response(null, {
         status: 304,
@@ -1769,6 +1770,21 @@
       }
       return tpV1JsonResponse(request, url, env, respPayload);
     } else {
+      const rawAadRev = body?.aad_revision_id;
+      let aadRevisionId = 0;
+      if (rawAadRev !== undefined && rawAadRev !== null && String(rawAadRev).trim() !== "") {
+        const parsedAadRev = Number(rawAadRev);
+        if (!Number.isInteger(parsedAadRev) || parsedAadRev < 1) {
+          return tpV1JsonResponse(
+            request,
+            url,
+            env,
+            { ok: false, error: "INVALID_USER_STATE_FIELDS" },
+            400
+          );
+        }
+        aadRevisionId = parsedAadRev;
+      }
       const isDeleted = body?.is_deleted === 1 || body?.is_deleted === true ? 1 : 0;
       const encryptedItem = String(body?.encrypted_item_b64u || "").trim();
       if (encryptedItem.length > TP_V1_MAX_USER_STATE_ENVELOPE_B64U) {
@@ -1794,42 +1810,98 @@
         );
       }
 
-      const conditionalWriteStmt =
-        baseRevisionId === 0
-          ? rawDb
-              .prepare(
-                "INSERT INTO watchlist (user_hash, profile_id, media_id, revision_id, key_version, is_deleted, encrypted_item_b64u, updated_at) VALUES (?1, ?2, ?3, (SELECT head_revision_id FROM user_state_revisions WHERE user_hash = ?1 AND profile_id = ?2), ?4, ?5, ?6, ?7) ON CONFLICT(user_hash, profile_id, media_id) DO UPDATE SET revision_id = excluded.revision_id, key_version = excluded.key_version, is_deleted = excluded.is_deleted, encrypted_item_b64u = excluded.encrypted_item_b64u, updated_at = excluded.updated_at WHERE watchlist.revision_id = 0"
-              )
-              .bind(
-                caller.user_hash,
-                profileId,
-                mediaId,
-                keyVersion,
-                isDeleted,
-                encryptedItem,
-                clampedUpdatedAt
-              )
-          : rawDb
-              .prepare(
-                "UPDATE watchlist SET revision_id = (SELECT head_revision_id FROM user_state_revisions WHERE user_hash = ?1 AND profile_id = ?2), key_version = ?4, is_deleted = ?5, encrypted_item_b64u = ?6, updated_at = ?7 WHERE user_hash = ?1 AND profile_id = ?2 AND media_id = ?3 AND revision_id = ?8"
-              )
-              .bind(
-                caller.user_hash,
-                profileId,
-                mediaId,
-                keyVersion,
-                isDeleted,
-                encryptedItem,
-                clampedUpdatedAt,
-                baseRevisionId
-              );
+      // Atomares OCC-Write + AAD-Revisions-CAS (Spiegelung von watch_progress):
+      // Bei aadRevisionId > 0 wird nur geschrieben, wenn nächste Profil-Revision === aadRevisionId.
+      let writeChanges = 0;
+      let batchHeadRev = 0;
+      if (aadRevisionId > 0) {
+        const aadGuardedWriteStmt =
+          baseRevisionId === 0
+            ? rawDb
+                .prepare(
+                  "INSERT INTO watchlist (user_hash, profile_id, media_id, revision_id, key_version, is_deleted, encrypted_item_b64u, updated_at) SELECT ?1, ?2, ?3, ?8, ?4, ?5, ?6, ?7 WHERE (MAX(COALESCE((SELECT head_revision_id FROM user_state_revisions WHERE user_hash = ?1 AND profile_id = ?2), 0), COALESCE((SELECT MAX(revision_id) FROM watch_progress WHERE user_hash = ?1 AND profile_id = ?2), 0), COALESCE((SELECT MAX(revision_id) FROM watchlist WHERE user_hash = ?1 AND profile_id = ?2), 0)) + 1) = ?8 ON CONFLICT(user_hash, profile_id, media_id) DO UPDATE SET revision_id = excluded.revision_id, key_version = excluded.key_version, is_deleted = excluded.is_deleted, encrypted_item_b64u = excluded.encrypted_item_b64u, updated_at = excluded.updated_at WHERE watchlist.revision_id = 0"
+                )
+                .bind(
+                  caller.user_hash,
+                  profileId,
+                  mediaId,
+                  keyVersion,
+                  isDeleted,
+                  encryptedItem,
+                  clampedUpdatedAt,
+                  aadRevisionId
+                )
+            : rawDb
+                .prepare(
+                  "UPDATE watchlist SET revision_id = ?9, key_version = ?4, is_deleted = ?5, encrypted_item_b64u = ?6, updated_at = ?7 WHERE user_hash = ?1 AND profile_id = ?2 AND media_id = ?3 AND revision_id = ?8 AND (MAX(COALESCE((SELECT head_revision_id FROM user_state_revisions WHERE user_hash = ?1 AND profile_id = ?2), 0), COALESCE((SELECT MAX(revision_id) FROM watch_progress WHERE user_hash = ?1 AND profile_id = ?2), 0), COALESCE((SELECT MAX(revision_id) FROM watchlist WHERE user_hash = ?1 AND profile_id = ?2), 0)) + 1) = ?9"
+                )
+                .bind(
+                  caller.user_hash,
+                  profileId,
+                  mediaId,
+                  keyVersion,
+                  isDeleted,
+                  encryptedItem,
+                  clampedUpdatedAt,
+                  baseRevisionId,
+                  aadRevisionId
+                );
+        const syncUserRevIfCommittedStmt = rawDb
+          .prepare(
+            "INSERT INTO user_state_revisions (user_hash, profile_id, head_revision_id, updated_at) SELECT ?1, ?2, ?4, ?3 WHERE EXISTS (SELECT 1 FROM watchlist WHERE user_hash = ?1 AND profile_id = ?2 AND media_id = ?5 AND revision_id = ?4) ON CONFLICT(user_hash, profile_id) DO UPDATE SET head_revision_id = MAX(user_state_revisions.head_revision_id, excluded.head_revision_id), updated_at = excluded.updated_at"
+          )
+          .bind(caller.user_hash, profileId, now, aadRevisionId, mediaId);
+        const readMaxProfileRevStmt = rawDb
+          .prepare(
+            "SELECT MAX(COALESCE((SELECT head_revision_id FROM user_state_revisions WHERE user_hash = ?1 AND profile_id = ?2), 0), COALESCE((SELECT MAX(revision_id) FROM watch_progress WHERE user_hash = ?1 AND profile_id = ?2), 0), COALESCE((SELECT MAX(revision_id) FROM watchlist WHERE user_hash = ?1 AND profile_id = ?2), 0)) AS head_revision_id"
+          )
+          .bind(caller.user_hash, profileId);
+        const txRes = await tpV1RunD1BatchWithRetry(rawDb, [
+          aadGuardedWriteStmt,
+          syncUserRevIfCommittedStmt,
+          readMaxProfileRevStmt,
+        ]);
+        writeChanges = Number(txRes?.[0]?.meta?.changes ?? 0);
+        batchHeadRev = Number(txRes?.[2]?.results?.[0]?.head_revision_id || 0);
+      } else {
+        const conditionalWriteStmt =
+          baseRevisionId === 0
+            ? rawDb
+                .prepare(
+                  "INSERT INTO watchlist (user_hash, profile_id, media_id, revision_id, key_version, is_deleted, encrypted_item_b64u, updated_at) VALUES (?1, ?2, ?3, (SELECT head_revision_id FROM user_state_revisions WHERE user_hash = ?1 AND profile_id = ?2), ?4, ?5, ?6, ?7) ON CONFLICT(user_hash, profile_id, media_id) DO UPDATE SET revision_id = excluded.revision_id, key_version = excluded.key_version, is_deleted = excluded.is_deleted, encrypted_item_b64u = excluded.encrypted_item_b64u, updated_at = excluded.updated_at WHERE watchlist.revision_id = 0"
+                )
+                .bind(
+                  caller.user_hash,
+                  profileId,
+                  mediaId,
+                  keyVersion,
+                  isDeleted,
+                  encryptedItem,
+                  clampedUpdatedAt
+                )
+            : rawDb
+                .prepare(
+                  "UPDATE watchlist SET revision_id = (SELECT head_revision_id FROM user_state_revisions WHERE user_hash = ?1 AND profile_id = ?2), key_version = ?4, is_deleted = ?5, encrypted_item_b64u = ?6, updated_at = ?7 WHERE user_hash = ?1 AND profile_id = ?2 AND media_id = ?3 AND revision_id = ?8"
+                )
+                .bind(
+                  caller.user_hash,
+                  profileId,
+                  mediaId,
+                  keyVersion,
+                  isDeleted,
+                  encryptedItem,
+                  clampedUpdatedAt,
+                  baseRevisionId
+                );
 
-      const txRes = await tpV1RunD1BatchWithRetry(rawDb, [
-        allocUserRevStmt,
-        conditionalWriteStmt,
-        readUserRevStmt,
-      ]);
-      const writeChanges = Number(txRes?.[1]?.meta?.changes ?? 0);
+        const txRes = await tpV1RunD1BatchWithRetry(rawDb, [
+          allocUserRevStmt,
+          conditionalWriteStmt,
+          readUserRevStmt,
+        ]);
+        writeChanges = Number(txRes?.[1]?.meta?.changes ?? 0);
+        batchHeadRev = Number(txRes?.[2]?.results?.[0]?.head_revision_id || 0);
+      }
 
       if (writeChanges !== 1) {
         if (idemCacheKey) {
@@ -1846,15 +1918,23 @@
           .bind(caller.user_hash, profileId, mediaId)
           .first();
         const serverRev = existing ? Number(existing.revision_id) : 0;
+        const nextExpectedRev = Math.max(batchHeadRev, serverRev) + 1;
+        const occWouldHaveMatched =
+          baseRevisionId === 0
+            ? !existing || serverRev === 0
+            : Boolean(existing && serverRev === baseRevisionId);
+        const isAadRevisionMismatch = aadRevisionId > 0 && occWouldHaveMatched;
         return tpV1JsonResponse(
           request,
           url,
           env,
           {
             ok: false,
-            error: "VERSION_CONFLICT",
+            error: isAadRevisionMismatch ? "AAD_REVISION_MISMATCH" : "VERSION_CONFLICT",
+            reason: isAadRevisionMismatch ? "AAD_REVISION_MISMATCH" : "REVISION_MISMATCH",
             db_epoch_id: caller.db_epoch_id,
             server_revision_id: serverRev,
+            next_revision_id: nextExpectedRev,
             server_row: existing
               ? {
                   profile_id: String(existing.profile_id || "default"),
@@ -1871,7 +1951,7 @@
         );
       }
 
-      const newRev = Number(txRes?.[2]?.results?.[0]?.head_revision_id || baseRevisionId + 1);
+      const newRev = aadRevisionId > 0 ? aadRevisionId : batchHeadRev || baseRevisionId + 1;
       const respPayload = {
         ok: true,
         profile_id: profileId,
@@ -2353,7 +2433,7 @@ async function tpV15EncryptBotTokenAtRest(env, botId, rawToken) {
  * Checks timestamp skew (±120s), verifies Ed25519 against ADMIN_ED25519_PUBLIC_KEY,
  * and consumes nonce atomically in admin_nonces to prevent replay loops.
  */
-async function tpV15VerifyTpMeshEnvelope(rawText, env, rawDb) {
+async function tpV15VerifyTpMeshEnvelope(rawText, env, rawDb, options = {}) {
   const parts = String(rawText || "").trim().split(/\s+/)[0].split(".");
   if (parts.length !== 6 || parts[0] !== "TPMESH1") {
     return { ok: false, error: "INVALID_TPMESH_FORMAT" };
@@ -2388,6 +2468,18 @@ async function tpV15VerifyTpMeshEnvelope(rawText, env, rawDb) {
   }
   const nonceKey = `mesh_${nonce}`;
   const nowMs = Date.now();
+  const deferNonceConsume = Boolean(options?.deferNonceConsume);
+  if (deferNonceConsume) {
+    if (typeof countD1Subrequest === "function") countD1Subrequest();
+    const existingNonce = await rawDb
+      .prepare("SELECT 1 AS hit FROM admin_nonces WHERE nonce = ?1 LIMIT 1")
+      .bind(nonceKey)
+      .first();
+    if (existingNonce) {
+      return { ok: false, error: "TPMESH_NONCE_REPLAYED" };
+    }
+    return { ok: true, seq, ts_sec: tsSec, sha256: shaHex, nonce_key: nonceKey, nonce_deferred: true };
+  }
   try {
     if (typeof countD1Subrequest === "function") countD1Subrequest();
     await rawDb
@@ -2403,7 +2495,7 @@ async function tpV15VerifyTpMeshEnvelope(rawText, env, rawDb) {
     }
     throw err;
   }
-  return { ok: true, seq, ts_sec: tsSec, sha256: shaHex };
+  return { ok: true, seq, ts_sec: tsSec, sha256: shaHex, nonce_key: nonceKey, nonce_deferred: false };
 }
 
 /**
@@ -2524,8 +2616,20 @@ async function tpV15IngestTpMeshDocument(env, rawDb, docObj, meshMeta) {
   const stmts = [];
   let maxRev = Math.max(0, Math.floor(Number(parsed.head_revision || 0) || 0));
 
-  const catRows = Array.isArray(parsed.catalog_rows) ? parsed.catalog_rows.slice(0, 200) : [];
-  for (const row of catRows) {
+  const rawCatRows = Array.isArray(parsed.catalog_rows) ? parsed.catalog_rows : [];
+  const rawSrcRows = Array.isArray(parsed.sources_rows) ? parsed.sources_rows : [];
+  // Fail-Closed statt stiller Zeilen-Abschneidung: keine Daten still verwerfen!
+  const TP_V15_TPMESH_MAX_TOTAL_ROWS = 2000;
+  if (rawCatRows.length + rawSrcRows.length > TP_V15_TPMESH_MAX_TOTAL_ROWS) {
+    return {
+      ingested: false,
+      reason: "TPMESH_ROW_LIMIT_EXCEEDED",
+      total_rows: rawCatRows.length + rawSrcRows.length,
+      max_rows: TP_V15_TPMESH_MAX_TOTAL_ROWS,
+    };
+  }
+
+  for (const row of rawCatRows) {
     const mediaId = String(row?.media_id || "").trim();
     const tmdbId = Math.floor(Number(row?.tmdb_id || 0) || 0);
     const mediaType = String(row?.media_type || "").trim();
@@ -2545,14 +2649,13 @@ async function tpV15IngestTpMeshDocument(env, rawDb, docObj, meshMeta) {
     stmts.push(
       rawDb
         .prepare(
-          "INSERT INTO media_catalog (media_id, tmdb_id, media_type, revision_id, key_version, is_deleted, deleted_at, encrypted_meta_b64u, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9) ON CONFLICT(media_id) DO UPDATE SET tmdb_id = excluded.tmdb_id, media_type = excluded.media_type, revision_id = excluded.revision_id, key_version = excluded.key_version, is_deleted = excluded.is_deleted, deleted_at = excluded.deleted_at, encrypted_meta_b64u = excluded.encrypted_meta_b64u, updated_at = excluded.updated_at WHERE excluded.revision_id >= media_catalog.revision_id"
+          "INSERT INTO media_catalog (media_id, tmdb_id, media_type, revision_id, key_version, is_deleted, deleted_at, encrypted_meta_b64u, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9) ON CONFLICT(media_id) DO UPDATE SET tmdb_id = excluded.tmdb_id, media_type = excluded.media_type, revision_id = excluded.revision_id, key_version = excluded.key_version, is_deleted = excluded.is_deleted, deleted_at = excluded.deleted_at, encrypted_meta_b64u = excluded.encrypted_meta_b64u, updated_at = excluded.updated_at WHERE excluded.revision_id >= media_catalog.revision_id ON CONFLICT(tmdb_id, media_type) DO UPDATE SET media_id = excluded.media_id, revision_id = excluded.revision_id, key_version = excluded.key_version, is_deleted = excluded.is_deleted, deleted_at = excluded.deleted_at, encrypted_meta_b64u = excluded.encrypted_meta_b64u, updated_at = excluded.updated_at WHERE excluded.revision_id >= media_catalog.revision_id"
         )
         .bind(mediaId, tmdbId, mediaType, revId, keyVer, isDel, delAt, encMeta, updAt)
     );
   }
 
-  const srcRows = Array.isArray(parsed.sources_rows) ? parsed.sources_rows.slice(0, 400) : [];
-  for (const row of srcRows) {
+  for (const row of rawSrcRows) {
     const mediaId = String(row?.media_id || "").trim();
     const tmdbId = Math.floor(Number(row?.tmdb_id || 0) || 0);
     const season = Math.max(0, Math.floor(Number(row?.season || 0) || 0));
@@ -2589,6 +2692,25 @@ async function tpV15IngestTpMeshDocument(env, rawDb, docObj, meshMeta) {
 
   if (stmts.length > 0) {
     await d1BatchChunked(rawDb, stmts);
+  }
+  // Nonce erst NACH erfolgreichem Batch verbrauchen, damit fehlgeschlagene Downloads/Batches sauber wiederholbar bleiben.
+  if (meshMeta?.nonce_deferred && meshMeta?.nonce_key) {
+    const consumeNow = Date.now();
+    try {
+      if (typeof countD1Subrequest === "function") countD1Subrequest();
+      await rawDb
+        .prepare(
+          "INSERT INTO admin_nonces (nonce, admin_user_hash, expires_at, created_at) VALUES (?1, 'tpmesh', ?2, ?3)"
+        )
+        .bind(String(meshMeta.nonce_key), consumeNow + 180000, consumeNow)
+        .run();
+    } catch (err) {
+      if (tpV1IsD1DailyWriteLimitError(err)) throw err;
+      if (tpV1IsD1UniqueConstraintError(err)) {
+        return { ingested: false, reason: "TPMESH_NONCE_REPLAYED" };
+      }
+      throw err;
+    }
   }
   return { ingested: true, reason: "OK", applied: stmts.length, max_revision: maxRev };
 }

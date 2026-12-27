@@ -71,7 +71,7 @@ import {
   type BootstrapCatalogResult,
   type FocusHintSnapshot,
 } from './sync/types-and-helpers';
-import { CatalogIdbStorage } from './sync/idb-storage';
+import { CatalogIdbStorage, isCatalogIdbError } from './sync/idb-storage';
 
 export * from './sync/types-and-helpers';
 
@@ -117,6 +117,9 @@ export class TelePortCatalogSyncEngine {
   }> | null = null;
   private progressSyncInFlight = new Map<string, Promise<boolean>>();
   private watchlistSyncInFlight = new Map<string, Promise<boolean>>();
+  private progressWriteSeq = new Map<string, number>();
+  private watchlistWriteSeq = new Map<string, number>();
+  private watchlistToggleChain = new Map<string, Promise<unknown>>();
   private userStateSyncedOnce = false;
 
   // TV D-Pad Focus Restore State
@@ -231,6 +234,9 @@ export class TelePortCatalogSyncEngine {
     this.lastLocalProgressWriteMs.clear();
     this.progressSyncInFlight.clear();
     this.watchlistSyncInFlight.clear();
+    this.progressWriteSeq.clear();
+    this.watchlistWriteSeq.clear();
+    this.watchlistToggleChain.clear();
     this.userStatePullInFlight = null;
     this.userStateSyncedOnce = false;
     this.syncProgress = {
@@ -840,17 +846,17 @@ export class TelePortCatalogSyncEngine {
     key: string,
     value: string | number | boolean | null
   ): Promise<void> {
+    await this.storage.put<SyncMetaRecord>(CATALOG_IDB_STORES.SYNC_META, {
+      key,
+      value,
+      updated_at: Date.now(),
+    });
     if (key === 'catalog_cursor_rev') {
       const revNum = Number(value || 0);
       this.cachedCatalogCursorRev = Number.isFinite(revNum) && revNum >= 0 ? revNum : 0;
     } else if (key === 'db_epoch_id') {
       this.cachedDbEpochId = String(value || '').trim();
     }
-    await this.storage.put<SyncMetaRecord>(CATALOG_IDB_STORES.SYNC_META, {
-      key,
-      value,
-      updated_at: Date.now(),
-    });
   }
 
   private buildSearchableStrings(
@@ -1325,14 +1331,12 @@ export class TelePortCatalogSyncEngine {
                 manifestKeyUsed = new Uint8Array(keyringMap.getKey(snapKv));
                 const expectedChunkPaths = await deriveR2SnapshotPaths(manifestKeyUsed, snapRev);
                 if (expectedChunkPaths.chunkPrefix === r2Manifest.chunk_prefix) {
-                  if (isR2EpochChange) {
-                    await this.handleEpochChangeIfNeeded(r2EpochId);
-                    epochResetOccurred = true;
-                    cursorRev = 0;
-                    cursorId = '';
-                    dbEpochId = r2EpochId;
-                  }
+                  // Stage & verify 100% of chunks BEFORE wiping on epoch change or reconciling tombstones on non-empty catalog!
+                  const needsAtomicStaging = isR2EpochChange || this.catalogMap.size > 0;
+                  const stagedChunks: DecryptedCatalogEntry[][] = [];
+                  const seenSnapshotMediaIds = new Set<string>();
                   let loadedChunks = 0;
+
                   for (let cIdx = 0; cIdx < chunks.length; cIdx++) {
                     const chunk = chunks[cIdx];
                     if (!chunk || !/^tp-snap-\d{4}\.bin$/.test(String(chunk.file || ''))) {
@@ -1398,12 +1402,22 @@ export class TelePortCatalogSyncEngine {
                         year_str: searchable.yearStr,
                       };
                       chunkUpserts.push(entry);
-                      this.catalogMap.set(item.media_id, entry);
-                      totalUpserted++;
+                      seenSnapshotMediaIds.add(entry.media_id);
                     }
-                    if (chunkUpserts.length > 0) {
-                      await this.storage.applyCatalogBatch(chunkUpserts, []);
+
+                    if (needsAtomicStaging) {
+                      stagedChunks.push(chunkUpserts);
+                    } else {
+                      // Cold-start empty catalog: stream chunk-by-chunk into IDB first, then RAM
+                      if (chunkUpserts.length > 0) {
+                        await this.storage.applyCatalogBatch(chunkUpserts, []);
+                        for (const entry of chunkUpserts) {
+                          this.catalogMap.set(entry.media_id, entry);
+                          totalUpserted++;
+                        }
+                      }
                     }
+
                     loadedChunks++;
                     const pct = Math.min(96, Math.round((loadedChunks / chunks.length) * 92));
                     this.emitSyncProgress({
@@ -1412,33 +1426,82 @@ export class TelePortCatalogSyncEngine {
                       mode: 'r2_turbo',
                       chunkIndex: loadedChunks,
                       chunkTotal: chunks.length,
-                      loadedCount: this.catalogMap.size,
-                      upsertedInRun: totalUpserted,
+                      loadedCount: needsAtomicStaging ? seenSnapshotMediaIds.size : this.catalogMap.size,
+                      upsertedInRun: needsAtomicStaging ? seenSnapshotMediaIds.size : totalUpserted,
                       currentRev: snapRev,
                       headRev: snapRev,
-                      totalEstimate: Number(r2Manifest.total_items || this.catalogMap.size),
+                      totalEstimate: Number(r2Manifest.total_items || seenSnapshotMediaIds.size || this.catalogMap.size),
                       percent: pct,
                       isInitialSync: true,
                       errorCode: null,
                       kcommitMismatchCount: 0,
                       errorMessage: '',
                     });
-                    emitCatalogChunkReady({
-                      mode: 'r2_turbo',
-                      chunkIndex: loadedChunks,
-                      chunkTotal: chunks.length,
-                      catalogCount: this.catalogMap.size,
-                      upsertedInChunk: chunkUpserts.length,
-                      snapshotRev: snapRev,
-                    });
+                    if (!needsAtomicStaging) {
+                      emitCatalogChunkReady({
+                        mode: 'r2_turbo',
+                        chunkIndex: loadedChunks,
+                        chunkTotal: chunks.length,
+                        catalogCount: this.catalogMap.size,
+                        upsertedInChunk: chunkUpserts.length,
+                        snapshotRev: snapRev,
+                      });
+                    }
                   }
-                  // Advance local_catalog_rev ONLY after all chunks are verified & written!
+
+                  // All chunks verified & decrypted: now apply atomic epoch wipe or non-epoch tombstone reconciliation
+                  if (needsAtomicStaging) {
+                    if (isR2EpochChange) {
+                      await this.handleEpochChangeIfNeeded(r2EpochId);
+                      epochResetOccurred = true;
+                      cursorRev = 0;
+                      cursorId = '';
+                      dbEpochId = r2EpochId;
+                    }
+                    const staleDeleteIds: string[] = [];
+                    if (!isR2EpochChange) {
+                      for (const existingId of this.catalogMap.keys()) {
+                        if (!seenSnapshotMediaIds.has(existingId)) {
+                          staleDeleteIds.push(existingId);
+                        }
+                      }
+                    }
+                    for (let sIdx = 0; sIdx < stagedChunks.length; sIdx++) {
+                      const batchUpserts = stagedChunks[sIdx];
+                      const batchDeletes = sIdx === 0 ? staleDeleteIds : [];
+                      if (batchUpserts.length > 0 || batchDeletes.length > 0) {
+                        await this.storage.applyCatalogBatch(batchUpserts, batchDeletes);
+                        for (const delId of batchDeletes) {
+                          if (this.catalogMap.delete(delId)) {
+                            totalDeleted++;
+                            allDeletedMediaIds.push(delId);
+                          }
+                        }
+                        for (const entry of batchUpserts) {
+                          this.catalogMap.set(entry.media_id, entry);
+                          totalUpserted++;
+                        }
+                      }
+                      emitCatalogChunkReady({
+                        mode: 'r2_turbo',
+                        chunkIndex: sIdx + 1,
+                        chunkTotal: stagedChunks.length,
+                        catalogCount: this.catalogMap.size,
+                        upsertedInChunk: batchUpserts.length,
+                        snapshotRev: snapRev,
+                      });
+                    }
+                  }
+
+                  // Advance local_catalog_rev & clear stale ETag ONLY after all chunks are verified & written!
                   cursorRev = snapRev;
                   cursorId = '';
+                  savedEtag = '';
                   if (r2Manifest.db_epoch_id) dbEpochId = String(r2Manifest.db_epoch_id);
                   await Promise.all([
                     this.setMetaValue('catalog_cursor_rev', cursorRev),
                     this.setMetaValue('catalog_cursor_id', ''),
+                    this.setMetaValue('catalog_etag', ''),
                     dbEpochId ? this.setMetaValue('db_epoch_id', dbEpochId) : Promise.resolve(),
                   ]);
                   snapshotApplied = true;
@@ -1449,7 +1512,10 @@ export class TelePortCatalogSyncEngine {
             manifestKeyUsed?.fill(0);
           }
         }
-      } catch (_r2SnapErr) {
+      } catch (r2SnapErr) {
+        if (isCatalogIdbError(r2SnapErr)) {
+          throw r2SnapErr;
+        }
         // Silent fallback to Priority 2 (Static Assets / KV) -> Priority 3 (D1 Delta-Sync)
       } finally {
         keyringMap?.destroy();
@@ -1518,7 +1584,13 @@ export class TelePortCatalogSyncEngine {
                   sha256: String(c.sha256_b64u || '').trim(),
                   item_count: Number(c.count || 0),
                 }))
-              : [];
+              : Array.isArray(snapManifest?.parts) && snapManifest.parts.length > 0
+                ? snapManifest.parts.map((p) => ({
+                    file: String(p.file || ''),
+                    sha256: String(p.sha256_b64u || p.sha256 || '').trim(),
+                    item_count: Number(p.item_count || 0),
+                  }))
+                : [];
           if ((snapManifest?.schema === 1 || snapManifest?.version === 1) && snapRev > cursorRev && snapParts.length > 0) {
             const snapKeyEntry = this.keyring.getLiveAppKey(snapKv);
             if (snapKeyEntry && snapKeyEntry.keyBytes) {
@@ -1601,11 +1673,13 @@ export class TelePortCatalogSyncEngine {
                       year_str: searchable.yearStr,
                     };
                     snapUpserts.push(entry);
-                    this.catalogMap.set(item.media_id, entry);
-                    totalUpserted++;
                   }
                   if (snapUpserts.length > 0) {
                     await this.storage.applyCatalogBatch(snapUpserts, []);
+                    for (const entry of snapUpserts) {
+                      this.catalogMap.set(entry.media_id, entry);
+                      totalUpserted++;
+                    }
                   }
                   loadedParts++;
                   this.emitSyncProgress({
@@ -1636,10 +1710,12 @@ export class TelePortCatalogSyncEngine {
                 }
                 cursorRev = snapRev;
                 cursorId = '';
+                savedEtag = '';
                 if (snapManifest.db_epoch_id) dbEpochId = String(snapManifest.db_epoch_id);
                 await Promise.all([
                   this.setMetaValue('catalog_cursor_rev', cursorRev),
                   this.setMetaValue('catalog_cursor_id', ''),
+                  this.setMetaValue('catalog_etag', ''),
                   dbEpochId ? this.setMetaValue('db_epoch_id', dbEpochId) : Promise.resolve(),
                 ]);
                 snapshotApplied = true;
@@ -1649,7 +1725,10 @@ export class TelePortCatalogSyncEngine {
             }
           }
         }
-      } catch (_snapErr) {
+      } catch (snapErr) {
+        if (isCatalogIdbError(snapErr)) {
+          throw snapErr;
+        }
         // Snapshot optional — fall back seamlessly to normal D1 Delta-Sync
       }
     }
@@ -1662,6 +1741,8 @@ export class TelePortCatalogSyncEngine {
     let anyDecryptFailure = false;
     let kcommitMismatchCount = 0;
     let lastTotalEstimate = 0;
+    let completedAllDeltaPages = false;
+    let hitMaxPages = false;
 
     try {
       while (pageIndex < MAX_PAGES) {
@@ -1864,6 +1945,7 @@ export class TelePortCatalogSyncEngine {
           }
         };
 
+        const pageDeletedIds: string[] = [];
         for (const row of rows) {
           if (!row || !row.media_id) continue;
           const mediaId = String(row.media_id);
@@ -1885,11 +1967,17 @@ export class TelePortCatalogSyncEngine {
 
           let rowProcessedSafely = false;
           if (isDeleted) {
-            // Tombstone handling (is_deleted / deleted_at): immediately purge from IndexedDB & RAM
+            // Tombstone handling (is_deleted / deleted_at): stage for batch purge (incl. legacy s_* alias);
+            // RAM (catalogMap) is mutated ONLY after storage.applyCatalogBatch succeeds!
             deletes.push(mediaId);
-            allDeletedMediaIds.push(mediaId);
-            this.catalogMap.delete(mediaId);
-            totalDeleted++;
+            pageDeletedIds.push(mediaId);
+            const legacyAliasId = getLegacySeriesAliasMediaId(mediaId);
+            if (legacyAliasId && legacyAliasId !== mediaId) {
+              deletes.push(legacyAliasId);
+              if (this.catalogMap.has(legacyAliasId)) {
+                pageDeletedIds.push(legacyAliasId);
+              }
+            }
             rowProcessedSafely = true;
           } else if (typeof row.encrypted_meta_b64u === 'string' && row.encrypted_meta_b64u) {
             nonDeletedEncryptedRows++;
@@ -1925,8 +2013,10 @@ export class TelePortCatalogSyncEngine {
                 year_str: searchable.yearStr,
               };
               upserts.push(entry);
-              this.catalogMap.set(mediaId, entry);
-              totalUpserted++;
+              const legacyAliasId = getLegacySeriesAliasMediaId(mediaId);
+              if (legacyAliasId && legacyAliasId !== mediaId && this.catalogMap.has(legacyAliasId)) {
+                deletes.push(legacyAliasId);
+              }
               rowProcessedSafely = true;
             } catch (decryptErr) {
               decryptFailureCount++;
@@ -1956,12 +2046,13 @@ export class TelePortCatalogSyncEngine {
 
           processedInPage++;
           if (processedInPage % 40 === 0 && !abortedByKcommitMismatch) {
-            const effectiveTotal = Math.max(this.catalogMap.size, lastTotalEstimate, lastHeadRev);
+            const estimatedLoaded = this.catalogMap.size + upserts.length;
+            const effectiveTotal = Math.max(estimatedLoaded, lastTotalEstimate, lastHeadRev);
             const livePct =
               lastHeadRev > 0
                 ? Math.min(99, Math.max(2, Math.round((pageCursorRev / lastHeadRev) * 100)))
                 : effectiveTotal > 0
-                  ? Math.min(99, Math.max(2, Math.round((this.catalogMap.size / effectiveTotal) * 100)))
+                  ? Math.min(99, Math.max(2, Math.round((estimatedLoaded / effectiveTotal) * 100)))
                   : Math.min(95, Math.max(5, pageIndex * 15));
             this.emitSyncProgress({
               active: true,
@@ -2046,6 +2137,18 @@ export class TelePortCatalogSyncEngine {
 
         if (upserts.length > 0 || deletes.length > 0) {
           await this.storage.applyCatalogBatch(upserts, deletes);
+          // Mutate in-memory catalogMap ONLY after IndexedDB persistence succeeded!
+          for (const delId of deletes) {
+            this.catalogMap.delete(delId);
+          }
+          for (const delId of pageDeletedIds) {
+            allDeletedMediaIds.push(delId);
+            totalDeleted++;
+          }
+          for (const entry of upserts) {
+            this.catalogMap.set(entry.media_id, entry);
+            totalUpserted++;
+          }
         }
 
         cursorRev = pageCursorRev;
@@ -2202,25 +2305,58 @@ export class TelePortCatalogSyncEngine {
           }
           this.workerReachable = true;
           await Promise.all(finalizeTasks);
+          completedAllDeltaPages = !hasIncompleteDecrypt;
           break;
         }
       }
 
+      if (!finalBlockedByMissingKey && !anyDecryptFailure && !completedAllDeltaPages && pageIndex >= MAX_PAGES) {
+        hitMaxPages = true;
+        savedEtag = '';
+        await Promise.all([
+          this.setMetaValue('catalog_etag', ''),
+          this.setMetaValue('catalog_sync_incomplete', true),
+        ]);
+      }
+
+      const isIncompleteRun = Boolean(
+        finalBlockedByMissingKey || anyDecryptFailure || hitMaxPages || !completedAllDeltaPages
+      );
+
       if (!finalBlockedByMissingKey) {
-        this.emitSyncProgress({
-          active: false,
-          phase: 'done',
-          loadedCount: this.catalogMap.size,
-          upsertedInRun: totalUpserted,
-          currentRev: cursorRev,
-          headRev: Math.max(lastHeadRev, cursorRev),
-          totalEstimate: Math.max(this.catalogMap.size, lastTotalEstimate, lastHeadRev, cursorRev),
-          percent: 100,
-          isInitialSync,
-          errorCode: null,
-          kcommitMismatchCount: 0,
-          errorMessage: '',
-        });
+        if (isIncompleteRun) {
+          this.emitSyncProgress({
+            active: false,
+            phase: 'error',
+            loadedCount: this.catalogMap.size,
+            upsertedInRun: totalUpserted,
+            currentRev: cursorRev,
+            headRev: Math.max(lastHeadRev, cursorRev),
+            totalEstimate: Math.max(this.catalogMap.size, lastTotalEstimate, lastHeadRev, cursorRev),
+            percent: lastHeadRev > 0 ? Math.min(99, Math.round((cursorRev / lastHeadRev) * 100)) : 0,
+            isInitialSync,
+            errorCode: hitMaxPages ? 'SYNC_MAX_PAGES_REACHED' : 'DECRYPT_INCOMPLETE',
+            kcommitMismatchCount: 0,
+            errorMessage: hitMaxPages
+              ? 'Synchronisation unvollständig (Seitenlimit erreicht) — wird fortgesetzt.'
+              : 'Einzelne Einträge konnten nicht entschlüsselt werden.',
+          });
+        } else {
+          this.emitSyncProgress({
+            active: false,
+            phase: 'done',
+            loadedCount: this.catalogMap.size,
+            upsertedInRun: totalUpserted,
+            currentRev: cursorRev,
+            headRev: Math.max(lastHeadRev, cursorRev),
+            totalEstimate: Math.max(this.catalogMap.size, lastTotalEstimate, lastHeadRev, cursorRev),
+            percent: 100,
+            isInitialSync,
+            errorCode: null,
+            kcommitMismatchCount: 0,
+            errorMessage: '',
+          });
+        }
       }
 
       const finalResult: CatalogSyncResult = {
@@ -2237,7 +2373,7 @@ export class TelePortCatalogSyncEngine {
         cursorId,
         blockedByMissingKey: finalBlockedByMissingKey || undefined,
         missingKeyVersion: finalMissingKeyVersion || undefined,
-        incomplete: finalBlockedByMissingKey || anyDecryptFailure || undefined,
+        incomplete: isIncompleteRun || undefined,
         headRev: lastHeadRev || cursorRev,
       };
       if (
@@ -2245,12 +2381,51 @@ export class TelePortCatalogSyncEngine {
         totalDeleted > 0 ||
         epochResetOccurred ||
         opts.forceFull ||
-        finalBlockedByMissingKey
+        finalBlockedByMissingKey ||
+        hitMaxPages
       ) {
         this.dispatchCatalogSyncedEvent(finalResult);
       }
       return finalResult;
     } catch (err) {
+      if (isCatalogIdbError(err)) {
+        const storageErrCode = err.causeName || 'STORAGE_WRITE_FAILED';
+        this.emitSyncProgress({
+          active: false,
+          phase: 'error',
+          loadedCount: this.catalogMap.size,
+          upsertedInRun: totalUpserted,
+          currentRev: cursorRev,
+          headRev: Math.max(lastHeadRev, cursorRev),
+          percent: 0,
+          isInitialSync,
+          errorCode: storageErrCode,
+          kcommitMismatchCount: 0,
+          errorMessage:
+            storageErrCode === 'QuotaExceededError'
+              ? 'Lokaler Speicher ist voll — bitte Speicherplatz freigeben.'
+              : 'Lokaler Speicherfehler beim Katalog-Sync.',
+        });
+        const storageFailResult: CatalogSyncResult = {
+          ok: false,
+          offline: false,
+          notModified: false,
+          epochReset: epochResetOccurred,
+          dbEpochId,
+          upserted: totalUpserted,
+          deleted: totalDeleted,
+          totalLocal: this.catalogMap.size,
+          cursorRev,
+          cursorId,
+          incomplete: true,
+          headRev: Math.max(lastHeadRev, cursorRev),
+          error: err.message,
+          errorCode: storageErrCode,
+        };
+        this.dispatchCatalogSyncedEvent(storageFailResult);
+        return storageFailResult;
+      }
+
       this.workerReachable = false;
       const r2AppliedOffline = snapshotApplied && totalUpserted > 0;
       this.emitSyncProgress({
@@ -2994,7 +3169,9 @@ export class TelePortCatalogSyncEngine {
     },
     forceImmediate = false
   ): Promise<WatchProgressRecord | null> {
-    await this.init();
+    if (!this.hydrated) {
+      await this.init();
+    }
     const profileId = String(params.profile_id || 'default');
     const mediaId = canonicalizeMediaId(params.media_id);
     if (!mediaId) return null;
@@ -3052,6 +3229,16 @@ export class TelePortCatalogSyncEngine {
       idempotency_key: generateIdempotencyKey(),
     };
 
+    // Monotonic per-key sequence guard: publish synchronously BEFORE awaiting async encryption
+    // so an older slower encryption can NEVER overwrite a newer write in RAM or IndexedDB.
+    const writeSeq = (this.progressWriteSeq.get(progressKey) || 0) + 1;
+    this.progressWriteSeq.set(progressKey, writeSeq);
+    this.progressMap.set(progressKey, record);
+    const shouldDeleteLegacy = Boolean(existingLegacy && legacyKey && existingLegacy.revision_id === 0);
+    if (shouldDeleteLegacy) {
+      this.progressMap.delete(legacyKey);
+    }
+
     // Pre-encrypt envelope in background for instant keepalive flushes on pagehide/visibilitychange
     if (this.keyring.hasUserPrivateKey() && this.keyring.getMeta().user_hash) {
       try {
@@ -3066,12 +3253,16 @@ export class TelePortCatalogSyncEngine {
           kv,
           nextRev
         );
-        record.pending_encrypted_b64u = await encryptGcmJsonV2(
+        const enc = await encryptGcmJsonV2(
           this.keyring.getUserPrivateKey(),
           statePayload,
           aadV2,
           BUCKET_SIZE_USER_STATE
         );
+        if (this.progressWriteSeq.get(progressKey) !== writeSeq) {
+          return this.progressMap.get(progressKey) || record;
+        }
+        record.pending_encrypted_b64u = enc;
         record.pending_key_version = kv;
         record.pending_revision_id = nextRev;
       } catch (_encErr) {
@@ -3079,14 +3270,19 @@ export class TelePortCatalogSyncEngine {
       }
     }
 
+    if (this.progressWriteSeq.get(progressKey) !== writeSeq) {
+      return this.progressMap.get(progressKey) || record;
+    }
+
     this.progressMap.set(progressKey, record);
     await this.storage.put<WatchProgressRecord>(CATALOG_IDB_STORES.WATCH_PROGRESS, record);
-    if (existingLegacy && legacyKey && existingLegacy.revision_id === 0) {
-      this.progressMap.delete(legacyKey);
+    if (shouldDeleteLegacy) {
       await this.storage.delete(CATALOG_IDB_STORES.WATCH_PROGRESS, legacyKey);
     }
-    this.emitProgressUpdatedEvent();
-    return record;
+    if (this.progressWriteSeq.get(progressKey) === writeSeq) {
+      this.emitProgressUpdatedEvent();
+    }
+    return this.progressMap.get(progressKey) || record;
   }
 
   public getWatchProgress(
@@ -3329,6 +3525,7 @@ export class TelePortCatalogSyncEngine {
           media_id: wl.media_id,
           base_revision_id: wl.revision_id,
           expected_revision_id: wl.revision_id,
+          aad_revision_id: expectedNextRev,
           key_version: wl.pending_key_version,
           is_deleted: wl.is_deleted,
           encrypted_item_b64u: wl.pending_encrypted_b64u,
@@ -3687,7 +3884,9 @@ export class TelePortCatalogSyncEngine {
     },
     syncNow = true
   ): Promise<WatchlistRecord> {
-    await this.init();
+    if (!this.hydrated) {
+      await this.init();
+    }
     const profileId = String(params.profile_id || 'default');
     const mediaId = canonicalizeMediaId(params.media_id);
     const key = makeWatchlistKey(profileId, mediaId);
@@ -3731,6 +3930,16 @@ export class TelePortCatalogSyncEngine {
       idempotency_key: generateIdempotencyKey(),
     };
 
+    // Monotonic per-key sequence guard: publish synchronously BEFORE awaiting async encryption
+    // so an older write can NEVER overwrite a newer state in RAM or IndexedDB.
+    const writeSeq = (this.watchlistWriteSeq.get(key) || 0) + 1;
+    this.watchlistWriteSeq.set(key, writeSeq);
+    this.watchlistMap.set(key, record);
+    const shouldDeleteLegacy = Boolean(existingLegacy && legacyKey && existingLegacy.revision_id === 0);
+    if (shouldDeleteLegacy) {
+      this.watchlistMap.delete(legacyKey);
+    }
+
     if (this.keyring.hasUserPrivateKey() && this.keyring.getMeta().user_hash) {
       try {
         const kv = this.keyring.getHighestSeenKeyVersion() || 1;
@@ -3742,23 +3951,34 @@ export class TelePortCatalogSyncEngine {
           kv,
           nextRev
         );
-        record.pending_encrypted_b64u = await encryptGcmJsonV2(
+        const enc = await encryptGcmJsonV2(
           this.keyring.getUserPrivateKey(),
           mergedItem,
           aadV2,
           BUCKET_SIZE_USER_STATE
         );
+        if (this.watchlistWriteSeq.get(key) !== writeSeq) {
+          return this.watchlistMap.get(key) || record;
+        }
+        record.pending_encrypted_b64u = enc;
         record.pending_key_version = kv;
         record.pending_revision_id = nextRev;
       } catch (_encErr) {}
     }
 
+    if (this.watchlistWriteSeq.get(key) !== writeSeq) {
+      return this.watchlistMap.get(key) || record;
+    }
+
     this.watchlistMap.set(key, record);
     await this.storage.put<WatchlistRecord>(CATALOG_IDB_STORES.WATCHLIST, record);
 
-    if (existingLegacy && legacyKey && existingLegacy.revision_id === 0) {
-      this.watchlistMap.delete(legacyKey);
+    if (shouldDeleteLegacy) {
       await this.storage.delete(CATALOG_IDB_STORES.WATCHLIST, legacyKey);
+    }
+
+    if (this.watchlistWriteSeq.get(key) !== writeSeq) {
+      return this.watchlistMap.get(key) || record;
     }
 
     this.emitWatchlistUpdatedEvent();
@@ -3766,7 +3986,7 @@ export class TelePortCatalogSyncEngine {
     if (syncNow && this.workerReachable !== false && !this.isLocalZeroWorkerEnvironment()) {
       void this.syncSingleWatchlistRecord(record).catch(() => {});
     }
-    return record;
+    return this.watchlistMap.get(key) || record;
   }
 
   public async toggleWatchlistItem(
@@ -3774,20 +3994,35 @@ export class TelePortCatalogSyncEngine {
     itemMeta: Partial<WatchlistItemPayload> = {},
     profileId = 'default'
   ): Promise<{ saved: boolean; record: WatchlistRecord }> {
-    await this.init();
     const canonicalId = canonicalizeMediaId(mediaId);
-    const currentlySaved = this.isInWatchlist(canonicalId, profileId);
-    const nextDeleted: 0 | 1 = currentlySaved ? 1 : 0;
-    const record = await this.setWatchlistItem(
-      {
-        media_id: canonicalId,
-        is_deleted: nextDeleted,
-        item: itemMeta,
-        profile_id: profileId,
-      },
-      true
-    );
-    return { saved: nextDeleted === 0, record };
+    const chainKey = makeWatchlistKey(profileId, canonicalId);
+    const prevChain = this.watchlistToggleChain.get(chainKey) || Promise.resolve();
+    const nextTask = prevChain
+      .catch(() => {})
+      .then(async (): Promise<{ saved: boolean; record: WatchlistRecord }> => {
+        if (!this.hydrated) {
+          await this.init();
+        }
+        const currentlySaved = this.isInWatchlist(canonicalId, profileId);
+        const nextDeleted: 0 | 1 = currentlySaved ? 1 : 0;
+        const record = await this.setWatchlistItem(
+          {
+            media_id: canonicalId,
+            is_deleted: nextDeleted,
+            item: itemMeta,
+            profile_id: profileId,
+          },
+          true
+        );
+        return { saved: nextDeleted === 0, record };
+      });
+    const tracked = nextTask.finally(() => {
+      if (this.watchlistToggleChain.get(chainKey) === tracked) {
+        this.watchlistToggleChain.delete(chainKey);
+      }
+    });
+    this.watchlistToggleChain.set(chainKey, tracked);
+    return nextTask;
   }
 
   public isInWatchlist(mediaId: string, profileId = 'default'): boolean {
@@ -3851,7 +4086,8 @@ export class TelePortCatalogSyncEngine {
   private async _executeSingleWatchlistSync(
     record: WatchlistRecord,
     opts: { keepalive?: boolean } = {},
-    conflictDepth = 0
+    conflictDepth = 0,
+    overrideAadRevisionId?: number
   ): Promise<boolean> {
     const userHash = this.keyring.getMeta().user_hash;
     if (!userHash || !this.keyring.hasUserPrivateKey()) return false;
@@ -3866,7 +4102,12 @@ export class TelePortCatalogSyncEngine {
 
     const userKey = this.keyring.getUserPrivateKey();
     const kv = Math.max(this.keyring.getHighestSeenKeyVersion() || 1, currentRecord.key_version || 1);
-    const nextRevisionId = sentRevisionId + 1;
+    const nextRevisionId =
+      typeof overrideAadRevisionId === 'number' &&
+      Number.isSafeInteger(overrideAadRevisionId) &&
+      overrideAadRevisionId >= sentRevisionId + 1
+        ? overrideAadRevisionId
+        : sentRevisionId + 1;
     const aadV2 = buildWatchlistAadV2(
       userHash,
       currentRecord.profile_id,
@@ -3888,6 +4129,7 @@ export class TelePortCatalogSyncEngine {
       media_id: currentRecord.media_id,
       base_revision_id: sentRevisionId,
       expected_revision_id: sentRevisionId,
+      aad_revision_id: nextRevisionId,
       key_version: kv,
       is_deleted: sentIsDeleted,
       encrypted_item_b64u,
@@ -3913,6 +4155,7 @@ export class TelePortCatalogSyncEngine {
       error?: string;
       revision_id?: number;
       server_revision_id?: number;
+      next_revision_id?: number;
       server_row?: {
         revision_id: number;
         key_version: number;
@@ -3934,7 +4177,7 @@ export class TelePortCatalogSyncEngine {
         latest.pending_revision_id = undefined;
         this.watchlistMap.set(latest.watchlist_key, latest);
         await this.storage.put(CATALOG_IDB_STORES.WATCHLIST, latest);
-        if (!opts.keepalive && conflictDepth < 2) {
+        if (!opts.keepalive && conflictDepth < 5) {
           latest.idempotency_key = generateIdempotencyKey();
           return this._executeSingleWatchlistSync(latest, opts, conflictDepth + 1);
         }
@@ -3952,8 +4195,21 @@ export class TelePortCatalogSyncEngine {
       return true;
     }
 
+    // 409 AAD_REVISION_MISMATCH -> Re-encrypt with server's exact next_revision_id and retry
+    if (res.status === 409 && data?.error === 'AAD_REVISION_MISMATCH' && conflictDepth < 5) {
+      const latest = this.watchlistMap.get(currentRecord.watchlist_key) || currentRecord;
+      const serverNextRev = Number(data.next_revision_id || 0);
+      if (Number.isSafeInteger(serverNextRev) && serverNextRev >= 1) {
+        latest.pending_encrypted_b64u = undefined;
+        latest.pending_key_version = undefined;
+        latest.pending_revision_id = undefined;
+        latest.idempotency_key = generateIdempotencyKey();
+        return this._executeSingleWatchlistSync(latest, opts, conflictDepth + 1, serverNextRev);
+      }
+    }
+
     // 409 KEY_VERSION_STALE -> Refresh envelopes and re-encrypt with updated key_version + AAD
-    if (res.status === 409 && data?.error === 'KEY_VERSION_STALE' && conflictDepth < 2) {
+    if (res.status === 409 && data?.error === 'KEY_VERSION_STALE' && conflictDepth < 5) {
       await this.keyring.refreshSelfEnvelopes({ force: true }).catch(() => false);
       const latest = this.watchlistMap.get(currentRecord.watchlist_key) || currentRecord;
       const minServerKv = Number(
@@ -3973,8 +4229,14 @@ export class TelePortCatalogSyncEngine {
     }
 
     // OCC 409 VERSION_CONFLICT -> Automatic LWW-Merge over server_row
-    if (res.status === 409 && data?.error === 'VERSION_CONFLICT' && conflictDepth < 2) {
+    if (res.status === 409 && data?.error === 'VERSION_CONFLICT' && conflictDepth < 5) {
       const latest = this.watchlistMap.get(currentRecord.watchlist_key) || currentRecord;
+      const serverNextRev =
+        typeof data.next_revision_id === 'number' &&
+        Number.isSafeInteger(data.next_revision_id) &&
+        data.next_revision_id >= 1
+          ? data.next_revision_id
+          : undefined;
       const serverRow = data.server_row;
       if (serverRow && serverRow.encrypted_item_b64u) {
         try {
@@ -4029,7 +4291,12 @@ export class TelePortCatalogSyncEngine {
           latestAfterDecrypt.pending_key_version = undefined;
           latestAfterDecrypt.pending_revision_id = undefined;
           latestAfterDecrypt.idempotency_key = generateIdempotencyKey();
-          return this._executeSingleWatchlistSync(latestAfterDecrypt, opts, conflictDepth + 1);
+          return this._executeSingleWatchlistSync(
+            latestAfterDecrypt,
+            opts,
+            conflictDepth + 1,
+            serverNextRev
+          );
         } catch (_mergeErr) {
           return false;
         }
@@ -4039,7 +4306,12 @@ export class TelePortCatalogSyncEngine {
         latest.pending_key_version = undefined;
         latest.pending_revision_id = undefined;
         latest.idempotency_key = generateIdempotencyKey();
-        return this._executeSingleWatchlistSync(latest, opts, conflictDepth + 1);
+        return this._executeSingleWatchlistSync(
+          latest,
+          opts,
+          conflictDepth + 1,
+          serverNextRev
+        );
       }
     }
 
@@ -4112,234 +4384,372 @@ export class TelePortCatalogSyncEngine {
       savedEtag = '';
     }
 
-    const res = await executeWithExponentialBackoff(() =>
-      this.keyring.fetchWithKeyringAuth(
-        `/api/user/state?since_revision=${encodeURIComponent(String(cursorRev))}&cursor_rev=${encodeURIComponent(String(cursorRev))}`,
-        {
-          method: 'GET',
-          headers: {
-            Accept: 'application/json',
-            ...(savedEtag ? { 'If-None-Match': savedEtag } : {}),
-          },
-        }
-      )
-    );
-
-    if (res.status === 304) {
-      this.userStateSyncedOnce = true;
-      return { ok: true, progressMerged: 0, watchlistMerged: 0 };
-    }
-    if (!res.ok) {
-      return { ok: false, progressMerged: 0, watchlistMerged: 0 };
-    }
-
-    const data = (await res.json().catch(() => null)) as {
-      ok?: boolean;
-      latest_revision_id?: number;
-      cursor_rev?: number;
-      watch_progress?: Array<{
-        profile_id?: string;
-        media_id: string;
-        season?: number;
-        episode?: number;
-        revision_id: number;
-        key_version: number;
-        encrypted_state_b64u: string;
-        updated_at: number;
-      }>;
-      progress?: Array<{
-        profile_id?: string;
-        media_id: string;
-        season?: number;
-        episode?: number;
-        revision_id: number;
-        key_version: number;
-        encrypted_state_b64u: string;
-        updated_at: number;
-      }>;
-      watchlist?: Array<{
-        profile_id?: string;
-        media_id: string;
-        revision_id: number;
-        key_version: number;
-        is_deleted: number | boolean;
-        encrypted_item_b64u: string;
-        updated_at: number;
-      }>;
-    } | null;
-
-    if (!data) {
-      return { ok: false, progressMerged: 0, watchlistMerged: 0 };
-    }
-
     const userKey = this.keyring.getUserPrivateKey();
+    const MAX_USER_STATE_PAGES = 200;
     let maxRev = cursorRev;
+    let latestServerRev = cursorRev;
     let decryptFailureCount = 0;
     let minFailedRev = Number.POSITIVE_INFINITY;
     let progressMerged = 0;
     let watchlistMerged = 0;
+    let lastEtag = '';
+    let completedAllPages = false;
+    let lastProgressHasMore = false;
+    let lastWatchlistHasMore = false;
+    let page = 0;
 
-    const progressRows = Array.isArray(data.watch_progress)
-      ? data.watch_progress
-      : Array.isArray(data.progress)
-        ? data.progress
-        : [];
+    let progCursor: {
+      cursor_rev: number;
+      cursor_media_id: string;
+      cursor_season: number;
+      cursor_episode: number;
+    } | null = null;
+    let wlCursor: {
+      cursor_rev: number;
+      cursor_media_id: string;
+    } | null = null;
 
-    for (const row of progressRows) {
-      if (!row || !row.media_id || !row.encrypted_state_b64u) continue;
-      const profileId = String(row.profile_id || 'default');
-      const season = Number(row.season || 0);
-      const episode = Number(row.episode || 0);
-      const kv = Number(row.key_version || 1);
-      const revId = Number(row.revision_id || 0);
+    while (page < MAX_USER_STATE_PAGES) {
+      const qs = new URLSearchParams({
+        since_revision: String(cursorRev),
+      });
+      if (page === 0) {
+        qs.set('cursor_rev', String(cursorRev));
+      } else {
+        if (progCursor) {
+          qs.set('progress_cursor_rev', String(progCursor.cursor_rev));
+          qs.set('progress_cursor_media_id', progCursor.cursor_media_id);
+          qs.set('progress_cursor_season', String(progCursor.cursor_season));
+          qs.set('progress_cursor_episode', String(progCursor.cursor_episode));
+        }
+        if (wlCursor) {
+          qs.set('watchlist_cursor_rev', String(wlCursor.cursor_rev));
+          qs.set('watchlist_cursor_media_id', wlCursor.cursor_media_id);
+        }
+      }
 
-      try {
-        const aadV1 = buildProgressAad(userHash, profileId, row.media_id, season, episode, kv);
-        const aadV2 = buildProgressAadV2(
-          userHash,
-          profileId,
-          row.media_id,
-          season,
-          episode,
-          kv,
-          revId
-        );
-        const decrypted = await decryptGcmJsonAuto<WatchProgressPayload>({
-          masterKey: userKey,
-          envelopeB64u: row.encrypted_state_b64u,
-          aadV2,
-          aadV1,
-          bucketSize: BUCKET_SIZE_USER_STATE,
-          maxInflateBytes: INFLATE_MAX_USER_STATE_BYTES,
-        });
-        if (revId > maxRev) maxRev = revId;
-        const key = makeProgressKey(profileId, row.media_id, season, episode);
-        const local = this.progressMap.get(key);
-        const srvTs = Number(decrypted.updated_at || row.updated_at || 0);
+      const res = await executeWithExponentialBackoff(() =>
+        this.keyring.fetchWithKeyringAuth(`/api/user/state?${qs.toString()}`, {
+          method: 'GET',
+          headers: {
+            Accept: 'application/json',
+            ...(page === 0 && savedEtag ? { 'If-None-Match': savedEtag } : {}),
+          },
+        })
+      );
 
-        const shouldApplyServerProgress =
-          !local ||
-          (local.dirty
-            ? srvTs >= local.updated_at
-            : srvTs > local.updated_at || revId > local.revision_id);
+      if (page === 0 && res.status === 304) {
+        this.userStateSyncedOnce = true;
+        return { ok: true, progressMerged: 0, watchlistMerged: 0 };
+      }
+      if (!res.ok) {
+        if (progressMerged > 0) this.emitProgressUpdatedEvent();
+        if (watchlistMerged > 0) this.emitWatchlistUpdatedEvent();
+        return { ok: false, progressMerged, watchlistMerged };
+      }
 
-        if (shouldApplyServerProgress) {
-          const merged: WatchProgressRecord = {
-            progress_key: key,
-            profile_id: profileId,
-            media_id: row.media_id,
+      const data = (await res.json().catch(() => null)) as {
+        ok?: boolean;
+        latest_revision_id?: number;
+        cursor_rev?: number;
+        has_more?: boolean;
+        progress_has_more?: boolean;
+        watchlist_has_more?: boolean;
+        next_cursor?: {
+          progress?: {
+            cursor_rev: number;
+            cursor_media_id: string;
+            cursor_season?: number;
+            cursor_episode?: number;
+          } | null;
+          watchlist?: {
+            cursor_rev: number;
+            cursor_media_id: string;
+          } | null;
+        } | null;
+        watch_progress?: Array<{
+          profile_id?: string;
+          media_id: string;
+          season?: number;
+          episode?: number;
+          revision_id: number;
+          key_version: number;
+          encrypted_state_b64u: string;
+          updated_at: number;
+        }>;
+        progress?: Array<{
+          profile_id?: string;
+          media_id: string;
+          season?: number;
+          episode?: number;
+          revision_id: number;
+          key_version: number;
+          encrypted_state_b64u: string;
+          updated_at: number;
+        }>;
+        watchlist?: Array<{
+          profile_id?: string;
+          media_id: string;
+          revision_id: number;
+          key_version: number;
+          is_deleted: number | boolean;
+          encrypted_item_b64u: string;
+          updated_at: number;
+        }>;
+      } | null;
+
+      if (!data) {
+        if (progressMerged > 0) this.emitProgressUpdatedEvent();
+        if (watchlistMerged > 0) this.emitWatchlistUpdatedEvent();
+        return { ok: false, progressMerged, watchlistMerged };
+      }
+
+      const pageEtag = res.headers.get('ETag');
+      if (pageEtag) {
+        lastEtag = pageEtag;
+      }
+
+      const progressRows = Array.isArray(data.watch_progress)
+        ? data.watch_progress
+        : Array.isArray(data.progress)
+          ? data.progress
+          : [];
+
+      for (const row of progressRows) {
+        if (!row || !row.media_id || !row.encrypted_state_b64u) continue;
+        const profileId = String(row.profile_id || 'default');
+        const rawMediaId = String(row.media_id);
+        const canonicalMediaId = canonicalizeMediaId(rawMediaId) || rawMediaId;
+        const season = Number(row.season || 0);
+        const episode = Number(row.episode || 0);
+        const kv = Number(row.key_version || 1);
+        const revId = Number(row.revision_id || 0);
+
+        try {
+          // AAD strictly uses raw row.media_id (preserves legacy s_* decryptability)
+          const aadV1 = buildProgressAad(userHash, profileId, rawMediaId, season, episode, kv);
+          const aadV2 = buildProgressAadV2(
+            userHash,
+            profileId,
+            rawMediaId,
             season,
             episode,
-            revision_id: revId,
-            key_version: kv,
-            updated_at: srvTs,
-            state: decrypted,
-            dirty: false,
-            idempotency_key: '',
-          };
-          this.progressMap.set(key, merged);
-          await this.storage.put(CATALOG_IDB_STORES.WATCH_PROGRESS, merged);
-          progressMerged++;
-        } else if (local && local.dirty) {
-          // Local dirty record is newer: rebase its revision_id for next flush
-          local.revision_id = Math.max(local.revision_id, revId);
-          await this.storage.put(CATALOG_IDB_STORES.WATCH_PROGRESS, local);
-        }
-      } catch (_decErr) {
-        decryptFailureCount++;
-        if (revId > 0 && revId < minFailedRev) minFailedRev = revId;
-      }
-    }
-
-    const watchlistRows = Array.isArray(data.watchlist) ? data.watchlist : [];
-    for (const row of watchlistRows) {
-      if (!row || !row.media_id) continue;
-      const isDel: 0 | 1 = Number(row.is_deleted) === 1 || row.is_deleted === true ? 1 : 0;
-      if (!row.encrypted_item_b64u && isDel !== 1) continue;
-      const profileId = String(row.profile_id || 'default');
-      const kv = Number(row.key_version || 1);
-      const revId = Number(row.revision_id || 0);
-
-      try {
-        const key = makeWatchlistKey(profileId, row.media_id);
-        const local = this.watchlistMap.get(key);
-        let decrypted: WatchlistItemPayload;
-        if (row.encrypted_item_b64u) {
-          const aadV1 = buildWatchlistAad(userHash, profileId, row.media_id, kv);
-          const aadV2 = buildWatchlistAadV2(userHash, profileId, row.media_id, kv, revId);
-          decrypted = await decryptGcmJsonAuto<WatchlistItemPayload>({
+            kv,
+            revId
+          );
+          const decrypted = await decryptGcmJsonAuto<WatchProgressPayload>({
             masterKey: userKey,
-            envelopeB64u: row.encrypted_item_b64u,
+            envelopeB64u: row.encrypted_state_b64u,
             aadV2,
             aadV1,
             bucketSize: BUCKET_SIZE_USER_STATE,
             maxInflateBytes: INFLATE_MAX_USER_STATE_BYTES,
           });
-        } else {
-          const fallbackTs = Number(row.updated_at || Date.now());
-          const parsedTmdbId = Number(String(row.media_id).replace(/^(?:m|s|tv)_/i, '') || 0);
-          decrypted = local?.item
-            ? { ...local.item, updated_at: fallbackTs }
-            : {
-                title: '',
-                media_type:
-                  String(row.media_id).startsWith('tv_') || String(row.media_id).startsWith('s_')
-                    ? 'tv'
-                    : 'movie',
-                tmdb_id: parsedTmdbId > 0 ? parsedTmdbId : undefined,
-                added_at: fallbackTs,
-                updated_at: fallbackTs,
-              };
-        }
-        if (revId > maxRev) maxRev = revId;
-        const srvTs = Number(decrypted.updated_at || row.updated_at || 0);
+          if (revId > maxRev) maxRev = revId;
+          // Canonicalize Map & IDB key to tv_* (eliminating s_* / tv_* Split-Brain)
+          const key = makeProgressKey(profileId, canonicalMediaId, season, episode);
+          const legacyAliasId = getLegacySeriesAliasMediaId(canonicalMediaId);
+          const legacyKey = legacyAliasId ? makeProgressKey(profileId, legacyAliasId, season, episode) : '';
+          const localCanonical = this.progressMap.get(key);
+          const localLegacy = legacyKey && legacyKey !== key ? this.progressMap.get(legacyKey) : undefined;
+          const local =
+            localCanonical && localLegacy
+              ? Number(localLegacy.updated_at || 0) > Number(localCanonical.updated_at || 0)
+                ? localLegacy
+                : localCanonical
+              : localCanonical || localLegacy;
+          const srvTs = Number(decrypted.updated_at || row.updated_at || 0);
 
-        const shouldApplyServerWatchlist =
-          !local ||
-          (local.dirty
-            ? srvTs >= local.updated_at
-            : srvTs > local.updated_at || revId > local.revision_id);
+          const shouldApplyServerProgress =
+            !local ||
+            (local.dirty
+              ? srvTs >= local.updated_at
+              : srvTs > local.updated_at || revId > local.revision_id);
 
-        if (shouldApplyServerWatchlist) {
-          const merged: WatchlistRecord = {
-            watchlist_key: key,
-            profile_id: profileId,
-            media_id: row.media_id,
-            revision_id: revId,
-            key_version: kv,
-            is_deleted: isDel,
-            updated_at: srvTs,
-            item: decrypted,
-            dirty: false,
-            idempotency_key: '',
-          };
-          this.watchlistMap.set(key, merged);
-          await this.storage.put(CATALOG_IDB_STORES.WATCHLIST, merged);
-          watchlistMerged++;
-        } else if (local && local.dirty) {
-          local.revision_id = Math.max(local.revision_id, revId);
-          await this.storage.put(CATALOG_IDB_STORES.WATCHLIST, local);
+          if (shouldApplyServerProgress) {
+            const merged: WatchProgressRecord = {
+              progress_key: key,
+              profile_id: profileId,
+              media_id: canonicalMediaId,
+              season,
+              episode,
+              revision_id: revId,
+              key_version: kv,
+              updated_at: srvTs,
+              state: decrypted,
+              dirty: false,
+              idempotency_key: '',
+            };
+            this.progressMap.set(key, merged);
+            await this.storage.put(CATALOG_IDB_STORES.WATCH_PROGRESS, merged);
+            if (legacyKey && legacyKey !== key && this.progressMap.has(legacyKey)) {
+              this.progressMap.delete(legacyKey);
+              await this.storage.delete(CATALOG_IDB_STORES.WATCH_PROGRESS, legacyKey);
+            }
+            progressMerged++;
+          } else if (local && local.dirty) {
+            // Local dirty record is newer: rebase its revision_id for next flush
+            local.revision_id = Math.max(local.revision_id, revId);
+            await this.storage.put(CATALOG_IDB_STORES.WATCH_PROGRESS, local);
+          }
+        } catch (_decErr) {
+          decryptFailureCount++;
+          if (revId > 0 && revId < minFailedRev) minFailedRev = revId;
         }
-      } catch (_decErr) {
-        decryptFailureCount++;
-        if (revId > 0 && revId < minFailedRev) minFailedRev = revId;
       }
+
+      const watchlistRows = Array.isArray(data.watchlist) ? data.watchlist : [];
+      for (const row of watchlistRows) {
+        if (!row || !row.media_id) continue;
+        const isDel: 0 | 1 = Number(row.is_deleted) === 1 || row.is_deleted === true ? 1 : 0;
+        if (!row.encrypted_item_b64u && isDel !== 1) continue;
+        const profileId = String(row.profile_id || 'default');
+        const rawMediaId = String(row.media_id);
+        const canonicalMediaId = canonicalizeMediaId(rawMediaId) || rawMediaId;
+        const kv = Number(row.key_version || 1);
+        const revId = Number(row.revision_id || 0);
+
+        try {
+          const key = makeWatchlistKey(profileId, canonicalMediaId);
+          const legacyAliasId = getLegacySeriesAliasMediaId(canonicalMediaId);
+          const legacyKey = legacyAliasId ? makeWatchlistKey(profileId, legacyAliasId) : '';
+          const preLocal =
+            this.watchlistMap.get(key) || (legacyKey && legacyKey !== key ? this.watchlistMap.get(legacyKey) : undefined);
+          let decrypted: WatchlistItemPayload;
+          if (row.encrypted_item_b64u) {
+            // AAD strictly uses raw row.media_id (preserves legacy s_* decryptability)
+            const aadV1 = buildWatchlistAad(userHash, profileId, rawMediaId, kv);
+            const aadV2 = buildWatchlistAadV2(userHash, profileId, rawMediaId, kv, revId);
+            decrypted = await decryptGcmJsonAuto<WatchlistItemPayload>({
+              masterKey: userKey,
+              envelopeB64u: row.encrypted_item_b64u,
+              aadV2,
+              aadV1,
+              bucketSize: BUCKET_SIZE_USER_STATE,
+              maxInflateBytes: INFLATE_MAX_USER_STATE_BYTES,
+            });
+          } else {
+            const fallbackTs = Number(row.updated_at || Date.now());
+            const parsedTmdbId = Number(canonicalMediaId.replace(/^(?:m|s|tv)_/i, '') || 0);
+            decrypted = preLocal?.item
+              ? { ...preLocal.item, updated_at: fallbackTs }
+              : {
+                  title: '',
+                  media_type:
+                    canonicalMediaId.startsWith('tv_') || canonicalMediaId.startsWith('s_')
+                      ? 'tv'
+                      : 'movie',
+                  tmdb_id: parsedTmdbId > 0 ? parsedTmdbId : undefined,
+                  added_at: fallbackTs,
+                  updated_at: fallbackTs,
+                };
+          }
+          if (revId > maxRev) maxRev = revId;
+          // Re-read after await decrypt to avoid clobbering concurrent local writes
+          const localCanonical = this.watchlistMap.get(key);
+          const localLegacy = legacyKey && legacyKey !== key ? this.watchlistMap.get(legacyKey) : undefined;
+          const local =
+            localCanonical && localLegacy
+              ? Number(localLegacy.updated_at || 0) > Number(localCanonical.updated_at || 0)
+                ? localLegacy
+                : localCanonical
+              : localCanonical || localLegacy;
+          const srvTs = Number(decrypted.updated_at || row.updated_at || 0);
+
+          const shouldApplyServerWatchlist =
+            !local ||
+            (local.dirty
+              ? srvTs >= local.updated_at
+              : srvTs > local.updated_at || revId > local.revision_id);
+
+          if (shouldApplyServerWatchlist) {
+            const merged: WatchlistRecord = {
+              watchlist_key: key,
+              profile_id: profileId,
+              media_id: canonicalMediaId,
+              revision_id: revId,
+              key_version: kv,
+              is_deleted: isDel,
+              updated_at: srvTs,
+              item: decrypted,
+              dirty: false,
+              idempotency_key: '',
+            };
+            this.watchlistMap.set(key, merged);
+            await this.storage.put(CATALOG_IDB_STORES.WATCHLIST, merged);
+            if (legacyKey && legacyKey !== key && this.watchlistMap.has(legacyKey)) {
+              this.watchlistMap.delete(legacyKey);
+              await this.storage.delete(CATALOG_IDB_STORES.WATCHLIST, legacyKey);
+            }
+            watchlistMerged++;
+          } else if (local && local.dirty) {
+            local.revision_id = Math.max(local.revision_id, revId);
+            await this.storage.put(CATALOG_IDB_STORES.WATCHLIST, local);
+          }
+        } catch (_decErr) {
+          decryptFailureCount++;
+          if (revId > 0 && revId < minFailedRev) minFailedRev = revId;
+        }
+      }
+
+      const pageLatestRev = Number(data.latest_revision_id ?? data.cursor_rev ?? 0);
+      if (Number.isFinite(pageLatestRev) && pageLatestRev > latestServerRev) {
+        latestServerRev = pageLatestRev;
+      }
+      if (maxRev > latestServerRev) {
+        latestServerRev = maxRev;
+      }
+
+      lastProgressHasMore = Boolean(data.progress_has_more);
+      lastWatchlistHasMore = Boolean(data.watchlist_has_more);
+
+      if (!lastProgressHasMore && !lastWatchlistHasMore) {
+        completedAllPages = true;
+        break;
+      }
+
+      const prevCursorSig = JSON.stringify({ p: progCursor, w: wlCursor });
+      const nextProg = data.next_cursor?.progress;
+      if (nextProg && typeof nextProg.cursor_rev === 'number' && typeof nextProg.cursor_media_id === 'string') {
+        progCursor = {
+          cursor_rev: nextProg.cursor_rev,
+          cursor_media_id: nextProg.cursor_media_id,
+          cursor_season: Number(nextProg.cursor_season || 0),
+          cursor_episode: Number(nextProg.cursor_episode || 0),
+        };
+      }
+      const nextWl = data.next_cursor?.watchlist;
+      if (nextWl && typeof nextWl.cursor_rev === 'number' && typeof nextWl.cursor_media_id === 'string') {
+        wlCursor = {
+          cursor_rev: nextWl.cursor_rev,
+          cursor_media_id: nextWl.cursor_media_id,
+        };
+      }
+      const nextCursorSig = JSON.stringify({ p: progCursor, w: wlCursor });
+      if (nextCursorSig === prevCursorSig) {
+        // Stalled cursor guard: never infinite-loop or falsely advance head cursor
+        completedAllPages = false;
+        break;
+      }
+
+      page++;
     }
 
     await this.setMetaValue('user_state_user_hash', userHash);
-    if (decryptFailureCount === 0) {
-      const nextCursor = Number(data.latest_revision_id ?? data.cursor_rev ?? maxRev);
-      await this.setMetaValue('user_state_cursor_rev', Math.max(cursorRev, nextCursor));
-      const etag = res.headers.get('ETag');
-      if (etag) {
-        await this.setMetaValue('user_state_etag', etag);
+    if (completedAllPages && !lastProgressHasMore && !lastWatchlistHasMore && decryptFailureCount === 0) {
+      await this.setMetaValue('user_state_cursor_rev', Math.max(cursorRev, latestServerRev));
+      if (lastEtag) {
+        await this.setMetaValue('user_state_etag', lastEtag);
       }
       this.userStateSyncedOnce = true;
-    } else {
+    } else if (decryptFailureCount > 0) {
       const safeCursorRev = Number.isFinite(minFailedRev)
         ? Math.max(cursorRev, Math.min(maxRev, Math.max(0, minFailedRev - 1)))
         : cursorRev;
       await this.setMetaValue('user_state_cursor_rev', safeCursorRev);
+      await this.setMetaValue('user_state_etag', '');
+    } else {
+      // Incomplete pagination (has_more still true or stalled cursor): keep cursorRev & clear ETag!
       await this.setMetaValue('user_state_etag', '');
     }
 
@@ -4349,7 +4759,7 @@ export class TelePortCatalogSyncEngine {
     if (watchlistMerged > 0) {
       this.emitWatchlistUpdatedEvent();
     }
-    return { ok: true, progressMerged, watchlistMerged };
+    return { ok: completedAllPages || decryptFailureCount > 0, progressMerged, watchlistMerged };
   }
 
   // --------------------------------------------------------------------------

@@ -2326,11 +2326,41 @@ export class TelePortClientKeyring {
     }
   }
 
+  private resolveAllowedAndroidWorkerOrigin(): string | null {
+    if (typeof window === 'undefined' || window.location?.origin !== 'https://appassets.androidplatform.net') {
+      return null;
+    }
+    const w = window as unknown as {
+      __TMA_BOOTSTRAP__?: { workerOrigin?: string };
+      __TMA_BOOT?: { workerOrigin?: string };
+    };
+    const rawOrigin = String(
+      w.__TMA_BOOTSTRAP__?.workerOrigin || w.__TMA_BOOT?.workerOrigin || ''
+    ).trim();
+    if (!rawOrigin || rawOrigin.includes('__TP_WORKER_ORIGIN__') || rawOrigin.includes('tp-export.invalid')) {
+      return null;
+    }
+    try {
+      const parsed = new URL(rawOrigin);
+      if (parsed.protocol !== 'https:' || parsed.username || parsed.password) {
+        return null;
+      }
+      if (!parsed.hostname || parsed.hostname === 'appassets.androidplatform.net') {
+        return null;
+      }
+      return parsed.origin;
+    } catch {
+      return null;
+    }
+  }
+
   public async syncClockOffsetOnce(force = false): Promise<number> {
     if (this.clockSynced && !force) return this.serverTimeOffsetMs;
     try {
       const t0 = Date.now();
-      const res = await fetch('/health', {
+      const allowedWorkerOrigin = this.resolveAllowedAndroidWorkerOrigin();
+      const healthUrl = allowedWorkerOrigin ? `${allowedWorkerOrigin}/health` : '/health';
+      const res = await fetch(healthUrl, {
         method: 'GET',
         headers: { accept: 'application/json' },
         cache: 'no-store',
@@ -2370,9 +2400,17 @@ export class TelePortClientKeyring {
       await this.syncClockOffsetOnce();
     }
 
+    const allowedWorkerOrigin = this.resolveAllowedAndroidWorkerOrigin();
+    let effectiveUrl = url;
     if (typeof window !== 'undefined' && window.location?.origin) {
-      const resolvedUrl = new URL(url, window.location.origin);
-      if (resolvedUrl.origin !== window.location.origin) {
+      if (allowedWorkerOrigin && url.startsWith('/') && !url.startsWith('//')) {
+        effectiveUrl = new URL(url, allowedWorkerOrigin).toString();
+      }
+      const resolvedUrl = new URL(effectiveUrl, window.location.origin);
+      const isAllowedOrigin =
+        resolvedUrl.origin === window.location.origin ||
+        (Boolean(allowedWorkerOrigin) && resolvedUrl.origin === allowedWorkerOrigin);
+      if (!isAllowedOrigin) {
         throw new Error(
           `Sicherheitsfehler: Authentifizierte Anfrage an fremden Origin blockiert (${resolvedUrl.origin}).`
         );
@@ -2389,10 +2427,11 @@ export class TelePortClientKeyring {
       if (!this.isExplicitLogoutActive() && this.deviceEd25519PrivKey?.byteLength === 32) {
         try {
           const baseOrigin =
-            typeof window !== 'undefined' && window.location?.origin
+            allowedWorkerOrigin ||
+            (typeof window !== 'undefined' && window.location?.origin
               ? window.location.origin
-              : 'https://teleport.local';
-          const parsedUrl = new URL(url, baseOrigin);
+              : 'https://teleport.local');
+          const parsedUrl = new URL(effectiveUrl, baseOrigin);
           const methodUpper = String(init.method || 'GET').toUpperCase();
           const bodyForSig =
             typeof init.body === 'string' || init.body instanceof Uint8Array
@@ -2423,7 +2462,7 @@ export class TelePortClientKeyring {
       headers.set('X-Telegram-Init-Data', tgInitData);
     }
 
-    const res = await fetch(url, { ...init, headers });
+    const res = await fetch(effectiveUrl, { ...init, headers });
     if (opEpoch !== this.sessionMutationEpoch || this.isExplicitLogoutActive()) {
       return res;
     }
