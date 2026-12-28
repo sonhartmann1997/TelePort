@@ -142,6 +142,127 @@ function safeUnlinkRegularFile(filePath: string): void {
   } catch {}
 }
 
+export const UPLOAD_LOCK_FILENAME = '.teleport-upload.lock';
+
+export interface UploadLockHandle {
+  lockPath: string;
+  token: string;
+  inherited: boolean;
+  release: () => void;
+}
+
+function isPidAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code === 'EPERM') return true;
+    return false;
+  }
+}
+
+export function acquireUploadLock(chunksDir: string, label = 'upload-d1-bulk'): UploadLockHandle {
+  const lockPath = path.resolve(chunksDir, UPLOAD_LOCK_FILENAME);
+
+  // Allow safe parent -> child handoff (e.g. scheduled-catalog-upload.mjs -> upload-d1-bulk.ts)
+  const envOwnerPid = Number(process.env.TELEPORT_UPLOAD_LOCK_OWNER_PID || '0');
+  const envOwnerToken = String(process.env.TELEPORT_UPLOAD_LOCK_TOKEN || '').trim();
+  const envLockPath = String(process.env.TELEPORT_UPLOAD_LOCK_PATH || '').trim();
+  if (
+    envOwnerPid > 0 &&
+    envOwnerToken &&
+    envLockPath &&
+    path.resolve(envLockPath) === lockPath &&
+    isPidAlive(envOwnerPid)
+  ) {
+    try {
+      assertNotSymlinkOrForeignFile(lockPath, 'uploadLock');
+      const existing = JSON.parse(fs.readFileSync(lockPath, 'utf8')) as { pid?: number; token?: string };
+      if (existing && Number(existing.pid) === envOwnerPid && String(existing.token || '') === envOwnerToken) {
+        return {
+          lockPath,
+          token: envOwnerToken,
+          inherited: true,
+          release: () => {},
+        };
+      }
+    } catch {}
+  }
+
+  const token = crypto.randomBytes(16).toString('hex');
+  const flags =
+    fs.constants.O_WRONLY |
+    fs.constants.O_CREAT |
+    fs.constants.O_EXCL |
+    (fs.constants.O_NOFOLLOW ?? 0);
+
+  for (let attempt = 0; attempt < 2; attempt++) {
+    assertNotSymlinkOrForeignFile(lockPath, 'uploadLock');
+    let fd: number | null = null;
+    try {
+      fd = fs.openSync(lockPath, flags, 0o600);
+      const payload = `${JSON.stringify({
+        pid: process.pid,
+        token,
+        label,
+        startedAtMs: Date.now(),
+      })}\n`;
+      fs.writeFileSync(fd, payload, 'utf8');
+      fs.fchmodSync(fd, 0o600);
+      fs.closeSync(fd);
+      fd = null;
+      let released = false;
+      const release = () => {
+        if (released) return;
+        released = true;
+        try {
+          assertNotSymlinkOrForeignFile(lockPath, 'uploadLock');
+          const cur = JSON.parse(fs.readFileSync(lockPath, 'utf8')) as { pid?: number; token?: string };
+          if (cur && Number(cur.pid) === process.pid && String(cur.token || '') === token) {
+            fs.unlinkSync(lockPath);
+          }
+        } catch {}
+      };
+      return { lockPath, token, inherited: false, release };
+    } catch (err) {
+      if (fd !== null) {
+        try {
+          fs.closeSync(fd);
+        } catch {}
+      }
+      if ((err as NodeJS.ErrnoException)?.code !== 'EEXIST') throw err;
+      let st: fs.Stats;
+      try {
+        st = fs.lstatSync(lockPath);
+      } catch (statErr) {
+        if ((statErr as NodeJS.ErrnoException)?.code === 'ENOENT') continue;
+        throw statErr;
+      }
+      if (st.isSymbolicLink()) {
+        throw new Error(`PRIVATE_FILE_SYMLINK_FORBIDDEN (uploadLock): '${lockPath}' must not be a symlink`);
+      }
+      assertNotSymlinkOrForeignFile(lockPath, 'uploadLock');
+      let existing: { pid?: number; label?: string } | null = null;
+      try {
+        existing = JSON.parse(fs.readFileSync(lockPath, 'utf8')) as { pid?: number; label?: string };
+      } catch {}
+      const holderPid = Number(existing?.pid ?? 0);
+      if (holderPid > 0 && isPidAlive(holderPid)) {
+        throw new Error(
+          `UPLOAD_LOCK_HELD: Active upload process (pid=${holderPid}, label=${String(existing?.label || 'unknown')}) already holds '${lockPath}'`
+        );
+      }
+      if (holderPid <= 0 && Date.now() - st.mtimeMs < 5000) {
+        throw new Error(`UPLOAD_LOCK_HELD: Lockfile '${lockPath}' is being initialized by another process`);
+      }
+      // Stale lock from a dead process — reclaim cleanly and retry once
+      safeUnlinkRegularFile(lockPath);
+    }
+  }
+  throw new Error(`UPLOAD_LOCK_HELD: Failed to acquire exclusive lock '${lockPath}'`);
+}
+
 function verifyAndLockBackupFile0600(tmpBackupFile: string, finalBackupFile: string): void {
   const flags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0);
   let fd: number | null = null;
@@ -244,6 +365,21 @@ export function runUploadD1Bulk(opts: UploadD1BulkOptions): UploadD1BulkResult {
     enforceMode0700: !dryRun,
     createIfMissing: false,
   });
+  const uploadLock = dryRun ? null : acquireUploadLock(chunksDir, 'upload-d1-bulk');
+  const onSignal = uploadLock && !uploadLock.inherited
+    ? (sig: string) => {
+        try {
+          uploadLock.release();
+        } catch {}
+        process.exit(sig === 'SIGINT' ? 130 : 143);
+      }
+    : null;
+  const sigIntHandler = onSignal ? () => onSignal('SIGINT') : null;
+  const sigTermHandler = onSignal ? () => onSignal('SIGTERM') : null;
+  if (sigIntHandler) process.on('SIGINT', sigIntHandler);
+  if (sigTermHandler) process.on('SIGTERM', sigTermHandler);
+
+  try {
   const manifestPath = path.join(chunksDir, 'manifest.json');
   assertNotSymlinkOrForeignFile(manifestPath, 'manifest');
   if (!fs.existsSync(manifestPath)) {
@@ -538,6 +674,11 @@ export function runUploadD1Bulk(opts: UploadD1BulkOptions): UploadD1BulkResult {
       verified,
     },
   };
+  } finally {
+    if (sigIntHandler) process.off('SIGINT', sigIntHandler);
+    if (sigTermHandler) process.off('SIGTERM', sigTermHandler);
+    uploadLock?.release();
+  }
 }
 
 function parseUploadCliArgs(argv: string[]): UploadD1BulkOptions {

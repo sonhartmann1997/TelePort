@@ -1158,11 +1158,11 @@ export function testItem28Paket5AndroidFireTvHardening(): void {
   assert.ok(
     localDbSrc.includes('private fun isRevokedWorkerErrorCode(') &&
       localDbSrc.includes('snap.zeroizeSensitiveCopies()') &&
-      localDbSrc.includes('resetCatalogIfEpochChanged(snapEpoch)') &&
+      localDbSrc.includes('commitVerifiedEpochSnapshotAtomically(') &&
       localDbSrc.includes('private suspend fun fetchStaticSnapshotPartBytes(') &&
       localDbSrc.includes('val staticPartNameRegex = Regex("^tp-snap-\\\\d{4}\\\\.bin$")') &&
       localDbSrc.includes('if ((!isEpochChange && snapRev <= currentLastRev) || snapRev <= 0L || parts.length() == 0) return null'),
-    'TeleportLocalCatalogDb.kt must zeroize fallback keystore snapshots, unify revocation codes, reset on R2/static epoch change, enforce anti-rollback, and stream static snapshot parts with SHA-256 verification'
+    'TeleportLocalCatalogDb.kt must zeroize fallback keystore snapshots, unify revocation codes, atomically commit verified R2/static epoch changes, enforce anti-rollback, and stream static snapshot parts with SHA-256 verification'
   );
   const r2HydrateSlice = localDbSrc.slice(
     localDbSrc.indexOf('internal suspend fun hydrateFromR2ManifestWithChunkFetcher'),
@@ -1172,6 +1172,10 @@ export function testItem28Paket5AndroidFireTvHardening(): void {
     (r2HydrateSlice.match(/\bval snapEpoch\b/g) || []).length,
     1,
     'hydrateFromR2ManifestWithChunkFetcher must declare val snapEpoch exactly once (no Kotlin redeclaration error)'
+  );
+  assert.ok(
+    !r2HydrateSlice.includes('resetCatalogIfEpochChanged('),
+    'hydrateFromR2ManifestWithChunkFetcher must NOT call resetCatalogIfEpochChanged before all chunks are verified'
   );
 
   const watchProgressSrc = readKt('WatchProgressSyncWorker.kt');

@@ -251,8 +251,14 @@ CREATE INDEX IF NOT EXISTS idx_media_sources_revision
 CREATE INDEX IF NOT EXISTS idx_watch_progress_media_user
   ON watch_progress (media_id, user_hash, profile_id, season, episode, revision_id, key_version);
 
+CREATE INDEX IF NOT EXISTS idx_watch_progress_user_rev
+  ON watch_progress (user_hash, profile_id, revision_id, media_id, season, episode);
+
 CREATE INDEX IF NOT EXISTS idx_watchlist_media_user
   ON watchlist (media_id, user_hash, profile_id, revision_id, key_version, is_deleted);
+
+CREATE INDEX IF NOT EXISTS idx_watchlist_user_rev
+  ON watchlist (user_hash, profile_id, revision_id, media_id);
 
 -- -----------------------------------------------------------------------------
 -- 10. Advance system_meta.schema_version = 2 & record migration in schema_migrations

@@ -30,6 +30,7 @@ import {
   TelePortCatalogSyncEngine,
 } from '../src/catalog/teleport-catalog-sync';
 import { exportCatalogSnapshotR2 } from '../scripts/export-catalog-snapshot';
+import { acquireUploadLock } from '../scripts/upload-d1-bulk';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -571,17 +572,19 @@ async function runTests(): Promise<void> {
       assert.equal(pulled.watchlistMerged, 1, 'Pulled watchlist entry must decrypt cleanly with matching AAD');
       assert.equal(sync2.isInWatchlist('m_501', 'default'), true);
 
-      // 1d. Keepalive flush sends aad_revision_id in watchlist payload
+      // 1d. Keepalive flush uses cached profile-wide head_revision_id (from GET /api/user/state)
+      //     so even an item with older/0 item revision sends aad_revision_id = head + 1 without 409!
       const keepalivePayloads: Array<Record<string, unknown>> = [];
+      const keepaliveStatuses: number[] = [];
       globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
         const urlStr = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
         if (urlStr.includes('/api/user/watchlist') && init?.keepalive === true && typeof init.body === 'string') {
           keepalivePayloads.push(JSON.parse(init.body) as Record<string, unknown>);
+          const res = await workerFetchBridge(urlStr, init);
+          keepaliveStatuses.push(res.status);
+          return res;
         }
-        return new Response(JSON.stringify({ ok: true, revision_id: 3 }), {
-          status: 200,
-          headers: { 'Content-Type': 'application/json' },
-        });
+        return workerFetchBridge(urlStr, init);
       }) as typeof fetch;
 
       await sync2.setWatchlistItem(
@@ -595,14 +598,20 @@ async function runTests(): Promise<void> {
       );
       sync2.flushPendingOnPageHideOrHidden();
       // Give microtask a tick for keepalive fetch invocation
-      await new Promise((r) => setTimeout(r, 10));
+      await new Promise((r) => setTimeout(r, 25));
       assert.equal(keepalivePayloads.length, 1, 'Keepalive flush must send pending watchlist entry');
-      assert.ok(
-        typeof keepalivePayloads[0].aad_revision_id === 'number' && keepalivePayloads[0].aad_revision_id >= 1,
-        `Keepalive watchlist payload must include positive aad_revision_id, got ${String(keepalivePayloads[0].aad_revision_id)}`
+      assert.equal(
+        keepalivePayloads[0].aad_revision_id,
+        3,
+        `Keepalive must pre-encrypt with cached profile head_revision_id + 1 (=3), got ${String(keepalivePayloads[0].aad_revision_id)}`
+      );
+      assert.equal(
+        keepaliveStatuses[0],
+        200,
+        `Real Worker must accept keepalive on first attempt (no 409 AAD_REVISION_MISMATCH), got ${String(keepaliveStatuses[0])}`
       );
       globalThis.fetch = origFetch;
-      console.log('[PASS] 1. Watchlist AES-GCM v2 AAD-Revision-Mismatch CAS, auto-retry & keepalive verified');
+      console.log('[PASS] 1. Watchlist AES-GCM v2 AAD-Revision-Mismatch CAS, auto-retry & keepalive head_revision_id verified');
     }
 
     // =========================================================================
@@ -1006,11 +1015,17 @@ async function runTests(): Promise<void> {
         chunkBytes.set(ch.file, new Uint8Array(fs.readFileSync(path.join(snapOut, ch.file))));
       }
 
-      // 4a. Epoch-Wipe safety: tamper chunk 2 -> existing local item MUST survive!
+      // 4a. Epoch-Wipe safety:
+      //     (i) Old-Epoch-Rollback-Wipe blocked when Worker still reports ep_snap_old (0 chunk downloads!)
+      //     (ii) When Worker confirms ep_snap_new, tampered chunk 2 STILL preserves m_old_keep
+      //     (iii) Valid chunk 2 commits atomically and writes meta keys via single putMetaBatch tx
       {
         const seedAad = buildCatalogAadV2('m_old_keep', 1, 5);
         const seedEnc = await encryptGcmV2Envelope(JSON.stringify({ title: 'Keep Me Safe' }), keyV1, seedAad, 1024);
         let serveSnapshot = false;
+        let workerEpoch = 'ep_snap_old';
+        let tamperChunk2 = true;
+        let r2ChunkDownloads = 0;
         const r2Router = async (input: string | URL | Request): Promise<Response> => {
           const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
           if (url.startsWith(R2_ORIGIN + '/')) {
@@ -1023,9 +1038,10 @@ async function runTests(): Promise<void> {
               });
             }
             if (rel.startsWith(exported.r2Paths.chunkPrefix)) {
+              r2ChunkDownloads += 1;
               const fn = decodeURIComponent(rel.slice(exported.r2Paths.chunkPrefix.length));
               const raw = new Uint8Array(chunkBytes.get(fn)!);
-              if (fn === exported.manifest.chunks[1].file) {
+              if (tamperChunk2 && fn === exported.manifest.chunks[1].file) {
                 raw[0] ^= 0xff;
               }
               return new Response(raw, { status: 200 });
@@ -1060,7 +1076,41 @@ async function runTests(): Promise<void> {
                 }
               );
             }
-            return new Response('Unavailable', { status: 503 });
+            if (workerEpoch === 'ep_snap_old') {
+              return new Response(
+                JSON.stringify({
+                  ok: true,
+                  db_epoch_id: 'ep_snap_old',
+                  catalog_head_rev: 5,
+                  items: [],
+                  has_more: false,
+                  next_cursor: { revision_id: 5, media_id: 'm_old_keep' },
+                }),
+                {
+                  status: 200,
+                  headers: { 'Content-Type': 'application/json', 'X-DB-Epoch-Id': 'ep_snap_old', ETag: 'W/"old-5"' },
+                }
+              );
+            }
+            if (tamperChunk2 && !url.includes('limit=1')) {
+              // Isolate R2 2-phase wipe safety: confirm ep_snap_new on limit=1 epoch probe,
+              // but fail subsequent fallback delta-sync with 503 so m_old_keep survival proves R2 did not wipe!
+              return new Response('Unavailable', { status: 503 });
+            }
+            return new Response(
+              JSON.stringify({
+                ok: true,
+                db_epoch_id: 'ep_snap_new',
+                catalog_head_rev: 500,
+                items: [],
+                has_more: false,
+                next_cursor: { revision_id: 500, media_id: '' },
+              }),
+              {
+                status: 200,
+                headers: { 'Content-Type': 'application/json', 'X-DB-Epoch-Id': 'ep_snap_new', ETag: 'W/"new-500"' },
+              }
+            );
           }
           return new Response('Not Found', { status: 404 });
         };
@@ -1072,13 +1122,44 @@ async function runTests(): Promise<void> {
         assert.equal(first.ok, true);
         assert.equal(sync.getAllCatalogItems().length, 1);
 
+        // (i) Worker still reports ep_snap_old while R2 manifest claims ep_snap_new -> MUST NOT wipe or download chunks!
         serveSnapshot = true;
+        workerEpoch = 'ep_snap_old';
+        r2ChunkDownloads = 0;
+        await sync.syncCatalogDelta();
+        assert.equal(r2ChunkDownloads, 0, 'Unconfirmed R2 epoch change must abort BEFORE downloading chunks');
+        assert.equal(
+          sync.getAllCatalogItems().some((e) => e.media_id === 'm_old_keep'),
+          true,
+          'Old-Epoch-Rollback-Wipe must be blocked when Worker still reports ep_snap_old'
+        );
+
+        // (ii) Worker confirms ep_snap_new, but chunk 2 is tampered -> m_old_keep MUST still survive!
+        workerEpoch = 'ep_snap_new';
+        tamperChunk2 = true;
         await sync.syncCatalogDelta();
         assert.equal(
           sync.getAllCatalogItems().some((e) => e.media_id === 'm_old_keep'),
           true,
           'Epoch wipe must NOT run when R2 chunk 2 fails SHA-256 verification'
         );
+
+        // (iii) Valid chunk 2 -> commits new epoch & writes meta atomically via putMetaBatch
+        const storageObj = (sync as unknown as { storage: CatalogIdbStorage }).storage;
+        let putMetaBatchCalls = 0;
+        const origPutMetaBatch = storageObj.putMetaBatch.bind(storageObj);
+        storageObj.putMetaBatch = async (recs) => {
+          if (recs.some((r) => r.key === 'db_epoch_id') && recs.some((r) => r.key === 'catalog_cursor_rev')) {
+            putMetaBatchCalls += 1;
+          }
+          return origPutMetaBatch(recs);
+        };
+        tamperChunk2 = false;
+        const okEpochRes = await sync.syncCatalogDelta();
+        assert.equal(okEpochRes.ok, true);
+        assert.ok(putMetaBatchCalls >= 1, 'R2 epoch commit must persist cursor/etag/epoch atomically via putMetaBatch');
+        assert.equal(sync.getAllCatalogItems().some((e) => e.media_id === 'm_old_keep'), false);
+        assert.equal(sync.getAllCatalogItems().length, SNAP_TOTAL);
       }
 
       // 4b. Non-epoch R2 snapshot on non-empty local catalog reconciles tombstones & clears savedEtag!
@@ -1742,7 +1823,311 @@ async function runTests(): Promise<void> {
       console.log('[PASS] 5. Server-Ingest (s_*->tv_*, >200 TPMESH + deferred nonce), Keyring Origin, Durable Replay & D1 Buffer verified');
     }
 
-    console.log('\nALL 5 TELEPORT SYNC & D1 BUGFIX REGRESSION TESTS PASSED!');
+    // =========================================================================
+    // TEST 6: TPMESH Free-Tier Subrequest-Cap, Fail-Closed Validation, Atomic
+    //         In-Flight Nonce Lease, User-State Composite Indexes & O_EXCL Lock
+    // =========================================================================
+    {
+      const sqlite = new DatabaseSync(':memory:');
+      let d1Subrequests = 0;
+      const baseDb = createSqliteD1Shim(sqlite);
+      const db = {
+        prepare(sql: string) {
+          const orig = baseDb.prepare(sql);
+          const wrap = (st: ReturnType<typeof baseDb.prepare>) => ({
+            _sql: st._sql,
+            _params: st._params,
+            bind(...args: unknown[]) {
+              return wrap(st.bind(...args));
+            },
+            async first<T = Record<string, unknown>>() {
+              d1Subrequests += 1;
+              return st.first<T>();
+            },
+            async all<T = Record<string, unknown>>() {
+              d1Subrequests += 1;
+              return st.all<T>();
+            },
+            async run() {
+              d1Subrequests += 1;
+              return st.run();
+            },
+          });
+          return wrap(orig);
+        },
+        async batch(stmts: Array<{ _sql: string; _params: unknown[] }>) {
+          d1Subrequests += 1;
+          return baseDb.batch(stmts);
+        },
+        async exec(sql: string) {
+          d1Subrequests += 1;
+          return baseDb.exec(sql);
+        },
+      };
+
+      const adminKp = (await webcrypto.subtle.generateKey({ name: 'Ed25519' }, true, [
+        'sign',
+        'verify',
+      ])) as CryptoKeyPair;
+      const adminPubB64u = bytesToBase64Url(new Uint8Array(await webcrypto.subtle.exportKey('raw', adminKp.publicKey)));
+      const botToken = '777888:TEST_TPMESH_LIMIT_BOT';
+      const webhookSecret = 'test_webhook_secret_bugfix_06';
+      const env: Record<string, unknown> = {
+        DB: db,
+        BOT_TOKEN: botToken,
+        AUTH_BOT_TOKEN: botToken,
+        WEBHOOK_SECRET: webhookSecret,
+        USER_ID_PEPPER: 'test_bug6_pepper_0001',
+        SESSION_HMAC_SECRET: 'test_bug6_session_0001',
+        ADMIN_ED25519_PUBLIC_KEY: adminPubB64u,
+        ADMIN_IDS: '666000111',
+      };
+      const ctx = { waitUntil: (p: Promise<unknown>) => void p };
+
+      // Warm up schema once via /api/v1/auth/tma so subrequest count measures steady-state webhook
+      const warmInit = buildSignedInitData(botToken, '666000111', Math.floor(Date.now() / 1000), { query_id: 'b6' });
+      await worker.fetch(
+        new Request('https://teleport.example.test/api/v1/auth/tma', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ initData: warmInit }),
+        }),
+        env,
+        ctx
+      );
+
+      // 6a. Composite indexes on watch_progress & watchlist exist and are used by GET /api/user/state queries
+      const wpPlan = sqlite
+        .prepare(
+          `EXPLAIN QUERY PLAN
+           SELECT profile_id, media_id, season, episode, revision_id, key_version, encrypted_state_b64u, updated_at
+           FROM watch_progress
+           WHERE user_hash = ?1 AND profile_id = ?2 AND revision_id > ?3
+           ORDER BY revision_id ASC, media_id ASC, season ASC, episode ASC
+           LIMIT 251`
+        )
+        .all('uh_x', 'default', 0) as Array<{ detail?: string }>;
+      const wlPlan = sqlite
+        .prepare(
+          `EXPLAIN QUERY PLAN
+           SELECT profile_id, media_id, revision_id, key_version, is_deleted, encrypted_item_b64u, updated_at
+           FROM watchlist
+           WHERE user_hash = ?1 AND profile_id = ?2 AND revision_id > ?3
+           ORDER BY revision_id ASC, media_id ASC
+           LIMIT 251`
+        )
+        .all('uh_x', 'default', 0) as Array<{ detail?: string }>;
+      assert.ok(
+        wpPlan.some((r) => String(r.detail || '').includes('idx_watch_progress_user_rev')),
+        `Expected idx_watch_progress_user_rev in query plan, got ${JSON.stringify(wpPlan)}`
+      );
+      assert.ok(
+        wlPlan.some((r) => String(r.detail || '').includes('idx_watchlist_user_rev')),
+        `Expected idx_watchlist_user_rev in query plan, got ${JSON.stringify(wlPlan)}`
+      );
+
+      const appKey = deterministicBytes(0x91, 32);
+      const encDummy = await encryptGcmV2Envelope(JSON.stringify({ title: 'Mesh Film' }), appKey, 'aad', 1024);
+
+      const signMeshDoc = async (payloadObj: Record<string, unknown>, nonceOverride?: string) => {
+        const bytes = new TextEncoder().encode(JSON.stringify(payloadObj));
+        const sha = Buffer.from(await webcrypto.subtle.digest('SHA-256', bytes)).toString('hex');
+        const nonce = nonceOverride || bytesToBase64Url(webcrypto.getRandomValues(new Uint8Array(12)));
+        const ts = Math.floor(Date.now() / 1000);
+        const signing = `TPMESH1.901.${ts}.${nonce}.${sha}`;
+        const sig = bytesToBase64Url(
+          new Uint8Array(await webcrypto.subtle.sign('Ed25519', adminKp.privateKey, new TextEncoder().encode(signing)))
+        );
+        return { bytes, caption: `${signing}.${sig}`, nonce };
+      };
+
+      const sendDoc = async (updateId: number, fileId: string, caption: string, fileSize: number) =>
+        worker.fetch(
+          new Request('https://teleport.example.test/webhook', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'X-Telegram-Bot-Api-Secret-Token': webhookSecret,
+            },
+            body: JSON.stringify({
+              update_id: updateId,
+              message: {
+                message_id: updateId,
+                from: { id: 909, is_bot: true },
+                chat: { id: 909 },
+                caption,
+                document: { file_id: fileId, file_size: fileSize },
+              },
+            }),
+          }),
+          env,
+          ctx
+        );
+
+      const docStore = new Map<string, { bytes: Uint8Array; delayMs?: number }>();
+      globalThis.fetch = (async (input: RequestInfo | URL) => {
+        const u = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+        if (u.includes('/getFile')) {
+          const parsedUrl = new URL(u);
+          const fid = parsedUrl.searchParams.get('file_id') || '';
+          return new Response(
+            JSON.stringify({ ok: true, result: { file_id: fid, file_path: `documents/${fid}.bin` } }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+        const m = u.match(/documents\/([^/]+)\.bin/);
+        if (m && docStore.has(m[1])) {
+          const entry = docStore.get(m[1])!;
+          if (entry.delayMs) await new Promise((r) => setTimeout(r, entry.delayMs));
+          return new Response(Buffer.from(entry.bytes), { status: 200 });
+        }
+        throw new Error(`Unexpected fetch: ${u}`);
+      }) as typeof fetch;
+
+      // 6b. >600 rows MUST fail closed with TPMESH_ROW_LIMIT_EXCEEDED without burning the nonce
+      const tooManyRows = Array.from({ length: 601 }, (_, i) => ({
+        media_id: `m_${60000 + i}`,
+        tmdb_id: 60000 + i,
+        media_type: 'movie',
+        revision_id: 10 + i,
+        key_version: 1,
+        is_deleted: 1,
+        deleted_at: Date.now(),
+        encrypted_meta_b64u: '',
+        updated_at: Date.now(),
+      }));
+      const doc601 = await signMeshDoc({ head_revision: 700, catalog_rows: tooManyRows, sources_rows: [] });
+      docStore.set('mesh_601', { bytes: doc601.bytes });
+      const res601 = (await (await sendDoc(6001, 'mesh_601', doc601.caption, doc601.bytes.byteLength)).json()) as {
+        mesh_ingested: boolean;
+        ingest_reason: string;
+      };
+      assert.equal(res601.mesh_ingested, false);
+      assert.equal(res601.ingest_reason, 'TPMESH_ROW_LIMIT_EXCEEDED');
+      const nonce601Row = sqlite.prepare('SELECT nonce FROM admin_nonces WHERE nonce = ?').get(`tpmesh:${doc601.nonce}`);
+      assert.equal(nonce601Row, undefined, 'Failed >600 row TPMESH must release its in-flight nonce lease');
+
+      // 6c. Invalid row inside payload MUST fail closed (0 rows inserted, nonce NOT burned!)
+      const sharedNonce = bytesToBase64Url(webcrypto.getRandomValues(new Uint8Array(12)));
+      const badPayloadDoc = await signMeshDoc(
+        {
+          head_revision: 50,
+          catalog_rows: [
+            {
+              media_id: 'm_70001',
+              tmdb_id: 70001,
+              media_type: 'movie',
+              revision_id: 50,
+              key_version: 1,
+              is_deleted: 0,
+              deleted_at: 0,
+              encrypted_meta_b64u: encDummy,
+              updated_at: Date.now(),
+            },
+            {
+              media_id: 'BAD ID WITH SPACES!',
+              tmdb_id: 70002,
+              media_type: 'movie',
+              revision_id: 51,
+              key_version: 1,
+              is_deleted: 0,
+              deleted_at: 0,
+              encrypted_meta_b64u: encDummy,
+              updated_at: Date.now(),
+            },
+          ],
+          sources_rows: [],
+        },
+        sharedNonce
+      );
+      docStore.set('mesh_bad_row', { bytes: badPayloadDoc.bytes });
+      const resBadRow = (await (
+        await sendDoc(6002, 'mesh_bad_row', badPayloadDoc.caption, badPayloadDoc.bytes.byteLength)
+      ).json()) as { mesh_ingested: boolean; ingest_reason: string };
+      assert.equal(resBadRow.mesh_ingested, false);
+      assert.equal(resBadRow.ingest_reason, 'INVALID_CATALOG_ROW');
+      const partialRow = sqlite.prepare("SELECT media_id FROM media_catalog WHERE media_id = 'm_70001'").get();
+      assert.equal(partialRow, undefined, 'Invalid row in TPMESH must prevent partial inserts');
+      const releasedNonceRow = sqlite
+        .prepare('SELECT nonce FROM admin_nonces WHERE nonce = ?')
+        .get(`tpmesh:${sharedNonce}`);
+      assert.equal(releasedNonceRow, undefined, 'Invalid TPMESH row must NOT burn the nonce');
+
+      // 6d. Parallel concurrent webhook delivery of the SAME signed 220-row TPMESH envelope:
+      //     atomic in-flight nonce lease lets exactly ONE succeed, keeps D1 subrequests << 50!
+      const parallelRows = Array.from({ length: 220 }, (_, i) => ({
+        media_id: `m_${80000 + i}`,
+        tmdb_id: 80000 + i,
+        media_type: 'movie',
+        revision_id: 500 + i,
+        key_version: 1,
+        is_deleted: 1,
+        deleted_at: Date.now(),
+        encrypted_meta_b64u: '',
+        updated_at: Date.now(),
+      }));
+      const docParallel = await signMeshDoc(
+        { head_revision: 800, catalog_rows: parallelRows, sources_rows: [] },
+        sharedNonce
+      );
+      docStore.set('mesh_par', { bytes: docParallel.bytes, delayMs: 35 });
+
+      d1Subrequests = 0;
+      const [par1, par2] = await Promise.all([
+        sendDoc(6003, 'mesh_par', docParallel.caption, docParallel.bytes.byteLength),
+        sendDoc(6004, 'mesh_par', docParallel.caption, docParallel.bytes.byteLength),
+      ]);
+      const par1Text = await par1.text();
+      const par2Text = await par2.text();
+      const ingestedWins = [par1Text, par2Text].filter((t) => t.includes('"mesh_ingested":true')).length;
+      assert.equal(ingestedWins, 1, `Exactly 1 parallel webhook may ingest the same nonce, got ${ingestedWins}`);
+      assert.ok(
+        d1Subrequests <= 15,
+        `Multi-row INSERT TPMESH (220 rows) must stay far below 50 Cloudflare Free Tier subrequests, used ${d1Subrequests}`
+      );
+      const count80k = sqlite
+        .prepare("SELECT COUNT(*) AS c FROM media_catalog WHERE media_id LIKE 'm_80%'")
+        .get() as { c: number };
+      assert.equal(count80k.c, 220);
+      globalThis.fetch = origFetch;
+
+      // 6e. Cross-process O_EXCL upload lockfile: live-PID contention, release, stale-PID recovery & parent handoff
+      const lockDir = fs.mkdtempSync(path.join(tmpDir, 'upload-lock-'));
+      const lock1 = acquireUploadLock(lockDir, 'test-1');
+      assert.throws(() => acquireUploadLock(lockDir, 'test-2'), /UPLOAD_LOCK_HELD/);
+      // Parent -> child handoff succeeds when env vars match
+      process.env.TELEPORT_UPLOAD_LOCK_OWNER_PID = String(process.pid);
+      process.env.TELEPORT_UPLOAD_LOCK_TOKEN = lock1.token;
+      process.env.TELEPORT_UPLOAD_LOCK_PATH = lock1.lockPath;
+      try {
+        const inherited = acquireUploadLock(lockDir, 'child-step');
+        assert.equal(inherited.inherited, true);
+        inherited.release();
+        assert.equal(fs.existsSync(lock1.lockPath), true, 'Inherited child release must NOT remove parent lock');
+      } finally {
+        delete process.env.TELEPORT_UPLOAD_LOCK_OWNER_PID;
+        delete process.env.TELEPORT_UPLOAD_LOCK_TOKEN;
+        delete process.env.TELEPORT_UPLOAD_LOCK_PATH;
+      }
+      lock1.release();
+      assert.equal(fs.existsSync(lock1.lockPath), false, 'Parent release must unlink lockfile');
+
+      // Stale lockfile with dead PID must be recovered automatically
+      fs.writeFileSync(
+        lock1.lockPath,
+        JSON.stringify({ pid: 999999, token: 'dead', label: 'crashed', created_at: new Date().toISOString() }),
+        { mode: 0o600 }
+      );
+      const recovered = acquireUploadLock(lockDir, 'recovered');
+      assert.equal(recovered.inherited, false);
+      recovered.release();
+
+      console.log(
+        '[PASS] 6. TPMESH Free-Tier Subrequest-Cap, Fail-Closed Validation, Atomic Nonce-Lease, User-State Composite Indexes & O_EXCL Lock verified'
+      );
+    }
+
+    console.log('\nALL 6 TELEPORT SYNC & D1 BUGFIX REGRESSION TESTS PASSED!');
   } finally {
     globalThis.fetch = origFetch;
     (globalThis as Record<string, unknown>).indexedDB = origIdb;

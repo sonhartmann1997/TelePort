@@ -574,8 +574,8 @@ export function testWorkerAtomicCatalogBatchAndUserStateOcc(): void {
 
   // 3. Kollision 1: consistent user/state snapshot + atomic OCC + cross-isolate idempotency
   assert.ok(
-    coreSrc.includes('const [progressRes, watchlistRes] = await rawDb.batch(['),
-    'GET /api/user/state must read watch_progress and watchlist in one consistent D1 batch snapshot'
+    coreSrc.includes('const [progressRes, watchlistRes, headRevRes] = await rawDb.batch(['),
+    'GET /api/user/state must read watch_progress, watchlist and head_revision_id in one consistent D1 batch snapshot'
   );
   assert.ok(
     coreSrc.includes('INSERT INTO user_state_revisions (user_hash, profile_id, head_revision_id, updated_at)'),

@@ -3,7 +3,7 @@
 const s=Number,_=String,$=Boolean,I=Array.isArray,A=Date.now,c=memoryFallback,M=ensureD1Schema,O=trackStat,K=getRawD1Binding,j=countD1Subrequest,ee=scoreTelegramFileIdValidity,Xe=normalizeExportFileIdChannel,Ie=extractExportMessageIdFromFileId,Ue=extractEpisodeVersionLabel,Nt=buildEpisodeVersionsArray,ge=enrichStreamFileRowMeta,re=normalizeCompareString,Le=formatUserRowForClient,De=setCachedTmdb,Be=getCachedTmdb,Fe=getEntityFromD1,xe=saveEntityToD1,yt=deleteEntityFromD1,Lt=getMovieFromD1,Rt=saveMovieToD1,At=getSeriesFromD1,lt=saveSeriesToD1,bs=getSeasonFromD1,Ns=saveSeasonToD1,ct=getEpisodeFilesFromD1,It=getMovieFilesFromD1,St=parseAndNormalizeTelegramChannelInput,ut=releaseExpiredChannelIngestLocksInD1;
 const d1SchemaPromiseByDb=new WeakMap;let Ee=null,ke=0,Re=0;
 const pt="20261201_v8",D1_MOVIE_TTL_MS=720*60*60*1e3,D1_SEARCH_TTL_MS=10080*60*1e3,Ne=D1_MOVIE_TTL_MS,et=D1_SEARCH_TTL_MS;
-const TELEPORT_V1_SCHEMA_VERSION=1,TELEPORT_V1_SCHEMA_CHECKSUM="v1_16_2026_zk_source_allowlist";
+const TELEPORT_V1_SCHEMA_VERSION=1,TELEPORT_V1_SCHEMA_CHECKSUM="v1_17_2026_user_state_rev_idx";
 const TELEPORT_V1_DDL_STATEMENTS=[
   "PRAGMA foreign_keys = ON",
   "CREATE TABLE IF NOT EXISTS schema_migrations (version INTEGER PRIMARY KEY,name TEXT NOT NULL,applied_at INTEGER NOT NULL,checksum_sha256 TEXT NOT NULL)",
@@ -53,7 +53,9 @@ const TELEPORT_V1_DDL_STATEMENTS=[
   "CREATE INDEX IF NOT EXISTS idx_media_sources_revision ON media_sources (revision_id,media_id,season,episode,key_version,is_deleted)",
   "CREATE INDEX IF NOT EXISTS idx_user_devices_covering ON user_devices (user_hash,device_id,platform,last_seen_at)",
   "CREATE INDEX IF NOT EXISTS idx_watch_progress_media_user ON watch_progress (media_id,user_hash,profile_id,season,episode,revision_id,key_version)",
+  "CREATE INDEX IF NOT EXISTS idx_watch_progress_user_rev ON watch_progress (user_hash,profile_id,revision_id,media_id,season,episode)",
   "CREATE INDEX IF NOT EXISTS idx_watchlist_media_user ON watchlist (media_id,user_hash,profile_id,revision_id,key_version,is_deleted)",
+  "CREATE INDEX IF NOT EXISTS idx_watchlist_user_rev ON watchlist (user_hash,profile_id,revision_id,media_id)",
   "CREATE INDEX IF NOT EXISTS idx_user_state_idempotency_exp ON user_state_idempotency (expires_at ASC)",
   "CREATE INDEX IF NOT EXISTS idx_active_delivery_lru ON active_delivery_chunks (user_hash,device_id,last_used_at ASC)",
   "CREATE INDEX IF NOT EXISTS idx_active_delivery_source_dedup ON active_delivery_chunks (target_chat_hash,bot_username,source_channel_id,source_msg_id,created_at DESC)",

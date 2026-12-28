@@ -156,9 +156,104 @@ function parseArgs(argv) {
   return opts;
 }
 
-function run(cmd, args, cwd) {
-  const res = spawnSync(cmd, args, { cwd, stdio: 'inherit' });
+function run(cmd, args, cwd, extraEnv = null) {
+  const res = spawnSync(cmd, args, {
+    cwd,
+    stdio: 'inherit',
+    env: extraEnv ? { ...process.env, ...extraEnv } : process.env,
+  });
   return res.status ?? 1;
+}
+
+const UPLOAD_LOCK_FILENAME = '.teleport-upload.lock';
+
+function isPidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    if (err && err.code === 'EPERM') return true;
+    return false;
+  }
+}
+
+function acquireUploadLock(chunksDir, label = 'scheduled-catalog-upload') {
+  ensurePrivateDir0700(chunksDir, 'chunksDir');
+  const lockPath = path.resolve(chunksDir, UPLOAD_LOCK_FILENAME);
+  const token = crypto.randomBytes(16).toString('hex');
+  const flags =
+    fs.constants.O_WRONLY |
+    fs.constants.O_CREAT |
+    fs.constants.O_EXCL |
+    (fs.constants.O_NOFOLLOW ?? 0);
+
+  for (let attempt = 0; attempt < 2; attempt++) {
+    assertNotSymlinkOrForeignFile(lockPath, 'uploadLock');
+    let fd = null;
+    try {
+      fd = fs.openSync(lockPath, flags, 0o600);
+      const payload = `${JSON.stringify({
+        pid: process.pid,
+        token,
+        label,
+        startedAtMs: Date.now(),
+      })}\n`;
+      fs.writeFileSync(fd, payload, 'utf8');
+      fs.fchmodSync(fd, 0o600);
+      fs.closeSync(fd);
+      fd = null;
+      let released = false;
+      const release = () => {
+        if (released) return;
+        released = true;
+        try {
+          assertNotSymlinkOrForeignFile(lockPath, 'uploadLock');
+          const cur = JSON.parse(fs.readFileSync(lockPath, 'utf8'));
+          if (cur && cur.pid === process.pid && cur.token === token) {
+            fs.unlinkSync(lockPath);
+          }
+        } catch {}
+      };
+      return { lockPath, token, release };
+    } catch (err) {
+      if (fd !== null) {
+        try {
+          fs.closeSync(fd);
+        } catch {}
+      }
+      if (!err || err.code !== 'EEXIST') throw err;
+      let st;
+      try {
+        st = fs.lstatSync(lockPath);
+      } catch (statErr) {
+        if (statErr && statErr.code === 'ENOENT') continue;
+        throw statErr;
+      }
+      if (st.isSymbolicLink()) {
+        throw new Error(`PRIVATE_FILE_SYMLINK_FORBIDDEN (uploadLock): '${lockPath}' must not be a symlink`);
+      }
+      assertNotSymlinkOrForeignFile(lockPath, 'uploadLock');
+      let existing = null;
+      try {
+        existing = JSON.parse(fs.readFileSync(lockPath, 'utf8'));
+      } catch {}
+      const holderPid = Number(existing?.pid ?? 0);
+      if (holderPid > 0 && isPidAlive(holderPid)) {
+        throw new Error(
+          `UPLOAD_LOCK_HELD: Active upload process (pid=${holderPid}, label=${String(existing?.label || 'unknown')}) already holds '${lockPath}'`
+        );
+      }
+      if (holderPid <= 0 && Date.now() - st.mtimeMs < 5000) {
+        throw new Error(`UPLOAD_LOCK_HELD: Lockfile '${lockPath}' is being initialized by another process`);
+      }
+      // Stale lock from a dead process — reclaim cleanly and retry once
+      try {
+        fs.unlinkSync(lockPath);
+      } catch {}
+    }
+  }
+  throw new Error(`UPLOAD_LOCK_HELD: Failed to acquire exclusive lock '${lockPath}'`);
 }
 
 function stripAnsi(s) {
@@ -212,108 +307,150 @@ const ckptPath = path.join(opts.chunksDir, 'upload-checkpoint.json');
 const manifestPath = path.join(opts.chunksDir, 'manifest.json');
 const pendingStatePath = path.join(opts.chunksDir, 'pending-import-state.json');
 
-if (!(fs.existsSync(ckptPath) && fs.existsSync(manifestPath))) {
-  if (!opts.inputFile || !fs.existsSync(opts.inputFile)) {
-    console.error(`[scheduled-catalog-upload] Input file missing: ${opts.inputFile}`);
-    process.exit(1);
-  }
-  const { startRev, keyVersion } = fetchD1Head(opts.dbName, opts.repoDir);
-  const encArgs = [
-    'tsx',
-    'scripts/import-catalog-bulk.ts',
-    '--input',
-    opts.inputFile,
-    '--key-version',
-    String(keyVersion),
-    '--start-revision',
-    String(startRev),
-    '--out-dir',
-    opts.chunksDir,
-    '--app-key-file',
-    opts.appKeyFile,
-  ];
-  if (opts.deltaMode && opts.stateFile) {
-    encArgs.push('--state-file', opts.stateFile, '--pending-state-out', pendingStatePath);
-    if (opts.pruneMissing) encArgs.push('--prune-missing');
-  }
-  if (opts.packSeasons) encArgs.push('--pack-seasons');
-  if (opts.mapInvalidIds) encArgs.push('--map-invalid-ids');
-
-  const rcEnc = run('npx', encArgs, opts.repoDir);
-  if (rcEnc !== 0) process.exit(rcEnc);
-}
-
-if (!fs.existsSync(manifestPath)) {
-  console.log('[scheduled-catalog-upload] Nothing to upload (0 chunks).');
-  process.exit(0);
-}
+let uploadLock = null;
 try {
-  const manifestObj = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
-  if (!Array.isArray(manifestObj?.chunks) || manifestObj.chunks.length === 0) {
-    console.log('[scheduled-catalog-upload] Nothing to upload (manifest has 0 chunks).');
-    try {
-      if (fs.existsSync(ckptPath)) fs.unlinkSync(ckptPath);
-    } catch {}
-    process.exit(0);
-  }
+  uploadLock = acquireUploadLock(opts.chunksDir, 'scheduled-catalog-upload');
 } catch (err) {
-  console.error(`[scheduled-catalog-upload] Invalid manifest.json: ${err.message}`);
+  console.error(`[scheduled-catalog-upload] ${err instanceof Error ? err.message : String(err)}`);
   process.exit(1);
 }
 
-const upArgs = [
-  'tsx',
-  'scripts/upload-d1-bulk.ts',
-  '--db',
-  opts.dbName,
-  '--chunks-dir',
-  opts.chunksDir,
-  '--backup-dir',
-  opts.backupDir,
-];
-if (opts.maxDailyWrites > 0) {
-  upArgs.push('--max-daily-writes', String(opts.maxDailyWrites));
-}
-
-const rcUp = run('npx', upArgs, opts.repoDir);
-if (rcUp !== 0) process.exit(rcUp);
-
-// Cross-device safe atomic promotion (0700 dir, 0600 file, O_EXCL | O_NOFOLLOW)
-if (opts.deltaMode && opts.stateFile && fs.existsSync(pendingStatePath)) {
-  assertNotSymlinkOrForeignFile(pendingStatePath, 'pendingState');
-  const resolvedState = path.resolve(opts.stateFile);
-  ensurePrivateDir0700(path.dirname(resolvedState), 'stateFileDir');
-  assertNotSymlinkOrForeignFile(resolvedState, 'stateFile');
-  const payload = fs.readFileSync(pendingStatePath);
-  const tmpTarget = path.join(
-    path.dirname(resolvedState),
-    `.${path.basename(resolvedState)}.tmp.${process.pid}.${crypto.randomBytes(8).toString('hex')}`
-  );
-  const flags = fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | (fs.constants.O_NOFOLLOW ?? 0);
-  let fd = null;
+const onSignal = (sig) => {
   try {
-    fd = fs.openSync(tmpTarget, flags, 0o600);
-    fs.writeFileSync(fd, payload);
-    fs.fchmodSync(fd, 0o600);
-    fs.closeSync(fd);
-    fd = null;
-    fs.renameSync(tmpTarget, resolvedState);
-  } catch (err) {
-    if (fd !== null) {
-      try {
-        fs.closeSync(fd);
-      } catch {}
-    }
-    try {
-      fs.unlinkSync(tmpTarget);
-    } catch {}
-    throw err;
-  }
-  try {
-    fs.unlinkSync(pendingStatePath);
+    uploadLock?.release();
   } catch {}
-}
+  process.exit(sig === 'SIGINT' ? 130 : 143);
+};
+process.on('SIGINT', () => onSignal('SIGINT'));
+process.on('SIGTERM', () => onSignal('SIGTERM'));
+
+let exitCode = 0;
 try {
-  if (fs.existsSync(ckptPath)) fs.unlinkSync(ckptPath);
-} catch {}
-console.log('[scheduled-catalog-upload] Completed & verified successfully!');
+  if (!(fs.existsSync(ckptPath) && fs.existsSync(manifestPath))) {
+    if (!opts.inputFile || !fs.existsSync(opts.inputFile)) {
+      console.error(`[scheduled-catalog-upload] Input file missing: ${opts.inputFile}`);
+      exitCode = 1;
+    } else {
+      const { startRev, keyVersion } = fetchD1Head(opts.dbName, opts.repoDir);
+      const encArgs = [
+        'tsx',
+        'scripts/import-catalog-bulk.ts',
+        '--input',
+        opts.inputFile,
+        '--key-version',
+        String(keyVersion),
+        '--start-revision',
+        String(startRev),
+        '--out-dir',
+        opts.chunksDir,
+        '--app-key-file',
+        opts.appKeyFile,
+      ];
+      if (opts.deltaMode && opts.stateFile) {
+        encArgs.push('--state-file', opts.stateFile, '--pending-state-out', pendingStatePath);
+        if (opts.pruneMissing) encArgs.push('--prune-missing');
+      }
+      if (opts.packSeasons) encArgs.push('--pack-seasons');
+      if (opts.mapInvalidIds) encArgs.push('--map-invalid-ids');
+
+      const rcEnc = run('npx', encArgs, opts.repoDir);
+      if (rcEnc !== 0) exitCode = rcEnc;
+    }
+  }
+
+  if (exitCode === 0) {
+    if (!fs.existsSync(manifestPath)) {
+      console.log('[scheduled-catalog-upload] Nothing to upload (0 chunks).');
+    } else {
+      let hasChunks = false;
+      try {
+        const manifestObj = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+        if (!Array.isArray(manifestObj?.chunks) || manifestObj.chunks.length === 0) {
+          console.log('[scheduled-catalog-upload] Nothing to upload (manifest has 0 chunks).');
+          try {
+            if (fs.existsSync(ckptPath)) fs.unlinkSync(ckptPath);
+          } catch {}
+        } else {
+          hasChunks = true;
+        }
+      } catch (err) {
+        console.error(`[scheduled-catalog-upload] Invalid manifest.json: ${err.message}`);
+        exitCode = 1;
+      }
+
+      if (exitCode === 0 && hasChunks) {
+        const upArgs = [
+          'tsx',
+          'scripts/upload-d1-bulk.ts',
+          '--db',
+          opts.dbName,
+          '--chunks-dir',
+          opts.chunksDir,
+          '--backup-dir',
+          opts.backupDir,
+        ];
+        if (opts.maxDailyWrites > 0) {
+          upArgs.push('--max-daily-writes', String(opts.maxDailyWrites));
+        }
+
+        const rcUp = run('npx', upArgs, opts.repoDir, {
+          TELEPORT_UPLOAD_LOCK_OWNER_PID: String(process.pid),
+          TELEPORT_UPLOAD_LOCK_TOKEN: uploadLock.token,
+          TELEPORT_UPLOAD_LOCK_PATH: uploadLock.lockPath,
+        });
+        if (rcUp !== 0) {
+          exitCode = rcUp;
+        } else {
+          // Cross-device safe atomic promotion (0700 dir, 0600 file, O_EXCL | O_NOFOLLOW)
+          if (opts.deltaMode && opts.stateFile && fs.existsSync(pendingStatePath)) {
+            assertNotSymlinkOrForeignFile(pendingStatePath, 'pendingState');
+            const resolvedState = path.resolve(opts.stateFile);
+            ensurePrivateDir0700(path.dirname(resolvedState), 'stateFileDir');
+            assertNotSymlinkOrForeignFile(resolvedState, 'stateFile');
+            const payload = fs.readFileSync(pendingStatePath);
+            const tmpTarget = path.join(
+              path.dirname(resolvedState),
+              `.${path.basename(resolvedState)}.tmp.${process.pid}.${crypto.randomBytes(8).toString('hex')}`
+            );
+            const flags =
+              fs.constants.O_WRONLY |
+              fs.constants.O_CREAT |
+              fs.constants.O_EXCL |
+              (fs.constants.O_NOFOLLOW ?? 0);
+            let fd = null;
+            try {
+              fd = fs.openSync(tmpTarget, flags, 0o600);
+              fs.writeFileSync(fd, payload);
+              fs.fchmodSync(fd, 0o600);
+              fs.closeSync(fd);
+              fd = null;
+              fs.renameSync(tmpTarget, resolvedState);
+            } catch (err) {
+              if (fd !== null) {
+                try {
+                  fs.closeSync(fd);
+                } catch {}
+              }
+              try {
+                fs.unlinkSync(tmpTarget);
+              } catch {}
+              throw err;
+            }
+            try {
+              fs.unlinkSync(pendingStatePath);
+            } catch {}
+          }
+          try {
+            if (fs.existsSync(ckptPath)) fs.unlinkSync(ckptPath);
+          } catch {}
+          console.log('[scheduled-catalog-upload] Completed & verified successfully!');
+        }
+      }
+    }
+  }
+} finally {
+  uploadLock.release();
+}
+if (exitCode !== 0) {
+  process.exit(exitCode);
+}

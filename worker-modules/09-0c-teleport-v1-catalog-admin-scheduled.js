@@ -1278,9 +1278,9 @@
       boundWlRev = sinceRevision + 1;
     }
 
-    // Beide User-State-Tabellen in einem einzigen konsistenten D1-Batch-Snapshot mit Composite Keyset + LIMIT lesen
+    // Beide User-State-Tabellen + profilweite head_revision_id in einem einzigen konsistenten D1-Batch-Snapshot lesen
     if (typeof countD1Subrequest === "function") countD1Subrequest();
-    const [progressRes, watchlistRes] = await rawDb.batch([
+    const [progressRes, watchlistRes, headRevRes] = await rawDb.batch([
       rawDb
         .prepare(
           "SELECT profile_id, media_id, season, episode, revision_id, key_version, encrypted_state_b64u, updated_at FROM watch_progress WHERE user_hash = ?1 AND profile_id = ?2 AND ((revision_id > ?3) OR (revision_id = ?3 AND media_id > ?4) OR (revision_id = ?3 AND media_id = ?4 AND season > ?5) OR (revision_id = ?3 AND media_id = ?4 AND season = ?5 AND episode > ?6)) ORDER BY revision_id ASC, media_id ASC, season ASC, episode ASC LIMIT ?7"
@@ -1299,6 +1299,11 @@
           "SELECT profile_id, media_id, revision_id, key_version, is_deleted, encrypted_item_b64u, updated_at FROM watchlist WHERE user_hash = ?1 AND profile_id = ?2 AND ((revision_id > ?3) OR (revision_id = ?3 AND media_id > ?4)) ORDER BY revision_id ASC, media_id ASC LIMIT ?5"
         )
         .bind(caller.user_hash, profileId, boundWlRev, boundWlMediaId, queryLimit),
+      rawDb
+        .prepare(
+          "SELECT head_revision_id FROM user_state_revisions WHERE user_hash = ?1 AND profile_id = ?2 LIMIT 1"
+        )
+        .bind(caller.user_hash, profileId),
     ]);
 
     const allProgressRows = (progressRes?.results || []).map((r) => ({
@@ -1338,6 +1343,10 @@
     for (const r of watchlistRows) {
       if (r.revision_id > latestRevisionId) latestRevisionId = r.revision_id;
     }
+    const profileHeadRevisionId = Math.max(
+      latestRevisionId,
+      Number(headRevRes?.results?.[0]?.head_revision_id || 0)
+    );
 
     const lastProg = progressRows.length > 0 ? progressRows[progressRows.length - 1] : null;
     const lastWl = watchlistRows.length > 0 ? watchlistRows[watchlistRows.length - 1] : null;
@@ -1358,7 +1367,7 @@
         : null,
     };
 
-    const userStateEtag = `W/"tp1-us-${caller.db_epoch_id || "ep_default"}-${profileId}-${latestRevisionId}"`;
+    const userStateEtag = `W/"tp1-us-${caller.db_epoch_id || "ep_default"}-${profileId}-${profileHeadRevisionId}"`;
     const ifNoneMatch = String(request.headers.get("If-None-Match") || "").trim();
     const normIfNoneMatch = ifNoneMatch.replace(/^W\//, "");
     if (
@@ -1389,6 +1398,7 @@
         profile_id: profileId,
         db_epoch_id: caller.db_epoch_id,
         current_key_version: caller.current_key_version,
+        head_revision_id: profileHeadRevisionId,
         latest_revision_id: latestRevisionId,
         limit: effectiveLimit,
         has_more: hasMore,
@@ -2501,15 +2511,32 @@ async function tpV15VerifyTpMeshEnvelope(rawText, env, rawDb, options = {}) {
   const nowMs = Date.now();
   const deferNonceConsume = Boolean(options?.deferNonceConsume);
   if (deferNonceConsume) {
+    // Atomic in-flight lease prevents parallel webhook double-ingest races while allowing
+    // clean retries if download, SHA-256, validation, or D1 batch fails (or lease expires after 30s).
+    const claimBytes = new Uint8Array(12);
+    crypto.getRandomValues(claimBytes);
+    const claimTag = `tpmesh_inflight:${tpV1BytesToHex(claimBytes)}`;
+    const leaseUntilMs = nowMs + 30000;
     if (typeof countD1Subrequest === "function") countD1Subrequest();
-    const existingNonce = await rawDb
-      .prepare("SELECT 1 AS hit FROM admin_nonces WHERE nonce = ?1 LIMIT 1")
-      .bind(nonceKey)
-      .first();
-    if (existingNonce) {
+    const claimRes = await rawDb
+      .prepare(
+        "INSERT INTO admin_nonces (nonce, admin_user_hash, expires_at, created_at) VALUES (?1, ?2, ?3, ?4) ON CONFLICT(nonce) DO UPDATE SET admin_user_hash = excluded.admin_user_hash, expires_at = excluded.expires_at, created_at = excluded.created_at WHERE admin_nonces.admin_user_hash LIKE 'tpmesh_inflight:%' AND admin_nonces.expires_at <= ?4"
+      )
+      .bind(nonceKey, claimTag, leaseUntilMs, nowMs)
+      .run();
+    const claimedChanges = Number(claimRes?.meta?.changes ?? 0);
+    if (claimedChanges !== 1) {
       return { ok: false, error: "TPMESH_NONCE_REPLAYED" };
     }
-    return { ok: true, seq, ts_sec: tsSec, sha256: shaHex, nonce_key: nonceKey, nonce_deferred: true };
+    return {
+      ok: true,
+      seq,
+      ts_sec: tsSec,
+      sha256: shaHex,
+      nonce_key: nonceKey,
+      nonce_deferred: true,
+      nonce_claim_tag: claimTag,
+    };
   }
   try {
     if (typeof countD1Subrequest === "function") countD1Subrequest();
@@ -2598,152 +2625,270 @@ async function tpV15SelectHealthyDeliveryBot(rawDb, channelId, excludeBotUsernam
 }
 
 async function tpV15IngestTpMeshDocument(env, rawDb, docObj, meshMeta) {
-  const fileId = String(docObj?.file_id || "").trim();
-  const declaredSize = Number(docObj?.file_size || 0);
-  if (!fileId || (declaredSize > 0 && declaredSize > 131072)) {
-    return { ingested: false, reason: "INVALID_DOCUMENT_SIZE_OR_ID" };
-  }
-  const botToken = String(env?.BOT_TOKEN || env?.TELEGRAM_BOT_TOKEN || "").trim();
-  if (!botToken) {
-    return { ingested: false, reason: "BOT_TOKEN_MISSING" };
-  }
-  const gfRes = await fetch(
-    `https://api.telegram.org/bot${botToken}/getFile?file_id=${encodeURIComponent(fileId)}`,
-    { method: "GET" }
-  );
-  const gfData = await gfRes.json().catch(() => null);
-  const filePath = String(gfData?.result?.file_path || "").trim();
-  if (!gfRes.ok || !gfData?.ok || !filePath) {
-    return { ingested: false, reason: "GET_FILE_FAILED" };
-  }
-  const dlRes = await fetch(`https://api.telegram.org/file/bot${botToken}/${filePath}`, {
-    method: "GET",
-  });
-  if (!dlRes.ok) {
-    return { ingested: false, reason: `DOWNLOAD_HTTP_${dlRes.status}` };
-  }
-  const rawBytes = new Uint8Array(await dlRes.arrayBuffer());
-  if (rawBytes.byteLength === 0 || rawBytes.byteLength > 131072) {
-    return { ingested: false, reason: "PAYLOAD_SIZE_OUT_OF_RANGE" };
-  }
-  const actualShaHex = tpV1BytesToHex(
-    new Uint8Array(await crypto.subtle.digest("SHA-256", rawBytes))
-  );
-  if (!tpV1TimingSafeEqualStr(actualShaHex, String(meshMeta?.sha256 || "").toLowerCase())) {
-    return { ingested: false, reason: "SHA256_MISMATCH" };
-  }
-
-  let parsed = null;
+  let nonceCommitted = false;
   try {
-    parsed = JSON.parse(new TextDecoder().decode(rawBytes));
-  } catch {
-    return { ingested: false, reason: "INVALID_JSON_PAYLOAD" };
-  }
-  if (!parsed || typeof parsed !== "object") {
-    return { ingested: false, reason: "INVALID_PAYLOAD_OBJECT" };
-  }
-
-  const now = Date.now();
-  const stmts = [];
-  let maxRev = Math.max(0, Math.floor(Number(parsed.head_revision || 0) || 0));
-
-  const rawCatRows = Array.isArray(parsed.catalog_rows) ? parsed.catalog_rows : [];
-  const rawSrcRows = Array.isArray(parsed.sources_rows) ? parsed.sources_rows : [];
-  // Fail-Closed statt stiller Zeilen-Abschneidung: keine Daten still verwerfen!
-  const TP_V15_TPMESH_MAX_TOTAL_ROWS = 2000;
-  if (rawCatRows.length + rawSrcRows.length > TP_V15_TPMESH_MAX_TOTAL_ROWS) {
-    return {
-      ingested: false,
-      reason: "TPMESH_ROW_LIMIT_EXCEEDED",
-      total_rows: rawCatRows.length + rawSrcRows.length,
-      max_rows: TP_V15_TPMESH_MAX_TOTAL_ROWS,
-    };
-  }
-
-  for (const row of rawCatRows) {
-    const mediaId = String(row?.media_id || "").trim();
-    const tmdbId = Math.floor(Number(row?.tmdb_id || 0) || 0);
-    const mediaType = String(row?.media_type || "").trim();
-    const revId = Math.floor(Number(row?.revision_id || 0) || 0);
-    const keyVer = Math.floor(Number(row?.key_version || 1) || 1);
-    const isDel = Number(row?.is_deleted ? 1 : 0);
-    const delAt = Math.floor(Number(row?.deleted_at || 0) || 0);
-    const encMeta = String(row?.encrypted_meta_b64u || "").trim();
-    const updAt = Math.floor(Number(row?.updated_at || now) || now);
-    if (!tpV1IsValidSafeId(mediaId) || tmdbId <= 0 || (mediaType !== "movie" && mediaType !== "tv") || revId <= 0) {
-      continue;
+    const fileId = String(docObj?.file_id || "").trim();
+    const declaredSize = Number(docObj?.file_size || 0);
+    if (!fileId || (declaredSize > 0 && declaredSize > 131072)) {
+      return { ingested: false, reason: "INVALID_DOCUMENT_SIZE_OR_ID" };
     }
-    if (!isDel && (typeof tpV14IsValidGcmEnvelopeB64u !== "function" || !tpV14IsValidGcmEnvelopeB64u(encMeta, 1024, false))) {
-      continue;
+    const botToken = String(env?.BOT_TOKEN || env?.TELEGRAM_BOT_TOKEN || "").trim();
+    if (!botToken) {
+      return { ingested: false, reason: "BOT_TOKEN_MISSING" };
     }
-    if (revId > maxRev) maxRev = revId;
-    stmts.push(
-      rawDb
-        .prepare(
-          "INSERT INTO media_catalog (media_id, tmdb_id, media_type, revision_id, key_version, is_deleted, deleted_at, encrypted_meta_b64u, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9) ON CONFLICT(media_id) DO UPDATE SET tmdb_id = excluded.tmdb_id, media_type = excluded.media_type, revision_id = excluded.revision_id, key_version = excluded.key_version, is_deleted = excluded.is_deleted, deleted_at = excluded.deleted_at, encrypted_meta_b64u = excluded.encrypted_meta_b64u, updated_at = excluded.updated_at WHERE excluded.revision_id >= media_catalog.revision_id ON CONFLICT(tmdb_id, media_type) DO UPDATE SET media_id = excluded.media_id, revision_id = excluded.revision_id, key_version = excluded.key_version, is_deleted = excluded.is_deleted, deleted_at = excluded.deleted_at, encrypted_meta_b64u = excluded.encrypted_meta_b64u, updated_at = excluded.updated_at WHERE excluded.revision_id >= media_catalog.revision_id"
-        )
-        .bind(mediaId, tmdbId, mediaType, revId, keyVer, isDel, delAt, encMeta, updAt)
+    const gfRes = await fetch(
+      `https://api.telegram.org/bot${botToken}/getFile?file_id=${encodeURIComponent(fileId)}`,
+      { method: "GET" }
     );
-  }
-
-  for (const row of rawSrcRows) {
-    const mediaId = String(row?.media_id || "").trim();
-    const tmdbId = Math.floor(Number(row?.tmdb_id || 0) || 0);
-    const season = Math.max(0, Math.floor(Number(row?.season || 0) || 0));
-    const episode = Math.max(0, Math.floor(Number(row?.episode || 0) || 0));
-    const revId = Math.floor(Number(row?.revision_id || 0) || 0);
-    const keyVer = Math.floor(Number(row?.key_version || 1) || 1);
-    const isDel = Number(row?.is_deleted ? 1 : 0);
-    const delAt = Math.floor(Number(row?.deleted_at || 0) || 0);
-    const encSources = String(row?.encrypted_sources_b64u || "").trim();
-    const updAt = Math.floor(Number(row?.updated_at || now) || now);
-    if (!tpV1IsValidSafeId(mediaId) || tmdbId <= 0 || revId <= 0) {
-      continue;
+    const gfData = await gfRes.json().catch(() => null);
+    const filePath = String(gfData?.result?.file_path || "").trim();
+    if (!gfRes.ok || !gfData?.ok || !filePath) {
+      return { ingested: false, reason: "GET_FILE_FAILED" };
     }
-    if (!isDel && (typeof tpV14IsValidGcmEnvelopeB64u !== "function" || !tpV14IsValidGcmEnvelopeB64u(encSources, 1024, false))) {
-      continue;
+    const dlRes = await fetch(`https://api.telegram.org/file/bot${botToken}/${filePath}`, {
+      method: "GET",
+    });
+    if (!dlRes.ok) {
+      return { ingested: false, reason: `DOWNLOAD_HTTP_${dlRes.status}` };
     }
-    if (revId > maxRev) maxRev = revId;
-    stmts.push(
-      rawDb
-        .prepare(
-          "INSERT INTO media_sources (media_id, tmdb_id, season, episode, revision_id, key_version, is_deleted, deleted_at, encrypted_sources_b64u, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10) ON CONFLICT(media_id, season, episode) DO UPDATE SET tmdb_id = excluded.tmdb_id, revision_id = excluded.revision_id, key_version = excluded.key_version, is_deleted = excluded.is_deleted, deleted_at = excluded.deleted_at, encrypted_sources_b64u = excluded.encrypted_sources_b64u, updated_at = excluded.updated_at WHERE excluded.revision_id >= media_sources.revision_id"
-        )
-        .bind(mediaId, tmdbId, season, episode, revId, keyVer, isDel, delAt, encSources, updAt)
+    const rawBytes = new Uint8Array(await dlRes.arrayBuffer());
+    if (rawBytes.byteLength === 0 || rawBytes.byteLength > 131072) {
+      return { ingested: false, reason: "PAYLOAD_SIZE_OUT_OF_RANGE" };
+    }
+    const actualShaHex = tpV1BytesToHex(
+      new Uint8Array(await crypto.subtle.digest("SHA-256", rawBytes))
     );
-  }
+    if (!tpV1TimingSafeEqualStr(actualShaHex, String(meshMeta?.sha256 || "").toLowerCase())) {
+      return { ingested: false, reason: "SHA256_MISMATCH" };
+    }
 
-  if (maxRev > 0) {
-    stmts.push(
-      rawDb
-        .prepare("UPDATE system_meta SET catalog_revision_id = MAX(catalog_revision_id, ?1), updated_at = ?2 WHERE id = 1")
-        .bind(maxRev, now)
-    );
-  }
-
-  if (stmts.length > 0) {
-    await d1BatchChunked(rawDb, stmts);
-  }
-  // Nonce erst NACH erfolgreichem Batch verbrauchen, damit fehlgeschlagene Downloads/Batches sauber wiederholbar bleiben.
-  if (meshMeta?.nonce_deferred && meshMeta?.nonce_key) {
-    const consumeNow = Date.now();
+    let parsed = null;
     try {
-      if (typeof countD1Subrequest === "function") countD1Subrequest();
-      await rawDb
-        .prepare(
-          "INSERT INTO admin_nonces (nonce, admin_user_hash, expires_at, created_at) VALUES (?1, 'tpmesh', ?2, ?3)"
-        )
-        .bind(String(meshMeta.nonce_key), consumeNow + 180000, consumeNow)
-        .run();
-    } catch (err) {
-      if (tpV1IsD1DailyWriteLimitError(err)) throw err;
-      if (tpV1IsD1UniqueConstraintError(err)) {
-        return { ingested: false, reason: "TPMESH_NONCE_REPLAYED" };
+      parsed = JSON.parse(new TextDecoder().decode(rawBytes));
+    } catch {
+      return { ingested: false, reason: "INVALID_JSON_PAYLOAD" };
+    }
+    if (!parsed || typeof parsed !== "object") {
+      return { ingested: false, reason: "INVALID_PAYLOAD_OBJECT" };
+    }
+    if (
+      (parsed.catalog_rows !== undefined && !Array.isArray(parsed.catalog_rows)) ||
+      (parsed.sources_rows !== undefined && !Array.isArray(parsed.sources_rows))
+    ) {
+      return { ingested: false, reason: "INVALID_ROWS_ARRAY" };
+    }
+
+    const now = Date.now();
+    let maxRev = Math.max(0, Math.floor(Number(parsed.head_revision || 0) || 0));
+
+    const rawCatRows = Array.isArray(parsed.catalog_rows) ? parsed.catalog_rows : [];
+    const rawSrcRows = Array.isArray(parsed.sources_rows) ? parsed.sources_rows : [];
+    // Cloudflare Free Tier <= 50 subrequests/request:
+    // Cap total rows at 600 and pack multi-row INSERTs under D1's 100-param / 80KB-SQL limits (~2 D1 batches max).
+    const TP_V15_TPMESH_MAX_TOTAL_ROWS = 600;
+    if (rawCatRows.length + rawSrcRows.length > TP_V15_TPMESH_MAX_TOTAL_ROWS) {
+      return {
+        ingested: false,
+        reason: "TPMESH_ROW_LIMIT_EXCEEDED",
+        total_rows: rawCatRows.length + rawSrcRows.length,
+        max_rows: TP_V15_TPMESH_MAX_TOTAL_ROWS,
+      };
+    }
+
+    // Strict fail-closed validation of ALL rows BEFORE any D1 write or nonce commit (no silent `continue` skips!)
+    const validCatRows = [];
+    for (let i = 0; i < rawCatRows.length; i++) {
+      const row = rawCatRows[i];
+      if (!row || typeof row !== "object") {
+        return { ingested: false, reason: "INVALID_CATALOG_ROW", row_index: i };
       }
-      throw err;
+      const mediaId = String(row.media_id || "").trim();
+      const tmdbId = Math.floor(Number(row.tmdb_id || 0) || 0);
+      const mediaType = String(row.media_type || "").trim();
+      const revId = Math.floor(Number(row.revision_id || 0) || 0);
+      const keyVer = Math.floor(Number(row.key_version || 1) || 1);
+      const isDel = Number(row.is_deleted ? 1 : 0);
+      const delAt = Math.floor(Number(row.deleted_at || 0) || 0);
+      const encMeta = String(row.encrypted_meta_b64u || "").trim();
+      const updAt = Math.floor(Number(row.updated_at || now) || now);
+      if (
+        !tpV1IsValidSafeId(mediaId) ||
+        tmdbId <= 0 ||
+        (mediaType !== "movie" && mediaType !== "tv") ||
+        revId <= 0 ||
+        keyVer < 1
+      ) {
+        return { ingested: false, reason: "INVALID_CATALOG_ROW", row_index: i };
+      }
+      if (
+        !isDel &&
+        (typeof tpV14IsValidGcmEnvelopeB64u !== "function" ||
+          !tpV14IsValidGcmEnvelopeB64u(encMeta, 1024, false))
+      ) {
+        return { ingested: false, reason: "INVALID_CATALOG_ROW", row_index: i };
+      }
+      if (revId > maxRev) maxRev = revId;
+      validCatRows.push([mediaId, tmdbId, mediaType, revId, keyVer, isDel, delAt, encMeta, updAt]);
+    }
+
+    const validSrcRows = [];
+    for (let i = 0; i < rawSrcRows.length; i++) {
+      const row = rawSrcRows[i];
+      if (!row || typeof row !== "object") {
+        return { ingested: false, reason: "INVALID_SOURCE_ROW", row_index: i };
+      }
+      const mediaId = String(row.media_id || "").trim();
+      const tmdbId = Math.floor(Number(row.tmdb_id || 0) || 0);
+      const season = Math.max(0, Math.floor(Number(row.season || 0) || 0));
+      const episode = Math.max(0, Math.floor(Number(row.episode || 0) || 0));
+      const revId = Math.floor(Number(row.revision_id || 0) || 0);
+      const keyVer = Math.floor(Number(row.key_version || 1) || 1);
+      const isDel = Number(row.is_deleted ? 1 : 0);
+      const delAt = Math.floor(Number(row.deleted_at || 0) || 0);
+      const encSources = String(row.encrypted_sources_b64u || "").trim();
+      const updAt = Math.floor(Number(row.updated_at || now) || now);
+      if (!tpV1IsValidSafeId(mediaId) || tmdbId <= 0 || revId <= 0 || keyVer < 1) {
+        return { ingested: false, reason: "INVALID_SOURCE_ROW", row_index: i };
+      }
+      if (
+        !isDel &&
+        (typeof tpV14IsValidGcmEnvelopeB64u !== "function" ||
+          !tpV14IsValidGcmEnvelopeB64u(encSources, 1024, false))
+      ) {
+        return { ingested: false, reason: "INVALID_SOURCE_ROW", row_index: i };
+      }
+      if (revId > maxRev) maxRev = revId;
+      validSrcRows.push([
+        mediaId,
+        tmdbId,
+        season,
+        episode,
+        revId,
+        keyVer,
+        isDel,
+        delAt,
+        encSources,
+        updAt,
+      ]);
+    }
+
+    const stmts = [];
+    // Multi-row INSERT for media_catalog: 9 cols * 10 rows = 90 params (<= D1 100-param limit)
+    const CAT_ROWS_PER_STMT = 10;
+    for (let i = 0; i < validCatRows.length; i += CAT_ROWS_PER_STMT) {
+      const slice = validCatRows.slice(i, i + CAT_ROWS_PER_STMT);
+      const placeholders = [];
+      const bindings = [];
+      for (let r = 0; r < slice.length; r++) {
+        const base = r * 9;
+        placeholders.push(
+          `(?${base + 1}, ?${base + 2}, ?${base + 3}, ?${base + 4}, ?${base + 5}, ?${base + 6}, ?${base + 7}, ?${base + 8}, ?${base + 9})`
+        );
+        bindings.push(...slice[r]);
+      }
+      stmts.push(
+        rawDb
+          .prepare(
+            `INSERT INTO media_catalog (media_id, tmdb_id, media_type, revision_id, key_version, is_deleted, deleted_at, encrypted_meta_b64u, updated_at) VALUES ${placeholders.join(", ")} ON CONFLICT(media_id) DO UPDATE SET tmdb_id = excluded.tmdb_id, media_type = excluded.media_type, revision_id = excluded.revision_id, key_version = excluded.key_version, is_deleted = excluded.is_deleted, deleted_at = excluded.deleted_at, encrypted_meta_b64u = excluded.encrypted_meta_b64u, updated_at = excluded.updated_at WHERE excluded.revision_id >= media_catalog.revision_id ON CONFLICT(tmdb_id, media_type) DO UPDATE SET media_id = excluded.media_id, revision_id = excluded.revision_id, key_version = excluded.key_version, is_deleted = excluded.is_deleted, deleted_at = excluded.deleted_at, encrypted_meta_b64u = excluded.encrypted_meta_b64u, updated_at = excluded.updated_at WHERE excluded.revision_id >= media_catalog.revision_id`
+          )
+          .bind(...bindings)
+      );
+    }
+
+    // Multi-row INSERT for media_sources: 10 cols * 9 rows = 90 params (<= D1 100-param limit)
+    const SRC_ROWS_PER_STMT = 9;
+    for (let i = 0; i < validSrcRows.length; i += SRC_ROWS_PER_STMT) {
+      const slice = validSrcRows.slice(i, i + SRC_ROWS_PER_STMT);
+      const placeholders = [];
+      const bindings = [];
+      for (let r = 0; r < slice.length; r++) {
+        const base = r * 10;
+        placeholders.push(
+          `(?${base + 1}, ?${base + 2}, ?${base + 3}, ?${base + 4}, ?${base + 5}, ?${base + 6}, ?${base + 7}, ?${base + 8}, ?${base + 9}, ?${base + 10})`
+        );
+        bindings.push(...slice[r]);
+      }
+      stmts.push(
+        rawDb
+          .prepare(
+            `INSERT INTO media_sources (media_id, tmdb_id, season, episode, revision_id, key_version, is_deleted, deleted_at, encrypted_sources_b64u, updated_at) VALUES ${placeholders.join(", ")} ON CONFLICT(media_id, season, episode) DO UPDATE SET tmdb_id = excluded.tmdb_id, revision_id = excluded.revision_id, key_version = excluded.key_version, is_deleted = excluded.is_deleted, deleted_at = excluded.deleted_at, encrypted_sources_b64u = excluded.encrypted_sources_b64u, updated_at = excluded.updated_at WHERE excluded.revision_id >= media_sources.revision_id`
+          )
+          .bind(...bindings)
+      );
+    }
+
+    if (maxRev > 0) {
+      stmts.push(
+        rawDb
+          .prepare(
+            "UPDATE system_meta SET catalog_revision_id = MAX(catalog_revision_id, ?1), updated_at = ?2 WHERE id = 1"
+          )
+          .bind(maxRev, now)
+      );
+    }
+
+    const hasClaimLease = Boolean(
+      meshMeta?.nonce_deferred && meshMeta?.nonce_key && meshMeta?.nonce_claim_tag
+    );
+    const hasLegacyDeferredNonce = Boolean(
+      meshMeta?.nonce_deferred && meshMeta?.nonce_key && !meshMeta?.nonce_claim_tag
+    );
+    if (hasClaimLease) {
+      const consumeNow = Date.now();
+      stmts.push(
+        rawDb
+          .prepare(
+            "UPDATE admin_nonces SET admin_user_hash = 'tpmesh', expires_at = ?2 WHERE nonce = ?1 AND admin_user_hash = ?3"
+          )
+          .bind(String(meshMeta.nonce_key), consumeNow + 180000, String(meshMeta.nonce_claim_tag))
+      );
+    } else if (hasLegacyDeferredNonce) {
+      const consumeNow = Date.now();
+      stmts.push(
+        rawDb
+          .prepare(
+            "INSERT INTO admin_nonces (nonce, admin_user_hash, expires_at, created_at) VALUES (?1, 'tpmesh', ?2, ?3)"
+          )
+          .bind(String(meshMeta.nonce_key), consumeNow + 180000, consumeNow)
+      );
+    }
+
+    if (stmts.length > 0) {
+      try {
+        const batchResults = await d1BatchChunked(rawDb, stmts);
+        if (hasClaimLease) {
+          const nonceRes = batchResults[batchResults.length - 1];
+          if (Number(nonceRes?.meta?.changes ?? 0) !== 1) {
+            return { ingested: false, reason: "TPMESH_NONCE_REPLAYED" };
+          }
+        }
+      } catch (err) {
+        if (tpV1IsD1DailyWriteLimitError(err)) throw err;
+        if (hasLegacyDeferredNonce && tpV1IsD1UniqueConstraintError(err)) {
+          return { ingested: false, reason: "TPMESH_NONCE_REPLAYED" };
+        }
+        throw err;
+      }
+    }
+    nonceCommitted = true;
+    return {
+      ingested: true,
+      reason: "OK",
+      applied: validCatRows.length + validSrcRows.length,
+      statements: stmts.length,
+      max_revision: maxRev,
+    };
+  } finally {
+    if (!nonceCommitted && meshMeta?.nonce_deferred && meshMeta?.nonce_key && meshMeta?.nonce_claim_tag) {
+      try {
+        if (typeof countD1Subrequest === "function") countD1Subrequest();
+        await rawDb
+          .prepare("DELETE FROM admin_nonces WHERE nonce = ?1 AND admin_user_hash = ?2")
+          .bind(String(meshMeta.nonce_key), String(meshMeta.nonce_claim_tag))
+          .run();
+      } catch (_releaseErr) {}
     }
   }
-  return { ingested: true, reason: "OK", applied: stmts.length, max_revision: maxRev };
 }
 
 async function tpV15RunSelfHealReplicationStep(rawDb, env, options = {}) {

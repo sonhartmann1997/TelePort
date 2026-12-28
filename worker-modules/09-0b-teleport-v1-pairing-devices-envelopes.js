@@ -2202,6 +2202,24 @@
         const hasSchema1 = Number(rawManifest.schema) === 1;
         const hasVersion1 = Number(rawManifest.version) === 1;
         const keyVersion = Number(rawManifest.key_version);
+        const hasSnapRev =
+          rawManifest.snapshot_rev !== undefined && rawManifest.snapshot_rev !== null;
+        const hasSnapRevId =
+          rawManifest.snapshot_revision_id !== undefined &&
+          rawManifest.snapshot_revision_id !== null;
+        if (
+          hasSnapRev &&
+          hasSnapRevId &&
+          Number(rawManifest.snapshot_rev) !== Number(rawManifest.snapshot_revision_id)
+        ) {
+          return tpV1JsonResponse(
+            request,
+            url,
+            env,
+            { ok: false, error: "INVALID_SNAPSHOT_MANIFEST_FIELDS" },
+            400
+          );
+        }
         const snapshotRevisionId = Number(
           rawManifest.snapshot_rev ?? rawManifest.snapshot_revision_id
         );
@@ -2214,10 +2232,32 @@
         const dbEpochId = String(rawManifest.db_epoch_id || "").trim();
         const chunkPrefix = String(rawManifest.chunk_prefix || "").trim();
         const adminSigB64u = String(rawManifest.admin_sig_b64u || "").trim();
+        if (
+          (rawManifest.chunks !== undefined && !Array.isArray(rawManifest.chunks)) ||
+          (rawManifest.parts !== undefined && !Array.isArray(rawManifest.parts))
+        ) {
+          return tpV1JsonResponse(
+            request,
+            url,
+            env,
+            { ok: false, error: "INVALID_SNAPSHOT_MANIFEST_FIELDS" },
+            400
+          );
+        }
         const rawChunks = Array.isArray(rawManifest.chunks) ? rawManifest.chunks : [];
         const rawParts = Array.isArray(rawManifest.parts) ? rawManifest.parts : [];
         const entries = rawChunks.length > 0 ? rawChunks : rawParts;
         const envelopeVer = String(rawManifest.envelope_version || "0x02");
+
+        if (!adminSigB64u) {
+          return tpV1JsonResponse(
+            request,
+            url,
+            env,
+            { ok: false, error: "SNAPSHOT_MANIFEST_SIGNATURE_REQUIRED" },
+            400
+          );
+        }
 
         if (
           (!hasSchema1 && !hasVersion1) ||
@@ -2230,8 +2270,8 @@
           (hasCreatedAtMs && (!Number.isSafeInteger(createdAtMs) || createdAtMs < 0)) ||
           dbEpochId.length > 128 ||
           /[\x00-\x1f\x7f]/.test(dbEpochId) ||
-          (chunkPrefix && !/^s\/[0-9a-f]{32}\/$/.test(chunkPrefix)) ||
-          (adminSigB64u && !/^[A-Za-z0-9_-]{86}$/.test(adminSigB64u)) ||
+          !/^s\/[0-9a-f]{32}\/$/.test(chunkPrefix) ||
+          !/^[A-Za-z0-9_-]{86}$/.test(adminSigB64u) ||
           entries.length === 0 ||
           entries.length > 100
         ) {
@@ -2256,11 +2296,7 @@
           if (raw.byteLength !== 32) return "";
           return tpV1BytesToHex(raw);
         };
-
-        const seenFiles = new Set();
-        const cleanChunks = [];
-        const cleanParts = [];
-        for (const entry of entries) {
+        const parsePartEntry = (entry) => {
           const f = String(entry?.file || "").trim();
           const rawShaHex = String(entry?.sha256 || "").trim().toLowerCase();
           const rawShaB64u = String(entry?.sha256_b64u || "").trim();
@@ -2270,25 +2306,28 @@
           const hasB64u = /^[A-Za-z0-9_-]{43}$/.test(rawShaB64u);
           if (
             !SNAP_PART_RE.test(f) ||
-            seenFiles.has(f) ||
             (!hasHex && !hasB64u) ||
             !Number.isSafeInteger(bytes) ||
-            bytes < 0 ||
+            bytes <= 0 ||
             !Number.isSafeInteger(itemCount) ||
             itemCount < 0
           ) {
-            return tpV1JsonResponse(
-              request,
-              url,
-              env,
-              { ok: false, error: "INVALID_SNAPSHOT_MANIFEST_PART" },
-              400
-            );
+            return null;
           }
-          seenFiles.add(f);
           const shaHex = hasHex ? rawShaHex : b64uToHex(rawShaB64u);
           const shaB64u = hasB64u ? rawShaB64u : hexToB64u(rawShaHex);
-          if (!shaHex || !shaB64u) {
+          if (!shaHex || !shaB64u || hexToB64u(shaHex) !== shaB64u) {
+            return null;
+          }
+          return { file: f, sha256: shaHex, sha256_b64u: shaB64u, bytes, item_count: itemCount };
+        };
+
+        const seenFiles = new Set();
+        const cleanChunks = [];
+        const cleanParts = [];
+        for (const entry of entries) {
+          const parsedEntry = parsePartEntry(entry);
+          if (!parsedEntry || seenFiles.has(parsedEntry.file)) {
             return tpV1JsonResponse(
               request,
               url,
@@ -2297,19 +2336,104 @@
               400
             );
           }
-          cleanChunks.push({ file: f, sha256_b64u: shaB64u, bytes, count: itemCount });
+          seenFiles.add(parsedEntry.file);
+          cleanChunks.push({
+            file: parsedEntry.file,
+            sha256_b64u: parsedEntry.sha256_b64u,
+            bytes: parsedEntry.bytes,
+            count: parsedEntry.item_count,
+          });
           cleanParts.push({
-            file: f,
-            sha256: shaHex,
-            sha256_b64u: shaB64u,
-            bytes,
-            item_count: itemCount,
+            file: parsedEntry.file,
+            sha256: parsedEntry.sha256,
+            sha256_b64u: parsedEntry.sha256_b64u,
+            bytes: parsedEntry.bytes,
+            item_count: parsedEntry.item_count,
           });
         }
 
-        // If admin_sig_b64u is provided, verify canonical Ed25519 signature (bit-identical to verifyR2SnapshotManifest)
-        if (adminSigB64u) {
-          if (!chunkPrefix || cleanChunks.some((c) => c.bytes <= 0)) {
+        // Enforce strict chunks <-> parts consistency when both arrays are supplied
+        if (rawChunks.length > 0 && rawParts.length > 0) {
+          if (rawChunks.length !== rawParts.length) {
+            return tpV1JsonResponse(
+              request,
+              url,
+              env,
+              { ok: false, error: "SNAPSHOT_MANIFEST_CHUNKS_PARTS_MISMATCH" },
+              400
+            );
+          }
+          for (let idx = 0; idx < rawParts.length; idx++) {
+            const pNorm = parsePartEntry(rawParts[idx]);
+            const cNorm = cleanParts[idx];
+            if (
+              !pNorm ||
+              pNorm.file !== cNorm.file ||
+              pNorm.sha256 !== cNorm.sha256 ||
+              pNorm.sha256_b64u !== cNorm.sha256_b64u ||
+              pNorm.bytes !== cNorm.bytes ||
+              pNorm.item_count !== cNorm.item_count
+            ) {
+              return tpV1JsonResponse(
+                request,
+                url,
+                env,
+                { ok: false, error: "SNAPSHOT_MANIFEST_CHUNKS_PARTS_MISMATCH" },
+                400
+              );
+            }
+          }
+        }
+
+        // Mandatory canonical Ed25519 signature verification (bit-identical to verifyR2SnapshotManifest)
+        const adminPub = tpV1NormalizeAdminPubKeyB64u(
+          env?.ADMIN_ED25519_PUBLIC_KEY || env?.TELEPORT_ADMIN_PUBKEY || ""
+        );
+        if (!adminPub || typeof tpV14VerifyEd25519StrictB64u !== "function") {
+          return tpV1JsonResponse(
+            request,
+            url,
+            env,
+            { ok: false, error: "ADMIN_SIGNATURE_VERIFIER_UNAVAILABLE" },
+            503
+          );
+        }
+        {
+          const encLenField = (val) => {
+            const utf8 = tpV1Utf8Bytes(String(val));
+            const out = new Uint8Array(4 + utf8.byteLength);
+            new DataView(out.buffer).setUint32(0, utf8.byteLength, false);
+            out.set(utf8, 4);
+            return out;
+          };
+          const segs = [
+            tpV1Utf8Bytes("teleport:v1:sig:r2-snap-manifest:"),
+            encLenField("1"),
+            encLenField(String(snapshotRevisionId)),
+            encLenField(String(keyVersion)),
+            encLenField(chunkPrefix),
+            encLenField(dbEpochId),
+            encLenField(hasTotalItems ? String(Math.floor(totalItems)) : ""),
+            encLenField(hasCreatedAtMs ? String(createdAtMs) : ""),
+            encLenField(String(cleanChunks.length)),
+          ];
+          for (const ch of cleanChunks) {
+            segs.push(
+              encLenField(ch.file),
+              encLenField(ch.sha256_b64u),
+              encLenField(String(ch.bytes)),
+              encLenField(String(ch.count))
+            );
+          }
+          const totalLen = segs.reduce((acc, s) => acc + s.byteLength, 0);
+          const signingBytes = new Uint8Array(totalLen);
+          let off = 0;
+          for (const s of segs) {
+            signingBytes.set(s, off);
+            off += s.byteLength;
+          }
+          const sigOk = await tpV14VerifyEd25519StrictB64u(adminPub, signingBytes, adminSigB64u);
+          if (!sigOk) {
             return tpV1JsonResponse(
               request,
               url,
@@ -2318,64 +2442,39 @@
               400
             );
           }
-          const adminPub = tpV1NormalizeAdminPubKeyB64u(
-            env?.ADMIN_ED25519_PUBLIC_KEY || env?.TELEPORT_ADMIN_PUBKEY || ""
-          );
-          if (!adminPub || typeof tpV14VerifyEd25519StrictB64u !== "function") {
-            return tpV1JsonResponse(
-              request,
-              url,
-              env,
-              { ok: false, error: "ADMIN_SIGNATURE_VERIFIER_UNAVAILABLE" },
-              503
+        }
+
+        // Anti-Rollback per db_epoch_id against previously stored KV manifest
+        try {
+          const prevRaw = await kvBinding.get(SNAP_MANIFEST_KV_ENTRY);
+          if (prevRaw) {
+            const prevManifest = JSON.parse(prevRaw);
+            const prevRev = Number(
+              prevManifest?.snapshot_rev ?? prevManifest?.snapshot_revision_id ?? 0
             );
-          }
-          {
-            const encLenField = (val) => {
-              const utf8 = tpV1Utf8Bytes(String(val));
-              const out = new Uint8Array(4 + utf8.byteLength);
-              new DataView(out.buffer).setUint32(0, utf8.byteLength, false);
-              out.set(utf8, 4);
-              return out;
-            };
-            const segs = [
-              tpV1Utf8Bytes("teleport:v1:sig:r2-snap-manifest:"),
-              encLenField("1"),
-              encLenField(String(snapshotRevisionId)),
-              encLenField(String(keyVersion)),
-              encLenField(chunkPrefix),
-              encLenField(dbEpochId),
-              encLenField(hasTotalItems ? String(Math.floor(totalItems)) : ""),
-              encLenField(hasCreatedAtMs ? String(createdAtMs) : ""),
-              encLenField(String(cleanChunks.length)),
-            ];
-            for (const ch of cleanChunks) {
-              segs.push(
-                encLenField(ch.file),
-                encLenField(ch.sha256_b64u),
-                encLenField(String(ch.bytes)),
-                encLenField(String(ch.count))
-              );
-            }
-            const totalLen = segs.reduce((acc, s) => acc + s.byteLength, 0);
-            const signingBytes = new Uint8Array(totalLen);
-            let off = 0;
-            for (const s of segs) {
-              signingBytes.set(s, off);
-              off += s.byteLength;
-            }
-            const sigOk = await tpV14VerifyEd25519StrictB64u(adminPub, signingBytes, adminSigB64u);
-            if (!sigOk) {
+            const prevEpoch = String(prevManifest?.db_epoch_id || "").trim();
+            if (
+              Number.isInteger(prevRev) &&
+              prevRev > 0 &&
+              prevEpoch === dbEpochId &&
+              snapshotRevisionId < prevRev
+            ) {
               return tpV1JsonResponse(
                 request,
                 url,
                 env,
-                { ok: false, error: "INVALID_SNAPSHOT_MANIFEST_SIGNATURE" },
-                400
+                {
+                  ok: false,
+                  error: "SNAPSHOT_REVISION_ROLLBACK",
+                  current_snapshot_rev: prevRev,
+                  requested_snapshot_rev: snapshotRevisionId,
+                  db_epoch_id: dbEpochId,
+                },
+                409
               );
             }
           }
-        }
+        } catch (_prevErr) {}
 
         const cleanManifest = {
           schema: 1,
@@ -2386,17 +2485,13 @@
           key_version: keyVersion,
           snapshot_rev: snapshotRevisionId,
           snapshot_revision_id: snapshotRevisionId,
-          ...(chunkPrefix ? { chunk_prefix: chunkPrefix } : {}),
-          ...(dbEpochId ? { db_epoch_id: dbEpochId } : { db_epoch_id: "" }),
-          ...(hasTotalItems
-            ? { total_items: Math.max(0, Math.floor(totalItems)) }
-            : !adminSigB64u
-              ? { total_items: 0 }
-              : {}),
+          chunk_prefix: chunkPrefix,
+          db_epoch_id: dbEpochId,
+          ...(hasTotalItems ? { total_items: Math.max(0, Math.floor(totalItems)) } : {}),
           ...(hasCreatedAtMs ? { created_at_ms: createdAtMs } : {}),
           chunks: cleanChunks,
           parts: cleanParts,
-          ...(adminSigB64u ? { admin_sig_b64u: adminSigB64u } : {}),
+          admin_sig_b64u: adminSigB64u,
         };
         await kvBinding.put(SNAP_MANIFEST_KV_ENTRY, JSON.stringify(cleanManifest));
         return tpV1JsonResponse(request, url, env, {
@@ -2406,7 +2501,7 @@
           snapshot_revision_id: snapshotRevisionId,
           parts_count: cleanParts.length,
           chunks_count: cleanChunks.length,
-          signed: Boolean(adminSigB64u),
+          signed: true,
         });
       }
 

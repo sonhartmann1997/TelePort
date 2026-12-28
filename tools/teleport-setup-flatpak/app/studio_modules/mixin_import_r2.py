@@ -283,6 +283,14 @@ class ImportR2Mixin:
 
         self._run_background("Vorschau prüfen", task)
 
+    def _get_systemd_timer_lock(self) -> threading.Lock:
+        with self._get_import_state_lock():
+            lock = getattr(self, "_systemd_timer_lock", None)
+            if lock is None:
+                lock = threading.Lock()
+                self._systemd_timer_lock = lock
+            return lock
+
     def _cancel_upload_resume_timer(self, show_toast: bool = False) -> None:
         tid = getattr(self, "_upload_resume_timer_id", None)
         if tid is not None:
@@ -295,23 +303,31 @@ class ImportR2Mixin:
         self._upload_resume_remaining_chunks = 0
         with self._get_import_state_lock():
             self._upload_resume_reg_gen = int(getattr(self, "_upload_resume_reg_gen", 0)) + 1
+            cancel_gen = self._upload_resume_reg_gen
             self._upload_resume_systemd_active = False
-        # Also stop any persistent host systemd --user timer if active
+        # Also stop any persistent host systemd --user timer if active (serialized + generation-guarded)
         repo_dir = self.repo_dir_row.get_text().strip() if hasattr(self, "repo_dir_row") else ""
         if repo_dir and os.path.isdir(repo_dir):
-            threading.Thread(
-                target=lambda: self._exec_quiet_host(
-                    ["systemctl", "--user", "stop", "teleport-catalog-upload.timer"], repo_dir, timeout=5
-                ),
-                daemon=True,
-            ).start()
+            def _stop_bg() -> None:
+                with self._get_systemd_timer_lock():
+                    with self._get_import_state_lock():
+                        if int(getattr(self, "_upload_resume_reg_gen", 0)) != cancel_gen:
+                            return
+                    self._exec_quiet_host(
+                        ["systemctl", "--user", "stop", "teleport-catalog-upload.timer"], repo_dir, timeout=5
+                    )
+            threading.Thread(target=_stop_bg, daemon=True).start()
         if hasattr(self, "upload_timer_row"):
             self.upload_timer_row.set_visible(False)
         if show_toast:
             self.show_toast("Upload-Timer (inkl. Hintergrund-Timer) abgebrochen.")
 
     def _register_systemd_upload_timer(
-        self, target_ms: int, bypass_quota_cap: bool, snap: Optional[Dict[str, object]] = None
+        self,
+        target_ms: int,
+        bypass_quota_cap: bool,
+        snap: Optional[Dict[str, object]] = None,
+        expected_gen: Optional[int] = None,
     ) -> bool:
         if snap is None:
             snap = {
@@ -346,8 +362,6 @@ class ImportR2Mixin:
             return False
         # Format local calendar timestamp for systemd-run --on-calendar
         cal_str = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(target_ms / 1000.0))
-        self._exec_quiet_host(["systemctl", "--user", "stop", "teleport-catalog-upload.timer"], repo_dir, timeout=5)
-        self._exec_quiet_host(["systemctl", "--user", "reset-failed", "teleport-catalog-upload.service"], repo_dir, timeout=5)
         argv = [
             "systemd-run",
             "--user",
@@ -376,8 +390,26 @@ class ImportR2Mixin:
             argv.append("--map-invalid-ids")
         if (not bypass_quota_cap) and snap["d1_quota_guard"]:
             argv.extend(["--max-daily-writes", "85000"])
-        rc, _ = self._exec_quiet_host(argv, repo_dir, timeout=10)
-        return rc == 0
+
+        def _is_stale() -> bool:
+            if expected_gen is None:
+                return False
+            with self._get_import_state_lock():
+                return int(getattr(self, "_upload_resume_reg_gen", 0)) != expected_gen
+
+        with self._get_systemd_timer_lock():
+            if _is_stale():
+                return False
+            self._exec_quiet_host(["systemctl", "--user", "stop", "teleport-catalog-upload.timer"], repo_dir, timeout=5)
+            self._exec_quiet_host(["systemctl", "--user", "reset-failed", "teleport-catalog-upload.service"], repo_dir, timeout=5)
+            if _is_stale():
+                return False
+            rc, _ = self._exec_quiet_host(argv, repo_dir, timeout=10)
+            if rc == 0 and _is_stale():
+                # Cancelled while systemd-run was executing — tear down immediately under the same lock
+                self._exec_quiet_host(["systemctl", "--user", "stop", "teleport-catalog-upload.timer"], repo_dir, timeout=5)
+                return False
+            return rc == 0
 
     def _schedule_upload_resume_timer(
         self, resume_after_ms: int, remaining_chunks: int, reason: str, bypass_quota_cap: bool = False
@@ -418,7 +450,9 @@ class ImportR2Mixin:
 
         # Register persistent systemd --user timer on host so upload runs even if Flatpak is closed!
         def _reg_bg() -> None:
-            ok = self._register_systemd_upload_timer(target_ms, bypass_quota_cap, snap=widget_snap)
+            ok = self._register_systemd_upload_timer(
+                target_ms, bypass_quota_cap, snap=widget_snap, expected_gen=my_gen
+            )
             with self._get_import_state_lock():
                 if self._upload_resume_reg_gen == my_gen:
                     self._upload_resume_systemd_active = ok

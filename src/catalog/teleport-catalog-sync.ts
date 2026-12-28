@@ -129,6 +129,7 @@ export class TelePortCatalogSyncEngine {
   private cachedCatalogCursorRev = 0;
   private cachedDbEpochId = '';
   private cachedUserStateUserHash = '';
+  private profileHeadRevisionMap = new Map<string, number>();
 
   constructor(keyring: TelePortClientKeyring = TelePortKeyring) {
     this.keyring = keyring;
@@ -237,6 +238,7 @@ export class TelePortCatalogSyncEngine {
     this.progressWriteSeq.clear();
     this.watchlistWriteSeq.clear();
     this.watchlistToggleChain.clear();
+    this.profileHeadRevisionMap.clear();
     this.userStatePullInFlight = null;
     this.userStateSyncedOnce = false;
     this.syncProgress = {
@@ -568,12 +570,20 @@ export class TelePortCatalogSyncEngine {
   }
 
   public async hydrateFromIndexedDb(): Promise<void> {
-    const [catalogRows, progressRows, watchlistRows, savedCursorRev, savedDbEpochId] = await Promise.all([
+    const [
+      catalogRows,
+      progressRows,
+      watchlistRows,
+      savedCursorRev,
+      savedDbEpochId,
+      savedProfileHeadRevsJson,
+    ] = await Promise.all([
       this.storage.getAll<DecryptedCatalogEntry>(CATALOG_IDB_STORES.MEDIA_CATALOG),
       this.storage.getAll<WatchProgressRecord>(CATALOG_IDB_STORES.WATCH_PROGRESS),
       this.storage.getAll<WatchlistRecord>(CATALOG_IDB_STORES.WATCHLIST),
       this.getMetaValue<number>('catalog_cursor_rev', 0),
       this.getMetaValue<string>('db_epoch_id', ''),
+      this.getMetaValue<string>('user_state_head_revisions', ''),
     ]);
 
     let maxRowRev = 0;
@@ -602,10 +612,26 @@ export class TelePortCatalogSyncEngine {
     );
     this.cachedDbEpochId = String(savedDbEpochId || '').trim();
 
+    this.profileHeadRevisionMap.clear();
+    if (savedProfileHeadRevsJson) {
+      try {
+        const parsed = JSON.parse(savedProfileHeadRevsJson) as Record<string, unknown>;
+        if (parsed && typeof parsed === 'object') {
+          for (const [pid, rawRev] of Object.entries(parsed)) {
+            const revNum = Number(rawRev || 0);
+            if (pid && Number.isSafeInteger(revNum) && revNum > 0) {
+              this.profileHeadRevisionMap.set(pid, revNum);
+            }
+          }
+        }
+      } catch (_parseErr) {}
+    }
+
     this.progressMap.clear();
     for (const p of progressRows) {
       if (p && p.progress_key) {
         this.progressMap.set(p.progress_key, p);
+        this.recordProfileHeadRevision(p.profile_id || 'default', Number(p.revision_id || 0));
       }
     }
 
@@ -613,6 +639,7 @@ export class TelePortCatalogSyncEngine {
     for (const w of watchlistRows) {
       if (w && w.watchlist_key) {
         this.watchlistMap.set(w.watchlist_key, w);
+        this.recordProfileHeadRevision(w.profile_id || 'default', Number(w.revision_id || 0));
       }
     }
   }
@@ -859,6 +886,132 @@ export class TelePortCatalogSyncEngine {
     }
   }
 
+  /**
+   * Atomically persists multiple `sync_meta` keys in a SINGLE IndexedDB `readwrite` transaction,
+   * preventing torn cursor/epoch/etag metadata on crash or pagehide.
+   */
+  private async setMetaValuesAtomic(
+    entries: Array<[string, string | number | boolean | null]>
+  ): Promise<void> {
+    if (!entries.length) return;
+    const now = Date.now();
+    const records: SyncMetaRecord[] = entries.map(([key, value]) => ({
+      key,
+      value,
+      updated_at: now,
+    }));
+    await this.storage.putMetaBatch(records);
+    for (const [key, value] of entries) {
+      if (key === 'catalog_cursor_rev') {
+        const revNum = Number(value || 0);
+        this.cachedCatalogCursorRev = Number.isFinite(revNum) && revNum >= 0 ? revNum : 0;
+      } else if (key === 'db_epoch_id') {
+        this.cachedDbEpochId = String(value || '').trim();
+      }
+    }
+  }
+
+  private recordProfileHeadRevision(profileId: string, revisionId: number): boolean {
+    const cleanProfile = String(profileId || 'default').trim() || 'default';
+    const revNum = Number(revisionId || 0);
+    if (!Number.isSafeInteger(revNum) || revNum <= 0) return false;
+    const prev = this.profileHeadRevisionMap.get(cleanProfile) || 0;
+    if (revNum > prev) {
+      this.profileHeadRevisionMap.set(cleanProfile, revNum);
+      return true;
+    }
+    return false;
+  }
+
+  private getProfileHeadRevision(profileId: string): number {
+    const cleanProfile = String(profileId || 'default').trim() || 'default';
+    let head = this.profileHeadRevisionMap.get(cleanProfile) || 0;
+    for (const p of this.progressMap.values()) {
+      if ((p.profile_id || 'default') === cleanProfile && Number(p.revision_id || 0) > head) {
+        head = Number(p.revision_id || 0);
+      }
+    }
+    for (const w of this.watchlistMap.values()) {
+      if ((w.profile_id || 'default') === cleanProfile && Number(w.revision_id || 0) > head) {
+        head = Number(w.revision_id || 0);
+      }
+    }
+    if (head > (this.profileHeadRevisionMap.get(cleanProfile) || 0)) {
+      this.profileHeadRevisionMap.set(cleanProfile, head);
+    }
+    return head;
+  }
+
+  private getExpectedNextAadRevision(profileId: string, itemRevisionId: number): number {
+    const itemRev = Number(itemRevisionId || 0);
+    const baseRev = Math.max(
+      this.getProfileHeadRevision(profileId),
+      Number.isSafeInteger(itemRev) && itemRev > 0 ? itemRev : 0
+    );
+    return baseRev + 1;
+  }
+
+  private serializeProfileHeadRevisions(): string {
+    const obj: Record<string, number> = {};
+    for (const [pid, rev] of this.profileHeadRevisionMap.entries()) {
+      if (pid && Number.isSafeInteger(rev) && rev > 0) {
+        obj[pid] = rev;
+      }
+    }
+    return JSON.stringify(obj);
+  }
+
+  private async persistProfileHeadRevisions(): Promise<void> {
+    try {
+      await this.setMetaValue('user_state_head_revisions', this.serializeProfileHeadRevisions());
+    } catch (_e) {}
+  }
+
+  /**
+   * Anti-Old-Epoch-Rollback-Wipe Guard:
+   * Before a signed R2 snapshot manifest can wipe an existing local catalog on epoch change,
+   * confirm the authoritative `db_epoch_id` directly against the Worker (`X-DB-Epoch-Id` / JSON).
+   * Fails closed if the Worker is unreachable or reports a different epoch.
+   */
+  private async verifyExpectedWorkerDbEpoch(
+    expectedEpoch: string,
+    localEpoch: string,
+    cursorRev: number,
+    signal?: AbortSignal
+  ): Promise<boolean> {
+    const cleanExpected = String(expectedEpoch || '').trim();
+    const cleanLocal = String(localEpoch || '').trim();
+    if (!cleanExpected || !cleanLocal || cleanExpected === cleanLocal) return true;
+    if (this.workerReachable === false || this.isLocalZeroWorkerEnvironment()) {
+      return false;
+    }
+    try {
+      const params = new URLSearchParams({
+        cursor_rev: String(Math.max(0, Number(cursorRev || 0))),
+        limit: '1',
+        db_epoch_id: cleanLocal,
+      });
+      const res = await this.keyring.fetchWithKeyringAuth(`/api/catalog/sync?${params.toString()}`, {
+        method: 'GET',
+        headers: { Accept: 'application/json' },
+        cache: 'no-store',
+        signal,
+      });
+      const headerEpoch = String(res.headers.get('X-DB-Epoch-Id') || '').trim();
+      if (headerEpoch) {
+        return headerEpoch === cleanExpected;
+      }
+      if (res.ok) {
+        const body = (await res.json().catch(() => null)) as { db_epoch_id?: string } | null;
+        const bodyEpoch = String(body?.db_epoch_id || '').trim();
+        return Boolean(bodyEpoch && bodyEpoch === cleanExpected);
+      }
+      return false;
+    } catch (_err) {
+      return false;
+    }
+  }
+
   private buildSearchableStrings(
     meta: CatalogMetaPayload,
     mediaType?: MediaType
@@ -930,12 +1083,12 @@ export class TelePortCatalogSyncEngine {
     if (localEpoch && localEpoch !== cleanServerEpoch) {
       await this.storage.clearMediaCatalogOnly();
       this.catalogMap.clear();
-      await Promise.all([
-        this.setMetaValue('db_epoch_id', cleanServerEpoch),
-        this.setMetaValue('catalog_cursor_rev', 0),
-        this.setMetaValue('catalog_cursor_id', ''),
-        this.setMetaValue('catalog_etag', ''),
-        this.setMetaValue('catalog_sync_incomplete', true),
+      await this.setMetaValuesAtomic([
+        ['db_epoch_id', cleanServerEpoch],
+        ['catalog_cursor_rev', 0],
+        ['catalog_cursor_id', ''],
+        ['catalog_etag', ''],
+        ['catalog_sync_incomplete', true],
       ]);
       if (typeof window !== 'undefined' && typeof CustomEvent === 'function') {
         try {
@@ -964,11 +1117,11 @@ export class TelePortCatalogSyncEngine {
    */
   public async resetCatalogCursor(): Promise<void> {
     await this.init();
-    await Promise.all([
-      this.setMetaValue('catalog_cursor_rev', 0),
-      this.setMetaValue('catalog_cursor_id', ''),
-      this.setMetaValue('catalog_etag', ''),
-      this.setMetaValue('catalog_sync_incomplete', true),
+    await this.setMetaValuesAtomic([
+      ['catalog_cursor_rev', 0],
+      ['catalog_cursor_id', ''],
+      ['catalog_etag', ''],
+      ['catalog_sync_incomplete', true],
     ]);
   }
 
@@ -1179,11 +1332,11 @@ export class TelePortCatalogSyncEngine {
       cursorRev = 0;
       cursorId = '';
       savedEtag = '';
-      await Promise.all([
-        this.setMetaValue('catalog_cursor_rev', 0),
-        this.setMetaValue('catalog_cursor_id', ''),
-        this.setMetaValue('catalog_etag', ''),
-        this.setMetaValue('catalog_sync_incomplete', true),
+      await this.setMetaValuesAtomic([
+        ['catalog_cursor_rev', 0],
+        ['catalog_cursor_id', ''],
+        ['catalog_etag', ''],
+        ['catalog_sync_incomplete', true],
       ]);
     }
 
@@ -1318,9 +1471,13 @@ export class TelePortCatalogSyncEngine {
                 : isColdStartOrEmpty
                   ? snapRev > cursorRev
                   : revDelta >= R2_LARGE_LAG_MIN_DELTA;
-              // Strict Ed25519 verification + Anti-Rollback (snapshot_rev > local cursorRev, or full reset on epoch change)
+              const workerEpochConfirmed = isR2EpochChange
+                ? await this.verifyExpectedWorkerDbEpoch(r2EpochId, dbEpochId, cursorRev, opts.signal)
+                : true;
+              // Strict Ed25519 verification + Anti-Rollback (snapshot_rev > local cursorRev, or Worker-confirmed epoch change)
               if (
                 sigValid &&
+                workerEpochConfirmed &&
                 Number.isSafeInteger(snapRev) &&
                 meetsRevThreshold &&
                 Number.isSafeInteger(snapKv) &&
@@ -1498,12 +1655,15 @@ export class TelePortCatalogSyncEngine {
                   cursorId = '';
                   savedEtag = '';
                   if (r2Manifest.db_epoch_id) dbEpochId = String(r2Manifest.db_epoch_id);
-                  await Promise.all([
-                    this.setMetaValue('catalog_cursor_rev', cursorRev),
-                    this.setMetaValue('catalog_cursor_id', ''),
-                    this.setMetaValue('catalog_etag', ''),
-                    dbEpochId ? this.setMetaValue('db_epoch_id', dbEpochId) : Promise.resolve(),
-                  ]);
+                  const r2MetaUpdates: Array<[string, string | number | boolean | null]> = [
+                    ['catalog_cursor_rev', cursorRev],
+                    ['catalog_cursor_id', ''],
+                    ['catalog_etag', ''],
+                  ];
+                  if (dbEpochId) {
+                    r2MetaUpdates.push(['db_epoch_id', dbEpochId]);
+                  }
+                  await this.setMetaValuesAtomic(r2MetaUpdates);
                   snapshotApplied = true;
                 }
               }
@@ -1712,12 +1872,15 @@ export class TelePortCatalogSyncEngine {
                 cursorId = '';
                 savedEtag = '';
                 if (snapManifest.db_epoch_id) dbEpochId = String(snapManifest.db_epoch_id);
-                await Promise.all([
-                  this.setMetaValue('catalog_cursor_rev', cursorRev),
-                  this.setMetaValue('catalog_cursor_id', ''),
-                  this.setMetaValue('catalog_etag', ''),
-                  dbEpochId ? this.setMetaValue('db_epoch_id', dbEpochId) : Promise.resolve(),
-                ]);
+                const snapMetaUpdates: Array<[string, string | number | boolean | null]> = [
+                  ['catalog_cursor_rev', cursorRev],
+                  ['catalog_cursor_id', ''],
+                  ['catalog_etag', ''],
+                ];
+                if (dbEpochId) {
+                  snapMetaUpdates.push(['db_epoch_id', dbEpochId]);
+                }
+                await this.setMetaValuesAtomic(snapMetaUpdates);
                 snapshotApplied = true;
               } finally {
                 snapKeyCopy.fill(0);
@@ -2272,20 +2435,15 @@ export class TelePortCatalogSyncEngine {
         if (decryptFailureCount > 0) {
           anyDecryptFailure = true;
           savedEtag = '';
-          await Promise.all([
-            this.setMetaValue('catalog_cursor_rev', cursorRev),
-            this.setMetaValue('catalog_cursor_id', cursorId),
-            this.setMetaValue('catalog_etag', ''),
-            this.setMetaValue('catalog_sync_incomplete', true),
+          await this.setMetaValuesAtomic([
+            ['catalog_cursor_rev', cursorRev],
+            ['catalog_cursor_id', cursorId],
+            ['catalog_etag', ''],
+            ['catalog_sync_incomplete', true],
           ]);
           this.workerReachable = true;
           break;
         }
-
-        await Promise.all([
-          this.setMetaValue('catalog_cursor_rev', cursorRev),
-          this.setMetaValue('catalog_cursor_id', cursorId),
-        ]);
 
         const nextEtag = String(headerEtag || payload.etag || '').trim();
         if (nextEtag && decryptFailureCount === 0) {
@@ -2301,6 +2459,11 @@ export class TelePortCatalogSyncEngine {
             : Math.min(95, Math.max(10, pageIndex * 15));
 
         if (!doneNow) {
+          await this.setMetaValuesAtomic([
+            ['catalog_cursor_rev', cursorRev],
+            ['catalog_cursor_id', cursorId],
+            ...(dbEpochId ? ([['db_epoch_id', dbEpochId]] as Array<[string, string]>) : []),
+          ]);
           const effectiveTotal = Math.max(this.catalogMap.size, lastTotalEstimate, lastHeadRev);
           this.emitSyncProgress({
             active: true,
@@ -2328,18 +2491,23 @@ export class TelePortCatalogSyncEngine {
               savedEtag
           ).trim();
           const hasIncompleteDecrypt = anyDecryptFailure || decryptFailureCount > 0;
-          const finalizeTasks: Promise<void>[] = [
-            this.setMetaValue('catalog_sync_incomplete', hasIncompleteDecrypt),
+          const finalizeEntries: Array<[string, string | number | boolean | null]> = [
+            ['catalog_cursor_rev', cursorRev],
+            ['catalog_cursor_id', cursorId],
+            ['catalog_sync_incomplete', hasIncompleteDecrypt],
           ];
+          if (dbEpochId) {
+            finalizeEntries.push(['db_epoch_id', dbEpochId]);
+          }
           if (!hasIncompleteDecrypt) {
-            finalizeTasks.push(this.setMetaValue('last_delta_sync_at', Date.now()));
+            finalizeEntries.push(['last_delta_sync_at', Date.now()]);
           }
           if (canonicalHeadEtag && !hasIncompleteDecrypt) {
             savedEtag = canonicalHeadEtag;
-            finalizeTasks.push(this.setMetaValue('catalog_etag', canonicalHeadEtag));
+            finalizeEntries.push(['catalog_etag', canonicalHeadEtag]);
           }
           this.workerReachable = true;
-          await Promise.all(finalizeTasks);
+          await this.setMetaValuesAtomic(finalizeEntries);
           completedAllDeltaPages = !hasIncompleteDecrypt;
           break;
         }
@@ -2348,9 +2516,9 @@ export class TelePortCatalogSyncEngine {
       if (!finalBlockedByMissingKey && !anyDecryptFailure && !completedAllDeltaPages && pageIndex >= MAX_PAGES) {
         hitMaxPages = true;
         savedEtag = '';
-        await Promise.all([
-          this.setMetaValue('catalog_etag', ''),
-          this.setMetaValue('catalog_sync_incomplete', true),
+        await this.setMetaValuesAtomic([
+          ['catalog_etag', ''],
+          ['catalog_sync_incomplete', true],
         ]);
       }
 
@@ -3278,7 +3446,7 @@ export class TelePortCatalogSyncEngine {
     if (this.keyring.hasUserPrivateKey() && this.keyring.getMeta().user_hash) {
       try {
         const kv = this.keyring.getHighestSeenKeyVersion() || 1;
-        const nextRev = Number(record.revision_id || 0) + 1;
+        const nextRev = this.getExpectedNextAadRevision(profileId, record.revision_id);
         const aadV2 = buildProgressAadV2(
           this.keyring.getMeta().user_hash,
           profileId,
@@ -3545,9 +3713,15 @@ export class TelePortCatalogSyncEngine {
       }
     };
 
+    const nextRevByProfile = new Map<string, number>();
+
     for (const rec of this.progressMap.values()) {
       if (!rec.dirty) continue;
-      const expectedNextRev = Number(rec.revision_id || 0) + 1;
+      const profileId = rec.profile_id || 'default';
+      const baseNextRev =
+        nextRevByProfile.get(profileId) ??
+        this.getExpectedNextAadRevision(profileId, rec.revision_id);
+      const expectedNextRev = Math.max(baseNextRev, Number(rec.revision_id || 0) + 1);
       const target = resolveKeepaliveUrl('/api/user/progress');
       if (
         target &&
@@ -3555,6 +3729,7 @@ export class TelePortCatalogSyncEngine {
         rec.pending_key_version &&
         rec.pending_revision_id === expectedNextRev
       ) {
+        nextRevByProfile.set(profileId, expectedNextRev + 1);
         const body = JSON.stringify({
           profile_id: rec.profile_id,
           media_id: rec.media_id,
@@ -3583,13 +3758,18 @@ export class TelePortCatalogSyncEngine {
           }).catch(() => {});
         } catch (_e) {}
       } else {
+        nextRevByProfile.set(profileId, expectedNextRev + 1);
         void this.syncSingleWatchProgressRecord(rec, { keepalive: true }).catch(() => {});
       }
     }
 
     for (const wl of this.watchlistMap.values()) {
       if (!wl.dirty) continue;
-      const expectedNextRev = Number(wl.revision_id || 0) + 1;
+      const profileId = wl.profile_id || 'default';
+      const baseNextRev =
+        nextRevByProfile.get(profileId) ??
+        this.getExpectedNextAadRevision(profileId, wl.revision_id);
+      const expectedNextRev = Math.max(baseNextRev, Number(wl.revision_id || 0) + 1);
       const target = resolveKeepaliveUrl('/api/user/watchlist');
       if (
         target &&
@@ -3597,6 +3777,7 @@ export class TelePortCatalogSyncEngine {
         wl.pending_key_version &&
         wl.pending_revision_id === expectedNextRev
       ) {
+        nextRevByProfile.set(profileId, expectedNextRev + 1);
         const body = JSON.stringify({
           profile_id: wl.profile_id,
           media_id: wl.media_id,
@@ -3624,6 +3805,7 @@ export class TelePortCatalogSyncEngine {
           }).catch(() => {});
         } catch (_e) {}
       } else {
+        nextRevByProfile.set(profileId, expectedNextRev + 1);
         void this.syncSingleWatchlistRecord(wl, { keepalive: true }).catch(() => {});
       }
     }
@@ -3691,7 +3873,7 @@ export class TelePortCatalogSyncEngine {
       Number.isSafeInteger(overrideAadRevisionId) &&
       overrideAadRevisionId >= sentRevisionId + 1
         ? overrideAadRevisionId
-        : sentRevisionId + 1;
+        : this.getExpectedNextAadRevision(currentRecord.profile_id, sentRevisionId);
     const aadV2 = buildProgressAadV2(
       userHash,
       currentRecord.profile_id,
@@ -3752,7 +3934,10 @@ export class TelePortCatalogSyncEngine {
     } | null;
 
     if (res.ok && data && data.ok !== false) {
-      const newRevisionId = Number(data.revision_id ?? sentRevisionId + 1);
+      const newRevisionId = Number(data.revision_id ?? nextRevisionId);
+      if (this.recordProfileHeadRevision(currentRecord.profile_id, newRevisionId)) {
+        await this.persistProfileHeadRevisions();
+      }
       const latest = this.progressMap.get(currentRecord.progress_key);
       if (latest && Number(latest.updated_at || 0) > sentUpdatedAt) {
         // Während des Netzwerklaufs wurde lokal ein neuerer Fortschritt gespeichert -> niemals überschreiben!
@@ -3786,6 +3971,9 @@ export class TelePortCatalogSyncEngine {
       const latest = this.progressMap.get(currentRecord.progress_key) || currentRecord;
       const serverNextRev = Number(data.next_revision_id || 0);
       if (Number.isSafeInteger(serverNextRev) && serverNextRev >= 1) {
+        if (this.recordProfileHeadRevision(latest.profile_id, serverNextRev - 1)) {
+          await this.persistProfileHeadRevisions();
+        }
         latest.pending_encrypted_b64u = undefined;
         latest.pending_key_version = undefined;
         latest.pending_revision_id = undefined;
@@ -3823,7 +4011,15 @@ export class TelePortCatalogSyncEngine {
         data.next_revision_id >= 1
           ? data.next_revision_id
           : undefined;
+      if (serverNextRev && this.recordProfileHeadRevision(latest.profile_id, serverNextRev - 1)) {
+        await this.persistProfileHeadRevisions();
+      }
       const serverRow = data.server_row;
+      if (serverRow && Number(serverRow.revision_id || 0) > 0) {
+        if (this.recordProfileHeadRevision(latest.profile_id, Number(serverRow.revision_id))) {
+          await this.persistProfileHeadRevisions();
+        }
+      }
       if (serverRow && serverRow.encrypted_state_b64u) {
         try {
           const srvKv = Number(serverRow.key_version || 1);
@@ -4021,7 +4217,7 @@ export class TelePortCatalogSyncEngine {
     if (this.keyring.hasUserPrivateKey() && this.keyring.getMeta().user_hash) {
       try {
         const kv = this.keyring.getHighestSeenKeyVersion() || 1;
-        const nextRev = Number(record.revision_id || 0) + 1;
+        const nextRev = this.getExpectedNextAadRevision(profileId, record.revision_id);
         const aadV2 = buildWatchlistAadV2(
           this.keyring.getMeta().user_hash,
           profileId,
@@ -4191,7 +4387,7 @@ export class TelePortCatalogSyncEngine {
       Number.isSafeInteger(overrideAadRevisionId) &&
       overrideAadRevisionId >= sentRevisionId + 1
         ? overrideAadRevisionId
-        : sentRevisionId + 1;
+        : this.getExpectedNextAadRevision(currentRecord.profile_id, sentRevisionId);
     const aadV2 = buildWatchlistAadV2(
       userHash,
       currentRecord.profile_id,
@@ -4250,7 +4446,10 @@ export class TelePortCatalogSyncEngine {
     } | null;
 
     if (res.ok && data && data.ok !== false) {
-      const newRevisionId = Number(data.revision_id ?? sentRevisionId + 1);
+      const newRevisionId = Number(data.revision_id ?? nextRevisionId);
+      if (this.recordProfileHeadRevision(currentRecord.profile_id, newRevisionId)) {
+        await this.persistProfileHeadRevisions();
+      }
       const latest = this.watchlistMap.get(currentRecord.watchlist_key);
       if (latest && Number(latest.updated_at || 0) > sentUpdatedAt) {
         // Während des Netzwerklaufs wurde lokal ein neuerer Watchlist-Stand gespeichert -> niemals überschreiben!
@@ -4284,6 +4483,9 @@ export class TelePortCatalogSyncEngine {
       const latest = this.watchlistMap.get(currentRecord.watchlist_key) || currentRecord;
       const serverNextRev = Number(data.next_revision_id || 0);
       if (Number.isSafeInteger(serverNextRev) && serverNextRev >= 1) {
+        if (this.recordProfileHeadRevision(latest.profile_id, serverNextRev - 1)) {
+          await this.persistProfileHeadRevisions();
+        }
         latest.pending_encrypted_b64u = undefined;
         latest.pending_key_version = undefined;
         latest.pending_revision_id = undefined;
@@ -4321,7 +4523,15 @@ export class TelePortCatalogSyncEngine {
         data.next_revision_id >= 1
           ? data.next_revision_id
           : undefined;
+      if (serverNextRev && this.recordProfileHeadRevision(latest.profile_id, serverNextRev - 1)) {
+        await this.persistProfileHeadRevisions();
+      }
       const serverRow = data.server_row;
+      if (serverRow && Number(serverRow.revision_id || 0) > 0) {
+        if (this.recordProfileHeadRevision(latest.profile_id, Number(serverRow.revision_id))) {
+          await this.persistProfileHeadRevisions();
+        }
+      }
       if (serverRow && serverRow.encrypted_item_b64u) {
         try {
           const srvKv = Number(serverRow.key_version || 1);
@@ -4466,12 +4676,16 @@ export class TelePortCatalogSyncEngine {
       this.progressMap.clear();
       this.watchlistMap.clear();
       this.lastLocalProgressWriteMs.clear();
+      this.profileHeadRevisionMap.clear();
       await this.storage.clearUserStateOnly();
       cursorRev = 0;
       savedEtag = '';
-      await this.setMetaValue('user_state_cursor_rev', 0);
-      await this.setMetaValue('user_state_etag', '');
-      await this.setMetaValue('user_state_user_hash', userHash);
+      await this.setMetaValuesAtomic([
+        ['user_state_cursor_rev', 0],
+        ['user_state_etag', ''],
+        ['user_state_user_hash', userHash],
+        ['user_state_head_revisions', ''],
+      ]);
       this.emitProgressUpdatedEvent();
       this.emitWatchlistUpdatedEvent();
     } else if (!savedStateUserHash) {
@@ -4551,6 +4765,8 @@ export class TelePortCatalogSyncEngine {
 
       const data = (await res.json().catch(() => null)) as {
         ok?: boolean;
+        profile_id?: string;
+        head_revision_id?: number;
         latest_revision_id?: number;
         cursor_rev?: number;
         has_more?: boolean;
@@ -4647,6 +4863,7 @@ export class TelePortCatalogSyncEngine {
             maxInflateBytes: INFLATE_MAX_USER_STATE_BYTES,
           });
           if (revId > maxRev) maxRev = revId;
+          this.recordProfileHeadRevision(profileId, revId);
           // Canonicalize Map & IDB key to tv_* (eliminating s_* / tv_* Split-Brain)
           const key = makeProgressKey(profileId, canonicalMediaId, season, episode);
           const legacyAliasId = getLegacySeriesAliasMediaId(canonicalMediaId);
@@ -4746,6 +4963,7 @@ export class TelePortCatalogSyncEngine {
                 };
           }
           if (revId > maxRev) maxRev = revId;
+          this.recordProfileHeadRevision(profileId, revId);
           // Re-read after await decrypt to avoid clobbering concurrent local writes
           const localCanonical = this.watchlistMap.get(key);
           const localLegacy = legacyKey && legacyKey !== key ? this.watchlistMap.get(legacyKey) : undefined;
@@ -4793,9 +5011,18 @@ export class TelePortCatalogSyncEngine {
         }
       }
 
+      const pageProfileId = String(data.profile_id || 'default').trim() || 'default';
+      const pageHeadRev = Number(data.head_revision_id ?? 0);
+      if (Number.isSafeInteger(pageHeadRev) && pageHeadRev > 0) {
+        this.recordProfileHeadRevision(pageProfileId, pageHeadRev);
+        if (pageHeadRev > latestServerRev) latestServerRev = pageHeadRev;
+      }
       const pageLatestRev = Number(data.latest_revision_id ?? data.cursor_rev ?? 0);
       if (Number.isFinite(pageLatestRev) && pageLatestRev > latestServerRev) {
         latestServerRev = pageLatestRev;
+      }
+      if (Number.isSafeInteger(pageLatestRev) && pageLatestRev > 0) {
+        this.recordProfileHeadRevision(pageProfileId, pageLatestRev);
       }
       if (maxRev > latestServerRev) {
         latestServerRev = maxRev;
@@ -4836,22 +5063,35 @@ export class TelePortCatalogSyncEngine {
       page++;
     }
 
-    await this.setMetaValue('user_state_user_hash', userHash);
+    const headRevsSerialized = this.serializeProfileHeadRevisions();
     if (completedAllPages && !lastProgressHasMore && !lastWatchlistHasMore && decryptFailureCount === 0) {
-      await this.setMetaValue('user_state_cursor_rev', Math.max(cursorRev, latestServerRev));
+      const entries: Array<[string, string | number | boolean | null]> = [
+        ['user_state_user_hash', userHash],
+        ['user_state_cursor_rev', Math.max(cursorRev, latestServerRev)],
+        ['user_state_head_revisions', headRevsSerialized],
+      ];
       if (lastEtag) {
-        await this.setMetaValue('user_state_etag', lastEtag);
+        entries.push(['user_state_etag', lastEtag]);
       }
+      await this.setMetaValuesAtomic(entries);
       this.userStateSyncedOnce = true;
     } else if (decryptFailureCount > 0) {
       const safeCursorRev = Number.isFinite(minFailedRev)
         ? Math.max(cursorRev, Math.min(maxRev, Math.max(0, minFailedRev - 1)))
         : cursorRev;
-      await this.setMetaValue('user_state_cursor_rev', safeCursorRev);
-      await this.setMetaValue('user_state_etag', '');
+      await this.setMetaValuesAtomic([
+        ['user_state_user_hash', userHash],
+        ['user_state_cursor_rev', safeCursorRev],
+        ['user_state_etag', ''],
+        ['user_state_head_revisions', headRevsSerialized],
+      ]);
     } else {
       // Incomplete pagination (has_more still true or stalled cursor): keep cursorRev & clear ETag!
-      await this.setMetaValue('user_state_etag', '');
+      await this.setMetaValuesAtomic([
+        ['user_state_user_hash', userHash],
+        ['user_state_etag', ''],
+        ['user_state_head_revisions', headRevsSerialized],
+      ]);
     }
 
     if (progressMerged > 0) {

@@ -236,6 +236,41 @@ export class CatalogIdbStorage {
     });
   }
 
+  public async putMetaBatch(records: SyncMetaRecord[]): Promise<void> {
+    if (!records.length) return;
+    const db = await this.open();
+    if (!db) {
+      for (const rec of records) {
+        this.ramMeta.set(rec.key, rec);
+      }
+      return;
+    }
+    return new Promise((resolve, reject) => {
+      let settled = false;
+      const fail = (cause?: unknown) => {
+        if (settled) return;
+        settled = true;
+        reject(new CatalogIdbError('putMetaBatch', cause));
+      };
+      try {
+        const tx = db.transaction(CATALOG_IDB_STORES.SYNC_META, 'readwrite');
+        const store = tx.objectStore(CATALOG_IDB_STORES.SYNC_META);
+        for (const rec of records) {
+          store.put(rec);
+        }
+        tx.oncomplete = () => {
+          if (settled) return;
+          settled = true;
+          resolve();
+        };
+        tx.onerror = () => fail(tx.error);
+        tx.onabort = () => fail(tx.error || new Error('TransactionAborted'));
+      } catch (err) {
+        fail(err);
+      }
+    });
+  }
+
   public async delete(storeName: string, key: string): Promise<void> {
     const db = await this.open();
     if (!db) {

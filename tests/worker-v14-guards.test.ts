@@ -22,6 +22,7 @@ import { loadAppKeyringBundle, saveAppKeyringBundle } from '../scripts/admin-ops
 import { computeZkSourceAllowlistHash } from '../scripts/import-catalog-bulk';
 import { buildCatalogAadV2 } from '../src/crypto/teleport-crypto';
 import {
+  buildR2SnapshotManifestSigningBytes,
   combineRecoverySecret2of2,
   decryptGcmV2Envelope,
   encryptGcmV2Envelope,
@@ -1843,7 +1844,51 @@ async function main() {
     assert.equal(partUpRes.status, 200);
     assert.equal(partUpRes.json.sha256, validSnapSha);
 
-    const manUpRes = await callWorker('POST', '/api/v1/admin/catalog/snapshot', {
+    const validSnapShaB64u = bytesToB64u(Buffer.from(validSnapSha, 'hex'));
+    const snapChunkPrefix = 's/0123456789abcdef0123456789abcdef/';
+    const buildSignedKvManifest = async (opts: {
+      snapshotRev: number;
+      dbEpochId: string;
+      createdAtMs?: number;
+    }) => {
+      const unsigned = {
+        schema: 1 as const,
+        snapshot_rev: opts.snapshotRev,
+        key_version: 1,
+        chunk_prefix: snapChunkPrefix,
+        db_epoch_id: opts.dbEpochId,
+        total_items: 123,
+        created_at_ms: opts.createdAtMs ?? 1_750_000_000_000,
+        chunks: [
+          {
+            file: 'tp-snap-0001.bin',
+            sha256_b64u: validSnapShaB64u,
+            bytes: validSnapPartEnv.length,
+            count: 123,
+          },
+        ],
+      };
+      const sigB64u = await adminKp.sign(buildR2SnapshotManifestSigningBytes(unsigned));
+      return {
+        ...unsigned,
+        version: 1,
+        envelope_version: '0x02',
+        snapshot_revision_id: opts.snapshotRev,
+        parts: [
+          {
+            file: 'tp-snap-0001.bin',
+            sha256: validSnapSha,
+            sha256_b64u: validSnapShaB64u,
+            bytes: validSnapPartEnv.length,
+            item_count: 123,
+          },
+        ],
+        admin_sig_b64u: sigB64u,
+      };
+    };
+
+    // Unsigned manifest upload MUST be rejected (400 SNAPSHOT_MANIFEST_SIGNATURE_REQUIRED)
+    const unsignedManRes = await callWorker('POST', '/api/v1/admin/catalog/snapshot', {
       adminSign: true,
       body: {
         kind: 'manifest',
@@ -1853,12 +1898,46 @@ async function main() {
           key_version: 1,
           snapshot_revision_id: 42,
           db_epoch_id: 'ep_snap_kv',
+          chunk_prefix: snapChunkPrefix,
           total_items: 123,
           parts: [{ file: 'tp-snap-0001.bin', sha256: validSnapSha, bytes: validSnapPartEnv.length, item_count: 123 }],
         },
       },
     });
+    assert.equal(unsignedManRes.status, 400);
+    assert.equal(unsignedManRes.json.error, 'SNAPSHOT_MANIFEST_SIGNATURE_REQUIRED');
+
+    // Mismatched chunks <-> parts MUST be rejected (400 SNAPSHOT_MANIFEST_CHUNKS_PARTS_MISMATCH)
+    const signedMan42 = await buildSignedKvManifest({ snapshotRev: 42, dbEpochId: 'ep_snap_kv' });
+    const mismatchManRes = await callWorker('POST', '/api/v1/admin/catalog/snapshot', {
+      adminSign: true,
+      body: {
+        kind: 'manifest',
+        manifest: {
+          ...signedMan42,
+          parts: [
+            {
+              file: 'tp-snap-0001.bin',
+              sha256: validSnapSha,
+              bytes: validSnapPartEnv.length + 1,
+              item_count: 123,
+            },
+          ],
+        },
+      },
+    });
+    assert.equal(mismatchManRes.status, 400);
+    assert.equal(mismatchManRes.json.error, 'SNAPSHOT_MANIFEST_CHUNKS_PARTS_MISMATCH');
+
+    const manUpRes = await callWorker('POST', '/api/v1/admin/catalog/snapshot', {
+      adminSign: true,
+      body: {
+        kind: 'manifest',
+        manifest: signedMan42,
+      },
+    });
     assert.equal(manUpRes.status, 200);
+    assert.equal(manUpRes.json.signed, true);
 
     // Authenticated user fetches manifest & part from KV
     const snapManRes = await callWorker('GET', '/api/v1/catalog/snapshot', {
@@ -1867,6 +1946,7 @@ async function main() {
     assert.equal(snapManRes.status, 200);
     assert.equal(snapManRes.json.snapshot_revision_id, 42);
     assert.equal(snapManRes.json.parts[0].file, 'tp-snap-0001.bin');
+    assert.equal(snapManRes.json.admin_sig_b64u, signedMan42.admin_sig_b64u);
 
     const manEtag = snapManRes.headers.get('etag') || '';
     assert.ok(manEtag.includes('tp-snap-v1-42-1'));
@@ -1887,7 +1967,25 @@ async function main() {
     assert.equal(badPartNameRes.status, 400);
     assert.equal(badPartNameRes.json.error, 'INVALID_SNAPSHOT_PART');
 
-    console.log('[PASS] 9. Spent Invite (Active User), Daily Cron Invite Cleanup (>7d) & Authenticated KV Catalog Snapshot (/api/v1/catalog/snapshot)');
+    // Anti-Rollback per db_epoch_id: rev 41 under same ep_snap_kv MUST fail with 409
+    const rollbackMan41 = await buildSignedKvManifest({ snapshotRev: 41, dbEpochId: 'ep_snap_kv' });
+    const rollbackRes = await callWorker('POST', '/api/v1/admin/catalog/snapshot', {
+      adminSign: true,
+      body: { kind: 'manifest', manifest: rollbackMan41 },
+    });
+    assert.equal(rollbackRes.status, 409);
+    assert.equal(rollbackRes.json.error, 'SNAPSHOT_REVISION_ROLLBACK');
+
+    // New db_epoch_id allows rev reset to 1
+    const newEpochMan1 = await buildSignedKvManifest({ snapshotRev: 1, dbEpochId: 'ep_snap_kv_2' });
+    const newEpochRes = await callWorker('POST', '/api/v1/admin/catalog/snapshot', {
+      adminSign: true,
+      body: { kind: 'manifest', manifest: newEpochMan1 },
+    });
+    assert.equal(newEpochRes.status, 200);
+    assert.equal(newEpochRes.json.snapshot_revision_id, 1);
+
+    console.log('[PASS] 9. Spent Invite (Active User), Daily Cron Invite Cleanup (>7d) & Authenticated Signed KV Catalog Snapshot (/api/v1/catalog/snapshot)');
   }
 
   // ==========================================================================
