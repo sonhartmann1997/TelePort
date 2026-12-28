@@ -2882,14 +2882,28 @@
         } catch (_e) {}
       }
 
+      let pendingClearCustomBotTokenSync = false;
+
       function saveDeliveryPreferencesClient(partial, syncServer = true, debounceMs = 0) {
         const hasExplicitToken = Boolean(partial && Object.prototype.hasOwnProperty.call(partial, "customBotToken"));
+        const explicitClearRequested = Boolean(
+          (partial && partial.clearCustomBotToken === true) ||
+          (hasExplicitToken && !String(partial.customBotToken || "").trim())
+        );
         const next = { ...getDeliveryPreferencesClient(), ...partial };
-        if (hasExplicitToken) {
+        delete next.clearCustomBotToken;
+        if (explicitClearRequested) {
+          next.customBotToken = "";
+          next.hasCustomBotToken = false;
+          pendingClearCustomBotTokenSync = true;
+        } else if (hasExplicitToken) {
           const trimmedTok = String(partial.customBotToken || "").trim();
           next.hasCustomBotToken = Boolean(trimmedTok);
+          if (trimmedTok) {
+            pendingClearCustomBotTokenSync = false;
+          }
         }
-        persistDeliveryPreferencesLocalClient(next, { explicitToken: hasExplicitToken });
+        persistDeliveryPreferencesLocalClient(next, { explicitToken: hasExplicitToken || explicitClearRequested });
         if (!state.settings) state.settings = {};
         state.settings.deliveryConfig = next;
         const isLocalZeroWorker = Boolean(
@@ -2909,16 +2923,26 @@
             if (window._tpLastWorkerOffline) return;
             const latestPrefs = getDeliveryPreferencesClient();
             const syncPayload = { ...latestPrefs };
-            if (!hasExplicitToken && !String(syncPayload.customBotToken || "").trim()) {
-              delete syncPayload.customBotToken;
-            } else if (hasExplicitToken && !String(syncPayload.customBotToken || "").trim()) {
+            const latestTok = String(syncPayload.customBotToken || "").trim();
+            const shouldClearToken = pendingClearCustomBotTokenSync && !latestTok;
+            if (shouldClearToken) {
               syncPayload.clearCustomBotToken = true;
+              delete syncPayload.customBotToken;
+              pendingClearCustomBotTokenSync = false;
+            } else if (!latestTok) {
+              delete syncPayload.customBotToken;
+            } else {
+              pendingClearCustomBotTokenSync = false;
             }
             apiFetchJson(API_BASE + "/settings", {
               method: "POST",
               headers: { "Content-Type": "application/json" },
               body: JSON.stringify({ chatId, action: "save_delivery_config", deliveryConfig: syncPayload })
-            }).catch(() => {});
+            }).catch(() => {
+              if (shouldClearToken) {
+                pendingClearCustomBotTokenSync = true;
+              }
+            });
           };
           const delay = Number(debounceMs) || 0;
           if (delay > 0) {

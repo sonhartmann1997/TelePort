@@ -876,6 +876,7 @@ internal fun MainActivity.openNativeAppUpdateDialog() {
     installBtn.setOnClickListener {
         val info = latestCheckInfo ?: return@setOnClickListener
         if (downloadInFlight) return@setOnClickListener
+        requestPostNotificationsPermissionIfNeeded()
         downloadInFlight = true
         handingOffVerifiedApk = false
         installBtn.isEnabled = false

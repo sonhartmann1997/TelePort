@@ -7424,7 +7424,158 @@ async function main() {
       assert.equal(row.encrypted_token_b64u, '', `Removed custom bot ${row.bot_id} must have encrypted_token_b64u wiped`);
     }
 
-    console.log('[PASS] 23. delivery_bots Ownership Isolation, Rotation/Clear Deactivation, VIP+getMe+D1 Fail-Closed & Masked /api/tma/settings');
+    // 23j. Save custom bot C -> NEVER persists plaintext customBotToken in KV/D1 user bundle, resolves encrypted token on /api/tma/stream
+    const botTokC = '9230015:CUSTOM_BOT_TEST_OWNER23_BOT_C_555555';
+    const saveC = await callWorker('POST', '/api/tma/settings', {
+      ip: '198.51.100.252',
+      headers: owner23Hdr,
+      body: {
+        action: 'save_delivery_config',
+        deliveryConfig: { targetMode: 'dm', customBotToken: botTokC },
+      },
+    });
+    assert.equal(saveC.status, 200, `saveC must succeed (got ${saveC.status}: ${saveC.text})`);
+    assert.equal(saveC.json?.settings?.deliveryConfig?.hasCustomBotToken, true);
+    assert.equal(saveC.json?.settings?.deliveryConfig?.customBotToken, undefined);
+    for (const [k, v] of kvStore.entries()) {
+      assert.equal(
+        String(v).includes(botTokC),
+        false,
+        `KV entry "${k}" must NEVER store plaintext customBotToken`
+      );
+    }
+    const kvLikeTables = sqlite
+      .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
+      .all() as Array<{ name: string }>;
+    for (const t of kvLikeTables) {
+      if (t.name === 'delivery_bots') continue;
+      const rows = sqlite.prepare(`SELECT * FROM "${t.name}"`).all();
+      for (const r of rows) {
+        assert.equal(
+          JSON.stringify(r).includes(botTokC),
+          false,
+          `D1 table "${t.name}" must NEVER contain plaintext customBotToken`
+        );
+      }
+    }
+
+    // 23k. /api/tma/stream resolves owner's encrypted custom bot token from delivery_bots (no plaintext in user bundle)
+    const tgCallsBeforeStreamC = telegramCalls.length;
+    const streamC = await callWorker('POST', '/api/tma/stream', {
+      ip: '198.51.100.252',
+      headers: owner23Hdr,
+      body: {
+        fileId: 'BAACAgIAAxkBAAIB23kCustomBotDecryptedStream',
+        title: 'Custom Bot Encrypted Stream Test',
+      },
+    });
+    assert.equal(streamC.status, 200, `streamC via encrypted custom bot must succeed (got ${streamC.status}: ${streamC.text})`);
+    const streamCOutbound = telegramCalls.slice(tgCallsBeforeStreamC);
+    assert.ok(
+      streamCOutbound.some((c) => c.url.includes(`bot${botTokC}/`)),
+      `streamC must call Telegram API using decrypted custom bot C from delivery_bots (calls: ${streamCOutbound.map((c) => c.url).join(', ')})`
+    );
+
+    // 23l. save_delivery_config returns 502 on Telegram 5xx and 503 on 429 / network timeout (NOT 400)
+    const transientTok23 = '9230016:CUSTOM_BOT_TEST_UPSTREAM_ERR_666666';
+    try {
+      mockGetMeHandler = () =>
+        new Response(JSON.stringify({ ok: false, error_code: 502, description: 'Bad Gateway' }), { status: 502 });
+      const err5xx = await callWorker('POST', '/api/tma/settings', {
+        ip: '198.51.100.252',
+        headers: owner23Hdr,
+        body: {
+          action: 'save_delivery_config',
+          deliveryConfig: { targetMode: 'dm', customBotToken: transientTok23 },
+        },
+      });
+      assert.equal(err5xx.status, 502, `Telegram 5xx on getMe must return 502 (got ${err5xx.status}: ${err5xx.text})`);
+
+      mockGetMeHandler = () =>
+        new Response(JSON.stringify({ ok: false, error_code: 429, description: 'Too Many Requests' }), { status: 429 });
+      const err429 = await callWorker('POST', '/api/tma/settings', {
+        ip: '198.51.100.252',
+        headers: owner23Hdr,
+        body: {
+          action: 'save_delivery_config',
+          deliveryConfig: { targetMode: 'dm', customBotToken: transientTok23 },
+        },
+      });
+      assert.equal(err429.status, 503, `Telegram 429 on getMe must return 503 (got ${err429.status}: ${err429.text})`);
+
+      mockGetMeHandler = async () => {
+        throw new Error('ECONNRESET simulated network timeout');
+      };
+      const errNet = await callWorker('POST', '/api/tma/settings', {
+        ip: '198.51.100.252',
+        headers: owner23Hdr,
+        body: {
+          action: 'save_delivery_config',
+          deliveryConfig: { targetMode: 'dm', customBotToken: transientTok23 },
+        },
+      });
+      assert.equal(errNet.status, 503, `Network failure on getMe must return 503 (got ${errNet.status}: ${errNet.text})`);
+    } finally {
+      mockGetMeHandler = null;
+    }
+
+    // 23m. Another VIP user CANNOT hijack owner23's active custom bot C via save_delivery_config or /api/tma/custom-bot/verify (409)
+    const otherVip23Id = '900230003';
+    const otherVip23Init = await buildSignedInitData(
+      AUTH_BOT_TOKEN,
+      { id: Number(otherVip23Id), first_name: 'OtherVip23' },
+      Math.floor(now23 / 1000)
+    );
+    const otherVip23Uh = bytesToB64u(await hmacSha256Bytes(USER_ID_PEPPER, otherVip23Id));
+    sqlite.prepare(
+      "INSERT OR REPLACE INTO allowed_users (user_hash, role, status, is_vip, started_bots_mask, created_at, updated_at) VALUES (?, 'member', 'active', 1, 1, ?, ?)"
+    ).run(otherVip23Uh, now23, now23);
+    sqlite.prepare(
+      "INSERT OR REPLACE INTO users (telegram_id, tg_username, first_name, is_admin, is_vip, created_at, last_seen_at) VALUES (?, 'othervip23', 'OtherVip23', 0, 1, ?, ?)"
+    ).run(otherVip23Id, now23, now23);
+    const otherVip23Hdr = {
+      Origin: 'https://teleport.example.com',
+      'User-Agent': ua23,
+      'X-Telegram-Init-Data': otherVip23Init,
+    };
+
+    const hijackSave = await callWorker('POST', '/api/tma/settings', {
+      ip: '198.51.100.252',
+      headers: otherVip23Hdr,
+      body: {
+        action: 'save_delivery_config',
+        deliveryConfig: { targetMode: 'dm', customBotToken: botTokC },
+      },
+    });
+    assert.equal(
+      hijackSave.status,
+      409,
+      `Foreign VIP save_delivery_config on active custom bot must return 409 (got ${hijackSave.status}: ${hijackSave.text})`
+    );
+    assert.equal(hijackSave.json.code, 'CUSTOM_BOT_OWNED_BY_OTHER_USER');
+
+    const hijackVerify = await callWorker('POST', '/api/tma/custom-bot/verify', {
+      ip: '198.51.100.252',
+      headers: otherVip23Hdr,
+      body: { botToken: botTokC, registerWebhook: true },
+    });
+    assert.equal(
+      hijackVerify.status,
+      409,
+      `Foreign VIP /api/tma/custom-bot/verify on active custom bot must return 409 (got ${hijackVerify.status}: ${hijackVerify.text})`
+    );
+    assert.equal(hijackVerify.json.code, 'CUSTOM_BOT_OWNED_BY_OTHER_USER');
+
+    const ownerStillC = sqlite
+      .prepare("SELECT owner_chat_id, is_active FROM delivery_bots WHERE owner_chat_id = ? AND zone = 'custom_webhook' AND is_active = 1")
+      .all(owner23Id) as Array<{ owner_chat_id: string; is_active: number }>;
+    assert.equal(ownerStillC.length, 1, 'Original owner23 must retain sole ownership of active custom bot C');
+    const attackerRows = sqlite
+      .prepare("SELECT bot_id FROM delivery_bots WHERE owner_chat_id = ? AND zone = 'custom_webhook' AND is_active = 1")
+      .all(otherVip23Id) as Array<{ bot_id: string }>;
+    assert.equal(attackerRows.length, 0, 'Hijack attempt must never assign delivery_bots ownership to attacker');
+
+    console.log('[PASS] 23. delivery_bots Ownership Isolation, Encrypted Bundle/Stream, 502/503 Upstream Guards & Hijack Protection');
   }
 
   console.log('\nALL TELEPORT V1.4-FINAL + K2–K6 WORKER-GUARDS & CHAOS TESTS PASSED');

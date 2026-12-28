@@ -137,17 +137,30 @@ object IsolatedAndroidTestRuntime {
         private lateinit var noBackupDir: File
         private lateinit var filesDirFile: File
         private lateinit var cacheDirFile: File
+        lateinit var packageNameOverride: String
+        lateinit var systemServices: MutableMap<String, Any>
+        lateinit var grantedPermissions: MutableSet<String>
 
         fun initDirs(baseDir: File) {
             noBackupDir = File(baseDir, "no_backup").apply { mkdirs() }
             filesDirFile = File(baseDir, "files").apply { mkdirs() }
             cacheDirFile = File(baseDir, "cache").apply { mkdirs() }
+            packageNameOverride = "com.teleport.app"
+            systemServices = HashMap()
+            grantedPermissions = HashSet()
         }
 
         override fun getApplicationContext(): Context = this
+        override fun getPackageName(): String = packageNameOverride
         override fun getNoBackupFilesDir(): File = noBackupDir
         override fun getFilesDir(): File = filesDirFile
         override fun getCacheDir(): File = cacheDirFile
+
+        override fun getSystemService(name: String): Any? = systemServices[name]
+
+        override fun checkSelfPermission(permission: String): Int {
+            return if (grantedPermissions.contains(permission)) 0 else -1
+        }
 
         override fun getSharedPreferences(name: String?, mode: Int): SharedPreferences {
             throw UnsupportedOperationException("SharedPreferences unavailable in JVM unit test")

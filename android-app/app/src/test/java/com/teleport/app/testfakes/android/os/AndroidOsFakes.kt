@@ -37,6 +37,9 @@ class Build {
 
     object VERSION_CODES {
         const val O: Int = 26
+        const val Q: Int = 29
+        const val S: Int = 31
+        const val TIRAMISU: Int = 33
     }
 }
 

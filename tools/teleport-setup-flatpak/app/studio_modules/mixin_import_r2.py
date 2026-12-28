@@ -89,7 +89,7 @@ class ImportR2Mixin:
                 )
             meta = ImportR2Mixin._read_lock_meta_from_fd(cfd)
             try:
-                fcntl.flock(cfd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                fcntl.flock(cfd, fcntl.LOCK_SH | fcntl.LOCK_NB)
             except OSError as flock_exc:
                 if flock_exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EACCES):
                     return True, meta
@@ -98,6 +98,126 @@ class ImportR2Mixin:
         finally:
             try:
                 os.close(cfd)
+            except OSError:
+                pass
+
+    @staticmethod
+    def _acquire_verified_flock_file(target_path: Path, label: str) -> Tuple[int, os.stat_result]:
+        o_nofollow = getattr(os, "O_NOFOLLOW", 0)
+        for _attempt in range(8):
+            try:
+                fd = os.open(str(target_path), os.O_RDWR | os.O_CREAT | o_nofollow, 0o600)
+            except OSError as exc:
+                if exc.errno == errno.ELOOP:
+                    raise RuntimeError(
+                        f"PRIVATE_FILE_SYMLINK_FORBIDDEN ({label}): '{target_path}' must not be a symlink"
+                    ) from exc
+                raise
+
+            try:
+                st_fd = os.fstat(fd)
+                if not stat.S_ISREG(st_fd.st_mode):
+                    raise RuntimeError(
+                        f"PRIVATE_FILE_NOT_A_FILE ({label}): '{target_path}' must be a regular file"
+                    )
+                if hasattr(os, "getuid") and st_fd.st_uid != os.getuid():
+                    raise RuntimeError(
+                        f"PRIVATE_FILE_WRONG_OWNER ({label}): '{target_path}' owned by uid {st_fd.st_uid}"
+                    )
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except OSError as flock_exc:
+                    if flock_exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EACCES):
+                        holder = ImportR2Mixin._read_lock_meta_from_fd(fd)
+                        holder_pid = holder.get("pid") or "unknown"
+                        holder_label = str(holder.get("label") or "unknown")
+                        raise RuntimeError(
+                            f"UPLOAD_LOCK_HELD: Active upload process (pid={holder_pid}, label={holder_label}) already holds '{target_path}'"
+                        ) from flock_exc
+                    raise
+
+                try:
+                    path_st = os.lstat(str(target_path))
+                except OSError as stat_exc:
+                    if stat_exc.errno == errno.ENOENT:
+                        os.close(fd)
+                        fd = -1
+                        continue
+                    raise
+                if stat.S_ISLNK(path_st.st_mode):
+                    raise RuntimeError(
+                        f"PRIVATE_FILE_SYMLINK_FORBIDDEN ({label}): '{target_path}' must not be a symlink"
+                    )
+                if path_st.st_dev != st_fd.st_dev or path_st.st_ino != st_fd.st_ino:
+                    os.close(fd)
+                    fd = -1
+                    continue
+
+                return fd, st_fd
+            except Exception:
+                if fd >= 0:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
+                raise
+
+        raise RuntimeError(f"UPLOAD_LOCK_HELD: Failed to acquire inode-verified lock '{target_path}'")
+
+    @staticmethod
+    def _unlink_owned_inode_and_close(target_path: Path, fd: int, locked_stat: os.stat_result) -> None:
+        try:
+            cur_st = os.lstat(str(target_path))
+            if (
+                not stat.S_ISLNK(cur_st.st_mode)
+                and stat.S_ISREG(cur_st.st_mode)
+                and cur_st.st_dev == locked_stat.st_dev
+                and cur_st.st_ino == locked_stat.st_ino
+            ):
+                os.unlink(str(target_path))
+        except OSError:
+            pass
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+    @staticmethod
+    def _read_owned_regular_file_nofollow(
+        file_path: Path, label: str = "stateFile"
+    ) -> Optional[Tuple[bytes, os.stat_result]]:
+        o_nofollow = getattr(os, "O_NOFOLLOW", 0)
+        try:
+            rfd = os.open(str(file_path), os.O_RDONLY | o_nofollow)
+        except OSError as exc:
+            if exc.errno == errno.ENOENT:
+                return None
+            if exc.errno == errno.ELOOP:
+                raise RuntimeError(
+                    f"PRIVATE_FILE_SYMLINK_FORBIDDEN ({label}): '{file_path}' must not be a symlink"
+                ) from exc
+            raise
+        try:
+            st = os.fstat(rfd)
+            if not stat.S_ISREG(st.st_mode):
+                raise RuntimeError(
+                    f"PRIVATE_FILE_NOT_A_FILE ({label}): '{file_path}' must be a regular file"
+                )
+            if hasattr(os, "getuid") and st.st_uid != os.getuid():
+                raise RuntimeError(
+                    f"PRIVATE_FILE_WRONG_OWNER ({label}): '{file_path}' owned by uid {st.st_uid}"
+                )
+            chunks = bytearray()
+            while True:
+                part = os.read(rfd, 65536)
+                if not part:
+                    break
+                chunks.extend(part)
+            return bytes(chunks), st
+        finally:
+            try:
+                os.close(rfd)
             except OSError:
                 pass
 
@@ -131,82 +251,16 @@ class ImportR2Mixin:
 
         lock_path = resolved_dir / ".teleport-upload.lock"
         child_lock_path = resolved_dir / ".teleport-upload.child.lock"
-        o_nofollow = getattr(os, "O_NOFOLLOW", 0)
-        fd = -1
-        locked_stat: Optional[os.stat_result] = None
 
-        for _attempt in range(8):
-            try:
-                fd = os.open(str(lock_path), os.O_RDWR | os.O_CREAT | o_nofollow, 0o600)
-            except OSError as exc:
-                if exc.errno == errno.ELOOP:
-                    raise RuntimeError(
-                        f"PRIVATE_FILE_SYMLINK_FORBIDDEN (uploadLock): '{lock_path}' must not be a symlink"
-                    ) from exc
-                raise
+        fd, locked_stat = self._acquire_verified_flock_file(lock_path, "uploadLock")
 
-            try:
-                st_fd = os.fstat(fd)
-                if not stat.S_ISREG(st_fd.st_mode):
-                    raise RuntimeError(
-                        f"PRIVATE_FILE_NOT_A_FILE (uploadLock): '{lock_path}' must be a regular file"
-                    )
-                if hasattr(os, "getuid") and st_fd.st_uid != os.getuid():
-                    raise RuntimeError(
-                        f"PRIVATE_FILE_WRONG_OWNER (uploadLock): '{lock_path}' owned by uid {st_fd.st_uid}"
-                    )
-                try:
-                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                except OSError as flock_exc:
-                    if flock_exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EACCES):
-                        holder = self._read_lock_meta_from_fd(fd)
-                        holder_pid = holder.get("pid") or "unknown"
-                        holder_label = str(holder.get("label") or "unknown")
-                        raise RuntimeError(
-                            f"UPLOAD_LOCK_HELD: Active upload process (pid={holder_pid}, label={holder_label}) already holds '{lock_path}'"
-                        ) from flock_exc
-                    raise
-
-                try:
-                    path_st = os.lstat(str(lock_path))
-                except OSError as stat_exc:
-                    if stat_exc.errno == errno.ENOENT:
-                        os.close(fd)
-                        fd = -1
-                        continue
-                    raise
-                if stat.S_ISLNK(path_st.st_mode):
-                    raise RuntimeError(
-                        f"PRIVATE_FILE_SYMLINK_FORBIDDEN (uploadLock): '{lock_path}' must not be a symlink"
-                    )
-                if path_st.st_dev != st_fd.st_dev or path_st.st_ino != st_fd.st_ino:
-                    os.close(fd)
-                    fd = -1
-                    continue
-
-                locked_stat = st_fd
-                break
-            except Exception:
-                if fd >= 0:
-                    try:
-                        os.close(fd)
-                    except OSError:
-                        pass
-                    fd = -1
-                raise
-
-        if fd < 0 or locked_stat is None:
-            raise RuntimeError(f"UPLOAD_LOCK_HELD: Failed to acquire inode-verified lock '{lock_path}'")
-
+        # BEFORE modifying `.teleport-upload.lock`, acquire inode-verified LOCK_EX on `.teleport-upload.child.lock`.
+        # If an active/orphaned child holds it, close `fd` untouched (without unlinking lock_path) and propagate
+        # UPLOAD_LOCK_HELD. Otherwise write fresh parent metadata and cleanly unlink any stale child lockfile.
+        child_fd = -1
+        child_stat: Optional[os.stat_result] = None
         try:
-            child_held, child_meta = self._probe_child_lock_held(child_lock_path)
-            if child_held:
-                child_pid = child_meta.get("pid") or "unknown"
-                child_label = str(child_meta.get("label") or "child-upload")
-                raise RuntimeError(
-                    f"UPLOAD_LOCK_HELD: Active child upload process (pid={child_pid}, label={child_label}) still holds '{child_lock_path}'"
-                )
-
+            child_fd, child_stat = self._acquire_verified_flock_file(child_lock_path, "uploadChildLock")
             token = secrets.token_hex(16)
             payload = (
                 json.dumps(
@@ -225,11 +279,15 @@ class ImportR2Mixin:
             os.pwrite(fd, payload, 0)
             os.fchmod(fd, 0o600)
         except Exception:
+            if child_fd >= 0 and child_stat is not None:
+                self._unlink_owned_inode_and_close(child_lock_path, child_fd, child_stat)
             try:
                 os.close(fd)
             except OSError:
                 pass
             raise
+
+        self._unlink_owned_inode_and_close(child_lock_path, child_fd, child_stat)
 
         lock_env = {
             "TELEPORT_UPLOAD_LOCK_OWNER_PID": str(os.getpid()),
@@ -241,21 +299,7 @@ class ImportR2Mixin:
         try:
             yield lock_env
         finally:
-            try:
-                cur_st = os.lstat(str(lock_path))
-                if (
-                    not stat.S_ISLNK(cur_st.st_mode)
-                    and stat.S_ISREG(cur_st.st_mode)
-                    and cur_st.st_dev == locked_stat.st_dev
-                    and cur_st.st_ino == locked_stat.st_ino
-                ):
-                    os.unlink(str(lock_path))
-            except OSError:
-                pass
-            try:
-                os.close(fd)
-            except OSError:
-                pass
+            self._unlink_owned_inode_and_close(lock_path, fd, locked_stat)
 
     def _format_eta_seconds(self, seconds: float) -> str:
         sec = max(1, int(round(seconds)))
@@ -1591,33 +1635,36 @@ class ImportR2Mixin:
                             )
 
                         # Promote pending delta state ONLY when delta_mode was active and remote D1 upload succeeded!
-                        # Cross-device safe (/tmp tmpfs -> /home): mkstemp (0600) in target dir, then atomic os.replace!
-                        if enc_opts["delta_mode"] and pending_state.is_file() and not pending_state.is_symlink():
-                            self._ensure_import_dir_0700(state_target.parent)
-                            data = pending_state.read_bytes()
-                            fd, tmp_target = tempfile.mkstemp(prefix=f".{state_target.name}.tmp.", dir=str(state_target.parent))
-                            try:
-                                os.fchmod(fd, 0o600)
-                                with os.fdopen(fd, "wb") as fh:
-                                    fd = -1
-                                    fh.write(data)
-                                os.replace(tmp_target, str(state_target))
-                                self._chmod_import_file_0600(state_target)
-                            except Exception:
-                                if fd >= 0:
+                        # Cross-device safe (/tmp tmpfs -> /home): O_NOFOLLOW FD read + mkstemp (0600) + atomic os.replace!
+                        if enc_opts["delta_mode"]:
+                            pending_loaded = self._read_owned_regular_file_nofollow(
+                                pending_state, "pendingDeltaState"
+                            )
+                            if pending_loaded is not None:
+                                data, pending_st = pending_loaded
+                                self._ensure_import_dir_0700(state_target.parent)
+                                fd, tmp_target = tempfile.mkstemp(
+                                    prefix=f".{state_target.name}.tmp.", dir=str(state_target.parent)
+                                )
+                                try:
+                                    os.fchmod(fd, 0o600)
+                                    with os.fdopen(fd, "wb") as fh:
+                                        fd = -1
+                                        fh.write(data)
+                                    os.replace(tmp_target, str(state_target))
+                                    self._chmod_import_file_0600(state_target)
+                                except Exception:
+                                    if fd >= 0:
+                                        try:
+                                            os.close(fd)
+                                        except OSError:
+                                            pass
                                     try:
-                                        os.close(fd)
+                                        os.unlink(tmp_target)
                                     except OSError:
                                         pass
-                                try:
-                                    os.unlink(tmp_target)
-                                except OSError:
-                                    pass
-                                raise
-                            try:
-                                pending_state.unlink()
-                            except OSError:
-                                pass
+                                    raise
+                                self._unlink_owned_inode_and_close(pending_state, -1, pending_st)
                         for stale_f in (existing_ckpt, source_meta):
                             try:
                                 if stale_f.is_file():

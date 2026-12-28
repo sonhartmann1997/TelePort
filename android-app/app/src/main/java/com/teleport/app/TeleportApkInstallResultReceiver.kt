@@ -17,6 +17,10 @@ import android.content.Intent
 class TeleportApkInstallResultReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context?, intent: Intent?) {
         val appCtx = context?.applicationContext ?: context ?: return
+        if (intent?.action == TeleportAppUpdater.ACTION_APK_UPDATE_CONFIRM_DISMISSED) {
+            TeleportAppUpdater.onUpdateConfirmNotificationDismissed(appCtx, intent)
+            return
+        }
         val pendingResult = goAsync()
         var handedOff = false
         try {

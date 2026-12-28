@@ -3471,8 +3471,40 @@ assert rejected_tbl, "_query_d1_table_row_count must enforce strict table allowl
       'Remote D1 migration 0003_delivery_bots_ownership.sql must NEVER contain BEGIN TRANSACTION or COMMIT'
     );
     assert.ok(mig0003Sql.includes('owner_chat_id'), 'Migration 0003 must add owner_chat_id to delivery_bots');
+    assert.ok(
+      mig0003Sql.includes('system_meta') && mig0003Sql.includes('schema_version = MAX(schema_version, 3)'),
+      'Migration 0003 must advance system_meta.schema_version = 3 monotonically'
+    );
+    assert.ok(
+      mig0003Sql.includes('duplicate column name'),
+      'Migration 0003 must document SQLite duplicate column name handling when ensureTeleportV1Schema already ran'
+    );
 
-    // Execute 0003 migration against a legacy SQLite schema without owner_chat_id
+    const splitSqlStatements = (sqlText: string): string[] =>
+      sqlText
+        .replace(/--[^\n]*/g, '')
+        .split(';')
+        .map((s) => s.trim())
+        .filter(Boolean);
+
+    const applyMigration0003Idempotent = (db: { exec: (s: string) => void }, sqlText: string): { duplicateColIgnored: number } => {
+      let duplicateColIgnored = 0;
+      for (const stmt of splitSqlStatements(sqlText)) {
+        try {
+          db.exec(`${stmt};`);
+        } catch (err: any) {
+          const msg = String(err?.message || err || '');
+          if (/^ALTER\s+TABLE\s+delivery_bots\s+ADD\s+COLUMN\s+owner_chat_id\b/i.test(stmt) && /duplicate column name/i.test(msg)) {
+            duplicateColIgnored += 1;
+            continue;
+          }
+          throw err;
+        }
+      }
+      return { duplicateColIgnored };
+    };
+
+    // Execute 0003 migration against a legacy SQLite schema matching 04-d1-database.js (pre-owner_chat_id)
     const { DatabaseSync } = await import('node:sqlite');
     const migDb = new DatabaseSync(':memory:');
     try {
@@ -3483,24 +3515,44 @@ assert rejected_tbl, "_query_d1_table_row_count must enforce strict table allowl
           applied_at INTEGER NOT NULL,
           checksum_sha256 TEXT NOT NULL DEFAULT ''
         );
+        CREATE TABLE system_meta (
+          id INTEGER PRIMARY KEY CHECK (id = 1),
+          schema_version INTEGER NOT NULL DEFAULT 1,
+          db_epoch_id TEXT NOT NULL,
+          current_key_version INTEGER NOT NULL DEFAULT 1,
+          min_write_key_version INTEGER NOT NULL DEFAULT 1,
+          catalog_revision_id INTEGER NOT NULL DEFAULT 0,
+          min_supported_app_version TEXT NOT NULL DEFAULT '1.0.0',
+          client_api_version INTEGER NOT NULL DEFAULT 1,
+          ingest_pub_key TEXT NOT NULL DEFAULT '',
+          beacon_chat_id TEXT NOT NULL DEFAULT '',
+          last_cleanup_at INTEGER NOT NULL DEFAULT 0,
+          updated_at INTEGER NOT NULL
+        );
+        INSERT INTO system_meta (id, schema_version, db_epoch_id, current_key_version, min_write_key_version, catalog_revision_id, updated_at)
+        VALUES (1, 2, 'ep_test_v2', 1, 1, 0, 1000);
         CREATE TABLE delivery_bots (
           bot_id TEXT PRIMARY KEY,
           bot_username TEXT NOT NULL DEFAULT '',
-          encrypted_token_b64u TEXT NOT NULL,
-          zone TEXT NOT NULL DEFAULT 'eu',
-          mode TEXT NOT NULL DEFAULT 'delivery',
-          is_active INTEGER NOT NULL DEFAULT 1,
+          zone TEXT NOT NULL DEFAULT 'eu-central',
+          mode TEXT NOT NULL DEFAULT 'delivery' CHECK (mode IN ('delivery','transfer','federated_peer')),
+          encrypted_token_b64u TEXT NOT NULL DEFAULT '',
+          peer_origin TEXT NOT NULL DEFAULT '',
+          accessible_channels_json TEXT NOT NULL DEFAULT '[]',
+          is_active INTEGER NOT NULL DEFAULT 1 CHECK (is_active IN (0,1)),
           health_status TEXT NOT NULL DEFAULT 'healthy',
-          last_error_code INTEGER NOT NULL DEFAULT 0,
-          flood_wait_until INTEGER NOT NULL DEFAULT 0,
+          flood_until INTEGER NOT NULL DEFAULT 0,
+          fail_count INTEGER NOT NULL DEFAULT 0,
+          last_used_at INTEGER NOT NULL DEFAULT 0,
           created_at INTEGER NOT NULL,
           updated_at INTEGER NOT NULL
         );
-        INSERT INTO delivery_bots (bot_id, bot_username, encrypted_token_b64u, zone, mode, is_active, health_status, created_at, updated_at)
-        VALUES ('pool_1', 'PoolBot1', 'enc_pool_token', 'eu', 'delivery', 1, 'healthy', 1000, 1000);
-        INSERT INTO delivery_bots (bot_id, bot_username, encrypted_token_b64u, zone, mode, is_active, health_status, created_at, updated_at)
-        VALUES ('legacy_custom_1', 'LegacyCustom', 'enc_legacy_custom', 'custom_webhook', 'delivery', 1, 'custom_webhook', 1000, 1000);
+        INSERT INTO delivery_bots (bot_id, bot_username, zone, mode, encrypted_token_b64u, is_active, health_status, created_at, updated_at)
+        VALUES ('pool_1', 'PoolBot1', 'eu-central', 'delivery', 'enc_pool_token', 1, 'healthy', 1000, 1000);
+        INSERT INTO delivery_bots (bot_id, bot_username, zone, mode, encrypted_token_b64u, is_active, health_status, created_at, updated_at)
+        VALUES ('legacy_custom_1', 'LegacyCustom', 'custom_webhook', 'delivery', 'enc_legacy_custom', 1, 'custom_webhook', 1000, 1000);
       `);
+      // First run on legacy DB without owner_chat_id succeeds directly via exec()
       migDb.exec(mig0003Sql);
 
       const poolRow = migDb
@@ -3516,10 +3568,86 @@ assert rejected_tbl, "_query_d1_table_row_count must enforce strict table allowl
       assert.equal(legacyCustom.is_active, 0, 'Legacy unowned custom_webhook bot must be deactivated by migration 0003');
       assert.equal(legacyCustom.encrypted_token_b64u, '', 'Legacy unowned custom_webhook bot token must be wiped by migration 0003');
 
+      const metaAfter0003 = migDb
+        .prepare('SELECT schema_version FROM system_meta WHERE id = 1')
+        .get() as { schema_version: number };
+      assert.equal(metaAfter0003.schema_version, 3, 'Migration 0003 must advance system_meta.schema_version to 3');
+
       const migRec = migDb
         .prepare('SELECT version, name FROM schema_migrations WHERE version = 3')
         .get() as { version: number; name: string } | undefined;
       assert.ok(migRec && migRec.version === 3, 'Migration 0003 must record version 3 in schema_migrations');
+
+      // Insert an owned custom_webhook row and re-run 0003 (idempotency + duplicate column name tolerance)
+      migDb.exec(`
+        INSERT INTO delivery_bots (bot_id, bot_username, zone, mode, encrypted_token_b64u, owner_chat_id, is_active, health_status, created_at, updated_at)
+        VALUES ('owned_custom_1', 'OwnedCustom', 'custom_webhook', 'delivery', 'enc_owned_token', '99112233', 1, 'custom_webhook', 2000, 2000);
+      `);
+      const rerunRes = applyMigration0003Idempotent(migDb, mig0003Sql);
+      assert.equal(rerunRes.duplicateColIgnored, 1, 'Re-running 0003 on DB with existing owner_chat_id must ignore only duplicate column name');
+      const ownedAfterRerun = migDb
+        .prepare("SELECT owner_chat_id, is_active, encrypted_token_b64u FROM delivery_bots WHERE bot_id = 'owned_custom_1'")
+        .get() as { owner_chat_id: string; is_active: number; encrypted_token_b64u: string };
+      assert.equal(ownedAfterRerun.owner_chat_id, '99112233');
+      assert.equal(ownedAfterRerun.is_active, 1, 'Idempotent 0003 re-run must preserve owned custom_webhook bots');
+      assert.equal(ownedAfterRerun.encrypted_token_b64u, 'enc_owned_token');
+
+      // Parity check with worker-modules/04-d1-database.js DDL & runtime hygiene UPDATE
+      const d1ModSrc = fs.readFileSync(path.resolve(process.cwd(), 'worker-modules/04-d1-database.js'), 'utf8');
+      assert.ok(
+        d1ModSrc.includes("UPDATE delivery_bots SET is_active = 0, encrypted_token_b64u = '', updated_at = ?1 WHERE zone = 'custom_webhook' AND COALESCE(owner_chat_id, '') = ''"),
+        '04-d1-database.js ensureTeleportV1Schema must execute the exact same fail-closed hygiene UPDATE as migration 0003'
+      );
+      const ddlMatch = d1ModSrc.match(/"(CREATE TABLE IF NOT EXISTS delivery_bots \([^"]+\))"/);
+      assert.ok(ddlMatch, '04-d1-database.js must contain delivery_bots CREATE TABLE DDL');
+
+      const runtimeDb = new DatabaseSync(':memory:');
+      try {
+        runtimeDb.exec(`
+          CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at INTEGER NOT NULL, checksum_sha256 TEXT NOT NULL);
+          CREATE TABLE system_meta (id INTEGER PRIMARY KEY CHECK (id = 1), schema_version INTEGER NOT NULL DEFAULT 1, db_epoch_id TEXT NOT NULL, current_key_version INTEGER NOT NULL DEFAULT 1, min_write_key_version INTEGER NOT NULL DEFAULT 1, catalog_revision_id INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL);
+          ${ddlMatch[1]};
+        `);
+        const runtimeCols = (runtimeDb.prepare("PRAGMA table_info('delivery_bots')").all() as Array<{ name: string }>)
+          .map((c) => c.name)
+          .sort();
+        const migratedCols = (migDb.prepare("PRAGMA table_info('delivery_bots')").all() as Array<{ name: string }>)
+          .map((c) => c.name)
+          .sort();
+        assert.deepEqual(
+          migratedCols,
+          runtimeCols,
+          'Migrated delivery_bots column schema must match 04-d1-database.js runtime DDL with 100% parity'
+        );
+
+        // Apply 0003 on top of runtime-bootstrapped DB (where owner_chat_id already exists)
+        runtimeDb.exec(`
+          INSERT INTO system_meta (id, schema_version, db_epoch_id, current_key_version, min_write_key_version, catalog_revision_id, updated_at)
+          VALUES (1, 1, 'ep_runtime', 1, 1, 0, 1000);
+          INSERT INTO delivery_bots (bot_id, bot_username, zone, mode, encrypted_token_b64u, owner_chat_id, is_active, health_status, created_at, updated_at)
+          VALUES ('rt_unowned', 'RtUnowned', 'custom_webhook', 'delivery', 'enc_stale', '', 1, 'custom_webhook', 1000, 1000);
+          INSERT INTO delivery_bots (bot_id, bot_username, zone, mode, encrypted_token_b64u, owner_chat_id, is_active, health_status, created_at, updated_at)
+          VALUES ('rt_owned', 'RtOwned', 'custom_webhook', 'delivery', 'enc_valid', '55443322', 1, 'custom_webhook', 1000, 1000);
+        `);
+        const rtApply = applyMigration0003Idempotent(runtimeDb, mig0003Sql);
+        assert.equal(rtApply.duplicateColIgnored, 1, 'Applying 0003 after runtime bootstrap must safely skip duplicate owner_chat_id column');
+        const rtUnowned = runtimeDb
+          .prepare("SELECT is_active, encrypted_token_b64u FROM delivery_bots WHERE bot_id = 'rt_unowned'")
+          .get() as { is_active: number; encrypted_token_b64u: string };
+        const rtOwned = runtimeDb
+          .prepare("SELECT is_active, encrypted_token_b64u FROM delivery_bots WHERE bot_id = 'rt_owned'")
+          .get() as { is_active: number; encrypted_token_b64u: string };
+        const rtMeta = runtimeDb
+          .prepare('SELECT schema_version FROM system_meta WHERE id = 1')
+          .get() as { schema_version: number };
+        assert.equal(rtUnowned.is_active, 0);
+        assert.equal(rtUnowned.encrypted_token_b64u, '');
+        assert.equal(rtOwned.is_active, 1);
+        assert.equal(rtOwned.encrypted_token_b64u, 'enc_valid');
+        assert.equal(rtMeta.schema_version, 3);
+      } finally {
+        runtimeDb.close();
+      }
     } finally {
       migDb.close();
     }
@@ -3640,7 +3768,88 @@ assert rejected_tbl, "_query_d1_table_row_count must enforce strict table allowl
   }
   console.log('[PASS] 33. delivery_bots ownership migration (0003), fail-closed custom webhookSecret, Android BAL contract & topbar intact');
 
-  console.log('ALL_AUDIT_2026_HARDENING_TESTS_PASSED (33/33)');
+  // 34. Custom-Bot Settings-Bundle Encryption, Debounce-Clear, webhookSecret Studio UI & Updater Lifecycle Hardening
+  {
+    const {
+      generateCustomWebhookSecret,
+      isValidCustomWebhookSecret,
+    } = await import('../src/utils/telegramIntegration.ts');
+
+    const sec1 = generateCustomWebhookSecret();
+    const sec2 = generateCustomWebhookSecret();
+    assert.ok(isValidCustomWebhookSecret(sec1), `Generated webhookSecret "${sec1}" must pass validation`);
+    assert.ok(isValidCustomWebhookSecret(sec2), `Generated webhookSecret "${sec2}" must pass validation`);
+    assert.notEqual(sec1, sec2, 'CSPRNG generateCustomWebhookSecret must produce unique values');
+    assert.ok(sec1.length >= 24 && /^[A-Za-z0-9_-]+$/.test(sec1), 'Generated secret must be >= 24 Base64URL chars');
+
+    const inspectorSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/components/ResponseInspector.tsx'), 'utf8');
+    const kvMgrSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/components/KVStorageManager.tsx'), 'utf8');
+    assert.ok(
+      inspectorSrc.includes('inspector-webhook-secret') &&
+        inspectorSrc.includes('generateCustomWebhookSecret') &&
+        inspectorSrc.includes('isValidCustomWebhookSecret'),
+      'ResponseInspector.tsx must expose webhookSecret input, CSPRNG generator, and validation guard'
+    );
+    assert.ok(
+      kvMgrSrc.includes('kv-modal-webhook-secret') &&
+        kvMgrSrc.includes('generateCustomWebhookSecret') &&
+        kvMgrSrc.includes('isValidCustomWebhookSecret'),
+      'KVStorageManager.tsx must expose webhookSecret input, CSPRNG generator, and validation guard'
+    );
+
+    const bundlesSrc = fs.readFileSync(path.resolve(process.cwd(), 'worker-modules/03c-telegram-kv-user-bundles.js'), 'utf8');
+    const webhookRouterSrc = fs.readFileSync(path.resolve(process.cwd(), 'worker-modules/07d-webhook-router-dispatch.js'), 'utf8');
+    const stageEpSrc = fs.readFileSync(path.resolve(process.cwd(), 'worker-modules/08f-1-tma-js-detail-stage-episodes.js'), 'utf8');
+    assert.ok(
+      bundlesSrc.includes('stripPlaintextCustomBotTokenFromSettings') &&
+        bundlesSrc.includes('loadOwnerCustomBotTokenFromD1'),
+      '03c-telegram-kv-user-bundles.js must strip plaintext customBotToken and load encrypted token from D1'
+    );
+    assert.ok(
+      webhookRouterSrc.includes('loadOwnerCustomBotTokenFromD1(') &&
+        !webhookRouterSrc.includes('curDeliv.customBotToken'),
+      '07d-webhook-router-dispatch.js must load custom bot token via loadOwnerCustomBotTokenFromD1 instead of plaintext curDeliv.customBotToken'
+    );
+    assert.ok(
+      stageEpSrc.includes('pendingClearCustomBotTokenSync'),
+      '08f-1-tma-js-detail-stage-episodes.js must preserve sticky clearCustomBotToken across debounced saves'
+    );
+
+    const updaterKt = fs.readFileSync(
+      path.resolve(process.cwd(), 'android-app/app/src/main/java/com/teleport/app/TeleportAppUpdater.kt'),
+      'utf8'
+    );
+    const mainActKt = fs.readFileSync(
+      path.resolve(process.cwd(), 'android-app/app/src/main/java/com/teleport/app/MainActivity.kt'),
+      'utf8'
+    );
+    const settingsKt = fs.readFileSync(
+      path.resolve(process.cwd(), 'android-app/app/src/main/java/com/teleport/app/MainActivitySettingsAndUploader.kt'),
+      'utf8'
+    );
+    assert.ok(
+      updaterKt.includes('PENDING_SESSION_TTL_MS') &&
+        updaterKt.includes('ACTION_APK_UPDATE_CONFIRM_DISMISSED') &&
+        updaterKt.includes('setDeleteIntent(') &&
+        updaterKt.includes('PendingIntent.FLAG_NO_CREATE'),
+      'TeleportAppUpdater.kt must enforce deferred confirm TTL, deleteIntent dismissal, and PendingIntent revocation'
+    );
+    const handleOutcomeStart = mainActKt.indexOf('internal fun handleVerifiedApkInstallOutcome(');
+    const handleOutcomeEnd = mainActKt.indexOf('internal fun launchVerifiedApkInstallFlow(', handleOutcomeStart);
+    assert.ok(handleOutcomeStart > 0 && handleOutcomeEnd > handleOutcomeStart, 'handleVerifiedApkInstallOutcome must exist in MainActivity.kt');
+    const handleOutcomeBody = mainActKt.slice(handleOutcomeStart, handleOutcomeEnd);
+    assert.ok(
+      !handleOutcomeBody.includes('mainHandler.post'),
+      'MainActivity.kt handleVerifiedApkInstallOutcome must not re-hop install callbacks onto mainHandler'
+    );
+    assert.ok(
+      settingsKt.includes('requestPostNotificationsPermissionIfNeeded()'),
+      'MainActivitySettingsAndUploader.kt must request POST_NOTIFICATIONS permission in the APK update flow'
+    );
+  }
+  console.log('[PASS] 34. Custom-bot bundle encryption, debounce-clear, webhookSecret Studio UI & Android updater lifecycle invariants');
+
+  console.log('ALL_AUDIT_2026_HARDENING_TESTS_PASSED (34/34)');
 }
 
 runTests().catch((err) => {

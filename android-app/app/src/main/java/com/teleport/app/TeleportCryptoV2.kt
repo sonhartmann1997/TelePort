@@ -3,7 +3,11 @@ package com.teleport.app
 import com.google.crypto.tink.subtle.Ed25519Sign
 import com.google.crypto.tink.subtle.Ed25519Verify
 import com.google.crypto.tink.subtle.X25519
+import java.io.BufferedInputStream
 import java.io.ByteArrayOutputStream
+import java.io.IOException
+import java.io.InputStream
+import java.io.PushbackInputStream
 import java.math.BigInteger
 import java.net.URI
 import java.nio.ByteBuffer
@@ -959,6 +963,407 @@ object TeleportCryptoV2 {
             Arrays.fill(mat.subkey, 0.toByte())
             padded?.let { Arrays.fill(it, 0.toByte()) }
             inflated?.let { Arrays.fill(it, 0.toByte()) }
+        }
+    }
+
+    private fun readFullyStrict(input: InputStream, dst: ByteArray): Int {
+        var total = 0
+        while (total < dst.size) {
+            val n = input.read(dst, total, dst.size - total)
+            if (n < 0) break
+            total += n
+        }
+        return total
+    }
+
+    /**
+     * Streaming RFC-4648 unpadded Base64URL decoder for encrypted snapshot files (no full-file `readBytes()`
+     * or intermediate UTF-16 `String` allocation). Trims only leading/trailing ASCII whitespace and enforces
+     * canonical zero trailing bits and a strict byte cap.
+     */
+    private class StreamingBase64UrlInputStream(
+        private val source: InputStream,
+        private val maxEncodedBytes: Long
+    ) : InputStream() {
+        private val rawBuf = ByteArray(16 * 1024)
+        private val outBuf = ByteArray(12 * 1024 + 4)
+        private var outPos = 0
+        private var outLimit = 0
+        private val quad = IntArray(4)
+        private var quadLen = 0
+        private var started = false
+        private var sawTrailingWhitespace = false
+        private var eof = false
+        private var totalEncodedNonWs = 0L
+        private val singleByte = ByteArray(1)
+
+        override fun read(): Int {
+            val n = read(singleByte, 0, 1)
+            return if (n == -1) -1 else (singleByte[0].toInt() and 0xFF)
+        }
+
+        override fun read(b: ByteArray, off: Int, len: Int): Int {
+            if (len == 0) return 0
+            while (outPos >= outLimit) {
+                if (eof) return -1
+                fillOutBuffer()
+            }
+            val avail = outLimit - outPos
+            val toCopy = minOf(avail, len)
+            System.arraycopy(outBuf, outPos, b, off, toCopy)
+            outPos += toCopy
+            return toCopy
+        }
+
+        private fun isAsciiWhitespace(code: Int): Boolean {
+            return code == ' '.code || code == '\t'.code || code == '\r'.code || code == '\n'.code
+        }
+
+        private fun fillOutBuffer() {
+            outPos = 0
+            outLimit = 0
+            while (outLimit == 0 && !eof) {
+                val n = source.read(rawBuf, 0, rawBuf.size)
+                if (n < 0) {
+                    eof = true
+                    flushTrailingQuad()
+                    return
+                }
+                for (i in 0 until n) {
+                    val code = rawBuf[i].toInt() and 0xFF
+                    if (isAsciiWhitespace(code)) {
+                        if (started) {
+                            sawTrailingWhitespace = true
+                        }
+                        continue
+                    }
+                    if (sawTrailingWhitespace) {
+                        throw IllegalArgumentException("Unexpected non-whitespace after Base64URL payload")
+                    }
+                    started = true
+                    totalEncodedNonWs++
+                    if (totalEncodedNonWs > maxEncodedBytes) {
+                        throw SecurityException("GCM_V2_ENVELOPE_TOO_LARGE")
+                    }
+                    val v = if (code in 0..127) B64U_DECODE[code] else -1
+                    if (v < 0) {
+                        throw IllegalArgumentException("Invalid Base64URL character: '${code.toChar()}'")
+                    }
+                    quad[quadLen++] = v
+                    if (quadLen == 4) {
+                        val c0 = quad[0]
+                        val c1 = quad[1]
+                        val c2 = quad[2]
+                        val c3 = quad[3]
+                        outBuf[outLimit++] = ((c0 shl 2) or (c1 ushr 4)).toByte()
+                        outBuf[outLimit++] = (((c1 and 0x0F) shl 4) or (c2 ushr 2)).toByte()
+                        outBuf[outLimit++] = (((c2 and 0x03) shl 6) or c3).toByte()
+                        quadLen = 0
+                    }
+                }
+            }
+        }
+
+        private fun flushTrailingQuad() {
+            when (quadLen) {
+                0 -> return
+                1 -> throw IllegalArgumentException("Invalid Base64URL length")
+                2 -> {
+                    val c0 = quad[0]
+                    val c1 = quad[1]
+                    if ((c1 and 0x0F) != 0) {
+                        throw IllegalArgumentException("Non-canonical Base64URL trailing bits")
+                    }
+                    outBuf[outLimit++] = ((c0 shl 2) or (c1 ushr 4)).toByte()
+                    quadLen = 0
+                }
+                3 -> {
+                    val c0 = quad[0]
+                    val c1 = quad[1]
+                    val c2 = quad[2]
+                    if ((c2 and 0x03) != 0) {
+                        throw IllegalArgumentException("Non-canonical Base64URL trailing bits")
+                    }
+                    outBuf[outLimit++] = ((c0 shl 2) or (c1 ushr 4)).toByte()
+                    outBuf[outLimit++] = (((c1 and 0x0F) shl 4) or (c2 ushr 2)).toByte()
+                    quadLen = 0
+                }
+            }
+        }
+
+        override fun close() {
+            Arrays.fill(rawBuf, 0.toByte())
+            Arrays.fill(outBuf, 0.toByte())
+            singleByte[0] = 0
+        }
+    }
+
+    /**
+     * Streaming RFC-1951 raw-DEFLATE reader over an already-GCM-authenticated compact buffer.
+     * Enforces [maxInflateBytes], Fire OS 6 dummy-EOF-byte compatibility, and trailing-byte rejection
+     * without ever materializing the full inflated JSON `ByteArray` or UTF-16 `String` in RAM.
+     */
+    private class BoundedRawDeflateInputStream(
+        private val src: ByteArray,
+        srcOffset: Int,
+        srcLength: Int,
+        private val maxInflateBytes: Int
+    ) : InputStream() {
+        private val inflater = Inflater(true)
+        private val singleByte = ByteArray(1)
+        private var totalInflated = 0L
+        private var dummyFed = false
+        private var eofVerified = false
+        private var closed = false
+
+        init {
+            inflater.setInput(src, srcOffset, srcLength)
+        }
+
+        override fun read(): Int {
+            val n = read(singleByte, 0, 1)
+            return if (n == -1) -1 else (singleByte[0].toInt() and 0xFF)
+        }
+
+        override fun read(b: ByteArray, off: Int, len: Int): Int {
+            if (closed) throw IOException("BoundedRawDeflateInputStream closed")
+            if (len == 0) return 0
+            if (eofVerified) return -1
+            while (true) {
+                if (inflater.finished()) {
+                    verifyEndOnce()
+                    return -1
+                }
+                val n = try {
+                    inflater.inflate(b, off, len)
+                } catch (e: DataFormatException) {
+                    throw SecurityException("GCM_V2_DEFLATE_CORRUPT", e)
+                }
+                if (n > 0) {
+                    totalInflated += n.toLong()
+                    if (totalInflated > maxInflateBytes.toLong()) {
+                        throw SecurityException("GCM_V2_INFLATE_LIMIT_EXCEEDED:$maxInflateBytes")
+                    }
+                    return n
+                }
+                if (inflater.finished()) {
+                    verifyEndOnce()
+                    return -1
+                }
+                if (inflater.needsDictionary()) {
+                    throw SecurityException("GCM_V2_INCOMPLETE_DEFLATE")
+                }
+                if (inflater.needsInput()) {
+                    if (!dummyFed) {
+                        dummyFed = true
+                        inflater.setInput(byteArrayOf(0))
+                    } else {
+                        throw SecurityException("GCM_V2_INCOMPLETE_DEFLATE")
+                    }
+                }
+            }
+        }
+
+        fun verifyStreamEndedCleanly() {
+            if (eofVerified) return
+            val drain = ByteArray(256)
+            try {
+                while (read(drain, 0, drain.size) != -1) {
+                    // Any remaining bytes still count against maxInflateBytes and verifyEndOnce().
+                }
+            } finally {
+                Arrays.fill(drain, 0.toByte())
+            }
+        }
+
+        private fun verifyEndOnce() {
+            if (eofVerified) return
+            if (dummyFed) {
+                if (inflater.remaining != 1) {
+                    throw SecurityException("GCM_V2_INCOMPLETE_DEFLATE")
+                }
+            } else if (inflater.remaining != 0) {
+                throw SecurityException("GCM_V2_TRAILING_DEFLATE_BYTES")
+            }
+            eofVerified = true
+        }
+
+        override fun close() {
+            if (!closed) {
+                closed = true
+                singleByte[0] = 0
+                inflater.end()
+            }
+        }
+    }
+
+    /**
+     * Streams an encrypted `0x02` (or legacy `0x01`) snapshot chunk from [rawInput] (raw binary OR Base64URL text),
+     * verifies `kcommit` + AES-256-GCM 128-bit authentication tag + bucket alignment + zero-padding BEFORE exposing
+     * any plaintext, and then passes a streaming raw-DEFLATE [InputStream] to [consumer] so neither the full
+     * encrypted file (`readBytes()`) nor the full inflated UTF-8/UTF-16 JSON ever resides in RAM.
+     */
+    fun <T> withDecryptedGcmEnvelopeStream(
+        rawInput: InputStream,
+        masterKey32: ByteArray,
+        aadV2: String,
+        aadV1: String,
+        bucketSize: Int,
+        maxEnvelopeBytes: Long,
+        maxInflateBytes: Int,
+        consumer: (InputStream) -> T
+    ): T {
+        require(masterKey32.size == RAW_KEY_BYTES) { "Invalid masterKey length" }
+        require(bucketSize == BUCKET_SIZE_CATALOG || bucketSize == BUCKET_SIZE_USER_STATE) {
+            "Invalid bucketSize: $bucketSize"
+        }
+        require(maxEnvelopeBytes > 0L) { "Invalid maxEnvelopeBytes: $maxEnvelopeBytes" }
+        require(maxInflateBytes > 0) { "Invalid maxInflateBytes: $maxInflateBytes" }
+
+        val pushback = PushbackInputStream(BufferedInputStream(rawInput, 16 * 1024), 1)
+        val first = pushback.read()
+        if (first < 0) {
+            throw SecurityException("GCM_V2_ENVELOPE_TOO_SHORT")
+        }
+        pushback.unread(first)
+
+        val isRawBinary = first.toByte() == ENVELOPE_VERSION_V2 || first.toByte() == TeleportCrypto.ENVELOPE_VERSION_V1
+        val envelopeStream: InputStream = if (isRawBinary) {
+            pushback
+        } else {
+            StreamingBase64UrlInputStream(pushback, maxEnvelopeBytes)
+        }
+
+        val versionByteInt = envelopeStream.read()
+        if (versionByteInt < 0) {
+            throw SecurityException("GCM_V2_ENVELOPE_TOO_SHORT")
+        }
+        val versionByte = versionByteInt.toByte()
+
+        var subkey: ByteArray? = null
+        var padded: ByteArray? = null
+        val partialOut = ZeroingByteArrayOutputStream()
+        val ioBuf = ByteArray(16 * 1024)
+        var inflateStream: BoundedRawDeflateInputStream? = null
+
+        return try {
+            val expectedBucketSize: Int
+            val cipher = newAesCipher("AES/GCM/NoPadding")
+
+            when (versionByte) {
+                ENVELOPE_VERSION_V2 -> {
+                    expectedBucketSize = bucketSize
+                    val header = ByteArray(GCM_SALT_BYTES + GCM_NONCE_BYTES + GCM_KCOMMIT_BYTES)
+                    if (readFullyStrict(envelopeStream, header) != header.size) {
+                        throw SecurityException("GCM_V2_ENVELOPE_TOO_SHORT")
+                    }
+                    val salt16 = header.copyOfRange(0, 16)
+                    val nonce12 = header.copyOfRange(16, 28)
+                    val envKcommit = header.copyOfRange(28, 44)
+                    val mat = deriveGcmV2KeyMaterial(masterKey32, salt16, aadV2)
+                    subkey = mat.subkey
+                    if (!constantTimeEquals(envKcommit, mat.kcommit)) {
+                        throw SecurityException("GCM_V2_KCOMMIT_MISMATCH")
+                    }
+                    cipher.init(
+                        Cipher.DECRYPT_MODE,
+                        SecretKeySpec(mat.subkey, "AES"),
+                        GCMParameterSpec(GCM_TAG_BITS, nonce12)
+                    )
+                    cipher.updateAAD(aadV2.toByteArray(Charsets.UTF_8))
+                }
+                TeleportCrypto.ENVELOPE_VERSION_V1 -> {
+                    expectedBucketSize = TeleportCrypto.GCM_PADDING_BLOCK_BYTES
+                    val header = ByteArray(TeleportCrypto.GCM_SALT_BYTES + TeleportCrypto.GCM_IV_BYTES)
+                    if (readFullyStrict(envelopeStream, header) != header.size) {
+                        throw SecurityException("GCM_V1_ENVELOPE_TOO_SHORT")
+                    }
+                    val salt16 = header.copyOfRange(0, 16)
+                    val iv12 = header.copyOfRange(16, 28)
+                    val aadBytes = aadV1.toByteArray(Charsets.UTF_8)
+                    val derivedSubkey = hkdfSha256(masterKey32, salt16, aadBytes, RAW_KEY_BYTES)
+                    subkey = derivedSubkey
+                    cipher.init(
+                        Cipher.DECRYPT_MODE,
+                        SecretKeySpec(derivedSubkey, "AES"),
+                        GCMParameterSpec(GCM_TAG_BITS, iv12)
+                    )
+                    cipher.updateAAD(aadBytes)
+                }
+                else -> throw SecurityException("GCM_V2_UNEXPECTED_VERSION:$versionByte")
+            }
+
+            var totalCtAndTag = 0L
+            while (true) {
+                val n = envelopeStream.read(ioBuf, 0, ioBuf.size)
+                if (n < 0) break
+                if (n == 0) continue
+                totalCtAndTag += n.toLong()
+                if (totalCtAndTag > maxEnvelopeBytes) {
+                    throw SecurityException("GCM_V2_ENVELOPE_TOO_LARGE")
+                }
+                val chunkOut = cipher.update(ioBuf, 0, n)
+                if (chunkOut != null && chunkOut.isNotEmpty()) {
+                    partialOut.write(chunkOut)
+                    Arrays.fill(chunkOut, 0.toByte())
+                }
+            }
+
+            if (totalCtAndTag < GCM_TAG_BYTES.toLong()) {
+                throw SecurityException("GCM_V2_CIPHERTEXT_TOO_SHORT")
+            }
+            val ctPayloadLen = totalCtAndTag - GCM_TAG_BYTES.toLong()
+            if (ctPayloadLen < expectedBucketSize.toLong() || ctPayloadLen % expectedBucketSize.toLong() != 0L) {
+                throw SecurityException("GCM_V2_ENVELOPE_UNALIGNED")
+            }
+
+            val finalBlock = cipher.doFinal()
+            val decryptedPadded = if (partialOut.size() == 0) {
+                finalBlock
+            } else {
+                if (finalBlock != null && finalBlock.isNotEmpty()) {
+                    partialOut.write(finalBlock)
+                    Arrays.fill(finalBlock, 0.toByte())
+                }
+                partialOut.toByteArray()
+            }
+            padded = decryptedPadded
+            partialOut.wipe()
+
+            if (decryptedPadded.size < expectedBucketSize || decryptedPadded.size % expectedBucketSize != 0) {
+                throw SecurityException("GCM_V2_PADDING_BUCKET_INVALID")
+            }
+            val deflateLen = ByteBuffer.wrap(decryptedPadded).order(ByteOrder.BIG_ENDIAN).getInt(0)
+            if (deflateLen <= 0 || deflateLen > decryptedPadded.size - 4) {
+                throw SecurityException("GCM_V2_DEFLATE_LEN_OUT_OF_BOUNDS")
+            }
+            var padOr = 0
+            for (i in (4 + deflateLen) until decryptedPadded.size) {
+                padOr = padOr or (decryptedPadded[i].toInt() and 0xFF)
+            }
+            if (padOr != 0) {
+                throw SecurityException("GCM_V2_NON_ZERO_PADDING")
+            }
+
+            val stream = BoundedRawDeflateInputStream(
+                src = decryptedPadded,
+                srcOffset = 4,
+                srcLength = deflateLen,
+                maxInflateBytes = maxInflateBytes
+            )
+            inflateStream = stream
+            val result = consumer(stream)
+            stream.verifyStreamEndedCleanly()
+            result
+        } finally {
+            try { inflateStream?.close() } catch (_: Exception) {}
+            if (!isRawBinary) {
+                try { envelopeStream.close() } catch (_: Exception) {}
+            }
+            Arrays.fill(ioBuf, 0.toByte())
+            partialOut.wipe()
+            subkey?.let { Arrays.fill(it, 0.toByte()) }
+            padded?.let { Arrays.fill(it, 0.toByte()) }
         }
     }
 

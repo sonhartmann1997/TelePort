@@ -21,6 +21,7 @@ import {
   Send,
   Users,
   MessageSquare,
+  RefreshCw,
 } from 'lucide-react';
 import { SimulatedKVNamespace } from '../utils/workerSandbox';
 import {
@@ -32,6 +33,8 @@ import {
   verifyCustomBotToken,
   generateWebhookEndpoint,
   registerCustomBotWebhook,
+  isValidCustomWebhookSecret,
+  generateCustomWebhookSecret,
 } from '../utils/telegramIntegration';
 
 interface KVStorageManagerProps {
@@ -58,6 +61,7 @@ export const KVStorageManager: React.FC<KVStorageManagerProps> = ({
     loadTelegramIntegrationConfig(kvNamespace)
   );
   const [showModalToken, setShowModalToken] = useState(false);
+  const [showModalWebhookSecret, setShowModalWebhookSecret] = useState(false);
   const [isVerifying, setIsVerifying] = useState(false);
   const [isRegisteringHook, setIsRegisteringHook] = useState(false);
   const [copiedHook, setCopiedHook] = useState(false);
@@ -679,7 +683,7 @@ export const KVStorageManager: React.FC<KVStorageManagerProps> = ({
               </div>
 
               {/* Webhook Endpoint & One-Click Registration */}
-              <div className="p-3.5 rounded-lg bg-slate-900/90 border border-slate-800 space-y-2">
+              <div className="p-3.5 rounded-lg bg-slate-900/90 border border-slate-800 space-y-2.5">
                 <div className="flex items-center justify-between">
                   <span className="font-semibold text-slate-200 flex items-center gap-1.5">
                     <Link2 className="w-3.5 h-3.5 text-sky-400" />
@@ -688,12 +692,87 @@ export const KVStorageManager: React.FC<KVStorageManagerProps> = ({
                   <button
                     type="button"
                     onClick={handleRegisterWebhookInModal}
-                    disabled={isRegisteringHook || !botForm.botToken.trim()}
+                    disabled={
+                      isRegisteringHook ||
+                      !botForm.botToken.trim() ||
+                      !isValidCustomWebhookSecret(botForm.webhookSecret)
+                    }
+                    title={
+                      !isValidCustomWebhookSecret(botForm.webhookSecret)
+                        ? 'Bitte zuerst ein gültiges Webhook-Secret (mind. 16 Zeichen) eingeben oder generieren.'
+                        : 'Registriert den Custom-Bot-Webhook bei Telegram'
+                    }
                     className="px-2.5 py-1 rounded bg-sky-500/20 hover:bg-sky-500/30 disabled:opacity-40 text-sky-300 border border-sky-500/40 text-[11px] font-medium flex items-center gap-1"
                   >
                     {isRegisteringHook && <Loader2 className="w-3 h-3 animate-spin" />}
                     <span>Set Webhook on Bot</span>
                   </button>
+                </div>
+
+                <div>
+                  <div className="flex items-center justify-between mb-1">
+                    <label
+                      htmlFor="kv-modal-webhook-secret"
+                      className="text-[11px] font-medium text-slate-300 flex items-center gap-1.5"
+                    >
+                      <Key className="w-3 h-3 text-amber-400" />
+                      <span>Webhook Secret (X-Telegram-Bot-Api-Secret-Token)</span>
+                    </label>
+                    <span className="text-[10px] font-mono text-slate-500">
+                      {KV_TELEGRAM_KEYS.WEBHOOK_SECRET}
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-1.5">
+                    <div className="relative flex-1">
+                      <input
+                        id="kv-modal-webhook-secret"
+                        type={showModalWebhookSecret ? 'text' : 'password'}
+                        value={botForm.webhookSecret}
+                        onChange={(e) =>
+                          setBotForm((p) => ({ ...p, webhookSecret: e.target.value }))
+                        }
+                        placeholder="Mind. 16 Zeichen [A-Za-z0-9_-] oder per CSPRNG generieren"
+                        className="w-full bg-slate-950 border border-slate-700/90 rounded-lg pl-3 pr-8 py-1.5 text-xs font-mono text-slate-100 focus:outline-hidden focus:border-sky-500"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setShowModalWebhookSecret((v) => !v)}
+                        aria-label={showModalWebhookSecret ? 'Webhook Secret verbergen' : 'Webhook Secret anzeigen'}
+                        className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-200"
+                      >
+                        {showModalWebhookSecret ? (
+                          <EyeOff className="w-3.5 h-3.5" />
+                        ) : (
+                          <Eye className="w-3.5 h-3.5" />
+                        )}
+                      </button>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const generated = generateCustomWebhookSecret();
+                        const next = saveTelegramIntegrationConfig(
+                          { ...botForm, webhookSecret: generated },
+                          kvNamespace
+                        );
+                        setBotForm(next);
+                        onRefresh();
+                        setModalStatus({
+                          type: 'success',
+                          text: `Neues CSPRNG-Webhook-Secret erzeugt und unter ${KV_TELEGRAM_KEYS.WEBHOOK_SECRET} gespeichert.`,
+                        });
+                      }}
+                      className="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 text-[11px] font-medium flex items-center gap-1 shrink-0"
+                    >
+                      <RefreshCw className="w-3 h-3 text-amber-400" />
+                      <span>Generieren</span>
+                    </button>
+                  </div>
+                  {!isValidCustomWebhookSecret(botForm.webhookSecret) && (
+                    <p className="text-[10px] text-amber-400/90 mt-1">
+                      Erforderlich für Telegram setWebhook: 16–256 Zeichen (A–Z, a–z, 0–9, _ oder -).
+                    </p>
+                  )}
                 </div>
 
                 <div className="flex items-center justify-between gap-2 bg-slate-950 px-3 py-1.5 rounded border border-slate-800">

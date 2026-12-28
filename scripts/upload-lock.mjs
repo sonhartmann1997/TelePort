@@ -179,14 +179,50 @@ function readLockMetadataFromFd(fd) {
 }
 
 /**
- * Acquires a non-blocking kernel `flock(LOCK_EX | LOCK_NB)` on the open file description of `fd`.
- * The kernel lock stays held by the current Node.js process until `fd` is closed or the process exits/dies.
+ * Resets the cached flock backend detection (for tests verifying BusyBox / fallback behavior).
+ */
+export function _resetFlockBackendForTests() {
+  cachedFlockBackend = null;
+}
+
+/**
+ * Canonicalizes a lock file path by resolving symlinks in its parent directory (matching Python's `Path.resolve()`),
+ * without following a symlink on the lock file leaf itself.
+ * @param {string} targetFilePath
+ * @returns {string}
+ */
+function canonicalizeLockFilePath(targetFilePath) {
+  const resolved = path.resolve(targetFilePath);
+  const dir = path.dirname(resolved);
+  const base = path.basename(resolved);
+  try {
+    return path.join(fs.realpathSync(dir), base);
+  } catch {
+    return resolved;
+  }
+}
+
+/**
+ * Acquires a non-blocking kernel `flock(LOCK_EX | LOCK_NB)` or `flock(LOCK_SH | LOCK_NB)` on the open
+ * file description of `fd`. The kernel lock stays held by the current Node.js process until `fd` is closed
+ * or the process exits/dies.
+ *
+ * Automatically falls back to `python3` (`fcntl.flock`) not only when `flock` is missing (`ENOENT`),
+ * but also when a minimal BusyBox `flock` exits non-zero because it does not support `-E <code` / `-s`.
+ *
  * @param {number} fd
+ * @param {'exclusive' | 'shared'} [mode]
  * @returns {boolean} `true` if acquired, `false` if already held (`EWOULDBLOCK`).
  */
-function tryFlockExclusiveNonBlocking(fd) {
+function tryFlockNonBlocking(fd, mode = 'exclusive') {
+  const isShared = mode === 'shared';
+  const flockArgs = isShared
+    ? ['-s', '-n', '-E', String(FLOCK_CONFLICT_EXIT_CODE), '3']
+    : ['-n', '-E', String(FLOCK_CONFLICT_EXIT_CODE), '3'];
+  const pyLockFlag = isShared ? 'fcntl.LOCK_SH | fcntl.LOCK_NB' : 'fcntl.LOCK_EX | fcntl.LOCK_NB';
+
   const runFlockBin = () =>
-    spawnSync('flock', ['-n', '-E', String(FLOCK_CONFLICT_EXIT_CODE), '3'], {
+    spawnSync('flock', flockArgs, {
       stdio: ['ignore', 'pipe', 'pipe', fd],
       encoding: 'utf8',
     });
@@ -196,7 +232,7 @@ function tryFlockExclusiveNonBlocking(fd) {
       'python3',
       [
         '-c',
-        `import fcntl, sys\ntry:\n fcntl.flock(3, fcntl.LOCK_EX | fcntl.LOCK_NB)\nexcept BlockingIOError:\n sys.exit(${FLOCK_CONFLICT_EXIT_CODE})\n`,
+        `import errno, fcntl, sys\ntry:\n fcntl.flock(3, ${pyLockFlag})\nexcept OSError as exc:\n if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EACCES):\n  sys.exit(${FLOCK_CONFLICT_EXIT_CODE})\n raise\n`,
       ],
       {
         stdio: ['ignore', 'pipe', 'pipe', fd],
@@ -209,11 +245,19 @@ function tryFlockExclusiveNonBlocking(fd) {
     res = runPythonFlock();
   } else {
     res = runFlockBin();
-    if (res.error && res.error.code === 'ENOENT') {
-      cachedFlockBackend = 'python3';
-      res = runPythonFlock();
-    } else if (!res.error) {
+    const flockValidOutcome =
+      !res.error && (res.status === 0 || res.status === FLOCK_CONFLICT_EXIT_CODE);
+    if (flockValidOutcome) {
       cachedFlockBackend = 'flock';
+    } else {
+      // Fallback to python3 on ENOENT, EACCES, or unsupported BusyBox flock flags (e.g. exit 1 on `-E 75`)
+      const pyRes = runPythonFlock();
+      if (!pyRes.error && (pyRes.status === 0 || pyRes.status === FLOCK_CONFLICT_EXIT_CODE)) {
+        cachedFlockBackend = 'python3';
+        res = pyRes;
+      } else if (res.error && !pyRes.error) {
+        res = pyRes;
+      }
     }
   }
 
@@ -232,10 +276,11 @@ function tryFlockExclusiveNonBlocking(fd) {
 
 /**
  * Probes whether an existing lockfile at `targetPath` is currently held via kernel `flock(LOCK_EX)`.
- * Uses `O_RDONLY | O_NOFOLLOW` so it never creates files or follows symlinks, and closes its FD immediately.
+ * Uses `O_RDONLY | O_NOFOLLOW` and a non-blocking SHARED lock (`LOCK_SH | LOCK_NB`) so probing never
+ * takes an exclusive lock, never creates files or follows symlinks, and closes its FD immediately.
  * @param {string} targetPath
  * @param {string} label
- * @returns {{ exists: boolean; held: boolean; metadata: Record<string, unknown> | null; stat: fs.Stats | null }}
+ * @returns {{ exists: boolean; held: boolean; metadata: Record<string, unknown> | null; stat: fs.Stats | null; inoStr?: string; devStr?: string }}
  */
 function probeLockFileState(targetPath, label) {
   let opened;
@@ -251,10 +296,10 @@ function probeLockFileState(targetPath, label) {
   try {
     const metadata = readLockMetadataFromFd(fd);
     const bigStat = fs.fstatSync(fd, { bigint: true });
-    const acquiredProbe = tryFlockExclusiveNonBlocking(fd);
+    const acquiredSharedProbe = tryFlockNonBlocking(fd, 'shared');
     return {
       exists: true,
-      held: !acquiredProbe,
+      held: !acquiredSharedProbe,
       metadata,
       stat,
       inoStr: String(bigStat.ino),
@@ -280,7 +325,7 @@ function acquireVerifiedFlockFile(targetPath, label) {
     const { fd, stat } = openRegularOwnedNoFollow(targetPath, openFlags, 0o600, label);
     let acquired = false;
     try {
-      acquired = tryFlockExclusiveNonBlocking(fd);
+      acquired = tryFlockNonBlocking(fd, 'exclusive');
     } catch (err) {
       try {
         fs.closeSync(fd);
@@ -383,7 +428,7 @@ function cleanupOrphanedParentLockIfUnheld(parentLockPath, expectedToken, expect
     if (stat.dev !== expectedDev || stat.ino !== expectedIno) {
       return;
     }
-    if (!tryFlockExclusiveNonBlocking(fd)) {
+    if (!tryFlockNonBlocking(fd, 'exclusive')) {
       // Parent is still alive and holds LOCK_EX -> never touch parent lockfile
       return;
     }
@@ -420,8 +465,11 @@ function cleanupOrphanedParentLockIfUnheld(parentLockPath, expectedToken, expect
  */
 export function acquireUploadLock(chunksDir, label = 'upload-d1-bulk') {
   ensurePrivateLockDir0700(chunksDir, 'chunksDir');
-  const lockPath = path.resolve(chunksDir, UPLOAD_LOCK_FILENAME);
-  const childLockPath = path.resolve(chunksDir, UPLOAD_CHILD_LOCK_FILENAME);
+  // Canonicalize chunksDir via realpathSync (after rejecting symlinked leaf chunksDir) so symlinked parent
+  // directories match Python's `Path.resolve()` identically during cross-process handoff.
+  const canonicalChunksDir = fs.realpathSync(path.resolve(chunksDir));
+  const lockPath = path.join(canonicalChunksDir, UPLOAD_LOCK_FILENAME);
+  const childLockPath = path.join(canonicalChunksDir, UPLOAD_CHILD_LOCK_FILENAME);
 
   // Path A: Verified parent -> child handoff (e.g. scheduled-catalog-upload.mjs or Setup Studio -> upload-d1-bulk.ts)
   const envOwnerPid = Number(process.env.TELEPORT_UPLOAD_LOCK_OWNER_PID || '0');
@@ -429,95 +477,103 @@ export function acquireUploadLock(chunksDir, label = 'upload-d1-bulk') {
   const envLockPath = String(process.env.TELEPORT_UPLOAD_LOCK_PATH || '').trim();
   const envLockIno = String(process.env.TELEPORT_UPLOAD_LOCK_INO || '').trim();
   const envLockDev = String(process.env.TELEPORT_UPLOAD_LOCK_DEV || '').trim();
+  const canonicalEnvLockPath = envLockPath ? canonicalizeLockFilePath(envLockPath) : '';
 
-  if (envOwnerToken && envLockPath && path.resolve(envLockPath) === lockPath) {
-    const parentProbe = probeLockFileState(lockPath, 'uploadLock');
+  if (envOwnerToken && canonicalEnvLockPath && canonicalEnvLockPath === lockPath) {
+    // Acquire our OWN kernel LOCK_EX on `.teleport-upload.child.lock` FIRST before probing `.teleport-upload.lock`.
+    // Combined with Path B holding LOCK_EX(lockPath) -> LOCK_EX(childLockPath) before modifying lockPath,
+    // this completely eliminates the parent-SIGKILL TOCTOU window (both locks are non-blocking -> deadlock-free).
+    const { fd: childFd, stat: childStat } = acquireVerifiedFlockFile(childLockPath, 'uploadChildLock');
+    let parentProbe;
+    try {
+      parentProbe = probeLockFileState(lockPath, 'uploadLock');
+    } catch (probeErr) {
+      unlinkOwnedInodeAndCloseFd(childLockPath, childFd, childStat);
+      throw probeErr;
+    }
+
     const metaPid = Number(parentProbe.metadata?.pid ?? 0);
     const metaToken = String(parentProbe.metadata?.token || '');
     const pidMatches = !envOwnerPid || (metaPid > 0 && metaPid === envOwnerPid);
     const inoMatches = !envLockIno || (parentProbe.inoStr !== undefined && parentProbe.inoStr === envLockIno);
     const devMatches = !envLockDev || (parentProbe.devStr !== undefined && parentProbe.devStr === envLockDev);
 
-    if (parentProbe.exists && parentProbe.held && parentProbe.stat && metaToken === envOwnerToken && pidMatches && inoMatches && devMatches) {
-      // Acquire our OWN kernel flock on `.teleport-upload.child.lock` WHILE parent still holds `.teleport-upload.lock`
-      // so even if parent receives SIGKILL mid-upload, no interloper can acquire the upload mutex until child exits.
-      const { fd: childFd, stat: childStat } = acquireVerifiedFlockFile(childLockPath, 'uploadChildLock');
-      try {
-        writeMetadataToLockedFd(childFd, {
-          pid: process.pid,
-          parentPid: metaPid || envOwnerPid || 0,
-          token: envOwnerToken,
-          parentIno: parentProbe.stat.ino,
-          parentDev: parentProbe.stat.dev,
-          label,
-          startedAtMs: Date.now(),
-        });
-      } catch (writeErr) {
-        unlinkOwnedInodeAndCloseFd(childLockPath, childFd, childStat);
-        throw writeErr;
-      }
+    const parentValid = Boolean(
+      parentProbe.exists &&
+        parentProbe.held &&
+        parentProbe.stat &&
+        metaToken === envOwnerToken &&
+        pidMatches &&
+        inoMatches &&
+        devMatches
+    );
 
-      const parentDev = parentProbe.stat.dev;
-      const parentIno = parentProbe.stat.ino;
-      let released = false;
-      const release = () => {
-        if (released) return;
-        released = true;
-        unlinkOwnedInodeAndCloseFd(childLockPath, childFd, childStat);
-        // If parent was SIGKILLed while child was running, clean up orphaned parent lockfile cleanly
-        cleanupOrphanedParentLockIfUnheld(lockPath, envOwnerToken, parentDev, parentIno);
-      };
-
-      return {
-        lockPath,
-        childLockPath,
-        token: envOwnerToken,
-        ino: parentIno,
-        dev: parentDev,
-        inherited: true,
-        childEnv: {
-          TELEPORT_UPLOAD_LOCK_OWNER_PID: String(metaPid || envOwnerPid || process.pid),
-          TELEPORT_UPLOAD_LOCK_TOKEN: envOwnerToken,
-          TELEPORT_UPLOAD_LOCK_PATH: lockPath,
-          TELEPORT_UPLOAD_LOCK_INO: String(parentIno),
-          TELEPORT_UPLOAD_LOCK_DEV: String(parentDev),
-        },
-        release,
-      };
+    if (!parentValid) {
+      // Fail-closed: if parent already died / released before child started, NEVER silently continue standalone!
+      unlinkOwnedInodeAndCloseFd(childLockPath, childFd, childStat);
+      throw new Error(
+        `UPLOAD_LOCK_HANDOFF_FAILED: Parent lock '${lockPath}' is no longer held by expected owner (exists=${parentProbe.exists}, held=${parentProbe.held})`
+      );
     }
+
+    try {
+      writeMetadataToLockedFd(childFd, {
+        pid: process.pid,
+        parentPid: metaPid || envOwnerPid || 0,
+        token: envOwnerToken,
+        parentIno: parentProbe.stat.ino,
+        parentDev: parentProbe.stat.dev,
+        label,
+        startedAtMs: Date.now(),
+      });
+    } catch (writeErr) {
+      unlinkOwnedInodeAndCloseFd(childLockPath, childFd, childStat);
+      throw writeErr;
+    }
+
+    const parentDev = parentProbe.stat.dev;
+    const parentIno = parentProbe.stat.ino;
+    let released = false;
+    const release = () => {
+      if (released) return;
+      released = true;
+      unlinkOwnedInodeAndCloseFd(childLockPath, childFd, childStat);
+      // If parent was SIGKILLed while child was running, clean up orphaned parent lockfile cleanly
+      cleanupOrphanedParentLockIfUnheld(lockPath, envOwnerToken, parentDev, parentIno);
+    };
+
+    return {
+      lockPath,
+      childLockPath,
+      token: envOwnerToken,
+      ino: parentIno,
+      dev: parentDev,
+      inherited: true,
+      childEnv: {
+        TELEPORT_UPLOAD_LOCK_OWNER_PID: String(metaPid || envOwnerPid || process.pid),
+        TELEPORT_UPLOAD_LOCK_TOKEN: envOwnerToken,
+        TELEPORT_UPLOAD_LOCK_PATH: lockPath,
+        TELEPORT_UPLOAD_LOCK_INO: String(parentIno),
+        TELEPORT_UPLOAD_LOCK_DEV: String(parentDev),
+      },
+      release,
+    };
   }
 
-  // Path B: Primary kernel flock acquisition on `.teleport-upload.lock` + orphaned-child lease check
+  // Path B: Primary kernel flock acquisition on `.teleport-upload.lock` + atomic child-lock exclusion & cleanup
   const { fd, stat } = acquireVerifiedFlockFile(lockPath, 'uploadLock');
 
-  // BEFORE modifying `.teleport-upload.lock`, verify no orphaned child from a SIGKILLed parent still holds `.teleport-upload.child.lock`
-  let childProbe;
+  // BEFORE modifying `.teleport-upload.lock`, acquire kernel LOCK_EX on `.teleport-upload.child.lock`.
+  // Never swallow UPLOAD_LOCK_HELD: if an orphaned child (or Path A handoff) holds childLockPath,
+  // close `fd` untouched (without unlinking lockPath!) and rethrow immediately.
+  let childGuard;
   try {
-    childProbe = probeLockFileState(childLockPath, 'uploadChildLock');
-  } catch (probeErr) {
+    childGuard = acquireVerifiedFlockFile(childLockPath, 'uploadChildLock');
+  } catch (childErr) {
     try {
       fs.closeSync(fd);
     } catch {}
-    throw probeErr;
-  }
-
-  if (childProbe.exists && childProbe.held) {
-    try {
-      fs.closeSync(fd);
-    } catch {}
-    const childPid = Number(childProbe.metadata?.pid ?? 0);
-    const childLabel = String(childProbe.metadata?.label || 'child-upload');
-    throw new Error(
-      `UPLOAD_LOCK_HELD: Active child upload process (pid=${childPid || 'unknown'}, label=${childLabel}) still holds '${childLockPath}'`
-    );
-  }
-
-  // Clean up any stale unheld child lockfile safely
-  if (childProbe.exists && !childProbe.held && childProbe.stat) {
-    try {
-      const { fd: staleChildFd, stat: staleChildStat } = acquireVerifiedFlockFile(childLockPath, 'uploadChildLock');
-      unlinkOwnedInodeAndCloseFd(childLockPath, staleChildFd, staleChildStat);
-    } catch {}
+    throw childErr;
   }
 
   const token = crypto.randomBytes(16).toString('hex');
@@ -531,9 +587,13 @@ export function acquireUploadLock(chunksDir, label = 'upload-d1-bulk') {
       startedAtMs: Date.now(),
     });
   } catch (writeErr) {
+    unlinkOwnedInodeAndCloseFd(childLockPath, childGuard.fd, childGuard.stat);
     unlinkOwnedInodeAndCloseFd(lockPath, fd, stat);
     throw writeErr;
   }
+
+  // Now that lockPath contains our fresh token while holding both locks, cleanly remove stale child lockfile.
+  unlinkOwnedInodeAndCloseFd(childLockPath, childGuard.fd, childGuard.stat);
 
   let released = false;
   const release = () => {

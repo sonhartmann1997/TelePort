@@ -203,6 +203,7 @@ object TeleportImageCache {
         if (metaJson == null) return ""
         val keys = arrayOf("poster_path", "poster", "poster_url", "external_poster_url")
         for (k in keys) {
+            if (metaJson.isNull(k)) continue
             val v = metaJson.optString(k, "").trim()
             if (resolveTmdbImageUrl(v, "w342").isNotEmpty()) return v
         }
@@ -213,6 +214,7 @@ object TeleportImageCache {
         if (metaJson == null) return ""
         val keys = arrayOf("backdrop_path", "backdrop", "backdrop_url")
         for (k in keys) {
+            if (metaJson.isNull(k)) continue
             val v = metaJson.optString(k, "").trim()
             if (resolveTmdbImageUrl(v, "w780").isNotEmpty()) return v
         }

@@ -1,10 +1,63 @@
+  function stripPlaintextCustomBotTokenFromSettings(settings) {
+    if (!settings || typeof settings !== "object") {
+      return { ...DEFAULT_USER_SETTINGS_TEMPLATE };
+    }
+    const nextSettings = { ...DEFAULT_USER_SETTINGS_TEMPLATE, ...settings };
+    if (nextSettings.deliveryConfig && typeof nextSettings.deliveryConfig === "object") {
+      const { customBotToken: rawCbTok, ...safeDc } = nextSettings.deliveryConfig;
+      const hasCustomBotToken = Boolean(
+        String(rawCbTok || "").trim() ||
+        String(safeDc.customBotId || "").trim() ||
+        safeDc.hasCustomBotToken === true
+      );
+      nextSettings.deliveryConfig = { ...safeDc, hasCustomBotToken };
+    }
+    return nextSettings;
+  }
+
+  async function loadOwnerCustomBotTokenFromD1(env, ownerChatId, expectedBotId = "") {
+    const cleanOwner = String(ownerChatId || "").trim().slice(0, 128);
+    if (!cleanOwner) return "";
+    const db = typeof tpV1GetReadyDb === "function"
+      ? await tpV1GetReadyDb(env).catch(() => null)
+      : (typeof getRawD1Binding === "function" ? getRawD1Binding(env) : null);
+    if (!db || typeof db.prepare !== "function") return "";
+    const cleanBotId = String(expectedBotId || "").trim().slice(0, 128);
+    let row = null;
+    try {
+      if (cleanBotId) {
+        row = await db.prepare(
+          "SELECT bot_id, encrypted_token_b64u FROM delivery_bots WHERE bot_id = ?1 AND zone = 'custom_webhook' AND owner_chat_id = ?2 AND is_active = 1 LIMIT 1"
+        ).bind(cleanBotId, cleanOwner).first();
+      }
+      if (!row || !row.encrypted_token_b64u) {
+        row = await db.prepare(
+          "SELECT bot_id, encrypted_token_b64u FROM delivery_bots WHERE zone = 'custom_webhook' AND owner_chat_id = ?1 AND is_active = 1 ORDER BY updated_at DESC LIMIT 1"
+        ).bind(cleanOwner).first();
+      }
+    } catch (_err) {
+      return "";
+    }
+    if (!row || !row.bot_id || !row.encrypted_token_b64u) return "";
+    if (typeof tpV15DecryptBotTokenAtRest !== "function") return "";
+    try {
+      const decrypted = String(
+        await tpV15DecryptBotTokenAtRest(env, String(row.bot_id), String(row.encrypted_token_b64u)) || ""
+      ).trim();
+      return /^\d+:[A-Za-z0-9_-]{20,}$/.test(decrypted) ? decrypted : "";
+    } catch (_decErr) {
+      return "";
+    }
+  }
+
   function syncUserBundleToMemoryMirrors(chatId, bundle) {
     if (!chatId || !bundle) return;
+    bundle.settings = stripPlaintextCustomBotTokenFromSettings(bundle.settings);
     memoryFallback.set(`u_bundle_${chatId}`, bundle);
     memoryFallback.set(`u_bundle_ts_${chatId}`, Date.now());
     memoryFallback.set(`user_${chatId}`, bundle.savedList || []);
     memoryFallback.set(`folders_${chatId}`, bundle.folders || []);
-    memoryFallback.set(`settings_${chatId}`, bundle.settings || { ...DEFAULT_USER_SETTINGS_TEMPLATE });
+    memoryFallback.set(`settings_${chatId}`, bundle.settings);
     memoryFallback.set(`sess_${chatId}`, bundle.session || {});
   }
 
@@ -14,9 +67,8 @@
     delete cleanSession._dirty;
     const normSavedList = Array.isArray(bundle.savedList) ? bundle.savedList : [];
     const normFolders = Array.isArray(bundle.folders) ? bundle.folders : [];
-    const normSettings = bundle.settings && typeof bundle.settings === "object"
-      ? { ...DEFAULT_USER_SETTINGS_TEMPLATE, ...bundle.settings }
-      : { ...DEFAULT_USER_SETTINGS_TEMPLATE };
+    const normSettings = stripPlaintextCustomBotTokenFromSettings(bundle.settings);
+    bundle.settings = normSettings;
 
     syncUserBundleToMemoryMirrors(chatId, bundle);
 
@@ -1861,14 +1913,14 @@
 
   async function getUserSettings(env, chatId) {
     const bundle = await getUserBundle(env, chatId);
-    bundle.settings = { ...DEFAULT_USER_SETTINGS_TEMPLATE, ...(bundle.settings || {}) };
+    bundle.settings = stripPlaintextCustomBotTokenFromSettings(bundle.settings);
     memoryFallback.set(`settings_${chatId}`, bundle.settings);
     return bundle.settings;
   }
 
   async function saveUserSettings(env, chatId, settings, options = {}) {
     const bundle = await getUserBundle(env, chatId);
-    bundle.settings = { ...DEFAULT_USER_SETTINGS_TEMPLATE, ...(settings || {}) };
+    bundle.settings = stripPlaintextCustomBotTokenFromSettings(settings);
     await stageUserBundleWrite(env, chatId, bundle, options);
   }
 

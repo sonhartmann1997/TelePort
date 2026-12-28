@@ -877,45 +877,46 @@ class MainActivity : Activity() {
     internal fun handleVerifiedApkInstallOutcome(outcome: TeleportAppUpdater.InstallCallbackOutcome) {
         when (outcome) {
             is TeleportAppUpdater.InstallCallbackOutcome.PendingUserAction -> {
-                mainHandler.post {
-                    if (!isActivityForeground || isFinishing || isDestroyed) {
-                        TeleportAppUpdater.handleBackgroundPendingUserAction(
-                            applicationContext,
-                            outcome.confirmIntent
-                        )
-                        return@post
-                    }
-                    TeleportAppUpdater.cancelUpdateConfirmNotification(applicationContext)
-                    try {
-                        startActivity(outcome.confirmIntent)
-                    } catch (_e: Exception) {
-                        val fallbackFile = pendingVerifiedUpdateApkFile?.takeIf { it.isFile }
-                        if (fallbackFile != null) {
-                            when (val fb = TeleportAppUpdater.launchFileProviderInstaller(this, fallbackFile)) {
-                                is TeleportAppUpdater.InstallLaunchResult.Failed -> {
-                                    Toast.makeText(this, fb.message, Toast.LENGTH_LONG).show()
-                                }
-                                else -> Unit
+                if (!isActivityForeground || isFinishing || isDestroyed) {
+                    TeleportAppUpdater.handleBackgroundPendingUserAction(
+                        applicationContext,
+                        outcome.confirmIntent
+                    )
+                    return
+                }
+                TeleportAppUpdater.cancelUpdateConfirmNotification(applicationContext)
+                try {
+                    startActivity(outcome.confirmIntent)
+                } catch (_e: Exception) {
+                    val fallbackFile = pendingVerifiedUpdateApkFile?.takeIf { it.isFile }
+                    if (fallbackFile != null) {
+                        when (val fb = TeleportAppUpdater.launchFileProviderInstaller(this, fallbackFile)) {
+                            is TeleportAppUpdater.InstallLaunchResult.Failed -> {
+                                pendingVerifiedUpdateApkFile = null
+                                awaitingUnknownSourcesPermissionForApkInstall = false
+                                TeleportAppUpdater.scheduleCleanupStagedApks(applicationContext)
+                                Toast.makeText(this, fb.message, Toast.LENGTH_LONG).show()
                             }
-                        } else {
-                            Toast.makeText(
-                                this,
-                                "System-Installationsdialog konnte nicht geöffnet werden.",
-                                Toast.LENGTH_LONG
-                            ).show()
+                            else -> Unit
                         }
+                    } else {
+                        pendingVerifiedUpdateApkFile = null
+                        awaitingUnknownSourcesPermissionForApkInstall = false
+                        TeleportAppUpdater.scheduleCleanupStagedApks(applicationContext)
+                        Toast.makeText(
+                            this,
+                            "System-Installationsdialog konnte nicht geöffnet werden.",
+                            Toast.LENGTH_LONG
+                        ).show()
                     }
                 }
             }
             is TeleportAppUpdater.InstallCallbackOutcome.Success -> {
+                // Staged APK cleanup is already guaranteed by TeleportAppUpdater.dispatchVerifiedInstallCallback
                 pendingVerifiedUpdateApkFile = null
                 awaitingUnknownSourcesPermissionForApkInstall = false
-                // Guaranteed on TeleportAppUpdater's dedicated disk executor (survives finishing/destroyed Activity)
-                TeleportAppUpdater.scheduleCleanupStagedApks(applicationContext)
-                mainHandler.post {
-                    if (isActivityForeground && !isFinishing && !isDestroyed) {
-                        Toast.makeText(this, "TelePort-Update erfolgreich installiert.", Toast.LENGTH_LONG).show()
-                    }
+                if (isActivityForeground && !isFinishing && !isDestroyed) {
+                    Toast.makeText(this, "TelePort-Update erfolgreich installiert.", Toast.LENGTH_LONG).show()
                 }
             }
             is TeleportAppUpdater.InstallCallbackOutcome.Failure -> {
@@ -926,28 +927,24 @@ class MainActivity : Activity() {
                 } else {
                     null
                 }
-                if (fallbackFile == null) {
+                if (fallbackFile != null) {
+                    when (val fb = TeleportAppUpdater.launchFileProviderInstaller(this, fallbackFile)) {
+                        is TeleportAppUpdater.InstallLaunchResult.Failed -> {
+                            pendingVerifiedUpdateApkFile = null
+                            awaitingUnknownSourcesPermissionForApkInstall = false
+                            TeleportAppUpdater.scheduleCleanupStagedApks(applicationContext)
+                            Toast.makeText(this, "${outcome.message} (${fb.message})", Toast.LENGTH_LONG).show()
+                        }
+                        else -> Unit
+                    }
+                } else {
                     pendingVerifiedUpdateApkFile = null
                     awaitingUnknownSourcesPermissionForApkInstall = false
-                    if (!outcome.allowFileProviderFallback || isFinishing || isDestroyed) {
+                    // Non-fallback failures are already cleaned up by TeleportAppUpdater; clean up here if a fallbackable failure had no usable foreground fallback
+                    if (outcome.allowFileProviderFallback) {
                         TeleportAppUpdater.scheduleCleanupStagedApks(applicationContext)
                     }
-                }
-                mainHandler.post {
-                    if (!isActivityForeground || isFinishing || isDestroyed) {
-                        if (fallbackFile != null && !outcome.allowFileProviderFallback) {
-                            TeleportAppUpdater.scheduleCleanupStagedApks(applicationContext)
-                        }
-                        return@post
-                    }
-                    if (fallbackFile != null) {
-                        when (val fb = TeleportAppUpdater.launchFileProviderInstaller(this, fallbackFile)) {
-                            is TeleportAppUpdater.InstallLaunchResult.Failed -> {
-                                Toast.makeText(this, "${outcome.message} (${fb.message})", Toast.LENGTH_LONG).show()
-                            }
-                            else -> Unit
-                        }
-                    } else {
+                    if (isActivityForeground && !isFinishing && !isDestroyed) {
                         Toast.makeText(this, outcome.message, Toast.LENGTH_LONG).show()
                     }
                 }
@@ -961,6 +958,7 @@ class MainActivity : Activity() {
             Toast.makeText(this, "Verifizierte APK-Datei nicht mehr vorhanden.", Toast.LENGTH_LONG).show()
             return
         }
+        requestPostNotificationsPermissionIfNeeded()
         if (!TeleportAppUpdater.canRequestPackageInstalls(this)) {
             pendingVerifiedUpdateApkFile = verifiedApkFile
             showUnknownSourcesPermissionPrompt()
@@ -984,6 +982,9 @@ class MainActivity : Activity() {
                 is TeleportAppUpdater.InstallLaunchResult.NeedsFileProviderFallback -> {
                     when (val fb = TeleportAppUpdater.launchFileProviderInstaller(this@MainActivity, verifiedApkFile)) {
                         is TeleportAppUpdater.InstallLaunchResult.Failed -> {
+                            pendingVerifiedUpdateApkFile = null
+                            awaitingUnknownSourcesPermissionForApkInstall = false
+                            TeleportAppUpdater.scheduleCleanupStagedApks(applicationContext)
                             Toast.makeText(this@MainActivity, fb.message, Toast.LENGTH_LONG).show()
                         }
                         else -> Unit

@@ -267,9 +267,11 @@ export function runUploadD1Bulk(opts: UploadD1BulkOptions): UploadD1BulkResult {
     createIfMissing: false,
   });
   const uploadLock = dryRun ? null : acquireUploadLock(chunksDir, 'upload-d1-bulk');
-  const onSignal = uploadLock && !uploadLock.inherited
+  const onSignal = uploadLock
     ? (sig: string) => {
         try {
+          // For inherited handles, uploadLock.release() only unlinks our own child-lock inode
+          // (and never touches the parent lockfile while the parent still holds LOCK_EX).
           uploadLock.release();
         } catch {}
         process.exit(sig === 'SIGINT' ? 130 : 143);

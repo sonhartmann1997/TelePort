@@ -1411,4 +1411,342 @@ class TeleportLocalCatalogDbSyncCursorTest {
         assertTrue("Concurrent winner catalog item MUST survive aborted Phase 2", fx.harness.catalogRows.containsKey("m_epoch_c_winner"))
         assertFalse("Aborted Phase 2 item MUST NOT be committed", fx.harness.catalogRows.containsKey("m_epoch_b_1"))
     }
+
+    @Test
+    fun nonEpochChunkSafetyAbortsOnConcurrentEpochSwitchAndAvoidsPartialCommits() {
+        val keyV1 = deterministicKey32(0x81)
+        val fx = newFixture(
+            initialEpochId = "ep_same_A",
+            initialLastRev = 10L,
+            initialLastMediaId = "m_existing_10",
+            initialSourcesRev = 0L,
+            initialEtag = "W/\"tp1-ep_same_A-10\""
+        )
+        fx.saveLiveAppKeys(mapOf(1 to keyV1), currentKeyVersion = 1)
+        fx.harness.catalogRows["m_existing_10"] = mapOf(
+            "media_id" to "m_existing_10",
+            "tmdb_id" to 10,
+            "media_type" to "movie",
+            "revision_id" to 10L,
+            "key_version" to 1
+        )
+
+        val cryptoV2Inst = fx.cryptoV2Class.getDeclaredField("INSTANCE").get(null)
+        val deriveEdPub = IsolatedAndroidTestRuntime.findMethod(fx.cryptoV2Class, "deriveEd25519PublicKeyRaw", 1)
+        val encB64u = IsolatedAndroidTestRuntime.findMethod(fx.cryptoV2Class, "encodeBase64Url", 1)
+        val sha256Fn = IsolatedAndroidTestRuntime.findMethod(fx.cryptoV2Class, "sha256", 1)
+        val deriveR2 = IsolatedAndroidTestRuntime.findMethod(fx.cryptoV2Class, "deriveR2SnapshotPaths", 2)
+        val encryptV2 = IsolatedAndroidTestRuntime.findMethod(fx.cryptoV2Class, "encryptGcmV2Envelope", 6)
+        val signManifest = IsolatedAndroidTestRuntime.findMethod(fx.cryptoV2Class, "signR2SnapshotManifest", 2)
+
+        val adminSeed = deterministicKey32(0x82)
+        val adminPubRaw = IsolatedAndroidTestRuntime.invokeUnwrapping(cryptoV2Inst, deriveEdPub, adminSeed) as ByteArray
+        val adminPubB64u = IsolatedAndroidTestRuntime.invokeUnwrapping(cryptoV2Inst, encB64u, adminPubRaw) as String
+
+        val snapRev = 40L
+        val r2Paths = IsolatedAndroidTestRuntime.invokeUnwrapping(cryptoV2Inst, deriveR2, keyV1, snapRev)!!
+        val chunkPrefix = IsolatedAndroidTestRuntime.invokeUnwrapping(
+            r2Paths,
+            IsolatedAndroidTestRuntime.findMethod(r2Paths.javaClass, "getChunkPrefix", 0)
+        ) as String
+
+        val chunk1Json = "[{\"media_id\":\"m_ne_1\",\"tmdb_id\":401,\"media_type\":\"movie\",\"revision_id\":40,\"key_version\":1,\"meta\":{\"title\":\"Chunk One\",\"year\":2026}}]"
+        val chunk2Json = "[{\"media_id\":\"m_ne_2\",\"tmdb_id\":402,\"media_type\":\"movie\",\"revision_id\":40,\"key_version\":1,\"meta\":{\"title\":\"Chunk Two\",\"year\":2026}}]"
+        val env1 = IsolatedAndroidTestRuntime.invokeUnwrapping(
+            cryptoV2Inst, encryptV2, chunk1Json, keyV1, "v2|catalog_snapshot|part:1|1|$snapRev", 4096,
+            ByteArray(16) { (it + 1).toByte() }, ByteArray(12) { (it + 2).toByte() }
+        ) as String
+        val env2 = IsolatedAndroidTestRuntime.invokeUnwrapping(
+            cryptoV2Inst, encryptV2, chunk2Json, keyV1, "v2|catalog_snapshot|part:2|1|$snapRev", 4096,
+            ByteArray(16) { (it + 3).toByte() }, ByteArray(12) { (it + 4).toByte() }
+        ) as String
+        val chunk1Bytes = env1.toByteArray(Charsets.UTF_8)
+        val chunk2Bytes = env2.toByteArray(Charsets.UTF_8)
+        val sha1 = IsolatedAndroidTestRuntime.invokeUnwrapping(
+            cryptoV2Inst, encB64u,
+            IsolatedAndroidTestRuntime.invokeUnwrapping(cryptoV2Inst, sha256Fn, arrayOf(chunk1Bytes)) as ByteArray
+        ) as String
+        val sha2 = IsolatedAndroidTestRuntime.invokeUnwrapping(
+            cryptoV2Inst, encB64u,
+            IsolatedAndroidTestRuntime.invokeUnwrapping(cryptoV2Inst, sha256Fn, arrayOf(chunk2Bytes)) as ByteArray
+        ) as String
+
+        val chunkEntryClass = fx.cl.loadClass("com.teleport.app.TeleportCryptoV2\$R2SnapshotChunkEntry")
+        val chunkCtor = chunkEntryClass.constructors.first { it.parameterCount == 4 }
+        val ch1 = chunkCtor.newInstance("tp-snap-0001.bin", sha1, chunk1Bytes.size.toLong(), 1)
+        val ch2 = chunkCtor.newInstance("tp-snap-0002.bin", sha2, chunk2Bytes.size.toLong(), 1)
+
+        val unsignedClass = fx.cl.loadClass("com.teleport.app.TeleportCryptoV2\$R2SnapshotManifestUnsigned")
+        val unsignedCtor = unsignedClass.constructors.first { it.parameterCount == 8 }
+        val multiUnsigned = unsignedCtor.newInstance(
+            1, snapRev, 1, chunkPrefix, "ep_same_A", 2, 1756000000000L, listOf(ch1, ch2)
+        )
+        val multiSigned = IsolatedAndroidTestRuntime.invokeUnwrapping(cryptoV2Inst, signManifest, multiUnsigned, adminSeed)!!
+
+        val singleUnsigned = unsignedCtor.newInstance(
+            1, snapRev, 1, chunkPrefix, "ep_same_A", 1, 1756000000000L, listOf(ch1)
+        )
+        val singleSigned = IsolatedAndroidTestRuntime.invokeUnwrapping(cryptoV2Inst, signManifest, singleUnsigned, adminSeed)!!
+
+        val hydrateMethod = IsolatedAndroidTestRuntime.findMethod(
+            fx.dbClass,
+            "hydrateFromR2ManifestWithChunkFetcher",
+            7
+        )
+
+        // 1. Multi-chunk !isEpochChange abort on chunk 2 -> ZERO partial rows from chunk 1 committed!
+        val abortChunk2Fetcher = object : kotlin.jvm.functions.Function3<String, Any, kotlin.coroutines.Continuation<ByteArray?>, Any?> {
+            override fun invoke(prefix: String, entry: Any, cont: kotlin.coroutines.Continuation<ByteArray?>): Any? {
+                val fn = IsolatedAndroidTestRuntime.invokeUnwrapping(
+                    entry,
+                    IsolatedAndroidTestRuntime.findMethod(entry.javaClass, "getFile", 0)
+                ) as String
+                return if (fn == "tp-snap-0001.bin") chunk1Bytes else null
+            }
+        }
+        var abortRes: Any? = null
+        val abortCont = object : kotlin.coroutines.Continuation<Any?> {
+            override val context: kotlin.coroutines.CoroutineContext = kotlin.coroutines.EmptyCoroutineContext
+            override fun resumeWith(r: Result<Any?>) { abortRes = r.getOrThrow() }
+        }
+        val abortRet = IsolatedAndroidTestRuntime.invokeUnwrapping(
+            fx.catalogDb, hydrateMethod, multiSigned, adminPubB64u, mapOf(1 to keyV1), 10L, abortChunk2Fetcher, null, abortCont
+        )
+        val abortOutcome = if (abortRet === kotlin.coroutines.intrinsics.COROUTINE_SUSPENDED) abortRes else abortRet
+        assertTrue("Multi-chunk !isEpochChange abort must return null", abortOutcome == null)
+        assertFalse("Chunk 1 row MUST NOT be partially committed when chunk 2 fails", fx.harness.catalogRows.containsKey("m_ne_1"))
+        assertEquals("Cursor must stay at 10 on aborted multi-chunk snapshot", 10L, fx.getSyncMeta().lastRevisionId)
+
+        // 2. Concurrent epoch switch during single-chunk !isEpochChange -> atomic transaction MUST abort!
+        val racingSingleFetcher = object : kotlin.jvm.functions.Function3<String, Any, kotlin.coroutines.Continuation<ByteArray?>, Any?> {
+            override fun invoke(prefix: String, entry: Any, cont: kotlin.coroutines.Continuation<ByteArray?>): Any? {
+                fx.harness.dbEpochId = "ep_switched_B"
+                fx.harness.lastRevisionId = 1L
+                fx.harness.catalogRows.clear()
+                fx.harness.catalogRows["m_epoch_b_only"] = mapOf(
+                    "media_id" to "m_epoch_b_only",
+                    "tmdb_id" to 900,
+                    "media_type" to "movie",
+                    "revision_id" to 1L,
+                    "key_version" to 1
+                )
+                return chunk1Bytes
+            }
+        }
+        var raceRes: Any? = null
+        val raceCont = object : kotlin.coroutines.Continuation<Any?> {
+            override val context: kotlin.coroutines.CoroutineContext = kotlin.coroutines.EmptyCoroutineContext
+            override fun resumeWith(r: Result<Any?>) { raceRes = r.getOrThrow() }
+        }
+        val raceRet = IsolatedAndroidTestRuntime.invokeUnwrapping(
+            fx.catalogDb, hydrateMethod, singleSigned, adminPubB64u, mapOf(1 to keyV1), 10L, racingSingleFetcher, null, raceCont
+        )
+        val raceOutcome = if (raceRet === kotlin.coroutines.intrinsics.COROUTINE_SUSPENDED) raceRes else raceRet
+        assertTrue("Single-chunk !isEpochChange MUST abort when db_epoch_id switches concurrently", raceOutcome == null)
+        assertEquals("New epoch must remain intact", "ep_switched_B", fx.getSyncMeta().dbEpochId)
+        assertEquals("New epoch revision must remain intact", 1L, fx.getSyncMeta().lastRevisionId)
+        assertFalse("Old-epoch chunk row MUST NOT be mixed into new epoch DB", fx.harness.catalogRows.containsKey("m_ne_1"))
+        assertTrue("New epoch row must survive", fx.harness.catalogRows.containsKey("m_epoch_b_only"))
+    }
+
+    @Test
+    fun streamingFileDecryptJsonLimitsAndJsonNullSafety() {
+        val keyV1 = deterministicKey32(0x91)
+        val fx = newFixture(initialEpochId = "", initialLastRev = 0L)
+        fx.saveLiveAppKeys(mapOf(1 to keyV1), currentKeyVersion = 1)
+
+        val cryptoV2Inst = fx.cryptoV2Class.getDeclaredField("INSTANCE").get(null)
+        val deriveEdPub = IsolatedAndroidTestRuntime.findMethod(fx.cryptoV2Class, "deriveEd25519PublicKeyRaw", 1)
+        val encB64u = IsolatedAndroidTestRuntime.findMethod(fx.cryptoV2Class, "encodeBase64Url", 1)
+        val decB64u = IsolatedAndroidTestRuntime.findMethod(fx.cryptoV2Class, "decodeBase64Url", 1)
+        val sha256Fn = IsolatedAndroidTestRuntime.findMethod(fx.cryptoV2Class, "sha256", 1)
+        val deriveR2 = IsolatedAndroidTestRuntime.findMethod(fx.cryptoV2Class, "deriveR2SnapshotPaths", 2)
+        val encryptV2 = IsolatedAndroidTestRuntime.findMethod(fx.cryptoV2Class, "encryptGcmV2Envelope", 6)
+        val signManifest = IsolatedAndroidTestRuntime.findMethod(fx.cryptoV2Class, "signR2SnapshotManifest", 2)
+
+        // 1. Validate JSON element-count limits (oversized array > 1024 and oversized object > 256)
+        val validateMethod = IsolatedAndroidTestRuntime.findMethodByTypes(
+            fx.dbClass,
+            "validateSnapshotChunkJsonStreaming",
+            String::class.java
+        )
+        val okSmallJson = "[{\"media_id\":\"m_1\",\"meta\":{\"title\":\"Ok\"}}]"
+        assertTrue(
+            "Valid small snapshot JSON must pass streaming validation",
+            IsolatedAndroidTestRuntime.invokeUnwrapping(fx.catalogDb, validateMethod, okSmallJson) as Boolean
+        )
+        val oversizedArr = "[{\"arr\":[" + (1..1030).joinToString(",") + "]}]"
+        assertFalse(
+            "Snapshot JSON array > 1024 elements must be rejected",
+            IsolatedAndroidTestRuntime.invokeUnwrapping(fx.catalogDb, validateMethod, oversizedArr) as Boolean
+        )
+        val oversizedObj = "[{" + (1..260).joinToString(",") { "\"k$it\":1" } + "}]"
+        assertFalse(
+            "Snapshot JSON object > 256 fields must be rejected",
+            IsolatedAndroidTestRuntime.invokeUnwrapping(fx.catalogDb, validateMethod, oversizedObj) as Boolean
+        )
+
+        // 2. Streaming file-backed hydration with raw binary 0x02 envelope AND JSONObject.NULL fields
+        val adminSeed = deterministicKey32(0x92)
+        val adminPubRaw = IsolatedAndroidTestRuntime.invokeUnwrapping(cryptoV2Inst, deriveEdPub, adminSeed) as ByteArray
+        val adminPubB64u = IsolatedAndroidTestRuntime.invokeUnwrapping(cryptoV2Inst, encB64u, adminPubRaw) as String
+
+        val snapRev = 77L
+        val r2Paths = IsolatedAndroidTestRuntime.invokeUnwrapping(cryptoV2Inst, deriveR2, keyV1, snapRev)!!
+        val chunkPrefix = IsolatedAndroidTestRuntime.invokeUnwrapping(
+            r2Paths,
+            IsolatedAndroidTestRuntime.findMethod(r2Paths.javaClass, "getChunkPrefix", 0)
+        ) as String
+        val jsonWithNulls =
+            "[{\"media_id\":\"tv_777\",\"tmdb_id\":777,\"media_type\":\"tv\",\"revision_id\":77,\"key_version\":1," +
+                "\"meta\":{\"title\":null,\"name\":\"Dark Serie\",\"original_title\":null,\"original_name\":\"Dark Orig\"," +
+                "\"overview\":null,\"cast\":null,\"actors\":[\"Louis Hofmann\",null,{\"name\":\"Lisa Vicari\"}]," +
+                "\"genres\":[null,\"Sci-Fi\",{\"name\":null,\"title\":\"Mystery\"}]," +
+                "\"poster_path\":null,\"poster\":\"/dark_poster.jpg\",\"backdrop_path\":null,\"backdrop\":\"/dark_bg.jpg\"," +
+                "\"release_date\":null,\"first_air_date\":\"2017-12-01\",\"vote_average\":null,\"rating\":8.7}}]"
+        val envB64u = IsolatedAndroidTestRuntime.invokeUnwrapping(
+            cryptoV2Inst, encryptV2, jsonWithNulls, keyV1, "v2|catalog_snapshot|part:1|1|$snapRev", 4096,
+            ByteArray(16) { (it + 15).toByte() }, ByteArray(12) { (it + 25).toByte() }
+        ) as String
+        // Decode to raw binary 0x02 envelope bytes to test raw-binary streaming path too
+        val rawBinaryChunk = IsolatedAndroidTestRuntime.invokeUnwrapping(cryptoV2Inst, decB64u, envB64u) as ByteArray
+        val sha = IsolatedAndroidTestRuntime.invokeUnwrapping(
+            cryptoV2Inst, encB64u,
+            IsolatedAndroidTestRuntime.invokeUnwrapping(cryptoV2Inst, sha256Fn, arrayOf(rawBinaryChunk)) as ByteArray
+        ) as String
+
+        val chunkEntryClass = fx.cl.loadClass("com.teleport.app.TeleportCryptoV2\$R2SnapshotChunkEntry")
+        val chunkCtor = chunkEntryClass.constructors.first { it.parameterCount == 4 }
+        val ch1 = chunkCtor.newInstance("tp-snap-0001.bin", sha, rawBinaryChunk.size.toLong(), 1)
+
+        val unsignedClass = fx.cl.loadClass("com.teleport.app.TeleportCryptoV2\$R2SnapshotManifestUnsigned")
+        val unsignedCtor = unsignedClass.constructors.first { it.parameterCount == 8 }
+        val unsignedManifest = unsignedCtor.newInstance(
+            1, snapRev, 1, chunkPrefix, "ep_null_test", 1, 1756000000000L, listOf(ch1)
+        )
+        val signedManifest = IsolatedAndroidTestRuntime.invokeUnwrapping(cryptoV2Inst, signManifest, unsignedManifest, adminSeed)!!
+
+        val fileHydrateMethod = IsolatedAndroidTestRuntime.findMethod(
+            fx.dbClass,
+            "hydrateFromR2ManifestWithFileChunkFetcher",
+            7
+        )
+        val fileFetcher = object : kotlin.jvm.functions.Function4<String, Any, File, kotlin.coroutines.Continuation<Boolean>, Any?> {
+            override fun invoke(prefix: String, entry: Any, targetFile: File, cont: kotlin.coroutines.Continuation<Boolean>): Any? {
+                targetFile.writeBytes(rawBinaryChunk)
+                return true
+            }
+        }
+        var resObj: Any? = null
+        val cont = object : kotlin.coroutines.Continuation<Any?> {
+            override val context: kotlin.coroutines.CoroutineContext = kotlin.coroutines.EmptyCoroutineContext
+            override fun resumeWith(r: Result<Any?>) { resObj = r.getOrThrow() }
+        }
+        val ret = IsolatedAndroidTestRuntime.invokeUnwrapping(
+            fx.catalogDb, fileHydrateMethod, signedManifest, adminPubB64u, mapOf(1 to keyV1), 0L, fileFetcher, null, cont
+        )
+        val outcome = if (ret === kotlin.coroutines.intrinsics.COROUTINE_SUSPENDED) resObj else ret
+        assertTrue("Streaming raw-binary file hydration must succeed", outcome != null)
+
+        val row = fx.harness.catalogRows["tv_777"]
+        assertTrue("Expected tv_777 row in catalogRows", row != null)
+        assertEquals("Dark Serie", row!!["title"])
+        assertEquals("Dark Orig", row["original_title"])
+        assertEquals("", row["overview"])
+        assertEquals("Louis Hofmann Lisa Vicari", row["cast_text"])
+        assertEquals("Sci-Fi Mystery", row["genres_text"])
+        assertEquals("/dark_poster.jpg", row["poster_path"])
+        assertEquals("/dark_bg.jpg", row["backdrop_path"])
+        assertEquals(2017, row["release_year"])
+        assertEquals(8.7, row["rating"] as Double, 0.001)
+    }
+
+    @Test
+    fun cumulativeStageStorageAndNtpClockJumpCleanupProtection() {
+        val fx = newFixture(initialEpochId = "ep_storage_ntp")
+
+        // 1. Cumulative multi-chunk stage budget + WAL/journal reserve for isEpochChange
+        val computeReqMethod = IsolatedAndroidTestRuntime.findMethod(
+            fx.dbClass,
+            "computeRequiredStageCacheBytes",
+            3
+        )
+        val hasStorageMethod = IsolatedAndroidTestRuntime.findMethod(
+            fx.dbClass,
+            "hasSufficientCacheStorageForChunk",
+            3
+        )
+        val chunk12MiB = 12L * 1024L * 1024L
+        val cumulative48MiB = 4L * chunk12MiB
+        val requiredEpoch = IsolatedAndroidTestRuntime.invokeUnwrapping(
+            fx.catalogDb,
+            computeReqMethod,
+            chunk12MiB,
+            cumulative48MiB,
+            true
+        ) as Long
+        // 48 MiB cumulative + 12 MiB working headroom + 32 MiB epoch WAL reserve = 92 MiB
+        assertEquals(92L * 1024L * 1024L, requiredEpoch)
+
+        val statFsClass = fx.cl.loadClass("android.os.StatFs")
+        val setAvailOverride = IsolatedAndroidTestRuntime.findMethod(statFsClass, "setAvailableBytesOverride", 1)
+        try {
+            // 60 MiB is enough for a single 12 MiB chunk, but NOT for 4x12 MiB cumulative epoch stage + WAL reserve
+            IsolatedAndroidTestRuntime.invokeUnwrapping(null, setAvailOverride, 60L * 1024L * 1024L)
+            val singleOk = IsolatedAndroidTestRuntime.invokeUnwrapping(
+                fx.catalogDb, hasStorageMethod, chunk12MiB, chunk12MiB, false
+            ) as Boolean
+            val epochMultiOk = IsolatedAndroidTestRuntime.invokeUnwrapping(
+                fx.catalogDb, hasStorageMethod, chunk12MiB, cumulative48MiB, true
+            ) as Boolean
+            assertTrue("60 MiB must suffice for a single 12 MiB non-epoch chunk", singleOk)
+            assertFalse("60 MiB must be rejected when cumulative epoch stage + WAL reserve requires 92 MiB", epochMultiOk)
+        } finally {
+            IsolatedAndroidTestRuntime.invokeUnwrapping(null, setAvailOverride, null)
+        }
+
+        // 2. NTP / boot-clock jump protection in cleanupOrphanedSnapshotStageDirs
+        val cleanupMethod = IsolatedAndroidTestRuntime.findMethod(
+            fx.dbClass,
+            "cleanupOrphanedSnapshotStageDirs",
+            2
+        )
+        val syncedNowMs = 1_800_000_000_000L
+        val graceMs = 30L * 60L * 1000L
+
+        val bootClockDir = File(fakeContext.cacheDir, "tp_r2_stage_pre_ntp").apply { mkdirs() }
+        bootClockDir.setLastModified(1_000_000L) // Pre-NTP 1970 boot clock timestamp
+
+        val zeroMtimeDir = File(fakeContext.cacheDir, "tp_snap_stage_zero_mtime").apply { mkdirs() }
+        zeroMtimeDir.setLastModified(0L)
+
+        // 2a. When nowMs itself is pre-NTP (< 2020-01-01), cleanup MUST skip everything
+        val removedPreNtpNow = IsolatedAndroidTestRuntime.invokeUnwrapping(
+            fx.catalogDb, cleanupMethod, 5_000_000L, graceMs
+        ) as Int
+        assertEquals("Pre-NTP nowMs must skip orphan cleanup completely", 0, removedPreNtpNow)
+        assertTrue(bootClockDir.exists())
+        assertTrue(zeroMtimeDir.exists())
+
+        // 2b. After NTP jumps wall clock to 2027 (syncedNowMs), pre-NTP bootClockDir must be re-stamped & preserved,
+        //     and zeroMtimeDir (lastModified() == 0L) must also be preserved!
+        val removedOnJump = IsolatedAndroidTestRuntime.invokeUnwrapping(
+            fx.catalogDb, cleanupMethod, syncedNowMs, graceMs
+        ) as Int
+        assertEquals("NTP jump must NOT delete pre-NTP or zero-mtime stage dirs", 0, removedOnJump)
+        assertTrue("Pre-NTP dir must survive NTP jump", bootClockDir.exists())
+        assertTrue(
+            "Pre-NTP dir must be re-stamped to syncedNowMs for a fresh grace window",
+            bootClockDir.lastModified() >= syncedNowMs - 1000L
+        )
+        assertTrue("lastModified()==0L dir must be preserved", zeroMtimeDir.exists())
+
+        // 2c. Once full grace window elapses AFTER re-stamping, bootClockDir IS cleanly removed
+        val removedAfterGrace = IsolatedAndroidTestRuntime.invokeUnwrapping(
+            fx.catalogDb, cleanupMethod, syncedNowMs + graceMs + 1_000L, graceMs
+        ) as Int
+        assertEquals("Re-stamped dir must be cleaned up after full grace window", 1, removedAfterGrace)
+        assertFalse("Re-stamped dir should now be removed", bootClockDir.exists())
+        assertTrue("lastModified()==0L dir must still be preserved", zeroMtimeDir.exists())
+    }
 }

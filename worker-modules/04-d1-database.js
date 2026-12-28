@@ -3,7 +3,7 @@
 const s=Number,_=String,$=Boolean,I=Array.isArray,A=Date.now,c=memoryFallback,M=ensureD1Schema,O=trackStat,K=getRawD1Binding,j=countD1Subrequest,ee=scoreTelegramFileIdValidity,Xe=normalizeExportFileIdChannel,Ie=extractExportMessageIdFromFileId,Ue=extractEpisodeVersionLabel,Nt=buildEpisodeVersionsArray,ge=enrichStreamFileRowMeta,re=normalizeCompareString,Le=formatUserRowForClient,De=setCachedTmdb,Be=getCachedTmdb,Fe=getEntityFromD1,xe=saveEntityToD1,yt=deleteEntityFromD1,Lt=getMovieFromD1,Rt=saveMovieToD1,At=getSeriesFromD1,lt=saveSeriesToD1,bs=getSeasonFromD1,Ns=saveSeasonToD1,ct=getEpisodeFilesFromD1,It=getMovieFilesFromD1,St=parseAndNormalizeTelegramChannelInput,ut=releaseExpiredChannelIngestLocksInD1;
 const d1SchemaPromiseByDb=new WeakMap;let Ee=null,ke=0,Re=0;
 const pt="20261201_v8",D1_MOVIE_TTL_MS=720*60*60*1e3,D1_SEARCH_TTL_MS=10080*60*1e3,Ne=D1_MOVIE_TTL_MS,et=D1_SEARCH_TTL_MS;
-const TELEPORT_V1_SCHEMA_VERSION=1,TELEPORT_V1_SCHEMA_CHECKSUM="v1_18_2026_delivery_bots_owner";
+const TELEPORT_V1_SCHEMA_VERSION=1,TELEPORT_V1_SCHEMA_CHECKSUM="v1_19_2026_delivery_bots_hygiene";
 const TELEPORT_V1_DDL_STATEMENTS=[
   "PRAGMA foreign_keys = ON",
   "CREATE TABLE IF NOT EXISTS schema_migrations (version INTEGER PRIMARY KEY,name TEXT NOT NULL,applied_at INTEGER NOT NULL,checksum_sha256 TEXT NOT NULL)",
@@ -387,6 +387,7 @@ async function ensureTeleportV1Schema(env){
   }
   await d1BatchChunked(rawDb,[
     ...indexDdlStmts,
+    rawDb.prepare("UPDATE delivery_bots SET is_active = 0, encrypted_token_b64u = '', updated_at = ?1 WHERE zone = 'custom_webhook' AND COALESCE(owner_chat_id, '') = ''").bind(now),
     rawDb.prepare("INSERT INTO schema_migrations (version,name,applied_at,checksum_sha256) VALUES (?1,?2,?3,?4) ON CONFLICT(version) DO UPDATE SET name = excluded.name,applied_at = excluded.applied_at,checksum_sha256 = excluded.checksum_sha256").bind(TELEPORT_V1_SCHEMA_VERSION,"teleport_v1_5e_full_idempotent_alter",now,TELEPORT_V1_SCHEMA_CHECKSUM),
     rawDb.prepare("INSERT INTO system_meta (id,schema_version,db_epoch_id,current_key_version,min_write_key_version,catalog_revision_id,updated_at) VALUES (1,?1,?2,1,1,0,?3) ON CONFLICT(id) DO UPDATE SET schema_version = MAX(system_meta.schema_version, excluded.schema_version),updated_at = excluded.updated_at").bind(TELEPORT_V1_SCHEMA_VERSION,epoch,now)
   ]);

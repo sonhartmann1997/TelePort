@@ -11,6 +11,8 @@ import {
   CheckCircle2,
   Trash2,
   Eye,
+  EyeOff,
+  Key,
   Send,
   Bot,
   Users,
@@ -61,6 +63,8 @@ import {
   parseTelegramChannelOrLinkClient,
   validateTelegramChannelClient,
   TelegramChannelValidationResult,
+  isValidCustomWebhookSecret,
+  generateCustomWebhookSecret,
 } from '../utils/telegramIntegration';
 
 interface ResponseInspectorProps {
@@ -125,6 +129,7 @@ export const ResponseInspector: React.FC<ResponseInspectorProps> = ({
   const [retryingEntryId, setRetryingEntryId] = useState<string | null>(null);
   const [isVerifyingBot, setIsVerifyingBot] = useState(false);
   const [isRegisteringHook, setIsRegisteringHook] = useState(false);
+  const [showWebhookSecret, setShowWebhookSecret] = useState(false);
   const [isValidatingChannel, setIsValidatingChannel] = useState(false);
   const [channelValResult, setChannelValResult] =
     useState<TelegramChannelValidationResult | null>(null);
@@ -1037,12 +1042,75 @@ export const ResponseInspector: React.FC<ResponseInspectorProps> = ({
                   <button
                     type="button"
                     onClick={handleRegisterWebhook}
-                    disabled={isRegisteringHook || !tgConfig.botToken.trim()}
+                    disabled={
+                      isRegisteringHook ||
+                      !tgConfig.botToken.trim() ||
+                      !isValidCustomWebhookSecret(tgConfig.webhookSecret)
+                    }
+                    title={
+                      !isValidCustomWebhookSecret(tgConfig.webhookSecret)
+                        ? 'Bitte zuerst ein gültiges Webhook-Secret (mind. 16 Zeichen) eingeben oder generieren.'
+                        : 'Registriert den Custom-Bot-Webhook bei Telegram'
+                    }
                     className="px-2.5 py-1 rounded bg-indigo-600/30 hover:bg-indigo-600/40 disabled:opacity-50 text-indigo-300 border border-indigo-500/40 text-xs font-medium"
                   >
                     {isRegisteringHook ? 'Setze…' : 'Webhook aktivieren'}
                   </button>
                 </div>
+              </div>
+
+              <div>
+                <label
+                  htmlFor="inspector-webhook-secret"
+                  className="flex items-center gap-1 text-[10px] text-slate-400 mb-0.5"
+                >
+                  <Key className="w-3 h-3 text-amber-400" />
+                  <span>Webhook Secret (X-Telegram-Bot-Api-Secret-Token / TG_WEBHOOK_SECRET)</span>
+                </label>
+                <div className="flex items-center gap-1.5">
+                  <div className="relative flex-1">
+                    <input
+                      id="inspector-webhook-secret"
+                      type={showWebhookSecret ? 'text' : 'password'}
+                      value={tgConfig.webhookSecret}
+                      onChange={(e) => updateConfig({ webhookSecret: e.target.value })}
+                      placeholder="Mind. 16 Zeichen [A-Za-z0-9_-] oder per CSPRNG generieren"
+                      className="w-full bg-[#131c31] border border-slate-700/80 rounded pl-2 pr-7 py-1 text-xs font-mono text-slate-100"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowWebhookSecret((v) => !v)}
+                      aria-label={showWebhookSecret ? 'Webhook Secret verbergen' : 'Webhook Secret anzeigen'}
+                      className="absolute right-1.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-200"
+                    >
+                      {showWebhookSecret ? (
+                        <EyeOff className="w-3.5 h-3.5" />
+                      ) : (
+                        <Eye className="w-3.5 h-3.5" />
+                      )}
+                    </button>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const generated = generateCustomWebhookSecret();
+                      updateConfig({ webhookSecret: generated });
+                      setTgFeedback({
+                        type: 'info',
+                        text: 'Neues kryptografisches Webhook-Secret generiert und gespeichert.',
+                      });
+                    }}
+                    className="px-2.5 py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 text-xs font-medium flex items-center gap-1 shrink-0"
+                  >
+                    <RefreshCw className="w-3 h-3 text-amber-400" />
+                    <span>Generieren</span>
+                  </button>
+                </div>
+                {!isValidCustomWebhookSecret(tgConfig.webhookSecret) && (
+                  <p className="text-[10px] text-amber-400/90 mt-0.5">
+                    Mindestens 16 Zeichen (A–Z, a–z, 0–9, _ oder -) für die Webhook-Registrierung erforderlich.
+                  </p>
+                )}
               </div>
 
               <div className="flex items-center justify-between gap-2 bg-[#0b101d] px-2.5 py-1.5 rounded border border-slate-800/90">

@@ -26,15 +26,22 @@ import okhttp3.Response
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedOutputStream
+import java.io.BufferedReader
+import java.io.ByteArrayInputStream
 import java.io.File
+import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.IOException
 import java.io.InputStream
+import java.io.InputStreamReader
 import java.io.StringReader
+import java.nio.charset.CodingErrorAction
 import java.security.DigestOutputStream
 import java.security.MessageDigest
 import java.security.SecureRandom
 import java.util.Arrays
+import java.util.Collections
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
@@ -62,6 +69,14 @@ class TeleportLocalCatalogDb(
         internal const val R2_STAGE_DIR_PREFIX = "tp_r2_stage_"
         internal const val SNAP_STAGE_DIR_PREFIX = "tp_snap_stage_"
         const val MAX_R2_CHUNK_BYTES = 14L * 1024L * 1024L // Constant-RAM hard cap (< 15 MB) for 1-GB Fire TV
+        const val MAX_STATIC_SNAPSHOT_PART_BYTES = 24L * 1024L * 1024L
+        const val WAL_JOURNAL_BASE_RESERVE_BYTES = 16L * 1024L * 1024L
+        const val MIN_PLAUSIBLE_WALL_CLOCK_MS = 1_577_836_800_000L // 2020-01-01T00:00:00Z (NTP pre-sync guard)
+        const val MAX_SNAPSHOT_ITEMS_PER_CHUNK = 25_000
+        const val MAX_JSON_NESTING_DEPTH = 32
+        const val MAX_JSON_OBJECT_FIELDS = 256
+        const val MAX_JSON_ARRAY_ELEMENTS = 1_024
+        const val MAX_JSON_NODES_PER_ITEM = 4_096
         const val MAX_R2_MANIFEST_BYTES = 2 * 1024 * 1024
         const val DEFAULT_SYNC_BATCH_LIMIT = 100
         const val LARGE_BATCH_THRESHOLD = 10
@@ -72,6 +87,32 @@ class TeleportLocalCatalogDb(
         private const val META_FLAG_LEGACY_SOURCES_CLEANED = "legacy_plaintext_sources_cleaned"
         const val DEFAULT_SEARCH_PAGE_SIZE = 40
         private val jitterRandom = SecureRandom()
+
+        private fun saturatingAdd(a: Long, b: Long): Long {
+            val safeA = a.coerceAtLeast(0L)
+            val safeB = b.coerceAtLeast(0L)
+            return if (safeA > Long.MAX_VALUE - safeB) Long.MAX_VALUE else safeA + safeB
+        }
+
+        private fun JSONObject.optNonNull(key: String): Any? {
+            if (!has(key) || isNull(key)) return null
+            val v = opt(key)
+            return if (v == null || v === JSONObject.NULL) null else v
+        }
+
+        private fun JSONObject.optNonNullString(key: String, fallback: String = ""): String {
+            val v = optNonNull(key) ?: return fallback
+            return when (v) {
+                is String -> v
+                else -> v.toString()
+            }
+        }
+
+        private fun JSONObject.optNonNullDouble(key: String, fallback: Double = 0.0): Double {
+            if (optNonNull(key) == null) return fallback
+            val d = optDouble(key, fallback)
+            return if (d.isNaN() || d.isInfinite()) fallback else d
+        }
 
         fun computeSyncProgressPercent(
             syncedItemsCount: Int,
@@ -160,6 +201,7 @@ class TeleportLocalCatalogDb(
     private val deltaSyncMutex = Mutex()
     private val maintenanceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val startupMaintenanceScheduled = AtomicBoolean(false)
+    private val activeStageDirs: MutableSet<String> = Collections.newSetFromMap(ConcurrentHashMap())
     @Volatile
     private var ftsRowidBackfilled = false
     @Volatile
@@ -677,14 +719,35 @@ class TeleportLocalCatalogDb(
         return statFs.availableBytes
     }
 
-    internal fun hasSufficientCacheStorageForChunk(expectedChunkBytes: Long): Boolean {
-        val safeChunk = expectedChunkBytes.coerceIn(0L, MAX_R2_CHUNK_BYTES)
-        val chunkReserve = if (safeChunk > (Long.MAX_VALUE - (8L * 1024L * 1024L)) / 2L) {
-            Long.MAX_VALUE
+    internal fun computeRequiredStageCacheBytes(
+        expectedChunkBytes: Long,
+        remainingCumulativeStageBytes: Long = expectedChunkBytes,
+        isEpochChange: Boolean = false
+    ): Long {
+        val safeChunk = expectedChunkBytes.coerceIn(0L, MAX_STATIC_SNAPSHOT_PART_BYTES)
+        val safeRemaining = remainingCumulativeStageBytes.coerceAtLeast(safeChunk)
+        // Cumulative remaining staged chunks + 1x current chunk working headroom + SQLCipher WAL/journal reserve.
+        // Epoch swaps delete + rewrite the full catalog in a single transaction, so reserve 2x WAL/journal headroom.
+        val walReserve = if (isEpochChange) {
+            WAL_JOURNAL_BASE_RESERVE_BYTES * 2L
         } else {
-            safeChunk * 2L + (8L * 1024L * 1024L)
+            WAL_JOURNAL_BASE_RESERVE_BYTES
         }
-        val requiredBytes = maxOf(MIN_STAGE_FREE_CACHE_BYTES, chunkReserve)
+        val stageNeed = saturatingAdd(safeRemaining, safeChunk)
+        val totalReserve = saturatingAdd(stageNeed, walReserve)
+        return maxOf(MIN_STAGE_FREE_CACHE_BYTES, totalReserve)
+    }
+
+    internal fun hasSufficientCacheStorageForChunk(
+        expectedChunkBytes: Long,
+        remainingCumulativeStageBytes: Long = expectedChunkBytes,
+        isEpochChange: Boolean = false
+    ): Boolean {
+        val requiredBytes = computeRequiredStageCacheBytes(
+            expectedChunkBytes = expectedChunkBytes,
+            remainingCumulativeStageBytes = remainingCumulativeStageBytes,
+            isEpochChange = isEpochChange
+        )
         return try {
             getAvailableCacheStorageBytes() >= requiredBytes
         } catch (_e: Exception) {
@@ -694,12 +757,15 @@ class TeleportLocalCatalogDb(
 
     /**
      * Cleans up orphaned `tp_r2_stage_*` and `tp_snap_stage_*` directories in `cacheDir` left behind by
-     * crashes or process kills, respecting an age grace window so active syncs are never disturbed.
+     * crashes or process kills, respecting an age grace window and NTP/boot clock jumps so active syncs
+     * are never disturbed.
      */
     internal fun cleanupOrphanedSnapshotStageDirs(
         nowMs: Long = System.currentTimeMillis(),
         graceWindowMs: Long = ORPHAN_STAGE_DIR_GRACE_WINDOW_MS
     ): Int {
+        // Pre-NTP / unsynced device wall clock guard: never delete stage dirs while wall clock is implausible
+        if (nowMs < MIN_PLAUSIBLE_WALL_CLOCK_MS) return 0
         val cacheDir = appContext.cacheDir
         if (!cacheDir.exists() || !cacheDir.isDirectory) return 0
         val safeGrace = graceWindowMs.coerceAtLeast(0L)
@@ -709,6 +775,9 @@ class TeleportLocalCatalogDb(
             if (!entry.isDirectory) continue
             val name = entry.name
             if (!name.startsWith(R2_STAGE_DIR_PREFIX) && !name.startsWith(SNAP_STAGE_DIR_PREFIX)) {
+                continue
+            }
+            if (activeStageDirs.contains(name)) {
                 continue
             }
             var newestModifiedMs = entry.lastModified()
@@ -723,7 +792,20 @@ class TeleportLocalCatalogDb(
                     if (m > newestModifiedMs) newestModifiedMs = m
                 }
             }
-            if (nowMs - newestModifiedMs >= safeGrace) {
+            // lastModified() == 0L indicates I/O error or unset epoch-0 mtime: never treat as expired
+            if (newestModifiedMs <= 0L) {
+                continue
+            }
+            // Boot-clock -> NTP jump guard: a stage dir created before NTP sync has a pre-2020 mtime and
+            // would look decades old right after NTP adjusts wall clock. Re-stamp to nowMs so it receives
+            // a full grace window under the synced clock.
+            if (newestModifiedMs < MIN_PLAUSIBLE_WALL_CLOCK_MS) {
+                try {
+                    entry.setLastModified(nowMs)
+                } catch (_e: Exception) {}
+                continue
+            }
+            if (nowMs >= newestModifiedMs && (nowMs - newestModifiedMs) >= safeGrace) {
                 try {
                     if (entry.deleteRecursively()) {
                         removedCount++
@@ -1532,33 +1614,38 @@ class TeleportLocalCatalogDb(
      * 5. `0x02` AES-256-GCM decryption + streaming `android.util.JsonReader` SQLCipher transactions (+ FTS5)
      * 6. Atomic Phase-2 `db_epoch_id` re-verification & `local_sync_meta.last_revision_id` update ONLY after 100% pass!
      */
-    private fun decryptSnapshotEnvelopeJson(
-        rawBytes: ByteArray,
+    /**
+     * Streams a `0x02` (or legacy `0x01`) encrypted snapshot chunk directly from [rawInput] (raw binary OR Base64URL)
+     * through [TeleportCryptoV2.withDecryptedGcmEnvelopeStream] into a strict UTF-8 [android.util.JsonReader],
+     * eliminating full-file `readBytes()` and full-chunk UTF-16 `String` allocations in RAM.
+     */
+    private fun <T> withDecryptedSnapshotJsonReader(
+        rawInput: InputStream,
         appKey: ByteArray,
-        aadV2: String
-    ): String? {
-        return if (rawBytes.isNotEmpty() &&
-            (rawBytes[0] == TeleportCryptoV2.ENVELOPE_VERSION_V2 || rawBytes[0] == TeleportCrypto.ENVELOPE_VERSION_V1)
-        ) {
-            TeleportCrypto.decryptGcmEnvelopeAuto(
-                envelopeBytes = rawBytes,
-                masterKey = appKey,
+        aadV2: String,
+        maxEnvelopeBytes: Long,
+        consumer: (JsonReader) -> T
+    ): T? {
+        return try {
+            TeleportCryptoV2.withDecryptedGcmEnvelopeStream(
+                rawInput = rawInput,
+                masterKey32 = appKey,
                 aadV2 = aadV2,
                 aadV1 = aadV2,
-                bucketSize = 4096,
-                maxBytes = TeleportCrypto.INFLATE_MAX_SNAPSHOT_CHUNK_BYTES
-            )
-        } else {
-            val envB64u = String(rawBytes, Charsets.UTF_8).trim()
-            if (envB64u.isEmpty()) return null
-            TeleportCrypto.decryptGcmEnvelopeAuto(
-                envelopeB64u = envB64u,
-                masterKey = appKey,
-                aadV2 = aadV2,
-                aadV1 = aadV2,
-                bucketSize = 4096,
-                maxBytes = TeleportCrypto.INFLATE_MAX_SNAPSHOT_CHUNK_BYTES
-            )
+                bucketSize = TeleportCryptoV2.BUCKET_SIZE_USER_STATE,
+                maxEnvelopeBytes = maxEnvelopeBytes,
+                maxInflateBytes = TeleportCrypto.INFLATE_MAX_SNAPSHOT_CHUNK_BYTES
+            ) { inflatedStream ->
+                val utf8Decoder = Charsets.UTF_8.newDecoder()
+                    .onMalformedInput(CodingErrorAction.REPORT)
+                    .onUnmappableCharacter(CodingErrorAction.REPORT)
+                val reader = JsonReader(
+                    BufferedReader(InputStreamReader(inflatedStream, utf8Decoder), 16 * 1024)
+                )
+                consumer(reader)
+            }
+        } catch (_e: Exception) {
+            null
         }
     }
 
@@ -1653,33 +1740,102 @@ class TeleportLocalCatalogDb(
         }
     }
 
+    private class JsonParseBudget(var nodesRemaining: Int = MAX_JSON_NODES_PER_ITEM) {
+        fun consumeNode() {
+            if (nodesRemaining <= 0) {
+                throw IOException("Snapshot JSON per-item node limit exceeded ($MAX_JSON_NODES_PER_ITEM)")
+            }
+            nodesRemaining--
+        }
+    }
+
+    private fun skipAndValidateJsonValue(reader: JsonReader, depth: Int, budget: JsonParseBudget) {
+        if (depth > MAX_JSON_NESTING_DEPTH) {
+            throw IOException("Snapshot JSON nesting depth exceeded ($MAX_JSON_NESTING_DEPTH)")
+        }
+        budget.consumeNode()
+        when (reader.peek()) {
+            JsonToken.BEGIN_OBJECT -> {
+                reader.beginObject()
+                var fieldCount = 0
+                while (reader.hasNext()) {
+                    fieldCount++
+                    if (fieldCount > MAX_JSON_OBJECT_FIELDS) {
+                        throw IOException("Snapshot JSON object field limit exceeded ($MAX_JSON_OBJECT_FIELDS)")
+                    }
+                    reader.nextName()
+                    skipAndValidateJsonValue(reader, depth + 1, budget)
+                }
+                reader.endObject()
+            }
+            JsonToken.BEGIN_ARRAY -> {
+                reader.beginArray()
+                var elemCount = 0
+                while (reader.hasNext()) {
+                    elemCount++
+                    if (elemCount > MAX_JSON_ARRAY_ELEMENTS) {
+                        throw IOException("Snapshot JSON array element limit exceeded ($MAX_JSON_ARRAY_ELEMENTS)")
+                    }
+                    skipAndValidateJsonValue(reader, depth + 1, budget)
+                }
+                reader.endArray()
+            }
+            JsonToken.STRING -> reader.nextString()
+            JsonToken.NUMBER -> reader.nextString()
+            JsonToken.BOOLEAN -> reader.nextBoolean()
+            JsonToken.NULL -> reader.nextNull()
+            else -> throw IOException("Unexpected JSON token: ${reader.peek()}")
+        }
+    }
+
     /**
-     * Validates that [decJson] is a well-formed JSON array using streaming [android.util.JsonReader]
-     * without materializing any `JSONArray` or `JSONObject` tree in RAM.
+     * Validates that [reader] yields a well-formed JSON array within strict item, depth, field, array,
+     * and per-item node limits without materializing any `JSONArray` or `JSONObject` tree in RAM.
+     */
+    internal fun validateSnapshotChunkJsonStreaming(reader: JsonReader): Boolean {
+        return try {
+            if (reader.peek() != JsonToken.BEGIN_ARRAY) return false
+            reader.beginArray()
+            var itemCount = 0
+            while (reader.hasNext()) {
+                itemCount++
+                if (itemCount > MAX_SNAPSHOT_ITEMS_PER_CHUNK) {
+                    return false
+                }
+                skipAndValidateJsonValue(reader, depth = 0, budget = JsonParseBudget())
+            }
+            reader.endArray()
+            reader.peek() == JsonToken.END_DOCUMENT
+        } catch (_e: Exception) {
+            false
+        }
+    }
+
+    /**
+     * String overload for [validateSnapshotChunkJsonStreaming] (retained for direct unit tests).
      */
     internal fun validateSnapshotChunkJsonStreaming(decJson: String): Boolean {
         return try {
             JsonReader(StringReader(decJson)).use { reader ->
-                if (reader.peek() != JsonToken.BEGIN_ARRAY) return false
-                reader.beginArray()
-                while (reader.hasNext()) {
-                    reader.skipValue()
-                }
-                reader.endArray()
-                reader.peek() == JsonToken.END_DOCUMENT
+                validateSnapshotChunkJsonStreaming(reader)
             }
         } catch (_e: Exception) {
             false
         }
     }
 
-    private fun readSingleJsonValueFromReader(reader: JsonReader, depth: Int): Any? {
-        if (depth > 32) {
-            throw IOException("Snapshot JSON nesting depth exceeded")
+    private fun readSingleJsonValueFromReader(
+        reader: JsonReader,
+        depth: Int,
+        budget: JsonParseBudget
+    ): Any? {
+        if (depth > MAX_JSON_NESTING_DEPTH) {
+            throw IOException("Snapshot JSON nesting depth exceeded ($MAX_JSON_NESTING_DEPTH)")
         }
+        budget.consumeNode()
         return when (reader.peek()) {
-            JsonToken.BEGIN_OBJECT -> readSingleJsonObjectFromReader(reader, depth + 1)
-            JsonToken.BEGIN_ARRAY -> readSingleJsonArrayFromReader(reader, depth + 1)
+            JsonToken.BEGIN_OBJECT -> readSingleJsonObjectFromReader(reader, depth + 1, budget)
+            JsonToken.BEGIN_ARRAY -> readSingleJsonArrayFromReader(reader, depth + 1, budget)
             JsonToken.STRING -> reader.nextString()
             JsonToken.NUMBER -> {
                 val raw = reader.nextString()
@@ -1694,78 +1850,76 @@ class TeleportLocalCatalogDb(
         }
     }
 
-    private fun readSingleJsonObjectFromReader(reader: JsonReader, depth: Int = 0): JSONObject {
-        if (depth > 32) {
-            throw IOException("Snapshot JSON object nesting depth exceeded")
+    private fun readSingleJsonObjectFromReader(
+        reader: JsonReader,
+        depth: Int = 0,
+        budget: JsonParseBudget = JsonParseBudget()
+    ): JSONObject {
+        if (depth > MAX_JSON_NESTING_DEPTH) {
+            throw IOException("Snapshot JSON object nesting depth exceeded ($MAX_JSON_NESTING_DEPTH)")
         }
         val obj = JSONObject()
         reader.beginObject()
+        var fieldCount = 0
         while (reader.hasNext()) {
+            fieldCount++
+            if (fieldCount > MAX_JSON_OBJECT_FIELDS) {
+                throw IOException("Snapshot JSON object field limit exceeded ($MAX_JSON_OBJECT_FIELDS)")
+            }
             val name = reader.nextName()
-            val value = readSingleJsonValueFromReader(reader, depth + 1)
+            val value = readSingleJsonValueFromReader(reader, depth + 1, budget)
             obj.put(name, value)
         }
         reader.endObject()
         return obj
     }
 
-    private fun readSingleJsonArrayFromReader(reader: JsonReader, depth: Int = 0): JSONArray {
-        if (depth > 32) {
-            throw IOException("Snapshot JSON array nesting depth exceeded")
+    private fun readSingleJsonArrayFromReader(
+        reader: JsonReader,
+        depth: Int = 0,
+        budget: JsonParseBudget = JsonParseBudget()
+    ): JSONArray {
+        if (depth > MAX_JSON_NESTING_DEPTH) {
+            throw IOException("Snapshot JSON array nesting depth exceeded ($MAX_JSON_NESTING_DEPTH)")
         }
         val arr = JSONArray()
         reader.beginArray()
+        var elemCount = 0
         while (reader.hasNext()) {
-            arr.put(readSingleJsonValueFromReader(reader, depth + 1))
+            elemCount++
+            if (elemCount > MAX_JSON_ARRAY_ELEMENTS) {
+                throw IOException("Snapshot JSON array element limit exceeded ($MAX_JSON_ARRAY_ELEMENTS)")
+            }
+            arr.put(readSingleJsonValueFromReader(reader, depth + 1, budget))
         }
         reader.endArray()
         return arr
     }
 
-    /**
-     * Fetches, size-checks, SHA-256-verifies, and AES-256-GCM decrypts a single R2 chunk,
-     * returning plaintext JSON for streaming [android.util.JsonReader] ingestion (no `JSONArray` RAM materialization).
-     */
-    private suspend fun fetchVerifyAndDecryptR2ChunkJson(
-        chunkPrefix: String,
-        chunk: TeleportCryptoV2.R2SnapshotChunkEntry,
-        chunkIndex: Int,
-        snapRev: Long,
-        snapKv: Int,
-        appKey: ByteArray,
-        chunkFetcher: suspend (chunkPrefix: String, chunk: TeleportCryptoV2.R2SnapshotChunkEntry) -> ByteArray?
-    ): String? {
-        if (chunk.bytes <= 0L || chunk.bytes > MAX_R2_CHUNK_BYTES) {
-            return null
+    private fun sumRemainingR2ChunkBytes(
+        chunks: List<TeleportCryptoV2.R2SnapshotChunkEntry>,
+        startIndex: Int
+    ): Long {
+        var total = 0L
+        for (i in startIndex until chunks.size) {
+            val b = chunks[i].bytes
+            if (b <= 0L || b > MAX_R2_CHUNK_BYTES) return -1L
+            total = saturatingAdd(total, b)
         }
-        if (!hasSufficientCacheStorageForChunk(chunk.bytes)) {
-            return null
-        }
-        val rawBytes = chunkFetcher(chunkPrefix, chunk) ?: return null
-        if (rawBytes.size.toLong() != chunk.bytes) {
-            return null
-        }
-        val actualSha = TeleportCryptoV2.encodeBase64Url(TeleportCryptoV2.sha256(rawBytes))
-        if (!TeleportCryptoV2.constantTimeEquals(
-                actualSha.toByteArray(Charsets.US_ASCII),
-                chunk.sha256B64u.toByteArray(Charsets.US_ASCII)
-            )
-        ) {
-            return null
-        }
-        val aadV2 = "v2|catalog_snapshot|part:${chunkIndex + 1}|$snapKv|$snapRev"
-        return decryptSnapshotEnvelopeJson(rawBytes, appKey, aadV2)
+        return total
     }
 
     /**
-     * Phase-1 helper for 2-phase epoch-change commits (in-memory chunkFetcher variant):
-     * Verifies cache space, size, SHA-256, AES-256-GCM decryption, and streaming JSON structure,
-     * then stages ONLY the encrypted ciphertext bytes (`0x02` envelope) to `cacheDir` (NEVER plaintext JSON on disk!).
+     * Phase-1 helper for 2-phase encrypted staging (in-memory chunkFetcher variant):
+     * Verifies cumulative cache space, size, SHA-256, streaming AES-256-GCM decryption, and streaming
+     * JSON structure (with element-count limits), then stages ONLY the encrypted ciphertext bytes to `cacheDir`.
      */
     private suspend fun fetchVerifyAndStageEncryptedR2Chunk(
         chunkPrefix: String,
         chunk: TeleportCryptoV2.R2SnapshotChunkEntry,
         chunkIndex: Int,
+        remainingCumulativeStageBytes: Long,
+        isEpochChange: Boolean,
         snapRev: Long,
         snapKv: Int,
         appKey: ByteArray,
@@ -1775,7 +1929,7 @@ class TeleportLocalCatalogDb(
         if (chunk.bytes <= 0L || chunk.bytes > MAX_R2_CHUNK_BYTES) {
             return null
         }
-        if (!hasSufficientCacheStorageForChunk(chunk.bytes)) {
+        if (!hasSufficientCacheStorageForChunk(chunk.bytes, remainingCumulativeStageBytes, isEpochChange)) {
             return null
         }
         val rawBytes = chunkFetcher(chunkPrefix, chunk) ?: return null
@@ -1791,9 +1945,15 @@ class TeleportLocalCatalogDb(
             return null
         }
         val aadV2 = "v2|catalog_snapshot|part:${chunkIndex + 1}|$snapKv|$snapRev"
-        val decJson = decryptSnapshotEnvelopeJson(rawBytes, appKey, aadV2) ?: return null
-        // Streaming structural JSON validation BEFORE staging ciphertext (zero JSONArray DOM in RAM)
-        if (!validateSnapshotChunkJsonStreaming(decJson)) {
+        val valid = withDecryptedSnapshotJsonReader(
+            rawInput = ByteArrayInputStream(rawBytes),
+            appKey = appKey,
+            aadV2 = aadV2,
+            maxEnvelopeBytes = MAX_R2_CHUNK_BYTES
+        ) { reader ->
+            validateSnapshotChunkJsonStreaming(reader)
+        } ?: false
+        if (!valid) {
             return null
         }
         val stagedFile = File(stageDir, "chunk_$chunkIndex.bin")
@@ -1815,28 +1975,95 @@ class TeleportLocalCatalogDb(
         chunkIndex: Int,
         snapRev: Long,
         snapKv: Int,
-        appKey: ByteArray
+        appKey: ByteArray,
+        maxEnvelopeBytes: Long
     ): Int {
-        val rawBytes = stagedFile.readBytes()
         val aadV2 = "v2|catalog_snapshot|part:${chunkIndex + 1}|$snapKv|$snapRev"
-        val decJson = decryptSnapshotEnvelopeJson(rawBytes, appKey, aadV2)
-            ?: throw IllegalStateException("Staged snapshot chunk decrypt failed at index $chunkIndex")
-        return upsertSnapshotItemsFromJsonReaderInTransaction(db, decJson, snapRev, snapKv)
+        return FileInputStream(stagedFile).use { fis ->
+            withDecryptedSnapshotJsonReader(
+                rawInput = fis,
+                appKey = appKey,
+                aadV2 = aadV2,
+                maxEnvelopeBytes = maxEnvelopeBytes
+            ) { reader ->
+                upsertSnapshotItemsFromJsonReaderInTransaction(db, reader, snapRev, snapKv)
+            } ?: throw IllegalStateException("Staged snapshot chunk decrypt failed at index $chunkIndex")
+        }
     }
 
     /**
-     * Phase-2 atomic epoch swap: atomically re-verifies `db_epoch_id == expectedExistingEpoch` inside the
-     * SQLCipher transaction BEFORE clearing catalog/FTS/sources, then decrypts & streams every verified
-     * encrypted chunk via [android.util.JsonReader], and updates `local_sync_meta` in a SINGLE transaction.
-     * Local `watch_progress` and `watchlist` remain 100% untouched; any race or error rolls back cleanly.
+     * Single-chunk `!isEpochChange` fast path: atomically checks `readDbEpochIdLocked(db) == expectedExistingEpoch`,
+     * streams-decrypts the single chunk directly into SQLCipher via [JsonReader], and advances `local_sync_meta`
+     * all inside ONE transaction (zero staging, zero double-decrypt, zero partial commits).
      */
-    private fun commitVerifiedEpochSnapshotAtomically(
-        stagedEncryptedFiles: List<File>,
+    private fun commitSingleNonEpochChunkAtomically(
+        rawInput: InputStream,
+        maxEnvelopeBytes: Long,
+        chunkIndex: Int,
         expectedExistingEpoch: String,
         snapEpoch: String,
         snapRev: Long,
         snapKv: Int,
         appKey: ByteArray
+    ): Int? {
+        var upsertedTotal: Int? = null
+        val cleanExpectedEpoch = expectedExistingEpoch.trim()
+        val aadV2 = "v2|catalog_snapshot|part:${chunkIndex + 1}|$snapKv|$snapRev"
+        synchronized(dbLock) {
+            val db = writableDatabase
+            db.beginTransaction()
+            try {
+                // Atomic concurrent-epoch guard inside the chunk transaction
+                val currentEpochInTx = readDbEpochIdLocked(db)
+                if (currentEpochInTx != cleanExpectedEpoch) {
+                    upsertedTotal = null
+                } else {
+                    val count = withDecryptedSnapshotJsonReader(
+                        rawInput = rawInput,
+                        appKey = appKey,
+                        aadV2 = aadV2,
+                        maxEnvelopeBytes = maxEnvelopeBytes
+                    ) { reader ->
+                        upsertSnapshotItemsFromJsonReaderInTransaction(db, reader, snapRev, snapKv)
+                    }
+                    if (count != null) {
+                        val cv = ContentValues().apply {
+                            put("last_revision_id", snapRev)
+                            put("last_media_id", "")
+                            put("last_etag", "")
+                            if (snapEpoch.isNotEmpty()) put("db_epoch_id", snapEpoch)
+                            put("updated_at", System.currentTimeMillis())
+                        }
+                        db.update("local_sync_meta", SQLiteDatabase.CONFLICT_NONE, cv, "id = 1", emptyArray())
+                        db.setTransactionSuccessful()
+                        upsertedTotal = count
+                    }
+                }
+            } finally {
+                db.endTransaction()
+            }
+        }
+        return upsertedTotal
+    }
+
+    /**
+     * Phase-2 atomic commit for epoch swaps AND multi-chunk snapshots:
+     * Atomically verifies `readDbEpochIdLocked(db) == expectedExistingEpoch` inside the SQLCipher transaction
+     * BEFORE mutating any rows, optionally clears catalog/FTS/sources when [wipeExistingCatalog] is true,
+     * streams every verified encrypted chunk via [FileInputStream] + [withDecryptedSnapshotJsonReader] into
+     * SQLCipher, and updates `local_sync_meta` in a SINGLE transaction.
+     * Local `watch_progress` and `watchlist` remain 100% untouched; any race or error rolls back cleanly
+     * with ZERO partial commits.
+     */
+    private fun commitVerifiedSnapshotAtomically(
+        stagedEncryptedFiles: List<File>,
+        expectedExistingEpoch: String,
+        snapEpoch: String,
+        snapRev: Long,
+        snapKv: Int,
+        appKey: ByteArray,
+        wipeExistingCatalog: Boolean,
+        maxEnvelopeBytes: Long = MAX_STATIC_SNAPSHOT_PART_BYTES
     ): Int? {
         var upsertedTotal: Int? = null
         val cleanExpectedEpoch = expectedExistingEpoch.trim()
@@ -1849,19 +2076,21 @@ class TeleportLocalCatalogDb(
                 if (currentEpochInTx != cleanExpectedEpoch) {
                     upsertedTotal = null
                 } else {
-                    // Explicitly clear ONLY catalog + FTS5 + media_sources; NEVER touch watch_progress or watchlist
-                    db.execSQL("DELETE FROM media_catalog;")
-                    db.execSQL("DELETE FROM media_catalog_fts;")
-                    db.execSQL(
-                        """
-                        CREATE TABLE IF NOT EXISTS media_catalog_fts_rowid (
-                            media_id TEXT PRIMARY KEY,
-                            fts_rowid INTEGER NOT NULL
-                        );
-                        """.trimIndent()
-                    )
-                    db.execSQL("DELETE FROM media_catalog_fts_rowid;")
-                    db.execSQL("DELETE FROM media_sources;")
+                    if (wipeExistingCatalog) {
+                        // Explicitly clear ONLY catalog + FTS5 + media_sources; NEVER touch watch_progress or watchlist
+                        db.execSQL("DELETE FROM media_catalog;")
+                        db.execSQL("DELETE FROM media_catalog_fts;")
+                        db.execSQL(
+                            """
+                            CREATE TABLE IF NOT EXISTS media_catalog_fts_rowid (
+                                media_id TEXT PRIMARY KEY,
+                                fts_rowid INTEGER NOT NULL
+                            );
+                            """.trimIndent()
+                        )
+                        db.execSQL("DELETE FROM media_catalog_fts_rowid;")
+                        db.execSQL("DELETE FROM media_sources;")
+                    }
 
                     var runningTotal = 0
                     for ((cIdx, stagedFile) in stagedEncryptedFiles.withIndex()) {
@@ -1871,7 +2100,8 @@ class TeleportLocalCatalogDb(
                             chunkIndex = cIdx,
                             snapRev = snapRev,
                             snapKv = snapKv,
-                            appKey = appKey
+                            appKey = appKey,
+                            maxEnvelopeBytes = maxEnvelopeBytes
                         )
                     }
 
@@ -1879,60 +2109,29 @@ class TeleportLocalCatalogDb(
                         if (snapEpoch.isNotEmpty()) put("db_epoch_id", snapEpoch)
                         put("last_revision_id", snapRev)
                         put("last_media_id", "")
-                        put("last_sources_revision_id", 0L)
+                        if (wipeExistingCatalog) {
+                            put("last_sources_revision_id", 0L)
+                        }
                         put("last_etag", "")
                         put("updated_at", System.currentTimeMillis())
                     }
                     db.update("local_sync_meta", SQLiteDatabase.CONFLICT_NONE, cv, "id = 1", emptyArray())
                     db.setTransactionSuccessful()
-                    ftsRowidBackfilled = true
+                    if (wipeExistingCatalog) {
+                        ftsRowidBackfilled = true
+                    }
                     upsertedTotal = runningTotal
                 }
             } finally {
                 db.endTransaction()
             }
-            if (upsertedTotal != null) {
+            if (upsertedTotal != null && wipeExistingCatalog) {
                 try {
                     db.query("PRAGMA incremental_vacuum(200)").use { it.moveToFirst() }
                 } catch (_e: Exception) {}
             }
         }
         return upsertedTotal
-    }
-
-    /**
-     * Atomically verifies that `db_epoch_id` has not changed concurrently before advancing `local_sync_meta`
-     * after a non-epoch-change snapshot hydration.
-     */
-    private fun commitNonEpochSnapshotMetaAtomically(
-        expectedExistingEpoch: String,
-        snapEpoch: String,
-        snapRev: Long
-    ): Boolean {
-        var committed = false
-        val cleanExpectedEpoch = expectedExistingEpoch.trim()
-        synchronized(dbLock) {
-            val db = writableDatabase
-            db.beginTransaction()
-            try {
-                val currentEpochInTx = readDbEpochIdLocked(db)
-                if (currentEpochInTx == cleanExpectedEpoch) {
-                    val cv = ContentValues().apply {
-                        put("last_revision_id", snapRev)
-                        put("last_media_id", "")
-                        put("last_etag", "")
-                        if (snapEpoch.isNotEmpty()) put("db_epoch_id", snapEpoch)
-                        put("updated_at", System.currentTimeMillis())
-                    }
-                    db.update("local_sync_meta", SQLiteDatabase.CONFLICT_NONE, cv, "id = 1", emptyArray())
-                    db.setTransactionSuccessful()
-                    committed = true
-                }
-            } finally {
-                db.endTransaction()
-            }
-        }
-        return committed
     }
 
     internal suspend fun hydrateFromR2ManifestWithChunkFetcher(
@@ -1966,117 +2165,129 @@ class TeleportLocalCatalogDb(
         val totalChunks = manifest.chunks.size
         val totalEstimate = manifest.totalItems ?: manifest.chunks.sumOf { it.count }
 
-        if (isEpochChange) {
-            // 2-Phase Commit for epoch change:
-            // Phase 1 downloads, SHA-256/GCM/streaming-JSON-verifies, and stages ONLY encrypted ciphertext bytes in cacheDir.
-            // Phase 2 re-verifies db_epoch_id == existingEpoch atomically, then wipes & commits all chunks in one transaction.
-            val stageDir = File(appContext.cacheDir, "${R2_STAGE_DIR_PREFIX}${System.nanoTime()}")
-            val stagedFiles = ArrayList<File>(totalChunks)
-            try {
-                if (!stageDir.mkdirs()) return null
-                for (cIdx in 0 until totalChunks) {
-                    val chunk = manifest.chunks[cIdx]
-                    val staged = fetchVerifyAndStageEncryptedR2Chunk(
-                        chunkPrefix = manifest.chunkPrefix,
-                        chunk = chunk,
-                        chunkIndex = cIdx,
-                        snapRev = snapRev,
-                        snapKv = snapKv,
-                        appKey = appKey,
-                        stageDir = stageDir,
-                        chunkFetcher = chunkFetcher
-                    ) ?: return null
-                    stagedFiles.add(staged)
-
-                    val pct = (((cIdx + 1).toDouble() / totalChunks.toDouble()) * 80.0).toInt().coerceIn(5, 80)
-                    onProgress?.invoke(
-                        SyncProgressUpdate(
-                            syncedItemsCount = 0,
-                            estimatedTotalItems = totalEstimate,
-                            percent = pct,
-                            pageNumber = cIdx + 1,
-                            currentRevisionId = snapRev,
-                            serverHeadRevisionId = snapRev,
-                            hasMore = true,
-                            snapshotMode = "r2",
-                            chunkIndex = cIdx + 1,
-                            totalChunks = totalChunks
-                        )
-                    )
-                }
-
-                val upsertedTotal = commitVerifiedEpochSnapshotAtomically(
-                    stagedEncryptedFiles = stagedFiles,
-                    expectedExistingEpoch = existingEpoch,
-                    snapEpoch = snapEpoch,
-                    snapRev = snapRev,
-                    snapKv = snapKv,
-                    appKey = appKey
-                ) ?: return null
-                onProgress?.invoke(
-                    SyncProgressUpdate(
-                        syncedItemsCount = upsertedTotal,
-                        estimatedTotalItems = maxOf(totalEstimate, upsertedTotal),
-                        percent = 95,
-                        pageNumber = totalChunks,
-                        currentRevisionId = snapRev,
-                        serverHeadRevisionId = snapRev,
-                        hasMore = true,
-                        snapshotMode = "r2",
-                        chunkIndex = totalChunks,
-                        totalChunks = totalChunks
-                    )
+        if (!isEpochChange && totalChunks == 1) {
+            // Single-chunk fast path: zero disk staging, single-pass streaming decrypt, atomic epoch + items + meta commit
+            val chunk = manifest.chunks[0]
+            if (chunk.bytes <= 0L || chunk.bytes > MAX_R2_CHUNK_BYTES) return null
+            if (!hasSufficientCacheStorageForChunk(chunk.bytes, chunk.bytes, isEpochChange = false)) return null
+            val rawBytes = chunkFetcher(manifest.chunkPrefix, chunk) ?: return null
+            if (rawBytes.size.toLong() != chunk.bytes) return null
+            val actualSha = TeleportCryptoV2.encodeBase64Url(TeleportCryptoV2.sha256(rawBytes))
+            if (!TeleportCryptoV2.constantTimeEquals(
+                    actualSha.toByteArray(Charsets.US_ASCII),
+                    chunk.sha256B64u.toByteArray(Charsets.US_ASCII)
                 )
-                return StaticSnapshotHydrateResult(snapshotRevisionId = snapRev, itemsUpserted = upsertedTotal)
-            } finally {
-                try { stageDir.deleteRecursively() } catch (_cleanErr: Exception) {}
+            ) {
+                return null
             }
-        }
-
-        // !isEpochChange: apply incrementally chunk-by-chunk with ZERO disk staging & single-pass decrypt + JsonReader
-        var upsertedTotal = 0
-        for (cIdx in 0 until totalChunks) {
-            val chunk = manifest.chunks[cIdx]
-            val decJson = fetchVerifyAndDecryptR2ChunkJson(
-                chunkPrefix = manifest.chunkPrefix,
-                chunk = chunk,
-                chunkIndex = cIdx,
+            val upsertedTotal = commitSingleNonEpochChunkAtomically(
+                rawInput = ByteArrayInputStream(rawBytes),
+                maxEnvelopeBytes = MAX_R2_CHUNK_BYTES,
+                chunkIndex = 0,
+                expectedExistingEpoch = existingEpoch,
+                snapEpoch = snapEpoch,
                 snapRev = snapRev,
                 snapKv = snapKv,
-                appKey = appKey,
-                chunkFetcher = chunkFetcher
+                appKey = appKey
             ) ?: return null
-            upsertedTotal += commitSnapshotItemsStreamingBatch(decJson, snapRev, snapKv)
-
-            val pct = (((cIdx + 1).toDouble() / totalChunks.toDouble()) * 95.0).toInt().coerceIn(5, 95)
             onProgress?.invoke(
                 SyncProgressUpdate(
                     syncedItemsCount = upsertedTotal,
                     estimatedTotalItems = maxOf(totalEstimate, upsertedTotal),
-                    percent = pct,
-                    pageNumber = cIdx + 1,
+                    percent = 95,
+                    pageNumber = 1,
                     currentRevisionId = snapRev,
                     serverHeadRevisionId = snapRev,
                     hasMore = true,
                     snapshotMode = "r2",
-                    chunkIndex = cIdx + 1,
+                    chunkIndex = 1,
+                    totalChunks = 1
+                )
+            )
+            return StaticSnapshotHydrateResult(snapshotRevisionId = snapRev, itemsUpserted = upsertedTotal)
+        }
+
+        // 2-Phase Commit for epoch change AND multi-chunk !isEpochChange:
+        // Phase 1 downloads, SHA-256/GCM/streaming-JSON-verifies, and stages ONLY encrypted ciphertext bytes in cacheDir.
+        // Phase 2 re-verifies db_epoch_id == existingEpoch atomically, then commits all chunks + cursor in ONE transaction
+        // so a mid-snapshot failure or concurrent epoch switch NEVER leaves partial commits or mixed-epoch rows.
+        val stageDir = File(appContext.cacheDir, "${R2_STAGE_DIR_PREFIX}${System.nanoTime()}")
+        val stagedFiles = ArrayList<File>(totalChunks)
+        activeStageDirs.add(stageDir.name)
+        try {
+            if (!stageDir.mkdirs()) return null
+            for (cIdx in 0 until totalChunks) {
+                val chunk = manifest.chunks[cIdx]
+                val remainingBytes = sumRemainingR2ChunkBytes(manifest.chunks, cIdx)
+                if (remainingBytes <= 0L) return null
+                val staged = fetchVerifyAndStageEncryptedR2Chunk(
+                    chunkPrefix = manifest.chunkPrefix,
+                    chunk = chunk,
+                    chunkIndex = cIdx,
+                    remainingCumulativeStageBytes = remainingBytes,
+                    isEpochChange = isEpochChange,
+                    snapRev = snapRev,
+                    snapKv = snapKv,
+                    appKey = appKey,
+                    stageDir = stageDir,
+                    chunkFetcher = chunkFetcher
+                ) ?: return null
+                stagedFiles.add(staged)
+
+                val pct = (((cIdx + 1).toDouble() / totalChunks.toDouble()) * 80.0).toInt().coerceIn(5, 80)
+                onProgress?.invoke(
+                    SyncProgressUpdate(
+                        syncedItemsCount = 0,
+                        estimatedTotalItems = totalEstimate,
+                        percent = pct,
+                        pageNumber = cIdx + 1,
+                        currentRevisionId = snapRev,
+                        serverHeadRevisionId = snapRev,
+                        hasMore = true,
+                        snapshotMode = "r2",
+                        chunkIndex = cIdx + 1,
+                        totalChunks = totalChunks
+                    )
+                )
+            }
+
+            val upsertedTotal = commitVerifiedSnapshotAtomically(
+                stagedEncryptedFiles = stagedFiles,
+                expectedExistingEpoch = existingEpoch,
+                snapEpoch = snapEpoch,
+                snapRev = snapRev,
+                snapKv = snapKv,
+                appKey = appKey,
+                wipeExistingCatalog = isEpochChange,
+                maxEnvelopeBytes = MAX_R2_CHUNK_BYTES
+            ) ?: return null
+            onProgress?.invoke(
+                SyncProgressUpdate(
+                    syncedItemsCount = upsertedTotal,
+                    estimatedTotalItems = maxOf(totalEstimate, upsertedTotal),
+                    percent = 95,
+                    pageNumber = totalChunks,
+                    currentRevisionId = snapRev,
+                    serverHeadRevisionId = snapRev,
+                    hasMore = true,
+                    snapshotMode = "r2",
+                    chunkIndex = totalChunks,
                     totalChunks = totalChunks
                 )
             )
+            return StaticSnapshotHydrateResult(snapshotRevisionId = snapRev, itemsUpserted = upsertedTotal)
+        } finally {
+            activeStageDirs.remove(stageDir.name)
+            try { stageDir.deleteRecursively() } catch (_cleanErr: Exception) {}
         }
-
-        // Commit snapshot revision ONLY after 100% of chunks were verified & written and epoch is unchanged
-        if (!commitNonEpochSnapshotMetaAtomically(existingEpoch, snapEpoch, snapRev)) {
-            return null
-        }
-        return StaticSnapshotHydrateResult(snapshotRevisionId = snapRev, itemsUpserted = upsertedTotal)
     }
 
     /**
      * Streaming file-backed R2 manifest hydrator used by [tryHydrateFromR2Snapshot]:
      * Downloads each chunk directly into a stage file via [DigestOutputStream] (zero pre-allocated
-     * `ByteArray(expectedLenInt)`), verifies `StatFs` free space before every chunk, skips multi-chunk
-     * staging & double-decrypt when `!isEpochChange`, and atomically re-verifies `db_epoch_id` in Phase 2.
+     * `ByteArray` and zero `stagedFile.readBytes()` / `decJson: String` RAM materialization), verifies
+     * cumulative `StatFs` free space (+ WAL/journal reserve) before every chunk, and commits atomically
+     * with `readDbEpochIdLocked(db) == existingEpoch` inside the SQLCipher transaction.
      */
     internal suspend fun hydrateFromR2ManifestWithFileChunkFetcher(
         manifest: TeleportCryptoV2.R2SnapshotManifestSigned,
@@ -2109,93 +2320,79 @@ class TeleportLocalCatalogDb(
         val totalChunks = manifest.chunks.size
         val totalEstimate = manifest.totalItems ?: manifest.chunks.sumOf { it.count }
         val stageDir = File(appContext.cacheDir, "${R2_STAGE_DIR_PREFIX}${System.nanoTime()}")
+        activeStageDirs.add(stageDir.name)
 
         try {
             if (!stageDir.mkdirs()) return null
 
-            if (isEpochChange) {
-                val stagedFiles = ArrayList<File>(totalChunks)
-                for (cIdx in 0 until totalChunks) {
-                    val chunk = manifest.chunks[cIdx]
-                    if (chunk.bytes <= 0L || chunk.bytes > MAX_R2_CHUNK_BYTES) return null
-                    if (!hasSufficientCacheStorageForChunk(chunk.bytes)) return null
-                    val stagedFile = File(stageDir, "chunk_$cIdx.bin")
-                    val downloaded = fileChunkFetcher(manifest.chunkPrefix, chunk, stagedFile)
-                    if (!downloaded || !stagedFile.exists() || stagedFile.length() != chunk.bytes) {
-                        return null
-                    }
-                    val aadV2 = "v2|catalog_snapshot|part:${cIdx + 1}|$snapKv|$snapRev"
-                    val decJson = decryptSnapshotEnvelopeJson(stagedFile.readBytes(), appKey, aadV2) ?: return null
-                    if (!validateSnapshotChunkJsonStreaming(decJson)) return null
-                    stagedFiles.add(stagedFile)
-
-                    val pct = (((cIdx + 1).toDouble() / totalChunks.toDouble()) * 80.0).toInt().coerceIn(5, 80)
-                    onProgress?.invoke(
-                        SyncProgressUpdate(
-                            syncedItemsCount = 0,
-                            estimatedTotalItems = totalEstimate,
-                            percent = pct,
-                            pageNumber = cIdx + 1,
-                            currentRevisionId = snapRev,
-                            serverHeadRevisionId = snapRev,
-                            hasMore = true,
-                            snapshotMode = "r2",
-                            chunkIndex = cIdx + 1,
-                            totalChunks = totalChunks
-                        )
-                    )
+            if (!isEpochChange && totalChunks == 1) {
+                val chunk = manifest.chunks[0]
+                if (chunk.bytes <= 0L || chunk.bytes > MAX_R2_CHUNK_BYTES) return null
+                if (!hasSufficientCacheStorageForChunk(chunk.bytes, chunk.bytes, isEpochChange = false)) return null
+                val singleChunkFile = File(stageDir, "chunk_0.bin")
+                val downloaded = fileChunkFetcher(manifest.chunkPrefix, chunk, singleChunkFile)
+                if (!downloaded || !singleChunkFile.exists() || singleChunkFile.length() != chunk.bytes) {
+                    return null
                 }
-
-                val upsertedTotal = commitVerifiedEpochSnapshotAtomically(
-                    stagedEncryptedFiles = stagedFiles,
-                    expectedExistingEpoch = existingEpoch,
-                    snapEpoch = snapEpoch,
-                    snapRev = snapRev,
-                    snapKv = snapKv,
-                    appKey = appKey
-                ) ?: return null
+                val upsertedTotal = FileInputStream(singleChunkFile).use { fis ->
+                    commitSingleNonEpochChunkAtomically(
+                        rawInput = fis,
+                        maxEnvelopeBytes = MAX_R2_CHUNK_BYTES,
+                        chunkIndex = 0,
+                        expectedExistingEpoch = existingEpoch,
+                        snapEpoch = snapEpoch,
+                        snapRev = snapRev,
+                        snapKv = snapKv,
+                        appKey = appKey
+                    )
+                } ?: return null
                 onProgress?.invoke(
                     SyncProgressUpdate(
                         syncedItemsCount = upsertedTotal,
                         estimatedTotalItems = maxOf(totalEstimate, upsertedTotal),
                         percent = 95,
-                        pageNumber = totalChunks,
+                        pageNumber = 1,
                         currentRevisionId = snapRev,
                         serverHeadRevisionId = snapRev,
                         hasMore = true,
                         snapshotMode = "r2",
-                        chunkIndex = totalChunks,
-                        totalChunks = totalChunks
+                        chunkIndex = 1,
+                        totalChunks = 1
                     )
                 )
                 return StaticSnapshotHydrateResult(snapshotRevisionId = snapRev, itemsUpserted = upsertedTotal)
             }
 
-            // !isEpochChange: stream one chunk at a time to a single temp file, decrypt ONCE, stream via JsonReader,
-            // and immediately delete the temp file before fetching the next chunk.
-            var upsertedTotal = 0
-            val singleChunkFile = File(stageDir, "chunk_current.bin")
+            val stagedFiles = ArrayList<File>(totalChunks)
             for (cIdx in 0 until totalChunks) {
                 val chunk = manifest.chunks[cIdx]
-                if (chunk.bytes <= 0L || chunk.bytes > MAX_R2_CHUNK_BYTES) return null
-                if (!hasSufficientCacheStorageForChunk(chunk.bytes)) return null
-                try {
-                    val downloaded = fileChunkFetcher(manifest.chunkPrefix, chunk, singleChunkFile)
-                    if (!downloaded || !singleChunkFile.exists() || singleChunkFile.length() != chunk.bytes) {
-                        return null
-                    }
-                    val aadV2 = "v2|catalog_snapshot|part:${cIdx + 1}|$snapKv|$snapRev"
-                    val decJson = decryptSnapshotEnvelopeJson(singleChunkFile.readBytes(), appKey, aadV2) ?: return null
-                    upsertedTotal += commitSnapshotItemsStreamingBatch(decJson, snapRev, snapKv)
-                } finally {
-                    try { singleChunkFile.delete() } catch (_: Exception) {}
+                val remainingBytes = sumRemainingR2ChunkBytes(manifest.chunks, cIdx)
+                if (remainingBytes <= 0L) return null
+                if (!hasSufficientCacheStorageForChunk(chunk.bytes, remainingBytes, isEpochChange)) return null
+                val stagedFile = File(stageDir, "chunk_$cIdx.bin")
+                val downloaded = fileChunkFetcher(manifest.chunkPrefix, chunk, stagedFile)
+                if (!downloaded || !stagedFile.exists() || stagedFile.length() != chunk.bytes) {
+                    return null
                 }
+                val aadV2 = "v2|catalog_snapshot|part:${cIdx + 1}|$snapKv|$snapRev"
+                val valid = FileInputStream(stagedFile).use { fis ->
+                    withDecryptedSnapshotJsonReader(
+                        rawInput = fis,
+                        appKey = appKey,
+                        aadV2 = aadV2,
+                        maxEnvelopeBytes = MAX_R2_CHUNK_BYTES
+                    ) { reader ->
+                        validateSnapshotChunkJsonStreaming(reader)
+                    }
+                } ?: false
+                if (!valid) return null
+                stagedFiles.add(stagedFile)
 
-                val pct = (((cIdx + 1).toDouble() / totalChunks.toDouble()) * 95.0).toInt().coerceIn(5, 95)
+                val pct = (((cIdx + 1).toDouble() / totalChunks.toDouble()) * 80.0).toInt().coerceIn(5, 80)
                 onProgress?.invoke(
                     SyncProgressUpdate(
-                        syncedItemsCount = upsertedTotal,
-                        estimatedTotalItems = maxOf(totalEstimate, upsertedTotal),
+                        syncedItemsCount = 0,
+                        estimatedTotalItems = totalEstimate,
                         percent = pct,
                         pageNumber = cIdx + 1,
                         currentRevisionId = snapRev,
@@ -2208,11 +2405,33 @@ class TeleportLocalCatalogDb(
                 )
             }
 
-            if (!commitNonEpochSnapshotMetaAtomically(existingEpoch, snapEpoch, snapRev)) {
-                return null
-            }
+            val upsertedTotal = commitVerifiedSnapshotAtomically(
+                stagedEncryptedFiles = stagedFiles,
+                expectedExistingEpoch = existingEpoch,
+                snapEpoch = snapEpoch,
+                snapRev = snapRev,
+                snapKv = snapKv,
+                appKey = appKey,
+                wipeExistingCatalog = isEpochChange,
+                maxEnvelopeBytes = MAX_R2_CHUNK_BYTES
+            ) ?: return null
+            onProgress?.invoke(
+                SyncProgressUpdate(
+                    syncedItemsCount = upsertedTotal,
+                    estimatedTotalItems = maxOf(totalEstimate, upsertedTotal),
+                    percent = 95,
+                    pageNumber = totalChunks,
+                    currentRevisionId = snapRev,
+                    serverHeadRevisionId = snapRev,
+                    hasMore = true,
+                    snapshotMode = "r2",
+                    chunkIndex = totalChunks,
+                    totalChunks = totalChunks
+                )
+            )
             return StaticSnapshotHydrateResult(snapshotRevisionId = snapRev, itemsUpserted = upsertedTotal)
         } finally {
+            activeStageDirs.remove(stageDir.name)
             try { stageDir.deleteRecursively() } catch (_cleanErr: Exception) {}
         }
     }
@@ -2309,92 +2528,89 @@ class TeleportLocalCatalogDb(
     }
 
     /**
-     * Streams catalog items from a decrypted JSON array string via [android.util.JsonReader],
-     * materializing at most ONE single item object at a time before upserting into SQLCipher.
+     * Streams catalog items from a decrypted JSON array [reader] via [android.util.JsonReader],
+     * materializing at most ONE single item object at a time before upserting into SQLCipher,
+     * with strict element-count limits and `JSONObject.NULL`-safe field extraction.
      */
     private fun upsertSnapshotItemsFromJsonReaderInTransaction(
         db: SupportSQLiteDatabase,
-        decJson: String,
+        reader: JsonReader,
         snapRev: Long,
         snapKv: Int
     ): Int {
         var count = 0
-        JsonReader(StringReader(decJson)).use { reader ->
-            if (reader.peek() != JsonToken.BEGIN_ARRAY) {
-                throw IOException("Snapshot chunk payload is not a JSON array")
-            }
-            reader.beginArray()
-            while (reader.hasNext()) {
-                if (reader.peek() != JsonToken.BEGIN_OBJECT) {
-                    reader.skipValue()
-                    continue
-                }
-                val item = readSingleJsonObjectFromReader(reader)
-                val mediaId = item.optString("media_id", "").trim()
-                val metaJson = item.optJSONObject("meta") ?: continue
-                if (mediaId.isEmpty()) continue
-                val tmdbId = item.optInt("tmdb_id", 0)
-                val mediaType = if (item.optString("media_type", "movie") == "tv") "tv" else "movie"
-                val revId = item.optLong("revision_id", snapRev)
-                val kv = item.optInt("key_version", snapKv).coerceAtLeast(1)
-                val updatedAt = item.optLong("updated_at", System.currentTimeMillis())
-
-                val title = metaJson.optString("title", metaJson.optString("name", "")).trim()
-                val originalTitle = metaJson.optString("original_title", metaJson.optString("original_name", "")).trim()
-                val overview = metaJson.optString("overview", "").trim()
-                val genresText = jsonArrayOrStringToSearchText(metaJson.opt("genres"))
-                val castText = jsonArrayOrStringToSearchText(metaJson.opt("cast") ?: metaJson.opt("actors"))
-                val releaseYear = sequenceOf(
-                    metaJson.optInt("year", 0),
-                    metaJson.optInt("release_year", 0),
-                    metaJson.optString("release_date", "").take(4).toIntOrNull() ?: 0,
-                    metaJson.optString("first_air_date", "").take(4).toIntOrNull() ?: 0
-                ).firstOrNull { it > 1800 } ?: 0
-                val posterPath = TeleportImageCache.pickRawPosterFromJson(metaJson)
-                val backdropPath = TeleportImageCache.pickRawBackdropFromJson(metaJson)
-                val rating = metaJson.optDouble("vote_average", metaJson.optDouble("rating", 0.0))
-
-                upsertCatalogItemInTransaction(
-                    db = db,
-                    mediaId = mediaId,
-                    tmdbId = tmdbId,
-                    mediaType = mediaType,
-                    revisionId = revId,
-                    keyVersion = kv,
-                    encryptedMetaB64u = "",
-                    decryptedMetaJson = metaJson.toString(),
-                    title = title,
-                    originalTitle = originalTitle,
-                    overview = overview,
-                    genresText = genresText,
-                    castText = castText,
-                    releaseYear = releaseYear,
-                    posterPath = posterPath,
-                    backdropPath = backdropPath,
-                    rating = rating,
-                    updatedAt = updatedAt
-                )
-                count++
-            }
-            reader.endArray()
-            if (reader.peek() != JsonToken.END_DOCUMENT) {
-                throw IOException("Unexpected trailing tokens after snapshot chunk JSON array")
-            }
+        var seenElements = 0
+        if (reader.peek() != JsonToken.BEGIN_ARRAY) {
+            throw IOException("Snapshot chunk payload is not a JSON array")
         }
-        return count
-    }
-
-    private fun commitSnapshotItemsStreamingBatch(decJson: String, snapRev: Long, snapKv: Int): Int {
-        var count = 0
-        synchronized(dbLock) {
-            val db = writableDatabase
-            db.beginTransaction()
-            try {
-                count = upsertSnapshotItemsFromJsonReaderInTransaction(db, decJson, snapRev, snapKv)
-                db.setTransactionSuccessful()
-            } finally {
-                db.endTransaction()
+        reader.beginArray()
+        while (reader.hasNext()) {
+            seenElements++
+            if (seenElements > MAX_SNAPSHOT_ITEMS_PER_CHUNK) {
+                throw IOException("Snapshot chunk item count exceeded ($MAX_SNAPSHOT_ITEMS_PER_CHUNK)")
             }
+            if (reader.peek() != JsonToken.BEGIN_OBJECT) {
+                skipAndValidateJsonValue(reader, depth = 0, budget = JsonParseBudget())
+                continue
+            }
+            val item = readSingleJsonObjectFromReader(reader, depth = 0, budget = JsonParseBudget())
+            val mediaId = item.optNonNullString("media_id", "").trim()
+            val metaJson = item.optJSONObject("meta") ?: continue
+            if (mediaId.isEmpty()) continue
+            val tmdbId = item.optInt("tmdb_id", 0)
+            val mediaType = if (item.optNonNullString("media_type", "movie") == "tv") "tv" else "movie"
+            val revId = item.optLong("revision_id", snapRev)
+            val kv = item.optInt("key_version", snapKv).coerceAtLeast(1)
+            val updatedAt = item.optLong("updated_at", System.currentTimeMillis())
+
+            val title = metaJson.optNonNullString("title", metaJson.optNonNullString("name", "")).trim()
+            val originalTitle = metaJson.optNonNullString(
+                "original_title",
+                metaJson.optNonNullString("original_name", "")
+            ).trim()
+            val overview = metaJson.optNonNullString("overview", "").trim()
+            val genresText = jsonArrayOrStringToSearchText(metaJson.optNonNull("genres"))
+            val castText = jsonArrayOrStringToSearchText(
+                metaJson.optNonNull("cast") ?: metaJson.optNonNull("actors")
+            )
+            val releaseYear = sequenceOf(
+                metaJson.optInt("year", 0),
+                metaJson.optInt("release_year", 0),
+                metaJson.optNonNullString("release_date", "").take(4).toIntOrNull() ?: 0,
+                metaJson.optNonNullString("first_air_date", "").take(4).toIntOrNull() ?: 0
+            ).firstOrNull { it > 1800 } ?: 0
+            val posterPath = TeleportImageCache.pickRawPosterFromJson(metaJson)
+            val backdropPath = TeleportImageCache.pickRawBackdropFromJson(metaJson)
+            val rating = metaJson.optNonNullDouble(
+                "vote_average",
+                metaJson.optNonNullDouble("rating", 0.0)
+            )
+
+            upsertCatalogItemInTransaction(
+                db = db,
+                mediaId = mediaId,
+                tmdbId = tmdbId,
+                mediaType = mediaType,
+                revisionId = revId,
+                keyVersion = kv,
+                encryptedMetaB64u = "",
+                decryptedMetaJson = metaJson.toString(),
+                title = title,
+                originalTitle = originalTitle,
+                overview = overview,
+                genresText = genresText,
+                castText = castText,
+                releaseYear = releaseYear,
+                posterPath = posterPath,
+                backdropPath = backdropPath,
+                rating = rating,
+                updatedAt = updatedAt
+            )
+            count++
+        }
+        reader.endArray()
+        if (reader.peek() != JsonToken.END_DOCUMENT) {
+            throw IOException("Unexpected trailing tokens after snapshot chunk JSON array")
         }
         return count
     }
@@ -2522,101 +2738,112 @@ class TeleportLocalCatalogDb(
             if ((!isEpochChange && snapRev <= currentLastRev) || snapRev <= 0L || parts.length() == 0) return null
 
             val appKey = liveAppKeys[snapKv] ?: return null
+            data class StaticPartSpec(val file: String, val expectedSha: String, val estBytes: Long)
+            val partSpecs = ArrayList<StaticPartSpec>(parts.length())
+            for (pIdx in 0 until parts.length()) {
+                val partObj = parts.optJSONObject(pIdx) ?: return null
+                val file = partObj.optNonNullString("file", "").trim()
+                if (!staticPartNameRegex.matches(file)) return null
+                val expectedSha = partObj.optNonNullString("sha256_b64u", "").trim()
+                    .ifEmpty { partObj.optNonNullString("sha256", "").trim() }
+                if (expectedSha.isEmpty()) return null
+                val rawEstBytes = partObj.optLong("bytes", MAX_STATIC_SNAPSHOT_PART_BYTES)
+                val estBytes = if (rawEstBytes <= 0L) {
+                    MAX_STATIC_SNAPSHOT_PART_BYTES
+                } else {
+                    minOf(rawEstBytes, MAX_STATIC_SNAPSHOT_PART_BYTES)
+                }
+                partSpecs.add(StaticPartSpec(file = file, expectedSha = expectedSha, estBytes = estBytes))
+            }
+
             val stageDir = File(appContext.cacheDir, "${SNAP_STAGE_DIR_PREFIX}${System.nanoTime()}")
+            activeStageDirs.add(stageDir.name)
             try {
                 if (!stageDir.mkdirs()) return null
 
-                if (isEpochChange) {
-                    // Phase 1: Stream each part via DigestOutputStream, verify SHA-256, AES-GCM decrypt, and validate
-                    // JSON via streaming JsonReader BEFORE wiping the existing local catalog on epoch change.
-                    // Zero-Knowledge: stage ONLY encrypted ciphertext bytes in cacheDir (never plaintext JSON!).
-                    val stagedPartFiles = ArrayList<File>(parts.length())
-                    for (pIdx in 0 until parts.length()) {
-                        val partObj = parts.optJSONObject(pIdx) ?: return null
-                        val file = partObj.optString("file", "").trim()
-                        if (!staticPartNameRegex.matches(file)) return null
-                        val expectedSha = partObj.optString("sha256_b64u", "").trim()
-                            .ifEmpty { partObj.optString("sha256", "").trim() }
-                        if (expectedSha.isEmpty()) return null
-                        val rawEstBytes = partObj.optLong("bytes", 24L * 1024L * 1024L)
-                        val estBytes = if (rawEstBytes <= 0L) 24L * 1024L * 1024L else minOf(rawEstBytes, 24L * 1024L * 1024L)
-                        if (!hasSufficientCacheStorageForChunk(estBytes)) return null
-
-                        val stagedFile = File(stageDir, "part_$pIdx.bin")
-                        val downloaded = streamStaticSnapshotPartToFileAndVerifySha256(
-                            url = "$origin/assets/${Uri.encode(file)}",
-                            targetFile = stagedFile,
-                            expectedSha = expectedSha,
-                            maxBytes = 24L * 1024L * 1024L
-                        )
-                        if (!downloaded || !stagedFile.exists()) return null
-                        val aadV2 = "v2|catalog_snapshot|part:${pIdx + 1}|$snapKv|$snapRev"
-                        val decJson = decryptSnapshotEnvelopeJson(stagedFile.readBytes(), appKey, aadV2) ?: return null
-                        if (!validateSnapshotChunkJsonStreaming(decJson)) return null
-                        stagedPartFiles.add(stagedFile)
+                if (!isEpochChange && partSpecs.size == 1) {
+                    val spec = partSpecs[0]
+                    if (!hasSufficientCacheStorageForChunk(spec.estBytes, spec.estBytes, isEpochChange = false)) {
+                        return null
                     }
-
-                    // Phase 2: All parts verified — atomically re-verify db_epoch_id & switch epoch
-                    val upsertedTotal = commitVerifiedEpochSnapshotAtomically(
-                        stagedEncryptedFiles = stagedPartFiles,
-                        expectedExistingEpoch = existingEpoch,
-                        snapEpoch = snapEpoch,
-                        snapRev = snapRev,
-                        snapKv = snapKv,
-                        appKey = appKey
-                    ) ?: return null
+                    val singlePartFile = File(stageDir, "part_0.bin")
+                    val downloaded = streamStaticSnapshotPartToFileAndVerifySha256(
+                        url = "$origin/assets/${Uri.encode(spec.file)}",
+                        targetFile = singlePartFile,
+                        expectedSha = spec.expectedSha,
+                        maxBytes = MAX_STATIC_SNAPSHOT_PART_BYTES
+                    )
+                    if (!downloaded || !singlePartFile.exists()) return null
+                    val upsertedTotal = FileInputStream(singlePartFile).use { fis ->
+                        commitSingleNonEpochChunkAtomically(
+                            rawInput = fis,
+                            maxEnvelopeBytes = MAX_STATIC_SNAPSHOT_PART_BYTES,
+                            chunkIndex = 0,
+                            expectedExistingEpoch = existingEpoch,
+                            snapEpoch = snapEpoch,
+                            snapRev = snapRev,
+                            snapKv = snapKv,
+                            appKey = appKey
+                        )
+                    } ?: return null
                     onProgress?.invoke(
                         SyncProgressUpdate(
                             syncedItemsCount = upsertedTotal,
                             estimatedTotalItems = maxOf(totalEstimate, upsertedTotal),
                             percent = 95,
-                            pageNumber = parts.length(),
+                            pageNumber = 1,
                             currentRevisionId = snapRev,
                             serverHeadRevisionId = snapRev,
                             hasMore = true,
                             snapshotMode = "static",
-                            chunkIndex = parts.length(),
-                            totalChunks = parts.length()
+                            chunkIndex = 1,
+                            totalChunks = 1
                         )
                     )
                     return StaticSnapshotHydrateResult(snapshotRevisionId = snapRev, itemsUpserted = upsertedTotal)
                 }
 
-                // !isEpochChange: stream one part at a time, decrypt ONCE, stream via JsonReader into SQLCipher,
-                // and delete temp file immediately (no full-snapshot disk staging & no double-decrypt).
-                var upsertedTotal = 0
-                val singlePartFile = File(stageDir, "part_current.bin")
-                for (pIdx in 0 until parts.length()) {
-                    val partObj = parts.optJSONObject(pIdx) ?: return null
-                    val file = partObj.optString("file", "").trim()
-                    if (!staticPartNameRegex.matches(file)) return null
-                    val expectedSha = partObj.optString("sha256_b64u", "").trim()
-                        .ifEmpty { partObj.optString("sha256", "").trim() }
-                    if (expectedSha.isEmpty()) return null
-                    val rawEstBytes = partObj.optLong("bytes", 24L * 1024L * 1024L)
-                    val estBytes = if (rawEstBytes <= 0L) 24L * 1024L * 1024L else minOf(rawEstBytes, 24L * 1024L * 1024L)
-                    if (!hasSufficientCacheStorageForChunk(estBytes)) return null
-
-                    try {
-                        val downloaded = streamStaticSnapshotPartToFileAndVerifySha256(
-                            url = "$origin/assets/${Uri.encode(file)}",
-                            targetFile = singlePartFile,
-                            expectedSha = expectedSha,
-                            maxBytes = 24L * 1024L * 1024L
-                        )
-                        if (!downloaded || !singlePartFile.exists()) return null
-                        val aadV2 = "v2|catalog_snapshot|part:${pIdx + 1}|$snapKv|$snapRev"
-                        val decJson = decryptSnapshotEnvelopeJson(singlePartFile.readBytes(), appKey, aadV2) ?: return null
-                        upsertedTotal += commitSnapshotItemsStreamingBatch(decJson, snapRev, snapKv)
-                    } finally {
-                        try { singlePartFile.delete() } catch (_: Exception) {}
+                // Phase 1: Stream each part via DigestOutputStream, verify SHA-256, streaming AES-GCM decrypt,
+                // and validate JSON via streaming JsonReader (with element-count limits) BEFORE committing.
+                // Zero-Knowledge: stage ONLY encrypted ciphertext bytes in cacheDir (never plaintext JSON!).
+                val stagedPartFiles = ArrayList<File>(partSpecs.size)
+                for (pIdx in partSpecs.indices) {
+                    val spec = partSpecs[pIdx]
+                    var remainingBytes = 0L
+                    for (j in pIdx until partSpecs.size) {
+                        remainingBytes = saturatingAdd(remainingBytes, partSpecs[j].estBytes)
+                    }
+                    if (!hasSufficientCacheStorageForChunk(spec.estBytes, remainingBytes, isEpochChange)) {
+                        return null
                     }
 
-                    val pct = (((pIdx + 1).toDouble() / parts.length().toDouble()) * 90.0).toInt().coerceIn(5, 95)
+                    val stagedFile = File(stageDir, "part_$pIdx.bin")
+                    val downloaded = streamStaticSnapshotPartToFileAndVerifySha256(
+                        url = "$origin/assets/${Uri.encode(spec.file)}",
+                        targetFile = stagedFile,
+                        expectedSha = spec.expectedSha,
+                        maxBytes = MAX_STATIC_SNAPSHOT_PART_BYTES
+                    )
+                    if (!downloaded || !stagedFile.exists()) return null
+                    val aadV2 = "v2|catalog_snapshot|part:${pIdx + 1}|$snapKv|$snapRev"
+                    val valid = FileInputStream(stagedFile).use { fis ->
+                        withDecryptedSnapshotJsonReader(
+                            rawInput = fis,
+                            appKey = appKey,
+                            aadV2 = aadV2,
+                            maxEnvelopeBytes = MAX_STATIC_SNAPSHOT_PART_BYTES
+                        ) { reader ->
+                            validateSnapshotChunkJsonStreaming(reader)
+                        }
+                    } ?: false
+                    if (!valid) return null
+                    stagedPartFiles.add(stagedFile)
+
+                    val pct = (((pIdx + 1).toDouble() / partSpecs.size.toDouble()) * 80.0).toInt().coerceIn(5, 80)
                     onProgress?.invoke(
                         SyncProgressUpdate(
-                            syncedItemsCount = upsertedTotal,
-                            estimatedTotalItems = maxOf(totalEstimate, upsertedTotal),
+                            syncedItemsCount = 0,
+                            estimatedTotalItems = totalEstimate,
                             percent = pct,
                             pageNumber = pIdx + 1,
                             currentRevisionId = snapRev,
@@ -2624,16 +2851,39 @@ class TeleportLocalCatalogDb(
                             hasMore = true,
                             snapshotMode = "static",
                             chunkIndex = pIdx + 1,
-                            totalChunks = parts.length()
+                            totalChunks = partSpecs.size
                         )
                     )
                 }
 
-                if (!commitNonEpochSnapshotMetaAtomically(existingEpoch, snapEpoch, snapRev)) {
-                    return null
-                }
+                // Phase 2: All parts verified — atomically re-verify db_epoch_id & commit all parts + cursor in ONE tx
+                val upsertedTotal = commitVerifiedSnapshotAtomically(
+                    stagedEncryptedFiles = stagedPartFiles,
+                    expectedExistingEpoch = existingEpoch,
+                    snapEpoch = snapEpoch,
+                    snapRev = snapRev,
+                    snapKv = snapKv,
+                    appKey = appKey,
+                    wipeExistingCatalog = isEpochChange,
+                    maxEnvelopeBytes = MAX_STATIC_SNAPSHOT_PART_BYTES
+                ) ?: return null
+                onProgress?.invoke(
+                    SyncProgressUpdate(
+                        syncedItemsCount = upsertedTotal,
+                        estimatedTotalItems = maxOf(totalEstimate, upsertedTotal),
+                        percent = 95,
+                        pageNumber = partSpecs.size,
+                        currentRevisionId = snapRev,
+                        serverHeadRevisionId = snapRev,
+                        hasMore = true,
+                        snapshotMode = "static",
+                        chunkIndex = partSpecs.size,
+                        totalChunks = partSpecs.size
+                    )
+                )
                 return StaticSnapshotHydrateResult(snapshotRevisionId = snapRev, itemsUpserted = upsertedTotal)
             } finally {
+                activeStageDirs.remove(stageDir.name)
                 try { stageDir.deleteRecursively() } catch (_cleanErr: Exception) {}
             }
         } catch (_e: Exception) {
@@ -2975,20 +3225,28 @@ class TeleportLocalCatalogDb(
                         maxBytes = TeleportCrypto.INFLATE_MAX_CATALOG_BYTES
                     )
                     val metaJson = JSONObject(decryptedJsonStr)
-                    title = metaJson.optString("title", metaJson.optString("name", "")).trim()
-                    originalTitle = metaJson.optString("original_title", metaJson.optString("original_name", "")).trim()
-                    overview = metaJson.optString("overview", "").trim()
-                    genresText = jsonArrayOrStringToSearchText(metaJson.opt("genres"))
-                    castText = jsonArrayOrStringToSearchText(metaJson.opt("cast") ?: metaJson.opt("actors"))
+                    title = metaJson.optNonNullString("title", metaJson.optNonNullString("name", "")).trim()
+                    originalTitle = metaJson.optNonNullString(
+                        "original_title",
+                        metaJson.optNonNullString("original_name", "")
+                    ).trim()
+                    overview = metaJson.optNonNullString("overview", "").trim()
+                    genresText = jsonArrayOrStringToSearchText(metaJson.optNonNull("genres"))
+                    castText = jsonArrayOrStringToSearchText(
+                        metaJson.optNonNull("cast") ?: metaJson.optNonNull("actors")
+                    )
                     releaseYear = sequenceOf(
                         metaJson.optInt("year", 0),
                         metaJson.optInt("release_year", 0),
-                        metaJson.optString("release_date", "").take(4).toIntOrNull() ?: 0,
-                        metaJson.optString("first_air_date", "").take(4).toIntOrNull() ?: 0
+                        metaJson.optNonNullString("release_date", "").take(4).toIntOrNull() ?: 0,
+                        metaJson.optNonNullString("first_air_date", "").take(4).toIntOrNull() ?: 0
                     ).firstOrNull { it > 1800 } ?: 0
                     posterPath = TeleportImageCache.pickRawPosterFromJson(metaJson)
                     backdropPath = TeleportImageCache.pickRawBackdropFromJson(metaJson)
-                    rating = metaJson.optDouble("vote_average", metaJson.optDouble("rating", 0.0))
+                    rating = metaJson.optNonNullDouble(
+                        "vote_average",
+                        metaJson.optNonNullDouble("rating", 0.0)
+                    )
                 } catch (decErr: Exception) {
                     // Track failed rows loudly so mass-decrypt errors never silently advance the cursor past missing items
                     decryptFailedCount++
@@ -3296,15 +3554,21 @@ class TeleportLocalCatalogDb(
     }
 
     private fun jsonArrayOrStringToSearchText(raw: Any?): String {
+        if (raw == null || raw === JSONObject.NULL) return ""
         return when (raw) {
             is JSONArray -> {
                 val sb = StringBuilder()
                 for (i in 0 until raw.length()) {
+                    if (raw.isNull(i)) continue
                     val elem = raw.opt(i)
+                    if (elem == null || elem === JSONObject.NULL) continue
                     val token = when (elem) {
-                        is JSONObject -> elem.optString("name", elem.optString("title", "")).trim()
+                        is JSONObject -> elem.optNonNullString(
+                            "name",
+                            elem.optNonNullString("title", "")
+                        ).trim()
                         is String -> elem.trim()
-                        else -> elem?.toString()?.trim().orEmpty()
+                        else -> elem.toString().trim()
                     }
                     if (token.isNotEmpty()) {
                         if (sb.isNotEmpty()) sb.append(' ')

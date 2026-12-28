@@ -111,6 +111,24 @@ export function isValidCustomWebhookSecret(secret?: string | null): boolean {
   return /^[A-Za-z0-9_-]{16,256}$/.test(clean);
 }
 
+export function generateCustomWebhookSecret(byteLength = 24): string {
+  const safeBytes = Math.max(16, Math.min(96, Math.floor(Number(byteLength) || 24)));
+  const cryptoApi = typeof globalThis !== 'undefined' ? globalThis.crypto : undefined;
+  if (!cryptoApi || typeof cryptoApi.getRandomValues !== 'function') {
+    throw new Error('CSPRNG (crypto.getRandomValues) is unavailable.');
+  }
+  const bytes = new Uint8Array(safeBytes);
+  cryptoApi.getRandomValues(bytes);
+  let binary = '';
+  for (let idx = 0; idx < bytes.length; idx++) {
+    binary += String.fromCharCode(bytes[idx]);
+  }
+  const base64 = typeof btoa === 'function'
+    ? btoa(binary)
+    : Buffer.from(bytes).toString('base64');
+  return base64.replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
+}
+
 const DEFAULT_CONFIG: TelegramBotConfig = {
   deliveryMode: 'dm',
   defaultChatId: '100998877',

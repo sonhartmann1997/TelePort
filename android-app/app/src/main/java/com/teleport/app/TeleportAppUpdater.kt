@@ -52,6 +52,7 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import java.util.UUID
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 
@@ -73,7 +74,9 @@ import kotlin.coroutines.resumeWithException
 object TeleportAppUpdater {
 
     const val ACTION_APK_INSTALL_RESULT = "com.teleport.app.action.APK_INSTALL_RESULT"
+    const val ACTION_APK_UPDATE_CONFIRM_DISMISSED = "com.teleport.app.action.APK_UPDATE_CONFIRM_DISMISSED"
     const val EXTRA_INSTALL_CALLBACK_NONCE = "com.teleport.app.extra.APK_INSTALL_CALLBACK_NONCE"
+    const val EXTRA_DEFERRED_CONFIRM_GENERATION = "com.teleport.app.extra.DEFERRED_CONFIRM_GENERATION"
     const val APK_UPDATES_CACHE_SUBDIR = "apk_updates"
     const val DEFAULT_DOWNLOAD_PATH = "/download/teleport.apk"
     const val MAX_APK_BYTES = 150L * 1024L * 1024L // 150 MiB ceiling
@@ -85,19 +88,25 @@ object TeleportAppUpdater {
             Intent.FLAG_GRANT_PREFIX_URI_PERMISSION
     const val UPDATE_NOTIFICATION_CHANNEL_ID = "teleport_app_updates"
     const val UPDATE_CONFIRM_NOTIFICATION_ID = 41201
+    const val UPDATE_CONFIRM_DISMISS_REQUEST_CODE = 41202
     private const val MAX_METADATA_BYTES = 32 * 1024
     private const val MAX_REDIRECT_HOPS = 5
     private const val IO_BUFFER_BYTES = 32 * 1024
-    private const val PENDING_SESSION_TTL_MS = 15L * 60L * 1000L
+    internal const val PENDING_SESSION_TTL_MS = 15L * 60L * 1000L
     private const val PENDING_SESSION_FILE_NAME = "apk_install_pending_session.v1"
 
     private val secureRandom = SecureRandom()
     private val pendingSessionLock = Any()
     private var activePendingInstallSession: PendingInstallSession? = null
+    // Lock ordering invariant: notificationLock may acquire listenerLock briefly, NEVER acquire notificationLock while holding listenerLock.
+    private val notificationLock = Any()
     private val listenerLock = Any()
     private var activeInstallResultListenerRef: WeakReference<InstallResultListener>? = null
     private var isInstallListenerInForeground: Boolean = false
     private var pendingDeferredConfirmIntent: Intent? = null
+    private var pendingDeferredConfirmCreatedAtMs: Long = 0L
+    private var deferredConfirmGeneration: Long = 0L
+    private var lastPostedConfirmLaunchIntent: Intent? = null
     private val activeDownloadFileNames = ConcurrentHashMap.newKeySet<String>()
     private val pendingSessionDiskExecutor = Executors.newSingleThreadExecutor { r ->
         Thread(r, "tp-apk-session-disk").apply { isDaemon = true }
@@ -110,6 +119,8 @@ object TeleportAppUpdater {
     internal var notificationCancellerForTesting: ((Context) -> Unit)? = null
     internal var cleanupStagedApksHookForTesting: ((Context) -> Unit)? = null
     internal var confirmIntentCopierForTesting: ((Intent) -> Intent)? = null
+    internal var clockMsProviderForTesting: (() -> Long)? = null
+    internal var confirmIntentTargetResolverForTesting: ((Context, Intent) -> ResolvedConfirmTarget?)? = null
 
     private val HEX_64_REGEX = Regex("\\A[0-9a-fA-F]{64}\\z")
     private val SAFE_DOWNLOAD_PATH_REGEX = Regex("\\A/download/[A-Za-z0-9._-]+\\.apk\\z")
@@ -1119,28 +1130,80 @@ object TeleportAppUpdater {
         }
     }
 
-    internal fun peekDeferredConfirmIntent(): Intent? {
-        return synchronized(listenerLock) { pendingDeferredConfirmIntent }
+    private fun currentTimeMs(): Long {
+        return clockMsProviderForTesting?.invoke() ?: System.currentTimeMillis()
     }
 
-    fun consumeDeferredConfirmIntent(context: Context? = null): Intent? {
-        val intent = synchronized(listenerLock) {
+    private fun isDeferredConfirmExpiredLocked(nowMs: Long): Boolean {
+        val createdAt = pendingDeferredConfirmCreatedAtMs
+        return createdAt <= 0L ||
+            (nowMs - createdAt > PENDING_SESSION_TTL_MS) ||
+            (nowMs + 60_000L < createdAt)
+    }
+
+    internal fun peekDeferredConfirmIntent(nowMs: Long = currentTimeMs()): Intent? {
+        var result: Intent? = null
+        synchronized(listenerLock) {
             val existing = pendingDeferredConfirmIntent
-            pendingDeferredConfirmIntent = null
-            existing
+            if (existing != null) {
+                if (isDeferredConfirmExpiredLocked(nowMs)) {
+                    pendingDeferredConfirmIntent = null
+                    pendingDeferredConfirmCreatedAtMs = 0L
+                    deferredConfirmGeneration++
+                } else {
+                    result = existing
+                }
+            }
         }
-        if (intent != null && context != null) {
+        return result
+    }
+
+    fun consumeDeferredConfirmIntent(context: Context? = null, nowMs: Long = currentTimeMs()): Intent? {
+        var hadEntry = false
+        var validIntent: Intent? = null
+        synchronized(listenerLock) {
+            val existing = pendingDeferredConfirmIntent
+            hadEntry = existing != null
+            if (existing != null && !isDeferredConfirmExpiredLocked(nowMs)) {
+                validIntent = existing
+            }
+            pendingDeferredConfirmIntent = null
+            pendingDeferredConfirmCreatedAtMs = 0L
+            deferredConfirmGeneration++
+        }
+        if (hadEntry && context != null) {
             cancelUpdateConfirmNotification(context)
         }
-        return intent
+        return validIntent
     }
 
     internal fun clearDeferredConfirmIntent(context: Context? = null) {
         synchronized(listenerLock) {
             pendingDeferredConfirmIntent = null
+            pendingDeferredConfirmCreatedAtMs = 0L
+            deferredConfirmGeneration++
         }
         if (context != null) {
             cancelUpdateConfirmNotification(context)
+        }
+    }
+
+    internal fun onUpdateConfirmNotificationDismissed(context: Context, intent: Intent?) {
+        if (intent == null || intent.action != ACTION_APK_UPDATE_CONFIRM_DISMISSED) return
+        val appCtx = context.applicationContext ?: context
+        val dismissedGen = intent.getLongExtra(EXTRA_DEFERRED_CONFIRM_GENERATION, -1L)
+        var cleared = false
+        synchronized(listenerLock) {
+            val shouldClear = dismissedGen < 0L || deferredConfirmGeneration == dismissedGen
+            if (shouldClear) {
+                pendingDeferredConfirmIntent = null
+                pendingDeferredConfirmCreatedAtMs = 0L
+                deferredConfirmGeneration++
+                cleared = true
+            }
+        }
+        if (cleared) {
+            cancelUpdateConfirmNotification(appCtx)
         }
     }
 
@@ -1194,77 +1257,154 @@ object TeleportAppUpdater {
         }
     }
 
-    internal fun buildImmutableConfirmPendingIntent(context: Context, confirmIntent: Intent): PendingIntent {
-        val appCtx = context.applicationContext ?: context
-        val launchIntent = Intent(confirmIntent).apply {
+    private fun buildConfirmNotificationLaunchIntent(confirmIntent: Intent): Intent {
+        return Intent(confirmIntent).apply {
             flags = flags and GRANT_URI_FLAGS_MASK.inv()
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
+    }
+
+    internal fun buildImmutableConfirmPendingIntent(context: Context, confirmIntent: Intent): PendingIntent {
+        val appCtx = context.applicationContext ?: context
+        val launchIntent = buildConfirmNotificationLaunchIntent(confirmIntent)
         val piFlags = PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         return PendingIntent.getActivity(appCtx, UPDATE_CONFIRM_NOTIFICATION_ID, launchIntent, piFlags)
     }
 
-    fun postUpdateConfirmationNotification(context: Context, confirmIntent: Intent): Boolean {
+    internal fun buildImmutableDismissPendingIntent(context: Context, generation: Long): PendingIntent {
+        val appCtx = context.applicationContext ?: context
+        val dismissIntent = Intent(appCtx, TeleportApkInstallResultReceiver::class.java).apply {
+            action = ACTION_APK_UPDATE_CONFIRM_DISMISSED
+            putExtra(EXTRA_DEFERRED_CONFIRM_GENERATION, generation)
+        }
+        val piFlags = PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        return PendingIntent.getBroadcast(appCtx, UPDATE_CONFIRM_DISMISS_REQUEST_CODE, dismissIntent, piFlags)
+    }
+
+    fun postUpdateConfirmationNotification(
+        context: Context,
+        confirmIntent: Intent,
+        expectedGeneration: Long? = null
+    ): Boolean {
         val appCtx = context.applicationContext ?: context
         if (!canPostUpdateNotifications(appCtx)) {
             return false
         }
         val testPoster = backgroundNotificationPosterForTesting
         if (testPoster != null) {
-            return testPoster(appCtx, confirmIntent)
+            var posted = false
+            synchronized(notificationLock) {
+                var stillValid = true
+                if (expectedGeneration != null) {
+                    synchronized(listenerLock) {
+                        stillValid = deferredConfirmGeneration == expectedGeneration &&
+                            pendingDeferredConfirmIntent != null &&
+                            !isDeferredConfirmExpiredLocked(currentTimeMs())
+                    }
+                }
+                if (stillValid) {
+                    posted = testPoster(appCtx, confirmIntent)
+                }
+            }
+            return posted
         }
-        return try {
-            ensureUpdateNotificationChannel(appCtx)
-            val pendingIntent = buildImmutableConfirmPendingIntent(appCtx, confirmIntent)
-            val message = "Tippen, um die verifizierte TelePort-Installation zu bestätigen."
-            val notification = NotificationCompat.Builder(appCtx, UPDATE_NOTIFICATION_CHANNEL_ID)
-                .setSmallIcon(android.R.drawable.stat_sys_download_done)
-                .setContentTitle("TelePort-Update bereit")
-                .setContentText(message)
-                .setStyle(NotificationCompat.BigTextStyle().bigText(message))
-                .setCategory(NotificationCompat.CATEGORY_STATUS)
-                .setPriority(NotificationCompat.PRIORITY_HIGH)
-                .setAutoCancel(true)
-                .setOnlyAlertOnce(true)
-                .setContentIntent(pendingIntent)
-                .build()
-            val nm = appCtx.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return false
-            nm.notify(UPDATE_CONFIRM_NOTIFICATION_ID, notification)
-            true
-        } catch (_se: SecurityException) {
-            false
-        } catch (_e: Exception) {
-            false
+        // Re-validate confirmIntent against System-PackageInstaller & strip URI-grant flags before creating PendingIntent
+        val validatedIntent = sanitizeAndValidateConfirmIntent(appCtx, confirmIntent) ?: return false
+        var posted = false
+        synchronized(notificationLock) {
+            var activeGeneration = 0L
+            var stillValid = true
+            synchronized(listenerLock) {
+                if (expectedGeneration != null) {
+                    stillValid = deferredConfirmGeneration == expectedGeneration &&
+                        pendingDeferredConfirmIntent != null &&
+                        !isDeferredConfirmExpiredLocked(currentTimeMs())
+                }
+                activeGeneration = deferredConfirmGeneration
+            }
+            if (stillValid) {
+                posted = try {
+                    ensureUpdateNotificationChannel(appCtx)
+                    val launchIntent = buildConfirmNotificationLaunchIntent(validatedIntent)
+                    val pendingIntent = buildImmutableConfirmPendingIntent(appCtx, validatedIntent)
+                    val dismissPendingIntent = buildImmutableDismissPendingIntent(appCtx, activeGeneration)
+                    val message = "Tippen, um die verifizierte TelePort-Installation zu bestätigen."
+                    val notification = NotificationCompat.Builder(appCtx, UPDATE_NOTIFICATION_CHANNEL_ID)
+                        .setSmallIcon(android.R.drawable.stat_sys_download_done)
+                        .setContentTitle("TelePort-Update bereit")
+                        .setContentText(message)
+                        .setStyle(NotificationCompat.BigTextStyle().bigText(message))
+                        .setCategory(NotificationCompat.CATEGORY_STATUS)
+                        .setPriority(NotificationCompat.PRIORITY_HIGH)
+                        .setAutoCancel(true)
+                        .setOnlyAlertOnce(true)
+                        .setContentIntent(pendingIntent)
+                        .setDeleteIntent(dismissPendingIntent)
+                        .build()
+                    val nm = appCtx.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+                    if (nm != null) {
+                        lastPostedConfirmLaunchIntent = launchIntent
+                        nm.notify(UPDATE_CONFIRM_NOTIFICATION_ID, notification)
+                        true
+                    } else {
+                        false
+                    }
+                } catch (_se: SecurityException) {
+                    false
+                } catch (_e: Exception) {
+                    false
+                }
+            }
         }
+        return posted
     }
 
     fun cancelUpdateConfirmNotification(context: Context?) {
         if (context == null) return
         val appCtx = context.applicationContext ?: context
-        val testCanceller = notificationCancellerForTesting
-        if (testCanceller != null) {
-            try {
-                testCanceller(appCtx)
-            } catch (_e: Exception) {
+        synchronized(notificationLock) {
+            val postedLaunch = lastPostedConfirmLaunchIntent
+            lastPostedConfirmLaunchIntent = null
+            val testCanceller = notificationCancellerForTesting
+            if (testCanceller != null) {
+                try {
+                    testCanceller(appCtx)
+                } catch (_e: Exception) {
+                }
+            } else {
+                try {
+                    val nm = appCtx.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+                    nm?.cancel(UPDATE_CONFIRM_NOTIFICATION_ID)
+                } catch (_e: Exception) {
+                }
+                val revokeFlags = PendingIntent.FLAG_NO_CREATE or PendingIntent.FLAG_IMMUTABLE
+                if (postedLaunch != null) {
+                    try {
+                        PendingIntent.getActivity(appCtx, UPDATE_CONFIRM_NOTIFICATION_ID, postedLaunch, revokeFlags)?.cancel()
+                    } catch (_e: Exception) {
+                    }
+                }
+                try {
+                    val dismissMatch = Intent(appCtx, TeleportApkInstallResultReceiver::class.java).apply {
+                        action = ACTION_APK_UPDATE_CONFIRM_DISMISSED
+                    }
+                    PendingIntent.getBroadcast(appCtx, UPDATE_CONFIRM_DISMISS_REQUEST_CODE, dismissMatch, revokeFlags)?.cancel()
+                } catch (_e: Exception) {
+                }
             }
-            return
-        }
-        try {
-            val nm = appCtx.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
-            nm?.cancel(UPDATE_CONFIRM_NOTIFICATION_ID)
-        } catch (_e: Exception) {
         }
     }
 
     /**
      * Android 10-15 Background Activity Launch (BAL)-safe handler for `STATUS_PENDING_USER_ACTION`.
      * Never calls `appContext.startActivity(...)` from the background; instead caches the sanitized
-     * confirm intent for immediate resume on next `MainActivity.onStart()` and posts an immutable
-     * `PendingIntent.getActivity(...)` notification when notifications are permitted.
+     * confirm intent (with TTL) for immediate resume on next `MainActivity.onStart()` and posts an
+     * immutable `PendingIntent.getActivity(...)` notification with `setDeleteIntent(...)` when permitted.
      */
     internal fun handleBackgroundPendingUserAction(
         appContext: Context,
-        confirmIntent: Intent
+        confirmIntent: Intent,
+        expectedGeneration: Long? = null
     ): PendingUserActionDispatchRoute {
         val appCtx = appContext.applicationContext ?: appContext
         val sanitizedCopy = try {
@@ -1279,10 +1419,20 @@ object TeleportAppUpdater {
         } catch (_e: RuntimeException) {
             return PendingUserActionDispatchRoute.DEFERRED_UNTIL_FOREGROUND
         }
+        var storedGeneration = -1L
         synchronized(listenerLock) {
-            pendingDeferredConfirmIntent = sanitizedCopy
+            if (expectedGeneration == null || deferredConfirmGeneration == expectedGeneration) {
+                val nextGen = deferredConfirmGeneration + 1L
+                deferredConfirmGeneration = nextGen
+                pendingDeferredConfirmIntent = sanitizedCopy
+                pendingDeferredConfirmCreatedAtMs = currentTimeMs()
+                storedGeneration = nextGen
+            }
         }
-        return if (postUpdateConfirmationNotification(appCtx, sanitizedCopy)) {
+        if (storedGeneration < 0L) {
+            return PendingUserActionDispatchRoute.DEFERRED_UNTIL_FOREGROUND
+        }
+        return if (postUpdateConfirmationNotification(appCtx, sanitizedCopy, expectedGeneration = storedGeneration)) {
             PendingUserActionDispatchRoute.BACKGROUND_NOTIFICATION
         } else {
             PendingUserActionDispatchRoute.DEFERRED_UNTIL_FOREGROUND
@@ -1580,39 +1730,55 @@ object TeleportAppUpdater {
         ) {
             return null
         }
-        val pm = context.packageManager
-        val resolved = try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                pm.resolveActivity(sanitized, PackageManager.ResolveInfoFlags.of(0L))
-            } else {
-                @Suppress("DEPRECATION")
-                pm.resolveActivity(sanitized, 0)
+        val testResolver = confirmIntentTargetResolverForTesting
+        val resolvedTarget = if (testResolver != null) {
+            try {
+                testResolver(context, sanitized)
+            } catch (_e: Exception) {
+                null
             }
-        } catch (_e: Exception) {
-            null
-        }
-        val actInfo = resolved?.activityInfo ?: return null
-        val appFlags = actInfo.applicationInfo?.flags ?: 0
-        val isSystemApp = (appFlags and (ApplicationInfo.FLAG_SYSTEM or ApplicationInfo.FLAG_UPDATED_SYSTEM_APP)) != 0
-        val hasInstallPerm = try {
-            pm.checkPermission(Manifest.permission.INSTALL_PACKAGES, actInfo.packageName) == PackageManager.PERMISSION_GRANTED
-        } catch (_e: Exception) {
-            false
+        } else {
+            val pm = context.packageManager
+            val resolved = try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    pm.resolveActivity(sanitized, PackageManager.ResolveInfoFlags.of(0L))
+                } else {
+                    @Suppress("DEPRECATION")
+                    pm.resolveActivity(sanitized, 0)
+                }
+            } catch (_e: Exception) {
+                null
+            }
+            val actInfo = resolved?.activityInfo
+            if (actInfo == null) {
+                null
+            } else {
+                val appFlags = actInfo.applicationInfo?.flags ?: 0
+                val isSystemApp = (appFlags and (ApplicationInfo.FLAG_SYSTEM or ApplicationInfo.FLAG_UPDATED_SYSTEM_APP)) != 0
+                val hasInstallPerm = try {
+                    pm.checkPermission(Manifest.permission.INSTALL_PACKAGES, actInfo.packageName) == PackageManager.PERMISSION_GRANTED
+                } catch (_e: Exception) {
+                    false
+                }
+                ResolvedConfirmTarget(
+                    packageName = actInfo.packageName,
+                    className = actInfo.name,
+                    isSystemApp = isSystemApp,
+                    hasInstallPackagesPermission = hasInstallPerm
+                )
+            }
         }
         val verdict = validateConfirmIntentTarget(
             ownPackageName = context.packageName,
             rawFlags = sanitized.flags,
-            target = ResolvedConfirmTarget(
-                packageName = actInfo.packageName,
-                className = actInfo.name,
-                isSystemApp = isSystemApp,
-                hasInstallPackagesPermission = hasInstallPerm
-            )
+            target = resolvedTarget
         )
         if (!verdict.allowed) return null
+        val resolvedPkg = verdict.resolvedPackage ?: return null
+        val resolvedCls = verdict.resolvedClass ?: return null
         sanitized.flags = verdict.sanitizedFlags
-        sanitized.component = ComponentName(actInfo.packageName, actInfo.name)
-        sanitized.setPackage(actInfo.packageName)
+        sanitized.component = ComponentName(resolvedPkg, resolvedCls)
+        sanitized.setPackage(resolvedPkg)
         return sanitized
     }
 
@@ -1761,20 +1927,49 @@ object TeleportAppUpdater {
         }
     }
 
-    private fun postToMainThread(action: Runnable): Boolean {
+    private fun postToMainThread(action: () -> Unit): Boolean {
+        val runnable = Runnable { action() }
         val testDispatcher = mainThreadDispatcherForTesting
         if (testDispatcher != null) {
             return try {
-                testDispatcher(action)
+                testDispatcher(runnable)
+                true
+            } catch (_e: Exception) {
+                false
+            }
+        }
+        if (isMainThreadSafe()) {
+            return try {
+                runnable.run()
                 true
             } catch (_e: Exception) {
                 false
             }
         }
         return try {
-            Handler(Looper.getMainLooper()).post(action)
+            Handler(Looper.getMainLooper()).post(runnable)
         } catch (_e: Exception) {
             false
+        }
+    }
+
+    private fun runDiskBarrier(onComplete: (() -> Unit)?) {
+        if (onComplete == null) return
+        pendingSessionDiskExecutor.execute {
+            try {
+            } finally {
+                onComplete()
+            }
+        }
+    }
+
+    private fun createCompletionBarrier(parts: Int, onComplete: (() -> Unit)?): () -> Unit {
+        if (onComplete == null) return {}
+        val remaining = AtomicInteger(parts)
+        return {
+            if (remaining.decrementAndGet() == 0) {
+                onComplete()
+            }
         }
     }
 
@@ -1786,65 +1981,139 @@ object TeleportAppUpdater {
         val appCtx = appContext.applicationContext ?: appContext
         var listener: InstallResultListener? = null
         var isForeground = false
+        var dispatchGeneration = 0L
         synchronized(listenerLock) {
             listener = activeInstallResultListenerRef?.get()
             isForeground = isInstallListenerInForeground && listener != null
+            dispatchGeneration = deferredConfirmGeneration
         }
         when (outcome) {
             is InstallCallbackOutcome.PendingUserAction -> {
                 val activeFgListener = if (isForeground) listener else null
-                val dispatchedInForeground = if (activeFgListener != null) {
-                    postToMainThread {
-                        activeFgListener.onInstallCallbackOutcome(outcome)
-                    }
-                } else {
-                    false
-                }
-                val route = if (dispatchedInForeground) {
-                    PendingUserActionDispatchRoute.FOREGROUND_LISTENER
-                } else {
-                    handleBackgroundPendingUserAction(appCtx, outcome.confirmIntent)
-                }
-                if (onBackgroundWorkComplete != null) {
-                    pendingSessionDiskExecutor.execute {
+                if (activeFgListener != null) {
+                    val markDone = createCompletionBarrier(2, onBackgroundWorkComplete)
+                    val dispatchedInForeground = postToMainThread {
                         try {
+                            var stillCurrent = false
+                            var currentFgListener: InstallResultListener? = null
+                            synchronized(listenerLock) {
+                                stillCurrent = (deferredConfirmGeneration == dispatchGeneration)
+                                val active = activeInstallResultListenerRef?.get()
+                                if (stillCurrent && isInstallListenerInForeground && active != null) {
+                                    currentFgListener = active
+                                }
+                            }
+                            if (stillCurrent) {
+                                val fg = currentFgListener
+                                if (fg != null) {
+                                    fg.onInstallCallbackOutcome(outcome)
+                                } else {
+                                    // Activity moved to background before runnable ran -> fall back to BAL-safe notification/deferral
+                                    handleBackgroundPendingUserAction(appCtx, outcome.confirmIntent, expectedGeneration = dispatchGeneration)
+                                }
+                            }
                         } finally {
-                            onBackgroundWorkComplete()
+                            markDone()
                         }
                     }
+                    if (dispatchedInForeground) {
+                        runDiskBarrier(markDone)
+                        return PendingUserActionDispatchRoute.FOREGROUND_LISTENER
+                    }
+                    // Main-thread enqueue failed -> handle immediately in background and complete goAsync() after disk barrier
+                    val fallbackRoute = handleBackgroundPendingUserAction(
+                        appCtx,
+                        outcome.confirmIntent,
+                        expectedGeneration = dispatchGeneration
+                    )
+                    runDiskBarrier(onBackgroundWorkComplete)
+                    return fallbackRoute
                 }
+                val route = handleBackgroundPendingUserAction(
+                    appCtx,
+                    outcome.confirmIntent,
+                    expectedGeneration = dispatchGeneration
+                )
+                runDiskBarrier(onBackgroundWorkComplete)
                 return route
             }
             is InstallCallbackOutcome.Success -> {
                 clearDeferredConfirmIntent(appCtx)
                 val targetListener = listener
                 if (targetListener != null) {
-                    postToMainThread {
-                        targetListener.onInstallCallbackOutcome(outcome)
+                    val markDone = createCompletionBarrier(2, onBackgroundWorkComplete)
+                    val posted = postToMainThread {
+                        try {
+                            targetListener.onInstallCallbackOutcome(outcome)
+                        } finally {
+                            markDone()
+                        }
                     }
+                    if (!posted) {
+                        markDone()
+                    }
+                    // Guaranteed cleanup on dedicated disk executor even if MainActivity is finishing, destroyed, or backgrounded.
+                    scheduleCleanupStagedApks(appCtx, markDone)
+                } else {
+                    scheduleCleanupStagedApks(appCtx, onBackgroundWorkComplete)
                 }
-                // Guaranteed cleanup on dedicated disk executor even if MainActivity is finishing, destroyed, or backgrounded.
-                scheduleCleanupStagedApks(appCtx, onBackgroundWorkComplete)
                 return null
             }
             is InstallCallbackOutcome.Failure -> {
                 clearDeferredConfirmIntent(appCtx)
                 val targetListener = listener
-                if (targetListener != null) {
-                    postToMainThread {
-                        targetListener.onInstallCallbackOutcome(outcome)
-                    }
-                }
-                if (!outcome.allowFileProviderFallback) {
-                    // Guaranteed cleanup on dedicated disk executor even when Activity is finishing/destroyed or listener exists.
+                // Leak path 1: listener == null -> always clean up staged APKs even when allowFileProviderFallback == true
+                if (targetListener == null) {
                     scheduleCleanupStagedApks(appCtx, onBackgroundWorkComplete)
-                } else if (onBackgroundWorkComplete != null) {
-                    pendingSessionDiskExecutor.execute {
+                    return null
+                }
+                // Leak path 2: non-fallbackable failure OR listener is already in background -> clean up immediately & disable fallback
+                if (!outcome.allowFileProviderFallback || !isForeground) {
+                    val deliveredOutcome = if (outcome.allowFileProviderFallback) {
+                        outcome.copy(allowFileProviderFallback = false)
+                    } else {
+                        outcome
+                    }
+                    val markDone = createCompletionBarrier(2, onBackgroundWorkComplete)
+                    val posted = postToMainThread {
                         try {
+                            targetListener.onInstallCallbackOutcome(deliveredOutcome)
                         } finally {
-                            onBackgroundWorkComplete()
+                            markDone()
                         }
                     }
+                    if (!posted) {
+                        markDone()
+                    }
+                    scheduleCleanupStagedApks(appCtx, markDone)
+                    return null
+                }
+                // Leak path 3: fallbackable failure with foreground listener -> wait for foreground delivery & re-verify foreground state
+                val markDone = createCompletionBarrier(2, onBackgroundWorkComplete)
+                val posted = postToMainThread {
+                    var needsBackgroundCleanup = false
+                    try {
+                        val stillForeground = synchronized(listenerLock) {
+                            isInstallListenerInForeground && activeInstallResultListenerRef?.get() === targetListener
+                        }
+                        if (stillForeground) {
+                            targetListener.onInstallCallbackOutcome(outcome)
+                        } else {
+                            needsBackgroundCleanup = true
+                            targetListener.onInstallCallbackOutcome(outcome.copy(allowFileProviderFallback = false))
+                        }
+                    } finally {
+                        if (needsBackgroundCleanup) {
+                            scheduleCleanupStagedApks(appCtx, markDone)
+                        } else {
+                            markDone()
+                        }
+                    }
+                }
+                if (posted) {
+                    runDiskBarrier(markDone)
+                } else {
+                    scheduleCleanupStagedApks(appCtx, onBackgroundWorkComplete)
                 }
                 return null
             }

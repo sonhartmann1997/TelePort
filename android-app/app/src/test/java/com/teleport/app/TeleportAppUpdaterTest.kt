@@ -995,6 +995,8 @@ class TeleportAppUpdaterTest {
             assertFalse("Staged APK must be deleted on Success even when listener is attached", stagedApk1.exists())
             assertNull("Deferred confirm intent must be cleared on Success", TeleportAppUpdater.peekDeferredConfirmIntent())
             assertTrue("Notification must be cancelled on Success", notificationCancels.isNotEmpty())
+            assertEquals("Listener must receive Success outcome", 1, listenerOutcomes.size)
+            assertEquals(TeleportAppUpdater.InstallCallbackOutcome.Success, listenerOutcomes[0])
             assertTrue(
                 "Cleanup must run on tp-apk-session-disk disk executor (was ${cleanupThreads.lastOrNull()})",
                 cleanupThreads.lastOrNull() == "tp-apk-session-disk"
@@ -1016,8 +1018,12 @@ class TeleportAppUpdaterTest {
             assertTrue("Non-fallback Failure cleanup must complete on disk executor", abortDone.await(3, TimeUnit.SECONDS))
             assertFalse("Staged APK must be deleted on non-fallback Failure", stagedApk2.exists())
             assertEquals(2, cleanupThreads.size)
+            assertEquals("Listener must receive non-fallback Failure outcome", 2, listenerOutcomes.size)
+            val abortedOutcome = listenerOutcomes[1] as TeleportAppUpdater.InstallCallbackOutcome.Failure
+            assertEquals(PackageInstaller.STATUS_FAILURE_ABORTED, abortedOutcome.status)
+            assertFalse(abortedOutcome.allowFileProviderFallback)
 
-            // 3. Fallbackable Failure (allowFileProviderFallback = true) -> MUST preserve staged APK for FileProvider fallback
+            // 3. Fallbackable Failure (allowFileProviderFallback = true) in foreground -> MUST preserve staged APK for FileProvider fallback
             val stagedApk3 = File(updatesDir, "teleport-update-fallback.apk").apply { writeBytes(ByteArray(32)) }
             val fallbackDone = CountDownLatch(1)
             TeleportAppUpdater.dispatchVerifiedInstallCallback(
@@ -1031,8 +1037,11 @@ class TeleportAppUpdaterTest {
                 fallbackDone.countDown()
             }
             assertTrue("Fallbackable Failure callback must complete", fallbackDone.await(3, TimeUnit.SECONDS))
-            assertTrue("Staged APK must remain intact when FileProvider fallback is allowed", stagedApk3.exists())
-            assertEquals("Cleanup must NOT run for fallbackable Failure", 2, cleanupThreads.size)
+            assertTrue("Staged APK must remain intact when foreground FileProvider fallback is allowed", stagedApk3.exists())
+            assertEquals("Cleanup must NOT run for foreground fallbackable Failure", 2, cleanupThreads.size)
+            assertEquals("Listener must receive foreground fallbackable Failure outcome", 3, listenerOutcomes.size)
+            val fgFallbackOutcome = listenerOutcomes[2] as TeleportAppUpdater.InstallCallbackOutcome.Failure
+            assertTrue(fgFallbackOutcome.allowFileProviderFallback)
         } finally {
             TeleportAppUpdater.clearActiveInstallResultListener(listener)
             TeleportAppUpdater.clearDeferredConfirmIntent(fakeCtx)
@@ -1042,6 +1051,354 @@ class TeleportAppUpdaterTest {
             TeleportAppUpdater.notificationCancellerForTesting = null
             TeleportAppUpdater.cleanupStagedApksHookForTesting = null
             TeleportAppUpdater.confirmIntentCopierForTesting = null
+            IsolatedAndroidTestRuntime.deleteRecursivelyQuietly(tempDir)
+        }
+    }
+
+    @Test
+    fun dispatchVerifiedInstallCallback_closesAllThreeFallbackableFailureLeakPathsAndWaitsForGoAsync() {
+        val tempDir = IsolatedAndroidTestRuntime.createTempDir("tp_updater_leaks")
+        val fakeCtx = IsolatedAndroidTestRuntime.createFakeContext(tempDir)
+        val listenerOutcomes = mutableListOf<TeleportAppUpdater.InstallCallbackOutcome>()
+        val listener = TeleportAppUpdater.InstallResultListener { outcome ->
+            listenerOutcomes.add(outcome)
+        }
+        val queuedMainRunnables = mutableListOf<Runnable>()
+
+        try {
+            TeleportAppUpdater.mainThreadDispatcherForTesting = { runnable -> queuedMainRunnables.add(runnable) }
+            TeleportAppUpdater.notificationPermissionCheckerForTesting = { true }
+            TeleportAppUpdater.backgroundNotificationPosterForTesting = { _, _ -> true }
+            TeleportAppUpdater.notificationCancellerForTesting = {}
+            TeleportAppUpdater.confirmIntentCopierForTesting = { it }
+
+            val updatesDir = File(fakeCtx.cacheDir, "apk_updates").apply { mkdirs() }
+
+            // Leak Path 1: listener == null with fallbackable Failure -> MUST clean up staged APK
+            TeleportAppUpdater.setActiveInstallResultListener(null)
+            val leakApk1 = File(updatesDir, "teleport-update-null-listener.apk").apply { writeBytes(ByteArray(32)) }
+            val done1 = CountDownLatch(1)
+            TeleportAppUpdater.dispatchVerifiedInstallCallback(
+                fakeCtx,
+                TeleportAppUpdater.InstallCallbackOutcome.Failure(
+                    status = PackageInstaller.STATUS_FAILURE,
+                    message = "No listener",
+                    allowFileProviderFallback = true
+                )
+            ) { done1.countDown() }
+            assertTrue("listener==null cleanup must finish", done1.await(3, TimeUnit.SECONDS))
+            assertFalse("Leak path 1: staged APK must be deleted when listener == null", leakApk1.exists())
+            assertTrue("No listener should be invoked when listener == null", listenerOutcomes.isEmpty())
+
+            // Leak Path 2: listener attached but in background -> MUST clean up staged APK and disable fallback
+            TeleportAppUpdater.onInstallListenerBackground(listener)
+            TeleportAppUpdater.setActiveInstallResultListener(listener)
+            val leakApk2 = File(updatesDir, "teleport-update-bg-listener.apk").apply { writeBytes(ByteArray(32)) }
+            val done2 = CountDownLatch(1)
+            TeleportAppUpdater.dispatchVerifiedInstallCallback(
+                fakeCtx,
+                TeleportAppUpdater.InstallCallbackOutcome.Failure(
+                    status = PackageInstaller.STATUS_FAILURE,
+                    message = "Backgrounded",
+                    allowFileProviderFallback = true
+                )
+            ) { done2.countDown() }
+            assertFalse("goAsync must wait until main-thread delivery finishes", done2.await(150, TimeUnit.MILLISECONDS))
+            assertEquals(1, queuedMainRunnables.size)
+            queuedMainRunnables.removeAt(0).run()
+            assertTrue("goAsync must complete once background delivery + cleanup finish", done2.await(3, TimeUnit.SECONDS))
+            assertFalse("Leak path 2: staged APK must be deleted when Activity is in background", leakApk2.exists())
+            assertEquals(1, listenerOutcomes.size)
+            val bgOutcome = listenerOutcomes[0] as TeleportAppUpdater.InstallCallbackOutcome.Failure
+            assertFalse("Backgrounded listener must receive allowFileProviderFallback = false", bgOutcome.allowFileProviderFallback)
+
+            // Leak Path 3: foreground at dispatch, moves to background BEFORE main-thread runnable runs ->
+            //              MUST re-check foreground state, disable fallback, clean up staged APK, and only THEN finish goAsync
+            TeleportAppUpdater.onInstallListenerForeground(listener)
+            val leakApk3 = File(updatesDir, "teleport-update-race-bg.apk").apply { writeBytes(ByteArray(32)) }
+            val done3 = CountDownLatch(1)
+            TeleportAppUpdater.dispatchVerifiedInstallCallback(
+                fakeCtx,
+                TeleportAppUpdater.InstallCallbackOutcome.Failure(
+                    status = PackageInstaller.STATUS_FAILURE,
+                    message = "Race before main thread",
+                    allowFileProviderFallback = true
+                )
+            ) { done3.countDown() }
+            assertEquals(1, queuedMainRunnables.size)
+            assertFalse("goAsync must NOT finish before foreground runnable executes", done3.await(150, TimeUnit.MILLISECONDS))
+            // Simulate Activity moving to background before runnable runs
+            TeleportAppUpdater.onInstallListenerBackground(listener)
+            queuedMainRunnables.removeAt(0).run()
+            assertTrue("goAsync must finish after race cleanup runs", done3.await(3, TimeUnit.SECONDS))
+            assertFalse("Leak path 3: staged APK must be deleted when Activity leaves foreground before main runnable", leakApk3.exists())
+            assertEquals(2, listenerOutcomes.size)
+            val raceOutcome = listenerOutcomes[1] as TeleportAppUpdater.InstallCallbackOutcome.Failure
+            assertFalse("Raced listener must receive allowFileProviderFallback = false", raceOutcome.allowFileProviderFallback)
+        } finally {
+            TeleportAppUpdater.clearActiveInstallResultListener(listener)
+            TeleportAppUpdater.clearDeferredConfirmIntent(fakeCtx)
+            TeleportAppUpdater.mainThreadDispatcherForTesting = null
+            TeleportAppUpdater.notificationPermissionCheckerForTesting = null
+            TeleportAppUpdater.backgroundNotificationPosterForTesting = null
+            TeleportAppUpdater.notificationCancellerForTesting = null
+            TeleportAppUpdater.confirmIntentCopierForTesting = null
+            IsolatedAndroidTestRuntime.deleteRecursivelyQuietly(tempDir)
+        }
+    }
+
+    @Test
+    fun delayedPendingUserActionRunnableAfterSuccessOrClear_neverResurrectsStaleDeferredNotification() {
+        val tempDir = IsolatedAndroidTestRuntime.createTempDir("tp_updater_stale_runnable")
+        val fakeCtx = IsolatedAndroidTestRuntime.createFakeContext(tempDir)
+        val listenerOutcomes = mutableListOf<TeleportAppUpdater.InstallCallbackOutcome>()
+        val listener = TeleportAppUpdater.InstallResultListener { outcome ->
+            listenerOutcomes.add(outcome)
+        }
+        val queuedRunnables = mutableListOf<Runnable>()
+        val postedNotifications = mutableListOf<Intent>()
+
+        try {
+            TeleportAppUpdater.mainThreadDispatcherForTesting = { runnable -> queuedRunnables.add(runnable) }
+            TeleportAppUpdater.notificationPermissionCheckerForTesting = { true }
+            TeleportAppUpdater.backgroundNotificationPosterForTesting = { _, intent ->
+                postedNotifications.add(intent)
+                true
+            }
+            TeleportAppUpdater.notificationCancellerForTesting = {}
+            TeleportAppUpdater.confirmIntentCopierForTesting = { it }
+
+            TeleportAppUpdater.onInstallListenerForeground(listener)
+            val pendingDone = CountDownLatch(1)
+            val route = TeleportAppUpdater.dispatchVerifiedInstallCallback(
+                fakeCtx,
+                TeleportAppUpdater.InstallCallbackOutcome.PendingUserAction(allocateStubIntent())
+            ) { pendingDone.countDown() }
+            assertEquals(TeleportAppUpdater.PendingUserActionDispatchRoute.FOREGROUND_LISTENER, route)
+            assertEquals(1, queuedRunnables.size)
+            assertFalse("goAsync for foreground PendingUserAction must wait for runnable", pendingDone.await(150, TimeUnit.MILLISECONDS))
+
+            // Activity moves to background AND terminal Success arrives before delayed PendingUserAction runnable executes
+            TeleportAppUpdater.onInstallListenerBackground(listener)
+            val successDone = CountDownLatch(1)
+            TeleportAppUpdater.dispatchVerifiedInstallCallback(
+                fakeCtx,
+                TeleportAppUpdater.InstallCallbackOutcome.Success
+            ) { successDone.countDown() }
+            assertEquals(2, queuedRunnables.size)
+
+            // Execute Success runnable first, then the stale PendingUserAction runnable
+            queuedRunnables[1].run()
+            assertTrue(successDone.await(3, TimeUnit.SECONDS))
+            queuedRunnables[0].run()
+            assertTrue("goAsync for stale PendingUserAction must still finish cleanly", pendingDone.await(3, TimeUnit.SECONDS))
+
+            assertEquals("Only Success outcome must be delivered to listener", 1, listenerOutcomes.size)
+            assertEquals(TeleportAppUpdater.InstallCallbackOutcome.Success, listenerOutcomes[0])
+            assertNull("Stale PendingUserAction runnable must NOT repopulate deferred confirm intent", TeleportAppUpdater.peekDeferredConfirmIntent())
+            assertTrue("Stale PendingUserAction runnable must NOT post a notification after Success", postedNotifications.isEmpty())
+        } finally {
+            TeleportAppUpdater.clearActiveInstallResultListener(listener)
+            TeleportAppUpdater.clearDeferredConfirmIntent(fakeCtx)
+            TeleportAppUpdater.mainThreadDispatcherForTesting = null
+            TeleportAppUpdater.notificationPermissionCheckerForTesting = null
+            TeleportAppUpdater.backgroundNotificationPosterForTesting = null
+            TeleportAppUpdater.notificationCancellerForTesting = null
+            TeleportAppUpdater.confirmIntentCopierForTesting = null
+            IsolatedAndroidTestRuntime.deleteRecursivelyQuietly(tempDir)
+        }
+    }
+
+    @Test
+    fun realNotificationPipelineWithoutPosterShortCircuit_validatesPendingIntentChannelPermissionsTtlDismissAndRevocation() {
+        val tempDir = IsolatedAndroidTestRuntime.createTempDir("tp_updater_real_notif")
+        val fakeCtx = IsolatedAndroidTestRuntime.createFakeContext(tempDir)
+        val loader = IsolatedAndroidTestRuntime.newIsolatedClassLoader()
+
+        try {
+            val updaterClass = loader.loadClass("com.teleport.app.TeleportAppUpdater")
+            val updater = updaterClass.getDeclaredField("INSTANCE").get(null)
+            val intentClass = loader.loadClass("android.content.Intent")
+            val pendingIntentClass = loader.loadClass("android.app.PendingIntent")
+            val nmClass = loader.loadClass("android.app.NotificationManager")
+            val nmCompatClass = loader.loadClass("androidx.core.app.NotificationManagerCompat")
+            val buildVersionClass = loader.loadClass("android.os.Build\$VERSION")
+            val resolvedTargetClass = loader.loadClass("com.teleport.app.TeleportAppUpdater\$ResolvedConfirmTarget")
+            val outcomePendingClass = loader.loadClass("com.teleport.app.TeleportAppUpdater\$InstallCallbackOutcome\$PendingUserAction")
+            val outcomeSuccessClass = loader.loadClass("com.teleport.app.TeleportAppUpdater\$InstallCallbackOutcome\$Success")
+            val outcomeFailureClass = loader.loadClass("com.teleport.app.TeleportAppUpdater\$InstallCallbackOutcome\$Failure")
+            val routeClass = loader.loadClass("com.teleport.app.TeleportAppUpdater\$PendingUserActionDispatchRoute")
+
+            val fakeNm = nmClass.getDeclaredConstructor().newInstance()
+            fakeCtx.systemServices[android.content.Context.NOTIFICATION_SERVICE] = fakeNm
+            pendingIntentClass.getMethod("resetForTesting").invoke(null)
+
+            // Verify real notificationPermissionChecker / poster / canceller hooks are ALL null (NO short-circuit!)
+            val sdkIntField = buildVersionClass.getField("SDK_INT")
+            val setNmEnabledMethod = nmCompatClass.getMethod("setNotificationsEnabled", Boolean::class.javaPrimitiveType)
+
+            // 1. Test real canPostUpdateNotifications across API 33 permission, global toggle, and channel importance
+            val canPostMethod = IsolatedAndroidTestRuntime.findMethod(updaterClass, "canPostUpdateNotifications", 1)
+            sdkIntField.setInt(null, 33) // Android 13+
+            setNmEnabledMethod.invoke(null, true)
+            fakeCtx.grantedPermissions.clear()
+            assertFalse(
+                "API 33 without POST_NOTIFICATIONS permission must return false",
+                IsolatedAndroidTestRuntime.invokeUnwrapping(updater, canPostMethod, fakeCtx) as Boolean
+            )
+            fakeCtx.grantedPermissions.add(android.Manifest.permission.POST_NOTIFICATIONS)
+            assertTrue(
+                "API 33 with POST_NOTIFICATIONS granted and notifications enabled must return true",
+                IsolatedAndroidTestRuntime.invokeUnwrapping(updater, canPostMethod, fakeCtx) as Boolean
+            )
+            setNmEnabledMethod.invoke(null, false)
+            assertFalse(
+                "Disabled app notifications must return false",
+                IsolatedAndroidTestRuntime.invokeUnwrapping(updater, canPostMethod, fakeCtx) as Boolean
+            )
+            setNmEnabledMethod.invoke(null, true)
+
+            // 2. Test real buildImmutableConfirmPendingIntent (FLAG_IMMUTABLE, GRANT_URI_FLAGS_MASK stripped, FLAG_ACTIVITY_NEW_TASK)
+            val rawIntent = intentClass.getDeclaredConstructor(String::class.java)
+                .newInstance("android.content.pm.action.CONFIRM_INSTALL")
+            val grantMask = updaterClass.getField("GRANT_URI_FLAGS_MASK").getInt(null)
+            val flagNewTask = intentClass.getField("FLAG_ACTIVITY_NEW_TASK").getInt(null)
+            val piImmutable = pendingIntentClass.getField("FLAG_IMMUTABLE").getInt(null)
+            val piUpdateCurrent = pendingIntentClass.getField("FLAG_UPDATE_CURRENT").getInt(null)
+            intentClass.getMethod("setFlags", Int::class.javaPrimitiveType).invoke(rawIntent, grantMask)
+
+            val buildPiMethod = IsolatedAndroidTestRuntime.findMethod(updaterClass, "buildImmutableConfirmPendingIntent", 2)
+            val builtPi = IsolatedAndroidTestRuntime.invokeUnwrapping(updater, buildPiMethod, fakeCtx, rawIntent)!!
+            val piFlags = pendingIntentClass.getMethod("getFlags").invoke(builtPi) as Int
+            assertTrue("PendingIntent MUST include FLAG_IMMUTABLE", (piFlags and piImmutable) != 0)
+            assertTrue("PendingIntent MUST include FLAG_UPDATE_CURRENT", (piFlags and piUpdateCurrent) != 0)
+            val piInnerIntent = pendingIntentClass.getMethod("getIntent").invoke(builtPi)!!
+            val piInnerFlags = intentClass.getMethod("getFlags").invoke(piInnerIntent) as Int
+            assertEquals("GRANT_URI_FLAGS_MASK must be completely stripped", 0, piInnerFlags and grantMask)
+            assertTrue("FLAG_ACTIVITY_NEW_TASK must be set for notification PendingIntent", (piInnerFlags and flagNewTask) != 0)
+            pendingIntentClass.getMethod("resetForTesting").invoke(null)
+
+            // 3. Test real postUpdateConfirmationNotification re-validation: untrusted target MUST be rejected
+            val setResolverMethod = IsolatedAndroidTestRuntime.findMethod(updaterClass, "setConfirmIntentTargetResolverForTesting", 1)
+            val targetCtor = resolvedTargetClass.getDeclaredConstructor(
+                String::class.java,
+                String::class.java,
+                Boolean::class.javaPrimitiveType,
+                Boolean::class.javaPrimitiveType
+            )
+            val untrustedResolver: (Any?, Any?) -> Any? = { _, _ ->
+                targetCtor.newInstance("com.evil.phisher", "com.evil.PhishActivity", false, false)
+            }
+            IsolatedAndroidTestRuntime.invokeUnwrapping(updater, setResolverMethod, untrustedResolver)
+
+            val postNotifMethod = IsolatedAndroidTestRuntime.findMethod(updaterClass, "postUpdateConfirmationNotification", 3)
+            val rejectedPost = IsolatedAndroidTestRuntime.invokeUnwrapping(updater, postNotifMethod, fakeCtx, rawIntent, null) as Boolean
+            assertFalse("postUpdateConfirmationNotification MUST reject non-system confirmIntent on re-validation", rejectedPost)
+            val postedMap = nmClass.getMethod("getPostedNotifications").invoke(fakeNm) as Map<*, *>
+            assertTrue("Rejected confirmIntent must not post any notification", postedMap.isEmpty())
+
+            // 4. Switch resolver to trusted System PackageInstaller -> test full listener==null dispatch -> channel + notification + deleteIntent
+            val trustedResolver: (Any?, Any?) -> Any? = { _, _ ->
+                targetCtor.newInstance(
+                    "com.google.android.packageinstaller",
+                    "com.android.packageinstaller.InstallStaging",
+                    true,
+                    true
+                )
+            }
+            IsolatedAndroidTestRuntime.invokeUnwrapping(updater, setResolverMethod, trustedResolver)
+
+            var fakeNowMs = 1_800_000_000_000L
+            val setClockMethod = IsolatedAndroidTestRuntime.findMethod(updaterClass, "setClockMsProviderForTesting", 1)
+            val clockProvider: () -> Long = { fakeNowMs }
+            IsolatedAndroidTestRuntime.invokeUnwrapping(updater, setClockMethod, clockProvider)
+
+            val dispatchMethod = IsolatedAndroidTestRuntime.findMethod(updaterClass, "dispatchVerifiedInstallCallback", 3)
+            val pendingOutcome = outcomePendingClass.getDeclaredConstructor(intentClass).newInstance(rawIntent)
+            val bgRoute = IsolatedAndroidTestRuntime.invokeUnwrapping(updater, dispatchMethod, fakeCtx, pendingOutcome, null)
+            val expectedBgRoute = routeClass.getMethod("valueOf", String::class.java)
+                .invoke(null, "BACKGROUND_NOTIFICATION")
+            assertEquals("listener == null with notification permission must route to BACKGROUND_NOTIFICATION", expectedBgRoute, bgRoute)
+
+            // Verify channel creation
+            val channelId = updaterClass.getField("UPDATE_NOTIFICATION_CHANNEL_ID").get(null) as String
+            val createdChannel = nmClass.getMethod("getNotificationChannel", String::class.java).invoke(fakeNm, channelId)
+            assertNotNull("Update notification channel must be created on API 26+", createdChannel)
+            val channelImportance = createdChannel!!.javaClass.getMethod("getImportance").invoke(createdChannel) as Int
+            assertEquals(4, channelImportance) // IMPORTANCE_HIGH
+
+            // Verify posted notification contentIntent + deleteIntent
+            val notifId = updaterClass.getField("UPDATE_CONFIRM_NOTIFICATION_ID").getInt(null)
+            val postedNotif = postedMap[notifId]
+            assertNotNull("Notification 41201 must be posted via real NotificationManager", postedNotif)
+            val contentPi = postedNotif!!.javaClass.getMethod("getContentIntent").invoke(postedNotif)!!
+            val deletePi = postedNotif.javaClass.getMethod("getDeleteIntent").invoke(postedNotif)!!
+            assertTrue("Notification contentIntent must be immutable", ((pendingIntentClass.getMethod("getFlags").invoke(contentPi) as Int) and piImmutable) != 0)
+            assertTrue("Notification deleteIntent must be immutable", ((pendingIntentClass.getMethod("getFlags").invoke(deletePi) as Int) and piImmutable) != 0)
+            val deleteInnerIntent = pendingIntentClass.getMethod("getIntent").invoke(deletePi)!!
+            assertEquals(
+                updaterClass.getField("ACTION_APK_UPDATE_CONFIRM_DISMISSED").get(null),
+                intentClass.getMethod("getAction").invoke(deleteInnerIntent)
+            )
+            assertEquals(1, pendingIntentClass.getMethod("getActiveActivityCount").invoke(null))
+            assertEquals(1, pendingIntentClass.getMethod("getActiveBroadcastCount").invoke(null))
+
+            // 5. Verify notification channel IMPORTANCE_NONE disables canPostUpdateNotifications
+            createdChannel.javaClass.getMethod("setImportance", Int::class.javaPrimitiveType).invoke(createdChannel, 0)
+            assertFalse(
+                "Channel with IMPORTANCE_NONE must make canPostUpdateNotifications return false",
+                IsolatedAndroidTestRuntime.invokeUnwrapping(updater, canPostMethod, fakeCtx) as Boolean
+            )
+            createdChannel.javaClass.getMethod("setImportance", Int::class.javaPrimitiveType).invoke(createdChannel, 4)
+
+            // 6. Verify swipe dismiss broadcast clears deferred intent & revokes PendingIntents via FLAG_NO_CREATE | FLAG_IMMUTABLE
+            val onDismissMethod = IsolatedAndroidTestRuntime.findMethod(updaterClass, "onUpdateConfirmNotificationDismissed", 2)
+            IsolatedAndroidTestRuntime.invokeUnwrapping(updater, onDismissMethod, fakeCtx, deleteInnerIntent)
+            val peekMethod = IsolatedAndroidTestRuntime.findMethod(updaterClass, "peekDeferredConfirmIntent", 1)
+            assertNull("Swipe dismissal must clear pendingDeferredConfirmIntent", IsolatedAndroidTestRuntime.invokeUnwrapping(updater, peekMethod, fakeNowMs))
+            assertTrue("Content PendingIntent must be revoked on cancel", pendingIntentClass.getMethod("getCanceled").invoke(contentPi) as Boolean)
+            assertTrue("Delete PendingIntent must be revoked on cancel", pendingIntentClass.getMethod("getCanceled").invoke(deletePi) as Boolean)
+            assertEquals(0, pendingIntentClass.getMethod("getActiveActivityCount").invoke(null))
+            assertEquals(0, pendingIntentClass.getMethod("getActiveBroadcastCount").invoke(null))
+
+            // 7. Verify TTL expiry of pendingDeferredConfirmIntent (PENDING_SESSION_TTL_MS = 15 min)
+            val ttlMs = updaterClass.getField("PENDING_SESSION_TTL_MS").getLong(null)
+            IsolatedAndroidTestRuntime.invokeUnwrapping(updater, dispatchMethod, fakeCtx, pendingOutcome, null)
+            assertNotNull("Deferred confirm intent must be present before TTL", IsolatedAndroidTestRuntime.invokeUnwrapping(updater, peekMethod, fakeNowMs + ttlMs - 1_000L))
+            fakeNowMs += ttlMs + 1_000L
+            val consumeMethod = IsolatedAndroidTestRuntime.findMethod(updaterClass, "consumeDeferredConfirmIntent", 2)
+            assertNull(
+                "Expired deferred confirm intent must return null on consumeDeferredConfirmIntent",
+                IsolatedAndroidTestRuntime.invokeUnwrapping(updater, consumeMethod, fakeCtx, fakeNowMs)
+            )
+            assertEquals("Expired consume must revoke active activity PendingIntent", 0, pendingIntentClass.getMethod("getActiveActivityCount").invoke(null))
+
+            // 8. Verify Success and Failure with listener == null clean up staged APK and cancel notification without short-circuit
+            val updatesDir = File(fakeCtx.cacheDir, "apk_updates").apply { mkdirs() }
+            val stagedSuccessApk = File(updatesDir, "real-success.apk").apply { writeBytes(ByteArray(32)) }
+            IsolatedAndroidTestRuntime.invokeUnwrapping(updater, dispatchMethod, fakeCtx, pendingOutcome, null)
+            assertEquals(1, postedMap.size)
+            val successDone = CountDownLatch(1)
+            val onSuccessComplete: () -> Unit = { successDone.countDown() }
+            val successOutcome = outcomeSuccessClass.getDeclaredField("INSTANCE").get(null)
+            IsolatedAndroidTestRuntime.invokeUnwrapping(updater, dispatchMethod, fakeCtx, successOutcome, onSuccessComplete)
+            assertTrue("Real Success cleanup must complete", successDone.await(3, TimeUnit.SECONDS))
+            assertFalse("Real Success must delete staged APK when listener == null", stagedSuccessApk.exists())
+            assertTrue("Real Success must cancel posted notification", postedMap.isEmpty())
+            assertEquals("Real Success must revoke activity PendingIntent", 0, pendingIntentClass.getMethod("getActiveActivityCount").invoke(null))
+
+            val stagedFailApk = File(updatesDir, "real-failure-fallback.apk").apply { writeBytes(ByteArray(32)) }
+            val failDone = CountDownLatch(1)
+            val onFailComplete: () -> Unit = { failDone.countDown() }
+            val failOutcome = outcomeFailureClass.getDeclaredConstructor(
+                Int::class.javaPrimitiveType,
+                String::class.java,
+                Boolean::class.javaPrimitiveType
+            ).newInstance(1, "Fallbackable failure with null listener", true)
+            IsolatedAndroidTestRuntime.invokeUnwrapping(updater, dispatchMethod, fakeCtx, failOutcome, onFailComplete)
+            assertTrue("Real Failure cleanup must complete", failDone.await(3, TimeUnit.SECONDS))
+            assertFalse("Real fallbackable Failure with listener == null must delete staged APK", stagedFailApk.exists())
+        } finally {
             IsolatedAndroidTestRuntime.deleteRecursivelyQuietly(tempDir)
         }
     }

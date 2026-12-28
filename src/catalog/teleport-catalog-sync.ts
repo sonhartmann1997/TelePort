@@ -4057,8 +4057,17 @@ export class TelePortCatalogSyncEngine {
           data.server_revision_id >= 0
             ? data.server_revision_id
             : undefined;
+        let revisionSteppedDown = false;
         if (serverItemRev !== undefined && serverItemRev < latest.revision_id) {
           latest.revision_id = serverItemRev;
+          revisionSteppedDown = true;
+        }
+        if (revisionSteppedDown) {
+          latest.pending_encrypted_b64u = undefined;
+          latest.pending_key_version = undefined;
+          latest.pending_revision_id = undefined;
+          this.progressMap.set(latest.progress_key, latest);
+          await this.storage.put(CATALOG_IDB_STORES.WATCH_PROGRESS, latest);
         }
         // Anti-endless-retry guard: never resend identical (aad_revision_id, base_revision_id) pair
         if (serverNextRev === nextRevisionId && latest.revision_id === sentRevisionId) {
@@ -4605,8 +4614,17 @@ export class TelePortCatalogSyncEngine {
           data.server_revision_id >= 0
             ? data.server_revision_id
             : undefined;
+        let revisionSteppedDown = false;
         if (serverItemRev !== undefined && serverItemRev < latest.revision_id) {
           latest.revision_id = serverItemRev;
+          revisionSteppedDown = true;
+        }
+        if (revisionSteppedDown) {
+          latest.pending_encrypted_b64u = undefined;
+          latest.pending_key_version = undefined;
+          latest.pending_revision_id = undefined;
+          this.watchlistMap.set(latest.watchlist_key, latest);
+          await this.storage.put(CATALOG_IDB_STORES.WATCHLIST, latest);
         }
         // Anti-endless-retry guard: never resend identical (aad_revision_id, base_revision_id) pair
         if (serverNextRev === nextRevisionId && latest.revision_id === sentRevisionId) {

@@ -2330,8 +2330,201 @@ async function runTests(): Promise<void> {
         'persistProfileHeadRevisions must NEVER overwrite another user_state_user_hash in IDB'
       );
 
+      // 7e. AAD_REVISION_MISMATCH must persist stepped-down latest.revision_id to IDB EVEN WHEN the retry fails (HTTP 500),
+      //     for BOTH watch_progress and watchlist!
+      {
+        const fakeRetry = createFakeIndexedDb();
+        (globalThis as Record<string, unknown>).indexedDB = fakeRetry.fakeIdb;
+        const userHashRetry = 'uh_aad_persist_retry_fail';
+        let progressAttempt = 0;
+        let watchlistAttempt = 0;
+        const failOnRetryFetch = async (url: string): Promise<Response> => {
+          if (url.startsWith('/api/user/progress')) {
+            progressAttempt++;
+            if (progressAttempt === 1) {
+              return new Response(
+                JSON.stringify({
+                  ok: false,
+                  error: 'AAD_REVISION_MISMATCH',
+                  next_revision_id: 5,
+                  server_revision_id: 4,
+                }),
+                { status: 409, headers: { 'Content-Type': 'application/json' } }
+              );
+            }
+            return new Response('Transient Retry Error', { status: 500 });
+          }
+          if (url.startsWith('/api/user/watchlist')) {
+            watchlistAttempt++;
+            if (watchlistAttempt === 1) {
+              return new Response(
+                JSON.stringify({
+                  ok: false,
+                  error: 'AAD_REVISION_MISMATCH',
+                  next_revision_id: 7,
+                  server_revision_id: 6,
+                }),
+                { status: 409, headers: { 'Content-Type': 'application/json' } }
+              );
+            }
+            return new Response('Transient Retry Error', { status: 500 });
+          }
+          return new Response(JSON.stringify({ ok: true }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        };
+
+        const krRetry = createMockKeyring({
+          keyringMap: km,
+          userKeyBytes: userKey,
+          userHash: userHashRetry,
+          sessionToken: 'sess_aad_retry_fail',
+          fetchImpl: failOnRetryFetch,
+        });
+        const syncRetry = new TelePortCatalogSyncEngine(krRetry);
+        const retryInternals = syncRetry as unknown as {
+          storage: CatalogIdbStorage;
+          _executeSingleWatchProgressSync: (record: unknown) => Promise<boolean>;
+          _executeSingleWatchlistSync: (record: unknown) => Promise<boolean>;
+        };
+        await retryInternals.storage.put(CATALOG_IDB_STORES.SYNC_META, {
+          key: 'user_state_user_hash',
+          value: userHashRetry,
+        });
+        await retryInternals.storage.put(CATALOG_IDB_STORES.SYNC_META, {
+          key: 'user_state_head_revisions',
+          value: JSON.stringify({ default: 60 }),
+        });
+        await syncRetry.hydrateFromIndexedDb();
+
+        await syncRetry.saveLocalWatchProgress(
+          { media_id: 'm_aad_p1', position_sec: 120, duration_sec: 1000, profile_id: 'default' },
+          false
+        );
+        const pRec = syncRetry.getWatchProgress('m_aad_p1', 0, 0, 'default');
+        assert.ok(pRec, 'Progress record must exist');
+        pRec.revision_id = 60;
+        await retryInternals.storage.put(CATALOG_IDB_STORES.WATCH_PROGRESS, pRec);
+
+        const pOk = await retryInternals._executeSingleWatchProgressSync(pRec);
+        assert.equal(pOk, false, 'Progress retry failing with 500 must return false');
+        assert.equal(progressAttempt, 2, 'Expected initial 409 + 1 failed retry for watch_progress');
+
+        await syncRetry.setWatchlistItem(
+          { media_id: 'm_aad_w1', profile_id: 'default', is_deleted: 0, item: { title: 'Retry Fail Watchlist' } },
+          false
+        );
+        const wlRec = (syncRetry as unknown as { watchlistMap: Map<string, { revision_id: number }> }).watchlistMap.get(
+          'default:m_aad_w1'
+        );
+        assert.ok(wlRec, 'Watchlist record must exist');
+        wlRec.revision_id = 60;
+        await retryInternals.storage.put(CATALOG_IDB_STORES.WATCHLIST, wlRec);
+
+        const wOk = await retryInternals._executeSingleWatchlistSync(wlRec);
+        assert.equal(wOk, false, 'Watchlist retry failing with 500 must return false');
+        assert.equal(watchlistAttempt, 2, 'Expected initial 409 + 1 failed retry for watchlist');
+
+        // Re-hydrate a fresh engine from the same IDB to prove stepped-down revision_id survived on disk!
+        const freshSync = new TelePortCatalogSyncEngine(krRetry);
+        await freshSync.hydrateFromIndexedDb();
+        assert.equal(
+          freshSync.getWatchProgress('m_aad_p1', 0, 0, 'default')?.revision_id,
+          4,
+          'Stepped-down watch_progress revision_id=4 MUST persist in IDB even when retry fails'
+        );
+        const freshWl = (freshSync as unknown as { watchlistMap: Map<string, { revision_id: number }> }).watchlistMap.get(
+          'default:m_aad_w1'
+        );
+        assert.equal(
+          freshWl?.revision_id,
+          6,
+          'Stepped-down watchlist revision_id=6 MUST persist in IDB even when retry fails'
+        );
+      }
+
+      // 7f. hasAuthoritativeHead MUST ignore non-number head_revision_id values ("", false)
+      //     and NOT erroneously step down profileHeadRevisionMap or user_state_cursor_rev to 0!
+      {
+        const fakeHead = createFakeIndexedDb();
+        (globalThis as Record<string, unknown>).indexedDB = fakeHead.fakeIdb;
+        const userHashHead = 'uh_non_number_head';
+        let rawHeadValue: unknown = '';
+        const nonNumberHeadFetch = async (url: string): Promise<Response> => {
+          if (url.startsWith('/api/user/state')) {
+            return new Response(
+              JSON.stringify({
+                ok: true,
+                head_revision_id: rawHeadValue,
+                latest_revision_id: 25,
+                has_more: false,
+                progress_has_more: false,
+                watchlist_has_more: false,
+                watch_progress: [],
+                watchlist: [],
+                next_cursor: { progress: null, watchlist: null },
+              }),
+              {
+                status: 200,
+                headers: { 'Content-Type': 'application/json', ETag: 'W/"us-head-nonnum"' },
+              }
+            );
+          }
+          return new Response(JSON.stringify({ ok: true }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        };
+
+        const krHead = createMockKeyring({
+          keyringMap: km,
+          userKeyBytes: userKey,
+          userHash: userHashHead,
+          sessionToken: 'sess_non_num_head',
+          fetchImpl: nonNumberHeadFetch,
+        });
+        const syncHead = new TelePortCatalogSyncEngine(krHead);
+        const headInternals = syncHead as unknown as {
+          storage: CatalogIdbStorage;
+          profileHeadRevisionMap: Map<string, number>;
+          getMetaValue: <T>(k: string, fb: T) => Promise<T>;
+        };
+        await headInternals.storage.put(CATALOG_IDB_STORES.SYNC_META, {
+          key: 'user_state_user_hash',
+          value: userHashHead,
+        });
+        await headInternals.storage.put(CATALOG_IDB_STORES.SYNC_META, {
+          key: 'user_state_head_revisions',
+          value: JSON.stringify({ default: 25 }),
+        });
+        await headInternals.storage.put(CATALOG_IDB_STORES.SYNC_META, {
+          key: 'user_state_cursor_rev',
+          value: 25,
+        });
+        await syncHead.hydrateFromIndexedDb();
+
+        for (const badHead of ['', false] as const) {
+          rawHeadValue = badHead;
+          const resPull = await syncHead.pullUserStateOnce(true);
+          assert.equal(resPull.ok, true);
+          assert.equal(
+            headInternals.profileHeadRevisionMap.get('default'),
+            25,
+            `Non-number head_revision_id (${JSON.stringify(badHead)}) must NOT step down profileHeadRevisionMap`
+          );
+          const curAfter = await headInternals.getMetaValue<number>('user_state_cursor_rev', -1);
+          assert.equal(
+            curAfter,
+            25,
+            `Non-number head_revision_id (${JSON.stringify(badHead)}) must NOT step down user_state_cursor_rev`
+          );
+        }
+      }
+
+      (globalThis as Record<string, unknown>).indexedDB = origIdb;
       console.log(
-        '[PASS] 7. profileHeadRevisionMap step-down (AAD_REVISION_MISMATCH, head=0 reset, retry-loop guard & user_state_user_hash guard) verified'
+        '[PASS] 7. profileHeadRevisionMap step-down (AAD_REVISION_MISMATCH IDB persistence, non-number head_revision_id guard, head=0 reset, retry-loop guard & user_state_user_hash guard) verified'
       );
     }
 
@@ -2618,8 +2811,171 @@ os.close(fd)
         }
       }
 
+      // 8e. Path A fail-closed: if parent already died/released before child starts, acquireUploadLock MUST throw
+      //     UPLOAD_LOCK_HANDOFF_FAILED instead of silently falling through to standalone Path B!
+      {
+        const goneDir = fs.mkdtempSync(path.join(tmpDir, 'flock-parent-gone-'));
+        const tempParent = acquireUploadLock(goneDir, 'ephemeral-parent');
+        const deadEnv = { ...tempParent.childEnv };
+        tempParent.release(); // Parent is now completely gone!
+
+        const savedEnv: Record<string, string | undefined> = {};
+        for (const [k, v] of Object.entries(deadEnv)) {
+          savedEnv[k] = process.env[k];
+          process.env[k] = v;
+        }
+        try {
+          assert.throws(
+            () => acquireUploadLock(goneDir, 'orphan-child-must-fail-closed'),
+            /UPLOAD_LOCK_HANDOFF_FAILED/,
+            'Path A must fail closed when parent lock is already gone rather than running standalone'
+          );
+          assert.equal(
+            fs.existsSync(path.join(goneDir, '.teleport-upload.child.lock')),
+            false,
+            'Failed Path A handoff must clean up its child lockfile'
+          );
+        } finally {
+          for (const [k, v] of Object.entries(savedEnv)) {
+            if (v === undefined) delete process.env[k];
+            else process.env[k] = v;
+          }
+        }
+      }
+
+      // 8f. Symlinked parent directory handoff alignment (Node realpathSync <-> Python Path.resolve())
+      {
+        const realParent = fs.mkdtempSync(path.join(tmpDir, 'flock-real-parent-'));
+        const chunksReal = path.join(realParent, 'chunks');
+        fs.mkdirSync(chunksReal, { mode: 0o700 });
+        const symlinkParent = path.join(tmpDir, 'flock-symlink-parent');
+        fs.symlinkSync(realParent, symlinkParent);
+        const chunksViaSymlinkParent = path.join(symlinkParent, 'chunks');
+
+        const parentHandle = acquireUploadLock(chunksReal, 'parent-real-path');
+        const savedEnv: Record<string, string | undefined> = {};
+        for (const [k, v] of Object.entries(parentHandle.childEnv)) {
+          savedEnv[k] = process.env[k];
+          process.env[k] = v;
+        }
+        try {
+          const childHandle = acquireUploadLock(chunksViaSymlinkParent, 'child-via-symlink-parent');
+          assert.equal(childHandle.inherited, true, 'Handoff must succeed through symlinked parent directory');
+          childHandle.release();
+        } finally {
+          for (const [k, v] of Object.entries(savedEnv)) {
+            if (v === undefined) delete process.env[k];
+            else process.env[k] = v;
+          }
+          parentHandle.release();
+        }
+      }
+
+      // 8g. BusyBox flock fallback: stub `flock` returning exit 1 on unsupported `-E 75` must fall back to python3!
+      if (pyCheck.status === 0) {
+        const fakeBinDir = fs.mkdtempSync(path.join(tmpDir, 'busybox-bin-'));
+        const fakeFlock = path.join(fakeBinDir, 'flock');
+        fs.writeFileSync(fakeFlock, '#!/bin/sh\necho "flock: unrecognized option -E" >&2\nexit 1\n', {
+          mode: 0o755,
+        });
+        const bbDir = fs.mkdtempSync(path.join(tmpDir, 'flock-busybox-'));
+        const bbChild = spawnSync(
+          process.execPath,
+          [
+            '--input-type=module',
+            '-e',
+            `
+              import { acquireUploadLock, _resetFlockBackendForTests } from ${JSON.stringify(uploadLockModUrl)};
+              _resetFlockBackendForTests();
+              const h = acquireUploadLock(process.argv[1], 'busybox-fallback-test');
+              let heldErr = '';
+              try { acquireUploadLock(process.argv[1], 'busybox-contender'); } catch (e) { heldErr = e.message; }
+              h.release();
+              if (!heldErr.includes('UPLOAD_LOCK_HELD')) {
+                process.stderr.write('MISSING_HELD:' + heldErr + '\\n');
+                process.exit(2);
+              }
+              process.stdout.write('BUSYBOX_FALLBACK_OK\\n');
+            `,
+            bbDir,
+          ],
+          {
+            env: { ...process.env, PATH: `${fakeBinDir}:${process.env.PATH || ''}` },
+            encoding: 'utf8',
+          }
+        );
+        assert.equal(
+          bbChild.status,
+          0,
+          `BusyBox flock fallback to python3 failed (${bbChild.status}): ${bbChild.stdout} ${bbChild.stderr}`
+        );
+        assert.ok(bbChild.stdout.includes('BUSYBOX_FALLBACK_OK'));
+      }
+
+      // 8h. Python mixin_import_r2.py: stale child-lock cleanup + O_NOFOLLOW helper rejects symlinks
+      if (pyCheck.status === 0) {
+        const pyMixinDir = fs.mkdtempSync(path.join(tmpDir, 'py-mixin-test-'));
+        fs.chmodSync(pyMixinDir, 0o700);
+        const staleChildPath = path.join(pyMixinDir, '.teleport-upload.child.lock');
+        fs.writeFileSync(staleChildPath, JSON.stringify({ pid: 999999, label: 'stale-child' }), { mode: 0o600 });
+        const regularState = path.join(pyMixinDir, 'pending.json');
+        fs.writeFileSync(regularState, '{"ok":true}', { mode: 0o600 });
+        const symState = path.join(pyMixinDir, 'pending_symlink.json');
+        fs.symlinkSync(regularState, symState);
+
+        const pyMixinTest = `
+import os, sys, types
+from pathlib import Path
+from typing import Any
+class _AnyNs:
+    def __getattr__(self, _name):
+        return Any
+gi_mod = types.ModuleType('gi')
+gi_mod.require_version = lambda *a, **kw: None
+gi_repo = types.ModuleType('gi.repository')
+gi_repo.Adw = _AnyNs()
+gi_repo.GLib = _AnyNs()
+gi_repo.Gtk = _AnyNs()
+sys.modules.setdefault('gi', gi_mod)
+sys.modules.setdefault('gi.repository', gi_repo)
+sys.path.insert(0, os.path.abspath('tools/teleport-setup-flatpak/app'))
+from studio_modules.mixin_import_r2 import ImportR2Mixin
+
+class DummyStudio(ImportR2Mixin):
+    def _ensure_import_dir_0700(self, p: Path):
+        p.mkdir(parents=True, exist_ok=True)
+        os.chmod(str(p), 0o700)
+
+studio = DummyStudio()
+d = Path(sys.argv[1])
+stale = d / '.teleport-upload.child.lock'
+assert stale.exists(), 'stale child lock must exist before acquire'
+with studio._acquire_upload_lock(d, 'py-cleanup-test') as env:
+    assert env['TELEPORT_UPLOAD_LOCK_TOKEN'], 'expected token'
+    assert not stale.exists(), 'Python _acquire_upload_lock must clean up stale .teleport-upload.child.lock'
+
+loaded = studio._read_owned_regular_file_nofollow(d / 'pending.json', 'pendingDeltaState')
+assert loaded is not None and loaded[0] == b'{"ok":true}'
+
+try:
+    studio._read_owned_regular_file_nofollow(d / 'pending_symlink.json', 'pendingDeltaState')
+    raise AssertionError('Expected PRIVATE_FILE_SYMLINK_FORBIDDEN for symlink')
+except RuntimeError as exc:
+    assert 'PRIVATE_FILE_SYMLINK_FORBIDDEN' in str(exc), str(exc)
+
+print('PY_MIXIN_HARDENING_OK')
+`;
+        const pyRes = spawnSync('python3', ['-c', pyMixinTest, pyMixinDir], { encoding: 'utf8' });
+        assert.equal(
+          pyRes.status,
+          0,
+          `Python mixin_import_r2 hardening check failed (${pyRes.status}): ${pyRes.stdout} ${pyRes.stderr}`
+        );
+        assert.ok(pyRes.stdout.includes('PY_MIXIN_HARDENING_OK'));
+      }
+
       console.log(
-        '[PASS] 8. Cross-process flock(2) contention, O_NOFOLLOW symlink guard, parent-SIGKILL child handoff & Python interop verified'
+        '[PASS] 8. Cross-process flock(2) contention, O_NOFOLLOW symlink guard, parent-SIGKILL child handoff, fail-closed Path A, symlinked parent alignment, BusyBox fallback & Python mixin verified'
       );
     }
 

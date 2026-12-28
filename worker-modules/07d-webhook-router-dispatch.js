@@ -1660,7 +1660,9 @@
           const targetChat = (curDeliv.targetMode === "group" && curDeliv.targetGroupChatId)
             ? String(curDeliv.targetGroupChatId).trim()
             : String(chatId).trim();
-          const customBotToken = String(curDeliv.customBotToken || "").trim();
+          const customBotToken = typeof loadOwnerCustomBotTokenFromD1 === "function"
+            ? await loadOwnerCustomBotTokenFromD1(env, chatId, curDeliv.customBotId || "")
+            : "";
           const mainBotToken = getBotToken(env);
           const hasCustomBotToken = Boolean(
             customBotToken &&
