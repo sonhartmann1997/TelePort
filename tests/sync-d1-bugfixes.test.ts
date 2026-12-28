@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { spawn, spawnSync } from 'node:child_process';
 import { createHmac, webcrypto } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -2129,7 +2130,475 @@ async function runTests(): Promise<void> {
       );
     }
 
-    console.log('\nALL 6 TELEPORT SYNC & D1 BUGFIX REGRESSION TESTS PASSED!');
+    // =========================================================================
+    // TEST 7: profileHeadRevisionMap Step-Down (AAD_REVISION_MISMATCH, Server
+    //         Head Reset to 0, Endless-Retry Guard & user_state_user_hash Guard)
+    // =========================================================================
+    {
+      (globalThis as Record<string, unknown>).window = origWindow;
+      (globalThis as Record<string, unknown>).document = origDocument;
+      const fake = createFakeIndexedDb();
+      (globalThis as Record<string, unknown>).indexedDB = fake.fakeIdb;
+
+      const userKey = deterministicBytes(71, 32);
+      const userHash = 'uh_stepdown_account_A';
+      const km = new KeyringMap(new Map([[1, deterministicBytes(72, 32)]]), 1);
+
+      type MockProgressRequest = {
+        url: string;
+        body: Record<string, unknown>;
+      };
+      const progressReqs: MockProgressRequest[] = [];
+      let progressMode: 'stepdown_once' | 'stuck_409' = 'stepdown_once';
+      let pullHeadRev = 0;
+
+      const stepdownFetch = async (url: string, init?: RequestInit): Promise<Response> => {
+        if (url.startsWith('/api/user/progress')) {
+          const parsedBody = JSON.parse(String(init?.body || '{}')) as Record<string, unknown>;
+          progressReqs.push({ url, body: parsedBody });
+          if (progressMode === 'stepdown_once') {
+            if (progressReqs.length === 1) {
+              // Simulate restored/re-provisioned server whose head is at 2 (next=3),
+              // far below the client's cached pre-restore head of 50.
+              return new Response(
+                JSON.stringify({
+                  ok: false,
+                  error: 'AAD_REVISION_MISMATCH',
+                  next_revision_id: 3,
+                  server_revision_id: 2,
+                }),
+                { status: 409, headers: { 'Content-Type': 'application/json' } }
+              );
+            }
+            return new Response(
+              JSON.stringify({
+                ok: true,
+                revision_id: Number(parsedBody.aad_revision_id || 3),
+              }),
+              { status: 200, headers: { 'Content-Type': 'application/json' } }
+            );
+          }
+          // Endless-retry guard test: server keeps rejecting the exact same revision
+          return new Response(
+            JSON.stringify({
+              ok: false,
+              error: 'AAD_REVISION_MISMATCH',
+              next_revision_id: Number(parsedBody.aad_revision_id || 1),
+              server_revision_id: Number(parsedBody.base_revision_id || 0),
+            }),
+            { status: 409, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+
+        if (url.startsWith('/api/user/state')) {
+          return new Response(
+            JSON.stringify({
+              ok: true,
+              head_revision_id: pullHeadRev,
+              latest_revision_id: pullHeadRev,
+              has_more: false,
+              progress_has_more: false,
+              watchlist_has_more: false,
+              watch_progress: [],
+              watchlist: [],
+              next_cursor: { progress: null, watchlist: null },
+            }),
+            {
+              status: 200,
+              headers: { 'Content-Type': 'application/json', ETag: `W/"us-head-${pullHeadRev}"` },
+            }
+          );
+        }
+
+        return new Response(JSON.stringify({ ok: true }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      };
+
+      const kr = createMockKeyring({
+        keyringMap: km,
+        userKeyBytes: userKey,
+        userHash,
+        sessionToken: 'sess_stepdown',
+        fetchImpl: stepdownFetch,
+      });
+
+      const sync = new TelePortCatalogSyncEngine(kr);
+      const syncInternals = sync as unknown as {
+        storage: CatalogIdbStorage;
+        profileHeadRevisionMap: Map<string, number>;
+        getMetaValue: <T>(k: string, fb: T) => Promise<T>;
+        recordProfileHeadRevision: (pid: string, rev: number, opts?: { allowStepDown?: boolean }) => void;
+        persistProfileHeadRevisions: (expectedUserHash?: string) => Promise<void>;
+        _executeSingleWatchProgressSync: (record: unknown, opts?: { keepalive?: boolean }, retryDepth?: number, overrideAadRev?: number) => Promise<boolean>;
+      };
+
+      // Seed IDB with a high pre-restore head (50) and matching user_state_user_hash
+      await syncInternals.storage.put(CATALOG_IDB_STORES.SYNC_META, {
+        key: 'user_state_user_hash',
+        value: userHash,
+      });
+      await syncInternals.storage.put(CATALOG_IDB_STORES.SYNC_META, {
+        key: 'user_state_head_revisions',
+        value: JSON.stringify({ default: 50 }),
+      });
+      await syncInternals.storage.put(CATALOG_IDB_STORES.SYNC_META, {
+        key: 'user_state_cursor_rev',
+        value: 50,
+      });
+      await sync.hydrateFromIndexedDb();
+      assert.equal(
+        syncInternals.profileHeadRevisionMap.get('default'),
+        50,
+        'hydrateFromIndexedDb must hydrate persisted pre-restore profile head revision 50'
+      );
+
+      // Save local progress with high pre-restore item revision_id = 50 (no background sync)
+      await sync.saveLocalWatchProgress(
+        { media_id: 'm_7701', position_sec: 420, duration_sec: 3600, profile_id: 'default' },
+        false
+      );
+      const savedEntry = sync.getWatchProgress('m_7701', 0, 0, 'default');
+      assert.ok(savedEntry, 'Progress item must exist locally');
+      savedEntry.revision_id = 50;
+
+      // 7a. Trigger progress sync -> 1st call sends aad_revision_id=51, gets 409 AAD_REVISION_MISMATCH (next=3, server_rev=2),
+      //     steps down cleanly and succeeds on 2nd call with aad_revision_id=3 & base_revision_id=2!
+      const okStepDown = await syncInternals._executeSingleWatchProgressSync(savedEntry);
+      assert.equal(okStepDown, true, 'Watch progress sync must succeed after authoritative step-down');
+      assert.equal(progressReqs.length, 2, 'Step-down must settle in exactly 2 requests (no retry storm)');
+      assert.equal(progressReqs[0].body.aad_revision_id, 51);
+      assert.equal(progressReqs[1].body.aad_revision_id, 3, 'Retry must use stepped-down next_revision_id=3');
+      assert.equal(progressReqs[1].body.base_revision_id, 2, 'Retry must align base_revision_id=2');
+      assert.equal(syncInternals.profileHeadRevisionMap.get('default'), 3, 'Local head must step down from 50 to 3');
+      assert.equal(sync.getWatchProgress('m_7701', 0, 0, 'default')?.revision_id, 3);
+      const persistedAfterStepDown = JSON.parse(
+        await syncInternals.getMetaValue<string>('user_state_head_revisions', '{}')
+      ) as Record<string, number>;
+      assert.equal(persistedAfterStepDown.default, 3, 'Stepped-down head revision must persist in IDB');
+
+      // 7b. Endless-retry guard: if server repeatedly returns 409 with the exact same next_revision_id
+      //     and server_revision_id already sent, abort immediately (1 request, not 5!).
+      progressReqs.length = 0;
+      progressMode = 'stuck_409';
+      await sync.saveLocalWatchProgress(
+        { media_id: 'm_7701', position_sec: 480, duration_sec: 3600, profile_id: 'default' },
+        false
+      );
+      const stuckEntry = sync.getWatchProgress('m_7701', 0, 0, 'default');
+      assert.ok(stuckEntry, 'Updated progress item must exist locally');
+      const okStuck = await syncInternals._executeSingleWatchProgressSync(stuckEntry);
+      assert.equal(okStuck, false, 'Identical 409 AAD_REVISION_MISMATCH must abort cleanly');
+      assert.equal(progressReqs.length, 1, 'Endless-retry guard must stop after 1 attempt when server head did not move');
+
+      // 7c. pullUserStateOnce(true) with authoritative server head_revision_id = 0 (freshly re-provisioned server):
+      //     must step down both profileHeadRevisionMap and user_state_cursor_rev to 0 and persist {"default":0}.
+      pullHeadRev = 0;
+      const pullRes = await sync.pullUserStateOnce(true);
+      assert.equal(pullRes.ok, true, 'Authoritative head_revision_id=0 pull must succeed');
+      assert.equal(
+        syncInternals.profileHeadRevisionMap.get('default'),
+        0,
+        'Authoritative server head_revision_id=0 must step down local profileHeadRevisionMap to 0'
+      );
+      const cursorAfterZero = await syncInternals.getMetaValue<number>('user_state_cursor_rev', -1);
+      assert.equal(cursorAfterZero, 0, 'user_state_cursor_rev must step down to 0 on authoritative reset');
+      const persistedAfterZero = JSON.parse(
+        await syncInternals.getMetaValue<string>('user_state_head_revisions', '{}')
+      ) as Record<string, number>;
+      assert.equal(persistedAfterZero.default, 0, 'Persisted user_state_head_revisions must record 0');
+
+      // 7d. user_state_user_hash persistence guard: if IDB belongs to a DIFFERENT account ('uh_other_account_B'),
+      //     persistProfileHeadRevisions MUST refuse to overwrite IDB!
+      await syncInternals.storage.put(CATALOG_IDB_STORES.SYNC_META, {
+        key: 'user_state_user_hash',
+        value: 'uh_other_account_B',
+      });
+      await syncInternals.storage.put(CATALOG_IDB_STORES.SYNC_META, {
+        key: 'user_state_head_revisions',
+        value: JSON.stringify({ default: 99 }),
+      });
+      syncInternals.recordProfileHeadRevision('default', 7, { allowStepDown: true });
+      await syncInternals.persistProfileHeadRevisions(userHash);
+      const preservedOtherHeads = JSON.parse(
+        await syncInternals.getMetaValue<string>('user_state_head_revisions', '{}')
+      ) as Record<string, number>;
+      assert.equal(
+        preservedOtherHeads.default,
+        99,
+        'persistProfileHeadRevisions must NEVER overwrite another user_state_user_hash in IDB'
+      );
+
+      console.log(
+        '[PASS] 7. profileHeadRevisionMap step-down (AAD_REVISION_MISMATCH, head=0 reset, retry-loop guard & user_state_user_hash guard) verified'
+      );
+    }
+
+    // =========================================================================
+    // TEST 8: Cross-Process flock(2) Upload Mutex Contention, O_NOFOLLOW
+    //         Symlink Guard, Parent-SIGKILL Child Handoff & Python Interop
+    // =========================================================================
+    {
+      const uploadLockModUrl = new URL('../scripts/upload-lock.mjs', import.meta.url).href;
+
+      // 8a. Parallel multi-process contention: 6 concurrent Node workers race for the same lockDir ->
+      //     EXACTLY 1 must acquire the kernel flock mutex and 5 must fail with UPLOAD_LOCK_HELD.
+      const raceDir = fs.mkdtempSync(path.join(tmpDir, 'flock-race-'));
+      const workerCode = `
+        import { acquireUploadLock } from ${JSON.stringify(uploadLockModUrl)};
+        const dir = process.argv[1];
+        const label = process.argv[2];
+        try {
+          const h = acquireUploadLock(dir, label);
+          process.stdout.write('WIN:' + label + '\\n');
+          await new Promise((r) => setTimeout(r, 250));
+          h.release();
+          process.exit(0);
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          process.stdout.write('ERR:' + msg + '\\n');
+          process.exit(msg.includes('UPLOAD_LOCK_HELD') ? 42 : 1);
+        }
+      `;
+      const workerCount = 6;
+      const raceResults = await Promise.all(
+        Array.from({ length: workerCount }, (_, idx) =>
+          new Promise<{ code: number | null; stdout: string; stderr: string }>((resolve) => {
+            const child = spawn(process.execPath, ['--input-type=module', '-e', workerCode, raceDir, `w-${idx}`], {
+              stdio: ['ignore', 'pipe', 'pipe'],
+            });
+            let stdout = '';
+            let stderr = '';
+            child.stdout.on('data', (d) => {
+              stdout += String(d);
+            });
+            child.stderr.on('data', (d) => {
+              stderr += String(d);
+            });
+            child.on('exit', (code) => resolve({ code, stdout, stderr }));
+          })
+        )
+      );
+      const wins = raceResults.filter((r) => r.code === 0 && r.stdout.includes('WIN:'));
+      const held = raceResults.filter((r) => r.code === 42 && r.stdout.includes('UPLOAD_LOCK_HELD'));
+      assert.equal(
+        wins.length,
+        1,
+        `Expected exactly 1 flock winner among ${workerCount} parallel workers, got ${wins.length}: ${JSON.stringify(raceResults)}`
+      );
+      assert.equal(
+        held.length,
+        workerCount - 1,
+        `Expected ${workerCount - 1} workers to fail with UPLOAD_LOCK_HELD, got ${held.length}: ${JSON.stringify(raceResults)}`
+      );
+
+      // 8b. O_NOFOLLOW symlink rejection on .teleport-upload.lock (no symlink follow / overwrite!)
+      const symDir = fs.mkdtempSync(path.join(tmpDir, 'flock-symlink-'));
+      fs.chmodSync(symDir, 0o700);
+      const victimFile = path.join(tmpDir, 'victim-do-not-touch.txt');
+      fs.writeFileSync(victimFile, 'INTACT_SECRET', { mode: 0o600 });
+      fs.symlinkSync(victimFile, path.join(symDir, '.teleport-upload.lock'));
+      assert.throws(
+        () => acquireUploadLock(symDir, 'symlink-attacker'),
+        /PRIVATE_FILE_SYMLINK_FORBIDDEN/
+      );
+      assert.equal(fs.readFileSync(victimFile, 'utf8'), 'INTACT_SECRET', 'Symlink target must remain untouched');
+
+      // 8c. Parent SIGKILL during active child handoff:
+      //     Parent acquires lock -> spawns child with parent.childEnv -> child acquires inherited child-lease
+      //     (.teleport-upload.child.lock) -> parent is killed with SIGKILL -> interloper MUST still get
+      //     UPLOAD_LOCK_HELD while child is alive, then succeed immediately once child exits!
+      const killDir = fs.mkdtempSync(path.join(tmpDir, 'flock-sigkill-'));
+      const childHoldCode = `
+        import { acquireUploadLock } from ${JSON.stringify(uploadLockModUrl)};
+        const dir = process.argv[1];
+        const h = acquireUploadLock(dir, 'handoff-child');
+        if (!h.inherited) {
+          process.stderr.write('EXPECTED_INHERITED_LOCK\\n');
+          process.exit(9);
+        }
+        process.stdout.write('CHILD_PID=' + process.pid + '\\n');
+        process.stdout.write('CHILD_LOCKED\\n');
+        const shutdown = () => {
+          try { h.release(); } catch {}
+          process.exit(0);
+        };
+        process.on('SIGTERM', shutdown);
+        process.on('SIGINT', shutdown);
+        setTimeout(shutdown, 15000);
+      `;
+      const parentSpawnCode = `
+        import { spawn } from 'node:child_process';
+        import { acquireUploadLock } from ${JSON.stringify(uploadLockModUrl)};
+        const dir = process.argv[1];
+        const childCode = process.argv[2];
+        const parentLock = acquireUploadLock(dir, 'handoff-parent');
+        const child = spawn(process.execPath, ['--input-type=module', '-e', childCode, dir], {
+          env: { ...process.env, ...parentLock.childEnv },
+          stdio: ['ignore', 'pipe', 'pipe'],
+          detached: true,
+        });
+        child.stdout.on('data', (d) => process.stdout.write(d));
+        child.stderr.on('data', (d) => process.stderr.write(d));
+        setTimeout(() => {
+          try { parentLock.release(); } catch {}
+          process.exit(0);
+        }, 15000);
+      `;
+
+      const parentProc = spawn(
+        process.execPath,
+        ['--input-type=module', '-e', parentSpawnCode, killDir, childHoldCode],
+        { stdio: ['ignore', 'pipe', 'pipe'] }
+      );
+      let childPid = 0;
+      try {
+        await new Promise<void>((resolve, reject) => {
+          let buf = '';
+          let errBuf = '';
+          const timer = setTimeout(() => reject(new Error(`Timeout waiting for handoff child: ${buf} ${errBuf}`)), 8000);
+          parentProc.stdout.on('data', (chunk) => {
+            buf += String(chunk);
+            const pidMatch = buf.match(/CHILD_PID=(\d+)/);
+            if (pidMatch) childPid = Number(pidMatch[1]);
+            if (buf.includes('CHILD_LOCKED')) {
+              clearTimeout(timer);
+              resolve();
+            }
+          });
+          parentProc.stderr.on('data', (chunk) => {
+            errBuf += String(chunk);
+          });
+          parentProc.on('exit', (code) => {
+            clearTimeout(timer);
+            reject(new Error(`Parent exited early (${code}): ${buf} ${errBuf}`));
+          });
+        });
+
+        assert.ok(childPid > 0, 'Expected valid handoff child PID');
+
+        // Hard-kill parent with SIGKILL while child is actively running
+        const parentExited = new Promise<void>((resolve) => parentProc.once('exit', () => resolve()));
+        parentProc.kill('SIGKILL');
+        await parentExited;
+
+        // Interloper MUST still be blocked by the child's kernel flock lease on .teleport-upload.child.lock!
+        assert.throws(
+          () => acquireUploadLock(killDir, 'interloper-after-sigkill'),
+          /UPLOAD_LOCK_HELD/,
+          'Parent SIGKILL must NOT allow an interloper to steal the upload lock while inherited child is still alive'
+        );
+
+        // Cleanly stop child and wait until it exits
+        process.kill(childPid, 'SIGTERM');
+        const waitStart = Date.now();
+        while (Date.now() - waitStart < 5000) {
+          try {
+            process.kill(childPid, 0);
+            await new Promise((r) => setTimeout(r, 30));
+          } catch {
+            break;
+          }
+        }
+        childPid = 0;
+
+        // Now a fresh acquirer MUST succeed cleanly
+        const afterChild = acquireUploadLock(killDir, 'after-child-exit');
+        assert.equal(afterChild.inherited, false);
+        afterChild.release();
+      } finally {
+        try {
+          if (parentProc.exitCode === null) parentProc.kill('SIGKILL');
+        } catch {}
+        if (childPid > 0) {
+          try {
+            process.kill(childPid, 'SIGKILL');
+          } catch {}
+        }
+      }
+
+      // 8d. Cross-runtime interop: Python fcntl.flock (as used by Flatpak Setup Studio mixin_import_r2.py)
+      //     <-> Node acquireUploadLock share the exact same kernel flock(2) mutex!
+      const pyCheck = spawnSync('python3', ['--version'], { stdio: 'ignore' });
+      if (pyCheck.status === 0) {
+        const pyDir = fs.mkdtempSync(path.join(tmpDir, 'flock-py-interop-'));
+        fs.chmodSync(pyDir, 0o700);
+        const pyLockScript = `
+import fcntl, json, os, signal, sys, time
+lock_path = os.path.join(sys.argv[1], '.teleport-upload.lock')
+flags = os.O_CREAT | os.O_RDWR | getattr(os, 'O_NOFOLLOW', 0)
+fd = os.open(lock_path, flags, 0o600)
+fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+os.ftruncate(fd, 0)
+os.lseek(fd, 0, os.SEEK_SET)
+os.write(fd, json.dumps({'pid': os.getpid(), 'token': 'py-tok-1', 'label': 'flatpak-studio'}).encode('utf-8'))
+sys.stdout.write('PY_LOCKED\\n')
+sys.stdout.flush()
+stop = False
+def _h(s, f):
+    global stop
+    stop = True
+signal.signal(signal.SIGTERM, _h)
+deadline = time.time() + 10.0
+while not stop and time.time() < deadline:
+    time.sleep(0.03)
+try:
+    os.unlink(lock_path)
+except OSError:
+    pass
+os.close(fd)
+`;
+        const pyProc = spawn('python3', ['-c', pyLockScript, pyDir], {
+          stdio: ['ignore', 'pipe', 'pipe'],
+        });
+        try {
+          await new Promise<void>((resolve, reject) => {
+            let out = '';
+            let err = '';
+            const timer = setTimeout(() => reject(new Error(`Timeout waiting for python flock: ${out} ${err}`)), 5000);
+            pyProc.stdout.on('data', (d) => {
+              out += String(d);
+              if (out.includes('PY_LOCKED')) {
+                clearTimeout(timer);
+                resolve();
+              }
+            });
+            pyProc.stderr.on('data', (d) => {
+              err += String(d);
+            });
+            pyProc.on('exit', (code) => {
+              clearTimeout(timer);
+              reject(new Error(`Python flock helper exited early (${code}): ${out} ${err}`));
+            });
+          });
+
+          assert.throws(
+            () => acquireUploadLock(pyDir, 'node-vs-python'),
+            /UPLOAD_LOCK_HELD/,
+            'Node acquireUploadLock must respect kernel flock(2) held by Python Setup Studio'
+          );
+
+          const pyExited = new Promise<void>((resolve) => pyProc.once('exit', () => resolve()));
+          pyProc.kill('SIGTERM');
+          await pyExited;
+
+          const afterPy = acquireUploadLock(pyDir, 'node-after-python');
+          assert.equal(afterPy.inherited, false);
+          afterPy.release();
+        } finally {
+          try {
+            if (pyProc.exitCode === null) pyProc.kill('SIGKILL');
+          } catch {}
+        }
+      }
+
+      console.log(
+        '[PASS] 8. Cross-process flock(2) contention, O_NOFOLLOW symlink guard, parent-SIGKILL child handoff & Python interop verified'
+      );
+    }
+
+    console.log('\nALL 8 TELEPORT SYNC & D1 BUGFIX REGRESSION TESTS PASSED!');
   } finally {
     globalThis.fetch = origFetch;
     (globalThis as Record<string, unknown>).indexedDB = origIdb;

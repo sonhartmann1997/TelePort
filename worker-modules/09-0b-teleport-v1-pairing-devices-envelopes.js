@@ -1437,7 +1437,7 @@
       if (requestedPeers.length === 0 && requestedChannels.length === 0) {
         if (typeof countD1Subrequest === "function") countD1Subrequest();
         const peerRes = await rawDb
-          .prepare("SELECT bot_username FROM delivery_bots WHERE mode = 'federated_peer' AND is_active = 1 LIMIT 10")
+          .prepare("SELECT bot_username FROM delivery_bots WHERE mode = 'federated_peer' AND zone != 'custom_webhook' AND COALESCE(owner_chat_id, '') = '' AND is_active = 1 LIMIT 10")
           .all();
         for (const r of peerRes?.results || []) {
           const u = tpV1NormalizeBotUsername(r.bot_username || "");
@@ -1575,7 +1575,7 @@
       if (typeof countD1Subrequest === "function") countD1Subrequest();
       const rows = await rawDb
         .prepare(
-          "SELECT bot_id, bot_username, zone, mode, peer_origin, accessible_channels_json, is_active, health_status, flood_until, fail_count, last_used_at, created_at, updated_at FROM delivery_bots WHERE zone != 'custom_webhook' ORDER BY zone ASC, bot_id ASC"
+          "SELECT bot_id, bot_username, zone, mode, peer_origin, accessible_channels_json, is_active, health_status, flood_until, fail_count, last_used_at, created_at, updated_at FROM delivery_bots WHERE zone != 'custom_webhook' AND COALESCE(owner_chat_id, '') = '' ORDER BY zone ASC, bot_id ASC"
         )
         .all();
       return tpV1JsonResponse(request, url, env, {
@@ -1611,7 +1611,7 @@
       if (isActive === 1 && channels.length > 0) {
         if (typeof countD1Subrequest === "function") countD1Subrequest();
         const existingBots = await rawDb
-          .prepare("SELECT bot_id, accessible_channels_json FROM delivery_bots WHERE is_active = 1 AND zone != 'custom_webhook' AND bot_id != ?1")
+          .prepare("SELECT bot_id, accessible_channels_json FROM delivery_bots WHERE is_active = 1 AND zone != 'custom_webhook' AND COALESCE(owner_chat_id, '') = '' AND bot_id != ?1")
           .bind(botId)
           .all();
         const chCount = new Map();
@@ -1877,7 +1877,7 @@
       active_stream_chunks: ["source_id", "chunk_index", "channel_id", "bot_api_message_id", "tdlib_message_id", "byte_offset", "byte_size", "sha256", "created_at"],
       slabs: ["slab_id", "role", "channel_id", "bot_api_message_id", "tdlib_message_id", "byte_size", "slab_root_hex", "key_version", "active_slots", "stripe_id", "stripe_pos", "updated_at", "created_at"],
       community_ingest_queue: ["id", "airlock_chat_id", "airlock_msg_id", "msg_kind", "sealed_meta_b64u", "status", "target_replicas", "replicated_refs_json", "fail_count", "last_error", "created_at", "updated_at"],
-      delivery_bots: ["bot_id", "bot_username", "zone", "mode", "encrypted_token_b64u", "peer_origin", "accessible_channels_json", "is_active", "health_status", "flood_until", "fail_count", "last_used_at", "created_at", "updated_at"],
+      delivery_bots: ["bot_id", "bot_username", "zone", "mode", "encrypted_token_b64u", "peer_origin", "accessible_channels_json", "owner_chat_id", "is_active", "health_status", "flood_until", "fail_count", "last_used_at", "created_at", "updated_at"],
       curator_key_envelopes: ["user_hash", "device_id", "wrapped_ingest_priv_b64u", "created_at", "updated_at"],
       mirror_proposals: ["proposal_id", "submitter_user_hash", "submitter_device_id", "submitter_role", "kind", "media_id", "season", "episode", "encrypted_proposal_b64u", "device_sig_b64u", "status", "created_at", "updated_at"],
       replication_jobs: ["job_id", "source_channel_id", "source_msg_id", "target_channel_id", "media_id", "replicated_msg_id", "status", "fail_count", "last_error", "created_at", "updated_at"],

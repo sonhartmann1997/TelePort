@@ -320,3 +320,23 @@ class ParcelFileDescriptor private constructor(
         }
     }
 }
+
+class StatFs(private val path: String) {
+    companion object {
+        @Volatile
+        private var availableBytesOverride: Long? = null
+
+        @JvmStatic
+        fun setAvailableBytesOverride(bytes: Long?) {
+            availableBytesOverride = bytes
+        }
+    }
+
+    val availableBytes: Long
+        get() {
+            availableBytesOverride?.let { return it }
+            val usable = java.io.File(path).usableSpace
+            return if (usable > 0L) usable else 4L * 1024L * 1024L * 1024L
+        }
+}
+

@@ -17,6 +17,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { acquireUploadLock } from './upload-lock.mjs';
 
 function getDefaultImportBaseDir() {
   const xdgStateHome = (process.env.XDG_STATE_HOME ?? '').trim();
@@ -165,102 +166,6 @@ function run(cmd, args, cwd, extraEnv = null) {
   return res.status ?? 1;
 }
 
-const UPLOAD_LOCK_FILENAME = '.teleport-upload.lock';
-
-function isPidAlive(pid) {
-  if (!Number.isInteger(pid) || pid <= 0) return false;
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (err) {
-    if (err && err.code === 'EPERM') return true;
-    return false;
-  }
-}
-
-function acquireUploadLock(chunksDir, label = 'scheduled-catalog-upload') {
-  ensurePrivateDir0700(chunksDir, 'chunksDir');
-  const lockPath = path.resolve(chunksDir, UPLOAD_LOCK_FILENAME);
-  const token = crypto.randomBytes(16).toString('hex');
-  const flags =
-    fs.constants.O_WRONLY |
-    fs.constants.O_CREAT |
-    fs.constants.O_EXCL |
-    (fs.constants.O_NOFOLLOW ?? 0);
-
-  for (let attempt = 0; attempt < 2; attempt++) {
-    assertNotSymlinkOrForeignFile(lockPath, 'uploadLock');
-    let fd = null;
-    try {
-      fd = fs.openSync(lockPath, flags, 0o600);
-      const payload = `${JSON.stringify({
-        pid: process.pid,
-        token,
-        label,
-        startedAtMs: Date.now(),
-      })}\n`;
-      fs.writeFileSync(fd, payload, 'utf8');
-      fs.fchmodSync(fd, 0o600);
-      fs.closeSync(fd);
-      fd = null;
-      let released = false;
-      const release = () => {
-        if (released) return;
-        released = true;
-        try {
-          assertNotSymlinkOrForeignFile(lockPath, 'uploadLock');
-          const cur = JSON.parse(fs.readFileSync(lockPath, 'utf8'));
-          if (cur && cur.pid === process.pid && cur.token === token) {
-            fs.unlinkSync(lockPath);
-          }
-        } catch {}
-      };
-      return { lockPath, token, release };
-    } catch (err) {
-      if (fd !== null) {
-        try {
-          fs.closeSync(fd);
-        } catch {}
-      }
-      if (!err || err.code !== 'EEXIST') throw err;
-      let st;
-      try {
-        st = fs.lstatSync(lockPath);
-      } catch (statErr) {
-        if (statErr && statErr.code === 'ENOENT') continue;
-        throw statErr;
-      }
-      if (st.isSymbolicLink()) {
-        throw new Error(`PRIVATE_FILE_SYMLINK_FORBIDDEN (uploadLock): '${lockPath}' must not be a symlink`);
-      }
-      assertNotSymlinkOrForeignFile(lockPath, 'uploadLock');
-      let existing = null;
-      try {
-        const rfd = fs.openSync(lockPath, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0));
-        try {
-          existing = JSON.parse(fs.readFileSync(rfd, 'utf8'));
-        } finally {
-          fs.closeSync(rfd);
-        }
-      } catch {}
-      const holderPid = Number(existing?.pid ?? 0);
-      if (holderPid > 0 && isPidAlive(holderPid)) {
-        throw new Error(
-          `UPLOAD_LOCK_HELD: Active upload process (pid=${holderPid}, label=${String(existing?.label || 'unknown')}) already holds '${lockPath}'`
-        );
-      }
-      if (holderPid <= 0 && Date.now() - st.mtimeMs < 5000) {
-        throw new Error(`UPLOAD_LOCK_HELD: Lockfile '${lockPath}' is being initialized by another process`);
-      }
-      // Stale lock from a dead process — reclaim cleanly and retry once
-      try {
-        safeUnlinkRegularFile(lockPath);
-      } catch {}
-    }
-  }
-  throw new Error(`UPLOAD_LOCK_HELD: Failed to acquire exclusive lock '${lockPath}'`);
-}
-
 function stripAnsi(s) {
   return String(s || '').replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, '');
 }
@@ -398,11 +303,7 @@ try {
           upArgs.push('--max-daily-writes', String(opts.maxDailyWrites));
         }
 
-        const rcUp = run('npx', upArgs, opts.repoDir, {
-          TELEPORT_UPLOAD_LOCK_OWNER_PID: String(process.pid),
-          TELEPORT_UPLOAD_LOCK_TOKEN: uploadLock.token,
-          TELEPORT_UPLOAD_LOCK_PATH: uploadLock.lockPath,
-        });
+        const rcUp = run('npx', upArgs, opts.repoDir, uploadLock.childEnv);
         if (rcUp !== 0) {
           exitCode = rcUp;
         } else {

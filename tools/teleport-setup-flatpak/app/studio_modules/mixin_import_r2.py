@@ -1,14 +1,18 @@
 """TelePort Setup Studio — ImportR2Mixin: Delta reset, encrypt options, preview, upload timers, catalog wizard, merge channels, R2 snapshot, and 1-click upload."""
 
+import contextlib
+import errno
+import fcntl
 import json
 import os
 import secrets
 import shutil
+import stat
 import tempfile
 import threading
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, Iterator, List, Optional, Tuple
 
 import gi
 
@@ -48,6 +52,209 @@ class ImportR2Mixin:
                 os.chmod(str(path), 0o600)
         except OSError:
             pass
+
+    @staticmethod
+    def _read_lock_meta_from_fd(fd: int) -> Dict[str, Any]:
+        try:
+            raw = os.pread(fd, 16384, 0).decode("utf-8", errors="replace").strip()
+            if not raw:
+                return {}
+            parsed = json.loads(raw)
+            return parsed if isinstance(parsed, dict) else {}
+        except Exception:
+            return {}
+
+    @staticmethod
+    def _probe_child_lock_held(child_lock_path: Path) -> Tuple[bool, Dict[str, Any]]:
+        o_nofollow = getattr(os, "O_NOFOLLOW", 0)
+        try:
+            cfd = os.open(str(child_lock_path), os.O_RDONLY | o_nofollow)
+        except OSError as exc:
+            if exc.errno == errno.ENOENT:
+                return False, {}
+            if exc.errno == errno.ELOOP:
+                raise RuntimeError(
+                    f"PRIVATE_FILE_SYMLINK_FORBIDDEN (uploadChildLock): '{child_lock_path}' must not be a symlink"
+                ) from exc
+            raise
+        try:
+            st = os.fstat(cfd)
+            if not stat.S_ISREG(st.st_mode):
+                raise RuntimeError(
+                    f"PRIVATE_FILE_NOT_A_FILE (uploadChildLock): '{child_lock_path}' must be a regular file"
+                )
+            if hasattr(os, "getuid") and st.st_uid != os.getuid():
+                raise RuntimeError(
+                    f"PRIVATE_FILE_WRONG_OWNER (uploadChildLock): '{child_lock_path}' owned by uid {st.st_uid}"
+                )
+            meta = ImportR2Mixin._read_lock_meta_from_fd(cfd)
+            try:
+                fcntl.flock(cfd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError as flock_exc:
+                if flock_exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EACCES):
+                    return True, meta
+                raise
+            return False, meta
+        finally:
+            try:
+                os.close(cfd)
+            except OSError:
+                pass
+
+    @contextlib.contextmanager
+    def _acquire_upload_lock(self, chunks_dir: Path, label: str = "setup-studio") -> Iterator[Dict[str, str]]:
+        """Acquires a cross-process kernel `flock(2)` + inode-verified upload mutex with `O_NOFOLLOW`.
+
+        Yields the `TELEPORT_UPLOAD_LOCK_*` environment variables for zero-gap parent -> child handoff
+        to `scripts/upload-d1-bulk.ts` (which acquires `.teleport-upload.child.lock` under the same protocol).
+        """
+        resolved_dir = chunks_dir.resolve()
+        try:
+            dir_st = os.lstat(str(resolved_dir))
+            if stat.S_ISLNK(dir_st.st_mode):
+                raise RuntimeError(
+                    f"PRIVATE_DIR_SYMLINK_FORBIDDEN (chunksDir): '{resolved_dir}' must not be a symlink"
+                )
+            if not stat.S_ISDIR(dir_st.st_mode):
+                raise RuntimeError(
+                    f"PRIVATE_DIR_NOT_A_DIRECTORY (chunksDir): '{resolved_dir}' must be a directory"
+                )
+            if hasattr(os, "getuid") and dir_st.st_uid != os.getuid():
+                raise RuntimeError(
+                    f"PRIVATE_DIR_WRONG_OWNER (chunksDir): '{resolved_dir}' owned by uid {dir_st.st_uid}"
+                )
+        except OSError as exc:
+            if exc.errno != errno.ENOENT:
+                raise
+        self._ensure_import_dir_0700(resolved_dir)
+
+        lock_path = resolved_dir / ".teleport-upload.lock"
+        child_lock_path = resolved_dir / ".teleport-upload.child.lock"
+        o_nofollow = getattr(os, "O_NOFOLLOW", 0)
+        fd = -1
+        locked_stat: Optional[os.stat_result] = None
+
+        for _attempt in range(8):
+            try:
+                fd = os.open(str(lock_path), os.O_RDWR | os.O_CREAT | o_nofollow, 0o600)
+            except OSError as exc:
+                if exc.errno == errno.ELOOP:
+                    raise RuntimeError(
+                        f"PRIVATE_FILE_SYMLINK_FORBIDDEN (uploadLock): '{lock_path}' must not be a symlink"
+                    ) from exc
+                raise
+
+            try:
+                st_fd = os.fstat(fd)
+                if not stat.S_ISREG(st_fd.st_mode):
+                    raise RuntimeError(
+                        f"PRIVATE_FILE_NOT_A_FILE (uploadLock): '{lock_path}' must be a regular file"
+                    )
+                if hasattr(os, "getuid") and st_fd.st_uid != os.getuid():
+                    raise RuntimeError(
+                        f"PRIVATE_FILE_WRONG_OWNER (uploadLock): '{lock_path}' owned by uid {st_fd.st_uid}"
+                    )
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except OSError as flock_exc:
+                    if flock_exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EACCES):
+                        holder = self._read_lock_meta_from_fd(fd)
+                        holder_pid = holder.get("pid") or "unknown"
+                        holder_label = str(holder.get("label") or "unknown")
+                        raise RuntimeError(
+                            f"UPLOAD_LOCK_HELD: Active upload process (pid={holder_pid}, label={holder_label}) already holds '{lock_path}'"
+                        ) from flock_exc
+                    raise
+
+                try:
+                    path_st = os.lstat(str(lock_path))
+                except OSError as stat_exc:
+                    if stat_exc.errno == errno.ENOENT:
+                        os.close(fd)
+                        fd = -1
+                        continue
+                    raise
+                if stat.S_ISLNK(path_st.st_mode):
+                    raise RuntimeError(
+                        f"PRIVATE_FILE_SYMLINK_FORBIDDEN (uploadLock): '{lock_path}' must not be a symlink"
+                    )
+                if path_st.st_dev != st_fd.st_dev or path_st.st_ino != st_fd.st_ino:
+                    os.close(fd)
+                    fd = -1
+                    continue
+
+                locked_stat = st_fd
+                break
+            except Exception:
+                if fd >= 0:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
+                    fd = -1
+                raise
+
+        if fd < 0 or locked_stat is None:
+            raise RuntimeError(f"UPLOAD_LOCK_HELD: Failed to acquire inode-verified lock '{lock_path}'")
+
+        try:
+            child_held, child_meta = self._probe_child_lock_held(child_lock_path)
+            if child_held:
+                child_pid = child_meta.get("pid") or "unknown"
+                child_label = str(child_meta.get("label") or "child-upload")
+                raise RuntimeError(
+                    f"UPLOAD_LOCK_HELD: Active child upload process (pid={child_pid}, label={child_label}) still holds '{child_lock_path}'"
+                )
+
+            token = secrets.token_hex(16)
+            payload = (
+                json.dumps(
+                    {
+                        "pid": os.getpid(),
+                        "token": token,
+                        "label": label,
+                        "ino": int(locked_stat.st_ino),
+                        "dev": int(locked_stat.st_dev),
+                        "startedAtMs": int(time.time() * 1000),
+                    }
+                )
+                + "\n"
+            ).encode("utf-8")
+            os.ftruncate(fd, 0)
+            os.pwrite(fd, payload, 0)
+            os.fchmod(fd, 0o600)
+        except Exception:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            raise
+
+        lock_env = {
+            "TELEPORT_UPLOAD_LOCK_OWNER_PID": str(os.getpid()),
+            "TELEPORT_UPLOAD_LOCK_TOKEN": token,
+            "TELEPORT_UPLOAD_LOCK_PATH": str(lock_path),
+            "TELEPORT_UPLOAD_LOCK_INO": str(int(locked_stat.st_ino)),
+            "TELEPORT_UPLOAD_LOCK_DEV": str(int(locked_stat.st_dev)),
+        }
+        try:
+            yield lock_env
+        finally:
+            try:
+                cur_st = os.lstat(str(lock_path))
+                if (
+                    not stat.S_ISLNK(cur_st.st_mode)
+                    and stat.S_ISREG(cur_st.st_mode)
+                    and cur_st.st_dev == locked_stat.st_dev
+                    and cur_st.st_ino == locked_stat.st_ino
+                ):
+                    os.unlink(str(lock_path))
+            except OSError:
+                pass
+            try:
+                os.close(fd)
+            except OSError:
+                pass
 
     def _format_eta_seconds(self, seconds: float) -> str:
         sec = max(1, int(round(seconds)))
@@ -675,41 +882,47 @@ class ImportR2Mixin:
         chunks_dir = Path(self.chunks_dir_row.get_text().strip())
 
         def task() -> Tuple[bool, str]:
-            self._set_status("Leere alte Katalog-Einträge (Nutzer & Schlüssel bleiben erhalten)…", 0.2)
-            new_epoch = f"ep_{time.strftime('%Y_%m_%d')}_{secrets.token_hex(3)}"
-            sql = (
-                "DELETE FROM media_catalog; "
-                "DELETE FROM media_sources; "
-                f"UPDATE system_meta SET db_epoch_id = '{new_epoch}', catalog_revision_id = 0, "
-                "updated_at = (CAST(strftime('%s','now') AS INTEGER) * 1000) WHERE id = 1;"
-            )
-            rc, out = self._exec_sync_host(
-                ["npx", "-y", "wrangler", "d1", "execute", db_name, "--remote", "--command", sql],
-                repo_dir,
-            )
-            if rc != 0:
-                return False, translate_teleport_cli_error(out, "Katalog-Reset in D1 fehlgeschlagen — siehe Details.")
-            # Clean orphaned active_stream_chunks (best-effort so older schemas without the table still succeed)
-            rc_c, out_c = self._exec_quiet_host(
-                ["npx", "-y", "wrangler", "d1", "execute", db_name, "--remote", "--command", "DELETE FROM active_stream_chunks;"],
-                repo_dir,
-                timeout=25,
-            )
-            if rc_c != 0 and "no such table" not in (out_c or "").lower():
-                self.append_log(f"Hinweis: active_stream_chunks konnte nicht geleert werden: {(out_c or '')[:160]}")
-            # Clear local delta state & old checkpoints so master DB uploads cleanly from revision 1
-            for p in (
-                state_target,
-                chunks_dir / "upload-checkpoint.json",
-                chunks_dir / "pending-import-state.json",
-                chunks_dir / "studio-upload-source.json",
-            ):
-                try:
-                    if p.is_file():
-                        p.unlink()
-                except OSError:
-                    pass
-            return True, f"Katalog sauber geleert (neue Epoche {new_epoch}) — starte Upload deiner Master-DB!"
+            try:
+                with self._acquire_upload_lock(chunks_dir, "setup-studio-clean-reset"):
+                    self._set_status("Leere alte Katalog-Einträge (Nutzer & Schlüssel bleiben erhalten)…", 0.2)
+                    new_epoch = f"ep_{time.strftime('%Y_%m_%d')}_{secrets.token_hex(3)}"
+                    sql = (
+                        "DELETE FROM media_catalog; "
+                        "DELETE FROM media_sources; "
+                        f"UPDATE system_meta SET db_epoch_id = '{new_epoch}', catalog_revision_id = 0, "
+                        "updated_at = (CAST(strftime('%s','now') AS INTEGER) * 1000) WHERE id = 1;"
+                    )
+                    rc, out = self._exec_sync_host(
+                        ["npx", "-y", "wrangler", "d1", "execute", db_name, "--remote", "--command", sql],
+                        repo_dir,
+                    )
+                    if rc != 0:
+                        return False, translate_teleport_cli_error(out, "Katalog-Reset in D1 fehlgeschlagen — siehe Details.")
+                    # Clean orphaned active_stream_chunks (best-effort so older schemas without the table still succeed)
+                    rc_c, out_c = self._exec_quiet_host(
+                        ["npx", "-y", "wrangler", "d1", "execute", db_name, "--remote", "--command", "DELETE FROM active_stream_chunks;"],
+                        repo_dir,
+                        timeout=25,
+                    )
+                    if rc_c != 0 and "no such table" not in (out_c or "").lower():
+                        self.append_log(f"Hinweis: active_stream_chunks konnte nicht geleert werden: {(out_c or '')[:160]}")
+                    # Clear local delta state & old checkpoints so master DB uploads cleanly from revision 1
+                    for p in (
+                        state_target,
+                        chunks_dir / "upload-checkpoint.json",
+                        chunks_dir / "pending-import-state.json",
+                        chunks_dir / "studio-upload-source.json",
+                    ):
+                        try:
+                            if p.is_file():
+                                p.unlink()
+                        except OSError:
+                            pass
+                    return True, f"Katalog sauber geleert (neue Epoche {new_epoch}) — starte Upload deiner Master-DB!"
+            except RuntimeError as lock_exc:
+                return False, translate_teleport_cli_error(
+                    str(lock_exc), "Ein anderer Katalog-Upload läuft bereits — bitte kurz warten."
+                )
 
         def _after_reset(ok: bool, _msg: str) -> None:
             if not ok:
@@ -1258,167 +1471,176 @@ class ImportR2Mixin:
         chunks_dir_path = Path(chunks_dir)
 
         def _start_upload_job(discard_existing_checkpoint: bool = False) -> None:
-            if discard_existing_checkpoint:
-                for p in (
-                    chunks_dir_path / "upload-checkpoint.json",
-                    chunks_dir_path / "pending-import-state.json",
-                    chunks_dir_path / "studio-upload-source.json",
-                ):
-                    try:
-                        if p.is_file():
-                            p.unlink()
-                    except OSError:
-                        pass
-
             def task() -> Tuple[bool, str]:
-                self._ensure_import_dir_0700(chunks_dir_path)
-                if backup_dir:
-                    self._ensure_import_dir_0700(Path(backup_dir))
-                pending_state = chunks_dir_path / "pending-import-state.json"
-                state_target = Path(enc_opts["state_file"])
-                existing_ckpt = chunks_dir_path / "upload-checkpoint.json"
-                existing_manifest = chunks_dir_path / "manifest.json"
-                source_meta = chunks_dir_path / "studio-upload-source.json"
+                try:
+                    with self._acquire_upload_lock(chunks_dir_path, "setup-studio-upload") as lock_env:
+                        if discard_existing_checkpoint:
+                            for p in (
+                                chunks_dir_path / "upload-checkpoint.json",
+                                chunks_dir_path / "pending-import-state.json",
+                                chunks_dir_path / "studio-upload-source.json",
+                            ):
+                                try:
+                                    if p.is_file():
+                                        p.unlink()
+                                except OSError:
+                                    pass
+                        if backup_dir:
+                            self._ensure_import_dir_0700(Path(backup_dir))
+                        pending_state = chunks_dir_path / "pending-import-state.json"
+                        state_target = Path(enc_opts["state_file"])
+                        existing_ckpt = chunks_dir_path / "upload-checkpoint.json"
+                        existing_manifest = chunks_dir_path / "manifest.json"
+                        source_meta = chunks_dir_path / "studio-upload-source.json"
 
-                # Resume interrupted upload directly without re-encrypting 140k+ rows
-                if (not discard_existing_checkpoint) and existing_ckpt.is_file() and existing_manifest.is_file():
-                    self.append_log("Unterbrochener Upload gefunden — setze Upload fort…")
-                else:
-                    self._set_status("1/3: Hole aktuellen Stand aus der Cloud…", 0.05)
-                    start_rev, kv = self._fetch_d1_head_sync(
-                        repo_dir, db_name, enc_opts["fallback_rev"], enc_opts["fallback_kv"]
-                    )
+                        # Resume interrupted upload directly without re-encrypting 140k+ rows
+                        if (not discard_existing_checkpoint) and existing_ckpt.is_file() and existing_manifest.is_file():
+                            self.append_log("Unterbrochener Upload gefunden — setze Upload fort…")
+                        else:
+                            self._set_status("1/3: Hole aktuellen Stand aus der Cloud…", 0.05)
+                            start_rev, kv = self._fetch_d1_head_sync(
+                                repo_dir, db_name, enc_opts["fallback_rev"], enc_opts["fallback_kv"]
+                            )
 
-                    self._set_status("2/3: Verschlüssele neue Einträge lokal…", 0.15)
-                    enc_argv = self._build_encrypt_argv(False, start_rev, kv, enc_opts)
-                    if enc_opts["delta_mode"]:
-                        enc_argv.extend(["--pending-state-out", str(pending_state)])
-                    rc_e, out_e = self._exec_sync_host(enc_argv, repo_dir)
-                    if rc_e != 0:
-                        return False, translate_teleport_cli_error(out_e, "Lokale Verschlüsselung fehlgeschlagen.")
+                            self._set_status("2/3: Verschlüssele neue Einträge lokal…", 0.15)
+                            enc_argv = self._build_encrypt_argv(False, start_rev, kv, enc_opts)
+                            if enc_opts["delta_mode"]:
+                                enc_argv.extend(["--pending-state-out", str(pending_state)])
+                            rc_e, out_e = self._exec_sync_host(enc_argv, repo_dir)
+                            if rc_e != 0:
+                                return False, translate_teleport_cli_error(out_e, "Lokale Verschlüsselung fehlgeschlagen.")
 
-                    self._chmod_import_file_0600(pending_state)
-                    self._chmod_import_file_0600(existing_manifest)
-                    try:
-                        summary = extract_json_object_from_output(out_e)["summary"]
-                        if int(summary.get("chunkCount", 0)) == 0:
-                            return True, "Alles schon aktuell — keine neuen Einträge hochzuladen!"
-                    except Exception:
-                        pass
-                    self._write_upload_source_meta(chunks_dir_path, input_file, db_name)
-
-                self._set_status("3/3: Lade verschlüsselt zu Cloudflare hoch…", 0.25)
-                upload_argv = [
-                    "npx", "tsx", "scripts/upload-d1-bulk.ts",
-                    "--db", db_name,
-                    "--chunks-dir", chunks_dir,
-                    "--backup-dir", backup_dir,
-                ]
-                if use_quota_guard:
-                    upload_argv.extend(["--max-daily-writes", "85000"])
-
-                up_metrics: Dict[str, Any] = {"t0": None, "start_cur": None}
-
-                def _handle_upload_line(line: str) -> None:
-                    if not line.startswith("PROGRESS_JSON:"):
-                        return
-                    try:
-                        ev = json.loads(line[len("PROGRESS_JSON:") :])
-                        cur = int(ev.get("current") or 0)
-                        tot = int(ev.get("total") or 0)
-                        pct = max(0.0, min(1.0, float(ev.get("percent", 0)) / 100.0))
-                        msg = str(ev.get("message") or "Lade hoch…")
-                        if tot > 0 and cur > 0:
-                            now_m = time.monotonic()
-                            if up_metrics["t0"] is None:
-                                up_metrics["t0"] = now_m
-                                up_metrics["start_cur"] = max(0, cur - 1)
-                            done_since = max(1, cur - int(up_metrics["start_cur"]))
-                            elapsed = max(0.3, now_m - float(up_metrics["t0"]))
-                            rate_cpm = (done_since / elapsed) * 60.0
-                            if cur < tot:
-                                rem_sec = ((tot - cur) / float(done_since)) * elapsed
-                                eta_txt = self._format_eta_seconds(rem_sec)
-                                self._set_status(
-                                    f"3/3: {msg} ({int(pct * 100)}%) · {rate_cpm:.1f} Pak./Min. · ETA {eta_txt}",
-                                    pct,
-                                )
-                            else:
-                                self._set_status(
-                                    f"3/3: {msg} ({int(pct * 100)}%) · {rate_cpm:.1f} Pak./Min.",
-                                    pct,
-                                )
-                    except Exception:
-                        pass
-
-                rc_u, out_u = self._exec_sync_host(upload_argv, repo_dir, on_line=_handle_upload_line)
-                self._chmod_import_file_0600(existing_ckpt)
-                if rc_u == 42:
-                    resume_ms = 0
-                    rem_chunks = 1
-                    reason = "D1_QUOTA_7500"
-                    try:
-                        j_obj = extract_json_object_from_output(out_u)
-                        resume_ms = int(j_obj.get("resumeAfterMs", 0))
-                        rem_chunks = int(j_obj.get("remainingChunks", 1))
-                        reason = str(j_obj.get("pauseReason", reason))
-                    except Exception:
-                        pass
-                    GLib.idle_add(self._schedule_upload_resume_timer, resume_ms, rem_chunks, reason)
-                    return True, f"Upload sicher pausiert ({rem_chunks} Pakete offen) — Auto-Timer für 01:05 Uhr MEZ / 02:05 Uhr MESZ gesetzt!"
-                if rc_u != 0:
-                    return False, translate_teleport_cli_error(
-                        out_u, "Upload unterbrochen — einfach erneut klicken zum Fortsetzen."
-                    )
-
-                # Promote pending delta state ONLY when delta_mode was active and remote D1 upload succeeded!
-                # Cross-device safe (/tmp tmpfs -> /home): mkstemp (0600) in target dir, then atomic os.replace!
-                if enc_opts["delta_mode"] and pending_state.is_file() and not pending_state.is_symlink():
-                    self._ensure_import_dir_0700(state_target.parent)
-                    data = pending_state.read_bytes()
-                    fd, tmp_target = tempfile.mkstemp(prefix=f".{state_target.name}.tmp.", dir=str(state_target.parent))
-                    try:
-                        os.fchmod(fd, 0o600)
-                        with os.fdopen(fd, "wb") as fh:
-                            fd = -1
-                            fh.write(data)
-                        os.replace(tmp_target, str(state_target))
-                        self._chmod_import_file_0600(state_target)
-                    except Exception:
-                        if fd >= 0:
+                            self._chmod_import_file_0600(pending_state)
+                            self._chmod_import_file_0600(existing_manifest)
                             try:
-                                os.close(fd)
+                                summary = extract_json_object_from_output(out_e)["summary"]
+                                if int(summary.get("chunkCount", 0)) == 0:
+                                    return True, "Alles schon aktuell — keine neuen Einträge hochzuladen!"
+                            except Exception:
+                                pass
+                            self._write_upload_source_meta(chunks_dir_path, input_file, db_name)
+
+                        self._set_status("3/3: Lade verschlüsselt zu Cloudflare hoch…", 0.25)
+                        upload_argv = [
+                            "npx", "tsx", "scripts/upload-d1-bulk.ts",
+                            "--db", db_name,
+                            "--chunks-dir", chunks_dir,
+                            "--backup-dir", backup_dir,
+                        ]
+                        if use_quota_guard:
+                            upload_argv.extend(["--max-daily-writes", "85000"])
+
+                        up_metrics: Dict[str, Any] = {"t0": None, "start_cur": None}
+
+                        def _handle_upload_line(line: str) -> None:
+                            if not line.startswith("PROGRESS_JSON:"):
+                                return
+                            try:
+                                ev = json.loads(line[len("PROGRESS_JSON:") :])
+                                cur = int(ev.get("current") or 0)
+                                tot = int(ev.get("total") or 0)
+                                pct = max(0.0, min(1.0, float(ev.get("percent", 0)) / 100.0))
+                                msg = str(ev.get("message") or "Lade hoch…")
+                                if tot > 0 and cur > 0:
+                                    now_m = time.monotonic()
+                                    if up_metrics["t0"] is None:
+                                        up_metrics["t0"] = now_m
+                                        up_metrics["start_cur"] = max(0, cur - 1)
+                                    done_since = max(1, cur - int(up_metrics["start_cur"]))
+                                    elapsed = max(0.3, now_m - float(up_metrics["t0"]))
+                                    rate_cpm = (done_since / elapsed) * 60.0
+                                    if cur < tot:
+                                        rem_sec = ((tot - cur) / float(done_since)) * elapsed
+                                        eta_txt = self._format_eta_seconds(rem_sec)
+                                        self._set_status(
+                                            f"3/3: {msg} ({int(pct * 100)}%) · {rate_cpm:.1f} Pak./Min. · ETA {eta_txt}",
+                                            pct,
+                                        )
+                                    else:
+                                        self._set_status(
+                                            f"3/3: {msg} ({int(pct * 100)}%) · {rate_cpm:.1f} Pak./Min.",
+                                            pct,
+                                        )
+                            except Exception:
+                                pass
+
+                        rc_u, out_u = self._exec_sync_host(
+                            upload_argv,
+                            repo_dir,
+                            extra_env=lock_env,
+                            on_line=_handle_upload_line,
+                        )
+                        self._chmod_import_file_0600(existing_ckpt)
+                        if rc_u == 42:
+                            resume_ms = 0
+                            rem_chunks = 1
+                            reason = "D1_QUOTA_7500"
+                            try:
+                                j_obj = extract_json_object_from_output(out_u)
+                                resume_ms = int(j_obj.get("resumeAfterMs", 0))
+                                rem_chunks = int(j_obj.get("remainingChunks", 1))
+                                reason = str(j_obj.get("pauseReason", reason))
+                            except Exception:
+                                pass
+                            GLib.idle_add(self._schedule_upload_resume_timer, resume_ms, rem_chunks, reason)
+                            return True, f"Upload sicher pausiert ({rem_chunks} Pakete offen) — Auto-Timer für 01:05 Uhr MEZ / 02:05 Uhr MESZ gesetzt!"
+                        if rc_u != 0:
+                            return False, translate_teleport_cli_error(
+                                out_u, "Upload unterbrochen — einfach erneut klicken zum Fortsetzen."
+                            )
+
+                        # Promote pending delta state ONLY when delta_mode was active and remote D1 upload succeeded!
+                        # Cross-device safe (/tmp tmpfs -> /home): mkstemp (0600) in target dir, then atomic os.replace!
+                        if enc_opts["delta_mode"] and pending_state.is_file() and not pending_state.is_symlink():
+                            self._ensure_import_dir_0700(state_target.parent)
+                            data = pending_state.read_bytes()
+                            fd, tmp_target = tempfile.mkstemp(prefix=f".{state_target.name}.tmp.", dir=str(state_target.parent))
+                            try:
+                                os.fchmod(fd, 0o600)
+                                with os.fdopen(fd, "wb") as fh:
+                                    fd = -1
+                                    fh.write(data)
+                                os.replace(tmp_target, str(state_target))
+                                self._chmod_import_file_0600(state_target)
+                            except Exception:
+                                if fd >= 0:
+                                    try:
+                                        os.close(fd)
+                                    except OSError:
+                                        pass
+                                try:
+                                    os.unlink(tmp_target)
+                                except OSError:
+                                    pass
+                                raise
+                            try:
+                                pending_state.unlink()
                             except OSError:
                                 pass
-                        try:
-                            os.unlink(tmp_target)
-                        except OSError:
-                            pass
-                        raise
-                    try:
-                        pending_state.unlink()
-                    except OSError:
-                        pass
-                for stale_f in (existing_ckpt, source_meta):
-                    try:
-                        if stale_f.is_file():
-                            stale_f.unlink()
-                    except OSError:
-                        pass
-                stats = self._fetch_d1_live_overview_quiet(repo_dir, db_name)
-                if stats.get("status") == "ok":
-                    self._last_d1_stats = stats
+                        for stale_f in (existing_ckpt, source_meta):
+                            try:
+                                if stale_f.is_file():
+                                    stale_f.unlink()
+                            except OSError:
+                                pass
+                        stats = self._fetch_d1_live_overview_quiet(repo_dir, db_name)
+                        if stats.get("status") == "ok":
+                            self._last_d1_stats = stats
 
-                def _post_upload_ui() -> bool:
-                    if stats.get("status") == "ok" and hasattr(self, "_apply_d1_stats_to_admin_rows"):
-                        self._apply_d1_stats_to_admin_rows(stats)
-                    if hasattr(self, "_refresh_start_live_ampel"):
-                        self._refresh_start_live_ampel()
-                    self._trigger_silent_vault_sync_check(False, True)
-                    return False
+                        def _post_upload_ui() -> bool:
+                            if stats.get("status") == "ok" and hasattr(self, "_apply_d1_stats_to_admin_rows"):
+                                self._apply_d1_stats_to_admin_rows(stats)
+                            if hasattr(self, "_refresh_start_live_ampel"):
+                                self._refresh_start_live_ampel()
+                            self._trigger_silent_vault_sync_check(False, True)
+                            return False
 
-                GLib.idle_add(_post_upload_ui)
-                return True, "Alle neuen Filme & Serien sicher verschlüsselt hochgeladen!"
+                        GLib.idle_add(_post_upload_ui)
+                        return True, "Alle neuen Filme & Serien sicher verschlüsselt hochgeladen!"
+                except RuntimeError as lock_exc:
+                    return False, translate_teleport_cli_error(
+                        str(lock_exc), "Ein anderer Katalog-Upload läuft bereits — bitte kurz warten."
+                    )
 
             self._run_background("Verschlüsseln & Hochladen", task)
 

@@ -2851,6 +2851,7 @@
         const merged = { ...defaults, ...fromServer, ...local };
         const serverToken = typeof fromServer.customBotToken === "string" ? fromServer.customBotToken.trim() : "";
         merged.customBotToken = _tpCachedCustomBotTokenPlain || serverToken || "";
+        merged.hasCustomBotToken = Boolean(merged.customBotToken || fromServer.hasCustomBotToken || fromServer.customBotId);
         // Server-side topicMap ist autoritativ (wird bei Auto-Erstellung im Worker aktualisiert)
         if (fromServer.topicMap && typeof fromServer.topicMap === "object" && Object.keys(fromServer.topicMap).length > 0) {
           merged.topicMap = fromServer.topicMap;
@@ -2896,10 +2897,16 @@
             deliveryPrefsSyncTimer = null;
             if (window._tpLastWorkerOffline) return;
             const latestPrefs = getDeliveryPreferencesClient();
+            const syncPayload = { ...latestPrefs };
+            if (!hasExplicitToken && !String(syncPayload.customBotToken || "").trim()) {
+              delete syncPayload.customBotToken;
+            } else if (hasExplicitToken && !String(syncPayload.customBotToken || "").trim()) {
+              syncPayload.clearCustomBotToken = true;
+            }
             apiFetchJson(API_BASE + "/settings", {
               method: "POST",
               headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({ chatId, action: "save_delivery_config", deliveryConfig: latestPrefs })
+              body: JSON.stringify({ chatId, action: "save_delivery_config", deliveryConfig: syncPayload })
             }).catch(() => {});
           };
           const delay = Number(debounceMs) || 0;
@@ -2926,7 +2933,7 @@
       function buildModalDeliveryTargetChipHtml() {
         const prefs = getDeliveryPreferencesClient();
         const mode = prefs.targetMode || "dm";
-        const needsConfig = (mode === "group" && !prefs.targetGroupChatId) || (mode === "custom_bot" && !prefs.customBotToken);
+        const needsConfig = (mode === "group" && !prefs.targetGroupChatId) || (mode === "custom_bot" && !prefs.customBotToken && !prefs.hasCustomBotToken);
         const isOpen = Boolean(modalDeliveryConfigExpanded);
         const shortLabel = mode === "group"
           ? "Gruppe"

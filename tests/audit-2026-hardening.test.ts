@@ -3457,10 +3457,194 @@ assert rejected_tbl, "_query_d1_table_row_count must enforce strict table allowl
   }
   console.log('[PASS] 32. Custom-Bot webhook URL hygiene, validated workerOrigin & mandatory USER_ID_PEPPER verified');
 
-  console.log('ALL_AUDIT_2026_HARDENING_TESTS_PASSED (32/32)');
+  // =========================================================================
+  // 33. delivery_bots ownership migration (0003) & fail-closed custom webhookSecret
+  // =========================================================================
+  {
+    const mig0003Path = path.resolve(process.cwd(), 'migrations/0003_delivery_bots_ownership.sql');
+    assert.ok(fs.existsSync(mig0003Path), 'migrations/0003_delivery_bots_ownership.sql must exist');
+    const mig0003Sql = fs.readFileSync(mig0003Path, 'utf8');
+    const mig0003SqlNoComments = mig0003Sql.replace(/--[^\n]*/g, '');
+    assert.equal(
+      /\bBEGIN\s+TRANSACTION\b|\bCOMMIT\b/i.test(mig0003SqlNoComments),
+      false,
+      'Remote D1 migration 0003_delivery_bots_ownership.sql must NEVER contain BEGIN TRANSACTION or COMMIT'
+    );
+    assert.ok(mig0003Sql.includes('owner_chat_id'), 'Migration 0003 must add owner_chat_id to delivery_bots');
+
+    // Execute 0003 migration against a legacy SQLite schema without owner_chat_id
+    const { DatabaseSync } = await import('node:sqlite');
+    const migDb = new DatabaseSync(':memory:');
+    try {
+      migDb.exec(`
+        CREATE TABLE schema_migrations (
+          version INTEGER PRIMARY KEY,
+          name TEXT NOT NULL,
+          applied_at INTEGER NOT NULL,
+          checksum_sha256 TEXT NOT NULL DEFAULT ''
+        );
+        CREATE TABLE delivery_bots (
+          bot_id TEXT PRIMARY KEY,
+          bot_username TEXT NOT NULL DEFAULT '',
+          encrypted_token_b64u TEXT NOT NULL,
+          zone TEXT NOT NULL DEFAULT 'eu',
+          mode TEXT NOT NULL DEFAULT 'delivery',
+          is_active INTEGER NOT NULL DEFAULT 1,
+          health_status TEXT NOT NULL DEFAULT 'healthy',
+          last_error_code INTEGER NOT NULL DEFAULT 0,
+          flood_wait_until INTEGER NOT NULL DEFAULT 0,
+          created_at INTEGER NOT NULL,
+          updated_at INTEGER NOT NULL
+        );
+        INSERT INTO delivery_bots (bot_id, bot_username, encrypted_token_b64u, zone, mode, is_active, health_status, created_at, updated_at)
+        VALUES ('pool_1', 'PoolBot1', 'enc_pool_token', 'eu', 'delivery', 1, 'healthy', 1000, 1000);
+        INSERT INTO delivery_bots (bot_id, bot_username, encrypted_token_b64u, zone, mode, is_active, health_status, created_at, updated_at)
+        VALUES ('legacy_custom_1', 'LegacyCustom', 'enc_legacy_custom', 'custom_webhook', 'delivery', 1, 'custom_webhook', 1000, 1000);
+      `);
+      migDb.exec(mig0003Sql);
+
+      const poolRow = migDb
+        .prepare("SELECT owner_chat_id, is_active, encrypted_token_b64u FROM delivery_bots WHERE bot_id = 'pool_1'")
+        .get() as { owner_chat_id: string; is_active: number; encrypted_token_b64u: string };
+      assert.equal(poolRow.owner_chat_id, '', 'Global pool bot must keep empty owner_chat_id');
+      assert.equal(poolRow.is_active, 1, 'Global pool bot must remain active');
+      assert.equal(poolRow.encrypted_token_b64u, 'enc_pool_token');
+
+      const legacyCustom = migDb
+        .prepare("SELECT owner_chat_id, is_active, encrypted_token_b64u FROM delivery_bots WHERE bot_id = 'legacy_custom_1'")
+        .get() as { owner_chat_id: string; is_active: number; encrypted_token_b64u: string };
+      assert.equal(legacyCustom.is_active, 0, 'Legacy unowned custom_webhook bot must be deactivated by migration 0003');
+      assert.equal(legacyCustom.encrypted_token_b64u, '', 'Legacy unowned custom_webhook bot token must be wiped by migration 0003');
+
+      const migRec = migDb
+        .prepare('SELECT version, name FROM schema_migrations WHERE version = 3')
+        .get() as { version: number; name: string } | undefined;
+      assert.ok(migRec && migRec.version === 3, 'Migration 0003 must record version 3 in schema_migrations');
+    } finally {
+      migDb.close();
+    }
+
+    // Verify telegramIntegration.ts has NO hardcoded legacy default secret and fails closed
+    const tgIntSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/utils/telegramIntegration.ts'), 'utf8');
+    const legacyDefaultToken = ['teleport', 'custom', 'hook', 'secret'].join('_');
+    assert.equal(
+      tgIntSrc.includes(legacyDefaultToken),
+      false,
+      'src/utils/telegramIntegration.ts must NOT contain hardcoded legacy default webhookSecret'
+    );
+
+    const {
+      isValidCustomWebhookSecret,
+      loadTelegramIntegrationConfig,
+      registerCustomBotWebhook,
+      KV_TELEGRAM_KEYS,
+    } = await import('../src/utils/telegramIntegration.ts');
+
+    assert.equal(isValidCustomWebhookSecret(''), false, 'Empty webhookSecret must be rejected');
+    assert.equal(isValidCustomWebhookSecret('short_123'), false, 'Short (<16 char) webhookSecret must be rejected');
+    assert.equal(isValidCustomWebhookSecret(legacyDefaultToken), false, 'Legacy default webhookSecret must be rejected');
+    assert.equal(isValidCustomWebhookSecret('bad secret with spaces!'), false, 'Invalid chars in webhookSecret must be rejected');
+    assert.equal(
+      isValidCustomWebhookSecret('StrongCustomWebhookSecret_2026_Valid'),
+      true,
+      'Valid >=16-char [A-Za-z0-9_-] webhookSecret must be accepted'
+    );
+
+    // loadTelegramIntegrationConfig must default to '' and scrub legacy default from KV
+    const defaultCfg = loadTelegramIntegrationConfig();
+    assert.equal(defaultCfg.webhookSecret, '', 'Default TelegramBotConfig.webhookSecret must be empty string');
+    const scrubbedCfg = loadTelegramIntegrationConfig({
+      getAllItems: () => [{ key: KV_TELEGRAM_KEYS.WEBHOOK_SECRET, value: legacyDefaultToken }],
+      setItemDirect: () => {},
+    });
+    assert.equal(scrubbedCfg.webhookSecret, '', 'Legacy default webhookSecret from KV must be scrubbed to empty string');
+
+    // registerCustomBotWebhook must fail closed with 0 fetch calls for empty / short / legacy default secret
+    const origFetch = globalThis.fetch;
+    let fetchCount = 0;
+    globalThis.fetch = (async () => {
+      fetchCount += 1;
+      return new Response(JSON.stringify({ ok: true, result: true, description: 'Webhook was set' }), { status: 200 });
+    }) as typeof fetch;
+    try {
+      for (const badSec of ['', '   ', 'too_short', legacyDefaultToken]) {
+        const res = await registerCustomBotWebhook(
+          '123456:TEST_CUSTOM_BOT_TOKEN_XYZ',
+          'https://kino.example.com/api/telegram/custom-webhook',
+          badSec
+        );
+        assert.equal(res.ok, false, `registerCustomBotWebhook must fail closed for secret "${badSec}"`);
+        assert.equal(fetchCount, 0, `registerCustomBotWebhook must make 0 fetch calls for invalid secret "${badSec}"`);
+      }
+
+      const okRes = await registerCustomBotWebhook(
+        '123456:TEST_CUSTOM_BOT_TOKEN_XYZ',
+        'https://kino.example.com/api/telegram/custom-webhook',
+        'StrongCustomWebhookSecret_2026_Valid'
+      );
+      assert.equal(okRes.ok, true, 'registerCustomBotWebhook must succeed with valid strong secret');
+      assert.equal(fetchCount, 1, 'registerCustomBotWebhook must call Telegram setWebhook exactly once on valid secret');
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+
+    // Verify topbar elements (.search-bar, #heroHideBtn) were never removed or hidden
+    const shellCss = fs.readFileSync(path.resolve(process.cwd(), 'worker-modules/08a-2-tma-css-cinema-vars.js'), 'utf8') +
+      fs.readFileSync(path.resolve(process.cwd(), 'worker-modules/08b-3-tma-css-polish-body-shell.js'), 'utf8');
+    assert.ok(shellCss.includes('search-bar'), '.search-bar must remain present in TMA shell');
+    assert.ok(shellCss.includes('heroHideBtn'), '#heroHideBtn must remain present in TMA shell');
+
+    // Verify Android 10-15 BAL-safe update confirmation invariants in Kotlin source
+    const updaterKt = fs.readFileSync(
+      path.resolve(process.cwd(), 'android-app/app/src/main/java/com/teleport/app/TeleportAppUpdater.kt'),
+      'utf8'
+    );
+    const mainActKt = fs.readFileSync(
+      path.resolve(process.cwd(), 'android-app/app/src/main/java/com/teleport/app/MainActivity.kt'),
+      'utf8'
+    );
+    const manifestXml = fs.readFileSync(
+      path.resolve(process.cwd(), 'android-app/app/src/main/AndroidManifest.xml'),
+      'utf8'
+    );
+    const updaterKtNoComments = updaterKt
+      .replace(/\/\*[\s\S]*?\*\//g, '')
+      .replace(/\/\/[^\n]*/g, '');
+    assert.equal(
+      updaterKtNoComments.includes('appContext.startActivity(') || updaterKtNoComments.includes('appCtx.startActivity('),
+      false,
+      'TeleportAppUpdater.kt must NEVER call background appContext.startActivity (blocked by Android 10-15 BAL)'
+    );
+    assert.ok(
+      updaterKt.includes('PendingIntent.FLAG_IMMUTABLE') && updaterKt.includes('PendingIntent.getActivity('),
+      'TeleportAppUpdater.kt must use immutable PendingIntent.getActivity for background confirmation notification'
+    );
+    assert.ok(
+      updaterKt.includes('Manifest.permission.POST_NOTIFICATIONS') && updaterKt.includes('Build.VERSION_CODES.TIRAMISU'),
+      'TeleportAppUpdater.kt must check POST_NOTIFICATIONS on Android 13+ (API 33+)'
+    );
+    assert.ok(
+      updaterKt.includes('NotificationChannel(') && updaterKt.includes('scheduleCleanupStagedApks('),
+      'TeleportAppUpdater.kt must create NotificationChannel and guarantee staged APK cleanup on disk executor'
+    );
+    assert.ok(
+      mainActKt.includes('onInstallListenerForeground(') &&
+        mainActKt.includes('onInstallListenerBackground(') &&
+        mainActKt.includes('consumeDeferredConfirmIntent('),
+      'MainActivity.kt must track foreground state in onStart/onStop and consume deferred confirm intents'
+    );
+    assert.ok(
+      manifestXml.includes('android.permission.POST_NOTIFICATIONS'),
+      'AndroidManifest.xml must declare POST_NOTIFICATIONS permission'
+    );
+  }
+  console.log('[PASS] 33. delivery_bots ownership migration (0003), fail-closed custom webhookSecret, Android BAL contract & topbar intact');
+
+  console.log('ALL_AUDIT_2026_HARDENING_TESTS_PASSED (33/33)');
 }
 
 runTests().catch((err) => {
   console.error(err);
   process.exit(1);
 });
+

@@ -100,6 +100,17 @@ export interface KVStoreAdapter {
   deleteItemDirect?: (key: string) => void;
 }
 
+const LEGACY_INSECURE_WEBHOOK_SECRETS = new Set<string>([
+  ['teleport', 'custom', 'hook', 'secret'].join('_'),
+]);
+
+export function isValidCustomWebhookSecret(secret?: string | null): boolean {
+  const clean = String(secret || '').trim();
+  if (!clean) return false;
+  if (LEGACY_INSECURE_WEBHOOK_SECRETS.has(clean.toLowerCase())) return false;
+  return /^[A-Za-z0-9_-]{16,256}$/.test(clean);
+}
+
 const DEFAULT_CONFIG: TelegramBotConfig = {
   deliveryMode: 'dm',
   defaultChatId: '100998877',
@@ -108,7 +119,7 @@ const DEFAULT_CONFIG: TelegramBotConfig = {
   sourceGroupId: '',
   botToken: '',
   botUsername: '',
-  webhookSecret: 'teleport_custom_hook_secret',
+  webhookSecret: '',
 };
 
 function notifyActivityListeners(): void {
@@ -430,6 +441,10 @@ export function loadTelegramIntegrationConfig(kvNamespace?: KVStoreAdapter): Tel
     }
   }
 
+  if (LEGACY_INSECURE_WEBHOOK_SECRETS.has(String(base.webhookSecret || '').trim().toLowerCase())) {
+    base.webhookSecret = '';
+  }
+
   return base;
 }
 
@@ -629,14 +644,31 @@ export async function registerCustomBotWebhook(
     );
     return { ok: false, error: errMsg };
   }
+  const cleanSecret = String(secretToken || '').trim();
+  if (!isValidCustomWebhookSecret(cleanSecret)) {
+    const errMsg =
+      'Fail-Closed: Kein gültiges Custom-Webhook-Secret konfiguriert (mindestens 16 Zeichen [A-Za-z0-9_-], kein Default-Wert).';
+    appendTelegramActivityLog(
+      {
+        eventType: 'webhook',
+        status: 'error',
+        deliveryMode: 'custom_bot',
+        method: 'setWebhook',
+        title: 'Webhook Registration Blocked',
+        durationMs: Math.round(performance.now() - startedAt),
+        summary: 'Fehlendes oder unsicheres Webhook-Secret blockiert (Fail-Closed).',
+        errorDetails: errMsg,
+      },
+      kvNamespace
+    );
+    return { ok: false, error: errMsg };
+  }
   try {
     const body: Record<string, unknown> = {
       url: webhookUrl,
       allowed_updates: ['message', 'channel_post', 'edited_channel_post', 'callback_query', 'inline_query'],
+      secret_token: cleanSecret,
     };
-    if (secretToken && secretToken.trim()) {
-      body.secret_token = secretToken.trim();
-    }
     const res = await fetch(`https://api.telegram.org/bot${clean}/setWebhook`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },

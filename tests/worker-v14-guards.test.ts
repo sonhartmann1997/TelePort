@@ -257,6 +257,7 @@ async function main() {
   let forceAllBotsNoAdmin400 = false;
   let mockChatMemberHandler: ((chatId: string, userId: string) => { ok: boolean; result?: any; description?: string }) | null = null;
   let mockApkVersionHandler: ((url: string) => Response | Promise<Response>) | null = null;
+  let mockGetMeHandler: ((url: string) => Response | Promise<Response>) | null = null;
 
   const mockFetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     const urlStr = String(input);
@@ -267,6 +268,9 @@ async function main() {
       return await mockApkVersionHandler(urlStr);
     }
     if (urlStr.includes('/getMe')) {
+      if (mockGetMeHandler) {
+        return await mockGetMeHandler(urlStr);
+      }
       const botName = urlStr.includes('POOL_BOT_1')
         ? 'PoolBotOne'
         : urlStr.includes('CUSTOM_BOT_TEST')
@@ -6772,6 +6776,15 @@ async function main() {
       ['GET', '/api/tma/heal-cover?type=m&id=603'],
       ['POST', '/api/tma/custom-bot/verify', { botToken: '777777:CUSTOM_BOT_TEST_TOKEN_ABCDEF123456' }],
       ['GET', '/api/tma/activity-log'],
+      ['GET', '/api/tma/collections'],
+      ['GET', '/api/tma/collections?q=Matrix'],
+      ['GET', '/api/tma/collections?id=2344'],
+      ['GET', '/api/tma/universes'],
+      ['GET', '/api/tma/universes?id=mcu'],
+      ['GET', '/api/tma/translate?text=Hello&tl=de'],
+      ['POST', '/api/tma/translate', { text: 'Hello', tl: 'de' }],
+      ['GET', '/api/tma/episode-story?seriesId=1399&season=1&episode=1'],
+      ['POST', '/api/tma/episode-story', { seriesId: 1399, season: 1, episode: 1 }],
     ];
     for (const [m, p, b] of gpChecks) {
       const r = await callWorker(m, p, { headers: gpHdr20, body: b });
@@ -7127,6 +7140,291 @@ async function main() {
     }
 
     console.log('[PASS] 22. Custom-Bot Encrypted D1 Webhook (X-Telegram-Bot-Api-Secret-Token, NO ?botToken=) + zk_source_allowlist Fail-Closed');
+  }
+
+  // =========================================================================
+  // TEST 23: delivery_bots Ownership Isolation, Rotation/Clear Deactivation,
+  //          VIP+getMe+D1 Fail-Closed on save_delivery_config & Masked /api/tma/settings
+  // =========================================================================
+  {
+    const now23 = Date.now();
+    const ua23 = 'Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/126.0 Mobile';
+    const owner23Id = '900230001';
+    const nonVip23Id = '900230002';
+
+    const owner23Init = await buildSignedInitData(
+      AUTH_BOT_TOKEN,
+      { id: Number(owner23Id), first_name: 'OwnerVip23' },
+      Math.floor(now23 / 1000)
+    );
+    const owner23Uh = bytesToB64u(await hmacSha256Bytes(USER_ID_PEPPER, owner23Id));
+    sqlite.prepare(
+      "INSERT OR REPLACE INTO allowed_users (user_hash, role, status, is_vip, started_bots_mask, created_at, updated_at) VALUES (?, 'member', 'active', 1, 1, ?, ?)"
+    ).run(owner23Uh, now23, now23);
+    sqlite.prepare(
+      "INSERT OR REPLACE INTO users (telegram_id, tg_username, first_name, is_admin, is_vip, created_at, last_seen_at) VALUES (?, 'owner23', 'OwnerVip23', 0, 1, ?, ?)"
+    ).run(owner23Id, now23, now23);
+    const owner23Hdr = {
+      Origin: 'https://teleport.example.com',
+      'User-Agent': ua23,
+      'X-Telegram-Init-Data': owner23Init,
+    };
+
+    const nonVip23Init = await buildSignedInitData(
+      AUTH_BOT_TOKEN,
+      { id: Number(nonVip23Id), first_name: 'NormalMember23' },
+      Math.floor(now23 / 1000)
+    );
+    const nonVip23Uh = bytesToB64u(await hmacSha256Bytes(USER_ID_PEPPER, nonVip23Id));
+    sqlite.prepare(
+      "INSERT OR REPLACE INTO allowed_users (user_hash, role, status, is_vip, started_bots_mask, created_at, updated_at) VALUES (?, 'member', 'active', 0, 1, ?, ?)"
+    ).run(nonVip23Uh, now23, now23);
+    sqlite.prepare(
+      "INSERT OR REPLACE INTO users (telegram_id, tg_username, first_name, is_admin, is_vip, created_at, last_seen_at) VALUES (?, 'member23', 'NormalMember23', 0, 0, ?, ?)"
+    ).run(nonVip23Id, now23, now23);
+    const nonVip23Hdr = {
+      Origin: 'https://teleport.example.com',
+      'User-Agent': ua23,
+      'X-Telegram-Init-Data': nonVip23Init,
+    };
+
+    // 23a. Non-VIP user attempting save_delivery_config with customBotToken MUST be rejected with 403
+    const nonVipTok = '9230001:CUSTOM_BOT_TEST_NONVIP_TOKEN_AAA111';
+    const nonVipSave = await callWorker('POST', '/api/tma/settings', {
+      ip: '198.51.100.252',
+      headers: nonVip23Hdr,
+      body: {
+        action: 'save_delivery_config',
+        deliveryConfig: { targetMode: 'dm', customBotToken: nonVipTok },
+      },
+    });
+    assert.equal(nonVipSave.status, 403, `Non-VIP custom bot save must return 403 (got ${nonVipSave.status}: ${nonVipSave.text})`);
+    const nonVipDbRows = sqlite
+      .prepare('SELECT bot_id FROM delivery_bots WHERE owner_chat_id = ?')
+      .all(nonVip23Id) as Array<{ bot_id: string }>;
+    assert.equal(nonVipDbRows.length, 0, 'Non-VIP rejected save must never write to delivery_bots');
+
+    // 23b. VIP user submitting an invalid token (getMe fails) MUST get 400 INVALID_CUSTOM_BOT_TOKEN & no DB write
+    const badTok23 = '9230002:CUSTOM_BOT_TEST_INVALID_TOKEN_BBB222';
+    mockGetMeHandler = () =>
+      new Response(JSON.stringify({ ok: false, error_code: 401, description: 'Unauthorized' }), { status: 401 });
+    try {
+      const badTokRes = await callWorker('POST', '/api/tma/settings', {
+        ip: '198.51.100.252',
+        headers: owner23Hdr,
+        body: {
+          action: 'save_delivery_config',
+          deliveryConfig: { targetMode: 'dm', customBotToken: badTok23 },
+        },
+      });
+      assert.equal(badTokRes.status, 400, `Invalid getMe token must return 400 (got ${badTokRes.status}: ${badTokRes.text})`);
+      assert.equal(badTokRes.json.code, 'INVALID_CUSTOM_BOT_TOKEN');
+      const badDbRows = sqlite
+        .prepare('SELECT bot_id FROM delivery_bots WHERE owner_chat_id = ?')
+        .all(owner23Id) as Array<{ bot_id: string }>;
+      assert.equal(badDbRows.length, 0, 'Unverified custom bot token must never be persisted to delivery_bots');
+    } finally {
+      mockGetMeHandler = null;
+    }
+
+    // 23c. Verify bot A via /api/tma/custom-bot/verify -> stored with owner_chat_id = owner23Id
+    const botTokA = '9230010:CUSTOM_BOT_TEST_OWNER23_BOT_A_111111';
+    const tgCallsBeforeA = telegramCalls.length;
+    const verifyA = await callWorker('POST', '/api/tma/custom-bot/verify', {
+      ip: '198.51.100.252',
+      headers: owner23Hdr,
+      body: { botToken: botTokA, registerWebhook: true },
+    });
+    assert.equal(verifyA.status, 200, `verifyA must succeed (got ${verifyA.status}: ${verifyA.text})`);
+    const setWhA = telegramCalls
+      .slice(tgCallsBeforeA)
+      .find((c) => c.url.includes(`bot${botTokA}/setWebhook`));
+    assert.ok(setWhA, 'verifyA must register webhook');
+    const secretA = String(setWhA!.body?.secret_token || '');
+    assert.ok(secretA.length >= 32, 'secretA must be strong');
+
+    const rowA = sqlite
+      .prepare('SELECT bot_id, owner_chat_id, is_active, encrypted_token_b64u FROM delivery_bots WHERE bot_id = ?')
+      .get(verifyA.json.opaqueBotId) as
+      | { bot_id: string; owner_chat_id: string; is_active: number; encrypted_token_b64u: string }
+      | undefined;
+    assert.ok(rowA, 'Bot A must exist in delivery_bots');
+    assert.equal(rowA!.owner_chat_id, owner23Id, 'delivery_bots.owner_chat_id must be bound to owner');
+    assert.equal(rowA!.is_active, 1);
+
+    // 23d. Rotate to bot B via save_delivery_config -> Bot A immediately deactivated (is_active=0, encrypted_token_b64u='') & old webhook returns 403!
+    const botTokB = '9230011:CUSTOM_BOT_TEST_OWNER23_BOT_B_222222';
+    const saveB = await callWorker('POST', '/api/tma/settings', {
+      ip: '198.51.100.252',
+      headers: owner23Hdr,
+      body: {
+        action: 'save_delivery_config',
+        deliveryConfig: { targetMode: 'dm', customBotToken: botTokB },
+      },
+    });
+    assert.equal(saveB.status, 200, `saveB must succeed (got ${saveB.status}: ${saveB.text})`);
+    // Response MUST mask customBotToken (never return plaintext!) and expose hasCustomBotToken: true
+    assert.equal(
+      saveB.json?.settings?.deliveryConfig?.customBotToken,
+      undefined,
+      'POST /api/tma/settings must NEVER return plaintext settings.deliveryConfig.customBotToken'
+    );
+    assert.equal(
+      saveB.json?.settings?.deliveryConfig?.hasCustomBotToken,
+      true,
+      'POST /api/tma/settings must return settings.deliveryConfig.hasCustomBotToken: true'
+    );
+    assert.equal(saveB.text.includes(botTokB), false, 'POST /api/tma/settings response body must not contain raw customBotToken');
+
+    const rowAAfterRotate = sqlite
+      .prepare('SELECT is_active, encrypted_token_b64u FROM delivery_bots WHERE bot_id = ?')
+      .get(verifyA.json.opaqueBotId) as { is_active: number; encrypted_token_b64u: string };
+    assert.equal(rowAAfterRotate.is_active, 0, 'Rotated-out custom bot A must immediately have is_active = 0');
+    assert.equal(rowAAfterRotate.encrypted_token_b64u, '', 'Rotated-out custom bot A must have encrypted_token_b64u wiped');
+
+    const oldWhAfterRotate = await callWorker('POST', '/api/telegram/custom-webhook', {
+      ip: '198.51.100.252',
+      headers: { 'X-Telegram-Bot-Api-Secret-Token': secretA },
+      body: { update_id: 23001 },
+    });
+    assert.equal(
+      oldWhAfterRotate.status,
+      403,
+      `Rotated-out custom bot webhook MUST be rejected with 403 (got ${oldWhAfterRotate.status}: ${oldWhAfterRotate.text})`
+    );
+
+    const activeOwner23Bots = sqlite
+      .prepare("SELECT bot_id, owner_chat_id, is_active FROM delivery_bots WHERE owner_chat_id = ? AND zone = 'custom_webhook' AND is_active = 1")
+      .all(owner23Id) as Array<{ bot_id: string; owner_chat_id: string; is_active: number }>;
+    assert.equal(activeOwner23Bots.length, 1, 'Exactly one active custom bot must exist per owner after rotation');
+
+    // 23e. GET /api/tma/settings MUST NOT leak plaintext customBotToken & returns hasCustomBotToken: true
+    const getSettings23 = await callWorker('GET', '/api/tma/settings', {
+      ip: '198.51.100.252',
+      headers: owner23Hdr,
+    });
+    assert.equal(getSettings23.status, 200);
+    assert.equal(
+      getSettings23.json?.settings?.deliveryConfig?.customBotToken,
+      undefined,
+      'GET /api/tma/settings must NEVER return plaintext settings.deliveryConfig.customBotToken'
+    );
+    assert.equal(
+      getSettings23.json?.settings?.deliveryConfig?.hasCustomBotToken,
+      true,
+      'GET /api/tma/settings must return settings.deliveryConfig.hasCustomBotToken: true'
+    );
+    assert.equal(getSettings23.text.includes(botTokB), false, 'GET /api/tma/settings body must never contain raw bot token');
+
+    // 23f. Saving unrelated delivery preferences (omitting customBotToken) MUST preserve active custom bot
+    const savePrefsOnly = await callWorker('POST', '/api/tma/settings', {
+      ip: '198.51.100.252',
+      headers: owner23Hdr,
+      body: {
+        action: 'save_delivery_config',
+        deliveryConfig: { targetMode: 'dm', dmSubtitles: true },
+      },
+    });
+    assert.equal(savePrefsOnly.status, 200);
+    assert.equal(
+      savePrefsOnly.json?.settings?.deliveryConfig?.hasCustomBotToken,
+      true,
+      'Omitting customBotToken must preserve existing active custom bot'
+    );
+    const stillActiveOwner23Bots = sqlite
+      .prepare("SELECT bot_id FROM delivery_bots WHERE owner_chat_id = ? AND zone = 'custom_webhook' AND is_active = 1")
+      .all(owner23Id) as Array<{ bot_id: string }>;
+    assert.equal(stillActiveOwner23Bots.length, 1, 'Active custom bot row must stay active when saving unrelated delivery prefs');
+
+    // 23g. Custom bots MUST NEVER appear in global /api/v1/admin/delivery-bots pool
+    const adminPoolRes = await callWorker('GET', '/api/v1/admin/delivery-bots', {
+      ip: '198.51.100.252',
+      adminSign: true,
+    });
+    assert.equal(adminPoolRes.status, 200);
+    const poolIds = (adminPoolRes.json?.bots || []).map((b: any) => String(b.bot_id));
+    for (const r of activeOwner23Bots) {
+      assert.equal(poolIds.includes(r.bot_id), false, 'Custom webhook bot must NEVER leak into global delivery-bots pool');
+    }
+
+    // 23h. Fail-closed 503 when D1 write fails during save_delivery_config with customBotToken
+    const failingStmt = {
+      __failDeliveryBots: true,
+      bind() {
+        return failingStmt;
+      },
+      first: async () => {
+        throw new Error('D1_SIMULATED_WRITE_ERROR');
+      },
+      all: async () => {
+        throw new Error('D1_SIMULATED_WRITE_ERROR');
+      },
+      run: async () => {
+        throw new Error('D1_SIMULATED_WRITE_ERROR');
+      },
+    };
+    const dbErrSave = await callWorker('POST', '/api/tma/settings', {
+      ip: '198.51.100.252',
+      headers: owner23Hdr,
+      body: {
+        action: 'save_delivery_config',
+        deliveryConfig: { targetMode: 'dm', customBotToken: '9230012:CUSTOM_BOT_TEST_DBFAIL_333333' },
+      },
+      envOverride: {
+        DB: {
+          prepare: (sql: string) => {
+            if (/INSERT|UPDATE|DELETE/i.test(sql) && /delivery_bots/i.test(sql)) {
+              return failingStmt;
+            }
+            return d1.prepare(sql);
+          },
+          batch: async (stmts: any[]) => {
+            if (Array.isArray(stmts) && stmts.some((st) => st && st.__failDeliveryBots)) {
+              throw new Error('D1_SIMULATED_BATCH_ERROR');
+            }
+            return d1.batch(stmts);
+          },
+        },
+      },
+    });
+    assert.equal(
+      dbErrSave.status,
+      503,
+      `save_delivery_config must fail closed with 503 on delivery_bots DB error (got ${dbErrSave.status}: ${dbErrSave.text})`
+    );
+    assert.equal(dbErrSave.json.code, 'D1_TEMPORARILY_UNAVAILABLE');
+    assert.ok(
+      String(dbErrSave.json.error || '').includes('Custom-Bot konnte nicht sicher in der Datenbank gespeichert werden'),
+      `Expected save_delivery_config fail-closed error message (got: ${dbErrSave.text})`
+    );
+
+    // 23i. Removing custom bot (clearCustomBotToken: true) immediately sets is_active=0, wipes encrypted_token_b64u, & returns hasCustomBotToken: false
+    const clearRes = await callWorker('POST', '/api/tma/settings', {
+      ip: '198.51.100.252',
+      headers: owner23Hdr,
+      body: {
+        action: 'save_delivery_config',
+        deliveryConfig: { targetMode: 'dm', customBotToken: '', clearCustomBotToken: true },
+      },
+    });
+    assert.equal(clearRes.status, 200, `clearCustomBotToken must succeed (got ${clearRes.status}: ${clearRes.text})`);
+    assert.equal(
+      clearRes.json?.settings?.deliveryConfig?.hasCustomBotToken,
+      false,
+      'Cleared custom bot must return settings.deliveryConfig.hasCustomBotToken: false'
+    );
+    assert.equal(clearRes.json?.settings?.deliveryConfig?.customBotToken, undefined);
+
+    const afterClearRows = sqlite
+      .prepare("SELECT bot_id, is_active, encrypted_token_b64u FROM delivery_bots WHERE owner_chat_id = ? AND zone = 'custom_webhook'")
+      .all(owner23Id) as Array<{ bot_id: string; is_active: number; encrypted_token_b64u: string }>;
+    assert.ok(afterClearRows.length >= 2);
+    for (const row of afterClearRows) {
+      assert.equal(row.is_active, 0, `Removed custom bot ${row.bot_id} must have is_active = 0`);
+      assert.equal(row.encrypted_token_b64u, '', `Removed custom bot ${row.bot_id} must have encrypted_token_b64u wiped`);
+    }
+
+    console.log('[PASS] 23. delivery_bots Ownership Isolation, Rotation/Clear Deactivation, VIP+getMe+D1 Fail-Closed & Masked /api/tma/settings');
   }
 
   console.log('\nALL TELEPORT V1.4-FINAL + K2–K6 WORKER-GUARDS & CHAOS TESTS PASSED');

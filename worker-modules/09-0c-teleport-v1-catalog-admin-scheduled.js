@@ -2040,7 +2040,7 @@ async function tpV15HandleTelegramFloodWait(resp, data, rawDb = null, botTarget 
     try {
       if (typeof countD1Subrequest === "function") countD1Subrequest();
       await rawDb
-        .prepare("UPDATE delivery_bots SET flood_until = ?1, updated_at = ?2 WHERE lower(bot_username) = ?3 AND zone != 'custom_webhook'")
+        .prepare("UPDATE delivery_bots SET flood_until = ?1, updated_at = ?2 WHERE lower(bot_username) = ?3 AND zone != 'custom_webhook' AND COALESCE(owner_chat_id, '') = ''")
         .bind(untilMs, Date.now(), cleanUser)
         .run();
       floodPersisted = true;
@@ -2566,7 +2566,7 @@ async function tpV15SelectHealthyDeliveryBot(rawDb, channelId, excludeBotUsernam
   if (typeof countD1Subrequest === "function") countD1Subrequest();
   const res = await rawDb
     .prepare(
-      "SELECT bot_id, bot_username, zone, mode, peer_origin, accessible_channels_json, flood_until, last_used_at FROM delivery_bots WHERE is_active = 1 AND zone != 'custom_webhook' AND health_status = 'healthy' AND flood_until < ?1 ORDER BY last_used_at ASC, fail_count ASC LIMIT 20"
+      "SELECT bot_id, bot_username, zone, mode, peer_origin, accessible_channels_json, flood_until, last_used_at FROM delivery_bots WHERE is_active = 1 AND zone != 'custom_webhook' AND COALESCE(owner_chat_id, '') = '' AND health_status = 'healthy' AND flood_until < ?1 ORDER BY last_used_at ASC, fail_count ASC LIMIT 20"
     )
     .bind(now)
     .all();

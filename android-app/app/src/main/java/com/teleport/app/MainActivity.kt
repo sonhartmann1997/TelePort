@@ -227,6 +227,8 @@ class MainActivity : Activity() {
     internal var pendingVerifiedUpdateApkFile: File? = null
     internal var awaitingUnknownSourcesPermissionForApkInstall: Boolean = false
     internal var activeApkUpdateJob: Job? = null
+    @Volatile
+    internal var isActivityForeground: Boolean = false
     private val apkInstallResultListener = TeleportAppUpdater.InstallResultListener { outcome ->
         handleVerifiedApkInstallOutcome(outcome)
     }
@@ -876,7 +878,14 @@ class MainActivity : Activity() {
         when (outcome) {
             is TeleportAppUpdater.InstallCallbackOutcome.PendingUserAction -> {
                 mainHandler.post {
-                    if (isFinishing || isDestroyed) return@post
+                    if (!isActivityForeground || isFinishing || isDestroyed) {
+                        TeleportAppUpdater.handleBackgroundPendingUserAction(
+                            applicationContext,
+                            outcome.confirmIntent
+                        )
+                        return@post
+                    }
+                    TeleportAppUpdater.cancelUpdateConfirmNotification(applicationContext)
                     try {
                         startActivity(outcome.confirmIntent)
                     } catch (_e: Exception) {
@@ -901,17 +910,18 @@ class MainActivity : Activity() {
             is TeleportAppUpdater.InstallCallbackOutcome.Success -> {
                 pendingVerifiedUpdateApkFile = null
                 awaitingUnknownSourcesPermissionForApkInstall = false
-                activityScope.launch(Dispatchers.IO) {
-                    TeleportAppUpdater.cleanupStagedApks(applicationContext)
-                }
+                // Guaranteed on TeleportAppUpdater's dedicated disk executor (survives finishing/destroyed Activity)
+                TeleportAppUpdater.scheduleCleanupStagedApks(applicationContext)
                 mainHandler.post {
-                    if (!isFinishing && !isDestroyed) {
+                    if (isActivityForeground && !isFinishing && !isDestroyed) {
                         Toast.makeText(this, "TelePort-Update erfolgreich installiert.", Toast.LENGTH_LONG).show()
                     }
                 }
             }
             is TeleportAppUpdater.InstallCallbackOutcome.Failure -> {
-                val fallbackFile = if (outcome.allowFileProviderFallback) {
+                val canFallbackInForeground = outcome.allowFileProviderFallback &&
+                    isActivityForeground && !isFinishing && !isDestroyed
+                val fallbackFile = if (canFallbackInForeground) {
                     pendingVerifiedUpdateApkFile?.takeIf { it.isFile }
                 } else {
                     null
@@ -919,12 +929,17 @@ class MainActivity : Activity() {
                 if (fallbackFile == null) {
                     pendingVerifiedUpdateApkFile = null
                     awaitingUnknownSourcesPermissionForApkInstall = false
-                    activityScope.launch(Dispatchers.IO) {
-                        TeleportAppUpdater.cleanupStagedApks(applicationContext)
+                    if (!outcome.allowFileProviderFallback || isFinishing || isDestroyed) {
+                        TeleportAppUpdater.scheduleCleanupStagedApks(applicationContext)
                     }
                 }
                 mainHandler.post {
-                    if (isFinishing || isDestroyed) return@post
+                    if (!isActivityForeground || isFinishing || isDestroyed) {
+                        if (fallbackFile != null && !outcome.allowFileProviderFallback) {
+                            TeleportAppUpdater.scheduleCleanupStagedApks(applicationContext)
+                        }
+                        return@post
+                    }
                     if (fallbackFile != null) {
                         when (val fb = TeleportAppUpdater.launchFileProviderInstaller(this, fallbackFile)) {
                             is TeleportAppUpdater.InstallLaunchResult.Failed -> {
@@ -3328,7 +3343,21 @@ class MainActivity : Activity() {
         }
     }
 
+    override fun onStart() {
+        super.onStart()
+        isActivityForeground = true
+        TeleportAppUpdater.onInstallListenerForeground(apkInstallResultListener)
+        val deferredConfirmIntent = TeleportAppUpdater.consumeDeferredConfirmIntent(applicationContext)
+        if (deferredConfirmIntent != null && !isFinishing && !isDestroyed) {
+            handleVerifiedApkInstallOutcome(
+                TeleportAppUpdater.InstallCallbackOutcome.PendingUserAction(deferredConfirmIntent)
+            )
+        }
+    }
+
     override fun onStop() {
+        isActivityForeground = false
+        TeleportAppUpdater.onInstallListenerBackground(apkInstallResultListener)
         super.onStop()
         cancelScheduledAutoRetry()
         stopLanQrSetupServer()
@@ -3368,6 +3397,7 @@ class MainActivity : Activity() {
         deltaSyncJob?.cancel()
         initialSyncJob?.cancel()
         activeApkUpdateJob?.cancel()
+        isActivityForeground = false
         TeleportAppUpdater.clearActiveInstallResultListener(apkInstallResultListener)
         initialSyncActive = false
         isInitialSyncOverlayVisible = false

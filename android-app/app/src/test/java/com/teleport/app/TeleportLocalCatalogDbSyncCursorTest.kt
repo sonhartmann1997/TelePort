@@ -1184,6 +1184,231 @@ class TeleportLocalCatalogDbSyncCursorTest {
             fakeContext.cacheDir.walkTopDown().filter { it.isFile }.count()
         )
     }
+
+    @Test
+    fun streamInputStreamToStageFileVerifiesSha256AndRejectsMismatchOrTrailingBytes() {
+        val fx = newFixture(initialEpochId = "ep_stream_01")
+        val cryptoV2Inst = fx.cryptoV2Class.getDeclaredField("INSTANCE").get(null)
+        val sha256Fn = IsolatedAndroidTestRuntime.findMethod(fx.cryptoV2Class, "sha256", 1)
+        val encB64u = IsolatedAndroidTestRuntime.findMethod(fx.cryptoV2Class, "encodeBase64Url", 1)
+
+        val streamMethod = IsolatedAndroidTestRuntime.findMethod(
+            fx.dbClass,
+            "streamInputStreamToStageFileAndVerifySha256",
+            5
+        )
+        val payload = ByteArray(40 * 1024) { idx -> ((idx * 31 + 7) and 0xFF).toByte() }
+        val dig = IsolatedAndroidTestRuntime.invokeUnwrapping(cryptoV2Inst, sha256Fn, arrayOf(payload)) as ByteArray
+        val validSha = IsolatedAndroidTestRuntime.invokeUnwrapping(cryptoV2Inst, encB64u, dig) as String
+
+        val okFile = File(fakeContext.cacheDir, "stream_ok.bin")
+        val okRes = IsolatedAndroidTestRuntime.invokeUnwrapping(
+            fx.catalogDb,
+            streamMethod,
+            java.io.ByteArrayInputStream(payload),
+            okFile,
+            payload.size.toLong(),
+            14L * 1024L * 1024L,
+            validSha
+        ) as Boolean
+        assertTrue("Valid streaming payload must pass DigestOutputStream SHA-256 verification", okRes)
+        assertTrue("Verified stage file must exist", okFile.exists())
+        assertEquals(payload.size.toLong(), okFile.length())
+        assertTrue(payload.contentEquals(okFile.readBytes()))
+
+        val badShaFile = File(fakeContext.cacheDir, "stream_bad_sha.bin")
+        val badShaRes = IsolatedAndroidTestRuntime.invokeUnwrapping(
+            fx.catalogDb,
+            streamMethod,
+            java.io.ByteArrayInputStream(payload),
+            badShaFile,
+            payload.size.toLong(),
+            14L * 1024L * 1024L,
+            "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        ) as Boolean
+        assertFalse("SHA-256 mismatch must fail streaming verification", badShaRes)
+        assertFalse("Failed stage file must be deleted on SHA-256 mismatch", badShaFile.exists())
+
+        val trailingBytes = payload + byteArrayOf(0x42)
+        val trailingFile = File(fakeContext.cacheDir, "stream_trailing.bin")
+        val trailingRes = IsolatedAndroidTestRuntime.invokeUnwrapping(
+            fx.catalogDb,
+            streamMethod,
+            java.io.ByteArrayInputStream(trailingBytes),
+            trailingFile,
+            payload.size.toLong(),
+            14L * 1024L * 1024L,
+            validSha
+        ) as Boolean
+        assertFalse("Stream with trailing bytes beyond expectedBytes must be rejected", trailingRes)
+        assertFalse("Failed stage file must be deleted on trailing-byte overflow", trailingFile.exists())
+    }
+
+    @Test
+    fun cleanupOrphanedSnapshotStageDirsRespectsGraceWindowAndPreservesUnrelatedDirs() {
+        val fx = newFixture(initialEpochId = "ep_cleanup_01")
+        val cleanupMethod = IsolatedAndroidTestRuntime.findMethod(
+            fx.dbClass,
+            "cleanupOrphanedSnapshotStageDirs",
+            2
+        )
+        val nowMs = 1_800_000_000_000L
+        val graceMs = 30L * 60L * 1000L
+
+        val oldR2Dir = File(fakeContext.cacheDir, "tp_r2_stage_1001").apply { mkdirs() }
+        val oldR2File = File(oldR2Dir, "chunk_0.bin").apply { writeBytes(byteArrayOf(1, 2, 3)) }
+        oldR2File.setLastModified(nowMs - graceMs - 60_000L)
+        oldR2Dir.setLastModified(nowMs - graceMs - 60_000L)
+
+        val oldSnapDir = File(fakeContext.cacheDir, "tp_snap_stage_1002").apply { mkdirs() }
+        oldSnapDir.setLastModified(nowMs - graceMs - 5_000L)
+
+        val activeR2Dir = File(fakeContext.cacheDir, "tp_r2_stage_active").apply { mkdirs() }
+        val activeFile = File(activeR2Dir, "chunk_0.bin").apply { writeBytes(byteArrayOf(4, 5)) }
+        activeR2Dir.setLastModified(nowMs - graceMs - 60_000L)
+        activeFile.setLastModified(nowMs - 5_000L) // Fresh child keeps active sync dir alive!
+
+        val unrelatedDir = File(fakeContext.cacheDir, "image_cache_other").apply { mkdirs() }
+        unrelatedDir.setLastModified(nowMs - graceMs - 120_000L)
+
+        val removed = IsolatedAndroidTestRuntime.invokeUnwrapping(
+            fx.catalogDb,
+            cleanupMethod,
+            nowMs,
+            graceMs
+        ) as Int
+
+        assertEquals("Exactly 2 orphaned stage dirs must be removed", 2, removed)
+        assertFalse("Expired tp_r2_stage_* dir must be deleted", oldR2Dir.exists())
+        assertFalse("Expired tp_snap_stage_* dir must be deleted", oldSnapDir.exists())
+        assertTrue("Active stage dir within grace window must be preserved", activeR2Dir.exists())
+        assertTrue("Unrelated cache directory must never be touched", unrelatedDir.exists())
+    }
+
+    @Test
+    fun phase2EpochCommitAbortsCleanlyOnConcurrentEpochRaceAndLowCacheStorage() {
+        val keyV1 = deterministicKey32(0x71)
+        val fx = newFixture(
+            initialEpochId = "ep_race_A",
+            initialLastRev = 20L,
+            initialLastMediaId = "m_orig_a",
+            initialSourcesRev = 5L,
+            initialEtag = "W/\"tp1-ep_race_A-20\""
+        )
+        fx.saveLiveAppKeys(mapOf(1 to keyV1), currentKeyVersion = 1)
+        fx.harness.catalogRows["m_orig_a"] = mapOf(
+            "media_id" to "m_orig_a",
+            "tmdb_id" to 555,
+            "media_type" to "movie",
+            "revision_id" to 20L,
+            "key_version" to 1
+        )
+
+        val cryptoV2Inst = fx.cryptoV2Class.getDeclaredField("INSTANCE").get(null)
+        val deriveEdPub = IsolatedAndroidTestRuntime.findMethod(fx.cryptoV2Class, "deriveEd25519PublicKeyRaw", 1)
+        val encB64u = IsolatedAndroidTestRuntime.findMethod(fx.cryptoV2Class, "encodeBase64Url", 1)
+        val sha256Fn = IsolatedAndroidTestRuntime.findMethod(fx.cryptoV2Class, "sha256", 1)
+        val deriveR2 = IsolatedAndroidTestRuntime.findMethod(fx.cryptoV2Class, "deriveR2SnapshotPaths", 2)
+        val encryptV2 = IsolatedAndroidTestRuntime.findMethod(fx.cryptoV2Class, "encryptGcmV2Envelope", 6)
+        val signManifest = IsolatedAndroidTestRuntime.findMethod(fx.cryptoV2Class, "signR2SnapshotManifest", 2)
+
+        val adminSeed = deterministicKey32(0x72)
+        val adminPubRaw = IsolatedAndroidTestRuntime.invokeUnwrapping(cryptoV2Inst, deriveEdPub, adminSeed) as ByteArray
+        val adminPubB64u = IsolatedAndroidTestRuntime.invokeUnwrapping(cryptoV2Inst, encB64u, adminPubRaw) as String
+
+        val snapRev = 8L
+        val r2Paths = IsolatedAndroidTestRuntime.invokeUnwrapping(cryptoV2Inst, deriveR2, keyV1, snapRev)!!
+        val chunkPrefix = IsolatedAndroidTestRuntime.invokeUnwrapping(
+            r2Paths,
+            IsolatedAndroidTestRuntime.findMethod(r2Paths.javaClass, "getChunkPrefix", 0)
+        ) as String
+        val aad1 = "v2|catalog_snapshot|part:1|1|$snapRev"
+        val chunk1Json = "[{\"media_id\":\"m_epoch_b_1\",\"tmdb_id\":801,\"media_type\":\"movie\",\"revision_id\":8,\"key_version\":1,\"meta\":{\"title\":\"Epoch B Race Film\",\"year\":2026}}]"
+        val env1 = IsolatedAndroidTestRuntime.invokeUnwrapping(
+            cryptoV2Inst, encryptV2, chunk1Json, keyV1, aad1, 4096,
+            ByteArray(16) { (it + 5).toByte() }, ByteArray(12) { (it + 7).toByte() }
+        ) as String
+        val chunk1Bytes = env1.toByteArray(Charsets.UTF_8)
+        val sha1 = IsolatedAndroidTestRuntime.invokeUnwrapping(
+            cryptoV2Inst, encB64u,
+            IsolatedAndroidTestRuntime.invokeUnwrapping(cryptoV2Inst, sha256Fn, arrayOf(chunk1Bytes)) as ByteArray
+        ) as String
+
+        val chunkEntryClass = fx.cl.loadClass("com.teleport.app.TeleportCryptoV2\$R2SnapshotChunkEntry")
+        val chunkCtor = chunkEntryClass.constructors.first { it.parameterCount == 4 }
+        val ch1 = chunkCtor.newInstance("tp-snap-0001.bin", sha1, chunk1Bytes.size.toLong(), 1)
+
+        val unsignedClass = fx.cl.loadClass("com.teleport.app.TeleportCryptoV2\$R2SnapshotManifestUnsigned")
+        val unsignedCtor = unsignedClass.constructors.first { it.parameterCount == 8 }
+        val unsignedManifest = unsignedCtor.newInstance(
+            1, snapRev, 1, chunkPrefix, "ep_race_B", 1, 1756000000000L, listOf(ch1)
+        )
+        val signedManifest = IsolatedAndroidTestRuntime.invokeUnwrapping(
+            cryptoV2Inst, signManifest, unsignedManifest, adminSeed
+        )!!
+
+        val hydrateMethod = IsolatedAndroidTestRuntime.findMethod(
+            fx.dbClass,
+            "hydrateFromR2ManifestWithChunkFetcher",
+            7
+        )
+
+        // 1. Low cacheDir free space via StatFs override must abort BEFORE chunk fetch
+        val statFsClass = fx.cl.loadClass("android.os.StatFs")
+        val setAvailOverride = IsolatedAndroidTestRuntime.findMethod(statFsClass, "setAvailableBytesOverride", 1)
+        var fetchedDuringLowSpace = 0
+        try {
+            IsolatedAndroidTestRuntime.invokeUnwrapping(null, setAvailOverride, 4L * 1024L * 1024L)
+            val lowSpaceFetcher = object : kotlin.jvm.functions.Function3<String, Any, kotlin.coroutines.Continuation<ByteArray?>, Any?> {
+                override fun invoke(prefix: String, entry: Any, cont: kotlin.coroutines.Continuation<ByteArray?>): Any? {
+                    fetchedDuringLowSpace++
+                    return chunk1Bytes
+                }
+            }
+            var lowRes: Any? = null
+            val lowCont = object : kotlin.coroutines.Continuation<Any?> {
+                override val context: kotlin.coroutines.CoroutineContext = kotlin.coroutines.EmptyCoroutineContext
+                override fun resumeWith(r: Result<Any?>) { lowRes = r.getOrThrow() }
+            }
+            val lowRet = IsolatedAndroidTestRuntime.invokeUnwrapping(
+                fx.catalogDb, hydrateMethod, signedManifest, adminPubB64u, mapOf(1 to keyV1), 20L, lowSpaceFetcher, null, lowCont
+            )
+            val lowOutcome = if (lowRet === kotlin.coroutines.intrinsics.COROUTINE_SUSPENDED) lowRes else lowRet
+            assertTrue("Low cacheDir free space must abort chunk hydration", lowOutcome == null)
+            assertEquals("Chunk fetcher must not run when StatFs reports insufficient cache space", 0, fetchedDuringLowSpace)
+        } finally {
+            IsolatedAndroidTestRuntime.invokeUnwrapping(null, setAvailOverride, null)
+        }
+
+        // 2. Concurrent epoch race: mutate db_epoch_id to ep_race_C during Phase 1 chunk fetch!
+        // Phase 2 must re-check db_epoch_id == existingEpoch atomically inside the transaction and abort.
+        val racingFetcher = object : kotlin.jvm.functions.Function3<String, Any, kotlin.coroutines.Continuation<ByteArray?>, Any?> {
+            override fun invoke(prefix: String, entry: Any, cont: kotlin.coroutines.Continuation<ByteArray?>): Any? {
+                fx.harness.dbEpochId = "ep_race_C"
+                fx.harness.lastRevisionId = 99L
+                fx.harness.catalogRows["m_epoch_c_winner"] = mapOf(
+                    "media_id" to "m_epoch_c_winner",
+                    "tmdb_id" to 909,
+                    "media_type" to "movie",
+                    "revision_id" to 99L,
+                    "key_version" to 1
+                )
+                return chunk1Bytes
+            }
+        }
+        var raceRes: Any? = null
+        val raceCont = object : kotlin.coroutines.Continuation<Any?> {
+            override val context: kotlin.coroutines.CoroutineContext = kotlin.coroutines.EmptyCoroutineContext
+            override fun resumeWith(r: Result<Any?>) { raceRes = r.getOrThrow() }
+        }
+        val raceRet = IsolatedAndroidTestRuntime.invokeUnwrapping(
+            fx.catalogDb, hydrateMethod, signedManifest, adminPubB64u, mapOf(1 to keyV1), 20L, racingFetcher, null, raceCont
+        )
+        val raceOutcome = if (raceRet === kotlin.coroutines.intrinsics.COROUTINE_SUSPENDED) raceRes else raceRet
+        assertTrue("Phase 2 MUST abort when db_epoch_id changed concurrently during Phase 1", raceOutcome == null)
+        assertEquals("Concurrent winner epoch MUST remain intact", "ep_race_C", fx.getSyncMeta().dbEpochId)
+        assertEquals("Concurrent winner revision MUST remain intact", 99L, fx.getSyncMeta().lastRevisionId)
+        assertTrue("Concurrent winner catalog item MUST survive aborted Phase 2", fx.harness.catalogRows.containsKey("m_epoch_c_winner"))
+        assertFalse("Aborted Phase 2 item MUST NOT be committed", fx.harness.catalogRows.containsKey("m_epoch_b_1"))
+    }
 }
-
-

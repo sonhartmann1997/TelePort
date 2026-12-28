@@ -130,6 +130,7 @@ export class TelePortCatalogSyncEngine {
   private cachedDbEpochId = '';
   private cachedUserStateUserHash = '';
   private profileHeadRevisionMap = new Map<string, number>();
+  private authoritativeProfileHeadSet = new Set<string>();
 
   constructor(keyring: TelePortClientKeyring = TelePortKeyring) {
     this.keyring = keyring;
@@ -239,6 +240,7 @@ export class TelePortCatalogSyncEngine {
     this.watchlistWriteSeq.clear();
     this.watchlistToggleChain.clear();
     this.profileHeadRevisionMap.clear();
+    this.authoritativeProfileHeadSet.clear();
     this.userStatePullInFlight = null;
     this.userStateSyncedOnce = false;
     this.syncProgress = {
@@ -620,14 +622,16 @@ export class TelePortCatalogSyncEngine {
       !savedUserStateUserHash ||
       String(savedUserStateUserHash).trim() === activeKeyringUh;
     this.profileHeadRevisionMap.clear();
+    this.authoritativeProfileHeadSet.clear();
     if (userStateMatchesActive && savedProfileHeadRevsJson) {
       try {
         const parsed = JSON.parse(savedProfileHeadRevsJson) as Record<string, unknown>;
         if (parsed && typeof parsed === 'object') {
           for (const [pid, rawRev] of Object.entries(parsed)) {
-            const revNum = Number(rawRev || 0);
-            if (pid && Number.isSafeInteger(revNum) && revNum > 0) {
+            const revNum = Number(rawRev);
+            if (pid && Number.isSafeInteger(revNum) && revNum >= 0) {
               this.profileHeadRevisionMap.set(pid, revNum);
+              this.authoritativeProfileHeadSet.add(pid);
             }
           }
         }
@@ -638,8 +642,9 @@ export class TelePortCatalogSyncEngine {
     for (const p of progressRows) {
       if (p && p.progress_key) {
         this.progressMap.set(p.progress_key, p);
-        if (userStateMatchesActive) {
-          this.recordProfileHeadRevision(p.profile_id || 'default', Number(p.revision_id || 0));
+        const pid = String(p.profile_id || 'default').trim() || 'default';
+        if (userStateMatchesActive && !this.authoritativeProfileHeadSet.has(pid)) {
+          this.recordProfileHeadRevision(pid, Number(p.revision_id || 0));
         }
       }
     }
@@ -648,8 +653,9 @@ export class TelePortCatalogSyncEngine {
     for (const w of watchlistRows) {
       if (w && w.watchlist_key) {
         this.watchlistMap.set(w.watchlist_key, w);
-        if (userStateMatchesActive) {
-          this.recordProfileHeadRevision(w.profile_id || 'default', Number(w.revision_id || 0));
+        const pid = String(w.profile_id || 'default').trim() || 'default';
+        if (userStateMatchesActive && !this.authoritativeProfileHeadSet.has(pid)) {
+          this.recordProfileHeadRevision(pid, Number(w.revision_id || 0));
         }
       }
     }
@@ -922,12 +928,39 @@ export class TelePortCatalogSyncEngine {
     }
   }
 
-  private recordProfileHeadRevision(profileId: string, revisionId: number): boolean {
+  private recordProfileHeadRevision(
+    profileId: string,
+    revisionId: number,
+    opts: { allowStepDown?: boolean } = {}
+  ): boolean {
     const cleanProfile = String(profileId || 'default').trim() || 'default';
-    const revNum = Number(revisionId || 0);
-    if (!Number.isSafeInteger(revNum) || revNum <= 0) return false;
-    const prev = this.profileHeadRevisionMap.get(cleanProfile) || 0;
-    if (revNum > prev) {
+    const revNum = Number(revisionId);
+    const allowStepDown = Boolean(opts.allowStepDown);
+    if (!Number.isSafeInteger(revNum) || revNum < 0) return false;
+    if (!allowStepDown && revNum <= 0) return false;
+
+    const hadEntry = this.profileHeadRevisionMap.has(cleanProfile);
+    const prev = this.profileHeadRevisionMap.get(cleanProfile) ?? 0;
+
+    if (allowStepDown) {
+      const wasAuthoritative = this.authoritativeProfileHeadSet.has(cleanProfile);
+      this.authoritativeProfileHeadSet.add(cleanProfile);
+      if (!hadEntry || revNum !== prev || !wasAuthoritative) {
+        this.profileHeadRevisionMap.set(cleanProfile, revNum);
+        return true;
+      }
+      return false;
+    }
+
+    if (this.authoritativeProfileHeadSet.has(cleanProfile)) {
+      if (revNum > prev) {
+        this.profileHeadRevisionMap.set(cleanProfile, revNum);
+        return true;
+      }
+      return false;
+    }
+
+    if (!hadEntry || revNum > prev) {
       this.profileHeadRevisionMap.set(cleanProfile, revNum);
       return true;
     }
@@ -936,7 +969,10 @@ export class TelePortCatalogSyncEngine {
 
   private getProfileHeadRevision(profileId: string): number {
     const cleanProfile = String(profileId || 'default').trim() || 'default';
-    let head = this.profileHeadRevisionMap.get(cleanProfile) || 0;
+    let head = this.profileHeadRevisionMap.get(cleanProfile) ?? 0;
+    if (this.authoritativeProfileHeadSet.has(cleanProfile)) {
+      return head;
+    }
     for (const p of this.progressMap.values()) {
       if ((p.profile_id || 'default') === cleanProfile && Number(p.revision_id || 0) > head) {
         head = Number(p.revision_id || 0);
@@ -947,16 +983,21 @@ export class TelePortCatalogSyncEngine {
         head = Number(w.revision_id || 0);
       }
     }
-    if (head > (this.profileHeadRevisionMap.get(cleanProfile) || 0)) {
+    if (head > (this.profileHeadRevisionMap.get(cleanProfile) ?? 0)) {
       this.profileHeadRevisionMap.set(cleanProfile, head);
     }
     return head;
   }
 
   private getExpectedNextAadRevision(profileId: string, itemRevisionId: number): number {
+    const cleanProfile = String(profileId || 'default').trim() || 'default';
+    const head = this.getProfileHeadRevision(cleanProfile);
+    if (this.authoritativeProfileHeadSet.has(cleanProfile)) {
+      return head + 1;
+    }
     const itemRev = Number(itemRevisionId || 0);
     const baseRev = Math.max(
-      this.getProfileHeadRevision(profileId),
+      head,
       Number.isSafeInteger(itemRev) && itemRev > 0 ? itemRev : 0
     );
     return baseRev + 1;
@@ -965,17 +1006,25 @@ export class TelePortCatalogSyncEngine {
   private serializeProfileHeadRevisions(): string {
     const obj: Record<string, number> = {};
     for (const [pid, rev] of this.profileHeadRevisionMap.entries()) {
-      if (pid && Number.isSafeInteger(rev) && rev > 0) {
+      if (pid && Number.isSafeInteger(rev) && rev >= 0) {
         obj[pid] = rev;
       }
     }
     return JSON.stringify(obj);
   }
 
-  private async persistProfileHeadRevisions(): Promise<void> {
+  private async persistProfileHeadRevisions(expectedUserHash?: string): Promise<boolean> {
     try {
+      const activeUh = String(this.keyring.getMeta().user_hash || '').trim();
+      const targetUh = String(expectedUserHash || activeUh).trim();
+      if (!targetUh || !activeUh || activeUh !== targetUh) return false;
+      const savedUh = String(await this.getMetaValue<string>('user_state_user_hash', '')).trim();
+      if (savedUh && savedUh !== targetUh) return false;
       await this.setMetaValue('user_state_head_revisions', this.serializeProfileHeadRevisions());
-    } catch (_e) {}
+      return true;
+    } catch (_e) {
+      return false;
+    }
   }
 
   /**
@@ -3885,7 +3934,7 @@ export class TelePortCatalogSyncEngine {
     const nextRevisionId =
       typeof overrideAadRevisionId === 'number' &&
       Number.isSafeInteger(overrideAadRevisionId) &&
-      overrideAadRevisionId >= sentRevisionId + 1
+      overrideAadRevisionId >= 1
         ? overrideAadRevisionId
         : this.getExpectedNextAadRevision(currentRecord.profile_id, sentRevisionId);
     const aadV2 = buildProgressAadV2(
@@ -3949,13 +3998,16 @@ export class TelePortCatalogSyncEngine {
 
     if (res.ok && data && data.ok !== false) {
       const newRevisionId = Number(data.revision_id ?? nextRevisionId);
-      if (this.recordProfileHeadRevision(currentRecord.profile_id, newRevisionId)) {
-        await this.persistProfileHeadRevisions();
+      if (this.recordProfileHeadRevision(currentRecord.profile_id, newRevisionId, { allowStepDown: true })) {
+        await this.persistProfileHeadRevisions(userHash);
       }
       const latest = this.progressMap.get(currentRecord.progress_key);
       if (latest && Number(latest.updated_at || 0) > sentUpdatedAt) {
         // Während des Netzwerklaufs wurde lokal ein neuerer Fortschritt gespeichert -> niemals überschreiben!
-        latest.revision_id = Math.max(latest.revision_id, newRevisionId);
+        latest.revision_id =
+          Number.isSafeInteger(newRevisionId) && newRevisionId >= 1
+            ? newRevisionId
+            : Math.max(latest.revision_id, newRevisionId);
         latest.dirty = true;
         latest.pending_encrypted_b64u = undefined;
         latest.pending_key_version = undefined;
@@ -3969,7 +4021,10 @@ export class TelePortCatalogSyncEngine {
         return true;
       }
       const target = latest || currentRecord;
-      target.revision_id = Math.max(target.revision_id, newRevisionId);
+      target.revision_id =
+        Number.isSafeInteger(newRevisionId) && newRevisionId >= 1
+          ? newRevisionId
+          : Math.max(target.revision_id, newRevisionId);
       target.key_version = kv;
       target.dirty = false;
       target.pending_encrypted_b64u = undefined;
@@ -3980,13 +4035,26 @@ export class TelePortCatalogSyncEngine {
       return true;
     }
 
-    // 409 AAD_REVISION_MISMATCH -> Re-encrypt with server's exact next_revision_id and retry
+    // 409 AAD_REVISION_MISMATCH -> Authoritative head sync (incl. step-down after restore) + bounded retry
     if (res.status === 409 && data?.error === 'AAD_REVISION_MISMATCH' && conflictDepth < 5) {
       const latest = this.progressMap.get(currentRecord.progress_key) || currentRecord;
       const serverNextRev = Number(data.next_revision_id || 0);
       if (Number.isSafeInteger(serverNextRev) && serverNextRev >= 1) {
-        if (this.recordProfileHeadRevision(latest.profile_id, serverNextRev - 1)) {
-          await this.persistProfileHeadRevisions();
+        if (this.recordProfileHeadRevision(latest.profile_id, serverNextRev - 1, { allowStepDown: true })) {
+          await this.persistProfileHeadRevisions(userHash);
+        }
+        const serverItemRev =
+          typeof data.server_revision_id === 'number' &&
+          Number.isSafeInteger(data.server_revision_id) &&
+          data.server_revision_id >= 0
+            ? data.server_revision_id
+            : undefined;
+        if (serverItemRev !== undefined && serverItemRev < latest.revision_id) {
+          latest.revision_id = serverItemRev;
+        }
+        // Anti-endless-retry guard: never resend identical (aad_revision_id, base_revision_id) pair
+        if (serverNextRev === nextRevisionId && latest.revision_id === sentRevisionId) {
+          return false;
         }
         latest.pending_encrypted_b64u = undefined;
         latest.pending_key_version = undefined;
@@ -4025,13 +4093,16 @@ export class TelePortCatalogSyncEngine {
         data.next_revision_id >= 1
           ? data.next_revision_id
           : undefined;
-      if (serverNextRev && this.recordProfileHeadRevision(latest.profile_id, serverNextRev - 1)) {
-        await this.persistProfileHeadRevisions();
+      if (
+        serverNextRev &&
+        this.recordProfileHeadRevision(latest.profile_id, serverNextRev - 1, { allowStepDown: true })
+      ) {
+        await this.persistProfileHeadRevisions(userHash);
       }
       const serverRow = data.server_row;
       if (serverRow && Number(serverRow.revision_id || 0) > 0) {
         if (this.recordProfileHeadRevision(latest.profile_id, Number(serverRow.revision_id))) {
-          await this.persistProfileHeadRevisions();
+          await this.persistProfileHeadRevisions(userHash);
         }
       }
       if (serverRow && serverRow.encrypted_state_b64u) {
@@ -4101,6 +4172,12 @@ export class TelePortCatalogSyncEngine {
           return false;
         }
       } else if (typeof data.server_revision_id === 'number') {
+        if (
+          data.server_revision_id === sentRevisionId &&
+          (!serverNextRev || serverNextRev === nextRevisionId)
+        ) {
+          return false;
+        }
         latest.revision_id = data.server_revision_id;
         latest.pending_encrypted_b64u = undefined;
         latest.pending_key_version = undefined;
@@ -4399,7 +4476,7 @@ export class TelePortCatalogSyncEngine {
     const nextRevisionId =
       typeof overrideAadRevisionId === 'number' &&
       Number.isSafeInteger(overrideAadRevisionId) &&
-      overrideAadRevisionId >= sentRevisionId + 1
+      overrideAadRevisionId >= 1
         ? overrideAadRevisionId
         : this.getExpectedNextAadRevision(currentRecord.profile_id, sentRevisionId);
     const aadV2 = buildWatchlistAadV2(
@@ -4461,13 +4538,16 @@ export class TelePortCatalogSyncEngine {
 
     if (res.ok && data && data.ok !== false) {
       const newRevisionId = Number(data.revision_id ?? nextRevisionId);
-      if (this.recordProfileHeadRevision(currentRecord.profile_id, newRevisionId)) {
-        await this.persistProfileHeadRevisions();
+      if (this.recordProfileHeadRevision(currentRecord.profile_id, newRevisionId, { allowStepDown: true })) {
+        await this.persistProfileHeadRevisions(userHash);
       }
       const latest = this.watchlistMap.get(currentRecord.watchlist_key);
       if (latest && Number(latest.updated_at || 0) > sentUpdatedAt) {
         // Während des Netzwerklaufs wurde lokal ein neuerer Watchlist-Stand gespeichert -> niemals überschreiben!
-        latest.revision_id = Math.max(latest.revision_id, newRevisionId);
+        latest.revision_id =
+          Number.isSafeInteger(newRevisionId) && newRevisionId >= 1
+            ? newRevisionId
+            : Math.max(latest.revision_id, newRevisionId);
         latest.dirty = true;
         latest.pending_encrypted_b64u = undefined;
         latest.pending_key_version = undefined;
@@ -4481,7 +4561,10 @@ export class TelePortCatalogSyncEngine {
         return true;
       }
       const target = latest || currentRecord;
-      target.revision_id = Math.max(target.revision_id, newRevisionId);
+      target.revision_id =
+        Number.isSafeInteger(newRevisionId) && newRevisionId >= 1
+          ? newRevisionId
+          : Math.max(target.revision_id, newRevisionId);
       target.key_version = kv;
       target.dirty = false;
       target.pending_encrypted_b64u = undefined;
@@ -4492,13 +4575,26 @@ export class TelePortCatalogSyncEngine {
       return true;
     }
 
-    // 409 AAD_REVISION_MISMATCH -> Re-encrypt with server's exact next_revision_id and retry
+    // 409 AAD_REVISION_MISMATCH -> Authoritative head sync (incl. step-down after restore) + bounded retry
     if (res.status === 409 && data?.error === 'AAD_REVISION_MISMATCH' && conflictDepth < 5) {
       const latest = this.watchlistMap.get(currentRecord.watchlist_key) || currentRecord;
       const serverNextRev = Number(data.next_revision_id || 0);
       if (Number.isSafeInteger(serverNextRev) && serverNextRev >= 1) {
-        if (this.recordProfileHeadRevision(latest.profile_id, serverNextRev - 1)) {
-          await this.persistProfileHeadRevisions();
+        if (this.recordProfileHeadRevision(latest.profile_id, serverNextRev - 1, { allowStepDown: true })) {
+          await this.persistProfileHeadRevisions(userHash);
+        }
+        const serverItemRev =
+          typeof data.server_revision_id === 'number' &&
+          Number.isSafeInteger(data.server_revision_id) &&
+          data.server_revision_id >= 0
+            ? data.server_revision_id
+            : undefined;
+        if (serverItemRev !== undefined && serverItemRev < latest.revision_id) {
+          latest.revision_id = serverItemRev;
+        }
+        // Anti-endless-retry guard: never resend identical (aad_revision_id, base_revision_id) pair
+        if (serverNextRev === nextRevisionId && latest.revision_id === sentRevisionId) {
+          return false;
         }
         latest.pending_encrypted_b64u = undefined;
         latest.pending_key_version = undefined;
@@ -4537,13 +4633,16 @@ export class TelePortCatalogSyncEngine {
         data.next_revision_id >= 1
           ? data.next_revision_id
           : undefined;
-      if (serverNextRev && this.recordProfileHeadRevision(latest.profile_id, serverNextRev - 1)) {
-        await this.persistProfileHeadRevisions();
+      if (
+        serverNextRev &&
+        this.recordProfileHeadRevision(latest.profile_id, serverNextRev - 1, { allowStepDown: true })
+      ) {
+        await this.persistProfileHeadRevisions(userHash);
       }
       const serverRow = data.server_row;
       if (serverRow && Number(serverRow.revision_id || 0) > 0) {
         if (this.recordProfileHeadRevision(latest.profile_id, Number(serverRow.revision_id))) {
-          await this.persistProfileHeadRevisions();
+          await this.persistProfileHeadRevisions(userHash);
         }
       }
       if (serverRow && serverRow.encrypted_item_b64u) {
@@ -4626,6 +4725,12 @@ export class TelePortCatalogSyncEngine {
         this.emitWatchlistUpdatedEvent();
         return true;
       } else if (typeof data.server_revision_id === 'number') {
+        if (
+          data.server_revision_id === sentRevisionId &&
+          (!serverNextRev || serverNextRev === nextRevisionId)
+        ) {
+          return false;
+        }
         latest.revision_id = data.server_revision_id;
         latest.pending_encrypted_b64u = undefined;
         latest.pending_key_version = undefined;
@@ -4691,6 +4796,7 @@ export class TelePortCatalogSyncEngine {
       this.watchlistMap.clear();
       this.lastLocalProgressWriteMs.clear();
       this.profileHeadRevisionMap.clear();
+      this.authoritativeProfileHeadSet.clear();
       await this.storage.clearUserStateOnly();
       cursorRev = 0;
       savedEtag = '';
@@ -4717,6 +4823,7 @@ export class TelePortCatalogSyncEngine {
     const MAX_USER_STATE_PAGES = 200;
     let maxRev = cursorRev;
     let latestServerRev = cursorRev;
+    let serverHeadSteppedDown = false;
     let decryptFailureCount = 0;
     let minFailedRev = Number.POSITIVE_INFINITY;
     let progressMerged = 0;
@@ -5026,10 +5133,23 @@ export class TelePortCatalogSyncEngine {
       }
 
       const pageProfileId = String(data.profile_id || 'default').trim() || 'default';
-      const pageHeadRev = Number(data.head_revision_id ?? 0);
-      if (Number.isSafeInteger(pageHeadRev) && pageHeadRev > 0) {
-        this.recordProfileHeadRevision(pageProfileId, pageHeadRev);
-        if (pageHeadRev > latestServerRev) latestServerRev = pageHeadRev;
+      const hasAuthoritativeHead =
+        data.head_revision_id !== undefined &&
+        data.head_revision_id !== null &&
+        Number.isSafeInteger(Number(data.head_revision_id)) &&
+        Number(data.head_revision_id) >= 0;
+      if (hasAuthoritativeHead) {
+        const pageHeadRev = Number(data.head_revision_id);
+        const prevHead = this.profileHeadRevisionMap.get(pageProfileId) ?? 0;
+        this.recordProfileHeadRevision(pageProfileId, pageHeadRev, { allowStepDown: true });
+        if (pageHeadRev < prevHead || pageHeadRev < cursorRev) {
+          serverHeadSteppedDown = true;
+          cursorRev = Math.min(cursorRev, pageHeadRev);
+          latestServerRev = pageHeadRev;
+          maxRev = Math.min(maxRev, pageHeadRev);
+        } else if (pageHeadRev > latestServerRev) {
+          latestServerRev = pageHeadRev;
+        }
       }
       const pageLatestRev = Number(data.latest_revision_id ?? data.cursor_rev ?? 0);
       if (Number.isFinite(pageLatestRev) && pageLatestRev > latestServerRev) {
@@ -5077,35 +5197,48 @@ export class TelePortCatalogSyncEngine {
       page++;
     }
 
-    const headRevsSerialized = this.serializeProfileHeadRevisions();
-    if (completedAllPages && !lastProgressHasMore && !lastWatchlistHasMore && decryptFailureCount === 0) {
-      const entries: Array<[string, string | number | boolean | null]> = [
-        ['user_state_user_hash', userHash],
-        ['user_state_cursor_rev', Math.max(cursorRev, latestServerRev)],
-        ['user_state_head_revisions', headRevsSerialized],
-      ];
-      if (lastEtag) {
-        entries.push(['user_state_etag', lastEtag]);
+    // Re-verify active & stored user_state_user_hash before persisting head revisions / cursors to IDB
+    const activeUhNow = String(this.keyring.getMeta().user_hash || '').trim();
+    const persistedUhNow = String(await this.getMetaValue<string>('user_state_user_hash', '')).trim();
+    const canPersistForUser =
+      Boolean(userHash) &&
+      activeUhNow === userHash &&
+      (!persistedUhNow || persistedUhNow === userHash);
+
+    if (canPersistForUser) {
+      const headRevsSerialized = this.serializeProfileHeadRevisions();
+      if (completedAllPages && !lastProgressHasMore && !lastWatchlistHasMore && decryptFailureCount === 0) {
+        const nextCursorToPersist = serverHeadSteppedDown
+          ? latestServerRev
+          : Math.max(cursorRev, latestServerRev);
+        const entries: Array<[string, string | number | boolean | null]> = [
+          ['user_state_user_hash', userHash],
+          ['user_state_cursor_rev', nextCursorToPersist],
+          ['user_state_head_revisions', headRevsSerialized],
+        ];
+        if (lastEtag) {
+          entries.push(['user_state_etag', lastEtag]);
+        }
+        await this.setMetaValuesAtomic(entries);
+        this.userStateSyncedOnce = true;
+      } else if (decryptFailureCount > 0) {
+        const safeCursorRev = Number.isFinite(minFailedRev)
+          ? Math.max(cursorRev, Math.min(maxRev, Math.max(0, minFailedRev - 1)))
+          : cursorRev;
+        await this.setMetaValuesAtomic([
+          ['user_state_user_hash', userHash],
+          ['user_state_cursor_rev', safeCursorRev],
+          ['user_state_etag', ''],
+          ['user_state_head_revisions', headRevsSerialized],
+        ]);
+      } else {
+        // Incomplete pagination (has_more still true or stalled cursor): keep cursorRev & clear ETag!
+        await this.setMetaValuesAtomic([
+          ['user_state_user_hash', userHash],
+          ['user_state_etag', ''],
+          ['user_state_head_revisions', headRevsSerialized],
+        ]);
       }
-      await this.setMetaValuesAtomic(entries);
-      this.userStateSyncedOnce = true;
-    } else if (decryptFailureCount > 0) {
-      const safeCursorRev = Number.isFinite(minFailedRev)
-        ? Math.max(cursorRev, Math.min(maxRev, Math.max(0, minFailedRev - 1)))
-        : cursorRev;
-      await this.setMetaValuesAtomic([
-        ['user_state_user_hash', userHash],
-        ['user_state_cursor_rev', safeCursorRev],
-        ['user_state_etag', ''],
-        ['user_state_head_revisions', headRevsSerialized],
-      ]);
-    } else {
-      // Incomplete pagination (has_more still true or stalled cursor): keep cursorRev & clear ETag!
-      await this.setMetaValuesAtomic([
-        ['user_state_user_hash', userHash],
-        ['user_state_etag', ''],
-        ['user_state_head_revisions', headRevsSerialized],
-      ]);
     }
 
     if (progressMerged > 0) {
