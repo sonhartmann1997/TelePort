@@ -2040,7 +2040,7 @@ async function tpV15HandleTelegramFloodWait(resp, data, rawDb = null, botTarget 
     try {
       if (typeof countD1Subrequest === "function") countD1Subrequest();
       await rawDb
-        .prepare("UPDATE delivery_bots SET flood_until = ?1, updated_at = ?2 WHERE lower(bot_username) = ?3")
+        .prepare("UPDATE delivery_bots SET flood_until = ?1, updated_at = ?2 WHERE lower(bot_username) = ?3 AND zone != 'custom_webhook'")
         .bind(untilMs, Date.now(), cleanUser)
         .run();
       floodPersisted = true;
@@ -2516,7 +2516,7 @@ async function tpV15VerifyTpMeshEnvelope(rawText, env, rawDb, options = {}) {
     const claimBytes = new Uint8Array(12);
     crypto.getRandomValues(claimBytes);
     const claimTag = `tpmesh_inflight:${tpV1BytesToHex(claimBytes)}`;
-    const leaseUntilMs = nowMs + 30000;
+    const leaseUntilMs = nowMs + 60000;
     if (typeof countD1Subrequest === "function") countD1Subrequest();
     const claimRes = await rawDb
       .prepare(
@@ -2566,7 +2566,7 @@ async function tpV15SelectHealthyDeliveryBot(rawDb, channelId, excludeBotUsernam
   if (typeof countD1Subrequest === "function") countD1Subrequest();
   const res = await rawDb
     .prepare(
-      "SELECT bot_id, bot_username, zone, mode, peer_origin, accessible_channels_json, flood_until, last_used_at FROM delivery_bots WHERE is_active = 1 AND health_status = 'healthy' AND flood_until < ?1 ORDER BY last_used_at ASC, fail_count ASC LIMIT 20"
+      "SELECT bot_id, bot_username, zone, mode, peer_origin, accessible_channels_json, flood_until, last_used_at FROM delivery_bots WHERE is_active = 1 AND zone != 'custom_webhook' AND health_status = 'healthy' AND flood_until < ?1 ORDER BY last_used_at ASC, fail_count ASC LIMIT 20"
     )
     .bind(now)
     .all();
@@ -2636,23 +2636,52 @@ async function tpV15IngestTpMeshDocument(env, rawDb, docObj, meshMeta) {
     if (!botToken) {
       return { ingested: false, reason: "BOT_TOKEN_MISSING" };
     }
+    const fetchSignal = typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function" ? AbortSignal.timeout(8000) : undefined;
     const gfRes = await fetch(
       `https://api.telegram.org/bot${botToken}/getFile?file_id=${encodeURIComponent(fileId)}`,
-      { method: "GET" }
+      { method: "GET", ...(fetchSignal ? { signal: fetchSignal } : {}) }
     );
     const gfData = await gfRes.json().catch(() => null);
     const filePath = String(gfData?.result?.file_path || "").trim();
     if (!gfRes.ok || !gfData?.ok || !filePath) {
       return { ingested: false, reason: "GET_FILE_FAILED" };
     }
+    const dlSignal = typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function" ? AbortSignal.timeout(8000) : undefined;
     const dlRes = await fetch(`https://api.telegram.org/file/bot${botToken}/${filePath}`, {
       method: "GET",
+      ...(dlSignal ? { signal: dlSignal } : {}),
     });
     if (!dlRes.ok) {
       return { ingested: false, reason: `DOWNLOAD_HTTP_${dlRes.status}` };
     }
-    const rawBytes = new Uint8Array(await dlRes.arrayBuffer());
-    if (rawBytes.byteLength === 0 || rawBytes.byteLength > 131072) {
+    const TPMESH_MAX_BYTES = 131072;
+    let rawBytes;
+    if (dlRes.body && typeof dlRes.body.getReader === "function") {
+      const reader = dlRes.body.getReader();
+      const chunks = [];
+      let total = 0;
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        if (value && value.byteLength > 0) {
+          total += value.byteLength;
+          if (total > TPMESH_MAX_BYTES) {
+            await reader.cancel().catch(() => {});
+            return { ingested: false, reason: "PAYLOAD_SIZE_OUT_OF_RANGE" };
+          }
+          chunks.push(value);
+        }
+      }
+      rawBytes = new Uint8Array(total);
+      let off = 0;
+      for (const c of chunks) {
+        rawBytes.set(c, off);
+        off += c.byteLength;
+      }
+    } else {
+      rawBytes = new Uint8Array(await dlRes.arrayBuffer());
+    }
+    if (rawBytes.byteLength === 0 || rawBytes.byteLength > TPMESH_MAX_BYTES) {
       return { ingested: false, reason: "PAYLOAD_SIZE_OUT_OF_RANGE" };
     }
     const actualShaHex = tpV1BytesToHex(
@@ -2679,12 +2708,16 @@ async function tpV15IngestTpMeshDocument(env, rawDb, docObj, meshMeta) {
     }
 
     const now = Date.now();
-    let maxRev = Math.max(0, Math.floor(Number(parsed.head_revision || 0) || 0));
+    const rawHeadRev = parsed.head_revision === undefined || parsed.head_revision === null ? 0 : Number(parsed.head_revision);
+    if (!Number.isSafeInteger(rawHeadRev) || rawHeadRev < 0) {
+      return { ingested: false, reason: "INVALID_HEAD_REVISION" };
+    }
+    let maxRev = rawHeadRev;
 
     const rawCatRows = Array.isArray(parsed.catalog_rows) ? parsed.catalog_rows : [];
     const rawSrcRows = Array.isArray(parsed.sources_rows) ? parsed.sources_rows : [];
-    // Cloudflare Free Tier <= 50 subrequests/request:
-    // Cap total rows at 600 and pack multi-row INSERTs under D1's 100-param / 80KB-SQL limits (~2 D1 batches max).
+    // Cloudflare Free Tier <= 50 subrequests/request & single atomic D1 batch (<= 50 statements):
+    // Keep total rows <= 430 (<= 48 multi-row INSERTs + UPDATE system_meta + UPDATE admin_nonces <= 50).
     const TP_V15_TPMESH_MAX_TOTAL_ROWS = 600;
     if (rawCatRows.length + rawSrcRows.length > TP_V15_TPMESH_MAX_TOTAL_ROWS) {
       return {
@@ -2695,6 +2728,17 @@ async function tpV15IngestTpMeshDocument(env, rawDb, docObj, meshMeta) {
       };
     }
 
+    const parseStrictBoolFlag = (v) => {
+      if (v === undefined || v === null || v === 0 || v === false) return 0;
+      if (v === 1 || v === true) return 1;
+      return -1;
+    };
+    const parseSafeNonNegInt = (v, fallback = 0) => {
+      if (v === undefined || v === null || v === "") return fallback;
+      const n = Number(v);
+      return Number.isSafeInteger(n) && n >= 0 ? n : -1;
+    };
+
     // Strict fail-closed validation of ALL rows BEFORE any D1 write or nonce commit (no silent `continue` skips!)
     const validCatRows = [];
     for (let i = 0; i < rawCatRows.length; i++) {
@@ -2703,21 +2747,27 @@ async function tpV15IngestTpMeshDocument(env, rawDb, docObj, meshMeta) {
         return { ingested: false, reason: "INVALID_CATALOG_ROW", row_index: i };
       }
       const mediaId = String(row.media_id || "").trim();
-      const tmdbId = Math.floor(Number(row.tmdb_id || 0) || 0);
+      const tmdbId = parseSafeNonNegInt(row.tmdb_id, 0);
       const mediaType = String(row.media_type || "").trim();
-      const revId = Math.floor(Number(row.revision_id || 0) || 0);
-      const keyVer = Math.floor(Number(row.key_version || 1) || 1);
-      const isDel = Number(row.is_deleted ? 1 : 0);
-      const delAt = Math.floor(Number(row.deleted_at || 0) || 0);
+      const revId = parseSafeNonNegInt(row.revision_id, 0);
+      const keyVer = parseSafeNonNegInt(row.key_version, 1);
+      const isDel = parseStrictBoolFlag(row.is_deleted);
+      const delAt = parseSafeNonNegInt(row.deleted_at, 0);
       const encMeta = String(row.encrypted_meta_b64u || "").trim();
-      const updAt = Math.floor(Number(row.updated_at || now) || now);
+      const updAt = parseSafeNonNegInt(row.updated_at, now);
       if (
         !tpV1IsValidSafeId(mediaId) ||
         tmdbId <= 0 ||
         (mediaType !== "movie" && mediaType !== "tv") ||
         revId <= 0 ||
-        keyVer < 1
+        keyVer < 1 ||
+        isDel < 0 ||
+        delAt < 0 ||
+        updAt < 0
       ) {
+        return { ingested: false, reason: "INVALID_CATALOG_ROW", row_index: i };
+      }
+      if (isDel === 1 && encMeta.length > 0) {
         return { ingested: false, reason: "INVALID_CATALOG_ROW", row_index: i };
       }
       if (
@@ -2738,16 +2788,29 @@ async function tpV15IngestTpMeshDocument(env, rawDb, docObj, meshMeta) {
         return { ingested: false, reason: "INVALID_SOURCE_ROW", row_index: i };
       }
       const mediaId = String(row.media_id || "").trim();
-      const tmdbId = Math.floor(Number(row.tmdb_id || 0) || 0);
-      const season = Math.max(0, Math.floor(Number(row.season || 0) || 0));
-      const episode = Math.max(0, Math.floor(Number(row.episode || 0) || 0));
-      const revId = Math.floor(Number(row.revision_id || 0) || 0);
-      const keyVer = Math.floor(Number(row.key_version || 1) || 1);
-      const isDel = Number(row.is_deleted ? 1 : 0);
-      const delAt = Math.floor(Number(row.deleted_at || 0) || 0);
+      const tmdbId = parseSafeNonNegInt(row.tmdb_id, 0);
+      const season = parseSafeNonNegInt(row.season, 0);
+      const episode = parseSafeNonNegInt(row.episode, 0);
+      const revId = parseSafeNonNegInt(row.revision_id, 0);
+      const keyVer = parseSafeNonNegInt(row.key_version, 1);
+      const isDel = parseStrictBoolFlag(row.is_deleted);
+      const delAt = parseSafeNonNegInt(row.deleted_at, 0);
       const encSources = String(row.encrypted_sources_b64u || "").trim();
-      const updAt = Math.floor(Number(row.updated_at || now) || now);
-      if (!tpV1IsValidSafeId(mediaId) || tmdbId <= 0 || revId <= 0 || keyVer < 1) {
+      const updAt = parseSafeNonNegInt(row.updated_at, now);
+      if (
+        !tpV1IsValidSafeId(mediaId) ||
+        tmdbId <= 0 ||
+        season < 0 ||
+        episode < 0 ||
+        revId <= 0 ||
+        keyVer < 1 ||
+        isDel < 0 ||
+        delAt < 0 ||
+        updAt < 0
+      ) {
+        return { ingested: false, reason: "INVALID_SOURCE_ROW", row_index: i };
+      }
+      if (isDel === 1 && encSources.length > 0) {
         return { ingested: false, reason: "INVALID_SOURCE_ROW", row_index: i };
       }
       if (
@@ -2853,9 +2916,19 @@ async function tpV15IngestTpMeshDocument(env, rawDb, docObj, meshMeta) {
       );
     }
 
+    if (stmts.length > 50) {
+      return {
+        ingested: false,
+        reason: "TPMESH_BATCH_LIMIT_EXCEEDED",
+        statements: stmts.length,
+        max_statements: 50,
+      };
+    }
+
     if (stmts.length > 0) {
       try {
-        const batchResults = await d1BatchChunked(rawDb, stmts);
+        if (typeof countD1Subrequest === "function") countD1Subrequest();
+        const batchResults = await rawDb.batch(stmts);
         if (hasClaimLease) {
           const nonceRes = batchResults[batchResults.length - 1];
           if (Number(nonceRes?.meta?.changes ?? 0) !== 1) {

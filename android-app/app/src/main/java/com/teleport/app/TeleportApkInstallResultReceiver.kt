@@ -17,7 +17,24 @@ import android.content.Intent
 class TeleportApkInstallResultReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context?, intent: Intent?) {
         val appCtx = context?.applicationContext ?: context ?: return
-        val outcome = TeleportAppUpdater.verifyAndParsePackageInstallerCallback(appCtx, intent) ?: return
-        TeleportAppUpdater.dispatchVerifiedInstallCallback(appCtx, outcome)
+        val pendingResult = goAsync()
+        var handedOff = false
+        try {
+            val outcome = TeleportAppUpdater.verifyAndParsePackageInstallerCallback(appCtx, intent) ?: return
+            handedOff = true
+            TeleportAppUpdater.dispatchVerifiedInstallCallback(appCtx, outcome) {
+                try {
+                    pendingResult.finish()
+                } catch (_e: Exception) {
+                }
+            }
+        } finally {
+            if (!handedOff) {
+                try {
+                    pendingResult.finish()
+                } catch (_e: Exception) {
+                }
+            }
+        }
     }
 }

@@ -38,7 +38,7 @@
         const fromLoc = (typeof location !== "undefined" && location && location.origin) ? _tpNormalizeValidatedOriginClient(location.origin) : "";
         return fromLoc || "";
       }
-      const API_BASE = (getSafeWorkerOriginClient() || _safeBootWorkerOrigin || (typeof location !== "undefined" ? location.origin : "")) + "/api/tma";
+      const API_BASE = getSafeWorkerOriginClient() + "/api/tma";
       const tg = window.Telegram && window.Telegram.WebApp ? window.Telegram.WebApp : null;
       window._tmaHomeScreenStatus = "unknown";
       window._tmaAppDeactivated = false;
@@ -2136,7 +2136,10 @@
             offsetMs = Number((res && res.offsetMs) || 0);
           } else {
             const t0 = Date.now();
-            const healthOriginBase = String((typeof __TMA_BOOT !== "undefined" && __TMA_BOOT && __TMA_BOOT.workerOrigin) || (typeof location !== "undefined" ? location.origin : "")).replace(/\\/+$/, "");
+            const healthOriginBase = getSafeWorkerOriginClient();
+            if (!healthOriginBase) {
+              throw new Error("WORKER_ORIGIN_MISSING");
+            }
             const r = await fetch(healthOriginBase + "/health", { method: "GET", cache: "no-store" });
             const t1 = Date.now();
             const d = await r.json().catch(() => null);

@@ -1575,7 +1575,7 @@
       if (typeof countD1Subrequest === "function") countD1Subrequest();
       const rows = await rawDb
         .prepare(
-          "SELECT bot_id, bot_username, zone, mode, peer_origin, accessible_channels_json, is_active, health_status, flood_until, fail_count, last_used_at, created_at, updated_at FROM delivery_bots ORDER BY zone ASC, bot_id ASC"
+          "SELECT bot_id, bot_username, zone, mode, peer_origin, accessible_channels_json, is_active, health_status, flood_until, fail_count, last_used_at, created_at, updated_at FROM delivery_bots WHERE zone != 'custom_webhook' ORDER BY zone ASC, bot_id ASC"
         )
         .all();
       return tpV1JsonResponse(request, url, env, {
@@ -1611,7 +1611,7 @@
       if (isActive === 1 && channels.length > 0) {
         if (typeof countD1Subrequest === "function") countD1Subrequest();
         const existingBots = await rawDb
-          .prepare("SELECT bot_id, accessible_channels_json FROM delivery_bots WHERE is_active = 1 AND bot_id != ?1")
+          .prepare("SELECT bot_id, accessible_channels_json FROM delivery_bots WHERE is_active = 1 AND zone != 'custom_webhook' AND bot_id != ?1")
           .bind(botId)
           .all();
         const chCount = new Map();
@@ -2262,9 +2262,9 @@
         if (
           (!hasSchema1 && !hasVersion1) ||
           (!hasSchema1 && envelopeVer !== "0x02") ||
-          !Number.isInteger(keyVersion) ||
+          !Number.isSafeInteger(keyVersion) ||
           keyVersion < 1 ||
-          !Number.isInteger(snapshotRevisionId) ||
+          !Number.isSafeInteger(snapshotRevisionId) ||
           snapshotRevisionId < 1 ||
           (hasTotalItems && (!Number.isSafeInteger(totalItems) || totalItems < 0)) ||
           (hasCreatedAtMs && (!Number.isSafeInteger(createdAtMs) || createdAtMs < 0)) ||
@@ -2444,37 +2444,57 @@
           }
         }
 
-        // Anti-Rollback per db_epoch_id against previously stored KV manifest
+        // Anti-Rollback per db_epoch_id against previous KV manifest (fail closed on KV read/parse errors)
+        let prevRaw;
         try {
-          const prevRaw = await kvBinding.get(SNAP_MANIFEST_KV_ENTRY);
-          if (prevRaw) {
-            const prevManifest = JSON.parse(prevRaw);
-            const prevRev = Number(
-              prevManifest?.snapshot_rev ?? prevManifest?.snapshot_revision_id ?? 0
+          prevRaw = await kvBinding.get(SNAP_MANIFEST_KV_ENTRY);
+        } catch (_prevReadErr) {
+          return tpV1JsonResponse(
+            request,
+            url,
+            env,
+            { ok: false, error: "SNAPSHOT_KV_UNAVAILABLE" },
+            503
+          );
+        }
+        if (prevRaw) {
+          let prevManifest;
+          try {
+            prevManifest = JSON.parse(prevRaw);
+          } catch (_prevParseErr) {
+            return tpV1JsonResponse(
+              request,
+              url,
+              env,
+              { ok: false, error: "SNAPSHOT_KV_CORRUPT" },
+              503
             );
-            const prevEpoch = String(prevManifest?.db_epoch_id || "").trim();
-            if (
-              Number.isInteger(prevRev) &&
-              prevRev > 0 &&
-              prevEpoch === dbEpochId &&
-              snapshotRevisionId < prevRev
-            ) {
-              return tpV1JsonResponse(
-                request,
-                url,
-                env,
-                {
-                  ok: false,
-                  error: "SNAPSHOT_REVISION_ROLLBACK",
-                  current_snapshot_rev: prevRev,
-                  requested_snapshot_rev: snapshotRevisionId,
-                  db_epoch_id: dbEpochId,
-                },
-                409
-              );
-            }
           }
-        } catch (_prevErr) {}
+          const prevRev = Number(
+            prevManifest?.snapshot_rev ?? prevManifest?.snapshot_revision_id ?? 0
+          );
+          const prevEpoch = String(prevManifest?.db_epoch_id || "").trim();
+          if (
+            Number.isSafeInteger(prevRev) &&
+            prevRev > 0 &&
+            prevEpoch === dbEpochId &&
+            snapshotRevisionId < prevRev
+          ) {
+            return tpV1JsonResponse(
+              request,
+              url,
+              env,
+              {
+                ok: false,
+                error: "SNAPSHOT_REVISION_ROLLBACK",
+                current_snapshot_rev: prevRev,
+                requested_snapshot_rev: snapshotRevisionId,
+                db_epoch_id: dbEpochId,
+              },
+              409
+            );
+          }
+        }
 
         const cleanManifest = {
           schema: 1,

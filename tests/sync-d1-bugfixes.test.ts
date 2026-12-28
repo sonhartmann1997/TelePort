@@ -597,8 +597,10 @@ async function runTests(): Promise<void> {
         false
       );
       sync2.flushPendingOnPageHideOrHidden();
-      // Give microtask a tick for keepalive fetch invocation
-      await new Promise((r) => setTimeout(r, 25));
+      // Give async worker bridge enough time to complete on loaded CI/local CPUs
+      for (let waitIdx = 0; waitIdx < 100 && keepaliveStatuses.length === 0; waitIdx++) {
+        await new Promise((r) => setTimeout(r, 10));
+      }
       assert.equal(keepalivePayloads.length, 1, 'Keepalive flush must send pending watchlist entry');
       assert.equal(
         keepalivePayloads[0].aad_revision_id,

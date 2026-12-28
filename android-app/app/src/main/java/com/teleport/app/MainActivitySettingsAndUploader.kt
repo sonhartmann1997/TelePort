@@ -27,6 +27,7 @@ import android.os.Looper
 import android.os.VibrationEffect
 import android.os.Vibrator
 import android.os.VibratorManager
+import kotlinx.coroutines.ensureActive
 import android.text.InputType
 import android.view.Gravity
 import android.view.HapticFeedbackConstants
@@ -928,6 +929,7 @@ internal fun MainActivity.openNativeAppUpdateDialog() {
                         expectedMinVersionCode = info.remoteVersionCode,
                         precomputedSha256Hex = dl.actualSha256Hex
                     )
+                    kotlinx.coroutines.currentCoroutineContext().ensureActive()
                     Result.success(Pair(dl, verify))
                 } catch (ce: CancellationException) {
                     try { downloadedFile?.delete() } catch (_e: Exception) {}
@@ -937,7 +939,14 @@ internal fun MainActivity.openNativeAppUpdateDialog() {
                     Result.failure(err)
                 }
             }
-            if (isFinishing || isDestroyed || !dialog.isShowing) return@launch
+            if (isFinishing || isDestroyed || !dialog.isShowing) {
+                outcome.getOrNull()?.first?.apkFile?.let { f ->
+                    if (pendingVerifiedUpdateApkFile?.absolutePath != f.absolutePath) {
+                        try { f.delete() } catch (_e: Exception) {}
+                    }
+                }
+                return@launch
+            }
             downloadInFlight = false
             progressBar.visibility = View.GONE
             recheckBtn.isEnabled = true

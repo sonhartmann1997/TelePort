@@ -2222,7 +2222,7 @@ async function tpV14HandleRequestSlab(request, url, env, ctx, preParsedBody = nu
       if (typeof countD1Subrequest === "function") countD1Subrequest();
       const healthRowsRes = await rawDb
         .prepare(
-          "SELECT LOWER(bot_username) AS u, health_status, flood_until, fail_count FROM delivery_bots WHERE is_active = 1"
+          "SELECT LOWER(bot_username) AS u, health_status, flood_until, fail_count FROM delivery_bots WHERE is_active = 1 AND zone != 'custom_webhook'"
         )
         .all();
       const healthByUser = new Map();
@@ -2494,7 +2494,7 @@ async function tpV14HandleRequestSlab(request, url, env, ctx, preParsedBody = nu
               if (typeof countD1Subrequest === "function") countD1Subrequest();
               await rawDb
                 .prepare(
-                  "UPDATE delivery_bots SET health_status = 'healthy', flood_until = 0, fail_count = 0, last_used_at = ?1, updated_at = ?1 WHERE LOWER(bot_username) = ?2 AND (health_status != 'healthy' OR flood_until > 0 OR fail_count > 0)"
+                  "UPDATE delivery_bots SET health_status = 'healthy', flood_until = 0, fail_count = 0, last_used_at = ?1, updated_at = ?1 WHERE LOWER(bot_username) = ?2 AND zone != 'custom_webhook' AND (health_status != 'healthy' OR flood_until > 0 OR fail_count > 0)"
                 )
                 .bind(Date.now(), candidateUsername.toLowerCase())
                 .run();
@@ -2524,7 +2524,7 @@ async function tpV14HandleRequestSlab(request, url, env, ctx, preParsedBody = nu
             if (typeof countD1Subrequest === "function") countD1Subrequest();
             await rawDb
               .prepare(
-                "UPDATE delivery_bots SET flood_until = ?1, fail_count = fail_count + 1, updated_at = ?2 WHERE LOWER(bot_username) = ?3"
+                "UPDATE delivery_bots SET flood_until = ?1, fail_count = fail_count + 1, updated_at = ?2 WHERE LOWER(bot_username) = ?3 AND zone != 'custom_webhook'"
               )
               .bind(floodUntilMs, Date.now(), candidateUsername.toLowerCase())
               .run();
@@ -2569,7 +2569,7 @@ async function tpV14HandleRequestSlab(request, url, env, ctx, preParsedBody = nu
             if (typeof countD1Subrequest === "function") countD1Subrequest();
             await rawDb
               .prepare(
-                "UPDATE delivery_bots SET health_status = 'missing_channel_admin', fail_count = fail_count + 1, updated_at = ?1 WHERE LOWER(bot_username) = ?2"
+                "UPDATE delivery_bots SET health_status = 'missing_channel_admin', fail_count = fail_count + 1, updated_at = ?1 WHERE LOWER(bot_username) = ?2 AND zone != 'custom_webhook'"
               )
               .bind(Date.now(), candidateUsername.toLowerCase())
               .run();

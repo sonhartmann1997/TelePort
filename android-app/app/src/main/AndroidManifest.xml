@@ -23,6 +23,23 @@
         android:name="android.software.leanback"
         android:required="false" />
 
+    <!-- Android 11+ package visibility for validating PackageInstaller confirmation intents (no QUERY_ALL_PACKAGES) -->
+    <queries>
+        <package android:name="com.android.packageinstaller" />
+        <package android:name="com.google.android.packageinstaller" />
+        <package android:name="com.amazon.packageinstaller" />
+        <package android:name="com.samsung.android.packageinstaller" />
+        <package android:name="com.miui.packageinstaller" />
+        <package android:name="com.oplus.packageinstaller" />
+        <package android:name="com.coloros.packageinstaller" />
+        <package android:name="com.vivo.packageinstaller" />
+        <package android:name="com.huawei.packageinstaller" />
+        <intent>
+            <action android:name="android.intent.action.VIEW" />
+            <data android:mimeType="application/vnd.android.package-archive" />
+        </intent>
+    </queries>
+
     <application
         android:name=".TelePortApplication"
         android:allowBackup="false"

@@ -577,6 +577,7 @@ export class TelePortCatalogSyncEngine {
       savedCursorRev,
       savedDbEpochId,
       savedProfileHeadRevsJson,
+      savedUserStateUserHash,
     ] = await Promise.all([
       this.storage.getAll<DecryptedCatalogEntry>(CATALOG_IDB_STORES.MEDIA_CATALOG),
       this.storage.getAll<WatchProgressRecord>(CATALOG_IDB_STORES.WATCH_PROGRESS),
@@ -584,6 +585,7 @@ export class TelePortCatalogSyncEngine {
       this.getMetaValue<number>('catalog_cursor_rev', 0),
       this.getMetaValue<string>('db_epoch_id', ''),
       this.getMetaValue<string>('user_state_head_revisions', ''),
+      this.getMetaValue<string>('user_state_user_hash', ''),
     ]);
 
     let maxRowRev = 0;
@@ -612,8 +614,13 @@ export class TelePortCatalogSyncEngine {
     );
     this.cachedDbEpochId = String(savedDbEpochId || '').trim();
 
+    const activeKeyringUh = String(this.keyring.getMeta().user_hash || '').trim();
+    const userStateMatchesActive =
+      !activeKeyringUh ||
+      !savedUserStateUserHash ||
+      String(savedUserStateUserHash).trim() === activeKeyringUh;
     this.profileHeadRevisionMap.clear();
-    if (savedProfileHeadRevsJson) {
+    if (userStateMatchesActive && savedProfileHeadRevsJson) {
       try {
         const parsed = JSON.parse(savedProfileHeadRevsJson) as Record<string, unknown>;
         if (parsed && typeof parsed === 'object') {
@@ -631,7 +638,9 @@ export class TelePortCatalogSyncEngine {
     for (const p of progressRows) {
       if (p && p.progress_key) {
         this.progressMap.set(p.progress_key, p);
-        this.recordProfileHeadRevision(p.profile_id || 'default', Number(p.revision_id || 0));
+        if (userStateMatchesActive) {
+          this.recordProfileHeadRevision(p.profile_id || 'default', Number(p.revision_id || 0));
+        }
       }
     }
 
@@ -639,7 +648,9 @@ export class TelePortCatalogSyncEngine {
     for (const w of watchlistRows) {
       if (w && w.watchlist_key) {
         this.watchlistMap.set(w.watchlist_key, w);
-        this.recordProfileHeadRevision(w.profile_id || 'default', Number(w.revision_id || 0));
+        if (userStateMatchesActive) {
+          this.recordProfileHeadRevision(w.profile_id || 'default', Number(w.revision_id || 0));
+        }
       }
     }
   }
@@ -1465,6 +1476,7 @@ export class TelePortCatalogSyncEngine {
               const chunks = Array.isArray(r2Manifest?.chunks) ? r2Manifest.chunks : [];
               const r2EpochId = String(r2Manifest?.db_epoch_id || '').trim();
               const isR2EpochChange = Boolean(r2EpochId && dbEpochId && r2EpochId !== dbEpochId);
+              const epochMissingMismatch = Boolean(dbEpochId && !r2EpochId);
               const revDelta = snapRev - cursorRev;
               const meetsRevThreshold = isR2EpochChange
                 ? snapRev > 0
@@ -1477,6 +1489,7 @@ export class TelePortCatalogSyncEngine {
               // Strict Ed25519 verification + Anti-Rollback (snapshot_rev > local cursorRev, or Worker-confirmed epoch change)
               if (
                 sigValid &&
+                !epochMissingMismatch &&
                 workerEpochConfirmed &&
                 Number.isSafeInteger(snapRev) &&
                 meetsRevThreshold &&
@@ -2462,6 +2475,7 @@ export class TelePortCatalogSyncEngine {
           await this.setMetaValuesAtomic([
             ['catalog_cursor_rev', cursorRev],
             ['catalog_cursor_id', cursorId],
+            ['catalog_etag', ''],
             ...(dbEpochId ? ([['db_epoch_id', dbEpochId]] as Array<[string, string]>) : []),
           ]);
           const effectiveTotal = Math.max(this.catalogMap.size, lastTotalEstimate, lastHeadRev);
@@ -3759,7 +3773,7 @@ export class TelePortCatalogSyncEngine {
         } catch (_e) {}
       } else {
         nextRevByProfile.set(profileId, expectedNextRev + 1);
-        void this.syncSingleWatchProgressRecord(rec, { keepalive: true }).catch(() => {});
+        void this.syncSingleWatchProgressRecord(rec, { keepalive: true, overrideAadRevisionId: expectedNextRev }).catch(() => {});
       }
     }
 
@@ -3806,7 +3820,7 @@ export class TelePortCatalogSyncEngine {
         } catch (_e) {}
       } else {
         nextRevByProfile.set(profileId, expectedNextRev + 1);
-        void this.syncSingleWatchlistRecord(wl, { keepalive: true }).catch(() => {});
+        void this.syncSingleWatchlistRecord(wl, { keepalive: true, overrideAadRevisionId: expectedNextRev }).catch(() => {});
       }
     }
   }
@@ -3824,7 +3838,7 @@ export class TelePortCatalogSyncEngine {
 
   private async syncSingleWatchProgressRecord(
     record: WatchProgressRecord,
-    opts: { keepalive?: boolean } = {},
+    opts: { keepalive?: boolean; overrideAadRevisionId?: number } = {},
     conflictDepth = 0
   ): Promise<boolean> {
     if (conflictDepth === 0) {
@@ -3837,7 +3851,7 @@ export class TelePortCatalogSyncEngine {
         }
         record = latestAfterWait;
       }
-      const runPromise = this._executeSingleWatchProgressSync(record, opts, 0);
+      const runPromise = this._executeSingleWatchProgressSync(record, opts, 0, opts.overrideAadRevisionId);
       this.progressSyncInFlight.set(record.progress_key, runPromise);
       try {
         return await runPromise;
@@ -3847,7 +3861,7 @@ export class TelePortCatalogSyncEngine {
         }
       }
     }
-    return this._executeSingleWatchProgressSync(record, opts, conflictDepth);
+    return this._executeSingleWatchProgressSync(record, opts, conflictDepth, opts.overrideAadRevisionId);
   }
 
   private async _executeSingleWatchProgressSync(
@@ -4337,7 +4351,7 @@ export class TelePortCatalogSyncEngine {
 
   private async syncSingleWatchlistRecord(
     record: WatchlistRecord,
-    opts: { keepalive?: boolean } = {},
+    opts: { keepalive?: boolean; overrideAadRevisionId?: number } = {},
     conflictDepth = 0
   ): Promise<boolean> {
     if (conflictDepth === 0) {
@@ -4350,7 +4364,7 @@ export class TelePortCatalogSyncEngine {
         }
         record = latestAfterWait;
       }
-      const runPromise = this._executeSingleWatchlistSync(record, opts, 0);
+      const runPromise = this._executeSingleWatchlistSync(record, opts, 0, opts.overrideAadRevisionId);
       this.watchlistSyncInFlight.set(record.watchlist_key, runPromise);
       try {
         return await runPromise;
@@ -4360,7 +4374,7 @@ export class TelePortCatalogSyncEngine {
         }
       }
     }
-    return this._executeSingleWatchlistSync(record, opts, conflictDepth);
+    return this._executeSingleWatchlistSync(record, opts, conflictDepth, opts.overrideAadRevisionId);
   }
 
   private async _executeSingleWatchlistSync(

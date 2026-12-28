@@ -236,7 +236,12 @@ function acquireUploadLock(chunksDir, label = 'scheduled-catalog-upload') {
       assertNotSymlinkOrForeignFile(lockPath, 'uploadLock');
       let existing = null;
       try {
-        existing = JSON.parse(fs.readFileSync(lockPath, 'utf8'));
+        const rfd = fs.openSync(lockPath, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0));
+        try {
+          existing = JSON.parse(fs.readFileSync(rfd, 'utf8'));
+        } finally {
+          fs.closeSync(rfd);
+        }
       } catch {}
       const holderPid = Number(existing?.pid ?? 0);
       if (holderPid > 0 && isPidAlive(holderPid)) {
@@ -249,7 +254,7 @@ function acquireUploadLock(chunksDir, label = 'scheduled-catalog-upload') {
       }
       // Stale lock from a dead process — reclaim cleanly and retry once
       try {
-        fs.unlinkSync(lockPath);
+        safeUnlinkRegularFile(lockPath);
       } catch {}
     }
   }

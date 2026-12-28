@@ -643,7 +643,7 @@ class TeleportLocalCatalogDb(
         return try {
             getAvailableInternalStorageBytes() >= minBytes
         } catch (_e: Exception) {
-            true
+            false
         }
     }
 
@@ -1600,7 +1600,6 @@ class TeleportLocalCatalogDb(
                     """.trimIndent()
                 )
                 db.execSQL("DELETE FROM media_catalog_fts_rowid;")
-                ftsRowidBackfilled = true
                 db.execSQL("DELETE FROM media_sources;")
 
                 for ((cIdx, stagedFile) in stagedEncryptedFiles.withIndex()) {
@@ -1624,6 +1623,7 @@ class TeleportLocalCatalogDb(
                 }
                 db.update("local_sync_meta", SQLiteDatabase.CONFLICT_NONE, cv, "id = 1", emptyArray())
                 db.setTransactionSuccessful()
+                ftsRowidBackfilled = true
             } finally {
                 db.endTransaction()
             }
@@ -1649,6 +1649,9 @@ class TeleportLocalCatalogDb(
         val snapKv = manifest.keyVersion
         val snapEpoch = manifest.dbEpochId?.trim().orEmpty()
         val existingEpoch = getSyncMeta().dbEpochId.trim()
+        if (existingEpoch.isNotEmpty() && snapEpoch.isEmpty()) {
+            return null
+        }
         val isEpochChange = existingEpoch.isNotEmpty() && snapEpoch.isNotEmpty() && existingEpoch != snapEpoch
         if ((!isEpochChange && snapRev <= currentLastRev) || snapRev <= 0L || snapKv < 1 || manifest.chunks.isEmpty()) {
             return null
@@ -2108,7 +2111,9 @@ class TeleportLocalCatalogDb(
             val snapEpoch = manifest.optString("db_epoch_id", "").trim()
             val totalEstimate = manifest.optInt("total_items", 0)
             val parts = manifest.optJSONArray("parts") ?: return null
+            if (parts.length() > 100) return null
             val existingEpoch = getSyncMeta().dbEpochId.trim()
+            if (existingEpoch.isNotEmpty() && snapEpoch.isEmpty()) return null
             val isEpochChange = existingEpoch.isNotEmpty() && snapEpoch.isNotEmpty() && existingEpoch != snapEpoch
             if ((!isEpochChange && snapRev <= currentLastRev) || snapRev <= 0L || parts.length() == 0) return null
 

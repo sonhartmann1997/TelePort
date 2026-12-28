@@ -30,7 +30,7 @@
     const headers = {
       "Access-Control-Allow-Methods": "GET, POST, DELETE, OPTIONS",
       "Access-Control-Allow-Headers": "Content-Type, Authorization, X-Telegram-Init-Data, X-Telegram-Launch-Token, X-Tma-Settings, X-Teleport-Session, X-Device-Id",
-      "Access-Control-Expose-Headers": "Date, Retry-After, ETag",
+      "Access-Control-Expose-Headers": "Date, Retry-After, ETag, X-DB-Epoch-Id",
       "Vary": "Origin",
       "Content-Type": "application/json; charset=utf-8",
       "Cache-Control": "private, no-store",

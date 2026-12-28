@@ -43,6 +43,8 @@ import java.net.URL
 import java.security.MessageDigest
 import java.security.SecureRandom
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
 import java.util.UUID
 import java.util.concurrent.TimeUnit
 import kotlin.coroutines.resume
@@ -87,6 +89,11 @@ object TeleportAppUpdater {
     private var activePendingInstallSession: PendingInstallSession? = null
     private val listenerLock = Any()
     private var activeInstallResultListenerRef: WeakReference<InstallResultListener>? = null
+    private val activeDownloadFileNames = ConcurrentHashMap.newKeySet<String>()
+    private val pendingSessionDiskExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "tp-apk-session-disk").apply { isDaemon = true }
+    }
+    private const val TEMP_APK_GRACE_MS = 20L * 60L * 1000L
 
     private val HEX_64_REGEX = Regex("\\A[0-9a-fA-F]{64}\\z")
     private val SAFE_DOWNLOAD_PATH_REGEX = Regex("\\A/download/[A-Za-z0-9._-]+\\.apk\\z")
@@ -641,6 +648,11 @@ object TeleportAppUpdater {
                     localVersionCode = localVersionCode
                 )
             }
+        } catch (io: IOException) {
+            if (call.isCanceled()) {
+                throw CancellationException("Update-Prüfung abgebrochen.", io)
+            }
+            throw io
         } finally {
             cancelHandle?.dispose()
         }
@@ -697,10 +709,12 @@ object TeleportAppUpdater {
         for (f in children) {
             try {
                 if (!f.isFile) continue
+                if (activeDownloadFileNames.contains(f.name)) continue
                 val lower = f.name.lowercase(Locale.ROOT)
                 val isFailedTemp = lower.endsWith(".tmp") || lower.endsWith(".part")
                 val ageMs = nowMs - f.lastModified()
-                if (isFailedTemp || ageMs >= maxAgeMs) {
+                val isStaleTemp = isFailedTemp && ageMs >= TEMP_APK_GRACE_MS
+                if (isStaleTemp || ageMs >= maxAgeMs) {
                     if (f.delete()) {
                         deleted++
                     }
@@ -811,6 +825,8 @@ object TeleportAppUpdater {
                     val dlToken = UUID.randomUUID().toString().replace("-", "").take(16)
                     val tmpFile = File(updatesDir, "teleport-update-$dlToken.apk.tmp")
                     val finalFile = File(updatesDir, "teleport-update-$dlToken.apk")
+                    activeDownloadFileNames.add(tmpFile.name)
+                    activeDownloadFileNames.add(finalFile.name)
 
                     val md = MessageDigest.getInstance("SHA-256")
                     val buf = ByteArray(IO_BUFFER_BYTES)
@@ -863,6 +879,9 @@ object TeleportAppUpdater {
                             throw CancellationException("APK-Download abgebrochen.", t)
                         }
                         throw t
+                    } finally {
+                        activeDownloadFileNames.remove(tmpFile.name)
+                        activeDownloadFileNames.remove(finalFile.name)
                     }
                 }
             } finally {
@@ -1081,13 +1100,33 @@ object TeleportAppUpdater {
         return File(context.noBackupFilesDir, PENDING_SESSION_FILE_NAME)
     }
 
-    private fun persistPendingSessionToDisk(context: Context, session: PendingInstallSession) {
+    private fun persistPendingSessionToDiskAtomic(context: Context, session: PendingInstallSession) {
         try {
             val f = pendingSessionFile(context)
             f.parentFile?.mkdirs()
+            val tmp = File(f.parentFile, "${PENDING_SESSION_FILE_NAME}.tmp")
             val payload = "${session.sessionId}:${session.nonce}:${session.createdAtMs}:${if (session.userActionConsumed) 1 else 0}"
-            f.writeText(payload, Charsets.UTF_8)
+            FileOutputStream(tmp).use { fos ->
+                fos.write(payload.toByteArray(Charsets.UTF_8))
+                fos.fd.sync()
+            }
+            if (!tmp.renameTo(f)) {
+                tmp.copyTo(f, overwrite = true)
+                tmp.delete()
+            }
         } catch (_e: Exception) {
+        }
+    }
+
+    private fun persistPendingSessionToDisk(context: Context, session: PendingInstallSession) {
+        val appCtx = context.applicationContext ?: context
+        if (isMainThreadSafe()) {
+            pendingSessionDiskExecutor.execute { persistPendingSessionToDiskAtomic(appCtx, session) }
+        } else {
+            try {
+                pendingSessionDiskExecutor.submit { persistPendingSessionToDiskAtomic(appCtx, session) }.get()
+            } catch (_e: Exception) {
+            }
         }
     }
 
@@ -1108,16 +1147,20 @@ object TeleportAppUpdater {
     }
 
     private fun deletePendingSessionFile(context: Context) {
-        val deleteAction = Runnable {
+        val appCtx = context.applicationContext ?: context
+        val op = Runnable {
             try {
-                pendingSessionFile(context).delete()
+                pendingSessionFile(appCtx).delete()
             } catch (_e: Exception) {
             }
         }
         if (isMainThreadSafe()) {
-            Thread(deleteAction, "tp-apk-session-clear").start()
+            pendingSessionDiskExecutor.execute(op)
         } else {
-            deleteAction.run()
+            try {
+                pendingSessionDiskExecutor.submit(op).get()
+            } catch (_e: Exception) {
+            }
         }
     }
 
@@ -1219,11 +1262,7 @@ object TeleportAppUpdater {
                 deletePendingSessionFile(appCtx)
             } else if (updatedForDisk != null) {
                 val toPersist = updatedForDisk!!
-                if (isMainThreadSafe()) {
-                    Thread({ persistPendingSessionToDisk(appCtx, toPersist) }, "tp-apk-session-upd").start()
-                } else {
-                    persistPendingSessionToDisk(appCtx, toPersist)
-                }
+                persistPendingSessionToDisk(appCtx, toPersist)
             }
         }
         return accepted
@@ -1298,6 +1337,10 @@ object TeleportAppUpdater {
         sanitized.flags = sanitized.flags and GRANT_URI_FLAGS_MASK.inv()
         sanitized.selector = null
         sanitized.clipData = null
+        sanitized.sourceBounds = null
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            sanitized.identifier = null
+        }
         if (sanitized.component?.packageName.equals(context.packageName, ignoreCase = true) ||
             sanitized.`package`.equals(context.packageName, ignoreCase = true)
         ) {
@@ -1484,12 +1527,24 @@ object TeleportAppUpdater {
         }
     }
 
-    internal fun dispatchVerifiedInstallCallback(appContext: Context, outcome: InstallCallbackOutcome) {
+    internal fun dispatchVerifiedInstallCallback(
+        appContext: Context,
+        outcome: InstallCallbackOutcome,
+        onBackgroundWorkComplete: (() -> Unit)? = null
+    ) {
         val listener = synchronized(listenerLock) { activeInstallResultListenerRef?.get() }
         if (listener != null) {
             try {
                 Handler(Looper.getMainLooper()).post {
                     listener.onInstallCallbackOutcome(outcome)
+                }
+                if (onBackgroundWorkComplete != null) {
+                    pendingSessionDiskExecutor.execute {
+                        try {
+                        } finally {
+                            onBackgroundWorkComplete()
+                        }
+                    }
                 }
                 return
             } catch (_e: Exception) {
@@ -1504,13 +1559,33 @@ object TeleportAppUpdater {
                     appContext.startActivity(launchIntent)
                 } catch (_e: Exception) {
                 }
+                if (onBackgroundWorkComplete != null) {
+                    pendingSessionDiskExecutor.execute {
+                        try {
+                        } finally {
+                            onBackgroundWorkComplete()
+                        }
+                    }
+                }
             }
             is InstallCallbackOutcome.Success -> {
-                Thread({ cleanupStagedApks(appContext) }, "tp-apk-cleanup").start()
+                pendingSessionDiskExecutor.execute {
+                    try {
+                        cleanupStagedApks(appContext)
+                    } finally {
+                        onBackgroundWorkComplete?.invoke()
+                    }
+                }
             }
             is InstallCallbackOutcome.Failure -> {
-                if (!outcome.allowFileProviderFallback) {
-                    Thread({ cleanupStagedApks(appContext) }, "tp-apk-cleanup").start()
+                pendingSessionDiskExecutor.execute {
+                    try {
+                        if (!outcome.allowFileProviderFallback) {
+                            cleanupStagedApks(appContext)
+                        }
+                    } finally {
+                        onBackgroundWorkComplete?.invoke()
+                    }
                 }
             }
         }

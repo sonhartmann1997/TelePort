@@ -3,7 +3,7 @@
 
 const TP_V1_CORS_ALLOW_HEADERS =
   "Content-Type, Authorization, X-Telegram-Init-Data, X-Teleport-Session, X-TMA-Session, X-Device-Id, X-TP-Device-Id, X-Device-Ts, X-Device-Sig, X-TP-User-Hash, X-Recovery-Pin-Token, X-Admin-Timestamp, X-Admin-Nonce, X-Admin-Sig, X-Admin-Signature, X-TP-Timestamp, X-TP-Signature, X-TP-Body-Sha256, X-Client-Timestamp, X-Health-Secret, X-Teleport-Health-Secret, If-None-Match, X-Idempotency-Key, X-TP-Idempotency-Key";
-const TP_V1_CORS_EXPOSE_HEADERS = "Date, Retry-After, ETag";
+const TP_V1_CORS_EXPOSE_HEADERS = "Date, Retry-After, ETag, X-DB-Epoch-Id";
 const TP_V1_BASE32_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
 const TP_V1_PAIRING_TTL_MS = 120 * 1000;
 const TP_V1_CHALLENGE_TTL_MS = 60 * 1000;

@@ -832,6 +832,9 @@ async function main(): Promise<void> {
       wRes.json.revision_id,
       'Parallel progress + watchlist writes on same profile must receive distinct revisions'
     );
+    // Clean up deliberately un-CAS'd K3 dummy rows (encrypted with hardcoded rev=1) so K7's full user-state pull verifies real decryption.
+    sqlite.prepare('DELETE FROM watch_progress WHERE user_hash = ? AND media_id = ?').run(userHashA, mediaIdP);
+    sqlite.prepare('DELETE FROM watchlist WHERE user_hash = ? AND media_id = ?').run(userHashA, mediaIdW);
 
     results.push({
       id: 'K1',

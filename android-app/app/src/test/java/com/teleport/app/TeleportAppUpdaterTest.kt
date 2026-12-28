@@ -828,9 +828,13 @@ class TeleportAppUpdaterTest {
             val nowMs = 1_750_000_000_000L
             val failedTmp = File(tempDir, "teleport-update-abc.apk.tmp").apply {
                 writeBytes(ByteArray(32))
-                setLastModified(nowMs - 1_000L)
+                setLastModified(nowMs - 25L * 60L * 1000L)
             }
             val partialPart = File(tempDir, "teleport-update-def.part").apply {
+                writeBytes(ByteArray(32))
+                setLastModified(nowMs - 25L * 60L * 1000L)
+            }
+            val activeFreshTmp = File(tempDir, "teleport-update-inflight.apk.tmp").apply {
                 writeBytes(ByteArray(32))
                 setLastModified(nowMs - 1_000L)
             }
@@ -849,8 +853,9 @@ class TeleportAppUpdaterTest {
                 maxAgeMs = TeleportAppUpdater.STALE_APK_MAX_AGE_MS
             )
             assertEquals(3, deleted)
-            assertFalse("Failed .tmp download must be deleted", failedTmp.exists())
-            assertFalse("Partial .part download must be deleted", partialPart.exists())
+            assertFalse("Failed .tmp download (>20m) must be deleted", failedTmp.exists())
+            assertFalse("Partial .part download (>20m) must be deleted", partialPart.exists())
+            assertTrue("Fresh in-flight .tmp download (<20m) must be preserved", activeFreshTmp.exists())
             assertFalse("Stale (>24h) APK must be deleted", staleApk.exists())
             assertTrue("Fresh (<24h) staged APK must be preserved", freshApk.exists())
         } finally {

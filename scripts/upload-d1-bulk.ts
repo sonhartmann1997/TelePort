@@ -178,7 +178,13 @@ export function acquireUploadLock(chunksDir: string, label = 'upload-d1-bulk'): 
   ) {
     try {
       assertNotSymlinkOrForeignFile(lockPath, 'uploadLock');
-      const existing = JSON.parse(fs.readFileSync(lockPath, 'utf8')) as { pid?: number; token?: string };
+      const rfd = fs.openSync(lockPath, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0));
+      let existing: { pid?: number; token?: string };
+      try {
+        existing = JSON.parse(fs.readFileSync(rfd, 'utf8')) as { pid?: number; token?: string };
+      } finally {
+        fs.closeSync(rfd);
+      }
       if (existing && Number(existing.pid) === envOwnerPid && String(existing.token || '') === envOwnerToken) {
         return {
           lockPath,
