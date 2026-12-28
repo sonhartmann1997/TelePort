@@ -1,35 +1,52 @@
 package com.teleport.app
 
+import android.Manifest
 import android.app.Activity
 import android.app.PendingIntent
 import android.content.ActivityNotFoundException
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ApplicationInfo
 import android.content.pm.PackageInfo
 import android.content.pm.PackageInstaller
 import android.content.pm.PackageManager
 import android.content.pm.Signature
 import android.net.Uri
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.provider.Settings
 import androidx.core.content.FileProvider
 import androidx.core.content.IntentCompat
 import androidx.core.content.pm.PackageInfoCompat
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.suspendCancellableCoroutine
+import okhttp3.Call
+import okhttp3.Callback
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.Response
 import org.json.JSONObject
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.IOException
+import java.lang.ref.WeakReference
 import java.net.InetAddress
 import java.net.URI
 import java.net.URL
 import java.security.MessageDigest
+import java.security.SecureRandom
 import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.TimeUnit
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
 
 /**
  * Native Verified APK Auto-Updater for Smartphones, Tablets, Android TV & Amazon Fire TV Sticks.
@@ -49,12 +66,27 @@ import java.util.concurrent.TimeUnit
 object TeleportAppUpdater {
 
     const val ACTION_APK_INSTALL_RESULT = "com.teleport.app.action.APK_INSTALL_RESULT"
+    const val EXTRA_INSTALL_CALLBACK_NONCE = "com.teleport.app.extra.APK_INSTALL_CALLBACK_NONCE"
     const val APK_UPDATES_CACHE_SUBDIR = "apk_updates"
     const val DEFAULT_DOWNLOAD_PATH = "/download/teleport.apk"
     const val MAX_APK_BYTES = 150L * 1024L * 1024L // 150 MiB ceiling
+    const val STALE_APK_MAX_AGE_MS = 24L * 60L * 60L * 1000L // 24 hours
+    const val GRANT_URI_FLAGS_MASK =
+        Intent.FLAG_GRANT_READ_URI_PERMISSION or
+            Intent.FLAG_GRANT_WRITE_URI_PERMISSION or
+            Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION or
+            Intent.FLAG_GRANT_PREFIX_URI_PERMISSION
     private const val MAX_METADATA_BYTES = 32 * 1024
     private const val MAX_REDIRECT_HOPS = 5
     private const val IO_BUFFER_BYTES = 32 * 1024
+    private const val PENDING_SESSION_TTL_MS = 15L * 60L * 1000L
+    private const val PENDING_SESSION_FILE_NAME = "apk_install_pending_session.v1"
+
+    private val secureRandom = SecureRandom()
+    private val pendingSessionLock = Any()
+    private var activePendingInstallSession: PendingInstallSession? = null
+    private val listenerLock = Any()
+    private var activeInstallResultListenerRef: WeakReference<InstallResultListener>? = null
 
     private val HEX_64_REGEX = Regex("\\A[0-9a-fA-F]{64}\\z")
     private val SAFE_DOWNLOAD_PATH_REGEX = Regex("\\A/download/[A-Za-z0-9._-]+\\.apk\\z")
@@ -96,6 +128,39 @@ object TeleportAppUpdater {
         object FallbackChooserLaunched : InstallLaunchResult()
         object NeedsUnknownSourcesPermission : InstallLaunchResult()
         data class Failed(val message: String) : InstallLaunchResult()
+    }
+
+    data class SigningCertificateInfo(
+        val currentSignersSha256: Set<String>,
+        val signingHistorySha256: List<String> = emptyList(),
+        val hasMultipleSigners: Boolean = currentSignersSha256.size > 1,
+        val hasPastSigningCertificates: Boolean = signingHistorySha256.size > 1
+    )
+
+    data class ResolvedConfirmTarget(
+        val packageName: String,
+        val className: String,
+        val isSystemApp: Boolean,
+        val hasInstallPackagesPermission: Boolean
+    )
+
+    data class ConfirmIntentSanitizationResult(
+        val allowed: Boolean,
+        val sanitizedFlags: Int = 0,
+        val resolvedPackage: String? = null,
+        val resolvedClass: String? = null,
+        val rejectionReason: String? = null
+    )
+
+    internal data class PendingInstallSession(
+        val sessionId: Int,
+        val nonce: String,
+        val createdAtMs: Long,
+        val userActionConsumed: Boolean = false
+    )
+
+    fun interface InstallResultListener {
+        fun onInstallCallbackOutcome(outcome: InstallCallbackOutcome)
     }
 
     sealed class InstallCallbackOutcome {
@@ -274,8 +339,69 @@ object TeleportAppUpdater {
     }
 
     /**
+     * Signing verification supporting exact-match (always checked first) plus optional
+     * Android APK Signature Scheme v3 key-rotation lineage check without weakening exact-match:
+     * - Multi-signer APKs NEVER permit lineage rotation and strictly require exact signer-set equality.
+     * - Single-signer v3 rotation is accepted ONLY when `allowV3KeyRotationLineage == true`,
+     *   `candidate.hasPastSigningCertificates == true` (verified by OS `ApkSignatureSchemeV3Verifier`),
+     *   the candidate's ordered lineage ends at `candidate.currentSignersSha256.single()`,
+     *   contains no duplicates/invalid digests, contains the installed current signer as an ancestor,
+     *   and preserves the entire installed signing history as an exact ordered prefix (preventing key rollback).
+     */
+    fun verifySigningCertificatesWithOptionalV3Lineage(
+        installed: SigningCertificateInfo,
+        candidate: SigningCertificateInfo,
+        allowV3KeyRotationLineage: Boolean = true
+    ): Boolean {
+        if (installed.currentSignersSha256.isEmpty() || candidate.currentSignersSha256.isEmpty()) {
+            return false
+        }
+        // 1. Exact signer-set match (strict, never weakened)
+        if (verifySigningCertFingerprints(installed.currentSignersSha256, candidate.currentSignersSha256)) {
+            if (installed.hasMultipleSigners != candidate.hasMultipleSigners) return false
+            return true
+        }
+        // 2. Optional APK Signature Scheme v3 lineage rotation (strictly single-signer only)
+        if (!allowV3KeyRotationLineage) return false
+        if (installed.hasMultipleSigners || candidate.hasMultipleSigners) return false
+        if (installed.currentSignersSha256.size != 1 || candidate.currentSignersSha256.size != 1) return false
+        if (!candidate.hasPastSigningCertificates || candidate.signingHistorySha256.size < 2) return false
+
+        val normInstalledCurrent = normalizeOptionalSha256Hex(installed.currentSignersSha256.single()) ?: return false
+        val normCandidateCurrent = normalizeOptionalSha256Hex(candidate.currentSignersSha256.single()) ?: return false
+        val normCandidateHistory = candidate.signingHistorySha256.mapNotNull(::normalizeOptionalSha256Hex)
+        if (normCandidateHistory.size != candidate.signingHistorySha256.size) return false
+        if (normCandidateHistory.toSet().size != normCandidateHistory.size) return false
+
+        // Newest certificate in lineage MUST match the candidate's active signing certificate
+        if (!constantTimeSha256Equals(normCandidateHistory.last(), normCandidateCurrent)) return false
+
+        // Installed current signer MUST appear strictly before the newest rotated key
+        var installedIndex = -1
+        for (idx in 0 until normCandidateHistory.lastIndex) {
+            if (constantTimeSha256Equals(normCandidateHistory[idx], normInstalledCurrent)) {
+                installedIndex = idx
+            }
+        }
+        if (installedIndex < 0) return false
+
+        // If installed APK also has a lineage history, it MUST match as an exact ordered prefix
+        if (installed.signingHistorySha256.isNotEmpty()) {
+            val normInstalledHistory = installed.signingHistorySha256.mapNotNull(::normalizeOptionalSha256Hex)
+            if (normInstalledHistory.size != installed.signingHistorySha256.size) return false
+            if (normInstalledHistory.size != installedIndex + 1) return false
+            for (i in normInstalledHistory.indices) {
+                if (!constantTimeSha256Equals(normCandidateHistory[i], normInstalledHistory[i])) {
+                    return false
+                }
+            }
+        }
+        return true
+    }
+
+    /**
      * Pure JVM-testable verification combining file SHA-256 (if advertised), package identity,
-     * anti-downgrade versionCode, and exact signing-certificate match.
+     * anti-downgrade versionCode, and exact signing-certificate match (with optional v3 lineage rotation).
      */
     fun verifyApkIntegrityComponents(
         actualFileSha256Hex: String,
@@ -287,7 +413,10 @@ object TeleportAppUpdater {
         candidateVersionCode: Long?,
         installedCertSha256Set: Set<String>,
         candidateCertSha256Set: Set<String>,
-        expectedMinVersionCode: Long? = null
+        expectedMinVersionCode: Long? = null,
+        installedSigningInfo: SigningCertificateInfo? = null,
+        candidateSigningInfo: SigningCertificateInfo? = null,
+        allowV3KeyRotationLineage: Boolean = true
     ): VerificationResult {
         if (normalizeOptionalSha256Hex(actualFileSha256Hex) == null) {
             return VerificationResult(ok = false, reason = "Ungültiger lokaler SHA-256-Hash.")
@@ -332,7 +461,16 @@ object TeleportAppUpdater {
                 candidateVersionCode = candidateVersionCode
             )
         }
-        if (!verifySigningCertFingerprints(installedCertSha256Set, candidateCertSha256Set)) {
+        val signingValid = if (installedSigningInfo != null && candidateSigningInfo != null) {
+            verifySigningCertificatesWithOptionalV3Lineage(
+                installed = installedSigningInfo,
+                candidate = candidateSigningInfo,
+                allowV3KeyRotationLineage = allowV3KeyRotationLineage
+            )
+        } else {
+            verifySigningCertFingerprints(installedCertSha256Set, candidateCertSha256Set)
+        }
+        if (!signingValid) {
             return VerificationResult(
                 ok = false,
                 reason = "Signatur-Zertifikat der heruntergeladenen APK stimmt NICHT mit der installierten TelePort-App überein!",
@@ -421,7 +559,49 @@ object TeleportAppUpdater {
             .build()
     }
 
-    fun checkForUpdate(
+    /**
+     * Bridges an OkHttp [Call] to structured Kotlin Coroutine cancellation via [suspendCancellableCoroutine],
+     * calling `call.cancel()` immediately in `invokeOnCancellation` so aborted downloads on 1-GB Fire TV Sticks
+     * release sockets and stop streaming immediately.
+     */
+    internal suspend fun executeCallCancellable(call: Call): Response =
+        suspendCancellableCoroutine { cont ->
+            cont.invokeOnCancellation {
+                try {
+                    call.cancel()
+                } catch (_e: Exception) {
+                }
+            }
+            call.enqueue(object : Callback {
+                override fun onFailure(call: Call, e: IOException) {
+                    if (cont.isActive) {
+                        if (call.isCanceled()) {
+                            cont.cancel(CancellationException("Netzwerk-Anfrage abgebrochen.", e))
+                        } else {
+                            cont.resumeWithException(e)
+                        }
+                    }
+                }
+
+                override fun onResponse(call: Call, response: Response) {
+                    if (cont.isActive) {
+                        cont.resume(response) {
+                            try {
+                                response.close()
+                            } catch (_e: Exception) {
+                            }
+                        }
+                    } else {
+                        try {
+                            response.close()
+                        } catch (_e: Exception) {
+                        }
+                    }
+                }
+            })
+        }
+
+    suspend fun checkForUpdate(
         context: Context,
         configuredServerOrigin: String?,
         localVersionName: String = BuildConfig.VERSION_NAME,
@@ -439,17 +619,30 @@ object TeleportAppUpdater {
             .header("User-Agent", "TelePortAPK/$localVersionName")
             .header("Referrer-Policy", "no-referrer")
             .build()
-        client.newCall(req).execute().use { resp ->
-            if (!resp.isSuccessful) {
-                throw IOException("Update-Prüfung fehlgeschlagen (HTTP ${resp.code}).")
+        val call = client.newCall(req)
+        val cancelHandle = currentCoroutineContext()[Job]?.invokeOnCompletion { cause ->
+            if (cause != null) {
+                try {
+                    call.cancel()
+                } catch (_e: Exception) {
+                }
             }
-            val body = TeleportAuthClient.readBoundedResponseBody(resp.body, maxBytes = MAX_METADATA_BYTES)
-            return parseUpdateMetadataJson(
-                origin = origin,
-                bodyJson = body,
-                localVersionName = localVersionName,
-                localVersionCode = localVersionCode
-            )
+        }
+        try {
+            executeCallCancellable(call).use { resp ->
+                if (!resp.isSuccessful) {
+                    throw IOException("Update-Prüfung fehlgeschlagen (HTTP ${resp.code}).")
+                }
+                val body = TeleportAuthClient.readBoundedResponseBody(resp.body, maxBytes = MAX_METADATA_BYTES)
+                return parseUpdateMetadataJson(
+                    origin = origin,
+                    bodyJson = body,
+                    localVersionName = localVersionName,
+                    localVersionCode = localVersionCode
+                )
+            }
+        } finally {
+            cancelHandle?.dispose()
         }
     }
 
@@ -474,23 +667,82 @@ object TeleportAppUpdater {
     }
 
     /**
+     * Deletes failed/partial (`.tmp`/`.part`) downloads and stale (>24h) staged APKs
+     * in `cacheDir/apk_updates`. Safe to run from `TelePortApplication.runStartupFileJanitor()`.
+     */
+    fun cleanupStaleAndFailedApks(
+        context: Context,
+        nowMs: Long = System.currentTimeMillis(),
+        maxAgeMs: Long = STALE_APK_MAX_AGE_MS
+    ): Int {
+        return cleanupStaleAndFailedApksInDir(
+            updatesDir = File(context.cacheDir, APK_UPDATES_CACHE_SUBDIR),
+            nowMs = nowMs,
+            maxAgeMs = maxAgeMs
+        )
+    }
+
+    fun cleanupStaleAndFailedApksInDir(
+        updatesDir: File,
+        nowMs: Long = System.currentTimeMillis(),
+        maxAgeMs: Long = STALE_APK_MAX_AGE_MS
+    ): Int {
+        if (!updatesDir.exists() || !updatesDir.isDirectory) return 0
+        val children = try {
+            updatesDir.listFiles()
+        } catch (_e: Exception) {
+            null
+        } ?: return 0
+        var deleted = 0
+        for (f in children) {
+            try {
+                if (!f.isFile) continue
+                val lower = f.name.lowercase(Locale.ROOT)
+                val isFailedTemp = lower.endsWith(".tmp") || lower.endsWith(".part")
+                val ageMs = nowMs - f.lastModified()
+                if (isFailedTemp || ageMs >= maxAgeMs) {
+                    if (f.delete()) {
+                        deleted++
+                    }
+                }
+            } catch (_e: Exception) {
+            }
+        }
+        return deleted
+    }
+
+    /**
      * Downloads the APK starting strictly at `configuredServerOrigin + downloadPath` (NEVER `appassets.androidplatform.net`),
      * validating every HTTPS redirect hop against public-host / HTTPS-only rules, streaming incrementally to disk
-     * while computing SHA-256 with a hard 150 MiB limit.
+     * while computing SHA-256 with a hard 150 MiB limit and true coroutine-cancellable OkHttp `call.cancel()`.
      */
-    fun downloadApkToCache(
+    suspend fun downloadApkToCache(
         context: Context,
         updateInfo: UpdateCheckInfo,
+        onProgress: ((downloadedBytes: Long, totalBytes: Long) -> Unit)? = null
+    ): DownloadResult {
+        return downloadApkToCacheWithClient(
+            updatesDir = getUpdatesCacheDir(context),
+            updateInfo = updateInfo,
+            client = buildUpdateHttpClient(context),
+            onProgress = onProgress
+        )
+    }
+
+    internal suspend fun downloadApkToCacheWithClient(
+        updatesDir: File,
+        updateInfo: UpdateCheckInfo,
+        client: OkHttpClient,
         onProgress: ((downloadedBytes: Long, totalBytes: Long) -> Unit)? = null
     ): DownloadResult {
         val origin = resolveValidatedUpdateOrigin(updateInfo.origin)
             ?: throw SecurityException("Ungültige Update-Origin blockiert.")
         val safePath = normalizeSafeDownloadPath(updateInfo.downloadPath)
-        val client = buildUpdateHttpClient(context)
 
         var currentUrl = "$origin$safePath"
         var redirects = 0
         while (true) {
+            currentCoroutineContext().ensureActive()
             if (validateHttpsPublicUrl(currentUrl) == null) {
                 throw SecurityException("Unsichere oder interne APK-Download-URL blockiert.")
             }
@@ -502,120 +754,160 @@ object TeleportAppUpdater {
                 .header("Referrer-Policy", "no-referrer")
                 .build()
 
-            client.newCall(req).execute().use { resp ->
-                val code = resp.code
-                if (code in 300..399) {
-                    if (redirects >= MAX_REDIRECT_HOPS) {
-                        throw IOException("Zu viele Weiterleitungen beim APK-Download.")
-                    }
-                    val location = resp.header("Location")?.trim().orEmpty()
-                    if (location.isEmpty()) {
-                        throw IOException("Server lieferte unvollständige Weiterleitung (HTTP $code).")
-                    }
-                    val resolvedNext = try {
-                        URL(URL(currentUrl), location).toString()
+            val call = client.newCall(req)
+            // Keep cancelling the active OkHttp Call even AFTER headers arrive (during 150-MiB body streaming)
+            val streamCancelHandle = currentCoroutineContext()[Job]?.invokeOnCompletion { cause ->
+                if (cause != null) {
+                    try {
+                        call.cancel()
                     } catch (_e: Exception) {
-                        throw SecurityException("Ungültiges Weiterleitungsziel beim APK-Download.")
                     }
-                    val nextUri = validateHttpsPublicUrl(resolvedNext)
-                        ?: throw SecurityException("Weiterleitung auf unsichere oder nicht-öffentliche Adresse blockiert.")
-                    val originHost = validateHttpsPublicUrl(origin)?.host.orEmpty()
-                    val nextHost = nextUri.host.orEmpty()
-                    if (!isAllowedRedirectHost(nextHost, originHost)) {
-                        throw SecurityException("Weiterleitung auf nicht freigegebenen Host ($nextHost) blockiert.")
-                    }
-                    currentUrl = resolvedNext
-                    redirects++
-                    return@use
                 }
-
-                if (!resp.isSuccessful) {
-                    throw IOException("APK-Download fehlgeschlagen (HTTP $code).")
-                }
-                val contentType = (resp.header("Content-Type") ?: "").lowercase(Locale.ROOT)
-                if (contentType.startsWith("text/html")) {
-                    throw IOException("Server lieferte eine HTML-Seite statt einer APK-Datei (APK-Download nicht konfiguriert?).")
-                }
-                val body = resp.body ?: throw IOException("Leere Antwort beim APK-Download.")
-                val contentLength = body.contentLength()
-                if (contentLength > MAX_APK_BYTES) {
-                    throw SecurityException("APK überschreitet die maximale Größe von ${MAX_APK_BYTES / (1024 * 1024)} MiB.")
-                }
-
-                val updatesDir = getUpdatesCacheDir(context)
-                val dlToken = UUID.randomUUID().toString().replace("-", "").take(16)
-                val tmpFile = File(updatesDir, "teleport-update-$dlToken.apk.tmp")
-                val finalFile = File(updatesDir, "teleport-update-$dlToken.apk")
-
-                val md = MessageDigest.getInstance("SHA-256")
-                val buf = ByteArray(IO_BUFFER_BYTES)
-                var totalRead = 0L
-                var lastReported = 0L
-                try {
-                    body.byteStream().use { input ->
-                        FileOutputStream(tmpFile).use { fos ->
-                            while (true) {
-                                if (Thread.currentThread().isInterrupted) {
-                                    throw IOException("APK-Download abgebrochen.")
-                                }
-                                val n = input.read(buf)
-                                if (n <= 0) break
-                                totalRead += n.toLong()
-                                if (totalRead > MAX_APK_BYTES) {
-                                    throw SecurityException("APK-Download überschreitet das 150-MiB-Limit.")
-                                }
-                                md.update(buf, 0, n)
-                                fos.write(buf, 0, n)
-                                if (totalRead - lastReported >= 128 * 1024 || (contentLength > 0 && totalRead >= contentLength)) {
-                                    lastReported = totalRead
-                                    onProgress?.invoke(totalRead, contentLength)
-                                }
-                            }
-                            fos.flush()
+            }
+            try {
+                executeCallCancellable(call).use { resp ->
+                    val code = resp.code
+                    if (code in 300..399) {
+                        if (redirects >= MAX_REDIRECT_HOPS) {
+                            throw IOException("Zu viele Weiterleitungen beim APK-Download.")
                         }
+                        val location = resp.header("Location")?.trim().orEmpty()
+                        if (location.isEmpty()) {
+                            throw IOException("Server lieferte unvollständige Weiterleitung (HTTP $code).")
+                        }
+                        val resolvedNext = try {
+                            URL(URL(currentUrl), location).toString()
+                        } catch (_e: Exception) {
+                            throw SecurityException("Ungültiges Weiterleitungsziel beim APK-Download.")
+                        }
+                        val nextUri = validateHttpsPublicUrl(resolvedNext)
+                            ?: throw SecurityException("Weiterleitung auf unsichere oder nicht-öffentliche Adresse blockiert.")
+                        val originHost = validateHttpsPublicUrl(origin)?.host.orEmpty()
+                        val nextHost = nextUri.host.orEmpty()
+                        if (!isAllowedRedirectHost(nextHost, originHost)) {
+                            throw SecurityException("Weiterleitung auf nicht freigegebenen Host ($nextHost) blockiert.")
+                        }
+                        currentUrl = resolvedNext
+                        redirects++
+                        return@use
                     }
-                    if (totalRead < 1024L) {
-                        throw IOException("Heruntergeladene APK-Datei ist zu klein oder beschädigt ($totalRead Bytes).")
+
+                    if (!resp.isSuccessful) {
+                        throw IOException("APK-Download fehlgeschlagen (HTTP $code).")
                     }
-                    if (finalFile.exists()) finalFile.delete()
-                    if (!tmpFile.renameTo(finalFile)) {
-                        tmpFile.copyTo(finalFile, overwrite = true)
-                        tmpFile.delete()
+                    val contentType = (resp.header("Content-Type") ?: "").lowercase(Locale.ROOT)
+                    if (contentType.startsWith("text/html")) {
+                        throw IOException("Server lieferte eine HTML-Seite statt einer APK-Datei (APK-Download nicht konfiguriert?).")
                     }
-                    val actualShaHex = TeleportCryptoV2.bytesToHex(md.digest())
-                    return DownloadResult(
-                        apkFile = finalFile,
-                        sizeBytes = totalRead,
-                        actualSha256Hex = actualShaHex
-                    )
-                } catch (e: Exception) {
-                    try { tmpFile.delete() } catch (_: Exception) {}
-                    try { finalFile.delete() } catch (_: Exception) {}
-                    throw e
+                    val body = resp.body ?: throw IOException("Leere Antwort beim APK-Download.")
+                    val contentLength = body.contentLength()
+                    if (contentLength > MAX_APK_BYTES) {
+                        throw SecurityException("APK überschreitet die maximale Größe von ${MAX_APK_BYTES / (1024 * 1024)} MiB.")
+                    }
+
+                    if (!updatesDir.exists()) {
+                        updatesDir.mkdirs()
+                    }
+                    val dlToken = UUID.randomUUID().toString().replace("-", "").take(16)
+                    val tmpFile = File(updatesDir, "teleport-update-$dlToken.apk.tmp")
+                    val finalFile = File(updatesDir, "teleport-update-$dlToken.apk")
+
+                    val md = MessageDigest.getInstance("SHA-256")
+                    val buf = ByteArray(IO_BUFFER_BYTES)
+                    var totalRead = 0L
+                    var lastReported = 0L
+                    try {
+                        body.byteStream().use { input ->
+                            FileOutputStream(tmpFile).use { fos ->
+                                while (true) {
+                                    currentCoroutineContext().ensureActive()
+                                    if (call.isCanceled() || Thread.currentThread().isInterrupted) {
+                                        throw CancellationException("APK-Download abgebrochen.")
+                                    }
+                                    val n = input.read(buf)
+                                    if (n <= 0) break
+                                    totalRead += n.toLong()
+                                    if (totalRead > MAX_APK_BYTES) {
+                                        throw SecurityException("APK-Download überschreitet das 150-MiB-Limit.")
+                                    }
+                                    md.update(buf, 0, n)
+                                    fos.write(buf, 0, n)
+                                    if (totalRead - lastReported >= 128 * 1024 || (contentLength > 0 && totalRead >= contentLength)) {
+                                        lastReported = totalRead
+                                        onProgress?.invoke(totalRead, contentLength)
+                                    }
+                                }
+                                fos.flush()
+                            }
+                        }
+                        currentCoroutineContext().ensureActive()
+                        if (totalRead < 1024L) {
+                            throw IOException("Heruntergeladene APK-Datei ist zu klein oder beschädigt ($totalRead Bytes).")
+                        }
+                        if (finalFile.exists()) finalFile.delete()
+                        if (!tmpFile.renameTo(finalFile)) {
+                            tmpFile.copyTo(finalFile, overwrite = true)
+                            tmpFile.delete()
+                        }
+                        val actualShaHex = TeleportCryptoV2.bytesToHex(md.digest())
+                        return DownloadResult(
+                            apkFile = finalFile,
+                            sizeBytes = totalRead,
+                            actualSha256Hex = actualShaHex
+                        )
+                    } catch (t: Throwable) {
+                        try { call.cancel() } catch (_: Exception) {}
+                        try { tmpFile.delete() } catch (_: Exception) {}
+                        try { finalFile.delete() } catch (_: Exception) {}
+                        if (t is IOException && call.isCanceled()) {
+                            throw CancellationException("APK-Download abgebrochen.", t)
+                        }
+                        throw t
+                    }
                 }
+            } finally {
+                streamCancelHandle?.dispose()
             }
         }
     }
 
-    @Suppress("DEPRECATION")
-    private fun extractSigningCertSha256Set(packageInfo: PackageInfo?): Set<String> {
-        if (packageInfo == null) return emptySet()
-        val rawSignatures: Array<Signature>? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-            val signingInfo = packageInfo.signingInfo ?: return emptySet()
-            if (signingInfo.hasMultipleSigners()) signingInfo.apkContentsSigners
-            else signingInfo.signingCertificateHistory ?: signingInfo.apkContentsSigners
-        } else {
-            packageInfo.signatures
-        }
-        if (rawSignatures.isNullOrEmpty()) return emptySet()
-        val result = LinkedHashSet<String>(rawSignatures.size)
+    private fun toSigningSha256List(rawSignatures: Array<Signature>?): List<String> {
+        if (rawSignatures.isNullOrEmpty()) return emptyList()
+        val list = ArrayList<String>(rawSignatures.size)
         for (sig in rawSignatures) {
             val bytes = sig.toByteArray()
             if (bytes.isNotEmpty()) {
-                result.add(TeleportCrypto.sha256Hex(bytes).lowercase(Locale.ROOT))
+                list.add(TeleportCrypto.sha256Hex(bytes).lowercase(Locale.ROOT))
             }
         }
-        return result
+        return list
+    }
+
+    @Suppress("DEPRECATION")
+    private fun extractSigningCertificateInfo(packageInfo: PackageInfo?): SigningCertificateInfo {
+        if (packageInfo == null) return SigningCertificateInfo(emptySet())
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            val signingInfo = packageInfo.signingInfo ?: return SigningCertificateInfo(emptySet())
+            val multi = signingInfo.hasMultipleSigners()
+            val currentList = toSigningSha256List(signingInfo.apkContentsSigners)
+            val historyList = if (!multi) toSigningSha256List(signingInfo.signingCertificateHistory) else emptyList()
+            val currentSet = LinkedHashSet(currentList)
+            val hasPast = !multi && signingInfo.hasPastSigningCertificates() && historyList.size > 1
+            return SigningCertificateInfo(
+                currentSignersSha256 = currentSet,
+                signingHistorySha256 = historyList,
+                hasMultipleSigners = multi || currentSet.size > 1,
+                hasPastSigningCertificates = hasPast
+            )
+        }
+        val currentList = toSigningSha256List(packageInfo.signatures)
+        val currentSet = LinkedHashSet(currentList)
+        return SigningCertificateInfo(
+            currentSignersSha256 = currentSet,
+            signingHistorySha256 = if (currentSet.size == 1) currentSet.toList() else emptyList(),
+            hasMultipleSigners = currentSet.size > 1,
+            hasPastSigningCertificates = false
+        )
     }
 
     @Suppress("DEPRECATION")
@@ -681,8 +973,8 @@ object TeleportAppUpdater {
             return VerificationResult(ok = false, reason = "APK-Archiv ist ungültig oder beschädigt.")
         }
 
-        val installedCerts = extractSigningCertSha256Set(installedInfo)
-        val candidateCerts = extractSigningCertSha256Set(archiveInfo)
+        val installedSigning = extractSigningCertificateInfo(installedInfo)
+        val candidateSigning = extractSigningCertificateInfo(archiveInfo)
         val installedVersionCode = PackageInfoCompat.getLongVersionCode(installedInfo)
         val candidateVersionCode = PackageInfoCompat.getLongVersionCode(archiveInfo)
 
@@ -694,9 +986,12 @@ object TeleportAppUpdater {
             installedVersionCode = installedVersionCode,
             candidatePackageName = archiveInfo.packageName,
             candidateVersionCode = candidateVersionCode,
-            installedCertSha256Set = installedCerts,
-            candidateCertSha256Set = candidateCerts,
-            expectedMinVersionCode = expectedMinVersionCode
+            installedCertSha256Set = installedSigning.currentSignersSha256,
+            candidateCertSha256Set = candidateSigning.currentSignersSha256,
+            expectedMinVersionCode = expectedMinVersionCode,
+            installedSigningInfo = installedSigning,
+            candidateSigningInfo = candidateSigning,
+            allowV3KeyRotationLineage = true
         )
         if (!result.ok) {
             try { apkFile.delete() } catch (_: Exception) {}
@@ -746,12 +1041,309 @@ object TeleportAppUpdater {
         return false
     }
 
+    fun setActiveInstallResultListener(listener: InstallResultListener?) {
+        synchronized(listenerLock) {
+            activeInstallResultListenerRef = if (listener != null) WeakReference(listener) else null
+        }
+    }
+
+    fun clearActiveInstallResultListener(listener: InstallResultListener) {
+        synchronized(listenerLock) {
+            if (activeInstallResultListenerRef?.get() === listener) {
+                activeInstallResultListenerRef = null
+            }
+        }
+    }
+
+    fun generateInstallCallbackNonce(): String {
+        val raw = ByteArray(32)
+        secureRandom.nextBytes(raw)
+        return TeleportCryptoV2.bytesToHex(raw)
+    }
+
+    private fun intToBigEndianBytes(value: Int): ByteArray = byteArrayOf(
+        (value ushr 24).toByte(),
+        (value ushr 16).toByte(),
+        (value ushr 8).toByte(),
+        value.toByte()
+    )
+
+    private fun isMainThreadSafe(): Boolean {
+        return try {
+            val main = Looper.getMainLooper()
+            main != null && Looper.myLooper() === main
+        } catch (_e: Exception) {
+            false
+        }
+    }
+
+    private fun pendingSessionFile(context: Context): File {
+        return File(context.noBackupFilesDir, PENDING_SESSION_FILE_NAME)
+    }
+
+    private fun persistPendingSessionToDisk(context: Context, session: PendingInstallSession) {
+        try {
+            val f = pendingSessionFile(context)
+            f.parentFile?.mkdirs()
+            val payload = "${session.sessionId}:${session.nonce}:${session.createdAtMs}:${if (session.userActionConsumed) 1 else 0}"
+            f.writeText(payload, Charsets.UTF_8)
+        } catch (_e: Exception) {
+        }
+    }
+
+    private fun loadPendingSessionFromDisk(context: Context): PendingInstallSession? {
+        return try {
+            val f = pendingSessionFile(context)
+            if (!f.isFile) return null
+            val parts = f.readText(Charsets.UTF_8).trim().split(":")
+            if (parts.size != 4) return null
+            val sid = parts[0].toIntOrNull() ?: return null
+            val nonce = normalizeOptionalSha256Hex(parts[1]) ?: return null
+            val createdAt = parts[2].toLongOrNull() ?: return null
+            val consumed = parts[3] == "1"
+            PendingInstallSession(sid, nonce, createdAt, consumed)
+        } catch (_e: Exception) {
+            null
+        }
+    }
+
+    private fun deletePendingSessionFile(context: Context) {
+        val deleteAction = Runnable {
+            try {
+                pendingSessionFile(context).delete()
+            } catch (_e: Exception) {
+            }
+        }
+        if (isMainThreadSafe()) {
+            Thread(deleteAction, "tp-apk-session-clear").start()
+        } else {
+            deleteAction.run()
+        }
+    }
+
+    internal fun registerPendingInstallSession(
+        context: Context?,
+        sessionId: Int,
+        nonce: String,
+        nowMs: Long = System.currentTimeMillis()
+    ) {
+        val normNonce = normalizeOptionalSha256Hex(nonce)
+            ?: throw IllegalArgumentException("Ungültige CSPRNG-Nonce für PackageInstaller-Callback.")
+        require(sessionId >= 0) { "Ungültige PackageInstaller sessionId." }
+        val record = PendingInstallSession(
+            sessionId = sessionId,
+            nonce = normNonce,
+            createdAtMs = nowMs,
+            userActionConsumed = false
+        )
+        synchronized(pendingSessionLock) {
+            activePendingInstallSession = record
+        }
+        if (context != null) {
+            persistPendingSessionToDisk(context.applicationContext ?: context, record)
+        }
+    }
+
+    internal fun clearPendingInstallSession(context: Context?) {
+        synchronized(pendingSessionLock) {
+            activePendingInstallSession = null
+        }
+        if (context != null) {
+            deletePendingSessionFile(context.applicationContext ?: context)
+        }
+    }
+
+    /**
+     * Verifies `(expectedSessionId, csprngNonce)` in constant time without short-circuiting.
+     * Enforces single-use consumption:
+     * - `STATUS_PENDING_USER_ACTION` may be consumed at most once (second attempt rejects & wipes session).
+     * - Any terminal status (`STATUS_SUCCESS` / `STATUS_FAILURE_*`) immediately deletes the pending session.
+     */
+    internal fun verifyAndConsumePendingInstallSession(
+        context: Context?,
+        actualSessionId: Int,
+        actualNonce: String?,
+        status: Int = PackageInstaller.STATUS_SUCCESS,
+        nowMs: Long = System.currentTimeMillis()
+    ): Boolean {
+        val appCtx = context?.applicationContext ?: context
+        var shouldDeleteDisk = false
+        var updatedForDisk: PendingInstallSession? = null
+        val accepted: Boolean
+        synchronized(pendingSessionLock) {
+            var expected = activePendingInstallSession
+            if (expected == null && appCtx != null) {
+                expected = loadPendingSessionFromDisk(appCtx)
+                activePendingInstallSession = expected
+            }
+            if (expected == null) {
+                accepted = false
+            } else if (nowMs - expected.createdAtMs > PENDING_SESSION_TTL_MS || nowMs + 60_000L < expected.createdAtMs) {
+                activePendingInstallSession = null
+                shouldDeleteDisk = true
+                accepted = false
+            } else {
+                val sidMatch = TeleportCryptoV2.constantTimeEquals(
+                    intToBigEndianBytes(actualSessionId),
+                    intToBigEndianBytes(expected.sessionId)
+                )
+                val expectedNonceBytes = expected.nonce.toByteArray(Charsets.US_ASCII)
+                val actualNonceBytes = (actualNonce ?: "").trim().lowercase(Locale.ROOT).toByteArray(Charsets.US_ASCII)
+                val nonceMatch = actualNonceBytes.size == expectedNonceBytes.size &&
+                    TeleportCryptoV2.constantTimeEquals(actualNonceBytes, expectedNonceBytes)
+                val valid = sidMatch and nonceMatch and (expected.sessionId >= 0) and (actualSessionId >= 0)
+                if (!valid) {
+                    accepted = false
+                } else if (status == PackageInstaller.STATUS_PENDING_USER_ACTION) {
+                    if (expected.userActionConsumed) {
+                        // Replay of STATUS_PENDING_USER_ACTION -> reject and wipe immediately
+                        activePendingInstallSession = null
+                        shouldDeleteDisk = true
+                        accepted = false
+                    } else {
+                        val updated = expected.copy(userActionConsumed = true)
+                        activePendingInstallSession = updated
+                        updatedForDisk = updated
+                        accepted = true
+                    }
+                } else {
+                    // Terminal status -> strictly one-time use, delete immediately
+                    activePendingInstallSession = null
+                    shouldDeleteDisk = true
+                    accepted = true
+                }
+            }
+        }
+        if (appCtx != null) {
+            if (shouldDeleteDisk) {
+                deletePendingSessionFile(appCtx)
+            } else if (updatedForDisk != null) {
+                val toPersist = updatedForDisk!!
+                if (isMainThreadSafe()) {
+                    Thread({ persistPendingSessionToDisk(appCtx, toPersist) }, "tp-apk-session-upd").start()
+                } else {
+                    persistPendingSessionToDisk(appCtx, toPersist)
+                }
+            }
+        }
+        return accepted
+    }
+
+    fun isKnownSystemPackageInstallerPackage(packageName: String?): Boolean {
+        val pkg = (packageName ?: "").trim().lowercase(Locale.ROOT)
+        if (pkg.isEmpty()) return false
+        return pkg == "com.android.packageinstaller" ||
+            pkg == "com.google.android.packageinstaller" ||
+            pkg == "com.samsung.android.packageinstaller" ||
+            pkg == "com.miui.packageinstaller" ||
+            pkg == "com.amazon.packageinstaller" ||
+            pkg == "com.oplus.packageinstaller" ||
+            pkg == "com.coloros.packageinstaller" ||
+            pkg == "com.vivo.packageinstaller" ||
+            pkg == "com.huawei.packageinstaller" ||
+            pkg.endsWith(".packageinstaller")
+    }
+
+    /**
+     * Pure JVM-testable validation of `EXTRA_INTENT` from `STATUS_PENDING_USER_ACTION`.
+     * Rejects non-system apps, non-installer system apps, and self-targeting intents,
+     * and strips all `FLAG_GRANT_*_URI_PERMISSION` flags.
+     */
+    fun validateConfirmIntentTarget(
+        ownPackageName: String,
+        rawFlags: Int,
+        target: ResolvedConfirmTarget?
+    ): ConfirmIntentSanitizationResult {
+        if (target == null || target.packageName.isBlank() || target.className.isBlank()) {
+            return ConfirmIntentSanitizationResult(
+                allowed = false,
+                rejectionReason = "Installations-Intent konnte keiner System-Komponente zugeordnet werden."
+            )
+        }
+        if (target.packageName.equals(ownPackageName, ignoreCase = true)) {
+            return ConfirmIntentSanitizationResult(
+                allowed = false,
+                rejectionReason = "Installations-Intent darf niemals auf TelePort selbst zurückverweisen."
+            )
+        }
+        if (!target.isSystemApp) {
+            return ConfirmIntentSanitizationResult(
+                allowed = false,
+                rejectionReason = "Installations-Intent verweist auf keine System-App (${target.packageName})."
+            )
+        }
+        if (!target.hasInstallPackagesPermission && !isKnownSystemPackageInstallerPackage(target.packageName)) {
+            return ConfirmIntentSanitizationResult(
+                allowed = false,
+                rejectionReason = "Ziel-App (${target.packageName}) ist kein autorisierter System-PackageInstaller."
+            )
+        }
+        val cleanedFlags = rawFlags and GRANT_URI_FLAGS_MASK.inv()
+        return ConfirmIntentSanitizationResult(
+            allowed = true,
+            sanitizedFlags = cleanedFlags,
+            resolvedPackage = target.packageName,
+            resolvedClass = target.className
+        )
+    }
+
+    /**
+     * Sanitizes and validates the `EXTRA_INTENT` returned by `PackageInstaller.STATUS_PENDING_USER_ACTION`.
+     * Strips all `FLAG_GRANT_*_URI_PERMISSION` flags, clears `selector` and `clipData`, verifies the resolved
+     * target is the System PackageInstaller, and pins the explicit resolved `ComponentName`.
+     */
+    fun sanitizeAndValidateConfirmIntent(context: Context, rawIntent: Intent?): Intent? {
+        if (rawIntent == null) return null
+        val sanitized = Intent(rawIntent)
+        sanitized.flags = sanitized.flags and GRANT_URI_FLAGS_MASK.inv()
+        sanitized.selector = null
+        sanitized.clipData = null
+        if (sanitized.component?.packageName.equals(context.packageName, ignoreCase = true) ||
+            sanitized.`package`.equals(context.packageName, ignoreCase = true)
+        ) {
+            return null
+        }
+        val pm = context.packageManager
+        val resolved = try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                pm.resolveActivity(sanitized, PackageManager.ResolveInfoFlags.of(0L))
+            } else {
+                @Suppress("DEPRECATION")
+                pm.resolveActivity(sanitized, 0)
+            }
+        } catch (_e: Exception) {
+            null
+        }
+        val actInfo = resolved?.activityInfo ?: return null
+        val appFlags = actInfo.applicationInfo?.flags ?: 0
+        val isSystemApp = (appFlags and (ApplicationInfo.FLAG_SYSTEM or ApplicationInfo.FLAG_UPDATED_SYSTEM_APP)) != 0
+        val hasInstallPerm = try {
+            pm.checkPermission(Manifest.permission.INSTALL_PACKAGES, actInfo.packageName) == PackageManager.PERMISSION_GRANTED
+        } catch (_e: Exception) {
+            false
+        }
+        val verdict = validateConfirmIntentTarget(
+            ownPackageName = context.packageName,
+            rawFlags = sanitized.flags,
+            target = ResolvedConfirmTarget(
+                packageName = actInfo.packageName,
+                className = actInfo.name,
+                isSystemApp = isSystemApp,
+                hasInstallPackagesPermission = hasInstallPerm
+            )
+        )
+        if (!verdict.allowed) return null
+        sanitized.flags = verdict.sanitizedFlags
+        sanitized.component = ComponentName(actInfo.packageName, actInfo.name)
+        sanitized.setPackage(actInfo.packageName)
+        return sanitized
+    }
+
     /**
      * Streams a previously verified APK file into a `PackageInstaller` session and commits it.
      * MUST be called from a background IO thread (performs streaming file reads and `session.fsync`).
-     * Returns [InstallLaunchResult.NeedsFileProviderFallback] if the device's PackageInstaller rejects
-     * the session (e.g. Fire OS / OEM quirks) so the caller can invoke [launchFileProviderInstaller]
-     * on the Main thread.
+     * Uses a dedicated non-exported [TeleportApkInstallResultReceiver] with a single-use CSPRNG nonce
+     * and expected `sessionId` bound BEFORE `session.commit()`.
      */
     fun commitPackageInstallerSession(context: Context, verifiedApkFile: File): InstallLaunchResult {
         if (!verifiedApkFile.isFile || verifiedApkFile.length() <= 0L) {
@@ -760,12 +1352,13 @@ object TeleportAppUpdater {
         if (!canRequestPackageInstalls(context)) {
             return InstallLaunchResult.NeedsUnknownSourcesPermission
         }
+        val appCtx = context.applicationContext ?: context
         // Primary path: PackageInstaller session (works across API 24-35 mobile + Android TV)
         var createdSessionId = -1
-        val installer = context.packageManager.packageInstaller
+        val installer = appCtx.packageManager.packageInstaller
         return try {
             val params = PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL).apply {
-                setAppPackageName(context.packageName)
+                setAppPackageName(appCtx.packageName)
                 setSize(verifiedApkFile.length())
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                     setInstallReason(PackageManager.INSTALL_REASON_USER)
@@ -775,6 +1368,9 @@ object TeleportAppUpdater {
                 }
             }
             createdSessionId = installer.createSession(params)
+            val callbackNonce = generateInstallCallbackNonce()
+            registerPendingInstallSession(appCtx, createdSessionId, callbackNonce)
+
             installer.openSession(createdSessionId).use { session ->
                 FileInputStream(verifiedApkFile).use { fis ->
                     session.openWrite("teleport_update.apk", 0L, verifiedApkFile.length()).use { out ->
@@ -787,21 +1383,22 @@ object TeleportAppUpdater {
                         session.fsync(out)
                     }
                 }
-                // Explicit Intent targeting MainActivity (singleTask) is required for FLAG_MUTABLE on Android 14/15 (targetSdk 35)
-                val callbackIntent = Intent(context, MainActivity::class.java).apply {
+                // Explicit Intent targeting non-exported BroadcastReceiver (safe for API 24-35 & FLAG_MUTABLE on API 31+)
+                val callbackIntent = Intent(appCtx, TeleportApkInstallResultReceiver::class.java).apply {
                     action = ACTION_APK_INSTALL_RESULT
-                    addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                    putExtra(EXTRA_INSTALL_CALLBACK_NONCE, callbackNonce)
                 }
                 val flags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                     PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE
                 } else {
                     PendingIntent.FLAG_UPDATE_CURRENT
                 }
-                val pendingIntent = PendingIntent.getActivity(context, createdSessionId, callbackIntent, flags)
+                val pendingIntent = PendingIntent.getBroadcast(appCtx, createdSessionId, callbackIntent, flags)
                 session.commit(pendingIntent.intentSender)
             }
             InstallLaunchResult.SessionCommitted
         } catch (_pkgInstallerErr: Exception) {
+            clearPendingInstallSession(appCtx)
             if (createdSessionId >= 0) {
                 try {
                     installer.abandonSession(createdSessionId)
@@ -834,20 +1431,32 @@ object TeleportAppUpdater {
         }
     }
 
-    fun parsePackageInstallerCallback(intent: Intent?): InstallCallbackOutcome? {
+    /**
+     * Authenticates a `PackageInstaller` broadcast received by the non-exported
+     * [TeleportApkInstallResultReceiver] against `(expectedSessionId, csprngNonce)` in constant time
+     * and validates/sanitizes `EXTRA_INTENT` on `STATUS_PENDING_USER_ACTION`.
+     */
+    fun verifyAndParsePackageInstallerCallback(context: Context, intent: Intent?): InstallCallbackOutcome? {
         if (intent == null || intent.action != ACTION_APK_INSTALL_RESULT) return null
         val status = intent.getIntExtra(PackageInstaller.EXTRA_STATUS, PackageInstaller.STATUS_FAILURE)
+        val sessionId = intent.getIntExtra(PackageInstaller.EXTRA_SESSION_ID, -1)
+        val nonce = intent.getStringExtra(EXTRA_INSTALL_CALLBACK_NONCE)
+        if (!verifyAndConsumePendingInstallSession(context, sessionId, nonce, status)) {
+            return null
+        }
         val statusMsg = intent.getStringExtra(PackageInstaller.EXTRA_STATUS_MESSAGE).orEmpty()
         return when (status) {
             PackageInstaller.STATUS_PENDING_USER_ACTION -> {
-                val confirmIntent = IntentCompat.getParcelableExtra(intent, Intent.EXTRA_INTENT, Intent::class.java)
-                if (confirmIntent != null) {
-                    InstallCallbackOutcome.PendingUserAction(confirmIntent)
+                val rawConfirmIntent = IntentCompat.getParcelableExtra(intent, Intent.EXTRA_INTENT, Intent::class.java)
+                val sanitizedConfirm = sanitizeAndValidateConfirmIntent(context, rawConfirmIntent)
+                if (sanitizedConfirm != null) {
+                    InstallCallbackOutcome.PendingUserAction(sanitizedConfirm)
                 } else {
+                    clearPendingInstallSession(context)
                     InstallCallbackOutcome.Failure(
                         status = status,
-                        message = "System-Installationsdialog konnte nicht geöffnet werden.",
-                        allowFileProviderFallback = true
+                        message = "Ungültiger oder nicht vertrauenswürdiger System-Installationsdialog wurde blockiert.",
+                        allowFileProviderFallback = false
                     )
                 }
             }
@@ -872,6 +1481,38 @@ object TeleportAppUpdater {
                 message = statusMsg.ifBlank { "Paket-Installer meldete Fehlercode $status." },
                 allowFileProviderFallback = true
             )
+        }
+    }
+
+    internal fun dispatchVerifiedInstallCallback(appContext: Context, outcome: InstallCallbackOutcome) {
+        val listener = synchronized(listenerLock) { activeInstallResultListenerRef?.get() }
+        if (listener != null) {
+            try {
+                Handler(Looper.getMainLooper()).post {
+                    listener.onInstallCallbackOutcome(outcome)
+                }
+                return
+            } catch (_e: Exception) {
+            }
+        }
+        when (outcome) {
+            is InstallCallbackOutcome.PendingUserAction -> {
+                try {
+                    val launchIntent = Intent(outcome.confirmIntent).apply {
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    }
+                    appContext.startActivity(launchIntent)
+                } catch (_e: Exception) {
+                }
+            }
+            is InstallCallbackOutcome.Success -> {
+                Thread({ cleanupStagedApks(appContext) }, "tp-apk-cleanup").start()
+            }
+            is InstallCallbackOutcome.Failure -> {
+                if (!outcome.allowFileProviderFallback) {
+                    Thread({ cleanupStagedApks(appContext) }, "tp-apk-cleanup").start()
+                }
+            }
         }
     }
 }

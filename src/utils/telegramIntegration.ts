@@ -473,14 +473,10 @@ export function saveTelegramIntegrationConfig(
  */
 export function generateWebhookEndpoint(
   baseOrigin: string,
-  botToken?: string
+  _botToken?: string
 ): string {
   const cleanOrigin = (baseOrigin || window.location.origin || 'https://teleport-worker.workers.dev').replace(/\/$/, '');
-  const baseHook = `${cleanOrigin}/api/telegram/custom-webhook`;
-  if (!botToken || !botToken.trim()) {
-    return baseHook;
-  }
-  return `${baseHook}?botToken=${encodeURIComponent(botToken.trim())}`;
+  return `${cleanOrigin}/api/telegram/custom-webhook`;
 }
 
 /**

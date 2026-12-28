@@ -23,7 +23,7 @@
     "PAIRING_POW_DIFFICULTY": "16",
     "APK_VERSION": "1.0.0",
     "APK_GITHUB_REPO": "sonhartmann1997/TelePort",
-    "APK_DOWNLOAD_URL": "https://github.com/sonhartmann1997/TelePort/releases/latest/download/TelePort-Universal.apk"
+    "APK_DOWNLOAD_URL": "https://github.com/sonhartmann1997/TelePort/releases/download/latest-apk/TelePort-Universal.apk"
   },
   "kv_namespaces": [
     {

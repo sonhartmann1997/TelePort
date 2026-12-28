@@ -16,8 +16,29 @@
     <script>
       const __TMA_BOOT = (typeof window !== "undefined" && window.__TMA_BOOTSTRAP__) || {};
       const _rawBootWorkerOrigin = String((__TMA_BOOT && __TMA_BOOT.workerOrigin) || "").trim();
-      const _safeBootWorkerOrigin = (_rawBootWorkerOrigin && !_rawBootWorkerOrigin.includes("__TP_WORKER_ORIGIN__")) ? _rawBootWorkerOrigin.replace(/\\/+$/, "") : "";
-      const API_BASE = (_safeBootWorkerOrigin || (typeof location !== "undefined" ? location.origin : "")) + "/api/tma";
+      function _tpNormalizeValidatedOriginClient(raw) {
+        const s = String(raw || "").trim();
+        if (!s || s === "null" || s.includes("__TP_WORKER_ORIGIN__")) return "";
+        try {
+          const u = new URL(s);
+          const h = String(u.hostname || "").toLowerCase();
+          if (!h || h === "appassets.androidplatform.net" || h.endsWith(".androidplatform.net")) return "";
+          const isLocal = h === "localhost" || h === "127.0.0.1" || h === "::1" || h === "[::1]";
+          if (u.protocol !== "https:" && !(u.protocol === "http:" && isLocal)) return "";
+          return u.origin.replace(/\\/+$/, "");
+        } catch (_e) {
+          return "";
+        }
+      }
+      const _safeBootWorkerOrigin = _tpNormalizeValidatedOriginClient(_rawBootWorkerOrigin);
+      function getSafeWorkerOriginClient() {
+        const boot = (typeof window !== "undefined" && window.__TMA_BOOTSTRAP__) || __TMA_BOOT || {};
+        const fromBoot = _tpNormalizeValidatedOriginClient(boot.workerOrigin || _safeBootWorkerOrigin);
+        if (fromBoot) return fromBoot;
+        const fromLoc = (typeof location !== "undefined" && location && location.origin) ? _tpNormalizeValidatedOriginClient(location.origin) : "";
+        return fromLoc || "";
+      }
+      const API_BASE = (getSafeWorkerOriginClient() || _safeBootWorkerOrigin || (typeof location !== "undefined" ? location.origin : "")) + "/api/tma";
       const tg = window.Telegram && window.Telegram.WebApp ? window.Telegram.WebApp : null;
       window._tmaHomeScreenStatus = "unknown";
       window._tmaAppDeactivated = false;

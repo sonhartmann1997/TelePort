@@ -55,6 +55,21 @@ class TelePortApplication : Application() {
         }
     }
 
+    internal fun runStartupFileJanitor(): Int {
+        var cleanedApks = 0
+        try {
+            tdLibManager.runStartupFileJanitor()
+        } catch (_e: Exception) {
+            // Best-effort TDLib cache janitor; never block cold start.
+        }
+        try {
+            cleanedApks = TeleportAppUpdater.cleanupStaleAndFailedApks(applicationContext)
+        } catch (_e: Exception) {
+            // Best-effort stale APK janitor; never block cold start.
+        }
+        return cleanedApks
+    }
+
     override fun onCreate() {
         super.onCreate()
         instance = this
@@ -73,11 +88,7 @@ class TelePortApplication : Application() {
         //    check to Dispatchers.IO so Application.onCreate() never blocks the UI thread on 1-GB Fire TV sticks.
         //    Running the janitor before ensureStartedAsync() prevents racing with new TDLib cache writes.
         appScope.launch {
-            try {
-                tdLibManager.runStartupFileJanitor()
-            } catch (_e: Exception) {
-                // Best-effort cache janitor; never block cold start.
-            }
+            runStartupFileJanitor()
             val activeServer = ServerConfigStore.getActiveUrl(applicationContext)
             val hasOnlineServer = !activeServer.isNullOrBlank() &&
                 !ServerConfigStore.isOfflineOrigin(activeServer)

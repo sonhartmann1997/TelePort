@@ -2890,7 +2890,8 @@
             (function() {
               const deliv = getDeliveryPreferencesClient();
               const dMode = deliv.targetMode || "dm";
-              const customHookUrl = window.location.origin + "/api/telegram/custom-webhook" + (deliv.customBotToken ? ("?botToken=" + encodeURIComponent(deliv.customBotToken)) : "");
+              const _safeHookOrigin = (typeof getSafeWorkerOriginClient === "function" ? getSafeWorkerOriginClient() : String((__TMA_BOOT && __TMA_BOOT.workerOrigin) || "").replace(/\\/+$/, ""));
+              const customHookUrl = (_safeHookOrigin ? (_safeHookOrigin + "/api/telegram/custom-webhook") : "/api/telegram/custom-webhook");
               return '<div class="panel-box">' +
                 '<div class="section-title">' +
                   '<span class="ui-inline">' + uiIcoClient("send", "ui-ico-sm") + '<span>Standard-Versandziel & Gruppen-Zustellung</span></span>' +

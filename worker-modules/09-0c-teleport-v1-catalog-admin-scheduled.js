@@ -2427,6 +2427,37 @@ async function tpV15EncryptBotTokenAtRest(env, botId, rawToken) {
   return tpV1BytesToB64u(out);
 }
 
+async function tpV15DecryptBotTokenAtRest(env, botId, encryptedTokenB64u) {
+  const cleanB64u = String(encryptedTokenB64u || "").trim();
+  const cleanBotId = String(botId || "").trim();
+  if (!cleanB64u || !cleanBotId) {
+    throw new Error("INVALID_ENCRYPTED_BOT_TOKEN");
+  }
+  const raw = tpV1B64uToBytes(cleanB64u);
+  if (!(raw instanceof Uint8Array) || raw.byteLength <= 1 + 16 + 12 + 16 || raw[0] !== 0x02) {
+    throw new Error("INVALID_ENCRYPTED_BOT_TOKEN_ENVELOPE");
+  }
+  const salt = raw.subarray(1, 17);
+  const iv = raw.subarray(17, 29);
+  const ct = raw.subarray(29);
+  const ikm = tpV1Utf8Bytes(tpV1GetUserIdPepper(env));
+  const hkdfKey = await crypto.subtle.importKey("raw", ikm, "HKDF", false, ["deriveKey"]);
+  const infoAad = tpV1Utf8Bytes("v1.5|bot-token|" + cleanBotId);
+  const aesKey = await crypto.subtle.deriveKey(
+    { name: "HKDF", hash: "SHA-256", salt, info: infoAad },
+    hkdfKey,
+    { name: "AES-GCM", length: 256 },
+    false,
+    ["decrypt"]
+  );
+  const ptBuf = await crypto.subtle.decrypt(
+    { name: "AES-GCM", iv, additionalData: infoAad },
+    aesKey,
+    ct
+  );
+  return new TextDecoder().decode(new Uint8Array(ptBuf)).trim();
+}
+
 /**
  * V1.5 (4.4) Federated Bot-to-Bot Mesh Envelope Verifier (CONTRACT §7.3):
  * Format: "TPMESH1.<seq>.<ts_sec>.<nonce>.<sha256_hex>.<ed25519_sig_b64u>"

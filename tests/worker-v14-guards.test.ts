@@ -255,15 +255,26 @@ async function main() {
   let forceBot0NoAdmin400 = false;
   let forceAllBotsNoAdmin400 = false;
   let mockChatMemberHandler: ((chatId: string, userId: string) => { ok: boolean; result?: any; description?: string }) | null = null;
+  let mockApkVersionHandler: ((url: string) => Response | Promise<Response>) | null = null;
 
   const mockFetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     const urlStr = String(input);
     const parsedBody = init?.body ? JSON.parse(String(init.body)) : null;
     telegramCalls.push({ url: urlStr, body: parsedBody });
 
+    if (urlStr.includes('/releases/download/latest-apk/apk-version.json') && mockApkVersionHandler) {
+      return await mockApkVersionHandler(urlStr);
+    }
     if (urlStr.includes('/getMe')) {
-      const botName = urlStr.includes('POOL_BOT_1') ? 'PoolBotOne' : 'AuthMainBot';
+      const botName = urlStr.includes('POOL_BOT_1')
+        ? 'PoolBotOne'
+        : urlStr.includes('CUSTOM_BOT_TEST')
+          ? 'CustomDeliveryBot'
+          : 'AuthMainBot';
       return new Response(JSON.stringify({ ok: true, result: { username: botName } }), { status: 200 });
+    }
+    if (urlStr.includes('/setWebhook') || urlStr.includes('/deleteWebhook')) {
+      return new Response(JSON.stringify({ ok: true, result: true }), { status: 200 });
     }
     if (urlStr.includes('/getChatMember')) {
       const cid = String(parsedBody?.chat_id ?? '');
@@ -6653,6 +6664,16 @@ async function main() {
       ['GET', '/api/tma/settings'],
       ['POST', '/api/tma/settings', { action: 'save_delivery_config', deliveryConfig: { targetMode: 'dm' } }],
       ['POST', '/api/tma/auth/tv-pair/approve', { code: '123456' }],
+      ['POST', '/api/tma/share-in-bot', { type: 'movie', id: '603', title: 'Matrix' }],
+      ['POST', '/api/tma/prepare-share', { type: 'movie', id: '603', title: 'Matrix' }],
+      ['GET', '/api/tma/similar?type=m&id=603'],
+      ['GET', '/api/tma/search?q=Matrix'],
+      ['GET', '/api/tma/discover?type=m'],
+      ['GET', '/api/tma/logo?type=m&id=603'],
+      ['GET', '/api/tma/logos?items=m_603'],
+      ['GET', '/api/tma/heal-cover?type=m&id=603'],
+      ['POST', '/api/tma/custom-bot/verify', { botToken: '777777:CUSTOM_BOT_TEST_TOKEN_ABCDEF123456' }],
+      ['GET', '/api/tma/activity-log'],
     ];
     for (const [m, p, b] of gpChecks) {
       const r = await callWorker(m, p, { headers: gpHdr20, body: b });
@@ -6661,6 +6682,353 @@ async function main() {
     }
 
     console.log('[PASS] 20. Post-Audit Fixes (TG_EXPORT_ CI guard, subtitles D1-only, fail-closed D1, ZK allowlist hash, group target hardening, complete Guest-Pass isolation, Club Card, shared br_ hijack block)');
+  }
+
+  // =========================================================================
+  // TEST 21: APK Auto-Updater Worker Contract (/api/apk/version sha256, equal-semver versionCode, TTL & wrangler.jsonc)
+  // =========================================================================
+  {
+    const validShaUpper = 'A1B2C3D4'.repeat(8);
+    const validShaLower = validShaUpper.toLowerCase();
+
+    // 21a. wrangler.jsonc APK_DOWNLOAD_URL must target /releases/download/latest-apk/TelePort-Universal.apk
+    const wranglerRaw = fs.readFileSync(path.resolve(process.cwd(), 'wrangler.jsonc'), 'utf8');
+    assert.ok(
+      wranglerRaw.includes('/releases/download/latest-apk/TelePort-Universal.apk'),
+      'wrangler.jsonc APK_DOWNLOAD_URL must use /releases/download/latest-apk/TelePort-Universal.apk'
+    );
+    assert.ok(
+      !wranglerRaw.includes('/releases/latest/download/TelePort-Universal.apk'),
+      'wrangler.jsonc must not use /releases/latest/download/TelePort-Universal.apk'
+    );
+
+    try {
+      // 21b. Equal Semver (env 1.4.0 == remote 1.4.0) with remote versionCode > 0 MUST prefer remote apk-version.json and return sha256 + max-age=300
+      mockApkVersionHandler = () =>
+        new Response(
+          JSON.stringify({
+            version: '1.4.0',
+            versionCode: 142,
+            sha256: validShaUpper,
+            builtAt: '2026-12-27T12:00:00Z',
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+
+      const equalSemverRes = await callWorker('GET', '/api/apk/version', {
+        envOverride: {
+          APK_VERSION: '1.4.0',
+          APK_GITHUB_REPO: 'teleport-test/apk-equal-semver',
+          APK_DOWNLOAD_URL: 'https://github.com/teleport-test/apk-equal-semver/releases/download/latest-apk/TelePort-Universal.apk',
+        },
+      });
+      assert.equal(equalSemverRes.status, 200);
+      assert.equal(equalSemverRes.json.ok, true);
+      assert.equal(equalSemverRes.json.configured, true);
+      assert.equal(equalSemverRes.json.version, '1.4.0');
+      assert.equal(equalSemverRes.json.versionCode, 142, 'Equal semver MUST keep remote versionCode for anti-rollback protection');
+      assert.equal(equalSemverRes.json.sha256, validShaLower, '/api/apk/version MUST extract, validate, and normalize sha256');
+      assert.equal(equalSemverRes.json.downloadPath, '/download/teleport.apk');
+      assert.equal(
+        equalSemverRes.headers.get('cache-control'),
+        'public, max-age=300',
+        '/api/apk/version Cache-Control TTL MUST match /download/teleport.apk (max-age=300)'
+      );
+
+      // 21c. /download/teleport.apk redirect matches aligned Cache-Control TTL and configured latest-apk URL
+      const dlRedirectRes = await callWorker('GET', '/download/teleport.apk', {
+        envOverride: {
+          APK_VERSION: '1.4.0',
+          APK_GITHUB_REPO: 'teleport-test/apk-equal-semver',
+          APK_DOWNLOAD_URL: 'https://github.com/teleport-test/apk-equal-semver/releases/download/latest-apk/TelePort-Universal.apk',
+        },
+      });
+      assert.equal(dlRedirectRes.status, 302);
+      assert.equal(
+        dlRedirectRes.headers.get('location'),
+        'https://github.com/teleport-test/apk-equal-semver/releases/download/latest-apk/TelePort-Universal.apk'
+      );
+      assert.equal(dlRedirectRes.headers.get('cache-control'), 'public, max-age=300');
+
+      // 21d. Malformed remote sha256 MUST be sanitized to null (never leaked raw to client)
+      mockApkVersionHandler = () =>
+        new Response(
+          JSON.stringify({
+            version: '1.5.0',
+            versionCode: 150,
+            sha256: 'not-a-valid-64-hex-hash',
+            builtAt: '2026-12-27T12:05:00Z',
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+
+      const badShaRes = await callWorker('GET', '/api/apk/version', {
+        envOverride: {
+          APK_VERSION: '1.4.0',
+          APK_GITHUB_REPO: 'teleport-test/apk-bad-sha',
+          APK_DOWNLOAD_URL: 'https://github.com/teleport-test/apk-bad-sha/releases/download/latest-apk/TelePort-Universal.apk',
+        },
+      });
+      assert.equal(badShaRes.status, 200);
+      assert.equal(badShaRes.json.version, '1.5.0');
+      assert.equal(badShaRes.json.versionCode, 150);
+      assert.equal(badShaRes.json.sha256, null, 'Invalid sha256 from apk-version.json must be dropped to null');
+
+      // 21e. Older remote Semver MUST NOT override newer env APK_VERSION
+      mockApkVersionHandler = () =>
+        new Response(
+          JSON.stringify({
+            version: '1.3.0',
+            versionCode: 130,
+            sha256: validShaLower,
+            builtAt: '2026-12-26T12:00:00Z',
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+
+      const olderRemoteRes = await callWorker('GET', '/api/apk/version', {
+        envOverride: {
+          APK_VERSION: '1.4.0',
+          APK_GITHUB_REPO: 'teleport-test/apk-older-remote',
+          APK_DOWNLOAD_URL: 'https://github.com/teleport-test/apk-older-remote/releases/download/latest-apk/TelePort-Universal.apk',
+        },
+      });
+      assert.equal(olderRemoteRes.status, 200);
+      assert.equal(olderRemoteRes.json.version, '1.4.0', 'Older remote Semver must not downgrade env APK_VERSION');
+      assert.equal(olderRemoteRes.json.versionCode, null);
+      assert.equal(olderRemoteRes.json.sha256, null);
+    } finally {
+      mockApkVersionHandler = null;
+    }
+
+    console.log('[PASS] 21. APK Auto-Updater Worker Contract (/api/apk/version sha256, equal-semver versionCode, 300s TTL, wrangler.jsonc latest-apk URL)');
+  }
+
+  // =========================================================================
+  // TEST 22: Custom-Bot Webhook (Encrypted D1 delivery_bots + X-Telegram-Bot-Api-Secret-Token, NO ?botToken=) & zk_source_allowlist Fail-Closed
+  // =========================================================================
+  {
+    const now22 = Date.now();
+    const ua22 = 'TelePort-Test22/1.4';
+    const vipInit22 = await buildSignedInitData(
+      AUTH_BOT_TOKEN,
+      { id: 900220001, first_name: 'CustomBotVip' },
+      Math.floor(now22 / 1000)
+    );
+    const vipUh22 = bytesToB64u(await hmacSha256Bytes(USER_ID_PEPPER, '900220001'));
+    sqlite.prepare(
+      "INSERT OR REPLACE INTO allowed_users (user_hash, role, status, is_vip, started_bots_mask, created_at, updated_at) VALUES (?, 'member', 'active', 1, 1, ?, ?)"
+    ).run(vipUh22, now22, now22);
+    sqlite.prepare(
+      "INSERT OR REPLACE INTO users (telegram_id, tg_username, first_name, is_admin, is_vip, created_at, last_seen_at) VALUES ('900220001', 'cb_vip', 'CustomBotVip', 0, 1, ?, ?)"
+    ).run(now22, now22);
+    const vipHdr22 = {
+      Origin: 'https://teleport.example.com',
+      'User-Agent': ua22,
+      'X-Telegram-Init-Data': vipInit22,
+    };
+
+    const customBotTok = '777777:CUSTOM_BOT_TEST_TOKEN_ABCDEF123456';
+    const tgCallsBefore22 = telegramCalls.length;
+    const verifyRes = await callWorker('POST', '/api/tma/custom-bot/verify', {
+      ip: '198.51.100.251',
+      headers: vipHdr22,
+      body: { botToken: customBotTok, registerWebhook: true },
+    });
+    assert.equal(verifyRes.status, 200, `custom-bot/verify must succeed (got ${verifyRes.status}: ${verifyRes.text})`);
+    assert.equal(verifyRes.json.ok, true);
+    assert.equal(verifyRes.json.webhookRegistered, true);
+    assert.match(String(verifyRes.json.opaqueBotId || ''), /^cb_[0-9a-f]{24}$/, 'opaqueBotId must use cb_<24-hex> format');
+    const returnedWebhookUrl = String(verifyRes.json.webhookUrl || '');
+    assert.equal(
+      returnedWebhookUrl,
+      'https://teleport.example.test/api/telegram/custom-webhook',
+      'Returned webhookUrl must be clean without any query parameters'
+    );
+    assert.equal(returnedWebhookUrl.includes('botToken'), false, 'webhookUrl must NEVER contain botToken');
+    assert.equal(returnedWebhookUrl.includes(customBotTok), false, 'webhookUrl must NEVER leak raw customBotToken');
+
+    const setWhCall = telegramCalls.slice(tgCallsBefore22).find((c) => c.url.includes('/setWebhook'));
+    assert.ok(setWhCall, 'Telegram setWebhook must be invoked during custom-bot/verify');
+    assert.equal(
+      String(setWhCall.body?.url || ''),
+      'https://teleport.example.test/api/telegram/custom-webhook',
+      'Telegram setWebhook URL must contain NO ?botToken= or ?token= query parameter'
+    );
+    const registeredSecret = String(setWhCall.body?.secret_token || '');
+    assert.ok(registeredSecret.length >= 32, 'setWebhook must include a strong secret_token');
+
+    // Verify encrypted storage in delivery_bots (isolated from healthy delivery pool)
+    const botRow22 = sqlite
+      .prepare('SELECT bot_id, zone, mode, health_status, is_active, encrypted_token_b64u FROM delivery_bots WHERE bot_id = ?')
+      .get(verifyRes.json.opaqueBotId) as
+      | { bot_id: string; zone: string; mode: string; health_status: string; is_active: number; encrypted_token_b64u: string }
+      | undefined;
+    assert.ok(botRow22, 'Custom bot must be persisted in delivery_bots under opaque bot_id');
+    assert.equal(botRow22.zone, 'custom_webhook');
+    assert.equal(botRow22.mode, 'delivery');
+    assert.equal(botRow22.health_status, 'custom_webhook', 'Custom bot must not pollute healthy delivery bot pool');
+    assert.equal(botRow22.is_active, 1);
+    assert.ok(botRow22.encrypted_token_b64u.length > 32, 'encrypted_token_b64u must be populated');
+    assert.equal(
+      botRow22.encrypted_token_b64u.includes(customBotTok),
+      false,
+      'delivery_bots.encrypted_token_b64u must NEVER store plaintext bot token'
+    );
+
+    // Reject raw ?botToken= / ?token= in custom-webhook URL (POST & GET) with 400 RAW_BOT_TOKEN_IN_URL_FORBIDDEN
+    for (const [m, p] of [
+      ['POST', `/api/telegram/custom-webhook?botToken=${encodeURIComponent(customBotTok)}`],
+      ['POST', `/api/telegram/custom-webhook?token=${encodeURIComponent(customBotTok)}`],
+      ['GET', `/api/telegram/custom-webhook?botToken=${encodeURIComponent(customBotTok)}`],
+    ] as Array<[string, string]>) {
+      const leakRes = await callWorker(m, p, {
+        ip: '198.51.100.251',
+        headers: { 'X-Telegram-Bot-Api-Secret-Token': registeredSecret },
+        body: m === 'POST' ? { update_id: 22000 } : undefined,
+      });
+      assert.equal(leakRes.status, 400, `${m} ${p} must be rejected with 400 (got ${leakRes.status}: ${leakRes.text})`);
+      assert.equal(leakRes.json.code, 'RAW_BOT_TOKEN_IN_URL_FORBIDDEN');
+    }
+
+    // Missing or invalid X-Telegram-Bot-Api-Secret-Token -> 403
+    const noSecretRes = await callWorker('POST', '/api/telegram/custom-webhook', {
+      ip: '198.51.100.251',
+      body: { update_id: 22001 },
+    });
+    assert.equal(noSecretRes.status, 403, 'Missing X-Telegram-Bot-Api-Secret-Token must return 403');
+
+    const badSecretRes = await callWorker('POST', '/api/telegram/custom-webhook', {
+      ip: '198.51.100.251',
+      headers: { 'X-Telegram-Bot-Api-Secret-Token': 'wrong-secret-token-value-1234567890' },
+      body: { update_id: 22002 },
+    });
+    assert.equal(badSecretRes.status, 403, 'Invalid X-Telegram-Bot-Api-Secret-Token must return 403');
+
+    // Valid X-Telegram-Bot-Api-Secret-Token with NO query token -> 200 OK & dispatches using decrypted custom bot token
+    const tgCallsBeforeWh = telegramCalls.length;
+    const validWhRes = await callWorker('POST', '/api/telegram/custom-webhook', {
+      ip: '198.51.100.251',
+      headers: { 'X-Telegram-Bot-Api-Secret-Token': registeredSecret },
+      body: {
+        update_id: 22003,
+        message: {
+          message_id: 101,
+          chat: { id: 900220001, type: 'private' },
+          from: { id: 900220001, first_name: 'CustomBotVip' },
+          text: '/start',
+        },
+      },
+    });
+    assert.equal(validWhRes.status, 200, `Valid custom-webhook via X-Telegram-Bot-Api-Secret-Token must succeed (got ${validWhRes.status}: ${validWhRes.text})`);
+    await Promise.allSettled(pendingWaitUntils.splice(0));
+    const whOutboundCalls = telegramCalls.slice(tgCallsBeforeWh);
+    assert.ok(
+      whOutboundCalls.some((c) => c.url.includes(`bot${customBotTok}/`)),
+      'Custom webhook handler must decrypt and use the custom bot token from delivery_bots'
+    );
+
+    // Fail-closed 503 when D1 is unavailable on custom-webhook
+    const whNoDbRes = await callWorker('POST', '/api/telegram/custom-webhook', {
+      ip: '198.51.100.251',
+      headers: { 'X-Telegram-Bot-Api-Secret-Token': registeredSecret },
+      body: { update_id: 22004 },
+      envOverride: { DB: null, MOVIE_DB: null },
+    });
+    assert.equal(whNoDbRes.status, 503, `custom-webhook without D1 must fail closed with 503 (got ${whNoDbRes.status}: ${whNoDbRes.text})`);
+    assert.equal(whNoDbRes.json.code, 'D1_UNAVAILABLE');
+
+    // Backwards-compatible migration via save_delivery_config encrypts customBotToken into delivery_bots
+    const customBotTok2 = '888888:CUSTOM_BOT_TEST_SETTINGS_987654321';
+    const saveCfgRes = await callWorker('POST', '/api/tma/settings', {
+      ip: '198.51.100.251',
+      headers: vipHdr22,
+      body: {
+        action: 'save_delivery_config',
+        deliveryConfig: { targetMode: 'dm', customBotToken: customBotTok2 },
+      },
+    });
+    assert.equal(saveCfgRes.status, 200, `save_delivery_config must succeed (got ${saveCfgRes.status}: ${saveCfgRes.text})`);
+    const savedBotRows = sqlite
+      .prepare("SELECT bot_id, encrypted_token_b64u FROM delivery_bots WHERE zone = 'custom_webhook'")
+      .all() as Array<{ bot_id: string; encrypted_token_b64u: string }>;
+    assert.ok(savedBotRows.length >= 2, 'save_delivery_config must persist encrypted custom bot into delivery_bots');
+    assert.equal(
+      savedBotRows.some((r) => r.encrypted_token_b64u.includes(customBotTok2)),
+      false,
+      'save_delivery_config must never store plaintext customBotToken in delivery_bots'
+    );
+
+    // 22b. zk_source_allowlist Fail-Closed once ANY storage channel is seeded + ZK_SOURCE_ALLOWLIST_STRICT
+    const mainVipInit22 = await buildSignedInitData(
+      AUTH_BOT_TOKEN,
+      { id: 900220002, first_name: 'MainBotFailClosedVip' },
+      Math.floor(now22 / 1000)
+    );
+    const mainVipUh22 = bytesToB64u(await hmacSha256Bytes(USER_ID_PEPPER, '900220002'));
+    sqlite.prepare(
+      "INSERT OR REPLACE INTO allowed_users (user_hash, role, status, is_vip, started_bots_mask, created_at, updated_at) VALUES (?, 'member', 'active', 1, 1, ?, ?)"
+    ).run(mainVipUh22, now22, now22);
+    sqlite.prepare(
+      "INSERT OR REPLACE INTO users (telegram_id, tg_username, first_name, is_admin, is_vip, created_at, last_seen_at) VALUES ('900220002', 'mb_vip', 'MainBotFailClosedVip', 0, 1, ?, ?)"
+    ).run(now22, now22);
+    const mainVipHdr22 = {
+      Origin: 'https://teleport.example.com',
+      'User-Agent': ua22,
+      'X-Telegram-Init-Data': mainVipInit22,
+    };
+
+    sqlite.prepare(
+      "INSERT OR REPLACE INTO storage_channels (channel_id, role, is_active, created_at) VALUES ('-1002000000100', 'storage', 1, ?)"
+    ).run(now22);
+
+    // Because -1002000000099 is seeded in zk_source_allowlist (from Test 20), an unseeded second channel MUST fail closed!
+    const failClosedSecondCh = await callWorker('POST', '/api/tma/stream', {
+      ip: '198.51.100.251',
+      headers: mainVipHdr22,
+      body: { fileId: 'tg_export_-1002000000100_9999', title: 'Unseeded Channel Fail-Closed' },
+      envOverride: { STORAGE_CHANNEL_IDS: '-1002000000099,-1002000000100' },
+    });
+    assert.equal(
+      failClosedSecondCh.status,
+      403,
+      `Once any storage channel is seeded in zk_source_allowlist, unseeded channels must fail closed with 403 (got ${failClosedSecondCh.status}: ${failClosedSecondCh.text})`
+    );
+    assert.equal(failClosedSecondCh.json.code, 'FORBIDDEN_STREAM_SOURCE');
+
+    // Also verify ZK_SOURCE_ALLOWLIST_STRICT=1 fails closed even when zk_source_allowlist is empty
+    const savedZkRows = sqlite.prepare('SELECT ref_hash, channel_id, created_at FROM zk_source_allowlist').all() as Array<{
+      ref_hash: string;
+      channel_id: string;
+      created_at: number;
+    }>;
+    try {
+      sqlite.prepare('DELETE FROM zk_source_allowlist').run();
+      const strictEmptyRes = await callWorker('POST', '/api/tma/stream', {
+        ip: '198.51.100.251',
+        headers: mainVipHdr22,
+        body: { fileId: 'tg_export_-1002000000100_9999', title: 'Strict Empty Allowlist' },
+        envOverride: {
+          STORAGE_CHANNEL_IDS: '-1002000000100',
+          ZK_SOURCE_ALLOWLIST_STRICT: '1',
+        },
+      });
+      assert.equal(
+        strictEmptyRes.status,
+        403,
+        `ZK_SOURCE_ALLOWLIST_STRICT=1 must fail closed with 403 even on empty zk_source_allowlist (got ${strictEmptyRes.status}: ${strictEmptyRes.text})`
+      );
+      assert.equal(strictEmptyRes.json.code, 'FORBIDDEN_STREAM_SOURCE');
+    } finally {
+      const insZk = sqlite.prepare(
+        'INSERT OR REPLACE INTO zk_source_allowlist (ref_hash, channel_id, created_at) VALUES (?, ?, ?)'
+      );
+      for (const row of savedZkRows) {
+        insZk.run(row.ref_hash, row.channel_id, row.created_at);
+      }
+    }
+
+    console.log('[PASS] 22. Custom-Bot Encrypted D1 Webhook (X-Telegram-Bot-Api-Secret-Token, NO ?botToken=) + zk_source_allowlist Fail-Closed');
   }
 
   console.log('\nALL TELEPORT V1.4-FINAL + K2–K6 WORKER-GUARDS & CHAOS TESTS PASSED');

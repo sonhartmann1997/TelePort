@@ -356,7 +356,7 @@
         const maxConnSel = document.getElementById("adminWebhookMaxConnSel");
         const dropChk = document.getElementById("adminWebhookDropPendingChk");
         const cachedSetup = window._lastAdminOverviewCache?.botSetup || {};
-        const fallbackOrigin = String(location.origin || "").replace(/\\/$/, "");
+        const fallbackOrigin = (typeof getSafeWorkerOriginClient === "function" ? getSafeWorkerOriginClient() : String((__TMA_BOOT && __TMA_BOOT.workerOrigin) || "").replace(/\\/+$/, ""));
         const webhookUrl = (urlInp && urlInp.value.trim()) ? urlInp.value.trim() : String(cachedSetup.webhookUrl || (fallbackOrigin + "/webhook"));
         let originBase = fallbackOrigin;
         try {
@@ -1153,7 +1153,7 @@
             state.adminWorkerSpeedProfile = savedLocalProf || botSetup.speedProfile || "free_turbo";
           }
           const curSpeedProfile = state.adminWorkerSpeedProfile || "free_turbo";
-          const effMiniAppUrl = String(botSetup.webAppUrl || window.location.origin || "https://teleport.sonhartmann-1997.workers.dev").replace(/\\/+$/, "");
+          const effMiniAppUrl = String(botSetup.webAppUrl || (typeof getSafeWorkerOriginClient === "function" ? getSafeWorkerOriginClient() : String((__TMA_BOOT && __TMA_BOOT.workerOrigin) || "")) || "https://teleport.sonhartmann-1997.workers.dev").replace(/\\/+$/, "");
           const effBotUsername = String(botSetup.botUsername || "DeinBot").replace(/^@/, "");
           const botFatherCommandsBlock = [
             "start - 🍿 Hauptmenü & Netflix Mini-App öffnen",

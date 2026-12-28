@@ -1,5 +1,23 @@
 package com.teleport.app
 
+import android.content.Intent
+import android.content.pm.PackageInstaller
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import okhttp3.Call
+import okhttp3.Callback
+import okhttp3.Interceptor
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Protocol
+import okhttp3.Request
+import okhttp3.Response
+import okhttp3.ResponseBody.Companion.asResponseBody
+import okio.Timeout
+import okio.buffer
+import okio.source
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -8,6 +26,12 @@ import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Test
 import java.io.File
+import java.io.IOException
+import java.io.InputStream
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 
 class TeleportAppUpdaterTest {
 
@@ -327,6 +351,510 @@ class TeleportAppUpdaterTest {
             fail("Expected SecurityException for malformed sha256 in /api/apk/version response")
         } catch (_expected: SecurityException) {
             // Expected
+        }
+    }
+
+    @Test
+    fun parseUpdateMetadataJson_sameSemverWithHigherVersionCodeAndUppercaseSha256DetectsUpdate() {
+        val loader = IsolatedAndroidTestRuntime.newIsolatedClassLoader()
+        val updaterClass = loader.loadClass("com.teleport.app.TeleportAppUpdater")
+        val instance = updaterClass.getDeclaredField("INSTANCE").apply { isAccessible = true }.get(null)
+        val parseMethod = IsolatedAndroidTestRuntime.findMethod(updaterClass, "parseUpdateMetadataJson", 4)
+
+        val upperSha = "AB".repeat(32)
+        val json = """{
+            "ok": true,
+            "configured": true,
+            "version": "1.4.0",
+            "versionCode": 145,
+            "sha256": "$upperSha",
+            "downloadPath": "/download/teleport.apk"
+        }"""
+        val parsed = IsolatedAndroidTestRuntime.invokeUnwrapping(
+            instance,
+            parseMethod,
+            "https://kino.example.com",
+            json,
+            "1.4.0",
+            140L
+        )
+        assertNotNull(parsed)
+        val infoClass = parsed!!.javaClass
+        assertEquals(true, infoClass.getMethod("getHasUpdate").invoke(parsed))
+        assertEquals(145L, infoClass.getMethod("getRemoteVersionCode").invoke(parsed))
+        assertEquals(upperSha.lowercase(), infoClass.getMethod("getExpectedSha256Hex").invoke(parsed))
+    }
+
+    @Test
+    fun pendingInstallSession_verifiesSessionIdAndNonceConstantTimeSingleUseAndDiskPersistence() {
+        val tempDir = IsolatedAndroidTestRuntime.createTempDir("tp_updater_session")
+        val fakeCtx = IsolatedAndroidTestRuntime.createFakeContext(tempDir)
+        try {
+            val baseNow = 1_750_000_000_000L
+            val nonce = TeleportAppUpdater.generateInstallCallbackNonce()
+            assertEquals(64, nonce.length)
+
+            TeleportAppUpdater.registerPendingInstallSession(fakeCtx, 4242, nonce, nowMs = baseNow)
+            val diskFile = File(fakeCtx.noBackupFilesDir, "apk_install_pending_session.v1")
+            assertTrue("Pending install session must be persisted to noBackupFilesDir", diskFile.isFile)
+
+            // Spoofed sessionId MUST fail without consuming the legitimate session
+            assertFalse(
+                TeleportAppUpdater.verifyAndConsumePendingInstallSession(
+                    fakeCtx, 9999, nonce, PackageInstaller.STATUS_SUCCESS, nowMs = baseNow + 1_000L
+                )
+            )
+            // Spoofed nonce (single char flipped) MUST fail
+            val forgedNonce = nonce.dropLast(1) + if (nonce.last() == 'a') 'b' else 'a'
+            assertFalse(
+                TeleportAppUpdater.verifyAndConsumePendingInstallSession(
+                    fakeCtx, 4242, forgedNonce, PackageInstaller.STATUS_SUCCESS, nowMs = baseNow + 2_000L
+                )
+            )
+            // Empty/short nonce & negative sessionId MUST fail
+            assertFalse(
+                TeleportAppUpdater.verifyAndConsumePendingInstallSession(
+                    fakeCtx, 4242, "", PackageInstaller.STATUS_PENDING_USER_ACTION, nowMs = baseNow + 2_500L
+                )
+            )
+            assertFalse(
+                TeleportAppUpdater.verifyAndConsumePendingInstallSession(
+                    fakeCtx, -1, nonce, PackageInstaller.STATUS_SUCCESS, nowMs = baseNow + 2_600L
+                )
+            )
+
+            // Cross-process restart recovery: clear memory only, reload from noBackupFilesDir
+            TeleportAppUpdater.clearPendingInstallSession(null)
+            assertTrue(
+                "First STATUS_PENDING_USER_ACTION must succeed after memory reload from disk",
+                TeleportAppUpdater.verifyAndConsumePendingInstallSession(
+                    fakeCtx, 4242, nonce.uppercase(), PackageInstaller.STATUS_PENDING_USER_ACTION, nowMs = baseNow + 5_000L
+                )
+            )
+
+            // Replay of STATUS_PENDING_USER_ACTION MUST fail and immediately wipe the session
+            assertFalse(
+                "Replay of STATUS_PENDING_USER_ACTION must be rejected",
+                TeleportAppUpdater.verifyAndConsumePendingInstallSession(
+                    fakeCtx, 4242, nonce, PackageInstaller.STATUS_PENDING_USER_ACTION, nowMs = baseNow + 6_000L
+                )
+            )
+            assertFalse("Disk session file must be wiped after replay attack", diskFile.exists())
+            assertFalse(
+                "Subsequent terminal status after replay wipe must also be rejected",
+                TeleportAppUpdater.verifyAndConsumePendingInstallSession(
+                    fakeCtx, 4242, nonce, PackageInstaller.STATUS_SUCCESS, nowMs = baseNow + 7_000L
+                )
+            )
+
+            // Normal flow: STATUS_PENDING_USER_ACTION (once) -> STATUS_SUCCESS (once) -> replay blocked
+            val nonce2 = TeleportAppUpdater.generateInstallCallbackNonce()
+            TeleportAppUpdater.registerPendingInstallSession(fakeCtx, 5151, nonce2, nowMs = baseNow)
+            assertTrue(
+                TeleportAppUpdater.verifyAndConsumePendingInstallSession(
+                    fakeCtx, 5151, nonce2, PackageInstaller.STATUS_PENDING_USER_ACTION, nowMs = baseNow + 1_000L
+                )
+            )
+            assertTrue(
+                TeleportAppUpdater.verifyAndConsumePendingInstallSession(
+                    fakeCtx, 5151, nonce2, PackageInstaller.STATUS_SUCCESS, nowMs = baseNow + 2_000L
+                )
+            )
+            assertFalse("Disk session file must be deleted after terminal status", diskFile.exists())
+            assertFalse(
+                "Terminal callback replay MUST be rejected",
+                TeleportAppUpdater.verifyAndConsumePendingInstallSession(
+                    fakeCtx, 5151, nonce2, PackageInstaller.STATUS_SUCCESS, nowMs = baseNow + 3_000L
+                )
+            )
+
+            // Expired session (>15 min) MUST fail and wipe
+            val nonce3 = TeleportAppUpdater.generateInstallCallbackNonce()
+            TeleportAppUpdater.registerPendingInstallSession(fakeCtx, 6161, nonce3, nowMs = baseNow)
+            assertFalse(
+                "Expired pending session MUST be rejected",
+                TeleportAppUpdater.verifyAndConsumePendingInstallSession(
+                    fakeCtx, 6161, nonce3, PackageInstaller.STATUS_SUCCESS, nowMs = baseNow + 16L * 60L * 1000L
+                )
+            )
+            assertFalse(diskFile.exists())
+        } finally {
+            TeleportAppUpdater.clearPendingInstallSession(fakeCtx)
+            IsolatedAndroidTestRuntime.deleteRecursivelyQuietly(tempDir)
+        }
+    }
+
+    @Test
+    fun validateConfirmIntentTarget_allowsSystemPackageInstallerStripsGrantFlagsAndBlocksSpoofing() {
+        val rawFlagsWithGrants = Intent.FLAG_ACTIVITY_NEW_TASK or
+            Intent.FLAG_GRANT_READ_URI_PERMISSION or
+            Intent.FLAG_GRANT_WRITE_URI_PERMISSION or
+            Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION or
+            Intent.FLAG_GRANT_PREFIX_URI_PERMISSION
+
+        // 1. Valid System PackageInstaller -> allowed, ALL FLAG_GRANT_* stripped, FLAG_ACTIVITY_NEW_TASK preserved
+        val okGoogle = TeleportAppUpdater.validateConfirmIntentTarget(
+            ownPackageName = "com.teleport.app",
+            rawFlags = rawFlagsWithGrants,
+            target = TeleportAppUpdater.ResolvedConfirmTarget(
+                packageName = "com.google.android.packageinstaller",
+                className = "com.android.packageinstaller.InstallStaging",
+                isSystemApp = true,
+                hasInstallPackagesPermission = true
+            )
+        )
+        assertTrue(okGoogle.allowed)
+        assertEquals(0, okGoogle.sanitizedFlags and TeleportAppUpdater.GRANT_URI_FLAGS_MASK)
+        assertEquals(Intent.FLAG_ACTIVITY_NEW_TASK, okGoogle.sanitizedFlags and Intent.FLAG_ACTIVITY_NEW_TASK)
+
+        // 2. Known OEM System PackageInstaller (e.g. Samsung/AOSP without explicit checkPermission hit) -> allowed
+        val okSamsung = TeleportAppUpdater.validateConfirmIntentTarget(
+            ownPackageName = "com.teleport.app",
+            rawFlags = rawFlagsWithGrants,
+            target = TeleportAppUpdater.ResolvedConfirmTarget(
+                packageName = "com.samsung.android.packageinstaller",
+                className = "com.android.packageinstaller.InstallStart",
+                isSystemApp = true,
+                hasInstallPackagesPermission = false
+            )
+        )
+        assertTrue(okSamsung.allowed)
+        assertEquals(0, okSamsung.sanitizedFlags and TeleportAppUpdater.GRANT_URI_FLAGS_MASK)
+
+        // 3. Non-system third-party app mimicking packageinstaller name -> REJECTED
+        val rogueThirdParty = TeleportAppUpdater.validateConfirmIntentTarget(
+            ownPackageName = "com.teleport.app",
+            rawFlags = rawFlagsWithGrants,
+            target = TeleportAppUpdater.ResolvedConfirmTarget(
+                packageName = "com.evil.packageinstaller",
+                className = "com.evil.StealFilesActivity",
+                isSystemApp = false,
+                hasInstallPackagesPermission = false
+            )
+        )
+        assertFalse(rogueThirdParty.allowed)
+
+        // 4. Arbitrary system app without INSTALL_PACKAGES (e.g., Settings/Browser) -> REJECTED
+        val nonInstallerSystemApp = TeleportAppUpdater.validateConfirmIntentTarget(
+            ownPackageName = "com.teleport.app",
+            rawFlags = rawFlagsWithGrants,
+            target = TeleportAppUpdater.ResolvedConfirmTarget(
+                packageName = "com.android.settings",
+                className = "com.android.settings.Settings",
+                isSystemApp = true,
+                hasInstallPackagesPermission = false
+            )
+        )
+        assertFalse(nonInstallerSystemApp.allowed)
+
+        // 5. Self-targeting TelePort (intent loop / internal activity launch) -> REJECTED
+        val selfTarget = TeleportAppUpdater.validateConfirmIntentTarget(
+            ownPackageName = "com.teleport.app",
+            rawFlags = rawFlagsWithGrants,
+            target = TeleportAppUpdater.ResolvedConfirmTarget(
+                packageName = "com.teleport.app",
+                className = "com.teleport.app.PlayerActivity",
+                isSystemApp = true,
+                hasInstallPackagesPermission = true
+            )
+        )
+        assertFalse(selfTarget.allowed)
+
+        // 6. Unresolved/null target -> REJECTED
+        assertFalse(
+            TeleportAppUpdater.validateConfirmIntentTarget("com.teleport.app", rawFlagsWithGrants, null).allowed
+        )
+    }
+
+    @Test
+    fun verifySigningCertificatesWithOptionalV3Lineage_preservesExactMatchAndEnforcesLineageRules() {
+        val certA = "1".repeat(64)
+        val certB = "2".repeat(64)
+        val certC = "3".repeat(64)
+        val certX = "9".repeat(64)
+
+        val installedA = TeleportAppUpdater.SigningCertificateInfo(
+            currentSignersSha256 = setOf(certA),
+            signingHistorySha256 = listOf(certA),
+            hasMultipleSigners = false,
+            hasPastSigningCertificates = false
+        )
+        val candidateRotatedAB = TeleportAppUpdater.SigningCertificateInfo(
+            currentSignersSha256 = setOf(certB),
+            signingHistorySha256 = listOf(certA, certB),
+            hasMultipleSigners = false,
+            hasPastSigningCertificates = true
+        )
+        val candidateRotatedABC = TeleportAppUpdater.SigningCertificateInfo(
+            currentSignersSha256 = setOf(certC),
+            signingHistorySha256 = listOf(certA, certB, certC),
+            hasMultipleSigners = false,
+            hasPastSigningCertificates = true
+        )
+
+        // 1. Valid v3 single-signer key rotation [A] -> [A, B] passes ONLY when lineage is enabled
+        assertTrue(
+            TeleportAppUpdater.verifySigningCertificatesWithOptionalV3Lineage(
+                installed = installedA,
+                candidate = candidateRotatedAB,
+                allowV3KeyRotationLineage = true
+            )
+        )
+        assertFalse(
+            "When v3 lineage is disabled, exact match must remain strictly required",
+            TeleportAppUpdater.verifySigningCertificatesWithOptionalV3Lineage(
+                installed = installedA,
+                candidate = candidateRotatedAB,
+                allowV3KeyRotationLineage = false
+            )
+        )
+
+        // 2. Chained v3 rotation [A, B] -> [A, B, C] passes
+        assertTrue(
+            TeleportAppUpdater.verifySigningCertificatesWithOptionalV3Lineage(
+                installed = candidateRotatedAB,
+                candidate = candidateRotatedABC,
+                allowV3KeyRotationLineage = true
+            )
+        )
+
+        // 3. Key rollback [A, B] -> [A] MUST fail
+        assertFalse(
+            TeleportAppUpdater.verifySigningCertificatesWithOptionalV3Lineage(
+                installed = candidateRotatedAB,
+                candidate = installedA,
+                allowV3KeyRotationLineage = true
+            )
+        )
+
+        // 4. Forged prefix [X, A] -> [A, B] (history mismatch) MUST fail
+        val installedXA = TeleportAppUpdater.SigningCertificateInfo(
+            currentSignersSha256 = setOf(certA),
+            signingHistorySha256 = listOf(certX, certA),
+            hasMultipleSigners = false,
+            hasPastSigningCertificates = true
+        )
+        assertFalse(
+            TeleportAppUpdater.verifySigningCertificatesWithOptionalV3Lineage(
+                installed = installedXA,
+                candidate = candidateRotatedAB,
+                allowV3KeyRotationLineage = true
+            )
+        )
+
+        // 5. Lineage whose last entry != current signer MUST fail
+        val inconsistentLineage = TeleportAppUpdater.SigningCertificateInfo(
+            currentSignersSha256 = setOf(certC),
+            signingHistorySha256 = listOf(certA, certB),
+            hasMultipleSigners = false,
+            hasPastSigningCertificates = true
+        )
+        assertFalse(
+            TeleportAppUpdater.verifySigningCertificatesWithOptionalV3Lineage(
+                installed = installedA,
+                candidate = inconsistentLineage,
+                allowV3KeyRotationLineage = true
+            )
+        )
+
+        // 6. Multi-signer APK NEVER allows v3 lineage rotation
+        val multiCandidate = TeleportAppUpdater.SigningCertificateInfo(
+            currentSignersSha256 = setOf(certB, certC),
+            signingHistorySha256 = listOf(certA, certB),
+            hasMultipleSigners = true,
+            hasPastSigningCertificates = true
+        )
+        assertFalse(
+            TeleportAppUpdater.verifySigningCertificatesWithOptionalV3Lineage(
+                installed = installedA,
+                candidate = multiCandidate,
+                allowV3KeyRotationLineage = true
+            )
+        )
+
+        // 7. End-to-end verifyApkIntegrityComponents honors v3 lineage cleanly
+        val sha = "d".repeat(64)
+        val v3Res = TeleportAppUpdater.verifyApkIntegrityComponents(
+            actualFileSha256Hex = sha,
+            expectedFileSha256Hex = sha,
+            rawExpectedSha256Field = sha,
+            installedPackageName = "com.teleport.app",
+            installedVersionCode = 100L,
+            candidatePackageName = "com.teleport.app",
+            candidateVersionCode = 105L,
+            installedCertSha256Set = setOf(certA),
+            candidateCertSha256Set = setOf(certB),
+            installedSigningInfo = installedA,
+            candidateSigningInfo = candidateRotatedAB,
+            allowV3KeyRotationLineage = true
+        )
+        assertTrue("Expected v3 rotated update to pass integrity check: ${v3Res.reason}", v3Res.ok)
+    }
+
+    @Test
+    fun executeCallCancellable_andDownloadApkToCacheWithClient_invokeOkHttpCallCancelAndCleanupTempFiles() {
+        // Part A: Direct executeCallCancellable invokes call.cancel() immediately on coroutine cancellation
+        runBlocking {
+            val enqueuedLatch = CountDownLatch(1)
+            val canceledFlag = AtomicBoolean(false)
+            val fakeRequest = Request.Builder().url("https://kino.example.com/api/apk/version").build()
+            val fakeCall = object : Call {
+                override fun request(): Request = fakeRequest
+                override fun execute(): Response = throw UnsupportedOperationException()
+                override fun enqueue(responseCallback: Callback) {
+                    enqueuedLatch.countDown()
+                }
+                override fun cancel() {
+                    canceledFlag.set(true)
+                }
+                override fun isExecuted(): Boolean = enqueuedLatch.count == 0L
+                override fun isCanceled(): Boolean = canceledFlag.get()
+                override fun timeout(): Timeout = Timeout.NONE
+                override fun clone(): Call = this
+            }
+
+            val job = launch(Dispatchers.IO) {
+                TeleportAppUpdater.executeCallCancellable(fakeCall)
+            }
+            assertTrue("Call must be enqueued", enqueuedLatch.await(3, TimeUnit.SECONDS))
+            job.cancel()
+            job.join()
+            assertTrue("Cancelling coroutine MUST invoke OkHttp call.cancel()", fakeCall.isCanceled())
+        }
+
+        // Part B: Mid-stream cancellation of downloadApkToCacheWithClient cancels OkHttp Call & deletes .tmp file
+        val tempDir = IsolatedAndroidTestRuntime.createTempDir("tp_updater_cancel_dl")
+        try {
+            val updatesDir = File(tempDir, "apk_updates").apply { mkdirs() }
+            val firstChunkWrittenLatch = CountDownLatch(1)
+            val activeCallRef = AtomicReference<Call?>()
+            val streamClosed = AtomicBoolean(false)
+
+            val streamingClient = OkHttpClient.Builder()
+                .addInterceptor(Interceptor { chain ->
+                    val activeCall = chain.call()
+                    activeCallRef.set(activeCall)
+                    val slowStream = object : InputStream() {
+                        private var reads = 0
+                        override fun read(): Int = -1
+                        override fun read(b: ByteArray, off: Int, len: Int): Int {
+                            if (activeCall.isCanceled() || streamClosed.get()) {
+                                throw IOException("Canceled")
+                            }
+                            if (reads < 2) {
+                                reads++
+                                val n = minOf(len, 16 * 1024)
+                                for (i in 0 until n) b[off + i] = 0x50
+                                if (reads == 2) firstChunkWrittenLatch.countDown()
+                                return n
+                            }
+                            // Block until call.cancel() flips activeCall.isCanceled()
+                            val deadline = System.currentTimeMillis() + 5_000L
+                            while (!activeCall.isCanceled() && !streamClosed.get() && System.currentTimeMillis() < deadline) {
+                                try {
+                                    Thread.sleep(15L)
+                                } catch (_ie: InterruptedException) {
+                                    throw IOException("Interrupted on cancel")
+                                }
+                            }
+                            throw IOException("Stream canceled")
+                        }
+
+                        override fun close() {
+                            streamClosed.set(true)
+                        }
+                    }
+                    val body = slowStream.source().buffer().asResponseBody(
+                        "application/vnd.android.package-archive".toMediaType(),
+                        10L * 1024L * 1024L
+                    )
+                    Response.Builder()
+                        .request(chain.request())
+                        .protocol(Protocol.HTTP_1_1)
+                        .code(200)
+                        .message("OK")
+                        .header("Content-Type", "application/vnd.android.package-archive")
+                        .body(body)
+                        .build()
+                })
+                .build()
+
+            val info = TeleportAppUpdater.UpdateCheckInfo(
+                origin = "https://kino.example.com",
+                configured = true,
+                remoteVersionName = "1.5.0",
+                remoteVersionCode = 150L,
+                expectedSha256Hex = null,
+                downloadPath = "/download/teleport.apk",
+                localVersionName = "1.4.0",
+                localVersionCode = 140L,
+                hasUpdate = true
+            )
+
+            runBlocking {
+                val caughtCancel = AtomicBoolean(false)
+                val job = launch(Dispatchers.IO) {
+                    try {
+                        TeleportAppUpdater.downloadApkToCacheWithClient(updatesDir, info, streamingClient)
+                    } catch (_ce: CancellationException) {
+                        caughtCancel.set(true)
+                        throw _ce
+                    }
+                }
+                assertTrue("First APK chunks must stream before cancelling", firstChunkWrittenLatch.await(3, TimeUnit.SECONDS))
+                job.cancel()
+                job.join()
+
+                val call = activeCallRef.get()
+                assertNotNull("Interceptor must have seen an active OkHttp Call", call)
+                assertTrue("Mid-stream coroutine cancel MUST invoke OkHttp call.cancel()", call!!.isCanceled())
+                assertTrue("downloadApkToCacheWithClient must abort with CancellationException", caughtCancel.get())
+                val leftoverFiles = updatesDir.listFiles().orEmpty()
+                assertEquals(
+                    "All .tmp and .apk files MUST be cleaned up after download cancellation (found: ${leftoverFiles.map { it.name }})",
+                    0,
+                    leftoverFiles.size
+                )
+            }
+        } finally {
+            IsolatedAndroidTestRuntime.deleteRecursivelyQuietly(tempDir)
+        }
+    }
+
+    @Test
+    fun cleanupStaleAndFailedApksInDir_removesTmpPartAndOlderThan24hPreservingFreshApk() {
+        val tempDir = IsolatedAndroidTestRuntime.createTempDir("tp_updater_janitor")
+        try {
+            val nowMs = 1_750_000_000_000L
+            val failedTmp = File(tempDir, "teleport-update-abc.apk.tmp").apply {
+                writeBytes(ByteArray(32))
+                setLastModified(nowMs - 1_000L)
+            }
+            val partialPart = File(tempDir, "teleport-update-def.part").apply {
+                writeBytes(ByteArray(32))
+                setLastModified(nowMs - 1_000L)
+            }
+            val staleApk = File(tempDir, "teleport-update-old.apk").apply {
+                writeBytes(ByteArray(64))
+                setLastModified(nowMs - 25L * 60L * 60L * 1000L)
+            }
+            val freshApk = File(tempDir, "teleport-update-fresh.apk").apply {
+                writeBytes(ByteArray(64))
+                setLastModified(nowMs - 2L * 60L * 60L * 1000L)
+            }
+
+            val deleted = TeleportAppUpdater.cleanupStaleAndFailedApksInDir(
+                updatesDir = tempDir,
+                nowMs = nowMs,
+                maxAgeMs = TeleportAppUpdater.STALE_APK_MAX_AGE_MS
+            )
+            assertEquals(3, deleted)
+            assertFalse("Failed .tmp download must be deleted", failedTmp.exists())
+            assertFalse("Partial .part download must be deleted", partialPart.exists())
+            assertFalse("Stale (>24h) APK must be deleted", staleApk.exists())
+            assertTrue("Fresh (<24h) staged APK must be preserved", freshApk.exists())
+        } finally {
+            IsolatedAndroidTestRuntime.deleteRecursivelyQuietly(tempDir)
         }
     }
 }

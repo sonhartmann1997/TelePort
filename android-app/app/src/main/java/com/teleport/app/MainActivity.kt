@@ -227,6 +227,9 @@ class MainActivity : Activity() {
     internal var pendingVerifiedUpdateApkFile: File? = null
     internal var awaitingUnknownSourcesPermissionForApkInstall: Boolean = false
     internal var activeApkUpdateJob: Job? = null
+    private val apkInstallResultListener = TeleportAppUpdater.InstallResultListener { outcome ->
+        handleVerifiedApkInstallOutcome(outcome)
+    }
 
     internal fun rememberFocusBeforeNativeOverlay() {
         val focused = currentFocus ?: return
@@ -806,6 +809,7 @@ class MainActivity : Activity() {
 
         startLiveStatusObservers()
         refreshStatusBarPills()
+        TeleportAppUpdater.setActiveInstallResultListener(apkInstallResultListener)
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             val callback = OnBackInvokedCallback { handleNativeBackPress() }
@@ -849,7 +853,8 @@ class MainActivity : Activity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
-        if (handleApkInstallResultIntent(intent)) return
+        // Security invariant: NEVER accept ACTION_APK_INSTALL_RESULT on exported MainActivity.
+        // PackageInstaller callbacks are exclusively authenticated via non-exported TeleportApkInstallResultReceiver.
         if (!maybeHandleIncomingVipMagicLinkIntent(intent)) {
             maybeHandleIncomingPairingQrIntent(intent)
         }
@@ -862,8 +867,12 @@ class MainActivity : Activity() {
         return TeleportAppUpdater.resolveValidatedUpdateOrigin(storedOrigin)
     }
 
-    internal fun handleApkInstallResultIntent(incomingIntent: Intent?): Boolean {
-        val outcome = TeleportAppUpdater.parsePackageInstallerCallback(incomingIntent) ?: return false
+    /**
+     * In-process callback invoked ONLY by non-exported [TeleportApkInstallResultReceiver]
+     * after constant-time `(expectedSessionId, csprngNonce)` verification and System-PackageInstaller
+     * `EXTRA_INTENT` sanitization. Never reachable from exported Activity intents.
+     */
+    internal fun handleVerifiedApkInstallOutcome(outcome: TeleportAppUpdater.InstallCallbackOutcome) {
         when (outcome) {
             is TeleportAppUpdater.InstallCallbackOutcome.PendingUserAction -> {
                 mainHandler.post {
@@ -907,6 +916,13 @@ class MainActivity : Activity() {
                 } else {
                     null
                 }
+                if (fallbackFile == null) {
+                    pendingVerifiedUpdateApkFile = null
+                    awaitingUnknownSourcesPermissionForApkInstall = false
+                    activityScope.launch(Dispatchers.IO) {
+                        TeleportAppUpdater.cleanupStagedApks(applicationContext)
+                    }
+                }
                 mainHandler.post {
                     if (isFinishing || isDestroyed) return@post
                     if (fallbackFile != null) {
@@ -922,7 +938,6 @@ class MainActivity : Activity() {
                 }
             }
         }
-        return true
     }
 
     internal fun launchVerifiedApkInstallFlow(verifiedApkFile: File) {
@@ -993,6 +1008,10 @@ class MainActivity : Activity() {
             }
             .setNegativeButton("Abbrechen") { _, _ ->
                 awaitingUnknownSourcesPermissionForApkInstall = false
+                pendingVerifiedUpdateApkFile = null
+                activityScope.launch(Dispatchers.IO) {
+                    TeleportAppUpdater.cleanupStagedApks(applicationContext)
+                }
             }
             .show()
     }
@@ -3349,6 +3368,7 @@ class MainActivity : Activity() {
         deltaSyncJob?.cancel()
         initialSyncJob?.cancel()
         activeApkUpdateJob?.cancel()
+        TeleportAppUpdater.clearActiveInstallResultListener(apkInstallResultListener)
         initialSyncActive = false
         isInitialSyncOverlayVisible = false
         activeTdLibLoginDialog?.dismiss()

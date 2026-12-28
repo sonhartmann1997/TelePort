@@ -1667,8 +1667,13 @@ function buildZkSourceAllowlistSqlStatements(
   nowMs: number,
   batchSize = 200
 ): string[] {
+  if (sourceRefs.size === 0) return [];
   const cleanPepper = String(pepper || '').trim();
-  if (!cleanPepper || sourceRefs.size === 0) return [];
+  if (!cleanPepper) {
+    throw new Error(
+      'USER_ID_PEPPER_REQUIRED: USER_ID_PEPPER (Umgebungsvariable USER_ID_PEPPER oder opts.userIdPepper) ist zwingend erforderlich, um die opake zk_source_allowlist für Telegram-Quellen zu erzeugen.'
+    );
+  }
   const entries = Array.from(sourceRefs.entries()).sort(([a], [b]) => a.localeCompare(b));
   const stmts: string[] = [
     `CREATE TABLE IF NOT EXISTS zk_source_allowlist (ref_hash TEXT PRIMARY KEY, channel_id TEXT NOT NULL, created_at INTEGER NOT NULL);`,
@@ -1888,6 +1893,11 @@ function buildZkSourceAllowlistSqlStatements(
     const totalEmittedRows = catalogRows + sourcesRows + tombstoneCatalogRows + tombstoneSourcesRows;
     const endRevision = totalEmittedRows > 0 ? nextRevision - 1 : opts.startRevision - 1;
     if (totalEmittedRows > 0) {
+      if ((discoveredZkSourceRefs.size > 0 || discoveredStorageChannels.size > 0) && !zkAllowlistPepper) {
+        throw new Error(
+          'USER_ID_PEPPER_REQUIRED: USER_ID_PEPPER (Umgebungsvariable USER_ID_PEPPER oder opts.userIdPepper) ist zwingend erforderlich, um die opake zk_source_allowlist beim Bulk-Import zu erzeugen.'
+        );
+      }
       const storageChSql = buildStorageChannelsInsertOrIgnoreSql(Array.from(discoveredStorageChannels), nowMs);
       const zkAllowlistStmts = buildZkSourceAllowlistSqlStatements(
         discoveredZkSourceRefs,
@@ -2035,7 +2045,7 @@ export function parseBulkImportCliArgs(argv: string[], repoRoot: string): BulkIm
           'TelePort V1.4-Final — Local Zero-Knowledge 0x02 Bulk Encryptor & D1 SQL Exporter',
           '',
           'Usage:',
-          '  TELEPORT_APP_KEY=<b64u|hex> npx tsx scripts/import-catalog-bulk.ts \\',
+          '  TELEPORT_APP_KEY=<b64u|hex> USER_ID_PEPPER=<secret> npx tsx scripts/import-catalog-bulk.ts \\',
           '    --input <file.ndjson|file.json|file.csv|file.db> \\',
           '    --key-version <int> --start-revision <int> [options]',
           '',

@@ -2740,7 +2740,8 @@
         if (adminBotSetupInFlight) return;
         const urlInp = document.getElementById("adminBotMiniAppUrlInp");
         const btnTextInp = document.getElementById("adminBotMenuBtnTextInp");
-        const webAppUrl = (urlInp && urlInp.value ? urlInp.value.trim() : window.location.origin).replace(/\\/+$/, "");
+        const _defaultWorkerOrigin = (typeof getSafeWorkerOriginClient === "function" ? getSafeWorkerOriginClient() : String((__TMA_BOOT && __TMA_BOOT.workerOrigin) || "").replace(/\\/+$/, ""));
+        const webAppUrl = (urlInp && urlInp.value ? urlInp.value.trim() : _defaultWorkerOrigin).replace(/\\/+$/, "");
         const buttonText = (btnTextInp && btnTextInp.value ? btnTextInp.value.trim() : "🍿 Mediathek") || "🍿 Mediathek";
         adminBotSetupInFlight = true;
         setBusyState(true, "🚀 Aktiviere Telegram Chat-Menü-Button (setChatMenuButton) & Bot-Befehle (setMyCommands)...");

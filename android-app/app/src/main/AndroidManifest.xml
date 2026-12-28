@@ -88,5 +88,9 @@
                 android:name="android.support.FILE_PROVIDER_PATHS"
                 android:resource="@xml/file_paths" />
         </provider>
+        <!-- Dedicated non-exported BroadcastReceiver for PackageInstaller session callbacks (never via exported MainActivity) -->
+        <receiver
+            android:name=".TeleportApkInstallResultReceiver"
+            android:exported="false" />
     </application>
 </manifest>

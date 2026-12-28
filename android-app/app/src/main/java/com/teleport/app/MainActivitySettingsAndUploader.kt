@@ -62,6 +62,7 @@ import android.widget.Toast
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.webkit.WebViewAssetLoader
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -775,6 +776,7 @@ internal fun MainActivity.openNativeAppUpdateDialog() {
 
     var latestCheckInfo: TeleportAppUpdater.UpdateCheckInfo? = null
     var downloadInFlight = false
+    var handingOffVerifiedApk = false
 
     val installBtn = createCinemaButton("⬇️ Herunterladen & verifizieren", primary = true) { }
     installBtn.visibility = View.GONE
@@ -820,11 +822,17 @@ internal fun MainActivity.openNativeAppUpdateDialog() {
 
         activeApkUpdateJob = activityScope.launch {
             val result = withContext(Dispatchers.IO) {
-                runCatching {
-                    TeleportAppUpdater.checkForUpdate(
-                        context = applicationContext,
-                        configuredServerOrigin = origin
+                try {
+                    Result.success(
+                        TeleportAppUpdater.checkForUpdate(
+                            context = applicationContext,
+                            configuredServerOrigin = origin
+                        )
                     )
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (err: Throwable) {
+                    Result.failure(err)
                 }
             }
             if (isFinishing || isDestroyed || !dialog.isShowing) return@launch
@@ -868,6 +876,7 @@ internal fun MainActivity.openNativeAppUpdateDialog() {
         val info = latestCheckInfo ?: return@setOnClickListener
         if (downloadInFlight) return@setOnClickListener
         downloadInFlight = true
+        handingOffVerifiedApk = false
         installBtn.isEnabled = false
         recheckBtn.isEnabled = false
         progressBar.visibility = View.VISIBLE
@@ -877,7 +886,8 @@ internal fun MainActivity.openNativeAppUpdateDialog() {
         activeApkUpdateJob?.cancel()
         activeApkUpdateJob = activityScope.launch {
             val outcome = withContext(Dispatchers.IO) {
-                runCatching {
+                var downloadedFile: java.io.File? = null
+                try {
                     val dl = TeleportAppUpdater.downloadApkToCache(
                         context = applicationContext,
                         updateInfo = info,
@@ -904,6 +914,7 @@ internal fun MainActivity.openNativeAppUpdateDialog() {
                             }
                         }
                     )
+                    downloadedFile = dl.apkFile
                     mainHandler.post {
                         if (!isFinishing && !isDestroyed && dialog.isShowing) {
                             progressBar.isIndeterminate = true
@@ -914,9 +925,16 @@ internal fun MainActivity.openNativeAppUpdateDialog() {
                         context = applicationContext,
                         apkFile = dl.apkFile,
                         expectedSha256Hex = info.expectedSha256Hex,
-                        expectedMinVersionCode = info.remoteVersionCode
+                        expectedMinVersionCode = info.remoteVersionCode,
+                        precomputedSha256Hex = dl.actualSha256Hex
                     )
-                    Pair(dl, verify)
+                    Result.success(Pair(dl, verify))
+                } catch (ce: CancellationException) {
+                    try { downloadedFile?.delete() } catch (_e: Exception) {}
+                    throw ce
+                } catch (err: Throwable) {
+                    try { downloadedFile?.delete() } catch (_e: Exception) {}
+                    Result.failure(err)
                 }
             }
             if (isFinishing || isDestroyed || !dialog.isShowing) return@launch
@@ -931,6 +949,7 @@ internal fun MainActivity.openNativeAppUpdateDialog() {
                     refreshFocusChain()
                     return@onSuccess
                 }
+                handingOffVerifiedApk = true
                 pendingVerifiedUpdateApkFile = dl.apkFile
                 dialog.dismiss()
                 launchVerifiedApkInstallFlow(dl.apkFile)
@@ -948,6 +967,12 @@ internal fun MainActivity.openNativeAppUpdateDialog() {
 
     dialog.setOnDismissListener {
         activeApkUpdateJob?.cancel()
+        if (downloadInFlight && !handingOffVerifiedApk) {
+            downloadInFlight = false
+            activityScope.launch(Dispatchers.IO) {
+                TeleportAppUpdater.cleanupStaleAndFailedApks(applicationContext)
+            }
+        }
         restoreFocusAfterNativeOverlay()
     }
     dialog.setView(scroll)

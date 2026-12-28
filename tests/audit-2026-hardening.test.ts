@@ -2548,8 +2548,7 @@ for mod_name in ("Adw", "GLib", "Gdk", "Gio", "Gtk"):
     m = types.ModuleType(f"gi.repository.{mod_name}")
     class _Dummy:
         pass
-    for attr in ("EntryRow", "Button", "Editable"):
-        setattr(m, attr, _Dummy)
+    m.__getattr__ = lambda _name, _d=_Dummy: _d
     setattr(gi_repo, mod_name, m)
 sys.modules["gi"] = gi_mod
 sys.modules["gi.repository"] = gi_repo
@@ -3318,7 +3317,147 @@ assert rejected_tbl, "_query_d1_table_row_count must enforce strict table allowl
   }
   console.log('[PASS] 31. merge-catalog-sources.ts resurrection cleanup, sourcesMap maxTombstoneAt & missing updated_at=0 verified');
 
-  console.log('ALL_AUDIT_2026_HARDENING_TESTS_PASSED (31/31)');
+  // 32. Custom-Bot Webhook URL Hygiene, Validated workerOrigin & Mandatory USER_ID_PEPPER in import-catalog-bulk.ts
+  {
+    const mod08c1a = fs.readFileSync(path.resolve(process.cwd(), 'worker-modules/08c-1a-tma-js-bootstrap-dom-lifecycle.js'), 'utf8');
+    const mod08g = fs.readFileSync(path.resolve(process.cwd(), 'worker-modules/08g-tma-js-corrections-wishlist.js'), 'utf8');
+    const mod08j1 = fs.readFileSync(path.resolve(process.cwd(), 'worker-modules/08j-1-tma-js-diag-logs-metrics.js'), 'utf8');
+    const mod08j2 = fs.readFileSync(path.resolve(process.cwd(), 'worker-modules/08j-2-tma-js-admin-panel-series.js'), 'utf8');
+    const mod09exp = fs.readFileSync(path.resolve(process.cwd(), 'worker-modules/09-tma-api-worker-export.js'), 'utf8');
+    const tgUtil = fs.readFileSync(path.resolve(process.cwd(), 'src/utils/telegramIntegration.ts'), 'utf8');
+
+    // (a) Zero raw ?botToken= webhook URL construction anywhere in client, worker, or utils
+    assert.equal(mod08g.includes('?botToken='), false, '08g must NEVER append ?botToken= to custom-webhook URLs');
+    assert.equal(mod09exp.includes('?botToken='), false, '09-tma-api-worker-export must NEVER build ?botToken= webhook URLs');
+    assert.equal(
+      tgUtil.includes('/api/telegram/custom-webhook?botToken='),
+      false,
+      'telegramIntegration.ts must NEVER append ?botToken= to webhook URLs'
+    );
+    const { generateWebhookEndpoint } = await import('../src/utils/telegramIntegration.ts');
+    assert.equal(
+      generateWebhookEndpoint('https://worker.example.test/', '123456:SAMPLE_BOT_TOKEN_XYZ'),
+      'https://worker.example.test/api/telegram/custom-webhook',
+      'generateWebhookEndpoint must return clean URL without ?botToken='
+    );
+    assert.ok(
+      mod09exp.includes('RAW_BOT_TOKEN_IN_URL_FORBIDDEN'),
+      '09-tma-api-worker-export must explicitly reject raw ?botToken= / ?token= webhook requests'
+    );
+
+    // (b) Validated __TMA_BOOT.workerOrigin instead of raw window.location.origin (APK WebView safety)
+    assert.ok(
+      mod08c1a.includes('getSafeWorkerOriginClient') && mod08c1a.includes('appassets.androidplatform.net'),
+      '08c-1a must expose getSafeWorkerOriginClient rejecting appassets.androidplatform.net'
+    );
+    assert.ok(
+      mod08g.includes('getSafeWorkerOriginClient') && !mod08g.includes('window.location.origin}/api/telegram/custom-webhook'),
+      '08g must use validated workerOrigin instead of window.location.origin for custom-webhook'
+    );
+    assert.ok(
+      mod08j1.includes('getSafeWorkerOriginClient') && !mod08j1.includes("window.location.origin + '/api/"),
+      '08j-1 must use validated workerOrigin instead of window.location.origin'
+    );
+    assert.ok(
+      mod08j2.includes('getSafeWorkerOriginClient') && !mod08j2.includes('location.origin}/api/'),
+      '08j-2 must use validated workerOrigin instead of location.origin'
+    );
+
+    // (c) import-catalog-bulk.ts enforces mandatory USER_ID_PEPPER when Telegram sources exist
+    const { runBulkCatalogImport } = await import('../scripts/import-catalog-bulk.ts');
+    const tmp32 = fs.mkdtempSync(path.join(os.tmpdir(), 'tp-audit32-pepper-'));
+    const prevPepper = process.env.USER_ID_PEPPER;
+    const prevHashPepper = process.env.USER_HASH_PEPPER;
+    try {
+      delete process.env.USER_ID_PEPPER;
+      delete process.env.USER_HASH_PEPPER;
+
+      const inNdjson = path.join(tmp32, 'zk-sources.ndjson');
+      const outDir = path.join(tmp32, 'out');
+      fs.writeFileSync(
+        inNdjson,
+        [
+          JSON.stringify({
+            kind: 'catalog',
+            media_id: 'm_93201',
+            tmdb_id: 93201,
+            media_type: 'movie',
+            meta: { title: 'Audit Pepper Movie', year: 2026 },
+          }),
+          JSON.stringify({
+            kind: 'sources',
+            media_id: 'm_93201',
+            tmdb_id: 93201,
+            media_type: 'movie',
+            season: 0,
+            episode: 0,
+            sources_payload: {
+              schema_version: 2,
+              tmdb_id: 93201,
+              season: 0,
+              episode: 0,
+              sources: [{ source_id: 'src_audit32', file_id: 'tg_export_-1002000000199_42' }],
+            },
+          }),
+        ].join('\n') + '\n',
+        'utf8'
+      );
+
+      const dummyAppKeyBytes = new Uint8Array(32).fill(0x32);
+      let caughtErrMsg = '';
+      try {
+        await runBulkCatalogImport({
+          inputPath: inNdjson,
+          format: 'ndjson',
+          outDir,
+          appKeyBytes: dummyAppKeyBytes,
+          keyVersion: 1,
+          startRevision: 1,
+          dryRun: false,
+          maxRowsPerChunk: 500,
+          maxChunkBytes: 512 * 1024,
+          mapInvalidIds: false,
+        });
+      } catch (err: any) {
+        caughtErrMsg = String(err?.message || err);
+      }
+      assert.ok(
+        caughtErrMsg.includes('USER_ID_PEPPER_REQUIRED'),
+        `runBulkCatalogImport must throw USER_ID_PEPPER_REQUIRED when Telegram sources exist and USER_ID_PEPPER is missing (got: ${caughtErrMsg || 'NO ERROR'})`
+      );
+
+      // With USER_ID_PEPPER provided -> succeeds and emits opaque zk_source_allowlist SQL
+      const okOutDir = path.join(tmp32, 'out-ok');
+      const summary = await runBulkCatalogImport({
+        inputPath: inNdjson,
+        format: 'ndjson',
+        outDir: okOutDir,
+        appKeyBytes: dummyAppKeyBytes,
+        keyVersion: 1,
+        startRevision: 1,
+        dryRun: false,
+        maxRowsPerChunk: 500,
+        maxChunkBytes: 512 * 1024,
+        mapInvalidIds: false,
+        userIdPepper: 'audit32-mandatory-pepper-secret-0123456',
+      });
+      assert.ok(summary.manifest.chunks.length >= 1, 'Expected at least 1 SQL chunk when USER_ID_PEPPER is set');
+      const sqlAll = summary.manifest.chunks
+        .map((c) => fs.readFileSync(path.join(summary.outDir, c.file), 'utf8'))
+        .join('\n');
+      assert.ok(sqlAll.includes('INSERT OR IGNORE INTO zk_source_allowlist'), 'SQL output must populate zk_source_allowlist');
+      assert.equal(sqlAll.includes('tg_export_-1002000000199_42'), false, 'SQL output must never contain raw tg_export_ source refs');
+    } finally {
+      if (prevPepper === undefined) delete process.env.USER_ID_PEPPER;
+      else process.env.USER_ID_PEPPER = prevPepper;
+      if (prevHashPepper === undefined) delete process.env.USER_HASH_PEPPER;
+      else process.env.USER_HASH_PEPPER = prevHashPepper;
+      fs.rmSync(tmp32, { recursive: true, force: true });
+    }
+  }
+  console.log('[PASS] 32. Custom-Bot webhook URL hygiene, validated workerOrigin & mandatory USER_ID_PEPPER verified');
+
+  console.log('ALL_AUDIT_2026_HARDENING_TESTS_PASSED (32/32)');
 }
 
 runTests().catch((err) => {
