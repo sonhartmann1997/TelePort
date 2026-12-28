@@ -1158,15 +1158,15 @@ export function testItem28Paket5AndroidFireTvHardening(): void {
   assert.ok(
     localDbSrc.includes('private fun isRevokedWorkerErrorCode(') &&
       localDbSrc.includes('snap.zeroizeSensitiveCopies()') &&
-      localDbSrc.includes('commitVerifiedEpochSnapshotAtomically(') &&
-      localDbSrc.includes('private suspend fun fetchStaticSnapshotPartBytes(') &&
+      localDbSrc.includes('commitVerifiedSnapshotAtomically(') &&
+      localDbSrc.includes('private suspend fun streamStaticSnapshotPartToFileAndVerifySha256(') &&
       localDbSrc.includes('val staticPartNameRegex = Regex("^tp-snap-\\\\d{4}\\\\.bin$")') &&
       localDbSrc.includes('if ((!isEpochChange && snapRev <= currentLastRev) || snapRev <= 0L || parts.length() == 0) return null'),
     'TeleportLocalCatalogDb.kt must zeroize fallback keystore snapshots, unify revocation codes, atomically commit verified R2/static epoch changes, enforce anti-rollback, and stream static snapshot parts with SHA-256 verification'
   );
   const r2HydrateSlice = localDbSrc.slice(
     localDbSrc.indexOf('internal suspend fun hydrateFromR2ManifestWithChunkFetcher'),
-    localDbSrc.indexOf('private suspend fun fetchStaticSnapshotPartBytes')
+    localDbSrc.indexOf('internal suspend fun hydrateFromR2ManifestWithFileChunkFetcher')
   );
   assert.strictEqual(
     (r2HydrateSlice.match(/\bval snapEpoch\b/g) || []).length,

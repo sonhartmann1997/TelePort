@@ -1231,7 +1231,12 @@ object TeleportCryptoV2 {
         val envelopeStream: InputStream = if (isRawBinary) {
             pushback
         } else {
-            StreamingBase64UrlInputStream(pushback, maxEnvelopeBytes)
+            val maxEncodedB64uChars = if (maxEnvelopeBytes > (Long.MAX_VALUE - 4L) / 4L) {
+                Long.MAX_VALUE
+            } else {
+                ((maxEnvelopeBytes + 2L) / 3L) * 4L + 4L
+            }
+            StreamingBase64UrlInputStream(pushback, maxEncodedB64uChars)
         }
 
         val versionByteInt = envelopeStream.read()

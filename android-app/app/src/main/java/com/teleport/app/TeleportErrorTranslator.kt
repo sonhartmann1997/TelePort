@@ -79,8 +79,13 @@ object TeleportErrorTranslator {
         "INVITE_BURNED",
         "INVITE_REVOKED",
         "INVITE_NOT_FOUND",
+        "INVITE_STRICT_TARGET_MISMATCH",
         "CLUB_CARD_NOT_FOUND",
         "CLUB_CARD_REVOKED",
+        "CLUB_CARD_EXPIRED",
+        "CLUB_CARD_MAX_CLAIMS_REACHED",
+        "CLUB_CARD_REBIND_FORBIDDEN_MULTI_CLAIM",
+        "TELEGRAM_AUTH_REQUIRED",
         "INVALID_CLAIM_TOKEN",
         "INVALID_OR_EXPIRED_GUEST_PASS",
         "GUEST_PASS_BOUND_OTHER_DEVICE",
@@ -294,6 +299,26 @@ object TeleportErrorTranslator {
             "INVITE_NOT_FOUND", "CLUB_CARD_NOT_FOUND" -> TranslatedError(
                 errorCode = resolvedCode,
                 userMessage = "Dieser Einladungslink oder diese Clubkarte wurde nicht gefunden. Bitte prüfe den Link."
+            )
+            "CLUB_CARD_EXPIRED" -> TranslatedError(
+                errorCode = "CLUB_CARD_EXPIRED",
+                userMessage = "Diese Clubkarte ist leider abgelaufen. Bitte fordere eine neue Karte beim Gastgeber an."
+            )
+            "CLUB_CARD_MAX_CLAIMS_REACHED" -> TranslatedError(
+                errorCode = "CLUB_CARD_MAX_CLAIMS_REACHED",
+                userMessage = "Diese Clubkarte hat ihre maximale Anzahl an Einlösungen erreicht."
+            )
+            "CLUB_CARD_REBIND_FORBIDDEN_MULTI_CLAIM" -> TranslatedError(
+                errorCode = "CLUB_CARD_REBIND_FORBIDDEN_MULTI_CLAIM",
+                userMessage = "Diese Mehrfach-Clubkarte kann nicht automatisch an ein Telegram-Konto gebunden werden. Bitte bitte den Gastgeber um eine persönliche Einladung oder eine fest gebundene Karte."
+            )
+            "TELEGRAM_AUTH_REQUIRED" -> TranslatedError(
+                errorCode = "TELEGRAM_AUTH_REQUIRED",
+                userMessage = "Für diese Clubkarte ist zuerst eine Anmeldung über Telegram erforderlich. Öffne sie bitte direkt über die Telegram Mini-App."
+            )
+            "INVITE_STRICT_TARGET_MISMATCH" -> TranslatedError(
+                errorCode = "INVITE_STRICT_TARGET_MISMATCH",
+                userMessage = "Diese Einladung ist fest für ein anderes Konto reserviert und kann hier nicht eingelöst werden."
             )
             "INVALID_CLAIM_TOKEN" -> TranslatedError(
                 errorCode = "INVALID_CLAIM_TOKEN",

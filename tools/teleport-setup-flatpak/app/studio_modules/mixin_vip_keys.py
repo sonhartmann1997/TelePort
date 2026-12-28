@@ -1153,7 +1153,7 @@ class VipKeysMixin:
         self,
         holder_name: str,
         card_id: str,
-        fallback_code16: str,
+        fallback_code_full: str,
         qr_fragment_url: str,
         html_file: str,
         bind_note: str,
@@ -1191,7 +1191,7 @@ class VipKeysMixin:
 
         grp = Adw.PreferencesGroup(title="Einmal-Zugangsdaten direkt kopieren")
         for r_title, r_val, r_toast in (
-            ("16-Zeichen-Notfallcode", fallback_code16, "16-Zeichen-Notfallcode kopiert!"),
+            ("Ersatz-Code ohne Kamera (komplett)", fallback_code_full, "Kompletter Ersatz-Code (TPCARD1:...) kopiert!"),
             ("QR-Einlöse-Link", qr_fragment_url, "QR-Einlöse-Link kopiert!"),
         ):
             preview = (f"{r_val[:58]}…" if len(r_val) > 58 else r_val) if r_val else "Nicht verfügbar"
@@ -1489,6 +1489,11 @@ class VipKeysMixin:
             exp_days = max(0, min(3650, int(round(exp_days_row.get_value()))))
             max_claims = max(0, min(1000, int(round(max_claims_row.get_value()))))
             require_tg = (not tg_val) and bool(sw_require_tg.get_active())
+            if (not tg_val) and require_tg and max_claims >= 2:
+                status_lbl.set_markup(
+                    f"<span color='#e05d5d'>{GLib.markup_escape_text('Ungültige Kombination: Ungebundene Clubkarte mit Telegram-Pflicht und ≥2 Geräten wird vom Server immer abgelehnt (403). Bitte Telegram-ID angeben, Max. Einlösungen auf 1 setzen oder Telegram-Pflicht deaktivieren.')}</span>"
+                )
+                return
             safe_slug = re.sub(r"[^a-zA-Z0-9_-]+", "_", name).strip("_")[:24] or "vip"
             out_html = str(Path(vault_dir) / f"teleport-vip-clubkarte-{safe_slug}-{int(time.time())}.html")
             dlg.close()
@@ -1522,14 +1527,17 @@ class VipKeysMixin:
                     )
                 html_file = out_html
                 card_id = ""
-                fallback_code16 = ""
+                fallback_code_full = ""
                 qr_fragment_url = ""
                 try:
                     parsed = extract_json_object_from_output(out)
                     if parsed.get("html_file"):
                         html_file = str(parsed["html_file"])
                     card_id = str(parsed.get("card_id") or "")
-                    fallback_code16 = str(parsed.get("fallback_code16") or "")
+                    fb_payload = str(parsed.get("fallback_payload_string") or "").strip()
+                    fb_id = str(parsed.get("fallback_card_id") or "").strip()
+                    fb_code = str(parsed.get("fallback_code16") or "").strip()
+                    fallback_code_full = fb_payload or (f"TPCARD1:{fb_id}.{fb_code}" if (fb_id and fb_code) else fb_code)
                     qr_fragment_url = str(parsed.get("qr_fragment_url") or "")
                 except Exception:
                     pass
@@ -1544,7 +1552,7 @@ class VipKeysMixin:
                     self._present_club_card_created_dialog,
                     name,
                     card_id or "neu",
-                    fallback_code16,
+                    fallback_code_full,
                     qr_fragment_url,
                     html_file,
                     bind_note,

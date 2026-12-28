@@ -1536,7 +1536,7 @@ export function renderPrintableClubCardHtml(card: ClubCardLocalRecord): string {
           </div>
           <div class="fallback-box">
             <div class="fallback-lbl">Ersatz-Code ohne Kamera</div>
-            <div class="fallback-code mono">${safeFallbackCode}</div>
+            <div class="fallback-code mono" style="font-size:8.5px;word-break:break-all">TPCARD1:${safeFallbackCardId}.${safeFallbackCode}</div>
             <div class="fallback-id mono">ID: ${safeFallbackCardId}</div>
           </div>
           <div class="security-note">
@@ -3620,6 +3620,11 @@ async function main() {
           ? createdAtMs + Math.round(expiresDaysArg * 86400 * 1000)
           : 0;
       const isBoundAccount = !/^br_[0-9a-f]{24,32}$/i.test(resolvedUh);
+      if (!isBoundAccount && requireTelegramFlag && maxClaimsArg >= 2) {
+        throw new Error(
+          'CLUB_CARD_INVALID_MULTI_CLAIM_REBIND: Ungebundene Clubkarte mit --require-telegram und --max-claims >= 2 wird vom Worker immer mit 403 abgelehnt. Bitte --tg-id angeben, --max-claims 1 nutzen oder --allow-unbound-browser setzen.'
+        );
+      }
 
       let primaryCard: Awaited<ReturnType<typeof generateClubCardPayloadV1>> | null = null;
       let fallbackCard: Awaited<ReturnType<typeof generateClubCardPayloadV1>> | null = null;

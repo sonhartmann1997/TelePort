@@ -7745,6 +7745,21 @@ export class TelePortClientKeyring {
     if (c === 'INVITE_BURNED' || c === 'INVITE_REVOKED' || c === 'CLUB_CARD_REVOKED') {
       return 'Dieser Zugang wurde deaktiviert, gesperrt oder nach zu vielen Fehlversuchen verbrannt.';
     }
+    if (c === 'CLUB_CARD_EXPIRED') {
+      return 'Diese Clubkarte ist leider abgelaufen. Bitte fordere eine neue Karte beim Gastgeber an.';
+    }
+    if (c === 'CLUB_CARD_MAX_CLAIMS_REACHED') {
+      return 'Diese Clubkarte hat ihre maximale Anzahl an Einlösungen erreicht.';
+    }
+    if (c === 'CLUB_CARD_REBIND_FORBIDDEN_MULTI_CLAIM') {
+      return 'Diese Mehrfach-Clubkarte kann nicht automatisch an ein Telegram-Konto gebunden werden. Bitte bitte den Gastgeber um eine persönliche Einladung oder eine fest gebundene Karte.';
+    }
+    if (c === 'TELEGRAM_AUTH_REQUIRED') {
+      return 'Für diese Clubkarte ist zuerst eine Anmeldung über Telegram erforderlich. Öffne sie bitte direkt über die Telegram Mini-App.';
+    }
+    if (c === 'INVITE_STRICT_TARGET_MISMATCH') {
+      return 'Diese Einladung ist fest für ein anderes Konto reserviert und kann hier nicht eingelöst werden.';
+    }
     if (c === 'INVALID_CLAIM_TOKEN') {
       return typeof attemptsRemaining === 'number'
         ? `Der Zugangscode stimmt nicht (noch ${attemptsRemaining} Versuche).`

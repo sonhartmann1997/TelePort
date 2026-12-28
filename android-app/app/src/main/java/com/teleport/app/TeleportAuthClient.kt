@@ -2914,7 +2914,7 @@ class TeleportAuthClient(
                         null
                     }
                     if (attempt == 0 && (isDeviceIdConflictResponse(claimResp.statusCode, claimJson) ||
-                            (claimResp.statusCode == 403 && claimJson?.optString("error", "")?.trim()?.uppercase() == "DEVICE_ID_ALREADY_REVOKED"))
+                            (claimResp.statusCode == 403 && claimJson?.optString("error", "")?.trim()?.uppercase(java.util.Locale.ROOT).let { it == "DEVICE_ID_ALREADY_REVOKED" || it == "DEVICE_REVOKED" }))
                     ) {
                         // Rotate ONLY device identity (preserving localDbKey, TOFU pin, and BYO creds)
                         keystoreVault.rotateDeviceIdentityOnly()
@@ -3080,7 +3080,7 @@ class TeleportAuthClient(
                         null
                     }
                     if (attempt == 0 && (isDeviceIdConflictResponse(claimResp.statusCode, claimJson) ||
-                            (claimResp.statusCode == 403 && claimJson?.optString("error", "")?.trim()?.uppercase() == "DEVICE_ID_ALREADY_REVOKED"))
+                            (claimResp.statusCode == 403 && claimJson?.optString("error", "")?.trim()?.uppercase(java.util.Locale.ROOT).let { it == "DEVICE_ID_ALREADY_REVOKED" || it == "DEVICE_REVOKED" }))
                     ) {
                         // Rotate ONLY device identity (preserving localDbKey, TOFU pin, and BYO creds)
                         keystoreVault.rotateDeviceIdentityOnly()

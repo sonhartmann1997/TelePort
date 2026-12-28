@@ -94,6 +94,8 @@ object IsolatedAndroidTestRuntime {
         while (cur != null) {
             val found = cur.declaredMethods.firstOrNull { m ->
                 !m.isSynthetic &&
+                    !m.name.contains("\$lambda\$") &&
+                    !m.name.endsWith("\$default") &&
                     (m.name == baseName || m.name.startsWith("$baseName$")) &&
                     m.parameterCount == paramCount
             }
@@ -111,6 +113,8 @@ object IsolatedAndroidTestRuntime {
         while (cur != null) {
             val found = cur.declaredMethods.firstOrNull { m ->
                 !m.isSynthetic &&
+                    !m.name.contains("\$lambda\$") &&
+                    !m.name.endsWith("\$default") &&
                     (m.name == baseName || m.name.startsWith("$baseName$")) &&
                     m.parameterTypes.contentEquals(paramTypes)
             }

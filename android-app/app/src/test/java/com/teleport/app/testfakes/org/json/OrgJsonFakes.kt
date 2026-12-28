@@ -254,6 +254,11 @@ class JSONArray {
         return list[index]
     }
 
+    fun isNull(index: Int): Boolean {
+        val v = opt(index)
+        return v == null || v === JSONObject.NULL
+    }
+
     fun optJSONObject(index: Int): JSONObject? = opt(index) as? JSONObject
 
     fun optJSONArray(index: Int): JSONArray? = opt(index) as? JSONArray
