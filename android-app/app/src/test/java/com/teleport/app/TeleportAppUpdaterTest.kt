@@ -893,6 +893,7 @@ class TeleportAppUpdaterTest {
             TeleportAppUpdater.notificationCancellerForTesting = {
                 canceledNotifications.set(true)
             }
+            TeleportAppUpdater.confirmIntentCopierForTesting = { it }
 
             // 1. Listener registered AND in foreground (onStart) -> dispatches directly to foreground listener
             TeleportAppUpdater.onInstallListenerForeground(listener)
@@ -945,6 +946,7 @@ class TeleportAppUpdaterTest {
             TeleportAppUpdater.notificationPermissionCheckerForTesting = null
             TeleportAppUpdater.backgroundNotificationPosterForTesting = null
             TeleportAppUpdater.notificationCancellerForTesting = null
+            TeleportAppUpdater.confirmIntentCopierForTesting = null
             IsolatedAndroidTestRuntime.deleteRecursivelyQuietly(tempDir)
         }
     }
@@ -965,6 +967,7 @@ class TeleportAppUpdaterTest {
             TeleportAppUpdater.notificationPermissionCheckerForTesting = { true }
             TeleportAppUpdater.backgroundNotificationPosterForTesting = { _, _ -> true }
             TeleportAppUpdater.notificationCancellerForTesting = { notificationCancels.add(Unit) }
+            TeleportAppUpdater.confirmIntentCopierForTesting = { it }
 
             val updatesDir = File(fakeCtx.cacheDir, "apk_updates").apply { mkdirs() }
             val stagedApk1 = File(updatesDir, "teleport-update-success.apk").apply { writeBytes(ByteArray(32)) }
@@ -993,8 +996,8 @@ class TeleportAppUpdaterTest {
             assertNull("Deferred confirm intent must be cleared on Success", TeleportAppUpdater.peekDeferredConfirmIntent())
             assertTrue("Notification must be cancelled on Success", notificationCancels.isNotEmpty())
             assertTrue(
-                "Cleanup must run on tp-updater-session-io disk executor (was ${cleanupThreads.lastOrNull()})",
-                cleanupThreads.lastOrNull() == "tp-updater-session-io"
+                "Cleanup must run on tp-apk-session-disk disk executor (was ${cleanupThreads.lastOrNull()})",
+                cleanupThreads.lastOrNull() == "tp-apk-session-disk"
             )
 
             // 2. Non-fallbackable Failure (e.g. STATUS_FAILURE_ABORTED / CONFLICT) -> MUST also run cleanup
@@ -1038,6 +1041,7 @@ class TeleportAppUpdaterTest {
             TeleportAppUpdater.backgroundNotificationPosterForTesting = null
             TeleportAppUpdater.notificationCancellerForTesting = null
             TeleportAppUpdater.cleanupStagedApksHookForTesting = null
+            TeleportAppUpdater.confirmIntentCopierForTesting = null
             IsolatedAndroidTestRuntime.deleteRecursivelyQuietly(tempDir)
         }
     }

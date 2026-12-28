@@ -250,12 +250,15 @@ function probeLockFileState(targetPath, label) {
   const { fd, stat } = opened;
   try {
     const metadata = readLockMetadataFromFd(fd);
+    const bigStat = fs.fstatSync(fd, { bigint: true });
     const acquiredProbe = tryFlockExclusiveNonBlocking(fd);
     return {
       exists: true,
       held: !acquiredProbe,
       metadata,
       stat,
+      inoStr: String(bigStat.ino),
+      devStr: String(bigStat.dev),
     };
   } finally {
     try {
@@ -431,9 +434,9 @@ export function acquireUploadLock(chunksDir, label = 'upload-d1-bulk') {
     const parentProbe = probeLockFileState(lockPath, 'uploadLock');
     const metaPid = Number(parentProbe.metadata?.pid ?? 0);
     const metaToken = String(parentProbe.metadata?.token || '');
-    const pidMatches = !envOwnerPid || !metaPid || metaPid === envOwnerPid;
-    const inoMatches = !envLockIno || (parentProbe.stat !== null && String(parentProbe.stat.ino) === envLockIno);
-    const devMatches = !envLockDev || (parentProbe.stat !== null && String(parentProbe.stat.dev) === envLockDev);
+    const pidMatches = !envOwnerPid || (metaPid > 0 && metaPid === envOwnerPid);
+    const inoMatches = !envLockIno || (parentProbe.inoStr !== undefined && parentProbe.inoStr === envLockIno);
+    const devMatches = !envLockDev || (parentProbe.devStr !== undefined && parentProbe.devStr === envLockDev);
 
     if (parentProbe.exists && parentProbe.held && parentProbe.stat && metaToken === envOwnerToken && pidMatches && inoMatches && devMatches) {
       // Acquire our OWN kernel flock on `.teleport-upload.child.lock` WHILE parent still holds `.teleport-upload.lock`

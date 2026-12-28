@@ -678,8 +678,13 @@ class TeleportLocalCatalogDb(
     }
 
     internal fun hasSufficientCacheStorageForChunk(expectedChunkBytes: Long): Boolean {
-        val safeChunk = expectedChunkBytes.coerceAtLeast(0L)
-        val requiredBytes = maxOf(MIN_STAGE_FREE_CACHE_BYTES, safeChunk * 2L + (8L * 1024L * 1024L))
+        val safeChunk = expectedChunkBytes.coerceIn(0L, MAX_R2_CHUNK_BYTES)
+        val chunkReserve = if (safeChunk > (Long.MAX_VALUE - (8L * 1024L * 1024L)) / 2L) {
+            Long.MAX_VALUE
+        } else {
+            safeChunk * 2L + (8L * 1024L * 1024L)
+        }
+        val requiredBytes = maxOf(MIN_STAGE_FREE_CACHE_BYTES, chunkReserve)
         return try {
             getAvailableCacheStorageBytes() >= requiredBytes
         } catch (_e: Exception) {
@@ -1579,6 +1584,10 @@ class TeleportLocalCatalogDb(
             return false
         }
         val cleanExpectedSha = expectedSha?.trim().orEmpty()
+        if (cleanExpectedSha.isEmpty()) {
+            try { targetFile.delete() } catch (_: Exception) {}
+            return false
+        }
         val limitBytes = expectedBytes ?: maxBytes
 
         return try {
@@ -1626,7 +1635,7 @@ class TeleportLocalCatalogDb(
                 val actualB64u = TeleportCryptoV2.encodeBase64Url(digest)
                 val hexMatch = TeleportCryptoV2.constantTimeEquals(
                     actualHex.toByteArray(Charsets.US_ASCII),
-                    cleanExpectedSha.lowercase().toByteArray(Charsets.US_ASCII)
+                    cleanExpectedSha.lowercase(java.util.Locale.ROOT).toByteArray(Charsets.US_ASCII)
                 )
                 val b64uMatch = TeleportCryptoV2.constantTimeEquals(
                     actualB64u.toByteArray(Charsets.US_ASCII),
@@ -2529,7 +2538,8 @@ class TeleportLocalCatalogDb(
                         val expectedSha = partObj.optString("sha256_b64u", "").trim()
                             .ifEmpty { partObj.optString("sha256", "").trim() }
                         if (expectedSha.isEmpty()) return null
-                        val estBytes = partObj.optLong("bytes", MAX_R2_CHUNK_BYTES).coerceAtLeast(0L)
+                        val rawEstBytes = partObj.optLong("bytes", 24L * 1024L * 1024L)
+                        val estBytes = if (rawEstBytes <= 0L) 24L * 1024L * 1024L else minOf(rawEstBytes, 24L * 1024L * 1024L)
                         if (!hasSufficientCacheStorageForChunk(estBytes)) return null
 
                         val stagedFile = File(stageDir, "part_$pIdx.bin")
@@ -2583,7 +2593,8 @@ class TeleportLocalCatalogDb(
                     val expectedSha = partObj.optString("sha256_b64u", "").trim()
                         .ifEmpty { partObj.optString("sha256", "").trim() }
                     if (expectedSha.isEmpty()) return null
-                    val estBytes = partObj.optLong("bytes", MAX_R2_CHUNK_BYTES).coerceAtLeast(0L)
+                    val rawEstBytes = partObj.optLong("bytes", 24L * 1024L * 1024L)
+                    val estBytes = if (rawEstBytes <= 0L) 24L * 1024L * 1024L else minOf(rawEstBytes, 24L * 1024L * 1024L)
                     if (!hasSufficientCacheStorageForChunk(estBytes)) return null
 
                     try {

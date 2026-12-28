@@ -108,7 +108,8 @@ object TeleportAppUpdater {
     internal var notificationPermissionCheckerForTesting: ((Context) -> Boolean)? = null
     internal var backgroundNotificationPosterForTesting: ((Context, Intent) -> Boolean)? = null
     internal var notificationCancellerForTesting: ((Context) -> Unit)? = null
-    internal var cleanupStagedApksHookForTesting: ((Context) -> Int)? = null
+    internal var cleanupStagedApksHookForTesting: ((Context) -> Unit)? = null
+    internal var confirmIntentCopierForTesting: ((Intent) -> Intent)? = null
 
     private val HEX_64_REGEX = Regex("\\A[0-9a-fA-F]{64}\\z")
     private val SAFE_DOWNLOAD_PATH_REGEX = Regex("\\A/download/[A-Za-z0-9._-]+\\.apk\\z")
@@ -691,7 +692,7 @@ object TeleportAppUpdater {
         try {
             getUpdatesCacheDir(context).listFiles()?.forEach { f ->
                 try {
-                    if (f.isFile) f.delete()
+                    if (f.isFile && !activeDownloadFileNames.contains(f.name)) f.delete()
                 } catch (_e: Exception) {
                 }
             }
@@ -1084,9 +1085,7 @@ object TeleportAppUpdater {
     fun setActiveInstallResultListener(listener: InstallResultListener?) {
         synchronized(listenerLock) {
             activeInstallResultListenerRef = if (listener != null) WeakReference(listener) else null
-            if (listener == null) {
-                isInstallListenerInForeground = false
-            }
+            isInstallListenerInForeground = false
         }
     }
 
@@ -1179,9 +1178,19 @@ object TeleportAppUpdater {
             if (!granted) return false
         }
         return try {
-            NotificationManagerCompat.from(appCtx).areNotificationsEnabled()
-        } catch (_e: Exception) {
+            if (!NotificationManagerCompat.from(appCtx).areNotificationsEnabled()) {
+                return false
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                val nm = appCtx.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return false
+                val channel = nm.getNotificationChannel(UPDATE_NOTIFICATION_CHANNEL_ID)
+                if (channel != null && channel.importance == NotificationManager.IMPORTANCE_NONE) {
+                    return false
+                }
+            }
             true
+        } catch (_e: Exception) {
+            false
         }
     }
 
@@ -1259,11 +1268,16 @@ object TeleportAppUpdater {
     ): PendingUserActionDispatchRoute {
         val appCtx = appContext.applicationContext ?: appContext
         val sanitizedCopy = try {
-            Intent(confirmIntent).apply {
-                flags = flags and GRANT_URI_FLAGS_MASK.inv()
+            val testCopier = confirmIntentCopierForTesting
+            if (testCopier != null) {
+                testCopier(confirmIntent)
+            } else {
+                Intent(confirmIntent).apply {
+                    flags = flags and GRANT_URI_FLAGS_MASK.inv()
+                }
             }
         } catch (_e: RuntimeException) {
-            confirmIntent
+            return PendingUserActionDispatchRoute.DEFERRED_UNTIL_FOREGROUND
         }
         synchronized(listenerLock) {
             pendingDeferredConfirmIntent = sanitizedCopy
@@ -1400,6 +1414,7 @@ object TeleportAppUpdater {
         synchronized(pendingSessionLock) {
             activePendingInstallSession = record
         }
+        clearDeferredConfirmIntent(context)
         if (context != null) {
             persistPendingSessionToDisk(context.applicationContext ?: context, record)
         }

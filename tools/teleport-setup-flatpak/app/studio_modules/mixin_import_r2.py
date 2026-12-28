@@ -108,24 +108,25 @@ class ImportR2Mixin:
         Yields the `TELEPORT_UPLOAD_LOCK_*` environment variables for zero-gap parent -> child handoff
         to `scripts/upload-d1-bulk.ts` (which acquires `.teleport-upload.child.lock` under the same protocol).
         """
-        resolved_dir = chunks_dir.resolve()
+        raw_dir = chunks_dir.expanduser()
         try:
-            dir_st = os.lstat(str(resolved_dir))
+            dir_st = os.lstat(str(raw_dir))
             if stat.S_ISLNK(dir_st.st_mode):
                 raise RuntimeError(
-                    f"PRIVATE_DIR_SYMLINK_FORBIDDEN (chunksDir): '{resolved_dir}' must not be a symlink"
+                    f"PRIVATE_DIR_SYMLINK_FORBIDDEN (chunksDir): '{raw_dir}' must not be a symlink"
                 )
             if not stat.S_ISDIR(dir_st.st_mode):
                 raise RuntimeError(
-                    f"PRIVATE_DIR_NOT_A_DIRECTORY (chunksDir): '{resolved_dir}' must be a directory"
+                    f"PRIVATE_DIR_NOT_A_DIRECTORY (chunksDir): '{raw_dir}' must be a directory"
                 )
             if hasattr(os, "getuid") and dir_st.st_uid != os.getuid():
                 raise RuntimeError(
-                    f"PRIVATE_DIR_WRONG_OWNER (chunksDir): '{resolved_dir}' owned by uid {dir_st.st_uid}"
+                    f"PRIVATE_DIR_WRONG_OWNER (chunksDir): '{raw_dir}' owned by uid {dir_st.st_uid}"
                 )
         except OSError as exc:
             if exc.errno != errno.ENOENT:
                 raise
+        resolved_dir = raw_dir.resolve()
         self._ensure_import_dir_0700(resolved_dir)
 
         lock_path = resolved_dir / ".teleport-upload.lock"

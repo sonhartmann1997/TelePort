@@ -2352,7 +2352,11 @@ async function runTests(): Promise<void> {
         try {
           const h = acquireUploadLock(dir, label);
           process.stdout.write('WIN:' + label + '\\n');
-          await new Promise((r) => setTimeout(r, 250));
+          await new Promise((r) => {
+            process.stdin.once('data', () => r(undefined));
+            process.stdin.once('end', () => r(undefined));
+            process.stdin.resume();
+          });
           h.release();
           process.exit(0);
         } catch (err) {
@@ -2362,24 +2366,45 @@ async function runTests(): Promise<void> {
         }
       `;
       const workerCount = 6;
-      const raceResults = await Promise.all(
-        Array.from({ length: workerCount }, (_, idx) =>
-          new Promise<{ code: number | null; stdout: string; stderr: string }>((resolve) => {
-            const child = spawn(process.execPath, ['--input-type=module', '-e', workerCode, raceDir, `w-${idx}`], {
-              stdio: ['ignore', 'pipe', 'pipe'],
-            });
-            let stdout = '';
-            let stderr = '';
-            child.stdout.on('data', (d) => {
-              stdout += String(d);
-            });
-            child.stderr.on('data', (d) => {
-              stderr += String(d);
-            });
-            child.on('exit', (code) => resolve({ code, stdout, stderr }));
-          })
-        )
-      );
+      const spawned = Array.from({ length: workerCount }, (_, idx) => {
+        const child = spawn(process.execPath, ['--input-type=module', '-e', workerCode, raceDir, `w-${idx}`], {
+          stdio: ['pipe', 'pipe', 'pipe'],
+        });
+        let stdout = '';
+        let stderr = '';
+        let settledReady = false;
+        let resolveReady!: () => void;
+        const ready = new Promise<void>((resolve) => {
+          resolveReady = resolve;
+        });
+        const exitPromise = new Promise<{ code: number | null; stdout: string; stderr: string }>((resolve) => {
+          child.stdout.on('data', (d) => {
+            stdout += String(d);
+            if (!settledReady && stdout.includes('WIN:')) {
+              settledReady = true;
+              resolveReady();
+            }
+          });
+          child.stderr.on('data', (d) => {
+            stderr += String(d);
+          });
+          child.on('exit', (code) => {
+            if (!settledReady) {
+              settledReady = true;
+              resolveReady();
+            }
+            resolve({ code, stdout, stderr });
+          });
+        });
+        return { child, ready, exitPromise };
+      });
+      await Promise.all(spawned.map((w) => w.ready));
+      for (const w of spawned) {
+        try {
+          w.child.stdin.end('GO\n');
+        } catch {}
+      }
+      const raceResults = await Promise.all(spawned.map((w) => w.exitPromise));
       const wins = raceResults.filter((r) => r.code === 0 && r.stdout.includes('WIN:'));
       const held = raceResults.filter((r) => r.code === 42 && r.stdout.includes('UPLOAD_LOCK_HELD'));
       assert.equal(

@@ -1603,6 +1603,9 @@
       if (!botId || !tpV1IsValidSafeId(botId)) {
         return tpV1JsonResponse(request, url, env, { ok: false, error: "INVALID_BOT_ID" }, 400);
       }
+      if (zone.toLowerCase() === "custom_webhook") {
+        return tpV1JsonResponse(request, url, env, { ok: false, error: "CUSTOM_WEBHOOK_ZONE_RESERVED" }, 400);
+      }
       let encryptedTokenB64u = "";
       if (rawToken) {
         encryptedTokenB64u = await tpV15EncryptBotTokenAtRest(env, botId, rawToken);
@@ -1658,7 +1661,7 @@
       await d1BatchChunked(rawDb, [
         rawDb
           .prepare(
-            "INSERT INTO delivery_bots (bot_id, bot_username, zone, mode, encrypted_token_b64u, peer_origin, accessible_channels_json, is_active, health_status, flood_until, fail_count, last_used_at, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'healthy', ?9, 0, 0, ?10, ?11) ON CONFLICT(bot_id) DO UPDATE SET bot_username = excluded.bot_username, zone = excluded.zone, mode = excluded.mode, encrypted_token_b64u = CASE WHEN excluded.encrypted_token_b64u != '' THEN excluded.encrypted_token_b64u ELSE delivery_bots.encrypted_token_b64u END, peer_origin = excluded.peer_origin, accessible_channels_json = excluded.accessible_channels_json, is_active = excluded.is_active, flood_until = excluded.flood_until, updated_at = excluded.updated_at"
+            "INSERT INTO delivery_bots (bot_id, bot_username, zone, mode, encrypted_token_b64u, peer_origin, accessible_channels_json, is_active, health_status, flood_until, fail_count, last_used_at, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'healthy', ?9, 0, 0, ?10, ?11) ON CONFLICT(bot_id) DO UPDATE SET bot_username = excluded.bot_username, zone = excluded.zone, mode = excluded.mode, encrypted_token_b64u = CASE WHEN excluded.encrypted_token_b64u != '' THEN excluded.encrypted_token_b64u ELSE delivery_bots.encrypted_token_b64u END, peer_origin = excluded.peer_origin, accessible_channels_json = excluded.accessible_channels_json, is_active = excluded.is_active, flood_until = excluded.flood_until, updated_at = excluded.updated_at WHERE delivery_bots.zone != 'custom_webhook' AND COALESCE(delivery_bots.owner_chat_id, '') = ''"
           )
           .bind(botId, botUsername, zone, mode, encryptedTokenB64u, peerOrigin, JSON.stringify(channels), isActive, floodUntil, now, now),
       ]);

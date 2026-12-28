@@ -2850,7 +2850,14 @@
           : {};
         const merged = { ...defaults, ...fromServer, ...local };
         const serverToken = typeof fromServer.customBotToken === "string" ? fromServer.customBotToken.trim() : "";
-        merged.customBotToken = _tpCachedCustomBotTokenPlain || serverToken || "";
+        const serverExplicitlyCleared = Object.prototype.hasOwnProperty.call(fromServer, "hasCustomBotToken") &&
+          !fromServer.hasCustomBotToken && !fromServer.customBotId && !serverToken;
+        if (serverExplicitlyCleared) {
+          _tpCachedCustomBotTokenPlain = "";
+          merged.customBotToken = "";
+        } else {
+          merged.customBotToken = _tpCachedCustomBotTokenPlain || serverToken || "";
+        }
         merged.hasCustomBotToken = Boolean(merged.customBotToken || fromServer.hasCustomBotToken || fromServer.customBotId);
         // Server-side topicMap ist autoritativ (wird bei Auto-Erstellung im Worker aktualisiert)
         if (fromServer.topicMap && typeof fromServer.topicMap === "object" && Object.keys(fromServer.topicMap).length > 0) {
@@ -2878,6 +2885,10 @@
       function saveDeliveryPreferencesClient(partial, syncServer = true, debounceMs = 0) {
         const hasExplicitToken = Boolean(partial && Object.prototype.hasOwnProperty.call(partial, "customBotToken"));
         const next = { ...getDeliveryPreferencesClient(), ...partial };
+        if (hasExplicitToken) {
+          const trimmedTok = String(partial.customBotToken || "").trim();
+          next.hasCustomBotToken = Boolean(trimmedTok);
+        }
         persistDeliveryPreferencesLocalClient(next, { explicitToken: hasExplicitToken });
         if (!state.settings) state.settings = {};
         state.settings.deliveryConfig = next;
@@ -3102,7 +3113,7 @@
 
       function switchModalDeliveryModeClient(nextMode) {
         const prefs = saveDeliveryPreferencesClient({ targetMode: nextMode || "dm" });
-        if ((nextMode === "group" && !prefs.targetGroupChatId) || (nextMode === "custom_bot" && !prefs.customBotToken)) {
+        if ((nextMode === "group" && !prefs.targetGroupChatId) || (nextMode === "custom_bot" && !prefs.customBotToken && !prefs.hasCustomBotToken)) {
           modalDeliveryConfigExpanded = true;
         }
         refreshModalDeliveryTargetUiClient();
@@ -3651,16 +3662,17 @@
         const tVal = document.getElementById("modalDelivTopicIdInp")?.value.trim() || "";
         const sVal = document.getElementById("modalDelivSourceGroupInp")?.value.trim() || "";
         const bVal = document.getElementById("modalDelivBotTokenInp")?.value.trim() || "";
-        const nextPrefs = saveDeliveryPreferencesClient({
+        const partial = {
           targetGroupChatId: gVal,
           targetTopicId: tVal,
-          sourceBridgeChatId: sVal,
-          customBotToken: bVal
-        }, true, 650);
+          sourceBridgeChatId: sVal
+        };
+        if (bVal) partial.customBotToken = bVal;
+        const nextPrefs = saveDeliveryPreferencesClient(partial, true, 650);
         const chipBtn = document.getElementById("detailDeliveryChipBtn");
         if (chipBtn) {
           const mode = nextPrefs.targetMode || "dm";
-          const needsConfig = (mode === "group" && !nextPrefs.targetGroupChatId) || (mode === "custom_bot" && !nextPrefs.customBotToken);
+          const needsConfig = (mode === "group" && !nextPrefs.targetGroupChatId) || (mode === "custom_bot" && !nextPrefs.customBotToken && !nextPrefs.hasCustomBotToken);
           chipBtn.classList.toggle("needs-config", needsConfig);
           const activeModeSummary = mode === "group"
             ? ("Eigene Gruppe" + (nextPrefs.targetGroupChatId ? (" (" + nextPrefs.targetGroupChatId + ")") : " (ID fehlt)"))
@@ -3682,12 +3694,13 @@
         const sourceInp = document.getElementById("settingsSourceBridgeIdInp");
         const statusEl = document.getElementById("customBotVerifyStatus");
         const token = tokenInp ? tokenInp.value.trim() : "";
-        saveDeliveryPreferencesClient({
+        const settingsPartial = {
           targetGroupChatId: groupInp ? groupInp.value.trim() : "",
           targetTopicId: topicInp ? topicInp.value.trim() : "",
-          sourceBridgeChatId: sourceInp ? sourceInp.value.trim() : "",
-          customBotToken: token
-        }, true);
+          sourceBridgeChatId: sourceInp ? sourceInp.value.trim() : ""
+        };
+        if (token) settingsPartial.customBotToken = token;
+        saveDeliveryPreferencesClient(settingsPartial, true);
         if (!token) {
           if (statusEl) statusEl.textContent = "✅ Gruppen- & Versand-Einstellungen gespeichert!";
           showHudToast("✅ Versand-Einstellungen gespeichert");

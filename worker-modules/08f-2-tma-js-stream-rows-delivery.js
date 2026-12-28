@@ -410,7 +410,7 @@
           showHudToast("Bitte gib unter Ziel: Gruppe deine Ziel-Gruppen Chat-ID ein (/id in deiner Gruppe senden).");
           return false;
         }
-        if (prefs.targetMode === "custom_bot" && !prefs.customBotToken) {
+        if (prefs.targetMode === "custom_bot" && !prefs.customBotToken && !prefs.hasCustomBotToken) {
           modalDeliveryConfigExpanded = true;
           refreshModalDeliveryTargetUiClient();
           showHudToast("Bitte trage unter Ziel: Eigener Bot dein Bot-Token ein (oder wechsle auf Bot-Chat).");

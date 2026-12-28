@@ -103,6 +103,7 @@ function createMockKeyring(params: {
 }): TelePortClientKeyring {
   const mock = {
     init: async () => {},
+    getMeta: () => ({ user_hash: '' }),
     isDeviceRevoked: () => false,
     isExplicitLogoutActive: () => false,
     getHighestSeenKeyVersion: () => params.keyringMap.activeVersion,

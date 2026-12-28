@@ -3345,10 +3345,11 @@ class MainActivity : Activity() {
 
     override fun onStart() {
         super.onStart()
+        if (isFinishing || isDestroyed) return
         isActivityForeground = true
         TeleportAppUpdater.onInstallListenerForeground(apkInstallResultListener)
         val deferredConfirmIntent = TeleportAppUpdater.consumeDeferredConfirmIntent(applicationContext)
-        if (deferredConfirmIntent != null && !isFinishing && !isDestroyed) {
+        if (deferredConfirmIntent != null) {
             handleVerifiedApkInstallOutcome(
                 TeleportAppUpdater.InstallCallbackOutcome.PendingUserAction(deferredConfirmIntent)
             )
