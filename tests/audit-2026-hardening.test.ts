@@ -1371,7 +1371,7 @@ if missing:
   assert.ok(welcomeIdx > 0 && clubIdx > welcomeIdx, 'redeemWelcomeInvite and redeemClubCard must exist');
   assert.ok(
     authKtSrc.slice(welcomeIdx, clubIdx).includes('X-Teleport-Session') &&
-      authKtSrc.slice(clubIdx, clubIdx + 2500).includes('X-Teleport-Session'),
+      authKtSrc.slice(clubIdx, clubIdx + 4000).includes('X-Teleport-Session'),
     'Both redeemWelcomeInvite and redeemClubCard must forward existing X-Teleport-Session / Bearer token for account binding'
   );
   const pairedNotifyMatches = setupKtSrc.match(/window\.__tpOnNativePaired\(/g) || [];

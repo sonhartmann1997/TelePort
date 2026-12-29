@@ -9,12 +9,16 @@ import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import vm from 'node:vm';
 import {
+  fetchAllWelcomeInvitesPaginated,
+  formatVisibleClubCardsList,
   loadUserPskStore,
   persistPendingTrustedInvitePsk,
   planKeyringEpochRotation,
   pruneExpiredLocalVaultStores,
+  publishTrustedWelcomeInviteWithPrePersist,
   saveUserPskStore,
   syncPendingTrustedInvitePsks,
+  withUserPskFileLock,
   type VerifiedDirectoryDevice,
 } from '../scripts/admin-ops';
 import { assembleWorkerFromModules } from '../scripts/build-worker.mjs';
@@ -223,8 +227,16 @@ async function runTests(): Promise<void> {
     assert.ok(mixinOpsSrc.includes('_on_vip_prune_local_stores'), 'Ops page must wire local cleanup button');
     assert.ok(mixinVipSrc.includes('sw_require_tg.set_active(False)'), 'Flatpak club-card dialog must default sw_require_tg to False');
     assert.ok(
+      mixinVipSrc.includes('sw_card_trusted') && mixinVipSrc.includes('card_tier'),
+      'Flatpak club-card dialog must expose optional --tier trusted toggle'
+    );
+    assert.ok(
       mixinVipSrc.includes('"--require-telegram"') && mixinVipSrc.includes('"--allow-unbound-browser"'),
       'Flatpak club-card dialog must pass explicit --require-telegram or --allow-unbound-browser'
+    );
+    assert.ok(
+      mixinVipSrc.includes('"prune-expired-local"') && mixinVipSrc.includes('"--worker-url"'),
+      'Flatpak local prune must pass --worker-url when available for online sync before pruning'
     );
     assert.ok(
       adminOpsSrc.includes('CLUB_CARD_UNBOUND_MODE_REQUIRED') &&
@@ -810,15 +822,24 @@ async function runTests(): Promise<void> {
       const staleHtml = path.join(tmpLocal, 'teleport-vip-clubkarte-oma-123.html');
       fs.writeFileSync(staleHtml, '<html>clubcard</html>', { mode: 0o600 });
 
-      const pruneRes = pruneExpiredLocalVaultStores(tmpLocal, now);
-      assert.equal(pruneRes.pruned_vip_invites_meta, 1);
-      assert.equal(pruneRes.remaining_vip_invites_meta, 1);
-      assert.equal(pruneRes.pruned_club_cards, 1);
-      assert.equal(pruneRes.remaining_club_cards, 1);
-      assert.equal(pruneRes.pruned_pending_psks, 1);
-      assert.equal(pruneRes.remaining_pending_psks, 0);
-      assert.equal(pruneRes.stale_club_card_html_files.length, 1);
-      assert.ok(pruneRes.warnings.some((w) => w.includes('Clubkarten-HTML')));
+      // Offline default MUST protect pending_invites from deletion (preventing unmigrated user_psk loss)
+      const pruneOfflineRes = pruneExpiredLocalVaultStores(tmpLocal, now);
+      assert.equal(pruneOfflineRes.online_synced, false);
+      assert.equal(pruneOfflineRes.pruned_vip_invites_meta, 1);
+      assert.equal(pruneOfflineRes.remaining_vip_invites_meta, 1);
+      assert.equal(pruneOfflineRes.pruned_club_cards, 1);
+      assert.equal(pruneOfflineRes.remaining_club_cards, 1);
+      assert.equal(pruneOfflineRes.pruned_pending_psks, 0, 'Offline prune without force must NOT delete pending_invites');
+      assert.equal(pruneOfflineRes.skipped_offline_pending_psks, 1);
+      assert.equal(pruneOfflineRes.remaining_pending_psks, 1);
+      assert.ok(pruneOfflineRes.warnings.some((w) => w.includes('OFFLINE_PENDING_PSK_PROTECTED')));
+      assert.equal(pruneOfflineRes.stale_club_card_html_files.length, 1);
+      assert.ok(pruneOfflineRes.warnings.some((w) => w.includes('Clubkarten-HTML')));
+
+      // Explicit forceOfflinePendingPrune: true allows pruning expired pending_invites offline
+      const pruneForcedRes = pruneExpiredLocalVaultStores(tmpLocal, now, { forceOfflinePendingPrune: true });
+      assert.equal(pruneForcedRes.pruned_pending_psks, 1);
+      assert.equal(pruneForcedRes.remaining_pending_psks, 0);
       assert.equal(fs.statSync(path.join(tmpLocal, 'vip-invites-meta.json')).mode & 0o777, 0o600);
       assert.equal(fs.statSync(path.join(tmpLocal, 'vip-club-cards.json')).mode & 0o777, 0o600);
       assert.equal(fs.statSync(path.join(tmpLocal, 'user-psks.json')).mode & 0o777, 0o600);
@@ -877,6 +898,126 @@ async function runTests(): Promise<void> {
     assert.equal(resDefaultActive, activeToken, 'Empty expectedBotId may load owner active custom_webhook bot');
   }
   console.log('[PASS] 5. Custom-Bot fail-closed guard (no silent fallback on deactivated/deleted expectedBotId) verified');
+
+  // =========================================================================
+  // 6. Hardened user-psks.json (At-Rest Encryption + v1 Migration + Advisory Lock),
+  //    Persist-Before-POST Rollback, Paginated Fetch & Orphaned Club-Card Fallback Visibility
+  // =========================================================================
+  {
+    const tmpHard = fs.mkdtempSync(path.join(os.tmpdir(), 'tp-hardened-psk-'));
+    try {
+      const vaultDir = path.join(tmpHard, 'vault');
+      await generateInitialVault(vaultDir, true);
+
+      // Legacy v1 plaintext migration -> encrypted v2 at rest (no plaintext PSK on disk!)
+      const secretPsk = new Uint8Array(crypto.randomBytes(32));
+      const secretPskB64u = bytesToBase64Url(secretPsk);
+      const pskPath = path.join(vaultDir, 'user-psks.json');
+      fs.writeFileSync(
+        pskPath,
+        JSON.stringify({
+          version: 1,
+          users: {
+            br_legacy01: { user_psk_b64u: secretPskB64u, label: 'LegacyUser', bound_at: Date.now(), source: 'v1' },
+          },
+          pending_invites: {},
+        }),
+        { mode: 0o600 }
+      );
+      const loadedLegacy = loadUserPskStore(vaultDir);
+      assert.equal(loadedLegacy.users['br_legacy01']?.user_psk_b64u, secretPskB64u);
+
+      // Saving upgrades to tp_user_psks_enc_v2 encrypted at rest
+      saveUserPskStore(vaultDir, loadedLegacy, { requireEncrypted: true });
+      const rawOnDisk = fs.readFileSync(pskPath, 'utf8');
+      assert.ok(!rawOnDisk.includes(secretPskB64u), 'Encrypted user-psks.json MUST NOT contain plaintext user_psk');
+      const envJson = JSON.parse(rawOnDisk);
+      assert.equal(envJson.format, 'tp_user_psks_enc_v2');
+      assert.equal(envJson.alg, 'A256GCM');
+      assert.equal(loadUserPskStore(vaultDir).users['br_legacy01']?.user_psk_b64u, secretPskB64u);
+
+      // Advisory lock cleans up stale dead-PID lockfile and supports in-process re-entrancy
+      const lockPath = path.join(vaultDir, 'user-psks.json.lock');
+      fs.writeFileSync(lockPath, JSON.stringify({ pid: 99999999, token: 'dead', started_at_ms: Date.now() }), { mode: 0o600 });
+      const lockResult = withUserPskFileLock(vaultDir, () => withUserPskFileLock(vaultDir, () => 'reentrant_ok'));
+      assert.equal(lockResult, 'reentrant_ok');
+      assert.equal(fs.existsSync(lockPath), false, 'Advisory lockfile must be unlinked on release');
+
+      // Persist-Before-POST with automatic rollback on failed POST
+      const rollbackInvId = 'inv_rollback_test01';
+      const rollbackPsk = new Uint8Array(crypto.randomBytes(32));
+      let seenDuringPost = false;
+      let postFailed = false;
+      try {
+        await publishTrustedWelcomeInviteWithPrePersist({
+          vaultDir,
+          inviteId: rollbackInvId,
+          resolvedTargetUh: '',
+          userPskBytes: rollbackPsk,
+          reusedUserPsk: false,
+          label: 'RollbackTest',
+          estimatedExpiresAtMs: Date.now() + 3600_000,
+          postInvite: async () => {
+            seenDuringPost = Boolean(loadUserPskStore(vaultDir).pending_invites[rollbackInvId]);
+            throw new Error('SIMULATED_NETWORK_FAILURE');
+          },
+        });
+      } catch (err: any) {
+        postFailed = String(err?.message || '').includes('SIMULATED_NETWORK_FAILURE');
+      }
+      assert.equal(seenDuringPost, true, 'Pending PSK must already be persisted BEFORE POST runs');
+      assert.equal(postFailed, true);
+      assert.equal(
+        loadUserPskStore(vaultDir).pending_invites[rollbackInvId],
+        undefined,
+        'Failed POST must roll back pre-persisted pending_invites entry'
+      );
+
+      // Paginated invite fetch iterates through multiple pages without silent truncation
+      const pagedRes = await fetchAllWelcomeInvitesPaginated({
+        pageSize: 2,
+        fetchPage: async (apiPath) => {
+          if (!apiPath.includes('before_invite_id=')) {
+            return {
+              invites: [{ invite_id: 'inv_p1' }, { invite_id: 'inv_p2' }],
+              has_more: true,
+              next_cursor: { before_created_at_ms: 1000, before_invite_id: 'inv_p2' },
+            };
+          }
+          return {
+            invites: [{ invite_id: 'inv_p3' }],
+            has_more: false,
+            next_cursor: null,
+          };
+        },
+      });
+      assert.equal(pagedRes.truncated, false);
+      assert.equal(pagedRes.pagesFetched, 2);
+      assert.deepEqual(
+        pagedRes.invites.map((r) => r.invite_id),
+        ['inv_p1', 'inv_p2', 'inv_p3']
+      );
+
+      // formatVisibleClubCardsList: hides _fb when parent exists, exposes orphaned _fb when parent is missing
+      const visibleCards = formatVisibleClubCardsList(
+        [
+          { card_id: 'cc_healthy01', paired_card_id: 'cc_healthy01_fb', user_hash: 'br_111', status: 'active' },
+          { card_id: 'cc_healthy01_fb', paired_card_id: 'cc_healthy01', user_hash: 'br_111', status: 'active' },
+          { card_id: 'cc_orphan02_fb', paired_card_id: 'cc_orphan02', user_hash: 'br_222', status: 'active' },
+        ],
+        {},
+        {}
+      );
+      assert.equal(visibleCards.length, 2, 'Healthy _fb hidden, orphaned _fb MUST remain visible');
+      const healthy = visibleCards.find((c) => c.card_id === 'cc_healthy01');
+      const orphan = visibleCards.find((c) => c.card_id === 'cc_orphan02_fb');
+      assert.ok(healthy && healthy.is_orphaned_fallback === false);
+      assert.ok(orphan && orphan.is_orphaned_fallback === true);
+    } finally {
+      fs.rmSync(tmpHard, { recursive: true, force: true });
+    }
+  }
+  console.log('[PASS] 6. Hardened user-psks.json (at-rest AES-256-GCM + lock + persist-before-POST rollback), paginated sync & orphan _fb visibility verified');
 }
 
 runTests().catch((err) => {

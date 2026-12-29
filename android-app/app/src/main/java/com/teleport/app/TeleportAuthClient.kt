@@ -296,6 +296,12 @@ class TeleportAuthClient(
             return firstResp
         }
 
+        internal fun isDeviceIdConflictError(statusCode: Int, json: JSONObject?): Boolean {
+            if (statusCode != 409) return false
+            val code = json?.optString("error", "")?.trim()?.uppercase(java.util.Locale.ROOT).orEmpty()
+            return code == "DEVICE_ID_CONFLICT"
+        }
+
         /**
          * Determines whether a first-attempt onboarding call should automatically rotate ONLY the
          * device identity (preserving `localDbKey`, TOFU pin, and BYO credentials) and retry once.
@@ -325,16 +331,46 @@ class TeleportAuthClient(
         }
 
         /**
-         * Runs an onboarding request (`openLivePairingTicket`, `redeemWelcomeInvite`, `redeemClubCard`)
-         * and performs at most 1x automatic device-identity rotation + retry when the server rejects
-         * the stale device ID with `DEVICE_REVOKED`, `DEVICE_ID_ALREADY_REVOKED`, or `DEVICE_ID_CONFLICT`.
+         * Backwards-compatible 2-arg overload used when no local `br_` account conflict guard is active.
          */
         internal suspend fun executeWithDeviceRevokedAutoRotation(
             rotateDeviceIdentityOnly: suspend () -> Unit,
             executeAttempt: suspend (attempt: Int) -> ApiResponse
         ): ApiResponse {
+            return executeWithDeviceRevokedAutoRotation(
+                hasActiveLocalBrAccount = { false },
+                existingAccountUserHash = { "" },
+                allowReplaceExistingAccount = false,
+                rotateDeviceIdentityOnly = rotateDeviceIdentityOnly,
+                executeAttempt = executeAttempt
+            )
+        }
+
+        /**
+         * Runs an onboarding request (`openLivePairingTicket`, `redeemWelcomeInvite`, `redeemClubCard`)
+         * and performs at most 1x automatic device-identity rotation + retry when the server rejects
+         * the stale device ID with `DEVICE_REVOKED`, `DEVICE_ID_ALREADY_REVOKED`, or `DEVICE_ID_CONFLICT`.
+         *
+         * On `409 DEVICE_ID_CONFLICT`, if a live local `br_` account with active keys already exists
+         * and `allowReplaceExistingAccount` is false, refuses silent auto-rotation and throws
+         * [ExistingBrAccountReplaceConfirmationRequiredException] so the UI asks the user first.
+         */
+        internal suspend fun executeWithDeviceRevokedAutoRotation(
+            hasActiveLocalBrAccount: () -> Boolean,
+            existingAccountUserHash: () -> String,
+            allowReplaceExistingAccount: Boolean,
+            rotateDeviceIdentityOnly: suspend () -> Unit,
+            executeAttempt: suspend (attempt: Int) -> ApiResponse
+        ): ApiResponse {
             for (attempt in 0..1) {
                 val resp = executeAttempt(attempt)
+                if (attempt == 0 && isDeviceIdConflictError(resp.statusCode, resp.json)) {
+                    if (hasActiveLocalBrAccount() && !allowReplaceExistingAccount) {
+                        throw ExistingBrAccountReplaceConfirmationRequiredException(
+                            existingUserHash = existingAccountUserHash()
+                        )
+                    }
+                }
                 if (shouldAutoRotateOnDeviceError(attempt, resp.statusCode, resp.json)) {
                     rotateDeviceIdentityOnly()
                     continue
@@ -1631,12 +1667,6 @@ class TeleportAuthClient(
             code == "DEVICE_ID_ALREADY_REVOKED"
     }
 
-    private fun isDeviceIdConflictResponse(statusCode: Int, json: JSONObject?): Boolean {
-        if (statusCode != 409) return false
-        val code = json?.optString("error", "")?.trim()?.uppercase().orEmpty()
-        return code == "DEVICE_ID_CONFLICT"
-    }
-
     private data class PendingLivePairingTofu(
         val ticketCode: String,
         val serverUrl: String?,
@@ -2669,7 +2699,8 @@ class TeleportAuthClient(
      */
     suspend fun openLivePairingTicket(
         serverUrl: String? = null,
-        deviceName: String = defaultDeviceName()
+        deviceName: String = defaultDeviceName(),
+        allowReplaceExistingAccount: Boolean = false
     ): LivePairingOpenResult = withContext(Dispatchers.IO) {
         try {
             syncServerClockOffset(serverUrl = serverUrl, force = false)
@@ -2681,97 +2712,104 @@ class TeleportAuthClient(
         val platform = contractPlatformValue()
         val cleanName = deviceName.trim().ifEmpty { defaultDeviceName() }.take(64)
 
-        for (attempt in 0..1) {
-            val identity = keystoreVault.getOrCreateDeviceIdentity()
-            try {
-                val encKeySig = signK2DeviceEncBind(identity)
-                val bodyJson = JSONObject().apply {
-                    put("device_id", identity.deviceId)
-                    put("device_pubkey_b64u", identity.devicePubkeyB64u)
-                    put("enc_pub_key", identity.deviceEncPubKeyB64u)
-                    put("enc_key_sig_b64u", encKeySig)
-                    put("device_name", cleanName)
-                    put("platform", platform)
-                    put("device_tier", deviceTier)
-                }
-                val existingSessionToken = keystoreVault.getSessionToken()?.trim().orEmpty()
-                val reqBuilder = Request.Builder()
-                    .url("$origin/api/v1/live-pairing/open")
-                    .post(bodyJson.toString().toByteArray(Charsets.UTF_8).toRequestBody(JSON_MEDIA_TYPE))
-                    .header("Accept", "application/json")
-                    .header("X-Device-Id", identity.deviceId)
-                if (existingSessionToken.isNotEmpty()) {
-                    reqBuilder.header("Authorization", "Bearer $existingSessionToken")
-                    if (existingSessionToken.startsWith("tp1s.")) {
-                        reqBuilder.header("X-Teleport-Session", existingSessionToken)
+        var activeDeviceId = ""
+        var activeDevicePubkeyB64u = ""
+        var activeDeviceEncPubKeyB64u = ""
+
+        val apiResp = executeWithDeviceRevokedAutoRotation(
+            hasActiveLocalBrAccount = { keystoreVault.hasActiveLocalBrAccountWithLiveKeys() },
+            existingAccountUserHash = { keystoreVault.getUserHash().orEmpty() },
+            allowReplaceExistingAccount = allowReplaceExistingAccount,
+            rotateDeviceIdentityOnly = { keystoreVault.rotateDeviceIdentityOnly() },
+            executeAttempt = {
+                val identity = keystoreVault.getOrCreateDeviceIdentity()
+                try {
+                    activeDeviceId = identity.deviceId
+                    activeDevicePubkeyB64u = identity.devicePubkeyB64u
+                    activeDeviceEncPubKeyB64u = identity.deviceEncPubKeyB64u
+                    val encKeySig = signK2DeviceEncBind(identity)
+                    val bodyJson = JSONObject().apply {
+                        put("device_id", identity.deviceId)
+                        put("device_pubkey_b64u", identity.devicePubkeyB64u)
+                        put("enc_pub_key", identity.deviceEncPubKeyB64u)
+                        put("enc_key_sig_b64u", encKeySig)
+                        put("device_name", cleanName)
+                        put("platform", platform)
+                        put("device_tier", deviceTier)
                     }
-                }
-                val request = reqBuilder.build()
-                val rawResp = executeCancellableCall(request)
-                recordServerDateHeader(rawResp.dateHeader)
-                val json = try {
-                    if (rawResp.bodyText.trim().startsWith("{")) JSONObject(rawResp.bodyText) else null
-                } catch (_: Exception) {
-                    null
-                }
-                if (shouldAutoRotateOnDeviceError(attempt, rawResp.statusCode, json)) {
-                    // Rotate ONLY device identity (preserving localDbKey, TOFU pin, and BYO creds)
-                    keystoreVault.rotateDeviceIdentityOnly()
-                    continue
-                }
-                if (!rawResp.isSuccessful || json == null || !json.optBoolean("ok", false)) {
-                    throw buildWorkerApiException(
-                        ApiResponse(
-                            statusCode = rawResp.statusCode,
-                            bodyText = rawResp.bodyText,
-                            json = json
-                        )
+                    val existingSessionToken = keystoreVault.getSessionToken()?.trim().orEmpty()
+                    val reqBuilder = Request.Builder()
+                        .url("$origin/api/v1/live-pairing/open")
+                        .post(bodyJson.toString().toByteArray(Charsets.UTF_8).toRequestBody(JSON_MEDIA_TYPE))
+                        .header("Accept", "application/json")
+                        .header("X-Device-Id", identity.deviceId)
+                    if (existingSessionToken.isNotEmpty()) {
+                        reqBuilder.header("Authorization", "Bearer $existingSessionToken")
+                        if (existingSessionToken.startsWith("tp1s.")) {
+                            reqBuilder.header("X-Teleport-Session", existingSessionToken)
+                        }
+                    }
+                    val rawResp = executeCancellableCall(reqBuilder.build())
+                    recordServerDateHeader(rawResp.dateHeader)
+                    val json = try {
+                        if (rawResp.bodyText.trim().startsWith("{")) JSONObject(rawResp.bodyText) else null
+                    } catch (_: Exception) {
+                        null
+                    }
+                    ApiResponse(
+                        statusCode = rawResp.statusCode,
+                        bodyText = rawResp.bodyText,
+                        json = json
                     )
+                } finally {
+                    identity.zeroizeSensitiveCopies()
                 }
-                val ticketCode = json.optString("ticket_code", "").trim()
-                if (ticketCode.length < 6) {
-                    throw IOException("Ungültiger 6-stelliger Pairing-Code vom Server.")
-                }
-                val serverSasFp = json.optString("sas3_fingerprint", "").trim().lowercase(java.util.Locale.US)
-                val expectedFp = TeleportCryptoV2.bytesToHex(
-                    TeleportCryptoV2.sha256(
-                        "TP_LIVE_PAIR_V1:$ticketCode:${identity.deviceId}:${identity.devicePubkeyB64u}:${identity.deviceEncPubKeyB64u}"
-                            .toByteArray(Charsets.UTF_8)
-                    )
-                ).substring(0, 32).lowercase(java.util.Locale.US)
-                // Strict constant-time verification that server fingerprint matches our Ed25519/X25519 keys (MITM protection)
-                if (serverSasFp.length != 32 ||
-                    !java.security.MessageDigest.isEqual(
-                        serverSasFp.toByteArray(Charsets.US_ASCII),
-                        expectedFp.toByteArray(Charsets.US_ASCII)
-                    )
-                ) {
-                    throw SecurityException("LIVE_PAIRING_SAS_FINGERPRINT_MISMATCH")
-                }
-                val verifiedFp = expectedFp
-                val visualSas = TeleportCryptoV2.deriveVisualSas3(verifiedFp)
-                val formatted = if (ticketCode.length == 6) {
-                    "${ticketCode.substring(0, 3)} ${ticketCode.substring(3, 6)}"
-                } else {
-                    ticketCode
-                }
-                val expiresAtMs = json.optLong("expires_at_ms", System.currentTimeMillis() + 600_000L)
-                val qrUri = "$origin/app#live_pair=$ticketCode"
-                return@withContext LivePairingOpenResult(
-                    ticketCode = ticketCode,
-                    formattedTicketCode = formatted,
-                    deviceId = identity.deviceId,
-                    sas3Fingerprint = verifiedFp,
-                    visualSas3 = visualSas,
-                    deviceTier = deviceTier,
-                    expiresAtMs = expiresAtMs,
-                    qrUri = qrUri
-                )
-            } finally {
-                identity.zeroizeSensitiveCopies()
             }
+        )
+
+        val json = apiResp.json
+        if (!apiResp.isSuccessful || json == null || !json.optBoolean("ok", false)) {
+            throw buildWorkerApiException(apiResp)
         }
-        throw IOException("Live-Pairing konnte nicht gestartet werden.")
+        val ticketCode = json.optString("ticket_code", "").trim()
+        if (ticketCode.length < 6) {
+            throw IOException("Ungültiger 6-stelliger Pairing-Code vom Server.")
+        }
+        val serverSasFp = json.optString("sas3_fingerprint", "").trim().lowercase(java.util.Locale.US)
+        val expectedFp = TeleportCryptoV2.bytesToHex(
+            TeleportCryptoV2.sha256(
+                "TP_LIVE_PAIR_V1:$ticketCode:$activeDeviceId:$activeDevicePubkeyB64u:$activeDeviceEncPubKeyB64u"
+                    .toByteArray(Charsets.UTF_8)
+            )
+        ).substring(0, 32).lowercase(java.util.Locale.US)
+        // Strict constant-time verification that server fingerprint matches our Ed25519/X25519 keys (MITM protection)
+        if (serverSasFp.length != 32 ||
+            !java.security.MessageDigest.isEqual(
+                serverSasFp.toByteArray(Charsets.US_ASCII),
+                expectedFp.toByteArray(Charsets.US_ASCII)
+            )
+        ) {
+            throw SecurityException("LIVE_PAIRING_SAS_FINGERPRINT_MISMATCH")
+        }
+        val verifiedFp = expectedFp
+        val visualSas = TeleportCryptoV2.deriveVisualSas3(verifiedFp)
+        val formatted = if (ticketCode.length == 6) {
+            "${ticketCode.substring(0, 3)} ${ticketCode.substring(3, 6)}"
+        } else {
+            ticketCode
+        }
+        val expiresAtMs = json.optLong("expires_at_ms", System.currentTimeMillis() + 600_000L)
+        val qrUri = "$origin/app#live_pair=$ticketCode"
+        return@withContext LivePairingOpenResult(
+            ticketCode = ticketCode,
+            formattedTicketCode = formatted,
+            deviceId = activeDeviceId,
+            sas3Fingerprint = verifiedFp,
+            visualSas3 = visualSas,
+            deviceTier = deviceTier,
+            expiresAtMs = expiresAtMs,
+            qrUri = qrUri
+        )
     }
 
     /**
@@ -2910,7 +2948,8 @@ class TeleportAuthClient(
         inviteId: String,
         code16: String,
         serverUrl: String? = null,
-        allowTofuReplace: Boolean = false
+        allowTofuReplace: Boolean = false,
+        allowReplaceExistingAccount: Boolean = false
     ): VipAccessRedeemResult = withContext(Dispatchers.IO) {
         try {
             syncServerClockOffset(serverUrl = serverUrl, force = false)
@@ -2926,145 +2965,151 @@ class TeleportAuthClient(
 
         val derived = TeleportCryptoV2.deriveWelcomeEnvelopeKeys(normalizedCode, cleanInviteId)
         try {
-            for (attempt in 0..1) {
-                val identity = keystoreVault.getOrCreateDeviceIdentity()
-                try {
-                    val encKeySig = signK2DeviceEncBind(identity)
-                    val claimBody = JSONObject().apply {
-                        put("invite_id", cleanInviteId)
-                        put("claim_token_b64u", derived.claimTokenB64u)
-                        put("device_id", identity.deviceId)
-                        put("device_pubkey_b64u", identity.devicePubkeyB64u)
-                        put("enc_pub_key", identity.deviceEncPubKeyB64u)
-                        put("enc_key_sig_b64u", encKeySig)
-                        put("platform", platform)
-                        put("device_name", deviceName)
-                    }
-                    val existingSessionToken = keystoreVault.getSessionToken()?.trim().orEmpty()
-                    val claimReqBuilder = Request.Builder()
-                        .url("$origin/api/v1/welcome/claim")
-                        .post(claimBody.toString().toByteArray(Charsets.UTF_8).toRequestBody(JSON_MEDIA_TYPE))
-                        .header("Accept", "application/json")
-                        .header("X-Device-Id", identity.deviceId)
-                    if (existingSessionToken.isNotEmpty()) {
-                        claimReqBuilder.header("Authorization", "Bearer $existingSessionToken")
-                        if (existingSessionToken.startsWith("tp1s.")) {
-                            claimReqBuilder.header("X-Teleport-Session", existingSessionToken)
+            val claimApiResp = executeWithDeviceRevokedAutoRotation(
+                hasActiveLocalBrAccount = { keystoreVault.hasActiveLocalBrAccountWithLiveKeys() },
+                existingAccountUserHash = { keystoreVault.getUserHash().orEmpty() },
+                allowReplaceExistingAccount = allowReplaceExistingAccount,
+                rotateDeviceIdentityOnly = { keystoreVault.rotateDeviceIdentityOnly() },
+                executeAttempt = {
+                    val identity = keystoreVault.getOrCreateDeviceIdentity()
+                    try {
+                        val encKeySig = signK2DeviceEncBind(identity)
+                        val claimBody = JSONObject().apply {
+                            put("invite_id", cleanInviteId)
+                            put("claim_token_b64u", derived.claimTokenB64u)
+                            put("device_id", identity.deviceId)
+                            put("device_pubkey_b64u", identity.devicePubkeyB64u)
+                            put("enc_pub_key", identity.deviceEncPubKeyB64u)
+                            put("enc_key_sig_b64u", encKeySig)
+                            put("platform", platform)
+                            put("device_name", deviceName)
                         }
-                    }
-                    val claimResp = executeCancellableCall(claimReqBuilder.build())
-                    recordServerDateHeader(claimResp.dateHeader)
-                    val claimJson = try {
-                        if (claimResp.bodyText.trim().startsWith("{")) JSONObject(claimResp.bodyText) else null
-                    } catch (_: Exception) {
-                        null
-                    }
-                    if (shouldAutoRotateOnDeviceError(attempt, claimResp.statusCode, claimJson)) {
-                        // Rotate ONLY device identity (preserving localDbKey, TOFU pin, and BYO creds)
-                        keystoreVault.rotateDeviceIdentityOnly()
-                        continue
-                    }
-                    if (!claimResp.isSuccessful || claimJson == null || !claimJson.optBoolean("ok", false)) {
-                        throw buildWorkerApiException(
-                            ApiResponse(
-                                statusCode = claimResp.statusCode,
-                                bodyText = claimResp.bodyText,
-                                json = claimJson
-                            )
-                        )
-                    }
-
-                    val envelopeB64u = claimJson.optString("envelope_b64u", "").trim()
-                    val serverTier = claimJson.optString("device_tier", if (isTv) "leaf" else "trusted").trim()
-                    val userHash = claimJson.optString("user_hash", "").trim()
-                    val sessionToken = claimJson.optString("session_token", "").trim().ifEmpty { null }
-                    if (envelopeB64u.isEmpty() || userHash.isEmpty()) {
-                        throw SecurityException("WELCOME_CLAIM_INCOMPLETE_RESPONSE")
-                    }
-                    if (isTv && serverTier != "leaf") {
-                        throw SecurityException("WELCOME_LEAF_MUST_NOT_CONTAIN_USER_PSK")
-                    }
-
-                    val payload = TeleportCryptoV2.openWelcomeEnvelopeV1(
-                        envelopeB64u = envelopeB64u,
-                        code16 = normalizedCode,
-                        inviteId = cleanInviteId,
-                        expectedDeviceTier = serverTier,
-                        expectedRole = "vip"
-                    )
-
-                    keystoreVault.saveWelcomeEnvelopeMaterial(
-                        payload = payload,
-                        userHash = userHash,
-                        sessionToken = sessionToken,
-                        isLeafTvDevice = isTv,
-                        allowTofuReplace = allowTofuReplace
-                    )
-
-                    // Verify persisted hardware-wrapped key via disk readback BEFORE permanently wiping server envelope
-                    val activeKeyB64u = payload.appKeys[payload.activeAppKeyVersion]
-                        ?: throw SecurityException("WELCOME_ACTIVE_KEY_MISSING")
-                    val activeKeyRaw = TeleportCryptoV2.decodeRawPublicKey32(activeKeyB64u, "active_app_key")
-                    val readbackOk = try {
-                        keystoreVault.verifyLiveAppKeyPersistedReadback(payload.activeAppKeyVersion, activeKeyRaw)
-                    } finally {
-                        Arrays.fill(activeKeyRaw, 0.toByte())
-                    }
-                    if (!readbackOk) {
-                        throw IOException("Schlüssel konnte im Tresor nicht rückgelesen werden — Einlösung sicher pausiert.")
-                    }
-
-                    // Phase 2: Send ACK so server permanently wipes envelope_b64u (with 1x transient retry)
-                    var ackConfirmed = false
-                    val ackBody = JSONObject().apply {
-                        put("invite_id", cleanInviteId)
-                        put("device_id", identity.deviceId)
-                        put("claim_token_b64u", derived.claimTokenB64u)
-                    }
-                    val ackBodyBytes = ackBody.toString().toByteArray(Charsets.UTF_8)
-                    for (ackAttempt in 0..1) {
-                        try {
-                            val ackHeaders = buildPureDeviceAuthHeaders("POST", "/api/v1/welcome/ack", identity, ackBodyBytes)
-                            val ackBuilder = Request.Builder()
-                                .url("$origin/api/v1/welcome/ack")
-                                .post(ackBodyBytes.toRequestBody(JSON_MEDIA_TYPE))
-                                .header("Accept", "application/json")
-                            if (!sessionToken.isNullOrBlank()) {
-                                ackBuilder.header("Authorization", "Bearer $sessionToken")
-                                ackBuilder.header("X-Teleport-Session", sessionToken)
+                        val existingSessionToken = keystoreVault.getSessionToken()?.trim().orEmpty()
+                        val claimReqBuilder = Request.Builder()
+                            .url("$origin/api/v1/welcome/claim")
+                            .post(claimBody.toString().toByteArray(Charsets.UTF_8).toRequestBody(JSON_MEDIA_TYPE))
+                            .header("Accept", "application/json")
+                            .header("X-Device-Id", identity.deviceId)
+                        if (existingSessionToken.isNotEmpty()) {
+                            claimReqBuilder.header("Authorization", "Bearer $existingSessionToken")
+                            if (existingSessionToken.startsWith("tp1s.")) {
+                                claimReqBuilder.header("X-Teleport-Session", existingSessionToken)
                             }
-                            for ((k, v) in ackHeaders) {
-                                ackBuilder.header(k, v)
-                            }
-                            val ackResp = executeCancellableCall(ackBuilder.build())
-                            if (ackResp.isSuccessful) {
-                                ackConfirmed = true
-                                break
-                            }
-                            if (ackResp.statusCode in 400..499 && ackResp.statusCode != 429) {
-                                break
-                            }
+                        }
+                        val claimResp = executeCancellableCall(claimReqBuilder.build())
+                        recordServerDateHeader(claimResp.dateHeader)
+                        val claimJson = try {
+                            if (claimResp.bodyText.trim().startsWith("{")) JSONObject(claimResp.bodyText) else null
                         } catch (_: Exception) {
-                            ackConfirmed = false
+                            null
                         }
-                        if (ackAttempt == 0) {
-                            delay(350L)
-                        }
+                        ApiResponse(
+                            statusCode = claimResp.statusCode,
+                            bodyText = claimResp.bodyText,
+                            json = claimJson
+                        )
+                    } finally {
+                        identity.zeroizeSensitiveCopies()
                     }
-
-                    return@withContext VipAccessRedeemResult(
-                        kind = "invite",
-                        userHash = userHash,
-                        deviceTier = payload.deviceTier,
-                        activeKeyVersion = payload.activeAppKeyVersion,
-                        r2SnapshotPublicUrl = payload.r2SnapshotPublicUrl,
-                        ackConfirmed = ackConfirmed
-                    )
-                } finally {
-                    identity.zeroizeSensitiveCopies()
                 }
+            )
+
+            val claimJson = claimApiResp.json
+            if (!claimApiResp.isSuccessful || claimJson == null || !claimJson.optBoolean("ok", false)) {
+                throw buildWorkerApiException(claimApiResp)
             }
-            throw IOException("VIP-Einladung konnte nach Geräte-Rotation nicht eingelöst werden.")
+
+            val envelopeB64u = claimJson.optString("envelope_b64u", "").trim()
+            val serverTier = claimJson.optString("device_tier", if (isTv) "leaf" else "trusted").trim()
+            val userHash = claimJson.optString("user_hash", "").trim()
+            val sessionToken = claimJson.optString("session_token", "").trim().ifEmpty { null }
+            if (envelopeB64u.isEmpty() || userHash.isEmpty()) {
+                throw SecurityException("WELCOME_CLAIM_INCOMPLETE_RESPONSE")
+            }
+            if (isTv && serverTier != "leaf") {
+                throw SecurityException("WELCOME_LEAF_MUST_NOT_CONTAIN_USER_PSK")
+            }
+
+            val payload = TeleportCryptoV2.openWelcomeEnvelopeV1(
+                envelopeB64u = envelopeB64u,
+                code16 = normalizedCode,
+                inviteId = cleanInviteId,
+                expectedDeviceTier = serverTier,
+                expectedRole = "vip"
+            )
+
+            keystoreVault.saveWelcomeEnvelopeMaterial(
+                payload = payload,
+                userHash = userHash,
+                sessionToken = sessionToken,
+                isLeafTvDevice = isTv,
+                allowTofuReplace = allowTofuReplace
+            )
+
+            // Verify persisted hardware-wrapped key via disk readback BEFORE permanently wiping server envelope
+            val activeKeyB64u = payload.appKeys[payload.activeAppKeyVersion]
+                ?: throw SecurityException("WELCOME_ACTIVE_KEY_MISSING")
+            val activeKeyRaw = TeleportCryptoV2.decodeRawPublicKey32(activeKeyB64u, "active_app_key")
+            val readbackOk = try {
+                keystoreVault.verifyLiveAppKeyPersistedReadback(payload.activeAppKeyVersion, activeKeyRaw)
+            } finally {
+                Arrays.fill(activeKeyRaw, 0.toByte())
+            }
+            if (!readbackOk) {
+                throw IOException("Schlüssel konnte im Tresor nicht rückgelesen werden — Einlösung sicher pausiert.")
+            }
+
+            // Phase 2: Send ACK so server permanently wipes envelope_b64u (with 1x transient retry)
+            var ackConfirmed = false
+            val ackIdentity = keystoreVault.getOrCreateDeviceIdentity()
+            try {
+                val ackBody = JSONObject().apply {
+                    put("invite_id", cleanInviteId)
+                    put("device_id", ackIdentity.deviceId)
+                    put("claim_token_b64u", derived.claimTokenB64u)
+                }
+                val ackBodyBytes = ackBody.toString().toByteArray(Charsets.UTF_8)
+                for (ackAttempt in 0..1) {
+                    try {
+                        val ackHeaders = buildPureDeviceAuthHeaders("POST", "/api/v1/welcome/ack", ackIdentity, ackBodyBytes)
+                        val ackBuilder = Request.Builder()
+                            .url("$origin/api/v1/welcome/ack")
+                            .post(ackBodyBytes.toRequestBody(JSON_MEDIA_TYPE))
+                            .header("Accept", "application/json")
+                        if (!sessionToken.isNullOrBlank()) {
+                            ackBuilder.header("Authorization", "Bearer $sessionToken")
+                            ackBuilder.header("X-Teleport-Session", sessionToken)
+                        }
+                        for ((k, v) in ackHeaders) {
+                            ackBuilder.header(k, v)
+                        }
+                        val ackResp = executeCancellableCall(ackBuilder.build())
+                        if (ackResp.isSuccessful) {
+                            ackConfirmed = true
+                            break
+                        }
+                        if (ackResp.statusCode in 400..499 && ackResp.statusCode != 429) {
+                            break
+                        }
+                    } catch (_: Exception) {
+                        ackConfirmed = false
+                    }
+                    if (ackAttempt == 0) {
+                        delay(350L)
+                    }
+                }
+            } finally {
+                ackIdentity.zeroizeSensitiveCopies()
+            }
+
+            return@withContext VipAccessRedeemResult(
+                kind = "invite",
+                userHash = userHash,
+                deviceTier = payload.deviceTier,
+                activeKeyVersion = payload.activeAppKeyVersion,
+                r2SnapshotPublicUrl = payload.r2SnapshotPublicUrl,
+                ackConfirmed = ackConfirmed
+            )
         } finally {
             derived.close()
         }
@@ -3076,7 +3121,8 @@ class TeleportAuthClient(
     suspend fun redeemClubCard(
         rawCardInput: String,
         serverUrl: String? = null,
-        allowTofuReplace: Boolean = false
+        allowTofuReplace: Boolean = false,
+        allowReplaceExistingAccount: Boolean = false
     ): VipAccessRedeemResult = withContext(Dispatchers.IO) {
         try {
             syncServerClockOffset(serverUrl = serverUrl, force = false)
@@ -3090,93 +3136,94 @@ class TeleportAuthClient(
         val parsed = TeleportCryptoV2.parseClubCardPayloadV1(rawCardInput)
         val derived = TeleportCryptoV2.deriveClubCardKeysV1(parsed)
         try {
-            for (attempt in 0..1) {
-                val identity = keystoreVault.getOrCreateDeviceIdentity()
-                try {
-                    val encKeySig = signK2DeviceEncBind(identity)
-                    val claimBody = JSONObject().apply {
-                        put("card_id", parsed.cardId)
-                        put("claim_token_b64u", derived.claimTokenB64u)
-                        put("device_id", identity.deviceId)
-                        put("device_pubkey_b64u", identity.devicePubkeyB64u)
-                        put("enc_pub_key", identity.deviceEncPubKeyB64u)
-                        put("enc_key_sig_b64u", encKeySig)
-                        put("platform", platform)
-                        put("device_name", deviceName)
-                    }
-                    val existingSessionToken = keystoreVault.getSessionToken()?.trim().orEmpty()
-                    val claimReqBuilder = Request.Builder()
-                        .url("$origin/api/v1/club-card/claim")
-                        .post(claimBody.toString().toByteArray(Charsets.UTF_8).toRequestBody(JSON_MEDIA_TYPE))
-                        .header("Accept", "application/json")
-                        .header("X-Device-Id", identity.deviceId)
-                    if (existingSessionToken.isNotEmpty()) {
-                        claimReqBuilder.header("Authorization", "Bearer $existingSessionToken")
-                        if (existingSessionToken.startsWith("tp1s.")) {
-                            claimReqBuilder.header("X-Teleport-Session", existingSessionToken)
+            val claimApiResp = executeWithDeviceRevokedAutoRotation(
+                hasActiveLocalBrAccount = { keystoreVault.hasActiveLocalBrAccountWithLiveKeys() },
+                existingAccountUserHash = { keystoreVault.getUserHash().orEmpty() },
+                allowReplaceExistingAccount = allowReplaceExistingAccount,
+                rotateDeviceIdentityOnly = { keystoreVault.rotateDeviceIdentityOnly() },
+                executeAttempt = {
+                    val identity = keystoreVault.getOrCreateDeviceIdentity()
+                    try {
+                        val encKeySig = signK2DeviceEncBind(identity)
+                        val claimBody = JSONObject().apply {
+                            put("card_id", parsed.cardId)
+                            put("claim_token_b64u", derived.claimTokenB64u)
+                            put("device_id", identity.deviceId)
+                            put("device_pubkey_b64u", identity.devicePubkeyB64u)
+                            put("enc_pub_key", identity.deviceEncPubKeyB64u)
+                            put("enc_key_sig_b64u", encKeySig)
+                            put("platform", platform)
+                            put("device_name", deviceName)
                         }
-                    }
-                    val claimResp = executeCancellableCall(claimReqBuilder.build())
-                    recordServerDateHeader(claimResp.dateHeader)
-                    val claimJson = try {
-                        if (claimResp.bodyText.trim().startsWith("{")) JSONObject(claimResp.bodyText) else null
-                    } catch (_: Exception) {
-                        null
-                    }
-                    if (shouldAutoRotateOnDeviceError(attempt, claimResp.statusCode, claimJson)) {
-                        // Rotate ONLY device identity (preserving localDbKey, TOFU pin, and BYO creds)
-                        keystoreVault.rotateDeviceIdentityOnly()
-                        continue
-                    }
-                    if (!claimResp.isSuccessful || claimJson == null || !claimJson.optBoolean("ok", false)) {
-                        throw buildWorkerApiException(
-                            ApiResponse(
-                                statusCode = claimResp.statusCode,
-                                bodyText = claimResp.bodyText,
-                                json = claimJson
-                            )
+                        val existingSessionToken = keystoreVault.getSessionToken()?.trim().orEmpty()
+                        val claimReqBuilder = Request.Builder()
+                            .url("$origin/api/v1/club-card/claim")
+                            .post(claimBody.toString().toByteArray(Charsets.UTF_8).toRequestBody(JSON_MEDIA_TYPE))
+                            .header("Accept", "application/json")
+                            .header("X-Device-Id", identity.deviceId)
+                        if (existingSessionToken.isNotEmpty()) {
+                            claimReqBuilder.header("Authorization", "Bearer $existingSessionToken")
+                            if (existingSessionToken.startsWith("tp1s.")) {
+                                claimReqBuilder.header("X-Teleport-Session", existingSessionToken)
+                            }
+                        }
+                        val claimResp = executeCancellableCall(claimReqBuilder.build())
+                        recordServerDateHeader(claimResp.dateHeader)
+                        val claimJson = try {
+                            if (claimResp.bodyText.trim().startsWith("{")) JSONObject(claimResp.bodyText) else null
+                        } catch (_: Exception) {
+                            null
+                        }
+                        ApiResponse(
+                            statusCode = claimResp.statusCode,
+                            bodyText = claimResp.bodyText,
+                            json = claimJson
                         )
+                    } finally {
+                        identity.zeroizeSensitiveCopies()
                     }
-
-                    val envelopeB64u = claimJson.optString("envelope_b64u", "").trim()
-                    val serverTier = claimJson.optString("device_tier", if (isTv) "leaf" else "trusted").trim()
-                    val userHash = claimJson.optString("user_hash", "").trim()
-                    val sessionToken = claimJson.optString("session_token", "").trim().ifEmpty { null }
-                    if (envelopeB64u.isEmpty() || userHash.isEmpty()) {
-                        throw SecurityException("CLUBCARD_CLAIM_INCOMPLETE_RESPONSE")
-                    }
-                    if (isTv && serverTier != "leaf") {
-                        throw SecurityException("WELCOME_LEAF_MUST_NOT_CONTAIN_USER_PSK")
-                    }
-
-                    val payload = TeleportCryptoV2.openClubCardEnvelopeV1(
-                        envelopeB64u = envelopeB64u,
-                        card = parsed,
-                        expectedDeviceTier = serverTier,
-                        expectedRole = "vip"
-                    )
-
-                    keystoreVault.saveWelcomeEnvelopeMaterial(
-                        payload = payload,
-                        userHash = userHash,
-                        sessionToken = sessionToken,
-                        isLeafTvDevice = isTv,
-                        allowTofuReplace = allowTofuReplace
-                    )
-
-                    return@withContext VipAccessRedeemResult(
-                        kind = "club_card",
-                        userHash = userHash,
-                        deviceTier = payload.deviceTier,
-                        activeKeyVersion = payload.activeAppKeyVersion,
-                        r2SnapshotPublicUrl = payload.r2SnapshotPublicUrl,
-                        ackConfirmed = true
-                    )
-                } finally {
-                    identity.zeroizeSensitiveCopies()
                 }
+            )
+
+            val claimJson = claimApiResp.json
+            if (!claimApiResp.isSuccessful || claimJson == null || !claimJson.optBoolean("ok", false)) {
+                throw buildWorkerApiException(claimApiResp)
             }
-            throw IOException("VIP-Clubkarte konnte nach Geräte-Rotation nicht eingelöst werden.")
+
+            val envelopeB64u = claimJson.optString("envelope_b64u", "").trim()
+            val serverTier = claimJson.optString("device_tier", if (isTv) "leaf" else "trusted").trim()
+            val userHash = claimJson.optString("user_hash", "").trim()
+            val sessionToken = claimJson.optString("session_token", "").trim().ifEmpty { null }
+            if (envelopeB64u.isEmpty() || userHash.isEmpty()) {
+                throw SecurityException("CLUBCARD_CLAIM_INCOMPLETE_RESPONSE")
+            }
+            if (isTv && serverTier != "leaf") {
+                throw SecurityException("WELCOME_LEAF_MUST_NOT_CONTAIN_USER_PSK")
+            }
+
+            val payload = TeleportCryptoV2.openClubCardEnvelopeV1(
+                envelopeB64u = envelopeB64u,
+                card = parsed,
+                expectedDeviceTier = serverTier,
+                expectedRole = "vip"
+            )
+
+            keystoreVault.saveWelcomeEnvelopeMaterial(
+                payload = payload,
+                userHash = userHash,
+                sessionToken = sessionToken,
+                isLeafTvDevice = isTv,
+                allowTofuReplace = allowTofuReplace
+            )
+
+            return@withContext VipAccessRedeemResult(
+                kind = "club_card",
+                userHash = userHash,
+                deviceTier = payload.deviceTier,
+                activeKeyVersion = payload.activeAppKeyVersion,
+                r2SnapshotPublicUrl = payload.r2SnapshotPublicUrl,
+                ackConfirmed = true
+            )
         } finally {
             derived.close()
             parsed.close()
@@ -3194,7 +3241,8 @@ class TeleportAuthClient(
         rawInput: String,
         serverUrl: String? = null,
         inviteIdHint: String? = null,
-        allowTofuReplace: Boolean = false
+        allowTofuReplace: Boolean = false,
+        allowReplaceExistingAccount: Boolean = false
     ): VipAccessRedeemResult = withContext(Dispatchers.IO) {
         val trimmed = TeleportCryptoV2.stripInvisibleKeyChars(rawInput).trim()
         require(trimmed.isNotEmpty()) { "Bitte gib einen gültigen VIP-Zugangscode oder Einladungslink ein." }
@@ -3204,9 +3252,20 @@ class TeleportAuthClient(
         if (magic != null) {
             val effectiveOrigin = serverUrl ?: magic.originHint
             return@withContext if (magic.kind == "club_card") {
-                redeemClubCard("TPCARD1:${magic.id}.${magic.secret}", effectiveOrigin, allowTofuReplace)
+                redeemClubCard(
+                    "TPCARD1:${magic.id}.${magic.secret}",
+                    effectiveOrigin,
+                    allowTofuReplace,
+                    allowReplaceExistingAccount
+                )
             } else {
-                redeemWelcomeInvite(magic.id, magic.secret, effectiveOrigin, allowTofuReplace)
+                redeemWelcomeInvite(
+                    magic.id,
+                    magic.secret,
+                    effectiveOrigin,
+                    allowTofuReplace,
+                    allowReplaceExistingAccount
+                )
             }
         }
 
@@ -3225,12 +3284,22 @@ class TeleportAuthClient(
         val cardMatch = Regex("""(?:TPCARD1:)?(cc_[a-zA-Z0-9_-]{4,60}\.[A-Za-z0-9_-]{16,128})""", RegexOption.IGNORE_CASE).find(trimmed)
         if (cardMatch != null) {
             val origin = requireOriginForBareCode("Clubkarten-Code")
-            return@withContext redeemClubCard("TPCARD1:${cardMatch.groupValues[1]}", origin, allowTofuReplace)
+            return@withContext redeemClubCard(
+                "TPCARD1:${cardMatch.groupValues[1]}",
+                origin,
+                allowTofuReplace,
+                allowReplaceExistingAccount
+            )
         }
         val explicitCardMatch = Regex("""TPCARD1:[^\s]+""", RegexOption.IGNORE_CASE).find(trimmed)
         if (explicitCardMatch != null) {
             val origin = requireOriginForBareCode("Clubkarten-Code")
-            return@withContext redeemClubCard(explicitCardMatch.value, origin, allowTofuReplace)
+            return@withContext redeemClubCard(
+                explicitCardMatch.value,
+                origin,
+                allowTofuReplace,
+                allowReplaceExistingAccount
+            )
         }
 
         // 3. Silent Legacy `TPKEY1:` fallback (case-insensitive, URL-encoded, or `#tp_invite=`)
@@ -3259,10 +3328,21 @@ class TeleportAuthClient(
             val right = pairMatch.groupValues[2]
             if (left.startsWith("cc_")) {
                 val origin = requireOriginForBareCode("Clubkarten-Code")
-                return@withContext redeemClubCard("TPCARD1:$left.$right", origin, allowTofuReplace)
+                return@withContext redeemClubCard(
+                    "TPCARD1:$left.$right",
+                    origin,
+                    allowTofuReplace,
+                    allowReplaceExistingAccount
+                )
             }
             val origin = requireOriginForBareCode("Einladungscode")
-            return@withContext redeemWelcomeInvite(left, right, origin, allowTofuReplace)
+            return@withContext redeemWelcomeInvite(
+                left,
+                right,
+                origin,
+                allowTofuReplace,
+                allowReplaceExistingAccount
+            )
         }
         val dotIdx = trimmed.indexOf('.')
         if (dotIdx > 0 && dotIdx < trimmed.length - 1) {
@@ -3270,17 +3350,34 @@ class TeleportAuthClient(
             val right = trimmed.substring(dotIdx + 1).trim()
             if (left.startsWith("cc_")) {
                 val origin = requireOriginForBareCode("Clubkarten-Code")
-                return@withContext redeemClubCard("TPCARD1:$left.$right", origin, allowTofuReplace)
+                return@withContext redeemClubCard(
+                    "TPCARD1:$left.$right",
+                    origin,
+                    allowTofuReplace,
+                    allowReplaceExistingAccount
+                )
             }
             val origin = requireOriginForBareCode("Einladungscode")
-            return@withContext redeemWelcomeInvite(left, right, origin, allowTofuReplace)
+            return@withContext redeemWelcomeInvite(
+                left,
+                right,
+                origin,
+                allowTofuReplace,
+                allowReplaceExistingAccount
+            )
         }
 
         // 5. Bare 16-char VIP code + optional inviteIdHint
         val cleanHint = inviteIdHint?.trim()?.ifEmpty { null }
         if (cleanHint != null) {
             val origin = requireOriginForBareCode("Einladungscode")
-            return@withContext redeemWelcomeInvite(cleanHint, trimmed, origin, allowTofuReplace)
+            return@withContext redeemWelcomeInvite(
+                cleanHint,
+                trimmed,
+                origin,
+                allowTofuReplace,
+                allowReplaceExistingAccount
+            )
         }
 
         throw IllegalArgumentException(

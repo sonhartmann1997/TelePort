@@ -950,10 +950,28 @@ internal fun MainActivity.showNativeSasPairingOverlay(
  * - Right: Large QR code (`220dp`)
  * - Bottom: Single calm sentence + D-Pad focusable controls (TV stays strictly Leaf `0x01`, NEVER stores `user_psk`).
  */
+internal fun MainActivity.showConfirmReplaceExistingBrAccountDialog(onConfirm: () -> Unit) {
+    val dialog = AlertDialog.Builder(this)
+        .setTitle("Bestehendes Konto ersetzen?")
+        .setMessage(
+            "Auf diesem Gerät ist bereits ein aktives TelePort-Konto ohne Telegram eingerichtet. " +
+                "Wenn du fortfährst, wird die Geräte-Identität erneuert und der bisherige lokale Zugang auf diesem Gerät überschrieben."
+        )
+        .setCancelable(true)
+        .setPositiveButton("Bestehendes Konto ersetzen") { _, _ ->
+            onConfirm()
+        }
+        .setNegativeButton("Abbrechen", null)
+        .create()
+    dialog.window?.addFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE)
+    dialog.show()
+}
+
 internal fun MainActivity.showNativeTvLivePairingOverlay(
     origin: String,
     autoAdvanceToTdlibQr: Boolean = true,
-    autoAdvanceToInitialSync: Boolean = true
+    autoAdvanceToInitialSync: Boolean = true,
+    allowReplaceExistingAccount: Boolean = false
 ) {
     rememberFocusBeforeNativeOverlay()
     pairingPollJob?.cancel()
@@ -1163,7 +1181,10 @@ internal fun MainActivity.showNativeTvLivePairingOverlay(
 
     pairingPollJob = activityScope.launch {
         try {
-            val ticket = authClient.openLivePairingTicket(serverUrl = origin)
+            val ticket = authClient.openLivePairingTicket(
+                serverUrl = origin,
+                allowReplaceExistingAccount = allowReplaceExistingAccount
+            )
             digitsView.text = ticket.formattedTicketCode
             sas3View.text = ticket.visualSas3.display
             statusHintView.setTextColor(Color.parseColor("#38BDF8"))
@@ -1219,6 +1240,17 @@ internal fun MainActivity.showNativeTvLivePairingOverlay(
             }
         } catch (ce: kotlinx.coroutines.CancellationException) {
             throw ce
+        } catch (replaceErr: ExistingBrAccountReplaceConfirmationRequiredException) {
+            statusHintView.setTextColor(Color.parseColor("#F59E0B"))
+            statusHintView.text = replaceErr.message ?: "Bestehendes Konto auf diesem Gerät gefunden."
+            showConfirmReplaceExistingBrAccountDialog {
+                showNativeTvLivePairingOverlay(
+                    origin = origin,
+                    autoAdvanceToTdlibQr = autoAdvanceToTdlibQr,
+                    autoAdvanceToInitialSync = autoAdvanceToInitialSync,
+                    allowReplaceExistingAccount = true
+                )
+            }
         } catch (e: Exception) {
             val translated = TeleportErrorTranslator.translateThrowable(
                 throwable = e,
@@ -1302,71 +1334,81 @@ internal fun MainActivity.showMagicLinkWelcomeConfirmDialog(magic: TeleportCrypt
         "Deine persönliche VIP-Einladung ist bereit. Tippe auf den Button, um dein privates Kino auf diesem Gerät zu starten."
     }
 
+    fun startMagicRedeem(allowReplaceExistingAccount: Boolean) {
+        activityScope.launch {
+            try {
+                if (magic.kind == "club_card") {
+                    authClient.redeemClubCard(
+                        rawCardInput = "TPCARD1:${magic.id}.${magic.secret}",
+                        serverUrl = effectiveOrigin,
+                        allowReplaceExistingAccount = allowReplaceExistingAccount
+                    )
+                } else {
+                    authClient.redeemWelcomeInvite(
+                        inviteId = magic.id,
+                        code16 = magic.secret,
+                        serverUrl = effectiveOrigin,
+                        allowReplaceExistingAccount = allowReplaceExistingAccount
+                    )
+                }
+                val targetOrigin = effectiveOrigin ?: configuredServerOrigin
+                if (!targetOrigin.isNullOrBlank()) {
+                    val saved = ServerConfigStore.saveActiveUrl(this@showMagicLinkWelcomeConfirmDialog, targetOrigin)
+                    if (!saved.isNullOrBlank()) {
+                        configuredServerOrigin = ServerConfigStore.extractOrigin(saved)
+                    }
+                }
+                lanP2pDisposed = false
+                cachedPairedKeyringState = true
+                cachedVipState = true
+                refreshStatusBarPills()
+                evaluateJsOnTrustedOrigin(
+                    "if(typeof window.__tpOnNativePaired==='function'){window.__tpOnNativePaired();}"
+                )
+                hidePairingOverlay()
+                Toast.makeText(
+                    this@showMagicLinkWelcomeConfirmDialog,
+                    "★ VIP-Kino erfolgreich aktiviert!",
+                    Toast.LENGTH_LONG
+                ).show()
+                val finalOrigin = configuredServerOrigin ?: targetOrigin
+                if (!finalOrigin.isNullOrBlank()) {
+                    showInitialCatalogSyncOverlay(serverOrigin = finalOrigin, offerTdlibAfterSync = true)
+                } else {
+                    reloadOrLoadActiveUrl()
+                }
+            } catch (ce: kotlinx.coroutines.CancellationException) {
+                throw ce
+            } catch (_replaceErr: ExistingBrAccountReplaceConfirmationRequiredException) {
+                showConfirmReplaceExistingBrAccountDialog {
+                    startMagicRedeem(allowReplaceExistingAccount = true)
+                }
+            } catch (err: Exception) {
+                val translated = TeleportErrorTranslator.translateThrowable(
+                    throwable = err,
+                    fallbackBotUsername = authClient.getCachedBotUsername()
+                )
+                val handled = handleOnboardingTranslatedError(
+                    translated = translated,
+                    preferredOrigin = effectiveOrigin
+                )
+                if (!handled) {
+                    Toast.makeText(
+                        this@showMagicLinkWelcomeConfirmDialog,
+                        translated.userMessage,
+                        Toast.LENGTH_LONG
+                    ).show()
+                }
+            }
+        }
+    }
+
     val dialog = AlertDialog.Builder(this)
         .setTitle(titleText)
         .setMessage(messageText)
         .setCancelable(true)
         .setPositiveButton("Mein VIP-Kino jetzt starten") { _, _ ->
-            activityScope.launch {
-                try {
-                    if (magic.kind == "club_card") {
-                        authClient.redeemClubCard(
-                            rawCardInput = "TPCARD1:${magic.id}.${magic.secret}",
-                            serverUrl = effectiveOrigin
-                        )
-                    } else {
-                        authClient.redeemWelcomeInvite(
-                            inviteId = magic.id,
-                            code16 = magic.secret,
-                            serverUrl = effectiveOrigin
-                        )
-                    }
-                    val targetOrigin = effectiveOrigin ?: configuredServerOrigin
-                    if (!targetOrigin.isNullOrBlank()) {
-                        val saved = ServerConfigStore.saveActiveUrl(this@showMagicLinkWelcomeConfirmDialog, targetOrigin)
-                        if (!saved.isNullOrBlank()) {
-                            configuredServerOrigin = ServerConfigStore.extractOrigin(saved)
-                        }
-                    }
-                    lanP2pDisposed = false
-                    cachedPairedKeyringState = true
-                    cachedVipState = true
-                    refreshStatusBarPills()
-                    evaluateJsOnTrustedOrigin(
-                        "if(typeof window.__tpOnNativePaired==='function'){window.__tpOnNativePaired();}"
-                    )
-                    hidePairingOverlay()
-                    Toast.makeText(
-                        this@showMagicLinkWelcomeConfirmDialog,
-                        "★ VIP-Kino erfolgreich aktiviert!",
-                        Toast.LENGTH_LONG
-                    ).show()
-                    val finalOrigin = configuredServerOrigin ?: targetOrigin
-                    if (!finalOrigin.isNullOrBlank()) {
-                        showInitialCatalogSyncOverlay(serverOrigin = finalOrigin, offerTdlibAfterSync = true)
-                    } else {
-                        reloadOrLoadActiveUrl()
-                    }
-                } catch (ce: kotlinx.coroutines.CancellationException) {
-                    throw ce
-                } catch (err: Exception) {
-                    val translated = TeleportErrorTranslator.translateThrowable(
-                        throwable = err,
-                        fallbackBotUsername = authClient.getCachedBotUsername()
-                    )
-                    val handled = handleOnboardingTranslatedError(
-                        translated = translated,
-                        preferredOrigin = effectiveOrigin
-                    )
-                    if (!handled) {
-                        Toast.makeText(
-                            this@showMagicLinkWelcomeConfirmDialog,
-                            translated.userMessage,
-                            Toast.LENGTH_LONG
-                        ).show()
-                    }
-                }
-            }
+            startMagicRedeem(allowReplaceExistingAccount = false)
         }
         .setNegativeButton("Abbrechen", null)
         .create()
@@ -1455,6 +1497,66 @@ internal fun MainActivity.showNativeInviteCodeDialog(preferredOrigin: String? = 
         addView(input)
         addView(detectedHint)
     }
+    fun startSmartCodeRedeem(rawCode: String, allowReplaceExistingAccount: Boolean) {
+        activityScope.launch {
+            try {
+                authClient.redeemAccessCodeSmart(
+                    rawInput = rawCode,
+                    serverUrl = preferredOrigin ?: configuredServerOrigin,
+                    allowReplaceExistingAccount = allowReplaceExistingAccount
+                )
+                val magicOrigin = TeleportCryptoV2.parseMagicLinkFragment(rawCode)?.originHint
+                if (configuredServerOrigin.isNullOrBlank() && !magicOrigin.isNullOrBlank()) {
+                    val saved = ServerConfigStore.saveActiveUrl(this@showNativeInviteCodeDialog, magicOrigin)
+                    if (!saved.isNullOrBlank()) {
+                        configuredServerOrigin = ServerConfigStore.extractOrigin(saved)
+                    }
+                }
+                lanP2pDisposed = false
+                cachedPairedKeyringState = true
+                cachedVipState = true
+                refreshStatusBarPills()
+                evaluateJsOnTrustedOrigin(
+                    "if(typeof window.__tpOnNativePaired==='function'){window.__tpOnNativePaired();}"
+                )
+                hidePairingOverlay()
+                Toast.makeText(
+                    this@showNativeInviteCodeDialog,
+                    "★ VIP-Kino erfolgreich aktiviert!",
+                    Toast.LENGTH_LONG
+                ).show()
+                val activeOrigin = configuredServerOrigin ?: preferredOrigin ?: magicOrigin
+                if (!activeOrigin.isNullOrBlank()) {
+                    showInitialCatalogSyncOverlay(serverOrigin = activeOrigin, offerTdlibAfterSync = true)
+                } else {
+                    reloadOrLoadActiveUrl()
+                }
+            } catch (ce: kotlinx.coroutines.CancellationException) {
+                throw ce
+            } catch (_replaceErr: ExistingBrAccountReplaceConfirmationRequiredException) {
+                showConfirmReplaceExistingBrAccountDialog {
+                    startSmartCodeRedeem(rawCode, allowReplaceExistingAccount = true)
+                }
+            } catch (err: Exception) {
+                val translated = TeleportErrorTranslator.translateThrowable(
+                    throwable = err,
+                    fallbackBotUsername = authClient.getCachedBotUsername()
+                )
+                val handled = handleOnboardingTranslatedError(
+                    translated = translated,
+                    preferredOrigin = preferredOrigin ?: configuredServerOrigin
+                )
+                if (!handled) {
+                    Toast.makeText(
+                        this@showNativeInviteCodeDialog,
+                        translated.userMessage,
+                        Toast.LENGTH_LONG
+                    ).show()
+                }
+            }
+        }
+    }
+
     val dialog = AlertDialog.Builder(this)
         .setTitle("★ VIP-Zugang aktivieren")
         .setMessage("Füge deinen persönlichen ★ VIP-Einladungslink, deinen Zugangscode oder deine VIP-Clubkarte ein. Das Format wird automatisch erkannt und sicher im geschützten Gerätespeicher abgelegt.")
@@ -1466,56 +1568,7 @@ internal fun MainActivity.showNativeInviteCodeDialog(preferredOrigin: String? = 
                 Toast.makeText(this, "Bitte einen gültigen Einladungslink oder Zugangscode einfügen.", Toast.LENGTH_SHORT).show()
                 return@setPositiveButton
             }
-            activityScope.launch {
-                try {
-                    authClient.redeemAccessCodeSmart(
-                        rawInput = rawCode,
-                        serverUrl = preferredOrigin ?: configuredServerOrigin
-                    )
-                    val magicOrigin = TeleportCryptoV2.parseMagicLinkFragment(rawCode)?.originHint
-                    if (configuredServerOrigin.isNullOrBlank() && !magicOrigin.isNullOrBlank()) {
-                        val saved = ServerConfigStore.saveActiveUrl(this@showNativeInviteCodeDialog, magicOrigin)
-                        if (!saved.isNullOrBlank()) {
-                            configuredServerOrigin = ServerConfigStore.extractOrigin(saved)
-                        }
-                    }
-                    lanP2pDisposed = false
-                    cachedPairedKeyringState = true
-                    cachedVipState = true
-                    refreshStatusBarPills()
-                    evaluateJsOnTrustedOrigin(
-                        "if(typeof window.__tpOnNativePaired==='function'){window.__tpOnNativePaired();}"
-                    )
-                    hidePairingOverlay()
-                    Toast.makeText(
-                        this@showNativeInviteCodeDialog,
-                        "★ VIP-Kino erfolgreich aktiviert!",
-                        Toast.LENGTH_LONG
-                    ).show()
-                    val activeOrigin = configuredServerOrigin ?: preferredOrigin ?: magicOrigin
-                    if (!activeOrigin.isNullOrBlank()) {
-                        showInitialCatalogSyncOverlay(serverOrigin = activeOrigin, offerTdlibAfterSync = true)
-                    } else {
-                        reloadOrLoadActiveUrl()
-                    }
-                } catch (err: Exception) {
-                    val translated = TeleportErrorTranslator.translateThrowable(
-                        throwable = err,
-                        fallbackBotUsername = authClient.getCachedBotUsername()
-                    )
-                    val handled = handleOnboardingTranslatedError(
-                        translated = translated,
-                        preferredOrigin = preferredOrigin ?: configuredServerOrigin
-                    )
-                    if (!handled) {
-                        Toast.makeText(
-                            this@showNativeInviteCodeDialog,
-                            translated.userMessage,
-                            Toast.LENGTH_LONG
-                        ).show()
-                    }
-                }
-            }
+            startSmartCodeRedeem(rawCode, allowReplaceExistingAccount = false)
         }
         .setNeutralButton("Aus Zwischenablage", null)
         .setNegativeButton("Abbrechen") { _, _ ->

@@ -1359,11 +1359,20 @@ class VipKeysMixin:
         sw_require_tg = Adw.SwitchRow(
             title=GLib.markup_escape_text("Telegram-Pflicht bei Ersteinlösung"),
             subtitle=GLib.markup_escape_text(
-                "Standard AUS: Ohne Telegram (Abspielgerät). AN: Erzwingt gültige Telegram-Anmeldung beim ersten Einlösen."
+                "Standard AUS: Ohne Telegram (Zero-Knowledge Passwort-Login möglich). AN: Erzwingt gültige Telegram-Anmeldung beim ersten Einlösen."
             ),
         )
         sw_require_tg.set_active(False)
         grp_guard.add(sw_require_tg)
+
+        sw_card_trusted = Adw.SwitchRow(
+            title=GLib.markup_escape_text("Zweitgerät-Kopplung erlauben (Trusted-Tier)"),
+            subtitle=GLib.markup_escape_text(
+                "Standard AUS (Abspielgerät/Leaf). AN: Karteninhaber erhält einen Konto-PSK und darf eigene Zweitgeräte (z. B. TV) per 6-Ziffern-Live-Code koppeln. Nur für vertraute Personen aktivieren."
+            ),
+        )
+        sw_card_trusted.set_active(False)
+        grp_guard.add(sw_card_trusted)
 
         exp_days_row = Adw.SpinRow.new_with_range(0, 3650, 1)
         exp_days_row.set_title(GLib.markup_escape_text("Ablauf nach Tagen (0 = unbegrenzt)"))
@@ -1460,20 +1469,28 @@ class VipKeysMixin:
                     binding_pill.set_text("Telegram-Pflicht")
                     binding_pill.add_css_class("tp-pill-waiting")
                 else:
+                    is_trusted_card = bool(sw_card_trusted.get_active())
                     binding_row.set_title(
-                        GLib.markup_escape_text("Bindung: Ohne Telegram (Abspielgerät / Browser-Konto)")
+                        GLib.markup_escape_text(
+                            "Bindung: Ohne Telegram (Trusted · Zweitgeräte koppelbar)"
+                            if is_trusted_card
+                            else "Bindung: Ohne Telegram (Abspielgerät / Browser-Konto)"
+                        )
                     )
                     binding_row.set_subtitle(
                         GLib.markup_escape_text(
-                            "Freunde können die Clubkarte direkt ohne Telegram-Konto einlösen (Abspielgerät; für Zweitgeräte eine Trusted-Einladung nutzen)."
+                            "Freunde können diese Clubkarte ohne Telegram einlösen, Passwort-Login setzen und Zweitgeräte (z. B. TV) per 6-Ziffern-Code koppeln."
+                            if is_trusted_card
+                            else "Freunde können die Clubkarte direkt ohne Telegram-Konto einlösen (Abspielgerät; Passwort-Login im Browser verfügbar)."
                         )
                     )
-                    binding_pill.set_text("Ohne Telegram")
-                    binding_pill.add_css_class("tp-pill-vip")
+                    binding_pill.set_text("Trusted" if is_trusted_card else "Ohne Telegram")
+                    binding_pill.add_css_class("tp-pill-active" if is_trusted_card else "tp-pill-vip")
                 status_lbl.set_text("")
 
         tg_id_row.connect("changed", _update_binding_preview)
         sw_require_tg.connect("notify::active", _update_binding_preview)
+        sw_card_trusted.connect("notify::active", _update_binding_preview)
         _update_binding_preview()
 
         def _on_submit(_w: Gtk.Widget) -> None:
@@ -1492,6 +1509,7 @@ class VipKeysMixin:
             exp_days = max(0, min(3650, int(round(exp_days_row.get_value()))))
             max_claims = max(0, min(1000, int(round(max_claims_row.get_value()))))
             require_tg = (not tg_val) and bool(sw_require_tg.get_active())
+            card_tier = "trusted" if bool(sw_card_trusted.get_active()) else "leaf"
             if (not tg_val) and require_tg and max_claims >= 2:
                 status_lbl.set_markup(
                     f"<span color='#e05d5d'>{GLib.markup_escape_text('Ungültige Kombination: Ungebundene Clubkarte mit Telegram-Pflicht und ≥2 Geräten wird vom Server immer abgelehnt (403). Bitte Telegram-ID angeben, Max. Einlösungen auf 1 setzen oder Telegram-Pflicht deaktivieren.')}</span>"
@@ -1507,7 +1525,7 @@ class VipKeysMixin:
                     "--worker-url", worker_url,
                     "--vault-dir", vault_dir,
                     "--name", name,
-                    "--tier", "leaf",
+                    "--tier", card_tier,
                     "--out", out_html,
                 ]
                 if tg_val:
@@ -1544,12 +1562,13 @@ class VipKeysMixin:
                     qr_fragment_url = str(parsed.get("qr_fragment_url") or "")
                 except Exception:
                     pass
+                tier_label = "Trusted · Zweitgeräte koppelbar" if card_tier == "trusted" else "Abspielgerät/Leaf"
                 if tg_val:
-                    bind_note = f"fest an Telegram-ID {tg_val} gebunden"
+                    bind_note = f"fest an Telegram-ID {tg_val} gebunden · {tier_label}"
                 elif require_tg:
-                    bind_note = "ungebunden · Telegram-Pflicht bei Ersteinlösung"
+                    bind_note = f"ungebunden · Telegram-Pflicht bei Ersteinlösung · {tier_label}"
                 else:
-                    bind_note = "ungebunden"
+                    bind_note = f"ungebunden · {tier_label}"
                 GLib.idle_add(self._open_file_in_browser, html_file)
                 GLib.idle_add(
                     self._present_club_card_created_dialog,
@@ -1903,13 +1922,17 @@ class VipKeysMixin:
     def _on_vip_prune_local_stores(self, _btn: Optional[Gtk.Button] = None) -> None:
         repo_dir = self.repo_dir_row.get_text().strip()
         vault_dir = self.vault_dir_row.get_text().strip()
+        worker_url = self.worker_url_row.get_text().strip().rstrip("/") if hasattr(self, "worker_url_row") else ""
 
         def task() -> Tuple[bool, str]:
+            argv = [
+                "npx", "tsx", "scripts/admin-ops.ts", "prune-expired-local",
+                "--vault-dir", vault_dir,
+            ]
+            if worker_url.startswith("http"):
+                argv.extend(["--worker-url", worker_url])
             rc, out = self._exec_sync_host(
-                [
-                    "npx", "tsx", "scripts/admin-ops.ts", "prune-expired-local",
-                    "--vault-dir", vault_dir,
-                ],
+                argv,
                 repo_dir,
                 log_output=False,
             )
@@ -1923,6 +1946,7 @@ class VipKeysMixin:
             p_inv = int(parsed.get("pruned_vip_invites_meta") or 0)
             p_cards = int(parsed.get("pruned_club_cards") or 0)
             p_psks = int(parsed.get("pruned_pending_psks") or 0)
+            synced_psks = int(parsed.get("synced_pending_psks") or 0)
             stale_html = parsed.get("stale_club_card_html_files") or []
             total_pruned = p_inv + p_cards + p_psks
             summary = (
@@ -1930,6 +1954,8 @@ class VipKeysMixin:
                 if total_pruned > 0
                 else "Alles sauber — keine abgelaufenen lokalen Einträge gefunden."
             )
+            if synced_psks > 0:
+                summary = f"{synced_psks} PSK(s) vom Worker übernommen. " + summary
             if isinstance(stale_html, list) and len(stale_html) > 0:
                 summary += f" Hinweis: {len(stale_html)} temporäre Clubkarten-HTML-Datei(en) noch im Tresor-Ordner!"
             return True, summary

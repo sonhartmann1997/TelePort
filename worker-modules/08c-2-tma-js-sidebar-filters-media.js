@@ -3360,7 +3360,8 @@
         }
         const isAuth = Boolean(state.isAuthenticated && state.authUser);
         const u = state.authUser || {};
-        const canCreateOrUpdateAccount = Boolean(state.hasInitData || (isAuth && u.hasPasswordAccount));
+        const isBrPasswordCapable = Boolean(isAuth && u.isV1Session && !u.isGuestPass && !u.telegramId);
+        const canCreateOrUpdateAccount = Boolean(state.hasInitData || (isAuth && (u.hasPasswordAccount || isBrPasswordCapable)));
         const activeTab = state.loginModalTab || "telegram";
         const passMode = (canCreateOrUpdateAccount && state.accountPasswordMode === "create") ? "create" : "login";
         const isSecOpen = Boolean(state.accountSecurityOpen);
@@ -3469,7 +3470,7 @@
             '<div class="tp-acc-profile-id">' +
               '<span class="tp-acc-avatar" aria-hidden="true">' + uiIcoClient("check", "ui-ico-sm") + '</span>' +
               '<div class="tp-acc-profile-text">' +
-                '<div class="tp-acc-profile-name">' + (u.tgUsername ? ('@' + esc(u.tgUsername)) : ('ID ' + esc(u.telegramId))) + '</div>' +
+                '<div class="tp-acc-profile-name">' + (u.tgUsername ? ('@' + esc(u.tgUsername)) : (u.customUsername ? esc(u.customUsername) : (u.telegramId ? ('ID ' + esc(u.telegramId)) : 'TelePort-Konto'))) + '</div>' +
                 '<div class="tp-acc-profile-meta">' + esc(roleLine) + '</div>' +
               '</div>' +
             '</div>' +
@@ -3502,10 +3503,11 @@
             '<button type="button" class="btn ui-inline" onclick="openTeleportV1FromAccountModalClient(\\'devices\\')">' + uiIcoClient("shield", "ui-ico-sm") + '<span>Meine Geräte</span></button>' +
           '</div>';
 
-          // Einheitlicher Bereich: Zugangsdaten (Username & Passwort) + 2FA in einem Drawer
+          // Einheitlicher Bereich: Zugangsdaten (Username & Passwort) + 2FA (nur Telegram-Konten) in einem Drawer
+          const isTelegramFreeBr = Boolean(u.isV1Session && !u.telegramId);
           bodyHtml += '<details id="tpAccSecDrawer" class="tp-acc-drawer" ontoggle="onToggleAccountDrawerClient(\\'sec\\',this)"' + (isSecOpen ? ' open' : '') + '>' +
             '<summary class="tp-acc-drawer-summary">' +
-              '<span class="ui-inline">' + uiIcoClient("lock", "ui-ico-sm") + '<span>Passwort-Login &amp; 2FA</span></span>' +
+              '<span class="ui-inline">' + uiIcoClient("lock", "ui-ico-sm") + '<span>' + (isTelegramFreeBr ? 'Passwort-Login (Zero-Knowledge)' : 'Passwort-Login &amp; 2FA') + '</span></span>' +
               '<span class="tp-acc-drawer-summary-meta">' +
                 '<span>' + (u.totpEnabled ? '2FA aktiv' : (u.hasPasswordAccount ? 'Aktiv' : 'Einrichten')) + '</span>' +
                 '<span class="tp-acc-drawer-chevron" aria-hidden="true">▾</span>' +
@@ -3514,7 +3516,9 @@
             '<div class="tp-acc-drawer-body">' +
               '<div class="tp-acc-field-group">' +
                 '<div class="tp-acc-card-title" style="font-size:13px">' + (u.hasPasswordAccount ? 'Username &amp; Passwort ändern' : 'Passwort-Zugang einrichten') + '</div>' +
-                '<p class="tp-acc-card-desc">Für direkten Login im Browser oder am TV ohne Telegram auf dem Zweitgerät.</p>' +
+                '<p class="tp-acc-card-desc">' + (isTelegramFreeBr
+                  ? 'Verschlüsselt deine Film-Schlüssel lokal im Browser — Passwort und Schlüssel verlassen dein Gerät nie im Klartext.'
+                  : 'Für direkten Login im Browser oder am TV ohne Telegram auf dem Zweitgerät.') + '</p>' +
                 '<input id="setAccUsernameInp" class="tma-input tp-acc-input" autocomplete="username" value="' + esc(u.customUsername || u.tgUsername || '') + '" placeholder="Username (3–32 Zeichen)" onkeydown="if(!event.isComposing&&event.keyCode!==229&&event.key===\\'Enter\\'){event.preventDefault();event.stopPropagation();const p=document.getElementById(\\'setAccPasswordInp\\');if(p&&!p.value){if(typeof shouldUseAutoSpatialFocusClient===\\'function\\'&&shouldUseAutoSpatialFocusClient()&&typeof jumpSpatialFocus===\\'function\\')jumpSpatialFocus(p,false);p.focus();}else submitSaveAccountCredentials(document.getElementById(\\'saveAccCredsBtn\\'));}" />' +
                 '<div class="tp-acc-pwd-row">' +
                   '<input id="setAccPasswordInp" class="tma-input tp-acc-input" type="password" autocomplete="new-password" placeholder="Neues Passwort (mind. 6 Zeichen)" onkeydown="if(!event.isComposing&&event.keyCode!==229&&event.key===\\'Enter\\'){event.preventDefault();event.stopPropagation();submitSaveAccountCredentials(document.getElementById(\\'saveAccCredsBtn\\'));}" />' +
@@ -3523,26 +3527,28 @@
                 '<button type="button" id="saveAccCredsBtn" class="btn blue ui-inline tp-acc-primary-cta" onclick="submitSaveAccountCredentials(this)">' + uiIcoClient("save", "ui-ico-sm") + '<span>Zugangsdaten speichern</span></button>' +
                 '<div id="setAccFeedback" class="tp-acc-feedback" style="color:#fbbf24"></div>' +
               '</div>' +
-              '<div class="tp-acc-divider"></div>' +
-              '<div class="tp-acc-field-group">' +
-                '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px">' +
-                  '<span class="tp-acc-card-title" style="font-size:13px">Zwei-Faktor-Schutz (2FA)</span>' +
-                  '<span class="tp-acc-card-desc" style="color:' + (u.totpEnabled ? '#34d399' : 'var(--muted)') + ';font-weight:700">' + (u.totpEnabled ? 'Aktiv' : 'Optional') + '</span>' +
-                '</div>' +
-                '<p class="tp-acc-card-desc">Zusätzlicher 6-stelliger Code per Authenticator-App.</p>' +
-                (u.totpEnabled ? (
-                  '<div class="tp-acc-pwd-row">' +
-                    '<input id="disable2faCodeInp" class="tma-input tp-acc-input" autocomplete="one-time-code" placeholder="6-stelliger 2FA-Code" maxlength="6" inputmode="numeric" onkeydown="if(!event.isComposing&&event.keyCode!==229&&event.key===\\'Enter\\'){event.preventDefault();event.stopPropagation();disable2faProtection(document.getElementById(\\'disable2faBtn\\'));}" />' +
-                    '<button type="button" id="disable2faBtn" class="btn danger ui-inline" style="min-height:42px;flex-shrink:0" onclick="disable2faProtection(this)">' + uiIcoClient("unlock", "ui-ico-xs") + '<span>Aus</span></button>' +
-                  '</div>'
-                ) : (
-                  '<div>' +
-                    '<button type="button" id="start2faSetupBtn" class="btn ui-inline tp-acc-alt-row" style="justify-content:center" onclick="start2faQrSetup(this)">' + uiIcoClient("phone", "ui-ico-sm") + '<span>2FA per QR-Code einrichten</span></button>' +
-                    '<div id="totpSetupMount" style="margin-top:8px"></div>' +
-                  '</div>'
-                )) +
-                '<div id="totpFeedback" class="tp-acc-feedback" style="color:#fbbf24"></div>' +
-              '</div>' +
+              (isTelegramFreeBr ? '' : (
+                '<div class="tp-acc-divider"></div>' +
+                '<div class="tp-acc-field-group">' +
+                  '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px">' +
+                    '<span class="tp-acc-card-title" style="font-size:13px">Zwei-Faktor-Schutz (2FA)</span>' +
+                    '<span class="tp-acc-card-desc" style="color:' + (u.totpEnabled ? '#34d399' : 'var(--muted)') + ';font-weight:700">' + (u.totpEnabled ? 'Aktiv' : 'Optional') + '</span>' +
+                  '</div>' +
+                  '<p class="tp-acc-card-desc">Zusätzlicher 6-stelliger Code per Authenticator-App.</p>' +
+                  (u.totpEnabled ? (
+                    '<div class="tp-acc-pwd-row">' +
+                      '<input id="disable2faCodeInp" class="tma-input tp-acc-input" autocomplete="one-time-code" placeholder="6-stelliger 2FA-Code" maxlength="6" inputmode="numeric" onkeydown="if(!event.isComposing&&event.keyCode!==229&&event.key===\\'Enter\\'){event.preventDefault();event.stopPropagation();disable2faProtection(document.getElementById(\\'disable2faBtn\\'));}" />' +
+                      '<button type="button" id="disable2faBtn" class="btn danger ui-inline" style="min-height:42px;flex-shrink:0" onclick="disable2faProtection(this)">' + uiIcoClient("unlock", "ui-ico-xs") + '<span>Aus</span></button>' +
+                    '</div>'
+                  ) : (
+                    '<div>' +
+                      '<button type="button" id="start2faSetupBtn" class="btn ui-inline tp-acc-alt-row" style="justify-content:center" onclick="start2faQrSetup(this)">' + uiIcoClient("phone", "ui-ico-sm") + '<span>2FA per QR-Code einrichten</span></button>' +
+                      '<div id="totpSetupMount" style="margin-top:8px"></div>' +
+                    '</div>'
+                  )) +
+                  '<div id="totpFeedback" class="tp-acc-feedback" style="color:#fbbf24"></div>' +
+                '</div>'
+              )) +
             '</div>' +
           '</details>';
 

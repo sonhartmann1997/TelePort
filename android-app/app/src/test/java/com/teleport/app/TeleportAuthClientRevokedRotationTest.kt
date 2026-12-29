@@ -261,4 +261,170 @@ class TeleportAuthClientRevokedRotationTest {
         assertEquals(246810, IsolatedAndroidTestRuntime.invokeUnwrapping(snap, getCustomApiId))
         assertEquals("0123456789abcdef0123456789abcdef", IsolatedAndroidTestRuntime.invokeUnwrapping(snap, getCustomApiHash))
     }
+
+    private fun invokeGuardedAutoRotateHelper(
+        cl: ClassLoader,
+        companion: Any,
+        hasActiveBr: Boolean,
+        existingUserHash: String,
+        allowReplace: Boolean,
+        rotateFn: () -> Unit,
+        executeAttempt: (Int) -> Any
+    ): Any {
+        val helperMethod = IsolatedAndroidTestRuntime.findMethod(
+            companion.javaClass,
+            "executeWithDeviceRevokedAutoRotation",
+            6
+        )
+        val hasBrFn: () -> Boolean = { hasActiveBr }
+        val uhFn: () -> String = { existingUserHash }
+        val rotateAdapter: suspend () -> Unit = { rotateFn() }
+        val execAdapter: suspend (Int) -> Any = { attempt -> executeAttempt(attempt) }
+        var resumed: Any? = null
+        var resumedErr: Throwable? = null
+        val cont = object : Continuation<Any?> {
+            override val context: CoroutineContext = EmptyCoroutineContext
+            override fun resumeWith(result: Result<Any?>) {
+                result.fold(
+                    onSuccess = { resumed = it },
+                    onFailure = { resumedErr = it }
+                )
+            }
+        }
+        val ret = IsolatedAndroidTestRuntime.invokeUnwrapping(
+            companion,
+            helperMethod,
+            hasBrFn,
+            uhFn,
+            allowReplace,
+            rotateAdapter,
+            execAdapter,
+            cont
+        )
+        resumedErr?.let { throw it }
+        return (if (ret === COROUTINE_SUSPENDED) resumed else ret)!!
+    }
+
+    @Test
+    fun deviceIdConflict_protectsActiveLocalBrAccountUntilUserConfirms() {
+        val (cl, authClass, companion) = loadAuthHarness()
+        val apiRespClass = cl.loadClass("com.teleport.app.TeleportAuthClient\$ApiResponse")
+        val jsonClass = cl.loadClass("org.json.JSONObject")
+        val ctor = apiRespClass.constructors.first {
+            !Modifier.isPrivate(it.modifiers) &&
+                it.parameterCount == 3 &&
+                it.parameterTypes[0] == Int::class.javaPrimitiveType &&
+                it.parameterTypes[1] == String::class.java &&
+                it.parameterTypes[2] == jsonClass
+        }
+
+        // Unused private helper isDeviceIdConflictResponse must be removed
+        assertFalse(
+            "Unused isDeviceIdConflictResponse must be removed from TeleportAuthClient",
+            authClass.declaredMethods.any { it.name == "isDeviceIdConflictResponse" }
+        )
+
+        // 1. Active br_ account + allowReplace=false -> throws confirmation exception, 0 rotations!
+        var rotationsBlocked = 0
+        var callsBlocked = 0
+        var caughtConfirmation = false
+        try {
+            invokeGuardedAutoRotateHelper(
+                cl = cl,
+                companion = companion,
+                hasActiveBr = true,
+                existingUserHash = "br_existing_working_01",
+                allowReplace = false,
+                rotateFn = { rotationsBlocked++ },
+                executeAttempt = {
+                    callsBlocked++
+                    val body = """{"ok":false,"error":"DEVICE_ID_CONFLICT"}"""
+                    ctor.newInstance(409, body, newFakeJsonObject(cl, body))
+                }
+            )
+        } catch (err: Throwable) {
+            assertEquals(
+                "com.teleport.app.ExistingBrAccountReplaceConfirmationRequiredException",
+                err.javaClass.name
+            )
+            caughtConfirmation = true
+        }
+        assertTrue("409 DEVICE_ID_CONFLICT with active br_ account must require user confirmation", caughtConfirmation)
+        assertEquals(0, rotationsBlocked)
+        assertEquals(1, callsBlocked)
+
+        // 2. Active br_ account + allowReplace=true (after user confirmation) -> rotates once & succeeds!
+        var rotationsConfirmed = 0
+        var callsConfirmed = 0
+        val confirmedResp = invokeGuardedAutoRotateHelper(
+            cl = cl,
+            companion = companion,
+            hasActiveBr = true,
+            existingUserHash = "br_existing_working_01",
+            allowReplace = true,
+            rotateFn = { rotationsConfirmed++ },
+            executeAttempt = { attempt ->
+                callsConfirmed++
+                if (attempt == 0) {
+                    val body = """{"ok":false,"error":"DEVICE_ID_CONFLICT"}"""
+                    ctor.newInstance(409, body, newFakeJsonObject(cl, body))
+                } else {
+                    val body = """{"ok":true,"status":"claimed_lock"}"""
+                    ctor.newInstance(200, body, newFakeJsonObject(cl, body))
+                }
+            }
+        )
+        val isSuccessful = IsolatedAndroidTestRuntime.findMethod(apiRespClass, "isSuccessful", 0)
+        assertTrue(IsolatedAndroidTestRuntime.invokeUnwrapping(confirmedResp, isSuccessful) as Boolean)
+        assertEquals(1, rotationsConfirmed)
+        assertEquals(2, callsConfirmed)
+    }
+
+    @Test
+    fun hasActiveLocalBrAccountWithLiveKeys_detectsBrAccountAndClearsAfterRotation() {
+        val cl = IsolatedAndroidTestRuntime.newIsolatedClassLoader()
+        val vaultClass = cl.loadClass("com.teleport.app.TeleportKeystoreVault")
+        val vault = vaultClass.getConstructor(Context::class.java).newInstance(fakeContext)
+
+        val hasActiveBr = IsolatedAndroidTestRuntime.findMethod(vaultClass, "hasActiveLocalBrAccountWithLiveKeys", 0)
+        val saveApproved = IsolatedAndroidTestRuntime.findMethod(vaultClass, "saveApprovedPairingMaterial", 7)
+        val rotateOnly = IsolatedAndroidTestRuntime.findMethod(vaultClass, "rotateDeviceIdentityOnly", 0)
+
+        assertFalse(IsolatedAndroidTestRuntime.invokeUnwrapping(vault, hasActiveBr) as Boolean)
+
+        val appKeys = mapOf(1 to ByteArray(32) { 0x11 })
+        val userPrivKey = ByteArray(32) { 0x22 }
+
+        // Telegram-bound account (non-br_) with live key -> false
+        IsolatedAndroidTestRuntime.invokeUnwrapping(
+            vault,
+            saveApproved,
+            "tg_user_hash_01",
+            "tp1s.tg_tok",
+            1,
+            appKeys,
+            userPrivKey,
+            null,
+            null
+        )
+        assertFalse(IsolatedAndroidTestRuntime.invokeUnwrapping(vault, hasActiveBr) as Boolean)
+
+        // Active br_ account with live key -> true
+        IsolatedAndroidTestRuntime.invokeUnwrapping(
+            vault,
+            saveApproved,
+            "br_abcdef0123456789abcdef01",
+            "tp1s.br_tok",
+            1,
+            appKeys,
+            userPrivKey,
+            null,
+            null
+        )
+        assertTrue(IsolatedAndroidTestRuntime.invokeUnwrapping(vault, hasActiveBr) as Boolean)
+
+        // After rotation, live keys & userHash are cleared -> false
+        IsolatedAndroidTestRuntime.invokeUnwrapping(vault, rotateOnly)
+        assertFalse(IsolatedAndroidTestRuntime.invokeUnwrapping(vault, hasActiveBr) as Boolean)
+    }
 }

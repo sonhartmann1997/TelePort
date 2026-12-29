@@ -446,31 +446,70 @@ async function handleTeleportK2AdminRequest(request, url, env, rawDb, method, pa
     });
   }
 
-  // 2. GET /api/v1/admin/welcome-invites
+  // 2. GET /api/v1/admin/welcome-invites (with keyset pagination: limit, before_created_at_ms, before_invite_id)
   if (method === "GET" && pathname === "/api/v1/admin/welcome-invites") {
     if (typeof tpV14EnsureAdditiveSchema === "function") {
       await tpV14EnsureAdditiveSchema(rawDb);
     }
     const statusFilter = String(url.searchParams.get("status") || "all").trim().toLowerCase();
     const validStatuses = new Set(["pending", "claimed_lock", "completed", "revoked", "burned"]);
+    const rawLimit = Number(url.searchParams.get("limit") || 200);
+    const pageLimit = Number.isFinite(rawLimit) && rawLimit >= 1 ? Math.min(500, Math.floor(rawLimit)) : 200;
+    const rawBeforeTs = url.searchParams.get("before_created_at_ms");
+    const beforeCreatedAtMs =
+      rawBeforeTs !== null && rawBeforeTs !== "" && Number.isFinite(Number(rawBeforeTs))
+        ? Math.floor(Number(rawBeforeTs))
+        : null;
+    const beforeInviteId = String(url.searchParams.get("before_invite_id") || "").trim();
+    const hasCursor = beforeCreatedAtMs !== null && beforeCreatedAtMs > 0;
+    const fetchLimit = pageLimit + 1;
+
+    const whereClauses = [];
+    const bindVals = [];
+    let paramIdx = 1;
+    if (validStatuses.has(statusFilter)) {
+      whereClauses.push(`status = ?${paramIdx++}`);
+      bindVals.push(statusFilter);
+    }
+    if (hasCursor) {
+      if (beforeInviteId) {
+        whereClauses.push(
+          `(created_at_ms < ?${paramIdx} OR (created_at_ms = ?${paramIdx} AND invite_id < ?${paramIdx + 1}))`
+        );
+        bindVals.push(beforeCreatedAtMs, beforeInviteId);
+        paramIdx += 2;
+      } else {
+        whereClauses.push(`created_at_ms < ?${paramIdx++}`);
+        bindVals.push(beforeCreatedAtMs);
+      }
+    }
+    const whereSql = whereClauses.length > 0 ? ` WHERE ${whereClauses.join(" AND ")}` : "";
+    const limitParam = `?${paramIdx}`;
+    bindVals.push(fetchLimit);
+
     if (typeof countD1Subrequest === "function") countD1Subrequest();
-    const res = validStatuses.has(statusFilter)
-      ? await rawDb
-          .prepare(
-            "SELECT invite_id, role, device_tier, label_hint_enc, target_user_hash, strict_target, claimed_by_device_id, claim_lock_until_ms, failed_attempts, expires_at_ms, created_at_ms, status FROM welcome_envelopes WHERE status = ?1 ORDER BY created_at_ms DESC LIMIT 200"
-          )
-          .bind(statusFilter)
-          .all()
-      : await rawDb
-          .prepare(
-            "SELECT invite_id, role, device_tier, label_hint_enc, target_user_hash, strict_target, claimed_by_device_id, claim_lock_until_ms, failed_attempts, expires_at_ms, created_at_ms, status FROM welcome_envelopes ORDER BY created_at_ms DESC LIMIT 200"
-          )
-          .all();
+    const res = await rawDb
+      .prepare(
+        `SELECT invite_id, role, device_tier, label_hint_enc, target_user_hash, strict_target, claimed_by_device_id, claim_lock_until_ms, failed_attempts, expires_at_ms, created_at_ms, status FROM welcome_envelopes${whereSql} ORDER BY created_at_ms DESC, invite_id DESC LIMIT ${limitParam}`
+      )
+      .bind(...bindVals)
+      .all();
+    const allRows = Array.isArray(res?.results) ? res.results : [];
+    const hasMore = allRows.length > pageLimit;
+    const pageRows = hasMore ? allRows.slice(0, pageLimit) : allRows;
+    const lastRow = pageRows.length > 0 ? pageRows[pageRows.length - 1] : null;
+    const nextCursor =
+      hasMore && lastRow
+        ? {
+            before_created_at_ms: Number(lastRow.created_at_ms || 0),
+            before_invite_id: String(lastRow.invite_id || ""),
+          }
+        : null;
     return tpV1JsonResponse(
       request,
       url,
       env,
-      { ok: true, invites: Array.isArray(res?.results) ? res.results : [] },
+      { ok: true, invites: pageRows, has_more: hasMore, next_cursor: nextCursor },
       200,
       { "Cache-Control": "private, no-store" }
     );
@@ -979,6 +1018,10 @@ async function handleTeleportK2AdminRequest(request, url, env, rawDb, method, pa
       (typeof rawReqTg === "string" && ["1", "true", "yes"].includes(rawReqTg.trim().toLowerCase()))
         ? 1
         : 0;
+    const rawPairedCardId = String(body?.paired_card_id || "").trim();
+    if (rawPairedCardId && (!TP_K2_CARD_ID_RE.test(rawPairedCardId) || rawPairedCardId === cardId)) {
+      return tpV1JsonResponse(request, url, env, { ok: false, error: "INVALID_PAIRED_CARD_ID" }, 400);
+    }
     const targetRole = deviceTierRaw === "trusted" ? "trusted" : "member";
     if (typeof countD1Subrequest === "function") countD1Subrequest();
     const existingCardUser = await rawDb
@@ -988,29 +1031,40 @@ async function handleTeleportK2AdminRequest(request, url, env, rawDb, method, pa
     if (existingCardUser && String(existingCardUser.status || "") === "revoked") {
       return tpV1JsonResponse(request, url, env, { ok: false, error: "USER_REVOKED" }, 403);
     }
+    const createCardStmts = [
+      rawDb
+        .prepare(
+          "INSERT INTO allowed_users (user_hash, role, status, is_vip, created_at, updated_at) VALUES (?1, ?2, 'active', 1, ?3, ?3) ON CONFLICT(user_hash) DO UPDATE SET status = CASE WHEN allowed_users.status = 'revoked' THEN 'revoked' WHEN allowed_users.status = 'shadow_quarantine' THEN 'shadow_quarantine' ELSE 'active' END, is_vip = CASE WHEN allowed_users.status IN ('revoked', 'shadow_quarantine') THEN 0 ELSE 1 END, updated_at = excluded.updated_at"
+        )
+        .bind(userHash, targetRole, now),
+      rawDb
+        .prepare(
+          "INSERT INTO club_cards (card_id, user_hash, claim_token_hash_b64u, envelope_b64u, device_tier, paired_card_id, failed_attempts, status, created_at_ms, last_used_at_ms, expires_at_ms, max_claims, claims_count, require_telegram) SELECT ?1, ?2, ?3, ?4, ?5, ?6, 0, 'active', ?7, 0, ?8, ?9, 0, ?10 WHERE EXISTS (SELECT 1 FROM allowed_users WHERE user_hash = ?2 AND status != 'revoked')"
+        )
+        .bind(
+          cardId,
+          userHash,
+          claimTokenHash,
+          envelopeB64u,
+          deviceTierRaw,
+          rawPairedCardId,
+          now,
+          expiresAtMs,
+          maxClaims,
+          requireTelegramInt
+        ),
+    ];
+    if (rawPairedCardId) {
+      createCardStmts.push(
+        rawDb
+          .prepare(
+            "UPDATE club_cards SET paired_card_id = ?1 WHERE card_id = ?2 AND user_hash = ?3 AND COALESCE(paired_card_id, '') = ''"
+          )
+          .bind(cardId, rawPairedCardId, userHash)
+      );
+    }
     try {
-      const cardCreateRes = await tpV1RunD1BatchWithRetry(rawDb, [
-        rawDb
-          .prepare(
-            "INSERT INTO allowed_users (user_hash, role, status, is_vip, created_at, updated_at) VALUES (?1, ?2, 'active', 1, ?3, ?3) ON CONFLICT(user_hash) DO UPDATE SET status = CASE WHEN allowed_users.status = 'revoked' THEN 'revoked' WHEN allowed_users.status = 'shadow_quarantine' THEN 'shadow_quarantine' ELSE 'active' END, is_vip = CASE WHEN allowed_users.status IN ('revoked', 'shadow_quarantine') THEN 0 ELSE 1 END, updated_at = excluded.updated_at"
-          )
-          .bind(userHash, targetRole, now),
-        rawDb
-          .prepare(
-            "INSERT INTO club_cards (card_id, user_hash, claim_token_hash_b64u, envelope_b64u, device_tier, failed_attempts, status, created_at_ms, last_used_at_ms, expires_at_ms, max_claims, claims_count, require_telegram) SELECT ?1, ?2, ?3, ?4, ?5, 0, 'active', ?6, 0, ?7, ?8, 0, ?9 WHERE EXISTS (SELECT 1 FROM allowed_users WHERE user_hash = ?2 AND status != 'revoked')"
-          )
-          .bind(
-            cardId,
-            userHash,
-            claimTokenHash,
-            envelopeB64u,
-            deviceTierRaw,
-            now,
-            expiresAtMs,
-            maxClaims,
-            requireTelegramInt
-          ),
-      ]);
+      const cardCreateRes = await tpV1RunD1BatchWithRetry(rawDb, createCardStmts);
       if (Number(cardCreateRes?.[1]?.meta?.changes ?? 0) !== 1) {
         return tpV1JsonResponse(request, url, env, { ok: false, error: "USER_REVOKED" }, 403);
       }
@@ -1027,6 +1081,7 @@ async function handleTeleportK2AdminRequest(request, url, env, rawDb, method, pa
     return tpV1JsonResponse(request, url, env, {
       ok: true,
       card_id: cardId,
+      paired_card_id: rawPairedCardId,
       user_hash: userHash,
       device_tier: deviceTierRaw,
       status: "active",
@@ -1048,16 +1103,44 @@ async function handleTeleportK2AdminRequest(request, url, env, rawDb, method, pa
     if (!TP_K2_CARD_ID_RE.test(cardId)) {
       return tpV1JsonResponse(request, url, env, { ok: false, error: "INVALID_CARD_ID" }, 400);
     }
-    const revRes = await d1BatchChunked(rawDb, [
-      rawDb
-        .prepare("UPDATE club_cards SET status = 'revoked', envelope_b64u = '' WHERE card_id = ?1")
-        .bind(cardId),
-    ]);
+    if (typeof countD1Subrequest === "function") countD1Subrequest();
+    const primaryRow = await rawDb
+      .prepare("SELECT card_id, user_hash, paired_card_id FROM club_cards WHERE card_id = ?1 LIMIT 1")
+      .bind(cardId)
+      .first();
+    const conventionSiblingId = cardId.endsWith("_fb") ? cardId.slice(0, -3) : `${cardId}_fb`;
+    const pairOwnerHash = String(primaryRow?.user_hash || "").trim();
+    const explicitPairedId = String(primaryRow?.paired_card_id || "").trim();
+    const revIdsSet = new Set([cardId]);
+    if (explicitPairedId) revIdsSet.add(explicitPairedId);
+
+    const revRes = pairOwnerHash
+      ? await d1BatchChunked(rawDb, [
+          rawDb
+            .prepare(
+              "UPDATE club_cards SET status = 'revoked', envelope_b64u = '' WHERE card_id = ?1 OR (user_hash = ?2 AND (card_id = ?3 OR paired_card_id = ?1 OR card_id = ?4))"
+            )
+            .bind(cardId, pairOwnerHash, explicitPairedId || "__none__", conventionSiblingId),
+        ])
+      : await d1BatchChunked(rawDb, [
+          rawDb
+            .prepare(
+              "UPDATE club_cards SET status = 'revoked', envelope_b64u = '' WHERE card_id = ?1 OR paired_card_id = ?1"
+            )
+            .bind(cardId),
+        ]);
+    const revokedChanges = Number(revRes?.[0]?.meta?.changes ?? 0);
+    if (revokedChanges > 1 && conventionSiblingId && TP_K2_CARD_ID_RE.test(conventionSiblingId)) {
+      revIdsSet.add(conventionSiblingId);
+    }
     return tpV1JsonResponse(request, url, env, {
       ok: true,
       card_id: cardId,
+      paired_card_id: explicitPairedId || (revokedChanges > 1 ? conventionSiblingId : ""),
+      revoked_card_ids: revokedChanges > 0 ? Array.from(revIdsSet) : [],
+      revoked_count: revokedChanges,
       status: "revoked",
-      revoked: Number(revRes?.[0]?.meta?.changes ?? 0) > 0,
+      revoked: revokedChanges > 0,
     });
   }
 
@@ -1118,7 +1201,7 @@ async function handleTeleportK2AdminRequest(request, url, env, rawDb, method, pa
     if (typeof countD1Subrequest === "function") countD1Subrequest();
     const res = await rawDb
       .prepare(
-        "SELECT card_id, user_hash, device_tier, failed_attempts, status, created_at_ms, last_used_at_ms, expires_at_ms, max_claims, claims_count, require_telegram FROM club_cards ORDER BY created_at_ms DESC LIMIT 200"
+        "SELECT card_id, user_hash, device_tier, paired_card_id, failed_attempts, status, created_at_ms, last_used_at_ms, expires_at_ms, max_claims, claims_count, require_telegram FROM club_cards ORDER BY created_at_ms DESC LIMIT 200"
       )
       .all();
     return tpV1JsonResponse(
@@ -1131,12 +1214,12 @@ async function handleTeleportK2AdminRequest(request, url, env, rawDb, method, pa
     );
   }
 
-  // 10. POST /api/v1/admin/users/cleanup-orphans — Remove empty br_... placeholder rows (0 active devices, 0 active club cards, non-admin, non-revoked)
+  // 10. POST /api/v1/admin/users/cleanup-orphans — Remove empty br_... placeholder rows (0 active devices, 0 active club cards, 0 password accounts, non-admin, non-revoked)
   if (method === "POST" && pathname === "/api/v1/admin/users/cleanup-orphans") {
     if (typeof countD1Subrequest === "function") countD1Subrequest();
     const candidatesRes = await rawDb
       .prepare(
-        "SELECT u.user_hash FROM allowed_users u WHERE u.user_hash LIKE 'br_%' AND u.role != 'admin' AND u.status != 'revoked' AND NOT EXISTS (SELECT 1 FROM user_devices d WHERE d.user_hash = u.user_hash AND d.revoked_at IS NULL) AND NOT EXISTS (SELECT 1 FROM club_cards c WHERE c.user_hash = u.user_hash AND c.status = 'active') LIMIT 500"
+        "SELECT u.user_hash FROM allowed_users u WHERE u.user_hash LIKE 'br_%' AND u.role != 'admin' AND u.status != 'revoked' AND NOT EXISTS (SELECT 1 FROM user_devices d WHERE d.user_hash = u.user_hash AND d.revoked_at IS NULL) AND NOT EXISTS (SELECT 1 FROM club_cards c WHERE c.user_hash = u.user_hash AND c.status = 'active') AND NOT EXISTS (SELECT 1 FROM br_password_accounts bpa WHERE bpa.user_hash = u.user_hash) LIMIT 500"
       )
       .all();
     const orphanHashes = (Array.isArray(candidatesRes?.results) ? candidatesRes.results : [])
@@ -1149,7 +1232,7 @@ async function handleTeleportK2AdminRequest(request, url, env, rawDb, method, pa
       const stmts = orphanHashes.map((uh) =>
         rawDb
           .prepare(
-            "DELETE FROM allowed_users WHERE user_hash = ?1 AND user_hash LIKE 'br_%' AND role != 'admin' AND status != 'revoked' AND NOT EXISTS (SELECT 1 FROM user_devices d WHERE d.user_hash = ?1 AND d.revoked_at IS NULL) AND NOT EXISTS (SELECT 1 FROM club_cards c WHERE c.user_hash = ?1 AND c.status = 'active')"
+            "DELETE FROM allowed_users WHERE user_hash = ?1 AND user_hash LIKE 'br_%' AND role != 'admin' AND status != 'revoked' AND NOT EXISTS (SELECT 1 FROM user_devices d WHERE d.user_hash = ?1 AND d.revoked_at IS NULL) AND NOT EXISTS (SELECT 1 FROM club_cards c WHERE c.user_hash = ?1 AND c.status = 'active') AND NOT EXISTS (SELECT 1 FROM br_password_accounts bpa WHERE bpa.user_hash = ?1)"
           )
           .bind(uh)
       );
@@ -1284,6 +1367,9 @@ async function handleTeleportK2Request(request, url, env, _ctx, method, pathname
         410
       );
     }
+    if (row.status === "burned") {
+      return tpV1JsonResponse(request, url, env, { ok: false, error: "INVITE_BURNED" }, 410);
+    }
     if (row.status === "revoked") {
       return tpV1JsonResponse(request, url, env, { ok: false, error: "INVITE_REVOKED" }, 410);
     }
@@ -1301,7 +1387,7 @@ async function handleTeleportK2Request(request, url, env, _ctx, method, pathname
       await tpV1RunD1BatchWithRetry(rawDb, [
         rawDb
           .prepare(
-            "UPDATE welcome_envelopes SET status = 'revoked', envelope_b64u = '', claim_lock_until_ms = 0 WHERE invite_id = ?1 AND status != 'completed'"
+            "UPDATE welcome_envelopes SET status = 'burned', envelope_b64u = '', claim_lock_until_ms = 0 WHERE invite_id = ?1 AND status != 'completed'"
           )
           .bind(inviteId),
       ]);
@@ -1319,7 +1405,7 @@ async function handleTeleportK2Request(request, url, env, _ctx, method, pathname
       await tpV1RunD1BatchWithRetry(rawDb, [
         rawDb
           .prepare(
-            "UPDATE welcome_envelopes SET failed_attempts = failed_attempts + 1, status = CASE WHEN failed_attempts + 1 >= ?2 THEN 'revoked' ELSE status END, envelope_b64u = CASE WHEN failed_attempts + 1 >= ?2 THEN '' ELSE envelope_b64u END, claim_lock_until_ms = CASE WHEN failed_attempts + 1 >= ?2 THEN 0 ELSE claim_lock_until_ms END WHERE invite_id = ?1 AND status IN ('pending','claimed_lock')"
+            "UPDATE welcome_envelopes SET failed_attempts = failed_attempts + 1, status = CASE WHEN failed_attempts + 1 >= ?2 THEN 'burned' ELSE status END, envelope_b64u = CASE WHEN failed_attempts + 1 >= ?2 THEN '' ELSE envelope_b64u END, claim_lock_until_ms = CASE WHEN failed_attempts + 1 >= ?2 THEN 0 ELSE claim_lock_until_ms END WHERE invite_id = ?1 AND status IN ('pending','claimed_lock')"
           )
           .bind(inviteId, TP_K2_MAX_FAILED_ATTEMPTS),
       ]);
@@ -1426,14 +1512,36 @@ async function handleTeleportK2Request(request, url, env, _ctx, method, pathname
       existingUserRow && String(existingUserRow.role || "") === "admin" ? "admin" : targetRole;
     const lockUntilMs = now + TP_K2_WELCOME_LOCK_MS;
 
-    // Enforce active device quota (consistent with V1.4 pairing/commit)
+    // Enforce active device quota + Trusted-Invite PSK conflict guard for existing accounts
     if (typeof countD1Subrequest === "function") countD1Subrequest();
     const welcomeDevQuota = await rawDb
       .prepare(
-        "SELECT COUNT(1) AS active_cnt FROM user_devices WHERE user_hash = ?1 AND revoked_at IS NULL AND device_id != ?2"
+        "SELECT COUNT(1) AS active_cnt, (SELECT COUNT(1) FROM recovery_vaults WHERE user_hash = ?1) AS has_vault, (SELECT COUNT(1) FROM user_devices WHERE user_hash = ?1 AND device_id != ?2) AS total_other_devs FROM user_devices WHERE user_hash = ?1 AND revoked_at IS NULL AND device_id != ?2"
       )
       .bind(userHash, deviceId)
       .first();
+    const isSameDeviceLockReload = row.status === "claimed_lock" && activeLockHolder === deviceId;
+    const isExistingAccountWithPsk =
+      Number(welcomeDevQuota?.total_other_devs || 0) > 0 ||
+      Number(welcomeDevQuota?.has_vault || 0) > 0;
+    if (
+      effectiveTier === "trusted" &&
+      !isSameDeviceLockReload &&
+      isExistingAccountWithPsk &&
+      (!rawTargetUh || rawTargetUh !== userHash)
+    ) {
+      return tpV1JsonResponse(
+        request,
+        url,
+        env,
+        {
+          ok: false,
+          error: "TRUSTED_INVITE_REQUIRES_LIVE_PAIRING",
+          requires_live_pairing: true,
+        },
+        409
+      );
+    }
     if (Number(welcomeDevQuota?.active_cnt || 0) >= TP_V1_MAX_ACTIVE_DEVICES) {
       return tpV1JsonResponse(
         request,
@@ -1546,7 +1654,10 @@ async function handleTeleportK2Request(request, url, env, _ctx, method, pathname
         );
       }
       const invStatus = String(claimDiag?.inv_status || "");
-      if (invStatus === "revoked" || invStatus === "burned" || Number(claimDiag?.inv_failed || 0) >= TP_K2_MAX_FAILED_ATTEMPTS) {
+      if (invStatus === "burned" || Number(claimDiag?.inv_failed || 0) >= TP_K2_MAX_FAILED_ATTEMPTS) {
+        return tpV1JsonResponse(request, url, env, { ok: false, error: "INVITE_BURNED" }, 410);
+      }
+      if (invStatus === "revoked") {
         return tpV1JsonResponse(request, url, env, { ok: false, error: "INVITE_REVOKED" }, 410);
       }
       if (invStatus === "completed") {
@@ -2666,7 +2777,7 @@ async function handleTeleportK2Request(request, url, env, _ctx, method, pathname
     if (typeof countD1Subrequest === "function") countD1Subrequest();
     const row = await rawDb
       .prepare(
-        "SELECT c.card_id, c.user_hash, c.claim_token_hash_b64u, c.envelope_b64u, c.device_tier, c.failed_attempts, c.status, c.last_used_at_ms, c.expires_at_ms, c.max_claims, c.claims_count, c.require_telegram, u.status AS user_status, u.role AS user_role FROM club_cards c LEFT JOIN allowed_users u ON u.user_hash = c.user_hash WHERE c.card_id = ?1"
+        "SELECT c.card_id, c.user_hash, c.claim_token_hash_b64u, c.envelope_b64u, c.device_tier, c.paired_card_id, c.failed_attempts, c.status, c.last_used_at_ms, c.expires_at_ms, c.max_claims, c.claims_count, c.require_telegram, u.status AS user_status, u.role AS user_role FROM club_cards c LEFT JOIN allowed_users u ON u.user_hash = c.user_hash WHERE c.card_id = ?1"
       )
       .bind(cardId)
       .first();
@@ -2689,11 +2800,14 @@ async function handleTeleportK2Request(request, url, env, _ctx, method, pathname
         410
       );
     }
+    const pairedSiblingId = String(row.paired_card_id || "").trim() || (cardId.endsWith("_fb") ? cardId.slice(0, -3) : `${cardId}_fb`);
     if (Number(row.failed_attempts || 0) >= TP_K2_MAX_FAILED_ATTEMPTS) {
       await tpV1RunD1BatchWithRetry(rawDb, [
         rawDb
-          .prepare("UPDATE club_cards SET status = 'revoked', envelope_b64u = '' WHERE card_id = ?1")
-          .bind(cardId),
+          .prepare(
+            "UPDATE club_cards SET status = 'burned', envelope_b64u = '' WHERE card_id = ?1 OR (user_hash = ?2 AND (card_id = ?3 OR paired_card_id = ?1))"
+          )
+          .bind(cardId, String(row.user_hash || "").trim(), pairedSiblingId),
       ]);
       return tpV1JsonResponse(request, url, env, { ok: false, error: "CLUB_CARD_REVOKED" }, 403);
     }
@@ -2705,13 +2819,23 @@ async function handleTeleportK2Request(request, url, env, _ctx, method, pathname
     if (!tokenMatches) {
       const nextFails = Number(row.failed_attempts || 0) + 1;
       const shouldBurn = nextFails >= TP_K2_MAX_FAILED_ATTEMPTS;
-      await tpV1RunD1BatchWithRetry(rawDb, [
+      const failStmts = [
         rawDb
           .prepare(
-            "UPDATE club_cards SET failed_attempts = failed_attempts + 1, status = CASE WHEN failed_attempts + 1 >= ?2 THEN 'revoked' ELSE status END, envelope_b64u = CASE WHEN failed_attempts + 1 >= ?2 THEN '' ELSE envelope_b64u END WHERE card_id = ?1 AND status = 'active'"
+            "UPDATE club_cards SET failed_attempts = failed_attempts + 1, status = CASE WHEN failed_attempts + 1 >= ?2 THEN 'burned' ELSE status END, envelope_b64u = CASE WHEN failed_attempts + 1 >= ?2 THEN '' ELSE envelope_b64u END WHERE card_id = ?1 AND status = 'active'"
           )
           .bind(cardId, TP_K2_MAX_FAILED_ATTEMPTS),
-      ]);
+      ];
+      if (shouldBurn) {
+        failStmts.push(
+          rawDb
+            .prepare(
+              "UPDATE club_cards SET status = 'burned', envelope_b64u = '' WHERE user_hash = ?1 AND card_id != ?2 AND (card_id = ?3 OR paired_card_id = ?2) AND EXISTS (SELECT 1 FROM club_cards WHERE card_id = ?2 AND status = 'burned')"
+            )
+            .bind(String(row.user_hash || "").trim(), cardId, pairedSiblingId)
+        );
+      }
+      await tpV1RunD1BatchWithRetry(rawDb, failStmts);
       return tpV1JsonResponse(
         request,
         url,
@@ -2839,24 +2963,24 @@ async function handleTeleportK2Request(request, url, env, _ctx, method, pathname
 
     if (pendingRebindAuth) {
       const { authUh, oldPlaceholderUh, authUserRow } = pendingRebindAuth;
-      const siblingCardId = cardId.endsWith("_fb") ? cardId.slice(0, -3) : `${cardId}_fb`;
+      const siblingCardId = pairedSiblingId;
       const prelimTier =
         platform === "android_tv" ? "leaf" : tpK2NormalizeDeviceTier(row.device_tier, "leaf");
       const prelimRole = prelimTier === "trusted" ? "trusted" : "member";
       const rebindTx = await tpV1RunD1BatchWithRetry(rawDb, [
         rawDb
           .prepare(
-            "INSERT INTO allowed_users (user_hash, role, status, is_vip, created_at, updated_at) SELECT ?1, ?2, 'active', 1, ?3, ?3 WHERE EXISTS (SELECT 1 FROM club_cards WHERE card_id IN (?4, ?5) AND user_hash = ?6 AND status = 'active' AND max_claims <= 1 AND last_used_at_ms = 0 AND (expires_at_ms = 0 OR expires_at_ms > ?3)) AND NOT EXISTS (SELECT 1 FROM allowed_users WHERE user_hash = ?1 AND status = 'revoked') ON CONFLICT(user_hash) DO UPDATE SET status = CASE WHEN allowed_users.status = 'revoked' THEN 'revoked' WHEN allowed_users.status = 'shadow_quarantine' THEN 'shadow_quarantine' ELSE 'active' END, is_vip = CASE WHEN allowed_users.status IN ('revoked', 'shadow_quarantine') THEN 0 ELSE 1 END, role = CASE WHEN allowed_users.role = 'admin' THEN 'admin' WHEN excluded.role = 'trusted' THEN 'trusted' ELSE allowed_users.role END, updated_at = excluded.updated_at"
+            "INSERT INTO allowed_users (user_hash, role, status, is_vip, created_at, updated_at) SELECT ?1, ?2, 'active', 1, ?3, ?3 WHERE EXISTS (SELECT 1 FROM club_cards WHERE (card_id IN (?4, ?5) OR paired_card_id = ?4) AND user_hash = ?6 AND status = 'active' AND max_claims <= 1 AND last_used_at_ms = 0 AND (expires_at_ms = 0 OR expires_at_ms > ?3)) AND NOT EXISTS (SELECT 1 FROM allowed_users WHERE user_hash = ?1 AND status = 'revoked') ON CONFLICT(user_hash) DO UPDATE SET status = CASE WHEN allowed_users.status = 'revoked' THEN 'revoked' WHEN allowed_users.status = 'shadow_quarantine' THEN 'shadow_quarantine' ELSE 'active' END, is_vip = CASE WHEN allowed_users.status IN ('revoked', 'shadow_quarantine') THEN 0 ELSE 1 END, role = CASE WHEN allowed_users.role = 'admin' THEN 'admin' WHEN excluded.role = 'trusted' THEN 'trusted' ELSE allowed_users.role END, updated_at = excluded.updated_at"
           )
           .bind(authUh, prelimRole, now, cardId, siblingCardId, oldPlaceholderUh),
         rawDb
           .prepare(
-            "UPDATE club_cards SET user_hash = ?1 WHERE card_id IN (?2, ?3) AND user_hash = ?4 AND status = 'active' AND max_claims <= 1 AND last_used_at_ms = 0 AND (expires_at_ms = 0 OR expires_at_ms > ?5) AND NOT EXISTS (SELECT 1 FROM allowed_users WHERE user_hash = ?1 AND status = 'revoked')"
+            "UPDATE club_cards SET user_hash = ?1 WHERE (card_id IN (?2, ?3) OR paired_card_id = ?2) AND user_hash = ?4 AND status = 'active' AND max_claims <= 1 AND last_used_at_ms = 0 AND (expires_at_ms = 0 OR expires_at_ms > ?5) AND NOT EXISTS (SELECT 1 FROM allowed_users WHERE user_hash = ?1 AND status = 'revoked')"
           )
           .bind(authUh, cardId, siblingCardId, oldPlaceholderUh, now),
         rawDb
           .prepare(
-            "DELETE FROM allowed_users WHERE user_hash = ?1 AND user_hash LIKE 'br_%' AND status = 'active' AND role != 'admin' AND NOT EXISTS (SELECT 1 FROM user_devices WHERE user_hash = ?1) AND NOT EXISTS (SELECT 1 FROM club_cards WHERE user_hash = ?1)"
+            "DELETE FROM allowed_users WHERE user_hash = ?1 AND user_hash LIKE 'br_%' AND status = 'active' AND role != 'admin' AND NOT EXISTS (SELECT 1 FROM user_devices WHERE user_hash = ?1) AND NOT EXISTS (SELECT 1 FROM club_cards WHERE user_hash = ?1) AND NOT EXISTS (SELECT 1 FROM br_password_accounts WHERE user_hash = ?1)"
           )
           .bind(oldPlaceholderUh),
       ]);

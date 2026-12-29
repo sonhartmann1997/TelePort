@@ -2199,7 +2199,7 @@ async function main() {
     const burnedRow = sqlite
       .prepare('SELECT status, failed_attempts, envelope_b64u FROM welcome_envelopes WHERE invite_id = ?')
       .get('inv_k2_burn03') as { status: string; failed_attempts: number; envelope_b64u: string };
-    assert.equal(burnedRow.status, 'revoked');
+    assert.equal(burnedRow.status, 'burned');
     assert.equal(burnedRow.failed_attempts, 5);
     assert.equal(burnedRow.envelope_b64u, '', 'Burned invite must wipe envelope_b64u');
 
@@ -2735,7 +2735,7 @@ async function main() {
     const burnedCardDb = sqlite
       .prepare('SELECT status, failed_attempts, envelope_b64u FROM club_cards WHERE card_id = ?')
       .get('cc_k6_burn_001') as { status: string; failed_attempts: number; envelope_b64u: string };
-    assert.equal(burnedCardDb.status, 'revoked');
+    assert.equal(burnedCardDb.status, 'burned');
     assert.equal(burnedCardDb.failed_attempts, 5);
     assert.equal(burnedCardDb.envelope_b64u, '', 'Burned club card must wipe envelope_b64u');
 
@@ -3279,7 +3279,7 @@ async function main() {
       .prepare('SELECT status, failed_attempts, envelope_b64u FROM welcome_envelopes WHERE invite_id = ?')
       .get('inv_audit_parburn01') as { status: string; failed_attempts: number; envelope_b64u: string };
     assert.equal(parRowAfter.failed_attempts, 5);
-    assert.equal(parRowAfter.status, 'revoked', '5 parallel wrong attempts MUST atomically burn invite');
+    assert.equal(parRowAfter.status, 'burned', '5 parallel wrong attempts MUST atomically burn invite');
     assert.equal(parRowAfter.envelope_b64u, '', 'Burned invite MUST have empty envelope_b64u');
 
     // 12g. Pure-browser Ed25519 device auth (no session token, no Telegram) MUST accept BOTH X-TP-* and legacy X-Device-* headers
@@ -7576,6 +7576,505 @@ async function main() {
     assert.equal(attackerRows.length, 0, 'Hijack attempt must never assign delivery_bots ownership to attacker');
 
     console.log('[PASS] 23. delivery_bots Ownership Isolation, Encrypted Bundle/Stream, 502/503 Upstream Guards & Hijack Protection');
+  }
+
+  // =========================================================================
+  // 24. D1 'burned' CHECK migration, Club-Card Pair Lifecycle, Paginated Invites,
+  //     409 TRUSTED_INVITE_REQUIRES_LIVE_PAIRING & Zero-Knowledge br_ Password Login E2E
+  // =========================================================================
+  {
+    // 24a. Legacy D1 schema without 'burned' in CHECK and without club_cards.paired_card_id upgrades cleanly
+    const legSqlite = new DatabaseSync(':memory:');
+    legSqlite.exec(`
+      CREATE TABLE allowed_users (
+        user_hash TEXT PRIMARY KEY,
+        role TEXT NOT NULL DEFAULT 'member',
+        status TEXT NOT NULL DEFAULT 'active',
+        is_vip INTEGER NOT NULL DEFAULT 0,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+      CREATE TABLE welcome_envelopes (
+        invite_id TEXT PRIMARY KEY,
+        claim_token_hash_b64u TEXT NOT NULL,
+        envelope_b64u TEXT NOT NULL,
+        role TEXT NOT NULL DEFAULT 'vip',
+        device_tier TEXT NOT NULL DEFAULT 'leaf' CHECK(device_tier IN ('trusted', 'leaf')),
+        label_hint_enc TEXT NOT NULL DEFAULT '',
+        target_user_hash TEXT NOT NULL DEFAULT '',
+        strict_target INTEGER NOT NULL DEFAULT 0,
+        claimed_by_device_id TEXT NOT NULL DEFAULT '',
+        claim_lock_until_ms INTEGER NOT NULL DEFAULT 0,
+        failed_attempts INTEGER NOT NULL DEFAULT 0,
+        status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending', 'claimed_lock', 'completed', 'revoked')),
+        created_at_ms INTEGER NOT NULL,
+        expires_at_ms INTEGER NOT NULL
+      );
+      CREATE TABLE club_cards (
+        card_id TEXT PRIMARY KEY,
+        user_hash TEXT NOT NULL,
+        claim_token_hash_b64u TEXT NOT NULL,
+        envelope_b64u TEXT NOT NULL,
+        device_tier TEXT NOT NULL DEFAULT 'leaf' CHECK(device_tier IN ('trusted', 'leaf')),
+        failed_attempts INTEGER NOT NULL DEFAULT 0,
+        status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active', 'revoked')),
+        created_at_ms INTEGER NOT NULL,
+        last_used_at_ms INTEGER NOT NULL DEFAULT 0,
+        expires_at_ms INTEGER NOT NULL DEFAULT 0,
+        max_claims INTEGER NOT NULL DEFAULT 0,
+        claims_count INTEGER NOT NULL DEFAULT 0,
+        require_telegram INTEGER NOT NULL DEFAULT 0
+      );
+    `);
+    const legNow = Date.now();
+    legSqlite.prepare(
+      "INSERT INTO allowed_users (user_hash, role, status, is_vip, created_at, updated_at) VALUES (?, 'member', 'active', 1, ?, ?)"
+    ).run('br_0123456789abcdef01234567', legNow, legNow);
+    legSqlite.prepare(
+      "INSERT INTO club_cards (card_id, user_hash, claim_token_hash_b64u, envelope_b64u, device_tier, status, created_at_ms) VALUES (?, ?, 'h1', 'e1', 'leaf', 'active', ?)"
+    ).run('cc_leg_pair01', 'br_0123456789abcdef01234567', legNow);
+    legSqlite.prepare(
+      "INSERT INTO club_cards (card_id, user_hash, claim_token_hash_b64u, envelope_b64u, device_tier, status, created_at_ms) VALUES (?, ?, 'h2', 'e2', 'leaf', 'active', ?)"
+    ).run('cc_leg_pair01_fb', 'br_0123456789abcdef01234567', legNow);
+
+    const makeClaimToken = async (seed: number) => {
+      const raw = new Uint8Array(32);
+      for (let i = 0; i < 32; i++) raw[i] = ((seed * 37 + i * 13 + 7) & 0xff) || 1;
+      const digest = new Uint8Array(await webcrypto.subtle.digest('SHA-256', raw));
+      return { tokenB64u: bytesToB64u(raw), hashB64u: bytesToB64u(digest) };
+    };
+    const signEncBind = (
+      kp: { publicKeyB64u: string; sign: (msg: string | Uint8Array) => Promise<string> },
+      deviceId: string,
+      encPub: string
+    ) => kp.sign(`TP_ENC_BIND\n${deviceId}\n${encPub}\n${kp.publicKeyB64u}`);
+
+    const legD1 = new SqliteD1Adapter(legSqlite);
+    const legEnv = { ...env, DB: legD1 };
+    const legReq = new Request('https://teleport.example.com/api/v1/admin/club-cards', {
+      method: 'GET',
+      headers: await (async () => {
+        const ts = String(Date.now());
+        const nonce = `leg_adm_${Date.now()}`;
+        const bodySha = await sha256Hex('');
+        const canonical = ['GET', '/api/v1/admin/club-cards', bodySha, ts, nonce].join('\n');
+        const sig = await adminKp.sign(canonical);
+        return {
+          'CF-Connecting-IP': '198.51.100.240',
+          'X-Admin-Timestamp': ts,
+          'X-Admin-Nonce': nonce,
+          'X-Admin-Signature': sig,
+        };
+      })(),
+    });
+    const legRes = await workerFetch(legReq, legEnv, ctx);
+    assert.equal(legRes.status, 200, 'Legacy DB migration request must succeed');
+
+    // Verify paired_card_id backfilled & 'burned' CHECK accepted on both tables
+    const backfilledPrimary = legSqlite
+      .prepare('SELECT paired_card_id FROM club_cards WHERE card_id = ?')
+      .get('cc_leg_pair01') as { paired_card_id: string };
+    const backfilledFb = legSqlite
+      .prepare('SELECT paired_card_id FROM club_cards WHERE card_id = ?')
+      .get('cc_leg_pair01_fb') as { paired_card_id: string };
+    assert.equal(backfilledPrimary.paired_card_id, 'cc_leg_pair01_fb');
+    assert.equal(backfilledFb.paired_card_id, 'cc_leg_pair01');
+
+    legSqlite.prepare("UPDATE club_cards SET status = 'burned' WHERE card_id = ?").run('cc_leg_pair01');
+    legSqlite.prepare(
+      "INSERT INTO welcome_envelopes (invite_id, claim_token_hash_b64u, envelope_b64u, device_tier, status, created_at_ms, expires_at_ms) VALUES ('inv_leg_burn', 'h', '', 'leaf', 'burned', ?, ?)"
+    ).run(legNow, legNow + 3600_000);
+    const legBurnRow = legSqlite
+      .prepare("SELECT status FROM welcome_envelopes WHERE invite_id = 'inv_leg_burn'")
+      .get() as { status: string };
+    assert.equal(legBurnRow.status, 'burned');
+
+    // 24b. Club-Card Pair Lifecycle: paired_card_id revoke + pair-burn + pair-atomic scheduled cleanup
+    const pairUh = 'br_242424242424242424242424';
+    const pairTok1 = await makeClaimToken(511);
+    const pairTok2 = await makeClaimToken(512);
+    const pairEnv1 = makeGcm02Envelope(1024, 511);
+    const pairEnv2 = makeGcm02Envelope(1024, 512);
+    const c1 = await callWorker('POST', '/api/v1/admin/club-cards', {
+      adminSign: true,
+      body: {
+        card_id: 'cc_pair24rev',
+        paired_card_id: 'cc_pair24rev_fb',
+        user_hash: pairUh,
+        claim_token_hash_b64u: pairTok1.hashB64u,
+        envelope_b64u: pairEnv1,
+        device_tier: 'leaf',
+      },
+    });
+    assert.equal(c1.status, 200);
+    const c2 = await callWorker('POST', '/api/v1/admin/club-cards', {
+      adminSign: true,
+      body: {
+        card_id: 'cc_pair24rev_fb',
+        paired_card_id: 'cc_pair24rev',
+        user_hash: pairUh,
+        claim_token_hash_b64u: pairTok2.hashB64u,
+        envelope_b64u: pairEnv2,
+        device_tier: 'leaf',
+      },
+    });
+    assert.equal(c2.status, 200);
+
+    const revPair = await callWorker('POST', '/api/v1/admin/club-cards/revoke', {
+      adminSign: true,
+      body: { card_id: 'cc_pair24rev' },
+    });
+    assert.equal(revPair.status, 200);
+    assert.ok(
+      Array.isArray(revPair.json.revoked_card_ids) &&
+        revPair.json.revoked_card_ids.includes('cc_pair24rev') &&
+        revPair.json.revoked_card_ids.includes('cc_pair24rev_fb'),
+      `Revoking primary card must atomically revoke paired sibling: ${revPair.text}`
+    );
+    const fbRowRev = sqlite
+      .prepare('SELECT status FROM club_cards WHERE card_id = ?')
+      .get('cc_pair24rev_fb') as { status: string };
+    assert.equal(fbRowRev.status, 'revoked');
+
+    // Scheduled cleanup MUST NEVER delete primary while its paired _fb sibling is still active
+    const now24 = Date.now();
+    const old24 = now24 - 12 * 86400 * 1000;
+    sqlite.prepare(
+      "INSERT OR REPLACE INTO club_cards (card_id, paired_card_id, user_hash, claim_token_hash_b64u, envelope_b64u, device_tier, failed_attempts, status, created_at_ms, last_used_at_ms, expires_at_ms, max_claims, claims_count, require_telegram) VALUES ('cc_atom24', 'cc_atom24_fb', ?, 'h', '', 'leaf', 0, 'revoked', ?, 0, 0, 0, 0, 0)"
+    ).run(pairUh, old24);
+    sqlite.prepare(
+      "INSERT OR REPLACE INTO club_cards (card_id, paired_card_id, user_hash, claim_token_hash_b64u, envelope_b64u, device_tier, failed_attempts, status, created_at_ms, last_used_at_ms, expires_at_ms, max_claims, claims_count, require_telegram) VALUES ('cc_atom24_fb', 'cc_atom24', ?, 'h', 'e', 'leaf', 0, 'active', ?, 0, ?, 0, 0, 0)"
+    ).run(pairUh, old24, now24 + 30 * 86400 * 1000);
+
+    await workerScheduled({ scheduledTime: now24, forceCleanup: true }, env, ctx);
+    assert.ok(
+      sqlite.prepare("SELECT 1 FROM club_cards WHERE card_id = 'cc_atom24'").get(),
+      'Scheduled cleanup MUST NOT delete cc_atom24 while cc_atom24_fb is still active'
+    );
+    assert.ok(sqlite.prepare("SELECT 1 FROM club_cards WHERE card_id = 'cc_atom24_fb'").get());
+
+    // Once sibling is also dead past cutoff, BOTH halves are deleted together
+    sqlite.prepare("UPDATE club_cards SET status = 'burned', expires_at_ms = 0 WHERE card_id = 'cc_atom24_fb'").run();
+    await workerScheduled({ scheduledTime: now24, forceCleanup: true }, env, ctx);
+    assert.equal(sqlite.prepare("SELECT 1 FROM club_cards WHERE card_id = 'cc_atom24'").get(), undefined);
+    assert.equal(sqlite.prepare("SELECT 1 FROM club_cards WHERE card_id = 'cc_atom24_fb'").get(), undefined);
+
+    // 24c. Keyset pagination on GET /api/v1/admin/welcome-invites
+    const pagedIds: string[] = [];
+    for (let i = 0; i < 5; i++) {
+      const iid = `inv_page24_${i}`;
+      pagedIds.push(iid);
+      const tok = await makeClaimToken(520 + i);
+      const envBlob = makeGcm02Envelope(1024, 520 + i);
+      const r = await callWorker('POST', '/api/v1/admin/welcome-invites', {
+        adminSign: true,
+        body: {
+          invite_id: iid,
+          claim_token_hash_b64u: tok.hashB64u,
+          envelope_b64u: envBlob,
+          device_tier: 'leaf',
+        },
+      });
+      assert.equal(r.status, 200);
+    }
+    const collectedIds = new Set<string>();
+    let curCreated: number | null = null;
+    let curId: string | null = null;
+    let pages = 0;
+    while (pages < 50) {
+      pages++;
+      const qs = new URLSearchParams({ status: 'all', limit: '2' });
+      if (curCreated !== null && curId) {
+        qs.set('before_created_at_ms', String(curCreated));
+        qs.set('before_invite_id', curId);
+      }
+      const pr = await callWorker('GET', `/api/v1/admin/welcome-invites?${qs.toString()}`, { adminSign: true });
+      assert.equal(pr.status, 200);
+      const rows = (pr.json.invites || []) as Array<{ invite_id: string }>;
+      for (const row of rows) {
+        assert.equal(collectedIds.has(row.invite_id), false, `Duplicate invite across pages: ${row.invite_id}`);
+        collectedIds.add(row.invite_id);
+      }
+      if (!pr.json.has_more || !pr.json.next_cursor) break;
+      curCreated = Number(pr.json.next_cursor.before_created_at_ms);
+      curId = String(pr.json.next_cursor.before_invite_id);
+    }
+    assert.ok(pages >= 3, 'limit=2 pagination must span multiple pages');
+    for (const iid of pagedIds) {
+      assert.ok(collectedIds.has(iid), `Paginated welcome-invites must include ${iid}`);
+    }
+
+    // 24d. 409 TRUSTED_INVITE_REQUIRES_LIVE_PAIRING for existing account claiming unbound trusted invite
+    const trustTok = await makeClaimToken(540);
+    const trustEnv = makeGcm02Envelope(1024, 540);
+    const createTrustInv = await callWorker('POST', '/api/v1/admin/welcome-invites', {
+      adminSign: true,
+      body: {
+        invite_id: 'inv_trust_guard24',
+        claim_token_hash_b64u: trustTok.hashB64u,
+        envelope_b64u: trustEnv,
+        device_tier: 'trusted',
+      },
+    });
+    assert.equal(createTrustInv.status, 200);
+
+    // Existing Alice Telegram user already has active devices in user_devices
+    const aliceGuardInit = await buildSignedInitData(
+      AUTH_BOT_TOKEN,
+      { id: Number(userTgId), first_name: 'AliceGuard24' },
+      Math.floor(Date.now() / 1000) - 5
+    );
+    const aliceGuardTma = await callWorker('POST', '/api/v1/auth/tma', {
+      ip: '198.51.100.241',
+      headers: { 'X-Telegram-Init-Data': aliceGuardInit },
+      body: {},
+    });
+    assert.equal(aliceGuardTma.status, 200);
+    const aliceGuardSession = String(aliceGuardTma.json.session_token || '');
+    const trustDevKp = await genEd25519();
+    const trustDevId = 'dev_trust_guard24_01';
+    const trustDevEnc = makeValidX25519Pub(540);
+    const trustDevSig = await signEncBind(trustDevKp, trustDevId, trustDevEnc);
+
+    const guardClaimRes = await callWorker('POST', '/api/v1/welcome/claim', {
+      ip: '198.51.100.241',
+      headers: { Authorization: `Bearer ${aliceGuardSession}` },
+      body: {
+        invite_id: 'inv_trust_guard24',
+        claim_token_b64u: trustTok.tokenB64u,
+        device_id: trustDevId,
+        device_pubkey_b64u: trustDevKp.publicKeyB64u,
+        enc_pub_key: trustDevEnc,
+        enc_key_sig_b64u: trustDevSig,
+      },
+    });
+    assert.equal(
+      guardClaimRes.status,
+      409,
+      `Existing account claiming unbound trusted invite must get 409 (got ${guardClaimRes.status}: ${guardClaimRes.text})`
+    );
+    assert.equal(guardClaimRes.json.error, 'TRUSTED_INVITE_REQUIRES_LIVE_PAIRING');
+    const stillPendingTrust = sqlite
+      .prepare("SELECT status FROM welcome_envelopes WHERE invite_id = 'inv_trust_guard24'")
+      .get() as { status: string };
+    assert.equal(stillPendingTrust.status, 'pending', 'Rejected trusted invite must remain pending');
+
+    // 24e. Zero-Knowledge br_ password login end-to-end + orphan preservation + link-telegram migration
+    const brTok = await makeClaimToken(550);
+    const brEnv = makeGcm02Envelope(1024, 550);
+    const brInvCreate = await callWorker('POST', '/api/v1/admin/welcome-invites', {
+      adminSign: true,
+      body: {
+        invite_id: 'inv_br_zkpw24',
+        claim_token_hash_b64u: brTok.hashB64u,
+        envelope_b64u: brEnv,
+        device_tier: 'trusted',
+      },
+    });
+    assert.equal(brInvCreate.status, 200);
+
+    const brDev1Kp = await genEd25519();
+    const brDev1Id = 'dev_br_zkpw24_01';
+    const brDev1Enc = makeValidX25519Pub(550);
+    const brDev1Sig = await signEncBind(brDev1Kp, brDev1Id, brDev1Enc);
+    const brClaim = await callWorker('POST', '/api/v1/welcome/claim', {
+      ip: '198.51.100.242',
+      body: {
+        invite_id: 'inv_br_zkpw24',
+        claim_token_b64u: brTok.tokenB64u,
+        device_id: brDev1Id,
+        device_pubkey_b64u: brDev1Kp.publicKeyB64u,
+        enc_pub_key: brDev1Enc,
+        enc_key_sig_b64u: brDev1Sig,
+      },
+    });
+    assert.equal(brClaim.status, 200, `br claim failed: ${brClaim.text}`);
+    const brUh = String(brClaim.json.user_hash || '');
+    const brSession1 = String(brClaim.json.session_token || '');
+    assert.ok(brUh.startsWith('br_'));
+    assert.ok(brSession1.startsWith('tp1s.'));
+
+    const tmaUa = { 'User-Agent': 'Mozilla/5.0 TelePortTest/1.0' };
+    // Reject legacy plaintext password on tp1s. session (Zero-Knowledge enforced)
+    const rejectPlainPw = await callWorker('POST', '/api/tma/auth/set-account', {
+      ip: '198.51.100.242',
+      headers: { ...tmaUa, Authorization: `Bearer ${brSession1}`, 'X-Teleport-Session': brSession1 },
+      body: { customUsername: 'zk_br_user24', password: 'PlaintextPassword123' },
+    });
+    assert.equal(
+      rejectPlainPw.status,
+      400,
+      `tp1s. session must reject plaintext password without ZK fields (got ${rejectPlainPw.status}: ${rejectPlainPw.text})`
+    );
+    assert.equal(rejectPlainPw.json.code, 'ZERO_KNOWLEDGE_PROOF_REQUIRED');
+
+    // Valid Zero-Knowledge br_ password account setup
+    const zkSaltB64u = bytesToB64u(new Uint8Array(16).fill(0x42));
+    const zkAuthProofB64u = bytesToB64u(new Uint8Array(32).fill(0x73));
+    const zkWrongProofB64u = bytesToB64u(new Uint8Array(32).fill(0x99));
+    const zkVaultEnv = makeGcm02Envelope(1024, 551);
+    const setZkAcc = await callWorker('POST', '/api/tma/auth/set-account', {
+      ip: '198.51.100.242',
+      headers: { ...tmaUa, Authorization: `Bearer ${brSession1}`, 'X-Teleport-Session': brSession1 },
+      body: {
+        customUsername: 'zk_br_user24',
+        kdfSaltB64u: zkSaltB64u,
+        authProofB64u: zkAuthProofB64u,
+        encryptedVaultEnvelopeB64u: zkVaultEnv,
+      },
+    });
+    assert.equal(setZkAcc.status, 200, `ZK set-account failed (${setZkAcc.status}): ${setZkAcc.text}`);
+    assert.equal(setZkAcc.json.accountType, 'br');
+    assert.equal(setZkAcc.json.user?.customUsername, 'zk_br_user24');
+
+    // Verify D1 stores only hashed verifier (NEVER raw authProofB64u)
+    const storedPwRow = sqlite
+      .prepare(
+        'SELECT user_hash, username_display, kdf_salt_b64u, auth_salt_hex, auth_verifier_hash, encrypted_vault_envelope_b64u FROM br_password_accounts WHERE username_norm = ?'
+      )
+      .get('zk_br_user24') as {
+      user_hash: string;
+      username_display: string;
+      kdf_salt_b64u: string;
+      auth_salt_hex: string;
+      auth_verifier_hash: string;
+      encrypted_vault_envelope_b64u: string;
+    };
+    assert.equal(storedPwRow.user_hash, brUh);
+    assert.equal(storedPwRow.username_display, 'zk_br_user24');
+    assert.equal(storedPwRow.kdf_salt_b64u, zkSaltB64u);
+    assert.equal(storedPwRow.encrypted_vault_envelope_b64u, zkVaultEnv);
+    assert.ok(storedPwRow.auth_salt_hex.length >= 16 && storedPwRow.auth_verifier_hash.length >= 32);
+    assert.ok(!storedPwRow.auth_verifier_hash.includes(zkAuthProofB64u), 'Server must never store raw authProofB64u');
+
+    // login-params: real salt for existing user, deterministic anti-enumeration salt for unknown user
+    const paramsReal = await callWorker('POST', '/api/tma/auth/login-params', {
+      ip: '198.51.100.243',
+      headers: tmaUa,
+      body: { username: 'zk_br_user24' },
+    });
+    assert.equal(paramsReal.status, 200);
+    assert.equal(paramsReal.json.accountType, 'br');
+    assert.equal(paramsReal.json.kdfSaltB64u, zkSaltB64u);
+
+    const paramsUnknown1 = await callWorker('POST', '/api/tma/auth/login-params', {
+      ip: '198.51.100.243',
+      headers: tmaUa,
+      body: { username: 'nonexistent_user_24' },
+    });
+    const paramsUnknown2 = await callWorker('POST', '/api/tma/auth/login-params', {
+      ip: '198.51.100.243',
+      headers: tmaUa,
+      body: { username: 'nonexistent_user_24' },
+    });
+    assert.equal(paramsUnknown1.status, 200);
+    assert.equal(paramsUnknown1.json.kdfSaltB64u, paramsUnknown2.json.kdfSaltB64u);
+    assert.equal(String(paramsUnknown1.json.kdfSaltB64u || '').length, 22);
+
+    // Wrong auth proof -> 401
+    const brDev2Kp = await genEd25519();
+    const brDev2Id = 'dev_br_zkpw24_02';
+    const brDev2Enc = makeValidX25519Pub(552);
+    const brDev2Sig = await signEncBind(brDev2Kp, brDev2Id, brDev2Enc);
+
+    const loginFail = await callWorker('POST', '/api/tma/auth/login', {
+      ip: '198.51.100.243',
+      headers: tmaUa,
+      body: {
+        username: 'zk_br_user24',
+        authProofB64u: zkWrongProofB64u,
+        device_id: brDev2Id,
+        device_pubkey_b64u: brDev2Kp.publicKeyB64u,
+        enc_pub_key: brDev2Enc,
+        enc_key_sig_b64u: brDev2Sig,
+      },
+    });
+    assert.equal(loginFail.status, 401);
+
+    // Correct auth proof -> 200 + fresh tp1s. session + encrypted vault + registered 2nd device
+    const loginOk = await callWorker('POST', '/api/tma/auth/login', {
+      ip: '198.51.100.243',
+      headers: tmaUa,
+      body: {
+        username: 'zk_br_user24',
+        authProofB64u: zkAuthProofB64u,
+        device_id: brDev2Id,
+        device_pubkey_b64u: brDev2Kp.publicKeyB64u,
+        enc_pub_key: brDev2Enc,
+        enc_key_sig_b64u: brDev2Sig,
+        device_name: 'Second Browser',
+        platform: 'web',
+      },
+    });
+    assert.equal(loginOk.status, 200, `ZK br_ login failed (${loginOk.status}): ${loginOk.text}`);
+    assert.equal(loginOk.json.accountType, 'br');
+    assert.equal(loginOk.json.user_hash, brUh);
+    assert.equal(loginOk.json.encryptedVaultEnvelopeB64u, zkVaultEnv);
+    assert.ok(String(loginOk.json.v1SessionToken || loginOk.json.sessionToken || '').startsWith('tp1s.'));
+    const dev2Row = sqlite
+      .prepare('SELECT user_hash, revoked_at FROM user_devices WHERE device_id = ?')
+      .get(brDev2Id) as { user_hash: string; revoked_at: number | null };
+    assert.equal(dev2Row.user_hash, brUh);
+    assert.equal(dev2Row.revoked_at, null);
+
+    // Scheduled orphan cleanup MUST preserve br_ accounts that have a br_password_accounts record
+    sqlite.prepare('UPDATE allowed_users SET created_at = ? WHERE user_hash = ?').run(old24, brUh);
+    sqlite.prepare('DELETE FROM user_devices WHERE user_hash = ?').run(brUh);
+    await workerScheduled({ scheduledTime: now24, forceCleanup: true }, env, ctx);
+    assert.ok(
+      sqlite.prepare('SELECT 1 FROM allowed_users WHERE user_hash = ?').get(brUh),
+      'br_ account with br_password_accounts row must NOT be deleted by orphan cleanup'
+    );
+
+    // Re-insert device 2 and migrate br_ account to a fresh Telegram account via /api/v1/account/link-telegram
+    const brLogin3 = await callWorker('POST', '/api/tma/auth/login', {
+      ip: '198.51.100.244',
+      headers: tmaUa,
+      body: {
+        username: 'zk_br_user24',
+        authProofB64u: zkAuthProofB64u,
+        device_id: brDev2Id,
+        device_pubkey_b64u: brDev2Kp.publicKeyB64u,
+        enc_pub_key: brDev2Enc,
+        enc_key_sig_b64u: brDev2Sig,
+      },
+    });
+    assert.equal(brLogin3.status, 200, `brLogin3 failed (${brLogin3.status}): ${brLogin3.text}`);
+    const brSession2 = String(brLogin3.json.v1SessionToken || brLogin3.json.sessionToken || '');
+    const linkTgId = '900249999';
+    const linkTgUh = bytesToB64u(await hmacSha256Bytes(USER_ID_PEPPER, linkTgId));
+    const linkInit = await buildSignedInitData(
+      AUTH_BOT_TOKEN,
+      { id: Number(linkTgId), first_name: 'LinkedTg24' },
+      Math.floor(Date.now() / 1000) - 3
+    );
+    const linkBodyObj = { init_data: linkInit };
+    const linkBodyRaw = JSON.stringify(linkBodyObj);
+    const linkTs = String(Date.now());
+    const linkBodySha = await sha256Hex(linkBodyRaw);
+    const linkSig = await brDev2Kp.sign(
+      `TP_DEV_AUTH_V2\nPOST\n/api/v1/account/link-telegram\n${brDev2Id}\n${linkTs}\n${linkBodySha}`
+    );
+    const linkRes = await callWorker('POST', '/api/v1/account/link-telegram', {
+      ip: '198.51.100.244',
+      headers: {
+        Authorization: `Bearer ${brSession2}`,
+        'X-Teleport-Session': brSession2,
+        'X-Telegram-Init-Data': linkInit,
+        'X-Device-Id': brDev2Id,
+        'X-TP-Timestamp': linkTs,
+        'X-TP-Body-Sha256': linkBodySha,
+        'X-TP-Signature': linkSig,
+      },
+      body: linkBodyObj,
+    });
+    assert.equal(linkRes.status, 200, `link-telegram failed (${linkRes.status}): ${linkRes.text}`);
+    const migratedPwRow = sqlite
+      .prepare('SELECT user_hash FROM br_password_accounts WHERE username_norm = ?')
+      .get('zk_br_user24') as { user_hash: string };
+    assert.equal(migratedPwRow.user_hash, linkTgUh, 'link-telegram must migrate br_password_accounts to Telegram user_hash');
+
+    console.log('[PASS] 24. D1 burned CHECK migration, Club-Card pair lifecycle, Paginated Invites, 409 Trusted Guard & ZK br_ Password Login E2E');
   }
 
   console.log('\nALL TELEPORT V1.4-FINAL + K2–K6 WORKER-GUARDS & CHAOS TESTS PASSED');

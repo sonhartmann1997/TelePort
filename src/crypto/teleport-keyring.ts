@@ -6175,6 +6175,351 @@ export class TelePortClientKeyring {
     }
   }
 
+  private async deriveZeroKnowledgePasswordKeys(
+    username: string,
+    password: string,
+    kdfSalt: Uint8Array
+  ): Promise<{ authProofB64u: string; vaultKek: Uint8Array }> {
+    const usernameNorm = String(username || '').trim().toLowerCase();
+    if (usernameNorm.length < 3 || usernameNorm.length > 32 || !/^[a-z0-9_.-]+$/.test(usernameNorm)) {
+      throw new Error('Username muss 3–32 Zeichen lang sein (Buchstaben, Zahlen, _ . -).');
+    }
+    if (String(password || '').length < 6) {
+      throw new Error('Das Passwort muss mindestens 6 Zeichen lang sein.');
+    }
+    const subtle = globalThis.crypto?.subtle;
+    if (!subtle) {
+      throw new Error('WebCrypto API ist in diesem Browser nicht verfügbar.');
+    }
+    const pwBytes = utf8ToBytes(String(password));
+    let masterBytes: Uint8Array | null = null;
+    let authProofBytes: Uint8Array | null = null;
+    try {
+      const baseKey = await subtle.importKey(
+        'raw',
+        toExactArrayBuffer(pwBytes),
+        'PBKDF2',
+        false,
+        ['deriveBits']
+      );
+      const derivedBuf = await subtle.deriveBits(
+        {
+          name: 'PBKDF2',
+          hash: 'SHA-256',
+          salt: toExactArrayBuffer(kdfSalt),
+          iterations: 100000,
+        },
+        baseKey,
+        256
+      );
+      masterBytes = new Uint8Array(derivedBuf);
+      authProofBytes = await hkdfSha256Bytes(
+        masterBytes,
+        kdfSalt,
+        utf8ToBytes(`tp-br-pw-auth-v1:${usernameNorm}`),
+        32
+      );
+      const vaultKek = await hkdfSha256Bytes(
+        masterBytes,
+        kdfSalt,
+        utf8ToBytes(`tp-br-pw-vault-v1:${usernameNorm}`),
+        32
+      );
+      return {
+        authProofB64u: bytesToBase64Url(authProofBytes),
+        vaultKek,
+      };
+    } finally {
+      pwBytes.fill(0);
+      masterBytes?.fill(0);
+      authProofBytes?.fill(0);
+    }
+  }
+
+  public async exportZeroKnowledgePasswordBundle(
+    username: string,
+    password: string
+  ): Promise<{
+    kdfSaltB64u: string;
+    authProofB64u: string;
+    encryptedVaultEnvelopeB64u: string;
+  }> {
+    await this.init();
+    const usernameNorm = String(username || '').trim().toLowerCase();
+    const live_app_keys: Record<string, string> = {};
+    for (const [kv, bytes] of this.liveAppKeys.entries()) {
+      live_app_keys[String(kv)] = bytesToBase64Url(bytes);
+    }
+    if (Object.keys(live_app_keys).length === 0 && !this.userPrivateKey) {
+      throw new Error(
+        'Auf diesem Gerät liegen noch keine Film-Schlüssel vor. Bitte schalte deinen Zugang zuerst frei.'
+      );
+    }
+    const isLeaf = this.meta.device_tier === 'leaf' || this.deviceKeys?.platform === 'android_tv';
+    const includeUserPsk =
+      !isLeaf &&
+      Boolean(this.userPsk && this.userPsk.byteLength === 32 && !isAllZeroBytes(this.userPsk));
+    const payload = {
+      schema: 'teleport-v1-br-password-vault',
+      exported_at: Date.now(),
+      user_hash: this.meta.user_hash,
+      highest_seen_key_version: this.meta.highest_seen_key_version,
+      user_key_version: this.getUserKeyVersion(),
+      admin_ed25519_pubkey: this.meta.pinned_admin_ed25519_pubkey,
+      live_app_keys,
+      user_private_key_b64u:
+        this.userPrivateKey && this.userPrivateKey.byteLength === 32
+          ? bytesToBase64Url(this.userPrivateKey)
+          : '',
+      user_psk_b64u: includeUserPsk && this.userPsk ? bytesToBase64Url(this.userPsk) : undefined,
+      beacon_chat_id: this.meta.beacon_chat_id || undefined,
+      origins: this.meta.origins,
+    };
+
+    const kdfSalt = randomBytes(16);
+    const { authProofB64u, vaultKek } = await this.deriveZeroKnowledgePasswordKeys(
+      usernameNorm,
+      password,
+      kdfSalt
+    );
+    try {
+      const aadStr = `tp-br-pw-vault-aad-v1:${usernameNorm}`;
+      const encryptedVaultEnvelopeB64u = await encryptGcmJsonV2(
+        vaultKek,
+        payload,
+        aadStr,
+        BUCKET_SIZE_CATALOG
+      );
+      return {
+        kdfSaltB64u: bytesToBase64Url(kdfSalt),
+        authProofB64u,
+        encryptedVaultEnvelopeB64u,
+      };
+    } finally {
+      vaultKek.fill(0);
+    }
+  }
+
+  public async prepareZeroKnowledgePasswordLogin(
+    username: string,
+    password: string,
+    kdfSaltB64u: string
+  ): Promise<{
+    authProofB64u: string;
+    deviceBundle: {
+      device_id: string;
+      device_pubkey_b64u: string;
+      enc_pub_key: string;
+      enc_key_sig_b64u: string;
+      device_name: string;
+      platform: DevicePlatform;
+    };
+    applyLoginResponse: (resp: {
+      encryptedVaultEnvelopeB64u?: string;
+      v1SessionToken?: string;
+      sessionToken?: string;
+      user_hash?: string;
+      device_tier?: string;
+      user?: { isVip?: boolean; isAdmin?: boolean };
+    }) => Promise<{ ok: boolean; user_hash: string }>;
+    dispose: () => void;
+  }> {
+    await this.init();
+    const usernameNorm = String(username || '').trim().toLowerCase();
+    const kdfSalt = base64UrlToBytes(String(kdfSaltB64u || '').trim());
+    if (kdfSalt.byteLength < 16 || kdfSalt.byteLength > 32) {
+      throw new Error('Ungültiger KDF-Salt vom Server.');
+    }
+    const dev = await this.ensureDeviceKeypair();
+    const k2EncSig = this.signK2DeviceEncBind(dev);
+    const { authProofB64u, vaultKek } = await this.deriveZeroKnowledgePasswordKeys(
+      usernameNorm,
+      password,
+      kdfSalt
+    );
+    let disposed = false;
+    const dispose = () => {
+      if (!disposed) {
+        disposed = true;
+        vaultKek.fill(0);
+      }
+    };
+
+    const applyLoginResponse = async (resp: {
+      encryptedVaultEnvelopeB64u?: string;
+      v1SessionToken?: string;
+      sessionToken?: string;
+      user_hash?: string;
+      device_tier?: string;
+      user?: { isVip?: boolean; isAdmin?: boolean };
+    }): Promise<{ ok: boolean; user_hash: string }> => {
+      try {
+        const encB64u = String(resp?.encryptedVaultEnvelopeB64u || '').trim();
+        if (!encB64u) {
+          throw new Error('Verschlüsselter Schlüssel-Tresor fehlt in der Login-Antwort.');
+        }
+        const aadStr = `tp-br-pw-vault-aad-v1:${usernameNorm}`;
+        const payload = await decryptGcmJsonAuto<
+          Omit<Partial<TeleportRecoveryPayload>, 'schema'> & { schema?: string }
+        >({
+          masterKey: vaultKek,
+          envelopeB64u: encB64u,
+          aadV2: aadStr,
+          aadV1: aadStr,
+          bucketSize: BUCKET_SIZE_CATALOG,
+          maxInflateBytes: INFLATE_MAX_CATALOG_BYTES,
+        });
+        if (!payload || typeof payload !== 'object' || payload.schema !== 'teleport-v1-br-password-vault') {
+          throw new Error('Zero-Knowledge-Schlüssel-Tresor ist ungültig.');
+        }
+
+        const decodedLiveAppKeys: Array<[number, Uint8Array]> = [];
+        let decodedUserKey: Uint8Array | null = null;
+        let decodedUserPsk: Uint8Array | null = null;
+        let derivedDevicePsk: Uint8Array | null = null;
+        let committed = false;
+
+        try {
+          if (typeof payload.user_private_key_b64u === 'string' && payload.user_private_key_b64u.trim()) {
+            const uk = base64UrlToBytes(payload.user_private_key_b64u.trim());
+            if (uk.byteLength !== 32 || isAllZeroBytes(uk)) {
+              uk.fill(0);
+              throw new Error('Ungültiger User-Private-Key im Zero-Knowledge-Tresor.');
+            }
+            decodedUserKey = uk;
+          }
+          const serverTier = resp?.device_tier === 'trusted' && dev.platform !== 'android_tv' ? 'trusted' : 'leaf';
+          if (
+            serverTier === 'trusted' &&
+            typeof payload.user_psk_b64u === 'string' &&
+            payload.user_psk_b64u.trim()
+          ) {
+            const psk = base64UrlToBytes(payload.user_psk_b64u.trim());
+            if (psk.byteLength === 32 && !isAllZeroBytes(psk)) {
+              decodedUserPsk = psk;
+            } else {
+              psk.fill(0);
+            }
+          }
+          if (payload.live_app_keys && typeof payload.live_app_keys === 'object') {
+            for (const [kvStr, keyB64u] of Object.entries(payload.live_app_keys)) {
+              if (!/^[1-9]\d{0,15}$/.test(kvStr) || typeof keyB64u !== 'string') {
+                throw new Error('Ungültiger Live-App-Key im Zero-Knowledge-Tresor.');
+              }
+              const kv = Number(kvStr);
+              const kb = base64UrlToBytes(keyB64u);
+              if (kb.byteLength !== 32 || isAllZeroBytes(kb)) {
+                kb.fill(0);
+                throw new Error('Ungültige Live-App-Key-Länge im Zero-Knowledge-Tresor.');
+              }
+              decodedLiveAppKeys.push([kv, kb]);
+            }
+          }
+
+          const effectiveUserHash = String(resp?.user_hash || payload.user_hash || '').trim();
+          if (!effectiveUserHash || !CONTRACT_ID_REGEX.test(effectiveUserHash)) {
+            throw new Error('Ungültige Benutzer-Kennung in der Login-Antwort.');
+          }
+          if (decodedUserPsk && dev.device_id) {
+            derivedDevicePsk = await deriveDevicePsk(decodedUserPsk, effectiveUserHash, dev.device_id);
+          }
+
+          const prevMeta: TeleportKeyringMeta = {
+            ...this.meta,
+            origins: [...this.meta.origins],
+          };
+          try {
+            if (payload.admin_ed25519_pubkey) {
+              this.pinAdminEd25519PubKeyTofu(payload.admin_ed25519_pubkey, 'recovery');
+            }
+            if (payload.beacon_chat_id) {
+              this.pinBeaconChatIdTofu(payload.beacon_chat_id);
+            }
+          } catch (tofuErr) {
+            this.meta = prevMeta;
+            throw tofuErr;
+          }
+
+          const nextLive = new Map<number, Uint8Array>();
+          let highestKv = 0;
+          for (const [kv, kb] of decodedLiveAppKeys) {
+            nextLive.set(kv, kb);
+            if (kv > highestKv) highestKv = kv;
+          }
+
+          const prevUserKey = this.userPrivateKey;
+          const prevDevicePsk = this.devicePsk;
+          const prevUserPsk = this.userPsk;
+          const prevLive = new Map(this.liveAppKeys);
+
+          this.meta.user_hash = effectiveUserHash;
+          this.meta.device_tier = serverTier;
+          this.meta.is_vip = Boolean(resp?.user?.isVip || resp?.user?.isAdmin);
+          this.meta.role = resp?.user?.isAdmin ? 'admin' : serverTier === 'trusted' ? 'trusted' : 'member';
+          this.meta.highest_seen_key_version = Math.max(highestKv, Number(payload.highest_seen_key_version || 0));
+          if (Array.isArray(payload.origins)) {
+            for (const rawOrigin of payload.origins) {
+              const safeOrigin = normalizeSafeRecoveryOrigin(rawOrigin);
+              if (safeOrigin && !this.meta.origins.includes(safeOrigin)) {
+                this.meta.origins.push(safeOrigin);
+              }
+            }
+          }
+          if (decodedUserKey) {
+            this.userPrivateKey = decodedUserKey;
+          }
+          this.userPsk = decodedUserPsk;
+          this.devicePsk = derivedDevicePsk;
+          this.liveAppKeys = nextLive;
+          if (decodedLiveAppKeys.length > 0) {
+            this.liveAppKeyMutationEpoch++;
+          }
+          const v1Tok = String(resp?.v1SessionToken || resp?.sessionToken || '').trim();
+          if (v1Tok) {
+            this.setSessionToken(v1Tok);
+          }
+
+          await this.persistToHardwareStorage();
+          this.clearExplicitLogoutState();
+          committed = true;
+
+          if (prevUserKey && prevUserKey !== this.userPrivateKey) prevUserKey.fill(0);
+          if (prevDevicePsk && prevDevicePsk !== this.devicePsk) prevDevicePsk.fill(0);
+          if (prevUserPsk && prevUserPsk !== this.userPsk) prevUserPsk.fill(0);
+          for (const [, oldBytes] of prevLive.entries()) oldBytes.fill(0);
+
+          if (decodedLiveAppKeys.length > 0) {
+            this.emitLiveAppKeyAvailable('password_login');
+          }
+          return { ok: true, user_hash: effectiveUserHash };
+        } finally {
+          if (!committed) {
+            decodedUserKey?.fill(0);
+            decodedUserPsk?.fill(0);
+            derivedDevicePsk?.fill(0);
+            for (const [, kb] of decodedLiveAppKeys) kb.fill(0);
+          }
+        }
+      } finally {
+        dispose();
+      }
+    };
+
+    return {
+      authProofB64u,
+      deviceBundle: {
+        device_id: dev.device_id,
+        device_pubkey_b64u: dev.ed25519_pub_b64u,
+        enc_pub_key: dev.x25519_pub_b64u,
+        enc_key_sig_b64u: k2EncSig,
+        device_name: dev.device_name,
+        platform: dev.platform,
+      },
+      applyLoginResponse,
+      dispose,
+    };
+  }
+
   public async loadEncryptedBackupFromCloudStorage(): Promise<string | null> {
     const tg = getTelegramWebApp();
     if (!tg?.CloudStorage) return null;
@@ -7776,6 +8121,9 @@ export class TelePortClientKeyring {
     }
     if (c === 'DEVICE_REVOKED' || c === 'USER_REVOKED' || c === 'USER_REVOKED_OR_INACTIVE') {
       return 'Dieses Gerät oder Konto ist derzeit gesperrt. Bitte melde dich beim Gastgeber.';
+    }
+    if (c === 'TRUSTED_INVITE_REQUIRES_LIVE_PAIRING') {
+      return 'Dein Konto ist bereits eingerichtet. Bitte kopple dieses Gerät stattdessen mit dem 6-stelligen Live-Code von deinem Hauptgerät, damit dein bestehender Schlüssel erhalten bleibt.';
     }
     if (c === 'RATE_LIMITED') {
       return 'Zu viele Versuche in kurzer Zeit. Bitte warte kurz und probiere es gleich noch einmal.';

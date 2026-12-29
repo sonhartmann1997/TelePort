@@ -278,6 +278,7 @@ async function tpV14EnsureAdditiveSchema(rawDb) {
       "storage_channels",
       "guest_passes",
       "welcome_envelopes",
+      "club_cards",
     ];
     const inspectStmts = [
       rawDb.prepare("SELECT name, type, sql FROM sqlite_master WHERE type IN ('table', 'index')"),
@@ -393,6 +394,28 @@ async function tpV14EnsureAdditiveSchema(rawDb) {
         "media_sources",
         `CREATE INDEX IF NOT EXISTS idx_media_sources_revision ON media_sources (revision_id, media_id, season, episode, key_version, is_deleted)`,
       ],
+      [
+        "br_password_accounts",
+        "allowed_users",
+        `CREATE TABLE IF NOT EXISTS br_password_accounts (
+      user_hash TEXT PRIMARY KEY,
+      username_norm TEXT NOT NULL UNIQUE,
+      username_display TEXT NOT NULL,
+      auth_verifier_hash TEXT NOT NULL,
+      auth_salt_hex TEXT NOT NULL,
+      kdf_salt_b64u TEXT NOT NULL DEFAULT '',
+      encrypted_vault_envelope_b64u TEXT NOT NULL DEFAULT '',
+      envelope_version INTEGER NOT NULL DEFAULT 1,
+      created_at INTEGER NOT NULL,
+      updated_at INTEGER NOT NULL,
+      FOREIGN KEY (user_hash) REFERENCES allowed_users(user_hash) ON DELETE CASCADE
+    )`,
+      ],
+      [
+        "idx_br_password_accounts_username",
+        "br_password_accounts",
+        `CREATE INDEX IF NOT EXISTS idx_br_password_accounts_username ON br_password_accounts (username_norm)`,
+      ],
     ];
 
     const missingCreateStmts = [];
@@ -417,6 +440,11 @@ async function tpV14EnsureAdditiveSchema(rawDb) {
         "welcome_envelopes",
         "strict_target",
         "ALTER TABLE welcome_envelopes ADD COLUMN strict_target INTEGER NOT NULL DEFAULT 0",
+      ],
+      [
+        "club_cards",
+        "paired_card_id",
+        "ALTER TABLE club_cards ADD COLUMN paired_card_id TEXT NOT NULL DEFAULT ''",
       ],
       [
         "allowed_users",
@@ -510,6 +538,69 @@ async function tpV14EnsureAdditiveSchema(rawDb) {
         const errMsg = String(alterErr?.message || alterErr?.cause?.message || alterErr || "");
         if (!/duplicate column name/i.test(errMsg)) throw alterErr;
       }
+    }
+
+    const weSql = tableSqlMap.get("welcome_envelopes") || "";
+    const ccSql = tableSqlMap.get("club_cards") || "";
+    const needsWeBurnedRebuild = Boolean(weSql && !/'burned'/i.test(weSql));
+    const needsCcBurnedRebuild = Boolean(ccSql && !/'burned'/i.test(ccSql));
+    if (needsWeBurnedRebuild || needsCcBurnedRebuild) {
+      const rbStmts = [rawDb.prepare("PRAGMA defer_foreign_keys = ON")];
+      if (needsWeBurnedRebuild) {
+        const hasStrict = /\bstrict_target\b/i.test(weSql) || Boolean(tableColsMap.get("welcome_envelopes")?.has("strict_target"));
+        rbStmts.push(
+          rawDb.prepare("DROP TABLE IF EXISTS welcome_envelopes_v4"),
+          rawDb.prepare(
+            "CREATE TABLE welcome_envelopes_v4 (invite_id TEXT PRIMARY KEY,claim_token_hash_b64u TEXT NOT NULL,envelope_b64u TEXT NOT NULL,role TEXT NOT NULL DEFAULT 'vip' CHECK (role IN ('vip')),device_tier TEXT NOT NULL DEFAULT 'leaf' CHECK (device_tier IN ('leaf','trusted')),label_hint_enc TEXT NOT NULL DEFAULT '',target_user_hash TEXT NOT NULL DEFAULT '',strict_target INTEGER NOT NULL DEFAULT 0 CHECK (strict_target IN (0,1)),claimed_by_device_id TEXT NOT NULL DEFAULT '',claim_lock_until_ms INTEGER NOT NULL DEFAULT 0,failed_attempts INTEGER NOT NULL DEFAULT 0,expires_at_ms INTEGER NOT NULL,created_at_ms INTEGER NOT NULL,status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','claimed_lock','completed','revoked','burned')))"
+          ),
+          rawDb.prepare(
+            `INSERT INTO welcome_envelopes_v4 (invite_id,claim_token_hash_b64u,envelope_b64u,role,device_tier,label_hint_enc,target_user_hash,strict_target,claimed_by_device_id,claim_lock_until_ms,failed_attempts,expires_at_ms,created_at_ms,status) SELECT invite_id,claim_token_hash_b64u,envelope_b64u,role,device_tier,label_hint_enc,target_user_hash,${hasStrict ? "COALESCE(strict_target,0)" : "0"},claimed_by_device_id,claim_lock_until_ms,failed_attempts,expires_at_ms,created_at_ms,status FROM welcome_envelopes`
+          ),
+          rawDb.prepare("DROP TABLE welcome_envelopes"),
+          rawDb.prepare("ALTER TABLE welcome_envelopes_v4 RENAME TO welcome_envelopes"),
+          rawDb.prepare(
+            "CREATE INDEX IF NOT EXISTS idx_welcome_envelopes_status_exp ON welcome_envelopes (status,expires_at_ms)"
+          )
+        );
+      }
+      if (needsCcBurnedRebuild) {
+        const ccCols = tableColsMap.get("club_cards");
+        const hasTier = /\bdevice_tier\b/i.test(ccSql) || Boolean(ccCols?.has("device_tier"));
+        const hasPaired = /\bpaired_card_id\b/i.test(ccSql) || Boolean(ccCols?.has("paired_card_id"));
+        const hasExp = /\bexpires_at_ms\b/i.test(ccSql) || Boolean(ccCols?.has("expires_at_ms"));
+        const hasMaxC = /\bmax_claims\b/i.test(ccSql) || Boolean(ccCols?.has("max_claims"));
+        const hasClaimsC = /\bclaims_count\b/i.test(ccSql) || Boolean(ccCols?.has("claims_count"));
+        const hasReqTg = /\brequire_telegram\b/i.test(ccSql) || Boolean(ccCols?.has("require_telegram"));
+        rbStmts.push(
+          rawDb.prepare("DROP TABLE IF EXISTS club_cards_v4"),
+          rawDb.prepare(
+            "CREATE TABLE club_cards_v4 (card_id TEXT PRIMARY KEY,user_hash TEXT NOT NULL,claim_token_hash_b64u TEXT NOT NULL,envelope_b64u TEXT NOT NULL,device_tier TEXT NOT NULL DEFAULT 'leaf' CHECK (device_tier IN ('leaf','trusted')),paired_card_id TEXT NOT NULL DEFAULT '',failed_attempts INTEGER NOT NULL DEFAULT 0,status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active','revoked','burned')),created_at_ms INTEGER NOT NULL,last_used_at_ms INTEGER NOT NULL DEFAULT 0,expires_at_ms INTEGER NOT NULL DEFAULT 0,max_claims INTEGER NOT NULL DEFAULT 0,claims_count INTEGER NOT NULL DEFAULT 0,require_telegram INTEGER NOT NULL DEFAULT 0 CHECK (require_telegram IN (0,1)),FOREIGN KEY (user_hash) REFERENCES allowed_users(user_hash) ON DELETE CASCADE)"
+          ),
+          rawDb.prepare(
+            `INSERT INTO club_cards_v4 (card_id,user_hash,claim_token_hash_b64u,envelope_b64u,device_tier,paired_card_id,failed_attempts,status,created_at_ms,last_used_at_ms,expires_at_ms,max_claims,claims_count,require_telegram) SELECT card_id,user_hash,claim_token_hash_b64u,envelope_b64u,${hasTier ? "COALESCE(device_tier,'leaf')" : "'leaf'"},${hasPaired ? "COALESCE(paired_card_id,'')" : "''"},failed_attempts,status,created_at_ms,last_used_at_ms,${hasExp ? "COALESCE(expires_at_ms,0)" : "0"},${hasMaxC ? "COALESCE(max_claims,0)" : "0"},${hasClaimsC ? "COALESCE(claims_count,0)" : "0"},${hasReqTg ? "COALESCE(require_telegram,0)" : "0"} FROM club_cards WHERE EXISTS (SELECT 1 FROM allowed_users au WHERE au.user_hash = club_cards.user_hash)`
+          ),
+          rawDb.prepare("DROP TABLE club_cards"),
+          rawDb.prepare("ALTER TABLE club_cards_v4 RENAME TO club_cards"),
+          rawDb.prepare("CREATE INDEX IF NOT EXISTS idx_club_cards_user_status ON club_cards (user_hash,status)"),
+          rawDb.prepare("CREATE INDEX IF NOT EXISTS idx_club_cards_paired ON club_cards (paired_card_id,user_hash)")
+        );
+      }
+      if (typeof rawDb.batch === "function") {
+        await tpV1RunD1BatchWithRetry(rawDb, rbStmts);
+      } else {
+        for (const stmt of rbStmts) {
+          if (typeof countD1Subrequest === "function") countD1Subrequest();
+          await stmt.run();
+        }
+      }
+    }
+    if (existingObjects.has("club_cards") && !existingObjects.has("idx_club_cards_paired")) {
+      try {
+        if (typeof countD1Subrequest === "function") countD1Subrequest();
+        await rawDb
+          .prepare("CREATE INDEX IF NOT EXISTS idx_club_cards_paired ON club_cards (paired_card_id, user_hash)")
+          .run();
+      } catch {}
     }
 
     return { hasSlabDeliveryPk, ready: true };

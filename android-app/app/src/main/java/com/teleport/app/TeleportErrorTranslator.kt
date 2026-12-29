@@ -31,6 +31,16 @@ class TeleportWorkerApiException(
 )
 
 /**
+ * Raised when a `409 DEVICE_ID_CONFLICT` occurs while this device already holds an active local
+ * telegram-free `br_` account with live keys. Requires explicit user confirmation before
+ * rotating/replacing the existing local account keys.
+ */
+class ExistingBrAccountReplaceConfirmationRequiredException(
+    val existingUserHash: String,
+    detailMessage: String = "Auf diesem Gerät ist bereits ein aktives TelePort-Konto ohne Telegram eingerichtet. Möchtest du das bestehende Konto wirklich ersetzen?"
+) : IOException(detailMessage)
+
+/**
  * Central German error translator for Cloudflare Worker & network errors across
  * Pairing, Catalog-Sync, Delivery, and Setup UIs (Smartphone Touch & Fire TV D-Pad).
  */
@@ -80,6 +90,8 @@ object TeleportErrorTranslator {
         "INVITE_REVOKED",
         "INVITE_NOT_FOUND",
         "INVITE_STRICT_TARGET_MISMATCH",
+        "TRUSTED_INVITE_REQUIRES_LIVE_PAIRING",
+        "EXISTING_ACCOUNT_REPLACE_CONFIRMATION_REQUIRED",
         "CLUB_CARD_NOT_FOUND",
         "CLUB_CARD_REVOKED",
         "CLUB_CARD_EXPIRED",
@@ -320,6 +332,14 @@ object TeleportErrorTranslator {
                 errorCode = "INVITE_STRICT_TARGET_MISMATCH",
                 userMessage = "Diese Einladung ist fest für ein anderes Konto reserviert und kann hier nicht eingelöst werden."
             )
+            "TRUSTED_INVITE_REQUIRES_LIVE_PAIRING" -> TranslatedError(
+                errorCode = "TRUSTED_INVITE_REQUIRES_LIVE_PAIRING",
+                userMessage = "Für dein Konto existiert bereits ein aktiver Zugang. Kopple dieses weitere Gerät bitte über den 6-stelligen Live-Code, damit dein persönlicher Schlüsselbund synchron bleibt."
+            )
+            "EXISTING_ACCOUNT_REPLACE_CONFIRMATION_REQUIRED" -> TranslatedError(
+                errorCode = "EXISTING_ACCOUNT_REPLACE_CONFIRMATION_REQUIRED",
+                userMessage = "Auf diesem Gerät ist bereits ein aktives Konto gespeichert. Bitte bestätige zuerst, ob das bestehende Konto ersetzt werden soll."
+            )
             "INVALID_CLAIM_TOKEN" -> TranslatedError(
                 errorCode = "INVALID_CLAIM_TOKEN",
                 userMessage = "Der Zugangscode stimmt leider nicht. Bitte prüfe alle Zeichen genau."
@@ -454,6 +474,13 @@ object TeleportErrorTranslator {
                 userMessage = "Geräteuhr ist noch nicht synchronisiert (NTP). Bitte kurz warten und erneut versuchen."
             )
         }
+        if (unwrapped is ExistingBrAccountReplaceConfirmationRequiredException) {
+            return TranslatedError(
+                errorCode = "EXISTING_ACCOUNT_REPLACE_CONFIRMATION_REQUIRED",
+                userMessage = unwrapped.message
+                    ?: "Auf diesem Gerät ist bereits ein aktives Konto gespeichert. Bitte bestätige zuerst, ob das bestehende Konto ersetzt werden soll."
+            )
+        }
         if (unwrapped is TeleportLocalCatalogDb.InsufficientStorageException) {
             return TranslatedError(
                 errorCode = "LOW_STORAGE",
@@ -560,6 +587,7 @@ object TeleportErrorTranslator {
         var depth = 0
         while (depth < 6) {
             if (cur is TeleportWorkerApiException ||
+                cur is ExistingBrAccountReplaceConfirmationRequiredException ||
                 cur is TeleportKeystoreVault.Companion.TofuAdminKeyMismatchException ||
                 cur is TeleportKeystoreVault.Companion.ClockNotSyncedException ||
                 cur is TeleportLocalCatalogDb.InsufficientStorageException ||

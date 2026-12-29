@@ -2623,6 +2623,11 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
         .bind(tgUserHash, brUserHash, deviceId),
       rawDb
         .prepare(
+          "UPDATE OR IGNORE br_password_accounts SET user_hash = ?1 WHERE user_hash = ?2 AND EXISTS (SELECT 1 FROM user_devices WHERE user_hash = ?1 AND device_id = ?3 AND revoked_at IS NULL)"
+        )
+        .bind(tgUserHash, brUserHash, deviceId),
+      rawDb
+        .prepare(
           "UPDATE guest_passes SET owner_user_hash = ?1 WHERE owner_user_hash = ?2 AND EXISTS (SELECT 1 FROM user_devices WHERE user_hash = ?1 AND device_id = ?3 AND revoked_at IS NULL)"
         )
         .bind(tgUserHash, brUserHash, deviceId),
@@ -2633,7 +2638,7 @@ async function handleTeleportV1CoreRequestInner(request, url, env, ctx) {
         .bind(tgUserHash, brUserHash, deviceId),
       rawDb
         .prepare(
-          "DELETE FROM allowed_users WHERE user_hash = ?1 AND user_hash LIKE 'br_%' AND role != 'admin' AND NOT EXISTS (SELECT 1 FROM user_devices WHERE user_hash = ?1) AND NOT EXISTS (SELECT 1 FROM club_cards WHERE user_hash = ?1)"
+          "DELETE FROM allowed_users WHERE user_hash = ?1 AND user_hash LIKE 'br_%' AND role != 'admin' AND NOT EXISTS (SELECT 1 FROM user_devices WHERE user_hash = ?1) AND NOT EXISTS (SELECT 1 FROM club_cards WHERE user_hash = ?1) AND NOT EXISTS (SELECT 1 FROM br_password_accounts WHERE user_hash = ?1)"
         )
         .bind(brUserHash),
     ]);

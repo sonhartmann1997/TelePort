@@ -925,6 +925,13 @@
       !resolvedV1Caller.shadow_quarantine
     ) {
       const isGuestPass = Boolean(resolvedV1Caller.is_guest);
+      let brAcc = null;
+      if (!isGuestPass && resolvedV1Caller.user_hash && typeof getBrPasswordAccountByUserHashFromD1 === "function") {
+        try {
+          brAcc = await getBrPasswordAccountByUserHashFromD1(env, resolvedV1Caller.user_hash);
+        } catch {}
+      }
+      const brUsername = String(brAcc?.username_display || "").trim();
       return {
         isAuthenticated: true,
         isGuest: isGuestPass,
@@ -942,7 +949,11 @@
         user: {
           telegramId: "",
           tgUsername: "",
-          firstName: isGuestPass ? "Gastpass" : "TelePort Mitglied",
+          firstName: isGuestPass ? "Gastpass" : (brUsername || "TelePort Mitglied"),
+          customUsername: brUsername,
+          hasPasswordAccount: Boolean(!isGuestPass && brUsername),
+          isV1Session: true,
+          v1UserHash: String(resolvedV1Caller.user_hash || ""),
           isAdmin: resolvedV1Caller.role === "admin",
           isVip: Boolean(!isGuestPass && (resolvedV1Caller.is_vip || resolvedV1Caller.role === "admin")),
           isGuestPass

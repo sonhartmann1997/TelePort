@@ -1245,6 +1245,19 @@ class TeleportKeystoreVault(context: Context) {
     }
 
     /**
+     * Returns true if this device currently holds an active telegram-free `br_` account
+     * with live catalog keys (`liveAppKeys`). Used to protect working `br_` accounts against
+     * accidental silent rotation/wipe when another invite/club card triggers `409 DEVICE_ID_CONFLICT`.
+     */
+    fun hasActiveLocalBrAccountWithLiveKeys(): Boolean {
+        synchronized(lock) {
+            val snap = getSnapshotLocked()
+            val uh = snap.userHash?.trim().orEmpty()
+            return uh.startsWith("br_") && snap.liveAppKeys.isNotEmpty()
+        }
+    }
+
+    /**
      * Rotates ONLY the device identity (`deviceId`, Ed25519/X25519 keypairs) and clears session/app keys,
      * strictly preserving `localDbKey` (SQLCipher catalog), `adminEd25519PubkeyB64u`/`beaconChatId` (TOFU pin),
      * server API config, and user-supplied BYO Telegram credentials.

@@ -96,12 +96,45 @@
           tpSetButtonBusyClient(targetBtn, true, "Wird gesendet…");
         }
         if (fb) { fb.style.color = "#fbbf24"; fb.textContent = "⏳ Prüfe Zugangsdaten..."; }
+        let preparedZk = null;
         try {
-          const r = await apiFetchJson(API_BASE + "/auth/login", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ username, password, totpCode })
-          });
+          let r = null;
+          let isZkFlow = false;
+          if (!totpCode && window.TelePortKeyring && typeof window.TelePortKeyring.prepareZeroKnowledgePasswordLogin === "function") {
+            let loginParams = null;
+            try {
+              loginParams = await apiFetchJson(API_BASE + "/auth/login-params", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ username })
+              });
+            } catch (_lpErr) {}
+            if (loginParams && loginParams.ok && loginParams.accountType === "br" && loginParams.kdfSaltB64u) {
+              isZkFlow = true;
+              if (fb) { fb.style.color = "#fbbf24"; fb.textContent = "⏳ Leite Zero-Knowledge-Beweis lokal ab..."; }
+              preparedZk = await window.TelePortKeyring.prepareZeroKnowledgePasswordLogin(
+                username,
+                password,
+                loginParams.kdfSaltB64u
+              );
+              r = await apiFetchJson(API_BASE + "/auth/login", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({
+                  username,
+                  authProofB64u: preparedZk.authProofB64u,
+                  ...preparedZk.deviceBundle
+                })
+              });
+            }
+          }
+          if (!isZkFlow) {
+            r = await apiFetchJson(API_BASE + "/auth/login", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ username, password, totpCode })
+            });
+          }
           if (r && r.requires2fa) {
             if (tWrap) tWrap.style.display = "flex";
             if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
@@ -123,11 +156,15 @@
             if (fb) { fb.style.color = "#f87171"; fb.textContent = "❌ " + (r?.error || "Login fehlgeschlagen."); }
             return;
           }
+          if (isZkFlow && preparedZk) {
+            if (fb) { fb.style.color = "#fbbf24"; fb.textContent = "⏳ Entschlüssele deinen Film-Schlüssel-Tresor lokal..."; }
+            await preparedZk.applyLoginResponse(r);
+          }
           if (typeof setExplicitLogoutActiveClient === "function") setExplicitLogoutActiveClient(false);
           if (typeof bumpClientAuthEpochClient === "function") bumpClientAuthEpochClient();
-          sessionToken = r.sessionToken || "";
+          sessionToken = r.sessionToken || r.v1SessionToken || "";
           if (typeof tpSafeLocalStorageSetClient === "function") {
-            tpSafeLocalStorageSetClient("tma_session_token", sessionToken, { source: "web_login_session" });
+            tpSafeLocalStorageSetClient("tma_session_token", sessionToken, { source: isZkFlow ? "zk_password_login" : "web_login_session" });
           } else {
             try { localStorage.setItem("tma_session_token", sessionToken); } catch (e) {}
           }
@@ -137,11 +174,20 @@
           if (typeof window.saveCachedAuthUserSnapshot === "function") window.saveCachedAuthUserSnapshot(sessionToken, r.user, false);
           state.isAuthenticated = true;
           state.authUser = r.user;
-          chatId = String(r.user.telegramId);
+          chatId = r.user && r.user.telegramId ? String(r.user.telegramId) : ("v1:" + String(r.user_hash || "").slice(0, 12));
           clearClientMediaCaches();
           updateSyncBadge();
           closeAccountModalClient(false);
-          if (sessionToken && window.TelePortKeyring && typeof window.TelePortKeyring.authenticateWebSession === "function") {
+          if (isZkFlow) {
+            window._tpStatusBannerDismissed = false;
+            if (typeof syncDeviceOnboardingAutoCheckClient === "function") {
+              try { syncDeviceOnboardingAutoCheckClient(); } catch (_ac) {}
+            }
+            refreshTeleportStatusAmpelBannerClient();
+            if (window.TelePortCatalog && typeof window.TelePortCatalog.syncCatalogDelta === "function") {
+              window.TelePortCatalog.syncCatalogDelta({ forceFull: false }).catch(() => {});
+            }
+          } else if (sessionToken && window.TelePortKeyring && typeof window.TelePortKeyring.authenticateWebSession === "function") {
             window.TelePortKeyring.authenticateWebSession(sessionToken).then((v1Res) => {
               window._tpStatusBannerDismissed = false;
               if (v1Res && v1Res.ok && v1Res.bootstrapped_tag0) {
@@ -167,6 +213,9 @@
         } catch (err) {
           if (fb) { fb.style.color = "#f87171"; fb.textContent = "❌ " + err.message; }
         } finally {
+          if (preparedZk && typeof preparedZk.dispose === "function") {
+            try { preparedZk.dispose(); } catch (_de) {}
+          }
           authActionInFlight = false;
           if (typeof tpSetButtonBusyClient === "function") {
             tpSetButtonBusyClient(targetBtn, false);
@@ -190,12 +239,32 @@
         if (typeof tpSetButtonBusyClient === "function") {
           tpSetButtonBusyClient(targetBtn, true, "Wird gesendet…");
         }
-        if (fb) { fb.style.color = "#fbbf24"; fb.textContent = "⏳ Verschlüssele Passwort (PBKDF2-SHA256) & sichere Account..."; }
+        const isBrV1Account = Boolean(state.authUser && state.authUser.isV1Session && !state.authUser.telegramId);
+        if (fb) {
+          fb.style.color = "#fbbf24";
+          fb.textContent = isBrV1Account
+            ? "⏳ Verschlüssele Schlüssel lokal (Zero-Knowledge PBKDF2 + AES-256-GCM)..."
+            : "⏳ Verschlüssele Passwort (PBKDF2-SHA256) & sichere Account...";
+        }
         try {
+          let payloadBody = { customUsername, password };
+          if (isBrV1Account) {
+            if (!window.TelePortKeyring || typeof window.TelePortKeyring.exportZeroKnowledgePasswordBundle !== "function") {
+              if (fb) { fb.style.color = "#f87171"; fb.textContent = "❌ Krypto-Modul ist nicht bereit. Bitte Seite neu laden."; }
+              return;
+            }
+            const zkBundle = await window.TelePortKeyring.exportZeroKnowledgePasswordBundle(customUsername, password);
+            payloadBody = {
+              customUsername,
+              kdfSaltB64u: zkBundle.kdfSaltB64u,
+              authProofB64u: zkBundle.authProofB64u,
+              encryptedVaultEnvelopeB64u: zkBundle.encryptedVaultEnvelopeB64u
+            };
+          }
           const r = await apiFetchJson(API_BASE + "/auth/set-account", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ customUsername, password })
+            body: JSON.stringify(payloadBody)
           });
           if (!r || !r.ok) {
             if (fb) { fb.style.color = "#f87171"; fb.textContent = "❌ " + (r?.error || "Speichern fehlgeschlagen."); }
@@ -214,7 +283,12 @@
             window.saveCachedAuthUserSnapshot(sessionToken, r.user, Boolean(state.hasInitData));
           }
           updateSyncBadge();
-          if (fb) { fb.style.color = "#34d399"; fb.textContent = "✅ Account erfolgreich abgesichert! Du kannst dich jetzt von überall (auch ohne Telegram initData) als „" + customUsername + "“ einloggen."; }
+          if (fb) {
+            fb.style.color = "#34d399";
+            fb.textContent = isBrV1Account
+              ? "✅ Zero-Knowledge-Zugang gespeichert! Du kannst dich jetzt auf neuen Geräten ohne Telegram als „" + customUsername + "“ einloggen."
+              : "✅ Account erfolgreich abgesichert! Du kannst dich jetzt von überall (auch ohne Telegram initData) als „" + customUsername + "“ einloggen.";
+          }
         } catch (err) {
           if (fb) { fb.style.color = "#f87171"; fb.textContent = "❌ " + err.message; }
         } finally {
