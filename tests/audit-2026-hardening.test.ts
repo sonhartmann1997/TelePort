@@ -2972,11 +2972,11 @@ assert rejected_tbl, "_query_d1_table_row_count must enforce strict table allowl
     );
     assert.ok(
       mixinVipSrc.includes('sw_require_tg.set_active(False)') &&
-        mixinVipSrc.includes('Ohne Telegram (Passwort/Kopplung erlaubt)') &&
+        mixinVipSrc.includes('Ohne Telegram (Abspielgerät / Browser-Konto)') &&
         mixinVipSrc.includes('Telegram-Pflicht bei Ersteinlösung') &&
         mixinVipSrc.includes('"--require-telegram"') &&
         mixinVipSrc.includes('"--allow-unbound-browser"'),
-      'Flatpak club-card dialog must default to no Telegram requirement (friends via br_/password/pairing) while passing explicit CLI flags'
+      'Flatpak club-card dialog must default to no Telegram requirement (honest leaf/browser-account label) while passing explicit CLI flags'
     );
 
     // 30a. Fallback create failure MUST immediately revoke primaryCardId

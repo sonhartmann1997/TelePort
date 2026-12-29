@@ -737,16 +737,18 @@ async function runTests(): Promise<void> {
     );
     insertUser.run('br_orphan_dead_01', 'member', 'active', oldTs, oldTs);
     insertUser.run('br_orphan_revoked_01', 'member', 'revoked', oldTs, oldTs);
+    insertUser.run('br_orphan_quarantine_01', 'member', 'shadow_quarantine', oldTs, oldTs);
     insertUser.run('br_orphan_admin_01', 'admin', 'active', oldTs, oldTs);
     insertUser.run('br_active_card_owner', 'member', 'active', oldTs, oldTs);
+    insertUser.run('br_exhausted_card_owner', 'member', 'active', oldTs, oldTs);
 
-    // Seed club_cards: old expired, old revoked, old exhausted, plus active card
+    // Seed club_cards: old expired, old revoked (deleted), old exhausted (preserved for same-device re-claim), plus active card
     const insertCard = sqlite.prepare(
       "INSERT INTO club_cards (card_id, user_hash, claim_token_hash_b64u, envelope_b64u, device_tier, failed_attempts, status, created_at_ms, last_used_at_ms, expires_at_ms, max_claims, claims_count, require_telegram) VALUES (?, ?, 'ch', '', 'leaf', 0, ?, ?, ?, ?, ?, ?, 0)"
     );
     insertCard.run('cc_old_expired', 'br_orphan_dead_01', 'active', oldTs - DAY, 0, oldTs, 0, 0);
     insertCard.run('cc_old_revoked', 'br_orphan_dead_01', 'revoked', oldTs, 0, 0, 0, 0);
-    insertCard.run('cc_old_exhausted', 'br_orphan_dead_01', 'active', oldTs, oldTs, 0, 1, 1);
+    insertCard.run('cc_old_exhausted', 'br_exhausted_card_owner', 'active', oldTs, oldTs, 0, 1, 1);
     insertCard.run('cc_still_active', 'br_active_card_owner', 'active', oldTs, 0, now + 30 * DAY, 1, 0);
 
     await workerScheduled({ scheduledTime: now, forceCleanup: true }, env, ctx);
@@ -756,14 +758,16 @@ async function runTests(): Promise<void> {
 
     assert.equal(sqlite.prepare('SELECT 1 FROM club_cards WHERE card_id = ?').get('cc_old_expired'), undefined);
     assert.equal(sqlite.prepare('SELECT 1 FROM club_cards WHERE card_id = ?').get('cc_old_revoked'), undefined);
-    assert.equal(sqlite.prepare('SELECT 1 FROM club_cards WHERE card_id = ?').get('cc_old_exhausted'), undefined);
+    assert.ok(sqlite.prepare('SELECT 1 FROM club_cards WHERE card_id = ?').get('cc_old_exhausted'), 'Exhausted active card must stay for same-device re-claim and paired _fb tracking');
     assert.ok(sqlite.prepare('SELECT 1 FROM club_cards WHERE card_id = ?').get('cc_still_active'));
 
     // Orphan br_ account deleted AFTER its dead club cards were cleaned up; protected rows stay intact
     assert.equal(sqlite.prepare('SELECT 1 FROM allowed_users WHERE user_hash = ?').get('br_orphan_dead_01'), undefined);
     assert.ok(sqlite.prepare('SELECT 1 FROM allowed_users WHERE user_hash = ?').get('br_orphan_revoked_01'));
+    assert.ok(sqlite.prepare('SELECT 1 FROM allowed_users WHERE user_hash = ?').get('br_orphan_quarantine_01'), 'shadow_quarantine accounts must never be deleted by hygiene cleanup');
     assert.ok(sqlite.prepare('SELECT 1 FROM allowed_users WHERE user_hash = ?').get('br_orphan_admin_01'));
     assert.ok(sqlite.prepare('SELECT 1 FROM allowed_users WHERE user_hash = ?').get('br_active_card_owner'));
+    assert.ok(sqlite.prepare('SELECT 1 FROM allowed_users WHERE user_hash = ?').get('br_exhausted_card_owner'));
 
     // Second scheduled run on clean state MUST perform 0 D1 writes!
     const writesBeforeCleanRun = d1.writeCount;

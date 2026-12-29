@@ -492,7 +492,7 @@ async function handleTeleportK2AdminRequest(request, url, env, rawDb, method, pa
     const revRes = await d1BatchChunked(rawDb, [
       rawDb
         .prepare(
-          "UPDATE welcome_envelopes SET status = 'revoked', envelope_b64u = '', claim_lock_until_ms = 0 WHERE invite_id = ?1"
+          "UPDATE welcome_envelopes SET status = 'revoked', envelope_b64u = '', claim_lock_until_ms = 0 WHERE invite_id = ?1 AND status != 'completed'"
         )
         .bind(inviteId),
     ]);
@@ -1291,7 +1291,7 @@ async function handleTeleportK2Request(request, url, env, _ctx, method, pathname
       await tpV1RunD1BatchWithRetry(rawDb, [
         rawDb
           .prepare(
-            "UPDATE welcome_envelopes SET status = 'revoked', envelope_b64u = '', claim_lock_until_ms = 0 WHERE invite_id = ?1"
+            "UPDATE welcome_envelopes SET status = 'revoked', envelope_b64u = '', claim_lock_until_ms = 0 WHERE invite_id = ?1 AND status != 'completed'"
           )
           .bind(inviteId),
       ]);
@@ -1301,7 +1301,7 @@ async function handleTeleportK2Request(request, url, env, _ctx, method, pathname
       await tpV1RunD1BatchWithRetry(rawDb, [
         rawDb
           .prepare(
-            "UPDATE welcome_envelopes SET status = 'revoked', envelope_b64u = '', claim_lock_until_ms = 0 WHERE invite_id = ?1"
+            "UPDATE welcome_envelopes SET status = 'revoked', envelope_b64u = '', claim_lock_until_ms = 0 WHERE invite_id = ?1 AND status != 'completed'"
           )
           .bind(inviteId),
       ]);

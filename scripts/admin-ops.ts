@@ -460,12 +460,25 @@ export interface UserPskStore {
   pending_invites: Record<string, PendingInvitePskRecord>;
 }
 
+function readTextFileNoFollowUtf8(filePath: string): string {
+  const fd = fs.openSync(filePath, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
+  try {
+    const st = fs.fstatSync(fd);
+    if (!st.isFile()) {
+      throw new Error(`PRIVATE_FILE_NOT_A_FILE: '${filePath}' must be a regular file`);
+    }
+    return fs.readFileSync(fd, 'utf8');
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
 export function loadUserPskStore(vaultDir: string): UserPskStore {
   const p = path.join(path.resolve(vaultDir), 'user-psks.json');
   const empty: UserPskStore = { version: 1, users: {}, pending_invites: {} };
   if (!fs.existsSync(p)) return empty;
   try {
-    const parsed = JSON.parse(fs.readFileSync(p, 'utf8')) as Partial<UserPskStore>;
+    const parsed = JSON.parse(readTextFileNoFollowUtf8(p)) as Partial<UserPskStore>;
     const users: Record<string, UserPskRecord> = {};
     if (parsed.users && typeof parsed.users === 'object') {
       for (const [uh, rec] of Object.entries(parsed.users)) {
@@ -624,7 +637,7 @@ export function syncPendingTrustedInvitePsks(opts: {
       const claimedUh = String(srv.target_user_hash || '').trim();
       const claimedDev = String(srv.claimed_by_device_id || '').trim();
       const expMs = Number(srv.expires_at_ms || rec.expires_at_ms || 0);
-      if ((st === 'completed' || st === 'claimed_lock') && claimedUh) {
+      if (st === 'completed' && claimedUh) {
         const existing = store.users[claimedUh];
         if (!existing || !String(existing.user_psk_b64u || '').trim()) {
           store.users[claimedUh] = {
@@ -635,17 +648,25 @@ export function syncPendingTrustedInvitePsks(opts: {
           };
           changed = true;
           boundUsers.push({ invite_id: invId, user_hash: claimedUh });
-        } else if (!existing.label && rec.label) {
-          existing.label = rec.label;
-          changed = true;
+        } else {
+          if (existing.user_psk_b64u.trim() !== rec.user_psk_b64u.trim()) {
+            console.warn(
+              `[WARN] TRUSTED_PSK_MISMATCH: Invite '${invId}' wurde vom bestehenden Konto '${claimedUh}' mit abweichendem user_psk eingelöst. Bestehender PSK bleibt erhalten — betroffenes Gerät bei nächster Key-Rotation prüfen/neu koppeln.`
+            );
+          }
+          if (!existing.label && rec.label) {
+            existing.label = rec.label;
+            changed = true;
+          }
         }
         if (rec.label) {
           saveAdminContactLabel(opts.vaultDir, claimedUh, rec.label);
         }
-        if (st === 'completed') {
-          delete store.pending_invites[key];
-          changed = true;
-        }
+        delete store.pending_invites[key];
+        changed = true;
+        continue;
+      }
+      if (st === 'claimed_lock') {
         continue;
       }
       if (
@@ -1060,7 +1081,7 @@ function loadVipInvitesMetaStore(vaultDir: string): Record<string, VipInviteLoca
   const p = path.join(path.resolve(vaultDir), 'vip-invites-meta.json');
   if (!fs.existsSync(p)) return {};
   try {
-    const parsed = JSON.parse(fs.readFileSync(p, 'utf8')) as unknown;
+    const parsed = JSON.parse(readTextFileNoFollowUtf8(p)) as unknown;
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
       throw new Error('Expected JSON object');
     }
@@ -1078,7 +1099,7 @@ function loadClubCardsLocalStore(vaultDir: string): Record<string, ClubCardLocal
   const p = path.join(path.resolve(vaultDir), 'vip-club-cards.json');
   if (!fs.existsSync(p)) return {};
   try {
-    const parsed = JSON.parse(fs.readFileSync(p, 'utf8')) as unknown;
+    const parsed = JSON.parse(readTextFileNoFollowUtf8(p)) as unknown;
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
       throw new Error('Expected JSON object');
     }

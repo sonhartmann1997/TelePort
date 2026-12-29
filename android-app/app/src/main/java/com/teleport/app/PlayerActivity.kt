@@ -81,9 +81,9 @@ import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 
 /**
- * Teleport V1 – Step 3.5: Native Fullscreen `PlayerActivity` (Media3 1.9.0 + Jellyfin FFmpeg + Fire TV 1-GB RAM Protection).
+ * Teleport V1+ – Native Fullscreen `PlayerActivity` (Media3 1.9.0 + Jellyfin FFmpeg + Fire TV 1-GB RAM Protection).
  *
- * Strictly V1-Scope (no trickplay, no audio/sub offset, no offline-koffer):
+ * Includes trickplay thumbnail previews, audio/subtitle delay controls, and offline vault playback support:
  * 1. **Media3 1.9.0 & Jellyfin FFmpeg Decoder (`org.jellyfin.media3:media3-ffmpeg-decoder:1.9.0+1`)**:
  *    - Enforces `DefaultRenderersFactory(context).setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_ON).setEnableDecoderFallback(true)`
  *      so AC3 / EAC3 / DTS / TrueHD / FLAC audio tracks are decoded via Jellyfin FFmpeg whenever hardware passthrough is unavailable.

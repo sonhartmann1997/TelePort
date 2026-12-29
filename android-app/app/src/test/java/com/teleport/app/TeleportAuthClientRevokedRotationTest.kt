@@ -1,8 +1,6 @@
 package com.teleport.app
 
 import android.content.Context
-import kotlinx.coroutines.runBlocking
-import org.json.JSONObject
 import org.junit.After
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
@@ -12,10 +10,16 @@ import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 import java.io.File
+import java.lang.reflect.Modifier
+import kotlin.coroutines.Continuation
+import kotlin.coroutines.CoroutineContext
+import kotlin.coroutines.EmptyCoroutineContext
+import kotlin.coroutines.intrinsics.COROUTINE_SUSPENDED
 
 /**
  * JVM unit tests verifying `DEVICE_REVOKED` / `DEVICE_ID_CONFLICT` automatic device-identity
  * rotation in `TeleportAuthClient` and `TeleportKeystoreVault.rotateDeviceIdentityOnly()`.
+ * Runs inside [IsolatedAndroidTestRuntime] so `org.json.JSONObject` and Android Keystore use JVM fakes.
  */
 class TeleportAuthClientRevokedRotationTest {
 
@@ -36,138 +40,175 @@ class TeleportAuthClientRevokedRotationTest {
         IsolatedAndroidTestRuntime.deleteRecursivelyQuietly(tempDir)
     }
 
-    @Test
-    fun shouldAutoRotateOnDeviceError_matchesOnlyFirstAttemptDeviceLevelErrors() {
-        assertTrue(
-            TeleportAuthClient.shouldAutoRotateOnDeviceError(
-                attempt = 0,
-                statusCode = 403,
-                json = JSONObject("""{"ok":false,"error":"DEVICE_REVOKED"}""")
-            )
-        )
-        assertTrue(
-            TeleportAuthClient.shouldAutoRotateOnDeviceError(
-                attempt = 0,
-                statusCode = 403,
-                json = JSONObject("""{"ok":false,"error":"DEVICE_ID_ALREADY_REVOKED"}""")
-            )
-        )
-        assertTrue(
-            TeleportAuthClient.shouldAutoRotateOnDeviceError(
-                attempt = 0,
-                statusCode = 409,
-                json = JSONObject("""{"ok":false,"error":"DEVICE_ID_CONFLICT"}""")
-            )
-        )
+    private fun loadAuthHarness(): Triple<ClassLoader, Class<*>, Any> {
+        val cl = IsolatedAndroidTestRuntime.newIsolatedClassLoader()
+        val authClass = cl.loadClass("com.teleport.app.TeleportAuthClient")
+        val companion = IsolatedAndroidTestRuntime.getCompanion(authClass)
+        return Triple(cl, authClass, companion)
+    }
 
-        // Never retry on second attempt
-        assertFalse(
-            TeleportAuthClient.shouldAutoRotateOnDeviceError(
-                attempt = 1,
-                statusCode = 403,
-                json = JSONObject("""{"ok":false,"error":"DEVICE_REVOKED"}""")
-            )
-        )
-        assertFalse(
-            TeleportAuthClient.shouldAutoRotateOnDeviceError(
-                attempt = 1,
-                statusCode = 409,
-                json = JSONObject("""{"ok":false,"error":"DEVICE_ID_CONFLICT"}""")
-            )
-        )
+    private fun newFakeJsonObject(cl: ClassLoader, raw: String): Any {
+        val jsonClass = cl.loadClass("org.json.JSONObject")
+        return jsonClass.getConstructor(String::class.java).newInstance(raw)
+    }
 
-        // Never rotate on user-level revocations or unrelated status codes
-        assertFalse(
-            TeleportAuthClient.shouldAutoRotateOnDeviceError(
-                attempt = 0,
-                statusCode = 403,
-                json = JSONObject("""{"ok":false,"error":"USER_REVOKED"}""")
-            )
+    private fun invokeAutoRotateHelper(
+        cl: ClassLoader,
+        companion: Any,
+        rotateFn: () -> Unit,
+        executeAttempt: (Int) -> Any
+    ): Any {
+        val helperMethod = IsolatedAndroidTestRuntime.findMethod(
+            companion.javaClass,
+            "executeWithDeviceRevokedAutoRotation",
+            3
         )
-        assertFalse(
-            TeleportAuthClient.shouldAutoRotateOnDeviceError(
-                attempt = 0,
-                statusCode = 403,
-                json = JSONObject("""{"ok":false,"error":"USER_REVOKED_OR_INACTIVE"}""")
-            )
-        )
-        assertFalse(
-            TeleportAuthClient.shouldAutoRotateOnDeviceError(
-                attempt = 0,
-                statusCode = 500,
-                json = JSONObject("""{"ok":false,"error":"DEVICE_REVOKED"}""")
-            )
-        )
-        assertFalse(
-            TeleportAuthClient.shouldAutoRotateOnDeviceError(
-                attempt = 0,
-                statusCode = 200,
-                json = JSONObject("""{"ok":true}""")
-            )
-        )
+        val rotateAdapter: suspend () -> Unit = { rotateFn() }
+        val execAdapter: suspend (Int) -> Any = { attempt -> executeAttempt(attempt) }
+        var resumed: Any? = null
+        val cont = object : Continuation<Any?> {
+            override val context: CoroutineContext = EmptyCoroutineContext
+            override fun resumeWith(result: Result<Any?>) {
+                resumed = result.getOrThrow()
+            }
+        }
+        val ret = IsolatedAndroidTestRuntime.invokeUnwrapping(companion, helperMethod, rotateAdapter, execAdapter, cont)
+        return (if (ret === COROUTINE_SUSPENDED) resumed else ret)!!
     }
 
     @Test
-    fun executeWithDeviceRevokedAutoRotation_rotatesOnceOnDeviceRevokedAndSucceeds() = runBlocking {
+    fun shouldAutoRotateOnDeviceError_matchesOnlyFirstAttemptDeviceLevelErrors() {
+        val (cl, _, companion) = loadAuthHarness()
+        val checkMethod = IsolatedAndroidTestRuntime.findMethod(
+            companion.javaClass,
+            "shouldAutoRotateOnDeviceError",
+            3
+        )
+
+        fun check(attempt: Int, statusCode: Int, jsonRaw: String): Boolean {
+            val json = newFakeJsonObject(cl, jsonRaw)
+            return IsolatedAndroidTestRuntime.invokeUnwrapping(companion, checkMethod, attempt, statusCode, json) as Boolean
+        }
+
+        assertTrue(check(0, 403, """{"ok":false,"error":"DEVICE_REVOKED"}"""))
+        assertTrue(check(0, 403, """{"ok":false,"error":"DEVICE_ID_ALREADY_REVOKED"}"""))
+        assertTrue(check(0, 409, """{"ok":false,"error":"DEVICE_ID_CONFLICT"}"""))
+
+        // Never retry on second attempt
+        assertFalse(check(1, 403, """{"ok":false,"error":"DEVICE_REVOKED"}"""))
+        assertFalse(check(1, 409, """{"ok":false,"error":"DEVICE_ID_CONFLICT"}"""))
+
+        // Never rotate on user-level revocations or unrelated status codes
+        assertFalse(check(0, 403, """{"ok":false,"error":"USER_REVOKED"}"""))
+        assertFalse(check(0, 403, """{"ok":false,"error":"USER_REVOKED_OR_INACTIVE"}"""))
+        assertFalse(check(0, 500, """{"ok":false,"error":"DEVICE_REVOKED"}"""))
+        assertFalse(check(0, 200, """{"ok":true}"""))
+    }
+
+    @Test
+    fun executeWithDeviceRevokedAutoRotation_rotatesOnceOnDeviceRevokedAndSucceeds() {
+        val (cl, _, companion) = loadAuthHarness()
+        val apiRespClass = cl.loadClass("com.teleport.app.TeleportAuthClient\$ApiResponse")
+        val jsonClass = cl.loadClass("org.json.JSONObject")
+        val ctor = apiRespClass.constructors.first {
+            !Modifier.isPrivate(it.modifiers) &&
+                it.parameterCount == 3 &&
+                it.parameterTypes[0] == Int::class.javaPrimitiveType &&
+                it.parameterTypes[1] == String::class.java &&
+                it.parameterTypes[2] == jsonClass
+        }
+
         var rotations = 0
         val seenAttempts = mutableListOf<Int>()
 
-        val resp = TeleportAuthClient.executeWithDeviceRevokedAutoRotation(
-            rotateDeviceIdentityOnly = { rotations++ },
+        val resp = invokeAutoRotateHelper(
+            cl = cl,
+            companion = companion,
+            rotateFn = { rotations++ },
             executeAttempt = { attempt ->
                 seenAttempts.add(attempt)
                 if (attempt == 0) {
                     val body = """{"ok":false,"error":"DEVICE_REVOKED","device_revoked":true}"""
-                    TeleportAuthClient.ApiResponse(403, body, JSONObject(body))
+                    ctor.newInstance(403, body, newFakeJsonObject(cl, body))
                 } else {
                     val body = """{"ok":true,"status":"claimed_lock","device_id":"dev_fresh_02"}"""
-                    TeleportAuthClient.ApiResponse(200, body, JSONObject(body))
+                    ctor.newInstance(200, body, newFakeJsonObject(cl, body))
                 }
             }
         )
 
-        assertTrue(resp.isSuccessful)
-        assertEquals(200, resp.statusCode)
+        val isSuccessful = IsolatedAndroidTestRuntime.findMethod(apiRespClass, "isSuccessful", 0)
+        val getStatusCode = IsolatedAndroidTestRuntime.findMethod(apiRespClass, "getStatusCode", 0)
+        assertTrue(IsolatedAndroidTestRuntime.invokeUnwrapping(resp, isSuccessful) as Boolean)
+        assertEquals(200, IsolatedAndroidTestRuntime.invokeUnwrapping(resp, getStatusCode) as Int)
         assertEquals(1, rotations)
         assertEquals(listOf(0, 1), seenAttempts)
     }
 
     @Test
-    fun executeWithDeviceRevokedAutoRotation_stopsAfterSingleRotationIfStillRevoked() = runBlocking {
+    fun executeWithDeviceRevokedAutoRotation_stopsAfterSingleRotationIfStillRevoked() {
+        val (cl, _, companion) = loadAuthHarness()
+        val apiRespClass = cl.loadClass("com.teleport.app.TeleportAuthClient\$ApiResponse")
+        val jsonClass = cl.loadClass("org.json.JSONObject")
+        val ctor = apiRespClass.constructors.first {
+            it.parameterCount == 3 &&
+                it.parameterTypes[0] == Int::class.javaPrimitiveType &&
+                it.parameterTypes[1] == String::class.java &&
+                it.parameterTypes[2] == jsonClass
+        }
+
         var rotations = 0
         var calls = 0
 
-        val resp = TeleportAuthClient.executeWithDeviceRevokedAutoRotation(
-            rotateDeviceIdentityOnly = { rotations++ },
+        val resp = invokeAutoRotateHelper(
+            cl = cl,
+            companion = companion,
+            rotateFn = { rotations++ },
             executeAttempt = {
                 calls++
                 val body = """{"ok":false,"error":"DEVICE_REVOKED"}"""
-                TeleportAuthClient.ApiResponse(403, body, JSONObject(body))
+                ctor.newInstance(403, body, newFakeJsonObject(cl, body))
             }
         )
 
-        assertFalse(resp.isSuccessful)
-        assertEquals(403, resp.statusCode)
+        val isSuccessful = IsolatedAndroidTestRuntime.findMethod(apiRespClass, "isSuccessful", 0)
+        val getStatusCode = IsolatedAndroidTestRuntime.findMethod(apiRespClass, "getStatusCode", 0)
+        assertFalse(IsolatedAndroidTestRuntime.invokeUnwrapping(resp, isSuccessful) as Boolean)
+        assertEquals(403, IsolatedAndroidTestRuntime.invokeUnwrapping(resp, getStatusCode) as Int)
         assertEquals(1, rotations)
         assertEquals(2, calls)
     }
 
     @Test
-    fun executeWithDeviceRevokedAutoRotation_neverRotatesOnUserRevoked() = runBlocking {
+    fun executeWithDeviceRevokedAutoRotation_neverRotatesOnUserRevoked() {
+        val (cl, _, companion) = loadAuthHarness()
+        val apiRespClass = cl.loadClass("com.teleport.app.TeleportAuthClient\$ApiResponse")
+        val jsonClass = cl.loadClass("org.json.JSONObject")
+        val ctor = apiRespClass.constructors.first {
+            it.parameterCount == 3 &&
+                it.parameterTypes[0] == Int::class.javaPrimitiveType &&
+                it.parameterTypes[1] == String::class.java &&
+                it.parameterTypes[2] == jsonClass
+        }
+
         var rotations = 0
         var calls = 0
 
-        val resp = TeleportAuthClient.executeWithDeviceRevokedAutoRotation(
-            rotateDeviceIdentityOnly = { rotations++ },
+        val resp = invokeAutoRotateHelper(
+            cl = cl,
+            companion = companion,
+            rotateFn = { rotations++ },
             executeAttempt = {
                 calls++
                 val body = """{"ok":false,"error":"USER_REVOKED"}"""
-                TeleportAuthClient.ApiResponse(403, body, JSONObject(body))
+                ctor.newInstance(403, body, newFakeJsonObject(cl, body))
             }
         )
 
-        assertFalse(resp.isSuccessful)
-        assertEquals(403, resp.statusCode)
+        val isSuccessful = IsolatedAndroidTestRuntime.findMethod(apiRespClass, "isSuccessful", 0)
+        val getStatusCode = IsolatedAndroidTestRuntime.findMethod(apiRespClass, "getStatusCode", 0)
+        assertFalse(IsolatedAndroidTestRuntime.invokeUnwrapping(resp, isSuccessful) as Boolean)
+        assertEquals(403, IsolatedAndroidTestRuntime.invokeUnwrapping(resp, getStatusCode) as Int)
         assertEquals(0, rotations)
         assertEquals(1, calls)
     }
@@ -180,15 +221,15 @@ class TeleportAuthClientRevokedRotationTest {
 
         val getOrCreateIdentity = IsolatedAndroidTestRuntime.findMethod(vaultClass, "getOrCreateDeviceIdentity", 0)
         val getOrCreateLocalDbKey = IsolatedAndroidTestRuntime.findMethod(vaultClass, "getOrCreateLocalDbKey", 0)
-        val pinAdminPubKey = IsolatedAndroidTestRuntime.findMethod(vaultClass, "pinOrVerifyAdminPubKey", 1)
-        val saveCustomApi = IsolatedAndroidTestRuntime.findMethod(vaultClass, "saveCustomTelegramApiCredentials", 2)
+        val pinOrVerifyTofu = IsolatedAndroidTestRuntime.findMethod(vaultClass, "pinOrVerifyTofuVaultConfig", 4)
+        val setCustomApi = IsolatedAndroidTestRuntime.findMethod(vaultClass, "setCustomTgApiCredentials", 2)
         val rotateOnly = IsolatedAndroidTestRuntime.findMethod(vaultClass, "rotateDeviceIdentityOnly", 0)
         val getSnapshot = IsolatedAndroidTestRuntime.findMethod(vaultClass, "getSnapshot", 0)
 
         val idBefore = IsolatedAndroidTestRuntime.invokeUnwrapping(vault, getOrCreateIdentity)!!
         val getDeviceId = IsolatedAndroidTestRuntime.findMethod(idBefore.javaClass, "getDeviceId", 0)
-        val getEdPub = IsolatedAndroidTestRuntime.findMethod(idBefore.javaClass, "getEd25519PubB64u", 0)
-        val getXPub = IsolatedAndroidTestRuntime.findMethod(idBefore.javaClass, "getX25519PubB64u", 0)
+        val getEdPub = IsolatedAndroidTestRuntime.findMethod(idBefore.javaClass, "getDevicePubkeyB64u", 0)
+        val getXPub = IsolatedAndroidTestRuntime.findMethod(idBefore.javaClass, "getDeviceEncPubKeyB64u", 0)
 
         val devIdBefore = IsolatedAndroidTestRuntime.invokeUnwrapping(idBefore, getDeviceId) as String
         val edPubBefore = IsolatedAndroidTestRuntime.invokeUnwrapping(idBefore, getEdPub) as String
@@ -196,10 +237,11 @@ class TeleportAuthClientRevokedRotationTest {
 
         val dbKeyBefore = IsolatedAndroidTestRuntime.invokeUnwrapping(vault, getOrCreateLocalDbKey) as ByteArray
         val adminPin = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
-        IsolatedAndroidTestRuntime.invokeUnwrapping(vault, pinAdminPubKey, adminPin)
-        IsolatedAndroidTestRuntime.invokeUnwrapping(vault, saveCustomApi, 246810, "0123456789abcdef0123456789abcdef")
+        IsolatedAndroidTestRuntime.invokeUnwrapping(vault, pinOrVerifyTofu, adminPin, "-1001234567890", null, null)
+        IsolatedAndroidTestRuntime.invokeUnwrapping(vault, setCustomApi, 246810, "0123456789abcdef0123456789abcdef")
 
-        val idAfter = IsolatedAndroidTestRuntime.invokeUnwrapping(vault, rotateOnly)!!
+        IsolatedAndroidTestRuntime.invokeUnwrapping(vault, rotateOnly)
+        val idAfter = IsolatedAndroidTestRuntime.invokeUnwrapping(vault, getOrCreateIdentity)!!
         val devIdAfter = IsolatedAndroidTestRuntime.invokeUnwrapping(idAfter, getDeviceId) as String
         val edPubAfter = IsolatedAndroidTestRuntime.invokeUnwrapping(idAfter, getEdPub) as String
         val xPubAfter = IsolatedAndroidTestRuntime.invokeUnwrapping(idAfter, getXPub) as String

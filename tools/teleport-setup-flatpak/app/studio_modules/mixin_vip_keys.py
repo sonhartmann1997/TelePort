@@ -1337,9 +1337,9 @@ class VipKeysMixin:
         contact_combo.connect("notify::selected", _on_contact_combo_changed)
 
         binding_row = Adw.ActionRow(
-            title=GLib.markup_escape_text("Bindung: Ohne Telegram (Passwort/Kopplung erlaubt)"),
+            title=GLib.markup_escape_text("Bindung: Ohne Telegram (Abspielgerät / Browser-Konto)"),
             subtitle=GLib.markup_escape_text(
-                "Freunde können diese Clubkarte direkt ohne Telegram-Konto einlösen (Browser-/App-Konto + Passwort/Kopplung)."
+                "Freunde können diese Clubkarte direkt ohne Telegram-Konto einlösen (Abspielgerät ohne Zweitgerät-Kopplung; Passwort-Login für br_-Konten folgt)."
             ),
         )
         binding_pill = Gtk.Label(label="Ohne Telegram", valign=Gtk.Align.CENTER)
@@ -1359,7 +1359,7 @@ class VipKeysMixin:
         sw_require_tg = Adw.SwitchRow(
             title=GLib.markup_escape_text("Telegram-Pflicht bei Ersteinlösung"),
             subtitle=GLib.markup_escape_text(
-                "Standard AUS: Ohne Telegram (Passwort/Kopplung erlaubt). AN: Erzwingt gültige Telegram-Anmeldung beim ersten Einlösen."
+                "Standard AUS: Ohne Telegram (Abspielgerät). AN: Erzwingt gültige Telegram-Anmeldung beim ersten Einlösen."
             ),
         )
         sw_require_tg.set_active(False)
@@ -1461,11 +1461,11 @@ class VipKeysMixin:
                     binding_pill.add_css_class("tp-pill-waiting")
                 else:
                     binding_row.set_title(
-                        GLib.markup_escape_text("Bindung: Ohne Telegram (Passwort/Kopplung erlaubt)")
+                        GLib.markup_escape_text("Bindung: Ohne Telegram (Abspielgerät / Browser-Konto)")
                     )
                     binding_row.set_subtitle(
                         GLib.markup_escape_text(
-                            "Freunde können die Clubkarte direkt ohne Telegram-Konto einlösen und per Passwort/Kopplung nutzen."
+                            "Freunde können die Clubkarte direkt ohne Telegram-Konto einlösen (Abspielgerät; für Zweitgeräte eine Trusted-Einladung nutzen)."
                         )
                     )
                     binding_pill.set_text("Ohne Telegram")
