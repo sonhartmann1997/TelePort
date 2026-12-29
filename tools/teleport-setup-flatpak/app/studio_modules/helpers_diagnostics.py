@@ -379,6 +379,18 @@ def translate_teleport_cli_error(raw_output: str, fallback: str = "Aktion fehlge
             "Die Hauptgeräte-Kopplung benötigt ein freigegebenes Hauptgerät (mit Film-Schlüssel) oder die direkte 6-Ziffern-Freigabe hier im Setup Studio.",
         ),
         (
+            "TRUSTED_INVITE_" + "REQUIRES_TARGET",
+            "Eine ungebundene Hauptgerät-Einladung (trusted) ist gesperrt — bitte wähle ein Zielkonto oder erstelle sie explizit für ein neues Konto ohne Telegram.",
+        ),
+        (
+            "EXISTING_USER_PSK_" + "MISSING_LOCALLY",
+            "Für dieses bestehende Konto fehlt der lokale Konto-Schlüssel (user-psks.json). Bitte zuerst das Tresor-Backup (.tpvault.enc) wiederherstellen oder das Zweitgerät per 6-Ziffern-Live-Pairing koppeln.",
+        ),
+        (
+            "TRUSTED_INVITE_REQUIRES_" + "LIVE_PAIRING",
+            "Dieses Konto existiert bereits — bitte kopple das Zweitgerät per 6-Ziffern-Live-Pairing statt über eine ungebundene Hauptgerät-Einladung.",
+        ),
+        (
             "ESCROW_NOT_FOUND",
             "Kein Rettungsschlüssel-Backup (Treuhänder) für dieses Konto vorhanden — deaktiviere „Rettungsschlüssel“ oder richte ihn zuerst unter „Freunde & Geräte“ → Sicherheit & Wartung ein.",
         ),
@@ -425,6 +437,10 @@ def translate_teleport_cli_error(raw_output: str, fallback: str = "Aktion fehlge
         (
             "MISSING_ADMIN_" + "PRIVATE_KEY",
             "Lokaler Admin-Schlüssel (admin_ed25519_private.key) fehlt im Tresor — bitte zuerst unter „Einrichtung: Schlüssel“ erstellen oder unter „Sicherung & Notfall“ wiederherstellen.",
+        ),
+        (
+            "USER_ID_PEPPER_" + "REQUIRED",
+            "USER_ID_PEPPER fehlt im lokalen Tresor (cloudflare-worker-secrets.json) — bitte zuerst unter „Einrichtung: Server & Bot“ speichern (muss mit dem Cloudflare-Secret USER_ID_PEPPER übereinstimmen).",
         ),
         (
             "NO SUCH " + "TABLE",

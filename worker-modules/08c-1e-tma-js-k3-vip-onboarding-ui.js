@@ -181,7 +181,7 @@
           return { kind: "club_card", label: "VIP-Clubkarte erkannt", requiresPassphrase: false };
         }
         if (/#inv=/i.test(clean)) {
-          return { kind: "welcome_link", label: "VIP-Einladungslink erkannt", requiresPassphrase: false };
+          return { kind: "welcome_link", label: "VIP-Einladungslink erkannt (schon ein Telegram-Konto? In Telegram öffnen oder 6-Ziffern-Pairing nutzen)", requiresPassphrase: false };
         }
         if (/#gp=|\\btpgp_[A-Za-z0-9_-]{16,128}\\b/i.test(clean)) {
           return { kind: "guest_pass", label: "Gast-Pass (tpgp_…) erkannt", requiresPassphrase: false };

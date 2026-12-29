@@ -23,6 +23,7 @@ from gi.repository import Adw, GLib, Gtk  # noqa: E402
 from studio_modules.helpers_core import (
     extract_json_array_from_output,
     extract_json_object_from_output,
+    load_vault_secrets_0600,
     redact_sensitive_log_text,
     save_config,
     sync_wrangler_vars,
@@ -482,6 +483,28 @@ class ImportR2Mixin:
             argv.append("--map-invalid-ids")
         return argv
 
+    def _resolve_vault_dir_for_import(self) -> str:
+        if hasattr(self, "vault_dir_row"):
+            val = self.vault_dir_row.get_text().strip()
+            if val:
+                return val
+        return str(self.cfg.get("vault_dir", "") or "").strip()
+
+    def _resolve_import_pepper_env(self, vault_dir: str, app_key_file: str = "") -> Dict[str, str]:
+        candidates: List[str] = []
+        if vault_dir:
+            candidates.append(vault_dir)
+        if app_key_file:
+            key_parent = str(Path(app_key_file).resolve().parent)
+            if key_parent and key_parent not in candidates:
+                candidates.append(key_parent)
+        for cand in candidates:
+            sec = load_vault_secrets_0600(cand)
+            pepper = str(sec.get("USER_ID_PEPPER") or sec.get("USER_HASH_PEPPER") or "").strip()
+            if pepper:
+                return {"USER_ID_PEPPER": pepper}
+        return {}
+
     def _on_preview_import(self, _btn: Gtk.Button) -> None:
         input_file = self.import_input_row.get_text().strip()
         if not input_file or not os.path.isfile(input_file):
@@ -489,6 +512,7 @@ class ImportR2Mixin:
             return
         repo_dir = self.repo_dir_row.get_text().strip()
         db_name = self.db_name_row.get_text().strip()
+        vault_dir = self._resolve_vault_dir_for_import()
         enc_opts = self._collect_encrypt_opts()
         resolved_input = str(Path(input_file).resolve())
 
@@ -498,7 +522,12 @@ class ImportR2Mixin:
                 repo_dir, db_name, enc_opts["fallback_rev"], enc_opts["fallback_kv"]
             )
             self._set_status("Prüfe Datei (Vorschau)…", 0.6)
-            rc, out = self._exec_sync_host(self._build_encrypt_argv(True, start_rev, kv, enc_opts), repo_dir)
+            pepper_env = self._resolve_import_pepper_env(vault_dir, enc_opts.get("app_key_file", ""))
+            rc, out = self._exec_sync_host(
+                self._build_encrypt_argv(True, start_rev, kv, enc_opts),
+                repo_dir,
+                extra_env=pepper_env or None,
+            )
             if rc != 0:
                 return False, translate_teleport_cli_error(out, "Datei hat Fehler — siehe Details unten.")
             try:
@@ -1499,6 +1528,7 @@ class ImportR2Mixin:
 
         repo_dir = self.repo_dir_row.get_text().strip()
         db_name = self.db_name_row.get_text().strip()
+        vault_dir = self._resolve_vault_dir_for_import()
         enc_opts = self._collect_encrypt_opts()
         computed: Dict[str, int] = {"chunks": 0}
 
@@ -1508,7 +1538,12 @@ class ImportR2Mixin:
                 repo_dir, db_name, enc_opts["fallback_rev"], enc_opts["fallback_kv"]
             )
             self._set_status("Analysiere Katalog-Datei (Vorschau)…", 0.65)
-            rc, out = self._exec_sync_host(self._build_encrypt_argv(True, start_rev, kv, enc_opts), repo_dir)
+            pepper_env = self._resolve_import_pepper_env(vault_dir, enc_opts.get("app_key_file", ""))
+            rc, out = self._exec_sync_host(
+                self._build_encrypt_argv(True, start_rev, kv, enc_opts),
+                repo_dir,
+                extra_env=pepper_env or None,
+            )
             if rc != 0:
                 return False, translate_teleport_cli_error(
                     out, "Paket-Anzahl konnte nicht berechnet werden — siehe Details."
@@ -1544,6 +1579,7 @@ class ImportR2Mixin:
             return
         repo_dir = self.repo_dir_row.get_text().strip()
         db_name = self.db_name_row.get_text().strip()
+        vault_dir = self._resolve_vault_dir_for_import()
         chunks_dir = self.chunks_dir_row.get_text().strip()
         backup_dir = self.backup_dir_row.get_text().strip()
         use_quota_guard = (not bypass_quota_cap) and bool(
@@ -1588,7 +1624,12 @@ class ImportR2Mixin:
                             enc_argv = self._build_encrypt_argv(False, start_rev, kv, enc_opts)
                             if enc_opts["delta_mode"]:
                                 enc_argv.extend(["--pending-state-out", str(pending_state)])
-                            rc_e, out_e = self._exec_sync_host(enc_argv, repo_dir)
+                            pepper_env = self._resolve_import_pepper_env(vault_dir, enc_opts.get("app_key_file", ""))
+                            rc_e, out_e = self._exec_sync_host(
+                                enc_argv,
+                                repo_dir,
+                                extra_env=pepper_env or None,
+                            )
                             if rc_e != 0:
                                 return False, translate_teleport_cli_error(out_e, "Lokale Verschlüsselung fehlgeschlagen.")
 

@@ -166,6 +166,31 @@ function run(cmd, args, cwd, extraEnv = null) {
   return res.status ?? 1;
 }
 
+function resolveUserIdPepperEnv(appKeyFile) {
+  const fromEnv = String(process.env.USER_ID_PEPPER || process.env.USER_HASH_PEPPER || '').trim();
+  if (fromEnv) {
+    return { USER_ID_PEPPER: fromEnv };
+  }
+  if (!appKeyFile) return null;
+  const secPath = path.join(path.dirname(path.resolve(appKeyFile)), 'cloudflare-worker-secrets.json');
+  try {
+    assertNotSymlinkOrForeignFile(secPath, 'cloudflare-worker-secrets.json');
+    const fd = fs.openSync(secPath, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
+    try {
+      const st = fs.fstatSync(fd);
+      if (!st.isFile()) return null;
+      const raw = fs.readFileSync(fd, 'utf8');
+      const sec = JSON.parse(raw);
+      const pepper = String(sec?.USER_ID_PEPPER || sec?.USER_HASH_PEPPER || '').trim();
+      return pepper ? { USER_ID_PEPPER: pepper } : null;
+    } finally {
+      fs.closeSync(fd);
+    }
+  } catch {
+    return null;
+  }
+}
+
 function stripAnsi(s) {
   return String(s || '').replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, '');
 }
@@ -263,7 +288,8 @@ try {
       if (opts.packSeasons) encArgs.push('--pack-seasons');
       if (opts.mapInvalidIds) encArgs.push('--map-invalid-ids');
 
-      const rcEnc = run('npx', encArgs, opts.repoDir);
+      const pepperEnv = resolveUserIdPepperEnv(opts.appKeyFile);
+      const rcEnc = run('npx', encArgs, opts.repoDir, pepperEnv);
       if (rcEnc !== 0) exitCode = rcEnc;
     }
   }

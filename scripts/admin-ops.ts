@@ -835,6 +835,64 @@ export function resolveOrCreateTrustedUserPsk(
   return { userPskBytes: new Uint8Array(crypto.randomBytes(32)), reused: false };
 }
 
+export interface TrustedInvitePolicyInput {
+  deviceTier: 'leaf' | 'trusted';
+  resolvedTargetUh: string;
+  allowNewUnboundAccount: boolean;
+  forceNewPsk: boolean;
+  reusedUserPsk: boolean;
+  serverUsers: Array<Record<string, unknown>>;
+}
+
+export interface TrustedInvitePolicyResult {
+  mode: 'leaf' | 'new_unbound' | 'reused_target_psk' | 'new_target_psk' | 'forced_new_psk';
+  warning?: string;
+}
+
+export function validateTrustedInvitePolicy(
+  input: TrustedInvitePolicyInput
+): TrustedInvitePolicyResult {
+  if (input.deviceTier !== 'trusted') {
+    return { mode: 'leaf' };
+  }
+  const uh = String(input.resolvedTargetUh || '').trim();
+  if (!uh) {
+    if (!input.allowNewUnboundAccount) {
+      throw new Error(
+        'TRUSTED_INVITE_REQUIRES_TARGET: Ungebundene --tier trusted Einladung erfordert --target-user-hash oder --tg-id (für ein komplett neues Konto ohne Telegram explizit --allow-new-unbound-account übergeben).'
+      );
+    }
+    return { mode: 'new_unbound' };
+  }
+  if (input.reusedUserPsk) {
+    return { mode: 'reused_target_psk' };
+  }
+  const existingUser = (Array.isArray(input.serverUsers) ? input.serverUsers : []).find(
+    (u) => String(u?.user_hash || '').trim() === uh
+  );
+  const existingDevices = Array.isArray(existingUser?.devices) ? existingUser.devices : [];
+  const hasExistingAccountState = Boolean(
+    existingUser &&
+      (existingDevices.length > 0 ||
+        Boolean(existingUser.has_recovery_vault) ||
+        Boolean(existingUser.has_br_password) ||
+        String(existingUser.role || '').trim().toLowerCase() === 'admin' ||
+        String(existingUser.role || '').trim().toLowerCase() === 'trusted')
+  );
+  if (hasExistingAccountState) {
+    if (!input.forceNewPsk) {
+      throw new Error(
+        `EXISTING_USER_PSK_MISSING_LOCALLY: Für das bestehende Konto '${uh}' fehlt der lokale user_psk in user-psks.json. Bitte zuerst .tpvault.enc/user-psks.json wiederherstellen oder das Zweitgerät per 6-Ziffern-Live-Pairing koppeln (Notfall-Override nur mit --force-new-psk).`
+      );
+    }
+    return {
+      mode: 'forced_new_psk',
+      warning: `[WARN] FORCE_NEW_PSK: Neues user_psk wird explizit für das bestehende Konto '${uh}' erzeugt — bestehende Geräte müssen bei Bedarf neu gekoppelt werden.`,
+    };
+  }
+  return { mode: 'new_target_psk' };
+}
+
 export function persistTrustedUserPskIfAbsent(
   vaultDir: string,
   targetUserHash: string,
@@ -3140,6 +3198,8 @@ async function main() {
   let requireTelegramFlag = true;
   let requireTelegramExplicit = false;
   let allowUnboundBrowserExplicit = false;
+  let allowNewUnboundAccountFlag = false;
+  let forceNewPskFlag = false;
   let forceOfflinePruneFlag = false;
 
   for (let i = 1; i < args.length; i++) {
@@ -3173,6 +3233,8 @@ async function main() {
     else if (a === '--shares') sharesCount = Number(args[++i] ?? 3) || 3;
     else if (a === '--threshold') thresholdCount = Number(args[++i] ?? 2) || 2;
     else if (a === '--force') forceFlag = true;
+    else if (a === '--force-new-psk') forceNewPskFlag = true;
+    else if (a === '--allow-new-unbound-account') allowNewUnboundAccountFlag = true;
     else if (a === '--force-offline-prune') forceOfflinePruneFlag = true;
     else if (a === '--active-only') activeOnlyFlag = true;
     else if (a === '--rotate') rotatePskFlag = true;
@@ -4126,10 +4188,13 @@ async function main() {
       const serverDirForKv = await signedAdminFetch({
         workerUrl,
         method: 'GET',
-        apiPath: '/api/v1/admin/devices-directory',
+        apiPath: '/api/v1/admin/devices-directory?include_all=1',
         adminPrivKey32: adminPriv,
       });
       const serverCurrentKv = Math.max(1, Number(serverDirForKv.data.current_key_version ?? 1));
+      const serverUsersList = Array.isArray(serverDirForKv.data.users)
+        ? (serverDirForKv.data.users as Array<Record<string, unknown>>)
+        : [];
       const keyringBundle = loadAppKeyringBundle(vaultDir, serverCurrentKv);
       saveAppKeyringBundle(vaultDir, keyringBundle);
 
@@ -4138,12 +4203,45 @@ async function main() {
         resolvedTargetUh = computeUserHashFromVaultPepper(vaultDir, tgId.trim());
       }
 
+      // Hole B: Reject unbound --tier trusted invites unless explicitly opted in
+      if (deviceTierArg === 'trusted' && !resolvedTargetUh) {
+        validateTrustedInvitePolicy({
+          deviceTier: deviceTierArg,
+          resolvedTargetUh,
+          allowNewUnboundAccount: allowNewUnboundAccountFlag,
+          forceNewPsk: forceNewPskFlag,
+          reusedUserPsk: false,
+          serverUsers: serverUsersList,
+        });
+      }
+
       const inviteId = `inv_${bytesToHex(new Uint8Array(crypto.randomBytes(8)))}`;
       const code16 = generateVipInviteCode16();
       const freshUserKey = new Uint8Array(crypto.randomBytes(32));
       const trustedPskRes =
         deviceTierArg === 'trusted' ? resolveOrCreateTrustedUserPsk(vaultDir, resolvedTargetUh) : null;
       const freshUserPsk = trustedPskRes?.userPskBytes ?? null;
+
+      // Hole A: Prevent silent PSK drift when targeting an existing account without its local user_psk
+      if (deviceTierArg === 'trusted' && resolvedTargetUh) {
+        try {
+          const policyRes = validateTrustedInvitePolicy({
+            deviceTier: deviceTierArg,
+            resolvedTargetUh,
+            allowNewUnboundAccount: allowNewUnboundAccountFlag,
+            forceNewPsk: forceNewPskFlag,
+            reusedUserPsk: Boolean(trustedPskRes?.reused),
+            serverUsers: serverUsersList,
+          });
+          if (policyRes.warning) {
+            console.warn(policyRes.warning);
+          }
+        } catch (policyErr) {
+          freshUserKey.fill(0);
+          freshUserPsk?.fill(0);
+          throw policyErr;
+        }
+      }
       const liveAppKeyBytes = base64UrlToBytes(keyringBundle.app_keys[String(keyringBundle.active_app_key_version)]);
 
       try {

@@ -1580,14 +1580,15 @@ async function handleTeleportK2Request(request, url, env, _ctx, method, pathname
     if (typeof countD1Subrequest === "function") countD1Subrequest();
     const welcomeDevQuota = await rawDb
       .prepare(
-        "SELECT COUNT(1) AS active_cnt, (SELECT COUNT(1) FROM recovery_vaults WHERE user_hash = ?1) AS has_vault, (SELECT COUNT(1) FROM user_devices WHERE user_hash = ?1 AND device_id != ?2) AS total_other_devs FROM user_devices WHERE user_hash = ?1 AND revoked_at IS NULL AND device_id != ?2"
+        "SELECT COUNT(1) AS active_cnt, (SELECT COUNT(1) FROM recovery_vaults WHERE user_hash = ?1) AS has_vault, (SELECT COUNT(1) FROM br_password_accounts WHERE user_hash = ?1) AS has_br_pw, (SELECT COUNT(1) FROM user_devices WHERE user_hash = ?1 AND device_id != ?2) AS total_other_devs FROM user_devices WHERE user_hash = ?1 AND revoked_at IS NULL AND device_id != ?2"
       )
       .bind(userHash, deviceId)
       .first();
     const isSameDeviceLockReload = row.status === "claimed_lock" && activeLockHolder === deviceId;
     const isExistingAccountWithPsk =
       Number(welcomeDevQuota?.total_other_devs || 0) > 0 ||
-      Number(welcomeDevQuota?.has_vault || 0) > 0;
+      Number(welcomeDevQuota?.has_vault || 0) > 0 ||
+      Number(welcomeDevQuota?.has_br_pw || 0) > 0;
     if (
       effectiveTier === "trusted" &&
       !isSameDeviceLockReload &&
@@ -3007,13 +3008,14 @@ async function handleTeleportK2Request(request, url, env, _ctx, method, pathname
     if (typeof countD1Subrequest === "function") countD1Subrequest();
     const cardDevQuota = await rawDb
       .prepare(
-        "SELECT COUNT(1) AS active_cnt, (SELECT COUNT(1) FROM recovery_vaults WHERE user_hash = ?1) AS has_vault, (SELECT COUNT(1) FROM user_devices WHERE user_hash = ?1 AND device_id != ?2) AS total_other_devs FROM user_devices WHERE user_hash = ?1 AND revoked_at IS NULL AND device_id != ?2"
+        "SELECT COUNT(1) AS active_cnt, (SELECT COUNT(1) FROM recovery_vaults WHERE user_hash = ?1) AS has_vault, (SELECT COUNT(1) FROM br_password_accounts WHERE user_hash = ?1) AS has_br_pw, (SELECT COUNT(1) FROM user_devices WHERE user_hash = ?1 AND device_id != ?2) AS total_other_devs FROM user_devices WHERE user_hash = ?1 AND revoked_at IS NULL AND device_id != ?2"
       )
       .bind(effectiveCheckUserHash, deviceId)
       .first();
     const isExistingCardUserWithPsk =
       Number(cardDevQuota?.total_other_devs || 0) > 0 ||
-      Number(cardDevQuota?.has_vault || 0) > 0;
+      Number(cardDevQuota?.has_vault || 0) > 0 ||
+      Number(cardDevQuota?.has_br_pw || 0) > 0;
     const isSameUserExistingCard = pendingRebindAuth === null && !tpK2IsBrowserDerivedUserHash(userHash);
     if (
       String(row.device_tier || "leaf").trim().toLowerCase() === "trusted" &&

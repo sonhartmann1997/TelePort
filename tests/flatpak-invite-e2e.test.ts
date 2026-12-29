@@ -18,6 +18,7 @@ import {
   publishTrustedWelcomeInviteWithPrePersist,
   saveUserPskStore,
   syncPendingTrustedInvitePsks,
+  validateTrustedInvitePolicy,
   withUserPskFileLock,
   type VerifiedDirectoryDevice,
 } from '../scripts/admin-ops';
@@ -1038,6 +1039,114 @@ async function runTests(): Promise<void> {
       const orphan = visibleCards.find((c) => c.card_id === 'cc_orphan02_fb');
       assert.ok(healthy && healthy.is_orphaned_fallback === false);
       assert.ok(orphan && orphan.is_orphaned_fallback === true);
+
+      // Phase 1.1 (Hole A & B): validateTrustedInvitePolicy guards unbound trusted invites & missing local PSK for existing accounts
+      assert.throws(
+        () =>
+          validateTrustedInvitePolicy({
+            deviceTier: 'trusted',
+            resolvedTargetUh: '',
+            allowNewUnboundAccount: false,
+            forceNewPsk: false,
+            reusedUserPsk: false,
+            serverUsers: [],
+          }),
+        /TRUSTED_INVITE_REQUIRES_TARGET/,
+        'Unbound trusted invite without --allow-new-unbound-account must throw'
+      );
+      assert.equal(
+        validateTrustedInvitePolicy({
+          deviceTier: 'trusted',
+          resolvedTargetUh: '',
+          allowNewUnboundAccount: true,
+          forceNewPsk: false,
+          reusedUserPsk: false,
+          serverUsers: [],
+        }).mode,
+        'new_unbound'
+      );
+      assert.equal(
+        validateTrustedInvitePolicy({
+          deviceTier: 'leaf',
+          resolvedTargetUh: '',
+          allowNewUnboundAccount: false,
+          forceNewPsk: false,
+          reusedUserPsk: false,
+          serverUsers: [],
+        }).mode,
+        'leaf'
+      );
+      const existingUsersCases: Array<Record<string, unknown>> = [
+        { user_hash: 'uh_dev', role: 'member', devices: [{ device_id: 'dev_1' }] },
+        { user_hash: 'uh_vault', role: 'member', has_recovery_vault: true, devices: [] },
+        { user_hash: 'uh_brpw', role: 'member', has_br_password: true, devices: [] },
+        { user_hash: 'uh_adm', role: 'admin', devices: [] },
+      ];
+      for (const u of existingUsersCases) {
+        const uh = String(u.user_hash);
+        assert.throws(
+          () =>
+            validateTrustedInvitePolicy({
+              deviceTier: 'trusted',
+              resolvedTargetUh: uh,
+              allowNewUnboundAccount: false,
+              forceNewPsk: false,
+              reusedUserPsk: false,
+              serverUsers: existingUsersCases,
+            }),
+          /EXISTING_USER_PSK_MISSING_LOCALLY/,
+          `Missing local PSK for existing user ${uh} must throw without --force-new-psk`
+        );
+      }
+      const forcedRes = validateTrustedInvitePolicy({
+        deviceTier: 'trusted',
+        resolvedTargetUh: 'uh_brpw',
+        allowNewUnboundAccount: false,
+        forceNewPsk: true,
+        reusedUserPsk: false,
+        serverUsers: existingUsersCases,
+      });
+      assert.equal(forcedRes.mode, 'forced_new_psk');
+      assert.ok(forcedRes.warning && forcedRes.warning.includes('FORCE_NEW_PSK'));
+      assert.equal(
+        validateTrustedInvitePolicy({
+          deviceTier: 'trusted',
+          resolvedTargetUh: 'uh_dev',
+          allowNewUnboundAccount: false,
+          forceNewPsk: false,
+          reusedUserPsk: true,
+          serverUsers: existingUsersCases,
+        }).mode,
+        'reused_target_psk'
+      );
+      assert.equal(
+        validateTrustedInvitePolicy({
+          deviceTier: 'trusted',
+          resolvedTargetUh: 'uh_brand_new',
+          allowNewUnboundAccount: false,
+          forceNewPsk: false,
+          reusedUserPsk: false,
+          serverUsers: existingUsersCases,
+        }).mode,
+        'new_target_psk'
+      );
+
+      // Verify Flatpak passes --allow-new-unbound-account for unbound trusted invites and translates new CLI error codes
+      const mixinVipKeysSrc = fs.readFileSync(
+        path.join(REPO_ROOT, 'tools/teleport-setup-flatpak/app/studio_modules/mixin_vip_keys.py'),
+        'utf8'
+      );
+      assert.ok(
+        mixinVipKeysSrc.includes('"--allow-new-unbound-account"'),
+        'Flatpak create-vip-invite must pass --allow-new-unbound-account when unbound trusted invite is requested'
+      );
+      const diagSrc = fs.readFileSync(
+        path.join(REPO_ROOT, 'tools/teleport-setup-flatpak/app/studio_modules/helpers_diagnostics.py'),
+        'utf8'
+      );
+      assert.ok(diagSrc.includes('TRUSTED_INVITE_'), 'helpers_diagnostics.py must translate TRUSTED_INVITE_REQUIRES_TARGET');
+      assert.ok(diagSrc.includes('EXISTING_USER_PSK_'), 'helpers_diagnostics.py must translate EXISTING_USER_PSK_MISSING_LOCALLY');
+      assert.ok(diagSrc.includes('TRUSTED_INVITE_REQUIRES_'), 'helpers_diagnostics.py must translate TRUSTED_INVITE_REQUIRES_LIVE_PAIRING');
     } finally {
       fs.rmSync(tmpHard, { recursive: true, force: true });
     }

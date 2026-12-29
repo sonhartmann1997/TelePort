@@ -1,13 +1,13 @@
 {
   "version": 1,
-  "index_sha256": "f0c86dba908506c7477327fa7cfe47c0f399a833a078e8bdf9c52d6651fd4913",
+  "index_sha256": "eb5df8228e5c0375b7f91300221363f99dee38356e4627045f2c7202cd79eeaa",
   "assets": {
-    "tma-app.c02931c6da.js": "c02931c6dac1ef853fcd4822290170ecdcbcfafa10210cf1da425cc9cd83f4c0",
+    "tma-app.d2be283854.js": "d2be28385493bee4bc91b4fbc55c6b3d3e2373e28813a147c64fa908e9f162c8",
     "tma-crypto.db6855afe0.js": "db6855afe0afe16213d893e1da8884d491a637d4b930eb2e3de0f11d62f55f3a",
-    "tma-device-tv.f96b6b5944.css": "f96b6b59441af8159074f44066f821a6a185cf0afa94f96d58fbc1a71b63f6a6",
+    "tma-device-tv.7f5e569082.css": "7f5e569082088ac21a5e705546d9c93ddb76da673968ae74f40c170e034f93af",
     "tma-modals.7b045c4006.js": "7b045c400682b89dc5b1af3a55ce1700ed987f4713fd289059017e381f2ee74e",
-    "tma-spatial.6ba06a2f15.js": "6ba06a2f15bb9a130c0cfbb3aee38e4d42656cc7bc9d40b662168813b12ee558",
-    "tma-style.883ed5a20b.css": "883ed5a20b3b18d33bdefadf02682405e609491617fa3fef651b5144a3ae6dc6",
-    "tma-theme-light.591efbdd60.css": "591efbdd604f031354a5c9b3656fbeab93015e0699691539aa2f66b26a574cc8"
+    "tma-spatial.de68231513.js": "de682315131d56202811d9d761a436d37f93fc9ba5512587cdb52ae3f78b9cdb",
+    "tma-style.0e5dfe2cf1.css": "0e5dfe2cf10b79cc61575837d3c784bd408fd6219a5bc585d4d743ee458b4fb7",
+    "tma-theme-light.a7ecfef470.css": "a7ecfef4703e7445d91a38c506efe7986d8fa8ae729f1c2468d5a7c96621bad6"
   }
 }

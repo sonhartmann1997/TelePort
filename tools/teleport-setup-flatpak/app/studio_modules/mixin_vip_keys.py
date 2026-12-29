@@ -514,6 +514,8 @@ class VipKeysMixin:
                 ]
                 if selected_target_uh:
                     argv.extend(["--target-user-hash", selected_target_uh])
+                elif tier == "trusted":
+                    argv.append("--allow-new-unbound-account")
                 if not use_escrow:
                     argv.append("--no-escrow")
                 if r2_url.startswith("https://"):

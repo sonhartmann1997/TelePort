@@ -8028,6 +8028,67 @@ async function main() {
       'br_ account with br_password_accounts row must NOT be deleted by orphan cleanup'
     );
 
+    // Phase 1.1 (Hole C): devices-directory?include_all=1 reports has_br_password=true even with 0 devices,
+    // and claiming an unbound trusted invite for a br_password_accounts-only user returns 409 TRUSTED_INVITE_REQUIRES_LIVE_PAIRING
+    const dirWithBrPw = await callWorker('GET', '/api/v1/admin/devices-directory?include_all=1', {
+      adminSign: true,
+    });
+    assert.equal(dirWithBrPw.status, 200);
+    const dirBrUser = (dirWithBrPw.json.users as Array<Record<string, any>>).find(
+      (u) => String(u.user_hash || '') === brUh
+    );
+    assert.ok(dirBrUser, 'devices-directory?include_all=1 must include br_password_accounts-only user');
+    assert.equal(dirBrUser.has_br_password, true);
+    assert.equal(dirBrUser.has_recovery_vault, false);
+    assert.equal((dirBrUser.devices as unknown[]).length, 0);
+
+    const pwOnlyTgId = '900248888';
+    const pwOnlyTgUh = bytesToB64u(await hmacSha256Bytes(USER_ID_PEPPER, pwOnlyTgId));
+    sqlite
+      .prepare("INSERT INTO allowed_users (user_hash, role, status, is_vip, created_at, updated_at) VALUES (?, 'member', 'active', 1, ?, ?)")
+      .run(pwOnlyTgUh, now24, now24);
+    sqlite
+      .prepare("INSERT INTO br_password_accounts (user_hash, username_norm, username_display, auth_verifier_hash, auth_salt_hex, kdf_salt_b64u, encrypted_vault_envelope_b64u, envelope_version, failed_attempts, locked_until_ms, created_at, updated_at) VALUES (?, 'pwonly_tg_24', 'pwonly_tg_24', 'deadbeef', '0011223344556677', ?, ?, 1, 0, 0, ?, ?)")
+      .run(pwOnlyTgUh, zkSaltB64u, zkVaultEnv, now24, now24);
+    const pwOnlyInit = await buildSignedInitData(
+      AUTH_BOT_TOKEN,
+      { id: Number(pwOnlyTgId), first_name: 'PwOnly24' },
+      Math.floor(Date.now() / 1000) - 5
+    );
+    const pwOnlyTma = await callWorker('POST', '/api/v1/auth/tma', {
+      ip: '198.51.100.244',
+      headers: { 'X-Telegram-Init-Data': pwOnlyInit },
+      body: {},
+    });
+    assert.equal(pwOnlyTma.status, 200);
+    const pwOnlySession = String(pwOnlyTma.json.session_token || '');
+    const brPwOnlyDevKp = await genEd25519();
+    const brPwOnlyDevId = 'dev_br_pwonly24_01';
+    const brPwOnlyDevEnc = makeValidX25519Pub(552);
+    const brPwOnlyDevSig = await signEncBind(brPwOnlyDevKp, brPwOnlyDevId, brPwOnlyDevEnc);
+    const brPwOnlyClaimRes = await callWorker('POST', '/api/v1/welcome/claim', {
+      ip: '198.51.100.244',
+      headers: { Authorization: `Bearer ${pwOnlySession}` },
+      body: {
+        invite_id: 'inv_trust_guard24',
+        claim_token_b64u: trustTok.tokenB64u,
+        device_id: brPwOnlyDevId,
+        device_pubkey_b64u: brPwOnlyDevKp.publicKeyB64u,
+        enc_pub_key: brPwOnlyDevEnc,
+        enc_key_sig_b64u: brPwOnlyDevSig,
+      },
+    });
+    assert.equal(
+      brPwOnlyClaimRes.status,
+      409,
+      `br_password_accounts-only account claiming unbound trusted invite must get 409 (got ${brPwOnlyClaimRes.status}: ${brPwOnlyClaimRes.text})`
+    );
+    assert.equal(brPwOnlyClaimRes.json.error, 'TRUSTED_INVITE_REQUIRES_LIVE_PAIRING');
+    const stillPendingAfterBrPwOnly = sqlite
+      .prepare("SELECT status FROM welcome_envelopes WHERE invite_id = 'inv_trust_guard24'")
+      .get() as { status: string };
+    assert.equal(stillPendingAfterBrPwOnly.status, 'pending');
+
     // Re-insert device 2 and migrate br_ account to a fresh Telegram account via /api/v1/account/link-telegram
     const brLogin3 = await callWorker('POST', '/api/tma/auth/login', {
       ip: '198.51.100.244',
