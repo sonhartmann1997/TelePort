@@ -295,6 +295,54 @@ class TeleportAuthClient(
             }
             return firstResp
         }
+
+        /**
+         * Determines whether a first-attempt onboarding call should automatically rotate ONLY the
+         * device identity (preserving `localDbKey`, TOFU pin, and BYO credentials) and retry once.
+         * Triggers on `409 DEVICE_ID_CONFLICT` or `403 DEVICE_REVOKED` / `DEVICE_ID_ALREADY_REVOKED`,
+         * NEVER on user-level revocations (`USER_REVOKED`, `USER_REVOKED_OR_INACTIVE`) or attempt > 0.
+         */
+        internal fun shouldAutoRotateOnDeviceError(
+            attempt: Int,
+            statusCode: Int,
+            json: JSONObject?
+        ): Boolean {
+            if (attempt != 0) return false
+            val code = json?.optString("error", "")?.trim()?.uppercase(java.util.Locale.ROOT).orEmpty()
+            if (code == "USER_REVOKED" || code == "USER_REVOKED_OR_INACTIVE" || code == "GUEST_PASS_OWNER_REVOKED") {
+                return false
+            }
+            if (statusCode == 409 && code == "DEVICE_ID_CONFLICT") return true
+            if (statusCode == 403 && (
+                    json?.optBoolean("device_revoked", false) == true ||
+                    code == "DEVICE_ID_ALREADY_REVOKED" ||
+                    code == "DEVICE_REVOKED"
+                )
+            ) {
+                return true
+            }
+            return false
+        }
+
+        /**
+         * Runs an onboarding request (`openLivePairingTicket`, `redeemWelcomeInvite`, `redeemClubCard`)
+         * and performs at most 1x automatic device-identity rotation + retry when the server rejects
+         * the stale device ID with `DEVICE_REVOKED`, `DEVICE_ID_ALREADY_REVOKED`, or `DEVICE_ID_CONFLICT`.
+         */
+        internal suspend fun executeWithDeviceRevokedAutoRotation(
+            rotateDeviceIdentityOnly: suspend () -> Unit,
+            executeAttempt: suspend (attempt: Int) -> ApiResponse
+        ): ApiResponse {
+            for (attempt in 0..1) {
+                val resp = executeAttempt(attempt)
+                if (shouldAutoRotateOnDeviceError(attempt, resp.statusCode, resp.json)) {
+                    rotateDeviceIdentityOnly()
+                    continue
+                }
+                return resp
+            }
+            throw IOException("Geräte-Identität konnte nach automatischer Rotation nicht erneuert werden.")
+        }
     }
 
     data class PairingStartResponse(
@@ -2666,9 +2714,7 @@ class TeleportAuthClient(
                 } catch (_: Exception) {
                     null
                 }
-                if (attempt == 0 && (isDeviceIdConflictResponse(rawResp.statusCode, json) ||
-                        (rawResp.statusCode == 403 && json?.optString("error", "")?.trim()?.uppercase() == "DEVICE_ID_ALREADY_REVOKED"))
-                ) {
+                if (shouldAutoRotateOnDeviceError(attempt, rawResp.statusCode, json)) {
                     // Rotate ONLY device identity (preserving localDbKey, TOFU pin, and BYO creds)
                     keystoreVault.rotateDeviceIdentityOnly()
                     continue
@@ -2913,9 +2959,7 @@ class TeleportAuthClient(
                     } catch (_: Exception) {
                         null
                     }
-                    if (attempt == 0 && (isDeviceIdConflictResponse(claimResp.statusCode, claimJson) ||
-                            (claimResp.statusCode == 403 && claimJson?.optString("error", "")?.trim()?.uppercase(java.util.Locale.ROOT).let { it == "DEVICE_ID_ALREADY_REVOKED" || it == "DEVICE_REVOKED" }))
-                    ) {
+                    if (shouldAutoRotateOnDeviceError(attempt, claimResp.statusCode, claimJson)) {
                         // Rotate ONLY device identity (preserving localDbKey, TOFU pin, and BYO creds)
                         keystoreVault.rotateDeviceIdentityOnly()
                         continue
@@ -3079,9 +3123,7 @@ class TeleportAuthClient(
                     } catch (_: Exception) {
                         null
                     }
-                    if (attempt == 0 && (isDeviceIdConflictResponse(claimResp.statusCode, claimJson) ||
-                            (claimResp.statusCode == 403 && claimJson?.optString("error", "")?.trim()?.uppercase(java.util.Locale.ROOT).let { it == "DEVICE_ID_ALREADY_REVOKED" || it == "DEVICE_REVOKED" }))
-                    ) {
+                    if (shouldAutoRotateOnDeviceError(attempt, claimResp.statusCode, claimJson)) {
                         // Rotate ONLY device identity (preserving localDbKey, TOFU pin, and BYO creds)
                         keystoreVault.rotateDeviceIdentityOnly()
                         continue
@@ -3168,14 +3210,27 @@ class TeleportAuthClient(
             }
         }
 
+        fun requireOriginForBareCode(kindHint: String): String {
+            val raw = serverUrl ?: ServerConfigStore.getActiveUrl(appContext)
+            val resolved = ServerConfigStore.extractOrigin(raw)
+            if (resolved.isNullOrBlank() || ServerConfigStore.isOfflineOrigin(resolved)) {
+                throw IllegalStateException(
+                    "Noch keine Server-URL konfiguriert — für einen nackten $kindHint bitte den vollständigen Link mit https://…#inv= (oder #card=) einfügen, oder zuerst im Schritt 1 deine Server-URL verbinden."
+                )
+            }
+            return resolved
+        }
+
         // 2. Explicit VIP Club Card (`TPCARD1:...` or `cc_<id>.<secret>`, even embedded in chat text)
         val cardMatch = Regex("""(?:TPCARD1:)?(cc_[a-zA-Z0-9_-]{4,60}\.[A-Za-z0-9_-]{16,128})""", RegexOption.IGNORE_CASE).find(trimmed)
         if (cardMatch != null) {
-            return@withContext redeemClubCard("TPCARD1:${cardMatch.groupValues[1]}", serverUrl, allowTofuReplace)
+            val origin = requireOriginForBareCode("Clubkarten-Code")
+            return@withContext redeemClubCard("TPCARD1:${cardMatch.groupValues[1]}", origin, allowTofuReplace)
         }
         val explicitCardMatch = Regex("""TPCARD1:[^\s]+""", RegexOption.IGNORE_CASE).find(trimmed)
         if (explicitCardMatch != null) {
-            return@withContext redeemClubCard(explicitCardMatch.value, serverUrl, allowTofuReplace)
+            val origin = requireOriginForBareCode("Clubkarten-Code")
+            return@withContext redeemClubCard(explicitCardMatch.value, origin, allowTofuReplace)
         }
 
         // 3. Silent Legacy `TPKEY1:` fallback (case-insensitive, URL-encoded, or `#tp_invite=`)
@@ -3203,28 +3258,33 @@ class TeleportAuthClient(
             val left = pairMatch.groupValues[1]
             val right = pairMatch.groupValues[2]
             if (left.startsWith("cc_")) {
-                return@withContext redeemClubCard("TPCARD1:$left.$right", serverUrl, allowTofuReplace)
+                val origin = requireOriginForBareCode("Clubkarten-Code")
+                return@withContext redeemClubCard("TPCARD1:$left.$right", origin, allowTofuReplace)
             }
-            return@withContext redeemWelcomeInvite(left, right, serverUrl, allowTofuReplace)
+            val origin = requireOriginForBareCode("Einladungscode")
+            return@withContext redeemWelcomeInvite(left, right, origin, allowTofuReplace)
         }
         val dotIdx = trimmed.indexOf('.')
         if (dotIdx > 0 && dotIdx < trimmed.length - 1) {
             val left = trimmed.substring(0, dotIdx).trim()
             val right = trimmed.substring(dotIdx + 1).trim()
             if (left.startsWith("cc_")) {
-                return@withContext redeemClubCard("TPCARD1:$left.$right", serverUrl, allowTofuReplace)
+                val origin = requireOriginForBareCode("Clubkarten-Code")
+                return@withContext redeemClubCard("TPCARD1:$left.$right", origin, allowTofuReplace)
             }
-            return@withContext redeemWelcomeInvite(left, right, serverUrl, allowTofuReplace)
+            val origin = requireOriginForBareCode("Einladungscode")
+            return@withContext redeemWelcomeInvite(left, right, origin, allowTofuReplace)
         }
 
         // 5. Bare 16-char VIP code + optional inviteIdHint
         val cleanHint = inviteIdHint?.trim()?.ifEmpty { null }
         if (cleanHint != null) {
-            return@withContext redeemWelcomeInvite(cleanHint, trimmed, serverUrl, allowTofuReplace)
+            val origin = requireOriginForBareCode("Einladungscode")
+            return@withContext redeemWelcomeInvite(cleanHint, trimmed, origin, allowTofuReplace)
         }
 
         throw IllegalArgumentException(
-            "Bitte füge den vollständigen VIP-Einladungslink oder Code (mit Einladungs-ID, z. B. inv_….XXXX-XXXX-XXXX-XXXX) ein."
+            "Bitte füge den vollständigen VIP-Einladungslink (https://…#inv=…) oder Code (mit Einladungs-ID, z. B. inv_….XXXX-XXXX-XXXX-XXXX) ein."
         )
     }
 

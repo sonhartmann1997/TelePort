@@ -29,8 +29,10 @@
         row = await db.prepare(
           "SELECT bot_id, encrypted_token_b64u FROM delivery_bots WHERE bot_id = ?1 AND zone = 'custom_webhook' AND owner_chat_id = ?2 AND is_active = 1 LIMIT 1"
         ).bind(cleanBotId, cleanOwner).first();
-      }
-      if (!row || !row.encrypted_token_b64u) {
+        if (!row || !row.encrypted_token_b64u) {
+          return "";
+        }
+      } else {
         row = await db.prepare(
           "SELECT bot_id, encrypted_token_b64u FROM delivery_bots WHERE zone = 'custom_webhook' AND owner_chat_id = ?1 AND is_active = 1 ORDER BY updated_at DESC LIMIT 1"
         ).bind(cleanOwner).first();

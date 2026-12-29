@@ -1396,10 +1396,28 @@ internal fun MainActivity.showNativeInviteCodeDialog(preferredOrigin: String? = 
     }
     fun updateDetectedHint(raw: String) {
         val clean = raw.trim()
+        val effectiveOrigin = preferredOrigin?.trim()?.ifBlank { null }
+            ?: configuredServerOrigin?.trim()?.ifBlank { null }
+            ?: ServerConfigStore.extractOrigin(ServerConfigStore.getActiveUrl(this))
+        val hasServerOrigin = !effectiveOrigin.isNullOrBlank() && !ServerConfigStore.isOfflineOrigin(effectiveOrigin)
+        val parsedMagic = if (clean.isNotEmpty()) TeleportCryptoV2.parseMagicLinkFragment(clean) else null
+        val isBareCodeWithoutOrigin = clean.isNotEmpty() &&
+            parsedMagic?.originHint.isNullOrBlank() &&
+            (
+                parsedMagic != null ||
+                clean.contains("TPCARD1:", ignoreCase = true) ||
+                Regex("""cc_[a-zA-Z0-9_-]{4,60}\.""").containsMatchIn(clean) ||
+                Regex("""\b[a-zA-Z0-9_-]{8,32}\.[A-Za-z0-9\u2010-\u2015\u2212-]{16,24}\b""").containsMatchIn(clean)
+            )
+        var isWarning = false
         val label = when {
             clean.isEmpty() -> ""
-            TeleportCryptoV2.parseMagicLinkFragment(clean)?.kind == "club_card" -> "✓ VIP-Clubkarte erkannt"
-            TeleportCryptoV2.parseMagicLinkFragment(clean) != null -> "✓ VIP-Einladungslink erkannt"
+            !hasServerOrigin && isBareCodeWithoutOrigin -> {
+                isWarning = true
+                "⚠ Noch keine Server-URL verbunden — bitte den vollständigen Link mit https://…#inv= (oder #card=) einfügen, oder zuerst im Schritt 1 die Server-URL speichern."
+            }
+            parsedMagic?.kind == "club_card" -> "✓ VIP-Clubkarte erkannt"
+            parsedMagic != null -> "✓ VIP-Einladungslink erkannt"
             clean.contains("TPCARD1:", ignoreCase = true) || Regex("""cc_[a-zA-Z0-9_-]{4,60}\.""").containsMatchIn(clean) ->
                 "✓ VIP-Clubkarte erkannt"
             Regex("""TPKEY1(?::|%3A)|tp_invite=""", RegexOption.IGNORE_CASE).containsMatchIn(clean) ->
@@ -1409,6 +1427,7 @@ internal fun MainActivity.showNativeInviteCodeDialog(preferredOrigin: String? = 
             else -> ""
         }
         if (label.isNotEmpty()) {
+            detectedHint.setTextColor(if (isWarning) 0xFFF59E0B.toInt() else 0xFF34D399.toInt())
             detectedHint.text = label
             detectedHint.visibility = android.view.View.VISIBLE
         } else {

@@ -449,6 +449,9 @@ export interface PendingInvitePskRecord {
   user_psk_b64u: string;
   label: string;
   created_at: number;
+  invite_id?: string;
+  expires_at_ms?: number;
+  kind?: 'tpkey1' | 'vip_welcome_trusted';
 }
 
 export interface UserPskStore {
@@ -480,10 +483,19 @@ export function loadUserPskStore(vaultDir: string): UserPskStore {
     if (parsed.pending_invites && typeof parsed.pending_invites === 'object') {
       for (const [th, rec] of Object.entries(parsed.pending_invites)) {
         if (rec && typeof rec.user_psk_b64u === 'string' && rec.user_psk_b64u.trim().length === 43) {
+          const cleanInvId = typeof rec.invite_id === 'string' ? rec.invite_id.trim() : '';
+          const expMs = Number(rec.expires_at_ms || 0);
+          const kind =
+            rec.kind === 'vip_welcome_trusted' || rec.kind === 'tpkey1'
+              ? rec.kind
+              : undefined;
           pending[th] = {
             user_psk_b64u: rec.user_psk_b64u.trim(),
             label: String(rec.label || '').trim(),
             created_at: Number(rec.created_at || 0),
+            ...(cleanInvId ? { invite_id: cleanInvId } : {}),
+            ...(Number.isFinite(expMs) && expMs > 0 ? { expires_at_ms: expMs } : {}),
+            ...(kind ? { kind } : {}),
           };
         }
       }
@@ -544,6 +556,255 @@ export function persistTrustedUserPskIfAbsent(
   };
   saveUserPskStore(vaultDir, pskStore);
   return true;
+}
+
+export function persistPendingTrustedInvitePsk(
+  vaultDir: string,
+  inviteId: string,
+  userPskBytes: Uint8Array,
+  label: string,
+  expiresAtMs: number
+): boolean {
+  const cleanId = inviteId.trim();
+  if (!/^inv_[a-zA-Z0-9_-]{4,60}$/.test(cleanId)) {
+    throw new Error(`INVALID_PENDING_INVITE_ID:${cleanId}`);
+  }
+  if (userPskBytes.byteLength !== 32 || !userPskBytes.some((b) => b !== 0)) {
+    throw new Error('INVALID_PENDING_USER_PSK');
+  }
+  const pskStore = loadUserPskStore(vaultDir);
+  pskStore.pending_invites[cleanId] = {
+    user_psk_b64u: bytesToBase64Url(userPskBytes),
+    label: label.trim(),
+    created_at: Date.now(),
+    invite_id: cleanId,
+    expires_at_ms: Number.isFinite(expiresAtMs) && expiresAtMs > 0 ? Math.round(expiresAtMs) : 0,
+    kind: 'vip_welcome_trusted',
+  };
+  saveUserPskStore(vaultDir, pskStore);
+  return true;
+}
+
+export function isWelcomePendingInviteEntry(key: string, rec: PendingInvitePskRecord): boolean {
+  return rec.kind === 'vip_welcome_trusted' || Boolean(rec.invite_id) || /^inv_[a-zA-Z0-9_-]{4,60}$/.test(key);
+}
+
+export function hasPendingWelcomeInvitePsks(store: UserPskStore): boolean {
+  return Object.entries(store.pending_invites).some(([k, rec]) => isWelcomePendingInviteEntry(k, rec));
+}
+
+export function syncPendingTrustedInvitePsks(opts: {
+  vaultDir: string;
+  serverInvites: Array<Record<string, unknown>>;
+  nowMs?: number;
+  serverListPossiblyTruncated?: boolean;
+}): {
+  boundUsers: Array<{ invite_id: string; user_hash: string }>;
+  prunedInvites: string[];
+  remainingPending: number;
+} {
+  const nowMs = opts.nowMs ?? Date.now();
+  const store = loadUserPskStore(opts.vaultDir);
+  const byId = new Map<string, Record<string, unknown>>();
+  for (const row of opts.serverInvites) {
+    const id = String(row?.invite_id || '').trim();
+    if (id) byId.set(id, row);
+  }
+
+  let changed = false;
+  const boundUsers: Array<{ invite_id: string; user_hash: string }> = [];
+  const prunedInvites: string[] = [];
+
+  for (const [key, rec] of Object.entries(store.pending_invites)) {
+    if (!isWelcomePendingInviteEntry(key, rec)) continue;
+    const invId = String(rec.invite_id || key).trim();
+    const srv = byId.get(invId);
+    if (srv) {
+      const st = String(srv.status || '').trim().toLowerCase();
+      const claimedUh = String(srv.target_user_hash || '').trim();
+      const claimedDev = String(srv.claimed_by_device_id || '').trim();
+      const expMs = Number(srv.expires_at_ms || rec.expires_at_ms || 0);
+      if ((st === 'completed' || st === 'claimed_lock') && claimedUh) {
+        const existing = store.users[claimedUh];
+        if (!existing || !String(existing.user_psk_b64u || '').trim()) {
+          store.users[claimedUh] = {
+            user_psk_b64u: rec.user_psk_b64u,
+            label: rec.label || '',
+            bound_at: nowMs,
+            source: `vip_welcome_trusted:${invId}`,
+          };
+          changed = true;
+          boundUsers.push({ invite_id: invId, user_hash: claimedUh });
+        } else if (!existing.label && rec.label) {
+          existing.label = rec.label;
+          changed = true;
+        }
+        if (rec.label) {
+          saveAdminContactLabel(opts.vaultDir, claimedUh, rec.label);
+        }
+        if (st === 'completed') {
+          delete store.pending_invites[key];
+          changed = true;
+        }
+        continue;
+      }
+      if (
+        st === 'revoked' ||
+        st === 'burned' ||
+        (st === 'pending' && expMs > 0 && expMs <= nowMs) ||
+        (st === 'claimed_lock' && !claimedDev && expMs > 0 && expMs <= nowMs)
+      ) {
+        delete store.pending_invites[key];
+        prunedInvites.push(invId);
+        changed = true;
+      }
+    } else if (!opts.serverListPossiblyTruncated || (rec.expires_at_ms && rec.expires_at_ms > 0 && rec.expires_at_ms <= nowMs)) {
+      delete store.pending_invites[key];
+      prunedInvites.push(invId);
+      changed = true;
+    }
+  }
+
+  if (changed) {
+    saveUserPskStore(opts.vaultDir, store);
+  }
+  return {
+    boundUsers,
+    prunedInvites,
+    remainingPending: Object.keys(store.pending_invites).length,
+  };
+}
+
+export interface PruneLocalVaultResult {
+  ok: true;
+  vault_dir: string;
+  pruned_vip_invites_meta: number;
+  pruned_club_cards: number;
+  pruned_pending_psks: number;
+  remaining_vip_invites_meta: number;
+  remaining_club_cards: number;
+  remaining_pending_psks: number;
+  stale_club_card_html_files: string[];
+  warnings: string[];
+}
+
+export function pruneExpiredLocalVaultStores(vaultDir: string, nowMs: number = Date.now()): PruneLocalVaultResult {
+  const resolvedVault = path.resolve(vaultDir);
+  let prunedVipMeta = 0;
+  let prunedCards = 0;
+  let prunedPending = 0;
+  const expiredOrRevokedInviteIds = new Set<string>();
+
+  const metaPath = path.join(resolvedVault, 'vip-invites-meta.json');
+  let remainingVipMeta = 0;
+  if (fs.existsSync(metaPath)) {
+    const metaStore = loadVipInvitesMetaStore(resolvedVault);
+    let metaChanged = false;
+    for (const [id, rec] of Object.entries(metaStore)) {
+      const st = String(rec?.status || 'pending').trim().toLowerCase();
+      const expMs = Number(rec?.expires_at_ms || 0);
+      const isDone = st === 'completed' || st === 'revoked' || st === 'burned';
+      const isExpired = expMs > 0 && expMs <= nowMs;
+      if (isDone || isExpired) {
+        if (st === 'revoked' || st === 'burned' || isExpired) {
+          expiredOrRevokedInviteIds.add(id);
+        }
+        delete metaStore[id];
+        prunedVipMeta++;
+        metaChanged = true;
+      }
+    }
+    remainingVipMeta = Object.keys(metaStore).length;
+    if (metaChanged) {
+      saveVipInvitesMetaStore(resolvedVault, metaStore);
+    }
+  }
+
+  const cardsPath = path.join(resolvedVault, 'vip-club-cards.json');
+  let remainingCards = 0;
+  if (fs.existsSync(cardsPath)) {
+    const cardsStore = loadClubCardsLocalStore(resolvedVault);
+    let cardsChanged = false;
+    for (const [cid, rec] of Object.entries(cardsStore)) {
+      const st = String(rec?.status || 'active').trim().toLowerCase();
+      const expMs = Number(rec?.expires_at_ms || 0);
+      const missingPayloads = !String(rec?.payload_string || '').trim() && !String(rec?.fallback_payload_string || '').trim();
+      if (st === 'revoked' || st === 'burned' || (expMs > 0 && expMs <= nowMs) || missingPayloads) {
+        delete cardsStore[cid];
+        prunedCards++;
+        cardsChanged = true;
+      }
+    }
+    remainingCards = Object.keys(cardsStore).length;
+    if (cardsChanged) {
+      saveClubCardsLocalStore(resolvedVault, cardsStore);
+    }
+  }
+
+  const pskPath = path.join(resolvedVault, 'user-psks.json');
+  let remainingPending = 0;
+  if (fs.existsSync(pskPath)) {
+    const pskStore = loadUserPskStore(resolvedVault);
+    let pskChanged = false;
+    const FALLBACK_MAX_PENDING_AGE_MS = 14 * 24 * 60 * 60 * 1000;
+    for (const [key, rec] of Object.entries(pskStore.pending_invites)) {
+      const invId = String(rec.invite_id || key).trim();
+      const expMs = Number(rec.expires_at_ms || 0);
+      const isExpired = expMs > 0 && expMs <= nowMs;
+      const isKnownDead = expiredOrRevokedInviteIds.has(invId);
+      const isStaleNoExp =
+        isWelcomePendingInviteEntry(key, rec) &&
+        expMs === 0 &&
+        Number(rec.created_at || 0) > 0 &&
+        nowMs - Number(rec.created_at || 0) > FALLBACK_MAX_PENDING_AGE_MS;
+      if (isExpired || isKnownDead || isStaleNoExp) {
+        delete pskStore.pending_invites[key];
+        prunedPending++;
+        pskChanged = true;
+      }
+    }
+    remainingPending = Object.keys(pskStore.pending_invites).length;
+    if (pskChanged) {
+      saveUserPskStore(resolvedVault, pskStore);
+    }
+  }
+
+  const staleHtmlFiles: string[] = [];
+  if (fs.existsSync(resolvedVault)) {
+    for (const entry of fs.readdirSync(resolvedVault)) {
+      if (!/^teleport-vip-clubkarte-.*\.html$/i.test(entry)) continue;
+      const fullPath = path.resolve(resolvedVault, entry);
+      if (!fullPath.startsWith(resolvedVault + path.sep)) continue;
+      try {
+        if (fs.lstatSync(fullPath).isFile()) {
+          staleHtmlFiles.push(entry);
+        }
+      } catch {
+        // Ignore vanished entries
+      }
+    }
+    staleHtmlFiles.sort();
+  }
+
+  const warnings: string[] = [];
+  if (staleHtmlFiles.length > 0) {
+    warnings.push(
+      `WARNUNG: ${staleHtmlFiles.length} temporäre Clubkarten-HTML-Datei(en) im Tresor-Ordner gefunden (${staleHtmlFiles.slice(0, 5).join(', ')}${staleHtmlFiles.length > 5 ? ', …' : ''}). Diese enthalten druckbare Zugangscodes — nach dem Ausdrucken bitte sicher löschen!`
+    );
+  }
+
+  return {
+    ok: true,
+    vault_dir: resolvedVault,
+    pruned_vip_invites_meta: prunedVipMeta,
+    pruned_club_cards: prunedCards,
+    pruned_pending_psks: prunedPending,
+    remaining_vip_invites_meta: remainingVipMeta,
+    remaining_club_cards: remainingCards,
+    remaining_pending_psks: remainingPending,
+    stale_club_card_html_files: staleHtmlFiles,
+    warnings,
+  };
 }
 
 // ============================================================================
@@ -2136,6 +2397,8 @@ async function main() {
   let expiresDaysExplicit = false;
   let maxClaimsArg = 0;
   let requireTelegramFlag = true;
+  let requireTelegramExplicit = false;
+  let allowUnboundBrowserExplicit = false;
 
   for (let i = 1; i < args.length; i++) {
     const a = args[i];
@@ -2198,9 +2461,13 @@ async function main() {
         throw new Error('INVALID_MAX_CLAIMS: Pass --max-claims <0..1000>');
       }
       maxClaimsArg = rawMax;
-    } else if (a === '--require-telegram') requireTelegramFlag = true;
-    else if (a === '--allow-unbound-browser') requireTelegramFlag = false;
-    else if (a === '--max-uses') maxUses = Number(args[++i] ?? 1) || 1;
+    } else if (a === '--require-telegram') {
+      requireTelegramFlag = true;
+      requireTelegramExplicit = true;
+    } else if (a === '--allow-unbound-browser') {
+      requireTelegramFlag = false;
+      allowUnboundBrowserExplicit = true;
+    } else if (a === '--max-uses') maxUses = Number(args[++i] ?? 1) || 1;
     else if (a === '--expires-hours') {
       expiresHours = Number(args[++i] ?? 72) || 72;
       expiresHoursExplicit = true;
@@ -2208,6 +2475,12 @@ async function main() {
   }
 
   // Offline K4 commands (no --worker-url required)
+  if (sub === 'prune-expired-local') {
+    const pruned = pruneExpiredLocalVaultStores(vaultDir);
+    console.log(JSON.stringify(pruned, null, 2));
+    return;
+  }
+
   if (sub === 'init-escrow-key') {
     const info = ensureAdminEscrowKeypair(vaultDir);
     console.log(
@@ -2351,8 +2624,32 @@ async function main() {
   activeDiagVaultDir = vaultDir;
   const adminPriv = readLocalKey32(path.join(vaultDir, 'admin_ed25519_private.key'), 'admin_ed25519_private');
   const adminPubB64u = getAdminPublicKeyB64u(vaultDir, adminPriv);
+  const syncPendingTrustedPsksFromServerIfNeeded = async () => {
+    try {
+      const curStore = loadUserPskStore(vaultDir);
+      if (!hasPendingWelcomeInvitePsks(curStore)) return;
+      const invRes = await signedAdminFetch({
+        workerUrl,
+        method: 'GET',
+        apiPath: '/api/v1/admin/welcome-invites',
+        adminPrivKey32: adminPriv,
+      });
+      const srvInvites = Array.isArray(invRes.data.invites)
+        ? (invRes.data.invites as Array<Record<string, unknown>>)
+        : [];
+      syncPendingTrustedInvitePsks({
+        vaultDir,
+        serverInvites: srvInvites,
+        serverListPossiblyTruncated: srvInvites.length >= 200,
+      });
+    } catch {
+      // Non-fatal: continue with existing local user-psks.json
+    }
+  };
+
   try {
     if (sub === 'list-devices') {
+      await syncPendingTrustedPsksFromServerIfNeeded();
       const apiPath = activeOnlyFlag
         ? '/api/v1/admin/devices-directory'
         : '/api/v1/admin/devices-directory?include_all=1';
@@ -2442,6 +2739,7 @@ async function main() {
     }
 
     if (sub === 'grant-all-devices') {
+      await syncPendingTrustedPsksFromServerIfNeeded();
       const liveAppKey = readLocalKey32(path.join(vaultDir, 'live_app_key.key'), 'live_app_key');
       try {
         const dir = await signedAdminFetch({
@@ -3046,14 +3344,24 @@ async function main() {
           adminPrivKey32: adminPriv,
         });
 
-        if (freshUserPsk && resolvedTargetUh) {
-          persistTrustedUserPskIfAbsent(
-            vaultDir,
-            resolvedTargetUh,
-            freshUserPsk,
-            displayName,
-            'vip_welcome_trusted'
-          );
+        if (freshUserPsk) {
+          if (resolvedTargetUh) {
+            persistTrustedUserPskIfAbsent(
+              vaultDir,
+              resolvedTargetUh,
+              freshUserPsk,
+              displayName,
+              'vip_welcome_trusted'
+            );
+          } else {
+            persistPendingTrustedInvitePsk(
+              vaultDir,
+              inviteId,
+              freshUserPsk,
+              displayName,
+              Number(res.data.expires_at_ms || Date.now() + Math.max(1, Math.min(168, inviteHours)) * 3600 * 1000)
+            );
+          }
         }
 
         const metaStore = loadVipInvitesMetaStore(vaultDir);
@@ -3138,6 +3446,17 @@ async function main() {
       const rawInvites = Array.isArray(res.data.invites)
         ? (res.data.invites as Array<Record<string, unknown>>)
         : [];
+      if (stFilter === 'all') {
+        try {
+          syncPendingTrustedInvitePsks({
+            vaultDir,
+            serverInvites: rawInvites,
+            serverListPossiblyTruncated: rawInvites.length >= 200,
+          });
+        } catch {
+          // Non-fatal: still return server invites list
+        }
+      }
       const metaStore = loadVipInvitesMetaStore(vaultDir);
       let keyringBundle: AppKeyringHistoryStore | null = null;
       try {
@@ -3195,6 +3514,15 @@ async function main() {
       if (metaStore[id]) {
         metaStore[id].status = 'revoked';
         saveVipInvitesMetaStore(vaultDir, metaStore);
+      }
+      try {
+        const pskStore = loadUserPskStore(vaultDir);
+        if (pskStore.pending_invites[id]) {
+          delete pskStore.pending_invites[id];
+          saveUserPskStore(vaultDir, pskStore);
+        }
+      } catch {
+        // Non-fatal if user-psks.json is absent
       }
       console.log(JSON.stringify(res.data, null, 2));
       return;
@@ -3452,6 +3780,7 @@ async function main() {
     }
 
     if (sub === 'rotate-keyring-epoch') {
+      await syncPendingTrustedPsksFromServerIfNeeded();
       const dir = await signedAdminFetch({
         workerUrl,
         method: 'GET',
@@ -3595,6 +3924,25 @@ async function main() {
         resolvedUh = `br_${bytesToHex(new Uint8Array(crypto.randomBytes(12)))}`;
       }
 
+      const isBoundAccount = !/^br_[0-9a-f]{24,32}$/i.test(resolvedUh);
+      if (!isBoundAccount) {
+        if (requireTelegramExplicit && allowUnboundBrowserExplicit) {
+          throw new Error(
+            'CLUB_CARD_CONFLICTING_FLAGS: --require-telegram und --allow-unbound-browser schließen sich gegenseitig aus.'
+          );
+        }
+        if (!requireTelegramExplicit && !allowUnboundBrowserExplicit) {
+          throw new Error(
+            'CLUB_CARD_UNBOUND_MODE_REQUIRED: Für eine ungebundene Clubkarte (ohne --tg-id) bitte explizit --allow-unbound-browser (Ohne Telegram, Passwort/Kopplung erlaubt) oder --require-telegram (Telegram-Pflicht bei Ersteinlösung) angeben.'
+          );
+        }
+      }
+      if (!isBoundAccount && requireTelegramFlag && maxClaimsArg >= 2) {
+        throw new Error(
+          'CLUB_CARD_INVALID_MULTI_CLAIM_REBIND: Ungebundene Clubkarte mit --require-telegram und --max-claims >= 2 wird vom Worker immer mit 403 abgelehnt. Bitte --tg-id angeben, --max-claims 1 nutzen oder --allow-unbound-browser setzen.'
+        );
+      }
+
       const escrowInfo = noEscrowFlag ? null : ensureAdminEscrowKeypair(vaultDir);
       const r2PublicUrl = resolveConfiguredR2PublicUrl(vaultDir, r2UrlArg);
       const serverDirForKv = await signedAdminFetch({
@@ -3619,12 +3967,6 @@ async function main() {
         expiresDaysExplicit && expiresDaysArg > 0
           ? createdAtMs + Math.round(expiresDaysArg * 86400 * 1000)
           : 0;
-      const isBoundAccount = !/^br_[0-9a-f]{24,32}$/i.test(resolvedUh);
-      if (!isBoundAccount && requireTelegramFlag && maxClaimsArg >= 2) {
-        throw new Error(
-          'CLUB_CARD_INVALID_MULTI_CLAIM_REBIND: Ungebundene Clubkarte mit --require-telegram und --max-claims >= 2 wird vom Worker immer mit 403 abgelehnt. Bitte --tg-id angeben, --max-claims 1 nutzen oder --allow-unbound-browser setzen.'
-        );
-      }
 
       let primaryCard: Awaited<ReturnType<typeof generateClubCardPayloadV1>> | null = null;
       let fallbackCard: Awaited<ReturnType<typeof generateClubCardPayloadV1>> | null = null;
@@ -3878,7 +4220,7 @@ async function main() {
     }
 
     console.error(
-      'Usage: npx tsx scripts/admin-ops.ts <list-devices|upsert-user|revoke-device|grant-all-devices|rotate-keyring-epoch|init-escrow-key|create-vip-invite|list-vip-invites|revoke-vip-invite|lookup-live-pairing|approve-live-pairing|create-club-card|list-club-cards|revoke-club-card|export-club-card-html|set-webhook|bot-auto-setup|list-delivery-bots|upsert-delivery-bot|delete-delivery-bot|airlock-queue|list-proposals|review-proposal|replication-jobs|replication-step|set-beacon-config|vault-export|vault-restore|shamir-split|shamir-recover|build-emergency-db|list-wishes|set-wish-status|list-guest-passes|revoke-guest-pass> ...'
+      'Usage: npx tsx scripts/admin-ops.ts <list-devices|upsert-user|revoke-device|grant-all-devices|rotate-keyring-epoch|init-escrow-key|create-vip-invite|list-vip-invites|revoke-vip-invite|lookup-live-pairing|approve-live-pairing|create-club-card|list-club-cards|revoke-club-card|export-club-card-html|prune-expired-local|set-webhook|bot-auto-setup|list-delivery-bots|upsert-delivery-bot|delete-delivery-bot|airlock-queue|list-proposals|review-proposal|replication-jobs|replication-step|set-beacon-config|vault-export|vault-restore|shamir-split|shamir-recover|build-emergency-db|list-wishes|set-wish-status|list-guest-passes|revoke-guest-pass> ...'
     );
     process.exit(1);
   } finally {

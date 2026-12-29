@@ -430,6 +430,17 @@ class PagesOpsMixin:
         b_escrow_init.connect("clicked", self._on_admin_init_escrow_key)
         self.escrow_key_row.add_suffix(b_escrow_init)
         dev_maint_exp.add_row(self.escrow_key_row)
+
+        r_prune_local = Adw.ActionRow(
+            title=GLib.markup_escape_text("Lokale Einladungs- & Clubkarten-Reste aufräumen"),
+            subtitle=GLib.markup_escape_text("Entfernt abgelaufene/gesperrte Einträge sicher (0600) und warnt bei alten Clubkarten-HTML-Dateien"),
+        )
+        b_prune_local = Gtk.Button(label="Aufräumen", valign=Gtk.Align.CENTER)
+        b_prune_local.set_tooltip_text("Bereinigt abgelaufene Einladungen, Clubkarten und verwaiste offene PSKs im lokalen Tresor")
+        b_prune_local.connect("clicked", self._on_vip_prune_local_stores)
+        r_prune_local.add_suffix(b_prune_local)
+        dev_maint_exp.add_row(r_prune_local)
+
         grp_dev.add(dev_maint_exp)
         body.append(grp_dev)
 

@@ -1337,12 +1337,12 @@ class VipKeysMixin:
         contact_combo.connect("notify::selected", _on_contact_combo_changed)
 
         binding_row = Adw.ActionRow(
-            title=GLib.markup_escape_text("Bindung: Ungebundene Clubkarte"),
+            title=GLib.markup_escape_text("Bindung: Ohne Telegram (Passwort/Kopplung erlaubt)"),
             subtitle=GLib.markup_escape_text(
-                "Ungebunden erstellt — erste Einlösung erfordert gültige Telegram-Anmeldung."
+                "Freunde können diese Clubkarte direkt ohne Telegram-Konto einlösen (Browser-/App-Konto + Passwort/Kopplung)."
             ),
         )
-        binding_pill = Gtk.Label(label="Ungebunden · TG-Pflicht", valign=Gtk.Align.CENTER)
+        binding_pill = Gtk.Label(label="Ohne Telegram", valign=Gtk.Align.CENTER)
         binding_pill.add_css_class("tp-pill")
         binding_pill.add_css_class("tp-pill-vip")
         binding_row.add_suffix(binding_pill)
@@ -1352,17 +1352,17 @@ class VipKeysMixin:
         grp_guard = Adw.PreferencesGroup(
             title=GLib.markup_escape_text("Schutz & Gültigkeit (optional)"),
             description=GLib.markup_escape_text(
-                "0 bei Ablauf/Einlösungen = unbegrenzt gültig."
+                "0 bei Ablauf/Einlösungen = unbegrenzt gültig. Nur das erste Admin-Konto benötigt Telegram."
             ),
         )
 
         sw_require_tg = Adw.SwitchRow(
-            title=GLib.markup_escape_text("Telegram-Anmeldung bei erster Einlösung erzwingen"),
+            title=GLib.markup_escape_text("Telegram-Pflicht bei Ersteinlösung"),
             subtitle=GLib.markup_escape_text(
-                "Verhindert bei ungebundenen Karten dauerhafte Browser-Konten ohne Telegram-Anmeldung"
+                "Standard AUS: Ohne Telegram (Passwort/Kopplung erlaubt). AN: Erzwingt gültige Telegram-Anmeldung beim ersten Einlösen."
             ),
         )
-        sw_require_tg.set_active(True)
+        sw_require_tg.set_active(False)
         grp_guard.add(sw_require_tg)
 
         exp_days_row = Adw.SpinRow.new_with_range(0, 3650, 1)
@@ -1448,25 +1448,28 @@ class VipKeysMixin:
             else:
                 sw_require_tg.set_sensitive(True)
                 req_tg = bool(sw_require_tg.get_active())
-                binding_row.set_title(
-                    GLib.markup_escape_text("Bindung: Ungebundene Clubkarte")
-                )
                 if req_tg:
+                    binding_row.set_title(
+                        GLib.markup_escape_text("Bindung: Telegram-Pflicht bei Ersteinlösung")
+                    )
                     binding_row.set_subtitle(
                         GLib.markup_escape_text(
-                            "Wird ungebunden erstellt — erste Einlösung erfordert gültige Telegram-Anmeldung."
+                            "Erste Einlösung erfordert gültige Telegram-Anmeldung und bindet die Karte danach fest an das Telegram-Konto."
                         )
                     )
-                    binding_pill.set_text("Ungebunden · TG-Pflicht")
-                    binding_pill.add_css_class("tp-pill-vip")
-                else:
-                    binding_row.set_subtitle(
-                        GLib.markup_escape_text(
-                            "Wird ungebunden erstellt — ohne Telegram-Pflicht bleibt die Karte dauerhaft an einem reinen Browser-Konto."
-                        )
-                    )
-                    binding_pill.set_text("Ungebunden")
+                    binding_pill.set_text("Telegram-Pflicht")
                     binding_pill.add_css_class("tp-pill-waiting")
+                else:
+                    binding_row.set_title(
+                        GLib.markup_escape_text("Bindung: Ohne Telegram (Passwort/Kopplung erlaubt)")
+                    )
+                    binding_row.set_subtitle(
+                        GLib.markup_escape_text(
+                            "Freunde können die Clubkarte direkt ohne Telegram-Konto einlösen und per Passwort/Kopplung nutzen."
+                        )
+                    )
+                    binding_pill.set_text("Ohne Telegram")
+                    binding_pill.add_css_class("tp-pill-vip")
                 status_lbl.set_text("")
 
         tg_id_row.connect("changed", _update_binding_preview)
@@ -1896,3 +1899,40 @@ class VipKeysMixin:
             return True, f"Rettungsschlüssel bereits vorhanden & geprüft ({pub_short}…)."
 
         self._run_background("Rettungsschlüssel initialisieren", task)
+
+    def _on_vip_prune_local_stores(self, _btn: Optional[Gtk.Button] = None) -> None:
+        repo_dir = self.repo_dir_row.get_text().strip()
+        vault_dir = self.vault_dir_row.get_text().strip()
+
+        def task() -> Tuple[bool, str]:
+            rc, out = self._exec_sync_host(
+                [
+                    "npx", "tsx", "scripts/admin-ops.ts", "prune-expired-local",
+                    "--vault-dir", vault_dir,
+                ],
+                repo_dir,
+                log_output=False,
+            )
+            if rc != 0:
+                return False, translate_teleport_cli_error(out, "Lokale Tresor-Listen konnten nicht bereinigt werden.")
+            parsed: Dict[str, Any] = {}
+            try:
+                parsed = extract_json_object_from_output(out) or {}
+            except Exception:
+                parsed = {}
+            p_inv = int(parsed.get("pruned_vip_invites_meta") or 0)
+            p_cards = int(parsed.get("pruned_club_cards") or 0)
+            p_psks = int(parsed.get("pruned_pending_psks") or 0)
+            stale_html = parsed.get("stale_club_card_html_files") or []
+            total_pruned = p_inv + p_cards + p_psks
+            summary = (
+                f"Bereinigt: {p_inv} Einladung(en), {p_cards} Clubkarte(n), {p_psks} offene PSK(s)."
+                if total_pruned > 0
+                else "Alles sauber — keine abgelaufenen lokalen Einträge gefunden."
+            )
+            if isinstance(stale_html, list) and len(stale_html) > 0:
+                summary += f" Hinweis: {len(stale_html)} temporäre Clubkarten-HTML-Datei(en) noch im Tresor-Ordner!"
+            return True, summary
+
+        self._run_background("Lokale Tresor-Einträge aufräumen", task)
+

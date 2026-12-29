@@ -1127,11 +1127,13 @@ export function testItem28Paket5AndroidFireTvHardening(): void {
       authClientSrc.includes('private fun isDeviceOnlyRevokedResponse(') &&
       authClientSrc.includes('wrapped_app_key_b64u') &&
       authClientSrc.includes('reqBuilder.header("X-Teleport-Session", bearerToken)') &&
-      authClientSrc.includes('isDeviceIdConflictResponse(claimResp.statusCode, claimJson)') &&
-      authClientSrc.includes('isDeviceIdConflictResponse(rawResp.statusCode, json)') &&
+      authClientSrc.includes('shouldAutoRotateOnDeviceError(attempt, claimResp.statusCode, claimJson)') &&
+      authClientSrc.includes('shouldAutoRotateOnDeviceError(attempt, rawResp.statusCode, json)') &&
+      authClientSrc.includes('DEVICE_ID_CONFLICT') &&
       authClientSrc.includes('DEVICE_ID_ALREADY_REVOKED') &&
+      authClientSrc.includes('DEVICE_REVOKED') &&
       authClientSrc.includes('keystoreVault.rotateDeviceIdentityOnly()'),
-    'TeleportAuthClient.kt must unify revocation wiping, parse wrapped_app_key_b64u/envelopes, attach X-Teleport-Session for tp1s., and rotate only device identity on DEVICE_ID_CONFLICT / DEVICE_ID_ALREADY_REVOKED'
+    'TeleportAuthClient.kt must unify revocation wiping, parse wrapped_app_key_b64u/envelopes, attach X-Teleport-Session for tp1s., and rotate only device identity on DEVICE_ID_CONFLICT / DEVICE_REVOKED / DEVICE_ID_ALREADY_REVOKED'
   );
 
   const mainActivitySrc = readKt('MainActivity.kt');

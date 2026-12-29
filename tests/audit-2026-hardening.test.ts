@@ -2951,9 +2951,13 @@ assert rejected_tbl, "_query_d1_table_row_count must enforce strict table allowl
   }
   console.log('[PASS] 29. setup-keygen.ts O_EXCL/0600 tmp, lstatSync symlink guard, try/finally zeroize & restore rollback verified');
 
-  // 30. admin-ops.ts hardening: O_EXCL tmp, default require-telegram + --allow-unbound-browser, fallback revoke, Shamir pre-validation & --raw-token ps warning
+  // 30. admin-ops.ts & Flatpak club-card hardening: O_EXCL tmp, explicit CLI Telegram/unbound mode + Flatpak default-without-Telegram UI, fallback revoke, Shamir pre-validation & --raw-token ps warning
   {
     const adminOpsSrc = fs.readFileSync(path.join(REPO_ROOT, 'scripts', 'admin-ops.ts'), 'utf8');
+    const mixinVipSrc = fs.readFileSync(
+      path.join(REPO_ROOT, 'tools', 'teleport-setup-flatpak', 'app', 'studio_modules', 'mixin_vip_keys.py'),
+      'utf8'
+    );
     assert.ok(adminOpsSrc.includes('fs.constants.O_EXCL'), 'admin-ops.ts must create temp files with O_EXCL');
     assert.ok(
       !adminOpsSrc.includes('`${resolved}.tmp`') && !adminOpsSrc.includes('`${target}.tmp`'),
@@ -2961,8 +2965,18 @@ assert rejected_tbl, "_query_d1_table_row_count must enforce strict table allowl
     );
     assert.ok(
       adminOpsSrc.includes('let requireTelegramFlag = true;') &&
-        adminOpsSrc.includes("a === '--allow-unbound-browser'"),
-      'create-club-card must default --require-telegram to true and support --allow-unbound-browser'
+        adminOpsSrc.includes("a === '--allow-unbound-browser'") &&
+        adminOpsSrc.includes('CLUB_CARD_UNBOUND_MODE_REQUIRED') &&
+        adminOpsSrc.includes('CLUB_CARD_CONFLICTING_FLAGS'),
+      'create-club-card CLI must default requireTelegramFlag to true and require explicit --require-telegram or --allow-unbound-browser for unbound cards'
+    );
+    assert.ok(
+      mixinVipSrc.includes('sw_require_tg.set_active(False)') &&
+        mixinVipSrc.includes('Ohne Telegram (Passwort/Kopplung erlaubt)') &&
+        mixinVipSrc.includes('Telegram-Pflicht bei Ersteinlösung') &&
+        mixinVipSrc.includes('"--require-telegram"') &&
+        mixinVipSrc.includes('"--allow-unbound-browser"'),
+      'Flatpak club-card dialog must default to no Telegram requirement (friends via br_/password/pairing) while passing explicit CLI flags'
     );
 
     // 30a. Fallback create failure MUST immediately revoke primaryCardId

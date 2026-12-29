@@ -1,0 +1,881 @@
+import assert from 'node:assert/strict';
+import { AsyncLocalStorage } from 'node:async_hooks';
+import { execFileSync } from 'node:child_process';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { fileURLToPath } from 'node:url';
+import vm from 'node:vm';
+import {
+  loadUserPskStore,
+  persistPendingTrustedInvitePsk,
+  planKeyringEpochRotation,
+  pruneExpiredLocalVaultStores,
+  saveUserPskStore,
+  syncPendingTrustedInvitePsks,
+  type VerifiedDirectoryDevice,
+} from '../scripts/admin-ops';
+import { assembleWorkerFromModules } from '../scripts/build-worker.mjs';
+import { generateInitialVault } from '../scripts/setup-keygen';
+import {
+  classifyKeyImportInput,
+  parseMagicLinkFragment,
+} from '../src/crypto/keyring/types-and-parsers';
+import {
+  bytesToBase64Url,
+  deriveEd25519PublicKeyRaw,
+  deriveWelcomeEnvelopeKeys,
+  deriveX25519PublicKeyRaw,
+  ed25519SignRaw,
+  formatVipInviteCode16,
+  generateClubCardPayloadV1,
+  generateVipInviteCode16,
+  normalizeVipInviteCode16,
+  openClubCardEnvelopeV1,
+  openWelcomeEnvelopeV1,
+  parseClubCardPayloadV1,
+  sealClubCardEnvelopeV1,
+  sealWelcomeEnvelopeV1,
+  sha256HexSync,
+} from '../src/crypto/teleport-crypto-v2';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const REPO_ROOT = path.resolve(__dirname, '..');
+const webcrypto = crypto.webcrypto as unknown as Crypto;
+
+class CountingMockD1 {
+  db: DatabaseSync;
+  queryCount = 0;
+  writeCount = 0;
+
+  constructor(db: DatabaseSync) {
+    this.db = db;
+  }
+
+  private trackSql(sql: string): void {
+    this.queryCount += 1;
+    const trimmed = sql.trim().toUpperCase();
+    if (!trimmed.startsWith('SELECT') && !trimmed.startsWith('PRAGMA')) {
+      this.writeCount += 1;
+    }
+  }
+
+  prepare(sql: string) {
+    const self = this;
+    const makeStmt = (params: unknown[]) => ({
+      sql,
+      params,
+      bind(...next: unknown[]) {
+        return makeStmt(next);
+      },
+      async first(col?: string) {
+        self.trackSql(sql);
+        const row = self.db.prepare(sql).get(...(params as any[])) as Record<string, any> | undefined;
+        if (!row) return null;
+        return col ? row[col] : row;
+      },
+      async all() {
+        self.trackSql(sql);
+        const results = self.db.prepare(sql).all(...(params as any[]));
+        return { success: true, results, meta: { changes: 0 } };
+      },
+      async run() {
+        self.trackSql(sql);
+        const info = self.db.prepare(sql).run(...(params as any[]));
+        return {
+          success: true,
+          results: [],
+          meta: { changes: Number(info.changes ?? 0), last_row_id: Number(info.lastInsertRowid ?? 0) },
+        };
+      },
+    });
+    return makeStmt([]);
+  }
+
+  async batch(stmts: Array<{ sql: string; params: unknown[] }>) {
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const out: Array<{ success: boolean; results: unknown[]; meta: { changes: number } }> = [];
+      for (const s of stmts) {
+        this.trackSql(s.sql);
+        const trimmed = s.sql.trim().toUpperCase();
+        const compiled = this.db.prepare(s.sql);
+        if (trimmed.startsWith('SELECT') || trimmed.startsWith('PRAGMA')) {
+          const results = compiled.all(...(s.params as any[]));
+          out.push({ success: true, results, meta: { changes: 0 } });
+        } else {
+          const info = compiled.run(...(s.params as any[]));
+          out.push({ success: true, results: [], meta: { changes: Number(info.changes || 0) } });
+        }
+      }
+      this.db.exec('COMMIT');
+      return out;
+    } catch (err) {
+      try {
+        this.db.exec('ROLLBACK');
+      } catch {
+        // ignore rollback error
+      }
+      throw err;
+    }
+  }
+
+  async exec(sql: string) {
+    this.db.exec(sql);
+    return { count: 1, duration: 0 };
+  }
+}
+
+function loadWorkerSandbox() {
+  const assembled = assembleWorkerFromModules();
+  if (!assembled) throw new Error('assembleWorkerFromModules returned null');
+  const transformed = assembled
+    .replace(/import\s+\{\s*AsyncLocalStorage\s*\}\s+from\s+["']node:async_hooks["'];?/g, '')
+    .replace(/export\s+default\s+/, 'globalThis.__TP_WORKER_DEFAULT__ = ')
+    .replace(/export\s*\{[\s\S]*?\}\s*;?/g, '');
+
+  const sandbox: Record<string, any> = {
+    console,
+    AsyncLocalStorage,
+    crypto: webcrypto,
+    TextEncoder,
+    TextDecoder,
+    URL,
+    URLSearchParams,
+    Headers,
+    Request,
+    Response,
+    AbortController,
+    AbortSignal,
+    atob,
+    btoa,
+    setTimeout,
+    clearTimeout,
+    fetch: async () => new Response(JSON.stringify({ ok: true }), { status: 200 }),
+    caches: undefined,
+  };
+  sandbox.globalThis = sandbox;
+  vm.createContext(sandbox);
+  vm.runInContext(transformed, sandbox, { filename: 'flatpak-invite-e2e-worker.js' });
+  return {
+    fetch: sandbox.__TP_WORKER_DEFAULT__.fetch as (
+      req: Request,
+      env: Record<string, any>,
+      ctx: { waitUntil: (p: Promise<unknown>) => void }
+    ) => Promise<Response>,
+    scheduled: sandbox.__TP_WORKER_DEFAULT__.scheduled as (
+      event: Record<string, any>,
+      env: Record<string, any>,
+      ctx: { waitUntil: (p: Promise<unknown>) => void }
+    ) => Promise<void>,
+    evalInSandbox: <T = any>(expr: string): T => vm.runInContext(expr, sandbox),
+  };
+}
+
+function genClientDeviceKeys(deviceId: string) {
+  const edSeed = new Uint8Array(crypto.randomBytes(32));
+  const edPub = deriveEd25519PublicKeyRaw(edSeed);
+  const xPriv = new Uint8Array(crypto.randomBytes(32));
+  const xPub = deriveX25519PublicKeyRaw(xPriv);
+  const edPubB64u = bytesToBase64Url(edPub);
+  const xPubB64u = bytesToBase64Url(xPub);
+  const bindMsg = new TextEncoder().encode(`TP_ENC_BIND:${deviceId}:${xPubB64u}`);
+  const encKeySigB64u = bytesToBase64Url(ed25519SignRaw(edSeed, bindMsg));
+  return {
+    deviceId,
+    edSeed,
+    edPubB64u,
+    xPriv,
+    xPubB64u,
+    encKeySigB64u,
+  };
+}
+
+async function runTests(): Promise<void> {
+  // =========================================================================
+  // 1. Flatpak-Flag-Vertrag (mixin_vip_keys.py / mixin_pages_ops.py <-> admin-ops.ts) & Android Bare-Code Hint
+  // =========================================================================
+  {
+    const adminOpsSrc = fs.readFileSync(path.join(REPO_ROOT, 'scripts', 'admin-ops.ts'), 'utf8');
+    const mixinVipSrc = fs.readFileSync(
+      path.join(REPO_ROOT, 'tools', 'teleport-setup-flatpak', 'app', 'studio_modules', 'mixin_vip_keys.py'),
+      'utf8'
+    );
+    const mixinOpsSrc = fs.readFileSync(
+      path.join(REPO_ROOT, 'tools', 'teleport-setup-flatpak', 'app', 'studio_modules', 'mixin_pages_ops.py'),
+      'utf8'
+    );
+    const androidAuthSrc = fs.readFileSync(
+      path.join(REPO_ROOT, 'android-app', 'app', 'src', 'main', 'java', 'com', 'teleport', 'app', 'TeleportAuthClient.kt'),
+      'utf8'
+    );
+    const androidOnboardingSrc = fs.readFileSync(
+      path.join(REPO_ROOT, 'android-app', 'app', 'src', 'main', 'java', 'com', 'teleport', 'app', 'MainActivityOnboardingAndSetup.kt'),
+      'utf8'
+    );
+
+    assert.ok(mixinVipSrc.includes('"create-vip-invite"'), 'Flatpak must invoke create-vip-invite');
+    assert.ok(mixinVipSrc.includes('"create-club-card"'), 'Flatpak must invoke create-club-card');
+    assert.ok(mixinVipSrc.includes('"prune-expired-local"'), 'Flatpak must invoke prune-expired-local');
+    assert.ok(mixinOpsSrc.includes('_on_vip_prune_local_stores'), 'Ops page must wire local cleanup button');
+    assert.ok(mixinVipSrc.includes('sw_require_tg.set_active(False)'), 'Flatpak club-card dialog must default sw_require_tg to False');
+    assert.ok(
+      mixinVipSrc.includes('"--require-telegram"') && mixinVipSrc.includes('"--allow-unbound-browser"'),
+      'Flatpak club-card dialog must pass explicit --require-telegram or --allow-unbound-browser'
+    );
+    assert.ok(
+      adminOpsSrc.includes('CLUB_CARD_UNBOUND_MODE_REQUIRED') &&
+        adminOpsSrc.includes('CLUB_CARD_INVALID_MULTI_CLAIM_REBIND'),
+      'admin-ops.ts must enforce explicit unbound mode and reject require_telegram + max_claims >= 2'
+    );
+    assert.ok(
+      androidAuthSrc.includes('requireOriginForBareCode') && androidAuthSrc.includes('#inv='),
+      'Android TeleportAuthClient must explain that bare codes without a configured server URL need the full #inv= link'
+    );
+    assert.ok(
+      androidOnboardingSrc.includes('Noch keine Server-URL verbunden') && androidOnboardingSrc.includes('#inv='),
+      'Android onboarding dialog must warn clearly when pasting a bare code without server URL'
+    );
+
+    // Real CLI fail-closed test: create-club-card without --require-telegram / --allow-unbound-browser must abort
+    const tmpCli = fs.mkdtempSync(path.join(os.tmpdir(), 'tp-flatpak-cli-'));
+    try {
+      const cliVault = path.join(tmpCli, 'vault');
+      await generateInitialVault(cliVault, true);
+      let failedUnbound = false;
+      try {
+        execFileSync(
+          process.execPath,
+          [
+            '--import',
+            'tsx',
+            path.join(REPO_ROOT, 'scripts', 'admin-ops.ts'),
+            'create-club-card',
+            '--worker-url',
+            'https://teleport.example.test',
+            '--vault-dir',
+            cliVault,
+            '--label',
+            'OhneFlag',
+          ],
+          { encoding: 'utf8', stdio: 'pipe' }
+        );
+      } catch (err: any) {
+        const stderr = String(err?.stderr || err?.stdout || err?.message || '');
+        assert.match(stderr, /CLUB_CARD_UNBOUND_MODE_REQUIRED/);
+        failedUnbound = true;
+      }
+      assert.equal(failedUnbound, true, 'Unbound create-club-card without explicit flag must fail closed');
+
+      // Conflicting flags (--require-telegram + --allow-unbound-browser) must fail closed
+      let failedConflict = false;
+      try {
+        execFileSync(
+          process.execPath,
+          [
+            '--import',
+            'tsx',
+            path.join(REPO_ROOT, 'scripts', 'admin-ops.ts'),
+            'create-club-card',
+            '--worker-url',
+            'https://teleport.example.test',
+            '--vault-dir',
+            cliVault,
+            '--require-telegram',
+            '--allow-unbound-browser',
+          ],
+          { encoding: 'utf8', stdio: 'pipe' }
+        );
+      } catch (err: any) {
+        const stderr = String(err?.stderr || err?.stdout || err?.message || '');
+        assert.match(stderr, /CLUB_CARD_CONFLICTING_FLAGS/);
+        failedConflict = true;
+      }
+      assert.equal(failedConflict, true, 'Conflicting Telegram/unbound flags must fail closed');
+
+      // --require-telegram + --max-claims 2 must fail closed
+      let failedMultiClaim = false;
+      try {
+        execFileSync(
+          process.execPath,
+          [
+            '--import',
+            'tsx',
+            path.join(REPO_ROOT, 'scripts', 'admin-ops.ts'),
+            'create-club-card',
+            '--worker-url',
+            'https://teleport.example.test',
+            '--vault-dir',
+            cliVault,
+            '--require-telegram',
+            '--max-claims',
+            '2',
+          ],
+          { encoding: 'utf8', stdio: 'pipe' }
+        );
+      } catch (err: any) {
+        const stderr = String(err?.stderr || err?.stdout || err?.message || '');
+        assert.match(stderr, /CLUB_CARD_INVALID_MULTI_CLAIM_REBIND/);
+        failedMultiClaim = true;
+      }
+      assert.equal(failedMultiClaim, true, '--require-telegram + --max-claims >= 2 must fail closed');
+    } finally {
+      fs.rmSync(tmpCli, { recursive: true, force: true });
+    }
+  }
+  console.log('[PASS] 1. Flatpak flag contract, CLI fail-closed guards & Android bare-code hint verified');
+
+  // Setup in-memory D1 + Worker sandbox + Admin Ed25519 keypair
+  const sqlite = new DatabaseSync(':memory:');
+  const d1 = new CountingMockD1(sqlite);
+  const { fetch: workerFetch, scheduled: workerScheduled, evalInSandbox } = loadWorkerSandbox();
+
+  const adminSeed = new Uint8Array(crypto.randomBytes(32));
+  const adminPubB64u = bytesToBase64Url(deriveEd25519PublicKeyRaw(adminSeed));
+  const liveAppKeyBytes = new Uint8Array(crypto.randomBytes(32));
+  const liveAppKeyB64u = bytesToBase64Url(liveAppKeyBytes);
+
+  const kvStore = new Map<string, string>();
+  const mockKv = {
+    async get(key: string) {
+      return kvStore.has(key) ? kvStore.get(key)! : null;
+    },
+    async put(key: string, val: string) {
+      kvStore.set(key, String(val));
+    },
+    async delete(key: string) {
+      kvStore.delete(key);
+    },
+  };
+
+  const env: Record<string, any> = {
+    DB: d1,
+    MOVIE_SAVED: mockKv,
+    AUTH_BOT_TOKEN: '111111:TEST_AUTH_BOT_TOKEN_E2E_000000',
+    BOT_TOKEN: '111111:TEST_AUTH_BOT_TOKEN_E2E_000000',
+    BOT_USERNAME: 'TelePortE2eBot',
+    WEBHOOK_SECRET: 'e2e-webhook-secret-local',
+    WEBAPP_URL: 'https://teleport.example.test',
+    USER_ID_PEPPER: 'e2e-pepper-local-test-0123456789',
+    SESSION_HMAC_SECRET: 'e2e-session-secret-test-0123456789',
+    ADMIN_ED25519_PUBLIC_KEY: adminPubB64u,
+    PAIRING_POW_DIFFICULTY: '8',
+  };
+
+  const pendingWaitUntils: Promise<unknown>[] = [];
+  const ctx = {
+    waitUntil: (p: Promise<unknown>) => {
+      pendingWaitUntils.push(p);
+    },
+  };
+
+  let adminNonceSeq = 0;
+  async function callWorker(
+    method: string,
+    pathname: string,
+    opts: { body?: unknown; headers?: Record<string, string>; adminSign?: boolean; ip?: string } = {}
+  ) {
+    const headers = new Headers(opts.headers || {});
+    headers.set('CF-Connecting-IP', opts.ip || '198.51.100.42');
+    const rawBody = opts.body !== undefined ? JSON.stringify(opts.body) : '';
+    if (opts.body !== undefined) headers.set('Content-Type', 'application/json');
+    if (opts.adminSign) {
+      const ts = String(Date.now());
+      const nonce = `e2e_adm_${++adminNonceSeq}_${Date.now()}`;
+      const bodySha = sha256HexSync(rawBody);
+      const urlObj = new URL(`https://teleport.example.test${pathname}`);
+      const canonical = [method.toUpperCase(), urlObj.pathname + urlObj.search, bodySha, ts, nonce].join('\n');
+      const sig = bytesToBase64Url(ed25519SignRaw(adminSeed, new TextEncoder().encode(canonical)));
+      headers.set('X-Admin-Timestamp', ts);
+      headers.set('X-Admin-Nonce', nonce);
+      headers.set('X-Admin-Signature', sig);
+    }
+    const req = new Request(`https://teleport.example.test${pathname}`, {
+      method,
+      headers,
+      body: method === 'GET' || method === 'HEAD' ? undefined : rawBody,
+    });
+    const res = await workerFetch(req, env, ctx);
+    const text = await res.text();
+    let json: any = null;
+    try {
+      json = text ? JSON.parse(text) : null;
+    } catch {
+      json = null;
+    }
+    return { status: res.status, json, text };
+  }
+
+  // =========================================================================
+  // 2. End-to-End VIP Trusted Invite without --target-user-hash:
+  //    WhatsApp/Backtick parsing -> welcome/claim (no TG -> br_ account) -> welcome/ack
+  //    -> pending user_psk migration -> keyring epoch rotation succeeds (0 MISSING_USER_PSK)
+  // =========================================================================
+  {
+    const tmpVault = fs.mkdtempSync(path.join(os.tmpdir(), 'tp-flatpak-trusted-'));
+    try {
+      const inviteId = `inv_${crypto.randomBytes(6).toString('hex')}`;
+      const code16 = generateVipInviteCode16();
+      const normalizedCode16 = normalizeVipInviteCode16(code16);
+      const formattedCode16 = formatVipInviteCode16(code16);
+      const freshUserPsk = new Uint8Array(crypto.randomBytes(32));
+      const freshUserPskB64u = bytesToBase64Url(freshUserPsk);
+      const userKeyB64u = bytesToBase64Url(new Uint8Array(crypto.randomBytes(32)));
+      const expiresAtMs = Date.now() + 72 * 3600 * 1000;
+
+      // Seal Welcome Envelope (trusted tier, fresh user_psk)
+      const sealed = await sealWelcomeEnvelopeV1({
+        inviteId,
+        code16,
+        payload: {
+          schema: 1,
+          role: 'vip',
+          device_tier: 'trusted',
+          admin_ed25519_pubkey: adminPubB64u,
+          app_keys: { '1': liveAppKeyB64u },
+          active_app_key_version: 1,
+          user_key_b64u: userKeyB64u,
+          user_psk_b64u: freshUserPskB64u,
+        },
+      });
+
+      // Publish to Worker (no target_user_hash!)
+      const createRes = await callWorker('POST', '/api/v1/admin/welcome-invites', {
+        adminSign: true,
+        body: {
+          invite_id: inviteId,
+          claim_token_hash_b64u: sealed.claimTokenHashB64u,
+          envelope_b64u: sealed.envelopeB64u,
+          device_tier: 'trusted',
+          target_user_hash: '',
+          strict_target: false,
+          expires_at_ms: expiresAtMs,
+        },
+      });
+      assert.equal(createRes.status, 200, `welcome-invites create failed: ${createRes.text}`);
+
+      // Persist pending user_psk scoped by invite_id (atomic 0600 store)
+      persistPendingTrustedInvitePsk(tmpVault, inviteId, freshUserPsk, 'Oma Wohnzimmer', expiresAtMs);
+      const pskFile = path.join(tmpVault, 'user-psks.json');
+      const mode = fs.statSync(pskFile).mode & 0o777;
+      assert.equal(mode, 0o600, 'user-psks.json must have strict 0600 permissions');
+      assert.ok(loadUserPskStore(tmpVault).pending_invites[inviteId], 'Pending invite PSK must be stored under invite_id');
+
+      // Client parsing: WhatsApp message with #inv= and Telegram backtick message
+      const whatsappMsg = `Hey Oma! Hier ist dein TelePort VIP-Link:\nhttps://teleport.example.test/#inv=${inviteId}.${formattedCode16}\nViel Spaß!`;
+      const parsedWa = parseMagicLinkFragment(whatsappMsg);
+      assert.ok(parsedWa, 'parseMagicLinkFragment must extract #inv= from WhatsApp message');
+      assert.equal(parsedWa.kind, 'welcome');
+      assert.equal(parsedWa.id, inviteId);
+      assert.equal(parsedWa.secretOrCode, normalizedCode16);
+
+      const classifiedWa = classifyKeyImportInput(whatsappMsg);
+      assert.equal(classifiedWa.kind, 'welcome_link');
+      assert.equal(classifiedWa.inviteId, inviteId);
+      assert.equal(classifiedWa.code16, normalizedCode16);
+
+      const backtickInput = `Hier dein Code: \`${inviteId}.${formattedCode16}\``;
+      const classifiedBacktick = classifyKeyImportInput(backtickInput);
+      assert.equal(classifiedBacktick.kind, 'welcome_link', 'Backtick-wrapped inv_.CODE must be classified as welcome_link');
+      assert.equal(classifiedBacktick.inviteId, inviteId);
+      assert.equal(classifiedBacktick.code16, normalizedCode16);
+
+      // Client redeems invite WITHOUT Telegram auth -> creates br_... account
+      const dev = genClientDeviceKeys('dev_oma_tablet_01');
+      const claimKeys = await deriveWelcomeEnvelopeKeys(parsedWa.secretOrCode, parsedWa.id);
+      const claimRes = await callWorker('POST', '/api/v1/welcome/claim', {
+        body: {
+          invite_id: parsedWa.id,
+          claim_token_b64u: claimKeys.claimTokenB64u,
+          device_id: dev.deviceId,
+          device_pubkey_b64u: dev.edPubB64u,
+          enc_pub_key: dev.xPubB64u,
+          enc_key_sig_b64u: dev.encKeySigB64u,
+          platform: 'android_mobile',
+          device_name: 'Oma Tablet',
+        },
+      });
+      assert.equal(claimRes.status, 200, `welcome/claim failed: ${claimRes.text}`);
+      const brUserHash = String(claimRes.json.user_hash || '');
+      assert.ok(brUserHash.startsWith('br_'), `Expected br_ account without Telegram auth, got ${brUserHash}`);
+      assert.equal(claimRes.json.device_tier, 'trusted');
+
+      // Open sealed envelope and confirm user_psk_b64u matches
+      const opened = await openWelcomeEnvelopeV1({
+        inviteId: parsedWa.id,
+        code16: parsedWa.secretOrCode,
+        envelopeB64u: String(claimRes.json.envelope_b64u),
+        expectedDeviceTier: 'trusted',
+      });
+      assert.equal(opened.user_psk_b64u, freshUserPskB64u);
+      assert.equal(opened.app_keys['1'], liveAppKeyB64u);
+
+      // Acknowledge Phase 2 -> wipes envelope_b64u and marks status = 'completed'
+      const ackRes = await callWorker('POST', '/api/v1/welcome/ack', {
+        headers: { Authorization: `Bearer ${claimRes.json.session_token}` },
+        body: {
+          invite_id: parsedWa.id,
+          device_id: dev.deviceId,
+          claim_token_b64u: claimKeys.claimTokenB64u,
+        },
+      });
+      assert.equal(ackRes.status, 200, `welcome/ack failed: ${ackRes.text}`);
+      assert.equal(ackRes.json.status, 'completed');
+      assert.equal(ackRes.json.envelope_wiped, true);
+
+      // Also persist an orphaned/deleted pending invite PSK to verify automatic pruning
+      persistPendingTrustedInvitePsk(
+        tmpVault,
+        'inv_orphan_deleted_999',
+        new Uint8Array(crypto.randomBytes(32)),
+        'Orphan',
+        Date.now() + 60_000
+      );
+
+      // Admin fetches GET /api/v1/admin/welcome-invites and runs syncPendingTrustedInvitePsks
+      const listInvRes = await callWorker('GET', '/api/v1/admin/welcome-invites?status=all', { adminSign: true });
+      assert.equal(listInvRes.status, 200, `list welcome-invites failed: ${listInvRes.text}`);
+      const syncResult = syncPendingTrustedInvitePsks({
+        vaultDir: tmpVault,
+        serverInvites: listInvRes.json.invites,
+        serverListPossiblyTruncated: false,
+      });
+      assert.equal(syncResult.boundUsers.length, 1, 'Redeemed trusted invite PSK must migrate to br_ user_hash');
+      assert.equal(syncResult.boundUsers[0].user_hash, brUserHash);
+      assert.equal(syncResult.prunedInvites.length, 1, 'Orphaned pending invite PSK absent from server must be pruned');
+      assert.equal(syncResult.prunedInvites[0], 'inv_orphan_deleted_999');
+      const storeAfter = loadUserPskStore(tmpVault);
+      assert.equal(storeAfter.pending_invites[inviteId], undefined);
+      assert.equal(storeAfter.pending_invites['inv_orphan_deleted_999'], undefined);
+      assert.equal(storeAfter.users[brUserHash]?.user_psk_b64u, freshUserPskB64u);
+
+      // Plan keyring epoch rotation with the new trusted br_ device -> 0 invalidTrustedDevices!
+      const verifiedDev: VerifiedDirectoryDevice = {
+        user_hash: brUserHash,
+        device_id: dev.deviceId,
+        platform: 'android_mobile',
+        device_name: 'Oma Tablet',
+        device_pubkey_b64u: dev.edPubB64u,
+        enc_pub_key: dev.xPubB64u,
+        enc_key_sig_b64u: dev.encKeySigB64u,
+        device_tier: 'trusted',
+        role: 'trusted',
+        status: 'active',
+        enc_sig_valid: true,
+        reg_mac_present: false,
+        reg_mac_verified: false,
+        has_user_psk: true,
+        ready_for_key_grant: true,
+        verification_issue: '',
+        last_seen_at: Date.now(),
+        created_at: Date.now(),
+      };
+      const rotPlan = planKeyringEpochRotation({
+        devices: [verifiedDev],
+        pskStore: storeAfter,
+        forceFlag: false,
+        nextKeyVersion: 2,
+      });
+      assert.equal(rotPlan.invalidTrustedDevices.length, 0, 'Epoch rotation must have 0 MISSING_USER_PSK after migration');
+      assert.equal(rotPlan.eligibleTrustedDevices.length, 1);
+      assert.equal(rotPlan.eligibleTrustedDevices[0].user_hash, brUserHash);
+    } finally {
+      fs.rmSync(tmpVault, { recursive: true, force: true });
+    }
+  }
+  console.log('[PASS] 2. Trusted VIP invite without --target-user-hash E2E (WhatsApp/Backtick -> br_ claim/ack -> PSK migration -> epoch rotation) verified');
+
+  // =========================================================================
+  // 3. Club Card E2E: #card= & TPCARD1: fallback parsing -> club-card/claim (no TG)
+  //    + Worker rejection of require_telegram && max_claims >= 2
+  // =========================================================================
+  {
+    const cardPayload = await generateClubCardPayloadV1({
+      mode: 'secret256',
+      workerOrigin: 'https://teleport.example.test',
+    });
+    const cardUserHash = `br_${crypto.randomBytes(12).toString('hex')}`;
+    const cardUserKeyB64u = bytesToBase64Url(new Uint8Array(crypto.randomBytes(32)));
+    const sealedCard = await sealClubCardEnvelopeV1({
+      card: cardPayload,
+      payload: {
+        schema: 1,
+        role: 'vip',
+        device_tier: 'leaf',
+        admin_ed25519_pubkey: adminPubB64u,
+        app_keys: { '1': liveAppKeyB64u },
+        active_app_key_version: 1,
+        user_key_b64u: cardUserKeyB64u,
+      },
+    });
+
+    // Unbound friend club card with require_telegram: false
+    const createCardRes = await callWorker('POST', '/api/v1/admin/club-cards', {
+      adminSign: true,
+      body: {
+        card_id: cardPayload.cardId,
+        user_hash: cardUserHash,
+        claim_token_hash_b64u: sealedCard.claimTokenHashB64u,
+        envelope_b64u: sealedCard.envelopeB64u,
+        device_tier: 'leaf',
+        require_telegram: false,
+        max_claims: 1,
+      },
+    });
+    assert.equal(createCardRes.status, 200, `club-card create failed: ${createCardRes.text}`);
+
+    // Parse #card= URL & TPCARD1: emergency fallback code
+    const cardUrl = cardPayload.qrFragmentUrl || `https://teleport.example.test/#card=${cardPayload.cardId}.${cardPayload.secretB64u}`;
+    const parsedCardUrl = parseMagicLinkFragment(cardUrl);
+    assert.ok(parsedCardUrl && parsedCardUrl.kind === 'club_card' && parsedCardUrl.id === cardPayload.cardId);
+
+    const classifiedTpCard1 = classifyKeyImportInput(`Notfallcode: \`${cardPayload.payloadString}\``);
+    assert.equal(classifiedTpCard1.kind, 'club_card', 'TPCARD1: emergency code in backticks must classify as club_card');
+    assert.equal(classifiedTpCard1.normalizedValue, cardPayload.payloadString);
+    assert.equal(parseClubCardPayloadV1(classifiedTpCard1.normalizedValue).cardId, cardPayload.cardId);
+
+    // Claim club card without Telegram auth -> succeeds on br_ account
+    const cardDev = genClientDeviceKeys('dev_friend_tv_01');
+    const claimCardRes = await callWorker('POST', '/api/v1/club-card/claim', {
+      body: {
+        card_id: cardPayload.cardId,
+        claim_token_b64u: cardPayload.claimTokenB64u,
+        device_id: cardDev.deviceId,
+        device_pubkey_b64u: cardDev.edPubB64u,
+        enc_pub_key: cardDev.xPubB64u,
+        enc_key_sig_b64u: cardDev.encKeySigB64u,
+        platform: 'android_tv',
+        device_name: 'FireTV Wohnzimmer',
+      },
+    });
+    assert.equal(claimCardRes.status, 200, `club-card/claim failed: ${claimCardRes.text}`);
+    assert.equal(claimCardRes.json.user_hash, cardUserHash);
+    assert.equal(claimCardRes.json.device_tier, 'leaf');
+
+    const openedCard = await openClubCardEnvelopeV1({
+      card: cardPayload,
+      envelopeB64u: String(claimCardRes.json.envelope_b64u),
+      expectedDeviceTier: 'leaf',
+    });
+    assert.equal(openedCard.app_keys['1'], liveAppKeyB64u);
+
+    // Multi-claim card with require_telegram = true on unbound br_ account MUST be rejected with 403
+    const badCardPayload = await generateClubCardPayloadV1({ mode: 'secret256' });
+    const badCardUserHash = `br_${crypto.randomBytes(12).toString('hex')}`;
+    const sealedBadCard = await sealClubCardEnvelopeV1({
+      card: badCardPayload,
+      payload: {
+        schema: 1,
+        role: 'vip',
+        device_tier: 'leaf',
+        admin_ed25519_pubkey: adminPubB64u,
+        app_keys: { '1': liveAppKeyB64u },
+        active_app_key_version: 1,
+        user_key_b64u: bytesToBase64Url(new Uint8Array(crypto.randomBytes(32))),
+      },
+    });
+    const createBadCardRes = await callWorker('POST', '/api/v1/admin/club-cards', {
+      adminSign: true,
+      body: {
+        card_id: badCardPayload.cardId,
+        user_hash: badCardUserHash,
+        claim_token_hash_b64u: sealedBadCard.claimTokenHashB64u,
+        envelope_b64u: sealedBadCard.envelopeB64u,
+        device_tier: 'leaf',
+        require_telegram: true,
+        max_claims: 2,
+      },
+    });
+    assert.equal(createBadCardRes.status, 200);
+
+    const badCardDev = genClientDeviceKeys('dev_shared_reject_01');
+    const rejectMultiRes = await callWorker('POST', '/api/v1/club-card/claim', {
+      body: {
+        card_id: badCardPayload.cardId,
+        claim_token_b64u: badCardPayload.claimTokenB64u,
+        device_id: badCardDev.deviceId,
+        device_pubkey_b64u: badCardDev.edPubB64u,
+        enc_pub_key: badCardDev.xPubB64u,
+        enc_key_sig_b64u: badCardDev.encKeySigB64u,
+        platform: 'web',
+        device_name: 'Shared Browser',
+      },
+    });
+    assert.equal(rejectMultiRes.status, 403, 'require_telegram && max_claims >= 2 must be rejected with 403');
+    assert.equal(rejectMultiRes.json.error, 'CLUB_CARD_REBIND_FORBIDDEN_MULTI_CLAIM');
+  }
+  console.log('[PASS] 3. Club Card E2E (#card= & TPCARD1:, no-TG br_ claim, 403 on require_telegram && max_claims >= 2) verified');
+
+  // =========================================================================
+  // 4. Daily D1 Hygiene Cleanup (burned welcome_envelopes, club_cards, orphan br_% users, 0-write probe)
+  //    + Local pruneExpiredLocalVaultStores (0600 + HTML warning)
+  // =========================================================================
+  {
+    const now = Date.now();
+    const DAY = 24 * 3600 * 1000;
+    const oldTs = now - 10 * DAY;
+    const freshTs = now - 2 * DAY;
+
+    // Seed welcome_envelopes (old burned vs fresh burned)
+    sqlite
+      .prepare(
+        "INSERT INTO welcome_envelopes (invite_id, claim_token_hash_b64u, envelope_b64u, device_tier, target_user_hash, strict_target, claimed_by_device_id, claim_lock_until_ms, failed_attempts, status, created_at_ms, expires_at_ms) VALUES (?, 'h1', '', 'leaf', '', 0, '', 0, 5, 'burned', ?, ?)"
+      )
+      .run('inv_old_burned', oldTs, now + DAY);
+    sqlite
+      .prepare(
+        "INSERT INTO welcome_envelopes (invite_id, claim_token_hash_b64u, envelope_b64u, device_tier, target_user_hash, strict_target, claimed_by_device_id, claim_lock_until_ms, failed_attempts, status, created_at_ms, expires_at_ms) VALUES (?, 'h2', '', 'leaf', '', 0, '', 0, 5, 'burned', ?, ?)"
+      )
+      .run('inv_fresh_burned', freshTs, now + DAY);
+
+    // Seed allowed_users for club_card & orphan br_% cleanup tests
+    const insertUser = sqlite.prepare(
+      "INSERT OR REPLACE INTO allowed_users (user_hash, role, status, is_vip, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?)"
+    );
+    insertUser.run('br_orphan_dead_01', 'member', 'active', oldTs, oldTs);
+    insertUser.run('br_orphan_revoked_01', 'member', 'revoked', oldTs, oldTs);
+    insertUser.run('br_orphan_admin_01', 'admin', 'active', oldTs, oldTs);
+    insertUser.run('br_active_card_owner', 'member', 'active', oldTs, oldTs);
+
+    // Seed club_cards: old expired, old revoked, old exhausted, plus active card
+    const insertCard = sqlite.prepare(
+      "INSERT INTO club_cards (card_id, user_hash, claim_token_hash_b64u, envelope_b64u, device_tier, failed_attempts, status, created_at_ms, last_used_at_ms, expires_at_ms, max_claims, claims_count, require_telegram) VALUES (?, ?, 'ch', '', 'leaf', 0, ?, ?, ?, ?, ?, ?, 0)"
+    );
+    insertCard.run('cc_old_expired', 'br_orphan_dead_01', 'active', oldTs - DAY, 0, oldTs, 0, 0);
+    insertCard.run('cc_old_revoked', 'br_orphan_dead_01', 'revoked', oldTs, 0, 0, 0, 0);
+    insertCard.run('cc_old_exhausted', 'br_orphan_dead_01', 'active', oldTs, oldTs, 0, 1, 1);
+    insertCard.run('cc_still_active', 'br_active_card_owner', 'active', oldTs, 0, now + 30 * DAY, 1, 0);
+
+    await workerScheduled({ scheduledTime: now, forceCleanup: true }, env, ctx);
+
+    assert.equal(sqlite.prepare('SELECT 1 FROM welcome_envelopes WHERE invite_id = ?').get('inv_old_burned'), undefined);
+    assert.ok(sqlite.prepare('SELECT 1 FROM welcome_envelopes WHERE invite_id = ?').get('inv_fresh_burned'));
+
+    assert.equal(sqlite.prepare('SELECT 1 FROM club_cards WHERE card_id = ?').get('cc_old_expired'), undefined);
+    assert.equal(sqlite.prepare('SELECT 1 FROM club_cards WHERE card_id = ?').get('cc_old_revoked'), undefined);
+    assert.equal(sqlite.prepare('SELECT 1 FROM club_cards WHERE card_id = ?').get('cc_old_exhausted'), undefined);
+    assert.ok(sqlite.prepare('SELECT 1 FROM club_cards WHERE card_id = ?').get('cc_still_active'));
+
+    // Orphan br_ account deleted AFTER its dead club cards were cleaned up; protected rows stay intact
+    assert.equal(sqlite.prepare('SELECT 1 FROM allowed_users WHERE user_hash = ?').get('br_orphan_dead_01'), undefined);
+    assert.ok(sqlite.prepare('SELECT 1 FROM allowed_users WHERE user_hash = ?').get('br_orphan_revoked_01'));
+    assert.ok(sqlite.prepare('SELECT 1 FROM allowed_users WHERE user_hash = ?').get('br_orphan_admin_01'));
+    assert.ok(sqlite.prepare('SELECT 1 FROM allowed_users WHERE user_hash = ?').get('br_active_card_owner'));
+
+    // Second scheduled run on clean state MUST perform 0 D1 writes!
+    const writesBeforeCleanRun = d1.writeCount;
+    await workerScheduled({ scheduledTime: now, forceCleanup: true }, env, ctx);
+    assert.equal(d1.writeCount - writesBeforeCleanRun, 0, 'Daily cleanup on clean DB must issue 0 D1 writes');
+
+    // Local vault hygiene: pruneExpiredLocalVaultStores
+    const tmpLocal = fs.mkdtempSync(path.join(os.tmpdir(), 'tp-prune-local-'));
+    try {
+      fs.writeFileSync(
+        path.join(tmpLocal, 'vip-invites-meta.json'),
+        JSON.stringify({
+          inv_exp: { invite_id: 'inv_exp', label: 'Alt', device_tier: 'leaf', created_at_ms: oldTs, expires_at_ms: now - 1000, status: 'pending' },
+          inv_ok: { invite_id: 'inv_ok', label: 'Aktiv', device_tier: 'leaf', created_at_ms: now, expires_at_ms: now + DAY, status: 'pending' },
+        }),
+        { mode: 0o600 }
+      );
+      fs.writeFileSync(
+        path.join(tmpLocal, 'vip-club-cards.json'),
+        JSON.stringify({
+          cc_rev: { card_id: 'cc_rev', label: 'Revoked', user_hash: 'br_1', device_tier: 'leaf', mode: 'secret256', payload_string: 'TPCARD1:cc_rev.aaa', created_at_ms: oldTs, status: 'revoked' },
+          cc_live: { card_id: 'cc_live', label: 'Live', user_hash: 'br_2', device_tier: 'leaf', mode: 'secret256', payload_string: 'TPCARD1:cc_live.bbb', created_at_ms: now, status: 'active' },
+        }),
+        { mode: 0o600 }
+      );
+      saveUserPskStore(tmpLocal, {
+        version: 1,
+        users: {},
+        pending_invites: {
+          inv_expired_psk: {
+            invite_id: 'inv_expired_psk',
+            kind: 'vip_welcome_trusted',
+            user_psk_b64u: bytesToBase64Url(new Uint8Array(32).fill(7)),
+            label: 'ExpiredPsk',
+            created_at: oldTs,
+            expires_at_ms: now - 5000,
+          },
+        },
+      });
+      const staleHtml = path.join(tmpLocal, 'teleport-vip-clubkarte-oma-123.html');
+      fs.writeFileSync(staleHtml, '<html>clubcard</html>', { mode: 0o600 });
+
+      const pruneRes = pruneExpiredLocalVaultStores(tmpLocal, now);
+      assert.equal(pruneRes.pruned_vip_invites_meta, 1);
+      assert.equal(pruneRes.remaining_vip_invites_meta, 1);
+      assert.equal(pruneRes.pruned_club_cards, 1);
+      assert.equal(pruneRes.remaining_club_cards, 1);
+      assert.equal(pruneRes.pruned_pending_psks, 1);
+      assert.equal(pruneRes.remaining_pending_psks, 0);
+      assert.equal(pruneRes.stale_club_card_html_files.length, 1);
+      assert.ok(pruneRes.warnings.some((w) => w.includes('Clubkarten-HTML')));
+      assert.equal(fs.statSync(path.join(tmpLocal, 'vip-invites-meta.json')).mode & 0o777, 0o600);
+      assert.equal(fs.statSync(path.join(tmpLocal, 'vip-club-cards.json')).mode & 0o777, 0o600);
+      assert.equal(fs.statSync(path.join(tmpLocal, 'user-psks.json')).mode & 0o777, 0o600);
+    } finally {
+      fs.rmSync(tmpLocal, { recursive: true, force: true });
+    }
+  }
+  console.log('[PASS] 4. Daily D1 hygiene cleanup (0-write probe, burned invites, club_cards, orphan br_%) & local vault prune verified');
+
+  // =========================================================================
+  // 5. Custom-Bot Fail-Closed: deactivated/deleted expectedBotId must NEVER fall back to another owner bot
+  // =========================================================================
+  {
+    const ownerChatId = '777123456';
+    const disabledBotId = 'cbot_disabled_01';
+    const otherActiveBotId = 'cbot_active_02';
+    const disabledToken = '100001:TEST_CUSTOM_BOT_TOKEN_DISABLED_00';
+    const activeToken = '100002:TEST_CUSTOM_BOT_TOKEN_ACTIVE_0000';
+
+    const encryptFn = evalInSandbox<(e: any, bid: string, tok: string) => Promise<string>>(
+      'tpV15EncryptBotTokenAtRest'
+    );
+    const loadOwnerBotFn = evalInSandbox<(e: any, owner: string, expectedBotId?: string) => Promise<string>>(
+      'loadOwnerCustomBotTokenFromD1'
+    );
+
+    const encDisabled = await encryptFn(env, disabledBotId, disabledToken);
+    const encActive = await encryptFn(env, otherActiveBotId, activeToken);
+    const now = Date.now();
+
+    sqlite
+      .prepare(
+        "INSERT INTO delivery_bots (bot_id, bot_username, zone, owner_chat_id, encrypted_token_b64u, is_active, created_at, updated_at) VALUES (?, 'DisabledBot', 'custom_webhook', ?, ?, 0, ?, ?)"
+      )
+      .run(disabledBotId, ownerChatId, encDisabled, now, now);
+    sqlite
+      .prepare(
+        "INSERT INTO delivery_bots (bot_id, bot_username, zone, owner_chat_id, encrypted_token_b64u, is_active, created_at, updated_at) VALUES (?, 'ActiveFallbackBot', 'custom_webhook', ?, ?, 1, ?, ?)"
+      )
+      .run(otherActiveBotId, ownerChatId, encActive, now, now);
+
+    // Explicit disabled bot ID -> MUST fail closed ("") and NEVER return otherActiveBotId's token
+    const resDisabled = await loadOwnerBotFn(env, ownerChatId, disabledBotId);
+    assert.equal(resDisabled, '', 'Deactivated expectedBotId must return empty string fail-closed');
+
+    // Explicit deleted/non-existent bot ID -> MUST fail closed ("")
+    const resDeleted = await loadOwnerBotFn(env, ownerChatId, 'cbot_deleted_99');
+    assert.equal(resDeleted, '', 'Deleted expectedBotId must return empty string fail-closed');
+
+    // Explicit active bot ID -> succeeds
+    const resExplicitActive = await loadOwnerBotFn(env, ownerChatId, otherActiveBotId);
+    assert.equal(resExplicitActive, activeToken, 'Explicit active expectedBotId must decrypt cleanly');
+
+    // Unspecified expectedBotId ("") -> loads owner's most recent active custom_webhook bot
+    const resDefaultActive = await loadOwnerBotFn(env, ownerChatId, '');
+    assert.equal(resDefaultActive, activeToken, 'Empty expectedBotId may load owner active custom_webhook bot');
+  }
+  console.log('[PASS] 5. Custom-Bot fail-closed guard (no silent fallback on deactivated/deleted expectedBotId) verified');
+}
+
+runTests().catch((err) => {
+  console.error('[FAIL] flatpak-invite-e2e.test.ts:', err);
+  process.exit(1);
+});

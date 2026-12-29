@@ -452,7 +452,7 @@ async function handleTeleportK2AdminRequest(request, url, env, rawDb, method, pa
       await tpV14EnsureAdditiveSchema(rawDb);
     }
     const statusFilter = String(url.searchParams.get("status") || "all").trim().toLowerCase();
-    const validStatuses = new Set(["pending", "claimed_lock", "completed", "revoked"]);
+    const validStatuses = new Set(["pending", "claimed_lock", "completed", "revoked", "burned"]);
     if (typeof countD1Subrequest === "function") countD1Subrequest();
     const res = validStatuses.has(statusFilter)
       ? await rawDb
@@ -1546,7 +1546,7 @@ async function handleTeleportK2Request(request, url, env, _ctx, method, pathname
         );
       }
       const invStatus = String(claimDiag?.inv_status || "");
-      if (invStatus === "revoked" || Number(claimDiag?.inv_failed || 0) >= TP_K2_MAX_FAILED_ATTEMPTS) {
+      if (invStatus === "revoked" || invStatus === "burned" || Number(claimDiag?.inv_failed || 0) >= TP_K2_MAX_FAILED_ATTEMPTS) {
         return tpV1JsonResponse(request, url, env, { ok: false, error: "INVITE_REVOKED" }, 410);
       }
       if (invStatus === "completed") {

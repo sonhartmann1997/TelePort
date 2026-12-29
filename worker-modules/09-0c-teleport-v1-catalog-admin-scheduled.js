@@ -3221,7 +3221,7 @@ async function runTeleportV1ScheduledTick(event, env, ctx) {
     if (typeof countD1Subrequest === "function") countD1Subrequest();
     probe = await rawDb
       .prepare(
-        "SELECT (SELECT last_cleanup_at FROM system_meta WHERE id = 1) AS last_cleanup_at, EXISTS(SELECT 1 FROM pairing_sessions WHERE expires_at < ?1) AS has_pairing, EXISTS(SELECT 1 FROM admin_nonces WHERE expires_at < ?2) AS has_nonces, EXISTS(SELECT 1 FROM user_state_idempotency WHERE expires_at < ?2) AS has_idem, EXISTS(SELECT 1 FROM active_delivery_chunks WHERE last_used_at < ?3) AS has_delivery, EXISTS(SELECT 1 FROM invite_tokens WHERE expires_at < ?4 OR ((is_revoked = 1 OR used_count >= max_uses) AND created_at < ?4)) AS has_invites, EXISTS(SELECT 1 FROM welcome_envelopes WHERE expires_at_ms < ?4 OR (status IN ('completed','revoked') AND created_at_ms < ?4)) AS has_welcome, EXISTS(SELECT 1 FROM live_pairing_tickets WHERE expires_at_ms < ?5) AS has_live_tickets"
+        "SELECT (SELECT last_cleanup_at FROM system_meta WHERE id = 1) AS last_cleanup_at, EXISTS(SELECT 1 FROM pairing_sessions WHERE expires_at < ?1) AS has_pairing, EXISTS(SELECT 1 FROM admin_nonces WHERE expires_at < ?2) AS has_nonces, EXISTS(SELECT 1 FROM user_state_idempotency WHERE expires_at < ?2) AS has_idem, EXISTS(SELECT 1 FROM active_delivery_chunks WHERE last_used_at < ?3) AS has_delivery, EXISTS(SELECT 1 FROM invite_tokens WHERE expires_at < ?4 OR ((is_revoked = 1 OR used_count >= max_uses) AND created_at < ?4)) AS has_invites, EXISTS(SELECT 1 FROM welcome_envelopes WHERE expires_at_ms < ?4 OR (status IN ('completed','revoked','burned') AND created_at_ms < ?4)) AS has_welcome, EXISTS(SELECT 1 FROM club_cards WHERE (expires_at_ms > 0 AND expires_at_ms < ?4) OR ((status IN ('revoked','burned') OR (max_claims > 0 AND claims_count >= max_claims)) AND (CASE WHEN last_used_at_ms > created_at_ms THEN last_used_at_ms ELSE created_at_ms END) < ?4)) AS has_club_cards, EXISTS(SELECT 1 FROM live_pairing_tickets WHERE expires_at_ms < ?5) AS has_live_tickets, EXISTS(SELECT 1 FROM allowed_users u WHERE u.user_hash LIKE 'br_%' AND u.role != 'admin' AND u.status != 'revoked' AND NOT EXISTS (SELECT 1 FROM user_devices d WHERE d.user_hash = u.user_hash AND d.revoked_at IS NULL) AND NOT EXISTS (SELECT 1 FROM club_cards c WHERE c.user_hash = u.user_hash AND c.status = 'active') AND NOT EXISTS (SELECT 1 FROM welcome_envelopes w WHERE w.target_user_hash = u.user_hash AND w.status IN ('pending','claimed_lock') AND w.expires_at_ms > ?2)) AS has_orphan_br_users"
       )
       .bind(now - 60000, now, now - TP_V1_DELIVERY_TTL_MS, inviteCutoff, liveTicketCutoff)
       .first();
@@ -3287,7 +3287,16 @@ async function runTeleportV1ScheduledTick(event, env, ctx) {
     cleanupStmts.push(
       rawDb
         .prepare(
-          "DELETE FROM welcome_envelopes WHERE (expires_at_ms < ?1 OR (status IN ('completed','revoked') AND created_at_ms < ?1)) AND rowid IN (SELECT rowid FROM welcome_envelopes WHERE expires_at_ms < ?1 OR (status IN ('completed','revoked') AND created_at_ms < ?1) LIMIT 1000)"
+          "DELETE FROM welcome_envelopes WHERE (expires_at_ms < ?1 OR (status IN ('completed','revoked','burned') AND created_at_ms < ?1)) AND rowid IN (SELECT rowid FROM welcome_envelopes WHERE expires_at_ms < ?1 OR (status IN ('completed','revoked','burned') AND created_at_ms < ?1) LIMIT 1000)"
+        )
+        .bind(inviteCutoff)
+    );
+  }
+  if (Number(probe.has_club_cards || 0) === 1) {
+    cleanupStmts.push(
+      rawDb
+        .prepare(
+          "DELETE FROM club_cards WHERE ((expires_at_ms > 0 AND expires_at_ms < ?1) OR ((status IN ('revoked','burned') OR (max_claims > 0 AND claims_count >= max_claims)) AND (CASE WHEN last_used_at_ms > created_at_ms THEN last_used_at_ms ELSE created_at_ms END) < ?1)) AND rowid IN (SELECT rowid FROM club_cards WHERE (expires_at_ms > 0 AND expires_at_ms < ?1) OR ((status IN ('revoked','burned') OR (max_claims > 0 AND claims_count >= max_claims)) AND (CASE WHEN last_used_at_ms > created_at_ms THEN last_used_at_ms ELSE created_at_ms END) < ?1) LIMIT 1000)"
         )
         .bind(inviteCutoff)
     );
@@ -3299,6 +3308,15 @@ async function runTeleportV1ScheduledTick(event, env, ctx) {
           "DELETE FROM live_pairing_tickets WHERE expires_at_ms < ?1 AND rowid IN (SELECT rowid FROM live_pairing_tickets WHERE expires_at_ms < ?1 LIMIT 1000)"
         )
         .bind(liveTicketCutoff)
+    );
+  }
+  if (Number(probe.has_orphan_br_users || 0) === 1 || Number(probe.has_club_cards || 0) === 1) {
+    cleanupStmts.push(
+      rawDb
+        .prepare(
+          "DELETE FROM allowed_users WHERE user_hash LIKE 'br_%' AND role != 'admin' AND status != 'revoked' AND NOT EXISTS (SELECT 1 FROM user_devices d WHERE d.user_hash = allowed_users.user_hash AND d.revoked_at IS NULL) AND NOT EXISTS (SELECT 1 FROM club_cards c WHERE c.user_hash = allowed_users.user_hash AND c.status = 'active') AND NOT EXISTS (SELECT 1 FROM welcome_envelopes w WHERE w.target_user_hash = allowed_users.user_hash AND w.status IN ('pending','claimed_lock') AND w.expires_at_ms > ?1) AND rowid IN (SELECT rowid FROM allowed_users u WHERE u.user_hash LIKE 'br_%' AND u.role != 'admin' AND u.status != 'revoked' AND NOT EXISTS (SELECT 1 FROM user_devices d WHERE d.user_hash = u.user_hash AND d.revoked_at IS NULL) AND NOT EXISTS (SELECT 1 FROM club_cards c WHERE c.user_hash = u.user_hash AND c.status = 'active') AND NOT EXISTS (SELECT 1 FROM welcome_envelopes w WHERE w.target_user_hash = u.user_hash AND w.status IN ('pending','claimed_lock') AND w.expires_at_ms > ?1) LIMIT 1000)"
+        )
+        .bind(now)
     );
   }
 
