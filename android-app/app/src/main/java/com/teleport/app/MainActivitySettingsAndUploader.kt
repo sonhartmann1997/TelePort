@@ -2726,7 +2726,7 @@ internal fun MainActivity.openNativeAdminUploaderAndVaultDialog() {
             }
             if (isFinishing || isDestroyed || !dialog.isShowing) return@launch
             val focusedBeforeReload = dialog.currentFocus
-            val focusWasInCheckpoints = isViewDescendantOf(focusedBeforeReload, checkpointsContainer)
+            val focusWasInCheckpoints = focusWasInCheckpointsInit || isViewDescendantOf(focusedBeforeReload, checkpointsContainer)
             checkpointsContainer.removeAllViews()
             var firstCheckpointBtn: Button? = null
             if (checkpointsClockNotSynced) {

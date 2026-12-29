@@ -175,6 +175,12 @@
 
             const topBlockingOverlayGp = getTopBlockingModalOverlayClient();
             const hasTopOverlayGp = Boolean(topBlockingOverlayGp);
+            if (hasTopOverlayGp && gamepadBtnACardEl) {
+              try { gamepadBtnACardEl.classList.remove("is-enter-holding"); } catch (_hc) {}
+              gamepadBtnACardEl = null;
+              gamepadBtnADownAt = 0;
+              gamepadBtnAHoldFired = false;
+            }
 
             // Rechter Analog-Stick (axes[2], axes[3]): Framerate-unabhängiges Scrollen (dt-skaliert) – strikt gesperrt bei blockierendem Overlay!
             if (!hasTopOverlayGp && (Math.abs(rightStickY) > 0.18 || Math.abs(rightStickX) > 0.22)) {
@@ -233,7 +239,7 @@
             }
 
             // ✕ / A auf Film-Cover: Kurz drücken = Direkt Details, Gedrückthalten (>= 380ms) = Instant-Trailer!
-            if (edgeA && isCatalogCardDirectlyActiveClient()) {
+            if (edgeA && !hasTopOverlayGp && isCatalogCardDirectlyActiveClient()) {
               gamepadBtnADownAt = now;
               gamepadBtnACardEl = currentSpatialEl;
               gamepadBtnAHoldFired = false;
@@ -316,7 +322,7 @@
                 }
               } else if (edgeSelect && canRunGpAction("btnSelect", 240)) {
                 resetVerticalTurboStreakClient();
-                if (document.getElementById("tpKeyboardHelpModal") && typeof toggleKeyboardNavigationHelpOverlayClient === "function") {
+                if (topBlockingOverlayGp?.id === "tpKeyboardHelpModal" && typeof toggleKeyboardNavigationHelpOverlayClient === "function") {
                   toggleKeyboardNavigationHelpOverlayClient();
                 } else if (!hasTopOverlayGp) {
                   const openModalBdSel = document.querySelector("#modalRoot .modal-backdrop");
@@ -397,6 +403,18 @@
           }
           gamepadPollActive = false;
           gamepadLastRafTs = 0;
+          if (typeof gamepadBtnACardEl !== "undefined" && gamepadBtnACardEl) {
+            try { gamepadBtnACardEl.classList.remove("is-enter-holding"); } catch (_hc) {}
+            gamepadBtnACardEl = null;
+          }
+          gamepadBtnAPrevPressed = false;
+          gamepadBtnADownAt = 0;
+          gamepadBtnAHoldFired = false;
+          gamepadVerticalHeld = false;
+          if (typeof gamepadPrevButtons !== "undefined" && gamepadPrevButtons && typeof gamepadPrevButtons === "object") {
+            for (const k of Object.keys(gamepadPrevButtons)) gamepadPrevButtons[k] = false;
+          }
+          if (typeof window !== "undefined") window._tpGpLastHeldDir = "";
         } else if (hasConnectedGamepadClient()) {
           startGamepadPollLoopClient();
         }
@@ -2393,6 +2411,11 @@
                 if (closeTofuBtn && typeof closeTofuBtn.click === "function") closeTofuBtn.click();
                 else tofuDiagOverlay.remove();
               }
+              invalidateSpatialVisibleFocusablesCache();
+              return markHandled();
+            }
+            const deviceRevokedOverlay = document.getElementById("tpDeviceRevokedOverlay");
+            if (deviceRevokedOverlay) {
               invalidateSpatialVisibleFocusablesCache();
               return markHandled();
             }

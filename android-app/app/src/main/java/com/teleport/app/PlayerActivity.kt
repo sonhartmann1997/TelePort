@@ -650,11 +650,13 @@ class PlayerActivity : Activity() {
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private var activeGamepadDirectionKey: Int = KeyEvent.KEYCODE_UNKNOWN
+    private var activeGamepadDirectionRepeatCount: Int = 0
     private var activeGamepadTriggerDeltaMs: Long = 0L
     private val gamepadDirectionRepeatRunnable = object : Runnable {
         override fun run() {
             if (isFinishing || isDestroyed || activeGamepadDirectionKey == KeyEvent.KEYCODE_UNKNOWN) return
-            dispatchSyntheticGamepadKey(activeGamepadDirectionKey)
+            activeGamepadDirectionRepeatCount++
+            dispatchSyntheticGamepadKey(activeGamepadDirectionKey, activeGamepadDirectionRepeatCount)
             mainHandler.postDelayed(this, GAMEPAD_AXIS_REPEAT_INTERVAL_MS)
         }
     }
@@ -2399,8 +2401,15 @@ class PlayerActivity : Activity() {
     // 7. Fire TV Remote, 350-ms Debounced D-Pad Scrubbing & Media Key Handling (Rule 4)
     // =========================================================================
 
+    private fun getCenteredAxisValue(event: MotionEvent, axis: Int): Float {
+        val value = event.getAxisValue(axis)
+        val range = event.device?.getMotionRange(axis, event.source) ?: return value
+        return if (kotlin.math.abs(value) > range.flat) value else 0f
+    }
+
     private fun stopGamepadDirectionRepeat() {
         activeGamepadDirectionKey = KeyEvent.KEYCODE_UNKNOWN
+        activeGamepadDirectionRepeatCount = 0
         mainHandler.removeCallbacks(gamepadDirectionRepeatRunnable)
     }
 
@@ -2414,9 +2423,9 @@ class PlayerActivity : Activity() {
         stopGamepadTriggerSeekRepeat()
     }
 
-    private fun dispatchSyntheticGamepadKey(keyCode: Int) {
+    private fun dispatchSyntheticGamepadKey(keyCode: Int, repeatCount: Int = 0) {
         val now = SystemClock.uptimeMillis()
-        dispatchKeyEvent(KeyEvent(now, now, KeyEvent.ACTION_DOWN, keyCode, 0))
+        dispatchKeyEvent(KeyEvent(now, now, KeyEvent.ACTION_DOWN, keyCode, repeatCount))
         dispatchKeyEvent(KeyEvent(now, now, KeyEvent.ACTION_UP, keyCode, 0))
     }
 
@@ -2433,16 +2442,17 @@ class PlayerActivity : Activity() {
 
         val wasActive = activeGamepadDirectionKey != KeyEvent.KEYCODE_UNKNOWN || activeGamepadTriggerDeltaMs != 0L
         val nextDirKey = resolveGamepadDirectionKey(
-            axisX = event.getAxisValue(MotionEvent.AXIS_X),
-            axisY = event.getAxisValue(MotionEvent.AXIS_Y),
+            axisX = getCenteredAxisValue(event, MotionEvent.AXIS_X),
+            axisY = getCenteredAxisValue(event, MotionEvent.AXIS_Y),
             hatX = event.getAxisValue(MotionEvent.AXIS_HAT_X),
             hatY = event.getAxisValue(MotionEvent.AXIS_HAT_Y)
         )
         if (nextDirKey != activeGamepadDirectionKey) {
             mainHandler.removeCallbacks(gamepadDirectionRepeatRunnable)
             activeGamepadDirectionKey = nextDirKey
+            activeGamepadDirectionRepeatCount = 0
             if (nextDirKey != KeyEvent.KEYCODE_UNKNOWN) {
-                dispatchSyntheticGamepadKey(nextDirKey)
+                dispatchSyntheticGamepadKey(nextDirKey, 0)
                 mainHandler.postDelayed(gamepadDirectionRepeatRunnable, GAMEPAD_AXIS_REPEAT_INITIAL_MS)
             }
         }

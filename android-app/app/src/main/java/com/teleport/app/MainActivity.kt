@@ -117,16 +117,25 @@ class MainActivity : Activity() {
             hatY: Float,
             deadzone: Float = GAMEPAD_AXIS_DEADZONE
         ): Int {
-            val effX = if (abs(hatX) >= abs(axisX)) hatX else axisX
-            val effY = if (abs(hatY) >= abs(axisY)) hatY else axisY
-            val absX = abs(effX)
-            val absY = abs(effY)
-            if (absX < deadzone && absY < deadzone) return KeyEvent.KEYCODE_UNKNOWN
-            return if (absX >= absY) {
-                if (effX < 0f) KeyEvent.KEYCODE_DPAD_LEFT else KeyEvent.KEYCODE_DPAD_RIGHT
-            } else {
-                if (effY < 0f) KeyEvent.KEYCODE_DPAD_UP else KeyEvent.KEYCODE_DPAD_DOWN
+            val axHatX = abs(hatX)
+            val axHatY = abs(hatY)
+            if (axHatX >= deadzone || axHatY >= deadzone) {
+                return if (axHatX >= axHatY) {
+                    if (hatX < 0f) KeyEvent.KEYCODE_DPAD_LEFT else KeyEvent.KEYCODE_DPAD_RIGHT
+                } else {
+                    if (hatY < 0f) KeyEvent.KEYCODE_DPAD_UP else KeyEvent.KEYCODE_DPAD_DOWN
+                }
             }
+            val axX = abs(axisX)
+            val axY = abs(axisY)
+            if (axX >= deadzone || axY >= deadzone) {
+                return if (axX >= axY) {
+                    if (axisX < 0f) KeyEvent.KEYCODE_DPAD_LEFT else KeyEvent.KEYCODE_DPAD_RIGHT
+                } else {
+                    if (axisY < 0f) KeyEvent.KEYCODE_DPAD_UP else KeyEvent.KEYCODE_DPAD_DOWN
+                }
+            }
+            return KeyEvent.KEYCODE_UNKNOWN
         }
 
         /**
@@ -272,6 +281,7 @@ class MainActivity : Activity() {
     }
 
     internal var activeGamepadDirectionKey: Int = KeyEvent.KEYCODE_UNKNOWN
+    private var activeGamepadDirectionRepeatCount: Int = 0
     private var gamepadDirectionRepeatRunnable: Runnable? = null
 
     internal fun setNativeOverlayVisibility(overlay: View, visible: Boolean) {
@@ -3321,14 +3331,15 @@ class MainActivity : Activity() {
 
     private fun stopGamepadDirectionRepeat() {
         activeGamepadDirectionKey = KeyEvent.KEYCODE_UNKNOWN
+        activeGamepadDirectionRepeatCount = 0
         gamepadDirectionRepeatRunnable?.let { mainHandler.removeCallbacks(it) }
         gamepadDirectionRepeatRunnable = null
     }
 
-    private fun dispatchSyntheticDpadKey(keyCode: Int) {
+    private fun dispatchSyntheticDpadKey(keyCode: Int, repeatCount: Int = 0) {
         if (isFinishing || isDestroyed) return
         val now = android.os.SystemClock.uptimeMillis()
-        dispatchKeyEvent(KeyEvent(now, now, KeyEvent.ACTION_DOWN, keyCode, 0))
+        dispatchKeyEvent(KeyEvent(now, now, KeyEvent.ACTION_DOWN, keyCode, repeatCount))
         dispatchKeyEvent(KeyEvent(now, now, KeyEvent.ACTION_UP, keyCode, 0))
     }
 
@@ -3338,7 +3349,8 @@ class MainActivity : Activity() {
             if (isFinishing || isDestroyed || activeGamepadDirectionKey != keyCode) {
                 return@Runnable
             }
-            dispatchSyntheticDpadKey(keyCode)
+            activeGamepadDirectionRepeatCount++
+            dispatchSyntheticDpadKey(keyCode, activeGamepadDirectionRepeatCount)
             scheduleGamepadDirectionRepeat(keyCode, GAMEPAD_AXIS_REPEAT_INTERVAL_MS)
         }
         gamepadDirectionRepeatRunnable = r
@@ -3359,7 +3371,8 @@ class MainActivity : Activity() {
             if (dirKey != KeyEvent.KEYCODE_UNKNOWN) {
                 if (dirKey != activeGamepadDirectionKey) {
                     activeGamepadDirectionKey = dirKey
-                    dispatchSyntheticDpadKey(dirKey)
+                    activeGamepadDirectionRepeatCount = 0
+                    dispatchSyntheticDpadKey(dirKey, 0)
                     scheduleGamepadDirectionRepeat(dirKey, GAMEPAD_AXIS_REPEAT_INITIAL_MS)
                 }
                 return true
@@ -3404,11 +3417,12 @@ class MainActivity : Activity() {
             val webViewFocused = !anyNativeOverlayOpen &&
                 ::webView.isInitialized &&
                 (focused == null || focused === webView)
+            val isEditableFocused = focused is EditText
             if (event.action == KeyEvent.ACTION_DOWN) {
                 if (event.repeatCount == 0) {
                     if (webViewFocused) {
-                        dispatchJsMediaKey("Enter")
-                    } else if (focused != null && focused.isClickable) {
+                        dispatchJsMediaKey("Enter", "keydown")
+                    } else if (focused != null && focused.isClickable && !isEditableFocused) {
                         focused.performClick()
                     } else {
                         val centerDown = KeyEvent(
@@ -3424,7 +3438,9 @@ class MainActivity : Activity() {
                 return true
             }
             if (event.action == KeyEvent.ACTION_UP) {
-                if (!webViewFocused && (focused == null || !focused.isClickable)) {
+                if (webViewFocused) {
+                    dispatchJsMediaKey("Enter", "keyup")
+                } else if (focused == null || !focused.isClickable || isEditableFocused) {
                     val centerUp = KeyEvent(
                         event.downTime,
                         event.eventTime,
@@ -3560,11 +3576,12 @@ class MainActivity : Activity() {
             (::errorOverlay.isInitialized && errorOverlay.visibility == View.VISIBLE) ||
             (::pairingOverlay.isInitialized && pairingOverlay.visibility == View.VISIBLE)
 
-    internal fun dispatchJsMediaKey(keyName: String) {
+    internal fun dispatchJsMediaKey(keyName: String, eventType: String = "keydown") {
         val safeKey = keyName.replace(Regex("[^A-Za-z0-9]"), "")
+        val safeEventType = if (eventType == "keyup") "keyup" else "keydown"
         if (safeKey.isEmpty()) return
         evaluateJsOnTrustedOrigin(
-            "window.dispatchEvent(new KeyboardEvent('keydown',{key:'$safeKey',bubbles:true}));"
+            "(function(){var t=document.activeElement||document.body||document;t.dispatchEvent(new KeyboardEvent('$safeEventType',{key:'$safeKey',bubbles:true,cancelable:true}));})();"
         )
     }
 

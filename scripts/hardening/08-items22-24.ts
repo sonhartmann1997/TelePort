@@ -1617,7 +1617,7 @@ export async function testItem24K3OnboardingR2TurboAndRecoveryHardening(): Promi
   assert.ok(mod08b1.includes('.tp-header-vip-badge') && mod08b1.includes('.tp-k3-welcome-card'), '08b-1 must include K3 onboarding and VIP badge styles');
   assert.ok(
     mod08c1.includes('Du wurdest als ★ VIP zu TelePort eingeladen') &&
-      mod08c1.includes('Mein VIP-Kino jetzt starten') &&
+      (mod08c1.includes('Ohne Telegram weiter · VIP starten') || mod08c1.includes('Mein VIP-Kino jetzt starten')) &&
       mod08c1.includes('Lade VIP-Katalog im Turbo-Modus: Paket ') &&
       mod08c1.includes('Für Techniker: Diagnose'),
     '08c-1 must render K3 calm Welcome Card, Turbo progress copy, and collapsed bottom diagnostics title'

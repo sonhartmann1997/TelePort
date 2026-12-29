@@ -64,30 +64,48 @@
         const lightboxEl = document.getElementById("lightboxRoot")?.firstElementChild || null;
         const spotlightEl = document.getElementById("personSpotlightOverlayRoot")?.firstElementChild || null;
         const modalOverlayBackdropEl = document.querySelector("#modalRoot .tp-overlay-backdrop") || null;
-        return (
-          document.getElementById("tpSecureContextGuardModal") ||
-          document.getElementById("tpTofuDiagnosisModalOverlay") ||
-          document.getElementById("tpProfilePinModalOverlay") ||
-          document.getElementById("tpDeviceRevokedOverlay") ||
-          customDialogEl ||
-          pageJumpEl ||
-          document.getElementById("tpV1KeyringModalOverlay") ||
-          document.getElementById("tpEmergencyVaultConfigOverlay") ||
-          document.getElementById("tpLocalTmdbFallbackOverlay") ||
-          document.getElementById("tpMtprotoLoginModalOverlay") ||
-          document.getElementById("tpBotNotStartedModal") ||
-          document.getElementById("tpVaultOpenBrowserModal") ||
-          document.getElementById("tpWebCodecHintOverlay") ||
-          document.getElementById("tpWebStreamPlayerOverlay") ||
-          document.getElementById("tpK3SheetBackdrop") ||
-          (isManualNoTmdbModalOpenClient() ? document.getElementById("manualNoTmdbConfirmModalOverlay") : null) ||
-          subModalEl ||
-          lightboxEl ||
-          spotlightEl ||
-          modalOverlayBackdropEl ||
-          document.getElementById("tpIosWebStreamGuardModal") ||
-          null
-        );
+        const candidates = [
+          [document.getElementById("tpSecureContextGuardModal"), 999999],
+          [document.getElementById("tpTofuDiagnosisModalOverlay"), 100550],
+          [customDialogEl, 100500],
+          [document.getElementById("tpIosWebStreamGuardModal"), 100500],
+          [document.getElementById("tpEmergencyVaultConfigOverlay"), 100460],
+          [document.getElementById("tpLocalTmdbFallbackOverlay"), 100450],
+          [document.getElementById("tpProfilePinModalOverlay"), 100450],
+          [document.getElementById("tpMtprotoLoginModalOverlay"), 100440],
+          [document.getElementById("tpBotNotStartedModal"), 100430],
+          [document.getElementById("tpVaultOpenBrowserModal"), 100420],
+          [isManualNoTmdbModalOpenClient() ? document.getElementById("manualNoTmdbConfirmModalOverlay") : null, 12000],
+          [document.getElementById("tpWebCodecHintOverlay"), 10060],
+          [document.getElementById("tpWebStreamPlayerOverlay"), 10050],
+          [document.getElementById("tpV1KeyringModalOverlay"), 9999],
+          [document.getElementById("tpDeviceRevokedOverlay"), 9998],
+          [lightboxEl, 1700],
+          [spotlightEl, 260],
+          [modalOverlayBackdropEl, 250],
+          [document.getElementById("tpK3SheetBackdrop"), 245],
+          [subModalEl, 240],
+          [pageJumpEl, 220],
+        ];
+        let bestEl = null;
+        let bestZ = -Infinity;
+        for (let i = 0; i < candidates.length; i++) {
+          const el = candidates[i][0];
+          if (!el) continue;
+          let z = candidates[i][1];
+          try {
+            const rawZ = window.getComputedStyle ? window.getComputedStyle(el).zIndex : "";
+            const parsedZ = Number(rawZ);
+            if (Number.isFinite(parsedZ) && rawZ !== "" && rawZ !== "auto") {
+              z = parsedZ;
+            }
+          } catch (_ze) {}
+          if (z > bestZ) {
+            bestZ = z;
+            bestEl = el;
+          }
+        }
+        return bestEl;
       }
       window.getTopBlockingModalOverlayClient = getTopBlockingModalOverlayClient;
 

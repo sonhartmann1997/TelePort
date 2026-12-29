@@ -59,6 +59,15 @@ class TvGamepadControlTest {
             KeyEvent.KEYCODE_DPAD_RIGHT,
             MainActivity.resolveGamepadDirectionKey(axisX = 0f, axisY = -0.9f, hatX = 1f, hatY = 0f)
         )
+        // Strict HAT precedence even when orthogonal stick deflection has larger magnitude
+        assertEquals(
+            KeyEvent.KEYCODE_DPAD_DOWN,
+            MainActivity.resolveGamepadDirectionKey(axisX = 0.9f, axisY = 0f, hatX = 0f, hatY = 0.6f)
+        )
+        assertEquals(
+            KeyEvent.KEYCODE_DPAD_DOWN,
+            PlayerActivity.resolveGamepadDirectionKey(axisX = 0.9f, axisY = 0f, hatX = 0f, hatY = 0.6f)
+        )
     }
 
     @Test

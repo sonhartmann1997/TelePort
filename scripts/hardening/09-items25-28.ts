@@ -1151,7 +1151,7 @@ export function testItem28Paket5AndroidFireTvHardening(): void {
       onboardingSrc.includes('resErrUpper == "GUEST_PASS_OWNER_REVOKED"') &&
       onboardingSrc.includes('mainContentColumn.removeView(webView)') &&
       onboardingSrc.includes('mainContentColumn.addView(freshWebView)') &&
-      onboardingSrc.includes('pill.nextFocusDownId = freshWebView.id'),
+      onboardingSrc.includes('syncTopBarAndBannerFocusLinks()'),
     'MainActivityOnboardingAndSetup.kt must handle pending_key_envelope/revocation in initial sync overlay and re-mount crashed WebView inside mainContentColumn with updated D-Pad focus'
   );
 
