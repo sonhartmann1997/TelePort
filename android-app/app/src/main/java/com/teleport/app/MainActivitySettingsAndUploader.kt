@@ -36,6 +36,7 @@ import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
 import android.view.inputmethod.EditorInfo
+import android.view.inputmethod.InputMethodManager
 import android.window.OnBackInvokedCallback
 import android.window.OnBackInvokedDispatcher
 import android.webkit.CookieManager
@@ -111,6 +112,112 @@ private data class NativeStatusAmpelData(
     val lastSyncUpdatedAt: Long
 )
 
+internal fun MainActivity.createStandardTvDialog(
+    flagSecure: Boolean = false,
+    cancelable: Boolean = true,
+    rememberFocus: Boolean = true,
+    shouldRestoreFocusOnDismiss: () -> Boolean = { true },
+    onDismissExtra: (() -> Unit)? = null,
+    configureBuilder: ((AlertDialog.Builder) -> Unit)? = null
+): AlertDialog {
+    if (rememberFocus) {
+        rememberFocusBeforeNativeOverlay()
+    }
+    val builder = AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+    configureBuilder?.invoke(builder)
+    val dialog = builder.create()
+    dialog.setCancelable(cancelable)
+    if (flagSecure) {
+        dialog.window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+    }
+    dialog.setOnKeyListener { dlg, keyCode, event ->
+        if (keyCode == KeyEvent.KEYCODE_BUTTON_B) {
+            if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0 && cancelable) {
+                dlg.dismiss()
+            }
+            true
+        } else {
+            false
+        }
+    }
+    dialog.setOnDismissListener {
+        onDismissExtra?.invoke()
+        if (rememberFocus && shouldRestoreFocusOnDismiss()) {
+            restoreFocusAfterNativeOverlay()
+        }
+    }
+    return dialog
+}
+
+internal fun MainActivity.showStandardTvDialog(
+    dialog: AlertDialog,
+    flagSecure: Boolean = false,
+    applyResponsiveWindow: Boolean = true,
+    initialFocusView: View? = null
+) {
+    if (flagSecure) {
+        dialog.window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+    }
+    dialog.show()
+    if (flagSecure) {
+        dialog.window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+    }
+    if (applyResponsiveWindow) {
+        configureResponsiveDialogWindow(dialog)
+    }
+    initialFocusView?.requestFocus()
+}
+
+internal fun MainActivity.hideSoftKeyboardFromView(view: View?) {
+    val target = view ?: currentFocus ?: return
+    try {
+        val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+        imm?.hideSoftInputFromWindow(target.windowToken, 0)
+    } catch (_e: Exception) {}
+}
+
+internal fun MainActivity.configureTvEditTextIme(
+    editText: EditText,
+    imeAction: Int,
+    nextFocusTarget: (() -> View?)? = null,
+    onDoneAction: (() -> Unit)? = null
+) {
+    editText.imeOptions = imeAction or EditorInfo.IME_FLAG_NO_EXTRACT_UI
+    editText.setOnEditorActionListener { v, actionId, event ->
+        val isEnterKey = event != null &&
+            event.action == KeyEvent.ACTION_DOWN &&
+            (event.keyCode == KeyEvent.KEYCODE_ENTER || event.keyCode == KeyEvent.KEYCODE_NUMPAD_ENTER)
+        val matchesAction = actionId == imeAction ||
+            actionId == EditorInfo.IME_ACTION_DONE ||
+            actionId == EditorInfo.IME_ACTION_GO ||
+            actionId == EditorInfo.IME_ACTION_NEXT ||
+            isEnterKey
+        if (!matchesAction) return@setOnEditorActionListener false
+        if (imeAction == EditorInfo.IME_ACTION_NEXT) {
+            val nextView = nextFocusTarget?.invoke()
+            if (nextView != null) {
+                if (nextView !is EditText) {
+                    hideSoftKeyboardFromView(v)
+                }
+                nextView.requestFocus()
+                return@setOnEditorActionListener true
+            }
+        }
+        hideSoftKeyboardFromView(v)
+        onDoneAction?.invoke()
+        true
+    }
+}
+
+private fun isViewDescendantOf(view: View?, ancestor: View): Boolean {
+    var current: View? = view
+    while (current != null) {
+        if (current === ancestor) return true
+        current = current.parent as? View
+    }
+    return false
+}
+
 /**
  * 4-Point System Status Dialog analogous to the Web App Status Ampel:
  * 1. Anmeldung & Schlüsselbund
@@ -122,8 +229,10 @@ private data class NativeStatusAmpelData(
  */
 internal fun MainActivity.openNativeStatusAmpelDialog() {
     if (isFinishing || isDestroyed) return
-    rememberFocusBeforeNativeOverlay()
-    val dialog = AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert).create()
+    var suppressFocusRestoreOnDismiss = false
+    val dialog = createStandardTvDialog(
+        shouldRestoreFocusOnDismiss = { !suppressFocusRestoreOnDismiss }
+    )
     val isTv = isTvPlatform()
     val scroll = ScrollView(this).apply { isFillViewport = true }
     val container = LinearLayout(this).apply {
@@ -222,7 +331,6 @@ internal fun MainActivity.openNativeStatusAmpelDialog() {
         return card
     }
 
-    var suppressFocusRestoreOnDismiss = false
     val syncNowBtn = createCinemaButton("🔄 Katalog jetzt synchronisieren", primary = true) {
         dialog.dismiss()
         triggerBackgroundCatalogDeltaSync(showFeedbackOnError = true)
@@ -258,15 +366,8 @@ internal fun MainActivity.openNativeStatusAmpelDialog() {
     container.addView(closeBtn, lpFull(dp(8)))
     chainVerticalFocusOrder(listOf(syncNowBtn, repairSyncBtn, tdlibByoBtn, pairBtn, serverBtn, closeBtn))
 
-    dialog.setOnDismissListener {
-        if (!suppressFocusRestoreOnDismiss) {
-            restoreFocusAfterNativeOverlay()
-        }
-    }
     dialog.setView(scroll)
-    dialog.show()
-    configureResponsiveDialogWindow(dialog)
-    syncNowBtn.requestFocus()
+    showStandardTvDialog(dialog, initialFocusView = syncNowBtn)
 
     activityScope.launch {
         val statusData = withContext(Dispatchers.IO) {
@@ -459,14 +560,15 @@ internal fun MainActivity.openNativeStatusAmpelDialog() {
 
         if (statusData.tdlibWaitingForByo) {
             tdlibByoBtn.text = "⚠️ Eigene Telegram API-Daten (BYO) jetzt eingeben"
-            tdlibByoBtn.requestFocus()
         }
     }
 }
 
 internal fun MainActivity.openNativeOptionsDialog() {
-    rememberFocusBeforeNativeOverlay()
-    val dialog = AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert).create()
+    var suppressFocusRestoreOnDismiss = false
+    val dialog = createStandardTvDialog(
+        shouldRestoreFocusOnDismiss = { !suppressFocusRestoreOnDismiss }
+    )
 
     val scroll = ScrollView(this).apply { isFillViewport = true }
     val container = LinearLayout(this).apply {
@@ -516,7 +618,6 @@ internal fun MainActivity.openNativeOptionsDialog() {
         ).apply { topMargin = topGap }
     }
 
-    var suppressFocusRestoreOnDismiss = false
     val statusAmpelCard = createActionCardButton(
         emoji = "🚦",
         title = "System-Status (4-Punkte-Ampel)",
@@ -689,15 +790,8 @@ internal fun MainActivity.openNativeOptionsDialog() {
         )
     )
 
-    dialog.setOnDismissListener {
-        if (!suppressFocusRestoreOnDismiss) {
-            restoreFocusAfterNativeOverlay()
-        }
-    }
     dialog.setView(scroll)
-    dialog.show()
-    configureResponsiveDialogWindow(dialog)
-    statusAmpelCard.requestFocus()
+    showStandardTvDialog(dialog, initialFocusView = statusAmpelCard)
 
     // Load local SQLCipher catalog count strictly off Main Thread!
     activityScope.launch {
@@ -716,9 +810,20 @@ internal fun MainActivity.openNativeAppUpdateDialog() {
         Toast.makeText(this, "Gast-Profil: App-Updates sind gesperrt.", Toast.LENGTH_SHORT).show()
         return
     }
-    rememberFocusBeforeNativeOverlay()
     activeApkUpdateJob?.cancel()
-    val dialog = AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert).create()
+    var downloadInFlight = false
+    var handingOffVerifiedApk = false
+    val dialog = createStandardTvDialog(
+        onDismissExtra = {
+            activeApkUpdateJob?.cancel()
+            if (downloadInFlight && !handingOffVerifiedApk) {
+                downloadInFlight = false
+                activityScope.launch(Dispatchers.IO) {
+                    TeleportAppUpdater.cleanupStaleAndFailedApks(applicationContext)
+                }
+            }
+        }
+    )
 
     val scroll = ScrollView(this).apply { isFillViewport = true }
     val container = LinearLayout(this).apply {
@@ -776,8 +881,6 @@ internal fun MainActivity.openNativeAppUpdateDialog() {
     )
 
     var latestCheckInfo: TeleportAppUpdater.UpdateCheckInfo? = null
-    var downloadInFlight = false
-    var handingOffVerifiedApk = false
 
     val installBtn = createCinemaButton("⬇️ Herunterladen & verifizieren", primary = true) { }
     installBtn.visibility = View.GONE
@@ -975,28 +1078,16 @@ internal fun MainActivity.openNativeAppUpdateDialog() {
         startCheck()
     }
 
-    dialog.setOnDismissListener {
-        activeApkUpdateJob?.cancel()
-        if (downloadInFlight && !handingOffVerifiedApk) {
-            downloadInFlight = false
-            activityScope.launch(Dispatchers.IO) {
-                TeleportAppUpdater.cleanupStaleAndFailedApks(applicationContext)
-            }
-        }
-        restoreFocusAfterNativeOverlay()
-    }
     dialog.setView(scroll)
-    dialog.show()
-    configureResponsiveDialogWindow(dialog)
     refreshFocusChain()
-    closeBtn.requestFocus()
+    showStandardTvDialog(dialog, initialFocusView = closeBtn)
     if (validatedOrigin != null) {
         startCheck()
     }
 }
 
 internal fun MainActivity.openNativeCinemaSettingsDialog() {
-    val dialog = AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert).create()
+    val dialog = createStandardTvDialog()
     val scroll = ScrollView(this).apply { isFillViewport = true }
     val container = LinearLayout(this).apply {
         orientation = LinearLayout.VERTICAL
@@ -1080,14 +1171,13 @@ internal fun MainActivity.openNativeCinemaSettingsDialog() {
     container.addView(closeBtn, btnLp(dp(12)))
 
     syncLabels()
+    chainVerticalFocusOrder(listOf(nightBtn, afrBtn, bingeBtn, closeBtn))
     dialog.setView(scroll)
-    dialog.show()
-    configureResponsiveDialogWindow(dialog)
-    nightBtn.requestFocus()
+    showStandardTvDialog(dialog, initialFocusView = nightBtn)
 }
 
 internal fun MainActivity.openNativeProfilesAndFskDialog() {
-    val dialog = AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert).create()
+    val dialog = createStandardTvDialog(flagSecure = true)
     val scroll = ScrollView(this).apply { isFillViewport = true }
     val container = LinearLayout(this).apply {
         orientation = LinearLayout.VERTICAL
@@ -1141,7 +1231,10 @@ internal fun MainActivity.openNativeProfilesAndFskDialog() {
             }
             is HouseholdProfileStore.ProfileGuardDecision.RequirePin -> {
                 val guardProfile = decision.guardProfile
-                val pinDialog = AlertDialog.Builder(this).create()
+                val pinDialog = createStandardTvDialog(
+                    flagSecure = true,
+                    rememberFocus = false
+                )
                 val pinWrap = LinearLayout(this).apply {
                     orientation = LinearLayout.VERTICAL
                     background = GradientDrawable().apply {
@@ -1183,6 +1276,7 @@ internal fun MainActivity.openNativeProfilesAndFskDialog() {
                 lateinit var confirmPinBtn: Button
                 confirmPinBtn = createCinemaButton(confirmPinLabel, primary = true) {
                     if (!confirmPinBtn.isEnabled) return@createCinemaButton
+                    hideSoftKeyboardFromView(guardPinInput)
                     val pin = guardPinInput.text?.toString().orEmpty()
                     val appCtx = applicationContext
                     confirmPinBtn.isEnabled = false
@@ -1237,24 +1331,42 @@ internal fun MainActivity.openNativeProfilesAndFskDialog() {
                         }
                     }
                 }
-                val cancelPinBtn = createCinemaButton("Abbrechen", primary = false) { pinDialog.dismiss() }
+                val cancelPinBtn = createCinemaButton("Abbrechen", primary = false) {
+                    hideSoftKeyboardFromView(guardPinInput)
+                    pinDialog.dismiss()
+                }
+                configureTvEditTextIme(
+                    editText = guardPinInput,
+                    imeAction = EditorInfo.IME_ACTION_DONE,
+                    onDoneAction = { confirmPinBtn.performClick() }
+                )
                 pinWrap.addView(guardPinInput, btnLp(0))
                 pinWrap.addView(confirmPinBtn, btnLp(dp(10)))
                 pinWrap.addView(cancelPinBtn, btnLp(dp(6)))
+                chainVerticalFocusOrder(listOf(guardPinInput, confirmPinBtn, cancelPinBtn))
                 pinDialog.setView(pinWrap)
-                pinDialog.window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
-                pinDialog.show()
-                configureResponsiveDialogWindow(pinDialog)
-                guardPinInput.requestFocus()
+                showStandardTvDialog(pinDialog, flagSecure = true, initialFocusView = guardPinInput)
             }
         }
     }
 
+    var onProfileListRebuilt: (() -> Unit)? = null
+
     fun rebuildProfileList() {
+        val focusedBefore = dialog.currentFocus
+        val focusWasInList = isViewDescendantOf(focusedBefore, listContainer)
+        val focusedChildIndex = if (focusWasInList) {
+            (0 until listContainer.childCount).indexOfFirst { idx ->
+                isViewDescendantOf(focusedBefore, listContainer.getChildAt(idx))
+            }
+        } else {
+            -1
+        }
         listContainer.removeAllViews()
         val profiles = HouseholdProfileStore.listProfiles(this)
         val active = HouseholdProfileStore.getActiveProfile(this)
         val pinUnlocked = HouseholdProfileStore.isActivePinUnlocked(this)
+        var activeProfileCardView: View? = null
         for (p in profiles) {
             val isAct = p.id == active.id
             val badge = when {
@@ -1292,6 +1404,9 @@ internal fun MainActivity.openNativeProfilesAndFskDialog() {
                 }
             }
             listContainer.addView(card, btnLp(dp(6)))
+            if (isAct) {
+                activeProfileCardView = card
+            }
         }
         if (active.hasPin && !pinUnlocked) {
             val pinInput = EditText(this).apply {
@@ -1310,6 +1425,7 @@ internal fun MainActivity.openNativeProfilesAndFskDialog() {
             lateinit var unlockBtn: Button
             unlockBtn = createCinemaButton(unlockLabel, primary = true) {
                 if (!unlockBtn.isEnabled) return@createCinemaButton
+                hideSoftKeyboardFromView(pinInput)
                 val pin = pinInput.text?.toString().orEmpty()
                 val appCtx = applicationContext
                 unlockBtn.isEnabled = false
@@ -1371,8 +1487,23 @@ internal fun MainActivity.openNativeProfilesAndFskDialog() {
                     }
                 }
             }
+            configureTvEditTextIme(
+                editText = pinInput,
+                imeAction = EditorInfo.IME_ACTION_DONE,
+                onDoneAction = { unlockBtn.performClick() }
+            )
             listContainer.addView(pinInput, btnLp(dp(10)))
             listContainer.addView(unlockBtn, btnLp(dp(6)))
+        }
+        onProfileListRebuilt?.invoke()
+        if (dialog.isShowing) {
+            if (focusWasInList) {
+                val targetFocus = activeProfileCardView
+                    ?: (if (focusedChildIndex in 0 until listContainer.childCount) listContainer.getChildAt(focusedChildIndex) else listContainer.getChildAt(0))
+                targetFocus?.requestFocus()
+            } else if (focusedBefore != null && focusedBefore.isAttachedToWindow && dialog.currentFocus !== focusedBefore) {
+                focusedBefore.requestFocus()
+            }
         }
     }
     rebuildProfileList()
@@ -1526,14 +1657,59 @@ internal fun MainActivity.openNativeProfilesAndFskDialog() {
     }
     container.addView(guestBtn, btnLp(dp(10)))
 
-    val closeBtn = createCinemaButton("Schließen", primary = false) { dialog.dismiss() }
+    val closeBtn = createCinemaButton("Schließen", primary = false) {
+        hideSoftKeyboardFromView(dialog.currentFocus)
+        dialog.dismiss()
+    }
     container.addView(closeBtn, btnLp(dp(12)))
 
+    configureTvEditTextIme(
+        editText = nameIn,
+        imeAction = EditorInfo.IME_ACTION_NEXT,
+        nextFocusTarget = { fskIn }
+    )
+    configureTvEditTextIme(
+        editText = fskIn,
+        imeAction = EditorInfo.IME_ACTION_NEXT,
+        nextFocusTarget = { newPinIn }
+    )
+    configureTvEditTextIme(
+        editText = newPinIn,
+        imeAction = EditorInfo.IME_ACTION_DONE,
+        onDoneAction = {
+            if (nameIn.text?.toString()?.trim()?.isNotEmpty() == true) {
+                saveProfileBtn.performClick()
+            } else {
+                saveProfileBtn.requestFocus()
+            }
+        }
+    )
+
+    fun refreshProfilesFocusChain() {
+        val ordered = mutableListOf<View>()
+        for (i in 0 until listContainer.childCount) {
+            val child = listContainer.getChildAt(i)
+            if (child.visibility == View.VISIBLE && child.isFocusable) {
+                ordered.add(child)
+            }
+        }
+        ordered.add(nameIn)
+        ordered.add(fskIn)
+        ordered.add(newPinIn)
+        ordered.add(saveProfileBtn)
+        ordered.add(guestBtn)
+        ordered.add(closeBtn)
+        chainVerticalFocusOrder(ordered)
+    }
+    onProfileListRebuilt = { refreshProfilesFocusChain() }
+    refreshProfilesFocusChain()
+
     dialog.setView(scroll)
-    dialog.window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
-    dialog.show()
-    configureResponsiveDialogWindow(dialog)
-    (listContainer.getChildAt(0) ?: closeBtn).requestFocus()
+    showStandardTvDialog(
+        dialog,
+        flagSecure = true,
+        initialFocusView = listContainer.getChildAt(0) ?: closeBtn
+    )
 }
 
 private val LAN_BEAM_REVOKED_ERROR_CODES = setOf(
@@ -1616,7 +1792,7 @@ internal suspend fun MainActivity.fetchHouseholdLanBeamAllowlist(): LanDirectP2p
     }
 
 internal fun MainActivity.openNativeOfflineAndLanDialog() {
-    val dialog = AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert).create()
+    val dialog = createStandardTvDialog()
     val scroll = ScrollView(this).apply { isFillViewport = true }
     val container = LinearLayout(this).apply {
         orientation = LinearLayout.VERTICAL
@@ -1949,6 +2125,7 @@ internal fun MainActivity.openNativeOfflineAndLanDialog() {
         setPadding(dp(12), dp(9), dp(12), dp(9))
     }
     val connectPeerBtn = createCinemaButton("🔗 Heim-WLAN-Beam testen & aktivieren", primary = false) {
+        hideSoftKeyboardFromView(peerPortInput)
         val h = peerIpInput.text?.toString()?.trim().orEmpty()
         val p = peerPortInput.text?.toString()?.trim()?.toIntOrNull() ?: 0
         if (!LanDirectP2pServer.isPrivateRfc1918Ipv4(h) || p !in 1..65535) {
@@ -1975,7 +2152,21 @@ internal fun MainActivity.openNativeOfflineAndLanDialog() {
         refreshOfflineLanUi()
     }
 
-    val closeBtn = createCinemaButton("Schließen", primary = false) { dialog.dismiss() }
+    val closeBtn = createCinemaButton("Schließen", primary = false) {
+        hideSoftKeyboardFromView(dialog.currentFocus)
+        dialog.dismiss()
+    }
+    configureTvEditTextIme(
+        editText = peerIpInput,
+        imeAction = EditorInfo.IME_ACTION_NEXT,
+        nextFocusTarget = { peerPortInput }
+    )
+    configureTvEditTextIme(
+        editText = peerPortInput,
+        imeAction = EditorInfo.IME_ACTION_DONE,
+        onDoneAction = { connectPeerBtn.performClick() }
+    )
+
     container.addView(toggleLanBtn, btnLp(dp(4)))
     container.addView(reloadAllowlistBtn, btnLp(dp(6)))
     container.addView(peerIpInput, btnLp(dp(4)))
@@ -1983,12 +2174,13 @@ internal fun MainActivity.openNativeOfflineAndLanDialog() {
     container.addView(connectPeerBtn, btnLp(dp(8)))
     container.addView(disablePeerBtn, btnLp(dp(6)))
     container.addView(closeBtn, btnLp(dp(12)))
+    chainVerticalFocusOrder(
+        listOf(toggleLanBtn, reloadAllowlistBtn, peerIpInput, peerPortInput, connectPeerBtn, disablePeerBtn, closeBtn)
+    )
 
     dialog.setView(scroll)
-    dialog.show()
-    configureResponsiveDialogWindow(dialog)
+    showStandardTvDialog(dialog, initialFocusView = toggleLanBtn)
     refreshOfflineLanUi()
-    toggleLanBtn.requestFocus()
 }
 
 /**
@@ -2003,7 +2195,13 @@ internal fun MainActivity.openNativeAdminUploaderAndVaultDialog() {
         Toast.makeText(this, "Im Gast-Modus nicht verfügbar.", Toast.LENGTH_SHORT).show()
         return
     }
-    val dialog = AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert).create()
+    val dialog = createStandardTvDialog(
+        flagSecure = true,
+        onDismissExtra = {
+            uploadDialogProgressBar = null
+            uploadDialogProgressText = null
+        }
+    )
     val scroll = ScrollView(this).apply {
         isFillViewport = true
     }
@@ -2035,7 +2233,13 @@ internal fun MainActivity.openNativeAdminUploaderAndVaultDialog() {
         }
     }
 
-    fun createInputField(hintText: String, initialValue: String = "", isPassword: Boolean = false, isNumeric: Boolean = false): EditText {
+    fun createInputField(
+        hintText: String,
+        initialValue: String = "",
+        isPassword: Boolean = false,
+        isNumeric: Boolean = false,
+        allowSigned: Boolean = false
+    ): EditText {
         return EditText(this).apply {
             hint = hintText
             setText(initialValue)
@@ -2048,8 +2252,9 @@ internal fun MainActivity.openNativeAdminUploaderAndVaultDialog() {
             minimumHeight = dp(48)
             inputType = when {
                 isPassword -> InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
-                isNumeric -> InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_SIGNED
-                else -> InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
+                isNumeric && allowSigned -> InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_SIGNED
+                isNumeric -> InputType.TYPE_CLASS_NUMBER
+                else -> InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
             }
             background = createFocusCardDrawable("#060A14", "#334155", cornerDp = 10)
             setPadding(dp(14), dp(10), dp(14), dp(10))
@@ -2221,6 +2426,7 @@ internal fun MainActivity.openNativeAdminUploaderAndVaultDialog() {
             rightMargin = dp(4)
         }
     }
+    val presetButtons = mutableListOf<Button>()
     listOf(
         "Max" to 0,
         "1 MB/s" to 1024,
@@ -2240,8 +2446,10 @@ internal fun MainActivity.openNativeAdminUploaderAndVaultDialog() {
             setPadding(dp(6), dp(10), dp(6), dp(10))
             textSize = 13f
         }
+        presetButtons.add(pBtn)
         presetRow.addView(pBtn, presetLp())
     }
+    chainHorizontalFocusOrder(presetButtons)
     container.addView(presetRow, btnLp(dp(6)))
     container.addView(rateLimitInput, btnLp(dp(6)))
     container.addView(saveRateLimitBtn, btnLp(dp(6)))
@@ -2266,7 +2474,7 @@ internal fun MainActivity.openNativeAdminUploaderAndVaultDialog() {
     val modeAEpisodeInput = createInputField("Episode (0 bei Film, >=1 bei Serie)", initialValue = "0", isNumeric = true)
     val modeAResolutionInput = createInputField("Auflösung (1080p, 2160p, 720p)", initialValue = "1080p")
     val modeATitleInput = createInputField("Titel für verschlüsselten Katalog (optional)")
-    val modeAChannelInput = createInputField("Ziel-Storage-Channel-ID (-100...)", isNumeric = true)
+    val modeAChannelInput = createInputField("Ziel-Storage-Channel-ID (-100...)", isNumeric = true, allowSigned = true)
 
     var startModeABtnRef: Button? = null
     val startModeABtn = createCinemaButton("Modus A Upload starten (TdLibUploadWorker)", primary = true) {
@@ -2353,9 +2561,9 @@ internal fun MainActivity.openNativeAdminUploaderAndVaultDialog() {
     val modeBSeasonInput = createInputField("Staffel (0 für Film)", isNumeric = true)
     val modeBEpisodeInput = createInputField("Episode (0 für Film)", isNumeric = true)
     val modeBSourceIdInput = createInputField("Bestehende source_id (oder leer für erste unverschlüsselte Quelle)")
-    val modeBSourceChatInput = createInputField("Alternativ: Quell-Channel-ID (-100...) falls nicht im lokalen Katalog", isNumeric = true)
+    val modeBSourceChatInput = createInputField("Alternativ: Quell-Channel-ID (-100...) falls nicht im lokalen Katalog", isNumeric = true, allowSigned = true)
     val modeBSourceMsgInput = createInputField("Alternativ: Quell-Bot-API-Message-ID", isNumeric = true)
-    val modeBTargetChannelInput = createInputField("Ziel-Storage-Channel-ID (-100...)", isNumeric = true)
+    val modeBTargetChannelInput = createInputField("Ziel-Storage-Channel-ID (-100...)", isNumeric = true, allowSigned = true)
 
     var startModeBBtnRef: Button? = null
     val startModeBBtn = createCinemaButton("Modus B Crypted-Mirror starten (TdLibUploadWorker)", primary = true) {
@@ -2423,8 +2631,70 @@ internal fun MainActivity.openNativeAdminUploaderAndVaultDialog() {
     }
     container.addView(checkpointsContainer, btnLp(dp(2)))
 
+    val closeSubmenuBtn = createCinemaButton("Schließen", primary = false) {
+        hideSoftKeyboardFromView(dialog.currentFocus)
+        dialog.dismiss()
+    }
+
+    fun refreshAdminUploaderFocusChain() {
+        val upperControls = listOf<View>(
+            adminPrivKeyInput,
+            adminPassphraseInput,
+            unlockOrInitVaultBtn,
+            lockVaultBtn,
+            toggleWifiBtn
+        )
+        chainVerticalFocusOrder(upperControls)
+        chainHorizontalFocusOrder(presetButtons)
+
+        val lowerControls = mutableListOf<View>(
+            rateLimitInput,
+            saveRateLimitBtn,
+            pickSafBtn,
+            modeATmdbInput,
+            modeAMediaTypeInput,
+            modeASeasonInput,
+            modeAEpisodeInput,
+            modeAResolutionInput,
+            modeATitleInput,
+            modeAChannelInput,
+            startModeABtn,
+            modeBMediaIdInput,
+            modeBSeasonInput,
+            modeBEpisodeInput,
+            modeBSourceIdInput,
+            modeBSourceChatInput,
+            modeBSourceMsgInput,
+            modeBTargetChannelInput,
+            startModeBBtn
+        )
+        for (i in 0 until checkpointsContainer.childCount) {
+            val child = checkpointsContainer.getChildAt(i)
+            if (child.visibility == View.VISIBLE && child.isFocusable) {
+                lowerControls.add(child)
+            }
+        }
+        lowerControls.add(closeSubmenuBtn)
+        chainVerticalFocusOrder(lowerControls)
+
+        val firstPreset = presetButtons.firstOrNull()
+        if (firstPreset != null) {
+            toggleWifiBtn.nextFocusDownId = firstPreset.id
+            rateLimitInput.nextFocusUpId = firstPreset.id
+            presetButtons.forEach { pBtn ->
+                pBtn.nextFocusUpId = toggleWifiBtn.id
+                pBtn.nextFocusDownId = rateLimitInput.id
+            }
+        } else {
+            toggleWifiBtn.nextFocusDownId = rateLimitInput.id
+            rateLimitInput.nextFocusUpId = toggleWifiBtn.id
+        }
+    }
+
     val uploader = TdLibSinglePassUploader(this)
     fun reloadCheckpointsInPlace() {
+        val focusedBeforeInit = dialog.currentFocus
+        val focusWasInCheckpointsInit = isViewDescendantOf(focusedBeforeInit, checkpointsContainer)
         checkpointsContainer.removeAllViews()
         val loadingView = TextView(this@openNativeAdminUploaderAndVaultDialog).apply {
             text = "Lade offene Checkpoints..."
@@ -2433,6 +2703,10 @@ internal fun MainActivity.openNativeAdminUploaderAndVaultDialog() {
             setPadding(0, dp(2), 0, dp(8))
         }
         checkpointsContainer.addView(loadingView)
+        refreshAdminUploaderFocusChain()
+        if (!focusWasInCheckpointsInit && focusedBeforeInit != null && focusedBeforeInit.isAttachedToWindow && dialog.currentFocus !== focusedBeforeInit) {
+            focusedBeforeInit.requestFocus()
+        }
         activityScope.launch {
             var checkpointsClockNotSynced = false
             val checkpoints = withContext(Dispatchers.IO) {
@@ -2451,7 +2725,10 @@ internal fun MainActivity.openNativeAdminUploaderAndVaultDialog() {
                 }
             }
             if (isFinishing || isDestroyed || !dialog.isShowing) return@launch
+            val focusedBeforeReload = dialog.currentFocus
+            val focusWasInCheckpoints = isViewDescendantOf(focusedBeforeReload, checkpointsContainer)
             checkpointsContainer.removeAllViews()
+            var firstCheckpointBtn: Button? = null
             if (checkpointsClockNotSynced) {
                 scheduleClockSyncBootstrapRetry()
                 val clockSyncCpView = TextView(this@openNativeAdminUploaderAndVaultDialog).apply {
@@ -2509,6 +2786,7 @@ internal fun MainActivity.openNativeAdminUploaderAndVaultDialog() {
                         }
                     }
                     resumeBtnRef = resumeBtn
+                    if (firstCheckpointBtn == null) firstCheckpointBtn = resumeBtn
                     val deleteBtn = createCinemaButton("Checkpoint verwerfen", primary = false) {
                         activityScope.launch {
                             withContext(Dispatchers.IO) {
@@ -2524,24 +2802,39 @@ internal fun MainActivity.openNativeAdminUploaderAndVaultDialog() {
                     checkpointsContainer.addView(deleteBtn, btnLp(dp(4)))
                 }
             }
+            refreshAdminUploaderFocusChain()
+            if (focusWasInCheckpoints) {
+                (firstCheckpointBtn ?: closeSubmenuBtn).requestFocus()
+            } else if (focusedBeforeReload != null && focusedBeforeReload.isAttachedToWindow && dialog.currentFocus !== focusedBeforeReload) {
+                focusedBeforeReload.requestFocus()
+            }
         }
     }
 
-    val closeSubmenuBtn = createCinemaButton("Schließen", primary = false) {
-        dialog.dismiss()
-    }
     container.addView(closeSubmenuBtn, btnLp(dp(14)))
 
+    configureTvEditTextIme(adminPrivKeyInput, EditorInfo.IME_ACTION_NEXT, nextFocusTarget = { adminPassphraseInput })
+    configureTvEditTextIme(adminPassphraseInput, EditorInfo.IME_ACTION_DONE, onDoneAction = { unlockOrInitVaultBtn.performClick() })
+    configureTvEditTextIme(rateLimitInput, EditorInfo.IME_ACTION_DONE, onDoneAction = { saveRateLimitBtn.performClick() })
+    configureTvEditTextIme(modeATmdbInput, EditorInfo.IME_ACTION_NEXT, nextFocusTarget = { modeAMediaTypeInput })
+    configureTvEditTextIme(modeAMediaTypeInput, EditorInfo.IME_ACTION_NEXT, nextFocusTarget = { modeASeasonInput })
+    configureTvEditTextIme(modeASeasonInput, EditorInfo.IME_ACTION_NEXT, nextFocusTarget = { modeAEpisodeInput })
+    configureTvEditTextIme(modeAEpisodeInput, EditorInfo.IME_ACTION_NEXT, nextFocusTarget = { modeAResolutionInput })
+    configureTvEditTextIme(modeAResolutionInput, EditorInfo.IME_ACTION_NEXT, nextFocusTarget = { modeATitleInput })
+    configureTvEditTextIme(modeATitleInput, EditorInfo.IME_ACTION_NEXT, nextFocusTarget = { modeAChannelInput })
+    configureTvEditTextIme(modeAChannelInput, EditorInfo.IME_ACTION_DONE, onDoneAction = { startModeABtn.requestFocus() })
+    configureTvEditTextIme(modeBMediaIdInput, EditorInfo.IME_ACTION_NEXT, nextFocusTarget = { modeBSeasonInput })
+    configureTvEditTextIme(modeBSeasonInput, EditorInfo.IME_ACTION_NEXT, nextFocusTarget = { modeBEpisodeInput })
+    configureTvEditTextIme(modeBEpisodeInput, EditorInfo.IME_ACTION_NEXT, nextFocusTarget = { modeBSourceIdInput })
+    configureTvEditTextIme(modeBSourceIdInput, EditorInfo.IME_ACTION_NEXT, nextFocusTarget = { modeBSourceChatInput })
+    configureTvEditTextIme(modeBSourceChatInput, EditorInfo.IME_ACTION_NEXT, nextFocusTarget = { modeBSourceMsgInput })
+    configureTvEditTextIme(modeBSourceMsgInput, EditorInfo.IME_ACTION_NEXT, nextFocusTarget = { modeBTargetChannelInput })
+    configureTvEditTextIme(modeBTargetChannelInput, EditorInfo.IME_ACTION_DONE, onDoneAction = { startModeBBtn.requestFocus() })
+
+    refreshAdminUploaderFocusChain()
     dialog.setView(scroll)
-    dialog.setOnDismissListener {
-        uploadDialogProgressBar = null
-        uploadDialogProgressText = null
-    }
-    dialog.window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
-    dialog.show()
-    configureResponsiveDialogWindow(dialog)
+    showStandardTvDialog(dialog, flagSecure = true, initialFocusView = unlockOrInitVaultBtn)
     reloadCheckpointsInPlace()
-    unlockOrInitVaultBtn.requestFocus()
 }
 
 internal fun MainActivity.launchSafVideoDocumentPicker() {

@@ -39,21 +39,57 @@
 
       function getTopTpVaultOverlayClient() {
         return (
-          document.getElementById("tpDeviceRevokedOverlay") ||
           document.getElementById("tpSecureContextGuardModal") ||
           document.getElementById("tpTofuDiagnosisModalOverlay") ||
+          document.getElementById("tpProfilePinModalOverlay") ||
+          document.getElementById("tpDeviceRevokedOverlay") ||
+          document.getElementById("tpV1KeyringModalOverlay") ||
           document.getElementById("tpEmergencyVaultConfigOverlay") ||
           document.getElementById("tpLocalTmdbFallbackOverlay") ||
           document.getElementById("tpMtprotoLoginModalOverlay") ||
           document.getElementById("tpBotNotStartedModal") ||
           document.getElementById("tpVaultOpenBrowserModal") ||
-          document.getElementById("tpIosWebStreamGuardModal") ||
           document.getElementById("tpWebCodecHintOverlay") ||
           document.getElementById("tpWebStreamPlayerOverlay") ||
-          document.getElementById("tpV1KeyringModalOverlay") ||
+          document.getElementById("tpK3SheetBackdrop") ||
+          document.getElementById("tpIosWebStreamGuardModal") ||
           null
         );
       }
+
+      function getTopBlockingModalOverlayClient() {
+        const customDialogEl = document.getElementById("customDialogRoot")?.firstElementChild || null;
+        const pageJumpEl = document.getElementById("pageJumpModalRoot")?.firstElementChild || null;
+        const subModalEl = document.getElementById("subModalOverlayRoot")?.firstElementChild || null;
+        const lightboxEl = document.getElementById("lightboxRoot")?.firstElementChild || null;
+        const spotlightEl = document.getElementById("personSpotlightOverlayRoot")?.firstElementChild || null;
+        const modalOverlayBackdropEl = document.querySelector("#modalRoot .tp-overlay-backdrop") || null;
+        return (
+          document.getElementById("tpSecureContextGuardModal") ||
+          document.getElementById("tpTofuDiagnosisModalOverlay") ||
+          document.getElementById("tpProfilePinModalOverlay") ||
+          document.getElementById("tpDeviceRevokedOverlay") ||
+          customDialogEl ||
+          pageJumpEl ||
+          document.getElementById("tpV1KeyringModalOverlay") ||
+          document.getElementById("tpEmergencyVaultConfigOverlay") ||
+          document.getElementById("tpLocalTmdbFallbackOverlay") ||
+          document.getElementById("tpMtprotoLoginModalOverlay") ||
+          document.getElementById("tpBotNotStartedModal") ||
+          document.getElementById("tpVaultOpenBrowserModal") ||
+          document.getElementById("tpWebCodecHintOverlay") ||
+          document.getElementById("tpWebStreamPlayerOverlay") ||
+          document.getElementById("tpK3SheetBackdrop") ||
+          (isManualNoTmdbModalOpenClient() ? document.getElementById("manualNoTmdbConfirmModalOverlay") : null) ||
+          subModalEl ||
+          lightboxEl ||
+          spotlightEl ||
+          modalOverlayBackdropEl ||
+          document.getElementById("tpIosWebStreamGuardModal") ||
+          null
+        );
+      }
+      window.getTopBlockingModalOverlayClient = getTopBlockingModalOverlayClient;
 
       function isHeroSliderBlockingCardBarClient() {
         if (typeof isUserInHeroSliderFront === "function" && isUserInHeroSliderFront()) return true;
@@ -74,16 +110,10 @@
         );
         return Boolean(
           getActiveForegroundCinemaContextClient() ||
-          getTopTpVaultOverlayClient() ||
+          getTopBlockingModalOverlayClient() ||
           (state && state.sidebarOpen) ||
           isRightOverlayOpen ||
-          isManualNoTmdbModalOpenClient() ||
-          document.getElementById("subModalOverlayRoot")?.firstElementChild ||
-          document.getElementById("pageJumpModalRoot")?.firstElementChild ||
           document.getElementById("modalRoot")?.firstElementChild ||
-          document.getElementById("customDialogRoot")?.firstElementChild ||
-          document.getElementById("personSpotlightOverlayRoot")?.firstElementChild ||
-          document.getElementById("lightboxRoot")?.firstElementChild ||
           document.getElementById("searchGenreDropdownOverlay")?.classList.contains("open") ||
           document.getElementById("searchAutocompleteBox")?.classList.contains("open") ||
           document.getElementById("topUnifiedBar")?.classList.contains("mobile-search-expanded") ||
@@ -403,17 +433,12 @@
           elev && (elev.classList.contains("has-subpanel") || elev.classList.contains("is-hover-expanded"))
         );
         const isBlockedByOverlay = Boolean(
-          getTopTpVaultOverlayClient() ||
+          getTopBlockingModalOverlayClient() ||
           (state && state.sidebarOpen) ||
           isRightOverlayOpen ||
-          isManualNoTmdbModalOpenClient() ||
-          document.getElementById("subModalOverlayRoot")?.firstElementChild ||
           document.getElementById("searchGenreDropdownOverlay")?.classList.contains("open") ||
           document.getElementById("searchAutocompleteBox")?.classList.contains("open") ||
-          document.getElementById("topUnifiedBar")?.classList.contains("mobile-search-expanded") ||
-          document.getElementById("customDialogRoot")?.firstElementChild ||
-          document.getElementById("personSpotlightOverlayRoot")?.firstElementChild ||
-          document.getElementById("lightboxRoot")?.firstElementChild
+          document.getElementById("topUnifiedBar")?.classList.contains("mobile-search-expanded")
         );
         if (isBlockedByOverlay) return null;
         const modalHasContent = Boolean(document.getElementById("modalRoot")?.firstElementChild);
@@ -728,31 +753,14 @@
         if (_spatialVisibleFocusablesCache && (nowVisTs - _spatialVisibleFocusablesCacheTs) <= 32) {
           return _spatialVisibleFocusablesCache;
         }
-        const secureCtxGuardEl = document.getElementById("tpSecureContextGuardModal");
-        const tofuDiagEl = document.getElementById("tpTofuDiagnosisModalOverlay");
-        const emergencyCfgEl = document.getElementById("tpEmergencyVaultConfigOverlay");
-        const localTmdbFallbackEl = document.getElementById("tpLocalTmdbFallbackOverlay");
-        const mtprotoLoginEl = document.getElementById("tpMtprotoLoginModalOverlay");
-        const botNotStartedEl = document.getElementById("tpBotNotStartedModal");
-        const openBrowserEl = document.getElementById("tpVaultOpenBrowserModal");
-        const webCodecHintEl = document.getElementById("tpWebCodecHintOverlay");
-        const webPlayerEl = document.getElementById("tpWebStreamPlayerOverlay");
-        const v1KeyringEl = document.getElementById("tpV1KeyringModalOverlay");
-        const dialogEl = document.getElementById("customDialogRoot");
-        const manual900mEl = document.getElementById("manualNoTmdbConfirmModalOverlay");
-        const subModalEl = document.getElementById("subModalOverlayRoot");
-        const spotlightEl = document.getElementById("personSpotlightOverlayRoot");
+        const topBlockingOverlay = getTopBlockingModalOverlayClient();
         const modalEl = document.getElementById("modalRoot");
         const topUnifiedHeader = document.getElementById("topUnifiedBar");
-        const lbEl = document.getElementById("lightboxRoot");
         const sidebarEl = document.getElementById("filterSidebarDrawer");
         const genreDropdownEl = document.getElementById("searchGenreDropdownOverlay");
         const resultsGridEl = document.getElementById("resultsGridContainer");
         const elevEl = document.getElementById("tvQuickJumpElevator");
         const rightSubEl = document.getElementById("rightMenuSubPanel");
-        const isManual900mActive = isManualNoTmdbModalOpenClient();
-        const isSubModalActive = Boolean(subModalEl && subModalEl.firstElementChild);
-        const isSpotlightActive = Boolean(spotlightEl && spotlightEl.firstElementChild);
         const isGenreDropdownActive = Boolean(genreDropdownEl && genreDropdownEl.classList.contains("open"));
         const isModalActive = Boolean(modalEl && modalEl.firstElementChild);
         const isRightSubPanelOpen = Boolean(
@@ -768,46 +776,17 @@
           currentSpatialEl &&
           elevEl.contains(currentSpatialEl)
         );
-        const topVaultOverlayEl =
-          emergencyCfgEl ||
-          localTmdbFallbackEl ||
-          mtprotoLoginEl ||
-          botNotStartedEl ||
-          openBrowserEl ||
-          webCodecHintEl ||
-          webPlayerEl ||
-          v1KeyringEl ||
-          null;
-        const isModalOverlayDialogActive = Boolean(
-          isModalActive && modalEl && modalEl.querySelector && modalEl.querySelector(".tp-overlay-backdrop")
-        );
-        const scopeRoot = secureCtxGuardEl
-          ? secureCtxGuardEl
-          : tofuDiagEl
-            ? tofuDiagEl
-            : (dialogEl && dialogEl.firstElementChild)
-              ? dialogEl
-            : topVaultOverlayEl
-              ? topVaultOverlayEl
-              : isManual900mActive
-                ? manual900mEl
-                : isSubModalActive
-                  ? subModalEl
-                  : (lbEl && lbEl.firstElementChild)
-                    ? lbEl
-                    : isSpotlightActive
-                      ? spotlightEl
-                      : isModalOverlayDialogActive
-                        ? modalEl
-                        : (state.sidebarOpen && sidebarEl)
-                          ? sidebarEl
-                          : isGenreDropdownActive
-                            ? genreDropdownEl
-                            : isModalActive
-                              ? modalEl
-                              : (isRightSubPanelOpen || isRightElevatorActive)
-                                ? elevEl
-                                : document.body;
+        const scopeRoot = topBlockingOverlay
+          ? topBlockingOverlay
+          : (state.sidebarOpen && sidebarEl)
+            ? sidebarEl
+            : isGenreDropdownActive
+              ? genreDropdownEl
+              : isModalActive
+                ? modalEl
+                : (isRightSubPanelOpen || isRightElevatorActive)
+                  ? elevEl
+                  : document.body;
         const isModalOverlayDialogNow = Boolean(
           scopeRoot === modalEl &&
           modalEl &&
@@ -1039,10 +1018,18 @@
               el.closest("#tvQuickJumpElevator") ||
               el.closest(".modal-backdrop") ||
               el.closest(".tp-overlay-backdrop") ||
+              el.closest(".tp-k3-sheet-backdrop") ||
+              el.closest("#tpProfilePinModalOverlay") ||
+              el.closest("#tpSecureContextGuardModal") ||
+              el.closest("#tpTofuDiagnosisModalOverlay") ||
+              el.closest("#tpDeviceRevokedOverlay") ||
               el.closest("#tpIosWebStreamGuardModal") ||
               el.closest("#tpV1KeyringModalOverlay") ||
               el.closest("#tpWebStreamPlayerOverlay") ||
+              el.closest("#pageJumpModalRoot") ||
               el.closest(".page-jump-modal-backdrop") ||
+              el.closest("#subModalOverlayRoot") ||
+              el.closest("#personSpotlightOverlayRoot") ||
               el.closest(".sidebar-drawer") ||
               el.closest("#customDialogRoot") ||
               el.closest(".lightbox-backdrop")
@@ -1385,8 +1372,8 @@
               return didMutateScroll;
             }
 
-            const tpOverlayCard = isCatalogGridCard ? null : (el.closest ? el.closest(".tp-overlay-card") : null);
-            const tpOverlayBackdrop = isCatalogGridCard ? null : (el.closest ? el.closest(".tp-overlay-backdrop") : null);
+            const tpOverlayCard = isCatalogGridCard ? null : (el.closest ? el.closest(".tp-overlay-card, .tp-k3-onboard-card.is-sheet") : null);
+            const tpOverlayBackdrop = isCatalogGridCard ? null : (el.closest ? el.closest(".tp-overlay-backdrop, .tp-k3-sheet-backdrop") : null);
             if (tpOverlayCard || tpOverlayBackdrop) {
               if (tpOverlayCard && tpOverlayCard.scrollHeight > tpOverlayCard.clientHeight + 2) {
                 const cardRect = tpOverlayCard.getBoundingClientRect();

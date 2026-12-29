@@ -29,9 +29,12 @@ import android.os.Vibrator
 import android.os.VibratorManager
 import android.provider.Settings
 import android.text.InputType
+import android.text.TextUtils
 import android.view.Gravity
 import android.view.HapticFeedbackConstants
+import android.view.InputDevice
 import android.view.KeyEvent
+import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
@@ -99,6 +102,32 @@ class MainActivity : Activity() {
         internal const val REQUEST_CODE_SAF_VIDEO_PICK = 9401
         internal const val REQUEST_CODE_POST_NOTIFICATIONS = 9402
         internal const val CLOCK_SKEW_WARN_THRESHOLD_MS = 180_000L
+        internal const val GAMEPAD_AXIS_DEADZONE = 0.5f
+        internal const val GAMEPAD_AXIS_REPEAT_INITIAL_MS = 280L
+        internal const val GAMEPAD_AXIS_REPEAT_INTERVAL_MS = 120L
+
+        /**
+         * Resolves analog left-stick (`AXIS_X`/`AXIS_Y`) and D-Pad hat (`AXIS_HAT_X`/`AXIS_HAT_Y`)
+         * axes to a single D-Pad `KeyEvent` keycode using a symmetric deadzone. Pure JVM helper.
+         */
+        fun resolveGamepadDirectionKey(
+            axisX: Float,
+            axisY: Float,
+            hatX: Float,
+            hatY: Float,
+            deadzone: Float = GAMEPAD_AXIS_DEADZONE
+        ): Int {
+            val effX = if (abs(hatX) >= abs(axisX)) hatX else axisX
+            val effY = if (abs(hatY) >= abs(axisY)) hatY else axisY
+            val absX = abs(effX)
+            val absY = abs(effY)
+            if (absX < deadzone && absY < deadzone) return KeyEvent.KEYCODE_UNKNOWN
+            return if (absX >= absY) {
+                if (effX < 0f) KeyEvent.KEYCODE_DPAD_LEFT else KeyEvent.KEYCODE_DPAD_RIGHT
+            } else {
+                if (effY < 0f) KeyEvent.KEYCODE_DPAD_UP else KeyEvent.KEYCODE_DPAD_DOWN
+            }
+        }
 
         /**
          * Computes 5 % TV overscan safe-area padding (horizontal & vertical) on Fire TV / Android TV,
@@ -133,6 +162,12 @@ class MainActivity : Activity() {
     internal lateinit var rootContainer: FrameLayout
     internal lateinit var mainContentColumn: LinearLayout
     internal lateinit var statusBarContainer: LinearLayout
+    internal lateinit var updateBannerContainer: LinearLayout
+    internal lateinit var updateBannerText: TextView
+    internal lateinit var updateBannerInstallBtn: Button
+    internal lateinit var updateBannerDismissBtn: Button
+    internal var pendingBannerUpdateInfo: TeleportAppUpdater.UpdateCheckInfo? = null
+    internal var dismissedUpdateBannerKey: String? = null
     internal lateinit var statusServerPill: TextView
     internal lateinit var statusProfilePill: TextView
     internal lateinit var statusVipPill: TextView
@@ -150,6 +185,7 @@ class MainActivity : Activity() {
     internal lateinit var errorRetryBtn: Button
     internal lateinit var errorBotStartBtn: Button
     internal var errorBotStartUsername: String? = null
+    internal var refreshErrorOverlayFocusCallback: (() -> Unit)? = null
 
     internal lateinit var keystoreVault: TeleportKeystoreVault
     internal lateinit var authClient: TeleportAuthClient
@@ -235,6 +271,49 @@ class MainActivity : Activity() {
         handleVerifiedApkInstallOutcome(outcome)
     }
 
+    internal var activeGamepadDirectionKey: Int = KeyEvent.KEYCODE_UNKNOWN
+    private var gamepadDirectionRepeatRunnable: Runnable? = null
+
+    internal fun setNativeOverlayVisibility(overlay: View, visible: Boolean) {
+        val targetVisibility = if (visible) View.VISIBLE else View.GONE
+        if (overlay.visibility != targetVisibility) {
+            overlay.visibility = targetVisibility
+        }
+        syncMainContentOverlayFocusTrap()
+    }
+
+    internal fun syncMainContentOverlayFocusTrap() {
+        if (!::mainContentColumn.isInitialized) return
+        val blocked = isAnyNativeOverlayVisible()
+        mainContentColumn.descendantFocusability = if (blocked) {
+            ViewGroup.FOCUS_BLOCK_DESCENDANTS
+        } else {
+            ViewGroup.FOCUS_AFTER_DESCENDANTS
+        }
+        mainContentColumn.importantForAccessibility = if (blocked) {
+            View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
+        } else {
+            View.IMPORTANT_FOR_ACCESSIBILITY_AUTO
+        }
+    }
+
+    internal fun findFirstFocusableDescendant(root: View): View? {
+        if (root.visibility != View.VISIBLE) return null
+        if (root !is ScrollView && root !is HorizontalScrollView && root.isFocusable && root.isEnabled) {
+            if (root !is ViewGroup || root.descendantFocusability != ViewGroup.FOCUS_BLOCK_DESCENDANTS) {
+                return root
+            }
+        }
+        if (root is ViewGroup) {
+            if (root.descendantFocusability == ViewGroup.FOCUS_BLOCK_DESCENDANTS) return null
+            for (i in 0 until root.childCount) {
+                val candidate = findFirstFocusableDescendant(root.getChildAt(i))
+                if (candidate != null) return candidate
+            }
+        }
+        return null
+    }
+
     internal fun rememberFocusBeforeNativeOverlay() {
         val focused = currentFocus ?: return
         val inSetup = ::setupOverlay.isInitialized && setupOverlay.visibility == View.VISIBLE
@@ -250,6 +329,7 @@ class MainActivity : Activity() {
             lastFocusedViewBeforeNativeOverlay = null
             return
         }
+        syncMainContentOverlayFocusTrap()
         if (activeTdLibLoginDialog?.isShowing() == true) {
             return
         }
@@ -271,8 +351,8 @@ class MainActivity : Activity() {
                 }
                 p = p.parent as? View
             }
-            if (!belongsToOverlay) {
-                activeOverlay.requestFocus()
+            if (!belongsToOverlay || focused === activeOverlay || focused is ScrollView) {
+                findFirstFocusableDescendant(activeOverlay)?.requestFocus()
             }
             return
         }
@@ -704,6 +784,7 @@ class MainActivity : Activity() {
         }
 
         statusBarContainer = buildCompactStatusBar()
+        updateBannerContainer = buildUpdateBanner()
 
         webView = WebView(this).apply {
             id = View.generateViewId()
@@ -717,14 +798,11 @@ class MainActivity : Activity() {
             isFocusable = true
             isFocusableInTouchMode = true
         }
-        if (::statusProfilePill.isInitialized) {
-            listOf(statusProfilePill, statusVipPill, statusServerPill, statusTdlibPill, statusUploadPill, statusMenuPill).forEach { pill ->
-                pill.nextFocusDownId = webView.id
-            }
-        }
         configureWebView(webView)
         mainContentColumn.addView(statusBarContainer)
+        mainContentColumn.addView(updateBannerContainer)
         mainContentColumn.addView(webView)
+        syncTopBarAndBannerFocusLinks()
 
         fullscreenContainer = FrameLayout(this).apply {
             setBackgroundColor(Color.BLACK)
@@ -738,11 +816,17 @@ class MainActivity : Activity() {
 
         errorOverlay = buildErrorOverlay().apply {
             filterTouchesWhenObscured = true
+            isClickable = true
+            isFocusable = false
+            isFocusableInTouchMode = false
         }
         setupOverlay = ScrollView(this).apply {
             setBackgroundColor(Color.parseColor("#060A14"))
             filterTouchesWhenObscured = true
             isFillViewport = true
+            isClickable = true
+            isFocusable = false
+            isFocusableInTouchMode = false
             visibility = View.GONE
             layoutParams = FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
@@ -753,6 +837,9 @@ class MainActivity : Activity() {
             setBackgroundColor(Color.parseColor("#EE060A14"))
             filterTouchesWhenObscured = true
             isFillViewport = true
+            isClickable = true
+            isFocusable = false
+            isFocusableInTouchMode = false
             visibility = View.GONE
             layoutParams = FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
@@ -1010,28 +1097,32 @@ class MainActivity : Activity() {
         } else {
             "Bitte erlaube für TelePort einmalig \"Unbekannte Apps installieren\". Nach der Rückkehr startet die Installation des verifizierten Updates automatisch."
         }
-        AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
-            .setTitle("App-Installation freigeben")
-            .setMessage(hintText)
-            .setPositiveButton("Einstellungen öffnen") { _, _ ->
-                awaitingUnknownSourcesPermissionForApkInstall = true
-                if (!TeleportAppUpdater.launchUnknownAppSourcesSettings(this)) {
-                    awaitingUnknownSourcesPermissionForApkInstall = false
-                    Toast.makeText(
-                        this,
-                        "Einstellungen konnten nicht geöffnet werden — bitte manuell \"Unbekannte Apps installieren\" für TelePort aktivieren.",
-                        Toast.LENGTH_LONG
-                    ).show()
-                }
+        val dialog = createStandardTvDialog(
+            configureBuilder = { builder ->
+                builder
+                    .setTitle("App-Installation freigeben")
+                    .setMessage(hintText)
+                    .setPositiveButton("Einstellungen öffnen") { _, _ ->
+                        awaitingUnknownSourcesPermissionForApkInstall = true
+                        if (!TeleportAppUpdater.launchUnknownAppSourcesSettings(this)) {
+                            awaitingUnknownSourcesPermissionForApkInstall = false
+                            Toast.makeText(
+                                this,
+                                "Einstellungen konnten nicht geöffnet werden — bitte manuell \"Unbekannte Apps installieren\" für TelePort aktivieren.",
+                                Toast.LENGTH_LONG
+                            ).show()
+                        }
+                    }
+                    .setNegativeButton("Abbrechen") { _, _ ->
+                        awaitingUnknownSourcesPermissionForApkInstall = false
+                        pendingVerifiedUpdateApkFile = null
+                        activityScope.launch(Dispatchers.IO) {
+                            TeleportAppUpdater.cleanupStagedApks(applicationContext)
+                        }
+                    }
             }
-            .setNegativeButton("Abbrechen") { _, _ ->
-                awaitingUnknownSourcesPermissionForApkInstall = false
-                pendingVerifiedUpdateApkFile = null
-                activityScope.launch(Dispatchers.IO) {
-                    TeleportAppUpdater.cleanupStagedApks(applicationContext)
-                }
-            }
-            .show()
+        )
+        showStandardTvDialog(dialog, applyResponsiveWindow = false)
     }
 
     internal fun maybeHandleIncomingVipMagicLinkIntent(incomingIntent: Intent?): Boolean {
@@ -1180,7 +1271,7 @@ class MainActivity : Activity() {
                     lastErrorAllowAutoRetry = false
                     cancelScheduledAutoRetry()
                     if (errorOverlay.visibility == View.VISIBLE) {
-                        errorOverlay.visibility = View.GONE
+                        setNativeOverlayVisibility(errorOverlay, false)
                         updateStatusBarVisibility()
                         restoreFocusAfterNativeOverlay()
                     }
@@ -1386,8 +1477,8 @@ class MainActivity : Activity() {
         cancelScheduledAutoRetry()
         val targetOrigin = ServerConfigStore.extractOrigin(httpsUrl)
         configuredServerOrigin = targetOrigin
-        setupOverlay.visibility = View.GONE
-        errorOverlay.visibility = View.GONE
+        setNativeOverlayVisibility(setupOverlay, false)
+        setNativeOverlayVisibility(errorOverlay, false)
         webView.visibility = View.VISIBLE
         updateStatusBarVisibility()
         updateKeepScreenOnFlag()
@@ -1468,8 +1559,8 @@ class MainActivity : Activity() {
                 ?: TeleportOfflineShellManager.DEFAULT_OFFLINE_HTTPS_ORIGIN
         }
         val targetOrigin = configuredServerOrigin
-        setupOverlay.visibility = View.GONE
-        errorOverlay.visibility = View.GONE
+        setNativeOverlayVisibility(setupOverlay, false)
+        setNativeOverlayVisibility(errorOverlay, false)
         webView.visibility = View.VISIBLE
         updateStatusBarVisibility()
         updateKeepScreenOnFlag()
@@ -1506,8 +1597,7 @@ class MainActivity : Activity() {
         if (handleOnboardingTranslatedError(translated, preferredOrigin = configuredServerOrigin)) {
             return
         }
-        rememberFocusBeforeNativeOverlay()
-        val dialog = AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert).create()
+        val dialog = createStandardTvDialog()
         val scroll = ScrollView(this).apply { isFillViewport = true }
         val container = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -1573,11 +1663,8 @@ class MainActivity : Activity() {
         orderedButtons.add(closeBtn)
 
         chainVerticalFocusOrder(orderedButtons)
-        dialog.setOnDismissListener { restoreFocusAfterNativeOverlay() }
         dialog.setView(scroll)
-        dialog.show()
-        configureResponsiveDialogWindow(dialog)
-        orderedButtons.firstOrNull()?.requestFocus()
+        showStandardTvDialog(dialog, initialFocusView = orderedButtons.firstOrNull())
     }
 
     internal fun checkServerClockSkewAndNotify(forceResync: Boolean = false) {
@@ -1629,10 +1716,16 @@ class MainActivity : Activity() {
     internal fun showClockSkewWarningDialog(skewMinutes: Int, offsetMs: Long) {
         if (isFinishing || isDestroyed) return
         if (activeClockSkewDialog?.isShowing == true) return
-        rememberFocusBeforeNativeOverlay()
         val safeAbsMs = maxOf(abs(offsetMs), skewMinutes.coerceAtLeast(1).toLong() * 60_000L)
         val skewHuman = formatClockSkewHumanDe(safeAbsMs)
-        val dialog = AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert).create()
+        lateinit var dialog: AlertDialog
+        dialog = createStandardTvDialog(
+            onDismissExtra = {
+                if (activeClockSkewDialog === dialog) {
+                    activeClockSkewDialog = null
+                }
+            }
+        )
         val scroll = ScrollView(this).apply { isFillViewport = true }
         val container = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -1739,17 +1832,9 @@ class MainActivity : Activity() {
         orderedButtons.add(closeBtn)
 
         chainVerticalFocusOrder(orderedButtons)
-        dialog.setOnDismissListener {
-            if (activeClockSkewDialog === dialog) {
-                activeClockSkewDialog = null
-            }
-            restoreFocusAfterNativeOverlay()
-        }
         dialog.setView(scroll)
         activeClockSkewDialog = dialog
-        dialog.show()
-        configureResponsiveDialogWindow(dialog)
-        recheckBtn.requestFocus()
+        showStandardTvDialog(dialog, initialFocusView = recheckBtn)
     }
 
     internal fun isNativeRevocationCode(code: String?, deviceRevokedFlag: Boolean = false): Boolean {
@@ -1817,9 +1902,15 @@ class MainActivity : Activity() {
     internal fun showDeviceRevokedDialog(detail: String? = null) {
         if (isFinishing || isDestroyed) return
         if (activeDeviceRevokedDialog?.isShowing == true) return
-        rememberFocusBeforeNativeOverlay()
-        val dialog = AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert).create()
-        dialog.setCancelable(false)
+        lateinit var dialog: AlertDialog
+        dialog = createStandardTvDialog(
+            cancelable = false,
+            onDismissExtra = {
+                if (activeDeviceRevokedDialog === dialog) {
+                    activeDeviceRevokedDialog = null
+                }
+            }
+        )
         val scroll = ScrollView(this).apply { isFillViewport = true }
         val container = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -1874,25 +1965,23 @@ class MainActivity : Activity() {
         container.addView(closeBtn, btnLp(dp(8)))
 
         chainVerticalFocusOrder(listOf(pairBtn, closeBtn))
-        dialog.setOnDismissListener {
-            if (activeDeviceRevokedDialog === dialog) {
-                activeDeviceRevokedDialog = null
-            }
-            restoreFocusAfterNativeOverlay()
-        }
         dialog.setView(scroll)
         activeDeviceRevokedDialog = dialog
-        dialog.show()
-        configureResponsiveDialogWindow(dialog)
-        pairBtn.requestFocus()
+        showStandardTvDialog(dialog, initialFocusView = pairBtn)
     }
 
     internal fun showPendingKeyRotationDialog(missingKeyVersion: Int?) {
         if (isFinishing || isDestroyed) return
         if (activePendingKeyRotationDialog?.isShowing == true) return
-        rememberFocusBeforeNativeOverlay()
         val kvText = if (missingKeyVersion != null && missingKeyVersion > 0) "Key v$missingKeyVersion" else "neuen Key"
-        val dialog = AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert).create()
+        lateinit var dialog: AlertDialog
+        dialog = createStandardTvDialog(
+            onDismissExtra = {
+                if (activePendingKeyRotationDialog === dialog) {
+                    activePendingKeyRotationDialog = null
+                }
+            }
+        )
         val scroll = ScrollView(this).apply { isFillViewport = true }
         val container = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -1939,17 +2028,9 @@ class MainActivity : Activity() {
         container.addView(closeBtn, btnLp(dp(8)))
 
         chainVerticalFocusOrder(listOf(retryBtn, closeBtn))
-        dialog.setOnDismissListener {
-            if (activePendingKeyRotationDialog === dialog) {
-                activePendingKeyRotationDialog = null
-            }
-            restoreFocusAfterNativeOverlay()
-        }
         dialog.setView(scroll)
         activePendingKeyRotationDialog = dialog
-        dialog.show()
-        configureResponsiveDialogWindow(dialog)
-        retryBtn.requestFocus()
+        showStandardTvDialog(dialog, initialFocusView = retryBtn)
     }
 
     internal fun triggerFullCatalogRepairSync() {
@@ -2303,13 +2384,193 @@ class MainActivity : Activity() {
         return outer
     }
 
+    internal fun buildUpdateBanner(): LinearLayout {
+        val isTv = isTvPlatform()
+        val outer = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(Color.parseColor("#0D1B2E"))
+            visibility = View.GONE
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+        }
+
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(
+                dp(if (isTv) 16 else 10),
+                dp(if (isTv) 6 else 5),
+                dp(if (isTv) 16 else 10),
+                dp(if (isTv) 6 else 5)
+            )
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+        }
+
+        updateBannerText = TextView(this).apply {
+            text = "Update verfügbar"
+            setTextColor(Color.parseColor("#E0F2FE"))
+            textSize = if (isTv) 13.5f else 12.5f
+            typeface = Typeface.DEFAULT_BOLD
+            maxLines = 2
+            ellipsize = TextUtils.TruncateAt.END
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                rightMargin = dp(10)
+            }
+        }
+
+        fun createBannerActionButton(label: String, primary: Boolean, onClick: () -> Unit): Button {
+            val baseBg = GradientDrawable().apply {
+                setColor(Color.parseColor(if (primary) "#0284C7" else "#1E293B"))
+                cornerRadius = dp(999).toFloat()
+                setStroke(dp(1), Color.parseColor(if (primary) "#38BDF8" else "#475569"))
+            }
+            val focusBg = GradientDrawable().apply {
+                setColor(Color.parseColor(if (primary) "#0369A1" else "#334155"))
+                cornerRadius = dp(999).toFloat()
+                setStroke(dp(2), Color.parseColor("#7DD3FC"))
+            }
+            val states = StateListDrawable().apply {
+                addState(intArrayOf(android.R.attr.state_focused), focusBg)
+                addState(intArrayOf(android.R.attr.state_pressed), focusBg)
+                addState(intArrayOf(), baseBg)
+            }
+            return Button(this).apply {
+                id = View.generateViewId()
+                text = label
+                isAllCaps = false
+                setTextColor(Color.WHITE)
+                textSize = if (isTv) 13f else 12f
+                typeface = Typeface.DEFAULT_BOLD
+                background = states
+                minHeight = dp(if (isTv) 38 else 36)
+                minimumHeight = dp(if (isTv) 38 else 36)
+                minWidth = dp(44)
+                minimumWidth = dp(44)
+                setPadding(dp(if (isTv) 14 else 11), dp(4), dp(if (isTv) 14 else 11), dp(4))
+                isFocusable = true
+                isFocusableInTouchMode = false
+                setOnClickListener { onClick() }
+            }
+        }
+
+        updateBannerInstallBtn = createBannerActionButton("Jetzt installieren", primary = true) {
+            if (HouseholdProfileStore.getActiveProfile(this).isGuest) {
+                updateUpdateBannerVisibility()
+                return@createBannerActionButton
+            }
+            openNativeAppUpdateDialog()
+        }
+        updateBannerDismissBtn = createBannerActionButton("Später", primary = false) {
+            val info = pendingBannerUpdateInfo
+            dismissedUpdateBannerKey = info?.let { "${it.remoteVersionCode ?: -1}:${it.remoteVersionName}" }
+            updateUpdateBannerVisibility()
+            if (::webView.isInitialized && webView.visibility == View.VISIBLE && !isAnyNativeOverlayVisible()) {
+                webView.requestFocus()
+            }
+        }
+
+        row.addView(updateBannerText)
+        row.addView(
+            updateBannerInstallBtn,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { rightMargin = dp(8) }
+        )
+        row.addView(
+            updateBannerDismissBtn,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+        )
+        chainHorizontalFocusOrder(listOf(updateBannerInstallBtn, updateBannerDismissBtn))
+
+        val divider = View(this).apply {
+            setBackgroundColor(Color.parseColor("#1D4ED8"))
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(1))
+        }
+        outer.addView(row)
+        outer.addView(divider)
+        return outer
+    }
+
+    internal fun showApkUpdateBanner(info: TeleportAppUpdater.UpdateCheckInfo) {
+        if (isFinishing || isDestroyed || !::updateBannerContainer.isInitialized) return
+        pendingBannerUpdateInfo = info
+        val versionLabel = info.remoteVersionName.trim().ifEmpty { (info.remoteVersionCode ?: "").toString() }
+        updateBannerText.text = "Update v$versionLabel verfügbar"
+        updateUpdateBannerVisibility()
+    }
+
+    internal fun updateUpdateBannerVisibility() {
+        if (!::updateBannerContainer.isInitialized) return
+        val info = pendingBannerUpdateInfo
+        val isGuest = runCatching { HouseholdProfileStore.getActiveProfile(this).isGuest }.getOrDefault(false)
+        val hideForOverlay = customVideoView != null || isAnyNativeOverlayVisible()
+        val bannerKey = info?.let { "${it.remoteVersionCode ?: -1}:${it.remoteVersionName}" }
+        val shouldShow = info != null &&
+            info.configured &&
+            info.hasUpdate &&
+            !isGuest &&
+            !hideForOverlay &&
+            bannerKey != dismissedUpdateBannerKey
+        updateBannerContainer.visibility = if (shouldShow) View.VISIBLE else View.GONE
+        syncTopBarAndBannerFocusLinks()
+    }
+
+    internal fun syncTopBarAndBannerFocusLinks() {
+        val webId = if (::webView.isInitialized) webView.id else View.NO_ID
+        val bannerVisible = ::updateBannerContainer.isInitialized && updateBannerContainer.visibility == View.VISIBLE
+        val statusVisible = ::statusBarContainer.isInitialized && statusBarContainer.visibility == View.VISIBLE
+        val downFromStatusId = when {
+            bannerVisible && ::updateBannerInstallBtn.isInitialized -> updateBannerInstallBtn.id
+            else -> webId
+        }
+        if (::statusProfilePill.isInitialized) {
+            listOf(
+                statusProfilePill,
+                statusVipPill,
+                statusServerPill,
+                statusTdlibPill,
+                statusUploadPill,
+                statusMenuPill
+            ).forEach { pill ->
+                pill.nextFocusDownId = downFromStatusId
+                pill.nextFocusUpId = pill.id
+            }
+        }
+        if (::updateBannerInstallBtn.isInitialized && ::updateBannerDismissBtn.isInitialized) {
+            chainHorizontalFocusOrder(listOf(updateBannerInstallBtn, updateBannerDismissBtn))
+            val upFromBannerInstallId = if (statusVisible && ::statusProfilePill.isInitialized) {
+                statusProfilePill.id
+            } else {
+                updateBannerInstallBtn.id
+            }
+            val upFromBannerDismissId = if (statusVisible && ::statusMenuPill.isInitialized) {
+                statusMenuPill.id
+            } else {
+                updateBannerDismissBtn.id
+            }
+            updateBannerInstallBtn.nextFocusUpId = upFromBannerInstallId
+            updateBannerDismissBtn.nextFocusUpId = upFromBannerDismissId
+            updateBannerInstallBtn.nextFocusDownId = if (webId != View.NO_ID) webId else updateBannerInstallBtn.id
+            updateBannerDismissBtn.nextFocusDownId = if (webId != View.NO_ID) webId else updateBannerDismissBtn.id
+        }
+    }
+
     internal fun chainVerticalFocusOrder(views: List<View>) {
         val visible = views.filter { it.visibility == View.VISIBLE }
         if (visible.isEmpty()) return
         visible.forEach { if (it.id == View.NO_ID) it.id = View.generateViewId() }
         for (i in visible.indices) {
-            visible[i].nextFocusUpId = if (i > 0) visible[i - 1].id else View.NO_ID
-            visible[i].nextFocusDownId = if (i < visible.lastIndex) visible[i + 1].id else View.NO_ID
+            visible[i].nextFocusUpId = if (i > 0) visible[i - 1].id else visible[i].id
+            visible[i].nextFocusDownId = if (i < visible.lastIndex) visible[i + 1].id else visible[i].id
         }
     }
 
@@ -2318,8 +2579,8 @@ class MainActivity : Activity() {
         if (visible.isEmpty()) return
         visible.forEach { if (it.id == View.NO_ID) it.id = View.generateViewId() }
         for (i in visible.indices) {
-            visible[i].nextFocusLeftId = if (i > 0) visible[i - 1].id else View.NO_ID
-            visible[i].nextFocusRightId = if (i < visible.lastIndex) visible[i + 1].id else View.NO_ID
+            visible[i].nextFocusLeftId = if (i > 0) visible[i - 1].id else visible[i].id
+            visible[i].nextFocusRightId = if (i < visible.lastIndex) visible[i + 1].id else visible[i].id
         }
     }
 
@@ -2430,6 +2691,7 @@ class MainActivity : Activity() {
                 (::errorOverlay.isInitialized && errorOverlay.visibility == View.VISIBLE) ||
                 (::pairingOverlay.isInitialized && pairingOverlay.visibility == View.VISIBLE)
         statusBarContainer.visibility = if (hideForOverlay) View.GONE else View.VISIBLE
+        updateUpdateBannerVisibility()
     }
 
     @Deprecated("Deprecated in Java")
@@ -3051,6 +3313,71 @@ class MainActivity : Activity() {
         return (value * resources.displayMetrics.density).toInt()
     }
 
+    private fun getCenteredAxisValue(event: MotionEvent, axis: Int): Float {
+        val value = event.getAxisValue(axis)
+        val range = event.device?.getMotionRange(axis, event.source) ?: return value
+        return if (abs(value) > range.flat) value else 0f
+    }
+
+    private fun stopGamepadDirectionRepeat() {
+        activeGamepadDirectionKey = KeyEvent.KEYCODE_UNKNOWN
+        gamepadDirectionRepeatRunnable?.let { mainHandler.removeCallbacks(it) }
+        gamepadDirectionRepeatRunnable = null
+    }
+
+    private fun dispatchSyntheticDpadKey(keyCode: Int) {
+        if (isFinishing || isDestroyed) return
+        val now = android.os.SystemClock.uptimeMillis()
+        dispatchKeyEvent(KeyEvent(now, now, KeyEvent.ACTION_DOWN, keyCode, 0))
+        dispatchKeyEvent(KeyEvent(now, now, KeyEvent.ACTION_UP, keyCode, 0))
+    }
+
+    private fun scheduleGamepadDirectionRepeat(keyCode: Int, delayMs: Long) {
+        gamepadDirectionRepeatRunnable?.let { mainHandler.removeCallbacks(it) }
+        val r = Runnable {
+            if (isFinishing || isDestroyed || activeGamepadDirectionKey != keyCode) {
+                return@Runnable
+            }
+            dispatchSyntheticDpadKey(keyCode)
+            scheduleGamepadDirectionRepeat(keyCode, GAMEPAD_AXIS_REPEAT_INTERVAL_MS)
+        }
+        gamepadDirectionRepeatRunnable = r
+        mainHandler.postDelayed(r, delayMs)
+    }
+
+    override fun onGenericMotionEvent(event: MotionEvent): Boolean {
+        if (event.action == MotionEvent.ACTION_MOVE &&
+            (event.isFromSource(InputDevice.SOURCE_JOYSTICK) ||
+                event.isFromSource(InputDevice.SOURCE_GAMEPAD) ||
+                event.isFromSource(InputDevice.SOURCE_DPAD))
+        ) {
+            val axisX = getCenteredAxisValue(event, MotionEvent.AXIS_X)
+            val axisY = getCenteredAxisValue(event, MotionEvent.AXIS_Y)
+            val hatX = event.getAxisValue(MotionEvent.AXIS_HAT_X)
+            val hatY = event.getAxisValue(MotionEvent.AXIS_HAT_Y)
+            val dirKey = resolveGamepadDirectionKey(axisX, axisY, hatX, hatY)
+            if (dirKey != KeyEvent.KEYCODE_UNKNOWN) {
+                if (dirKey != activeGamepadDirectionKey) {
+                    activeGamepadDirectionKey = dirKey
+                    dispatchSyntheticDpadKey(dirKey)
+                    scheduleGamepadDirectionRepeat(dirKey, GAMEPAD_AXIS_REPEAT_INITIAL_MS)
+                }
+                return true
+            } else if (activeGamepadDirectionKey != KeyEvent.KEYCODE_UNKNOWN) {
+                stopGamepadDirectionRepeat()
+                return true
+            }
+        }
+        return super.onGenericMotionEvent(event)
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (!hasFocus) {
+            stopGamepadDirectionRepeat()
+        }
+    }
+
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
         val code = event.keyCode
         val isBackHardwareKey =
@@ -3072,9 +3399,53 @@ class MainActivity : Activity() {
             }
         }
 
+        if (code == KeyEvent.KEYCODE_BUTTON_A) {
+            val focused = currentFocus
+            val webViewFocused = !anyNativeOverlayOpen &&
+                ::webView.isInitialized &&
+                (focused == null || focused === webView)
+            if (event.action == KeyEvent.ACTION_DOWN) {
+                if (event.repeatCount == 0) {
+                    if (webViewFocused) {
+                        dispatchJsMediaKey("Enter")
+                    } else if (focused != null && focused.isClickable) {
+                        focused.performClick()
+                    } else {
+                        val centerDown = KeyEvent(
+                            event.downTime,
+                            event.eventTime,
+                            KeyEvent.ACTION_DOWN,
+                            KeyEvent.KEYCODE_DPAD_CENTER,
+                            0
+                        )
+                        super.dispatchKeyEvent(centerDown)
+                    }
+                }
+                return true
+            }
+            if (event.action == KeyEvent.ACTION_UP) {
+                if (!webViewFocused && (focused == null || !focused.isClickable)) {
+                    val centerUp = KeyEvent(
+                        event.downTime,
+                        event.eventTime,
+                        KeyEvent.ACTION_UP,
+                        KeyEvent.KEYCODE_DPAD_CENTER,
+                        0
+                    )
+                    super.dispatchKeyEvent(centerUp)
+                }
+                return true
+            }
+        }
+
         if (event.action == KeyEvent.ACTION_UP) {
             if (!anyNativeOverlayOpen && (
                 code == KeyEvent.KEYCODE_MENU ||
+                code == KeyEvent.KEYCODE_BUTTON_START ||
+                code == KeyEvent.KEYCODE_BUTTON_X ||
+                code == KeyEvent.KEYCODE_BUTTON_Y ||
+                code == KeyEvent.KEYCODE_BUTTON_L1 ||
+                code == KeyEvent.KEYCODE_BUTTON_R1 ||
                 code == KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE ||
                 code == KeyEvent.KEYCODE_MEDIA_PLAY ||
                 code == KeyEvent.KEYCODE_MEDIA_PAUSE ||
@@ -3095,7 +3466,7 @@ class MainActivity : Activity() {
             return super.dispatchKeyEvent(event)
         }
         if (event.action == KeyEvent.ACTION_DOWN) {
-            if (code == KeyEvent.KEYCODE_MENU && !anyNativeOverlayOpen) {
+            if ((code == KeyEvent.KEYCODE_MENU || code == KeyEvent.KEYCODE_BUTTON_START) && !anyNativeOverlayOpen) {
                 if (event.repeatCount > 0) return true
                 if (HouseholdProfileStore.getActiveProfile(this).isGuest) {
                     Toast.makeText(this, "Gast-Profil: Menü gesperrt.", Toast.LENGTH_SHORT).show()
@@ -3106,6 +3477,22 @@ class MainActivity : Activity() {
             }
             if (!anyNativeOverlayOpen) {
                 when (code) {
+                    KeyEvent.KEYCODE_BUTTON_X -> {
+                        if (event.repeatCount == 0) dispatchJsMediaKey("Bookmark")
+                        return true
+                    }
+                    KeyEvent.KEYCODE_BUTTON_Y -> {
+                        if (event.repeatCount == 0) dispatchJsMediaKey("BrowserSearch")
+                        return true
+                    }
+                    KeyEvent.KEYCODE_BUTTON_L1 -> {
+                        dispatchJsMediaKey("ChannelUp")
+                        return true
+                    }
+                    KeyEvent.KEYCODE_BUTTON_R1 -> {
+                        dispatchJsMediaKey("ChannelDown")
+                        return true
+                    }
                     KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE -> {
                         if (event.repeatCount == 0) dispatchJsMediaKey("MediaPlayPause")
                         return true
@@ -3201,7 +3588,7 @@ class MainActivity : Activity() {
                 initialSyncJob?.cancel()
                 initialSyncJob = null
                 setupOverlay.removeAllViews()
-                setupOverlay.visibility = View.GONE
+                setNativeOverlayVisibility(setupOverlay, false)
                 updateKeepScreenOnFlag()
                 updateStatusBarVisibility()
                 triggerBackgroundCatalogDeltaSync(showFeedbackOnError = false)
@@ -3210,7 +3597,7 @@ class MainActivity : Activity() {
             }
             if (configuredServerOrigin != null) {
                 stopLanQrSetupServer()
-                setupOverlay.visibility = View.GONE
+                setNativeOverlayVisibility(setupOverlay, false)
                 updateStatusBarVisibility()
                 restoreFocusAfterNativeOverlay()
                 return
@@ -3262,6 +3649,7 @@ class MainActivity : Activity() {
 
     override fun onPause() {
         super.onPause()
+        stopGamepadDirectionRepeat()
         unregisterShakeDetector()
         cancelScheduledAutoRetry()
         if (::webView.isInitialized) {
@@ -3409,11 +3797,7 @@ class MainActivity : Activity() {
                         lastSilentApkUpdateCheckAtMs = System.currentTimeMillis()
                     }
                     if (info != null && info.configured && info.hasUpdate && isActivityForeground && !isFinishing && !isDestroyed) {
-                        Toast.makeText(
-                            this@MainActivity,
-                            "Update verfügbar: TelePort v${info.remoteVersionName} — in Einstellungen → App-Update installieren.",
-                            Toast.LENGTH_LONG
-                        ).show()
+                        showApkUpdateBanner(info)
                     }
                 }
             }
@@ -3467,6 +3851,7 @@ class MainActivity : Activity() {
     }
 
     override fun onDestroy() {
+        stopGamepadDirectionRepeat()
         unregisterShakeDetector()
         cancelScheduledAutoRetry()
         shellLoadJob?.cancel()

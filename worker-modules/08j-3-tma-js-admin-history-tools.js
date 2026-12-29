@@ -3238,7 +3238,7 @@
                       ) : '') +
                     '</div>' +
                     (_tpV1ModalState.exportedRecoveryCode ? (
-                      '<textarea id="tpV1ExportedRecoveryOut" readonly autocomplete="off" spellcheck="false" class="tma-input" style="width:100%;height:74px;font-family:monospace;font-size:11px;padding:8px" onclick="this.select()">' + esc(_tpV1ModalState.exportedRecoveryCode) + '</textarea>'
+                      '<textarea id="tpV1ExportedRecoveryOut" readonly autocomplete="off" spellcheck="false" class="tma-input" style="width:100%;height:74px;font-family:monospace;font-size:11px;padding:8px" onclick="this.select()" onkeydown="handleTpV1RecoveryOutKeyDownClient(event,this)">' + esc(_tpV1ModalState.exportedRecoveryCode) + '</textarea>'
                     ) : '') +
                   '</div>' +
                 '</details>' +
@@ -3282,6 +3282,28 @@
         }
       }
 
+      function handleTpV1RecoveryOutKeyDownClient(ev, el) {
+        if (!ev || !el) return;
+        const isUp = ev.key === "ArrowUp" || ev.key === "Up" || ev.keyCode === 38 || ev.keyCode === 19;
+        const isDown = ev.key === "ArrowDown" || ev.key === "Down" || ev.keyCode === 40 || ev.keyCode === 20;
+        if (!isUp && !isDown) return;
+        const val = String(el.value || "");
+        const selStart = typeof el.selectionStart === "number" ? el.selectionStart : 0;
+        const selEnd = typeof el.selectionEnd === "number" ? el.selectionEnd : val.length;
+        const allSelected = selStart === 0 && selEnd >= val.length;
+        const atTop = el.scrollTop <= 1 && (allSelected || selStart === 0 || !val.slice(0, selStart).includes("\\n"));
+        const atBottom = (el.scrollTop + el.clientHeight >= el.scrollHeight - 2) && (allSelected || selEnd >= val.length || !val.slice(selEnd).includes("\\n"));
+        if ((isUp && atTop) || (isDown && atBottom)) {
+          ev.preventDefault();
+          ev.stopPropagation();
+          if (typeof setSpatialFocus === "function") setSpatialFocus(el, false);
+          el.blur();
+          if (typeof moveSpatialFocus === "function") {
+            moveSpatialFocus(isUp ? "up" : "down", false, Boolean(ev.repeat));
+          }
+        }
+      }
+
       if (typeof window !== "undefined") {
         window.openTeleportV1KeyringModalClient = openTeleportV1KeyringModalClient;
         window.switchTpV1KeyringTabClient = switchTpV1KeyringTabClient;
@@ -3298,6 +3320,7 @@
         window.toggleTpV1PassFieldMaskClient = toggleTpV1PassFieldMaskClient;
         window.onTpV1RecoveryPassInputClient = onTpV1RecoveryPassInputClient;
         window.downloadTpV1RecoveryFileClient = downloadTpV1RecoveryFileClient;
+        window.handleTpV1RecoveryOutKeyDownClient = handleTpV1RecoveryOutKeyDownClient;
         window.onTpV1SmartKeyInputChangeClient = onTpV1SmartKeyInputChangeClient;
         window.pasteTpV1SmartKeyClient = pasteTpV1SmartKeyClient;
         window.importTpV1SmartKeyClient = importTpV1SmartKeyClient;

@@ -184,7 +184,7 @@ internal fun MainActivity.hidePairingOverlay() {
     pairingPollJob = null
     if (isPairingOverlayInitialized()) {
         pairingOverlay.removeAllViews()
-        pairingOverlay.visibility = View.GONE
+        setNativeOverlayVisibility(pairingOverlay, false)
     }
     updateSensitiveOverlayFlagSecure()
     updateKeepScreenOnFlag()
@@ -250,8 +250,10 @@ internal fun MainActivity.showTofuAdminKeyMismatchDialog(
     onResetCompleted: (() -> Unit)? = null
 ) {
     if (isFinishing || isDestroyed) return
-    rememberFocusBeforeNativeOverlay()
-    val dialog = AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert).create()
+    var suppressFocusRestoreOnDismiss = false
+    val dialog = createStandardTvDialog(
+        shouldRestoreFocusOnDismiss = { !suppressFocusRestoreOnDismiss }
+    )
     val isTv = isTvPlatform()
     val scroll = ScrollView(this).apply { isFillViewport = true }
     val container = LinearLayout(this).apply {
@@ -335,7 +337,6 @@ internal fun MainActivity.showTofuAdminKeyMismatchDialog(
         setPadding(0, 0, 0, dp(10))
     }
 
-    var suppressFocusRestoreOnDismiss = false
     val step2ConfirmBtn = createCinemaButton("Ja, TOFU-Pin endgültig zurücksetzen (Schritt 2/2)", primary = true) {
         // Executed inside click below after disabling button
     }
@@ -407,21 +408,16 @@ internal fun MainActivity.showTofuAdminKeyMismatchDialog(
     container.addView(step1Box)
     container.addView(step2Box)
 
-    dialog.setOnDismissListener {
-        if (!suppressFocusRestoreOnDismiss) {
-            restoreFocusAfterNativeOverlay()
-        }
-    }
     dialog.setView(scroll)
-    dialog.show()
-    configureResponsiveDialogWindow(dialog)
-    step1CancelBtn.requestFocus()
+    showStandardTvDialog(dialog, initialFocusView = step1CancelBtn)
 }
 
 internal fun MainActivity.showBootstrapAlreadyCompletedDialog(preferredOrigin: String? = null) {
     if (isFinishing || isDestroyed) return
-    rememberFocusBeforeNativeOverlay()
-    val dialog = AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert).create()
+    var suppressFocusRestoreOnDismiss = false
+    val dialog = createStandardTvDialog(
+        shouldRestoreFocusOnDismiss = { !suppressFocusRestoreOnDismiss }
+    )
     val isTv = isTvPlatform()
     val scroll = ScrollView(this).apply { isFillViewport = true }
     val container = LinearLayout(this).apply {
@@ -457,7 +453,6 @@ internal fun MainActivity.showBootstrapAlreadyCompletedDialog(preferredOrigin: S
         setPadding(0, dp(10), 0, dp(14))
     }
 
-    var suppressFocusRestoreOnDismiss = false
     val pairBtn = createCinemaButton("Per QR-/SAS-Code mit Hauptgerät koppeln", primary = true) {
         suppressFocusRestoreOnDismiss = true
         dialog.dismiss()
@@ -482,21 +477,16 @@ internal fun MainActivity.showBootstrapAlreadyCompletedDialog(preferredOrigin: S
     container.addView(setupBtn, btnLp(dp(8)))
     container.addView(closeBtn, btnLp(dp(8)))
 
-    dialog.setOnDismissListener {
-        if (!suppressFocusRestoreOnDismiss) {
-            restoreFocusAfterNativeOverlay()
-        }
-    }
     dialog.setView(scroll)
-    dialog.show()
-    configureResponsiveDialogWindow(dialog)
-    pairBtn.requestFocus()
+    showStandardTvDialog(dialog, initialFocusView = pairBtn)
 }
 
 internal fun MainActivity.showD1WriteLimitExceededDialog() {
     if (isFinishing || isDestroyed) return
-    rememberFocusBeforeNativeOverlay()
-    val dialog = AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert).create()
+    var suppressFocusRestoreOnDismiss = false
+    val dialog = createStandardTvDialog(
+        shouldRestoreFocusOnDismiss = { !suppressFocusRestoreOnDismiss }
+    )
     val isTv = isTvPlatform()
     val scroll = ScrollView(this).apply { isFillViewport = true }
     val container = LinearLayout(this).apply {
@@ -531,7 +521,6 @@ internal fun MainActivity.showD1WriteLimitExceededDialog() {
         setPadding(0, dp(10), 0, dp(14))
     }
 
-    var suppressFocusRestoreOnDismiss = false
     val offlineBtn = createCinemaButton("Lokale Offline-Bibliothek nutzen", primary = true) {
         dialog.dismiss()
         hidePairingOverlay()
@@ -553,15 +542,8 @@ internal fun MainActivity.showD1WriteLimitExceededDialog() {
     container.addView(statusBtn, btnLp(dp(8)))
     container.addView(closeBtn, btnLp(dp(8)))
 
-    dialog.setOnDismissListener {
-        if (!suppressFocusRestoreOnDismiss) {
-            restoreFocusAfterNativeOverlay()
-        }
-    }
     dialog.setView(scroll)
-    dialog.show()
-    configureResponsiveDialogWindow(dialog)
-    offlineBtn.requestFocus()
+    showStandardTvDialog(dialog, initialFocusView = offlineBtn)
 }
 
 /**
@@ -595,9 +577,9 @@ internal fun MainActivity.showNativeSasPairingOverlay(
 
     rememberFocusBeforeNativeOverlay()
     pairingPollJob?.cancel()
-    setupOverlay.visibility = View.GONE
+    setNativeOverlayVisibility(setupOverlay, false)
     pairingOverlay.removeAllViews()
-    pairingOverlay.visibility = View.VISIBLE
+    setNativeOverlayVisibility(pairingOverlay, true)
     updateSensitiveOverlayFlagSecure()
     updateKeepScreenOnFlag()
     updateStatusBarVisibility()
@@ -804,9 +786,10 @@ internal fun MainActivity.showNativeSasPairingOverlay(
             val extraButtons = listOf(pairingBotStartBtn, pairingOfflineBtn, pairingByoBtn)
             chainVerticalFocusOrder(extraButtons + listOf(refreshCodeBtn))
             val lastVisibleExtra = extraButtons.lastOrNull { it.visibility == View.VISIBLE }
-            val upId = lastVisibleExtra?.id ?: View.NO_ID
-            backToStep1Btn.nextFocusUpId = upId
-            skipOrCloseBtn.nextFocusUpId = upId
+            backToStep1Btn.nextFocusUpId = lastVisibleExtra?.id ?: backToStep1Btn.id
+            skipOrCloseBtn.nextFocusUpId = lastVisibleExtra?.id ?: skipOrCloseBtn.id
+            backToStep1Btn.nextFocusDownId = backToStep1Btn.id
+            skipOrCloseBtn.nextFocusDownId = skipOrCloseBtn.id
         } else {
             val order = buildList {
                 add(pairingBotStartBtn)
@@ -951,20 +934,22 @@ internal fun MainActivity.showNativeSasPairingOverlay(
  * - Bottom: Single calm sentence + D-Pad focusable controls (TV stays strictly Leaf `0x01`, NEVER stores `user_psk`).
  */
 internal fun MainActivity.showConfirmReplaceExistingBrAccountDialog(onConfirm: () -> Unit) {
-    val dialog = AlertDialog.Builder(this)
-        .setTitle("Bestehendes Konto ersetzen?")
-        .setMessage(
-            "Auf diesem Gerät ist bereits ein aktives TelePort-Konto ohne Telegram eingerichtet. " +
-                "Wenn du fortfährst, wird die Geräte-Identität erneuert und der bisherige lokale Zugang auf diesem Gerät überschrieben."
-        )
-        .setCancelable(true)
-        .setPositiveButton("Bestehendes Konto ersetzen") { _, _ ->
-            onConfirm()
+    val dialog = createStandardTvDialog(
+        flagSecure = true,
+        configureBuilder = { builder ->
+            builder
+                .setTitle("Bestehendes Konto ersetzen?")
+                .setMessage(
+                    "Auf diesem Gerät ist bereits ein aktives TelePort-Konto ohne Telegram eingerichtet. " +
+                        "Wenn du fortfährst, wird die Geräte-Identität erneuert und der bisherige lokale Zugang auf diesem Gerät überschrieben."
+                )
+                .setPositiveButton("Bestehendes Konto ersetzen") { _, _ ->
+                    onConfirm()
+                }
+                .setNegativeButton("Abbrechen", null)
         }
-        .setNegativeButton("Abbrechen", null)
-        .create()
-    dialog.window?.addFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE)
-    dialog.show()
+    )
+    showStandardTvDialog(dialog, flagSecure = true, applyResponsiveWindow = false)
 }
 
 internal fun MainActivity.showNativeTvLivePairingOverlay(
@@ -975,9 +960,9 @@ internal fun MainActivity.showNativeTvLivePairingOverlay(
 ) {
     rememberFocusBeforeNativeOverlay()
     pairingPollJob?.cancel()
-    setupOverlay.visibility = View.GONE
+    setNativeOverlayVisibility(setupOverlay, false)
     pairingOverlay.removeAllViews()
-    pairingOverlay.visibility = View.VISIBLE
+    setNativeOverlayVisibility(pairingOverlay, true)
     updateSensitiveOverlayFlagSecure()
     updateKeepScreenOnFlag()
     updateStatusBarVisibility()
@@ -1118,26 +1103,12 @@ internal fun MainActivity.showNativeTvLivePairingOverlay(
     }
 
     val btnRow = LinearLayout(this).apply {
-        orientation = if (isTv) LinearLayout.HORIZONTAL else LinearLayout.VERTICAL
+        orientation = LinearLayout.VERTICAL
         gravity = Gravity.CENTER
-    }
-    val btnLp = {
-        if (isTv) {
-            LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply {
-                leftMargin = dp(8)
-                rightMargin = dp(8)
-            }
-        } else {
-            LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply {
-                topMargin = dp(8)
-            }
-        }
+        layoutParams = LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT
+        )
     }
 
     val refreshCodeBtn = createCinemaButton("Neuen Code erzeugen", primary = true) {
@@ -1164,11 +1135,51 @@ internal fun MainActivity.showNativeTvLivePairingOverlay(
 
     val tvButtons = listOf(refreshCodeBtn, phoneQrFallbackBtn, serverStepBtn, cancelBtn)
     if (isTv) {
-        chainHorizontalFocusOrder(tvButtons)
+        val gridCellLp = { rightGapPx: Int ->
+            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                rightMargin = rightGapPx
+            }
+        }
+        val topGridRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+            addView(refreshCodeBtn, gridCellLp(dp(10)))
+            addView(phoneQrFallbackBtn, gridCellLp(0))
+        }
+        val bottomGridRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                topMargin = dp(10)
+            }
+            addView(serverStepBtn, gridCellLp(dp(10)))
+            addView(cancelBtn, gridCellLp(0))
+        }
+        btnRow.addView(topGridRow)
+        btnRow.addView(bottomGridRow)
+        chainHorizontalFocusOrder(listOf(refreshCodeBtn, phoneQrFallbackBtn))
+        chainHorizontalFocusOrder(listOf(serverStepBtn, cancelBtn))
+        chainVerticalFocusOrder(listOf(refreshCodeBtn, serverStepBtn))
+        chainVerticalFocusOrder(listOf(phoneQrFallbackBtn, cancelBtn))
     } else {
+        val mobileBtnLp = {
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                topMargin = dp(8)
+            }
+        }
         chainVerticalFocusOrder(tvButtons)
+        tvButtons.forEach { btnRow.addView(it, mobileBtnLp()) }
     }
-    tvButtons.forEach { btnRow.addView(it, btnLp()) }
 
     card.addView(threeStepHeader)
     card.addView(vipBadgeHeader)
@@ -1403,17 +1414,19 @@ internal fun MainActivity.showMagicLinkWelcomeConfirmDialog(magic: TeleportCrypt
         }
     }
 
-    val dialog = AlertDialog.Builder(this)
-        .setTitle(titleText)
-        .setMessage(messageText)
-        .setCancelable(true)
-        .setPositiveButton("Mein VIP-Kino jetzt starten") { _, _ ->
-            startMagicRedeem(allowReplaceExistingAccount = false)
+    val dialog = createStandardTvDialog(
+        flagSecure = true,
+        configureBuilder = { builder ->
+            builder
+                .setTitle(titleText)
+                .setMessage(messageText)
+                .setPositiveButton("Mein VIP-Kino jetzt starten") { _, _ ->
+                    startMagicRedeem(allowReplaceExistingAccount = false)
+                }
+                .setNegativeButton("Abbrechen", null)
         }
-        .setNegativeButton("Abbrechen", null)
-        .create()
-    dialog.window?.addFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE)
-    dialog.show()
+    )
+    showStandardTvDialog(dialog, flagSecure = true, applyResponsiveWindow = false)
 }
 
 /**
@@ -1557,24 +1570,30 @@ internal fun MainActivity.showNativeInviteCodeDialog(preferredOrigin: String? = 
         }
     }
 
-    val dialog = AlertDialog.Builder(this)
-        .setTitle("★ VIP-Zugang aktivieren")
-        .setMessage("Füge deinen persönlichen ★ VIP-Einladungslink, deinen Zugangscode oder deine VIP-Clubkarte ein. Das Format wird automatisch erkannt und sicher im geschützten Gerätespeicher abgelegt.")
-        .setView(container)
-        .setPositiveButton("Mein VIP-Kino jetzt starten") { _, _ ->
-            val rawCode = input.text?.toString()?.trim().orEmpty()
-            input.text?.clear()
-            if (rawCode.isBlank()) {
-                Toast.makeText(this, "Bitte einen gültigen Einladungslink oder Zugangscode einfügen.", Toast.LENGTH_SHORT).show()
-                return@setPositiveButton
-            }
-            startSmartCodeRedeem(rawCode, allowReplaceExistingAccount = false)
+    val dialog = createStandardTvDialog(
+        flagSecure = true,
+        configureBuilder = { builder ->
+            builder
+                .setTitle("★ VIP-Zugang aktivieren")
+                .setMessage("Füge deinen persönlichen ★ VIP-Einladungslink, deinen Zugangscode oder deine VIP-Clubkarte ein. Das Format wird automatisch erkannt und sicher im geschützten Gerätespeicher abgelegt.")
+                .setView(container)
+                .setPositiveButton("Mein VIP-Kino jetzt starten") { _, _ ->
+                    hideSoftKeyboardFromView(input)
+                    val rawCode = input.text?.toString()?.trim().orEmpty()
+                    input.text?.clear()
+                    if (rawCode.isBlank()) {
+                        Toast.makeText(this, "Bitte einen gültigen Einladungslink oder Zugangscode einfügen.", Toast.LENGTH_SHORT).show()
+                        return@setPositiveButton
+                    }
+                    startSmartCodeRedeem(rawCode, allowReplaceExistingAccount = false)
+                }
+                .setNeutralButton("Aus Zwischenablage", null)
+                .setNegativeButton("Abbrechen") { _, _ ->
+                    hideSoftKeyboardFromView(input)
+                    input.text?.clear()
+                }
         }
-        .setNeutralButton("Aus Zwischenablage", null)
-        .setNegativeButton("Abbrechen") { _, _ ->
-            input.text?.clear()
-        }
-        .create()
+    )
     dialog.setOnShowListener {
         dialog.getButton(AlertDialog.BUTTON_NEUTRAL)?.setOnClickListener {
             val cm = getSystemService(android.content.Context.CLIPBOARD_SERVICE) as? android.content.ClipboardManager
@@ -1588,8 +1607,7 @@ internal fun MainActivity.showNativeInviteCodeDialog(preferredOrigin: String? = 
             }
         }
     }
-    dialog.window?.addFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE)
-    dialog.show()
+    showStandardTvDialog(dialog, flagSecure = true, applyResponsiveWindow = false)
 }
 
 /**
@@ -1656,50 +1674,68 @@ internal fun MainActivity.showNativeApprovePairingDialog(
                 setSelection(prefill.length)
             }
         }
-        val dialog = AlertDialog.Builder(this@showNativeApprovePairingDialog)
-            .setTitle("TV / 2. Gerät freigeben (V1.4)")
-            .setMessage("Füge den vollständigen Kopplungs-Link (#c=…&p=…) vom 2. Gerät ein. Dein Handy prüft zuerst die Ed25519-Gerätesignatur (TP_ENC_BIND) und zeigt den 5-stelligen SAS-Code.")
-            .setView(input)
-            .setPositiveButton("Link prüfen & SAS anzeigen") { _, _ ->
-                val rawLink = input.text?.toString()?.trim().orEmpty()
-                input.text?.clear()
-                if (rawLink.isBlank()) {
-                    Toast.makeText(this@showNativeApprovePairingDialog, "Bitte den vollständigen Kopplungs-Link einfügen.", Toast.LENGTH_SHORT).show()
-                    return@setPositiveButton
+        var advancingToSasDialog = false
+        val dialog = createStandardTvDialog(
+            flagSecure = true,
+            rememberFocus = false,
+            onDismissExtra = {
+                if (!advancingToSasDialog) {
+                    restoreFocusAfterNativeOverlay()
                 }
-                val pairPskSecret = try {
-                    authClient.extractPairPskSecretFromQrUri(rawLink)
-                } catch (err: Exception) {
-                    Toast.makeText(
-                        this@showNativeApprovePairingDialog,
-                        err.message ?: "Kopplungs-Link ungültig (pair_psk im #fragment fehlt).",
-                        Toast.LENGTH_LONG
-                    ).show()
-                    return@setPositiveButton
-                }
-                val secretClosed = java.util.concurrent.atomic.AtomicBoolean(false)
-                val closeSecretOnce = {
-                    if (secretClosed.compareAndSet(false, true)) {
-                        pairPskSecret.close()
-                    }
-                }
-                activityScope.launch {
-                    try {
-                        val lookup = authClient.lookupPairingSessionFromQr(
-                            qrUriString = rawLink,
-                            serverUrl = origin
-                        )
-                        if (isFinishing || isDestroyed) {
-                            closeSecretOnce()
-                            return@launch
+            },
+            configureBuilder = { builder ->
+                builder
+                    .setTitle("TV / 2. Gerät freigeben (V1.4)")
+                    .setMessage("Füge den vollständigen Kopplungs-Link (#c=…&p=…) vom 2. Gerät ein. Dein Handy prüft zuerst die Ed25519-Gerätesignatur (TP_ENC_BIND) und zeigt den 5-stelligen SAS-Code.")
+                    .setView(input)
+                    .setPositiveButton("Link prüfen & SAS anzeigen") { _, _ ->
+                        hideSoftKeyboardFromView(input)
+                        val rawLink = input.text?.toString()?.trim().orEmpty()
+                        input.text?.clear()
+                        if (rawLink.isBlank()) {
+                            Toast.makeText(this@showNativeApprovePairingDialog, "Bitte den vollständigen Kopplungs-Link einfügen.", Toast.LENGTH_SHORT).show()
+                            return@setPositiveButton
                         }
-                        val spacedSas = MainActivity.formatSasCodeForDisplay(lookup.sasCode)
-                        val commitStarted = java.util.concurrent.atomic.AtomicBoolean(false)
+                        val pairPskSecret = try {
+                            authClient.extractPairPskSecretFromQrUri(rawLink)
+                        } catch (err: Exception) {
+                            Toast.makeText(
+                                this@showNativeApprovePairingDialog,
+                                err.message ?: "Kopplungs-Link ungültig (pair_psk im #fragment fehlt).",
+                                Toast.LENGTH_LONG
+                            ).show()
+                            return@setPositiveButton
+                        }
+                        advancingToSasDialog = true
+                        val secretClosed = java.util.concurrent.atomic.AtomicBoolean(false)
+                        val closeSecretOnce = {
+                            if (secretClosed.compareAndSet(false, true)) {
+                                pairPskSecret.close()
+                            }
+                        }
+                        activityScope.launch {
+                            try {
+                                val lookup = authClient.lookupPairingSessionFromQr(
+                                    qrUriString = rawLink,
+                                    serverUrl = origin
+                                )
+                                if (isFinishing || isDestroyed) {
+                                    closeSecretOnce()
+                                    return@launch
+                                }
+                                val spacedSas = MainActivity.formatSasCodeForDisplay(lookup.sasCode)
+                                val commitStarted = java.util.concurrent.atomic.AtomicBoolean(false)
 
-                        val sasDialog = AlertDialog.Builder(
-                            this@showNativeApprovePairingDialog,
-                            android.R.style.Theme_DeviceDefault_Dialog_Alert
-                        ).create()
+                                val sasDialog = createStandardTvDialog(
+                                    flagSecure = true,
+                                    rememberFocus = false,
+                                    onDismissExtra = {
+                                        if (!commitStarted.get()) {
+                                            closeSecretOnce()
+                                        }
+                                        restoreFocusAfterNativeOverlay()
+                                    }
+                                )
                         val sasScroll = ScrollView(this@showNativeApprovePairingDialog).apply { isFillViewport = true }
                         val sasContainer = LinearLayout(this@showNativeApprovePairingDialog).apply {
                             orientation = LinearLayout.VERTICAL
@@ -1843,17 +1879,8 @@ internal fun MainActivity.showNativeApprovePairingDialog(
                         }
                         chainVerticalFocusOrder(focusOrder)
 
-                        sasDialog.setOnDismissListener {
-                            if (!commitStarted.get()) {
-                                closeSecretOnce()
-                            }
-                            restoreFocusAfterNativeOverlay()
-                        }
                         sasDialog.setView(sasScroll)
-                        sasDialog.window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
-                        sasDialog.show()
-                        configureResponsiveDialogWindow(sasDialog)
-                        confirmBtn.requestFocus()
+                        showStandardTvDialog(sasDialog, flagSecure = true, initialFocusView = confirmBtn)
                     } catch (err: Exception) {
                         closeSecretOnce()
                         val translated = TeleportErrorTranslator.translateThrowable(
@@ -1867,14 +1894,15 @@ internal fun MainActivity.showNativeApprovePairingDialog(
                                 Toast.LENGTH_LONG
                             ).show()
                         }
+                        restoreFocusAfterNativeOverlay()
                     }
                 }
             }
             .setNeutralButton("Aus Zwischenablage", null)
             .setNegativeButton("Abbrechen", null)
-            .create()
-        dialog.window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
-        dialog.show()
+            }
+        )
+        showStandardTvDialog(dialog, flagSecure = true, applyResponsiveWindow = false)
         dialog.getButton(AlertDialog.BUTTON_NEUTRAL)?.setOnClickListener {
             val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? android.content.ClipboardManager
             val clipText = cm?.primaryClip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.coerceToText(this@showNativeApprovePairingDialog)?.toString()?.trim().orEmpty()
@@ -1906,9 +1934,9 @@ internal fun MainActivity.showInitialCatalogSyncOverlay(
     isInitialSyncOverlayVisible = true
     setupQrHostRef = null
     setupUrlReceivedHandler = null
-    errorOverlay.visibility = View.GONE
+    setNativeOverlayVisibility(errorOverlay, false)
     setupOverlay.removeAllViews()
-    setupOverlay.visibility = View.VISIBLE
+    setNativeOverlayVisibility(setupOverlay, true)
     updateKeepScreenOnFlag()
     updateStatusBarVisibility()
 
@@ -2052,7 +2080,7 @@ internal fun MainActivity.showInitialCatalogSyncOverlay(
             triggerBackgroundCatalogDeltaSync(showFeedbackOnError = false)
         }
         setupOverlay.removeAllViews()
-        setupOverlay.visibility = View.GONE
+        setNativeOverlayVisibility(setupOverlay, false)
         updateKeepScreenOnFlag()
         updateStatusBarVisibility()
         reloadOrLoadActiveUrl()
@@ -2079,7 +2107,7 @@ internal fun MainActivity.showInitialCatalogSyncOverlay(
         initialSyncJob?.cancel()
         initialSyncJob = null
         setupOverlay.removeAllViews()
-        setupOverlay.visibility = View.GONE
+        setNativeOverlayVisibility(setupOverlay, false)
         updateKeepScreenOnFlag()
         updateStatusBarVisibility()
         showNativeTdlibQrOverlay()
@@ -2423,14 +2451,10 @@ internal fun MainActivity.recoverWebViewAfterRendererCrash() {
             isFocusable = true
             isFocusableInTouchMode = true
         }
-        runCatching {
-            listOf(statusProfilePill, statusVipPill, statusServerPill, statusTdlibPill, statusUploadPill, statusMenuPill).forEach { pill ->
-                pill.nextFocusDownId = freshWebView.id
-            }
-        }
         configureWebView(freshWebView)
         webView = freshWebView
         mainContentColumn.addView(freshWebView)
+        syncTopBarAndBannerFocusLinks()
 
         if (!savedOrigin.isNullOrBlank()) {
             configuredServerOrigin = savedOrigin
@@ -2498,7 +2522,7 @@ internal fun MainActivity.scheduleAutoRetryIfEligible() {
         if (setupOverlay.visibility == View.VISIBLE || errorOverlay.visibility != View.VISIBLE) return@Runnable
         autoRetryAttemptCount = attemptNum
         errorRetryHintText.visibility = View.GONE
-        errorOverlay.visibility = View.GONE
+        setNativeOverlayVisibility(errorOverlay, false)
         reloadOrLoadActiveUrl()
     }
     autoRetryRunnable = task
@@ -2520,11 +2544,8 @@ internal fun MainActivity.showErrorOverlay(
         errorMessageText.text = translated.userMessage
         errorBotStartUsername = translated.botUsername
         errorBotStartBtn.visibility = if (translated.showOpenBotStartButton) View.VISIBLE else View.GONE
-        errorOverlay.visibility = View.VISIBLE
-        val errVisibleOrder = mutableListOf<View>()
-        if (errorBotStartBtn.visibility == View.VISIBLE) errVisibleOrder.add(errorBotStartBtn)
-        errVisibleOrder.add(errorRetryBtn)
-        chainVerticalFocusOrder(errVisibleOrder)
+        setNativeOverlayVisibility(errorOverlay, true)
+        refreshErrorOverlayFocusCallback?.invoke()
         updateStatusBarVisibility()
         if (translated.showOpenBotStartButton) {
             errorBotStartBtn.requestFocus()
@@ -2545,6 +2566,9 @@ internal fun MainActivity.buildErrorOverlay(): LinearLayout {
         gravity = Gravity.CENTER
         setBackgroundColor(Color.parseColor("#EE060A14"))
         setPadding(dp(28), dp(28), dp(28), dp(28))
+        isClickable = true
+        isFocusable = false
+        isFocusableInTouchMode = false
         visibility = View.GONE
         layoutParams = FrameLayout.LayoutParams(
             FrameLayout.LayoutParams.MATCH_PARENT,
@@ -2582,30 +2606,31 @@ internal fun MainActivity.buildErrorOverlay(): LinearLayout {
         visibility = View.GONE
     }
     val isTv = ServerConfigStore.isTvPlatform(platformName)
+    val tvGridWidthPx = minOf(dp(640), (resources.displayMetrics.widthPixels * 0.88f).toInt())
     val btnRow = LinearLayout(this).apply {
-        orientation = if (isTv) LinearLayout.HORIZONTAL else LinearLayout.VERTICAL
+        orientation = LinearLayout.VERTICAL
         gravity = Gravity.CENTER
         layoutParams = LinearLayout.LayoutParams(
-            if (isTv) LinearLayout.LayoutParams.WRAP_CONTENT else LinearLayout.LayoutParams.MATCH_PARENT,
+            if (isTv) tvGridWidthPx else LinearLayout.LayoutParams.MATCH_PARENT,
             LinearLayout.LayoutParams.WRAP_CONTENT
         ).apply { topMargin = dp(6) }
     }
     errorRetryBtn = createCinemaButton("Erneut versuchen", primary = true) {
         autoRetryAttemptCount = 0
         cancelScheduledAutoRetry()
-        errorOverlay.visibility = View.GONE
+        setNativeOverlayVisibility(errorOverlay, false)
         updateStatusBarVisibility()
         reloadOrLoadActiveUrl()
     }
     val offlineGuiBtn = createCinemaButton("Lokale Offline-GUI öffnen", primary = false) {
         cancelScheduledAutoRetry()
-        errorOverlay.visibility = View.GONE
+        setNativeOverlayVisibility(errorOverlay, false)
         updateStatusBarVisibility()
         loadLocalOfflineShellGui(forceBuiltinOfflineGui = false)
     }
     val changeUrlBtn = createCinemaButton("Server-URL ändern", primary = false) {
         cancelScheduledAutoRetry()
-        errorOverlay.visibility = View.GONE
+        setNativeOverlayVisibility(errorOverlay, false)
         updateStatusBarVisibility()
         showServerSetupScreen(canCancel = configuredServerOrigin != null)
     }
@@ -2615,21 +2640,55 @@ internal fun MainActivity.buildErrorOverlay(): LinearLayout {
         webView.clearCache(true)
         TeleportImageCache.clearAllCaches(this)
         Toast.makeText(this, "WebView- & Poster-Cache geleert", Toast.LENGTH_SHORT).show()
-        errorOverlay.visibility = View.GONE
+        setNativeOverlayVisibility(errorOverlay, false)
         updateStatusBarVisibility()
         reloadOrLoadActiveUrl()
     }
     if (isTv) {
-        btnRow.addView(errorRetryBtn)
-        btnRow.addView(spaceView(dp(10), 1))
-        btnRow.addView(offlineGuiBtn)
-        btnRow.addView(spaceView(dp(10), 1))
-        btnRow.addView(changeUrlBtn)
-        btnRow.addView(spaceView(dp(10), 1))
-        btnRow.addView(clearCacheBtn)
-        val rowButtons = listOf(errorRetryBtn, offlineGuiBtn, changeUrlBtn, clearCacheBtn)
-        chainHorizontalFocusOrder(rowButtons)
-        chainVerticalFocusOrder(listOf(errorBotStartBtn, errorRetryBtn))
+        val cellLp = { rightGapPx: Int ->
+            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                rightMargin = rightGapPx
+            }
+        }
+        val topRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+            addView(errorRetryBtn, cellLp(dp(10)))
+            addView(offlineGuiBtn, cellLp(0))
+        }
+        val bottomRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                topMargin = dp(10)
+            }
+            addView(changeUrlBtn, cellLp(dp(10)))
+            addView(clearCacheBtn, cellLp(0))
+        }
+        btnRow.addView(topRow)
+        btnRow.addView(bottomRow)
+        refreshErrorOverlayFocusCallback = {
+            chainHorizontalFocusOrder(listOf(errorRetryBtn, offlineGuiBtn))
+            chainHorizontalFocusOrder(listOf(changeUrlBtn, clearCacheBtn))
+            if (errorBotStartBtn.visibility == View.VISIBLE) {
+                chainVerticalFocusOrder(listOf(errorBotStartBtn, errorRetryBtn, changeUrlBtn))
+                chainVerticalFocusOrder(listOf(errorBotStartBtn, offlineGuiBtn, clearCacheBtn))
+                errorBotStartBtn.nextFocusDownId = errorRetryBtn.id
+                errorBotStartBtn.nextFocusLeftId = errorBotStartBtn.id
+                errorBotStartBtn.nextFocusRightId = errorBotStartBtn.id
+            } else {
+                chainVerticalFocusOrder(listOf(errorRetryBtn, changeUrlBtn))
+                chainVerticalFocusOrder(listOf(offlineGuiBtn, clearCacheBtn))
+            }
+        }
+        refreshErrorOverlayFocusCallback?.invoke()
     } else {
         val mobileBtnLp = { topGap: Int ->
             LinearLayout.LayoutParams(
@@ -2641,7 +2700,10 @@ internal fun MainActivity.buildErrorOverlay(): LinearLayout {
         btnRow.addView(offlineGuiBtn, mobileBtnLp(dp(10)))
         btnRow.addView(changeUrlBtn, mobileBtnLp(dp(10)))
         btnRow.addView(clearCacheBtn, mobileBtnLp(dp(10)))
-        chainVerticalFocusOrder(listOf(errorBotStartBtn, errorRetryBtn, offlineGuiBtn, changeUrlBtn, clearCacheBtn))
+        refreshErrorOverlayFocusCallback = {
+            chainVerticalFocusOrder(listOf(errorBotStartBtn, errorRetryBtn, offlineGuiBtn, changeUrlBtn, clearCacheBtn))
+        }
+        refreshErrorOverlayFocusCallback?.invoke()
     }
 
     box.addView(title)
@@ -2650,7 +2712,7 @@ internal fun MainActivity.buildErrorOverlay(): LinearLayout {
     box.addView(
         errorBotStartBtn,
         LinearLayout.LayoutParams(
-            if (isTv) LinearLayout.LayoutParams.WRAP_CONTENT else LinearLayout.LayoutParams.MATCH_PARENT,
+            if (isTv) tvGridWidthPx else LinearLayout.LayoutParams.MATCH_PARENT,
             LinearLayout.LayoutParams.WRAP_CONTENT
         ).apply { bottomMargin = dp(10) }
     )
@@ -2666,7 +2728,7 @@ internal fun MainActivity.showServerSetupScreen(canCancel: Boolean) {
     initialSyncActive = false
     isInitialSyncOverlayVisible = false
     cancelScheduledAutoRetry()
-    errorOverlay.visibility = View.GONE
+    setNativeOverlayVisibility(errorOverlay, false)
     setupOverlay.removeAllViews()
     updateKeepScreenOnFlag()
 
@@ -2865,7 +2927,7 @@ internal fun MainActivity.showServerSetupScreen(canCancel: Boolean) {
     val cancelSetupBtn = if (canCancel) {
         createCinemaButton("Abbrechen", primary = false) {
             stopLanQrSetupServer()
-            setupOverlay.visibility = View.GONE
+            setNativeOverlayVisibility(setupOverlay, false)
             updateStatusBarVisibility()
             restoreFocusAfterNativeOverlay()
         }
@@ -2969,10 +3031,10 @@ internal fun MainActivity.showServerSetupScreen(canCancel: Boolean) {
             }
             chainVerticalFocusOrder(verticalChain)
             val upTargetId = if (setupBotStartBtn.visibility == View.VISIBLE) setupBotStartBtn.id else urlInput.id
-            val downTargetId = recentButtons.firstOrNull()?.id ?: View.NO_ID
+            val firstRecentId = recentButtons.firstOrNull()?.id
             tvRowButtons.forEach { btn ->
                 btn.nextFocusUpId = upTargetId
-                btn.nextFocusDownId = downTargetId
+                btn.nextFocusDownId = firstRecentId ?: btn.id
             }
         } else {
             val mobileOrder = buildList {
@@ -3017,7 +3079,7 @@ internal fun MainActivity.showServerSetupScreen(canCancel: Boolean) {
 
     outer.addView(card)
     setupOverlay.addView(outer)
-    setupOverlay.visibility = View.VISIBLE
+    setNativeOverlayVisibility(setupOverlay, true)
     updateStatusBarVisibility()
     if (isTvSetup) {
         connectBtn.requestFocus()

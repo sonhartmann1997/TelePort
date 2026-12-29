@@ -145,6 +145,10 @@
             if (!target) {
               const btns = Array.from(mount.querySelectorAll("button:not(:disabled)"));
               target = btns.find(b => mountFocusOnclick && b.getAttribute("onclick") === mountFocusOnclick)
+                || document.getElementById("tpK3TofuConfirmBtn")
+                || document.getElementById("tpK3MagicStartBtn")
+                || document.getElementById("tpK3RefreshTicketBtn")
+                || document.getElementById("tpK3PairWithPhoneQrBtn")
                 || document.getElementById("tpK3OpenLivePairBtn")
                 || btns[0]
                 || null;
@@ -3777,10 +3781,17 @@
           setTimeout(() => {
             const uInp = document.getElementById("loginUsernameInp");
             if (uInp) {
+              const isTvModeNow = Boolean(
+                isTvDev ||
+                (document.body && document.body.getAttribute("data-device") === "tv") ||
+                (typeof isCurrentDeviceTvModeClient === "function" && isCurrentDeviceTvModeClient())
+              );
               if (shouldUseAutoSpatialFocusClient() && typeof jumpSpatialFocus === "function") {
                 jumpSpatialFocus(uInp, false);
               }
-              uInp.focus();
+              if (!isTvModeNow) {
+                uInp.focus();
+              }
             }
           }, 40);
         }

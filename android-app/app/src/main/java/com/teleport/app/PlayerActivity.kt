@@ -26,11 +26,14 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.os.SystemClock
 import android.text.TextUtils
 import android.util.TypedValue
 import android.view.Display
 import android.view.Gravity
+import android.view.InputDevice
 import android.view.KeyEvent
+import android.view.MotionEvent
 import android.view.Surface
 import android.view.SurfaceHolder
 import android.view.SurfaceView
@@ -138,6 +141,11 @@ class PlayerActivity : Activity() {
         const val DPAD_SEEK_DEBOUNCE_MS: Long = 350L
         const val SEEK_STEP_MS: Long = 10_000L
         const val SEEK_ACCELERATED_STEP_MS: Long = 30_000L
+        const val GAMEPAD_AXIS_DEADZONE: Float = 0.5f
+        const val GAMEPAD_TRIGGER_ACCEL_THRESHOLD: Float = 0.85f
+        const val GAMEPAD_AXIS_REPEAT_INITIAL_MS: Long = 320L
+        const val GAMEPAD_AXIS_REPEAT_INTERVAL_MS: Long = 135L
+        const val GAMEPAD_TRIGGER_REPEAT_INTERVAL_MS: Long = 220L
         const val PROGRESS_LOCAL_SAVE_INTERVAL_MS: Long = 5_000L
         const val PROGRESS_FLUSH_TIMEOUT_MS: Long = 1_500L
         const val HUD_AUTO_HIDE_MS: Long = 4_500L
@@ -146,6 +154,54 @@ class PlayerActivity : Activity() {
         private const val CONFIG_HANDOVER_TTL_MS: Long = 10_000L
 
         private val PREFERRED_GERMAN_LANGUAGES = arrayOf("de", "deu", "ger")
+
+        internal fun resolveGamepadDirectionKey(
+            axisX: Float,
+            axisY: Float,
+            hatX: Float,
+            hatY: Float,
+            deadzone: Float = GAMEPAD_AXIS_DEADZONE
+        ): Int {
+            val axHatX = kotlin.math.abs(hatX)
+            val axHatY = kotlin.math.abs(hatY)
+            if (axHatX >= deadzone || axHatY >= deadzone) {
+                return if (axHatX >= axHatY) {
+                    if (hatX < 0f) KeyEvent.KEYCODE_DPAD_LEFT else KeyEvent.KEYCODE_DPAD_RIGHT
+                } else {
+                    if (hatY < 0f) KeyEvent.KEYCODE_DPAD_UP else KeyEvent.KEYCODE_DPAD_DOWN
+                }
+            }
+            val axX = kotlin.math.abs(axisX)
+            val axY = kotlin.math.abs(axisY)
+            if (axX >= deadzone || axY >= deadzone) {
+                return if (axX >= axY) {
+                    if (axisX < 0f) KeyEvent.KEYCODE_DPAD_LEFT else KeyEvent.KEYCODE_DPAD_RIGHT
+                } else {
+                    if (axisY < 0f) KeyEvent.KEYCODE_DPAD_UP else KeyEvent.KEYCODE_DPAD_DOWN
+                }
+            }
+            return KeyEvent.KEYCODE_UNKNOWN
+        }
+
+        internal fun resolveGamepadTriggerSeekDeltaMs(
+            leftTrigger: Float,
+            rightTrigger: Float,
+            deadzone: Float = GAMEPAD_AXIS_DEADZONE,
+            accelThreshold: Float = GAMEPAD_TRIGGER_ACCEL_THRESHOLD,
+            baseStepMs: Long = SEEK_STEP_MS,
+            accelStepMs: Long = SEEK_ACCELERATED_STEP_MS
+        ): Long {
+            val l = leftTrigger.coerceIn(0f, 1f)
+            val r = rightTrigger.coerceIn(0f, 1f)
+            val leftActive = l >= deadzone
+            val rightActive = r >= deadzone
+            if (leftActive == rightActive) return 0L
+            return if (leftActive) {
+                if (l >= accelThreshold) -accelStepMs else -baseStepMs
+            } else {
+                if (r >= accelThreshold) accelStepMs else baseStepMs
+            }
+        }
 
         // Strictly process-local (:player RAM only, never savedInstanceState/Disk) handover across OEM Activity recreation
         private val configHandoverLock = Any()
@@ -593,6 +649,29 @@ class PlayerActivity : Activity() {
     }
 
     private val mainHandler = Handler(Looper.getMainLooper())
+    private var activeGamepadDirectionKey: Int = KeyEvent.KEYCODE_UNKNOWN
+    private var activeGamepadTriggerDeltaMs: Long = 0L
+    private val gamepadDirectionRepeatRunnable = object : Runnable {
+        override fun run() {
+            if (isFinishing || isDestroyed || activeGamepadDirectionKey == KeyEvent.KEYCODE_UNKNOWN) return
+            dispatchSyntheticGamepadKey(activeGamepadDirectionKey)
+            mainHandler.postDelayed(this, GAMEPAD_AXIS_REPEAT_INTERVAL_MS)
+        }
+    }
+    private val gamepadTriggerRepeatRunnable = object : Runnable {
+        override fun run() {
+            if (isFinishing || isDestroyed || activeGamepadTriggerDeltaMs == 0L || isTrackOverlayVisible()) {
+                stopGamepadTriggerSeekRepeat()
+                return
+            }
+            val delta = activeGamepadTriggerDeltaMs
+            triggerDebouncedScrub(
+                direction = if (delta > 0L) +1 else -1,
+                customStepMs = kotlin.math.abs(delta)
+            )
+            mainHandler.postDelayed(this, GAMEPAD_TRIGGER_REPEAT_INTERVAL_MS)
+        }
+    }
     private val progressIoExecutor: ExecutorService = Executors.newSingleThreadExecutor { runnable ->
         Thread(runnable, "tp-player-progress-io").apply { isDaemon = true }
     }
@@ -1000,8 +1079,16 @@ class PlayerActivity : Activity() {
 
     override fun onPause() {
         isActivityResumed = false
+        stopGamepadAnalogRepeats()
         applyKeepScreenOnFlag(false)
         super.onPause()
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (!hasFocus) {
+            stopGamepadAnalogRepeats()
+        }
     }
 
     private fun startPlaybackSessionIfReady() {
@@ -1045,6 +1132,7 @@ class PlayerActivity : Activity() {
         mainHandler.removeCallbacks(hideHudRunnable)
         mainHandler.removeCallbacks(hideOsdFeedbackRunnable)
         mainHandler.removeCallbacks(commitDebouncedSeekRunnable)
+        stopGamepadAnalogRepeats()
         if (::osdFeedbackTextView.isInitialized) {
             osdFeedbackTextView.animate().cancel()
             osdFeedbackTextView.visibility = View.GONE
@@ -1107,6 +1195,7 @@ class PlayerActivity : Activity() {
     override fun onDestroy() {
         activityDestroyed = true
         isActivityResumed = false
+        stopGamepadAnalogRepeats()
         applyKeepScreenOnFlag(false)
         mainHandler.removeCallbacks(hideOsdFeedbackRunnable)
         // Safety guard in case onDestroy() is reached without a paired onStart()/onStop()
@@ -1898,13 +1987,18 @@ class PlayerActivity : Activity() {
         for (i in buttons.indices) {
             buttons[i].nextFocusUpId = if (i > 0) buttons[i - 1].id else buttons[i].id
             buttons[i].nextFocusDownId = if (i < buttons.lastIndex) buttons[i + 1].id else buttons[i].id
+            buttons[i].nextFocusLeftId = buttons[i].id
+            buttons[i].nextFocusRightId = buttons[i].id
         }
 
+        val previousFocus = currentFocus
         activeBotStartDialog?.dismiss()
-        val dlg = AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_NoActionBar)
+        val dlg = AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
             .setView(
                 android.widget.ScrollView(this).apply {
                     isFillViewport = true
+                    isFocusable = false
+                    isFocusableInTouchMode = false
                     addView(card)
                 }
             )
@@ -1913,16 +2007,32 @@ class PlayerActivity : Activity() {
         dialogRef = dlg
         activeBotStartDialog = dlg
         dlg.window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        dlg.setOnKeyListener { dialog, keyCode, event ->
+            if (keyCode == KeyEvent.KEYCODE_BUTTON_B) {
+                if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
+                    dialog.dismiss()
+                }
+                return@setOnKeyListener true
+            }
+            false
+        }
         dlg.setOnDismissListener {
             if (activeBotStartDialog === dlg) {
                 activeBotStartDialog = null
             }
-            if (::playPauseButton.isInitialized && hudContainer.visibility == View.VISIBLE) {
-                playPauseButton.requestFocus()
+            when {
+                isTrackOverlayVisible() -> findFirstFocusableDescendant(trackOverlayContainer)?.requestFocus()
+                previousFocus != null && previousFocus.isAttachedToWindow && previousFocus.isShown && previousFocus.isFocusable -> {
+                    previousFocus.requestFocus()
+                }
+                ::playPauseButton.isInitialized && hudContainer.visibility == View.VISIBLE -> {
+                    playPauseButton.requestFocus()
+                }
             }
         }
         dlg.show()
         dlg.window?.let { win ->
+            win.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
             val maxW = (resources.displayMetrics.widthPixels - overscanH * 2).coerceAtLeast(dp(300))
             val targetW = minOf(dp(560), maxW)
             win.setLayout(targetW, ViewGroup.LayoutParams.WRAP_CONTENT)
@@ -2289,6 +2399,86 @@ class PlayerActivity : Activity() {
     // 7. Fire TV Remote, 350-ms Debounced D-Pad Scrubbing & Media Key Handling (Rule 4)
     // =========================================================================
 
+    private fun stopGamepadDirectionRepeat() {
+        activeGamepadDirectionKey = KeyEvent.KEYCODE_UNKNOWN
+        mainHandler.removeCallbacks(gamepadDirectionRepeatRunnable)
+    }
+
+    private fun stopGamepadTriggerSeekRepeat() {
+        activeGamepadTriggerDeltaMs = 0L
+        mainHandler.removeCallbacks(gamepadTriggerRepeatRunnable)
+    }
+
+    private fun stopGamepadAnalogRepeats() {
+        stopGamepadDirectionRepeat()
+        stopGamepadTriggerSeekRepeat()
+    }
+
+    private fun dispatchSyntheticGamepadKey(keyCode: Int) {
+        val now = SystemClock.uptimeMillis()
+        dispatchKeyEvent(KeyEvent(now, now, KeyEvent.ACTION_DOWN, keyCode, 0))
+        dispatchKeyEvent(KeyEvent(now, now, KeyEvent.ACTION_UP, keyCode, 0))
+    }
+
+    override fun onGenericMotionEvent(event: MotionEvent): Boolean {
+        val isGamepadAxisEvent =
+            event.action == MotionEvent.ACTION_MOVE && (
+                (event.source and InputDevice.SOURCE_JOYSTICK) == InputDevice.SOURCE_JOYSTICK ||
+                    (event.source and InputDevice.SOURCE_GAMEPAD) == InputDevice.SOURCE_GAMEPAD ||
+                    (event.source and InputDevice.SOURCE_DPAD) == InputDevice.SOURCE_DPAD
+                )
+        if (!isGamepadAxisEvent) {
+            return super.onGenericMotionEvent(event)
+        }
+
+        val wasActive = activeGamepadDirectionKey != KeyEvent.KEYCODE_UNKNOWN || activeGamepadTriggerDeltaMs != 0L
+        val nextDirKey = resolveGamepadDirectionKey(
+            axisX = event.getAxisValue(MotionEvent.AXIS_X),
+            axisY = event.getAxisValue(MotionEvent.AXIS_Y),
+            hatX = event.getAxisValue(MotionEvent.AXIS_HAT_X),
+            hatY = event.getAxisValue(MotionEvent.AXIS_HAT_Y)
+        )
+        if (nextDirKey != activeGamepadDirectionKey) {
+            mainHandler.removeCallbacks(gamepadDirectionRepeatRunnable)
+            activeGamepadDirectionKey = nextDirKey
+            if (nextDirKey != KeyEvent.KEYCODE_UNKNOWN) {
+                dispatchSyntheticGamepadKey(nextDirKey)
+                mainHandler.postDelayed(gamepadDirectionRepeatRunnable, GAMEPAD_AXIS_REPEAT_INITIAL_MS)
+            }
+        }
+
+        val lTrigger = maxOf(
+            event.getAxisValue(MotionEvent.AXIS_LTRIGGER),
+            event.getAxisValue(MotionEvent.AXIS_BRAKE)
+        )
+        val rTrigger = maxOf(
+            event.getAxisValue(MotionEvent.AXIS_RTRIGGER),
+            event.getAxisValue(MotionEvent.AXIS_GAS)
+        )
+        val nextTriggerDeltaMs = if (isTrackOverlayVisible()) {
+            0L
+        } else {
+            resolveGamepadTriggerSeekDeltaMs(lTrigger, rTrigger)
+        }
+        if (nextTriggerDeltaMs != activeGamepadTriggerDeltaMs) {
+            mainHandler.removeCallbacks(gamepadTriggerRepeatRunnable)
+            activeGamepadTriggerDeltaMs = nextTriggerDeltaMs
+            if (nextTriggerDeltaMs != 0L) {
+                triggerDebouncedScrub(
+                    direction = if (nextTriggerDeltaMs > 0L) +1 else -1,
+                    customStepMs = kotlin.math.abs(nextTriggerDeltaMs)
+                )
+                mainHandler.postDelayed(gamepadTriggerRepeatRunnable, GAMEPAD_TRIGGER_REPEAT_INTERVAL_MS)
+            }
+        }
+
+        return if (nextDirKey != KeyEvent.KEYCODE_UNKNOWN || nextTriggerDeltaMs != 0L || wasActive) {
+            true
+        } else {
+            super.onGenericMotionEvent(event)
+        }
+    }
+
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
         val keyCode = event.keyCode
         val isNonRepeatActionKey = when (keyCode) {
@@ -2296,66 +2486,115 @@ class PlayerActivity : Activity() {
             KeyEvent.KEYCODE_MEDIA_PLAY,
             KeyEvent.KEYCODE_MEDIA_PAUSE,
             KeyEvent.KEYCODE_MEDIA_STOP,
+            KeyEvent.KEYCODE_MEDIA_NEXT,
+            KeyEvent.KEYCODE_MEDIA_PREVIOUS,
+            KeyEvent.KEYCODE_SPACE,
             KeyEvent.KEYCODE_MENU,
             KeyEvent.KEYCODE_INFO,
             KeyEvent.KEYCODE_CAPTIONS,
             KeyEvent.KEYCODE_DPAD_CENTER,
             KeyEvent.KEYCODE_ENTER,
             KeyEvent.KEYCODE_NUMPAD_ENTER,
+            KeyEvent.KEYCODE_BUTTON_A,
+            KeyEvent.KEYCODE_BUTTON_B,
+            KeyEvent.KEYCODE_BUTTON_X,
+            KeyEvent.KEYCODE_BUTTON_Y,
             KeyEvent.KEYCODE_BACK,
             KeyEvent.KEYCODE_ESCAPE -> true
             else -> false
         }
-        val bingeFocused = ::bingeBannerContainer.isInitialized && bingeBannerContainer.visibility == View.VISIBLE && bingeBannerContainer.hasFocus()
+        val trackOverlayOpen = isTrackOverlayVisible()
+        val bingeFocused = !trackOverlayOpen &&
+            ::bingeBannerContainer.isInitialized &&
+            bingeBannerContainer.visibility == View.VISIBLE &&
+            bingeBannerContainer.hasFocus()
+
         if (event.action == KeyEvent.ACTION_UP) {
-            if (isNonRepeatActionKey && (
-                keyCode == KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE ||
-                keyCode == KeyEvent.KEYCODE_MEDIA_PLAY ||
-                keyCode == KeyEvent.KEYCODE_MEDIA_PAUSE ||
-                keyCode == KeyEvent.KEYCODE_MEDIA_STOP ||
-                keyCode == KeyEvent.KEYCODE_MENU ||
-                keyCode == KeyEvent.KEYCODE_INFO ||
-                keyCode == KeyEvent.KEYCODE_CAPTIONS ||
-                keyCode == KeyEvent.KEYCODE_BACK ||
-                keyCode == KeyEvent.KEYCODE_ESCAPE
-            )) {
-                if (trackOverlayContainer.visibility == View.VISIBLE &&
-                    (keyCode == KeyEvent.KEYCODE_BACK || keyCode == KeyEvent.KEYCODE_ESCAPE)
-                ) {
-                    return true
-                }
-                if (keyCode != KeyEvent.KEYCODE_BACK && keyCode != KeyEvent.KEYCODE_ESCAPE) {
-                    return true
-                }
-                if (isScrubbingDebounceActive || hudContainer.visibility == View.VISIBLE || (::bingeBannerContainer.isInitialized && bingeBannerContainer.visibility == View.VISIBLE)) {
-                    return true
+            when (keyCode) {
+                KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE,
+                KeyEvent.KEYCODE_MEDIA_PLAY,
+                KeyEvent.KEYCODE_MEDIA_PAUSE,
+                KeyEvent.KEYCODE_MEDIA_STOP,
+                KeyEvent.KEYCODE_MEDIA_FAST_FORWARD,
+                KeyEvent.KEYCODE_MEDIA_REWIND,
+                KeyEvent.KEYCODE_MEDIA_NEXT,
+                KeyEvent.KEYCODE_MEDIA_PREVIOUS,
+                KeyEvent.KEYCODE_SPACE,
+                KeyEvent.KEYCODE_MENU,
+                KeyEvent.KEYCODE_INFO,
+                KeyEvent.KEYCODE_CAPTIONS,
+                KeyEvent.KEYCODE_BUTTON_A,
+                KeyEvent.KEYCODE_BUTTON_B,
+                KeyEvent.KEYCODE_BUTTON_X,
+                KeyEvent.KEYCODE_BUTTON_Y,
+                KeyEvent.KEYCODE_BUTTON_L1,
+                KeyEvent.KEYCODE_BUTTON_R1 -> return true
+                KeyEvent.KEYCODE_BACK,
+                KeyEvent.KEYCODE_ESCAPE -> {
+                    if (trackOverlayOpen ||
+                        isScrubbingDebounceActive ||
+                        hudContainer.visibility == View.VISIBLE ||
+                        (::bingeBannerContainer.isInitialized && bingeBannerContainer.visibility == View.VISIBLE)
+                    ) {
+                        return true
+                    }
                 }
             }
-            if ((keyCode == KeyEvent.KEYCODE_DPAD_LEFT || keyCode == KeyEvent.KEYCODE_DPAD_RIGHT) &&
+            if (!trackOverlayOpen &&
+                (keyCode == KeyEvent.KEYCODE_DPAD_LEFT || keyCode == KeyEvent.KEYCODE_DPAD_RIGHT) &&
                 !bingeFocused &&
-                (hudContainer.visibility != View.VISIBLE || (keyCode == KeyEvent.KEYCODE_DPAD_LEFT && currentFocus != audioSubTrackButton) || (keyCode == KeyEvent.KEYCODE_DPAD_RIGHT && currentFocus != playPauseButton))
+                (hudContainer.visibility != View.VISIBLE ||
+                    (keyCode == KeyEvent.KEYCODE_DPAD_LEFT && currentFocus != audioSubTrackButton) ||
+                    (keyCode == KeyEvent.KEYCODE_DPAD_RIGHT && currentFocus != playPauseButton))
             ) {
                 return true
             }
             return super.dispatchKeyEvent(event)
         }
+
         if (event.action == KeyEvent.ACTION_DOWN) {
             if (isNonRepeatActionKey && event.repeatCount > 0) {
                 return true
             }
 
-            // If the Audio/Subtitle D-Pad track picker overlay is open, let it handle navigation or close on Back
-            if (trackOverlayContainer.visibility == View.VISIBLE) {
-                if (keyCode == KeyEvent.KEYCODE_BACK || keyCode == KeyEvent.KEYCODE_ESCAPE) {
-                    closeTrackSelectionOverlay()
-                    return true
+            // If the Audio/Subtitle D-Pad track picker overlay is open, trap navigation & handle gamepad actions cleanly
+            if (trackOverlayOpen) {
+                when (keyCode) {
+                    KeyEvent.KEYCODE_BACK,
+                    KeyEvent.KEYCODE_ESCAPE,
+                    KeyEvent.KEYCODE_BUTTON_B,
+                    KeyEvent.KEYCODE_BUTTON_X,
+                    KeyEvent.KEYCODE_MENU,
+                    KeyEvent.KEYCODE_INFO,
+                    KeyEvent.KEYCODE_CAPTIONS -> {
+                        closeTrackSelectionOverlay()
+                        return true
+                    }
+                    KeyEvent.KEYCODE_BUTTON_A -> {
+                        val focused = currentFocus
+                        if (focused != null && isDescendantOf(focused, trackOverlayContainer) && focused.isClickable) {
+                            focused.performClick()
+                        } else {
+                            findFirstFocusableDescendant(trackOverlayContainer)?.requestFocus()
+                        }
+                        return true
+                    }
+                    KeyEvent.KEYCODE_BUTTON_Y,
+                    KeyEvent.KEYCODE_BUTTON_L1,
+                    KeyEvent.KEYCODE_BUTTON_R1,
+                    KeyEvent.KEYCODE_MEDIA_NEXT,
+                    KeyEvent.KEYCODE_MEDIA_PREVIOUS,
+                    KeyEvent.KEYCODE_SPACE -> {
+                        return true
+                    }
                 }
                 return super.dispatchKeyEvent(event)
             }
 
             when (keyCode) {
-                // Dedicated Media Play/Pause buttons on Fire TV & HDMI-CEC remotes
-                KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE -> {
+                // Dedicated Media Play/Pause & Keyboard Spacebar
+                KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE,
+                KeyEvent.KEYCODE_SPACE -> {
                     togglePlayPause()
                     return true
                 }
@@ -2367,7 +2606,7 @@ class PlayerActivity : Activity() {
                     setPlayWhenReadyState(false)
                     return true
                 }
-                // Dedicated Fast-Forward / Rewind buttons -> 350-ms debounced scrubbing!
+                // Dedicated Fast-Forward / Rewind & Gamepad L1 / R1 -> 350-ms debounced scrubbing (±10 s / ±30 s)
                 KeyEvent.KEYCODE_MEDIA_FAST_FORWARD -> {
                     triggerDebouncedScrub(direction = +1)
                     return true
@@ -2376,8 +2615,49 @@ class PlayerActivity : Activity() {
                     triggerDebouncedScrub(direction = -1)
                     return true
                 }
-                KeyEvent.KEYCODE_MENU, KeyEvent.KEYCODE_INFO, KeyEvent.KEYCODE_CAPTIONS -> {
+                KeyEvent.KEYCODE_BUTTON_R1 -> {
+                    val step = if (event.repeatCount > 0) SEEK_ACCELERATED_STEP_MS else null
+                    triggerDebouncedScrub(direction = +1, customStepMs = step)
+                    return true
+                }
+                KeyEvent.KEYCODE_BUTTON_L1 -> {
+                    val step = if (event.repeatCount > 0) SEEK_ACCELERATED_STEP_MS else null
+                    triggerDebouncedScrub(direction = -1, customStepMs = step)
+                    return true
+                }
+                KeyEvent.KEYCODE_MEDIA_NEXT -> {
+                    if (!preparedNextEpisodePayloadJson.isNullOrBlank()) {
+                        startPreparedNextEpisode()
+                    } else {
+                        triggerDebouncedScrub(direction = +1, customStepMs = SEEK_ACCELERATED_STEP_MS)
+                    }
+                    return true
+                }
+                KeyEvent.KEYCODE_MEDIA_PREVIOUS -> {
+                    triggerDebouncedScrub(direction = -1, customStepMs = SEEK_ACCELERATED_STEP_MS)
+                    return true
+                }
+                KeyEvent.KEYCODE_MENU, KeyEvent.KEYCODE_INFO, KeyEvent.KEYCODE_CAPTIONS, KeyEvent.KEYCODE_BUTTON_X -> {
                     openTrackSelectionOverlay()
+                    return true
+                }
+                KeyEvent.KEYCODE_BUTTON_Y -> {
+                    if (hudContainer.visibility == View.VISIBLE) {
+                        hideHudImmediately()
+                    } else {
+                        showHudOverlay(autoHide = true)
+                    }
+                    return true
+                }
+                KeyEvent.KEYCODE_BUTTON_A -> {
+                    val focused = currentFocus
+                    val focusedInActiveUi = (bingeFocused && focused != null && isDescendantOf(focused, bingeBannerContainer)) ||
+                        (hudContainer.visibility == View.VISIBLE && focused != null && isDescendantOf(focused, hudContainer))
+                    if (focusedInActiveUi && focused != null && focused.isClickable) {
+                        focused.performClick()
+                    } else {
+                        togglePlayPause()
+                    }
                     return true
                 }
                 // D-Pad Left / Right -> 350-ms debounced scrubbing (skip when binge banner or HUD target buttons are focused)
@@ -2405,15 +2685,14 @@ class PlayerActivity : Activity() {
                         return true
                     }
                 }
-                KeyEvent.KEYCODE_BACK, KeyEvent.KEYCODE_ESCAPE -> {
+                KeyEvent.KEYCODE_BACK, KeyEvent.KEYCODE_ESCAPE, KeyEvent.KEYCODE_BUTTON_B -> {
                     if (isScrubbingDebounceActive) {
                         mainHandler.removeCallbacks(commitDebouncedSeekRunnable)
                         isScrubbingDebounceActive = false
                         consecutiveScrubSteps = 0
                         updateHudTimeAndProgress()
                         if (hudContainer.visibility == View.VISIBLE) {
-                            hudContainer.visibility = View.GONE
-                            mainHandler.removeCallbacks(hudUpdateRunnable)
+                            hideHudImmediately()
                         }
                         return true
                     }
@@ -2422,14 +2701,25 @@ class PlayerActivity : Activity() {
                         return true
                     }
                     if (hudContainer.visibility == View.VISIBLE) {
-                        hudContainer.visibility = View.GONE
-                        mainHandler.removeCallbacks(hudUpdateRunnable)
+                        hideHudImmediately()
+                        return true
+                    }
+                    if (keyCode == KeyEvent.KEYCODE_BUTTON_B) {
+                        finish()
                         return true
                     }
                 }
             }
         }
         return super.dispatchKeyEvent(event)
+    }
+
+    private fun hideHudImmediately() {
+        mainHandler.removeCallbacks(hideHudRunnable)
+        mainHandler.removeCallbacks(hudUpdateRunnable)
+        if (::hudContainer.isInitialized) {
+            hudContainer.visibility = View.GONE
+        }
     }
 
     /**
@@ -2439,7 +2729,7 @@ class PlayerActivity : Activity() {
      * - Commits a **single** `player.seekTo(scrubbedTargetPositionMs)` only after **350 ms** have elapsed
      *   without another seek key press, preventing TDLib `CancelDownloadFile`/`DownloadFile` seek storms.
      */
-    private fun triggerDebouncedScrub(direction: Int) {
+    private fun triggerDebouncedScrub(direction: Int, customStepMs: Long? = null) {
         val player = exoPlayer ?: return
         val basePos = if (isScrubbingDebounceActive) {
             scrubbedTargetPositionMs
@@ -2449,7 +2739,7 @@ class PlayerActivity : Activity() {
         isScrubbingDebounceActive = true
         consecutiveScrubSteps++
 
-        val stepMs = if (consecutiveScrubSteps > 4) SEEK_ACCELERATED_STEP_MS else SEEK_STEP_MS
+        val stepMs = customStepMs ?: if (consecutiveScrubSteps > 4) SEEK_ACCELERATED_STEP_MS else SEEK_STEP_MS
         val maxDur = currentDurationMs.takeIf { it > 0L } ?: Long.MAX_VALUE
         scrubbedTargetPositionMs = (basePos + direction.toLong() * stepMs).coerceIn(0L, maxDur)
 
@@ -2696,8 +2986,12 @@ class PlayerActivity : Activity() {
 
         playPauseButton.nextFocusRightId = audioSubTrackButton.id
         playPauseButton.nextFocusLeftId = playPauseButton.id
+        playPauseButton.nextFocusUpId = playPauseButton.id
+        playPauseButton.nextFocusDownId = playPauseButton.id
         audioSubTrackButton.nextFocusLeftId = playPauseButton.id
         audioSubTrackButton.nextFocusRightId = audioSubTrackButton.id
+        audioSubTrackButton.nextFocusUpId = audioSubTrackButton.id
+        audioSubTrackButton.nextFocusDownId = audioSubTrackButton.id
 
         timeTextView = TextView(this).apply {
             setTextColor(Color.parseColor("#E2E8F0"))
@@ -2716,11 +3010,15 @@ class PlayerActivity : Activity() {
         trackOverlayContainer = FrameLayout(this).apply {
             setBackgroundColor(Color.argb(225, 6, 10, 20))
             setPadding(overscanH, overscanV, overscanH, overscanV)
+            isClickable = true
+            isFocusable = false
+            isFocusableInTouchMode = false
             layoutParams = FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT
             )
             visibility = View.GONE
+            setOnClickListener { closeTrackSelectionOverlay() }
         }
 
         val trackCardWidth = minOf(
@@ -2728,6 +3026,9 @@ class PlayerActivity : Activity() {
             (resources.displayMetrics.widthPixels - overscanH * 2).coerceAtLeast(dp(300))
         )
         val scrollView = ScrollView(this).apply {
+            isClickable = true
+            isFocusable = false
+            isFocusableInTouchMode = false
             layoutParams = FrameLayout.LayoutParams(
                 trackCardWidth,
                 ViewGroup.LayoutParams.WRAP_CONTENT,
@@ -2792,8 +3093,12 @@ class PlayerActivity : Activity() {
         }
         bingePlayNowBtn.nextFocusRightId = bingeDismissBtn.id
         bingePlayNowBtn.nextFocusLeftId = bingePlayNowBtn.id
+        bingePlayNowBtn.nextFocusUpId = bingePlayNowBtn.id
+        bingePlayNowBtn.nextFocusDownId = bingePlayNowBtn.id
         bingeDismissBtn.nextFocusLeftId = bingePlayNowBtn.id
         bingeDismissBtn.nextFocusRightId = bingeDismissBtn.id
+        bingeDismissBtn.nextFocusUpId = bingeDismissBtn.id
+        bingeDismissBtn.nextFocusDownId = bingeDismissBtn.id
 
         bingeBtnRow.addView(bingePlayNowBtn)
         bingeBtnRow.addView(bingeDismissBtn)
@@ -2883,11 +3188,91 @@ class PlayerActivity : Activity() {
         }
     }
 
+    private fun isTrackOverlayVisible(): Boolean {
+        return ::trackOverlayContainer.isInitialized && trackOverlayContainer.visibility == View.VISIBLE
+    }
+
+    private fun setTrackOverlayVisible(visible: Boolean) {
+        if (::trackOverlayContainer.isInitialized) {
+            trackOverlayContainer.visibility = if (visible) View.VISIBLE else View.GONE
+        }
+        val focusability = if (visible) {
+            ViewGroup.FOCUS_BLOCK_DESCENDANTS
+        } else {
+            ViewGroup.FOCUS_AFTER_DESCENDANTS
+        }
+        val accessibility = if (visible) {
+            View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
+        } else {
+            View.IMPORTANT_FOR_ACCESSIBILITY_AUTO
+        }
+        if (::hudContainer.isInitialized) {
+            hudContainer.descendantFocusability = focusability
+            hudContainer.importantForAccessibility = accessibility
+        }
+        if (::bingeBannerContainer.isInitialized) {
+            bingeBannerContainer.descendantFocusability = focusability
+            bingeBannerContainer.importantForAccessibility = accessibility
+        }
+        if (visible) {
+            stopGamepadTriggerSeekRepeat()
+        }
+    }
+
+    private fun isDescendantOf(view: View?, ancestor: View): Boolean {
+        var current: Any? = view
+        while (current != null) {
+            if (current === ancestor) return true
+            current = if (current is View) current.parent else null
+        }
+        return false
+    }
+
+    private fun findFirstFocusableDescendant(root: View): View? {
+        if (root.visibility != View.VISIBLE) return null
+        if (root !is ViewGroup) {
+            return if (root.isFocusable && root.isEnabled) root else null
+        }
+        if (root.descendantFocusability == ViewGroup.FOCUS_BLOCK_DESCENDANTS) {
+            return if (root.isFocusable && root.isEnabled) root else null
+        }
+        for (i in 0 until root.childCount) {
+            val match = findFirstFocusableDescendant(root.getChildAt(i))
+            if (match != null) return match
+        }
+        return null
+    }
+
+    private fun chainTrackOverlayFocusRows(rows: List<List<View>>) {
+        val visibleRows = rows.map { row ->
+            row.filter { it.visibility == View.VISIBLE && it.isFocusable }
+        }.filter { it.isNotEmpty() }
+        if (visibleRows.isEmpty()) return
+
+        for (row in visibleRows) {
+            for (v in row) {
+                if (v.id == View.NO_ID) v.id = View.generateViewId()
+            }
+        }
+        for (r in visibleRows.indices) {
+            val row = visibleRows[r]
+            val prevRow = if (r > 0) visibleRows[r - 1] else null
+            val nextRow = if (r < visibleRows.lastIndex) visibleRows[r + 1] else null
+            for (c in row.indices) {
+                val view = row[c]
+                view.nextFocusLeftId = if (c > 0) row[c - 1].id else view.id
+                view.nextFocusRightId = if (c < row.lastIndex) row[c + 1].id else view.id
+                view.nextFocusUpId = prevRow?.get(c.coerceAtMost(prevRow.lastIndex))?.id ?: view.id
+                view.nextFocusDownId = nextRow?.get(c.coerceAtMost(nextRow.lastIndex))?.id ?: view.id
+            }
+        }
+    }
+
     private fun showHudOverlay(autoHide: Boolean) {
         hudContainer.visibility = View.VISIBLE
         updatePlayPauseButtonLabel()
         updateHudTimeAndProgress()
-        if (!playPauseButton.hasFocus() && !audioSubTrackButton.hasFocus()) {
+        if (!isTrackOverlayVisible() && !playPauseButton.hasFocus() && !audioSubTrackButton.hasFocus()) {
             playPauseButton.requestFocus()
         }
         mainHandler.removeCallbacks(hudUpdateRunnable)
@@ -2995,6 +3380,7 @@ class PlayerActivity : Activity() {
 
         val tracks = player.currentTracks
         var firstFocusableButton: Button? = null
+        val focusRows = mutableListOf<List<View>>()
 
         // 1. Audio Tracks Section
         val audioHeader = TextView(this).apply {
@@ -3037,6 +3423,7 @@ class PlayerActivity : Activity() {
                     firstFocusableButton = btn
                 }
                 trackListLinear.addView(btn)
+                focusRows.add(listOf(btn))
             }
         }
         if (audioCount == 0) {
@@ -3080,6 +3467,7 @@ class PlayerActivity : Activity() {
             layoutParams = lp
         }
         trackListLinear.addView(subOffBtn)
+        focusRows.add(listOf(subOffBtn))
         if (firstFocusableButton == null) {
             firstFocusableButton = subOffBtn
         }
@@ -3114,6 +3502,7 @@ class PlayerActivity : Activity() {
                     layoutParams = lp
                 }
                 trackListLinear.addView(btn)
+                focusRows.add(listOf(btn))
             }
         }
 
@@ -3145,39 +3534,41 @@ class PlayerActivity : Activity() {
                 bottomMargin = dp(8)
             }
         }
+        val audioStepButtons = mutableListOf<View>()
         listOf(
             "Audio -25ms" to -25,
             "Audio 0" to Int.MIN_VALUE,
             "Audio +25ms" to 25
         ).forEach { (lbl, delta) ->
-            audioStepRow.addView(
-                createDpadFocusableButton(lbl) {
-                    val next = if (delta == Int.MIN_VALUE) 0 else audioDelayProcessor.getOffsetMs() + delta
-                    val saved = BluetoothAudioDelayProcessor.saveAudioOffsetMs(this, next)
-                    audioDelayProcessor.setOffsetMs(saved)
-                    refreshSyncLabel()
-                },
-                stepLp()
-            )
+            val stepBtn = createDpadFocusableButton(lbl) {
+                val next = if (delta == Int.MIN_VALUE) 0 else audioDelayProcessor.getOffsetMs() + delta
+                val saved = BluetoothAudioDelayProcessor.saveAudioOffsetMs(this, next)
+                audioDelayProcessor.setOffsetMs(saved)
+                refreshSyncLabel()
+            }
+            audioStepRow.addView(stepBtn, stepLp())
+            audioStepButtons.add(stepBtn)
         }
         trackListLinear.addView(audioStepRow)
+        focusRows.add(audioStepButtons)
 
         val subStepRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        val subStepButtons = mutableListOf<View>()
         listOf(
             "Sub -0.1s" to -100,
             "Sub 0" to Int.MIN_VALUE,
             "Sub +0.1s" to 100
         ).forEach { (lbl, delta) ->
-            subStepRow.addView(
-                createDpadFocusableButton(lbl) {
-                    val next = if (delta == Int.MIN_VALUE) 0 else subtitleOffsetMs + delta
-                    subtitleOffsetMs = BluetoothAudioDelayProcessor.saveSubtitleOffsetMs(this, next)
-                    refreshSyncLabel()
-                },
-                stepLp()
-            )
+            val stepBtn = createDpadFocusableButton(lbl) {
+                val next = if (delta == Int.MIN_VALUE) 0 else subtitleOffsetMs + delta
+                subtitleOffsetMs = BluetoothAudioDelayProcessor.saveSubtitleOffsetMs(this, next)
+                refreshSyncLabel()
+            }
+            subStepRow.addView(stepBtn, stepLp())
+            subStepButtons.add(stepBtn)
         }
         trackListLinear.addView(subStepRow)
+        focusRows.add(subStepButtons)
 
         // 4. Stufe 1.1 Wohnzimmer-Luxus (Nachtmodus / Dialog-Boost, 24p AFR, Binge-Preload)
         val luxuryHeader = TextView(this).apply {
@@ -3209,6 +3600,7 @@ class PlayerActivity : Activity() {
         }
         nightBtnRef = nightBtn
         trackListLinear.addView(nightBtn, btnFullLp())
+        focusRows.add(listOf(nightBtn))
 
         var afrBtnRef: Button? = null
         val afrBtn = createDpadFocusableButton(
@@ -3225,6 +3617,7 @@ class PlayerActivity : Activity() {
         }
         afrBtnRef = afrBtn
         trackListLinear.addView(afrBtn, btnFullLp())
+        focusRows.add(listOf(afrBtn))
 
         var bingeBtnRef: Button? = null
         val bingeBtn = createDpadFocusableButton(
@@ -3237,6 +3630,7 @@ class PlayerActivity : Activity() {
         }
         bingeBtnRef = bingeBtn
         trackListLinear.addView(bingeBtn, btnFullLp())
+        focusRows.add(listOf(bingeBtn))
 
         val closeBtn = createDpadFocusableButton("Schließen (Zurück)") {
             closeTrackSelectionOverlay()
@@ -3249,13 +3643,15 @@ class PlayerActivity : Activity() {
             layoutParams = lp
         }
         trackListLinear.addView(closeBtn)
+        focusRows.add(listOf(closeBtn))
 
-        trackOverlayContainer.visibility = View.VISIBLE
+        chainTrackOverlayFocusRows(focusRows)
+        setTrackOverlayVisible(true)
         (firstFocusableButton ?: closeBtn).requestFocus()
     }
 
     private fun closeTrackSelectionOverlay() {
-        trackOverlayContainer.visibility = View.GONE
+        setTrackOverlayVisible(false)
         val shouldAutoHide = exoPlayer?.playWhenReady == true && exoPlayer?.playbackState != Player.STATE_ENDED
         showHudOverlay(autoHide = shouldAutoHide)
         audioSubTrackButton.requestFocus()
@@ -3545,9 +3941,7 @@ class PlayerActivity : Activity() {
         if (::bingeBannerContainer.isInitialized) {
             bingeBannerContainer.visibility = View.GONE
         }
-        if (::trackOverlayContainer.isInitialized) {
-            trackOverlayContainer.visibility = View.GONE
-        }
+        setTrackOverlayVisible(false)
         if (::hudContainer.isInitialized) {
             hudContainer.visibility = View.GONE
             mainHandler.removeCallbacks(hudUpdateRunnable)

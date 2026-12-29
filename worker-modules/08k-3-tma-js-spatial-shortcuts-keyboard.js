@@ -724,7 +724,22 @@
             "#tpTofuDiagCloseBtn, .btn.close-slate",
             typeof closeTelePortTofuDiagnosisModalClient === "function" ? closeTelePortTofuDiagnosisModalClient : null
           )) return;
-          if (document.getElementById("customDialogRoot")?.querySelector(".page-jump-modal-backdrop")) {
+          if (closeTopOverlayForBack(
+            document.getElementById("tpProfilePinModalOverlay"),
+            "#tpProfilePinCloseBtn, .btn.close-slate",
+            typeof closeHouseholdProfilePinModalClient === "function" ? function() { closeHouseholdProfilePinModalClient(true); } : null
+          )) return;
+          if (document.getElementById("tpDeviceRevokedOverlay")) {
+            if (activeEl && activeEl !== document.body && typeof activeEl.blur === "function") activeEl.blur();
+            markJsBackHandled();
+            ev.preventDefault();
+            ev.stopPropagation();
+            return;
+          }
+          if (
+            document.getElementById("pageJumpModalRoot")?.firstElementChild ||
+            document.getElementById("customDialogRoot")?.querySelector(".page-jump-modal-backdrop")
+          ) {
             if (typeof closePageJumpModalClient === "function") closePageJumpModalClient();
             invalidateSpatialVisibleFocusablesCache();
             markJsBackHandled();
@@ -1127,14 +1142,7 @@
           !isTypingInInput &&
           state.sidebarOpen &&
           document.getElementById("filterSidebarDrawer")?.classList.contains("open") &&
-          !getTopTpVaultOverlayClient() &&
-          !document.querySelector("#modalRoot .tp-overlay-backdrop") &&
-          !document.getElementById("pageJumpModalRoot")?.firstElementChild &&
-          !document.getElementById("customDialogRoot")?.firstElementChild &&
-          !(typeof isManualNoTmdbModalOpenClient === "function" && isManualNoTmdbModalOpenClient()) &&
-          !document.getElementById("subModalOverlayRoot")?.firstElementChild &&
-          !document.getElementById("lightboxRoot")?.firstElementChild &&
-          !document.getElementById("personSpotlightOverlayRoot")?.firstElementChild
+          !getTopBlockingModalOverlayClient()
         );
         if (isLeftSidebarTopForKeys) {
           const sbDrawer = document.getElementById("filterSidebarDrawer");
@@ -1307,13 +1315,8 @@
             elevForKeys.classList.contains("is-hover-expanded") ||
             (currentSpatialEl && currentSpatialEl.closest && currentSpatialEl.closest("#tvQuickJumpElevator"))
           ) &&
-          !getTopTpVaultOverlayClient() &&
-          !document.getElementById("modalRoot")?.firstElementChild &&
-          !document.getElementById("customDialogRoot")?.firstElementChild &&
-          !(typeof isManualNoTmdbModalOpenClient === "function" && isManualNoTmdbModalOpenClient()) &&
-          !document.getElementById("subModalOverlayRoot")?.firstElementChild &&
-          !document.getElementById("lightboxRoot")?.firstElementChild &&
-          !document.getElementById("personSpotlightOverlayRoot")?.firstElementChild
+          !getTopBlockingModalOverlayClient() &&
+          !document.getElementById("modalRoot")?.firstElementChild
         );
         if (isRightSidebarTopForKeys) {
           const rmSub = document.getElementById("rightMenuSubPanel");
@@ -1481,14 +1484,7 @@
           !isLeftSidebarTopForKeys &&
           genreOverlayForKeys &&
           genreOverlayForKeys.classList.contains("open") &&
-          !document.querySelector("#modalRoot .tp-overlay-backdrop") &&
-          !getTopTpVaultOverlayClient() &&
-          !document.getElementById("customDialogRoot")?.firstElementChild &&
-          !document.getElementById("pageJumpModalRoot")?.firstElementChild &&
-          !(typeof isManualNoTmdbModalOpenClient === "function" && isManualNoTmdbModalOpenClient()) &&
-          !document.getElementById("subModalOverlayRoot")?.firstElementChild &&
-          !document.getElementById("lightboxRoot")?.firstElementChild &&
-          !document.getElementById("personSpotlightOverlayRoot")?.firstElementChild
+          !getTopBlockingModalOverlayClient()
         );
         if (isGenreOverlayTopForKeys) {
           if (ev.key === "Tab") {
@@ -1543,15 +1539,7 @@
 
         // Deterministischer Tab-/Shift+Tab-Fokus-Trap für alle Dialoge & Overlays (hält Browser-Fokus & .spatial-focus synchron)
         if (ev.key === "Tab" && !ev.ctrlKey && !ev.metaKey && !ev.altKey) {
-          const hasTrappedDialogOverlay = Boolean(
-            getTopTpVaultOverlayClient() ||
-            document.getElementById("customDialogRoot")?.firstElementChild ||
-            (typeof isManualNoTmdbModalOpenClient === "function" && isManualNoTmdbModalOpenClient()) ||
-            document.getElementById("subModalOverlayRoot")?.firstElementChild ||
-            document.getElementById("lightboxRoot")?.firstElementChild ||
-            document.getElementById("personSpotlightOverlayRoot")?.firstElementChild ||
-            document.querySelector("#modalRoot .tp-overlay-backdrop")
-          );
+          const hasTrappedDialogOverlay = Boolean(getTopBlockingModalOverlayClient());
           if (hasTrappedDialogOverlay) {
             invalidateSpatialVisibleFocusablesCache();
             const tabNodes = getVisibleFocusables();
@@ -1583,13 +1571,8 @@
           !isGenreOverlayTopForKeys &&
           !ev.ctrlKey && !ev.metaKey && !ev.altKey &&
           state.currentView === "settings" &&
-          !getTopTpVaultOverlayClient() &&
-          !(typeof isManualNoTmdbModalOpenClient === "function" && isManualNoTmdbModalOpenClient()) &&
+          !getTopBlockingModalOverlayClient() &&
           !document.getElementById("modalRoot")?.firstElementChild &&
-          !document.getElementById("customDialogRoot")?.firstElementChild &&
-          !document.getElementById("subModalOverlayRoot")?.firstElementChild &&
-          !document.getElementById("lightboxRoot")?.firstElementChild &&
-          !document.getElementById("personSpotlightOverlayRoot")?.firstElementChild &&
           (ev.key === "1" || ev.key === "2" || ev.key === "3" || ev.key === "4")
         ) {
           const settingsTabOrder = ["general", "delivery", "shortcuts", "all"];
@@ -1604,15 +1587,11 @@
 
         // Fire TV / Smart-TV Fernbedienung & Tastatur Schnell-Tasten: Rewind/FastForward, Play/Pause, Menü, PageUp/PageDown, Home/End & Leertaste auf Cover (KEINE Buchstaben-Shortcuts!)
         if (!isTypingInInput) {
-          const isPageJumpOpenForKeys = Boolean(document.getElementById("customDialogRoot")?.querySelector(".page-jump-modal-backdrop"));
-          const isBlockingTopOverlayForGlobalKeys = Boolean(
-            getTopTpVaultOverlayClient() ||
-            (typeof isManualNoTmdbModalOpenClient === "function" && isManualNoTmdbModalOpenClient()) ||
-            document.getElementById("customDialogRoot")?.firstElementChild ||
-            document.getElementById("subModalOverlayRoot")?.firstElementChild ||
-            document.getElementById("lightboxRoot")?.firstElementChild ||
-            document.getElementById("personSpotlightOverlayRoot")?.firstElementChild
+          const isPageJumpOpenForKeys = Boolean(
+            document.getElementById("pageJumpModalRoot")?.firstElementChild ||
+            document.getElementById("customDialogRoot")?.querySelector(".page-jump-modal-backdrop")
           );
+          const isBlockingTopOverlayForGlobalKeys = Boolean(getTopBlockingModalOverlayClient());
           if (ev.key === "PageDown" || ev.key === "ChannelDown" || isMediaFastForwardKeyClient(ev)) {
             if (isBlockingTopOverlayForGlobalKeys && !isPageJumpOpenForKeys) return;
             ev.preventDefault();
@@ -1826,13 +1805,37 @@
             return;
           }
           const isSpaceKey = ev.code === "Space" || ev.key === " ";
-          if (isSpaceKey && !ev.ctrlKey && !ev.metaKey && !ev.altKey && isCatalogCardDirectlyActiveClient()) {
-            ev.preventDefault();
-            ev.stopPropagation();
-            if (!ev.repeat) {
-              triggerCardTrailerByElClient(currentSpatialEl, ev);
+          if (isSpaceKey && !ev.ctrlKey && !ev.metaKey && !ev.altKey) {
+            if (isCatalogCardDirectlyActiveClient()) {
+              ev.preventDefault();
+              ev.stopPropagation();
+              if (!ev.repeat) {
+                triggerCardTrailerByElClient(currentSpatialEl, ev);
+              }
+              return;
             }
-            return;
+            const spTag = currentSpatialEl ? String(currentSpatialEl.tagName || "").toUpperCase() : "";
+            const spRole = currentSpatialEl && currentSpatialEl.getAttribute ? String(currentSpatialEl.getAttribute("role") || "").toLowerCase() : "";
+            const isSpatialSpaceActivatable = Boolean(
+              currentSpatialEl &&
+              document.body.contains(currentSpatialEl) &&
+              activeTag !== "SELECT" &&
+              (
+                spTag === "BUTTON" ||
+                spTag === "SUMMARY" ||
+                spRole === "tab" ||
+                spRole === "button" ||
+                (currentSpatialEl.matches && currentSpatialEl.matches(".btn, .tp-k3-seg-btn, .tp-acc-seg-btn, .tp-keyring-tab, .tp-admin-primary-tab, .season-tab-btn, .media-mode-tab, .ff-tab-btn, .genre-overlay-type-btn"))
+              )
+            );
+            if (isSpatialSpaceActivatable) {
+              ev.preventDefault();
+              ev.stopPropagation();
+              if (!ev.repeat) {
+                handleSpatialConfirmAction();
+              }
+              return;
+            }
           }
         }
 
@@ -1856,14 +1859,7 @@
             adjustPageJumpModalValueClient(ev.shiftKey ? 5 : 1);
             return;
           }
-          const hasOverlayAboveModalRight = Boolean(
-            getTopTpVaultOverlayClient() ||
-            (typeof isManualNoTmdbModalOpenClient === "function" && isManualNoTmdbModalOpenClient()) ||
-            document.getElementById("customDialogRoot")?.firstElementChild ||
-            document.getElementById("subModalOverlayRoot")?.firstElementChild ||
-            document.getElementById("lightboxRoot")?.firstElementChild ||
-            document.getElementById("personSpotlightOverlayRoot")?.firstElementChild
-          );
+          const hasOverlayAboveModalRight = Boolean(getTopBlockingModalOverlayClient());
           const modalOpen = Boolean(document.getElementById("modalRoot")?.firstElementChild);
           if (modalOpen && !hasOverlayAboveModalRight && !state.sidebarOpen && ev.shiftKey && !isTypingInInput) {
             cancelModalArrowHold();
@@ -1910,14 +1906,7 @@
             adjustPageJumpModalValueClient(ev.shiftKey ? -5 : -1);
             return;
           }
-          const hasOverlayAboveModalLeft = Boolean(
-            getTopTpVaultOverlayClient() ||
-            (typeof isManualNoTmdbModalOpenClient === "function" && isManualNoTmdbModalOpenClient()) ||
-            document.getElementById("customDialogRoot")?.firstElementChild ||
-            document.getElementById("subModalOverlayRoot")?.firstElementChild ||
-            document.getElementById("lightboxRoot")?.firstElementChild ||
-            document.getElementById("personSpotlightOverlayRoot")?.firstElementChild
-          );
+          const hasOverlayAboveModalLeft = Boolean(getTopBlockingModalOverlayClient());
           const modalOpen = Boolean(document.getElementById("modalRoot")?.firstElementChild);
           if (modalOpen && !hasOverlayAboveModalLeft && !state.sidebarOpen && ev.shiftKey && !isTypingInInput) {
             cancelModalArrowHold();
@@ -2130,13 +2119,7 @@
         // Type-to-Search: Sobald auf der Tastatur ein Buchstabe/Zahl getippt wird, startet automatisch die Suche!
         if (!isTypingInInput && !ev.ctrlKey && !ev.metaKey && !ev.altKey && ev.key.length === 1 && /[a-zA-Z0-9äöüÄÖÜß]/.test(ev.key)) {
           const modalOpen = Boolean(document.getElementById("modalRoot")?.firstElementChild);
-          const dialogOpen = Boolean(document.getElementById("customDialogRoot")?.firstElementChild);
-          const subModalOpen = Boolean(document.getElementById("subModalOverlayRoot")?.firstElementChild);
-          const pageJumpOpen = Boolean(document.getElementById("pageJumpModalRoot")?.firstElementChild);
-          const lightboxOpen = Boolean(document.getElementById("lightboxRoot")?.firstElementChild);
-          const spotlightOpen = Boolean(document.getElementById("personSpotlightOverlayRoot")?.firstElementChild);
-          const vaultOverlayOpen = Boolean(getTopTpVaultOverlayClient());
-          const manual900mOpen = Boolean(isManualNoTmdbModalOpenClient());
+          const blockingOverlayOpen = Boolean(getTopBlockingModalOverlayClient());
           const fgCinemaOpen = Boolean(getActiveForegroundCinemaContextClient());
           const elevForType = document.getElementById("tvQuickJumpElevator");
           const rmOpen = Boolean(
@@ -2147,13 +2130,7 @@
           const genreOverlayOpenType = Boolean(document.getElementById("searchGenreDropdownOverlay")?.classList.contains("open"));
           if (
             !modalOpen &&
-            !dialogOpen &&
-            !subModalOpen &&
-            !pageJumpOpen &&
-            !lightboxOpen &&
-            !spotlightOpen &&
-            !vaultOverlayOpen &&
-            !manual900mOpen &&
+            !blockingOverlayOpen &&
             !fgCinemaOpen &&
             !rmOpen &&
             !state.sidebarOpen &&
@@ -2246,12 +2223,25 @@
       let lastGamepadStepAt = 0;
       let lastGamepadZoomAt = 0;
       let lastGamepadActivityAt = 0;
+      let gamepadLastRafTs = 0;
       let activeControllerBrand = "";
       let gamepadVerticalHeld = false;
       let gamepadBtnAPrevPressed = false;
       let gamepadBtnADownAt = 0;
       let gamepadBtnACardEl = null;
       let gamepadBtnAHoldFired = false;
+      const gamepadPrevButtons = {
+        A: false,
+        B: false,
+        X: false,
+        Y: false,
+        LB: false,
+        RB: false,
+        Select: false,
+        Start: false,
+        R3: false
+      };
+      const gamepadActionCooldowns = Object.create(null);
 
       function isPlayStationControllerClient(gpId) {
         const s = String(gpId || "").toLowerCase();
@@ -2346,6 +2336,12 @@
           gamepadBtnACardEl = null;
         }
         if (typeof gamepadBtnAPrevPressed !== "undefined") gamepadBtnAPrevPressed = false;
+        if (typeof gamepadLastRafTs !== "undefined") gamepadLastRafTs = 0;
+        if (typeof gamepadPrevButtons === "object" && gamepadPrevButtons) {
+          for (const k in gamepadPrevButtons) {
+            gamepadPrevButtons[k] = false;
+          }
+        }
         if (typeof gamepadVerticalHeld !== "undefined") gamepadVerticalHeld = false;
         if (typeof window !== "undefined") window._tpGpLastHeldDir = "";
         if (typeof verticalHoldTimer !== "undefined" && verticalHoldTimer) {

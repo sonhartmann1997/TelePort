@@ -1128,6 +1128,37 @@
           (typeof window.isCurrentDeviceTvModeClient === "function" && window.isCurrentDeviceTvModeClient())
         );
 
+        const focusK3SheetInitialTargetClient = (backdropEl) => {
+          if (!backdropEl || !backdropEl.isConnected) return;
+          if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
+            try { invalidateSpatialVisibleFocusablesCache(); } catch (_ic) {}
+          }
+          const isValidTarget = (el) => Boolean(el && backdropEl.contains(el) && !el.disabled && !el.hidden);
+          const pick = (id) => {
+            const el = document.getElementById(id);
+            return isValidTarget(el) ? el : null;
+          };
+          const target =
+            pick("tpK3TofuConfirmBtn") ||
+            pick("tpK3MagicStartBtn") ||
+            pick("tpK3RefreshTicketBtn") ||
+            (isTv
+              ? (pick("tpK3PairWithPhoneQrBtn") || pick("tpK3OpenLivePairBtn") || pick("tpK3CodeSubmitBtn") || pick("tpK3CloseSheetBtn"))
+              : (pick("tpK3AccessCodeInput") || pick("tpK3PairWithPhoneQrBtn") || pick("tpK3CodeSubmitBtn") || pick("tpK3CloseSheetBtn"))) ||
+            backdropEl.querySelector("button:not(:disabled), input:not(:disabled)") ||
+            null;
+          if (!target) return;
+          const autoSpatial = typeof shouldUseAutoSpatialFocusClient === "function" && shouldUseAutoSpatialFocusClient();
+          if (autoSpatial && typeof jumpSpatialFocus === "function") {
+            try { jumpSpatialFocus(target, false); } catch (_fe) {}
+            if (!isTv || target.tagName !== "INPUT") {
+              try { target.focus({ preventScroll: true }); } catch (_fe2) {}
+            }
+          } else if (!isTv) {
+            try { target.focus({ preventScroll: true }); } catch (_fe3) {}
+          }
+        };
+
         const wrapInFixedSheetBackdrop = (cardEl, canDismissBackdrop) => {
           const backdrop = tpElClient("div", {
             "id": "tpK3SheetBackdrop",
@@ -1143,6 +1174,18 @@
               }
             });
           }
+          setTimeout(() => {
+            if (!backdrop.isConnected) return;
+            const activeEl = document.activeElement;
+            const spatialCur = typeof currentSpatialEl !== "undefined" ? currentSpatialEl : null;
+            const hasActiveInside = Boolean(
+              (activeEl && activeEl !== document.body && backdrop.contains(activeEl) && !activeEl.disabled) ||
+              (spatialCur && backdrop.contains(spatialCur) && !spatialCur.disabled)
+            );
+            if (!hasActiveInside) {
+              focusK3SheetInitialTargetClient(backdrop);
+            }
+          }, 0);
           return backdrop;
         };
 
@@ -1276,11 +1319,27 @@
             }
             setTimeout(() => {
               const firstTarget = isTv
-                ? (document.getElementById("tpK3OpenLivePairBtn") || document.getElementById("tpK3CloseSheetBtn"))
-                : (document.getElementById("tpK3AccessCodeInput") || document.getElementById("tpK3CodeSubmitBtn"));
-              if (firstTarget) {
+                ? (
+                    document.getElementById("tpK3TofuConfirmBtn") ||
+                    document.getElementById("tpK3RefreshTicketBtn") ||
+                    document.getElementById("tpK3PairWithPhoneQrBtn") ||
+                    document.getElementById("tpK3OpenLivePairBtn") ||
+                    document.getElementById("tpK3CodeSubmitBtn") ||
+                    document.getElementById("tpK3CloseSheetBtn")
+                  )
+                : (
+                    document.getElementById("tpK3TofuConfirmBtn") ||
+                    document.getElementById("tpK3RefreshTicketBtn") ||
+                    document.getElementById("tpK3AccessCodeInput") ||
+                    document.getElementById("tpK3PairWithPhoneQrBtn") ||
+                    document.getElementById("tpK3CodeSubmitBtn")
+                  );
+              if (firstTarget && !firstTarget.disabled) {
                 if (typeof shouldUseAutoSpatialFocusClient === "function" && shouldUseAutoSpatialFocusClient() && typeof jumpSpatialFocus === "function") {
                   jumpSpatialFocus(firstTarget, false);
+                  if (!isTv || firstTarget.tagName !== "INPUT") {
+                    try { firstTarget.focus({ preventScroll: true }); } catch (_fe0) {}
+                  }
                 } else if (!isTv && firstTarget.tagName === "INPUT") {
                   try { firstTarget.focus({ preventScroll: true }); } catch (_fe) {}
                 }

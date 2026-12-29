@@ -1,7 +1,8 @@
-      function pollGamepadNavigation() {
+      function pollGamepadNavigation(rafTs) {
         gamepadPollRafId = 0;
         if (!gamepadPollActive || document.hidden) {
           gamepadPollActive = false;
+          gamepadLastRafTs = 0;
           return;
         }
         try {
@@ -18,17 +19,68 @@
           }
           if (gp) {
             const now = Date.now();
+            const rafNow = typeof rafTs === "number" && Number.isFinite(rafTs) ? rafTs : (typeof performance !== "undefined" && performance.now ? performance.now() : now);
+            const dt = gamepadLastRafTs > 0
+              ? Math.min(0.05, Math.max(0.004, (rafNow - gamepadLastRafTs) / 1000))
+              : (1 / 60);
+            gamepadLastRafTs = rafNow;
+
             const axX = gp.axes?.[0] || 0;
             const axY = gp.axes?.[1] || 0;
             const rightStickX = gp.axes?.[2] || 0;
             const rightStickY = gp.axes?.[3] || 0;
             const activeCinemaCtx = getActiveForegroundCinemaContextClient();
 
+            const rawBtnA = Boolean(gp.buttons?.[0]?.pressed);
+            const rawBtnB = Boolean(gp.buttons?.[1]?.pressed);
+            const rawBtnX = Boolean(gp.buttons?.[2]?.pressed);
+            const rawBtnY = Boolean(gp.buttons?.[3]?.pressed);
+            const rawBtnLB = Boolean(gp.buttons?.[4]?.pressed);
+            const rawBtnRB = Boolean(gp.buttons?.[5]?.pressed);
+            const rawBtnSelect = Boolean(gp.buttons?.[8]?.pressed);
+            const rawBtnStart = Boolean(gp.buttons?.[9]?.pressed);
+            const rawBtnR3 = Boolean(gp.buttons?.[11]?.pressed);
+
+            const edgeA = rawBtnA && !gamepadPrevButtons.A;
+            const edgeB = rawBtnB && !gamepadPrevButtons.B;
+            const edgeX = rawBtnX && !gamepadPrevButtons.X;
+            const edgeY = rawBtnY && !gamepadPrevButtons.Y;
+            const edgeLB = rawBtnLB && !gamepadPrevButtons.LB;
+            const edgeRB = rawBtnRB && !gamepadPrevButtons.RB;
+            const edgeSelect = rawBtnSelect && !gamepadPrevButtons.Select;
+            const edgeStart = rawBtnStart && !gamepadPrevButtons.Start;
+            const edgeR3 = rawBtnR3 && !gamepadPrevButtons.R3;
+
+            const canRunGpAction = (actionKey, cooldownMs) => {
+              const prevAt = gamepadActionCooldowns[actionKey] || 0;
+              if (now - prevAt < cooldownMs) return false;
+              gamepadActionCooldowns[actionKey] = now;
+              return true;
+            };
+            const syncPrevGpButtons = () => {
+              gamepadPrevButtons.A = rawBtnA;
+              gamepadPrevButtons.B = rawBtnB;
+              gamepadPrevButtons.X = rawBtnX;
+              gamepadPrevButtons.Y = rawBtnY;
+              gamepadPrevButtons.LB = rawBtnLB;
+              gamepadPrevButtons.RB = rawBtnRB;
+              gamepadPrevButtons.Select = rawBtnSelect;
+              gamepadPrevButtons.Start = rawBtnStart;
+              gamepadPrevButtons.R3 = rawBtnR3;
+              gamepadBtnAPrevPressed = rawBtnA;
+            };
+
             // Isolierte Trailer-Player Controller-Steuerung (inkl. Pause-Menü & Endcard) ohne jegliche Überschneidung mit dem Hintergrund!
             if (activeCinemaCtx) {
+              if (gamepadBtnACardEl) {
+                try { gamepadBtnACardEl.classList.remove("is-enter-holding"); } catch (_hcErr) {}
+                gamepadBtnACardEl = null;
+                gamepadBtnADownAt = 0;
+                gamepadBtnAHoldFired = false;
+              }
               const btnL2 = Boolean(gp.buttons?.[6]?.pressed || (gp.buttons?.[6]?.value || 0) > 0.45);
               const btnR2 = Boolean(gp.buttons?.[7]?.pressed || (gp.buttons?.[7]?.value || 0) > 0.45);
-              if ((btnL2 || btnR2) && now - lastGamepadZoomAt > 175) {
+              if ((btnL2 || btnR2) && canRunGpAction("cinemaVol", 175)) {
                 lastGamepadZoomAt = now;
                 lastGamepadActivityAt = now;
                 engageKeyboardNavMode();
@@ -39,69 +91,78 @@
                 else if (activeCinemaCtx.mode === "hero" && typeof adjustHeroCinemaVolumeStepClient === "function") adjustHeroCinemaVolumeStepClient(volDelta);
               }
 
-              if (now - lastGamepadStepAt > 180) {
-                const up = Boolean(gp.buttons?.[12]?.pressed || axY < -0.55);
-                const down = Boolean(gp.buttons?.[13]?.pressed || axY > 0.55);
-                const left = Boolean(gp.buttons?.[14]?.pressed || axX < -0.55);
-                const right = Boolean(gp.buttons?.[15]?.pressed || axX > 0.55);
-                const btnA = gp.buttons?.[0]?.pressed;
-                const btnB = gp.buttons?.[1]?.pressed;
-                const btnX = gp.buttons?.[2]?.pressed;
-                const btnY = gp.buttons?.[3]?.pressed;
-                const btnLB = gp.buttons?.[4]?.pressed;
-                const btnRB = gp.buttons?.[5]?.pressed;
-                const btnR3 = gp.buttons?.[11]?.pressed;
+              const upC = Boolean(gp.buttons?.[12]?.pressed || axY < -0.55);
+              const downC = Boolean(gp.buttons?.[13]?.pressed || axY > 0.55);
+              const leftC = Boolean(gp.buttons?.[14]?.pressed || axX < -0.55);
+              const rightC = Boolean(gp.buttons?.[15]?.pressed || axX > 0.55);
+              const cinemaDirHeld = upC ? "up" : downC ? "down" : leftC ? "left" : rightC ? "right" : "";
+              if (!cinemaDirHeld) {
+                window._tpGpLastHeldDir = "";
+                window._tpGpDirHoldStartAt = 0;
+              }
+              const isCinemaDirEdge = Boolean(cinemaDirHeld && cinemaDirHeld !== window._tpGpLastHeldDir);
+              const isCinemaDirRepeat = Boolean(
+                cinemaDirHeld &&
+                !isCinemaDirEdge &&
+                (now - (window._tpGpDirHoldStartAt || 0) >= 210) &&
+                (now - lastGamepadStepAt >= 180)
+              );
+              const anyCinemaActionEdge = edgeA || edgeB || edgeX || edgeY || edgeLB || edgeRB || edgeStart || edgeSelect || edgeR3;
 
-                if (up || down || left || right || btnA || btnB || btnX || btnY || btnLB || btnRB || btnR3) {
-                  lastGamepadActivityAt = now;
-                  engageKeyboardNavMode();
-                  syncControllerHudBarClient(gp);
-                }
-
-                if (up) { navigateCinemaPlayerFocusClient("up", activeCinemaCtx); lastGamepadStepAt = now; }
-                else if (down) { navigateCinemaPlayerFocusClient("down", activeCinemaCtx); lastGamepadStepAt = now; }
-                else if (left) { navigateCinemaPlayerFocusClient("left", activeCinemaCtx); lastGamepadStepAt = now; }
-                else if (right) { navigateCinemaPlayerFocusClient("right", activeCinemaCtx); lastGamepadStepAt = now; }
-                else if (btnA) {
-                  confirmCinemaPlayerFocusClient(activeCinemaCtx);
-                  lastGamepadStepAt = now + 130;
-                }
-                else if (btnB) {
-                  if (activeCinemaCtx.mode === "detail" && typeof exitDetailForegroundTrailerModeClient === "function") exitDetailForegroundTrailerModeClient();
-                  else if (activeCinemaCtx.mode === "hero" && typeof exitHeroForegroundTrailerModeClient === "function") exitHeroForegroundTrailerModeClient();
-                  lastGamepadStepAt = now + 180;
-                }
-                else if (btnX) {
-                  wakeActiveCinemaDockClient(activeCinemaCtx);
-                  if (activeCinemaCtx.mode === "detail" && typeof toggleDetailCinemaSubtitlesClient === "function") toggleDetailCinemaSubtitlesClient();
-                  else if (activeCinemaCtx.mode === "hero" && typeof toggleHeroCinemaSubtitlesClient === "function") toggleHeroCinemaSubtitlesClient();
-                  lastGamepadStepAt = now + 180;
-                }
-                else if (btnY) {
-                  wakeActiveCinemaDockClient(activeCinemaCtx);
-                  if (activeCinemaCtx.mode === "detail" && typeof toggleDetailBackgroundTeaserAudioClient === "function") toggleDetailBackgroundTeaserAudioClient();
-                  else if (activeCinemaCtx.mode === "hero" && typeof toggleHeroBackgroundTeaserAudioClient === "function") toggleHeroBackgroundTeaserAudioClient();
-                  lastGamepadStepAt = now + 180;
-                }
-                else if (btnLB || btnRB) {
-                  wakeActiveCinemaDockClient(activeCinemaCtx);
-                  if (activeCinemaCtx.isEnded) {
-                    navigateCinemaPlayerFocusClient(btnRB ? "right" : "left", activeCinemaCtx);
-                  } else {
-                    const seekSec = btnRB ? 10 : -10;
-                    if (activeCinemaCtx.mode === "detail" && typeof seekDetailCinemaRelativeClient === "function") seekDetailCinemaRelativeClient(seekSec);
-                    else if (activeCinemaCtx.mode === "hero" && typeof seekHeroCinemaRelativeClient === "function") seekHeroCinemaRelativeClient(seekSec);
-                  }
-                  lastGamepadStepAt = now + 160;
-                }
-                else if (btnR3) {
-                  wakeActiveCinemaDockClient(activeCinemaCtx);
-                  if (activeCinemaCtx.mode === "detail" && typeof restartDetailCinemaTrailerClient === "function") restartDetailCinemaTrailerClient();
-                  else if (activeCinemaCtx.mode === "hero" && typeof restartHeroCinemaTrailerClient === "function") restartHeroCinemaTrailerClient();
-                  lastGamepadStepAt = now + 220;
-                }
+              if (isCinemaDirEdge || isCinemaDirRepeat || anyCinemaActionEdge) {
+                lastGamepadActivityAt = now;
+                engageKeyboardNavMode();
+                syncControllerHudBarClient(gp);
               }
 
+              if (cinemaDirHeld && (isCinemaDirEdge || isCinemaDirRepeat)) {
+                if (isCinemaDirEdge) {
+                  window._tpGpLastHeldDir = cinemaDirHeld;
+                  window._tpGpDirHoldStartAt = now;
+                }
+                navigateCinemaPlayerFocusClient(cinemaDirHeld, activeCinemaCtx);
+                lastGamepadStepAt = now;
+              }
+              if (edgeA && canRunGpAction("cinemaA", 160)) {
+                confirmCinemaPlayerFocusClient(activeCinemaCtx);
+              } else if (edgeB && canRunGpAction("cinemaB", 200)) {
+                if (activeCinemaCtx.mode === "detail" && typeof exitDetailForegroundTrailerModeClient === "function") exitDetailForegroundTrailerModeClient();
+                else if (activeCinemaCtx.mode === "hero" && typeof exitHeroForegroundTrailerModeClient === "function") exitHeroForegroundTrailerModeClient();
+              } else if (edgeStart && canRunGpAction("cinemaStart", 200)) {
+                wakeActiveCinemaDockClient(activeCinemaCtx);
+                if (activeCinemaCtx.isEnded) {
+                  if (activeCinemaCtx.mode === "detail" && typeof restartDetailCinemaTrailerClient === "function") restartDetailCinemaTrailerClient();
+                  else if (activeCinemaCtx.mode === "hero" && typeof restartHeroCinemaTrailerClient === "function") restartHeroCinemaTrailerClient();
+                } else {
+                  if (activeCinemaCtx.mode === "detail" && typeof toggleDetailCinemaPlayPauseClient === "function") toggleDetailCinemaPlayPauseClient();
+                  else if (activeCinemaCtx.mode === "hero" && typeof toggleHeroCinemaPlayPauseClient === "function") toggleHeroCinemaPlayPauseClient();
+                }
+              } else if (edgeSelect && canRunGpAction("cinemaSelect", 240)) {
+                wakeActiveCinemaDockClient(activeCinemaCtx);
+              } else if (edgeX && canRunGpAction("cinemaX", 200)) {
+                wakeActiveCinemaDockClient(activeCinemaCtx);
+                if (activeCinemaCtx.mode === "detail" && typeof toggleDetailCinemaSubtitlesClient === "function") toggleDetailCinemaSubtitlesClient();
+                else if (activeCinemaCtx.mode === "hero" && typeof toggleHeroCinemaSubtitlesClient === "function") toggleHeroCinemaSubtitlesClient();
+              } else if (edgeY && canRunGpAction("cinemaY", 200)) {
+                wakeActiveCinemaDockClient(activeCinemaCtx);
+                if (activeCinemaCtx.mode === "detail" && typeof toggleDetailBackgroundTeaserAudioClient === "function") toggleDetailBackgroundTeaserAudioClient();
+                else if (activeCinemaCtx.mode === "hero" && typeof toggleHeroBackgroundTeaserAudioClient === "function") toggleHeroBackgroundTeaserAudioClient();
+              } else if ((edgeLB || edgeRB) && canRunGpAction("cinemaLBRB", 160)) {
+                wakeActiveCinemaDockClient(activeCinemaCtx);
+                if (activeCinemaCtx.isEnded) {
+                  navigateCinemaPlayerFocusClient(edgeRB ? "right" : "left", activeCinemaCtx);
+                } else {
+                  const seekSec = edgeRB ? 10 : -10;
+                  if (activeCinemaCtx.mode === "detail" && typeof seekDetailCinemaRelativeClient === "function") seekDetailCinemaRelativeClient(seekSec);
+                  else if (activeCinemaCtx.mode === "hero" && typeof seekHeroCinemaRelativeClient === "function") seekHeroCinemaRelativeClient(seekSec);
+                }
+              } else if (edgeR3 && canRunGpAction("cinemaR3", 240)) {
+                wakeActiveCinemaDockClient(activeCinemaCtx);
+                if (activeCinemaCtx.mode === "detail" && typeof restartDetailCinemaTrailerClient === "function") restartDetailCinemaTrailerClient();
+                else if (activeCinemaCtx.mode === "hero" && typeof restartHeroCinemaTrailerClient === "function") restartHeroCinemaTrailerClient();
+              }
+
+              syncPrevGpButtons();
               if (lastGamepadActivityAt && now - lastGamepadActivityAt > 8500) {
                 const hud = document.getElementById("controllerHudBar");
                 if (hud) hud.classList.remove("visible");
@@ -112,13 +173,16 @@
               return;
             }
 
-            // Rechter Analog-Stick (axes[2], axes[3]): Butterweiches 60fps Scrollen ohne Fokus-Sprung!
-            if (Math.abs(rightStickY) > 0.18 || Math.abs(rightStickX) > 0.22) {
+            const topBlockingOverlayGp = getTopBlockingModalOverlayClient();
+            const hasTopOverlayGp = Boolean(topBlockingOverlayGp);
+
+            // Rechter Analog-Stick (axes[2], axes[3]): Framerate-unabhängiges Scrollen (dt-skaliert) – strikt gesperrt bei blockierendem Overlay!
+            if (!hasTopOverlayGp && (Math.abs(rightStickY) > 0.18 || Math.abs(rightStickX) > 0.22)) {
               lastGamepadActivityAt = now;
               syncControllerHudBarClient(gp);
               userScrolledRecently = true;
-              const dy = Math.abs(rightStickY) > 0.18 ? (rightStickY * 18) : 0;
-              const dx = Math.abs(rightStickX) > 0.22 ? (rightStickX * 16) : 0;
+              const dy = Math.abs(rightStickY) > 0.18 ? (rightStickY * 1080 * dt) : 0;
+              const dx = Math.abs(rightStickX) > 0.22 ? (rightStickX * 960 * dt) : 0;
               const hasSbSub = Boolean(state.sidebarOpen && (state.sidebarTab || document.getElementById("filterSidebarDrawer")?.classList.contains("has-subpanel")));
               const subBody = hasSbSub ? (document.querySelector("#sidebarRightSubPanel .sidebar-sub-body") || document.getElementById("sidebarRightSubPanel")) : null;
               const sbBody = state.sidebarOpen ? document.getElementById("sidebarDrawerBody") : null;
@@ -139,11 +203,11 @@
               }
             }
 
-            // L2 / LT (buttons[6]) & R2 / RT (buttons[7]): Standardmäßig 5-Zeilen-/Seiten-Blättern (optional umschaltbar auf Live-Zoom)
+            // L2 / LT (buttons[6]) & R2 / RT (buttons[7]): Seiten-Blättern / Live-Zoom – strikt gesperrt bei blockierendem Overlay!
             const btnL2 = Boolean(gp.buttons?.[6]?.pressed || (gp.buttons?.[6]?.value || 0) > 0.45);
             const btnR2 = Boolean(gp.buttons?.[7]?.pressed || (gp.buttons?.[7]?.value || 0) > 0.45);
             const triggerCooldown = controllerL2R2Mode === "zoom" ? 175 : 260;
-            if ((btnL2 || btnR2) && now - lastGamepadZoomAt > triggerCooldown) {
+            if (!hasTopOverlayGp && (btnL2 || btnR2) && canRunGpAction("triggerL2R2", triggerCooldown)) {
               lastGamepadZoomAt = now;
               lastGamepadActivityAt = now;
               engageKeyboardNavMode();
@@ -169,8 +233,7 @@
             }
 
             // ✕ / A auf Film-Cover: Kurz drücken = Direkt Details, Gedrückthalten (>= 380ms) = Instant-Trailer!
-            const rawBtnA = Boolean(gp.buttons?.[0]?.pressed);
-            if (rawBtnA && !gamepadBtnAPrevPressed && isCatalogCardDirectlyActiveClient()) {
+            if (edgeA && isCatalogCardDirectlyActiveClient()) {
               gamepadBtnADownAt = now;
               gamepadBtnACardEl = currentSpatialEl;
               gamepadBtnAHoldFired = false;
@@ -185,7 +248,7 @@
               if (currentSpatialEl === holdTarget) {
                 triggerCardTrailerByElClient(holdTarget, null);
               }
-              lastGamepadStepAt = now + 220;
+              gamepadActionCooldowns.btnA = now;
             } else if (!rawBtnA && gamepadBtnAPrevPressed && gamepadBtnACardEl) {
               const relCard = gamepadBtnACardEl;
               const wasHold = gamepadBtnAHoldFired;
@@ -196,10 +259,9 @@
               if (!wasHold && currentSpatialEl === relCard) {
                 resetVerticalTurboStreakClient();
                 relCard.click();
-                lastGamepadStepAt = now + 120;
+                gamepadActionCooldowns.btnA = now;
               }
             }
-            gamepadBtnAPrevPressed = rawBtnA;
 
             const up = upHeld;
             const down = downHeld;
@@ -217,26 +279,13 @@
               (now - (window._tpGpDirHoldStartAt || 0) >= 210) &&
               (now - lastGamepadStepAt >= 105)
             );
-            const btnA = rawBtnA && !gamepadBtnACardEl;
-            const btnB = Boolean(gp.buttons?.[1]?.pressed);
-            const btnX = Boolean(gp.buttons?.[2]?.pressed);
-            const btnY = Boolean(gp.buttons?.[3]?.pressed);
-            const btnLB = Boolean(gp.buttons?.[4]?.pressed);
-            const btnRB = Boolean(gp.buttons?.[5]?.pressed);
-            const btnStart = Boolean(gp.buttons?.[9]?.pressed);
-            const btnR3 = Boolean(gp.buttons?.[11]?.pressed);
-            const anyActionBtn = btnA || btnB || btnX || btnY || btnLB || btnRB || btnStart || btnR3;
-            const isActionBtnReady = Boolean(anyActionBtn && (now - lastGamepadStepAt >= 150));
+            const edgeANonCard = Boolean(edgeA && !gamepadBtnACardEl);
+            const anyActionEdge = edgeANonCard || edgeB || edgeX || edgeY || edgeLB || edgeRB || edgeSelect || edgeStart || edgeR3;
 
-            if (isFreshDirEdge || isDirRepeatReady || isActionBtnReady) {
+            if (isFreshDirEdge || isDirRepeatReady || anyActionEdge) {
               lastGamepadActivityAt = now;
               engageKeyboardNavMode();
               syncControllerHudBarClient(gp);
-              const hasTopOverlayGp = Boolean(
-                getTopTpVaultOverlayClient() ||
-                document.getElementById("customDialogRoot")?.firstElementChild ||
-                isManualNoTmdbModalOpenClient()
-              );
 
               if (curDirHeld && (isFreshDirEdge || isDirRepeatReady)) {
                 if (isFreshDirEdge) {
@@ -249,17 +298,14 @@
                 else if (curDirHeld === "right") { resetVerticalTurboStreakClient(); moveSpatialFocus("right", false, !isFreshDirEdge); }
                 lastGamepadStepAt = now;
               }
-              else if (btnStart && !hasTopOverlayGp && isCatalogCardDirectlyActiveClient()) {
+
+              if (edgeStart && !hasTopOverlayGp && isCatalogCardDirectlyActiveClient() && canRunGpAction("btnStart", 240)) {
                 resetVerticalTurboStreakClient();
                 triggerCardTrailerByElClient(currentSpatialEl, null);
-                lastGamepadStepAt = now + 220;
-              }
-              else if (btnA && currentSpatialEl) {
+              } else if (edgeANonCard && currentSpatialEl && canRunGpAction("btnA", 150)) {
                 resetVerticalTurboStreakClient();
                 handleSpatialConfirmAction();
-                lastGamepadStepAt = now + 120;
-              }
-              else if (btnB) {
+              } else if (edgeB && canRunGpAction("btnB", 180)) {
                 resetVerticalTurboStreakClient();
                 if (typeof window.handleTelePortNativeBack === "function") {
                   if (!window.handleTelePortNativeBack(true)) {
@@ -268,9 +314,26 @@
                 } else {
                   goBack();
                 }
-                lastGamepadStepAt = now + 150;
-              }
-              else if (btnX && !hasTopOverlayGp) {
+              } else if (edgeSelect && canRunGpAction("btnSelect", 240)) {
+                resetVerticalTurboStreakClient();
+                if (document.getElementById("tpKeyboardHelpModal") && typeof toggleKeyboardNavigationHelpOverlayClient === "function") {
+                  toggleKeyboardNavigationHelpOverlayClient();
+                } else if (!hasTopOverlayGp) {
+                  const openModalBdSel = document.querySelector("#modalRoot .modal-backdrop");
+                  if (openModalBdSel) {
+                    const moreBtnSel = document.getElementById("modalMoreActionsBtn") || document.getElementById("detailCreditsDrawerEl");
+                    if (moreBtnSel) {
+                      moreBtnSel.click();
+                    } else if (typeof toggleKeyboardNavigationHelpOverlayClient === "function") {
+                      toggleKeyboardNavigationHelpOverlayClient();
+                    }
+                  } else if (typeof toggleFilterSidebar === "function") {
+                    toggleFilterSidebar();
+                  } else if (typeof toggleKeyboardNavigationHelpOverlayClient === "function") {
+                    toggleKeyboardNavigationHelpOverlayClient();
+                  }
+                }
+              } else if (edgeX && !hasTopOverlayGp && canRunGpAction("btnX", 200)) {
                 const modalWlBtn = document.getElementById("modalWishlistBtn");
                 if (modalWlBtn && document.getElementById("modalRoot")?.firstElementChild) {
                   modalWlBtn.click();
@@ -284,9 +347,7 @@
                     if (heroWl) heroWl.click();
                   }
                 }
-                lastGamepadStepAt = now + 180;
-              }
-              else if (btnY && !hasTopOverlayGp) {
+              } else if (edgeY && !hasTopOverlayGp && canRunGpAction("btnY", 220)) {
                 if (state.sidebarOpen) closeFilterSidebar();
                 const sInp = document.getElementById("searchInput");
                 if (sInp) {
@@ -294,30 +355,24 @@
                   onSearchInputFocus();
                   sInp.focus();
                 }
-                lastGamepadStepAt = now + 180;
-              }
-              else if (btnR3) {
+              } else if (edgeR3 && canRunGpAction("btnR3", 240)) {
                 resetUiScale();
-                lastGamepadStepAt = now + 220;
-              }
-              else if (btnLB && !hasTopOverlayGp) {
+              } else if (edgeLB && !hasTopOverlayGp && canRunGpAction("btnLB", 180)) {
                 if (document.getElementById("modalRoot")?.firstElementChild && document.getElementById("modalAdjPrevBtn")) {
                   navigateDetailModalAdjacent(-1);
                 } else {
                   setHeroSlideIndex(state.heroIndex - 1);
                 }
-                lastGamepadStepAt = now + 160;
-              }
-              else if (btnRB && !hasTopOverlayGp) {
+              } else if (edgeRB && !hasTopOverlayGp && canRunGpAction("btnRB", 180)) {
                 if (document.getElementById("modalRoot")?.firstElementChild && document.getElementById("modalAdjNextBtn")) {
                   navigateDetailModalAdjacent(1);
                 } else {
                   setHeroSlideIndex(state.heroIndex + 1);
                 }
-                lastGamepadStepAt = now + 160;
               }
             }
 
+            syncPrevGpButtons();
             if (lastGamepadActivityAt && now - lastGamepadActivityAt > 8500) {
               const hud = document.getElementById("controllerHudBar");
               if (hud) hud.classList.remove("visible");
@@ -341,6 +396,7 @@
             gamepadPollRafId = 0;
           }
           gamepadPollActive = false;
+          gamepadLastRafTs = 0;
         } else if (hasConnectedGamepadClient()) {
           startGamepadPollLoopClient();
         }
@@ -2783,10 +2839,10 @@
               const returnEl = vaultOverlayReturnFocusMap.get(anyRemovedId) || null;
               vaultOverlayReturnFocusMap.delete(anyRemovedId);
               if (typeof shouldUseAutoSpatialFocusClient === "function" && shouldUseAutoSpatialFocusClient()) {
-                if (returnEl && !getTopTpVaultOverlayClient()) {
+                if (returnEl && !getTopBlockingModalOverlayClient()) {
                   setTimeout(() => {
                     if (typeof shouldUseAutoSpatialFocusClient === "function" && !shouldUseAutoSpatialFocusClient()) return;
-                    if (returnEl.isConnected && isSpatialElTrulyVisibleClient(returnEl) && !getTopTpVaultOverlayClient()) {
+                    if (returnEl.isConnected && isSpatialElTrulyVisibleClient(returnEl) && !getTopBlockingModalOverlayClient()) {
                       jumpSpatialFocus(returnEl, false);
                     }
                   }, 25);
