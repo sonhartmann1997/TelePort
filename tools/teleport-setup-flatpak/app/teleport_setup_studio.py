@@ -123,6 +123,7 @@ from studio_modules.helpers_diagnostics import (  # noqa: E402, F401
     normalize_admin_pubkey_b64u,
     platform_icon_and_label,
     proposal_status_pill_info,
+    sort_cockpit_entries,
     summarize_live_ampel,
     translate_teleport_cli_error,
     wish_status_pill_info,
@@ -165,6 +166,7 @@ class TelePortSetupWindow(
         self._last_d1_stats: Optional[dict] = None
         self._last_telegram_webhook_result: Optional[dict] = None
         self._adm_filter_status: str = "all"
+        self._adm_sort_by: str = "last_active"
         self._adm_show_orphans: bool = False
         self._adm_search_query: str = ""
         self._adm_auto_loaded: bool = False

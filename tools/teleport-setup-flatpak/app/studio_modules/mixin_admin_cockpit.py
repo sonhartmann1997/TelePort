@@ -42,6 +42,7 @@ from studio_modules.helpers_diagnostics import (
     format_relative_last_seen,
     is_orphan_br_placeholder,
     platform_icon_and_label,
+    sort_cockpit_entries,
     translate_teleport_cli_error,
 )
 
@@ -710,6 +711,22 @@ class AdminCockpitMixin:
         if isinstance(self._last_directory_data, dict):
             self._render_loaded_users_ui(self._last_directory_data)
 
+    def _on_cockpit_sort_changed(self, dropdown: Gtk.DropDown, _pspec) -> None:
+        if self._adm_filter_updating:
+            return
+        idx = int(dropdown.get_selected())
+        sort_codes = getattr(self, "adm_sort_codes", None) or [
+            "last_active",
+            "name_asc",
+            "role",
+            "status",
+            "devices_desc",
+            "newest",
+        ]
+        self._adm_sort_by = sort_codes[idx] if 0 <= idx < len(sort_codes) else "last_active"
+        if isinstance(self._last_directory_data, dict):
+            self._render_loaded_users_ui(self._last_directory_data)
+
     def _on_cockpit_filter_toggled(self, btn: Gtk.ToggleButton, status_key: str) -> None:
         if self._adm_filter_updating:
             return
@@ -889,7 +906,7 @@ class AdminCockpitMixin:
         active_users = sum(1 for u in visible_pool_users if u.get("status") == "active")
         blocked_users = len(visible_pool_users) - active_users
 
-        # Update filter chip counters across all user devices (active + revoked)
+        # Update filter chip counters across all user devices & user-level filters
         all_user_devs = [
             d
             for u in users
@@ -900,6 +917,13 @@ class AdminCockpitMixin:
         waiting_cnt = sum(1 for d in all_user_devs if device_status_bucket(d) == "waiting")
         active_dev_cnt = sum(1 for d in all_user_devs if device_status_bucket(d) == "active")
         revoked_dev_cnt = sum(1 for d in all_user_devs if device_status_bucket(d) == "revoked")
+        pw_users_cnt = sum(1 for u in users if isinstance(u, dict) and bool(u.get("has_br_password")))
+        quarantine_users_cnt = sum(
+            1 for u in users if isinstance(u, dict) and str(u.get("status") or "").strip().lower() == "shadow_quarantine"
+        )
+        banned_users_cnt = sum(
+            1 for u in users if isinstance(u, dict) and str(u.get("status") or "").strip().lower() == "revoked"
+        )
         ready_waiting_cnt = sum(
             1
             for d in all_user_devs
@@ -910,6 +934,12 @@ class AdminCockpitMixin:
             self.adm_filter_btns["waiting"].set_label(f"Wartet ({waiting_cnt})")
             self.adm_filter_btns["active"].set_label(f"Aktiv ({active_dev_cnt})")
             self.adm_filter_btns["revoked"].set_label(f"Widerrufen ({revoked_dev_cnt})")
+            if "has_password" in self.adm_filter_btns:
+                self.adm_filter_btns["has_password"].set_label(f"Passwort ({pw_users_cnt})")
+            if "quarantine" in self.adm_filter_btns:
+                self.adm_filter_btns["quarantine"].set_label(f"Quarantäne ({quarantine_users_cnt})")
+            if "banned" in self.adm_filter_btns:
+                self.adm_filter_btns["banned"].set_label(f"Gesperrt ({banned_users_cnt})")
         if hasattr(self, "adm_orphans_toggle"):
             self.adm_orphans_toggle.set_label(f"Leere Browser-Konten ({orphan_cnt})")
             self.adm_orphans_toggle.set_visible(orphan_cnt > 0 or bool(self._adm_show_orphans))
@@ -973,13 +1003,22 @@ class AdminCockpitMixin:
             query=self._adm_search_query,
             show_orphans=bool(self._adm_show_orphans),
         )
+        filtered_entries = sort_cockpit_entries(
+            filtered_entries,
+            contacts,
+            sort_by=getattr(self, "_adm_sort_by", "last_active"),
+        )
         if not filtered_entries:
             no_match_grp = Adw.PreferencesGroup(title=GLib.markup_escape_text("Keine Treffer im Cockpit"))
             filter_names = {
                 "all": "Alle",
                 "waiting": "Wartet auf Schlüssel",
                 "active": "Aktiv",
-                "revoked": "Widerrufen",
+                "revoked": "Widerrufen / Ausgeloggt",
+                "has_password": "Passwort-Login",
+                "quarantine": "Quarantäne",
+                "banned": "Gesperrt",
+                "orphans": "Leere Browser-Konten",
             }
             cur_f = filter_names.get(self._adm_filter_status, self._adm_filter_status)
             q_hint = f" · Suche: „{self._adm_search_query}“" if self._adm_search_query else ""
@@ -1015,26 +1054,47 @@ class AdminCockpitMixin:
             else:
                 who_txt = f"Hash: {uh[:14]}…"
 
-            has_psk = bool(u.get("has_user_psk"))
-            psk_ver = bool(u.get("psk_verified"))
-            if psk_ver:
-                psk_txt = "Zugang bestätigt"
-            elif has_psk:
-                psk_txt = "Zugang im Tresor"
-            else:
-                psk_txt = "Kein persönlicher Zugang im Tresor"
-
             used_30d, max_30d = count_user_revocations_30d(u)
-            all_u_devs = u.get("devices") or []
-            active_u_devs = [d for d in all_u_devs if not d.get("is_revoked")]
-            u_desc = f"{st_lbl} · {psk_txt} · {len(active_u_devs)} aktiv · {used_30d} von {max_30d} Selbst-Widerrufen verbraucht"
+            all_u_devs = [d for d in (u.get("devices") or []) if isinstance(d, dict)]
+            active_u_devs = [
+                d for d in all_u_devs if not bool(d.get("is_revoked")) and not bool(d.get("is_banned_globally"))
+            ]
+            max_seen_ms = max((int(d.get("last_seen_at") or 0) for d in all_u_devs), default=0)
+            u_last_seen_str = format_relative_last_seen(max_seen_ms)
+            is_browser_acct = uh.lower().startswith("br_")
+            has_br_pw = bool(u.get("has_br_password"))
+            has_vault = bool(u.get("has_recovery_vault"))
+
+            slot_txt = f"{len(active_u_devs)}/4 aktive Geräte (voll)" if len(active_u_devs) >= 4 else f"{len(active_u_devs)}/4 aktive Geräte"
+            u_desc = f"{role_lbl} · {st_lbl} · {slot_txt} · Zuletzt aktiv: {u_last_seen_str}"
 
             u_grp = Adw.PreferencesGroup(
-                title=GLib.markup_escape_text(f"{who_txt} ({role_lbl})"),
+                title=GLib.markup_escape_text(who_txt),
                 description=GLib.markup_escape_text(u_desc),
             )
 
             u_hdr_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4, valign=Gtk.Align.CENTER)
+
+            acct_pill = self._make_status_pill(
+                "Browser-Konto" if is_browser_acct else "Telegram",
+                "tp-pill-neutral" if is_browser_acct else "tp-pill-accent",
+            )
+            acct_pill.set_tooltip_text(
+                "Browser-Konto ohne verknüpfte Telegram-ID (br_…)"
+                if is_browser_acct
+                else "Mit Telegram-Konto verknüpft"
+            )
+            u_hdr_box.append(acct_pill)
+
+            if has_br_pw:
+                pw_pill = self._make_status_pill("Passwort-Login", "tp-pill-active")
+                pw_pill.set_tooltip_text("Browser-Passwort-Login ist für dieses Konto aktiv")
+                u_hdr_box.append(pw_pill)
+
+            if has_vault:
+                vault_pill = self._make_status_pill("Tresor-Backup", "tp-pill-active")
+                vault_pill.set_tooltip_text("Verschlüsseltes Tresor-Backup auf dem Server gespeichert")
+                u_hdr_box.append(vault_pill)
 
             is_vip_user = (u_role != "admin") and bool(u.get("is_vip"))
             if is_vip_user and u_status == "active":
@@ -1070,7 +1130,7 @@ class AdminCockpitMixin:
             u_menu_btn = Gtk.MenuButton()
             u_menu_btn.set_icon_name("view-more-symbolic")
             u_menu_btn.add_css_class("flat")
-            u_menu_btn.set_tooltip_text("Weitere Nutzer-Aktionen (Spitzname, Hash, Quarantäne, Sperren)")
+            u_menu_btn.set_tooltip_text("Weitere Nutzer-Aktionen (Spitzname, Hash, Ausloggen, Quarantäne, Bannen)")
             u_pop = Gtk.Popover()
             u_pop_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
             u_pop_box.add_css_class("tp-popover-menu")
@@ -1110,8 +1170,18 @@ class AdminCockpitMixin:
                     lambda h=uh: self._copy_text_to_clipboard(h, "Konto-Kennung kopiert."),
                 )
             )
-            if u_status == "active":
+            if len(active_u_devs) > 0:
                 u_pop_box.append(Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL))
+                u_pop_box.append(
+                    _make_menu_item(
+                        "system-log-out-symbolic",
+                        f"Alle Geräte ausloggen ({len(active_u_devs)})…",
+                        lambda h=uh, w=who_txt, ac=len(active_u_devs): self._on_admin_logout_all_devices(h, w, ac),
+                    )
+                )
+            elif u_status == "active":
+                u_pop_box.append(Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL))
+            if u_status == "active":
                 u_pop_box.append(
                     _make_menu_item(
                         "security-medium-symbolic",
@@ -1124,7 +1194,7 @@ class AdminCockpitMixin:
                 u_pop_box.append(
                     _make_menu_item(
                         "action-unavailable-symbolic",
-                        "Nutzer sperren…",
+                        "Nutzer dauerhaft bannen…",
                         lambda h=uh, r=u_role, w=who_txt, u30=used_30d, m30=max_30d: self._on_admin_toggle_user_status(
                             h, r, "revoked", w, u30, m30
                         ),
@@ -1142,40 +1212,59 @@ class AdminCockpitMixin:
                 plat_icon, plat_lbl = platform_icon_and_label(str(dev.get("platform") or ""))
                 d_name = str(dev.get("device_name") or did or "Unbenanntes Gerät")
                 is_rev = bool(dev.get("is_revoked"))
+                is_banned = bool(dev.get("is_banned_globally"))
+                is_inactive = is_rev or is_banned
                 seen_str = format_relative_last_seen(int(dev.get("last_seen_at") or 0))
+                created_ms = int(dev.get("created_at") or 0)
+                created_str = format_relative_last_seen(created_ms) if created_ms > 0 else "unbekannt"
+                dev_kv = int(dev.get("max_envelope_key_version") or (kv if dev.get("has_current_key_envelope") else 0))
+                key_lbl = f"Schlüssel v{dev_kv}" if dev_kv > 0 else f"Schlüssel v0 (erwartet v{kv})"
                 pill_txt, pill_cls = device_status_pill_info(dev)
                 dev_bucket = device_status_bucket(dev)
 
-                if is_rev:
+                tier_raw = str(dev.get("device_tier") or "leaf").strip().lower()
+                is_trusted_tier = tier_raw == "trusted"
+                tier_lbl = "Hauptgerät" if is_trusted_tier else "Abspielgerät"
+                tier_cls = "tp-pill-accent" if is_trusted_tier else "tp-pill-neutral"
+
+                if is_banned:
                     rev_str = format_relative_last_seen(int(dev.get("revoked_at") or 0))
-                    detail_hint = f"Widerrufen: {rev_str}"
+                    sub_txt = f"Zuletzt aktiv: {seen_str} · Seit: {created_str} · Dauerhaft gebannt ({rev_str})"
+                elif is_rev:
+                    rev_str = format_relative_last_seen(int(dev.get("revoked_at") or 0))
+                    sub_txt = f"Zuletzt aktiv: {seen_str} · Seit: {created_str} · Ausgeloggt ({rev_str})"
                 else:
                     issue = str(dev.get("verification_issue") or "")
-                    if dev.get("has_current_key_envelope") and not issue:
-                        detail_hint = f"Schlüssel v{kv} · {'bestätigt' if dev.get('reg_mac_verified') else 'geprüft'}"
-                    elif issue == "MISSING_USER_PSK":
-                        detail_hint = "Persönlicher Zugang fehlt — über Code/QR koppeln"
+                    issue_note = ""
+                    if issue == "MISSING_USER_PSK":
+                        issue_note = " · Zugang fehlt (Code/QR)"
                     elif issue == "REG_MAC_MISMATCH":
-                        detail_hint = "Zugang ungültig — widerrufen & neu koppeln"
+                        issue_note = " · Zugang ungültig (neu koppeln)"
                     elif issue == "INVALID_TP_ENC_BIND_SIG":
-                        detail_hint = "Ungültige Gerätesignatur"
+                        issue_note = " · Ungültige Gerätesignatur"
                     elif issue:
-                        detail_hint = issue
-                    else:
-                        detail_hint = f"Bereit für Film-Schlüssel (v{kv})"
+                        issue_note = f" · {issue}"
+                    sub_txt = f"Zuletzt aktiv: {seen_str} · Seit: {created_str} · {key_lbl}{issue_note}"
 
                 d_row = Adw.ActionRow(
                     title=GLib.markup_escape_text(d_name),
-                    subtitle=GLib.markup_escape_text(f"{plat_lbl} · Zuletzt aktiv: {seen_str} · {detail_hint}"),
+                    subtitle=GLib.markup_escape_text(sub_txt),
                 )
                 p_img = Gtk.Image.new_from_icon_name(plat_icon)
-                p_img.set_tooltip_text(plat_lbl)
+                p_img.set_tooltip_text(f"{plat_lbl} · Geräte-ID: {did}" if did else plat_lbl)
                 d_row.add_prefix(p_img)
 
                 suffix_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6, valign=Gtk.Align.CENTER)
+                tier_pill = self._make_status_pill(tier_lbl, tier_cls)
+                tier_pill.set_tooltip_text(
+                    "Hauptgerät (trusted) — besitzt eigenen Konto-Schlüssel"
+                    if is_trusted_tier
+                    else "Abspielgerät (leaf) — isolierter Wiedergabe-Modus"
+                )
+                suffix_box.append(tier_pill)
                 suffix_box.append(self._make_status_pill(pill_txt, pill_cls))
 
-                if not is_rev:
+                if not is_inactive:
                     # „Schlüssel senden“ nur bei unversorgten Geräten als Hauptaktion anzeigen
                     if u_status == "active" and dev_bucket == "waiting":
                         b_send_key = Gtk.Button(label="Schlüssel senden")
@@ -1194,19 +1283,32 @@ class AdminCockpitMixin:
                         )
                         suffix_box.append(b_send_key)
 
-                    b_rev_dev = Gtk.Button(label="Widerrufen")
-                    b_rev_dev.add_css_class("flat")
-                    b_rev_dev.add_css_class("tp-danger-text")
-                    b_rev_dev.set_tooltip_text(
-                        "Nur dieses Gerät dauerhaft widerrufen & seine Schlüsselhüllen löschen"
+                    b_logout_dev = Gtk.Button(label="Ausloggen")
+                    b_logout_dev.add_css_class("flat")
+                    b_logout_dev.set_tooltip_text(
+                        "Sitzung sofort abmelden — Slot wird frei, Gerät kann später neu gekoppelt werden (kein Ban)"
                     )
-                    b_rev_dev.connect(
+                    b_logout_dev.connect(
+                        "clicked",
+                        lambda _b, h=uh, dev_id=did, dn=d_name, w=who_txt: self._on_admin_remove_single_device(
+                            h, dev_id, dn, w
+                        ),
+                    )
+                    suffix_box.append(b_logout_dev)
+
+                    b_ban_dev = Gtk.Button(label="Bannen")
+                    b_ban_dev.add_css_class("flat")
+                    b_ban_dev.add_css_class("tp-danger-text")
+                    b_ban_dev.set_tooltip_text(
+                        "Gerät dauerhaft in device_revocations sperren — erneute Kopplung dieser ID wird blockiert"
+                    )
+                    b_ban_dev.connect(
                         "clicked",
                         lambda _b, h=uh, dev_id=did, dn=d_name, u30=used_30d, m30=max_30d, w=who_txt: self._on_admin_revoke_single_device(
                             h, dev_id, dn, u30, m30, w
                         ),
                     )
-                    suffix_box.append(b_rev_dev)
+                    suffix_box.append(b_ban_dev)
 
                 d_row.add_suffix(suffix_box)
                 return d_row
@@ -1221,21 +1323,32 @@ class AdminCockpitMixin:
                 no_dev_row.add_prefix(Gtk.Image.new_from_icon_name("dialog-information-symbolic"))
                 u_grp.add(no_dev_row)
             else:
-                active_visible = [d for d in visible_devs if not d.get("is_revoked")]
-                revoked_visible = [d for d in visible_devs if d.get("is_revoked")]
+                active_visible = [
+                    d for d in visible_devs if not bool(d.get("is_revoked")) and not bool(d.get("is_banned_globally"))
+                ]
+                revoked_visible = [
+                    d for d in visible_devs if bool(d.get("is_revoked")) or bool(d.get("is_banned_globally"))
+                ]
                 for d in active_visible:
                     u_grp.add(_build_device_card_row(d))
 
                 if revoked_visible:
-                    if self._adm_filter_status == "all" and not self._adm_search_query:
+                    collapse_revoked = (
+                        not self._adm_search_query
+                        and (
+                            self._adm_filter_status == "all"
+                            or (self._adm_filter_status in ("has_password", "quarantine") and bool(active_visible))
+                        )
+                    )
+                    if collapse_revoked:
                         rev_title = (
-                            "1 widerrufenes Gerät"
+                            "1 ausgeloggtes / gebanntes Gerät"
                             if len(revoked_visible) == 1
-                            else f"{len(revoked_visible)} widerrufene Geräte"
+                            else f"{len(revoked_visible)} ausgeloggte / gebannte Geräte"
                         )
                         rev_exp = Adw.ExpanderRow(
                             title=GLib.markup_escape_text(rev_title),
-                            subtitle=GLib.markup_escape_text("Aufklappen, um ältere widerrufene Geräte anzuzeigen"),
+                            subtitle=GLib.markup_escape_text("Aufklappen, um ältere ausgeloggte oder gebannte Sitzungen anzuzeigen"),
                         )
                         rev_exp.add_prefix(Gtk.Image.new_from_icon_name("action-unavailable-symbolic"))
                         rev_exp.set_expanded(False)
@@ -1346,6 +1459,81 @@ class AdminCockpitMixin:
         else:
             _do()
 
+    def _on_admin_remove_single_device(
+        self,
+        user_hash: str,
+        device_id: str,
+        device_name: str,
+        who_txt: str = "",
+    ) -> None:
+        repo_dir = self.repo_dir_row.get_text().strip()
+        vault_dir = self.vault_dir_row.get_text().strip()
+        worker_url = self.worker_url_row.get_text().strip()
+        owner_lbl = who_txt or f"Hash {user_hash[:10]}…"
+
+        def _do() -> None:
+            def task() -> Tuple[bool, str]:
+                rc, out = self._exec_sync_host(
+                    [
+                        "npx", "tsx", "scripts/admin-ops.ts", "remove-device",
+                        "--worker-url", worker_url, "--vault-dir", vault_dir,
+                        "--user-hash", user_hash, "--device-id", device_id,
+                    ],
+                    repo_dir,
+                )
+                if rc != 0:
+                    return False, translate_teleport_cli_error(out, "Ausloggen der Sitzung fehlgeschlagen.")
+                self._reload_devices_sync_and_render(repo_dir, worker_url, vault_dir)
+                return True, f"Gerät „{device_name}“ ({owner_lbl}) sofort ausgeloggt — Slot ist frei!"
+
+            self._run_background(f"Sitzung „{device_name}“ ausloggen", task)
+
+        self._confirm_action(
+            f"Sitzung „{device_name}“ ausloggen?",
+            f"Sofort ausgeloggt, Slot wird frei, kann später neu gekoppelt werden — kein dauerhafter device_revocations-Ban ({device_id}).",
+            "Ja, ausloggen",
+            _do,
+        )
+
+    def _on_admin_logout_all_devices(
+        self,
+        user_hash: str,
+        who_txt: str,
+        active_count: int = 0,
+    ) -> None:
+        repo_dir = self.repo_dir_row.get_text().strip()
+        vault_dir = self.vault_dir_row.get_text().strip()
+        worker_url = self.worker_url_row.get_text().strip()
+        count_hint = f"{active_count} aktive Sitzung(en)" if active_count > 0 else "Alle aktiven Sitzungen"
+
+        def _do() -> None:
+            def task() -> Tuple[bool, str]:
+                rc, out = self._exec_sync_host(
+                    [
+                        "npx", "tsx", "scripts/admin-ops.ts", "logout-all-devices",
+                        "--worker-url", worker_url, "--vault-dir", vault_dir,
+                        "--user-hash", user_hash,
+                    ],
+                    repo_dir,
+                )
+                if rc != 0:
+                    return False, translate_teleport_cli_error(out, "Ausloggen aller Geräte fehlgeschlagen.")
+                parsed = extract_json_object_from_output(out) or {}
+                cnt = int(parsed.get("logged_out_devices") or 0)
+                self._reload_devices_sync_and_render(repo_dir, worker_url, vault_dir)
+                if cnt > 0:
+                    return True, f"{cnt} Gerät(e) von {who_txt} sofort ausgeloggt — Nutzerkonto bleibt aktiv!"
+                return True, f"Alle Geräte von {who_txt} ausgeloggt — Nutzerkonto bleibt aktiv!"
+
+            self._run_background(f"Alle Geräte von {who_txt} ausloggen", task)
+
+        self._confirm_action(
+            f"Alle Geräte von {who_txt} ausloggen?",
+            f"{count_hint} werden sofort ausgeloggt und die Geräte-Slots werden frei. Das Nutzerkonto selbst bleibt aktiv und Geräte können später neu gekoppelt werden (kein dauerhafter device_revocations-Ban).",
+            "Ja, alle ausloggen",
+            _do,
+        )
+
     def _on_admin_revoke_single_device(
         self,
         user_hash: str,
@@ -1373,19 +1561,19 @@ class AdminCockpitMixin:
                     repo_dir,
                 )
                 if rc != 0:
-                    return False, translate_teleport_cli_error(out, "Geräte-Widerruf fehlgeschlagen.")
+                    return False, translate_teleport_cli_error(out, "Dauerhaftes Bannen des Geräts fehlgeschlagen.")
                 self._reload_devices_sync_and_render(repo_dir, worker_url, vault_dir)
-                return True, f"Gerät „{device_name}“ dauerhaft widerrufen!"
+                return True, f"Gerät „{device_name}“ dauerhaft in device_revocations gebannt!"
 
-            self._run_background(f"Gerät {device_name} widerrufen", task)
+            self._run_background(f"Gerät „{device_name}“ dauerhaft bannen", task)
 
         self._confirm_revoke_with_limit(
-            f"Gerät „{device_name}“ wirklich widerrufen?",
-            f"Das Gerät ({device_id}) wird sofort gesperrt und aus der Schlüsselverteilung entfernt. Der Nutzer selbst bleibt aktiv.",
+            f"Gerät „{device_name}“ dauerhaft bannen?",
+            f"Dauerhaft in device_revocations gesperrt ({device_id}): Das Gerät wird sofort getrennt, dauerhaft blockiert und aus der Schlüsselverteilung entfernt. Der Nutzer selbst bleibt aktiv.",
             owner_lbl,
             int(used_30d),
             int(max_30d),
-            "Ja, Gerät widerrufen",
+            "Ja, dauerhaft bannen",
             _do,
         )
 

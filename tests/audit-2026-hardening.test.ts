@@ -3928,7 +3928,149 @@ assert rejected_tbl, "_query_d1_table_row_count must enforce strict table allowl
   }
   console.log('[PASS] 35. Fire TV / Android TV GPU, CSS, spatial cache & deferred detail-body performance invariants');
 
-  console.log('ALL_AUDIT_2026_HARDENING_TESTS_PASSED (35/35)');
+  // 36. Flatpak Setup Studio User & Session Cockpit (sort_cockpit_entries 6 modes, filters, keyword search, pills & 30d admin-logout exclusion)
+  {
+    const pyCockpitScript = `
+import sys, time
+sys.path.insert(0, sys.argv[1])
+from studio_modules.helpers_diagnostics import (
+    STUDIO_CSS,
+    sort_cockpit_entries,
+    filter_cockpit_users_and_devices,
+    device_status_pill_info,
+    count_user_revocations_30d,
+    is_orphan_br_placeholder,
+    translate_teleport_cli_error,
+)
+
+assert ".tp-pill-accent" in STUDIO_CSS
+
+contacts = {
+    "u_member": {"label": "Zoe", "tg_id": "1003"},
+    "u_admin": {"label": "anna", "tg_id": "1001"},
+    "u_no_nick": {"tg_id": "5555"},
+}
+
+u_member = {
+    "user_hash": "u_member",
+    "role": "member",
+    "status": "shadow_quarantine",
+    "created_at": 3000,
+    "has_br_password": True,
+    "has_recovery_vault": False,
+    "devices": [
+        {"device_id": "d1", "device_name": "Phone", "device_tier": "trusted", "is_revoked": False, "has_current_key_envelope": True, "last_seen_at": 5000, "revoked_at": 0},
+        {"device_id": "d2", "device_name": "TV", "device_tier": "leaf", "is_revoked": False, "has_current_key_envelope": False, "last_seen_at": 4000, "revoked_at": 0},
+        {"device_id": "d3", "device_name": "Tablet", "device_tier": "leaf", "is_revoked": True, "revoked_by_admin": True, "last_seen_at": 9000, "revoked_at": 9000},
+    ],
+}
+u_admin = {
+    "user_hash": "u_admin",
+    "role": "admin",
+    "status": "active",
+    "created_at": 1000,
+    "has_br_password": False,
+    "has_recovery_vault": True,
+    "devices": [
+        {"device_id": "d4", "device_name": "AdminMac", "device_tier": "trusted", "is_revoked": False, "has_current_key_envelope": True, "last_seen_at": 8000, "revoked_at": 0},
+    ],
+}
+u_trusted = {
+    "user_hash": "u_trusted",
+    "role": "trusted",
+    "status": "revoked",
+    "created_at": 2000,
+    "has_br_password": True,
+    "has_recovery_vault": True,
+    "devices": [
+        {"device_id": "d5", "device_name": "FireTV", "device_tier": "leaf", "is_revoked": True, "is_banned_globally": True, "last_seen_at": 7000, "revoked_at": 7000},
+    ],
+}
+u_no_nick = {
+    "user_hash": "u_no_nick",
+    "role": "member",
+    "status": "active",
+    "created_at": 4000,
+    "has_br_password": False,
+    "has_recovery_vault": False,
+    "devices": [],
+}
+u_orphan = {
+    "user_hash": "br_" + "a" * 24,
+    "role": "member",
+    "status": "active",
+    "created_at": 500,
+    "has_br_password": False,
+    "has_recovery_vault": False,
+    "devices": [],
+}
+u_br_pw = {
+    "user_hash": "br_" + "b" * 24,
+    "role": "member",
+    "status": "active",
+    "created_at": 600,
+    "has_br_password": True,
+    "has_recovery_vault": False,
+    "devices": [],
+}
+
+entries = [(u, u["devices"]) for u in (u_member, u_admin, u_trusted, u_no_nick)]
+
+assert [u["user_hash"] for u, _ in sort_cockpit_entries(entries, contacts, "last_active")] == ["u_member", "u_admin", "u_trusted", "u_no_nick"]
+assert [u["user_hash"] for u, _ in sort_cockpit_entries(entries, contacts, "name_asc")] == ["u_no_nick", "u_admin", "u_trusted", "u_member"]
+assert [u["user_hash"] for u, _ in sort_cockpit_entries(entries, contacts, "role")] == ["u_admin", "u_trusted", "u_no_nick", "u_member"]
+assert [u["user_hash"] for u, _ in sort_cockpit_entries(entries, contacts, "status")] == ["u_admin", "u_no_nick", "u_member", "u_trusted"]
+assert [u["user_hash"] for u, _ in sort_cockpit_entries(entries, contacts, "devices_desc")] == ["u_member", "u_admin", "u_trusted", "u_no_nick"]
+assert [u["user_hash"] for u, _ in sort_cockpit_entries(entries, contacts, "newest")] == ["u_no_nick", "u_member", "u_trusted", "u_admin"]
+
+assert is_orphan_br_placeholder(u_orphan) is True
+assert is_orphan_br_placeholder(u_br_pw) is False
+
+all_users = [u_member, u_admin, u_trusted, u_no_nick, u_orphan, u_br_pw]
+assert set(u["user_hash"] for u, _ in filter_cockpit_users_and_devices(all_users, contacts, "has_password", "")) == {"u_member", "u_trusted", u_br_pw["user_hash"]}
+assert [u["user_hash"] for u, _ in filter_cockpit_users_and_devices(all_users, contacts, "quarantine", "")] == ["u_member"]
+assert [u["user_hash"] for u, _ in filter_cockpit_users_and_devices(all_users, contacts, "banned", "")] == ["u_trusted"]
+assert [u["user_hash"] for u, _ in filter_cockpit_users_and_devices(all_users, contacts, "orphans", "")] == [u_orphan["user_hash"]]
+assert [(u["user_hash"], [d["device_id"] for d in ds]) for u, ds in filter_cockpit_users_and_devices(all_users, contacts, "waiting", "")] == [("u_member", ["d2"])]
+assert dict((u["user_hash"], [d["device_id"] for d in ds]) for u, ds in filter_cockpit_users_and_devices(all_users, contacts, "active", "")) == {"u_member": ["d1"], "u_admin": ["d4"]}
+assert dict((u["user_hash"], [d["device_id"] for d in ds]) for u, ds in filter_cockpit_users_and_devices(all_users, contacts, "revoked", "")) == {"u_member": ["d3"], "u_trusted": ["d5"]}
+
+# German keyword search (device_tier & badge keywords)
+tier_hits = dict((u["user_hash"], [d["device_id"] for d in ds]) for u, ds in filter_cockpit_users_and_devices(all_users, contacts, "all", "hauptgerät"))
+assert tier_hits == {"u_member": ["d1"], "u_admin": ["d4"]}, f"tier search failed: {tier_hits}"
+pw_hits = [u["user_hash"] for u, _ in filter_cockpit_users_and_devices(all_users, contacts, "all", "tresor-backup")]
+assert set(pw_hits) == {"u_admin", "u_trusted"}, f"vault search failed: {pw_hits}"
+
+assert device_status_pill_info({"is_revoked": True, "is_banned_globally": True})[0] == "Dauerhaft gebannt"
+assert device_status_pill_info({"is_revoked": True, "is_banned_globally": False})[0] == "Ausgeloggt"
+assert device_status_pill_info({"is_revoked": False, "has_current_key_envelope": True})[0] == "Aktiv"
+assert device_status_pill_info({"is_revoked": False, "has_current_key_envelope": False})[0] == "Wartet"
+
+now_ms = int(time.time() * 1000)
+used_30d, max_30d = count_user_revocations_30d({
+    "devices": [
+        {"is_revoked": True, "revoked_by_admin": True, "revoked_at": now_ms - 1000},
+        {"is_revoked": True, "revoked_by_admin": False, "revoked_at": now_ms - 1000},
+    ]
+}, now_ms=now_ms)
+assert used_30d == 1 and max_30d == 2
+
+assert "ausgeloggt" in translate_teleport_cli_error("DEVICE_NOT_FOUND_OR_" + "ALREADY_REVOKED").lower()
+assert "30-tage" in translate_teleport_cli_error("MAX_REVOCATIONS_" + "30D_REACHED").lower()
+assert "ausloggen" in translate_teleport_cli_error("MISSING_REMOVE_DEVICE_" + "ARGS").lower()
+assert "aller geräte" in translate_teleport_cli_error("MISSING_LOGOUT_ALL_" + "ARGS").lower()
+print("COCKPIT_PY_OK")
+`;
+    const pyCockpitOut = execFileSync(
+      'python3',
+      ['-c', pyCockpitScript, path.join(REPO_ROOT, 'tools', 'teleport-setup-flatpak', 'app')],
+      { encoding: 'utf8' }
+    );
+    assert.ok(pyCockpitOut.includes('COCKPIT_PY_OK'), `Cockpit Python checks failed: ${pyCockpitOut}`);
+  }
+  console.log('[PASS] 36. Flatpak Cockpit 6-mode sort, account/device filters, German keyword search, session pills & 30d admin-logout exclusion');
+
+  console.log('ALL_AUDIT_2026_HARDENING_TESTS_PASSED (36/36)');
 }
 
 runTests().catch((err) => {

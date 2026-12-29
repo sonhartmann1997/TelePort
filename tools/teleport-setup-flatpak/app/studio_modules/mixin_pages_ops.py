@@ -444,7 +444,7 @@ class PagesOpsMixin:
         grp_dev.add(dev_maint_exp)
         body.append(grp_dev)
 
-        # Cockpit Search & Filter Bar (Client-side, 0 server latency)
+        # Cockpit Search, Sort & Filter Bar (Client-side, 0 server latency)
         cockpit_ctrl_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
         search_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
         self.adm_search_entry = Gtk.SearchEntry()
@@ -452,6 +452,27 @@ class PagesOpsMixin:
         self.adm_search_entry.set_hexpand(True)
         self.adm_search_entry.connect("search-changed", self._on_cockpit_search_changed)
         search_row.append(self.adm_search_entry)
+
+        self.adm_sort_codes = [
+            "last_active",
+            "name_asc",
+            "role",
+            "status",
+            "devices_desc",
+            "newest",
+        ]
+        self.adm_sort_dropdown = Gtk.DropDown.new_from_strings([
+            "Sortieren: Zuletzt aktiv",
+            "Sortieren: Name (A–Z)",
+            "Sortieren: Rolle",
+            "Sortieren: Status",
+            "Sortieren: Meiste Geräte",
+            "Sortieren: Neueste Konten",
+        ])
+        self.adm_sort_dropdown.set_selected(0)
+        self.adm_sort_dropdown.set_tooltip_text("Sortierung der Nutzer-Karten im Cockpit wählen")
+        self.adm_sort_dropdown.connect("notify::selected", self._on_cockpit_sort_changed)
+        search_row.append(self.adm_sort_dropdown)
 
         self.adm_autoload_spinner = Gtk.Spinner()
         self.adm_autoload_spinner.set_visible(False)
@@ -473,14 +494,18 @@ class PagesOpsMixin:
         filter_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=0)
         filter_row.add_css_class("linked")
         self.adm_filter_btns: Dict[str, Gtk.ToggleButton] = {}
-        for f_key, f_lbl in (
-            ("all", "Alle"),
-            ("waiting", "Wartet"),
-            ("active", "Aktiv"),
-            ("revoked", "Widerrufen"),
+        for f_key, f_lbl, f_tip in (
+            ("all", "Alle", "Alle Nutzerkonten und Sitzungen anzeigen"),
+            ("waiting", "Wartet", "Nur Sitzungen anzeigen, die noch auf einen Film-Schlüssel warten"),
+            ("active", "Aktiv", "Nur aktive, mit Film-Schlüssel versorgte Sitzungen anzeigen"),
+            ("revoked", "Widerrufen", "Nur ausgeloggte oder dauerhaft gebannte Sitzungen anzeigen"),
+            ("has_password", "Passwort", "Nur Konten mit aktiviertem Browser-Passwort-Login anzeigen"),
+            ("quarantine", "Quarantäne", "Nur Nutzerkonten in Schatten-Quarantäne anzeigen"),
+            ("banned", "Gesperrt", "Nur dauerhaft gesperrte Nutzerkonten anzeigen"),
         ):
             tb = Gtk.ToggleButton(label=f_lbl)
             tb.set_active(f_key == "all")
+            tb.set_tooltip_text(f_tip)
             tb.connect("toggled", self._on_cockpit_filter_toggled, f_key)
             self.adm_filter_btns[f_key] = tb
             filter_row.append(tb)

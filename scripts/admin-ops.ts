@@ -2691,10 +2691,13 @@ interface RawDirectoryDevice {
   enc_pub_key: string;
   enc_key_sig_b64u: string;
   reg_mac_b64u?: string;
+  revoked_by_admin?: boolean;
   revoked_at?: number | null;
   is_revoked?: boolean;
+  is_banned_globally?: boolean;
   last_seen_at: number;
   created_at: number;
+  max_envelope_key_version?: number;
   missing_current_key?: boolean;
   has_current_key_envelope?: boolean;
 }
@@ -2703,6 +2706,10 @@ interface RawDirectoryUser {
   user_hash: string;
   role: string;
   status: string;
+  is_vip?: boolean;
+  created_at?: number;
+  has_recovery_vault?: boolean;
+  has_br_password?: boolean;
   devices: RawDirectoryDevice[];
 }
 
@@ -3023,13 +3030,17 @@ export async function verifyAndBindDirectory(opts: {
       const MAX_REVOCATIONS_30D = 2;
       const cutoff30d = Date.now() - THIRTY_DAYS_MS;
       const revocationsLast30d = rawDevs.filter(
-        (d) => d.revoked_at != null && Number(d.revoked_at) > cutoff30d
+        (d) => d.revoked_at != null && Number(d.revoked_at) > cutoff30d && !d.revoked_by_admin
       ).length;
       const localLabel = contacts[uh]?.label || boundRec?.label || '';
       enrichedUsers.push({
         user_hash: uh,
         role: uRole,
         status: uStatus,
+        is_vip: Boolean(u.is_vip),
+        created_at: Number(u.created_at || 0),
+        has_recovery_vault: Boolean(u.has_recovery_vault),
+        has_br_password: Boolean(u.has_br_password),
         local_label: localLabel,
         has_user_psk: Boolean(boundRec),
         psk_verified: userPskVerifiedAny,
@@ -3643,6 +3654,43 @@ async function main() {
           ...(tgId ? { tg_user_id: tgId } : {}),
           ...(userHashArg ? { user_hash: userHashArg } : {}),
           device_id: deviceIdArg,
+        },
+        adminPrivKey32: adminPriv,
+      });
+      console.log(JSON.stringify(res.data, null, 2));
+      return;
+    }
+
+    if (sub === 'remove-device') {
+      if ((!tgId && !userHashArg) || !deviceIdArg) {
+        throw new Error('MISSING_REMOVE_DEVICE_ARGS: Pass (--user-hash <hash> | --tg-id <id>) --device-id <device_id>');
+      }
+      const res = await signedAdminFetch({
+        workerUrl,
+        method: 'POST',
+        apiPath: '/api/v1/admin/devices/remove',
+        body: {
+          ...(tgId ? { tg_user_id: tgId } : {}),
+          ...(userHashArg ? { user_hash: userHashArg } : {}),
+          device_id: deviceIdArg,
+        },
+        adminPrivKey32: adminPriv,
+      });
+      console.log(JSON.stringify(res.data, null, 2));
+      return;
+    }
+
+    if (sub === 'logout-all-devices') {
+      if (!tgId && !userHashArg) {
+        throw new Error('MISSING_LOGOUT_ALL_ARGS: Pass (--user-hash <hash> | --tg-id <id>)');
+      }
+      const res = await signedAdminFetch({
+        workerUrl,
+        method: 'POST',
+        apiPath: '/api/v1/admin/users/logout-all',
+        body: {
+          ...(tgId ? { tg_user_id: tgId } : {}),
+          ...(userHashArg ? { user_hash: userHashArg } : {}),
         },
         adminPrivKey32: adminPriv,
       });
@@ -5223,7 +5271,7 @@ async function main() {
     }
 
     console.error(
-      'Usage: npx tsx scripts/admin-ops.ts <list-devices|upsert-user|revoke-device|grant-all-devices|rotate-keyring-epoch|init-escrow-key|create-vip-invite|list-vip-invites|revoke-vip-invite|lookup-live-pairing|approve-live-pairing|create-club-card|list-club-cards|revoke-club-card|export-club-card-html|prune-expired-local|set-webhook|bot-auto-setup|list-delivery-bots|upsert-delivery-bot|delete-delivery-bot|airlock-queue|list-proposals|review-proposal|replication-jobs|replication-step|set-beacon-config|vault-export|vault-restore|shamir-split|shamir-recover|build-emergency-db|list-wishes|set-wish-status|list-guest-passes|revoke-guest-pass> ...'
+      'Usage: npx tsx scripts/admin-ops.ts <list-devices|upsert-user|revoke-device|remove-device|logout-all-devices|grant-all-devices|rotate-keyring-epoch|init-escrow-key|create-vip-invite|list-vip-invites|revoke-vip-invite|lookup-live-pairing|approve-live-pairing|create-club-card|list-club-cards|revoke-club-card|export-club-card-html|prune-expired-local|set-webhook|bot-auto-setup|list-delivery-bots|upsert-delivery-bot|delete-delivery-bot|airlock-queue|list-proposals|review-proposal|replication-jobs|replication-step|set-beacon-config|vault-export|vault-restore|shamir-split|shamir-recover|build-emergency-db|list-wishes|set-wish-status|list-guest-passes|revoke-guest-pass> ...'
     );
     process.exit(1);
   } finally {

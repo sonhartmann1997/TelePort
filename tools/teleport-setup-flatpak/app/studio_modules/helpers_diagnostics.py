@@ -59,6 +59,10 @@ STUDIO_CSS = """
   color: #f9d65c;
   border: 1px solid color-mix(in srgb, #f5c211 45%, transparent);
 }
+.tp-pill-accent {
+  background-color: color-mix(in srgb, var(--accent-color) 16%, transparent);
+  color: color-mix(in srgb, var(--accent-color) 80%, var(--window-fg-color));
+}
 @media (prefers-color-scheme: light) {
   .tp-pill-active {
     background-color: color-mix(in srgb, var(--success-color) 14%, transparent);
@@ -76,6 +80,10 @@ STUDIO_CSS = """
     background-color: color-mix(in srgb, #b8860b 14%, transparent);
     color: #6e4b00;
     border: 1px solid color-mix(in srgb, #9a6c00 42%, transparent);
+  }
+  .tp-pill-accent {
+    background-color: color-mix(in srgb, var(--accent-color) 14%, transparent);
+    color: color-mix(in srgb, var(--accent-color) 65%, var(--window-fg-color));
   }
 }
 .tp-sas-box {
@@ -122,11 +130,13 @@ def platform_icon_and_label(platform: str) -> Tuple[str, str]:
 
 
 def device_status_pill_info(dev: dict) -> Tuple[str, str]:
+    if bool(dev.get("is_banned_globally")):
+        return "Dauerhaft gebannt", "tp-pill-revoked"
     if bool(dev.get("is_revoked")):
-        return "Widerrufen", "tp-pill-revoked"
+        return "Ausgeloggt", "tp-pill-neutral"
     if bool(dev.get("has_current_key_envelope")) and not str(dev.get("verification_issue") or "").strip():
         return "Aktiv", "tp-pill-active"
-    return "Wartet auf Schlüssel", "tp-pill-waiting"
+    return "Wartet", "tp-pill-waiting"
 
 
 def count_user_revocations_30d(user_obj: Optional[dict], now_ms: Optional[int] = None) -> Tuple[int, int]:
@@ -144,6 +154,8 @@ def count_user_revocations_30d(user_obj: Optional[dict], now_ms: Optional[int] =
     for d in user_obj.get("devices") or []:
         if not isinstance(d, dict):
             continue
+        if bool(d.get("revoked_by_admin")):
+            continue
         rev_at = d.get("revoked_at")
         if rev_at is not None:
             try:
@@ -155,7 +167,7 @@ def count_user_revocations_30d(user_obj: Optional[dict], now_ms: Optional[int] =
 
 
 def device_status_bucket(dev: dict) -> str:
-    if bool(dev.get("is_revoked")):
+    if bool(dev.get("is_revoked")) or bool(dev.get("is_banned_globally")):
         return "revoked"
     if bool(dev.get("has_current_key_envelope")) and not str(dev.get("verification_issue") or "").strip():
         return "active"
@@ -239,6 +251,8 @@ def is_orphan_br_placeholder(user_obj: dict) -> bool:
         return False
     if str(user_obj.get("status") or "").strip().lower() == "revoked":
         return False
+    if bool(user_obj.get("has_br_password")) or bool(user_obj.get("has_recovery_vault")):
+        return False
     devs = [d for d in (user_obj.get("devices") or []) if isinstance(d, dict)]
     active_devs = [d for d in devs if not bool(d.get("is_revoked"))]
     return len(active_devs) == 0
@@ -251,31 +265,51 @@ def filter_cockpit_users_and_devices(
     query: str = "",
     show_orphans: bool = False,
 ) -> List[Tuple[dict, List[dict]]]:
-    """Filters cached cockpit users & devices purely in memory by status bucket and search query."""
+    """Filters cached cockpit users & devices purely in memory by status/user filter and search query."""
     st_f = str(status_filter or "all").strip().lower()
     q = str(query or "").strip().lower()
+    user_level_filters = ("has_password", "quarantine", "banned")
     out: List[Tuple[dict, List[dict]]] = []
 
     for u in users or []:
         if not isinstance(u, dict):
             continue
         is_orphan = is_orphan_br_placeholder(u)
+        u_status = str(u.get("status") or "active").strip().lower()
         if st_f == "orphans":
             if not is_orphan:
+                continue
+        elif st_f == "has_password":
+            if not bool(u.get("has_br_password")):
+                continue
+        elif st_f == "quarantine":
+            if u_status != "shadow_quarantine":
+                continue
+        elif st_f == "banned":
+            if u_status != "revoked":
                 continue
         elif is_orphan and not show_orphans:
             continue
 
         uh = str(u.get("user_hash") or "")
-        contact = contacts.get(uh) or {}
+        contact = (contacts or {}).get(uh) or {}
+        u_role_raw = str(u.get("role") or "member").strip().lower()
+        u_role_de = {"admin": "admin", "trusted": "vertrauenswürdig", "member": "mitglied"}.get(u_role_raw, u_role_raw)
+        u_status_de = {"active": "aktiv", "revoked": "gesperrt", "shadow_quarantine": "quarantäne"}.get(u_status, u_status)
         u_haystack = " ".join(
             [
                 uh,
                 str(u.get("local_label") or ""),
                 str(contact.get("label") or ""),
                 str(contact.get("tg_id") or ""),
-                str(u.get("role") or ""),
-                str(u.get("status") or ""),
+                u_role_raw,
+                u_role_de,
+                u_status,
+                u_status_de,
+                "browser-konto" if uh.lower().startswith("br_") else "telegram",
+                "passwort-login" if bool(u.get("has_br_password")) else "",
+                "tresor-backup" if bool(u.get("has_recovery_vault")) else "",
+                "vip" if bool(u.get("is_vip")) else "",
             ]
         ).lower()
         user_matches_q = (not q) or (q in u_haystack)
@@ -284,18 +318,24 @@ def filter_cockpit_users_and_devices(
         matched_devs: List[dict] = []
         for d in u_devs:
             bucket = device_status_bucket(d)
-            if st_f not in ("all", "orphans") and bucket != st_f:
+            if st_f not in ("all", "orphans") + user_level_filters and bucket != st_f:
                 continue
             if user_matches_q:
                 matched_devs.append(d)
             else:
                 _, plat_lbl = platform_icon_and_label(str(d.get("platform") or ""))
+                tier_raw = str(d.get("device_tier") or "leaf").strip().lower()
+                tier_de = "hauptgerät" if tier_raw == "trusted" else "abspielgerät"
+                pill_lbl, _ = device_status_pill_info(d)
                 d_haystack = " ".join(
                     [
                         str(d.get("device_name") or ""),
                         str(d.get("device_id") or ""),
                         str(d.get("platform") or ""),
                         plat_lbl,
+                        tier_raw,
+                        tier_de,
+                        pill_lbl,
                     ]
                 ).lower()
                 if q in d_haystack:
@@ -303,9 +343,59 @@ def filter_cockpit_users_and_devices(
 
         if matched_devs:
             out.append((u, matched_devs))
-        elif st_f in ("all", "orphans") and user_matches_q and not u_devs:
+        elif st_f in ("all", "orphans") + user_level_filters and user_matches_q and not u_devs:
             out.append((u, []))
     return out
+
+
+def sort_cockpit_entries(
+    entries: List[Tuple[dict, List[dict]]],
+    contacts: Dict[str, Dict[str, str]],
+    sort_by: str = "last_active",
+) -> List[Tuple[dict, List[dict]]]:
+    """Pure, deterministic sorting of filtered cockpit (user, visible_devices) tuples."""
+    mode = str(sort_by or "last_active").strip().lower()
+    contacts_map = contacts if isinstance(contacts, dict) else {}
+    role_order = {"admin": 0, "trusted": 1, "member": 2}
+    status_order = {"active": 0, "shadow_quarantine": 1, "revoked": 2}
+
+    def _entry_key(item: Tuple[dict, List[dict]]) -> tuple:
+        u, vis_devs = item
+        u_dict = u if isinstance(u, dict) else {}
+        uh = str(u_dict.get("user_hash") or "").strip()
+        contact = contacts_map.get(uh) or {}
+        local_nick = str(contact.get("label") or u_dict.get("local_label") or "").strip()
+        tg_id = str(contact.get("tg_id") or "").strip()
+        name_key = (local_nick or tg_id or uh).lower()
+
+        raw_devs = u_dict.get("devices")
+        all_devs = [
+            d for d in (raw_devs if isinstance(raw_devs, list) else (vis_devs or [])) if isinstance(d, dict)
+        ]
+        max_last_seen = max((int(d.get("last_seen_at") or 0) for d in all_devs), default=0)
+        u_created = int(u_dict.get("created_at") or 0)
+        dev_max_created = max((int(d.get("created_at") or 0) for d in all_devs), default=0)
+        eff_created = u_created if u_created > 0 else dev_max_created
+        active_cnt = sum(
+            1 for d in all_devs if not bool(d.get("is_revoked")) and not bool(d.get("is_banned_globally"))
+        )
+        r_rank = role_order.get(str(u_dict.get("role") or "member").strip().lower(), 3)
+        s_rank = status_order.get(str(u_dict.get("status") or "active").strip().lower(), 3)
+
+        if mode == "name_asc":
+            return (name_key, uh)
+        if mode == "role":
+            return (r_rank, name_key, uh)
+        if mode == "status":
+            return (s_rank, -max_last_seen, -eff_created, name_key, uh)
+        if mode == "devices_desc":
+            return (-active_cnt, -max_last_seen, name_key, uh)
+        if mode == "newest":
+            return (-eff_created, -dev_max_created, -max_last_seen, name_key, uh)
+        # Default: "last_active"
+        return (-max_last_seen, -eff_created, name_key, uh)
+
+    return sorted(list(entries or []), key=_entry_key)
 
 
 def classify_cli_http_warning(text: str) -> Optional[Tuple[str, str]]:
@@ -347,8 +437,40 @@ def translate_teleport_cli_error(raw_output: str, fallback: str = "Aktion fehlge
             "Geräte-ID gehört bereits einem anderen Konto — bitte im Browser/in der App lokale TelePort-Daten zurücksetzen und einen neuen Code erzeugen.",
         ),
         (
+            "MAX_REVOCATIONS_" + "30D_REACHED",
+            "30-Tage-Widerrufslimit erreicht — bitte warte, bis ein Slot frei wird, oder logge das Gerät als Admin sauber aus.",
+        ),
+        (
+            "DEVICE_NOT_FOUND_OR_" + "ALREADY_REVOKED",
+            "Dieses Gerät wurde nicht gefunden oder ist bereits ausgeloggt bzw. dauerhaft gesperrt.",
+        ),
+        (
+            "MISSING_REMOVE_DEVICE_" + "ARGS",
+            "Fehlende Angaben zum Ausloggen — Nutzer-Kennung und Geräte-ID werden benötigt.",
+        ),
+        (
+            "MISSING_LOGOUT_ALL_" + "ARGS",
+            "Fehlende Angaben zum Ausloggen aller Geräte — Nutzer-Kennung wird benötigt.",
+        ),
+        (
+            "MISSING_REVOKE_DEVICE_" + "ARGS",
+            "Fehlende Angaben zum Bannen — Nutzer-Kennung und Geräte-ID werden benötigt.",
+        ),
+        (
+            "USER_HASH_AND_VALID_" + "DEVICE_ID_REQUIRED",
+            "Ungültige Nutzer-Kennung oder Geräte-ID — Aktion wurde vom Server abgelehnt.",
+        ),
+        (
+            "USER_HASH_OR_TELEGRAM_" + "ID_REQUIRED",
+            "Nutzer-Kennung oder Telegram-Benutzer-ID wird benötigt.",
+        ),
+        (
+            "USER_REVOKED_OR_" + "INACTIVE",
+            "Dieses Nutzerkonto ist gesperrt oder inaktiv — bitte zuerst wieder auf „Aktiv“ setzen.",
+        ),
+        (
             "DEVICE_" + "REVOKED",
-            "Dieses Gerät wurde dauerhaft widerrufen — bitte am Gerät die lokalen Daten zurücksetzen und neu koppeln.",
+            "Dieses Gerät wurde dauerhaft gebannt — bitte am Gerät die lokalen Daten zurücksetzen und neu koppeln.",
         ),
         (
             "USER_" + "REVOKED",

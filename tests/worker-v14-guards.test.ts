@@ -8140,6 +8140,128 @@ async function main() {
     console.log('[PASS] 24. D1 burned CHECK migration, Club-Card pair lifecycle, Paginated Invites, 409 Trusted Guard & ZK br_ Password Login E2E');
   }
 
+  // ==========================================================================
+  // TEST 25: Admin Session Management (devices/remove soft logout, users/logout-all,
+  //          and enriched devices-directory metadata)
+  // ==========================================================================
+  {
+    const now25 = Date.now();
+    const sessUh = bytesToB64u(await hmacSha256Bytes(USER_ID_PEPPER, '900250001'));
+    const kp1 = await genEd25519();
+    const kp2 = await genEd25519();
+    const kp3 = await genEd25519();
+    const dev1 = 'dev_t25_soft_01';
+    const dev2 = 'dev_t25_all_02';
+    const dev3 = 'dev_t25_ban_03';
+
+    sqlite
+      .prepare(
+        `INSERT OR REPLACE INTO allowed_users (user_hash, role, status, is_vip, created_at, updated_at)
+         VALUES (?, 'trusted', 'active', 1, ?, ?)`
+      )
+      .run(sessUh, now25 - 60_000, now25);
+    for (const [did, plat, name, tier, pub, idx, seenOffset] of [
+      [dev1, 'web', 'Laptop Chrome', 'trusted', kp1.publicKeyB64u, 601, 5_000],
+      [dev2, 'android_tv', 'Wohnzimmer TV', 'leaf', kp2.publicKeyB64u, 602, 2_000],
+      [dev3, 'android_mobile', 'Pixel 9', 'trusted', kp3.publicKeyB64u, 603, 1_000],
+    ] as const) {
+      sqlite
+        .prepare(
+          `INSERT OR REPLACE INTO user_devices (user_hash, device_id, platform, device_name, device_pubkey_b64u, enc_pub_key, enc_key_sig_b64u, wrapped_user_key_b64u, device_tier, revoked_by_admin, revoked_at, last_seen_at, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, 'sig', 'wuk', ?, 0, NULL, ?, ?)`
+        )
+        .run(sessUh, did, plat, name, pub, makeValidX25519Pub(idx), tier, now25 - seenOffset, now25 - 30_000);
+      sqlite
+        .prepare(
+          `INSERT OR REPLACE INTO key_envelopes (user_hash, device_id, key_version, status, wrapped_app_key_b64u, created_at, updated_at)
+           VALUES (?, ?, 2, 'active', ?, ?, ?)`
+        )
+        .run(sessUh, did, makeWrap02Envelope(32, idx), now25, now25);
+    }
+
+    // 25a. Soft logout single device via POST /api/v1/admin/devices/remove
+    const rem1 = await callWorker('POST', '/api/v1/admin/devices/remove', {
+      adminSign: true,
+      body: { user_hash: sessUh, device_id: dev1 },
+    });
+    assert.equal(rem1.status, 200, `admin/devices/remove failed (${rem1.status}): ${rem1.text}`);
+    assert.equal(rem1.json.ok, true);
+    assert.equal(rem1.json.banned_globally, false);
+    const dev1Row = sqlite
+      .prepare('SELECT revoked_at, revoked_by_admin FROM user_devices WHERE user_hash = ? AND device_id = ?')
+      .get(sessUh, dev1) as { revoked_at: number | null; revoked_by_admin: number };
+    assert.ok(dev1Row.revoked_at !== null && dev1Row.revoked_at > 0, 'Soft logout must set revoked_at');
+    assert.equal(dev1Row.revoked_by_admin, 1, 'Soft logout must mark revoked_by_admin = 1');
+    const dev1BanCnt = sqlite
+      .prepare('SELECT COUNT(1) AS c FROM device_revocations WHERE device_id = ?')
+      .get(dev1) as { c: number };
+    assert.equal(dev1BanCnt.c, 0, 'Soft logout MUST NOT insert into device_revocations');
+    const dev1EnvCnt = sqlite
+      .prepare('SELECT COUNT(1) AS c FROM key_envelopes WHERE user_hash = ? AND device_id = ?')
+      .get(sessUh, dev1) as { c: number };
+    assert.equal(dev1EnvCnt.c, 0, 'Soft logout must wipe device key_envelopes');
+
+    // Repeating soft logout on already-logged-out device returns 404 DEVICE_NOT_FOUND_OR_ALREADY_REVOKED
+    const rem1Again = await callWorker('POST', '/api/v1/admin/devices/remove', {
+      adminSign: true,
+      body: { user_hash: sessUh, device_id: dev1 },
+    });
+    assert.equal(rem1Again.status, 404);
+    assert.equal(rem1Again.json.error, 'DEVICE_NOT_FOUND_OR_ALREADY_REVOKED');
+
+    // 25b. Permanent ban of dev3 via POST /api/v1/admin/devices/revoke
+    const ban3 = await callWorker('POST', '/api/v1/admin/devices/revoke', {
+      adminSign: true,
+      body: { user_hash: sessUh, device_id: dev3 },
+    });
+    assert.equal(ban3.status, 200);
+    const dev3BanCnt = sqlite
+      .prepare('SELECT COUNT(1) AS c FROM device_revocations WHERE device_id = ?')
+      .get(dev3) as { c: number };
+    assert.equal(dev3BanCnt.c, 1, 'Permanent ban must insert into device_revocations');
+
+    // 25c. Enriched GET /api/v1/admin/devices-directory?include_all=1 exposes session & user metadata
+    const dir25 = await callWorker('GET', '/api/v1/admin/devices-directory?include_all=1', {
+      adminSign: true,
+    });
+    assert.equal(dir25.status, 200);
+    const u25 = (dir25.json.users as Array<Record<string, any>>).find((u) => u.user_hash === sessUh);
+    assert.ok(u25, 'Session test user must appear in devices-directory');
+    assert.equal(u25.is_vip, true);
+    assert.ok(Number(u25.created_at) > 0, 'User created_at must be populated');
+    const byId25 = new Map<string, Record<string, any>>(
+      (u25.devices as Array<Record<string, any>>).map((d) => [String(d.device_id), d])
+    );
+    assert.equal(byId25.get(dev1)?.device_tier, 'trusted');
+    assert.equal(byId25.get(dev1)?.is_revoked, true);
+    assert.equal(byId25.get(dev1)?.revoked_by_admin, true);
+    assert.equal(byId25.get(dev1)?.is_banned_globally, false);
+    assert.equal(byId25.get(dev2)?.device_tier, 'leaf');
+    assert.equal(byId25.get(dev2)?.is_revoked, false);
+    assert.equal(byId25.get(dev2)?.max_envelope_key_version, 2);
+    assert.equal(byId25.get(dev3)?.is_banned_globally, true);
+
+    // 25d. Logout all remaining active devices via POST /api/v1/admin/users/logout-all (user stays active)
+    const logoutAll = await callWorker('POST', '/api/v1/admin/users/logout-all', {
+      adminSign: true,
+      body: { user_hash: sessUh },
+    });
+    assert.equal(logoutAll.status, 200, `admin/users/logout-all failed (${logoutAll.status}): ${logoutAll.text}`);
+    assert.equal(logoutAll.json.ok, true);
+    assert.equal(logoutAll.json.logged_out_devices, 1, 'Only dev2 remained active and should be logged out');
+    assert.equal(logoutAll.json.banned_globally, false);
+    const userAfterAll = sqlite
+      .prepare('SELECT status FROM allowed_users WHERE user_hash = ?')
+      .get(sessUh) as { status: string };
+    assert.equal(userAfterAll.status, 'active', 'logout-all must keep user status active');
+    const dev2BanCnt = sqlite
+      .prepare('SELECT COUNT(1) AS c FROM device_revocations WHERE device_id = ?')
+      .get(dev2) as { c: number };
+    assert.equal(dev2BanCnt.c, 0, 'logout-all MUST NOT insert into device_revocations');
+
+    console.log('[PASS] 25. Admin session management (devices/remove soft logout, users/logout-all & enriched devices-directory) verified');
+  }
+
   console.log('\nALL TELEPORT V1.4-FINAL + K2–K6 WORKER-GUARDS & CHAOS TESTS PASSED');
 }
 

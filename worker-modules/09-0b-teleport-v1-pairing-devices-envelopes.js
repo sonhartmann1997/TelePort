@@ -812,8 +812,8 @@
 
       if (typeof countD1Subrequest === "function") countD1Subrequest();
       const dirSql = includeAll
-        ? "SELECT u.user_hash, u.role, u.status, (SELECT COUNT(1) FROM recovery_vaults rv WHERE rv.user_hash = u.user_hash) AS has_vault, (SELECT COUNT(1) FROM br_password_accounts bpa WHERE bpa.user_hash = u.user_hash) AS has_br_pw, d.device_id, d.platform, d.device_name, d.device_pubkey_b64u, d.enc_pub_key, d.enc_key_sig_b64u, d.reg_mac_b64u, d.revoked_at, d.last_seen_at, d.created_at, (SELECT COUNT(1) FROM key_envelopes k WHERE k.user_hash = u.user_hash AND (k.device_id = d.device_id OR k.device_id = '*') AND k.key_version = ?1 AND k.status = 'active') AS has_current_key FROM allowed_users u LEFT JOIN user_devices d ON d.user_hash = u.user_hash ORDER BY u.created_at ASC, (d.revoked_at IS NOT NULL) ASC, d.last_seen_at DESC"
-        : "SELECT u.user_hash, u.role, u.status, (SELECT COUNT(1) FROM recovery_vaults rv WHERE rv.user_hash = u.user_hash) AS has_vault, (SELECT COUNT(1) FROM br_password_accounts bpa WHERE bpa.user_hash = u.user_hash) AS has_br_pw, d.device_id, d.platform, d.device_name, d.device_pubkey_b64u, d.enc_pub_key, d.enc_key_sig_b64u, d.reg_mac_b64u, d.revoked_at, d.last_seen_at, d.created_at, (SELECT COUNT(1) FROM key_envelopes k WHERE k.user_hash = u.user_hash AND (k.device_id = d.device_id OR k.device_id = '*') AND k.key_version = ?1 AND k.status = 'active') AS has_current_key FROM allowed_users u LEFT JOIN user_devices d ON d.user_hash = u.user_hash AND d.revoked_at IS NULL WHERE u.status = 'active' ORDER BY u.created_at ASC";
+        ? "SELECT u.user_hash, u.role, u.status, u.is_vip, u.created_at AS user_created_at, (SELECT COUNT(1) FROM recovery_vaults rv WHERE rv.user_hash = u.user_hash) AS has_vault, (SELECT COUNT(1) FROM br_password_accounts bpa WHERE bpa.user_hash = u.user_hash) AS has_br_pw, d.device_id, d.platform, d.device_name, d.device_tier, d.device_pubkey_b64u, d.enc_pub_key, d.enc_key_sig_b64u, d.reg_mac_b64u, d.revoked_by_admin, d.revoked_at, d.last_seen_at, d.created_at, (SELECT COUNT(1) FROM device_revocations dr WHERE dr.device_id = d.device_id) AS is_banned_globally, (SELECT COUNT(1) FROM key_envelopes k WHERE k.user_hash = u.user_hash AND (k.device_id = d.device_id OR k.device_id = '*') AND k.key_version = ?1 AND k.status = 'active') AS has_current_key, (SELECT COALESCE(MAX(k2.key_version), 0) FROM key_envelopes k2 WHERE k2.user_hash = u.user_hash AND (k2.device_id = d.device_id OR k2.device_id = '*') AND k2.status = 'active') AS max_envelope_key_version FROM allowed_users u LEFT JOIN user_devices d ON d.user_hash = u.user_hash ORDER BY u.created_at ASC, (d.revoked_at IS NOT NULL) ASC, d.last_seen_at DESC"
+        : "SELECT u.user_hash, u.role, u.status, u.is_vip, u.created_at AS user_created_at, (SELECT COUNT(1) FROM recovery_vaults rv WHERE rv.user_hash = u.user_hash) AS has_vault, (SELECT COUNT(1) FROM br_password_accounts bpa WHERE bpa.user_hash = u.user_hash) AS has_br_pw, d.device_id, d.platform, d.device_name, d.device_tier, d.device_pubkey_b64u, d.enc_pub_key, d.enc_key_sig_b64u, d.reg_mac_b64u, d.revoked_by_admin, d.revoked_at, d.last_seen_at, d.created_at, (SELECT COUNT(1) FROM device_revocations dr WHERE dr.device_id = d.device_id) AS is_banned_globally, (SELECT COUNT(1) FROM key_envelopes k WHERE k.user_hash = u.user_hash AND (k.device_id = d.device_id OR k.device_id = '*') AND k.key_version = ?1 AND k.status = 'active') AS has_current_key, (SELECT COALESCE(MAX(k2.key_version), 0) FROM key_envelopes k2 WHERE k2.user_hash = u.user_hash AND (k2.device_id = d.device_id OR k2.device_id = '*') AND k2.status = 'active') AS max_envelope_key_version FROM allowed_users u LEFT JOIN user_devices d ON d.user_hash = u.user_hash AND d.revoked_at IS NULL WHERE u.status = 'active' ORDER BY u.created_at ASC";
       const rowsRes = await rawDb.prepare(dirSql).bind(currentKeyVer).all();
 
       const usersMap = new Map();
@@ -824,6 +824,8 @@
             user_hash: r.user_hash,
             role: r.role,
             status: r.status,
+            is_vip: Number(r.is_vip || 0) === 1,
+            created_at: Number(r.user_created_at || 0),
             has_recovery_vault: Number(r.has_vault || 0) > 0,
             has_br_password: Number(r.has_br_pw || 0) > 0,
             devices: [],
@@ -832,25 +834,30 @@
         if (r.device_id) {
           const revokedAt = r.revoked_at != null ? Number(r.revoked_at) : null;
           const isRevoked = revokedAt !== null && revokedAt > 0;
+          const isBannedGlobally = Number(r.is_banned_globally || 0) > 0;
           const missingCurrentKey = !isRevoked && Number(r.has_current_key || 0) === 0;
           const devObj = {
             device_id: r.device_id,
             platform: r.platform,
             device_name: r.device_name || "",
+            device_tier: String(r.device_tier || "leaf").trim().toLowerCase() === "trusted" ? "trusted" : "leaf",
             device_pubkey_b64u: r.device_pubkey_b64u,
             enc_pub_key: r.enc_pub_key || "",
             enc_key_sig_b64u: r.enc_key_sig_b64u || "",
             reg_mac_b64u: r.reg_mac_b64u || "",
+            revoked_by_admin: Number(r.revoked_by_admin || 0) === 1,
             revoked_at: revokedAt,
             is_revoked: isRevoked,
+            is_banned_globally: isBannedGlobally,
             last_seen_at: Number(r.last_seen_at || 0),
             created_at: Number(r.created_at || r.last_seen_at || 0),
+            max_envelope_key_version: Number(r.max_envelope_key_version || 0),
             missing_current_key: missingCurrentKey,
             has_current_key_envelope: !isRevoked && !missingCurrentKey,
           };
           usersMap.get(r.user_hash).devices.push(devObj);
           // flatDevices always holds exclusively active, non-revoked devices of active users for safe key granting/rotation
-          if (r.status === "active" && !isRevoked) {
+          if (r.status === "active" && !isRevoked && !isBannedGlobally) {
             flatDevices.push({
               user_hash: r.user_hash,
               role: r.role,
@@ -1050,6 +1057,153 @@
         user_hash: userHash,
         device_id: deviceId,
         revoked_at: now,
+      });
+    }
+
+    if (method === "POST" && pathname === "/api/v1/admin/devices/remove") {
+      let userHash = String(body?.user_hash || "").trim();
+      const rawTgUserId = String(body?.tg_user_id ?? body?.telegram_id ?? "").trim();
+      if (!userHash && rawTgUserId) {
+        userHash = await tpV1ComputeUserHash(env, rawTgUserId);
+      }
+      const deviceId = String(body?.device_id || "").trim();
+      if (!userHash || !deviceId || !tpV1IsValidSafeId(deviceId) || deviceId === "*") {
+        return tpV1JsonResponse(
+          request,
+          url,
+          env,
+          { ok: false, error: "USER_HASH_AND_VALID_DEVICE_ID_REQUIRED" },
+          400
+        );
+      }
+      if (typeof tpV14EnsureAdditiveSchema === "function") {
+        await tpV14EnsureAdditiveSchema(rawDb);
+      }
+      const now = Date.now();
+      const stmts = [
+        rawDb
+          .prepare(
+            "UPDATE user_devices SET revoked_at = ?1, revoked_by_admin = 1 WHERE user_hash = ?2 AND device_id = ?3 AND revoked_at IS NULL"
+          )
+          .bind(now, userHash, deviceId),
+        rawDb
+          .prepare(
+            "DELETE FROM key_envelopes WHERE user_hash = ?1 AND device_id = ?2 AND EXISTS (SELECT 1 FROM user_devices WHERE user_hash = ?1 AND device_id = ?2 AND revoked_at = ?3)"
+          )
+          .bind(userHash, deviceId, now),
+        rawDb
+          .prepare(
+            "DELETE FROM curator_key_envelopes WHERE user_hash = ?1 AND device_id = ?2 AND EXISTS (SELECT 1 FROM user_devices WHERE user_hash = ?1 AND device_id = ?2 AND revoked_at = ?3)"
+          )
+          .bind(userHash, deviceId, now),
+        rawDb
+          .prepare(
+            "UPDATE pairing_sessions SET status = 'expired', wrapped_app_keys_b64u = '', wrapped_user_key_b64u = '', wrapped_byo_tg_api_b64u = '' WHERE ((user_hash = ?1 AND (device_id = ?2 OR phone_device_id = ?2)) OR device_id = ?2) AND status != 'expired' AND EXISTS (SELECT 1 FROM user_devices WHERE user_hash = ?1 AND device_id = ?2 AND revoked_at = ?3)"
+          )
+          .bind(userHash, deviceId, now),
+        rawDb
+          .prepare(
+            "UPDATE welcome_envelopes SET status = 'revoked', envelope_b64u = '', claim_lock_until_ms = 0 WHERE claimed_by_device_id = ?2 AND status = 'claimed_lock' AND EXISTS (SELECT 1 FROM user_devices WHERE user_hash = ?1 AND device_id = ?2 AND revoked_at = ?3)"
+          )
+          .bind(userHash, deviceId, now),
+        rawDb
+          .prepare(
+            "UPDATE live_pairing_tickets SET status = 'expired', wrapped_welcome_b64u = '' WHERE device_id = ?2 AND status IN ('waiting', 'approved') AND EXISTS (SELECT 1 FROM user_devices WHERE user_hash = ?1 AND device_id = ?2 AND revoked_at = ?3)"
+          )
+          .bind(userHash, deviceId, now),
+        rawDb
+          .prepare(
+            "DELETE FROM active_delivery_chunks WHERE user_hash = ?1 AND device_id = ?2 AND EXISTS (SELECT 1 FROM user_devices WHERE user_hash = ?1 AND device_id = ?2 AND revoked_at = ?3)"
+          )
+          .bind(userHash, deviceId, now),
+        rawDb
+          .prepare(
+            "UPDATE guest_passes SET is_revoked = 1, wrapped_readonly_app_key_b64u = '' WHERE owner_user_hash = ?1 AND device_id = ?2 AND is_revoked = 0 AND EXISTS (SELECT 1 FROM user_devices WHERE user_hash = ?1 AND device_id = ?2 AND revoked_at = ?3)"
+          )
+          .bind(userHash, deviceId, now),
+      ];
+      const removeRes = await tpV1RunD1BatchWithRetry(rawDb, stmts);
+      if (Number(removeRes?.[0]?.meta?.changes || 0) === 0) {
+        return tpV1JsonResponse(
+          request,
+          url,
+          env,
+          { ok: false, error: "DEVICE_NOT_FOUND_OR_ALREADY_REVOKED" },
+          404
+        );
+      }
+      if (typeof tpV1InvalidateCatalogKeyVipCache === "function") {
+        tpV1InvalidateCatalogKeyVipCache(rawDb, userHash);
+      }
+      return tpV1JsonResponse(request, url, env, {
+        ok: true,
+        user_hash: userHash,
+        device_id: deviceId,
+        removed_at: now,
+        banned_globally: false,
+      });
+    }
+
+    if (method === "POST" && pathname === "/api/v1/admin/users/logout-all") {
+      let userHash = String(body?.user_hash || "").trim();
+      const rawTgUserId = String(body?.tg_user_id ?? body?.telegram_id ?? "").trim();
+      if (!userHash && rawTgUserId) {
+        userHash = await tpV1ComputeUserHash(env, rawTgUserId);
+      }
+      if (!userHash || !tpV1IsValidSafeId(userHash)) {
+        return tpV1JsonResponse(
+          request,
+          url,
+          env,
+          { ok: false, error: "USER_HASH_OR_TELEGRAM_ID_REQUIRED" },
+          400
+        );
+      }
+      if (typeof tpV14EnsureAdditiveSchema === "function") {
+        await tpV14EnsureAdditiveSchema(rawDb);
+      }
+      const now = Date.now();
+      const stmts = [
+        rawDb
+          .prepare(
+            "UPDATE user_devices SET revoked_at = ?1, revoked_by_admin = 1 WHERE user_hash = ?2 AND revoked_at IS NULL"
+          )
+          .bind(now, userHash),
+        rawDb.prepare("DELETE FROM key_envelopes WHERE user_hash = ?1").bind(userHash),
+        rawDb.prepare("DELETE FROM curator_key_envelopes WHERE user_hash = ?1").bind(userHash),
+        rawDb
+          .prepare(
+            "UPDATE pairing_sessions SET status = 'expired', wrapped_app_keys_b64u = '', wrapped_user_key_b64u = '', wrapped_byo_tg_api_b64u = '' WHERE (user_hash = ?1 OR device_id IN (SELECT device_id FROM user_devices WHERE user_hash = ?1) OR phone_device_id IN (SELECT device_id FROM user_devices WHERE user_hash = ?1)) AND status != 'expired'"
+          )
+          .bind(userHash),
+        rawDb
+          .prepare(
+            "UPDATE welcome_envelopes SET status = 'revoked', envelope_b64u = '', claim_lock_until_ms = 0 WHERE claimed_by_device_id IN (SELECT device_id FROM user_devices WHERE user_hash = ?1) AND status = 'claimed_lock'"
+          )
+          .bind(userHash),
+        rawDb
+          .prepare(
+            "UPDATE live_pairing_tickets SET status = 'expired', wrapped_welcome_b64u = '' WHERE (target_user_hash = ?1 OR device_id IN (SELECT device_id FROM user_devices WHERE user_hash = ?1)) AND status IN ('waiting', 'approved')"
+          )
+          .bind(userHash),
+        rawDb.prepare("DELETE FROM active_delivery_chunks WHERE user_hash = ?1").bind(userHash),
+        rawDb
+          .prepare(
+            "UPDATE guest_passes SET is_revoked = 1, wrapped_readonly_app_key_b64u = '' WHERE owner_user_hash = ?1 AND is_revoked = 0"
+          )
+          .bind(userHash),
+      ];
+      const logoutRes = await tpV1RunD1BatchWithRetry(rawDb, stmts);
+      const loggedOutDevices = Number(logoutRes?.[0]?.meta?.changes || 0);
+      if (typeof tpV1InvalidateCatalogKeyVipCache === "function") {
+        tpV1InvalidateCatalogKeyVipCache(rawDb, userHash);
+      }
+      return tpV1JsonResponse(request, url, env, {
+        ok: true,
+        user_hash: userHash,
+        logged_out_devices: loggedOutDevices,
+        logged_out_at: now,
+        banned_globally: false,
       });
     }
 
