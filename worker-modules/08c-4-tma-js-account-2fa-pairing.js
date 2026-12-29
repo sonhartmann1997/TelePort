@@ -1409,6 +1409,9 @@
         if (typeof stopDetailBackgroundVideoTeaserClient === "function") {
           stopDetailBackgroundVideoTeaserClient();
         }
+        if (typeof window.cancelPendingDetailBodyMountClient === "function") {
+          window.cancelPendingDetailBodyMountClient();
+        }
         if (typeof window.disconnectDetailBelowFoldObserverClient === "function") {
           window.disconnectDetailBelowFoldObserverClient();
         }
@@ -1872,7 +1875,8 @@
       }
 
       function getRightMenuPageSizeClient() {
-        if (isRightMenuTvModeClient()) return 24;
+        if (document.body && document.body.getAttribute("data-tv-profile") === "firetv") return 14;
+        if (isRightMenuTvModeClient()) return 18;
         if (typeof window.isTeleportLitePerfClient === "function" && window.isTeleportLitePerfClient()) return 28;
         return 40;
       }
@@ -2749,12 +2753,21 @@
 
       function setRightMenuFilterFieldClient(field, val, onlyRefreshEntries = false) {
         ensureRightMenuFilterStateClient();
+        const hasMountedEntries = Boolean(document.getElementById("rmEntriesScrollMount"));
         if (field === "rmEra") {
           state.rmEra = String(val || "");
           if (state.rmEra) {
             state.rmYear = "";
+            const yrInp = document.getElementById("rmYearInput");
+            if (yrInp && yrInp.value !== "") yrInp.value = "";
           }
-          renderRightMenuSubPanelContentClient(false);
+          if (hasMountedEntries) {
+            state.rmRenderLimit = getRightMenuPageSizeClient();
+            syncRightMenuTimeFilterDomClient();
+            renderRightMenuSubPanelEntriesOnlyClient();
+          } else {
+            renderRightMenuSubPanelContentClient(false);
+          }
           return;
         }
         if (field === "rmYear") {
@@ -2772,7 +2785,27 @@
           return;
         }
         state[field] = val;
-        if (onlyRefreshEntries) {
+        if (field === "rmLetter" && hasMountedEntries) {
+          const nextLtr = String(val || "ALL").toUpperCase();
+          const subPanel = document.getElementById("rightMenuSubPanel");
+          const chips = subPanel ? subPanel.querySelectorAll(".rm-az-chip[data-rm-letter]") : null;
+          if (chips && chips.length > 0) {
+            for (let i = 0; i < chips.length; i++) {
+              chips[i].classList.toggle("active", chips[i].getAttribute("data-rm-letter") === nextLtr);
+            }
+            const azToggleBtn = document.getElementById("rmAzToggleBtn");
+            if (azToggleBtn) {
+              const showAz = !isRightMenuTvModeClient() || Boolean(state.rmAzExpanded) || nextLtr !== "ALL";
+              azToggleBtn.textContent = "A–Z" + (nextLtr !== "ALL" ? (" (" + nextLtr + ")") : "") + (showAz ? " ▴" : " ▾");
+            }
+            state.rmRenderLimit = getRightMenuPageSizeClient();
+            syncRightMenuTimeFilterDomClient();
+            renderRightMenuSubPanelEntriesOnlyClient();
+            return;
+          }
+        }
+        if (onlyRefreshEntries || (hasMountedEntries && (field === "rmSort" || field === "rmType" || field === "rmFsk"))) {
+          state.rmRenderLimit = getRightMenuPageSizeClient();
           syncRightMenuTimeFilterDomClient();
           renderRightMenuSubPanelEntriesOnlyClient();
         } else {

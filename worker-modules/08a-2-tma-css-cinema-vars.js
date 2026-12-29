@@ -971,7 +971,7 @@
         flex-shrink: 0;
         white-space: nowrap;
       }
-      body:has(#heroCurtainShell) .hero-top-dock-hide-btn {
+      body.tp-has-hero-curtain .hero-top-dock-hide-btn {
         display: inline-flex !important;
       }
       .search-bar {
@@ -1524,10 +1524,8 @@
         transition: transform 0.2s ease, box-shadow 0.2s ease, border-color 0.2s ease !important;
       }
       /* Hintergrund-Scroll-Sperre sobald ein Seitenmenü (Links oder Rechts) aktiv/geöffnet ist */
-      body:has(#filterSidebarDrawer.open),
-      body:has(#tvQuickJumpElevator:not(.is-dismissed).has-subpanel),
-      body:has(#tvQuickJumpElevator:not(.is-dismissed).is-visible),
-      body:has(#tvQuickJumpElevator:not(.is-dismissed).is-hover-expanded) {
+      body.tp-left-sidebar-open,
+      body.tp-right-menu-open {
         overflow: hidden !important;
         overscroll-behavior: none !important;
       }
@@ -1870,27 +1868,12 @@
         pointer-events: auto;
       }
       body.in-hero-slider :is(.tv-quick-jump-elevator, .elevator-backdrop, .catalog-edge-trigger-left, .catalog-edge-trigger-right),
-      body:has(#heroStageEl.is-trailer-foreground-mode) .catalog-edge-trigger-left,
-      body:has(#heroStageEl.is-trailer-foreground-mode) .catalog-edge-trigger-right,
-      body:has(#modalRoot .modal-backdrop) .tv-quick-jump-elevator,
-      body:has(#modalRoot .modal-backdrop) .elevator-backdrop,
-      body:has(#modalRoot .modal-backdrop) .catalog-edge-trigger-left,
-      body:has(#modalRoot .modal-backdrop) .catalog-edge-trigger-right,
-      body:has(#filterSidebarDrawer.open) .tv-quick-jump-elevator,
-      body:has(#filterSidebarDrawer.open) .elevator-backdrop,
-      body:has(#filterSidebarDrawer.open) .catalog-edge-trigger-left,
-      body:has(#filterSidebarDrawer.open) .catalog-edge-trigger-right,
-      body:has(#customDialogRoot .page-jump-modal-backdrop) .tv-quick-jump-elevator,
-      body:has(#customDialogRoot .page-jump-modal-backdrop) .elevator-backdrop,
-      body:has(#customDialogRoot .page-jump-modal-backdrop) .catalog-edge-trigger-left,
-      body:has(#customDialogRoot .page-jump-modal-backdrop) .catalog-edge-trigger-right,
-      body:has(#personSpotlightOverlayRoot .person-spotlight-backdrop) .tv-quick-jump-elevator,
-      body:has(#personSpotlightOverlayRoot .person-spotlight-backdrop) .elevator-backdrop,
-      body:has(#personSpotlightOverlayRoot .person-spotlight-backdrop) .catalog-edge-trigger-left,
-      body:has(#personSpotlightOverlayRoot .person-spotlight-backdrop) .catalog-edge-trigger-right,
-      body:has(#tvQuickJumpElevator:not(.is-dismissed).is-visible) .catalog-edge-trigger-right,
-      body:has(#tvQuickJumpElevator:not(.is-dismissed).is-hover-expanded) .catalog-edge-trigger-right,
-      body:has(#tvQuickJumpElevator:not(.is-dismissed).has-subpanel) .catalog-edge-trigger-right {
+      body.tp-hero-trailer-fg-open :is(.catalog-edge-trigger-left, .catalog-edge-trigger-right),
+      body.tp-modal-open :is(.tv-quick-jump-elevator, .elevator-backdrop, .catalog-edge-trigger-left, .catalog-edge-trigger-right),
+      body.tp-left-sidebar-open :is(.tv-quick-jump-elevator, .elevator-backdrop, .catalog-edge-trigger-left, .catalog-edge-trigger-right),
+      body.tp-dialog-open :is(.tv-quick-jump-elevator, .elevator-backdrop, .catalog-edge-trigger-left, .catalog-edge-trigger-right),
+      body.tp-spotlight-open :is(.tv-quick-jump-elevator, .elevator-backdrop, .catalog-edge-trigger-left, .catalog-edge-trigger-right),
+      body.tp-right-menu-open .catalog-edge-trigger-right {
         display: none !important;
         opacity: 0 !important;
         pointer-events: none !important;

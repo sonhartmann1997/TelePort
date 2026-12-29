@@ -642,6 +642,18 @@
           const didTriggerLong = cardEnterHoldTriggered;
           cancelCardEnterHold();
           if (targetCard && !didTriggerLong && currentSpatialEl === targetCard) {
+            const nowClick = Date.now();
+            if (_lastCardSpatialClickEl === targetCard && (nowClick - _lastCardSpatialClickAt) < 200) {
+              return;
+            }
+            _lastCardSpatialClickEl = targetCard;
+            _lastCardSpatialClickAt = nowClick;
+            if (targetCard.classList && typeof window.isCurrentDeviceTvModeClient === "function" && window.isCurrentDeviceTvModeClient()) {
+              targetCard.classList.add("is-tv-click-flash");
+              setTimeout(() => {
+                if (targetCard && targetCard.classList) targetCard.classList.remove("is-tv-click-flash");
+              }, 110);
+            }
             targetCard.click();
           }
         }
@@ -2095,9 +2107,19 @@
               cancelCardEnterHold();
               cardEnterHoldTarget = currentSpatialEl;
               cardEnterHoldTriggered = false;
-              cardEnterHoldTarget.classList.add("is-enter-holding");
+              const holdEl = currentSpatialEl;
+              cardEnterHoldVisualTimer = setTimeout(() => {
+                cardEnterHoldVisualTimer = null;
+                if (cardEnterHoldTarget === holdEl && !cardEnterHoldTriggered && holdEl.classList) {
+                  holdEl.classList.add("is-enter-holding");
+                }
+              }, CARD_ENTER_HOLD_VISUAL_DELAY_MS);
               cardEnterHoldTimer = setTimeout(() => {
                 cardEnterHoldTimer = null;
+                if (cardEnterHoldVisualTimer) {
+                  clearTimeout(cardEnterHoldVisualTimer);
+                  cardEnterHoldVisualTimer = null;
+                }
                 cardEnterHoldTriggered = true;
                 const target = cardEnterHoldTarget;
                 if (target && target.classList) target.classList.remove("is-enter-holding");

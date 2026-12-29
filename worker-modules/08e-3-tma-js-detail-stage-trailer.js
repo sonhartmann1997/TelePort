@@ -843,6 +843,9 @@
       }
 
       function syncDetailCinemaDockUiClient() {
+        if (typeof syncTelePortBodyUiStateClassesClient === "function") {
+          syncTelePortBodyUiStateClassesClient();
+        }
         const dock = document.getElementById("detailCinemaPlayerDock");
         if (!dock) return;
         const topHud = document.getElementById("detailCinemaTopHud");
@@ -2036,6 +2039,9 @@
 
         const stickyHeader = document.getElementById("detailStickyMiniHeader");
         if (goingToBody) {
+          if (typeof window.flushPendingDetailBodyMountClient === "function") {
+            window.flushPendingDetailBodyMountClient();
+          }
           ["modalMoreActionsBox", "modalPosterPickerBox", "modalRemapMediaBox", "detailDeliveryPopoverEl"].forEach(panelId => {
             const pEl = document.getElementById(panelId);
             if (pEl && pEl.style.display !== "none") {

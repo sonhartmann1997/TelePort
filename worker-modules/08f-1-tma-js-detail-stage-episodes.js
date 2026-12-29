@@ -677,6 +677,9 @@
           mountIfChangedClient(moreBoxEl, moreActionsInnerHtml);
           const deliveryPopMount = document.getElementById("detailDeliveryPopoverMount");
           mountIfChangedClient(deliveryPopMount, showDeliveryPopoverOnStage ? buildModalDeliveryPopoverPanelHtml() : "");
+          if (typeof window.cancelPendingDetailBodyMountClient === "function") {
+            window.cancelPendingDetailBodyMountClient();
+          }
           const bodyEl = document.getElementById("detailContentBodyEl");
           const didReplaceBody = mountIfChangedClient(bodyEl, contentBodyInnerHtml);
           if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
@@ -887,12 +890,15 @@
 
             /* 6. UNTERER CONTENT-BEREICH BEIM VORHANG-WECHSEL (ZONE 1) */
             '<div id="detailContentBodyEl" class="detail-content-body">' +
-              contentBodyInnerHtml +
+              (isTvDetailTurbo ? '' : contentBodyInnerHtml) +
             '</div>' +
             '<div id="personSpotlightOverlayRoot"></div>' +
           '</div>' +
         '</div>';
 
+        if (typeof window.cancelPendingDetailBodyMountClient === "function") {
+          window.cancelPendingDetailBodyMountClient();
+        }
         if (typeof resetDetailCurtainStateClient === "function") {
           resetDetailCurtainStateClient(true);
         }
@@ -909,35 +915,111 @@
         const initDelivEl = document.getElementById("detailDeliveryPopoverMount");
         if (initDelivEl && initDelivEl.dataset) initDelivEl.dataset.tpDeltaSig = showDeliveryPopoverOnStage ? buildModalDeliveryPopoverPanelHtml() : "";
         const initBodyEl = document.getElementById("detailContentBodyEl");
-        if (initBodyEl && initBodyEl.dataset) initBodyEl.dataset.tpDeltaSig = contentBodyInnerHtml;
+        if (!isTvDetailTurbo && initBodyEl && initBodyEl.dataset) initBodyEl.dataset.tpDeltaSig = contentBodyInnerHtml;
         if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
           invalidateSpatialVisibleFocusablesCache();
         }
         if (backdropW1280 || portraitBg) {
           applyDynamicHeroAmbilightClient(backdropW1280 || portraitBg);
         }
-        initDetailHorizontalDragScrollClient(m);
-        unlockCatalogCoversLoadingClient(false);
-        observeLazyCoversInContainerClient(m);
-        if (typeof renderBotDeliveryConfirmBannerClient === "function") {
-          renderBotDeliveryConfirmBannerClient();
-        }
-        if (typeof paintBotDeliveryCooldownButtonsClient === "function") {
-          paintBotDeliveryCooldownButtonsClient();
-        }
-        if (typeof refreshDirectPlayButtonsApiKeyStateClient === "function") {
-          refreshDirectPlayButtonsApiKeyStateClient();
-        }
-
-        if (!isSeedOnly) {
-          scheduleDetailBelowFoldLazyLoadClient(type, d.id || id, (type === "m" && d.collection && d.collection.id) ? d.collection.id : null);
-          scheduleDetailBackgroundVideoTeaserClient(tr, autoOpenTrailer && !detailAutoOpenTrailerCancelled);
-          if (type === "s") {
-            scheduleOrLoadDetailSeasonClient(d.id, initialSeason, forceSeasonNum !== null, d);
+        const finalizeDetailBodyAfterMountClient = () => {
+          initDetailHorizontalDragScrollClient(m);
+          unlockCatalogCoversLoadingClient(false);
+          observeLazyCoversInContainerClient(m);
+          if (typeof renderBotDeliveryConfirmBannerClient === "function") {
+            renderBotDeliveryConfirmBannerClient();
           }
-        } else if (autoOpenTrailer) {
-          syncDetailCinemaDockUiClient();
-          wakeDetailCinemaDockClient();
+          if (typeof paintBotDeliveryCooldownButtonsClient === "function") {
+            paintBotDeliveryCooldownButtonsClient();
+          }
+          if (typeof refreshDirectPlayButtonsApiKeyStateClient === "function") {
+            refreshDirectPlayButtonsApiKeyStateClient();
+          }
+          if (!isSeedOnly) {
+            scheduleDetailBelowFoldLazyLoadClient(type, d.id || id, (type === "m" && d.collection && d.collection.id) ? d.collection.id : null);
+            if (type === "s") {
+              scheduleOrLoadDetailSeasonClient(d.id, initialSeason, forceSeasonNum !== null, d);
+            }
+          }
+        };
+
+        if (isTvDetailTurbo) {
+          const deferredSeq = typeof activeDetailReqSeq === "number" ? activeDetailReqSeq : 0;
+          const deferredKey = detailKey;
+          let deferredRafId = 0;
+          let deferredTimerId = null;
+          let deferredDone = false;
+          const cancelDeferredMount = () => {
+            deferredDone = true;
+            if (deferredRafId && typeof cancelAnimationFrame === "function") {
+              try { cancelAnimationFrame(deferredRafId); } catch (_e) {}
+            }
+            deferredRafId = 0;
+            if (deferredTimerId) {
+              clearTimeout(deferredTimerId);
+              deferredTimerId = null;
+            }
+            if (window._tpPendingDetailBodyFlush === flushDeferredMount) {
+              window._tpPendingDetailBodyFlush = null;
+            }
+            if (window._tpPendingDetailBodyCancel === cancelDeferredMount) {
+              window._tpPendingDetailBodyCancel = null;
+            }
+          };
+          const flushDeferredMount = () => {
+            if (deferredDone) return false;
+            cancelDeferredMount();
+            if (typeof activeDetailReqSeq === "number" && activeDetailReqSeq !== deferredSeq) return false;
+            const liveStage = document.getElementById("detailHeroStageEl");
+            const liveBody = document.getElementById("detailContentBodyEl");
+            if (!liveStage || !liveBody || String(liveStage.getAttribute("data-detail-key") || "") !== deferredKey) return false;
+            tpMountSafeTemplateClient(liveBody, contentBodyInnerHtml);
+            if (liveBody.dataset) liveBody.dataset.tpDeltaSig = contentBodyInnerHtml;
+            if (typeof invalidateSpatialVisibleFocusablesCache === "function") {
+              invalidateSpatialVisibleFocusablesCache();
+            }
+            finalizeDetailBodyAfterMountClient();
+            return true;
+          };
+          window._tpPendingDetailBodyFlush = flushDeferredMount;
+          window._tpPendingDetailBodyCancel = cancelDeferredMount;
+          window.flushPendingDetailBodyMountClient = () => {
+            const fn = window._tpPendingDetailBodyFlush;
+            return typeof fn === "function" ? fn() : false;
+          };
+          window.cancelPendingDetailBodyMountClient = () => {
+            const fn = window._tpPendingDetailBodyCancel;
+            if (typeof fn === "function") fn();
+          };
+          if (!isSeedOnly) {
+            scheduleDetailBackgroundVideoTeaserClient(tr, autoOpenTrailer && !detailAutoOpenTrailerCancelled);
+          } else if (autoOpenTrailer) {
+            syncDetailCinemaDockUiClient();
+            wakeDetailCinemaDockClient();
+          }
+          if (typeof requestAnimationFrame === "function") {
+            deferredRafId = requestAnimationFrame(() => {
+              deferredRafId = 0;
+              if (deferredDone) return;
+              deferredTimerId = setTimeout(() => {
+                deferredTimerId = null;
+                flushDeferredMount();
+              }, 0);
+            });
+          } else {
+            deferredTimerId = setTimeout(() => {
+              deferredTimerId = null;
+              flushDeferredMount();
+            }, 16);
+          }
+        } else {
+          finalizeDetailBodyAfterMountClient();
+          if (!isSeedOnly) {
+            scheduleDetailBackgroundVideoTeaserClient(tr, autoOpenTrailer && !detailAutoOpenTrailerCancelled);
+          } else if (autoOpenTrailer) {
+            syncDetailCinemaDockUiClient();
+            wakeDetailCinemaDockClient();
+          }
         }
 
         if (typeof syncExpandableDescriptionsOverflowClient === "function") {

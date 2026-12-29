@@ -566,8 +566,8 @@
       .hero.is-trailer-foreground-mode.is-cinema-paused:not(.is-cinema-ended) .detail-bg-video-layer.is-playing {
         filter: brightness(0.76) contrast(1.02);
       }
-      body:has(.is-trailer-foreground-mode) #floatingImportStatusWidget,
-      body:has(.is-trailer-foreground-mode) header#topUnifiedBar {
+      body.tp-trailer-fg-open #floatingImportStatusWidget,
+      body.tp-trailer-fg-open header#topUnifiedBar {
         opacity: 0 !important;
         pointer-events: none !important;
         visibility: hidden !important;
@@ -2688,13 +2688,12 @@
       }
       body.in-hero-slider .catalog-focus-info-bar,
       body.hero-slider-expanded:not(.hero-scrolled-past) .catalog-focus-info-bar,
-      body:has(#filterSidebarDrawer.open) .catalog-focus-info-bar,
-      body:has(#tvQuickJumpElevator.has-subpanel) .catalog-focus-info-bar,
-      body:has(#searchAutocompleteBox.open) .catalog-focus-info-bar,
-      body:has(#searchGenreDropdownOverlay.open) .catalog-focus-info-bar,
-      body:has(#modalRoot .modal-backdrop) .catalog-focus-info-bar,
-      body:has(.tp-overlay-backdrop) .catalog-focus-info-bar,
-      body:has(.is-trailer-foreground-mode) .catalog-focus-info-bar {
+      body.tp-left-sidebar-open .catalog-focus-info-bar,
+      body.tp-right-subpanel-open .catalog-focus-info-bar,
+      body.tp-search-dd-open .catalog-focus-info-bar,
+      body.tp-modal-open .catalog-focus-info-bar,
+      body.tp-overlay-open .catalog-focus-info-bar,
+      body.tp-trailer-fg-open .catalog-focus-info-bar {
         opacity: 0 !important;
         pointer-events: none !important;
       }
@@ -3947,10 +3946,10 @@
       body[data-perf="lite"] .tp-portal-glow {
         animation: none !important;
       }
-      /* Tastatur-/Controller-Modus aktiv: Am Ende des Stylesheets alle Kind-Elemente (inkl. pointer-events: auto !important) zuverlässig vom Maus-Hover entkoppeln */
-      body.kb-nav-active :is(#appRoot, #appRoot *, #filterSidebarDrawer, #filterSidebarDrawer *, #tvQuickJumpElevator, #tvQuickJumpElevator *, #modalRoot, #modalRoot *, #pageJumpModalRoot, #pageJumpModalRoot *, #customDialogRoot, #customDialogRoot *, #personSpotlightOverlayRoot, #personSpotlightOverlayRoot *, #searchGenreDropdownOverlay, #searchGenreDropdownOverlay *, #smartPageIndicatorBtn, #smartPageIndicatorBtn *, #catalogBackToTopFab, #catalogBackToTopFab *),
-      body.kb-nav-active :is(header, header *),
-      body.kb-nav-active :is(.catalog-edge-trigger-left, .catalog-edge-trigger-left *, .catalog-edge-trigger-right, .catalog-edge-trigger-right *) {
+      /* Tastatur-/Controller-Modus aktiv (Desktop/Maus): auf TV gibt es keinen Maus-Hover -> verhindert universellen *-Selector-Scan über den gesamten DOM */
+      body:not([data-device="tv"]).kb-nav-active :is(#appRoot, #appRoot *, #filterSidebarDrawer, #filterSidebarDrawer *, #tvQuickJumpElevator, #tvQuickJumpElevator *, #modalRoot, #modalRoot *, #pageJumpModalRoot, #pageJumpModalRoot *, #customDialogRoot, #customDialogRoot *, #personSpotlightOverlayRoot, #personSpotlightOverlayRoot *, #searchGenreDropdownOverlay, #searchGenreDropdownOverlay *, #smartPageIndicatorBtn, #smartPageIndicatorBtn *, #catalogBackToTopFab, #catalogBackToTopFab *),
+      body:not([data-device="tv"]).kb-nav-active :is(header, header *),
+      body:not([data-device="tv"]).kb-nav-active :is(.catalog-edge-trigger-left, .catalog-edge-trigger-left *, .catalog-edge-trigger-right, .catalog-edge-trigger-right *) {
         pointer-events: none !important;
       }
       /* Harmonischer Dual-Kontrast Fokusrahmen (Cinema Sky #38bdf8 mit dunklem Kontrast-Abstand, Light Mode #0284c7 mit weißem Abstand) */
@@ -4406,14 +4405,14 @@
         border-radius: 10px !important;
       }
       body[data-device="tv"] header .search-bar.has-spatial-input-focus,
-      body[data-device="tv"] header :is(.search-bar:has(#searchInput:is(.spatial-focus, :focus-visible)), .search-bar:has(#searchInput:focus)) {
+      body[data-device="tv"] header .search-bar.is-search-focused {
         border-color: #38bdf8 !important;
         outline: 2.5px solid #38bdf8 !important;
         outline-offset: 1px !important;
         background: rgba(19, 21, 26, 0.98) !important;
       }
       body[data-device="tv"][data-theme="light"] header .search-bar.has-spatial-input-focus,
-      body[data-device="tv"][data-theme="light"] header :is(.search-bar:has(#searchInput:is(.spatial-focus, :focus-visible)), .search-bar:has(#searchInput:focus)) {
+      body[data-device="tv"][data-theme="light"] header .search-bar.is-search-focused {
         border-color: #0284c7 !important;
         outline: 2.5px solid #0284c7 !important;
         outline-offset: 1px !important;

@@ -2021,7 +2021,7 @@
         const shouldJump = jumpIntoRightPanel === "force"
           ? true
           : (Boolean(jumpIntoRightPanel) && autoSpatial);
-        renderFilterSidebarContent(shouldJump);
+        renderFilterSidebarContent(shouldJump, { subPanelOnly: true });
         if (tabName === "tvsync" && typeof window.refreshTvSyncDevicesLazyClient === "function") {
           window.refreshTvSyncDevicesLazyClient(false);
         }
@@ -2220,7 +2220,6 @@
           !isPreviewOnlyUpdate &&
           renderOpts &&
           renderOpts.subPanelOnly &&
-          !jumpToOptions &&
           body.children.length > 0 &&
           body.querySelector(".sidebar-menu-row[data-sb-cat]")
         );
@@ -2321,14 +2320,46 @@
             row.classList.toggle("active", row.getAttribute("data-sb-cat") === curTab);
           }
         } else if (isSubPanelOnlyUpdate) {
-          const designBadgeEl = document.querySelector("#sidebarSecBtn_design .sidebar-menu-row-right");
-          if (designBadgeEl && designBadgeEl.firstChild && designBadgeEl.firstChild.nodeType === 3) {
-            designBadgeEl.firstChild.nodeValue = themeBadge;
+          const catRowsSub = body.querySelectorAll(".sidebar-menu-row[data-sb-cat]");
+          for (let i = 0; i < catRowsSub.length; i++) {
+            const row = catRowsSub[i];
+            row.classList.toggle("active", row.getAttribute("data-sb-cat") === curTab);
           }
-          const scaleBadgeEl = document.querySelector("#sidebarSecBtn_scale .sidebar-menu-row-right");
-          if (scaleBadgeEl && scaleBadgeEl.firstChild && scaleBadgeEl.firstChild.nodeType === 3) {
-            scaleBadgeEl.firstChild.nodeValue = scaleBadge;
+          const patchRightBadgeText = (btnSel, nextTxt, hasIncOn) => {
+            const btn = body.querySelector(btnSel);
+            if (!btn) return;
+            if (typeof hasIncOn === "boolean") btn.classList.toggle("has-inc", hasIncOn);
+            const rightEl = btn.querySelector(".sidebar-menu-row-right");
+            if (!rightEl) return;
+            if (rightEl.firstChild && rightEl.firstChild.nodeType === 3) {
+              if (rightEl.firstChild.nodeValue !== nextTxt) rightEl.firstChild.nodeValue = nextTxt;
+            } else if (nextTxt) {
+              rightEl.insertBefore(document.createTextNode(nextTxt), rightEl.firstChild);
+            }
+          };
+          const catTitleEl = document.getElementById("sidebarCatFiltersTitleEl");
+          if (catTitleEl) {
+            catTitleEl.textContent = "Katalog-Filter" + (totalCatFilters > 0 ? (" (" + totalCatFilters + " aktiv)") : "");
           }
+          patchRightBadgeText("#sidebarCatTab_genres", gCount ? (gCount + " aktiv") : "", Boolean(gCount));
+          patchRightBadgeText("#sidebarCatTab_platforms", pCount ? (pCount + " aktiv") : "", Boolean(pCount));
+          patchRightBadgeText("#sidebarCatTab_eras", eCount ? (eCount + " aktiv") : "", Boolean(eCount));
+          patchRightBadgeText("#sidebarCatTab_studios", stCount ? (stCount + " aktiv") : "", Boolean(stCount));
+          patchRightBadgeText("#sidebarCatTab_fsk", fskRowBadgeText, Boolean(fCount || isKidsProfile));
+          const patchQuickToggleRow = (rowId, active) => {
+            const row = document.getElementById(rowId);
+            if (!row) return;
+            row.classList.toggle("active", active);
+            row.classList.toggle("has-inc", active);
+            if (row.hasAttribute("aria-pressed")) row.setAttribute("aria-pressed", active ? "true" : "false");
+            const rEl = row.querySelector(".sidebar-menu-row-right");
+            if (rEl) rEl.textContent = active ? "AKTIV ✓" : "ALLE";
+          };
+          patchQuickToggleRow("sidebarVipStreamsOnlyBtn", Boolean(s.onlyVipStreams));
+          patchQuickToggleRow("sidebarQuickFilter4kBtn", Boolean(s.quickFilter4k));
+          patchQuickToggleRow("sidebarQuickFilterDeBtn", Boolean(s.quickFilterDe));
+          patchRightBadgeText("#sidebarSecBtn_design", themeBadge);
+          patchRightBadgeText("#sidebarSecBtn_scale", scaleBadge);
         } else {
         tpMountSafeTemplateClient(body,
           /* 0. Konto & Schnell-Entdecken */
@@ -2360,7 +2391,7 @@
           /* 1. Katalog-Filter direkt im oberen Hauptblickfeld (Rechts öffnen sich die Optionen nach Auswahl) */
           '<div class="sidebar-section">' +
             '<div class="sidebar-section-title">' +
-              '<span>Katalog-Filter' + (totalCatFilters > 0 ? (' (' + totalCatFilters + ' aktiv)') : '') + '</span>' +
+              '<span id="sidebarCatFiltersTitleEl">Katalog-Filter' + (totalCatFilters > 0 ? (' (' + totalCatFilters + ' aktiv)') : '') + '</span>' +
             '</div>' +
             '<div class="sidebar-menu-stack">' +
               '<button type="button" id="sidebarCatTab_genres" data-sb-cat="genres" class="sidebar-menu-row ' + (curTab === 'genres' ? 'active' : '') + (gCount ? ' has-inc' : '') + '" onclick="switchSidebarCategoryTab(\\'genres\\',\\'toggle\\')">' +

@@ -11,7 +11,8 @@
         }
         engageKeyboardNavMode();
         lastSpatialNavDir = dir || "down";
-        invalidateSpatialTickRectCache();
+        if (typeof clearSpatialRectCacheOnly === "function") clearSpatialRectCacheOnly();
+        else invalidateSpatialTickRectCache();
 
         // Echtes O(1) Android-TV / Fire-TV Fast-Path innerhalb eines Katalog-Kartenrasters (.grid/.carousel):
         // Kein Array-Rebuild über alle Kinder, kein 20x offsetTop-Scan, kein getBoundingClientRect-Zwang bei verifizierter Reihe!
@@ -439,12 +440,13 @@
           const isSidebarItemVisible = (el) => Boolean(measureSidebarItem(el));
           const groupSidebarItemsIntoRows = (container) => {
             if (!container || container.offsetParent === null) return [];
-            const cRect = container.getBoundingClientRect();
+            const cRect = getCachedSpatialRect(container);
             if (cRect.width <= 16 || cRect.height <= 16) return [];
-            const rawItems = container.querySelectorAll(FOCUSABLE_SELECTOR);
             const meta = [];
-            for (let i = 0; i < rawItems.length; i++) {
-              const m = measureSidebarItem(rawItems[i]);
+            for (let i = 0; i < list.length; i++) {
+              const cand = list[i];
+              if (!container.contains(cand)) continue;
+              const m = measureSidebarItem(cand);
               if (m) meta.push(m);
             }
             if (!meta.length) return [];
@@ -503,10 +505,11 @@
           const getHeaderItems = () => {
             if (_headerItemsCache !== null) return _headerItemsCache;
             if (!sbHeader) { _headerItemsCache = []; return _headerItemsCache; }
-            const rawHdr = sbHeader.querySelectorAll(FOCUSABLE_SELECTOR);
             const out = [];
-            for (let i = 0; i < rawHdr.length; i++) {
-              const m = measureSidebarItem(rawHdr[i]);
+            for (let i = 0; i < list.length; i++) {
+              const cand = list[i];
+              if (!sbHeader.contains(cand)) continue;
+              const m = measureSidebarItem(cand);
               if (m) out.push(m);
             }
             out.sort((a, b) => a.r.left - b.r.left);
@@ -619,13 +622,14 @@
                     if (!nextTargetEl || !hasVisibleSplitSub) return;
                     const nextCat = nextTargetEl.getAttribute ? nextTargetEl.getAttribute("data-sb-cat") : null;
                     if (!nextCat || nextCat === state.sidebarTab || typeof switchSidebarCategoryTab !== "function") return;
+                    const previewDelayMs = (document.body && (document.body.getAttribute("data-device") === "tv" || document.body.getAttribute("data-perf") === "lite")) ? 180 : 65;
                     window._sbSplitPreviewTimer = setTimeout(() => {
                       window._sbSplitPreviewTimer = null;
                       if (!state.sidebarOpen || !sbDrawer || !sbDrawer.classList.contains("has-subpanel")) return;
                       if (nextCat !== state.sidebarTab) {
                         switchSidebarCategoryTab(nextCat, "preview");
                       }
-                    }, 65);
+                    }, previewDelayMs);
                   };
                   if (dir === "up") {
                     if (rIdx > 0) {
@@ -1640,7 +1644,8 @@
           const entriesMountEl = document.getElementById("rmEntriesScrollMount");
           const getSubPanelControlElements = () => {
             if (!subPanelEl) return [];
-            return Array.from(subPanelEl.querySelectorAll(FOCUSABLE_SELECTOR)).filter(el => {
+            return list.filter(el => {
+              if (!subPanelEl.contains(el)) return false;
               if (!isRmItemVisible(el)) return false;
               if (entriesMountEl && entriesMountEl.contains(el)) return false;
               return true;
@@ -2861,9 +2866,13 @@
 
       // Enter / Fire TV OK auf Film-Cover: Kurz drücken = Direkt Details öffnen, Gedrückthalten (>= 380ms) = Merkliste umschalten!
       const CARD_ENTER_HOLD_MS = 380;
+      const CARD_ENTER_HOLD_VISUAL_DELAY_MS = 140;
       let cardEnterHoldTimer = null;
+      let cardEnterHoldVisualTimer = null;
       let cardEnterHoldTarget = null;
       let cardEnterHoldTriggered = false;
+      let _lastCardSpatialClickAt = 0;
+      let _lastCardSpatialClickEl = null;
 
       function isConfirmSelectKeyClient(ev) {
         return Boolean(ev && (ev.key === "Enter" || ev.key === "Select" || ev.keyCode === 23));
@@ -2889,6 +2898,10 @@
         if (cardEnterHoldTimer) {
           clearTimeout(cardEnterHoldTimer);
           cardEnterHoldTimer = null;
+        }
+        if (cardEnterHoldVisualTimer) {
+          clearTimeout(cardEnterHoldVisualTimer);
+          cardEnterHoldVisualTimer = null;
         }
         if (cardEnterHoldTarget && cardEnterHoldTarget.classList) {
           cardEnterHoldTarget.classList.remove("is-enter-holding");

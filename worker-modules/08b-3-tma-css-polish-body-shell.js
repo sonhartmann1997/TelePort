@@ -461,7 +461,8 @@
         }
       }
       body[data-device="tv"] header#topUnifiedBar .spatial-focus,
-      body[data-device="tv"] header#topUnifiedBar .search-bar:has(#searchInput:is(.spatial-focus, :focus-visible)) {
+      body[data-device="tv"] header#topUnifiedBar .search-bar.has-spatial-input-focus,
+      body[data-device="tv"] header#topUnifiedBar .search-bar.is-search-focused {
         box-shadow: none !important;
       }
 
@@ -3549,6 +3550,40 @@
           transition: none !important;
           animation: none !important;
         }
+      }
+      /* Fire TV / Android TV GPU-Entlastung (Adreno 320 / 1st-Gen-tauglich): Vollbild-Blur, Backdrop-Filter-Lecks & Schatten-Repaints konsequent abschalten */
+      body[data-device="tv"] .hero-backdrop-layer.is-poster-fallback,
+      body[data-device="tv"] .detail-hero-stage:not([data-has-backdrop="1"]) .detail-backdrop-layer,
+      body[data-device="tv"] .detail-hero-stage.is-poster-blur-backdrop .detail-backdrop-layer {
+        filter: brightness(0.46) !important;
+        transform: none !important;
+      }
+      body[data-device="tv"] :is(.tp-k3-sheet-backdrop, .tp-k3-sheet-card, #tpSwUpdateBanner, .tp-status-ampel-banner, .tp-device-onboarding-card, .tp-overlay-backdrop, .tp-antispam-hud-card, .catalog-edge-trigger-left, .catalog-edge-trigger-right, .elevator-backdrop, .sidebar-backdrop) {
+        backdrop-filter: none !important;
+        -webkit-backdrop-filter: none !important;
+      }
+      body[data-device="tv"] :is(#detailMetaCleanEl .hero-meta-year, #detailMetaCleanEl .hero-meta-genre, #detailMetaCleanEl .detail-meta-link, #heroMetaCleanEl .hero-meta-year, #heroMetaCleanEl .hero-meta-genre, #detailKickerEl .detail-kicker-link, #detailKickerEl .return-last-detail-chip, .rm-entry-card, .rm-az-chip, .rm-ctrl-select, .rm-ctrl-input, .card-poster-wrap).spatial-focus,
+      body[data-device="tv"] .card.is-enter-holding .card-poster-wrap {
+        box-shadow: none !important;
+      }
+      body[data-device="tv"] .card.is-enter-holding .card-poster-wrap {
+        outline: 3px solid #10b981 !important;
+        outline-offset: 2px !important;
+        border-color: #10b981 !important;
+        transform: none !important;
+        transition: none !important;
+      }
+      body[data-device="tv"] .is-tv-click-flash {
+        outline-color: #ffffff !important;
+        opacity: 0.86 !important;
+        transition: none !important;
+      }
+      body[data-device="tv"] :is(.sidebar-drawer, .sidebar-right-subpanel, .tv-quick-jump-elevator, .tv-elevator-subpanel, .detail-content-body, .carousel) {
+        contain: layout style;
+      }
+      body[data-tv-profile="firetv"] :is(.sidebar-drawer, .sidebar-right-subpanel, .sidebar-menu-row, .tv-quick-jump-elevator, .tv-elevator-subpanel, .tv-elevator-btn, .rm-entry-card, .rm-az-chip, .detail-curtain-shell, .detail-content-body, .detail-sticky-mini-header, .card, .card-poster-wrap, .btn, .f-pill, .ff-tab-btn, .season-tab-btn, .btn-stream-clean) {
+        transition: none !important;
+        animation: none !important;
       }
     </style>
     <!-- @TMA_STATIC_CSS_END -->

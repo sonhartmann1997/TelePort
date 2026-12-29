@@ -773,6 +773,9 @@
       }
 
       function syncHeroCinemaDockUiClient() {
+        if (typeof syncTelePortBodyUiStateClassesClient === "function") {
+          syncTelePortBodyUiStateClassesClient();
+        }
         const dock = document.getElementById("heroCinemaPlayerDock");
         if (!dock) return;
         const topHud = document.getElementById("heroCinemaTopHud");

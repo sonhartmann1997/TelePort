@@ -2037,7 +2037,11 @@
         if (!filterMount && typeof syncTopBarFilterIndicatorsClient === "function") {
           syncTopBarFilterIndicatorsClient();
         }
-        if (state.sidebarOpen) renderFilterSidebarContent(false);
+        if (state.sidebarOpen) {
+          const sbBodyNow = document.getElementById("sidebarDrawerBody");
+          const canSubOnly = Boolean(sbBodyNow && sbBodyNow.children.length > 0 && sbBodyNow.querySelector(".sidebar-menu-row[data-sb-cat]"));
+          renderFilterSidebarContent(false, canSubOnly ? { subPanelOnly: true } : null);
+        }
 
         const reloadCurrentViewAfterFilterClient = async () => {
           if (state.currentView === "settings") {

@@ -2089,9 +2089,12 @@
             '</div>' +
             '<div id="resultsGridContainer" class="carousel">' + (state.items.length > 0 ? (function() {
               const isTvGridPosterDiscover = Boolean(document.body && document.body.getAttribute("data-device") === "tv") && Number((typeof uiScale !== "undefined" && uiScale && uiScale.cover) || 100) <= 135;
+              const isFireTvChunk = Boolean(document.body && document.body.getAttribute("data-tv-profile") === "firetv");
+              const isTvChunk = Boolean(document.body && document.body.getAttribute("data-device") === "tv");
+              const chunkCapByDevice = isFireTvChunk ? 16 : (isTvChunk ? 20 : 40);
               const maxChunkCards = (typeof TP_CATALOG_RENDER_CHUNK_SIZE === "number" && TP_CATALOG_RENDER_CHUNK_SIZE > 0)
-                ? Math.min(40, TP_CATALOG_RENDER_CHUNK_SIZE)
-                : 40;
+                ? Math.min(chunkCapByDevice, TP_CATALOG_RENDER_CHUNK_SIZE)
+                : chunkCapByDevice;
               const firstChunk = state.items.slice(0, maxChunkCards);
               return firstChunk.map((it, idx) => buildCatalogCardHtmlClient(it, idx, {
                 showTop10Ranks,
@@ -2173,10 +2176,13 @@
           try { syncDeviceOnboardingAutoCheckClient(); } catch (_ve) {}
         }
 
-        // Paginiertes Chunk-Rendering (max. 40 Karten pro Frame) für flüssige UX auf 1-GB-Fire-TV-Sticks & älteren Smartphones
+        // Paginiertes Chunk-Rendering (16 auf Fire TV, 20 auf TV, max. 40 sonst) für flüssige UX auf 1-GB-Fire-TV-Sticks
+        const isFireTvTailChunk = Boolean(document.body && document.body.getAttribute("data-tv-profile") === "firetv");
+        const isTvTailChunk = Boolean(document.body && document.body.getAttribute("data-device") === "tv");
+        const tailChunkCapByDevice = isFireTvTailChunk ? 16 : (isTvTailChunk ? 20 : 40);
         const renderChunkCap = (typeof TP_CATALOG_RENDER_CHUNK_SIZE === "number" && TP_CATALOG_RENDER_CHUNK_SIZE > 0)
-          ? Math.min(40, TP_CATALOG_RENDER_CHUNK_SIZE)
-          : 40;
+          ? Math.min(tailChunkCapByDevice, TP_CATALOG_RENDER_CHUNK_SIZE)
+          : tailChunkCapByDevice;
         if (state.items.length > renderChunkCap) {
           const chunkRenderSeq = catalogViewReqSeq;
           const isTvGridPosterChunk = Boolean(document.body && document.body.getAttribute("data-device") === "tv") && Number((typeof uiScale !== "undefined" && uiScale && uiScale.cover) || 100) <= 135;

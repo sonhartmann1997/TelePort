@@ -107,10 +107,19 @@
         return node;
       }
 
+      let _tpSharedDomParserClient = null;
+      function getTpSharedDomParserClient() {
+        if (!_tpSharedDomParserClient && typeof DOMParser !== "undefined") {
+          _tpSharedDomParserClient = new DOMParser();
+        }
+        return _tpSharedDomParserClient;
+      }
+
       function tpSvgNodeFromStaticMarkupClient(svgMarkup) {
         const str = String(svgMarkup || "").trim();
-        if (!str || typeof DOMParser === "undefined") return document.createDocumentFragment();
-        const doc = new DOMParser().parseFromString(str, "image/svg+xml");
+        const parser = getTpSharedDomParserClient();
+        if (!str || !parser) return document.createDocumentFragment();
+        const doc = parser.parseFromString(str, "image/svg+xml");
         const srcRoot = doc && doc.documentElement;
         if (!srcRoot || String(srcRoot.localName || "").toLowerCase() !== "svg") {
           return document.createDocumentFragment();
@@ -160,54 +169,144 @@
       function tpBuildSafeFragmentFromTrustedTemplateClient(markup) {
         const frag = document.createDocumentFragment();
         const str = String(markup || "");
-        if (!str || typeof DOMParser === "undefined") return frag;
-        const parsed = new DOMParser().parseFromString(str, "text/html");
+        const parser = getTpSharedDomParserClient();
+        if (!str || !parser) return frag;
+        const parsed = parser.parseFromString(str, "text/html");
         const body = parsed && parsed.body;
         if (!body) return frag;
-        const cloneSafe = (src, inSvg) => {
-          if (src.nodeType === 3) return document.createTextNode(src.nodeValue || "");
-          if (src.nodeType !== 1) return null;
-          const tag = String(src.localName || src.tagName || "").toLowerCase();
-          if (TP_SAFE_HTML_BLOCKED_TAGS_CLIENT.has(tag)) return null;
+        const sanitizeInPlace = (node, inSvg) => {
+          if (node.nodeType === 3) return true;
+          if (node.nodeType !== 1) return false;
+          const tag = String(node.localName || node.tagName || "").toLowerCase();
+          if (TP_SAFE_HTML_BLOCKED_TAGS_CLIENT.has(tag)) return false;
           const isSvgCtx = inSvg || tag === "svg";
-          if (isSvgCtx && !TP_SVG_ALLOWED_TAGS_CLIENT.has(tag)) return null;
-          const out = isSvgCtx ? document.createElementNS(TP_SVG_NS_CLIENT, tag) : document.createElement(tag);
-          if (src.attributes) {
-            for (let i = 0; i < src.attributes.length; i++) {
-              const a = src.attributes[i];
+          if (isSvgCtx && !TP_SVG_ALLOWED_TAGS_CLIENT.has(tag)) return false;
+          const attrs = node.attributes;
+          if (attrs && attrs.length) {
+            for (let i = attrs.length - 1; i >= 0; i--) {
+              const a = attrs[i];
               const aName = String(a.name || "");
               const aLow = aName.toLowerCase();
               const aVal = String(a.value || "");
-              if (aLow === "srcdoc") continue;
+              if (aLow === "srcdoc" || (isSvgCtx && aLow.startsWith("on"))) {
+                node.removeAttribute(aName);
+                continue;
+              }
               if (aLow === "href" || aLow === "src" || aLow === "xlink:href" || aLow === "action" || aLow === "formaction") {
                 const normalizedScheme = aVal.replace(/[\\u0000-\\u0020\\u007f]+/g, "").toLowerCase();
-                if (/^(javascript|vbscript):/i.test(normalizedScheme)) continue;
+                if (/^(javascript|vbscript):/i.test(normalizedScheme)) {
+                  node.removeAttribute(aName);
+                  continue;
+                }
                 if (normalizedScheme.startsWith("data:")) {
                   const allowImgDataUri = aLow === "src" && tag === "img" && !isSvgCtx && /^data:image\\/(svg\\+xml|png|jpe?g|webp|gif)(;|,)/i.test(normalizedScheme);
-                  if (!allowImgDataUri) continue;
+                  if (!allowImgDataUri) {
+                    node.removeAttribute(aName);
+                    continue;
+                  }
                 }
               }
-              if (isSvgCtx && aLow.startsWith("on")) continue;
-              out.setAttribute(aName, aVal);
             }
           }
-          for (let i = 0; i < src.childNodes.length; i++) {
-            const ch = cloneSafe(src.childNodes[i], isSvgCtx);
-            if (ch) out.appendChild(ch);
+          let ch = node.firstChild;
+          while (ch) {
+            const next = ch.nextSibling;
+            if (!sanitizeInPlace(ch, isSvgCtx)) {
+              node.removeChild(ch);
+            }
+            ch = next;
           }
-          return out;
+          return true;
         };
-        for (let i = 0; i < body.childNodes.length; i++) {
-          const ch = cloneSafe(body.childNodes[i], false);
-          if (ch) frag.appendChild(ch);
+        let topCh = body.firstChild;
+        while (topCh) {
+          const nextTop = topCh.nextSibling;
+          if (sanitizeInPlace(topCh, false)) {
+            try {
+              frag.appendChild(document.adoptNode ? document.adoptNode(topCh) : topCh);
+            } catch (_adoptErr) {
+              frag.appendChild(topCh);
+            }
+          } else {
+            body.removeChild(topCh);
+          }
+          topCh = nextTop;
         }
         return frag;
+      }
+
+      const TP_BODY_STATE_MOUNT_IDS = new Set([
+        "appRoot",
+        "modalRoot",
+        "customDialogRoot",
+        "personSpotlightOverlayRoot",
+        "heroBannerSlot"
+      ]);
+
+      function syncTelePortBodyUiStateClassesClient() {
+        const body = document.body;
+        if (!body || !body.classList) return;
+        const setCls = (cls, on) => {
+          const want = Boolean(on);
+          if (body.classList.contains(cls) !== want) {
+            body.classList.toggle(cls, want);
+          }
+        };
+        const sb = document.getElementById("filterSidebarDrawer");
+        const elev = document.getElementById("tvQuickJumpElevator");
+        const modalRoot = document.getElementById("modalRoot");
+        const dialogRoot = document.getElementById("customDialogRoot");
+        const spotRoot = document.getElementById("personSpotlightOverlayRoot");
+        const heroStage = document.getElementById("heroStageEl");
+        const detailStage = document.getElementById("detailHeroStageEl");
+        const acBox = document.getElementById("searchAutocompleteBox");
+        const genreDd = document.getElementById("searchGenreDropdownOverlay");
+
+        const elevActive = Boolean(elev && !elev.classList.contains("is-dismissed"));
+        const rightSubOpen = Boolean(elevActive && elev.classList.contains("has-subpanel"));
+        const rightMenuOpen = Boolean(
+          elevActive && (rightSubOpen || elev.classList.contains("is-visible") || elev.classList.contains("is-hover-expanded"))
+        );
+        const modalHasChild = Boolean(modalRoot && modalRoot.firstElementChild);
+        const modalBackdropOpen = Boolean(
+          modalHasChild && (
+            (modalRoot.firstElementChild.classList && modalRoot.firstElementChild.classList.contains("modal-backdrop")) ||
+            (modalRoot.querySelector && modalRoot.querySelector(".modal-backdrop"))
+          )
+        );
+        const overlayBackdropOpen = Boolean(
+          modalHasChild && modalRoot.querySelector && modalRoot.querySelector(".tp-overlay-backdrop")
+        );
+        const dialogHasChild = Boolean(dialogRoot && dialogRoot.firstElementChild);
+        const dialogOpen = Boolean(
+          dialogHasChild && (
+            (dialogRoot.firstElementChild.classList && dialogRoot.firstElementChild.classList.contains("page-jump-modal-backdrop")) ||
+            (dialogRoot.querySelector && dialogRoot.querySelector(".page-jump-modal-backdrop"))
+          )
+        );
+        const heroFgOpen = Boolean(heroStage && heroStage.classList.contains("is-trailer-foreground-mode"));
+        const detailFgOpen = Boolean(detailStage && detailStage.classList.contains("is-trailer-foreground-mode"));
+
+        setCls("tp-has-hero-curtain", Boolean(document.getElementById("heroCurtainShell")));
+        setCls("tp-left-sidebar-open", Boolean(sb && sb.classList.contains("open")));
+        setCls("tp-right-menu-open", rightMenuOpen);
+        setCls("tp-right-subpanel-open", rightSubOpen);
+        setCls("tp-modal-open", modalBackdropOpen);
+        setCls("tp-overlay-open", overlayBackdropOpen);
+        setCls("tp-dialog-open", dialogOpen);
+        setCls("tp-spotlight-open", Boolean(spotRoot && spotRoot.firstElementChild));
+        setCls("tp-hero-trailer-fg-open", heroFgOpen);
+        setCls("tp-trailer-fg-open", heroFgOpen || detailFgOpen);
+        setCls("tp-search-dd-open", Boolean((acBox && acBox.classList.contains("open")) || (genreDd && genreDd.classList.contains("open"))));
       }
 
       function tpMountSafeTemplateClient(targetEl, markup) {
         if (!targetEl) return;
         tpClearElClient(targetEl);
         targetEl.appendChild(tpBuildSafeFragmentFromTrustedTemplateClient(markup));
+        if (targetEl.id && TP_BODY_STATE_MOUNT_IDS.has(targetEl.id)) {
+          syncTelePortBodyUiStateClassesClient();
+        }
       }
 
       function tpAppendSafeTemplateClient(targetEl, markup) {
@@ -227,6 +326,7 @@
         window.tpMountSafeTemplateClient = tpMountSafeTemplateClient;
         window.tpAppendSafeTemplateClient = tpAppendSafeTemplateClient;
         window.tpReplaceOuterSafeTemplateClient = tpReplaceOuterSafeTemplateClient;
+        window.syncTelePortBodyUiStateClassesClient = syncTelePortBodyUiStateClassesClient;
       }
 
       (function runEarlySecureContextBootGuard() {

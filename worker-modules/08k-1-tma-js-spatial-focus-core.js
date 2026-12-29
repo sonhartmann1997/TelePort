@@ -748,13 +748,22 @@
 
       let _spatialVisibleFocusablesCache = null;
       let _spatialVisibleFocusablesCacheTs = 0;
+      let _spatialVisibleFocusablesScopeKey = "";
+
+      function clearSpatialRectCacheOnly() {
+        spatialTickRectCache = null;
+        spatialTickRectCacheTs = 0;
+        spatialTickRectCacheScrollY = -1;
+      }
 
       function invalidateSpatialVisibleFocusablesCache() {
         _spatialVisibleFocusablesCache = null;
         _spatialVisibleFocusablesCacheTs = 0;
-        spatialTickRectCache = null;
-        spatialTickRectCacheTs = 0;
-        spatialTickRectCacheScrollY = -1;
+        _spatialVisibleFocusablesScopeKey = "";
+        clearSpatialRectCacheOnly();
+        if (typeof syncTelePortBodyUiStateClassesClient === "function") {
+          syncTelePortBodyUiStateClassesClient();
+        }
       }
       window.invalidateSpatialVisibleFocusablesCache = invalidateSpatialVisibleFocusablesCache;
 
@@ -766,10 +775,6 @@
         const activeCinemaCtx = getActiveForegroundCinemaContextClient();
         if (activeCinemaCtx) {
           return getCinemaFocusableElementsClient(activeCinemaCtx);
-        }
-        const nowVisTs = Date.now();
-        if (_spatialVisibleFocusablesCache && (nowVisTs - _spatialVisibleFocusablesCacheTs) <= 32) {
-          return _spatialVisibleFocusablesCache;
         }
         const topBlockingOverlay = getTopBlockingModalOverlayClient();
         const modalEl = document.getElementById("modalRoot");
@@ -823,6 +828,31 @@
           topUnifiedHeader &&
           topUnifiedHeader.contains(currentSpatialEl)
         );
+        const scopeKey = (
+          (topBlockingOverlay ? "ov:" + (topBlockingOverlay.id || "1") : "") + "|" +
+          (scopeRoot === sidebarEl ? ("sb:" + (sidebarEl.classList.contains("has-subpanel") ? "1" : "0")) :
+            scopeRoot === genreDropdownEl ? "gd" :
+            scopeRoot === modalEl ? ("m:" + (isModalOverlayDialogNow ? "o" : "d") + ":" + (isDetailCurtainClosedNow ? "1" : "0") + ":" + (curFocusInHeaderNow ? "h" : "b")) :
+            scopeRoot === elevEl ? ("rm:" + (isRightSubPanelOpen ? "1" : "0")) : "doc")
+        );
+        const nowVisTs = Date.now();
+        const isTvVisCache = Boolean(document.body && document.body.getAttribute("data-device") === "tv");
+        const cacheTtlMs = isTvVisCache ? 120 : 48;
+        if (
+          _spatialVisibleFocusablesCache &&
+          _spatialVisibleFocusablesScopeKey === scopeKey &&
+          (nowVisTs - _spatialVisibleFocusablesCacheTs) <= cacheTtlMs
+        ) {
+          let allAlive = true;
+          for (let ci = 0; ci < _spatialVisibleFocusablesCache.length; ci++) {
+            const cel = _spatialVisibleFocusablesCache[ci];
+            if (!cel || !cel.isConnected || cel.disabled || cel.hidden) {
+              allAlive = false;
+              break;
+            }
+          }
+          if (allAlive) return _spatialVisibleFocusablesCache;
+        }
         let nodes = Array.from(scopeRoot.querySelectorAll(FOCUSABLE_SELECTOR));
         if (scopeRoot === modalEl && !isModalOverlayDialogNow && !state.sidebarOpen && topUnifiedHeader && (!isDetailCurtainClosedNow || curFocusInHeaderNow)) {
           const headerNodes = Array.from(topUnifiedHeader.querySelectorAll(FOCUSABLE_SELECTOR));
@@ -832,7 +862,9 @@
         }
         const resultsGridVisible = Boolean(resultsGridEl && resultsGridEl.offsetParent !== null);
         const isModalScope = scopeRoot === modalEl;
+        const isSidebarScope = scopeRoot === sidebarEl;
         const isRightMenuScope = scopeRoot === elevEl;
+        const ancVisCache = new WeakMap();
         const filteredResult = nodes.filter(el => {
           if (el.disabled || el.hidden || el.style.display === "none" || el.style.visibility === "hidden") return false;
           if (!state.sidebarOpen && sidebarEl && sidebarEl.contains(el)) return false;
@@ -840,6 +872,9 @@
           // Bereits aktiver Modus-Tab (Filme oder Serien) wird in der Topbar-Navigation übersprungen -> spart 1 Klick zur Seite!
           if (cl && cl.contains("media-mode-tab") && (cl.contains("active-movie") || cl.contains("active-series"))) return false;
           if (cl && (cl.contains("cinema-dock-btn") || cl.contains("cinema-dock-scrubber") || cl.contains("cinema-vol-step-btn") || cl.contains("cinema-top-hud-close") || cl.contains("cinema-pause-center-btn") || cl.contains("cinema-overlay-btn"))) return false;
+          if (isSidebarScope) {
+            return el.offsetParent !== null;
+          }
           if (isRightMenuScope) {
             if (cl && (cl.contains("rm-entry-card") || cl.contains("rm-load-more-btn") || cl.contains("rm-az-chip"))) {
               return el.offsetParent !== null;
@@ -924,15 +959,21 @@
           if (!hasOffsetParent && style.position !== "fixed" && style.position !== "sticky") {
             return false;
           }
-          // Strukturelle Vorfahren-Prüfung (ohne transiente CSS-Opacity-Transitions & ohne falsches pointer-events-Erben)
+          // Strukturelle Vorfahren-Prüfung mit WeakMap-Cache (reduziert getComputedStyle-Aufrufe pro Tastendruck um >90 %)
           let anc = el.parentElement;
           let ancDepth = 0;
           while (anc && anc !== document.body && anc !== document.documentElement && ancDepth < 6) {
-            if (anc.hidden) return false;
-            const acs = window.getComputedStyle(anc);
-            if (acs.display === "none" || acs.visibility === "hidden") {
-              return false;
+            let ancOk = ancVisCache.get(anc);
+            if (ancOk === undefined) {
+              if (anc.hidden) {
+                ancOk = false;
+              } else {
+                const acs = window.getComputedStyle(anc);
+                ancOk = !(acs.display === "none" || acs.visibility === "hidden");
+              }
+              ancVisCache.set(anc, ancOk);
             }
+            if (!ancOk) return false;
             anc = anc.parentElement;
             ancDepth++;
           }
@@ -940,6 +981,7 @@
         });
         _spatialVisibleFocusablesCache = filteredResult;
         _spatialVisibleFocusablesCacheTs = nowVisTs;
+        _spatialVisibleFocusablesScopeKey = scopeKey;
         return filteredResult;
       }
 

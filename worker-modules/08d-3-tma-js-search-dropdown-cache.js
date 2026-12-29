@@ -2600,4 +2600,7 @@
         box.classList.add("open");
         const searchInpAriaOpenEl = document.getElementById("searchInput");
         if (searchInpAriaOpenEl) searchInpAriaOpenEl.setAttribute("aria-expanded", "true");
+        if (typeof syncTelePortBodyUiStateClassesClient === "function") {
+          syncTelePortBodyUiStateClassesClient();
+        }
       }

@@ -3863,7 +3863,72 @@ assert rejected_tbl, "_query_d1_table_row_count must enforce strict table allowl
   }
   console.log('[PASS] 34. Custom-bot bundle encryption, debounce-clear, webhookSecret Studio UI & Android updater lifecycle invariants');
 
-  console.log('ALL_AUDIT_2026_HARDENING_TESTS_PASSED (34/34)');
+  // 35. Fire TV / Android TV Performance & Responsiveness Guards (Zero body:has(), GPU blur override, spatial cache & deferred detail body flush)
+  {
+    const cssCinemaVars = fs.readFileSync(path.join(REPO_ROOT, 'worker-modules/08a-2-tma-css-cinema-vars.js'), 'utf8');
+    const cssDetailTv = fs.readFileSync(path.join(REPO_ROOT, 'worker-modules/08b-2-tma-css-detail-modals-tv.js'), 'utf8');
+    const cssPolish = fs.readFileSync(path.join(REPO_ROOT, 'worker-modules/08b-3-tma-css-polish-body-shell.js'), 'utf8');
+    const domLifecycle = fs.readFileSync(path.join(REPO_ROOT, 'worker-modules/08c-1a-tma-js-bootstrap-dom-lifecycle.js'), 'utf8');
+    const spatialCore = fs.readFileSync(path.join(REPO_ROOT, 'worker-modules/08k-1-tma-js-spatial-focus-core.js'), 'utf8');
+    const spatialMove = fs.readFileSync(path.join(REPO_ROOT, 'worker-modules/08k-2-tma-js-spatial-dpad-movement.js'), 'utf8');
+    const spatialKb = fs.readFileSync(path.join(REPO_ROOT, 'worker-modules/08k-3-tma-js-spatial-shortcuts-keyboard.js'), 'utf8');
+    const detailStage = fs.readFileSync(path.join(REPO_ROOT, 'worker-modules/08f-1-tma-js-detail-stage-episodes.js'), 'utf8');
+    const detailTrailer = fs.readFileSync(path.join(REPO_ROOT, 'worker-modules/08e-3-tma-js-detail-stage-trailer.js'), 'utf8');
+    const rightMenu = fs.readFileSync(path.join(REPO_ROOT, 'worker-modules/08c-4-tma-js-account-2fa-pairing.js'), 'utf8');
+
+    assert.ok(!/body:has\(/.test(cssCinemaVars), '08a-2 must not contain document-wide body:has() selectors');
+    assert.ok(!/body:has\(/.test(cssDetailTv), '08b-2 must not contain document-wide body:has() selectors');
+    assert.ok(!/body:has\(/.test(cssPolish), '08b-3 must not contain document-wide body:has() selectors');
+    assert.ok(
+      cssDetailTv.includes('body:not([data-device="tv"]).kb-nav-active :is(#appRoot, #appRoot *'),
+      '08b-2 must scope universal kb-nav-active wildcard away from TV devices'
+    );
+    assert.ok(
+      cssPolish.includes('body[data-device="tv"] .detail-hero-stage.is-poster-blur-backdrop .detail-backdrop-layer') &&
+        cssPolish.includes('contain: layout style;'),
+      '08b-3 must disable full-viewport poster blur(22px) and add layout/style containment on TV'
+    );
+    assert.ok(
+      domLifecycle.includes('getTpSharedDomParserClient') &&
+        domLifecycle.includes('syncTelePortBodyUiStateClassesClient') &&
+        domLifecycle.includes('TP_SAFE_HTML_BLOCKED_TAGS_CLIENT') &&
+        domLifecycle.includes('TP_SVG_ALLOWED_TAGS_CLIENT'),
+      '08c-1a must reuse shared DOMParser with intact sanitization and expose syncTelePortBodyUiStateClassesClient'
+    );
+    assert.ok(
+      spatialCore.includes('function clearSpatialRectCacheOnly()') &&
+        spatialCore.includes('const ancVisCache = new WeakMap()') &&
+        spatialCore.includes('if (isSidebarScope)'),
+      '08k-1 must split rect-only cache invalidation, cache ancestor visibility via WeakMap, and fast-path sidebar focusables'
+    );
+    const sbRowIdx = spatialMove.indexOf('const groupSidebarItemsIntoRows = (container) => {');
+    const sbRowBody = sbRowIdx > 0 ? spatialMove.slice(sbRowIdx, sbRowIdx + 500) : '';
+    const rmCtrlIdx = spatialMove.indexOf('const getSubPanelControlElements = () => {');
+    const rmCtrlBody = rmCtrlIdx > 0 ? spatialMove.slice(rmCtrlIdx, rmCtrlIdx + 350) : '';
+    assert.ok(
+      spatialMove.includes('clearSpatialRectCacheOnly()') &&
+        sbRowBody.length > 0 &&
+        !sbRowBody.includes('querySelectorAll(FOCUSABLE_SELECTOR)') &&
+        rmCtrlBody.length > 0 &&
+        !rmCtrlBody.includes('querySelectorAll(FOCUSABLE_SELECTOR)') &&
+        spatialMove.includes('CARD_ENTER_HOLD_VISUAL_DELAY_MS'),
+      '08k-2 must preserve focusables cache across D-Pad steps and partition list without redundant left/right sidebar querySelectorAll'
+    );
+    assert.ok(
+      spatialKb.includes('cardEnterHoldVisualTimer') && spatialKb.includes('_lastCardSpatialClickAt'),
+      '08k-3 must defer .is-enter-holding visual class on quick card taps and guard against rapid duplicate card clicks'
+    );
+    assert.ok(
+      detailStage.includes('window.flushPendingDetailBodyMountClient') &&
+        detailStage.includes('window.cancelPendingDetailBodyMountClient') &&
+        detailTrailer.includes('window.flushPendingDetailBodyMountClient()') &&
+        rightMenu.includes('window.cancelPendingDetailBodyMountClient()'),
+      'Detail modal deferred Zone-1 body mount on TV/Lite must flush synchronously on Zone-1 transition and cancel on close/hydration'
+    );
+  }
+  console.log('[PASS] 35. Fire TV / Android TV GPU, CSS, spatial cache & deferred detail-body performance invariants');
+
+  console.log('ALL_AUDIT_2026_HARDENING_TESTS_PASSED (35/35)');
 }
 
 runTests().catch((err) => {
