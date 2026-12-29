@@ -27,17 +27,21 @@ import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.os.SystemClock
+import android.provider.Settings
 import android.text.TextUtils
 import android.util.TypedValue
 import android.view.Display
+import android.view.GestureDetector
 import android.view.Gravity
 import android.view.InputDevice
 import android.view.KeyEvent
 import android.view.MotionEvent
+import android.view.ScaleGestureDetector
 import android.view.Surface
 import android.view.SurfaceHolder
 import android.view.SurfaceView
 import android.view.View
+import android.view.ViewConfiguration
 import android.view.ViewGroup
 import android.view.WindowInsets
 import android.view.WindowInsetsController
@@ -82,6 +86,8 @@ import java.util.Locale
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import kotlin.math.abs
+import kotlin.math.roundToInt
 
 /**
  * Teleport V1+ – Native Fullscreen `PlayerActivity` (Media3 1.9.0 + Jellyfin FFmpeg + Fire TV 1-GB RAM Protection).
@@ -124,6 +130,12 @@ class PlayerActivity : Activity() {
         DISABLE_TEXT
     }
 
+    internal enum class TouchSwipeMode {
+        NONE,
+        BRIGHTNESS,
+        VOLUME
+    }
+
     companion object {
         // Hard-capped DefaultLoadControl constants (tiered for 1-GB & 1.5-GB Fire TV / Android TV sticks)
         const val LOW_RAM_TARGET_BUFFER_BYTES: Int = 20 * 1024 * 1024 // 20 MB ceiling on 1-GB Fire TV sticks
@@ -151,6 +163,14 @@ class PlayerActivity : Activity() {
         const val HUD_AUTO_HIDE_MS: Long = 4_500L
         const val OSD_FEEDBACK_DURATION_MS: Long = 2_600L
         const val TRICKPLAY_MAX_BYTES: Int = 2 * 1024 * 1024 // 2 MiB hard ceiling on 1-GB Fire TV sticks
+        const val PINCH_ZOOM_OUT_THRESHOLD: Float = 1.15f
+        const val PINCH_ZOOM_IN_THRESHOLD: Float = 0.85f
+        const val DEFAULT_PLAYBACK_SPEED: Float = 1.0f
+        val SUPPORTED_PLAYBACK_SPEEDS: FloatArray = floatArrayOf(0.75f, 1.0f, 1.25f, 1.5f, 2.0f)
+        const val TOUCH_SWIPE_VERTICAL_RATIO: Float = 1.35f
+        const val TOUCH_SWIPE_FULL_RANGE_FRACTION: Float = 0.65f
+        const val TOUCH_SWIPE_EDGE_EXCLUSION_FRACTION: Float = 0.08f
+        const val MIN_WINDOW_BRIGHTNESS: Float = 0.01f
         private const val CONFIG_HANDOVER_TTL_MS: Long = 10_000L
 
         private val PREFERRED_GERMAN_LANGUAGES = arrayOf("de", "deu", "ger")
@@ -426,6 +446,159 @@ class PlayerActivity : Activity() {
             if (isPlaying) return true
             return playWhenReady && (playbackState == Player.STATE_READY || playbackState == Player.STATE_BUFFERING)
         }
+
+        /**
+         * Restricts aspect-ratio resize mode to the three supported SurfaceView-safe modes
+         * (`FIT`, `ZOOM`, `FILL`). Unknown/unsupported modes fall back to `RESIZE_MODE_FIT`.
+         */
+        internal fun sanitizeVideoResizeMode(mode: Int): Int {
+            return when (mode) {
+                AspectRatioFrameLayout.RESIZE_MODE_FIT,
+                AspectRatioFrameLayout.RESIZE_MODE_ZOOM,
+                AspectRatioFrameLayout.RESIZE_MODE_FILL -> mode
+                else -> AspectRatioFrameLayout.RESIZE_MODE_FIT
+            }
+        }
+
+        /**
+         * Pure-JVM pinch-to-zoom hysteresis resolver:
+         * - Pinch-Out (`cumulativeScaleFactor >= zoomOutThreshold`) switches to `RESIZE_MODE_ZOOM` (Ausfüllen).
+         * - Pinch-In (`cumulativeScaleFactor <= zoomInThreshold`) switches back to `RESIZE_MODE_FIT` (Original).
+         * - Within the hysteresis deadband or for non-finite/non-positive factors, keeps `currentResizeMode`.
+         */
+        internal fun resolvePinchResizeMode(
+            currentResizeMode: Int,
+            cumulativeScaleFactor: Float,
+            zoomOutThreshold: Float = PINCH_ZOOM_OUT_THRESHOLD,
+            zoomInThreshold: Float = PINCH_ZOOM_IN_THRESHOLD
+        ): Int {
+            val safeCurrent = sanitizeVideoResizeMode(currentResizeMode)
+            if (!cumulativeScaleFactor.isFinite() || cumulativeScaleFactor <= 0f) {
+                return safeCurrent
+            }
+            return when {
+                cumulativeScaleFactor >= zoomOutThreshold -> AspectRatioFrameLayout.RESIZE_MODE_ZOOM
+                cumulativeScaleFactor <= zoomInThreshold -> AspectRatioFrameLayout.RESIZE_MODE_FIT
+                else -> safeCurrent
+            }
+        }
+
+        internal fun videoResizeModeOsdLabel(mode: Int): String {
+            return when (sanitizeVideoResizeMode(mode)) {
+                AspectRatioFrameLayout.RESIZE_MODE_ZOOM -> "Bildformat: Ausfüllen"
+                AspectRatioFrameLayout.RESIZE_MODE_FILL -> "Bildformat: Strecken"
+                else -> "Bildformat: Original"
+            }
+        }
+
+        internal fun videoResizeModeShortLabel(mode: Int): String {
+            return when (sanitizeVideoResizeMode(mode)) {
+                AspectRatioFrameLayout.RESIZE_MODE_ZOOM -> "Zoom"
+                AspectRatioFrameLayout.RESIZE_MODE_FILL -> "Fill"
+                else -> "Fit"
+            }
+        }
+
+        /**
+         * Validates and snaps a requested playback speed to the supported preset list
+         * (`0.75×`, `1.0×`, `1.25×`, `1.5×`, `2.0×`). Non-finite or non-positive inputs fall back to `1.0f`.
+         */
+        internal fun sanitizePlaybackSpeed(speed: Float): Float {
+            if (!speed.isFinite() || speed <= 0f) return DEFAULT_PLAYBACK_SPEED
+            var closest = DEFAULT_PLAYBACK_SPEED
+            var bestDiff = Float.MAX_VALUE
+            for (candidate in SUPPORTED_PLAYBACK_SPEEDS) {
+                val diff = abs(candidate - speed)
+                if (diff < bestDiff) {
+                    bestDiff = diff
+                    closest = candidate
+                }
+            }
+            return closest
+        }
+
+        internal fun formatPlaybackSpeedLabel(speed: Float): String {
+            return when (sanitizePlaybackSpeed(speed)) {
+                0.75f -> "0.75×"
+                1.25f -> "1.25×"
+                1.5f -> "1.5×"
+                2.0f -> "2.0×"
+                else -> "1.0×"
+            }
+        }
+
+        /**
+         * Determines whether a single-finger vertical swipe should adjust brightness (left half)
+         * or media volume (right half). Strictly disabled on TV devices, while the track overlay
+         * is open, whenever more than one pointer is active (pinch takes precedence), or inside
+         * the top/bottom system gesture edge zone (notification shade / nav bar).
+         */
+        internal fun resolveTouchSwipeMode(
+            isTvDevice: Boolean,
+            isTrackOverlayVisible: Boolean,
+            pointerCount: Int,
+            startX: Float,
+            viewWidth: Float,
+            startY: Float = -1f,
+            viewHeight: Float = 0f,
+            edgeExclusionPx: Float = 0f
+        ): TouchSwipeMode {
+            if (isTvDevice || isTrackOverlayVisible || pointerCount != 1) return TouchSwipeMode.NONE
+            if (!startX.isFinite() || !viewWidth.isFinite() || viewWidth <= 0f) return TouchSwipeMode.NONE
+            if (viewHeight.isFinite() && viewHeight > 0f && startY.isFinite() && startY >= 0f) {
+                val safeEdge = maxOf(
+                    if (edgeExclusionPx.isFinite()) edgeExclusionPx.coerceAtLeast(0f) else 0f,
+                    viewHeight * TOUCH_SWIPE_EDGE_EXCLUSION_FRACTION
+                ).coerceAtMost(viewHeight * 0.25f)
+                if (startY < safeEdge || startY > viewHeight - safeEdge) {
+                    return TouchSwipeMode.NONE
+                }
+            }
+            return if (startX < viewWidth * 0.5f) TouchSwipeMode.BRIGHTNESS else TouchSwipeMode.VOLUME
+        }
+
+        /**
+         * Normalizes Android `Settings.System.SCREEN_BRIGHTNESS` across 8-bit (`0..255`),
+         * 10-bit (`0..1023`), and 12-bit (`0..4095`, e.g. Xiaomi HyperOS / Pixel / Samsung) panels.
+         */
+        internal fun normalizeSystemBrightness(rawValue: Int): Float {
+            return when {
+                rawValue <= 0 -> MIN_WINDOW_BRIGHTNESS
+                rawValue <= 255 -> (rawValue.toFloat() / 255f).coerceIn(MIN_WINDOW_BRIGHTNESS, 1f)
+                rawValue <= 1023 -> (rawValue.toFloat() / 1023f).coerceIn(MIN_WINDOW_BRIGHTNESS, 1f)
+                rawValue <= 4095 -> (rawValue.toFloat() / 4095f).coerceIn(MIN_WINDOW_BRIGHTNESS, 1f)
+                else -> 0.5f
+            }
+        }
+
+        internal fun computeAdjustedBrightness(
+            startBrightness: Float,
+            deltaY: Float,
+            viewHeight: Float
+        ): Float {
+            val base = if (startBrightness.isFinite() && startBrightness >= 0f) {
+                startBrightness.coerceIn(MIN_WINDOW_BRIGHTNESS, 1f)
+            } else {
+                0.5f
+            }
+            if (!deltaY.isFinite() || !viewHeight.isFinite() || viewHeight <= 0f) return base
+            val effectiveRange = (viewHeight * TOUCH_SWIPE_FULL_RANGE_FRACTION).coerceAtLeast(1f)
+            return (base + (deltaY / effectiveRange)).coerceIn(MIN_WINDOW_BRIGHTNESS, 1f)
+        }
+
+        internal fun computeAdjustedVolumeIndex(
+            startVolume: Int,
+            maxVolume: Int,
+            deltaY: Float,
+            viewHeight: Float
+        ): Int {
+            if (maxVolume <= 0) return 0
+            val base = startVolume.coerceIn(0, maxVolume)
+            if (!deltaY.isFinite() || !viewHeight.isFinite() || viewHeight <= 0f) return base
+            val effectiveRange = (viewHeight * TOUCH_SWIPE_FULL_RANGE_FRACTION).coerceAtLeast(1f)
+            val deltaSteps = ((deltaY / effectiveRange) * maxVolume.toFloat()).roundToInt()
+            return (base + deltaSteps).coerceIn(0, maxVolume)
+        }
     }
 
     private class RetainedConfigHandover(
@@ -446,7 +619,9 @@ class PlayerActivity : Activity() {
         val currentDurationMs: Long,
         val shouldPlayWhenReady: Boolean,
         val lastSyncedPositionSec: Int,
-        val userChangedTextTrackManually: Boolean = false
+        val userChangedTextTrackManually: Boolean = false,
+        val selectedVideoResizeMode: Int = AspectRatioFrameLayout.RESIZE_MODE_FIT,
+        val selectedPlaybackSpeed: Float = DEFAULT_PLAYBACK_SPEED
     )
 
     data class DisplayHdrCodecReport(
@@ -615,6 +790,21 @@ class PlayerActivity : Activity() {
     private var unregisterNetworkRestoredListener: (() -> Unit)? = null
 
     // Stufe 1.1 Wohnzimmer-Luxus: Nachtmodus (Dialog-Boost), 24p AFR & Binge-Preload
+    private var isTvDevice: Boolean = false
+    private var selectedVideoResizeMode: Int = AspectRatioFrameLayout.RESIZE_MODE_FIT
+    private var selectedPlaybackSpeed: Float = DEFAULT_PLAYBACK_SPEED
+    private var pinchGestureConsumed: Boolean = false
+    private var pinchCumulativeScale: Float = 1f
+    private var touchSwipeActive: Boolean = false
+    private var touchSwipeDisqualified: Boolean = false
+    private var touchSwipeMode: TouchSwipeMode = TouchSwipeMode.NONE
+    private var touchDownX: Float = 0f
+    private var touchDownY: Float = 0f
+    private var touchSwipeOriginY: Float = 0f
+    private var touchSwipeStartBrightness: Float = 0.5f
+    private var touchSwipeStartVolume: Int = 0
+    private var touchSwipeMaxVolume: Int = 0
+    private var touchSwipeLastAppliedVolume: Int = -1
     private var nightModeEnabled: Boolean = false
     private var afr24pEnabled: Boolean = false
     private var bingePreloadEnabled: Boolean = true
@@ -1007,6 +1197,11 @@ class PlayerActivity : Activity() {
             shouldPlayWhenReady = savedInstancePlayWhenReadyOverride ?: handover.shouldPlayWhenReady
             lastSyncedPositionSec = handover.lastSyncedPositionSec
             userChangedTextTrackManually = handover.userChangedTextTrackManually
+            selectedVideoResizeMode = sanitizeVideoResizeMode(handover.selectedVideoResizeMode)
+            selectedPlaybackSpeed = sanitizePlaybackSpeed(handover.selectedPlaybackSpeed)
+            if (::aspectRatioFrameLayout.isInitialized) {
+                aspectRatioFrameLayout.resizeMode = selectedVideoResizeMode
+            }
             payloadLoadedFromBridge = true
             updateTitleAndBadgesUi()
             preloadOptionalRgb565TrickplayBitmap(trickplaySpriteUri)
@@ -1082,6 +1277,7 @@ class PlayerActivity : Activity() {
     override fun onPause() {
         isActivityResumed = false
         stopGamepadAnalogRepeats()
+        resetTouchGestureState()
         applyKeepScreenOnFlag(false)
         super.onPause()
     }
@@ -1090,6 +1286,7 @@ class PlayerActivity : Activity() {
         super.onWindowFocusChanged(hasFocus)
         if (!hasFocus) {
             stopGamepadAnalogRepeats()
+            resetTouchGestureState()
         }
     }
 
@@ -1135,6 +1332,7 @@ class PlayerActivity : Activity() {
         mainHandler.removeCallbacks(hideOsdFeedbackRunnable)
         mainHandler.removeCallbacks(commitDebouncedSeekRunnable)
         stopGamepadAnalogRepeats()
+        resetTouchGestureState()
         if (::osdFeedbackTextView.isInitialized) {
             osdFeedbackTextView.animate().cancel()
             osdFeedbackTextView.visibility = View.GONE
@@ -1250,7 +1448,9 @@ class PlayerActivity : Activity() {
                     currentDurationMs = currentDurationMs,
                     shouldPlayWhenReady = shouldPlayWhenReady,
                     lastSyncedPositionSec = lastSyncedPositionSec,
-                    userChangedTextTrackManually = userChangedTextTrackManually
+                    userChangedTextTrackManually = userChangedTextTrackManually,
+                    selectedVideoResizeMode = selectedVideoResizeMode,
+                    selectedPlaybackSpeed = selectedPlaybackSpeed
                 )
             )
             sourcesList = emptyList()
@@ -1566,6 +1766,7 @@ class PlayerActivity : Activity() {
                 .build()
 
             player.setMediaItem(mediaItem, currentPositionMs.coerceAtLeast(0L))
+            player.setPlaybackSpeed(selectedPlaybackSpeed)
             player.playWhenReady = shouldPlayWhenReady
             player.prepare()
             exoPlayer = player
@@ -1729,7 +1930,7 @@ class PlayerActivity : Activity() {
                 unappliedRotationDegrees = videoSize.unappliedRotationDegrees
             )
             if (aspectRatio != null) {
-                aspectRatioFrameLayout.resizeMode = AspectRatioFrameLayout.RESIZE_MODE_FIT
+                aspectRatioFrameLayout.resizeMode = selectedVideoResizeMode
                 aspectRatioFrameLayout.setAspectRatio(aspectRatio)
             }
         }
@@ -2824,7 +3025,119 @@ class PlayerActivity : Activity() {
         }
     }
 
+    private fun resetTouchGestureState() {
+        pinchGestureConsumed = false
+        pinchCumulativeScale = 1f
+        touchSwipeActive = false
+        touchSwipeDisqualified = false
+        touchSwipeMode = TouchSwipeMode.NONE
+        touchSwipeLastAppliedVolume = -1
+    }
+
+    private fun applyVideoResizeMode(mode: Int, showOsd: Boolean) {
+        val sanitized = sanitizeVideoResizeMode(mode)
+        selectedVideoResizeMode = sanitized
+        if (::aspectRatioFrameLayout.isInitialized) {
+            aspectRatioFrameLayout.resizeMode = sanitized
+        }
+        updateTitleAndBadgesUi()
+        if (showOsd) {
+            showOsdFeedback(videoResizeModeOsdLabel(sanitized), 1_600L)
+        }
+    }
+
+    private fun applyPlaybackSpeed(speed: Float, showOsd: Boolean) {
+        val sanitized = sanitizePlaybackSpeed(speed)
+        selectedPlaybackSpeed = sanitized
+        exoPlayer?.setPlaybackSpeed(sanitized)
+        updateTitleAndBadgesUi()
+        if (showOsd) {
+            showOsdFeedback("Geschwindigkeit: ${formatPlaybackSpeedLabel(sanitized)}", 1_600L)
+        }
+    }
+
+    private fun resolveCurrentWindowBrightness(): Float {
+        val current = try {
+            window.attributes?.screenBrightness ?: WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
+        } catch (_e: Exception) {
+            WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
+        }
+        if (current.isFinite() && current >= 0f) {
+            return current.coerceIn(MIN_WINDOW_BRIGHTNESS, 1f)
+        }
+        return try {
+            val sysVal = Settings.System.getInt(contentResolver, Settings.System.SCREEN_BRIGHTNESS, 128)
+            normalizeSystemBrightness(sysVal)
+        } catch (_e: Exception) {
+            0.5f
+        }
+    }
+
+    private fun handleRootSingleTap() {
+        if (isTrackOverlayVisible()) {
+            closeTrackSelectionOverlay()
+        } else if (::hudContainer.isInitialized && hudContainer.visibility == View.VISIBLE) {
+            hideHudImmediately()
+        } else {
+            showHudOverlay(autoHide = true)
+        }
+    }
+
+    @Suppress("ClickableViewAccessibility")
     private fun buildSurfaceAndOverlayUi() {
+        isTvDevice = ServerConfigStore.isTvPlatform(ServerConfigStore.detectDevicePlatform(this))
+
+        val touchSlopPx = ViewConfiguration.get(this).scaledTouchSlop.coerceAtLeast(dp(12))
+        val scaleGestureDetector = ScaleGestureDetector(
+            this,
+            object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
+                override fun onScaleBegin(detector: ScaleGestureDetector): Boolean {
+                    if (isTrackOverlayVisible()) return false
+                    pinchGestureConsumed = true
+                    pinchCumulativeScale = 1f
+                    touchSwipeActive = false
+                    touchSwipeMode = TouchSwipeMode.NONE
+                    return true
+                }
+
+                override fun onScale(detector: ScaleGestureDetector): Boolean {
+                    if (isTrackOverlayVisible()) return false
+                    pinchGestureConsumed = true
+                    val factor = detector.scaleFactor
+                    if (factor.isFinite() && factor > 0f) {
+                        pinchCumulativeScale = (pinchCumulativeScale * factor).coerceIn(0.25f, 4.0f)
+                        val nextMode = resolvePinchResizeMode(selectedVideoResizeMode, pinchCumulativeScale)
+                        if (nextMode != selectedVideoResizeMode) {
+                            applyVideoResizeMode(nextMode, showOsd = true)
+                            pinchCumulativeScale = 1f
+                        }
+                    }
+                    return true
+                }
+            }
+        ).apply {
+            isQuickScaleEnabled = false
+        }
+
+        val singleTapDetector = GestureDetector(
+            this,
+            object : GestureDetector.SimpleOnGestureListener() {
+                override fun onDown(e: MotionEvent): Boolean = true
+
+                override fun onSingleTapUp(e: MotionEvent): Boolean {
+                    if (pinchGestureConsumed || touchSwipeActive || isTrackOverlayVisible()) {
+                        return false
+                    }
+                    handleRootSingleTap()
+                    return true
+                }
+            }
+        ).apply {
+            setIsLongpressEnabled(false)
+        }
+
+        val edgeExclusionPx = dp(40).toFloat()
+
         rootLayout = FrameLayout(this).apply {
             setBackgroundColor(Color.BLACK)
             filterTouchesWhenObscured = true
@@ -2832,20 +3145,144 @@ class PlayerActivity : Activity() {
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT
             )
-            setOnClickListener {
-                if (trackOverlayContainer.visibility == View.VISIBLE) {
-                    closeTrackSelectionOverlay()
-                } else if (hudContainer.visibility == View.VISIBLE) {
-                    hudContainer.visibility = View.GONE
-                } else {
-                    showHudOverlay(autoHide = true)
+            setOnTouchListener { view, event ->
+                if (isTrackOverlayVisible()) {
+                    resetTouchGestureState()
+                    return@setOnTouchListener false
                 }
+
+                // 2-finger pinch always gets priority over 1-finger touch gestures
+                scaleGestureDetector.onTouchEvent(event)
+
+                when (event.actionMasked) {
+                    MotionEvent.ACTION_DOWN -> {
+                        pinchGestureConsumed = false
+                        pinchCumulativeScale = 1f
+                        touchSwipeActive = false
+                        touchSwipeDisqualified = false
+                        touchSwipeMode = TouchSwipeMode.NONE
+                        touchSwipeLastAppliedVolume = -1
+                        touchDownX = event.x
+                        touchDownY = event.y
+                    }
+                    MotionEvent.ACTION_POINTER_DOWN -> {
+                        pinchGestureConsumed = true
+                        touchSwipeActive = false
+                        touchSwipeDisqualified = true
+                        touchSwipeMode = TouchSwipeMode.NONE
+                    }
+                    MotionEvent.ACTION_MOVE -> {
+                        if (event.pointerCount > 1 || scaleGestureDetector.isInProgress || pinchGestureConsumed) {
+                            pinchGestureConsumed = true
+                            touchSwipeActive = false
+                            touchSwipeDisqualified = true
+                            touchSwipeMode = TouchSwipeMode.NONE
+                        } else if (!isTvDevice) {
+                            val dx = event.x - touchDownX
+                            val dy = touchDownY - event.y
+                            if (!touchSwipeActive && !touchSwipeDisqualified) {
+                                if (abs(dx) >= touchSlopPx && abs(dx) > abs(dy) * TOUCH_SWIPE_VERTICAL_RATIO) {
+                                    // Horizontal drag locks out vertical brightness/volume swipe for this gesture
+                                    touchSwipeDisqualified = true
+                                } else if (abs(dy) >= touchSlopPx && abs(dy) > abs(dx) * TOUCH_SWIPE_VERTICAL_RATIO) {
+                                    val resolvedMode = resolveTouchSwipeMode(
+                                        isTvDevice = isTvDevice,
+                                        isTrackOverlayVisible = isTrackOverlayVisible(),
+                                        pointerCount = event.pointerCount,
+                                        startX = touchDownX,
+                                        viewWidth = view.width.toFloat(),
+                                        startY = touchDownY,
+                                        viewHeight = view.height.toFloat(),
+                                        edgeExclusionPx = edgeExclusionPx
+                                    )
+                                    if (resolvedMode == TouchSwipeMode.BRIGHTNESS) {
+                                        touchSwipeActive = true
+                                        touchSwipeMode = resolvedMode
+                                        touchSwipeOriginY = event.y
+                                        touchSwipeStartBrightness = resolveCurrentWindowBrightness()
+                                    } else if (resolvedMode == TouchSwipeMode.VOLUME) {
+                                        val am = getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+                                        val isFixed = try {
+                                            am?.isVolumeFixed == true
+                                        } catch (_e: Exception) {
+                                            false
+                                        }
+                                        val maxVol = am?.getStreamMaxVolume(AudioManager.STREAM_MUSIC) ?: 0
+                                        if (!isFixed && maxVol > 0) {
+                                            touchSwipeActive = true
+                                            touchSwipeMode = resolvedMode
+                                            touchSwipeOriginY = event.y
+                                            touchSwipeMaxVolume = maxVol
+                                            touchSwipeStartVolume = am?.getStreamVolume(AudioManager.STREAM_MUSIC) ?: 0
+                                            touchSwipeLastAppliedVolume = touchSwipeStartVolume
+                                        } else {
+                                            touchSwipeDisqualified = true
+                                        }
+                                    } else {
+                                        touchSwipeDisqualified = true
+                                    }
+                                }
+                            }
+                            if (touchSwipeActive) {
+                                val swipeDeltaY = touchSwipeOriginY - event.y
+                                val viewHeight = view.height.toFloat()
+                                when (touchSwipeMode) {
+                                    TouchSwipeMode.BRIGHTNESS -> {
+                                        val nextBrightness = computeAdjustedBrightness(
+                                            startBrightness = touchSwipeStartBrightness,
+                                            deltaY = swipeDeltaY,
+                                            viewHeight = viewHeight
+                                        )
+                                        try {
+                                            val lp = window.attributes
+                                            lp.screenBrightness = nextBrightness
+                                            window.attributes = lp
+                                        } catch (_e: Exception) {}
+                                        val pct = (nextBrightness * 100f).roundToInt().coerceIn(1, 100)
+                                        showOsdFeedback("☀️ Helligkeit: $pct%", 1_200L)
+                                    }
+                                    TouchSwipeMode.VOLUME -> {
+                                        val maxVol = touchSwipeMaxVolume
+                                        if (maxVol > 0) {
+                                            val nextVol = computeAdjustedVolumeIndex(
+                                                startVolume = touchSwipeStartVolume,
+                                                maxVolume = maxVol,
+                                                deltaY = swipeDeltaY,
+                                                viewHeight = viewHeight
+                                            )
+                                            if (nextVol != touchSwipeLastAppliedVolume) {
+                                                touchSwipeLastAppliedVolume = nextVol
+                                                try {
+                                                    val am = getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+                                                    am?.setStreamVolume(AudioManager.STREAM_MUSIC, nextVol, 0)
+                                                } catch (_e: Exception) {}
+                                            }
+                                            val pct = ((nextVol * 100f) / maxVol.toFloat()).roundToInt().coerceIn(0, 100)
+                                            val icon = if (nextVol == 0) "🔇" else "🔊"
+                                            showOsdFeedback("$icon Lautstärke: $pct%", 1_200L)
+                                        }
+                                    }
+                                    TouchSwipeMode.NONE -> Unit
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if (!scaleGestureDetector.isInProgress) {
+                    singleTapDetector.onTouchEvent(event)
+                }
+
+                if (event.actionMasked == MotionEvent.ACTION_UP || event.actionMasked == MotionEvent.ACTION_CANCEL) {
+                    resetTouchGestureState()
+                }
+                true
             }
         }
 
-        // AspectRatioFrameLayout (RESIZE_MODE_FIT) wrapping true SurfaceView for exact aspect ratio on 4K / HDR
+        // AspectRatioFrameLayout wrapping true SurfaceView for exact aspect ratio on 4K / HDR
         aspectRatioFrameLayout = AspectRatioFrameLayout(this).apply {
-            resizeMode = AspectRatioFrameLayout.RESIZE_MODE_FIT
+            resizeMode = selectedVideoResizeMode
             layoutParams = FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT,
@@ -2905,7 +3342,7 @@ class PlayerActivity : Activity() {
         }
         rootLayout.addView(bufferingSpinner)
 
-        val isTv = ServerConfigStore.isTvPlatform(ServerConfigStore.detectDevicePlatform(this))
+        val isTv = isTvDevice
         val (overscanH, overscanV) = MainActivity.computeTvOverscanPaddingPx(
             screenWidthPx = resources.displayMetrics.widthPixels,
             screenHeightPx = resources.displayMetrics.heightPixels,
@@ -3187,13 +3624,23 @@ class PlayerActivity : Activity() {
         }
     }
 
-    private fun buildButtonDrawable(focused: Boolean): GradientDrawable {
+    private fun buildButtonDrawable(focused: Boolean, selected: Boolean = false): GradientDrawable {
         return GradientDrawable().apply {
-            setColor(if (focused) Color.parseColor("#1D4ED8") else Color.parseColor("#1E293B"))
+            setColor(
+                when {
+                    focused -> Color.parseColor("#1D4ED8")
+                    selected -> Color.parseColor("#1E3A5F")
+                    else -> Color.parseColor("#1E293B")
+                }
+            )
             cornerRadius = dp(10).toFloat()
             setStroke(
-                dp(if (focused) 3 else 1),
-                if (focused) Color.parseColor("#FF7A00") else Color.parseColor("#475569")
+                dp(if (focused) 3 else if (selected) 2 else 1),
+                when {
+                    focused -> Color.parseColor("#FF7A00")
+                    selected -> Color.parseColor("#38BDF8")
+                    else -> Color.parseColor("#475569")
+                }
             )
         }
     }
@@ -3226,6 +3673,7 @@ class PlayerActivity : Activity() {
         }
         if (visible) {
             stopGamepadTriggerSeekRepeat()
+            resetTouchGestureState()
         }
     }
 
@@ -3332,10 +3780,22 @@ class PlayerActivity : Activity() {
         } else {
             ""
         }
-        badgeTextView.text = if (sourceDetails.isNotEmpty()) {
+        val sessionExtras = mutableListOf<String>()
+        if (selectedPlaybackSpeed != DEFAULT_PLAYBACK_SPEED) {
+            sessionExtras.add(formatPlaybackSpeedLabel(selectedPlaybackSpeed))
+        }
+        if (selectedVideoResizeMode != AspectRatioFrameLayout.RESIZE_MODE_FIT) {
+            sessionExtras.add(videoResizeModeShortLabel(selectedVideoResizeMode))
+        }
+        val baseBadge = if (sourceDetails.isNotEmpty()) {
             "$sourceDetails  |  ${hdrCodecReport.summaryBadgeText}"
         } else {
             hdrCodecReport.summaryBadgeText
+        }
+        badgeTextView.text = if (sessionExtras.isNotEmpty()) {
+            "$baseBadge  ·  ${sessionExtras.joinToString(" · ")}"
+        } else {
+            baseBadge
         }
     }
 
@@ -3641,6 +4101,105 @@ class PlayerActivity : Activity() {
         bingeBtnRef = bingeBtn
         trackListLinear.addView(bingeBtn, btnFullLp())
         focusRows.add(listOf(bingeBtn))
+
+        // 5. Bildformat (Fit / Zoom / Fill) — synchronisiert mit 2-Finger-Pinch-to-Zoom
+        val aspectStatusView = TextView(this).apply {
+            setTextColor(Color.parseColor("#38BDF8"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+            setPadding(0, dp(10), 0, dp(6))
+        }
+        val aspectRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        val aspectButtons = mutableListOf<View>()
+        val aspectModeSpecs = listOf(
+            AspectRatioFrameLayout.RESIZE_MODE_FIT to "Fit",
+            AspectRatioFrameLayout.RESIZE_MODE_ZOOM to "Zoom",
+            AspectRatioFrameLayout.RESIZE_MODE_FILL to "Fill"
+        )
+        val aspectButtonPairs = mutableListOf<Pair<Int, Button>>()
+        fun refreshAspectButtons() {
+            aspectStatusView.text = videoResizeModeOsdLabel(selectedVideoResizeMode)
+            for ((mode, shortLabel) in aspectModeSpecs) {
+                val btn = aspectButtonPairs.firstOrNull { it.first == mode }?.second ?: continue
+                val isSelected = selectedVideoResizeMode == mode
+                btn.text = if (isSelected) "✓ $shortLabel" else shortLabel
+                btn.background = buildButtonDrawable(focused = btn.hasFocus(), selected = isSelected)
+            }
+        }
+        aspectModeSpecs.forEachIndexed { idx, (mode, shortLabel) ->
+            val btn = createDpadFocusableButton(shortLabel) {
+                applyVideoResizeMode(mode, showOsd = true)
+                refreshAspectButtons()
+            }.apply {
+                minWidth = 0
+                minimumWidth = 0
+                maxLines = 1
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
+                setPadding(dp(8), dp(10), dp(8), dp(10))
+                setOnFocusChangeListener { v, hasFocus ->
+                    v.background = buildButtonDrawable(focused = hasFocus, selected = selectedVideoResizeMode == mode)
+                }
+            }
+            aspectButtonPairs.add(mode to btn)
+            val lp = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                rightMargin = if (idx < aspectModeSpecs.lastIndex) dp(6) else 0
+                bottomMargin = dp(8)
+            }
+            aspectRow.addView(btn, lp)
+            aspectButtons.add(btn)
+        }
+        refreshAspectButtons()
+        trackListLinear.addView(aspectStatusView)
+        trackListLinear.addView(aspectRow)
+        focusRows.add(aspectButtons)
+
+        // 6. Wiedergabegeschwindigkeit (0.75× / 1.0× / 1.25× / 1.5× / 2.0×)
+        val speedStatusView = TextView(this).apply {
+            setTextColor(Color.parseColor("#38BDF8"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+            setPadding(0, dp(8), 0, dp(6))
+        }
+        val speedRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        val speedButtons = mutableListOf<View>()
+        val speedButtonPairs = mutableListOf<Pair<Float, Button>>()
+        fun refreshSpeedButtons() {
+            speedStatusView.text = "Wiedergabegeschwindigkeit: ${formatPlaybackSpeedLabel(selectedPlaybackSpeed)}"
+            for ((spd, btn) in speedButtonPairs) {
+                val isSelected = abs(selectedPlaybackSpeed - spd) < 0.01f
+                val lbl = formatPlaybackSpeedLabel(spd)
+                btn.text = if (isSelected) "✓$lbl" else lbl
+                btn.background = buildButtonDrawable(focused = btn.hasFocus(), selected = isSelected)
+            }
+        }
+        SUPPORTED_PLAYBACK_SPEEDS.forEachIndexed { idx, spd ->
+            val lbl = formatPlaybackSpeedLabel(spd)
+            val btn = createDpadFocusableButton(lbl) {
+                applyPlaybackSpeed(spd, showOsd = true)
+                refreshSpeedButtons()
+            }.apply {
+                minWidth = 0
+                minimumWidth = 0
+                maxLines = 1
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+                setPadding(dp(4), dp(10), dp(4), dp(10))
+                setOnFocusChangeListener { v, hasFocus ->
+                    v.background = buildButtonDrawable(
+                        focused = hasFocus,
+                        selected = abs(selectedPlaybackSpeed - spd) < 0.01f
+                    )
+                }
+            }
+            speedButtonPairs.add(spd to btn)
+            val lp = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                rightMargin = if (idx < SUPPORTED_PLAYBACK_SPEEDS.lastIndex) dp(5) else 0
+                bottomMargin = dp(8)
+            }
+            speedRow.addView(btn, lp)
+            speedButtons.add(btn)
+        }
+        refreshSpeedButtons()
+        trackListLinear.addView(speedStatusView)
+        trackListLinear.addView(speedRow)
+        focusRows.add(speedButtons)
 
         val closeBtn = createDpadFocusableButton("Schließen (Zurück)") {
             closeTrackSelectionOverlay()
@@ -3952,10 +4511,7 @@ class PlayerActivity : Activity() {
             bingeBannerContainer.visibility = View.GONE
         }
         setTrackOverlayVisible(false)
-        if (::hudContainer.isInitialized) {
-            hudContainer.visibility = View.GONE
-            mainHandler.removeCallbacks(hudUpdateRunnable)
-        }
+        hideHudImmediately()
         persistProgressAndDispatchWorkManager(awaitFlush = false)
         releaseMediaSessionAndPlayerInOnStop()
         zeroizeCandidates(sourcesList)
@@ -3985,7 +4541,7 @@ class PlayerActivity : Activity() {
             currentPositionMs = 0L
             shouldPlayWhenReady = true
             if (::aspectRatioFrameLayout.isInitialized) {
-                aspectRatioFrameLayout.resizeMode = AspectRatioFrameLayout.RESIZE_MODE_FIT
+                aspectRatioFrameLayout.resizeMode = selectedVideoResizeMode
             }
             initializeExoPlayerAndMediaSession()
         } else {
